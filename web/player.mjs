@@ -6288,6 +6288,115 @@ export class StreamPolicy {
   }
 }
 
+// IO bridge for the compiled storage journals. Every read, write and scan
+// originates in the player. The browser returns the value or a platform error.
+const pageBooks = typeof FinalizationRegistry === 'function'
+  ? new FinalizationRegistry(({ release, handle }) => release(handle))
+  : null
+
+class BookHandle {
+  constructor(e, handle, release) {
+    if (!handle) throw new Error('Cannot allocate player journal')
+    this.e = e
+    this.handle = handle
+    this.release = release
+    pageBooks?.register(this, { release, handle }, this)
+  }
+  free() {
+    if (!this.handle) return
+    pageBooks?.unregister(this)
+    this.release(this.handle)
+    this.handle = 0n
+  }
+}
+
+class JournalBridge extends BookHandle {
+  constructor(game, build, simulation, disk) {
+    const e = requireWasm().exports
+    const handle = withU8(e, game, (g, n) => withU8(e, build, (b, m) =>
+      withU8(e, simulation, (s, l) => guardWasmCall(() => e.pe_book_new(g, n, b, m, s, l)))))
+    super(e, handle, e.pe_book_free)
+    this.disk = disk
+  }
+  text(field) { return readStringExport('pe_book_text', [this.handle, field]) }
+  call(op, slot = '', value = '') {
+    const { e, handle, disk } = this
+    let action = withU8(e, op, (a, b) => withU8(e, slot, (c, d) =>
+      withU8(e, value, (f, g) => guardWasmCall(() => e.pe_book_call(handle, a, b, c, d, f, g)))))
+    while (action > 1) {
+      const key = this.text(1)
+      let response = '', ok = true
+      switch (action) {
+        case 2: response = disk.list(key); break
+        case 3: ok = disk.write(key, this.text(2)); break
+        case 4: response = disk.read(key); ok = response !== undefined; break
+        default: throw new Error('Unknown journal IO request')
+      }
+      action = withU8(e, response ?? '', (p, n) =>
+        guardWasmCall(() => e.pe_book_reply(handle, ok, p, n)))
+    }
+    const answer = this.text(0)
+    if (action) throw new Error(answer)
+    return answer
+  }
+}
+
+export class SaveBook extends JournalBridge {
+  prefix() { return this.call('prefix') }
+  open(slot) { return this.call('open', slot) }
+  openable(slot) { return this.call('openable', slot) }
+  commit(slot, data) { return this.call('commit', slot, data) }
+  refuse(slot, item) { this.call('refuse', slot, item) }
+  others() { return this.call('others') }
+  recording(slot) { return this.call('recording', slot) }
+  import_recording(text) { return this.call('import', '', text) }
+  state_key(slot, index, other) { return this.call('state', slot, other ? '' : String(index)) || undefined }
+  keep_state(bytes) { return !!this.e.pe_book_state(bytes) }
+  timeout_ms() { return this.e.pe_book_timeout_ms() }
+}
+
+export class ProgressBook extends JournalBridge {
+  constructor(game, build, disk) { super(game, build, '', disk) }
+  offer(resumed) { return this.call('offer', '', String(resumed)) }
+  begin() { return this.call('begin') }
+  store(write) { return this.call('store', '', write) }
+  status() { return this.call('status') }
+  offered() { return Number(this.call('offered')) }
+}
+
+export function pe_save_status(before, slot, latest) {
+  const e = requireWasm().exports
+  return withU8(e, before, (a, b) => withU8(e, slot, (c, d) =>
+    withU8(e, latest, (f, g) => readStringExport('pe_save_status', [a, b, c, d, f, g]))))
+}
+
+export class WriteSchedule extends BookHandle {
+  constructor(every) {
+    const e = requireWasm().exports
+    super(e, e.pe_book_schedule_new(every), e.pe_book_schedule_free)
+  }
+  start(foreign) { return !!this.e.pe_book_schedule(this.handle, 0, +!!foreign) }
+  begun() { return !!this.e.pe_book_schedule(this.handle, 1, 0) }
+  failed() { this.e.pe_book_schedule(this.handle, 2, 0) }
+  wait(now) { return this.e.pe_book_schedule(this.handle, 3, now) }
+  flushed(now) { this.e.pe_book_schedule(this.handle, 4, now) }
+}
+
+export class OpeningBook extends BookHandle {
+  constructor() {
+    const e = requireWasm().exports
+    super(e, e.pe_book_opening_new(), e.pe_book_opening_free)
+  }
+  begin(mode, slot, external) {
+    const { e, handle } = this
+    return withU8(e, mode, (a, b) => withU8(e, slot, (c, d) =>
+      guardWasmCall(() => e.pe_book_opening_begin(handle, a, b, c, d, external) >>> 0)))
+  }
+  told(request, tick, ticks) { return !!this.e.pe_book_opening_told(this.handle, request, tick, ticks) }
+  end(request) { return !!this.e.pe_book_opening_end(this.handle, request) }
+  model() { return readStringExport('pe_book_opening_model', [this.handle]) }
+}
+
 export class InputRules {
   constructor() {
     this._e = requireWasm().exports

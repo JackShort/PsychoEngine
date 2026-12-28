@@ -5,6 +5,7 @@
 let player
 // Use an instance of the player module that this page already has.
 export function connect(bindings){player=bindings}
+export function playerBindings(){return player}
 // Give the page its own instance of the worker's compiled module. The rules
 // then answer at once, without waiting for the worker.
 async function instantiate(module){

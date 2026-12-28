@@ -1,0 +1,184 @@
+/// Shared save journal. The host owns the files or the browser keys. A
+/// probe asks for the head, then the generation it names, then (only when
+/// needed) the earlier generation. A write never replaces the only sound copy.
+namespace pe_stage
+
+pub const SIDE_FILE_LIMIT: u64 = 67_108_864u64
+pub const PAGE_SAVE_LIMIT: u64 = 134_217_728u64
+
+pub fn is_slot(name: str) -> bool {
+    let bytes: [u8] = name
+    if bytes.len() == 0u64 || bytes.len() > 96u64 || !std.text.is_ascii_alnum(bytes[0u64]) { return false }
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+pub fn save_prefix(game: str, simulation: str) -> str { "game.${game}.save-v1.${simulation}." }
+
+pub fn saved_file(text: str, game: str, simulation: str, index: u64) -> Option<SavedGame> {
+    let .Some(found) = SavedGame.read(text) else { return .None }
+    if found.place is .Some(p) && p.index == index && found.fits(game, simulation) { .Some(move found) } else { .None }
+}
+
+pub struct SaveProbe {
+    pub game: str
+    pub simulation: str
+    pub slot: str
+    pub head: Option<SavePlace>
+    pub pointer: Option<str>
+    pub item: Option<SavedGame>
+    pub legacy: bool
+    page: bool
+    step: u64
+}
+
+pub fn SaveProbe.new(game: str, simulation: str, slot: str, page: bool) -> SaveProbe {
+    SaveProbe {
+        game: game.clone(), simulation: simulation.clone(), slot: slot.clone(), page
+        head: .None, pointer: .None, item: .None, legacy: false, step: if is_slot(slot) { 0u64 } else { 4u64 }
+    }
+}
+
+pub fn SaveProbe.key(p: SaveProbe) -> Option<str> {
+    if p.step >= 4u64 { return .None }
+    let prefix = save_prefix(p.game, p.simulation)
+    if p.step == 0u64 { return .Some("${prefix}head.${p.slot}") }
+    if p.step == 3u64 { return .Some("game.${p.game}.${p.slot}") }
+    let .Some(head) = p.head else { return .None }
+    let at = if p.step == 1u64 { head.index } else { 1u64 - head.index }
+    .Some("${prefix}${at}.${p.slot}")
+}
+
+/// Pass back one requested key. A missing key is different from the end of the query.
+pub fn SaveProbe.supply(mut p: SaveProbe, move raw: Option<str>) {
+    let step = p.step
+    p.step = if p.page && step < 3u64 { 3u64 } else { 4u64 }
+    if step == 0u64 {
+        if raw is .Some(text) && (!p.page || text.len() < PAGE_SAVE_LIMIT) {
+            p.head = SavePlace.read(text)
+            if p.head is .Some(_) {
+                p.pointer = move raw
+                p.step = 1u64
+            }
+        }
+        return
+    }
+    if step == 3u64 {
+        if raw is .Some(text) && text.len() < PAGE_SAVE_LIMIT {
+            p.item = legacy_save(text, p.game, p.simulation)
+            p.legacy = p.item is .Some(_)
+        }
+        return
+    }
+    let .Some(head) = p.head else { return }
+    if step == 1u64 { p.step = 2u64 }
+    let .Some(text) = raw else { return }
+    if p.page && text.len() >= PAGE_SAVE_LIMIT { return }
+    let index = if step == 1u64 { head.index } else { 1u64 - head.index }
+    let .Some(found) = saved_file(text, p.game, p.simulation, index) else { return }
+    let .Some(place) = found.place else { return }
+    if step == 1u64 {
+        if place != head { return }
+    } else {
+        if place.generation >= head.generation { return }
+        found.recovered = true
+        p.pointer = .None
+    }
+    p.item = .Some(move found)
+    p.step = 4u64
+}
+
+pub fn SaveProbe.whole(p: SaveProbe) -> Option<str> {
+    if p.item is .Some(found) && !found.recovered && !p.legacy { p.pointer.clone() } else { .None }
+}
+
+pub struct SavePlan {
+    pub place: SavePlace
+    pub writes: Vec<BookWrite>
+}
+
+pub fn SavePlan.make(item: SavedGame, simulation: str, slot: str, head: Option<SavePlace>,
+    recovered: Option<SavePlace>, limit: u64) -> Option<SavePlan> {
+    if !is_slot(slot) { return .None }
+    let (last, active) = match head {
+        .None => (0u64, 1u64)
+        .Some(h) => (h.generation, match recovered { .Some(old) => old.index, .None => h.index })
+    }
+    let (index, generation) = (1u64 - active, last + 1u64)
+    if generation > MOST_GENERATIONS { return .None }
+    let (text, hash) = item.text(index, generation)
+    if text.len() >= limit { return .None }
+    let place = SavePlace { index, generation, hash }
+    let prefix = save_prefix(item.game, simulation)
+    let writes = Vec.new<BookWrite>()
+    writes.push(BookWrite { key: "${prefix}${index}.${slot}", text: move text, check: true })
+    writes.push(BookWrite { key: "${prefix}head.${slot}", text: place.text(), check: false })
+    .Some(SavePlan { place, writes: move writes })
+}
+
+pub fn import_recording(game: str, simulation: str, record: str) -> Result<SavedGame, str> {
+    if RecordOutline.read(record) is .Some(r) && simulation == r.simulation && record.len() < 536_870_912u64 {
+        let played = PlayedSave.of(r.ticks, record)
+        return .Ok(SavedGame { game: game.clone(), build: "", played, place: .None, recovered: false, from: .None })
+    }
+    .Err("Choose a compatible recording from this game.")
+}
+
+/// Browser saves created before the versioned two-file journal.
+fn legacy_save(text: str, game: str, simulation: str) -> Option<SavedGame> {
+    let .Some(parts) = SaveParts.read(text) else { return .None }
+    let .Some(record) = parts.record else { return .None }
+    let .Ok(item) = import_recording(game, simulation, record) else { return .None }
+    item.build = parts.build.clone()
+    item.played.camera = parts.camera.clone()
+    item.played.next_id = parts.next_id
+    item.played.interface = parts.interface.clone()
+    .Some(move item)
+}
+
+/// Transfer from the worker. The optional binary snapshot never enters this representation.
+pub fn save_message(text: str, game: str, build: str, simulation: str) -> Result<SavedGame, str> {
+    let bad = "This recording does not match the game"
+    let .Some(parts) = SaveParts.read(text) else { return .Err(bad) }
+    let .Some(tick) = parts.tick else { return .Err(bad) }
+    let .Some(record) = parts.record else { return .Err(bad) }
+    if record.len() >= PAGE_SAVE_LIMIT { return .Err(bad) }
+    let played = PlayedSave {
+        tick, record: record.clone(), selection: "null", camera: parts.camera.clone()
+        next_id: parts.next_id, interface: parts.interface.clone()
+    }
+    let item = SavedGame { game: game.clone(), build: build.clone(), played, place: .None, recovered: false, from: .None }
+    if !item.fits(game, simulation) { return .Err(bad) }
+    .Ok(move item)
+}
+
+pub fn SavedGame.page(s: SavedGame, legacy: bool, imported: bool) -> str {
+    let out = world.JsonBuf.with_capacity(s.played.record.len() + s.played.record.len() / 8u64 + 768u64)
+    out.push_raw("{\"schema\":1,\"game\":")
+    out.push_str(s.game)
+    out.push_raw(",\"tick\":")
+    out.push_u64(s.played.tick)
+    out.push_raw(",\"record\":")
+    out.push_str(s.played.record)
+    if !imported {
+        out.push_raw(",\"build\":")
+        out.push_str(s.build)
+        if s.played.camera != "null" {
+            out.push_raw(",\"camera\":")
+            out.push_raw(s.played.camera)
+        }
+        if s.played.next_id is .Some(id) { out.push_raw(",\"nextId\":"); out.push_u64(id) }
+        if s.played.interface is .Some(ui) { out.push_raw(",\"interface\":"); out.push_str(ui) }
+        if s.place is .Some(p) {
+            out.push_raw(",\"index\":${p.index},\"generation\":${p.generation},\"hash\":\"${hash_text(p.hash)}\"")
+        }
+        if s.recovered { out.push_raw(",\"recovered\":true") }
+        if legacy { out.push_raw(",\"legacy\":true") }
+        if s.from is .Some(other) { out.push_raw(",\"from\":"); out.push_str(other) }
+    }
+    out.push_raw("}")
+    out.into_str()
+}

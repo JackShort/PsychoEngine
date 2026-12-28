@@ -1,0 +1,172 @@
+/// UTF-8 bridge for page_journal. Large strings cross only once in each
+/// direction, including recordings that exceed the original 16 MiB limit.
+namespace pe_player_web
+
+@export("pe_book_new")
+pub fn pe_book_new(game: [u8], build: [u8], simulation: [u8]) -> u64 {
+    let book = PageBook.new(std.text.from_utf8_lossy(game), std.text.from_utf8_lossy(build), std.text.from_utf8_lossy(simulation))
+    std.hot.box_new<std.Box<PageBook>>(std.Box.new(move book))
+}
+
+@export("pe_book_free")
+pub fn pe_book_free(handle: u64) -> bool { std.hot.try_box_drop<std.Box<PageBook>>(handle) }
+
+@export("pe_book_call")
+pub fn pe_book_call(handle: u64, operation: [u8], slot: [u8], payload: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<std.Box<PageBook>>(handle) else { return 1u32 }
+    defer { std.hot.box_put<std.Box<PageBook>>(handle, move b) }
+    let j = b.view_of_mut()
+    j[0].start(std.text.from_utf8_lossy(operation), std.text.from_utf8_lossy(slot), std.text.from_utf8_lossy(payload))
+    j[0].action()
+}
+
+@export("pe_book_reply")
+pub fn pe_book_reply(handle: u64, success: bool, payload: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<std.Box<PageBook>>(handle) else { return 1u32 }
+    defer { std.hot.box_put<std.Box<PageBook>>(handle, move b) }
+    let j = b.view_of_mut()
+    j[0].answer(success, std.text.from_utf8_lossy(payload))
+    j[0].action()
+}
+
+@export("pe_book_text")
+pub fn pe_book_text(handle: u64, field: u32, mut out: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<std.Box<PageBook>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<PageBook>>(handle, move b) }
+    let j = b.view_of()
+    match field {
+        0u32 => write_str_out(j[0].result, mut out)
+        1u32 => write_str_out(j[0].key, mut out)
+        _ => write_str_out(j[0].value, mut out)
+    }
+}
+
+@export("pe_book_state")
+pub fn pe_book_state(bytes: f64) -> bool { bytes >= 0.0 && bytes < pe_stage.SIDE_FILE_LIMIT.to_f64() }
+@export("pe_book_timeout_ms")
+pub fn pe_book_timeout_ms() -> f64 { 1000.0 }
+
+/// Keep the last local status, but show an error from any named slot until
+/// the next successful save.
+@export("pe_save_status")
+pub fn pe_save_status(before: [u8], slot: [u8], latest: [u8], mut out: [u8]) -> u32 {
+    let status = std.json.Value.parse(std.text.from_utf8_lossy(latest)) catch { _ => return 0u32 }
+    let previous = std.json.Value.parse(std.text.from_utf8_lossy(before)) catch { _ => return 0u32 }
+    let source = if std.text.from_utf8_lossy(slot) == "local" { status.clone() } else { move previous }
+    let value = world.JsonBuf.with_capacity(160u64)
+    value.push_raw("{")
+    let comma = false
+    if source is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == "error" { continue }
+            if comma { value.push_raw(",") }
+            value.push_key(keys[i])
+            value.push_raw(values[i].encode())
+            comma = true
+        }
+    }
+    if page_text(status, "mode") != "persistent" && status.get_view("reason") is .Some(reason) {
+        if comma { value.push_raw(",") }
+        value.push_key("error")
+        value.push_raw(reason.encode())
+    }
+    value.push_raw("}")
+    write_str_out(value.into_str(), mut out)
+}
+
+struct BookSchedule {
+    every: f64
+    last: Option<f64>
+    next: bool
+    foreign: bool
+}
+
+@export("pe_book_schedule_new")
+pub fn pe_book_schedule_new(every: f64) -> u64 {
+    std.hot.box_new<BookSchedule>(BookSchedule { every, last: .None, next: false, foreign: false })
+}
+@export("pe_book_schedule_free")
+pub fn pe_book_schedule_free(handle: u64) -> bool { std.hot.try_box_drop<BookSchedule>(handle) }
+
+/// A worker can deliver the old run's last writes before it acknowledges a
+/// new one. Keep accepting those, then silence persistence in foreign replays.
+@export("pe_book_schedule")
+pub fn pe_book_schedule(handle: u64, op: u32, arg: f64) -> f64 {
+    let .Some(s) = std.hot.try_box_take<BookSchedule>(handle) else { return -1.0 }
+    defer { std.hot.box_put<BookSchedule>(handle, move s) }
+    match op {
+        0u32 => { s.next = arg != 0.0; if s.next { 0.0 } else { 1.0 } }
+        1u32 => { s.foreign = s.next; if s.foreign { 0.0 } else { 1.0 } }
+        2u32 => { s.next = s.foreign; 0.0 }
+        3u32 => if s.foreign { -1.0 } else {
+            match s.last { .Some(t) => std.num.max(0.0, t + s.every - arg), .None => 0.0 }
+        }
+        _ => { s.last = .Some(arg); 0.0 }
+    }
+}
+
+struct BookOpening {
+    count: u32
+    request: u32
+    mode: str
+    slot: str
+    external: bool
+    model: str
+}
+
+@export("pe_book_opening_new")
+pub fn pe_book_opening_new() -> u64 {
+    std.hot.box_new<BookOpening>(BookOpening {
+        count: 0u32, request: 0u32, mode: "", slot: "", external: false, model: "null"
+    })
+}
+@export("pe_book_opening_free")
+pub fn pe_book_opening_free(handle: u64) -> bool { std.hot.try_box_drop<BookOpening>(handle) }
+
+@export("pe_book_opening_begin")
+pub fn pe_book_opening_begin(handle: u64, kind: [u8], name: [u8], external: bool) -> u32 {
+    let .Some(s) = std.hot.try_box_take<BookOpening>(handle) else { return 0u32 }
+    defer { std.hot.box_put<BookOpening>(handle, move s) }
+    let mode = std.text.from_utf8_lossy(kind)
+    let slot = std.text.from_utf8_lossy(name)
+    if s.request != 0u32 && !external && !s.external && s.mode == mode && s.slot == slot { return 0u32 }
+    s.count = if s.count == 4294967295u32 { 1u32 } else { s.count + 1u32 }
+    s.request = s.count
+    s.mode = move mode
+    s.slot = move slot
+    s.external = external
+    s.model = "null"
+    s.request
+}
+
+@export("pe_book_opening_told")
+pub fn pe_book_opening_told(handle: u64, request: u32, tick: f64, ticks: f64) -> bool {
+    let .Some(s) = std.hot.try_box_take<BookOpening>(handle) else { return false }
+    defer { std.hot.box_put<BookOpening>(handle, move s) }
+    if request == 0u32 || request != s.request { return false }
+    let out = world.JsonBuf.with_capacity(96u64)
+    out.push_raw("{\"kind\":"); out.push_str(s.mode)
+    out.push_raw(",\"slot\":"); out.push_str(s.slot)
+    out.push_raw(",\"tick\":"); out.push_f64(tick)
+    out.push_raw(",\"ticks\":"); out.push_f64(ticks)
+    out.push_raw("}")
+    s.model = out.into_str()
+    true
+}
+
+@export("pe_book_opening_end")
+pub fn pe_book_opening_end(handle: u64, request: u32) -> bool {
+    let .Some(s) = std.hot.try_box_take<BookOpening>(handle) else { return false }
+    defer { std.hot.box_put<BookOpening>(handle, move s) }
+    if request == 0u32 || request != s.request { return false }
+    s.request = 0u32
+    s.model = "null"
+    true
+}
+
+@export("pe_book_opening_model")
+pub fn pe_book_opening_model(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<BookOpening>(handle) else { return 0u32 }
+    defer { std.hot.box_put<BookOpening>(handle, move s) }
+    write_str_out(s.model, mut out)
+}

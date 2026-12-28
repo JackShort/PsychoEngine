@@ -1,3 +1,4 @@
+import '../runtime/display-player.mjs'
 // A save opens in slices in the worker, beside the page that draws and can turn back.
 import test from 'node:test'
 import assert from 'node:assert/strict'
