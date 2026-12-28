@@ -12,6 +12,8 @@ namespace sound
 pub enum StreamOp {
     /// Configure parameter declarations & spatial policy.
     Configure { params: Vec<AudioParameter>, spatial: bool, binaural: bool, speed_of_sound: f32, air_absorption: f32, limit: u64 }
+    /// Authoring defaults before the first spatial voice starts.
+    SpatialDefaults { emitter: SpatialEmitter }
     /// Register a compiled graph plan (and optional pre-baked finite clip slot).
     RegisterGraph { plan: GraphPlan }
     /// Bind a decoded sample clip by name for `sample` / `ir.file` nodes.
@@ -67,11 +69,63 @@ priv struct ContinuousVoice {
     svf: TptSvf
     obstruction_gain: f32
     obstruction_cutoff: f32
-    /// Binaural short ITD delay line (pre-allocated 64 samples, zero alloc during render)
-    itd_buf: Vec<f32>
-    itd_cur: u64
+    path: BankSpatialRenderer
+    fresh: bool
     replaced: bool
     done: bool
+}
+
+/// The device mixer already returns wet room lanes separately. Direct paths
+/// use the same renderer, head model and 256-sample controls as the graph bank.
+/// A 20 kHz corner is still a real low pass at 48 kHz.
+priv fn live_space(binaural: bool, speed: f32, air: f32) -> BankScene {
+    let radius = 0.0875f32
+    let z = Vec.new<BankZone>()
+    let places = BankPlaces.new(z.view_of())
+    BankScene {
+        spatial: BankSpatialConfig {
+            panning: if binaural { .Binaural } else { .Pan }, head_radius: radius, speed_of_sound: speed
+            distance: .None, air, doppler: 1.0f32, occlusion: BankOcclusionConfig.default()
+            portals: Vec.new<BankPortal>(), raw_json: ""
+        }
+        shadow: BankShadow.new(radius, speed), links: Vec.new<[u64; 2]>()
+        places: move places, zones: move z
+    }
+}
+
+/// Work relative to the listener. The world-space subtraction must precede the
+/// f32 conversion, or a wide world loses precision on a nearby source.
+priv fn live_delta(p: [f64; 3], eye: [f64; 3]) -> Bv3 {
+    bv3((p[0u64] - eye[0u64]).to_f32(), (p[1u64] - eye[1u64]).to_f32(), (p[2u64] - eye[2u64]).to_f32())
+}
+
+priv fn live_head(ear: Ear, velocity: [f32; 3]) -> BankHead {
+    let forward = live_delta(ear.target, ear.eye).try_norm() ?? bv3(0.0f32, 0.0f32, -1.0f32)
+    let pole = if std.f32.abs(forward.y) > 0.99995f32 { bv3(0.0f32,0.0f32,-1.0f32) } else { bv3(0.0f32,1.0f32,0.0f32) }
+    let axis = if ear.up is .Some(a) { live_delta(a, [0.0f64; 3]).try_norm() ?? pole } else { pole }
+    let right = forward.cross(axis).try_norm() ?? forward.cross(pole).norm()
+    let up = right.cross(forward)
+    let rot = bank_from_angle(ear.roll.to_f32())
+    BankHead { eye: bv3_zero(), forward, right: right.mul(rot[0u64]).add(up.mul(rot[1u64])), velocity: bv3_arr(velocity) }
+}
+
+priv fn ContinuousVoice.follow(
+    mut v: ContinuousVoice, scene: BankScene, head: BankHead, eye: [f64; 3], origin: [f64; 3], sample: u64
+) -> f32 {
+    let block = BANK_ACOUSTIC_BLOCK.to_u64()
+    if v.fresh || sample % block == 0u64 {
+        let next = (sample / block + 1u64) * block
+        let base = live_delta(origin, eye)
+        let velocity = bv3_arr(v.velocity)
+        if v.fresh {
+            let t = (if sample > v.moved_sample { sample - v.moved_sample } else { 0u64 }).to_f32() / BANK_HZ
+            v.path.retarget(scene, head, base.add(velocity.mul(t)), velocity, sample, 0u32)
+            v.fresh = false
+        }
+        let t = (if next > v.moved_sample { next - v.moved_sample } else { 0u64 }).to_f32() / BANK_HZ
+        v.path.retarget(scene, head, base.add(velocity.mul(t)), velocity, sample, (next - sample).to_u32())
+    }
+    v.path.rate_now()
 }
 
 /// Zero-allocation real-time continuous procedural graph engine embedded in `Mixer`.
@@ -86,9 +140,10 @@ pub struct ContinuousStream {
     ear: Option<Ear>
     ear_vel: [f32; 3]
     spatial: bool
-    binaural: bool
+    scene: BankScene
+    waves: BankSinTable
+    head: BankHead
     speed_of_sound: f32
-    air_absorption: f32
     limit: u64
     /// 48 kHz sample clock rendered so far.
     pub cursor: u64
@@ -120,9 +175,10 @@ pub fn ContinuousStream.new() -> ContinuousStream {
         ear: .None
         ear_vel: [0.0f32; 3]
         spatial: false
-        binaural: false
+        scene: live_space(false, AUDIO_SPEED_OF_SOUND, 1.0f32)
+        waves: BankSinTable.new()
+        head: live_head(Ear.new([0.0f64; 3], [0.0f64, 0.0f64, -1.0f64]), [0.0f32; 3])
         speed_of_sound: AUDIO_SPEED_OF_SOUND
-        air_absorption: 1.0f32
         limit: 64u64
         cursor: 0u64
         phase: 0.0f64
@@ -207,10 +263,15 @@ pub fn ContinuousStream.apply(mut s: ContinuousStream, move op: StreamOp) {
                 s.param_values.push(def)
             }
             s.spatial = spatial
-            s.binaural = binaural
+            s.scene = live_space(binaural, speed_of_sound, air_absorption)
             s.speed_of_sound = speed_of_sound
-            s.air_absorption = air_absorption
             s.limit = if limit > 0u64 { limit } else { 64u64 }
+        }
+        .SpatialDefaults { emitter } => {
+            s.scene.spatial.distance = emitter.controls.distance
+            s.scene.spatial.doppler = emitter.doppler_scale
+            s.scene.spatial.head_radius = emitter.head_radius
+            s.scene.shadow = BankShadow.new(emitter.head_radius, s.speed_of_sound)
         }
         .RegisterGraph { plan } => {
             for i in 0u64..s.plans.len() {
@@ -275,7 +336,10 @@ pub fn ContinuousStream.apply(mut s: ContinuousStream, move op: StreamOp) {
                 bus, gain, pitch, priority, range, spatial_em: plan.spatial, at, velocity
                 moved_sample: since, since, elapsed, fade: eff_fade, release: .None
                 svf: TptSvf.new(.Lowpass, FRAC_1_SQRT_2), obstruction_gain: 1.0f32, obstruction_cutoff: AUDIO_OPEN_HZ
-                itd_buf: Vec.filled<f32>(64u64, 0.0f32), itd_cur: 0u64, replaced: false, done: false
+                path: BankSpatialRenderer.new(s.scene, plan.spatial.controls, range,
+                    if plan.continuous { 1000.0f32 } else { bv3_arr(velocity).length() },
+                    if plan.continuous { 1000.0f32 } else { 60.0f32 })
+                fresh: true, replaced: false, done: false
             })
             s.starts += 1u64
         }
@@ -316,12 +380,17 @@ pub fn ContinuousStream.apply(mut s: ContinuousStream, move op: StreamOp) {
                 if matches {
                     s.voices[i].obstruction_gain = std.f32.clamp(gain, 0.0f32, 1.0f32)
                     s.voices[i].obstruction_cutoff = std.f32.clamp(cutoff_hz, AUDIO_AIR_FLOOR_HZ, AUDIO_OPEN_HZ)
+                    if s.spatial {
+                        let row: [f32; 4] = [s.voices[i].obstruction_gain, s.voices[i].obstruction_cutoff, 1.0f32, AUDIO_OPEN_HZ]
+                        s.voices[i].path.obstruct(s.cursor, row)
+                    }
                 }
             }
         }
         .Listener { ear, velocity, cut } => {
             s.ear = .Some(ear)
             s.ear_vel = if cut { [0.0f32;3] } else { velocity }
+            s.head = live_head(ear, s.ear_vel)
         }
         .Reset => {
             s.voices.clear()
@@ -384,30 +453,32 @@ priv fn ContinuousStream.step_sample_48k(mut s: ContinuousStream) {
 
         if s.voices[v].at is .Some(base_at) && s.ear is .Some(ear) {
             is_placed = true
-            let dt_mv = (if at > s.voices[v].moved_sample { at - s.voices[v].moved_sample } else { 0u64 }).to_f64() / 48000.0f64
-            let pos: [f64; 3] = [
-                base_at[0u64] + s.voices[v].velocity[0u64].to_f64() * dt_mv,
-                base_at[1u64] + s.voices[v].velocity[1u64].to_f64() * dt_mv,
-                base_at[2u64] + s.voices[v].velocity[2u64].to_f64() * dt_mv,
-            ]
-            let hf = heard_from(.Some(pos), .Some(ear), s.voices[v].range.to_f64())
-            let dx = (ear.eye[0u64] - pos[0u64]).to_f32()
-            let dy = (ear.eye[1u64] - pos[1u64]).to_f32()
-            let dz = (ear.eye[2u64] - pos[2u64]).to_f32()
-            let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
-            let dist_gain = if s.voices[v].spatial_em.model == .Range {
-                hf.gain.to_f32()
+            if s.spatial {
+                doppler = s.voices[v].follow(s.scene, s.head, ear.eye, base_at, at)
             } else {
-                s.voices[v].spatial_em.distance_gain(dist, s.voices[v].range)
-            }
-            spatial_gain = dist_gain * s.voices[v].obstruction_gain
-            spatial_pan = hf.pan.to_f32()
-            let air_cut = air_absorption_cutoff(dist, s.voices[v].spatial_em.air_scale * s.air_absorption)
-            let base_cut = if s.spatial { series_cutoff(air_cut, s.voices[v].obstruction_cutoff) } else { series_cutoff(hf.cutoff.to_f32(), s.voices[v].obstruction_cutoff) }
-            spatial_cutoff = base_cut
-            if dist > 0.001f32 && s.voices[v].spatial_em.doppler_scale > 0.0f32 {
-                let toward: [f32; 3] = [dx / dist, dy / dist, dz / dist]
-                doppler = doppler_ratio(s.speed_of_sound, s.voices[v].spatial_em.doppler_scale, toward, s.voices[v].velocity, s.ear_vel)
+                let dt_mv = (if at > s.voices[v].moved_sample { at - s.voices[v].moved_sample } else { 0u64 }).to_f64() / 48000.0f64
+                let pos: [f64; 3] = [
+                    base_at[0u64] + s.voices[v].velocity[0u64].to_f64() * dt_mv,
+                    base_at[1u64] + s.voices[v].velocity[1u64].to_f64() * dt_mv,
+                    base_at[2u64] + s.voices[v].velocity[2u64].to_f64() * dt_mv,
+                ]
+                let hf = heard_from(.Some(pos), .Some(ear), s.voices[v].range.to_f64())
+                let dx = (ear.eye[0u64] - pos[0u64]).to_f32()
+                let dy = (ear.eye[1u64] - pos[1u64]).to_f32()
+                let dz = (ear.eye[2u64] - pos[2u64]).to_f32()
+                let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                let dist_gain = if s.voices[v].spatial_em.model == .Range {
+                    hf.gain.to_f32()
+                } else {
+                    s.voices[v].spatial_em.distance_gain(dist, s.voices[v].range)
+                }
+                spatial_gain = dist_gain * s.voices[v].obstruction_gain
+                spatial_pan = hf.pan.to_f32()
+                spatial_cutoff = series_cutoff(hf.cutoff.to_f32(), s.voices[v].obstruction_cutoff)
+                if dist > 0.001f32 && s.voices[v].spatial_em.doppler_scale > 0.0f32 {
+                    let toward: [f32; 3] = [dx / dist, dy / dist, dz / dist]
+                    doppler = doppler_ratio(s.speed_of_sound, s.voices[v].spatial_em.doppler_scale, toward, s.voices[v].velocity, s.ear_vel)
+                }
             }
         }
 
@@ -420,33 +491,16 @@ priv fn ContinuousStream.step_sample_48k(mut s: ContinuousStream) {
         }
         let l = raw[0u64] * s.voices[v].gain * spatial_gain
         let r = raw[1u64] * s.voices[v].gain * spatial_gain
-        if is_placed {
-            if spatial_cutoff < AUDIO_OPEN_HZ - 1.0f32 {
-                let filt = s.voices[v].svf.process([l, r], spatial_cutoff)
-                l = filt[0u64]
-                r = filt[1u64]
-            }
-            if s.binaural {
-                // Structural ITD (up to ~0.65 ms = 31 samples) + equal-power ILD
-                let mono = (l + r) * 0.5f32
-                let cur = s.voices[v].itd_cur
-                s.voices[v].itd_buf[cur] = mono
-                let max_itd = 31.0f32
-                let delay_s = std.f32.abs(spatial_pan) * max_itd
-                let d0 = std.f32.floor(delay_s).to_u64()
-                let frac = delay_s - d0.to_f32()
-                let i0 = (cur + 64u64 - d0) % 64u64
-                let i1 = (cur + 64u64 - d0 - 1u64) % 64u64
-                let delayed = s.voices[v].itd_buf[i0] + frac * (s.voices[v].itd_buf[i1] - s.voices[v].itd_buf[i0])
-                s.voices[v].itd_cur = (cur + 1u64) % 64u64
-                let (pl, pr) = panned(if spatial_pan > 0.0f32 { delayed } else { mono }, if spatial_pan < 0.0f32 { delayed } else { mono }, spatial_pan)
-                l = pl
-                r = pr
-            } else {
-                let (pl, pr) = panned(l, r, spatial_pan)
-                l = pl
-                r = pr
-            }
+        if is_placed && s.spatial {
+            let bus = s.voices[v].bus
+            let (pair, _) = s.voices[v].path.frame(s.scene, [l, r], bus, .None, [], s.waves)
+            l = pair[0u64]
+            r = pair[1u64]
+        } else if is_placed {
+            let filt = s.voices[v].svf.process([l, r], spatial_cutoff)
+            let (pl, pr) = panned(filt[0u64], filt[1u64], spatial_pan)
+            l = pl
+            r = pr
         }
 
         let bslot = s.voices[v].bus.index() * 2u64
@@ -666,6 +720,7 @@ pub fn SoundBank.new(config_json: str) -> Result<SoundBank, str> {
         params: move p_clone, spatial: routing.spatial, binaural: routing.binaural
         speed_of_sound: routing.speed_of_sound, air_absorption: routing.air_absorption, limit: routing.voices
     })
+    if routing.spatial { stream.apply(.SpatialDefaults { emitter: routing.default_spatial }) }
     for i in 0u64..plans.len() {
         stream.apply(StreamOp.RegisterGraph { plan: plans[i].clone_plan() })
     }
@@ -826,6 +881,7 @@ pub fn SoundBank.mix(mut b: SoundBank, request_json: str) -> Result<BankMixResul
         params: move p_clone, spatial: b.routing.spatial, binaural: b.routing.binaural
         speed_of_sound: b.routing.speed_of_sound, air_absorption: b.routing.air_absorption, limit: b.routing.voices
     })
+    if b.routing.spatial { m.stream.apply(.SpatialDefaults { emitter: b.routing.default_spatial }) }
     for i in 0u64..b.plans.len() { m.stream.apply(StreamOp.RegisterGraph { plan: b.plans[i].clone_plan() }) }
     for i in 0u64..b.sample_names.len() {
         m.stream.apply(StreamOp.BindSample { name: b.sample_names[i].clone(), clip: b.sample_clips[i].clone_sample() })

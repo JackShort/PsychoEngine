@@ -1,0 +1,79 @@
+/// ER-194 compares the device mixer to the 48 kHz Rust audio::Stream of
+/// origin/main at f936ef664. Bank::adopt received these exact stereo samples,
+/// and a listener at the origin looking down -Z and one cue both start at
+/// sample zero. The dry control uses audio::render on the same finite graph.
+namespace sound
+
+priv fn er194_mix(position: Option<[f64; 3]>, moving: bool) -> Mixer {
+    let .Ok(bank) = move SoundBank.new("{\"graphs\":{\"specimen\":{\"duration\":0.55,\"gain\":1,\"fade\":0,\"nodes\":[{\"id\":\"s\",\"type\":\"sample\",\"file\":\"probe\"}],\"spatial\":{\"doppler\":0,\"distance\":{\"model\":\"inverse\",\"min\":1,\"max\":500,\"rolloff\":1}}}},\"graphMix\":{\"spatial\":{\"panning\":\"pan\",\"air\":0.32}}}") else { assert false; return mixer(48000.0f64, 0.0f32) }
+    let m = mixer(48000.0f64, 0.0f32)
+    m.exact = true
+    m.stream = move bank.stream
+    // 0.55 s of wide-band deterministic PCM. Leave the first 192 frames
+    // silent so the live start gate cannot affect the adopted clip.
+    let data = Vec.with_capacity<f32>(52800u64)
+    for i in 0u64..52800u64 {
+        data.push(if i < 384u64 { 0.0f32 } else { (((i * 419u64 + 17u64) % 1024u64).to_f32() - 512.0f32) / 4096.0f32 })
+    }
+    m.stream.apply(.BindSample { name: "probe", clip: Clip { channels: 2u64, rate: 48000.0f64, frames: 26400u64, data: move data } })
+    m.stream.apply(.Listener { ear: Ear.new([0.0f64; 3], [0.0f64, 0.0f64, -1.0f64]), velocity: [0.0f32; 3], cut: false })
+    m.stream.apply(.Start {
+        graph: "specimen", instance: "", voice_name: "v0", bus: .Ambient
+        gain: 1.0f32, pitch: 1.0f32, priority: 1u8, range: 32.0f32
+        at: position, velocity: if moving { [0.0f32, 0.0f32, -180.0f32] } else { [0.0f32; 3] }
+        start_sample: 0u64, elapsed: 0u32
+    })
+    move m
+}
+priv fn er194_render(mut m: Mixer, odd: bool) -> Vec<f32> {
+    let size = if odd { 24000u64 } else { 24576u64 }
+    let blocks: [u64; 6] = [37u64, 1u64, 127u64, 1111u64, 1263u64, 17u64]
+    let at = 0u64
+    let i = 0u64
+    let out = Vec.filled<f32>(size * 2u64, 0.0f32)
+    while at < size {
+        let n = std.num.min(size - at, if odd { blocks[i % 6u64] } else { 4096u64 })
+        m.render(mut out.items.slice_mut(at * 2u64, (at + n) * 2u64), 2u64)
+        at += n
+        assert m.delivered() == at && m.frame >= at && m.frame - at < PART
+        i += 1u64
+    }
+    move out
+}
+
+test "device spatial mix and delivered frames match the 48 kHz Rust stream" {
+    // FNV-1a of every little-endian f32 in the two runs per placement.
+    // Full requests use six 4,096-frame blocks. Odd requests end at 24,000,
+    // halfway through the final device block. The moving case crosses the
+    // open 20 kHz corner with Doppler disabled to isolate the cutoff sweep.
+    let cases: [str; 9] = ["dry", "near", "far", "axis", "rear", "off-axis", "edge", "left", "moving"]
+    let expected: [[str; 2]; 9] = [
+        ["69d454648a0770e4", "9400afded57e4735"],
+        ["685a989a105a1d63", "e63ce2ca2d3b1417"],
+        ["b8ae2e35d0828c77", "f58ac51ee330be7a"],
+        ["1ac1a87684eb8d91", "6e160d57312f381b"],
+        ["f75a0d82ef196c58", "a7f8f29591d09f8d"],
+        ["3cf23a4345606605", "f46d3abf8974da75"],
+        ["0e456723b69256c2", "35404f1f25560d20"],
+        ["22d72692433ad045", "26e072c04581637e"],
+        ["b548a029e22cec9e", "a0d36cf2aa59fba5"],
+    ]
+    let positions: [[f64; 3]; 9] = [
+        [0.0, 0.0, 0.0], [2.0, 0.0, -4.0], [100.0, 0.0, -200.0], [0.0, 0.0, -4.0],
+        [-7.0, 3.0, 4.0], [-2.0, 2.0, 0.0], [0.0, 0.0, -42.0], [-2.0, 0.0, -4.0], [2.0, 0.0, -4.0]
+    ]
+    for i in 0u64..9u64 {
+        for run in 0u64..2u64 {
+            let m = er194_mix(if i == 0u64 { .None } else { .Some(positions[i]) }, i == 8u64)
+            let chunks = Vec.new<Vec<f32>>()
+            chunks.push(er194_render(mut m, run == 1u64))
+            std.test.assert_eq(cases[i], fnv1a_f32_chunks(chunks.view_of()), expected[i][run])
+            if run == 1u64 {
+                assert m.delivered() == 24000u64 && m.frame == 24064u64
+                let rest = Vec.filled<f32>(128u64, 0.0f32)
+                m.render(mut rest, 2u64)
+                assert m.delivered() == 24064u64 && m.frame == 24064u64
+            }
+        }
+    }
+}

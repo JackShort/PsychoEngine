@@ -207,10 +207,14 @@ pub struct SpatialEmitter {
     pub rolloff: f32
     pub air_scale: f32
     pub doppler_scale: f32
+    /// Preserve which source controls were authored. Unspecified values inherit
+    /// the spatial mix, including a global distance model and ear geometry.
+    pub controls: BankEmitter
+    pub head_radius: f32
 }
 
 pub fn SpatialEmitter.default() -> SpatialEmitter {
-    SpatialEmitter { model: .Range, min_dist: 1.0f32, max_dist: 10000.0f32, rolloff: 1.0f32, air_scale: 1.0f32, doppler_scale: 1.0f32 }
+    SpatialEmitter { model: .Range, min_dist: 1.0f32, max_dist: 10000.0f32, rolloff: 1.0f32, air_scale: 1.0f32, doppler_scale: 1.0f32, controls: BankEmitter.default(), head_radius: 0.0875f32 }
 }
 
 pub fn SpatialEmitter.distance_gain(em: SpatialEmitter, dist: f32, range: f32) -> f32 {
@@ -259,6 +263,8 @@ pub fn doppler_ratio(speed_of_sound: f32, scale: f32, toward: [f32; 3], src_vel:
 priv fn parse_emitter(v: std.json.Value) -> SpatialEmitter {
     let em = SpatialEmitter.default()
     if !(v is .Object { .. }) { return em }
+    if BankEmitter.parse(v) is .Ok(controls) { em.controls = controls }
+    if sound_number(v, "headRadius") is .Some(x) { em.head_radius = std.f32.clamp(x.to_f32(), 0.05f32, 0.15f32) }
     let dist = sound_part(v, "distance")
     if dist is .Object { .. } {
         if sound_text(dist, "model") is .Some(m) { em.model = DistanceModel.named(m) }
@@ -403,7 +409,7 @@ pub fn parse_graph_mix(audio: std.json.Value) -> GraphMixConfig {
         cfg.spatial = value
     } else if sp is .Object { .. } {
         cfg.spatial = true
-        if sound_text(sp, "panning") is .Some(p) && p == "binaural" { cfg.binaural = true }
+        cfg.binaural = (sound_text(sp, "panning") ?? "binaural") == "binaural"
         if sound_number(sp, "speedOfSound") is .Some(c) { cfg.speed_of_sound = std.f32.clamp(c.to_f32(), 50.0f32, 2000.0f32) }
         if sound_number(sp, "air") is .Some(a) { cfg.air_absorption = std.f32.clamp(a.to_f32(), 0.0f32, 10.0f32) }
         cfg.default_spatial = parse_emitter(sp)
