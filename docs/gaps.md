@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-189. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-192. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,21 +18,25 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
+### ER-191 · Codex (Heralds of Destruction) · Rubble differs between strict asset cooks
+
+With the same source GLBs in 0.2.0-venom through cbb8e263d and the earlier Rust city, four of 567 level counts still differ by up to two triangles after the full damage payload and thresholds match. The first mismatching positions in an annex are in the rubble. Rust f44caceb2 uses a deterministic fourth root in destruction::rubble::profile. Compare with wr_profile in Venom which still calls a platform power function. Recheck against a fresh current Rust cook. Differences from historical files alone do not establish causation.
+
+### ER-190 · Codex (Heralds of Destruction) · Sparse browser samples read the wrong channel and transfer a full frame
+
+The 0.2.0-venom web/player.mjs Renderer.resolvedSamples path through cbb8e263d reads a full diagnostic frame, returns the wrong depth channel and accounts for only eight bytes per point. Compare a few requested points against the fourth component of the last presented HDR history in the Rust renderer. Move sample selection and layout into Venom, use sparse GPU copies and check measured transfer bytes, depth, bounds and order against a real rendered surface.
+
+### ER-189 · Codex (Heralds of Destruction) · Long web frames in a full city
+
+The 0.2.0-venom official browser export at 03b56abf7, before the latest simulation update, measured a median 486.6 ms per worker frame catching up 12 ticks at 960 × 540 compact. Renderer.draw took approximately 51 ms. Test the full 24,265 actor scene, 1,000 units in combat, after menu start, with and without manual flight. Profile the worker, simulation commands, transforms, scene submission, the GPU and browser presentation separately. Compare matched native and web runs with Rust. These are preliminary observations, not an identification of the bottleneck. Acceptance requires at least 60 FPS without reducing the workload or fidelity.
+
 ### ER-188 · Codex (Heralds of Destruction) · Slow first native pipeline creation
 
 The 0.2.0-venom Apple Dawn player at 03b56abf7 plus local bridge work took 89.879 s to start a cold run of the Capital. Native telemetry assigned 68.544 s to Metal pipeline preparation. Clear only a disposable run's shader caches, launch a release project and compare cold and warm player timings. Investigate targets/player-desktop and the pipeline setup in packages/render and ffi/wgpu/dawn for serial creation and redundant work. Verify the initial menu, first rendered battle, a warm restart and matching image quality. No reduced-quality startup preset. Timing attribution is provisional.
 
-### ER-187 · Codex (Heralds of Destruction) · Replacing a renderer loses menu lettering
-
-0.2.0-venom at 03b56abf7 plus the Apple Dawn player. Begin the level from the visible main menu, pause and inspect Resume. In the desktop battle the pause menu lost letters already used by the main menu. The interface atlas retains locations after the first GPU has consumed the dirty rectangles. The next renderer allocates a blank texture and receives only subsequent updates. Reupload resident pages into a fresh texture on creation in packages/render. Seven native interface checks and one render test pass locally. Confirm desktop and browser by reentering the paused menu after a level load.
-
 ### ER-186 · Codex (Heralds of Destruction) · Reduced model levels exceed their culling bounds
 
 With 0.2.0-venom through 0aa58e24f generate projected levels for a long armored machine and compare the combined bounds with every resident vertex. A far Bastion shell reaches 0.156 m past an extent taken from the original. Rust importers/model/prep/levels.rs grows the bound when installing a level. Check plugins/modeler/src/cook_levels.blood and extend the conservative bound across all levels before culling or saving. Verify ordered thresholds, primary vertices, material maps and edge-of-screen visibility.
-
-### ER-185 · Codex (Heralds of Destruction) · Fracture triangulation changes the simulation on a fresh import
-
-For Venom 0.2.0-venom feaaebedf and Rust 0.2.2 15d3a28f2, cook the same fractured buildings and run the first 600 ticks. Of 82 breakable tables, 55 differ. The original imported annex mesh and projected contours agree, but triangulation of three contours containing holes differs. Inspect the start vertex after joining a hole in the pe-math earcut path and the resulting part and link weights in destruction.breakable. In the full project this changed one floor landing and ten related observations. A diagnostic using the earlier tables restored all 915 checks, without identifying any script error. Reimport from original inputs, verify the complete set of hulls, replay the exported level and regression-test holes in isolation.
 
 ### ER-178 · Codex (Heralds of Destruction) · Browser runtime must share compiled policies with both native players
 
