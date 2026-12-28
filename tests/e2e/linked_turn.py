@@ -196,6 +196,8 @@ def main():
         app,game=install(client,work,args.roster,args.city,args.threaded)
         if args.threaded:
             assert (app/"player_bg.wasm").read_bytes() == (players/"target/client-threaded/player_bg.wasm").read_bytes()
+        if args.city:
+            subprocess.run(["node", ROOT/"tests/e2e/camera-query.mjs", app], check=True, timeout=180)
         verify(app,game,work,args.roster,args.profile)
 
 
