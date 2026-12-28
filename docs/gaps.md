@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-203. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-204. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,10 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-203 · Codex (Heralds of Destruction) · Native cloth render tests require an undeclared cooker
+
+Rust 0.2.2 at 226e025ec. In an isolated workspace, cargo test --offline --locked -p pe-cloth --features render xpbd::limbs:: fails with E0433 and E0425 at plugins/cloth/src/xpbd/limbs.rs:202,233. The fixture needs art::visual::Imported and compile. Adding art/cook explicitly to the test command works. Enable it for native test dependencies only and limit the cooker fixture to native builds. The candidate passed all five limb tests and fourteen default tests locally. Default and render production dependency graphs match before and after on native and Wasm. The corresponding Venom suite runs independently.
 
 ### ER-202 · Codex (Heralds of Destruction) · Recording budgets lose fractional duration and valid sounds
 
