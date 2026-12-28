@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-243. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-245. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,17 +18,17 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
-### ER-242 · Codex (Heralds of Destruction) · Match material budget costs for folded constants and aggregate constructors
+### ER-244 · Codex (Heralds of Destruction) · Venom desktop reader rejects compressed-only exports
 
-Rust 0.2.2 and Venom 0.2.0 at 0d0bea5a0, material.validate on a translucent unlit surface starting with `var o = oe_surface(p);` and ending with `return o;`. Put `let d=mix(1.,2.,0.25f); o.opacity=d;` between them. Rust reports 25 pixel operations and Venom 17. With `let m=mat2x2f(1.,2.,3.,4.); o.opacity=(m*p.uv).x;` the counts are 24 and 22. Also test normalized constant vectors and branch-local initializers. Eight city materials remain affected after correcting ER-236. Adjust shader_semantics.blood to follow the evaluated operations in the Rust compiler. Verified locally against 40 real surfaces including named resources and 80 validation cases.
+Venom 0.2.0 at 0d0bea5a0. Load a spatial package whose pinned page.mesh is distributed solely as a 19-byte Brotli stream with 1,048,576 decoded bytes through PackManifest.read and PackManifest.load. Even when the encoded and plain sizes and hashes agree, packages/art/src/pack_files.blood rejects only_packed with Unsupported compressed file. Rust's render bundle reader handles compressed-only members and both native-player guides promise these can stay compressed. Check every native opener and use the engine's codec backend without adding platform dependencies to art. Validate both hashes, output bounds, fallback and invalid data in tests.
+
+### ER-243 · Codex (Heralds of Destruction) · Standard Metal quality exceeds the fragment storage buffer limit
+
+Venom 0.2.0 on Apple M3 Max, The Capital 6212245c84a831d83702. Launch directly at --profile standard --size 640x360 with an empty data directory or select standard from compact. The first path fails before first presentation with 38 validation errors ending in pipeline 279 requesting 11 fragment storage buffers on a device permitting 10. The same failure reproduced independently before and after the menu fix. Check the shared renderer layouts and requested device limits in both engines before assigning cause. Compact starts, but a working high quality profile is required and disabling rendering features is not an acceptable fix.
 
 ### ER-241 · Codex (Heralds of Destruction) · Continuous collision detection causes divergent ragdoll motion
 
 Rust 0.2.2 and Venom 0.2.0, Remnant seed 731, 561 entities. Enable Body.ccd on the 16 layer-2 dynamic sections before running the same commands in both players. In two shipped web builds the right foot diverges by 0.060 mm at tick 2 and the right hand by 287 mm at tick 240. Without CCD the corresponding maximum translation differences stay below 0.0001 mm. Reproduced on native Venom 0d0bea5a0 at tick 2 and the same physics sources in Rust 1a87e0b3e. Compare the engine physics step and island solver in both implementations, including time of impact and contact ordering. Root cause under investigation. The existing release uses its ordinary discrete contacts.
-
-### ER-240 · Codex (Heralds of Destruction) · Venom desktop reloads a whole scene on an unchanged quality request
-
-Venom 0.2.0 at 7017ec6db with the linked 1,000-unit city, also present at 0d0bea5a0. Open a clean profile with --profile compact, wait 12 menu frames and begin a game whose menu selects compact. The recorded Begin step took 3,129 ms in script and another 3,123 ms in encode. Seeding only the compact quality in settings-v1 reduced this to 10 ms and 157 ms. Seeding only video did not help. Rust desktop 0.2.2 already checks the active quality. Venom targets/player-desktop/src/desktop_host.blood enqueues a reload even for the current tier. play_project.blood also needs consistent application of pending tier changes in its ordinary window loop. Compare clean, preselected and changed profiles after the engine fix, retaining manual overrides and queued requests.
 
 ### ER-239 · Codex (Heralds of Destruction) · Investigate ownership of oversized virtual texture pages
 
@@ -37,14 +37,6 @@ Rust 0.2.2 e079f9775 and Venom 0.2.0 7017ec6db. Inspect repeated requests in web
 ### ER-238 · Codex (Heralds of Destruction) · Investigate two long first-pass render stalls in The Capital
 
 Rust 0.2.2 dfcc68e55 plus local film, shader, input and admission changes. Open the sealed 1,000-unit guided flight (seed 1, scale 1, 1280×800, 90 cap) on M3 Max. Near ticks 195 and 421, native encode took 1,756 and 1,686 ms. In Chrome, near 197 and 423, encode took 1,870 and 1,936 ms. A second pass missed these multi-second stalls. Other activity overlapped part of the first run, so isolate late resource preparation, pipelines and scene changes in crates/render and packages/render before assigning cause. Check startup, wide, route, manual turns and both players from a fresh cache. A warm repeat alone is insufficient.
-
-### ER-237 · Codex (Heralds of Destruction) · Browser checks reject desktop staging but can allow broken clients
-
-Rust 0.2.2 b0fa19f7c. Use a matched native player and a web client predating pe_display_catalog. Both pe export --target native and the native budget service request fail during temporary web packing. Conversely a present-day client missing a required import can pass the web checks then fail with LinkError. Reproduced with the shipping CLI, including a commented-out SoundPlayer declaration and wrong clock arity. Check crates/engine/src/pack_client.rs, jobs.rs and pack.rs. Local candidate keeps desktop artifacts independent, enforces actual contracts on web builds and is under test in both ports. Rebuild every paired wrapper and module for now.
-
-### ER-236 · Codex (Heralds of Destruction) · Short-circuit WGSL budgets diverge
-
-Rust 0.2.2 through dfcc68e55 and Venom 0.2.0 through 7017ec6db with local void and return fixes. Pass a surface assigning `o.opacity=select(0.0,1.0,(p.position.x > 0.0) && (p.position.x > 1.0));` between initialization and return of `o` to the shipping material.validate. The paired test estimates 31 vs 29 operations, or 32 vs 29 with OR. The atlas in The Capital is 15,636 vs 15,600 despite identical shader fingerprints. Investigate binary handling in packages/engine/src/shader_semantics.blood and shader_ir.blood against Naga control flow. No workaround in the game. Verify chained expressions, nested branches, effects and a full material differential.
 
 ### ER-215 · Codex (Heralds of Destruction) · Linked browser worker snapshot costs can slow the game clock
 
