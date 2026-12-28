@@ -211,6 +211,7 @@ priv fn Project.checked(project: Project, library: MaterialLibrary, mut issues: 
         })
     }
     let list = "scenes/${project.game.scene}: entities"
+    if !project.uses_scene_graph() { check_bodies(project.scene, list, mut issues) }
     for i in 0u64..project.scene.entities.len() {
         let e = project.scene.entities[i]
         if e.gas is .Some(gas) {
@@ -630,7 +631,6 @@ priv fn read_scene_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec
         }
     }
     check_parents(s, f.path, mut f.found)
-    check_bodies(s, f.path, mut f.found)
     f.path = move base
     s.prefabs = read_prefabs(mut f)
     s.instances = read_instances(mut f)
@@ -1055,7 +1055,17 @@ priv fn read_camera(move f: Fields, mut issues: Vec<Issue>) -> CameraSpec {
     c
 }
 
-/// What the bodies of a scene need from each other: nothing moves a child but its parent.
+/// SDK v2 enables a live hierarchy. Earlier projects opt in with sceneGraph.
+pub fn Project.uses_scene_graph(project: Project) -> bool {
+    let .Some(play) = project.game.play else { return false }
+    let .Some(text) = play.sdk_json else { return false }
+    let sdk = std.json.Cursor.new(text)
+    let enabled = sdk.bool_or("sceneGraph", false) catch { _ => false }
+    let version = sdk.i64_or("version", 1i64) catch { _ => 1i64 }
+    enabled || version >= 2i64
+}
+
+/// Without the live hierarchy only fixed colliders belong on scene children.
 /// Full CCD / shape / surface / plane / ragdoll / hitRegions validation is delegated to `Physics`.
 priv fn check_bodies(s: SceneData, path: str, mut issues: Vec<Issue>) {
     for i in 0u64..s.entities.len() {

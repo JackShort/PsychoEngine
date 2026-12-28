@@ -1,0 +1,179 @@
+/// The orders and checkpoints in crates/world/src/arcade/flight_tests.rs.
+/// Use the real gameplay input path, not manual edits to a live pose.
+namespace world
+
+priv const SHELL_KINEMATIC: str = r#","Body":{"kind":"kinematic","shape":{"type":"box","halfExtents":[0.5,0.5,0.5]},"terrain":false}"#
+
+priv fn launch_actor(orders: [(u32, str)], parts: str, parent: bool) -> Result<Run<VenomScriptModule, NoPlugins>, str> {
+    let play = if parent { r#"{"sdk":{"version":1,"sceneGraph":true}}"# } else { "{}" }
+    let game = r#"{"schema":1,"id":"launch","name":"Launch","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{},"terrain":{"form":"flat"},"play":"#
+    game.push(play)
+    game.push("}")
+    let stage = if parent { r#"{"id":"mount","name":"Mount","components":{"Transform":{}}},"# } else { "" }
+    let link = if parent { r#""parent":"mount","# } else { "" }
+    let scene = r#"{"schema":1,"scene":"main","entities":["#
+    scene.push(stage)
+    scene.push(r#"{"id":"shell","name":"Shell","#)
+    scene.push(link)
+    scene.push(r#""components":{"Driver":{"receive":false},"Transform":{"translation":[1,10,2]}"#)
+    scene.push(parts)
+    scene.push(r#"}},{"id":"camera","name":"Camera","components":{"Transform":{"translation":[9,5,6]},"Camera":{"target":[0,5,6],"fov":45}}}]}"#)
+    let source = r##"
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0)
+"##
+    for i in 0u64..orders.len() {
+        let (tick, change) = orders[i]
+        let data = "{\"actors\":{\"shell\":${change}}}"
+        source.push("    if tick == ${tick} { return .Ok(${std.json.encode(data)}) }\n")
+    }
+    source.push("    return .Ok(\"{}\")\n}\n")
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene)
+    let _ = texts.scripts.insert("game", source.clone())
+    let reading = read_project_playable(texts)
+    if !reading.issues.is_empty() { return .Err("${reading.issues[0u64].path} ${reading.issues[0u64].message}") }
+    Run.start(reading.project, source, VenomScriptModule.for_script(source, "game"), 1u32)
+}
+
+priv fn flight_shell(run: Run<VenomScriptModule, NoPlugins>, ticks: u32) -> Result<ActorPose, str> {
+    let .Some(pose) = run.state.play.poses.get_view("shell") else { return .Err("missing shell at ${ticks}") }
+    .Ok(pose.clone_pose())
+}
+
+priv fn near_flight(actual: [f32; 3], want: [f32; 3]) -> bool {
+    for k in 0u64..3u64 { if std.f32.abs(actual[k] - want[k]) >= 0.001f32 { return false } }
+    true
+}
+
+priv fn flight_axis(pose: ActorPose, axis: pe_math.Vec3) -> [f32; 3] {
+    pe_math.Quat.from_array(pose.at.rotation).mul_vec3(axis).to_array()
+}
+
+test "flight orders: a thrown actor follows acceleration, spins and puts away light and smoke" {
+    let order = r#"{"snap":true,"flight":{"velocity":[6,3,0],"acceleration":[0,-9.8,0],"seconds":1,"spin":[0,0,2],"hide":true}}"#
+    let effects = r##","Light":{"color":"#ffffff","lumens":90,"radius":5},"Emitter":{"kind":"smoke","color":"#ff8800","rate":12}"##
+    let .Ok(run) = launch_actor([(1u32, order)], effects, false) else { assert false; return }
+    assert run.step_n(1u32) is .Ok(_)
+    assert flight_shell(run, 1u32) is .Ok(start) && near_flight(start.at.translation, [1.0f32, 10.0f32, 2.0f32])
+    assert run.step_n(30u32) is .Ok(_)
+    let .Ok(middle) = flight_shell(run, 31u32) else { assert false; return }
+    assert near_flight(middle.at.translation, [4.0f32, 10.275f32, 2.0f32])
+    assert near_flight(flight_axis(middle, pe_math.vec3(1.0f32, 0.0f32, 0.0f32)), [0.5403023f32, 0.84147096f32, 0.0f32])
+    assert middle.visible && run.state.play.runtime.flights.len() == 1u64
+    assert run.snapshot_json().contains("\"flights\":{\"shell\":{\"curve\":")
+    assert run.step_n(30u32) is .Ok(_)
+    let .Ok(end) = flight_shell(run, 61u32) else { assert false; return }
+    assert near_flight(end.at.translation, [7.0f32, 8.1f32, 2.0f32])
+    assert !end.visible && end.light is .Some(l) && l.lumens == 0.0f32
+    assert end.emitter is .Some(e) && e.rate == 0.0f32
+    assert run.state.play.runtime.flights.is_empty() && !run.snapshot_json().contains("\"flights\"")
+}
+
+test "flight orders: a curve faces its way or the camera, with offsets in the moving frame" {
+    let way = r#"{"flight":{"curve":[[0,5,0],[0,5,4],[0,5,8],[0,5,12]],"seconds":2,"face":"way","offset":[0,0,-1],"spin":[0,0,3]}}"#
+    let camera = r#"{"flight":{"curve":[[0,5,0],[0,5,4],[0,5,8],[0,5,12]],"seconds":2,"face":"camera"}}"#
+    let .Ok(along) = launch_actor([(1u32, way)], "", false) else { assert false; return }
+    assert along.step_n(61u32) is .Ok(_)
+    let .Ok(a) = flight_shell(along, 61u32) else { assert false; return }
+    assert near_flight(a.at.translation, [0.0f32, 5.0f32, 5.0f32])
+    assert near_flight(flight_axis(a, pe_math.vec3(0.0f32, 0.0f32, 1.0f32)), [0.0f32, 0.0f32, 1.0f32])
+    let .Ok(turned) = launch_actor([(1u32, camera)], "", false) else { assert false; return }
+    assert turned.step_n(61u32) is .Ok(_)
+    let .Ok(b) = flight_shell(turned, 61u32) else { assert false; return }
+    assert near_flight(b.at.translation, [0.0f32, 5.0f32, 6.0f32])
+    assert near_flight(flight_axis(b, pe_math.vec3(0.0f32, 1.0f32, 0.0f32)), [0.0f32, 0.0f32, -1.0f32])
+    assert near_flight(flight_axis(b, pe_math.vec3(0.0f32, 0.0f32, 1.0f32)), [1.0f32, 0.0f32, 0.0f32])
+}
+
+test "flight orders: hold, resume, cancel, override and replay" {
+    let way = r#"{"flight":{"velocity":[6,0,0],"seconds":4}}"#
+    let orders = [
+        (1u32, way.clone()),
+        (31u32, r#"{"translation":[1,10,2],"flight":{"velocity":[6,0,0],"seconds":4,"at":0.5,"hold":true}}"#),
+        (61u32, r#"{"translation":[1,10,2],"flight":{"velocity":[6,0,0],"seconds":4,"at":0.5}}"#),
+        (91u32, r#"{"flight":null}"#),
+        (121u32, way.clone()),
+        (131u32, r#"{"flight":{"hold":true}}"#),
+        (141u32, r#"{"flight":{"hold":false}}"#),
+        (151u32, r#"{"translation":[0,0,0]}"#),
+    ]
+    let .Ok(run) = launch_actor(orders, "", false) else { assert false; return }
+    for (ticks, x) in [(31u32, 4.0f32), (29u32, 4.0f32), (30u32, 6.9f32), (30u32, 6.9f32), (20u32, 7.9f32), (10u32, 8.8f32), (30u32, 0.0f32)] {
+        assert run.step_n(ticks) is .Ok(_)
+        let .Ok(shell) = flight_shell(run, run.state.tick) else { assert false; return }
+        assert std.f32.abs(shell.at.translation[0u64] - x) < 0.02f32
+    }
+    assert run.state.play.runtime.flights.is_empty()
+    let digest = run.digest()
+    assert run.seek(134u32) is .Ok(_)
+    assert run.snapshot_json().contains("\"hold\":true")
+    assert run.seek(180u32) is .Ok(replayed) && replayed == digest
+}
+
+test "flight orders: save, restore and carry a kinematic body" {
+    let order = r#"{"flight":{"velocity":[6,0,0],"seconds":2}}"#
+    let .Ok(run) = launch_actor([(1u32, order.clone())], SHELL_KINEMATIC, false) else { assert false; return }
+    assert run.step_n(31u32) is .Ok(_)
+    let .Ok(shell) = flight_shell(run, 31u32) else { assert false; return }
+    assert near_flight(shell.at.translation, [4.0f32, 10.0f32, 2.0f32])
+    assert run.state.play.physics.pose("shell") is .Some(b) && near_flight(b.translation, shell.at.translation)
+    let .Ok(again) = launch_actor([(1u32, order)], SHELL_KINEMATIC, false) else { assert false; return }
+    assert again.restore_text(run.recording_text()) is .Ok(_)
+    std.test.assert_eq("mid-flight checkpoint", again.snapshot_json(), run.snapshot_json())
+    assert run.step_n(80u32) is .Ok(_) && again.step_n(80u32) is .Ok(_)
+    std.test.assert_eq("flight continued", again.digest(), run.digest())
+}
+
+test "flight orders: kinematic jumps beyond sweep speed also work under a parent" {
+    let first = r#"{"flight":{"curve":[[0,5,0],[20000,5,0],[40000,5,0],[60000,5,0]],"seconds":0.1}}"#
+    let second = r#"{"flight":{"curve":[[900,5,0],[901,5,0],[902,5,0],[903,5,0]],"seconds":0.1,"at":0.05}}"#
+    for kind in 0u64..2u64 {
+        let want = if kind == 0u64 { [0.0f32, 10000.0f32, 60000.0f32] } else { [901.5f32, 902.0f32, 903.0f32] }
+        for parent in [false, true] {
+            let order = if kind == 0u64 { first.clone() } else { second.clone() }
+            let launched = launch_actor([(1u32, order)], SHELL_KINEMATIC, parent)
+            let run = match move launched {
+                .Ok(r) => move r
+                .Err(why) => { std.test.assert_eq("launch under parent ${parent}: ${why}", why, "ok"); return }
+            }
+            for i in 0u64..3u64 {
+                let n = if i == 2u64 { 8u32 } else { 1u32 }
+                if run.step_n(n) is .Err(why) {
+                    std.test.assert_eq("step ${i} parent ${parent}: ${why}", why, "ok")
+                    return
+                }
+                let .Ok(p) = flight_shell(run, run.state.tick) else { assert false; return }
+                let .Some(body) = run.state.play.physics.pose("shell") else { assert false; return }
+                assert near_flight(p.at.translation, body.translation)
+                assert std.f32.abs(p.at.translation[0u64] - want[i]) < 0.1f32
+            }
+        }
+    }
+}
+
+test "flight orders: reject malformed or conflicting orders without committing any actor" {
+    let dynamic = r#","Body":{"kind":"dynamic","shape":{"type":"box","halfExtents":[0.5,0.5,0.5]},"terrain":false}"#
+    let rows = [
+        (r#"{"seconds":1}"#, "either a curve"),
+        (r#"{"velocity":[1,0,0]}"#, "needs seconds"),
+        (r#"{"velocity":[1,0,0],"seconds":0}"#, "flight.seconds"),
+        (r#"{"velocity":[1,0,0],"seconds":1,"at":2}"#, "flight.at"),
+        (r#"{"velocity":[1000000,0,0],"seconds":1}"#, "leaves the world"),
+        (r#"{"velocity":[1,0,0],"seconds":1,"way":1}"#, "unknown field"),
+        (r#"{"velocity":[1,0,0],"seconds":1,"spin":[1001,0,0]}"#, "leaves the world"),
+        (r#"{"velocity":[1,0,0],"seconds":1,"face":"up"}"#, "flight.face"),
+        (r#"{"curve":[[1,2,3]],"seconds":1}"#, "flight.curve"),
+        (r#"{"velocity":[1,0,0],"seconds":1}"#, "dynamic Body"),
+    ]
+    for i in 0u64..rows.len() {
+        let order = "{\"translation\":[4,4,4],\"flight\":${rows[i].0}}"
+        let extra = if i + 1u64 == rows.len() { dynamic.clone() } else { "" }
+        let .Ok(run) = launch_actor([(1u32, order)], extra, false) else { assert false; return }
+        let before = run.digest()
+        let .Err(reason) = run.step() else { assert false; return }
+        if !reason.contains(rows[i].1) { std.test.assert_eq("failed order ${i} ${reason}", reason, rows[i].1) }
+        assert run.state.tick == 0u32 && run.digest() == before
+    }
+}

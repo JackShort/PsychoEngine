@@ -583,6 +583,8 @@ fn arcade_merge_json_objs(base_v: std.json.Value, over_v: std.json.Value) -> std
 /// Component and behavior defaults are identical on initial spawn, cell
 /// activation and level changes. Read the schemas once per admitted batch.
 struct ActorSetup {
+    scene_graph: bool
+    parents: std.Set<str>
     comp_defaults: pe_codec.SortedMap<str>
     beh_state_defaults: pe_codec.SortedMap<str>
     beh_param_defaults: pe_codec.SortedMap<str>
@@ -624,7 +626,16 @@ fn ActorSetup.read(project: Project, mut sdk: SdkStore) -> ActorSetup {
         }
     }
 
-    ActorSetup { comp_defaults: move comp_defaults, beh_param_defaults: move beh_param_defaults,
+    // A graph actor needs a world pose even when it is a transform-only
+    // parent or child. Collect parents once before admitting the batch.
+    let scene_graph = project.uses_scene_graph()
+    let parents = std.Set.new<str>()
+    if scene_graph {
+        for i in 0u64..project.scene.entities.len() {
+            if project.scene.entities[i].parent is .Some(id) { let _ = parents.insert(id.clone()) }
+        }
+    }
+    ActorSetup { scene_graph, parents: move parents, comp_defaults: move comp_defaults, beh_param_defaults: move beh_param_defaults,
         beh_state_defaults: move beh_state_defaults, enabled }
 }
 
@@ -638,7 +649,7 @@ fn ActorSetup.instantiate(mut setup: ActorSetup, e: Entity, wp: Presentation) ->
     }
     let is_pooled = !(pool_name is .None)
     if is_pooled { setup.enabled = true }
-    let pose: Option<ActorPose> = if e.has_pose() {
+    let pose: Option<ActorPose> = if e.has_pose() || (setup.scene_graph && (e.parent is .Some(_) || setup.parents.contains(e.id))) {
         let pose = ActorPose.new(wp)
         let hidden = is_pooled || (match e.driver { .Some(d) => d.hidden, .None => false })
         pose.visible = !hidden && (match e.visual { .Some(v) => v.visible, .None => true })
@@ -790,7 +801,7 @@ priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
         }
         sdk.register_actor(move actor)
         if bodies && e.body is .Some(b) {
-            if !(e.parent is .None) && !(b.kind is .Static) { return .Err("${e.id}: Body belongs on scene roots") }
+            if !setup.scene_graph && !(e.parent is .None) && !(b.kind is .Static) { return .Err("${e.id}: Body belongs on scene roots") }
             phys.insert(e.id, b, wp.translation, wp.rotation)?
             if is_pooled {
                 let _ = phys.apply(e.id, .Enabled { enabled: false })
@@ -913,6 +924,7 @@ pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, plugins: pe_plugin.Plu
     push_poses_json(mut jb, a.poses)
     jb.push_raw(",\"previous\":")
     push_poses_before_json(mut jb, a.poses)
+    a.runtime.append_flights(mut jb)
     jb.push_raw(",\"hits\":")
     jb.push_raw(a.hits_json)
     if a.sdk_on {
@@ -2517,7 +2529,7 @@ fn Arcade.step_post_scripts<P: PluginSet>(
     a.metrics.cut("cpu.poses")
     a.carry_out_navigation(mut plugins, at)?
     a.metrics.cut("cpu.navigation")
-    a.carry_out_actors()?
+    a.carry_out_actors(tick)?
     if !animation_locked { a.runtime.step_animation_subsystems(mut a.poses) }
 
     a.metrics.cut("cpu.actorChanges")
@@ -2925,6 +2937,7 @@ pub fn Arcade.stream_tick(mut a: Arcade, project: Project, tick: u32, mut events
             a.navigation = .Some(move agents)
         }
         a.runtime.shift_decals([-dx, -dy, -dz])
+        a.shift_flights([-dx, -dy, -dz])
         lv.frame_shift = [lv.frame_shift[0u64] + shift.x, lv.frame_shift[1u64] + shift.y, lv.frame_shift[2u64] + shift.z]
         // Shift camera
         a.camera.eye = [a.camera.eye[0u64] - dx, a.camera.eye[1u64] - dy, a.camera.eye[2u64] - dz]

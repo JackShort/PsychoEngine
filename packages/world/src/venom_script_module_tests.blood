@@ -127,9 +127,18 @@ pub fn step(state: str, input: str) -> Result<str, str> {
     // The dynamic body keeps its impulse. A separate capsule walks.
     let game_play = game.replace("\"play\":{", "\"play\":{\"navigation\":{\"bounds\":[-6,-6,6,6],\"cell\":0.5},")
     let actor_scene = scene.replace("\"entities\":[", r#""entities":[{"id":"walker","name":"Walker","components":{"Transform":{"translation":[-4,0.9,-3]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}},"#)
-    let script = conflicting.replace(r#"\"hero\":{\"navigate\""#, r#"\"walker\":{\"navigate\""#)
+    let malformed = conflicting.replace(r#"\"hero\":{\"navigate\""#, r#"\"walker\":{\"navigate\""#)
         .replace(r#"\"acceptance\":0.4},\"flight\""#, r#"\"acceptance\":0.4}},\"hero\":{\"flight\""#)
-    let proj = vm_test_project(game_play, actor_scene, script)
+    let bad_order = vm_test_project(game_play, actor_scene, malformed)
+    let .Ok(refused) = Run.start(bad_order, malformed, VenomScriptModule.for_script(malformed, "game"), 3u32) else { assert false; return }
+    let d0 = refused.digest()
+    let .Err(fault) = refused.step() else { assert false; return }
+    assert fault.contains("flight.thrust") && fault.contains("unknown field")
+    assert refused.state.tick == 0u32 && refused.digest() == d0
+    let script = malformed.replace(r#"\"hero\":{\"flight\":{\"thrust\":2.5},"#,
+        r#"\"shell\":{\"flight\":{\"velocity\":[2.5,0,0],\"seconds\":1}},\"hero\":{"#)
+    let with_shell = actor_scene.replace("\"entities\":[", r#""entities":[{"id":"shell","name":"Shell","components":{"Transform":{},"Driver":{}}},"#)
+    let proj = vm_test_project(game_play, with_shell, script)
     let .Ok(run) = Run.start(proj, script, VenomScriptModule.for_script(script, "game"), 3u32) else { assert false; return }
 
     // Tick 1: verify every single ActorChange field took effect
@@ -173,8 +182,8 @@ pub fn step(state: str, input: str) -> Result<str, str> {
     let .Some(walker) = nav.followers.get_view("walker") else { assert false; return }
     assert walker.goal.speed == 14.0f32 && walker.goal.acceptance == 0.4f32
     assert run.state.play.physics.pose("walker") is .Some(p) && p.translation[0u64] > -4.0f32
-    let flt_str = run.state.play.runtime.flights.get_cloned("hero") ?? ""
-    assert flt_str.contains("\"thrust\":2.5")
+    let .Some(flight) = run.state.play.runtime.flights.get_view("shell") else { assert false; return }
+    assert flight.since == 1u32 && flight.seconds == 1.0f32 && flight.curve[3u64][0u64] == 2.5f32
     // Mass changed to 5 + impulse [10, 0, 0] -> velocity x == 2.0 -> moved > 0 in tick 1!
     let .Some(hero_bp) = run.state.play.physics.pose("hero") else { assert false; return }
     assert hero_bp.velocity[0u64] > 1.5f32 && hero_bp.translation[0u64] > 0.01f32

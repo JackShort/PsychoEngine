@@ -197,7 +197,7 @@ fn Arcade.carry_out_camera(mut a: Arcade) {
 /// Carries out the changes of all actors in the order of their names, whoever asked first. So a
 /// run does not depend on which script ran first. Propagates parent-child `locals` transforms
 /// immediately afterwards (`origin/main:crates/world/src/arcade.rs::propagate_transforms`).
-fn Arcade.carry_out_actors(mut a: Arcade) -> Result<(), str> {
+fn Arcade.carry_out_actors(mut a: Arcade, tick: u32 = 0u32) -> Result<(), str> {
     let wishes = std.mem.replace(mut a.wishes, TickWishes.new())
     let order = Vec.with_capacity<u64>(wishes.actors.len())
     let names = Vec.with_capacity<str>(wishes.actors.len())
@@ -217,11 +217,15 @@ fn Arcade.carry_out_actors(mut a: Arcade) -> Result<(), str> {
                 wishes.changes[i].seconds = .None
             }
         }
+        if a.start_flight(names[i], tick, mut wishes.changes[i]) is .Err(why) {
+            return .Err("actors.${names[i]}: ${why}")
+        }
         if wishes.changes[i].snap { let _ = snapped.insert(names[i].clone()) }
         if a.change_actor(wishes.actors[i], wishes.changes[i]) is .Err(why) {
             return .Err("actors.${names[i]}: ${why}")
         }
     }
+    a.fly(tick)?
     if !a.hierarchy.is_empty() {
         a.propagate_transforms(snapped)?
     }
@@ -278,7 +282,10 @@ pub fn Arcade.propagate_transforms(mut a: Arcade, snapped: std.Set<str>) -> Resu
             match a.physics.entries[bplace].body.kind {
                 .Kinematic => {
                     if is_snap { a.physics.apply(cid, .Teleport { translation: wt, rotation: wq })? }
-                    else if moved { a.physics.apply(cid, .KinematicTarget { translation: wt, rotation: wq })? }
+                    else if moved {
+                        let action = a.physics.lead(cid, wt, wq)
+                        a.physics.apply(cid, action)?
+                    }
                 }
                 .Static => {
                     if is_snap || moved { a.physics.apply(cid, .Teleport { translation: wt, rotation: wq })? }
@@ -369,9 +376,6 @@ fn Arcade.change_actor(mut a: Arcade, actor: u64, c: ActorChange) -> Result<(), 
     if c.materials_json is .Some(mj) {
         apply_actor_materials_json(mut a.runtime.actor_materials, id, mj)?
     }
-    if c.flight_json is .Some(fj) {
-        let _ = a.runtime.flights.insert(id.clone(), fj.clone())
-    }
     let at = pose.at
     let visible = pose.visible
     a.poses.set(id, move pose)
@@ -397,7 +401,8 @@ fn Arcade.change_actor(mut a: Arcade, actor: u64, c: ActorChange) -> Result<(), 
     let (has_body, place) = a.physics.find_body(id)
     if !parented && has_body && (!(c.translation is .None) || !(c.rotation is .None)) {
         if a.physics.entries[place].body.kind is .Kinematic && !c.snap {
-            a.physics.apply(id, .KinematicTarget { translation: at.translation, rotation: at.rotation })?
+            let action = a.physics.lead(id, at.translation, at.rotation)
+            a.physics.apply(id, action)?
         } else if c.translation is .None {
             a.physics.apply(id, .Rotation { rotation: at.rotation })?
         } else {

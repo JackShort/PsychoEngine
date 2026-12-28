@@ -1,0 +1,297 @@
+/// A flight is an order sent once. Its control points, clock and orientation
+/// persist with the world, so a held actor can resume on the same curve.
+namespace world
+
+@derive(Copy, Eq)
+pub enum FlightFace { Way, Camera }
+
+@derive(Copy, Eq)
+pub struct Flight {
+    pub curve: [[f32; 3]; 4]
+    pub seconds: f32
+    pub at: f32
+    pub since: u32
+    pub hold: bool
+    pub face: Option<FlightFace>
+    pub rotation: [f32; 4]
+    pub spin: [f32; 3]
+    pub offset: [f32; 3]
+    pub hide: bool
+}
+
+@derive(Copy)
+priv struct FlightOrder {
+    curve: Option<[[f32; 3]; 4]>
+    velocity: Option<[f32; 3]>
+    acceleration: Option<[f32; 3]>
+    seconds: Option<f32>
+    at: Option<f32>
+    hold: Option<bool>
+    face: Option<FlightFace>
+    spin: [f32; 3]
+    offset: [f32; 3]
+    hide: bool
+}
+
+priv fn FlightOrder.read(raw: str) -> Result<FlightOrder, str> {
+    let issues = Vec.new<Issue>()
+    let .Some(open) = Fields.of_text(raw, "flight", mut issues) else { return .Err("flight needs an object") }
+    let f = move open
+    let curve: Option<[[f32; 3]; 4]> = .None
+    if f.maybe("curve") is .Some(points) {
+        let rows = [[0.0f32; 3]; 4]
+        if fill_triples(points, mut rows) { curve = .Some(rows) }
+        else { f.issue("curve", "expected four points of three numbers each") }
+    }
+    let face: Option<FlightFace> = .None
+    if f.maybe_text("face") is .Some(name) {
+        if name == "way" { face = .Some(.Way) }
+        else if name == "camera" { face = .Some(.Camera) }
+        else { f.issue("face", "expected way or camera") }
+    }
+    let order = FlightOrder {
+        curve
+        velocity: f.maybe_triple("velocity")
+        acceleration: f.maybe_triple("acceleration")
+        seconds: f.maybe_number("seconds")
+        at: f.maybe_number("at")
+        hold: f.maybe_flag("hold")
+        face
+        spin: f.triple("spin", [0.0f32; 3])
+        offset: f.triple("offset", [0.0f32; 3])
+        hide: f.flag("hide", false)
+    }
+    f.end([], mut issues)
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    .Ok(order)
+}
+
+/// Express constant acceleration in the same cubic basis as an authored curve.
+/// The sequence of f32 operations matches the reference game clock.
+priv fn FlightOrder.begin(order: FlightOrder, tick: u32, from_point: [f32; 3], rotation: [f32; 4]) -> Result<Flight, str> {
+    let .Some(seconds) = order.seconds else { return .Err("flight needs seconds") }
+    let at = order.at ?? 0.0f32
+    if !(seconds >= 0.001f32 && seconds <= 3600.0f32) { return .Err("flight.seconds must be between 0.001 and 3600") }
+    if !(at >= 0.0f32 && at <= seconds) { return .Err("flight.at must be between 0 and flight.seconds") }
+    let curve = [[0.0f32; 3]; 4]
+    if order.curve is .Some(points) && order.velocity is .None && order.acceleration is .None {
+        curve = points
+    } else if order.velocity is .Some(v) && order.curve is .None {
+        let accel = order.acceleration ?? [0.0f32; 3]
+        for axis in 0u64..3u64 {
+            let p = from_point[axis]
+            let third = v[axis] * seconds / 3.0f32
+            let sixth = accel[axis] * seconds * seconds / 6.0f32
+            curve[0u64][axis] = p
+            curve[1u64][axis] = p + third
+            curve[2u64][axis] = p + third * 2.0f32 + sixth
+            curve[3u64][axis] = p + third * 3.0f32 + sixth * 3.0f32
+        }
+    } else {
+        return .Err("flight needs either a curve of four points or a velocity, which can have an acceleration")
+    }
+    let valid = bounded3(order.spin, 1000.0f32) && bounded3(order.offset, 100000.0f32)
+    for i in 0u64..4u64 { if !bounded3(curve[i], 100000.0f32) { valid = false } }
+    if !valid {
+        return .Err("flight leaves the world: its points must stay within 100000 metres, and its spin within 1000 radians a second")
+    }
+    .Ok(Flight { curve, seconds, at, since: tick, hold: order.hold ?? false, face: order.face,
+        rotation, spin: order.spin, offset: order.offset, hide: order.hide })
+}
+
+fn Flight.age(f: Flight, tick: u32) -> f32 {
+    if f.hold || tick <= f.since { return f.at }
+    pe_math.f32_min(f.seconds, f.at + (tick - f.since).to_f32() / HZ.to_f32())
+}
+
+priv fn normalized_way(v: pe_math.Vec3) -> Option<pe_math.Vec3> {
+    let scale = 1.0f32 / v.length()
+    if std.f32.is_finite(scale) && scale > 0.0f32 { .Some(v.scale(scale)) } else { .None }
+}
+
+priv fn across_way(v: pe_math.Vec3, toward: pe_math.Vec3) -> pe_math.Vec3 {
+    if normalized_way(v.cross(toward)) is .Some(side) { return side }
+    // Repeated end points and a vertical direction still need a stable basis.
+    let sign = if (std.f32.to_bits(toward.z) & 0x80000000u32) != 0u32 { -1.0f32 } else { 1.0f32 }
+    let a = -1.0f32 / (sign + toward.z)
+    pe_math.vec3(toward.x * toward.y * a, sign + toward.y * toward.y * a, -toward.y)
+}
+
+fn Flight.pose(f: Flight, tick: u32, camera: Lens) -> ([f32; 3], [f32; 4]) {
+    let age = f.age(tick)
+    let u = age / f.seconds
+    let h = 1.0f32 - u
+    let a = pe_math.Vec3.from_array(f.curve[0u64])
+    let b = pe_math.Vec3.from_array(f.curve[1u64])
+    let c = pe_math.Vec3.from_array(f.curve[2u64])
+    let d = pe_math.Vec3.from_array(f.curve[3u64])
+    let place = a.scale(h * h * h).add(b.scale(3.0f32 * h * h * u)).add(c.scale(3.0f32 * h * u * u)).add(d.scale(u * u * u))
+    let turn = pe_math.Quat.from_array(f.rotation)
+    if f.face is .Some(_) || f.offset != [0.0f32; 3] {
+        let z = pe_math.vec3(0.0f32, 0.0f32, 1.0f32)
+        let speed = b.sub(a).scale(h * h).add(c.sub(b).scale(2.0f32 * h * u)).add(d.sub(c).scale(u * u))
+        let way = normalized_way(speed) ?? (normalized_way(d.sub(a)) ?? z)
+        let x = across_way(pe_math.vec3(0.0f32, 1.0f32, 0.0f32), way)
+        let y = way.cross(x)
+        place = place.add(x.scale(f.offset[0u64]).add(y.scale(f.offset[1u64])).add(way.scale(f.offset[2u64])))
+        if f.face is .Some(.Way) {
+            turn = pe_math.Quat.from_rotation_axes(x, y, way)
+        } else if f.face is .Some(.Camera) {
+            let toward = pe_math.Vec3.from_array(camera.eye).sub(place)
+            let dir = if toward.length_squared() > 1.0e-6f32 { toward.normalize() } else { z }
+            let across = across_way(way.neg(), dir)
+            turn = pe_math.Quat.from_rotation_axes(across, way.neg(), across.cross(way.neg()))
+        }
+    }
+    if f.spin != [0.0f32; 3] {
+        let spin = pe_math.Vec3.from_array(f.spin).scale(age)
+        let angle = spin.length()
+        if angle != 0.0f32 {
+            let axis = pe_math.vec3(spin.x / angle, spin.y / angle, spin.z / angle)
+            turn = turn.mul_quat(pe_math.Quat.from_axis_angle(axis, angle))
+        }
+    }
+    (place.to_array(), turn.normalize().to_array())
+}
+
+fn Arcade.start_flight(mut a: Arcade, id: str, tick: u32, mut change: ActorChange) -> Result<(), str> {
+    let .Some(raw) = change.flight_json.take() else {
+        if (change.translation is .Some(_) || change.navigate_json is .Some(_)) && !a.runtime.flights.is_empty() {
+            let _ = a.runtime.flights.remove(id)
+        }
+        return .Ok(())
+    }
+    if raw == "null" { let _ = a.runtime.flights.remove(id); return .Ok(()) }
+    let order = FlightOrder.read(raw)?
+    if order.curve is .None && order.velocity is .None && order.acceleration is .None
+        && order.seconds is .None && order.at is .None && order.hold is .Some(hold) {
+        // It may have ended while this command was on its way.
+        if a.runtime.flights.index_of(id) is .Some(slot) {
+            let f = a.runtime.flights.val(slot)
+            let age = f.age(tick)
+            a.runtime.flights.with_val_mut(slot, |mut old: Flight| -> () {
+                old.at = age
+                old.since = tick
+                old.hold = hold
+            })
+            let (translation, rotation) = a.runtime.flights.val(slot).pose(tick, a.camera)
+            change.translation = .Some(translation)
+            change.rotation = .Some(rotation)
+        }
+        return .Ok(())
+    }
+    let (is_body, at_body) = a.physics.find_body(id)
+    if change.navigate_json is .Some(_) || (is_body && a.physics.entries[at_body].body.kind is .Dynamic) {
+        return .Err("flight needs an actor that neither navigates nor has a dynamic Body")
+    }
+    let .Some(pose) = a.poses.get_view(id) else { return .Err("unknown driver ${id}") }
+    let (point, turn) = match a.locals.get_view(id) {
+        .Some(local) => (local.translation, local.rotation)
+        .None => (pose.at.translation, pose.at.rotation)
+    }
+    let q = pe_math.Quat.from_array(change.rotation ?? turn)
+    if !q.is_finite() || q.length_squared() < 1.0e-6f32 { return .Err("degenerate quaternion") }
+    let f = order.begin(tick, change.translation ?? point, q.normalize().to_array())?
+    let (translation, rotation) = f.pose(tick, a.camera)
+    change.translation = .Some(translation)
+    change.rotation = .Some(rotation)
+    let _ = a.runtime.flights.insert(id.clone(), f)
+    .Ok(())
+}
+
+fn Arcade.fly(mut a: Arcade, tick: u32) -> Result<(), str> {
+    if a.runtime.flights.is_empty() { return .Ok(()) }
+    let ended = Vec.new<str>()
+    let locked = a.runtime.frozen("physics")
+    for i in 0u64..a.runtime.flights.len() {
+        let .Some(key) = a.runtime.flights.key_at(i) else { continue }
+        let .Some(who) = a.poses.ref_of(key) else { ended.push(key.to_owned()); continue }
+        let .Some(actor) = a.actor_index(key) else { ended.push(key.to_owned()); continue }
+        if a.sdk_on && !a.sdk.actors[actor].active { ended.push(key.to_owned()); continue }
+        let body = a.physics.find_body_present(key) is .Some(_)
+        if a.runtime.frozen_actor(key) || (body && locked) { continue }
+        let f = a.runtime.flights.val(i)
+        let done = !f.hold && f.age(tick) >= f.seconds
+        if done { ended.push(key.to_owned()) }
+        if f.since < tick && (!f.hold || f.face is .Some(.Camera)) {
+            let (point, turn) = f.pose(tick, a.camera)
+            if body || a.locals.contains(key) {
+                // A parented flight is expressed in local coordinates. A moving
+                // body needs the ordinary teleport or swept-target decision too.
+                let change = ActorChange.none()
+                change.translation = .Some(point)
+                change.rotation = .Some(turn)
+                if a.change_actor(actor, change) is .Err(why) {
+                    return .Err("actors.${a.sdk.actors[actor].id}: ${why}")
+                }
+            } else {
+                let _ = a.poses.place(who, point, turn)
+                a.sdk.actors[actor].translation = point
+                a.sdk.actors[actor].rotation = turn
+            }
+        }
+        if done && f.hide {
+            let _ = a.poses.edit(who, |mut pose: ActorPose| -> () {
+                pose.visible = false
+                if pose.emitter.take() is .Some(emitter) {
+                    emitter.rate = 0.0f32
+                    pose.emitter = .Some(move emitter)
+                }
+                if pose.light.take() is .Some(light) {
+                    light.lumens = 0.0f32
+                    pose.light = .Some(move light)
+                }
+            })
+            a.sdk.actors[actor].visible = false
+        }
+    }
+    for id in move ended { let _ = a.runtime.flights.remove(id) }
+    .Ok(())
+}
+
+/// Children always use their parent's coordinates. Only the curves anchored
+/// to the world change during a floating-origin rebase.
+fn Arcade.shift_flights(mut a: Arcade, delta: [f32; 3]) {
+    for i in 0u64..a.runtime.flights.len() {
+        if a.runtime.flights.key_at(i) is .Some(id) && a.locals.contains(id) { continue }
+        a.runtime.flights.with_val_mut(i, |mut f: Flight| -> () {
+            for pt in 0u64..4u64 {
+                for axis in 0u64..3u64 { f.curve[pt][axis] += delta[axis] }
+            }
+        })
+    }
+}
+
+fn ArcadeRuntime.append_flights(rt: ArcadeRuntime, mut out: JsonBuf) {
+    if rt.flights.is_empty() { return }
+    out.push_raw(",\"flights\":{")
+    for i in 0u64..rt.flights.len() {
+        let .Some(id) = rt.flights.key_at(i) else { continue }
+        let f = rt.flights.val(i)
+        if i != 0u64 { out.push_byte(44u8) }
+        out.push_key(id)
+        out.push_raw("{\"curve\":[")
+        for j in 0u64..4u64 {
+            if j != 0u64 { out.push_byte(44u8) }
+            out.push_f32_3(f.curve[j])
+        }
+        out.push_raw("],\"seconds\":")
+        out.push_f32(f.seconds)
+        out.push_raw(",\"at\":")
+        out.push_f32(f.at)
+        out.push_raw(",\"since\":")
+        out.push_u32(f.since)
+        if f.hold { out.push_raw(",\"hold\":true") }
+        if f.face is .Some(face) {
+            out.push_raw(",\"face\":")
+            out.push_str(if face is .Way { "way" } else { "camera" })
+        }
+        out.push_raw(",\"rotation\":")
+        out.push_f32_4(f.rotation)
+        if f.spin != [0.0f32; 3] { out.push_raw(",\"spin\":"); out.push_f32_3(f.spin) }
+        if f.offset != [0.0f32; 3] { out.push_raw(",\"offset\":"); out.push_f32_3(f.offset) }
+        if f.hide { out.push_raw(",\"hide\":true") }
+        out.push_byte(125u8)
+    }
+    out.push_byte(125u8)
+}
