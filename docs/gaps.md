@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-158. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-159. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,12 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-158 · Codex (Heralds of Destruction) · GPU cost of packed vertex reads on large articulated scenes
+
+PsychoEngine 0.2.2 on be55d23d1, Chrome 150 on M3 Max. Fly through The Capital at 1280×800, 1,000 units, compact profile, scale 1. The player still misses 60 fps on the approach even after the tick worker catches up. Median GPU 12.9 ms, p95 15.4 ms. In crates/render/src/shaders/global.wgsl, model_vertex performs seven individual packed reads even on rigid parts that vary only their first joint. Of 9.41M packed vertices with variable skin in this scene, 8.53M vary only the first joint.
+
+Investigate skipping constant lanes and extracting contiguous words together. Keep the wide palette path and all detail levels. Compare decoded attributes bit for bit including cross-word and zero-width fields. Check Naga validation and measure real WebGPU and native timings. The first-shot CPU cost is separate. No GPU saving is assumed before profiling.
 
 ### Glossy reflections
 
