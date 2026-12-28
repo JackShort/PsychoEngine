@@ -36,7 +36,9 @@
 
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
+#include <malloc/malloc.h>
 #include <mach-o/loader.h>
+#include <sys/attr.h>
 #include <sys/sysctl.h>
 #include <sys/ucontext.h>
 #define PE_CRASH_THIS_PLAT PE_CRASH_PLAT_MACOS
@@ -104,11 +106,7 @@ static struct {
     char arch_name[32];
     char prog_name[128];
     char symbol_id[96];
-    char home_dir[512];
-    char user_name[128];
-    char data_dir[512];
-    char content_dir[512];
-    char exe_dir[512];
+
 
     char     log_lines[PE_CRASH_LOG_CAP][PE_CRASH_LOG_LINE_MAX];
     uint32_t log_lens[PE_CRASH_LOG_CAP];
@@ -233,43 +231,7 @@ static void bw_put_fixed(BufWriter *w, double v, uint32_t decimals) {
     bw_put_u64_pad(w, scaled % scale, decimals, '0');
 }
 
-static void bw_put_redacted(BufWriter *w, const char *s, size_t n) {
-    if (!s || n == 0) return;
-    const char *pats[5] = {
-        g_crash.data_dir,
-        g_crash.content_dir,
-        g_crash.exe_dir,
-        g_crash.home_dir,
-        g_crash.user_name,
-    };
-    const char *reps[5] = {
-        "<game data>",
-        "<game content>",
-        "<game folder>",
-        "<home>",
-        "<user>",
-    };
-    size_t lens[5];
-    for (int k = 0; k < 5; k++) lens[k] = strlen(pats[k]);
-    size_t i = 0;
-    while (i < n && w->len < w->cap) {
-        int best = -1;
-        size_t best_len = 0;
-        for (int k = 0; k < 5; k++) {
-            if (lens[k] >= 3 && lens[k] > best_len && i + lens[k] <= n &&
-                memcmp(s + i, pats[k], lens[k]) == 0) {
-                best = k;
-                best_len = lens[k];
-            }
-        }
-        if (best >= 0) {
-            bw_put_cstr(w, reps[best]);
-            i += best_len;
-            continue;
-        }
-        bw_put_char(w, s[i++]);
-    }
-}
+#include "pe_crash_hidden.h"
 
 static void copy_slice_to_cstr(char *dst, size_t dst_cap, const uint8_t *src, uint64_t len) {
     if (!dst || dst_cap == 0) return;
@@ -582,7 +544,7 @@ static size_t format_report_into(
         }
     } else if (cause && cause_len > 0) {
         bw_put_cstr(&w, "cause: ");
-        bw_put_redacted(&w, cause, cause_len);
+        hidden_write(&w, cause, cause_len);
         bw_put_char(&w, '\n');
     }
 
@@ -595,7 +557,7 @@ static size_t format_report_into(
         uint32_t idx = (start + i) % PE_CRASH_LOG_CAP;
         uint32_t llen = g_crash.log_lens[idx];
         if (llen > PE_CRASH_LOG_LINE_MAX) llen = PE_CRASH_LOG_LINE_MAX;
-        bw_put_redacted(&w, g_crash.log_lines[idx], llen);
+        hidden_write(&w, g_crash.log_lines[idx], llen);
         bw_put_char(&w, '\n');
     }
     if (locked) spin_unlock(&g_crash.data_lock);
@@ -714,7 +676,7 @@ static size_t format_desktop_report_into(
     if (fault) {
         bw_put_fault_what(&w, fault);
     } else if (cause && cause_len > 0) {
-        bw_put_redacted(&w, cause, cause_len);
+        hidden_write(&w, cause, cause_len);
     } else {
         bw_put_cstr(&w, "unknown error");
     }
@@ -781,7 +743,7 @@ static size_t format_desktop_report_into(
             bw_put_cstr(&w, "  ");
             bw_put_fixed(&w, g_crash.log_times_s[idx], 3);
             bw_put_cstr(&w, "  ");
-            bw_put_redacted(&w, g_crash.log_lines[idx], llen);
+            hidden_write(&w, g_crash.log_lines[idx], llen);
             bw_put_char(&w, '\n');
         }
         spin_unlock(&g_crash.data_lock);
@@ -868,10 +830,46 @@ static bool is_desktop_report_name(const char *name) {
 }
 
 static void tidy_desktop_reports(const char *folder) {
-    DIR *d = opendir(folder);
-    if (!d) return;
     char names[64][96];
     size_t n = 0;
+#if defined(__APPLE__)
+    /* opendir allocates a DIR and its buffer. The interrupted thread can
+       hold malloc's lock, so let the kernel fill our own buffer directly. */
+    int fd = open(folder, O_RDONLY | O_CLOEXEC | O_DIRECTORY);
+    if (fd < 0) return;
+    struct attrlist wanted = {
+        .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME
+    };
+    struct listed {
+        uint32_t size;
+        attribute_set_t attributes;
+        attrreference_t name;
+    };
+    _Alignas(uint64_t) char entries[8192];
+    while (n < 64) {
+        int count = getattrlistbulk(fd, &wanted, entries, sizeof(entries), FSOPT_PACK_INVAL_ATTRS);
+        if (count <= 0) break;
+        size_t at = 0;
+        for (int i = 0; i < count && n < 64; ++i) {
+            struct listed found;
+            if (sizeof(found) > sizeof(entries) - at) break;
+            memcpy(&found, entries + at, sizeof(found));
+            if (found.size < sizeof(found) || found.size > sizeof(entries) - at) break;
+            const char *row = entries + at;
+            at += found.size;
+            if (!(found.attributes.commonattr & ATTR_CMN_NAME) || found.name.attr_dataoffset < 0) continue;
+            size_t start = offsetof(struct listed, name) + (size_t)found.name.attr_dataoffset;
+            size_t length = found.name.attr_length;
+            if (!length || length > sizeof(names[0]) || start > found.size || length > found.size - start) continue;
+            const char *file = row + start;
+            if (!file[length - 1] && is_desktop_report_name(file)) memcpy(names[n++], file, length);
+        }
+    }
+    close(fd);
+#else
+    DIR *d = opendir(folder);
+    if (!d) return;
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL && n < 64) {
         if (is_desktop_report_name(ent->d_name) && strlen(ent->d_name) < sizeof(names[0])) {
@@ -879,6 +877,7 @@ static void tidy_desktop_reports(const char *folder) {
         }
     }
     closedir(d);
+#endif
     /* Insertion sort ascending */
     for (size_t i = 1; i < n; i++) {
         char cur[96];
@@ -974,7 +973,6 @@ static int32_t write_desktop_report_file(
     }
     close(fd);
 
-    tidy_desktop_reports(g_crash.report_dir);
 
     if (out_path && out_path_cap > 0) {
         size_t copy = path_len < out_path_cap ? path_len : out_path_cap;
@@ -1092,6 +1090,7 @@ static void *pe_watcher_main(void *arg) {
                     bw_put_char(&mw, '\n');
                 }
                 write_stderr_raw(msg, mw.len);
+                if (wr == 0) tidy_desktop_reports(g_crash.report_dir);
             } else {
                 size_t len = format_report_into(
                     g_report_buf, sizeof(g_report_buf), NULL, 0, &g_crash.fault);
@@ -1257,17 +1256,11 @@ static int32_t install_common(
     copy_slice_to_cstr(g_crash.game, sizeof(g_crash.game), game_ptr, game_len);
     copy_slice_to_cstr(g_crash.version, sizeof(g_crash.version), version_ptr, version_len);
     copy_slice_to_cstr(g_crash.card, sizeof(g_crash.card), card_ptr, card_len);
-    copy_slice_to_cstr(g_crash.data_dir, sizeof(g_crash.data_dir), data_ptr, data_len);
-    copy_slice_to_cstr(g_crash.content_dir, sizeof(g_crash.content_dir), content_ptr, content_len);
-    copy_slice_to_cstr(g_crash.exe_dir, sizeof(g_crash.exe_dir), exe_ptr, exe_len);
-
-    const char *home = getenv("HOME");
-    copy_slice_to_cstr(g_crash.home_dir, sizeof(g_crash.home_dir),
-                       (const uint8_t *)home, home ? (uint64_t)strlen(home) : 0);
-    const char *user = getenv("USER");
-    copy_slice_to_cstr(g_crash.user_name, sizeof(g_crash.user_name),
-                       (const uint8_t *)user, user ? (uint64_t)strlen(user) : 0);
-
+    hidden_count = 0;
+    hidden_add((const char *)data_ptr, data_len, "<game data>", true);
+    hidden_add((const char *)content_ptr, content_len, "<game content>", true);
+    hidden_add((const char *)exe_ptr, exe_len, "<game folder>", true);
+    hidden_environment();
     detect_os_and_prog();
     detect_symbol_id(g_crash.symbol_id, sizeof(g_crash.symbol_id));
     if (g_crash.start_ns == 0) g_crash.start_ns = monotonic_ns();
@@ -1645,6 +1638,7 @@ static void desktop_panic_now(const char *msg) {
         bw_put_char(&nw, '\n');
     }
     write_stderr_raw(notice, nw.len);
+    if (wr == 0) tidy_desktop_reports(g_crash.report_dir);
     signal(SIGABRT, SIG_DFL);
     abort();
 }
@@ -1663,6 +1657,7 @@ void pe_crash_trial_run_impl(uint32_t kind) {
     const char *label = "--crash-test: Unknown";
     if (kind == PE_CRASH_TRIAL_PANIC) label = "--crash-test: Panic";
     else if (kind == PE_CRASH_TRIAL_FAULT) label = "--crash-test: Fault";
+    else if (kind == PE_CRASH_TRIAL_HEAP || kind == PE_CRASH_TRIAL_OLD_HEAP) label = "--crash-test: Heap";
     else if (kind == PE_CRASH_TRIAL_STACK) label = "--crash-test: Overflow";
     else if (kind == PE_CRASH_TRIAL_ABORT) label = "--crash-test: Abort";
     else if (kind == PE_CRASH_TRIAL_ILLEGAL) label = "--crash-test: Illegal";
@@ -1672,6 +1667,17 @@ void pe_crash_trial_run_impl(uint32_t kind) {
         case PE_CRASH_TRIAL_PANIC:
             desktop_panic_now("--crash-test asked for this panic");
             break;
+        case PE_CRASH_TRIAL_HEAP:
+        case PE_CRASH_TRIAL_OLD_HEAP:
+#if defined(__APPLE__)
+            // Exercise the actual signal path while malloc is unavailable. The
+            // failing process never returns from this test-only branch.
+            {
+                malloc_zone_t *zone = malloc_default_zone();
+                zone->introspect->force_lock(zone);
+            }
+#endif
+            [[fallthrough]];
         case PE_CRASH_TRIAL_FAULT: {
             volatile uintptr_t addr = 8;
             volatile uint64_t *p = (volatile uint64_t *)addr;

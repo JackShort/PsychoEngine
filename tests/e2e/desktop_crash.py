@@ -3,7 +3,7 @@
 The game fails on purpose with --crash-test: with a panic, an access violation and a stack overflow.
 Each has to leave a report that a person can read, on Windows a dump for the native ones, and nothing
 about who plays or where. The function names come back with scripts/crash_symbols.py. These runs open
-no window and no graphics card. On Windows CRASH_WINDOW=vulkan,dx12 adds three for each of these backends,
+no window and no graphics card. The locked allocator checks cover both Windows heap types. On Windows CRASH_WINDOW=vulkan,dx12 adds three for each of these backends,
 on the graphics card and a desktop nobody sees, and reads the message box: one fails with an access
 violation, one ends by a fast fail that only the second process can report, and one loses its graphics
 device each time it has one. PSYCHOENGINE_SOFTWARE_GPU=1 takes
@@ -84,6 +84,66 @@ def headless(exe, folder, name, build):
     return out
 
 
+def legacy_heap_copy(exe, folder):
+    """Use a temporary copy so the exported player retains its segment heap manifest."""
+    import ctypes
+    from ctypes import wintypes as win
+    import shutil
+    from windows_export import Program
+
+    target = folder / "legacy heap"
+    shutil.copytree(exe.parent, target)
+    player = target / exe.name
+    manifests = {key: data for key, data in Program(player.read_bytes()).resources().items() if key[:2] == (24, 1)}
+    assert len(manifests) == 1 and b">SegmentHeap<" in next(iter(manifests.values())), list(manifests)
+    [(kind, name, language)] = manifests
+    library = ctypes.WinDLL("kernel32", use_last_error=True)
+    begin = library.BeginUpdateResourceW
+    begin.argtypes, begin.restype = [win.LPCWSTR, win.BOOL], win.HANDLE
+    update = library.UpdateResourceW
+    update.argtypes = [win.HANDLE, ctypes.c_void_p, ctypes.c_void_p, win.WORD, ctypes.c_void_p, win.DWORD]
+    update.restype = win.BOOL
+    end = library.EndUpdateResourceW
+    end.argtypes, end.restype = [win.HANDLE, win.BOOL], win.BOOL
+    handle = begin(str(player), False)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not update(handle, kind, name, language, None, 0):
+        error = ctypes.get_last_error()
+        end(handle, True)
+        raise ctypes.WinError(error)
+    if not end(handle, False):
+        raise ctypes.WinError(ctypes.get_last_error())
+    assert not any(key[:2] == (24, 1) for key in Program(player.read_bytes()).resources())
+    return player
+
+
+def locked_heap(exe, folder, name, build, mode):
+    """Fault while holding the allocator lock in the failing child, never in the harness."""
+    import time
+
+    data = folder / "Spieler Zoë" / mode
+    route = folder / "route.json"
+    route.write_text("{}")
+    started = time.monotonic()
+    got = subprocess.run([str(exe), "--route", str(route), "--report", str(folder / "unwritten.json"),
+                          "--data", str(data), "--crash-test", mode], stdin=subprocess.DEVNULL,
+                         capture_output=True, text=True, encoding="utf-8", timeout=60)
+    elapsed = time.monotonic() - started
+    assert elapsed < 60 and (got.returncode & 0xFFFFFFFF if WINDOWS else got.returncode) in KINDS["fault"][0], got
+    fresh = reports(data)
+    [saved] = [file for file in fresh if file.suffix == ".txt"]
+    assert str(saved) in got.stderr, got.stderr
+    assert "The game stopped because of an error: access violation" in got.stderr, got.stderr
+    for file in fresh:
+        private(file.read_bytes(), folder)
+    text = saved.read_text(encoding="utf-8")
+    assert "--crash-test: Heap" in text and "Graphics card: none opened" in text, text
+    if WINDOWS:
+        assert text.count("+0x") > 5, text
+    return dict(text=check(text, "fault", name, build), elapsed=elapsed)
+
+
 def stacks(dump):
     """How many threads of a dump have a stack in it."""
     word = lambda at: int.from_bytes(dump[at:at+4], "little")
@@ -146,6 +206,10 @@ if __name__ == "__main__":
         exported = json.loads(proc.stdout)
         exe = Path(exported["executable"])
         report = headless(exe, p.temp, name, exported["build"])
+        report["heap"] = locked_heap(exe, p.temp, name, exported["build"], "heap")
+        if WINDOWS:
+            old = legacy_heap_copy(exe, p.temp)
+            report["old heap"] = locked_heap(old, p.temp, name, exported["build"], "old heap")
         for backend in filter(None, os.environ.get("CRASH_WINDOW", "").split(",") if WINDOWS else []):
             for kind in ("fault", "abort", "device"):
                 report[f"{kind} on {backend}"] = window(exe, p.temp, name, exported["build"], backend, kind)

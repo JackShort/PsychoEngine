@@ -94,8 +94,9 @@ static struct {
     wchar_t report_dir_nt[PE_PATH_CAP];  /* the kernel's name for it, ending in a backslash */
     size_t  report_dir_nt_len;
     size_t  report_dir_nt_root;          /* length of the part that always exists */
-    char    home_dir[PE_PATH_CAP];
-    char    user_name[256];
+    bool desktop_mode;
+    uint64_t start_ms;
+    uint64_t log_times[PE_CRASH_LOG_CAP];
     char name[128];
     char engine[128];
     char game[128];
@@ -162,7 +163,7 @@ static void bw_put_u64(BufWriter *w, uint64_t v) {
 }
 
 static void bw_put_hex(BufWriter *w, uint64_t v, size_t min_digits) {
-    static const char k_hex[] = "0123456789ABCDEF";
+    static const char k_hex[] = "0123456789abcdef";
     char tmp[16];
     size_t n = 0;
     do { tmp[n++] = k_hex[v & 0xfu]; v >>= 4; } while ((v > 0 || n < min_digits) && n < sizeof(tmp));
@@ -170,37 +171,7 @@ static void bw_put_hex(BufWriter *w, uint64_t v, size_t min_digits) {
     while (n > 0) bw_put_char(w, tmp[--n]);
 }
 
-static char lower_or_slash(char c) {
-    if (c >= 'A' && c <= 'Z') return (char)(c + 32);
-    return c == '/' ? '\\' : c;
-}
-
-/* Windows ignores case in paths, and programs write both kinds of slash. */
-static bool starts_with_path(const char *s, size_t n, const char *part, size_t part_len) {
-    if (part_len < 3 || part_len > n) return false;
-    for (size_t i = 0; i < part_len; i++) {
-        if (lower_or_slash(s[i]) != lower_or_slash(part[i])) return false;
-    }
-    return true;
-}
-
-static void bw_put_redacted(BufWriter *w, const char *s, size_t n) {
-    if (!s) return;
-    size_t home_len = strlen(g_win.home_dir);
-    size_t user_len = strlen(g_win.user_name);
-    size_t i = 0;
-    while (i < n && w->len < w->cap) {
-        if (starts_with_path(s + i, n - i, g_win.home_dir, home_len)) {
-            bw_put_cstr(w, "<home>");
-            i += home_len;
-        } else if (starts_with_path(s + i, n - i, g_win.user_name, user_len)) {
-            bw_put_cstr(w, "<user>");
-            i += user_len;
-        } else {
-            bw_put_char(w, s[i++]);
-        }
-    }
-}
+#include "pe_crash_hidden.h"
 
 /* UTF-16 to UTF-8, worked out here because it must not allocate. */
 static void bw_put_wide(BufWriter *w, const wchar_t *s, size_t n) {
@@ -239,13 +210,14 @@ static HMODULE module_at(uint64_t address) {
 
 /* An address as module and offset, which a PDB turns into a function. */
 static void bw_put_place(BufWriter *w, uint64_t address) {
-    static wchar_t path[PE_PATH_CAP]; /* only the watcher comes here */
+    wchar_t path[PE_PATH_CAP];
     HMODULE mod = module_at(address);
     if (!mod) {
         bw_put_cstr(w, "no module");
         return;
     }
     DWORD n = GetModuleFileNameW(mod, path, PE_PATH_CAP);
+    if (!n || n >= PE_PATH_CAP) { bw_put_cstr(w, "unknown module"); return; }
     size_t start = n;
     while (start > 0 && path[start - 1] != L'\\') start--;
     bw_put_wide(w, path + start, n - start);
@@ -274,9 +246,8 @@ static void detect_win_os_version(char *dst, size_t cap) {
         bw_put_u64(&w, vi.dwMajorVersion);
         bw_put_char(&w, '.');
         bw_put_u64(&w, vi.dwMinorVersion);
-        bw_put_cstr(&w, " (build ");
+        bw_put_char(&w, '.');
         bw_put_u64(&w, vi.dwBuildNumber);
-        bw_put_char(&w, ')');
     } else {
         bw_put_cstr(&w, "Windows");
     }
@@ -363,19 +334,30 @@ static void bw_put_what(BufWriter *w, const EXCEPTION_RECORD *er) {
     }
 }
 
+/* Desktop reports use the same section names and stack syntax on every
+ * host. Keep the generic low-level report for callers of pe_crash_install. */
+static void bw_put_padded(BufWriter *out, uint64_t value, size_t digits) {
+    size_t len = 1;
+    for (uint64_t left = value; left >= 10; left /= 10) ++len;
+    while (len++ < digits) bw_put_char(out, '0');
+    bw_put_u64(out, value);
+}
+
+static void bw_put_call(BufWriter *out, uint64_t index, uint64_t address) {
+    bw_put_cstr(out, index < 10 ? "    " : "   ");
+    bw_put_u64(out, index);
+    bw_put_cstr(out, "  ");
+    bw_put_place(out, address);
+    bw_put_char(out, '\n');
+}
+
 /* The calls of the thread that failed, which does not run. */
 static void bw_put_calls(BufWriter *w, const PeWinFault *fault) {
 #if defined(_M_X64) || defined(__x86_64__)
     static CONTEXT ctx; /* 1.2 KiB, and only the watcher comes here */
     ctx = *fault->ptrs->ContextRecord;
     for (uint64_t f = 0; f < PE_MAX_FRAMES && (ctx.Rip != 0 || f == 0); f++) {
-        bw_put_cstr(w, "  #");
-        bw_put_u64(w, f);
-        bw_put_char(w, ' ');
-        bw_put_hex(w, ctx.Rip, 12);
-        bw_put_char(w, ' ');
-        bw_put_place(w, ctx.Rip);
-        bw_put_char(w, '\n');
+        bw_put_call(w, f, ctx.Rip);
         /* A damaged stack pointer must not end the report. */
         if (ctx.Rsp % 8 != 0 || ctx.Rsp < fault->stack_low || ctx.Rsp + 8 > fault->stack_high) break;
         DWORD64 img_base = 0;
@@ -396,6 +378,88 @@ static void bw_put_calls(BufWriter *w, const PeWinFault *fault) {
 #endif
 }
 
+static size_t format_desktop_report(
+    char *dst, size_t cap, const char *cause, size_t cause_len, const PeWinFault *fault
+) {
+    BufWriter w = { .buf = dst, .cap = cap, .len = 0 };
+    bw_put_cstr(&w, g_win.name[0] ? g_win.name : "The game");
+    bw_put_cstr(&w, " stopped because of an error.\nThis file was written on this computer and has not been sent to anyone.\n\nWhat happened: ");
+    if (fault && fault->ptrs && fault->ptrs->ExceptionRecord) {
+        const EXCEPTION_RECORD *er = fault->ptrs->ExceptionRecord;
+        bw_put_what(&w, er);
+        bw_put_cstr(&w, " (code ");
+        bw_put_hex(&w, er->ExceptionCode, 8);
+        bw_put_cstr(&w, ") in ");
+        bw_put_place(&w, (uint64_t)(uintptr_t)er->ExceptionAddress);
+    } else if (cause) hidden_write(&w, cause, cause_len);
+    else bw_put_cstr(&w, "an unexpected error");
+    SYSTEMTIME now;
+    GetSystemTime(&now);
+    bw_put_cstr(&w, "\nTime:          ");
+    bw_put_padded(&w, now.wYear, 4);
+    bw_put_char(&w, '-');
+    bw_put_padded(&w, now.wMonth, 2);
+    bw_put_char(&w, '-');
+    bw_put_padded(&w, now.wDay, 2);
+    bw_put_char(&w, ' ');
+    bw_put_padded(&w, now.wHour, 2);
+    bw_put_char(&w, ':');
+    bw_put_padded(&w, now.wMinute, 2);
+    bw_put_char(&w, ':');
+    bw_put_padded(&w, now.wSecond, 2);
+    bw_put_cstr(&w, " UTC, ");
+    uint64_t elapsed = GetTickCount64() - g_win.start_ms;
+    bw_put_u64(&w, elapsed / 1000);
+    bw_put_char(&w, '.');
+    bw_put_u64(&w, (elapsed % 1000) / 100);
+    bw_put_cstr(&w, " s after the start\nGame:          ");
+    bw_put_cstr(&w, g_win.game[0] ? g_win.game : "unknown");
+    if (g_win.version[0]) {
+        bw_put_cstr(&w, "\nVersion:       ");
+        bw_put_cstr(&w, g_win.version);
+    }
+    bw_put_cstr(&w, "\nEngine:        ");
+    bw_put_cstr(&w, g_win.engine);
+    bw_put_cstr(&w, "\nSystem:        ");
+    bw_put_cstr(&w, g_win.os_ver);
+#if defined(_M_ARM64) || defined(__aarch64__)
+    bw_put_cstr(&w, ", aarch64");
+#else
+    bw_put_cstr(&w, ", x86_64");
+#endif
+    bw_put_cstr(&w, "\nSymbols:       ");
+    bw_put_cstr(&w, g_win.symbol_id[0] ? g_win.symbol_id : "unavailable");
+    bw_put_cstr(&w, "\nGraphics card: ");
+    bw_put_cstr(&w, g_win.card[0] ? g_win.card : "none opened");
+    if (atomic_load_explicit(&g_win.closing, memory_order_relaxed)) bw_put_cstr(&w, "\nThe game was closing.");
+    bw_put_cstr(&w, "\n\nLast messages, in seconds after the start\n");
+    if (spin_trylock(&g_win.data_lock)) {
+        uint32_t count = g_win.log_count > PE_CRASH_LOG_CAP ? PE_CRASH_LOG_CAP : g_win.log_count;
+        uint32_t start = (g_win.log_head + PE_CRASH_LOG_CAP - count) % PE_CRASH_LOG_CAP;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t idx = (start + i) % PE_CRASH_LOG_CAP;
+            uint64_t ms = g_win.log_times[idx];
+            bw_put_cstr(&w, "  ");
+            bw_put_u64(&w, ms / 1000);
+            bw_put_char(&w, '.');
+            bw_put_padded(&w, ms % 1000, 3);
+            bw_put_cstr(&w, "  ");
+            hidden_write(&w, g_win.log_lines[idx], g_win.log_lens[idx]);
+            bw_put_char(&w, '\n');
+        }
+        spin_unlock(&g_win.data_lock);
+    }
+    bw_put_cstr(&w, "\nStack, innermost call first\n");
+    if (fault && fault->ptrs && fault->ptrs->ContextRecord) {
+        bw_put_calls(&w, fault);
+    } else {
+        void *calls[PE_MAX_FRAMES];
+        USHORT count = RtlCaptureStackBackTrace(0, PE_MAX_FRAMES, calls, NULL);
+        for (USHORT i = 0; i < count; ++i) bw_put_call(&w, i, (uint64_t)(uintptr_t)calls[i]);
+    }
+    return w.len;
+}
+
 static size_t format_win_report(
     char *dst,
     size_t dst_cap,
@@ -403,6 +467,7 @@ static size_t format_win_report(
     size_t cause_len,
     const PeWinFault *fault
 ) {
+    if (g_win.desktop_mode) return format_desktop_report(dst, dst_cap, cause, cause_len, fault);
     BufWriter w = { .buf = dst, .cap = dst_cap, .len = 0 };
     bw_put_cstr(&w, "=== PsychoEngine Crash Report ===\n");
     bw_put_cstr(&w, "engine: ");    bw_put_cstr(&w, g_win.engine[0] ? g_win.engine : "unknown"); bw_put_char(&w, '\n');
@@ -428,7 +493,7 @@ static size_t format_win_report(
         }
     } else if (cause && cause_len > 0) {
         bw_put_cstr(&w, "cause: ");
-        bw_put_redacted(&w, cause, cause_len);
+        hidden_write(&w, cause, cause_len);
         bw_put_char(&w, '\n');
     }
 
@@ -439,7 +504,7 @@ static size_t format_win_report(
     for (uint32_t i = 0; i < count; i++) {
         uint32_t idx = (start + i) % PE_CRASH_LOG_CAP;
         uint32_t llen = g_win.log_lens[idx] > PE_CRASH_LOG_LINE_MAX ? PE_CRASH_LOG_LINE_MAX : g_win.log_lens[idx];
-        bw_put_redacted(&w, g_win.log_lines[idx], llen);
+        hidden_write(&w, g_win.log_lines[idx], llen);
         bw_put_char(&w, '\n');
     }
     if (locked) spin_unlock(&g_win.data_lock);
@@ -474,7 +539,7 @@ static void report_name(ReportName *out, uint32_t attempt) {
     GetSystemTimeAsFileTime(&ft);
     uint64_t ticks = (uint64_t)ft.dwHighDateTime << 32 | ft.dwLowDateTime;
     BufWriter w = { .buf = out->text, .cap = sizeof(out->text), .len = 0 };
-    bw_put_cstr(&w, g_win.name[0] ? g_win.name : "psychoengine");
+    bw_put_cstr(&w, !g_win.desktop_mode && g_win.name[0] ? g_win.name : "psychoengine");
     bw_put_cstr(&w, "-crash-");
     bw_put_u64(&w, ticks / 10000000u - 11644473600u);
     bw_put_char(&w, '-');
@@ -538,7 +603,7 @@ static void tidy_reports(void) {
     /* `\\?\` is what other calls want for the kernel's `\??\`. */
     memcpy(path, dir, dir_len * sizeof(wchar_t));
     path[1] = L'\\';
-    int name_len = MultiByteToWideChar(CP_UTF8, 0, g_win.name[0] ? g_win.name : "psychoengine", -1, name, _countof(g_win.name));
+    int name_len = MultiByteToWideChar(CP_UTF8, 0, !g_win.desktop_mode && g_win.name[0] ? g_win.name : "psychoengine", -1, name, _countof(g_win.name));
     if (name_len <= 0) return;
     wcscpy_s(path + dir_len, _countof(path) - dir_len, name);
     wcscat_s(path, _countof(path), L"-crash-*.txt");
@@ -712,7 +777,9 @@ static void report_fault(const PeWinFault *fault) {
     if (text) {
         bw_put_cstr(&w, "A report was saved on this computer. It has not been sent to anyone.\n");
         bw_put_cstr(&w, g_win.report_dir);
-        bw_put_char(&w, '\n');
+        if (w.len > 0 && w.buf[w.len-1] != '/' && w.buf[w.len-1] != '\\') bw_put_char(&w, '\\');
+        bw_put_bytes(&w, name.text, name.len);
+        bw_put_cstr(&w, ".txt\n");
     }
     say(w.buf, w.len);
 
@@ -898,14 +965,6 @@ static bool resolve_report_dir(void) {
     return true;
 }
 
-static void environment_utf8(const wchar_t *name, char *dst, size_t cap) {
-    wchar_t wide[PE_PATH_CAP];
-    DWORD n = GetEnvironmentVariableW(name, wide, PE_PATH_CAP);
-    dst[0] = '\0';
-    if (n == 0 || n >= PE_PATH_CAP) return;
-    if (WideCharToMultiByte(CP_UTF8, 0, wide, -1, dst, (int)cap, NULL, NULL) == 0) dst[0] = '\0';
-}
-
 static void release_handles(void) {
     if (g_win.wake_event) { CloseHandle(g_win.wake_event); g_win.wake_event = NULL; }
     if (g_win.done_event) { CloseHandle(g_win.done_event); g_win.done_event = NULL; }
@@ -920,15 +979,19 @@ void pe_crash_layout_report(PeCrashLayoutReport *out) {
     out->report_align = (uint32_t)_Alignof(PeCrashLayoutReport);
 }
 
-int32_t pe_crash_install(
+static int32_t install_common(
     const uint8_t *dir_ptr,     uint64_t dir_len,
     const uint8_t *name_ptr,    uint64_t name_len,
     const uint8_t *engine_ptr,  uint64_t engine_len,
     const uint8_t *game_ptr,    uint64_t game_len,
     const uint8_t *version_ptr, uint64_t version_len,
-    const uint8_t *card_ptr,    uint64_t card_len
+    const uint8_t *card_ptr,    uint64_t card_len,
+    const uint8_t *data_ptr,    uint64_t data_len,
+    const uint8_t *content_ptr, uint64_t content_len,
+    const uint8_t *exe_ptr,     uint64_t exe_len,
+    bool desktop_mode
 ) {
-    if (atomic_load_explicit(&g_win.installed, memory_order_acquire) != 0) return 0;
+    bool installed = atomic_load_explicit(&g_win.installed, memory_order_acquire) != 0;
     if (dir_len >= sizeof(g_win.report_dir)) return -3;
 
     spin_lock(&g_win.data_lock);
@@ -938,16 +1001,21 @@ int32_t pe_crash_install(
     copy_slice_to_cstr(g_win.game, sizeof(g_win.game), game_ptr, game_len);
     copy_slice_to_cstr(g_win.version, sizeof(g_win.version), version_ptr, version_len);
     copy_slice_to_cstr(g_win.card, sizeof(g_win.card), card_ptr, card_len);
-    g_win.log_head = g_win.log_count = g_win.log_total = 0;
-
-    environment_utf8(L"USERPROFILE", g_win.home_dir, sizeof(g_win.home_dir));
-    environment_utf8(L"USERNAME", g_win.user_name, sizeof(g_win.user_name));
-    /* The folder of a user can have another name than the user, and stands alone in a log too. */
-    if (!g_win.user_name[0]) {
-        const char *last = strrchr(g_win.home_dir, '\\');
-        if (last) copy_slice_to_cstr(g_win.user_name, sizeof(g_win.user_name), (const uint8_t *)last + 1, strlen(last + 1));
+    g_win.desktop_mode = desktop_mode;
+    if (!installed) {
+        g_win.log_head = g_win.log_count = g_win.log_total = 0;
+        g_win.start_ms = GetTickCount64();
     }
+    hidden_count = 0;
+    hidden_add((const char *)data_ptr, data_len, "<game data>", true);
+    hidden_add((const char *)content_ptr, content_len, "<game content>", true);
+    hidden_add((const char *)exe_ptr, exe_len, "<game folder>", true);
+    hidden_environment();
     bool folder_known = resolve_report_dir();
+    if (installed) {
+        spin_unlock(&g_win.data_lock);
+        return folder_known ? 0 : -3;
+    }
 
     HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
     HMODULE ntd = GetModuleHandleW(L"ntdll.dll");
@@ -998,6 +1066,18 @@ int32_t pe_crash_install(
     return 0;
 }
 
+int32_t pe_crash_install(
+    const uint8_t *dir_ptr,     uint64_t dir_len,
+    const uint8_t *name_ptr,    uint64_t name_len,
+    const uint8_t *engine_ptr,  uint64_t engine_len,
+    const uint8_t *game_ptr,    uint64_t game_len,
+    const uint8_t *version_ptr, uint64_t version_len,
+    const uint8_t *card_ptr,    uint64_t card_len
+) {
+    return install_common(dir_ptr, dir_len, name_ptr, name_len, engine_ptr, engine_len,
+        game_ptr, game_len, version_ptr, version_len, card_ptr, card_len, NULL, 0, NULL, 0, NULL, 0, false);
+}
+
 int32_t pe_crash_uninstall(void) {
     if (atomic_load_explicit(&g_win.installed, memory_order_acquire) == 0) return 0;
     give_back_runtime(signal, _set_invalid_parameter_handler);
@@ -1036,6 +1116,7 @@ void pe_crash_push_log(const uint8_t *line_ptr, uint64_t line_len) {
     spin_lock(&g_win.data_lock);
     uint32_t idx = g_win.log_head;
     memcpy(g_win.log_lines[idx], line_ptr, n);
+    g_win.log_times[idx] = GetTickCount64() - g_win.start_ms;
     g_win.log_lens[idx] = (uint32_t)n;
     g_win.log_head = (idx + 1u) % PE_CRASH_LOG_CAP;
     if (g_win.log_count < PE_CRASH_LOG_CAP) g_win.log_count++;
@@ -1126,11 +1207,11 @@ int32_t pe_crash_write_report_now(
 
 static volatile uint64_t g_stack_sink = 0;
 
-static void overflow_stack(uint64_t depth) {
+__declspec(noinline) void deeper(uint64_t depth) {
     volatile uint8_t pad[1024];
-    pad[0] = (uint8_t)depth;
-    if (depth != UINT64_MAX) overflow_stack(depth + 1);
-    g_stack_sink += pad[0]; /* after the call, so that it stays a call */
+    pad[depth & 1023] = (uint8_t)depth;
+    if (depth != UINT64_MAX) deeper(depth + 1);
+    g_stack_sink += pad[depth & 1023];
 }
 
 void pe_crash_trigger_trial(uint32_t kind) {
@@ -1146,7 +1227,7 @@ void pe_crash_trigger_trial(uint32_t kind) {
             break;
         }
         case PE_CRASH_TRIAL_STACK:
-            overflow_stack(1);
+            deeper(1);
             break;
         case PE_CRASH_TRIAL_ABORT:
             abort();
@@ -1173,13 +1254,9 @@ int32_t pe_crash_install_desktop(
     const uint8_t *content_ptr, uint64_t content_len,
     const uint8_t *exe_ptr,     uint64_t exe_len
 ) {
-    (void)data_ptr; (void)data_len;
-    (void)content_ptr; (void)content_len;
-    (void)exe_ptr; (void)exe_len;
-    return pe_crash_install(
-        dir_ptr, dir_len, name_ptr, name_len, engine_ptr, engine_len,
-        game_ptr, game_len, version_ptr, version_len, card_ptr, card_len
-    );
+    return install_common(dir_ptr, dir_len, name_ptr, name_len, engine_ptr, engine_len,
+        game_ptr, game_len, version_ptr, version_len, card_ptr, card_len, data_ptr, data_len,
+        content_ptr, content_len, exe_ptr, exe_len, true);
 }
 
 int32_t pe_crash_set_desktop_facts(
@@ -1188,7 +1265,11 @@ int32_t pe_crash_set_desktop_facts(
     const uint8_t *version_ptr, uint64_t version_len,
     const uint8_t *card_ptr,    uint64_t card_len
 ) {
-    (void)name_ptr; (void)name_len;
+    if (name_ptr && name_len) {
+        spin_lock(&g_win.data_lock);
+        copy_slice_to_cstr(g_win.name, sizeof(g_win.name), name_ptr, name_len);
+        spin_unlock(&g_win.data_lock);
+    }
     return pe_crash_set_facts(game_ptr, game_len, version_ptr, version_len, card_ptr, card_len);
 }
 
@@ -1196,18 +1277,44 @@ uint64_t pe_crash_desktop_preview(
     const uint8_t *cause_ptr, uint64_t cause_len,
     uint8_t *out_ptr,         uint64_t out_len
 ) {
-    return pe_crash_format_report_preview(cause_ptr, cause_len, out_ptr, out_len);
+    if (!out_ptr || !out_len) return 0;
+    return (uint64_t)format_desktop_report((char *)out_ptr, out_len, (const char *)cause_ptr, cause_len, NULL);
 }
 
-void pe_crash_run_trial(uint32_t kind) {
+/* Keep the same exported diagnostic symbol as the other desktop hosts. */
+#if defined(__clang__)
+__attribute__((noinline))
+void pe_crash_trial_run_impl(uint32_t kind) __asm__("RNvNtCs1_5crash5Trial3run");
+#endif
+__declspec(noinline) void pe_crash_trial_run_impl(uint32_t kind) {
+    const char *label = "--crash-test: Unknown";
+    if (kind == PE_CRASH_TRIAL_PANIC) label = "--crash-test: Panic";
+    else if (kind == PE_CRASH_TRIAL_FAULT) label = "--crash-test: Fault";
+    else if (kind == PE_CRASH_TRIAL_STACK) label = "--crash-test: Overflow";
+    else if (kind == PE_CRASH_TRIAL_HEAP || kind == PE_CRASH_TRIAL_OLD_HEAP) label = "--crash-test: Heap";
+    else if (kind == PE_CRASH_TRIAL_ABORT) label = "--crash-test: Abort";
+    else if (kind == PE_CRASH_TRIAL_ILLEGAL) label = "--crash-test: Illegal";
+    pe_crash_push_log((const uint8_t *)label, (uint64_t)strlen(label));
     if (kind == PE_CRASH_TRIAL_PANIC) {
         const char *msg = "--crash-test asked for this panic";
-        uint8_t pbuf[512];
+        uint8_t pbuf[PE_PATH_CAP + 256];
         uint64_t pwritten = 0;
-        (void)pe_crash_write_report_now((const uint8_t *)msg, (uint64_t)strlen(msg), pbuf, sizeof(pbuf), &pwritten);
+        int32_t rc = pe_crash_write_report_now((const uint8_t *)msg, (uint64_t)strlen(msg), pbuf, sizeof(pbuf), &pwritten);
+        say(msg,strlen(msg));
+        say("\n",1);
+        if (rc == 0) {
+            say((const char *)pbuf, (size_t)pwritten);
+            say("\n",1);
+        }
         TerminateProcess(GetCurrentProcess(), 101u);
     }
     pe_crash_trigger_trial(kind);
+    g_stack_sink++; /* retain this caller for the native fault trial */
+}
+
+void pe_crash_run_trial(uint32_t kind) {
+    pe_crash_trial_run_impl(kind);
+    g_stack_sink++;
 }
 
 void pe_crash_exit_now(int32_t code) {

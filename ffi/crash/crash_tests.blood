@@ -195,3 +195,34 @@ test "busy-computer crash report elapsed bounds (70f0d4077) and segment/old-heap
         assert CrashRaw.uninstall() == 0i32
     }
 }
+
+test "desktop crash hides case-folded paths in both causes and log messages" {
+    provide { CrashRaw } {
+        let rc = CrashRaw.install_desktop(
+            b"/tmp/pe-crash-path-test", b"Bell Yard", b"0.9", b"bell-yard, build abc", b"1", b"none opened",
+            std.bytes.of_str("C:\\Users\\Bo Zoë\\AppData\\Roaming\\Bell"),
+            b"/Volumes/Workshop/Content", b"/Volumes/Workshop",
+        )
+        assert rc == 0i32
+        defer {
+            let _ = CrashRaw.uninstall()
+        }
+        CrashRaw.push_log(std.bytes.of_str("read c:\\\\USERS\\\\BO zOË\\\\AppData\\\\roaming\\\\bell\\\\load.json"))
+        CrashRaw.push_log(b"mounted /Volumes/Workshop/Content/model.vmd")
+        CrashRaw.push_log(b"opened /Volumes/Workshop/game.log")
+        CrashRaw.push_log(b"read \\\\workshop-host\\Secret\\Backup\\paint.png")
+        CrashRaw.push_log(b"heard /home/Workshop Person/Recordings/whistle.wav")
+        let buf: [u8; 8192] = [0u8; 8192]
+        let n = CrashRaw.desktop_preview(b"lost D:\\Workshop Two\\Notes\\report.txt", mut buf)
+        assert n > 0u64 && n < 8192u64
+        let shown = bytes_to_str(buf, n)
+        assert shown.contains("lost <folder>\\report.txt")
+        assert shown.contains("read <game data>\\\\load.json")
+        assert shown.contains("mounted <game content>/model.vmd")
+        assert shown.contains("opened <game folder>/game.log")
+        assert shown.contains("read <folder>\\paint.png")
+        assert shown.contains("heard <folder>/whistle.wav")
+        assert !shown.contains("zOË") && !shown.contains("Workshop") && !shown.contains("workshop-host")
+        assert !shown.contains("Secret") && !shown.contains("Recordings")
+    }
+}
