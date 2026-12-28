@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-221. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-222. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,10 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-221 · Codex (Heralds of Destruction) · Paused cinematic camera slips when the world origin shifts
+
+Venom 0.2.0 during the compiled player integration for ER-178, compared with Rust 0.2.2. Open a static shot with its eye at x=0 on a streaming map, pause it and move the origin 64 units east. The Rust browser player resolves the eye at −64. The first Venom implementation in targets/player-web/src/sequence_session.blood kept it at 0. Reproduced on the native session with a [64,−16,32] shift. The director used the same row for authored and current coordinates. Preserve the opening reference for fixed tracks and adjust the current frame for live subjects, including paused playback. Initial session tests pass locally. Browser and upstream verification remain open.
 
 ### ER-220 · Codex (Heralds of Destruction) · Sequence markers take the wrong path across a loop
 
