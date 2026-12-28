@@ -67,8 +67,17 @@ pub struct LevelRuntime {
     pub loader: LevelLoaderMachine
     pub pending_carry: Vec<str>
     pub pending_rebase: bool = false
+    pub pending_camera: bool = false
+    pub pending_request: str = "{}"
+    pub generations: pe_codec.SortedMap<u32> = pe_codec.SortedMap.new<u32>()
+    pub lead_ticks: u32 = 2u32
+    pub cancel_input: Option<str> = .None
+    pub references: Vec<LevelReference> = []
+    pub world_id: str = ""
+    pub entry: Vec<SimEvent> = []
     pub pending_places: pe_codec.SortedMap<CellPlacement> = pe_codec.SortedMap.new<CellPlacement>()
     pub grid: Option<CellGrid>
+    pub cells: CellActivity = CellActivity {}
     pub stream: Option<StreamLive>
     pub frame_shift: [f64; 3]
     pub transitions: u32
@@ -119,7 +128,7 @@ pub fn LevelRuntime.clone_level(lv: LevelRuntime) -> LevelRuntime {
             .Some(CellGrid {
                 size: g.size, origins: move origins
                 focus: match g.focus { .Some(f) => .Some(f.clone()), .None => .None }
-                prefetch: g.prefetch, rates: g.rates, tracks: Vec.new<ActivityTrack>(), stream: move sc
+                prefetch: g.prefetch, rates: g.rates, tracks: g.copy_tracks(), stream: move sc
             })
         }
         .None => .None
@@ -148,7 +157,10 @@ pub fn LevelRuntime.clone_level(lv: LevelRuntime) -> LevelRuntime {
         })
         .None => .None
     }
+    let entry = Vec.with_capacity<SimEvent>(lv.entry.len())
+    for i in 0u64..lv.entry.len() { entry.push(SimEvent.new(lv.entry[i].tick, lv.entry[i].kind, lv.entry[i].detail)) }
     LevelRuntime {
+        entry: move entry
         active_level: lv.active_level.clone()
         entered_tick: lv.entered_tick
         loader: LevelLoaderMachine {
@@ -162,7 +174,15 @@ pub fn LevelRuntime.clone_level(lv: LevelRuntime) -> LevelRuntime {
         }
         pending_carry: lv.pending_carry.clone()
         pending_rebase: lv.pending_rebase
+        pending_camera: lv.pending_camera
+        pending_request: lv.pending_request.clone()
+        generations: lv.generations.clone_map()
+        lead_ticks: lv.lead_ticks
+        cancel_input: match lv.cancel_input { .Some(k) => .Some(k.clone()), .None => .None }
+        references: lv.copy_references()
+        world_id: lv.world_id.clone()
         pending_places: lv.copy_placements()
+        cells: lv.cells.copy_activity()
         grid: move grid_c
         stream: move stream_c
         frame_shift: lv.frame_shift
@@ -175,7 +195,15 @@ pub fn LevelRuntime.clone_level(lv: LevelRuntime) -> LevelRuntime {
 pub fn LevelRuntime.from_project(project: Project) -> Result<Option<LevelRuntime>, str> {
     let .Some(play) = project.game.play else { return .Ok(.None) }
     let .Some(plan) = play.levels else { return .Ok(.None) }
-    let grid = plan.build_cell_grid()?
+    let cells = CellActivity {}
+    let grid: Option<CellGrid> = match move plan.build_cell_grid()? {
+        .Some(g) => {
+            g.bind_tracks(project, plan)?
+            cells.open(g, plan.initial)?
+            .Some(move g)
+        }
+        .None => .None
+    }
     let stream: Option<StreamLive> = match grid {
         .Some(g) => {
             if g.stream is .Some(_) {
@@ -185,11 +213,17 @@ pub fn LevelRuntime.from_project(project: Project) -> Result<Option<LevelRuntime
         }
         .None => .None
     }
+    let references = project.level_references(plan, grid)?
     .Ok(.Some(LevelRuntime {
+        references: move references
+        world_id: project.game.id.clone()
+        lead_ticks: plan.lead_ticks
+        cancel_input: match plan.cancel_input { .Some(key) => .Some(key.clone()), .None => .None }
         active_level: plan.initial.clone()
         entered_tick: 0u32
         loader: LevelLoaderMachine.new(plan.initial)
         pending_carry: Vec.new<str>()
+        cells: move cells
         grid: move grid
         stream: move stream
         frame_shift: [0.0f64, 0.0f64, 0.0f64]
@@ -206,6 +240,7 @@ pub fn LevelRuntime.request_json(mut lv: LevelRuntime, text: str, tick: u32) -> 
             lv.last_receipt_json = level_receipt_json(tick, lv.active_level, old.target_level, "cancelled", .None)
         }
         lv.loader.cancel()
+        lv.pending_camera = false
         lv.pending_rebase = false
         lv.pending_places = pe_codec.SortedMap.new<CellPlacement>()
         lv.pending_carry.clear()
@@ -245,6 +280,7 @@ pub fn LevelRuntime.request_json(mut lv: LevelRuntime, text: str, tick: u32) -> 
     for id in lv.pending_places.keys_view() {
         if !lv.pending_carry.contains(id) { return .Err("place requires a carried actor: ${id}") }
     }
+    lv.pending_request = lv.canonical_request(target, v)?
     lv.loader.request(LevelLoadRequest { target_level: move target, directive, due_tick: due, seed: 0u32, arrival }, tick)?
     lv.requested_tick = tick
     .Ok(())
@@ -271,6 +307,12 @@ priv fn level_cell_label(grid: Option<CellGrid>, cell: CellCoord) -> str {
 /// JSON value for scripts (`VALUE_LEVEL`), matching `origin/main:crates/world/src/levels.rs::Active::summary`.
 pub fn LevelRuntime.state_json(lv: LevelRuntime) -> str {
     let jb = JsonBuf.with_capacity(256u64)
+    lv.write_view(mut jb)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+fn LevelRuntime.write_view(lv: LevelRuntime, mut jb: JsonBuf) {
     jb.push_raw("{\"id\":")
     jb.push_str(lv.active_level)
     jb.push_raw(",\"serial\":")
@@ -296,6 +338,10 @@ pub fn LevelRuntime.state_json(lv: LevelRuntime) -> str {
         }
         .None => jb.push_raw("null")
     }
+    if lv.grid is .Some(g) {
+        lv.cells.append_cell(g, true, mut jb)
+        lv.cells.append_tracks(g, true, mut jb)
+    }
     jb.push_raw(",\"transitions\":")
     jb.push_u32(lv.transitions)
     if lv.stream is .Some(st) {
@@ -316,8 +362,6 @@ pub fn LevelRuntime.state_json(lv: LevelRuntime) -> str {
         if lv.grid is .Some(grid) && grid.stream is .Some(cfg) { st.view_json(grid, cfg, mut jb) }
         else { jb.push_raw("null") }
     }
-    jb.push_raw("}")
-    jb.into_str()
 }
 
 // ---------------------------------------------------------------------------

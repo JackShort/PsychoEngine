@@ -102,6 +102,11 @@ pub struct CellPlacement {
 
 fn LevelRuntime.read_cell_carry(mut lv: LevelRuntime, v: std.json.Value) -> Result<(), str> {
     lv.pending_rebase = false
+    lv.pending_camera = false
+    if v.get_view("carry") is .Some(c) && c.get_view("camera") is .Some(request) {
+        let .Some(on) = request.as_bool() else { return .Err("carry.camera requires true or false") }
+        lv.pending_camera = on
+    }
     lv.pending_places = pe_codec.SortedMap.new<CellPlacement>()
     if v.get_view("carry") is .Some(c) && c.get_view("rebase") is .Some(rebase) {
         let .Some(on) = rebase.as_bool() else { return .Err("carry.rebase requires true or false") }
@@ -146,4 +151,49 @@ fn LevelRuntime.copy_placements(lv: LevelRuntime) -> pe_codec.SortedMap<CellPlac
         }
     }
     out
+}
+
+/// Convert between committed frames. Stream relocation uses the live origin
+/// rather than the cell in which the old scene originally opened.
+priv fn LevelRuntime.destination(lv: LevelRuntime, target: str) -> Result<CellCoord, str> {
+    let .Some(g) = lv.grid else { return .Err("carry.rebase needs a level cell grid") }
+    if g.find_origin(target) is .Some(at) { return .Ok(at) }
+    if g.stream is .Some(_) && stream_parse_cell(target) is .Some(at) { return .Ok(at) }
+    .Err("unknown destination cell")
+}
+
+fn LevelRuntime.rebase_point(lv: LevelRuntime, target: str, point: [f32; 3]) -> Result<[f32; 3], str> {
+    let .Some(g) = lv.grid else { return .Err("carry.rebase needs a level cell grid") }
+    let at = lv.destination(target)?
+    let before = CellAddress.new(lv.cells.origin, point, g.size)?
+    before.relative(at, g.size)
+}
+
+fn LevelRuntime.carried_camera(lv: LevelRuntime, camera: Lens, target: str) -> Result<Option<Lens>, str> {
+    if !lv.pending_camera { return .Ok(.None) }
+    let lens = camera
+    lens.cut = true
+    if lv.pending_rebase {
+        lens.eye = lv.rebase_point(target, camera.eye)?
+        lens.target = lv.rebase_point(target, camera.target)?
+        if camera.probe_target is .Some(probe) { lens.probe_target = .Some(lv.rebase_point(target, probe)?) }
+        if !lens.is_valid() { return .Err("invalid rebased camera") }
+        lens.cut = cell_distance(lv.cells.origin, lv.destination(target)?) != 1u32
+    }
+    .Ok(.Some(lens))
+}
+
+fn LevelRuntime.rebase_staged(lv: LevelRuntime, target: str, mut pose: ActorPose) -> Result<(), str> {
+    let held = std.mem.replace(mut pose.staged, .None)
+    if move held is .Some(staged) {
+        for i in 0u64..staged.look.len() {
+            staged.look[i].target = lv.rebase_point(target, staged.look[i].target)?
+        }
+        for i in 0u64..staged.ik.len() {
+            staged.ik[i].target = lv.rebase_point(target, staged.ik[i].target)?
+            if staged.ik[i].pole is .Some(pole) { staged.ik[i].pole = .Some(lv.rebase_point(target, pole)?) }
+        }
+        pose.staged = .Some(move staged)
+    }
+    .Ok(())
 }

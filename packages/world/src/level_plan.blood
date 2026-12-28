@@ -12,6 +12,9 @@ pub struct LevelPlan {
     pub scenes: Vec<LevelScene>
     /// Roots that every level has.
     pub shared: Vec<str>
+    pub references: Vec<str> = []
+    pub lead_ticks: u32 = 2u32
+    pub cancel_input: Option<str> = .None
     /// Whether the levels are cells of one large world, which gives an entity to a level by its place.
     pub streamed: bool
     /// Cell grid size in metres (`cells.size`) when authored, 0 if not a cell world.
@@ -47,6 +50,9 @@ pub fn LevelPlan.clone_plan(p: LevelPlan) -> LevelPlan {
         initial: p.initial.clone()
         scenes: move scenes
         shared: p.shared.clone()
+        references: p.references.clone()
+        lead_ticks: p.lead_ticks
+        cancel_input: match p.cancel_input { .Some(key) => .Some(key.clone()), .None => .None }
         streamed: p.streamed
         cell_size: p.cell_size
         cells_json: match p.cells_json { .Some(s) => .Some(s.clone()), .None => .None }
@@ -61,6 +67,9 @@ fn read_level_plan(move f: Fields, mut issues: Vec<Issue>) -> LevelPlan {
         initial: f.text("initial", "")
         scenes: Vec.new<LevelScene>()
         shared: f.texts("shared")
+        references: f.texts("references")
+        lead_ticks: f.whole("leadTicks", 2i64, 1i64, 600i64).to_u32()
+        cancel_input: f.maybe_text("cancelInput")
         streamed: false
     }
     let scenes = f.members("scenes")
@@ -87,21 +96,10 @@ pub fn LevelPlan.build_cell_grid(plan: LevelPlan) -> Result<Option<CellGrid>, st
     let .Some(raw) = plan.cells_json else { return .Ok(.None) }
     let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .Err("invalid levels.cells JSON") }
     if !v.is_object() { return .Err("levels.cells must be an object") }
-    let size_f = if v.get_view("size") is .Some(sv) { sv.as_f64() ?? 64.0 } else { 64.0 }
-    let size = size_f.to_u32()
-    let _ = valid_cell_size(size)?
+    let size = cell_whole(v, "size", 0u32)?
+    valid_cell_size(size)?
     let grid = CellGrid.new(size)
-    if v.get_view("focus") is .Some(fv) { if fv.as_str() is .Some(s) { grid.focus = .Some(move s) } }
-    if v.get_view("origins") is .Some(.Object { keys, values }) {
-        for i in 0u64..keys.len() {
-            if values[i] is .List { items } && items.len() == 3u64 {
-                let x = (items[0u64].as_f64() ?? 0.0).to_i32()
-                let y = (items[1u64].as_f64() ?? 0.0).to_i32()
-                let z = (items[2u64].as_f64() ?? 0.0).to_i32()
-                grid.add_origin(keys[i].clone(), CellCoord { x, y, z })?
-            }
-        }
-    }
+    grid.read_activity(plan, v)?
     if v.get_view("stream") is .Some(sv) && sv.is_object() {
         let cfg = StreamConfig.default()
         if sv.get_view("load") is .Some(x) { if x.as_f64() is .Some(n) { cfg.load = .Some(n.to_f32()) } }

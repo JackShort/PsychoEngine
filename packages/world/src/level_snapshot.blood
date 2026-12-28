@@ -1,0 +1,246 @@
+/// Committed level data participates in digests and replay comparisons.
+/// Loader progress, render prefetch tasks and cached layouts stay out.
+namespace world
+
+priv fn JsonBuf.address(mut b: JsonBuf, at: CellAddress) {
+    b.push_raw("{\"cell\":")
+    b.cell(at.cell)
+    b.push_raw(",\"local\":")
+    b.push_f32_3(at.local)
+    b.push_byte(125u8)
+}
+
+priv fn CellActivity.snapshot(c: CellActivity, g: CellGrid, mut b: JsonBuf) {
+    b.push_raw("{\"tick\":")
+    b.push_u32(c.tick)
+    b.push_raw(",\"origin\":")
+    b.cell(c.origin)
+    if c.continuous_camera { b.push_raw(",\"continuousCamera\":true") }
+    b.push_raw(",\"focus\":")
+    b.address(c.focus)
+    b.push_raw(",\"hint\":")
+    if c.hint is .Some(h) {
+        b.push_raw("{\"to\":")
+        b.push_str(h.to)
+        b.push_raw(",\"since\":")
+        b.push_u32(h.since)
+        b.push_raw(",\"lastNear\":")
+        b.push_u32(h.last_near)
+        b.push_byte(125u8)
+    } else { b.push_raw("null") }
+    b.push_raw(",\"due\":")
+    if c.due is .Some(tick) { b.push_u32(tick) } else { b.push_raw("null") }
+    c.append_tracks(g, false, mut b)
+    b.push_byte(125u8)
+}
+
+priv fn StreamLive.snapshot(st: StreamLive, mut b: JsonBuf) {
+    b.push_raw("{\"origin\":")
+    b.cell(st.origin)
+    b.push_raw(",\"cells\":[")
+    for i in 0u64..st.cells.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_raw("{\"cell\":")
+        b.cell(st.cells[i].cell)
+        b.push_raw(",\"since\":")
+        b.push_u32(st.cells[i].since)
+        b.push_byte(125u8)
+    }
+    b.push_byte(93u8)
+    if !st.pending.is_empty() {
+        b.push_raw(",\"pending\":[")
+        for i in 0u64..st.pending.len() {
+            if i > 0u64 { b.push_byte(44u8) }
+            b.push_raw("{\"cell\":")
+            b.cell(st.pending[i].cell)
+            b.push_raw(",\"reason\":")
+            b.push_str(st.pending[i].reason)
+            b.push_byte(125u8)
+        }
+        b.push_byte(93u8)
+    }
+    if !st.released.is_empty() {
+        b.push_raw(",\"released\":[")
+        for i in 0u64..st.released.len() {
+            if i > 0u64 { b.push_byte(44u8) }
+            b.push_raw("{\"cell\":")
+            b.cell(st.released[i].cell)
+            b.push_raw(",\"tick\":")
+            b.push_u32(st.released[i].tick)
+            b.push_raw(",\"reason\":")
+            b.push_str(st.released[i].reason)
+            b.push_byte(125u8)
+        }
+        b.push_byte(93u8)
+    }
+    if !st.parked.is_empty() {
+        b.push_raw(",\"parked\":[")
+        for i in 0u64..st.parked.len() {
+            if i > 0u64 { b.push_byte(44u8) }
+            let actor = st.parked[i]
+            b.push_raw("{\"id\":")
+            b.push_str(actor.id)
+            b.push_raw(",\"at\":")
+            b.address(actor.at)
+            b.push_raw(",\"rotation\":")
+            b.push_f32_4(actor.rotation)
+            b.push_raw(",\"since\":")
+            b.push_u32(actor.since)
+            b.push_byte(125u8)
+        }
+        b.push_byte(93u8)
+    }
+    if !st.absent.is_empty() { b.push_raw(",\"absent\":"); b.stream_ids(st.absent.view_of()) }
+    if !st.visitors.is_empty() { b.push_raw(",\"visitors\":"); b.stream_ids(st.visitors.view_of()) }
+    b.push_raw(",\"rebases\":")
+    b.push_u32(st.rebases)
+    b.push_raw(",\"changes\":")
+    b.push_u32(st.changes)
+    if !st.last.is_empty() { b.push_raw(",\"last\":"); b.push_raw(st.last) }
+    b.push_byte(125u8)
+}
+
+fn Arcade.save_level_generations(mut a: Arcade, tick: u32, carried: [str]) -> Result<(), str> {
+    if a.runtime.levels is .None { return .Ok(()) }
+    let old = a.runtime.levels.take()
+    let .Some(lv) = move old else { return .Ok(()) }
+    let carried_ids = std.Set.new<str>()
+    for id in carried { let _ = carried_ids.insert(id.clone()) }
+    let names = Vec.with_capacity<str>(a.sdk.actors.len())
+    for i in 0u64..a.sdk.actors.len() {
+        let actor = a.sdk.actors[i]
+        if actor.generation == 0u32 || a.poses.get_view(actor.id) is .None { continue }
+        names.push(actor.id.clone())
+    }
+    names.sort_by(|x: str, y: str| -> Ordering { pe_codec.cmp_str_bytes(x, y) })
+    for id in names {
+        let previous = if lv.generations.get_view(id) is .Some(g) { g.to_owned() } else { 0u32 }
+        let generation = previous
+        if previous == 0u32 || !carried_ids.contains(id) {
+            if previous == 4294967295u32 { return .Err("actor generation exhausted") }
+            generation = previous + 1u32
+            if lv.stream is .Some(_) && generation <= tick { generation = tick + 1u32 }
+            let _ = lv.generations.insert(id.clone(), generation)
+        }
+        if a.actor_index(id) is .Some(index) { a.sdk.actors[index].generation = generation }
+    }
+    if lv.stream is .Some(_) { lv.stream_generations(a.sdk) }
+    a.runtime.levels = .Some(move lv)
+    .Ok(())
+}
+
+fn LevelRuntime.stream_generations(mut lv: LevelRuntime, sdk: SdkStore) {
+    let names = Vec.with_capacity<str>(sdk.actors.len())
+    let numbers = std.Map.new<str, u32>()
+    for i in 0u64..sdk.actors.len() {
+        let actor = sdk.actors[i]
+        if actor.generation == 0u32 { continue }
+        let _ = numbers.insert(actor.id.clone(), actor.generation)
+        names.push(actor.id.clone())
+    }
+    names.sort_by(|x: str, y: str| -> Ordering { pe_codec.cmp_str_bytes(x, y) })
+    let values = Vec.with_capacity<u32>(names.len())
+    for id in names { values.push(numbers.lookup(id) ?? 0u32) }
+    lv.generations = pe_codec.SortedMap.from_sorted(move names, move values)
+}
+
+fn LevelRuntime.append_snapshot(lv: LevelRuntime, sdk_on: bool, mut b: JsonBuf) {
+    b.push_raw("\"level\":{")
+    if lv.grid is .Some(g) {
+        b.push_raw("\"cells\":")
+        lv.cells.snapshot(g, mut b)
+        b.push_byte(44u8)
+    }
+    b.push_raw("\"id\":")
+    b.push_str(lv.active_level)
+    b.push_raw(",\"serial\":")
+    b.push_u32(lv.transitions + 1u32)
+    b.push_raw(",\"entered\":")
+    b.push_u32(lv.entered_tick)
+    b.push_raw(",\"pending\":")
+    if lv.loader.pending is .Some(req) {
+        b.push_raw("{\"at\":")
+        b.push_u32(req.due_tick)
+        b.push_raw(",\"requested\":")
+        b.push_u32(lv.requested_tick)
+        b.push_raw(",\"request\":")
+        b.push_raw(lv.pending_request)
+        b.push_byte(125u8)
+    } else { b.push_raw("null") }
+    b.push_raw(",\"last\":")
+    b.push_raw(if lv.last_receipt_json.is_empty() { "null" } else { lv.last_receipt_json })
+    if !sdk_on && !lv.generations.is_empty() {
+        b.push_raw(",\"generations\":{")
+        for i in 0u64..lv.generations.len() {
+            if i > 0u64 { b.push_byte(44u8) }
+            b.push_key(lv.generations.keys_view()[i])
+            b.push_u32(lv.generations.val(i))
+        }
+        b.push_byte(125u8)
+    }
+    if lv.stream is .Some(st) {
+        b.push_raw(",\"stream\":")
+        st.snapshot(mut b)
+    }
+    b.push_raw("},")
+}
+
+
+priv fn carry_names(v: std.json.Value, key: str) -> Result<Vec<str>, str> {
+    let rows: Vec<str> = []
+    let .Some(carry) = v.get_view("carry") else { return .Ok(move rows) }
+    let .Some(raw) = carry.get_view(key) else { return .Ok(move rows) }
+    let .List { items } = raw else { return .Err("carry.${key} needs an array") }
+    let added = std.Set.new<str>()
+    for i in 0u64..items.len() {
+        let name = items[i].as_str() ?? ""
+        if !is_level_label(name) { return .Err("invalid ID in carry.${key}") }
+        if added.insert(name.clone()) { rows.push(move name) }
+    }
+    rows.sort_by(|x: str, y: str| -> Ordering { pe_codec.cmp_str_bytes(x, y) })
+    .Ok(move rows)
+}
+
+fn LevelRuntime.canonical_request(lv: LevelRuntime, target: str, v: std.json.Value) -> Result<str, str> {
+    let b = JsonBuf.with_capacity(300u64)
+    b.push_raw("{\"to\":")
+    b.push_str(target)
+    let ids = lv.pending_carry.clone()
+    ids.sort_by(|x: str, y: str| -> Ordering { pe_codec.cmp_str_bytes(x, y) })
+    let state = carry_names(v, "state")?
+    let extensions = carry_names(v, "extensions")?
+    if state.len() > LEVEL_MAX_TRANSFERS || ids.len() > LEVEL_MAX_TRANSFERS { return .Err("too many carried entities or state fields") }
+    b.push_raw(",\"carry\":{\"entities\":")
+    b.stream_ids(ids.view_of())
+    b.push_raw(",\"state\":")
+    b.stream_ids(state.view_of())
+    b.push_raw(",\"camera\":")
+    b.push_bool(lv.pending_camera)
+    for key in ["weather", "worldTimers", "worldStreams"] {
+        b.push_byte(44u8)
+        b.push_key(key)
+        if v.get_view("carry") is .Some(c) && c.get_view(key) is .Some(flag) {
+            let .Some(enabled) = flag.as_bool() else { return .Err("carry.${key} needs true or false") }
+            b.push_bool(enabled)
+        } else { b.push_bool(false) }
+    }
+    if !extensions.is_empty() { b.push_raw(",\"extensions\":"); b.stream_ids(extensions.view_of()) }
+    if lv.pending_rebase { b.push_raw(",\"rebase\":true") }
+    b.push_raw("},\"place\":{")
+    for i in 0u64..lv.pending_places.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_key(lv.pending_places.keys_view()[i])
+        let place = lv.pending_places.val(i)
+        b.push_raw("{\"translation\":")
+        if place.translation is .Some(t) { b.push_f32_3(t) } else { b.push_raw("null") }
+        b.push_raw(",\"rotation\":")
+        if place.rotation is .Some(q) { b.push_f32_4(q) } else { b.push_raw("null") }
+        b.push_raw(",\"stop\":")
+        b.push_bool(place.stop)
+        b.push_byte(125u8)
+    }
+    b.push_raw("},\"leadTicks\":")
+    if v.get_view("leadTicks") is .Some(lead) && lead.as_i64() is .Some(ticks) { b.push_i64(ticks) } else { b.push_raw("null") }
+    b.push_byte(125u8)
+    .Ok(b.into_str())
+}

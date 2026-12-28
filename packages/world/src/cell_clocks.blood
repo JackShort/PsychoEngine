@@ -1,0 +1,420 @@
+/// The frozen progress of every resident or distant level clock travels
+/// with the run. A coarse cadence is shortened at an exact completion.
+namespace world
+
+@derive(Copy, Eq, Show)
+pub struct TrackClockState {
+    pub value: i32
+    pub phase: u32 = 0u32
+    pub paused: bool
+    pub settled: u32 = 0u32
+    pub due: Option<u32> = .None
+    pub completed_at: Option<u32> = .None
+    pub updates: u32 = 0u32
+}
+
+@derive(Eq, Show)
+pub struct PrefetchHint {
+    pub to: str
+    pub since: u32
+    pub last_near: u32
+}
+
+pub struct CellActivity {
+    pub tick: u32 = 0u32
+    pub origin: CellCoord = CellCoord.zero()
+    pub focus: CellAddress = CellAddress { cell: CellCoord.zero(), local: [0.0f32, 0.0f32, 0.0f32] }
+    pub continuous_camera: bool = false
+    pub hint: Option<PrefetchHint> = .None
+    pub due: Option<u32> = .None
+    pub clocks: Vec<TrackClockState> = []
+}
+
+fn CellActivity.copy_activity(c: CellActivity) -> CellActivity {
+    CellActivity {
+        tick: c.tick, origin: c.origin, focus: c.focus, continuous_camera: c.continuous_camera, due: c.due, clocks: c.clocks.clone()
+        hint: match c.hint {
+            .None => .None
+            .Some(h) => .Some(PrefetchHint { to: h.to.clone(), since: h.since, last_near: h.last_near })
+        }
+    }
+}
+
+pub fn TrackClockState.from_track(t: ActivityTrack) -> TrackClockState {
+    TrackClockState { value: t.from, paused: t.paused }
+}
+
+priv fn track_tier(scope: TrackScope, home: CellCoord, origin: CellCoord, rates: CellRates) -> (str, u32, bool) {
+    let distance = cell_distance(home, origin)
+    let active = match scope {
+        .Always => true
+        .Resident => distance == 0u32
+        .Unloaded => distance != 0u32
+    }
+    if distance == 0u32 { ("resident", 1u32, active) }
+    else if distance <= rates.neighbor_radius { ("neighbor", rates.neighbor_ticks, active) }
+    else { ("distant", rates.distant_ticks, active) }
+}
+
+priv fn TrackClockState.steps(st: TrackClockState, t: ActivityTrack) -> u64 {
+    let left = i32_abs_diff(st.value, t.to).to_u64()
+    let by = i32_abs_diff(t.step, 0i32).to_u64()
+    (left + by - 1u64) / by
+}
+
+priv fn TrackClockState.schedule(mut st: TrackClockState, t: ActivityTrack, cadence: u32, active: bool) {
+    if st.paused || st.completed_at is .Some(_) || !active { st.due = .None; return }
+    let left = st.steps(t) * t.every_ticks.to_u64() - st.phase.to_u64()
+    let wait = if left < cadence.to_u64() { left.to_u32() } else { cadence }
+    st.due = .Some(std.u32.saturating_add(st.settled, wait))
+}
+
+priv fn TrackClockState.settle(mut st: TrackClockState, t: ActivityTrack, tick: u32) -> Result<bool, str> {
+    if tick < st.settled { return .Err("cell clock moved backwards") }
+    let elapsed = tick - st.settled
+    st.settled = tick
+    if elapsed == 0u32 || st.due is .None { return .Ok(false) }
+    st.updates = std.u32.saturating_add(st.updates, 1u32)
+    let accrued = elapsed.to_u64() + st.phase.to_u64()
+    let increments = accrued / t.every_ticks.to_u64()
+    if increments >= st.steps(t) {
+        st.completed_at = .Some(tick)
+        st.value = t.to
+        st.phase = 0u32
+        st.due = .None
+        return .Ok(true)
+    }
+    st.phase = (accrued % t.every_ticks.to_u64()).to_u32()
+    st.value = (st.value.to_i64() + t.step.to_i64() * increments.to_i64()).to_i32()
+    .Ok(false)
+}
+
+pub fn TrackClockState.apply_command(mut st: TrackClockState, t: ActivityTrack, cmd: TrackCommand, tick: u32) -> TrackClockState {
+    match cmd {
+        .Pause => st.paused = true
+        .Resume => st.paused = false
+        .Restart => st = TrackClockState { value: t.from, paused: false, settled: tick }
+    }
+    st
+}
+
+/// Advance one independent clock with the same deadline rules as the grid.
+pub fn step_track_clock(
+    mut st: TrackClockState, t: ActivityTrack, origin: CellCoord,
+    home: CellCoord, rates: CellRates, tick: u32,
+) -> (TrackClockState, bool) {
+    let (_, cadence, active) = track_tier(t.scope, home, origin, rates)
+    st.schedule(t, cadence, active)
+    let old = st.value
+    if st.due is .Some(at) && at <= tick {
+        let _ = st.settle(t, tick)
+        st.schedule(t, cadence, active)
+    }
+    (st, st.value != old)
+}
+
+fn CellActivity.open(mut c: CellActivity, g: CellGrid, level: str) -> Result<(), str> {
+    let .Some(origin) = g.find_origin(level) else { return .Err("unknown initial cell") }
+    c.origin = origin
+    c.focus.cell = origin
+    c.clocks = Vec.with_capacity<TrackClockState>(g.tracks.len())
+    for i in 0u64..g.tracks.len() { c.clocks.push(TrackClockState.from_track(g.tracks[i])) }
+    c.schedule(g)
+    .Ok(())
+}
+
+priv fn CellActivity.schedule(mut c: CellActivity, g: CellGrid) {
+    c.due = .None
+    for i in 0u64..g.tracks.len() {
+        let t = g.tracks[i]
+        let (_, cadence, active) = track_tier(t.scope, t.home, c.origin, g.rates)
+        c.clocks[i].schedule(t, cadence, active)
+        if c.clocks[i].due is .Some(at) && at <= (c.due ?? 4294967295u32) { c.due = .Some(at) }
+    }
+}
+
+fn CellActivity.transfer(mut c: CellActivity, g: CellGrid, target: str, tick: u32) -> Result<(), str> {
+    if c.tick.to_u64() + 1u64 != tick.to_u64() || g.tracks.len() != c.clocks.len() {
+        return .Err("cell transfer needs a compatible catalog and tick")
+    }
+    if g.find_origin(target) is .Some(at) { c.origin = at }
+    else if g.stream is .Some(_) && stream_parse_cell(target) is .Some(at) { c.origin = at }
+    else { return .Err("unknown destination cell") }
+    c.hint = .None
+    for i in 0u64..g.tracks.len() {
+        if c.clocks[i].settle(g.tracks[i], c.tick)? { return .Err("missed a distant mission deadline") }
+    }
+    c.schedule(g)
+    .Ok(())
+}
+
+priv fn CellGrid.commands(g: CellGrid, text: str) -> Result<std.Map<str, TrackCommand>, str> {
+    let result = std.Map.new<str, TrackCommand>()
+    if text.is_empty() { return .Ok(move result) }
+    let v = std.json.Value.parse(text) catch { _ => return .Err("invalid distant commands") }
+    let .Object { keys, values } = v else { return .Err("distant commands must be an object") }
+    for i in 0u64..keys.len() {
+        let id = keys[i]
+        let lo = 0u64
+        let hi = g.tracks.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if pe_codec.cmp_str_bytes(g.tracks[mid].id, id) == .Less { lo = mid + 1u64 } else { hi = mid }
+        }
+        if lo == g.tracks.len() || g.tracks[lo].id != id { return .Err("unknown distant track ${id}") }
+        let command: TrackCommand = match values[i].as_str() ?? "" {
+            "pause" => .Pause
+            "resume" => .Resume
+            "restart" => .Restart
+            _ => return .Err("unknown command for distant track ${id}")
+        }
+        let _ = result.insert(id.clone(), command)
+    }
+    .Ok(move result)
+}
+
+fn CellActivity.advance(mut c: CellActivity, g: CellGrid, tick: u32, text: str, mut events: Vec<SimEvent>) -> Result<(), str> {
+    if c.tick.to_u64() + 1u64 != tick.to_u64() || c.clocks.len() != g.tracks.len() {
+        return .Err("cell schedule does not match simulation tick")
+    }
+    if text.is_empty() && (c.due is .None || (c.due ?? 0u32) > tick) {
+        c.tick = tick
+        return .Ok(())
+    }
+    let commands = g.commands(text)?
+    c.tick = tick
+    for i in 0u64..g.tracks.len() {
+        let t = g.tracks[i]
+        let command = commands.lookup(t.id)
+        if command is .None && (c.clocks[i].due is .None || (c.clocks[i].due ?? 0u32) > tick) { continue }
+        if c.clocks[i].settle(t, tick)? {
+            let b = JsonBuf.with_capacity(128u64)
+            b.push_raw("{\"entity\":")
+            b.push_str(t.entity)
+            b.push_raw(",\"level\":")
+            b.push_str(t.owner_level)
+            b.push_raw(",\"track\":")
+            b.push_str(t.id)
+            b.push_raw(",\"value\":")
+            b.push_i64(t.to.to_i64())
+            b.push_byte(125u8)
+            events.push(SimEvent.new(tick, "level.trackCompleted", b.into_str()))
+        }
+        if command is .Some(cmd) {
+            let _ = c.clocks[i].apply_command(t, cmd, tick)
+            let kind = match cmd {
+                .Pause => "level.trackPaused"
+                .Resume => "level.trackResumed"
+                .Restart => "level.trackRestarted"
+            }
+            events.push(SimEvent.new(tick, kind, t.id))
+        }
+    }
+    c.schedule(g)
+    .Ok(())
+}
+
+
+/// Intersect the direction of travel with an adjacent cell. Work in the
+/// current local frame to preserve small movements at large addresses.
+priv fn prefetch_entry(point: [f64; 3], direction: [f64; 3], half: f64) -> Option<f64> {
+    let near = 0.0
+    let far = 1.0e150
+    for i in 0u64..3u64 {
+        if std.f64.abs(direction[i]) < 1.0e-12 {
+            if std.f64.abs(point[i]) > half { return .None }
+        } else {
+            let a = (-half - point[i]) / direction[i]
+            let b = (half - point[i]) / direction[i]
+            let lo = if a < b { a } else { b }
+            let hi = if a < b { b } else { a }
+            if lo > near { near = lo }
+            if hi < far { far = hi }
+        }
+    }
+    if near < far { .Some(near) } else { .None }
+}
+
+fn CellActivity.update_hint(mut c: CellActivity, g: CellGrid, local: [f32; 3]) -> Result<(), str> {
+    let prior = c.focus.relative(c.origin, g.size)?
+    c.focus = CellAddress.new(c.origin, local, g.size)?
+    let .Some(limit) = g.prefetch else { return .Ok(()) }
+    let d = [0.0f64, 0.0f64, 0.0f64]
+    let speed2 = 0.0
+    for i in 0u64..3u64 {
+        d[i] = local[i].to_f64() - prior[i].to_f64()
+        speed2 += d[i] * d[i]
+    }
+    let moving = speed2 > 1.0e-12
+    let half = g.size.to_f64() * 0.5
+    let distance2 = limit.distance.to_f64() * limit.distance.to_f64()
+    let release2 = limit.release.to_f64() * limit.release.to_f64()
+    let candidate: Option<u64> = .None
+    let best = 0.0
+    let retain = false
+    for i in 0u64..g.origins.len() {
+        let item = g.origins[i]
+        if cell_distance(c.origin, item.cell) != 1u32 { continue }
+        let offset = stream_offset(item.cell, c.origin, g.size)
+        let point = [0.0f64, 0.0f64, 0.0f64]
+        let gap2 = 0.0
+        for j in 0u64..3u64 {
+            point[j] = local[j].to_f64() - offset[j]
+            let gap = std.f64.abs(point[j]) - half
+            if gap > 0.0 { gap2 += gap * gap }
+        }
+        if c.hint is .Some(h) && h.to == item.level {
+            let last = if !moving && gap2 <= distance2 { c.tick } else { h.last_near }
+            retain = gap2 <= release2 && c.tick - last <= limit.linger_ticks
+            if last != h.last_near { c.hint = .Some(PrefetchHint { to: item.level.clone(), since: h.since, last_near: last }) }
+        }
+        if moving && prefetch_entry(point, d, half) is .Some(time) {
+            let range2 = speed2 * time * time
+            if range2 <= distance2 && (candidate is .None || range2 < best) {
+                candidate = .Some(i)
+                best = range2
+            }
+        }
+    }
+    if candidate is .Some(i) {
+        if c.hint is .Some(h) && h.to == g.origins[i].level {
+            c.hint = .Some(PrefetchHint { to: g.origins[i].level.clone(), since: h.since, last_near: c.tick })
+        } else {
+            c.hint = .Some(PrefetchHint { to: g.origins[i].level.clone(), since: c.tick, last_near: c.tick })
+        }
+    } else if !retain { c.hint = .None }
+    .Ok(())
+}
+
+priv fn Arcade.cell_focus(a: Arcade) -> Result<[f32; 3], str> {
+    if a.runtime.levels is .Some(lv) && lv.grid is .Some(g) && g.focus is .Some(id) {
+        let .Some(pose) = a.poses.get_view(id) else { return .Err("cell focus actor missing") }
+        if a.sdk_on {
+            let .Some(index) = a.actor_index(id) else { return .Err("cell focus actor must remain active") }
+            if !a.sdk.actors[index].active { return .Err("cell focus actor must remain active") }
+        }
+        return .Ok(pose.at.translation)
+    }
+    .Ok(a.camera.eye)
+}
+
+fn Arcade.center_cells(mut a: Arcade) -> Result<(), str> {
+    let point = a.cell_focus()?
+    let focus = if a.runtime.levels is .Some(lv) && lv.grid is .Some(g) {
+        CellAddress.new(lv.cells.origin, point, g.size)?
+    } else { return .Ok(()) }
+    let old = std.mem.replace(mut a.runtime.levels, .None)
+    if move old is .Some(lv) {
+        lv.cells.focus = focus
+        a.runtime.levels = .Some(move lv)
+    }
+    .Ok(())
+}
+
+priv fn LevelRuntime.advance_activity(mut lv: LevelRuntime, tick: u32, commands: str, point: [f32; 3], mut events: Vec<SimEvent>) -> Result<(), str> {
+    let .Some(g) = lv.grid else { return .Err("missing cell grid") }
+    lv.cells.advance(g, tick, commands, mut events)?
+    if g.stream is .Some(_) {
+        lv.cells.focus = CellAddress.new(lv.cells.origin, point, g.size)?
+    } else {
+        lv.cells.update_hint(g, point)?
+        if lv.loader.pending is .Some(_) { lv.cells.hint = .None }
+    }
+    .Ok(())
+}
+
+fn Arcade.advance_cells(mut a: Arcade, tick: u32, mut events: Vec<SimEvent>) -> Result<(), str> {
+    let commands = std.mem.replace(mut a.runtime.distant_json, "")
+    if a.runtime.levels is .None || (a.runtime.levels is .Some(l) && l.grid is .None) {
+        if !commands.is_empty() && commands != "{}" { return .Err("distant commands need a level cell grid") }
+        return .Ok(())
+    }
+    let point = a.cell_focus()?
+    let old = std.mem.replace(mut a.runtime.levels, .None)
+    if move old is .Some(lv) {
+        let result = lv.advance_activity(tick, commands, point, mut events)
+        a.runtime.levels = .Some(move lv)
+        return move result
+    }
+    .Err("missing active level")
+}
+
+priv fn JsonBuf.activity_time(mut b: JsonBuf, tick: Option<u32>) {
+    if tick is .Some(n) { b.push_u32(n) } else { b.push_raw("null") }
+}
+
+fn CellActivity.append_cell(c: CellActivity, g: CellGrid, detail: bool, mut b: JsonBuf) {
+    b.push_raw(",\"cell\":{\"origin\":")
+    b.cell(c.origin)
+    b.push_raw(",\"focus\":{\"cell\":")
+    b.cell(c.focus.cell)
+    b.push_raw(",\"local\":")
+    b.push_f32_3(c.focus.local)
+    b.push_raw("},\"tick\":")
+    b.push_u32(c.tick)
+    b.push_raw(",\"warm\":")
+    if c.hint is .Some(h) {
+        b.push_str(h.to)
+        b.push_raw(",\"since\":")
+        b.push_u32(h.since)
+    } else { b.push_raw("null,\"since\":null") }
+    b.push_raw(",\"nextUpdate\":")
+    b.activity_time(c.due)
+    if detail {
+        b.push_raw(",\"size\":")
+        b.push_u32(g.size)
+        b.push_raw(",\"neighbors\":[")
+        let comma = false
+        for i in 0u64..g.origins.len() {
+            if cell_distance(g.origins[i].cell, c.origin) != 1u32 { continue }
+            if comma { b.push_byte(44u8) }
+            b.push_str(g.origins[i].level)
+            comma = true
+        }
+        b.push_byte(93u8)
+    }
+    b.push_byte(125u8)
+}
+
+fn CellActivity.append_tracks(c: CellActivity, g: CellGrid, detail: bool, mut b: JsonBuf) {
+    if detail { b.push_raw(",\"distant\":{") } else { b.push_raw(",\"clocks\":{") }
+    for i in 0u64..c.clocks.len() {
+        let t = g.tracks[i]
+        let st = c.clocks[i]
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(t.id)
+        b.push_raw(":{\"value\":")
+        b.push_i64(st.value.to_i64())
+        b.push_raw(",\"phase\":")
+        b.push_u32(st.phase)
+        b.push_raw(",\"paused\":")
+        b.push_bool(st.paused)
+        b.push_raw(",\"settled\":")
+        b.push_u32(st.settled)
+        b.push_raw(",\"due\":")
+        b.activity_time(st.due)
+        b.push_raw(",\"completedAt\":")
+        b.activity_time(st.completed_at)
+        b.push_raw(",\"updates\":")
+        b.push_u32(st.updates)
+        if detail {
+            let (mode, cadence, active) = track_tier(t.scope, t.home, c.origin, g.rates)
+            b.push_raw(",\"entity\":")
+            b.push_str(t.entity)
+            b.push_raw(",\"level\":")
+            b.push_str(t.owner_level)
+            b.push_raw(",\"target\":")
+            b.push_i64(t.to.to_i64())
+            b.push_raw(",\"everyTicks\":")
+            b.push_u32(t.every_ticks)
+            b.push_raw(",\"mode\":")
+            b.push_str(mode)
+            b.push_raw(",\"cadence\":")
+            b.push_u32(cadence)
+            b.push_raw(",\"running\":")
+            b.push_bool(active && !st.paused && st.completed_at is .None)
+        }
+        b.push_byte(125u8)
+    }
+    b.push_byte(125u8)
+}

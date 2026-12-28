@@ -447,7 +447,7 @@ pub fn Run.start_compiled_with<S: pe.Program + ProgramFork, P: PluginSet>(
 }
 
 /// Checks whether `target` names a valid discrete scene or streamed cell in `project`'s `LevelPlan`.
-priv fn level_target_exists(project: Project, lv: LevelRuntime, target: str) -> bool {
+fn level_target_exists(project: Project, lv: LevelRuntime, target: str) -> bool {
     let .Some(play) = project.game.play else { return false }
     let .Some(plan) = play.levels else { return false }
     for si in 0u64..plan.scenes.len() {
@@ -476,58 +476,16 @@ priv fn Run.prepare_due_level_transition<M: GameplayModule, P: PluginSet>(
     let .Some(play_cfg) = project.game.play else { return .Ok(.None) }
     if play_cfg.levels is .None { return .Ok(.None) }
     let .Some(lv0) = r.state.play.runtime.levels else { return .Ok(.None) }
-    let lv = lv0.clone_level()
-    let .Some(req) = lv.loader.pending else { return .Ok(.None) }
-    let prev_level = lv.active_level.clone()
-    let req_target = req.target_level.clone()
-    let target_exists = level_target_exists(project, lv, req_target)
-    let is_due = req.directive == .Activate && next_tick >= req.due_tick
-    if !is_due {
-        let _ = lv.loader.poll(next_tick, target_exists)
-        if lv.loader.phase == .Failed {
-            lv.requested_tick = 0u32
-            lv.last_receipt_json = level_receipt_json(next_tick, prev_level, req_target, "failed", lv.loader.last_error)
-        }
-        r.state.play.runtime.levels = .Some(move lv)
+    let .Some(req) = lv0.loader.pending else { return .Ok(.None) }
+    if req.directive != .Activate || next_tick < req.due_tick {
+        let _ = r.state.play.activate_pending_level(project, next_tick, false)
         return .Ok(.None)
     }
-
-    let activated: Option<str> = .None
-    let carry = Vec.new<str>()
-    for _ in 0u32..4u32 {
-        if lv.loader.poll(next_tick, target_exists) is .Some(next_lvl) {
-            activated = .Some(move next_lvl)
-            for ci in 0u64..lv.pending_carry.len() { carry.push(lv.pending_carry[ci].clone()) }
-            break
-        }
-        if lv.loader.pending is .None { break }
-    }
-    if activated is .Some(next_lvl) {
-        let saved_state = r.state.clone_state()
-        let saved_walk = r.walk.duplicate()
-        let saved_plugins = PluginSet.copy_for_checkpoint(r.plugins)
-        r.state.play.runtime.levels = .Some(move lv)
-        if r.state.play.switch_level(project, next_lvl, carry.view_of(), next_tick) is .Err(why) {
-            r.state = move saved_state
-            r.walk = move saved_walk
-            if r.state.play.runtime.levels is .Some(lv_err0) {
-                let lv_err = lv_err0.clone_level()
-                lv_err.loader.pending = .None
-                lv_err.loader.phase = .Failed
-                lv_err.loader.last_error = .Some(why.clone())
-                lv_err.pending_carry.clear()
-                lv_err.requested_tick = 0u32
-                lv_err.last_receipt_json = level_receipt_json(next_tick, prev_level, next_lvl, "failed", .Some(why))
-                r.state.play.runtime.levels = .Some(move lv_err)
-            }
-            return .Ok(.None)
-        }
-        if r.state.play.runtime.levels is .Some(lv_ok0) {
-            let lv_ok = lv_ok0.clone_level()
-            lv_ok.requested_tick = 0u32
-            lv_ok.last_receipt_json = level_receipt_json(next_tick, prev_level, next_lvl, "loaded", .None)
-            r.state.play.runtime.levels = .Some(move lv_ok)
-        }
+    let cancel = r.level_cancellation()
+    let saved_state = r.state.clone_state()
+    let saved_walk = r.walk.duplicate()
+    let saved_plugins = PluginSet.copy_for_checkpoint(r.plugins)
+    if r.state.play.activate_pending_level(project, next_tick, cancel) {
         if PluginSet.refresh(mut r.plugins, r.state.play.terrain, r.state.play.physics, r.state.play.poses) is .Err(why) {
             r.state = move saved_state
             r.walk = move saved_walk
@@ -546,14 +504,8 @@ priv fn Run.prepare_due_level_transition<M: GameplayModule, P: PluginSet>(
                 return .Err(move why)
             }
         }
-        return .Ok(.Some((move saved_state, move saved_walk, move saved_plugins)))
     }
-    if lv.loader.phase == .Failed {
-        lv.requested_tick = 0u32
-        lv.last_receipt_json = level_receipt_json(next_tick, prev_level, req_target, "failed", lv.loader.last_error)
-    }
-    r.state.play.runtime.levels = .Some(move lv)
-    .Ok(.None)
+    .Ok(.Some((move saved_state, move saved_walk, move saved_plugins)))
 }
 
 /// Steps a compiled `pe.Frame` run by one 60 Hz tick with live `PluginSet` query/rows/command

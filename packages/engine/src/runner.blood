@@ -1614,68 +1614,6 @@ impl world.GameplayModule for EngineStepModule {
     }
 }
 
-/// Checks and executes a due discrete or streamed level switch before `next_tick`, matching
-/// `world.Run.maybe_switch_level_before_tick` 1:1. Returns `true` if a level switch activated.
-priv fn runner_maybe_switch_level(
-    proj: world.Project,
-    mut play: world.Arcade,
-    next_tick: u32,
-) -> bool {
-    let .Some(play_cfg) = proj.game.play else { return false }
-    let .Some(plan) = play_cfg.levels else { return false }
-    let .Some(lv0) = play.runtime.levels else { return false }
-    let lv = lv0.clone_level()
-    let .Some(req) = lv.loader.pending else { return false }
-    let target_exists = false
-    for si in 0u64..plan.scenes.len() {
-        if plan.scenes[si].id == req.target_level { target_exists = true; break }
-    }
-    if !target_exists && plan.streamed {
-        if lv.grid is .Some(g) {
-            if !(g.find_origin(req.target_level) is .None) { target_exists = true }
-            else if world.stream_parse_cell(req.target_level) is .Some(c) { target_exists = g.exists(c) }
-        } else if plan.build_cell_grid() is .Ok(.Some(g)) {
-            if !(g.find_origin(req.target_level) is .None) { target_exists = true }
-            else if world.stream_parse_cell(req.target_level) is .Some(c) { target_exists = g.exists(c) }
-        }
-    }
-    let is_due = req.directive == .Activate && next_tick >= req.due_tick
-    if !is_due {
-        let _ = lv.loader.poll(next_tick, target_exists)
-        play.runtime.levels = .Some(move lv)
-        return false
-    }
-    let activated: Option<str> = .None
-    let carry = Vec.new<str>()
-    for _ in 0u32..4u32 {
-        if lv.loader.poll(next_tick, target_exists) is .Some(next_lvl) {
-            activated = .Some(move next_lvl)
-            for ci in 0u64..lv.pending_carry.len() { carry.push(lv.pending_carry[ci].clone()) }
-            break
-        }
-        if lv.loader.pending is .None { break }
-    }
-    if activated is .Some(next_lvl) {
-        let saved_play = play.clone_arcade()
-        play.runtime.levels = .Some(move lv)
-        if play.switch_level(proj, next_lvl, carry.view_of(), next_tick) is .Err(why) {
-            play = move saved_play
-            if play.runtime.levels is .Some(lv_err0) {
-                let lv_err = lv_err0.clone_level()
-                lv_err.loader.pending = .None
-                lv_err.loader.phase = .Failed
-                lv_err.loader.last_error = .Some(why)
-                lv_err.pending_carry.clear()
-                play.runtime.levels = .Some(move lv_err)
-            }
-            return false
-        }
-        return true
-    }
-    play.runtime.levels = .Some(move lv)
-    false
-}
-
 priv fn rollback_live_step<M: world.GameplayModule>(
     mut run: world.Run<M, world.NoPlugins>,
     move saved_play: world.Arcade,
@@ -1815,7 +1753,8 @@ fn step_project_run_one_impl<M: world.GameplayModule>(
     let is_still_script = !is_compiled && (script_src.is_empty() || world.script_keeps_its_state(script_src) || !is_lone_script(script_src))
 
     // Apply any due level transition BEFORE scripts and physics (exact 1:1 with `Run.step()`).
-    let level_switched = runner_maybe_switch_level(proj, mut run.state.play, next_tick)
+    let cancel_level = run.level_cancellation()
+    let level_switched = run.state.play.activate_pending_level(proj, next_tick, cancel_level)
     if level_switched && has_live {
         if hooks is .Some(h) {
             if h.call_refresh_session(plugin_handle, run.state.play) is .Err(why) {

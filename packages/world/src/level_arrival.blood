@@ -1,0 +1,108 @@
+/// Desktop, service and browser all decide a due transition from the same
+/// committed controls and the last local command on its arrival tick.
+namespace world
+
+pub fn Run.level_cancellation<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> bool {
+    let .Some(lv) = r.state.play.runtime.levels else { return false }
+    let .Some(axis) = lv.cancel_input else { return false }
+    let next = std.u32.saturating_add(r.state.tick, 1u32)
+    let k = r.inputs.commands.len()
+    while k != 0u64 {
+        k -= 1u64
+        let cmd = r.inputs.commands[k]
+        if cmd.tick != next || cmd.seat != r.state.player { continue }
+        let input = std.json.Value.parse(cmd.input_json) catch { _ => return false }
+        let .Some(value) = input.get_view(axis) else { return false }
+        return (value.as_f64() ?? 0.0) * 1000.0 >= 0.5
+    }
+    r.state.play.controls.axis(axis) > 0.0f32
+}
+
+priv fn LevelRuntime.arrival(mut lv: LevelRuntime, tick: u32, from: str, to: str, status: str, reason: Option<str>) {
+    lv.last_receipt_json = level_receipt_json(tick, from, to, status, reason)
+    let b = JsonBuf.with_capacity(lv.last_receipt_json.len())
+    b.push_raw("{\"from\":")
+    b.push_str(from)
+    if reason is .Some(why) { b.push_raw(",\"reason\":"); b.push_str(why) }
+    b.push_raw(",\"status\":")
+    b.push_str(status)
+    b.push_raw(",\"tick\":")
+    b.push_u32(tick)
+    b.push_raw(",\"to\":")
+    b.push_str(to)
+    b.push_byte(125u8)
+    lv.entry.push(SimEvent.new(tick, "level.${status}", b.into_str()))
+}
+
+priv fn LevelRuntime.stop_arrival(mut lv: LevelRuntime, tick: u32, target: str, cancelled: bool) {
+    lv.loader.pending = .None
+    lv.pending_camera = false
+    lv.pending_rebase = false
+    lv.pending_places = pe_codec.SortedMap.new<CellPlacement>()
+    lv.pending_carry.clear()
+    lv.requested_tick = 0u32
+    let before = lv.active_level.clone()
+    if cancelled {
+        lv.loader.cancel()
+        lv.arrival(tick, before, target, "cancelled", .None)
+    } else {
+        lv.loader.phase = .Failed
+        let reason = match lv.loader.last_error { .Some(s) => s.clone(), .None => "level load failed" }
+        lv.arrival(tick, before, target, "failed", .Some(reason))
+    }
+}
+
+fn Arcade.take_level_events(mut a: Arcade, mut events: Vec<SimEvent>) {
+    if a.runtime.levels is .Some(before) && !before.entry.is_empty() {
+        let held = std.mem.replace(mut a.runtime.levels, .None)
+        if move held is .Some(lv) {
+            let arrived = std.mem.replace(mut lv.entry, Vec.new<SimEvent>())
+            for event in move arrived { events.push(move event) }
+            a.runtime.levels = .Some(move lv)
+        }
+    }
+}
+
+/// The caller restores the previous tick if a later guest, plugin or stage
+/// fails. A rejected placement leaves the outgoing world and its clocks live.
+pub fn Arcade.activate_pending_level(mut a: Arcade, project: Project, next_tick: u32, cancel: bool) -> bool {
+    let .Some(before) = a.runtime.levels else { return false }
+    let .Some(req) = before.loader.pending else { return false }
+    let due = req.directive == .Activate && next_tick >= req.due_tick
+    let to = req.target_level.clone()
+    let from = before.active_level.clone()
+    let exists = level_target_exists(project, before, to)
+    if !due {
+        let lv = before.clone_level()
+        let _ = lv.loader.poll(next_tick, exists)
+        if lv.loader.phase == .Failed { lv.stop_arrival(next_tick, to, false) }
+        a.runtime.levels = .Some(move lv)
+        return false
+    }
+    if cancel || !exists {
+        let lv = before.clone_level()
+        if !exists { lv.loader.last_error = .Some("unknown target level") }
+        lv.stop_arrival(next_tick, to, cancel)
+        a.runtime.levels = .Some(move lv)
+        return false
+    }
+    let carry = before.pending_carry.clone()
+    let stage = a.clone_arcade()
+    if stage.switch_level(project, to, carry.view_of(), next_tick) is .Err(why) {
+        let lv = before.clone_level()
+        lv.loader.last_error = .Some(why)
+        lv.stop_arrival(next_tick, to, false)
+        a.runtime.levels = .Some(move lv)
+        return false
+    }
+    let held = std.mem.replace(mut stage.runtime.levels, .None)
+    if move held is .Some(lv) {
+        lv.requested_tick = 0u32
+        lv.loader.transitions = lv.transitions
+        lv.arrival(next_tick, from, to, "unloaded", .None)
+        lv.arrival(next_tick, from, to, "loaded", .None)
+        stage.runtime.levels = .Some(move lv)
+    }
+    a = move stage
+    true
+}

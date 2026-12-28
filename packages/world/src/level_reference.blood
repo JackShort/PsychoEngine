@@ -1,0 +1,110 @@
+/// A reference can name an unloaded level actor. Its handle only exists for
+/// an active member, and is renewed each time the actor re-enters the world.
+namespace world
+
+pub struct LevelReference {
+    pub id: str
+    pub owner: str
+    pub generation: u32
+}
+
+fn Project.level_references(p: Project, plan: LevelPlan, grid: Option<CellGrid>) -> Result<Vec<LevelReference>, str> {
+    let refs = Vec.with_capacity<LevelReference>(plan.references.len())
+    if plan.references.is_empty() { return .Ok(move refs) }
+    if plan.references.len() > LEVEL_MAX_REFERENCES { return .Err("levels permits up to 4096 references") }
+    let owners = if plan.streamed {
+        let .Some(g) = grid else { return .Err("missing streamed level grid") }
+        p.stream_owner_names(plan, g)?
+    } else { p.level_owners(plan)? }
+    let by_name = std.Map.new<str, u64>()
+    for i in 0u64..p.scene.entities.len() { let _ = by_name.insert(p.scene.entities[i].id.clone(), i) }
+    let named = std.Set.new<str>()
+    for i in 0u64..plan.references.len() {
+        let id = plan.references[i]
+        let row = by_name.lookup(id) ?? owners.len()
+        if !is_level_label(id) || row == owners.len() { return .Err("missing or invalid level reference ${id}") }
+        if !named.insert(id.clone()) { continue }
+        let live = owners[row].is_empty() || owners[row] == plan.initial
+        refs.push(LevelReference { id: id.clone(), owner: owners[row].clone(), generation: if live { 1u32 } else { 0u32 } })
+    }
+    refs.sort_by(|a: LevelReference, b: LevelReference| -> Ordering { pe_codec.cmp_str_bytes(a.id, b.id) })
+    .Ok(move refs)
+}
+
+fn Project.validate_level_activity(p: Project, plan: LevelPlan) -> Result<(), str> {
+    let grid = plan.build_cell_grid()?
+    let _ = p.level_references(plan, grid)?
+    if move grid is .Some(g) { g.bind_tracks(p, plan)? }
+    .Ok(())
+}
+
+fn LevelRuntime.copy_references(lv: LevelRuntime) -> Vec<LevelReference> {
+    let out = Vec.with_capacity<LevelReference>(lv.references.len())
+    for i in 0u64..lv.references.len() {
+        let item = lv.references[i]
+        out.push(LevelReference { id: item.id.clone(), owner: item.owner.clone(), generation: item.generation })
+    }
+    move out
+}
+
+fn LevelRuntime.enter_references(mut lv: LevelRuntime, poses: Poses, carried: [str], tick: u32) -> Result<(), str> {
+    for i in 0u64..lv.references.len() {
+        let id = lv.references[i].id
+        let continuous = for key in carried { if key == id { break true } } else { false }
+        if continuous || poses.get_view(id) is .None { continue }
+        let before = lv.references[i].generation
+        if before == 4294967295u32 || tick == 4294967295u32 { return .Err("actor generation exhausted") }
+        lv.references[i].generation = if lv.stream is .Some(_) && tick > before { tick + 1u32 } else { before + 1u32 }
+    }
+    .Ok(())
+}
+
+fn Arcade.write_level_refs(a: Arcade, lv: LevelRuntime, mut b: JsonBuf) {
+    b.push_raw(",\"refs\":{")
+    for i in 0u64..lv.references.len() {
+        let item = lv.references[i]
+        let id = item.id
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_key(id)
+        b.push_raw("{\"id\":")
+        b.push_str(id)
+        b.push_raw(",\"level\":")
+        if item.owner.is_empty() { b.push_raw("null") } else { b.push_str(item.owner) }
+        let present = a.poses.get_view(id) is .Some(_)
+        let actor = a.actor_index(id)
+        let enabled = if actor is .Some(row) { a.sdk.actors[row].active } else { !a.sdk_on }
+        let unloaded = !item.owner.is_empty() && (if lv.stream is .Some(_) { !present } else { item.owner != lv.active_level })
+        let status = if unloaded { "unloaded" } else if present && !enabled { "inactive" } else { "loaded" }
+        b.push_raw(",\"status\":")
+        b.push_str(status)
+        b.push_raw(",\"handle\":")
+        if present && enabled {
+            let created = if actor is .Some(row) { a.sdk.actors[row].generation } else { 1u32 }
+            b.push_raw("{\"world\":")
+            b.push_str(lv.world_id)
+            b.push_raw(",\"id\":")
+            b.push_str(id)
+            b.push_raw(",\"generation\":")
+            b.push_u32(if created > item.generation { created } else { item.generation })
+            b.push_byte(125u8)
+        } else { b.push_raw("null") }
+        if a.physics.cell_owner(id) is .Some(owner) {
+            b.push_raw(",\"collision\":{\"owner\":")
+            b.push_str(owner)
+            b.push_raw(",\"borrowed\":")
+            b.push_bool(owner != lv.active_level)
+            b.push_byte(125u8)
+        }
+        b.push_byte(125u8)
+    }
+    b.push_byte(125u8)
+}
+
+pub fn Arcade.level_view_json(a: Arcade) -> str {
+    let .Some(lv) = a.runtime.levels else { return "null" }
+    let out = JsonBuf.with_capacity(384u64)
+    lv.write_view(mut out)
+    a.write_level_refs(lv, mut out)
+    out.push_byte(125u8)
+    out.into_str()
+}

@@ -1,0 +1,265 @@
+namespace world
+
+/// Same named cells, clocks and flat mission as levels/cells_tests.rs.
+priv fn activity_fixture(src: str, far: bool) -> Project {
+    let hall = if far { "[0,0,0]" } else { "[2000000001,0,-1900000000]" }
+    let game = r#"{"schema":1,"id":"harbor","name":"Harbor","scene":"main","seed":4,"tickLimit":600,"rules":"game","environment":{},"terrain":{"form":"flat"},
+        "play":{"physics":{"gravity":[0,0,0]},"levels":{"version":1,"initial":"dock","cancelInput":"fire","shared":["camera","hero"],"references":["inside","hero"],
+        "scenes":{"dock":{"roots":["marker"]},"hall":{"roots":["inside"]}},
+        "cells":{"size":32,"origins":{"dock":[2000000000,0,-1900000000],"hall":"#
+    game.push(hall)
+    game.push(r#"},"focus":"hero","prefetch":{"distance":3,"release":6,"lingerTicks":4},
+        "rates":{"neighborTicks":5,"distantTicks":40},
+        "tracks":{"mill":{"entity":"inside","from":0,"to":9,"everyTicks":3,"scope":"unloaded"},
+                  "bells":{"entity":"marker","from":100,"to":87,"step":-3,"everyTicks":2},
+                  "desk":{"entity":"inside","to":100,"everyTicks":1,"scope":"resident"}}}}}}"#)
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,4,8]},"Camera":{"target":[0,0,0],"fov":45}}},
+        {"id":"hero","name":"Hero","components":{"Transform":{"translation":[14.125,4,0]},"Body":{"kind":"dynamic","velocity":[3,0,0],"linearDamping":0,"shape":{"type":"sphere","radius":0.5}},"Driver":{}}},
+        {"id":"marker","name":"Marker","components":{"Transform":{"translation":[0,2,-1]}}},
+        {"id":"inside","name":"Inside","components":{"Transform":{"translation":[-14,2,-1]},"Driver":{}}}
+    ]}"#)
+    let _ = texts.scripts.insert("game",src.clone())
+    let Reading { project, .. } = read_project_playable(texts)
+    move project
+}
+
+test "cell clocks distant batches schedule exact deadlines and survive commands and seek" {
+    let src = r#"@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let t = std.json.Cursor.new(input).i64_or("tick", 0i64) catch { _ => 0i64 }
+    if t == 8i64 { return .Ok("{\"distant\":{\"mill\":\"pause\"}}") }
+    if t == 28i64 { return .Ok("{\"distant\":{\"mill\":\"resume\"}}") }
+    if t == 52i64 { return .Ok("{\"distant\":{\"mill\":\"restart\"}}") }
+    .Ok("{}")
+}
+"#
+    let p = activity_fixture(src, true)
+    let .Ok(r) = Run.start(p, src, VenomScriptModule.for_script(src, "game"), 1u32) else { assert false; return }
+    assert r.step_n(7u32) == .Ok(7u32)
+    let .Some(a) = r.state.play.runtime.levels else { assert false; return }
+    assert a.cells.hint is .None
+    assert a.cells.clocks[2u64].due == .Some(27u32)
+    assert a.cells.clocks[2u64].updates == 0u32
+    assert a.state_json().contains("\"mode\":\"distant\"")
+    assert r.step() is .Ok(_)
+    let .Some(b) = r.state.play.runtime.levels else { assert false; return }
+    let paused = b.cells.clocks[2u64]
+    assert paused.value == 2i32 && paused.phase == 2u32 && paused.paused && paused.due is .None
+    assert r.step_n(20u32) == .Ok(28u32)
+    let .Some(c) = r.state.play.runtime.levels else { assert false; return }
+    assert c.cells.clocks[2u64].due == .Some(47u32)
+    assert r.step_n(19u32) == .Ok(47u32)
+    let .Some(d) = r.state.play.runtime.levels else { assert false; return }
+    assert d.cells.clocks[2u64].completed_at == .Some(47u32)
+    assert d.cells.clocks[2u64].updates == 2u32
+    assert r.step_n(5u32) == .Ok(52u32)
+    let .Some(e) = r.state.play.runtime.levels else { assert false; return }
+    assert e.cells.clocks[2u64].due == .Some(79u32)
+    assert r.step_n(28u32) == .Ok(80u32)
+    let .Some(f) = r.state.play.runtime.levels else { assert false; return }
+    let view = f.state_json()
+    assert f.cells.clocks[2u64].completed_at == .Some(79u32)
+    let digest = r.digest()
+    assert r.seek(7u32) is .Ok(_)
+    assert r.step_n(73u32) == .Ok(80u32)
+    assert r.digest() == digest
+    let .Some(restored) = r.state.play.runtime.levels else { assert false; return }
+    assert restored.state_json() == view
+}
+
+test "cell clocks reject a bad batch without publishing earlier changes" {
+    let src = r#"@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let t = std.json.Cursor.new(input).i64_or("tick", 0i64) catch { _ => 0i64 }
+    if t == 2i64 { return .Ok("{\"distant\":{\"mill\":\"pause\",\"unknown\":\"resume\"}}") }
+    .Ok("{}")
+}
+"#
+    let p = activity_fixture(src, false)
+    let .Ok(r) = Run.start(p, src, VenomScriptModule.for_script(src, "game"), 1u32) else { assert false; return }
+    assert r.step() is .Ok(_)
+    let before = r.digest()
+    assert r.step() is .Err(_)
+    assert r.digest() == before && r.state.tick == 1u32
+    let .Some(lv) = r.state.play.runtime.levels else { assert false; return }
+    assert !lv.cells.clocks[2u64].paused
+}
+
+test "cell clocks prefetch hysteresis is local, deterministic and bounded by distance" {
+    let p = activity_fixture("", false)
+    let .Ok(.Some(lv)) = move LevelRuntime.from_project(p) else { assert false; return }
+    let .Some(g) = lv.grid else { assert false; return }
+    for t in 1u32..11u32 {
+        let x = if t == 1u32 { 14.0f32 } else if t < 6u32 { 13.0f32 } else if t < 9u32 { 14.0f32 }
+            else if t == 9u32 { 15.0f32 } else { 3.0f32 }
+        lv.cells.tick = t
+        assert lv.cells.update_hint(g, [x, 5.0f32, 0.0f32]) is .Ok(_)
+        if t < 10u32 {
+            let .Some(h) = lv.cells.hint else { assert false; return }
+            assert h.to == "hall" && h.since == 1u32
+        } else { assert lv.cells.hint is .None }
+    }
+    let view = lv.summary_json()
+    assert view.contains("\"cell\":{\"origin\":[2000000000,0,-1900000000]")
+    assert view.contains("\"warm\":null")
+    assert !view.contains("\"distant\"")
+}
+
+test "cell clocks flush outgoing batches before arrival and preserve partial phases" {
+    let p = activity_fixture("", false)
+    let .Ok(.Some(lv)) = move LevelRuntime.from_project(p) else { assert false; return }
+    let .Some(g) = lv.grid else { assert false; return }
+    let events: Vec<SimEvent> = []
+    for tick in 1u32..53u32 {
+        if tick == 7u32 {
+            assert lv.cells.clocks[2u64].value == 1i32
+            assert lv.cells.transfer(g, "hall", tick) is .Ok(_)
+            assert lv.cells.clocks[2u64].value == 2i32 && lv.cells.tick == 6u32
+            assert lv.cells.clocks[2u64].due is .None
+        }
+        if tick == 12u32 {
+            assert lv.cells.transfer(g, "dock", tick) is .Ok(_)
+            assert lv.cells.clocks[1u64].value == 5i32
+        }
+        assert lv.cells.advance(g, tick, "", mut events) is .Ok(_)
+    }
+    assert lv.cells.clocks[2u64].completed_at == .Some(32u32)
+    assert lv.cells.clocks[0u64].completed_at == .Some(10u32)
+    assert events.len() == 2u64 && events[1u64].tick == 32u32
+    assert events[1u64].kind == "level.trackCompleted"
+    assert events[1u64].detail == r#"{"entity":"inside","level":"hall","track":"mill","value":9}"#
+}
+
+
+test "cell clocks carry camera and actor between distant integer origins before scripts read handles" {
+    let src = r#"@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let t = std.json.Cursor.new(input).i64_or("tick", 0i64) catch { _ => 0i64 }
+    if t == 5i64 { return .Ok("{\"level\":{\"to\":\"hall\",\"carry\":{\"entities\":[\"hero\"],\"camera\":true,\"rebase\":true}}}") }
+    if t == 10i64 { return .Ok("{\"level\":{\"to\":\"dock\",\"carry\":{\"entities\":[\"hero\"],\"camera\":true,\"rebase\":true}}}") }
+    .Ok("{}")
+}
+"#
+    let p = activity_fixture(src, false)
+    let .Ok(r) = Run.start(p, src, VenomScriptModule.for_script(src, "game"), 1u32) else { assert false; return }
+    assert r.step_n(2u32) == .Ok(2u32)
+    assert r.state.play.level_view_json().contains(r#""inside":{"id":"inside","level":"hall","status":"unloaded","handle":null"#)
+    assert r.step_n(4u32) == .Ok(6u32)
+    assert r.step() is .Ok(_)
+    let .Some(lv) = r.state.play.runtime.levels else { assert false; return }
+    assert lv.active_level == "hall" && lv.cells.continuous_camera
+    assert lv.cells.clocks[2u64].value == 2i32 && lv.cells.clocks[2u64].due is .None
+    assert r.state.play.camera.eye == [-32.0f32,4.0f32,8.0f32]
+    assert r.state.play.camera.target == [-32.0f32,0.0f32,0.0f32]
+    let .Some(hero) = r.state.play.poses.get_view("hero") else { assert false; return }
+    assert std.f32.abs(hero.at.translation[0u64] - (-17.525f32)) < 0.0001f32
+    assert r.state.play.level_view_json().contains(r#""inside":{"id":"inside","level":"hall","status":"loaded","handle":{"world":"harbor","id":"inside","generation":1}"#)
+    assert r.step_n(5u32) == .Ok(12u32)
+    assert r.state.play.camera.eye == [0.0f32,4.0f32,8.0f32]
+    let .Some(dock) = r.state.play.runtime.levels else { assert false; return }
+    assert dock.active_level == "dock" && dock.cells.clocks[1u64].value == 5i32
+    assert r.step_n(40u32) == .Ok(52u32)
+    let final_view = r.state.play.level_view_json()
+    let end_hash = r.digest()
+    assert r.seek(5u32) is .Ok(_)
+    assert r.step_n(47u32) == .Ok(52u32)
+    assert r.state.play.level_view_json() == final_view && r.digest() == end_hash
+}
+
+test "cell clocks explicit placement overrides a rebase beyond the local frame" {
+    let src = r#"@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let t = std.json.Cursor.new(input).i64_or("tick", 0i64) catch { _ => 0i64 }
+    if t == 1i64 { return .Ok("{\"level\":{\"to\":\"hall\",\"carry\":{\"entities\":[\"hero\"],\"rebase\":true}}}") }
+    if t == 4i64 { return .Ok("{\"level\":{\"to\":\"hall\",\"carry\":{\"entities\":[\"hero\"],\"rebase\":true},\"place\":{\"hero\":{\"translation\":[3,5,2]}}}}") }
+    .Ok("{}")
+}
+"#
+    let p = activity_fixture(src, true)
+    let .Ok(r) = Run.start(p, src, VenomScriptModule.for_script(src, "game"), 1u32) else { assert false; return }
+    assert r.step_n(3u32) == .Ok(3u32)
+    let .Some(dock) = r.state.play.runtime.levels else { assert false; return }
+    assert dock.active_level == "dock" && dock.last_receipt_json.contains("\"failed\"")
+    assert dock.cells.clocks[0u64].value == 97i32
+    assert r.step_n(3u32) == .Ok(6u32)
+    let .Some(hall) = r.state.play.runtime.levels else { assert false; return }
+    assert hall.active_level == "hall"
+    let .Some(hero) = r.state.play.poses.get_view("hero") else { assert false; return }
+    assert std.f32.abs(hero.at.translation[0u64] - 3.05f32) < 0.0001f32
+    assert hero.at.translation[1u64] == 5.0f32 && hero.at.translation[2u64] == 2.0f32
+}
+
+
+test "cell clocks reject incompatible schedules, malformed grids and shared track owners" {
+    let p = activity_fixture("", false)
+    let .Some(play) = p.game.play else { assert false; return }
+    let .Some(spec) = play.levels else { assert false; return }
+    let plan = spec.clone_plan()
+    let prefix = r#"{"size":32,"origins":{"dock":[2000000000,0,-1900000000],"hall":[2000000001,0,-1900000000]},"#
+    for bad in [
+        r#""focus":"inside"}"#,
+        r#""tracks":{"mill":{"entity":"hero","to":5,"everyTicks":1}}}"#,
+        r#""tracks":{"mill":{"entity":"inside","to":5,"everyTicks":0}}}"#,
+        r#""tracks":{"mill":{"entity":"inside","to":-5,"everyTicks":1}}}"#,
+        r#""rates":{"distantTicks":1}}"#,
+        r#""prefetch":{"release":0}}"#,
+        r#""prefetch":{"maxBytes":536870913}}"#,
+    ] {
+        plan.cells_json = .Some("${prefix}${bad}")
+        assert p.validate_level_activity(plan) is .Err(_)
+    }
+    for budget in [134217728u32, 536870912u32] {
+        plan.cells_json = .Some("${prefix}\"prefetch\":{\"maxBytes\":${budget}}}")
+        assert p.validate_level_activity(plan) is .Ok(_)
+    }
+    for bad in [
+        r#"{"size":32,"origins":{"dock":[0,0,0]}}"#,
+        r#"{"size":32,"origins":{"dock":[0,0,0],"hall":[0,0,0]}}"#,
+        r#"{"size":32,"origins":{"dock":[0,0,0],"hall":[1,0,0],"other":[2,0,0]}}"#,
+        r#"{"size":32,"origins":{"dock":[0,0,0],"hall":[1.5,0,0]}}"#,
+        r#"{"size":0,"origins":{"dock":[0,0,0],"hall":[1,0,0]}}"#,
+    ] {
+        plan.cells_json = .Some(bad.clone())
+        assert p.validate_level_activity(plan) is .Err(_)
+    }
+    let .Ok(.Some(lv)) = move LevelRuntime.from_project(p) else { assert false; return }
+    let .Some(g) = lv.grid else { assert false; return }
+    assert lv.cells.transfer(g, "hall", 7u32) is .Err(_)
+    assert lv.cells.origin == CellCoord { x: 2000000000i32, y: 0i32, z: -1900000000i32 }
+}
+
+test "cell clocks committed storage affects the ledger and a held cancellation is replayable" {
+    let src = r#"@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let t = std.json.Cursor.new(input).i64_or("tick", 0i64) catch { _ => 0i64 }
+    if t == 1i64 { return .Ok("{\"level\":{\"to\":\"hall\"}}") }
+    .Ok("{}")
+}
+"#
+    let p = activity_fixture(src, false)
+    let .Ok(r) = Run.start(p, src, VenomScriptModule.for_script(src, "game"), 1u32) else { assert false; return }
+    assert r.step() is .Ok(_)
+    let first = r.digest()
+    let .Some(lv) = move r.state.play.runtime.levels.take() else { assert false; return }
+    let old = lv.clone_level()
+    lv.cells.clocks[0u64].phase = 0u32
+    r.state.play.runtime.levels = .Some(move lv)
+    assert r.digest() != first
+    r.state.play.runtime.levels = .Some(move old)
+    assert r.digest() == first
+    assert r.input(Command.input("cancel", 3u32, 0u8, "{\"fire\":1}")) is .Ok(_)
+    assert r.step() is .Ok(_)
+    assert r.level_cancellation()
+    assert r.step() is .Ok(_)
+    let .Some(kept) = r.state.play.runtime.levels else { assert false; return }
+    assert kept.loader.pending is .None && kept.active_level == "dock"
+    assert kept.last_receipt_json.contains("\"cancelled\"")
+    let named = for i in 0u64..r.events.len() { if r.events[i].kind == "level.cancelled" { break true } } else { false }
+    assert named
+    let end_hash = r.digest()
+    assert r.seek(1u32) is .Ok(_)
+    assert r.step_n(2u32) == .Ok(3u32)
+    assert r.digest() == end_hash
+}

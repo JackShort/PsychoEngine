@@ -1,72 +1,50 @@
-// Pure-Venom authoring script converted from `tests/fixtures/levels_cells.psy` (`caps: []`, `@deterministic`).
-// Author three level packages and their world-space grid in one transaction.
-
-@derive(Copy, Eq, Show)
-pub struct SceneRig {
-    pub eye: Vec3
-    pub target: Vec3
-    pub fov: f32
-    pub sun: Vec3
-}
-
+// One transaction creates the three levels. The caller supplies the actual
+// game and can request the terrain window and its segment report.
 @deterministic
-pub fn default_rig() -> SceneRig {
-    SceneRig {
-        eye: Vec3.new(12.0f32, 4.2f32, 10.0f32)
-        target: Vec3.new(12.0f32, 1.55f32, 0.0f32)
-        fov: 50.0f32
-        sun: Vec3.new(-0.5f32, 0.8f32, 0.4f32)
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let streaming = std.json.Cursor.new(input).bool_or("streaming", false) catch { _ => false }
+    let out = std.bytes.Bytes.with_capacity(5000u64)
+    out.push_str(r##"{"calls":[{"op":"scene.patch","args":{"base":"$revision","requestKey":"$task/cells","ops":[
+      {"op":"game.set","field":"play","value":{"state":{},"controls":{"move":false},"sdk":{"version":1},
+        "navigation":{"bounds":[-20,-8,20,8],"cell":1},
+        "audio":{"graphs":{"chime":{"duration":0.14,"bus":"effects","gain":0.04,"fade":0.02,"nodes":[{"id":"tone","type":"oscillator","hz":612}]}}}}},
+      {"op":"terrain.configure","value":{"form":"flat","water":"dry","turf":"#696955"}},
+      {"op":"set","entity":"camera","component":"Transform","field":"translation","value":[12,4.2,10]},
+      {"op":"set","entity":"camera","component":"Camera","field":"target","value":[12,1.55,0]},
+      {"op":"create","id":"hero","at":[12,0.9,0],"components":{"Driver":{},"Visual":{"kind":"box","size":[0.68,1.8,0.68],"bevel":0.08,"color":"#F2D46C"}}}"##)
+    for (id, tag, x, color) in [("pier","shore",13i32,"#DF492B"),("gate","ridge",-14i32,"#1C79CC"),("cart","kiln",1i32,"#699944")] {
+        let narrow = streaming && tag != "kiln"
+        let width = if narrow { "4.8" } else { "9.2" }
+        let half = if narrow { "2.4" } else { "4.6" }
+        out.push_str(",{\"op\":\"create\",\"id\":\"${id}\",\"tags\":[\"${tag}\"],\"at\":[${x},2.1,-3.75],")
+        out.push_str("\"components\":{\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[${half},2.1,0.5]}},")
+        out.push_str("\"Visual\":{\"kind\":\"box\",\"size\":[${width},4.2,1],\"bevel\":0.17,\"color\":\"${color}\"}}}")
     }
-}
-
-priv fn push_payload(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"tests/fixtures/levels_cells.venom\",\"name\":\"levels_cells\",\"opCount\":2,\"entityCount\":4,\"routes\":[],\"calls\":[{\"op\":\"scene.patch\",\"args\":{\"base\":\"rev_0\",\"ops\":[{\"op\":\"game.set\",\"field\":\"play\",\"")
-    out.push_str("value\":{\"state\":{},\"controls\":{\"move\":false},\"sdk\":{\"version\":1},\"navigation\":{\"bounds\":[-20,-8,20,8],\"cell\":1},\"audio\":{\"graphs\":{\"chime\":{\"duration\":0.14,\"bus\":\"effects\",\"gain\":0.04,\"fade\":0.02,\"nod")
-    out.push_str("es\":[{\"id\":\"tone\",\"type\":\"oscillator\",\"hz\":612}]}}}}},{\"op\":\"terrain.configure\",\"value\":{\"form\":\"flat\",\"water\":\"dry\",\"turf\":\"#696955\"}},{\"op\":\"set\",\"entity\":\"camera\",\"component\":\"Transform\",\"field\":\"t")
-    out.push_str("ranslation\",\"value\":[12,4.2,10]},{\"op\":\"set\",\"entity\":\"camera\",\"component\":\"Camera\",\"field\":\"target\",\"value\":[12,1.55,0]},{\"op\":\"create\",\"id\":\"hero\",\"at\":[12,0.9,0],\"components\":{\"Driver\":{},\"Visual\":")
-    out.push_str("{\"kind\":\"box\",\"size\":[0.68,1.8,0.68],\"bevel\":0.08,\"color\":\"#F2D46C\"}}},{\"op\":\"create\",\"id\":\"pier\",\"tags\":[\"shore\"],\"at\":[13,2.1,-3.75],\"components\":{\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"half")
-    out.push_str("Extents\":[4.6,2.1,0.5]}},\"Visual\":{\"kind\":\"box\",\"size\":[9.2,4.2,1],\"bevel\":0.17,\"color\":\"#DF492B\"}}},{\"op\":\"create\",\"id\":\"gate\",\"tags\":[\"ridge\"],\"at\":[-14,2.1,-3.75],\"components\":{\"Body\":{\"kind\":\"stat")
-    out.push_str("ic\",\"shape\":{\"type\":\"box\",\"halfExtents\":[4.6,2.1,0.5]}},\"Visual\":{\"kind\":\"box\",\"size\":[9.2,4.2,1],\"bevel\":0.17,\"color\":\"#1C79CC\"}}},{\"op\":\"create\",\"id\":\"cart\",\"tags\":[\"kiln\"],\"at\":[1,2.1,-3.75],\"compo")
-    out.push_str("nents\":{\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[4.6,2.1,0.5]}},\"Visual\":{\"kind\":\"box\",\"size\":[9.2,4.2,1],\"bevel\":0.17,\"color\":\"#699944\"}}},{\"op\":\"script.set\",\"id\":\"game\",\"source\":")
-    out.push_str("\"@deterministic\\npub fn step(state: str, input: str) -> Result<str, str> {\\n    let cs = std.json.Cursor.new(state)\\n    let ci = std.json.Cursor.new(input)\\n    let tick = ci.u64_or(\\\"tick\\\", 0u64) c")
-    out.push_str("atch { _ => 0u64 }\\n    let lvl = ci.field(\\\"level\\\") catch { _ => std.json.Cursor.new(\\\"{}\\\") }\\n    let lid = lvl.str_or(\\\"id\\\", \\\"\\\") catch { _ => \\\"\\\" }\\n    let entered = lvl.u64_or(\\\"entered\\\", ")
-    out.push_str("0u64) catch { _ => 0u64 }\\n    let refs = lvl.field(\\\"refs\\\") catch { _ => std.json.Cursor.new(\\\"{}\\\") }\\n    let distant = lvl.field(\\\"distant\\\") catch { _ => std.json.Cursor.new(\\\"{}\\\") }\\n    let c")
-    out.push_str("ell = lvl.field(\\\"cell\\\") catch { _ => std.json.Cursor.new(\\\"{}\\\") }\\n    let acts = ci.field(\\\"actors\\\") catch { _ => std.json.Cursor.new(\\\"{}\\\") }\\n    let previous = acts.field(\\\"hero\\\").field(\\\"tr")
-    out.push_str("anslation\\\").index(0).as_f64() catch { _ => 0.0f64 }\\n    let x = previous\\n    if tick <= 90u64 { x = previous + 0.0625f64 }\\n    let reward = cs.u64_or(\\\"reward\\\", 0u64) catch { _ => 0u64 }\\n    let")
-    out.push_str(" triggered = cs.u64_or(\\\"triggered\\\", 0u64) catch { _ => 0u64 }\\n    let offscreen = cs.str_or(\\\"offscreen\\\", \\\"\\\") catch { _ => \\\"\\\" }\\n    let transferred = cs.f64_or(\\\"transferred\\\", 0.0f64) catch ")
-    out.push_str("{ _ => 0.0f64 }\\n    let at_entry = cs.u64_or(\\\"atEntry\\\", 0u64) catch { _ => 0u64 }\\n    let prior_tick = cs.u64_or(\\\"priorTick\\\", 0u64) catch { _ => 0u64 }\\n    let cart_status = refs.field(\\\"cart\\\"")
-    out.push_str(").str_or(\\\"status\\\", \\\"\\\") catch { _ => \\\"\\\" }\\n    let hero_gen = refs.field(\\\"hero\\\").field(\\\"handle\\\").u64_or(\\\"generation\\\", 0u64) catch { _ => 0u64 }\\n    if tick == 58u64 {\\n        reward = dis")
-    out.push_str("tant.field(\\\"delivery\\\").u64_or(\\\"value\\\", 0u64) catch { _ => 0u64 }\\n        triggered = distant.field(\\\"delivery\\\").u64_or(\\\"completedAt\\\", 0u64) catch { _ => 0u64 }\\n        offscreen = cart_status")
-    out.push_str("\\n    }\\n    if lid == \\\"ridge\\\" && tick == entered {\\n        transferred = previous\\n        at_entry = distant.field(\\\"power\\\").u64_or(\\\"value\\\", 0u64) catch { _ => 0u64 }\\n        prior_tick = cel")
-    out.push_str("l.u64_or(\\\"tick\\\", 0u64) catch { _ => 0u64 }\\n    }\\n    let out = std.bytes.Bytes.with_capacity(512u64)\\n    out.push_str(\\\"{\\\\\\\"state\\\\\\\":{\\\\\\\"reward\\\\\\\":$${reward},\\\\\\\"triggered\\\\\\\":$${triggered},\\\\\\")
-    out.push_str("\"offscreen\\\\\\\":\\\\\\\"$${offscreen}\\\\\\\",\\\\\\\"transferred\\\\\\\":$${transferred},\\\\\\\"atEntry\\\\\\\":$${at_entry},\\\\\\\"priorTick\\\\\\\":$${prior_tick}},\\\\\\\"actors\\\\\\\":{\\\\\\\"hero\\\\\\\":{\\\\\\\"translation\\\\\\\":[$${x},0.9,0]}},\\\\\\")
-    out.push_str("\"camera\\\\\\\":{\\\\\\\"eye\\\\\\\":[$${x},4.2,10],\\\\\\\"target\\\\\\\":[$${x},1.55,0],\\\\\\\"fov\\\\\\\":52},\\\\\\\"ui\\\\\\\":{\\\\\\\"reward\\\\\\\":$${reward},\\\\\\\"triggered\\\\\\\":$${triggered},\\\\\\\"offscreen\\\\\\\":\\\\\\\"$${offscreen}\\\\\\\",\\\\\\\"trans")
-    out.push_str("ferred\\\\\\\":$${transferred},\\\\\\\"atEntry\\\\\\\":$${at_entry},\\\\\\\"priorTick\\\\\\\":$${prior_tick},\\\\\\\"room\\\\\\\":\\\\\\\"$${lid}\\\\\\\",\\\\\\\"cart\\\\\\\":\\\\\\\"$${cart_status}\\\\\\\",\\\\\\\"hero\\\\\\\":$${hero_gen}}\\\")\\n    if tick == 58u64")
-    out.push_str(" {\\n        out.push_str(\\\",\\\\\\\"sounds\\\\\\\":[{\\\\\\\"cue\\\\\\\":\\\\\\\"chime\\\\\\\"}]\\\")\\n    }\\n    if tick == 60u64 && reward == 19u64 {\\n        out.push_str(\\\",\\\\\\\"level\\\\\\\":{\\\\\\\"to\\\\\\\":\\\\\\\"ridge\\\\\\\",\\\\\\\"carry")
-    out.push_str("\\\\\\\":{\\\\\\\"entities\\\\\\\":[\\\\\\\"hero\\\\\\\"],\\\\\\\"camera\\\\\\\":true,\\\\\\\"rebase\\\\\\\":true,\\\\\\\"state\\\\\\\":[\\\\\\\"reward\\\\\\\",\\\\\\\"triggered\\\\\\\",\\\\\\\"offscreen\\\\\\\"]}}\\\")\\n    }\\n    if tick == 94u64 {\\n        out.push_s")
-    out.push_str("tr(\\\",\\\\\\\"distant\\\\\\\":{\\\\\\\"tide\\\\\\\":\\\\\\\"pause\\\\\\\"}\\\")\\n    }\\n    if tick == 105u64 {\\n        out.push_str(\\\",\\\\\\\"distant\\\\\\\":{\\\\\\\"tide\\\\\\\":\\\\\\\"resume\\\\\\\"}\\\")\\n    }\\n    if tick == 156u64 {\\n       ")
-    out.push_str(" out.push_str(\\\",\\\\\\\"level\\\\\\\":{\\\\\\\"to\\\\\\\":\\\\\\\"kiln\\\\\\\",\\\\\\\"carry\\\\\\\":{\\\\\\\"entities\\\\\\\":[\\\\\\\"hero\\\\\\\"],\\\\\\\"state\\\\\\\":[\\\\\\\"reward\\\\\\\",\\\\\\\"offscreen\\\\\\\",\\\\\\\"triggered\\\\\\\",\\\\\\\"transferred\\\\\\\",\\\\\\\"atEntry")
-    out.push_str("\\\\\\\",\\\\\\\"priorTick\\\\\\\"]},\\\\\\\"place\\\\\\\":{\\\\\\\"hero\\\\\\\":{\\\\\\\"translation\\\\\\\":[0.375,0.9,0]}}}\\\")\\n    }\\n    out.push_str(\\\"}\\\")\\n    .Ok(out.into_str_lossy())\\n}\"},{\"op\":\"level.configure\",\"value\":{\"vers")
-    out.push_str("ion\":1,\"initial\":\"shore\",\"leadTicks\":4,\"shared\":[\"camera\",\"hero\"],\"references\":[\"hero\",\"cart\",\"gate\",\"pier\"],\"scenes\":{\"shore\":{\"tags\":[\"shore\"]},\"ridge\":{\"tags\":[\"ridge\"]},\"kiln\":{\"tags\":[\"kiln\"]}},\"")
-    out.push_str("cells\":{\"size\":32,\"focus\":\"hero\",\"origins\":{\"shore\":[2000000000,0,-1900000000],\"ridge\":[2000000001,0,-1900000000],\"kiln\":[-1700000000,0,1200000000]},\"prefetch\":{\"distance\":3,\"release\":5,\"lingerTicks\":")
-    out.push_str("8,\"maxBytes\":8388608},\"rates\":{\"neighborTicks\":10,\"distantTicks\":90},\"tracks\":{\"delivery\":{\"entity\":\"cart\",\"from\":0,\"to\":19,\"step\":1,\"everyTicks\":3},\"power\":{\"entity\":\"gate\",\"from\":0,\"to\":20,\"step\":1,")
-    out.push_str("\"everyTicks\":7,\"scope\":\"unloaded\"},\"tide\":{\"entity\":\"pier\",\"from\":28,\"to\":0,\"step\":-2,\"everyTicks\":5,\"scope\":\"unloaded\"}}}}}],\"requestKey\":\"levels_cells/cells\"}},{\"op\":\"level.inspect\",\"args\":{\"revisio")
-    out.push_str("n\":\"rev_1\"}}]}")
-}
-
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let seed = cur.u64_or("seed", 0u64) catch { _ => 0u64 }
-    let rig = default_rig()
-    let look = rig.target - rig.eye
-    let look_dist = look.length()
-    let sun_len = rig.sun.length()
-    let sun_dir = if sun_len > 0.0001f32 { rig.sun * (1.0f32 / sun_len) } else { Vec3.UP }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"seed\":${seed},\"hasCamera\":true,\"camera\":{\"eye\":[${rig.eye.x},${rig.eye.y},${rig.eye.z}],\"target\":[${rig.target.x},${rig.target.y},${rig.target.z}],\"fov\":${rig.fov},\"distance\":${look_dist}},\"sunDir\":[${sun_dir.x},${sun_dir.y},${sun_dir.z}],\"plan\":")
-    push_payload(mut out)
-    out.push_byte(125u8)
+    out.push_str(r#" ,
+      {"op":"script.set","id":"game","source":"$input.gameplay"},
+      {"op":"level.configure","value":{"version":1,"initial":"shore","leadTicks":4,"shared":["camera","hero"],
+        "references":["hero","cart","gate","pier"],"scenes":"#)
+    if streaming {
+        out.push_str(r##"{"shore":{"tags":["shore"],"terrain":{"turf":"#758C41","paths":[{"width":2.5,"points":[[8,4],[12,3],[16,2]]}]}},
+          "ridge":{"tags":["ridge"],"terrain":{"turf":"#758C41","paths":[{"width":2.5,"points":[[-16,2],[-12,1],[-7,-2]]}],"brushes":[{"center":[-11,4],"radius":3.5,"add":0.8}]}},
+          "kiln":{"tags":["kiln"]}}"##)
+    } else {
+        out.push_str(r#"{"shore":{"tags":["shore"]},"ridge":{"tags":["ridge"]},"kiln":{"tags":["kiln"]}}"#)
+    }
+    out.push_str(r#","cells":{"size":32,"focus":"hero","origins":{"shore":[2000000000,0,-1900000000],"ridge":[2000000001,0,-1900000000],"kiln":[-1700000000,0,1200000000]},
+        "prefetch":{"distance":3,"release":5,"lingerTicks":8,"maxBytes":8388608},"rates":{"neighborTicks":10,"distantTicks":90},
+        "tracks":{"delivery":{"entity":"cart","from":0,"to":19,"step":1,"everyTicks":3},
+                  "power":{"entity":"gate","from":0,"to":20,"step":1,"everyTicks":7,"scope":"unloaded"},
+                  "tide":{"entity":"pier","from":28,"to":0,"step":-2,"everyTicks":5,"scope":"unloaded"}}"#)
+    if streaming {
+        out.push_str(r#","terrain":{"segments":64,"seed":597,"relief":0.19,"maxSeam":0.01},"visibility":{"tags":["shore","ridge","kiln"],"limit":8}"#)
+    }
+    out.push_str(r#"}}}] }},{"op":"level.inspect","args":{"revision":"$revision"}}"#)
+    if streaming {
+        out.push_str(r#",{"op":"level.inspect","args":{"revision":"$revision","id":"shore","segment":{"from":[0,1,0],"to":[80,1,0]}}}"#)
+    }
+    out.push_str(r#"],"return":{"revision":"$revision","table":"$calls.1","segment":"#)
+    out.push_str(if streaming { "\"$$calls.2\"" } else { "null" })
+    out.push_str("}}")
     .Ok(out.into_str_lossy())
 }

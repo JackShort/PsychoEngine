@@ -205,98 +205,13 @@ pub struct ActivityTrack {
     pub id: str
     pub entity: str
     pub owner_level: str
+    pub home: CellCoord = CellCoord.zero()
     pub from: i32
     pub to: i32
     pub step: i32
     pub every_ticks: u32
     pub scope: TrackScope
     pub paused: bool
-}
-
-/// Deterministic mission clock state for an unloaded/distant track (`cells.rs::Clock`).
-@derive(Copy, Eq, Show)
-pub struct TrackClockState {
-    pub value: i32
-    pub next_tick: u32
-    pub paused: bool
-    pub done: bool
-}
-
-@deterministic
-pub fn TrackClockState.from_track(t: ActivityTrack) -> TrackClockState {
-    TrackClockState {
-        value: t.from
-        next_tick: t.every_ticks
-        paused: t.paused
-        done: t.from == t.to
-    }
-}
-
-@deterministic
-pub fn TrackClockState.apply_command(mut st: TrackClockState, t: ActivityTrack, cmd: TrackCommand, tick: u32) -> TrackClockState {
-    match cmd {
-        .Pause => st.paused = true
-        .Resume => st.paused = false
-        .Restart => {
-            st.value = t.from
-            st.next_tick = tick + t.every_ticks
-            st.paused = false
-            st.done = t.from == t.to
-        }
-    }
-    st
-}
-
-/// Steps a persistent track clock using the distance-tiered cadence (`resident`, `neighbor`, `distant`).
-@deterministic
-pub fn step_track_clock(
-    mut st: TrackClockState,
-    t: ActivityTrack,
-    origin: CellCoord,
-    home: CellCoord,
-    rates: CellRates,
-    tick: u32,
-) -> (TrackClockState, bool) {
-    if st.paused || st.done {
-        return (st, false)
-    }
-    let d = cell_distance(origin, home)
-    let enabled = match t.scope {
-        .Always => true
-        .Resident => d == 0u32
-        .Unloaded => d != 0u32
-    }
-    if !enabled {
-        return (st, false)
-    }
-    let cadence = if d == 0u32 {
-        1u32
-    } else if d <= rates.neighbor_radius {
-        rates.neighbor_ticks
-    } else {
-        rates.distant_ticks
-    }
-    if (tick % cadence) != 0u32 || tick < st.next_tick {
-        return (st, false)
-    }
-    let next_val: i64 = st.value.to_i64() + t.step.to_i64()
-    if t.step > 0i32 {
-        if next_val >= t.to.to_i64() {
-            st.value = t.to
-            st.done = true
-        } else {
-            st.value = next_val.to_i32()
-        }
-    } else {
-        if next_val <= t.to.to_i64() {
-            st.value = t.to
-            st.done = true
-        } else {
-            st.value = next_val.to_i32()
-        }
-    }
-    st.next_tick = tick + t.every_ticks
-    (st, true)
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,164 @@
+/// Validated activity declarations for named and streamed levels.
+/// Ownership comes from the same scene hierarchy used to instantiate a level.
+namespace world
+
+fn cell_whole(v: std.json.Value, field: str, fallback: u32) -> Result<u32, str> {
+    let .Some(raw) = v.get_view(field) else { return .Ok(fallback) }
+    if raw.as_i64() is .Some(n) && n >= 0i64 && n <= 4294967295i64 { return .Ok(n.to_u32()) }
+    .Err("cells.${field} must be an unsigned integer")
+}
+
+priv fn cell_signed(v: std.json.Value) -> Result<i32, str> {
+    if v.as_i64() is .Some(n) && n >= -2147483648i64 && n <= 2147483647i64 { return .Ok(n.to_i32()) }
+    .Err("cell coordinate or track value must be an i32")
+}
+
+priv fn cell_measure(v: std.json.Value, field: str, fallback: f32) -> Result<f32, str> {
+    let .Some(raw) = v.get_view(field) else { return .Ok(fallback) }
+    if raw.as_f64() is .Some(n) && n >= 0.0 && n <= 4096.0 { return .Ok(n.to_f32()) }
+    .Err("cells.prefetch.${field} must be a distance in metres")
+}
+
+priv fn cell_fields(v: std.json.Value, fields: [str], name: str) -> Result<(), str> {
+    let .Object { keys, .. } = v else { return .Err("cells.${name} must be an object") }
+    for i in 0u64..keys.len() {
+        let valid = for field in fields { if keys[i] == field { break true } } else { false }
+        if !valid { return .Err("unknown field ${keys[i]} in cells.${name}") }
+    }
+    .Ok(())
+}
+
+priv fn read_activity_track(id: str, v: std.json.Value) -> Result<ActivityTrack, str> {
+    cell_fields(v, ["entity", "from", "to", "step", "everyTicks", "scope", "paused"], "tracks.${id}")?
+    let entity = if v.get_view("entity") is .Some(name) { name.as_str() ?? "" } else { "" }
+    if !is_level_label(id) || entity.is_empty() {
+        return .Err("track ${id} needs a valid ID and one level-owned entity")
+    }
+    let start = if v.get_view("from") is .Some(x) { cell_signed(x)? } else { 0i32 }
+    let .Some(raw) = v.get_view("to") else { return .Err("track ${id} needs a target") }
+    let target = cell_signed(raw)?
+    let step = if v.get_view("step") is .Some(x) { cell_signed(x)? } else { 1i32 }
+    let every = cell_whole(v, "everyTicks", 0u32)?
+    if step == 0i32 || start == target || (target > start) != (step > 0i32) || every == 0u32 || every > 86400u32 {
+        return .Err("track ${id} needs a nonzero step toward its target and everyTicks from 1 to 86400")
+    }
+    let scope_name = if v.get_view("scope") is .Some(x) { x.as_str() ?? "" } else { "always" }
+    let scope: TrackScope = match scope_name {
+        "always" => .Always
+        "resident" => .Resident
+        "unloaded" => .Unloaded
+        _ => return .Err("invalid activity scope for track ${id}")
+    }
+    let paused = match v.get_view("paused") {
+        .None => false
+        .Some(.Bool { value }) => value
+        _ => return .Err("track ${id} paused must be boolean")
+    }
+    .Ok(ActivityTrack {
+        id: id.clone(), entity: move entity, owner_level: "", from: start, to: target
+        step, every_ticks: every, scope, paused
+    })
+}
+
+fn CellGrid.read_activity(mut g: CellGrid, plan: LevelPlan, v: std.json.Value) -> Result<(), str> {
+    cell_fields(v, ["size","origins","terrain","visibility","collision","focus","prefetch","rates","tracks","stream"], "grid")?
+    let bad_origins = "cells.origins needs one unique integer XYZ address for every level"
+    let .Some(.Object { keys, values }) = v.get_view("origins") else { return .Err(bad_origins) }
+    if keys.len() != plan.scenes.len() { return .Err(bad_origins) }
+    for i in 0u64..keys.len() {
+        let .List { items } = values[i] else { return .Err(bad_origins) }
+        if items.len() != 3u64 { return .Err(bad_origins) }
+        let point = CellCoord { x: cell_signed(items[0u64])?, y: cell_signed(items[1u64])?, z: cell_signed(items[2u64])? }
+        if g.add_origin(keys[i], point) is .Err(_) { return .Err(bad_origins) }
+    }
+    for i in 0u64..plan.scenes.len() {
+        if g.find_origin(plan.scenes[i].id) is .None { return .Err(bad_origins) }
+    }
+    g.origins.sort_by(|a: NamedCellOrigin, b: NamedCellOrigin| -> Ordering { pe_codec.cmp_str_bytes(a.level, b.level) })
+    if v.get_view("focus") is .Some(f) && !(f is .Null) {
+        let .Some(id) = f.as_str() else { return .Err("cell focus needs an actor ID") }
+        g.focus = .Some(move id)
+    }
+    if v.get_view("prefetch") is .Some(p) && !(p is .Null) {
+        cell_fields(p, ["distance","release","lingerTicks","maxBytes"], "prefetch")?
+        let h = CellPrefetch.default()
+        h.distance = cell_measure(p, "distance", h.distance)?
+        h.release = cell_measure(p, "release", h.release)?
+        h.linger_ticks = cell_whole(p, "lingerTicks", h.linger_ticks)?
+        h.max_bytes = cell_whole(p, "maxBytes", h.max_bytes)?
+        if h.distance < 0.01f32 || h.distance > g.size.to_f32() || h.release < h.distance || h.release > 2.0f32 * g.size.to_f32()
+            || h.linger_ticks > 3600u32 || h.max_bytes < 1024u32 || h.max_bytes > 536870912u32 {
+            return .Err("cells.prefetch expects distance 0.01–size, release distance–2×size, lingerTicks 0–3600 and maxBytes 1 KiB–512 MiB")
+        }
+        g.prefetch = .Some(h)
+    }
+    if v.get_view("rates") is .Some(r) {
+        cell_fields(r, ["neighborTicks","distantTicks","neighborRadius"], "rates")?
+        let rates = CellRates.default()
+        rates.neighbor_ticks = cell_whole(r, "neighborTicks", rates.neighbor_ticks)?
+        rates.distant_ticks = cell_whole(r, "distantTicks", rates.distant_ticks)?
+        rates.neighbor_radius = cell_whole(r, "neighborRadius", rates.neighbor_radius)?
+        if rates.neighbor_ticks < 1u32 || rates.distant_ticks < rates.neighbor_ticks || rates.distant_ticks > 3600u32
+            || rates.neighbor_radius < 1u32 || rates.neighbor_radius > 128u32 {
+            return .Err("cells.rates requires 1 <= neighborTicks <= distantTicks <= 3600 and neighborRadius 1–128")
+        }
+        g.rates = rates
+    }
+    if v.get_view("tracks") is .Some(raw) {
+        let .Object { keys: ids, values: specs } = raw else { return .Err("cells.tracks must be an object") }
+        if ids.len() > 4096u64 { return .Err("at most 4096 persistent activity tracks") }
+        for i in 0u64..ids.len() { g.tracks.push(read_activity_track(ids[i], specs[i])?) }
+        g.tracks.sort_by(|a: ActivityTrack, b: ActivityTrack| -> Ordering { pe_codec.cmp_str_bytes(a.id, b.id) })
+    }
+    .Ok(())
+}
+
+fn CellGrid.bind_tracks(mut g: CellGrid, p: Project, plan: LevelPlan) -> Result<(), str> {
+    if g.focus is .Some(id) {
+        let shared = for i in 0u64..plan.shared.len() { if id == plan.shared[i] { break true } } else { false }
+        let actor = for i in 0u64..p.scene.entities.len() { if p.scene.entities[i].id == id { break true } } else { false }
+        if !actor { return .Err("unknown cell focus ${id}") }
+        let moves = for i in 0u64..p.scene.entities.len() {
+            let e = p.scene.entities[i]
+            if e.id == id && e.parent is .None && (e.body is .Some(_) || e.driver is .Some(_)) { break true }
+        } else { false }
+        if !moves || !shared { return .Err("cell focus ${id} must be a shared Driver or Body root") }
+    }
+    if g.tracks.is_empty() { return .Ok(()) }
+    let homes = std.Map.new<str, u64>()
+    for i in 0u64..p.scene.entities.len() { let _ = homes.insert(p.scene.entities[i].id.clone(), i) }
+    let owners = if plan.streamed { p.stream_owner_names(plan, g)? } else { p.level_owners(plan)? }
+    for k in 0u64..g.tracks.len() {
+        let i = homes.lookup(g.tracks[k].entity) ?? owners.len()
+        if i >= owners.len() || owners[i].is_empty() {
+            return .Err("track ${g.tracks[k].id} needs a valid ID and one level-owned entity")
+        }
+        let home = if g.find_origin(owners[i]) is .Some(c) { c } else { stream_parse_cell(owners[i]) ?? CellCoord.zero() }
+        g.tracks[k].owner_level = owners[i].clone()
+        g.tracks[k].home = home
+    }
+    .Ok(())
+}
+
+fn CellGrid.copy_tracks(g: CellGrid) -> Vec<ActivityTrack> {
+    let rows = Vec.with_capacity<ActivityTrack>(g.tracks.len())
+    for i in 0u64..g.tracks.len() {
+        let t = g.tracks[i]
+        rows.push(ActivityTrack {
+            id: t.id.clone(), entity: t.entity.clone(), owner_level: t.owner_level.clone(), home: t.home
+            from: t.from, to: t.to, step: t.step, every_ticks: t.every_ticks, scope: t.scope, paused: t.paused
+        })
+    }
+    move rows
+}
+
+
+fn Project.stream_owner_names(p: Project, plan: LevelPlan, g: CellGrid) -> Result<Vec<str>, str> {
+    let layout = p.stream_layout(plan, g)?
+    let ids = Vec.with_capacity<str>(layout.len())
+    for i in 0u64..layout.len() {
+        if layout[i].home is .Some(h) { ids.push(g.find_name(h.cell) ?? stream_cell_name(h.cell)) }
+        else { ids.push("") }
+    }
+    .Ok(move ids)
+}

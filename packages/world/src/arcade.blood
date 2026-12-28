@@ -873,7 +873,9 @@ priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
             }
         }
     }
+    a.center_cells()?
     if bodies { a.open_stamps(project, 0u32)? }
+    a.save_level_generations(0u32, [])?
     .Ok(move a)
 }
 
@@ -893,6 +895,7 @@ pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, plugins: pe_plugin.Plu
         append_walk_state(mut jb, nav)
         jb.push_byte(44u8)
     }
+    if a.runtime.levels is .Some(level) { level.append_snapshot(a.sdk_on, mut jb) }
     if !plugins.is_empty() {
         jb.push_raw("\"nativeStates\":")
         jb.push_raw(plugins.to_base64_json())
@@ -1241,7 +1244,7 @@ pub fn Arcade.make_world_view(
         .None => arcade_mask_controls_for_cutscene(a.controls, a.runtime.sequences.skip_isolation, seat.to_u32())
     }
     let level_json = match a.runtime.levels {
-        .Some(lv) => lv.state_json()
+        .Some(lv) => a.level_view_json()
         .None => ""
     }
     let sound_cursors_json = if a.named_sounds.is_empty() { "" } else { a.named_sounds.view_json() }
@@ -1443,7 +1446,7 @@ fn arcade_apply_debug_draw_json(mut buf: DebugDrawBuffer, text: str) {
     }
 }
 
-priv fn arcade_normalize_level_request(v: std.json.Value, tick: u32) -> str {
+priv fn arcade_normalize_level_request(v: std.json.Value, tick: u32, default_lead: u32) -> str {
     let .Object { keys, values } = v else { return std.json.encode<std.json.Value>(v) }
     let has_level = v.get_view("level") is .Some(_) || v.get_view("id") is .Some(_)
     let has_cancel = v.get_view("cancel") is .Some(_)
@@ -1456,9 +1459,9 @@ priv fn arcade_normalize_level_request(v: std.json.Value, tick: u32) -> str {
                 let c = if n < 1.0 { 1u32 } else if n > LEVEL_MAX_LEAD.to_f64() { LEVEL_MAX_LEAD } else { n.to_u32() }
                 c
             }
-            .None => 2u32
+            .None => default_lead
         }
-        .None => 2u32
+        .None => default_lead
     }
     let jb = JsonBuf.with_capacity(128u64)
     jb.push_byte(123u8)
@@ -1523,14 +1526,18 @@ fn arcade_apply_level_json(mut a: Arcade, text: str, tick: u32) -> Result<(), st
             frame_shift: [0.0f64, 0.0f64, 0.0f64], transitions: 0u32
         }
     }
+    if v.get_view("leadTicks") is .Some(raw) {
+        let lead = raw.as_i64() ?? 0i64
+        if lead < 1i64 || lead > 600i64 { return .Err("transition needs 1–600 ticks of lead time before the game limit") }
+    }
     match v {
         .List { items } => {
             for i in 0u64..items.len() {
-                lv.request_json(arcade_normalize_level_request(items[i], tick), tick)?
+                lv.request_json(arcade_normalize_level_request(items[i], tick, lv.lead_ticks), tick)?
             }
         }
         .Object { .. } => {
-            lv.request_json(arcade_normalize_level_request(v, tick), tick)?
+            lv.request_json(arcade_normalize_level_request(v, tick, lv.lead_ticks), tick)?
         }
         _ => return .Err("level request must be an object or array")
     }
@@ -2478,6 +2485,7 @@ fn Arcade.step_pre_scripts_compiled(
     mut events: Vec<SimEvent>,
     mut receipts: Vec<Receipt>,
 ) -> Result<Option<(Lens, Vec<(str, StagedPose)>)>, str> {
+    a.take_level_events(mut events)
     a.runtime.begin_material_tick()
     a.runtime.begin_camera_tick()
     a.runtime.queries_json = ""
@@ -2599,6 +2607,7 @@ fn Arcade.step_post_scripts<P: PluginSet>(
     a.metrics.cut("cpu.locomotion")
     if !animation_locked { PluginSet.run(mut plugins, .Animation, at, a.terrain, mut a.physics, mut a.poses)? }
     if !physics_locked { PluginSet.run(mut plugins, .PostPhysics, at, a.terrain, mut a.physics, mut a.poses)? }
+    a.advance_cells(tick, mut events)?
     a.runtime.note_cuts(tick, a.camera.cut)
     a.effects.end_tick()
     .Ok(())
@@ -2736,6 +2745,7 @@ pub fn Arcade.switch_level(
         project.level_entities(plan, target_level)?
     }
 
+    let camera_transfer: Option<Lens> = if a.runtime.levels is .Some(old) { old.carried_camera(a.camera, target_level)? } else { .None }
     // Capture carried actors' live poses & body velocities before rebuilding level
     let carried_poses = pe_codec.SortedMap.new<ActorPose>()
     let carried_vel = pe_codec.SortedMap.new<([f32; 3], [f32; 3])>()
@@ -2745,11 +2755,11 @@ pub fn Arcade.switch_level(
         if a.poses.get_view(cid) is .Some(p) {
             let pose = p.clone_pose()
             if a.runtime.levels is .Some(old) {
-                if old.pending_rebase && old.grid is .Some(grid) {
-                    pose.at.translation = grid.rebase_point(old.active_level, target_level, pose.at.translation)?
-                }
-                if old.pending_places.get_view(cid) is .Some(place) {
-                    if place.translation is .Some(t) { pose.at.translation = t }
+                let placement = old.pending_places.get_view(cid)
+                if placement is .Some(place) && place.translation is .Some(t) { pose.at.translation = t }
+                else if old.pending_rebase { pose.at.translation = old.rebase_point(target_level, pose.at.translation)? }
+                if old.pending_rebase { old.rebase_staged(target_level, mut pose)? }
+                if placement is .Some(place) {
                     if place.rotation is .Some(q) { pose.at.rotation = q }
                     stop = place.stop
                 }
@@ -2839,6 +2849,10 @@ pub fn Arcade.switch_level(
             break
         }
     }
+    if camera_transfer is .Some(carried) {
+        a.camera = carried
+        a.previous_camera = carried
+    }
     let transitions = match a.runtime.levels { .Some(lv) => lv.transitions + 1u32, .None => 1u32 }
     if a.runtime.levels is .Some(lv0) {
         let lv = lv0.clone_level()
@@ -2849,6 +2863,7 @@ pub fn Arcade.switch_level(
         lv.loader.phase = .Activated
         lv.loader.pending = .None
         lv.pending_carry.clear()
+        lv.pending_camera = false
         lv.pending_rebase = false
         lv.pending_places = pe_codec.SortedMap.new<CellPlacement>()
         if plan.streamed {
@@ -2856,6 +2871,9 @@ pub fn Arcade.switch_level(
             lv.stream = move next_stream_opt
             lv.frame_shift = [0.0f64, 0.0f64, 0.0f64]
         }
+        if lv.grid is .Some(g) { lv.cells.transfer(g, target_level, tick)? }
+        lv.cells.continuous_camera = camera_transfer is .Some(lens) && !lens.cut
+        lv.enter_references(a.poses, carry_ids, tick)?
         a.runtime.levels = .Some(move lv)
     } else {
         a.runtime.levels = .Some(LevelRuntime {
@@ -2864,7 +2882,9 @@ pub fn Arcade.switch_level(
             frame_shift: [0.0f64, 0.0f64, 0.0f64], transitions
         })
     }
+    a.center_cells()?
     a.open_stamps(project, tick)?
+    a.save_level_generations(tick, carry_ids)?
     .Ok(())
 }
 
@@ -2901,7 +2921,7 @@ pub fn Arcade.stream_tick(mut a: Arcade, project: Project, tick: u32, mut events
     let lv = lv0.clone_level()
     let .Some(grid) = lv.grid else { return .Ok(.None) }
     let .Some(sc) = grid.stream else { return .Ok(.None) }
-    let .Some(st) = lv.stream else { return .Ok(.None) }
+    let .Some(st) = move lv.stream.take() else { return .Ok(.None) }
     // Idempotent per tick: avoids double-admitting `loadsPerTick` if a caller also invokes
     // `step_stream_levels` after `Run.step` already stepped the streaming window on `tick`.
     if tick > 0u32 {
@@ -3028,6 +3048,8 @@ pub fn Arcade.stream_tick(mut a: Arcade, project: Project, tick: u32, mut events
     if st.layout.len() > project.scene.entities.len() { st.layout.truncate(project.scene.entities.len()) }
     if departed && old_changes == st.changes { st.changes += 1u32 }
     if st.changes != old_changes { st.changed(tick, delta) }
+    if departed || !delta.added.is_empty() || !delta.removed.is_empty() { lv.stream_generations(a.sdk) }
+    lv.cells.origin = st.origin
     lv.stream = .Some(move st)
     a.runtime.levels = .Some(move lv)
     .Ok(.Some(move delta))
