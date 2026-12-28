@@ -240,37 +240,6 @@ impl world.GameplayModule for WebGameplayModule {
 }
 
 @inline(never)
-priv fn build_fallback_run_for_project(
-    project: world.Project,
-    script_source: str,
-    seed: u32,
-    seat: u8,
-) -> Result<(world.Run<WebGameplayModule, WebPluginSet>, bool), str> {
-    // Scene-only fallback (no `game.play` or no opening `Camera`): still runs real physics,
-    // terrain, poses, and plugins deterministically!
-    let rules_id = project.game.rules.clone()
-    let arc = match world.Arcade.from_project(project) {
-        .Ok(a) => move a
-        .Err(_) => world.Arcade.bare(world.Physics.default(), project.game.terrain_or_default(), project.game.environment.water_y, world.SdkStore.new(project.game.id))
-    }
-    let plugins = match world.PluginSet.start(WebPluginSet.new(), project, seed, arc.terrain) {
-        .Ok(p) => move p
-        .Err(_) => WebPluginSet.new()
-    }
-    let _ = world.PluginSet.refresh(mut plugins, arc.terrain, arc.physics, arc.poses)
-    let sim = world.SimState.new(move arc, seed, project.game.tick_limit, seat)
-    let fallback_mod = WebGameplayModule.for_script(script_source, rules_id)
-    fallback_mod.inner.load_behaviors(project, script_source)
-    let run = world.Run.with_plugins(move sim, move fallback_mod, move plugins, project.simulation_identity())?
-    run.template = .Some(project.clone_project())
-    let sb: [u8] = script_source
-    let code = Vec.with_capacity<u8>(sb.len())
-    for i in 0u64..sb.len() { code.push(sb[i]) }
-    run.script_code = move code
-    .Ok((move run, false))
-}
-
-@inline(never)
 priv fn build_run_for_project(
     project: world.Project,
     script_source: str,
@@ -279,16 +248,14 @@ priv fn build_run_for_project(
 ) -> Result<(world.Run<WebGameplayModule, WebPluginSet>, bool), str> {
     let rules_id = project.game.rules.clone()
     let module = WebGameplayModule.for_script(script_source, rules_id)
-    match world.Run.start_with(project, script_source, move module, WebPluginSet.new(), seed) {
-        .Ok(run) => {
-            if seat != 0u8 {
-                run.state.player = seat
-                run.initial.player = seat
-            }
-            .Ok((move run, true))
-        }
-        .Err(_) => build_fallback_run_for_project(project, script_source, seed, seat)
+    // A game must either start with its actual bodies, scripts and plugins
+    // or report the failure. Only an unplayed editor scene can skip the game.
+    let run = world.Run.preview_with(project, script_source, move module, WebPluginSet.new(), seed)?
+    if seat != 0u8 {
+        run.state.player = seat
+        run.initial.player = seat
     }
+    .Ok((move run, project.game.play is .Some(_)))
 }
 
 pub fn interpolate_lens(prev: world.Lens, cur: world.Lens, alpha_in: f32) -> world.Lens {

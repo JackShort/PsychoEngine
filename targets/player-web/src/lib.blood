@@ -2358,13 +2358,44 @@ pub fn pe_gpu_ui_last_error(handle: u64, mut out: [u8]) -> u32 {
 // Real Project Simulation Exports (`WebGameSession` -> `web/player.mjs::Game`)
 // ---------------------------------------------------------------------------
 
-@export("pe_game_open")
-pub fn pe_game_open(world_json: [u8], code_bytes: [u8]) -> u64 {
+/// Opening has no session to hold a diagnostic yet. Keep the result in
+/// a short-lived ticket so simultaneous opens can report their own errors
+/// without running project startup twice or imposing a fixed string limit.
+struct GameOpening {
+    game: u64
+    reason: str
+}
+
+priv fn begin_game(world_json: [u8], code_bytes: [u8]) -> GameOpening {
     let text = std.text.from_utf8_lossy(world_json)
     match move WebGameSession.open_boxed(text, code_bytes) {
-        .Ok(gb) => std.hot.box_new<std.Box<WebGameSession>>(move gb)
-        .Err(_) => 0u64
+        .Ok(gb) => GameOpening { game: std.hot.box_new<std.Box<WebGameSession>>(move gb), reason: "" }
+        .Err(why) => GameOpening { game: 0u64, reason: move why }
     }
+}
+
+@export("pe_game_begin_open")
+pub fn pe_game_begin_open(world_json: [u8], code_bytes: [u8]) -> u64 {
+    std.hot.box_new<GameOpening>(begin_game(world_json, code_bytes))
+}
+
+@export("pe_game_open_error")
+pub fn pe_game_open_error(ticket: u64, mut out: [u8]) -> u32 {
+    let .Some(result) = std.hot.try_box_take<GameOpening>(ticket) else { return 0u32 }
+    let n = write_str_out(result.reason, mut out)
+    std.hot.box_put<GameOpening>(ticket, move result)
+    n
+}
+
+@export("pe_game_finish_open")
+pub fn pe_game_finish_open(ticket: u64) -> u64 {
+    let .Some(result) = std.hot.try_box_take<GameOpening>(ticket) else { return 0u64 }
+    result.game
+}
+
+@export("pe_game_open")
+pub fn pe_game_open(world_json: [u8], code_bytes: [u8]) -> u64 {
+    begin_game(world_json, code_bytes).game
 }
 
 /// A miss leaves navigation on the normal on-demand baking path. Never

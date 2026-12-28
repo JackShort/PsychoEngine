@@ -2016,6 +2016,21 @@ function readCachedString(e, readFnName, handle, len) {
   }
 }
 
+function openProject(e, wPtr, wLen, cPtr, cLen) {
+  if (typeof e.pe_game_begin_open !== 'function') {
+    return guardWasmCall(() => e.pe_game_open(wPtr, wLen, cPtr, cLen))
+  }
+  const ticket = guardWasmCall(() => e.pe_game_begin_open(wPtr, wLen, cPtr, cLen))
+  let handle
+  try {
+    const reason = readSessionError(e, 'pe_game_open_error', ticket, '')
+    if (reason) throw new Error(reason)
+  } finally {
+    handle = guardWasmCall(() => e.pe_game_finish_open(ticket))
+  }
+  return handle
+}
+
 function readSessionError(e, errFnName, handle, fallback) {
   if (!errFnName || typeof e[errFnName] !== 'function') return fallback
   const n = guardWasmCall(() => e[errFnName](handle, 0, 0) >>> 0)
@@ -4204,7 +4219,7 @@ export class Game {
     } else {
       this._handle = withU8(e, this._worldText, (wPtr, wLen) =>
         withU8(e, this._code, (cPtr, cLen) =>
-          guardWasmCall(() => e.pe_game_open(wPtr, wLen, cPtr, cLen))
+          openProject(e, wPtr, wLen, cPtr, cLen)
         )
       )
       if (!this._handle) throw new Error('Failed to open PsychoEngine project in Venom Wasm')
