@@ -57,7 +57,7 @@ export const chromium={async launch(){
   child.stderr.on('data',data=>errors+=data)
   const address=path.join(dir,'gpu')
   await until(()=>fs.existsSync(address)&&(!windows||fs.statSync(address).size===48),'the worker did not start')
-  const connect=async()=>{
+  const connect=async(extra={})=>{
     // The address is there a moment before the worker listens on it.
     let socket
     for(const start=Date.now();!socket;){
@@ -68,7 +68,7 @@ export const chromium={async launch(){
         await new Promise(r=>setTimeout(r,20))
       }
     }
-    socket.write(JSON.stringify({channel:path.basename(dir),work,width:16,height:16})+'\n')
+    socket.write(JSON.stringify({channel:path.basename(dir),work,width:16,height:16,...extra})+'\n')
     return socket
   }
   const cancelled=await connect()
@@ -84,4 +84,13 @@ export const chromium={async launch(){
   await Promise.race([once(next,'close'),once(child,'exit')])
   assert.match(reply,/"error":"no browser here"/,errors.slice(0,600))
   assert.equal(child.exitCode,null,errors.slice(0,600))
+
+  // An orderly shutdown releases the endpoint and its diagnostic file.
+  fs.writeFileSync(path.join(dir,'stderr'),'worker warning')
+  const gone=once(child,'exit')
+  const close=await connect({close:true})
+  close.resume()
+  assert.deepEqual(await gone,[0,null])
+  assert.equal(fs.existsSync(path.join(dir,'stderr')),false)
+  assert.equal(fs.existsSync(dir),false)
 })

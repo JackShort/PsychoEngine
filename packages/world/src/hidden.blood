@@ -1,0 +1,154 @@
+/// Remove player and host names from diagnostics before they leave a process.
+/// The host supplies its environment snapshot. The matching code itself has
+/// no environment or filesystem capability and works for exported players.
+namespace world
+
+pub const HIDDEN_VARIABLES: [str; 9] = [
+    "LOCALAPPDATA","APPDATA","TEMP","TMPDIR","USERPROFILE","HOME","USERNAME","USER","COMPUTERNAME",
+]
+
+pub struct Hidden {
+    priv folders: Vec<(str,str)>
+    priv names: Vec<(str,str)>
+}
+
+priv fn path_separator(c: u32) -> bool { c==47u32 || c==92u32 }
+
+priv fn Hidden.folder(mut h: Hidden, raw: str, label: str) {
+    let start = if raw.starts_with("\\\\?\\") { 4u64 } else { 0u64 }
+    let end = raw.len()
+    let b: [u8] = raw
+    while end>start && path_separator(b[end-1u64].to_u32()) { end-=1u64 }
+    // The drive itself says nothing about its owner.
+    if end-start<=3u64 { return }
+    let i = h.folders.len()
+    h.folders.push((raw[start..end].clone(),label.clone()))
+    // Prefer the most specific known path, then the caller's label.
+    while i>0u64 && h.folders[i-1u64].0.len()<end-start {
+        h.folders.swap(i-1u64,i)
+        i-=1u64
+    }
+}
+
+pub fn Hidden.new(own: [(str,str)], env: [(str,str)]) -> Hidden {
+    let h = Hidden {folders:Vec.new<(str,str)>(),names:Vec.new<(str,str)>()}
+    for (path,label) in own { h.folder(path,label) }
+    for (key,value) in env {
+        match key {
+            "LOCALAPPDATA" => h.folder(value,"<local data>")
+            "APPDATA" => h.folder(value,"<user data>")
+            "TEMP" | "TMPDIR" => h.folder(value,"<temporary files>")
+            "USERPROFILE" | "HOME" => h.folder(value,"<user folder>")
+            "USER" | "USERNAME" | "COMPUTERNAME" => {
+                if !value.is_empty() && std.text.decode_char(value,0u64).len<value.len() {
+                    let label = if key=="COMPUTERNAME" { "<computer>" } else { "<user>" }
+                    h.names.push((value.clone(),label))
+                }
+            }
+            _ => {}
+        }
+    }
+    move h
+}
+
+priv fn hidden_prefix(text: str, at: u64, what: str) -> Option<u64> {
+    let i = at
+    let w = 0u64
+    while w<what.len() {
+        if i>=text.len() { return .None }
+        let a = std.text.decode_char(text,i)
+        let b = std.text.decode_char(what,w)
+        i+=a.len
+        w+=b.len
+        if path_separator(b.c) {
+            if !path_separator(a.c) { return .None }
+            // A debug representation may double each backslash.
+            if i<text.len() && std.text.scalar_at(text,i)==92u32 { i+=1u64 }
+        } else if a.c!=b.c && std.text.lower_char(a.c)!=std.text.lower_char(b.c) {
+            return .None
+        }
+    }
+    if i<text.len() && std.text.is_alphanumeric(std.text.decode_char(text,i).c) { return .None }
+    .Some(i)
+}
+
+priv fn hidden_root(text: str, at: u64, after_label: bool) -> Option<u64> {
+    let data: [u8] = text
+    if at+2u64<text.len() {
+        let first = data[at]
+        let next = data[at+1u64]
+        let third = data[at+2u64]
+        let letter = (first>=65u8 && first<=90u8) || (first>=97u8 && first<=122u8)
+        if letter && next==58u8 && path_separator(third.to_u32()) { return .Some(at+2u64) }
+        if !after_label && first==92u8 && next==92u8 &&
+            ((third>=48u8 && third<=57u8) || (third>=65u8 && third<=90u8) || (third>=97u8 && third<=122u8)) {
+            return .Some(at+2u64)
+        }
+    }
+    if at<text.len() && data[at]==47u8 {
+        for home in ["/Users/","/home/","/root/","/Volumes/","/media/","/mnt/"] {
+            if text[at..text.len()].starts_with(home) { return .Some(at) }
+        }
+    }
+    .None
+}
+
+priv fn hidden_path_end(text: str, from: u64) -> Option<u64> {
+    let before_space = false
+    let last: Option<u64> = .None
+    let j=from
+    while j<text.len() {
+        let got=std.text.decode_char(text,j)
+        let c: u32 = got.c
+        if (before_space && hidden_root(text,j,false) is .Some(_)) || c<32u32 || (c>=127u32 && c<=159u32)
+            || c==34u32 || c==60u32 || c==62u32 || c==124u32 || c==42u32 || c==63u32 || c==58u32 || c==0x2022u32 { break }
+        if path_separator(c) { last=.Some(j) }
+        before_space=c==32u32
+        j+=got.len
+    }
+    last
+}
+
+pub fn Hidden.clean(h: Hidden, text: str) -> str {
+    let at=0u64
+    let apart=true
+    let after_label=false
+    let out=std.text.Builder.new()
+    while at<text.len() {
+        if apart {
+            let replaced=false
+            for (key,label) in h.folders {
+                if hidden_prefix(text,at,key) is .Some(end) {
+                    out.push_str(label)
+                    at=end
+                    replaced=true
+                    break
+                }
+            }
+            if !replaced {
+                for (key,label) in h.names {
+                    if hidden_prefix(text,at,key) is .Some(end) {
+                        out.push_str(label)
+                        at=end
+                        replaced=true
+                        break
+                    }
+                }
+            }
+            if replaced { after_label=true; continue }
+            if hidden_root(text,at,after_label) is .Some(from) && hidden_path_end(text,from) is .Some(last) {
+                out.push_str("<folder>")
+                out.push_str(text[last..last+1u64])
+                at=last+1u64
+                after_label=false
+                continue
+            }
+        }
+        let c=std.text.decode_char(text,at)
+        apart=!std.text.is_alphanumeric(c.c)
+        after_label=c.c==62u32
+        out.push_str(text[at..at+c.len])
+        at+=c.len
+    }
+    out.finish()
+}

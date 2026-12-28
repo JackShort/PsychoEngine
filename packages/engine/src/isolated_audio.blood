@@ -47,21 +47,15 @@ priv fn recording_frame(raw: [u8], response: bool) -> Result<(std.json.Value,u64
     .Ok((move info,at))
 }
 
-priv fn recording_death(status: std.sys.Exit, stderr: str) -> EngineFault {
+priv fn recording_death(status: std.sys.Exit, stderr: str, hidden: world.Hidden) -> EngineFault {
     let bytes: [u8] = stderr
     let start = if bytes.len() > 4096u64 { bytes.len() - 4096u64 } else { 0u64 }
-    let said = std.text.from_utf8_lossy(bytes[start..bytes.len()]).trim()
-    let reason = match status {
-        .Code { code } => "exit status: ${code}"
-        .Signal { number } => "signal: ${number}"
-        .Unknown => "unknown exit status"
-    }
-    let detail = if said.is_empty() { "" } else { "\n${said}" }
-    EngineFault.new("invalid_request","the recording stopped the audio decoder: it is damaged or uses a feature the decoder cannot read. Export it again as WAV. Audio decoder ${reason}.${detail}")
+    let detail = quote_worker(std.text.from_utf8_lossy(bytes[start..bytes.len()]),.Some(status),hidden)
+    EngineFault.new("invalid_request","the recording stopped the audio decoder: it is damaged or uses a feature the decoder cannot read. Export it again as WAV.${detail}")
 }
 
 priv fn recording_reply(cmd: std.sys.Command, header: [u8], bytes: [u8]) -> Result<Vec<u8>,EngineFault>
-needs { std.sys.Process } {
+needs { std.sys.Process, std.sys.Env } {
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .Capture, stderr: .Capture,
         own_group: true, reset_sigpipe: true, detached: false
@@ -86,7 +80,7 @@ needs { std.sys.Process } {
         _ => return .Err(EngineFault.new("worker_stopped","the audio decoder could not finish"))
     }
     if !(result.status is .Code { code: 0u8 }) {
-        return .Err(recording_death(result.status,result.stderr))
+        return .Err(recording_death(result.status,result.stderr,worker_hidden()))
     }
     .Ok(move reply)
 }
@@ -94,7 +88,7 @@ needs { std.sys.Process } {
 /// Import a selected recording or cook an acquired Fab recording. Settings
 /// and bytes are bound to the original request.
 pub fn isolated_recording(id: str, name: str, bytes: [u8], settings: std.json.Value, fab: bool)
-    -> Result<AssetFile,EngineFault> needs { std.sys.Process } {
+    -> Result<AssetFile,EngineFault> needs { std.sys.Process, std.sys.Env } {
     let request = std.json.object()
     request.push("kind",text_value(if fab { "memory" } else { "stream" }))
     request.push("id",text_value(id))
@@ -186,14 +180,14 @@ test "recording_worker checks framing, exact status, metadata and bounded diagno
     stderr.push_str("discarded line\n")
     for _ in 0u32..512u32 { stderr.push_str("12345678") }
     stderr.push_str("\nuseful diagnostic\n")
-    let stop = recording_death(std.sys.Exit.Signal {number:11u8},stderr.finish())
+    let stop = recording_death(std.sys.Exit.Signal {number:11u8},stderr.finish(),world.Hidden.new([],[]))
     assert stop.message.contains("signal: 11")
     assert stop.message.ends_with("useful diagnostic")
     assert !stop.message.contains("discarded line")
 }
 
 test "recording_worker reaps a decoder that exits during a request and keeps its error" {
-    provide { std.sys.SystemProcess } {
+    provide { std.sys.SystemProcess, std.sys.Env.Snapshot } {
         let cmd = if std.os.target() is .Windows {
             let c = std.sys.command("powershell.exe")
             for word in ["-NoProfile","-NonInteractive","-Command"] { std.sys.arg(mut c,word) }

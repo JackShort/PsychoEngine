@@ -1098,7 +1098,8 @@ struct CinemaWarmNativeWorker {
     channel_dir: str
     child: std.sys.IoChild
     rx: std.bytes.Bytes
-    stderr_buf: Vec<u8>
+    stderr_buf: engine.LogTail
+    hidden: world.Hidden
 }
 
 priv fn CinemaWarmNativeWorker.drain_stderr(mut w: CinemaWarmNativeWorker, wait_ns: u64) {
@@ -1107,11 +1108,13 @@ priv fn CinemaWarmNativeWorker.drain_stderr(mut w: CinemaWarmNativeWorker, wait_
         buf.clear()
         let got = w.child.read_stderr_within(mut buf, wait_ns) catch { _ => 0u64 }
         if got == 0u64 { break }
-        let bv = buf.view_of()
-        for i in 0u64..bv.len() {
-            if w.stderr_buf.len() < 4096u64 { w.stderr_buf.push(bv[i]) }
-        }
+        w.stderr_buf.feed(buf.view_of())
     }
+}
+
+priv fn CinemaWarmNativeWorker.stopped(mut w: CinemaWarmNativeWorker, why: str) -> engine.EngineFault {
+    let note = engine.quote_child(mut w.child,mut w.stderr_buf,w.hidden)
+    engine.EngineFault.new("preview_worker_stopped","${why}.${note}")
 }
 
 priv fn CinemaWarmNativeWorker.read_json_line(
@@ -1148,10 +1151,7 @@ priv fn CinemaWarmNativeWorker.read_json_line(
         match read_res {
             .Ok(n) => {
                 if n == 0u64 {
-                    w.drain_stderr(20_000_000u64)
-                    let note = std.text.from_utf8_lossy(w.stderr_buf.view_of()).trim()
-                    let tail = if note.is_empty() { "" } else { " (${note})" }
-                    return .Err(engine.EngineFault.new("preview_worker_stopped", "Native GPU preview worker closed before replying.${tail}"))
+                    return .Err(w.stopped("GPU preview worker closed before replying"))
                 }
                 if w.rx.len() + n > CINEMA_GPU_MAX_LINE_BYTES {
                     return .Err(engine.EngineFault.new("oversized_response", "Native GPU preview worker reply exceeded 16 MiB"))
@@ -1161,16 +1161,13 @@ priv fn CinemaWarmNativeWorker.read_json_line(
             .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) | .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {
                 let exited = w.child.try_wait() catch { _ => .Some(std.sys.Exit.Unknown) }
                 if exited is .Some(_) {
-                    w.drain_stderr(20_000_000u64)
-                    let note = std.text.from_utf8_lossy(w.stderr_buf.view_of()).trim()
-                    let tail = if note.is_empty() { "" } else { " (${note})" }
-                    return .Err(engine.EngineFault.new("preview_worker_stopped", "Native GPU preview worker exited unexpectedly.${tail}"))
+                    return .Err(w.stopped("GPU preview worker exited unexpectedly"))
                 }
                 if std.perf.now_ns() - t0 >= timeout_ns {
                     return .Err(engine.EngineFault.new("preview_worker_timeout", "Native GPU preview worker timed out"))
                 }
             }
-            .Err(_) => return .Err(engine.EngineFault.new("preview_worker_stopped", "Native GPU preview worker pipe read failed"))
+            .Err(_) => return .Err(w.stopped("Native GPU preview worker pipe read failed"))
         }
     }
 }
@@ -1180,13 +1177,13 @@ fn CinemaWarmNativeWorker.spawn(
     channel_dir: str,
     width: u32,
     height: u32,
-) -> Result<CinemaWarmNativeWorker, engine.EngineFault> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<CinemaWarmNativeWorker, engine.EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     CinemaWarmNativeWorker.open_channel(player_bin, channel_dir, width, height, false)
 }
 
 priv fn CinemaWarmNativeWorker.open_channel(
     player_bin: str, channel_dir: str, width: u32, height: u32, film: bool,
-) -> Result<CinemaWarmNativeWorker, engine.EngineFault> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<CinemaWarmNativeWorker, engine.EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let _ = try std.sys.Fs.remove_tree(channel_dir)
     if (try std.sys.Fs.make_dir_all(channel_dir)).is_err() {
         return .Err(engine.EngineFault.new("io_error", "failed creating GPU worker dir '${channel_dir}'"))
@@ -1215,7 +1212,7 @@ priv fn CinemaWarmNativeWorker.open_channel(
         channel_dir: channel_dir.clone()
         child: move child
         rx: std.bytes.Bytes.with_capacity(4096u64)
-        stderr_buf: Vec.new<u8>()
+        stderr_buf: engine.LogTail.new(), hidden: engine.worker_hidden()
     }
     match w.read_json_line(CINEMA_GPU_STARTUP_TIMEOUT_NS) {
         .Ok(ready_v) => {
@@ -1239,7 +1236,7 @@ priv fn CinemaWarmNativeWorker.request(
 ) -> Result<std.json.Value, engine.EngineFault> {
     let wres = try w.child.write_all(std.bytes.of_str("${req_line}\n").view_of())
     if wres.is_err() {
-        return .Err(engine.EngineFault.new("preview_worker_stopped", "Failed sending capture request to native GPU preview worker"))
+        return .Err(w.stopped("Failed sending capture request to native GPU preview worker"))
     }
     let reply = w.read_json_line(timeout_ns)?
     if !engine.j_opt_bool(reply, "ok", true) || (engine.j_opt_str(reply, "error") is .Some(_)) {
@@ -1250,7 +1247,7 @@ priv fn CinemaWarmNativeWorker.request(
 }
 
 priv fn CinemaWarmNativeWorker.close(move w: CinemaWarmNativeWorker) needs { std.sys.Fs, std.sys.Process } {
-    let CinemaWarmNativeWorker { channel_dir, child, rx: _, stderr_buf: _ } = move w
+    let CinemaWarmNativeWorker { channel_dir, child, rx: _, stderr_buf: _, hidden: _ } = move w
     let _ = try child.write_all(std.bytes.of_str("{\"close\":true}\n").view_of())
     child.close_stdin()
     child.abort()
@@ -1911,7 +1908,7 @@ priv fn FilmBatch.progress(job: FilmBatch, done: u64) needs { std.sys.Fs } {
 
 priv fn FilmBatch.request(
     mut job: FilmBatch, mut workers: Vec<CinemaWarmNativeWorker>, raw: str, moment: u64, moments: u64,
-) -> Result<std.json.Value, engine.EngineFault> needs { std.sys.Process, std.sys.Fs } {
+) -> Result<std.json.Value, engine.EngineFault> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     job.live()?
     let request = if job.folder.is_empty() { raw.clone() } else {
         let parsed = engine.parse_json_obj(raw)?
@@ -2524,7 +2521,7 @@ priv fn CinemaWarmNativeWorker.browser(
     }
     let worker = CinemaWarmNativeWorker {
         channel_dir: dir.clone(), child: move child,
-        rx: std.bytes.Bytes.with_capacity(4096u64), stderr_buf: Vec.new<u8>()
+        rx: std.bytes.Bytes.with_capacity(4096u64), stderr_buf: engine.LogTail.new(), hidden: engine.worker_hidden()
     }
     let hello = pe_cinema.JObj.new()
     hello.put("op", pe_cinema.jstr("open"))
@@ -2534,14 +2531,15 @@ priv fn CinemaWarmNativeWorker.browser(
     }
     let message = std.json.encode<std.json.Value>(hello.build())
     if (try worker.child.write_all(std.bytes.of_str("${message}\n").view_of())).is_err() {
+        let fault = worker.stopped("WebGPU film worker refused the opening request")
         worker.close_browser()
-        return .Err(engine.EngineFault.new("preview_worker_stopped", "WebGPU film worker refused the opening request"))
+        return .Err(move fault)
     }
     .Ok(move worker)
 }
 
 priv fn CinemaWarmNativeWorker.close_browser(move w: CinemaWarmNativeWorker) needs { std.sys.Process } {
-    let CinemaWarmNativeWorker { channel_dir: _, child, rx: _, stderr_buf: _ } = move w
+    let CinemaWarmNativeWorker { channel_dir: _, child, rx: _, stderr_buf: _, hidden: _ } = move w
     let _ = try child.write_all(std.bytes.of_str("{\"op\":\"close\"}\n").view_of())
     child.close_stdin()
     if (try child.wait_within(3_000_000_000u64)) is .Ok(.Some(_)) {
@@ -2554,7 +2552,7 @@ priv fn CinemaWarmNativeWorker.browser_call(
 ) -> Result<std.json.Value, engine.EngineFault> {
     let raw = std.json.encode<std.json.Value>(message)
     if (try w.child.write_all(std.bytes.of_str("${raw}\n").view_of())).is_err() {
-        return .Err(engine.EngineFault.new("preview_worker_stopped", "WebGPU film worker closed before it accepted the request"))
+        return .Err(w.stopped("WebGPU film worker closed before it accepted the request"))
     }
     let verified = 0u64
     let completed = 0u64

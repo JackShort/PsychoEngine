@@ -1,0 +1,79 @@
+/// Bounded crash diagnostics shared by the preview, cinema and recording workers.
+namespace engine
+
+/// Read environment values once, on the host side of the capability boundary.
+pub fn worker_hidden() -> world.Hidden needs { std.sys.Env } {
+    let vars=Vec.new<(str,str)>()
+    for name in world.HIDDEN_VARIABLES {
+        if std.sys.Env.var(name) is .Some(value) { vars.push((name.clone(),value)) }
+    }
+    world.Hidden.new([],vars.view_of())
+}
+
+priv fn worker_trace(line: str) -> bool {
+    if line.is_empty() || line.starts_with("at ") || line.starts_with("note: ") || line=="stack backtrace:" { return true }
+    let bytes: [u8] = line
+    let i=0u64
+    while i<bytes.len() && bytes[i]>=48u8 && bytes[i]<=57u8 { i+=1u64 }
+    i>0u64 && i+1u64<bytes.len() && bytes[i]==58u8 && bytes[i+1u64]==32u8
+}
+
+priv fn worker_line(text: str) -> str {
+    let at=0u64
+    for _ in 0u32..400u32 {
+        if at==text.len() { return text.clone() }
+        at+=std.text.decode_char(text,at).len
+    }
+    text[0u64..at].clone()
+}
+
+/// Ignore stack frames. For a panic quote its cause before any aftermath,
+/// otherwise keep the last six informative lines (at most 400 letters each).
+pub fn quote_worker(text: str, ended: Option<std.sys.Exit>, hidden: world.Hidden) -> str {
+    let bytes: [u8] = text
+    let start=if bytes.len()>32768u64 { bytes.len()-32768u64 } else { 0u64 }
+    let raw=std.text.from_utf8_lossy(bytes[start..bytes.len()])
+    let lines=Vec.new<str>()
+    let panic_at: Option<u64> = .None
+    let parts=raw.split("\n")
+    for s in parts {
+        let line=s.trim()
+        if worker_trace(line) { continue }
+        if line.contains("panicked at") { panic_at=.Some(lines.len()) }
+        lines.push(line)
+    }
+    let from=panic_at ?? (if lines.len()>6u64 { lines.len()-6u64 } else { 0u64 })
+    let out=std.text.Builder.new()
+    let until=std.num.min(lines.len(),from+6u64)
+    for j in from..until {
+        if j!=from { out.push_str(" | ") }
+        out.push_str(worker_line(hidden.clean(lines[j])))
+    }
+    let said=out.finish()
+    if ended is .Some(status) {
+        let reason=match status {
+            .Code { code } => "exit status: ${code}"
+            .Signal { number } => "signal: ${number}"
+            .Unknown => "unknown exit status"
+        }
+        if said.is_empty() { return " It ended (${reason}) and said nothing." }
+        return " It ended (${reason}) and last said: ${said}"
+    }
+    if said.is_empty() { return " It said nothing." }
+    " It last said: ${said}"
+}
+
+/// On a broken channel the process can still be closing. The short bounded
+/// wait drains both pipes and retains the real status for the owner to reap.
+pub fn quote_child(mut child: std.sys.IoChild, mut stderr: LogTail, hidden: world.Hidden, wait_ns: u64=1_000_000_000u64) -> str {
+    let ended=child.wait_within(wait_ns) catch { _ => child.try_wait() catch { _ => .None } }
+    let buf=std.bytes.Bytes.with_capacity(8192u64)
+    loop {
+        buf.clear()
+        let n=child.read_stderr_within(mut buf,0u64) catch { _ => 0u64 }
+        if n==0u64 { break }
+        stderr.feed(buf.view_of())
+        if ended is .None { break }
+    }
+    quote_worker(std.text.from_utf8_lossy(stderr.view()),ended,hidden)
+}

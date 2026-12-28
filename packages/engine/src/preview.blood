@@ -963,20 +963,12 @@ pub fn PreviewWorkerPool.worker_pid_for(pool: PreviewWorkerPool, session_id: str
     .None
 }
 
-priv fn drain_worker_stderr(mut slot: PreviewWorkerSlot, wait_ns: u64) {
-    let buf = std.bytes.Bytes.with_capacity(4096u64)
-    for _ in 0u64..8u64 {
-        buf.clear()
-        let got = slot.child.read_stderr_within(mut buf, wait_ns) catch { _ => 0u64 }
-        if got == 0u64 { break }
-        slot.stderr_tail.feed(buf.view_of())
-    }
+priv fn stopped_pipe_note(mut slot: WarmPipeSlot) -> str needs { std.sys.Env } {
+    quote_child(mut slot.child,mut slot.stderr_tail,worker_hidden())
 }
 
-priv fn quote_worker_stderr(tail: LogTail) -> str {
-    let txt = tail.last_lines().trim()
-    if txt.len() == 0u64 { return "" }
-    " Stderr: ${txt}"
+priv fn stopped_socket_note(mut slot: PreviewWorkerSlot) -> str needs { std.sys.Env } {
+    quote_child(mut slot.child,mut slot.stderr_tail,worker_hidden())
 }
 
 priv fn send_worker_close_message(channel_dir: str, channel_id: str) needs { std.sys.Unix, std.sys.Net } {
@@ -1159,7 +1151,7 @@ priv fn PreviewWorkerPool.spawn_and_connect(
     fp: str,
     patience: PreviewWorkerPatience,
 ) -> Result<(i32, str), EngineFault>
-needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     pool.seq += 1u64
     let cid = "pw_${std.sys.Process.pid()}_${pool.seq}"
     let cdir = "${pool.base_dir}/${cid}"
@@ -1212,18 +1204,16 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } 
 
         let exited = child.try_wait() catch { _ => .Some(std.sys.Exit.Unknown) }
         if exited is .Some(_) {
-            let tail_buf = std.bytes.Bytes.with_capacity(4096u64)
-            let tg = child.read_stderr_within(mut tail_buf, 20_000_000u64) catch { _ => 0u64 }
-            if tg > 0u64 { err_tail.feed(tail_buf.view_of()) }
+            let note = quote_child(mut child,mut err_tail,worker_hidden())
             child.abort()
             let _ = try std.sys.Fs.remove_tree(cdir)
-            let msg = explain_preview_error("${PREVIEW_UNBORN_MSG}. Check ${player_bin} --preview-worker.${quote_worker_stderr(err_tail)}", .Native)
+            let msg = explain_preview_error("${PREVIEW_UNBORN_MSG}. Check ${player_bin} --preview-worker.${note}", .Native)
             return .Err(EngineFault.new("preview_worker_unborn", msg))
         }
         if std.perf.now_ns() - started_ns >= patience.startup_ns {
             child.abort()
             let _ = try std.sys.Fs.remove_tree(cdir)
-            let msg = explain_preview_error("${PREVIEW_LATE_MSG}.${quote_worker_stderr(err_tail)}", .Native)
+            let msg = explain_preview_error("${PREVIEW_LATE_MSG}.${quote_worker(std.text.from_utf8_lossy(err_tail.view()),.None,worker_hidden())}", .Native)
             return .Err(EngineFault.new("preview_worker_timeout", msg))
         }
         std.sys.Clock.sleep(std.time.millis(25i64))
@@ -1241,7 +1231,7 @@ pub fn PreviewWorkerPool.send_request(
     work_json: str,
     patience: PreviewWorkerPatience,
 ) -> Result<(str, Vec<str>), EngineFault>
-needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     if !is_regular_file(player_bin) {
         return .Err(EngineFault.new("missing_player", MISSING_NATIVE_PLAYER_MSG))
     }
@@ -1264,8 +1254,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } 
     if lost {
         let stderr_note = ""
         if pool.find_slot(session_id) is .Some(idx) {
-            drain_worker_stderr(mut pool.slots[idx], 20_000_000u64)
-            stderr_note = quote_worker_stderr(pool.slots[idx].stderr_tail)
+            stderr_note = stopped_socket_note(mut pool.slots[idx])
             let dead = pool.slots.swap_remove(idx) catch { _ => return res }
             dismiss_worker_slot(move dead)
         }
@@ -1497,7 +1486,7 @@ pub fn WarmPreviewPipePool.send_request(
     extra_args: [str],
     work_json: str,
     patience: PreviewWorkerPatience,
-) -> Result<(str, Vec<str>), EngineFault> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Result<(str, Vec<str>), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !is_regular_file(player_bin) {
         return .Err(EngineFault.new("missing_player", MISSING_NATIVE_PLAYER_MSG))
     }
@@ -1568,8 +1557,7 @@ pub fn WarmPreviewPipePool.send_request(
         match ready_res {
             .Ok(_) => pool.slots.push(move slot)
             .Err(rf) => {
-                drain_pipe_stderr(mut slot, 20_000_000u64)
-                let note = quote_worker_stderr(slot.stderr_tail)
+                let note = stopped_pipe_note(mut slot)
                 dismiss_pipe_slot(move slot)
                 if rf.code == "preview_worker_timeout" || rf.code == "preview_worker_stalled" {
                     return .Err(EngineFault.new("preview_worker_timeout", explain_preview_error("${PREVIEW_LATE_MSG}.${note}", .Native)))
@@ -1591,8 +1579,7 @@ pub fn WarmPreviewPipePool.send_request(
     }
     let write_res = try pool.slots[idx].child.write_all(std.bytes.of_str("${line_to_send}\n").view_of())
     if write_res.is_err() {
-        drain_pipe_stderr(mut pool.slots[idx], 20_000_000u64)
-        let note = quote_worker_stderr(pool.slots[idx].stderr_tail)
+        let note = stopped_pipe_note(mut pool.slots[idx])
         let dead = pool.slots.swap_remove(idx) catch { _ => return .Err(EngineFault.new("preview_worker_stopped", "${PREVIEW_GONE_PREFIX}write). Retry the same request.${note}")) }
         dismiss_pipe_slot(move dead)
         return .Err(EngineFault.new("preview_worker_stopped", "${PREVIEW_GONE_PREFIX}write). Retry the same request.${note}"))
@@ -1601,8 +1588,7 @@ pub fn WarmPreviewPipePool.send_request(
     // 4. Follow progress heartbeats to final reply; evict & capture stderr on loss/crash/stall
     let (res, lost) = follow_pipe_slot(mut pool.slots[idx], patience)
     if lost {
-        drain_pipe_stderr(mut pool.slots[idx], 20_000_000u64)
-        let note = quote_worker_stderr(pool.slots[idx].stderr_tail)
+        let note = stopped_pipe_note(mut pool.slots[idx])
         let dead = pool.slots.swap_remove(idx) catch { _ => return res }
         dismiss_pipe_slot(move dead)
         return match res {
@@ -1626,7 +1612,7 @@ pub fn WarmPreviewPipePool.send_request(
 pub fn invoke_preview_worker(
     player_bin: str,
     req: PreviewRequest,
-) -> Result<PreviewResponse, EngineFault> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<PreviewResponse, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if !is_regular_file(player_bin) {
         return .Err(EngineFault.new("missing_player", "native preview player binary not found at '${player_bin}'"))
     }
@@ -1656,12 +1642,11 @@ pub fn invoke_preview_worker(
     match out.status {
         std.sys.Exit.Code { code } => {
             if code != 0u8 {
-                let err_txt = out.stderr.trim()
-                let raw_msg = if err_txt.len() > 0u64 { err_txt } else { "preview worker exited with code ${code}" }
+                let raw_msg = quote_worker(out.stderr,.Some(out.status),worker_hidden()).trim()
                 return .Err(EngineFault.new("preview_worker_failed", explain_preview_error(raw_msg, .Native)))
             }
         }
-        _ => return .Err(EngineFault.new("preview_worker_failed", "preview worker terminated abnormally"))
+        _ => return .Err(EngineFault.new("preview_worker_failed", "preview worker terminated abnormally.${quote_worker(out.stderr,.Some(out.status),worker_hidden())}"))
     }
 
     let report_path = "${req.worker_dir}/preview_report.json"
@@ -1707,7 +1692,7 @@ pub fn execute_preview_capture_with_player(
     local_player_bin: Option<str>,
     req: PreviewRequest,
     backend_req: PreviewBackendRequest,
-) -> Result<PreviewResponse, EngineFault> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<PreviewResponse, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let resolved = resolve_preview_backend(backend_req, local_player_bin)?
     match resolved.backend {
         .Native => match resolved.player_bin {
@@ -1744,7 +1729,7 @@ pub fn capture_project_screenshot(
     height: u32,
     graphics_memory_mib: Option<u32>,
     timeout_ns: u64,
-) -> Result<(Vec<u8>, Vec<str>), EngineFault> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<(Vec<u8>, Vec<str>), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if !is_regular_file(player_bin) {
         return .Err(EngineFault.new("missing_player", MISSING_NATIVE_PLAYER_MSG))
     }
@@ -1790,12 +1775,11 @@ pub fn capture_project_screenshot(
     match out.status {
         std.sys.Exit.Code { code } => {
             if code != 0u8 {
-                let err_txt = out.stderr.trim()
-                let raw_msg = if err_txt.len() > 0u64 { err_txt } else { "player exited with code ${code}" }
+                let raw_msg = quote_worker(out.stderr,.Some(out.status),worker_hidden()).trim()
                 return .Err(EngineFault.new("preview_failed", explain_preview_error("${PREVIEW_FAILED_PREFIX}${raw_msg}", .Native)))
             }
         }
-        _ => return .Err(EngineFault.new("preview_worker_stopped", "Preview worker terminated abnormally while rendering project"))
+        _ => return .Err(EngineFault.new("preview_worker_stopped", "Preview worker terminated abnormally while rendering project.${quote_worker(out.stderr,.Some(out.status),worker_hidden())}"))
     }
 
     let png_bytes = std.sys.Fs.read(out_png_path) catch {
@@ -1974,7 +1958,7 @@ priv fn run_authoring_preview_worker(
     req_json: str,
     timeout_ns: u64,
     shipping_hint: bool = false,
-) -> Result<(Option<std.json.Value>, Vec<str>), EngineFault> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<(Option<std.json.Value>, Vec<str>), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let eff_bin = if shipping_hint && path_looks_like_shipping_player(player_bin) {
         discover_authoring_player_bin(".", player_bin) ?? player_bin.clone()
     } else {
@@ -2039,12 +2023,12 @@ priv fn run_authoring_preview_worker(
                             continue
                         }
                     }
-                    let raw_msg = if err_txt.len() > 0u64 { err_txt } else { "preview worker exited with code ${code}" }
+                    let raw_msg = quote_worker(out.stderr,.Some(out.status),worker_hidden()).trim()
                     return .Err(EngineFault.new("preview_failed", explain_preview_error("${PREVIEW_FAILED_PREFIX}${raw_msg}", .Native)))
                 }
                 break
             }
-            _ => return .Err(EngineFault.new("preview_worker_stopped", "Preview worker terminated abnormally"))
+            _ => return .Err(EngineFault.new("preview_worker_stopped", "Preview worker terminated abnormally.${quote_worker(out.stderr,.Some(out.status),worker_hidden())}"))
         }
     }
 
@@ -2105,7 +2089,7 @@ priv fn preview_encode_clip_video(
     fps: u32,
     audio_wav_opt: Option<str>,
     dest_path: str,
-) -> Result<(u64, str, str, f64), EngineFault> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<(u64, str, str, f64), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let ffmpeg = ""
     if ffmpeg_env is .Some(custom) {
         if custom.len() > 0u64 && is_regular_file(custom) {
@@ -2208,11 +2192,11 @@ priv fn preview_encode_clip_video(
     match out.status {
         std.sys.Exit.Code { code } => {
             if code != 0u8 {
-                let detail = out.stderr.trim()
-                return .Err(EngineFault.new("clip_encode_failed", if detail.len() > 0u64 { detail } else { "ffmpeg exited with code ${code}" }))
+                let detail = quote_worker(out.stderr,.Some(out.status),worker_hidden())
+                return .Err(EngineFault.new("clip_encode_failed", "ffmpeg failed.${detail}"))
             }
         }
-        _ => return .Err(EngineFault.new("clip_encode_failed", "ffmpeg terminated abnormally"))
+        _ => return .Err(EngineFault.new("clip_encode_failed", "ffmpeg terminated abnormally.${quote_worker(out.stderr,.Some(out.status),worker_hidden())}"))
     }
 
     let (bytes, b3, s256) = if format == "webm" {
@@ -2469,7 +2453,7 @@ priv fn run_browser_preview_worker(
     cap_id: str,
     req_json: str,
     timeout_ns: u64,
-) -> Result<std.json.Value, EngineFault> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<std.json.Value, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if (try std.sys.Fs.make_dir_all(work_base)).is_err() {
         return .Err(EngineFault.new("io_error", "failed creating browser preview work directory '${work_base}'"))
     }
@@ -2481,7 +2465,7 @@ priv fn run_browser_preview_worker(
     }
     // Keep Unix socket path short (< 60 bytes) for macOS sun_path limit (104 bytes).
     let sock_dir = "/tmp/pe-br-${std.sys.Process.pid()}-${short_digest(pe_codec.digest_str(cap_id), 12u64)}"
-    let driver_js = "import net from 'node:net'; import fs from 'node:fs'; import path from 'node:path'; import {spawn} from 'node:child_process'; const [previewMjs, sockDir, reqPath, respPath] = process.argv.slice(1); fs.rmSync(sockDir, {recursive: true, force: true}); fs.mkdirSync(sockDir, {recursive: true, mode: 0o700}); const channel = path.basename(sockDir); const sockPath = path.join(sockDir, 'gpu'); const child = spawn(process.execPath, [previewMjs, sockDir], {stdio: ['ignore', 'ignore', 'pipe']}); let errBuf = ''; child.stderr.on('data', d => { errBuf = (errBuf + d.toString()).slice(-4000); }); let childExit = null; child.on('exit', (code, sig) => { childExit = {code, sig}; }); const connect = () => new Promise((res, rej) => { const s = net.connect(sockPath); s.once('connect', () => res(s)); s.once('error', rej); }); const deadline = Date.now() + 12000; let sock = null; while (!sock) { if (childExit) { console.error('Preview worker failed to start. ' + errBuf); process.exit(2); } if (Date.now() > deadline) { child.kill(); console.error('Preview worker startup timeout. ' + errBuf); process.exit(3); } try { sock = await connect(); } catch { await new Promise(r => setTimeout(r, 25)); } } const q = JSON.parse(fs.readFileSync(reqPath, 'utf8')); q.channel = channel; sock.write(JSON.stringify(q) + '\\n'); const reply = await new Promise((resolve, reject) => { let buf = ''; sock.setEncoding('utf8'); sock.on('data', chunk => { buf += chunk; let nl; while ((nl = buf.indexOf('\\n')) !== -1) { const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1); if (!line) continue; const msg = JSON.parse(line); if (msg && msg.progress && msg.steps !== undefined && msg.error === undefined && msg.ok === undefined && msg.frames === undefined && msg.tiles === undefined) continue; resolve(msg); sock.end(); return; } }); sock.on('end', () => reject(new Error('Preview worker closed connection before replying. ' + errBuf))); sock.on('error', e => reject(new Error(String(e.message || e) + ' ' + errBuf))); }); fs.writeFileSync(respPath, JSON.stringify(reply)); try { const c = await connect(); c.end(JSON.stringify({close: true, channel}) + '\\n'); } catch {} await new Promise(r => setTimeout(r, 150)); try { if (!childExit) child.kill(); } catch {} try { fs.rmSync(sockDir, {recursive: true, force: true}); } catch {} process.exit(0);"
+    let driver_js = "import net from 'node:net'; import fs from 'node:fs'; import path from 'node:path'; import {spawn} from 'node:child_process'; const [previewMjs, sockDir, reqPath, respPath] = process.argv.slice(1); fs.rmSync(sockDir, {recursive: true, force: true}); fs.mkdirSync(sockDir, {recursive: true, mode: 0o700}); const channel = path.basename(sockDir); const sockPath = path.join(sockDir, 'gpu'); const child = spawn(process.execPath, [previewMjs, sockDir], {stdio: ['ignore', 'ignore', 'pipe']}); let errBuf = ''; child.stderr.on('data', d => { errBuf = (errBuf + d.toString()).slice(-32768); }); let childExit = null; const ended = () => !childExit ? '' : childExit.sig ? ' (signal: '+childExit.sig+')' : ' (exit status: '+childExit.code+')'; child.on('exit', (code, sig) => { childExit = {code, sig}; }); const connect = () => new Promise((res, rej) => { const s = net.connect(sockPath); s.once('connect', () => res(s)); s.once('error', rej); }); const deadline = Date.now() + 12000; let sock = null; while (!sock) { if (childExit) { console.error('Preview worker failed to start'+ended()+'. ' + errBuf); process.exit(2); } if (Date.now() > deadline) { child.kill(); console.error('Preview worker startup timeout. ' + errBuf); process.exit(3); } try { sock = await connect(); } catch { await new Promise(r => setTimeout(r, 25)); } } const q = JSON.parse(fs.readFileSync(reqPath, 'utf8')); q.channel = channel; sock.write(JSON.stringify(q) + '\\n'); const reply = await new Promise((resolve, reject) => { let buf = ''; sock.setEncoding('utf8'); sock.on('data', chunk => { buf += chunk; let nl; while ((nl = buf.indexOf('\\n')) !== -1) { const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1); if (!line) continue; const msg = JSON.parse(line); if (msg && msg.progress && msg.steps !== undefined && msg.error === undefined && msg.ok === undefined && msg.frames === undefined && msg.tiles === undefined) continue; resolve(msg); sock.end(); return; } }); sock.on('end', () => setTimeout(() => reject(new Error('Preview worker closed connection before replying'+ended()+'. ' + errBuf)), 100)); sock.on('error', e => reject(new Error(String(e.message || e) + ' ' + errBuf))); }); fs.writeFileSync(respPath, JSON.stringify(reply)); try { const c = await connect(); c.end(JSON.stringify({close: true, channel}) + '\\n'); } catch {} await new Promise(r => setTimeout(r, 150)); try { if (!childExit) child.kill(); } catch {} try { fs.rmSync(sockDir, {recursive: true, force: true}); } catch {} process.exit(0);"
 
     let cmd = std.sys.command(rt.node_bin)
     std.sys.arg(mut cmd, "--input-type=module")
@@ -2506,12 +2490,11 @@ priv fn run_browser_preview_worker(
     match out.status {
         std.sys.Exit.Code { code } => {
             if code != 0u8 {
-                let err_txt = out.stderr.trim()
-                let raw_msg = if err_txt.len() > 0u64 { err_txt } else { "browser preview exited with code ${code}" }
+                let raw_msg = quote_worker(out.stderr,.Some(out.status),worker_hidden()).trim()
                 return .Err(EngineFault.new("preview_failed", explain_preview_error("${PREVIEW_FAILED_PREFIX}${raw_msg}", .Browser)))
             }
         }
-        _ => return .Err(EngineFault.new("preview_worker_stopped", "Browser preview worker terminated abnormally"))
+        _ => return .Err(EngineFault.new("preview_worker_stopped", "Browser preview worker terminated abnormally.${quote_worker(out.stderr,.Some(out.status),worker_hidden())}"))
     }
     let resp_raw = std.sys.Fs.read_text(resp_path) catch {
         _ => return .Err(EngineFault.new("preview_failed", "browser preview did not write '${resp_path}'"))
@@ -2555,7 +2538,7 @@ pub fn execute_render_capture_with_player(
     local_player_bin: Option<str>,
     env_backend: Option<str>,
     args_json: str,
-) -> Result<str, EngineFault> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     execute_render_capture_impl(mut svc, local_player_bin, .None, env_backend, .None, args_json, true)
 }
 
@@ -2567,7 +2550,7 @@ priv fn execute_render_capture_impl(
     ffmpeg_env: Option<str>,
     args_json: str,
     shipping_hint: bool = false,
-) -> Result<str, EngineFault> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let args = parse_json_obj(args_json)?
     let sid = j_req_str(args, "session")?
     let sess = svc.store.get_session(svc.actor, sid)?
@@ -3564,7 +3547,7 @@ pub fn execute_render_sweep_with_player(
     env_backend: Option<str>,
     args_json: str,
     shipping_hint: bool = true,
-) -> Result<str, EngineFault> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let args = parse_json_obj(args_json)?
     let sid = j_req_str(args, "session")?
     let sess = svc.store.get_session(svc.actor, sid)?
@@ -4178,7 +4161,7 @@ pub fn execute_view_diagnose_with_hosts(
     browser_rt_opt: Option<BrowserPreviewRuntime>,
     env_backend: Option<str>,
     args_json: str,
-) -> Result<str, EngineFault> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let args = parse_json_obj(args_json)?
     let sid = j_req_str(args, "session")?
     let sess = svc.store.get_session(svc.actor, sid)?

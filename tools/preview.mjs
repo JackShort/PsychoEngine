@@ -976,6 +976,8 @@ async function shutdown(){
   clearTimeout(timer)
   closeIPC()
   await browser?.close().catch(()=>{})
+  // A host can route the worker's diagnostic output to this file.
+  try{fs.unlinkSync(path.join(dir,'stderr'))}catch{}
   try{fs.rmdirSync(dir)}catch{}
 }
 // The engine clears the folder of a cancelled capture too, whichever is last.

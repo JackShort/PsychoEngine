@@ -1,0 +1,36 @@
+namespace pe
+
+test "cinema worker failures quote the final cause, hide host folders and close the channel" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = "/tmp/pe-cinema-worker-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(root)
+        assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let script = "${root}/worker"
+        let channel = "${root}/channel"
+        // More than either the process pipe or the tail. The first diagnostic
+        // is noise. The useful one immediately precedes the exit.
+        let body = "#!/bin/sh\nprintf '%s\\n' 'irrelevant startup warning' >&2\nprintf '%140000s\\n' ' ' >&2\nprintf '%s\\n' 'lost /home/another-person/project/shot.exr' >&2\nexit 23\n"
+        assert (try std.sys.Fs.write(script, std.bytes.of_str(body))).is_ok()
+        let chmod = std.sys.command("/bin/chmod")
+        std.sys.arg(mut chmod, "+x")
+        std.sys.arg(mut chmod, script)
+        assert (try std.sys.Process.run_status(chmod)).is_ok()
+        match CinemaWarmNativeWorker.spawn(script,channel,32u32,32u32) {
+            .Ok(w) => {
+                let workers = Vec.new<CinemaWarmNativeWorker>()
+                workers.push(move w)
+                cinema_close_workers(mut workers)
+                assert false
+            }
+            .Err(f) => {
+                assert f.code == "preview_worker_stopped"
+                assert f.message.contains("exit status: 23")
+                assert f.message.contains("lost <folder>/shot.exr")
+                assert !f.message.contains("another-person")
+                assert !f.message.contains("irrelevant startup")
+                assert !(std.sys.Fs.exists(channel) catch { _ => true })
+            }
+        }
+    }
+}
