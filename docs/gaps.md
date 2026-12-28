@@ -18,10 +18,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
-### ER-250 · Codex (Heralds of Destruction) · Detailed Metal clocks reopen across a deferred swapchain acquire
-
-Venom 0.2.0 e3aafa448 through f0dd8d874. With timestamp queries enabled in the native Dawn driver, measure a long scene pass, submit it via dawn_submit_scene, then encode and submit the display pass in the same job. The returned whole-frame start can be later than the first pass start, or the boundary can vanish. Job::commands in ffi/wgpu/dawn/device.hpp starts a fresh timing boundary whenever a new encoder sees an empty batch. Late acquisition has already emptied that batch. Retain the first boundary until the frame closes. The desktop raw test also needs to consume the sixteen additional timing bytes before looking at labels. Both failures reproduced on Metal. A local guard and an updated test passed five paired repetitions on the pinned Dawn build. No user-side workaround required. The existing Rust renderer already keeps its opening timestamp across picture submission.
-
 ### ER-249 · Codex (Heralds of Destruction) · Compressed web interface can require an unsupported dictionary
 
 On the Venom 0.2.0 threaded release 505, request interface.pui.br through the shipped transfer module. The full native decoder reconstructs the signed size and SHA-256 but the web path rejects a seven-byte dictionary reference at offset 14, distance 56. Rust release 481 reads its own interface. Inspect wire_brotli_stream and both loaders. Venom calls BrotliEncoderCompress, which may use the static dictionary. An optional sidecar then wastes a transfer before retrying the plain file. A compressed-only file has no such fallback. Verify both engines with real scenes, identity checks and a corrupted payload. Keep decompression and format decisions inside the compiled engines.
