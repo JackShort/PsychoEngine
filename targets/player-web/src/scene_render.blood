@@ -1493,12 +1493,16 @@ priv fn WebScenePainter.ensure_ui_layer(mut sp: WebScenePainter, w: u32, h: u32)
     if !(sp.ui_layer_tex is .None) && sp.ui_layer_w == nw && sp.ui_layer_h == nh {
         return .Ok(())
     }
-    if sp.ui_layer_view is .Some(v) { sp.keeper.let_go([v.lease]) }
-    if sp.ui_layer_swap_bg is .Some(bg) { sp.keeper.let_go([bg.lease]) }
-    if sp.ui_layer_pic_bg is .Some(bg) { sp.keeper.let_go([bg.lease]) }
-    if sp.ui_layer_tex is .Some(tex) { sp.keeper.release(.Rest, tex) }
-    if sp.ui_layer_readback is .Some(rb) { sp.keeper.release_buffer(.Rest, rb) }
+    if sp.ui_layer_view.take() is .Some(v) { sp.keeper.let_go([v.lease]) }
+    if sp.ui_layer_swap_bg.take() is .Some(bg) { sp.keeper.let_go([bg.lease]) }
+    if sp.ui_layer_pic_bg.take() is .Some(bg) { sp.keeper.let_go([bg.lease]) }
+    if sp.ui_layer_tex.take() is .Some(tex) { sp.keeper.release(.Rest, tex) }
+    if sp.ui_layer_readback.take() is .Some(rb) { sp.keeper.release_buffer(.Rest, rb) }
 
+    sp.ui_layer_plan = .None
+    sp.ui_layer_drawn = false
+    sp.ui_layer_w = 0u32
+    sp.ui_layer_h = 0u32
     let .Some(plan) = pe_render.plan_readback(nw, nh, 4u32, 268435456u64) else {
         return .Err("failed to plan interface layer readback")
     }
@@ -1512,7 +1516,6 @@ priv fn WebScenePainter.ensure_ui_layer(mut sp: WebScenePainter, w: u32, h: u32)
             },
             pe_gpu_abi.VIEW_2D,
         )?
-        let rb = sp.keeper.buffer(.Rest, "web_ui_layer_readback", plan.stripe_bytes, gpu.BUF_MAP_READ)?
         let swap_bg: Option<pe_gpu_abi.BindGroup> = .None
         let pic_bg: Option<pe_gpu_abi.BindGroup> = .None
         if sp.present is .Some(pb) {
@@ -1527,7 +1530,6 @@ priv fn WebScenePainter.ensure_ui_layer(mut sp: WebScenePainter, w: u32, h: u32)
         sp.ui_layer_view = .Some(tv)
         sp.ui_layer_swap_bg = swap_bg
         sp.ui_layer_pic_bg = pic_bg
-        sp.ui_layer_readback = .Some(rb)
         sp.ui_layer_plan = .Some(plan)
         sp.ui_layer_w = nw
         sp.ui_layer_h = nh
@@ -1538,61 +1540,43 @@ priv fn WebScenePainter.ensure_ui_layer(mut sp: WebScenePainter, w: u32, h: u32)
     res
 }
 
-priv fn WebScenePainter.encode_ui_composite(mut sp: WebScenePainter, mut ui: WebUiSession, to_swapchain: bool) {
-    sp.ui_composited = false
-    if !ui.loaded || sp.ui_apart { return }
-    let taken_atlas = std.mem.replace(mut ui.atlas, Option<interface.Atlas>.None)
-    let .Some(atlas) = move taken_atlas else { return }
+/// Both paths draw exactly the same per-eye batches. Only explicit layer
+/// capture requests a transparent result when no visible quads survive.
+priv fn WebScenePainter.encode_layer(
+    mut sp: WebScenePainter, mut ui: WebUiSession, mut enc: pe_gpu_abi.CommandEncoder, capture: bool,
+) -> Result<u32, str> {
+    let views = sp.running.view_of()[0u64].painter.interface_views(sp.shown)
+    if !views.is_empty() { ui.project(views[0u64].vp)? }
+    let headset = ui.rig is .Some(_)
+    let .Some(surf) = ui.surface else { return .Err("interface surface unavailable") }
+    let .Some(atlas) = ui.atlas.take() else { return .Err("interface atlas unavailable") }
     defer { ui.atlas = .Some(move atlas) }
-    if atlas.quads.is_empty() && atlas.panels.is_empty() { return }
+    if !capture && !headset && !surf.tree.has_spatial() && atlas.quads.is_empty() { return .Ok(0u32) }
+    sp.ensure_ui_layer(sp.shown[0u64], sp.shown[1u64])?
+    let .Some(view) = sp.ui_layer_view else { return .Err("interface layer view unavailable") }
+    pe_render.encode_interface_views(
+        mut sp.keeper, mut enc, mut sp.ui_pipes, surf, mut atlas, view.id, sp.shown, views.view_of(), headset, capture,
+    )
+}
 
-    let (w, h) = (sp.shown[0u64], sp.shown[1u64])
-    if sp.ensure_ui_layer(w, h) is .Err(_) { return }
-    if sp.ui_pipes is .None {
-        let aw = if atlas.size[0u64] > 0u32 { atlas.size[0u64] } else { 256u32 }
-        let ah = if atlas.size[1u64] > 0u32 { atlas.size[1u64] } else { 256u32 }
-        let pages = std.num.max<u32>(atlas.page_count().to_u32(), 1u32)
-        if (try pe_render.UiOverlayPipelines.create(mut sp.keeper.dev, aw, ah, pages, 512u64)) is .Ok(up) {
-            sp.ui_pipes = .Some(move up)
-        }
-    }
-    let .Some(layer_view) = sp.ui_layer_view else { return }
-    let .Some(pb) = sp.present else { return }
-    let .Some(up) = std.mem.take(mut sp.ui_pipes) else { return }
-    defer { sp.ui_pipes = .Some(move up) }
-
+priv fn WebScenePainter.encode_ui_composite(mut sp: WebScenePainter, mut ui: WebUiSession, to_swapchain: bool) -> Result<(), str> {
+    sp.ui_composited = false
+    if !ui.loaded || sp.ui_apart { return .Ok(()) }
     let enc = pe_gpu_abi.CommandEncoder.new()
-    let uview = pe_render.UiOverlayView.screen_default(w, h, 0u32)
-    let _ = try {
-        // Clear offscreen UI layer to transparent [0,0,0,0] every frame so menu backdrops never
-        // stay burned over gameplay or live-inspector views!
-        enc.begin_wide_pass(
-            "clear_web_ui_layer",
-            [pe_gpu_abi.PassColor { view: layer_view.id, load: pe_gpu_abi.LOAD_CLEAR, clear: [0.0f32, 0.0f32, 0.0f32, 0.0f32] }],
-            .None,
-            pe_gpu_abi.PassExtra {},
-        )
-        enc.end_render_pass()
-        let _ = pe_render.encode_ui_atlas_overlay(mut up, mut sp.keeper.dev, mut enc, layer_view.id, uview, mut atlas, false, false)?
-        if to_swapchain {
-            if sp.ui_layer_swap_bg is .Some(bg) {
-                enc.begin_wide_pass("web_ui_over_swap", [pe_gpu_abi.PassColor { view: 0u32, load: pe_gpu_abi.LOAD_KEEP }], .None, pe_gpu_abi.PassExtra {})
-                enc.set_render_pipeline(pb.ui_over_swap_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, bg, [])
-                enc.draw(3u32, 1u32, 0u32, 0u32)
-                enc.end_render_pass()
-            }
-        } else if sp.ui_layer_pic_bg is .Some(bg) {
-            let pic_view = sp.running.view_of()[0u64].painter.picture_view()
-            enc.begin_wide_pass("web_ui_over_pic", [pe_gpu_abi.PassColor { view: pic_view.id, load: pe_gpu_abi.LOAD_KEEP }], .None, pe_gpu_abi.PassExtra {})
-            enc.set_render_pipeline(pb.ui_over_pic_pipe)
-            enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, bg, [])
-            enc.draw(3u32, 1u32, 0u32, 0u32)
-            enc.end_render_pass()
-        }
-        let _ = sp.keeper.submit(enc)?
-        sp.ui_composited = true
-    }
+    if sp.encode_layer(mut ui, mut enc, false)? == 0u32 { return .Ok(()) }
+    let .Some(pb) = sp.present else { return .Err("interface composite pipeline unavailable") }
+    let group = if to_swapchain { sp.ui_layer_swap_bg } else { sp.ui_layer_pic_bg }
+    let .Some(bg) = group else { return .Err("interface composite bindings unavailable") }
+    let view = if to_swapchain { 0u32 } else { sp.running.view_of()[0u64].painter.picture_view().id }
+    let label = if to_swapchain { "web_ui_over_swap" } else { "web_ui_over_pic" }
+    enc.begin_wide_pass(label, [pe_gpu_abi.PassColor { view, load: pe_gpu_abi.LOAD_KEEP }], .None, pe_gpu_abi.PassExtra {})
+    enc.set_render_pipeline(if to_swapchain { pb.ui_over_swap_pipe } else { pb.ui_over_pic_pipe })
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, bg, [])
+    enc.draw(3u32, 1u32, 0u32, 0u32)
+    enc.end_render_pass()
+    let _ = sp.keeper.submit(enc) catch { e => return .Err("could not submit the interface composite: ${e}") }
+    sp.ui_composited = true
+    .Ok(())
 }
 
 /// Blits `Painter.picture_view()` (`FMT_RGBA8UNORM`) onto swapchain `view = 0`.
@@ -2050,12 +2034,17 @@ pub fn WebScenePainter.draw_frame(
     {
         let rsl = sp.running.view_of_mut()
         rsl[0u64].picture.lens.look_preview = look_preview
-        if !views.eyes.is_empty() && xr_hands is .Some(hands) {
+        ui.rig = .None
+        if !views.eyes.is_empty() {
             let .Some(rig) = pe_render.StereoRig.from_camera(
                 eye_ovr ?? base_eye, target_ovr ?? base_target, views.eyes[0u64].floor_offset,
             ) else { return .Err("invalid stereo tracking pose") }
-            rsl[0u64].xr_actors = hands.resolve(rig, game.project, game.run.state.play.controls)?
+            ui.rig = .Some(rig)
+            if xr_hands is .Some(hands) {
+                rsl[0u64].xr_actors = hands.resolve(rig, game.project, game.run.state.play.controls)?
+            }
         }
+        rsl[0u64].painter.ui_needs_depth = ui.loaded && ui.spatial()
     }
     let can_use_stage_draw = views.cameras.is_empty() && cam_matches_game && !clear_gi_ovr && (!cut_ovr || sp.running_fresh)
     if can_use_stage_draw {
@@ -2107,7 +2096,7 @@ pub fn WebScenePainter.draw_frame(
     }
 
     // 5. Composite portable `interface` UI overlay when loaded and not split apart
-    sp.encode_ui_composite(mut ui, sp.has_surface)
+    sp.encode_ui_composite(mut ui, sp.has_surface)?
 
     .Ok(sp.keeper.dev.finish_frame())
 }
@@ -2209,59 +2198,39 @@ pub fn WebScenePainter.execute_ui_layer(
 ) -> Result<pe_gpu_abi.FrameHeader, str> {
     if !ui.loaded { return .Err("no UI loaded") }
     sp.begin_stream()
-    if !show { return .Ok(sp.keeper.dev.finish_frame()) }
-
-    let (w, h) = (sp.shown[0u64], sp.shown[1u64])
-    sp.ensure_ui_layer(w, h)?
-    let .Some(layer_tex) = sp.ui_layer_tex else { return .Err("interface layer texture unavailable") }
-    let .Some(layer_view) = sp.ui_layer_view else { return .Err("interface layer view unavailable") }
-
+    if !show {
+        let views = sp.running.view_of()[0u64].painter.interface_views(sp.shown)
+        if !views.is_empty() { ui.project(views[0u64].vp)? }
+        return .Ok(sp.keeper.dev.finish_frame())
+    }
     let enc = pe_gpu_abi.CommandEncoder.new()
-    enc.begin_wide_pass(
-        "clear_web_ui_layer",
-        [pe_gpu_abi.PassColor { view: layer_view.id, load: pe_gpu_abi.LOAD_CLEAR, clear: [0.0f32, 0.0f32, 0.0f32, 0.0f32] }],
-        .None,
-        pe_gpu_abi.PassExtra {},
-    )
-    enc.end_render_pass()
-
-    if std.mem.replace(mut ui.atlas, Option<interface.Atlas>.None) is .Some(atlas_in) {
-        let atlas = move atlas_in
-        if !atlas.quads.is_empty() || !atlas.panels.is_empty() {
-            if sp.ui_pipes is .None {
-                let aw = if atlas.size[0u64] > 0u32 { atlas.size[0u64] } else { 256u32 }
-                let ah = if atlas.size[1u64] > 0u32 { atlas.size[1u64] } else { 256u32 }
-                let pages = std.num.max<u32>(atlas.page_count().to_u32(), 1u32)
-                if (try pe_render.UiOverlayPipelines.create(mut sp.keeper.dev, aw, ah, pages, 512u64)) is .Ok(up) {
-                    sp.ui_pipes = .Some(move up)
-                }
-            }
-            if std.mem.take(mut sp.ui_pipes) is .Some(up_in) {
-                let up = move up_in
-                let uview = pe_render.UiOverlayView.screen_default(w, h, 0u32)
-                let _ = try pe_render.encode_ui_atlas_overlay(
-                    mut up, mut sp.keeper.dev, mut enc, layer_view.id, uview, mut atlas, false, false,
-                )
-                sp.ui_pipes = .Some(move up)
-            }
-        }
-        ui.atlas = .Some(move atlas)
-    }
-
+    let _ = sp.encode_layer(mut ui, mut enc, true)?
     if readback {
-        if sp.ui_layer_readback is .Some(rb) && sp.ui_layer_plan is .Some(plan) {
-            enc.copy_image(
-                .Image { image: layer_tex.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
-                .Texels { buffer: rb.id, offset: 0u32, row_bytes: plan.aligned_bpr, rows: h },
-                [w, h, 1u32],
-            )
-            enc.read_later(UI_LAYER_READBACK_ID, rb, 0u32, plan.stripe_bytes.to_u32())
+        let .Some(layer) = sp.ui_layer_tex else { return .Err("interface layer texture unavailable") }
+        let .Some(plan) = sp.ui_layer_plan else { return .Err("interface copy layout unavailable") }
+        if plan.stripe_count != 1u32 { return .Err("interface capture exceeds the per-buffer limit") }
+        // Gameplay composites the resident texture directly. Allocate the
+        // padded CPU readback buffer only for an explicit capture.
+        if sp.ui_layer_readback is .None {
+            let buffer = sp.keeper.buffer(.Rest, "web_ui_layer_readback", plan.stripe_bytes, gpu.BUF_MAP_READ) catch {
+                pe_render.KeepError.Full { wanted, left, .. } => return .Err("UI capture needs ${wanted} bytes of graphics memory, ${left} remain")
+                pe_render.KeepError.Format { .. } => return .Err("invalid UI capture format")
+                e => return .Err("could not allocate the interface readback: ${e}")
+            }
+            sp.ui_layer_readback = .Some(buffer)
         }
+        let .Some(rb) = sp.ui_layer_readback else { return .Err("interface readback unavailable") }
+        enc.copy_image(
+            .Image { image: layer.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+            .Texels { buffer: rb.id, offset: 0u32, row_bytes: plan.aligned_bpr, rows: layer.height },
+            [layer.width, layer.height, 1u32],
+        )
+        enc.read_later(UI_LAYER_READBACK_ID, rb, 0u32, plan.stripe_bytes.to_u32())
     }
-    sp.ui_layer_drawn = true
     let _ = sp.keeper.submit(enc) catch {
         e => return .Err("failed to submit interface layer frame: ${e}")
     }
+    sp.ui_layer_drawn = true
     .Ok(sp.keeper.dev.finish_frame())
 }
 

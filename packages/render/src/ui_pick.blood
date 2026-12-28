@@ -1,0 +1,43 @@
+/// The same surface routes XR laser pointers, world hits and pointer events on
+/// desktop and browser. Query the committed simulation without copying it.
+namespace pe_render
+
+pub fn route_game_event(
+    mut surface: interface.Surface, event: std.json.Value, a: world.Arcade,
+) -> bool fails { interface.UiError } {
+    surface.event_with_queries(event,
+        |p: pe_math.Vec3, d: pe_math.Vec3| -> Option<pe_math.Vec3> {
+            if a.terrain.form == .Void { return .None }
+            interface.pick_ground_with(p, d, |x: f32, z: f32| -> f32 { a.terrain.height(x, z) },
+                |x: f32, z: f32| -> bool { a.terrain.hole(x, z) })
+        },
+        |o: [f32; 3], d: [f32; 3], dist: f32, mask: u32, ignore: Option<str>| -> Option<interface.PhysicsRayHit> {
+            ui_body_hit(a, o, d, dist, mask, ignore)
+        },
+    )?
+}
+
+priv fn ui_body_hit(
+    a: world.Arcade, origin: [f32; 3], direction: [f32; 3],
+    distance: f32, mask: u32, ignore: Option<str>,
+) -> Option<interface.PhysicsRayHit> {
+    let filter = world.QueryFilter.default()
+    filter.terrain = false
+    filter.limit = 1u64
+    filter.mask = mask
+    if ignore is .Some(id) { filter.ignore = .Some(id.clone()) }
+    let .Ok(hits) = a.physics.query(a.terrain, .Ray { origin, direction, distance, filter: move filter }) else { return .None }
+    if hits.is_empty() { return .None }
+    .Some(interface.PhysicsRayHit { id: hits[0u64].id.clone(), point: hits[0u64].point, distance: hits[0u64].distance })
+}
+
+pub fn place_xr_event(rig: StereoRig, event: std.json.Value) -> std.json.Value {
+    let .Some(ray) = event.get_view("xrRay") else { return event.clone() }
+    if interface.j_get_str(ray, "space") != .Some("xr") { return event.clone() }
+    // Invalid rays are kept intact so the input validator reports them.
+    let .Some((origin, dir)) = interface.parse_xr_ray(ray) else { return event.clone() }
+    let located = interface.j_set(ray, "origin", interface.j_f32_arr3(rig.place_point(origin).to_array()))
+    located = interface.j_set(located, "direction", interface.j_f32_arr3(rig.place_direction(dir).to_array()))
+    located = interface.j_set(located, "space", interface.j_str("world"))
+    interface.j_set(event, "xrRay", located)
+}

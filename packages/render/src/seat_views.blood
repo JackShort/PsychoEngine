@@ -51,6 +51,7 @@ struct SeatScreen {
     history: (pe_gpu_abi.Image, pe_gpu_abi.ImageView)
     exposure: pe_gpu_abi.Buffer
     previous: FrameBlock
+    ui_depth: Option<(pe_gpu_abi.Image, pe_gpu_abi.ImageView)> = .None
     fog: Option<pe_gpu_abi.Image> = .None
     generation: u32 = 0u32
 }
@@ -122,6 +123,7 @@ priv fn SeatScreen.leave(s: SeatScreen, mut k: Keeper) {
     k.release(.Rest, s.history.0)
     k.release_buffer(.Rest, s.exposure)
     if s.fog is .Some(fog) { k.release(.Rest, fog) }
+    if s.ui_depth is .Some((img, v)) { k.let_go([v.lease]); k.release(.Rest, img) }
 }
 
 fn Painter.close_views(mut t: Painter, mut k: Keeper) {
@@ -161,6 +163,19 @@ priv fn Painter.arrange_views(mut t: Painter, mut k: Keeper, sizes: [SeatSize], 
         } else {
             t.seats.screens[i].size.port = size.port
         }
+        // Depth in Canvas is scratch space shared by every camera. Keep the
+        // matching depth alongside each history only for visible spatial UI.
+        if t.ui_needs_depth {
+            if t.seats.screens[i].ui_depth is .None {
+                t.seats.screens[i].ui_depth = .Some(k.seen(.Rest, "view UI depth", pe_gpu_abi.ImageDesc {
+                    width: size.drawn[0u64], height: size.drawn[1u64], format: pe_gpu_abi.FMT_DEPTH32FLOAT
+                    usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+                }, pe_gpu_abi.VIEW_2D)?)
+            }
+        } else if std.mem.take(mut t.seats.screens[i].ui_depth) is .Some((img, v)) {
+            k.let_go([v.lease])
+            k.release(.Rest, img)
+        }
     }
 }
 
@@ -180,6 +195,7 @@ fn Painter.keep_view(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
     let .Some(i) = t.seats.active else { return }
     let s = t.seats.screens[i]
     seat_copy(mut e, t.canvas.painted, s.color.0, s.size.drawn)
+    if s.ui_depth is .Some((img, _)) { seat_copy(mut e, t.canvas.depth_image, img, s.size.drawn) }
     seat_copy(mut e, t.canvas.history_images[t.last_shown_turn], s.history.0, s.size.shown)
     e.copy_buffer_to_buffer(t.under.exposure, 0u32, s.exposure, 0u32, 272u32)
 }

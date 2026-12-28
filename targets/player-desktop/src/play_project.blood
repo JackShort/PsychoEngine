@@ -686,7 +686,8 @@ priv fn PlayerUi.draw_scripted(
     if !ui.script_rt.error.is_empty() { return .Err(ui.script_rt.error.clone()) }
     ui.surface.set_windows(ui.script_rt.windows) catch { e => return .Err(e.message()) }
     ui.surface.local = ui.script_rt.local.clone()
-    ui.surface.update_pieces(move pieces,vp,time_ms,.None) catch { e => return .Err(e.message()) }
+    let last_matrix = ui.surface.last_matrix
+    ui.surface.update_pieces(move pieces,vp,time_ms,last_matrix) catch { e => return .Err(e.message()) }
     ui.atlas.prepare(ui.surface) catch { e => return .Err(e.message()) }
     if ui.atlas.dropped>0u64 && ui.surface.can_rollback() {
         return .Err("replacement exceeds the UI atlas or draw budget")
@@ -701,7 +702,22 @@ pub fn PlayerUi.route_event(
     ev: std.json.Value,
     game_model: std.json.Value,
 ) -> Vec<std.json.Value> {
-    if (try ui.surface.event(ev)) is .Err(error) {
+    let result = try ui.surface.event(ev)
+    ui.finish_event(game_model, result)
+}
+
+fn PlaySession.route_ui(mut session: PlaySession, ev: std.json.Value, game_model: std.json.Value) -> Vec<std.json.Value> {
+    if ev.get_view("x") is .Some(_) || ev.get_view("xrRay") is .Some(_) {
+        if session.run is .Some(r) {
+            let result = try pe_render.route_game_event(mut session.ui.surface, ev, r.state.play)
+            return session.ui.finish_event(game_model, result)
+        }
+    }
+    session.ui.route_event(ev, game_model)
+}
+
+priv fn PlayerUi.finish_event(mut ui: PlayerUi, game_model: std.json.Value, result: Result<bool, interface.UiError>) -> Vec<std.json.Value> {
+    if result is .Err(error) {
         let why = error.message()
         if ui.rollback_scripted(why) is .Ok(false) { ui.notice = why }
         return Vec.new<std.json.Value>()
@@ -909,7 +925,8 @@ pub fn PlayerUi.update(
     desktop_viewport_settings(mut vp,ui.viewport_preferences)
     vp.screen_reader = true
 
-    if (try ui.surface.update_pieces(move pieces, vp, time_ms, .None)) is .Err(e) {
+    let last_matrix = ui.surface.last_matrix
+    if (try ui.surface.update_pieces(move pieces, vp, time_ms, last_matrix)) is .Err(e) {
         return .Err(e.message())
     }
     if (try ui.atlas.prepare(ui.surface)) is .Err(e) {
@@ -3085,7 +3102,7 @@ priv fn LiveWindowPicture.show(
             )
         }
     }
-    let will_draw_ui = !session.ui.atlas.quads.is_empty() || !session.ui.atlas.panels.is_empty()
+    g.scene.keep_interface_depth(session.ui.surface.tree.has_spatial())
 
     g.scene.menu = session.mode == "menu"
     if session.camera_cut {g.scene.reset_cut();session.camera_cut=false}
@@ -3101,9 +3118,7 @@ priv fn LiveWindowPicture.show(
     g.scene.restore_view(before)
     draw?
     session.arm_listener = if g.scene.menu { .None } else { g.scene.arm.listener }
-    if will_draw_ui {
-        let _ = g.scene.draw_ui(mut g.keeper, mut session.ui.atlas, size)?
-    }
+    let will_draw_ui = g.scene.draw_ui(mut g.keeper, mut session.ui.surface, mut session.ui.atlas, size)? > 0u32
 
     clock.mark(CPU_ENCODE, std.perf.now_ns())
     if g.scene.swapchain_present {
@@ -3572,7 +3587,7 @@ needs {
                             o.push("button", interface.j_i64(d.button))
                             o.push("x", interface.j_f64(d.x))
                             o.push("y", interface.j_f64(d.y))
-                            let cmds = session.ui.route_event(o.finish(), model_now)
+                            let cmds = session.route_ui(o.finish(), model_now)
                             for ci in 0u64..cmds.len() {
                                 dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut shown.pools, now)
                             }
@@ -3587,7 +3602,7 @@ needs {
                             o.push("button", interface.j_i64(d.button))
                             o.push("x", interface.j_f64(d.x))
                             o.push("y", interface.j_f64(d.y))
-                            let cmds = session.ui.route_event(o.finish(), model_now)
+                            let cmds = session.route_ui(o.finish(), model_now)
                             for ci in 0u64..cmds.len() {
                                 dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut shown.pools, now)
                             }
@@ -3598,7 +3613,7 @@ needs {
                 if drag_routed { continue }
                 let (consumed,ui_ev) = session.ui.script_input(ev,window.seen,game_owns,hold.locked)
                 if ui_ev is .Some(ue) {
-                    let cmds = session.ui.route_event(ue, model_now)
+                    let cmds = session.route_ui(ue, model_now)
                     for ci in 0u64..cmds.len() {
                         dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut shown.pools, now)
                     }
@@ -3648,7 +3663,7 @@ needs {
             act_ev.push("type", interface.j_str("activate"))
             act_ev.push("node", interface.j_str(pid))
             let model_now = build_ui_game_model(session,closing,window,mode_keeper,devices,hold)
-            let cmds = session.ui.route_event(act_ev.finish(), model_now)
+            let cmds = session.route_ui(act_ev.finish(), model_now)
             for ci in 0u64..cmds.len() {
                 dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut shown.pools, now)
             }
@@ -3720,7 +3735,7 @@ needs {
                 for key in news.keys {
                     let model = build_ui_game_model(session,closing,window,mode_keeper,devices,hold)
                     let event = interface.j_obj_kv([("type",interface.j_str("gamepad")),("key",interface.j_str(key)),("source",interface.j_str("device"))])
-                    let cmds = session.ui.route_event(event,model)
+                    let cmds = session.route_ui(event,model)
                     for cmd in cmds {
                         dispatch_desktop_command(cmd,mut session,mut closing,mut window,mut devices,mut speaker,mut hold,mut shown.pools,now)
                     }

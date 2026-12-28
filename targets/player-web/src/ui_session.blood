@@ -10,6 +10,9 @@
 namespace pe_player_web
 
 pub struct WebUiSession {
+    pub attached_game: u64 = 0u64
+    pub rig: Option<pe_render.StereoRig> = .None
+    pub diegetic: Option<interface.Diegetic> = .None
     pub surface: Option<interface.Surface>
     pub atlas: Option<interface.Atlas>
     pub rollback_events: Vec<std.json.Value>
@@ -451,7 +454,7 @@ pub fn WebUiSession.route_events(mut u: WebUiSession, data_json: str) -> Result<
     let errors = Vec.new<str>()
     if parsed.get_view("events") is .Some(.List { items }) {
         for i in 0u64..items.len() {
-            match try surf.event(items[i]) {
+            match try u.send_event(mut surf, items[i]) {
                 .Ok(consumed) => results.push(consumed)
                 .Err(e) => {
                     results.push(false)
@@ -461,7 +464,7 @@ pub fn WebUiSession.route_events(mut u: WebUiSession, data_json: str) -> Result<
         }
     }
     if parsed.get_view("event") is .Some(ev) && !(ev is .Null) {
-        match try surf.event(ev) {
+        match try u.send_event(mut surf, ev) {
             .Ok(consumed) => results.push(consumed)
             .Err(e) => {
                 results.push(false)
@@ -550,6 +553,14 @@ pub fn WebUiSession.frame(mut u: WebUiSession, data_json: str) -> Result<str, st
         return .Err("invalid interface frame JSON")
     } }
 
+    let spec: Option<interface.Diegetic> = match parsed.get_view("diegetic") {
+        .Some(.Null) => .None
+        .Some(v) => .Some(interface.Diegetic.from_json(v) catch { e => {
+            u.last_err = e.message()
+            return .Err(u.last_err.clone())
+        } })
+        .None => .None
+    }
     if parsed.get_view("css") is .Some(.Str { value: css_text }) {
         u.load_css(css_text)?
     } else {
@@ -568,6 +579,12 @@ pub fn WebUiSession.frame(mut u: WebUiSession, data_json: str) -> Result<str, st
     let taken = std.mem.replace(mut u.surface, Option<interface.Surface>.None)
     let .Some(surf) = move taken else { return .Err("interface surface unavailable") }
 
+    u.diegetic = move spec
+    surf.set_diegetic(u.panel()) catch { e => {
+        u.surface = .Some(move surf)
+        u.last_err = e.message()
+        return .Err(u.last_err.clone())
+    } }
     if parsed.get_view("state") is .Some(st) {
         surf.state = st.to_owned()
     }
@@ -605,7 +622,8 @@ pub fn WebUiSession.frame(mut u: WebUiSession, data_json: str) -> Result<str, st
     }
 
     if has_pieces {
-        let up_res = try surf.update_pieces(move roots, u.viewport.clone_vp(), u.time_ms, .None)
+        let vp = surf.last_matrix
+        let up_res = try surf.update_pieces(move roots, u.viewport.clone_vp(), u.time_ms, vp)
         if up_res is .Err(e) {
             u.surface = .Some(move surf)
             u.last_err = e.message()
@@ -635,7 +653,7 @@ pub fn WebUiSession.frame(mut u: WebUiSession, data_json: str) -> Result<str, st
     if parsed.get_view("events") is .Some(.List { items }) {
         for i in 0u64..items.len() {
             source_events.push(items[i].clone())
-            match try surf.event(items[i]) {
+            match try u.send_event(mut surf, items[i]) {
                 .Ok(consumed) => input_results.push(consumed)
                 .Err(e) => {
                     input_results.push(false)
@@ -647,7 +665,7 @@ pub fn WebUiSession.frame(mut u: WebUiSession, data_json: str) -> Result<str, st
     if parsed.get_view("event") is .Some(ev) && !(ev is .Null) {
         let ev_owned = ev.to_owned()
         source_events.push(ev_owned.clone())
-        match try surf.event(ev_owned) {
+        match try u.send_event(mut surf, ev_owned) {
             .Ok(consumed) => input_results.push(consumed)
             .Err(e) => {
                 input_results.push(false)
@@ -706,7 +724,8 @@ pub fn WebUiSession.tick(mut u: WebUiSession, time_ms: f32) {
             let roots = Vec.with_capacity<interface.Piece>(s.roots.len())
             for i in 0u64..s.roots.len() { roots.push(s.roots[i].clone_piece()) }
             if !roots.is_empty() {
-                let _ = try s.update_pieces(move roots, u.viewport.clone_vp(), u.time_ms, .None)
+                let vp = s.last_matrix
+                let _ = try s.update_pieces(move roots, u.viewport.clone_vp(), u.time_ms, vp)
             }
             u.surface = .Some(move s)
             let _ = u.prepare_atlas()
@@ -779,6 +798,7 @@ pub fn WebUiSession.item_json(mut u: WebUiSession, query_json: str) -> Result<st
 }
 
 pub fn WebUiSession.close(mut u: WebUiSession) {
+    u.diegetic = .None
     u.surface = .None
     u.atlas = .None
     u.rollback_events.clear()
@@ -787,4 +807,70 @@ pub fn WebUiSession.close(mut u: WebUiSession) {
     let quiet = "{\"backend\":\"wgpu\",\"focus\":\"\",\"locale\":\"en\",\"autofocusPending\":false,\"input\":[],\"errors\":[],\"modal\":false,\"stack\":[],\"editing\":false,\"digest\":\"\",\"quadCount\":0,\"panelCount\":0,\"commands\":[],\"semantics\":[]}"
     u.last_feedback = quiet.clone()
     u.last_quiet_feedback = quiet
+}
+
+/// XR ray placement uses the current reference space. The input router
+/// receives the same coordinates as the surface used by the depth pass.
+priv fn WebUiSession.send_event(
+    u: WebUiSession, mut surf: interface.Surface, event: std.json.Value,
+) -> bool fails { interface.UiError } {
+    let has_ray = event.get_view("xrRay") is .Some(_)
+    if !has_ray && (event.get_view("point") is .None) && (event.get_view("x") is .None) {
+        return surf.event(event)?
+    }
+    let placed = match u.rig {
+        .Some(rig) => pe_render.place_xr_event(rig, event)
+        .None => event.clone()
+    }
+    if u.attached_game != 0u64 {
+        if std.hot.try_box_take<std.Box<WebGameSession>>(u.attached_game) is .Some(game) {
+            defer { std.hot.box_put<std.Box<WebGameSession>>(u.attached_game, move game) }
+            let g = game.view_of()
+            return pe_render.route_game_event(mut surf, placed, g[0u64].run.state.play)?
+        }
+    }
+    surf.event_in_scene(placed, interface.VoidTerrain {}, interface.NoPhysics {})?
+}
+
+priv fn WebUiSession.panel(u: WebUiSession) -> Option<interface.Diegetic> {
+    let .Some(spec) = u.diegetic else { return .None }
+    if spec.space != "xr" { return .Some(spec.clone_d()) }
+    match u.rig { .Some(rig) => .Some(rig.place_diegetic(spec)), .None => .None }
+}
+
+fn WebUiSession.spatial(u: WebUiSession) -> bool {
+    if u.diegetic is .Some(_) { return true }
+    match u.surface { .Some(s) => s.tree.has_spatial(), .None => false }
+}
+
+fn WebUiSession.project(mut u: WebUiSession, vp: [f32; 16]) -> Result<(), str> {
+    let desired = u.panel()
+    let .Some(surf) = u.surface.take() else { return .Ok(()) }
+    defer { u.surface = .Some(move surf) }
+    let changed = match desired {
+        .Some(next) => match surf.diegetic { .Some(last) => !last.eq_d(next), .None => true }
+        .None => surf.diegetic is .Some(_)
+    }
+    if changed { surf.set_diegetic(desired) catch { e => return .Err(e.message()) } }
+    let update = changed || (surf.tree.has_spatial() && surf.last_matrix != .Some(vp))
+    pe_render.project_interface(mut surf, vp, changed)?
+    if !update { return .Ok(()) }
+    let .Some(atlas) = u.atlas.take() else { return .Ok(()) }
+    defer { u.atlas = .Some(move atlas) }
+    atlas.prepare(surf) catch { e => return .Err(e.message()) }
+    // Only the projection changed. Preserve unconsumed input and commands
+    // while updating accessibility bounds and the visible quad counts.
+    let quiet = build_feedback_json(surf, atlas.quads.len(), atlas.panels.len(), [], [], [])
+    if u.last_feedback == u.last_quiet_feedback {
+        u.last_feedback = quiet.clone()
+    } else {
+        let old = std.json.Value.parse(u.last_feedback) catch { _ => return .Err("invalid pending UI feedback") }
+        let fresh = std.json.Value.parse(quiet) catch { _ => return .Err("invalid projected UI feedback") }
+        for key in ["input", "errors", "commands"] {
+            fresh = interface.j_set(fresh, key, interface.j_get(old, key))
+        }
+        u.last_feedback = fresh.encode()
+    }
+    u.last_quiet_feedback = move quiet
+    .Ok(())
 }

@@ -10,8 +10,8 @@ await fixture(async(page,errors)=>{
     r.interface_load(await fetchItem('interface.pui'))
     const measure=async (left,ratio,scale)=>{
       r.interface_frame(JSON.stringify({
-        css:'screen { width:100%; height:100%; } box { position:absolute; left:'+left+'px; top:16px; width:48px; height:24px; background:#2266aa; }',
-        pieces:[{tag:'screen',props:{id:'root'},children:[{tag:'box',props:{id:'sample'}}]}],
+        css:'screen { width:100%; height:100%; } box { position:absolute; left:'+(left??0)+'px; top:16px; width:48px; height:24px; background:#2266aa; }',
+        pieces:[{tag:'screen',props:{id:'root'},children:left===null?[]:[{tag:'box',props:{id:'sample'}}]}],
         viewport:{size:[width/ratio,height/ratio],pixelRatio:ratio,scale},timeMs:16,
       }))
       r.interface_layer(g,1,true)
@@ -31,12 +31,16 @@ await fixture(async(page,errors)=>{
       }
       return {left,ratio,scale,bounds,count,bytes:data.byteLength}
     }
-    return [await measure(16,1,1),await measure(80,2,1),await measure(128,1,1.5)]
+    return [await measure(16,1,1),await measure(80,2,1),await measure(128,1,1.5),await measure(null,1,1)]
   },{width,height})
   assert.deepEqual(errors,[])
   for(const {left,ratio,scale,bounds,count,bytes} of frames){
     const k=ratio*scale
     assert.equal(bytes,width*height*4)
+    if(left===null){
+      assert.equal(count,0,'an empty overlay must clear the preceding frame')
+      continue
+    }
     assert.deepEqual(bounds,[left*k,16*k,(left+48)*k,40*k])
     assert.equal(count,48*24*k*k)
   }

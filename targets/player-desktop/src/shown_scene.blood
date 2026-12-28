@@ -14,7 +14,8 @@ priv const UI_BLIT_WGSL: str = "@group(0) @binding(0) var ui_layer: texture_2d<f
 
 priv const UI_BLIT_BLEND: pe_gpu_abi.Blend = pe_gpu_abi.Blend {
     color: pe_gpu_abi.BlendPart {
-        src: pe_gpu_abi.FACTOR_SRC_ALPHA
+        // The transparent UI layer already contains premultiplied RGB.
+        src: pe_gpu_abi.FACTOR_ONE
         dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA
         op: pe_gpu_abi.BLEND_ADD
     }
@@ -50,7 +51,7 @@ priv fn UiBlitPass.new(mut d: pe_gpu_abi.GpuDevice, size: [u32; 2], target_forma
         // The authored UI is sRGB. Convert it at the same white level as
         // the scene when the native surface takes a linear scRGB picture.
         std.text.replace(UI_BLIT_WGSL,"return textureSampleLevel(ui_layer, ui_samp, c.uv, 0.);",
-            "let v=textureSampleLevel(ui_layer,ui_samp,c.uv,0.); let rgb=select(v.rgb/12.92,pow((v.rgb+.055)/1.055,vec3f(2.4)),v.rgb>vec3f(.04045)); return vec4f(rgb*f32(${white}),v.a);")
+            "let v=textureSampleLevel(ui_layer,ui_samp,c.uv,0.); let c0=v.rgb/max(v.a,1.e-6); let rgb=select(c0/12.92,pow((c0+.055)/1.055,vec3f(2.4)),c0>vec3f(.04045)); return vec4f(rgb*v.a*f32(${white}),v.a);")
     } else { UI_BLIT_WGSL.clone() }
     let sh = d.create_shader_module("ui_over_scene",source)?
     let pipeline = d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
@@ -499,18 +500,26 @@ fn ShownScene.still(mut s: ShownScene, mut k: pe_render.Keeper) -> Result<(), st
     .Err("no active scene painter")
 }
 
+fn ShownScene.keep_interface_depth(mut s: ShownScene, keep: bool) {
+    if !s.stage.is_empty() { s.stage[0u64].painter.ui_needs_depth = keep }
+    else if !s.painter.is_empty() { s.painter[0u64].ui_needs_depth = keep }
+}
+
 /// Composites the live `packages/interface` UI draw list (`atlas`) onto the finished frame image
 /// using the real `ui.wgsl` pipeline (`pe_render.UiOverlayPipelines`).
 pub fn ShownScene.draw_ui(
     mut s: ShownScene,
     mut k: pe_render.Keeper,
+    mut surf: interface.Surface,
     mut atlas: interface.Atlas,
     shown_size: [u32; 2],
 ) -> Result<u32, str> {
-    if atlas.quads.is_empty() && atlas.panels.is_empty() {
-        s.ui_quads_drawn = 0u32
-        return .Ok(0u32)
-    }
+    let views = if !s.stage.is_empty() { s.stage[0u64].painter.interface_views(shown_size) }
+        else if !s.painter.is_empty() { s.painter[0u64].interface_views(shown_size) }
+        else { Vec.new<pe_render.UiOverlayView>() }
+    if !views.is_empty() { pe_render.project_interface(mut surf, views[0u64].vp, false)? }
+    s.ui_quads_drawn = 0u32
+    if atlas.quads.is_empty() && !surf.tree.has_spatial() { return .Ok(0u32) }
     let target_format = if s.swapchain_present { s.surface_format } else { pe_gpu_abi.FMT_RGBA8UNORM }
     let target_view_id = if s.swapchain_present { 0u32 } else { s.seen().id }
     let need_w = std.num.max<u32>(shown_size[0u64], 1u32)
@@ -528,26 +537,14 @@ pub fn ShownScene.draw_ui(
         }
         s.ui_blit = .Some(made_blit)
     }
-    if s.ui_pipe is .None {
-        let aw = if atlas.size[0u64] > 0u32 { atlas.size[0u64] } else { 64u32 }
-        let ah = if atlas.size[1u64] > 0u32 { atlas.size[1u64] } else { 64u32 }
-        let pages = std.num.max<u32>(atlas.page_count().to_u32(), 1u32)
-        let created = pe_render.UiOverlayPipelines.create(mut k.dev, aw, ah, pages, 512u64) catch {
-            e => return .Err("the UI overlay pipeline could not be prepared: ${e}")
-        }
-        s.ui_pipe = .Some(move created)
-    }
-    let .Some(blit) = s.ui_blit else { return .Ok(0u32) }
-    let .Some(pipe) = s.ui_pipe.take() else { return .Ok(0u32) }
+    let .Some(blit) = s.ui_blit else { return .Err("UI layer unavailable") }
     let enc = pe_gpu_abi.CommandEncoder.new()
-    let view = pe_render.UiOverlayView.screen_default(need_w, need_h, 0u32)
-    // This is a persistent offscreen layer. Discard the previous menu and
-    // leave uncovered pixels fully transparent for the scene composite.
-    view.clear_alpha = 0.0f32
+    let n = pe_render.encode_interface_views(
+        mut k, mut enc, mut s.ui_pipe, surf, mut atlas, blit.target_view.id,
+        [need_w, need_h], views.view_of(), false, false,
+    )?
+    if n == 0u32 { return .Ok(0u32) }
     let encoded = try {
-        // 1. Render real `ui.wgsl` quads onto the `FMT_BGRA8UNORM` UI layer (cleared transparent).
-        let n = pe_render.encode_ui_atlas_overlay(mut pipe, mut k.dev, mut enc, blit.target_view.id, view, mut atlas, true, true)?
-        // 2. Alpha-composite the UI layer over the finished scene picture (keeping existing scene pixels).
         enc.begin_wide_pass("ui_over_scene", [pe_gpu_abi.PassColor { view: target_view_id, load: pe_gpu_abi.LOAD_KEEP }], .None, pe_gpu_abi.PassExtra {})
         enc.set_render_pipeline(blit.pipeline)
         enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, blit.group, [])
@@ -558,7 +555,6 @@ pub fn ShownScene.draw_ui(
     } catch {
         e => Result<u32, str>.Err("the UI overlay could not be encoded: ${e}")
     }
-    s.ui_pipe = .Some(move pipe)
     let drawn = encoded?
     s.ui_quads_drawn = drawn
     .Ok(drawn)

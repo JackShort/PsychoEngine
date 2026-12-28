@@ -97,9 +97,16 @@ impl PhysicsRayCaster for NoPhysics {
 /// Adaptive raymarch against a heightfield terrain up to 100 km with 16-iteration binary refinement.
 pub fn pick_ground<T: HeightfieldTerrain>(terrain: T, origin: pe_math.Vec3, dir: pe_math.Vec3) -> Option<pe_math.Vec3> {
     if terrain.is_void() { return .None }
+    pick_ground_with(origin, dir, |x: f32, z: f32| -> f32 { terrain.height(x, z) }, |x: f32, z: f32| -> bool { terrain.hole(x, z) })
+}
+
+pub fn pick_ground_with(
+    origin: pe_math.Vec3, dir: pe_math.Vec3,
+    height: |f32, f32| -> f32, hole: |f32, f32| -> bool,
+) -> Option<pe_math.Vec3> {
     let last = 0.0f32
     let p0 = origin
-    let h = p0.y - terrain.height(p0.x, p0.z)
+    let h = p0.y - height(p0.x, p0.z)
     if h <= 0.0f32 { return .None }
     for _step in 0u64..768u64 {
         let step = if last <= NEAR_RAYMARCH_DISTANCE {
@@ -109,20 +116,20 @@ pub fn pick_ground<T: HeightfieldTerrain>(terrain: T, origin: pe_math.Vec3, dir:
         }
         let next = f32_min(last + step, MAX_RAYMARCH_DISTANCE)
         let pn = origin.add(dir.scale(next))
-        h = pn.y - terrain.height(pn.x, pn.z)
+        h = pn.y - height(pn.x, pn.z)
         if h <= 0.0f32 {
             let hi = next
             for _it in 0u64..16u64 {
                 let mid = (last + hi) * 0.5f32
                 let pm = origin.add(dir.scale(mid))
-                if pm.y - terrain.height(pm.x, pm.z) > 0.0f32 {
+                if pm.y - height(pm.x, pm.z) > 0.0f32 {
                     last = mid
                 } else {
                     hi = mid
                 }
             }
             let hit = origin.add(dir.scale(hi))
-            return if !terrain.hole(hit.x, hit.z) { .Some(hit) } else { .None }
+            return if !hole(hit.x, hit.z) { .Some(hit) } else { .None }
         }
         if next >= MAX_RAYMARCH_DISTANCE { break }
         last = next
@@ -181,12 +188,12 @@ priv fn j_arr3(v: [f32; 3]) -> std.json.Value {
     j_list(xs)
 }
 
-priv fn check_obstruction<P: PhysicsRayCaster>(
+priv fn check_obstruction(
     origin: pe_math.Vec3,
     dir: pe_math.Vec3,
     distance: f32,
     terrain_hit: Option<pe_math.Vec3>,
-    physics: P,
+    physics: |[f32; 3], [f32; 3], f32, u32, Option<str>| -> Option<PhysicsRayHit>,
     mask: u32,
     ignore: Option<str>,
 ) -> Option<std.json.Value> {
@@ -204,7 +211,7 @@ priv fn check_obstruction<P: PhysicsRayCaster>(
         }
     }
     if mask != 0u32 {
-        if physics.cast_ray(origin.to_array(), dir.to_array(), f32_min(nearest, MAX_RAYMARCH_DISTANCE), mask, ignore) is .Some(b) {
+        if physics(origin.to_array(), dir.to_array(), f32_min(nearest, MAX_RAYMARCH_DISTANCE), mask, ignore) is .Some(b) {
             if b.distance + 0.001f32 < nearest {
                 let o = std.json.object()
                 o.push("kind", j_str("body"))
@@ -226,6 +233,19 @@ pub fn pick_ray<T: HeightfieldTerrain, P: PhysicsRayCaster>(
     dir_in: pe_math.Vec3,
     terrain: T,
     physics: P,
+) -> RayPickOutcome {
+    pick_ray_with(tree, origin, dir_in,
+        |p: pe_math.Vec3, d: pe_math.Vec3| -> Option<pe_math.Vec3> { pick_ground(terrain, p, d) },
+        |o: [f32; 3], d: [f32; 3], dist: f32, mask: u32, ignore: Option<str>| -> Option<PhysicsRayHit> {
+            physics.cast_ray(o, d, dist, mask, ignore)
+        },
+    )
+}
+
+priv fn pick_ray_with(
+    tree: Tree, origin: pe_math.Vec3, dir_in: pe_math.Vec3,
+    ground: |pe_math.Vec3, pe_math.Vec3| -> Option<pe_math.Vec3>,
+    physics: |[f32; 3], [f32; 3], f32, u32, Option<str>| -> Option<PhysicsRayHit>,
 ) -> RayPickOutcome {
     if !origin.is_finite() || !dir_in.is_finite() { return .Miss }
     let dlen = dir_in.length()
@@ -322,7 +342,7 @@ pub fn pick_ray<T: HeightfieldTerrain, P: PhysicsRayCaster>(
         .WorldNode { depth_test, .. } => (depth_test, 0xffff_ffffu32, Option<str>.None)
     }
     if depth_test {
-        let th = pick_ground(terrain, origin, dir)
+        let th = ground(origin, dir)
         if check_obstruction(origin, dir, hit.distance(), th, physics, mask, ignore) is .Some(blk) {
             return .Obstructed { surface: hit.surface_id(), blocker: blk }
         }
@@ -330,7 +350,7 @@ pub fn pick_ray<T: HeightfieldTerrain, P: PhysicsRayCaster>(
     .Hit(move hit)
 }
 
-priv fn parse_xr_ray(val: std.json.Value) -> Option<(pe_math.Vec3, pe_math.Vec3)> {
+pub fn parse_xr_ray(val: std.json.Value) -> Option<(pe_math.Vec3, pe_math.Vec3)> {
     let o_arr = match j_get(val, "origin") { .List { items } => items, _ => return .None }
     let d_arr = match j_get(val, "direction") { .List { items } => items, _ => return .None }
     if o_arr.len() != 3u64 || d_arr.len() != 3u64 { return .None }
@@ -949,6 +969,21 @@ pub fn Surface.event_in_scene<T: HeightfieldTerrain, P: PhysicsRayCaster>(
     terrain: T,
     physics: P,
 ) -> bool fails { UiError } {
+    s.event_with_queries(event,
+        |p: pe_math.Vec3, d: pe_math.Vec3| -> Option<pe_math.Vec3> { pick_ground(terrain, p, d) },
+        |o: [f32; 3], d: [f32; 3], dist: f32, mask: u32, ignore: Option<str>| -> Option<PhysicsRayHit> {
+            physics.cast_ray(o, d, dist, mask, ignore)
+        },
+    )?
+}
+
+/// An active game can lend its terrain and body queries without copying a
+/// physics world or requiring the interface package to depend on the engine.
+pub fn Surface.event_with_queries(
+    mut s: Surface, event: std.json.Value,
+    ground: |pe_math.Vec3, pe_math.Vec3| -> Option<pe_math.Vec3>,
+    physics: |[f32; 3], [f32; 3], f32, u32, Option<str>| -> Option<PhysicsRayHit>,
+) -> bool fails { UiError } {
     let e1 = j_remove(event, "world")
     let e2 = j_remove(e1, "ray")
     let e3 = j_remove(e2, "surface")
@@ -967,7 +1002,7 @@ pub fn Surface.event_in_scene<T: HeightfieldTerrain, P: PhysicsRayCaster>(
 
         let device = match j_get_str(e, "device") { .Some(d) => d, .None => "xr-controller" }
         let hand = match j_get_str(e, "hand") { .Some(h) => h, .None => "" }
-        let outcome = pick_ray(s.tree, start, dir, terrain, physics)
+        let outcome = pick_ray_with(s.tree, start, dir, ground, physics)
         let route_pt: RoutePoint = match outcome {
             .Hit(.Panel(hit)) => {
                 e = j_set(e, "world", j_arr3(hit.point.to_array()))
@@ -1010,7 +1045,7 @@ pub fn Surface.event_in_scene<T: HeightfieldTerrain, P: PhysicsRayCaster>(
                 s.router.input.ray_hit = .None
                 let miss_hit: Option<pe_math.Vec3> = match s.package.config.plane {
                     .Some(pl) => pl.axis.hit(start, dir)
-                    .None => pick_ground(terrain, start, dir)
+                    .None => ground(start, dir)
                 }
                 if miss_hit is .Some(mh) {
                     e = j_set(e, "world", j_arr3(mh.to_array()))
@@ -1031,7 +1066,7 @@ pub fn Surface.event_in_scene<T: HeightfieldTerrain, P: PhysicsRayCaster>(
 
                 let hit: Option<pe_math.Vec3> = match s.package.config.plane {
                     .Some(pl) => pl.axis.hit(start, dir)
-                    .None => pick_ground(terrain, start, dir)
+                    .None => ground(start, dir)
                 }
                 if hit is .Some(h) { e = j_set(e, "world", j_arr3(h.to_array())) }
 

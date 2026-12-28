@@ -1,0 +1,124 @@
+/// Shared desktop/browser compositing of world labels, physical panels and
+/// desktop HUD elements. A panel always samples the depth of its own camera.
+namespace pe_render
+
+priv fn overlay_camera(frame: FrameBlock, port: [u32; 4], depth: u32) -> UiOverlayView {
+    // Reconstruct the stable camera from the exact frame that produced the
+    // depth image. Keep the sample offset when the scene uses temporal jitter.
+    let jitter = frame.row_at(OFF_FRAME_LENS)
+    let vp = [0.0f32; 16]
+    for i in 0u64..4u64 {
+        let col = frame.row_at(OFF_FRAME_CLIP + i * 16u64)
+        vp[i * 4u64] = col.x - jitter.y * col.w
+        vp[i * 4u64 + 1u64] = col.y - jitter.z * col.w
+        vp[i * 4u64 + 2u64] = col.z
+        vp[i * 4u64 + 3u64] = col.w
+    }
+    UiOverlayView {
+        vp, port, depth_view_id: depth
+        depth_offset: [jitter.y * 0.5f32, -jitter.z * 0.5f32]
+        clear_alpha: 0.0f32
+    }
+}
+
+pub fn Painter.interface_views(t: Painter, size: [u32; 2]) -> Vec<UiOverlayView> {
+    let views = Vec.new<UiOverlayView>()
+    if t.seats.screens.is_empty() {
+        views.push(overlay_camera(t.last, [0u32, 0u32, size[0u64], size[1u64]], t.canvas.depth.id))
+    } else {
+        for i in 0u64..t.seats.screens.len() {
+            let screen = t.seats.screens[i]
+            let depth = match screen.ui_depth { .Some((_, v)) => v.id, .None => 0u32 }
+            views.push(overlay_camera(screen.previous, screen.size.port, depth))
+        }
+    }
+    views
+}
+
+/// Bring hit testing and accessibility bounds to the same camera as the
+/// projected draw list. The game has already run its UI handler this tick.
+pub fn project_interface(mut surf: interface.Surface, vp: [f32; 16], changed: bool) -> Result<(), str> {
+    if !changed && (!surf.tree.has_spatial() || surf.last_matrix == .Some(vp)) {
+        surf.last_matrix = .Some(vp)
+        return .Ok(())
+    }
+    let roots = Vec.with_capacity<interface.Piece>(surf.roots.len())
+    for i in 0u64..surf.roots.len() { roots.push(surf.roots[i].clone_piece()) }
+    let view = surf.requested_view.clone_vp()
+    let time = surf.last_ms
+    surf.update_pieces(move roots, view, time, .Some(vp)) catch { e => return .Err(e.message()) }
+    .Ok(())
+}
+
+priv fn encode_interface_batch(
+    mut k: Keeper, mut enc: pe_gpu_abi.CommandEncoder,
+    mut pipelines: Option<UiOverlayPipelines>, mut atlas: interface.Atlas,
+    target: u32, view: UiOverlayView, first: bool,
+) -> Result<u32, str> {
+    if atlas.quads.is_empty() { return .Ok(0u32) }
+    // Each camera writes the same quad and display buffers. Order the
+    // preceding draw before replacing either buffer for the following eye.
+    if !first {
+        let before = std.mem.replace(mut enc, pe_gpu_abi.CommandEncoder.new())
+        let _ = k.submit(before) catch { e => return .Err("could not submit the preceding UI view: ${e}") }
+    }
+    if pipelines is .None {
+        let made = UiOverlayPipelines.create(mut k.dev, atlas.size[0u64], atlas.size[1u64], atlas.page_count().to_u32(), 512u64) catch {
+            e => return .Err("could not prepare the UI pipeline: ${e}")
+        }
+        pipelines = .Some(move made)
+    }
+    let .Some(up) = std.mem.take(mut pipelines) else { return .Err("UI pipeline unavailable") }
+    defer { pipelines = .Some(move up) }
+    let draw = view
+    draw.clear_alpha = 0.0f32
+    let count = encode_ui_atlas_overlay(mut up, mut k.dev, mut enc, target, draw, mut atlas, false, first) catch {
+        e => return .Err("could not draw the interface layer: ${e}")
+    }
+    .Ok(count)
+}
+
+pub fn encode_interface_views(
+    mut k: Keeper, mut enc: pe_gpu_abi.CommandEncoder, mut pipelines: Option<UiOverlayPipelines>,
+    surf: interface.Surface, mut atlas: interface.Atlas, target: u32,
+    size: [u32; 2], views: [UiOverlayView], stereo: bool, clear_empty: bool,
+) -> Result<u32, str> {
+    let total = 0u32
+    let full = UiOverlayView.screen_default(size[0u64], size[1u64], 0u32)
+    if views.len() > 1u64 || stereo || (!views.is_empty() && views[0u64].port != full.port) {
+        defer { atlas.finish_views() }
+        if stereo || surf.tree.has_spatial() {
+            let density = std.f32.max(surf.tree.viewport.pixel_ratio * surf.tree.viewport.scale, 0.25f32)
+            for i in 0u64..views.len() {
+                let view = views[i]
+                let logical = [
+                    std.f32.max(view.port[2u64].to_f32() / density, 1.0f32),
+                    std.f32.max(view.port[3u64].to_f32() / density, 1.0f32),
+                ]
+                atlas.prepare_for_view(surf.package, surf.tree, surf.router.input.ray_hit, view.vp, logical, .WorldOnly) catch {
+                    e => return .Err(e.message())
+                }
+                total += encode_interface_batch(mut k, mut enc, mut pipelines, mut atlas, target, view, total == 0u32)?
+            }
+        }
+        // A headset shows game menus only on projected 3D panels. A split
+        // display receives one shared screen-space HUD over all its cameras.
+        if !stereo {
+            atlas.prepare_filtered(surf, .ScreenOnly) catch { e => return .Err(e.message()) }
+            total += encode_interface_batch(mut k, mut enc, mut pipelines, mut atlas, target, full, total == 0u32)?
+        }
+    } else {
+        atlas.prepare(surf) catch { e => return .Err(e.message()) }
+        let view = if views.is_empty() { full } else { views[0u64] }
+        total = encode_interface_batch(mut k, mut enc, mut pipelines, mut atlas, target, view, true)?
+    }
+    if total == 0u32 && clear_empty {
+        // An explicit interface_pixels read of a now-empty layer must not
+        // return the preceding frame. Nonempty batches clear on first draw.
+        enc.begin_wide_pass("clear empty interface", [pe_gpu_abi.PassColor {
+            view: target, load: pe_gpu_abi.LOAD_CLEAR, clear: [0.0f32; 4]
+        }], .None, pe_gpu_abi.PassExtra {})
+        enc.end_render_pass()
+    }
+    .Ok(total)
+}

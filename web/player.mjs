@@ -4616,7 +4616,7 @@ export class Renderer {
       return res
     }
     const sendFrame = (payload) => {
-      const enc = JSON.stringify(payload)
+      const enc = JSON.stringify({ ...payload, diegetic: parsed.diegetic ?? null })
       this._uiFeedback = withU8(e, enc, (ptr, len) =>
         callOutString(e, 'pe_gpu_ui_frame', 'pe_gpu_ui_read_out', 'pe_gpu_ui_last_error', this._handle, [ptr, len], 8192, true)
       )
@@ -4674,7 +4674,7 @@ export class Renderer {
         // Store pending frame to be evaluated with live `game` in `draw()` or `interface_layer()`
         // (matching `origin/main:crates/render/src/ui.rs::Overlay::frame`).
         this._uiPendingFrame = parsed
-        this._uiLastFrame = { model: parsed.model, viewport: parsed.viewport, timeMs: parsed.timeMs ?? parsed.time ?? 0, events: [] }
+        this._uiLastFrame = { model: parsed.model, viewport: parsed.viewport, diegetic: parsed.diegetic, timeMs: parsed.timeMs ?? parsed.time ?? 0, events: [] }
         this._uiDirty = true
         return
       }

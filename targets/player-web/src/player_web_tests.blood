@@ -1278,7 +1278,12 @@ test "web_ui_layer_apart_and_readback" {
     assert sp.execute_ui_layer(mut ui, false, true) is .Ok(_)
     assert !sp.ui_layer_drawn
 
-    // `show=true, readback=true` allocates transparent BGRA8 layer texture + readback buffer and records draw
+    // A regular draw consumes the texture on the GPU and needs no CPU staging buffer.
+    let .Ok(layer) = sp.execute_ui_layer(mut ui, true, false) else { assert false; return }
+    assert layer.draw_calls == 1u32 && layer.readback_count == 0u32
+    assert sp.ui_layer_tex is .Some(_) && sp.ui_layer_readback is .None
+
+    // The first explicit readback allocates a padded transfer buffer.
     let .Ok(hdr) = sp.execute_ui_layer(mut ui, true, true) else {
         assert false
         return
@@ -1288,6 +1293,10 @@ test "web_ui_layer_apart_and_readback" {
     assert !(sp.ui_layer_tex is .None)
     assert !(sp.ui_layer_plan is .None)
     assert hdr.cmd_words > 0u32
+    assert hdr.readback_count == 1u32 && sp.ui_layer_readback is .Some(_)
+    assert ui.frame("{\"pieces\":[]}") is .Ok(_)
+    let .Ok(empty) = sp.execute_ui_layer(mut ui, true, true) else { assert false; return }
+    assert empty.draw_calls == 0u32 && empty.readback_count == 1u32
 }
 
 test "web_scene_painter_real_pipeline_report_and_resize" {
