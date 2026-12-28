@@ -55,11 +55,12 @@ const enc = new TextEncoder()
 // A changed model in a running game brings only its own file. The others come out of what is loaded.
 {
   const source=readFileSync(new URL('../../tools/live/swap.mjs',import.meta.url),'utf8')
-  const from=source.indexOf('  const readBase='),code=source.slice(from,source.indexOf('\n  asset=',from))
+  const from=source.indexOf('  const same='),code=source.slice(from,source.indexOf('\n  asset=',from))
   const asked=[],read=async(candidate,name)=>{asked.push(name);return new Uint8Array(candidate.files[name].bytes).fill(9)}
-  const scenery={pages:[{bytes:1,parts:[{name:'foundation-aa',bytes:3},{name:'foundation-cc',bytes:2}]}]}
-  const readBase=new Function('scenery','base','read',code+';return readBase')(scenery,new Uint8Array([0,1,1,1,2,2]),read)
-  const files={'scenery/foundation.mesh':{bytes:1},'scenery/foundation-cc.mesh':{bytes:2},'scenery/foundation-bb.mesh':{bytes:2},'scenery/foundation-aa.mesh':{bytes:3}}
+  const seal=bytes=>({bytes:bytes.length,sha256:createHash('sha256').update(Uint8Array.from(bytes)).digest('hex')})
+  const manifest={files:{'scenery/foundation.mesh':seal([0]),'scenery/foundation-cc.mesh':seal([2,2]),'scenery/foundation-aa.mesh':seal([1,1,1])}}
+  const readBase=new Function('active','manifest','base','read',code+';return readBase')(null,manifest,new Uint8Array([0,1,1,1,2,2]),read)
+  const files={...manifest.files,'scenery/foundation.mesh':seal([9]),'scenery/foundation-bb.mesh':seal([9,9])}
   assert.deepEqual([...await readBase({files})],[9,1,1,1,9,9,2,2])
   assert.deepEqual(asked,['scenery/foundation.mesh','scenery/foundation-bb.mesh'])
 }
