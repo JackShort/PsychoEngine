@@ -15,8 +15,11 @@ import tempfile
 # its libraries installed, so no Homebrew path has to survive either launch.
 APP_LIBS = {
     "libSDL3": "sdl3",
-    "libssl": "openssl@4",
-    "libcrypto": "openssl@4",
+    "libssl": ("openssl@3", "openssl@4"),
+    "libcrypto": ("openssl@3", "openssl@4"),
+    "libbrotlidec": "brotli",
+    "libbrotlienc": "brotli",
+    "libbrotlicommon": "brotli",
 }
 COMPILER_LIBS = {
     "libclang-cpp": "llvm@22",
@@ -54,16 +57,30 @@ def _rpaths(path):
 
 def _dependency(name, approved):
     leaf = Path(name).name
-    match = re.fullmatch(r"(lib[A-Za-z0-9+-]+)(?:\.[0-9]+)*\.dylib", leaf)
+    match = re.fullmatch(r"(lib[A-Za-z0-9+-]+)(?:\.([0-9]+)(?:\.[0-9]+)*)?\.dylib", leaf)
     if not match or match[1] not in approved:
         raise ValueError(f"Unreviewed native dependency {name}")
-    base = prefix(approved[match[1]]) / "lib"
-    candidate = base / leaf
-    if not candidate.is_file() or not candidate.resolve().is_relative_to(base.resolve()):
-        raise ValueError(f"Expected {leaf} under {base}")
-    if not name.startswith("@rpath/") and Path(name).resolve() != candidate.resolve():
+    by_rpath = name == "@rpath/" + leaf
+    if not by_rpath and (not Path(name).is_absolute() or ".." in Path(name).parts):
         raise ValueError(f"Unexpected origin of {name}")
-    return candidate
+    packages = approved[match[1]]
+    if isinstance(packages, str):
+        packages = (packages,)
+    elif match[2]:
+        # Resolve the install name's ABI, even if brew's unversioned 'openssl'
+        # symlink currently selects another major. Only reviewed versions qualify.
+        packages = tuple(p for p in packages if p == f"openssl@{match[2]}")
+    found = []
+    for package in packages:
+        base = prefix(package) / "lib"
+        candidate = base / leaf
+        if not candidate.is_file() or not candidate.resolve().is_relative_to(base.resolve()):
+            continue
+        if by_rpath or Path(name).resolve() == candidate.resolve():
+            found.append(candidate)
+    if len(found) != 1:
+        raise ValueError(f"Unexpected origin of {name}: expected exactly one reviewed Homebrew library")
+    return found[0]
 
 
 def _sign(path):
@@ -130,6 +147,8 @@ def relocate(binary, *, launcher_version="", compiler=False):
                 raise ValueError(f"External library search path in {name}")
             _sign(path)
             paths.append(path)
+        if not launcher_version:
+            check_local(folder / binary.name, {p.name for p in paths if p.name != binary.name})
         receipts = {}
         for path in paths:
             if path.name != binary.name:

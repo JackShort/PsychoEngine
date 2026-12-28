@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "scripts/release"))
 
 import assemble
+import macos_runtime
 import cross_build
 import driver as d
 import product
@@ -271,6 +272,84 @@ class PureVenomStaticGuardTests(unittest.TestCase):
         self.assertIn("name", pin)
         self.assertIn("library", pin)
         self.assertIn("compiler", pin)
+
+
+class MacOSRuntimeTests(unittest.TestCase):
+    def test_reviewed_libraries_are_bound_to_their_origin_and_abi(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with patch.object(macos_runtime, "prefix", side_effect=lambda package: root / package):
+                def locate(name):
+                    return macos_runtime._dependency(name, macos_runtime.APP_LIBS)
+
+                for major in (3, 4):
+                    base = root / f"openssl@{major}" / "lib"
+                    base.mkdir(parents=True)
+                    for lib in ("libssl", "libcrypto"):
+                        path = base / f"{lib}.{major}.dylib"
+                        path.touch()
+                        self.assertEqual(locate(str(path)), path)
+                        self.assertEqual(locate("@rpath/" + path.name), path)
+                        (base / f"{lib}.dylib").symlink_to(path.name)
+                with self.assertRaises(ValueError):
+                    locate("@rpath/libssl.dylib")  # ambiguous when both majors are installed
+                brotli = root / "brotli" / "lib"
+                brotli.mkdir(parents=True)
+                for part in ("enc", "dec", "common"):
+                    lib = brotli / f"libbrotli{part}.1.dylib"
+                    lib.touch()
+                    self.assertEqual(locate(str(lib)), lib)
+                forged = root / "libssl.3.dylib"
+                forged.touch()
+                wrong_major = root / "openssl@4" / "lib" / forged.name
+                wrong_major.touch()
+                (brotli / "libbrotlienc.dylib").symlink_to(forged)
+                for invalid in (
+                    str(forged), str(wrong_major), str(brotli / "libbrotlienc.dylib"),
+                    "@rpath/other/libcrypto.3.dylib", "@rpath/../libssl.3.dylib", "@rpath/libssl.5.dylib",
+                    "@rpath/libbrotlihelper.1.dylib", "libssl.4.dylib", "@loader_path/libssl.3.dylib",
+                ):
+                    with self.subTest(load=invalid), self.assertRaises(ValueError):
+                        locate(invalid)
+
+    @unittest.skipUnless(sys.platform == "darwin", "needs macOS linker and code signing")
+    def test_macho_transitive_brotli_closure_is_relocatable(self):
+        # Link small libraries with the same direct and transitive imports
+        # even on Macs where the codecs use Apple's built-in compression.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            lib = root / "brotli" / "lib"
+            lib.mkdir(parents=True)
+            player = root / "bundle" / "player"
+            player.parent.mkdir()
+            common = lib / "libbrotlicommon.1.dylib"
+            enc = lib / "libbrotlienc.1.dylib"
+            dec = lib / "libbrotlidec.1.dylib"
+
+            def build(path, source, *deps):
+                flags = [] if path == player else ["-dynamiclib", "-install_name", str(path)]
+                subprocess.run(
+                    ["/usr/bin/clang", "-Wl,-headerpad_max_install_names", *flags,
+                     "-x", "c", "-", *(["-x", "none"] if deps else []), *deps, "-o", path],
+                    input=source, text=True, check=True,
+                )
+
+            build(common, "int shared(void) { return 21; }")
+            build(enc, "int shared(void); int encode(void) { return shared(); }", common)
+            build(dec, "int shared(void); int decode(void) { return shared(); }", common)
+            build(player, "int encode(void), decode(void); int main(void) { return encode()+decode()!=42; }", enc, dec)
+            with patch.object(macos_runtime, "prefix", side_effect=lambda package: root / package):
+                receipts = macos_runtime.relocate(player)
+            self.assertEqual(set(receipts), {common.name, enc.name, dec.name})
+            lib.rename(lib.parent / "away")
+            macos_runtime.check_local(player, set(receipts))
+            for name, fingerprint in receipts.items():
+                self.assertEqual(hashlib.sha256((player.parent / name).read_bytes()).hexdigest(), fingerprint)
+            subprocess.run([player], env={"PATH": "/usr/bin:/bin"}, check=True)
+            with self.assertRaisesRegex(ValueError, "Unbundled import"):
+                macos_runtime.check_local(player, {enc.name, dec.name})
+            with self.assertRaisesRegex(ValueError, "Unreferenced"):
+                macos_runtime.check_local(player, set(receipts) | {"unused.dylib"})
 
 
 class WasmZeroImportAndTrialTests(unittest.TestCase):
