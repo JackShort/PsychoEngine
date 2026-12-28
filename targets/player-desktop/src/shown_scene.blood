@@ -604,7 +604,12 @@ pub fn ShownScene.enable_swapchain_present(mut s: ShownScene, mut k: pe_render.K
 
 /// Preserve the world, resident pages and simulation across changes to display and internal resolution.
 fn ShownScene.resize(mut s: ShownScene, mut k: pe_render.Keeper, drawn: [u32; 2], shown: [u32; 2]) -> Result<(), str> {
-    if s.ui_blit.take() is .Some(old) { old.retire(mut k.dev) }
+    // The interface composites an independent layer at the displayed size.
+    // Its destination view is chosen at draw time, along with format and white level.
+    if s.ui_blit is .Some(old) && old.size != shown {
+        old.retire(mut k.dev)
+        s.ui_blit = .None
+    }
     s.fresh = true
     if !s.stage.is_empty() {
         s.stage[0u64].painter.resize(mut k, drawn, shown)?
@@ -749,4 +754,24 @@ pub fn ShownScene.resize_pools(
 fn ShownScene.placement_report(s: ShownScene) -> std.json.Value {
     if !s.stage.is_empty() { return s.stage[0u64].painter.placement_report(s.stage[0u64].picture) }
     std.json.Value.Null
+}
+
+test "internal resolution changes preserve the display sized interface pass" {
+    let project = world.Project.new(world.Game.default("hud", "HUD"), world.SceneData.new("main"))
+    let (picture, _) = project_picture(project, pe_render.Library.none(), 640u32, 360u32)
+    let k = pe_render.Keeper.new(640u32, 360u32, 1u64 << 31u64)
+    let .Ok(scene) = ShownScene.open(mut k, move picture) else { assert false; return }
+    let shown = [640u32, 360u32]
+    let pass = UiBlitPass.new(mut k.dev, shown, pe_gpu_abi.FMT_RGBA8UNORM, scene.surface_white)?
+    scene.ui_blit = .Some(pass)
+    for drawn in [[464u32, 260u32], [400u32, 224u32], [320u32, 180u32], shown] {
+        assert scene.resize(mut k, drawn, shown).is_ok()
+        let .Some(current) = scene.ui_blit else { assert false; return }
+        assert current.layer.lease == pass.layer.lease && current.group.lease == pass.group.lease
+        assert current.pipeline.lease == pass.pipeline.lease
+        assert k.dev.leases.is_live(pass.pipeline.lease)
+    }
+    assert scene.resize(mut k, [320u32, 180u32], [320u32, 180u32]).is_ok()
+    assert scene.ui_blit is .None
+    assert !k.dev.leases.is_live(pass.pipeline.lease) && !k.dev.leases.is_live(pass.layer.lease)
 }

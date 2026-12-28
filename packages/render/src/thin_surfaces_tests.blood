@@ -36,3 +36,68 @@ test "surfaces of game materials take room for layers only if there are any" {
     for c in layered.layer_colors() { assert c.clear[3u64] == 1.0f32 && c.load == pe_gpu_abi.LOAD_CLEAR }
     assert layered.colors(true)[0u64].load == pe_gpu_abi.LOAD_KEEP && layered.colors(false)[1u64].load == pe_gpu_abi.LOAD_CLEAR
 }
+
+test "retiring the thin targets also retires their four programs" {
+    let k = Keeper.new(64u32, 32u32, 1u64 << 28u64)
+    let module = k.dev.create_shader_module("none", "@fragment fn none() {}")?
+    let resting = k.dev.leases.live_count()
+    let thin = ThinSurfaces.new(mut k, Signals {}, module, 0u32, [64u32, 32u32], false, [])?
+    thin.give_back(mut k)
+    let fence = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(fence)
+    std.test.assert_eq("live after free", k.dev.leases.live_count(), resting)
+    assert k.dev.leases.retired_count() == 0u64
+    assert k.total() == 0u64
+}
+
+test "resizing thin targets keeps one compatible set and retires obsolete shader variants" {
+    let k = Keeper.new(128u32, 96u32, 1u64 << 28u64)
+    let first = k.dev.create_shader_module("first", "@fragment fn a() {}")?
+    let second = k.dev.create_shader_module("second", "@fragment fn b() {}")?
+    let resting = k.dev.leases.live_count()
+    let held: Option<ThinPrograms> = .None
+    let thin = ThinSurfaces.new(mut k, Signals {}, first, 0u32, [64u32, 32u32], false, [])?
+    let resolve = thin.programs.resolve.lease
+    let prior = [p.lease for p in thin.programs.light]
+    let view = thin.seen[0u64].lease
+    held = .Some(ThinSurfaces.retain_programs(move thin, mut k))
+    // The very first image exceeds the entire budget. A smaller retry still
+    // owns the same four programs and need not ask the driver for new ones.
+    assert try {
+        let _ = ThinSurfaces.resized(mut k, Signals {}, first, 0u32, [8192u32, 8192u32], false, [], mut held)?
+        false
+    } catch { KeepError.Full { .. } => true, _ => ? }
+    assert held is .Some(_)
+    for n in 0u64..12u64 {
+        let layer = n % 2u64 == 1u64
+        let size = [96u32 + n.to_u32(), 48u32]
+        let next = ThinSurfaces.resized(mut k, Signals {}, first, 0u32, size, layer, [], mut held)?
+        assert next.serves(size, layer, 0u32)
+        assert next.seen[0u64].lease != view
+        assert next.programs.resolve.lease == resolve
+        for i in 0u64..3u64 { assert next.programs.light[i].lease == prior[i] }
+        held = .Some(ThinSurfaces.retain_programs(move next, mut k))
+        let fence = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        assert k.dev.complete_fence(fence)
+        assert k.dev.leases.live_count() == resting + 4u64
+        assert k.dev.leases.retired_count() == 0u64
+        assert k.total() == 0u64
+    }
+    let latest = resolve
+    for i in 0u64..3u64 {
+        let module = if i == 0u64 { first } else { second }
+        let signals = Signals { normals: i == 2u64 }
+        let next = ThinSurfaces.resized(mut k, signals, module, 1u32, [32u32, 16u32], false, [], mut held)?
+        assert next.programs.resolve.lease != latest
+        assert next.programs.matches(signals, module, 1u32)
+        latest = next.programs.resolve.lease
+        held = .Some(ThinSurfaces.retain_programs(move next, mut k))
+        let fence = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        assert k.dev.complete_fence(fence)
+        assert k.dev.leases.live_count() == resting + 4u64
+    }
+    if held is .Some(p) { p.give_back(mut k) }
+    let fence = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(fence)
+    assert k.dev.leases.live_count() == resting
+}

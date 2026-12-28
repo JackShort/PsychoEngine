@@ -75,49 +75,21 @@ fn SurfaceLayers.new(mut k: Keeper, width: u32, height: u32) -> SurfaceLayers fa
     }
 }
 
-/// Everything about the surfaces of a game's materials at the size of the picture.
-pub struct ThinSurfaces {
-    pub size: [u32; 2]
-    /// Which kinds of light its programs leave out
+/// A resize changes images and bindings, never the three light passes or
+/// their resolve. Keep exactly one set for this shader and specialization.
+struct ThinPrograms {
+    signals: Signals
+    module: pe_gpu_abi.ShaderModule
     absent: u32
-    /// Whether layers gather here. Once made they stay: a picture without any clears them.
-    pub layered: bool
-    /// The two images and their views
-    images: [pe_gpu_abi.Image; 2]
-    pub seen: [pe_gpu_abi.ImageView; 2]
-    layers: SurfaceLayers
-    shadow: pe_gpu_abi.Image
-    shade: pe_gpu_abi.ImageView
-    words: pe_gpu_abi.ImageView
-    /// The words that are there before the lamps
-    before_lamps: pe_gpu_abi.ImageView
-    each: Vec<pe_gpu_abi.ImageView>
-    told: pe_gpu_abi.Image
-    /// The light passes in their order, and the program that shades, with their groups
     light: Vec<pe_gpu_abi.RenderPipeline>
     resolve: pe_gpu_abi.RenderPipeline
-    groups: Vec<pe_gpu_abi.BindGroup>
-    /// What the groups were made from
-    reads: Vec<pe_gpu_abi.BindGroupEntry>
 }
 
-/// `reads` are the entries that surfaces read. `module` holds the programs of all surfaces, and
-/// `absent` says which kinds of light the scene lacks.
-pub fn ThinSurfaces.new(
-    mut k: Keeper, signals: Signals, module: pe_gpu_abi.ShaderModule, absent: u32, size: [u32; 2], layered: bool, reads: [pe_gpu_abi.BindGroupEntry],
-) -> ThinSurfaces fails { KeepError, pe_gpu_abi.AbiError } {
-    let (width, height) = (size[0u64], size[1u64])
-    let thin = pe_gpu_abi.ImageDesc { width, height, format: pe_gpu_abi.FMT_RGBA32UINT, usage: DRAWN }
-    let (first, seen_first) = k.seen(.Rest, "custom material gbuf0", thin, pe_gpu_abi.VIEW_2D)?
-    let (second, seen_second) = k.seen(.Rest, "custom material gbuf1", thin, pe_gpu_abi.VIEW_2D)?
-    let layers = if layered { SurfaceLayers.new(mut k, width, height)? } else { SurfaceLayers.new(mut k, 1u32, 1u32)? }
-    let (shadow, shade) = k.seen(.Rest, "shadow on the thin G-buffer", pe_gpu_abi.ImageDesc { width, height, format: pe_gpu_abi.FMT_R8UNORM, usage: DRAWN }, pe_gpu_abi.VIEW_2D)?
-    let told = k.image(.Rest, "light on the thin G-buffer", pe_gpu_abi.ImageDesc { width, height, layers: ALL_LIGHT_WORDS.to_u32(), format: pe_gpu_abi.FMT_R32UINT, usage: DRAWN })?
-    let words = k.dev.create_image_view(told, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
-    let before_lamps = k.dev.create_image_view(told, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY, layers: LAMPS_READ })?
-    let each = Vec.new<pe_gpu_abi.ImageView>()
-    for i in 0u64..ALL_LIGHT_WORDS { each.push(k.dev.create_image_view(told, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D, layer: i.to_u32(), layers: 1u32 })?) }
+fn ThinPrograms.matches(p: ThinPrograms, signals: Signals, module: pe_gpu_abi.ShaderModule, absent: u32) -> bool {
+    p.module == module && p.signals == signals && p.absent == absent
+}
 
+priv fn ThinPrograms.new(mut k: Keeper, signals: Signals, module: pe_gpu_abi.ShaderModule, absent: u32) -> ThinPrograms fails { pe_gpu_abi.AbiError } {
     let left_out = pe_gpu_abi.Constant { name: "oe_forward_absent", value: absent.to_f64() }
     let light = Vec.new<pe_gpu_abi.RenderPipeline>()
     for i in 0u64..LIGHT_WORDS.len() {
@@ -132,11 +104,78 @@ pub fn ThinSurfaces.new(
         targets: [pe_gpu_abi.Target { format, write: if format == pe_gpu_abi.FMT_R32UINT { 0u32 } else { pe_gpu_abi.WRITE_ALL } } for format in signals.formats()]
         depth: .Some(pe_gpu_abi.DepthState { write: false, compare: pe_gpu_abi.CMP_ALWAYS }),
     })?
-    let t = ThinSurfaces {
-        size, absent, layered, images: [first, second], seen: [seen_first, seen_second], layers, shadow, shade, told, words, before_lamps, each: move each
-        light: move light, resolve, groups: [], reads: []
+    ThinPrograms { signals, module, absent, light: move light, resolve }
+}
+
+fn ThinPrograms.give_back(p: ThinPrograms, mut k: Keeper) {
+    k.let_go([light.lease for light in p.light].view_of())
+    k.let_go([p.resolve.lease])
+}
+
+/// Everything about the surfaces of a game's materials at the size of the picture.
+pub struct ThinSurfaces {
+    pub size: [u32; 2]
+    /// Whether layers gather here. Once made they stay: a picture without any clears them.
+    pub layered: bool
+    /// The two images and their views
+    images: [pe_gpu_abi.Image; 2]
+    pub seen: [pe_gpu_abi.ImageView; 2]
+    layers: SurfaceLayers
+    shadow: pe_gpu_abi.Image
+    shade: pe_gpu_abi.ImageView
+    words: pe_gpu_abi.ImageView
+    /// The words that are there before the lamps
+    before_lamps: pe_gpu_abi.ImageView
+    each: Vec<pe_gpu_abi.ImageView>
+    told: pe_gpu_abi.Image
+    programs: ThinPrograms
+    groups: Vec<pe_gpu_abi.BindGroup>
+    /// What the groups were made from
+    reads: Vec<pe_gpu_abi.BindGroupEntry>
+}
+
+/// `reads` are the entries that surfaces read. `module` holds the programs of all surfaces, and
+/// `absent` says which kinds of light the scene lacks.
+pub fn ThinSurfaces.new(
+    mut k: Keeper, signals: Signals, module: pe_gpu_abi.ShaderModule, absent: u32, size: [u32; 2], layered: bool, reads: [pe_gpu_abi.BindGroupEntry],
+) -> ThinSurfaces fails { KeepError, pe_gpu_abi.AbiError } {
+    let held: Option<ThinPrograms> = .None
+    ThinSurfaces.resized(mut k, signals, module, absent, size, layered, reads, mut held)?
+}
+
+fn ThinSurfaces.resized(
+    mut k: Keeper, signals: Signals, module: pe_gpu_abi.ShaderModule, absent: u32, size: [u32; 2], layered: bool, reads: [pe_gpu_abi.BindGroupEntry],
+    mut held: Option<ThinPrograms>,
+) -> ThinSurfaces fails { KeepError, pe_gpu_abi.AbiError } {
+    let (width, height) = (size[0u64], size[1u64])
+    let thin = pe_gpu_abi.ImageDesc { width, height, format: pe_gpu_abi.FMT_RGBA32UINT, usage: DRAWN }
+    let (first, seen_first) = k.seen(.Rest, "custom material gbuf0", thin, pe_gpu_abi.VIEW_2D)?
+    let (second, seen_second) = k.seen(.Rest, "custom material gbuf1", thin, pe_gpu_abi.VIEW_2D)?
+    let layers = if layered { SurfaceLayers.new(mut k, width, height)? } else { SurfaceLayers.new(mut k, 1u32, 1u32)? }
+    let (shadow, shade) = k.seen(.Rest, "shadow on the thin G-buffer", pe_gpu_abi.ImageDesc { width, height, format: pe_gpu_abi.FMT_R8UNORM, usage: DRAWN }, pe_gpu_abi.VIEW_2D)?
+    let told = k.image(.Rest, "light on the thin G-buffer", pe_gpu_abi.ImageDesc { width, height, layers: ALL_LIGHT_WORDS.to_u32(), format: pe_gpu_abi.FMT_R32UINT, usage: DRAWN })?
+    let words = k.dev.create_image_view(told, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
+    let before_lamps = k.dev.create_image_view(told, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY, layers: LAMPS_READ })?
+    let each = Vec.new<pe_gpu_abi.ImageView>()
+    for i in 0u64..ALL_LIGHT_WORDS { each.push(k.dev.create_image_view(told, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D, layer: i.to_u32(), layers: 1u32 })?) }
+
+    let saved = held.take()
+    let programs = match move saved {
+        .Some(prior) => if prior.matches(signals, module, absent) {
+            move prior
+        } else {
+            prior.give_back(mut k)
+            ThinPrograms.new(mut k, signals, module, absent)?
+        }
+        .None => ThinPrograms.new(mut k, signals, module, absent)?
     }
-    t.read(mut k, reads)?
+    let t = ThinSurfaces {
+        size, layered, images: [first, second], seen: [seen_first, seen_second], layers, shadow, shade, told, words, before_lamps, each: move each
+        programs: move programs, groups: [], reads: []
+    }
+    t.read(mut k, reads) catch {
+        e => { t.give_back(mut k); fail e }
+    }
     t
 }
 
@@ -149,16 +188,16 @@ pub fn ThinSurfaces.read(mut t: ThinSurfaces, mut k: Keeper, reads: [pe_gpu_abi.
     // The others belong to surfaces that are lit where they are drawn.
     for i in 0u64..reads.len() { if resolve_reads(reads[i].binding) { all.push(reads[i]) } }
     for one in [view(50u32, t.seen[0u64]), view(51u32, t.seen[1u64]), view(54u32, t.layers.seen), view(55u32, t.layers.seen_glow), view(56u32, t.shade), view(57u32, t.words)] { all.push(one) }
-    for i in 0u64..t.light.len() {
+    for i in 0u64..t.programs.light.len() {
         let own: Vec<pe_gpu_abi.BindGroupEntry> = []
         for entry in all {
             if !light_pass_reads(i, entry.binding) { continue }
             // The passes before the last read fewer words, as an image cannot be drawn and read at once.
             own.push(if entry.binding == 57u32 { view(57u32, t.before_lamps) } else { entry })
         }
-        t.groups.push(k.dev.create_bind_group(t.light[i].id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, own.view_of())?)
+        t.groups.push(k.dev.create_bind_group(t.programs.light[i].id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, own.view_of())?)
     }
-    t.groups.push(k.dev.create_bind_group(t.resolve.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, all.view_of())?)
+    t.groups.push(k.dev.create_bind_group(t.programs.resolve.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, all.view_of())?)
 }
 
 priv fn ThinSurfaces.let_go(mut t: ThinSurfaces, mut k: Keeper) {
@@ -166,8 +205,18 @@ priv fn ThinSurfaces.let_go(mut t: ThinSurfaces, mut k: Keeper) {
     t.groups.clear()
 }
 
-/// Gives back all of its images.
+/// Move the four programs out before dropping the screen-sized images.
+fn ThinSurfaces.retain_programs(move t: ThinSurfaces, mut k: Keeper) -> ThinPrograms {
+    t.release_targets(mut k)
+    move t.programs
+}
+
 pub fn ThinSurfaces.give_back(mut t: ThinSurfaces, mut k: Keeper) {
+    t.release_targets(mut k)
+    t.programs.give_back(mut k)
+}
+
+priv fn ThinSurfaces.release_targets(mut t: ThinSurfaces, mut k: Keeper) {
     t.let_go(mut k)
     let leases: Vec<gpu.ResourceId> = [
         t.seen[0u64].lease, t.seen[1u64].lease,
@@ -188,7 +237,7 @@ priv fn resolve_reads(binding: u32) -> bool {
 
 /// Whether these serve a picture of this size, with layers if it has any, in a scene that lacks these
 /// kinds of light.
-pub fn ThinSurfaces.serves(t: ThinSurfaces, size: [u32; 2], layered: bool, absent: u32) -> bool { t.size == size && (t.layered || !layered) && t.absent == absent }
+pub fn ThinSurfaces.serves(t: ThinSurfaces, size: [u32; 2], layered: bool, absent: u32) -> bool { t.size == size && (t.layered || !layered) && t.programs.absent == absent }
 
 /// The colours of the pass that writes what surfaces are made of, or that goes on with it.
 pub fn ThinSurfaces.colors(t: ThinSurfaces, go_on: bool) -> [pe_gpu_abi.PassColor; 2] {
@@ -204,11 +253,11 @@ pub fn ThinSurfaces.layer_colors(t: ThinSurfaces) -> Vec<pe_gpu_abi.PassColor> {
 /// Finds out about the light where these surfaces are.
 pub fn ThinSurfaces.record_light(t: ThinSurfaces, mut e: pe_gpu_abi.CommandEncoder) {
     let first = 0u64
-    for i in 0u64..t.light.len() {
+    for i in 0u64..t.programs.light.len() {
         let into: Vec<pe_gpu_abi.PassColor> = if LIGHT_WORDS[i] == 0u64 { [pe_gpu_abi.PassColor { view: t.shade.id }] } else { [pe_gpu_abi.PassColor { view: t.each[j].id } for j in first..first + LIGHT_WORDS[i]] }
         first += LIGHT_WORDS[i]
         e.begin_wide_pass(light_pass_name(i), into.view_of(), .None, pe_gpu_abi.PassExtra {})
-        e.set_render_pipeline(t.light[i])
+        e.set_render_pipeline(t.programs.light[i])
         e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, t.groups[i], [])
         e.draw(3u32, 1u32, 0u32, 0u32)
         e.end_render_pass()
@@ -217,8 +266,8 @@ pub fn ThinSurfaces.record_light(t: ThinSurfaces, mut e: pe_gpu_abi.CommandEncod
 
 /// Shades these surfaces, inside the pass that draws all others.
 pub fn ThinSurfaces.shade_all(t: ThinSurfaces, mut e: pe_gpu_abi.CommandEncoder) {
-    e.set_render_pipeline(t.resolve)
-    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, t.groups[t.light.len()], [])
+    e.set_render_pipeline(t.programs.resolve)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, t.groups[t.programs.light.len()], [])
     e.draw(3u32, 1u32, 0u32, 0u32)
 }
 

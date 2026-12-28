@@ -1290,6 +1290,37 @@ test "live local shadows park atlas estimates and stop gathering casters until o
     }
 }
 
+test "opening shared rows retains one shadow atlas and one set of caster programs" {
+    let p = parity_picture(640u32, 360u32, Models.none())
+    p.live = true
+    p.tier = .Compact
+    let light = world.LightSpec { color: "#ffffff", lumens: 2400.0f32, radius: 6.0f32,
+        source: .None, shadow: .Some(.Map), spot: .None, scattering: .None }
+    let rest = pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 1.0f32, 0.0f32))
+    let spec = LampSpec { light: move light, flicker: .None, profile: .None }
+    let lights: Vec<LampEntity> = [LampEntity { id: "shared", root: "shared", rest, spec: move spec }]
+    let lamps = SceneLamps.new(move lights, ProfileSet.none(), true)
+    assert SceneLamps.new([], ProfileSet.none(), true).shadow_faces(true) == 0u64
+    assert lamps.shadow_faces(false) == 6u64
+    let faces = lamps.shadow_faces(true)
+    assert faces == LAMP_VIEWS
+    let k = Keeper.new(p.lens.width, p.lens.height, 1u64 << 31u64)
+    let t = Painter.new(mut k, p, PainterOptions { adaptive_lamps: true, opening_lamp_faces: faces })?
+    let atlas = t.light.lamps.shadows.atlas.id
+    let copy = t.light.lamps.shadows.export.id
+    let terrain = t.casters.scenery[0u64].id
+    let models = t.casters.models[1u64].id
+    assert t.light.lamps.shadows.plan.faces == faces
+    assert t.light.lamps.shadows.plan.edge == LampBudget.new(.Compact).atlas(0u64, 0u64)
+    t.attach_lamps(mut k, move lamps, [], .Compact, true)?
+    assert t.light.lamps.shadows.atlas.id == atlas
+    assert t.light.lamps.shadows.export.id == copy
+    assert t.casters.scenery[0u64].id == terrain
+    assert t.casters.models[1u64].id == models
+    assert t.casters.lamps.len() == t.light.lamps.shadows.plan.slots()
+    assert t.air.inputs.atlas.id == atlas
+}
+
 priv fn check_lamp_edge(t: Painter, edge: u32) needs { std.test.Asserts } {
     let plan = t.light.lamps.shadows.plan
     assert plan.edge == edge

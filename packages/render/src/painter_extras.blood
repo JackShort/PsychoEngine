@@ -454,6 +454,24 @@ pub fn Painter.sky_picture_background(t: Painter) -> pe_gpu_abi.ImageView {
 // 5. Flickering & IES-Profile Lamps (`lamp_sources.blood`)
 // ---------------------------------------------------------------------------
 
+/// Count the mapped sources even when shared lamp rows have no settled
+/// entries. Reserve the same shadow slots at opening and on later attachment.
+pub fn SceneLamps.shadow_faces(lamps: SceneLamps, streamed_tables: bool) -> u64 {
+    let faces = 0u64
+    for i in 0u64..lamps.sources.len() {
+        let mode = lamps.sources[i].spec.light.shadow ?? .Proxy
+        if mode == .Map {
+            faces += if lamps.sources[i].spec.light.spot is .Some(_) { 1u64 }
+                else if lamps.sources[i].spec.light.source is .Some(.Rect { .. }) { 5u64 }
+                else { 6u64 }
+        }
+    }
+    // A stream can add new mapped sources after opening. Keep all the
+    // plugin layers when there are already lamps in the shared scene.
+    if streamed_tables && faces > 0u64 { faces = LAMP_VIEWS }
+    std.num.min(faces, LAMP_VIEWS)
+}
+
 /// Attaches a `SceneLamps` driver (flicker, sway, IES profiles, emissive ordering, streamed cells)
 /// to `Painter`. Replaces profile textures/tables on the card if `profiles` is non-empty, and
 /// reserves streamed reach-table space in `light.lamps.cells` when `streamed_tables` is true.
@@ -467,19 +485,7 @@ pub fn Painter.attach_lamps(
 ) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
     let need_rebind = false
     let settled = lamps.settled()
-    let faces = 0u64
-    for i in 0u64..lamps.sources.len() {
-        let mode = lamps.sources[i].spec.light.shadow ?? .Proxy
-        if mode == .Map {
-            faces += if lamps.sources[i].spec.light.spot is .Some(_) { 1u64 }
-                else if lamps.sources[i].spec.light.source is .Some(.Rect { .. }) { 5u64 }
-                else { 6u64 }
-        }
-    }
-    // A stream can add new mapped sources after opening. Keep all the
-    // plugin layers when there are already lamps in the shared scene.
-    if streamed_tables && faces > 0u64 { faces = LAMP_VIEWS }
-    let want_faces = std.num.min(LAMP_VIEWS, std.num.max(t.light.lamps.shadows.plan.faces, faces))
+    let want_faces = std.num.max(t.light.lamps.shadows.plan.faces, lamps.shadow_faces(streamed_tables))
     if want_faces > t.light.lamps.shadows.plan.faces {
         let new_plan = LampPlan.new(move settled, LampBudget.new(tier), want_faces)
         t.light.lamps.shadows = LampShadows.new(mut k, move new_plan, profiles, tier)?

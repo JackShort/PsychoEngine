@@ -32,6 +32,8 @@ pub struct SceneMaterials {
     bound: bool = false
     /// At most one of each
     thin: Vec<ThinSurfaces>
+    /// Own the programs only while their next screen-sized targets are pending.
+    retained_thin: Option<ThinPrograms> = .None
     notes: Vec<SurfaceNotes>
     /// Where the triangles of each object start, on the card and here
     starts: pe_gpu_abi.Buffer
@@ -235,11 +237,14 @@ fn SceneMaterials.prepare(mut w: SceneMaterials, mut k: Keeper, lists: InstanceL
     if w.fills {
         // Layers lie on these surfaces alone.
         let layered = !lists.surface_layers.draws.is_empty()
-        if !w.thin.is_empty() && !w.thin[0u64].serves(s.size, layered, s.absent) {
-            w.thin[0u64].give_back(mut k)
-            w.thin.clear()
+        if !w.thin.is_empty() && (!w.thin[0u64].serves(s.size, layered, s.absent)
+            || !w.thin[0u64].programs.matches(s.signals, s.module, s.absent)) {
+            w.retain_thin_programs(mut k)
         }
-        if w.thin.is_empty() { w.thin.push(ThinSurfaces.new(mut k, s.signals, s.module, s.absent, s.size, layered, s.reads.view_of())?) }
+        if w.thin.is_empty() {
+            let made = ThinSurfaces.resized(mut k, s.signals, s.module, s.absent, s.size, layered, s.reads.view_of(), mut w.retained_thin)?
+            w.thin.push(move made)
+        }
         w.thin[0u64].read(mut k, s.reads.view_of())?
     }
     w.noted.clear()
@@ -323,10 +328,15 @@ fn SceneMaterials.unbind(mut w: SceneMaterials) { w.bound = false }
 @inline
 fn SceneMaterials.notes_range(w: SceneMaterials, i: u64) -> bool { w.noting && w.shown.notes(w.programs, w.ranges[i]) }
 
+fn SceneMaterials.retain_thin_programs(mut w: SceneMaterials, mut k: Keeper) {
+    if (try w.thin.pop()) is .Ok(old) {
+        w.retained_thin = .Some(ThinSurfaces.retain_programs(move old, mut k))
+    }
+}
+
 /// Releases screen-sized thin G-buffer and visibility note targets when the viewport resizes.
 fn SceneMaterials.release_screen_targets(mut w: SceneMaterials, mut k: Keeper) {
-    for i in 0u64..w.thin.len() { w.thin[i].give_back(mut k) }
-    w.thin.clear()
+    w.retain_thin_programs(mut k)
     for i in 0u64..w.notes.len() { w.notes[i].give_back(mut k) }
     w.notes.clear()
 }
@@ -337,6 +347,7 @@ fn SceneMaterials.give_back(mut w: SceneMaterials, mut k: Keeper) {
     for i in 0u64..w.sun.len() { w.sun[i].empty(mut k) }
     for i in 0u64..w.lamps.len() { w.lamps[i].empty(mut k) }
     for i in 0u64..w.thin.len() { w.thin[i].give_back(mut k) }
+    if w.retained_thin is .Some(p) { p.give_back(mut k) }
     for i in 0u64..w.notes.len() { w.notes[i].give_back(mut k) }
     k.release_buffer(.Geometry, w.starts)
     k.release_buffer(.Rest, w.table.buffer)
