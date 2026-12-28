@@ -25,7 +25,7 @@ test "model_mapped_level separates imported paint and emission with equal packet
     file.maps=[map_source([238u8,0u8,0u8])?,map_source([0u8,247u8,0u8])?]
     file.model.pieces[0].material=art.Finish{texture:.Some(0u32),emissive_map:.Some(1u32),glow:[1.0f32;3]}
     let set=mesh_set_from_model_file(file,0,true)
-    let tiles=bake_tiles(set)?
+    let tiles=bake_sources(set)?
     assert tiles.len()==2 && tiles[0].slot==0u32 && tiles[1].slot==1u32
     let p=set.pieces[0]
     let paint=bake_paint(p,p.triangles[0],Vec3.new(1.0f32,0.0f32,0.0f32),tiles)
@@ -82,4 +82,57 @@ test "model_mapped_level compacts sparse handles and rebakes two independent emi
     let .Some(f)=all.pieces[0].finish else {assert false;return}
     assert f.texture==.Some(0u32) && f.emissive_map==.Some(1u32) && f.relief_map==.Some(2u32)
     assert f.layer_map==.Some(3u32) && f.compressed_map==.Some(4u32) && f.stretched_map==.Some(5u32)
+}
+
+priv fn map_checker()->BakeMap {
+    let pixels=Vec.new<u8>()
+    for y in 0..4 {
+        for x in 0..4 {
+            let v=if (x+y)%2==0 {0u8} else {255u8}
+            for _ in 0..4 {pixels.push(v)}
+        }
+    }
+    let tile=art.MaterialTile{slot:0u32,edge:4u32,flags:art.MAT_FLAG_MODEL,color:pixels.clone(),response:move pixels}
+    bake_source_pyramid(move tile)
+}
+
+test "model_mapped_level filters wrapped colour and linear masks through the last mip" {
+    let map=map_checker()
+    assert map.levels.len()==3 && map.levels[2].edge==1u32
+    let uv=[0.125f32;2]
+    let (sharp,mask)=bake_sample(map,uv,0.0f32)
+    assert sharp==[0.0f32;4] && mask==[0.0f32;4]
+    let (same,_)=bake_sample(map,uv,0.252f32)
+    assert same==sharp
+    let (wrapped,_)=bake_sample(map,[-1.875f32,1.125f32],0.0f32)
+    assert wrapped==sharp
+    let (seam,_)=bake_sample(map,[0.0f32,0.125f32],0.0f32)
+    assert seam[0]==0.25f32 && seam[3]==0.5f32
+    let (whole,average)=bake_sample(map,uv,8.0f32)
+    let rms=180.0f32/255.0f32
+    assert whole[0]==rms*rms && whole[3]==128.0f32/255.0f32
+    assert average==[128.0f32/255.0f32;4]
+    let (mixed,half)=bake_sample(map,uv,std.f32.sqrt(2.0f32)*0.25f32)
+    assert std.f32.abs(mixed[0]-whole[0]*0.25f32)<1.0e-6f32
+    assert std.f32.abs(half[2]-average[2]*0.5f32)<1.0e-6f32
+}
+
+test "model_mapped_level projected footprint accounts for world scale and repeat on each channel" {
+    let p=MeshPiece{name:"grid",node:.None,material_index:0u32,material_name:"grid",
+        color:[1.0f32;4],roughness:1.0f32,metallic:1.0f32,positions:[DVec3.ZERO,DVec3.X*2.0,DVec3.Y*2.0],
+        normals:[DVec3.Z,DVec3.Z,DVec3.Z],uvs:[[0.03125f32;2],[1.03125f32,0.03125f32],[0.03125f32,1.03125f32]],
+        colors:[],joints:[],weights:[],triangles:[[0u32,1u32,2u32]],finish:.Some(art.Finish{texture:.Some(0u32),
+            repeat:4.0f32,glow:[1.0f32;3],emissive_map:.Some(0u32),relief_map:.Some(0u32)})}
+    let source=bake_surface(MeshSet{pieces:[p.clone()],rig:world.Rig.none(),keys:[],maps:[]})
+    let face=source.faces[0]
+    assert face.density==0.5f32
+    let maps:Vec<BakeMap> = [map_checker()]
+    let near=bake_paint(p,face.tri,Vec3.X,maps,0.125f32*face.density)
+    let far=bake_paint(p,face.tri,Vec3.X,maps,0.25f32*face.density)
+    assert near.color==Vec3.ZERO && near.glow==Vec3.ZERO && near.rough==0.0f32 && near.sky==0.0f32
+    let rms=180.0f32/255.0f32
+    assert far.color==Vec3.splat(rms*rms) && far.glow==far.color && far.sky==far.color.x
+    assert far.rough==128.0f32/255.0f32 && far.metal==far.rough && far.alpha==far.rough
+    p.uvs=[]
+    assert bake_density(p,face.tri)==0.0f32
 }

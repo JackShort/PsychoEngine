@@ -17,14 +17,14 @@ fn model_map_span(raw:[u8],slot:u32)->art.EncodedMaterialSpan fails {art.ArtErro
     best
 }
 
+priv fn bake_top(raw:[u8],slot:u32)->art.MaterialTile fails {pe_plugin.PluginError} {
+    let span=model_map_span(raw,slot) catch {e=>fail pe_plugin.refused("bad_texture","Stored material stream: $e","{}")}
+    art.decode_material_tile(raw,span) catch {e=>fail pe_plugin.refused("bad_texture","Stored material tile: $e","{}")}
+}
+
 priv fn bake_tiles(set:MeshSet)->Vec<art.MaterialTile> fails {pe_plugin.PluginError} {
     let tiles=Vec.with_capacity<art.MaterialTile>(set.maps.len())
-    for i in 0..set.maps.len() {
-        let raw=set.maps[i].view_of()
-        let span=model_map_span(raw,i.to_u32()) catch {e=>fail pe_plugin.refused("bad_texture","Stored material stream: $e","{}")}
-        let tile=art.decode_material_tile(raw,span) catch {e=>fail pe_plugin.refused("bad_texture","Stored material tile: $e","{}")}
-        tiles.push(move tile)
-    }
+    for i in 0..set.maps.len() {tiles.push(bake_top(set.maps[i].view_of(),i.to_u32())?)}
     tiles
 }
 
@@ -89,34 +89,12 @@ priv struct BakePaint {
 }
 
 priv fn bake_rgba(tile:art.MaterialTile,coord:[f32;2])->([f32;4],[f32;4]) {
-    let edge=tile.edge.to_u64()
-    let uv=[0.0f32;2]
-    let start=[0u64;2]
-    for k in 0..2 {
-        let x=(coord[k]-std.f32.floor(coord[k]))*edge.to_f32()+edge.to_f32()-0.5f32
-        let y=std.f32.floor(x)
-        uv[k]=x-y
-        start[k]=y.to_u64()%edge
-    }
-    let tint=[0.0f32;4]
-    let response=[0.0f32;4]
-    for y in 0..2 {
-        let h=if y==0 {1.0f32-uv[1]} else {uv[1]}
-        for x in 0..2 {
-            let factor=h*(if x==0 {1.0f32-uv[0]} else {uv[0]})
-            let i=4*((start[0]+x)%edge+edge*((start[1]+y)%edge))
-            for k in 0..4 {
-                let v=tile.color[i+k].to_f32()/255.0f32
-                tint[k]+=factor*v
-                response[k]+=factor*tile.response[i+k].to_f32()/255.0f32
-            }
-        }
-    }
+    let (tint,response)=bake_filtered(tile,coord)
     for k in 0..3 {tint[k]*=tint[k]}
     (tint,response)
 }
 
-priv fn bake_paint(p:MeshPiece,tri:[u32;3],at:Vec3,tiles:[art.MaterialTile])->BakePaint {
+priv fn bake_paint(p:MeshPiece,tri:[u32;3],at:Vec3,tiles:[BakeMap],width:f32=0.0f32)->BakePaint {
     let tex:Option<u32> = .None
     let emissive:Option<u32> = .None
     let relief:Option<u32> = .None
@@ -137,7 +115,7 @@ priv fn bake_paint(p:MeshPiece,tri:[u32;3],at:Vec3,tiles:[art.MaterialTile])->Ba
     let color=[0.0f32;4]
     for k in 0..3 {
         let v=tri[k].to_u64()
-        if v<p.uvs.len() {for j in 0..2 {uv[j]+=p.uvs[v][j]*shares[k]*repeat}}
+        if v<p.uvs.len() {for j in 0..2 {uv[j]+=p.uvs[v][j]*shares[k]}}
         if v<p.colors.len() {for j in 0..4 {color[j]+=p.colors[v][j].to_f32()*(shares[k]/255.0f32)}}
     }
     if !p.colors.is_empty() {
@@ -145,9 +123,10 @@ priv fn bake_paint(p:MeshPiece,tri:[u32;3],at:Vec3,tiles:[art.MaterialTile])->Ba
         paint.color=paint.color*tint*tint
         paint.alpha*=color[3]
     }
+    for k in 0..2 {uv[k]*=repeat}
     for tile in tiles {
         if tex==.Some(tile.slot) {
-            let (base,mask)=bake_rgba(tile,uv)
+            let (base,mask)=bake_sample(tile,uv,width*repeat)
             paint.color=paint.color*Vec3.new(base[0],base[1],base[2])
             paint.alpha*=base[3]
             paint.tilt=[(mask[0]*255.0f32-128.0f32)/127.0f32,(mask[1]*255.0f32-128.0f32)/127.0f32]
@@ -155,11 +134,11 @@ priv fn bake_paint(p:MeshPiece,tri:[u32;3],at:Vec3,tiles:[art.MaterialTile])->Ba
             paint.metal*=mask[3]
         }
         if emissive==.Some(tile.slot) {
-            let (c,_)=bake_rgba(tile,uv)
+            let (c,_)=bake_sample(tile,uv,width*repeat)
             paint.glow=paint.glow*Vec3.new(c[0],c[1],c[2])
         }
         if relief==.Some(tile.slot) {
-            let (c,_)=bake_rgba(tile,uv)
+            let (c,_)=bake_sample(tile,uv,width*repeat)
             paint.sky=c[0]
         }
     }
