@@ -26,7 +26,11 @@ impl Dice {
     fn spin(&mut self) -> Quat {
         let (u, v, w) = (self.next(), self.next() * TAU, self.next() * TAU);
         let (a, b) = ((1. - u).sqrt(), u.sqrt());
-        Quat::from_xyzw(a * v.sin(), a * v.cos(), b * w.sin(), b * w.cos()).normalize()
+        // A one-bit change in a rotated corner can change which edges the
+        // level reducer collapses. Match glam's scalar rotations on all hosts.
+        let (sv, cv) = libm::sincosf(v);
+        let (sw, cw) = libm::sincosf(w);
+        Quat::from_xyzw(a * sv, a * cv, b * sw, b * cw).normalize()
     }
 }
 /// Which solids the heap is made of, by the area they show.
@@ -84,7 +88,8 @@ pub(super) fn heap(index: usize, seed: u32, at: Vec3, radius: f32, solids: &[Sol
         let r = (ring as f32 + 0.45 * bump * (ring < rings) as u8 as f32) / rings as f32;
         let a = (side % sides) as f32 / sides as f32 * TAU + bump * 0.1;
         let drop = if ring == rings { -0.06 } else { profile(r) + bump * 0.035 };
-        Vec3::new(a.cos() * r, drop, a.sin() * r) * radius
+        let (sin, cos) = libm::sincosf(a);
+        Vec3::new(cos * r, drop, sin * r) * radius
     };
     let normal = |ring: usize, side: usize| {
         let p = point(ring, side);
@@ -131,7 +136,8 @@ pub(super) fn heap(index: usize, seed: u32, at: Vec3, radius: f32, solids: &[Sol
         let half = Vec3::new(size, size * flat, size * dice.range(0.35, 0.9)) * 0.5;
         let r = dice.next().sqrt() * if large { 0.7 } else { 1.05 };
         let a = dice.next() * TAU;
-        let place = Vec3::new(a.cos() * r, profile(r) + dice.range(-0.02, 0.05), a.sin() * r) * radius;
+        let (sin, cos) = libm::sincosf(a);
+        let place = Vec3::new(cos * r, profile(r) + dice.range(-0.02, 0.05), sin * r) * radius;
         let turn = dice.spin();
         let shade = dice.range(0.7, 1.1);
         let paint = [s.paint[0] * shade, s.paint[1] * shade, s.paint[2] * shade, s.paint[3]].map(|v| v.min(1.));
@@ -169,5 +175,34 @@ fn rubble_profile_is_independent_of_platform_powf() {
             profile(std::hint::black_box(f32::from_bits(radius))).to_bits(),
             expected
         );
+    }
+}
+
+#[test]
+fn rubble_spin_is_independent_of_host_trigonometry() {
+    // The first rotation distinguishes f64 sin rounded to f32. The other
+    // two distinguish the scalar libm kernel from Darwin's sinf.
+    for (seed, heap, turn, expected) in [
+        (
+            619,
+            0,
+            1856,
+            [0x3efd_ae29, 0xbed0_96df, 0x3f42_6af0, 0xbdde_4572],
+        ),
+        (
+            619,
+            2,
+            526,
+            [0x3f42_e3b7, 0xbe1c_d734, 0xbece_32a2, 0xbef8_173f],
+        ),
+        (
+            7703,
+            0,
+            2801,
+            [0x3e18_8dc5, 0x3f20_8934, 0xbf05_e561, 0x3f0e_c38e],
+        ),
+    ] {
+        let mut dice = Dice { seed, heap, turn };
+        assert_eq!(dice.spin().to_array().map(f32::to_bits), expected);
     }
 }
