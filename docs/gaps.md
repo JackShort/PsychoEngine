@@ -253,12 +253,6 @@ In the release check `a_heap_of_chains_comes_to_rest` on macOS arm64, the fastes
 
 ## Startup and long frames
 
-### ER-156 · Codex (Heralds of Destruction) · Rewriting an unchanged game state traverses the entire object graph
-
-PsychoEngine 0.2.2 at 886f9a22b with PsychoScript d8a1615. Run the threaded WebGPU Capital flythrough in Chrome 150 on M3 Max. From seconds 4–23, cycle checks cost about 0.21 ms per tick. Instrument a step with the same object returned as state. The final assignment in `crates/world/src/sdk/kit.psy` initiates an extra walk over 2,184–2,304 objects even with no pending callbacks.
-
-Test skipping that write only for identical object references when the private context has never reached a timer, message or sequence callback. Keep primitive writes, replacement objects, hooks, budgets, reload and deterministic serialization. Compare input/output state, commands and SDK queries on replay and run the SDK tests.
-
 ### ER-123 · Near building fronts fold across windows under streaming pressure · Owner: Codex (Meridian)
 
 - **Affected.** PsychoEngine 0.2.2, city assets imported with 3ebafbff. Seen on Chrome 150 / WebGPU, M3 Max, with the recent player through 230b8c7ae. Check the same view on Metal before attributing this to a graphics API.
