@@ -1,0 +1,107 @@
+/// A garment has one solver. Its fine display surface arrives with the
+/// matching model page and follows those same simulated positions.
+namespace pe_cloth
+
+/// A streamed mesh uses local vertex numbers. Descriptor addresses in
+/// the renderer count vertices through the whole scene.
+priv fn bind_display(sim: XpbdClothSim, n: pe_render.ModelNews, range: [u32;2],
+    capacity: u32) -> Option<(u32,WrapFitting)> {
+    let start = range[0u64].to_u64()
+    let count = range[1u64].to_u64()
+    if count == 0u64 || start+count > n.stream.indices.len() { return .None }
+    let indices = n.stream.indices[start..start+count]
+    let lo = indices[0u64]
+    let hi = lo
+    for index in indices {
+        lo = std.num.min(lo,index)
+        hi = std.num.max(hi,index)
+    }
+    if hi.to_u64() >= n.stream.vertices.len() || hi - lo >= capacity || hi > std.u32.MAX - n.vertices { return .None }
+    let .Some(wrap) = cloth_range_fitting(sim,n.stream.vertices,indices,lo.to_u64(),hi.to_u64()) else { return .None }
+    .Some((n.vertices+lo,move wrap))
+}
+
+priv const FITTED_PER_FRAME: u64 = 1024u64
+
+struct FineFitting {
+    model: u64
+    piece: u64
+    first: u32
+    fitting: WrapFitting
+}
+
+/// Queue one fitting per piece. The input stream can be released now, as
+/// only that piece's positions, normals and seam information are needed.
+pub fn LiveSurfaces.on_detail_installed(mut m: LiveSurfaces, n: pe_render.ModelNews, model: art.Model) {
+    if n.part != .Detail || m.fabric.is_empty() { return }
+    let .Some(d) = model.detail else { return }
+    if d.page != n.page { return }
+    let model_slot = n.slot
+    m.fitting.retain(|f| f.model != model_slot)
+    let seen = Vec.filled<bool>(d.ranges.len(),false)
+    let queued = Vec.filled<bool>(d.ranges.len(),false)
+    for i in 0u64..m.fabric.len() {
+        if m.fabric[i].model != n.slot { continue }
+        let .Some(fine) = m.fabric[i].fine else { continue }
+        let key = m.bindings[fine]
+        let piece = key.piece
+        if piece >= d.ranges.len() { continue }
+        if !seen[piece] {
+            seen[piece] = true
+            let fitted = bind_display(m.fabric[i].surface.sim,n,d.ranges[piece],key.count)
+            if move fitted is .Some((first,fitting)) {
+                m.fitting.push(FineFitting { model: model_slot, piece, first, fitting: move fitting })
+                queued[piece] = true
+            }
+        }
+        m.fabric[i].fine_samples.clear()
+        if m.fabric[i].detail_slot is .Some(_) { m.fabric[i].retire_detail = true }
+        m.fabric[i].detail_slot = .None
+        if !queued[piece] { m.skipped += 1u64 }
+    }
+}
+
+/// Every placement of this piece uses the same binding and its own bank.
+priv fn LiveSurfaces.publish_fitting(mut m: LiveSurfaces, move f: FineFitting) {
+    let model = f.model
+    let piece = f.piece
+    let first = f.first
+    let wrap = f.fitting.finish()
+    let slot = m.wraps.len()
+    for i in 0u64..m.wrap_keys.len() {
+        if m.wrap_keys[i] == (model,piece) { slot = i; break }
+    }
+    if slot == m.wraps.len() {
+        m.wrap_keys.push((model,piece))
+        m.wraps.push(move wrap)
+    } else {
+        m.wraps[slot] = move wrap
+    }
+    if m.device.programs is .Some(_) { m.device.refresh.push(slot) }
+    for i in 0u64..m.fabric.len() {
+        if m.fabric[i].model != model { continue }
+        let .Some(fine) = m.fabric[i].fine else { continue }
+        if m.bindings[fine].piece != piece { continue }
+        m.fabric[i].detail_slot = .Some(slot)
+        m.fabric[i].detail_base = first
+    }
+}
+
+/// Live frames keep the coarse simulated surface until all fine pieces of
+/// the model are ready. Film and explicit advance finish every fitting now.
+pub fn LiveSurfaces.fit_fine(mut m: LiveSurfaces, mut models: [pe_render.DrawModel], offline: bool) {
+    while !m.fitting.is_empty() {
+        if !offline && !m.fitting[0u64].fitting.advance(FITTED_PER_FRAME) { break }
+        let fit = try { m.fitting.remove(0u64)? } catch { _ => break }
+        m.publish_fitting(move fit)
+        if !offline { break }
+    }
+    for i in 0u64..m.fabric.len() {
+        let model = m.fabric[i].model
+        if model < models.len() { models[model].fitting = false }
+    }
+    for i in 0u64..m.fitting.len() {
+        let model = m.fitting[i].model
+        if model < models.len() { models[model].fitting = true }
+    }
+}

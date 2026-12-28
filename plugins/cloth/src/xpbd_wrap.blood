@@ -332,17 +332,33 @@ priv fn WrapBinder.seat(b: WrapBinder, tri: u32, p: pe_math.Vec3, normal: pe_mat
     }
 }
 
-/// Bind a fine display mesh onto a coarse simulated cloth mesh (`cloth_wrap.rs::Wrap::bind`).
-/// Vertices at the same quantized 0.1 mm position share one coarse triangle so UV/normal seams stay closed.
+/// Only the positions and normals used by this piece outlive its streamed page.
+struct WrapPoint {
+    position: pe_math.Vec3
+    normal: pe_math.Vec3
+    used: bool
+}
+
+struct WrapFitting {
+    binder: WrapBinder
+    free: Vec<f32>
+    points: Vec<WrapPoint>
+    at: std.Map<(i64,i64,i64),u32>
+    places: Vec<u32>
+    shared_face: Vec<pe_math.Vec3>
+    shared_tri: Vec<u32>
+    seats: Vec<ClothWrapSeat>
+}
+
 @deterministic
-pub fn ClothWrap.bind(
+fn WrapFitting.new(
     rest: [pe_math.Vec3],
     triangles: [[u32; 3]],
     pinned: [bool],
     fine_pos: [pe_math.Vec3],
     fine_norm: [pe_math.Vec3],
     used: [bool],
-) -> Option<ClothWrap> {
+) -> Option<WrapFitting> {
     let turned = Vec.with_capacity<[u32; 3]>(triangles.len())
     for ti in 0u64..triangles.len() {
         let t = triangles[ti]
@@ -361,62 +377,100 @@ pub fn ClothWrap.bind(
         free.push(if is_pin { 0.0f32 } else { 1.0f32 })
     }
 
-    let n_fine = fine_pos.len()
-    let at = pe_codec.SortedMap.new<u32>()
-    let places = Vec.with_capacity<u32>(n_fine)
-    let shared_face = Vec.new<pe_math.Vec3>()
-    let shared_tri = Vec.new<u32>()
-
-    for i in 0u64..n_fine {
-        if i >= used.len() || !used[i] {
-            places.push(CLOTH_WRAP_NONE)
-            continue
-        }
-        let p = fine_pos[i]
-        let n_raw = if i < fine_norm.len() { fine_norm[i] } else { pe_math.Vec3.unit_z() }
-        let nl = vec_len(n_raw)
-        let n = if nl > 1.0e-7f32 { n_raw.scale(1.0f32 / nl) } else { pe_math.Vec3.unit_z() }
-        let kx = std.f32.round(p.x * 1.0e4f32).to_i64()
-        let ky = std.f32.round(p.y * 1.0e4f32).to_i64()
-        let kz = std.f32.round(p.z * 1.0e4f32).to_i64()
-        let key = "${kx}:${ky}:${kz}"
-        let place = match at.get_cloned(key) {
-            .Some(pl) => pl
-            .None => {
-                let pl = shared_face.len().to_u32()
-                let _ = at.insert(move key, pl)
-                shared_face.push(pe_math.Vec3.zero())
-                shared_tri.push(CLOTH_WRAP_NONE)
-                pl
-            }
-        }
-        shared_face[place.to_u64()] = shared_face[place.to_u64()].add(n)
-        places.push(place)
+    let count = fine_pos.len()
+    let points = Vec.with_capacity<WrapPoint>(count)
+    for i in 0u64..count {
+        let n = if i < fine_norm.len() { fine_norm[i] } else { pe_math.Vec3.unit_z() }
+        let length = vec_len(n)
+        points.push(WrapPoint {
+            position: fine_pos[i]
+            normal: if length > 1.0e-7f32 { n.scale(1.0f32/length) } else { pe_math.Vec3.unit_z() }
+            used: i < used.len() && used[i]
+        })
     }
-
-    let seats = Vec.with_capacity<ClothWrapSeat>(n_fine)
-    for i in 0u64..n_fine {
-        if i >= used.len() || !used[i] {
-            seats.push(ClothWrapSeat { triangle: CLOTH_WRAP_NONE, foot: [0u16; 2], lift_normal: [0u16; 6] })
-            continue
-        }
-        let p = fine_pos[i]
-        let n_raw = if i < fine_norm.len() { fine_norm[i] } else { pe_math.Vec3.unit_z() }
-        let nl = vec_len(n_raw)
-        let n = if nl > 1.0e-7f32 { n_raw.scale(1.0f32 / nl) } else { pe_math.Vec3.unit_z() }
-        let pl = places[i].to_u64()
-        if shared_tri[pl] == CLOTH_WRAP_NONE {
-            shared_tri[pl] = binder.choose(p, shared_face[pl])
-        }
-        seats.push(binder.seat(shared_tri[pl], p, n))
-    }
-
-    .Some(ClothWrap {
-        triangles: move binder.triangles
-        nodes: free.len()
-        free: move free
-        seats: move seats
+    .Some(WrapFitting {
+        binder: move binder, free: move free, points: move points
+        at: std.Map.new<(i64,i64,i64),u32>(), places: Vec.with_capacity<u32>(count)
+        shared_face: [], shared_tri: [], seats: Vec.with_capacity<ClothWrapSeat>(count)
     })
+}
+
+/// Group coincident vertices before any triangle choice, including splits
+/// across frame boundaries. The shared normal keeps the seam closed.
+@deterministic
+fn WrapFitting.advance(mut f: WrapFitting, vertices: u64) -> bool {
+    let count = f.points.len()
+    let from = f.places.len()
+    if from < count {
+        // Looking up a shared place is cheaper than a triangle search.
+        let budget = std.num.min(vertices, count)*8u64
+        let end = from + std.num.min(count-from,budget)
+        for i in from..end {
+            if !f.points[i].used {
+                f.places.push(CLOTH_WRAP_NONE)
+                continue
+            }
+            let p = f.points[i].position
+            let key = (std.f32.round(p.x*1.0e4f32).to_i64(),
+                       std.f32.round(p.y*1.0e4f32).to_i64(),
+                       std.f32.round(p.z*1.0e4f32).to_i64())
+            let place = match f.at.lookup(key) {
+                .Some(pl) => pl
+                .None => {
+                    let pl = f.shared_face.len().to_u32()
+                    let _ = f.at.insert(key,pl)
+                    f.shared_face.push(pe_math.Vec3.zero())
+                    f.shared_tri.push(CLOTH_WRAP_NONE)
+                    pl
+                }
+            }
+            let pl = place.to_u64()
+            f.shared_face[pl] = f.shared_face[pl].add(f.points[i].normal)
+            f.places.push(place)
+        }
+        if count > vertices { return false }
+    }
+    let next = f.seats.len()
+    let end = next + std.num.min(count-next,vertices)
+    for i in next..end {
+        if f.places[i] == CLOTH_WRAP_NONE {
+            f.seats.push(ClothWrapSeat { triangle: CLOTH_WRAP_NONE, foot: [0u16; 2], lift_normal: [0u16; 6] })
+            continue
+        }
+        let p = f.points[i].position
+        let pl = f.places[i].to_u64()
+        if f.shared_tri[pl] == CLOTH_WRAP_NONE {
+            f.shared_tri[pl] = f.binder.choose(p,f.shared_face[pl])
+        }
+        f.seats.push(f.binder.seat(f.shared_tri[pl],p,f.points[i].normal))
+    }
+    f.seats.len() == count
+}
+
+@deterministic
+fn WrapFitting.finish(move f: WrapFitting) -> ClothWrap {
+    let _ = f.advance(f.points.len())
+    ClothWrap {
+        triangles: move f.binder.triangles
+        nodes: f.free.len()
+        free: move f.free
+        seats: move f.seats
+    }
+}
+
+/// Bind a fine display mesh onto a coarse simulated cloth mesh (`cloth_wrap.rs::Wrap::bind`).
+/// Vertices at the same quantized 0.1 mm position share one coarse triangle so UV/normal seams stay closed.
+@deterministic
+pub fn ClothWrap.bind(
+    rest: [pe_math.Vec3],
+    triangles: [[u32; 3]],
+    pinned: [bool],
+    fine_pos: [pe_math.Vec3],
+    fine_norm: [pe_math.Vec3],
+    used: [bool],
+) -> Option<ClothWrap> {
+    let .Some(fit) = WrapFitting.new(rest,triangles,pinned,fine_pos,fine_norm,used) else { return .None }
+    .Some(fit.finish())
 }
 
 pub fn ClothWrap.len(w: ClothWrap) -> u64 { w.seats.len() }

@@ -162,6 +162,32 @@ pub fn LivingModels.send_motion(mut l: LivingModels, mut k: Keeper, index: u64, 
     write_bank(mut l,mut k,now,samples) catch {
         _ => return .Err("failed to upload current surface")
     }
+    l.publish_motion(mut k, index, epoch, first, now, old)
+}
+
+/// Storage used by a compute pass to write the same displacement banks
+/// as CPU motion. Obtain the offset from gpu_motion before dispatch.
+pub fn LivingModels.motion_buffer(l: LivingModels) -> pe_gpu_abi.Buffer { l.table.buffer }
+
+/// Publish the destination for a full GPU update in 32-bit words.
+/// The caller writes two vec4 values per vertex before the next draw.
+pub fn LivingModels.gpu_motion(mut l: LivingModels, mut k: Keeper, index: u64, epoch: u32,
+    first: u32, count: u32, cut: bool) -> Result<u32,str> {
+    if index >= l.motion.len() { return .Err("unknown vertex motion stream") }
+    let row = l.motion[index]
+    if count == 0u32 || count > row.binding.count || count.to_u64() * 32u64 > row.bank.to_u64() {
+        return .Err("deformed surface exceeds its reserved range")
+    }
+    let current = epoch & 1u32
+    let now = row.start + row.bank*current
+    let old = if cut || !row.sent { now } else { row.start + row.bank*(1u32-current) }
+    l.publish_motion(mut k, index, epoch, first, now, old)?
+    .Ok(now/4u32)
+}
+
+priv fn LivingModels.publish_motion(mut l: LivingModels, mut k: Keeper, index: u64, epoch: u32,
+    first: u32, now: u32, old: u32) -> Result<(),str> {
+    let row = l.motion[index]
     let words = [first,now/4u32,old/4u32,row.slab,1u32,0x3f800000u32,0x3f800000u32,std.f32.to_bits(row.binding.travel)]
     let header = Vec.with_capacity<u8>(32u64)
     for w in words { push_word(mut header,w) }
@@ -176,7 +202,7 @@ pub fn LivingModels.send_motion(mut l: LivingModels, mut k: Keeper, index: u64, 
     one.pose = 0x8000000000000000u64 | epoch.to_u64()
     l.posed.pieces[row.piece] = one
     l.motion[index].sent = true
-    l.motion[index].parity = current
+    l.motion[index].parity = epoch & 1u32
     l.motion[index].submitted = epoch
     .Ok(())
 }
@@ -203,4 +229,45 @@ pub fn deformation_budget(c: SceneCast, poses: [PoseModel], deltas: u64, binding
 
 pub fn Painter.show_strands(t: Painter, p: Picture) -> bool {
     !t.is_hair_tying() && p.resolved_shading(t.smooth,t.drawn[1u64].to_f32()).has(SHADE_STRANDS)
+}
+
+@derive(Copy)
+struct MotionHit { piece: u64, px: f32, high: bool }
+
+/// Use the same two thresholds as visual.rs. Once active, a garment
+/// keeps moving until its width drops below 24 pixels.
+fn drapes(across: f32, before: bool) -> bool {
+    across >= (if before { 24.0f32 } else { 32.0f32 })
+}
+
+/// Enable only for live presentation jobs that run after list preparation.
+/// Films and offline stepping retain their unconditional motion updates.
+pub fn LivingModels.gate_motion(mut l: LivingModels, enabled: bool) {
+    l.posed.motion_gate = enabled
+    l.posed.motion_hits.clear()
+}
+
+priv fn LivingModels.motion_hit(l: LivingModels, index: u64) -> Option<MotionHit> {
+    if index >= l.motion.len() || !l.posed.motion_gate { return .None }
+    let piece = l.motion[index].piece
+    for hit in l.posed.motion_hits { if hit.piece == piece { return .Some(hit) } }
+    .None
+}
+
+/// Width in this frame, shared by both display levels of a submitted piece.
+pub fn LivingModels.motion_pixels(l: LivingModels, index: u64) -> Option<f32> {
+    let .Some(hit) = l.motion_hit(index) else { return .None }
+    .Some(hit.px)
+}
+
+pub fn LivingModels.motion_detail(l: LivingModels, index: u64) -> bool {
+    let .Some(hit) = l.motion_hit(index) else { return false }
+    hit.high
+}
+
+test "cloth gates retain the active pose across the detail threshold" {
+    assert !drapes(31.999f32, false)
+    assert drapes(32.0f32, false)
+    assert drapes(24.0f32, true)
+    assert !drapes(23.999f32, true)
 }

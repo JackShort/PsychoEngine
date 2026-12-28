@@ -454,6 +454,17 @@ pub fn Painter.draw_with_stages(
     how: Onset,
     on_stage: |pe_plugin.RenderStage, PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
 ) -> gpu.Fence fails { KeepError, ShaderError, MaterialGroupError, pe_gpu_abi.AbiError } {
+    t.draw_deformed(mut k,p,how,on_stage,{ mut _l: LivingModels, mut _k: Keeper => true })?
+}
+
+fn Painter.draw_deformed(
+    mut t: Painter,
+    mut k: Keeper,
+    p: Picture,
+    how: Onset,
+    on_stage: |pe_plugin.RenderStage, PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+    on_deform: |mut LivingModels, mut Keeper| -> bool,
+) -> gpu.Fence fails { KeepError, ShaderError, MaterialGroupError, pe_gpu_abi.AbiError } {
     let prepare_ns = world.profile_clock_ns()
     t.extras.last_stage_mask = 0u32
     t.extras.last_passes.clear()
@@ -663,6 +674,10 @@ pub fn Painter.draw_with_stages(
     }
     // Stage 1: VertexDeform (cloth/hair/morph compute plugins)
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.VertexDeform.ordinal()
+    if !t.scene.is_empty() && !t.scene[0u64].living.is_empty() {
+        if !on_deform(mut t.scene[0u64].living[0u64],mut k) { fail pe_gpu_abi.AbiError.InvalidLayout }
+        t.scene[0u64].living[0u64].deform(mut e)
+    }
     on_stage(.VertexDeform, t.make_stage_ctx(.VertexDeform, t.canvas.painted, t.canvas.color, t.drawn, turn), mut e, mut k.dev)
 
     if !secondary {
@@ -1543,7 +1558,18 @@ pub fn Painter.next_with_stages(
     how: Onset,
     on_stage: |pe_plugin.RenderStage, PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
 ) -> Result<gpu.Fence, str> {
-    let sent = t.draw_with_stages(mut k, p, how, on_stage) catch {
+    t.next_deformed(mut k,p,how,on_stage,{ mut _l: LivingModels, mut _k: Keeper => true })
+}
+
+fn Painter.next_deformed(
+    mut t: Painter,
+    mut k: Keeper,
+    p: Picture,
+    how: Onset,
+    on_stage: |pe_plugin.RenderStage, PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+    on_deform: |mut LivingModels, mut Keeper| -> bool,
+) -> Result<gpu.Fence, str> {
+    let sent = t.draw_deformed(mut k,p,how,on_stage,on_deform) catch {
         KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
         KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
         ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")

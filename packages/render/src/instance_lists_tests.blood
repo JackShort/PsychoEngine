@@ -1828,3 +1828,38 @@ test "stationary shadow masks match testing every active cascade for every subse
         }
     }
 }
+
+test "cloth gates record submitted surfaces and drop hidden and distant wearers" {
+    let b = PieceBounds { lo: pe_math.vec3(-1.0f32, -1.0f32, -0.1f32), hi: pe_math.vec3(1.0f32, 1.0f32, 0.1f32) }
+    let piece = ModelPiece { first: 0u32, count: 6u32, rest: b, posed: true, skinned: true }
+    let model = DrawModel { pieces: [piece], glass: [], steps: [], rigged: true, base: .Some(0u32) }
+    let actor = SceneActor {
+        tag: 1u32, state: .Some(0u32), posed: .Some(0u32)
+        parts: [ActorPart.new(0u32, pe_math.Mat4.identity(), [PiecePaint {}])]
+    }
+    let lists = InstanceLists.new([move model], [move actor])
+    let eye = pe_math.vec3(0.0f32, 0.0f32, 12.0f32)
+    let clip = pe_math.Mat4.perspective_infinite_reverse_rh(0.8f32, 1.5f32, 0.1f32)
+        .mul_mat4(pe_math.Mat4.look_at_rh(eye, pe_math.Vec3.zero(), pe_math.Vec3.unit_y()))
+    let row = PosedPiece {
+        place: pe_math.Mat4.identity(), bounds: b, joints: 1u32, part: 1u32
+        simulated: true, morph: 0x80000100u32
+    }
+    for i in 0u32..5u32 {
+        let state = ActorState { known: true, visible: i != 1u32 }
+        let px = if i < 2u32 { 500.0f32 } else { 10.0f32 }
+        lists.frame.sight.look([ListView { eye, clip, px, compact: true }])
+        lists.frame.motion_gate = i != 4u32
+        lists.frame.filming = i == 3u32
+        lists.frame.keyed = true
+        lists.frame.picture = i + 1u32
+        lists.frame.reset = i == 0u32
+        lists.prepare([state], [row])
+        let hits: view Vec<MotionHit> = lists.groups[0u64].lists.motion_hits
+        if i == 0u32 || i == 3u32 {
+            assert hits.len() == 1u64 && hits[0u64].piece == 0u64 && !hits[0u64].high
+            if i == 0u32 { assert hits[0u64].px >= 32.0f32 }
+        } else { assert hits.is_empty() }
+        if i != 1u32 { assert lists.stats.skinned > 0u32 }
+    }
+}

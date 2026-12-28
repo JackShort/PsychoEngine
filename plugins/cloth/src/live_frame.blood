@@ -38,6 +38,7 @@ priv fn LiveSurfaces.rebase(mut m: LiveSurfaces, origin: pe_math.Vec3) {
     for i in 0u64..m.fabric.len() {
         if !m.fabric[i].active { continue }
         m.fabric[i].surface.sim.shift(by)
+        m.fabric[i].stand_in.shift(by)
         m.fabric[i].prior = shift.mul_mat4(m.fabric[i].prior)
     }
     for i in 0u64..m.grooms.len() {
@@ -64,11 +65,16 @@ fn HairStrandGroomSim.displacements(sim: HairStrandGroomSim, ties: HairTies, mut
     }
 }
 
-fn wrapped_surface(sim: XpbdClothSim, wrap: ClothWrap, root: pe_math.Mat4, mut out: Vec<[f32;4]>) {
+fn wrapped_surface(sim: XpbdClothSim, wrap: ClothWrap, root: pe_math.Mat4, mut out: Vec<[f32;4]>,
+    wraps: [ClothWrap], detail: Option<u64>, mut fine: Vec<[f32;4]>) {
     let rest = [root.transform_point3(p) for p in sim.rest_positions]
     let bind = wrap.pose(move rest, |_:u64| true)
     let live = wrap.pose(sim.positions.clone(), |i:u64| sim.triangle_active[i])
-    wrap.apply(live,bind,cloth_wrap_scale(root),mut out)
+    let scale = cloth_wrap_scale(root)
+    wrap.apply(live,bind,scale,mut out)
+    // Both garments use the same welded topology and orientation. Reuse
+    // the two normal fields instead of taking a second simulation step.
+    if detail is .Some(slot) { wraps[slot].apply(live, bind, scale, mut fine) } else { fine.clear() }
 }
 
 priv fn FabricMotion.update(mut e: FabricMotion, a: world.Arcade, index: world.Nearby, living: pe_render.LivingModels,
@@ -88,7 +94,16 @@ priv fn FabricMotion.update(mut e: FabricMotion, a: world.Arcade, index: world.N
     e.surface.sim.set_colliders(move local, reset)
     let near = gather_around_view(a.physics, index, .Some(a.terrain), clock.tick, e.owners, root, e.reach, e.surface.sim.around)
     e.surface.sim.around.follow(move near, reset)
-    if reset {
+    if e.computed {
+        e.gpu_time = e.surface.sim.time
+        if reset {
+            e.stand_in.reset(root)
+            e.surface.sim.time = 0.0f32
+        } else {
+            e.stand_in.step(root,e.surface.sim.params,e.surface.sim.colliders,e.surface.sim.around,e.gpu_time,dt)
+            e.surface.sim.time += dt
+        }
+    } else if reset {
         if clock.film { e.surface.sim.mend([]) }
         e.surface.sim.reset(root)
         if clock.film { e.surface.sim.time = clock.seconds_in_level }
@@ -96,9 +111,36 @@ priv fn FabricMotion.update(mut e: FabricMotion, a: world.Arcade, index: world.N
         e.surface.sim.set_root_transform(root)
         e.surface.sim.step(dt)
     }
-    if !clock.film { e.stand_in.follow(root, e.surface.sim.positions) }
+    if !clock.film && !e.computed { e.stand_in.follow(root, e.surface.sim.positions) }
     e.prior = root
     e.active = true
+}
+
+/// One solver owns its cloth, contact history and displacement bank.
+/// Poses and surroundings remain immutable until the scoped work joins.
+/// A single garment still solves in its original order on a single thread.
+priv fn prepare_fabric(mut rows: [FabricMotion], wraps: [ClothWrap], a: world.Arcade, nearby: world.Nearby,
+    living: pe_render.LivingModels, clock: PresentationTime, dt: f32, gust: pe_math.Vec3, reset: bool) {
+    pe_codec.PreparePool.par_chunks_mut<FabricMotion>(mut rows, 1u64, |_: u64, mut set: [FabricMotion]| {
+        for i in 0u64..set.len() {
+            let .Some(root) = living.motion_root(set[i].index) else {
+                set[i].active = false
+                continue
+            }
+            let jump = root.w_axis.truncate().distance(set[i].prior.w_axis.truncate())
+            let device = set[i].accelerated && !clock.film && !clock.advance
+            let first = reset || device != set[i].computed || !set[i].active || (clock.step is .None && clock.cut && jump > 1.5f32)
+            set[i].computed = device
+            set[i].restart = first
+            set[i].update(a, nearby, living, root, clock, dt, gust, first)
+            if clock.advance || device { continue }
+            let samples = std.mem.replace(mut set[i].samples, Vec.new<[f32;4]>())
+            let fine = std.mem.replace(mut set[i].fine_samples, Vec.new<[f32;4]>())
+            wrapped_surface(set[i].surface.sim, set[i].surface.wrap, root, mut samples, wraps, set[i].detail_slot, mut fine)
+            set[i].samples = move samples
+            set[i].fine_samples = move fine
+        }
+    })
 }
 
 priv fn presentation_lag(origin: pe_math.Vec3) -> f32 {
@@ -110,7 +152,12 @@ priv fn presentation_lag(origin: pe_math.Vec3) -> f32 {
 pub fn LiveSurfaces.present(mut m: LiveSurfaces, mut living: pe_render.LivingModels,
     mut k: pe_render.Keeper, a: world.Arcade, clock: PresentationTime) -> Result<(),str> {
     if !m.active() { return .Ok(()) }
+    living.vertex_jobs.clear()
+    m.device.pending = false
+    let shift = clock.origin.sub(m.origin)
     m.rebase(clock.origin)
+    m.device.active = 0u64
+    if !clock.film && !clock.advance { m.install_fittings(mut living,mut k)? }
     let gust = pe_math.Vec3.new(0.9325048f32,0.0f32,0.3611576f32).scale(clock.wind*4.0f32)
     let prior = m.at ?? clock.seconds
     let reset = clock.reset || m.at is .None || (clock.step is .None && (clock.seconds < prior || clock.seconds-prior > 1.0f32))
@@ -122,23 +169,42 @@ pub fn LiveSurfaces.present(mut m: LiveSurfaces, mut living: pe_render.LivingMod
         if m.frame == 0xffffffffu32 { m.frame = 1u32 } else { m.frame += 1u32 }
     }
     let nearby = fabric_candidates(a.physics, !m.fabric.is_empty())
+    prepare_fabric(mut m.fabric.slice_mut(0u64, m.fabric.len()), m.wraps, a, nearby, living, clock, dt, gust, reset)
+    // Vertex banks and commands belong to the render owner. Publish the
+    // completed displacements in discovery order, including retirements.
     for i in 0u64..m.fabric.len() {
         let index = m.fabric[i].index
-        let .Some(root) = living.motion_root(index) else {
-            m.fabric[i].active = false
+        // A replaced page may have a different base or span. Its first
+        // sample must never refer to the retired page's previous bank.
+        if m.fabric[i].retire_detail {
+            if m.fabric[i].fine is .Some(fine) { living.retire_motion(fine) }
+            m.fabric[i].retire_detail = false
+        }
+        if !m.fabric[i].active {
             living.retire_motion(index)
+            if m.fabric[i].fine is .Some(fine) { living.retire_motion(fine) }
             continue
         }
-        let jump = root.w_axis.truncate().distance(m.fabric[i].prior.w_axis.truncate())
-        let first = reset || !m.fabric[i].active || (clock.step is .None && clock.cut && jump > 1.5f32)
-        m.fabric[i].update(a,nearby,living,root,clock,dt,gust,first)
         m.active_cloth += 1u64
         if clock.advance { continue }
-        let samples = std.mem.replace(mut m.fabric[i].samples, Vec.new<[f32;4]>())
-        wrapped_surface(m.fabric[i].surface.sim,m.fabric[i].surface.wrap,root,mut samples)
-        m.fabric[i].samples = move samples
-        living.send_motion(mut k,index,m.frame,m.bindings[index].first,m.fabric[i].samples,first || clock.cut)?
+        let cut = m.fabric[i].restart || clock.cut
+        if m.fabric[i].computed {
+            m.fabric[i].coarse_word = living.gpu_motion(mut k,index,m.frame,m.bindings[index].first,
+                m.fabric[i].surface.wrap.len().to_u32(),cut)?
+            if m.fabric[i].fine is .Some(fine) && m.fabric[i].detail_slot is .Some(slot) {
+                m.fabric[i].detail_word = living.gpu_motion(mut k,fine,m.frame,m.fabric[i].detail_base,
+                    m.wraps[slot].len().to_u32(),cut)?
+            } else if m.fabric[i].fine is .Some(fine) { living.retire_motion(fine) }
+            m.device.pending = true
+            continue
+        }
+        living.send_motion(mut k, index, m.frame, m.bindings[index].first, m.fabric[i].samples, cut)?
+        if m.fabric[i].fine is .Some(fine) && !m.fabric[i].fine_samples.is_empty() {
+            living.send_motion(mut k, fine, m.frame, m.fabric[i].detail_base, m.fabric[i].fine_samples, cut)?
+        }
     }
+    m.device.shift = shift
+    m.device.dt = dt
     let lag = presentation_lag(clock.origin)
     for i in 0u64..m.grooms.len() {
         let index = m.grooms[i].index
@@ -179,11 +245,16 @@ pub fn LiveSurfaces.write_report(m: LiveSurfaces, mut w: std.json.Writer) {
         limbs += c.limbs.len()
         tears += c.surface.sim.torn_edge_count()
         vertices += c.surface.unique.len()
-        for wrap in c.detail { fine += wrap.len() }
+        if c.detail_slot is .Some(slot) { fine += m.wraps[slot].len() }
     }
     for g in m.grooms { if g.active { vertices += m.ties[g.ties].bindings.len() } }
     w.begin_object()
     w.field_u64("activeCloth", m.active_cloth)
+    w.field_u64("gpuCloth", m.device.active)
+    w.field_u64("gpuAttachments", m.device.attachments)
+    w.field_u64("gpuDispatches", m.device.dispatches)
+    w.field_u64("gpuBytes", m.device.bytes)
+    w.field_bool("gpuFallback", m.device.failed)
     w.field_u64("activeGrooms", m.active_hair)
     w.field_u64("clothCount", m.cloth_count())
     w.field_u64("groomCount", m.hair_count())
@@ -201,7 +272,9 @@ pub fn LiveSurfaces.write_report(m: LiveSurfaces, mut w: std.json.Writer) {
 /// Offline consumers sample the exact banks rendered by the camera.
 pub fn LiveSurfaces.samples(m: LiveSurfaces, index: u64) -> Option<view Vec<[f32;4]>> from { m } {
     for i in 0u64..m.fabric.len() {
-        if m.fabric[i].active && m.fabric[i].index == index { return .Some(m.fabric[i].samples) }
+        if !m.fabric[i].active || m.fabric[i].computed { continue }
+        if m.fabric[i].index == index { return .Some(m.fabric[i].samples) }
+        if m.fabric[i].fine == .Some(index) && !m.fabric[i].fine_samples.is_empty() { return .Some(m.fabric[i].fine_samples) }
     }
     for i in 0u64..m.grooms.len() {
         if m.grooms[i].active && m.grooms[i].index == index { return .Some(m.grooms[i].samples) }

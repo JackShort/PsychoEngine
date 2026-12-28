@@ -3,6 +3,11 @@
 namespace pe_cloth
 
 struct FabricMotion {
+    accelerated: bool = false
+    computed: bool = false
+    gpu_time: f32 = 0.0f32
+    coarse_word: u32 = 0u32
+    detail_word: u32 = 0u32
     surface: ClothSurface
     index: u64
     model: u64
@@ -18,9 +23,12 @@ struct FabricMotion {
     stand_in: StandIn
     prior: pe_math.Mat4 = pe_math.Mat4.identity()
     active: bool = false
+    restart: bool = false
     fine: Option<u64> = .None
-    detail: Vec<ClothWrap> = []
+    detail_slot: Option<u64> = .None
+    fine_samples: Vec<[f32;4]> = []
     detail_base: u32 = 0u32
+    retire_detail: bool = false
 }
 
 struct GroomMotion {
@@ -34,8 +42,13 @@ struct GroomMotion {
 }
 
 pub struct LiveSurfaces {
+    device: ClothDevice = ClothDevice {}
     pub bindings: Vec<pe_render.VertexMotion> = []
     fabric: Vec<FabricMotion> = []
+    /// One immutable fitting per loaded model piece. Each wearer has its own pose.
+    wraps: Vec<ClothWrap> = []
+    wrap_keys: Vec<(u64,u64)> = []
+    fitting: Vec<FineFitting> = []
     grooms: Vec<GroomMotion> = []
     ties: Vec<HairTies> = []
     pub budget: u64 = 0u64
@@ -184,5 +197,24 @@ pub fn LiveSurfaces.discover(project: world.Project, cast: pe_render.SceneCast, 
         }
     }
     out.find_limbs(project,cast,cat,stream,config,clusters)
+    out.reserve_fine(cat)
     move out
+}
+
+/// Give placed garments priority over extra detail. Once a piece gets
+/// a bank, later page arrivals cannot change any earlier address.
+fn LiveSurfaces.reserve_fine(mut m: LiveSurfaces, cat: art.Catalogue) {
+    for i in 0u64..m.fabric.len() {
+        let model: view art.Model = cat.models[m.fabric[i].model]
+        let .Some(d) = model.detail else { continue }
+        let key = m.bindings[m.fabric[i].index]
+        if key.piece >= d.ranges.len() { continue }
+        let corners = d.ranges[key.piece][1u64]
+        if corners == 0u32 { continue }
+        key.fine = true
+        key.first = 0u32
+        key.count = if model.detail_vertex_count > 0u32 { std.num.min(model.detail_vertex_count, corners) } else { corners }
+        let slot = m.register(key)
+        m.fabric[i].fine = slot
+    }
 }

@@ -524,10 +524,29 @@ pub fn PackHead.read(words: [u32]) -> Option<PackHead> {
     PackHead.read_at(words, 0u64)
 }
 
+/// The 9-bit tangent codes use the same 512 directions in every group
+/// (visual/pack.rs, Head::vertex). Keep them local to this decode, so
+/// concurrent pages share no mutable state. A sine and cosine cannot
+/// both be zero, including at the two endpoints of a complete turn.
+priv struct PackDirections {
+    pairs: [[f32; 2]; 512] = [[0.0f32; 2]; 512]
+}
+
+@inline
+@deterministic
+priv fn PackDirections.way(mut d: PackDirections, idx: i32) -> (f32, f32) {
+    let k = idx.to_u64()
+    let pair = d.pairs[k]
+    if pair[0u64] != 0.0f32 || pair[1u64] != 0.0f32 { return (pair[0u64], pair[1u64]) }
+    let (s, c) = std.f32.sin_cos(idx.to_f32() / PACK_TURNS.to_f32() * pe_math.TAU_F32)
+    d.pairs[k] = [s, c]
+    (s, c)
+}
+
 @inline(always)
 @overflow(wrap)
 @deterministic
-priv fn pack_head_vertex(h: PackHead, r: [i32; 21]) -> ModelVertex {
+priv fn pack_head_vertex(h: PackHead, r: [i32; 21], mut directions: PackDirections) -> ModelVertex {
     let normal: [i8; 4] = [
         (r[9u64] - 128i32).to_i8(),
         (r[10u64] - 128i32).to_i8(),
@@ -539,7 +558,7 @@ priv fn pack_head_vertex(h: PackHead, r: [i32; 21]) -> ModelVertex {
     } else {
         let (a, b) = pack_across(normal)
         let idx = ((r[PACK_TANGENT] - 1i32) >> 1i32) & 511i32
-        let (sin_v, cos_v) = std.f32.sin_cos(idx.to_f32() / PACK_TURNS.to_f32() * pe_math.TAU_F32)
+        let (sin_v, cos_v) = directions.way(idx)
         let t = a.scale(cos_v).add(b.scale(sin_v)).scale(127.0f32)
         let sign: i8 = if ((r[PACK_TANGENT] - 1i32) & 1i32) != 0i32 { -127i8 } else { 127i8 }
         [art_round_f32(t.x).to_i8(), art_round_f32(t.y).to_i8(), art_round_f32(t.z).to_i8(), sign]
@@ -562,7 +581,7 @@ priv fn pack_head_vertex(h: PackHead, r: [i32; 21]) -> ModelVertex {
 @inline(always)
 @overflow(wrap)
 @deterministic
-priv fn pack_head_unpack_into(h: PackHead, words: [u32], mut dst: [ModelVertex], dst_off: u64) {
+priv fn pack_head_unpack_into(h: PackHead, words: [u32], mut dst: [ModelVertex], dst_off: u64, mut directions: PackDirections) {
     let count = h.count
     let act_ch: [u64; 21] = [0u64; 21]
     let act_w: [u32; 21] = [0u32; 21]
@@ -580,7 +599,7 @@ priv fn pack_head_unpack_into(h: PackHead, words: [u32], mut dst: [ModelVertex],
         }
     }
     if act_n == 0u64 {
-        let v0 = pack_head_vertex(h, h.low)
+        let v0 = pack_head_vertex(h, h.low, mut directions)
         for i in 0u64..count { dst[dst_off + i] = v0 }
         return
     }
@@ -588,8 +607,10 @@ priv fn pack_head_unpack_into(h: PackHead, words: [u32], mut dst: [ModelVertex],
     let widx = h.word_offset + PACK_HEAD_WORDS
     let buf: u64 = 0u64
     let have: u32 = 0u32
+    // Inactive channels keep their minima. Every active channel is
+    // overwritten for every vertex, even when its encoded delta is zero.
+    let r = h.low
     for i in 0u64..count {
-        let r = h.low
         for ai in 0u64..act_n {
             let wc = act_w[ai]
             if have < wc {
@@ -604,7 +625,7 @@ priv fn pack_head_unpack_into(h: PackHead, words: [u32], mut dst: [ModelVertex],
             have -= wc
             r[act_ch[ai]] = std.u32.wrapping_add(act_low[ai], delta).to_i32()
         }
-        dst[dst_off + i] = pack_head_vertex(h, r)
+        dst[dst_off + i] = pack_head_vertex(h, r, mut directions)
     }
 }
 
@@ -617,7 +638,8 @@ pub fn PackHead.unpack(h: PackHead, words: [u32], mut out: Vec<ModelVertex>) {
     let zv = ModelVertex.zeroed()
     for _ in 0u64..h.count { out.push(zv) }
     let dst = out.items.slice_mut(base, base + h.count)
-    pack_head_unpack_into(h, words, mut dst, 0u64)
+    let directions = PackDirections {}
+    pack_head_unpack_into(h, words, mut dst, 0u64, mut directions)
 }
 
 /// Read all valid sequential group headers from `words` (`pack::heads`).
@@ -870,9 +892,10 @@ pub fn pack_unpacked(words: [u32]) -> Vec<ModelVertex> {
     let out = Vec.filled<ModelVertex>(count, ModelVertex.zeroed())
     let dst_all = out.items.slice_mut(0u64, count)
     let at: u64 = 0u64
+    let directions = PackDirections {}
     for i in 0u64..hs.len() {
-        let h = hs[i]
-        pack_head_unpack_into(h, words, mut dst_all, at)
+        let h: view PackHead = hs[i]
+        pack_head_unpack_into(h, words, mut dst_all, at, mut directions)
         at += h.count
     }
     out
@@ -1315,5 +1338,18 @@ pub fn validate_catalog_addresses(models: [CatalogModelRange], stream: VisualStr
         || detail_vertices + next_u64 > VISUAL_ADDRESS_LIMIT
     {
         fail .InvalidData("incomplete or excessive visual vertex ranges")
+    }
+}
+
+test "packed tangent reuse preserves every sine and cosine bit across groups" {
+    let directions = PackDirections {}
+    for pass in 0i32..3i32 {
+        for k in 0i32..512i32 {
+            let index = (k * 37i32 + pass * 67i32) & 511i32
+            let (s, c) = std.f32.sin_cos(index.to_f32() / PACK_TURNS.to_f32() * pe_math.TAU_F32)
+            let (sin_v, cos_v) = directions.way(index)
+            assert std.f32.to_bits(s) == std.f32.to_bits(sin_v)
+            assert std.f32.to_bits(c) == std.f32.to_bits(cos_v)
+        }
     }
 }

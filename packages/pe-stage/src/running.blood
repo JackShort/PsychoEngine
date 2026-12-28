@@ -9,6 +9,9 @@ namespace pe_stage
 
 /// What the window, the card and the player's settings say about the pictures.
 pub struct SceneOptions {
+    /// A live graphics device can advance untorn cloth in the model pass.
+    /// Headless and diagnostic consumers retain access to CPU samples.
+    pub gpu_cloth: bool = false
     pub half_floats: bool = false
     /// Desktop live pictures retain only what a future gameplay arm may need.
     pub retain_arm: bool = false
@@ -123,8 +126,24 @@ pub fn RunningScene.stream(mut s: RunningScene, mut k: pe_render.Keeper, mut fil
     .Ok(())
 }
 
+/// Stream geometry through the same detail bindings in packaged and live scenes.
+pub fn RunningScene.stream_models(mut s: RunningScene, mut k: pe_render.Keeper, mut files: art.PackFiles,
+    budget: Option<u64>) fails { pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError } {
+    // #if pe-cloth
+    if !s.motion.live.is_empty() {
+        let live = std.mem.take(mut s.motion.live)
+        defer { s.motion.live = move live }
+        s.painter.stream_live_models(mut k, mut files, s.picture, budget, |n: pe_render.ModelNews, model: art.Model| {
+            live[0u64].on_detail_installed(n, model)
+        })?
+        return
+    }
+    // #endif pe-cloth
+    s.painter.stream_models(mut k, mut files, s.picture, budget)?
+}
+
 priv fn stream_files(mut s: RunningScene, mut k: pe_render.Keeper, mut files: art.PackFiles) fails { pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError } {
-    s.painter.stream_models(mut k, mut files, s.picture, s.options.pages)?
+    s.stream_models(mut k, mut files, s.options.pages)?
     s.painter.load_textures(mut k, mut s.feed, mut files, files.pages_waiting())?
 }
 
@@ -456,7 +475,19 @@ priv fn RunningScene.encode_presented(
     views: [pe_render.SeatLens], display: [u32; 2],
     on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
 ) -> Result<gpu.Fence, str> {
-    let sent = s.painter.next_views_with_stages(mut k, mut s.picture, how, views, display, on_stage)?
+    let motion = std.mem.replace(mut s.motion,StageMotion {})
+    defer { s.motion = move motion }
+    // A camera looking away from an actor must not starve a second camera
+    // or a render texture of its cloth. Advance once for all such views.
+    let projected = views.len() <= 1u64 && s.picture.targets.is_empty()
+    if !s.painter.scene.is_empty() && !s.painter.scene[0u64].living.is_empty() {
+        motion.visibility(mut s.painter.scene[0u64].living[0u64],projected)
+        if !projected && !motion.deform(mut s.painter.scene[0u64].living[0u64],mut k,false) {
+            return .Err("failed to prepare vertex deformation")
+        }
+    }
+    let sent = s.painter.next_views_deformed(mut k, mut s.picture, how, views, display, on_stage,
+        { mut l: pe_render.LivingModels, mut keeper: pe_render.Keeper => motion.deform(mut l,mut keeper,projected) })?
     if !how.unseen {
         s.last_shown = .Some(s.ticks)
         if cut { s.jumped = .Some(s.ticks) }

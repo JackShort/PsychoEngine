@@ -56,6 +56,7 @@ pub struct ListFrame {
     pub lit: bool = false
     /// The pictures of a film do not depend on each other.
     pub filming: bool = false
+    motion_gate: bool = false
     /// Whether hair may show its strands.
     pub strands: bool = true
     /// Moves on with what the cut of clustered casters depends on, see `LampDetail`.
@@ -360,6 +361,7 @@ struct ActorLists {
     pose_asks: Vec<PoseAsk>
     /// How large each part of `PiecePoses` is on the screen, see `PiecePoses.hear`
     sizes: Vec<(u32, Option<f32>)>
+    motion_hits: Vec<MotionHit> = []
     has_wind: bool = false
     stats: ListStats = ListStats {}
     /// Number of actors served by the compact fixed-prop fast path this frame.
@@ -407,6 +409,7 @@ priv fn ActorLists.clear(mut l: ActorLists) {
     l.asks.clear()
     l.pose_asks.clear()
     l.sizes.clear()
+    l.motion_hits.clear()
     l.has_wind = false
     l.stats = ListStats {}
     l.fixed_hits = 0u64
@@ -678,6 +681,7 @@ pub struct ActorGroup {
 
 /// Puts the joints and shapes that the group draws into the tables, and their places into its rows.
 fn ActorGroup.send(mut g: ActorGroup, poses: [PoseModel], mut to: PiecePoses) {
+    for hit in g.lists.motion_hits { to.motion_hits.push(hit) }
     for (part, px) in g.lists.sizes { to.hear(part, px) }
     for ask in g.lists.pose_asks {
         let (joints, morph) = to.send(poses, ask)
@@ -1397,6 +1401,23 @@ priv fn ActorLists.place_moving(
     l.ordinary(f, who.group, b, b, made, sorted_at(distance, part.sort_offset + state.sort_offset), false, row)
 }
 
+/// Measure the widest simulated surface, excluding its wearer. Both
+/// the radius and the projected part already include displacement bounds.
+priv fn ActorPart.drape(mut part: ActorPart, model: DrawModel, posed: [PosedPiece], first: Option<u32>,
+    px: f32, bounds: PieceBounds, filming: bool) -> Option<f32> {
+    let .Some(at) = first else { return .None }
+    let wide = 0.0f32
+    for i in 0u64..model.pieces.len() {
+        let row: view PosedPiece = posed[at.to_u64()+i]
+        if !row.simulated { continue }
+        let descriptor = if part.high { row.detail_morph } else { row.morph }
+        if descriptor != 0u32 { wide = pe_math.f32_max(wide,part.pieces[i].bounds.radius()) }
+    }
+    let across = px * wide / pe_math.f32_max(bounds.radius(), 1.0e-6f32)
+    part.draped = filming || drapes(across,part.draped)
+    if part.draped { .Some(across) } else { .None }
+}
+
 priv fn ActorLists.show_part(mut l: ActorLists, f: ListFrame, given: PieceOwner, mut part: ActorPart, model: DrawModel, state: ActorState, parent: pe_math.Mat4, driven: bool, rests: bool, posed: [PosedPiece], first: Option<u32>, movable: bool, placed: Option<pe_math.Mat4>, skin: Option<SkinView>, prepared: [SkinSection]) {
     let .Some(base) = model.base else { return }
     let who = given
@@ -1434,6 +1455,7 @@ priv fn ActorLists.show_part(mut l: ActorLists, f: ListFrame, given: PieceOwner,
         }
     }
     let now = l.choose(f, who, mut part, model, state, world, rests, driven, projection)
+    let motion: Option<f32> = if f.motion_gate { part.drape(model, posed, first, now.px, bounds, f.filming) } else { .None }
     let rigid = movable && part.movable(model)
     if model.rigged && !model.pieces.is_empty() { if first is .Some(at) { if posed[at.to_u64()].part != 0u32 { l.sizes.push((posed[at.to_u64()].part, .Some(now.px))) } } }
     if part.kept {
@@ -1515,7 +1537,9 @@ priv fn ActorLists.show_part(mut l: ActorLists, f: ListFrame, given: PieceOwner,
                         } else if own.simulated {
                             // Streamed positions are relative to the posed vertex. Keep its
                             // joint request even though the descriptor replaces shape rows.
-                            sent.morph = if part.high { own.detail_morph } else { own.morph }
+                            if !f.motion_gate || motion is .Some(_) {
+                                sent.morph = if part.high { own.detail_morph } else { own.morph }
+                            }
                             sent.simulated = sent.morph != 0u32
                             if own.joints != 0u32 {
                                 ask = .Some(PoseAsk {
@@ -1555,7 +1579,11 @@ priv fn ActorLists.show_part(mut l: ActorLists, f: ListFrame, given: PieceOwner,
                         continue
                     }
                 }
+                let submitted = l.stats.submitted
                 l.piece(f, who, now, mut part, model, i, made, sent)
+                if sent.simulated && l.stats.submitted != submitted && motion is .Some(px) && first is .Some(at) {
+                    l.motion_hits.push(MotionHit { piece: at.to_u64()+i, px, high: part.high })
+                }
                 if ask is .Some(asked) {
                     let own = asked
                     own.objects[1u64] = l.objects.len().to_u32() - own.objects[0u64]
