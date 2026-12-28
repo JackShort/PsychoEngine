@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-196. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-197. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,10 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-196 · Codex (Heralds of Destruction) · Linked threaded web build chooses a rejected compiler cache
+
+Venom v8 fb59358ba702 and 0.2.0-venom (through 2d4baacbb). Export a linked game with PE_LINK_GAME and PE_WEB_THREADS=1. Within scripts/wasm_stage.py the linked build uses a fresh staged database, which is also used to form BLOOD_CACHE_DIR in the threaded configuration. The compiler rejects an object cache inside the staged checkout. Keep the private database and locate the object cache outside the checkout. Verify a new threaded linked export, descriptor digest and worker playback. Ordinary single-threaded web exports and native builds do not exercise this override.
 
 ### ER-195 · Codex (Heralds of Destruction) · Optional browser tick worker skips linked gameplay
 
