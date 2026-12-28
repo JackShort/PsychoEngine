@@ -10,6 +10,35 @@ struct FilmCapture {
 
 pub fn Painter.filming(t: Painter) -> bool { !t.film_capture.is_empty() }
 
+/// Offline exposure feedback covers every pixel of each sample. The wait
+/// between gather and upload is the readback ordered by the browser driver.
+pub fn Painter.film_tiles(mut t: Painter, mut k: Keeper, op: u32, first: bool, last: bool) -> Result<(), str> {
+    t.film_tiles_command(mut k, op, first, last) catch {
+        KeepError.Full { label, wanted, left } => return .Err("film ${label} needs ${wanted} bytes of graphics memory (${left} left)")
+        KeepError.Format { label, format } => return .Err("film ${label} has unknown format ${format}")
+        ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")
+        e => return .Err("film tile gathering failed: ${e}")
+    }
+    .Ok(())
+}
+
+priv fn Painter.film_tiles_command(mut t: Painter, mut k: Keeper, op: u32, first: bool, last: bool)
+    fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    if !t.wear.has_tiles() { return }
+    if op == 5u32 {
+        t.wear.tiles.open_film()
+    } else if op == 6u32 {
+        if t.feedback_view is .Some(feedback) {
+            let encoder = pe_gpu_abi.CommandEncoder.new()
+            t.wear.tiles.encode(mut k, mut encoder, feedback, t.drawn, 1u32, first, last)?
+            let _ = k.submit(encoder)?
+        }
+    } else {
+        t.follow_textures(mut k)?
+        if op == 8u32 { t.wear.tiles.show_film(mut k)? }
+    }
+}
+
 pub fn Painter.start_film(mut t: Painter, mut k: Keeper, shadows: u32, binding: u64, max_side: u32, compact: bool) -> Result<(), str> {
     if compact || t.count != 0u32 || t.filming() { return .Err("use a fresh standard renderer for film") }
     let size = t.drawn[0u64].to_u64() * t.drawn[1u64].to_u64() * 16u64

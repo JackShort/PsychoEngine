@@ -440,7 +440,7 @@ pub fn Painter.draw_with_stages(
     let q = p.resolved_shading(t.smooth, t.drawn[1u64].to_f32())
     let compact = p.tier.is_compact()
     let eye = t.last.row_at(OFF_FRAME_EYE).truncate()
-    let ids = p.debug == 4u32 || p.debug == 12u32
+    let ids = !p.tiles_only && (p.debug == 4u32 || p.debug == 12u32)
     let debug_changed = p.debug != frame_word_at(t.last, OFF_FRAME_SETTINGS + 8u64)
     let secondary = !(t.target_plan is .None)
     let jump = if secondary { 8.0f32 } else { jump_limit(p.lens.eye.distance(p.lens.target)) }
@@ -467,7 +467,7 @@ pub fn Painter.draw_with_stages(
     if !p.tier.lens_effects() { p.tier.without_lens(mut f) }
     let ask = sun_ask(p, q, t.count, fresh)
     ask.offline = q.offline
-    ask.skip = q.offline && (p.debug == 4u32 || p.debug == 12u32)
+    ask.skip = p.tiles_only || (q.offline && ids)
     // An eye may leave out cascades whose texels are finer than a screen
     // pixel only when no split seat or render target shares those shadows.
     if !secondary && !t.preparing_targets && t.common_light.is_empty() && t.seats.active is .None && !ask.skip {
@@ -660,6 +660,22 @@ pub fn Painter.draw_with_stages(
     if e.stream.compute_dispatches != before_cull { t.journal.add(.Visibility) }
     if !ids { t.draw_depth(mut e); t.journal.add(.Depth) }
     if moves && !ids { t.scene[0u64].note(mut e, false) }
+    if p.tiles_only {
+        // The coverage targets already contain virtual_request(v). Complete
+        // all late occlusion results but advance no film history or shading.
+        if moves {
+            t.air.record_hidden(mut e)
+            t.scene[0u64].cull(mut k, mut e, t.frame, t.air.hidden(), true, false)?
+            t.scene[0u64].ask(mut e)
+            t.draw_late(mut e)
+        }
+        if !q.offline && t.feedback_view is .Some(feedback) && t.wear.has_tiles() {
+            t.wear.tiles.encode(mut k, mut e, feedback, t.drawn, 1u32)?
+        }
+        t.journal.add(.Forward)
+        t.last = move f
+        return k.submit(e)?
+    }
     // Stage 2: PreShadow
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.PreShadow.ordinal()
     on_stage(.PreShadow, t.make_stage_ctx(.PreShadow, t.canvas.painted, t.canvas.color, t.drawn, turn), mut e)
@@ -701,7 +717,7 @@ pub fn Painter.draw_with_stages(
     }
     if ids { t.draw_ids(mut k, mut e)? } else { t.forward_with_stage(mut e, turn, on_stage) }
     t.journal.add(.Forward)
-    if !secondary && t.feedback_view is .Some(fb) {
+    if !q.offline && !secondary && t.feedback_view is .Some(fb) {
         if t.wear.has_tiles() { t.wear.tiles.encode(mut k, mut e, fb, t.drawn)? }
     }
     let before_glow = e.stream.cmd_count

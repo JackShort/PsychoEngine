@@ -1,0 +1,72 @@
+namespace pe_render
+
+test "virtual_tiles: a shutter exposes only requested tiles in key order, retaining LRU age" {
+    let layer = art.MaterialLayer.default_slot(1u32, "film", art.MAT_FLAG_MODEL)
+    layer.virtual_edge = .Some(4096u32)
+    let r = VirtualResidency.new([move layer], 3u32)?
+    let fine = vt_key(1u32, 0u32, 0u32, 0u32)
+    let near = vt_key(1u32, 0u32, 2u32, 0u32)
+    let far = vt_key(1u32, 0u32, 4u32, 0u32)
+    let ancestor = vt_key(1u32, 1u32, 0u32, 0u32)
+    let old = [far, ancestor, near, fine]
+    for i in 0u64..old.len() {
+        r.frame = i+1u64
+        assert r.place(old[i]) == .Some(i.to_u32())
+    }
+    let _ = r.rebuild_dirty()
+    assert r.lookup(1u32, 0u32, 0u32, 0u32) == 0x80000100u32
+
+    // A preceding close-up left a finer tile resident. Neither the feedback
+    // pass nor the final image should sample it during a wide exposure.
+    r.open_film()
+    let _ = r.rebuild_dirty()
+    assert r.lookup(1u32, 0u32, 0u32, 0u32) == 0u32
+    for key in [far, near, ancestor] { let _ = r.needed.insert(key, true) }
+    let swaps = r.arrange_film()
+    assert swaps.len() == 2u64
+    let copy = old
+    for pair in swaps {
+        let (from, to) = pair
+        let a = copy[from.to_u64()]
+        copy[from.to_u64()] = copy[to.to_u64()]
+        copy[to.to_u64()] = a
+    }
+    for i in 0u64..copy.len() {
+        assert r.owner[i] == copy[i]
+        assert r.resident.lookup(copy[i]) == .Some(i.to_u32())
+        assert old[r.used[i] - 1u64] == copy[i]
+    }
+    assert r.owner[0u64] == near && r.owner[1u64] == far && r.owner[2u64] == ancestor
+    let _ = r.rebuild_dirty()
+    assert r.lookup(1u32, 0u32, 0u32, 0u32) == 0x80010002u32
+    assert r.lookup(1u32, 0u32, 2u32, 0u32) == 0x80000000u32
+    assert r.lookup(1u32, 0u32, 4u32, 0u32) == 0x80000001u32
+    assert r.arrange_film().is_empty()
+
+    r.open_film()
+    let _ = r.needed.insert(fine, true)
+    let _ = r.arrange_film()
+    let _ = r.rebuild_dirty()
+    assert r.lookup(1u32, 0u32, 0u32, 0u32) == 0x80000000u32
+    assert r.lookup(1u32, 0u32, 2u32, 0u32) == 0u32
+    assert r.resident.len() == 4u64
+}
+
+test "virtual_tiles: moving a film page into a vacant slot preserves allocator ownership" {
+    let layer = art.MaterialLayer.default_slot(1u32, "film", art.MAT_FLAG_MODEL)
+    layer.virtual_edge = .Some(4096u32)
+    let r = VirtualResidency.new([move layer], 2u32)?
+    let first = vt_key(1u32, 0u32, 0u32, 0u32)
+    let other = vt_key(1u32, 0u32, 1u32, 0u32)
+    r.free.reverse()
+    assert r.place(first) == .Some(3u32)
+    r.open_film()
+    let _ = r.needed.insert(first, true)
+    assert r.arrange_film().len() == 1u64
+    assert r.owner[0u64] == first && r.owner[3u64] == std.u32.MAX
+    assert r.free[0u64] == 3u32
+    assert r.place(other) == .Some(2u32)
+    assert r.place(other + 1u32) == .Some(1u32)
+    assert r.place(other + 2u32) == .Some(3u32)
+    assert r.free.is_empty() && r.resident.lookup(first) == .Some(0u32)
+}

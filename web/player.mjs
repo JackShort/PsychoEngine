@@ -3679,6 +3679,21 @@ export class Renderer {
     return callOutString(e, 'pe_gpu_film_partial', 'pe_gpu_film_partial', null, this._handle, [], 4096, false)
   }
 
+  filmTilesOpen() {
+    this._filmCommand(5)
+    this._filmCollectingTiles = true
+  }
+
+  filmTiles(first, last) {
+    this._filmCommand(6, first ? 1 : 0, last ? 1 : 0)
+    if (last) this._pumpPainterReadbacks()
+  }
+
+  filmTilesShow() {
+    this._filmCommand(8)
+    this._filmCollectingTiles = false
+  }
+
   filmLightVersion() { return 1 }
   filmPoseVersion() { return 1 }
   filmMotionVersion() { return 1 }
@@ -4365,6 +4380,7 @@ export class Renderer {
     return this._vFormat
   }
   virtualRequests() {
+    if (this._filmCollectingTiles) this._filmCommand(7)
     const e = activeWasm?.exports
     if (this._scenePainter && e && typeof e.pe_gpu_virtual_requests === 'function' && this._handle) {
       return callOutU32(e, 'pe_gpu_virtual_requests', this._handle, [], 64)

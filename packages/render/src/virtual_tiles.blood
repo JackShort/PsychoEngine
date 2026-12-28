@@ -92,6 +92,9 @@ pub struct VirtualResidency {
     pub wanted: Vec<u32>
     /// Every tile of the latest feedback with its ancestors.
     pub needed: std.Map<u32, bool>
+    /// None during ordinary play. A film sees only the slots selected by
+    /// the current shutter, even if previous frames left finer mips resident.
+    shown: Option<std.Map<u32, bool>> = .None
     companions: Vec<Option<u32>>
     second_companions: Vec<Option<u32>>
     heights: Vec<f32>
@@ -542,6 +545,58 @@ pub fn VirtualResidency.place(mut r: VirtualResidency, k: u32) -> Option<u32> {
 
 pub fn VirtualResidency.is_resident(r: VirtualResidency, k: u32) -> bool { r.resident.lookup(k) is .Some(_) }
 
+/// The exposure starts with no tile mappings. Atlas contents can be reused
+/// but must never leak into the image until the entire shutter has requested
+/// pages and every ancestor has been taken into account.
+fn VirtualResidency.open_film(mut r: VirtualResidency) {
+    r.shown = .Some(std.Map.new<u32, bool>())
+    r.needed.clear()
+    r.wanted.clear()
+    r.blurred = 0u64
+    for i in 0u64..r.entries.len() { r.dirty[i] = !(r.entries[i] is .None) }
+}
+
+/// Place exposed keys at physical slots 0..n in key order. Bilinear tap
+/// coordinates then have the same floating-point rounding on every seek.
+/// Return swaps in execution order, so even a long cycle needs two scratch
+/// slots only. Preserve unexposed resident pages for the following shutter.
+fn VirtualResidency.arrange_film(mut r: VirtualResidency) -> Vec<(u32, u32)> {
+    let order = Vec.new<u32>()
+    let selected = std.Map.new<u32, bool>()
+    for key in r.owner {
+        if key != std.u32.MAX && r.needed.lookup(key) is .Some(_) {
+            order.push(key)
+            let _ = selected.insert(key, true)
+        }
+    }
+    order.sort_unstable_by({ a: u32, b: u32 => a.cmp(b) })
+    let swaps = Vec.with_capacity<(u32, u32)>(order.len())
+    for to in 0u64..order.len() {
+        let key = order[to]
+        let .Some(slot) = r.resident.lookup(key) else { continue }
+        let from = slot.to_u64()
+        if from == to { continue }
+        let other = r.owner[to]
+        let used = r.used[to]
+        r.owner[to] = key
+        r.owner[from] = other
+        r.used[to] = r.used[from]
+        r.used[from] = used
+        let _ = r.resident.insert(key, to.to_u32())
+        if other == std.u32.MAX {
+            for i in 0u64..r.free.len() {
+                if r.free[i] == to.to_u32() { r.free[i] = slot; break }
+            }
+        } else {
+            let _ = r.resident.insert(other, slot)
+        }
+        swaps.push((slot, to.to_u32()))
+    }
+    r.shown = .Some(move selected)
+    for i in 0u64..r.entries.len() { r.dirty[i] = !(r.entries[i] is .None) }
+    move swaps
+}
+
 priv fn VirtualResidency.rebuild_slot(mut r: VirtualResidency, slot: u32, e: VtEntry) {
     let t0 = e.edge / art.VT_TILE
     let l = e.levels
@@ -553,7 +608,9 @@ priv fn VirtualResidency.rebuild_slot(mut r: VirtualResidency, slot: u32, e: VtE
         for y in 0u32..count {
             for x in 0u32..count {
                 let k = vt_key(slot, l, x, y)
-                let val = match r.resident.lookup(k) {
+                let visible = if r.shown is .Some(keys) { keys.lookup(k) is .Some(_) } else { true }
+                let resident: Option<u32> = if visible { r.resident.lookup(k) } else { .None }
+                let val = match resident {
                     .Some(s) => (1u32 << 31u32) | (l << 16u32) | ((s / r.side) << 8u32) | (s % r.side)
                     .None => if l + 1u32 < e.levels {
                         r.mirror[((e.row + y / 2u32) * r.width + parent + x / 2u32).to_u64()]
@@ -806,13 +863,50 @@ pub fn VirtualTiles.resize(mut t: VirtualTiles, mut k: Keeper, budget: u64) -> b
     true
 }
 
+fn VirtualTiles.open_film(mut t: VirtualTiles) {
+    t.state.open_film()
+    t.seek()
+}
+
+priv fn atlas_slot(image: pe_gpu_abi.Image, slot: u32, side: u32) -> pe_gpu_abi.CopySide {
+    .Image { image: image.id, mip: 0u32, origin: [(slot % side) * art.VT_SLOT, (slot / side) * art.VT_SLOT, 0u32] }
+}
+
+fn VirtualTiles.show_film(mut t: VirtualTiles, mut k: Keeper) fails { KeepError, pe_gpu_abi.AbiError } {
+    let swaps = t.state.arrange_film()
+    if !swaps.is_empty() && t.cache is .Some((cache, _)) {
+        let scratch = k.image(.Textures, "virtual tile moves", pe_gpu_abi.ImageDesc {
+            width: 2u32 * art.VT_SLOT, height: art.VT_SLOT, layers: 2u32, mips: 1u32, format: texture_format(t.format), usage: STORED
+        })?
+        let encoder = pe_gpu_abi.CommandEncoder.new()
+        let size = [art.VT_SLOT, art.VT_SLOT, 2u32]
+        for (from, to) in swaps {
+            let a = atlas_slot(cache, from, t.state.side)
+            let b = atlas_slot(cache, to, t.state.side)
+            let first = atlas_slot(scratch, 0u32, 2u32)
+            let second = atlas_slot(scratch, 1u32, 2u32)
+            encoder.copy_image(a, first, size)
+            encoder.copy_image(b, second, size)
+            encoder.copy_image(first, b, size)
+            encoder.copy_image(second, a, size)
+        }
+        send_copies(mut k, encoder)?
+        k.release(.Textures, scratch)
+    }
+    t.write_pages(mut k)?
+}
+
 /// Dispatches `virtual_gather.wgsl` over the `R32Uint` feedback attachment and schedules async readback.
-pub fn VirtualTiles.encode(mut t: VirtualTiles, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, feedback: pe_gpu_abi.ImageView, size: [u32; 2]) fails { pe_gpu_abi.AbiError } {
+pub fn VirtualTiles.encode(mut t: VirtualTiles, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, feedback: pe_gpu_abi.ImageView, size: [u32; 2],
+    stride: u32 = VT_STRIDE, first: bool = true, last: bool = true,
+) fails { pe_gpu_abi.AbiError } {
     if !t.active() { return }
     let .Some(g) = t.gpu else { return }
-    let step_words: [u32; 4] = [t.state.frame.to_u32(), VT_STRIDE, t.state.words, 0u32]
-    k.dev.queue_write_buffer(g.step, 0u32, u32_slice_to_le_bytes(step_words).view_of())?
-    e.clear_buffer(g.bits, 0u32, 0u32)
+    if first {
+        let step_words: [u32; 4] = [t.state.frame.to_u32(), stride, t.state.words, 0u32]
+        k.dev.queue_write_buffer(g.step, 0u32, u32_slice_to_le_bytes(step_words).view_of())?
+        e.clear_buffer(g.bits, 0u32, 0u32)
+    }
     let need_bg = match t.gather_group { .Some((id, _)) => id != feedback.id, .None => true }
     if need_bg {
         if t.gather_group is .Some((_, old_bg)) { k.let_go([old_bg.lease]) }
@@ -822,7 +916,7 @@ pub fn VirtualTiles.encode(mut t: VirtualTiles, mut k: Keeper, mut e: pe_gpu_abi
         t.gather_group = .Some((feedback.id, bg))
     }
     let .Some((_, bg)) = t.gather_group else { return }
-    let step_px = 8u32 * VT_STRIDE
+    let step_px = 8u32 * std.num.max(stride, 1u32)
     let gx = (size[0u64] + step_px - 1u32) / step_px
     let gy = (size[1u64] + step_px - 1u32) / step_px
     e.begin_wide_compute("virtual tile feedback", .None)
@@ -830,6 +924,7 @@ pub fn VirtualTiles.encode(mut t: VirtualTiles, mut k: Keeper, mut e: pe_gpu_abi
     e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg, [])
     e.dispatch_workgroups(std.num.max(gx, 1u32), std.num.max(gy, 1u32), 1u32)
     e.end_compute_pass()
+    if !last { return }
     let free_slot: Option<u64> = .None
     for i in 0u64..VT_DEPTH { if !t.busy[i] { free_slot = .Some(i); break } }
     let .Some(slot) = free_slot else { t.skipped += 1u64; return }
