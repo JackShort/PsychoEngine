@@ -102,17 +102,19 @@ fn ListFrame.cache_frame(mut f: ListFrame) {
 
 /// Only cascades that have to redraw the static depth see stationary pieces (`Env::stationary`, ER-113).
 @inline
-priv fn ListFrame.stationary(f: ListFrame, reach: PieceBounds) -> PieceHits {
-    let hits = PieceHits {}
-    let todo = f.still_maps
-    if todo != 0u8 {
-        if !f.sun_rows.is_empty() {
-            let maps: [OrthoFrustum] = f.sun_rows
-            for k in 0u64..SUN_CASCADES {
-                if todo & (1u8 << k.to_u8()) != 0u8 && maps[k].intersects_aabb(reach.lo, reach.hi, SUN_PAD) {
-                    hits.sun |= 1u32 << k.to_u32()
-                }
-            }
+fn ListFrame.stationary_mask(f: ListFrame, reach: PieceBounds) -> u32 {
+    let hits = 0u32
+    let todo = f.still_maps.to_u32()
+    if todo == 0u32 || reach.lo.x > reach.hi.x { return hits }
+    let maps: [OrthoFrustum] = f.sun_rows
+    let center = reach.lo.add(reach.hi).scale(0.5f32)
+    let half = reach.hi.sub(reach.lo).scale(0.5f32).add(pe_math.Vec3.splat(SUN_PAD))
+    // cache_frame includes only active cascades that gather still casters.
+    while todo != 0u32 {
+        let k = std.u32.trailing_zeros(todo)
+        todo &= todo - 1u32
+        if maps[k.to_u64()].intersects_padded(center, half) {
+            hits |= 1u32 << k
         }
     }
     hits
@@ -641,7 +643,7 @@ priv fn CompactProp.draw(mut p: CompactProp, mut l: ActorLists, group: u32, mut 
     let hits = if !p.shade || !p.casts {
         PieceHits {}
     } else if p.moved == 0u32 && !shadow {
-        f.stationary(b)
+        PieceHits { sun: f.stationary_mask(b) }
     } else {
         p.now(f, visible, px, shadow).casts(f, b, b, true, false)
     }
