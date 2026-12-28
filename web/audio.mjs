@@ -432,6 +432,14 @@ export function streamInfo(bytes){
     throw Error('Unsupported stream layout')
   if(frames<1||size!==Math.ceil(frames/BLOCK)*1024*channels||d.byteLength!==60+size||u32(4)+8!==d.byteLength)
     throw Error('Stream length mismatch')
+  // Each independently seekable channel starts with a predictor, step
+  // index and reserved byte. Check the entire recording before scheduling.
+  for(let base=60;base<d.byteLength;base+=1024*channels){
+    for(let c=0;c<channels;c++){
+      const at=base+4*c
+      if(d.getUint8(at+2)>88||d.getUint8(at+3)!==0)throw Error('Invalid ADPCM block header in stream')
+    }
+  }
   return {codec:'ima-adpcm',data:new Uint8Array(bytes),channels,rate,frames,blockFrames:BLOCK,
     window:Math.min(frames,rate*3)*channels*4}
 }

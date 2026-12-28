@@ -287,57 +287,14 @@ pub fn StreamInfo.from_index(move asset: BankStreamAsset) -> StreamInfo {
 /// Returns `.Ok(.None)` for plain PCM16/Float32 or non-ADPCM containers,
 /// `.Err(...)` for damaged IMA-ADPCM streams, and `.Ok(.Some(info))` for valid streams.
 pub fn parse_adpcm_stream(bytes: [u8]) -> Result<Option<StreamInfo>, str> {
-    if bytes.len() < 22u64 { return .Ok(.None) }
-    if !match_tag(bytes, 0u64, b"RIFF") || !match_tag(bytes, 8u64, b"WAVE") { return .Ok(.None) }
-    if !match_tag(bytes, 12u64, b"fmt ") { return .Ok(.None) }
-    let tag = read_u16_le(bytes, 20u64)
-    if tag != ADPCM_TAG { return .Ok(.None) }
-
-    if bytes.len() < ADPCM_HEADER {
-        return .Err("Truncated IMA-ADPCM header")
-    }
-    let riff_size = read_u32_le(bytes, 4u64).to_u64()
-    if riff_size + 8u64 != bytes.len() {
-        return .Err("Invalid IMA-ADPCM RIFF length")
-    }
-    let fmt_size = read_u32_le(bytes, 16u64).to_u64()
-    if fmt_size != 20u64 {
-        return .Err("Invalid IMA-ADPCM fmt chunk size")
-    }
-    let channels = read_u16_le(bytes, 22u64).to_u64()
-    let rate = read_u32_le(bytes, 24u64).to_u64()
-    let block_align = read_u16_le(bytes, 32u64).to_u64()
-    let bits_per_sample = read_u16_le(bytes, 34u64)
-    let cb_size = read_u16_le(bytes, 36u64)
-    let samples_per_block = read_u16_le(bytes, 38u64).to_u64()
-    if channels < 1u64 || channels > 2u64 || rate < 8000u64 || rate > 96000u64 {
-        return .Err("Invalid IMA-ADPCM channel count or sample rate")
-    }
-    if block_align != 1024u64 * channels || bits_per_sample != 4u16 || cb_size != 2u16 || samples_per_block != ADPCM_BLOCK {
-        return .Err("Invalid IMA-ADPCM block layout")
-    }
-    if !match_tag(bytes, 40u64, b"fact") || read_u32_le(bytes, 44u64) != 4u32 {
-        return .Err("Missing IMA-ADPCM fact chunk")
-    }
-    let frames = read_u32_le(bytes, 48u64).to_u64()
-    if frames == 0u64 {
-        return .Err("Empty IMA-ADPCM stream")
-    }
-    if !match_tag(bytes, 52u64, b"data") {
-        return .Err("Missing IMA-ADPCM data chunk")
-    }
-    let data_bytes = read_u32_le(bytes, 56u64).to_u64()
-    let blocks = (frames + ADPCM_BLOCK - 1u64) / ADPCM_BLOCK
-    if data_bytes != blocks * block_align || ADPCM_HEADER + data_bytes != bytes.len() {
-        return .Err("IMA-ADPCM data size mismatch")
-    }
-    let win_frames = if frames < rate * STREAM_WINDOW_SECONDS { frames } else { rate * STREAM_WINDOW_SECONDS }
-    let window = win_frames * channels * 4u64
-    let copy = Vec.with_capacity<u8>(bytes.len())
-    for i in 0u64..bytes.len() { copy.push(bytes[i]) }
+    let .Some(asset) = parse_adpcm_asset(bytes)? else { return .Ok(.None) }
+    let info = asset.info
+    let win = if info.frames < info.rate * STREAM_WINDOW_SECONDS { info.frames } else { info.rate * STREAM_WINDOW_SECONDS }
     .Ok(.Some(StreamInfo {
-        channels, rate: rate.to_f64(), frames, block_frames: ADPCM_BLOCK, block_align, blocks
-        data_offset: ADPCM_HEADER, window, bytes: move copy, encoded_bytes: bytes.len()
+        channels: info.channels, rate: info.rate.to_f64(), frames: info.frames, block_frames: info.block_frames
+        block_align: BANK_ADPCM_ALIGN * info.channels, blocks: info.blocks()
+        data_offset: ADPCM_HEADER, window: win * info.channels * 4u64
+        bytes: move asset.data, encoded_bytes: bytes.len()
     }))
 }
 

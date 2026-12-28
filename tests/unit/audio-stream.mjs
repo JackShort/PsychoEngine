@@ -79,15 +79,31 @@ for(const [rate,channels,frames] of [[48000,2,150000],[44100,1,2041],[22050,2,40
   for(const bad of [bytes.slice(0,60),bytes.slice(0,-1),edit(22,3),edit(25,0),edit(32,1),edit(34,8),edit(38,0),
     edit(40,0),edit(44,8),edit(50,1),edit(52,0),edit(57,0),edit(4,0)])
     assert.throws(()=>streamInfo(bad),/stream|Stream/)
-  // Whatever the blocks hold, decoding stays inside the file and finite.
+  // Three stereo blocks, including the partially filled last block.
+  const heads=[60,64,2108,2112,4156,4160]
+  assert.equal(bytes.byteLength,60+3*2048)
+  for(const at of heads){
+    assert.equal(streamInfo(edit(at+2,88)).frames,5000)
+    for(const bad of [edit(at+2,89),edit(at+2,255),edit(at+3,1)])
+      assert.throws(()=>streamInfo(bad),/ADPCM block header/)
+  }
+  // Keep all 300 seeds and draws. Only invalid block headers are rejected.
+  let refused=0
   let seed=0x2545f491
   const next=()=>(seed=(Math.imul(seed,1664525)+1013904223)>>>0)
   for(let round=0;round<300;round++){
     const copy=new Uint8Array(bytes.slice(0))
     for(let i=0;i<8;i++)copy[60+next()%(copy.length-60)]=next()&255
-    const out=streamFrames(streamInfo(copy.buffer),next()%5000,6000)
+    const start=next()%5000
+    if(heads.some(at=>copy[at+2]>88||copy[at+3]!==0)){
+      assert.throws(()=>streamInfo(copy.buffer),/ADPCM block header/)
+      refused++
+      continue
+    }
+    const out=streamFrames(streamInfo(copy.buffer),start,6000)
     for(const channel of out)for(const v of channel)assert.ok(v>=-1&&v<1)
   }
+  assert.ok(refused>0&&refused<300)
 }
 
 // The mixer: fetch the sealed file once, keep it encoded and schedule pieces.
