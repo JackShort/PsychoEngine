@@ -4,15 +4,17 @@ use super::*;
 #[cfg(target_arch="wasm32")]
 use w::BufferUsages as Usage;
 pub(super) struct Survey{
-    width:u32,height:u32,ids:Image,unused:Image,z:Image,reduce:ComputePipeline
+    width:u32,height:u32,ids:Image,unused:Image,z:Image,reduce:ComputePipeline,
+    demand:opaque::Demand,signals:opaque::Maps,
 }
 impl Survey{
-    fn new(d:&Device,width:u32,height:u32)->Self{
+    fn new(d:&Device,width:u32,height:u32,demand:opaque::Demand)->Self{
         let kernel=shader(d,"subject coverage",world::wgsl!("shaders/survey.wgsl"),false);
         Self{width,height,ids:Image::new(d,"coverage IDs",width,height,HDR),unused:Image::new(d,"coverage auxiliary",width,height,HDR),
+            demand,signals:demand.allocate(d,width,height),
             z:Image::new(d,"coverage depth",width,height,DEPTH),reduce:cs(d,&kernel,"count_pixels")}
     }
-    pub(super) fn bytes(&self)->usize{self.ids.bytes+self.unused.bytes+self.z.bytes}
+    pub(super) fn bytes(&self)->usize{self.ids.bytes+self.unused.bytes+self.z.bytes+self.signals.iter().map(|image|image.bytes).sum::<usize>()}
 }
 #[wasm_bindgen]
 impl Renderer{
@@ -27,8 +29,9 @@ impl Renderer{
         }
         let [width,height,_,_]=self.targets.dimensions();
         let d=&self.device;
-        if self.survey.as_ref().is_none_or(|v|v.width!=width||v.height!=height){
-            self.survey=Some(Survey::new(d,width,height));
+        let demand=self.program.signals;
+        if self.survey.as_ref().is_none_or(|v|v.width!=width||v.height!=height||v.demand!=demand){
+            self.survey=Some(Survey::new(d,width,height,demand));
         }
         let v=self.survey.as_ref().unwrap();
         let frame=self.frames;let f=*self.frame;
@@ -51,8 +54,13 @@ impl Renderer{
         let bindings=group(d,&v.reduce,&[tex(1,&v.ids.view),tex(2,&v.z.view),buf(3,&args),buf(4,&sums)]);
         let mut e=d.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("per-frame visibility diagnostic")});
         {
+            // ID pipelines declare the complete forward layout, including
+            // optional tile feedback, normals and indirect light. Never
+            // overwrite the scene's own signals while inspecting a frame.
+            let mut colors=opaque::forward_attachments(&v.ids,&v.unused,&v.signals,false,false,false);
+            for a in colors[1..].iter_mut().flatten(){a.ops.store=w::StoreOp::Discard;}
             let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("opaque and masked subject coverage"),
-                color_attachments:&[attach(&v.ids.view,false),attach(&v.unused.view,false)],depth_stencil_attachment:z_attach_scene(&v.z.view),..Default::default()});
+                color_attachments:&colors[..demand.formats().len()],depth_stencil_attachment:z_attach_scene(&v.z.view),..Default::default()});
             self.record_coverage(&mut pass,true,crate::behind::Share::All,false);
         }
         dispatch(&mut e,"subject coverage reduction",&v.reduce,&bindings,width.div_ceil(8),height.div_ceil(8),None);
@@ -70,8 +78,9 @@ impl Renderer{
                     let xy=(vec2(q[1] as f32,q[2] as f32)+Vec2::splat(0.5))/size*2.-Vec2::ONE;
                     let w=f.inv_clip*vec4(xy.x,-xy.y,z,1.);
                     row["centerTag"]=json!(u(5));
-                    row["surfaceMetres"]=json!((z<1.&&w.w>0.).then(||(w.truncate()/w.w).distance(f.eye.truncate())));
-                    row["obstructed"]=json!(u(5)!=0&&u(5)!=q[0]&&z<row["normalizedDepth"].as_f64().unwrap_or(0.) as f32-1e-6);
+                    // Reverse-Z clears to zero and gets larger toward the eye.
+                    row["surfaceMetres"]=json!((z>0.&&w.w>0.).then(||(w.truncate()/w.w).distance(f.eye.truncate())));
+                    row["obstructed"]=json!(u(5)!=0&&u(5)!=q[0]&&z>row["normalizedDepth"].as_f64().unwrap_or(0.) as f32+1e-6);
                 }
             }
             Ok(JsValue::from_str(&json!({"frame":frame,"width":width,"height":height,"rows":metrics}).to_string()))
