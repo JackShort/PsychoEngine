@@ -1,0 +1,128 @@
+/// Network client ABI. The model, packet validation and replay all live in
+/// pe_network. The browser bridges Uint8Array, the module and transport IO.
+namespace pe_player_web
+
+struct NetClient {
+    predictor: pe_network.ReplicaPredictor
+    replica: pe_network.Replica
+    text: str = ""
+}
+@export("pe_net_new")
+pub fn pe_net_new(kind: u32, first: [u8], second: [u8]) -> u64 {
+    let options = if kind == 0u32 {
+        std.json.Value.parse(std.text.from_utf8_lossy(first)) catch { _ => return 0u64 }
+    } else { std.json.Value.Null }
+    let replica = if kind == 1u32 {
+        pe_network.Replica.seeded(std.text.from_utf8_lossy(first), std.text.from_utf8_lossy(second)) catch { _ => return 0u64 }
+    } else { pe_network.Replica.new() }
+    let client = NetClient { predictor: pe_network.ReplicaPredictor.new(options), replica: move replica }
+    std.hot.box_new<std.Box<NetClient>>(std.Box.new(move client))
+}
+@export("pe_net_free")
+pub fn pe_net_free(handle: u64) -> bool { std.hot.try_box_drop<std.Box<NetClient>>(handle) }
+
+@export("pe_net_text")
+pub fn pe_net_text(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<std.Box<NetClient>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<NetClient>>(handle, move b) }
+    write_str_out(b.view_of()[0].text, mut out)
+}
+
+priv fn NetClient.receive(mut c: NetClient, op: str, data: [u8]) -> Result<str, str> {
+    if op == "decode" {
+        let frame = c.replica.decode(data) catch { e => return .Err(e.message.clone()) }
+        return .Ok(move frame)
+    }
+    let v = std.json.Value.parse(std.text.from_utf8_lossy(data)) catch { _ => return .Err("Invalid predictor payload") }
+    c.predictor.command(op, v)
+}
+@export("pe_net_command")
+pub fn pe_net_command(handle: u64, op: [u8], data: [u8], mut out: [u8]) -> i64 {
+    let .Some(b) = std.hot.try_box_take<std.Box<NetClient>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<NetClient>>(handle, move b) }
+    let c = b.view_of_mut()
+    match c[0].receive(std.text.from_utf8_lossy(op), data) {
+        .Err(reason) => { c[0].text = move reason; -1i64 }
+        .Ok(text) => {
+            c[0].text = move text
+            write_str_out(c[0].text, mut out).to_i64()
+        }
+    }
+}
+
+@export("pe_net_query")
+pub fn pe_net_query(op: [u8], text: [u8], mut out: [u8]) -> u32 {
+    let v = std.json.Value.parse(std.text.from_utf8_lossy(text)) catch { _ => return 0u32 }
+    let .Ok(answer) = pe_network.replica_query(std.text.from_utf8_lossy(op), v) else { return 0u32 }
+    write_str_out(answer, mut out)
+}
+@export("pe_net_sha256")
+pub fn pe_net_sha256(bytes: [u8], mut out: [u8]) -> u32 {
+    if out.len() < 64u64 { return 64u32 }
+    write_str_out(pe_codec.sha256(bytes), mut out)
+}
+@export("pe_net_binary")
+pub fn pe_net_binary(prefix: u32, length: u32) -> bool { length >= 3u32 && prefix == pe_network.BINARY_MAGIC.to_u32() }
+
+struct NetFrames {
+    inbox: pe_network.DatagramReassembly
+    fragments: Vec<Vec<u8>>
+    packet: Vec<u8>
+}
+@export("pe_net_frames")
+pub fn pe_net_frames() -> u64 {
+    let frames = NetFrames {
+        inbox: pe_network.DatagramReassembly.new()
+        fragments: Vec.new<Vec<u8>>()
+        packet: Vec.new<u8>()
+    }
+    std.hot.box_new<std.Box<NetFrames>>(std.Box.new(move frames))
+}
+@export("pe_net_frames_free")
+pub fn pe_net_frames_free(handle: u64) -> bool { std.hot.try_box_drop<std.Box<NetFrames>>(handle) }
+
+@export("pe_net_split")
+pub fn pe_net_split(handle: u64, id: u32, bytes: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<std.Box<NetFrames>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<NetFrames>>(handle, move b) }
+    let t = b.view_of_mut()
+    t[0].fragments = pe_network.split_datagram(id, bytes, 1000u64) ?? Vec.new<Vec<u8>>()
+    t[0].fragments.len().to_u32()
+}
+@export("pe_net_accept")
+pub fn pe_net_accept(handle: u64, bytes: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<std.Box<NetFrames>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<NetFrames>>(handle, move b) }
+    let t = b.view_of_mut()
+    t[0].packet = t[0].inbox.accept(bytes) ?? Vec.new<u8>()
+    t[0].packet.len().to_u32()
+}
+priv fn net_write_bytes(data: [u8], mut out: [u8]) -> u32 {
+    if !data.is_empty() && out.len() >= data.len() {
+        let _ = std.slice.copy_bytes(mut out[0u64..data.len()], data)
+    }
+    data.len().to_u32()
+}
+@export("pe_net_part")
+pub fn pe_net_part(handle: u64, index: i32, mut out: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<std.Box<NetFrames>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<NetFrames>>(handle, move b) }
+    let t = b.view_of()
+    if index < 0i32 { return net_write_bytes(t[0].packet.view_of(), mut out) }
+    if index.to_u64() >= t[0].fragments.len() { return 0u32 }
+    net_write_bytes(t[0].fragments[index.to_u64()].view_of(), mut out)
+}
+
+@export("pe_game_predict_move")
+pub fn pe_game_predict_move(handle: u64, raw: [u8], mut out: [u8]) -> i64 {
+    let .Some(b) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move b) }
+    let g = b.view_of_mut()
+    match g[0].run.state.play.physics.predict_move_json(g[0].run.state.play.terrain, std.text.from_utf8_lossy(raw)) {
+        .Err(reason) => { g[0].last_err = move reason; -1i64 }
+        .Ok(result) => {
+            g[0].last_out = move result
+            write_str_out(g[0].last_out, mut out).to_i64()
+        }
+    }
+}
