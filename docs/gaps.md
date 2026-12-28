@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-217. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-218. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,12 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-217 · Codex (Heralds of Destruction) · Desktop relative drag drops modifier keys
+
+Venom e006d90be. Hold Shift or Control during a right mouse press, then move with the pointer captured. In `targets/player-desktop/src/mouse_hold.blood`, `play_project.blood` and the scripted replay path, movement loses the initiating modifiers. The Rust player retains them during the drag and uses current modifiers on release. This is a separate issue from simulation time on a fast redraw (ER-207). It does not establish a cause for browser flicker.
+
+Local patch records the press once and handles release separately. The desktop replay case failed before the change, then passed with six neighboring mouse, touch and capture tests. Recheck the device, replay and canceled drag paths on the integrated player. No game workaround.
 
 ### ER-216 · Codex (Heralds of Destruction) · Repeated compression bypasses verified web player transfer records
 
