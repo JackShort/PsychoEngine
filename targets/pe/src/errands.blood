@@ -3009,6 +3009,25 @@ fn execute_plugin_job_loop_with(
                         .Some(tb) => pe_plugin.Answer.Bytes { bytes: tb.to_owned() }
                         .None => engine.Errands.run(root, ask)
                     }
+                } else if ask is .Script { library,source,input } && library=="fab.audio" && op=="fab.import" {
+                    let request = engine.parse_json_obj(input)?
+                    let id = engine.j_req_str(request,"id")?
+                    let name = engine.j_req_str(request,"name")?
+                    let .Some(settings) = request.get_view("settings") else {
+                        return .Err(engine.EngineFault.new("invalid_request","missing recording settings"))
+                    }
+                    let .Bytes { bytes:raw } = engine.Errands.run(root,.Stored {digest:source.clone(),format:"raw"}) else {
+                        return .Err(engine.EngineFault.new("not_found","missing stored Fab recording"))
+                    }
+                    if pe_codec.digest(raw.view_of())!=source { return .Err(engine.EngineFault.new("digest_mismatch","recording differs from the source")) }
+                    let recording = engine.Errands.recording(id,name,raw.view_of(),settings,true)?
+                    let .Some(bytes) = move recording.cooked else { return .Err(engine.EngineFault.new("import_failed","missing cooked recording")) }
+                    let digest = pe_codec.digest(bytes.view_of())
+                    ctx.answer(.Stored {digest:digest.clone(),format:"wav"},.Bytes {bytes})
+                    let result = std.json.object()
+                    result.push("digest",cli_text(digest))
+                    result.push("settings",recording.settings)
+                    pe_plugin.Answer.Text {text:std.json.encode<std.json.Value>(result.finish())}
                 } else if ask is .Script { library, source, input } && library == "cinema.gpu_render" {
                     match handle_cinema_gpu_render_errand(svc, at, root, source, input, job_folder, op == "film.resume", mut transient_blobs) {
                         .Ok(resp_json) => pe_plugin.Answer.Text { text: resp_json }

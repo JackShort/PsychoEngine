@@ -110,70 +110,26 @@ pub fn EngineService.import_asset_with(
     mut svc: EngineService,
     args_json: str,
     cook_model: |str, [u8], str| -> Result<CookedModelAsset, EngineFault>,
+    isolate_recordings: bool = false,
 ) -> Result<str, EngineFault> needs { Errands } {
-    svc.import_asset_impl(args_json, false, cook_model)
+    svc.import_asset_impl(args_json, isolate_recordings, cook_model)
 }
 
-/// Full native host `asset.import` entrypoint with BOTH `pe.ffi.codecs.CodecsRaw` (FLAC/MP3/WAV streaming)
+/// Full native host `asset.import` entrypoint with isolated recording worker
 /// AND `AssetCooker` (3D model cooking via `pe_importers.import_model_asset`).
 pub fn EngineService.import_asset_with_host(
     mut svc: EngineService,
     args_json: str,
-) -> Result<str, EngineFault> needs { Errands, pe.ffi.codecs.CodecsRaw, AssetCooker } {
-    let args = parse_json_obj(args_json)?
-    let sess = svc.session_with(args, .Stage)?
-    if svc.answered_before("asset.import", args, args_json)? is .Some(prev) { return .Ok(prev) }
-    let id = check_id(j_req_str(args, "id")?)?
-    let license = j_req_str(args, "license")?
-    let author = j_req_str(args, "author")?
-    let settings = match args.get_view("settings") {
-        .Some(v) => v.to_owned()
-        .None => empty_object()
-    }
-    if !(settings is .Object { .. }) { return .Err(EngineFault.new("invalid_request", "settings must be an object")) }
-
-    let path = resolve_source_in_project(svc.store.root_label, j_req_str(args, "path")?)?
-    let name = match rsplit_once_byte(path, 47u8) { .Some((_, last)) => last, .None => path.clone() }
-    let .Some((_, ending_raw)) = rsplit_once_byte(name, 46u8) else { return .Err(EngineFault.new("invalid_request", "missing file extension")) }
-    let ending = std.text.ascii_lower_str(ending_raw)
-    let raw = Errands.bring(svc.store.root_label, path, MAX_ASSET_FILE_BYTES)?
-    let raw_digest = pe_codec.digest(raw.view_of())
-    if j_opt_str(args, "digest") is .Some(pin) && pin != raw_digest {
-        return .Err(EngineFault.with_detail("digest_mismatch", "source digest mismatch", "{\"digest\":\"${raw_digest}\"}"))
-    }
-    let predecoded: Option<DecodedAudio> = if settings.get_view("stream") is .Some(sv) && !(sv is .Null)
-        && (ending == "flac" || ending == "mp3" || ending == "ogg" || ending == "wav")
-    {
-        if ending == "wav" {
-            match decode_wav_to_f32(raw.view_of()) {
-                .Ok(d) => .Some(move d)
-                .Err(e) => {
-                    if e.message.contains("ADPCM WAV") { return .Err(e) }
-                    .Some(decode_audio_with_codecs(raw.view_of(), ending)?)
-                }
-            }
-        } else {
-            .Some(decode_audio_with_codecs(raw.view_of(), ending)?)
-        }
-    } else {
-        .None
-    }
-    let base = j_req_str(args, "base")?
-    let old = svc.store.read_revision(base)?
-    let kind = j_opt_str(settings, "kind") ?? ""
-    let file = if kind != "surface" && kind != "profile" && !(settings.get_view("stream") is .Some(sv2) && !(sv2 is .Null)) && is_model_source_ending(ending) {
-        let cooked = AssetCooker.cook_model(name, raw.view_of(), std.json.encode<std.json.Value>(settings))?
-        package_imported_model(old, ending, raw.view_of(), raw_digest, move settings, move cooked)?
-    } else {
-        read_asset_file_core(.Some(old.clone_project()), id, name, ending, raw.view_of(), move settings, move predecoded)?
-    }
-    svc.finish_import_asset(sess, args, args_json, base, old, id, author, license, move raw, move file)
+) -> Result<str, EngineFault> needs { Errands, AssetCooker } {
+    svc.import_asset_impl(args_json,true,|file: str, raw: [u8], settings_json: str| -> Result<CookedModelAsset, EngineFault> {
+        AssetCooker.cook_model(file,raw,settings_json)
+    })
 }
 
 priv fn EngineService.import_asset_impl(
     mut svc: EngineService,
     args_json: str,
-    _unused: bool,
+    isolate_recordings: bool,
     cook_model: |str, [u8], str| -> Result<CookedModelAsset, EngineFault>,
 ) -> Result<str, EngineFault> needs { Errands } {
     let op = "asset.import"
@@ -193,7 +149,8 @@ priv fn EngineService.import_asset_impl(
     let name = match rsplit_once_byte(path, 47u8) { .Some((_, last)) => last, .None => path.clone() }
     let .Some((_, ending_raw)) = rsplit_once_byte(name, 46u8) else { return .Err(EngineFault.new("invalid_request", "missing file extension")) }
     let ending = std.text.ascii_lower_str(ending_raw)
-    let raw = Errands.bring(svc.store.root_label, path, MAX_ASSET_FILE_BYTES)?
+    let limit = if j_opt_bool(settings,"stream",false) { 0xffff_ffffu64 } else { MAX_ASSET_FILE_BYTES }
+    let raw = Errands.bring(svc.store.root_label, path, limit)?
     let raw_digest = pe_codec.digest(raw.view_of())
     if j_opt_str(args, "digest") is .Some(pin) && pin != raw_digest {
         return .Err(EngineFault.with_detail("digest_mismatch", "source digest mismatch", "{\"digest\":\"${raw_digest}\"}"))
@@ -203,7 +160,12 @@ priv fn EngineService.import_asset_impl(
     let old = svc.store.read_revision(base)?
     let kind = j_opt_str(settings, "kind") ?? ""
     let has_stream = settings.get_view("stream") is .Some(sv) && !(sv is .Null)
-    let file = if kind != "surface" && kind != "profile" && !has_stream && is_model_source_ending(ending) {
+    let file = if has_stream && isolate_recordings {
+        if kind == "surface" || !j_opt_bool(settings,"stream",false) {
+            return .Err(EngineFault.new("invalid_request","settings.stream must be true, on a recording"))
+        }
+        Errands.recording(id,name,raw.view_of(),settings,false)?
+    } else if !has_stream && kind != "surface" && kind != "profile" && is_model_source_ending(ending) {
         let cooked = cook_model(name, raw.view_of(), std.json.encode<std.json.Value>(settings))?
         package_imported_model(old, ending, raw.view_of(), raw_digest, move settings, move cooked)?
     } else {

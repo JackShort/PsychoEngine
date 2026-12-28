@@ -698,9 +698,24 @@ pub fn import_model_asset_host(
     mut svc: engine.EngineService,
     args_json: str,
 ) -> Result<str, engine.EngineFault> needs { engine.Errands } {
+    // One route for direct, resident, SDK and custom authoring calls.
+    // Decoding uses the native codec service only in the child.
     svc.import_asset_with(args_json, |file: str, raw: [u8], settings_json: str| -> Result<engine.CookedModelAsset, engine.EngineFault> {
         cook_model_via_importers(file, raw, settings_json)
-    })
+    }, true)
+}
+
+fn cook_host_recording(header: std.json.Value, raw: [u8]) -> Result<engine.AssetFile,engine.EngineFault>
+needs { pe.ffi.codecs.CodecsRaw } {
+    let name = engine.j_req_str(header,"name")?
+    let id = engine.j_opt_str(header,"id") ?? ""
+    let ending = engine.recording_ending(name)?
+    let settings = match header.get_view("settings") {
+        .Some(v) => v.to_owned()
+        .None => std.json.object().finish()
+    }
+    let pcm = engine.decode_recording_native(raw,ending)?
+    engine.finish_recording(id,name,raw,settings,false,move pcm)
 }
 
 pub fn import_asset_host_full(

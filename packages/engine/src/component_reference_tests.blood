@@ -9,7 +9,7 @@ priv fn asked_plainly(mut svc: EngineService, op: str, args: str) -> str {
 test "each component is described with its fields" {
     let svc = EngineService.local("none", Project.blank("none", "None"))
     let all = asked_plainly(mut svc, "schema.list", "{}")
-    assert all.starts_with("{\"components\":[\"Transform\",\"Driver\",\"Body\",\"Visual\",\"Prop\",\"Collider\",\"Light\",\"Camera\",\"RenderTarget\",\"Emitter\",\"Decal\",\"BendVolume\",\"Clearing\",\"Policy\",\"Spot\",\"Custom\"]")
+    assert all.starts_with("{\"components\":[\"Transform\",\"Driver\",\"Body\",\"Visual\",\"Prop\",\"Collider\",\"Light\",\"Camera\",\"RenderTarget\",\"Emitter\",\"Gas\",\"Decal\",\"BendVolume\",\"Clearing\",\"Policy\",\"Spot\",\"Custom\"]")
     assert all.contains("\"settings\":[\"terrain\",\"play.controls\"]")
     for i in 0u64..COMPONENT_TEXTS.len() {
         let name = COMPONENT_TEXTS[i].0.clone()
@@ -66,4 +66,68 @@ test "components and rules are topics that lead to each other" {
     assert asked_plainly(mut svc, "describe", "{\"name\":\"gameplay.controls\"}").contains("\"script\":\"if (f.input.crank)")
     assert asked_plainly(mut svc, "describe", "{\"name\":\"component.Lamp\"}").starts_with("unknown_operation: ")
     assert asked_plainly(mut svc, "search", "{\"query\":\"spot\",\"limit\":200}").contains("\"name\":\"rule.light.spot\",\"domain\":\"rule\"")
+}
+
+test "Gas component documents every playback field and its two validation rules" {
+    let svc = EngineService.local("none", Project.blank("none", "None"))
+    let reply = asked_plainly(mut svc, "describe", r#"{"name":"component.Gas"}"#)
+    let v = object_value(reply)
+    let .Some(schema) = v.get_view("inputSchema") else { assert false; return }
+    let .Some(.Object { keys, .. }) = schema.get_view("properties") else { assert false; return }
+    let .Some(.Object { keys: defaults, .. }) = v.get_view("defaults") else { assert false; return }
+    assert keys.len() == 8u64 && defaults.len() == keys.len()
+    for i in 0u64..defaults.len() {
+        let found = false
+        for j in 0u64..keys.len() { if keys[j] == defaults[i] { found = true } }
+        assert found
+    }
+    assert schema.get_view("required") is .Some(.List { items }) && items.len() == 1u64 && items[0u64].as_str() == .Some("asset")
+    assert reply.contains("\"rules\":[\"rule.gas.invalid\",\"rule.gas.driver\"]")
+}
+
+priv fn gas_asset(id: str, source: str) -> AssetRecord {
+    let digest = pe_codec.digest_str(source)
+    AssetRecord {
+        id: id.clone(), format: "volume", source: canonical_asset_source(digest, "volume"), digest, bytes: source.len(),
+        author: "fixture", license: "original", distribute: true, settings_json: "{}"
+    }
+}
+
+test "Gas rebinding and source changes invalidate the preview and reach both foundation files" {
+    let p = Project.blank("gas", "Gas")
+    p.scene.entities.clear()
+    for (name, key) in [("emitter0", "smoke"), ("emitter1", "steam")] {
+        let _ = p.assets.insert(key.clone(), gas_asset(key, key))
+        let e = EntityDoc.new(name, "gas")
+        let _ = e.components.insert("Gas", "{\"asset\":\"${key}\"}")
+        p.scene.entities.push(move e)
+    }
+    assert validate_assets_list(p).is_empty()
+    assert asset_users(p, "smoke") == ["emitter0"]
+    let first = compute_preview_cook_key(p, 256u32, 128u32)
+    let _ = p.scene.entities[0u64].components.insert("Gas", r#"{"asset":"steam"}"#)
+    let _ = p.scene.entities[1u64].components.insert("Gas", r#"{"asset":"smoke"}"#)
+    let swapped = compute_preview_cook_key(p, 256u32, 128u32)
+    assert first != swapped
+    let _ = p.assets.insert("steam", gas_asset("steam", "other"))
+    assert compute_preview_cook_key(p, 256u32, 128u32) != swapped
+    let g = DependencyGraph.from_project(p)
+    let parts = pe_codec.SortedMap.new<(str,u64)>()
+    g.attach_scene_foundation("A", .None, "", r#"{"pages":[{"gas":{"steam":{},"smoke":{}}}]}"#, parts, p)
+    for (key, reason) in [
+        ("entity:emitter0", "Gas.asset"),
+        ("chunk:A/scenery.json", "gas clip size and digest"),
+        ("chunk:A/scenery/foundation.mesh", "resident gas clip")
+    ] {
+        let .Some(links) = g.inputs.get_view(key) else { assert false; return }
+        let found = false
+        for item in links { if item.target == "asset:steam" && item.reason == reason { found = true } }
+        assert found
+    }
+    let big = gas_asset("steam", "other")
+    big.bytes = art.MAX_GAS_CLIP_BYTES + 1u64
+    let _ = p.assets.insert("steam", move big)
+    assert !validate_assets_list(p).is_empty()
+    let _ = p.assets.remove("steam")
+    assert !validate_assets_list(p).is_empty()
 }

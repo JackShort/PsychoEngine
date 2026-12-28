@@ -546,6 +546,10 @@ pub fn bake_material_planes(
 /// Allocates a free material surface slot (or preserves existing slot for `key`) matching
 /// `crates/engine/src/surfaces.rs::binding`.
 pub fn surface_slot_binding(p: Project, key: str, requested_slot: Option<u32>, default_flags: u32) -> Result<(u32, u32), EngineFault> {
+    surface_slot_binding_with_flags(p, key, requested_slot, default_flags, .None)
+}
+
+fn surface_slot_binding_with_flags(p: Project, key: str, requested_slot: Option<u32>, default_flags: u32, override_flags: Option<u32>) -> Result<(u32, u32), EngineFault> {
     let taken = Vec.filled<bool>(art.MAX_LAYERS, false)
     let prev_slot: Option<u32> = .None
     let prev_flags: Option<u32> = .None
@@ -553,9 +557,12 @@ pub fn surface_slot_binding(p: Project, key: str, requested_slot: Option<u32>, d
         if p.assets.key_at(i) is .Some(aid) && p.assets.val_at_view(i) is .Some(a) {
             if a.format != "surface" { continue }
             if parse_json_obj(a.settings_json) is .Ok(sv) {
-                let s = match j_opt_u64(sv, "slot", art.MAX_LAYERS) { .Ok(v) => v, .Err(_) => art.MAX_LAYERS }
+                let s = surface_slot_number(sv) ?? art.MAX_LAYERS
                 let f = match j_opt_u64(sv, "flags", 0u64) { .Ok(v) => v.to_u32(), .Err(_) => 0u32 }
                 if aid == key {
+                    if s >= art.MAX_LAYERS && requested_slot is .None {
+                        return .Err(EngineFault.new("invalid_request", "invalid material slot on existing asset '${key}'"))
+                    }
                     if s < art.MAX_LAYERS { prev_slot = .Some(s.to_u32()) }
                     prev_flags = .Some(f)
                 } else if s < art.MAX_LAYERS {
@@ -584,8 +591,9 @@ pub fn surface_slot_binding(p: Project, key: str, requested_slot: Option<u32>, d
     if slot.to_u64() >= art.MAX_LAYERS || taken[slot.to_u64()] {
         return .Err(EngineFault.new("invalid_request", "missing, invalid or duplicate material slot ${slot}"))
     }
-    let flags = default_flags
-    if is_auto && (prev_slot is .None || ((prev_flags ?? 0u32) & art.MAT_FLAG_MODEL) != 0u32) {
+    let prior = if is_auto { prev_flags ?? default_flags } else { default_flags }
+    let flags = override_flags ?? prior
+    if is_auto && (prev_slot is .None || (prior & art.MAT_FLAG_MODEL) != 0u32) {
         flags = flags | art.MAT_FLAG_MODEL
     }
     .Ok((slot, flags))
@@ -1010,16 +1018,13 @@ pub fn handle_material_bake_op(
         let tile_scale = j_opt_f64(args, "tileScale", 1.0).to_f32()
         let virt = j_opt_bool(args, "virtual", false)
         let dry_run = j_opt_bool(args, "dryRun", false)
-        let slot_opt: Option<u32> = match args.get_view("slot") {
-            .Some(.Null) | .None => .None
-            _ => .Some((j_opt_u64(args, "slot", 0u64)?).to_u32())
-        }
+        let slot_opt = requested_surface_slot(args)?
         let opts = BakeMaterialOptions { edge, time, wetness, tile_scale, virtual_texture: virt, slot: slot_opt }
         let res = bake_project_material(root_opt, mut p, out_id, mat_id, opts, dry_run, pe_codec.SortedMap.new<Vec<u8>>())?
         return .Ok(res.to_json())
     }
     // Direct MLB1 tile bake using real resolved project material or preset (never hardcoded fixed color!)
-    let slot = (j_opt_u64(args, "slot", 1u64)?).to_u32()
+    let slot = requested_surface_slot(args)? ?? 1u32
     let edge = (j_opt_u64(args, "edge", 16u64)?).to_u32()
     let mat_name = match j_opt_str(args, "material") {
         .Some(m) => m

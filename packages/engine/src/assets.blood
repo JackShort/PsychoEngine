@@ -25,6 +25,7 @@ pub fn is_supported_asset_format(fmt: str) -> bool {
         || fmt == "model"
         || fmt == "profile"
         || fmt == "light"
+        || fmt == "volume"
 }
 
 /// Finds all project references (entities, sky, UI, materials, material instances, audio cues,
@@ -75,13 +76,27 @@ pub fn asset_users(p: Project, asset_id: str) -> Vec<str> {
             }
         } else if asset.format == "surface" {
             if parse_json_obj(asset.settings_json) is .Ok(sv) {
-                if j_opt_u64(sv, "slot", 9999u64) is .Ok(slot) {
-                    if slot < 9999u64 { out.push("material:${slot}") }
-                }
+                if surface_slot_number(sv) is .Some(slot) { out.push("material:${slot}") }
             }
         }
     }
     out
+}
+
+// Slots identify packets on disk. Reject fractions, overflow and out-of-range
+// values before narrowing to the u32 field in a MAT1 header.
+fn surface_slot_number(settings: std.json.Value) -> Option<u64> {
+    let .Some(raw) = settings.get_view("slot") else { return .None }
+    let .Some(n) = raw.as_u64() else { return .None }
+    if n < art.MAX_LAYERS { .Some(n) } else { .None }
+}
+
+fn requested_surface_slot(settings: std.json.Value) -> Result<Option<u32>, EngineFault> {
+    if settings.get_view("slot") is .None { return .Ok(.None) }
+    let .Some(n) = surface_slot_number(settings) else {
+        return .Err(EngineFault.new("invalid_request", "missing, invalid or duplicate material slot"))
+    }
+    .Ok(.Some(n.to_u32()))
 }
 
 /// Validates every asset record's digest, format, canonical source path, author, license,
@@ -92,7 +107,7 @@ pub fn validate_assets_list(p: Project) -> Vec<str> {
         issues.push("asset count (${p.assets.len()}) exceeds project budget (${MAX_ASSET_COUNT})")
     }
     let total_bytes: u64 = 0u64
-    let used_slots = pe_codec.SortedMap.new<bool>()
+    let used_slots = Vec.filled<bool>(art.MAX_LAYERS, false)
     for i in 0u64..p.assets.len() {
         if p.assets.key_at(i) is .Some(k) && p.assets.val_at_view(i) is .Some(a) {
             if !world.valid_id(k) {
@@ -104,6 +119,9 @@ pub fn validate_assets_list(p: Project) -> Vec<str> {
             if !is_supported_asset_format(a.format) {
                 issues.push("unsupported format '${a.format}' for asset '${k}'")
             }
+            if a.format == "volume" && a.bytes > art.MAX_GAS_CLIP_BYTES {
+                issues.push("volume asset ${k} exceeds 24 MiB")
+            }
             if a.source != canonical_asset_source(a.digest, a.format) {
                 issues.push("asset '${k}' has noncanonical source path '${a.source}'")
             }
@@ -113,22 +131,25 @@ pub fn validate_assets_list(p: Project) -> Vec<str> {
             if a.author.len() > 256u64 || a.license.len() > 4096u64 { issues.push("author or license of asset '${k}' is too long") }
             check_asset_settings(k, a, mut issues)
             if a.format == "surface" {
-                if parse_json_obj(a.settings_json) is .Ok(sv) {
-                    if j_opt_u64(sv, "slot", 9999u64) is .Ok(slot) {
-                        if slot >= 64u64 {
-                            issues.push("invalid material slot on surface asset '${k}'")
-                        } else {
-                            let sk = "${slot}"
-                            if used_slots.contains(sk) {
-                                issues.push("duplicate material slot ${slot} on asset '${k}'")
-                            } else {
-                                let _ = used_slots.insert(sk, true)
-                            }
-                        }
-                    }
+                let settings = object_value(a.settings_json)
+                let slot = surface_slot_number(settings) ?? art.MAX_LAYERS
+                if slot >= art.MAX_LAYERS {
+                    issues.push("invalid material slot on surface asset '${k}'")
+                } else if used_slots[slot] {
+                    issues.push("duplicate material slot ${slot} on asset '${k}'")
+                } else {
+                    used_slots[slot] = true
                 }
             }
             total_bytes += a.bytes
+        }
+    }
+    for e in p.scene.entities {
+        if e.components.get_view("Gas") is .Some(raw) {
+            let asset = j_opt_str(object_value(raw), "asset") ?? ""
+            if !(p.assets.get_view(asset) is .Some(a) && a.format == "volume") {
+                issues.push("${e.id}.Gas needs volume asset ${asset}")
+            }
         }
     }
     if total_bytes > MAX_ASSET_TOTAL_BYTES {
@@ -249,4 +270,30 @@ pub fn source_usage_json(p: Project) -> str {
     jb.push_u64(total)
     jb.push_byte(125u8)
     jb.into_str()
+}
+
+test "surface asset validation keeps high slots and rejects aliases and malformed slots" {
+    let p = Project.blank("slots", "Surfaces")
+    let bytes = "tile"
+    let digest = pe_codec.digest_str(bytes)
+    let a = AssetRecord {
+        id: "stone", format: "surface", source: canonical_asset_source(digest, "surface"),
+        digest, bytes: bytes.len(), author: "fixture", license: "original", distribute: true, settings_json: "{}"
+    }
+    for valid in [0u64, 63u64, 64u64, 158u64, art.MAX_LAYERS - 1u64] {
+        a.settings_json = "{\"slot\":${valid}}"
+        let _ = p.assets.insert("stone", a.clone_asset())
+        assert validate_assets_list(p).is_empty()
+        assert surface_slot_binding(p, "stone", .None, 0u32) is .Ok(pair) && pair.0.to_u64() == valid
+        let b = a.clone_asset()
+        b.id = "other"
+        let _ = p.assets.insert("other", move b)
+        assert !validate_assets_list(p).is_empty()
+        let _ = p.assets.remove("other")
+    }
+    for raw in ["{}", "{\"slot\":2016}", "{\"slot\":-1}", "{\"slot\":4294967454}", "{\"slot\":\"12\"}", "{\"slot\":null}", "{\"slot\":2.0}", "{\"slot\":1e2}", "{\"slot\":2.5}"] {
+        a.settings_json = raw.clone()
+        let _ = p.assets.insert("stone", a.clone_asset())
+        assert !validate_assets_list(p).is_empty()
+    }
 }

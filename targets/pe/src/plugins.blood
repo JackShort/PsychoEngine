@@ -951,18 +951,7 @@ pub fn cook_model_via_importers(
 /// BLAKE3 digest + canonical JSON report.
 pub layer ImportersAssetCooker: engine.AssetCooker {
     fn cook_model(file: str, raw: [u8], settings_json: str) -> Result<engine.CookedModelAsset, engine.EngineFault> {
-        let limits = pe_importers.ImportLimits.default()
-        if raw.len() > limits.max_file_bytes {
-            return .Err(engine.EngineFault.new("limit_exceeded", "${file}: input asset exceeds max_file_bytes"))
-        }
-        match try pe_importers.import_model_asset(file, raw, settings_json) {
-            .Ok(out) => .Ok(engine.CookedModelAsset {
-                vmd1_bytes: move out.vmd1_bytes
-                digest: out.digest
-                report_json: out.report_json
-            })
-            .Err(e) => .Err(import_error_to_fault(file, e))
-        }
+        cook_model_via_importers(file, raw, settings_json)
     }
 }
 
@@ -972,13 +961,53 @@ pub fn import_model_asset_host(
     mut svc: engine.EngineService,
     args_json: str,
 ) -> Result<str, engine.EngineFault> needs { engine.Errands } {
+    // One route for direct, resident, SDK and custom authoring calls.
+    // Decoding uses the native codec service only in the child.
     svc.import_asset_with(args_json, |file: str, raw: [u8], settings_json: str| -> Result<engine.CookedModelAsset, engine.EngineFault> {
         cook_model_via_importers(file, raw, settings_json)
-    })
+    }, true)
 }
 
 /// Full native host `asset.import` entrypoint requiring both `engine.AssetCooker` (`ImportersAssetCooker`)
 /// and `pe.ffi.codecs.CodecsRaw` (FLAC/MP3/OGG/WAV audio streaming + 3D models).
+fn cook_host_recording(header: std.json.Value, raw: [u8]) -> Result<engine.AssetFile,engine.EngineFault>
+needs { pe.ffi.codecs.CodecsRaw } {
+    let kind = engine.j_req_str(header,"kind")?
+    let name = engine.j_req_str(header,"name")?
+    let id = engine.j_opt_str(header,"id") ?? ""
+    let settings = match header.get_view("settings") {
+        .Some(v) => v.to_owned()
+        .None => std.json.object().finish()
+    }
+    if kind != "memory" && kind != "stream" { return .Err(engine.EngineFault.new("invalid_request","invalid recording request")) }
+    let selected = pe_importers.recording_member(name,raw,settings,kind == "memory") catch {
+        e => return .Err(import_error_to_fault(name,e))
+    }
+    if selected.content is .Some(data) {
+        return cook_selected_recording(id,selected.name,data.view_of(),settings,kind=="memory")
+    }
+    cook_selected_recording(id,selected.name,raw,settings,kind=="memory")
+}
+
+priv fn cook_selected_recording(id:str,name:str,source:[u8],settings:std.json.Value,fab:bool)
+    -> Result<engine.AssetFile,engine.EngineFault> needs { pe.ffi.codecs.CodecsRaw } {
+    let ending = engine.recording_ending(name)?
+    if ending != "ogg" {
+        let pcm = engine.decode_recording_native(source,ending)?
+        return engine.finish_recording(id,name,source,settings,fab,move pcm)
+    }
+    // Vendored miniaudio has no Vorbis backend.
+    let pcm = pe_importers.decode_audio_pure(source,0u32,0u32) catch {
+        e => return .Err(import_error_to_fault(name,e))
+    }
+    if pcm.channels == 0u32 { return .Err(engine.EngineFault.new("invalid_request","empty recording")) }
+    let decoded = engine.DecodedAudio {
+        channels:pcm.channels.to_u64(),sample_rate:pcm.sample_rate,
+        frames:pcm.samples.len()/pcm.channels.to_u64(),samples:move pcm.samples
+    }
+    engine.finish_recording(id,name,source,settings,fab,move decoded)
+}
+
 pub fn import_asset_host_full(
     mut svc: engine.EngineService,
     args_json: str,

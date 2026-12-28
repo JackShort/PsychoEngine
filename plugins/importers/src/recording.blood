@@ -1,0 +1,36 @@
+/// A local recording or an explicitly selected member of a data-only archive.
+namespace pe_importers
+
+pub struct RecordingMember {
+    pub name: str
+    pub content: Option<Vec<u8>> = .None
+}
+
+priv fn is_recording_name(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower.ends_with(".wav") || lower.ends_with(".ogg") || lower.ends_with(".flac") || lower.ends_with(".mp3")
+}
+
+pub fn recording_member(name: str, raw: [u8], settings: std.json.Value, fab: bool)
+    -> RecordingMember fails { ImportError } {
+    let chosen = if fab { mo_json_str(settings,"file","") } else { "" }
+    if fab && raw.len()>2u64 && raw[0u64]==80u8 && raw[1u64]==75u8 {
+        let zip = parse_zip_archive(raw,0xffff_ffffu64)?
+        let selected: Option<str> = .None
+        for i in 0u64..zip.files.len() {
+            if zip.files.key_at(i) is .Some(file) && is_recording_name(file)
+                && (chosen.is_empty() || chosen==file) {
+                if selected is .Some(_) { fail .InvalidFormat { reason:"multiple compatible files, specify settings.file" } }
+                selected = .Some(file.to_owned())
+            }
+        }
+        if selected is .Some(file) && zip.files.get_view(file) is .Some(data) {
+            return RecordingMember {name:file.clone(),content:.Some(data.to_owned())}
+        }
+        fail .InvalidFormat {reason:"recording not found in source archive"}
+    }
+    if !is_recording_name(name) || (!chosen.is_empty() && chosen!=name) {
+        fail .InvalidFormat {reason:"use a WAV, FLAC, Ogg Vorbis or MP3 recording"}
+    }
+    RecordingMember {name:name.clone()}
+}
