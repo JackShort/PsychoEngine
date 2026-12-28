@@ -1,6 +1,7 @@
 /// One simulation thread per live desktop session. The UI owns the current
-/// run and its input log. The worker owns only a detached world and immutable
-/// command rows. Compiled code has a separate speculative guest on the host. Each result crosses back once.
+/// run and its input log. The worker owns a detached world and a fork of
+/// the statically linked program. Dynamically loaded code continues to run
+/// on its loading thread. Each accepted result crosses back once.
 namespace pe_player_desktop
 
 struct DesktopTickSlot {
@@ -8,6 +9,7 @@ struct DesktopTickSlot {
     tick: u32
     elapsed: u64 = 0u64
     ready: bool = true
+    checkpoints: Vec<world.WorkerCheckpoint<pe_linked.ProgramState>> = []
     guests: Vec<DesktopGuestFrame> = []
     shadow: Vec<world.Ahead<world.VenomScriptModule, pe_stock.DesktopPluginSet>> = []
     row: Vec<world.AheadRow<world.VenomScriptModule, pe_stock.DesktopPluginSet>>
@@ -47,18 +49,12 @@ priv fn stage_script(
     commands: [world.Command], mut cb: DesktopCompiledBridge,
 ) -> Result<DesktopGuestFrame,str> {
     world.PluginSet.swap_walk(mut plugins, mut walk)
-    let frame = begin_desktop_guest(mut state, mut script, mut plugins, commands, mut cb)?
-    // The linked guest has an input recording, not a restorable state
-    // string. Its keep handle stays alive until publish_row accepts the
-    // detached world. Only dynamic guest replicas can commit here.
-    let saved: Option<str> = if cb.module.recording_only() { .None } else {
-        if frame.ran {
-            cb.module.commit_compiled_program()
-            cb.last_save = cb.module.saved_state()
-        }
-        .Some(cb.last_save.clone())
+    let frame = begin_desktop_guest(mut state, mut script, mut plugins, commands, mut cb.module)?
+    if frame.ran {
+        cb.module.commit_compiled_program()
+        cb.last_save = cb.module.saved_state()
     }
-    .Ok(DesktopGuestFrame { tick: move frame.tick, end: move frame.end, saved: move saved })
+    .Ok(DesktopGuestFrame { tick: move frame.tick, end: move frame.end, saved: .Some(cb.last_save.clone()) })
 }
 
 priv fn finish_script(
@@ -72,8 +68,33 @@ priv fn finish_script(
     .Ok(move step)
 }
 
+/// The speculative script, physics and plugins advance together. Even a
+/// completed script cannot reach the owner if a later phase rejects the row.
+priv fn step_linked_worker(
+    mut state: world.SimState, mut script: world.VenomScriptModule,
+    mut plugins: pe_stock.DesktopPluginSet, mut walk: world.WalkGround,
+    commands: [world.Command], mut module: world.CompiledProgramModule<pe_linked.Program>,
+    mut checkpoints: Vec<world.WorkerCheckpoint<pe_linked.ProgramState>>,
+) -> Result<world.SimStep, str> {
+    let names = module.worker_names()
+    world.PluginSet.swap_walk(mut plugins, mut walk)
+    let frame = begin_desktop_guest(mut state, mut script, mut plugins, commands, mut module)?
+    let ran = frame.ran
+    let guest = DesktopGuestFrame { tick: move frame.tick, end: move frame.end, saved: .None }
+    let result = finish_script(mut state, mut plugins, mut walk, move guest)
+    if result is .Ok(_) {
+        let update = module.worker_checkpoint<pe_linked.Program, pe_linked.ProgramState>(
+            names, ran, { mut p => p.worker_state() })
+        checkpoints.push(move update)
+    } else {
+        module.rollback_compiled_program()
+    }
+    move result
+}
+
 struct DesktopTickBatch {
     generation: u64
+    linked: Vec<world.CompiledProgramModule<pe_linked.Program>> = []
     states: Vec<world.Ahead<world.VenomScriptModule, pe_stock.DesktopPluginSet>>
 }
 
@@ -99,20 +120,22 @@ linear struct DesktopTickWorker {
 priv fn tick_thread(move job: DesktopTickJob) {
     let DesktopTickJob { requests, replies, generation } = move job
     let stamp = 0u64
+    let linked = Vec.new<world.CompiledProgramModule<pe_linked.Program>>()
     let states = Vec.new<world.Ahead<world.VenomScriptModule, pe_stock.DesktopPluginSet>>()
     loop {
         let task = try { requests.recv()? } catch { std.sync.ChannelClosed => break }
         match move task {
-            .Cancel => states.clear()
+            .Cancel => { states.clear(); linked.clear() }
             .Begin { batch } => {
                 stamp = batch.generation
                 if stamp != std.sync.Shared.with(generation, { v => v.load(.Acquire) }) { continue }
                 states = move batch.states
+                linked = move batch.linked
             }
             .Step { slot } => {
                 let current = std.sync.Shared.with(generation, { v => v.load(.Acquire) })
                 if current != slot.generation {
-                    if stamp != current { states.clear() }
+                    if stamp != current { states.clear(); linked.clear() }
                     continue
                 }
                 let start = std.perf.now_ns()
@@ -128,7 +151,16 @@ priv fn tick_thread(move job: DesktopTickJob) {
                             (move commands, move result)
                         })
                 } else if current != stamp || states.is_empty() { slot.ready=false }
-                else { states[0u64].calculate(mut slot.row[0u64]) }
+                else if !linked.is_empty() {
+                    let updates = Vec.new<world.WorkerCheckpoint<pe_linked.ProgramState>>()
+                    states[0u64].calculate_with(mut slot.row[0u64],
+                        { mut state, mut script, mut plugins, mut walk, move commands =>
+                            let result = step_linked_worker(mut state, mut script, mut plugins, mut walk,
+                                commands.view_of(), mut linked[0u64], mut updates)
+                            (move commands, move result)
+                        })
+                    slot.checkpoints = move updates
+                } else { states[0u64].calculate(mut slot.row[0u64]) }
                 slot.elapsed += std.perf.now_ns() - start
                 if std.sync.Shared.with(generation, { v => v.load(.Acquire) }) == current {
                     if replies.send(move slot) is .Err(_) { break }
@@ -216,10 +248,7 @@ struct DesktopTicks {
     here: u32 = 0u32
 }
 
-fn DesktopTicks.forget(mut b: DesktopTicks, mut compiled: Vec<DesktopCompiledBridge>) {
-    if b.linked && !compiled.is_empty() && compiled[0].module.recording_only() {
-        compiled[0].module.rollback_compiled_program()
-    }
+fn DesktopTicks.forget(mut b: DesktopTicks, mut _compiled: Vec<DesktopCompiledBridge>) {
     b.linked = false
     close_desktop_guests(mut b.guests)
     b.detached.clear()
@@ -259,22 +288,26 @@ fn DesktopTicks.start(
     b.generation = previous + 1u64 + previous % 2u64
     std.sync.Shared.with(worker.generation, { v => v.store(b.generation, .Release) })
     while worker.replies.try_recv() is .Ok(_) {}
-    if !compiled.is_empty() {
-        b.linked = compiled[0].module.recording_only()
-        if !b.linked {
-            let .Ok(guest) = fork_tick_guest(run, compiled[0u64]) else { return false }
-            b.guests.push(move guest)
-        }
+    b.linked = !compiled.is_empty() && compiled[0].module.recording_only()
+    if !compiled.is_empty() && !b.linked {
+        let .Ok(guest) = fork_tick_guest(run, compiled[0u64]) else { return false }
+        b.guests.push(move guest)
         b.detached.push(move state)
         b.active = true
         return true
     }
     let batch = DesktopTickBatch { generation: b.generation, states: [move state] }
+    if b.linked {
+        if run.simulation != compiled[0].simulation { return false }
+        let module = compiled[0].module.worker_copy<DesktopProgram, pe_linked.Program>(
+            { p => p.built_in[0].fork_program() })
+        batch.linked.push(move module)
+    }
     b.active = worker.requests.try_send(DesktopWork.Begin { batch: move batch }) is .Ok(_)
     b.active
 }
 
-priv fn stage_linked(
+priv fn stage_dynamic(
     mut shadow: world.Ahead<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
     mut row: world.AheadRow<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
     mut guest: DesktopCompiledBridge, mut prepared: Vec<DesktopGuestFrame>
@@ -290,16 +323,11 @@ priv fn stage_linked(
 priv fn DesktopTicks.prepare_guest(
     mut b: DesktopTicks, mut slot: DesktopTickSlot, mut compiled: Vec<DesktopCompiledBridge>,
 ) -> bool {
-    if b.linked || !b.guests.is_empty() {
+    if !b.guests.is_empty() {
         if !b.pending.is_empty() || b.detached.is_empty() { return false }
         let started = std.perf.now_ns()
         let prepared = Vec.new<DesktopGuestFrame>()
-        if b.linked {
-            if compiled.is_empty() { b.forget(mut compiled); return false }
-            stage_linked(mut b.detached[0u64], mut slot.row[0u64], mut compiled[0], mut prepared)
-        } else {
-            stage_linked(mut b.detached[0u64], mut slot.row[0u64], mut b.guests[0u64], mut prepared)
-        }
+        stage_dynamic(mut b.detached[0u64], mut slot.row[0u64], mut b.guests[0u64], mut prepared)
         if prepared.is_empty() { b.forget(mut compiled); return false }
         slot.guests = move prepared
         slot.shadow = std.mem.replace(mut b.detached, Vec.new<world.Ahead<world.VenomScriptModule, pe_stock.DesktopPluginSet>>())
@@ -330,6 +358,10 @@ fn DesktopTicks.take(
 ) -> Result<bool, str> {
     if b.pending.is_empty() { return .Ok(false) }
     let next = b.pending[0u64]
+    if b.linked && (compiled.is_empty() || !compiled[0].module.recording_only() || compiled[0].simulation != run.simulation) {
+        b.forget(mut compiled)
+        return .Ok(false)
+    }
     if !run.valid_ahead_row(next.tick, next.count) {
         b.forget(mut compiled)
         return .Ok(false)
@@ -349,7 +381,13 @@ fn DesktopTicks.take(
         let _ = try b.pending.remove(0u64)
         let accepted = run.publish_row(move row)?
         if accepted {
-            if b.linked { compiled[0].module.commit_compiled_program() }
+            if b.linked {
+                let .Ok(checkpoint) = try slot.checkpoints.pop() else {
+                    return .Err("the linked worker omitted its checkpoint")
+                }
+                compiled[0].module.accept_worker<DesktopProgram, pe_linked.ProgramState>(move checkpoint,
+                    { mut p, move state => p.built_in[0].accept_worker_state(move state) })
+            }
             if !slot.shadow.is_empty() { b.detached = move slot.shadow }
             b.measure(slot.elapsed)
             b.beside += 1u32

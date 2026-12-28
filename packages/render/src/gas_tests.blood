@@ -2,17 +2,38 @@ namespace pe_render
 
 test "animated gas cropped windows include both interpolation rims" {
     let a = Vec.filled<u8>(2048u64, 0u8)
-    let empty = GasBounds.active(a.view_of(), 8u32)
+    let entire = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let empty = GasBounds.active(a.view_of(), 8u32).mapped(entire, 8u32)
     assert empty.pair(empty) is .None
     a[4u64 * (5u64 + 8u64 * 6u64 + 64u64 * 4u64) + 3u64] = 255u8
-    let f = GasBounds.active(a.view_of(), 8u32)
+    let occupied = GasBounds.active(a.view_of(), 8u32)
+    let f = occupied.mapped(entire, 8u32)
     let .Some((lo, hi)) = empty.pair(f) else { assert false; return }
     assert lo.to_array() == [3.0f32,4.0f32,2.0f32] && hi.to_array() == [8.0f32,8.0f32,7.0f32]
     a[4u64 * (2u64 + 8u64 * 6u64 + 64u64 * 4u64)] = 1u8
-    let .Some((low, high)) = f.pair(GasBounds.active(a.view_of(), 8u32)) else { assert false; return }
+    let .Some((low, high)) = f.pair(GasBounds.active(a.view_of(), 8u32).mapped(entire, 8u32)) else { assert false; return }
     assert low.to_array() == [0.0f32,4.0f32,2.0f32] && high.to_array() == [8.0f32,8.0f32,7.0f32]
-    let box = f.mapped([0.125f32,0.125f32,0.0f32,0.5f32],8u32)
-    assert box.lo == [2u32,3u32,1u32] && box.hi == [5u32,5u32,4u32]
+    let box = occupied.mapped([0.125f32,0.125f32,0.0f32,0.5f32],8u32)
+    assert box.lo == [2.5f32,3.0f32,1.0f32] && box.hi == [5.0f32,5.5f32,3.5f32]
+}
+
+test "animated gas fractional windows cover displaced filter taps" {
+    let a = Vec.filled<u8>(2048u64,0u8)
+    a[4u64 * (5u64 + 8u64 * 6u64 + 64u64 * 4u64) + 2u64] = 1u8
+    let first = GasBounds.active(a.view_of(),8u32).mapped([0.125f32,0.125f32,0.0f32,0.5f32],8u32)
+    let b = Vec.filled<u8>(2048u64,0u8)
+    b[4u64 * (1u64 + 8u64 + 64u64) + 3u64] = 1u8
+    let crop = [0.25f32;4]
+    let second = GasBounds.active(b.view_of(),8u32).mapped(crop,8u32)
+    assert second.lo == [1.75f32;3] && second.hi == [3.0f32;3]
+    let .Some((lo, hi)) = first.pair(second) else { assert false; return }
+    assert lo.to_array() == [1.75f32,1.75f32,1.0f32] && hi.to_array() == first.hi
+    let .Some((back_lo, back_hi)) = second.pair(first) else { assert false; return }
+    assert back_lo == lo && back_hi == hi
+    b[0u64] = 1u8
+    b[2047u64] = 1u8
+    let rim = GasBounds.active(b.view_of(),8u32).mapped(crop,8u32)
+    assert rim.lo == [0.0f32;3] && rim.hi == [8.0f32;3]
 }
 
 test "animated gas inside and outside the camera" {

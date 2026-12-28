@@ -1101,6 +1101,92 @@ pub fn CompiledProgramModule.start<S: pe.Program>(
     })
 }
 
+/// The post-tick checkpoint of a detached worker. A caller must deliver
+/// accepted rows exactly once, in order, and discard the whole generation
+/// on a stale command. Immutable script data never travels with a row.
+pub struct WorkerCheckpoint<T> {
+    state: T
+    store: ScriptStore
+    words: Vec<str>
+    terms: Option<pe_codec.SortedMap<u32>>
+    costs: Vec<ScriptCost>
+    told: Vec<ScriptTold>
+    saved: str
+    root_len: u64
+}
+
+/// Track additions to the lasting word table in the order they appeared.
+/// Transient actor names and command rows stay on the worker.
+pub struct WorkerNames {
+    words: u64
+    terms: u64
+}
+
+pub fn CompiledProgramModule.worker_names<S>(m: CompiledProgramModule<S>) -> WorkerNames {
+    WorkerNames { words: m.run.view.lasting, terms: m.run.terms.len() }
+}
+
+/// Fork the run using only the statically linked program. In particular a
+/// native library and its function table can stay on the loading thread.
+pub fn CompiledProgramModule.worker_copy<S, Q>(
+    m: CompiledProgramModule<S>, fork: |S| -> Q from {},
+) -> CompiledProgramModule<Q> from {} {
+    CompiledProgramModule {
+        run: m.run.fork_as<S, Q>(fork(m.run.program))
+        seen: m.seen.clone()
+        id: m.id.clone()
+        abi: m.abi
+        saved_json: m.saved_json.clone()
+        saved_root_len: m.saved_root_len
+        pre_tick: .None
+    }
+}
+
+/// A private guest has already stepped. Keep its state, the timers and
+/// the same report that will be published with this exact world row.
+pub fn CompiledProgramModule.worker_checkpoint<S: pe.Program + ProgramFork, T>(
+    mut m: CompiledProgramModule<S>, from_names: WorkerNames, ran: bool,
+    capture: |mut S| -> T from {},
+) -> WorkerCheckpoint<T> from {} {
+    m.commit_compiled_program()
+    m.seen_committed = ran
+    let names = Vec.new<str>()
+    for i in from_names.words..m.run.view.lasting { names.push(m.run.view.words.text(i.to_u32())) }
+    WorkerCheckpoint {
+        state: capture(mut m.run.program)
+        store: m.run.store.clone_store()
+        words: move names
+        terms: if m.run.terms.len() == from_names.terms { .None } else { .Some(m.run.terms.clone()) }
+        costs: m.run.costs.clone()
+        told: m.run.told.clone()
+        saved: m.saved_json.clone()
+        root_len: m.saved_root_len
+    }
+}
+
+/// Pair an accepted world and its private guest state without retaining
+/// any reference to the worker. The host may now resume serially.
+pub fn CompiledProgramModule.accept_worker<S, T>(
+    mut m: CompiledProgramModule<S>, move checkpoint: WorkerCheckpoint<T>,
+    install: |mut S, move T| -> () from {},
+) {
+    let WorkerCheckpoint { state, store, words, terms, costs, told, saved, root_len } = move checkpoint
+    install(mut m.run.program, move state)
+    m.run.store = move store
+    if !words.is_empty() {
+        m.run.view.words.cut(m.run.view.lasting)
+        for name in words { let _ = m.run.view.lasting_word(name) }
+    }
+    if move terms is .Some(next) { m.run.terms = move next }
+    m.run.view.stale = true
+    m.run.spoiled = ""
+    m.run.costs = move costs
+    m.run.told = move told
+    m.saved_json = move saved
+    m.saved_root_len = root_len
+    m.seen_committed = false
+}
+
 /// Start the accepted code with fresh world and binding states. This keeps
 /// resets independent of a writable compiler cache or source tree edits.
 pub fn CompiledProgramModule.restarted<S: pe.Program + ProgramWorker>(

@@ -163,6 +163,17 @@ priv fn put_level(mut source: Source, move level: Vec<{ns}.Level>) {{
     s.level = move level
     source.root.state = .Some(move s)
 }}
+fn copy_source(mut program: pe.BuiltIn<Source>) -> Source {{
+    let level = take_level(mut program.game)
+    let copy = program.game.clone()
+    put_level(mut program.game, move level)
+    move copy
+}}
+fn receive_source(mut program: pe.BuiltIn<Source>, move source: Source) {{
+    let level = take_level(mut program.game)
+    program.game = move source
+    put_level(mut program.game, move level)
+}}
 fn keep_source(mut program: pe.BuiltIn<Source>) -> u64 {{
     let level = take_level(mut program.game)
     let kept = program.keep()
