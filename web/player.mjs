@@ -1941,6 +1941,23 @@ function identityMatrix4() {
   ])
 }
 
+// A worker owns its WebAssembly instance. Keep its scheduling functions
+// with the streaming state that handed it the scene and GPU handles.
+export function levelPolicy() {
+  const e = requireWasm().exports
+  return {
+    pe_level_observe: e.pe_level_observe,
+    pe_level_prefetch: e.pe_level_prefetch,
+    pe_level_retry: e.pe_level_retry,
+    pe_level_batch: e.pe_level_batch,
+    pe_level_tick: e.pe_level_tick,
+    pe_level_result: e.pe_level_result,
+    pe_level_page: e.pe_level_page,
+    pe_level_cell: e.pe_level_cell,
+    pe_level_defaults: e.pe_level_defaults,
+  }
+}
+
 export class PreparedLevel {
   constructor(meta = {}) {
     this._meta = meta
