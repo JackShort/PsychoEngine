@@ -585,12 +585,29 @@ priv fn model_threshold(view: ListView, bias: f32) -> f32 {
 }
 
 /// Keeps the full submission's matrices and casting state off the camera-only fast path (`8bf227edd`).
-priv fn CompactProp.submit(mut p: CompactProp, mut l: ActorLists, group: u32, mut a: SceneActor, f: ListFrame, model: DrawModel, now: PartNow, hits: PieceHits) {
+priv fn CompactProp.submit(mut p: CompactProp, mut l: ActorLists, group: u32, mut a: SceneActor, f: ListFrame, model: DrawModel, now: PartNow, hits: PieceHits, away: f32) {
     let b = p.bounds
     let matrix = a.parts[0u64].pieces[0u64].previous
     let who = PieceOwner { group, part: 0u32, tag: a.tag, driven: false, sort_offset: p.sort }
     let sent = PieceSent { hits, place: matrix, old: matrix, bounds: b, reach: b }
     if hits.visible { l.stats.visible += 1u32 }
+    // A settled solid can use the same prepared row for both camera and
+    // sun. Keep cascade selection, caster stamps and shadow LOD in one path.
+    if p.solid && !hits.near && !hits.haze && hits.sun != 0u32 && p.made.shade >= 1.0f32 &&
+        !f.audit && !model.pieces[0u64].skinned {
+        let object = group_number(group, l.objects.len())
+        let row = p.made.row
+        row.previous = row.current
+        if hits.visible {
+            l.ordinary(f, group, b, b, p.made, sorted_at(away, p.sort), p.has_fine, row)
+        } else {
+            if f.lit && p.made.light != 0u32 { row.custom[3u64] = p.made.light }
+            l.objects.push(row)
+            l.stats.culled += 1u32
+        }
+        l.cast_piece(f, who, now, mut a.parts[0u64], model, 0u64, p.made, sent, object, away, false, false, false, .None)
+        return
+    }
     l.piece(f, who, now, mut a.parts[0u64], model, 0u64, p.made, sent)
     // Once the glow settles, drawing only to the camera has no pose, material or history to update.
     let has_job = a.parts[0u64].jobs.len() > 0u64 && !(a.parts[0u64].jobs[0u64] is .None)
@@ -665,7 +682,7 @@ priv fn CompactProp.draw(mut p: CompactProp, mut l: ActorLists, group: u32, mut 
     }
     hits.visible = camera
     let now = p.now(f, visible, px, shadow)
-    p.submit(mut l, group, mut a, f, model, now, hits)
+    p.submit(mut l, group, mut a, f, model, now, hits, squared)
     l.fixed_hits += 1u64
     true
 }

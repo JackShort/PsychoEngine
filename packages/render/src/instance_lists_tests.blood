@@ -1863,3 +1863,51 @@ test "cloth gates record submitted surfaces and drop hidden and distant wearers"
         if i != 1u32 { assert lists.stats.skinned > 0u32 }
     }
 }
+
+test "settled solid sun rows match full submission for visible and shadow-only props" {
+    let make_lists = || -> InstanceLists {
+        let unit = PieceBounds { lo: pe_math.Vec3.splat(-0.5f32), hi: pe_math.Vec3.splat(0.5f32) }
+        let model = DrawModel.of([ModelPiece { first: 0u32, count: 3u32, rest: unit }])
+        let props = Vec.new<SceneActor>()
+        for i in 0u32..4u32 {
+            let part = ActorPart.new(0u32, pe_math.Mat4.identity(), [PiecePaint {}])
+            part.shadow_only = i == 1u32
+            props.push(SceneActor {
+                tag: i + 1u32, parts: [move part]
+                fallback: pe_math.Mat4.from_translation(pe_math.vec3(i.to_f32() * 3.0f32, 0.0f32, 0.0f32))
+            })
+        }
+        InstanceLists.new([move model], move props)
+    }
+    let (fast, reference) = (make_lists(), make_lists())
+    let styles = Vec.filled<[u32; 6]>(1u64, [0u32; 6])
+    let wide = pe_math.Mat4.from_scale(pe_math.Vec3.splat(0.04f32))
+    let sun = OrthoFrustum.from_clip(wide)
+    let eye = pe_math.vec3(0.0f32, 0.5f32, 7.0f32)
+    for frame in 0u32..14u32 {
+        let clip = if frame < 7u32 { wide } else { pe_math.Mat4.identity() }
+        let setup = |mut batch: InstanceLists, audit: bool| {
+            batch.frame.audit = audit
+            batch.frame.sight.look([ListView { eye, clip, px: 640.0f32 }])
+            batch.frame.lamps_known = true
+            batch.frame.sun = .Some([sun; 5])
+            batch.frame.picture = frame + 1u32
+            batch.frame.reset = frame == 0u32 || frame == 9u32
+            batch.frame.lit = frame % 2u32 == 0u32
+        }
+        setup(mut fast, false)
+        setup(mut reference, true)
+        std.sync.SimPool.with_threads<()>(1u64, || {
+            fast.prepare([], [])
+            reference.prepare([], [])
+        })
+        let draw = fast.digest_seen(mut styles)
+        let full = reference.digest_seen(mut styles)
+        for k in 0u64..6u64 { assert draw[k].sum == full[k].sum }
+        assert fast.frame_totals() == reference.frame_totals()
+        if frame == 6u32 || frame == 12u32 {
+            assert fast.fixed_hits == 4u64 && fast.sums.static_counts[0u64] == 4u32
+            assert fast.stats.visible == (if frame == 6u32 { 3u32 } else { 1u32 })
+        }
+    }
+}
