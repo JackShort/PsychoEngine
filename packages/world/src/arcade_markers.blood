@@ -1,0 +1,166 @@
+/// A viewport clips labels in screen space. A target crossing behind the
+/// player stays on its original side by using the undivided clip direction.
+namespace world
+
+struct HudBounds { w: f64, h: f64, side: f64, top: f64, bottom: f64 }
+struct HudProjected { x: f64, y: f64, offscreen: bool = false, angle: f64 = 0.0 }
+struct HudLabel { left: f64, top: f64, width: f64 }
+
+priv fn hud_matrix(q: std.json.Value) -> Option<[f64; 16]> {
+    let .Some(.List { items }) = q.get_view("matrix") else { return .None }
+    if items.len() != 16u64 { return .None }
+    let m = [0.0f64; 16]
+    for i in 0u64..16u64 {
+        let .Some(v) = items[i].as_f64() else { return .None }
+        m[i] = v
+    }
+    .Some(m)
+}
+priv fn HudBounds.project(b: HudBounds, m: [f64; 16], point: [f64; 3]) -> Option<HudProjected> {
+    let cx = 0.5*b.w
+    let cy = 0.5*b.h
+    let x = point[0]
+    let y = point[1]
+    let z = point[2]
+    let w = m[3]*x+m[7]*y+m[11]*z+m[15]
+    let dx = cx*(m[0]*x+m[4]*y+m[8]*z+m[12])
+    let dy = -cy*(m[1]*x+m[5]*y+m[9]*z+m[13])
+    if !std.f64.is_finite(dx+dy+w) { return .None }
+    let horizontal = std.num.max(1.0,cx-b.side)
+    let vertical = std.num.max(1.0,cy-(if dy < 0.0 { b.top } else { b.bottom }))
+    if w > 0.0001 && std.f64.abs(dx) <= horizontal*w && std.f64.abs(dy) <= vertical*w {
+        return .Some(HudProjected { x: cx+dx/w, y: cy+dy/w })
+    }
+    if std.f64.abs(dx)+std.f64.abs(dy) < 0.00001 { dy = 1.0 }
+    let k = std.num.max(std.f64.abs(dx)/horizontal,std.f64.abs(dy)/vertical)
+    .Some(HudProjected { x: cx+dx/k, y: cy+dy/k, offscreen: true, angle: std.f64.atan2(dy,dx) })
+}
+
+priv fn HudProjected.value(p: HudProjected) -> std.json.Value {
+    let out = std.json.object()
+    out.push("x",tv_num(p.x))
+    out.push("y",tv_num(p.y))
+    out.push("angle",tv_num(p.angle))
+    out.push("offscreen",tv_bool(p.offscreen))
+    out.finish()
+}
+
+fn hud_project(q: std.json.Value) -> std.json.Value {
+    let .Some(m) = hud_matrix(q) else { return .Null }
+    let .Some(point) = tracker_point(q,"position") else { return .Null }
+    let margin = tracked_field(q,"margins")
+    let view = HudBounds {
+        w: hud_number(q,"width"), h: hud_number(q,"height"),
+        side: hud_number(margin,"side",32.0), top: hud_number(margin,"top",66.0), bottom: hud_number(margin,"bottom",54.0)
+    }
+    if view.project(m,point) is .Some(p) { return p.value() }
+    .Null
+}
+
+fn hud_size(q: std.json.Value) -> f64 {
+    let size = hud_number(q,"size",1.0)
+    if size > 0.0 { size } else { 1.0 }
+}
+
+priv fn HudBounds.marker(b: HudBounds, q: std.json.Value, m: std.json.Value,
+    i: u64, p: HudProjected, mut labels: Vec<HudLabel>) -> std.json.Value {
+    let focus = tracked_flag(m,"focus")
+    let radius = std.num.clamp(hud_number(m,"size",if focus { 13.0 } else { 8.0 }),3.0,32.0)
+    let shape = tracked_string(m,"shape")
+    if p.offscreen { shape = "arrow" } else if shape.is_empty() { shape = "diamond" }
+    let label = tracked_string(m,"label")
+    let record = std.json.object()
+    record.push("id",tracked_field(m,"id"))
+    record.push("label",tv_str(label))
+    record.push("shape",tv_str(shape))
+    record.push("radius",tv_num(radius))
+    if !label.is_empty() && (!p.offscreen || tracked_flag(m,"edgeLabel")) {
+        let scale = hud_size(q)
+        let measured = 0.0f64
+        if q.get_view("widths") is .Some(.List { items }) && i < items.len() { measured = items[i].as_f64() ?? 0.0 }
+        let width = std.num.min(measured,156.0*scale)+14.0
+        let height = std.f64.ceil(21.0*scale)
+        let left = std.num.max(6.0,std.num.min(p.x-width*0.5,b.w-width-6.0))
+        let sign = if p.y > b.h*0.74 || tracked_flag(m,"above") { -1.0f64 } else { 1.0f64 }
+        let top = p.y+sign*(radius+height*0.5+5.0)-height*0.5
+        let available = true
+        for j in 0u64..labels.len() {
+            let r = labels[j]
+            if r.left+r.width > left && r.left < left+width && std.f64.abs(r.top-top) < height {
+                available = false
+                break
+            }
+        }
+        if available {
+            labels.push(HudLabel { left, top, width })
+            let box = std.json.object()
+            box.push("left",tv_num(left))
+            box.push("top",tv_num(top))
+            box.push("width",tv_num(width))
+            box.push("height",tv_num(height))
+            record.push("rect",box.finish())
+        }
+    }
+    let out = std.json.object()
+    out.push("record",hud_overlay(p.value(),record.finish()))
+    out.push("focus",tv_bool(focus))
+    out.push("tint",tv_str(hud_color(m,"color",hud_color(q,"accent","#8af5f0"))))
+    out.finish()
+}
+
+priv fn hud_reticle(hair: std.json.Value, width: f64, height: f64) -> std.json.Value {
+    if !hair.is_object() && !(hair is .Bool { value: true }) && arcade_text(hair).is_empty() { return .Null }
+    let shape = tracked_string(hair,"shape")
+    if shape.is_empty() { shape = arcade_text(hair) }
+    if shape.is_empty() { shape = "cross" }
+    let radius = std.num.clamp(hud_number(hair,"size",if shape == "dot" { 7.0 } else { 12.0 }),3.0,70.0)
+    let center = std.json.object()
+    center.push("x",tv_num(width*std.num.clamp(hud_number(hair,"x",0.5),0.0,1.0)))
+    center.push("y",tv_num(height*std.num.clamp(hud_number(hair,"y",0.5),0.0,1.0)))
+    center.push("shape",tv_str(shape))
+    center.push("radius",tv_num(radius))
+    center.push("tint",tv_str(hud_color(hair,"color","#ffffff")))
+    center.finish()
+}
+
+fn hud_draw(q: std.json.Value) -> std.json.Value {
+    let w = hud_number(q,"width")
+    let h = hud_number(q,"height")
+    let b = HudBounds {
+        w, h, side: if w < 600.0 { 24.0 } else { 42.0 },
+        top: std.num.min(0.22*h,if w < 630.0 { 116.0 } else { 94.0 }),
+        bottom: std.num.min(0.24*h,if tracked_flag(q,"touch") { 151.0 } else { 76.0 })
+    }
+    let labels = Vec.new<HudLabel>()
+    let marks = std.buf.new<std.json.Value>()
+    if hud_matrix(q) is .Some(matrix) && q.get_view("markers") is .Some(.List { items }) {
+        for i in 0u64..std.num.min(items.len(),96u64) {
+            let .Some(point) = tracker_point(items[i],"position") else { continue }
+            let .Some(p) = b.project(matrix,point) else { continue }
+            if p.offscreen && !tracked_flag(items[i],"arrow",true) { continue }
+            marks.push(b.marker(q,items[i],i,p,mut labels))
+        }
+    }
+    let out = std.json.object()
+    out.push("marks",std.json.Value.List { items: marks })
+    out.push("reticle",hud_reticle(tracked_field(q,"crosshair"),w,h))
+    out.push("background",tv_str(if tracked_flag(q,"contrast") { "#02080d" } else { "rgba(2,8,13,.77)" }))
+    out.finish()
+}
+
+test "arcade meter values and marker occlusion" {
+    assert hud_fixed(0.15,1u64) == "0.1"
+    assert hud_fixed(-2.55,1u64) == "-2.5"
+    assert hud_fixed(2.675,2u64) == "2.67"
+    assert hud_fixed(1.125,2u64) == "1.13"
+    assert hud_fixed(9.999,2u64) == "10.00"
+    let data = std.json.Value.parse("{\"request\":\"state\",\"baseStats\":[{\"id\":\"time\",\"style\":\"clock\"}],\"stats\":{\"time\":59.9},\"meter\":{\"value\":2,\"max\":4,\"zone\":[1,2]}}") catch { _ => { assert false; return } }
+    let s = arcade_dashboard(data)
+    let first = arcade_element(tracked_field(s,"stats"),0u64)
+    assert tracked_string(tracked_field(first,"row"),"display") == "1:00"
+    assert tracked_string(tracked_field(s,"meter"),"spoken") == "50% · In range"
+    let frame = std.json.Value.parse("{\"request\":\"draw\",\"width\":1000,\"height\":600,\"matrix\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],\"widths\":[20,20],\"markers\":[{\"id\":\"one\",\"position\":[0,0,0],\"label\":\"A\"},{\"id\":\"two\",\"position\":[0,0,0],\"label\":\"B\"}]}") catch { _ => { assert false; return } }
+    let marks = tracked_field(arcade_dashboard(frame),"marks")
+    assert tracked_field(arcade_element(marks,0u64),"record").get_view("rect").is_some()
+    assert tracked_field(arcade_element(marks,1u64),"record").get_view("rect").is_none()
+}
