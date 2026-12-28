@@ -1,0 +1,31 @@
+namespace engine
+
+priv fn slot_fixture(mut p: Project, id: str, token: str) -> Result<(), EngineFault> {
+    let hash = pe_codec.digest_str(id)
+    let a = AssetRecord {
+        id: id.clone(), format: "surface", digest: hash.clone(), bytes: 4u64,
+        source: canonical_asset_source(hash, "surface"), author: "test",
+        license: "CC0-1.0", distribute: true, settings_json: "{\"slot\":${token}}"
+    }
+    p.put_record("assets/${id}.asset.json", .Some(a.to_json()))
+}
+
+test "surface_slot_validation checks the same range as art and the importer" {
+    let p = Project.blank("slots", "Slots")
+    let last = art.MAX_LAYERS - 1u64
+    for n in [63u64, 64u64, 158u64, last] {
+        let id = "page-${n}"
+        assert surface_slot_binding(p, id, .Some(n.to_u32()), 0u32) is .Ok(_)
+        assert slot_fixture(mut p, id, "${n}") is .Ok(_)
+    }
+    assert validate_assets_list(p).is_empty()
+    assert slot_fixture(mut p, "other", "158") is .Ok(_)
+    let duplicate = validate_assets_list(p)
+    assert duplicate.len() == 1u64 && duplicate[0u64].contains("duplicate material slot 158")
+    for token in ["${art.MAX_LAYERS}", "-1", "\"64\"", "0.5", "4294967296"] {
+        assert slot_fixture(mut p, "other", token) is .Ok(_)
+        let invalid = validate_assets_list(p)
+        std.test.assert_eq(token, invalid.len(), 1u64)
+        assert invalid[0u64].contains("invalid material slot")
+    }
+}
