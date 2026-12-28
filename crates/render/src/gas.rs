@@ -109,34 +109,54 @@ impl Bounds {
             }
             let k = i as u32;
             for (j, v) in [k % e, k / e % e, k / e / e].into_iter().enumerate() {
-                b.lo[j] = b.lo[j].min(v.saturating_sub(2));
-                b.hi[j] = b.hi[j].max((v + 3).min(e));
+                b.lo[j] = b.lo[j].min(v);
+                b.hi[j] = b.hi[j].max(v + 1);
             }
         }
         b
     }
-    // Cropped frame bounds are measured in its own voxels. Expand outwards
-    // to whole texels of the common clip before intersecting a screen ray.
-    fn mapped(self, crop: [f32; 4], edge: u32) -> Self {
-        if self.hi[0] == 0 || crop[3] == 1. {
-            return self;
+    // Filtering reaches half a texel beyond the occupied faces. The wind
+    // and close eddies move coordinates by at most 1.28 source texels in
+    // gas.wgsl. Keep a margin of two before mapping either frame, including
+    // outside its crop. Round only at the viewport, never to domain texels.
+    fn mapped(self, crop: [f32; 4], edge: u32) -> Window {
+        let n = edge as f32;
+        if self.hi[0] == 0 {
+            return Window {
+                lo: Vec3::splat(n),
+                hi: Vec3::ZERO,
+            };
         }
-        let p = |i: usize, v: u32| crop[i] * edge as f32 + crop[3] * v as f32;
-        Self {
-            lo: std::array::from_fn(|i| p(i, self.lo[i]).floor() as u32),
-            hi: std::array::from_fn(|i| p(i, self.hi[i]).ceil() as u32),
+        let mut lo = Vec3::ZERO;
+        let mut hi = Vec3::splat(n);
+        for axis in 0..3 {
+            let origin = crop[axis] * n;
+            // The sampler clamps to each end cell. Keep the whole side if
+            // that cell itself contains density, even for an unpadded clip.
+            if self.lo[axis] > 0 {
+                lo[axis] = (origin + (self.lo[axis] as f32 - 2.) * crop[3]).max(0.);
+            }
+            if self.hi[axis] < edge {
+                hi[axis] = (origin + (self.hi[axis] as f32 + 2.) * crop[3]).min(n);
+            }
         }
+        Window { lo, hi }
     }
-    // Tight half-open texel bounds enclose both frames and both filter rims.
-    // The bounds skip work. They must not change the ray sampling lattice.
+}
+
+#[derive(Clone, Copy)]
+struct Window {
+    lo: Vec3,
+    hi: Vec3,
+}
+impl Window {
     fn pair(self, b: Self) -> Option<(Vec3, Vec3)> {
-        let lo = Vec3::from_array(self.lo.map(|v| v as f32))
-            .min(Vec3::from_array(b.lo.map(|v| v as f32)));
-        let hi = Vec3::from_array(self.hi.map(|v| v as f32))
-            .max(Vec3::from_array(b.hi.map(|v| v as f32)));
+        let lo = self.lo.min(b.lo);
+        let hi = self.hi.max(b.hi);
         lo.cmplt(hi).all().then_some((lo, hi))
     }
 }
+
 fn shape(edge: u32, frames: u32, limit: u32) -> Result<[u32; 3], String> {
     let m = limit / edge;
     // Tightly packed near-cubes. Prefer fewer empty slots, then the shortest long side.
@@ -585,16 +605,37 @@ mod tests {
     #[test]
     fn gas_cropped_windows_include_both_interpolation_rims() {
         let mut a = vec![0; 4 * 8 * 8 * 8];
-        let empty = Bounds::active(&a, 8);
+        let entire = [0., 0., 0., 1.];
+        let empty = Bounds::active(&a, 8).mapped(entire, 8);
         assert!(empty.pair(empty).is_none());
         a[4 * (5 + 8 * 6 + 8 * 8 * 4) + 3] = 255;
-        let f = Bounds::active(&a, 8);
+        let f = Bounds::active(&a, 8).mapped(entire, 8);
         assert_eq!(empty.pair(f), Some((vec3(3., 4., 2.), vec3(8., 8., 7.))));
         a[4 * (2 + 8 * 6 + 8 * 8 * 4)] = 1;
         assert_eq!(
-            f.pair(Bounds::active(&a, 8)),
+            f.pair(Bounds::active(&a, 8).mapped(entire, 8)),
             Some((vec3(0., 4., 2.), vec3(8., 8., 7.)))
         );
+    }
+    #[test]
+    fn gas_fractional_windows_cover_displaced_filter_taps() {
+        let mut data = vec![0; 4 * 8 * 8 * 8];
+        data[4 * (5 + 8 * 6 + 64 * 4) + 2] = 1;
+        let a = Bounds::active(&data, 8).mapped([0.125, 0.125, 0., 0.5], 8);
+        assert_eq!(a.lo, vec3(2.5, 3., 1.));
+        assert_eq!(a.hi, vec3(5., 5.5, 3.5));
+        data.fill(0);
+        data[4 * (1 + 8 + 64) + 3] = 1;
+        let b = Bounds::active(&data, 8).mapped([0.25, 0.25, 0.25, 0.25], 8);
+        assert_eq!(b.lo, Vec3::splat(1.75));
+        assert_eq!(b.hi, Vec3::splat(3.));
+        assert_eq!(a.pair(b), Some((vec3(1.75, 1.75, 1.), a.hi)));
+        assert_eq!(a.pair(b), b.pair(a));
+        // A nonempty clamped rim can contribute all the way to the clip edge.
+        data[0] = 1;
+        *data.last_mut().unwrap() = 1;
+        let c = Bounds::active(&data, 8).mapped([0.25, 0.25, 0.25, 0.25], 8);
+        assert_eq!(c.pair(c), Some((Vec3::ZERO, Vec3::splat(8.))));
     }
     #[test]
     fn gas_inside_and_outside() {
