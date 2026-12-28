@@ -55,7 +55,7 @@ pub struct ParticleLayer {
 
 /// `scene` is the size that the scene is drawn at, `shown` that of the resolved pictures.
 pub fn ParticleLayer.new(mut k: Keeper, p: LayerPrograms, scene: [u32; 2], shown: [u32; 2], reads: LayerReads) -> ParticleLayer fails { KeepError, pe_gpu_abi.AbiError } {
-    let of = |size: [u32; 2], format: u32| pe_gpu_abi.ImageDesc { width: size[0u64], height: size[1u64], format, usage: DRAWN | gpu.TEX_COPY_SRC }
+    let of = |size: [u32; 2], format: u32| pe_gpu_abi.ImageDesc { width: size[0u64], height: size[1u64], format, usage: DRAWN | gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST }
     let (a, image) = k.seen(.Rest, "particle layer", of(scene, HDR), pe_gpu_abi.VIEW_2D)?
     let (b, hidden) = k.seen(.Rest, "particle layer hidden", of(scene, pe_gpu_abi.FMT_R8UNORM), pe_gpu_abi.VIEW_2D)?
     let (c, first) = k.seen(.Rest, "particle outlines A", of(shown, pe_gpu_abi.FMT_R8UNORM), pe_gpu_abi.VIEW_2D)?
@@ -99,6 +99,15 @@ pub fn ParticleLayer.rest(mut l: ParticleLayer) {
 }
 
 /// Draws the particles of the `i`th of the two pictures that take turns, once the scene is finished.
+pub fn ParticleLayer.draw(mut l: ParticleLayer, mut e: pe_gpu_abi.CommandEncoder, c: ParticleCard, p: ParticlePrograms, groups: SpriteGroups, i: u64) {
+    l.begin(mut e, i)
+    c.draw(mut e, p, groups, true)
+    e.end_render_pass()
+    l.drawn = true
+}
+
+/// Gas writes the same two targets immediately before the sprites. Both
+/// contribute to transmittance and share the previous silhouette.
 fn ParticleLayer.begin(mut l: ParticleLayer, mut e: pe_gpu_abi.CommandEncoder, i: u64) {
     if l.idle {
         l.idle = false
@@ -108,18 +117,6 @@ fn ParticleLayer.begin(mut l: ParticleLayer, mut e: pe_gpu_abi.CommandEncoder, i
     // Alpha begins with all of the scene showing.
     let empty = pe_gpu_abi.PassColor { view: l.image.id, clear: [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
     e.begin_wide_pass("particle layer", [empty, pe_gpu_abi.PassColor { view: l.hidden.id }], .None, pe_gpu_abi.PassExtra {})
-    l.drawn = true
-}
-
-pub fn ParticleLayer.draw(mut l: ParticleLayer, mut e: pe_gpu_abi.CommandEncoder, c: ParticleCard, p: ParticlePrograms, groups: SpriteGroups, i: u64) {
-    l.draw_with_volumes(mut e, c, p, groups, i, [])
-}
-
-fn ParticleLayer.draw_with_volumes(mut l: ParticleLayer, mut e: pe_gpu_abi.CommandEncoder, c: ParticleCard, p: ParticlePrograms, groups: SpriteGroups, i: u64, gas: [GasVolumes]) {
-    l.begin(mut e,i)
-    draw_volumes(gas,mut e,true)
-    if c.any() { c.draw(mut e,p,groups,true) }
-    e.end_render_pass()
 }
 
 /// Lays the particles over the resolved `history[i]`. The result replaces the other of the two, which

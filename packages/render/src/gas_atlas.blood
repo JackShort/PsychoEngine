@@ -3,6 +3,7 @@ namespace pe_render
 /// A tileable 48³ displacement field shared by every recipe in the scene.
 /// It lives in clip coordinates, independent of cropping and camera changes.
 const GAS_DETAIL: u32 = 48u32
+const GAS_ATLAS_BUDGET: u64 = 100_663_296u64
 
 @inline(always)
 priv fn gas_random(mut seed: u32) -> f32 {
@@ -79,7 +80,7 @@ fn gas_eddies() -> Vec<u8> {
 priv fn gas_image(
     mut k: Keeper, name: str, size: [u32;3],
 ) -> (pe_gpu_abi.Image,pe_gpu_abi.ImageView) fails { KeepError,pe_gpu_abi.AbiError } {
-    k.seen(.Rest, name, pe_gpu_abi.ImageDesc {
+    k.seen(.Textures, name, pe_gpu_abi.ImageDesc {
         width: size[0u64], height: size[1u64], layers: size[2u64], dimension: pe_gpu_abi.TEX_3D
         format: pe_gpu_abi.FMT_RGBA8UNORM, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
     }, pe_gpu_abi.VIEW_3D)?
@@ -101,7 +102,7 @@ struct GasAtlas {
     motion: GasMotion
 }
 
-priv fn gas_tile_offset(stride: [u32; 2], e: u32, i: u32) -> [u32; 3] {
+fn gas_tile_offset(stride: [u32; 2], e: u32, i: u32) -> [u32; 3] {
     let x = stride[0u64]
     let y = stride[1u64]
     [i % x * e, i / x % y * e, i / (x*y) * e]
@@ -135,14 +136,13 @@ fn GasAtlas.new(
         table[j] = std.f32.round(std.f32.sqrt(j.to_f32()/255.0f32)*255.0f32).to_u8()
     }
     let frame_bytes = (4u32*e*e*e).to_u64()
-    let encoded = Vec.filled<u8>(frame_bytes,0u8)
     for i in 0u32..info.frames {
         let start = i.to_u64()*frame_bytes
-        let frame = voxels.view_of()[start..(start+frame_bytes)]
+        let frame = voxels.items.slice_mut(start, start + frame_bytes)
         occupied.push(GasBounds.active(frame,e))
-        for j in 0u64..frame_bytes { encoded[j] = table[frame[j].to_u64()] }
+        for j in 0u64..frame_bytes { frame[j] = table[frame[j].to_u64()] }
         let origin = gas_tile_offset(stride,e,i)
-        k.dev.write_image(image,0u32,origin,[e;3],e*4u32,e,encoded.view_of())?
+        k.dev.write_image(image,0u32,origin,[e;3],e*4u32,e,frame)?
     }
     GasAtlas { texture, info: move info, stride, occupied: move occupied, motion }
 }

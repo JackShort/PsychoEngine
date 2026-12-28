@@ -1,0 +1,80 @@
+/// The first eight TSR frames compute bloom from the current image. Only
+/// after the camera settles does the glow pass sample the previous layer.
+namespace pe.ffi.wgpu
+
+priv fn has_view_particles(k: pe_render.Keeper) -> bool {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    k.write_allocations(mut w)
+    w.end_object()
+    std.text.contains(w.finish(), "view particle history")
+}
+
+test "gas keeps glow and temporal overlays local to each split view" {
+    provide { WgpuRaw } {
+        if std.os.target_os() != 1u8 { return }
+        let .Some(card) = Card.open(0u32) else { assert false; return }
+        let ctx = card.ctx
+        defer { WgpuRaw.context_destroy(ctx) }
+        let project = gas_project()
+        let p = gas_room()
+        p.air.volumes.clear()
+        p.now.fog = 0.0f32
+        p.now.display = world.Grade { bloom: 0.7f32, grain: 0.0f32, ..world.Grade.default() }.compile().params
+        p.lens.eye.z = 0.0f32
+        let .Ok(bytes) = gas_fixture().encode() else { assert false; return }
+        let _ = p.scenery.gas.insert("flame", move bytes)
+        let k = pe_render.Keeper.new(256u32, 144u32, 1u64 << 30u64)
+        let painter = match move pe_render.Painter.open(mut k, p, pe_render.PainterOptions { smooth: .Tsr }) {
+            .Ok(one) => move one
+            .Err(why) => { std.test.assert_eq("painter", why, ""); return }
+        }
+        let air = pe_render.FirstAir.of(project, 128u64 << 20u64, false)
+        if painter.bring_first(mut k, p, mut air) is .Err(why) { std.test.assert_eq("gas", why, ""); return }
+        let away = p.lens
+        away.eye.z = -2.6f32
+        let near = pe_render.SeatLens { lens: p.lens, rect: [0.0f32, 0.0f32, 0.5f32, 1.0f32] }
+        let far = pe_render.SeatLens { lens: away, rect: [0.5f32, 0.0f32, 0.5f32, 1.0f32] }
+        let size = [256u32, 144u32]
+        let pose = pe_render.GasPose { emission: 4.0f32 }
+        for i in 0u32..18u32 {
+            let enabled = (i >= 9u32 && i < 12u32) || i >= 14u32
+            painter.prepare_gas(p, [if enabled { .Some(pose) } else { .None }], [0.0f32; 3], true)
+            if i == 14u32 {
+                // Different widths force the shared canvas to resize between cameras.
+                near.rect = [0.0f32, 0.0f32, 0.375f32, 1.0f32]
+                far.rect = [0.375f32, 0.0f32, 0.625f32, 1.0f32]
+            }
+            let onset = pe_render.Onset { cut: i == 0u32, read: true }
+            let sent = match painter.next_views(mut k, mut p, onset, [near, far], size) {
+                .Ok(fence) => fence
+                .Err(why) => { std.test.assert_eq("split", why, ""); return }
+            }
+            send(ctx, mut k.dev)
+            assert k.dev.complete_fence(sent)
+            let pixels = answer(ctx, pe_render.PICTURE_READBACK, 256u64 * 144u64)
+            assert pixels.len() == 256u64 * 144u64
+            let a = gas_red(pixels, 64u64)
+            let b = gas_red(pixels, 192u64)
+            if b >= 24i32 || (enabled && a < 24i32) || (i == 13u32 && a >= 24i32) {
+                std.test.assert_eq("frame ${i}", "left ${a}, right ${b}", "gas should only light the inside camera")
+                return
+            }
+            if i == 8u32 { assert !has_view_particles(k) }
+            if i == 10u32 {
+                assert has_view_particles(k)
+                let report = painter.frame_graph_json(p, 1u32, 0u32, false, false)
+                assert std.text.contains(report, "\"name\":\"glow\"")
+            }
+        }
+        // Leave the split while the volume is still active.
+        let sent = match painter.next_views(mut k, mut p, pe_render.Onset { read: true }, [], size) {
+            .Ok(fence) => fence
+            .Err(why) => { std.test.assert_eq("single", why, ""); return }
+        }
+        send(ctx, mut k.dev)
+        assert k.dev.complete_fence(sent)
+        let pixels = answer(ctx, pe_render.PICTURE_READBACK, 256u64 * 144u64)
+        assert gas_red(pixels, 128u64) > 24i32 && !has_view_particles(k)
+    }
+}

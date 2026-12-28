@@ -1,0 +1,58 @@
+namespace engine
+
+test "gas_authoring exposes Gas, its bake inputs and validation help before opening a project" {
+    let svc = EngineService.local("none", Project.blank("none", "None"))
+    let .Ok(schema) = svc.call("schema.describe", r##"{"name":"Gas"}"##) else { assert false; return }
+    for key in ["asset", "actorClock", "offset", "speed", "density", "fire", "turbulence", "fade"] {
+        assert schema.contains("\"${key}\":")
+    }
+    assert schema.contains(r##""required":["asset"]"##)
+    for rule in ["gas.driver", "gas.invalid"] {
+        let .Ok(told) = svc.call("rule.explain", "{\"rule\":\"${rule}\"}") else { assert false; return }
+        assert told.contains(r##""related":["component.Gas"]"##)
+    }
+}
+
+test "gas_authoring inspects both volume contents and asset metadata" {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test,
+        pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live,
+        ShaderCompiler.Unavailable, Errands.Folder(words())
+    } {
+        ended_well(check_gas_inspection())
+    }
+}
+
+priv fn check_gas_inspection() -> Result<(), EngineFault> needs {
+    Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts
+} {
+    let (svc, db, sid) = service_with_folder("inspected-gas")?
+    let head = svc.store.branch_head("main")?
+    let p = svc.store.read_revision(head)?
+    let info = world.GasInfo {
+        edge: 4u32, frames: 1u32, origin: [0.0f32; 3], extent: 1.0f32,
+        seconds: 1.0f32, ease: 1.0f32, looped: false, extinction: 1.0f32, emission: 1.0f32, smoke: [0.1f32; 3]
+    }
+    let .Ok(bytes) = world.GasClip { info: move info, voxels: Vec.filled<u8>(256u64, 0u8) }.encode() else {
+        return .Err(EngineFault.new("invalid_volume", "fixture did not encode"))
+    }
+    for id in ["valid", "corrupt", "wrong-length"] {
+        let data = if id == "corrupt" { std.bytes.of_str("bad volume") } else { bytes.clone() }
+        let n = if id == "wrong-length" { data.len() + 1u64 } else { data.len() }
+        let digest = pe_codec.digest(data.view_of())
+        p.put_record("assets/${id}.asset.json", .Some("{\"digest\":\"${digest}\",\"format\":\"volume\",\"source\":\"assets/data/${digest}.volume\",\"license\":\"MIT\",\"author\":\"Studio\",\"distribute\":true,\"bytes\":${n},\"settings\":{}}"))?
+        if id != "wrong-length" {
+            keep_stored(db.root, pe_plugin.KeptFile { digest: digest.clone(), format: "volume", bytes: move data })?
+        }
+    }
+    let sess = svc.store.get_session("local", sid)?
+    let _ = svc.store.commit_tree(sess, head, .None, p, "three volumes")?
+    let told = svc.run("asset.inspect", "{\"session\":\"${sid}\",\"id\":\"valid\",\"verify\":true}")?
+    assert value_in(told, "sha256") == pe_codec.sha256(bytes.view_of())
+    for id in ["corrupt", "wrong-length"] {
+        let asked = svc.run("asset.inspect", "{\"session\":\"${sid}\",\"id\":\"${id}\",\"verify\":true}")
+        let .Err(fault) = asked else { assert false; continue }
+        assert fault.code == "invalid_volume"
+    }
+    end_service(mut svc, db)
+}
