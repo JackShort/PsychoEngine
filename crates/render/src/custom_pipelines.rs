@@ -3,9 +3,9 @@
 //! parallel native compilation, async wasm32 `PipelineBatch` integration, and
 //! compile-time + DXIL disk-cache telemetry.
 //!
-//! Opaque and masked `Program::Plain` custom Masters (including first-person
-//! viewmodels) compile ONLY the lean lighting-free `custom_gbuf.wgsl` module
-//! (`GbufMasterPrograms`) and NEVER touch `main.wgsl`. Forward-only Masters
+//! Opaque and masked `Program::Plain` custom Masters that stay solid use
+//! only the lean lighting-free `custom_gbuf.wgsl` module. Animated actors
+//! that may fade also prepare their transparent pass. Forward-only Masters
 //! (translucent, `Program::Deep`/`Living`/`Hair`, terrain, or non-deferred
 //! slab/lightmap/RTT fallback) compile `ForwardMasterPrograms` from
 //! `main.wgsl` only when needed.
@@ -284,46 +284,58 @@ pub(super) struct CustomProjectPlan {
     pub masters: Vec<MasterSpec>,
 }
 
-fn collect_entity_viewmodel_materials(
-    v: &world::Visual,
-    in_viewmodel: bool,
-    project: &world::Project,
-    vm_masters: &mut HashSet<String>,
-) {
-    let vm = in_viewmodel || v.viewmodel;
-    if vm {
-        if let Some(id) = v.material.as_deref()
-            && let Some(r) = resolve(project, id)
-            && r.is_programmable()
-        {
-            vm_masters.insert(r.master_id.to_owned());
-        }
-        for id in v.materials.values() {
-            if let Some(r) = resolve(project, id)
-                && r.is_programmable()
-            {
-                vm_masters.insert(r.master_id.to_owned());
-            }
-        }
-    }
-    for child in &v.parts {
-        collect_entity_viewmodel_materials(child, vm, project, vm_masters);
-    }
+/// Passes that a visual can require even when its material is authored opaque.
+/// The same master can appear via instances with different lighting modes.
+#[derive(Default)]
+struct VisualUses {
+    held: HashSet<String>,
+    shade: HashSet<String>,
+    fades: HashMap<String, ForwardNeed>,
 }
 
-/// The materials of pieces that only cast shadows. See-through ones gather in the map of soft
-/// shadows, so that their program is there before the first of them shows.
-fn collect_shade_materials(v: &world::Visual, inherited: bool, project: &world::Project, masters: &mut HashSet<String>) {
-    let shade = inherited || v.shadow_only;
-    if shade {
-        for id in v.material.iter().chain(v.materials.values()) {
-            if let Some(r) = resolve(project, id).filter(|r| r.is_programmable()) {
-                masters.insert(r.master_id.to_owned());
+#[derive(Clone, Copy, Default)]
+struct VisualContext {
+    driven: bool,
+    animated: bool,
+    held: bool,
+    shade: bool,
+    opacity: f32,
+}
+
+impl VisualUses {
+    fn visit(&mut self, v: &world::Visual, mut ctx: VisualContext, project: &world::Project) {
+        ctx.held |= v.viewmodel;
+        ctx.shade |= v.shadow_only;
+        ctx.animated |= ctx.driven && v.clip.is_some();
+        ctx.opacity *= v.opacity;
+        // A script can withdraw an animated actor by reducing its opacity.
+        // Compile the exact same pass as ensure_drawn_custom_pipelines, in
+        // parallel with the opening batch instead of at its first fade.
+        let fades = !ctx.shade && (ctx.animated || ctx.opacity < 0.9999);
+        if ctx.held || ctx.shade || fades {
+            for id in v.material.iter().chain(v.materials.values()) {
+                let Some(r) = resolve(project, id).filter(|r| r.is_programmable()) else { continue };
+                if ctx.held {
+                    self.held.insert(r.master_id.to_owned());
+                }
+                if ctx.shade {
+                    self.shade.insert(r.master_id.to_owned());
+                }
+                if fades && !r.master.on_surface && r.blend != BlendMode::Translucent {
+                    let pass = self.fades.entry(r.master_id.to_owned()).or_default();
+                    if ctx.held {
+                        pass.viewmodel_blend = true;
+                    } else if r.unlit {
+                        pass.blend_unlit = true;
+                    } else {
+                        pass.blend = true;
+                    }
+                }
             }
         }
-    }
-    for child in &v.parts {
-        collect_shade_materials(child, shade, project, masters);
+        for child in &v.parts {
+            self.visit(child, ctx, project);
+        }
     }
 }
 
@@ -347,16 +359,12 @@ impl CustomProjectPlan {
             .filter(|r| r.master.surface.is_some())
             .map(|r| r.master_id.to_owned());
 
-        let mut vm_masters: HashSet<String> = HashSet::new();
+        let mut uses = VisualUses::default();
         for entity in &project.scene.entities {
             if let Some(v) = &entity.components.visual {
-                collect_entity_viewmodel_materials(v, false, project, &mut vm_masters);
+                let ctx = VisualContext { driven: entity.components.driver.is_some(), opacity: 1., ..Default::default() };
+                uses.visit(v, ctx, project);
             }
-        }
-
-        let mut shade_masters: HashSet<String> = HashSet::new();
-        for v in project.scene.entities.iter().filter_map(|e| e.components.visual.as_ref()) {
-            collect_shade_materials(v, false, project, &mut shade_masters);
         }
 
         let mut masters = Vec::with_capacity(indices.len());
@@ -420,7 +428,8 @@ impl CustomProjectPlan {
             }
 
             let any_terrain = terrain_master.as_deref() == Some(id.as_str());
-            let in_vm = vm_masters.contains(&id);
+            let in_vm = uses.held.contains(&id);
+            let fade = uses.fades.get(&id).copied().unwrap_or_default();
             let any_opaque_or_masked = any_opaque || any_masked;
             let has_vertex = compiled.has_vertex;
             let has_surface = compiled.has_surface;
@@ -430,21 +439,21 @@ impl CustomProjectPlan {
                     gbuf_model: any_plain_deferred,
                     noted: any_plain_deferred && any_opaque,
                     layer: mat.on_surface,
-                    haze: any_translucent && (has_surface || compiled.has_mask) && shade_masters.contains(&id),
+                    haze: any_translucent && (has_surface || compiled.has_mask) && uses.shade.contains(&id),
                     solid_coverage: has_vertex && any_opaque,
                     coverage_0: any_masked,
                     coverage_1: any_masked || has_vertex,
                     shadow_opaque: has_vertex && any_opaque,
-                    shadow_cutout: any_masked || (has_vertex && any_translucent),
+                    shadow_cutout: any_masked || (has_vertex && (any_translucent || !fade.is_empty())),
                 },
                 forward: ForwardNeed {
                     solid: any_plain_forward,
                     deep: any_deep && any_opaque_or_masked,
                     living: any_living && any_opaque_or_masked,
                     hair: any_hair && any_opaque_or_masked,
-                    blend: any_lit_blend && !mat.on_surface,
-                    blend_unlit: any_unlit_blend && !mat.on_surface,
-                    viewmodel_blend: any_translucent && in_vm,
+                    blend: fade.blend || (any_lit_blend && !mat.on_surface),
+                    blend_unlit: fade.blend_unlit || (any_unlit_blend && !mat.on_surface),
+                    viewmodel_blend: fade.viewmodel_blend || (any_translucent && in_vm),
                     terrain_scenery: any_terrain && has_surface,
                 },
             };
@@ -2164,4 +2173,57 @@ fn hex32(bytes: &[u8; 32]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod actor_fade_tests {
+    use super::*;
+
+    #[test]
+    fn plan_driven_actor_fades_without_widening_static_opaque_masters() {
+        let mut project = world::fixtures::example();
+        project.materials.clear();
+        project.material_instances.clear();
+        for name in ["metal", "stone"] {
+            project.materials.insert(name.into(), world::materials::MaterialAsset {
+                surface: Some("return oe_surface(p);".into()),
+                ..Default::default()
+            });
+        }
+        project.material_instances.insert("glow".into(), world::materials::MaterialInstance {
+            parent: "metal".into(),
+            unlit: Some(true),
+            ..Default::default()
+        });
+        let slot = |material: &str| world::Visual {
+            materials: [("0".into(), material.into())].into_iter().collect(),
+            ..Default::default()
+        };
+        let model = world::Visual {
+            clip: Some("idle".into()),
+            parts: vec![slot("glow")],
+            ..slot("metal")
+        };
+        let mut actor = project.scene.entities[0].clone();
+        actor.components.visual = Some(model);
+        project.scene.entities = vec![actor.clone()];
+        let check = |p: &world::Project| CustomProjectPlan::from_project(p).unwrap().masters;
+        assert!(check(&project).iter().all(|m| m.need.forward.is_empty()));
+
+        actor.components.driver = Some(Default::default());
+        project.scene.entities[0] = actor.clone();
+        actor.components.visual = Some(slot("stone"));
+        project.scene.entities.push(actor);
+        let plan = check(&project);
+        let metal = &plan[0];
+        assert_eq!(metal.id, "metal");
+        assert!(metal.need.gbuf.gbuf_model && metal.need.forward.blend && metal.need.forward.blend_unlit);
+        assert!(!metal.need.forward.viewmodel_blend);
+        assert!(plan[1].need.forward.is_empty());
+        project.scene.entities[1].components.visual.as_mut().unwrap().opacity = 0.7;
+        let faded = check(&project);
+        assert!(faded[1].need.forward.blend && !faded[1].need.forward.blend_unlit);
+        project.scene.entities[0].components.visual.as_mut().unwrap().shadow_only = true;
+        assert!(check(&project)[0].need.forward.is_empty());
+    }
 }
