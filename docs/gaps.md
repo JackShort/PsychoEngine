@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-200. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-201. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,13 +18,11 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
-### ER-199 · Codex (Heralds of Destruction) · Planar browser presentation reads an undefined interpolation fraction
+### ER-200 · Codex (Heralds of Destruction) · Linked Venom cloth skips detail and the batched GPU solver
 
-Venom 0.2.0 a0c859721, introduced in 2d0b4fbc1. Call Renderer.draw with a planar surface and a game, with or without explicit alpha. The UI bridge in web/player.mjs reads a free variable instead of the supplied draw option. The spatial path used by the battle does not exercise this. Supply the same optional alpha to the compiled interface using the existing draw ABI. Check zero, fractional, one, string, object and absent inputs, the sealed two-dimensional game in a browser and the corresponding Rust player. The local adapter test passes on the candidate. Full verification and publication are pending.
+Rust 0.2.2 browser ed86fed4811bcec1d888 and Venom 0.2.0 browser b7354fed26dca70596f8. Load The Capital, move the camera along the sniper line and inspect cloth counts in the live player. Both export the same 4,320 and 4,281 cloak indices. Rust reports up to 289,268 fine vertices in a 63-sample flight. Venom processes 26,910 base vertices on CPU and reports zero fine vertices. Earlier fast exports with only 102 and 108 indices dropped geometry on import and cannot serve as the comparison.
 
-### ER-198 · Codex (Heralds of Destruction) · Custom Rust browser builds omit GPU startup and recovery policy
-
-At 0.2.2 main 6f88c2127 through d8fde7774, build a threaded custom player with a project plugin, export the game and navigate to its startup menu in Chrome. The Capital ca98f121a6a0a1c372c5 passes file verification (2,083 files) then fails with `Cannot read properties of undefined (reading 'recover')` in web/runtime.mjs. The generated binding has no GpuPolicy. crates/player/src/lib.rs owns that module only in the stock target. The generated crate from crates/pe/src/custom_build.rs imports render directly. Move the policy into their shared rendering library, test the generated API and verify boot and recovery against the actual custom export. Venom exports its own compiled policy through web/player.mjs and the linked release b7354fed26dca70596f8 reached gameplay.
+Rust crates/render/src/visual.rs selects in-view and shadow-casting pieces for plugins/cloth/src/xpbd. Venom packages/pe-stage/src/running.blood enters plugins/cloth/src/live_frame.blood before visibility selection. live_cast.blood leaves detail absent. The GPU helper in render.blood has no full live solver caller. Retain every shell, connect the fine surface and equivalent batched GPU path, keep the CPU fallback and compare visible and shadow poses, allocations, dispatches and timings in matched native and browser footage. Investigation confirmed in browser. Native and fixes remain open.
 
 ### ER-197 · Codex (Heralds of Destruction) · Losing a camera drag pauses the whole game
 
