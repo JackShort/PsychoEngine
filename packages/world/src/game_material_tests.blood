@@ -501,3 +501,39 @@ test "a shader holds one master and only the functions that it reaches" {
         assert m.decls.contains("fn used_fn(") == (i == 69u64)
     }
 }
+
+test "material probes share mask gradients and vector noise across all fragment paths" {
+    let l = library_of(r#"{
+        "functions":{"opacity_at":{"returns":"f32","params":[{"name":"uv","type":"vec2f"}],
+            "body":"return oe_sample_grad(0u, uv, vec2f(0.25), vec2f(0.5)).alpha;"}},
+        "masters":{
+            "glaze":{"functions":["opacity_at"],"mask":"return opacity_at(p.uv);",
+                "surface":"var o = oe_surface(p); o.base = oe_noise33(p.position) + oe_fbm33(p.position, 3u); return o;",
+                "vertex":"var o = oe_vertex(v); o.offset = oe_noise33(v.position); return o;"},
+            "thin":{"surface":"var o = oe_surface(p); o.opacity = 0.35; return o;"},
+            "plain":{"vertex":"return oe_vertex(v);"}
+        }
+    }"#)
+    assert refused_with(l) == ""
+    let glaze = l.shader_of("glaze") catch { _ => { assert false; return } }
+    assert glaze.reads.mask_surfaces
+    assert glaze.haze.contains("alpha = oe_custom_mask(")
+    let joined = glaze.apply("/*OE_CUSTOM_HAZE*/\n/*OE_CUSTOM_MATERIAL_UNLIT*/")
+    assert joined.contains("oe_custom_surface(") && joined.contains("!oe_has(oe_lit)")
+    assert !joined.contains("/*OE_CUSTOM_")
+    let probes = l.shader_probes("glaze") catch { _ => { assert false; return } }
+    assert probes.len() == 2u64
+    for probe in probes {
+        assert times_in(probe.source, "fn oe_noise33(") == 1u32
+        assert times_in(probe.source, "fn oe_fbm33(") == 1u32
+        assert probe.source.contains("fn oe_sample_grad(") == !probe.vertex
+        assert probe.source.contains("fn opacity_at(") == !probe.vertex
+    }
+    let bake = l.bake_text("glaze") catch { _ => { assert false; return } }
+    assert bake.contains("fn oe_sample_grad(") && bake.contains("let span = max(length(du * dim), length(dv * dim));") && bake.contains("textureSampleLevel(bake_rgb, bake_sampler, uv, i32(slot), lod)")
+    let thin = l.shader_of("thin") catch { _ => { assert false; return } }
+    assert thin.haze.contains("alpha = oe_custom_surface(") && thin.haze.contains(".opacity;")
+    assert !thin.reads.mask_surfaces
+    let plain = l.shader_of("plain") catch { _ => { assert false; return } }
+    assert plain.haze.is_empty() && plain.unlit.is_empty()
+}
