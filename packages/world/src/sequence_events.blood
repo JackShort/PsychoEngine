@@ -1,0 +1,99 @@
+/// Cutscene sampling and notifications. Definitions are sorted once when
+/// a level opens. A normal step only visits markers in (previous, frame].
+namespace world
+
+pub struct SequenceMarker {
+    pub frame: u32
+    pub label: str
+    order: u32
+}
+
+fn sequence_markers(sequence: std.json.Value, end: f64) -> Result<Vec<SequenceMarker>,str> {
+    let .Some(value) = sequence.get_view("markers") else { return .Ok([]) }
+    let .List { items } = value else { return .Err("markers must be an array") }
+    if items.len() > 64u64 { return .Err("${items.len()} markers, at most 64 are allowed in a sequence that a game plays, because a skip brings all of them in one tick") }
+    let markers = Vec.with_capacity<SequenceMarker>(items.len())
+    for i in 0u64..items.len() {
+        let row = items[i]
+        let .Some(at) = row.get_view("frame") else { return .Err("missing marker frame") }
+        let .Some(frame) = at.as_u64() else { return .Err("invalid marker frame") }
+        let .Some(.Str { value: label }) = row.get_view("label") else { return .Err("missing marker label") }
+        if frame.to_f64() > end || !valid_id(label) {
+            return .Err("marker ${std.json.encode(label)} at frame ${frame} needs a name as label and a frame of the sequence")
+        }
+        markers.push(SequenceMarker { frame: frame.to_u32(), label: label.clone(), order: i.to_u32() })
+    }
+    if markers.len() > 1u64 {
+        markers.sort_by(|a: SequenceMarker, b: SequenceMarker| -> Ordering {
+            if a.frame == b.frame { a.order.cmp(b.order) } else { a.frame.cmp(b.frame) }
+        })
+    }
+    .Ok(move markers)
+}
+
+/// The first shot owns its opening. An overlap cuts at the midpoint.
+fn SequenceSpec.shot_at(spec: SequenceSpec, frame: f64) -> Option<u64> {
+    if spec.shots.is_empty() { return .None }
+    let lo = 1u64
+    let hi = spec.shots.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if spec.shots[mid].cut_frame <= frame { lo = mid + 1u64 } else { hi = mid }
+    }
+    .Some(lo - 1u64)
+}
+
+fn SequenceSpec.marker_after(spec: SequenceSpec, frame: f64) -> u64 {
+    let lo = 0u64
+    let hi = spec.markers.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if spec.markers[mid].frame.to_f64() <= frame { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// Simulation events carry the kind outside the detail. Script listeners
+/// receive it as the type of the same row.
+fn sequence_note(
+    mut rows: Vec<str>, mut events: Vec<SimEvent>, tick: u32, name: str,
+    kind: str, frame: f64, skipped: bool = false, label: str = "",
+) {
+    let out = JsonBuf.with_capacity(112u64 + name.len() + label.len())
+    out.push_raw("{\"name\":")
+    out.push_str(name)
+    out.push_raw(",\"frame\":")
+    if frame < 0.0f64 { out.push_raw("null") }
+    else if kind == "stop" || kind == "skip" { out.push_f64(frame) }
+    else { out.push_u32(frame.to_u32()) }
+    if kind == "marker" {
+        out.push_raw(",\"label\":")
+        out.push_str(label)
+    }
+    if skipped || kind == "end" {
+        out.push_raw(",\"skipped\":")
+        out.push_bool(skipped)
+    }
+    let prefix = out.into_str()
+    events.push(SimEvent.new(tick, "sequence.${kind}", "${prefix}}"))
+    out.push_raw(",\"type\":")
+    out.push_str(kind)
+    out.push_byte(125u8)
+    rows.push(out.bytes.into_str_lossy())
+}
+
+/// Compiled and interpreted play both receive one object per event.
+fn CutsceneRuntime.event_json(rt: CutsceneRuntime, i: u64) -> str {
+    let text = rt.tick_events[i]
+    if text.starts_with("{") { return text.clone() }
+    "{\"name\":${std.json.encode(text)}}"
+}
+
+fn CutsceneRuntime.script_rows(rt: CutsceneRuntime, mut seen: ScriptSeen) {
+    if rt.playing_id is .Some(_) {
+        seen.values.push(SeenValue { area: pe.VALUE_SEQUENCE, key: "", data: rt.state_json() })
+    }
+    for i in 0u64..rt.tick_events.len() {
+        seen.values.push(SeenValue { area: pe.VALUE_SEQUENCE_EVENTS, key: "", data: rt.event_json(i) })
+    }
+}

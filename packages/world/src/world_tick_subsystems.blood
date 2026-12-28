@@ -858,6 +858,7 @@ pub struct SequenceShotSpec {
     pub to_tick: u32
     pub from_frame: f64
     pub to_frame: f64
+    pub cut_frame: f64
     pub eye: [f32; 3]
     pub target: [f32; 3]
     pub fov: f32
@@ -884,6 +885,7 @@ pub struct SequenceSpec {
     pub shots: Vec<SequenceShotSpec>
     pub events: Vec<(u32, str)>
     pub subtitles: Vec<pe_codec.Subtitle> = []
+    pub markers: Vec<SequenceMarker> = []
 }
 
 fn SequenceSpec.frame(spec: SequenceSpec, elapsed: u32, speed: f64) -> f64 {
@@ -962,7 +964,7 @@ priv fn clone_shot_spec(s: SequenceShotSpec) -> SequenceShotSpec {
     for i in 0u64..s.actor_poses.len() { actor_poses.push(clone_actor_pose_spec(s.actor_poses[i])) }
     SequenceShotSpec {
         id: s.id.clone(), from_tick: s.from_tick, to_tick: s.to_tick
-        from_frame: s.from_frame, to_frame: s.to_frame
+        from_frame: s.from_frame, to_frame: s.to_frame, cut_frame: s.cut_frame
         eye: s.eye, target: s.target, fov: s.fov, roll: s.roll, up: s.up
         follow: match s.follow { .Some(x) => .Some(x.clone()), .None => .None }
         follow_offset: s.follow_offset
@@ -985,7 +987,7 @@ pub fn CutsceneRuntime.clone_cutscene(c: CutsceneRuntime, lend: bool = false) ->
                 id: sp.id.clone(), fps_num: sp.fps_num, fps_den: sp.fps_den
                 duration_ticks: sp.duration_ticks, end_frame: sp.end_frame
                 skippable: sp.skippable, skip_control: sp.skip_control.clone()
-                shots: move shots, events: move evs, subtitles: sp.subtitles.clone()
+                shots: move shots, events: move evs, subtitles: sp.subtitles.clone(), markers: sp.markers.clone()
             })
         }
     }
@@ -1223,9 +1225,10 @@ fn CutsceneRuntime.load(json_text: str) -> Result<CutsceneRuntime, str> {
                         }
                     }
                 }
+                let overlap = if sh.get_view("dissolve") is .Some(d) { d.as_f64() ?? 0.0f64 } else { 0.0f64 }
                 shots.push(SequenceShotSpec {
                     id: move sid, from_tick: from_t, to_tick: to_t
-                    from_frame: from_f, to_frame: to_f
+                    from_frame: from_f, to_frame: to_f, cut_frame: from_f + overlap * 0.5f64
                     eye, target, fov, roll, up
                     follow: move follow, follow_offset
                     look_at: move look_at, look_offset
@@ -1255,10 +1258,11 @@ fn CutsceneRuntime.load(json_text: str) -> Result<CutsceneRuntime, str> {
         if pe_codec.check_subtitles(subtitles.view_of(), end_frame.to_u32(), true) is .Err(why) {
             return .Err("sequences.${keys[i]}: ${why}")
         }
+        let markers = sequence_markers(sv, end_frame)?
         let _ = rt.sequences.insert(keys[i].clone(), SequenceSpec {
             id: keys[i].clone(), fps_num, fps_den, duration_ticks: dur, end_frame
             skippable, skip_control: move skip_control
-            shots: move shots, events: move evs, subtitles: move subtitles
+            shots: move shots, events: move evs, subtitles: move subtitles, markers: move markers
         })
     }
     .Ok(move rt)
@@ -1413,21 +1417,31 @@ pub fn CutsceneRuntime.advance_with_catalog(
     poses: Poses,
     catalog: AnimatedCatalog,
 ) -> Option<(Lens, Vec<(str, StagedPose)>)> {
+    let events = Vec.new<SimEvent>()
+    rt.advance_noted(tick, controls, poses, catalog, mut events)
+}
+
+fn CutsceneRuntime.advance_noted(
+    mut rt: CutsceneRuntime, tick: u32, controls: ControlsState, poses: Poses,
+    catalog: AnimatedCatalog, mut events: Vec<SimEvent>,
+) -> Option<(Lens, Vec<(str, StagedPose)>)> {
     rt.tick_events.clear()
     rt.skip_isolation.spent_control = .None
     rt.skip_isolation.held_input = false
 
     let req = std.mem.replace(mut rt.pending_request, Option<str>.None)
-    if req == .Some("stop") {
-        rt.pending_play = .None
-        if !(rt.playing_id is .None) {
-            rt.clear_playing()
-            rt.tick_events.push("stopped")
-        }
-    }
+    if req == .Some("stop") { rt.pending_play = .None }
     let starting: Option<PendingCutscenePlay> = .None
     if rt.pending_play is .Some(pp) && pp.at_tick <= tick {
         starting = std.mem.replace(mut rt.pending_play, Option<PendingCutscenePlay>.None)
+    }
+    if rt.playing_id is .Some(id) && (req == .Some("stop") || starting is .Some(_) || !rt.sequences.contains(id)) {
+        let at = if rt.sequences.get_view(id) is .Some(prev) {
+            let dt = if tick > rt.began_tick { tick - rt.began_tick } else { 0u32 }
+            pe_math.f64_min(prev.end_frame,prev.frame(dt,rt.rate))
+        } else { -1.0f64 }
+        sequence_note(mut rt.tick_events,mut events,tick,id,"stop",at)
+        rt.clear_playing()
     }
     if starting is .Some(p) {
         if rt.sequences.contains(p.id) {
@@ -1445,7 +1459,7 @@ pub fn CutsceneRuntime.advance_with_catalog(
             rt.skip_by = p.skip_by.clone()
             rt.voters = .None
             rt.votes_cast.clear()
-            rt.tick_events.push("started")
+            sequence_note(mut rt.tick_events,mut events,tick,p.id,"start",0.0f64)
         }
     }
 
@@ -1496,13 +1510,6 @@ pub fn CutsceneRuntime.advance_with_catalog(
             }
         }
     }
-    if skip_now {
-        rt.clear_playing()
-        rt.tick_events.push("skipped")
-        rt.skip_isolation.spent_control = move spent_ctrl
-        return .None
-    }
-
     // Compute elapsed ticks from `began_tick` so the opening tick shows frame 0 (`elapsed_ticks == 0`).
     if rt.paused {
         rt.began_tick += 1u32
@@ -1510,9 +1517,23 @@ pub fn CutsceneRuntime.advance_with_catalog(
     let dt_ticks = if tick >= rt.began_tick { tick - rt.began_tick } else { 0u32 }
     rt.elapsed_ticks = dt_ticks
     let frame = spec_v.frame(dt_ticks, rt.rate)
-    if frame >= spec_v.end_frame && spec_v.end_frame > 0.0f64 {
+    let ends = skip_now || frame >= spec_v.end_frame
+    let to = if ends { spec_v.end_frame } else { frame }
+    if skip_now {
+        sequence_note(mut rt.tick_events,mut events,tick,seq_id,"skip",pe_math.f64_min(frame,to))
+    }
+    if !spec_v.markers.is_empty() && !rt.paused {
+        let after = if dt_ticks == 0u32 { -1.0f64 } else { spec_v.frame(dt_ticks-1u32,rt.rate) }
+        for i in spec_v.marker_after(after)..spec_v.marker_after(to) {
+            let marker = spec_v.markers[i]
+            let at = marker.frame.to_f64()
+            sequence_note(mut rt.tick_events,mut events,tick,seq_id,"marker",at,skip_now && at > frame,marker.label)
+        }
+    }
+    if ends {
+        sequence_note(mut rt.tick_events,mut events,tick,seq_id,"end",spec_v.end_frame,skip_now)
         rt.clear_playing()
-        rt.tick_events.push("ended")
+        rt.skip_isolation.spent_control = move spent_ctrl
         return .None
     }
     // Cutscene remains active for this tick: apply `holdInput` isolation for gameplay scripts.
@@ -1523,21 +1544,7 @@ pub fn CutsceneRuntime.advance_with_catalog(
             rt.tick_events.push(spec_v.events[ei].1.clone())
         }
     }
-    // Select active shot by frame (exact match to `origin/main::Program::shot`)
-    let shot_idx: Option<u64> = .None
-    for si in 0u64..spec_v.shots.len() {
-        let sh_i = spec_v.shots[si]
-        if frame >= sh_i.from_frame && frame < sh_i.to_frame {
-            shot_idx = .Some(si)
-            break
-        }
-    }
-    if shot_idx is .None && !spec_v.shots.is_empty() {
-        let last_i = spec_v.shots.len() - 1u64
-        if frame <= spec_v.shots[last_i].to_frame {
-            shot_idx = .Some(last_i)
-        }
-    }
+    let shot_idx = spec_v.shot_at(frame)
     let .Some(si) = shot_idx else { return .None }
     let sh = spec_v.shots[si]
     let is_cut = match rt.last_shot_idx { .Some(prev) => prev != si, .None => true }
@@ -1612,19 +1619,24 @@ pub fn CutsceneRuntime.advance_with_catalog(
 
 pub fn CutsceneRuntime.state_json(rt: CutsceneRuntime) -> str {
     let .Some(id) = rt.playing_id else { return "null" }
-    let jb = JsonBuf.with_capacity(192u64)
-    jb.push_raw("{\"id\":")
+    let .Some(spec) = rt.sequences.get_view(id) else { return "null" }
+    let frame = pe_math.f64_min(spec.frame(rt.elapsed_ticks,rt.rate),spec.end_frame)
+    let fps = spec.fps_num / spec.fps_den
+    let jb = JsonBuf.with_capacity(224u64)
+    jb.push_raw("{\"name\":")
     jb.push_str(id)
-    jb.push_raw(",\"name\":")
-    jb.push_str(id)
-    jb.push_raw(",\"tick\":")
-    jb.push_u32(rt.elapsed_ticks)
-    jb.push_raw(",\"paused\":")
-    jb.push_bool(rt.paused)
-    jb.push_raw(",\"rate\":")
+    jb.push_raw(",\"shot\":")
+    if spec.shot_at(frame) is .Some(i) { jb.push_str(spec.shots[i].id) } else { jb.push_raw("null") }
+    jb.push_raw(",\"frame\":")
+    jb.push_f64(frame)
+    jb.push_raw(",\"frames\":")
+    jb.push_u32(spec.end_frame.to_u32())
+    jb.push_raw(",\"seconds\":")
+    jb.push_f64(frame / fps)
+    jb.push_raw(",\"duration\":")
+    jb.push_f64(spec.end_frame / fps)
+    jb.push_raw(",\"speed\":")
     jb.push_f64(rt.rate)
-    jb.push_raw(",\"lights\":")
-    jb.push_u64(rt.active_shot_lights.len())
     jb.push_raw(",\"canSkip\":")
     jb.push_bool(rt.active_skippable)
     jb.push_raw(",\"holdsInput\":")
@@ -1655,7 +1667,7 @@ pub fn CutsceneRuntime.events_json(rt: CutsceneRuntime) -> str {
     jb.push_byte(91u8)
     for i in 0u64..rt.tick_events.len() {
         if i > 0u64 { jb.push_byte(44u8) }
-        jb.push_str(rt.tick_events[i])
+        jb.push_raw(rt.event_json(i))
     }
     jb.push_byte(93u8)
     jb.into_str()

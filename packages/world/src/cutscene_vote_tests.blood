@@ -280,3 +280,69 @@ test "project opening rejects overlapping subtitles and reports the sequence by 
     let good = read_world(raw.replace("[7,15]", "[8,15]"))
     assert good.issues.is_empty()
 }
+
+priv const INTRO_MARKERS: str = r#"{"intro":{"version":1,"fps":[60,1],
+    "shots":[{"id":"wide","range":[0,30],"camera":"high"},
+             {"id":"close","range":[26,60],"dissolve":4,"tracks":{"eye":[2,2,2],"target":[0,1,0],"fov":30}}],
+    "markers":[{"frame":50,"label":"late"},{"frame":10,"label":"early"},{"frame":60,"label":"last"}]}}"#
+
+test "cutscene markers cross their frames once with Rust skip and dissolve timing" {
+    let poses = Poses.new()
+    let c = ControlsState.default()
+    for skipped in [false,true] {
+        let .Ok(rt) = CutsceneRuntime.load(INTRO_MARKERS) else { assert false; return }
+        let events = Vec.new<SimEvent>()
+        let start = if skipped { 1u32 } else { 2u32 }
+        assert rt.command(r#"{"play":"intro","skip":true}"#, start) is .Ok(_)
+        let catalog = AnimatedCatalog.empty()
+        for tick in (start+1u32)..66u32 {
+            let _ = rt.advance_noted(tick,c,poses,catalog,mut events)
+            if skipped && tick == 20u32 { assert rt.command(r#"{"skip":true}"#, tick) is .Ok(_) }
+            if skipped && tick == 21u32 {
+                assert rt.tick_events.len() == 4u64
+                assert rt.tick_events[0u64].contains("\"type\":\"skip\"")
+                assert rt.tick_events[1u64].contains("\"label\":\"late\",\"skipped\":true")
+                assert rt.tick_events[2u64].contains("\"label\":\"last\",\"skipped\":true")
+                assert rt.tick_events[3u64].contains("\"skipped\":true,\"type\":\"end\"")
+                assert rt.state_json() == "null"
+            }
+            if !skipped && tick == 30u32 {
+                assert rt.state_json().contains("\"shot\":\"wide\"")
+            }
+            if !skipped && tick == 31u32 {
+                let .Ok(state) = json_parse(rt.state_json()) else { assert false; return }
+                assert state.get_view("shot") is .Some(.Str { value }) && value == "close"
+                assert state.get_view("frame") is .Some(at) && at.as_f64() == .Some(28.0f64)
+                assert state.get_view("duration") is .Some(d) && d.as_f64() == .Some(1.0f64)
+                assert state.get_view("frames") is .Some(n) && n.as_u64() == .Some(60u64)
+            }
+        }
+        let log = ""
+        for ev in events { log = "${log} ${ev.tick}:${ev.kind}" }
+        if skipped {
+            std.test.assert_eq("early skip",log," 2:sequence.start 12:sequence.marker 21:sequence.skip 21:sequence.marker 21:sequence.marker 21:sequence.end")
+        } else {
+            std.test.assert_eq("all frames",log," 3:sequence.start 13:sequence.marker 53:sequence.marker 63:sequence.marker 63:sequence.end")
+        }
+    }
+}
+
+test "cutscene markers retain tied order across replacement and stopping" {
+    let text = INTRO_MARKERS.replace("[{\"frame\":50", "[{\"frame\":0,\"label\":\"first\"},{\"frame\":0,\"label\":\"second\"},{\"frame\":50")
+    let .Ok(rt) = CutsceneRuntime.load(text) else { assert false; return }
+    let c = ControlsState.default()
+    let poses = Poses.new()
+    for tick in 1u32..3u32 {
+        assert rt.command(r#"{"play":"intro"}"#,tick-1u32) is .Ok(_)
+        let _ = rt.advance(tick,c,poses)
+        let index = tick.to_u64()-1u64
+        if tick == 2u32 { assert rt.event_json(0u64).contains("\"type\":\"stop\"") }
+        assert rt.event_json(index).contains("\"type\":\"start\"")
+        assert rt.event_json(index+1u64).contains("\"label\":\"first\"")
+        assert rt.event_json(index+2u64).contains("\"label\":\"second\"")
+    }
+    assert rt.command(r#"{"stop":true}"#,2u32) is .Ok(_)
+    let _ = rt.advance(3u32,c,poses)
+    assert rt.tick_events.len() == 1u64 && rt.event_json(0u64).contains("\"type\":\"stop\"")
+    assert rt.state_json() == "null"
+}
