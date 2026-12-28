@@ -1898,7 +1898,7 @@ pub fn fluid_studio_command_defs() -> Vec<pe_plugin.CommandDef> {
         domain: "fluid"
         grant: .Some(.Stage)
         effect: .Edit
-        signature: "base id as? entity? position?:array light?:boolean view? hide?:boolean frames?:integer ease?:number size?:integer volumeEdge?:integer heatRange?:array holdFrom?:integer maxBytes?:integer waitMs?:integer background?:boolean requestKey"
+        signature: "base id as? license? author? entity? position?:array light?:boolean view? hide?:boolean frames?:integer ease?:number size?:integer volumeEdge?:integer heatRange?:array holdFrom?:integer maxBytes?:integer waitMs?:integer background?:boolean requestKey"
         result: "asset id revision sheet?:object emitter?:object volume?:object gas?:object light?:object place?:array size?:array bytes:integer graphicsBytes?:integer voxelBytes?:integer sharpFrom?:number notices?:array previews?:array thumbnails?:array job? state?"
         summary: "Bake a simulation into a film and Emitter, or use volumeEdge (24, 32, 48) for an animated 3D volume and Gas component the camera can enter. Give an entity to place it. See guide fluid games."
     })
@@ -2153,6 +2153,59 @@ priv fn exec_fluid_inspect(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -
     out.finish().encode()
 }
 
+/// The author supplies these independently. Existing assets retain each omitted
+/// field on a rebake. Neither field changes the solver or film cache.
+struct BakeCredit {
+    license: str
+    author: str
+}
+
+priv fn bake_field(args: std.json.Value, old: std.json.Value, key: str, limit: u64, fallback: str) -> Result<str, str> {
+    let .Some(raw) = args.get_view(key) else {
+        if old.get_view(key) is .Some(.Str { value }) { return .Ok(value.clone()) }
+        return .Ok(fallback.clone())
+    }
+    let message = "${key} must be nonblank text without control characters, up to ${limit} UTF-8 bytes"
+    let .Str { value } = raw else { return .Err(message) }
+    let bytes = std.bytes.of_str(value)
+    if value.trim().is_empty() || bytes.len() > limit { return .Err(message) }
+    for b in bytes {
+        if b < 32u8 || b == 127u8 { return .Err(message) }
+    }
+    .Ok(value.clone())
+}
+
+fn bake_credit(args: std.json.Value, old: std.json.Value) -> Result<BakeCredit, str> {
+    let license = match bake_field(args, old, "license", 4096u64, "MIT") {
+        .Ok(text) => text
+        .Err(reason) => return .Err(reason)
+    }
+    let author = match bake_field(args, old, "author", 256u64, "this project") {
+        .Ok(text) => text
+        .Err(reason) => return .Err(reason)
+    }
+    .Ok(BakeCredit { license, author })
+}
+
+/// The public record and its provenance always carry the same terms.
+fn BakeCredit.asset(c: BakeCredit, id: str, format: str, digest: str, bytes: u64, move settings: std.json.ObjectBuilder) -> std.json.Value {
+    let source = std.json.object()
+    source.push("uid", .Str { value:"fluid.bake:${id}" })
+    source.push("license", .Str { value:c.license.clone() })
+    source.push("seller", .Str { value:c.author.clone() })
+    settings.push("provenance", source.finish())
+    let record = std.json.object()
+    record.push("digest", .Str { value:digest.clone() })
+    record.push("format", .Str { value:format.clone() })
+    record.push("source", .Str { value:"assets/data/${digest}.${format}" })
+    record.push("license", .Str { value:c.license.clone() })
+    record.push("author", .Str { value:c.author.clone() })
+    record.push("distribute", .Bool { value:true })
+    record.push("bytes", std.json.Value.from_u64(bytes))
+    record.push("settings", settings.finish())
+    record.finish()
+}
+
 priv fn exec_fluid_bake(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
     ctx.require_grant(.Stage, OP_FLUID_BAKE)?
     let id: str = match args.get_view("id") {
@@ -2193,13 +2246,18 @@ priv fn exec_fluid_bake(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> s
     let dry_run = args.get_view("dryRun") is .Some(.Bool { value: true })
 
     // Validate the target format before asking the solver for frames.
-    if existing_asset is .Some(atxt) {
+    let previous: std.json.Value = if existing_asset is .Some(atxt) {
         let av = std.json.Value.parse(atxt) catch { _ => .Null }
         let fmt: str = match av.get_view("format") { .Some(.Str { value }) => value.clone(), _ => "" }
         let expected = if volume is .Some(_) { "volume" } else { "surface" }
         if fmt != expected {
             fail pe_plugin.refused("id_taken", "`${asset_id}` is another asset of this project.", "{\"fix\":\"as: \\\"${asset_id}-sheet\\\"\"}")
         }
+        av
+    } else { .Null }
+    let credit = match bake_credit(args, previous) {
+        .Ok(c) => c
+        .Err(reason) => fail pe_plugin.refused("invalid_request", reason, "{}")
     }
     let surface_slot = if volume is .Some(_) {
         0u32
@@ -2294,7 +2352,7 @@ priv fn exec_fluid_bake(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> s
 
     if volume is .Some(wish) {
         return bake_volume(mut ctx, wish, doc, sim_res.run, plan, wish_frames ?? 64u32,
-            max_bytes, id, asset_id, entity_opt, scene_name, scene_txt, pos_opt, dry_run)?
+            max_bytes, id, asset_id, entity_opt, scene_name, scene_txt, pos_opt, credit, dry_run)?
     }
 
     // Step 2: Render film channels (`Light`, plus `Glow` and `Ground` when burning) via `Painter`
@@ -2570,22 +2628,9 @@ priv fn exec_fluid_bake(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> s
     settings_o.push("levels", .List { items: move levels_arr })
     settings_o.push("visualOnly", .Bool { value: true })
     settings_o.push("film", about_o.finish())
-    let provenance = std.json.object()
-    provenance.push("uid", .Str { value:"fluid.bake:${id}" })
-    provenance.push("license", .Str { value:"MIT" })
-    provenance.push("seller", .Str { value:"this project" })
-    settings_o.push("provenance", provenance.finish())
-    let asset_o = std.json.object()
-    asset_o.push("digest", .Str { value: surf_digest.clone() })
-    asset_o.push("format", .Str { value: "surface" })
-    asset_o.push("source", .Str { value: "assets/data/${surf_digest}.surface" })
-    asset_o.push("license", .Str { value: "MIT" })
-    asset_o.push("author", .Str { value: "this project" })
-    asset_o.push("distribute", .Bool { value: true })
-    asset_o.push("bytes", std.json.Value.from_u64(pkt_bytes_len))
-    asset_o.push("settings", settings_o.finish())
     if !dry_run {
-        ctx.write("assets/${asset_id}.asset.json", asset_o.finish().encode())
+        let record = credit.asset(id, "surface", surf_digest, pkt_bytes_len, move settings_o)
+        ctx.write("assets/${asset_id}.asset.json", record.encode())
         ctx.lean = true
     }
 
