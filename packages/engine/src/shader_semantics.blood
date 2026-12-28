@@ -381,11 +381,20 @@ priv fn tint_branch(cond: u64, move yes: Vec<std.json.Value>, move no: Vec<std.j
 
 priv fn TintFunction.block(
     mut f: TintFunction, parent: std.json.Value, key: str, types: std.json.Value,
-    calls: pe_codec.SortedMap<u64>, mut out: Vec<std.json.Value>, depth: u64,
+    calls: pe_codec.SortedMap<u64>, mut out: Vec<std.json.Value>, depth: u64, at_exit: bool = false,
 ) -> Result<(),EngineFault> {
-    let .Some(list) = parent.get_view(key) else { return .Ok(()) }
-    let .List { items } = list else { return .Err(ir_invalid("invalid statement list")) }
-    for i in 0u64..items.len() { f.statement(items[i],types,calls,mut out,depth)? }
+    // The reference WGSL frontend inserts returns where a function falls
+    // through, including the unchosen arm of its last conditional. Reflect
+    // those exits in the budget without terminating loop bodies or helpers
+    // that already return explicitly.
+    if parent.get_view(key) is .Some(list) {
+        let .List { items } = list else { return .Err(ir_invalid("invalid statement list")) }
+        let end = items.len()
+        while end > 0u64 && j_opt_str(items[end - 1u64],"kind") == .Some("assert") { end -= 1u64 }
+        for i in 0u64..end { f.statement(items[i],types,calls,mut out,depth,at_exit && i + 1u64 == end)? }
+        if end > 0u64 { return .Ok(()) }
+    }
+    if at_exit { out.push(text_value("Return")) }
     .Ok(())
 }
 
@@ -402,7 +411,7 @@ priv fn TintFunction.condition(
 
 priv fn TintFunction.statement(
     mut f: TintFunction, stmt: std.json.Value, types: std.json.Value, calls: pe_codec.SortedMap<u64>,
-    mut out: Vec<std.json.Value>, depth: u64,
+    mut out: Vec<std.json.Value>, depth: u64, at_exit: bool = false,
 ) -> Result<(),EngineFault> {
     if depth > 64u64 { return .Err(ir_invalid("statement nesting limit")) }
     let kind = j_req_str(stmt,"kind")?
@@ -421,13 +430,13 @@ priv fn TintFunction.statement(
             let h = f.condition(stmt,types,calls,mut out)?
             let yes = Vec.new<std.json.Value>()
             let no = Vec.new<std.json.Value>()
-            f.block(stmt,"body",types,calls,mut yes,depth+1u64)?
-            f.block(stmt,"else",types,calls,mut no,depth+1u64)?
+            f.block(stmt,"body",types,calls,mut yes,depth+1u64,at_exit)?
+            f.block(stmt,"else",types,calls,mut no,depth+1u64,at_exit)?
             out.push(tint_branch(h,move yes,move no))
         }
         "block" => {
             let body = Vec.new<std.json.Value>()
-            f.block(stmt,"body",types,calls,mut body,depth+1u64)?
+            f.block(stmt,"body",types,calls,mut body,depth+1u64,at_exit)?
             out.push(ir_key("Block",list_value(move body)))
         }
         "for" | "while" | "loop" => {
@@ -459,7 +468,7 @@ priv fn TintFunction.statement(
             let cases = Vec.with_capacity<std.json.Value>(arms.len())
             for i in 0u64..arms.len() {
                 let body = Vec.new<std.json.Value>()
-                f.block(arms[i],"body",types,calls,mut body,depth+1u64)?
+                f.block(arms[i],"body",types,calls,mut body,depth+1u64,at_exit)?
                 cases.push(ir_key("body",list_value(move body)))
             }
             out.push(ir_key("Switch",ir_key("cases",list_value(move cases))))
@@ -469,6 +478,12 @@ priv fn TintFunction.statement(
         "discard" => out.push(text_value("Kill"))
         "assert" => {}
         _ => return .Err(ir_invalid("unsupported statement ${kind}"))
+    }
+    if at_exit {
+        match kind {
+            "return" | "discard" | "break" | "continue" | "if" | "block" | "switch" => {}
+            _ => out.push(text_value("Return"))
+        }
     }
     .Ok(())
 }
@@ -485,7 +500,7 @@ priv fn tint_function(
         args.push(ir_num("ty",ir_field(params[i],"type")))
     }
     let body = Vec.new<std.json.Value>()
-    f.block(row,"body",types,calls,mut body,0u64)?
+    f.block(row,"body",types,calls,mut body,0u64,true)?
     let result = ir_key("name",text_value(j_req_str(row,"name")?))
     add_member(mut result,"arguments",list_value(move args))
     add_member(mut result,"local_variables",list_value(move f.locals))

@@ -20,6 +20,7 @@
 #include "src/tint/lang/core/type/struct.h"
 #include "src/tint/lang/core/type/swizzle_view.h"
 #include "src/tint/lang/core/type/vector.h"
+#include "src/tint/lang/core/type/void.h"
 #include "src/tint/lang/wgsl/ast/assignment_statement.h"
 #include "src/tint/lang/wgsl/ast/binary_expression.h"
 #include "src/tint/lang/wgsl/ast/block_statement.h"
@@ -224,7 +225,9 @@ class Reflection {
         out += '{';
         auto* semantic = program.Sem().GetVal(e);
         if (semantic) {
-            type("type", semantic->Type());
+            // A void call is a statement. Reflect the call and its operands
+            // for the audit, but it introduces no value in the type arena.
+            if (!semantic->Type()->Is<types::Void>()) type("type", semantic->Type());
             constant(semantic->ConstantValue());
             // Both forms share the AST node. Reflect the implicit load before
             // unwrapping the variable, call or accessor it belongs to.

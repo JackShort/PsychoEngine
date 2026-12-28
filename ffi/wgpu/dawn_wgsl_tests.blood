@@ -120,3 +120,32 @@ test "Tint distinguishes implicit loads from references and folded floating poin
         assert src.get_view("constant") is .None
     }
 }
+
+test "Tint retains void call statements without creating a local value type" {
+    if std.os.target_os() != 1u8 { return }
+    provide { WgslRaw } {
+        let source = r#"fn offset(v: vec2f) {}
+fn surface() { offset(vec2f(1.0)); }"#
+        let data = reflect_source(source, 0u32)
+        let root = std.json.Value.parse(data) catch { _ => { assert false; return } }
+        let .Some(types) = root.get_view("types") else { assert false; return }
+        for i in 0u64..types.len() {
+            let .Some(t) = types.at_view(i) else { assert false; return }
+            let .Some(.Str { value: name }) = t.get_view("name") else { assert false; return }
+            assert name != "void"
+        }
+        let .Some(functions) = root.get_view("functions") else { assert false; return }
+        let .Some(surface) = functions.at_view(1u64) else { assert false; return }
+        let .Some(body) = surface.get_view("body") else { assert false; return }
+        let .Some(stmt) = body.at_view(0u64) else { assert false; return }
+        assert stmt.get_view("kind") is .Some(.Str { value }) && value == "call"
+        let .Some(call) = stmt.get_view("expr") else { assert false; return }
+        assert call.get_view("name") is .Some(.Str { value }) && value == "offset"
+        assert call.get_view("type") is .None
+        let .Some(args) = call.get_view("args") else { assert false; return }
+        let .Some(arg) = args.at_view(0u64) else { assert false; return }
+        let .Some(ty) = arg.get_view("type") else { assert false; return }
+        let .Some(vector) = types.at_view(ty.as_u64() ?? types.len()) else { assert false; return }
+        assert vector.get_view("kind") is .Some(.Str { value }) && value == "vector"
+    }
+}

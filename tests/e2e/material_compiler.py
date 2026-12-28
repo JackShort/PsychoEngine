@@ -18,6 +18,12 @@ def shader_cases():
         return {"function": {"params": [{"name": "n", "type": "u32"}], "returns": "f32", "body": body}}
 
     yield "plain", True, {"material": {}}
+    # Validate with the native compiler. Folderless unit tests use only the
+    # syntax estimate and cannot account for implicit WGSL helper returns.
+    for count in (0, 1, 2, 17):
+        body = "oe_bend_scene(vec2f(1.0)); " * count + "return oe_surface(p);"
+        yield f"bend-{count}", True, {"material": {"blend": "translucent",
+                                                   "unlit": True, "surface": body}}
     yield "base", True, {"material": {"surface": "var o = oe_surface(p); return o;"}}
     for binding in ("let", "const", "var"):
         # The legacy non-Apple wgpu binding still rejects this let expression.
@@ -112,6 +118,8 @@ def main():
     few, more, most = (reports[k]["operationsPerPixel"] for k in ("turns-8", "turns-80", "nested-1024"))
     assert 9 * few <= more < 11 * few and most > 100_000_000, (few, more, most)
     assert reports["base"]["operationsPerPixel"] == 15
+    for count in (0, 1, 2, 17):
+        assert reports[f"bend-{count}"]["operationsPerPixel"] == 13 + count * 4
     assert reports["base"]["shaderFingerprint"] == "9874aad825538a0e1ad7e70ae58d10dc72e4808fc3a502d9df541cb9f6b515ec"
     assert reports["fn-var"]["warnings"][0]["rule"] == "shader.lost_store"
     assert "warnings" not in reports["fn-loop"]
