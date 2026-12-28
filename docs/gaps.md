@@ -18,14 +18,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
-### ER-196 · Codex (Heralds of Destruction) · Linked threaded web build chooses a rejected compiler cache
-
-Venom v8 fb59358ba702 and 0.2.0-venom (through 2d4baacbb). Export a linked game with PE_LINK_GAME and PE_WEB_THREADS=1. Within scripts/wasm_stage.py the linked build uses a fresh staged database, which is also used to form BLOOD_CACHE_DIR in the threaded configuration. The compiler rejects an object cache inside the staged checkout. Keep the private database and locate the object cache outside the checkout. Verify a new threaded linked export, descriptor digest and worker playback. Ordinary single-threaded web exports and native builds do not exercise this override.
-
-### ER-195 · Codex (Heralds of Destruction) · Optional browser tick worker skips linked gameplay
-
-PsychoEngine 0.2.0-venom through linked build 3cc1c5186ddac2e9e68d. Create a fresh linked world twice with the same seed and no inputs. Compare advance(1) with pe_tick_begin, pe_tick_record(1), pe_tick_calculate and pe_tick_publish. Publish returns 1 but the first digest changes from da99fc00…f936ca to daa74e74…269e05 and play.march disappears. Repeated in both orders through three ticks. In targets/player-web/src/web_ticks.blood WebGameSession.can_predict checks the separate guest module but misses linked, so the ahead calculation clones a different dispatcher. The default inline worker is unaffected. Guard the incompatible prediction path and verify the authoritative linked state before enabling the split, including replay, pending inputs, seeds and HUD.
-
 ### ER-194 · Codex (Heralds of Destruction) · Near-field spatial mix differs between players
 
 On the 0.2.2 Rust and 0.2.0-venom shared device branches based on 413556595 and 2c2b88508, feed the same baked sample to the two 48 kHz players, tick 2 listening toward −Z, tick 1 cue at [2,0,−4], pan, inverse distance and air 0.32. The first 24,576 frames differ by up to 0.00881 (−26.8 dB relative RMS). The same cue without spatial processing and the distant case [100,0,−200] match to within 2e−8. Investigate packages/sound/src/stream.blood at the 20 kHz bypass and the always-active path in crates/world/src/audio/acoustics/path.rs. Also compare delivered frames vs filled blocks for an unaligned 24,000-frame request, previously reported as 24,064 in Venom. Verify dry, close, distant, off-axis, varying distance, and split deliveries against actual compiled output.
