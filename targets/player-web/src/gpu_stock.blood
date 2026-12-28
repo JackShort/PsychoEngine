@@ -1,0 +1,99 @@
+/// The standalone frame-graph demo has no game scene. Describe its own
+/// executed passes, enabled plugins and draw stream, alongside the same
+/// surface and tier settings reported by project renderers.
+namespace pe_player_web
+
+fn write_web_surface_status(
+    mut jw: std.json.Writer, surface_width: u32, surface_height: u32, surface_format_pascal: str,
+    output_requested: str, output_mode: str, output_hdr: bool, output_reason: str,
+    display_range: str, output_headroom: f32, output_headroom_source: str,
+) {
+    let texel_bytes: u64 = if surface_format_pascal == "Rgba16Float" { 8u64 } else { 4u64 }
+    let surface_bytes: u64 = surface_width.to_u64() * surface_height.to_u64() * texel_bytes
+    let hr: f64 = if output_hdr { output_headroom.to_f64() } else { 1.0 }
+    jw.begin_object()
+    jw.field_str("requested", output_requested)
+    jw.field_str("mode", output_mode)
+    jw.field_str("reason", output_reason)
+    jw.field_str("displayRange", display_range)
+    jw.field_str("format", surface_format_pascal)
+    jw.field_str("colorSpace", if output_hdr { "extended-srgb" } else { "srgb" })
+    jw.field_f64("surfaceWhite", 1.0)
+    jw.field_f64("headroom", hr)
+    jw.field_f64("targetHeadroom", hr)
+    jw.field_str("headroomSource", if output_hdr { output_headroom_source } else { "none" })
+    jw.field_u64("surfaceBytes", surface_bytes)
+    jw.key("timing")
+    jw.begin_object()
+    jw.field_str("unavailable", "No completed timestamp batch for an interactive frame.")
+    jw.end_object()
+    jw.end_object()
+}
+
+fn stock_graph_report(g: pe_render.FrameGraph, stream: pe_gpu_abi.CommandStream, compact: bool,
+                      rw: u32, rh: u32, options: str, planar: bool) -> Result<str, str> {
+    let w = g.config.width
+    let h = g.config.height
+    let opts = parse_web_scene_open_opts(w, h, rw, rh, compact, 0u32, 0u64, options)?
+    let quality = pe_render.ShadingQuality.new(compact, false, pe_render.ShadingOverrides {}, opts.ih.to_f32())
+        .with_anti_aliasing(opts.smooth)
+    let jw = std.json.Writer.new()
+    jw.begin_object()
+    jw.field_u64("abiVersion", pe_gpu_abi.ABI_VERSION.to_u64())
+    jw.field_str("runtime", "venom-wasm32")
+    jw.field_str("mode", if planar { "planar" } else { "spatial" })
+    jw.key("plane")
+    if planar {
+        jw.begin_object()
+        jw.field_u64("width", w.to_u64())
+        jw.field_u64("height", h.to_u64())
+        jw.end_object()
+    } else { jw.null() }
+    jw.field_u64("width", w.to_u64())
+    jw.field_u64("height", h.to_u64())
+    jw.key("display")
+    jw.begin_array()
+    jw.u64(w.to_u64())
+    jw.u64(h.to_u64())
+    jw.end_array()
+    jw.key("internal")
+    jw.begin_array()
+    for n in [opts.iw, opts.ih, opts.rw, opts.rh] { jw.u64(n.to_u64()) }
+    jw.end_array()
+    jw.field_u64("frame", g.frames_executed.to_u64())
+    jw.field_str("profile", opts.tier.name())
+    jw.key("tier")
+    jw.begin_object()
+    jw.field_str("name", opts.tier.name())
+    jw.field_u64("gpuBudgetMiB", opts.tier.gpu_budget_mib().to_u64())
+    jw.end_object()
+    jw.key("timing")
+    jw.begin_object()
+    jw.field_u64("draws", stream.draw_calls.to_u64())
+    jw.field_u64("dispatches", stream.compute_dispatches.to_u64())
+    jw.end_object()
+    jw.key("effects")
+    jw.begin_object()
+    jw.field_u64("plugins", g.enabled_plugins.len())
+    jw.end_object()
+    jw.field_raw("graph", g.describe_json()) catch { _ => return .Err("invalid frame graph report") }
+    jw.field_raw("shading", quality.report_json()) catch { _ => return .Err("invalid shading report") }
+    jw.key("output")
+    write_web_surface_status(mut jw, opts.surface_w, opts.surface_h, opts.surface_format_pascal,
+        opts.output_requested, opts.output_mode, opts.output_hdr, opts.output_reason,
+        opts.display_range, opts.output_headroom, opts.output_headroom_source)
+    jw.end_object()
+    .Ok(jw.finish())
+}
+
+@export("pe_gpu_stock_report")
+pub fn pe_gpu_stock_report(handle: u64, compact: bool, rw: u32, rh: u32, planar: bool, options: [u8], mut out: [u8]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of()
+    let report = stock_graph_report(sl[0].graph, sl[0].device.stream, compact, rw, rh, std.text.from_utf8_lossy(options), planar)
+    match report {
+        .Ok(value) => write_str_out(value, mut out)
+        .Err(_) => 0u32
+    }
+}
