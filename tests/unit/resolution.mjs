@@ -1,3 +1,4 @@
+import '../runtime/display-player.mjs'
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {Resolution,Cadence,QualityController,QUALITY_TIERS,MAX_CANVAS_DIMENSION,shadowCacheBudget,quantizeScale,sceneSize,outputPreference} from '../../web/resolution.mjs'

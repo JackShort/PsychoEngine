@@ -9,7 +9,7 @@ let rendererOptions
 let antiAliasing='tsr'
 let timeline=null
 let coarseMaterials, skyMap, materialRequests=[]
-let frameClock, controlKey=null, shownTick=-1, interfacePack=null, lastUiStatic=null, layout=null, remap={}
+let frameClock, streamPolicy, controlKey=null, shownTick=-1, interfacePack=null, lastUiStatic=null, layout=null, remap={}
 let levelCatalog=null,levelTerrain=null,levels=null,cellFeed=null,levelPrefix='',streamAbort=new AbortController(),rebuildLevel=false,levelHeld=false
 let nextTile=0,program
 let CameraController
@@ -116,7 +116,7 @@ function startDecoder(){
 // renderer's block format. Background and virtual work need the decoder.
 // `edge` drops the levels finer than it from a material packet.
 function maxDecoders(){
-   return reduced()?1:Math.min(8,Math.max(2,(globalThis.navigator?.hardwareConcurrency||4)>>1))
+   return streamPolicy.e.pe_stream_decoders(reduced(),globalThis.navigator?.hardwareConcurrency||4)
 }
 function prepare(bytes,background=false,virtual=null,edge=undefined){
    let decoder=decoders.find(d=>!d.jobs.size)
@@ -160,10 +160,10 @@ class VirtualPages{
     for(let i=0;i+4<requests.length;i+=5){
       const [slot,level,x,y,mask]=requests.subarray?requests.subarray(i,i+5):requests.slice(i,i+5)
       const name=VirtualPages.file(slot,level,x,y)
-      if(this.pending.has(name)||this.failed.has(name))continue
       const bytes=this.cache.get(name)
-      if(bytes){
-        if(this.decoding>=this.decodes())continue
+      const action=streamPolicy.e.pe_stream_tile(this.pending.has(name),this.failed.has(name),
+        !!bytes,this.loading,this.fetches,this.decoding,this.decodes())
+      if(action===2){
         // Most recently used last.
         this.cache.delete(name);this.cache.set(name,bytes)
         this.stats.hits++
@@ -175,7 +175,7 @@ class VirtualPages{
           this.ready.push({slot,name,packet})
         },()=>{if(generation===this.generation){this.failed.add(name);this.pending.delete(name);this.stats.failed++}})
           .finally(()=>{if(generation===this.generation)this.decoding--})
-      }else if(this.loading<this.fetches){
+      }else if(action===1){
         this.pending.add(name);this.loading++;this.stats.requested++
         this.fetch(name).then(data=>{
           if(generation!==this.generation)return
@@ -188,8 +188,9 @@ class VirtualPages{
   }
   store(name,data){
     this.cache.set(name,data);this.cached+=data.byteLength
+    let drop=this.cached>this.limit?streamPolicy.evict(this.cache,this.cached,this.limit):0
     for(const [old,bytes] of this.cache){
-      if(this.cached<=this.limit)break
+      if(!drop--)break
       this.cache.delete(old);this.cached-=bytes.byteLength
     }
     this.stats.peakCached=Math.max(this.stats.peakCached,this.cached)
@@ -583,104 +584,26 @@ function lostPage(id,file,url,e){
   recordDetailFailure(`mesh:${id}`, {kind:'mesh', id, name:file.name+'.mesh', url, reason:message(e)}, 'Detail unavailable. Keeping distant scenery.')
 }
 function queueMaterials(resident){
-  const edge=reduced()?256:512
-  const layers=scenery.materials||[]
-  materialRequests=[]
   detailJobs.clear()
-  backgroundRequest=!!(skyMap?.length && !reduced() && scenery.backgroundWidth)
-  for(const layer of layers){
-    if(!(resident?.[layer.slot]>=edge))
-      materialRequests.push({slot:layer.slot,edge,extra:false,flags:layer.flags,early:layer.loadEarly})
-  }
-  // Ties go to the earlier request, so a colour map precedes the relief map
-  // over it wherever pooling put their slots.
-  const relief=new Set(layers.map(layer=>layer.reliefMap))
-  const extras=[...layers].sort((a,b)=>relief.has(a.slot)-relief.has(b.slot))
-  if(!reduced())for(const layer of extras){
-    if(layer.detailEdge&&!(resident?.[layer.slot]>=layer.detailEdge))
-      materialRequests.push({slot:layer.slot,edge:layer.detailEdge,extra:true,flags:layer.flags,early:layer.loadEarly})
-  }
+  backgroundRequest=!!streamPolicy.e.pe_stream_background(reduced(),!!(skyMap?.length&&scenery.backgroundWidth))
+  materialRequests=streamPolicy.catalogue(scenery.materials||[],resident,reduced())
 }
-// Reconsider outstanding layers at dispatch, after the actual camera and poses
-// have been submitted. No slot implies a character, landscape or other role.
-// `bases` are the slots whose base map is on its way. Detail follows it, so
-// that it never replaces its own detail.
 function nextMaterial(allowExtra=true,readingExtra=false,bases=[]){
-  const coverage=renderer.materialDemand?.()
-  const model=32,fur=8,armour=16,leaves=2
-  const pendingBase=new Set()
-  for(const layer of materialRequests)if(!layer.extra)pendingBase.add(layer.slot)
-  let best=-1,tier=-1,score=-1,tie=-1
-  for(let i=0;i<materialRequests.length;i++){
-    const layer=materialRequests[i]
-    if(layer.extra&&(!allowExtra||pendingBase.has(layer.slot)||bases.includes(layer.slot)))continue
-    // `loadEarly` counts as filling the screen before its model is drawn.
-    const projected=layer.early?1:coverage?.[layer.slot]||0
-    // Terrain, built-in actors and procedural foliage do not use Visual
-    // bounds. Let them precede tiny props, while close-ups win immediately.
-    const shared=!(layer.flags&model)
-    const area=shared?Math.max(projected,1/64):projected
-    // Prioritize visible/shared base (3) -> visible foreground detail (2) ->
-    // offscreen base (1) -> offscreen detail (0) so unseen assets never block
-    // high-resolution upgrades of hero surfaces currently on screen.
-    const layerTier=layer.extra?(projected>0?2:0):(area>0?3:1)
-    const category=layer.early?3:shared?(layer.flags&(fur|armour)?2:layer.flags&leaves?1:0):0
-    if(layerTier>tier||(layerTier===tier&&(area>score||(area===score&&category>tie)))){
-      best=i;tier=layerTier;score=area;tie=category
-    }
-  }
-  // Detail starts on an idle queue. Let it drain for hinted or visible detail
-  // instead of refilling it with offscreen base layers. One of those may still
-  // use the time another detail map takes to read and decode.
-  if(!allowExtra&&!readingExtra&&tier<2&&materialRequests.some(l=>l.extra&&(l.early||coverage?.[l.slot]>0)&&!pendingBase.has(l.slot)))return null
-  return best<0?null:materialRequests.splice(best,1)[0]
+  const index=streamPolicy.material(materialRequests,renderer.materialDemand?.(),allowExtra,readingExtra,bases,false)
+  return index<0?null:materialRequests.splice(index,1)[0]
 }
 // Slots whose detail is being fetched, decoded or uploaded.
 const detailJobs=new Set()
-// While the texture pool holds every detail layer, each is queued once and
-// this does nothing. Otherwise the renderer names the edge each slot should
-// load now, or zero, and the queue follows it: a slot can lose its place and
-// ask again later. The file is the full one, and its finer levels are dropped.
 function followGoals(){
   const goals=renderer.materialGoals?.()
-  if(!goals?.length)return
-  const queued=new Set()
-  materialRequests=materialRequests.filter(layer=>{
-    if(!layer.extra)return true
-    layer.file??=layer.edge
-    layer.edge=goals[layer.slot]
-    if(!layer.edge||queued.has(layer.slot))return false
-    queued.add(layer.slot)
-    return true
-  })
-  for(const layer of scenery.materials||[]){
-    const {slot,detailEdge:file}=layer
-    if(goals[slot]&&file&&!queued.has(slot)&&!detailJobs.has(slot)&&!failedDetails.has('mat:'+slot+'-'+file))
-      materialRequests.push({slot,edge:goals[slot],file,extra:true,flags:layer.flags,early:layer.loadEarly})
-  }
+  if(goals?.length)materialRequests=streamPolicy.goals(materialRequests,scenery.materials||[],goals,detailJobs,failedDetails)
 }
-// A request leaving the queue does not make its texture visible. The renderer
-// updates a slot's edge only when all rows and mip levels are resident.
 function earlyMaterials(){
-  const resident=renderer.residentMaterials?.()
-  // With a small texture pool a layer is ready once it has all it may hold.
-  const goals=renderer.materialGoals?.()
-  let ready=0,total=0,failed=0
-  for(const layer of scenery.materials||[]){
-    if(!layer.loadEarly)continue
-    const edge=reduced()?256:layer.detailEdge||512
-    total++
-    if(resident?.[layer.slot]>=edge||goals?.length&&resident?.[layer.slot]>=512&&!goals[layer.slot])ready++
-    // A failed base packet can still be replaced by the full pyramid.
-    else if(failedDetails.has('mat:'+layer.slot+'-'+edge))failed++
-  }
-  return {ready,total,...(failed&&{failed})}
+  return streamPolicy.readiness(reduced(),scenery.materials||[],
+    renderer.residentMaterials?.(),renderer.materialGoals?.(),failedDetails)
 }
-// Whether a base map in nextMaterial's first tier is still waiting.
 function awaitingVisibleBase(){
-  if(!materialRequests.some(l=>!l.extra))return false
-  const coverage=renderer.materialDemand?.()
-  return materialRequests.some(l=>!l.extra&&(l.early||!(l.flags&32)||coverage?.[l.slot]>0))
+  return materialRequests.length>0&&streamPolicy.material(materialRequests,renderer.materialDemand?.(),false,false,null,true)>=0
 }
 // Mobile is Compact's content (256 px materials, no extra detail or photographed
 // sky) with smaller renderer targets. Standard and Compact pass no tier, so
@@ -760,8 +683,10 @@ async function start(data) {
   if(bindings.pe_cpu_run && !self.crossOriginIsolated)
     throw Error('This threaded player requires cross-origin isolation. Serve it with COOP same-origin and COEP require-corp, or use a standard build.')
   frameClock?.free()
+  streamPolicy?.free()
   wasm = typeof init==='function' ? await init({module}) : initSync({module})
   frameClock=new bindings.FrameClock()
+  streamPolicy=new bindings.StreamPolicy()
   startTicks(bindings,module,wasm.memory)
   g = walkTiles ? Game.with_navigation(text(world),code,walkTiles) : new Game(text(world),code)
   if(gameWasmModule && typeof bindings.instantiateGameWasm==='function'){
@@ -845,7 +770,7 @@ function upload() {
        if(item.decode){
          let released=true
          try{
-           if(!pageWorker||now()-item.sent>800)renderer.page(id,bytes)
+           if(!pageWorker||streamPolicy.e.pe_stream_timeout(now()-item.sent))renderer.page(id,bytes)
            else if(!renderer.uploadPage(item.decode)){
              complete.unshift(item)
              released=false
@@ -889,30 +814,12 @@ function loadMaterial({slot,edge,extra,file=edge}) {
     .catch(e=>{if(job===loadGeneration)detailJobs.delete(slot),recordDetailFailure(`mat:${slot}-${file}`,{kind:'material',id:slot,name:`${slot}-${file}.mat`,url,edge:file,extra:!!extra,reason:message(e)},extra?'Extra material detail unavailable. Keeping the resident maps.':'Using base material detail.')})
     .finally(()=>{activeLoads--;reading.splice(reading.indexOf(map),1)})
 }
-// Under the loading screen nobody plays, and frames come 30 times a second at
-// most. One upload a frame, the rule during play, left most of each frame idle
-// and made the wait a count of frames. Upload for this long instead.
-const startupUploadMs=12
-// Reads at once, and the decoded bytes they may hold while loading early maps.
-const startupReads=4,startupBytes=256*1024*1024
-// How long a frame during play may go on uploading geometry pages and maps
-// whose blocks are ready, how many maps are read at once, and how many pages
-// may be on their way or wait for their upload. A page holds some 20 KB.
-const playUploadMs=2,playReads=3,playPages=64
 const isPage=item=>item.id>=0
-// Base maps go first, and detail waits for the last of them, so none can
-// replace its own detail.
 function startEarly(){
   followGoals()
-  // Two maps of RGBA8 with their mips, as `prepare` returns them.
-  const bytes=edge=>edge*edge*32/3
-  while(activeLoads<startupReads){
-    const edges=[...reading.map(r=>r.edge),...complete.map(i=>i.edge||0)]
-    let next=materialRequests.findIndex(r=>r.early&&!r.extra)
-    if(next<0&&edges.every(edge=>edge>512))next=materialRequests.findIndex(r=>r.early)
+  while(materialRequests.length){
+    const next=streamPolicy.opening(activeLoads,materialRequests,reading,complete)
     if(next<0)return
-    const held=edges.reduce((sum,edge)=>sum+bytes(edge),0)
-    if(edges.length&&held+bytes(materialRequests[next].edge)>startupBytes)return
     loadMaterial(materialRequests.splice(next,1)[0])
   }
 }
@@ -1006,9 +913,9 @@ function stream(earlyOnly=false) {
   // Leave bandwidth and memory to the maps the menu waits for, then use the
   // normal camera-driven stream.
   if(earlyOnly){
-    const begin=now()
+    const begin=now(),budget=streamPolicy.e.pe_stream_upload_ms(true,false)
     let more
-    do{more=upload();startEarly()}while(more&&now()-begin<startupUploadMs)
+    do{more=upload();startEarly()}while(more&&now()-begin<budget)
     return
   }
   // One upload a frame, and more while the next is only a copy.
@@ -1019,7 +926,7 @@ function stream(earlyOnly=false) {
     let count=0,bytes=0
     for(const item of complete){
       if(!isPage(item)||item.background)continue
-      if(++count>24||(bytes+=item.bytes.byteLength)>12*1024*1024)break
+      if(!streamPolicy.e.pe_stream_decode(++count,bytes+=item.bytes.byteLength))break
       if(!item.decode){
         item.decode=renderer.preparePage(item.id,item.bytes)
         item.sent=now()
@@ -1028,26 +935,19 @@ function stream(earlyOnly=false) {
     }
   }
   const copy=item=>isPage(item)||!item.background&&encoded(item.bytes)
-  const budget=pageWorker&&complete.length&&isPage(complete[0])?1:playUploadMs
+  const budget=streamPolicy.e.pe_stream_upload_ms(false,!!(pageWorker&&complete.length&&isPage(complete[0])))
   while(upload()&&now()-begin<budget&&complete.length&&copy(complete[0]));
-  // A graphics card without block formats takes a 2048 pair as 42.7 MiB with
-  // mips. Then one map starts a frame, detail waits for an idle queue, and at
-  // most one large packet is in flight. In blocks a pair is a quarter of that,
-  // so only the reads are bounded.
-  // Camera demand can move an upgrade ahead of offscreen base layers.
-  // Gate the selected job, including retries, while a sliced packet is live.
   followGoals()
-  const blocks=blockFormat()!==0
-  const reads=blocks?playReads:2,staged=complete.filter(i=>!isPage(i)).length
-  while(materialRequests.length&&activeLoads<reads&&staged<reads){
-    const detail=reading.filter(r=>r.edge>512)
-    const layer=blocks
-      // Two at a time, one per decoder. The third read stays free for base maps.
-      ?nextMaterial(detail.length<2,detail.length>0,
-        [...reading.filter(r=>r.edge<=512).map(r=>r.slot),...complete.filter(i=>i.id<0&&i.edge<=512).map(i=>-1-i.id)])
-      :nextMaterial(activeLoads+activePages===0&&complete.length===0,detail.length>0)
-    if(layer)loadMaterial(layer)
-    if(!layer||!blocks)break
+  const blocks=blockFormat()!==0,staged=complete.filter(i=>!isPage(i)).length
+  for(let started=0;materialRequests.length;started++){
+    const detail=reading.filter(r=>r.edge>512).length
+    const lane=streamPolicy.e.pe_stream_read(blocks,activeLoads,activePages,staged,complete.length,detail,started)
+    if(lane<0)break
+    const bases=blocks?[...reading.filter(r=>r.edge<=512).map(r=>r.slot),
+      ...complete.filter(i=>i.id<0&&i.edge<=512).map(i=>-1-i.id)]:[]
+    const layer=nextMaterial(lane===1,detail>0,bases)
+    if(!layer)break
+    loadMaterial(layer)
   }
   if(backgroundRequest&&!materialRequests.length&&!activeLoads&&!activePages&&!complete.length){
     const job=loadGeneration
@@ -1073,16 +973,12 @@ function stream(earlyOnly=false) {
   if(kept&&!materialRequests.length)kept.write(manifest)
   // An evicted hierarchy page, or one refused room, may be fetched again.
   if (renderer.released) for (const id of renderer.released()) held.delete(id)
-  let pages = activePages+complete.filter(isPage).length
-  if (pages >= playPages) return
+  const capacity=streamPolicy.e.pe_stream_capacity(activePages,complete.filter(isPage).length)
+  if(!capacity)return
   const batch=[]
-  for (const id of renderer.requests()) {
-    if (pages >= playPages) break
-    if (held.has(id) || failed.has(id)) continue
-    const file = pageFile(id)
-    if (!file) continue
+  for(const id of streamPolicy.pages(renderer.requests(),capacity,held,failed,pageFile)){
+    const file=pageFile(id)
     held.add(id)
-    pages++
     activePages++
     batch.push({id,file,url:levelPrefix+'scenery/'+file.name+'.mesh'})
   }
@@ -1369,7 +1265,7 @@ async function handle(data) {
           pages.push(entry.name)
           retried++
         } else if (entry.kind === 'sky') {
-          backgroundRequest = !!(skyMap?.length && !reduced() && scenery?.backgroundWidth)
+          backgroundRequest = !!streamPolicy.e.pe_stream_background(reduced(),!!(skyMap?.length&&scenery?.backgroundWidth))
           pages.push(entry.name)
           retried++
         }
