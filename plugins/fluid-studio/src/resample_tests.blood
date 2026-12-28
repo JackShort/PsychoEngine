@@ -1,0 +1,252 @@
+namespace pe_fluid_studio
+
+fn gas_brick(at: [i32; 3], values: [f32; 4]) -> Volume {
+    let v = Volume.default()
+    v.cell = 1.0f32
+    v.places.push(at)
+    let g = [pe_math.Half.from_bits(0u16); 4]
+    for i in 0u64..4u64 { g[i] = pe_math.Half.from_f32(values[i]) }
+    v.gas = Vec.filled<[pe_math.Half; 4]>(BRICK_CELLS, g)
+    v.motion = Vec.filled<[pe_math.Half; 4]>(BRICK_CELLS, [pe_math.Half.from_bits(0u16); 4])
+    move v
+}
+
+fn gas_test_settings(n: u32) -> GasSettings { GasSettings.new(n, Look.default(), 293.0f32) }
+
+fn gas_metres(s: GasSettings) -> Result<GasGrid, str> {
+    GasGrid.fit(BoundsRange { lo:[0.0f32; 3], hi:[s.edge.to_f32() - 3.0f32; 3] }, s)
+}
+
+fn gas_at(pixels: [u8], n: u64, x: u64, y: u64, z: u64) -> [u8; 4] {
+    let i = 4u64 * (x + n * (y + n * z))
+    [pixels[i], pixels[i + 1u64], pixels[i + 2u64], pixels[i + 3u64]]
+}
+
+test "resample handles only subnormal solver undershoot" { assert check_resample_handles() is .Ok(()) }
+fn check_resample_handles() -> Result<(), str> {
+    let near = pe_math.Half.from_bits(0x8009u16)
+    assert gas_channels([near; 4])? == [0.0f32, near.to_f32(), 0.0f32, 0.0f32]
+    assert gas_channels([pe_math.Half.from_bits(0x8400u16); 4]) is .Err(_)
+    assert gas_channels([pe_math.Half.from_bits(0x7e00u16); 4]) is .Err(_)
+    .Ok(())
+}
+
+test "resample focused gas tracks the source without losing mass or clipping heat" { assert check_resample_focused() is .Ok(()) }
+fn check_resample_focused() -> Result<(), str> {
+    let s = gas_test_settings(48u32)
+    s.follow = true
+    s.heat = .Some([500.0f32, 1500.0f32])
+    s.emission_range = 1.0f32
+    let full = gas_metres(s)?
+    let source = gas_brick([2i32, 0i32, 2i32], [0.75f32, 1500.0f32, 0.0f32, 0.0f32])
+    let crop = full.focus(source)?
+    assert crop[3u64] == 0.25f32
+    let grid = full.cropped(crop)
+    let (data, stats) = grid.frame_with_stats(source)?
+    assert stats.covered > stats.input * 0.9999f64
+    assert stats.clipped == 0.0f64 && stats.hot_clipped == 0u32
+    let moment = gas_byte(0.75f32)
+    let seen = false
+    for i in 0u64..(data.len() / 4u64) {
+        let j = 4u64 * i
+        seen = seen || data[j + 2u64] == moment && data[j + 3u64] == moment
+        assert data[j + 2u64] == data[j + 3u64]
+        assert std.f32.abs(data[j].to_f32() - data[j + 2u64].to_f32()) <= 1.0f32
+    }
+    assert seen
+    let clear = gas_brick([2i32, 0i32, 2i32], [0.0f32; 4])
+    assert full.focus(clear)? == FULL_GAS_CROP
+    let filtered = full.capture(source)?
+    let bytes = filtered.write()
+    assert GasFiltered.read(bytes, s.edge)? == filtered
+    assert GasFiltered.read(bytes[0u64..(bytes.len() - 1u64)], s.edge) is .Err(_)
+    bytes[15u64] = 0xffu8
+    assert GasFiltered.read(bytes, s.edge) is .Err(_)
+    .Ok(())
+}
+
+test "resample PEFLUID1 is X fastest with a clear rim" { assert check_resample_pefluid1() is .Ok(()) }
+fn check_resample_pefluid1() -> Result<(), str> {
+    let v = gas_brick([-1i32, 0i32, 0i32], [0.0f32; 4])
+    v.origin = [8.0f32, 0.0f32, 0.0f32]
+    v.gas[2u64 + 8u64 * 5u64 + 64u64 * 7u64][0u64] = pe_math.Half.from_f32(0.5f32)
+    v.bound()
+    let wire = v.write()
+    let .Some(frame) = Volume.read(wire) else { return .Err("failed reading frame") }
+    assert gas_bounds(frame)? == .Some(BoundsRange { lo:[2.0f32, 5.0f32, 7.0f32], hi:[3.0f32, 6.0f32, 8.0f32] })
+    for n in [24u64, 32u64, 48u64] {
+        let s = gas_test_settings(n.to_u32())
+        s.dither = false
+        let grid = gas_metres(s)?
+        let (pix, stats) = grid.frame_with_stats(frame)?
+        assert stats.occupied == .Some(([2u32, 5u32, 7u32], [6u32, 9u32, 11u32]))
+        assert pix.len() == 4u64 * n * n * n
+        assert gas_at(pix, n, 3u64, 6u64, 8u64)[0u64] == 16u8
+        assert gas_at(pix, n, 4u64, 7u64, 9u64)[0u64] == 16u8
+        assert gas_at(pix, n, 8u64, 6u64, 3u64)[0u64] == 0u8
+        let count = 0u64
+        for i in 0u64..(pix.len() / 4u64) {
+            if pix[4u64 * i] != 0u8 { count += 1u64 }
+            for j in [i % n, i / n % n, i / n / n] {
+                if j == 0u64 || j == n - 1u64 { for k in 0u64..4u64 { assert pix[4u64 * i + k] == 0u8 } }
+            }
+        }
+        assert count == 8u64
+    }
+    .Ok(())
+}
+
+test "resample mass survives arbitrary pitch and brick boundaries" { assert check_resample_mass() is .Ok(()) }
+fn check_resample_mass() -> Result<(), str> {
+    let v = gas_brick([0i32; 3], [0.25f32, 0.0f32, 0.0f32, 0.0f32])
+    v.cell = 0.125f32
+    v.origin = [-3.5f32, 0.375f32, 0.625f32]
+    v.places.push([1i32, 0i32, 0i32])
+    let b = gas_brick([1i32, 0i32, 0i32], [0.75f32, 0.0f32, 0.0f32, 0.0f32])
+    for row in b.gas { v.gas.push(row) }
+    for row in b.motion { v.motion.push(row) }
+    let .Some(bounds) = gas_bounds(v)? else { return .Err("unexpected empty gas bounds") }
+    for edge in [24u32, 32u32, 48u32] {
+        for padding in [0.0f32, 0.357f32, 2.578f32] {
+            let s = gas_test_settings(edge)
+            s.padding = padding
+            let grid = GasGrid.fit(bounds, s)?
+            let (_, report) = grid.frame_with_stats(v)?
+            assert std.f64.abs(report.input - 1.0f64) < 1e-9f64
+            assert std.f64.abs(report.covered - report.input) < 2e-6f64
+            assert std.f64.abs(report.encoded - report.input) < 0.004f64
+            assert report.clipped == 0.0f64
+        }
+    }
+    .Ok(())
+}
+
+test "resample does not reframe jump or change exposure between frames" { assert check_resample_does() is .Ok(()) }
+fn check_resample_does() -> Result<(), str> {
+    let v = gas_brick([0i32; 3], [0.25f32, 0.0f32, 0.0f32, 0.0f32])
+    let grid = gas_metres(gas_test_settings(24u32))?
+    let a = grid.frame(v)?
+    v.time = 0.63f32
+    v.origin = [8.0f32, 0.0f32, 0.0f32]
+    v.places[0u64] = [-1i32, 0i32, 0i32]
+    assert a == grid.frame(v)?
+    v.origin[0u64] += 1.0f32
+    let b = grid.frame(v)?
+    for t in [0.0f64, 0.125f64, 0.5f64, 0.75f64, 1.0f64] {
+        let mass = 0.0f64
+        let weighted = 0.0f64
+        for i in 0u64..(a.len() / 4u64) {
+            let w = (1.0f64 - t) * a[4u64 * i].to_f64() + t * b[4u64 * i].to_f64()
+            mass += w
+            weighted += w * ((i % 24u64).to_f64() - 1.0f64)
+        }
+        assert std.f64.abs(weighted / mass - (4.0f64 + t)) < 0.01f64
+    }
+    let empty = Volume.default()
+    empty.cell = 1.0f32
+    assert gas_bounds(empty)? is .None
+    let (pixels, report) = grid.frame_with_stats(empty)?
+    assert report.occupied is .None
+    for x in pixels { assert x == 0u8 }
+    .Ok(())
+}
+
+test "resample sky integrates from above and exposes the sides" { assert check_resample_sky() is .Ok(()) }
+fn check_resample_sky() -> Result<(), str> {
+    let s = gas_test_settings(24u32)
+    s.density = 1.0f32
+    s.spread = 0.0f32
+    let v = gas_brick([0i32; 3], [0.5f32, 0.0f32, 0.0f32, 0.0f32])
+    let direct = gas_metres(s)?.frame(v)?
+    assert gas_at(direct, 24u64, 4u64, 4u64, 4u64)[1u64] == gas_byte(2.5f32 / 8.0f32)
+    assert gas_at(direct, 24u64, 4u64, 8u64, 4u64)[1u64] == gas_byte(0.5f32 / 8.0f32)
+    assert gas_at(direct, 24u64, 4u64, 12u64, 4u64) == [0u8; 4]
+    s.spread = 0.8f32
+    let cone = gas_metres(s)?.frame(v)?
+    assert gas_at(cone, 24u64, 2u64, 2u64, 4u64)[1u64] < gas_at(direct, 24u64, 2u64, 2u64, 4u64)[1u64]
+    s.shadow = 0.0f32
+    let open = gas_metres(s)?.frame(v)?
+    for i in 0u64..(open.len() / 4u64) {
+        assert open[4u64 * i + 1u64] == 0u8
+        assert open[4u64 * i] == direct[4u64 * i]
+    }
+    .Ok(())
+}
+
+fn gas_probe_light(grid: GasGrid, values: [f32; 4]) -> Result<[u8; 4], str> {
+    let a = grid.frame(gas_brick([0i32; 3], values))?
+    .Ok(gas_at(a, 24u64, 4u64, 4u64, 4u64))
+}
+
+test "resample hot soot is filtered as light and never as alpha" { assert check_resample_hot() is .Ok(()) }
+fn check_resample_hot() -> Result<(), str> {
+    let grid = gas_metres(gas_test_settings(24u32))?
+    let cold = gas_probe_light(grid, [0.25f32, 0.0f32, 0.0f32, 0.0f32])?
+    let orange = gas_probe_light(grid, [0.0f32, 1707.0f32, 0.0f32, 0.25f32])?
+    let white = gas_probe_light(grid, [0.0f32, 4400.0f32, 0.0f32, 0.25f32])?
+    assert cold[0u64] == orange[0u64] && orange[0u64] == white[0u64]
+    assert cold[2u64] == 0u8 && cold[3u64] == 0u8
+    assert orange[2u64] > orange[3u64] && orange[2u64] > 20u8
+    assert white[3u64] > white[2u64] && white[3u64] > 200u8
+    assert gas_probe_light(grid, [0.0f32, 3000.0f32, 0.25f32, 0.0f32])? == [0u8; 4]
+    let v = gas_brick([0i32; 3], [0.0f32; 4])
+    let index = 2u64 + 8u64 * 2u64 + 64u64 * 2u64
+    v.gas[index][1u64] = pe_math.Half.from_f32(1800.0f32)
+    v.gas[index][3u64] = pe_math.Half.from_f32(1.0f32)
+    let pix = grid.frame(v)?
+    assert gas_at(pix, 24u64, 3u64, 3u64, 3u64)[2u64] > 0u8
+    .Ok(())
+}
+
+fn gas_extend_brick(mut v: Volume) {
+    for i in 0u64..BRICK_CELLS {
+        let gas = v.gas[i]
+        let motion = v.motion[i]
+        v.gas.push(gas)
+        v.motion.push(motion)
+    }
+}
+
+test "resample reports cropped and clamped gas without growing with sparse bounds" { assert check_resample_reports() is .Ok(()) }
+fn check_resample_reports() -> Result<(), str> {
+    let v = gas_brick([0i32; 3], [2.0f32, 0.0f32, 0.0f32, 0.0f32])
+    v.places.push([-1000000i32, 0i32, 0i32])
+    gas_extend_brick(mut v)
+    let grid = gas_metres(gas_test_settings(24u32))?
+    let (_, report) = grid.frame_with_stats(v)?
+    assert report.input == 2048.0f64 && report.covered == 1024.0f64
+    assert report.clipped > 0.0f64
+    let s = gas_test_settings(24u32)
+    s.density_range = 2.0f32
+    let wide = gas_metres(s)?
+    assert wide.extinction == grid.extinction * 2.0f32
+    let (_, result) = wide.frame_with_stats(v)?
+    assert result.clipped == 0.0f64
+    .Ok(())
+}
+
+test "resample rejects bad dimensions nonfinite cells and duplicate bricks" { assert check_resample_rejects() is .Ok(()) }
+fn check_resample_rejects() -> Result<(), str> {
+    let bounds = BoundsRange { lo:[0.0f32; 3], hi:[8.0f32; 3] }
+    for n in [0u32, 1u32, 16u32, 31u32, 49u32, std.u32.MAX] {
+        assert GasGrid.fit(bounds, gas_test_settings(n)) is .Err(_)
+    }
+    let bad = gas_test_settings(24u32)
+    bad.emission_range = std.f32.from_bits(0x7fc00000u32)
+    assert GasGrid.fit(bounds, bad) is .Err(_)
+    assert GasGrid.fit(BoundsRange { lo:[1.0f32; 3], hi:[0.0f32; 3] }, gas_test_settings(24u32)) is .Err(_)
+    let grid = gas_metres(gas_test_settings(24u32))?
+    let v = gas_brick([0i32; 3], [0.0f32; 4])
+    v.gas[0u64][1u64] = pe_math.Half.from_bits(0x7e00u16)
+    assert grid.frame(v) is .Err(_)
+    assert gas_bounds(v) is .Err(_)
+    v.gas[0u64][1u64] = pe_math.Half.from_bits(0u16)
+    v.places.push([0i32; 3])
+    assert grid.frame(v) is .Err(_)
+    gas_extend_brick(mut v)
+    assert grid.frame(v) is .Err(_)
+    v.places[1u64] = [1i32, 0i32, 0i32]
+    v.cell = 0.0f32
+    assert grid.frame(v) is .Err(_)
+    .Ok(())
+}

@@ -1,0 +1,95 @@
+namespace pe_fluid_studio
+
+priv fn volume_args(s: str) -> std.json.Value {
+    std.json.Value.parse(s) catch { _ => .Null }
+}
+
+test "volume command uses its own asset and options" {
+    let args = volume_args("{\"id\":\"smoke\",\"volumeEdge\":32}")
+    let .Ok(.Some(wish)) = volume_wish(args) else { assert false; return }
+    assert wish.edge == 32u32
+    assert fluid_bake_target("smoke", .Some(wish)) == "smoke-volume"
+    assert fluid_bake_target("smoke", .None) == "smoke-film"
+    let .Ok(.Some(hot)) = volume_wish(volume_args("{\"volumeEdge\":32,\"heatRange\":[440,1360]}")) else { assert false; return }
+    assert hot.heat == .Some([440.0f32, 1360.0f32])
+    for text in [
+        "{\"volumeEdge\":17}", "{\"heatRange\":[440,1360]}", "{\"holdFrom\":2}",
+        "{\"volumeEdge\":32,\"holdFrom\":-1}", "{\"volumeEdge\":48,\"view\":[0,1,2]}",
+        "{\"volumeEdge\":24,\"size\":512}", "{\"volumeEdge\":32,\"hide\":false}",
+        "{\"volumeEdge\":24,\"light\":false}", "{\"volumeEdge\":48,\"holdFrom\":1.5}"
+    ] { assert volume_wish(volume_args(text)) is .Err(_) }
+    for h in ["[-1,1]", "[40]", "[440,440]", "[480,441]", "[300,66000]", "[false,1]"] {
+        assert volume_wish(volume_args("{\"volumeEdge\":32,\"heatRange\":${h}}")) is .Err(_)
+    }
+}
+
+test "volume eased schedule selects solver frames and keeps their world bounds" {
+    let doc = Doc.default()
+    doc.fps = 8.0f32
+    doc.seconds = 1.0f32
+    let run = SimRun.default()
+    for frame in 0u32..8u32 {
+        let m = Moment.default()
+        m.frame = frame
+        m.bricks = 1u32
+        if frame >= 2u32 && frame <= 5u32 {
+            m.visible = .Some(BoundsRange { lo:[1.25f32, 0.75f32, -2.75f32], hi:[1.75f32, 1.25f32, -2.25f32] })
+        }
+        if frame == 6u32 { m.visible = .Some(BoundsRange { lo:[2.0f32, 0.5f32, -3.0f32], hi:[3.0f32, 1.5f32, -2.0f32] }) }
+        if frame == 2u32 { m.whole = .Some(BoundsRange { lo:[1.0f32, 0.5f32, -3.0f32], hi:[2.0f32, 1.5f32, -2.0f32] }) }
+        if frame == 5u32 { m.whole = .Some(BoundsRange { lo:[-9.0f32; 3], hi:[9.0f32; 3] }) }
+        run.moments.push(move m)
+    }
+    let .Some(plan) = lens_plan(doc, run, 0.0f32, 0.0f32, .Some(5u32), 2.0f32) else { assert false; return }
+    assert plan.frames.view_of().eq([2u32, 3u32, 4u32, 5u32, 6u32])
+    let (frames, seconds) = gas_samples(plan, doc.fps)
+    assert frames.view_of().eq([2u32, 3u32, 3u32, 4u32, 6u32]) && seconds == 0.5f32
+    let wish = VolumeWish { edge:24u32, heat:.None, hold:.Some(2u32) }
+    let .Ok((held, duration)) = volume_schedule(wish, doc, run, plan, 5u32) else { assert false; return }
+    assert held.view_of().eq([2u32, 2u32, 2u32, 4u32, 8u32]) && duration == 1.0f32
+    wish.hold = .Some(8u32)
+    assert volume_schedule(wish, doc, run, plan, 5u32) is .Err(_)
+    let .Ok(bounds) = volume_selection(run, frames, false) else { assert false; return }
+    assert bounds.lo == [1.0f32, 0.5f32, -3.0f32] && bounds.hi == [3.0f32, 1.5f32, -2.0f32]
+    assert volume_selection(run, [0u32, 7u32], false) is .Err(_)
+    assert volume_selection(run, [2u32, 8u32], false) is .Err(_)
+    let .Ok(all) = volume_selection(run, held, true) else { assert false; return }
+    assert all.lo == [-9.0f32; 3] && all.hi == [9.0f32; 3]
+    doc.repeat = .Some(Repeat { seconds:1.0f32, blend:0.25f32 })
+    let .Some(looped) = lens_plan(doc, run, 0.0f32, 0.0f32, .Some(4u32), 2.0f32) else { assert false; return }
+    assert looped.looped && looped.ease == 1.0f32
+    let (cycle, period) = gas_samples(looped, doc.fps)
+    assert cycle.view_of().eq([0u32, 2u32, 4u32, 6u32]) && period == 1.0f32
+    wish.hold = .Some(2u32)
+    assert volume_schedule(wish, doc, run, looped, 4u32) is .Err(_)
+}
+
+test "volume scene preserves parent scale and unspecified translation" {
+    let scene = volume_args("{\"entities\":[{\"id\":\"fog\",\"parent\":\"boat\",\"components\":{\"Transform\":{\"translation\":[1,2,3],\"scale\":[3,3,3]},\"Light\":{\"lumens\":37}}}]}")
+    let gas = world.Gas { asset:"cloud" }
+    let old = volume_scene(scene, "fog", gas, .None).encode()
+    assert old.contains("\"parent\":\"boat\"") && old.contains("\"scale\":[3,3,3]") && old.contains("\"translation\":[1,2,3]")
+    assert old.contains("\"lumens\":37") && old.contains("\"Gas\":{\"asset\":\"cloud\"")
+    let moved = volume_scene(scene, "fog", gas, .Some([4.5f32, 0.0f32, -1.0f32])).encode()
+    assert moved.contains("\"translation\":[4.5,") && moved.contains("\"scale\":[3,3,3]")
+    let new = volume_scene(scene, "blast", gas, .None).encode()
+    assert new.contains("\"id\":\"fog\"") && new.contains("\"name\":\"blast\"")
+}
+
+
+test "volume and film assets share slots with imported PBR surfaces across the full layer range" {
+    let records = pe_codec.SortedMap.new<str>()
+    for slot in 0u64..158u64 {
+        let raw = "{\"format\":\"surface\",\"settings\":{\"slot\":${slot},\"flags\":0}}"
+        let _ = records.insert("surface-${slot}", raw)
+    }
+    let _ = records.insert("smoke", "{\"format\":\"volume\"}")
+    assert allocate_film_surface_slot(records, .None, "flame") is .Ok(158u32)
+    let last = "{\"format\":\"surface\",\"settings\":{\"slot\":2015,\"flags\":${FILM_MATERIAL_FLAGS}}}"
+    let _ = records.insert("flame", last.clone())
+    assert allocate_film_surface_slot(records, .Some(last.clone()), "flame") is .Ok(2015u32)
+    assert allocate_film_surface_slot(records, .Some(last), "other") is .Err(_)
+    assert allocate_film_surface_slot(records, records.get_cloned("surface-2"), "surface-2") is .Err(_)
+    let _ = records.remove("surface-137")
+    assert allocate_film_surface_slot(records, .None, "fire") is .Ok(137u32)
+}

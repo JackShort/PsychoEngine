@@ -12,6 +12,7 @@ pub struct FluidGpuOrderEnvelope {
     pub sim_key: str
     pub order: Order
     pub models: Vec<FluidGpuModelBlob>
+    pub timing: Option<GasTiming> = .None
 }
 
 pub struct FluidGpuShotOutput {
@@ -26,6 +27,7 @@ pub struct FluidGpuOrderReply {
     pub run: SimRun
     pub shots: Vec<Option<FluidGpuShotOutput>>
     pub tops: Vec<f32>
+    pub volume: Vec<u8> = []
 }
 
 // ============================================================================
@@ -758,6 +760,7 @@ pub fn encode_order_value(order: Order) -> std.json.Value {
     for i in 0u64..order.shots.len() { shs.push(encode_shot_val(order.shots[i])) }
     o.push("shots", .List { items: move shs })
     o.push("passing", .Bool { value: order.passing })
+    if order.lattice is .Some(r) { o.push("lattice", encode_lattice(r)) }
     o.finish()
 }
 
@@ -781,6 +784,7 @@ pub fn decode_order_value(v: std.json.Value) -> Result<Order, str> {
         keep: move keep
         shots: move shots
         passing: jd_bool(v, "passing", false)
+        lattice: decode_lattice(v)?
     })
 }
 
@@ -862,6 +866,13 @@ pub fn encode_fluid_gpu_envelope(env: FluidGpuOrderEnvelope) -> str {
     let o = std.json.object()
     o.push("simKey", .Str { value: env.sim_key.clone() })
     o.push("order", encode_order_value(env.order))
+    if env.timing is .Some(t) {
+        let clock = std.json.object()
+        clock.push("seconds", std.json.Value.from_f64(t.seconds.to_f64()))
+        clock.push("ease", std.json.Value.from_f64(t.ease.to_f64()))
+        clock.push("looped", .Bool { value:t.looped })
+        o.push("timing", clock.finish())
+    }
     let ms = std.buf.new<std.json.Value>()
     for i in 0u64..env.models.len() {
         let mo = std.json.object()
@@ -888,13 +899,18 @@ pub fn decode_fluid_gpu_envelope(text: str) -> Result<FluidGpuOrderEnvelope, str
             models.push(FluidGpuModelBlob { file, bytes: move bytes })
         }
     }
-    .Ok(FluidGpuOrderEnvelope { sim_key, order: move order, models: move models })
+    let timing: Option<GasTiming> = match v.get_view("timing") {
+        .None => .None
+        .Some(t) => .Some(GasTiming { seconds:jd_f32(t, "seconds", 0.0f32), ease:jd_f32(t, "ease", 0.0f32), looped:jd_bool(t, "looped", false) })
+    }
+    .Ok(FluidGpuOrderEnvelope { sim_key, order: move order, models: move models, timing })
 }
 
 pub fn encode_fluid_gpu_reply(reply: FluidGpuOrderReply) -> str {
     let o = std.json.object()
     o.push("run", encode_sim_run_value(reply.run))
     o.push("tops", jc_f32_arr(reply.tops.view_of()))
+    if !reply.volume.is_empty() { o.push("volume", .Str { value:pe_codec.base64_encode(reply.volume.view_of()) }) }
     let ss = std.buf.new<std.json.Value>()
     for i in 0u64..reply.shots.len() {
         match reply.shots[i] {
@@ -958,7 +974,12 @@ pub fn decode_fluid_gpu_reply(text: str) -> Result<FluidGpuOrderReply, (str, str
             }
         }
     }
-    .Ok(FluidGpuOrderReply { run: move run, shots: move shots, tops: move tops })
+    let volume = match v.get_view("volume") {
+        .None => Vec.new<u8>()
+        .Some(.Str { value }) => pe_codec.base64_decode(value) catch { _ => return .Err(("bad_reply", "invalid volume base64")) }
+        _ => return .Err(("bad_reply", "invalid volume payload"))
+    }
+    .Ok(FluidGpuOrderReply { run: move run, shots: move shots, tops: move tops, volume:move volume })
 }
 
 // ============================================================================
@@ -1014,4 +1035,68 @@ pub fn decode_worker_word_failed(line: str) -> Option<str> {
     let v = std.json.Value.parse(line) catch { _ => return .None }
     if jd_str(v, "word", "") != "failed" { return .None }
     .Some(jd_str(v, "reason", "fluid worker failed"))
+}
+
+priv fn encode_lattice(r: Lattice) -> std.json.Value {
+    let o = std.json.object()
+    o.push("frames", jc_u32_arr(r.frames.view_of()))
+    o.push("bounds", encode_bounds_range_val(r.bounds))
+    let settings = r.settings
+    let s = std.json.object()
+    s.push("edge", std.json.Value.from_u64(settings.edge.to_u64()))
+    s.push("smoke", jc_f32_arr3(settings.smoke))
+    s.push("density", std.json.Value.from_f64(settings.density.to_f64()))
+    s.push("glow", std.json.Value.from_f64(settings.glow.to_f64()))
+    s.push("warmer", std.json.Value.from_f64(settings.warmer.to_f64()))
+    if settings.heat is .Some(h) { s.push("heat", jc_f32_arr2(h)) } else { s.push("heat", .Null) }
+    s.push("follow", .Bool { value:settings.follow })
+    s.push("air", std.json.Value.from_f64(settings.air.to_f64()))
+    s.push("density_range", std.json.Value.from_f64(settings.density_range.to_f64()))
+    s.push("emission_range", std.json.Value.from_f64(settings.emission_range.to_f64()))
+    s.push("padding", std.json.Value.from_f64(settings.padding.to_f64()))
+    s.push("shadow", std.json.Value.from_f64(settings.shadow.to_f64()))
+    s.push("spread", std.json.Value.from_f64(settings.spread.to_f64()))
+    s.push("dither", .Bool { value:settings.dither })
+    o.push("settings", s.finish())
+    o.finish()
+}
+
+priv fn decode_lattice(v: std.json.Value) -> Result<Option<Lattice>, str> {
+    let .Some(r) = v.get_view("lattice") else { return .Ok(.None) }
+    if r is .Null { return .Ok(.None) }
+    let .Some(.List { items }) = r.get_view("frames") else { return .Err("invalid volume frame selection") }
+    let frames = Vec.new<u32>()
+    for i in 0u64..items.len() {
+        let .Some(id) = items[i].as_u64() else { return .Err("invalid volume frame selection") }
+        if id > std.u32.MAX.to_u64() { return .Err("invalid volume frame selection") }
+        frames.push(id.to_u32())
+    }
+    let .Some(bounds) = decode_bounds_range_opt(r, "bounds") else { return .Err("invalid volume bounds") }
+    let .Some(.List { items: limits }) = r.get_view("bounds") else { return .Err("invalid volume bounds") }
+    for i in 0u64..limits.len() {
+        let .List { items: coords } = limits[i] else { return .Err("invalid volume bounds") }
+        for k in 0u64..coords.len() { if coords[k].as_f64() is .None { return .Err("invalid volume bounds") } }
+    }
+    let .Some(s) = r.get_view("settings") else { return .Err("missing volume settings") }
+    let .Some(edge) = jd_opt_u32(s, "edge") else { return .Err("invalid volume edge") }
+    let nan = std.f32.from_bits(0x7fc00000u32)
+    let heat: Option<[f32;2]> = match s.get_view("heat") {
+        .None => .None
+        .Some(.Null) => .None
+        .Some(.List { items:h }) if h.len() == 2u64 => .Some([
+            (h[0u64].as_f64() ?? nan.to_f64()).to_f32(), (h[1u64].as_f64() ?? nan.to_f64()).to_f32()
+        ])
+        _ => return .Err("invalid volume heat range")
+    }
+    let .Some(.Bool { value: follow }) = s.get_view("follow") else { return .Err("invalid volume follow") }
+    let .Some(.Bool { value: dither }) = s.get_view("dither") else { return .Err("invalid volume dither") }
+    let settings = GasSettings {
+        edge, smoke:jd_f32_arr3(s, "smoke", [nan;3]), density:jd_f32(s, "density", nan),
+        glow:jd_f32(s, "glow", nan), warmer:jd_f32(s, "warmer", nan), heat, follow,
+        air:jd_f32(s, "air", nan), density_range:jd_f32(s, "density_range", nan),
+        emission_range:jd_f32(s, "emission_range", nan), padding:jd_f32(s, "padding", nan),
+        shadow:jd_f32(s, "shadow", nan), spread:jd_f32(s, "spread", nan), dither
+    }
+    settings.check()?
+    .Ok(.Some(Lattice { frames:move frames, bounds, settings }))
 }

@@ -1,0 +1,127 @@
+namespace pe_fluid_studio
+
+priv fn retained_fixture(f: u32, broken: bool) -> Result<Volume, str> {
+    let gas = match f {
+        2u32 => [0.25f32, 0.0f32, 0.0f32, 0.0f32]
+        3u32 => [0.0f32, 2000.0f32, 0.0f32, 0.5f32]
+        4u32 => [0.0f32, 2000.0f32, 0.0f32, 1.0f32]
+        6u32 => [2.0f32, 0.0f32, 0.0f32, 0.0f32]
+        7u32 => [0.0f32; 4]
+        _ => return .Err("unexpected frame ${f}")
+    }
+    let v = gas_brick([if f < 6u32 { -1i32 } else { 0i32 }, 0i32, 0i32], gas)
+    v.cell = 0.125f32
+    v.origin = [2.0f32, 0.5f32, -3.0f32]
+    v.time = f.to_f32() / 8.0f32
+    v.bound()
+    let bytes = v.write()
+    if broken && f == 3u32 { bytes.truncate(bytes.len() - 1u64) }
+    let .Some(frame) = Volume.read(bytes) else { return .Err("invalid simulated frame ${f}") }
+    .Ok(move frame)
+}
+
+priv fn retained_test_lattice() -> Lattice {
+    let look = Look.default()
+    look.smoke = [0.125f32, 0.25f32, 0.5f32]
+    Lattice {
+        frames:[2u32, 3u32, 3u32, 4u32, 6u32],
+        bounds:BoundsRange { lo:[1.0f32, 0.5f32, -3.0f32], hi:[3.0f32, 1.5f32, -2.0f32] },
+        settings:GasSettings.new(24u32, look, 293.0f32)
+    }
+}
+
+priv fn retained_pixel(data: [u8], frame: u64, x: u64) -> [u8; 4] {
+    let start = frame * 4u64 * 24u64 * 24u64 * 24u64
+    gas_at(data[start..data.len()], 24u64, x, 12u64, 12u64)
+}
+
+priv fn check_retained_take() -> Result<(), str> {
+    let r = retained_test_lattice()
+    let clock = GasTiming { seconds:0.5f32, ease:2.0f32, looped:false }
+    let take = GasSequence.begin(r, clock)?
+    let reads = Vec.new<u32>()
+    for i in 0u64..10u64 {
+        assert take.done == i && take.total == 10u64
+        if take.request() is .Some(f) {
+            reads.push(f)
+            let frame = retained_fixture(f, false)?
+            let data = take.grid.capture(frame)?.write()
+            let sample = GasFiltered.read(data, take.grid.edge)?
+            take.advance(.Some(move sample))?
+        } else { take.advance(.None)? }
+    }
+    assert take.done == 10u64 && take.total == 10u64 && take.request() is .None
+    assert reads.view_of().eq([2u32, 3u32, 4u32, 6u32, 2u32, 3u32, 4u32, 6u32])
+    let streamed = take.finish()?
+    let progress = |_: u64, _: u64| -> Result<(), str> { .Ok(()) }
+    let clip = r.cook_with(clock, |frame| retained_fixture(frame, false), progress)?
+    let bytes = clip.encode()?
+    // Rust pe_fluid_studio::Sequence::cook_with on the same PEFLUID1 fixtures.
+    assert pe_codec.digest(clip.voxels.view_of()) == "85c6abfc2c41ba9271965416b1e008d056958c1df9b9dd5a97a60fa0b76187a9"
+    assert pe_codec.digest(bytes.view_of()) == "d2b4629016e13658760478b8656cc4cb59553cdf0404a661d44542615115d386"
+    assert streamed.encode()? == bytes
+    assert r.filtered(clock, |_, grid| GasFiltered.read([0u8; 20], grid.edge), progress) is .Err(_)
+    assert world.GasClip.header(bytes)? == clip.info
+    let game = world.GasClip.decode(bytes)?
+    assert game.info == clip.info && game.voxels == clip.voxels
+    let info = game.info
+    assert info.edge == 24u32 && info.frames == 5u32 && info.seconds == 0.5f32 && info.ease == 2.0f32 && !info.looped
+    assert info.smoke == r.settings.smoke
+    let mid = [2.0f32, 1.0f32, -2.5f32]
+    for k in 0u64..3u64 { assert info.origin[k] + info.extent * 0.5f32 == mid[k] }
+    assert std.f32.abs(info.extent - 2.0f32 * 24.0f32 / 21.0f32) < 1e-5f32
+    assert std.f32.abs(info.extinction - 2.0f32 * 1.01f32 * r.settings.density) < 1e-4f32
+    assert info.emission > r.settings.emission_range
+    let stride = 4u64 * 24u64 * 24u64 * 24u64
+    assert game.voxels.len() == 5u64 * stride
+    assert game.voxels[stride..(2u64 * stride)].eq(game.voxels[(2u64 * stride)..(3u64 * stride)])
+    let thin = retained_pixel(game.voxels, 0u64, 6u64)
+    let dense = retained_pixel(game.voxels, 4u64, 17u64)
+    assert thin[1u64] > 0u8 && thin[2u64] == 0u8 && thin[3u64] == 0u8
+    assert retained_pixel(game.voxels, 0u64, 17u64)[0u64] == 0u8
+    assert retained_pixel(game.voxels, 4u64, 6u64)[0u64] == 0u8
+    for (pixel, rho) in [(thin, 0.25f32), (dense, 2.0f32)] {
+        let depth = pixel[0u64].to_f32() / 255.0f32 * info.extinction
+        assert std.f32.abs(depth - rho * r.settings.density) <= info.extinction / 255.0f32
+    }
+    let dim = retained_pixel(game.voxels, 1u64, 6u64)
+    let bright = retained_pixel(game.voxels, 3u64, 6u64)
+    assert bright[2u64] > 240u8 && bright[3u64] > 0u8
+    assert std.f32.abs(bright[2u64].to_f32() - 2.0f32 * dim[2u64].to_f32()) <= 1.0f32
+    let gas = world.Gas.default()
+    assert info.sample(gas, 0.25f32) == .Some((3u32, 4u32, 0.0f32, 1.0f32))
+    assert info.sample(gas, 0.5f32) is .None
+    let .Err(reason) = r.cook_with(clock, |f| retained_fixture(f, true), progress) else { return .Err("accepted damaged retained volume") }
+    assert reason.contains("invalid simulated frame 3")
+    r.frames = [7u32]
+    assert r.cook_with(clock, |f| retained_fixture(f, false), progress) is .Err(_)
+    .Ok(())
+}
+
+test "volume retained smoke and fire reach the game on one grid and one scale" {
+    assert check_retained_take() is .Ok(())
+}
+
+test "volume lattice order validates bounds, budgets and deduplicates sparse retention" {
+    let r = retained_test_lattice()
+    let order = Order { doc:Doc.default(), run_dir:"", keep:[6u32, 1u32], shots:[], passing:false, lattice:.Some(r.clone()) }
+    assert order.frames().view_of().eq([1u32, 2u32, 3u32, 4u32, 6u32])
+    order.passing = true
+    assert order.frames().view_of().eq([1u32, 6u32])
+    let json = encode_order_json(order)
+    let .Ok(d) = decode_order_json(json) else { assert false; return }
+    assert d.lattice == order.lattice
+    assert sample_filename(2u32) == "00002.lattice" && sample_filename(123456u32) == "123456.lattice"
+    assert r.validate(7u32, 6u32) is .Ok(())
+    assert r.validate(6u32, 6u32) is .Err(_)
+    assert r.validate(7u32, 5u32) is .Err(_)
+    r.frames = []
+    assert r.validate(7u32, 6u32) is .Err(_)
+    r.frames = Vec.filled<u32>(513u64, 3u32)
+    assert r.validate(7u32, 6u32) is .Err(_)
+    r.settings.edge = 48u32
+    r.frames = Vec.filled<u32>(76u64, 3u32)
+    assert r.validate(7u32, 6u32) is .Err(_)
+    r.frames.truncate(75u64)
+    assert r.validate(7u32, 6u32) is .Ok(())
+}

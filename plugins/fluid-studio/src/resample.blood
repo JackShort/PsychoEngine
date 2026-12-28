@@ -1,0 +1,488 @@
+/// Conservative resampling of sparse Studio frames into a bounded 3D grid.
+/// R stores extinction, G sky depth and BA the two linear fire primaries.
+/// A grid stays in simulation metres across frames, even as bricks move.
+namespace pe_fluid_studio
+
+@derive(Copy, Eq, Show)
+pub struct GasSettings {
+    pub edge: u32
+    pub smoke: [f32; 3]
+    pub density: f32
+    pub glow: f32
+    pub warmer: f32
+    pub heat: Option<[f32; 2]> = .None
+    pub follow: bool = false
+    pub air: f32
+    pub density_range: f32 = 1.0f32
+    pub emission_range: f32 = 32.0f32
+    pub padding: f32 = 0.0f32
+    pub shadow: f32 = 1.0f32
+    pub spread: f32 = 0.6f32
+    pub dither: bool = true
+}
+
+pub fn GasSettings.new(edge: u32, look: Look, air: f32) -> GasSettings {
+    GasSettings { edge, smoke:look.smoke, density:look.density, glow:look.glow, warmer:look.warmer, air }
+}
+
+fn gas_in_range(x: f32, lower: f32, upper: f32) -> bool { lower <= x && x <= upper }
+
+pub fn GasSettings.check(s: GasSettings) -> Result<(), str> {
+    if s.edge != 24u32 && s.edge != 32u32 && s.edge != 48u32 {
+        return .Err("Choose 24, 32 or 48 voxels per edge")
+    }
+    match s.heat {
+        .None => (),
+        .Some(h) => {
+        if !(0.0f32 <= h[0u64] && h[0u64] < h[1u64] && h[1u64] <= 65504.0f32) {
+            return .Err("heatRange requires two increasing temperatures above ambient")
+        }
+        }
+    }
+    let ok = gas_in_range(s.density, 0.0f32, 10000.0f32) && gas_in_range(s.glow, 0.0f32, 1000.0f32)
+        && gas_in_range(s.warmer, -2000.0f32, 6000.0f32) && gas_in_range(s.air, 150.0f32, 400.0f32)
+    for a in s.smoke { ok = ok && gas_in_range(a, 0.0f32, 1.0f32) }
+    if !ok { return .Err("Invalid smoke, density, glow, warmer or air temperature") }
+    if !gas_in_range(s.density_range, 1e-6f32, 131008.0f32) || !gas_in_range(s.emission_range, 1e-6f32, 1e12f32)
+        || !std.f32.is_finite(s.padding) || s.padding < 0.0f32 || !gas_in_range(s.shadow, 0.0f32, 100.0f32)
+        || !gas_in_range(s.spread, 0.0f32, 1.0f32) {
+        return .Err("Invalid volume density range, emission range, padding, shadow or spread")
+    }
+    .Ok(())
+}
+
+@derive(Copy, Eq, Show)
+pub struct GasGrid {
+    pub edge: u32
+    pub origin: [f32; 3]
+    pub extent: f32
+    pub extinction: f32
+    pub emission: f32
+    pub smoke: [f32; 3]
+    pub settings: GasSettings
+}
+
+@derive(Copy)
+pub struct GasStatistics {
+    pub input: f64 = 0.0f64
+    pub covered: f64 = 0.0f64
+    pub clipped: f64 = 0.0f64
+    pub encoded: f64 = 0.0f64
+    pub peak: f32 = 0.0f32
+    pub hot_clipped: u32 = 0u32
+    pub radiance: f32 = 0.0f32
+    pub occupied: Option<([u32; 3], [u32; 3])> = .None
+}
+
+fn gas_distinct(places: [[i32; 3]]) -> Result<(), str> {
+    for i in 1u64..places.len() {
+        if places[i] == places[i - 1u64] { return .Err("A volume repeats a brick position") }
+    }
+    .Ok(())
+}
+
+fn gas_check_frame(v: Volume) -> Result<(), str> {
+    let n = v.places.len()
+    let ok = std.f32.is_finite(v.cell) && v.cell > 0.0f32 && std.f32.is_finite(v.time)
+    for x in v.origin { ok = ok && std.f32.is_finite(x) }
+    if !ok { return .Err("Invalid volume cell width, origin or time") }
+    if n > 36028797018963967u64 { return .Err("Too many gas cells") }
+    let cells = n * BRICK_CELLS
+    if cells != v.gas.len() || !v.most.is_empty() && v.most.len() != n ||
+        !v.motion.is_empty() && v.motion.len() != cells || !v.drift.is_empty() && v.drift.len() != cells / 8u64 {
+        return .Err("Volume brick and cell counts disagree")
+    }
+    // The solver already sorts positions. Only legacy unsorted input needs a copy.
+    for i in 1u64..n {
+        if cmp_ivec3(v.places[i - 1u64], v.places[i]) == .Greater {
+            if n > 262144u64 { return .Err("Sort large volumes by brick position before resampling") }
+            let places = v.places.clone()
+            places.sort_unstable_by { a, b => cmp_ivec3(a, b) }
+            return gas_distinct(places)
+        }
+    }
+    gas_distinct(v.places)
+}
+
+fn gas_channels(g: [pe_math.Half; 4]) -> Result<[f32; 4], str> {
+    let v = [0.0f32; 4]
+    for i in 0u64..4u64 {
+        let x = g[i].to_f32()
+        // Solver half subnormals can flush to zero. Temperature stays signed.
+        if i != 1u64 && x > -0.00006103515625f32 && x < 0.0f32 { x = 0.0f32 }
+        if !std.f32.is_finite(x) || i != 1u64 && x < 0.0f32 {
+            return .Err("Non-finite gas or negative smoke, fuel or flame")
+        }
+        v[i] = x
+    }
+    .Ok(v)
+}
+
+pub fn gas_bounds(v: Volume) -> Result<Option<BoundsRange>, str> { gas_occupied(v, 0.0f32) }
+
+fn gas_occupied(v: Volume, floor: f32) -> Result<Option<BoundsRange>, str> {
+    gas_check_frame(v)?
+    let lo = [9223372036854775807i64; 3]
+    let hi = [-9223372036854775807i64; 3]
+    for b in 0u64..v.places.len() {
+        let place = v.places[b]
+        for i in 0u64..BRICK_CELLS {
+            let g = gas_channels(v.gas[b * BRICK_CELLS + i])?
+            if g[0u64] + g[3u64] <= floor { continue }
+            let offset = [i % 8u64, i / 8u64 % 8u64, i / 64u64]
+            for k in 0u64..3u64 {
+                let p = place[k].to_i64() * BRICK_EDGE.to_i64() + offset[k].to_i64()
+                if p < lo[k] { lo[k] = p }
+                if p + 1i64 > hi[k] { hi[k] = p + 1i64 }
+            }
+        }
+    }
+    if lo[0u64] == 9223372036854775807i64 { return .Ok(.None) }
+    let bounds = BoundsRange { lo:[0.0f32; 3], hi:[0.0f32; 3] }
+    for k in 0u64..3u64 {
+        bounds.lo[k] = (v.origin[k].to_f64() + lo[k].to_f64() * v.cell.to_f64()).to_f32()
+        bounds.hi[k] = (v.origin[k].to_f64() + hi[k].to_f64() * v.cell.to_f64()).to_f32()
+    }
+    gas_check_bounds(bounds)?
+    .Ok(.Some(bounds))
+}
+
+fn gas_check_bounds(b: BoundsRange) -> Result<(), str> {
+    for k in 0u64..3u64 {
+        if !std.f32.is_finite(b.lo[k]) || !std.f32.is_finite(b.hi[k]) || b.lo[k] >= b.hi[k] {
+            return .Err("A gas volume needs ordered, finite bounds on all three axes")
+        }
+    }
+    .Ok(())
+}
+
+// Integrating the linear basis weights along each axis conserves mass
+// through subvoxel translations, including across brick boundaries.
+@derive(Copy)
+struct GasSpan {
+    first: u64 = 0u64
+    end: u64 = 0u64
+    w: [f32; 48] = [0.0f32; 48]
+}
+
+fn gas_area(t: f64) -> f64 {
+    if t <= -1.0f64 { return 0.0f64 }
+    if t < 0.0f64 { let x = t + 1.0f64; return 0.5f64 * (x * x) }
+    if t < 1.0f64 { let x = 1.0f64 - t; return 1.0f64 - 0.5f64 * (x * x) }
+    1.0f64
+}
+
+fn GasSpan.new(a: f64, b: f64, edge: u64) -> GasSpan {
+    let out = GasSpan {}
+    let l = if a < 1.0f64 { 1.0f64 } else { a }
+    let r = if b > edge.to_f64() - 2.0f64 { edge.to_f64() - 2.0f64 } else { b }
+    if l >= r { return out }
+    out.first = std.f64.floor(l).to_u64()
+    out.end = std.f64.ceil(r).to_u64() + 1u64
+    if out.end > edge - 1u64 { out.end = edge - 1u64 }
+    for j in out.first..out.end { out.w[j] = (gas_area(r - j.to_f64()) - gas_area(l - j.to_f64())).to_f32() }
+    out
+}
+
+
+/// File format shared with the authoring worker. Three f32 coefficients per
+/// voxel keep scratch space independent of the solver's sparse brick count.
+@derive(Eq, Show)
+pub struct GasFiltered {
+    pub crop: [f32; 4]
+    pub data: Vec<[f32; 3]>
+    pub input: f64
+}
+
+pub fn GasFiltered.write(s: GasFiltered) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(24u64 + 12u64 * s.data.len())
+    for x in s.crop { push_u32_le(mut out, std.f32.to_bits(x)) }
+    let bits = std.f64.to_bits(s.input)
+    push_u32_le(mut out, (bits & 0xffffffffu64).to_u32())
+    push_u32_le(mut out, (bits >> 32u64).to_u32())
+    for row in s.data { for x in row { push_u32_le(mut out, std.f32.to_bits(x)) } }
+    move out
+}
+
+pub fn GasFiltered.read(bytes: [u8], edge: u32) -> Result<GasFiltered, str> {
+    if edge != 24u32 && edge != 32u32 && edge != 48u32 { return .Err("invalid volume sample size") }
+    let n = edge.to_u64() * edge.to_u64() * edge.to_u64()
+    if bytes.len() != 24u64 + 12u64 * n { return .Err("invalid volume sample size") }
+    let crop = [0.0f32; 4]
+    for k in 0u64..4u64 { crop[k] = std.f32.from_bits(read_u32_le(bytes, k * 4u64)) }
+    let input = std.f64.from_bits(read_u32_le(bytes, 16u64).to_u64() | (read_u32_le(bytes, 20u64).to_u64() << 32u64))
+    let side = crop[3u64]
+    if !gas_in_range(side, 0.25f32, 1.0f32) || !std.f64.is_finite(input) || input < 0.0f64 { return .Err("invalid filtered gas") }
+    for k in 0u64..3u64 {
+        if !(crop[k] >= 0.0f32 && crop[k] + side <= 1.0f32) { return .Err("invalid filtered gas") }
+    }
+    let data = Vec.with_capacity<[f32; 3]>(n)
+    for i in 0u64..n {
+        let row = [0.0f32; 3]
+        for k in 0u64..3u64 {
+            let x = std.f32.from_bits(read_u32_le(bytes, 24u64 + 12u64 * i + 4u64 * k))
+            if !std.f32.is_finite(x) || x < 0.0f32 { return .Err("invalid filtered gas") }
+            row[k] = x
+        }
+        data.push(row)
+    }
+    .Ok(GasFiltered { crop, input, data:move data })
+}
+
+pub fn GasFiltered.levels(s: GasFiltered) -> (f32, f32) {
+    let density = 0.0f32
+    let radiance = 0.0f32
+    for row in s.data {
+        density = pe_math.f32_max(density, row[0u64])
+        radiance = pe_math.f32_max(radiance, pe_math.f32_max(row[1u64], row[2u64]))
+    }
+    (density, radiance)
+}
+
+pub fn GasGrid.fit(bounds: BoundsRange, settings: GasSettings) -> Result<GasGrid, str> {
+    settings.check()?
+    gas_check_bounds(bounds)?
+    let n = settings.edge.to_f64()
+    let width = 0.0f64
+    for i in 0u64..3u64 {
+        let w = bounds.hi[i].to_f64() - bounds.lo[i].to_f64()
+        if w > width { width = w }
+    }
+    width += 2.0f64 * settings.padding.to_f64()
+    let extent = (width * n / (n - 3.0f64)).to_f32()
+    let step = extent / settings.edge.to_f32()
+    let origin = [0.0f32; 3]
+    let ok = std.f32.is_finite(extent) && step >= std.f32.from_bits(0x00800000u32)
+        && std.f32.is_finite(settings.density * settings.density_range * step * settings.shadow)
+    for i in 0u64..3u64 {
+        let x = ((bounds.lo[i].to_f64() + bounds.hi[i].to_f64() - extent.to_f64()) * 0.5f64).to_f32()
+        ok = ok && std.f32.is_finite(x) && std.f32.is_finite(x + extent) && x + step > x && x + extent - step < x + extent
+        origin[i] = x
+    }
+    if !ok { return .Err("Volume bounds do not resolve individual voxels in metres") }
+    .Ok(GasGrid { edge:settings.edge, origin, extent, extinction:settings.density * settings.density_range,
+        emission:settings.emission_range, smoke:settings.smoke, settings })
+}
+
+pub const FULL_GAS_CROP: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+
+// Snap the moving sample window to 1/256th of the full domain. Fall back
+// to the whole domain whenever a smaller window would lose the filter rim.
+pub fn GasGrid.focus(g: GasGrid, v: Volume) -> Result<[f32; 4], str> {
+    let .Some(bounds) = gas_occupied(v, 1e-6f32)? else { return .Ok(FULL_GAS_CROP) }
+    let inner = GasGrid.fit(bounds, g.settings)?
+    let side = pe_math.f32_max(std.f32.ceil(inner.extent / g.extent * 256.0f32) + 2.0f32, 64.0f32) / 256.0f32
+    if side >= 1.0f32 { return .Ok(FULL_GAS_CROP) }
+    let crop = [side; 4]
+    for k in 0u64..3u64 {
+        let center = (inner.origin[k] - g.origin[k] + inner.extent * 0.5f32) / g.extent
+        crop[k] = pe_math.f32_clamp(std.f32.round((center - side * 0.5f32) * 256.0f32), 0.0f32, (1.0f32 - side) * 256.0f32) / 256.0f32
+        let start = g.origin[k] + crop[k] * g.extent
+        let rim = side * g.extent * 1.5f32 / g.edge.to_f32()
+        if start + rim > bounds.lo[k] || start + side * g.extent - rim < bounds.hi[k] { return .Ok(FULL_GAS_CROP) }
+    }
+    .Ok(crop)
+}
+
+pub fn GasGrid.cropped(g: GasGrid, crop: [f32; 4]) -> GasGrid {
+    let out = g
+    for k in 0u64..3u64 { out.origin[k] = g.origin[k] + g.extent * crop[k] }
+    out.extent = g.extent * crop[3u64]
+    out
+}
+
+pub fn GasGrid.frame(g: GasGrid, v: Volume) -> Result<Vec<u8>, str> {
+    let (pixels, _) = g.frame_with_stats(v)?
+    .Ok(move pixels)
+}
+
+pub fn GasGrid.frame_with_stats(g: GasGrid, v: Volume) -> Result<(Vec<u8>, GasStatistics), str> {
+    let sample = g.reduce(v, FULL_GAS_CROP)?
+    g.pack(sample)
+}
+
+pub fn GasGrid.capture(g: GasGrid, v: Volume) -> Result<GasFiltered, str> {
+    let crop = if g.settings.follow { g.focus(v)? } else { FULL_GAS_CROP }
+    g.cropped(crop).reduce(v, crop)
+}
+
+
+fn GasGrid.reduce(g: GasGrid, v: Volume, crop: [f32; 4]) -> Result<GasFiltered, str> {
+    gas_check_frame(v)?
+    g.settings.check()?
+    let ok = g.edge == g.settings.edge && std.f32.is_finite(g.extent) && g.extent > 0.0f32
+        && std.f32.is_finite(g.extinction) && g.extinction >= 0.0f32
+        && std.f32.is_finite(g.extinction * (g.extent / g.edge.to_f32()) * g.settings.shadow)
+        && std.f32.is_finite(g.emission) && g.emission > 0.0f32
+    for x in g.origin { ok = ok && std.f32.is_finite(x) }
+    if !ok { return .Err("Invalid volume grid") }
+    let n = g.edge.to_u64()
+    let step = g.extent.to_f64() / n.to_f64()
+    let ratio = v.cell.to_f64() / step
+    let input = 0.0f64
+    let field = Vec.filled<[f32; 3]>(n * n * n, [0.0f32; 3])
+    let heat = GasHeat.new(g.settings)
+    let spans = [GasSpan {}; 24]
+    for b in 0u64..v.places.len() {
+        let place = v.places[b]
+        for axis in 0u64..3u64 {
+            let corner = (v.origin[axis].to_f64() - g.origin[axis].to_f64()) / step - 0.5f64
+                + place[axis].to_f64() * BRICK_EDGE.to_f64() * ratio
+            for i in 0u64..8u64 {
+                let a = corner + i.to_f64() * ratio
+                spans[axis * 8u64 + i] = GasSpan.new(a, a + ratio, n)
+            }
+        }
+        for i in 0u64..BRICK_CELLS {
+            let cell = gas_channels(v.gas[b * BRICK_CELLS + i])?
+            let rho = cell[0u64] + cell[3u64]
+            if rho == 0.0f32 { continue }
+            input += rho.to_f64()
+            let xi = i % 8u64
+            let yi = 8u64 + i / 8u64 % 8u64
+            let zi = 16u64 + i / 64u64
+            if spans[xi].end == 0u64 || spans[yi].end == 0u64 || spans[zi].end == 0u64 { continue }
+            // Filter radiance or both moments of heat, preserving hot filaments.
+            let light = match g.settings.heat {
+                .None => heat.light(cell[0u64], cell[1u64], cell[3u64]),
+                .Some(range) => {
+                    let h = std.f32.pow(pe_math.f32_clamp((cell[1u64] - range[0u64]) / (range[1u64] - range[0u64]), 0.0f32, 1.0f32), 1.7f32)
+                    [rho * h, rho * h * h]
+                }
+            }
+            for k in spans[zi].first..spans[zi].end {
+                for j in spans[yi].first..spans[yi].end {
+                    let yz = spans[yi].w[j] * spans[zi].w[k]
+                    let row = (j + k * n) * n
+                    for l in spans[xi].first..spans[xi].end {
+                        let w = spans[xi].w[l] * yz
+                        field[row + l][0u64] += w * rho
+                        field[row + l][1u64] += w * light[0u64]
+                        field[row + l][2u64] += w * light[1u64]
+                    }
+                }
+            }
+        }
+    }
+    let cell = v.cell.to_f64()
+    .Ok(GasFiltered { crop, input:input * (cell * cell * cell), data:move field })
+}
+
+pub fn GasGrid.pack(g: GasGrid, sample: GasFiltered) -> Result<(Vec<u8>, GasStatistics), str> {
+    let n = g.edge.to_u64()
+    g.settings.check()?
+    if g.edge != g.settings.edge || sample.data.len() != n * n * n { return .Err("invalid volume sample size") }
+    let step = g.extent.to_f64() / n.to_f64()
+    let stats = GasStatistics { input:sample.input }
+    let pixels = Vec.filled<u8>(sample.data.len() * 4u64, 0u8)
+    let max_density = g.settings.density_range
+    let volume = step * step * step
+    let lo = [g.edge; 3]
+    let hi = [0u32; 3]
+    for i in 0u64..sample.data.len() {
+        let row = sample.data[i]
+        let rho = row[0u64]
+        if rho == 0.0f32 { continue }
+        let at = 4u64 * i
+        stats.peak = pe_math.f32_max(stats.peak, rho)
+        stats.covered += rho.to_f64() * volume
+        stats.clipped += pe_math.f32_max(rho - max_density, 0.0f32).to_f64() * volume
+        let x = i % n
+        let y = i / n % n
+        let z = i / (n * n)
+        let round = if g.settings.dither { gas_threshold(x, y, z) } else { 0.5f32 }
+        pixels[at] = pe_math.f32_min(rho / max_density * 255.0f32 + round, 255.0f32).to_u8()
+        stats.encoded += pixels[at].to_f64() / 255.0f64 * max_density.to_f64() * volume
+        let brightest = pe_math.f32_max(row[1u64], row[2u64])
+        stats.radiance = pe_math.f32_max(stats.radiance, brightest)
+        let limit = pe_math.f32_max(g.emission, brightest)
+        if limit > g.emission { stats.hot_clipped += 1u32 }
+        pixels[at + 2u64] = gas_byte(row[1u64] / limit)
+        pixels[at + 3u64] = gas_byte(row[2u64] / limit)
+        if (pixels[at] | pixels[at + 2u64] | pixels[at + 3u64]) != 0u8 {
+            let coords = [x, y, z]
+            for axis in 0u64..3u64 {
+                let c = coords[axis].to_u32()
+                if c == 0u32 || c + 2u32 > g.edge { return .Err("invalid filtered gas") }
+                if c - 1u32 < lo[axis] { lo[axis] = c - 1u32 }
+                if c + 2u32 > hi[axis] { hi[axis] = c + 2u32 }
+            }
+        }
+    }
+    if hi[0u64] != 0u32 { stats.occupied = .Some((lo, hi)) }
+    gas_sky(g, sample.data, mut pixels)
+    .Ok((move pixels, stats))
+}
+
+fn gas_byte(x: f32) -> u8 {
+    std.f32.round(255.0f32 * pe_math.f32_clamp(x, 0.0f32, 1.0f32)).to_u8()
+}
+
+fn gas_rank(x: u64, y: u64, z: u64, bit: u64) -> u64 {
+    (((x ^ y ^ z) >> bit) & 1u64) * 4u64 + (((y ^ z) >> bit) & 1u64) * 2u64 + ((z >> bit) & 1u64)
+}
+
+fn gas_threshold(x: u64, y: u64, z: u64) -> f32 {
+    ((gas_rank(x, y, z, 0u64) * 8u64 + gas_rank(x, y, z, 1u64)).to_f32() + 0.5f32) / 64.0f32
+}
+
+@derive(Copy)
+struct GasHeat {
+    dark: f32
+    offset: f32
+    strength: f32
+}
+
+fn GasHeat.new(s: GasSettings) -> GasHeat {
+    let dark = 0.0f32
+    for colour in s.smoke {
+        let a = pe_math.f32_clamp(colour, 0.0f32, 0.999f32)
+        dark += std.f32.exp(-5.09406f32 * a + 2.61188f32 * a * a - 4.31805f32 * a * a * a)
+    }
+    GasHeat { dark:dark / 3.0f32, offset:s.air + s.warmer, strength:s.glow * s.density }
+}
+
+fn GasHeat.light(h: GasHeat, smoke: f32, excess: f32, flame: f32) -> [f32; 2] {
+    if excess < 250.0f32 || h.strength == 0.0f32 { return [0.0f32; 2] }
+    let t = pe_math.f32_clamp(excess + h.offset, 500.0f32, 10660.0f32)
+    let red = 4.7463f32 * std.f32.exp(23000.0f32 * (0.0005f32 - 1.0f32 / t))
+    let white = pe_math.f32_clamp((t - 1925.0f32) / 2350.0f32, 0.0f32, 1.0f32)
+    let radiance = h.strength * (flame + smoke * h.dark) * red
+    [radiance * (1.0f32 - white), radiance * white]
+}
+
+// Attenuate one vertical and four diagonal rays with two rolling XZ planes.
+// Mix transmitted light before encoding its optical depth.
+fn gas_sky(g: GasGrid, field: [[f32; 3]], mut out: Vec<u8>) {
+    let n = g.edge.to_u64()
+    let s = g.settings
+    if s.shadow == 0.0f32 || g.extinction == 0.0f32 { return }
+    let full = g.extinction * (g.extent / n.to_f32()) * s.shadow
+    let above = Vec.filled<[f32; 5]>(n * n, [1.0f32; 5])
+    let next = above.clone()
+    let y = n - 1u64
+    while y > 1u64 {
+        y -= 1u64
+        for z in 1u64..(n - 1u64) {
+            for x in 1u64..(n - 1u64) {
+                let i = x + n * (y + n * z)
+                let at = x + z * n
+                let tau = pe_math.f32_min(field[i][0u64] / s.density_range, 1.0f32) * full
+                let vertical = std.f32.exp(-0.5f32 * tau)
+                let diagonal = std.f32.exp(-0.5f32 * std.f32.sqrt(1.25f32) * tau)
+                let direct = above[at][0u64] * vertical
+                next[at][0u64] = direct * vertical
+                let cone = 0.0f32
+                let sides = [at - 1u64, at + 1u64, at - n, at + n]
+                for k in 1u64..5u64 {
+                    let ray = (above[at][k] + above[sides[k - 1u64]][k]) * 0.5f32 * diagonal
+                    next[at][k] = ray * diagonal
+                    cone += 0.25f32 * ray
+                }
+                let visibility = (1.0f32 - s.spread) * direct + s.spread * cone
+                out[4u64 * i + 1u64] = gas_byte(-std.f32.ln(pe_math.f32_max(visibility, std.f32.from_bits(0x00800000u32))) / 8.0f32)
+            }
+        }
+        std.mem.swap(mut above, mut next)
+    }
+}

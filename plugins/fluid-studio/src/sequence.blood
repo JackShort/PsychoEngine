@@ -1,0 +1,151 @@
+/// Bake one sparse recording at a common exposure. The first pass records
+/// per-frame crops and the two global peaks. The second writes the clip.
+/// Hosts only need one filtered frame resident alongside the final bytes.
+namespace pe_fluid_studio
+
+@derive(Eq, Show)
+pub struct Lattice {
+    pub frames: Vec<u32>
+    pub bounds: BoundsRange
+    pub settings: GasSettings
+}
+
+@derive(Copy, Eq, Show)
+pub struct GasTiming {
+    pub seconds: f32
+    pub ease: f32
+    pub looped: bool
+}
+
+pub fn Lattice.validate(r: Lattice, end: u32, last: u32) -> Result<(), str> {
+    let _ = GasGrid.fit(r.bounds, r.settings)?
+    let edge = r.settings.edge.to_u64()
+    if r.frames.is_empty() || r.frames.len() > 512u64 || edge * edge * edge * 4u64 * r.frames.len() > world.MAX_GAS_RAW {
+        return .Err("invalid volume frame selection")
+    }
+    for f in r.frames {
+        if f >= end || f > last { return .Err("invalid volume frame selection") }
+    }
+    .Ok(())
+}
+
+pub fn Lattice.includes(r: Lattice, frame: u32) -> bool {
+    for f in r.frames { if f == frame { return true } }
+    false
+}
+
+pub struct GasSequence {
+    pub grid: GasGrid
+    pub done: u64 = 0u64
+    pub total: u64
+    frames: Vec<u32>
+    bounds: BoundsRange
+    info: world.GasInfo
+    density: f32 = 0.0f32
+    fire: f32 = 0.0f32
+    seen: bool = false
+    crops: Vec<[f32; 4]>
+    stride: u64
+    voxels: Vec<u8>
+}
+
+pub fn GasSequence.begin(r: Lattice, timing: GasTiming) -> Result<GasSequence, str> {
+    let grid = GasGrid.fit(r.bounds, r.settings)?
+    let count = r.frames.len()
+    if count > std.u32.MAX.to_u64() { return .Err("too many frames") }
+    let info = world.GasInfo {
+        edge:grid.edge, frames:count.to_u32(), origin:grid.origin, extent:grid.extent,
+        seconds:timing.seconds, ease:timing.ease, looped:timing.looped,
+        extinction:grid.extinction, emission:grid.emission, smoke:grid.smoke, heat:r.settings.heat
+    }
+    let bytes = info.raw_len()?
+    .Ok(GasSequence {
+        grid, total:count * 2u64, frames:r.frames.clone(), bounds:r.bounds, info:move info,
+        crops:Vec.filled<[f32; 4]>(count, FULL_GAS_CROP), stride:bytes / count, voxels:Vec.with_capacity<u8>(bytes)
+    })
+}
+
+/// A repeated frame still advances the progress clock but needs no read.
+pub fn GasSequence.request(s: GasSequence) -> Option<u32> {
+    if s.done >= s.total { return .None }
+    let i = s.done % s.frames.len()
+    if i > 0u64 && s.frames[i - 1u64] == s.frames[i] { return .None }
+    .Some(s.frames[i])
+}
+
+pub fn GasSequence.advance(mut s: GasSequence, sample: Option<GasFiltered>) -> Result<(), str> {
+    if s.done >= s.total { return .Err("gas sequence is already complete") }
+    let count = s.frames.len()
+    let i = s.done % count
+    if s.request() is .None {
+        if s.done < count {
+            s.crops[i] = s.crops[i - 1u64]
+        } else {
+            let start = s.voxels.len() - s.stride
+            for j in 0u64..s.stride {
+                let b = s.voxels[start + j]
+                s.voxels.push(b)
+            }
+        }
+    } else {
+        let .Some(frame) = sample else { return .Err("missing filtered gas") }
+        if s.done < count {
+            s.crops[i] = frame.crop
+            let (peak, radiance) = frame.levels()
+            s.density = pe_math.f32_max(s.density, peak)
+            s.fire = pe_math.f32_max(s.fire, radiance)
+        } else {
+            let (part, stats) = s.grid.cropped(s.crops[i]).pack(frame)?
+            if stats.occupied is .Some(_) { s.seen = true }
+            for b in part { s.voxels.push(b) }
+        }
+    }
+    s.done += 1u64
+    if s.done == count {
+        let settings = s.grid.settings
+        settings.density_range = pe_math.f32_max(s.density * 1.01f32, 0.0001f32)
+        settings.emission_range = pe_math.f32_max(s.fire * 1.01f32, 0.0001f32)
+        s.grid = GasGrid.fit(s.bounds, settings)?
+        s.info.extinction = s.grid.extinction
+        s.info.emission = s.grid.emission * if settings.heat is .Some(_) { settings.density } else { 1.0f32 }
+        let _ = s.info.raw_len()?
+    }
+    .Ok(())
+}
+
+pub fn GasSequence.finish(move s: GasSequence) -> Result<world.GasClip, str> {
+    if s.done != s.total { return .Err("incomplete gas sequence") }
+    if !s.seen { return .Err("no visible smoke or fire in the selected frames") }
+    let cropped = false
+    for c in s.crops { if c[3u64] < 1.0f32 { cropped = true } }
+    if cropped { s.info.crops = move s.crops }
+    let _ = s.info.raw_len()?
+    .Ok(world.GasClip { info:move s.info, voxels:move s.voxels })
+}
+
+pub fn Lattice.filtered(
+    r: Lattice, timing: GasTiming, read: |u32, GasGrid| -> Result<GasFiltered, str>,
+    progress: |u64, u64| -> Result<(), str>
+) -> Result<world.GasClip, str> {
+    let s = GasSequence.begin(r, timing)?
+    while s.done < s.total {
+        progress(s.done, s.total)?
+        let next: Option<GasFiltered> = match s.request() {
+            .Some(frame) => .Some(read(frame, s.grid)?)
+            .None => .None
+        }
+        s.advance(next)?
+    }
+    progress(s.total, s.total)?
+    s.finish()
+}
+
+pub fn Lattice.cook_with(
+    r: Lattice, timing: GasTiming, read: |u32| -> Result<Volume, str>,
+    progress: |u64, u64| -> Result<(), str>
+) -> Result<world.GasClip, str> {
+    r.filtered(timing, |frame: u32, grid: GasGrid| -> Result<GasFiltered, str> {
+        let v = read(frame)?
+        grid.capture(v)
+    }, progress)
+}

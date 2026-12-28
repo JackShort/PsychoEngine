@@ -1,0 +1,245 @@
+/// Animated three-dimensional gas uses the original simulation origin.
+/// Film and volume requests share the recipe, solver cache and lens planner.
+namespace pe_fluid_studio
+
+@derive(Copy, Eq, Show)
+struct VolumeWish {
+    edge: u32
+    heat: Option<[f32; 2]>
+    hold: Option<u32>
+}
+
+fn volume_wish(a: std.json.Value) -> Result<Option<VolumeWish>, str> {
+    let heat: Option<[f32; 2]> = .None
+    let has_edge = a.get_view("volumeEdge") is .Some(_)
+    if a.get_view("heatRange") is .Some(raw) {
+        let reason = "heatRange requires volumeEdge and two increasing temperatures above ambient"
+        let .List { items } = raw else { return .Err(reason) }
+        if !has_edge || items.len() != 2u64 { return .Err(reason) }
+        let .Some(lo) = items[0u64].as_f64() else { return .Err(reason) }
+        let .Some(hi) = items[1u64].as_f64() else { return .Err(reason) }
+        if !(0.0f32 <= lo.to_f32() && lo.to_f32() < hi.to_f32() && hi.to_f32() <= 65504.0f32) { return .Err(reason) }
+        heat = .Some([lo.to_f32(), hi.to_f32()])
+    }
+    let hold: Option<u32> = .None
+    if a.get_view("holdFrom") is .Some(raw) {
+        if !has_edge { return .Err("holdFrom needs volumeEdge") }
+        let .Some(x) = raw.as_u64() else { return .Err("holdFrom must be a non-negative integer") }
+        if x > std.u32.MAX.to_u64() { return .Err("holdFrom must be a non-negative integer") }
+        hold = .Some(x.to_u32())
+    }
+    let .Some(raw) = a.get_view("volumeEdge") else { return .Ok(.None) }
+    let n = raw.as_u64() ?? 0u64
+    if n != 24u64 && n != 32u64 && n != 48u64 {
+        return .Err("volumeEdge is 24, 32 or 48 voxels including the rim")
+    }
+    for key in ["size", "view", "hide", "light"] {
+        if a.get_view(key) is .Some(_) {
+            return .Err("size, view, hide and light apply only to films. A volume uses the lights and camera of the game")
+        }
+    }
+    .Ok(.Some(VolumeWish { edge:n.to_u32(), heat, hold }))
+}
+
+fn fluid_bake_target(id: str, volume: Option<VolumeWish>) -> str {
+    if volume is .Some(_) { "${id}-volume" } else { "${id}-film" }
+}
+
+fn gas_sample(index: u64, intervals: f32, ease: f32, elapsed: f32) -> u32 {
+    let u = index.to_f32() / intervals
+    std.f32.round((1.0f32 - std.f32.pow(1.0f32 - u, 1.0f32 / ease)) * elapsed).to_u32()
+}
+
+fn gas_samples(plan: Plan, fps: f32) -> (Vec<u32>, f32) {
+    let n = plan.frames.len()
+    if plan.looped || n < 2u64 { return (plan.frames.clone(), plan.seconds) }
+    let start = plan.frames[0u64]
+    let elapsed = (plan.frames[n - 1u64] - start).to_f32()
+    let frames = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        frames.push(start + gas_sample(i, (n - 1u64).to_f32(), plan.ease, elapsed))
+    }
+    (move frames, pe_math.f32_max(elapsed, 1.0f32) / fps)
+}
+
+fn volume_schedule(wish: VolumeWish, doc: Doc, run: SimRun, plan: Plan, target: u32) -> Result<(Vec<u32>, f32), str> {
+    let .Some(first) = wish.hold else { return .Ok(gas_samples(plan, doc.fps)) }
+    let last = doc.frames()
+    if plan.looped || doc.repeat is .Some(_) { return .Err("holdFrom cannot be used with loops") }
+    if first >= last || run.limited is .Some(_) { return .Err("holdFrom needs a complete run and a frame before its end") }
+    let n = if target > last + 1u32 { last + 1u32 } else { target }
+    if n < 2u32 { return .Err("a held volume needs two or more samples") }
+    let frames = Vec.with_capacity<u32>(n.to_u64())
+    for i in 0u64..n.to_u64() {
+        let frame = gas_sample(i, (n - 1u32).to_f32(), plan.ease, last.to_f32())
+        frames.push(if frame < first { first } else { frame })
+    }
+    .Ok((move frames, last.to_f32() / doc.fps))
+}
+
+fn volume_selection(run: SimRun, frames: [u32], all: bool) -> Result<BoundsRange, str> {
+    let selected: Option<BoundsRange> = .None
+    let n = if all { run.moments.len() } else { frames.len() }
+    for i in 0u64..n {
+        let index = i
+        if !all {
+            let id = frames[i]
+            if i > 0u64 && frames[i - 1u64] == id { continue }
+            if index >= run.moments.len() || run.moments[index].frame != id {
+                index = 0u64
+                while index < run.moments.len() && run.moments[index].frame != id { index += 1u64 }
+                if index == run.moments.len() { return .Err("simulation is missing frame ${id}") }
+            }
+        }
+        let m = run.moments[index]
+        let here = match m.whole { .Some(_) => m.whole, .None => m.visible }
+        if here is .Some(b) {
+            if selected is .Some(prev) {
+                let enlarged = prev
+                for k in 0u64..3u64 {
+                    enlarged.lo[k] = pe_math.f32_min(prev.lo[k], b.lo[k])
+                    enlarged.hi[k] = pe_math.f32_max(prev.hi[k], b.hi[k])
+                }
+                selected = .Some(enlarged)
+            } else { selected = .Some(b) }
+        }
+    }
+    let .Some(bounds) = selected else { return .Err("no visible gas in this interval") }
+    .Ok(bounds)
+}
+
+fn volume_position(pos: [f32; 3]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for x in pos { items.push(std.json.Value.from_f64(x.to_f64())) }
+    .List { items:move items }
+}
+
+fn volume_components(components: std.json.Value, gas: world.Gas, position: Option<[f32; 3]>) -> std.json.Value {
+    let out = json_set_key(components, "Gas", gas.value())
+    if position is .Some(pos) {
+        let transform = match components.get_view("Transform") {
+            .Some(t) if t.is_object() => t.to_owned()
+            _ => std.json.object().finish()
+        }
+        out = json_set_key(out, "Transform", json_set_key(transform, "translation", volume_position(pos)))
+    }
+    move out
+}
+
+fn volume_scene(scene: std.json.Value, id: str, gas: world.Gas, position: Option<[f32; 3]>) -> std.json.Value {
+    let entries = std.buf.new<std.json.Value>()
+    let found = false
+    if scene.get_view("entities") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let e = items[i]
+            if e.get_view("id") is .Some(.Str { value }) && value == id {
+                let components = match e.get_view("components") {
+                    .Some(c) => c.to_owned()
+                    .None => std.json.object().finish()
+                }
+                let updated = volume_components(components, gas, position)
+                entries.push(json_set_key(e, "components", move updated))
+                found = true
+            } else { entries.push(e.clone()) }
+        }
+    }
+    if !found {
+        let e = std.json.object()
+        e.push("id", .Str { value:id.clone() })
+        e.push("name", .Str { value:id.clone() })
+        e.push("components", volume_components(std.json.object().finish(), gas, .Some(position ?? [0.0f32; 3])))
+        entries.push(e.finish())
+    }
+    json_set_key(scene, "entities", .List { items:move entries })
+}
+
+fn bake_volume(
+    mut ctx: pe_plugin.AuthorCtx, wish: VolumeWish, doc: Doc, run: SimRun, plan: Plan,
+    target: u32, max_bytes: u32, id: str, asset: str, entity: Option<str>,
+    scene_name: str, scene_text: Option<str>, position: Option<[f32; 3]>, dry_run: bool,
+) -> str fails { pe_plugin.PluginError } {
+    let (frames, seconds) = match volume_schedule(wish, doc, run, plan, target) {
+        .Ok(s) => s
+        .Err(why) => fail pe_plugin.refused("invalid_request", why, "{}")
+    }
+    let edge = wish.edge.to_u64()
+    let stride = 4u64 * edge * edge * edge
+    let raw = stride * frames.len()
+    if raw > world.MAX_GAS_RAW {
+        fail pe_plugin.refused("invalid_request", "a gas sequence may use up to 32 MiB. At edge ${edge} keep at most ${world.MAX_GAS_RAW / stride} frames", "{}")
+    }
+    let bounds = match volume_selection(run, frames, plan.looped || wish.hold is .Some(_)) {
+        .Ok(b) => b
+        .Err(why) => fail pe_plugin.refused("simulation_failed", why, "{}")
+    }
+    let settings = GasSettings.new(wish.edge, doc.look, doc.air)
+    settings.heat = wish.heat
+    settings.follow = !plan.looped
+    let timing = GasTiming { seconds, ease:plan.ease, looped:plan.looped }
+    let lattice = Lattice { frames:frames.clone(), bounds, settings }
+    let order = Order { doc:doc.clone_doc(), run_dir:"", keep:[], shots:[], passing:true, lattice:.Some(move lattice) }
+    let rendered = match execute_order_via_gpu_host(mut ctx, move order, doc.sim_key(), .Some(timing))? {
+        .Ok(r) => r
+        .Err(why) => fail pe_plugin.refused("simulation_failed", why, "{}")
+    }
+    let content = move rendered.volume
+    let bytes = content.len()
+    if bytes > max_bytes.to_u64() {
+        fail pe_plugin.refused("too_large", "volume needs ${bytes} bytes (maxBytes ${max_bytes}). Reduce frames or volumeEdge, or raise maxBytes up to ${world.MAX_GAS_PACKED}", "{}")
+    }
+    let info = match world.GasClip.header(content) {
+        .Ok(h) => h
+        .Err(why) => fail pe_plugin.refused("simulation_failed", why, "{}")
+    }
+    if info.frames.to_u64() != frames.len() || info.edge != wish.edge || info.seconds != seconds
+        || info.ease != timing.ease || info.looped != timing.looped || info.heat != wish.heat {
+        fail pe_plugin.refused("simulation_failed", "volume does not match the requested simulation", "{}")
+    }
+    let gas = world.Gas { asset:asset.clone() }
+    let report = std.json.object()
+    report.push("fluid", .Str { value:id.clone() })
+    report.push("digest", .Str { value:run.digest.clone() })
+    report.push("info", std.json.Value.parse(info.text()) catch { _ => fail pe_plugin.refused("simulation_failed", "invalid gas metadata", "{}") })
+    let selected = std.buf.new<std.json.Value>()
+    for f in frames { selected.push(std.json.Value.from_u64(f.to_u64())) }
+    report.push("frames", .List { items:move selected })
+    let volume = report.finish()
+    if !dry_run {
+        let digest = ctx.keep("volume", move content)
+        let source = std.json.object()
+        source.push("uid", .Str { value:"fluid.bake:${id}" })
+        source.push("license", .Str { value:"MIT" })
+        source.push("seller", .Str { value:"this project" })
+        let settings_o = std.json.object()
+        settings_o.push("provenance", source.finish())
+        settings_o.push("volume", volume.clone())
+        let record = std.json.object()
+        record.push("digest", .Str { value:digest.clone() })
+        record.push("format", .Str { value:"volume" })
+        record.push("source", .Str { value:"assets/data/${digest}.volume" })
+        record.push("license", .Str { value:"MIT" })
+        record.push("author", .Str { value:"this project" })
+        record.push("distribute", .Bool { value:true })
+        record.push("bytes", std.json.Value.from_u64(bytes))
+        record.push("settings", settings_o.finish())
+        ctx.write("assets/${asset}.asset.json", record.finish().encode())
+        if entity is .Some(name) {
+            let scene = match scene_text {
+                .Some(text) => std.json.Value.parse(text) catch { _ => fail pe_plugin.refused("invalid_request", "invalid scene", "{}") }
+                .None => std.json.object().finish()
+            }
+            ctx.write("scenes/${scene_name}.scene.json", volume_scene(scene, name, gas, position).encode())
+        }
+        ctx.lean = true
+    }
+    let out = std.json.object()
+    out.push("id", .Str { value:id.clone() })
+    out.push("asset", .Str { value:asset.clone() })
+    out.push("revision", .Str { value:ctx.revision.clone() })
+    out.push("volume", volume)
+    out.push("gas", gas.value())
+    out.push("bytes", std.json.Value.from_u64(bytes))
+    out.push("voxelBytes", std.json.Value.from_u64(raw))
+    out.push("place", match position { .Some(p) => volume_position(p), .None => .Null })
+    out.finish().encode()
+}

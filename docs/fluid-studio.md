@@ -99,6 +99,24 @@ A film is one picture that turns with the camera. It cannot show the gas from ab
 
 `fluid.export` writes such a film as `dist/<name>.png` for other programs, with its grid, timing and channels in a JSON file beside it. The light of its fire is in `dist/<name>-fire.png` with its own colors, and the motion between its pictures in `dist/<name>-motion.png`, if it has them.
 
+## Smoke and fire the camera can enter
+
+Use `fluid.bake` with `volumeEdge` to record an animated 3D clip for a `Gas` component. The recipe origin sits at the entity position. The camera can move through the smoke, and solid walls cut the plume at their actual depth.
+
+    fluid.build  id: "stack" recipe: "chimney"
+    fluid.bake   id: "stack" entity: "column" position: [2, 0, -3] volumeEdge: 32 frames: 48
+
+- Choose 24, 32 or 48 voxels on each side, including a clear one-voxel rim. Start with 32 and reserve 48 for close shots. Each frame costs `4 × volumeEdge³` bytes in memory. Instances share the texture. A clip can use up to 32 MiB unpacked and 24 MiB packed.
+- For a fireball, `heatRange: [600, 1725]` maps temperatures in kelvin above ambient from ember to white. Omit it to use the fire curve from the recipe. On a complete one-shot, `holdFrom: 2` holds solver pose 2 for earlier samples and preserves the full simulation clock. A loop closes at the end of its period.
+- Use `Gas.density` to scale smoke extinction and `Gas.fire` to scale radiance. Set `turbulence: 0` to disable finer motion. The `speed` multiplier, `offset` in seconds, and `actorClock: true` for actor time control playback. The `fade` pair sets fade-in and fade-out times for a one-shot.
+- The scene sun, lights and atmosphere illuminate the gas. Place a separate light if a fire should light its surroundings. The options `size`, `view`, `light` and `hide` apply only to films.
+
+Use separate asset names to bake a film and volume from one simulation. The defaults are `<id>-film` and `<id>-volume`. Films work well for many small distant fires. To check a switch between them, hold the time, camera, exposure and simulation fixed and compare the first flash, dark smoke, nearby walls and the view from inside. Avoid displaying both copies at full strength.
+
+The Studio worker streams one frame at a time. A first pass chooses common density and radiance ranges so a fading plume keeps its relative brightness. On a one-shot, moving crops preserve the detail in the first flash. The player reconstructs adjacent poses in the same coordinate system and blends them. It estimates fine motion once from the clip.
+
+The real-time renderer integrates smoke along the view ray up to solid depth. It combines local illumination, sky self-shadowing and fog in front of the plume. Multiple transparent surfaces at a pixel share one opacity-weighted depth. The renderer sorts overlapping clips per instance. Strongly interleaved smoke and glass can differ from a joint volume solve. `fluid.export` writes films.
+
 ## How it works
 
 Space is divided into bricks of 8 × 8 × 8 cells. Only bricks with gas in them, and those around it, take memory. They wake ahead of the gas and are given back behind it. There is no limit to their number but `memory`, 4 GiB unless the recipe says otherwise. When that is not enough, the run ends before the frame that did not fit and `limited` says at which moment and what it would have needed. Nothing is left out of a frame without a word.
@@ -146,6 +164,8 @@ The following measurements come from the Rust reference on a laptop with an M2 M
 - `standard` and `high` runs of large scenes take minutes. Begin with `draft`.
 
 ## Tests
+
+- `scripts/with-env python3 tests/e2e/fluid_volume.py --out target/fluid-volume` exercises the native worker, 24/32/48-voxel clips, loop and one-shot timing, Gas placement, and replay identity. The output includes an editable project.
 
 Run `scripts/with-env venom test plugins/fluid-studio --release` for the plugin tests. Two end-to-end tests exercise the actual authoring CLI.
 

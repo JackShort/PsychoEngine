@@ -10,6 +10,8 @@ namespace pe_fluid_studio
 pub struct SimWorkResult {
     pub run: SimRun
     pub volumes: Vec<(u32, Volume)>
+    pub samples: Vec<(u32, Vec<u8>)> = []
+    pub volume: Vec<u8> = []
     pub pictures_rgba: Vec<Option<PaintPicture>>
     pub pictures_f16: Vec<Option<Vec<u8>>>
     pub tops: Vec<f32>
@@ -88,6 +90,8 @@ pub fn decode_f16_quads(bytes: [u8]) -> Vec<[f32; 4]> {
 }
 
 priv struct PaintEasel {
+    lattice: Option<Lattice>
+    samples: Vec<(u32, Vec<u8>)> = []
     painter: Painter
     range: BoundsRange
     pictures_rgba: Vec<Option<PaintPicture>>
@@ -96,6 +100,11 @@ priv struct PaintEasel {
 }
 
 priv fn PaintEasel.paint_frame(mut e: PaintEasel, doc: Doc, shots: [Shot], frame: u32, vol: Volume) -> Result<(), str> {
+    if e.lattice is .Some(r) && r.includes(frame) {
+        let grid = GasGrid.fit(r.bounds, r.settings)?
+        let sample = grid.capture(vol)?
+        e.samples.push((frame, sample.write()))
+    }
     let lit_lamps = Vec.new<PaintLamps>()
     let lit_scenes = Vec.new<PaintScene>()
     for i in 0u64..shots.len() {
@@ -312,6 +321,7 @@ pub fn execute_order(
         pics_f16.push(.None)
     }
     let easel = PaintEasel {
+        lattice:order.lattice.clone()
         painter: Painter.new()
         range
         pictures_rgba: move pics_rgba
@@ -325,6 +335,10 @@ pub fn execute_order(
     for i in 0u64..shot_n {
         let f = order.shots[i].frame
         if f < lim { raw_shown.push(f) }
+    }
+    if order.lattice is .Some(r) {
+        r.validate(lim, order.doc.frames())?
+        for f in r.frames { raw_shown.push(f) }
     }
     let si: u64 = 1u64
     while si < raw_shown.len() {
@@ -371,6 +385,7 @@ pub fn execute_order(
     .Ok(SimWorkResult {
         run: move run
         volumes: move volumes
+        samples: move easel.samples
         pictures_rgba: move easel.pictures_rgba
         pictures_f16: move easel.pictures_f16
         tops: move easel.tops

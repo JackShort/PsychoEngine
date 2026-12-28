@@ -425,9 +425,28 @@ test "simulate_a_film_drawn_in_passing_is_the_run_that_was_kept" {
         s
     }
     let empty_vols: [(u32, Volume); 0] = []
-    let .Ok(kept) = execute_order(Order { doc: sim_doc(TEST_BLAST), run_dir: "", keep: Vec.new<u32>(), shots: make_shots(), passing: false }, .None, empty_vols) else { assert false; return }
-    let .Ok(passed) = execute_order(Order { doc: sim_doc(TEST_BLAST), run_dir: "", keep: Vec.new<u32>(), shots: make_shots(), passing: true }, .None, empty_vols) else { assert false; return }
+    let source = sim_doc(TEST_BLAST)
+    let settings = GasSettings.new(24u32, source.look, source.air)
+    settings.heat = .Some([500.0f32, 1400.0f32])
+    settings.follow = true
+    let lattice = Lattice {
+        frames: [8u32, 24u32]
+        bounds:BoundsRange { lo:[-2.0f32, 0.0f32, -2.0f32], hi:[2.0f32, 4.0f32, 2.0f32] }
+        settings
+    }
+    let .Ok(kept) = execute_order(Order { doc: source, run_dir: "", keep: Vec.new<u32>(), shots: make_shots(), lattice:.Some(lattice.clone()), passing: false }, .None, empty_vols) else { assert false; return }
+    let .Ok(passed) = execute_order(Order { doc: sim_doc(TEST_BLAST), run_dir: "", keep: Vec.new<u32>(), shots: make_shots(), lattice:.Some(move lattice), passing: true }, .None, empty_vols) else { assert false; return }
     assert kept.run.kept.len() == 2u64 && passed.run.kept.len() == 0u64
+    assert kept.samples.len() == 2u64 && passed.samples.len() == 2u64
+    for number in 0u64..2u64 {
+        let sample = kept.samples[number]
+        assert sample.0 == (if number == 0u64 { 8u32 } else { 24u32 })
+        assert sample.0 == passed.samples[number].0 && sample.1 == passed.samples[number].1
+        assert sample.1.len() == 24u64 + 24u64 * 24u64 * 24u64 * 12u64
+        let visible = false
+        for i in 24u64..sample.1.len() { if sample.1[i] != 0u8 { visible = true; break } }
+        assert visible
+    }
     for i in 0u64..4u64 {
         let .Some(kb) = kept.pictures_f16[i] else { assert false; return }
         let .Some(pb) = passed.pictures_f16[i] else { assert false; return }

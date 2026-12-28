@@ -86,6 +86,7 @@ pub fn host_run_fluid_gpu_order(
     sim_key: str,
     order_json: str,
     model_blobs: [pe_fluid_studio.FluidGpuModelBlob],
+    timing: Option<pe_fluid_studio.GasTiming> = .None,
 ) -> Result<str, (str, str)>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let .Some(player_bin) = discover_fluid_authoring_player(repo_root, project_root) else {
@@ -214,8 +215,17 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         }
     }
 
+    let volume = Vec.new<u8>()
+    if order.lattice is .Some(r) {
+        let .Some(clock) = timing else { return .Err(("bad_order", "missing volume timing")) }
+        volume = match host_pack_lattice(temp_root, r, clock) {
+            .Ok(bytes) => bytes
+            .Err(why) => return .Err(("simulation_failed", why))
+        }
+    }
     let reply_json = pe_fluid_studio.encode_fluid_gpu_reply(pe_fluid_studio.FluidGpuOrderReply {
         run: move run
+        volume: move volume
         shots: move shots_out
         tops: move tops
     })
@@ -240,10 +250,30 @@ pub fn host_answer_fluid_gpu_ask(
     }
     let key = if !sim_key.is_empty() { sim_key } else { env.sim_key }
     let order_json = pe_fluid_studio.encode_order_json(env.order)
-    match host_run_fluid_gpu_order("", project_root, key, order_json, env.models.view_of()) {
+    match host_run_fluid_gpu_order("", project_root, key, order_json, env.models.view_of(), env.timing) {
         .Ok(reply_json) => pe_plugin.Answer.Text { text: move reply_json }
         .Err((code, message)) => pe_plugin.Answer.Text {
             text: pe_fluid_studio.encode_fluid_gpu_error_reply(code, message)
         }
     }
+}
+
+/// Keep the order folder alive through both passes. Only the bounded, packed
+/// clip crosses the plugin boundary. Every failure releases the folder too.
+priv fn host_pack_lattice(
+    folder: str, request: pe_fluid_studio.Lattice, timing: pe_fluid_studio.GasTiming,
+) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let take = pe_fluid_studio.GasSequence.begin(request, timing)?
+    while take.done < take.total {
+        if take.request() is .Some(id) {
+            let path = "${folder}/${pe_fluid_studio.sample_filename(id)}"
+            let data = std.sys.Fs.read(path) catch {
+                std.sys.IoError { kind, .. } => return .Err("read volume sample ${path}: ${kind.message()}")
+            }
+            let sample = pe_fluid_studio.GasFiltered.read(data, take.grid.edge)?
+            take.advance(.Some(move sample))?
+        } else { take.advance(.None)? }
+    }
+    let clip = take.finish()?
+    clip.encode()
 }

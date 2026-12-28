@@ -3297,6 +3297,7 @@ priv fn GpuFluidPainter.draw(
 
 pub struct FluidGpuExecOutcome {
     pub run: pe_fluid_studio.SimRun
+    pub samples: Vec<(u32, Vec<u8>)>
     pub tops: Vec<f32>
     pub pictures_rgba: Vec<Option<pe_fluid_studio.PaintPicture>>
     pub pictures_f16: Vec<Option<Vec<u8>>>
@@ -3359,6 +3360,8 @@ priv fn gpu_paint_frame_shots(
     mut painter: GpuFluidPainter,
     doc: pe_fluid_studio.Doc,
     shots: [pe_fluid_studio.Shot],
+    lattice: Option<pe_fluid_studio.Lattice>,
+    mut samples: Vec<(u32, Vec<u8>)>,
     range: pe_fluid_studio.BoundsRange,
     frame: u32,
     vol: pe_fluid_studio.Volume,
@@ -3369,6 +3372,21 @@ priv fn gpu_paint_frame_shots(
     mut pics_rgba: Vec<Option<pe_fluid_studio.PaintPicture>>,
     mut pics_f16: Vec<Option<Vec<u8>>>,
 ) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw } {
+    // Capture before painting while the solver still owns this sparse frame.
+    // Only in-memory orders retain the filtered bytes. Disk orders stream each
+    // sample into the job folder and release the temporary storage immediately.
+    if lattice is .Some(r) && r.includes(frame) {
+        let grid = pe_fluid_studio.GasGrid.fit(r.bounds, r.settings)?
+        let sample = grid.capture(vol)?
+        if out_folder is .Some(dir) {
+            let path = "${dir}/${pe_fluid_studio.sample_filename(frame)}"
+            std.sys.Fs.write(path, sample.write()) catch {
+                std.sys.IoError { kind, .. } => return .Err("cannot write ${path}: ${kind.message()}")
+            }
+        } else {
+            samples.push((frame, sample.write()))
+        }
+    }
     let lit_lamps = Vec.new<pe_fluid_studio.PaintLamps>()
     let lit_scenes = Vec.new<GpuPaintScene>()
     let err_out: Option<str> = .None
@@ -3618,6 +3636,7 @@ priv fn gpu_replay_once(
     mut gpu: FluidGpu,
     mut painter: GpuFluidPainter,
     order: pe_fluid_studio.Order,
+    mut samples: Vec<(u32, Vec<u8>)>,
     shown: [u32],
     run: pe_fluid_studio.SimRun,
     range: pe_fluid_studio.BoundsRange,
@@ -3666,7 +3685,7 @@ priv fn gpu_replay_once(
                 }
                 if is_shown {
                     if gpu_paint_frame_shots(
-                        mut gpu, mut painter, doc, order.shots.view_of(), range, n, vol,
+                        mut gpu, mut painter, doc, order.shots.view_of(), order.lattice, mut samples, range, n, vol,
                         out_folder, emit_stdout, mut done_cnt, mut tops, mut pics_rgba, mut pics_f16,
                     ) is .Err(why) {
                         rep_err = .Some(why)
@@ -3804,7 +3823,8 @@ needs { std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObj
         pics_f16.push(.None)
     }
 
-    if shot_n > 0u64 {
+    let samples = Vec.new<(u32, Vec<u8>)>()
+    if shot_n > 0u64 || order.lattice is .Some(_) {
         let painter = GpuFluidPainter.new(mut gpu)?
         defer { painter.destroy(mut gpu) }
 
@@ -3816,6 +3836,10 @@ needs { std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObj
         let raw_shown = Vec.new<u32>()
         for i in 0u64..shot_n {
             if order.shots[i].frame < lim { raw_shown.push(order.shots[i].frame) }
+        }
+        if order.lattice is .Some(r) {
+            r.validate(lim, order.doc.frames())?
+            for f in r.frames { raw_shown.push(f) }
         }
         let shown = fluid_sort_dedup_u32(move raw_shown)
 
@@ -3830,8 +3854,9 @@ needs { std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObj
             let rep_err: Option<str> = .None
             for _try in 0u32..pe_fluid_studio.BROKEN_OFF_TRIES {
                 gpu.cut = false
+                samples.truncate(0u64)
                 match gpu_replay_once(
-                    mut gpu, mut painter, order, shown.view_of(), run, range,
+                    mut gpu, mut painter, order, mut samples, shown.view_of(), run, range,
                     out_folder, emit_stdout, mut tops, mut pics_rgba, mut pics_f16,
                 ) {
                     .Ok(_) => { rep_ok = true; break }
@@ -3866,7 +3891,7 @@ needs { std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObj
                     return .Err("a kept volume cannot be read")
                 }
                 gpu_paint_frame_shots(
-                    mut gpu, mut painter, order.doc, order.shots.view_of(), range, f, vol,
+                    mut gpu, mut painter, order.doc, order.shots.view_of(), order.lattice, mut samples, range, f, vol,
                     out_folder, emit_stdout, mut done_cnt, mut tops, mut pics_rgba, mut pics_f16,
                 )?
             }
@@ -3876,6 +3901,7 @@ needs { std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObj
     gpu.check()?
     .Ok(FluidGpuExecOutcome {
         run: move run
+        samples: move samples
         tops: move tops
         pictures_rgba: move pics_rgba
         pictures_f16: move pics_f16
