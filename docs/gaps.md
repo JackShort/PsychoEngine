@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-161. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-162. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -177,6 +177,12 @@ Investigate skipping constant lanes and extracting contiguous words together. Ke
 - **Votes to skip in a mesh of servers.** With `skipBy`, a room and a split screen say which seats have a person. A shard doesn't: it knows which seats have an actor, but not whose connection has ended (`seat_to_actor` in `plugins/network/src/mesh/shard_server.rs`), so only seat 0 counts. The proxy knows both and would have to pass it on. Then `Run::name_voters` before the tick does the rest, as in `authority.rs`. *Small, no game has asked.*
 
 ## Characters, navigation and physics
+
+### ER-161 · Codex (Heralds of Destruction) · Hold a live collapse during camera inspection
+
+PsychoEngine 0.2.2 at 5b81d0403. In The Capital pause the battle in game.play as an upper floor falls, keep ticking to fly the camera, then compare destruction notices and piece positions without advancing the battle clock. During one Chrome hold at battle frame 167 the count changed from 15 to 16. The native capture was earlier in the same interval. This is a pause bug, with no evidence yet of platform drift. The current main change to rubble cooking is separate.
+
+The Wreck simulation in `plugins/destruction/src/wreck/fall.rs` advances from the pre-physics hook in `sim.rs`. A paused cache controls recorded transforms only. Stopping the entire player freezes the scripted camera too. Add a script control for live fracture, pending strikes, flight, settling and deadlines while retaining camera control and save state. Verify frozen poses, no new notices or elapsed debris lifetime during inspection, then compare resumed playback with an uninterrupted run. Recheck camera crossings on Metal and WebGPU.
 
 ### Smaller character items
 
