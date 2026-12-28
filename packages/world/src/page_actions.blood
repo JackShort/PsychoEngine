@@ -10,13 +10,18 @@ priv fn action_cursor(q: std.json.Value) -> std.json.Value {
     let reset = tracked_string(d,"mode") == "default"
     let mode = if reset { tracked_string(q,"normal") } else { tracked_string(d,"mode") }
     let out = std.json.object()
-    if d.get_view("untilRelease") is .Some(button) {
+    let cancel = d.get_view("onLoss") is .Some(_)
+    let button_number = tracked_field(d,"untilRelease").as_f64() ?? -1.0
+    if cancel && (tracked_string(d,"onLoss") != "cancelDrag" || mode != "captured" || tracked_flag(d,"persist") ||
+        button_number < 0.0 || button_number > 4.0 || std.f64.floor(button_number) != button_number) {
+        out.push("error",tv_str("Expected onLoss cancelDrag with temporary mouse capture"))
+    } else if d.get_view("untilRelease") is .Some(button) {
         let n = button.as_f64() ?? -1.0
         if mode != "captured" || tracked_flag(d,"persist") || n < 0.0 || n > 4.0 || std.f64.floor(n) != n {
             out.push("error",tv_str("Expected temporary mouse capture with button 0 through 4"))
         } else {
             out.push("drag",tv_num(n))
-            if tracked_flag(d,"cancelOnLoss") { out.push("cancelOnLoss",tv_bool(true)) }
+            if cancel { out.push("cancelOnLoss",tv_bool(true)) }
         }
     } else if !action_cursor_valid(mode) {
         out.push("error",tv_str("Expected visible, hidden, captured or default cursor"))
@@ -126,11 +131,16 @@ priv fn action_session(q: std.json.Value) -> std.json.Value {
         "off" => false
         _ => !playing || tracked_flag(q,"modal") || tracked_flag(q,"editing")
     }
-    let cancel = tracked_flag(q,"temporary") && tracked_flag(q,"cancelOnLoss") && !tracked_flag(q,"hidden")
-    let pause = match tracked_string(q,"loss") {
+    let loss = tracked_string(q,"loss")
+    // Only the active drag supplies cancelOnLoss. A hidden window or a
+    // persistent capture still takes the ordinary pause path.
+    let drag = !(q.get_view("temporary") is .Some(.Bool { value: false }))
+    let cancel_drag = playing && drag && tracked_flag(q,"cancelOnLoss") && !tracked_flag(q,"hidden")
+        && (loss == "pointer" || loss == "blur")
+    let pause = match loss {
         "hidden" => playing || replay
-        "blur" => playing && tracked_flag(q,"capturing") && !cancel
-        "pointer" => playing && !cancel
+        "blur" => playing && tracked_flag(q,"capturing") && !cancel_drag
+        "pointer" => playing && !cancel_drag
         "pad" => playing
         _ => false
     }
@@ -143,6 +153,7 @@ priv fn action_session(q: std.json.Value) -> std.json.Value {
     out.push("menu",tv_bool(menu))
     out.push("panel",tv_bool(panel))
     out.push("pause",tv_bool(pause))
+    out.push("cancelDrag",tv_bool(cancel_drag))
     out.push("showBindings",tv_bool(!playing))
     out.push("loading",tv_bool(phase == "loading"))
     out.push("openingCamera",tv_bool(phase == "menu" || phase == "loading"))
@@ -204,6 +215,27 @@ test "page actions hold and release temporary drag capture" {
     assert page_action(arm) is .Null
 }
 
+test "page actions cancel only opted-in drags when pointer lock is lost" {
+    let c = std.json.Value.parse(r#"{"mode":"cursor","request":{"mode":"captured","untilRelease":2,"onLoss":"cancelDrag"}}"#) catch { _ => { assert false; return } }
+    let plan = page_action(c)
+    assert tracked_number(plan,"drag") == 2.0 && tracked_flag(plan,"cancelOnLoss")
+    let v = std.json.Value.parse(r#"{"mode":"cursor","request":{"mode":"captured","onLoss":"cancelDrag"}}"#) catch { _ => { assert false; return } }
+    assert tracked_string(page_action(v),"error") != ""
+    for loss in ["pointer","blur","hidden","pad"] {
+        for opt in [false,true] {
+            let obj = std.json.object()
+            obj.push("phase",tv_str("playing"))
+            obj.push("capturing",tv_bool(true))
+            obj.push("cancelOnLoss",tv_bool(opt))
+            obj.push("loss",tv_str(loss))
+            let q = action_session(obj.finish())
+            let cancel = opt && (loss == "pointer" || loss == "blur")
+            assert tracked_flag(q,"pause") != cancel
+            assert tracked_flag(q,"cancelDrag") == cancel
+        }
+    }
+}
+
 test "page actions let a modal own controls without stopping simulation" {
     let q = std.json.Value.parse("{\"mode\":\"session\",\"phase\":\"playing\",\"ready\":true,\"focused\":true,\"modal\":true,\"time\":301,\"previous\":1,\"eyes\":true}") catch { _ => { assert false; return } }
     let p = page_action(q)
@@ -220,7 +252,7 @@ test "page actions apply the XR gesture deadline and half open bounds" {
 }
 
 test "page actions allow only opted in temporary drags to cancel on capture loss" {
-    let ask = std.json.Value.parse("{\"mode\":\"cursor\",\"request\":{\"mode\":\"captured\",\"untilRelease\":2,\"cancelOnLoss\":true}}") catch { _ => { assert false; return } }
+    let ask = std.json.Value.parse("{\"mode\":\"cursor\",\"request\":{\"mode\":\"captured\",\"untilRelease\":2,\"onLoss\":\"cancelDrag\"}}") catch { _ => { assert false; return } }
     assert tracked_flag(page_action(ask),"cancelOnLoss")
     for loss in ["pointer", "blur", "hidden", "pad"] {
         for temporary in [false, true] {

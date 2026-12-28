@@ -93,11 +93,12 @@ let sentControls='',cursorDefault='visible',cursorPreference
 let releasedAt=-Infinity
 const cursor=new PlayCursor(surface,{
   lost(policy){
-    if(deviceState({loss:'pointer',...policy}).pause){
+    const plan=deviceState({loss:'pointer',...policy})
+    if(plan.pause){
       releasedAt=performance.now()
       events.length=0
       change('paused')
-    }else if(policy.temporary){
+    }else if(plan.cancelDrag){
       // Drop held device state and cancel the interface gesture. A late
       // physical button-up must not complete the interrupted drag.
       events.length=0

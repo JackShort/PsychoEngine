@@ -30,7 +30,7 @@ function handle(e, s, u) {
     if (u.game.phase === "paused") command("resume")
   }
   if (e.action === "cancel" && e.detail.button === 2)
-    command("cursor", {mode:"captured", untilRelease:2, cancelOnLoss:true})
+    command("cursor", {mode:"captured", untilRelease:2, onLoss:"cancelDrag"})
   if (e.action === "normal" && e.detail.button === 2)
     command("cursor", {mode:"captured", untilRelease:2})
   if (e.action === "always" && e.detail.button === 2)

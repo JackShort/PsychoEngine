@@ -1,6 +1,4 @@
 /// Who has the mouse, without a window.
-///
-/// Not compiled yet.
 namespace pe_player_desktop
 
 test "a game has the mouse only while it is played" {
@@ -66,4 +64,45 @@ test "viewport drag tracks virtual position until its own release" {
     assert c.drag_by(2.0, 1.0) is .None
     let (no_end, _) = c.end_drag(2i64)
     assert no_end is .None && c.locked
+}
+
+test "drag loss option requires a temporary capture" {
+    let yes = std.json.Value.parse(r#"{"untilRelease":2,"onLoss":"cancelDrag"}"#)?
+    assert temporary_capture(.Some(.Captured),yes) is .Ok(.Some((2i64,true)))
+    assert temporary_capture(.Some(.Hidden),yes) is .Err(_)
+    assert temporary_capture(.None,yes) is .Err(_)
+    let normal = std.json.Value.parse(r#"{"untilRelease":4}"#)?
+    assert temporary_capture(.Some(.Captured),normal) is .Ok(.Some((4i64,false)))
+    for text in [
+        r#"{"onLoss":"cancelDrag"}"#,
+        r#"{"untilRelease":2,"onLoss":"cancelDrag","persist":true}"#,
+        r#"{"untilRelease":5,"onLoss":"cancelDrag"}"#,
+        r#"{"untilRelease":2.5,"onLoss":"cancelDrag"}"#,
+        r#"{"untilRelease":2,"onLoss":null}"#,
+        r#"{"untilRelease":2,"onLoss":"ignore"}"#
+    ] {
+        let d = std.json.Value.parse(text)?
+        assert temporary_capture(.Some(.Captured),d) is .Err(_)
+    }
+}
+
+test "drag loss is scoped to the current button capture" {
+    let c = MouseHold.new(.Hidden)
+    let _ = c.follow(true)
+    c.observe("pointerdown", 2i64, 7i64, 34.0, 18.0)
+    assert c.drag(2i64,true) is .Some(_) && c.cancels_on_blur()
+    assert c.follow(false) == .Some(pe.ffi.sdl3.CURSOR_VISIBLE)
+    assert !c.locked && !c.cancels_on_blur() && c.held is .None
+    let (end,_) = c.end_drag(2i64)
+    assert end is .None
+    assert c.follow(true) == .Some(pe.ffi.sdl3.CURSOR_HIDDEN)
+    c.observe("pointerdown", 2i64, 7i64, 34.0, 18.0)
+    assert c.drag(2i64) is .Some(_) && !c.cancels_on_blur()
+    let _ = c.end_drag(2i64)
+    c.observe("pointerdown", 2i64, 7i64, 34.0, 18.0)
+    assert c.drag(2i64,true) is .Some(_) && c.cancels_on_blur()
+    let _ = c.end_drag(2i64)
+    assert c.set_mode(.Captured) == .Some(pe.ffi.sdl3.CURSOR_CAPTURED)
+    assert c.locked && !c.cancels_on_blur()
+    assert c.drag(2i64,true) is .None && !c.cancels_on_blur()
 }

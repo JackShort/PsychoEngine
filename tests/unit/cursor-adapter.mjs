@@ -114,6 +114,19 @@ for(const reason of ['cancel','denied','lost','paused']){
   d.sync(true)
   assert(!d.locked)
 }
+// A temporary lease must never change the next request's loss policy.
+d.set('visible')
+d.sync(true)
+d.press(down);d.arm(down);d.drag(2,true);acquire()
+assert.equal(d.restore.cancelOnLoss,true)
+doc.exitPointerLock()
+assert.equal(d.restore,null)
+assert.equal(d.read().mode,'visible')
+d.sync(true)
+d.press(down);d.arm(down);d.drag(2);acquire()
+assert.equal(d.restore.cancelOnLoss,false)
+d.endDrag(2)
+d.release()
 dragSession.abort()
 console.log('Held viewport drag, unbounded motion and restoration passed')
 
@@ -130,19 +143,28 @@ assert.equal(blocked.elapsed,.2)
 assert.equal(ask('session',{...controls,opening:true}).elapsed,0)
 assert.equal(ask('session',{...controls,loss:'blur',capturing:true}).pause,true)
 assert.equal(ask('session',{phase:'replay',loss:'hidden'}).pause,true)
+const temporary=ask('cursor',{request:{mode:'captured',untilRelease:2,onLoss:'cancelDrag'}})
+assert.deepEqual(temporary,{drag:2,cancelOnLoss:true})
+for(const loss of ['pointer','blur','pad','hidden']){
+  const plan=ask('session',{...controls,loss,capturing:true,...temporary})
+  const cancel=['pointer','blur'].includes(loss)
+  assert.equal(plan.cancelDrag,cancel)
+  assert.equal(plan.pause,!cancel)
+}
+assert.match(ask('cursor',{request:{mode:'captured',onLoss:'cancelDrag'}}).error,/temporary/)
 const dragPolicy={temporary:true,cancelOnLoss:true}
 for(const loss of ['pointer','blur']){
   const fields={...controls,loss,capturing:true}
   assert.equal(ask('session',fields).pause,true)
   assert.equal(ask('session',{...fields,temporary:true}).pause,true)
-  assert.equal(ask('session',{...fields,cancelOnLoss:true}).pause,true)
+  assert.equal(ask('session',{...fields,temporary:false,cancelOnLoss:true}).pause,true)
   assert.equal(ask('session',{...fields,...dragPolicy}).pause,false)
   assert.equal(ask('session',{...fields,...dragPolicy,hidden:true}).pause,true)
 }
 for(const loss of ['pad','hidden'])assert.equal(ask('session',{...controls,loss,...dragPolicy}).pause,true)
 const losses=[]
 const camera=new PlayCursor(surface,{lost(policy){losses.push(policy)}})
-const request=ask('cursor',{request:{mode:'captured',untilRelease:2,cancelOnLoss:true}})
+const request=temporary
 assert.deepEqual(request,{drag:2,cancelOnLoss:true})
 camera.sync(true)
 for(const mode of ['visible','hidden']){

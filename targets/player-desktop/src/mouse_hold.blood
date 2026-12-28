@@ -3,7 +3,7 @@
 /// A game asks for one of three ways in `play.controls.cursor`. It gets the mouse only while it is
 /// played in a window that has the keyboard, and gives it back at once when that ends.
 /// Also supports temporary unbounded viewport drag capture (`command("cursor", {mode:"captured",
-/// untilRelease: button})`). A drag may opt into `cancelOnLoss: true` to resume ordinary
+/// untilRelease: button})`). A drag may opt into `onLoss: "cancelDrag"` to resume ordinary
 /// pointer input when interrupted, without leaving gameplay.
 namespace pe_player_desktop
 
@@ -67,6 +67,27 @@ pub fn parse_cursor_mode_name(s: str, default_mode: world.CursorMode) -> Option<
     else if s == "hidden" { .Some(.Hidden) }
     else if s == "captured" { .Some(.Captured) }
     else { .None }
+}
+
+/// A cursor command can opt into cancelling just the drag on focus loss.
+fn temporary_capture(mode: Option<world.CursorMode>, data: std.json.Value) -> Result<Option<(i64,bool)>,str> {
+    let requested = data.get_view("untilRelease")
+    let button = match requested { .Some(v) => v.as_i64() ?? -1i64, _ => -1i64 }
+    let valid = mode == .Some(.Captured) && !interface.j_get_flag(data,"persist") && button >= 0i64 && button <= 4i64
+    if data.get_view("onLoss") is .Some(_) {
+        if valid && interface.j_get_str(data,"onLoss") == .Some("cancelDrag") {
+            return .Ok(.Some((button,true)))
+        }
+        return .Err("Expected onLoss cancelDrag with temporary mouse capture")
+    }
+    if requested is .None { return .Ok(.None) }
+    if !valid { return .Err("Expected temporary mouse capture with button 0 through 4") }
+    .Ok(.Some((button,false)))
+}
+
+fn MouseHold.cancels_on_blur(h: MouseHold) -> bool {
+    if h.locked && h.restore is .Some(r) { return r.cancel_on_loss }
+    false
 }
 
 pub fn MouseHold.actual_name(h: MouseHold) -> str {
@@ -143,8 +164,7 @@ pub fn MouseHold.end_drag(mut h: MouseHold, button: i64) -> (Option<DragHold>, O
 
 /// A new, persistent capture supersedes the temporary drag, including its opt-in.
 fn MouseHold.pause_on_loss(h: MouseHold) -> bool {
-    if h.restore is .Some(prior) && prior.cancel_on_loss { return false }
-    h.locked
+    h.locked && !h.cancels_on_blur()
 }
 
 /// What the system has to be asked for now, if anything. It is asked once each time the game gets the mouse.
