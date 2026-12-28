@@ -75,6 +75,96 @@ pub fn host_dylib_ext() -> str {
     }
 }
 
+pub fn host_exe_ext() -> str {
+    if std.os.target_os() == 2u8 { ".exe" } else { "" }
+}
+
+priv fn normalize_slashes(path: str) -> str {
+    let b: [u8] = path
+    let has_bs = false
+    for c in b {
+        if c == 92u8 { has_bs = true; break }
+    }
+    if !has_bs { return path.clone() }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for c in b { out.push_byte(if c == 92u8 { 47u8 } else { c }) }
+    out.into_str_lossy()
+}
+
+/// Returns the host temporary directory (`TMPDIR` / `TEMP` / `TMP`), falling back to `"/tmp"`.
+pub fn temp_dir() -> str needs { std.sys.Env } {
+    for key in ["TMPDIR", "TEMP", "TMP"] {
+        if std.sys.Env.var(key) is .Some(v) && !v.is_empty() {
+            let clean = normalize_slashes(v)
+            let b: [u8] = clean
+            let end = b.len()
+            while end > 1u64 && b[end - 1u64] == 47u8 {
+                if end == 3u64 && b[1u64] == 58u8 { break }
+                end -= 1u64
+            }
+            return if end == b.len() { clean } else { clean[0u64..end].clone() }
+        }
+    }
+    "/tmp"
+}
+
+priv fn env_key_eq(a: str, b: str, fold_ascii: bool) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() { return false }
+    for i in 0u64..ab.len() {
+        let ca = ab[i]
+        let cb = bb[i]
+        if ca == cb { continue }
+        if fold_ascii {
+            let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+            let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+            if la == lb { continue }
+        }
+        return false
+    }
+    true
+}
+
+/// Builds a `std.sys.Command` for `program` with environment `overrides` applied directly via
+/// `Command.env` (inheriting the host environment cleanly on Windows, macOS, and Linux without
+/// shelling through `/usr/bin/env`).
+priv fn command_with_env(program: str, overrides: [(str, str)]) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command(program)
+    if overrides.len() == 0u64 { return cmd }
+    let needs_override = false
+    for (k, v) in overrides {
+        if k.is_empty() { continue }
+        if std.sys.Env.var(k) != .Some(v.clone()) {
+            needs_override = true
+            break
+        }
+    }
+    if !needs_override { return cmd }
+    let fold = std.os.target() is .Windows
+    let env_entries = Vec.new<str>()
+    for (k, v) in std.sys.Env.vars() {
+        if k.is_empty() || k.contains("=") { continue }
+        let replaced = false
+        for (ok, _) in overrides {
+            if !ok.is_empty() && env_key_eq(k, ok, fold) {
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            env_entries.push("${k}=${v}")
+        }
+    }
+    for (ok, ov) in overrides {
+        if !ok.is_empty() {
+            env_entries.push("${ok}=${ov}")
+        }
+    }
+    cmd.env = .Some(move env_entries)
+    cmd
+}
+
 /// Raise it when the wrapper or the flags of the compiler change, so that no older artifact is used.
 priv const WRAPPER_VERSION: u64 = 2u64
 
@@ -196,11 +286,13 @@ pub fn venom_toolchain() -> (str, str) needs { std.sys.Env } {
     let set = |name: str| -> Option<str> {
         match std.sys.Env.var(name) { .Some(v) if v.len() > 0u64 => .Some(v), _ => .None }
     }
+    let exe = host_exe_ext()
     if set("PE_INSTALLED_TOOLCHAIN") is .Some(runtime) && set("VENOM_BIN") is .None {
-        return ("${runtime}/sdk", set("BLOOD_STD_STORE") ?? "${runtime}/std-store")
+        return ("${runtime}/sdk${exe}", set("BLOOD_STD_STORE") ?? "${runtime}/std-store")
     }
-    let home = "${std.sys.Env.var("HOME") ?? ""}/.blood/toolchains/$VENOM_TOOLCHAIN"
-    (set("VENOM_BIN") ?? "$home/venom", set("BLOOD_STD_STORE") ?? "$home/std-store")
+    let user_home = set("HOME") ?? set("USERPROFILE") ?? ""
+    let home = "${normalize_slashes(user_home)}/.blood/toolchains/$VENOM_TOOLCHAIN"
+    (set("VENOM_BIN") ?? "$home/venom${exe}", set("BLOOD_STD_STORE") ?? "$home/std-store")
 }
 
 /// The paths that the caller chose, or those of [[venom_toolchain]] where it chose none.
@@ -309,13 +401,10 @@ priv fn CompilePlan.build(
     // 4. Invoke Venom compiler (`--emit cdylib --release --fp-strict --fuel --rt-prefix pe_scr_<hash>`)
     let (compiler_bin, std_store) = chosen_toolchain(opts.compiler_bin, opts.std_store)
     let rt_prefix = "pe_scr_${short_hex(plan.key, 12u64)}"
-    // Beside its place first, so that nobody finds half of it.
-    let part = "${plan.artifact_path}.part"
+    // Beside its place first, so that nobody finds half of it (keeping the native dylib extension for Windows linkers).
+    let part = "${opts.cache_dir}/artifacts/.part-${plan.key}${host_dylib_ext()}"
     let cmd = if std_store.len() > 0u64 {
-        let c = std.sys.command("/usr/bin/env")
-        std.sys.arg(mut c, "BLOOD_STD_STORE=${std_store}")
-        std.sys.arg(mut c, compiler_bin)
-        c
+        command_with_env(compiler_bin, [("BLOOD_STD_STORE", std_store)])
     } else {
         std.sys.command(compiler_bin)
     }
