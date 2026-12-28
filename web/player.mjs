@@ -6507,6 +6507,181 @@ export function rumbleEffect(strong = 0, weak = 0, ticks = 1) {
 
 // The browser batches a poll of Gamepad objects and marshals device events.
 // Queue, seat, look and haptic state all live in the same player as the keyboard.
+// The page already has an instance of the worker's player for input. Display
+// measurements use that instance and a reusable numeric transfer buffer.
+export class DisplayPolicy {
+  static settings(request) {
+    return JSON.parse(decodePlayerText(runTwoPhase('pe_display_settings', toU8(request), [])))
+  }
+  static quantize(value, width, height, floor, ceiling) {
+    const { exports: e } = requireWasm()
+    return guardWasmCall(() => e.pe_quantize_scale(value, width, height, floor, ceiling))
+  }
+  constructor(kind) {
+    const { exports: e } = requireWasm()
+    this._e = e
+    this._kind = kind
+    this._slot = { ptr: 0, cap: 0 }
+    this._handle = guardWasmCall(() => e['pe_' + kind + '_open']())
+    if (!this._handle) throw Error('Could not allocate the display policy')
+  }
+  call(name, ...args) {
+    const fn = this._e['pe_' + this._kind + '_' + name]
+    return guardWasmCall(() => fn(this._handle, ...args))
+  }
+  read(name, gpu, ...args) {
+    const e = this._e, slot = this._slot
+    const n = gpu?.length || 0
+    const count = 32
+    growScratch(e, slot, (n + count) * 8)
+    if (n) new Float64Array(e.memory.buffer, slot.ptr, n).set(gpu)
+    const result = slot.ptr + n * 8
+    const input = gpu ? [slot.ptr, n] : []
+    if (!this.call(name, ...args, ...input, result, count)) throw Error('Display policy failed: ' + name)
+    return new Float64Array(e.memory.buffer, result, count)
+  }
+  free() {
+    if (!this._handle) return
+    this.call('close')
+    freeBytes(this._e, this._slot.ptr, this._slot.cap)
+    this._handle = 0n
+    this._slot = { ptr: 0, cap: 0 }
+  }
+}
+
+// Browser assets stay transferable. Only scheduling metadata crosses the
+// boundary, through a reusable buffer owned by this worker.
+export class StreamPolicy {
+  constructor() {
+    this.e = requireWasm().exports
+    this.slot = { ptr: 0, cap: 0 }
+  }
+  free() {
+    freeBytes(this.e, this.slot.ptr, this.slot.cap)
+    this.slot = { ptr: 0, cap: 0 }
+  }
+  rows(n, Type = Float64Array) {
+    growScratch(this.e, this.slot, n * Type.BYTES_PER_ELEMENT)
+    return new Type(this.e.memory.buffer, this.slot.ptr, n)
+  }
+  catalogue(layers, resident, low) {
+    const n = layers.length
+    if (!n) return []
+    const input = this.rows(n * 10)
+    for (let i = 0; i < n; i++) {
+      const l = layers[i], at = i * 4
+      input[at] = l.slot
+      input[at + 1] = l.reliefMap ?? -1
+      input[at + 2] = l.detailEdge || 0
+      input[at + 3] = resident?.[l.slot] || 0
+    }
+    const count = guardWasmCall(() => this.e.pe_stream_catalogue(low, this.slot.ptr, n * 10))
+    if (count < 0) throw Error('Invalid stream catalogue')
+    const out = this.rows(n * 10), queue = []
+    for (let i = 0; i < count; i++) {
+      const at = n * 4 + i * 3, l = layers[out[at]]
+      queue.push({slot:l.slot, edge:out[at+1], extra:!!out[at+2], flags:l.flags, early:l.loadEarly})
+    }
+    return queue
+  }
+  material(queue, demand, allow, reading, bases, visibleOnly) {
+    if (!queue.length) return -1
+    const rows = this.rows(queue.length * 6)
+    for (let i = 0; i < queue.length; i++) {
+      const l = queue[i], at = i * 6
+      rows[at] = l.slot
+      rows[at+1] = l.flags || 0
+      rows[at+2] = +!!l.early
+      rows[at+3] = +!!l.extra
+      rows[at+4] = demand?.[l.slot] || 0
+      rows[at+5] = +!!bases?.includes(l.slot)
+    }
+    return guardWasmCall(() => this.e.pe_stream_material(allow, reading, visibleOnly, this.slot.ptr, rows.length))
+  }
+  goals(queue, layers, goals, jobs, failed) {
+    const n = queue.length, total = n + layers.length
+    if (!total) return queue
+    const input = this.rows(total * 5)
+    for (let i = 0; i < total; i++) {
+      const l = i < n ? queue[i] : layers[i-n], at = i * 5
+      input[at] = l.slot
+      input[at+1] = +!!l.extra
+      input[at+2] = goals[l.slot] || 0
+      input[at+3] = l.detailEdge || 0
+      input[at+4] = +(jobs.has(l.slot) || failed.has('mat:'+l.slot+'-'+l.detailEdge))
+    }
+    const ok = guardWasmCall(() => this.e.pe_stream_goals(n, this.slot.ptr, total * 5))
+    if (!ok) throw Error('Invalid material goals')
+    const out = this.rows(total * 5), next = []
+    for (let i = 0; i < total; i++) {
+      if (!out[i*5+4]) continue
+      const edge = out[i*5+2]
+      if (i < n) {
+        const l = queue[i]
+        if (l.extra) { l.file ??= l.edge; l.edge = edge }
+        next.push(l)
+      } else {
+        const l = layers[i-n]
+        next.push({slot:l.slot,edge,file:l.detailEdge,extra:true,flags:l.flags,early:l.loadEarly})
+      }
+    }
+    return next
+  }
+  readiness(low, layers, resident, goals, failed) {
+    if (!layers.length) return {ready:0,total:0}
+    const input = this.rows(layers.length * 6)
+    for (let i = 0; i < layers.length; i++) {
+      const l = layers[i], at = i * 6
+      input[at] = +!!l.loadEarly
+      input[at+1] = l.detailEdge || 0
+      input[at+2] = resident?.[l.slot] || 0
+      input[at+3] = goals?.[l.slot] || 0
+      input[at+4] = +failed.has('mat:'+l.slot+'-256')
+      input[at+5] = +failed.has('mat:'+l.slot+'-'+(l.detailEdge || 512))
+    }
+    const ok = guardWasmCall(() => this.e.pe_stream_ready(low, !!goals?.length, this.slot.ptr, input.length))
+    if (!ok) throw Error('Invalid opening material state')
+    const [ready,total,count] = this.rows(3)
+    return {ready,total,...(count && {failed:count})}
+  }
+  opening(active, queue, reading, complete) {
+    const n = reading.length + complete.length
+    const input = this.rows(n + queue.length * 3)
+    let i = 0
+    for (const l of reading) input[i++] = l.edge
+    for (const l of complete) input[i++] = l.edge || 0
+    for (const l of queue) {
+      input[i++] = +!!l.early
+      input[i++] = +!!l.extra
+      input[i++] = l.edge
+    }
+    return guardWasmCall(() => this.e.pe_stream_opening(active, n, this.slot.ptr, i))
+  }
+  pages(requests, capacity, held, failed, file) {
+    const n = requests.length
+    if (!n) return []
+    const input = this.rows(n * 4, Uint32Array)
+    for (let i = 0; i < n; i++) {
+      const id = requests[i], at = i * 4
+      input[at] = id
+      input[at+1] = +held.has(id)
+      input[at+2] = +failed.has(id)
+      input[at+3] = +!!file(id)
+    }
+    const ok = guardWasmCall(() => this.e.pe_stream_pages(capacity, this.slot.ptr, n * 4))
+    if (!ok) throw Error('Invalid page requests')
+    const out = this.rows(n * 4, Uint32Array), ids = []
+    for (let i = 0; i < n; i++) if (out[i*4+3]) ids.push(out[i*4])
+    return ids
+  }
+  evict(cache, cached, limit) {
+    const sizes = this.rows(cache.size)
+    let n = 0
+    for (const bytes of cache.values()) sizes[n++] = bytes.byteLength
+    return guardWasmCall(() => this.e.pe_stream_evict(cached, limit, this.slot.ptr, n))
+  }
+}
+
 export class InputRules {
   constructor() {
     this._e = requireWasm().exports

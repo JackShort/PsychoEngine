@@ -92,6 +92,26 @@ def run_venom_tier(args, base_env):
     return False
 
 
+def prepare_player(env):
+    """Reuse the current non-threaded client. Build it once before Node fans out."""
+    import wasm_stage
+    target = ROOT / "target" / "client"
+    binary = target / "player_bg.wasm"
+    adapter = target / "player.js"
+    if binary.is_file() and adapter.is_file():
+        built = binary.stat().st_mtime_ns
+        sources = [ROOT / "pkg", ROOT / "targets" / "player-web"]
+        sources += [ROOT / "packages" / item for item in wasm_stage.PACKAGES]
+        sources += [ROOT / "plugins" / item for item in wasm_stage.PLUGINS]
+        scripts = ["venom.pin", "wasm.sh", "wasm_stage.py"]
+        current = all((ROOT / "scripts" / name).stat().st_mtime_ns <= built for name in scripts)
+        if current and adapter.read_bytes() == (ROOT / "web" / "player.mjs").read_bytes():
+            if all(p.stat().st_mtime_ns <= built for root in sources for p in root.rglob("*.blood")):
+                return 0
+    command = ["sh", "scripts/wasm.sh", "web"]
+    return subprocess.call(command, env={**env, "PE_WEB_THREADS": "0"}, cwd=ROOT)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -110,7 +130,10 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Print commands without executing.")
     parser.add_argument("--fail-fast", action="store_true", help="Stop on first failure.")
     parser.add_argument("--timeout", type=int, default=180, help="Per-test timeout in seconds.")
+    parser.add_argument("--prepare-player", action="store_true", help="Ensure the browser test player is built, then exit.")
     args = parser.parse_args()
+    if args.prepare_player:
+        return prepare_player(os.environ)
 
     tiers = args.tier or ["unit-node", "unit-py"]
     run_venom = "venom" in tiers
@@ -141,6 +164,9 @@ def main():
         return 2
 
     base_env = release_env.tool_environment(os.environ)
+    if not args.dry_run and any(meta["tier"] == "unit-node" and "wasm-player" in meta["requires"] for _, meta in entries):
+        if prepare_player(base_env):
+            return 1
     passed = partly = 0
     failed = []
     start_all = time.monotonic()

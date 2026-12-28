@@ -1,0 +1,64 @@
+namespace pe_player_web
+
+priv fn display_fixture(first: u64, cost: f64) -> [f64; 384] {
+    let rows = [0.0f64; 384]
+    for i in 0u64..32u64 {
+        rows[i * 12u64] = (first + i).to_f64()
+        rows[i * 12u64 + 1u64] = cost
+    }
+    rows
+}
+
+test "A fast GPU can raise browser cadence without counting stale timestamps twice" {
+    let h = pe_cadence_open()
+    let out = [0.0f64; 32]
+    for i in 0u64..32u64 { let _ = pe_cadence_scan(h, if i == 12u64 { 24.0 } else { 1000.0 / 120.0 }) }
+    assert pe_cadence_feedback(h, 32.0, display_fixture(1u64, 4.0), mut out)
+    assert out[0] == 120.0 && out[2] == 2.0
+    assert pe_cadence_feedback(h, 32.0, display_fixture(1u64, 36.0), mut out)
+    assert out[0] == 120.0 && out[2] == 0.0
+    assert pe_cadence_feedback(h, 64.0, display_fixture(33u64, 36.0), mut out)
+    assert out[0] == 120.0
+    assert pe_cadence_feedback(h, 96.0, display_fixture(65u64, 36.0), mut out)
+    assert out[0] == 60.0 && out[2] == 1.0
+    assert pe_cadence_due(h, 1000.0, false, false)
+    assert !pe_cadence_due(h, 1001.0, false, false)
+    assert pe_cadence_due(h, 1002.0, false, true)
+    assert pe_cadence_due(h, 45000.0, true, false)
+    assert !pe_cadence_due(h, 45001.0, true, false)
+    assert pe_cadence_close(h)
+}
+
+test "Resolution recovers after two low-gain windows and remembers that load" {
+    let h = pe_scale_open()
+    let out = [0.0f64; 32]
+    assert pe_scale_update(h, 32.0, 16777216.0, 384.0, 1048576.0, 0.0, false,
+        0.0, 0.0, false, 60.0, 1920.0, 1080.0, display_fixture(1u64, 40.0), mut out)
+    assert out[0] == 0.5 && out[23] == 3.0
+    assert pe_scale_update(h, 64.0, 16777216.0, 384.0, 1048576.0, 0.0, false,
+        0.0, 0.0, false, 60.0, 1920.0, 1080.0, display_fixture(33u64, 40.0), mut out)
+    assert out[0] == 0.5
+    assert pe_scale_update(h, 96.0, 16777216.0, 384.0, 1048576.0, 0.0, false,
+        0.0, 0.0, false, 60.0, 1920.0, 1080.0, display_fixture(65u64, 40.0), mut out)
+    assert out[0] == 0.88 && out[23] == 6.0 && out[24] == 0.0
+    assert pe_scale_update(h, 128.0, 16777216.0, 384.0, 1048576.0, 0.0, false,
+        0.0, 0.0, false, 60.0, 1920.0, 1080.0, display_fixture(97u64, 40.0), mut out)
+    assert out[0] == 0.88 && out[23] == 0.0
+    assert out[8] == 40.0 && out[9] == 40.0
+    assert pe_scale_close(h)
+}
+
+test "Fixed rendering stays fixed and a separately budgeted pool uses its own limit" {
+    let h = pe_scale_open()
+    let out = [0.0f64; 32]
+    assert pe_scale_configure(h, true, true, 0.0, 1.2, 0.0, true, mut out)
+    assert pe_scale_update(h, 32.0, 16777216.0, 384.0, 1048576.0, 0.0, false,
+        0.0, 0.0, false, 60.0, 1920.0, 1080.0, display_fixture(1u64, 50.0), mut out)
+    assert out[0] == 1.2 && out[15] == 0.0
+    assert pe_scale_configure(h, true, true, 0.0, 0.0, 0.0, true, mut out)
+    assert pe_scale_update(h, 1.0, 16.0, 64.0, 1.0, 2048.0, true, 512.0, 32.0,
+        true, 0.0, 640.0, 480.0, [], mut out)
+    assert out[0] == 0.58 && out[23] == 1.0
+    assert out[11] == 512.0 && out[13] == 1.0 && out[14] == 0.0
+    assert pe_scale_close(h)
+}

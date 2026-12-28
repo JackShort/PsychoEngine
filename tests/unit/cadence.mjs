@@ -1,3 +1,4 @@
+import '../runtime/display-player.mjs'
 import {test} from 'node:test'
 import {strict as check} from 'node:assert'
 import {Cadence} from '../../web/resolution.mjs'

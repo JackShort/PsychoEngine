@@ -1,3 +1,5 @@
+import {StreamPolicy} from '../runtime/display-player.mjs'
+const streamPolicy=new StreamPolicy()
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
@@ -14,7 +16,7 @@ function worker(materials,quality='standard'){
   const demand=new Float32Array(128)
   return vm.runInNewContext(runtime.slice(start,end)+`
     ;({reset:queueMaterials,next:nextMaterial,get size(){return materialRequests.length},demand})
-  `,{materialRequests:[],quality,skyMap:null,backgroundRequest:false,renderer:{materialDemand:()=>demand},scenery:{materials},demand})
+  `,{streamPolicy,materialRequests:[],quality,skyMap:null,backgroundRequest:false,renderer:{materialDemand:()=>demand},scenery:{materials},demand})
 }
 function pooled(materials){
   const goals=new Uint32Array(128),failed=new Map()
@@ -24,7 +26,7 @@ function pooled(materials){
     ;({reset:queueMaterials,follow:followGoals,early:earlyMaterials,jobs:detailJobs,
        take(slot){materialRequests=materialRequests.filter(r=>!(r.extra&&r.slot===slot))},
        queue:()=>JSON.stringify(materialRequests.map(r=>[r.slot,r.edge,r.file??null]))})
-  `,{materialRequests:[],quality:'standard',skyMap:null,backgroundRequest:false,renderer,failedDetails:failed,scenery:{materials}}))
+  `,{streamPolicy,materialRequests:[],quality:'standard',skyMap:null,backgroundRequest:false,renderer,failedDetails:failed,scenery:{materials}}))
 }
 test('dispatch follows camera changes and stays behind resident detail',()=>{
   const layers=[{slot:17,flags:32},{slot:0,flags:0},{slot:8,flags:32,detailEdge:2048},
@@ -106,6 +108,7 @@ test('connection and device recovery query the new coarse map before dispatch',a
     const connected=[]
     const low=quality==='compact'||quality==='mobile'
     const context={
+      streamPolicy,
       self:{},pipelineBatch:()=>undefined,quality,rendererOptions:undefined,manifest:{renderer:'spatial'},scenery:{materials},materialRequests:[],mustRefresh:false,
       nextGeneration:()=>1,loadGeneration:1,held:new Set(),failed:new Set(),complete:[],
       output:{},g:{},base:null,coarseMaterials:{19:64,81:256,7:64},
@@ -139,7 +142,7 @@ test('connection and device recovery query the new coarse map before dispatch',a
 test('standard, high and ultra worlds with a matching base request a background, including after recovery',()=>{
   for(const quality of ['mobile','compact','standard','high','ultra']){
     const full=quality!=='compact'&&quality!=='mobile'
-    const context={quality,scenery:{materials:[],backgroundWidth:4096},
+    const context={streamPolicy,quality,scenery:{materials:[],backgroundWidth:4096},
       skyMap:new Uint8Array([1]),backgroundRequest:false,materialRequests:[]}
     const reset=vm.runInNewContext(runtime.slice(start,end)+'\n;queueMaterials',context)
     reset()
@@ -160,7 +163,7 @@ test('decode worker pool scales with hardwareConcurrency up to 8 while compact/m
   const decEnd=runtime.indexOf('function prepare(',decStart)
   assert(decStart>=0&&decEnd>decStart)
   const run=(quality,cores)=>vm.runInNewContext(runtime.slice(decStart,decEnd)+';maxDecoders()',{
-    reduced:()=>quality==='compact'||quality==='mobile',
+    streamPolicy,reduced:()=>quality==='compact'||quality==='mobile',
     globalThis:{navigator:cores===undefined?undefined:{hardwareConcurrency:cores}}
   })
   assert.equal(run('mobile',16),1)
@@ -221,6 +224,7 @@ test('a renderer that loses its device ends its own attempt before another start
   const sent=[],warned=[]
   const make=connect=>{
     const context={
+      streamPolicy,
       self:{},pipelineBatch:()=>undefined,quality:'standard',rendererOptions:undefined,manifest:{},scenery:{},opened:false,output:{},g:{},now:()=>clock,
       send:(type,data)=>sent.push({type,...data}),console:{warn:text=>warned.push(text)},message:e=>String(e?.message||e),
       setTimeout,setInterval:f=>{tick=f;return 1},clearInterval(){stopped++},Renderer:{connect},
@@ -283,6 +287,7 @@ test('two failed starts blame the graphics settings only where no adapter was of
   const report=async({errors,seen=false,offered,opened=false})=>{
     let reason
     const context={
+      streamPolicy,
       self:{navigator:{gpu:{requestAdapter:async()=>{if(offered instanceof Error)throw offered;return offered??null}}}},
       performance,g:{tick:()=>0},opened,adapterSeen:seen,recoveryCount:0,lastLoss:-Infinity,suspended:false,quality:'standard',lossDelay:0,pause:async()=>{},
       message:e=>String(e?.message||e),console:{warn(){}},progress(){},checkpoint(){},saveOpening:{leave(){}},

@@ -1,3 +1,4 @@
+import '../runtime/display-player.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {pacingSummary,passOverlapSummary} from '../runtime/profile.mjs'

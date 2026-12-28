@@ -1,0 +1,246 @@
+/// The renderer measures demand and owns texture pools. These page-worker
+/// decisions turn demand and in-flight operations into asset requests. File
+/// handles, transfer buffers and WebGPU calls remain on the browser side.
+namespace pe_player_web
+
+@export("pe_stream_decoders")
+pub fn pe_stream_decoders(reduced: bool, cores: u32) -> u32 {
+    if reduced { 1u32 } else { std.num.min(8u32, std.num.max(2u32, cores >> 1u32)) }
+}
+
+@export("pe_stream_background")
+pub fn pe_stream_background(reduced: bool, available: bool) -> bool { available && !reduced }
+
+/// One source tuple [slot, relief slot, detail edge, resident edge] followed
+/// by space for two [source index, desired edge, detail] requests per layer.
+/// Stable catalogue order breaks ties, but colour always precedes its relief.
+@export("pe_stream_catalogue")
+pub fn pe_stream_catalogue(reduced: bool, mut rows: [f64]) -> i32 {
+    if rows.len() % 10u64 != 0u64 { return -1i32 }
+    let n = rows.len() / 10u64
+    let edge = if reduced { 256.0f64 } else { 512.0f64 }
+    let relief = std.Set.with_capacity<u32>(n)
+    let count = 0u64
+    for i in 0u64..n {
+        let at = i * 4u64
+        if rows[at + 1u64] >= 0.0 { let _ = relief.insert(rows[at + 1u64].to_u32()) }
+        if rows[at + 3u64] < edge {
+            let dst = n * 4u64 + count * 3u64
+            rows[dst] = i.to_f64()
+            rows[dst + 1u64] = edge
+            rows[dst + 2u64] = 0.0
+            count += 1u64
+        }
+    }
+    if reduced { return count.to_i32() }
+    for pass in 0u64..2u64 {
+        for i in 0u64..n {
+            let at = i * 4u64
+            let detail = rows[at + 2u64]
+            if detail <= 0.0 || rows[at + 3u64] >= detail { continue }
+            if relief.contains(rows[at].to_u32()) != (pass == 1u64) { continue }
+            let dst = n * 4u64 + count * 3u64
+            rows[dst] = i.to_f64()
+            rows[dst + 1u64] = detail
+            rows[dst + 2u64] = 1.0
+            count += 1u64
+        }
+    }
+    count.to_i32()
+}
+
+/// [slot, flags, load early, detail, projected coverage, base in flight].
+/// Re-evaluate coverage at dispatch. A queued base always owns its slot
+/// before detail, independently of the slot's position in the catalogue.
+@export("pe_stream_material")
+pub fn pe_stream_material(allow_detail: bool, reading_detail: bool, visible_only: bool, rows: [f64]) -> i32 {
+    if rows.len() % 6u64 != 0u64 { return -1i32 }
+    let n = rows.len() / 6u64
+    let bases = std.Set.with_capacity<u32>(n)
+    for i in 0u64..n {
+        let at = i * 6u64
+        if rows[at + 3u64] != 0.0 { continue }
+        if visible_only {
+            if rows[at + 2u64] != 0.0 || rows[at + 1u64].to_u32() & 32u32 == 0u32 ||
+                rows[at + 4u64] > 0.0 { return i.to_i32() }
+        } else { let _ = bases.insert(rows[at].to_u32()) }
+    }
+    if visible_only { return -1i32 }
+    let best = -1i32
+    let tier = -1i32
+    let score = -1.0f64
+    let category = -1i32
+    let waiting = false
+    for i in 0u64..n {
+        let at = i * 6u64
+        let flags = rows[at + 1u64].to_u32()
+        let early = rows[at + 2u64] != 0.0
+        let detail = rows[at + 3u64] != 0.0
+        let projected = if early { 1.0 } else { rows[at + 4u64] }
+        if detail {
+            if bases.contains(rows[at].to_u32()) { continue }
+            if !allow_detail && projected > 0.0 { waiting = true }
+            if !allow_detail || rows[at + 5u64] != 0.0 { continue }
+        }
+        // Visible/shared base, visible detail, offscreen base, offscreen detail.
+        let shared = flags & 32u32 == 0u32
+        let area = if shared { std.num.max(projected, 1.0 / 64.0) } else { projected }
+        let priority = if detail { if projected > 0.0 { 2i32 } else { 0i32 } }
+            else if area > 0.0 { 3i32 } else { 1i32 }
+        let tie = if early { 3i32 } else if shared && flags & 24u32 != 0u32 { 2i32 }
+            else if shared && flags & 2u32 != 0u32 { 1i32 } else { 0i32 }
+        if priority > tier || (priority == tier && (area > score || (area == score && tie > category))) {
+            best = i.to_i32()
+            tier = priority
+            score = area
+            category = tie
+        }
+    }
+    // Give a visible detail layer an idle queue instead of continuously
+    // starting offscreen base downloads that keep it waiting.
+    if waiting && !reading_detail && tier < 2i32 { return -1i32 }
+    best
+}
+
+/// First the queue, then the catalogue, both as [slot, detail, goal, file,
+/// busy or failed]. Mark the file requests retained or newly admitted.
+@export("pe_stream_goals")
+pub fn pe_stream_goals(queued: u32, mut rows: [f64]) -> bool {
+    let n = rows.len() / 5u64
+    if rows.len() % 5u64 != 0u64 || queued.to_u64() > n { return false }
+    let seen = std.Set.with_capacity<u32>(n)
+    for i in 0u64..n {
+        let at = i * 5u64
+        let slot = rows[at].to_u32()
+        let existing = i < queued.to_u64()
+        let keep = existing && rows[at + 1u64] == 0.0
+        if !keep && rows[at + 2u64] > 0.0 &&
+            (existing || (rows[at + 3u64] > 0.0 && rows[at + 4u64] == 0.0)) {
+            keep = seen.insert(slot)
+        }
+        rows[at + 4u64] = if keep { 1.0 } else { 0.0 }
+    }
+    true
+}
+
+priv fn stream_material_bytes(edge: f64) -> f64 { edge * edge * 32.0 / 3.0 }
+
+/// During opening, first finish early base maps. Bound the decoded byte
+/// estimate while still allowing a single large file to make progress.
+@export("pe_stream_opening")
+pub fn pe_stream_opening(active: u32, held: u32, rows: [f64]) -> i32 {
+    let start = held.to_u64()
+    if active >= 4u32 || rows.len() < start || (rows.len() - start) % 3u64 != 0u64 { return -1i32 }
+    let size = 0.0f64
+    let detail = true
+    for i in 0u64..start {
+        size += stream_material_bytes(rows[i])
+        if rows[i] <= 512.0 { detail = false }
+    }
+    let best = -1i32
+    for i in 0u64..((rows.len() - start) / 3u64) {
+        let at = start + i * 3u64
+        if rows[at] == 0.0 { continue }
+        if rows[at + 1u64] == 0.0 { best = i.to_i32(); break }
+        if detail && best < 0i32 { best = i.to_i32() }
+    }
+    if best < 0i32 { return best }
+    let edge = rows[start + best.to_u64() * 3u64 + 2u64]
+    if held > 0u32 && size + stream_material_bytes(edge) > 268435456.0 { return -1i32 }
+    best
+}
+
+/// Readiness follows resident mip levels, not dispatch. A failed base can
+/// still be supplied by the complete detail pyramid of the same material.
+@export("pe_stream_ready")
+pub fn pe_stream_ready(reduced: bool, limited: bool, mut rows: [f64]) -> bool {
+    if rows.len() < 6u64 || rows.len() % 6u64 != 0u64 { return false }
+    let ready = 0u64
+    let total = 0u64
+    let failed = 0u64
+    for i in 0u64..(rows.len() / 6u64) {
+        let at = i * 6u64
+        if rows[at] == 0.0 { continue }
+        let detail = rows[at + 1u64]
+        let edge = if reduced { 256.0 } else if detail > 0.0 { detail } else { 512.0 }
+        total += 1u64
+        let resident = rows[at + 2u64]
+        if resident >= edge || (limited && resident >= 512.0 && rows[at + 3u64] == 0.0) { ready += 1u64 }
+        else if rows[at + (if reduced { 4u64 } else { 5u64 })] != 0.0 { failed += 1u64 }
+    }
+    rows[0] = ready.to_f64()
+    rows[1] = total.to_f64()
+    rows[2] = failed.to_f64()
+    true
+}
+
+/// An uncompressed pair with mips can exceed 42 MiB. With block encoding,
+/// allow two concurrent upgrades while keeping a third read for base maps.
+/// Return -1 to wait, 0 for a base only or 1 for either kind.
+@export("pe_stream_read")
+pub fn pe_stream_read(blocks: bool, active: u32, pages: u32, staged: u32, ready: u32,
+    detail: u32, started: u32) -> i32 {
+    let capacity = if blocks { 3u32 } else { 2u32 }
+    if active >= capacity || staged >= capacity || (!blocks && started > 0u32) { return -1i32 }
+    let upgrade = if blocks { detail < 2u32 } else { active == 0u32 && pages == 0u32 && ready == 0u32 }
+    if upgrade { 1i32 } else { 0i32 }
+}
+
+@export("pe_stream_upload_ms")
+pub fn pe_stream_upload_ms(opening: bool, page_worker: bool) -> f64 {
+    if opening { 12.0 } else if page_worker { 1.0 } else { 2.0 }
+}
+
+@export("pe_stream_decode")
+pub fn pe_stream_decode(ordinal: u32, bytes: f64) -> bool { ordinal <= 24u32 && bytes <= 12582912.0 }
+
+@export("pe_stream_timeout")
+pub fn pe_stream_timeout(elapsed_ms: f64) -> bool { elapsed_ms > 800.0 }
+
+@export("pe_stream_capacity")
+pub fn pe_stream_capacity(active: u32, staged: u32) -> u32 {
+    if active >= 64u32 || staged >= 64u32 - active { 0u32 } else { 64u32 - active - staged }
+}
+
+/// The renderer has already ranked pages. Select each available file at
+/// most once while respecting active reads and completed but uncommitted
+/// uploads. Rows are [id, held, failed, present], with the last lane set
+/// to the admission decision on return.
+@export("pe_stream_pages")
+pub fn pe_stream_pages(capacity: u32, mut rows: [u32]) -> bool {
+    if rows.len() % 4u64 != 0u64 { return false }
+    let seen = std.Set.with_capacity<u32>(std.num.min(rows.len() / 4u64, capacity.to_u64()))
+    let accepted = 0u32
+    for i in 0u64..(rows.len() / 4u64) {
+        let at = i * 4u64
+        let take = accepted < capacity && rows[at + 1u64] == 0u32 && rows[at + 2u64] == 0u32 &&
+            rows[at + 3u64] != 0u32 && seen.insert(rows[at])
+        if take { accepted += 1u32 }
+        rows[at + 3u64] = if take { 1u32 } else { 0u32 }
+    }
+    true
+}
+
+/// The browser retains its fetch promises and transfer buffers. A cache
+/// hit promotes the entry and dispatches only if a decoder is available.
+@export("pe_stream_tile")
+pub fn pe_stream_tile(pending: bool, failed: bool, cached: bool, loading: u32,
+    fetches: u32, decoding: u32, decoders: u32) -> u32 {
+    if pending || failed { return 0u32 }
+    if cached { return if decoding < decoders { 2u32 } else { 0u32 } }
+    if loading < fetches { 1u32 } else { 0u32 }
+}
+
+/// Ordered from least-recently used. A file larger than the budget can
+/// therefore evict itself without leaving the reported byte count stale.
+@export("pe_stream_evict")
+pub fn pe_stream_evict(cached: f64, limit: f64, sizes: [f64]) -> u32 {
+    let used = cached
+    let count = 0u32
+    for bytes in sizes {
+        if used <= limit { break }
+        used -= bytes
+        count += 1u32
+    }
+    count
+}
