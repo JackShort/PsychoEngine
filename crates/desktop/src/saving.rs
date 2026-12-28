@@ -39,17 +39,9 @@ impl Written {
             Err(reason) => Some(reason.clone()),
         }
     }
-    /// What a game hears of this save as `u.game.persistence`: the state of its own slot, and an
-    /// error of any slot until a later save is written. `told` in `web/storage.mjs` is the same.
+    /// The browser and the desktop report the same persistence status.
     pub fn tell(&self, persistence: &mut Value) {
-        if let (Ok(status), "local") = (&self.status, self.slot.as_str()) {
-            *persistence = status.clone();
-        }
-        let Some(fields) = persistence.as_object_mut() else { return };
-        match self.error() {
-            Some(error) => drop(fields.insert("error".into(), error.into())),
-            None => drop(fields.shift_remove("error")),
-        }
+        render::save_book::tell_save(persistence, &self.slot, self.status.as_ref().map_err(String::as_str))
     }
 }
 enum Work {

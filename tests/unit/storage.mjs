@@ -1,3 +1,4 @@
+import '../runtime/display-player.mjs'
 import {strict as check} from 'node:assert'
 import {Saves,States,told} from '../../web/storage.mjs'
 
@@ -145,5 +146,28 @@ check.throws(()=>reload().commit('invalid/slot',sample(27)))
   const big=JSON.stringify({simulation:'binaryA',inputs:[{pad}],ticks:42,integrity:'big'})
   check(big.length>16*1024*1024)
   check.equal(client.importRecording(big).tick,42)
+}
+// Older browser builds sealed the exact JSON using UTF-16 code units. These
+// bytes include a surrogate pair and an omitted camera.
+{
+  const disk=new Disk(),saves=new Saves('climb','after','binaryA',()=>disk)
+  const row={schema:1,game:'climb',build:'before',tick:47,
+    record:JSON.stringify({simulation:'binaryA',ticks:47,inputs:[{pad:'🎮'}],integrity:'sample'}),
+    nextId:4,interface:'café',index:0,generation:1,hash:'92df9f48'}
+  disk.setItem(saves.prefix+'0.cafe',JSON.stringify(row))
+  disk.setItem(saves.prefix+'head.cafe',JSON.stringify({index:0,generation:1,hash:'92df9f48'}))
+  check.deepEqual(saves.open('cafe'),row)
+  check.equal(saves.commit('cafe',sample(49)).index,1)
+  disk.setItem(saves.prefix+'1.cafe','{"tick":49')
+  check.equal(saves.open('cafe').recovered,true)
+  check.equal(saves.commit('cafe',sample(50)).index,1,'preserve the only readable copy')
+  check.equal(disk.getItem(saves.prefix+'0.cafe'),JSON.stringify(row))
+  // A pre-journal document can still be imported in place by its original simulation.
+  disk.setItem('game.climb.legacy',JSON.stringify({record:row.record,nextId:4,interface:'café'}))
+  const older=saves.open('legacy')
+  check.deepEqual([older.legacy,older.tick,older.record,older.nextId,older.interface],[true,47,row.record,4,'café'])
+  check.equal(new Saves('climb','after','binaryB',()=>disk).open('legacy'),null)
+  check.throws(()=>saves.commit('cafe',{...sample(99),tick:98}),/does not match/)
+  check.equal(saves.open('cafe').tick,50)
 }
 console.log('Verified 2 generations, interrupted and damaged writes, mismatched simulations, denied storage and local file boundaries.')
