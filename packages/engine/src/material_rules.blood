@@ -63,7 +63,7 @@ fn check_material_fields(whose: str, own: std.json.Value, is_instance: bool) -> 
         if key == "blend" {
             let how = v.as_str() ?? ""
             if how != "opaque" && how != "masked" && how != "translucent" { return .Err(material_fault("${wrong} is opaque, masked or translucent")) }
-        } else if key == "twoSided" || key == "unlit" {
+        } else if key == "twoSided" || key == "unlit" || (key == "onSurface" && !is_instance) {
             if !v.is_bool() { return .Err(material_fault("${wrong} needs true or false")) }
         } else if key == "color" {
             if !world.valid_color(v.as_str() ?? "") { return .Err(material_fault("${wrong} needs a color such as #c9a24b")) }
@@ -198,6 +198,15 @@ priv fn MaterialShelf.check_surface(shelf: MaterialShelf, whose: str, id: str) -
 fn MaterialShelf.check_material(shelf: MaterialShelf, id: str, own: std.json.Value) -> Result<(), EngineFault> {
     let whose = "the material '${id}'"
     check_material_fields(whose, own, false)?
+    if j_opt_bool(own, "onSurface", false) {
+        let sources = pe_codec.SortedMap.new<str>()
+        let _ = sources.insert(id.clone(), own.encode())
+        let issues = Vec.new<world.Issue>()
+        let lib = world.MaterialLibrary.from_texts(pe_codec.SortedMap.new<str>(), sources, pe_codec.SortedMap.new<str>(), mut issues)
+        let .Some(master) = lib.masters.get_view(id) else { return .Err(material_fault("${whose}: invalid layer")) }
+        let reason = world.why_not_on_surface(master)
+        if !reason.is_empty() { return .Err(material_fault("${whose}: onSurface ${reason}")) }
+    }
     if shelf.surfaces.contains(id) || shelf.instances.contains(id) { return .Err(material_fault("${whose} has the ID of a surface or of an instance")) }
     if j_opt_str(own, "baseSurface") is .Some(surface) { shelf.check_surface(whose, surface)? }
     if own.get_view("params") is .Some(.Object { keys: _, values }) {
@@ -217,6 +226,12 @@ fn MaterialShelf.check_instance(shelf: MaterialShelf, id: str, own: std.json.Val
     let name = j_req_str(own, "parent")?
     let .Some(text) = shelf.materials.get_cloned(name) else { return .Err(material_fault("${whose} has the parent '${name}', which is no material")) }
     let parent = parse_json_obj(text)?
+    if j_opt_bool(parent, "onSurface", false) {
+        let shaded = match own.get_view("shading") { .Some(v) => !v.is_null(), .None => false }
+        if (j_opt_str(own, "blend") ?? "translucent") != "translucent" || j_opt_bool(own, "unlit", false) || shaded {
+            return .Err(material_fault("${whose}: its parent '${name}' lies on surfaces (onSurface), so blend, unlit and shading cannot change"))
+        }
+    }
     if j_opt_str(own, "baseSurface") is .Some(surface) { shelf.check_surface(whose, surface)? }
     if own.get_view("params") is .Some(.Object { keys, values }) {
         for i in 0u64..keys.len() {
@@ -318,6 +333,7 @@ fn MaterialShelf.resolve(shelf: MaterialShelf, id: str) -> Result<Option<std.jso
     let out = empty_object()
     set_member(mut out, "id", text_value(id))
     set_member(mut out, "masterId", text_value(master))
+    set_member(mut out, "onSurface", std.json.Value.Bool { value: j_opt_bool(parent, "onSurface", false) })
     for field in ["blend", "cutoff", "twoSided", "unlit", "shading", "baseSurface", "color", "roughness", "metallic", "opacity", "emission", "wetness", "repeat", "maxDisplacementMeters"] {
         let found = match own.get_view(field) { .Some(v) if !v.is_null() => v.to_owned(), _ => match parent.get_view(field) { .Some(v) => v.to_owned(), .None => std.json.Value.Null } }
         if found.is_null() {

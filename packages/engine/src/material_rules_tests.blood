@@ -6,6 +6,27 @@ priv fn validated(args: str) -> str {
     match validate_material(.None, "", v) { .Ok(answer) => answer, .Err(f) => "${f.code}: ${f.message}" }
 }
 
+test "surface layers validate and inherit the light of the receiving surface" {
+    let valid = r##"{"blend":"translucent","onSurface":true,"surface":"return oe_surface(p);"}"##
+    let shelf = MaterialShelf { materials: pe_codec.SortedMap.new<str>(), instances: pe_codec.SortedMap.new<str>(), functions: pe_codec.SortedMap.new<str>(), surfaces: std.Set.new<str>() }
+    let _ = shelf.materials.insert("paint", valid.clone())
+    let layer = std.json.Value.parse(valid) catch { _ => { assert false; return } }
+    assert shelf.check_material("paint", layer) is .Ok(_)
+    let _ = shelf.instances.insert("wear", r##"{"parent":"paint","roughness":0.7}"##)
+    let result = shelf.resolve("wear")
+    assert result is .Ok(_)
+    if result is .Ok(.Some(resolved)) { assert j_opt_bool(resolved, "onSurface", false) } else { assert false }
+    let overrides = [r##"{"parent":"paint","blend":"opaque"}"##, r##"{"parent":"paint","unlit":true}"##, r##"{"parent":"paint","shading":{"family":"skin"}}"##, r##"{"parent":"paint","onSurface":false}"##]
+    for text in overrides {
+        let instance = std.json.Value.parse(text) catch { _ => { assert false; return } }
+        assert shelf.check_instance("wear", instance) is .Err(_)
+    }
+    assert validated(r##"{"material":{"onSurface":"true"}}"##).contains("needs true or false")
+    assert validated(r##"{"material":{"onSurface":true}}"##).contains("translucent")
+    assert validated(r##"{"material":{"onSurface":true,"blend":"translucent"}}"##).contains("surface hook")
+    assert validated(r##"{"material":{"onSurface":true,"blend":"translucent","unlit":true,"surface":"return oe_surface(p);"}} "##).contains("cannot be unlit")
+}
+
 test "a material is checked field by field" {
     assert validated(r##"{"material":{"color":"#c9a24b","roughness":0.3,"blend":"masked"}}"##).starts_with("{\"valid\":true,\"kind\":\"material\",\"id\":\"preview\",\"blend\":\"masked\",\"programmable\":false")
     let wrong: [(str, str); 14] = [
