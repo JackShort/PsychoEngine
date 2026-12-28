@@ -303,3 +303,44 @@ test "a rolling lookahead releases accepted states and keeps the unread suffix b
     assert run.snapshot_json() == serial.snapshot_json()
     run.end_ahead(move ahead)
 }
+
+test "detached body edits invalidate stale motion without changing the owner" {
+    let .Ok(live) = ahead_run(false) else { assert false; return }
+    let .Some(worker) = live.detached_ahead() else { assert false; return }
+    let .Some(row) = live.ahead_row(1u32) else { assert false; return }
+    worker.calculate(mut row)
+    assert row.outcome is .Ready { commit } && commit.state.play.physics.entries.is_empty() &&
+        commit.state.play.physics.motion_rows.len() == 1u64 && commit.motion_tables
+    assert live.state.play.physics.apply("mover", .CollisionFilter {
+        layer: .Some(2u32), mask: .Some(7u32), group: .None
+    }) is .Ok(_)
+    let before = live.snapshot_json()
+    assert live.publish_row(move row) == .Ok(false)
+    assert live.snapshot_json() == before
+    assert live.state.tick == 0u32
+    assert live.state.play.physics.entries[0u64].body.layer == 2u32
+    assert live.step() is .Ok(_)
+}
+
+test "a detached change of collision definitions sends one complete table before motion resumes" {
+    let .Ok(live) = ahead_run(false) else { assert false; return }
+    let .Ok(serial) = ahead_run(false) else { assert false; return }
+    let .Some(worker) = live.detached_ahead() else { assert false; return }
+    for tick in 1u32..6u32 {
+        if tick == 2u32 {
+            let change: BodyAction = .CollisionFilter { layer: .Some(4u32), mask: .Some(6u32), group: .None }
+            assert worker.shadow_state.play.physics.apply("mover", change) is .Ok(_)
+            assert serial.state.play.physics.apply("mover", change) is .Ok(_)
+        }
+        let .Some(row) = live.ahead_row(tick) else { assert false; return }
+        worker.calculate(mut row)
+        if row.outcome is .Ready { commit } {
+            assert commit.state.play.physics.motion_rows.is_empty() == (tick == 2u32)
+            assert commit.state.play.physics.entries.is_empty() == (tick != 2u32)
+        } else { assert false; return }
+        assert serial.step() is .Ok(_)
+        assert live.publish_row(move row) == .Ok(true)
+        assert live.snapshot_json() == serial.snapshot_json()
+        assert live.recording_text() == serial.recording_text()
+    }
+}

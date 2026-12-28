@@ -12,6 +12,8 @@ namespace world
 priv struct AheadCommit<M, P> {
     state: SimState
     poses: Option<PoseStep>
+    previous_bodies: u64
+    motion_tables: bool
     module: M
     plugins: P
     walk: WalkGround
@@ -40,6 +42,7 @@ pub struct Ahead<M, P> {
     open: bool
     /// Whether the shadow worker stopped after an error or game outcome.
     stopped: bool
+    body_revision: u64
     shadow_state: SimState
     shadow_module: M
     shadow_plugins: P
@@ -137,6 +140,7 @@ pub fn Run.detached_ahead<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> 
         head: 0u64
         open: true
         stopped: false
+        body_revision: r.state.play.physics.body_revision
         shadow_state: r.state.clone_state()
         shadow_module: r.module.clone_module()
         shadow_plugins: PluginSet.duplicate(r.plugins)
@@ -184,14 +188,14 @@ priv fn Run.send_ahead<M: GameplayModule, P: PluginSet>(
 }
 
 priv fn Ahead.prepare_one<M: GameplayModule, P: PluginSet>(
-    mut ahead: Ahead<M, P>, move row: Vec<Command>,
+    mut ahead: Ahead<M, P>, move row: Vec<Command>, tracked: bool = true,
 ) -> AheadDone<M, P> {
     if ahead.stopped { return .Empty }
     let result = ahead.shadow_state.step(
         row.view_of(), mut ahead.shadow_module, mut ahead.shadow_plugins,
         mut ahead.shadow_walk, ahead.step_budget,
     )
-    ahead.finished(move row, move result)
+    ahead.finished(move row, move result, tracked)
 }
 
 /// A dynamically linked script stays on its owning thread. It can prepare
@@ -202,15 +206,19 @@ pub fn Ahead.stage<M: GameplayModule, P: PluginSet>(
     prepare: |mut SimState, mut M, mut P, mut WalkGround, move Vec<Command>| -> Vec<Command> from {},
 ) {
     if a.stopped || a.until + 1u32 != row.tick { return }
+    row.staged = true
     row.commands = prepare(mut a.shadow_state, mut a.shadow_module, mut a.shadow_plugins, mut a.shadow_walk,
         std.mem.take(mut row.commands))
 }
 
 /// Finish a detached simulation after its linked guest has issued commands.
 /// Publication and command invalidation are shared with ordinary modules.
+/// Set tracked only if both callbacks use Physics methods for all body
+/// edits and keep the level motion tables immutable throughout the tick.
 pub fn Ahead.calculate_with<M: GameplayModule, P: PluginSet>(
     mut a: Ahead<M, P>, mut row: AheadRow<M, P>,
     step: |mut SimState, mut M, mut P, mut WalkGround, move Vec<Command>| -> (Vec<Command>, Result<SimStep, str>) from {},
+    tracked: bool = false,
 ) {
     if a.stopped || a.until + 1u32 != row.tick { return }
     a.until = row.tick
@@ -219,19 +227,30 @@ pub fn Ahead.calculate_with<M: GameplayModule, P: PluginSet>(
     if result is .Ok(_) && PluginSet.has_own_water(a.shadow_plugins) {
         a.shadow_state.play.water_records = PluginSet.surface_records(a.shadow_plugins)
     }
-    row.outcome = a.finished(move commands, move result)
+    row.outcome = a.finished(move commands, move result, tracked)
 }
 
 priv fn Ahead.finished<M: GameplayModule, P: PluginSet>(
-    mut ahead: Ahead<M, P>, move row: Vec<Command>, move result: Result<SimStep, str>
+    mut ahead: Ahead<M, P>, move row: Vec<Command>, move result: Result<SimStep, str>, tracked: bool,
 ) -> AheadDone<M, P> {
     match move result {
         .Ok(st) => {
             if !(ahead.shadow_state.result is .None) { ahead.stopped = true }
-            let poses = ahead.shadow_state.play.poses.capture_step()
+            let previous = ahead.body_revision
+            ahead.body_revision = ahead.shadow_state.play.physics.body_revision
+            let compiled = GameplayModule.is_compiled_program(ahead.shadow_module)
+            let motion_tables = tracked && PluginSet.tracks_actor_writes(ahead.shadow_plugins) &&
+                (!compiled || GameplayModule.tracks_actor_writes(ahead.shadow_module))
+            let bodies = tracked && previous == ahead.body_revision &&
+                PluginSet.tracks_body_writes(ahead.shadow_plugins) &&
+                (!compiled || GameplayModule.tracks_body_writes(ahead.shadow_module))
+            let poses: Option<PoseStep> = if tracked { ahead.shadow_state.play.poses.capture_step() } else { .None }
+            let reuse = CheckpointReuse { poses: poses is .Some(_), bodies, motion_tables }
             .Ready {
                 commit: AheadCommit {
-                    state: ahead.shadow_state.checkpoint_copy(false, false, poses is .Some(_))
+                    state: ahead.shadow_state.checkpoint_copy(false, false, reuse)
+                    previous_bodies: previous
+                    motion_tables
                     poses: move poses
                     module: ahead.shadow_module.clone_module()
                     plugins: PluginSet.copy_for_checkpoint(ahead.shadow_plugins)
@@ -255,6 +274,7 @@ pub struct AheadRow<M, P> {
     tick: u32
     count: u64
     commands: Vec<Command>
+    staged: bool = false
     outcome: AheadDone<M, P>
 }
 
@@ -272,7 +292,7 @@ pub fn Run.ahead_row<M: GameplayModule, P: PluginSet>(r: Run<M, P>, tick: u32) -
 pub fn Ahead.calculate<M: GameplayModule, P: PluginSet>(mut a: Ahead<M, P>, mut row: AheadRow<M, P>) {
     if a.stopped || a.until + 1u32 != row.tick { return }
     a.until = row.tick
-    row.outcome = a.prepare_one(std.mem.take(mut row.commands))
+    row.outcome = a.prepare_one(std.mem.take(mut row.commands), !row.staged)
 }
 
 pub fn Run.valid_ahead_row<M: GameplayModule, P: PluginSet>(r: Run<M, P>, tick: u32, count: u64) -> bool {
@@ -302,9 +322,18 @@ pub fn Run.publish_row<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move r
 priv fn Run.accept_prepared<M: GameplayModule, P: PluginSet>(
     mut r: Run<M, P>, tick: u32, move commit: AheadCommit<M, P>,
 ) -> bool {
+    // Check both predecessors before taking anything from the live game.
+    if r.state.play.physics.body_revision != commit.previous_bodies { return false }
+    let count = commit.state.play.physics.motion_rows.len()
+    if count != 0u64 && count != r.state.play.physics.entries.len() { return false }
     if move commit.poses is .Some(delta) {
         if !commit.state.play.poses.accept_step(mut r.state.play.poses, move delta) { return false }
     }
+    if count != 0u64 {
+        std.mem.swap(mut r.state.play.physics.entries, mut commit.state.play.physics.entries)
+        commit.state.play.physics.restore_motion()
+    }
+    if commit.motion_tables { commit.state.play.swap_motion_tables(mut r.state.play) }
     r.paused_error = .None
     let old_state = std.mem.replace(mut r.state, move commit.state)
     r.retire_state(move old_state)
