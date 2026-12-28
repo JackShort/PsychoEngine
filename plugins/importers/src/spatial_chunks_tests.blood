@@ -21,10 +21,16 @@ priv fn spatial_grid() -> art.VisualStream {
     move stream
 }
 
-priv fn spatial_model(text: str) -> art.ModelFile fails { ImportError } {
+priv fn spatial_model(text: str, relief: bool = false) -> art.ModelFile fails { ImportError } {
     let .Ok(settings) = (try std.json.Value.parse(text)) else { fail .InvalidData { reason:"invalid test settings" } }
     let levels = ImportLevels.read(settings)?
     let source = spatial_grid()
+    if relief {
+        for i in 0u64..source.vertices.len() {
+            let k = (i % 81u64) + i / 81u64
+            source.vertices[i].pos[1u64] = (k % 7u64).to_f32() * 0.05f32
+        }
+    }
     let cook = LevelCook.new(true,12800u64)
     push_level_piece(mut cook,levels,move source.vertices,move source.indices,[],.None,.None,
         art.Finish {},.Some("ground"),.None,.None,.None)?
@@ -83,4 +89,61 @@ test "spatial chunks budget independent resident and intermediate piece ranges" 
     }
     assert near==12800u64*3u64 && near>middle && middle>far
     assert model.detail.indices.len()==near+middle && model.stream.indices.len()==far
+}
+
+/// The 81 by 81 grid has a unique integer coordinate per position. Cancel
+/// interior edges by position so index reordering cannot mask a broken cut.
+priv fn grid_outline(stream: art.VisualStream, first: u32, count: u32) -> Vec<u64> {
+    let edges = Vec.with_capacity<u64>(count.to_u64())
+    for t in 0u64..count.to_u64() / 3u64 {
+        let row = first.to_u64() + 3u64 * t
+        for i in 0u64..3u64 {
+            let p = stream.vertices[stream.indices[row + i].to_u64()].pos
+            let q = stream.vertices[stream.indices[row + (i + 1u64) % 3u64].to_u64()].pos
+            let a = (p[0u64] / 1.5f32).to_u64() + 81u64 * (p[2u64] / 1.5f32).to_u64()
+            let b = (q[0u64] / 1.5f32).to_u64() + 81u64 * (q[2u64] / 1.5f32).to_u64()
+            edges.push(std.num.min(a,b) * 6561u64 + std.num.max(a,b))
+        }
+    }
+    edges.sort()
+    let outline = Vec.new<u64>()
+    let i = 0u64
+    while i < edges.len() {
+        if i + 1u64 < edges.len() && edges[i] == edges[i + 1u64] { i += 2u64 }
+        else { outline.push(edges[i]); i += 1u64 }
+    }
+    move outline
+}
+
+test "spatial chunks preserve each cut at both reduced levels unless explicitly unlocked" {
+    let file = spatial_model("{\"triangles\":12800,\"coarseTriangles\":400,\"threshold\":90,\"levels\":[{\"triangles\":5200,\"below\":200}]}", true)?
+    let .Some(fine) = file.model.detail else { assert false; return }
+    assert fine.ranges.len() > 1u64
+    let middle = 0u64
+    for i in 0u64..fine.ranges.len() {
+        let a = fine.ranges[i]
+        let b = file.model.steps[0u64].ranges[i]
+        let c = file.model.pieces[i]
+        let outline = grid_outline(file.detail, a[0u64], a[1u64])
+        assert !outline.is_empty()
+        assert grid_outline(file.stream, c.first, c.count) == outline
+        assert grid_outline(file.detail, b[0u64], b[1u64]) == outline
+        middle += b[1u64].to_u64()
+    }
+    assert file.stream.indices.len() < middle && middle < 12800u64 * 3u64
+    let free = spatial_model("{\"triangles\":12800,\"coarseTriangles\":400,\"threshold\":90,\"levels\":[{\"triangles\":5200,\"below\":200}],\"lockBorders\":false}", true)?
+    assert free.stream.indices.len() < file.stream.indices.len()
+}
+
+test "spatial chunks balance overlaps and duplicate seam vertices" {
+    let points = [pe_math.vec3(0.0f32,0.0f32,0.0f32), pe_math.vec3(1.0f32,0.0f32,0.0f32),
+        pe_math.vec3(0.0f32,0.0f32,1.0f32), pe_math.vec3(-0.0f32,0.0f32,0.0f32),
+        pe_math.vec3(0.0f32,1.0f32,0.0f32)]
+    // Two opposite faces cancel even with a split vertex at the origin.
+    let paired = art.meshopt_boundary_locks(points, [0u32,1u32,2u32,3u32,2u32,1u32])
+    for lock in paired { assert lock == 0u8 }
+    // An additional face leaves an open rim even though every edge has a mate.
+    let open = art.meshopt_boundary_locks(points, [0u32,1u32,2u32,3u32,2u32,1u32,3u32,1u32,2u32])
+    for i in 0u64..4u64 { assert open[i] == art.CLUSTER_LOCK }
+    assert open[4u64] == 0u8
 }

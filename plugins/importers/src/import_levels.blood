@@ -205,10 +205,11 @@ priv fn reduction_input(
 
 fn ReductionInput.simplify(
     data: ReductionInput, indices: [u32], limit: u64, error: f32, flags: u32,
+    locks: [u8] = [],
 ) -> (Vec<u32>, f32) fails { ImportError } {
     let (out, report) = art.MeshoptSeam.simplify_with_attributes(
         art.PureQemMeshopt {}, indices, data.position.view_of(), data.attributes.view_of(),
-        data.weights.view_of(), [], art.MeshoptSimplifySpec {
+        data.weights.view_of(), locks, art.MeshoptSimplifySpec {
             target_index_count: limit.to_u32(), target_error: error, options: flags,
             vertex_stride: 12u32, vertex_count: (data.position.len() / 3u64).to_u32(),
             attribute_count: data.weights.len().to_u32(),
@@ -223,6 +224,7 @@ fn ReductionInput.simplify(
 fn import_reduce(
     vertices: [art.ModelVertex], indices: [u32], targets: [MorphTargetData], source: [u64],
     skinned: bool, material: art.Finish, plan: ImportLevels, budget: u64, coarse: bool,
+    lock_cut: bool = false,
 ) -> ReducedMesh fails { ImportError } {
     let limit = budget * 3u64
     let error = 0.0f32
@@ -230,14 +232,22 @@ fn import_reduce(
     if indices.len() > limit {
         let chain = coarse && !plan.between.is_empty()
         let input = reduction_input(vertices, targets, source, skinned, material.wind is .Some(_), chain)
-        let lock = coarse && plan.lock_borders
+        let lock = coarse && (plan.lock_borders || lock_cut)
         let strict = lock || (coarse && plan.max_error is .Some(_))
-        let flags = if lock { art.MESHOPT_OPT_REGULARIZE | art.MESHOPT_OPT_LOCK_BORDER }
+        // Pin the geometric outline while retaining interior paint seam
+        // reduction. Pruning and shell recovery can erase whole strips.
+        let rigid_chain = chain && !skinned && targets.is_empty() && material.wind is .None
+            && material.texture is .None && material.emissive_map is .None
+        let flags = if lock && rigid_chain { art.MESHOPT_OPT_PERMISSIVE | art.MESHOPT_OPT_LOCK_BORDER }
+            else if lock { art.MESHOPT_OPT_REGULARIZE | art.MESHOPT_OPT_LOCK_BORDER }
             else if chain && !skinned { art.MESHOPT_OPT_PERMISSIVE }
             else { art.MESHOPT_OPT_REGULARIZE | art.MESHOPT_OPT_PERMISSIVE }
         if !strict && (coarse || !skinned) { flags |= art.MESHOPT_OPT_PRUNE }
         let max_error = if coarse { plan.max_error ?? 1.0f32 } else { 1.0f32 }
-        let (initial, off) = input.simplify(indices, limit, max_error, flags)?
+        let locks: Vec<u8> = if lock && rigid_chain {
+            art.meshopt_boundary_locks(shell_points(vertices).view_of(), indices)
+        } else { [] }
+        let (initial, off) = input.simplify(indices, limit, max_error, flags, locks.view_of())?
         error = off
         selected = move initial
         let stuck = selected.is_empty() || selected.len() > limit * 2u64
@@ -328,6 +338,7 @@ fn append_reduced(
 /// by the next one.
 fn between_steps(
     mut stream: art.VisualStream, pieces: [art.Piece], fine: [[u32; 2]], plan: ImportLevels,
+    locked_cuts: [bool],
 ) -> Vec<art.ModelStep> fails { ImportError } {
     let steps: Vec<art.ModelStep> = []
     if plan.between.is_empty() { return move steps }
@@ -352,7 +363,7 @@ fn between_steps(
             }
             for j in first..end { lookup[stream.indices[j].to_u64()] = 0xffff_ffffu32 }
             let mesh = import_reduce(local.view_of(), idx.view_of(), [], [], pieces[pi].skin is .Some(_),
-                pieces[pi].material, plan, budgets[pi], true)?
+                pieces[pi].material, plan, budgets[pi], true, pi < locked_cuts.len() && locked_cuts[pi])?
             let _ = weld_model_vertices(mut mesh.vertices, mut mesh.indices)
             mesh.reorder()?
             let (at, count, _) = append_reduced(mut stream, mesh, [])
