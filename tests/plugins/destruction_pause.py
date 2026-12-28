@@ -1,5 +1,6 @@
-"""ER-161. Inspect a live collapsing building across a moving camera, a save and replay."""
+"""ER-161. Add --strict for upstream holdWrecks with shared loose bodies disabled."""
 
+import sys
 from engine_fixture import fixture
 
 
@@ -64,7 +65,7 @@ pub fn step(mut s: State, mut f: pe.Frame) {
 """
 
 
-def prepare(p, source=SCRIPT):
+def prepare(p, source=SCRIPT, *, strict=False):
     """Build the original solid and its fracture table through public authoring operations."""
     initial = p.call("session.attach")["revision"]
     mesh = [f"v {16*(i&1)-8} {24*((i>>1)&1)} {16*(i>>2)-8}\n" for i in range(8)]
@@ -88,8 +89,15 @@ def prepare(p, source=SCRIPT):
                  recipe=dict(size=[4, 4, 4], rubble=0.5, pattern=dict(type="masonry")), health=1000)
     assert cut["details"]["entities"] == ["office"], cut
     assert cut["details"]["report"]["pieces"] > 8, cut
-    return p.call("scene.patch", base=cut["revision"], requestKey="program",
-                  ops=[dict(op="script.set", id="game", source=source)])["revision"]
+    if strict:
+        source = (source.replace("Inspect { paused:", "Inspect { on:")
+                  .replace('"pauseWrecks"', '"holdWrecks"'))
+    revision = p.call("scene.patch", base=cut["revision"], requestKey="program",
+                      ops=[dict(op="script.set", id="game", source=source)])["revision"]
+    if strict:
+        revision = p.call("destruction.configure", base=revision, value={"looseBodies": 0},
+                          requestKey="shared-world")["revision"]
+    return revision
 
 
 def verify(p, revision, browser=False):
@@ -128,5 +136,8 @@ def verify(p, revision, browser=False):
 
 
 if __name__ == "__main__":
+    strict = "--strict" in sys.argv
+    if strict:
+        sys.argv.remove("--strict")
     with fixture("destruction-pause") as (project, browser):
-        verify(project, prepare(project), browser)
+        verify(project, prepare(project, strict=strict), browser)
