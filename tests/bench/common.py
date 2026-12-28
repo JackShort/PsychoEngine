@@ -470,6 +470,56 @@ class EngineConfig:
         }
 
 
+def _windows_venom_tool_env(home: Path, env: Dict[str, str]) -> None:
+    """Populate Windows LLVM/Venom toolchain paths matching scripts/with-env."""
+    if os.name != "nt":
+        return
+    path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+
+    def _prepend(directory: Path) -> None:
+        if directory.is_dir():
+            s = str(directory)
+            if s not in path_parts:
+                path_parts.insert(0, s)
+
+    # Locate Venom toolchain from scripts/venom.pin if not already configured.
+    pin = home / "scripts/venom.pin"
+    if pin.is_file() and (not env.get("VENOM_BIN") or not env.get("BLOOD_STD_STORE")):
+        for line in pin.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("name="):
+                name = line[5:].strip()
+                tc = Path.home() / ".blood/toolchains" / name
+                if (tc / "venom.exe").is_file():
+                    env.setdefault("VENOM_BIN", str(tc / "venom.exe"))
+                    _prepend(tc)
+                if (tc / "std-store").is_dir():
+                    env.setdefault("BLOOD_STD_STORE", str(tc / "std-store"))
+                break
+    elif env.get("VENOM_BIN"):
+        _prepend(Path(env["VENOM_BIN"]).parent)
+
+    # Locate LLVM/clang (for compiled Venom game scripts such as destruction).
+    if not shutil.which("clang", path=os.pathsep.join(path_parts)):
+        tools_dir = home.parent / "PsychoEngine-tools"
+        llvm_candidates: List[Path] = []
+        if tools_dir.is_dir():
+            llvm_candidates.extend(sorted(tools_dir.glob("llvm-*/bin"), reverse=True))
+            llvm_candidates.append(tools_dir / "llvm/bin")
+        llvm_candidates.extend([
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "LLVM/bin",
+            Path.home() / "scoop/apps/llvm/current/bin",
+        ])
+        for cand in llvm_candidates:
+            if (cand / "clang.exe").is_file():
+                _prepend(cand)
+                if (cand / "LLVM-C.dll").is_file():
+                    env.setdefault("BLOOD_LLVM_DLL", str(cand / "LLVM-C.dll"))
+                    env.setdefault("BLOOD_LIBLLVM", str(cand / "LLVM-C.dll"))
+                break
+
+    env["PATH"] = os.pathsep.join(path_parts)
+
+
 class EngineClient:
     """Isolated CLI client matching scripts/author.py with wall-time and RSS telemetry."""
 
@@ -506,6 +556,8 @@ class EngineClient:
                     if s_dir not in path_parts:
                         path_parts.insert(0, s_dir)
             self.env["PATH"] = os.pathsep.join(path_parts)
+            if not engine_cfg.is_rust:
+                _windows_venom_tool_env(engine_cfg.home.resolve(), self.env)
         if extra_env:
             self.env.update(extra_env)
         self.max_rss_bytes: int = 0
