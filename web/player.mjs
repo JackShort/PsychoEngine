@@ -205,8 +205,19 @@ function freeBytes(e, ptr, cap) {
 function growScratch(e, slot, needBytes) {
   if (needBytes <= slot.cap) return
   if (slot.ptr) e.blood_free(slot.ptr, slot.cap)
+  // The upload buffer lives for the lifetime of the driver. A single large
+  // frame should not keep nearly twice its size in linear memory. Above
+  // 1 MiB, grow by 25% or directly to the request, in whole Wasm pages.
   let next = Math.max(256, slot.cap * 2)
-  while (next < needBytes) next *= 2
+  if (needBytes >= 1024 * 1024) {
+    next = Math.ceil(Math.max(needBytes, slot.cap * 1.25) / 65536) * 65536
+  } else {
+    while (next < needBytes) next *= 2
+  }
+  slot.ptr = 0
+  slot.cap = 0
+  if (next > 0xffffffff) next = needBytes
+  if (next > 0xffffffff) throw new RangeError('Scratch request exceeds Wasm32 memory')
   const ptr = e.blood_alloc(next, 16) >>> 0
   if (!ptr) throw new Error(`blood_alloc(${next}, 16) returned null`)
   slot.ptr = ptr
