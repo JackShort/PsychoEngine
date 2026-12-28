@@ -3,11 +3,8 @@
 /// them apart later, so a material's entry, not its row number, is its identity.
 namespace pe_render
 
-priv fn sampled_slots(rt: world.ArcadeRuntime, id: str, alpha: f32) -> world.ActorMaterialSlots {
-    let out = world.ActorMaterialSlots { slots: pe_codec.SortedMap.new<world.MaterialOverride>() }
-    let .Some(cur) = rt.actor_materials.get_view(id) else { return move out }
-    if alpha >= 1.0f32 { return cur.clone_slots() }
-    let .Some(old) = rt.previous_actor_materials.get_view(id) else { return cur.clone_slots() }
+priv fn sampled_slots(cur: world.ActorMaterialSlots, old: world.ActorMaterialSlots, alpha: f32) -> world.ActorMaterialSlots {
+    let out = world.ActorMaterialSlots { slots: pe_codec.SortedMap.with_capacity<world.MaterialOverride>(cur.slots.len()) }
     for i in 0u64..cur.slots.len() {
         let slot = cur.slots.keys_view()[i]
         let value = match old.slots.get_view(slot) {
@@ -24,6 +21,9 @@ priv fn sampled_slots(rt: world.ArcadeRuntime, id: str, alpha: f32) -> world.Act
 struct MaterialDress {
     current: Vec<world.ActorMaterialSlots> = []
     parameters_only: bool = false
+    changed: bool = false
+    /// Hint only. Inserting another name can move this slot, or a new actor can reuse this row.
+    source: u64 = std.u64.MAX
 }
 
 priv fn only_parameters(o: world.MaterialOverride) -> bool {
@@ -44,17 +44,22 @@ priv fn parameter_edit(old: world.ActorMaterialSlots, next: world.ActorMaterialS
 
 priv fn MaterialDress.sample(mut kept: MaterialDress, rt: world.ArcadeRuntime, id: str, alpha: f32) -> bool {
     kept.parameters_only = false
-    let .Some(cur) = rt.actor_materials.get_view(id) else {
+    if kept.source >= rt.actor_materials.len() || rt.actor_materials.keys_view()[kept.source] != id {
+        kept.source = rt.actor_materials.index_of(id) ?? std.u64.MAX
+    }
+    if kept.source == std.u64.MAX {
         if kept.current.is_empty() { return false }
         kept.current.clear()
         return true
     }
-    let steady = alpha >= 1.0f32 || match rt.previous_actor_materials.get_view(id) {
-        .Some(old) => old.slots == cur.slots
-        .None => true
-    }
+    let cur: view world.ActorMaterialSlots = rt.actor_materials.val(kept.source)
+    let old: Option<view world.ActorMaterialSlots> = if alpha >= 1.0f32 { .None } else { rt.previous_actor_materials.get_view(id) }
+    let steady = match old { .Some(was) => was.slots == cur.slots, .None => true }
     if steady && !kept.current.is_empty() && kept.current[0u64].slots == cur.slots { return false }
-    let sampled = if steady { cur.clone_slots() } else { sampled_slots(rt, id, alpha) }
+    let sampled = match old {
+        .Some(was) if !steady => sampled_slots(cur, was, alpha)
+        _ => cur.clone_slots()
+    }
     if !kept.current.is_empty() && kept.current[0u64].slots == sampled.slots { return false }
     kept.parameters_only = !kept.current.is_empty() && parameter_edit(kept.current[0u64], sampled)
     kept.current.clear()
@@ -215,6 +220,38 @@ priv fn MaterialWork.prepare(mut work: MaterialWork, mut names: ActorNameIndex, 
     full
 }
 
+/// The sample for one actor depends only on its own previous sample and
+/// the two immutable maps. Only the ordered caller can change a row lease,
+/// refresh a program or return paint to the slab.
+priv fn sample_dresses(
+    mut dresses: [MaterialDress], shown: [ShownActor], rt: world.ArcadeRuntime, alpha: f32,
+    full: bool, rows: [u32],
+) {
+    let width = 128u64
+    pe_codec.PreparePool.par_chunks_mut<MaterialDress>(mut dresses, width, |part: u64, mut chunk: [MaterialDress]| {
+        let start = part * width
+        if full {
+            for i in 0u64..chunk.len() {
+                let changed = chunk[i].sample(rt, shown[start + i].id, alpha)
+                chunk[i].changed = changed
+            }
+        } else {
+            // Rows are sorted and unique, including actors whose last override disappeared.
+            let (lo, hi) = (0u64, rows.len())
+            while lo < hi {
+                let mid = (lo + hi) / 2u64
+                if rows[mid].to_u64() < start { lo = mid + 1u64 } else { hi = mid }
+            }
+            while lo < rows.len() && rows[lo].to_u64() < start + chunk.len() {
+                let i = rows[lo].to_u64()
+                let changed = chunk[i - start].sample(rt, shown[i].id, alpha)
+                chunk[i - start].changed = changed
+                lo += 1u64
+            }
+        }
+    })
+}
+
 priv fn actor_material_frames(
     mut l: LivingModels, mut lists: InstanceLists, mut wear: Vec<SceneMaterials>,
     book: MaterialBook, rt: world.ArcadeRuntime, alpha: f32,
@@ -239,11 +276,15 @@ priv fn actor_material_frames(
     while l.material_overlays.len() < l.shown.len() { l.material_overlays.push(MaterialDress {}) }
     let full = l.material_work.prepare(mut l.names, l.shown, rt.actor_materials.keys_view(), moved)
     let count = if full { l.shown.len() } else { l.material_work.rows.len() }
+    let parallel = count >= 256u64 && prepare_parallel()
+    if parallel {
+        sample_dresses(mut l.material_overlays.slice_mut(0u64, l.shown.len()), l.shown, rt, alpha, full, l.material_work.rows)
+    }
     for k in 0u64..count {
         let i = if full { k } else { l.material_work.rows[k].to_u64() }
         let g = i / ACTORS_PER_GROUP
         let a = i % ACTORS_PER_GROUP
-        let repaint = l.material_overlays[i].sample(rt, l.shown[i].id, alpha)
+        let repaint = if parallel { l.material_overlays[i].changed } else { l.material_overlays[i].sample(rt, l.shown[i].id, alpha) }
         let slots: view world.ActorMaterialSlots = l.material_overlays[i].values(empty)
         if !moved && !repaint {
             if wear.is_empty() || slots.slots.is_empty() || l.shown[i].holds_material_rows(mut wear[0u64].table) { continue }
@@ -364,4 +405,58 @@ test "material visits keep scene order and clear removed, duplicate and dense co
     assert work.prepare(mut names, shown, [], false)
     assert !work.prepare(mut names, shown, [], false)
     assert work.rows.is_empty()
+}
+
+test "material samples agree with serial interpolation across sparse, dense and shifted rows" {
+    let rt = world.ArcadeRuntime.empty()
+    let patch = |opacity: f32| -> world.ActorMaterialSlots {
+        let slots = pe_codec.SortedMap.new<world.MaterialOverride>()
+        let entry = world.MaterialOverride.default()
+        entry.opacity = .Some(opacity)
+        let _ = slots.insert("*", move entry)
+        world.ActorMaterialSlots { slots: move slots }
+    }
+    let shown: Vec<ShownActor> = []
+    let parallel: Vec<MaterialDress> = []
+    let serial: Vec<MaterialDress> = []
+    let rows: Vec<u32> = []
+    let n = 513u64
+    for i in 0u64..n {
+        let id = "cloth-${n - i}"
+        if i % 2u64 == 0u64 || i == 127u64 {
+            rows.push(i.to_u32())
+            let _ = rt.actor_materials.insert(id.clone(), patch(0.75f32))
+            let _ = rt.previous_actor_materials.insert(id.clone(), patch(0.25f32))
+        }
+        shown.push(ShownActor { id: move id, entity: i.to_u32(), movable: false, breaks: false, parts: [] })
+        parallel.push(MaterialDress {})
+        serial.push(MaterialDress {})
+    }
+    for phase in 0u64..5u64 {
+        let alpha = if phase == 2u64 { 1.0f32 } else { 0.5f32 }
+        if phase == 2u64 { let _ = rt.actor_materials.insert("a", patch(0.125f32)) }
+        if phase == 3u64 {
+            let _ = rt.actor_materials.remove(shown[128u64].id)
+            let _ = rt.actor_materials.insert(shown[127u64].id.clone(), patch(0.375f32))
+        }
+        if phase == 4u64 { rt.actor_materials.clear() }
+        let full = phase == 3u64
+        sample_dresses(mut parallel.slice_mut(0u64, n), shown, rt, alpha, full, rows)
+        for k in 0u64..(if full { n } else { rows.len() }) {
+            let i = if full { k } else { rows[k].to_u64() }
+            let changed = serial[i].sample(rt, shown[i].id, alpha)
+            assert changed == parallel[i].changed
+            assert serial[i].parameters_only == parallel[i].parameters_only
+            assert serial[i].current.len() == parallel[i].current.len()
+            if !serial[i].current.is_empty() {
+                assert serial[i].current[0u64].slots == parallel[i].current[0u64].slots
+            }
+        }
+        if phase == 0u64 { assert parallel[127u64].current[0u64].slots.val(0u64).opacity == .Some(0.5f32) }
+        if phase == 2u64 { assert parallel[128u64].current[0u64].slots.val(0u64).opacity == .Some(0.75f32) }
+        if phase == 3u64 {
+            assert parallel[128u64].current.is_empty()
+            assert parallel[127u64].current[0u64].slots.val(0u64).opacity == .Some(0.3125f32)
+        }
+    }
 }
