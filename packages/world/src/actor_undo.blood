@@ -1,0 +1,67 @@
+/// A simulated tick can be rejected after scripts, navigation, physics or
+/// streaming. Keep the first version of each actor it edits. Appended rows
+/// need no copy. Only a change in row order needs the complete old layout.
+/// Saved games, forks and replay snapshots always own independent tables.
+namespace world
+
+struct ActorUndo {
+    active: bool = false
+    original: u64 = 0u64
+    marked: Vec<bool> = []
+    rows: Vec<(u64, SdkActor)> = []
+    layout: Option<Vec<SdkActor>> = .None
+}
+
+fn SdkStore.begin_actor_edits(mut s: SdkStore) {
+    s.undo.active = true
+    s.undo.original = s.actors.len()
+}
+
+/// Call before the first write to an existing SDK row, including writes to
+/// a binding or component inside it. Repeated writes in a tick cost one test.
+pub fn SdkStore.editing_actor(mut s: SdkStore, index: u64) {
+    if !s.undo.active || index >= s.undo.original || s.undo.layout is .Some(_) { return }
+    if s.undo.marked.len() < s.undo.original {
+        s.undo.marked = Vec.filled<bool>(s.undo.original, false)
+    }
+    if !s.undo.marked[index] {
+        s.undo.rows.push((index, s.actors[index].clone_actor()))
+        s.undo.marked[index] = true
+    }
+}
+
+priv fn ActorUndo.restore(mut undo: ActorUndo, mut actors: Vec<SdkActor>) {
+    actors.truncate(undo.original)
+    while !undo.rows.is_empty() {
+        let (index, before) = undo.rows.pop() catch { _ => break }
+        actors[index] = move before
+        undo.marked[index] = false
+    }
+}
+
+/// Capture the original order once, before removing or reordering actors.
+pub fn SdkStore.changing_layout(mut s: SdkStore) {
+    if !s.undo.active || s.undo.layout is .Some(_) { return }
+    let actors = s.actors.clone()
+    s.undo.restore(mut actors)
+    s.undo.layout = .Some(move actors)
+}
+
+fn SdkStore.finish_actor_edits(mut s: SdkStore) {
+    if !s.undo.active { return }
+    for i in 0u64..s.undo.rows.len() { s.undo.marked[s.undo.rows[i].0] = false }
+    s.undo.rows.clear()
+    s.undo.layout = .None
+    s.undo.active = false
+}
+
+/// On the ordinary staging path the previous game lent us its table. On
+/// the recorded path the live game held it while the rollback copy waited.
+fn SdkStore.give_back_actors(mut s: SdkStore, mut previous: SdkStore) {
+    if !s.undo.active { return }
+    if s.undo.layout.take() is .Some(old) { s.actors = move old }
+    else { s.undo.restore(mut s.actors) }
+    s.undo.active = false
+    std.mem.swap(mut s.actors, mut previous.actors)
+    std.mem.swap(mut s.undo, mut previous.undo)
+}

@@ -228,8 +228,13 @@ fn Arcade.clone_but_poses(a: Arcade) -> Arcade { a.tick_checkpoint(true) }
 /// The staged tick takes the live acceleration structures with it. Only a
 /// rollback needs to rebuild them from the immutable shape definitions.
 /// Persistent snapshots still include everything needed for direct queries.
-fn Arcade.stage_tick(mut a: Arcade) -> Arcade {
-    let next = a.tick_checkpoint(false)
+fn Arcade.stage_tick(mut a: Arcade, lend_actors: bool = false) -> Arcade {
+    let next = a.tick_checkpoint(false, lend_actors)
+    if lend_actors {
+        std.mem.swap(mut next.sdk.actors, mut a.sdk.actors)
+        std.mem.swap(mut next.sdk.undo, mut a.sdk.undo)
+        next.sdk.begin_actor_edits()
+    }
     std.mem.swap(mut next.physics, mut a.physics)
     next.physics.prepare_reads()
     std.mem.swap(mut next.poses, mut a.poses)
@@ -239,13 +244,14 @@ fn Arcade.stage_tick(mut a: Arcade) -> Arcade {
 }
 
 fn Arcade.reject_tick(mut a: Arcade, mut next: Arcade) {
+    next.sdk.give_back_actors(mut a.sdk)
     a.physics.rebuild_shapes()
     next.poses.roll_back()
     std.mem.swap(mut next.poses, mut a.poses)
     std.mem.swap(mut next.sound_sources, mut a.sound_sources)
 }
 
-fn Arcade.tick_checkpoint(a: Arcade, ready: bool) -> Arcade {
+fn Arcade.tick_checkpoint(a: Arcade, ready: bool, lend_actors: bool = false) -> Arcade {
     Arcade {
         physics: a.physics.copy_physics(ready)
         terrain: a.terrain.clone_terrain()
@@ -254,7 +260,7 @@ fn Arcade.tick_checkpoint(a: Arcade, ready: bool) -> Arcade {
         weather: a.weather
         atmosphere: a.atmosphere.clone_air()
         day_cycle: a.day_cycle
-        sdk: a.sdk.clone_store()
+        sdk: a.sdk.checkpoint(lend_actors)
         sdk_on: a.sdk_on
         poses: Poses.new()
         camera: a.camera
@@ -1345,6 +1351,7 @@ priv fn arcade_make_view(a: Arcade, tick: u32, seat: u8, seed: u32) -> WorldView
 
 priv fn arcade_apply_actor_translation(mut a: Arcade, id: str, tr: [f32; 3]) {
     if a.actor_index(id) is .Some(ai) {
+        a.sdk.editing_actor(ai)
         a.sdk.actors[ai].translation = tr
         let rot = a.sdk.actors[ai].rotation
         let _ = a.physics.apply(id, .Teleport { translation: tr, rotation: rot })
@@ -1790,6 +1797,7 @@ pub fn Arcade.apply_intents(
             .Spawn { target, translation, .. } => {
                 a.sdk_on = true
                 if a.actor_index(target.id) is .Some(ai) {
+                    a.sdk.editing_actor(ai)
                     a.sdk.actors[ai].active = true
                     a.sdk.actors[ai].visible = true
                     a.sdk.actors[ai].generation += 1u32
@@ -1809,6 +1817,7 @@ pub fn Arcade.apply_intents(
             .Destroy { target, .. } => {
                 a.sdk_on = true
                 if a.actor_index(target.id) is .Some(ai) && a.sdk.actors[ai].active {
+                    a.sdk.editing_actor(ai)
                     a.sdk.actors[ai].active = false
                     a.sdk.actors[ai].visible = false
                     a.sdk.clear_timers_for(target.id)
@@ -1847,6 +1856,7 @@ pub fn Arcade.apply_intents(
             .WriteComponent { target, key, value_json, .. } => {
                 a.sdk_on = true
                 if a.actor_index(target.id) is .Some(ai) {
+                    a.sdk.editing_actor(ai)
                     let _ = a.sdk.actors[ai].components.insert(key.clone(), value_json.clone())
                 }
             }
@@ -1934,6 +1944,7 @@ priv fn arcade_process_intents<M: GameplayModule>(
             .Spawn { target, translation, .. } => {
                 a.sdk_on = true
                 if a.actor_index(target.id) is .Some(ai) {
+                    a.sdk.editing_actor(ai)
                     a.sdk.actors[ai].active = true
                     a.sdk.actors[ai].visible = true
                     a.sdk.actors[ai].generation += 1u32
@@ -1967,6 +1978,7 @@ priv fn arcade_process_intents<M: GameplayModule>(
                                 mut a, mut module, tick, seat, seed, ai, bi, mut budget, mut events, mut finish_out,
                             )?
                         }
+                        a.sdk.editing_actor(ai)
                         a.sdk.actors[ai].active = false
                         a.sdk.actors[ai].visible = false
                         a.sdk.clear_timers_for(target.id)
@@ -1989,6 +2001,7 @@ priv fn arcade_process_intents<M: GameplayModule>(
             .WriteComponent { target, key, value_json, .. } => {
                 a.sdk_on = true
                 if a.actor_index(target.id) is .Some(ai) {
+                    a.sdk.editing_actor(ai)
                     let _ = a.sdk.actors[ai].components.insert(key.clone(), value_json.clone())
                 }
             }
@@ -2121,6 +2134,7 @@ priv fn arcade_run_behavior_spawn<M: GameplayModule>(
     module.on_behavior_spawn(mod_name, mut ctx, mut st, pr)?
     if a.metrics.enabled { a.record_hook(mod_name,tick,"spawn",1u64,"${a.sdk.actors[ai].id}/${a.sdk.actors[ai].bindings[bi].name}",hook_start,budget,ctx.budget) }
     budget = ctx.budget
+    a.sdk.editing_actor(ai)
     a.sdk.actors[ai].bindings[bi].state_json = st
     arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)
 }
@@ -2137,6 +2151,7 @@ priv fn arcade_run_behavior_destroy<M: GameplayModule>(
     module.on_behavior_destroy(mod_name, mut ctx, mut st, pr)?
     if a.metrics.enabled { a.record_hook(mod_name,tick,"destroy",1u64,"${a.sdk.actors[ai].id}/${a.sdk.actors[ai].bindings[bi].name}",hook_start,budget,ctx.budget) }
     budget = ctx.budget
+    a.sdk.editing_actor(ai)
     a.sdk.actors[ai].bindings[bi].state_json = st
     arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)
 }
@@ -2153,6 +2168,7 @@ priv fn arcade_run_behavior_tick<M: GameplayModule>(
     module.on_behavior_tick(mod_name, mut ctx, mut st, pr)?
     if a.metrics.enabled { a.record_hook(mod_name,tick,"tick",1u64,"${a.sdk.actors[ai].id}/${a.sdk.actors[ai].bindings[bi].name}",hook_start,budget,ctx.budget) }
     budget = ctx.budget
+    a.sdk.editing_actor(ai)
     a.sdk.actors[ai].bindings[bi].state_json = st
     arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)
 }
@@ -2169,6 +2185,7 @@ priv fn arcade_run_behavior_trigger<M: GameplayModule>(
     module.on_behavior_trigger(mod_name, mut ctx, mut st, pr, hit)?
     if a.metrics.enabled { a.record_hook(mod_name,tick,"trigger",1u64,"${a.sdk.actors[ai].id}/${a.sdk.actors[ai].bindings[bi].name}",hook_start,budget,ctx.budget) }
     budget = ctx.budget
+    a.sdk.editing_actor(ai)
     a.sdk.actors[ai].bindings[bi].state_json = st
     arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)
 }
@@ -2185,6 +2202,7 @@ priv fn arcade_run_behavior_message<M: GameplayModule>(
     module.on_behavior_message(mod_name, mut ctx, mut st, pr, msg)?
     if a.metrics.enabled { a.record_hook(mod_name,tick,"message",1u64,"${a.sdk.actors[ai].id}/${a.sdk.actors[ai].bindings[bi].name}",hook_start,budget,ctx.budget) }
     budget = ctx.budget
+    a.sdk.editing_actor(ai)
     a.sdk.actors[ai].bindings[bi].state_json = st
     arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)
 }
@@ -2201,6 +2219,7 @@ priv fn arcade_run_behavior_timer<M: GameplayModule>(
     module.on_behavior_timer(mod_name, mut ctx, mut st, pr, timer)?
     if a.metrics.enabled { a.record_hook(mod_name,tick,"timer",1u64,"${a.sdk.actors[ai].id}/${a.sdk.actors[ai].bindings[bi].name}",hook_start,budget,ctx.budget) }
     budget = ctx.budget
+    a.sdk.editing_actor(ai)
     a.sdk.actors[ai].bindings[bi].state_json = st
     arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)
 }
@@ -2482,6 +2501,7 @@ pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
         if a.metrics.enabled { a.record_hook(mod_name,tick,"batch",nr,"batch",hook_start,budget,ctx.budget) }
         budget = ctx.budget
         for ri in 0u64..nr {
+            a.sdk.editing_actor(row_actors[ri])
             a.sdk.actors[row_actors[ri]].bindings[row_binds[ri]].state_json = rows[ri].state_json.clone()
         }
         if arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out) is .Err(e) {
@@ -2648,6 +2668,7 @@ fn Arcade.step_post_scripts<P: PluginSet>(
         let .Some(hint) = a.poses.actor_of_body(i) else { continue }
         let ai = if hint < a.sdk.actors.len() && a.sdk.actors[hint].id == body.id { hint }
             else if a.sdk.find_actor(body.id) is .Some(row) { row } else { continue }
+        a.sdk.editing_actor(ai)
         a.sdk.actors[ai].translation = body.pose.translation
         a.sdk.actors[ai].rotation = body.pose.rotation
     }
@@ -2884,6 +2905,8 @@ pub fn Arcade.switch_level(
     a.sdk_on = setup.enabled
     a.runtime.spots = move spots
     a.runtime.policies = move policies
+    a.sdk.changing_layout()
+    std.mem.swap(mut sdk.undo, mut a.sdk.undo)
     a.sdk = move sdk
     a.poses = Poses.of(move names, move poses)
     a.poses.jumped()
@@ -3059,6 +3082,7 @@ pub fn Arcade.stream_tick(mut a: Arcade, project: Project, tick: u32, mut events
         }
         for ai in 0u64..a.sdk.actors.len() {
             let t = a.sdk.actors[ai].translation
+            a.sdk.editing_actor(ai)
             a.sdk.actors[ai].translation = [t[0u64] - dx, t[1u64] - dy, t[2u64] - dz]
         }
         for i in 0u64..a.named_sounds.voices.len() {

@@ -1,0 +1,71 @@
+namespace world
+
+priv fn actors_json(s: SdkStore) -> str {
+    let b = JsonBuf.with_capacity(4096u64)
+    s.append_snapshot_json(mut b)
+    b.into_str()
+}
+
+priv fn change_first_actor(mut game: Arcade) {
+    let target = ActorRef { world_id: game.sdk.world_id.clone(), id: game.sdk.actors[0u64].id.clone(), generation: game.sdk.actors[0u64].generation }
+    let finish: Option<MatchEnd> = .None
+    for value in ["1", "2", "3"] {
+        assert game.apply_intents([ScriptIntent.WriteComponent {
+            owner: "", target: target.clone_ref(), key: "progress", value_json: value.clone()
+        }], 1u32, mut finish) is .Ok(_)
+    }
+    assert game.sdk.actors[0u64].components.get_cloned("progress") == .Some("3")
+}
+
+test "SDK actor edits save one row per tick and reject appends and changes together" {
+    let .Ok(play) = echo_build_arcade() else { assert false; return }
+    let before = actors_json(play.sdk)
+    let staged = play.stage_tick(true)
+    assert play.sdk.actors.is_empty() && staged.sdk.undo.rows.is_empty()
+    change_first_actor(mut staged)
+    let more = staged.sdk.actors[0u64].clone_actor()
+    more.id = "late"
+    staged.sdk.register_actor(move more)
+    assert staged.sdk.undo.rows.len() == 1u64 && staged.sdk.undo.layout is .None
+    play.reject_tick(mut staged)
+    assert actors_json(play.sdk) == before
+    let next = play.stage_tick(true)
+    change_first_actor(mut next)
+    next.sdk.finish_actor_edits()
+    assert !next.sdk.undo.active && next.sdk.undo.rows.is_empty()
+    let accepted = actors_json(next.sdk)
+    assert accepted != before
+    let third = next.stage_tick(true)
+    third.sdk.editing_actor(0u64)
+    third.sdk.actors[0u64].visible = false
+    assert third.sdk.undo.rows.len() == 1u64
+    next.reject_tick(mut third)
+    assert actors_json(next.sdk) == accepted
+}
+
+test "SDK actor edits restore the pre-stream layout and bindings in either player" {
+    let .Ok(play) = echo_build_arcade() else { assert false; return }
+    let binding = BehaviorBinding { name: "a", module: "level", params_json: "{}", state_json: "1", initial_state_json: "0" }
+    play.sdk.actors[1u64].bindings.push(binding.clone_binding())
+    play.sdk.actors[1u64].bindings.push(move binding)
+    let before = actors_json(play.sdk)
+    let saved = play.before_recorded(true)
+    play.poses.stage()
+    play.sdk.dedup_bindings()
+    assert play.sdk.actors[1u64].bindings.len() == 1u64
+    change_first_actor(mut play)
+    assert play.sdk.undo.rows.len() == 2u64
+    play.sdk.changing_layout()
+    play.sdk.actors.swap(1u64, 0u64)
+    play.sdk.actors.truncate(1u64)
+    play.sdk.changing_layout()
+    play.abort_recorded(move saved)
+    assert actors_json(play.sdk) == before
+    assert play.sdk.actors[1u64].bindings.len() == 2u64
+    // A guest that does not opt in can write to the table directly.
+    let backup = play.before_recorded()
+    play.poses.stage()
+    play.sdk.actors.clear()
+    play.abort_recorded(move backup)
+    assert actors_json(play.sdk) == before
+}
