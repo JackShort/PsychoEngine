@@ -1182,6 +1182,18 @@ priv fn validate_desktop_libraries(names: [str]) -> Result<(), EngineFault> {
     .Ok(())
 }
 
+priv fn rsplit_os_path(path: str) -> Option<(str, str)> {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == 47u8 || b[i] == 92u8 {
+            return .Some((path[0u64..i].clone(), path[(i + 1u64)..b.len()].clone()))
+        }
+    }
+    .None
+}
+
 priv fn open_verified_player(
     engine_home: str,
     path: str,
@@ -1201,7 +1213,7 @@ priv fn open_verified_player(
         return .Err(EngineFault.new("authoring_leak", "'${path}' is an authoring player, which no game ships with"))
     }
 
-    let folder = match rsplit_once_byte(path, 47u8) { .Some((dir, _)) => dir, .None => "." }
+    let folder = match rsplit_os_path(path) { .Some((dir, _)) => dir, .None => "." }
     let receipt_path = "${folder}/psychoengine-player.json"
     let receipt_txt = std.sys.Fs.read_text(receipt_path) catch {
         _ => return .Err(EngineFault.new("invalid_player", "'${path}' has no build receipt, so its version is unknown"))
@@ -1287,6 +1299,29 @@ priv fn open_verified_player(
             warnings.push("dxcompiler.dll is not beside the player, so a 3D game needs a Vulkan driver, which current NVIDIA, AMD and Intel drivers include. See Direct3D 12 in docs/native-player.md")
         } else if !all_cleared {
             warnings.push(NOT_CLEARED_DXC_WARNING.clone())
+        }
+        // Stage SDL3.dll beside exported Windows games: prefer the copy staged next to the player
+        // binary, falling back to `ffi/sdl3/vendor/<target>/lib/SDL3.dll` in `engine_home`.
+        let sdl_name = "SDL3.dll"
+        let sdl_beside = "${folder}/${sdl_name}"
+        let sdl_vendor = "${engine_home}/ffi/sdl3/vendor/${target.label()}/lib/${sdl_name}"
+        let sdl_found: Option<(str, Vec<u8>)> = match try std.sys.Fs.read(sdl_beside) {
+            .Ok(sdata) => .Some((sdl_beside.clone(), move sdata))
+            .Err(_) => match try std.sys.Fs.read(sdl_vendor) {
+                .Ok(sdata) => .Some((sdl_vendor.clone(), move sdata))
+                .Err(_) => .None
+            }
+        }
+        if sdl_found is .Some((spath, sdata)) {
+            match identify_binary(sdata.view_of()) {
+                .Some((dt, true)) => {
+                    if dt != target {
+                        return .Err(EngineFault.new("invalid_player", "'${spath}' is not a ${target.label()} library"))
+                    }
+                }
+                _ => return .Err(EngineFault.new("invalid_player", "'${spath}' is not a ${target.label()} library"))
+            }
+            extras.push((sdl_name.clone(), move sdata))
         }
     }
 
@@ -1751,7 +1786,9 @@ priv fn export_native_from_web_dir_into(
         std.sys.Fs.write("${programs_dir}/${ename}", ebuf) catch {
             _ => return .Err(EngineFault.new("io_error", "cannot write extra '${ename}'"))
         }
-        let _ = sc_map.insert(ename.clone(), pe_codec.sha256(edata.view_of()))
+        if ename != "SDL3.dll" {
+            let _ = sc_map.insert(ename.clone(), pe_codec.sha256(edata.view_of()))
+        }
     }
     let nbuf = Vec.with_capacity<u8>(player.notices.len())
     nbuf.push_bytes(player.notices.view_of())
@@ -1846,10 +1883,10 @@ priv fn export_native_from_web_dir_staged(
     app_bundle: bool,
 ) -> Result<NativeExportReport, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
     let clean_dest = dest_dir.clone()
-    while clean_dest.len() > 1u64 && clean_dest.ends_with("/") {
+    while clean_dest.len() > 1u64 && (clean_dest.ends_with("/") || clean_dest.ends_with("\\")) {
         clean_dest = clean_dest[0u64..(clean_dest.len() - 1u64)].clone()
     }
-    let parent = match rsplit_once_byte(clean_dest, 47u8) {
+    let parent = match rsplit_os_path(clean_dest) {
         .Some((p, _)) => if p.is_empty() { "/" } else { p }
         .None => "."
     }
@@ -1882,7 +1919,7 @@ priv fn export_native_from_web_dir_staged(
             .Err(_) => .None
         }
         if rep.game_library is .Some((name,digest)) {
-            let dir = match rsplit_once_byte(rep.executable,47u8) { .Some((base,_)) => base, .None => "." }
+            let dir = match rsplit_os_path(rep.executable) { .Some((base,_)) => base, .None => "." }
             let path = "${dir}/${name}"
             let valid = false
             if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind is std.sys.FileKind.File
@@ -1930,10 +1967,10 @@ pub fn export_native_project(
 
     // Cook into an isolated sibling staging directory (`originals_only: true`, `include_frontend: false`)
     let clean_out = opts.output_dir.clone()
-    while clean_out.len() > 1u64 && clean_out.ends_with("/") {
+    while clean_out.len() > 1u64 && (clean_out.ends_with("/") || clean_out.ends_with("\\")) {
         clean_out = clean_out[0u64..(clean_out.len() - 1u64)].clone()
     }
-    let stage_parent = match rsplit_once_byte(clean_out, 47u8) {
+    let stage_parent = match rsplit_os_path(clean_out) {
         .Some((sp, _)) => if sp.is_empty() { "/" } else { sp }
         .None => "."
     }
@@ -2206,7 +2243,7 @@ pub fn export_native_zip(
     let dest_zip = match output_zip {
         .Some(oz) => oz.clone()
         .None => {
-            let .Some((parent, _)) = rsplit_once_byte(abs_folder, 47u8) else {
+            let .Some((parent, _)) = rsplit_os_path(abs_folder) else {
                 return .Err(EngineFault.new("invalid_request", "choose a folder below the root of the drive"))
             }
             let ver_part = match release.version { .Some(v) => "-${v}", .None => "" }
@@ -2216,12 +2253,13 @@ pub fn export_native_zip(
     if !ascii_lower(dest_zip).ends_with(".zip") {
         return .Err(EngineFault.new("invalid_request", "'${dest_zip}' does not end in .zip"))
     }
-    let dest_parent = match rsplit_once_byte(dest_zip, 47u8) { .Some((p, _)) => p, .None => "." }
+    let dest_parent = match rsplit_os_path(dest_zip) { .Some((p, _)) => p, .None => "." }
     std.sys.Fs.make_dir_all(dest_parent) catch {
         _ => return .Err(EngineFault.new("io_error", "cannot create '${dest_parent}'"))
     }
-    let resolved_parent = std.sys.Fs.resolve(dest_parent) catch { _ => dest_parent.clone() }
-    if resolved_parent == abs_folder || resolved_parent.starts_with("${abs_folder}/") {
+    let resolved_parent = (std.sys.Fs.resolve(dest_parent) catch { _ => dest_parent.clone() }).replace("\\", "/")
+    let abs_folder_norm = abs_folder.replace("\\", "/")
+    if resolved_parent == abs_folder_norm || resolved_parent.starts_with("${abs_folder_norm}/") {
         return .Err(EngineFault.new("invalid_request", "the zip cannot lie in the folder that goes into it"))
     }
 
@@ -2429,4 +2467,81 @@ test "a Mac receipt admits the six player libraries together and disallows a sec
     ]) is .Ok(_)
     assert validate_desktop_libraries(["libssl.3.dylib", "libssl.4.dylib"]) is .Err(_)
     assert validate_desktop_libraries(["libSDL3.0.dylib", "../libssl.dylib"]) is .Err(_)
+}
+
+priv fn test_minimal_pe32plus(is_dll: bool, arm64: bool) -> Vec<u8> {
+    let out = Vec.filled<u8>(0x200u64, 0u8)
+    out[0u64] = 77u8; out[1u64] = 90u8
+    pe_set_u32(mut out, 60u64, 0x80u32)
+    out[0x80u64] = 80u8; out[0x81u64] = 69u8; out[0x82u64] = 0u8; out[0x83u64] = 0u8
+    pe_set_u16(mut out, 0x84u64, if arm64 { 0xaa64u16 } else { 0x8664u16 })
+    pe_set_u16(mut out, 0x94u64, 240u16)
+    pe_set_u16(mut out, 0x96u64, if is_dll { 0x2022u16 } else { 0x0022u16 })
+    pe_set_u16(mut out, 0x98u64, 0x020bu16)
+    pe_set_u16(mut out, 0x98u64 + 68u64, WINDOWS_SUBSYSTEM_GUI)
+    out
+}
+
+test "Windows verified player stages SDL3.dll beside player or from vendor fallback and rejects invalid DLLs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let base_tmp = match std.sys.Env.var("TEMP") {
+            .Some(v) => v.replace("\\", "/")
+            .None => match std.sys.Env.var("TMPDIR") {
+                .Some(v) => v.replace("\\", "/")
+                .None => "/tmp"
+            }
+        }
+        let root = "${base_tmp}/pe-win-sdl3-stage-test"
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let target = DesktopTarget { os: .Windows, arm64: false }
+        let player_dir = "${root}/target/native/windows-x64"
+        let vendor_dir = "${root}/ffi/sdl3/vendor/windows-x64/lib"
+        assert (try std.sys.Fs.make_dir_all(player_dir)).is_ok()
+        assert (try std.sys.Fs.make_dir_all(vendor_dir)).is_ok()
+
+        let exe_bytes = test_minimal_pe32plus(false, false)
+        let notices_bytes = std.bytes.of_str("PsychoEngine desktop player for x86_64-pc-windows-msvc\n")
+        let receipt = "{\"schema\":1,\"target\":\"windows-x64\",\"version\":\"${ENGINE_VERSION}\",\"sha256\":\"${pe_codec.sha256(exe_bytes.view_of())}\",\"noticesSha256\":\"${pe_codec.sha256(notices_bytes.view_of())}\"}\n"
+        assert (try std.sys.Fs.write("${player_dir}/psychoengine-player.exe", exe_bytes)).is_ok()
+        assert (try std.sys.Fs.write("${player_dir}/${NATIVE_NOTICES_FILENAME}", notices_bytes)).is_ok()
+        assert (try std.sys.Fs.write("${player_dir}/psychoengine-player.json", std.bytes.of_str(receipt))).is_ok()
+
+        // 1. Vendor fallback when SDL3.dll is only in ffi/sdl3/vendor/windows-x64/lib/
+        let vendor_sdl = test_minimal_pe32plus(true, false)
+        vendor_sdl[0x180u64] = 0xAAu8
+        let vendor_sha = pe_codec.sha256(vendor_sdl.view_of())
+        assert (try std.sys.Fs.write("${vendor_dir}/SDL3.dll", vendor_sdl)).is_ok()
+        let v1 = match find_verified_desktop_player(root.clone(), .Some(target), .Some("${player_dir}/psychoengine-player.exe")) {
+            .Ok(vp) => move vp
+            .Err(f) => { std.test.assert_eq(f.message, "", "vendor fallback failed"); return }
+        }
+        let saw_vendor = false
+        for i in 0u64..v1.extras.len() {
+            let (n, b) = v1.extras[i]
+            if n == "SDL3.dll" && pe_codec.sha256(b.view_of()) == vendor_sha { saw_vendor = true }
+        }
+        assert saw_vendor
+
+        // 2. Copy beside player takes precedence over vendor fallback
+        let beside_sdl = test_minimal_pe32plus(true, false)
+        beside_sdl[0x180u64] = 0xBBu8
+        let beside_sha = pe_codec.sha256(beside_sdl.view_of())
+        assert (try std.sys.Fs.write("${player_dir}/SDL3.dll", beside_sdl)).is_ok()
+        let v2 = match find_verified_desktop_player(root.clone(), .Some(target), .Some("${player_dir}/psychoengine-player.exe")) {
+            .Ok(vp) => move vp
+            .Err(f) => { std.test.assert_eq(f.message, "", "beside player SDL3.dll failed"); return }
+        }
+        let saw_beside = false
+        for i in 0u64..v2.extras.len() {
+            let (n, b) = v2.extras[i]
+            if n == "SDL3.dll" && pe_codec.sha256(b.view_of()) == beside_sha { saw_beside = true }
+        }
+        assert saw_beside
+
+        // 3. Wrong architecture SDL3.dll (arm64 DLL beside x64 player) is rejected
+        let bad_sdl = test_minimal_pe32plus(true, true)
+        assert (try std.sys.Fs.write("${player_dir}/SDL3.dll", bad_sdl)).is_ok()
+        assert find_verified_desktop_player(root.clone(), .Some(target), .Some("${player_dir}/psychoengine-player.exe")) is .Err(_)
+    }
 }
