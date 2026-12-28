@@ -1,0 +1,66 @@
+namespace world
+
+/// The renderer consumes the authored component. Check each rectangle at
+/// the point where both scene readers still have the entity and field path.
+fn check_clearing(move f: Fields, mut issues: Vec<Issue>) {
+    f.needs(["areas"])
+    let items = f.list("areas")
+    let spec = ClearingSpec { areas: Vec.new<ClearArea>() }
+    for i in 0u64..items.len() {
+        let item = std.mem.replace(mut items[i], std.json.Value.Null)
+        let .Some(area) = Fields.of(move item, "${f.path}.areas[${i}]", mut f.found) else { continue }
+        area.needs(["size"])
+        let center = area.pair("center", [0.0f32, 0.0f32])
+        let size = area.pair("size", [0.0f32, 0.0f32])
+        spec.areas.push(ClearArea { center: center, size: size })
+        area.end([], mut f.found)
+    }
+    if f.found.is_empty() && spec.check() is .Err(why) { f.issue("areas", why) }
+    f.end([], mut issues)
+}
+
+priv fn read_clearing(payload: str, playable: bool) -> Reading {
+    let texts = ProjectTexts.new(r#"{"schema":1,"id":"home","name":"Home","scene":"main","seed":7,"tickLimit":600,"rules":"game","environment":{},"terrain":{}}"#)
+    let scene = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"floor\",\"name\":\"Floor\",\"components\":{\"Clearing\":${payload}}}]}"
+    let _ = texts.scenes.insert("main", move scene)
+    let _ = texts.scripts.insert("game", "")
+    if playable { read_project_playable(texts) } else { read_project(texts) }
+}
+
+test "clearing dimensions affect simulation identity, validate in both scene readers and retain the authored floor" {
+    let standard = r#"{"areas":[{"size":[2,3]}]}"#
+    let wide = r#"{"areas":[{"size":[2,4]}]}"#
+    for playable in [false, true] {
+        let r = read_clearing(standard, playable)
+        assert r.issues.is_empty()
+        let floor = r.project.scene.entities[0u64]
+        assert floor.has_clearing
+        assert floor.plugin_data.get_view("world.Clearing") is .Some(_)
+        assert r.project.simulation_identity() != read_clearing(wide, playable).project.simulation_identity()
+        let edge = r#"{"areas":[{"center":[-1000,1000],"size":[0.05,1000]}]}"#
+        assert read_clearing(edge, playable).issues.is_empty()
+        for bad in [
+            r#"{}"#,
+            r#"{"areas":[]}"#,
+            r#"{"areas":[{"size":[1,2,3]}]}"#,
+            r#"{"areas":[{"size":[0.049,1000]}]}"#,
+            r#"{"areas":[{"size":[1,1001]}]}"#,
+            r#"{"areas":[{"size":[1,2],"center":[-1001,0]}]}"#,
+            r#"{"areas":[{"size":[1,2],"angle":12}]}"#,
+            r#"{"areas":[{"size":[1,2]}],"unknown":0}"#,
+        ] {
+            let invalid = read_clearing(bad, playable)
+            assert !invalid.issues.is_empty()
+            assert invalid.issues[0u64].path.contains(".Clearing")
+        }
+        let rectangles = ""
+        for i in 0u64..33u64 {
+            if i > 0u64 { rectangles = "${rectangles}," }
+            rectangles = "${rectangles}{\"size\":[1,2]}"
+            if i >= 31u64 {
+                let limit = read_clearing("{\"areas\":[${rectangles}]}", playable)
+                assert limit.issues.is_empty() == (i == 31u64)
+            }
+        }
+    }
+}
