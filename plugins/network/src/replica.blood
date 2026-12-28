@@ -1,0 +1,341 @@
+/// A client replica applies the same wire masks as the server. Stage all
+/// changes before publishing a baseline, so a malformed row or truncated
+/// packet cannot corrupt the next delta.
+namespace pe_network
+
+priv fn replica_num(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    if v.get_view(key) is .Some(n) { return n.as_f64() ?? fallback }
+    fallback
+}
+priv fn replica_raw(v: std.json.Value, key: str, fallback: str) -> str {
+    if v.get_view(key) is .Some(n) { return canonical_json_value(n) }
+    fallback.clone()
+}
+priv fn replica_content(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(row) {
+        if row is .Object { .. } || row is .List { .. } { return canonical_json_value(row) }
+    }
+    "{}"
+}
+priv fn replica_digest(v: std.json.Value) -> str {
+    patch_content_digest(replica_raw(v, "applyTick", "null"), replica_raw(v, "patchId", "null"),
+                         replica_raw(v, "scriptSha256", "null"), replica_content(v, "tables"),
+                         replica_content(v, "tuning"), replica_raw(v, "version", "null"))
+}
+priv fn patch_integer(v: std.json.Value, key: str) -> bool {
+    let .Some(n) = v.get_view(key) else { return false }
+    let .Some(x) = n.as_f64() else { return false }
+    x.abs() <= 9007199254740991.0 && std.f64.floor(x) == x
+}
+priv fn replica_verify(v: std.json.Value) -> str {
+    let actual = match v.get_view("digest") { .Some(.Str { value }) => value.clone(), _ => "" }
+    let reason = ""
+    let expected = ""
+    if !(v.get_view("patchId") is .Some(.Str { .. })) || !patch_integer(v, "version") || !patch_integer(v, "applyTick") {
+        reason = "malformed_patch"
+    } else if actual.len() != 64u64 { reason = "missing_digest" }
+    else {
+        expected = replica_digest(v)
+        if expected != actual { reason = "digest_mismatch" }
+    }
+    let field = if reason == "" { "" } else { ",\"reason\":${json_str_lit(reason)}" }
+    "{\"ok\":${reason.is_empty()}${field},\"expected\":${json_str_lit(expected)},\"actual\":${json_str_lit(actual)}}"
+}
+
+priv fn replica_joint(mut joints: Vec<pe_math.Mat4>, row: std.json.Value, scaled: bool) -> bool {
+    let .List { items } = row else { return false }
+    let width = if scaled { 8u64 } else { 5u64 }
+    if items.len() != width { return false }
+    let .Some(index) = items[0u64].as_f64() else { return false }
+    if index < 0.0 || std.f64.floor(index) != index { return false }
+    if index >= joints.len().to_f64() { return true }
+    let fields = [0i32, 0i32, 0i32, 0i32, 0i32, 1000i32, 1000i32, 1000i32]
+    for i in 1u64..width {
+        let .Some(x) = items[i].as_f64() else { return false }
+        if std.f64.floor(x) != x { return false }
+        if i == 4u64 {
+            if x < 0.0 || x > 4294967295.0 { return false }
+            fields[i] = x.to_u32().to_i32()
+        } else {
+            if x < -2147483648.0 || x > 2147483647.0 { return false }
+            fields[i] = x.to_i32()
+        }
+    }
+    let translation = pe_math.Vec3.from_array(dequantize_pos([fields[1u64], fields[2u64], fields[3u64]]))
+    let rotation = pe_math.Quat.from_array(unpack_quat_smallest_three(fields[4u64].to_u32()))
+    let scale = pe_math.Vec3.from_array(dequantize_scale([fields[5u64], fields[6u64], fields[7u64]]))
+    joints[index.to_u64()] = pe_math.Mat4.from_scale_rotation_translation(scale, rotation, translation)
+    true
+}
+
+pub fn replica_pieces(v: std.json.Value) -> str {
+    let version = replica_num(v, "v", 0.0)
+    let size = replica_num(v, "n", 0.0)
+    if size < 1.0 || size > 4096.0 || std.f64.floor(size) != size || version < 0.0 || std.f64.floor(version) != version { return "null" }
+    let count = size.to_u64()
+    let joints = Vec.with_capacity<pe_math.Mat4>(count)
+    for _ in 0u64..count { joints.push(pe_math.Mat4.identity()) }
+    if v.get_view("z") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let .Some(index) = items[i].as_f64() else { return "null" }
+            if index < 0.0 || std.f64.floor(index) != index { return "null" }
+            if index < size { joints[index.to_u64()] = pe_math.Mat4.zero() }
+        }
+    }
+    for key in ["m", "s"] {
+        if v.get_view(key) is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                if !replica_joint(mut joints, items[i], key == "s") { return "null" }
+            }
+        }
+    }
+    let out = "{\"version\":${pe_codec.fmt_f64_shortest(version)},\"count\":${count},\"joints\":["
+    for i in 0u64..count {
+        let matrix = joints[i].to_cols_array()
+        for k in 0u64..16u64 {
+            if i != 0u64 || k != 0u64 { out.push(",") }
+            std.text.push_f32_shortest(mut out, matrix[k])
+        }
+    }
+    out.push("]}")
+    out
+}
+
+pub fn replica_query(op: str, v: std.json.Value) -> Result<str, str> {
+    if op == "canonical" { return .Ok(canonical_json_value(v)) }
+    if op == "digest" { return .Ok(replica_digest(v)) }
+    if op == "verify" { return .Ok(replica_verify(v)) }
+    if op == "pieces" { return .Ok(replica_pieces(v)) }
+    .Err("Unknown network query")
+}
+
+struct ReplicaBody {
+    entity: QuantizedEntity
+    rotation: [f32; 4]
+}
+priv fn ReplicaBody.new(id: u32) -> ReplicaBody {
+    let rot = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    ReplicaBody {
+        rotation: rot
+        entity: QuantizedEntity {
+            net_id: id, id: "", pos: [0i32, 0i32, 0i32], rot: pack_quat_smallest_three(rot)
+            scale: [1000i32, 1000i32, 1000i32], visible: true, clip: "", seconds_ms: 0u32
+            tint: [255u8, 255u8, 255u8], emission: 256u16, opacity: 255u8
+            parent_net_id: 0u32, parent_id: .None, components: ComponentMap.new()
+            state_hash: 0u64, last_changed_tick: 0u32, sleeping: false, slab_offset: 0u32, slab_len: 0u32
+        }
+    }
+}
+priv fn ReplicaBody.read(id: u32, v: std.json.Value) -> ReplicaBody fails { NetworkError } {
+    let body = ReplicaBody.new(id)
+    if v.get_view("qpos") is .Some(.List { items }) && items.len() == 3u64 {
+        for i in 0u64..3u64 { body.entity.pos[i] = (items[i].as_f64() ?? 0.0).to_i32() }
+    }
+    if v.get_view("rotation") is .Some(.List { items }) && items.len() == 4u64 {
+        for i in 0u64..4u64 { body.rotation[i] = (items[i].as_f64() ?? 0.0).to_f32() }
+        body.entity.rot = pack_quat_smallest_three(body.rotation)
+    }
+    if v.get_view("scale") is .Some(.List { items }) && items.len() == 3u64 {
+        for i in 0u64..3u64 { body.entity.scale[i] = std.f64.round((items[i].as_f64() ?? 1.0) * 1000.0).to_i32() }
+    }
+    if v.get_view("tint") is .Some(.List { items }) && items.len() == 3u64 {
+        for i in 0u64..3u64 { body.entity.tint[i] = std.f64.round((items[i].as_f64() ?? 1.0) * 255.0).to_u8() }
+    }
+    if v.get_view("visible") is .Some(.Bool { value }) { body.entity.visible = value }
+    if v.get_view("clip") is .Some(.Str { value }) { body.entity.clip = value.clone() }
+    body.entity.seconds_ms = std.f64.round(replica_num(v, "seconds", 0.0) * 1000.0).to_u32()
+    body.entity.emission = std.f64.round(replica_num(v, "emission", 1.0) * 256.0).to_u16()
+    body.entity.opacity = std.f64.round(replica_num(v, "opacity", 1.0) * 255.0).to_u8()
+    body.entity.parent_net_id = replica_num(v, "parentNetId", 0.0).to_u32()
+    let components = replica_raw(v, "components", "{}")
+    body.entity.components = ComponentMap.from_json_bytes(components)?
+    body
+}
+
+priv fn replica_triplet(a: f64, b: f64, c: f64) -> str {
+    "[${pe_codec.fmt_f64_shortest(a)},${pe_codec.fmt_f64_shortest(b)},${pe_codec.fmt_f64_shortest(c)}]"
+}
+priv fn replica_position(v: [i32; 3]) -> str {
+    replica_triplet(v[0u64].to_f64() / 1000.0, v[1u64].to_f64() / 1000.0, v[2u64].to_f64() / 1000.0)
+}
+priv fn ReplicaBody.json(b: ReplicaBody, mirror: bool, label: str, parent: str) -> str {
+    let e = b.entity
+    let q = b.rotation
+    let rot = "[${pe_codec.fmt_f32_shortest(q[0u64])},${pe_codec.fmt_f32_shortest(q[1u64])},${pe_codec.fmt_f32_shortest(q[2u64])},${pe_codec.fmt_f32_shortest(q[3u64])}]"
+    let tint = replica_triplet(e.tint[0u64].to_f64() / 255.0, e.tint[1u64].to_f64() / 255.0, e.tint[2u64].to_f64() / 255.0)
+    let clip = if !mirror && e.clip == "" { "null" } else { json_str_lit(e.clip) }
+    let out = "{\"at\":${replica_position(e.pos)},\"rotation\":${rot},\"scale\":${replica_position(e.scale)},\"visible\":${e.visible}"
+    out.push(",\"clip\":${clip},\"seconds\":${pe_codec.fmt_f64_shortest(e.seconds_ms.to_f64() / 1000.0)},\"tint\":${tint}")
+    out.push(",\"emission\":${pe_codec.fmt_f64_shortest(e.emission.to_f64() / 256.0)},\"opacity\":${pe_codec.fmt_f64_shortest(e.opacity.to_f64() / 255.0)}")
+    out.push(",\"components\":${e.components.to_json_str()}")
+    if mirror {
+        out.push(",\"qpos\":[${e.pos[0u64]},${e.pos[1u64]},${e.pos[2u64]}],\"parentNetId\":${e.parent_net_id}")
+    } else {
+        out.push(",\"id\":${json_str_lit(label)},\"netId\":${e.net_id},\"parent\":${parent}")
+        if e.components.get(PIECES_COMPONENT_KEY) is .Some(raw) {
+            let row = std.json.Value.parse(raw) catch { _ => std.json.Value.Null }
+            let pieces = replica_pieces(row)
+            if pieces != "null" { out.push(",\"pieces\":${pieces}") }
+        }
+    }
+    out.push("}")
+    out
+}
+
+pub struct Replica {
+    names: pe_codec.SortedMap<str>
+    bodies: pe_codec.SortedMap<ReplicaBody>
+}
+pub fn Replica.new() -> Replica {
+    Replica { names: pe_codec.SortedMap.new<str>(), bodies: pe_codec.SortedMap.new<ReplicaBody>() }
+}
+pub fn Replica.seeded(names: str, bodies: str) -> Replica fails { NetworkError } {
+    let r = Replica.new()
+    for source in 0u64..2u64 {
+        let text = if source == 0u64 { names.clone() } else { bodies.clone() }
+        let v = std.json.Value.parse(text) catch { _ => fail net_err("Invalid replica table") }
+        let .List { items } = v else { fail net_err("Expected replica table") }
+        for i in 0u64..items.len() {
+            let .List { items: row } = items[i] else { fail net_err("Invalid replica row") }
+            if row.len() != 2u64 { fail net_err("Invalid replica row width") }
+            let .Some(n) = row[0u64].as_f64() else { fail net_err("Invalid replica ID") }
+            if n < 0.0 || n > 4294967295.0 || std.f64.floor(n) != n { fail net_err("Invalid replica ID") }
+            let id = n.to_u32()
+            if source == 0u64 {
+                let .Str { value } = row[1u64] else { fail net_err("Invalid replica name") }
+                let _ = r.names.insert("${id}", value.clone())
+            } else {
+                let _ = r.bodies.insert("${id}", ReplicaBody.read(id, row[1u64])?)
+            }
+        }
+    }
+    r
+}
+
+priv fn replica_document(bytes: [u8]) -> str fails { NetworkError } {
+    let raw = utf8_from_slice(bytes)?
+    let _ = std.json.Value.parse(raw) catch { _ => fail net_err("Malformed binary delta JSON") }
+    raw
+}
+priv fn replica_frame(f: BinaryDeltaFrame, baseline: bool) -> str fails { NetworkError } {
+    let projected = (f.flags & FLAG_PROJECTED) != 0u8
+    let rewound = (f.flags & FLAG_REWOUND) != 0u8
+    let mode = if projected { "projected" } else { "lockstep" }
+    let seat = if f.seat == 255u8 { "null" } else { "${f.seat}" }
+    let out = "{\"binary\":true,\"mode\":\"${mode}\",\"projected\":${projected},\"baseline\":${baseline},\"rewound\":${rewound}"
+    out.push(",\"from\":${f.from_tick},\"to\":${f.to_tick},\"serverTick\":${f.server_tick},\"ack\":${f.ack},\"next\":${f.next_seq}")
+    out.push(",\"seat\":${seat},\"generation\":${f.generation},\"digest\":${json_str_lit(f.digest)}")
+    if f.ack_seq is .Some(seq) && f.ack_tick is .Some(tick) {
+        out.push(",\"ackSeq\":${seq},\"lastAckSeq\":${seq},\"ackTick\":${tick}")
+    }
+    if f.state_json is .Some(raw) {
+        let doc = replica_document(raw.view_of())?
+        out.push(",\"state\":${doc}")
+    }
+    if f.clock_json is .Some(raw) {
+        let doc = replica_document(raw.view_of())?
+        out.push(",\"clock\":${doc}")
+    }
+    if !f.events.is_empty() {
+        out.push(",\"events\":[")
+        for i in 0u64..f.events.len() {
+            if i > 0u64 { out.push(",") }
+            let e = f.events[i]
+            out.push("{\"tick\":${e.tick},\"id\":${json_str_lit(e.id)},\"kind\":${json_str_lit(e.kind)},\"detail\":${json_str_lit(e.detail)}}")
+        }
+        out.push("]")
+    }
+    if !f.commits.is_empty() {
+        out.push(",\"commits\":[")
+        for i in 0u64..f.commits.len() {
+            if i > 0u64 { out.push(",") }
+            let c = f.commits[i]
+            out.push("{\"tick\":${c.tick},\"digest\":${json_str_lit(c.digest)},\"commands\":[")
+            for k in 0u64..c.command_jsons.len() {
+                if k > 0u64 { out.push(",") }
+                let text = replica_document(c.command_jsons[k].view_of())?
+                out.push(json_str_lit(text))
+            }
+            out.push("],\"events\":[")
+            for k in 0u64..c.events.len() {
+                if k > 0u64 { out.push(",") }
+                out.push(json_str_lit(c.events[k]))
+            }
+            out.push("]}")
+        }
+        out.push("]")
+    }
+    out
+}
+priv fn Replica.name(r: Replica, added: pe_codec.SortedMap<str>, id: u32) -> Option<str> {
+    let key = "${id}"
+    if added.get_cloned(key) is .Some(label) { return .Some(move label) }
+    r.names.get_cloned(key)
+}
+
+pub fn Replica.decode(mut r: Replica, bytes: [u8]) -> str fails { NetworkError } {
+    if bytes.len() < 3u64 || bytes[0u64] != BINARY_MAGIC || bytes[1u64] != BINARY_VERSION {
+        fail net_err("Unsupported 0xB1 binary delta header")
+    }
+    let f = decode_delta(bytes)?
+    let baseline = (f.flags & FLAG_BASELINE) != 0u8
+    let frame = replica_frame(f, baseline)?
+    let added = pe_codec.SortedMap.new<str>()
+    let changed = pe_codec.SortedMap.new<ReplicaBody>()
+    let names = "["
+    for i in 0u64..f.names.len() {
+        let n = f.names[i]
+        let _ = added.insert("${n.net_id}", n.name.clone())
+        if i > 0u64 { names.push(",") }
+        names.push("[${n.net_id},${json_str_lit(n.name)}]")
+    }
+    names.push("]")
+    frame.push(",\"entities\":[")
+    for i in 0u64..f.entities.len() {
+        let d = f.entities[i]
+        let key = "${d.net_id}"
+        let body = if changed.get_cloned(key) is .Some(last) { move last }
+                   else if !baseline && r.bodies.get_cloned(key) is .Some(last) { move last }
+                   else { ReplicaBody.new(d.net_id) }
+        apply_entity_delta(mut body.entity, d)?
+        if (d.field_mask & BIT_ROT) != 0u16 { body.rotation = unpack_quat_smallest_three(body.entity.rot) }
+        let label = r.name(added, d.net_id) ?? "#${key}"
+        let parent = "null"
+        if body.entity.parent_net_id != 0u32 && r.name(added, body.entity.parent_net_id) is .Some(name) { parent = json_str_lit(name) }
+        if i > 0u64 { frame.push(",") }
+        frame.push(body.json(false, label, parent))
+        let _ = changed.insert(move key, move body)
+    }
+    frame.push("],\"removed\":[")
+    let removed = "["
+    let first = true
+    for i in 0u64..f.removed.len() {
+        let id = f.removed[i]
+        if i > 0u64 { removed.push(",") }
+        removed.push("${id}")
+        if r.name(added, id) is .Some(name) {
+            if !first { frame.push(",") }
+            first = false
+            frame.push(json_str_lit(name))
+        }
+    }
+    frame.push("]}")
+    removed.push("]")
+    let mirrors = "["
+    if baseline { r.bodies = pe_codec.SortedMap.new<ReplicaBody>() }
+    for i in 0u64..f.names.len() {
+        let n = f.names[i]
+        let _ = r.names.insert("${n.net_id}", n.name.clone())
+    }
+    for i in 0u64..changed.len() {
+        if changed.key_at(i) is .Some(k) && changed.val_at_view(i) is .Some(body) {
+            if i > 0u64 { mirrors.push(",") }
+            let raw = body.json(true, "", "")
+            mirrors.push("[${k},${raw}]")
+            let _ = r.bodies.insert("${body.entity.net_id}", ReplicaBody { entity: body.entity.duplicate(), rotation: body.rotation })
+        }
+    }
+    mirrors.push("]")
+    for i in 0u64..f.removed.len() { let _ = r.bodies.remove("${f.removed[i]}") }
+    "{\"frame\":${frame},\"names\":${names},\"changed\":${mirrors},\"removed\":${removed}}"
+}

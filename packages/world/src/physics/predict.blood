@@ -1,0 +1,32 @@
+/// Read-only transient motion for a network replica. The caller owns no
+/// live handle to a body and cannot advance a world through this interface.
+namespace world
+
+pub fn Physics.predict_move_json(w: Physics, terrain: Terrain, raw: str) -> Result<str, str> {
+    let issues = Vec.new<Issue>()
+    let .Some(f) = Fields.of_text(raw, "predictMove", mut issues) else { return .Err("predictMove needs a request object") }
+    if !f.has("translation") || !f.has("displacement") { f.issue("translation", "predictMove requires translation and displacement") }
+    for key in ["carry", "carryRotation", "localSpace"] {
+        if f.has(key) { f.issue(key, "Unsupported predictMove field") }
+    }
+    let translation = f.triple("translation", [0.0f32, 0.0f32, 0.0f32])
+    let rotation = f.quad("rotation", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let entity = f.maybe_text("entityId")
+    let radius = pe_math.f32_clamp(f.number("radius", 0.35f32), 0.05f32, 5.0f32)
+    let half = pe_math.f32_clamp(f.number("halfHeight", 0.55f32), 0.0f32, 10.0f32)
+    let only = f.flag("staticOnly", true)
+    let ignore = f.maybe_text("ignore")
+    if ignore is .None { ignore = entity.clone() }
+    let request = read_move(mut f)
+    request.carry = false
+    f.end([], mut issues)
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    let body = Body.default()
+    body.kind = .Kinematic
+    body.shape = .Capsule { radius: radius, half_height: half }
+    if entity is .Some(id) && w.body(id) is .Some(existing) { body = move existing }
+    let moved = w.predict_character_step(terrain, body, translation, rotation, request, ignore, only)?
+    let out = JsonBuf.with_capacity(512u64)
+    push_movement_json(mut out, moved)
+    .Ok(out.into_str())
+}

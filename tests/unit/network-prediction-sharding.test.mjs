@@ -1,15 +1,25 @@
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {
+  connectNetwork,
+  splitFrame,
+  Reassembly,
   NetworkPeer,
   ProjectedPredictor,
   canonicalJson,
   computeHotPatchDigest,
   decodeBinaryDelta,
+  decodeProjectedPieces,
   handoffTargetOf,
   sha256Hex,
   verifyHotPatchDigest,
 } from '../../web/network.mjs'
+import * as player from '../../target/client/player.js'
+import {readFileSync} from 'node:fs'
+
+const module=new WebAssembly.Module(readFileSync(new URL('../../target/client/player_bg.wasm',import.meta.url)))
+player.initSync({module})
+connectNetwork(player,module)
 
 // Helper: encode a 0xB1 binary delta frame matching Rust `network/codec.rs` byte-for-byte.
 function writeUvarint(out, v) {
@@ -176,6 +186,82 @@ const STUB_HANDSHAKE = {
   assert.equal(decodedAck.lastAckSeq, 5)
   assert.equal(decodedAck.ackTick, 8)
   assert.ok(Math.abs(decodedAck.entities[0].at[0] - 3.25) < 1e-4)
+}
+
+// Full style, parent, skeletal pieces, control clocks and lockstep records.
+// Corrupt tails must leave both diagnostic maps and live replay state intact.
+{
+  const full = [0xb1,1,0xff,0,1,1,0,1,255,3,0]
+  writeUvarint(full, 2)
+  writeUvarint(full, 1); writeStr(full, 'hull')
+  writeUvarint(full, 2); writeStr(full, 'wing')
+  writeUvarint(full, 1)
+  writeUvarint(full, 2); writeUvarint(full, 255)
+  for (const n of [1024,500,-2530]) writeIvarint(full,n)
+  full.push(0,2,8,224)
+  for (const n of [1500,900,250]) writeIvarint(full,n)
+  full.push(1)
+  writeStr(full,'glide'); writeUvarint(full,1234)
+  full.push(14,250,30); writeUvarint(full,384); full.push(210)
+  writeUvarint(full,1)
+  const pieces = {v:4,n:4,z:[0],m:[[2,100,200,300,0xe0080200]],s:[[3,700,-400,100,0xe0080200,800,900,1000]]}
+  writeStr(full,JSON.stringify({health:13,_pieces:pieces}))
+  writeUvarint(full,0)
+  writeStr(full,'{"phase":"move"}')
+  writeUvarint(full,1); writeUvarint(full,1)
+  writeStr(full,'evt'); writeStr(full,'hit'); writeStr(full,'wing')
+  writeStr(full,'{"time":0.5}')
+  writeUvarint(full,1); writeUvarint(full,1); writeStr(full,'a1')
+  writeUvarint(full,1)
+  const command={action:'input',seat:0,input:{jump:1},id:'c1',tick:1}
+  writeStr(full,JSON.stringify(command))
+  writeUvarint(full,1); writeStr(full,'evt')
+  writeUvarint(full,9); writeUvarint(full,1)
+  const packet=Uint8Array.from(full)
+  const state={names:new Map(),baselines:new Map()}
+  const frame=decodeBinaryDelta(packet,state)
+  assert.equal(frame.seat,null)
+  assert.equal(frame.rewound,true)
+  assert.deepEqual(frame.clock,{time:0.5})
+  assert.deepEqual(frame.state,{phase:'move'})
+  assert.deepEqual(frame.events,[{tick:1,id:'evt',kind:'hit',detail:'wing'}])
+  assert.deepEqual(JSON.parse(frame.commits[0].commands[0]),command)
+  assert.deepEqual(frame.commits[0].events,['evt'])
+  assert.equal(frame.ackSeq,9)
+  const wing=frame.entities[0]
+  assert.equal(wing.parent,'hull')
+  assert.deepEqual(wing.scale,[1.5,0.9,0.25])
+  assert.equal(wing.emission,1.5)
+  assert.equal(wing.opacity,210/255)
+  assert.equal(wing.clip,'glide')
+  assert.equal(wing.seconds,1.234)
+  assert.deepEqual(wing.pieces,decodeProjectedPieces(pieces))
+  assert.equal(wing.pieces.count,4)
+  assert.equal(wing.pieces.joints.length,64)
+  assert.ok(wing.pieces.joints.subarray(0,16).every(n=>n===0))
+  assert.equal(wing.pieces.joints[16],1)
+  assert.ok(Math.abs(wing.pieces.joints[44]-0.1)<1e-6)
+  assert.ok(Math.abs(wing.pieces.joints[61]+0.4)<1e-6)
+  assert.equal(decodeProjectedPieces({v:1,n:4097}),null)
+
+  const partial=[0xb1,1,64,1,2,2,0,2,0,3,0,0,1,2]
+  writeUvarint(partial,257)
+  for(const n of [12,-200,65]) writeIvarint(partial,n)
+  partial.push(0)
+  const sparse=Uint8Array.from(partial)
+  assert.deepEqual(decodeBinaryDelta(sparse,state).entities[0].at,[1.036,0.3,-2.465])
+  const before=structuredClone(state)
+  for(let n=0;n<packet.length;n++) assert.throws(()=>decodeBinaryDelta(packet.subarray(0,n),state))
+  assert.deepEqual(state,before)
+  for(const source of [state,before]){
+    const next=decodeBinaryDelta(sparse,source).entities[0]
+    assert.deepEqual(next.at,[1.048,0.1,-2.4])
+    assert.equal(next.parent,'hull')
+    assert.deepEqual(next.pieces,wing.pieces)
+    const gone=decodeBinaryDelta(encodeTestB1Frame({removed:[2]}),source)
+    assert.deepEqual(gone.removed,['wing'])
+    assert.equal(source.baselines.has(2),false)
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -566,13 +652,9 @@ console.log('network-prediction-sharding.test.mjs: all assertions passed')
   const fs = await import('node:fs')
   const vm = await import('node:vm')
   const netSrc = fs.readFileSync(new URL('../../web/network.mjs', import.meta.url), 'utf8')
-  const dStart = netSrc.indexOf('const DATAGRAM_MAGIC=')
-  const dEnd = netSrc.indexOf('function datagramOf(', dStart)
-  assert.ok(dStart >= 0 && dEnd > dStart)
-  const {splitFrame, Reassembly, DATAGRAM_FRAGMENTS} = vm.runInNewContext(
-    netSrc.slice(dStart, dEnd) + ';({splitFrame, Reassembly, DATAGRAM_FRAGMENTS})', {Uint8Array, DataView}
-  )
-  assert.equal(DATAGRAM_FRAGMENTS, 64)
+  // Exercise the actual game codec, including both sides of its bound.
+  assert.equal(splitFrame(1,new Uint8Array(64000)).length,64)
+  assert.equal(splitFrame(1,new Uint8Array(64001)),null)
   // 20 KB payload -> 20 fragments (previously rejected past 8 fragments / 8 KB).
   const payload = new Uint8Array(20000)
   for (let i = 0; i < payload.length; i++) payload[i] = i & 0xff

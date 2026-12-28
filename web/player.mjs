@@ -4463,6 +4463,14 @@ export class Game {
     return this._tick + 1
   }
 
+  predictMove(requestJSON) {
+    const e = this._wasm()
+    if (!e) throw Error('predictMove requires an active world')
+    return withU8(e, requestJSON, (ptr, len) => callOutString(
+      e, 'pe_game_predict_move', 'pe_game_read_out', 'pe_game_last_error',
+      this._handle, [ptr, len], 1024, true))
+  }
+
   digest() {
     const e = this._wasm()
     if (e) return callOutString(e, 'pe_game_digest', 'pe_game_read_out', null, this._handle, [], 128, false)
@@ -5791,6 +5799,88 @@ export class OpeningBook extends BookHandle {
   told(request, tick, ticks) { return !!this.e.pe_book_opening_told(this.handle, request, tick, ticks) }
   end(request) { return !!this.e.pe_book_opening_end(this.handle, request) }
   model() { return readStringExport('pe_book_opening_model', [this.handle]) }
+}
+
+// Native network handles bridge only byte slices, UTF-8 and the lifetime
+// of the Wasm object. No browser codec, physics or guest evaluator.
+const networkHandles = typeof FinalizationRegistry === 'function'
+  ? new FinalizationRegistry(({ release, handle }) => release(handle))
+  : null
+
+class NetworkHandle {
+  constructor(e, handle, release) {
+    if (!handle) throw new Error('Cannot initialize network state')
+    this.e = e
+    this.handle = handle
+    this.release = release
+    networkHandles?.register(this, { release, handle }, this)
+  }
+  free() {
+    if (!this.handle) return
+    networkHandles?.unregister(this)
+    this.release(this.handle)
+    this.handle = 0n
+  }
+}
+class NetworkClient extends NetworkHandle {
+  constructor(kind, first, second) {
+    const e = requireWasm().exports
+    const h = withU8(e, first, (a, b) => withU8(e, second, (c, d) =>
+      guardWasmCall(() => e.pe_net_new(kind, a, b, c, d))))
+    super(e, h, e.pe_net_free)
+  }
+  command(op, data) {
+    const { e, handle } = this
+    return withU8(e, op, (a, b) => withU8(e, data, (c, d) =>
+      callOutString(e, 'pe_net_command', 'pe_net_text', 'pe_net_text', handle, [a, b, c, d], 4096, true)))
+  }
+}
+export class NetPredict extends NetworkClient {
+  constructor(settings) { super(0, settings, '') }
+}
+export class NetReplica extends NetworkClient {
+  constructor(names, bodies) { super(1, names, bodies) }
+  decode(bytes) { return this.command('decode', bytes) }
+}
+export class NetFrames extends NetworkHandle {
+  constructor() {
+    const e = requireWasm().exports
+    super(e, guardWasmCall(() => e.pe_net_frames()), e.pe_net_frames_free)
+  }
+  split(id, frame) {
+    const { e, handle } = this
+    return withU8(e, frame, (ptr, len) => guardWasmCall(() => e.pe_net_split(handle, id, ptr, len)))
+  }
+  accept(bytes) {
+    const { e, handle } = this
+    const n = withU8(e, bytes, (ptr, len) => guardWasmCall(() => e.pe_net_accept(handle, ptr, len)))
+    return this.part(-1, n)
+  }
+  part(index, size) {
+    const { e, handle } = this
+    const n = size ?? guardWasmCall(() => e.pe_net_part(handle, index, 0, 0))
+    if (!n) return new Uint8Array()
+    const slot = allocBytes(e, n, 16)
+    try {
+      const got = guardWasmCall(() => e.pe_net_part(handle, index, slot.ptr, n))
+      return new Uint8Array(e.memory.buffer, slot.ptr, got).slice()
+    } finally {
+      freeBytes(e, slot.ptr, slot.cap)
+    }
+  }
+}
+export function pe_net_binary(prefix, length) {
+  const { exports: e } = requireWasm()
+  return !!guardWasmCall(() => e.pe_net_binary(prefix, length))
+}
+export function pe_net_sha256(bytes) {
+  const { exports: e } = requireWasm()
+  return withU8(e, bytes, (p, n) => readStringExport('pe_net_sha256', [p, n]))
+}
+export function pe_net_query(op, text) {
+  const { exports: e } = requireWasm()
+  return withU8(e, op, (a, b) => withU8(e, text, (c, d) =>
+    readStringExport('pe_net_query', [a, b, c, d])))
 }
 
 export class InputRules {

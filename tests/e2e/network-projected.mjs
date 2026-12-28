@@ -185,10 +185,15 @@ function createProjectedProject(label = 'proj', ops = projectedProjectOps()) {
   return {...ctx, build: end.build, playRevision: patched.revision, dir, standbyProject}
 }
 
-// The SDK loads the actual player lazily when a game replica requests it.
+// Drive the same compiled player and codec as the packaged network client.
 async function loadNetworkModule() {
-  if (!globalThis.location) globalThis.location = {href: 'http://127.0.0.1/'}
-  return import(pathToFileURL(path.join(root, 'web/network.mjs')).href)
+  const player=await import('../../target/client/player.js')
+  const module=new WebAssembly.Module(fs.readFileSync(path.join(root,'target/client/player_bg.wasm')))
+  player.initSync({module})
+  const network=await import('../../web/network.mjs')
+  network.connectNetwork(player,module)
+  if(!globalThis.location)globalThis.location={href:'http://127.0.0.1/'}
+  return network
 }
 
 async function testProjectedAndBinaryDeltas(ctx, sdk) {
