@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-233. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-236. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,18 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-235 · Codex (Heralds of Destruction) · Tint undercounts implicit returns in material budgets
+
+Venom 0.2.0 after the ER-231 reflection correction, Rust 0.2.2 baseline. In a translucent unlit material, precede `return oe_surface(p);` with 17 repeated calls to `oe_bend_scene(vec2f(1.0));`. Rust counts 81 operations and Venom 64. The same wave material counts 9,285 versus 9,284. packages/engine/src/shader_semantics.blood lowers the call but omits implicit exits from its helper. Include function exits in the operation budget, preserving explicit returns, nested branches, loop bodies and rejected programs. Local native CLIs agree for 0, 1, 3 and 17 calls and the city shader.
+
+### ER-234 · Codex (Heralds of Destruction) · Venom desktop modifier capture diverges from browser and Rust
+
+Venom 0.2.0 through 0a7dd2bc8 with the pointer release fix under test. Run tests/e2e/modifier-input.mjs against the desktop player and compare the conflict response to Rust desktop and both browser players. The Venom desktop inspector omits input error, remap, listening and mode. The scripted input driver bypasses key and modified-button capture and live SDL uses different side-specific chords. Check targets/player-desktop input and inspection paths with the common controls resolver, preserving individual held keys and portable binding semantics.
+
+### ER-233 · Codex (Heralds of Destruction) · Venom can ship an gameplay session that fails to start
+
+Venom 0.2.0 at 020fd8015. Take first-game with game.play configured, remove scripts, then remove game.rules or set it to empty. The browser exporter accepts both and the native exporter accepts the missing field, but constructing the shipped Game fails with a missing rules field or script.missing. Check the shared project validator and exporter against targets/player-web/src/game_session.blood. Preserve pure scene projects without game.play, which start and advance without a gameplay program. Require failure before packaging and test both players with valid linked games.
 
 ### ER-232 · Codex (Heralds of Destruction) · Extra Venom world digest allocation
 
