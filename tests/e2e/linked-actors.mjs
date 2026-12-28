@@ -9,7 +9,7 @@ const file = name => readFileSync(join(app, name))
 const { initSync, Game } = await import(pathToFileURL(join(app, 'player.js')))
 const module = new WebAssembly.Module(file('player_bg.wasm'))
 assert.deepEqual(WebAssembly.Module.imports(module), [])
-initSync({module})
+const { exports: worker } = initSync({module})
 const world = file('world.json').toString(), source = file('orders.venom')
 const scene = JSON.parse(world).scene
 assert.equal(scene.entities.length, 24265)
@@ -29,6 +29,12 @@ const inspect = (player, tick) => {
   }
   return s
 }
+inspect(game, 0)
+// The speculative worker has no copy of the linked program. Publishing an
+// ordinary module tick here would advance the clock without running the game.
+assert.equal(worker.pe_tick_begin(game._handle), 0n)
+assert.equal(worker.pe_tick_record(game._handle, 1), 0n)
+assert.equal(worker.pe_tick_commands(game._handle, 1), -1n)
 inspect(game, 0)
 const steps = [], checkpoints = [game.digest()]
 for (let tick = 1; tick <= 6; tick++) {
