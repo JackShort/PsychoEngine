@@ -15,7 +15,7 @@ pub enum StreamOp {
     /// Measurements from the authoritative game including room and diffraction paths.
     Paths { rows: std.json.Value }
     /// Configure parameter declarations & spatial policy.
-    Configure { params: Vec<AudioParameter>, spatial: bool, binaural: bool, speed_of_sound: f32, air_absorption: f32, limit: u64 }
+    Configure { params: Vec<AudioParameter>, spatial: bool, binaural: bool, speed_of_sound: f32, air_absorption: f32, limit: u64, gains: BankGains = BankGains.default() }
     /// Authoring defaults before the first spatial voice starts.
     SpatialDefaults { emitter: SpatialEmitter }
     /// Register a compiled graph plan (and optional pre-baked finite clip slot).
@@ -36,6 +36,8 @@ pub enum StreamOp {
         velocity: [f32; 3]
         start_sample: u64
         elapsed: u32
+        cue: str = ""
+        spatial: Option<BankEmitter> = .None
     }
     /// Smoothly release a running continuous graph instance by name.
     Stop { instance: str, at_sample: u64 }
@@ -46,7 +48,7 @@ pub enum StreamOp {
     /// Apply measured acoustic obstruction (`gain`, `cutoff_hz`) to a voice/instance.
     Obstruct { target: str, gain: f32, cutoff_hz: f32 }
     /// Update listener pose and velocity for 3D continuous/spatial voices.
-    Listener { ear: Ear, velocity: [f32; 3], cut: bool }
+    Listener { ear: Ear, velocity: [f32; 3], cut: bool, sample: u64 = 0u64 }
     /// Reset the continuous stream transport and stop all continuous voices.
     Reset
 }
@@ -150,6 +152,7 @@ pub struct ContinuousStream {
     head: BankHead
     speed_of_sound: f32
     limit: u64
+    gains: BankGains
     /// 48 kHz sample clock rendered so far.
     pub cursor: u64
     /// Resampler phase when device rate != 48 kHz.
@@ -185,6 +188,7 @@ pub fn ContinuousStream.new() -> ContinuousStream {
         head: live_head(Ear.new([0.0f64; 3], [0.0f64, 0.0f64, -1.0f64]), [0.0f32; 3])
         speed_of_sound: AUDIO_SPEED_OF_SOUND
         limit: 64u64
+        gains: BankGains.default()
         cursor: 0u64
         phase: 0.0f64
         prev_dry: Vec.filled<f32>(10u64, 0.0f32)
@@ -276,7 +280,7 @@ pub fn ContinuousStream.apply(mut s: ContinuousStream, move op: StreamOp) {
             s.have_curr = false
         }
         .Paths { .. } => {}
-        .Configure { params, spatial, binaural, speed_of_sound, air_absorption, limit } => {
+        .Configure { params, spatial, binaural, speed_of_sound, air_absorption, limit, gains } => {
             s.param_specs = move params
             s.ramps.clear()
             s.param_values.clear()
@@ -289,6 +293,7 @@ pub fn ContinuousStream.apply(mut s: ContinuousStream, move op: StreamOp) {
             s.scene = live_space(binaural, speed_of_sound, air_absorption)
             s.speed_of_sound = speed_of_sound
             s.limit = if limit > 0u64 { limit } else { 64u64 }
+            s.gains = gains
         }
         .SpatialDefaults { emitter } => {
             s.scene.spatial.distance = emitter.controls.distance
@@ -315,7 +320,8 @@ pub fn ContinuousStream.apply(mut s: ContinuousStream, move op: StreamOp) {
             s.sample_names.push(move name)
             s.sample_clips.push(move clip)
         }
-        .Start { graph, instance, voice_name, bus, gain, pitch, priority, range, at, velocity, start_sample, elapsed } => {
+        .Start { graph, instance, voice_name, bus, gain, pitch, priority, range, at, velocity, start_sample, elapsed, cue, spatial } => {
+            let _ = cue
             let .Some(pidx) = s.find_plan(graph) else {
                 s.dropped += 1u64
                 return
@@ -353,13 +359,13 @@ pub fn ContinuousStream.apply(mut s: ContinuousStream, move op: StreamOp) {
                 return
             }
             let fade_frames = graph_frames(plan.fade)
-            let eff_fade = if fade_frames == 0u32 { 96u32 } else { fade_frames }
+            let ctrl = match spatial { .Some(em) => em.over(plan.spatial.controls), .None => plan.spatial.controls }
             s.voices.push(ContinuousVoice {
                 instance: move instance, voice_name: move voice_name, plan_idx: pidx, dsp: move dsp
                 bus, gain, pitch, priority, range, spatial_em: plan.spatial, at, velocity
-                moved_sample: since, since, elapsed, fade: eff_fade, release: .None
+                moved_sample: since, since, elapsed, fade: fade_frames, release: .None
                 svf: TptSvf.new(.Lowpass, FRAC_1_SQRT_2), obstruction_gain: 1.0f32, obstruction_cutoff: AUDIO_OPEN_HZ
-                path: BankSpatialRenderer.new(s.scene, plan.spatial.controls, range,
+                path: BankSpatialRenderer.new(s.scene, ctrl, range,
                     if plan.continuous { 1000.0f32 } else { bv3_arr(velocity).length() },
                     if plan.continuous { 1000.0f32 } else { 60.0f32 })
                 fresh: true, replaced: false, done: false
@@ -410,7 +416,8 @@ pub fn ContinuousStream.apply(mut s: ContinuousStream, move op: StreamOp) {
                 }
             }
         }
-        .Listener { ear, velocity, cut } => {
+        .Listener { ear, velocity, cut, sample } => {
+            let _ = sample
             s.ear = .Some(ear)
             s.ear_vel = if cut { [0.0f32;3] } else { velocity }
             s.head = live_head(ear, s.ear_vel)
@@ -461,8 +468,13 @@ priv fn ContinuousStream.step_sample_48k(mut s: ContinuousStream) {
         if s.voices[v].done || at < s.voices[v].since { continue }
         let age_u64 = at - s.voices[v].since
         let age = if age_u64 > 0xfffffffeu64 { 0xfffffffeu32 } else { age_u64.to_u32() }
-        // Fade-in & release gate
-        let rise = if s.voices[v].fade > 0u32 && age < s.voices[v].fade { age.to_f32() / s.voices[v].fade.to_f32() } else { 1.0f32 }
+        let pidx = s.voices[v].plan_idx
+        // Fade-in (continuous graphs with fade > 0 only, matching continuous.rs::Playing::gate) & release gate
+        let rise = if s.plans[pidx].continuous && s.voices[v].fade > 0u32 && age < s.voices[v].fade {
+            age.to_f32() / s.voices[v].fade.to_f32()
+        } else {
+            1.0f32
+        }
         let gate = rise
         if s.voices[v].release is .Some(stop) && at >= stop {
             let rel_el = at - stop
@@ -473,7 +485,6 @@ priv fn ContinuousStream.step_sample_48k(mut s: ContinuousStream) {
             gate = rise * (1.0f32 - rel_el.to_f32() / std.f32.max(s.voices[v].fade.to_f32(), 1.0f32))
         }
         // Finite graph stops naturally when its duration ends
-        let pidx = s.voices[v].plan_idx
         if !s.plans[pidx].continuous && age >= s.plans[pidx].samples {
             s.voices[v].done = true
             continue
@@ -549,6 +560,17 @@ priv fn ContinuousStream.step_sample_48k(mut s: ContinuousStream) {
         let mag = std.f32.max(std.f32.abs(l), std.f32.abs(r))
         if mag > s.peak { s.peak = mag }
         if mag > 1.0f32 { s.clipped += 1u64 }
+    }
+
+    // Apply graph routing gains once before device/bus mixing (matching continuous.rs::Stream::render).
+    let master = s.gains.master
+    for b in 0u64..5u64 {
+        let g = s.gains.at_idx(b) * master
+        let kl = 2u64 * b
+        s.curr_dry[kl] *= g
+        s.curr_dry[kl + 1u64] *= g
+        s.curr_placed[kl] *= g
+        s.curr_placed[kl + 1u64] *= g
     }
 
     // Compact finished voices in place (zero allocation).
@@ -634,6 +656,18 @@ pub struct GraphBinding {
     pub range: f32
     pub priority: u8
     pub duck: bool
+    pub cue_spatial: Option<BankEmitter> = .None
+}
+
+fn graph_mix_bank_gains(cfg: GraphMixConfig) -> BankGains {
+    BankGains {
+        music: cfg.gains[0u64].to_f32()
+        ambient: cfg.gains[1u64].to_f32()
+        effects: cfg.gains[2u64].to_f32()
+        dialogue: cfg.gains[3u64].to_f32()
+        ui: cfg.gains[4u64].to_f32()
+        master: cfg.gains[5u64].to_f32()
+    }
 }
 
 /// Looping finite graph bed (`music` or `ambient` referencing a finite `graph`).
@@ -716,7 +750,13 @@ pub fn SoundBank.new(config_json: str) -> Result<SoundBank, str> {
             let range = (sound_number(values[i], "range") ?? src.range.to_f64()).to_f32()
             let prio = match sound_number(values[i], "priority") { .Some(n) => n.to_u8(), .None => src.priority ?? bus_default_priority(bus) }
             let duck = match sound_part(values[i], "duck") { .Bool { value } => value, _ => bus == .Dialogue }
-            let b = GraphBinding { cue: keys[i].clone(), graph: gname, bus, gain, pitch, range, priority: prio, duck }
+            let cue_sp_part = sound_part(values[i], "spatial")
+            let cue_spatial: Option<BankEmitter> = if cue_sp_part is .Null {
+                .None
+            } else {
+                match BankEmitter.parse(cue_sp_part) { .Ok(em) => .Some(em), .Err(_) => .None }
+            }
+            let b = GraphBinding { cue: keys[i].clone(), graph: gname, bus, gain, pitch, range, priority: prio, duck, cue_spatial }
             let found: Option<u64> = .None
             for k in 0u64..bindings.len() {
                 if bindings[k].cue == keys[i] { found = .Some(k); break }
@@ -754,6 +794,7 @@ pub fn SoundBank.new(config_json: str) -> Result<SoundBank, str> {
     stream.apply(StreamOp.Configure {
         params: move p_clone, spatial: routing.spatial, binaural: routing.binaural
         speed_of_sound: routing.speed_of_sound, air_absorption: routing.air_absorption, limit: routing.voices
+        gains: graph_mix_bank_gains(routing)
     })
     if routing.spatial { stream.apply(.SpatialDefaults { emitter: routing.default_spatial }) }
     for i in 0u64..plans.len() {
@@ -850,18 +891,27 @@ pub fn SoundBank.stream_buses(mut b: SoundBank, events_json: str, frames: u64) -
                         let bind = b.bindings[bi]
                         let inst = sound_text(it, "instance") ?? cue.clone()
                         let vname = sound_text(it, "voice") ?? ""
-                        let gain = (sound_number(it, "gain") ?? 1.0f64).to_f32() * bind.gain
+                        let gain = std.f32.min((sound_number(it, "gain") ?? 1.0f64).to_f32() * bind.gain, 3.0f32)
                         let pitch = (sound_number(it, "pitch") ?? 1.0f64).to_f32() * bind.pitch
                         let bus = sound_bus(it) ?? bind.bus
                         let prio = match sound_number(it, "priority") { .Some(n) => n.to_u8(), .None => bind.priority }
                         let range = (sound_number(it, "range") ?? bind.range.to_f64()).to_f32()
                         let vel_v = vec3_of(it, "velocity") ?? [0.0f64; 3]
                         let elapsed = (sound_number(it, "elapsed") ?? 0.0f64).to_u32()
+                        let ev_sp_part = sound_part(it, "spatial")
+                        let ev_sp: Option<BankEmitter> = if ev_sp_part is .Null {
+                            bind.cue_spatial
+                        } else {
+                            match BankEmitter.parse(ev_sp_part) {
+                                .Ok(em) => match bind.cue_spatial { .Some(cs) => .Some(em.over(cs)), .None => .Some(em) }
+                                .Err(_) => bind.cue_spatial
+                            }
+                        }
                         b.stream.apply(StreamOp.Start {
                             graph: bind.graph.clone(), instance: inst, voice_name: vname, bus, gain, pitch
                             priority: prio, range, at: sound_place(it)
                             velocity: [vel_v[0u64].to_f32(), vel_v[1u64].to_f32(), vel_v[2u64].to_f32()]
-                            start_sample: sample, elapsed
+                            start_sample: sample, elapsed, cue: cue.clone(), spatial: ev_sp
                         })
                     }
                 }

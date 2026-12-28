@@ -271,6 +271,7 @@ pub fn Conductor.new(move plan: SoundPlan, prefs: SoundPrefs, rate: f64, device_
             speed_of_sound: c.plan.graph_mix.speed_of_sound
             air_absorption: c.plan.graph_mix.air_absorption
             limit: c.plan.graph_mix.voices
+            gains: graph_mix_bank_gains(c.plan.graph_mix)
         })
         if c.plan.graph_mix.spatial { c.orders.stream_op(.SpatialDefaults { emitter: c.plan.graph_mix.default_spatial }) }
         for i in 0u64..c.plan.graph_plans.len() {
@@ -1003,7 +1004,8 @@ fn Conductor.zone_at(c: Conductor, eye: [f64;3]) -> (f64, Option<str>) {
 priv fn Conductor.update_listener_and_zones(mut c: Conductor, at: u64, velocity: [f32;3], cut: bool) {
     let .Some(ear) = c.ear else { return }
     if !c.plan.graph_plans.is_empty() {
-        c.orders.stream_op(StreamOp.Listener { ear, velocity, cut })
+        let sample = if c.offline { at } else { frame_at(c.now(), 48000.0f64) + 144u64 }
+        c.orders.stream_op(StreamOp.Listener { ear, velocity, cut, sample })
     }
     if !c.plan.graph_mix.zones.is_empty() {
         let (send, zid) = c.zone_at(ear.eye)
@@ -1382,7 +1384,8 @@ fn Conductor.play_at(mut c: Conductor, ask: SoundAsk, tick: Option<i64>, when: f
             return
         }
         let bus: Bus = a.bus ?? bind.bus
-        let gain = within(a.gain * bind.gain.to_f64() * c.plan.graph_mix.bus_gain(bus), 0.0f64, 3.0f64)
+        let base_gain = within(a.gain * bind.gain.to_f64(), 0.0f64, 3.0f64)
+        let gain = base_gain * c.plan.graph_mix.bus_gain(bus)
         let pitch = within(a.pitch * bind.pitch.to_f64(), 0.22f64, 4.0f64)
         let range = within(a.range ?? bind.range.to_f64(), 0.1f64, 1000000.0f64)
         let priority = within(a.priority ?? bind.priority.to_f64(), 0.0f64, 5.0f64)
@@ -1421,11 +1424,18 @@ fn Conductor.play_at(mut c: Conductor, ask: SoundAsk, tick: Option<i64>, when: f
                     c.track_spatial_voice(target_id, pos)
                 }
             }
+            let spatial_ov: Option<BankEmitter> = match (ask.spatial, bind.cue_spatial) {
+                (.Some(ev_em), .Some(cue_em)) => .Some(ev_em.over(cue_em))
+                (.Some(ev_em), .None) => .Some(ev_em)
+                (.None, .Some(cue_em)) => .Some(cue_em)
+                (.None, .None) => .None
+            }
             c.orders.stream_op(StreamOp.Start {
                 graph: bind.graph.clone(), instance: inst.clone(), voice_name: move vname
-                bus, gain: gain.to_f32(), pitch: pitch.to_f32(), priority: priority.to_u8()
+                bus, gain: base_gain.to_f32(), pitch: pitch.to_f32(), priority: priority.to_u8()
                 range: range.to_f32(), at: a.at, velocity: ask.velocity ?? [0.0f32; 3]
                 start_sample: frame_at(t, 48000.0f64), elapsed: c.resumed_age
+                cue: ask.cue.clone(), spatial: spatial_ov
             })
             if bus == .Dialogue || bind.duck {
                 c.duck_to(t, if is_cont { .None } else { .Some(t + c.plan.graph_plans[pi].duration.to_f64() / pitch) }, c.plan.graph_mix.duck)

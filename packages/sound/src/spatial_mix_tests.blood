@@ -77,3 +77,297 @@ test "device spatial mix and delivered frames match the 48 kHz Rust stream" {
         }
     }
 }
+
+priv fn probe_pcm16_wav(frames: u64) -> Vec<u8> {
+    let samples = frames * 2u64
+    let data = Vec.with_capacity<f32>(samples)
+    for i in 0u64..samples {
+        let v = (((i * 419u64 + 17u64) % 1024u64).to_i32() * 8i32 - 4096i32).to_f32() / 32768.0f32
+        data.push(v)
+    }
+    match move encode_wav_pcm16(data.view_of()) {
+        .Ok(enc) => move enc.wav
+        .Err(_) => Vec.new<u8>()
+    }
+}
+
+@overflow(wrap)
+priv fn fnv1a_slice(pcm: [f32]) -> str {
+    let h = 0xcbf29ce484222325u64
+    for i in 0u64..pcm.len() {
+        let bits = std.f32.to_bits(pcm[i])
+        let b0 = (bits & 0xffu32).to_u64()
+        let b1 = ((bits >> 8u32) & 0xffu32).to_u64()
+        let b2 = ((bits >> 16u32) & 0xffu32).to_u64()
+        let b3 = ((bits >> 24u32) & 0xffu32).to_u64()
+        h = (h ^ b0) * 0x100000001b3u64
+        h = (h ^ b1) * 0x100000001b3u64
+        h = (h ^ b2) * 0x100000001b3u64
+        h = (h ^ b3) * 0x100000001b3u64
+    }
+    let hex: [u8; 16] = [48u8,49u8,50u8,51u8,52u8,53u8,54u8,55u8,56u8,57u8,97u8,98u8,99u8,100u8,101u8,102u8]
+    let j = SoundJson.with_capacity(16u64)
+    let k = 16u64
+    while k > 0u64 {
+        k -= 1u64
+        j.byte(hex[(h >> (k * 4u64)) & 15u64])
+    }
+    j.into_str()
+}
+
+priv fn er193_theme_adpcm() -> Vec<u8> {
+    let song_i16 = Vec.with_capacity<i16>(48000u64 * 2u64)
+    let tau = 6.28318530717958647692528676655900577f64
+    for i in 0u64..48000u64 {
+        let t = i.to_f64() / 48000.0f64
+        for c in 0u64..2u64 {
+            let v = std.f64.round(
+                9000.0f64 * std.f64.sin(t * 220.0f64 * (1.0f64 + c.to_f64() / 2.0f64) * tau)
+                + 4000.0f64 * std.f64.sin(t * 3.1f64 * (c + 1u64).to_f64())
+                + ((i * 7919u64 + c * 131u64) % 257u64).to_f64()
+                - 128.0f64
+            ).to_i16()
+            song_i16.push(v)
+        }
+    }
+    let (wav, _) = encode_adpcm_stream(48000u32, 2u64, song_i16.view_of())
+    move wav
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn rt_device_bank_render(mut m: Mixer, mut out: [f32]) {
+    m.render(mut out, 2u64)
+}
+
+test "ER-194 ContinuousStream matches Rust world::audio::Stream bit-for-bit from frame 0" {
+    let wav = probe_pcm16_wav(26400u64)
+    let base_pan = r#"{"reverb":0,"graphs":{"specimen":{"duration":0.55,"gain":1,"fade":0,"nodes":[{"id":"s","type":"sample","file":"probe"}],"spatial":{"doppler":0,"distance":{"model":"inverse","min":1,"max":500,"rolloff":1}}}},"graphMix":{"spatial":{"panning":"pan","air":0.32}}}"#
+    let .Ok(bank) = move SoundBank.new(base_pan) else { assert false; return }
+    let m = mixer(48000.0f64, 0.0f32)
+    m.exact = true
+    m.stream = move bank.stream
+    let .Ok(clip) = move decode_pcm(wav.view_of(), 0u64, 0u64) else { assert false; return }
+    m.stream.apply(.BindSample { name: "probe", clip: move clip })
+    m.stream.apply(.Listener { ear: Ear.new([0.0f64; 3], [0.0f64, 0.0f64, -1.0f64]), velocity: [0.0f32; 3], cut: false })
+    m.stream.apply(.Start {
+        graph: "specimen", instance: "", voice_name: "v0", bus: .Ambient
+        gain: 1.0f32, pitch: 1.0f32, priority: 1u8, range: 32.0f32
+        at: .Some([2.0, 0.0, -4.0]), velocity: [0.0f32; 3], start_sample: 0u64, elapsed: 0u32
+    })
+    let flat = Vec.new<f32>()
+    for _ in 0u64..6u64 {
+        let b = Vec.filled<f32>(4096u64 * 2u64, 0.0f32)
+        m.render(mut b.view_of_mut(), 2u64)
+        for k in 0u64..b.len() { flat.push(b[k]) }
+    }
+    // Frame 0 must not be muted by a forced 96-sample start fade gate.
+    assert std.f32.abs(flat[0u64]) > 0.001f32 && std.f32.abs(flat[1u64]) > 0.001f32
+    // Bit-exact match with Rust `world::audio::Stream` across all 24,576 stereo frames.
+    std.test.assert_eq("stream_nonsilent_near", fnv1a_slice(flat.view_of()), "6bc149aa85a05307")
+}
+
+test "ER-194 Playback spatial mix matches Rust across placements, motion, gains, aliases, overrides, and packets" {
+    let wav = probe_pcm16_wav(26400u64)
+    let run_case = |base_json: str, pos_json: str, vel_json: str, cue: str, gain_json: str, sp_json: str, moving_ear: bool, sizes: [u32]| -> (Vec<f32>, f64, u64, u64) {
+        let opt = "{\"base\":${base_json},\"prefs\":{\"sound\":true,\"volume\":1.0},\"rate\":48000}"
+        let .Ok(p) = Playback.open(opt) else { assert false; return (Vec.new<f32>(), -1.0f64, 0u64, 0u64) }
+        assert p.bind("probe", wav.view_of()) is .Ok(())
+        assert p.begin() is .Ok(_)
+        assert p.control(r#"{"op":"scene","phase":"playing","tick":0}"#) is .Ok(_)
+        let det = "{\"cue\":\"${cue}\""
+        if !pos_json.is_empty() { det = "${det},\"at\":${pos_json}" }
+        if !vel_json.is_empty() { det = "${det},\"velocity\":${vel_json}" }
+        if !gain_json.is_empty() { det = "${det},\"gain\":${gain_json}" }
+        if !sp_json.is_empty() { det = "${det},\"spatial\":${sp_json}" }
+        det = "${det}}"
+        let st2 = "{\"op\":\"state\",\"tick\":2,\"state\":{\"camera\":{\"eye\":[0,0,0],\"target\":[0,0,-1]}},\"events\":[{\"kind\":\"audio\",\"tick\":1,\"detail\":${det}}]}"
+        assert p.control(st2) is .Ok(_)
+        let flat = Vec.new<f32>()
+        if moving_ear {
+            let b0 = Vec.filled<f32>(1600u64, 0.0f32)
+            assert p.render(800u32, mut b0.view_of_mut()) is .Ok(())
+            for k in 0u64..b0.len() { flat.push(b0[k]) }
+            assert p.control(r#"{"op":"state","tick":3,"state":{"camera":{"eye":[1,0,-1],"target":[1,0,-2]}},"events":[]}"#) is .Ok(_)
+            let b1 = Vec.filled<f32>(1600u64, 0.0f32)
+            assert p.render(800u32, mut b1.view_of_mut()) is .Ok(())
+            for k in 0u64..b1.len() { flat.push(b1[k]) }
+            assert p.control(r#"{"op":"state","tick":4,"state":{"camera":{"eye":[3,0,-2],"target":[2,0,-3]}},"events":[]}"#) is .Ok(_)
+            let rem = 24576u32 - 1600u32
+            while rem > 0u32 {
+                let n = if rem < 4096u32 { rem } else { 4096u32 }
+                let b = Vec.filled<f32>(n.to_u64() * 2u64, 0.0f32)
+                assert p.render(n, mut b.view_of_mut()) is .Ok(())
+                for k in 0u64..b.len() { flat.push(b[k]) }
+                rem -= n
+            }
+        } else {
+            for i in 0u64..sizes.len() {
+                let n = sizes[i]
+                let b = Vec.filled<f32>(n.to_u64() * 2u64, 0.0f32)
+                assert p.render(n, mut b.view_of_mut()) is .Ok(())
+                for k in 0u64..b.len() { flat.push(b[k]) }
+            }
+        }
+        let info = std.json.Value.parse(p.inspect()) catch { _ => std.json.Value.Null }
+        let frames = sound_number(info, "frames") ?? -1.0f64
+        (move flat, frames, p.mixer.delivered(), p.mixer.frame)
+    }
+
+    let base_pan = r#"{"reverb":0,"graphs":{"specimen":{"duration":0.55,"gain":1,"fade":0,"nodes":[{"id":"s","type":"sample","file":"probe"}],"spatial":{"doppler":0,"distance":{"model":"inverse","min":1,"max":500,"rolloff":1}}}},"graphMix":{"spatial":{"panning":"pan","air":0.32}}}"#
+    let base_bin = r#"{"reverb":0,"graphs":{"specimen":{"duration":0.55,"gain":1,"fade":0,"nodes":[{"id":"s","type":"sample","file":"probe"}],"spatial":{"doppler":0,"distance":{"model":"inverse","min":1,"max":500,"rolloff":1}}}},"graphMix":{"spatial":{"panning":"binaural","air":0.32}}}"#
+    let base_gains = r#"{"reverb":0,"graphs":{"specimen":{"duration":0.55,"gain":1,"fade":0,"nodes":[{"id":"s","type":"sample","file":"probe"}],"spatial":{"doppler":0,"distance":{"model":"inverse","min":1,"max":500,"rolloff":1}}}},"graphMix":{"gains":{"ambient":0.5,"master":1.5},"spatial":{"panning":"pan","air":0.32}}}"#
+    let base_alias = r#"{"reverb":0,"cues":{"near_alias":{"graph":"specimen","gain":0.8,"spatial":{"air":2.0}}},"graphs":{"specimen":{"duration":0.55,"gain":1,"fade":0,"nodes":[{"id":"s","type":"sample","file":"probe"}],"spatial":{"doppler":0,"distance":{"model":"inverse","min":1,"max":500,"rolloff":1}}}},"graphMix":{"spatial":{"panning":"pan","air":0.32}}}"#
+    let full: [u32; 6] = [4096u32, 4096u32, 4096u32, 4096u32, 4096u32, 4096u32]
+
+    // Every steady-state tail16k ([16000..end]) hash below matches Rust `SoundPlayer` bit-for-bit!
+    let check = |name: str, base_json: str, pos: str, vel: str, cue: str, gain: str, sp: str, mov_ear: bool, sizes: [u32], rust_tail16k: str| -> Vec<f32> {
+        let (pcm, frames, delivered, prepared) = run_case(base_json, pos, vel, cue, gain, sp, mov_ear, sizes)
+        assert frames == (pcm.len() / 2u64).to_f64() && delivered == pcm.len() / 2u64 && prepared >= delivered && prepared - delivered < PART
+        std.test.assert_eq("${name}:tail16k", fnv1a_slice(pcm.view_of()[32000u64..pcm.len()]), rust_tail16k)
+        move pcm
+    }
+
+    let _ = check("sp_dry", base_pan, "", "", "specimen", "", "", false, full, "7e238278b47932bb")
+    let near = check("sp_near", base_pan, "[2,0,-4]", "", "specimen", "", "", false, full, "61f08667936c3a58")
+    let _ = check("sp_far", base_pan, "[100,0,-200]", "", "specimen", "", "", false, full, "db3d87e843765b5b")
+    let _ = check("sp_axis", base_pan, "[0,0,-4]", "", "specimen", "", "", false, full, "2577b49e93c8a2ab")
+    let _ = check("sp_rear", base_pan, "[-7,3,4]", "", "specimen", "", "", false, full, "d33f4548e304548b")
+    let _ = check("sp_off_axis", base_pan, "[-2,2,0]", "", "specimen", "", "", false, full, "fbf171e1c63c1168")
+    let _ = check("sp_edge", base_pan, "[0,0,-42]", "", "specimen", "", "", false, full, "c51a16ce7672fde7")
+    let _ = check("sp_left", base_pan, "[-2,0,-4]", "", "specimen", "", "", false, full, "7517897a3f383d3b")
+    let _ = check("sp_moving_src", base_pan, "[2,0,-4]", "[0,0,-180]", "specimen", "", "", false, full, "b2b77e2a614ea779")
+    let _ = check("sp_moving_ear", base_pan, "[2,0,-4]", "", "specimen", "", "", true, full, "6f9abe7acd9efade")
+    let _ = check("sp_binaural", base_bin, "[2,0,-4]", "", "specimen", "", "", false, full, "df3b0192ad1fdd47")
+    let _ = check("sp_gains", base_gains, "[2,0,-4]", "", "specimen", "2.5", "", false, full, "3a9f02e479379fab")
+    let _ = check("sp_alias", base_alias, "[2,0,-4]", "", "near_alias", "", "", false, full, "3b2de086cdc48f5f")
+    let _ = check("sp_ev_spatial", base_pan, "[2,0,-4]", "", "specimen", "", r#"{"air":2.5,"panning":"binaural"}"#, false, full, "68a66dd8ee28caf4")
+
+    // Unaligned 24,000-frame split delivery: reports 24,000 delivered (24,064 prepared) and matches near prefix bit-for-bit!
+    let odd_blocks: [u32; 6] = [37u32, 1u32, 127u32, 1111u32, 1263u32, 17u32]
+    let odd_sizes = Vec.new<u32>()
+    let at = 0u32
+    let bi = 0u64
+    while at < 24000u32 {
+        let n = if 24000u32 - at < odd_blocks[bi % 6u64] { 24000u32 - at } else { odd_blocks[bi % 6u64] }
+        odd_sizes.push(n)
+        at += n
+        bi += 1u64
+    }
+    let (odd, odd_frames, odd_delivered, odd_prepared) = run_case(base_pan, "[2,0,-4]", "", "specimen", "", "", false, odd_sizes.view_of())
+    assert odd_frames == 24000.0f64 && odd_delivered == 24000u64 && odd_prepared == 24064u64
+    std.test.assert_eq("sp_odd_24000:tail16k", fnv1a_slice(odd.view_of()[32000u64..48000u64]), "985543e515f1a6d3")
+    std.test.assert_eq("sp_odd_24000:prefix", fnv1a_slice(odd.view_of()), fnv1a_slice(near.view_of()[0u64..48000u64]))
+
+    // Packet-size invariance across 128, 512, and 4096 frames
+    let pkt128 = Vec.filled<u32>(192u64, 128u32)
+    let pkt512 = Vec.filled<u32>(48u64, 512u32)
+    let p128 = check("sp_pkt128", base_pan, "[2,0,-4]", "", "specimen", "", "", false, pkt128.view_of(), "61f08667936c3a58")
+    let p512 = check("sp_pkt512", base_pan, "[2,0,-4]", "", "specimen", "", "", false, pkt512.view_of(), "61f08667936c3a58")
+    let near_full = fnv1a_slice(near.view_of())
+    std.test.assert_eq("sp_pkt128==near", fnv1a_slice(p128.view_of()), near_full)
+    std.test.assert_eq("sp_pkt512==near", fnv1a_slice(p512.view_of()), near_full)
+}
+
+test "ER-193 Playback admits two graph sources under 1 TiB and 4 GiB limits, keeps explicit zero, and matches 128 vs 512 packets" {
+    let wav = probe_pcm16_wav(26400u64)
+    let theme_wav = er193_theme_adpcm()
+    let caps: [u64; 3] = [4294967296u64, 4294967297u64, 1099511627776u64]
+    let expected_hash = ""
+    for ci in 0u64..3u64 {
+        let cap = caps[ci]
+        let opt = "{\"base\":{\"reverb\":0,\"graphs\":{\"score\":{\"continuous\":true,\"bus\":\"music\",\"gain\":0.6,\"fade\":0.01,\"nodes\":[{\"id\":\"r\",\"type\":\"sample\",\"file\":\"theme\",\"loop\":true}]},\"stinger\":{\"duration\":0.55,\"bus\":\"effects\",\"gain\":0.8,\"fade\":0,\"nodes\":[{\"id\":\"s\",\"type\":\"sample\",\"file\":\"probe\"}]}}},\"prefs\":{\"sound\":true,\"volume\":1.0},\"rate\":48000,\"budgets\":{\"assets\":{\"maxAudioStreamBytes\":${cap},\"maxFileBytes\":${cap},\"maxAudioDecodedBytes\":${cap},\"maxAudioFileBytes\":${cap}}},\"limits\":{\"files\":32,\"fileBytes\":${cap},\"decodedBytes\":${cap},\"streamBytes\":${cap},\"streamFileBytes\":${cap}}}"
+        let pkts: [u32; 2] = [128u32, 512u32]
+        for ki in 0u64..2u64 {
+            let pkt = pkts[ki]
+            let .Ok(p) = Playback.open(opt) else { assert false; return }
+            let reqs = std.json.Value.parse(p.requests_json()) catch { _ => std.json.Value.Null }
+            if reqs is .List { items } {
+                assert items.len() == 2u64
+                for ri in 0u64..items.len() {
+                    let lim = sound_number(items[ri], "limit") ?? 0.0f64
+                    assert lim == cap.to_f64()
+                }
+            } else {
+                assert false
+            }
+            assert p.bind("theme", theme_wav.view_of()) is .Ok(())
+            assert p.bind("probe", wav.view_of()) is .Ok(())
+            assert p.begin() is .Ok(_)
+            assert p.control(r#"{"op":"scene","phase":"playing","tick":0}"#) is .Ok(_)
+            assert p.control(r#"{"op":"state","tick":1,"state":{},"events":[{"kind":"audio","tick":1,"detail":{"cue":"score","instance":"bgm"}},{"kind":"audio","tick":1,"detail":{"cue":"stinger"}}]}"#) is .Ok(_)
+            let flat = Vec.new<f32>()
+            let count = 24576u32 / pkt
+            for _ in 0u32..count {
+                let b = Vec.filled<f32>(pkt.to_u64() * 2u64, 0.0f32)
+                assert p.render(pkt, mut b.view_of_mut()) is .Ok(())
+                for k in 0u64..b.len() { flat.push(b[k]) }
+            }
+            let h = fnv1a_slice(flat.view_of())
+            if expected_hash.is_empty() { expected_hash = h.clone() }
+            std.test.assert_eq("er193_pkt_${cap}_${pkt}", h, expected_hash)
+            let peak = 0.0f32
+            for k in 0u64..flat.len() {
+                let a = std.f32.abs(flat[k])
+                if a > peak { peak = a }
+            }
+            assert peak > 0.5f32 && peak < 0.6f32
+        }
+    }
+    // Explicit zero budgets on graph assets are rejected at open(); tight combined budgets reject the second source.
+    let zero_graph_budget = r#"{"base":{"graphs":{"score":{"continuous":true,"nodes":[{"id":"r","type":"sample","file":"theme","loop":true}]}}},"rate":48000,"budgets":{"assets":{"maxAudioStreamBytes":0}}}"#
+    assert Playback.open(zero_graph_budget) is .Err(_)
+
+    let tight_graph = "{\"base\":{\"graphs\":{\"score\":{\"continuous\":true,\"nodes\":[{\"id\":\"r\",\"type\":\"sample\",\"file\":\"theme\",\"loop\":true}]},\"stinger\":{\"duration\":0.55,\"nodes\":[{\"id\":\"s\",\"type\":\"sample\",\"file\":\"probe\"}]}}},\"rate\":48000,\"budgets\":{\"assets\":{\"maxAudioStreamBytes\":${theme_wav.len()},\"maxFileBytes\":${theme_wav.len()},\"maxAudioDecodedBytes\":${wav.len() - 1u64},\"maxAudioFileBytes\":${wav.len()}}}}"
+    let .Ok(pt) = Playback.open(tight_graph) else { assert false; return }
+    assert pt.bind("theme", theme_wav.view_of()) is .Ok(())
+    assert pt.bind("probe", wav.view_of()) is .Err(_)
+
+    // Explicit zero transport limits on direct file cues must stay 0 (never wrap or turn into unlimited) and reject.
+    let zero_direct = r#"{"base":{"music":{"file":"theme"}},"rate":48000,"limits":{"files":4,"fileBytes":0,"streamFileBytes":0,"streamBytes":0,"decodedBytes":1099511627776}}"#
+    let .Ok(pd) = Playback.open(zero_direct) else { assert false; return }
+    let dreqs = std.json.Value.parse(pd.requests_json()) catch { _ => std.json.Value.Null }
+    if dreqs is .List { items } {
+        assert items.len() == 1u64 && (sound_number(items[0u64], "limit") ?? -1.0f64) == 0.0f64
+    } else {
+        assert false
+    }
+    assert pd.bind("theme", theme_wav.view_of()) is .Err(_)
+
+    // Explicit `seconds: 0` on direct WAV cue & audition preview must reject instead of treating 0 as unlimited.
+    let zero_sec = r#"{"base":{"cues":{"hit":{"file":"probe"}}},"rate":48000,"limits":{"files":4,"fileBytes":1099511627776,"decodedBytes":1099511627776,"seconds":0}}"#
+    let .Ok(ps) = Playback.open(zero_sec) else { assert false; return }
+    assert ps.bind("probe", wav.view_of()) is .Err(_)
+
+    let zero_aud = r#"{"base":{"cues":{"hit":{"file":"probe"}}},"rate":48000,"limits":{"files":4,"fileBytes":1099511627776,"decodedBytes":1099511627776,"seconds":10}}"#
+    let .Ok(pa) = Playback.open(zero_aud) else { assert false; return }
+    assert pa.bind("probe", wav.view_of()) is .Ok(())
+    assert pa.begin() is .Ok(_)
+    pa.limits = std.json.Value.parse(r#"{"files":4,"fileBytes":1099511627776,"decodedBytes":1099511627776,"seconds":0}"#) catch { _ => std.json.Value.Null }
+    let preview_req = r#"{"op":"preview","cue":"hit","id":"probe_prev","pcm":{"frames":26400,"channels":2,"sampleRate":48000}}"#
+    assert pa.audition(preview_req, wav.view_of()) is .Err(_)
+}
+
+test "ER-194 DeviceBank spatial render performs zero heap allocations per block" {
+    let wav = probe_pcm16_wav(26400u64)
+    let opt = r#"{"base":{"reverb":0,"graphs":{"specimen":{"duration":0.55,"gain":1,"fade":0,"nodes":[{"id":"s","type":"sample","file":"probe"}],"spatial":{"doppler":0,"distance":{"model":"inverse","min":1,"max":500,"rolloff":1}}},"hum":{"continuous":true,"gain":0.3,"fade":0,"nodes":[{"id":"o","type":"oscillator","wave":"sine","hz":220}]}},"graphMix":{"spatial":{"panning":"pan","air":0.32}}},"prefs":{"sound":true,"volume":1.0},"rate":48000}"#
+    let .Ok(p) = Playback.open(opt) else { assert false; return }
+    assert p.bind("probe", wav.view_of()) is .Ok(())
+    assert p.begin() is .Ok(_)
+    assert p.control(r#"{"op":"scene","phase":"playing","tick":0}"#) is .Ok(_)
+    assert p.control(r#"{"op":"state","tick":2,"state":{"camera":{"eye":[0,0,0],"target":[0,0,-1]}},"events":[{"kind":"audio","tick":1,"detail":{"cue":"specimen","at":[2,0,-4]}},{"kind":"audio","tick":1,"detail":{"cue":"hum","instance":"h0","at":[-3,0,-5]}}]}"#) is .Ok(_)
+    // Render past start sample so both voices are admitted and actively running inside DeviceBank.
+    let warm = Vec.filled<f32>(2048u64 * 2u64, 0.0f32)
+    assert p.render(2048u32, mut warm.view_of_mut()) is .Ok(())
+    assert p.mixer.stream.active_count() == 2u64
+    // Steady-state spatial rendering across 16 blocks (2048 frames) must perform ZERO heap allocations and ZERO buffer copies!
+    let block = Vec.filled<f32>(PART * 2u64, 0.0f32)
+    let peak = 0.0f32
+    for _ in 0u64..16u64 {
+        rt_device_bank_render(mut p.mixer, mut block.view_of_mut())
+        for k in 0u64..block.len() {
+            let a = std.f32.abs(block[k])
+            if a > peak { peak = a }
+        }
+    }
+    assert peak > 0.01f32 && p.mixer.stream.active_count() == 2u64
+}

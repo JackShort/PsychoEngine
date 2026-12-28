@@ -124,6 +124,7 @@ pub struct SoundAsk {
     pub move_id: str
     pub velocity: Option<[f32; 3]>
     pub voice_name: str
+    pub spatial: Option<BankEmitter> = .None
     pub raw: str
 }
 
@@ -135,7 +136,7 @@ pub fn SoundAsk.new(cue: str) -> SoundAsk {
         }
         action: "", instance: ""
         event: "", event_id: "", sample: .None, parameter: "", param_value: .None
-        stop: "", move_id: "", velocity: .None, voice_name: "", raw: ""
+        stop: "", move_id: "", velocity: .None, voice_name: "", spatial: .None, raw: ""
     }
 }
 
@@ -144,7 +145,7 @@ pub fn SoundAsk.copied(a: SoundAsk) -> SoundAsk {
         cue: a.cue.clone(), shape: a.shape, action: a.action.clone(), instance: a.instance.clone()
         event: a.event.clone(), event_id: a.event_id.clone(), sample: a.sample
         parameter: a.parameter.clone(), param_value: a.param_value, stop: a.stop.clone(), move_id: a.move_id.clone()
-        velocity: a.velocity, voice_name: a.voice_name.clone(), raw: a.raw.clone()
+        velocity: a.velocity, voice_name: a.voice_name.clone(), spatial: a.spatial, raw: a.raw.clone()
     }
 }
 
@@ -177,6 +178,12 @@ priv fn ask_of(v: std.json.Value) -> SoundAsk {
         .None => .None
     }
     let pval: Option<f32> = match sound_number(v, "value") { .Some(n) => .Some(n.to_f32()), .None => .None }
+    let sp_part = sound_part(v, "spatial")
+    let spatial: Option<BankEmitter> = if sp_part is .Null {
+        .None
+    } else {
+        match BankEmitter.parse(sp_part) { .Ok(em) => .Some(em), .Err(_) => .None }
+    }
     SoundAsk {
         cue: sound_text(v, "cue") ?? ""
         shape: AskShape {
@@ -196,6 +203,7 @@ priv fn ask_of(v: std.json.Value) -> SoundAsk {
         move_id: sound_text(v, "move") ?? ""
         velocity: vel
         voice_name: sound_text(v, "voice") ?? ""
+        spatial
         raw: ""
     }
 }
@@ -355,7 +363,13 @@ pub fn SoundPlan.read(text: str) -> Result<SoundPlan, str> {
                 .None => src.priority ?? (match bus { .Dialogue => 3u8, .Ui => 2u8, _ => 1u8 })
             }
             let duck = match sound_part(values[i], "duck") { .Bool { value } => value, _ => bus == .Dialogue }
-            let binding = GraphBinding { cue: keys[i].clone(), graph: gname, bus, gain, pitch, range, priority: prio, duck }
+            let cue_sp_part = sound_part(values[i], "spatial")
+            let cue_spatial: Option<BankEmitter> = if cue_sp_part is .Null {
+                .None
+            } else {
+                match BankEmitter.parse(cue_sp_part) { .Ok(em) => .Some(em), .Err(_) => .None }
+            }
+            let binding = GraphBinding { cue: keys[i].clone(), graph: gname, bus, gain, pitch, range, priority: prio, duck, cue_spatial }
             let found: Option<u64> = .None
             for k in 0u64..p.graph_bindings.len() {
                 if p.graph_bindings[k].cue == keys[i] { found = .Some(k); break }

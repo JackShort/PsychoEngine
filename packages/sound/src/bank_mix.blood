@@ -463,17 +463,16 @@ priv fn StreamPlaying.behind(v: StreamPlaying, at: u64) -> u32 {
     if m1 < idx { m1 } else { idx }
 }
 
-priv fn StreamPlaying.pass(mut v: StreamPlaying, at: u64, ramps: [StreamParamRamp]) {
+priv fn StreamPlaying.pass(mut v: StreamPlaying, at: u64, ramps: [StreamParamRamp], mut p_vals: [f32]) {
     let n = (if at > v.stands { at - v.stands } else { 0u64 }).to_u32()
     if v.hush.rest == .Awake || n == 0u32 { return }
     if v.hush.rest == .Asleep {
         if std.mem.replace(mut v.dsp, Option<BankVoiceDsp>.None) is .Some(dsp_in) {
             let dsp = move dsp_in
             let from_idx = v.index(v.stands)
-            let p_vals = Vec.with_capacity<f32>(ramps.len())
-            for r in 0u64..ramps.len() { p_vals.push(ramps[r].at(v.stands)) }
+            for r in 0u64..ramps.len() { p_vals[r] = ramps[r].at(v.stands) }
             let rate0 = match v.spatial { .Some(sp) => sp.rate_ahead(0u32), .None => 1.0f32 }
-            dsp.pass_const(from_idx, n, p_vals.view_of(), v.start.binding.pitch * rate0)
+            dsp.pass_const(from_idx, n, p_vals, v.start.binding.pitch * rate0)
             v.dsp = .Some(move dsp)
         }
     }
@@ -491,6 +490,11 @@ pub struct BankStream {
     values: Vec<f32>
     before: Vec<f32>
     targets: Vec<f32>
+    pass_vals: Vec<f32>
+    remove_scratch: Vec<bool>
+    back_lvl: Vec<f32>
+    back_idx: Vec<u64>
+    back_rest: Vec<BankRest>
     stirred: bool
     pub rests: bool
     spare: u32
@@ -535,6 +539,11 @@ pub fn BankStream.new(b: GraphBank) -> BankStream {
     let h0 = listener.still()
     BankStream {
         cursor: 0u64, ramps: move ramps, values: move values, before: move before, targets: move targets
+        pass_vals: Vec.filled<f32>(np, 0.0f32)
+        remove_scratch: Vec.with_capacity<bool>(b.routing.voices)
+        back_lvl: Vec.with_capacity<f32>(b.routing.voices)
+        back_idx: Vec.with_capacity<u64>(b.routing.voices)
+        back_rest: Vec.with_capacity<BankRest>(b.routing.voices)
         stirred: false, rests: true, spare: 0u32, refill: 0u64, limit: b.routing.voices
         pending_at: Vec.new<u64>(), pending_cmd: Vec.new<StreamCmd>()
         voices: Vec.with_capacity<StreamPlaying>(b.routing.voices)
@@ -790,11 +799,12 @@ priv fn BankStream.admit(mut s: BankStream, b: GraphBank, move start: StreamStar
     }
     let count = 1u64
     let (work, delay) = start.load()
-    let remove = Vec.filled<bool>(s.voices.len(), false)
+    s.remove_scratch.clear()
+    for _ in 0u64..s.voices.len() { s.remove_scratch.push(false) }
     for i in 0u64..s.voices.len() {
         if s.voices[i].start.instance == start.instance {
             if s.voices[i].release is .None {
-                remove[i] = true
+                s.remove_scratch[i] = true
                 continue
             }
             s.voices[i].replaced = true
@@ -809,7 +819,7 @@ priv fn BankStream.admit(mut s: BankStream, b: GraphBank, move start: StreamStar
         // Evict replaced releases first.
         let spent: Option<u64> = .None
         for i in 0u64..s.voices.len() {
-            if !remove[i] && s.voices[i].replaced {
+            if !s.remove_scratch[i] && s.voices[i].replaced {
                 let better = match spent {
                     .None => true
                     .Some(si) => (s.voices[i].release ?? 0u64) < (s.voices[si].release ?? 0u64)
@@ -818,14 +828,14 @@ priv fn BankStream.admit(mut s: BankStream, b: GraphBank, move start: StreamStar
             }
         }
         if spent is .Some(i) {
-            remove[i] = true
+            s.remove_scratch[i] = true
             let (c, m) = s.voices[i].start.load()
             work -= c; delay -= m; count -= 1u64
             continue
         }
         let victim: Option<u64> = .None
         for i in 0u64..s.voices.len() {
-            if !remove[i] && s.voices[i].start.binding.priority < start.binding.priority {
+            if !s.remove_scratch[i] && s.voices[i].start.binding.priority < start.binding.priority {
                 let better = match victim {
                     .None => true
                     .Some(vi) => s.voices[i].start.binding.priority < s.voices[vi].start.binding.priority
@@ -839,27 +849,20 @@ priv fn BankStream.admit(mut s: BankStream, b: GraphBank, move start: StreamStar
             s.last_drop = .Some(start.instance.clone())
             return
         }
-        remove[vi] = true
+        s.remove_scratch[vi] = true
         steals += 1u64
         let (c, m) = s.voices[vi].start.load()
         work -= c; delay -= m; count -= 1u64
     }
-    // Remove marked voices preserving order.
-    let kept = Vec.with_capacity<StreamPlaying>(s.voices.len())
+    // Compact remaining voices in place preserving order.
+    let write = 0u64
     for i in 0u64..s.voices.len() {
-        let v = std.mem.replace(mut s.voices[i], StreamPlaying {
-            start: StreamStartCmd {
-                binding: BankBinding { cue: "", graph: "", bus: .Effects, pitch: 1.0f32, gain: 1.0f32, range: 20.0f32, priority: 1u8, duck: false, spatial: BankEmitter.default() }
-                plan_idx: 0u64, instance: "", voice: .None, at: .None, velocity: bv3_zero(), clip_idx: .None, elapsed: 0u32, live_cost: 0u64, delay_frames: 0u32
-            }
-            replaced: false, dsp: .None, shot: .None, since: 0u64, release: .None, fade: 0u32
-            filter: BankFilter.new(.Lowpass, FRAC_1_SQRT_2), from: SpatialLocation.default(), to: SpatialLocation.default()
-            turn: 0u64, spatial: .None, origin: bv3_zero(), moved: 0u64, hush: BankHush.new(), late: false
-            peak_amp: 0.0f32, peak_ring: 0u32, stands: 0u64, recent: Vec.new<[f32; 2]>()
-        })
-        if !remove[i] { kept.push(move v) }
+        if !s.remove_scratch[i] {
+            if write != i { s.voices.swap(write, i) }
+            write += 1u64
+        }
     }
-    s.voices = move kept
+    s.voices.truncate(write)
 
     let plan = b.plans[start.plan_idx]
     let fade = bank_frames(plan.fade)
@@ -965,7 +968,7 @@ priv fn BankStream.apply_pending(mut s: BankStream, b: GraphBank) {
             }
             .Set { slot, target, elapsed } => {
                 for i in 0u64..s.voices.len() {
-                    if s.voices[i].hush.rest == .Asleep { s.voices[i].pass(s.cursor, s.ramps.view_of()) }
+                    if s.voices[i].hush.rest == .Asleep { s.voices[i].pass(s.cursor, s.ramps.view_of(), mut s.pass_vals.view_of_mut()) }
                 }
                 let length = std.f32.round(b.parameters[slot].smooth_ms * 48.0f32).to_u32()
                 let el = if elapsed < length.to_u64() { elapsed.to_u32() } else { length }
@@ -978,14 +981,12 @@ priv fn BankStream.apply_pending(mut s: BankStream, b: GraphBank) {
     }
     if pop_count > 0u64 {
         let rem = s.pending_at.len() - pop_count
-        let new_at = Vec.with_capacity<u64>(rem)
-        let new_cmd = Vec.with_capacity<StreamCmd>(rem)
         for i in pop_count..s.pending_at.len() {
-            new_at.push(s.pending_at[i])
-            new_cmd.push(std.mem.replace(mut s.pending_cmd[i], StreamCmd.Stop { instance: "" }))
+            s.pending_at[i - pop_count] = s.pending_at[i]
+            s.pending_cmd.swap(i - pop_count, i)
         }
-        s.pending_at = move new_at
-        s.pending_cmd = move new_cmd
+        s.pending_at.truncate(rem)
+        s.pending_cmd.truncate(rem)
     }
 }
 
@@ -1107,9 +1108,10 @@ priv fn BankStream.voice_idle(
         rm_out = sp.feed(sc_val, dry, v.start.binding.bus, move rm_out, n, b.irs.view_of())
     }
     if v.recent.len() >= 2u64 * QUIET_EARS.to_u64() {
-        let keep = Vec.with_capacity<[f32; 2]>(v.recent.len() - QUIET_EARS.to_u64() + 1u64)
-        for k in QUIET_EARS.to_u64()..v.recent.len() { keep.push(v.recent[k]) }
-        v.recent = move keep
+        let drop = QUIET_EARS.to_u64()
+        let rem = v.recent.len() - drop
+        for k in 0u64..rem { v.recent[k] = v.recent[k + drop] }
+        v.recent.truncate(rem)
     }
     v.recent.push(dry)
     .Ok(move rm_out)
@@ -1266,11 +1268,12 @@ pub fn BankStream.frame_into(
         s.values[p] = s.ramps[p].at(at)
     }
     let frame: [[f32; 2]; 5] = [[0.0f32; 2]; 5]
-    let back_lvl = Vec.new<f32>()
-    let back_idx = Vec.new<u64>()
-    let back_rest = Vec.new<BankRest>()
+    s.back_lvl.clear()
+    s.back_idx.clear()
+    s.back_rest.clear()
     let rm_cur = move rooms
-    let remove = Vec.filled<bool>(s.voices.len(), false)
+    s.remove_scratch.clear()
+    for _ in 0u64..s.voices.len() { s.remove_scratch.push(false) }
 
     for i in 0u64..s.voices.len() {
         let due = s.voices[i].hush.due(at - s.voices[i].since)
@@ -1278,18 +1281,18 @@ pub fn BankStream.frame_into(
         let look = due || (resting && (edge || (stirred && s.voices[i].shot is .None)))
         if resting {
             if look {
-                s.voices[i].pass(at, s.ramps.view_of())
+                s.voices[i].pass(at, s.ramps.view_of(), mut s.pass_vals.view_of_mut())
             } else if s.voices[i].hush.rest == .Asleep && s.voices[i].release is .None && s.voices[i].shot is .None {
                 continue
             }
         }
         let age = s.voices[i].age(at)
         if s.voices[i].shot is .Some(sh) && sh.travelled >= b.cache[sh.clip_idx].samples.len().to_f64() {
-            remove[i] = true
+            s.remove_scratch[i] = true
             continue
         }
         let .Some(gate) = s.voices[i].gate(age, at) else {
-            remove[i] = true
+            s.remove_scratch[i] = true
             continue
         }
         if !(s.voices[i].spatial is .None) && (age == 0u32 || edge) {
@@ -1311,7 +1314,7 @@ pub fn BankStream.frame_into(
             let lvl = s.gains.at(s.voices[i].start.binding.bus) * s.gains.master
             let fl = quiet_floor(s.limit)
             if BankStream.voice_look(mut s.voices[i], b, at, s.values.view_of(), s.targets.view_of(), lvl, fl, due || stirred) is .Some((bl, br)) {
-                back_lvl.push(bl); back_idx.push(i); back_rest.push(br)
+                s.back_lvl.push(bl); s.back_idx.push(i); s.back_rest.push(br)
                 continue
             }
         }
@@ -1323,26 +1326,26 @@ pub fn BankStream.frame_into(
         rm_cur = move rm2
         frame = f2
         placed = p2
-        if !alive { remove[i] = true }
+        if !alive { s.remove_scratch[i] = true }
     }
 
     // Bring back waking voices ordered loudest first.
-    if !back_idx.is_empty() {
+    if !s.back_idx.is_empty() {
         if at >= s.refill {
             s.spare = quiet_share(s.limit)
             s.refill = at + BANK_ACOUSTIC_BLOCK.to_u64()
         }
-        let nb = back_idx.len()
+        let nb = s.back_idx.len()
         for a in 0u64..nb {
             for c in (a + 1u64)..nb {
-                if back_lvl[c] > back_lvl[a] || (back_lvl[c] == back_lvl[a] && back_idx[c] < back_idx[a]) {
-                    back_lvl.swap(a, c); back_idx.swap(a, c); back_rest.swap(a, c)
+                if s.back_lvl[c] > s.back_lvl[a] || (s.back_lvl[c] == s.back_lvl[a] && s.back_idx[c] < s.back_idx[a]) {
+                    s.back_lvl.swap(a, c); s.back_idx.swap(a, c); s.back_rest.swap(a, c)
                 }
             }
         }
         for bi in 0u64..nb {
-            let vi = back_idx[bi]
-            let rest = back_rest[bi]
+            let vi = s.back_idx[bi]
+            let rest = s.back_rest[bi]
             let gate = s.voices[vi].gate(s.voices[vi].age(at), at) ?? 0.0f32
             let n = s.voices[vi].behind(at)
             if s.voices[vi].shot is .None && !(s.voices[vi].start.at is .None) && (n > s.spare || (s.voices[vi].late && !edge)) {
@@ -1360,26 +1363,15 @@ pub fn BankStream.frame_into(
         }
     }
 
-    // Compact removed voices preserving order.
-    let any_rm = false
-    for i in 0u64..remove.len() { if remove[i] { any_rm = true; break } }
-    if any_rm {
-        let kept = Vec.with_capacity<StreamPlaying>(s.voices.len())
-        for i in 0u64..s.voices.len() {
-            let v = std.mem.replace(mut s.voices[i], StreamPlaying {
-                start: StreamStartCmd {
-                    binding: BankBinding { cue: "", graph: "", bus: .Effects, pitch: 1.0f32, gain: 1.0f32, range: 20.0f32, priority: 1u8, duck: false, spatial: BankEmitter.default() }
-                    plan_idx: 0u64, instance: "", voice: .None, at: .None, velocity: bv3_zero(), clip_idx: .None, elapsed: 0u32, live_cost: 0u64, delay_frames: 0u32
-                }
-                replaced: false, dsp: .None, shot: .None, since: 0u64, release: .None, fade: 0u32
-                filter: BankFilter.new(.Lowpass, FRAC_1_SQRT_2), from: SpatialLocation.default(), to: SpatialLocation.default()
-                turn: 0u64, spatial: .None, origin: bv3_zero(), moved: 0u64, hush: BankHush.new(), late: false
-                peak_amp: 0.0f32, peak_ring: 0u32, stands: 0u64, recent: Vec.new<[f32; 2]>()
-            })
-            if !remove[i] { kept.push(move v) }
+    // Compact removed voices in place preserving order (zero allocation).
+    let write = 0u64
+    for i in 0u64..s.voices.len() {
+        if !s.remove_scratch[i] {
+            if write != i { s.voices.swap(write, i) }
+            write += 1u64
         }
-        s.voices = move kept
     }
+    if write != s.voices.len() { s.voices.truncate(write) }
 
     let st_x = 0.0f32
     let st_y = 0.0f32
@@ -2301,6 +2293,7 @@ pub struct DeviceBank {
     /// Exact time of the film command within this device quantum.
     film_at: u64 = 0u64
     film_age: u64 = 0u64
+    last_listener_at: u64 = 0u64
     pub bank: GraphBank
     pub stream: BankStream
     pub error: str = ""
@@ -2315,12 +2308,14 @@ fn device_position(p: [f64; 3]) -> [f32; 3] {
     [p[0u64].to_f32(), p[1u64].to_f32(), p[2u64].to_f32()]
 }
 
-fn device_listener(ear: Ear, velocity: [f32; 3], cut: bool, now: u64) -> SpatialKey {
+fn device_listener(ear: Ear, cut: bool, now: u64) -> SpatialKey {
     let key = SpatialKey.default_key()
     key.sample = now
     key.cut = cut
     key.eye = bv3_arr(device_position(ear.eye))
-    key.velocity = .Some(bv3_arr(velocity))
+    // Leave velocity as None so BankStream.listener_key derives it from consecutive
+    // listener positions over the exact sample gap, matching Rust Graphs::listener.
+    key.velocity = .None
     key.forward = bv3_arr(device_position(ear.target)).sub(key.eye).try_norm() ?? key.forward
     let pole = if std.f32.abs(key.forward.y) > 0.99995f32 {
         bv3(0.0f32, 0.0f32, -1.0f32)
@@ -2354,15 +2349,18 @@ fn BankStream.measure_at(s: BankStream, target: StreamTarget) -> u64 {
 pub fn DeviceBank.accept(mut d: DeviceBank, move op: StreamOp) -> Result<(), str> {
     let now = if d.film_at > d.stream.cursor { d.film_at } else { d.stream.cursor }
     match move op {
-        .Start { graph, instance, voice_name, bus, gain, pitch, priority, range, at, velocity, start_sample, elapsed } => {
+        .Start { graph, instance, voice_name, bus, gain, pitch, priority, range, at, velocity, start_sample, elapsed, cue, spatial } => {
             let .Some(pi) = d.bank.find_plan(graph) else { return .Err("Unknown live graph ${graph}") }
-            let .Some(bi) = d.bank.find_binding(graph) else { return .Err("Missing binding for graph ${graph}") }
+            let bi_opt: Option<u64> = if !cue.is_empty() { d.bank.find_binding(cue) } else { .None }
+            let resolved_bi: Option<u64> = match bi_opt { .Some(idx) => .Some(idx), .None => d.bank.find_binding(graph) }
+            let .Some(bi) = resolved_bi else { return .Err("Missing binding for graph ${graph}") }
             let binding = d.bank.bindings[bi].clone_binding()
             binding.bus = bus
             binding.gain = gain
             binding.pitch = pitch
             binding.range = range
             binding.priority = priority
+            if spatial is .Some(em) { binding.spatial = em.over(binding.spatial) }
             let clip_idx: Option<u64> = .None
             if d.bank.plans[pi].continuous {
                 d.bank.require_plan_samples(pi)?
@@ -2377,8 +2375,17 @@ pub fn DeviceBank.accept(mut d: DeviceBank, move op: StreamOp) -> Result<(), str
                 live_cost: d.bank.plans[pi].live_cost, delay_frames: d.bank.plans[pi].delay_frames
             } })
         }
-        .Listener { ear, velocity, cut } => {
-            d.stream.push_pending(now, StreamCmd.Listener { key: device_listener(ear, velocity, cut, now) })
+        .Listener { ear, velocity, cut, sample } => {
+            let _ = velocity
+            let at = if d.film_at > 0u64 {
+                now
+            } else if sample > d.stream.cursor {
+                sample
+            } else {
+                d.stream.cursor
+            }
+            d.last_listener_at = at
+            d.stream.push_pending(at, StreamCmd.Listener { key: device_listener(ear, cut, at) })
         }
         .Stop { instance, at_sample } => {
             d.stream.push_pending(at_sample, StreamCmd.Stop { instance: move instance })
@@ -2405,7 +2412,7 @@ pub fn DeviceBank.accept(mut d: DeviceBank, move op: StreamOp) -> Result<(), str
                 let (_, cmd) = d.stream.parse_event_at(mut d.bank, row, now)?
                 let at = match cmd {
                     .Obstruct { target, .. } => if d.film_at>0u64 { now } else { d.stream.measure_at(target) }
-                    .Rooms { .. } => now
+                    .Rooms { .. } => if d.film_at > 0u64 { now } else if d.last_listener_at > d.stream.cursor { d.last_listener_at } else { d.stream.cursor }
                     _ => return .Err("Expected an acoustic path")
                 }
                 d.stream.push_pending(at, move cmd)
@@ -2414,6 +2421,7 @@ pub fn DeviceBank.accept(mut d: DeviceBank, move op: StreamOp) -> Result<(), str
         .Reset => {
             d.stream = BankStream.new(d.bank)
             d.stream.cursor = now
+            d.last_listener_at = now
         }
         _ => return .Err("Cannot replace an active device graph")
     }
@@ -2451,10 +2459,12 @@ fn DeviceBank.active_voices(d: DeviceBank) -> Vec<ActiveContinuousVoice> {
 pub fn DeviceBank.frame(mut d: DeviceBank, mut dry: [f32], mut placed: [f32]) {
     match move d.stream.frame_split(d.bank) {
         .Ok(pair) => {
+            let master = d.stream.gains.master
             for b in 0u64..5u64 {
+                let g = d.stream.gains.at_idx(b) * master
                 for ch in 0u64..2u64 {
-                    dry[2u64*b+ch] = pair.0[b][ch]
-                    placed[2u64*b+ch] = pair.1[b][ch]
+                    dry[2u64*b+ch] = pair.0[b][ch] * g
+                    placed[2u64*b+ch] = pair.1[b][ch] * g
                 }
             }
         }
