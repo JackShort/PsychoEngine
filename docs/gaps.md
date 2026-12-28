@@ -363,6 +363,17 @@ Investigate skipping constant lanes and extracting contiguous words together. Ke
 - **The reason for a real driver reset.** The report names Windows' reason for a lost Direct3D 12 device. Only `removed` was seen from the system, through `RemoveDevice`. `hung` and `reset` need a driver that fails for real, and nobody should cause that on purpose. Vulkan gives no reason, `VK_EXT_device_fault` could. *Check only:* the report of the next real reset.
 - **Installer.** The engine makes a zip and no installer. [The reasons and what one would need](native-player.md#ship-it-sign-then-zip). *Decision.*
 
+### Venom on Windows
+
+*Owner of all four: Claude (Windows), since 28 December. Found by the runs in `HANDOFF_WINDOWS_WAVE2.md` on the branch `windows-parity-wave2`, on an RTX 4090 Laptop.*
+
+- **A collapse ends differently from Rust.** `tests/bench/run.py --subsystems destruction` cooks the same 96 pieces in both engines, but at tick 90 Rust has 78 pieces seen and 60 moving, and Venom 79 and 58. Each engine repeats its own result. Find the first tick that differs and its cause in `plugins/destruction` or `packages/world`. Fixed once the digests agree. *Medium.*
+- **Web builds do not run on Windows.** `scripts/wasm_stage.py` and `scripts/wasm_threads.py` use `fcntl`, `SIGHUP`, `killpg` and `exec`, which Windows lacks. The player is also linked as a console program, and `export.native` refuses it for that. *Small each.*
+- **The sound mixer in the browser is slower than Rust's,** 126 against 86 ms in the benchmark's `wasm_spatial_mix_p50_ms`. *Medium.*
+- **Pictures with a warm shader cache take longer than Rust's,** 1,008 against 650 ms for rendering and 1,928 against 1,390 ms for lighting, start of the program included. *Medium.*
+
+Left for others: `ffi/codecs` has no native Brotli on Windows, which four tests of `packages/engine` need, and seven `OP_FLUID_BAKE` tests of `plugins/fluid-studio` run into their time limit.
+
 ## Not checked yet
 
 **Windows.** The change of graphics backend is tested without a window by `crates/render/src/opening_tests.rs`: a failure at the device, the compile and the level's contents, a missing `dxcompiler.dll`, a device lost while shaders compile, and a change to another graphics card and quality tier. `desktop_backends.py` plays the changes in both orders, and `desktop_windows.py` watches a cold compile. What still needs a look at a real window (see also [platform checks](platform-checks.md)):
