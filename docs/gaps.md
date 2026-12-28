@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-167. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-168. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,6 +18,11 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
+### ER-167 · Codex (Heralds of Destruction) · Venom scene rays scan every body for repeated queries
+
+At 31975820d, run a native game that calls `Frame.ray_first` repeatedly with a populated static scene. In The Capital each call follows `SceneCasts.ask` to `Physics.query` with an empty query index, visiting 1,041 bodies and rebuilding their bounds for every sweep. The reference reuses a `FrameQueries` index after six queries with at least 32 bodies. The full Venom native simulation at 1,000 units reached p95 17.95 ms before graphics.
+
+The Heralds integration is restoring per-frame index reuse in `packages/world/src/scene_queries.blood` and its adapters, with no change to the simulation or query count. Test nearest, ordered and missed hits, invalidate after physics changes and compare a seeded 1,920-tick run against linear queries and Rust. Measure CPU and rendered frames separately.
 ### ER-166 · Codex (Heralds of Destruction) · Venom model workshop rejects source meshes well below the authoring limit
 
 In 0.2.0-venom through 47e880123, call `asset.import` for a 57 MiB or 122 MiB GLB in a trusted local project. A full-detail city cook rejects four large original meshes, including the Capitol, with `input exceeds deterministic MemoryBudget`. The CLI checks against 256 MiB input, then charges four times the source size plus 4096 bytes against a 128 MiB default. The reference has already cooked these original models. Splitting or simplifying them would change fracture behavior.
