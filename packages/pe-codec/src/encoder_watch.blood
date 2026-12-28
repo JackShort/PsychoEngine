@@ -1,0 +1,98 @@
+/// Shared by the film encoder and the platform clip adapter. Child handles
+/// stay on the dispatching thread. No capability is needed for value storage.
+namespace pe_codec
+
+pub struct EncoderWatch {
+    pub folder: str = ""
+    pub plan: str = ""
+    pub frames: u64 = 0u64
+    pub work: str = ""
+}
+
+pub enum EncoderStop {
+    Cancelled
+    Progress
+    Launch
+    Input
+    Exit
+}
+
+priv fn EncoderWatch.cancelled(w: EncoderWatch) -> bool needs { std.sys.Fs } {
+    !w.folder.is_empty() && (std.sys.Fs.exists("${w.folder}/cancel") catch { _ => true })
+}
+
+/// The final notification is the last cancellation point before publication.
+pub fn EncoderWatch.check(w: EncoderWatch, publish: bool) -> Result<(), EncoderStop> needs { std.sys.Fs } {
+    if w.folder.is_empty() { return .Ok(()) }
+    if w.cancelled() { return .Err(.Cancelled) }
+    let stage = if publish { "publish" } else { "deliver" }
+    let plan = std.json.encode(w.plan)
+    let message = "{\"phase\":\"${stage}\",\"plan\":${plan},\"completed\":${w.frames},\"done\":${w.frames},\"total\":${w.frames}}"
+    let target = "${w.folder}/progress.json"
+    let pending = "${target}.part"
+    if (try std.sys.Fs.write(pending, std.bytes.of_str(message))).is_err() ||
+        (try std.sys.Fs.rename(pending, target)).is_err() {
+        let _ = try std.sys.Fs.remove(pending)
+        return .Err(.Progress)
+    }
+    if w.cancelled() { return .Err(.Cancelled) }
+    .Ok(())
+}
+
+/// Poll both output pipes and the child together. On cancellation abort its
+/// process group, including helpers that may still hold a staged movie open.
+pub fn EncoderWatch.command(
+    w: EncoderWatch, cmd: std.sys.Command, input: Option<str>,
+) -> Result<std.sys.Output, EncoderStop> needs { std.sys.Fs, std.sys.Process } {
+    w.check(false)?
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture,
+        own_group: true, reset_sigpipe: true
+    }
+    let child = std.sys.spawn_io(cmd, options) catch { _ => return .Err(.Launch) }
+    if input is .Some(text) && (try child.write_all(std.bytes.of_str(text))).is_err() {
+        child.abort()
+        return .Err(.Input)
+    }
+    child.close_stdin()
+    loop {
+        let status = child.wait_within(500_000_000u64) catch {
+            _ => {
+                child.abort()
+                return .Err(.Exit)
+            }
+        }
+        if status is .Some(_) { break }
+        if w.check(false) is .Err(reason) {
+            child.abort()
+            return .Err(move reason)
+        }
+    }
+    let output = child.close() catch { _ => return .Err(.Exit) }
+    if w.cancelled() { return .Err(.Cancelled) }
+    .Ok(move output)
+}
+
+/// Keep an existing delivery intact on a failed replacement. A rename cannot
+/// cross volumes, so copy to a private sibling before the second attempt.
+pub fn EncoderWatch.publish(
+    w: EncoderWatch, source: str, target: str, bytes: u64,
+) -> Result<(), str> needs { std.sys.Fs } {
+    match w.check(true) {
+        .Ok(_) => {}
+        .Err(.Cancelled) => return .Err("film delivery cancelled")
+        .Err(_) => return .Err("film delivery progress could not be written")
+    }
+    if (try std.sys.Fs.rename(source, target)).is_ok() { return .Ok(()) }
+    let staged = "${target}.${std.perf.now_ns()}.part"
+    let error = "'${target}' cannot be replaced. Check whether another program has it open. Master files are intact"
+    let copied = std.sys.Fs.copy_file_with(source, staged, std.sys.CopyOptions { overwrite: .FailIfExists }) catch {
+        _ => return .Err(error)
+    }
+    defer { let _ = try std.sys.Fs.remove(staged) }
+    if copied != bytes { return .Err(error) }
+    if w.cancelled() { return .Err("film delivery cancelled") }
+    if (try std.sys.Fs.rename(staged, target)).is_err() { return .Err(error) }
+    let _ = try std.sys.Fs.remove(source)
+    .Ok(())
+}

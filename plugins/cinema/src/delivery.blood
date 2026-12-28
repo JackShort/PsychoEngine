@@ -94,37 +94,44 @@ priv fn run_tool_checked(
     args: [str],
     label: str,
     timeout_ns: u64,
-) -> str needs { std.sys.Process } fails { CinemaError } {
+    watch: pe_codec.EncoderWatch,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { CinemaError } {
     let cmd = std.sys.command(program)
     for i in 0u64..args.len() {
         std.sys.arg(mut cmd, args[i])
     }
     std.sys.timeout(mut cmd, timeout_ns)
-    let res = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { .. } => {
+    match watch.command(cmd, .None) {
+        .Ok(res) => {
+        match res.status {
+            std.sys.Exit.Code { code } => {
+                if code == 127u8 {
+                    let known = if label == "ffmpeg" || label == "ffprobe" {
+                        ". Install FFmpeg, which has both ffmpeg and ffprobe, so that PATH finds them, or name the programs in ENGINE_FFMPEG and ENGINE_FFPROBE"
+                    } else { "" }
+                    fail cin_err("${label} is unavailable, because ${program} did not start${known}. Master files are intact")
+                }
+                if code != 0u8 {
+                    let err_txt = res.stderr.trim()
+                    let out_txt = res.stdout.trim()
+                    let detail = if !err_txt.is_empty() { err_txt } else { out_txt }
+                    fail cin_err("${label} failed. Masters are intact. ${detail}")
+                }
+                res.stdout.clone()
+            }
+            _ => fail cin_err("${label} terminated abnormally. Masters are intact")
+        }
+        }
+        .Err(.Cancelled) => fail cin_err("film delivery cancelled")
+        .Err(.Progress) => fail cin_err("film delivery progress could not be written")
+        .Err(.Input) => fail cin_err("${label} did not accept its settings. Master files are intact")
+        .Err(.Exit) => fail cin_err("${label} timed out or stopped. Master files are intact")
+        .Err(.Launch) => {
             let known = if label == "ffmpeg" || label == "ffprobe" {
                 ". Install FFmpeg, which has both ffmpeg and ffprobe, so that PATH finds them, or name the programs in ENGINE_FFMPEG and ENGINE_FFPROBE"
             } else { "" }
             fail cin_err("${label} is unavailable, because ${program} did not start${known}. Master files are intact")
         }
-    }
-    match res.status {
-        std.sys.Exit.Code { code } => {
-            if code == 127u8 {
-                let known = if label == "ffmpeg" || label == "ffprobe" {
-                    ". Install FFmpeg, which has both ffmpeg and ffprobe, so that PATH finds them, or name the programs in ENGINE_FFMPEG and ENGINE_FFPROBE"
-                } else { "" }
-                fail cin_err("${label} is unavailable, because ${program} did not start${known}. Master files are intact")
-            }
-            if code != 0u8 {
-                let err_txt = res.stderr.trim()
-                let out_txt = res.stdout.trim()
-                let detail = if !err_txt.is_empty() { err_txt } else { out_txt }
-                fail cin_err("${label} failed. Masters are intact. ${detail}")
-            }
-            res.stdout
-        }
-        _ => fail cin_err("${label} terminated abnormally. Masters are intact")
     }
 }
 
@@ -156,6 +163,7 @@ pub fn encode_delivery_ffmpeg(
     spec: DeliverySpec,
     ffmpeg_override: Option<str>,
     ffprobe_override: Option<str>,
+    watch: pe_codec.EncoderWatch = pe_codec.EncoderWatch {},
 ) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CinemaError } {
     spec.validate()?
     let fmt = spec.format
@@ -185,11 +193,11 @@ pub fn encode_delivery_ffmpeg(
 
     // 1. Preflight ffprobe -version
     let v_args: [str; 1] = ["-version"]
-    let _ = run_tool_checked(ffprobe, v_args, "ffprobe", 30_000_000_000u64)?
+    let _ = run_tool_checked(ffprobe, v_args, "ffprobe", 30_000_000_000u64, watch)?
 
     // 2. Preflight ffmpeg -hide_banner -encoders
     let enc_args: [str; 2] = ["-hide_banner", "-encoders"]
-    let codecs = run_tool_checked(ffmpeg, enc_args, "ffmpeg", 30_000_000_000u64)?
+    let codecs = run_tool_checked(ffmpeg, enc_args, "ffmpeg", 30_000_000_000u64, watch)?
     let video_codec: str = if fmt == "mp4" { "libx264" } else { "libvpx-vp9" }
     let audio_codec: str = if fmt == "mp4" { "aac" } else { "libopus" }
     if !codecs.contains(video_codec) || (has_audio && !codecs.contains(audio_codec)) {
@@ -200,7 +208,9 @@ pub fn encode_delivery_ffmpeg(
     let stem = delivery_output_stem(spec)
     let dest_movie = "${dest_dir}/${stem}.${fmt}"
     let dest_report = "${dest_dir}/${stem}.json"
-    let work_dir = "${dest_dir}/.work-${stem}-${fmt}"
+    let work_dir = if watch.work.is_empty() {
+        "${dest_dir}/.work-${stem}-${fmt}-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+    } else { watch.work.clone() }
     std.sys.Fs.make_dir_all(work_dir) catch {
         std.sys.IoError { .. } => fail cin_err("failed creating delivery work dir '${work_dir}'")
     }
@@ -266,7 +276,7 @@ pub fn encode_delivery_ffmpeg(
         fargs.push("1")
     }
     fargs.push(tmp_movie.clone())
-    let _ = run_tool_checked(ffmpeg, fargs.view_of(), "ffmpeg", 300_000_000_000u64)?
+    let _ = run_tool_checked(ffmpeg, fargs.view_of(), "ffmpeg", 300_000_000_000u64, watch)?
 
     // 5. Probe encoded movie with ffprobe
     let pargs = Vec.new<str>()
@@ -278,7 +288,7 @@ pub fn encode_delivery_ffmpeg(
     pargs.push("-of")
     pargs.push("json")
     pargs.push(tmp_movie.clone())
-    let probe_txt = run_tool_checked(ffprobe, pargs.view_of(), "ffprobe", 60_000_000_000u64)?
+    let probe_txt = run_tool_checked(ffprobe, pargs.view_of(), "ffprobe", 60_000_000_000u64, watch)?
     let probe = parse_json_str(probe_txt)?
     let streams = match jget(probe, "streams") {
         .Some(.List { items }) => move items
@@ -352,7 +362,7 @@ pub fn encode_delivery_ffmpeg(
         dargs.push("-f")
         dargs.push("s16le")
         dargs.push(decoded_raw_path.clone())
-        let _ = run_tool_checked(ffmpeg, dargs.view_of(), "ffmpeg audio decoder", 60_000_000_000u64)?
+        let _ = run_tool_checked(ffmpeg, dargs.view_of(), "ffmpeg audio decoder", 60_000_000_000u64, watch)?
         let raw_pcm = std.sys.Fs.read(decoded_raw_path) catch {
             std.sys.IoError { .. } => fail cin_err("missing decoded audio PCM")
         }
@@ -378,11 +388,8 @@ pub fn encode_delivery_ffmpeg(
     }
     if movie_bytes.is_empty() { fail cin_err("missing delivery output") }
     ensure_parent_dir(dest_movie)?
-    if (try std.sys.Fs.rename(tmp_movie, dest_movie)).is_err() {
-        std.sys.Fs.write(dest_movie, movie_bytes) catch {
-            std.sys.IoError { .. } => fail cin_err("failed writing delivery movie '${dest_movie}'")
-        }
-        let _ = try std.sys.Fs.remove(tmp_movie)
+    if watch.publish(tmp_movie, dest_movie, movie_bytes.len()) is .Err(message) {
+        fail cin_err(message.clone())
     }
     let _ = try std.sys.Fs.remove(decoded_raw_path)
 

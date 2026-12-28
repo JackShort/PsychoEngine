@@ -460,39 +460,24 @@ priv fn invoke_clip_cmd(
     label: str,
     program: str,
     stdin_text: Option<str>,
-) -> Result<str, EngineFault> needs { std.sys.Process } {
-    if stdin_text is .Some(payload) {
-        let child = std.sys.spawn_stdin(cmd) catch {
-            std.sys.IoError { .. } => return .Err(missing_encoder_fault(label, program))
-        }
-        let sb: [u8] = payload
-        if (try child.write_all(sb)).is_err() {
-            child.abort()
-            return .Err(EngineFault.new("clip_encode_failed", "${label} failed writing settings. Master files are intact"))
-        }
-        let out = child.close() catch {
-            std.sys.IoError { .. } => return .Err(EngineFault.new("clip_encode_failed", "${label} failed waiting for exit. Master files are intact"))
-        }
+    watch: pe_codec.EncoderWatch,
+) -> Result<str, EngineFault> needs { std.sys.Fs, std.sys.Process } {
+    match watch.command(cmd, stdin_text) {
+        .Ok(out) => {
         match out.status {
-            std.sys.Exit.Code { code: 0u8 } => .Ok(out.stdout)
+            std.sys.Exit.Code { code: 0u8 } => .Ok(out.stdout.clone())
             _ => {
                 let combined = "${out.stdout} ${out.stderr}".trim()
                 let clipped = combined[0u64..std.text.floor_char_boundary(combined, 3000u64)].clone()
                 .Err(EngineFault.new("clip_encode_failed", "${label} failed. Master files are intact. ${clipped}"))
             }
         }
-    } else {
-        let out = std.sys.Process.run_status(cmd) catch {
-            std.sys.IoError { .. } => return .Err(missing_encoder_fault(label, program))
         }
-        match out.status {
-            std.sys.Exit.Code { code: 0u8 } => .Ok(out.stdout)
-            _ => {
-                let combined = "${out.stdout} ${out.stderr}".trim()
-                let clipped = combined[0u64..std.text.floor_char_boundary(combined, 3000u64)].clone()
-                .Err(EngineFault.new("clip_encode_failed", "${label} failed. Master files are intact. ${clipped}"))
-            }
-        }
+        .Err(.Cancelled) => return .Err(EngineFault.new("cancelled", "film delivery cancelled"))
+        .Err(.Progress) => return .Err(EngineFault.new("io_error", "film delivery progress could not be written"))
+        .Err(.Launch) => return .Err(missing_encoder_fault(label, program))
+        .Err(.Input) => return .Err(EngineFault.new("clip_encode_failed", "${label} failed writing settings. Master files are intact"))
+        .Err(.Exit) => return .Err(EngineFault.new("clip_encode_failed", "${label} timed out or stopped. Master files are intact"))
     }
 }
 
@@ -516,28 +501,10 @@ priv fn clip_abs_diff_u64(a: u64, b: u64) -> u64 {
     if a >= b { a - b } else { b - a }
 }
 
-priv fn clip_move_file(src: str, dest: str) -> Result<(), EngineFault> needs { std.sys.Fs } {
-    if rsplit_once_byte(dest, 47u8) is .Some((par, _)) {
-        if (try std.sys.Fs.make_dir_all(par)).is_err() {
-            return .Err(EngineFault.new("io_error", "failed creating delivery directory '${par}'. Master files are intact"))
-        }
-    }
-    if (try std.sys.Fs.rename(src, dest)).is_ok() {
-        return .Ok(())
-    }
-    let bytes = std.sys.Fs.read(src) catch {
-        std.sys.IoError { .. } => return .Err(EngineFault.new("clip_missing", "missing delivery output '${src}'. Master files are intact"))
-    }
-    if (try std.sys.Fs.write(dest, bytes)).is_err() {
-        return .Err(EngineFault.new("io_error", "'${dest}' cannot be replaced. Master files are intact"))
-    }
-    let _ = try std.sys.Fs.remove(src)
-    .Ok(())
-}
-
 priv fn encode_delivery_with_ffmpeg(
     work: str,
     spec: ClipSpec,
+    watch: pe_codec.EncoderWatch,
 ) -> Result<(std.json.Value, str, Option<str>, u64, u32, u32, f64, Option<u64>, Option<str>), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let ffmpeg = resolve_ffmpeg_or_fault()?
     let ffprobe = resolve_ffprobe_or_fault()?
@@ -547,14 +514,14 @@ priv fn encode_delivery_with_ffmpeg(
     let pre = std.sys.command(ffprobe)
     std.sys.arg(mut pre, "-version")
     std.sys.timeout(mut pre, 30_000_000_000u64)
-    let _ = invoke_clip_cmd(pre, "ffprobe", ffprobe, .None)?
+    let _ = invoke_clip_cmd(pre, "ffprobe", ffprobe, .None, watch)?
 
     // 2. Verify required video + audio encoders exist in this ffmpeg build
     let caps = std.sys.command(ffmpeg)
     std.sys.arg(mut caps, "-hide_banner")
     std.sys.arg(mut caps, "-encoders")
     std.sys.timeout(mut caps, 30_000_000_000u64)
-    let codecs = invoke_clip_cmd(caps, "ffmpeg", ffmpeg, .None)?
+    let codecs = invoke_clip_cmd(caps, "ffmpeg", ffmpeg, .None, watch)?
     let (video_codec, audio_codec) = if spec.format == "mp4" { ("libx264", "aac") } else { ("libvpx-vp9", "libopus") }
     if !codecs.contains(video_codec) || (has_audio && !codecs.contains(audio_codec)) {
         return .Err(EngineFault.new(
@@ -622,7 +589,7 @@ priv fn encode_delivery_with_ffmpeg(
     }
     std.sys.arg(mut cmd, movie)
     std.sys.timeout(mut cmd, 300_000_000_000u64)
-    let _ = invoke_clip_cmd(cmd, "ffmpeg", ffmpeg, .None)?
+    let _ = invoke_clip_cmd(cmd, "ffmpeg", ffmpeg, .None, watch)?
 
     // 4. Probe encoded file via `ffprobe -count_frames`
     let probe = std.sys.command(ffprobe)
@@ -635,7 +602,7 @@ priv fn encode_delivery_with_ffmpeg(
     std.sys.arg(mut probe, "json")
     std.sys.arg(mut probe, movie)
     std.sys.timeout(mut probe, 60_000_000_000u64)
-    let probe_text = invoke_clip_cmd(probe, "ffprobe", ffprobe, .None)?
+    let probe_text = invoke_clip_cmd(probe, "ffprobe", ffprobe, .None, watch)?
     let probe_val = parse_json_obj(probe_text)?
     let .Some(.List { items: streams }) = probe_val.get_view("streams") else {
         return .Err(EngineFault.new("clip_invalid", "no encoded streams"))
@@ -697,7 +664,7 @@ priv fn encode_delivery_with_ffmpeg(
         std.sys.arg(mut dec, "s16le")
         std.sys.arg(mut dec, decoded_raw)
         std.sys.timeout(mut dec, 120_000_000_000u64)
-        let _ = invoke_clip_cmd(dec, "ffmpeg audio decoder", ffmpeg, .None)?
+        let _ = invoke_clip_cmd(dec, "ffmpeg audio decoder", ffmpeg, .None, watch)?
         let stat = std.sys.Fs.stat(decoded_raw) catch {
             std.sys.IoError { .. } => return .Err(EngineFault.new("clip_io", "missing decoded audio PCM"))
         }
@@ -740,6 +707,7 @@ priv fn encode_delivery_with_ffmpeg(
 priv fn encode_delivery_with_avfoundation(
     work: str,
     spec: ClipSpec,
+    watch: pe_codec.EncoderWatch,
 ) -> Result<(std.json.Value, str, Option<str>, u64, u32, u32, f64, Option<u64>, Option<str>), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if std.os.target_os() != 1u8 {
         return .Err(EngineFault.new("missing_encoder", "AVFoundation is only available on macOS. Master files are intact"))
@@ -781,7 +749,7 @@ priv fn encode_delivery_with_avfoundation(
     }
     std.sys.timeout(mut cmd, 300_000_000_000u64)
 
-    let raw_out = invoke_clip_cmd(cmd, "AVFoundation", swift_bin, .Some(settings_json))?
+    let raw_out = invoke_clip_cmd(cmd, "AVFoundation", swift_bin, .Some(settings_json), watch)?
     let report = parse_json_obj(raw_out)?
     if !j_opt_bool(report, "ok", false) {
         return .Err(EngineFault.new("clip_encode_failed", "AVFoundation rejected video. Master files are intact"))
@@ -811,6 +779,7 @@ priv fn encode_delivery_with_avfoundation(
 pub fn encode_clip_delivery(
     spec: ClipSpec,
     dest_path: str,
+    watch: pe_codec.EncoderWatch = pe_codec.EncoderWatch {},
 ) -> Result<ClipDeliveryResult, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if spec.format != "webm" && spec.format != "mp4" {
         return .Err(EngineFault.new("invalid_request", "choose webm or mp4"))
@@ -880,9 +849,9 @@ pub fn encode_clip_delivery(
     }
 
     let (report, video_codec, audio_codec, decoded_frames, vw, vh, seconds, decoded_samples, probe_json) = if adapter == "avfoundation" {
-        encode_delivery_with_avfoundation(work, spec)?
+        encode_delivery_with_avfoundation(work, spec, watch)?
     } else {
-        encode_delivery_with_ffmpeg(work, spec)?
+        encode_delivery_with_ffmpeg(work, spec, watch)?
     }
 
     if decoded_frames != spec.frames || vw != spec.width || vh != spec.height {
@@ -921,7 +890,15 @@ pub fn encode_clip_delivery(
     } else {
         verify_webm_artifact(src_movie)?
     }
-    clip_move_file(src_movie, dest_path)?
+    if rsplit_once_byte(dest_path, 47u8) is .Some((parent, _)) && !parent.is_empty() {
+        if (try std.sys.Fs.make_dir_all(parent)).is_err() {
+            return .Err(EngineFault.new("io_error", "failed creating delivery directory '${parent}'. Master files are intact"))
+        }
+    }
+    if watch.publish(src_movie, dest_path, bytes) is .Err(message) {
+        let code = if message == "film delivery cancelled" { "cancelled" } else { "io_error" }
+        return .Err(EngineFault.new(code, message.clone()))
+    }
 
     let fps_arr = Vec.with_capacity<std.json.Value>(2u64)
     fps_arr.push(std.json.Value.from_u64(p.to_u64()))

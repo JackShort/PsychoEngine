@@ -1,0 +1,61 @@
+namespace pe_cinema
+
+/// Use an actual process group. A blocked encoder must be stopped and
+/// reaped on cancellation, including its helper with a captured pipe.
+test "a cancelled film stops its encoder while it works and the retry drains both pipes" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Fs = std.sys.SystemFs, std.sys.Process = std.sys.SystemProcess } {
+        let dir = "/tmp/pe-delivery-test-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let watch = pe_codec.EncoderWatch { folder: dir.clone(), plan: "sample", frames: 47u64 }
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, r#"test -f "$1/progress.json" || exit 9
+            sleep 30 &
+            printf cancelled > "$1/cancel"
+            wait"#)
+        std.sys.arg(mut cmd, "hold")
+        std.sys.arg(mut cmd, dir)
+        std.sys.timeout(mut cmd, 8_000_000_000u64)
+        let start = std.perf.now_ns()
+        assert watch.command(cmd, .None) is .Err(.Cancelled)
+        assert std.perf.now_ns() - start < 7_000_000_000u64
+        assert watch.check(true) is .Err(.Cancelled)
+        let src = "${dir}/staged.bin"
+        let target = "${dir}/delivery.bin"
+        assert (try std.sys.Fs.write(src, std.bytes.of_str("new"))).is_ok()
+        assert (try std.sys.Fs.write(target, std.bytes.of_str("old"))).is_ok()
+        assert watch.publish(src, target, 3u64) is .Err(_)
+        let kept = std.sys.Fs.read_text(target) catch { _ => "" }
+        assert kept == "old"
+        let file = "${dir}/progress.json"
+        let note = std.sys.Fs.read(file) catch { _ => { assert false; return } }
+        let line = std.text.from_utf8_lossy(note.view_of())
+        assert line.contains("\"phase\":\"deliver\"") && line.contains("\"completed\":47")
+        assert (try std.sys.Fs.remove("${dir}/cancel")).is_ok()
+        let retry = std.sys.command("/bin/sh")
+        std.sys.arg(mut retry, "-c")
+        std.sys.arg(mut retry, r#"read answer || exit 7
+            i=0
+            while [ "$i" -lt 8192 ]; do
+                printf abcdefghijklmnop
+                printf ABCDEFGHIJKLMNOP >&2
+                i=$((i+1))
+            done
+            printf '%s' "$answer""#)
+        std.sys.timeout(mut retry, 8_000_000_000u64)
+        let .Ok(result) = watch.command(retry, .Some("done\n")) else { assert false; return }
+        assert result.status is .Code { code: 0u8 }
+        assert result.stdout.len() == 131076u64 && result.stdout.ends_with("done")
+        assert result.stderr.len() == 131072u64
+        let blocked = "${dir}/blocked"
+        assert (try std.sys.Fs.make_dir_all(blocked)).is_ok()
+        assert watch.publish(src, blocked, 3u64) is .Err(problem) && problem.contains("another program")
+        assert watch.publish(src, target, 3u64) is .Ok(_)
+        let newer = std.sys.Fs.read_text(target) catch { _ => "" }
+        assert newer == "new"
+        let done = std.sys.Fs.read(file) catch { _ => { assert false; return } }
+        assert std.text.from_utf8_lossy(done.view_of()).contains("\"phase\":\"publish\"")
+    }
+}

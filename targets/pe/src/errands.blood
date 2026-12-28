@@ -276,6 +276,7 @@ pub fn host_encode_cinema_delivery(
     at_rev: str,
     args: std.json.Value,
     details_json: str,
+    job_folder: str = "",
 ) -> Result<str, engine.EngineFault> needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let root = host_project_root(svc)
     if !has_disk_project_root(root) {
@@ -325,43 +326,37 @@ pub fn host_encode_cinema_delivery(
     let ffmpeg_ovr = engine.j_opt_str(args, "ffmpeg")
     let ffprobe_ovr = engine.j_opt_str(args, "ffprobe")
 
-    match try pe_cinema.encode_delivery_ffmpeg(input_dir, dest_dir, spec, ffmpeg_ovr, ffprobe_ovr) {
-        .Ok(report_val) => .Ok(std.json.encode<std.json.Value>(report_val))
-        .Err(cin_err) => {
-            // On macOS, if `mp4` failed because FFmpeg was not installed (and neither a custom override
-            // nor explicit `adapter: "ffmpeg"` was requested), attempt `engine.encode_clip_delivery`
-            // (which supports native AVFoundation `mp4.swift`).
-            let want_adapter = engine.j_opt_str(args, "adapter") ?? (engine.j_opt_str(det, "adapter") ?? "")
-            let can_avf = fmt == "mp4"
-                && want_adapter != "ffmpeg"
-                && (std.os.target() is .MacOs)
-                && (ffmpeg_ovr is .None)
-                && (std.sys.Env.var("ENGINE_FFMPEG") is .None)
-                && cin_err.message.contains("unavailable")
-            if can_avf {
-                let stem = pe_cinema.delivery_output_stem(spec)
-                let dest_movie = "${dest_dir}/${stem}.mp4"
-                let clip_spec = engine.ClipSpec {
-                    format: "mp4"
-                    input_dir: input_dir.clone()
-                    width
-                    height
-                    source_width
-                    source_height
-                    start: start_frame
-                    frames: frame_count.to_u64()
-                    fps: [fps_p, fps_q]
-                    audio_samples
-                    adapter: .Some("avfoundation")
-                    work_dir: .None
+    let watch = pe_codec.EncoderWatch {
+        folder: job_folder.clone(), plan: plan_id.clone(), frames: frame_count.to_u64(),
+        work: "${root}/.engine/work/encode-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+    }
+    let preferred = engine.j_opt_str(args, "adapter") ?? (engine.j_opt_str(det, "adapter") ?? "")
+    if preferred != "avfoundation" {
+        match try pe_cinema.encode_delivery_ffmpeg(input_dir, dest_dir, spec, ffmpeg_ovr, ffprobe_ovr, watch) {
+            .Ok(report) => return .Ok(std.json.encode<std.json.Value>(report))
+            .Err(err) => {
+                if err.message == "film delivery cancelled" {
+                    return .Err(engine.EngineFault.new("cancelled", err.message))
                 }
-                if engine.encode_clip_delivery(clip_spec, dest_movie) is .Ok(rep) {
-                    return .Ok(rep.to_json())
+                let can_avf = fmt == "mp4" && preferred != "ffmpeg" && (std.os.target() is .MacOs)
+                    && ffmpeg_ovr is .None && std.sys.Env.var("ENGINE_FFMPEG") is .None
+                    && err.message.contains("unavailable")
+                if !can_avf {
+                    return .Err(engine.EngineFault.with_detail("film_encode_failed", err.message, details_json))
                 }
             }
-            .Err(engine.EngineFault.with_detail("film_encode_failed", cin_err.message, details_json))
         }
     }
+    let stem = pe_cinema.delivery_output_stem(spec)
+    let dest_movie = "${dest_dir}/${stem}.${fmt}"
+    let clip_spec = engine.ClipSpec {
+        format: fmt.clone(), input_dir: input_dir.clone(), width, height,
+        source_width, source_height, start: start_frame, frames: frame_count.to_u64(),
+        fps: [fps_p, fps_q], audio_samples, adapter: .Some("avfoundation"), work_dir: .Some(watch.work.clone())
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(watch.work) }
+    let delivery = engine.encode_clip_delivery(clip_spec, dest_movie, watch)?
+    .Ok(delivery.to_json())
 }
 
 fn normalize_plugin_asset_record(path: str, text: str) -> str {
@@ -1030,7 +1025,7 @@ priv fn enrich_cinema_recording_payload(
         }
         if pinned.simulation != actual.simulation {
             if pinned.digest != actual.digest && (pinned.seen.is_empty() || pinned.seen != actual.seen) {
-                return .Err(engine.EngineFault.new("invalid_request", "the inputs of this earlier recording no longer reach the same state"))
+                return .Err(engine.EngineFault.new("invalid_request", "incompatible take and build: the recording was made with other scripts, another world or another version of the engine, and its inputs do not lead to the same state here. Record it again on the build that you film"))
             }
         } else if !run.recorded(pinned) {
             return .Err(engine.EngineFault.new("invalid_request", "recording integrity or state mismatch"))
@@ -3104,7 +3099,7 @@ fn execute_plugin_job_observed(
             }
             .Err(.Refused { code, message, details }) => {
                 if code == "host_encoder_required" && (op == "film.encode" || op == "film.direct") {
-                    return host_encode_cinema_delivery(svc, at, args, details)
+                    return host_encode_cinema_delivery(svc, at, args, details, job_folder)
                 }
                 return .Err(engine.EngineFault.with_detail(code, message, details))
             }
@@ -3235,7 +3230,7 @@ fn execute_plugin_job_observed(
                             }
                             if enc_frames >= 2u64 {
                                 let enc_det = "{\"plan\":\"${plan_id}\",\"format\":\"${dfmt}\",\"width\":${enc_w},\"height\":${enc_h},\"startFrame\":${start_frame},\"frameCount\":${enc_frames},\"fps\":[${fps_p},${fps_q}],\"audioSamples\":${audio_samples_json},\"mastersVerified\":true}"
-                                let delivery_json = host_encode_cinema_delivery(svc, new_rev, args, enc_det)?
+                                let delivery_json = host_encode_cinema_delivery(svc, new_rev, args, enc_det, job_folder)?
                                 return .Ok(inject_json_field(final_out, "delivery", delivery_json))
                             }
                         }
