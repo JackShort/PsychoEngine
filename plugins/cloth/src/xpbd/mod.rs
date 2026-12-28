@@ -205,6 +205,32 @@ pub struct TearEvent {
     pub position: Vec3,
 }
 
+/// Bound a collider once per substep, before testing the cloth nodes.
+/// A projected capsule endpoint can differ from b after cancellation in
+/// a + (b - a) * t. Bound the evaluated endpoint so every clamped projection
+/// lies inside. Strict comparisons preserve the original tangent test.
+struct ClothContact {
+    low: Vec3,
+    high: Vec3,
+    collider: ClothCollider,
+}
+
+impl ClothContact {
+    fn new(collider: ClothCollider, margin: f32) -> Self {
+        let (a, b, radius) = collider.endpoints_radius();
+        let end = a + (b - a);
+        let r = Vec3::splat(radius + margin.max(0.));
+        Self { low: a.min(end) - r, high: a.max(end) + r, collider }
+    }
+
+    #[inline]
+    fn outside(&self, p: Vec3) -> bool {
+        p.x < self.low.x || p.x > self.high.x
+            || p.y < self.low.y || p.y > self.high.y
+            || p.z < self.low.z || p.z > self.high.z
+    }
+}
+
 /// Interactive presentation XPBD cloth solver: distance stretch constraints,
 /// isometric dihedral bending, triangle-normal aerodynamic wind drag (`dot(n, v_rel) * n`),
 /// sphere/capsule body colliders with Coulomb friction, pinned anchors, and opt-in
@@ -546,8 +572,8 @@ impl XpbdClothSim {
             let friction = self.params.friction.clamp(0.0, 1.0);
             let thickness = self.params.thickness.max(0.0);
             let back = (left - 1) as f32 / substeps as f32;
-            let colliders: Vec<ClothCollider> = (0..self.colliders.len())
-                .map(|i| self.colliders[i].back(self.collider_before(i), back))
+            let colliders: Vec<ClothContact> = (0..self.colliders.len())
+                .map(|i| ClothContact::new(self.colliders[i].back(self.collider_before(i), back), thickness))
                 .collect();
             for i in 0..n_verts {
                 if self.inv_masses[i] <= 0.0 {
@@ -570,8 +596,11 @@ impl XpbdClothSim {
                     };
                     pos - (disp_n + along + disp_t * damp_t)
                 };
-                for &col in &colliders {
-                    if let Some((pushed, normal, depth)) = col.push_out(pos, thickness) {
+                for col in &colliders {
+                    if col.outside(pos) {
+                        continue;
+                    }
+                    if let Some((pushed, normal, depth)) = col.collider.push_out(pos, thickness) {
                         pos = pushed;
                         prev = rub(pos, prev, normal, depth, Vec3::ZERO);
                     }
@@ -4551,6 +4580,36 @@ pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll, Wake, Waker};
     use std::time::Duration;
+
+    #[test]
+    fn cloth_contact_bounds_keep_tangent_collapsed_and_rounded_spine_contacts() {
+        let a = vec3(-0.125, -0.25, 0.25);
+        let b = vec3(0.5, 0.375, -0.5);
+        let tip = ClothCollider::Capsule { a: vec3(1_073_741_824., 0., 0.), b: Vec3::X, radius: 0.01 };
+        for c in [
+            ClothCollider::Sphere { center: a, radius: 0.125 },
+            ClothCollider::Capsule { a, b, radius: 0.25 },
+            ClothCollider::Capsule { a: b, b: a, radius: 0.25 },
+            ClothCollider::Capsule { a, b: a, radius: -0.01 },
+            tip,
+        ] {
+            for margin in [-0.125, 0., 0.0625] {
+                let broad = ClothContact::new(c, margin);
+                for x in -10..=10 {
+                    for y in -10..=10 {
+                        for z in -10..=10 {
+                            let p = vec3(x as f32, y as f32, z as f32) * 0.0625;
+                            if broad.outside(p) {
+                                assert!(c.push_out(p, margin).is_none());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(tip.push_out(Vec3::ZERO, 0.).is_some());
+        assert!(!ClothContact::new(tip, 0.).outside(Vec3::ZERO));
+    }
 
     #[test]
     fn small_cloth_takes_fewer_iterations() {
