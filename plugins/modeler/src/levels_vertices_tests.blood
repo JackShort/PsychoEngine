@@ -1,0 +1,28 @@
+namespace pe_modeler
+
+test "imported finest vertices survive repeated model levels and removal" {
+    let lab=ModelerLab.new()
+    let made=lab.call_json("model.mesh",cube_mesh_args_json("packed",0.5,"[]"))
+    let .Some(bytes)=lab.blobs.get_cloned("${j_str(made,"digest")}.model") else {assert false;return}
+    let file=art.ModelFile.read(bytes)?
+    // This unit normal was already rounded on import. Decoding and
+    // encoding it again would change (-88,29,88) to (-87,29,87).
+    let first=file.stream.indices[0].to_u64()
+    file.stream.vertices[first].normal=[-88i8,29i8,88i8,0i8]
+    let high=[file.stream.vertices[i.to_u64()] for i in file.stream.indices]
+    let want=LevelWant{triangles:.Some(8),shell:.Some(false)}
+    for turn in 0..3 {
+        let set=mesh_set_from_model_file(file,0,true)
+        let wants:Vec<LevelWant> = if turn<2 {[want]} else {[]}
+        let cooked=cook_layers("packed",set,wants,[],.Some(move file))?
+        file=art.ModelFile.read(cooked.bytes)?
+        let stream=if turn<2 {file.detail} else {file.stream}
+        for j in 0..high.len() {
+            let v=stream.vertices[stream.indices[j].to_u64()]
+            assert v.normal==high[j].normal && v.tangent==high[j].tangent
+            assert v.pos==high[j].pos && v.uv==high[j].uv && v.color==high[j].color
+        }
+        let (identity,_)=art.model_mesh_ids(file)
+        assert identity==file.model.mesh_id
+    }
+}

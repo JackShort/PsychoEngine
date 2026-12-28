@@ -1,0 +1,60 @@
+namespace pe_modeler
+
+/// A single triangle per shell cannot be contracted along an edge.
+/// The middle sheet is first so losing it changes both neighbours' costs.
+priv fn level_sheets()->LevelsMesh {
+    let mesh=LevelsMesh.empty()
+    for z in [0.125f32,0.0f32,0.25f32] {
+        let k=mesh.positions.len().to_u32()
+        mesh.positions.push(Vec3.new(0.0f32,0.0f32,z))
+        mesh.positions.push(Vec3.new(1.0f32,0.0f32,z))
+        mesh.positions.push(Vec3.new(0.0f32,1.0f32,z))
+        mesh.triangles.push([k,k+1,k+2])
+    }
+    mesh.normals=Vec.filled<Vec3>(9,Vec3.Z)
+    mesh
+}
+
+test "loose shell cost follows the remaining surface between detail levels" {
+    let mesh=level_sheets()
+    let web=LevelsWeb.new(move mesh,[0u32],[0u32;9],levels_costs(1.0))
+    let (queue,rest)=level_pending(web)
+    assert rest.parts.len()==3
+    assert level_continue(mut web,mut queue,rest,1,0.1)==0.0
+    assert web.live==3
+    let first=level_continue(mut web,mut queue,rest,1,0.2)
+    assert web.live==2 && queue.gone[0] && first>=0.125 && first<=0.126
+    let second=level_continue(mut web,mut queue,rest,0,0.3)
+    assert web.live==1 && second>=0.25 && second<=0.251
+    assert web.shells().len()==1
+    for q in 0..web.points.len() {
+        for t in web.around[q] {assert web.triangles[t.to_u64()][0]!=LEVELS_NONE}
+    }
+}
+
+test "loose shell removal keeps each piece and material represented" {
+    let mesh=level_sheets()
+    mesh.materials=[0u32,1u32,0u32]
+    let web=LevelsWeb.new(move mesh,[0u32,1u32],[0u32,0u32,0u32,0u32,0u32,0u32,1u32,1u32,1u32],levels_costs(1.0))
+    let _=level_reduce(mut web,0,std.f64.INFINITY)
+    assert web.live==3
+    for left in web.left {assert left==1}
+}
+
+test "loose shell material mismatch and fragment inheritance are measured in surface space" {
+    let mesh=level_sheets()
+    mesh.materials=[0u32,1u32,1u32]
+    let web=LevelsWeb.new(move mesh,[0u32,1u32],[0u32;9],levels_costs(1.0))
+    let rest=level_rest(web)
+    let cost=level_reach2(rest,0,[false;3])
+    assert cost>0.0833 && cost<0.0834
+    let .Some(list)=level_crumb(web,3) else {assert false;return}
+    assert list.len()==1 && list[0]==1 && web.spares(list)
+    let (far,heirs)=level_missed(web,list)
+    assert far>=0.015625 && far<0.015626 && !heirs.is_empty()
+    let prior=web.witnesses[0].len()
+    web.drop_shell(list)
+    level_inherit(mut web,heirs)
+    assert web.witnesses[0].len()==prior+heirs.len()
+    for i in prior..web.witnesses[0].len() {assert web.witnesses[0][i].kind==LEVELS_NONE}
+}

@@ -4,18 +4,37 @@
 namespace pe_modeler
 
 @derive(Copy,Eq)
-priv struct LevelEdge {
+priv struct LevelItem {
+    kind:u32=0u32
     u:u32
-    v:u32
-    stamp:[u32;2]
+    v:u32=0u32
+    stamp:[u32;2]=[0u32;2]
     cost:f64
 }
 
-priv fn level_before(a:LevelEdge,b:LevelEdge)->bool {
-    a.cost<b.cost || (a.cost==b.cost && (a.u<b.u || a.u==b.u && a.v<b.v))
+priv const LEVEL_SHELL:u32=1u32
+priv const LEVEL_CRUMB:u32=2u32
+
+/// Preserve the order of pending work, including parked edges and dropped
+/// shells, as each successive level continues from the previous surface.
+priv struct LevelQueue {
+    open:Vec<LevelItem>
+    gone:Vec<bool>
+    parked:Vec<(u32,u32)>
+    again:f64
+    spent:f64
 }
 
-priv fn level_push(mut heap:Vec<LevelEdge>,item:LevelEdge) {
+priv fn level_before(a:LevelItem,b:LevelItem)->bool {
+    if a.cost!=b.cost {return a.cost<b.cost}
+    if a.kind!=b.kind {return a.kind<b.kind}
+    if a.u!=b.u {return a.u<b.u}
+    if a.v!=b.v {return a.v<b.v}
+    if a.stamp[0]!=b.stamp[0] {return a.stamp[0]<b.stamp[0]}
+    a.stamp[1]<b.stamp[1]
+}
+
+priv fn level_push(mut heap:Vec<LevelItem>,item:LevelItem) {
     let i=heap.len()
     heap.push(item)
     while i>0 {
@@ -27,7 +46,7 @@ priv fn level_push(mut heap:Vec<LevelEdge>,item:LevelEdge) {
     heap[i]=item
 }
 
-priv fn level_pop(mut heap:Vec<LevelEdge>)->Option<LevelEdge> {
+priv fn level_pop(mut heap:Vec<LevelItem>)->Option<LevelItem> {
     if heap.is_empty() {return .None}
     let top=heap[0]
     let last=heap.pop() catch {_=>return .None}
@@ -45,9 +64,9 @@ priv fn level_pop(mut heap:Vec<LevelEdge>)->Option<LevelEdge> {
     .Some(top)
 }
 
-priv fn level_offer(mut queue:Vec<LevelEdge>,w:LevelsWeb,u:u32,v:u32) {
+priv fn level_offer(mut queue:Vec<LevelItem>,w:LevelsWeb,u:u32,v:u32) {
     if w.plan(u,v) is .Some(plan) {
-        level_push(mut queue,LevelEdge{u,v,stamp:[w.stamp[u.to_u64()],w.stamp[v.to_u64()]],cost:kernel.max(plan.cost,0.0)})
+        level_push(mut queue,LevelItem{u,v,stamp:[w.stamp[u.to_u64()],w.stamp[v.to_u64()]],cost:kernel.max(plan.cost,0.0)})
     }
 }
 
@@ -111,7 +130,20 @@ priv fn level_sound(w:LevelsWeb,plan:LevelsPlan,sides:[u32])->Option<f64> {
             let turn=kernel.normalize_or(tri_cross(was),DVec3.ZERO).dot(kernel.normalize_or(tri_cross(now),DVec3.ZERO))
             let old=level_shape(was)
             let new=level_shape(now)
-            if new>0.02 && old>0.02 && turn<=0.0 {return .None}
+            if new>0.02 {
+                if old>0.02 {
+                    if turn<=0.0 {return .None}
+                } else {
+                    // A nearly flat edge can expand again. Use the original
+                    // normals when its face is too thin to tell which way is out.
+                    let outward=DVec3.ZERO
+                    for cw in w.triangles[t.to_u64()] {
+                        let src=w.from[cw.to_u64()].to_u64()
+                        if src<w.mesh.normals.len() {outward=outward+kernel.single.wide(w.mesh.normals[src])}
+                    }
+                    if outward.dot(tri_cross(now))<=0.0 {return .None}
+                }
+            }
             if (turn<0.3 && old>0.001) || new<kernel.min(0.2,old*0.9) {extra=9.0}
             if w.mesh.uvs.is_empty() {continue}
             let tri=w.triangles[t.to_u64()]
@@ -184,68 +216,99 @@ priv fn level_error(w:LevelsWeb,plan:LevelsPlan,sides:[u32])->(f64,Vec<(u32,Vec<
     let result=Vec.new<(u32,Vec<LevelsWitness>)>()
     for i in 0..rows.len() {
         let list=rows[i].clone()
-        if list.len()>32 {
-            list.sort_by(|a:LevelsWitness,b:LevelsWitness|->Ordering{if a.far>b.far {.Less} else if a.far<b.far {.Greater} else {.Equal}})
-            let step=(list.len()-16+15)/16
-            let index=16u64
-            let n=16u64
-            while index<list.len() {list[n]=list[index];index+=step;n+=1}
-            list.truncate(n)
-        }
+        level_thin(mut list)
         result.push((left[i].0,move list))
     }
     (most,move result)
 }
 
-priv fn level_pending(w:LevelsWeb)->Vec<LevelEdge> {
-    let queue=Vec.new<LevelEdge>()
+priv fn level_pending(w:LevelsWeb)->(LevelQueue,LevelRest) {
+    let rest=level_rest(w)
+    let queue=LevelQueue{open:[],gone:Vec.filled<bool>(rest.parts.len(),false),parked:[],again:0.0,spent:0.0}
+    for i in 0..rest.parts.len() {
+        let cost=level_reach2(rest,i.to_u32(),queue.gone)
+        level_push(mut queue.open,LevelItem{kind:LEVEL_SHELL,u:i.to_u32(),cost})
+    }
     for k in 0..w.points.len() {
         let p=k.to_u32()
-        for q in w.next(p) {if p<q {level_offer(mut queue,w,p,q)}}
+        for q in w.next(p) {if p<q {level_offer(mut queue.open,w,p,q)}}
     }
-    queue
+    (move queue,move rest)
 }
 
 priv fn level_reduce(mut w:LevelsWeb,most:u64,error:f64)->f64 {
-    let queue=level_pending(w)
-    level_continue(mut w,mut queue,most,error)
+    let (queue,rest)=level_pending(w)
+    level_continue(mut w,mut queue,rest,most,error)
 }
 
-priv fn level_continue(mut w:LevelsWeb,mut queue:Vec<LevelEdge>,most:u64,error:f64)->f64 {
-    let spent=0.0
-    let parked=Vec.new<(u32,u32)>()
-    let again=0.0
+priv fn level_continue(mut w:LevelsWeb,mut queue:LevelQueue,rest:LevelRest,most:u64,error:f64)->f64 {
     while w.live>most {
-        let next=if queue.is_empty() {std.f64.INFINITY} else {queue[0].cost}
-        if next>again && !parked.is_empty() {
-            again=kernel.max(1.0e-18,kernel.max(next,spent)*2.0)
-            for edge in parked {level_offer(mut queue,w,edge.0,edge.1)}
-            parked.clear()
+        let next=if queue.open.is_empty() {std.f64.INFINITY} else {queue.open[0].cost}
+        if next>queue.again && !queue.parked.is_empty() {
+            queue.again=kernel.max(1.0e-18,kernel.max(next,queue.spent)*2.0)
+            for edge in queue.parked {level_offer(mut queue.open,w,edge.0,edge.1)}
+            queue.parked.clear()
             continue
         }
-        let .Some(edge)=level_pop(mut queue) else {break}
-        if edge.cost>error*error {level_push(mut queue,edge);break}
-        if w.stamp[edge.u.to_u64()]!=edge.stamp[0] || w.stamp[edge.v.to_u64()]!=edge.stamp[1] {continue}
+        if next>error*error {break}
+        let .Some(edge)=level_pop(mut queue.open) else {break}
+
+        if edge.kind==LEVEL_SHELL {
+            // A surface that lay just underneath may have gone by now.
+            let cost=level_reach2(rest,edge.u,queue.gone)
+            if cost>edge.cost*1.0001 {
+                level_push(mut queue.open,LevelItem{kind:LEVEL_SHELL,u:edge.u,cost})
+                continue
+            }
+            let list=Vec.new<u32>()
+            for t in rest.parts[edge.u.to_u64()].faces {
+                if w.triangles[t.to_u64()][0]!=LEVELS_NONE {list.push(t)}
+            }
+            if !w.spares(list) {continue}
+            queue.gone[edge.u.to_u64()]=true
+            w.drop_shell(list)
+            queue.spent=kernel.max(queue.spent,edge.cost)
+            continue
+        }
+
+        if edge.kind==LEVEL_CRUMB {
+            let .Some(list)=level_crumb(w,edge.u) else {continue}
+            if !w.spares(list) {continue}
+            let (far,heirs)=level_missed(w,list)
+            let cost=kernel.max(far,level_extent2(w,list))
+            if cost>edge.cost*1.0001 {
+                level_push(mut queue.open,LevelItem{kind:LEVEL_CRUMB,u:edge.u,cost})
+                continue
+            }
+            w.drop_shell(list)
+            level_inherit(mut w,heirs)
+            queue.spent=kernel.max(queue.spent,edge.cost)
+            continue
+        }
+
+        if w.stamp[edge.u.to_u64()]!=edge.stamp[0] || w.stamp[edge.v.to_u64()]!=edge.stamp[1] || w.around[edge.u.to_u64()].is_empty() {continue}
         let .Some(plan)=w.plan(edge.u,edge.v) else {continue}
         let sides=w.sides(plan.kept,plan.gone)
-        if sides.is_empty() {continue}
-        let .Some(extra)=level_sound(w,plan,sides) else {parked.push((edge.u,edge.v));continue}
+        let .Some(extra)=level_sound(w,plan,sides) else {queue.parked.push((edge.u,edge.v));continue}
         let (deviation,witnesses)=level_error(w,plan,sides)
         let real=(plan.cost+deviation)*extra
-        if real>error*error || real>edge.cost*1.0001 && !queue.is_empty() && queue[0].cost<real {
+        if real>error*error || real>edge.cost*1.0001 && !queue.open.is_empty() && queue.open[0].cost<real {
             let more=edge
             more.cost=real
-            level_push(mut queue,more)
+            level_push(mut queue.open,more)
             continue
         }
-        if level_tangles(w,plan,sides) {parked.push((edge.u,edge.v));continue}
-        spent=kernel.max(spent,kernel.max(real,edge.cost))
-        if again==std.f64.INFINITY {again=spent*2.0}
+        if level_tangles(w,plan,sides) {queue.parked.push((edge.u,edge.v));continue}
+        queue.spent=kernel.max(queue.spent,real)
+        if queue.again==std.f64.INFINITY {queue.again=queue.spent*2.0}
         let changed=w.apply(plan,move witnesses)
         for p in changed {
-            for q in w.next(p) {level_offer(mut queue,w,std.num.min(p,q),std.num.max(p,q))}
+            for q in w.next(p) {level_offer(mut queue.open,w,std.num.min(p,q),std.num.max(p,q))}
+            if changed.len()>1 && level_crumb(w,p) is .Some(list) {
+                level_push(mut queue.open,LevelItem{kind:LEVEL_CRUMB,u:p,cost:level_extent2(w,list)})
+            }
         }
+        queue.spent=kernel.max(queue.spent,edge.cost)
     }
-    for edge in parked {level_offer(mut queue,w,edge.0,edge.1)}
-    std.f64.sqrt(spent)
+    std.f64.sqrt(queue.spent)
 }
