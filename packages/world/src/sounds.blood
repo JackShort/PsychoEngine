@@ -650,3 +650,27 @@ pub fn StepEffects.tell(
     e.signals.clear()
     .Ok(())
 }
+
+test "delayed sound and cursor follow the origin once without changing velocity or sample time" {
+    let sound = r#"{"cue":"motor","at":[3,2,0],"velocity":[1,2,3]}"#
+    let cursor = r#"{"cursor":{"at":[-2,1,0],"sample":42},"at":[5]}"#
+    let rt = SoundRuntime.new()
+    for packet in [sound.clone(), cursor.clone()] {
+        rt.delayed.push(DelayedSound { due_tick: 3u32, offset_samples: 87u64, packet: packet.clone() })
+    }
+    rt.shift_waiting([-64.0, 16.0, -32.0])
+    let shifted = [
+        r#"{"cue":"motor","at":[-61,18,-32],"velocity":[1,2,3]}"#,
+        r#"{"cursor":{"at":[-66,17,-32],"sample":42},"at":[5]}"#,
+    ]
+    let original = [sound, cursor]
+    for i in 0u64..2u64 {
+        let item = rt.delayed[i]
+        assert item.due_tick == 3u32 && item.offset_samples == 87u64
+        let .Ok(local) = json_parse(item.packet) else { assert false; return }
+        let .Ok(expected) = json_parse(shifted[i]) else { assert false; return }
+        let .Ok(opened) = json_parse(original[i]) else { assert false; return }
+        assert json_same(local, expected)
+        assert json_same(carry_sound(local, [64.0, -16.0, 32.0]), opened)
+    }
+}

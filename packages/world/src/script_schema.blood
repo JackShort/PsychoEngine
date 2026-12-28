@@ -104,7 +104,14 @@ pub fn json_same(a: std.json.Value, b: std.json.Value) -> bool {
         for i in 0u64..a.len() { if a.at_view(i) is .Some(x) && b.at_view(i) is .Some(y) && !json_same(x, y) { return false } }
         return true
     }
-    if a.is_object() && b.is_object() { return json_text(a) == json_text(b) }
+    if a is .Object { keys, values } && b.is_object() {
+        if a.len() != b.len() { return false }
+        for i in 0u64..keys.len() {
+            let .Some(other) = b.get_view(keys[i]) else { return false }
+            if !json_same(values[i], other) { return false }
+        }
+        return true
+    }
     a == b
 }
 
@@ -318,4 +325,14 @@ priv fn reference_of(v: std.json.Value, names: pe_codec.SortedMap<u32>) -> Optio
     let .Some(i) = index else { return .None }
     if i >= 4294967295u64 { return .None }
     .Some(json_object([("index", std.json.Value.from_u64(i)), ("generation", std.json.Value.from_u64(generation))]))
+}
+
+test "JSON choices compare nested numbers by value and require the same fields" {
+    let .Ok(a) = json_parse(r#"{"at":[3.0,2,1],"id":"a"}"#) else { assert false; return }
+    let .Ok(b) = json_parse(r#"{"id":"a","at":[3,2.0,1.0]}"#) else { assert false; return }
+    let .Ok(c) = json_parse(r#"{"id":"a","at":[3,2,1.5]}"#) else { assert false; return }
+    let .Ok(d) = json_parse(r#"{"id":"a","to":[3,2,1]}"#) else { assert false; return }
+    let .Ok(e) = json_parse(r#"{"id":"a"}"#) else { assert false; return }
+    assert json_same(a, b) && !json_same(a, c) && !json_same(a, d)
+    assert !json_same(a, e) && !json_same(e, a)
 }
