@@ -196,18 +196,27 @@ struct Fft {
 impl Fft {
     fn new(n: usize) -> Self {
         let bits = n.trailing_zeros();
-        let turns = |of: fn(f32) -> f32| {
-            let whole: Vec<f32> = (0..n / 2).map(|i| of(2. * PI * i as f32 / n as f32)).collect();
-            let halves = std::iter::successors(Some(1), |half| Some(half * 2)).take_while(|half| *half < n);
-            halves.flat_map(|half| whole.iter().copied().step_by(n / (2 * half)).collect::<Vec<_>>()).collect()
+        // The platform may round separate sin/cos calls differently from
+        // a fused sincos. Share the same scalar coefficients on every host.
+        let (sin, cos): (Vec<_>, Vec<_>) = (0..n / 2)
+            .map(|i| libm::sincosf(2. * PI * i as f32 / n as f32))
+            .unzip();
+        let turns = |whole: &[f32]| {
+            let mut steps = Vec::with_capacity(n - 1);
+            let mut half = 1;
+            while half < n {
+                steps.extend(whole.iter().copied().step_by(n / (2 * half)));
+                half *= 2;
+            }
+            steps
         };
         Self {
             n,
             reverse: (0..n)
                 .map(|i| i.reverse_bits() >> (usize::BITS - bits))
                 .collect(),
-            cos: turns(f32::cos),
-            sin: turns(f32::sin),
+            cos: turns(&cos),
+            sin: turns(&sin),
         }
     }
     fn run(&self, re: &mut [f32], im: &mut [f32], inverse: bool) {
@@ -549,7 +558,8 @@ mod tests {
             for start in (0..n).step_by(size) {
                 for k in 0..size / 2 {
                     let turn = 2. * PI * (k * (n / size)) as f32 / n as f32;
-                    let (c, s) = (turn.cos(), if inverse { turn.sin() } else { -turn.sin() });
+                    let c = libm::cosf(turn);
+                    let s = libm::sinf(if inverse { turn } else { -turn });
                     let (a, b) = (start + k, start + k + size / 2);
                     let (tr, ti) = (re[b] * c - im[b] * s, re[b] * s + im[b] * c);
                     re[b] = re[a] - tr;
