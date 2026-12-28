@@ -1,0 +1,21 @@
+namespace pe_importers
+
+test "models.prepare retains source material slots after flattening and honors project overrides" {
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "test")
+    let addresses = Vec.new<bool>()
+    let (file, _) = inline_model(ctx, imp_json_parse(r#"{"kind":"plane"}"#), mut addresses)?
+    file.model.pieces[0].material_name = .Some("stone")
+    file.model.pieces[0].material.material_ref = .Some("original")
+    let source = imp_json_parse(r#"{"materials":["stone","concrete","stone"],"materialRefs":{"concrete":"inside","stone":"wall"}}"#)
+    let (names, inherited) = prepare_materials(file.model, source, imp_json_parse("{}"))
+    assert names.encode() == r#"["concrete","stone"]"#
+    assert mo_json_str(inherited, "concrete", "") == "inside"
+    assert mo_json_str(inherited, "stone", "") == "wall"
+    let edit = imp_json_parse(r#"{"material":"outside","materials":{"stone":{"material":null}}}"#)
+    let (_, clear) = prepare_materials(file.model, source, edit)
+    assert clear.get_view("stone") is .None
+    assert mo_json_str(clear, "concrete", "") == "inside"
+    let (_, global) = prepare_materials(file.model, source, imp_json_parse(r#"{"material":"outside"}"#))
+    assert mo_json_str(global, "stone", "") == "outside"
+    assert mo_json_str(global, "concrete", "") == "inside"
+}

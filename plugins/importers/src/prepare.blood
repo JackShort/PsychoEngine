@@ -22,13 +22,16 @@ fn prepare_model(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> std.json
     }
     let source = mo_json_opt_str(args, "source")?
     let inherited = std.json.Value.Null
+    let source_report = std.json.Value.Null
     let addresses = Vec.new<bool>()
     let raw = SourceGeometry { rows: [] }
     let drape: Option<std.json.Value> = .None
     let model = if source is .Some(name) && args.get_view("geometry") is .None {
         inputs.include(mut ctx, name)?
         let loaded = load_project_model(mut ctx, name)?
-        inherited = input_field(imp_json_parse(loaded.settings_json), "motion")
+        let settings = imp_json_parse(loaded.settings_json)
+        inherited = input_field(settings, "motion")
+        source_report = input_field(settings, "report")
         move loaded.model_file
     } else if args.get_view("geometry") is .Some(geom) && source is .None {
         // Project-backed authoring requires explicit origins. A caller using
@@ -76,7 +79,17 @@ fn prepare_model(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> std.json
     if ctx.project_backed && recipe.get_view("rig") is .Some(rig) && rig.get_view("weightCopies") is .Some(copies) {
         check_inline_addresses(copies.to_owned(), addresses.view_of(), source is .Some(_))?
     }
+    let source_materials: Option<(std.json.Value, std.json.Value)> = if source_report.is_object() {
+        .Some(prepare_materials(model.model, source_report, recipe))
+    } else { .None }
     let (bytes, _, report, motion) = prepare_source_model(mut model, recipe, mut inherited, donor, move raw, "derived", [])?
+    if source_materials is .Some((names, refs)) {
+        report = imp_json_obj_set(report, "materials", names)
+        if refs.is_null() {
+            let (without_refs, _) = imp_json_obj_remove(report, "materialRefs")
+            report = move without_refs
+        } else { report = imp_json_obj_set(report, "materialRefs", refs) }
+    }
     // Only standalone callers had the legacy top-level rig alias. Project
     // receipts and the pinned source contain the preparation entry once.
     if ctx.project_backed && report.get_view("rigging") is .Some(_) {
@@ -92,4 +105,39 @@ fn prepare_model(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> std.json
     metadata.push("importer", j_u64(2u64))
     if motion is .Some(m) { metadata.push("motion", m) }
     inputs.publish(mut ctx, id, metadata.finish(), report, move bytes)?
+}
+
+/// A package can expose several authoring materials even after all their
+/// surfaces have been flattened into a single mesh section. Propagate the
+/// source list, then apply overrides by original slot before any merge.
+fn prepare_materials(model: art.Model, source: std.json.Value, settings: std.json.Value) -> (std.json.Value, std.json.Value) {
+    let names = pe_codec.SortedMap.new<bool>()
+    if source.get_view("materials") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i].as_str() is .Some(name) { let _ = names.insert(name.clone(), true) }
+        }
+    }
+    let materials = [j_str(key) for key in names.keys_view()]
+    let refs = pe_codec.SortedMap.new<str>()
+    for piece in model.pieces {
+        if piece.material.material_ref is .Some(id) {
+            let slot = piece.material_name ?? "default"
+            let _ = refs.insert(slot.clone(), id.clone())
+        }
+    }
+    if source.get_view("materialRefs") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i].as_str() is .Some(id) { let _ = refs.insert(keys[i].clone(), id.clone()) }
+        }
+    }
+    for piece in model.pieces {
+        let slot = piece.material_name ?? "default"
+        if mo_mat_option(settings, slot, "material") is .Some(value) {
+            if value.as_str() is .Some(id) { let _ = refs.insert(slot.clone(), id.clone()) }
+            else if value.is_null() { let _ = refs.remove(slot) }
+        }
+    }
+    let table = std.json.object()
+    for i in 0u64..refs.len() { table.push(refs.keys_view()[i].clone(), j_str(refs.val(i).to_owned())) }
+    (j_list(move materials), if refs.is_empty() { .Null } else { table.finish() })
 }
