@@ -70,6 +70,29 @@ priv fn piece_draw(p:MeshPiece,original:Option<art.ModelFile> = .None,piece:u64=
     (move vertices,move indices)
 }
 
+/// The resident shell may protrude beyond the source mesh. Preserve the
+/// imported envelope and extend it to include every resident vertex before
+/// deriving the proxy boxes and culling bounds.
+priv fn piece_bounds(p:MeshPiece,coarse:[art.ModelVertex],original:Option<art.ModelFile>,piece:u64)->([f32;3],[f32;3]) {
+    let lo=pe_math.Vec3.splat(std.f32.INFINITY)
+    let hi=pe_math.Vec3.splat(-std.f32.INFINITY)
+    if original is .Some(file) {
+        lo=pe_math.Vec3.from_array(file.model.pieces[piece].min)
+        hi=pe_math.Vec3.from_array(file.model.pieces[piece].max)
+    }
+    for point in p.positions {
+        let v=pe_math.Vec3.from_array(kernel.single.of(point).to_array())
+        lo=lo.min(v)
+        hi=hi.max(v)
+    }
+    for vertex in coarse {
+        let v=pe_math.Vec3.from_array(vertex.pos)
+        lo=lo.min(v)
+        hi=hi.max(v)
+    }
+    (lo.to_array(),hi.to_array())
+}
+
 priv fn piece_morphs(mut stream:art.VisualStream,layers:[MeshSet],piece:u64,vertex:u32)->Option<art.MorphSpan> {
     if layers.is_empty() {return .None}
     let n=layers[0].pieces[piece].morphs.len()
@@ -200,15 +223,10 @@ priv fn cook_layers(source_label:str,set:MeshSet,wants:Vec<LevelWant>,moves:Vec<
         if plain {
             rig.nodes.push(world.RigNode{name:p.name.clone(),parent:.None,rest:world.BoneTrs.identity(),matrix:.None})
         }
-        let lo=[std.f32.INFINITY;3]
-        let hi=[-std.f32.INFINITY;3]
-        for v in p.positions {
-            let pt=kernel.single.of(v).to_array()
-            for k in 0..3 {lo[k]=pe_math.f32_min(lo[k],pt[k]);hi[k]=pe_math.f32_max(hi[k],pt[k])}
-        }
         let first=base.indices.len().to_u32()
         let offset=base.vertices.len().to_u32()
         let (coarse,indices)=piece_draw(layers[last].pieces[i],original,i,last==0)
+        let (lo,hi)=piece_bounds(p,coarse,original,i)
         let boxes=Vec.new<[[f32;3];2]>()
         let solids=art.solid_boxes(coarse,indices,pe_math.Vec3.from_array(lo),pe_math.Vec3.from_array(hi),false,!p.morphs.is_empty())
         for k in 0..std.num.min(solids.len(),art.VISUAL_MAX_PROXY_BOXES) {
