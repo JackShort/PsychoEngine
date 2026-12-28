@@ -12,14 +12,13 @@ struct DecalMount {
 pub struct DecalSites {
     mounts: Vec<DecalMount>
     tags: std.Map<str, u32>
-    actors: std.Map<str, u32>
     layers: std.Map<str, u32>
     missing: pe_codec.SortedMap<bool>
 }
 
 /// Each distinct (actor, bone) is resolved once in the current picture.
 pub struct DecalLink {
-    actor: Option<u32>
+    actor: str
     bone: Option<str>
 }
 
@@ -35,11 +34,11 @@ fn DecalSites.paint(sites: DecalSites, mut slots: DecalSurfaceSlots, d: world.Ru
 }
 
 pub fn DecalSites.new(
-    project: world.Project, move layers: std.Map<str, u32>, scene: [SceneModels], mut air: PictureAir
+    project: world.Project, move layers: std.Map<str, u32>, _scene: [SceneModels], mut air: PictureAir
 ) -> Result<DecalSites, str> {
     let sites = DecalSites {
         mounts: [], tags: std.Map.new<str, u32>(), layers: move layers
-        actors: std.Map.new<str, u32>(), missing: pe_codec.SortedMap.new<bool>()
+        missing: pe_codec.SortedMap.new<bool>()
     }
     let slots = DecalSurfaceSlots.new()
     let fixed_missing = pe_codec.SortedMap.new<bool>()
@@ -60,10 +59,6 @@ pub fn DecalSites.new(
         let local = if top == i { pe_math.Mat4.identity() } else { undo(world.entity_world_matrix(project, root)).mul_mat4(rest) }
         sites.mounts.push(DecalMount { root: root.id.clone(), local, rest })
         air.decals.push(SceneDecal { paint: sites.paint(mut slots, d, mut fixed_missing), size: pe_math.Vec3.from_array(d.size), model: rest })
-    }
-    if !scene.is_empty() && !scene[0u64].living.is_empty() {
-        let live: view LivingModels = scene[0u64].living[0u64]
-        for i in 0u64..live.shown.len() { sites.actors.insert(live.shown[i].id.clone(), i.to_u32()) }
     }
     sites.missing = move fixed_missing
     .Ok(move sites)
@@ -90,7 +85,7 @@ fn DecalSites.bind(
     let tag = sites.tags.lookup(id) ?? 0u32
     air.bearers.push(DecalBearer { tag, posed: decal_presentation(a, id, t, hands) })
     air.decal_links.push(DecalLink {
-        actor: sites.actors.lookup(id), bone: match d.bone { .Some(b) => .Some(b.clone()), .None => .None }
+        actor: id.clone(), bone: match d.bone { .Some(b) => .Some(b.clone()), .None => .None }
     })
     .Some(at)
 }
@@ -151,13 +146,18 @@ fn decal_bone_delta(rig: world.Rig, node: u64, bone_world: pe_math.Mat4) -> Opti
     .Some(bone_world.mul_mat4(inv))
 }
 
+fn LivingModels.actor_of(mut l: LivingModels, id: str) -> Option<u32> {
+    l.names.lookup_roots([], l.shown, id)
+}
+
 /// Called after the current view prepared its visible and hidden model transforms.
-fn SceneModels.decal_attachment(m: SceneModels, link: DecalLink) -> Option<DrawnBearer> {
-    let .Some(index) = link.actor else { return .None }
+fn SceneModels.decal_attachment(mut m: SceneModels, link: DecalLink) -> Option<DrawnBearer> {
+    if m.living.is_empty() { return .None }
+    let .Some(index) = m.living[0u64].actor_of(link.actor) else { return .None }
     let row = index.to_u64()
     let group = row / ACTORS_PER_GROUP
     let place = row % ACTORS_PER_GROUP
-    if group >= m.lists.groups.len() || place >= m.lists.groups[group].actors.len() || m.living.is_empty() { return .None }
+    if group >= m.lists.groups.len() || place >= m.lists.groups[group].actors.len() { return .None }
     let l: view LivingModels = m.living[0u64]
     if row >= l.shown.len() { return .None }
     let actor: view SceneActor = m.lists.groups[group].actors[place]
@@ -193,7 +193,7 @@ fn decal_drawn(actor: SceneActor, shown: ShownActor, models: [ShownModel], posed
     drawn
 }
 
-fn PictureAir.project_bearers(air: PictureAir, scene: [SceneModels]) -> Vec<DecalBearer> {
+fn PictureAir.project_bearers(air: PictureAir, mut scene: Vec<SceneModels>) -> Vec<DecalBearer> {
     let rows: Vec<DecalBearer> = [b for b in air.bearers]
     if !scene.is_empty() {
         for i in 0u64..std.num.min(rows.len(), air.decal_links.len()) {
@@ -201,4 +201,24 @@ fn PictureAir.project_bearers(air: PictureAir, scene: [SceneModels]) -> Vec<Deca
         }
     }
     move rows
+}
+
+test "decal bearers build an actor index on demand and keep the first duplicate after replacement" {
+    let names = ActorNameIndex.new()
+    let cast: Vec<ShownActor> = [
+        ShownActor { id: "target", entity: 5u32, movable: false, breaks: false, parts: [] },
+        ShownActor { id: "stand", entity: 6u32, movable: true, breaks: false, parts: [] },
+        ShownActor { id: "target", entity: 8u32, movable: true, breaks: false, parts: [] }
+    ]
+    assert !names.built && names.index.len() == 0u64
+    assert names.lookup_roots([], cast, "missing") is .None
+    assert names.built && names.index.len() == 2u64
+    assert names.lookup_roots([], cast, "target") == .Some(0u32)
+    assert names.lookup_roots([], cast, "stand") == .Some(1u32)
+    names.forget()
+    assert !names.built && names.index.len() == 0u64
+    assert names.lookup_roots([], cast[1u64..], "target") == .Some(1u32)
+    assert names.lookup_roots([], cast[1u64..], "stand") == .Some(0u32)
+    names.forget()
+    assert names.lookup_roots([], cast[2u64..], "stand") is .None
 }

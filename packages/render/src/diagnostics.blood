@@ -386,11 +386,11 @@ pub fn GpuWorkLossTracker.count_for(t: GpuWorkLossTracker, device_id: u64) -> u3
 /// whenever streamed world cells add or remove roots (`ca6c69c80`).
 pub struct ActorNameIndex {
     pub built: bool
-    pub index: std.BTreeMap<str, u32>
+    pub index: std.Map<str, u32>
 }
 
 pub fn ActorNameIndex.new() -> ActorNameIndex {
-    ActorNameIndex { built: false, index: std.BTreeMap.new<str, u32>() }
+    ActorNameIndex { built: false, index: std.Map.new<str, u32>() }
 }
 
 pub fn ActorNameIndex.forget(mut idx: ActorNameIndex) {
@@ -400,17 +400,23 @@ pub fn ActorNameIndex.forget(mut idx: ActorNameIndex) {
 
 /// Finds the first root index matching `id`, building the map lazily on first query (`ca6c69c80`).
 pub fn ActorNameIndex.find(mut idx: ActorNameIndex, root_ids: [str], id: str) -> Option<u32> {
+    idx.lookup_roots(root_ids, [], id)
+}
+
+/// The live roster is owned by the cast. Index its rows directly on first use,
+/// without allocating a parallel list of names or touching unmarked casts.
+fn ActorNameIndex.lookup_roots(mut idx: ActorNameIndex, root_ids: [str], shown: [ShownActor], id: str) -> Option<u32> {
     if !idx.built {
-        idx.index.clear()
-        // Reverse pass so the earliest root wins when duplicate IDs exist (`visual_names.rs`).
-        let i = root_ids.len()
+        let i = if shown.is_empty() { root_ids.len() } else { shown.len() }
+        // Visiting roots in reverse keeps the first bearer of a duplicate name.
         while i > 0u64 {
             i -= 1u64
-            idx.index.insert(root_ids[i].clone(), i.to_u32())
+            let name = if shown.is_empty() { root_ids[i].clone() } else { shown[i].id.clone() }
+            idx.index.insert(move name, i.to_u32())
         }
         idx.built = true
     }
-    idx.index.get_cloned(id)
+    idx.index.lookup(id)
 }
 
 // ---------------------------------------------------------------------------
