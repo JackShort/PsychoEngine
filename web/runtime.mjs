@@ -277,7 +277,7 @@ async function openSave(data,replay){
   } catch(e) { send('invalid',{id,request,reason:message(e)}) }
   finally{if(mine)replay.free()}
 }
-let eventsIndex = 0, lastHud = -90, mustRefresh = true, suspended = false
+let mustRefresh = true, suspended = false
 let opened = false // Whether `ready` was sent.
 let recoveryCount = 0, lastLoss = -Infinity, activeLoads = 0, activePages = 0, loadGeneration = 0, backgroundRequest = false
 // Slot and edge of the material maps among the active loads.
@@ -1004,21 +1004,19 @@ function streamUnseen(request){
   const delay=GpuPolicy.materials(true,ready,total,failed,0,NaN)
   if(delay>0)unseen=setTimeout(()=>self.onmessage({data:request}),delay)
 }
-function sampleState(all=false,listener) {
-  lastHud = g.tick()
-  const hud = JSON.parse(g.hud(false))
-  const events = JSON.parse(g.events(all ? 0 : eventsIndex))
-  eventsIndex = all ? events.length : eventsIndex + events.length
-  const receipts = hud.receipt?[hud.receipt]:[]
-  const write = g.takeProgress()
-  if(write)send('progress',{write:JSON.parse(write)})
-  // Occlusion for the sounds now playing, measured beside the simulation.
+function sampleState(replace=false,listener) {
+  const picture=frameClock.feedback(g,mustRefresh,replace)
+  if(!picture)return
+  const {hud,events,all,progress}=picture
+  if(progress)send('progress',{write:progress})
   if(all)occlusion?.jump()
-  const acoustics = occlusion?.measure(g,(listener||hud.play?.camera)?.eye,events)
-  return {hud,events,all,receipts:receipts.slice(-16),...(listener&&{listener}),...(acoustics&&{acoustics})}
+  const acoustics=occlusion?.measure(g,(listener||hud.play?.camera)?.eye,events)
+  // Share the HUD's receipt object with the public receipts array.
+  return {hud,events,all,receipts:hud.receipt?[hud.receipt]:[],...(listener&&{listener}),...(acoustics&&{acoustics})}
 }
 function state(all=false,listener) {
-  send('state',sampleState(all,listener))
+  const picture=sampleState(all,listener)
+  if(picture)send('state',picture)
 }
 async function stepLevels(data,steps){
   const baseKey=data.input!==undefined?JSON.stringify(data.input):null
@@ -1095,7 +1093,7 @@ async function render(data) {
   const before = now()
   const worker=ticks?.can_predict(g)?ticks:null
   const plan=frameClock.begin(data,g.tick(),g.ended(),hold,levels,timeline,source.game.play,worker,tickRuntime?.pe_cpu_async?.())
-  const {rate,steps,predict,pipeline}=plan
+  const {steps,predict,pipeline}=plan
   const batch=ticks&&renderer._scenePainter?frameClock.overlap(g):0
   let inputTick=0
   if(plan.cancelHold)hold=null
@@ -1181,10 +1179,9 @@ async function render(data) {
   // HUD, sound queries, collision and UI all see the submitted tick. No
   // callback can inspect the game during the synchronous worker handoff.
   const pictureTick=g.tick()
-  const updateState=mustRefresh || (pictureTick!==lastHud && (Math.abs(lastHud-pictureTick)>=(source.game.play?1:3) || g.ended() || !rate))
   // Keep HUD and listener records with the same presentation. Posting a
   // separate state message here exposes the new state during the previous draw.
-  const pictureState=batch&&updateState?sampleState(false,cameraArm?.resolved):undefined
+  const pictureState=batch?sampleState(false,cameraArm?.resolved):undefined
   const submittedFrame=renderer.draw(g,JSON.stringify(opts),batch?ticks:null,frameClock)
   // The game has returned to the owner. A drawn picture can predate the
   // completed batch, and a skipped surface can follow synchronous steps.
@@ -1220,7 +1217,7 @@ async function render(data) {
   const detail=!data.deferDetail&&settled()
   if(!data.deferDetail)stream(data.earlyOnly)
   const streamed=now()
-  if(!batch&&updateState)state(!!timeline&&pictureTick<lastHud,cameraArm?.resolved)
+  if(!batch)state(false,cameraArm?.resolved)
   const refreshed=mustRefresh
   mustRefresh = false
   const matrix = renderer.matrix()

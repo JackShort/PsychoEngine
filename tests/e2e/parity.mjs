@@ -21,7 +21,7 @@ try {
   const run = (...args) => JSON.parse(execFileSync(engine, args, {cwd:root, env, encoding:'utf8', maxBuffer:1<<28}))
   const app = path.join(project, 'dist/web', 'app-'+run('export', project, '--output', 'dist/web').build)
   const read = name => fs.readFileSync(path.join(app, name))
-  const {initSync, Game} = await import(pathToFileURL(path.join(app, 'player.js')).href)
+  const {initSync, Game, FrameClock} = await import(pathToFileURL(path.join(app, 'player.js')).href)
   initSync({module:read('player_bg.wasm')})
   const routes = fs.readdirSync(path.join(project, 'routes')).map(f=>path.basename(f, '.json')).sort()
   assert(routes.length)
@@ -48,6 +48,27 @@ try {
     other.restore(JSON.stringify(recording))
     assert.equal(other.digest(), status.digest, `${route} restored`)
     assert.deepEqual(JSON.parse(other.save()), JSON.parse(game.save()))
+    // The compiled clock must also work with a game restored from another
+    // player. Explicit reads leave its event cursor untouched.
+    const clock = new FrameClock()
+    try {
+      const events = JSON.parse(other.events(0))
+      const hud = JSON.parse(other.hud(false))
+      const complete = clock.feedback(other, false, true)
+      assert.equal(complete.all, true)
+      assert.deepEqual(complete.hud, hud)
+      assert.deepEqual(complete.events, events)
+      assert.equal(clock.feedback(other, false, false), undefined)
+      clock.reset()
+      const redraw = clock.feedback(other, true, false)
+      assert.equal(redraw.all, false)
+      assert.deepEqual(redraw.hud, hud)
+      assert.deepEqual(redraw.events, [])
+      assert.deepEqual(JSON.parse(other.events(0)), events)
+      assert.equal(other.digest(), status.digest)
+    } finally {
+      clock.free()
+    }
     if (player) {
       // Check the desktop player with the original project inputs and again
       // with a recording emitted by a rewound WebAssembly player.

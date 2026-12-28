@@ -73,6 +73,7 @@ priv struct WebLookDelta {
 }
 
 priv struct WebFrameClock {
+    feedback: world.FrameFeedback = world.FrameFeedback {}
     // Only already-due ticks may overlap drawing. Their exact fractional
     // time belongs to the following submitted picture.
     available: bool = false
@@ -264,8 +265,35 @@ pub fn pe_frame_reset(handle: u64, cuts_only: bool) -> bool {
     defer { std.hot.box_put<std.Box<WebFrameClock>>(handle, move b) }
     let c = b.view_of_mut()
     if cuts_only { c[0].cuts = [.None, .None, .None] }
-    else { c[0] = WebFrameClock.new() }
+    else {
+        // Reset the picture timing without replaying the event log.
+        let feedback = c[0].feedback
+        c[0] = WebFrameClock.new()
+        c[0].feedback = move feedback
+    }
     true
+}
+
+/// Consume the picture's feedback in one lease, before any worker handoff.
+/// Zero means no delivery. Oversized packets can be read again without
+/// consuming progress or moving the event cursor a second time.
+@export("pe_frame_feedback")
+pub fn pe_frame_feedback(handle: u64, game: u64, refresh: bool, all: bool, mut out: [u8]) -> i64 {
+    let .Some(b) = std.hot.try_box_take<std.Box<WebFrameClock>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebFrameClock>>(handle, move b) }
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(game, move gb) }
+    let c = b.view_of_mut()
+    let g = gb.view_of_mut()
+    let play = c[0].play
+    let stopped = c[0].plan.rate == 0.0 || !(g[0].run.state.result is .None)
+    let timeline = c[0].timeline
+    let .Some((replace, first)) = c[0].feedback.reserve(g[0].run.state.tick, g[0].run.events.len(),
+        play, stopped, timeline, refresh, all) else { return 0i64 }
+    let packet = g[0].picture_feedback(replace, first)
+    let needed = write_str_out(packet, mut out)
+    if needed.to_u64() > out.len() { g[0].last_out = move packet }
+    needed.to_i64()
 }
 
 @export("pe_frame_begin")

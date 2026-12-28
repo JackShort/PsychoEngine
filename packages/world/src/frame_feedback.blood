@@ -1,0 +1,50 @@
+/// A consumer's delivery cursor. This belongs to presentation, outside the
+/// simulation and its checkpoints. A repeated draw cannot consume more news.
+namespace world
+
+pub struct FrameFeedback {
+    last: Option<u32> = .None
+    told: u64 = 0u64
+}
+
+/// First untold event and the end of the current log. A log may shrink on
+/// seek. Returning a valid empty range keeps native sound reads safe too.
+pub fn frame_event_range(told: u64, count: u64, all: bool) -> (u64, u64) {
+    let first = if all { 0u64 } else if told < count { told } else { count }
+    (first, count)
+}
+
+/// Reserve an update for this tick. Include the complete log on timeline
+/// rewind or an explicit replacement. An incremental read of a shorter log
+/// keeps its previous watermark until a full replacement is requested.
+pub fn FrameFeedback.reserve(mut f: FrameFeedback, tick: u32, count: u64,
+    play: bool, stopped: bool, timeline: bool, refresh: bool, all: bool) -> Option<(bool, u64)> {
+    let replace = all
+    if f.last is .Some(previous) {
+        if !all && !refresh {
+            let delta = if previous < tick { tick - previous } else { previous - tick }
+            if delta == 0u32 || (!play && !stopped && delta < 3u32) { return .None }
+        }
+        if timeline && tick < previous { replace = true }
+    }
+    f.last = .Some(tick)
+    let (first, end) = frame_event_range(f.told, count, replace)
+    if replace || end > f.told { f.told = end }
+    .Some((replace, first))
+}
+
+test "frame feedback reserves each update and replaces history on rewind" {
+    let f = FrameFeedback {}
+    assert f.reserve(0, 6, false, false, false, false, false) == .Some((false, 0u64))
+    assert f.reserve(0, 6, false, true, false, false, false) is .None
+    assert f.reserve(2, 7, false, false, false, false, false) is .None
+    assert f.reserve(3, 7, false, false, false, false, false) == .Some((false, 6u64))
+    assert f.reserve(4, 7, true, false, false, false, false) == .Some((false, 7u64))
+    assert f.reserve(4, 7, true, true, false, false, false) is .None
+    assert f.reserve(4, 2, true, true, false, true, false) == .Some((false, 2u64))
+    assert f.reserve(5, 8, false, true, false, false, false) == .Some((false, 7u64))
+    assert f.reserve(1, 3, false, false, true, false, false) == .Some((true, 0u64))
+    assert f.reserve(4, 4, false, false, true, false, false) == .Some((false, 3u64))
+    assert f.reserve(4, 4, false, false, true, false, true) == .Some((true, 0u64))
+    assert f.reserve(4294967295u32, 4, false, false, false, false, false) == .Some((false, 4u64))
+}

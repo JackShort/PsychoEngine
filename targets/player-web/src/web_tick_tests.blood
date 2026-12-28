@@ -41,6 +41,39 @@ test "playable worlds never silently open as empty preview scenes" {
     assert pe_game_close(game)
 }
 
+test "frame feedback preserves explicit reads and retries oversized writes without replay" {
+    let .Ok(g) = WebGameSession.open(WORKER_WORLD, []) else { assert false; return }
+    assert g.run.state.play.wish_progress("{\"sections\":{\"score\":{\"version\":1,\"data\":{\"n\":17}}}}") is .Ok(_)
+    assert g.advance(1u32) == .Ok(1u32)
+    g.run.state.play.ui_json = "{\"level\":\"badge\",\"controls\":{\"help\":true},\"camera\":\"game\"}"
+    g.run.events.push(world.SimEvent.new(1u32, "once", "\"quoted\""))
+    g.run.receipts.push(world.Receipt { tick: 1u32, id: "one", accepted: true, reason: "" })
+    let hud = g.frame_hud_json()
+    let events = g.events_json(0u64)
+    let game = std.hot.box_new<std.Box<WebGameSession>>(std.Box.new(move g))
+    let clock = pe_frame_open()
+    defer { let _ = pe_game_close(game); let _ = pe_frame_close(clock) }
+    let small = Vec.filled<u8>(4u64, 0u8)
+    let len = pe_frame_feedback(clock, game, false, false, mut small.view_of_mut())
+    assert len > 4i64
+    let buffer = Vec.filled<u8>(len.to_u64(), 0u8)
+    assert pe_game_read_out(game, mut buffer.view_of_mut()).to_i64() == len
+    let packet = std.text.from_utf8_lossy(buffer.view_of())
+    assert packet.contains("\"hud\":${hud}") && packet.contains("\"events\":${events}")
+    assert packet.contains("\"all\":false") && packet.contains("\"progress\":") && packet.contains("\"n\":17")
+    assert pe_frame_feedback(clock, game, false, false, mut buffer.view_of_mut()) == 0i64
+    assert pe_frame_reset(clock, false)
+    let n = pe_frame_feedback(clock, game, true, false, mut buffer.view_of_mut())
+    assert n > 0i64 && n < len
+    let redraw = std.text.from_utf8_lossy(buffer.view_of()[0u64..n.to_u64()])
+    assert redraw.contains("\"events\":[]") && !redraw.contains("\"progress\":")
+    let m = pe_frame_feedback(clock, game, false, true, mut buffer.view_of_mut())
+    assert m > n && m < len
+    let replacement = std.text.from_utf8_lossy(buffer.view_of()[0u64..m.to_u64()])
+    assert replacement.contains("\"events\":${events}") && replacement.contains("\"all\":true")
+}
+
+
 test "A detached tick publishes only once and a late command invalidates the result" {
     let text: [u8] = WORKER_WORLD
     let gh = pe_game_open(text, [])

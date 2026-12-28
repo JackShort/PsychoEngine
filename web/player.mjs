@@ -5151,6 +5151,16 @@ export class FrameClock {
     if (!guardWasmCall(() => e[name](this._handle, ...args, slot.ptr, 9))) throw Error(name + ' failed')
     return new Float64Array(e.memory.buffer, slot.ptr, 9)
   }
+  feedback(game, refresh, all) {
+    const e = this._exports, slot = this._slot
+    growScratch(e, slot, 16384)
+    const len = Number(guardWasmCall(() => e.pe_frame_feedback(this._handle, game._handle, refresh, all, slot.ptr, slot.cap)))
+    if (len < 0) throw Error('Could not read feedback from the player clock')
+    if (!len) return
+    const raw = len > slot.cap ? readCachedString(e, 'pe_game_read_out', game._handle, len)
+      : decodePlayerText(new Uint8Array(e.memory.buffer, slot.ptr, len))
+    return JSON.parse(raw)
+  }
   overlap(game) {
     return this._exports.pe_frame_overlap(this._handle, game._handle)
   }

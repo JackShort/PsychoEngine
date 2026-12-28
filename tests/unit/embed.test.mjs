@@ -103,7 +103,10 @@ async function renderWorker(id){
     '}'
   ].join('\n')
   const worker=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'))
-  worker.setClock(new FrameClock(),GpuPolicy)
+  const clock=new FrameClock()
+  // The fixture supplies its own game, outside the Wasm handle table.
+  clock.feedback=(game,_refresh,all)=>({hud:JSON.parse(game.hud()),events:[],all})
+  worker.setClock(clock,GpuPolicy)
   return worker
 }
 

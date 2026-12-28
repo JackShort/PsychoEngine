@@ -20,7 +20,7 @@ const module=[
   "  manifest={renderer:planar?'planar':'spatial'}; source={game:{play:true}}",
   "  width=640;height=360;scale=1;base=new Uint8Array(4);mustRefresh=true;rebuildLevel=false",
   "  g={tick:()=>42,ended:()=>false,game_camera:()=>JSON.stringify(lens),events:()=>'[]',takeProgress(){},missed_cuts:shown=>shown<30?missed:'',timings:()=>new Float32Array(4),",
-  "     hud:()=>JSON.stringify({tick:42,play:{camera:lens}})}",
+  "     hud:()=>JSON.stringify({tick:42,play:{camera:lens},receipt:{tick:42,accepted:true}})}",
   "  renderer={draw(game,opts){calls.push(JSON.parse(opts));return true},matrix:()=>new Float32Array(16),",
   "      cpu:()=>[],report:()=>JSON.stringify({lighting:{}}),timings:()=>new Float32Array(4),frame_number:()=>calls.length}",
   "  CameraController=class{",
@@ -44,7 +44,10 @@ const module=[
 ].join('\n')
 async function create(name){
   const worker=await import('data:text/javascript;base64,'+Buffer.from('// '+name+'\n'+module).toString('base64'))
-  worker.setClock(new FrameClock(),GpuPolicy)
+  const clock=new FrameClock()
+  // The fixture supplies its own game, outside the Wasm handle table.
+  clock.feedback=(game,_refresh,all)=>({hud:JSON.parse(game.hud()),events:[],all})
+  worker.setClock(clock,GpuPolicy)
   return worker
 }
 
@@ -70,6 +73,8 @@ test('unarmed and menu views never construct an index',async()=>{
   assert.deepEqual(first.draw,{...request,scale:1,alpha:1,seconds:0.7,cut:true,clearGi:false,live:true})
   assert.ok(!('cameraArm' in first.frame))
   assert.ok(!('listener' in first.state))
+  assert.deepEqual(first.state.receipts,[{tick:42,accepted:true}])
+  assert.equal(first.state.receipts[0],first.state.hud.receipt)
   const menu=await worker.frame({menu:true,time:1,camera:armed})
   assert.ok(!('cameraArm' in menu.frame))
   assert.deepEqual(menu.draw.eye,armed.eye)

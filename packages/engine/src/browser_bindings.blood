@@ -133,6 +133,12 @@ priv fn check_client_calls(
             ("pe_frame_input_tick", 3u64),("pe_frame_present", 12u64),("pe_frame_overlap", 2u64),("pe_frame_release", 4u64),("pe_frame_reset", 2u64)
         ])?
     }
+    if requests(files,"runtime.mjs","frameClock.feedback(") {
+        required_calls(exports,glue,"FrameClock",[("pe_frame_feedback", 6u64)])?
+        if !binding_code(glue,"feedback(game, refresh, all)") || !binding_code(glue,".pe_frame_feedback(") {
+            return .Err("player.js lacks FrameClock.feedback for pe_frame_feedback")
+        }
+    }
     if portable && requests(files,"resolution.mjs",".DisplayPolicy") {
         required_calls(exports,glue,"DisplayPolicy",[("pe_display_settings", 4u64),("pe_display_grid", 12u64)])?
     }
@@ -212,6 +218,22 @@ test "browser bindings ignore commented requests, quoted declarations and unrela
     }
     let _ = files.insert("player.js",std.bytes.of_str("export class StreamPolicy {}"))
     assert check_client_calls(files) is .Ok(_)
+}
+
+test "browser bindings require compiled feedback only when the runtime uses it" {
+    let files = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = files.insert("player_bg.wasm",mini_client_wasm().to_vec())
+    let _ = files.insert("player.js",std.bytes.of_str("export class FrameClock { feedback(game, refresh, all) {} }"))
+    let _ = files.insert("runtime.mjs",std.bytes.of_str("// frameClock.feedback(game, refresh, all)"))
+    assert check_client_calls(files).is_ok()
+    let _ = files.insert("runtime.mjs",std.bytes.of_str("const picture=frameClock.feedback(g,refresh,replace)"))
+    assert check_client_calls(files) is .Err(why) && why.contains("pe_frame_feedback")
+    // Two handles, two flags, output buffer pointer/length, and the signed byte count.
+    let wasm = b"\x00asm\x01\x00\x00\x00\x01\x0b\x01\x60\x06\x7e\x7e\x7f\x7f\x7f\x7f\x01\x7e\x03\x02\x01\x00\x05\x03\x01\x00\x01\x07\x1e\x02\x06memory\x02\x00\x11pe_frame_feedback\x00\x00\x0a\x06\x01\x04\x00\x42\x00\x0b"
+    let _ = files.insert("player_bg.wasm",wasm.to_vec())
+    assert check_client_calls(files) is .Err(why) && why.contains("FrameClock.feedback")
+    let _ = files.insert("player.js",std.bytes.of_str("export class FrameClock { feedback(game, refresh, all) { e.pe_frame_feedback(h,g,refresh,all,p,n) } }"))
+    assert check_client_calls(files).is_ok()
 }
 
 test "browser bindings enforce exact active calls without optional plugins" {

@@ -934,6 +934,32 @@ pub fn WebGameSession.frame_hud_json(mut g: WebGameSession) -> str {
 priv fn WebGameSession.build_hud(mut g: WebGameSession, include_digest: bool) -> str {
     let ui_raw = if g.run.state.play.ui_json.is_empty() { "{}" } else { g.run.state.play.ui_json }
     let jb = world.JsonBuf.with_capacity(768u64 + ui_raw.len())
+    g.write_hud(mut jb, include_digest, ui_raw)
+    let out = jb.into_str()
+    g.last_out = out.clone()
+    out
+}
+
+/// Presentation does not pay for a simulation digest or extra copies of
+/// the individual HUD and event strings. Explicit readers remain independent.
+fn WebGameSession.picture_feedback(mut g: WebGameSession, all: bool, first: u64) -> str {
+    let pending = g.run.events.len() - first
+    let jb = world.JsonBuf.with_capacity(1024u64 + 2u64 * g.run.state.play.ui_json.len() + pending * 96u64)
+    jb.push_raw("{\"hud\":")
+    g.write_hud(mut jb, false, if g.run.state.play.ui_json.is_empty() { "{}" } else { g.run.state.play.ui_json })
+    jb.push_raw(",\"events\":")
+    g.write_events(mut jb, first)
+    jb.push_raw(",\"all\":")
+    jb.push_bool(all)
+    if g.take_progress_json() is .Some(write) {
+        jb.push_raw(",\"progress\":")
+        jb.push_raw(write)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn WebGameSession.write_hud(g: WebGameSession, mut jb: world.JsonBuf, include_digest: bool, ui_raw: str) {
     jb.push_raw("{\"tick\":")
     jb.push_u32(g.run.state.tick)
     jb.push_raw(",\"seed\":")
@@ -970,9 +996,6 @@ priv fn WebGameSession.build_hud(mut g: WebGameSession, include_digest: bool) ->
     jb.push_raw(",\"play\":")
     if g.started_as_game { g.write_play_hud(mut jb, ui_raw) } else { jb.push_raw("null") }
     jb.push_byte(125u8)
-    let out = jb.into_str()
-    g.last_out = out.clone()
-    out
 }
 
 priv fn WebGameSession.write_play_hud(g: WebGameSession, mut jb: world.JsonBuf, ui_raw: str) {
@@ -1042,6 +1065,14 @@ pub fn WebGameSession.events_json(mut g: WebGameSession, from: u64) -> str {
     let evs = g.run.events
     let start = if from < evs.len() { from } else { evs.len() }
     let jb = world.JsonBuf.with_capacity(64u64 + (evs.len() - start) * 96u64)
+    g.write_events(mut jb, start)
+    let out = jb.into_str()
+    g.last_out = out.clone()
+    out
+}
+
+priv fn WebGameSession.write_events(g: WebGameSession, mut jb: world.JsonBuf, start: u64) {
+    let evs = g.run.events
     jb.push_byte(91u8)
     for i in start..evs.len() {
         if i > start { jb.push_byte(44u8) }
@@ -1054,9 +1085,6 @@ pub fn WebGameSession.events_json(mut g: WebGameSession, from: u64) -> str {
         jb.push_byte(125u8)
     }
     jb.push_byte(93u8)
-    let out = jb.into_str()
-    g.last_out = out.clone()
-    out
 }
 
 pub fn WebGameSession.receipts_json(mut g: WebGameSession) -> str {
