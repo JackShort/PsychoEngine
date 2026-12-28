@@ -15,7 +15,7 @@ The table lists evidence on this branch and checks still needed. An open cell ha
 
 | Rows and subsystem | Observed behavior | Implementation to check | Resource evidence or gap | Runtime evidence or gap |
 | --- | --- | --- | --- | --- |
-| 1–3, 15–16. Project, plugins, scripts, saves and replays | `linked_turn.py` and `linked_menu.py` compare playback, save, seek and restore across players. | Compiled programs use the same world tick and plugin phases. Linked code changes need a rebuild. | Rollback tests cover rejected ticks and actor edits. Measure long replay histories separately. | Browser city timings below cover one stock scene. A linked battle needs its own native and browser runs. |
+| 1–3, 15–16. Project, plugins, scripts, saves and replays | `linked_turn.py` and `linked_menu.py` compare playback, save, seek and restore across players. | Compiled programs use the same world tick and plugin phases. Linked code changes need a rebuild. | Rollback tests cover rejected ticks and actor edits. The city replay checks checkpoint eviction and whether reserved memory grows. | Browser city timings below cover one stock scene. A linked battle needs its own native and browser runs. |
 | 4, 7–9. Commands, validation and jobs | `command_contract.py` compares operation schemas. CLI and service suites cover restarts and job recovery. | Follow plugin calls through the service and workers. Check returned revision and project side effects. | Check recipe, page and job reuse and memory limits per operation. | Open for large concurrent authoring sessions. |
 | 5. Games and kits | A linked menu and a city exercise the compiled script path. | Check each shipped kit and example against its actual project. | Open per kit. | Open per kit. |
 | 6, 21. Project persistence, Studio and live editing | F1 hand editing, history recovery, live edit and UI trials exercise real projects. | Verify imports, revisions, focus, snapping and draft recovery across processes. Reopening a folder after an external edit still needs comparison. | Shared preview pages have damage and retention tests. Editor memory over long sessions is open. | Paired input-to-picture latency and large-project startup are open. |
@@ -35,7 +35,15 @@ Build the stock web player and CLI in a Rust checkout and in this checkout. Use 
 ```sh
 scripts/with-env python3 -B tests/e2e/city_parity.py \
   --rust-home "$RUST_HOME" --rust-engine "$RUST_ENGINE" \
-  --engine target/release/engine --out target/city-comparison
+  --engine target/release/engine --out target/city-comparison --replay --channel-tolerance 1
+```
+
+A second comparison runs both Bell Yard throws in the scripted project and in the SDK-free project that produced the physics reference. It compares all 524 serialized states and digests, including tick zero, and checks the final results against both command-line players. On failure both output directories retain the first pair of differing states.
+
+```sh
+scripts/with-env python3 -B tests/e2e/bell_parity.py \
+  --rust-home "$RUST_HOME" --rust-engine "$RUST_ENGINE" \
+  --engine target/release/engine --out target/bell-comparison
 ```
 
 For previously exported cities, pass `--rust-web` and `--venom-web` pointing to their respective `dist/web` directories. Each export must contain one app. The driver checks the game settings, every entity at the engine's 32-bit coordinate precision and the exact foundation mesh. Each new project is populated before its first session. This avoids accidentally measuring the blank revision of one project against the city revision of the other.
@@ -44,14 +52,18 @@ The default comparison requires exact RGB equality. The report retains all diffe
 
 `comparison.json` records artifact hashes, work counts and each run's median and 95th percentile. The individual JSON files retain raw CPU and GPU samples, linear memory changes and renderer reports. PNGs show one extra draw at the last tick. GPU timings can be absent on hardware without timestamp queries. CPU frame time covers the synchronous advance and draw calls. Display intervals are reported separately. A Wasm reservation includes allocator slack and differs from live heap use, process RSS and estimated GPU bytes.
 
-On 28 December 2026 the Rust browser player from `573084364` and the Venom player with sparse actor rollback ran the following scene on Apple Metal in Chromium. The Rust export CLI was from `20ec7b64c`. The two runs per engine produced identical images within each engine. The cross-engine comparison used a one-level channel tolerance. Other compilation was in progress during these measurements, so repeat on an idle machine before inferring a speed advantage.
+The optional `--replay` pass compares the full serialized simulation and digest at 46 points across 13 small actor scenes. It checks actor admission, static bodies, live and fixed hierarchies, pooled descendants, component order, initial binding state and the slot limit. The no-SDK and behavior fixtures stop at startup because the exported stock game has no script for those configurations. Both engines must reject the over-budget scene. Each browser then replays 3,106 ticks after picture capture. The test compares 11 forward hashes between players and verifies eight out-of-order seeks, including one across the oldest retained checkpoint. RGB tolerance never applies to those checks.
+
+On 28 December 2026, the Rust player and export CLI from `226e025ec` ran against the Venom player with the SDK cast changes in `b015fa8b9` and browser startup validation. The Venom export CLI was built with the first cast change. Wasm SHA-256 prefixes were `0064d9b17cd83e81` for Rust and `f222c780f0f2b8a9` for Venom. Chromium used Apple Metal. Both runs of each engine gave identical images at each clock setting. We allowed a one-level channel difference between engines. Other builds were active during the runs.
 
 | Clock | Median frame CPU in Rust | Median frame CPU in Venom | Cascades per run | Pixel differences out of 518,400 |
 | --- | --- | --- | --- | --- |
-| Advancing | 13.41 and 13.58 ms | 12.93 and 13.18 ms | 366 | 9, maximum one level |
-| Omitted | 12.63 and 13.27 ms | 12.42 and 13.09 ms | 5 | 11, maximum one level |
+| Advancing | 13.420 and 13.565 ms | 13.015 and 13.085 ms | 366 | 9, maximum one level |
+| Omitted | 13.385 and 11.860 ms | 13.085 and 11.895 ms | 5 | 11, maximum one level |
 
-The advancing runs had 5,418 visible props, 65,016 opaque visual triangles and 249,560 total opaque triangles. End-of-run reservations were 343.4 MiB for Rust and 378.1 MiB for Venom. The active memory gap and the pixel differences remain open. The synthetic city contains no combat logic or animated roster. Use `tests/e2e/linked_turn.py --city` separately for the animated roster, and compare the actual game on matching hardware before making a frame rate claim.
+The advancing runs had 5,418 visible props, 65,016 opaque visual triangles and 249,560 total opaque triangles. The advancing runs' median GPU times were 6.14 and 6.26 ms for Rust and 6.38 and 6.22 ms for Venom. The WebAssembly memory buffers reached 343.4 MiB for Rust and 294.9 MiB for Venom. Neither buffer grew during replay. These numbers measure reserved linear memory. Live allocations, browser overhead and GPU memory require separate measurements.
+
+All forward hashes and seeks matched. Across both clock modes, the median time for the eight seeks ranged from 5.03 to 5.71 ms for Rust and 0.71 to 0.83 ms for Venom. The remaining RGB differences are open. The synthetic city contains no combat logic or animated roster. Use `tests/e2e/linked_turn.py --city --threaded` for the animated roster, and compare the actual game on matching hardware before making a frame rate claim.
 
 ## Linked game setup
 

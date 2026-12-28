@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto'
 import { readdirSync, writeFileSync } from 'node:fs'
 import { initFixture, observe, openGPU, serve } from '../runtime/harness.mjs'
 
-const [root, tag, orders, clock, count, warm] = process.argv.slice(2)
+const [root, tag, orders, clock, count, warm, replayMode] = process.argv.slice(2)
 const width = 960, height = 540, frames = Number(count), warmup = Number(warm)
 const apps = readdirSync(root).filter(name => name.startsWith('app-'))
 assert.equal(apps.length, 1)
@@ -80,6 +80,40 @@ try {
       actors: world.scene.entities.length }
   }, { frames, warmup, clock })
   const pixels = await page.locator('canvas').screenshot({ path: tag + '.png' })
+  // Keep CPU-only replay out of the frame sample and the image. Test the
+  // full retention window, including eviction and crossing tick 120.
+  if (replayMode === 'replay') {
+    result.replay = await page.evaluate(() => {
+      const checks = [2400, 1441, 122, 119, 0, 764, 2001, 3000]
+      const bytes = () => wasm.memory.buffer.byteLength
+      const targets = new Set([...checks, 120, 2880, 3106])
+      const checkpoints = [], seeks = [], forward = {}, growth = [], steps = []
+      g.seek(0)
+      if (g.tick() !== 0) throw Error('Could not return to the opening')
+      forward[0] = g.digest()
+      const startBytes = bytes()
+      for (let at = 1; at <= 3106; ++at) {
+        const begin = performance.now()
+        g.advance(1)
+        const ms = performance.now() - begin
+        if (g.tick() !== at) throw Error('Unexpected stop at tick ' + g.tick())
+        steps.push([at, ms])
+        if (at % 120 === 0) checkpoints.push([at, ms, bytes()])
+        if (targets.has(at)) forward[at] = g.digest()
+        if (bytes() !== (growth.at(-1)?.[1] ?? startBytes)) growth.push([at, bytes()])
+      }
+      const endBytes = bytes()
+      for (const at of checks) {
+        const begin = performance.now()
+        g.seek(at)
+        const ms = performance.now() - begin
+        if (g.tick() !== at || g.digest() !== forward[at]) throw Error('Seek divergence at ' + at)
+        seeks.push([at, ms, bytes()])
+      }
+      return { startBytes, endBytes, checkpoints, steps, forward, seeks, growth }
+    })
+    for (const digest of Object.values(result.replay.forward)) assert.match(digest, /^[0-9a-f]{64}$/)
+  }
   assert.deepEqual(errors, [])
   assert.equal(result.actors, 24265)
   assert.equal(result.tick, warmup + frames)
@@ -90,6 +124,11 @@ try {
     gpuMemoryEstimate: report.memoryEstimate, step: stats(samples, 0), draw: stats(samples, 1),
     frame: stats(samples, 2), interval: stats(samples.slice(1), 3), gpu: stats(result.gpu, 1),
     hash: createHash('sha256').update(pixels).digest('hex'),
+  }
+  if (result.replay) {
+    const { checkpoints, steps, seeks, startBytes, endBytes } = result.replay
+    summary.replay = { startBytes, endBytes, growth: endBytes - startBytes,
+      checkpoint: stats(checkpoints, 1), step: stats(steps, 1), seek: stats(seeks, 1) }
   }
   writeFileSync(tag + '.json', JSON.stringify({ summary, info, ...result }))
   console.log(JSON.stringify(summary))

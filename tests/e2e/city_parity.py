@@ -96,12 +96,13 @@ def workload(row):
 def measure(roots, out, clock, args):
     # Two independent runs for each player with reversed order to expose
     # order effects and within-engine variation.
-    samples, problems = [], []
+    samples, problems, digests = [], [], {}
     for i, label in enumerate(["venom", "rust", "rust", "venom"]):
         prefix = out / f"{clock}-{i}-{label}"
         orders = "orders.venom" if label == "venom" else "orders.psbc"
         subprocess.run(["node", Path(__file__).with_name("city-parity.mjs"),
-                        roots[label], prefix, orders, clock, str(args.frames), str(args.warmup)],
+                        roots[label], prefix, orders, clock, str(args.frames), str(args.warmup),
+                        "replay" if args.replay else "frames"],
                        cwd=ROOT, check=True, timeout=max(240, args.frames + args.warmup))
         row = json.loads(prefix.with_suffix(".json").read_text())
         work = workload(row)
@@ -109,6 +110,10 @@ def measure(roots, out, clock, args):
             problems.append(f"{prefix.name} has an invalid picture")
         if samples and work != samples[0]["workload"]:
             problems.append(f"{prefix.name} submitted different work")
+        if args.replay:
+            for tick, digest in row["replay"]["forward"].items():
+                if digest != digests.setdefault(tick, digest):
+                    problems.append(f"{prefix.name} produced a different digest at tick {tick}")
         samples.append(dict(engine=label, file=prefix.name, workload=work, **row["summary"]))
     pixels = {}
     for a, b in [(0, 1), (3, 2), (0, 3), (1, 2)]:
@@ -131,6 +136,8 @@ def main():
     parser.add_argument("--clock", choices=["tick", "omitted", "fixed"], action="append")
     parser.add_argument("--warmup", type=int, default=60)
     parser.add_argument("--frames", type=int, default=96)
+    parser.add_argument("--replay", action="store_true",
+                        help="also compare 3,106 ticks, cache growth and eight forward and backward seeks")
     parser.add_argument("--channel-tolerance", type=int, default=0,
                         help="maximum absolute per-channel difference, default zero")
     args = parser.parse_args()
@@ -146,6 +153,13 @@ def main():
                  venom=args.venom_web or export(args.engine, ROOT, out / "venom"))
     roots = {label: path.resolve() for label, path in roots.items()}
     report = dict(inputs=check_projects(roots), channelTolerance=args.channel_tolerance, runs={})
+    if args.replay:
+        states = subprocess.run(["node", Path(__file__).with_name("city-actors.mjs"),
+                                 roots["rust"], roots["venom"]],
+                                cwd=ROOT, text=True, capture_output=True, timeout=120)
+        if states.returncode:
+            raise RuntimeError(states.stderr or states.stdout)
+        report["actors"] = json.loads(states.stdout)
     errors = []
     for clock in dict.fromkeys(args.clock or ["tick", "omitted"]):
         result = measure(roots, out, clock, args)
