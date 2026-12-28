@@ -1,6 +1,7 @@
 //! Controls for projects with a single-seat presentation. They use the same
 //! chords, per-source queue, stick dead zones and reserved keys as the full UI.
 mod dashboard;
+mod shell;
 use super::radial;
 use serde_json::{Value, json};
 use world::controls::Chord;
@@ -360,6 +361,7 @@ impl ArcadeControls {
     pub fn request(&mut self, q: &Value) -> Value {
         match text(&q["mode"]) {
             "dashboard" => return dashboard::request(q),
+            "shell" => return shell::request(q),
             "bindings" => return Value::Array(bindings(q)),
             "name" => return json!(key_name(text(&q["code"]))),
             "pointerName" => return json!(pointer_name(&q["button"])),

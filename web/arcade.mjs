@@ -1,7 +1,7 @@
 // Static player for an authored game. Only the local worker can advance, save,
 // restore or replay the simulation. DOM state never becomes part of a recording.
-import {PlayerInput,keyName} from './dom-input.mjs'
-import {afterRules} from './input.mjs'
+import {PlayerInput} from './dom-input.mjs'
+import {afterRules,pageRules,keyFlags} from './input.mjs'
 import {Display,clock} from './hud.mjs'
 import {Mixer} from './audio.mjs'
 import {Progress,Keeper} from './progress.mjs'
@@ -23,21 +23,13 @@ const storage={
   write(k,v){try{localStorage.setItem(k,JSON.stringify(v));return true}catch{return false}},
   remove(k){try{localStorage.removeItem(k)}catch{}}
 }
-const defaults={
-  quality:'auto',fovScale:1,textSize:1,contrast:false,motion:matchMedia('(prefers-reduced-motion:reduce)').matches,
-  sound:true,captions:true,volume:.75,ambient:.74,music:.52,effects:.91,dialogue:1,ui:.65,
-  deadzone:.18,sensitivity:1,invertY:false,pointerLock:false
-}
+const plan=(request,fields)=>pageRules('arcade','shell',{request,...fields})
 const settingsKey='arcade.preferences.1'
-const prefs={...defaults,keys:{}}
-const savedPrefs=storage.read(settingsKey)
-for(const [k,v] of Object.entries(defaults))if(typeof savedPrefs?.[k]===typeof v)prefs[k]=savedPrefs[k]
-const profile=()=>['mobile','compact','standard','high','ultra'].includes(prefs.quality)?prefs.quality:phone()?'mobile':
-  innerWidth<740||navigator.hardwareConcurrency<=4||navigator.maxTouchPoints>0&&innerHeight<680?'compact':'standard'
-// Mobile shares Compact's content, frame rate and display size, renders
-// fewer internal pixels and leaves out the lens passes.
-const reduced=()=>quality==='compact'||quality==='mobile'
-let quality=profile(),width,height,scale
+const environment=()=>({width:innerWidth,height:innerHeight,dpr:devicePixelRatio,cores:navigator.hardwareConcurrency,
+  touch:navigator.maxTouchPoints,phone:phone(),motion:matchMedia('(prefers-reduced-motion:reduce)').matches})
+const startup={env:environment(),saved:storage.read(settingsKey)}
+let defaults,prefs,slots,levels,quality,width,height,scale,compact
+const profile=()=>plan('viewport',{env:environment(),quality:prefs.quality}).quality
 let worker,game,config,ui={},hud,sim,input,display,audio,menuCamera
 let cameraArm,progress
 let mode='loading',ready=false,frameJob,operation,replay,recovery,sequence=0
@@ -46,7 +38,6 @@ const records=new Map()
 const metrics={shell:now(),frames:0,skips:0,visibility:0,resizes:0,recoveries:0,intervals:[],input:[],phases:[],levels:[]}
 const inWorld=()=>mode==='playing'||mode==='replay'
 const playing=()=>mode==='playing'||mode==='replay'&&!replay.paused
-const titleScreen=()=>mode==='menu'||mode==='loading'
 const s=(id,fallback)=>typeof ui.strings?.[id]==='string'?ui.strings[id]:fallback
 const bounded=(list,item,capacity=72)=>{if(list.length===capacity)list.shift();list.push(item)}
 
@@ -58,18 +49,18 @@ function notice(message,ms=2650){
   noticeTimeout=setTimeout(()=>announce(target,''),ms)
 }
 function phase(next){
-  const prev=mode
+  const view=plan('phase',{phase:next,previous:mode})
   mode=document.body.dataset.phase=next
   bounded(metrics.phases,{mode,at:Math.round(now()),tick})
-  if(next!=='playing')input?.deactivate()
-  if(panel.open&&next!=='recovering')panel.close()
-  $('cover').hidden=inWorld()
-  $('hud').hidden=!inWorld()
-  $('tools').hidden=!['menu','paused','result'].includes(next)
-  $('transport').hidden=next!=='replay'
-  $('pause').hidden=next==='replay'
-  if(next!=='playing'&&next!=='replay')display?.clearMessage()
-  if(prev!==next)announce('status','')
+  if(!view.playing)input?.deactivate()
+  if(panel.open&&view.close)panel.close()
+  $('cover').hidden=view.world
+  $('hud').hidden=!view.world
+  $('tools').hidden=!view.tools
+  $('transport').hidden=!view.transport
+  $('pause').hidden=view.transport
+  if(!view.world)display?.clearMessage()
+  if(view.clearStatus)announce('status','')
   audio?.scene(next,tick)
   stamp=deadline=0
 }
@@ -92,11 +83,12 @@ function fitTitle(){
   if($('cover').hidden||!el.childElementCount)return
   el.style.fontSize=''
   const base=parseFloat(getComputedStyle(el).fontSize)
-  const max=el.clientWidth*(document.body.dataset.style==='bold'?.94:.985)
   el.dataset.measure=el.childElementCount===1?'word':'line'
   const longest=Math.max(...[...el.children].map(s=>s.offsetWidth))
   delete el.dataset.measure
-  if(longest>max)el.style.fontSize=Math.max(26,Math.floor(base*max/longest))+'px'
+  if(!prefs)return
+  const font=plan('title',{width:el.clientWidth,bold:document.body.dataset.style==='bold',base,longest})
+  if(font!=null)el.style.fontSize=font+'px'
 }
 function cover(eyebrow,name,body,actions,progress){
   $('cover').scrollTop=0
@@ -116,62 +108,65 @@ function wait(heading){
   $('load').removeAttribute('value')
   cover('',ui.title,'',[],heading)
 }
+function screen(name){
+  return plan('screen',{screen:name,phase:mode,tick,saved:!!resumeSlot(),name:game.name,description:game.description,
+    outcome:hud.outcome,result:hud.play?.result,ui:{eyebrow:ui.eyebrow,title:ui.title,description:ui.description,
+      strings:ui.strings,tips:ui.tips,start:ui.start,win:ui.win,lose:ui.lose}})
+}
+function show(view){
+  if(view.begin!=null)$('begin').querySelector('span').textContent=view.begin
+  if(view.resume!=null)$('resume').querySelector('span').textContent=view.resume
+  if(view.primary!=null)$('begin').classList.toggle('primary',view.primary)
+  cover(view.eyebrow,view.heading,view.body,view.actions)
+  if(view.focus)focus(view.focus)
+}
 function menu(){
-  const rewind=['paused','replay','result'].includes(mode)
-  // After a lost graphics device its run would come up behind the menu.
+  const view=screen('menu')
   if(operation?.item)post('leaveSave')
   replay=null;operation=null
   phase('menu')
-  if(rewind){
+  if(view.restart){
     run++
     post('reset',{id:'menu-'+(++sequence),seed:game.seed,seat:0})
     progress.start()
   }
   cut=true
-  $('begin').querySelector('span').textContent=ui.start||s('play','Play')
-  $('resume').querySelector('span').textContent=s('continue','Continue')
-  $('begin').classList.toggle('primary',!resumeSlot())
-  cover(ui.eyebrow,ui.title,ui.description??game.description,resumeSlot()?['resume','begin']:['begin'])
+  show(view)
   tellForeign()
 }
 function pause(){
-  if(mode==='replay')return replayPaused(true)
-  if(mode!=='playing')return
+  if(!prefs)return
+  const action=plan('navigate',{input:'pause',phase:mode})
+  if(action==='replayPause')return replayPaused(true)
+  if(action!=='pause')return
   phase('paused')
-  $('resume').querySelector('span').textContent=s('resume','Resume')
-  cover(game.name,s('paused','Paused'),ui.tips||game.description,['resume','save','restart','home'])
-  focus('resume')
-  if(tick)post('save',{id:'auto'})
+  const view=screen('pause')
+  show(view)
+  if(view.save)post('save',{id:'auto'})
 }
 function enter(releaseHeld=mode==='paused'){
   if(mode==='paused')run++
-  // The last committed tick before a pause or save can still hold a button.
-  // Retire it before delivering new taps, even if both arrive between frames.
   neutral=releaseHeld
   tick=hud.tick
   phase('playing')
-  if(hud.outcome)return result()
-  if(document.hidden)return pause()
+  const action=plan('navigate',{input:'enter',outcome:!!hud.outcome,hidden:document.hidden})
+  if(action==='result')return result()
+  if(action==='pause')return pause()
   input.activate()
   display.update(hud.play)
 }
 function result(){
-  const win=hud.outcome?.winner===0
-  const heading=win?ui.win||s('won','Complete'):ui.lose||s('lost','Game over')
-  const message=hud.play?.result||String(hud.outcome?.reason||'').replaceAll('_',' ')
   phase('result')
-  $('begin').classList.add('primary')
-  $('begin').querySelector('span').textContent=s('again','Play again')
-  cover(game.name,heading,message,['begin','home'])
+  show(screen('result'))
   post('save',{id:'last'})
-  focus('begin')
 }
 function fail(reason){
   if(mode==='failure')return
   ready=false;operation=null;frameJob=null
-  phase('failure')
+  if(prefs)phase('failure')
+  else mode=document.body.dataset.phase='failure' // Startup can fail before a module is available.
   const text=failureText(reason,'Unable to continue',360)
-  cover(game?.name||document.title,text.title,text.message,latest()?['again','recover']:['again'])
+  cover(game?.name||document.title,text.title,text.message,prefs&&latest()?['again','recover']:['again'])
   $('blurb').setAttribute('role','alert');document.body.dataset.reason=text.code
   focus('again')
 }
@@ -179,12 +174,17 @@ function fail(reason){
 // Saves retain the worker's original checksummed recording, including all inputs.
 // The simulation fingerprint selects compatible slots across presentation builds.
 const prefix=()=> 'arcade.'+game.id+'.'+sim+'.'
-const slotNames={manual:'Saved game',auto:'Autosave',last:'Last run',recovery:'Recovery',imported:'Imported file'}
-const sorted=()=>[...records.values()].sort((a,b)=>b.date-a.date)
-const latest=()=>sorted()[0]
-const resumes=r=>!['last','imported'].includes(r.slot)&&!r.ended&&!r.invalid
-// Another version's save may fit. Only opening it shows that.
-const resumeSlot=()=>sorted().find(resumes)??foreign.find(resumes)
+// Keep recording bytes and browser storage handles out of the menu query.
+function library(){
+  const local=[...records.values()]
+  const metadata=({slot,date,ended,invalid,other,ticks})=>({slot,date,ended,invalid,other,ticks})
+  const request={items:local.map(metadata),foreign:foreign.map(metadata),phase:mode,told:foreignTold}
+  const report=plan('records',request)
+  const item=row=>row&&(row.foreign?foreign:local)[row.index]
+  return {latest:local[report.latest],resume:item(report.resume),rows:report.rows,tell:report.tell,item}
+}
+const latest=()=>library().latest
+const resumeSlot=()=>library().resume
 // A long analog recording can exceed the synchronous storage quota. Use an
 // asynchronous local archive and fall back to key/value storage or this tab.
 let archive
@@ -221,13 +221,13 @@ function updateSlots(){
 }
 function parseRecord(record){
   const meta=JSON.parse(record)
-  if(meta?.simulation!==sim||!Number.isInteger(meta.ticks)||meta.ticks<0)throw Error('This save requires a different game or version.')
+  if(!plan('record',{simulation:meta?.simulation,expected:sim,ticks:meta?.ticks}))throw Error('This save requires a different game or version.')
   return meta
 }
 // Saves that another version of the game wrote. They stay stored under its fingerprint.
 let foreign=[],foreignTold=false
 function tellForeign(){
-  if(foreignTold||!foreign.length||mode!=='menu'||resumeSlot())return
+  if(!library().tell)return
   foreignTold=true
   notice('A saved game from another version is still here. See Saves & replays.',8000)
 }
@@ -244,10 +244,10 @@ function refuse(item){
 async function readForeign(){
   const family='arcade.'+game.id+'.',items=new Map(),refused=marks()
   const add=(key,item)=>{
-    const [from,slot,more]=key.slice(family.length).split('.')
-    if(from===sim||more!==undefined||!Object.hasOwn(slotNames,slot)||typeof item?.record!=='string')return
-    if(!Number.isFinite(new Date(item.date).getTime())||items.get(key)?.date>=item.date)return
-    const row={...item,slot,from}
+    const match=plan('foreign',{key:key.slice(family.length),simulation:sim,record:typeof item?.record==='string',
+      validDate:Number.isFinite(new Date(item?.date).getTime()),previous:items.get(key)?.date,date:item?.date})
+    if(!match)return
+    const row={...item,...match}
     row.invalid=row.other=refused.includes(mark(row))
     items.set(key,row)
   }
@@ -269,11 +269,12 @@ async function readForeign(){
   updateSlots();tellForeign()
 }
 async function readSlots(){
-  const slots=Object.keys(slotNames).filter(s=>s!=='imported')
-  const saved=await Promise.all(slots.map(slot=>transact(prefix()+slot)))
-  for(const [i,slot]of slots.entries()){
+  const savedSlots=slots.filter(s=>s.stored).map(s=>s.id)
+  const saved=await Promise.all(savedSlots.map(slot=>transact(prefix()+slot)))
+  for(const [i,slot]of savedSlots.entries()){
     const fallback=storage.read(prefix()+slot)
-    const item=fallback&&(!saved[i]||fallback.date>saved[i].date)?fallback:saved[i]
+    const local=plan('readSlot',{fallback:!!fallback,persistent:!!saved[i],date:fallback?.date,previous:saved[i]?.date})
+    const item=local?fallback:saved[i]
     if(!item?.record||!Number.isFinite(new Date(item.date).getTime())||records.has(slot))continue
     try{const {ticks}=parseRecord(item.record);const row={...item,ticks,slot};row.invalid=row.other=marks().includes(mark(row));records.set(slot,row)}catch{}
   }
@@ -281,7 +282,7 @@ async function readSlots(){
   await readForeign()
 }
 async function store({id:slot,record,state:kept,hud:state}){
-  if(!Object.hasOwn(slotNames,slot)||!game)return
+  if(!game||!slots.some(item=>item.id===slot))return
   const item={record,ticks:state.tick,ended:!!state.outcome,date:Date.now(),slot,state:kept},key=prefix()+slot
   records.set(slot,item)
   updateSlots()
@@ -291,8 +292,9 @@ async function store({id:slot,record,state:kept,hud:state}){
   if(records.get(slot)!==item)return
   if(persisted)storage.remove(key)
   const saved=persisted||storage.write(key,plain)
-  if(slot==='manual')notice(saved?'Game saved':'Storage unavailable. Download the save before leaving.',4000)
-  if(slot==='last'&&saved&&(records.get('auto')?.date??0)<=item.date){
+  const final=plan('saved',{slot,saved,auto:records.get('auto')?.date,date:item.date})
+  if(final.notice)notice(final.notice,4000)
+  if(final.removeAuto){
     records.delete('auto')
     storage.remove(prefix()+'auto')
     await transact(prefix()+'auto',null)
@@ -310,12 +312,14 @@ function download(item){
 function showSlots(){
   const list=$('slots')
   list.replaceChildren()
-  if(!records.size&&!foreign.length)list.textContent='No saved games yet.'
-  for(const item of sorted()){
+  const view=library()
+  if(!view.rows.length)list.textContent='No saved games yet.'
+  for(const row of view.rows){
+    const item=view.item(row)
     const group=document.createElement('section'),name=document.createElement('strong')
     group.className='slot'
-    group.dataset.slot=item.slot
-    name.textContent=slotNames[item.slot]+' · '+clock(item.ticks/60)+'  '
+    group.dataset.slot=row.slot
+    name.textContent=row.label+' · '+clock(item.ticks/60)+'  '
     const date=document.createElement('time')
     date.dateTime=new Date(item.date).toISOString()
     date.textContent=new Date(item.date).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'})
@@ -323,23 +327,9 @@ function showSlots(){
     const button=(title,fn)=>{
       const b=document.createElement('button');b.textContent=title;b.onclick=fn;group.append(b)
     }
-    if(!item.ended&&!item.invalid)button('Continue',()=>start(item))
-    if(item.ticks&&!item.invalid)button('Replay',()=>start(item,true))
-    if(item.invalid)group.append(item.other?'From another version of this game. It does not fit this one.':'Cannot restore this recording.')
-    button('Download',()=>download(item))
-    list.append(group)
-  }
-  for(const item of foreign){
-    const group=document.createElement('section'),name=document.createElement('strong'),date=document.createElement('time')
-    group.className='slot';group.dataset.slot='other'
-    name.textContent=slotNames[item.slot]+' · '+clock(item.ticks/60)+'  '
-    date.dateTime=new Date(item.date).toISOString()
-    date.textContent=new Date(item.date).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'})
-    name.append(date);group.append(name,item.invalid?'From another version of this game. It does not fit this one.':'From another version of this game.')
-    const button=(title,fn)=>{
-      const b=document.createElement('button');b.textContent=title;b.onclick=fn;group.append(b)
-    }
-    if(!item.ended&&!item.invalid)button('Continue',()=>start(item))
+    if(row.description)group.append(row.description)
+    if(row.resume)button('Continue',()=>start(item))
+    if(row.replay)button('Replay',()=>start(item,true))
     button('Download',()=>download(item))
     list.append(group)
   }
@@ -347,7 +337,7 @@ function showSlots(){
 async function openFile(file){
   if(!file)return
   try{
-    if(file.size>128*1024*1024)throw Error('Choose a recording smaller than 128 MiB.')
+    if(!plan('file',{size:file.size}))throw Error('Choose a recording smaller than 128 MiB.')
     const record=await file.text(),{ticks}=parseRecord(record)
     records.set('imported',{record,ticks,date:Date.now(),slot:'imported'})
     showSlots()
@@ -359,12 +349,13 @@ function gesture(play=false){
   if(play)input.requestLock()
 }
 function start(item,watch=false){
-  if(!ready||operation)return
+  const action=plan('start',{ready,busy:!!operation,item:!!item,watch})
+  if(!action)return
   const id='open-'+(++sequence)
   operation={id,item,watch,previous:mode}
-  wait(item?watch?'Opening replay':'Restoring game':'Starting')
-  gesture(!watch)
-  if(item)post('restore',{record:item.record,state:item.state,id})
+  wait(action.heading)
+  gesture(action.lock)
+  if(action.restore)post('restore',{record:item.record,state:item.state,id})
   else post('reset',{id,seed:game.seed,seat:0})
   // A save opens in slices, and the run before it is there until `restored` comes.
   if(!item)progress.start()
@@ -374,7 +365,7 @@ let left
 let shown=0
 function turnBack(e){
   // A second press on Continue does not mean the button that came up in between. Escape does.
-  if(!operation?.item||e&&now()-shown<400)return
+  if(!plan('turnBack',{opening:!!operation?.item,pointer:!!e,since:now()-shown}))return
   post('leaveSave')
   left=operation;operation=null
   comeBack(left)
@@ -404,12 +395,13 @@ function replayPaused(paused){
   if(mode!=='replay')return
   replay.paused=paused
   stamp=deadline=0
-  icon('playback',paused?'play':'pause',paused?'Play replay':'Pause replay')
-  audio.scene(paused?'paused':'replay',tick)
+  const action=plan('playback',{paused})
+  icon('playback',action.icon,action.label)
+  audio.scene(action.sound,tick)
 }
 function seek(n){
   if(!replay)return
-  replay.desired=Math.max(0,Math.min(replay.end,Math.round(n)))
+  replay.desired=plan('seek',{tick:n,end:replay.end})
   if(replay.seek)return
   replay.seek='seek-'+(++sequence)
   post('seek',{id:replay.seek,tick:replay.desired})
@@ -417,8 +409,9 @@ function seek(n){
 function replayTime(){
   if(!replay||replay.seek)return
   $('scrub').value=tick
-  announce('elapsed',clock(Math.floor(tick/60))+' / '+clock(Math.floor(replay.end/60)))
-  if(tick>=replay.end&&!replay.paused)replayPaused(true)
+  const time=plan('time',{tick,end:replay.end})
+  announce('elapsed',clock(time.elapsed)+' / '+clock(time.duration))
+  if(time.done&&!replay.paused)replayPaused(true)
 }
 function seeked({id}){
   if(!replay||id!==replay.seek)return
@@ -432,7 +425,7 @@ function seeked({id}){
 }
 function toggleReplay(){
   if(!replay)return
-  if(tick>=replay.end)seek(0)
+  if(plan('time',{tick,end:replay.end}).done)seek(0)
   replayPaused(!replay.paused)
 }
 
@@ -440,10 +433,11 @@ function settings(){
   const {keys,...values}=prefs
   storage.write(settingsKey,values)
   storage.write('arcade.keys.'+game.id,keys)
-  document.documentElement.style.fontSize=16*prefs.textSize+'px'
+  const view=plan('settings',{size:prefs.textSize,motion:prefs.motion,sound:prefs.sound})
+  document.documentElement.style.fontSize=view.font+'px'
   document.body.dataset.contrast=String(prefs.contrast)
-  document.body.dataset.motion=prefs.motion?'reduced':'normal'
-  icon('audio',prefs.sound?'audio':'muted',prefs.sound?'Mute sound':'Enable sound')
+  document.body.dataset.motion=view.motion
+  icon('audio',view.icon,view.label)
   $('audio').setAttribute('aria-pressed',String(prefs.sound))
   $('sound').checked=prefs.sound
   audio.settings()
@@ -451,8 +445,7 @@ function settings(){
   fitTitle()
 }
 function bindSettings(){
-  const levels={volume:'Master',music:'Music',ambient:'Ambience',effects:'Effects',dialogue:'Dialogue',ui:'Interface'}
-  for(const [name,label] of Object.entries(levels)){
+  for(const [name,label] of levels){
     const row=document.createElement('label'),slider=document.createElement('input'),output=document.createElement('output')
     Object.assign(slider,{id:name==='ui'?'interface':name,type:'range',min:0,max:1,step:.05})
     output.htmlFor.add(slider.id)
@@ -485,36 +478,32 @@ function keys(){
   capture=null
   announce('captureHint','Select a key to change it. Escape cancels.')
   $('keys').replaceChildren()
-  for(const b of input.bindings){
+  const view=plan('keys',{bindings:input.bindings,names:input.padNames,tips:ui.tips,look:!!config.controls?.look})
+  for(const b of view.controls){
     const row=document.createElement('div')
     row.className='binding'
     const button=document.createElement('button')
-    const name=keyName(b.keys[0])||'Assign'
     button.dataset.ref=b.ref
-    button.textContent=name
-    button.setAttribute('aria-label',b.label+' · '+name)
+    button.textContent=b.name
+    button.setAttribute('aria-label',b.access)
     button.onclick=()=>{
       if(capture)capture.dataset.capture='false'
       input.queue.rules.clearCapture()
       button.dataset.capture='true';capture=button
-      announce('captureHint','Press a key, tap a modifier or hold it with a key or click for '+b.label+'.')
+      announce('captureHint',b.instruction)
     }
     const other=document.createElement('small')
-    const pad=b.axis==null?input.padNames[b.button]:b.axis<2?'Left stick':'Right stick'
-    const pointer=['Left click','Middle click','Right click'][b.mouse]
-    other.textContent=[...b.keys.slice(1).map(keyName),pointer,pad].filter(Boolean).join(' · ')
+    other.textContent=b.other
     row.append(b.label,other,button)
     $('keys').append(row)
   }
-}
-function how(){
-  announce('how',[ui.tips,config.controls?.look?'Drag to look around.':'','Escape or '+input.padNames[9]+' pauses the game.'].filter(Boolean).join(' '))
+  announce('how',view.help)
 }
 // Another controller is in use, and its buttons may have other names.
 function padChanged(){
   if(!panel.open||$('bindings').hidden||capture)return
   const ref=document.activeElement?.dataset.ref
-  keys();how()
+  keys()
   if(ref)[...$('keys').querySelectorAll('button')].find(b=>b.dataset.ref===ref)?.focus()
 }
 function showPanel(page){
@@ -524,32 +513,38 @@ function showPanel(page){
   announce('panelStatus','')
   if(page==='bindings'){
     keys()
-    how()
   }else if(page==='records')showSlots()
   panel.showModal()
   panel.scrollTop=0
 }
-function back(){
-  if(capture){
-    capture.dataset.capture='false'
-    capture=null
-    announce('captureHint','Change cancelled.')
-  }else if(panel.open)panel.close()
-  else if(operation)turnBack()
-  else if(mode==='replay')menu()
-  else if(mode==='paused')$('resume').click()
-  else if(mode==='playing')pause()
+function navigate(intent){
+  if(!prefs)return
+  const action=plan('navigate',{input:intent,phase:mode,panel:panel.open,capture:!!capture,opening:!!operation,saved:!!resumeSlot()})
+  switch(action){
+    case 'cancel':
+      capture.dataset.capture='false'
+      capture=null
+      announce('captureHint','Change cancelled.')
+      break
+    case 'close':panel.close();break
+    case 'leave':turnBack();break
+    case 'menu':menu();break
+    case 'resume':$('resume').click();break
+    case 'pause':pause();break
+    case 'begin':$('begin').click();break
+    case 'playback':toggleReplay();break
+    case 'enter':gesture(true);enter();break
+    case 'restore':start(resumeSlot());break
+  }
 }
-function accept(){
-  if(panel.open)return
-  if(mode==='menu'&&resumeSlot()||mode==='paused')$('resume').click()
-  else if(mode==='menu'||mode==='result')$('begin').click()
-  else if(mode==='replay')toggleReplay()
-}
+function back(){navigate('back')}
+function accept(){navigate('accept')}
 function keyboard(e){
-  if(capture){
-    if(!(e.ctrlKey||e.metaKey||e.altKey))e.preventDefault()
-    if(e.repeat)return true
+  const event=plan('keyboard',{...keyFlags(e),key:e.code,repeat:e.repeat,capture:!!capture,panel:panel.open,phase:mode,editing:!!gui(e.target)})
+  if(event.prevent)e.preventDefault()
+  if(event.back)back()
+  if(event.accept)accept()
+  if(event.capture){
     const key=input.queue.capture(e,e.type!=='keyup',e.type==='pointerdown'?'Mouse'+e.button:e.code)
     if(key===undefined)return true
     if(key==='Escape'){back();return true}
@@ -561,21 +556,8 @@ function keyboard(e){
       ;[...$('keys').querySelectorAll('button')].find(b=>b.dataset.ref===ref)?.focus()
       announce('captureHint','Key changed.')
     }
-    return true
   }
-  if(e.ctrlKey||e.metaKey||e.altKey)return false
-  if(e.code==='Escape'){
-    e.preventDefault()
-    if(!e.repeat)back()
-    return true
-  }
-  if(panel.open)return true
-  if(!gui(e.target)&&(e.code==='Enter'&&mode!=='playing'||e.code==='Space'&&mode==='replay')){
-    e.preventDefault()
-    if(!e.repeat)accept()
-    return true
-  }
-  return false
+  return !!event.handled
 }
 function bindPage(){
   window.addEventListener('keyup',e=>{if(capture)keyboard(e)})
@@ -590,10 +572,7 @@ function bindPage(){
   $('again').onclick=()=>location.reload()
   $('recover').onclick=()=>download(latest())
   $('begin').onclick=$('restart').onclick=()=>start()
-  $('resume').onclick=()=>{
-    if(mode==='paused'){gesture(true);enter()}
-    else if(resumeSlot())start(resumeSlot())
-  }
+  $('resume').onclick=()=>navigate('resume')
   $('pause').onclick=pause
   $('turnBack').onclick=turnBack
   $('turnBack').onkeydown=e=>{if(e.repeat&&e.key==='Enter')e.preventDefault()} // Held since Continue.
@@ -632,7 +611,7 @@ function bindPage(){
   // A controller can start play before the browser permits Web Audio. The
   // first trusted interaction on the page can unlock it without a restart.
   for(const name of ['pointerdown','keydown'])document.addEventListener(name,e=>{
-    if(e.isTrusted&&playing()&&prefs.sound&&audio?.ctx?.state!=='running')audio?.unlock()
+    if(e.isTrusted&&playing()&&prefs?.sound&&audio?.ctx?.state!=='running')audio?.unlock()
   })
   window.addEventListener('blur',pause)
   window.addEventListener('pagehide',()=>{pause();progress?.flush()})
@@ -640,15 +619,16 @@ function bindPage(){
 }
 
 function configure(data){
+  const initial=plan('boot',startup)
+  ;({prefs,defaults,levels,slots}=initial)
+  quality=initial.display.quality
   game=data.game;hud=data.initial;sim=data.simulation
   progress=new Keeper(new Progress(game.id,build),document=>post('progress',{document}))
   progress.start()
   config=game.play||{}
   ui=config.ui||{}
-  const cameras=data.landmarks?.filter(l=>l.components?.Camera)||[]
-  const cam=(cameras.find(l=>l.id===ui.menuCamera)||cameras[0])?.components
-  if(!ui.menuCamera&&data.initial.play?.camera)menuCamera=data.initial.play.camera
-  else if(cam)menuCamera={eye:cam.Transform.translation,target:cam.Camera.target,fov:cam.Camera.fov}
+  const landmarks=data.landmarks?.filter(l=>l.components?.Camera)
+  menuCamera=plan('camera',{id:ui.menuCamera,camera:data.initial.play?.camera,landmarks})
   const saved=storage.read('arcade.keys.'+game.id)
   if(saved&&typeof saved==='object'&&!Array.isArray(saved))prefs.keys=saved
   readSlots()
@@ -667,12 +647,10 @@ function configure(data){
   resize()
 }
 function resize(){
-  const w=Math.max(innerWidth,1),h=Math.max(innerHeight,1)
-  const compact=reduced()
-  const ratio=Math.min(devicePixelRatio,(compact?1280:16384)/Math.max(w,h),(compact?720:16384)/Math.min(w,h))
-  width=Math.max(1,Math.round(w*ratio));height=Math.max(1,Math.round(h*ratio))
-  scale=quality==='mobile'?.7:compact?.74:.84
-  display?.resize(w,h,compact)
+  if(!prefs)return
+  const viewport=plan('viewport',{env:environment(),quality})
+  ;({width,height,scale,compact}=viewport)
+  display?.resize(viewport.w,viewport.h,compact)
   fitTitle()
   cut=true;metrics.resizes++
 }
@@ -692,11 +670,11 @@ function changeQuality(){
   post('quality',{quality})
 }
 function recovered(){
-  const prior=recovery?.prior
+  const prior=plan('navigate',{input:'recover',phase:recovery?.prior,replay:!!replay})
   ready=true;cut=true;recovery=null
-  if(prior==='playing'||prior==='paused'){
+  if(prior==='paused'){
     phase('playing');pause()
-  }else if(prior==='replay'&&replay){
+  }else if(prior==='replay'){
     phase('replay');replayPaused(true)
   }else if(prior==='result')result()
   else menu()
@@ -704,16 +682,18 @@ function recovered(){
 
 function changed(data){
   hud=data.hud
-  if(data.all){cameraArm=undefined;audio?.jump(data.events||[],hud.tick,data.acoustics)}
-  if(operation||replay?.seek||!inWorld())return
+  const event=plan('status',{phase:mode,paused:replay?.paused,all:data.all,busy:!!(operation||replay?.seek),
+    hidden:document.hidden,tick:hud.tick,last:lastAuto,ended:!!hud.outcome})
+  if(event.jump){cameraArm=undefined;audio?.jump(data.events||[],hud.tick,data.acoustics)}
+  if(!event.update)return
   display.update(hud.play)
-  if(!data.all&&playing()){
+  if(event.sound){
     audio.update(hud.tick,data.listener?{...hud.play,camera:data.listener}:hud.play)
     audio.events(data.events||[],hud.tick,data.acoustics)
-    input?.haptics.events(data.events,hud.tick,{live:mode==='playing'&&!document.hidden})
+    input?.haptics.events(data.events,hud.tick,{live:event.haptics})
   }
-  if(mode==='playing'&&hud.outcome)result()
-  else if(mode==='playing'&&hud.tick-lastAuto>=1800){
+  if(event.result)result()
+  else if(event.autosave){
     lastAuto=hud.tick
     post('save',{id:'auto'})
   }
@@ -755,7 +735,8 @@ function receive({data:d}){
   switch(d.type){
     case 'load':
       $('load').value=d.amount
-      announce('progress',d.slow?d.caption:d.amount<.4?'Loading assets':d.amount<.6?'Preparing the simulation':'Preparing lighting')
+      // Early loader progress arrives before the page has the Wasm module.
+      announce('progress',prefs?plan('load',{slow:d.slow,amount:d.amount,caption:d.caption}):d.caption)
       break
     case 'world':configure(d);break
     case 'ready':
@@ -794,35 +775,22 @@ function receive({data:d}){
     case 'error':fail(d.reason);break
   }
 }
-function menuShot(seconds){
-  if(!menuCamera)return undefined
-  const {eye,target,fov}=menuCamera
-  const drift=prefs.motion?0:Math.min(10,Math.max(0,Number(ui.drift)||0))
-  const offset=Math.sin(seconds*.21)*drift
-  const lens=innerHeight>innerWidth?Math.min(105,fov*(ui.portraitFovScale||1.25)):fov
-  return {eye:[eye[0]+offset,eye[1],eye[2]],target,fov:lens}
-}
 function frame(t){
   if(mode==='failure')return
   requestAnimationFrame(frame)
   if(document.hidden)return
   input?.poll()
   if(!ready||frameJob||operation||replay?.seek)return
-  const active=playing()
-  const fps=active?(reduced()?30:60):titleScreen()?30:12
-  if(deadline&&t<deadline-.65)return
-  // Align requests to the display interval without slowing 60 Hz simulation
-  // on a non-multiple refresh rate. At most one frame is in flight.
-  const interval=1000/fps
-  deadline=!deadline||t-deadline>interval?t+interval:deadline+interval
-  const delta=stamp?t-stamp:0
-  stamp=t
-  if(active&&delta>0)bounded(metrics.intervals,delta,180)
-  const elapsed=active?Math.min(.2,delta*.001,replay?(replay.end-tick)/60:1):0
-  const args={sequence:++sequence,width,height,scale,elapsed,speed:active?1:0,cut,rebuild:cut,
-    menu:titleScreen(),time:t*.001,reducedMotion:prefs.motion,fovScale:prefs.fovScale}
+  const timing=plan('frame',{phase:mode,paused:replay?.paused,compact,now:t,deadline,stamp,tick,end:replay?.end,
+    camera:menuCamera,motion:prefs.motion,drift:ui.drift,portrait:innerHeight>innerWidth,portraitScale:ui.portraitFovScale})
+  if(!timing)return
+  ;({deadline,stamp}=timing)
+  if(timing.delta)bounded(metrics.intervals,timing.delta,180)
+  const {elapsed,speed,menu,time,camera}=timing
+  const args={sequence:++sequence,width,height,scale,elapsed,speed,cut,rebuild:cut,
+    menu,time,reducedMotion:prefs.motion,fovScale:prefs.fovScale}
   const job={sequence,run,tick,elapsed}
-  if(args.menu&&menuCamera)args.camera=menuShot(args.time)
+  if(camera)args.camera=camera
   if(mode==='playing'){
     job.neutral=neutral
     args.input=job.input=neutral?{}:input.sample(elapsed)
@@ -830,7 +798,7 @@ function frame(t){
     job.changed=Object.keys(args.input).length>0
     if(job.changed&&!metrics.firstInput)metrics.firstInput=now()
   }
-  if(active)audio.update(tick,cameraArm?.resolved?{...hud.play,camera:cameraArm.resolved}:hud.play)
+  if(speed)audio.update(tick,cameraArm?.resolved?{...hud.play,camera:cameraArm.resolved}:hud.play)
   frameJob=job
   post('frame',args)
   cut=false
@@ -864,6 +832,6 @@ try{
   worker.onmessage=afterRules(e=>{try{receive(e)}catch(error){fail(error.message)}},fail)
   worker.onerror=e=>fail(e.message)
   worker.onmessageerror=()=>fail('The game returned an unreadable frame.')
-  post('init',{canvas:surface,build,width,height,quality,scale,renderer:outputOptions()},[surface])
+  post('init',{canvas:surface,build,arcade:startup,renderer:outputOptions()},[surface])
   requestAnimationFrame(frame)
 }catch(e){fail(e)}

@@ -677,6 +677,16 @@ async function start(data) {
   frameClock=new FrameClock(bindings)
   streamPolicy=new StreamPolicy(bindings)
   startTicks(bindings,module,wasm.memory)
+  // The original single-seat interface needs its first display size before
+  // the page can receive the worker's compiled module. Use the same rules.
+  if(data.arcade){
+    const rules=new bindings.InputRules()
+    try{
+      const request={op:'surface',kind:'arcade',mode:'shell',request:'boot',...data.arcade}
+      const boot=JSON.parse(rules.surfaceIntent(JSON.stringify(request)))
+      ;({quality,width,height,scale}=boot.display)
+    }finally{rules.free()}
+  }
   g = walkTiles ? Game.with_navigation(text(world),code,walkTiles) : new Game(text(world),code)
   if(source.game.play?.levels){
     if(!levelIndex)throw Error('Missing level index')
