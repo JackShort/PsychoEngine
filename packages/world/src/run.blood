@@ -260,6 +260,8 @@ pub struct Run<M, P> {
     pub receipts: Vec<Receipt>
     pub cache: Vec<SeekPoint<P>>
     pub program_epochs: Vec<ProgramEpoch<M, P>> = []
+    /// Values lost during a scene edit, eligible for a recorded restore on undo.
+    parted: pe_codec.SortedMap<PartedParam> = pe_codec.SortedMap.new<PartedParam>()
     pub interventions: Vec<Intervention> = []
     pub applied_interventions: u64 = 0u64
     pub applied_programs: u64 = 0u64
@@ -908,13 +910,19 @@ pub fn Run.issue<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move cmd: Co
 
 /// Queues a command preserving its exact number spelling (used by replays so `integrity` holds).
 pub fn Run.enqueue<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move cmd: Command) -> Result<u32, str> {
+    r.queue_checked(move cmd,false)
+}
+
+// Generated live input names can coincide with the abandoned branch. A retry
+// with a client-supplied ID still has to match its original command.
+fn Run.queue_checked<M: GameplayModule, P: PluginSet>(mut r: Run<M,P>, move cmd: Command, replace_future: bool) -> Result<u32,str> {
     if r.module.is_compiled_program() {
         let _ = read_input_full(cmd.input_json)?
     } else {
         let _ = read_input(cmd.input_json)?
     }
     if !valid_id(cmd.id) { return .Err("invalid_input_id") }
-    if r.inputs.keys.lookup(cmd.id) is .Some(existing_tick) {
+    if r.inputs.keys.lookup(cmd.id) is .Some(existing_tick) && !(replace_future && r.state.tick < r.horizon && existing_tick > r.state.tick) {
         if cmd.tick == 0u32 { cmd.tick = existing_tick }
         let (start, end) = r.inputs.span(existing_tick)
         for i in start..end {

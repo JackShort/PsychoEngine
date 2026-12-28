@@ -1,0 +1,123 @@
+/// A live build may remove a control, change its range, or give it a
+/// different shader slot. Retain the last accepted write when it still fits.
+/// Defaults always come from the new build.
+namespace world
+
+fn ParamStore.carry_from(mut fresh: ParamStore, old: ParamStore) {
+    for i in 0u64..old.writes.len() {
+        let name = old.writes.keys_view()[i]
+        let .Some(spec) = fresh.specs.get_view(name) else { continue }
+        let .Some(value) = old.get(name) else { continue }
+        let .Ok(v) = json_parse(value.json_text()) else { continue }
+        let .Ok(accepted) = parse_param_input(name,spec.kind,spec.min,spec.max,v) else { continue }
+        let _ = fresh.values.insert(name.clone(),accepted)
+        let _ = fresh.writes.insert(name.clone(),old.writes.val(i).to_owned())
+    }
+    let known = old.retired.clone_map()
+    for i in 0u64..old.history.len() {
+        let _ = known.insert(old.history.keys_view()[i].clone(),old.history.val(i).to_owned())
+    }
+    for i in 0u64..fresh.triggers.len() {
+        let name = fresh.triggers.keys_view()[i]
+        if known.remove(name) is .Some(row) {
+            let carried = TriggerHistory { slot: fresh.triggers.val(i).slot ?? 0u8, count: row.count,last: row.last }
+            let _ = fresh.fired_ticks.insert(name.clone(),row.last.tick)
+            let _ = fresh.history.insert(name.clone(),carried)
+        }
+    }
+    while known.len() > MAX_TRIGGERS {
+        let first = known.keys_view()[0u64].clone()
+        let _ = known.remove(first)
+    }
+    fresh.retired = move known
+}
+
+/// Keep command positions and all unrelated input intact. Replacing the
+/// command rather than deleting it preserves both request IDs and axis holds.
+priv fn prune_parameter_input(text: str, next: ParamStore, tick: u32,
+    mut parted: pe_codec.SortedMap<PartedParam>, mut waiting: std.Set<str>) -> Option<str> {
+    if !text.contains("\"params\"") && !text.contains("\"triggers\"") { return .None }
+    let .Ok(.Object { keys,values }) = json_parse(text) else { return .None }
+    let jb = JsonBuf.with_capacity(text.len())
+    jb.push_byte(123u8)
+    let changed = false
+    for i in 0u64..keys.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(keys[i])
+        let row = values[i]
+        if keys[i] == "params" && row is .Object { keys: pk, values: pv } {
+            jb.push_byte(123u8)
+            let first = true
+            for k in 0u64..pk.len() {
+                let value = pv[k].encode()
+                if next.checked_value(pk[k],pv[k],.Host) is .Err(_) {
+                    let _ = parted.insert(pk[k].clone(),PartedParam { tick,value: move value })
+                    changed = true
+                    continue
+                }
+                let _ = waiting.insert(pk[k].clone())
+                if !first { jb.push_byte(44u8) }
+                first = false
+                jb.push_key(pk[k])
+                jb.push_raw(value)
+            }
+            jb.push_byte(125u8)
+        } else if keys[i] == "triggers" && row is .List { items } {
+            jb.push_byte(91u8)
+            let first = true
+            for entry in items.view_of() {
+                let .Ok((name,detail)) = trigger_item(entry) else { changed = true; continue }
+                if next.check_trigger(name,detail,.Host) is .Err(_) { changed = true; continue }
+                if !first { jb.push_byte(44u8) }
+                first = false
+                jb.push_raw(entry.encode())
+            }
+            jb.push_byte(93u8)
+        } else { jb.push_raw(row.encode()) }
+    }
+    if !changed { return .None }
+    jb.push_byte(125u8)
+    .Some(jb.into_str())
+}
+
+fn Run.replace_parameters<M: GameplayModule, P: PluginSet>(mut r: Run<M,P>, move fresh: ParamStore) {
+    let tick = r.state.tick
+    let old = std.mem.replace(mut r.state.play.params,ParamStore.new())
+    fresh.carry_from(old)
+    for i in 0u64..old.writes.len() {
+        let name = old.writes.keys_view()[i]
+        if !fresh.writes.contains(name) && old.get(name) is .Some(value) {
+            let _ = r.parted.insert(name.clone(),PartedParam { tick,value: value.json_text() })
+        }
+    }
+    let waiting = std.Set.new<str>()
+    for i in r.inputs.after(tick)..r.inputs.commands.len() {
+        if prune_parameter_input(r.inputs.commands[i].input_json,fresh,tick,mut r.parted,mut waiting) is .Some(msg) {
+            r.inputs.unwrite_after(i)
+            r.inputs.commands[i].input_json = move msg
+        }
+    }
+    r.state.play.params = move fresh
+    // A reintroduced value is a real next-tick write so replay observes it.
+    let bring = Vec.new<(str,str)>()
+    for i in 0u64..r.parted.len() {
+        let name = r.parted.keys_view()[i]
+        if r.state.play.params.specs.contains(name) && !r.state.play.params.writes.contains(name) &&
+            !waiting.contains(name) {
+            bring.push((name.clone(),r.parted.val(i).value.clone()))
+        }
+    }
+    for row in bring.view_of() {
+        if json_parse(row.1) is .Ok(raw) { let _ = r.set_param(row.0,raw) }
+    }
+}
+
+fn Run.rewind_parameters<M,P>(mut r: Run<M,P>, tick: Option<u32>) {
+    let i = r.parted.len()
+    while i > 0u64 {
+        i -= 1u64
+        if tick is .Some(at) && r.parted.val(i).tick <= at { continue }
+        let key = r.parted.keys_view()[i].clone()
+        let _ = r.parted.remove(key)
+    }
+}

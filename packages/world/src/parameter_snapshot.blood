@@ -1,0 +1,171 @@
+/// State, inspection, and the shader block all read the committed values.
+/// Preview overrides belong only to the caller's view. The input tape is
+/// consulted for pending writes only when inspecting a declaration.
+namespace world
+
+fn ParamValue.push(v: ParamValue, mut jb: JsonBuf, wide: bool) {
+    if v is .Bool { v: b } { jb.push_bool(b); return }
+    let n = match v { .Vec2 { .. } => 2u64, .Vec3 { .. } => 3u64, .Vec4 { .. } => 4u64, _ => 1u64 }
+    let parts = v.to_vec4()
+    if n > 1u64 { jb.push_byte(91u8) }
+    for i in 0u64..n {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if wide { jb.push_f64(parts[i].to_f64()) } else { jb.push_f32(parts[i]) }
+    }
+    if n > 1u64 { jb.push_byte(93u8) }
+}
+
+pub fn ParamValue.json_text(v: ParamValue) -> str {
+    let jb = JsonBuf.with_capacity(56u64)
+    v.push(mut jb,true)
+    jb.into_str()
+}
+
+priv fn append_writers(mut jb: JsonBuf, writers: [ParamSource]) {
+    jb.push_raw(",\"writers\":[")
+    for i in 0u64..writers.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_str(writers[i].key())
+    }
+    jb.push_byte(93u8)
+}
+
+priv fn append_trigger(mut jb: JsonBuf, h: Option<TriggerHistory>, slot: u8, inspect: bool) {
+    jb.push_raw("\"count\":")
+    jb.push_u32(match h { .Some(row) => row.count, .None => 0u32 })
+    if h is .Some(row) {
+        jb.push_raw(",\"lastTick\":")
+        jb.push_u32(row.last.tick)
+        jb.push_raw(",\"lastSource\":")
+        jb.push_str(row.last.source.key())
+    } else if inspect { jb.push_raw(",\"lastTick\":null,\"lastSource\":null") }
+    jb.push_raw(",\"slot\":")
+    jb.push_u32(slot.to_u32())
+    if inspect { jb.push_raw(",\"gpuSlot\":"); jb.push_u64(GPU_PARAM_SLOTS+slot.to_u64()) }
+    jb.push_byte(125u8)
+}
+
+priv fn ParamStore.append_entries(s: ParamStore, mut jb: JsonBuf, inspect: bool, describe: bool,
+    previews: pe_codec.SortedMap<ParamValue>, pending: pe_codec.SortedMap<str>) {
+    jb.push_byte(123u8)
+    if inspect || !s.specs.is_empty() {
+        jb.push_raw(if inspect { "\"params\":{" } else { "\"values\":{" })
+        for i in 0u64..s.specs.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            let name = s.specs.keys_view()[i]
+            let spec = s.specs.val(i)
+            let stamp = s.writes.get_cloned(name) ?? ParamWrite { tick: 0u32,source: .Default }
+            jb.push_key(name)
+            jb.push_byte(123u8)
+            if describe {
+                jb.push_raw("\"type\":")
+                jb.push_str(spec.kind.key())
+                jb.push_raw(",\"default\":")
+                if spec.authored_default.is_empty() { spec.default_val.push(mut jb,true) } else { jb.push_raw(spec.authored_default) }
+                jb.push_raw(",\"min\":")
+                if spec.min is .Some(min) { jb.push_f64(min.to_f64()) } else { jb.push_raw("null") }
+                jb.push_raw(",\"max\":")
+                if spec.max is .Some(max) { jb.push_f64(max.to_f64()) } else { jb.push_raw("null") }
+                jb.push_raw(",\"unit\":")
+                jb.push_str(spec.unit)
+                jb.push_raw(",\"description\":")
+                jb.push_str(spec.description)
+                append_writers(mut jb,spec.writers.view_of())
+                if pending.get_view(name) is .Some(v) { jb.push_raw(",\"pending\":"); jb.push_raw(v) }
+                jb.push_byte(44u8)
+            }
+            jb.push_raw("\"value\":")
+            let preview = previews.get_cloned(name)
+            let current = preview ?? (s.get(name) ?? spec.default_val)
+            current.push(mut jb,inspect)
+            jb.push_raw(",\"source\":")
+            jb.push_str(if preview is .Some(_) { "preview" } else { stamp.source.key() })
+            jb.push_raw(",\"tick\":")
+            jb.push_u32(stamp.tick)
+            jb.push_raw(",\"slot\":")
+            jb.push_u32((spec.slot ?? 0u8).to_u32())
+            jb.push_byte(125u8)
+        }
+        jb.push_byte(125u8)
+    }
+    if inspect || !s.triggers.is_empty() {
+        if inspect || !s.specs.is_empty() { jb.push_byte(44u8) }
+        jb.push_raw("\"triggers\":{")
+        for i in 0u64..s.triggers.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            let name = s.triggers.keys_view()[i]
+            let spec = s.triggers.val(i)
+            jb.push_key(name)
+            jb.push_byte(123u8)
+            if describe {
+                jb.push_raw("\"description\":")
+                jb.push_str(spec.description)
+                append_writers(mut jb,spec.writers.view_of())
+                jb.push_byte(44u8)
+            }
+            append_trigger(mut jb,s.history.get_cloned(name),spec.slot ?? 0u8,inspect)
+        }
+        jb.push_byte(125u8)
+    }
+    if !inspect && !s.retired.is_empty() {
+        if !s.specs.is_empty() || !s.triggers.is_empty() { jb.push_byte(44u8) }
+        jb.push_raw("\"retired\":{")
+        for i in 0u64..s.retired.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            let row = s.retired.val(i)
+            jb.push_key(s.retired.keys_view()[i])
+            jb.push_byte(123u8)
+            append_trigger(mut jb,.Some(row.to_owned()),row.slot,false)
+        }
+        jb.push_byte(125u8)
+    }
+    if describe {
+        jb.push_raw(",\"gpuBinding\":\"@params\",\"gpuParamSlots\":64,\"gpuTriggerOffset\":64")
+    }
+    jb.push_byte(125u8)
+}
+
+fn ParamStore.append_state(s: ParamStore, mut jb: JsonBuf) {
+    if s.specs.is_empty() && s.triggers.is_empty() && s.retired.is_empty() { return }
+    jb.push_raw(",\"params\":")
+    s.append_entries(mut jb,false,false,pe_codec.SortedMap.new<ParamValue>(),pe_codec.SortedMap.new<str>())
+}
+
+pub fn Run.parameter_info<M: GameplayModule,P: PluginSet>(r: Run<M,P>, previews: pe_codec.SortedMap<ParamValue>, describe: bool) -> str {
+    let pending = pe_codec.SortedMap.new<str>()
+    if describe {
+        let next = r.state.tick+1u32
+        let start = r.inputs.after(r.state.tick)
+        for i in start..r.inputs.commands.len() {
+            let cmd = r.inputs.commands[i]
+            if cmd.tick != next { break }
+            if json_parse(cmd.input_json) is .Ok(input) && input.get_view("params") is .Some(.Object { keys,values }) {
+                for j in 0u64..keys.len() { let _ = pending.insert(keys[j].clone(),values[j].encode()) }
+            }
+        }
+    }
+    let jb = JsonBuf.with_capacity(512u64)
+    r.state.play.params.append_entries(mut jb,true,describe,previews,pending)
+    jb.into_str()
+}
+
+/// 64 vec4 value slots followed by 64 [count, last tick, elapsed, pulse] rows.
+pub fn ParamStore.pack_gpu(s: ParamStore, tick: u32, previews: pe_codec.SortedMap<ParamValue>) -> Vec<[f32;4]> {
+    let out = Vec.filled<[f32;4]>(GPU_PARAM_SLOTS*2u64,[0.0f32;4])
+    for i in 0u64..s.specs.len() {
+        let .Some(slot) = s.specs.val(i).slot else { continue }
+        let name = s.specs.keys_view()[i]
+        let v = previews.get_cloned(name) ?? (s.get(name) ?? s.specs.val(i).default_val)
+        out[slot.to_u64()] = v.to_vec4()
+    }
+    for i in 0u64..s.triggers.len() {
+        let .Some(slot) = s.triggers.val(i).slot else { continue }
+        let at = GPU_PARAM_SLOTS + slot.to_u64()
+        if s.history.get_view(s.triggers.keys_view()[i]) is .Some(row) {
+            let last = row.last.tick
+            out[at] = [row.count.to_f32(), last.to_f32(), std.u32.saturating_sub(tick,last).to_f32(),
+                if last == tick { 1.0f32 } else { 0.0f32 }]
+        } else { out[at] = [0.0f32,-1.0f32,-1.0f32,0.0f32] }
+    }
+    out
+}

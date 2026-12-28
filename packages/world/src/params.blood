@@ -89,11 +89,36 @@ pub struct ParamSpec {
     pub unit: str
     pub description: str
     pub slot: Option<u8>
+    pub writers: Vec<ParamSource> = []
+    pub authored_default: str = ""
 }
 
 pub struct TriggerSpec {
     pub description: str
     pub slot: Option<u8>
+    pub writers: Vec<ParamSource> = []
+}
+
+@derive(Copy, Eq)
+pub struct ParamWrite {
+    pub source: ParamSource
+    pub tick: u32
+}
+
+@derive(Copy, Eq)
+pub struct TriggerHistory {
+    pub count: u32
+    pub last: ParamWrite
+    pub slot: u8
+}
+
+pub struct FiredTrigger {
+    pub name: str
+    pub detail: str
+    pub source: ParamSource
+    pub tick: u32
+    pub count: u32
+    pub skipped: bool
 }
 
 pub struct ParamStore {
@@ -101,6 +126,11 @@ pub struct ParamStore {
     pub values: pe_codec.SortedMap<ParamValue>
     pub triggers: pe_codec.SortedMap<TriggerSpec>
     pub fired_ticks: pe_codec.SortedMap<u32>
+    pub writes: pe_codec.SortedMap<ParamWrite> = pe_codec.SortedMap.new<ParamWrite>()
+    pub history: pe_codec.SortedMap<TriggerHistory> = pe_codec.SortedMap.new<TriggerHistory>()
+    pub retired: pe_codec.SortedMap<TriggerHistory> = pe_codec.SortedMap.new<TriggerHistory>()
+    pub fired: Vec<FiredTrigger> = []
+    pub issued: u64 = 0u64
 }
 
 pub fn ParamStore.new() -> ParamStore {
@@ -112,43 +142,17 @@ pub fn ParamStore.new() -> ParamStore {
     }
 }
 
-pub fn ParamStore.clone_params(store: ParamStore) -> ParamStore {
-    let specs = pe_codec.SortedMap.new<ParamSpec>()
-    let skeys = store.specs.keys_view()
-    for i in 0u64..skeys.len() {
-        let s = store.specs.val(i)
-        let _ = specs.insert(skeys[i].clone(), ParamSpec {
-            kind: s.kind
-            default_val: s.default_val
-            min: s.min
-            max: s.max
-            unit: s.unit.clone()
-            description: s.description.clone()
-            slot: s.slot
-        })
+pub fn ParamStore.clone_params(store: ParamStore, lend: bool = false) -> ParamStore {
+    ParamStore {
+        specs: if lend { pe_codec.SortedMap.new<ParamSpec>() } else { store.specs.clone_map() }
+        values: store.values.clone_map()
+        triggers: if lend { pe_codec.SortedMap.new<TriggerSpec>() } else { store.triggers.clone_map() }
+        fired_ticks: store.fired_ticks.clone_map()
+        writes: store.writes.clone_map(), history: store.history.clone_map()
+        retired: store.retired.clone_map()
+        fired: if lend { Vec.new<FiredTrigger>() } else { store.fired.clone() }
+        issued: if lend { 0u64 } else { store.issued }
     }
-    let values = pe_codec.SortedMap.new<ParamValue>()
-    let vkeys = store.values.keys_view()
-    for i in 0u64..vkeys.len() {
-        let v: ParamValue = store.values.val(i).to_owned()
-        let _ = values.insert(vkeys[i].clone(), v)
-    }
-    let triggers = pe_codec.SortedMap.new<TriggerSpec>()
-    let tkeys = store.triggers.keys_view()
-    for i in 0u64..tkeys.len() {
-        let t = store.triggers.val(i)
-        let _ = triggers.insert(tkeys[i].clone(), TriggerSpec {
-            description: t.description.clone()
-            slot: t.slot
-        })
-    }
-    let fired_ticks = pe_codec.SortedMap.new<u32>()
-    let fkeys = store.fired_ticks.keys_view()
-    for i in 0u64..fkeys.len() {
-        let tk: u32 = store.fired_ticks.val(i).to_owned()
-        let _ = fired_ticks.insert(fkeys[i].clone(), tk)
-    }
-    ParamStore { specs, values, triggers, fired_ticks }
 }
 
 pub fn ParamStore.define(mut store: ParamStore, name: str, move spec: ParamSpec) -> Result<(), str> {
@@ -185,11 +189,8 @@ pub fn ParamStore.get(store: ParamStore, name: str) -> Option<ParamValue> {
 }
 
 pub fn ParamStore.fire_trigger(mut store: ParamStore, name: str, tick: u32) -> Result<(), str> {
-    if !store.triggers.contains(name) {
-        return .Err("unknown trigger")
-    }
-    let _ = store.fired_ticks.insert(name.clone(), tick)
-    .Ok(())
+    let events = Vec.new<SimEvent>()
+    store.fire(name,"null",.Host,tick,false,mut events)
 }
 
 /// Packs up to 64 `vec4f` parameter slots into a deterministic 1024-byte GPU uniform block.

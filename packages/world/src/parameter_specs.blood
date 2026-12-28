@@ -1,0 +1,120 @@
+/// Read parameter and trigger declarations once, in the world. The two GPU
+/// slot ranges are independent. Reserve all explicit slots before assigning
+/// the remaining names in byte order.
+namespace world
+
+fn ParamSource.key(s: ParamSource) -> str {
+    match s { .Default => "default", .Host => "host", .Script => "script", .Sequence => "sequence" }
+}
+
+fn ParamType.key(t: ParamType) -> str {
+    match t {
+        .Number => "number", .Bool => "bool", .Vec2 => "vec2",
+        .Vec3 => "vec3", .Vec4 => "vec4", .Color => "color",
+    }
+}
+
+fn ParamSpec.allows(s: ParamSpec, source: ParamSource) -> bool {
+    source == .Default || s.writers.is_empty() || s.writers.contains(source)
+}
+
+fn TriggerSpec.allows(s: TriggerSpec, source: ParamSource) -> bool {
+    s.writers.is_empty() || s.writers.contains(source)
+}
+
+priv fn param_bound(row: std.json.Value, name: str, key: str) -> Result<Option<f32>,str> {
+    let .Some(raw) = row.get_view(key) else { return .Ok(.None) }
+    if raw is .Null { return .Ok(.None) }
+    if raw.as_f64() is .Some(v) && v.to_f32() >= -1e7f32 && v.to_f32() <= 1e7f32 { return .Ok(.Some(v.to_f32())) }
+    .Err("parameter ${name} has invalid ${key}")
+}
+
+priv fn param_metadata(row: std.json.Value, key: str, max: u64) -> Result<str,str> {
+    let .Some(raw) = row.get_view(key) else { return .Ok("") }
+    let .Str { value } = raw else { return .Err("${key} must be a string") }
+    if value.len() > max { return .Err("${key} too long") }
+    .Ok(value.clone())
+}
+
+priv fn param_writers(row: std.json.Value) -> Result<Vec<ParamSource>,str> {
+    let .Some(w) = row.get_view("writers") else { return .Ok([]) }
+    let .List { items } = w else { return .Err("writers must be an array") }
+    let writers = Vec.with_capacity<ParamSource>(items.len())
+    for item in items.view_of() {
+        let kind = match item.as_str() ?? "" {
+            "host" => ParamSource.Host, "script" => ParamSource.Script, "sequence" => ParamSource.Sequence,
+            "default" => return .Err("default cannot be listed as a writer")
+            _ => return .Err("writer must be host, script or sequence")
+        }
+        writers.push(kind)
+    }
+    .Ok(move writers)
+}
+
+priv fn ParamStore.read_specs(mut store: ParamStore, raw: str, trigger: bool) -> Result<(),str> {
+    if raw == "{}" || raw.is_empty() { return .Ok(()) }
+    let kind_name = if trigger { "trigger" } else { "parameter" }
+    let .Ok(.Object { keys, values }) = json_parse(raw) else { return .Err("runtime ${kind_name}s must be an object") }
+    if keys.len() > GPU_PARAM_SLOTS { return .Err("at most 64 declared runtime ${kind_name}s") }
+    let used = [false;64]
+    for i in 0u64..keys.len() {
+        let name = keys[i]
+        if !valid_param_name(name) { return .Err("invalid ${kind_name} name \"${name}\"") }
+        let row = values[i]
+        let .Object { keys: fields, .. } = row else { return .Err("${kind_name} ${name} needs an object") }
+        for field in fields.view_of() {
+            if field == "description" || field == "writers" || field == "slot" { continue }
+            if !trigger && (field == "unit" || field == "min" || field == "max" || field == "type" || field == "default") { continue }
+            return .Err("unknown field ${field} in ${kind_name} ${name}")
+        }
+        let slot: Option<u8> = .None
+        if row.get_view("slot") is .Some(sv) && !(sv is .Null) {
+            let index = sv.as_u64() ?? GPU_PARAM_SLOTS
+            if index >= GPU_PARAM_SLOTS || used[index] { return .Err("duplicate or out-of-range ${kind_name} GPU slot ${index} on ${name}") }
+            used[index] = true
+            slot = .Some(index.to_u8())
+        }
+        let description = param_metadata(row,"description",256u64)?
+        let writers = match param_writers(row) {
+            .Ok(ws) => move ws, .Err(err) => return .Err("${kind_name} ${name}: ${err}")
+        }
+        if trigger {
+            let _ = store.triggers.insert(name.clone(), TriggerSpec { description: move description, writers: move writers, slot })
+            continue
+        }
+        let .Some(.Str { value: kind_text }) = row.get_view("type") else { return .Err("parameter ${name} needs a type") }
+        let kind = match kind_text {
+            "number" => ParamType.Number, "bool" => ParamType.Bool, "vec2" => ParamType.Vec2,
+            "vec3" => ParamType.Vec3, "vec4" => ParamType.Vec4, "color" => ParamType.Color,
+            _ => return .Err("parameter ${name} has unknown type ${kind_text}")
+        }
+        let min = param_bound(row,name,"min")?
+        let max = param_bound(row,name,"max")?
+        if min is .Some(lo) && max is .Some(hi) && lo > hi { return .Err("parameter ${name}: min ${lo} exceeds max ${hi}") }
+        if kind == .Bool && (min is .Some(_) || max is .Some(_)) { return .Err("bool parameter ${name} cannot specify min or max") }
+        let .Some(raw_default) = row.get_view("default") else { return .Err("parameter ${name} needs a default") }
+        let default_val = parse_param_input(name,kind,min,max,raw_default)?
+        let unit = param_metadata(row,"unit",32u64)?
+        store.define(name,ParamSpec { kind,default_val,min,max,slot,unit: move unit,
+            description: move description, writers: move writers, authored_default: raw_default.encode() })?
+    }
+    let next = 0u64
+    for i in 0u64..keys.len() {
+        let slot = if trigger { store.triggers.val(i).slot } else { store.specs.val(i).slot }
+        if slot is .Some(_) { continue }
+        while next < GPU_PARAM_SLOTS && used[next] { next += 1u64 }
+        if next >= GPU_PARAM_SLOTS { return .Err("${kind_name} count exceeds 64 GPU slots") }
+        let at = next.to_u8()
+        if trigger { store.triggers.with_val_mut(i, |mut t: TriggerSpec| { t.slot = .Some(at) }) }
+        else { store.specs.with_val_mut(i, |mut p: ParamSpec| { p.slot = .Some(at) }) }
+        next += 1u64
+    }
+    .Ok(())
+}
+
+pub fn ParamStore.read(params: str, triggers: str) -> Result<ParamStore,str> {
+    let store = ParamStore.new()
+    store.read_specs(params,false)?
+    store.read_specs(triggers,true)?
+    .Ok(move store)
+}

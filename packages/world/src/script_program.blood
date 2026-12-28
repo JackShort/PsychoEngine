@@ -195,29 +195,11 @@ priv fn joint_breaks_json(breaks: [JointBreakEvent]) -> str {
     jb.into_str()
 }
 
-priv fn triggers_json_for_tick(a: Arcade, tick: u32) -> str {
-    let names = Vec.new<str>()
-    for i in 0u64..a.controls.input_triggers.len() {
-        names.push(a.controls.input_triggers[i].clone())
-    }
-    for i in 0u64..a.params.fired_ticks.len() {
-        if a.params.fired_ticks.key_at(i) is .Some(k) && a.params.fired_ticks.val_at_view(i) is .Some(ft) {
-            if ft == tick {
-                let name = k.to_owned()
-                if !names.contains(name) { names.push(move name) }
-            }
-        }
-    }
-    if names.is_empty() { return "" }
-    pe_codec.sort_strings(mut names)
-    let jb = JsonBuf.with_capacity(64u64)
-    jb.push_byte(91u8)
-    for i in 0u64..names.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        jb.push_str(names[i])
-    }
-    jb.push_byte(93u8)
-    jb.into_str()
+fn ParamStore.fill_values(store: ParamStore, mut seen: ScriptSeen) {
+    let params = arcade_params_view_json(store)
+    if !params.is_empty() { seen.values.push(SeenValue { area: pe.VALUE_PARAMS, key: "", data: move params }) }
+    let triggers = store.frame_triggers()
+    if !triggers.is_empty() { seen.values.push(SeenValue { area: pe.VALUE_TRIGGERS, key: "", data: move triggers }) }
 }
 
 priv fn normalize_hits_array_json(hits_json: str) -> str {
@@ -406,16 +388,7 @@ fn Arcade.read_script_frame<S>(
     if a.progress.handed is .Some(pr) {
         seen.values.push(SeenValue { area: pe.VALUE_PROGRESS, key: "", data: pr.clone() })
     }
-    // 5. VALUE_PARAMS
-    let params_txt = arcade_params_view_json(a.params)
-    if !params_txt.is_empty() {
-        seen.values.push(SeenValue { area: pe.VALUE_PARAMS, key: "", data: move params_txt })
-    }
-    // 6. VALUE_TRIGGERS
-    let trig_txt = triggers_json_for_tick(a, tick)
-    if !trig_txt.is_empty() {
-        seen.values.push(SeenValue { area: pe.VALUE_TRIGGERS, key: "", data: move trig_txt })
-    }
+    a.params.fill_values(mut seen)
     // 7. VALUE_UI_EVENTS
     if !a.controls.ui_events.is_empty() {
         let ujb = JsonBuf.with_capacity(128u64)
@@ -851,19 +824,9 @@ pub fn Arcade.apply_script_changes_full(
             } else if area == pe.PUT_LEVEL {
                 arcade_apply_level_json(mut a, text, tick)?
             } else if area == pe.PUT_PARAMS {
-                if json_parse(text) is .Ok(.Object { keys, values }) {
-                    for pi in 0u64..keys.len() {
-                        if json_to_param_value(values[pi].clone()) is .Some(pv) {
-                            a.params.set(keys[pi], pv)?
-                        }
-                    }
-                }
+                a.params.script_params(text,tick)?
             } else if area == pe.PUT_TRIGGERS {
-                if json_parse(text) is .Ok(.List { items }) {
-                    for ti in 0u64..items.len() {
-                        if items[ti].as_str() is .Some(tn) { a.params.fire_trigger(tn, tick)? }
-                    }
-                }
+                a.params.script_triggers(text,tick,mut events)?
             } else if area == pe.PUT_RUMBLE {
                 a.runtime.queue_rumble(text)?
             } else if area == pe.PUT_DECALS {

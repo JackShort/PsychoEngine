@@ -1,0 +1,136 @@
+/// Runtime parameter changes and one-shot trigger events. A repeated trigger
+/// stays in order in the script frame, even when the name occurs twice.
+namespace world
+
+pub fn ParamStore.check_trigger(store: ParamStore, name: str, detail: str, source: ParamSource) -> Result<(),str> {
+    let .Some(spec) = store.triggers.get_view(name) else { return .Err("unknown runtime trigger \"${name}\"") }
+    if !spec.allows(source) { return .Err("writer ${source.key()} is not allowed for trigger \"${name}\"") }
+    if detail.len() > 1024u64 { return .Err("trigger \"${name}\" detail exceeds 1024 bytes") }
+    .Ok(())
+}
+
+fn ParamStore.fire(mut store: ParamStore, name: str, detail: str, source: ParamSource, tick: u32,
+    skipped: bool, mut events: Vec<SimEvent>) -> Result<(),str> {
+    store.check_trigger(name,detail,source)?
+    if source != .Sequence {
+        if store.issued >= MAX_TRIGGERS_PER_TICK { return .Err("trigger budget exceeded") }
+        store.issued += 1u64
+    }
+    let count = if store.history.get_view(name) is .Some(prior) { std.u32.saturating_add(prior.count,1u32) } else { 1u32 }
+    let slot = if store.triggers.get_view(name) is .Some(t) { t.slot ?? 0u8 } else { 0u8 }
+    let _ = store.history.insert(name.clone(),TriggerHistory { count, last: ParamWrite { tick,source }, slot })
+    let _ = store.fired_ticks.insert(name.clone(),tick)
+    let jb = JsonBuf.with_capacity(96u64+detail.len())
+    jb.push_raw("{\"source\":")
+    jb.push_str(source.key())
+    jb.push_raw(",\"count\":")
+    jb.push_u32(count)
+    jb.push_raw(",\"detail\":")
+    jb.push_raw(detail)
+    if skipped { jb.push_raw(",\"skipped\":true") }
+    jb.push_byte(125u8)
+    events.push(SimEvent.new(tick,"trigger.${name}",jb.into_str()))
+    if source != .Script {
+        store.fired.push(FiredTrigger { name: name.clone(), detail: detail.clone(), source,tick,count,skipped })
+    }
+    .Ok(())
+}
+
+fn trigger_item(item: std.json.Value) -> Result<(str,str),str> {
+    if item is .Str { value } { return .Ok((value.clone(),"null")) }
+    if !item.is_object() { return .Err("trigger entry must be a string or {name, detail?}") }
+    let .Some(.Str { value }) = item.get_view("name") else { return .Err("trigger entry requires string name") }
+    let detail = if item.get_view("detail") is .Some(v) { v.encode() } else { "null" }
+    .Ok((value.clone(),move detail))
+}
+
+fn ParamStore.script_triggers(mut store: ParamStore, text: str, tick: u32, mut events: Vec<SimEvent>) -> Result<(),str> {
+    let .Ok(.List { items }) = json_parse(text) else { return .Err("triggers must be a list") }
+    if store.issued + items.len() > MAX_TRIGGERS_PER_TICK { return .Err("trigger budget exceeded") }
+    for item in items.view_of() {
+        let (name,detail) = trigger_item(item)?
+        store.fire(name,detail,.Script,tick,false,mut events)?
+    }
+    .Ok(())
+}
+
+fn ParamStore.frame_triggers(store: ParamStore) -> str {
+    if store.fired.is_empty() { return "" }
+    let jb = JsonBuf.with_capacity(store.fired.len()*96u64)
+    jb.push_byte(91u8)
+    for i in 0u64..store.fired.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let row = store.fired[i]
+        jb.push_raw("{\"name\":")
+        jb.push_str(row.name)
+        jb.push_raw(",\"source\":")
+        jb.push_str(row.source.key())
+        jb.push_raw(",\"tick\":")
+        jb.push_u32(row.tick)
+        jb.push_raw(",\"count\":")
+        jb.push_u32(row.count)
+        if row.detail != "null" { jb.push_raw(",\"detail\":"); jb.push_raw(row.detail) }
+        if row.skipped { jb.push_raw(",\"skipped\":true") }
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(93u8)
+    jb.into_str()
+}
+
+pub fn ParamStore.checked_value(store: ParamStore, name: str, raw: std.json.Value, source: ParamSource) -> Result<ParamValue,str> {
+    let .Some(spec) = store.specs.get_view(name) else { return .Err("unknown runtime parameter \"${name}\"") }
+    if !spec.allows(source) { return .Err("writer ${source.key()} is not allowed for parameter \"${name}\"") }
+    parse_param_input(name,spec.kind,spec.min,spec.max,raw)
+}
+
+fn ParamStore.write(mut store: ParamStore, name: str, raw: std.json.Value, source: ParamSource, tick: u32) -> Result<(),str> {
+    let value = store.checked_value(name,raw,source)?
+    store.set(name,value)?
+    let _ = store.writes.insert(name.clone(),ParamWrite { tick,source })
+    .Ok(())
+}
+
+fn ParamStore.script_params(mut store: ParamStore, text: str, tick: u32) -> Result<(),str> {
+    let .Ok(.Object { keys,values }) = json_parse(text) else { return .Err("params must be an object") }
+    for i in 0u64..keys.len() { store.write(keys[i],values[i],.Script,tick)? }
+    .Ok(())
+}
+
+
+struct PartedParam {
+    tick: u32
+    value: str
+}
+
+priv fn Run.live_write<M: GameplayModule, P: PluginSet>(mut r: Run<M,P>, id: str, tick: u32, data: str) -> Result<u32,str> {
+    let msg = portable_json(data) ?? data.clone()
+    r.queue_checked(Command.input(id,tick,0u8,msg),true)
+}
+
+/// A live write is an ordinary input on the next tick. Prepare and validate
+/// the entire record before issue() can discard a superseded replay branch.
+pub fn Run.set_param<M: GameplayModule,P: PluginSet>(mut r: Run<M,P>, name: str, raw: std.json.Value) -> Result<u32,str> {
+    let parsed = r.state.play.params.checked_value(name,raw,.Host)?
+    let tick = r.state.tick+1u32
+    let order = if r.state.tick < r.horizon { 0u64 } else { r.inputs.count_at_tick(tick) }
+    let jb = JsonBuf.with_capacity(128u64)
+    jb.push_raw("{\"params\":{")
+    jb.push_key(name)
+    parsed.push(mut jb,true)
+    jb.push_raw("}}")
+    r.live_write("param-${tick}-${order}",tick,jb.into_str())
+}
+
+pub fn Run.trigger<M: GameplayModule,P: PluginSet>(mut r: Run<M,P>, name: str, raw: std.json.Value) -> Result<u32,str> {
+    let detail = raw.encode()
+    r.state.play.params.check_trigger(name,detail,.Host)?
+    let tick = r.state.tick+1u32
+    let order = if r.state.tick < r.horizon { 0u64 } else { r.inputs.count_at_tick(tick) }
+    let jb = JsonBuf.with_capacity(96u64+detail.len())
+    jb.push_raw("{\"triggers\":[{\"name\":")
+    jb.push_str(name)
+    jb.push_raw(",\"detail\":")
+    jb.push_raw(detail)
+    jb.push_raw("}]}")
+    r.live_write("trigger-${tick}-${order}",tick,jb.into_str())
+}

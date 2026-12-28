@@ -1,0 +1,134 @@
+namespace world
+
+priv const POWER_SPECS: str = r#"{"z":{"type":"bool","default":false,"slot":0,"writers":["script"]},"power":{"type":"number","default":1,"min":0,"max":5,"writers":["host","sequence"]}}"#
+priv const DOOR_SPECS: str = r#"{"door":{"description":"open","writers":["host","sequence"]},"lock":{"writers":["script"],"slot":0}}"#
+
+test "runtime parameters allocate each slot range in name order and enforce writer permissions" {
+    let .Ok(s) = ParamStore.read(POWER_SPECS,DOOR_SPECS) else { assert false; return }
+    assert s.specs.get_view("power") is .Some(p) && p.slot == .Some(1u8)
+    assert s.triggers.get_view("door") is .Some(t) && t.slot == .Some(1u8)
+    let events = Vec.new<SimEvent>()
+    assert s.script_params(r#"{"power":3}"#,4u32) is .Err(_)
+    assert s.get("power") == .Some(.Number { v: 1.0f32 })
+    assert s.script_params(r#"{"z":true}"#,4u32) is .Ok(_)
+    assert s.get("z") == .Some(.Bool { v: true })
+    assert s.script_triggers(r#"["door"]"#,4u32,mut events) is .Err(_)
+    assert s.script_triggers(r#"[{"name":"lock","detail":[3,4]}]"#,4u32,mut events) is .Ok(_)
+    assert events.len() == 1u64 && events[0u64].kind == "trigger.lock"
+    assert s.fired.is_empty()
+    assert s.history.get_view("lock") is .Some(h) && h.count == 1u32 && h.last.source == .Script
+    for bad in [
+        r#"{"power":{"type":"number","default":3,"max":2}}"#,
+        r#"{"p":{"type":"bool","default":1}}"#,r#"{"p":{"type":"bool","min":0,"default":true}}"#,
+        r#"{"p":{"type":"number","default":1,"writers":["default"]}}"#,
+        r#"{"p":{"type":"vec3","default":[1,0]}}"#,r#"{"p":{"type":"bogus","default":0}}"#
+    ] { assert ParamStore.read(bad,"{}") is .Err(_) }
+    for bad in [r#"{"A":{"slot":1},"B":{"slot":1}}"#,r#"{"A":{"writers":["bad"]}}"#,r#"{"bad name":{}}"#] {
+        assert ParamStore.read("{}",bad) is .Err(_)
+    }
+}
+
+test "runtime parameters keep repeated triggers in order and validate each accepted input" {
+    let .Ok(a) = echo_build_arcade() else { assert false; return }
+    let .Ok(s) = ParamStore.read(POWER_SPECS,DOOR_SPECS) else { assert false; return }
+    a.params = move s
+    let events = Vec.new<SimEvent>()
+    let receipts = Vec.new<Receipt>()
+    let cmds = [
+        Command.input("a",1u32,0u8,r#"{"params":{"power":2.5},"triggers":[{"name":"door","detail":{"id":1}}]}"#),
+        Command.input("b",1u32,0u8,r#"{"triggers":["door"]}"#)
+    ]
+    assert a.step_pre_scripts_compiled(1u32,0u8,cmds,mut events,mut receipts) is .Ok(_)
+    assert a.params.get("power") == .Some(.Number { v: 2.5f32 })
+    assert a.params.writes.get_view("power") is .Some(stamp) && stamp.tick == 1u32 && stamp.source == .Host
+    assert a.params.frame_triggers() == r#"[{"name":"door","source":"host","tick":1,"count":1,"detail":{"id":1}},{"name":"door","source":"host","tick":1,"count":2}]"#
+    assert a.make_world_view(1u32,0u8,1u32,.None).triggers_json == a.params.frame_triggers()
+    assert events.len() == 2u64 && events[0u64].kind == "trigger.door"
+    assert events[1u64].detail == r#"{"source":"host","count":2,"detail":null}"#
+    let saved = a.clone_arcade()
+    let next = a.stage_tick(true)
+    let bad = [Command.input("bad",2u32,0u8,r#"{"params":{"power":6}}"#),Command.input("good",2u32,0u8,r#"{"params":{"power":2}}"#)]
+    assert next.step_pre_scripts_compiled(2u32,0u8,bad,mut events,mut receipts) is .Err(_)
+    a.reject_tick(mut next)
+    assert a.params.specs.contains("power") && a.params.triggers.contains("door")
+    assert a.params.history.get_view("door") is .Some(h) && h.count == 2u32
+    let empty = Vec.new<Command>()
+    assert a.step_pre_scripts_compiled(2u32,0u8,empty.view_of(),mut events,mut receipts) is .Ok(_)
+    assert a.params.fired.is_empty() && saved.params.fired.len() == 2u64
+    assert !a.params.history.is_empty()
+    assert a.controls.apply_game(r#"{"triggers":["lock"]}"#,3u32,mut a.params,mut events) is .Err(_)
+    assert a.controls.apply_game(r#"{"params":{"z":true}}"#,3u32,mut a.params,mut events) is .Err(_)
+}
+
+test "runtime parameters pack two GPU ranges and keep preview values out of snapshots" {
+    let .Ok(s) = ParamStore.read(POWER_SPECS,DOOR_SPECS) else { assert false; return }
+    let events = Vec.new<SimEvent>()
+    let preview = pe_codec.SortedMap.new<ParamValue>()
+    let _ = preview.insert("power",.Number { v: 0.25f32 })
+    let slots = s.pack_gpu(1u32,preview)
+    assert slots.len() == 128u64 && slots[1u64][0u64] == 0.25f32
+    assert slots[65u64] == [0.0f32,-1.0f32,-1.0f32,0.0f32]
+    assert s.fire("door","null",.Host,4u32,false,mut events) is .Ok(_)
+    assert s.pack_gpu(4u32,preview)[65u64] == [1.0f32,4.0f32,0.0f32,1.0f32]
+    assert s.pack_gpu(6u32,preview)[65u64] == [1.0f32,4.0f32,2.0f32,0.0f32]
+    let jb = JsonBuf.with_capacity(320u64)
+    s.append_state(mut jb)
+    let text = jb.into_str()
+    assert !text.contains("preview") && !text.contains("0.25")
+    assert text.contains(r#""door":{"count":1,"lastTick":4,"lastSource":"host","slot":1}"#)
+    assert text.contains(r#""lock":{"count":0,"slot":0}"#)
+}
+
+priv fn editable_params(params: str, triggers: str) -> Project {
+    let raw = r#"{"game":{"schema":1,"id":"switch","name":"Switch","scene":"main","seed":9,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"void","water":"dry"},"play":{"state":{},"params":PARAMS,"triggers":TRIGGERS}},
+        "scripts":{"game":""},"scene":{"schema":1,"scene":"main","entities":[{"id":"camera","name":"Camera","tags":[],"components":{
+        "Transform":{"translation":[0,3,9],"rotation":[0,0,0,1],"scale":[1,1,1]},"Camera":{"target":[0,1,0],"fov":48}}}]}}"#
+    read_world(raw.replace("PARAMS",params).replace("TRIGGERS",triggers)).project
+}
+
+test "runtime parameters preserve valid writes and restore retired triggers or pending values after edits" {
+    let old = editable_params(POWER_SPECS,DOOR_SPECS)
+    let tight = editable_params(r#"{"power":{"type":"number","default":1,"max":3}}"#,"{}")
+    let source = "pub fn step(state: str, input: str) -> Result<str, str> { .Ok(state) }"
+    let module = VenomScriptModule.for_script(source,"game")
+    let .Ok(run) = Run.start_with(old,source,move module,NoPlugins {},9u32) else { assert false; return }
+    let .Ok(val) = json_parse("2") else { assert false; return }
+    let .Ok(four) = json_parse("4") else { assert false; return }
+    assert run.set_param("power",val) == .Ok(1u32)
+    assert run.trigger("door",.Null) == .Ok(1u32)
+    assert run.trigger("door",.Null) == .Ok(1u32)
+    if run.step() is .Err(why) { std.test.assert_eq("param step ${why}",why,""); return }
+    assert run.state.play.params.get("power") == .Some(.Number { v: 2.0f32 })
+    assert run.state.play.params.history.get_view("door") is .Some(h) && h.count == 2u32
+    assert run.set_param("power",four) == .Ok(2u32)
+    assert run.trigger("door",.Null) == .Ok(2u32)
+    assert run.swap_scene(tight,.Preserve) is .Ok(_)
+    assert run.state.play.params.get("power") == .Some(.Number { v: 2.0f32 })
+    assert run.state.play.params.retired.contains("door")
+    assert run.inputs.count_at_tick(2u32) == 2u64
+    assert run.inputs.commands[3u64].input_json == r#"{"params":{}}"#
+    assert run.inputs.commands[4u64].input_json == r#"{"triggers":[]}"#
+    assert run.step() is .Ok(_)
+    assert run.swap_scene(old,.Preserve) is .Ok(_)
+    assert run.state.play.params.history.get_view("door") is .Some(h) && h.count == 2u32
+    assert run.state.play.params.retired.is_empty()
+    assert run.trigger("door",.Null) == .Ok(3u32)
+    assert run.step() is .Ok(_)
+    assert run.state.play.params.history.get_view("door") is .Some(h) && h.count == 3u32
+
+    // Both the committed value and then a pending one are displaced. Only the
+    // latter should be reissued, without a fabricated write in the edited tick.
+    assert run.set_param("power",four) == .Ok(4u32)
+    assert run.step() is .Ok(_)
+    let .Ok(large) = json_parse("5") else { assert false; return }
+    assert run.set_param("power",large) == .Ok(5u32)
+    assert run.swap_scene(tight,.Preserve) is .Ok(_)
+    assert run.step() is .Ok(_)
+    assert run.state.play.params.get("power") == .Some(.Number { v: 1.0f32 })
+    assert run.swap_scene(old,.Preserve) is .Ok(_)
+    let preview = pe_codec.SortedMap.new<ParamValue>()
+    assert run.parameter_info(preview,true).contains("\"pending\":5")
+    assert run.step() is .Ok(_)
+    assert run.state.play.params.get("power") == .Some(.Number { v: 5.0f32 })
+}

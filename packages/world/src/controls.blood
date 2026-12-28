@@ -169,8 +169,27 @@ pub fn ControlsState.apply_full(mut c: ControlsState, input_json: str) -> Result
 
 priv fn ControlsState.apply_mode(mut c: ControlsState, input_json: str, allow_ui_events: bool) -> Result<Option<str>, str> {
     let input = read_input_mode(input_json, allow_ui_events)?
+    c.take_input(move input)
+}
+
+/// Apply each command in tape order. A later write must not hide a rejected
+/// one, and several trigger entries with the same name each count.
+fn ControlsState.apply_game(mut c: ControlsState, input_json: str, tick: u32,
+    mut params: ParamStore, mut events: Vec<SimEvent>) -> Result<Option<str>, str> {
+    let input = read_input_full(input_json)?
+    for i in 0u64..input.input_params.len() {
+        let name = input.input_params.keys_view()[i]
+        params.write(name,input.input_params.val(i),.Host,tick)?
+    }
+    for row in input.input_triggers.view_of() {
+        params.fire(row.0,row.1,.Host,tick,false,mut events)?
+    }
+    c.take_input(move input)
+}
+
+priv fn ControlsState.take_input(mut c: ControlsState, move input: InputRecord) -> Result<Option<str>,str> {
     if input.says_controls {
-        c.held = input.held.clone_map()
+        c.held = move input.held
         c.sync()
     }
     for i in 0u64..input.timed.len() {
@@ -182,10 +201,10 @@ priv fn ControlsState.apply_mode(mut c: ControlsState, input_json: str, allow_ui
     for i in 0u64..input.ui_events.len() { c.ui_events.push(input.ui_events[i].clone()) }
     for i in 0u64..input.input_params.len() {
         if input.input_params.key_at(i) is .Some(k) && input.input_params.val_at_view(i) is .Some(v) {
-            let _ = c.input_params.insert(k.to_owned(), v.to_owned())
+            let _ = c.input_params.insert(k.to_owned(), v.encode())
         }
     }
-    for i in 0u64..input.input_triggers.len() { c.input_triggers.push(input.input_triggers[i].clone()) }
+    for row in input.input_triggers.view_of() { c.input_triggers.push(row.0.clone()) }
     if input.xr_update is .Some(next) { c.xr = next; c.xr_json = xr_frame(next, c.previous_xr) }
     if input.compact { c.seat_axes = move input.seat_axes; c.seats_updated = true }
     .Ok(match input.progress { .Some(text) => .Some(text.clone()), .None => .None })
@@ -273,9 +292,9 @@ struct InputRecord {
     /// UI interaction events (`uiEvents`)
     ui_events: Vec<str>
     /// Parameter writes (`params`)
-    input_params: pe_codec.SortedMap<str>
-    /// One-shot trigger names (`triggers`)
-    input_triggers: Vec<str>
+    input_params: pe_codec.SortedMap<std.json.Value>
+    /// One-shot names and canonical detail JSON in original input order.
+    input_triggers: Vec<(str,str)>
     /// Headset & hand pose (`xr`)
     xr_update: Option<Option<XrState>>
     compact: bool
@@ -298,8 +317,8 @@ priv fn read_input_mode(input_json: str, allow_ui_events: bool) -> Result<InputR
     let timed = pe_codec.SortedMap.new<i64>()
     let voters: Option<Vec<u32>> = .None
     let ui_events = Vec.new<str>()
-    let input_params = pe_codec.SortedMap.new<str>()
-    let input_triggers = Vec.new<str>()
+    let input_params = pe_codec.SortedMap.new<std.json.Value>()
+    let input_triggers = Vec.new<(str,str)>()
     let xr_update: Option<Option<XrState>> = .None
     let seat_axes = pe_codec.SortedMap.new<pe_codec.SortedMap<i64>>()
     let axes = 0u64
@@ -359,16 +378,16 @@ priv fn read_input_mode(input_json: str, allow_ui_events: bool) -> Result<InputR
                     if pkeys.len() > MAX_PARAMS { return .Err("too many params in input") }
                     for j in 0u64..pkeys.len() {
                         if !valid_param_name(pkeys[j]) { return .Err("invalid param name ${pkeys[j]}") }
-                        let _ = input_params.insert(pkeys[j].clone(), pvals[j].encode())
+                        let _ = input_params.insert(pkeys[j].clone(), pvals[j].clone())
                     }
                     continue
                 }
                 if k == "triggers" && values[i] is .List { items } {
                     if items.len() > MAX_TRIGGERS_PER_TICK { return .Err("too many triggers in input") }
                     for j in 0u64..items.len() {
-                        let .Str { value: tn } = items[j] else { return .Err("trigger name must be a string") }
+                        let (tn,detail) = trigger_item(items[j])?
                         if !valid_param_name(tn) { return .Err("invalid trigger name ${tn}") }
-                        input_triggers.push(tn.clone())
+                        input_triggers.push((move tn,move detail))
                     }
                     continue
                 }

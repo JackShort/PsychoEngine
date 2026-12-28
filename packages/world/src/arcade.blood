@@ -248,6 +248,8 @@ fn Arcade.stage_tick(mut a: Arcade, lend_actors: bool = false, lend_bodies: bool
 /// forks and snapshots keep owning copies of the two catalogues.
 fn Arcade.swap_motion_tables(mut a: Arcade, mut other: Arcade) {
     std.mem.swap(mut a.timelines, mut other.timelines)
+    std.mem.swap(mut a.params.specs, mut other.params.specs)
+    std.mem.swap(mut a.params.triggers, mut other.params.triggers)
     std.mem.swap(mut a.runtime.sequences.sequences, mut other.runtime.sequences.sequences)
     std.mem.swap(mut a.animated_catalog, mut other.animated_catalog)
 }
@@ -287,7 +289,7 @@ fn Arcade.tick_checkpoint(
         sound_sources: SoundSources.none()
         wishes: a.wishes.clone_wishes()
         progress: a.progress.clone_progress()
-        params: a.params.clone_params()
+        params: a.params.clone_params(lend_motion)
         plugin_calls: clone_plugin_calls(a.plugin_calls)
         plugin_answers: clone_plugin_answers(a.plugin_answers)
         navigation: a.navigation.clone()
@@ -1026,7 +1028,7 @@ priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
     if project.game.play is .Some(play) {
         a.runtime.sequences = CutsceneRuntime.load(play.sequences_json)?
         a.runtime.sound_rt = SoundRuntime.from_audio_json(play.audio_json, project.game.seed)
-        load_play_params(play.params_json, play.triggers_json, mut a.params)
+        a.params = ParamStore.read(play.params_json, play.triggers_json)?
     }
     if project.opening_lens() is .Some(lens) {
         a.camera = lens
@@ -1115,6 +1117,7 @@ pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, plugins: pe_plugin.Plu
     a.runtime.append_flights(mut jb)
     jb.push_raw(",\"hits\":")
     jb.push_raw(a.hits_json)
+    a.params.append_state(mut jb)
     if a.sdk_on {
         jb.push_raw(",\"sdk\":")
         if a.sdk.version != 0u32 { a.sdk.write_storage(a.poses, mut jb) }
@@ -1379,6 +1382,7 @@ pub fn Arcade.make_world_view(
         npc_json: arcade_npc_view_json(a)
         results_json: arcade_results_view_json(a)
         params_json: arcade_params_view_json(a.params)
+        triggers_json: a.params.frame_triggers()
         sound_cursors_json: move sound_cursors_json
         sequence_json: move sequence_json
         sequence_events_json: if a.runtime.sequences.tick_events.is_empty() { "" } else { a.runtime.sequences.events_json() }
@@ -1703,25 +1707,9 @@ fn arcade_enqueue_sound_order(mut a: Arcade, order_json: str) {
     a.effects.order(order_json)
 }
 
-priv fn arcade_apply_put_area(mut a: Arcade, area: str, text: str, tick: u32) -> Result<(), str> {
-    if area == "params" {
-        if json_parse(text) is .Ok(.Object { keys, values }) {
-            for pi in 0u64..keys.len() {
-                if json_to_param_value(values[pi].clone()) is .Some(pv) {
-                    a.params.set(keys[pi], pv)?
-                }
-            }
-        }
-        return .Ok(())
-    }
-    if area == "triggers" {
-        if json_parse(text) is .Ok(.List { items }) {
-            for ti in 0u64..items.len() {
-                if items[ti].as_str() is .Some(tn) { a.params.fire_trigger(tn, tick)? }
-            }
-        }
-        return .Ok(())
-    }
+priv fn arcade_apply_put_area(mut a: Arcade, area: str, text: str, tick: u32, mut events: Vec<SimEvent>) -> Result<(), str> {
+    if area == "params" { return a.params.script_params(text,tick) }
+    if area == "triggers" { return a.params.script_triggers(text,tick,mut events) }
     if area == "rumble" { return a.runtime.queue_rumble(text) }
     if area == "decals" {
         return a.runtime.apply_decal_json(text, tick, a.poses)
@@ -1926,7 +1914,8 @@ pub fn Arcade.apply_intents(
                 a.wish_progress(progress_json)?
             }
             .PutArea { area, data_json } => {
-                arcade_apply_put_area(mut a, area, data_json, tick)?
+                let events = Vec.new<SimEvent>()
+                arcade_apply_put_area(mut a, area, data_json, tick, mut events)?
             }
         }
     }
@@ -2116,7 +2105,7 @@ priv fn arcade_process_intents<M: GameplayModule>(
                 if a.wish_progress(progress_json) is .Err(msg) { return .Err(.Runtime { msg }) }
             }
             .PutArea { area, data_json } => {
-                if arcade_apply_put_area(mut a, area, data_json, tick) is .Err(msg) { return .Err(.Runtime { msg }) }
+                if arcade_apply_put_area(mut a, area, data_json, tick, mut events) is .Err(msg) { return .Err(.Runtime { msg }) }
             }
         }
     }
@@ -2578,12 +2567,14 @@ fn Arcade.step_pre_scripts_compiled(
     a.runtime.queries_json = ""
     a.sdk.dedup_bindings()
     a.controls.begin_tick()
+    a.params.fired.clear()
+    a.params.issued = 0u64
     a.progress.handed = .None
     for i in 0u64..commands.len() {
         let cmd = commands[i]
         let own = cmd.seat == seat
         if own {
-            let document = a.controls.apply_full(cmd.input_json)?
+            let document = a.controls.apply_game(cmd.input_json,tick,mut a.params,mut events)?
             if document is .Some(text) { a.progress.handed = .Some(text.clone()) }
         }
         receipts.push(Receipt { tick, id: cmd.id.clone(), accepted: own, reason: if own { "accept" } else { "foreign" } })
@@ -2591,7 +2582,7 @@ fn Arcade.step_pre_scripts_compiled(
     if a.metrics.moments[2u64] == 0u64 { a.metrics.cut("cpu.prepareInputs") }
     a.named_sounds.advance(tick, a.runtime.frozen("audio"), mut events)?
     a.runtime.sound_rt.clock_parameters(tick)
-    a.runtime.step_pre_tick(tick, a.controls, mut a.weather, mut a.params, mut events)
+    a.runtime.environment_tick(tick, a.controls, mut a.weather, mut events)
     if a.metrics.phases.len() <= 2u64 { a.metrics.cut("cpu.perception") }
     a.telemetry.record_receiving(a.sdk.recipients)?
     .Ok(a.advance_sequence_staged(tick, mut events))

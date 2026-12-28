@@ -1815,14 +1815,7 @@ pub fn ArcadeRuntime.step_pre_tick(
     mut params: ParamStore,
     mut events: Vec<SimEvent>,
 ) {
-    // 1. Fire due delayed sounds
-    if !rt.frozen("audio") { rt.sound_rt.advance_delayed(tick, mut events) }
-    if !rt.frozen("weather") { rt.advance_weather(mut weather) }
-    // 3. A haptic request belongs to the tick that produced it.
-    rt.rumble.clear()
-    rt.expire_decals(tick)
-    // 4. Mirror input XR / params / triggers
-    rt.xr_json = match controls.xr_json { .Some(x) => .Some(x.clone()), .None => .None }
+    rt.environment_tick(tick,controls,mut weather,mut events)
     for i in 0u64..controls.input_params.len() {
         if controls.input_params.key_at(i) is .Some(k) && controls.input_params.val_at_view(i) is .Some(val_s) {
             if json_parse(val_s) is .Ok(jv) {
@@ -1834,6 +1827,16 @@ pub fn ArcadeRuntime.step_pre_tick(
     for i in 0u64..controls.input_triggers.len() {
         let _ = params.fire_trigger(controls.input_triggers[i], tick)
     }
+}
+
+/// In a game each command's typed inputs have already been applied individually.
+fn ArcadeRuntime.environment_tick(mut rt: ArcadeRuntime, tick: u32, controls: ControlsState,
+    mut weather: TickWeather, mut events: Vec<SimEvent>) {
+    if !rt.frozen("audio") { rt.sound_rt.advance_delayed(tick, mut events) }
+    if !rt.frozen("weather") { rt.advance_weather(mut weather) }
+    rt.rumble.clear()
+    rt.expire_decals(tick)
+    rt.xr_json = match controls.xr_json { .Some(x) => .Some(x.clone()), .None => .None }
 }
 
 /// Evaluates active animation graphs (`AnimGraphMachine`), expression->morph blending,
@@ -1927,53 +1930,7 @@ pub fn json_to_param_value(v: std.json.Value) -> Option<ParamValue> {
 
 /// Initializes `ParamStore` declarations from `game.play.params` and `game.play.triggers` JSON.
 pub fn load_play_params(params_json: str, triggers_json: str, mut store: ParamStore) {
-    if json_parse(params_json) is .Ok(.Object { keys, values }) {
-        for i in 0u64..keys.len() {
-            let pv = values[i]
-            let kind = if pv.get_view("type") is .Some(tv) {
-                match tv.as_str() ?? "number" {
-                    "bool" => ParamType.Bool
-                    "vec2" => ParamType.Vec2
-                    "vec3" => ParamType.Vec3
-                    "vec4" => ParamType.Vec4
-                    "color" => ParamType.Color
-                    _ => ParamType.Number
-                }
-            } else { ParamType.Number }
-            let def_v = if pv.get_view("default") is .Some(dv) {
-                if kind == .Color && dv is .Str { value } {
-                    ParamValue.Vec3 { v: match parse_hex_color_linear(value) { .Ok(rgb) => rgb, .Err(_) => [1.0f32,1.0f32,1.0f32] } }
-                } else {
-                    json_to_param_value(dv.to_owned()) ?? ParamValue.Number { v: 0.0f32 }
-                }
-            }
-                else {
-                    match kind {
-                        .Bool => ParamValue.Bool { v: false }
-                        .Vec2 => ParamValue.Vec2 { v: [0.0f32, 0.0f32] }
-                        .Vec3 => ParamValue.Vec3 { v: [0.0f32, 0.0f32, 0.0f32] }
-                        .Color => ParamValue.Vec3 { v: [1.0f32, 1.0f32, 1.0f32] }
-                        .Vec4 => ParamValue.Vec4 { v: [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
-                        .Number => ParamValue.Number { v: 0.0f32 }
-                    }
-                }
-            let mn: Option<f32> = if pv.get_view("min") is .Some(x) { match x.as_f64() { .Some(n) => .Some(n.to_f32()), .None => .None } } else { .None }
-            let mx: Option<f32> = if pv.get_view("max") is .Some(x) { match x.as_f64() { .Some(n) => .Some(n.to_f32()), .None => .None } } else { .None }
-            let slot: Option<u8> = if pv.get_view("slot") is .Some(x) { match x.as_f64() { .Some(n) => .Some(n.to_u8()), .None => .None } } else { .None }
-            let _ = store.define(keys[i].clone(), ParamSpec {
-                kind, default_val: def_v, min: mn, max: mx, unit: "", description: "", slot
-            })
-        }
-    }
-    if json_parse(triggers_json) is .Ok(.Object { keys, values }) {
-        for i in 0u64..keys.len() {
-            let tv = values[i]
-            let slot: Option<u8> = if tv.get_view("slot") is .Some(x) { match x.as_f64() { .Some(n) => .Some(n.to_u8()), .None => .None } } else { .None }
-            if valid_param_name(keys[i]) {
-                let _ = store.triggers.insert(keys[i].clone(), TriggerSpec { description: "", slot })
-            }
-        }
-    }
+    if ParamStore.read(params_json,triggers_json) is .Ok(fresh) { store = move fresh }
 }
 
 test "level_runtime: state_json emits serial, last, and pending for virtual_texturing.py --levels" {
