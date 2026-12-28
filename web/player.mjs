@@ -5495,9 +5495,12 @@ export class Game {
     return this.hud()
   }
 
-  hud() {
+  hud(includeDigest = true) {
     const e = this._wasm()
-    if (e) return callOutString(e, 'pe_game_hud', 'pe_game_read_out', null, this._handle, [], 2048, false)
+    if (e) {
+      const name = !includeDigest && e.pe_game_frame_hud ? 'pe_game_frame_hud' : 'pe_game_hud'
+      return callOutString(e, name, 'pe_game_read_out', null, this._handle, [], 8192, false)
+    }
     const cam = this._defaultCamera()
     return JSON.stringify({
       tick: this._tick,

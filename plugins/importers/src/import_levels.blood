@@ -12,6 +12,7 @@ struct ImportLevels {
     coarse: u64
     threshold: f32
     lock_borders: bool
+    preserve_shells: bool = false
     max_error: Option<f32>
     between: Vec<BetweenLevel>
 }
@@ -44,6 +45,7 @@ fn ImportLevels.read(settings: std.json.Value) -> ImportLevels fails { ImportErr
         fail .InvalidData { reason: "triangles must be in 1..100000000, coarseTriangles in 1..100000000 and threshold in 1..1048576" }
     }
     let lock_borders = level_flag(settings, "lockBorders", false)?
+    let preserve_shells = level_flag(settings, "preserveShells", false)?
     let max_error: Option<f32> = .None
     if settings.get_view("maxCoarseError") is .Some(value) && !value.is_null() {
         let .Some(e) = value.as_f64() else {
@@ -85,7 +87,7 @@ fn ImportLevels.read(settings: std.json.Value) -> ImportLevels fails { ImportErr
             limit = below
         }
     }
-    ImportLevels { fine, coarse, threshold: threshold.to_f32(), lock_borders, max_error, between }
+    ImportLevels { fine, coarse, threshold: threshold.to_f32(), lock_borders, preserve_shells, max_error, between }
 }
 
 fn import_piece_budget(request: u64, count: u64, total: u64) -> u64 {
@@ -240,7 +242,7 @@ fn import_reduce(
         selected = move initial
         let stuck = selected.is_empty() || selected.len() > limit * 2u64
         if !strict && (stuck || (coarse && off > TORN_SHELL_ERROR)) {
-            let firm = input.recover_shells(vertices, indices, limit, flags, chain, coarse, stuck)?
+            let firm = input.recover_shells(vertices, indices, limit, flags, chain && !plan.preserve_shells, coarse, stuck)?
             if !firm.is_empty() { selected = move firm }
         }
         if selected.is_empty() && !strict && indices.len() >= 3u64 {
@@ -414,11 +416,12 @@ fn level_report(
         }
     }
     if welded > 0u64 { out = imp_json_obj_set(out, "weldedVertices", j_u64(welded)) }
-    if plan.lock_borders || plan.max_error is .Some(_) {
+    if plan.lock_borders || plan.max_error is .Some(_) || plan.preserve_shells {
         let policy = std.json.object()
         policy.push("lockBorders", j_bool(plan.lock_borders))
         policy.push("maxCoarseError", if plan.max_error is .Some(maximum) { report_f32(maximum) } else { .Null })
         policy.push("achievedError", report_f32(error))
+        if plan.preserve_shells { policy.push("preserveShells", j_bool(true)) }
         out = imp_json_obj_set(out, "coarsePolicy", policy.finish())
     }
     if !model.steps.is_empty() {

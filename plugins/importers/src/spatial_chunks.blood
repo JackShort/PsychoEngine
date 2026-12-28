@@ -1,0 +1,129 @@
+/// Split large, conventional static meshes in fitted metres. Leaves stay in
+/// source triangle order until the cache pass. Ties go to the first bucket
+/// and output order is by quantized centre, independent of map iteration.
+namespace pe_importers
+
+@derive(Copy)
+priv struct ChunkTriangle {
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+    center: pe_math.Vec3
+}
+
+priv struct ChunkBucket {
+    faces: Vec<u32>
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+    centers_lo: pe_math.Vec3
+    centers_hi: pe_math.Vec3
+    frozen: bool = false
+}
+
+priv fn chunk_bucket(all: [ChunkTriangle], move faces: Vec<u32>) -> ChunkBucket {
+    let root = all[faces[0u64].to_u64()]
+    let (lo,hi) = (root.lo,root.hi)
+    let (centers_lo,centers_hi) = (root.center,root.center)
+    for face in faces {
+        let tri = all[face.to_u64()]
+        lo = lo.min(tri.lo)
+        hi = hi.max(tri.hi)
+        centers_lo = centers_lo.min(tri.center)
+        centers_hi = centers_hi.max(tri.center)
+    }
+    ChunkBucket { faces:move faces, lo, hi, centers_lo, centers_hi }
+}
+
+priv fn ChunkBucket.width(b: ChunkBucket) -> f32 { b.hi.sub(b.lo).max_element() }
+
+priv fn ChunkBucket.key(b: ChunkBucket) -> [i64;4] {
+    let mid = b.lo.add(b.hi).scale(0.5f32).to_array()
+    let key = [0i64;4]
+    for i in 0u64..3u64 { key[i] = std.f64.round(mid[i].to_f64()*1000.0f64).to_i64() }
+    key[3u64] = b.faces[0u64].to_i64()
+    key
+}
+
+priv fn split_widest(mut buckets: Vec<ChunkBucket>, all: [ChunkTriangle]) -> bool {
+    let best = buckets.len()
+    let top = -1.0f32
+    let axis = 0u64
+    let mid = 0.0f32
+    for i in 0u64..buckets.len() {
+        let item = buckets[i]
+        let n = item.faces.len()
+        if item.frozen || n<2u64 { continue }
+        let span = item.width()
+        if !((span>48.0f32 && n>=1024u64) || (span>32.0f32 && n>=1536u64) || (n>16384u64 && span>20.0f32)) { continue }
+        let d = item.centers_hi.sub(item.centers_lo)
+        let k = if d.x>=d.y && d.x>=d.z { 0u64 } else if d.y>=d.z { 1u64 } else { 2u64 }
+        if d.to_array()[k]<=0.0001f32 { continue }
+        let score = span*std.f32.sqrt(n.to_f32())
+        if score>top {
+            best = i
+            top = score
+            axis = k
+            mid = 0.5f32*(item.centers_lo.to_array()[axis]+item.centers_hi.to_array()[axis])
+        }
+    }
+    if best==buckets.len() { return false }
+    let parent = buckets[best].width()
+    let left = Vec.with_capacity<u32>(buckets[best].faces.len()/2u64)
+    let right = Vec.with_capacity<u32>(buckets[best].faces.len()/2u64)
+    for face in buckets[best].faces {
+        if all[face.to_u64()].center.to_array()[axis]<mid { left.push(face) }
+        else { right.push(face) }
+    }
+    if left.is_empty() || right.is_empty() { buckets[best].frozen=true; return true }
+    let a = chunk_bucket(all,move left)
+    let b = chunk_bucket(all,move right)
+    if std.num.min(a.faces.len(),b.faces.len())<128u64 &&
+        pe_math.f32_max(a.width(),b.width())>=0.85f32*parent {
+        buckets[best].frozen=true
+        return true
+    }
+    buckets[best] = move a
+    buckets.push(move b)
+    true
+}
+
+fn plan_static_chunks(vertices: [art.ModelVertex], indices: [u32], fit: pe_math.Mat4, cap: u64) -> Vec<Vec<u32>> {
+    let n = indices.len()/3u64
+    if cap<=1u64 || n<CHUNK_MIN_TRIANGLES { return [] }
+    let positions = Vec.with_capacity<pe_math.Vec3>(vertices.len())
+    for v in vertices { positions.push(fit.transform_point3(pe_math.Vec3.from_array(v.pos))) }
+    let all = Vec.with_capacity<ChunkTriangle>(n)
+    let faces = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        let at = 3u64*i
+        let a = positions[indices[at].to_u64()]
+        let b = positions[indices[at+1u64].to_u64()]
+        let c = positions[indices[at+2u64].to_u64()]
+        all.push(ChunkTriangle {
+            lo:a.min(b).min(c), hi:a.max(b).max(c)
+            center:a.add(b).add(c).scale(1.0f32/3.0f32)
+        })
+        faces.push(i.to_u32())
+    }
+    let root = chunk_bucket(all.view_of(),move faces)
+    if root.width()<=CHUNK_MIN_EXTENT { return [] }
+    let buckets = Vec.new<ChunkBucket>()
+    buckets.push(move root)
+    while buckets.len()<cap && split_widest(mut buckets,all.view_of()) {}
+    if buckets.len()<2u64 { return [] }
+    buckets.sort_by(|a,b| {
+        let x = a.key()
+        let y = b.key()
+        for i in 0u64..4u64 {
+            if x[i]!=y[i] { break x[i].cmp(y[i]) }
+        } else { .Equal }
+    })
+    let result = Vec.with_capacity<Vec<u32>>(buckets.len())
+    for bucket in move buckets {
+        let ids = Vec.with_capacity<u32>(3u64*bucket.faces.len())
+        for face in bucket.faces {
+            for k in 0u64..3u64 { ids.push(indices[3u64*face.to_u64()+k]) }
+        }
+        result.push(move ids)
+    }
+    move result
+}

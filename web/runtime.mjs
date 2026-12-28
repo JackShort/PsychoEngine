@@ -796,7 +796,7 @@ async function start(data) {
   const boot = now()
   progress(.48,'Preparing the world')
   const terrain = planar?new Float32Array():g.terrain()
-  const initial = JSON.parse(g.hud())
+  const initial = JSON.parse(g.hud(false))
   const landmarks = source.scene.entities.filter(e=>e.components.Prop || e.components.Collider || e.components.Camera)
   const audioModule=source.game.play?.audio?.graphs||manifest.presentation?.audio?.graphs?module:undefined
   const mapping=interfacePack?resolveControls({},true):undefined
@@ -1108,7 +1108,7 @@ function streamUnseen(request){
 }
 function state(all=false,listener) {
   lastHud = g.tick()
-  const hud = JSON.parse(g.hud())
+  const hud = JSON.parse(g.hud(false))
   const events = JSON.parse(g.events(all ? 0 : eventsIndex))
   eventsIndex = all ? events.length : eventsIndex + events.length
   const receipts = hud.receipt?[hud.receipt]:[]

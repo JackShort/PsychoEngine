@@ -8,6 +8,7 @@ priv struct PreparedCookPiece {
     tress: Option<art.Tress>
     fine: ReducedMesh
     coarse: ReducedMesh
+    coarse_budget: u64
     combined: bool = false
     node_opt: Option<u64>
     skin_opt: Option<u64>
@@ -57,6 +58,7 @@ priv fn push_level_piece(
         import_reduce(fine_verts.view_of(), fine_idx.view_of(), targets, [],
             skin_opt is .Some(_), fin, levels, budget, false)?
     }
+    let coarse_budget = override ?? import_piece_budget(coarse_limit,count,cook.input_triangles)
     let coarse = if cook.atlas {
         if move atlas_low is .Some(low) {
             coarse_targets = move low.targets
@@ -66,7 +68,7 @@ priv fn push_level_piece(
         }
     } else {
         import_reduce(fine.vertices.view_of(), fine.indices.view_of(), targets, fine.source.view_of(),
-            skin_opt is .Some(_), fin, levels, override ?? import_piece_budget(coarse_limit, count, cook.input_triangles), true)?
+            skin_opt is .Some(_), fin, levels, coarse_budget, true)?
     }
     cook.coarse_error = pe_math.f32_max(cook.coarse_error, coarse.error)
     cook.use_detail = cook.use_detail || fine.indices.len() != coarse.indices.len() || grown_opt is .Some(_)
@@ -78,6 +80,7 @@ priv fn push_level_piece(
         if cook.batches.get_cloned(material) is .Some(at) {
             cook.prepared_pieces[at].fine.append(move fine)
             cook.prepared_pieces[at].coarse.append(move coarse)
+            cook.prepared_pieces[at].coarse_budget += coarse_budget
             cook.prepared_pieces[at].combined = true
             return
         }
@@ -86,7 +89,7 @@ priv fn push_level_piece(
     cook.prepared_pieces.push(PreparedCookPiece {
         targets: move raw_targets, coarse_targets: move coarse_targets, fine: move fine, coarse: move coarse, tress,
         node_opt, skin_opt, material: move fin, material_name: move slot_name,
-        grown: move grown_opt,
+        grown: move grown_opt, coarse_budget,
     })
 }
 
@@ -95,11 +98,13 @@ priv fn push_level_piece(
 priv fn finish_levels(
     move cook: LevelCook, levels: ImportLevels, move base_stream: art.VisualStream,
     move rig: world.Rig, move maps: Vec<Vec<u8>>, pixels: f32,
+    settings: std.json.Value, existing_fit: Option<pe_math.Mat4>,
 ) -> (art.ModelFile, u64, f32) fails { ImportError } {
     let merge_static = cook.merge_static && !cook.atlas
     let use_detail = cook.use_detail
     let welded = cook.welded
     let error = cook.coarse_error
+    let spatial = static_chunk_plan(cook,settings,existing_fit)?
     let prepared_pieces = move cook.prepared_pieces
     let fine_stream = art.VisualStream.new()
     if cook.merge_static { rig = world.Rig.none() }
@@ -108,9 +113,19 @@ priv fn finish_levels(
     }
     let pieces = Vec.with_capacity<art.Piece>(prepared_pieces.len() * 2u64)
     let detail_ranges = Vec.with_capacity<[u32; 2]>(prepared_pieces.len() * 2u64)
+    let slot = 0u64
     for pp in move prepared_pieces {
+        let cap = if slot<spatial.caps.len() { spatial.caps[slot] } else { 1u64 }
+        slot += 1u64
         if merge_static && pp.tress is .None && !pp.material.blend && pp.material.color[3u64] >= 1.0f32 {
             welded += weld_model_vertices(mut pp.fine.vertices, mut pp.fine.indices)
+            if cap>1u64 {
+                let groups = plan_static_chunks(pp.fine.vertices.view_of(),pp.fine.indices.view_of(),spatial.fit,cap)
+                if !groups.is_empty() {
+                    append_static_chunks(pp,move groups,levels,use_detail,mut base_stream,mut fine_stream,mut pieces,mut detail_ranges,mut error)?
+                    continue
+                }
+            }
             if pp.combined || pp.fine.indices.len() >= 3072u64 {
                 pp.fine.reorder()?
                 if pp.fine.indices.len() == pp.coarse.indices.len() {
@@ -346,7 +361,7 @@ fn rebuild_levels(
     let rig = std.mem.replace(mut mf.model.rig, world.Rig.none())
     let maps = std.mem.replace(mut mf.maps, Vec.new<Vec<u8>>())
     let (output, welded, error) = finish_levels(move cook, plan, move base, move rig,
-        move maps, mf.model.strand_pixels)?
+        move maps, mf.model.strand_pixels, settings, .Some(mo_correction(mf.model)))?
     output.model.correction = .Some(mo_correction(mf.model))
     mf.model = move output.model
     mf.stream = move output.stream

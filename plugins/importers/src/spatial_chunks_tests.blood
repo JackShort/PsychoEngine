@@ -1,0 +1,86 @@
+namespace pe_importers
+
+/// 80 by 80 squares over 120 metres. Boundary vertices have exactly one
+/// source index even where two independently culled chunks meet.
+priv fn spatial_grid() -> art.VisualStream {
+    let stream = art.VisualStream.new()
+    for z in 0u32..81u32 {
+        for x in 0u32..81u32 {
+            let v = art.ModelVertex.zeroed()
+            v.pos = [x.to_f32()*1.5f32,0.0f32,z.to_f32()*1.5f32]
+            v.normal[1u64] = 127i8
+            v.color = [255u8;4]
+            v.weights[0u64] = 255u8
+            stream.vertices.push(v)
+            if x<80u32 && z<80u32 {
+                let a = z*81u32+x
+                for offset in [0u32,81u32,1u32,1u32,81u32,82u32] { stream.indices.push(a+offset) }
+            }
+        }
+    }
+    move stream
+}
+
+priv fn spatial_model(text: str) -> art.ModelFile fails { ImportError } {
+    let .Ok(settings) = (try std.json.Value.parse(text)) else { fail .InvalidData { reason:"invalid test settings" } }
+    let levels = ImportLevels.read(settings)?
+    let source = spatial_grid()
+    let cook = LevelCook.new(true,12800u64)
+    push_level_piece(mut cook,levels,move source.vertices,move source.indices,[],.None,.None,
+        art.Finish {},.Some("ground"),.None,.None,.None)?
+    let (model,_,_) = finish_levels(move cook,levels,art.VisualStream.new(),world.Rig.none(),[],0.0f32,settings,.None)?
+    move model
+}
+
+test "spatial chunks share all boundary vertices and retain every triangle" {
+    let model = spatial_model("{\"triangles\":12800,\"coarseTriangles\":12800,\"clustered\":false}")?
+    assert model.model.pieces.len()>=8u64 && model.model.pieces.len()<=MAX_CHUNKS_PER_BATCH
+    assert model.model.detail is .None
+    assert model.stream.vertices.len()==81u64*81u64
+    assert model.stream.indices.len()==12800u64*3u64
+    let total = 0u64
+    for piece in model.model.pieces {
+        assert piece.first.to_u64()==total && piece.count>0u32 && piece.material_name==.Some("ground")
+        total += piece.count.to_u64()
+        assert piece.max[0u64]-piece.min[0u64]<=60.0f32
+        assert piece.max[2u64]-piece.min[2u64]<=60.0f32
+    }
+    assert total==model.stream.indices.len()
+    let bytes = model.write()
+    let checked = art.ModelFile.read(bytes.view_of())?
+    assert checked.model.pieces.len()==model.model.pieces.len()
+}
+
+test "spatial chunks respect fitted metres and explicit cluster ownership" {
+    let small = spatial_model("{\"triangles\":12800,\"coarseTriangles\":12800,\"fitWidth\":24}")?
+    assert small.model.pieces.len()==1u64
+    let explicit = spatial_model("{\"triangles\":12800,\"coarseTriangles\":12800,\"clustered\":true}")?
+    assert explicit.model.pieces.len()==1u64
+    let configured = spatial_model("{\"triangles\":12800,\"coarseTriangles\":12800,\"clustered\":{}}")?
+    assert configured.model.pieces.len()==1u64
+    let grid = spatial_grid()
+    let limited = plan_static_chunks(grid.vertices.view_of(),grid.indices.view_of(),pe_math.Mat4.identity(),3u64)
+    assert limited.len()==3u64 && limited==plan_static_chunks(grid.vertices.view_of(),grid.indices.view_of(),pe_math.Mat4.identity(),3u64)
+}
+
+test "spatial chunks budget independent resident and intermediate piece ranges" {
+    let file = spatial_model("{\"triangles\":12800,\"coarseTriangles\":1200,\"threshold\":90,\"levels\":[{\"triangles\":5200,\"below\":200}]}")?
+    let bytes = file.write()
+    let model = art.ModelFile.read(bytes.view_of())?
+    let n = model.model.pieces.len()
+    let .Some(fine) = model.model.detail else { assert false; return }
+    assert n>=8u64 && fine.ranges.len()==n && model.model.steps.len()==1u64 && model.model.steps[0u64].ranges.len()==n
+    let (near,middle,far) = (0u64,0u64,0u64)
+    for i in 0u64..n {
+        let a = fine.ranges[i]
+        let b = model.model.steps[0u64].ranges[i]
+        let c = model.model.pieces[i]
+        assert a[1u64]>0u32 && b[1u64]>0u32 && c.count>0u32
+        assert a[0u64].to_u64()==near && b[0u64].to_u64()==12800u64*3u64+middle && c.first.to_u64()==far
+        near += a[1u64].to_u64()
+        middle += b[1u64].to_u64()
+        far += c.count.to_u64()
+    }
+    assert near==12800u64*3u64 && near>middle && middle>far
+    assert model.detail.indices.len()==near+middle && model.stream.indices.len()==far
+}
