@@ -18,15 +18,22 @@ async function instantiate(module){
 // module. Messages wait, in order, until the rules are ready.
 export function afterRules(receive,failed,connected){
   let waiting
+  // The worker may sample a state before submitting its picture. Dispatch
+  // both together so an observer always sees a matching HUD and tick.
+  const deliver=message=>{
+    const {pictureState}=message.data
+    if(pictureState)receive({data:{type:'state',...pictureState}})
+    receive(message)
+  }
   return message=>{
     if(waiting){waiting.push(message);return}
-    if(message.data.type!=='world'){receive(message);return}
+    if(message.data.type!=='world'){deliver(message);return}
     waiting=[message]
     instantiate(message.data.player).then(()=>{
       connected?.(player)
       const list=waiting
       waiting=null
-      for(const m of list)try{receive(m)}catch(e){reportError(e)}
+      for(const m of list)try{deliver(m)}catch(e){reportError(e)}
     },failed)
   }
 }

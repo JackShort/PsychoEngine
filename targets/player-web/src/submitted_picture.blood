@@ -1,0 +1,116 @@
+/// The owner samples plugins, UI, listener and camera with the committed
+/// game still attached. Nothing consumed by finish_picture borrows the
+/// simulation. Adjacent fixed ticks can then run independently of drawing.
+namespace pe_player_web
+
+priv enum WebSubmittedPicture {
+    Finished { painter: u64, header: pe_gpu_abi.FrameHeader }
+    Ready { painter: u64, stage: pe_stage.StageSubmission, view: WebPictureView, cut: bool }
+}
+
+/// Consume every world borrow, including the collision mesh used by fabric,
+/// before allowing a worker to advance the game. Exposure layers and GPU
+/// inspectors that restore live state retain their ordinary synchronous path.
+priv fn WebScenePainter.sample_picture(
+    mut sp: WebScenePainter, handle: u64, g: WebGameSession, mut ui: WebUiSession,
+    alpha: f32, opts: str,
+) -> Result<WebSubmittedPicture, str> {
+    let sampled = sp.prepare_picture(g, mut ui, alpha, opts)?
+    match move sampled {
+        .Finished(header) => .Ok(.Finished { painter: handle, header: move header })
+        .Ready(view) => {
+            let play = g.run.state.play
+            if view.live.active || view.offline || sp.running.view_of()[0].directives.actors is .Some(_) {
+                let header = sp.finish_picture(play, mut ui, move view)?
+                return .Ok(.Finished { painter: handle, header: move header })
+            }
+            let cut = view.cut || (!view.standard && sp.scene_frames == 0u32)
+            let rs = sp.running.view_of_mut()
+            let stage = if view.standard {
+                rs[0].ticks = view.tick
+                rs[0].sample_camera(mut sp.keeper, play, view.alpha, view.seconds)?
+            } else {
+                apply_live_lens(mut rs[0], play, view.weather, view.eye, view.target, view.fov, view.roll, view.seconds)?
+                let how = pe_render.Onset { cut, relight: view.clear_gi, jitter: view.jitter }
+                rs[0].sample_resolved(mut sp.keeper, play, view.alpha, cut, how, !view.views.cameras.is_empty(), view.display)?
+            }
+            .Ok(.Ready { painter: handle, stage: move stage, view: move view, cut })
+        }
+    }
+}
+
+priv fn WebEffects.encode_sample(
+    mut effects: WebEffects, mut rs: pe_stage.RunningScene, mut keeper: pe_render.Keeper,
+    stage: pe_stage.StageSubmission, views: [pe_render.SeatLens], cut: bool,
+) -> Result<(), str> {
+    let _ = rs.encode_sample(mut keeper, stage, views,
+        { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+            effects.encode(point, ctx, mut e, mut d)
+        })?
+    effects.check()?
+    rs.painter.refresh_streamed_morphs(cut)
+    .Ok(())
+}
+
+priv fn WebScenePainter.show_picture(
+    mut sp: WebScenePainter, handle: u64, mut ui: WebUiSession, move packet: WebSubmittedPicture,
+) -> Result<pe_gpu_abi.FrameHeader, str> {
+    match move packet {
+        .Finished { painter, header } => {
+            if painter != handle { return .Err("picture belongs to another renderer") }
+            .Ok(move header)
+        }
+        .Ready { painter, stage, view, cut } => {
+            if painter != handle { return .Err("picture belongs to another renderer") }
+            let rs = sp.running.view_of_mut()
+            sp.effects.encode_sample(mut rs[0], mut sp.keeper, stage, view.views.cameras.view_of(), cut)?
+            sp.present_picture(mut ui, move view, .None)
+        }
+    }
+}
+
+@export("pe_gpu_stage_picture")
+pub fn pe_gpu_stage_picture(handle: u64, game: u64, alpha: f32, opts: [u8]) -> u64 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game) else { return 0 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(game, move gb) }
+    let sl = sb.view_of_mut()
+    let gl = gb.view_of()
+    let .Some(spb) = std.mem.take(mut sl[0].scene_painter) else { return 0 }
+    sl[0].attached_game = game
+    sl[0].tick = gl[0].run.state.tick
+    sl[0].time_seconds = sl[0].tick.to_f32() * (1.0f32 / 60.0f32)
+    sl[0].input.commit()
+    let status = {
+        let sp = spb.view_of_mut()
+        let ul = sl[0].ui.view_of_mut()
+        sp[0].sample_picture(handle, gl[0], mut ul[0], alpha, std.text.from_utf8_lossy(opts))
+    }
+    sl[0].scene_painter = .Some(move spb)
+    match move status {
+        .Err(why) => { sl[0].last_scene_err = move why; 0u64 }
+        .Ok(packet) => std.hot.box_new<std.Box<WebSubmittedPicture>>(std.Box.new(move packet))
+    }
+}
+
+@export("pe_gpu_draw_picture")
+pub fn pe_gpu_draw_picture(handle: u64, picture: u64, mut header: [u32]) -> u32 {
+    let .Some(pb) = std.hot.try_box_into_inner<std.Box<WebSubmittedPicture>>(picture) else { return 0 }
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0 }
+    let packet = pb.take()
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    let .Some(spb) = std.mem.take(mut sl[0].scene_painter) else { return 0 }
+    let status = {
+        let sp = spb.view_of_mut()
+        let ul = sl[0].ui.view_of_mut()
+        sp[0].show_picture(handle, mut ul[0], move packet)
+    }
+    sl[0].scene_painter = .Some(move spb)
+    match status {
+        .Err(why) => { sl[0].last_scene_err = move why; 0u32 }
+        .Ok(fh) => if fh.write_words(mut header) { 1u32 } else { 0u32 }
+    }
+}

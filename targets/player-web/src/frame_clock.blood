@@ -73,6 +73,12 @@ priv struct WebLookDelta {
 }
 
 priv struct WebFrameClock {
+    // Only already-due ticks may overlap drawing. Their exact fractional
+    // time belongs to the following submitted picture.
+    available: bool = false
+    overlap: bool = false
+    sent: bool = false
+    fraction: f64 = 0.0
     carry: f64
     committed: [f64; 2]
     pending: [f64; 2]
@@ -110,7 +116,22 @@ priv fn WebFrameClock.new() -> WebFrameClock {
 }
 
 priv fn WebFrameClock.begin(mut c: WebFrameClock, request: WebFrameInput) {
+    // Debit a submitted batch only once its accepted tick is known. A skipped
+    // surface, cancelled handoff or partial advance must leave the rest due.
+    if c.sent && request.tick > c.tick {
+        c.carry -= std.num.min<u32>(request.tick - c.tick, c.plan.steps).to_f64()
+        // The old pulse is fully visible after a completed worker step.
+        c.committed = [0.0, 0.0]
+    }
+    // This callback's pulse starts after any acknowledged batch. Count
+    // only steps consumed by this callback when interpolating that pulse.
     c.before = request.tick
+    c.sent = false
+    c.overlap = false
+    c.fraction = frame_bound(c.carry, 0.0, 1.0)
+    c.available = !request.stopping && !request.menu && !request.levels && !request.timeline &&
+        !request.worker && request.asynchronous && !request.stereo && !request.hold && !request.pulse &&
+        !request.ended && request.play && request.speed == 1.0
     c.plan = request.plan(mut c.carry)
     c.levels = request.levels
     c.timeline = request.timeline
@@ -126,7 +147,7 @@ priv fn WebFrameClock.commit(mut c: WebFrameClock, tick: u32, ended: bool, advan
     c.ended = ended
     c.depth = 0u32
     let paid = if tick > c.before { tick - c.before } else { 0u32 }
-    if c.plan.steps > 0u32 {
+    if !c.overlap && c.plan.steps > 0u32 {
         if c.levels {
             c.carry = if reset { 0.0 } else { c.carry - advanced.to_f64() }
         } else if c.plan.pipeline {
@@ -139,6 +160,21 @@ priv fn WebFrameClock.commit(mut c: WebFrameClock, tick: u32, ended: bool, advan
         }
     }
     if c.plan.predict && !c.plan.pipeline && !ended && c.asynchronous { c.depth = 4u32 }
+}
+
+/// The envelope is sampled before the worker advances. The input queue
+/// retires a sample only if this callback actually consumed it. For
+/// speculative work, the authoritative queue can choose a later free tick.
+priv fn WebFrameClock.input_tick(c: WebFrameClock, accepted: u32, recorded: u32) -> u32 {
+    if accepted <= c.before || !c.plan.controls || c.timeline || c.menu { return 0 }
+    if recorded > 0u32 { recorded } else { c.before + 1u32 }
+}
+
+@export("pe_frame_input_tick")
+pub fn pe_frame_input_tick(handle: u64, accepted: u32, recorded: u32) -> u32 {
+    let .Some(b) = std.hot.try_box_take<std.Box<WebFrameClock>>(handle) else { return 0 }
+    defer { std.hot.box_put<std.Box<WebFrameClock>>(handle, move b) }
+    b.view_of()[0].input_tick(accepted, recorded)
 }
 
 /// Submit a pulse once, then restore held inputs on the next free tick.
@@ -177,6 +213,7 @@ priv fn WebFrameClock.present(mut c: WebFrameClock, held: bool, time: f64, sampl
     c.fov_scale = frame_bound(fov_scale, 0.6, 1.5)
     c.reduced_motion = reduced_motion
     c.alpha = if std.f64.is_finite(sample_alpha) { sample_alpha }
+        else if c.overlap { c.fraction }
         else if c.plan.rate > 0.0 && !held && !c.ended { frame_bound(c.carry, 0.0, 1.0) }
         else { 1.0 }
     if std.f64.is_finite(sample_seconds) { return sample_seconds }
@@ -342,4 +379,128 @@ pub fn pe_frame_views(handle: u64, targets: bool, mut rows: [f64]) -> bool {
         }
     }
     true
+}
+
+/// The frame host uses the compiled answer only to choose which platform
+/// mailbox to service. Never send an unsampled guest or cross a stop tick.
+@export("pe_frame_overlap")
+pub fn pe_frame_overlap(clock: u64, game: u64) -> u32 {
+    let .Some(cb) = std.hot.try_box_take<std.Box<WebFrameClock>>(clock) else { return 0 }
+    defer { std.hot.box_put<std.Box<WebFrameClock>>(clock, move cb) }
+    let c = cb.view_of_mut()
+    if !c[0].available || c[0].plan.steps == 0 { return 0 }
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game) else { return 0 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(game, move gb) }
+    if !gb.view_of()[0].batchable() { return 0 }
+    c[0].reserve_batch()
+}
+
+/// Unlike speculative prediction, all of these ticks are already due. Bound
+/// the time covered by one input sample to a tenth of a second. Slower
+/// presentations can catch up without sending future ticks to the worker.
+priv fn WebFrameClock.reserve_batch(mut c: WebFrameClock) -> u32 {
+    c.plan.steps = std.num.min<u32>(6u32, c.plan.steps)
+    c.overlap = true
+    c.plan.steps
+}
+
+@export("pe_batch_open")
+pub fn pe_batch_open(owner: u64, clock: u64) -> u64 {
+    let .Some(cb) = std.hot.try_box_take<std.Box<WebFrameClock>>(clock) else { return 0 }
+    defer { std.hot.box_put<std.Box<WebFrameClock>>(clock, move cb) }
+    let c = cb.view_of_mut()
+    if !c[0].overlap || c[0].plan.steps == 0 { return 0 }
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(owner) else { return 0 }
+    let first = gb.view_of()[0].run.state.tick
+    if first != c[0].tick || !gb.view_of()[0].batchable() {
+        std.hot.box_put<std.Box<WebGameSession>>(owner, move gb)
+        return 0
+    }
+    let pending = WebTickBatch { owner, first, count: c[0].plan.steps, game: [] }
+    let .Ok(mail) = std.hot.try_box_new_shared<WebTickBatch>(move pending) else {
+        std.hot.box_put<std.Box<WebGameSession>>(owner, move gb)
+        return 0
+    }
+    let .Some(boxed) = std.hot.try_box_take<WebTickBatch>(mail) else {
+        std.hot.box_put<std.Box<WebGameSession>>(owner, move gb)
+        let _ = std.hot.try_box_drop<WebTickBatch>(mail)
+        return 0
+    }
+    boxed.game.push(move gb)
+    std.hot.box_put<WebTickBatch>(mail, move boxed)
+    c[0].overlap = false
+    c[0].sent = true
+    mail
+}
+
+test "Sampling and committing a live worker batch preserve interpolation and owed time" {
+    let c = WebFrameClock.new()
+    let r = WebFrameInput {
+        tick: 5u32, elapsed: 7.25 / 60.0, speed: 1.0, stopping: false, stop_tick: 0u32
+        hold: false, levels: false, timeline: false, menu: false, stereo: false
+        ended: false, worker: false, publish: false, asynchronous: true
+        play: true, input: true, pulse: false, live: false
+    }
+    let absent = std.f64.sqrt(-1.0)
+    c.carry = 0.25
+    c.begin(r)
+    assert c.available && c.reserve_batch() == 6u32
+    c.commit(5u32, false, 0u32, false)
+    assert c.present(false, 0.0, absent, absent, 1.0, false) == 4.25 / 60.0
+    assert c.alpha == 0.25 && c.carry == 7.5
+    assert c.input_tick(5u32, 6u32) == 0u32
+    assert c.input_tick(9u32, 0u32) == 6u32
+    assert c.input_tick(9u32, 12u32) == 12u32
+    // The surface was unavailable. No simulation owner changed hands.
+    r.elapsed = 0.0
+    c.begin(r)
+    assert c.carry == 7.5 && c.reserve_batch() == 6u32
+    c.commit(5u32, false, 0u32, false)
+    c.sent = true
+    // Only four of the submitted steps reached the authoritative session.
+    r.tick = 9u32
+    c.begin(r)
+    assert c.before == 9u32 && c.carry == 3.5 && c.reserve_batch() == 3u32
+    c.commit(9u32, false, 0u32, false)
+    c.sent = true
+    r.tick = 12u32
+    c.begin(r)
+    assert c.carry == 0.5 && c.fraction == 0.5 && c.plan.steps == 0u32
+    r.pulse = true
+    c.begin(r)
+    assert !c.available
+    r.pulse = false
+    r.stopping = true
+    c.begin(r)
+    assert !c.available
+}
+
+test "A fresh look pulse follows completed worker ticks without losing its preview" {
+    let r = WebFrameInput {
+        tick: 3u32, elapsed: 0.0, speed: 1.0, stopping: false, stop_tick: 0u32
+        hold: false, levels: false, timeline: false, menu: false, stereo: false
+        ended: false, worker: false, publish: false, asynchronous: true
+        play: true, input: true, pulse: true, live: false
+    }
+    let absent = std.f64.sqrt(-1.0)
+    for steps in [0u32, 1u32, 2u32] {
+        let c = WebFrameClock.new()
+        c.committed = [0.4, 0.2]
+        c.carry = 3.0
+        c.plan.steps = 3u32
+        c.sent = true
+        r.elapsed = (steps.to_f64() + 0.5) / 60.0
+        c.begin(r)
+        assert !c.available && c.plan.steps == steps
+        c.commit(3u32 + steps, false, 0u32, false)
+        let expected = if steps > 0u32 { 4u32 } else { 0u32 }
+        assert c.input_tick(3u32 + steps, 0u32) == expected
+        c.look(0u32, [0.8, -0.4])
+        let _ = c.present(false, 0.0, absent, absent, 1.0, false)
+        assert c.alpha == 0.5
+        let preview = c.preview(false, true, 1.0, 2.0)
+        if steps == 0u32 { assert preview == .Some([0.8, -0.8]) }
+        if steps == 1u32 { assert preview == .Some([0.4, -0.4]) }
+        if steps == 2u32 { assert preview is .None }
+    }
 }

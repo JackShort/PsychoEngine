@@ -230,7 +230,19 @@ pub fn RunningScene.settle(mut s: RunningScene, mut k: pe_render.Keeper, a: worl
     s.drawn(mut k, a, 1.0f32, true, false, .None, { _stage: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _gpu: pe_gpu_abi.GpuDevice => })
 }
 
-priv fn RunningScene.drawn(mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32, unseen: bool, seats: bool, lens: Option<world.Lens>, on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (), reduced_motion: bool = false, chosen: bool = false, draws_overlay: bool = false, camera_seconds: Option<f32> = .None) -> Result<gpu.Fence, str> {
+priv struct ResolvedCamera {
+    alpha: f32
+    cut: bool
+    how: pe_render.Onset
+    views: Vec<pe_render.SeatLens>
+    previous: Option<pe_render.Conditions>
+}
+
+priv fn RunningScene.resolve_camera(
+    mut s: RunningScene, a: world.Arcade, alpha: f32, unseen: bool, seats: bool,
+    lens: Option<world.Lens>, reduced_motion: bool, chosen: bool, draws_overlay: bool,
+    camera_seconds: Option<f32>,
+) -> Result<ResolvedCamera, str> {
     let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
     let seen = lens ?? a.camera.interpolated(a.previous_camera, t)
     let whole = std.u32.saturating_sub(s.ticks, 1u32)
@@ -276,11 +288,16 @@ priv fn RunningScene.drawn(mut s: RunningScene, mut k: pe_render.Keeper, a: worl
             if s.picture.now.streaks.x <= 0.0f32 { s.picture.now.streaks = streaks }
             s.picture.now.streaks.z = streaks.z
         }
-        let result = s.resolve_with_stages(mut k, a, t, cut, how, views.view_of(), s.options.shown, on_stage)
-        s.picture.now = saved
-        return result
+        return .Ok(ResolvedCamera { alpha: t, cut, how, views: move views, previous: .Some(saved) })
     }
-    s.resolve_with_stages(mut k, a, t, cut, how, views.view_of(), s.options.shown, on_stage)
+    .Ok(ResolvedCamera { alpha: t, cut, how, views: move views, previous: .None })
+}
+
+priv fn RunningScene.drawn(mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32, unseen: bool, seats: bool, lens: Option<world.Lens>, on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (), reduced_motion: bool = false, chosen: bool = false, draws_overlay: bool = false, camera_seconds: Option<f32> = .None) -> Result<gpu.Fence, str> {
+    let frame = s.resolve_camera(a, alpha, unseen, seats, lens, reduced_motion, chosen, draws_overlay, camera_seconds)?
+    let result = s.resolve_with_stages(mut k, a, frame.alpha, frame.cut, frame.how, frame.views.view_of(), s.options.shown, on_stage)
+    if frame.previous is .Some(previous) { s.picture.now = previous }
+    result
 }
 
 /// Draws a resolved lens from the game, editor or XR host. Projected overrides
@@ -320,16 +337,7 @@ pub fn RunningScene.resolve_with_stages(
     cut: bool, how: pe_render.Onset, views: [pe_render.SeatLens], display: [u32; 2],
     on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
 ) -> Result<gpu.Fence, str> {
-    // A preview is consumed once. A later capture or a failed device frame
-    // cannot compound its turn on the next camera.
-    let hands = std.mem.replace(mut s.xr_actors, pe_render.XrOverrides {})
-    let target = s.picture.lens.target
-    let pivot: Option<pe_math.Mat4> = .None
-    if s.picture.lens.look_preview.take() is .Some(preview) && views.is_empty() && !how.unseen {
-        let (turned, correction) = preview.apply(s.picture.lens.eye, target)?
-        s.picture.lens.target = turned
-        pivot = correction
-    }
+    let (target, pivot, hands) = s.prepare_hands(!views.is_empty(), how)?
     let result = if s.directives.actors is .Some(layers) {
         // The game and the next sample retain the original pose. The
         // presentation must also restore actors that stayed still between ticks.
@@ -353,6 +361,81 @@ priv fn RunningScene.draw_presented(
     pivot: Option<pe_math.Mat4>, hands: pe_render.XrOverrides,
     on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
 ) -> Result<gpu.Fence, str> {
+    s.sample_presented(mut k, a, t, cut, pivot, hands)?
+    s.encode_presented(mut k, cut, how, views, display, on_stage)
+}
+
+/// A split host samples one visible frame before dispatching the next
+/// authoritative game ticks. The painter retains its own prepared inputs.
+/// Neither the actor store nor the physics tree crosses the thread boundary.
+pub struct StageSubmission {
+    target: pe_math.Vec3
+    previous: Option<pe_render.Conditions> = .None
+    cut: bool
+    how: pe_render.Onset
+    display: [u32; 2]
+}
+
+priv fn RunningScene.prepare_hands(
+    mut s: RunningScene, has_views: bool, how: pe_render.Onset,
+) -> Result<(pe_math.Vec3, Option<pe_math.Mat4>, pe_render.XrOverrides), str> {
+    // A preview is consumed once. A later capture or a failed device frame
+    // cannot compound its turn on the next camera.
+    let hands = std.mem.replace(mut s.xr_actors, pe_render.XrOverrides {})
+    let target = s.picture.lens.target
+    let pivot: Option<pe_math.Mat4> = .None
+    if s.picture.lens.look_preview.take() is .Some(preview) && !has_views && !how.unseen {
+        let (turned, correction) = preview.apply(s.picture.lens.eye, target)?
+        s.picture.lens.target = turned
+        pivot = correction
+    }
+    .Ok((target, pivot, move hands))
+}
+
+/// Resolve the same single game camera used by draw_single_with_stages.
+pub fn RunningScene.sample_camera(
+    mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32,
+    camera_seconds: f32,
+) -> Result<StageSubmission, str> {
+    let camera = s.resolve_camera(a, alpha, false, false, .None, false, false, false, .Some(camera_seconds))?
+    match s.sample_resolved(mut k, a, camera.alpha, camera.cut, camera.how, false, s.options.shown) {
+        .Ok(plan) => { plan.previous = camera.previous; .Ok(move plan) }
+        .Err(why) => {
+            if camera.previous is .Some(previous) { s.picture.now = previous }
+            .Err(why)
+        }
+    }
+}
+
+/// Sample game-owned values into retained scene buffers. Layered film
+/// exposures keep the synchronous path so they can restore their actors.
+pub fn RunningScene.sample_resolved(
+    mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, t: f32,
+    cut: bool, how: pe_render.Onset, has_views: bool, display: [u32; 2],
+) -> Result<StageSubmission, str> {
+    if s.directives.actors is .Some(_) { return .Err("a layered exposure must restore its actor poses") }
+    let (target, pivot, hands) = s.prepare_hands(has_views, how)?
+    if s.sample_presented(mut k, a, t, cut, pivot, hands) is .Err(why) {
+        s.picture.lens.target = target
+        return .Err(why)
+    }
+    .Ok(StageSubmission { target, cut, how, display })
+}
+
+pub fn RunningScene.encode_sample(
+    mut s: RunningScene, mut k: pe_render.Keeper, plan: StageSubmission, views: [pe_render.SeatLens],
+    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+) -> Result<gpu.Fence, str> {
+    let result = s.encode_presented(mut k, plan.cut, plan.how, views, plan.display, on_stage)
+    s.picture.lens.target = plan.target
+    if plan.previous is .Some(previous) { s.picture.now = previous }
+    result
+}
+
+priv fn RunningScene.sample_presented(
+    mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, t: f32,
+    cut: bool, pivot: Option<pe_math.Mat4>, hands: pe_render.XrOverrides,
+) -> Result<(), str> {
     let seconds = s.picture.lens.seconds
     s.painter.sample_materials(a.runtime, t)
     sample_scene_lamps(mut s.painter, a, s.picture.lens.eye, pe_render.LampMoment { tick: s.ticks, alpha: t, whole: !s.picture.live }, hands)
@@ -365,6 +448,14 @@ priv fn RunningScene.draw_presented(
     s.decals.sample(a, s.ticks, t, mut s.picture.air, hands)
     s.sample_particles(mut k, a, t, s.motion.begin, hands)?
     s.motion.begin = .None
+    .Ok(())
+}
+
+priv fn RunningScene.encode_presented(
+    mut s: RunningScene, mut k: pe_render.Keeper, cut: bool, how: pe_render.Onset,
+    views: [pe_render.SeatLens], display: [u32; 2],
+    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+) -> Result<gpu.Fence, str> {
     let sent = s.painter.next_views_with_stages(mut k, mut s.picture, how, views, display, on_stage)?
     if !how.unseen {
         s.last_shown = .Some(s.ticks)
