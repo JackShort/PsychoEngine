@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-201. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-203. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,14 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-202 · Codex (Heralds of Destruction) · Recording budgets lose fractional duration and valid sounds
+
+Rust 0.2.2 crates/desktop/src/audio/mixer.rs uses an integer duration limit. Venom 0.2.0 packages/sound/src/playback.blood in the ER-178 branch makes the same assumption. Feed either compiled player an 80-frame PCM file at 8 kHz with a 0.005 second source budget. It plays despite exceeding the limit. A 40-recording manifest with a 32-file budget also stops the whole new player before it loads the permitted 32. Preserve deterministic admission, bounded I/O, source-specific limits and the game.budgets.assets diagnostic in the engine. Check compressed sources separately and verify the actual builds with tests/unit/pcm-source.mjs.
+
+### ER-201 · Codex (Heralds of Destruction) · Intermittent stereo peaks escape the live limiter
+
+Rust 0.2.2 crates/desktop/src/audio/dsp.rs and Venom 0.2.0 packages/sound/src/limiter.blood. The six-millisecond detector applies its current gain to an older, sometimes louder pair. Run the seeded IMA recording damage corpus in tests/unit/audio-stream.mjs through the compiled player at 48 kHz, with reverb at zero and a dialogue cue. Both local compiled players returned peaks up to 1.132384 on valid headers. Device conversion can hard clip or distort the stereo image. Put a linked ceiling on the delayed pair without changing normal levels or the offline master. Confirm impulse response, both channels, ordinary cues, the streaming corpus and the actual device path.
 
 ### ER-200 · Codex (Heralds of Destruction) · Linked Venom cloth skips detail and the batched GPU solver
 
