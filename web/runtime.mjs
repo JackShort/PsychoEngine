@@ -1082,7 +1082,8 @@ async function render(data) {
   // The page asked for this picture before it heard that the save is open.
   if (!renderer || suspended || data.opening&&!saveOpening.replay) { send('skip'); return }
   const before = now()
-  const plan=frameClock.begin(data,g.tick(),g.ended(),hold,levels,timeline,source.game.play,ticks,tickRuntime?.pe_cpu_async?.())
+  const worker=ticks?.can_predict(g)?ticks:null
+  const plan=frameClock.begin(data,g.tick(),g.ended(),hold,levels,timeline,source.game.play,worker,tickRuntime?.pe_cpu_async?.())
   const {rate,steps,predict,pipeline}=plan
   if(plan.cancelHold)hold=null
   if(!predict)ticks?.stop()

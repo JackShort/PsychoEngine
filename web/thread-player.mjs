@@ -138,6 +138,10 @@ export class PendingTick {
     this.blocked = null
   }
 
+  can_predict(g) {
+    return this.e.pe_tick_commands(g._handle, g.tick() + 1) !== -1n
+  }
+
   _valid(g) {
     const first = this.outstanding[0]
     if (!this.job || this.game !== g || this.tick !== g.tick()) return false

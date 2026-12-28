@@ -380,6 +380,29 @@ with wasm_stage.build(project, project / "db", project / sys.argv[1], False,
             time.sleep(.01)
         self.fail("staged compiler did not start")
 
+    def test_linked_thread_compiler_cache_stays_outside_private_checkout(self):
+        # The compiler accepts a local --db, but rejects a local object
+        # cache. Stop at the compiler boundary to check both actual paths.
+        for suffix in (".py", ".ll"):
+            (self.base / "scripts" / ("wasm_threads" + suffix)).touch()
+        database = (self.base / "db").resolve()
+        paths = {}
+
+        def compiler(command, stage):
+            paths["stage"] = stage.resolve()
+            paths["db"] = Path(command[command.index("--db") + 1]).resolve()
+            paths["objects"] = Path(os.environ["BLOOD_CACHE_DIR"]).resolve()
+            raise InterruptedError
+
+        env = {"PE_LINK_GAME": "fixture", "BLOOD_CC": "clang", "BLOOD_WASM_LD": "wasm-ld"}
+        with mock.patch.dict(os.environ, env), mock.patch("link_game.configured"), \
+                mock.patch.object(wasm_stage, "run", compiler), self.assertRaises(InterruptedError):
+            wasm_stage.build(self.base, database, self.base / "player", True, ["venom"])
+        self.assertTrue(paths["db"].is_relative_to(paths["stage"]))
+        self.assertFalse(paths["objects"].is_relative_to(paths["stage"]))
+        self.assertEqual(paths["objects"].parent, database)
+        self.assertFalse(paths["stage"].exists())
+
     def test_parallel_builds_see_their_own_checkout(self):
         first = self.launch("first")
         stage = self.running_stage()
