@@ -247,26 +247,7 @@ pub struct LumpGroup {
     pub quiet: u32
 }
 
-pub fn LumpGroup.duplicate(g: LumpGroup) -> LumpGroup {
-    let ps = Vec.with_capacity<u32>(g.parts.len())
-    for i in 0u64..g.parts.len() { ps.push(g.parts[i]) }
-    LumpGroup {
-        id: g.id
-        parts: move ps
-        pivot: g.pivot
-        at: g.at
-        was: g.was
-        mark: g.mark
-        speed: g.speed
-        spin: g.spin
-        solid: g.solid
-        free: g.free
-        thrown: g.thrown
-        submerged: g.submerged
-        age: g.age
-        quiet: g.quiet
-    }
-}
+pub fn LumpGroup.duplicate(g: LumpGroup) -> LumpGroup { g.clone() }
 
 priv fn u32_hex8(v: u32) -> str {
     let digits = "0123456789abcdef"
@@ -385,47 +366,7 @@ pub fn Wreck.new(t: WreckTable) -> Wreck {
     }
 }
 
-pub fn Wreck.duplicate(w: Wreck) -> Wreck {
-    let worn = Vec.with_capacity<f32>(w.worn.len())
-    for i in 0u64..w.worn.len() { worn.push(w.worn[i]) }
-    let place = Vec.with_capacity<Place>(w.place.len())
-    for i in 0u64..w.place.len() { place.push(w.place[i]) }
-    let cut = w.cut.duplicate()
-    let lies = Vec.with_capacity<PartMotionEntry>(w.lies.len())
-    for i in 0u64..w.lies.len() { lies.push(w.lies[i]) }
-    let groups = Vec.with_capacity<LumpGroup>(w.groups.len())
-    for i in 0u64..w.groups.len() { groups.push(w.groups[i].duplicate()) }
-    let heaps = Vec.with_capacity<Heap>(w.heaps.len())
-    for i in 0u64..w.heaps.len() { heaps.push(w.heaps[i]) }
-    let holes = Vec.with_capacity<HoleEntry>(w.holes.len())
-    for i in 0u64..w.holes.len() { holes.push(w.holes[i]) }
-    let anchors = Vec.with_capacity<PartBoolEntry>(w.anchors.len())
-    for i in 0u64..w.anchors.len() { anchors.push(w.anchors[i]) }
-    let rest_age = Vec.with_capacity<PartU32Entry>(w.rest_age.len())
-    for i in 0u64..w.rest_age.len() { rest_age.push(w.rest_age[i]) }
-    Wreck {
-        worn: move worn
-        place: move place
-        cut: move cut
-        lies: move lies
-        groups: move groups
-        heaps: move heaps
-        next: w.next
-        version: w.version
-        seen: w.seen
-        broken: w.broken
-        falling: w.falling
-        unsure: w.unsure
-        reshape: w.reshape
-        holes: move holes
-        anchors: move anchors
-        rest_age: move rest_age
-        cause: w.cause
-        changing: w.changing
-        edit_epoch: w.edit_epoch
-        solid_gen: w.solid_gen
-    }
-}
+pub fn Wreck.duplicate(w: Wreck) -> Wreck { w.clone() }
 
 @inline
 pub fn Wreck.shares(a: Wreck, b: Wreck) -> bool {
@@ -2244,12 +2185,29 @@ pub fn wreck_ensure_heap_solids(mut w: Wreck, def: WreckDef) {
 
 pub fn wreck_solid_body(w: Wreck, def: WreckDef) -> Option<BodyDef> {
     let t = def.table
-    let total_pts: u64 = 0u64
-    for i in 0u64..t.parts.len() { total_pts += t.parts[i].points.len() }
+    // The box fallback is decided by all source parts. Reserve buffers
+    // for the parts and rubble that actually take part in collision.
+    let total_pts = 0u64
+    let live_pts = 0u64
+    let live_tris = 0u64
+    let live_parts = 0u64
+    for i in 0u64..t.parts.len() {
+        total_pts += t.parts[i].points.len()
+        if w.place[i] is .Stands || w.place[i] is .Rests {
+            live_pts += t.parts[i].points.len()
+            live_tris += t.parts[i].triangles.len()
+            live_parts += 1u64
+        }
+    }
     let use_boxes = total_pts > WRECK_MOST_POINTS
-    let vertices = Vec.new<[f32; 3]>()
-    let triangles = Vec.new<[u16; 3]>()
-    let sections = Vec.new<u16>()
+    if use_boxes { live_pts = live_parts * 8u64; live_tris = live_parts * 12u64 }
+    for h in w.heaps {
+        if h.holds >= 0.1f32 { live_pts += 9u64; live_tris += 8u64 }
+    }
+    let vertices = Vec.with_capacity<[f32; 3]>(std.num.min(live_pts, 65535u64))
+    let faces = std.num.min(live_tris, 131072u64)
+    let triangles = Vec.with_capacity<[u16; 3]>(faces)
+    let sections = Vec.with_capacity<u16>(faces)
     let quads: [[u64; 4]; 6] = [
         [0u64, 4u64, 6u64, 2u64], [1u64, 3u64, 7u64, 5u64], [0u64, 1u64, 5u64, 4u64],
         [2u64, 6u64, 7u64, 3u64], [0u64, 2u64, 3u64, 1u64], [4u64, 5u64, 7u64, 6u64],
@@ -2288,7 +2246,17 @@ pub fn wreck_solid_body(w: Wreck, def: WreckDef) -> Option<BodyDef> {
                 sections.push(i.to_u16())
             }
         } else {
-            for pi in 0u64..p.points.len() { vertices.push(at.at(p.points[pi])) }
+            // Standing pieces are already in the model frame. The final
+            // first-use compaction below canonicalizes signed zeroes.
+            if w.place[i] is .Stands { vertices.append_copy(p.points) }
+            else {
+                let offset = at.way()
+                let turn = at.turn()
+                for point in p.points {
+                    let local = pe_math.Vec3.from_array(point).as_dvec3()
+                    vertices.push(offset.add(turn.mul_vec3(local)).as_vec3().to_array())
+                }
+            }
             let f16 = first.to_u16()
             for ti in 0u64..p.triangles.len() {
                 let tr = p.triangles[ti]
@@ -3024,8 +2992,9 @@ pub fn Wrecks.before<B: WreckBodies, P: WreckStands, G: WreckLand>(
         }
         w.live.rows[i].wreck.touch()
         wreck_wake(mut w.live.rows[i].wreck, id, def, base, land, tick, mut w.log, room)
-        for gi in 0u64..w.live.rows[i].wreck.groups.len() {
-            let g = w.live.rows[i].wreck.groups[gi].duplicate()
+        // The group owns a list of parts. Activation changes only the
+        // flags, and the surrounding transaction already holds a checkpoint.
+        for g in mut w.live.rows[i].wreck.groups {
             let dx = g.at.t[0u64] - g.pivot[0u64]
             let dy = g.at.t[1u64] - g.pivot[1u64]
             let dz = g.at.t[2u64] - g.pivot[2u64]
@@ -3057,7 +3026,6 @@ pub fn Wrecks.before<B: WreckBodies, P: WreckStands, G: WreckLand>(
                     owner: id.clone(), id: move name, body: wreck_lump_body(def, g), at: base.after(g.at), speed: g.speed, spin: g.spin
                 })
             }
-            w.live.rows[i].wreck.groups[gi] = move g
         }
         // A piece that woke leaves a hole
         let reshape = w.live.rows[i].wreck.reshape

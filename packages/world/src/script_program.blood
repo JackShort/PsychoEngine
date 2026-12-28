@@ -261,6 +261,14 @@ priv fn normalize_hits_array_json(hits_json: str) -> str {
 /// (with `other_a/b`, `part_a/b`, and `surface_a/b` terms), single- and multi-seat controls,
 /// all 16 `VALUE_*` areas, markers, people, and deciding actors.
 pub fn Arcade.fill_script_seen_full<S>(a: Arcade, mut run: ScriptRun<S>, tick: u32, seat: u8, mut seen: ScriptSeen) {
+    a.read_script_frame(mut run, tick, seat, mut seen, false)
+}
+
+priv fn Arcade.read_script_frame<S>(
+    a: Arcade, mut run: ScriptRun<S>, tick: u32, seat: u8, mut seen: ScriptSeen, adjacent: bool,
+) {
+    let reuse = adjacent && seen.tick > 0u32 && tick > seen.tick && tick - seen.tick == 1u32
+        && seen.poses.len() == run.plan.actors.len() && a.poses.kept_order()
     seen.tick = tick
     seen.seat = seat.to_u32()
     let n = run.plan.actors.len()
@@ -274,7 +282,7 @@ pub fn Arcade.fill_script_seen_full<S>(a: Arcade, mut run: ScriptRun<S>, tick: u
     // the name as well for streamed levels, pools and partial scenes.
     for i in 0u64..n {
         seen.stirs[i] = false
-        seen.parts[i] = 0u32
+        seen.parts[i] = if reuse { seen.parts[i] & (pe.ACTOR_LIGHT | pe.ACTOR_EMITTER) } else { 0u32 }
     }
     for place in 0u64..a.poses.len() {
         let .Some(id) = a.poses.key_at(place) else { continue }
@@ -283,6 +291,11 @@ pub fn Arcade.fill_script_seen_full<S>(a: Arcade, mut run: ScriptRun<S>, tick: u
             else if run.plan.names.get_cloned(id) is .Some(idx) { idx.to_u64() }
             else { continue }
         let .Some(p) = a.poses.val_at_view(place) else { continue }
+        if reuse && a.poses.clock_only(place) {
+            seen.looks[i].seconds = p.seconds
+            continue
+        }
+        seen.parts[i] = 0u32
         let next_pose = pe.Pose { translation: p.at.translation, rotation: p.at.rotation, scale: p.at.scale }
         seen.stirs[i] = seen.poses[i] != next_pose
         seen.poses[i] = next_pose
@@ -698,6 +711,12 @@ priv fn apply_set_row_into_change(r: pe.CommandRow, changes: ScriptChanges, mut 
     .Ok(())
 }
 
+priv fn Arcade.command_actor(a: Arcade, row: u64, id: str) -> Option<u64> {
+    if a.poses.actor_count() == a.sdk.actors.len() && a.poses.actor_at_row(row, id) is .Some(i)
+        && a.sdk.actors[i].id == id { return .Some(i) }
+    a.actor_index(id)
+}
+
 /// Applies ALL validated `ScriptChanges` rows onto `Arcade` following `docs/scripts-in-the-world.md` Section 4:
 /// - `changes.log` (`entity.spawn`, `entity.destroy`, `message.sent`, `timer.cancelled`) emitted before `OP_EVENT`
 /// - `OP_SPAWN` resets actor pose/life (`poses.begin_life`) & body/visual state
@@ -730,7 +749,7 @@ pub fn Arcade.apply_script_changes_full(
             let idx = r.target.index.to_u64()
             if idx < plan.actors.len() {
                 let sa = plan.actors[idx]
-                if a.actor_index(sa.id) is .Some(ai) {
+                if a.command_actor(idx, sa.id) is .Some(ai) {
                     a.sdk.actors[ai].active = true
                     a.sdk.actors[ai].visible = sa.visible
                     a.sdk.actors[ai].generation = r.target.generation
@@ -756,7 +775,7 @@ pub fn Arcade.apply_script_changes_full(
             let idx = r.target.index.to_u64()
             if idx < plan.actors.len() {
                 let sa = plan.actors[idx]
-                if a.actor_index(sa.id) is .Some(ai) {
+                if a.command_actor(idx, sa.id) is .Some(ai) {
                     a.sdk.actors[ai].active = false
                     a.sdk.actors[ai].visible = false
                     let ch = ActorChange.none()
@@ -777,7 +796,7 @@ pub fn Arcade.apply_script_changes_full(
                 continue
             }
             let id = plan.actors[idx].id
-            let .Some(ai) = a.actor_index(id) else { return .Err("unknown actor ${id}") }
+            let .Some(ai) = a.command_actor(idx, id) else { return .Err("unknown actor ${id}") }
             let ch = ActorChange.none()
             while ri < nrows && changes.rows[ri].op == pe.OP_SET && changes.rows[ri].target.index == target_idx {
                 apply_set_row_into_change(changes.rows[ri], changes, mut ch)?
@@ -990,6 +1009,8 @@ pub struct CompiledProgramModule<S> {
     /// Zero only for externally supplied envelopes with arbitrary key order.
     saved_root_len: u64 = 0u64
     pre_tick: Option<ScriptKept>
+    // Only the transaction which filled the previous view can reuse it.
+    seen_committed: bool = false
 }
 
 /// Starts a compiled typed `pe.Frame` `GameplayModule` for `project`, `program`, and plugin `methods`.
@@ -1068,7 +1089,9 @@ pub fn CompiledProgramModule.step_with_plugins<S: pe.Program, P: PluginSet + std
     }
 
     m.run.measure_calls = a.metrics.enabled
-    a.fill_script_seen_full(mut m.run, tick, seat, mut m.seen)
+    let adjacent = m.seen_committed
+    m.seen_committed = false
+    a.read_script_frame(mut m.run, tick, seat, mut m.seen, adjacent)
     let arc_in = std.mem.replace(mut a, Arcade.bare(Physics.default(), Terrain.default(), -1000.0f32, SdkStore.new("")))
     let dummy_plugins = PluginSet.placeholder(plugins)
     let plug_in = std.mem.replace(mut plugins, move dummy_plugins)
@@ -1123,6 +1146,7 @@ pub fn CompiledProgramModule.reload<S: pe.Program, P: PluginSet + std.Storable>(
     seat: u8,
     seed: u32,
 ) -> Result<(), str> {
+    m.seen_committed = false
     let plan = ScriptPlan.from_project_full(project)?
     let old_pre = std.mem.replace(mut m.pre_tick, .None)
     if move old_pre is .Some(pk) { m.run.forget(pk) }
@@ -1215,6 +1239,7 @@ impl<S: pe.Program + ProgramFork> GameplayModule for CompiledProgramModule<S> {
     }
 
     fn restore_state_json(mut m: CompiledProgramModule<S>, json: str) -> Result<(), ScriptError> {
+        m.seen_committed = false
         let trimmed = json.trim()
         if trimmed.is_empty() || trimmed == "{}" { return .Ok(()) }
         let old_pre = std.mem.replace(mut m.pre_tick, .None)
@@ -1274,6 +1299,7 @@ impl<S: pe.Program + ProgramFork> GameplayModule for CompiledProgramModule<S> {
     }
 
     fn on_reset_seed(mut m: CompiledProgramModule<S>, seed: u32) {
+        m.seen_committed = false
         m.run.set_seed(seed)
     }
 

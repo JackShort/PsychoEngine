@@ -651,7 +651,10 @@ priv fn ScriptRun.gather<P: pe.Program>(mut r: ScriptRun<P>, call: pe.CallRow, o
     let births = false
     let plain = base == 0u32 && first == 0u32 && late == 0u32 && r.rows.len() == 0u64
     let out: Vec<pe.CommandRow> = if plain { Vec.new<pe.CommandRow>() } else { std.mem.take(mut r.rows) }
-    for row in rows {
+    // The first call starts at owner and data offset zero. Compact any
+    // accounting rows in place, keeping the original command allocation.
+    for at in 0u64..rows.len() {
+        let row = rows[at]
         if row.op == pe.OP_COST {
             steps += row.number.to_u64() + (row.field.to_u64() << 32)
             continue
@@ -666,6 +669,11 @@ priv fn ScriptRun.gather<P: pe.Program>(mut r: ScriptRun<P>, call: pe.CallRow, o
         }
         if late != 0u32 && !is_final(row.op) { return .Some("retirement accepts only final events, messages or cues") }
         if row.op == pe.OP_SPAWN { births = true }
+        if plain {
+            if at != count { rows[count] = row }
+            count += 1u64
+            continue
+        }
         let one = row
         one.owner = first + row.owner
         one.call = row.call | (if row.flags & pe.ROW_DIRECT != 0u32 { 0u32 } else { late })
@@ -674,10 +682,11 @@ priv fn ScriptRun.gather<P: pe.Program>(mut r: ScriptRun<P>, call: pe.CallRow, o
         out.push(one)
         count += 1u64
     }
+    if plain { rows.truncate(count) }
     if births {
         if r.take_free(rows, data.view_of()) is .Some(e) { return .Some(e) }
     }
-    r.rows = move out
+    r.rows = if plain { move rows } else { move out }
     if base == 0u32 { r.data = move data } else { r.data.push_bytes(data.view_of()) }
     let owner = if !r.measure_calls { "" } else if owners.len() != 1u64 { "batch" } else { r.plan.owner_name(r.replies[first.to_u64()]) }
     r.costs.push(ScriptCost {
@@ -736,6 +745,10 @@ priv fn ScriptRun.failure<P>(r: ScriptRun<P>, call: pe.CallRow, owners: pe.Span,
 
 /// Bring the commands of every owner together, in the order in which the owners ran.
 priv fn ScriptRun.grouped<P>(mut r: ScriptRun<P>) -> Vec<OwnerRows> {
+    if r.replies.len() == 1u64 {
+        let only = for row in r.rows { if row.owner != 0u32 { break false } } else { true }
+        if only { return [OwnerRows { owner: r.replies[0u64], rows: pe.Span { from: 0u32, to: r.rows.len().to_u32() } }] }
+    }
     // A finalizer speaks for an owner that ran before, so its commands go to that one.
     let place = Vec.filled<u32>(r.plan.bindings.len() + 1u64, pe.NONE)
     let groups: Vec<OwnerRows> = []
