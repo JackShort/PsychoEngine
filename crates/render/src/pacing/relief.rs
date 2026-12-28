@@ -1,7 +1,6 @@
-//! What automatic resolution turns off once the scale is at its floor, ported
-//! from `QualityController` in `web/resolution.mjs`. The least noticeable
-//! step comes first, and each one adds to those before it.
-use crate::pacing::round2;
+//! Automatic shading relief shared by desktop and browser. The least
+//! noticeable change goes first and each step includes those before it.
+use super::round2;
 use serde_json::{Map, Value, json};
 
 struct Step {
@@ -23,7 +22,7 @@ const LOW: &[Step] = &[
     Step { label: "no-ambient-occlusion", off: &["ambientOcclusion"] },
 ];
 /// Take a step once the GPU needs this many times its budget.
-const DEMOTE: f64 = 1.8;
+pub(super) const DEMOTE: f64 = 1.8;
 /// Pictures come late once they take this many times what they should.
 const LATE: f64 = 1.03;
 /// And the GPU is why if it works for this share of that time.
@@ -103,11 +102,16 @@ impl Relief {
     }
     /// For a window at the floor. Returns the change it leads to.
     pub fn evaluate(&mut self, w: &Window) -> Option<Value> {
+        self.evaluate_with(w, DEMOTE, DEMOTE_WINDOWS, PROMOTE_WINDOWS)
+    }
+    pub(super) fn tier(&self) -> usize { self.step }
+    pub(super) fn max_tier(&self) -> usize { self.steps.len() - 1 }
+    pub(super) fn evaluate_with(&mut self, w: &Window, ratio: f64, slow: u32, fast: u32) -> Option<Value> {
         let Some(p90) = w.p90 else {
             self.reset_window();
             return None;
         };
-        let demote = w.gpu_budget * DEMOTE;
+        let demote = w.gpu_budget * ratio;
         let mut promote = (w.gpu_budget * 0.65).min(w.interval * 0.88);
         if self.lines.fewer && self.step == 0 {
             if let Some((before, now)) = self.lines.before.take().zip(w.p50) {
@@ -132,16 +136,16 @@ impl Relief {
             self.reset_window();
         }
         let from = self.step;
-        let reason = if self.slow >= DEMOTE_WINDOWS && to_fewer {
+        let reason = if self.slow >= slow && to_fewer {
             self.lines = Lines { allowed: true, fewer: true, before: w.p50, gain: None };
             "gpu relief"
-        } else if self.slow >= DEMOTE_WINDOWS && self.step + 1 < self.steps.len() {
+        } else if self.slow >= slow && self.step + 1 < self.steps.len() {
             self.step += 1;
             "gpu relief"
-        } else if self.fast >= PROMOTE_WINDOWS && self.step > 0 {
+        } else if self.fast >= fast && self.step > 0 {
             self.step -= 1;
             "relief headroom"
-        } else if self.fast >= PROMOTE_WINDOWS {
+        } else if self.fast >= fast {
             self.lines = Lines { allowed: true, ..Lines::default() };
             "relief headroom"
         } else {

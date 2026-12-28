@@ -9,7 +9,7 @@ let rendererOptions
 let antiAliasing='tsr'
 let timeline=null
 let coarseMaterials, skyMap, materialRequests=[]
-let controlKey=null, cutTick=-1, viewCutTick=-1, rttCutTick=-1, shownTick=-1, interfacePack=null, lastUiStatic=null, layout=null, remap={}
+let frameClock, streamPolicy, controlKey=null, shownTick=-1, interfacePack=null, lastUiStatic=null, layout=null, remap={}
 let levelCatalog=null,levelTerrain=null,levels=null,cellFeed=null,levelPrefix='',streamAbort=new AbortController(),rebuildLevel=false,levelHeld=false
 let nextTile=0,program
 let CameraController
@@ -31,24 +31,14 @@ function seatViews(data,sample,alpha,missed){
   // The planar renderer draws one camera.
   if(sample||data.camera||data.menu||!source.game.play||!g.game_views||!renderer.viewLayout)return []
   const views=JSON.parse(g.game_views(alpha,width,height))
-  const fresh=viewCutTick!==g.tick()
-  if(views.some(v=>v.cut)&&fresh)viewCutTick=g.tick()
-  for(const [i,v] of views.entries()){
-    v.fov=normal(v.fov*normal(data.fovScale??1,.6,1.5),5,155)
-    if(data.reducedMotion)v.roll=0
-    v.cut=v.cut&&fresh||!!missed?.views?.includes(i)
-  }
-  return views
+  return frameClock.views(views,missed?.views)
 }
 function renderTargetViews(alpha,missed){
   if(!source.game.play||typeof g.game_render_targets!=='function'||!renderer.viewLayout)return null
   const rtt=JSON.parse(g.game_render_targets(alpha))
   const keys=Object.keys(rtt)
   if(!keys.length)return null
-  const fresh=rttCutTick!==g.tick()
-  if(fresh&&keys.some(k=>rtt[k].cut))rttCutTick=g.tick()
-  for(const k of keys)rtt[k].cut=Boolean(rtt[k].cut)&&fresh||!!missed?.targets?.includes(k)
-  return rtt
+  return frameClock.views(rtt,missed?.targets,keys)
 }
 // Headset eyes for this frame, or null. The planar renderer draws one camera.
 let stereoRefused=false,stereoCopy=null
@@ -126,7 +116,7 @@ function startDecoder(){
 // renderer's block format. Background and virtual work need the decoder.
 // `edge` drops the levels finer than it from a material packet.
 function maxDecoders(){
-   return reduced()?1:Math.min(8,Math.max(2,(globalThis.navigator?.hardwareConcurrency||4)>>1))
+   return streamPolicy.e.pe_stream_decoders(reduced(),globalThis.navigator?.hardwareConcurrency||4)
 }
 function prepare(bytes,background=false,virtual=null,edge=undefined){
    let decoder=decoders.find(d=>!d.jobs.size)
@@ -170,10 +160,10 @@ class VirtualPages{
     for(let i=0;i+4<requests.length;i+=5){
       const [slot,level,x,y,mask]=requests.subarray?requests.subarray(i,i+5):requests.slice(i,i+5)
       const name=VirtualPages.file(slot,level,x,y)
-      if(this.pending.has(name)||this.failed.has(name))continue
       const bytes=this.cache.get(name)
-      if(bytes){
-        if(this.decoding>=this.decodes())continue
+      const action=streamPolicy.e.pe_stream_tile(this.pending.has(name),this.failed.has(name),
+        !!bytes,this.loading,this.fetches,this.decoding,this.decodes())
+      if(action===2){
         // Most recently used last.
         this.cache.delete(name);this.cache.set(name,bytes)
         this.stats.hits++
@@ -185,7 +175,7 @@ class VirtualPages{
           this.ready.push({slot,name,packet})
         },()=>{if(generation===this.generation){this.failed.add(name);this.pending.delete(name);this.stats.failed++}})
           .finally(()=>{if(generation===this.generation)this.decoding--})
-      }else if(this.loading<this.fetches){
+      }else if(action===1){
         this.pending.add(name);this.loading++;this.stats.requested++
         this.fetch(name).then(data=>{
           if(generation!==this.generation)return
@@ -198,8 +188,9 @@ class VirtualPages{
   }
   store(name,data){
     this.cache.set(name,data);this.cached+=data.byteLength
+    let drop=this.cached>this.limit?streamPolicy.evict(this.cache,this.cached,this.limit):0
     for(const [old,bytes] of this.cache){
-      if(this.cached<=this.limit)break
+      if(!drop--)break
       this.cache.delete(old);this.cached-=bytes.byteLength
     }
     this.stats.peakCached=Math.max(this.stats.peakCached,this.cached)
@@ -286,7 +277,7 @@ async function openSave(data,replay){
   } catch(e) { send('invalid',{id,request,reason:message(e)}) }
   finally{if(mine)replay.free()}
 }
-let eventsIndex = 0, lastHud = -90, carry = 0, lastCommittedLook = [0, 0], mustRefresh = true, suspended = false
+let eventsIndex = 0, lastHud = -90, mustRefresh = true, suspended = false
 let opened = false // Whether `ready` was sent.
 let recoveryCount = 0, lastLoss = -Infinity, activeLoads = 0, activePages = 0, loadGeneration = 0, backgroundRequest = false
 // Slot and edge of the material maps among the active loads.
@@ -443,7 +434,7 @@ function publishLevel(bundle,game,kept=false){
       queueMaterials(renderer.residentMaterials?.())
     }
   }
-  mustRefresh=true;rebuildLevel=true;levelHeld=false;cutTick=-1;viewCutTick=-1;rttCutTick=-1;shownTick=-1;controlKey=null
+  mustRefresh=true;rebuildLevel=true;levelHeld=false;frameClock.reset(true);shownTick=-1;controlKey=null
 }
 async function navigate(mutate,beforeCommit){
   if(levels)g=await levels.navigate(g,renderer,mutate,beforeCommit)
@@ -593,104 +584,26 @@ function lostPage(id,file,url,e){
   recordDetailFailure(`mesh:${id}`, {kind:'mesh', id, name:file.name+'.mesh', url, reason:message(e)}, 'Detail unavailable. Keeping distant scenery.')
 }
 function queueMaterials(resident){
-  const edge=reduced()?256:512
-  const layers=scenery.materials||[]
-  materialRequests=[]
   detailJobs.clear()
-  backgroundRequest=!!(skyMap?.length && !reduced() && scenery.backgroundWidth)
-  for(const layer of layers){
-    if(!(resident?.[layer.slot]>=edge))
-      materialRequests.push({slot:layer.slot,edge,extra:false,flags:layer.flags,early:layer.loadEarly})
-  }
-  // Ties go to the earlier request, so a colour map precedes the relief map
-  // over it wherever pooling put their slots.
-  const relief=new Set(layers.map(layer=>layer.reliefMap))
-  const extras=[...layers].sort((a,b)=>relief.has(a.slot)-relief.has(b.slot))
-  if(!reduced())for(const layer of extras){
-    if(layer.detailEdge&&!(resident?.[layer.slot]>=layer.detailEdge))
-      materialRequests.push({slot:layer.slot,edge:layer.detailEdge,extra:true,flags:layer.flags,early:layer.loadEarly})
-  }
+  backgroundRequest=!!streamPolicy.e.pe_stream_background(reduced(),!!(skyMap?.length&&scenery.backgroundWidth))
+  materialRequests=streamPolicy.catalogue(scenery.materials||[],resident,reduced())
 }
-// Reconsider outstanding layers at dispatch, after the actual camera and poses
-// have been submitted. No slot implies a character, landscape or other role.
-// `bases` are the slots whose base map is on its way. Detail follows it, so
-// that it never replaces its own detail.
 function nextMaterial(allowExtra=true,readingExtra=false,bases=[]){
-  const coverage=renderer.materialDemand?.()
-  const model=32,fur=8,armour=16,leaves=2
-  const pendingBase=new Set()
-  for(const layer of materialRequests)if(!layer.extra)pendingBase.add(layer.slot)
-  let best=-1,tier=-1,score=-1,tie=-1
-  for(let i=0;i<materialRequests.length;i++){
-    const layer=materialRequests[i]
-    if(layer.extra&&(!allowExtra||pendingBase.has(layer.slot)||bases.includes(layer.slot)))continue
-    // `loadEarly` counts as filling the screen before its model is drawn.
-    const projected=layer.early?1:coverage?.[layer.slot]||0
-    // Terrain, built-in actors and procedural foliage do not use Visual
-    // bounds. Let them precede tiny props, while close-ups win immediately.
-    const shared=!(layer.flags&model)
-    const area=shared?Math.max(projected,1/64):projected
-    // Prioritize visible/shared base (3) -> visible foreground detail (2) ->
-    // offscreen base (1) -> offscreen detail (0) so unseen assets never block
-    // high-resolution upgrades of hero surfaces currently on screen.
-    const layerTier=layer.extra?(projected>0?2:0):(area>0?3:1)
-    const category=layer.early?3:shared?(layer.flags&(fur|armour)?2:layer.flags&leaves?1:0):0
-    if(layerTier>tier||(layerTier===tier&&(area>score||(area===score&&category>tie)))){
-      best=i;tier=layerTier;score=area;tie=category
-    }
-  }
-  // Detail starts on an idle queue. Let it drain for hinted or visible detail
-  // instead of refilling it with offscreen base layers. One of those may still
-  // use the time another detail map takes to read and decode.
-  if(!allowExtra&&!readingExtra&&tier<2&&materialRequests.some(l=>l.extra&&(l.early||coverage?.[l.slot]>0)&&!pendingBase.has(l.slot)))return null
-  return best<0?null:materialRequests.splice(best,1)[0]
+  const index=streamPolicy.material(materialRequests,renderer.materialDemand?.(),allowExtra,readingExtra,bases,false)
+  return index<0?null:materialRequests.splice(index,1)[0]
 }
 // Slots whose detail is being fetched, decoded or uploaded.
 const detailJobs=new Set()
-// While the texture pool holds every detail layer, each is queued once and
-// this does nothing. Otherwise the renderer names the edge each slot should
-// load now, or zero, and the queue follows it: a slot can lose its place and
-// ask again later. The file is the full one, and its finer levels are dropped.
 function followGoals(){
   const goals=renderer.materialGoals?.()
-  if(!goals?.length)return
-  const queued=new Set()
-  materialRequests=materialRequests.filter(layer=>{
-    if(!layer.extra)return true
-    layer.file??=layer.edge
-    layer.edge=goals[layer.slot]
-    if(!layer.edge||queued.has(layer.slot))return false
-    queued.add(layer.slot)
-    return true
-  })
-  for(const layer of scenery.materials||[]){
-    const {slot,detailEdge:file}=layer
-    if(goals[slot]&&file&&!queued.has(slot)&&!detailJobs.has(slot)&&!failedDetails.has('mat:'+slot+'-'+file))
-      materialRequests.push({slot,edge:goals[slot],file,extra:true,flags:layer.flags,early:layer.loadEarly})
-  }
+  if(goals?.length)materialRequests=streamPolicy.goals(materialRequests,scenery.materials||[],goals,detailJobs,failedDetails)
 }
-// A request leaving the queue does not make its texture visible. The renderer
-// updates a slot's edge only when all rows and mip levels are resident.
 function earlyMaterials(){
-  const resident=renderer.residentMaterials?.()
-  // With a small texture pool a layer is ready once it has all it may hold.
-  const goals=renderer.materialGoals?.()
-  let ready=0,total=0,failed=0
-  for(const layer of scenery.materials||[]){
-    if(!layer.loadEarly)continue
-    const edge=reduced()?256:layer.detailEdge||512
-    total++
-    if(resident?.[layer.slot]>=edge||goals?.length&&resident?.[layer.slot]>=512&&!goals[layer.slot])ready++
-    // A failed base packet can still be replaced by the full pyramid.
-    else if(failedDetails.has('mat:'+layer.slot+'-'+edge))failed++
-  }
-  return {ready,total,...(failed&&{failed})}
+  return streamPolicy.readiness(reduced(),scenery.materials||[],
+    renderer.residentMaterials?.(),renderer.materialGoals?.(),failedDetails)
 }
-// Whether a base map in nextMaterial's first tier is still waiting.
 function awaitingVisibleBase(){
-  if(!materialRequests.some(l=>!l.extra))return false
-  const coverage=renderer.materialDemand?.()
-  return materialRequests.some(l=>!l.extra&&(l.early||!(l.flags&32)||coverage?.[l.slot]>0))
+  return materialRequests.length>0&&streamPolicy.material(materialRequests,renderer.materialDemand?.(),false,false,null,true)>=0
 }
 // Mobile is Compact's content (256 px materials, no extra detail or photographed
 // sky) with smaller renderer targets. Standard and Compact pass no tier, so
@@ -720,8 +633,8 @@ async function start(data) {
   // Verify its bytes against this build just like every other asset.
   const pending = fetch(new URL('./world.json',import.meta.url))
     .then(response=>({response}),error=>({error}))
-  const [res, bindings, {LevelStream,CellFeed,readFoundation}, pipelines, store] = await Promise.all([
-    fetch(new URL('./manifest.json',import.meta.url)), import('./player.js'), import('./levels.mjs'), import('./pipelines.mjs'),
+  const [res, bindings, {LevelStream,CellFeed,readFoundation}, pipelines, {FrameClock,StreamPolicy}, store] = await Promise.all([
+    fetch(new URL('./manifest.json',import.meta.url)), import('./player.js'), import('./levels.mjs'), import('./pipelines.mjs'), import('./presentation.mjs'),
     import('./keep.mjs').then(({openKept})=>openKept(data.keep,import.meta.url))
   ])
   const {initSync,Game}=bindings
@@ -764,7 +677,10 @@ async function start(data) {
   program=module
   if(bindings.pe_cpu_run && !self.crossOriginIsolated)
     throw Error('This threaded player requires cross-origin isolation. Serve it with COOP same-origin and COEP require-corp, or use a standard build.')
+  frameClock?.free()
   wasm = initSync({module})
+  frameClock=new FrameClock(bindings)
+  streamPolicy=new StreamPolicy(bindings)
   startTicks(bindings,module,wasm.memory)
   g = walkTiles ? Game.with_navigation(text(world),code,walkTiles) : new Game(text(world),code)
   if(source.game.play?.levels){
@@ -844,7 +760,7 @@ function upload() {
        if(item.decode){
          let released=true
          try{
-           if(!pageWorker||now()-item.sent>800)renderer.page(id,bytes)
+           if(!pageWorker||streamPolicy.e.pe_stream_timeout(now()-item.sent))renderer.page(id,bytes)
            else if(!renderer.uploadPage(item.decode)){
              complete.unshift(item)
              released=false
@@ -888,30 +804,12 @@ function loadMaterial({slot,edge,extra,file=edge}) {
     .catch(e=>{if(job===loadGeneration)detailJobs.delete(slot),recordDetailFailure(`mat:${slot}-${file}`,{kind:'material',id:slot,name:`${slot}-${file}.mat`,url,edge:file,extra:!!extra,reason:message(e)},extra?'Extra material detail unavailable. Keeping the resident maps.':'Using base material detail.')})
     .finally(()=>{activeLoads--;reading.splice(reading.indexOf(map),1)})
 }
-// Under the loading screen nobody plays, and frames come 30 times a second at
-// most. One upload a frame, the rule during play, left most of each frame idle
-// and made the wait a count of frames. Upload for this long instead.
-const startupUploadMs=12
-// Reads at once, and the decoded bytes they may hold while loading early maps.
-const startupReads=4,startupBytes=256*1024*1024
-// How long a frame during play may go on uploading geometry pages and maps
-// whose blocks are ready, how many maps are read at once, and how many pages
-// may be on their way or wait for their upload. A page holds some 20 KB.
-const playUploadMs=2,playReads=3,playPages=64
 const isPage=item=>item.id>=0
-// Base maps go first, and detail waits for the last of them, so none can
-// replace its own detail.
 function startEarly(){
   followGoals()
-  // Two maps of RGBA8 with their mips, as `prepare` returns them.
-  const bytes=edge=>edge*edge*32/3
-  while(activeLoads<startupReads){
-    const edges=[...reading.map(r=>r.edge),...complete.map(i=>i.edge||0)]
-    let next=materialRequests.findIndex(r=>r.early&&!r.extra)
-    if(next<0&&edges.every(edge=>edge>512))next=materialRequests.findIndex(r=>r.early)
+  while(materialRequests.length){
+    const next=streamPolicy.opening(activeLoads,materialRequests,reading,complete)
     if(next<0)return
-    const held=edges.reduce((sum,edge)=>sum+bytes(edge),0)
-    if(edges.length&&held+bytes(materialRequests[next].edge)>startupBytes)return
     loadMaterial(materialRequests.splice(next,1)[0])
   }
 }
@@ -1005,9 +903,9 @@ function stream(earlyOnly=false) {
   // Leave bandwidth and memory to the maps the menu waits for, then use the
   // normal camera-driven stream.
   if(earlyOnly){
-    const begin=now()
+    const begin=now(),budget=streamPolicy.e.pe_stream_upload_ms(true,false)
     let more
-    do{more=upload();startEarly()}while(more&&now()-begin<startupUploadMs)
+    do{more=upload();startEarly()}while(more&&now()-begin<budget)
     return
   }
   // One upload a frame, and more while the next is only a copy.
@@ -1018,7 +916,7 @@ function stream(earlyOnly=false) {
     let count=0,bytes=0
     for(const item of complete){
       if(!isPage(item)||item.background)continue
-      if(++count>24||(bytes+=item.bytes.byteLength)>12*1024*1024)break
+      if(!streamPolicy.e.pe_stream_decode(++count,bytes+=item.bytes.byteLength))break
       if(!item.decode){
         item.decode=renderer.preparePage(item.id,item.bytes)
         item.sent=now()
@@ -1027,26 +925,19 @@ function stream(earlyOnly=false) {
     }
   }
   const copy=item=>isPage(item)||!item.background&&encoded(item.bytes)
-  const budget=pageWorker&&complete.length&&isPage(complete[0])?1:playUploadMs
+  const budget=streamPolicy.e.pe_stream_upload_ms(false,!!(pageWorker&&complete.length&&isPage(complete[0])))
   while(upload()&&now()-begin<budget&&complete.length&&copy(complete[0]));
-  // A graphics card without block formats takes a 2048 pair as 42.7 MiB with
-  // mips. Then one map starts a frame, detail waits for an idle queue, and at
-  // most one large packet is in flight. In blocks a pair is a quarter of that,
-  // so only the reads are bounded.
-  // Camera demand can move an upgrade ahead of offscreen base layers.
-  // Gate the selected job, including retries, while a sliced packet is live.
   followGoals()
-  const blocks=blockFormat()!==0
-  const reads=blocks?playReads:2,staged=complete.filter(i=>!isPage(i)).length
-  while(materialRequests.length&&activeLoads<reads&&staged<reads){
-    const detail=reading.filter(r=>r.edge>512)
-    const layer=blocks
-      // Two at a time, one per decoder. The third read stays free for base maps.
-      ?nextMaterial(detail.length<2,detail.length>0,
-        [...reading.filter(r=>r.edge<=512).map(r=>r.slot),...complete.filter(i=>i.id<0&&i.edge<=512).map(i=>-1-i.id)])
-      :nextMaterial(activeLoads+activePages===0&&complete.length===0,detail.length>0)
-    if(layer)loadMaterial(layer)
-    if(!layer||!blocks)break
+  const blocks=blockFormat()!==0,staged=complete.filter(i=>!isPage(i)).length
+  for(let started=0;materialRequests.length;started++){
+    const detail=reading.filter(r=>r.edge>512).length
+    const lane=streamPolicy.e.pe_stream_read(blocks,activeLoads,activePages,staged,complete.length,detail,started)
+    if(lane<0)break
+    const bases=blocks?[...reading.filter(r=>r.edge<=512).map(r=>r.slot),
+      ...complete.filter(i=>i.id<0&&i.edge<=512).map(i=>-1-i.id)]:[]
+    const layer=nextMaterial(lane===1,detail>0,bases)
+    if(!layer)break
+    loadMaterial(layer)
   }
   if(backgroundRequest&&!materialRequests.length&&!activeLoads&&!activePages&&!complete.length){
     const job=loadGeneration
@@ -1072,16 +963,12 @@ function stream(earlyOnly=false) {
   if(kept&&!materialRequests.length)kept.write(manifest)
   // An evicted hierarchy page, or one refused room, may be fetched again.
   if (renderer.released) for (const id of renderer.released()) held.delete(id)
-  let pages = activePages+complete.filter(isPage).length
-  if (pages >= playPages) return
+  const capacity=streamPolicy.e.pe_stream_capacity(activePages,complete.filter(isPage).length)
+  if(!capacity)return
   const batch=[]
-  for (const id of renderer.requests()) {
-    if (pages >= playPages) break
-    if (held.has(id) || failed.has(id)) continue
-    const file = pageFile(id)
-    if (!file) continue
+  for(const id of streamPolicy.pages(renderer.requests(),capacity,held,failed,pageFile)){
+    const file=pageFile(id)
     held.add(id)
-    pages++
     activePages++
     batch.push({id,file,url:levelPrefix+'scenery/'+file.name+'.mesh'})
   }
@@ -1120,8 +1007,7 @@ async function stepLevels(data,steps){
   }
   const {advanced,held,resetCarry}=await levels.step(g,renderer,steps,data.input,data.pulse,applyControls)
   levelHeld=held
-  // A real-time wait is measured separately and never accumulates tick debt.
-  carry=resetCarry?0:carry-advanced
+  return {advanced,resetCarry}
 }
 // Wasm evaluates time, input replay, track values, and crossed events. Keep
 // one status for paused redraws. Reading status must never repeat a cue.
@@ -1130,7 +1016,7 @@ function syncSequence(op,status){
   timeline=status.loaded?status:null
   const sample=timeline?.sample
   if(op==='load'||op==='clear'||op==='seek'){
-    carry=0;queuedThrough=0;queuedLook.length=0;lastCommittedLook=[0,0];controlKey=null;cutTick=-1;viewCutTick=-1;rttCutTick=-1;shownTick=-1;mustRefresh=true
+    frameClock.reset();queuedThrough=0;controlKey=null;shownTick=-1;mustRefresh=true
   }
   if(op!=='step'||!sample)return
   if(sample.shot!==prior?.sample.shot)mustRefresh=true
@@ -1158,7 +1044,7 @@ function completeLater(){
 // A pointer sample for a tick already computing would invalidate all
 // outstanding work. Accept it exactly once at the first unsent tick, as on
 // desktop. Carry held inputs into further catch-up steps, never the pulse.
-function scheduleLive(data,depth){
+function scheduleLive(data){
   const held=JSON.stringify(data.input)
   let first=0
   if(data.pulse||controlKey!==held){
@@ -1167,13 +1053,13 @@ function scheduleLive(data,depth){
     if(first)queuedThrough=first
     controlKey=data.pulse?null:held
   }
-  const count=Math.max(0,first-g.tick())
-  if(data.pulse&&count&&depth>count){
-    ticks.start(g,count)
+  const {release:after,count}=frameClock.release(first)
+  if(after){
+    ticks.start(g,after)
     const release=ticks.queue_live(g,held,queuedThrough)
     if(release){queuedThrough=release;controlKey=held}
   }
-  ticks.start(g,Math.max(depth,count))
+  ticks.start(g,count)
   return first
 }
 
@@ -1181,96 +1067,55 @@ async function render(data) {
   // The page asked for this picture before it heard that the save is open.
   if (!renderer || suspended || data.opening&&!saveOpening.replay) { send('skip'); return }
   const before = now()
-  if(data.menu||data.stereo||timeline)hold=null
-  const rate = hold?0:normal(data.speed,0,16)
-  const pulseLook=[Number(data.pulse?.lookDX)||0,Number(data.pulse?.lookDY)||0]
-  const tickBefore=g.tick()
-  // Levels and timelines own their stepping. Never predict a seek or a pause.
-  const predict=!!(ticks&&!levels&&rate&&!timeline&&!data.menu&&!data.stereo&&data.stopAtTick===undefined)
+  const plan=frameClock.begin(data,g.tick(),g.ended(),hold,levels,timeline,source.game.play,ticks,tickRuntime?.pe_cpu_async?.())
+  const {rate,steps,predict,pipeline}=plan
+  if(plan.cancelHold)hold=null
   if(!predict)ticks?.stop()
-  const pipeline=!!(predict&&ticks.publish_live&&source.game.play&&data.input!==undefined&&rate===1&&tickRuntime.pe_cpu_async())
-  let inputTick=0
   const advance=n=>predict?ticks.advance(g,n):g.advance_profiled(n)
+  let level
   if(timeline){
-    const seconds=normal(data.elapsed,0,.24)*rate
-    if(timeline.playing&&seconds>0){
-      g.sequence_step(seconds)
+    if(timeline.playing&&plan.seconds>0){
+      g.sequence_step(plan.seconds)
       syncSequence('step',JSON.parse(g.sequence_status()))
     }
-  }else if (rate && !g.ended()) {
-    carry += normal(data.elapsed,0,.24)*60*rate
-    const maxSteps = Math.max(30,Math.ceil(rate*15))
-    const steps = Math.min(maxSteps,Math.floor(carry),data.stopAtTick===undefined?maxSteps:Math.max(0,data.stopAtTick-g.tick()))
-    if(steps&&levels)await stepLevels(data,steps)
-    else if(steps&&pipeline){
-      ticks.publish_live(g,steps)
-      const paid=g.tick()-tickBefore
-      carry-=paid
-      if(paid&&!g.ended()){
-        inputTick=scheduleLive(data,Math.min(4,Math.max(1,Math.floor(carry+1.34))))
+  }else if(steps){
+    if(levels)level=await stepLevels(data,steps)
+    else if(pipeline)ticks.publish_live(g,steps)
+    else {
+      if(plan.pulse){
+        g.controls(JSON.stringify({...data.input,...data.pulse}))
+        controlKey=null
+        advance(1)
       }
-    }
-    else if (steps) {
-      let consumed=0
-      if (source.game.play && data.input !== undefined) {
-        const key=JSON.stringify(data.input)
-        if(data.pulse){
-          const before=JSON.stringify({...data.input,...data.pulse})
-          g.controls(before);controlKey=null
-          advance(1);consumed=1
+      const remaining=steps-plan.pulse
+      if(remaining&&!g.ended()){
+        if(plan.controls){
+          const key=JSON.stringify(data.input)
+          if(key!==controlKey){g.controls(key);controlKey=key}
         }
-        if(steps>consumed&&key!==controlKey&&!g.ended()){g.controls(key);controlKey=key}
+        if(plan.deferred)ticks.advance_live(g,remaining)
+        else advance(remaining)
       }
-      // Never defer a pulse or drop elapsed time. For steady playback
-      // publish the finished prefix and carry any unpaid ticks forward.
-      const defer=predict&&!data.pulse&&ticks.advance_live
-      if(steps>consumed&&!g.ended()){
-        if(defer)ticks.advance_live(g,steps-consumed)
-        else advance(steps-consumed)
-      }
-      carry-=defer&&!g.ended()?g.tick()-tickBefore:steps
     }
   }
-  if(predict&&!pipeline&&!g.ended()&&tickRuntime.pe_cpu_async())ticks.start(g,4)
-  const advanced=Math.max(0,g.tick()-tickBefore)
-  // A submitted mouse delta stays in the visual preview until the camera
-  // pose contains it. The last tick contributes only its uninterpolated part.
-  let uncommittedLook=[0,0]
-  if(data.menu||!rate||g.ended()||timeline){
-    lastCommittedLook=[0,0]
-    queuedLook.length=0
-  }else{
-    if(advanced)lastCommittedLook=[0,0]
-    if(inputTick&&(pulseLook[0]||pulseLook[1]))queuedLook.push([inputTick,pulseLook])
-    while(queuedLook.length&&queuedLook[0][0]<=g.tick()){
-      const [at,delta]=queuedLook.shift()
-      if(at===g.tick())lastCommittedLook=delta
-    }
-    if(!pipeline&&advanced===1)lastCommittedLook=pulseLook
-    if(!advanced)uncommittedLook=pulseLook
-    for(const [,delta] of queuedLook){
-      uncommittedLook[0]+=delta[0]
-      uncommittedLook[1]+=delta[1]
-    }
+  const depth=frameClock.commit(g.tick(),g.ended(),level)
+  let inputTick=0
+  if(depth){
+    if(pipeline)inputTick=scheduleLive(data)
+    else ticks.start(g,depth)
   }
   configureTarget(data)
   const drawn = now()
   const sample=timeline?.sample
-  // Poses interpolate between the previous tick and this one, also when play is catching up.
-  const alpha=sample?.alpha??(rate && !levelHeld && !g.ended() ? normal(carry,0,1) : 1)
-  const lens = sample?.camera ?? data.camera ?? (source.game.play ? JSON.parse(g.game_camera(alpha)) : null)
+  const {alpha,seconds}=frameClock.present(data,inputTick,levelHeld,sample)
+  const lens=sample?.camera??data.camera??(source.game.play?JSON.parse(g.game_camera(alpha)):null)
   const missed=missedCuts()
-  const fresh = lens?.cut && cutTick !== g.tick()
-  if(fresh)cutTick=g.tick()
-  const cut = fresh || !sample&&!data.camera&&missed?.camera
-  if (!sample && lens && source.game.play && !data.menu) {
-    lens.fov *= normal(data.fovScale ?? 1,.6,1.5)
-    if (data.reducedMotion) lens.roll=0
-  }
+  const stereo=headset(data)
+  const views=stereo?[]:seatViews(data,sample,alpha,missed)
+  const camera=frameClock.camera(data,lens,missed,mustRefresh,sample,stereo,views)
   const shading=data.shading||sample?.lighting?.shading?{...data.shading,...sample?.lighting?.shading}:undefined
-  const opts = {...lens, ...sample?.lighting, ...(shading&&{shading}), scale, alpha,
-     seconds:sample?.seconds??(data.menu?data.time:Math.max(0,g.tick()-1+alpha)/60),
-     cut:Boolean(data.cut || mustRefresh || cut), clearGi:data.rebuild || rebuildLevel, live:true}
+  const opts={...lens,...sample?.lighting,...(shading&&{shading}),scale,alpha,seconds,
+     ...camera,clearGi:data.rebuild||rebuildLevel,live:true}
   if(hold)opts.tilesOnly=true
   // Only renderer preferences. Never put cache state into the simulation.
   if(data.clip!==undefined)opts.clip=data.clip
@@ -1280,30 +1125,10 @@ async function render(data) {
   if(data.shadowAttribution||data.liveEdit?.shadowAttribution)opts.shadowAttribution=true
   if(data.freezeShadowAttribution||data.liveEdit?.freezeShadowAttribution)opts.freezeShadowAttribution=true
   // Headset eyes sit at the game camera, after the spring arm has placed it.
-  const stereo=headset(data)
-  const views=stereo?[]:seatViews(data,sample,alpha,missed)
   if(views.length)opts.views=views
   if(stereo){
     opts.stereo=stereo
     if(data.xrHands)opts.xrHands=data.xrHands
-  }
-  if(opts.cut)lastCommittedLook=[0,0]
-  if(!stereo&&!views.length&&!sample&&!data.camera&&!data.menu&&rate&&!g.ended()&&data.lookPreview){
-    const lp=data.lookPreview
-    const carryBack=opts.cut?0:Math.max(0,1-alpha)
-    const dx=uncommittedLook[0]+carryBack*lastCommittedLook[0]
-    const dy=uncommittedLook[1]+carryBack*lastCommittedLook[1]
-    if(dx!==0||dy!==0){
-      const limit=Math.PI*2
-      const yawRad=Number.isFinite(lp.yawRad)?lp.yawRad:1
-      const pitchRad=Number.isFinite(lp.pitchRad)?lp.pitchRad:1
-      opts.lookPreview={
-        yaw:Math.max(-limit,Math.min(limit,dx*yawRad)),
-        pitch:Math.max(-limit,Math.min(limit,dy*pitchRad)),
-        maxPitchDeg:Number.isFinite(lp.maxPitchDeg)?lp.maxPitchDeg:89,
-        viewmodel:lp.viewmodel!==false,
-      }
-    }
   }
   const renderTargets=renderTargetViews(alpha,missed)
   if(renderTargets)opts.renderTargets=renderTargets
@@ -1390,7 +1215,7 @@ function checkpoint(id) {
 }
 function changed() {
   armActive=false
-  carry=0;queuedThrough=0;queuedLook.length=0;lastCommittedLook=[0,0];mustRefresh=true;controlKey=null;cutTick=-1;viewCutTick=-1;rttCutTick=-1;shownTick=-1
+  frameClock.reset();queuedThrough=0;mustRefresh=true;controlKey=null;shownTick=-1
   state(true)
 }
 function resolveControls(proposal,init=false){
@@ -1430,7 +1255,7 @@ async function handle(data) {
           pages.push(entry.name)
           retried++
         } else if (entry.kind === 'sky') {
-          backgroundRequest = !!(skyMap?.length && !reduced() && scenery?.backgroundWidth)
+          backgroundRequest = !!streamPolicy.e.pe_stream_background(reduced(),!!(skyMap?.length&&scenery?.backgroundWidth))
           pages.push(entry.name)
           retried++
         }
@@ -1567,7 +1392,6 @@ async function openPageStore(){
 const readerURL=new URL('./runtime.mjs?geometry-reads',import.meta.url)
 const readWorker=new URL(import.meta.url).search===readerURL.search
 let ticks,tickRuntime,tickWorker,pageWorker,discardWorker
-const queuedLook=[]
 let queuedThrough=0
 const drawWorkers=[]
 function startDrawWorkers(bindings,module,memory){

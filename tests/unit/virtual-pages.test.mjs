@@ -1,3 +1,5 @@
+import {StreamPolicy} from '../runtime/display-player.mjs'
+const streamPolicy=new StreamPolicy()
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
@@ -8,7 +10,7 @@ const runtime=readFileSync(new URL('../../web/runtime.mjs',import.meta.url),'utf
 const start=runtime.indexOf('class VirtualPages{')
 const end=runtime.indexOf('// End of VirtualPages.',start)
 assert(start>=0&&end>start)
-const VirtualPages=vm.runInNewContext(runtime.slice(start,end)+';VirtualPages',{performance})
+const VirtualPages=vm.runInNewContext(runtime.slice(start,end)+';VirtualPages',{performance,streamPolicy})
 
 // Deferred promises the test settles by hand.
 function control(){

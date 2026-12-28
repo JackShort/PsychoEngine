@@ -1,3 +1,4 @@
+import '../runtime/display-player.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
@@ -119,7 +120,7 @@ function player(){
   const noop=()=>{},target={addEventListener:bind},activation={isActive:true}
   const ctx={ready:true,phase:'menu',startupGate:null,events:[],focused:true,document:doc,
     navigator:{userActivation:activation},surface:target,entry:target,addEventListener:bind,
-    composing:false,axes:[],bindingState:{},cursor:{arm:noop},feedback:{},rules:null,
+    composing:false,axes:[],bindingState:{},cursor:{arm:noop,press:noop},feedback:{},rules:null,
     input:null,inGame:()=>false,keyFlags,pointerFlags,systemKey,
     sound:noop,cursorSync:noop,consumeXrGesture:noop,device:noop,accessibility:noop,
     resetPresentation:noop,size:()=>({}),watchViewport:noop,view:{},cut:false}

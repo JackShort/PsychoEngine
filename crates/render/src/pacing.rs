@@ -1,26 +1,34 @@
-//! Presentation pacing, ported from `web/resolution.mjs`. A decision changes
-//! only the spatial render targets and how often a frame is submitted. It
-//! never reaches the projection, the fixed tick clock or the UI scale.
-use crate::relief::{Relief, Window};
+//! Adaptive resolution shared by native windows and browser canvases. Each
+//! decision changes spatial targets and optional layers. The fixed tick clock,
+//! projection and interface are independent of these changes.
+mod relief;
+mod web_display;
+pub use crate::cadence::Cadence;
+use relief::{Relief, Window};
 use serde_json::{Value, json};
 
 pub(crate) fn round2(v: f64) -> f64 {
-    (v * 100. + 0.5).floor() / 100.
+    let rounded = (v * 100. + 0.5).floor() / 100.;
+    if rounded == 0. { rounded.copysign(v) } else { rounded }
 }
 
 /// Quantize a spatial scale to clean even internal pixel dimensions so dynamic
 /// TSR scaling never causes `Targets` reallocation churn on tiny scale noise.
 pub fn quantize_scale(scale: f64, resolve_w: u32, resolve_h: u32, floor: f64) -> f64 {
-    let clamped = scale.clamp(floor, 1.0);
+    bounded_scale(scale, resolve_w, resolve_h, floor, 1.)
+}
+
+fn bounded_scale(scale: f64, resolve_w: u32, resolve_h: u32, floor: f64, ceiling: f64) -> f64 {
+    let clamped = scale.max(floor).min(ceiling);
     if clamped <= floor + 1e-6 {
         return floor;
     }
-    if clamped >= 1.0 - 1e-6 {
-        return 1.0;
+    if clamped >= ceiling - 1e-6 {
+        return ceiling;
     }
     if resolve_w >= 16 && resolve_h >= 16 {
         let h = (((resolve_h as f64 * clamped) / 2.0 + 0.5).floor() * 2.0).max(8.0);
-        return round2(h / resolve_h as f64).clamp(floor, 1.0);
+        return round2(h / resolve_h as f64).max(floor).min(ceiling);
     }
     round2(clamped)
 }
@@ -97,12 +105,40 @@ impl Trial {
         (1. - ms / self.ms) / (1. - self.share(scale))
     }
 }
+#[derive(Clone,Copy,serde::Serialize)]
+#[serde(rename_all="camelCase")]
+struct Pressure {
+    bytes: f64,
+    budget: f64,
+    least_bytes: f64,
+    over: bool,
+    scale_can_fit: bool,
+}
+
+#[derive(Clone,Copy,serde::Serialize)]
+#[serde(rename_all="camelCase")]
+struct Measurement {
+    frame: u32,
+    p90: Option<f64>,
+    p50: Option<f64>,
+    samples: usize,
+    drops: Option<f64>,
+    memory: bool,
+    promotion_budget: f64,
+    headroom_ratio: Option<f64>,
+    fits: bool,
+    #[serde(skip)]
+    relief: Option<(f64,f64,usize)>,
+}
+
 pub struct Resolution {
     compact: bool,
     ms: f64,
     gpu_budget: f64,
     memory_budget: f64,
-    memory: Value,
+    memory: Option<Pressure>,
+    windows: u32,
+    latest: Option<Measurement>,
     memory_stuck: bool,
     floor: f64,
     start: f64,
@@ -140,7 +176,9 @@ impl Resolution {
             gpu_budget: if compact { 24. } else { 12. },
             // Until the renderer reports the budget it resolved for this game.
             memory_budget: if compact { 192. } else { 384. } * 1048576.,
-            memory: Value::Null,
+            memory: None,
+            windows: 0,
+            latest: None,
             memory_stuck: false,
             // Down to here a lower scale costs sharpness but no steadiness in
             // motion, and it saves more than the shading that goes next.
@@ -214,6 +252,7 @@ impl Resolution {
     }
     /// Wait for frames that were drawn after this one.
     fn restart(&mut self, frame: u32) {
+        self.windows = 0;
         self.boundary = frame;
         self.seen = frame;
         self.fast = 0;
@@ -242,7 +281,7 @@ impl Resolution {
         } else {
             return false;
         }
-        self.memory = Value::Null;
+        self.memory = None;
         self.memory_stuck = false;
         self.last_direction = 0;
         self.oscillations = 0;
@@ -280,20 +319,20 @@ impl Resolution {
     /// with it, so when even the floor would not fit, a lower scale costs
     /// sharpness and leaves the game over budget. Compact still takes what
     /// little it frees, because its devices are the likeliest to run out.
-    fn weigh(&mut self, m: Memory) -> bool {
+    fn weigh(&mut self, m: Memory, reclaim: f64) -> bool {
         self.memory_budget = m.budget.unwrap_or(self.memory_budget);
-        let least = m.bytes - m.scalable * (1. - (self.floor / self.scale).powi(2));
+        let least = m.bytes - reclaim - m.scalable * (1. - (self.floor / self.scale).powi(2));
         // Streaming moves the estimate a little all the time. Ask for 5% of
         // room before memory takes over again.
         let room = if self.memory_stuck { 0.95 } else { 1. };
         self.memory_stuck = !self.compact && least > self.memory_budget * room;
         let over = m.bytes > self.memory_budget;
-        self.memory = json!({
-            "bytes": m.bytes,
-            "budget": self.memory_budget,
-            "leastBytes": least,
-            "over": over,
-            "scaleCanFit": least <= self.memory_budget,
+        self.memory = Some(Pressure {
+            bytes: m.bytes,
+            budget: self.memory_budget,
+            least_bytes: least,
+            over,
+            scale_can_fit: least <= self.memory_budget,
         });
         over && !self.memory_stuck
     }
@@ -308,11 +347,29 @@ impl Resolution {
         timestamps: bool,
         target_hz: f64,
     ) -> Option<Value> {
+        self.update_from(frame, held, gpu, spatial, timestamps, target_hz, 0.)
+    }
+
+    /// A browser may provide doubles rather than the renderer's f32 table.
+    /// A reclaimable shadow cache is counted in total usage but can shrink
+    /// before reducing the scene to its smallest possible grid.
+    #[allow(clippy::too_many_arguments)]
+    fn update_from(
+        &mut self,
+        frame: u32,
+        mut held: Memory,
+        gpu: &[impl Copy + Into<f64>],
+        spatial: bool,
+        timestamps: bool,
+        target_hz: f64,
+        reclaim: f64,
+    ) -> Option<Value> {
+        self.latest = None;
         if !matches!(self.mode, Scale::Auto) || !spatial {
             return None;
         }
         for row in gpu.chunks_exact(12) {
-            let (id, ms) = (row[0] as f64, row[1] as f64);
+            let (id, ms) = (row[0].into(), row[1].into());
             if id.fract() == 0.
                 && id > self.seen as f64
                 && id > (self.boundary + 3) as f64
@@ -329,7 +386,8 @@ impl Resolution {
             && self.intervals.len() >= 48
             && (!timestamps || frame.saturating_sub(self.seen) > 110);
         let at_floor = self.scale <= self.floor + 1e-6 || self.relief.active();
-        let memory = self.weigh(held);
+        let memory = self.weigh(held, reclaim);
+        held.bytes -= reclaim;
         // Only trigger immediate memory-only backoff while scale can still drop.
         // Once at floor, wait for a full timing window so memory pressure does not
         // wipe GPU samples every frame and starve p90 telemetry.
@@ -367,17 +425,14 @@ impl Resolution {
             || self.memory_stuck
             || held.bytes + growth <= self.memory_budget;
         let headroom = p90.map(|p| (self.gpu_budget - p) / self.gpu_budget);
-        self.last = json!({
-            "frame": frame,
-            "p90": p90,
-            "p50": p50,
-            "samples": self.gpu.len(),
-            "drops": drops,
-            "memory": memory,
-            "promotionBudget": promotion,
-            "headroomRatio": headroom,
-            "fits": fits,
-        });
+        self.windows += 1;
+        let sample = Measurement {
+            frame, p90, p50, samples: self.gpu.len(), drops, memory,
+            promotion_budget: promotion, headroom_ratio: headroom,
+            fits, relief: None,
+        };
+        self.last = json!(sample);
+        self.latest = Some(sample);
         let pace = (self.intervals.len() >= 24).then(|| self.intervals.iter().sum::<f64>() / self.intervals.len() as f64);
         self.gpu.clear();
         self.intervals.clear();
@@ -403,6 +458,12 @@ impl Resolution {
         // scale rises again.
         if at_floor || self.relief.active() {
             let window = Window { frame, p90, drops, memory, gpu_budget: self.gpu_budget, interval, p50, pace };
+            if let Some(sample) = &mut self.latest {
+                if sample.p90.is_some() {
+                    sample.relief = Some((self.gpu_budget * relief::DEMOTE,
+                        (self.gpu_budget * 0.65).min(interval * 0.88), self.relief.tier()));
+                }
+            }
             let fewer = self.relief.fewer_lines();
             if let Some(mut change) = self.relief.evaluate(&window) {
                 change["from"] = json!(self.scale);
@@ -593,201 +654,6 @@ impl Resolution {
     }
 }
 
-fn common_rate(hz: f64) -> f64 {
-    const COMMON: [f64; 19] = [
-        24., 30., 48., 50., 60., 72., 75., 80., 90., 96., 100., 120., 144., 165., 180., 240., 300.,
-        360., 480.,
-    ];
-    COMMON
-        .into_iter()
-        .find(|x| (hz - x).abs() < x * 0.016)
-        .unwrap_or((hz + 0.5).floor())
-}
-
-/// A display opportunity is one pass of the window's redraw loop. The fixed
-/// tick clock and interpolation use real elapsed time, never this rate.
-pub struct Cadence {
-    base: f64,
-    /// `None` is automatic.
-    pub limit: Option<f64>,
-    pub refresh: f64,
-    display: Vec<f64>,
-    seen: u32,
-    pub selected: f64,
-    p80: Option<f64>,
-    headroom: u32,
-    slow: u32,
-    initial: bool,
-    times: Vec<f64>,
-    next: Option<f64>,
-    history: Vec<Value>,
-}
-impl Cadence {
-    pub fn new(compact: bool, preference: Option<f64>) -> Self {
-        let base = if compact { 30. } else { 60. };
-        let mut this = Self {
-            base,
-            limit: None,
-            refresh: 1000. / 60.,
-            display: vec![],
-            seen: 0,
-            selected: base,
-            p80: None,
-            headroom: 0,
-            slow: 0,
-            initial: true,
-            times: vec![],
-            next: None,
-            history: vec![],
-        };
-        if let Some(hz) = preference {
-            this.configure(&json!(hz), 0);
-        }
-        this
-    }
-    pub fn configure(&mut self, hz: &Value, frame: u32) -> bool {
-        if hz == "auto" {
-            self.limit = None;
-        } else if let Some(v) = hz
-            .as_f64()
-            .filter(|v| v.is_finite() && (20. ..=1000.).contains(v))
-        {
-            self.limit = Some(v);
-        } else {
-            return false;
-        }
-        self.reset(frame);
-        true
-    }
-    pub fn mode(&self) -> Value {
-        self.limit.map_or(json!("auto"), |v| json!(v))
-    }
-    pub fn reset(&mut self, frame: u32) {
-        self.seen = frame;
-        self.selected = self.limit.unwrap_or(self.base);
-        self.p80 = None;
-        self.headroom = 0;
-        self.slow = 0;
-        self.initial = true;
-        self.times.clear();
-        self.next = None;
-    }
-    /// The rate the system reports for the window's display. Use it in place
-    /// of [`Self::callback`] where the redraw loop does not follow the display.
-    pub fn display_rate(&mut self, hz: f64) {
-        if hz.is_finite() && (20. ..=1000.).contains(&hz) {
-            self.refresh = 1000. / common_rate(hz);
-        }
-    }
-    /// When [`Self::due`] next accepts a frame that no input hurries.
-    pub fn wake(&self, active: bool) -> f64 {
-        let duration = 1000. / if active { self.selected } else { 30. };
-        self.next.map_or(0., |next| next - self.slack(duration))
-    }
-    fn slack(&self, duration: f64) -> f64 {
-        0.48 * self.refresh.min(duration)
-    }
-    /// The median scan time rejects one missed pass or a display transition.
-    pub fn callback(&mut self, scan: f64) {
-        if !scan.is_finite() || !(1. ..=45.).contains(&scan) {
-            return;
-        }
-        self.display.push(scan);
-        if self.display.len() >= 32 {
-            self.display.sort_by(f64::total_cmp);
-            let hz = 1000. / ((self.display[15] + self.display[16]) * 0.5);
-            self.refresh = 1000. / common_rate(hz);
-            self.display.clear();
-        }
-    }
-    pub fn feedback(&mut self, frame: u32, gpu: &[f32]) -> Option<Value> {
-        if self.limit.is_some() {
-            return None;
-        }
-        for row in gpu.chunks_exact(12) {
-            let (id, cost) = (row[0] as f64, row[1] as f64);
-            if id.fract() != 0. || id <= self.seen as f64 || id > frame as f64 {
-                continue;
-            }
-            self.seen = id as u32;
-            if cost.is_finite() && cost > 0. {
-                self.times.push(cost);
-            }
-        }
-        if self.times.len() < 20 {
-            return None;
-        }
-        let samples = self.times.len();
-        self.times.sort_by(f64::total_cmp);
-        let p80 = self.times[(0.80 * samples as f64).ceil() as usize - 1];
-        let p95 = self.times[(0.95 * samples as f64).ceil() as usize - 1];
-        self.p80 = Some(p80);
-        self.times.clear();
-        let display_hz = (1000. / self.refresh + 0.5).floor();
-        // Choose a whole number of refreshes per update whenever possible.
-        let fast_hz = if self.base == 60. {
-            display_hz
-        } else {
-            display_hz / (display_hz / 45.).ceil()
-        };
-        let eligible = display_hz >= 80. && fast_hz >= self.base + 5.;
-        let ceiling = (1000. / fast_hz * 1.16).min(1000. / self.base * 0.64);
-        let strong = self.initial && samples >= 24 && p95 <= 1000. / fast_hz * 0.56;
-        self.initial = false;
-        self.headroom = if eligible && p80 <= ceiling {
-            self.headroom + if strong { 2 } else { 1 }
-        } else {
-            0
-        };
-        self.slow = if !eligible || p80 > ceiling * 1.22 {
-            self.slow + 1
-        } else {
-            0
-        };
-        let next = if !eligible || self.slow >= 2 {
-            self.base
-        } else if self.headroom >= 2 {
-            fast_hz
-        } else {
-            self.selected
-        };
-        if next == self.selected {
-            return None;
-        }
-        let reason = if next == self.base {
-            "pressure"
-        } else if strong {
-            "initial headroom"
-        } else {
-            "sustained headroom"
-        };
-        let change = json!({"frame":frame,"from":self.selected,"to":next,"displayHz":display_hz,"p80":p80,"p95":p95,"samples":samples,"reason":reason});
-        self.selected = next;
-        self.next = None;
-        self.history.push(change.clone());
-        if self.history.len() > 32 {
-            self.history.remove(0);
-        }
-        Some(change)
-    }
-    /// Drop missed slots instead of piling up catch-up frames.
-    pub fn due(&mut self, time: f64, active: bool, has_events: bool) -> bool {
-        let duration = 1000. / if active { self.selected } else { 30. };
-        let Some(next) = self.next.filter(|next| time - next <= duration) else {
-            self.next = Some(time + duration);
-            return true;
-        };
-        let early = time < next - self.slack(duration);
-        if early && (active || !has_events) {
-            return false;
-        }
-        self.next = Some(if early { time + duration } else { next + duration });
-        true
-    }
-    pub fn report(&self) -> Value {
-        json!({"mode":self.mode(),"targetHz":self.selected,"callbackHz":1000./self.refresh,"p80":self.p80,"history":self.history})
-    }
-}
 
 #[cfg(test)]
 mod tests {

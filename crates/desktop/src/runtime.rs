@@ -6,6 +6,7 @@ use crate::bundle::{Bundle, Res, page_file};
 use crate::frame_time::FrameTimes;
 use crate::levels::{LevelBundle, Levels, Tick};
 use crate::play::{Passed, Play, presentation_clock};
+use render::stream_policy::{self, Candidate};
 use render::{CameraController, Connecting, Game, Opening, Packet, PlanarRenderer, Renderer, Screen};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -252,16 +253,16 @@ struct MaterialRequest {
 /// Under the loading screen nobody plays, and frames come 30 times a second
 /// at most. One upload a frame, the rule during play, left most of each frame
 /// idle and made the wait a count of frames. Upload for this long instead.
-const STARTUP_UPLOADS: std::time::Duration = std::time::Duration::from_millis(12);
+const STARTUP_UPLOADS: std::time::Duration = std::time::Duration::from_millis(stream_policy::OPENING_UPLOAD_MS);
 /// Reads at once, and the decoded bytes they may hold.
-const STARTUP_READS: usize = 4;
+const STARTUP_READS: usize = stream_policy::OPENING_READS;
 /// How long a frame during play may go on uploading geometry pages and maps
 /// whose blocks are ready, and how many maps are read at once.
-const PLAY_UPLOADS: std::time::Duration = std::time::Duration::from_millis(2);
-const PLAY_READS: usize = 3;
+const PLAY_UPLOADS: std::time::Duration = std::time::Duration::from_millis(stream_policy::PLAY_UPLOAD_MS);
+const PLAY_READS: usize = stream_policy::BLOCK_READS;
 /// Geometry pages being read or waiting for their upload. They hold some 20 KB.
 const PLAY_PAGES: usize = 16;
-const STARTUP_BYTES: usize = 256 << 20;
+const STARTUP_BYTES: usize = stream_policy::OPENING_BYTES;
 /// After a restore the picture before it stays on screen until the texture tiles of the new
 /// view are here, at most `HOLD_MS`. In a game just opened, up to `COMPILE_MS` go first to the
 /// pipelines that ask for them. Play stands still.
@@ -2886,57 +2887,15 @@ impl Runtime {
     /// `bases` are the slots whose base map is on its way. Detail follows it,
     /// so that it never replaces its own detail.
     fn pick(requests: &[MaterialRequest], coverage: &[f32], allow_extra: bool, reading_extra: bool, bases: &[u32]) -> Option<usize> {
-        const MODEL: u32 = 32;
-        const FUR: u32 = 8;
-        const ARMOUR: u32 = 16;
-        const LEAVES: u32 = 2;
-        let seen = |slot: u32| coverage.get(slot as usize).copied().unwrap_or(0.) as f64;
-        let pending: HashSet<u32> = requests
-            .iter()
-            .filter(|l| !l.extra)
-            .map(|l| l.slot)
-            .collect();
-        let (mut best, mut tier, mut score, mut tie) = (None::<usize>, -1i32, -1f64, -1i32);
-        for (i, layer) in requests.iter().enumerate() {
-            if layer.extra && (!allow_extra || pending.contains(&layer.slot) || bases.contains(&layer.slot)) {
-                continue;
-            }
-            // `loadEarly` counts as filling the screen before its model is drawn.
-            let projected = if layer.early { 1. } else { seen(layer.slot) };
-            let shared = layer.flags & MODEL == 0;
-            let area = if shared { projected.max(1. / 64.) } else { projected };
-            let layer_tier = if layer.extra {
-                if projected > 0. { 2 } else { 0 }
-            } else if area > 0. {
-                3
-            } else {
-                1
-            };
-            let category = if layer.early {
-                3
-            } else if !shared {
-                0
-            } else if layer.flags & (FUR | ARMOUR) != 0 {
-                2
-            } else if layer.flags & LEAVES != 0 {
-                1
-            } else {
-                0
-            };
-            if layer_tier > tier
-                || (layer_tier == tier && (area > score || (area == score && category > tie)))
-            {
-                (best, tier, score, tie) = (Some(i), layer_tier, area, category);
-            }
-        }
-        // Detail starts on an idle queue. Let it drain for hinted or visible
-        // detail instead of refilling it with offscreen base layers. One of
-        // those may still use the time another detail map takes to read.
-        let waiting = |l: &MaterialRequest| l.extra && (l.early || seen(l.slot) > 0.) && !pending.contains(&l.slot);
-        if !allow_extra && !reading_extra && tier < 2 && requests.iter().any(waiting) {
-            return None;
-        }
-        best
+        let candidates = requests.iter().map(|layer| Candidate {
+            slot: layer.slot,
+            flags: layer.flags,
+            early: layer.early,
+            detail: layer.extra,
+            demand: f64::from(coverage.get(layer.slot as usize).copied().unwrap_or(0.)),
+            reading_base: layer.extra && bases.contains(&layer.slot),
+        });
+        stream_policy::choose_material(candidates, allow_extra, reading_extra)
     }
     /// Start reading the next early layers. Base maps go first, and detail
     /// waits for the last of them, so none can replace its own detail.

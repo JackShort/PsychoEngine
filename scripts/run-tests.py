@@ -67,6 +67,22 @@ def run(cmd, env, timeout):
     return code, err or out, out + "\n" + err
 
 
+def prepare_player():
+    """Share one current browser build across all Node suites."""
+    target = ROOT / "target" / "client"
+    binary, adapter = target / "player_bg.wasm", target / "player.js"
+    if binary.is_file() and adapter.is_file():
+        built = min(p.stat().st_mtime_ns for p in (binary, adapter))
+        inputs = ["Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "scripts/wasm.sh", "scripts/release_env.py"]
+        if all((ROOT / name).stat().st_mtime_ns <= built for name in inputs):
+            files = (p for root in ("crates", "plugins") for p in (ROOT / root).rglob("*")
+                     if p.suffix in {".rs", ".wgsl", ".toml"})
+            if all(p.stat().st_mtime_ns <= built for p in files):
+                return 0
+    return subprocess.call(["sh", "scripts/wasm.sh", "web"], cwd=ROOT,
+                           env={**os.environ, "PE_WEB_THREADS": "0"})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -85,7 +101,10 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Print commands without executing.")
     parser.add_argument("--fail-fast", action="store_true", help="Stop on first failure.")
     parser.add_argument("--timeout", type=int, default=180, help="Per-test timeout in seconds.")
+    parser.add_argument("--prepare-player", action="store_true", help="Ensure the browser test player is built, then exit.")
     args = parser.parse_args()
+    if args.prepare_player:
+        return prepare_player()
 
     manifest = load_manifest()
     tiers = args.tier or ["unit-node", "unit-py"]
@@ -110,6 +129,9 @@ def main():
         print("No tests matched selection.", file=sys.stderr)
         return 2
 
+    if not args.dry_run and any(meta["tier"] == "unit-node" and "wasm-player" in meta["requires"] for _, meta in entries):
+        if prepare_player():
+            return 1
     passed = partly = 0
     failed = []
     start_all = time.monotonic()

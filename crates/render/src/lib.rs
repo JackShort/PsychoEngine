@@ -132,6 +132,10 @@ mod shadow_cache;
 mod sun_tiles;
 /// Player- and live-mode-configurable graphics scalability settings.
 pub mod scalability;
+pub mod cadence;
+mod frame_clock;
+pub mod stream_policy;
+pub mod pacing;
 mod quality;mod cascades;mod decals;
 #[doc(hidden)]
 pub mod bends;

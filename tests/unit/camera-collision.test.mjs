@@ -1,16 +1,20 @@
+import {FrameClock} from '../runtime/display-player.mjs'
 // Worker lifecycle contract. The integration recipe in camera_collision.mjs
 // measures geometry using actual game data and WebGPU instead of these stubs.
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {readFile} from 'node:fs/promises'
 
-const code=await readFile(new URL('../../web/runtime.mjs',import.meta.url),'utf8')
+// Resolve worker-relative assets before the test loads an inline module.
+const url=new URL('../../web/runtime.mjs',import.meta.url)
+const code=(await readFile(url,'utf8')).replaceAll('import.meta.url',JSON.stringify(url.href))
 const request={eye:[0,2,9],target:[0,2,0],fov:48,roll:0.1}
 const armed={...request,arm:{radius:0.35}}
 const module=[
   "const self={},messages=[],postMessage=message=>messages.push(message)",
   code,
   "export const calls=[]",
+  "export function setClock(clock){frameClock=clock}",
   "let missed=''",
   "export function miss(cuts,shown){missed=JSON.stringify(cuts);shownTick=shown}",
   "export function setup(lens,planar=false){",
@@ -40,7 +44,11 @@ const module=[
   "  return {draw:calls.at(-1),frame:messages.at(-1),state:messages.find(v=>v.type==='state')}",
   "}"
 ].join('\n')
-const create=name=>import('data:text/javascript;base64,'+Buffer.from('// '+name+'\n'+module).toString('base64'))
+async function create(name){
+  const worker=await import('data:text/javascript;base64,'+Buffer.from('// '+name+'\n'+module).toString('base64'))
+  worker.setClock(new FrameClock())
+  return worker
+}
 
 test('the local effects clock follows the camera through interpolation, a tick limit and pause',async()=>{
   const worker=await create('clock')

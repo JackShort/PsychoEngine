@@ -14,13 +14,14 @@ async function instantiate(module){
 }
 // Listen to a runtime worker. Its first `world` message carries the compiled
 // module. Messages wait, in order, until the rules are ready.
-export function afterRules(receive,failed){
+export function afterRules(receive,failed,connected){
   let waiting
   return message=>{
     if(waiting){waiting.push(message);return}
     if(message.data.type!=='world'){receive(message);return}
     waiting=[message]
     instantiate(message.data.player).then(()=>{
+      connected?.(player)
       const list=waiting
       waiting=null
       for(const m of list)try{receive(m)}catch(e){reportError(e)}
