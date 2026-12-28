@@ -24,6 +24,7 @@ from common import (  # noqa: E402
     SampleResult,
     SubsystemSpec,
     run_standalone_suite,
+    safe_tempdir,
     sha256_json,
 )
 
@@ -138,7 +139,7 @@ def _run_sample(ctx: BenchContext, cfg: EngineConfig, sample_idx: int) -> Sample
     lamp_count = 32 if ctx.quick else 96
     warmup = 16 if ctx.quick else 48
     resolution = [480, 270] if ctx.quick else [960, 540]
-    with tempfile.TemporaryDirectory(prefix=f"bench-light-{cfg.label}-") as tmp:
+    with safe_tempdir(prefix=f"bench-light-{cfg.label}-") as tmp:
         work = Path(tmp)
         client = EngineClient(cfg, work / "state")
         project = work / "project"

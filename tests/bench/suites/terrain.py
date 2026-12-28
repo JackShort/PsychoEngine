@@ -23,6 +23,7 @@ from common import (  # noqa: E402
     SampleResult,
     SubsystemSpec,
     run_standalone_suite,
+    safe_tempdir,
     sha256_json,
 )
 
@@ -90,7 +91,7 @@ def _run_sample(ctx: BenchContext, cfg: EngineConfig, sample_idx: int) -> Sample
     points = _sample_points(ctx.quick)
     density = 64 if ctx.quick else 160
 
-    with tempfile.TemporaryDirectory(prefix=f"bench-terrain-{cfg.label}-") as tmp:
+    with safe_tempdir(prefix=f"bench-terrain-{cfg.label}-") as tmp:
         work = Path(tmp)
         client = EngineClient(cfg, work / "state")
         project = work / "project"

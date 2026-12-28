@@ -26,6 +26,7 @@ from common import (  # noqa: E402
     SampleResult,
     SubsystemSpec,
     run_standalone_suite,
+    safe_tempdir,
 )
 
 
@@ -76,7 +77,7 @@ def _native_asset_pack(ctx: BenchContext, cfg: EngineConfig) -> Dict[str, Any]:
     tex_edge = 512 if ctx.quick else 2048
     glb_tris = 45_000 if ctx.quick else 180_000
 
-    with tempfile.TemporaryDirectory(prefix=f"bench-assets-{cfg.label}-") as tmp:
+    with safe_tempdir(prefix=f"bench-assets-{cfg.label}-") as tmp:
         work = Path(tmp)
         client = EngineClient(cfg, work / "state")
         project = work / "project"

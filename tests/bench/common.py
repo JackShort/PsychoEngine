@@ -6,6 +6,7 @@ output verification, ABBA alternating execution, and standardized statistics.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -15,17 +16,21 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parents[2]
 BENCH_ROOT = Path(__file__).resolve().parent
 JS_DIR = BENCH_ROOT / "suites" / "js"
+DEFAULT_RUST_HOME = (
+    Path(tempfile.gettempdir()) / "pe-rust-main" if os.name == "nt" else Path("/tmp/pe-rust-main")
+)
 
 INVESTIGATE_THRESHOLD_PCT = 5.0
 PRIORITY_THRESHOLD_PCT = 10.0
@@ -54,10 +59,67 @@ def sha256_file(path: Optional[Path]) -> Optional[str]:
 
 
 def program_file(path: Path) -> Path:
-    full = path.with_name(path.name + ".exe")
-    if os.name == "nt" and not path.is_file() and full.is_file():
-        return full
+    if os.name == "nt" and path.suffix.lower() != ".exe":
+        full = path.with_name(path.name + ".exe")
+        if not path.is_file() and full.is_file():
+            return full
     return path
+
+
+def safe_rmtree(path: Path, *, ignore_errors: bool = False) -> None:
+    """Remove a directory tree cleanly, retrying transient Windows file locks."""
+    if not path.exists():
+        return
+
+    def _clear_readonly(func: Any, target: str, _exc: Any) -> None:
+        try:
+            os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+            func(target)
+        except OSError:
+            pass
+
+    attempts = 5 if os.name == "nt" else 1
+    for attempt in range(attempts):
+        try:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(path, onexc=_clear_readonly)
+            else:
+                shutil.rmtree(path, onerror=_clear_readonly)
+            return
+        except OSError:
+            if attempt + 1 >= attempts:
+                if ignore_errors:
+                    shutil.rmtree(path, ignore_errors=True)
+                    return
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
+@contextmanager
+def safe_tempdir(prefix: str = "pe-bench-") -> Iterator[str]:
+    """Temporary directory context manager resilient to transient Windows file locks."""
+    tmp = tempfile.mkdtemp(prefix=prefix)
+    try:
+        yield tmp
+    finally:
+        safe_rmtree(Path(tmp), ignore_errors=(os.name == "nt"))
+
+
+def _browser_cache_roots() -> List[Path]:
+    home = Path.home()
+    roots: List[Path] = [ROOT / "target/browser-cache/v1"]
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            roots.append(Path(local_app) / "PsychoEngine/browser/v1")
+        roots.append(home / "AppData/Local/PsychoEngine/browser/v1")
+    else:
+        roots.append(home / "Library/Caches/PsychoEngine/browser/v1")
+        xdg_cache = os.environ.get("XDG_CACHE_HOME")
+        if xdg_cache:
+            roots.append(Path(xdg_cache) / "PsychoEngine/browser/v1")
+        roots.append(home / ".cache/PsychoEngine/browser/v1")
+    return roots
 
 
 def discover_node() -> Optional[Path]:
@@ -66,41 +128,75 @@ def discover_node() -> Optional[Path]:
     if found:
         return Path(found)
     home = Path.home()
-    candidates: List[Path] = [
-        Path("/opt/homebrew/bin/node"),
-        Path("/usr/local/bin/node"),
-        home / ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node",
-    ]
-    browser_cache = home / "Library/Caches/PsychoEngine/browser/v1"
-    if browser_cache.is_dir():
-        candidates.extend(sorted(browser_cache.glob("node-*/node-*/bin/node"), reverse=True))
+    candidates: List[Path] = []
+    if os.name == "nt":
+        for cache_root in _browser_cache_roots():
+            if cache_root.is_dir():
+                candidates.extend(sorted(cache_root.glob("node-*/node-*/node.exe"), reverse=True))
+                candidates.extend(sorted(cache_root.glob("node-*/node.exe"), reverse=True))
+        prog_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        local_app = Path(os.environ.get("LOCALAPPDATA", str(home / "AppData/Local")))
+        candidates.extend([
+            prog_files / "nodejs/node.exe",
+            local_app / "Programs/nodejs/node.exe",
+            home / "scoop/apps/nodejs/current/node.exe",
+            home / "scoop/apps/nodejs-lts/current/node.exe",
+        ])
+    else:
+        candidates.extend([
+            Path("/opt/homebrew/bin/node"),
+            Path("/usr/local/bin/node"),
+            home / ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node",
+        ])
+        for cache_root in _browser_cache_roots():
+            if cache_root.is_dir():
+                candidates.extend(sorted(cache_root.glob("node-*/node-*/bin/node"), reverse=True))
     for path in candidates:
-        if path.is_file() and os.access(path, os.X_OK):
+        if path.is_file() and (os.name == "nt" or os.access(path, os.X_OK)):
             return path
     return None
 
 
 def discover_browser_env() -> Dict[str, str]:
-    """Discover Playwright NODE_LIB and Chromium paths matching scripts/with-env."""
+    """Discover Playwright NODE_LIB/PSYCHOENGINE_PLAYWRIGHT and Chromium paths matching scripts/with-env."""
     extra: Dict[str, str] = {}
     home = Path.home()
-    if not os.environ.get("NODE_LIB") and not (ROOT / "node_modules/playwright").is_dir():
-        cached = home / ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules"
-        if (cached / "playwright/index.mjs").is_file():
-            extra["NODE_LIB"] = str(cached)
-    if not os.environ.get("CHROMIUM"):
-        pw_cache = home / "Library/Caches/ms-playwright"
-        if pw_cache.is_dir():
-            apps = sorted(
-                pw_cache.glob(
-                    "chromium-*/chrome-mac-*/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
-                ),
-                reverse=True,
-            )
-            for app in apps:
-                if app.is_file() and os.access(app, os.X_OK):
-                    extra["CHROMIUM"] = str(app)
+    if (
+        not os.environ.get("PSYCHOENGINE_PLAYWRIGHT")
+        and not os.environ.get("NODE_LIB")
+        and not (ROOT / "node_modules/playwright").is_dir()
+    ):
+        for cache_root in _browser_cache_roots():
+            if cache_root.is_dir():
+                pw_entries = sorted(cache_root.glob("playwright-*/package/index.mjs"), reverse=True)
+                if pw_entries:
+                    extra["PSYCHOENGINE_PLAYWRIGHT"] = str(pw_entries[0])
                     break
+        if "PSYCHOENGINE_PLAYWRIGHT" not in extra:
+            cached = home / ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules"
+            if (cached / "playwright/index.mjs").is_file():
+                extra["NODE_LIB"] = str(cached)
+    if not os.environ.get("CHROMIUM"):
+        if os.name == "nt":
+            for cache_root in _browser_cache_roots():
+                if cache_root.is_dir():
+                    exes = sorted(cache_root.glob("chromium-*/chrome-win64/chrome.exe"), reverse=True)
+                    if exes:
+                        extra["CHROMIUM"] = str(exes[0])
+                        break
+        else:
+            pw_cache = home / "Library/Caches/ms-playwright"
+            if pw_cache.is_dir():
+                apps = sorted(
+                    pw_cache.glob(
+                        "chromium-*/chrome-mac-*/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+                    ),
+                    reverse=True,
+                )
+                for app in apps:
+                    if app.is_file() and os.access(app, os.X_OK):
+                        extra["CHROMIUM"] = str(app)
+                        break
     if not os.environ.get("DEFAULT_GPU"):
         extra["DEFAULT_GPU"] = "0" if sys.platform.startswith("linux") else "1"
     return extra
@@ -126,6 +222,52 @@ def git_revision(repo: Optional[Path]) -> Dict[str, Optional[str]]:
         return {"commit": None, "branch": None, "dirty": None}
 
 
+def _win32_process_stats(handle: int) -> Tuple[int, float, float]:
+    """Query Win32 PeakWorkingSetSize (bytes) and user/kernel CPU time (ms) from a process HANDLE."""
+    if os.name != "nt" or not handle:
+        return 0, 0.0, 0.0
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("cb", wt.DWORD),
+                ("PageFaultCount", wt.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        h_proc = ctypes.c_void_p(int(handle))
+
+        pmc = PROCESS_MEMORY_COUNTERS()
+        pmc.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
+        max_rss_bytes = 0
+        get_mem = getattr(k32, "K32GetProcessMemoryInfo", None)
+        if get_mem is None:
+            psapi = ctypes.WinDLL("psapi", use_last_error=True)
+            get_mem = psapi.GetProcessMemoryInfo
+        if get_mem(h_proc, ctypes.byref(pmc), pmc.cb):
+            max_rss_bytes = int(pmc.PeakWorkingSetSize)
+
+        ct, et, kt, ut = wt.FILETIME(), wt.FILETIME(), wt.FILETIME(), wt.FILETIME()
+        user_ms = 0.0
+        sys_ms = 0.0
+        if k32.GetProcessTimes(h_proc, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+            user_ms = ((ut.dwHighDateTime << 32) | ut.dwLowDateTime) / 10000.0
+            sys_ms = ((kt.dwHighDateTime << 32) | kt.dwLowDateTime) / 10000.0
+        return max_rss_bytes, user_ms, sys_ms
+    except Exception:
+        return 0, 0.0, 0.0
+
+
 def run_measured(
     cmd: Sequence[str],
     *,
@@ -137,6 +279,8 @@ def run_measured(
     """Execute a subprocess and capture wall time (ms) and exact child max RSS (bytes)."""
     cmd_list = [str(c) for c in cmd]
     proc_env = os.environ.copy()
+    if os.name == "nt":
+        proc_env.setdefault("PYTHONUTF8", "1")
     if env:
         proc_env.update(env)
 
@@ -231,26 +375,39 @@ def run_measured(
             "max_rss_bytes": max_rss_bytes,
         }
 
-    # Fallback on non-POSIX (Windows).
-    res = subprocess.run(
+    # Windows (non-POSIX): keep Popen handle open across exit to query Win32 PeakWorkingSetSize & times.
+    in_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
+    with subprocess.Popen(
         cmd_list,
         cwd=str(cwd),
         env=proc_env,
-        input=stdin_text,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
-    wall_ms = (time.perf_counter() - start) * 1000.0
-    return {
-        "returncode": res.returncode,
-        "stdout": res.stdout,
-        "stderr": res.stderr,
-        "wall_ms": wall_ms,
-        "user_ms": 0.0,
-        "sys_ms": 0.0,
-        "max_rss_bytes": 0,
-    }
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as proc:
+        try:
+            out_bytes, err_bytes = proc.communicate(input=in_bytes, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out_bytes, err_bytes = proc.communicate()
+            raise subprocess.TimeoutExpired(
+                cmd_list,
+                timeout,
+                output=out_bytes.decode("utf-8", errors="replace"),
+                stderr=err_bytes.decode("utf-8", errors="replace"),
+            )
+        wall_ms = (time.perf_counter() - start) * 1000.0
+        handle = getattr(proc, "_handle", None)
+        max_rss_bytes, user_ms, sys_ms = _win32_process_stats(int(handle) if handle is not None else 0)
+        return {
+            "returncode": int(proc.returncode if proc.returncode is not None else 1),
+            "stdout": out_bytes.decode("utf-8", errors="replace"),
+            "stderr": err_bytes.decode("utf-8", errors="replace"),
+            "wall_ms": wall_ms,
+            "user_ms": user_ms,
+            "sys_ms": sys_ms,
+            "max_rss_bytes": max_rss_bytes,
+        }
 
 
 @dataclass
@@ -334,6 +491,21 @@ class EngineClient:
         self.env["ENGINE_HOME"] = str(engine_cfg.home.resolve())
         self.env["ENGINE_RESIDENT"] = "0"
         self.env.pop("ENGINE_SOCKET", None)
+        if os.name == "nt":
+            self.env.setdefault("PYTHONUTF8", "1")
+            self.env.setdefault("WGPU_BACKEND", "dx12")
+            # Ensure Windows finds DXC (dxcompiler.dll/dxil.dll) and SDL3.dll for each engine.
+            path_parts = [p for p in self.env.get("PATH", "").split(os.pathsep) if p]
+            for extra_dir in (
+                engine_cfg.native_player.resolve().parent,
+                self.binary.parent,
+                engine_cfg.home.resolve() / "ffi/sdl3/vendor/windows-x64/lib",
+            ):
+                if extra_dir.is_dir():
+                    s_dir = str(extra_dir)
+                    if s_dir not in path_parts:
+                        path_parts.insert(0, s_dir)
+            self.env["PATH"] = os.pathsep.join(path_parts)
         if extra_env:
             self.env.update(extra_env)
         self.max_rss_bytes: int = 0
@@ -505,7 +677,7 @@ class BenchContext:
             apps = sorted(dist_web.glob("app-*")) if dist_web.is_dir() else []
             if not apps:
                 if export_root.exists():
-                    shutil.rmtree(export_root)
+                    safe_rmtree(export_root)
                 export_root.mkdir(parents=True, exist_ok=True)
                 client = EngineClient(cfg, export_root / "state")
                 project = export_root / "project"
@@ -1012,7 +1184,7 @@ def write_reports(out_dir: Path, report: Dict[str, Any]) -> Tuple[Path, Path]:
 
 def make_default_engines(
     *,
-    rust_home: Path = Path("/tmp/pe-rust-main"),
+    rust_home: Path = DEFAULT_RUST_HOME,
     rust_engine: Optional[Path] = None,
     venom_home: Path = ROOT,
     venom_engine: Optional[Path] = None,
@@ -1054,7 +1226,7 @@ def run_standalone_suite(spec: SubsystemSpec) -> None:
     import argparse
 
     parser = argparse.ArgumentParser(description=f"Subsystem {spec.index:02d}: {spec.name} — {spec.description}")
-    parser.add_argument("--rust-home", type=Path, default=Path("/tmp/pe-rust-main"))
+    parser.add_argument("--rust-home", type=Path, default=DEFAULT_RUST_HOME)
     parser.add_argument("--rust-engine", type=Path)
     parser.add_argument("--venom-engine", type=Path, default=ROOT / "target/release/engine")
     parser.add_argument("--rust-client", type=Path)

@@ -28,6 +28,8 @@ from common import (  # noqa: E402
     SampleResult,
     SubsystemSpec,
     run_standalone_suite,
+    safe_rmtree,
+    safe_tempdir,
 )
 
 
@@ -121,7 +123,7 @@ def _ensure_bell_export(ctx: BenchContext, cfg: EngineConfig) -> Tuple[Path, Pat
     apps = sorted(dist_web.glob("app-*")) if dist_web.is_dir() else []
     if not apps:
         if cache.exists():
-            shutil.rmtree(cache)
+            safe_rmtree(cache)
         cache.mkdir(parents=True, exist_ok=True)
         shutil.copytree(
             cfg.home / "tests/fixtures/bell-yard",
@@ -143,7 +145,7 @@ def _run_sample(ctx: BenchContext, cfg: EngineConfig, sample_idx: int) -> Sample
     app_dir, route_path, info = _ensure_bell_export(ctx, cfg)
     wasm_repeats = 3 if ctx.quick else 7
 
-    with tempfile.TemporaryDirectory(prefix=f"bench-nw-{cfg.label}-") as tmp:
+    with safe_tempdir(prefix=f"bench-nw-{cfg.label}-") as tmp:
         work = Path(tmp)
         client = EngineClient(cfg, work / "state")
 

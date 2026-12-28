@@ -23,6 +23,7 @@ from common import (  # noqa: E402
     SampleResult,
     SubsystemSpec,
     run_standalone_suite,
+    safe_tempdir,
 )
 
 
@@ -37,7 +38,7 @@ def _check_prereqs(ctx: BenchContext, cfg: EngineConfig) -> Tuple[bool, str]:
 
 def _native_rss_probe(ctx: BenchContext, cfg: EngineConfig) -> Dict[str, Any]:
     ticks = 240 if ctx.quick else 720
-    with tempfile.TemporaryDirectory(prefix=f"bench-mem-{cfg.label}-") as tmp:
+    with safe_tempdir(prefix=f"bench-mem-{cfg.label}-") as tmp:
         work = Path(tmp)
         client = EngineClient(cfg, work / "state")
         project = work / "project"

@@ -23,6 +23,7 @@ from common import (  # noqa: E402
     SampleResult,
     SubsystemSpec,
     run_standalone_suite,
+    safe_tempdir,
     sha256_json,
 )
 
@@ -48,7 +49,7 @@ def _run_sample(ctx: BenchContext, cfg: EngineConfig, sample_idx: int) -> Sample
     match_iters = 32 if ctx.quick else 64
     pose_probes = 4 if ctx.quick else 12
 
-    with tempfile.TemporaryDirectory(prefix=f"bench-anim-{cfg.label}-") as tmp:
+    with safe_tempdir(prefix=f"bench-anim-{cfg.label}-") as tmp:
         work = Path(tmp)
         client = EngineClient(cfg, work / "state")
         project = work / "project"

@@ -25,6 +25,7 @@ from common import (  # noqa: E402
     SampleResult,
     SubsystemSpec,
     run_standalone_suite,
+    safe_tempdir,
 )
 
 
@@ -42,7 +43,7 @@ def _native_bell_yard(ctx: BenchContext, cfg: EngineConfig) -> Dict[str, Any]:
     fixture_src = cfg.home / "tests/fixtures/bell-yard"
     if not fixture_src.is_dir():
         return {}
-    with tempfile.TemporaryDirectory(prefix=f"bench-bell-{cfg.label}-") as tmp:
+    with safe_tempdir(prefix=f"bench-bell-{cfg.label}-") as tmp:
         work = Path(tmp)
         project = work / "bell-yard"
         shutil.copytree(fixture_src, project, ignore=shutil.ignore_patterns(".engine", "dist"))

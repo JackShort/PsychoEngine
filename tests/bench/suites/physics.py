@@ -22,6 +22,7 @@ from common import (  # noqa: E402
     SampleResult,
     SubsystemSpec,
     run_standalone_suite,
+    safe_tempdir,
     sha256_json,
 )
 
@@ -37,7 +38,7 @@ def _check_prereqs(ctx: BenchContext, cfg: EngineConfig) -> Tuple[bool, str]:
 
 def _native_physics_queries(ctx: BenchContext, cfg: EngineConfig) -> Dict[str, Any]:
     """Run deterministic native physics stepping + ray/sweep/overlap query batch."""
-    with tempfile.TemporaryDirectory(prefix=f"bench-phys-{cfg.label}-") as tmp:
+    with safe_tempdir(prefix=f"bench-phys-{cfg.label}-") as tmp:
         work = Path(tmp)
         client = EngineClient(cfg, work / "state")
         project = work / "project"

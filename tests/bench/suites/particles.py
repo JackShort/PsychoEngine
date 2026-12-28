@@ -25,6 +25,7 @@ from common import (  # noqa: E402
     SampleResult,
     SubsystemSpec,
     run_standalone_suite,
+    safe_tempdir,
     sha256_bytes,
     sha256_json,
 )
@@ -65,7 +66,7 @@ def _check_prereqs(ctx: BenchContext, cfg: EngineConfig) -> Tuple[bool, str]:
 
 def _native_particles_inspect(ctx: BenchContext, cfg: EngineConfig) -> Dict[str, Any]:
     emitters = 48 if ctx.quick else 128
-    with tempfile.TemporaryDirectory(prefix=f"bench-vfx-{cfg.label}-") as tmp:
+    with safe_tempdir(prefix=f"bench-vfx-{cfg.label}-") as tmp:
         work = Path(tmp)
         client = EngineClient(cfg, work / "state")
         project = work / "project"

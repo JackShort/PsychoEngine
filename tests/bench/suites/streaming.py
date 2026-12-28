@@ -23,6 +23,7 @@ from common import (  # noqa: E402
     SampleResult,
     SubsystemSpec,
     run_standalone_suite,
+    safe_tempdir,
     sha256_json,
 )
 
@@ -41,7 +42,7 @@ def _native_streaming_and_incremental(ctx: BenchContext, cfg: EngineConfig) -> D
     from large_scene import office  # noqa: E402
 
     # 1. 4,096-cell streamed grid authoring & level.inspect (no custom script needed)
-    with tempfile.TemporaryDirectory(prefix=f"bench-stream-{cfg.label}-") as tmp:
+    with safe_tempdir(prefix=f"bench-stream-{cfg.label}-") as tmp:
         work = Path(tmp)
         client = EngineClient(cfg, work / "state")
         project = work / "stream_project"

@@ -21,6 +21,7 @@ if str(BENCH_DIR) not in sys.path:
 
 from common import (  # noqa: E402
     BenchContext,
+    DEFAULT_RUST_HOME,
     ROOT,
     build_report,
     discover_browser_env,
@@ -78,8 +79,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--rust-home",
         type=Path,
-        default=Path("/tmp/pe-rust-main"),
-        help="Rust origin/main checkout root (default: /tmp/pe-rust-main)",
+        default=DEFAULT_RUST_HOME,
+        help=f"Rust origin/main checkout root (default: {DEFAULT_RUST_HOME})",
     )
     parser.add_argument(
         "--rust-engine",
