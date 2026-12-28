@@ -1693,3 +1693,45 @@ test "ER-152 rigid shadow-only cards follow the independent haze frustum while o
         }
     }
 }
+
+priv fn shadow_bounds_case(mut rows: InstanceLists, compare: bool, frame: u32, clip: pe_math.Mat4, eye: pe_math.Vec3, state: ActorState) {
+    let frusta = [OrthoFrustum.from_clip(clip); 5]
+    for k in 0u32..5u32 {
+        if (frame + k) % 3u32 == 0u32 { frusta[k.to_u64()] = OrthoFrustum.between(clip, 1u32) }
+    }
+    rows.frame.audit = compare
+    rows.frame.sight.look([ListView { eye, clip, px: 500.0f32 }])
+    rows.frame.picture = frame + 1u32
+    rows.frame.reset = frame == 0u32
+    rows.frame.sun = .Some(frusta)
+    rows.frame.keyed = frame % 2u32 == 1u32
+    rows.prepare([state], [])
+}
+
+test "ER-139 one-piece shadow bounds follow lamps and cached cascades" {
+    let make_lists = || -> InstanceLists {
+        let unit = PieceBounds { lo: pe_math.Vec3.splat(-0.5f32), hi: pe_math.Vec3.splat(0.5f32) }
+        let model = DrawModel.of([ModelPiece { first: 0u32, count: 3u32, rest: unit }])
+        let actor = SceneActor { tag: 1u32, state: .Some(0u32), parts: [ActorPart.new(0u32, pe_math.Mat4.identity(), [PiecePaint {}])] }
+        InstanceLists.new([move model], [move actor])
+    }
+    let (fast, audit) = (make_lists(), make_lists())
+    let eye = pe_math.vec3(0.0f32, 0.5f32, 7.0f32)
+    let clip = pe_math.Mat4.perspective_infinite_reverse_rh(0.8f32, 1.5f32, 0.1f32)
+        .mul_mat4(pe_math.Mat4.look_at_rh(eye, pe_math.Vec3.zero(), pe_math.Vec3.unit_y()))
+    let styles = Vec.filled<[u32; 6]>(1u64, [0u32; 6])
+    let x = [0.0f32, 21.0f32, 21.01f32, 21.1f32, 139.0f32, 143.0f32]
+    std.sync.SimPool.with_threads<()>(1u64, || {
+        for frame in 0u32..36u32 {
+            let state = ActorState { translation: pe_math.vec3(x[(frame / 6u32).to_u64()], 0.0f32, 0.0f32) }
+            shadow_bounds_case(mut fast, false, frame, clip, eye, state)
+            shadow_bounds_case(mut audit, true, frame, clip, eye, state)
+            assert fast.groups[0u64].actors[0u64].last_parent.w_axis.x == state.translation.x
+            let df = fast.digest_seen(mut styles)
+            let ds = audit.digest_seen(mut styles)
+            for i in 0u64..6u64 { assert df[i].sum == ds[i].sum }
+            assert fast.frame_totals() == audit.frame_totals()
+            assert fast.instances.len() == audit.instances.len()
+        }
+    })
+}

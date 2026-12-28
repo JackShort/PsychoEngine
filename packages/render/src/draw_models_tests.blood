@@ -277,3 +277,32 @@ test "one joint carries a piece when it holds all its triangles at every level" 
     g.vertices[3u64].joints[0u64] = 9u16
     assert !carried_by_one(m, 0u64, g, .None)
 }
+
+test "a streamed page draws contiguous glass bodies separately without growing its index allocation" {
+    // Rust b9a85792b. A page can point at existing triangle runs, unlike a
+    // foundation mesh which can allocate another copy in body order.
+    let half = pe_math.vec3(0.6f32, 0.9f32, 0.003f32)
+    let g = boxes_of_glass([(pe_math.Vec3.zero(), half, 1.0f32), (pe_math.vec3(0.0f32, 0.0f32, -1.0f32), half, 1.0f32)])
+    let m = art.Model.none()
+    let piece = glass_piece(0u64, g)
+    piece.material.shading = .Some(world.Shading { family: .Glass })
+    m.pieces.push(move piece)
+    m.page = .Some(7u32)
+    let news = ModelNews { page: 7u32, slot: 0u64, part: .Own, first: 300u32, vertices: 0u32, deltas: 0u32, stream: move g }
+    let ready = DrawModel.of_model(m, [])
+    ready.installed_page(m, news)
+    assert ready.base == .Some(300u32) && ready.glass.len() == 2u64
+    assert (ready.glass[0u64].first, ready.glass[0u64].count) == (0u32, 36u32)
+    assert (ready.glass[1u64].first, ready.glass[1u64].count) == (36u32, 36u32)
+    // Relocation changes the page base, never its piece-relative indices.
+    ready.moved_page(.Own, .Some(900u32))
+    assert ready.base == .Some(900u32) && ready.glass[1u64].first == 36u32
+    // Rotate left 18 indices, leaving the first body in two disjoint runs.
+    // A page from before body ordering falls back to its original piece.
+    let rotated = Vec.with_capacity<u32>(72u64)
+    for i in 0u64..72u64 { rotated.push(news.stream.indices[(i + 18u64) % 72u64]) }
+    news.stream.indices = move rotated
+    let legacy = DrawModel.of_model(m, [])
+    legacy.installed_page(m, news)
+    assert legacy.glass.is_empty() && legacy.pieces[0u64].parts == [0u32; 2]
+}
