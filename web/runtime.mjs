@@ -1151,6 +1151,7 @@ async function render(data) {
     }
   }
   // Surface acquisition can fail after input has already advanced the game.
+  inputTick=frameClock.inputTick(g.tick(),inputTick)
   if (!renderer.draw(g,JSON.stringify(opts))) { send('skip',{sequence:data.sequence,tick:g.tick(),...(inputTick&&{inputTick})}); return }
   if(hold){
     stream()

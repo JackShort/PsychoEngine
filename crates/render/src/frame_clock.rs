@@ -15,6 +15,7 @@ struct Plan {
     predict: bool,
     pipeline: bool,
     deferred: bool,
+    controls: bool,
     pulse: bool,
 }
 
@@ -155,6 +156,7 @@ impl WebFrameClock {
             predict,
             pipeline,
             deferred,
+            controls,
             pulse: controls && pulse,
         };
         vec![
@@ -200,6 +202,16 @@ impl WebFrameClock {
             self.depth = 4;
         }
         self.depth
+    }
+
+    /// Retire only an input consumed by this callback. A no-op controls
+    /// submission may return the current tick without recording a new row.
+    /// Predicted work can reserve a later tick beyond this picture.
+    pub fn input_tick(&self, accepted: u32, recorded: u32) -> u32 {
+        if accepted <= self.before || !self.plan.controls || self.timeline || self.menu {
+            return 0;
+        }
+        recorded.max(self.before + 1)
     }
 
     /// Restore held inputs on the first free tick after a pulse.
@@ -356,6 +368,11 @@ mod tests {
         assert_eq!(plan[1], 3.);
         assert_eq!(&plan[3..=5], &[1., 0., 1.]);
         assert_eq!(c.commit(11, false, 0, false), 4);
+        assert_eq!(c.input_tick(10, 11), 0);
+        assert_eq!(c.input_tick(11, 0), 11);
+        assert_eq!(c.input_tick(11, 9), 11);
+        assert_eq!(c.input_tick(11, 10), 11);
+        assert_eq!(c.input_tick(11, 14), 14);
         let stop = c.begin(
             11, 0., 1., true, 12, false, false, false, false, false, false, true, true, true, true,
             true, false, true,

@@ -24,6 +24,9 @@ export class FrameClock {
   commit(tick, ended, level) {
     return this.clock.commit(tick, !!ended, level?.advanced, !!level?.resetCarry)
   }
+  inputTick(accepted, recorded) {
+    return this.clock.input_tick(accepted, recorded)
+  }
   release(first) {
     const [release, count] = this.clock.release(first)
     return {release, count}
