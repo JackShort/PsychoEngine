@@ -355,6 +355,61 @@ fn foreign(q: &Value) -> Value {
     }
     json!({"from":from,"slot":slot})
 }
+// Mark precisely one recording for this build. Replacing the slot or
+// opening it in a newer build gives it a fresh compatibility check.
+const MAX_REFUSALS: usize = 64;
+fn save_keys(q: &Value) -> Value {
+    let family = format!("arcade.{}.", text(&q["game"]));
+    json!({"family": family, "prefix":format!("{family}{}.",text(&q["simulation"])),
+        "refused":format!("{family}refused"),
+        "notice":"A saved game from another version is still here. See Saves & replays.","duration":8000})
+}
+fn refusal_history(q: &Value) -> &[Value] {
+    if !q["build"].is_string() || q["history"]["build"] != q["build"] {
+        return &[];
+    }
+    let all = array(&q["history"]["saves"]);
+    &all[all.len().saturating_sub(MAX_REFUSALS)..]
+}
+fn refusal(q: &Value, simulation: &str, slot: &str) -> String {
+    format!("{simulation}.{slot}.{}", text(&q["dateKey"]))
+}
+fn remember(q: &Value) -> Value {
+    let from = q["from"].as_str().unwrap_or_else(|| text(&q["simulation"]));
+    let mark = refusal(q, from, text(&q["slot"]));
+    let prior = refusal_history(q);
+    let mut kept: Vec<_> = prior[prior.len().saturating_sub(MAX_REFUSALS - 1)..]
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    kept.push(&mark);
+    json!({"build":q["build"],"saves":kept})
+}
+fn catalog(q: &Value) -> Value {
+    if q["record"] != true || q["validDate"] != true || q["known"] == true {
+        return Value::Null;
+    }
+    let mut item = if q["foreign"] == true {
+        let candidate = foreign(q);
+        if candidate.is_null() {
+            return Value::Null;
+        }
+        candidate
+    } else {
+        json!({"slot":q["slot"]})
+    };
+    let from = item["from"]
+        .as_str()
+        .unwrap_or_else(|| text(&q["simulation"]));
+    let key = refusal(q, from, text(&item["slot"]));
+    let blocked = refusal_history(q)
+        .iter()
+        .any(|v| v.as_str() == Some(key.as_str()));
+    item["other"] = json!(blocked);
+    item["invalid"] = json!(blocked);
+    item
+}
+
 fn status(q: &Value) -> Value {
     let playing = q["phase"] == "playing";
     let active = playing || (q["phase"] == "replay" && q["paused"] != true);
@@ -420,6 +475,9 @@ pub(super) fn request(q: &Value) -> Value {
         "screen" => cover(q),
         "records" => records(q),
         "foreign" => foreign(q),
+        "saveKeys" => save_keys(q),
+        "remember" => remember(q),
+        "catalog" => catalog(q),
         "status" => status(q),
         "receipt" => receipt(q),
         "controller" => controller(q),
@@ -496,6 +554,24 @@ pub(super) fn request(q: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refusal_is_scoped_to_a_build_slot_and_recording() {
+        let mut history = json!({"build":"one","saves":[]});
+        for i in 0..66 {
+            history = remember(
+                &json!({"history":history,"build":"one","from":"past","slot":"manual","dateKey":i.to_string()}),
+            );
+        }
+        assert_eq!(history["saves"].as_array().unwrap().len(), 64);
+        assert_eq!(history["saves"][0], "past.manual.2");
+        let mut q = json!({"simulation":"here","key":"past.manual","record":true,"validDate":true,"dateKey":"65","date":65,"foreign":true,"build":"one","history":history});
+        assert_eq!(catalog(&q)["invalid"], true);
+        q["build"] = json!("two");
+        assert_eq!(catalog(&q)["invalid"], false);
+        q["previous"] = json!(65);
+        assert!(catalog(&q).is_null());
+    }
+
     use super::*;
     #[test]
     fn arcade_shell_holds_late_frames_and_chooses_recent_resume() {

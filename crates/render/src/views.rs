@@ -11,6 +11,24 @@
 use super::*;
 use crate::lens::{Lens,MAX_VIEWS,place};
 
+fn view_grid([dw,dh,rw,rh]:[u32;4], w:u32, h:u32) -> [u32;4] {
+    let (w,h)=(w.max(8),h.max(8));
+    let inner=|v:u32,drawn:u32,shown:u32| {
+        let scale=drawn as f32/shown as f32;
+        ((v as f32*scale) as u32).max(8).next_multiple_of(2).min(drawn)
+    };
+    [inner(w,dw,rw),inner(h,dh,rh),w,h]
+}
+
+#[test]
+fn stereo_shares_the_committed_grid_and_jitter_period() {
+    let full=tier_dims(1280,720,1.,crate::tier::Tier::Mobile,8192);
+    assert_eq!(view_grid(full,1280,720),full);
+    let eye=view_grid(full,640,720);
+    assert_eq!(eye,[480,540,640,720]);
+    assert_eq!(quality::tsr_jitter_phases(target_scale(eye)),16);
+}
+
 /// Everything a view after the first owns.
 pub(super) struct Sub{
     pub(super) targets:Box<Targets>,frame:Box<Frame>,generation:u32,
@@ -105,7 +123,13 @@ impl Renderer{
         let ports=rects.iter().map(|r|place(*r,display)).collect::<Vec<_>>();
         if ports.iter().any(|p|p[2]<8||p[3]<8){return Err("a view covers at least 8 by 8 display pixels".into())}
         let max_dim=self.device.limits().max_texture_dimension_2d;
-        let sizes=rects.iter().map(|r|{let [_,_,w,h]=place(*r,resolve);dims(w,h,scale,max_dim)}).collect::<Vec<_>>();
+        // Respect the tier budget once across the complete display. Each
+        // view gets its share of that grid, including the final even edges.
+        let grid=tier_dims(resolve[0],resolve[1],scale,self.tier,max_dim);
+        let sizes=rects.iter().map(|r|{
+            let [_,_,w,h]=place(*r,resolve);
+            view_grid(grid, w, h)
+        }).collect::<Vec<_>>();
         if sizes[0]!=self.targets.dimensions(){
             self.targets=Targets::new(&self.device,&self.program,&self.steady,sizes[0],self.frame.uses_lens());
             self.resize_native_plugins();
@@ -175,7 +199,9 @@ impl Renderer{
             let reset=shared.cut||lens.cut||sub.generation==0||delta>8.;
             if reset{sub.generation=0}
             let optic=lens.optic(width,height);
-            let jitter=if self.anti_aliasing.temporal()&&camera.jitter&&camera.debug==0{halton(sub.generation%8+1)*vec2(2./width,2./height)}else{Vec2::ZERO};
+            let scale=target_scale(size);
+            let phases=quality::tsr_jitter_phases(scale);
+            let jitter=if self.anti_aliasing.temporal()&&camera.jitter&&camera.debug==0{halton(sub.generation%phases+1)*vec2(2./width,2./height)}else{Vec2::ZERO};
             let clip=tr(jitter.x,jitter.y,0.)*optic.proj*optic.view;
             let (inv_clip,camera_dir)=crate::lens::inverse_clip_reverse_z(optic.view,optic.proj,jitter,eye,optic.near,optic.far);
             let clip_changed=(last.clip_planes.x-optic.near).abs()>1e-6||(last.clip_planes.y-optic.far).abs()>1e-4;
@@ -190,7 +216,7 @@ impl Renderer{
             f.eye=eye.extend(camera.seconds);
             f.view=focus.extend(if reset{camera.seconds}else{last.eye.w});
             f.screen=vec4(width,height,size[2]as f32,size[3]as f32);
-            f.lens=vec4(optic.px,jitter.x,jitter.y,camera.scale);
+            f.lens=vec4(optic.px,jitter.x,jitter.y,scale);
             f.settings[1]=reset as u32;f.motion_ctrl.w=settling(sub.generation,8);
             f.aux=vec4(camera.focus,(clip_changed||delta>0.25||focus.distance(last.view.truncate())>0.35)as u32 as f32,last.lens.y,last.lens.z);
             f.clip_planes=vec4(optic.near,optic.far,optic.near.recip(),optic.far.recip());

@@ -1040,8 +1040,11 @@ function configureTarget(data) {
   if(data.antiAliasing!==undefined&&data.antiAliasing!==antiAliasing&&renderer.setAntiAliasing?.(data.antiAliasing)){
     antiAliasing=data.antiAliasing
   }
-  if (Math.abs(data.scale-scale)>.002 || width!==data.width || height!==data.height || resolveWidth!==data.resolveWidth || resolveHeight!==data.resolveHeight) {
-    width=data.width; height=data.height; resolveWidth=data.resolveWidth; resolveHeight=data.resolveHeight; scale=data.scale
+  // A small fixed-scale change can move the internal grid by several
+  // pixels. Only the renderer knows when the final targets can be reused.
+  const nextScale=data.scale??scale
+  if (nextScale!==scale || width!==data.width || height!==data.height || resolveWidth!==data.resolveWidth || resolveHeight!==data.resolveHeight) {
+    width=data.width; height=data.height; resolveWidth=data.resolveWidth; resolveHeight=data.resolveHeight; scale=nextScale
     renderer.resize(width,height,scale,resolveWidth,resolveHeight)
   }
 }

@@ -226,5 +226,64 @@ assert(flow('start').reset)
 assert(!flow('menu').leave)
 assert.equal(flow('failure').phase,'failure')
 assert.equal(flow('ready'),null)
+// A refusal belongs to one build and one version of a slot. Retain the last
+// 64 markers, independent of the size or content of a recording.
+{
+  const current={build:'A',simulation:'now'}
+  const {prefix,refused}=plan('saveKeys',{game:'demo',...current})
+  assert.equal(prefix,'arcade.demo.now.')
+  assert.equal(refused,'arcade.demo.refused')
+  let history
+  for(let i=1;i<=70;++i){
+    history=plan('remember',{...current,history,from:'prior',slot:'manual',dateKey:String(i)})
+  }
+  assert.equal(history.saves.length,64)
+  assert.equal(history.saves[0],'prior.manual.7')
+  const match=extra=>plan('catalog',{...current,history,foreign:true,key:'prior.manual',
+    record:true,validDate:true,date:70,dateKey:'70',...extra})
+  assert.deepEqual(match(),{slot:'manual',from:'prior',invalid:true,other:true})
+  assert.equal(match({build:'B'}).invalid,false)
+  assert.equal(match({date:71,dateKey:'71'}).invalid,false)
+  assert.equal(match({date:6,dateKey:'6'}).invalid,false)
+  assert.equal(match({previous:69}).invalid,true)
+  for(const skip of [{previous:70},{key:'prior.manual.extra'},{key:'now.manual'},
+    {record:false},{validDate:false},{known:true}]){
+    assert.equal(match(skip),null)
+  }
+  history=plan('remember',{...current,history,build:'B',slot:'manual',dateKey:'70'})
+  assert.deepEqual(history,{build:'B',saves:['now.manual.70']})
+  assert.deepEqual(match({foreign:false,slot:'manual',build:'B'}),{slot:'manual',invalid:true,other:true})
+}
+
+// The authored interface should offer the next usable save, without marking
+// it as a local write. Failure and import decisions never need file contents.
+{
+  const shelf=(action,fields)=>pageRules('lifecycle','saves',{action,...fields},rules)
+  assert.equal(shelf('key',{game:'demo'}),'game.demo.local')
+  assert.equal(shelf('slot',{slot:''}),'local')
+  assert.equal(shelf('filename',{game:'demo',ticks:93}),'demo-93.recording.json')
+  const entry={tick:44,generation:3,recovered:true,legacy:false}
+  const others=[{slot:'auto',tick:101,refused:false},{slot:'local',tick:100,refused:true},
+    {slot:'local',tick:76,refused:false}]
+  const view={hasSave:true,lastSaved:44}
+  assert.deepEqual(shelf('initial',{entry,others}),{view,persistence:{mode:'persistent',slot:'local',...entry}})
+  assert.deepEqual(shelf('initial',{entry:{...entry,from:'prior'},others:[]}),{view,persistence:{mode:'none'}})
+  assert.deepEqual(shelf('initial',{others}).view,{hasSave:true,lastSaved:76})
+  assert.deepEqual(shelf('refused',{view,others}),{hasSave:true,lastSaved:76})
+  assert.deepEqual(shelf('refused',{view,others:others.slice(0,2)}),{hasSave:false,lastSaved:44})
+  assert.deepEqual(shelf('snapshot',{view,tick:98,slot:'auto'}),view)
+  assert.deepEqual(shelf('snapshot',{view,tick:98}),{hasSave:true,lastSaved:98})
+  const rejection={id:'load',reason:'worker: other_version'}
+  assert.deepEqual(shelf('failure',rejection),{refuse:true})
+  assert.match(shelf('failure',{...rejection,external:true}).error,/another version/)
+  assert.deepEqual(shelf('failure',{...rejection,id:'save'}),{report:true})
+  assert.deepEqual(shelf('failure',{id:'replay',reason:'bad file'}),{error:'bad file'})
+  assert.equal(shelf('import',{size:128*1024*1024,replay:true}).operation,'replay')
+  assert.match(shelf('import',{size:128*1024*1024+1}).error,/128 MiB/)
+  const restore=sourceBuild=>pageRules('lifecycle','restore',{operation:'load',sourceBuild,build:'A'},rules)
+  assert(restore('A').interface)
+  assert(!restore('B').interface)
+}
+
 rules.free()
 console.log('PASS single-seat bindings, save cancellation, replay, recovery and HUD')

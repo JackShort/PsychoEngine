@@ -72,7 +72,7 @@ struct Camera{
     #[serde(rename="shadowCacheMiB")] shadow_cache_mib:Option<u32>,
     #[serde(rename="gpuBudgetMiB")] gpu_budget_mib:Option<u32>,
     cluster_error:Option<f32>,cluster_error_scale:Option<f32>,cluster_depth:bool,
-    eye:[f32;3],target:[f32;3],fov:f32,roll:f32,seconds:f32,alpha:f32,scale:f32,
+    eye:[f32;3],target:[f32;3],fov:f32,roll:f32,seconds:f32,alpha:f32,scale:Option<f32>,
     near_meters:Option<f32>,far_meters:Option<f32>,
     viewmodel_fov:Option<f32>,viewmodel_near_meters:Option<f32>,viewmodel:Option<bool>,
     mask:[u32;4],cut:bool,audit:bool,focus:f32,debug:u32,gi:u32,rays:u32,
@@ -112,7 +112,7 @@ struct Camera{
     held:Vec<crate::visual::placed::HeldPose>,
 }
 impl Default for Camera{
-    fn default()->Self{Self{eye:[0.,52.,59.],target:[0.,0.,0.],fov:49.,roll:0.,seconds:0.,alpha:1.,scale:1.,near_meters:None,far_meters:None,
+    fn default()->Self{Self{eye:[0.,52.,59.],target:[0.,0.,0.],fov:49.,roll:0.,seconds:0.,alpha:1.,scale:None,near_meters:None,far_meters:None,
       viewmodel_fov:None,viewmodel_near_meters:None,viewmodel:None,
       grade:None,optics:None,_arm:None,_gains:None,up:None,clip:None,probe_target:None,shading:Default::default(),shadow_cache_mib:None,gpu_budget_mib:None,cluster_error:None,cluster_error_scale:None,cluster_depth:true,
       mask:[0;4],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
@@ -1202,7 +1202,7 @@ pub struct Renderer{
    pub(crate) overlay:Option<Box<crate::ui::Overlay>>,
    pub(crate) debug_draw:crate::debug_draw::Pass,
    device_info:Value,program:Box<Programs>,native_plugins:Vec<Box<dyn crate::plugin::RenderPluginInstance>>,water_records_fallback:Buffer,steady:Box<Persistent>,bind:SteadyBindings,targets:Box<Targets>,
-   grade:world::grading::Grade,optics:Option<world::grading::Optics>,resolve:Option<[u32;2]>,quality:quality::Quality,
+   grade:world::grading::Grade,optics:Option<world::grading::Optics>,resolve:Option<[u32;2]>,requested_scale:f32,quality:quality::Quality,
    anti_aliasing:quality::AntiAliasing,
    cluster_error_scale:f32,
    /// Whether this frame draws the geometry of materials that can once, with
@@ -1283,6 +1283,9 @@ fn dims(w:u32,h:u32,scale:f32,max_dim:u32)->[u32;4]{
 fn tier_dims(w:u32,h:u32,scale:f32,tier:crate::tier::Tier,max_dim:u32)->[u32;4]{
     let [x,y]=display_dims(w,h,max_dim);
     dims(x,y,tier.internal_scale(scale,x,y),max_dim)
+}
+fn target_scale([drawn,_,shown,_]:[u32;4])->f32{
+    drawn as f32/shown as f32
 }
 #[path="planar.rs"]pub(crate) mod planar;
 #[cfg(any(test,feature="path-tracer"))]#[path="path_tracer.rs"]pub(crate) mod path_tracer;
@@ -1422,6 +1425,18 @@ fn display_and_internal_dims_support_high_res_supersampling_and_clamp_to_device(
     assert_eq!(tier_dims(1920, 1080, 1.5, Tier::Ultra, 16_384), [2880, 1620, 1920, 1080]);
     let mobile = tier_dims(1920, 1080, 2.0, Tier::Mobile, 16_384);
     assert_eq!(mobile, [960, 540, 1920, 1080]);
+    let pinned = tier_dims(1280, 720, 1., Tier::Mobile, 8192);
+    assert_eq!(pinned, [960, 540, 1280, 720]);
+    assert_eq!(target_scale(pinned), 0.75);
+    assert_eq!(quality::tsr_jitter_phases(target_scale(pinned)), 16);
+    assert_eq!(quality::tsr_jitter_phases(target_scale(dims(1280, 720, 1., 8192))), 8);
+    let moved = dims(1920, 1080, 0.501, 8192);
+    assert_eq!(moved, [962, 542, 1920, 1080]);
+    assert_eq!(dims(1920, 1080, 0.5011, 8192), moved);
+    assert_ne!(dims(1920, 1080, 0.5, 8192), moved);
+    assert_eq!(dims(1920, 1080, 2., 2049), [2048, 1152, 1920, 1080]);
+    assert_eq!(resolve_dims([1280, 720], Some([602, 0])), [1280, 720]);
+    assert_eq!(resolve_dims([721, 209], Some([850, 450])), [721, 209]);
 }
 
 #[test]
@@ -1898,7 +1913,7 @@ impl Plan{
       let bind=SteadyBindings::new(&device,&program,&steady,Renderer::resolve_water_records(&native_plugins,&water_records_fallback));
       let exact=whole||output.is_none();
       let queue=crate::post::Post::new(&device,queue);
-      Ok(Renderer{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,lead:Default::default(),plugin_lead:Default::default(),survey:None,device_info,program,native_plugins,water_records_fallback,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Default::default(),frames:0,generation:0,last_tick:0,shown_epoch:0,compact,tier,render_budgets,pools,fault,cpu:[0.;3],clock,light_frame:0,subs:vec![],ports:vec![],rtt_slots:std::array::from_fn(|_|None),bend_keys:Default::default(),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
+      Ok(Renderer{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,lead:Default::default(),plugin_lead:Default::default(),survey:None,device_info,program,native_plugins,water_records_fallback,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,requested_scale:scale,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Default::default(),frames:0,generation:0,last_tick:0,shown_epoch:0,compact,tier,render_budgets,pools,fault,cpu:[0.;3],clock,light_frame:0,subs:vec![],ports:vec![],rtt_slots:std::array::from_fn(|_|None),bend_keys:Default::default(),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
          #[cfg(any(test,feature="path-tracer"))]path:Default::default(),
          #[cfg(target_arch="wasm32")]live:None,
          #[cfg(target_arch="wasm32")]pipelines:None,
@@ -2112,6 +2127,7 @@ impl Renderer{
        if self.film.is_some(){return}
        let max_dim=self.device.limits().max_texture_dimension_2d;
        let display=display_dims(w,h,max_dim);
+       self.requested_scale=scale;
        self.resolve=resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]);
        let [rw,rh]=resolve_dims(display,self.resolve);
        let value=tier_dims(rw,rh,scale,self.tier,max_dim);
@@ -2287,13 +2303,17 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
           self.targets.rebind_steady(&self.device,&self.program,&self.steady,self.bind.viewmodel_uniform());
           self.invalidate_live_inspector();
       }
-      if !lenses.is_empty()||!self.ports.is_empty(){
-          self.arrange(&game.project,&lenses,camera.scale).map_err(err)?;
-      }else if (camera.scale-self.frame.lens.w).abs()>0.002{
-          let (rw,rh)=self.resolve.map_or((None,None),|[x,y]|(Some(x),Some(y)));
-          self.resize(self.config.width,self.config.height,camera.scale,rw,rh);
-      }
+      // A requested change smaller than a pixel at one resolution can move
+      // several pixels at another. Resize compares the final integer targets.
       let offline=self.film.is_some();
+      let requested=camera.scale.unwrap_or(if offline {1.} else {self.requested_scale});
+      if !lenses.is_empty()||!self.ports.is_empty(){
+          self.arrange(&game.project,&lenses,requested).map_err(err)?;
+          self.requested_scale=requested;
+      }else if requested!=self.requested_scale&&!offline{
+          let (rw,rh)=self.resolve.map_or((None,None),|[x,y]|(Some(x),Some(y)));
+          self.resize(self.config.width,self.config.height,requested,rw,rh);
+      }
       if offline && !camera.film_lights.is_empty() && camera.lights.is_some() {
           return Err(err("film lights require a scene without presentation overrides"));
       }
@@ -2308,7 +2328,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
           let (n,z)=world::validate_clip_planes(near_opt,far_opt).map_err(err)?;
           (n,z,near_opt.is_some()||far_opt.is_some())
       };
-      if offline&&camera.scale!=1.{return Err(err("offline rendering requires scale=1"))}
+      if offline&&requested!=1.{return Err(err("offline rendering requires scale=1"))}
       let hidden=offline||camera.tiles_only||camera.settle||self.lead.advancing()||self.plugin_lead.advancing();
       // A window has few images and gives one back only once it has left the screen, which is long
       // into the picture before this. So a picture asks for it last, when all else is handed over.
@@ -2380,7 +2400,10 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
       let stale=reset||moved!=Vec4::ZERO;
       if camera.clear_gi||ticks<self.last_tick||sky.discontinuity(&last){self.light_frame=0}
       if reset{self.generation=0}
-      let jitter_phases=quality::tsr_jitter_phases(camera.scale);
+      // Jitter, reconstruction and diagnostics must describe the pixels
+      // actually drawn, including a tier limit or bounded supersampling.
+      let render_scale=if offline {1.} else {target_scale(size)};
+      let jitter_phases=quality::tsr_jitter_phases(render_scale);
       let jitter=if offline{Vec2::from_array(camera.film_shift)*vec2(2./width,2./height)}
           else if self.anti_aliasing.temporal()&&camera.jitter&&camera.debug==0{halton(self.generation%jitter_phases+1)*vec2(2./width,2./height)}else{Vec2::ZERO};
       let clip=tr(jitter.x,jitter.y,0.)*proj*view;
@@ -2423,7 +2446,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
           sun_far:shadow_matrix(center,sun_position,148.,shadows),
           eye:eye.extend(camera.seconds),view:focus.extend(if reset{camera.seconds}else{last.eye.w}),sun,weather,
           grade:vec4(camera.fog.unwrap_or(weather_state.fog),camera.exposure.unwrap_or(exposure),near_size/shadows as f32,148./shadows as f32),
-          screen:vec4(width,height,size[2]as f32,size[3]as f32),lens:vec4(px,jitter.x,jitter.y,camera.scale),
+          screen:vec4(width,height,size[2]as f32,size[3]as f32),lens:vec4(px,jitter.x,jitter.y,render_scale),
           grid_params:vec4(0.,0.,0.,self.surface_white()),
           counts:[self.steady.world.ranges.len()as u32,0,0,self.light_frame],
           land:linear(to_rgb(&t.turf)).extend(t.legacy()as u32 as f32),

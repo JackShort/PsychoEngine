@@ -85,8 +85,78 @@ fn restored(q: &Value) -> Value {
     next
 }
 
+// The host supplies metadata and opaque file handles stay outside these
+// requests. Recompute the menu only when a save changes or gets refused.
+fn local_slot(q: &Value) -> &str {
+    q["slot"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local")
+}
+fn available(others: &Value, previous: &Value) -> Value {
+    let foreign = others.as_array().and_then(|rows| {
+        rows.iter()
+            .find(|row| row["slot"] == "local" && row["refused"] == false)
+    });
+    let mut view = json!({"hasSave":foreign.is_some()});
+    let tick = foreign
+        .map(|r| &r["tick"])
+        .filter(|v| !v.is_null())
+        .unwrap_or(previous);
+    if !tick.is_null() {
+        view["lastSaved"] = tick.clone();
+    }
+    view
+}
+fn initial_saves(q: &Value) -> Value {
+    let item = &q["entry"];
+    if item.is_object() && item["from"].as_str().is_none_or(str::is_empty) {
+        json!({"view":{"hasSave":true,"lastSaved":item["tick"]},
+            "persistence":{"mode":"persistent","slot":"local","tick":item["tick"],"generation":item["generation"],
+                "recovered":item["recovered"]==true,"legacy":item["legacy"]==true}})
+    } else {
+        let view = if item.is_object() {
+            // The journal's openable slot wins even when the diagnostics
+            // list is full of unrelated, damaged or refused generations.
+            json!({"hasSave":true,"lastSaved":item["tick"]})
+        } else {
+            available(&q["others"], &Value::Null)
+        };
+        json!({"view":view,"persistence":{"mode":"none"}})
+    }
+}
+fn save_action(q: &Value) -> Value {
+    let slot = local_slot(q);
+    match text(&q["action"]) {
+        "key" => json!(format!("game.{}.{slot}", text(&q["game"]))),
+        "slot" => json!(slot),
+        "initial" => initial_saves(q),
+        "snapshot" if slot == "local" => json!({"hasSave":true,"lastSaved":q["tick"]}),
+        "refused" if slot == "local" => available(&q["others"], &q["view"]["lastSaved"]),
+        "snapshot" | "refused" => q["view"].clone(),
+        "failure" if !matches!(text(&q["id"]), "load" | "replay") => json!({"report":true}),
+        "failure" if !text(&q["reason"]).contains("other_version") => json!({"error":q["reason"]}),
+        "failure" if q["external"] == true => {
+            json!({"error":"This recording is from another version of the game and does not fit this one."})
+        }
+        "failure" => json!({"refuse":true}),
+        "import" if !recording(q) => json!({"error":"Recording must be under 128 MiB."}),
+        "import" => json!({"operation":if q["replay"]==true {"replay"}else{"load"}}),
+        "filename" => json!(format!(
+            "{}-{}.recording.json",
+            text(&q["game"]),
+            q["ticks"].as_u64().unwrap_or_default()
+        )),
+        _ => Value::Null,
+    }
+}
+fn recording(q: &Value) -> bool {
+    q["size"].as_u64().is_some_and(|n| n <= 128 * 1024 * 1024)
+}
+
 pub(super) fn request(q: &Value) -> Value {
     match text(&q["mode"]) {
+        "saves" => save_action(q),
         "launch" => launch(q),
         "window" => window(q),
         "bind" => bind(q),
@@ -99,20 +169,44 @@ pub(super) fn request(q: &Value) -> Value {
         }),
         "restore" => {
             let load = q["operation"] == "load";
+            let local = if q["build"].is_string() {
+                q["build"] == q["sourceBuild"]
+            } else {
+                q["local"] == true
+            };
             json!({"release":!load||q["captured"]==true,"camera":load,
-                  "replay":q["operation"]=="replay","interface":load&&q["local"]==true})
+                  "replay":q["operation"]=="replay","interface":load&&local})
         }
         "transition" => {
             let next = &q["next"];
             json!({"apply":q["phase"]!=*next,"release":next!="playing","remember":next=="paused"})
         }
-        "recording" => json!(q["size"].as_u64().is_some_and(|n| n <= 128 * 1024 * 1024)),
+        "recording" => json!(recording(q)),
         _ => Value::Null,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_local_file_changes_the_visible_slot() {
+        let older = json!([{"slot":"camp","tick":21,"refused":false},{"slot":"local","tick":18,"refused":true},{"slot":"local","tick":6,"refused":false}]);
+        let view = save_action(&json!({"action":"initial","others":older}))["view"].clone();
+        assert_eq!(view, json!({"hasSave":true,"lastSaved":6}));
+        assert_eq!(
+            view,
+            save_action(&json!({"action":"snapshot","slot":"camp","tick":45,"view":view}))
+        );
+        assert_eq!(
+            save_action(&json!({"action":"failure","id":"load","reason":"other_version"})),
+            json!({"refuse":true})
+        );
+        assert_eq!(
+            save_action(&json!({"action":"failure","id":"menu"})),
+            json!({"report":true})
+        );
+    }
+
     use super::*;
     #[test]
     fn requests_preserve_explicit_seats_seeds_and_saved_views() {

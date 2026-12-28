@@ -1,4 +1,4 @@
-"""Open the original arcade shell with the stock player and a real worker."""
+"""Open the authored and original arcade shells with the stock player and a real worker."""
 from argparse import ArgumentParser
 from pathlib import Path
 import os
@@ -18,16 +18,20 @@ def export(client, folder):
     project = folder / "arcade"
     client("project.create", path=str(template), template="blank", requestKey="template")
     shutil.copytree(template, project, ignore=shutil.ignore_patterns(".engine", "ui"))
-    opened = client("session.open", project=str(project), requestKey="open")
+    return publish(client, project), publish(client, template)
+
+
+def publish(client, project):
+    opened = client("session.open", project=str(project), requestKey="open-" + project.name)
     client.session = opened["session"]
     try:
-        started = client("build.create", revision=opened["revision"], requestKey="build")
+        started = client("build.create", revision=opened["revision"], requestKey="build-" + project.name)
         job = await_build(client, started)
         assert job["state"] == "succeeded", job
-        client("export.web", build=job["build"], path="dist/web", requestKey="web")
+        client("export.web", build=job["build"], path="dist/web", requestKey="web-" + project.name)
         return project / "dist/web"
     finally:
-        client("session.close", requestKey="close")
+        client("session.close", requestKey="close-" + project.name)
 
 
 def main():
@@ -39,8 +43,10 @@ def main():
     with workplace(args.out, "arcade-page-") as work:
         client = Client(args.engine.resolve(), work / "sessions")
         client.env["ENGINE_RESIDENT"] = "0"
-        content = export(client, work)
-        subprocess.run(["node", Path(__file__).with_name("arcade-page.mjs"), content], check=True, timeout=240)
+        original, authored = export(client, work)
+        subprocess.run(
+            ["node", Path(__file__).with_name("arcade-page.mjs"), original, authored], check=True, timeout=240
+        )
 
 
 if __name__ == "__main__":
