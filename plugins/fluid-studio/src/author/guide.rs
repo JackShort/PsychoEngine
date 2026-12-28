@@ -37,8 +37,8 @@ pub fn schema(op: &str, root: &mut Value) {
     say("background", "Return the job at once. job.status and job.wait with a short timeoutMs say how far it is.".into());
     match op {
         "fluid.bake" => {
-            say("as", "Name of the film among the assets. ID-film by default. The same name again replaces it.".into());
-            say("entity", "An entity that gets the emitter. If there is none with this name, it is made.".into());
+            say("as", "Asset ID. Defaults to ID-film or ID-volume. Baking to the same name replaces it.".into());
+            say("entity", "Attach the Emitter or Gas component to this entity, creating it if necessary.".into());
             say("position", "Where in the scene the recipe's origin goes, for `entity`. The emitter may sit above that, see `place` in the answer.".into());
             say("light", "false puts no lamp beside the emitter of `entity`.".into());
             say("view", format!("The side it is filmed from: a name ({}) or {{azimuth, elevation}}. From the front at the height of the gas by default.", names.join(", ")));
@@ -46,7 +46,17 @@ pub fn schema(op: &str, root: &mut Value) {
             say("frames", "Pictures in the film, 64 by default and 128 for more than 5 s. The particle blends each into the next.".into());
             say("ease", "From 1 to 8, for what does not loop. Above 1 the start gets more pictures than the end, 1.5 to 2 for an explosion. The film keeps its true speed. Default 1.".into());
             say("size", "Edge of the whole sheet in pixels at the most, 2048 by default.".into());
-            say("maxBytes", format!("Bytes that the film may add to the game, {} by default. The sheet is made smaller until it fits.", super::bake::BYTES));
+            say("maxBytes", format!("Packed budget in bytes. Films default to {} MiB and shrink to fit. Volumes default to a limit of {} MiB.", super::bake::BYTES >> 20, world::gas::MAX_PACKED >> 20));
+            say("holdFrom", "Repeat this solver pose at earlier times of a complete one-shot volume.".into());
+            p["volumeEdge"] = json!({
+                "type":"integer","enum":[24,32,48],
+                "description":"Bake a camera-enterable Gas volume with this many samples per side, including the clear rim."
+            });
+            p["heatRange"] = json!({
+                "type":"array","minItems":2,"maxItems":2,
+                "items":{"type":"number","minimum":0,"maximum":65504},
+                "description":"For a volume, two increasing temperatures in kelvin above ambient."
+            });
             p["size"]["enum"] = json!(super::bake::EDGES);
             p["view"] = json!({"description":p["view"]["description"],"anyOf":[{"type":"string","enum":names},{"type":"object"}]});
             return;
@@ -98,6 +108,26 @@ pub fn example(op: &str, request: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bake_publishes_the_volume_options_accepted_by_the_solver() {
+        let mut root = json!({"properties":{
+            "as":{}, "entity":{}, "maxBytes":{}, "size":{}, "view":{},
+            "volumeEdge":{"type":"integer","minimum":0},
+            "heatRange":{"type":"array","items":{}},
+            "holdFrom":{"type":"integer","minimum":0}
+        }});
+        schema("fluid.bake", &mut root);
+        let p = &root["properties"];
+        assert_eq!(p["volumeEdge"]["enum"], json!([24, 32, 48]));
+        assert_eq!(p["heatRange"]["minItems"], 2);
+        assert_eq!(p["heatRange"]["maxItems"], 2);
+        assert_eq!(p["heatRange"]["items"], json!({"type":"number","minimum":0,"maximum":65504}));
+        assert_eq!(p["holdFrom"]["minimum"], 0);
+        for (key, word) in [("holdFrom", "volume"), ("as", "ID-volume"), ("entity", "Gas"), ("maxBytes", "24 MiB")] {
+            assert!(p[key]["description"].as_str().unwrap().contains(word), "{key}");
+        }
+        assert_eq!(p["size"]["enum"], json!(super::super::bake::EDGES));
+    }
     #[test]
     fn every_topic_has_a_text_and_the_first_one_names_them_all() {
         let first = read("fluid").unwrap();
