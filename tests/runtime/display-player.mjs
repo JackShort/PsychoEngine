@@ -8,3 +8,4 @@ connectDisplay(bindings)
 export const FrameClock = bindings.FrameClock
 export const StreamPolicy = bindings.StreamPolicy
 export const GpuPolicy = bindings.GpuPolicy
+export const InputRules = bindings.InputRules

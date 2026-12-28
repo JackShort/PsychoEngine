@@ -1,4 +1,4 @@
-import {FrameClock} from '../runtime/display-player.mjs'
+import {FrameClock,GpuPolicy} from '../runtime/display-player.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFile} from 'node:fs/promises'
@@ -93,7 +93,7 @@ async function renderWorker(id){
     'const self={},messages=[],postMessage=data=>messages.push(data)',
     runtime,
     'export {syncSequence,messages,render}',
-    'export function setClock(clock){frameClock=clock}',
+    'export function setClock(clock,policy){frameClock=clock;GpuPolicy=policy}',
     'export function attach(queue){ticks=queue;tickRuntime={pe_cpu_async:()=>true}}',
     'export function setup(game,draw){',
     '  const timings=()=>new Float32Array(4)',
@@ -103,7 +103,7 @@ async function renderWorker(id){
     '}'
   ].join('\n')
   const worker=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'))
-  worker.setClock(new FrameClock())
+  worker.setClock(new FrameClock(),GpuPolicy)
   return worker
 }
 
