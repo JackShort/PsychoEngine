@@ -1,0 +1,326 @@
+/// One ordered worker owns encoding, content storage and frame receipts. The
+/// producer holds only the next plane while this worker writes the last one.
+/// Disk-backed renders never retain encoded frames in the transient store.
+namespace pe
+
+struct FilmFormat {
+    root: str
+    width: u32
+    height: u32
+    fps: [u32; 2]
+    png: bool
+    exr: bool
+    traced: bool
+}
+
+struct FilmFrame {
+    number: u32
+    sample: std.json.Value
+    checkpoint: str = ""
+    key: str = ""
+    origin: str = ""
+    row: std.json.Value = pe_cinema.jobj_empty()
+}
+
+fn FilmFrame.resume(
+    mut frame: FilmFrame, root: str, resume: bool, format: FilmFormat, layer: bool, passes: [str],
+) -> Option<str> needs { std.sys.Fs } {
+    if frame.checkpoint.is_empty() { return .None }
+    let origin = std.sys.Fs.read(frame.checkpoint) catch { _ => [] }
+    frame.origin = pe_codec.digest(origin.view_of())
+    if !resume { return .None }
+    if film_saved_frame(root, frame.checkpoint, frame.key, format.png, format.exr, layer, passes) is .Some(body) {
+        return .Some(body.clone())
+    }
+    // A partial receipt is useful only when its plan, camera, inputs and the
+    // complete receipt it was based on all still match. Recheck every blob.
+    let partial = "${frame.checkpoint}.pending"
+    let guard = "${frame.key}/${frame.origin}"
+    if film_saved_frame(root, partial, guard, format.png, format.exr, layer, passes, true) is .Some(body) {
+        if engine.parse_json_obj(body) is .Ok(recovered) { frame.row = pe_cinema.jclone(recovered) }
+    }
+    .None
+}
+
+fn FilmFrame.has(f: FilmFrame, pass: str) -> bool {
+    if pass == "beauty" { return f.row.get_view("beautyReport") is .Some(_) }
+    f.row.get_view("passes") is .Some(table) && table.get_view(pass) is .Some(_)
+}
+
+struct FilmPlane {
+    name: str
+    pixels: Vec<[f32; 4]>
+    report: str = ""
+    overlay: Option<Vec<u8>> = .None
+    interface_png: Option<Vec<u8>> = .None
+}
+
+priv struct FilmTask {
+    frame: Option<FilmFrame>
+    plane: FilmPlane
+    last: bool
+}
+
+priv struct FilmNotice {
+    number: u32
+    body: str
+    files: Vec<pe_plugin.KeptFile> = []
+}
+
+priv linear struct FilmReader {
+    format: FilmFormat
+    jobs: std.sync.Receiver<FilmTask>
+    replies: std.sync.Sink<Result<FilmNotice, engine.EngineFault>>
+}
+
+linear struct FilmWriter {
+    jobs: std.sync.Channel<FilmTask>
+    replies: std.sync.Channel<Result<FilmNotice, engine.EngineFault>>
+    worker: std.sys.Thread<()>
+    active: bool = false
+    next: Option<FilmFrame> = .None
+    done: u64 = 0u64
+    frames: engine.JsonOut = engine.JsonOut.with_capacity(512u64)
+}
+
+priv fn FilmNotice.image(
+    mut reply: FilmNotice, root: str, format: str, move data: Vec<u8>, named: bool,
+) -> Result<std.json.Value, engine.EngineFault> needs { std.sys.Fs } {
+    let digest = pe_codec.digest(data.view_of())
+    let sha = pe_codec.sha256(data.view_of())
+    let n = data.len()
+    if !root.is_empty() {
+        // Existing content can be corrupt following an interrupted import.
+        // Never seal a frame under the name of an unchecked previous file.
+        let path = engine.resolve_project_path(root, ".engine/blobs/${digest}")?
+        if !(engine.read_stored(root, digest, format) is .Ok(.Some(_))) {
+            write_file_atomic(path, data)?
+        }
+    } else {
+        reply.files.push(pe_plugin.KeptFile { digest: digest.clone(), format: format.clone(), bytes: move data })
+    }
+    let record = pe_cinema.JObj.new()
+    record.put("digest", pe_cinema.jstr(digest))
+    record.put("bytes", pe_cinema.ju64(n))
+    record.put("sha256", pe_cinema.jstr(sha))
+    record.put("blake3", pe_cinema.jstr(digest))
+    if named { record.put("format", pe_cinema.jstr(format)) }
+    .Ok(record.build())
+}
+
+priv fn FilmFrame.write(
+    mut frame: FilmFrame, fmt: FilmFormat, move plane: FilmPlane, last: bool,
+) -> Result<FilmNotice, engine.EngineFault> needs { std.sys.Fs } {
+    let result = FilmNotice { number: frame.number, body: "" }
+    let FilmPlane { name, pixels, report, overlay, interface_png } = move plane
+    if name == "beauty" {
+        let status = engine.parse_json_obj(report)?
+        pe_cinema.jset(mut frame.row, "beautyReport", move status)
+        if interface_png is .Some(png) {
+            let image = result.image(fmt.root, "png", png.clone(), false)?
+            pe_cinema.jset(mut frame.row, "interfacePng", move image)
+        }
+        if fmt.png {
+            let look = pe_cinema.display_look_from_sample(frame.sample) catch {
+                e => return .Err(engine.EngineFault.new("invalid_request", e.message))
+            }
+            let rgb = match overlay {
+                .Some(v) => pe_cinema.display_transform_rgb8_with_interface(
+                    fmt.width, fmt.height, pixels.view_of(), look, .Some(v.view_of()),
+                ) catch { e => return .Err(engine.EngineFault.new("preview_failed", e.message)) }
+                .None => pe_cinema.display_transform_rgb8_with_interface(
+                    fmt.width, fmt.height, pixels.view_of(), look, .None,
+                ) catch { e => return .Err(engine.EngineFault.new("preview_failed", e.message)) }
+            }
+            let png = pe_cinema.encode_rgb8_png(fmt.width, fmt.height, rgb.view_of()) catch {
+                e => return .Err(engine.EngineFault.new("preview_failed", e.message))
+            }
+            let image = result.image(fmt.root, "png", move png, false)?
+            pe_cinema.jset(mut frame.row, "png", move image)
+        }
+    }
+    if name != "beauty" || fmt.exr {
+        let exr = pe_cinema.encode_exr_plane(
+            name, frame.number, fmt.width, fmt.height, fmt.fps, fmt.traced, pixels.view_of(), frame.sample,
+        ) catch { e => return .Err(engine.EngineFault.new("preview_failed", e.message)) }
+        let image = result.image(fmt.root, "exr", move exr, name != "beauty")?
+        if name == "beauty" {
+            pe_cinema.jset(mut frame.row, "exr", move image)
+        } else {
+            let table = match frame.row.get_view("passes") {
+                .Some(existing) => pe_cinema.jclone(existing)
+                .None => pe_cinema.jobj_empty()
+            }
+            pe_cinema.jset(mut table, name, move image)
+            pe_cinema.jset(mut frame.row, "passes", move table)
+        }
+    }
+    if last || !frame.checkpoint.is_empty() {
+        let body = frame.row.encode()
+        if !frame.checkpoint.is_empty() {
+            let partial = "${frame.checkpoint}.pending"
+            if last {
+                film_save_frame(frame.checkpoint, frame.key, body)?
+                let _ = try std.sys.Fs.remove(partial)
+            } else {
+                film_save_frame(partial, "${frame.key}/${frame.origin}", body)?
+            }
+        }
+        if last { result.body = move body }
+    }
+    .Ok(move result)
+}
+
+
+priv fn FilmReader.close(move r: FilmReader) {
+    let FilmReader { jobs, replies, .. } = move r
+    std.sync.Receiver.release(move jobs)
+    std.sync.Sink.release(move replies)
+}
+
+priv fn FilmReader.run(move r: FilmReader) needs { std.sys.Fs } {
+    defer { r.close() }
+    let active: Option<FilmFrame> = .None
+    loop {
+        let job = r.jobs.recv() catch { _ => return }
+        let FilmTask { frame, plane, last } = move job
+        if !(frame is .None) {
+            if !(active is .None) {
+                let _ = r.replies.send(.Err(engine.EngineFault.new("preview_failed", "the film writer stopped: unfinished frame")))
+                return
+            }
+            active = move frame
+        }
+        let holding = std.mem.replace(mut active, .None)
+        let .Some(current) = move holding else {
+            let _ = r.replies.send(.Err(engine.EngineFault.new("preview_failed", "the film writer stopped: pass without a frame")))
+            return
+        }
+        let name = plane.name.clone()
+        match move current.write(r.format, move plane, last) {
+            .Err(problem) => {
+                let fault = engine.EngineFault.with_detail(problem.code,
+                    "the film writer stopped: frame ${current.number}, pass ${name}: ${problem.message}", problem.detail_json)
+                let _ = r.replies.send(.Err(move fault))
+                return
+            }
+            .Ok(reply) => {
+                if r.replies.send(.Ok(move reply)) is .Err(_) { return }
+            }
+        }
+        if !last { active = .Some(move current) }
+    }
+}
+
+fn FilmWriter.start(format: FilmFormat) -> Result<FilmWriter, engine.EngineFault> needs { std.sys.Fs, std.sys.Threads } {
+    let jobs = std.sync.Channel.new<FilmTask>(1u64)
+    let replies = std.sync.Channel.new<Result<FilmNotice, engine.EngineFault>>(1u64)
+    let reader = FilmReader {
+        format: FilmFormat {
+            root: format.root.clone()
+            width: format.width, height: format.height, fps: format.fps
+            png: format.png, exr: format.exr, traced: format.traced
+        }
+        jobs: jobs.with_receiver(|receiver| receiver.share())
+        replies: replies.sink()
+    }
+    match move std.sys.Thread.spawn(move reader, std.sys.Thread.Options { name: .Some("film writer") }, FilmReader.run) {
+        .Ok(worker) => .Ok(FilmWriter { jobs: move jobs, replies: move replies, worker: move worker })
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, error } = move failed
+            arg.close()
+            std.sync.Channel.release(move jobs)
+            std.sync.Channel.release(move replies)
+            .Err(engine.EngineFault.new("preview_failed", "cannot start the film writer: ${error}"))
+        }
+    }
+}
+
+/// Let a completed drawing finish before discarding the reply when another
+/// camera, readback or cancellation interrupts the next frame. At most one
+/// reply is outstanding, so the worker can never be blocked in send here.
+fn FilmWriter.close(move writer: FilmWriter) {
+    let FilmWriter { jobs, replies, worker, .. } = move writer
+    jobs.close()
+    std.sys.Thread.join(move worker)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move replies)
+}
+
+fn FilmWriter.begin(mut w: FilmWriter, move frame: FilmFrame) {
+    w.next = .Some(move frame)
+}
+
+priv fn FilmWriter.commit(mut w: FilmWriter, frame: u32, body: str) {
+    if w.done == 0u64 { w.frames.push_byte(123u8) } else { w.frames.push_byte(44u8) }
+    w.frames.push_str("${frame}")
+    w.frames.push_byte(58u8)
+    w.frames.push_raw(body)
+    w.done += 1u64
+}
+
+fn FilmWriter.poll(
+    mut w: FilmWriter, mut job: FilmBatch, mut temporary: pe_codec.SortedMap<Vec<u8>>, wait: bool,
+) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    while w.active {
+        match move w.replies.recv_timeout(if wait { 500_000_000u64 } else { 0u64 }) {
+            .Ok(.Err(reason)) => return .Err(move reason)
+            .Ok(.Ok(reply)) => {
+                w.active = false
+                let FilmNotice { body, number, files } = move reply
+                for file in move files {
+                    let pe_plugin.KeptFile { digest, bytes, .. } = move file
+                    let _ = temporary.insert(move digest, move bytes)
+                }
+                if !body.is_empty() {
+                    w.commit(number, body)
+                    job.completed = w.done
+                    job.progress(w.done)
+                }
+            }
+            .Err(.Closed) => return .Err(engine.EngineFault.new("preview_failed", "the film writer stopped: no reason given"))
+            .Err(.Timeout) => {
+                if !wait { break }
+                job.progress(w.done)
+                job.live()?
+            }
+        }
+    }
+    job.live()
+}
+
+fn FilmWriter.cached(
+    mut w: FilmWriter, mut job: FilmBatch, mut temporary: pe_codec.SortedMap<Vec<u8>>, body: str,
+) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    w.poll(mut job, mut temporary, true)?
+    w.commit(job.frame, body)
+    job.completed = w.done
+    job.progress(w.done)
+    .Ok(())
+}
+
+fn FilmWriter.submit(
+    mut w: FilmWriter, mut job: FilmBatch, mut temporary: pe_codec.SortedMap<Vec<u8>>,
+    move plane: FilmPlane, last: bool,
+) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    w.poll(mut job, mut temporary, true)?
+    let task = FilmTask { frame: std.mem.replace(mut w.next, .None), plane: move plane, last }
+    if w.jobs.send(move task) is .Err(_) {
+        return .Err(engine.EngineFault.new("preview_failed", "the film writer stopped: cannot receive another pass"))
+    }
+    w.active = true
+    .Ok(())
+}
+
+fn FilmWriter.finish(
+    mut w: FilmWriter, mut job: FilmBatch, mut temporary: pe_codec.SortedMap<Vec<u8>>,
+) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    w.poll(mut job, mut temporary, true)?
+    if w.done != job.frames {
+        return .Err(engine.EngineFault.new("preview_failed", "the film writer stopped: incomplete frame receipts"))
+    }
+    if w.done == 0u64 { w.frames.push_byte(123u8) }
+    w.frames.push_byte(125u8)
+    let output = std.mem.replace(mut w.frames, engine.JsonOut.with_capacity(0u64))
+    .Ok(output.into_str())
+}

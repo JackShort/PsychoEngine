@@ -73,6 +73,7 @@ def author(client, project, seconds):
                                                      audio=dict(reverb=0, graphs=dict(click=click)))),
         dict(op="script.set", id="game", source=SCRIPT),
         dict(op="ui.set", source=INTERFACE),
+        dict(op="route.set", id="empty", route=dict(ticks=60 * seconds, commands=[])),
         dict(op="component.set", entity="camera", component="Transform", value=dict(translation=[0, 2, 7])),
         dict(op="component.set", entity="camera", component="Camera", value=dict(target=[0, 1.4, 0], fov=45)),
         dict(op="create", id="flash", at=[0, -40, -3], components={**solid([7, 4, .1], "#ffffff", emission=6), "Driver": {}}),
@@ -110,14 +111,16 @@ class Studio:
     def capture(self, **arguments):
         return self("render.capture", build=self.game["build"], recording=self.game["recording"], camera="camera", jitter=False, **arguments)
 
-    def plan(self, frames, size=SIZE, outputs=("png", "wav"), shot=None, **more):
+    def plan(self, frames, size=SIZE, outputs=("png", "wav"), shot=None, source=None, **more):
         """A camera that glides past, so that a jump would show."""
         path = lambda a, b: dict(interpolation="linear", keys=[dict(frame=0, value=a), dict(frame=FPS * SECONDS, value=b)])
         shot = shot or dict(tracks=dict(eye=path([-1.5, 2, 7], [1.5, 2, 7]), target=[0, 1.4, 0], focalMm=30))
         sequence = dict(version=1, title="Whole film", sensorMm=36, aspect=list(size), fps=[FPS, 1],
                         shots=[dict(id="one", range=[0, FPS * SECONDS], **shot)])
         settings = dict(dict(preset="review", temporal=1, spatial=1, warmup=2, passes=[], samplingSeed=self.seed), **more)
-        return self("film.plan", build=self.game["build"], recording=self.game["recording"], sequence=sequence, range=list(frames),
+        if source is None:
+            source = dict(recording=self.game["recording"])
+        return self("film.plan", build=self.game["build"], **source, sequence=sequence, range=list(frames),
                     width=size[0], height=size[1], outputs=list(outputs), **settings)["id"]
 
     def render(self, plan, operation="film.render"):
@@ -288,6 +291,42 @@ def sums(folder, frames):
     return [hashlib.sha256((folder / f"png/{f:06}.png").read_bytes()).hexdigest() for f in frames]
 
 
+def recordings(s):
+    """An older take needs a successful replay, and the same final state or observation."""
+    current = s.game["recording"]
+    previous = dict(current, simulation="1" * 64, integrity="2" * 64)
+
+    def replay(**source):
+        return s.plan([0, 2], outputs=["png"], source=source)
+
+    expected = replay(recording=current)
+    assert replay(recordingText=json.dumps(current)) == expected
+    assert replay(recording=previous) == expected
+    assert replay(recording=dict(previous, digest="3" * 64)) == expected
+    assert replay(recording=dict(previous, seen="")) == expected
+    # The unpinned routes stop at the sequence end, even when the route is longer.
+    assert replay(take="empty") == replay()
+    for source, parts in (
+        (dict(recording=dict(previous, digest="3" * 64, seen="")), ("another version of the engine", "Record it again")),
+        (dict(recording=dict(current, integrity="4" * 64)), ("recording integrity or state mismatch",)),
+        (dict(recording=dict(previous, version=current["version"] + 1)), ("incompatible take and build",)),
+        (dict(recording=dict(previous, inputs="oops")), ("invalid recording",)),
+        (dict(recording=dict(previous, inputs=[dict(action="input", id="!", tick=1, seat=0, input={})])), ("invalid_input_id",)),
+        (dict(recording=dict(current, rows=[])), ("invalid recording", "rows")),
+        (dict(recordingText=json.dumps(dict(previous, events=[]))), ("invalid recordingText", "events")),
+        (dict(recordingText="{"), ("invalid recordingText",)),
+        (dict(recording=dict(previous, ticks=1)), ("take does not cover the cut",)),
+        (dict(recording=dict(previous, ticks=4294967295)), ("exceeds the world limit",)),
+        (dict(take="unknown"), ("unknown take",)),
+    ):
+        try:
+            replay(**source)
+        except RuntimeError as exc:
+            assert all(part in str(exc) for part in parts), str(exc)[:1000]
+        else:
+            raise AssertionError(f"Accepted incompatible or malformed take, expected {parts}")
+
+
 def seams(s):
     """A film drawn by several browsers, and one made of two halves, against the same film in one piece."""
     a, b, c = FPS * 4, FPS * 5, FPS * 6
@@ -337,7 +376,24 @@ def family(project):
     ours = {pid for pid, (_, line) in rows.items() if str(project) in line and pid != os.getpid()}
     while more := {pid for pid, (parent, _) in rows.items() if parent in ours} - ours:
         ours |= more
-    return {pid: Path(rows[pid][1].split(" --")[0].strip('"').split('"')[0]).name[:40] for pid in ours}
+    if not ours:
+        return {}
+    # The last argument may be a path to a movie or scratch directory.
+    # Ask the OS for the executable name instead of parsing arguments.
+    if os.name == "nt":
+        ids = ",".join(map(str, sorted(ours)))
+        command = ["powershell", "-NoProfile", "-Command",
+                   f"Get-Process -Id {ids} -ErrorAction SilentlyContinue | "
+                   'ForEach-Object { "$($_.Id) $($_.ProcessName)" }']
+    else:
+        command = ["ps", "-o", "pid=,comm=", "-p", ",".join(map(str, sorted(ours)))]
+    output = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+    names = {}
+    for row in output.splitlines():
+        parts = row.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit() and int(parts[0]) in ours:
+            names[int(parts[0])] = Path(parts[1]).name
+    return {pid: names.get(pid, "") for pid in ours}
 
 
 def scratch(s):
@@ -479,10 +535,11 @@ def stopped(s):
     report = report["result"]
     print("went on with", report["reusedFrames"], "frames, drew", report["renderedFrames"], flush=True)
     assert report["reusedFrames"] >= 6 and s.client("film.verify", plan=long)["valid"]
+    assert scratch(s) == [], scratch(s)
 
 
 PARTS = dict(vulkan=stills("vulkan", "native"), dx12=stills("dx12", "native"), browser=stills("browser", "browser"),
-             interface=interface, sound=sound, seams=seams, traps=traps, stopped=stopped)
+             interface=interface, sound=sound, recordings=recordings, seams=seams, traps=traps, stopped=stopped)
 
 
 def main():

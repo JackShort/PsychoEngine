@@ -52,8 +52,9 @@ fn write_file_atomic(full_path: str, bytes: Vec<u8>) -> Result<(), engine.Engine
             }
         }
     }
-    let tmp = "${full_path}.part"
+    let tmp = "${full_path}.${std.perf.now_ns()}.part"
     if (try std.sys.Fs.write(tmp, bytes)).is_err() {
+        let _ = try std.sys.Fs.remove(tmp)
         return .Err(engine.EngineFault.new("io_error", "failed writing '${full_path}'"))
     }
     if (try std.sys.Fs.rename(tmp, full_path)).is_err() {
@@ -175,7 +176,7 @@ pub fn materialize_plugin_kept_files(
         }
     } else if op == "film.render" || op == "film.resume" || op == "film.preview" || op == "film.direct" {
         // Materialize committed Cinema master frames (`png/000000.png`, `mix.wav`, `contact.png`, `manifest.json`)
-        // into `<root>/.engine/films/<plan>/` so `film.encode` / `pe_cinema.encode_delivery_ffmpeg` can encode directly!
+        // into the plan’s film folder for the installed delivery adapter.
         if parsed_out is .Ok(ov) {
             if engine.j_opt_str(ov, "plan") is .Some(plan_id) {
                 let man_path = "documents/${plan_id}.manifest.json"
@@ -634,82 +635,44 @@ priv fn append_cinema_replay_tick_row(
     row_count += 1u64
 }
 
-priv fn cinema_estimate_sequence_take_end(source_proj: engine.Project, args: std.json.Value) -> Option<u32> {
-    let seq_opt: Option<std.json.Value> = match args.get_view("sequence") {
+/// Use the timeline's own inverse speed map and shutter bounds. A linear
+/// frame-rate estimate leaves retimed takes at a different final tick.
+priv fn cinema_sequence_take_end(source_proj: engine.Project, args: std.json.Value) -> Option<u32> {
+    if engine.j_opt_str(args, "fromPreview") is .Some(_) { return .None }
+    let direct = false
+    let sequence = match args.get_view("sequence") {
         .Some(.Str { value }) => {
+            if !pe_plugin.valid_id(value) { return .None }
             let .Some(raw) = source_proj.record("routes/film.${value}.json") else { return .None }
             let .Ok(doc) = engine.parse_json_obj(raw) else { return .None }
             match doc.get_view("timeline") {
-                .Some(tl) if tl.is_object() => .Some(tl.to_owned())
-                _ => .Some(move doc)
+                .Some(tl) => tl.to_owned()
+                .None => doc.clone()
             }
         }
-        .Some(v) if v.is_object() => .Some(v.to_owned())
-        _ => .None
-    }
-    let .Some(seq_v) = seq_opt else { return .None }
-    let fps_p: f64 = 24.0
-    let fps_q: f64 = 1.0
-    if args.get_view("fps") is .Some(.List { items }) && items.len() >= 2u64 {
-        let p = items[0u64].as_f64() ?? 24.0
-        let q = items[1u64].as_f64() ?? 1.0
-        if p > 0.0 && q > 0.0 { fps_p = p; fps_q = q }
-    } else if seq_v.get_view("fps") is .Some(.List { items }) && items.len() >= 2u64 {
-        let p = items[0u64].as_f64() ?? 24.0
-        let q = items[1u64].as_f64() ?? 1.0
-        if p > 0.0 && q > 0.0 { fps_p = p; fps_q = q }
-    }
-    let seq_start: f64 = match seq_v.get_view("startTick") {
-        .Some(v) => v.as_f64() ?? 0.0
-        .None => 0.0
-    }
-    let .Some(.List { items: shots }) = seq_v.get_view("shots") else { return .None }
-    let max_tick: f64 = 0.0
-    for si in 0u64..shots.len() {
-        let sh = shots[si]
-        let .Some(.List { items: rng }) = sh.get_view("range") else { return .None }
-        if rng.len() < 2u64 { return .None }
-        let s0 = rng[0u64].as_f64() ?? 0.0
-        let s1 = rng[1u64].as_f64() ?? 0.0
-        let spd = match sh.get_view("speed") {
-            .Some(v) => v.as_f64() ?? 1.0
-            .None => 1.0
+        .Some(v) if v.is_object() => v.to_owned()
+        .None if args.get_view("camera") is .Some(_) || args.get_view("shots") is .Some(_) => {
+            direct = true
+            let action = engine.j_opt_str(args, "action") ?? "render"
+            let quality = engine.j_opt_str(args, "quality") ?? (if action == "preview" { "preview" } else { "review" })
+            let size = pe_cinema.direct_resolution(args, quality) catch { _ => return .None }
+            pe_cinema.direct_compile_sequence(args, action == "still", size) catch { _ => return .None }
         }
-        // If shot has a retiming speed track, defer to route ticks cap rather than guessing
-        if sh.get_view("tracks") is .Some(tr) && tr.is_object() {
-            if tr.get_view("speed") is .Some(sp) && !sp.is_null() { return .None }
-        }
-        let sh_start: f64 = match sh.get_view("startTick") {
-            .Some(v) => v.as_f64() ?? (seq_start + s0 * 60.0 * fps_q / fps_p)
-            .None => seq_start + s0 * 60.0 * fps_q / fps_p
-        }
-        let end_t = sh_start + (s1 - s0) * spd * 60.0 * fps_q / fps_p
-        if end_t > max_tick { max_tick = end_t }
+        _ => return .None
     }
-    if max_tick < 0.0 { return .Some(0u32) }
-    .Some(std.f64.ceil(max_tick).to_u32())
+    let seq = pe_cinema.Sequence.from_json(sequence) catch { _ => return .None }
+    if !direct && args.get_view("fps") is .Some(_) {
+        seq.fps = pe_cinema.jread_u32_pair(args, "fps", seq.fps, "args") catch { _ => return .None }
+    }
+    if seq.fps[0u64] == 0u32 || seq.fps[1u64] == 0u32 { return .None }
+    .Some(seq.take_end())
 }
 
-priv fn cinema_parse_route_commands(route_v: std.json.Value, default_seat: u8, max_tick: u32) -> Vec<world.Command> {
-    let out = Vec.new<world.Command>()
-    let .Some(.List { items }) = route_v.get_view("commands") else { return out }
-    for i in 0u64..items.len() {
-        let cv = items[i]
-        if !cv.is_object() { continue }
-        let tick = match cv.get_view("tick") {
-            .Some(tv) => (tv.as_u64() ?? 0u64).to_u32()
-            .None => 0u32
-        }
-        if tick > max_tick { continue }
-        let id = engine.j_opt_str(cv, "id") ?? "cmd_${i}"
-        let seat = match cv.get_view("seat") {
-            .Some(sv) => (sv.as_u64() ?? default_seat.to_u64()).to_u8()
-            .None => default_seat
-        }
-        let inp = match engine.j_field_json(cv, "input") { .Some(s) => s, .None => "{}" }
-        out.push(world.Command.input(id, tick, seat, inp))
-    }
-    out
+priv fn cinema_route_number(route: std.json.Value, field: str, max: u64) -> Result<Option<u32>, engine.EngineFault> {
+    let .Some(value) = route.get_view(field) else { return .Ok(.None) }
+    if value.is_null() { return .Ok(.None) }
+    if value.as_u64() is .Some(n) && n <= max { return .Ok(.Some(n.to_u32())) }
+    .Err(engine.EngineFault.new("invalid_request", "invalid take.${field}"))
 }
 
 priv fn cinema_replay_op(op: str) -> bool {
@@ -757,10 +720,10 @@ priv fn enrich_cinema_recording_payload(
         + (if has_rec_txt { 1u32 } else { 0u32 })
         + (if has_take { 1u32 } else { 0u32 })
     // Let `pe-cinema` report mutual-exclusion errors cleanly.
-    if src_cnt != 1u32 { return .Ok(payload.clone()) }
+    if src_cnt > 1u32 { return .Ok(payload.clone()) }
 
-    let inject_into_recording = false
-    let base_rec_text = ""
+    let base_rec_text: Option<str> = .None
+    let pinned: Option<world.SavedRecording> = .None
     let seed_opt: Option<u32> = .None
     let seat_opt: Option<u8> = .None
     let ticks: u32 = 0u32
@@ -774,116 +737,102 @@ priv fn enrich_cinema_recording_payload(
         svc.store.read_revision(target_rev)?
     }
 
+    let end = cinema_sequence_take_end(source_proj, args)
     if has_rec {
-        let .Some(rec_v) = args.get_view("recording") else { return .Ok(payload.clone()) }
-        if !rec_v.is_object() { return .Ok(payload.clone()) }
-        if (rec_v.get_view("events") is .Some(.List { .. })) || (rec_v.get_view("rows") is .Some(.List { .. })) {
-            return .Ok(payload.clone())
+        let .Some(rec_v) = args.get_view("recording") else {
+            return .Err(engine.EngineFault.new("invalid_request", "invalid recording"))
         }
-        inject_into_recording = true
-        base_rec_text = std.json.encode<std.json.Value>(rec_v.to_owned())
-        match world.read_recording(base_rec_text) {
-            .Ok(saved) => {
-                seed_opt = .Some(saved.seed)
-                seat_opt = .Some(saved.seat)
-                ticks = saved.ticks
-                saved_inputs = move saved.inputs
-            }
-            .Err(_) => {
-                if rec_v.get_view("seed") is .Some(sv) {
-                    if sv.as_u64() is .Some(n) { seed_opt = .Some(n.to_u32()) }
-                }
-                if rec_v.get_view("ticks") is .Some(tv) {
-                    if tv.as_u64() is .Some(n) { ticks = n.to_u32() }
-                }
-            }
-        }
+        base_rec_text = .Some(std.json.encode<std.json.Value>(rec_v.to_owned()))
     } else if has_rec_txt {
-        let .Some(rtxt) = engine.j_opt_str(args, "recordingText") else { return .Ok(payload.clone()) }
-        let .Ok(rec_v) = engine.parse_json_obj(rtxt) else { return .Ok(payload.clone()) }
-        if (rec_v.get_view("events") is .Some(.List { .. })) || (rec_v.get_view("rows") is .Some(.List { .. })) {
-            return .Ok(payload.clone())
+        let .Some(rtxt) = engine.j_opt_str(args, "recordingText") else {
+            return .Err(engine.EngineFault.new("invalid_request", "invalid recordingText"))
         }
-        base_rec_text = std.json.encode<std.json.Value>(rec_v.clone())
-        match world.read_recording(base_rec_text) {
-            .Ok(saved) => {
-                seed_opt = .Some(saved.seed)
-                seat_opt = .Some(saved.seat)
-                ticks = saved.ticks
-                saved_inputs = move saved.inputs
-            }
-            .Err(_) => {
-                if rec_v.get_view("seed") is .Some(sv) {
-                    if sv.as_u64() is .Some(n) { seed_opt = .Some(n.to_u32()) }
-                }
-                if rec_v.get_view("ticks") is .Some(tv) {
-                    if tv.as_u64() is .Some(n) { ticks = n.to_u32() }
+        base_rec_text = .Some(move rtxt)
+    } else if has_take {
+        // Take names are resolved on the source revision, replayed on the build.
+        let .Some(tid) = engine.j_opt_str(args, "take") else {
+            return .Err(engine.EngineFault.new("invalid_request", "invalid take"))
+        }
+        if !pe_plugin.valid_id(tid) {
+            return .Err(engine.EngineFault.new("invalid_request", "invalid take ${tid}"))
+        }
+        let rtxt = match source_proj.record("routes/${tid}.json") {
+            .Some(raw) => raw
+            .None => match source_proj.record("routes/take.${tid}.json") {
+                .Some(raw) => raw
+                .None => match source_proj.record("documents/take.${tid}.json") {
+                    .Some(raw) => raw
+                    .None => return .Err(engine.EngineFault.new("invalid_request", "unknown take ${tid}"))
                 }
             }
         }
-    } else {
-        // Named take resolved from `routes/<id>.json` (`origin/main` `clock.rs::Take::record`).
-        let .Some(tid) = engine.j_opt_str(args, "take") else { return .Ok(payload.clone()) }
-        if !pe_plugin.valid_id(tid) { return .Ok(payload.clone()) }
-        let .Some(rtxt) = source_proj.record("routes/${tid}.json") else { return .Ok(payload.clone()) }
-        let .Ok(route_v) = engine.parse_json_obj(rtxt) else { return .Ok(payload.clone()) }
-        if engine.j_opt_str(route_v, "kind") == .Some("film") { return .Ok(payload.clone()) }
-        if route_v.get_view("recording") is .Some(rrec) && rrec.is_object() {
-            if (rrec.get_view("events") is .Some(.List { .. })) || (rrec.get_view("rows") is .Some(.List { .. })) {
-                return .Ok(payload.clone())
-            }
-            base_rec_text = std.json.encode<std.json.Value>(rrec.to_owned())
-            match world.read_recording(base_rec_text) {
-                .Ok(saved) => {
-                    seed_opt = .Some(saved.seed)
-                    seat_opt = .Some(saved.seat)
-                    ticks = saved.ticks
-                    saved_inputs = move saved.inputs
-                }
-                .Err(_) => {
-                    if rrec.get_view("seed") is .Some(sv) {
-                        if sv.as_u64() is .Some(n) { seed_opt = .Some(n.to_u32()) }
-                    }
-                    if rrec.get_view("ticks") is .Some(tv) {
-                        if tv.as_u64() is .Some(n) { ticks = n.to_u32() }
-                    }
-                }
-            }
+        let route_v = engine.parse_json_obj(rtxt)?
+        if engine.j_opt_str(route_v, "kind") == .Some("film") {
+            return .Err(engine.EngineFault.new("invalid_request", "choose an input route for the take"))
+        }
+        if route_v.get_view("recording") is .Some(rrec) && !rrec.is_null() {
+            base_rec_text = .Some(std.json.encode<std.json.Value>(rrec.to_owned()))
         } else {
-            let route_ticks_opt: Option<u32> = match route_v.get_view("ticks") {
-                .Some(tv) => match tv.as_u64() { .Some(n) => .Some(n.to_u32()), .None => .None }
-                .None => .None
-            }
-            let seq_end_opt = cinema_estimate_sequence_take_end(source_proj, args)
-            if seq_end_opt is .Some(se) {
-                if route_ticks_opt is .Some(rt) && rt < se {
-                    return .Ok(payload.clone())
+            let route_end = cinema_route_number(route_v, "ticks", std.u32.MAX.to_u64())?
+            if end is .Some(t) {
+                if route_end is .Some(available) && available < t {
+                    return .Err(engine.EngineFault.new("invalid_request", "named take ends before the sequence"))
                 }
-                ticks = se
-            } else if route_ticks_opt is .Some(rt) {
-                ticks = rt
+                ticks = t
+            } else if route_end is .Some(t) {
+                ticks = t
             } else {
+                // The authoring command will report the bad or absent timeline.
                 return .Ok(payload.clone())
             }
-            if route_v.get_view("seed") is .Some(sv) {
-                if sv.as_u64() is .Some(n) { seed_opt = .Some(n.to_u32()) }
+            seed_opt = cinema_route_number(route_v, "seed", std.u32.MAX.to_u64())?
+            let seat = cinema_route_number(route_v, "seat", 255u64)?
+            seat_opt = .Some((seat ?? world.PLAYER_NONE.to_u32()).to_u8())
+            if engine.j_field_json(route_v, "commands") is .Some(raw) {
+                saved_inputs = match world.read_recording_commands(raw) {
+                    .Ok(commands) => move commands
+                    .Err(why) => return .Err(engine.EngineFault.new("invalid_request", "invalid take.commands: ${why}"))
+                }
             }
-            let def_seat: u8 = match route_v.get_view("seat") {
-                .Some(sv) => (sv.as_u64() ?? 0u64).to_u8()
-                .None => 0u8
-            }
-            seat_opt = .Some(def_seat)
-            saved_inputs = cinema_parse_route_commands(route_v, def_seat, ticks)
         }
+    } else if end is .Some(t) {
+        ticks = t
+        seat_opt = .Some(world.PLAYER_NONE)
+    } else {
+        return .Ok(payload.clone())
+    }
+
+    if base_rec_text is .Some(raw) {
+        let saved = match world.read_recording(raw) {
+            .Ok(record) => record.as_written()
+            .Err(why) => {
+                let field = if has_rec_txt { "recordingText" } else { "recording" }
+                return .Err(engine.EngineFault.new("invalid_request", "invalid ${field}: ${why}"))
+            }
+        }
+        if saved.version != world.ENGINE_API || !saved.epochs.is_empty() {
+            return .Err(engine.EngineFault.new("invalid_request", "incompatible take and build"))
+        }
+        seed_opt = .Some(saved.seed)
+        seat_opt = .Some(saved.seat)
+        ticks = saved.ticks
+        pinned = .Some(move saved)
     }
 
     let played = engine.PlayedProject.of_playable(proj)
     let run = match played.start(seed_opt) {
         .Ok(r) => move r
-        .Err(_) => return .Ok(payload.clone())
+        .Err(issues) => {
+            let why = if !issues.is_empty() { "${issues[0u64].path}: ${issues[0u64].message}" } else { "cannot start the take" }
+            return .Err(engine.EngineFault.new("sim_error", why))
+        }
+    }
+    if ticks > run.state.limit || (end is .Some(t) && ticks < t) {
+        return .Err(engine.EngineFault.new("invalid_request", "take does not cover the cut or exceeds the world limit"))
     }
     if seat_opt is .Some(st) {
         run.state.player = st
+        run.initial.player = st
     }
     let plugin_handle = 0u64
     defer {
@@ -906,12 +855,25 @@ priv fn enrich_cinema_recording_payload(
                         run.initial.play.external_native_states_json = move init_states
                     }
                 }
-                .Err(_) => return .Ok(payload.clone())
+                .Err(why) => return .Err(engine.EngineFault.new("sim_error", why))
             }
         }
     }
-    for ci in 0u64..saved_inputs.len() {
-        run.inputs.push(saved_inputs[ci].clone_cmd())
+    // Replays enqueue the commands as written. Bypassing the queue would also
+    // bypass input, deadline and idempotency checks before the replay digest.
+    if pinned is .Some(expected) {
+        for ci in 0u64..expected.inputs.len() {
+            if run.enqueue(expected.inputs[ci].clone_cmd()) is .Err(why) {
+                return .Err(engine.EngineFault.new("invalid_request", why))
+            }
+        }
+    } else {
+        for ci in 0u64..saved_inputs.len() {
+            if saved_inputs[ci].tick > ticks { continue }
+            if run.enqueue(saved_inputs[ci].clone_cmd()) is .Err(why) {
+                return .Err(engine.EngineFault.new("invalid_request", why))
+            }
+        }
     }
     let compiled = Vec.new<engine.EngineCompiledSession>()
     defer { if !compiled.is_empty() { compiled[0u64].close() } }
@@ -1019,15 +981,12 @@ priv fn enrich_cinema_recording_payload(
     // Seal the exact input ledger replayed above. Named routes may omit a seed
     // or spell commands differently from the recording wire format.
     let actual = run.saved_recording()
-    if !base_rec_text.is_empty() && world.read_recording(base_rec_text) is .Ok(pinned) {
-        if pinned.version != world.ENGINE_API || !pinned.epochs.is_empty() {
-            return .Err(engine.EngineFault.new("invalid_request", "incompatible take and build"))
-        }
-        if pinned.simulation != actual.simulation {
-            if pinned.digest != actual.digest && (pinned.seen.is_empty() || pinned.seen != actual.seen) {
+    if pinned is .Some(expected) {
+        if expected.simulation != actual.simulation {
+            if expected.digest != actual.digest && (expected.seen.is_empty() || expected.seen != actual.seen) {
                 return .Err(engine.EngineFault.new("invalid_request", "incompatible take and build: the recording was made with other scripts, another world or another version of the engine, and its inputs do not lead to the same state here. Record it again on the build that you film"))
             }
-        } else if !run.recorded(pinned) {
+        } else if !run.recorded(expected) {
             return .Err(engine.EngineFault.new("invalid_request", "recording integrity or state mismatch"))
         }
     }
@@ -1039,7 +998,7 @@ priv fn enrich_cinema_recording_payload(
     }
     rec_enr = inject_json_field(rec_enr, "hashes", "[${hashes_jb.into_str()}]")
 
-    if !inject_into_recording {
+    if !has_rec {
         return .Ok(inject_json_field(payload, "_resolvedTake", rec_enr))
     }
 
@@ -1340,42 +1299,6 @@ priv fn cinema_push_f64_3(mut jb: engine.JsonOut, arr: [f64; 3]) {
     jb.push_byte(44u8)
     jb.push_f64(arr[2u64])
     jb.push_byte(93u8)
-}
-
-priv fn cinema_push_blob_meta(mut jb: engine.JsonOut, dig: str, sha: str, nbytes: u64, fmt_opt: Option<str>) {
-    jb.push_raw("{\"digest\":")
-    jb.push_str(dig)
-    jb.push_raw(",\"bytes\":")
-    jb.push_u64(nbytes)
-    jb.push_raw(",\"sha256\":")
-    jb.push_str(sha)
-    jb.push_raw(",\"blake3\":")
-    jb.push_str(dig)
-    if fmt_opt is .Some(fmt) {
-        jb.push_raw(",\"format\":")
-        jb.push_str(fmt)
-    }
-    jb.push_byte(125u8)
-}
-
-priv fn cinema_gpu_store_blob(
-    root: str,
-    format: str,
-    move bytes: Vec<u8>,
-    mut transient_blobs: pe_codec.SortedMap<Vec<u8>>,
-) -> Result<(str, str, u64), engine.EngineFault> needs { engine.Errands, std.sys.Fs } {
-    let dig = pe_codec.digest(bytes.view_of())
-    let sha = pe_codec.sha256(bytes.view_of())
-    let n = bytes.len()
-    if has_disk_project_root(root) {
-        let kf = pe_plugin.KeptFile { digest: dig.clone(), format: format.clone(), bytes: bytes.clone() }
-        match engine.Errands.keep(root, kf) {
-            .Ok(()) => {}
-            .Err(f) => if f.code != "no_folder" { return .Err(f) }
-        }
-    }
-    let _ = transient_blobs.insert(dig.clone(), move bytes)
-    .Ok((dig, sha, n))
 }
 
 priv fn cinema_read_budget_bytes(is_browser: bool) -> u64 needs { std.sys.Env } {
@@ -1874,7 +1797,7 @@ priv fn cinema_trace_beauty(mut beauty: std.json.Value, move traces: Vec<std.jso
 
 /// Private control state, separate from user-authored plane JSON and immutable
 /// frame identities. No file path here comes from a plugin or a recorded shot.
-priv struct FilmBatch {
+struct FilmBatch {
     player: str
     folder: str
     channel: str
@@ -1887,14 +1810,14 @@ priv struct FilmBatch {
     restarts: u64
 }
 
-priv fn FilmBatch.live(job: FilmBatch) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+fn FilmBatch.live(job: FilmBatch) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
     if !job.folder.is_empty() && is_detached_job_cancelled(job.folder) {
         return .Err(engine.EngineFault.new("cancelled", "film render cancelled"))
     }
     .Ok(())
 }
 
-priv fn FilmBatch.progress(job: FilmBatch, done: u64) needs { std.sys.Fs } {
+fn FilmBatch.progress(job: FilmBatch, done: u64) needs { std.sys.Fs } {
     if !job.folder.is_empty() {
         write_detached_job_progress(job.folder,
             "{\"phase\":\"render\",\"frame\":${job.frame},\"completed\":${done},\"done\":${done},\"total\":${job.frames}}")
@@ -1952,8 +1875,8 @@ priv fn film_blob_matches(root: str, meta: std.json.Value, format: str) -> bool 
 
 /// A partial render never publishes a completed manifest. Its receipts bind
 /// each saved image to the plan, build, options, recording and sampled cameras.
-priv fn film_saved_frame(
-    root: str, path: str, key: str, png: bool, exr: bool, layer: bool, passes: [str],
+fn film_saved_frame(
+    root: str, path: str, key: str, png: bool, exr: bool, layer: bool, passes: [str], partial: bool = false,
 ) -> Option<str> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text(path) catch { _ => return .None }
     let .Ok(envelope) = engine.parse_json_obj(raw) else { return .None }
@@ -1961,24 +1884,27 @@ priv fn film_saved_frame(
     let .Some(seal) = engine.j_opt_str(envelope, "seal") else { return .None }
     if pe_codec.digest_str("${key}/${body}") != seal { return .None }
     let .Ok(frame) = engine.parse_json_obj(body) else { return .None }
+    let have_beauty = frame.get_view("beautyReport") is .Some(.Object { .. })
+    if !partial && !have_beauty { return .None }
     for kind in ["png", "exr", "interfacePng"] {
         let required = if kind == "png" { png } else if kind == "exr" { exr } else { layer }
         if frame.get_view(kind) is .Some(meta) {
             if !film_blob_matches(root, meta, if kind == "exr" { "exr" } else { "png" }) { return .None }
-        } else if required { return .None }
+        } else if required && (have_beauty || !partial) { return .None }
     }
-    if !passes.is_empty() {
-        let .Some(table) = frame.get_view("passes") else { return .None }
+    if frame.get_view("passes") is .Some(table) {
+        if !(table is .Object { .. }) { return .None }
         for name in passes {
-            let .Some(meta) = table.get_view(name) else { return .None }
-            if !film_blob_matches(root, meta, "exr") { return .None }
+            if table.get_view(name) is .Some(meta) {
+                if !film_blob_matches(root, meta, "exr") { return .None }
+            } else if !partial { return .None }
         }
-    }
-    pe_cinema.jset(mut frame, "cached", pe_cinema.jbool(true))
+    } else if !passes.is_empty() && !partial { return .None }
+    if !partial { pe_cinema.jset(mut frame, "cached", pe_cinema.jbool(true)) }
     .Some(frame.encode())
 }
 
-priv fn film_save_frame(path: str, key: str, body: str) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+fn film_save_frame(path: str, key: str, body: str) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
     let envelope = pe_cinema.JObj.new()
     envelope.put("body", pe_cinema.jstr(body))
     envelope.put("seal", pe_cinema.jstr(pe_codec.digest_str("${key}/${body}")))
@@ -1994,7 +1920,7 @@ priv fn render_cinema_batch_native(
     job_folder: str,
     resume: bool,
     mut transient_blobs: pe_codec.SortedMap<Vec<u8>>,
-) -> Result<str, engine.EngineFault> needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Result<str, engine.EngineFault> needs { std.sys.Threads, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let t0 = std.perf.now_ns()
     let target_rev = resolve_cinema_build_revision(svc, at_rev, req)
     let proj = svc.store.read_revision(target_rev)?
@@ -2039,7 +1965,9 @@ priv fn render_cinema_batch_native(
 
     let plan_id = engine.j_opt_str(req, "plan") ?? "film"
     let tag = pe_codec.digest_str("${plan_id}:${std.perf.now_ns()}")[0u64..12u64].clone()
-    let work_base = if has_disk_project_root(root) {
+    let work_base = if !job_folder.is_empty() {
+        "${job_folder}/cinema-gpu-${std.sys.Process.pid()}-${tag}"
+    } else if has_disk_project_root(root) {
         "${root}/.engine/work/cinema-gpu-${std.sys.Process.pid()}-${tag}"
     } else {
         "/tmp/pe-cinema-gpu-${std.sys.Process.pid()}-${tag}"
@@ -2089,9 +2017,13 @@ priv fn render_cinema_batch_native(
     let planes_per_frame = 1u64 + passes.len()
     let frame_budget_step = planes_per_frame * px * 16u64 + (if iface_mode != "off" { px * 4u64 } else { 0u64 })
 
-    let frames_jb = engine.JsonOut.with_capacity(frames_list.len() * 320u64 + 128u64)
-    frames_jb.push_byte(123u8)
-
+    let format = FilmFormat {
+        root: if has_disk_project_root(root) { root.clone() } else { "" }
+        width, height, fps
+        png: want_png, exr: want_exr, traced: has_pt
+    }
+    let writer = FilmWriter.start(format)?
+    defer { writer.close() }
     let job = FilmBatch {
         player: player_bin.clone()
         folder: job_folder.clone()
@@ -2108,32 +2040,37 @@ priv fn render_cinema_batch_native(
     let identity = pe_cinema.jclone(req)
     let _ = pe_cinema.jremove(mut identity, "frames")
     let _ = pe_cinema.jremove(mut identity, "revision")
-    let batch_key = pe_cinema.jfingerprint(identity)
+    let renderer = if checkpoint {
+        let bytes = std.sys.Fs.read(player_bin) catch { _ => return .Err(engine.EngineFault.new("preview_failed", "cannot read the native film player")) }
+        pe_codec.digest(bytes.view_of())
+    } else { "" }
+    let batch_key = pe_codec.digest_str("${pe_cinema.jfingerprint(identity)}/${target_rev}/${renderer}")
     for fi in 0u64..frames_list.len() {
         let fitem = frames_list[fi]
         let frame_num = cj_u32(fitem, "frame", 0u32)
         job.frame = frame_num
-        job.completed = fi
-        job.live()?
+        writer.poll(mut job, mut transient_blobs, false)?
         let frame_key = pe_codec.digest_str("film-plane-v1/${batch_key}/${pe_cinema.jfingerprint(fitem)}")
-        let receipt = safe_join_under(root, ".engine/films/${plan_id}/.checkpoint/${frame_num}.json")?
-        if fi > 0u64 { frames_jb.push_byte(44u8) }
-        frames_jb.push_str("${frame_num}")
-        frames_jb.push_byte(58u8)
-        if resume && checkpoint {
-            let layer = iface_mode == "both" || iface_mode == "separate"
-            if film_saved_frame(root, receipt, frame_key, want_png, want_exr, layer, passes.view_of()) is .Some(saved) {
-                frames_jb.push_raw(saved)
-                job.progress(fi + 1u64)
-                continue
-            }
-        }
-        job.progress(fi)
+        let receipt = if checkpoint {
+            safe_join_under(root, ".engine/films/${plan_id}/.checkpoint/${frame_num}.json")?
+        } else { "" }
+        job.progress(job.completed)
         let frame_tick = cj_u32(fitem, "tick", 0u32)
         let frame_sample = match fitem.get_view("sample") {
             .Some(sv) => pe_cinema.jclone(sv)
             .None => pe_cinema.jobj_empty()
         }
+        let frame_work = FilmFrame { number: frame_num, sample: move frame_sample, checkpoint: move receipt, key: move frame_key }
+        let layer = iface_mode == "both" || iface_mode == "separate"
+        if frame_work.resume(root, resume, format, layer, passes.view_of()) is .Some(saved) {
+            writer.cached(mut job, mut transient_blobs, saved)?
+            continue
+        }
+        let missing = Vec.new<str>()
+        for pass in passes {
+            if !frame_work.has(pass) { missing.push(pass.clone()) }
+        }
+        writer.begin(move frame_work)
         let views = cj_val_list(fitem, "views")
         if views.is_empty() {
             return .Err(engine.EngineFault.new("invalid_request", "frame ${frame_num} has no camera views"))
@@ -2170,18 +2107,14 @@ priv fn render_cinema_batch_native(
             }
         }
 
-        let png_meta_opt: Option<(str, str, u64)> = .None
-        let exr_meta_opt: Option<(str, str, u64)> = .None
-        let iface_meta_opt: Option<(str, str, u64)> = .None
-        let beauty_rep_json = ""
         let trace_reports = Vec.new<std.json.Value>()
-        let pass_metas = pe_codec.SortedMap.new<(str, str, u64)>()
-
+        let interface_png: Option<Vec<u8>> = .None
+        let passes = move missing
         // Motion is the central raster pair, even when the beauty and hit
         // data come from traced paths. The director suppresses the prior
         // sample at the first frame, a cut, and an unchanged exposure.
         let motion_pair = false
-        if want_motion {
+        if want_motion && (for pass in passes { if pass == "motion" { break true } } else { false }) {
             let .Some(planes) = fitem.get_view("planes") else {
                 return .Err(engine.EngineFault.new("invalid_request", "missing film planes"))
             }
@@ -2315,14 +2248,14 @@ priv fn render_cinema_batch_native(
                         for component in 0u64..3u64 { light_sums[pi][p][component] *= inv }
                     }
                 }
-                let pexr = pe_cinema.encode_exr_plane(pname, frame_num, width, height, fps, has_pt, light_sums[pi].view_of(), frame_sample) catch {
-                    e => return .Err(engine.EngineFault.new("preview_failed", e.message))
+                let plane = FilmPlane {
+                    name: pname.clone()
+                    pixels: std.mem.replace(mut light_sums[pi], [])
                 }
-                let pmeta = cinema_gpu_store_blob(root, "exr", move pexr, mut transient_blobs)?
-                let _ = pass_metas.insert(pname.clone(), pmeta)
+                writer.submit(mut job, mut transient_blobs, move plane, false)?
             }
             let brep = pe_cinema.compute_linear_beauty_report(accum.view_of(), width, height, sample_count.to_u32())
-            beauty_rep_json = cinema_trace_beauty(mut brep, move trace_reports)
+            let beauty_rep_json = cinema_trace_beauty(mut brep, move trace_reports)
             let il_rgba_opt: Option<Vec<u8>> = if iface_mode != "off" {
                 let il_path = "${frame_dir}/interface_layer.png"
                 let il_bytes = std.sys.Fs.read(il_path) catch {
@@ -2332,90 +2265,26 @@ priv fn render_cinema_batch_native(
                     e => return .Err(engine.EngineFault.new("preview_failed", e.message))
                 }
                 if iface_mode == "separate" || iface_mode == "both" {
-                    iface_meta_opt = .Some(cinema_gpu_store_blob(root, "png", move il_bytes, mut transient_blobs)?)
+                    interface_png = .Some(move il_bytes)
                 }
                 .Some(move irgba)
             } else { .None }
-            if want_png {
-                let look = pe_cinema.display_look_from_sample(frame_sample) catch {
-                    e => return .Err(engine.EngineFault.new("invalid_request", e.message))
-                }
-                let want_comp = iface_mode == "composite" || iface_mode == "both"
-                let out_rgb: Vec<u8> = match il_rgba_opt {
-                    .Some(v) if want_comp => pe_cinema.display_transform_rgb8_with_interface(width, height, accum.view_of(), look, .Some(v.view_of())) catch {
-                        e => return .Err(engine.EngineFault.new("preview_failed", e.message))
-                    }
-                    _ => pe_cinema.display_transform_rgb8(width, height, accum.view_of(), look) catch {
-                        e => return .Err(engine.EngineFault.new("preview_failed", e.message))
-                    }
-                }
-                let png_bytes = pe_cinema.encode_rgb8_png(width, height, out_rgb.view_of()) catch {
-                    e => return .Err(engine.EngineFault.new("preview_failed", e.message))
-                }
-                png_meta_opt = .Some(cinema_gpu_store_blob(root, "png", move png_bytes, mut transient_blobs)?)
+            let overlay: Option<Vec<u8>> = if iface_mode == "composite" || iface_mode == "both" { move il_rgba_opt } else { .None }
+            let plane = FilmPlane {
+                name: "beauty", pixels: move accum, report: move beauty_rep_json
+                interface_png: move interface_png, overlay: move overlay
             }
-            if want_exr {
-                let exr_bytes = pe_cinema.encode_exr_plane("beauty", frame_num, width, height, fps, has_pt, accum.view_of(), frame_sample) catch {
-                    e => return .Err(engine.EngineFault.new("preview_failed", e.message))
-                }
-                exr_meta_opt = .Some(cinema_gpu_store_blob(root, "exr", move exr_bytes, mut transient_blobs)?)
-            }
+            writer.submit(mut job, mut transient_blobs, move plane, true)?
         }
 
         let _ = try std.sys.Fs.remove_tree(frame_dir)
         batch_bytes += frame_budget_step
         total_readback_bytes += frame_budget_step
-
-        let frame_buf = engine.JsonOut.with_capacity(1024u64)
-        frame_buf.push_byte(123u8)
-        let need_comma = false
-        if png_meta_opt is .Some((dig, sha, nb)) {
-            frame_buf.push_raw("\"png\":")
-            cinema_push_blob_meta(mut frame_buf, dig, sha, nb, .None)
-            need_comma = true
-        }
-        if exr_meta_opt is .Some((dig, sha, nb)) {
-            if need_comma { frame_buf.push_byte(44u8) }
-            frame_buf.push_raw("\"exr\":")
-            cinema_push_blob_meta(mut frame_buf, dig, sha, nb, .None)
-            need_comma = true
-        }
-        if iface_meta_opt is .Some((dig, sha, nb)) {
-            if need_comma { frame_buf.push_byte(44u8) }
-            frame_buf.push_raw("\"interfacePng\":")
-            cinema_push_blob_meta(mut frame_buf, dig, sha, nb, .None)
-            need_comma = true
-        }
-        if !beauty_rep_json.is_empty() {
-            if need_comma { frame_buf.push_byte(44u8) }
-            frame_buf.push_raw("\"beautyReport\":")
-            frame_buf.push_raw(beauty_rep_json)
-            need_comma = true
-        }
-        if !pass_metas.is_empty() {
-            if need_comma { frame_buf.push_byte(44u8) }
-            frame_buf.push_raw("\"passes\":{")
-            for pi in 0u64..pass_metas.len() {
-                if pi > 0u64 { frame_buf.push_byte(44u8) }
-                if pass_metas.key_at(pi) is .Some(pk) && pass_metas.val_at_view(pi) is .Some(pv) {
-                    frame_buf.push_str(pk.to_owned())
-                    frame_buf.push_byte(58u8)
-                    cinema_push_blob_meta(mut frame_buf, pv.0.clone(), pv.1.clone(), pv.2, .Some("exr"))
-                }
-            }
-            frame_buf.push_byte(125u8)
-        }
-        frame_buf.push_byte(125u8)
-        let body = frame_buf.into_str()
-        if checkpoint { film_save_frame(receipt, frame_key, body)? }
-        frames_jb.push_raw(body)
-        job.progress(fi + 1u64)
     }
-    frames_jb.push_byte(125u8)
-
+    let completed_frames = writer.finish(mut job, mut transient_blobs)?
     cinema_close_workers(mut workers)
     let elapsed_s = (std.perf.now_ns() - t0).to_f64() / 1.0e9
-    let frames_str = frames_jb.into_str()
+    let frames_str = move completed_frames
     let out = engine.JsonOut.with_capacity(frames_str.len() + 256u64)
     out.push_raw("{\"ok\":true,\"backend\":\"native\",\"gpuBackend\":")
     out.push_str(gpu_backend_name)
@@ -2533,34 +2402,68 @@ priv fn CinemaWarmNativeWorker.browser(
     .Ok(move worker)
 }
 
-priv fn CinemaWarmNativeWorker.close_browser(move w: CinemaWarmNativeWorker) needs { std.sys.Process } {
+priv fn CinemaWarmNativeWorker.stop_browser(mut w: CinemaWarmNativeWorker) needs { std.sys.Process } {
+    let _ = try w.child.write_all(std.bytes.of_str("{\"op\":\"close\"}\n").view_of())
+    w.child.close_stdin()
+}
+
+priv fn CinemaWarmNativeWorker.wait_browser(move w: CinemaWarmNativeWorker, until: u64) needs { std.sys.Process } {
     let CinemaWarmNativeWorker { channel_dir: _, child, rx: _, stderr_buf: _, hidden: _ } = move w
-    let _ = try child.write_all(std.bytes.of_str("{\"op\":\"close\"}\n").view_of())
-    child.close_stdin()
-    if (try child.wait_within(3_000_000_000u64)) is .Ok(.Some(_)) {
+    let now = std.perf.now_ns()
+    let remaining = if now < until { until - now } else { 1u64 }
+    if (try child.wait_within(remaining)) is .Ok(.Some(_)) {
         let _ = try child.close_exit()
     } else { child.abort() }
 }
 
-priv fn CinemaWarmNativeWorker.browser_call(
-    mut w: CinemaWarmNativeWorker, message: std.json.Value, expected: [str],
-) -> Result<std.json.Value, engine.EngineFault> {
-    let raw = std.json.encode<std.json.Value>(message)
+priv fn CinemaWarmNativeWorker.close_browser(move w: CinemaWarmNativeWorker) needs { std.sys.Process } {
+    w.stop_browser()
+    w.wait_browser(std.perf.now_ns() + 3_000_000_000u64)
+}
+
+priv fn CinemaWarmNativeWorker.browser_send(
+    mut w: CinemaWarmNativeWorker, raw: str,
+) -> Result<(), engine.EngineFault> {
     if (try w.child.write_all(std.bytes.of_str("${raw}\n").view_of())).is_err() {
         return .Err(w.stopped("WebGPU film worker closed before it accepted the request"))
     }
+    .Ok(())
+}
+
+priv fn cinema_browser_live(folder: str) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    if !folder.is_empty() && is_detached_job_cancelled(folder) {
+        return .Err(engine.EngineFault.new("cancelled", "film render cancelled"))
+    }
+    .Ok(())
+}
+
+priv fn CinemaWarmNativeWorker.browser_wait(
+    mut w: CinemaWarmNativeWorker, folder: str, expected: [str],
+) -> Result<std.json.Value, engine.EngineFault> needs { std.sys.Fs } {
     let verified = 0u64
     let completed = 0u64
+    let progress = std.perf.now_ns()
     loop {
-        // Only a verified replay tick or completed unit of work renews the
-        // 30-minute inactivity deadline of the reference film host.
-        let reply = w.read_json_line(1_800_000_000_000u64)?
+        // Draining the pipes and checking for cancellation are independent
+        // of the (much longer) inactivity deadline for a slow traced frame.
+        cinema_browser_live(folder)?
+        if std.perf.now_ns() - progress >= 1_800_000_000_000u64 {
+            return .Err(engine.EngineFault.new("preview_worker_timeout", "WebGPU film worker made no progress for 1800 seconds"))
+        }
+        let reply = match w.read_json_line(250_000_000u64) {
+            .Err(problem) => {
+                if problem.code == "preview_worker_timeout" { continue }
+                return .Err(move problem)
+            }
+            .Ok(v) => move v
+        }
         if reply.get_view("step") is .Some(value) {
             let at = value.as_u64() ?? 0u64
             if !expected.is_empty() || at <= completed || reply.get_view("ok") is .Some(_) {
                 return .Err(engine.EngineFault.new("preview_failed", "invalid browser film progress"))
             }
             completed = at
+            progress = std.perf.now_ns()
             continue
         }
         if reply.get_view("verifiedTick") is .Some(value) {
@@ -2569,6 +2472,7 @@ priv fn CinemaWarmNativeWorker.browser_call(
                 return .Err(engine.EngineFault.new("preview_failed", "invalid browser replay check at tick ${at}"))
             }
             verified = at
+            progress = std.perf.now_ns()
             continue
         }
         if !engine.j_opt_bool(reply, "ok", false) {
@@ -2585,46 +2489,39 @@ priv fn CinemaWarmNativeWorker.browser_call(
     }
 }
 
-priv struct CinemaPeaks {
+/// The spare owns no readback data. It receives only open and start, so it can
+/// compile shaders and replay the recording while the active page still draws.
+/// Wait for and compare the full setup report before drawing on a new page.
+priv linear struct FilmBrowser {
+    rt: engine.BrowserPreviewRuntime
+    dir: str
+    build: str
+    bid: str
+    folder: str
+    hello: std.json.Value
+    setup: str
+    expected: Vec<str>
+    active: Vec<CinemaWarmNativeWorker>
+    spare: Vec<CinemaWarmNativeWorker>
+    closing: Vec<std.sys.Thread<()>>
+    budget: u64
+    left: u64
+    batches: u64 = 0u64
+    bytes: u64 = 0u64
+    batch: u64 = 0u64
     gpu: u64 = 0u64
     wasm: u64 = 0u64
+    ready: u64 = 0u64
+    opening: u64 = 0u64
+    small: bool = false
+    signature: str = ""
+    adapter: str = ""
 }
 
-priv fn cinema_browser_read(
-    mut peaks: CinemaPeaks, mut worker: CinemaWarmNativeWorker, request: std.json.Value, expected: u64,
-) -> Result<(Vec<u8>, std.json.Value), engine.EngineFault> needs { std.sys.Fs } {
-    let report = worker.browser_call(request, [])?
-    if engine.j_opt_bool(report, "lead", false) {
-        return .Err(engine.EngineFault.new("preview_failed", "the film worker needs camera history for this shot"))
-    }
-    if report.get_view("wasmBytes") is .Some(v) { peaks.wasm = std.num.max(peaks.wasm, v.as_u64() ?? 0u64) }
-    if report.get_view("gpuBytes") is .Some(v) { peaks.gpu = std.num.max(peaks.gpu, v.as_u64() ?? 0u64) }
-    let body = std.sys.Fs.read("${worker.channel_dir}/readback.bin") catch {
-        _ => return .Err(engine.EngineFault.new("preview_failed", "missing browser film readback"))
-    }
-    if body.len() != expected {
-        return .Err(engine.EngineFault.new("preview_failed", "incomplete browser film readback (${body.len()} / ${expected} bytes)"))
-    }
-    .Ok((move body, move report))
-}
-
-priv fn cinema_browser_request(frame: std.json.Value, name: str) -> Result<std.json.Value, engine.EngineFault> {
-    if frame.get_view("planes") is .Some(all) && all.get_view(name) is .Some(plane) {
-        let message = pe_cinema.jclone(plane)
-        if frame.get_view("leads") is .Some(rows) {
-            pe_cinema.jset(mut message,"leads",pe_cinema.jclone(rows))
-        }
-        return .Ok(move message)
-    }
-    .Err(engine.EngineFault.new("invalid_request", "no '${name}' command in this film frame"))
-}
-
-priv fn cinema_open_browser(
-    mut workers: Vec<CinemaWarmNativeWorker>, rt: engine.BrowserPreviewRuntime,
-    dir: str, build: str, req: std.json.Value, bid: str,
-) -> Result<str, engine.EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if !workers.is_empty() && (try workers.pop()) is .Ok(old) { old.close_browser() }
-    workers.push(CinemaWarmNativeWorker.browser(rt, dir, build, req, bid)?)
+priv fn FilmBrowser.plan(
+    rt: engine.BrowserPreviewRuntime, dir: str, build: str, req: std.json.Value, bid: str,
+    folder: str, budget: u64, total: u64,
+) -> Result<FilmBrowser, engine.EngineFault> {
     let .Some(recording) = req.get_view("recording") else {
         return .Err(engine.EngineFault.new("invalid_request", "the browser needs the film's input ledger"))
     }
@@ -2638,21 +2535,161 @@ priv fn cinema_open_browser(
     for key in ["recording", "levels", "tickHashes"] {
         if req.get_view(key) is .Some(val) { start.put(key, pe_cinema.jclone(val)) }
     }
-    let started = workers[0u64].browser_call(start.build(), expected.view_of())?
-    let adapter = match started.get_view("device") {
-        .Some(.Str { value }) => value.clone()
-        .Some(device) => std.json.encode<std.json.Value>(pe_cinema.jclone(device))
-        .None => ""
+    let hello = pe_cinema.JObj.new()
+    for key in ["width", "height", "shadows", "rays", "tileSize"] {
+        if req.get_view(key) is .Some(val) { hello.put(key, pe_cinema.jclone(val)) }
     }
-    .Ok(adapter)
+    .Ok(FilmBrowser {
+        rt: engine.BrowserPreviewRuntime {
+            node_bin: rt.node_bin.clone(), playwright_entry: rt.playwright_entry.clone(),
+            preview_mjs: rt.preview_mjs.clone(), chromium_bin: rt.chromium_bin.clone(), child_env: rt.child_env.clone()
+        }
+        dir: dir.clone(), build: build.clone(), bid: bid.clone(), folder: folder.clone()
+        hello: hello.build(), setup: start.build().encode(), expected: move expected
+        active: Vec.new_linear<CinemaWarmNativeWorker>(), spare: Vec.new_linear<CinemaWarmNativeWorker>()
+        closing: Vec.new_linear<std.sys.Thread<()>>(), budget, left: total
+    })
+}
+
+priv fn FilmBrowser.close(move b: FilmBrowser) needs { std.sys.Process } {
+    let FilmBrowser { active, spare, closing, .. } = move b
+    // Both children must see EOF while the caller still owns them.
+    // Waiting on one first can leave a second browser in startup when
+    // the detached job reaches its cancellation deadline.
+    for i in 0u64..active.len() { active[i].stop_browser() }
+    for i in 0u64..spare.len() { spare[i].stop_browser() }
+    let until = std.perf.now_ns() + 3_000_000_000u64
+    for worker in move active { worker.wait_browser(until) }
+    for worker in move spare { worker.wait_browser(until) }
+    for thread in move closing { std.sys.Thread.join(move thread) }
+}
+
+priv fn retire_film_browser(move w: CinemaWarmNativeWorker) needs { std.sys.Process } {
+    w.close_browser()
+}
+
+priv fn FilmBrowser.retire(mut b: FilmBrowser) needs { std.sys.Threads, std.sys.Process } {
+    while !b.closing.is_empty() {
+        if (try b.closing.pop()) is .Ok(thread) { std.sys.Thread.join(move thread) }
+    }
+    if !b.active.is_empty() && (try b.active.pop()) is .Ok(old) {
+        match move std.sys.Thread.spawn(move old, std.sys.Thread.Options { name: .Some("film browser close") }, retire_film_browser) {
+            .Ok(thread) => b.closing.push(move thread)
+            .Err(failed) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move failed
+                arg.close_browser()
+            }
+        }
+    }
+}
+
+priv fn FilmBrowser.launch(b: FilmBrowser) -> Result<CinemaWarmNativeWorker, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let worker = CinemaWarmNativeWorker.browser(b.rt, b.dir, b.build, b.hello, b.bid)?
+    if worker.browser_send(b.setup) is .Err(fault) {
+        worker.close_browser()
+        return .Err(move fault)
+    }
+    .Ok(move worker)
+}
+
+priv fn FilmBrowser.ensure(mut b: FilmBrowser) -> Result<(), engine.EngineFault>
+needs { std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    cinema_browser_live(b.folder)?
+    if !b.active.is_empty() && b.batch < b.budget { return .Ok(()) }
+    let from_spare: Option<std.json.Value> = .None
+    if !b.spare.is_empty() && (try b.spare.pop()) is .Ok(incoming) {
+        b.retire()
+        match incoming.browser_wait(b.folder, b.expected.view_of()) {
+            .Ok(info) => {
+                from_spare = .Some(move info)
+                b.active.push(move incoming)
+            }
+            .Err(_) => {
+                // The optional page may have died beside a busy device.
+                // Fall back to a single fresh worker after checking the job.
+                incoming.close_browser()
+                cinema_browser_live(b.folder)?
+            }
+        }
+    }
+    let report = match from_spare {
+        .Some(info) => move info
+        .None => {
+            if !b.active.is_empty() && (try b.active.pop()) is .Ok(old) { old.close_browser() }
+            let before = std.perf.now_ns()
+            let fresh = b.launch()?
+            b.active.push(move fresh)
+            let info = b.active[0u64].browser_wait(b.folder, b.expected.view_of())?
+            b.opening = std.perf.now_ns() - before
+            move info
+        }
+    }
+    let stamp = pe_cinema.jfingerprint(report)
+    if b.batches == 0u64 {
+        b.signature = move stamp
+        b.adapter = match report.get_view("device") {
+            .Some(.Str { value }) => value.clone()
+            .Some(device) => std.json.encode<std.json.Value>(pe_cinema.jclone(device))
+            .None => ""
+        }
+        b.small = report.get_view("gpuBytes") is .Some(gpu) && (gpu.as_u64() ?? std.u64.MAX) <= (2u64 << 30u64)
+    } else if stamp != b.signature {
+        return .Err(engine.EngineFault.new("preview_failed", "player, replay or GPU changed between film batches"))
+    }
+    b.batches += 1u64
+    b.ready = std.perf.now_ns()
+    b.batch = 0u64
+    .Ok(())
+}
+
+priv fn FilmBrowser.read(
+    mut b: FilmBrowser, request: std.json.Value, expected: u64,
+) -> Result<(Vec<u8>, std.json.Value), engine.EngineFault> needs { std.sys.Threads, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    b.ensure()?
+    b.active[0u64].browser_send(request.encode())?
+    let report = b.active[0u64].browser_wait(b.folder, [])?
+    if engine.j_opt_bool(report, "lead", false) {
+        return .Err(engine.EngineFault.new("preview_failed", "the film worker needs camera history for this shot"))
+    }
+    if report.get_view("wasmBytes") is .Some(v) { b.wasm = std.num.max(b.wasm, v.as_u64() ?? 0u64) }
+    if report.get_view("gpuBytes") is .Some(v) { b.gpu = std.num.max(b.gpu, v.as_u64() ?? 0u64) }
+    let body = std.sys.Fs.read("${b.dir}/readback.bin") catch {
+        _ => return .Err(engine.EngineFault.new("preview_failed", "missing browser film readback"))
+    }
+    if body.len() != expected {
+        return .Err(engine.EngineFault.new("preview_failed", "incomplete browser film readback (${body.len()} / ${expected} bytes)"))
+    }
+    b.batch += expected
+    b.bytes += expected
+    b.left -= std.num.min(b.left, expected)
+    if b.spare.is_empty() && b.small && pe_cinema.next_browser_due(
+        b.budget, b.batch, b.left, (std.perf.now_ns() - b.ready).to_f64() * 1.0e-9, b.opening.to_f64() * 1.0e-9,
+    ) {
+        if b.launch() is .Ok(spare) { b.spare.push(move spare) }
+    }
+    .Ok((move body, move report))
+}
+
+
+priv fn cinema_browser_request(frame: std.json.Value, name: str) -> Result<std.json.Value, engine.EngineFault> {
+    if frame.get_view("planes") is .Some(all) && all.get_view(name) is .Some(plane) {
+        let message = pe_cinema.jclone(plane)
+        if frame.get_view("leads") is .Some(rows) {
+            pe_cinema.jset(mut message,"leads",pe_cinema.jclone(rows))
+        }
+        return .Ok(move message)
+    }
+    .Err(engine.EngineFault.new("invalid_request", "no '${name}' command in this film frame"))
 }
 
 priv fn render_cinema_batch_browser(
     root: str,
     rt: engine.BrowserPreviewRuntime,
     req: std.json.Value,
+    job_folder: str, resume: bool,
     mut transient_blobs: pe_codec.SortedMap<Vec<u8>>,
-) -> Result<str, engine.EngineFault> needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Result<str, engine.EngineFault> needs { std.sys.Threads, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let t0 = std.perf.now_ns()
     let width = cj_u32(req, "width", 640u32)
     let height = cj_u32(req, "height", 360u32)
@@ -2660,7 +2697,7 @@ priv fn render_cinema_batch_browser(
     let spatial = cj_u32(req, "spatial", 1u32)
     let iface_mode = engine.j_opt_str(req, "interface") ?? "off"
     let req_build = engine.j_opt_str(req, "build") ?? ""
-    let (bid, bdir, _) = cinema_locate_sealed_build(root, req_build)?
+    let (bid, bdir, seal) = cinema_locate_sealed_build(root, req_build)?
     let fps: [u32; 2] = [24u32, 1u32]
     if req.get_view("fps") is .Some(.List { items }) && items.len() >= 2u64 {
         fps[0u64] = (items[0u64].as_u64() ?? 24u64).to_u32()
@@ -2684,146 +2721,124 @@ priv fn render_cinema_batch_browser(
     }
     let budget = cinema_read_budget_bytes(true)
     let px = width.to_u64() * height.to_u64()
-    let frame_step_bytes = (1u64 + passes.len()) * px * 16u64 + (if iface_mode != "off" { px * 4u64 } else { 0u64 })
 
     let tag = pe_codec.digest_str("br:${bid}:${std.perf.now_ns()}")[0u64..12u64].clone()
-    let work_base = "${root}/.engine/work/cinema-br-${std.sys.Process.pid()}-${tag}"
+    // Keep readbacks under their owning job. If a killed worker cannot
+    // close its page, the next worker can finish without leaving orphans.
+    let base = if job_folder.is_empty() { "${root}/.engine/work" } else { job_folder.clone() }
+    let work_base = "${base}/cinema-br-${std.sys.Process.pid()}-${tag}"
     let _ = try std.sys.Fs.remove_tree(work_base)
     if (try std.sys.Fs.make_dir_all(work_base)).is_err() {
         return .Err(engine.EngineFault.new("io_error", "failed creating browser cinema work dir '${work_base}'"))
     }
     defer { let _ = try std.sys.Fs.remove_tree(work_base) }
 
-    let workers = Vec.new_linear<CinemaWarmNativeWorker>()
-    defer { for worker in move workers { worker.close_browser() } }
-    let batches = 0u64
-    let adapter_str = ""
-    let batch_bytes = 0u64
-    let readback = 0u64
-    let peaks = CinemaPeaks {}
-    let frames_jb = engine.JsonOut.with_capacity(frames_list.len() * 256u64 + 64u64)
-    frames_jb.push_byte(123u8)
+    let beauty_bytes = px * 16u64 + (if iface_mode != "off" { px * 4u64 } else { 0u64 })
+    let frame_bytes = beauty_bytes + passes.len() * px * 16u64
+    let format = FilmFormat {
+        root: if has_disk_project_root(root) { root.clone() } else { "" }
+        width, height, fps
+        png: want_png, exr: want_exr, traced: false
+    }
+    let writer = FilmWriter.start(format)?
+    defer { writer.close() }
+    let browser = FilmBrowser.plan(rt, work_base, bdir, req, bid, job_folder, budget, frames_list.len() * frame_bytes)?
+    defer { browser.close() }
+    let job = FilmBatch {
+        player: "", folder: job_folder.clone(), channel: "", width, height, timeout: CINEMA_GPU_FRAME_TIMEOUT_NS
+        frames: frames_list.len(), completed: 0u64, frame: 0u32, restarts: 0u64
+    }
+    let checkpoint = !job_folder.is_empty()
+    let plan_id = engine.j_opt_str(req, "plan") ?? "film"
+    let identity = pe_cinema.jclone(req)
+    let _ = pe_cinema.jremove(mut identity, "frames")
+    let _ = pe_cinema.jremove(mut identity, "revision")
+    // Validate the take and pin the running client and GPU before accepting
+    // a receipt from an earlier submission or interrupted worker.
+    if checkpoint && !frames_list.is_empty() { browser.ensure()? }
+    let batch_key = pe_codec.digest_str("${pe_cinema.jfingerprint(identity)}/${seal}/${browser.signature}")
     for fi in 0u64..frames_list.len() {
         let fitem = frames_list[fi]
         let frame_num = cj_u32(fitem, "frame", 0u32)
+        job.frame = frame_num
+        writer.poll(mut job, mut transient_blobs, false)?
+        let frame_key = pe_codec.digest_str("film-web-plane-v1/${batch_key}/${pe_cinema.jfingerprint(fitem)}")
+        let receipt = if checkpoint {
+            safe_join_under(root, ".engine/films/${plan_id}/.checkpoint/${frame_num}.json")?
+        } else { "" }
+        job.progress(job.completed)
         let frame_sample = match fitem.get_view("sample") {
             .Some(sv) => pe_cinema.jclone(sv)
             .None => pe_cinema.jobj_empty()
         }
-        if workers.is_empty() || batch_bytes >= budget {
-            let device = cinema_open_browser(mut workers, rt, work_base, bdir, req, bid)?
-            if batches > 0u64 && device != adapter_str {
-                return .Err(engine.EngineFault.new("preview_failed", "GPU changed between browser film batches"))
-            }
-            adapter_str = move device
-            batch_bytes = 0u64
-            batches += 1u64
+        let frame_work = FilmFrame { number: frame_num, sample: move frame_sample, checkpoint: move receipt, key: move frame_key }
+        let layer = iface_mode == "both" || iface_mode == "separate"
+        if frame_work.resume(root, resume, format, layer, passes.view_of()) is .Some(saved) {
+            browser.left -= std.num.min(browser.left, frame_bytes)
+            writer.cached(mut job, mut transient_blobs, saved)?
+            continue
         }
-        let plane = cinema_browser_request(fitem, "beauty")?
-        let (raw, report) = cinema_browser_read(mut peaks, mut workers[0u64], plane, px * 16u64)?
-        let linear = pe_cinema.decode_rgba32f_le(raw.view_of(), width, height) catch {
-            e => return .Err(engine.EngineFault.new("preview_failed", e.message))
+        let missing = Vec.new<str>()
+        for pass in passes {
+            if !frame_work.has(pass) { missing.push(pass.clone()) }
         }
-        let samples = cj_u32(report, "samples", temporal * spatial)
-        let brep = pe_cinema.compute_linear_beauty_report(linear.view_of(), width, height, samples)
-        if report is .Object { keys, values } {
-            for i in 0u64..keys.len() { pe_cinema.jset(mut brep, keys[i], pe_cinema.jclone(values[i])) }
-        }
-        let brep_json = std.json.encode<std.json.Value>(brep)
-        let iface_meta_opt: Option<(str, str, u64)> = .None
-        let overlay: Option<Vec<u8>> = .None
-        if iface_mode != "off" {
-            let layer = cinema_browser_request(fitem, "interface")?
-            let (raw_if, _) = cinema_browser_read(mut peaks, mut workers[0u64], layer, px * 4u64)?
-            let (if_png, straight_rgba) = cinema_browser_unpremultiply_rgba_to_png(raw_if.view_of(), width, height)?
-            if iface_mode == "separate" || iface_mode == "both" {
-                iface_meta_opt = .Some(cinema_gpu_store_blob(root, "png", move if_png, mut transient_blobs)?)
-            }
-            if iface_mode == "composite" || iface_mode == "both" { overlay = .Some(move straight_rgba) }
-        }
-        batch_bytes += frame_step_bytes
-        readback += frame_step_bytes
-
-        if fi > 0u64 { frames_jb.push_byte(44u8) }
-        frames_jb.push_str("${frame_num}")
-        frames_jb.push_raw(":{")
-        let need_comma = false
-        if want_png {
-            let look = pe_cinema.display_look_from_sample(frame_sample) catch {
-                e => return .Err(engine.EngineFault.new("invalid_request", e.message))
-            }
-            let pixels = match overlay {
-                .Some(o) => pe_cinema.display_transform_rgb8_with_interface(width, height, linear.view_of(), look, .Some(o.view_of())) catch {
-                    e => return .Err(engine.EngineFault.new("preview_failed", e.message))
-                }
-                .None => pe_cinema.display_transform_rgb8(width, height, linear.view_of(), look) catch {
-                    e => return .Err(engine.EngineFault.new("preview_failed", e.message))
-                }
-            }
-            let gpu_png = pe_cinema.encode_rgb8_png(width, height, pixels.view_of()) catch {
+        let recover_beauty = frame_work.has("beauty") && !missing.is_empty()
+        writer.begin(move frame_work)
+        let saved = (passes.len() - missing.len()) * px * 16u64 + (if recover_beauty { beauty_bytes } else { 0u64 })
+        browser.left -= std.num.min(browser.left, saved)
+        if !recover_beauty {
+            let plane = cinema_browser_request(fitem, "beauty")?
+            let (raw, report) = browser.read(plane, px * 16u64)?
+            let linear = pe_cinema.decode_rgba32f_le(raw.view_of(), width, height) catch {
                 e => return .Err(engine.EngineFault.new("preview_failed", e.message))
             }
-            let (dig, sha, nb) = cinema_gpu_store_blob(root, "png", move gpu_png, mut transient_blobs)?
-            frames_jb.push_raw("\"png\":")
-            cinema_push_blob_meta(mut frames_jb, dig, sha, nb, .None)
-            need_comma = true
+            let samples = cj_u32(report, "samples", temporal * spatial)
+            let brep = pe_cinema.compute_linear_beauty_report(linear.view_of(), width, height, samples)
+            if report is .Object { keys, values } {
+                for i in 0u64..keys.len() { pe_cinema.jset(mut brep, keys[i], pe_cinema.jclone(values[i])) }
+            }
+            let brep_json = std.json.encode<std.json.Value>(brep)
+            let overlay: Option<Vec<u8>> = .None
+            let interface_png: Option<Vec<u8>> = .None
+            if iface_mode != "off" {
+                let layer_msg = cinema_browser_request(fitem, "interface")?
+                let (raw_if, _) = browser.read(layer_msg, px * 4u64)?
+                let (if_png, straight_rgba) = cinema_browser_unpremultiply_rgba_to_png(raw_if.view_of(), width, height)?
+                if layer { interface_png = .Some(move if_png) }
+                if iface_mode == "composite" || iface_mode == "both" { overlay = .Some(move straight_rgba) }
+            }
+            let result = FilmPlane {
+                name: "beauty", pixels: move linear, report: move brep_json
+                interface_png: move interface_png, overlay: move overlay
+            }
+            writer.submit(mut job, mut transient_blobs, move result, missing.is_empty())?
         }
-        if want_exr {
-            let exr = pe_cinema.encode_exr_plane("beauty", frame_num, width, height, fps, false, linear.view_of(), frame_sample) catch {
+        for pi in 0u64..missing.len() {
+            job.live()?
+            let pname = missing[pi]
+            let pass_msg = cinema_browser_request(fitem, pname)?
+            let (pass_raw, _) = browser.read(pass_msg, px * 16u64)?
+            let pixels = pe_cinema.decode_rgba32f_le(pass_raw.view_of(), width, height) catch {
                 e => return .Err(engine.EngineFault.new("preview_failed", e.message))
             }
-            let (dig, sha, nb) = cinema_gpu_store_blob(root, "exr", move exr, mut transient_blobs)?
-            if need_comma { frames_jb.push_byte(44u8) }
-            frames_jb.push_raw("\"exr\":")
-            cinema_push_blob_meta(mut frames_jb, dig, sha, nb, .None)
-            need_comma = true
+            let result = FilmPlane { name: pname.clone(), pixels: move pixels }
+            writer.submit(mut job, mut transient_blobs, move result, pi + 1u64 == missing.len())?
         }
-        if iface_meta_opt is .Some((dig, sha, nb)) {
-            if need_comma { frames_jb.push_byte(44u8) }
-            frames_jb.push_raw("\"interfacePng\":")
-            cinema_push_blob_meta(mut frames_jb, dig, sha, nb, .None)
-            need_comma = true
-        }
-        if need_comma { frames_jb.push_byte(44u8) }
-        frames_jb.push_raw("\"beautyReport\":")
-        frames_jb.push_raw(brep_json)
-        if !passes.is_empty() {
-            frames_jb.push_raw(",\"passes\":{")
-            for pi in 0u64..passes.len() {
-                let pname = passes[pi]
-                let pass_msg = cinema_browser_request(fitem, pname)?
-                let (pass_raw, _) = cinema_browser_read(mut peaks, mut workers[0u64], pass_msg, px * 16u64)?
-                let plin = pe_cinema.decode_rgba32f_le(pass_raw.view_of(), width, height) catch {
-                    e => return .Err(engine.EngineFault.new("preview_failed", e.message))
-                }
-                let pexr = pe_cinema.encode_exr_plane(pname, frame_num, width, height, fps, false, plin.view_of(), frame_sample) catch {
-                    e => return .Err(engine.EngineFault.new("preview_failed", e.message))
-                }
-                let (pdig, psha, pnb) = cinema_gpu_store_blob(root, "exr", move pexr, mut transient_blobs)?
-                if pi > 0u64 { frames_jb.push_byte(44u8) }
-                frames_jb.push_str(pname)
-                frames_jb.push_byte(58u8)
-                cinema_push_blob_meta(mut frames_jb, pdig, psha, pnb, .Some("exr"))
-            }
-            frames_jb.push_byte(125u8)
-        }
-        frames_jb.push_byte(125u8)
     }
-    frames_jb.push_byte(125u8)
-
+    let completed_frames = writer.finish(mut job, mut transient_blobs)?
     let elapsed_s = (std.perf.now_ns() - t0).to_f64() / 1.0e9
-    let frames_str = frames_jb.into_str()
+    let frames_str = move completed_frames
     let out = engine.JsonOut.with_capacity(frames_str.len() + 256u64)
     out.push_raw("{\"ok\":true,\"backend\":\"browser\",\"gpuBackend\":\"webgpu\",\"adapter\":")
-    out.push_str(adapter_str)
+    out.push_str(browser.adapter)
     out.push_raw(",\"profile\":{\"readbackBytes\":")
-    out.push_u64(readback)
+    out.push_u64(browser.bytes)
     out.push_raw(",\"browserBatches\":")
-    out.push_u64(batches)
+    out.push_u64(browser.batches)
     out.push_raw(",\"peakWasmBytes\":")
-    out.push_u64(peaks.wasm)
+    out.push_u64(browser.wasm)
     out.push_raw(",\"peakGpuBytesEstimate\":")
-    out.push_u64(peaks.gpu)
+    out.push_u64(browser.gpu)
     out.push_raw(",\"seconds\":")
     out.push_f64(elapsed_s)
     out.push_raw("},\"frames\":")
@@ -2842,7 +2857,7 @@ priv fn handle_cinema_gpu_render_errand(
     job_folder: str,
     resume: bool,
     mut transient_blobs: pe_codec.SortedMap<Vec<u8>>,
-) -> Result<str, engine.EngineFault> needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Result<str, engine.EngineFault> needs { std.sys.Threads, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let req = engine.parse_json_obj(input)?
     let req_backend = engine.j_opt_str(req, "backend") ?? "auto"
     let env_backend = std.sys.Env.var("PSYCHOENGINE_PREVIEW_BACKEND") ?? ""
@@ -2865,7 +2880,7 @@ priv fn handle_cinema_gpu_render_errand(
                 "Browser WebGPU preview runtime (tools/preview.mjs + Chromium) is unavailable.",
             ))
         }
-        return render_cinema_batch_browser(root, rt, req, mut transient_blobs)
+        return render_cinema_batch_browser(root, rt, req, job_folder, resume, mut transient_blobs)
     }
 
     let player_opt: Option<str> = match engine.discover_native_player_bin(home) {
@@ -2896,7 +2911,7 @@ pub fn execute_plugin_author_loop(
     bundle: StockPluginBundle,
     op: str,
     payload: str,
-) -> Result<str, engine.EngineFault> needs { ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Result<str, engine.EngineFault> needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
     execute_plugin_job_loop(mut svc, bundle, op, payload, "")
 }
 
@@ -2906,7 +2921,7 @@ fn execute_plugin_job_loop(
     op: str,
     payload: str,
     job_folder: str,
-) -> Result<str, engine.EngineFault> needs { ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Result<str, engine.EngineFault> needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
     execute_plugin_job_loop_with(mut svc, bundle, op, payload, job_folder, source_plugin_replay)
 }
 
@@ -2918,7 +2933,7 @@ fn execute_plugin_job_loop_with(
     job_folder: str,
     compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
     listener_secret: str = "",
-) -> Result<str, engine.EngineFault> needs { ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Result<str, engine.EngineFault> needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
     execute_plugin_job_observed(mut svc, bundle, op, payload, job_folder, compiled_op, listener_secret, |_line| true)
 }
 
@@ -2931,7 +2946,7 @@ fn execute_plugin_job_observed(
     compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
     listener_secret: str,
     watch: |str| -> bool,
-) -> Result<str, engine.EngineFault> needs { ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Result<str, engine.EngineFault> needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if svc.try_live_plugin_op(op, payload) is .Some(res) { return res }
     let args = engine.parse_json_obj(payload)?
     let has_session = engine.j_opt_str(args, "session") is .Some(_)
@@ -3039,7 +3054,10 @@ fn execute_plugin_job_observed(
                     result.push("settings",recording.settings)
                     pe_plugin.Answer.Text {text:std.json.encode<std.json.Value>(result.finish())}
                 } else if ask is .Script { library, source, input } && library == "cinema.gpu_render" {
-                    match handle_cinema_gpu_render_errand(svc, at, root, source, input, job_folder, op == "film.resume", mut transient_blobs) {
+                    // Each submission verifies its previously completed work, even
+                    // a fresh delivery of an already rendered master.
+                    let recovery = op == "film.resume" || op == "film.render" || op == "film.direct"
+                    match handle_cinema_gpu_render_errand(svc, at, root, source, input, job_folder, recovery, mut transient_blobs) {
                         .Ok(resp_json) => pe_plugin.Answer.Text { text: resp_json }
                         .Err(f) => pe_plugin.Answer.Text { text: cinema_gpu_error_json(f) }
                     }
@@ -3254,7 +3272,7 @@ pub fn execute_plugin_with_network_host(
     op: str,
     payload: str,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Random, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+needs { std.sys.Random, std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
     let out = if op == "network.listen" {
         execute_plugin_job_loop_with(mut svc, bundle, op, payload, "", source_plugin_replay, new_random_hex()?)?
     } else { execute_plugin_author_loop(mut svc, bundle, op, payload)? }
@@ -3299,7 +3317,7 @@ needs { std.sys.Random, ModelProgress, AuthorCache, engine.Errands, std.sys.Env,
 fn run_host_plugin(
     mut svc: engine.EngineService, bundle: StockPluginBundle, home: str, op: str, payload: str,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
-) -> Result<str, engine.EngineFault> needs { ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Result<str, engine.EngineFault> needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if op == "scene.lint" {
         let args = engine.parse_json_obj(payload)?
         if engine.j_opt_str(args, "run") is .Some(id) {
@@ -3319,7 +3337,7 @@ priv fn run_plugin_op(
     bundle: StockPluginBundle,
     op: str,
     payload: str,
-) -> Result<str, engine.EngineFault> needs { ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Result<str, engine.EngineFault> needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
     execute_plugin_author_loop(mut svc, bundle, op, payload)
 }
 

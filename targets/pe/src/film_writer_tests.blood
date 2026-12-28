@@ -1,0 +1,142 @@
+/// Drive the real encoder thread, blob store, partial receipts and collector.
+namespace pe
+
+priv fn test_film_job(root: str, frame: u32, frames: u64) -> FilmBatch {
+    FilmBatch {
+        player: "", folder: root.clone(), channel: "", width: 8u32, height: 8u32,
+        timeout: 1_000_000_000u64, frames, completed: 0u64, frame, restarts: 0u64
+    }
+}
+
+priv fn test_film_format(root: str) -> FilmFormat {
+    FilmFormat {
+        root: root.clone(), width: 8u32, height: 8u32, fps: [24u32, 1u32],
+        png: true, exr: true, traced: false
+    }
+}
+
+priv fn test_film_frame(number: u32, path: str, key: str) -> FilmFrame {
+    let info = pe_cinema.JObj.new()
+    info.put("views", pe_cinema.jlist([pe_cinema.jobj_empty()]))
+    FilmFrame { number, sample: info.build(), checkpoint: path.clone(), key: key.clone() }
+}
+
+priv fn test_film_plane(name: str, count: u64) -> FilmPlane {
+    let data = Vec.with_capacity<[f32; 4]>(count)
+    for i in 0u64..count { data.push([i.to_f32() / 64.0f32, 0.5f32, 0.75f32, 1.0f32]) }
+    FilmPlane { name: name.clone(), pixels: move data, report: "{\"samples\":4}" }
+}
+
+test "film writer resumes the exact stored planes and rejects corrupt and unrelated receipts" {
+    provide { std.sys.Threads.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = "/tmp/pe-test-film-writer-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+        assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let path = "${root}/frames/9.json"
+        let format = test_film_format(root)
+        let job = test_film_job(root, 9u32, 1u64)
+        let blobs = pe_codec.SortedMap.new<Vec<u8>>()
+        let passes: Vec<str> = ["depth"]
+        let initial = test_film_frame(9u32, path, "shot-a")
+        assert initial.resume(root, false, format, false, passes.view_of()) is .None
+        let .Ok(first) = FilmWriter.start(format) else { assert false; return }
+        first.begin(move initial)
+        assert first.submit(mut job, mut blobs, test_film_plane("depth", 64u64), false) is .Ok(_)
+        // Cancellation while encoding joins the worker. A complete plane is
+        // recoverable, but the frame must not be marked complete.
+        first.close()
+        assert job.completed == 0u64 && blobs.len() == 0u64
+        assert !(std.sys.Fs.exists(path) catch { _ => true })
+        assert (std.sys.Fs.exists("${path}.pending") catch { _ => false })
+        let wrong = test_film_frame(9u32, path, "shot-b")
+        assert wrong.resume(root, true, format, false, passes.view_of()) is .None
+        assert !wrong.has("depth")
+        let resumed = test_film_frame(9u32, path, "shot-a")
+        assert resumed.resume(root, true, format, false, passes.view_of()) is .None
+        assert resumed.has("depth") && !resumed.has("beauty")
+        let .Some(rows) = resumed.row.get_view("passes") else { assert false; return }
+        let .Some(depth) = rows.get_view("depth") else { assert false; return }
+        let .Some(id) = engine.j_opt_str(depth, "digest") else { assert false; return }
+        let .Ok(second) = FilmWriter.start(format) else { assert false; return }
+        second.begin(move resumed)
+        assert second.submit(mut job, mut blobs, test_film_plane("beauty", 64u64), true) is .Ok(_)
+        let closed = second.finish(mut job, mut blobs)
+        second.close()
+        let .Ok(body) = closed else { assert false; return }
+        assert job.completed == 1u64 && blobs.len() == 0u64
+        assert body.contains(id) && body.contains("\"png\":") && body.contains("\"exr\":")
+        assert !(std.sys.Fs.exists("${path}.pending") catch { _ => true })
+        let cached = test_film_frame(9u32, path, "shot-a")
+        let .Some(row) = cached.resume(root, true, format, false, passes.view_of()) else { assert false; return }
+        assert row.contains(id) && row.contains("\"cached\":true")
+        let blob = "${root}/.engine/blobs/${id}"
+        assert (try std.sys.Fs.write(blob, [1u8])).is_ok()
+        let broken = test_film_frame(9u32, path, "shot-a")
+        assert broken.resume(root, true, format, false, passes.view_of()) is .None
+        assert !broken.has("depth") && !broken.has("beauty")
+    }
+}
+
+test "film writer reports a failed plane and an independent writer retries in order" {
+    provide { std.sys.Threads.Live, std.sys.SystemFs } {
+        let format = test_film_format("")
+        let job = test_film_job("", 8u32, 2u64)
+        let blobs = pe_codec.SortedMap.new<Vec<u8>>()
+        let .Ok(bad) = FilmWriter.start(format) else { assert false; return }
+        bad.begin(test_film_frame(8u32, "", ""))
+        assert bad.submit(mut job, mut blobs, test_film_plane("depth", 63u64), true) is .Ok(_)
+        let failed = bad.finish(mut job, mut blobs)
+        bad.close()
+        let .Err(fault) = failed else { assert false; return }
+        assert fault.code == "preview_failed"
+        assert fault.message.contains("frame 8, pass depth") && fault.message.contains("linear EXR image extent")
+        assert job.completed == 0u64 && blobs.len() == 0u64
+        let .Ok(good) = FilmWriter.start(format) else { assert false; return }
+        good.begin(test_film_frame(8u32, "", ""))
+        assert good.submit(mut job, mut blobs, test_film_plane("beauty", 64u64), true) is .Ok(_)
+        job.frame = 9u32
+        assert good.cached(mut job, mut blobs, "{\"cached\":true}") is .Ok(_)
+        let final_frames = good.finish(mut job, mut blobs)
+        good.close()
+        let .Ok(output) = final_frames else { assert false; return }
+        assert output.starts_with("{\"8\":{") && output.ends_with(",\"9\":{\"cached\":true}}")
+        assert job.completed == 2u64 && blobs.len() == 2u64
+    }
+}
+
+test "film writer lease does not survive in a nested process and a second crash reports the cause" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let folder = "/tmp/pe-test-film-worker-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+        assert (try std.sys.Fs.make_dir_all(folder)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        let handle = detached_worker_lease(folder)
+        assert handle >= 0i32 && detached_worker_lease(folder) == -2i32
+        let wait = if std.os.target() is .Windows { std.sys.command("more.com") } else { std.sys.command("cat") }
+        let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+        let child = std.sys.spawn_io(wait, options) catch {
+            _ => { std.sys.Fs.close_quiet(std.os.from_raw(handle)); assert false; return }
+        }
+        // Prove the helper has executed, rather than checking in the
+        // brief period before a newly spawned process closes descriptors.
+        let answer = std.bytes.Bytes.with_capacity(64u64)
+        let sent = (try child.write_all(std.bytes.of_str("ready\n").view_of())).is_ok()
+        let received = child.read_stdout_within(mut answer, 5_000_000_000u64) catch { _ => 0u64 }
+        std.sys.Fs.close_quiet(std.os.from_raw(handle))
+        let again = detached_worker_lease(folder)
+        let still_running = (child.try_wait() catch { _ => .Some(.Unknown) }) is .None
+        child.abort()
+        assert sent && received > 0u64
+        assert again >= 0i32 && still_running
+        std.sys.Fs.close_quiet(std.os.from_raw(again))
+        let log = "${folder}/worker.stderr"
+        let trap = "blood trap: bounds_check in film.reader at src/rows.blood:4: row 5 is missing"
+        assert (try std.sys.Fs.write(log, std.bytes.of_str(trap))).is_ok()
+        assert detached_film_crash(folder) is .Ok(_)
+        assert (try std.sys.Fs.write(log, std.bytes.of_str(""))).is_ok()
+        assert detached_film_crash(folder) is .Ok(_)
+        assert (try std.sys.Fs.write(log, std.bytes.of_str(trap))).is_ok()
+        let .Err(fault) = detached_film_crash(folder) else { assert false; return }
+        assert fault.code == "worker_crashed" && fault.message.contains("crashed twice")
+        assert fault.message.contains("row 5 is missing")
+    }
+}

@@ -667,6 +667,52 @@ priv fn cli_publish_detached_job_result(
     .Ok(cli_with_committed_revision_json(result_json, committed.id))
 }
 
+// A trap in a native Venom thread ends its worker process. Preserve the
+// bounded, sanitized cause across retries. A silent stop has no bearing on
+// the film, and therefore must not consume one of its crash attempts.
+fn detached_film_crash(folder: str) -> Result<(), engine.EngineFault> needs { std.sys.Fs, std.sys.Env } {
+    let fd = std.sys.Fs.open("${folder}/worker.stderr", std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        _ => return .Ok(())
+    }
+    let length = std.sys.Fs.size(fd) catch { _ => 0u64 }
+    let bytes = std.bytes.Bytes.with_capacity(32768u64)
+    let from = if length > 32768u64 { length - 32768u64 } else { 0u64 }
+    let _ = try std.sys.Fs.read_at(fd, from, length - from, mut bytes)
+    std.sys.Fs.close_quiet(move fd)
+    let (_, reason) = engine.parse_worker_crash_log(bytes.into_str_lossy())
+    let .Some(note) = reason else { return .Ok(()) }
+    let previous = "${folder}/crash"
+    if std.sys.Fs.exists(previous) catch { _ => false } {
+        let hidden = engine.worker_hidden()
+        let cause = hidden.clean(note)
+        return .Err(engine.EngineFault.new("worker_crashed", "the worker of this job crashed twice: ${cause}"))
+    }
+    if (try std.sys.Fs.write(previous, std.bytes.of_str("1"))).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "cannot save the film worker crash count"))
+    }
+    .Ok(())
+}
+
+// On a detached film job a killed producer has no service waiting on
+// its process. A present PID plus an uncontended lease means it exited
+// before publication. Recheck completion under the lease and retire the
+// marker before respawning, so concurrent status calls cannot duplicate it.
+priv fn restart_detached_film(
+    root: str, folder: str, job: engine.JobRecord,
+) -> Result<(), engine.EngineFault> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if job.operation != "film.render" && job.operation != "film.resume" { return .Ok(()) }
+    if !(std.sys.Fs.exists("${folder}/worker.lock") catch { _ => false }) { return .Ok(()) }
+    let lease = detached_worker_lease(folder)
+    if lease < 0i32 { return .Ok(()) }
+    let retry = !(std.sys.Fs.exists("${folder}/done.json") catch { _ => true })
+        && !(std.sys.Fs.exists("${folder}/cancel") catch { _ => true })
+        && (try std.sys.Fs.rename("${folder}/running", "${folder}/abandoned")).is_ok()
+    std.sys.Fs.close_quiet(std.os.from_raw(lease))
+    if !retry { return .Ok(()) }
+    detached_film_crash(folder)?
+    spawn_detached_job_worker(root, job.id)
+}
+
 /// Reconciles detached standalone-CLI background jobs in `.engine/work/<job_id>/` against
 /// `svc.jobs` and SQLite:
 /// - Completed jobs (`done.json`) commit `project_next.json`, transition to `succeeded`/`failed`/`cancelled`,
@@ -677,7 +723,7 @@ priv fn cli_publish_detached_job_result(
 priv fn reconcile_detached_cli_jobs(
     mut svc: engine.EngineService,
     direct_db: Option<engine.SqliteProjectStore>,
-) needs { engine.Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+) needs { std.sys.Env, std.sys.Process, engine.Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
     let project_root = cli_project_root(svc)
     if project_root.is_empty() { return }
     for i in 0u64..svc.jobs.order.len() {
@@ -741,6 +787,16 @@ priv fn reconcile_detached_cli_jobs(
             continue
         }
         let has_running = std.sys.Fs.exists("${work_dir}/running") catch { _ => false }
+        if has_running && svc.jobs.hold.ours {
+            if restart_detached_film(project_root, work_dir, j) is .Err(fault) {
+                if j.state is .Queued { let _ = svc.jobs.begin_job(jid) }
+                let _ = svc.jobs.fail_job(jid, fault, engine.job_default_recovery(j.operation))
+                if save_changes(direct_db, mut svc) is .None {
+                    let _ = try std.sys.Fs.remove_tree(work_dir)
+                }
+                continue
+            }
+        }
         let prog_opt: Option<str> = if (std.sys.Fs.exists("${work_dir}/progress.json") catch { _ => false }) {
             let raw_p = std.sys.Fs.read_text("${work_dir}/progress.json") catch { _ => "" }
             if !raw_p.is_empty() && (engine.parse_json_obj(raw_p) is .Ok(_)) { .Some(raw_p) } else { .None }
@@ -951,20 +1007,23 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.sqlite.SqliteRaw } {
     enqueue_and_stage_direct_bg_job_inner(mut svc, direct_db, home, op, payload_json, true)
 }
 
-/// Spawns detached `<self> __job .engine/work/<job_id>` from `project_root`.
+/// Resolve once, before changing directories, even for relative project roots.
 priv fn spawn_detached_job_worker(project_root: str, job_id: str) -> Result<(), engine.EngineFault>
-needs { std.sys.Process } {
+needs { std.sys.Process, std.sys.Fs } {
     let program = std.sys.Process.self_path() catch {
         _ => return .Err(engine.EngineFault.new("worker_start", "cannot resolve current pe executable path"))
     }
     let cmd = std.sys.command(program)
     std.sys.arg(mut cmd, "__job")
-    std.sys.arg(mut cmd, ".engine/work/${job_id}")
+    let absolute = std.sys.Fs.resolve("${project_root}/.engine/work/${job_id}") catch {
+        _ => return .Err(engine.EngineFault.new("worker_start", "cannot resolve detached job folder"))
+    }
+    std.sys.arg(mut cmd, absolute)
     std.sys.in_dir(mut cmd, project_root)
     let sopts = std.sys.SpawnOptions {
         stdin: .Null
         stdout: .Null
-        stderr: .Null
+        stderr: .File { path: "${absolute}/worker.stderr" }
         own_group: true
         reset_sigpipe: true
         detached: true
@@ -1085,7 +1144,7 @@ priv fn finalize_direct_cli_waitms_job(
     payload_json: str,
     job_id: str,
 ) -> Result<str, engine.EngineFault>
-needs { engine.Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Env, std.sys.Process, engine.Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
     reconcile_detached_cli_jobs(mut svc, direct_db)
     let args = engine.parse_json_obj(payload_json)?
     let is_read_op = match svc.plugins.commands.get_view(op) {
@@ -1233,19 +1292,21 @@ needs { engine.Errands, std.sys.Fs, std.sys.Process, std.sys.Clock, pe.ffi.sqlit
                 let _ = save_changes(direct_db, mut svc)
                 // Release `.engine/jobs.lock` BEFORE waiting on worker shutdown!
                 release_direct_db(mut direct_db, mut svc)
-                // Give cooperative workers (`scene.bake`) up to 3s to finish their current small chunk
-                // and exit cleanly; for non-cooperative workers (`render.capture`, `fluid.*`, etc.)
+                // Let cooperative workers finish their current chunk or stop the encoder and
+                // release their temporary files. For non-cooperative jobs (e.g. render.capture)
                 // wait briefly then stop the detached process group promptly so follow-up work runs immediately.
                 let began_ns = std.sys.Clock.now()
-                let is_coop = job_op == "run.sweep" || job_op == "scene.bake" || job_op == "film.render" || job_op == "film.resume"
-                let saw_running = std.sys.Fs.exists("${work_dir}/running") catch { _ => false }
-                let grace_ns: u64 = if !saw_running {
-                    250_000_000u64
-                } else if is_coop {
+                // Film workers may be joining their writer and closing two
+                // browser processes at once. Give the children their own
+                // three-second shutdown period before stopping the parent.
+                let allowance = if job_op == "film.render" || job_op == "film.resume"
+                        || job_op == "film.direct" || job_op == "film.encode" {
+                    8_000_000_000u64
+                } else if job_op == "run.sweep" || job_op == "scene.bake" {
                     3_000_000_000u64
-                } else {
-                    150_000_000u64
-                }
+                } else { 150_000_000u64 }
+                let saw_running = std.sys.Fs.exists("${work_dir}/running") catch { _ => false }
+                let grace_ns: u64 = if !saw_running { 250_000_000u64 } else { allowance }
                 let deadline_ns = began_ns + grace_ns
                 let exited = false
                 loop {
@@ -1255,7 +1316,7 @@ needs { engine.Errands, std.sys.Fs, std.sys.Process, std.sys.Clock, pe.ffi.sqlit
                     }
                     if !saw_running && (std.sys.Fs.exists("${work_dir}/running") catch { _ => false }) {
                         saw_running = true
-                        deadline_ns = began_ns + (if is_coop { 3_000_000_000u64 } else { 150_000_000u64 })
+                        deadline_ns = began_ns + allowance
                     }
                     if std.sys.Clock.now() >= deadline_ns { break }
                     std.sys.Clock.sleep(std.time.millis(25i64))
@@ -1291,7 +1352,7 @@ priv fn execute_direct_cli_job_wait_unlocked(
     mut direct_db: Option<engine.SqliteProjectStore>,
     payload_json: str,
 ) -> Result<str, engine.EngineFault>
-needs { engine.Errands, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Env, std.sys.Process, engine.Errands, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
     let args = engine.parse_json_obj(payload_json)?
     let timeout_ms = engine.j_opt_u64(args, "timeoutMs", 30_000u64)?
     let project_root = cli_project_root(svc)
@@ -2625,7 +2686,7 @@ fn execute_host_script(
     mut svc: engine.EngineService, bundle: StockPluginBundle, home: str, payload_json: str,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> Result<str, engine.EngineFault>
-needs { ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
     svc.run_script_hosted(payload_json, |mut s: engine.EngineService, cop: str, cargs: str| -> Result<str, engine.EngineFault> {
         if cop == "build.create" && !s.jobs.has_worker && s.folder is .Some(_) {
             execute_sync_build_create(mut s, cargs)
@@ -2685,7 +2746,7 @@ priv fn dispatch_program(
     mut svc: engine.EngineService, bundle: StockPluginBundle, home: str, op: str, payload: str,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> Result<str, engine.EngineFault>
-needs { ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
     if host_live_operation(svc, op) {
         execute_host_runtime_op(mut svc, home, op, payload)
     } else if op == "script.run" {
@@ -2743,7 +2804,7 @@ priv fn try_mcp_execution_call(
     trimmed: str,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> Option<str>
-needs { ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
     if svc.folder is .None { return .None }
     let .Ok(req) = engine.parse_json_obj(trimmed) else { return .None }
     if (engine.j_opt_str(req, "jsonrpc") ?? "") != "2.0" { return .None }
@@ -3041,7 +3102,7 @@ pub fn run_mcp_stdio(
     include_output_schema: bool,
 ) -> Result<(), engine.EngineFault>
 needs {
-    ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process,
+    std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process,
     std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock,
     pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
 } {
@@ -3067,7 +3128,7 @@ priv fn run_mcp_stdio_with(
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> Result<(), engine.EngineFault>
 needs {
-    ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process,
+    std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process,
     std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock,
     pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
 } {
@@ -3828,7 +3889,7 @@ priv fn preserve_leading_session_in_argv(args: [str], lead_session: Option<str>)
 /// the selected compiled Tier 1 plugins (`--plugins=...` or all 22 stock plugins by default),
 /// or forwards live over `--socket <path>` to a resident daemon, a named pipe on Windows.
 pub fn execute_cli(raw_args: [str]) -> CliOutcome
-needs { ModelProgress, AuthorCache, engine.Errands,
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
     std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock,
     pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe_script.ScriptDlRaw,
 } {
@@ -3845,7 +3906,7 @@ needs { ModelProgress, AuthorCache, engine.Errands,
 /// Executes one CLI command with audited OpenSSL TLS/mTLS verification (`pe.ffi.net_tls.NetTlsRaw`)
 /// and optional OS signal wakeup fd (`stop_sig_fd` from `std.sys.Signals.poll_fd`).
 pub fn execute_cli_live(raw_args: [str], stop_sig_fd: Option<std.os.BorrowedFd>) -> CliOutcome
-needs { ModelProgress, AuthorCache, engine.Errands,
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
     std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock,
     pe.ffi.codecs.CodecsRaw, pe.ffi.net_tls.NetTlsRaw, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe_script.ScriptDlRaw, pe_script.GameDlRaw, std.Unsafe,
 } {
@@ -3884,7 +3945,7 @@ priv fn execute_cli_core(
     stop_sig_fd: Option<std.os.BorrowedFd>,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> CliOutcome
-needs { ModelProgress, AuthorCache, engine.Errands,
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
     std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock,
     pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe_script.ScriptDlRaw,
 } {
@@ -5456,7 +5517,7 @@ priv fn execute_direct_network_cli_op(
     payload_json: str,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Random, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+needs { std.sys.Random, std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
     let state_dir = svc.library.home.clone()
     let ctrl_op = if op == "network.play" { "play" }
         else if op == "network.pause" { "pause" }
@@ -5568,7 +5629,7 @@ priv fn emit_cli_outcome(outcome: CliOutcome) -> u8 needs { std.sys.Stdio } {
 
 /// Top-level launcher writing stdout and returning process exit code (`0` on success, `1` on error).
 pub fn launch(raw_args: [str]) -> u8
-needs { ModelProgress, AuthorCache, engine.Errands,
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
     std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock,
     pe.ffi.codecs.CodecsRaw, pe.ffi.net_tls.NetTlsRaw, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe_script.ScriptDlRaw, pe_script.GameDlRaw, std.Unsafe,
 } {
@@ -5593,7 +5654,7 @@ fn cli_uses_stop_signal_fd(raw_args: [str]) -> bool {
 /// Signal-aware top-level launcher (`SIGTERM`/`SIGINT` graceful drain for signal-polling
 /// servers: `pe host`/`__network`/`relay`/`mesh`/`proxy`/`__resident`).
 pub fn launch_with_signals(raw_args: [str]) -> u8
-needs { ModelProgress, AuthorCache, engine.Errands,
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
     std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Signals,
     pe.ffi.codecs.CodecsRaw, pe.ffi.net_tls.NetTlsRaw, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe_script.ScriptDlRaw, pe_script.GameDlRaw, std.Unsafe,
 } {

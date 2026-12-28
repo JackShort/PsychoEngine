@@ -1,4 +1,4 @@
-// One bounded request per line from the Rust worker. Only a verified build
+// One bounded request per line from the film worker. Only a verified build
 // and the fixed engine runtime are visible to the private browser origin.
 import {openGPU,installTiles,installInterface} from './harness.mjs'
 import http from 'node:http'
@@ -44,6 +44,8 @@ for(const file of ['player.js','player_bg.wasm'])files.set(file,[path.join(clien
 for(const file of ['audio.mjs','audio-graphs.mjs','levels.mjs','materials.mjs','pipelines.mjs'])files.set(file,[path.join(home,'../../web/'+file)])
 files.set('runtime.mjs',[path.join(home,'cinema-runtime.mjs')])
 files.set('mix.mjs',[path.join(home,'cinema-mix.mjs')])
+// Include the exact runtime files served to the film page in its receipt.
+const loadedRuntime=new Map()
 let sink=null
 // Finished steps of the operation at hand, told at most once a second. A stuck
 // page finishes none, so the caller's deadline runs out.
@@ -99,6 +101,7 @@ const server=http.createServer(async(req,res)=>{
     const file=state?[path.join(work,name)]:files.get(name)
     if(!file)return fail()
     const raw=await fs.promises.readFile(file[0])
+    if(!file[1]&&!state)loadedRuntime.set(name,createHash('sha256').update(raw).digest('hex'))
     if(file[1]&&createHash('sha256').update(raw).digest('hex')!==file[1])throw Error('build hash mismatch: '+name)
     res.setHeader('Content-Type',/\.m?js$/.test(name)?'text/javascript':name.endsWith('.wasm')?'application/wasm':'application/octet-stream')
     // They are stored as zlib, which HTTP calls deflate.
@@ -108,19 +111,36 @@ const server=http.createServer(async(req,res)=>{
 })
 const messages=createInterface({input:process.stdin,crlfDelay:Infinity})
 let launch,browser,origin,page,setup,opening,errors=[]
-const emit=data=>process.stdout.write(JSON.stringify(data)+'\n')
-async function close(){
-  await launch?.catch(()=>{})
-  if(browser)await browser.close().catch(()=>{})
-  if(server.listening){server.closeAllConnections();server.close()}
+let closing, listening
+const emit=data=>{if(!closing)process.stdout.write(JSON.stringify(data)+'\n')}
+// EOF can arrive while a spare page is still launching. Wait for that
+// exact launch and shut down once, including the server behind the proxy.
+function close(){
+  if(closing)return closing
+  // Chromium may remain in a driver call for longer than the host's
+  // shutdown deadline. Allow the Playwright process-exit handler to
+  // reap its private browser tree even when the host itself has died.
+  setTimeout(()=>process.exit(1),2000).unref()
+  return closing=(async()=>{
+    await listening?.catch(()=>{})
+    if(server.listening){server.close();server.closeAllConnections()}
+    const instance=await launch?.catch(()=>null)
+    if(instance)await instance.close().catch(()=>{})
+  })()
 }
-process.stdin.once('end',()=>{if(browser)void close()})
+process.stdin.once('end',()=>void close())
+process.stdout.on('error',error=>{
+  if(error.code!=='EPIPE')throw error
+  void close()
+})
 process.once('SIGTERM',()=>close().finally(()=>process.exit(1)))
 async function open(opts){
   if(setup||manifest.build!==opts.build)throw Error('wrong or repeated film setup')
   opts.delayMs=delayMs
   setup=opts
-  await new Promise((resolve,reject)=>{server.on('error',reject);server.listen(0,'127.0.0.1',resolve)})
+  listening=new Promise((resolve,reject)=>{server.on('error',reject);server.listen(0,'127.0.0.1',resolve)})
+  await listening
+  if(closing)return
   origin='http://127.0.0.1:'+server.address().port
   // Keep the page off the network. A request to any address but this server's,
   // by the page, a worker or a popup, goes to the proxy. That is this server,
@@ -130,6 +150,7 @@ async function open(opts){
   launch=openGPU({args:['--proxy-server='+own,'--proxy-bypass-list=<-loopback>;'+own,
     '--webrtc-ip-handling-policy=disable_non_proxied_udp']})
   browser=await launch
+  if(closing)return
   page=await browser.newPage({viewport:{width:64,height:64},serviceWorkers:'block'})
   page.on('console',msg=>{if(msg.type()==='error'&&errors.length<4)errors.push(msg.text().slice(0,3000))})
   page.on('pageerror',e=>errors.push(e.message.slice(0,3000)))
@@ -146,13 +167,15 @@ async function open(opts){
 async function start(opts){
   if(!opening)throw Error('the film page is not open')
   await opening
+  if(closing)return
   const report=await page.evaluate(opts=>window.film.start(opts,window.filmVerified),opts)
-  return {...report,browser:browser.version(),reserveGiB,sampleDelayMs:delayMs}
+  const runtime=Object.fromEntries([...loadedRuntime].sort(([a],[b])=>a<b?-1:a>b?1:0))
+  return {...report,runtime,browser:browser.version(),reserveGiB,sampleDelayMs:delayMs}
 }
 try{
   for await(const line of messages){
     const msg=JSON.parse(line)
-    if(msg.op==='close')break
+    if(closing||msg.op==='close')break
     if(msg.op==='open'){
       // No reply. The caller goes on with the take, and `start` tells of a failure.
       opening=open(msg)
