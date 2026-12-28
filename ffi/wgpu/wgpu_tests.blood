@@ -91,12 +91,10 @@ test "defensive device-lost scope matcher, 256B row striping planner, and DX12 l
         assert lay.rows_per_stripe == 1080u32
         assert lay.stripe_count == 1u32
         assert plan_row_copy(300u32, 200u32, 4u32, 512u64, mut lay) == -2i32
-        if std.os.target_os() == 1u8 {
-            assert plan_row_copy(0u32, 1u32, 4u32, 0u64, mut lay) == -1i32
-            assert plan_row_copy(std.u32.MAX, 1u32, 1u32, 0u64, mut lay) == -1i32
-            assert plan_row_copy(1u32, std.u32.MAX, 4u32, 0u64, mut lay) == 0i32
-            assert lay.rows_per_stripe == std.u32.MAX && lay.stripe_count == 1u32
-        }
+        assert plan_row_copy(0u32, 1u32, 4u32, 0u64, mut lay) == -1i32
+        assert plan_row_copy(std.u32.MAX, 1u32, 1u32, 0u64, mut lay) == -1i32
+        assert plan_row_copy(1u32, std.u32.MAX, 4u32, 0u64, mut lay) == 0i32
+        assert lay.rows_per_stripe == std.u32.MAX && lay.stripe_count == 1u32
 
         assert dx12_removed_reason_text(0x887a0005u32) is .Some(_)
         assert dx12_removed_reason_text(0x887a0006u32) is .Some(_)
@@ -154,7 +152,13 @@ test "live GPU VRAM probe returns real working set on macOS and driver memory el
                 kind: CARD_UNKNOWN, source: MEM_SRC_UNKNOWN,
                 has_total: 0u32, has_budget: 0u32, has_used: 0u32, _pad: 0u32,
             }
-            let _ = WgpuRaw.context_card_memory(ctx, mut mem)
+            let rc = WgpuRaw.context_card_memory(ctx, mut mem)
+            if std.os.target_os() == 2u8 {
+                assert rc == 0i32
+                assert mem.source == MEM_SRC_DXGI
+                assert mem.has_total == 1u32 && mem.has_budget == 1u32 && mem.has_used == 1u32
+                assert mem.total_bytes > 0u64 && mem.budget_bytes > 0u64
+            }
             let capped = apply_pretend_memory(mem, .Some(1024u32))
             assert capped.source == MEM_SRC_PRETENDED
             assert capped.total_bytes == (1024u64 << 20u64)
@@ -185,9 +189,7 @@ test "REAL hardware GPU wgpu adapter, WGSL compile, compute readback, and offscr
         //    never silently skip or return green without a working adapter!
         assert WgpuRaw.has_native_backend() == 1u32
         WgpuRaw.broken_off_listen()
-        if std.os.target_os() == 1u8 {
-            assert WgpuRaw.broken_off_is_listening() == 1u32
-        }
+        assert WgpuRaw.broken_off_is_listening() == 1u32
         let lost_before = WgpuRaw.broken_off_total()
 
         let empty_dxc: [u8; 0] = []
