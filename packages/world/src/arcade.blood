@@ -653,11 +653,12 @@ fn arcade_merge_json_objs(base_v: std.json.Value, over_v: std.json.Value) -> std
 /// Component and behavior defaults are identical on initial spawn, cell
 /// activation and level changes. Read the schemas once per admitted batch.
 struct ActorSetup {
-    scene_graph: bool
-    parents: std.Set<str>
+    roster: ActorRoster
+    parked: std.Set<str>
     comp_defaults: pe_codec.SortedMap<str>
     beh_state_defaults: pe_codec.SortedMap<str>
     beh_param_defaults: pe_codec.SortedMap<str>
+    versions: pe_codec.SortedMap<u32>
     enabled: bool
 }
 
@@ -665,10 +666,17 @@ fn ActorSetup.read(project: Project, mut sdk: SdkStore) -> ActorSetup {
     // Hydrate `game.play.sdk` behaviors & component/behavior schema defaults (zero impact when absent).
     let beh_state_defaults = pe_codec.SortedMap.new<str>()
     let beh_param_defaults = pe_codec.SortedMap.new<str>()
+    let versions = pe_codec.SortedMap.new<u32>()
     let comp_defaults = pe_codec.SortedMap.new<str>()
     let enabled = false
     if project.game.play is .Some(play_cfg) && play_cfg.sdk_json is .Some(sdk_text) {
         if json_parse(sdk_text) is .Ok(sdk_v) {
+            sdk.version = match sdk_v.get_view("version") {
+                .Some(v) => (v.as_u64() ?? 1u64).to_u32()
+                .None => 1u32
+            }
+            sdk.world_id = project.game.id.clone()
+            enabled = true
             if sdk_v.get_view("components") is .Some(.Object { keys, values }) {
                 for ci in 0u64..keys.len() {
                     let _ = comp_defaults.insert(keys[ci].clone(), arcade_schema_defaults_json(values[ci]))
@@ -680,6 +688,9 @@ fn ActorSetup.read(project: Project, mut sdk: SdkStore) -> ActorSetup {
                     let bdef = values[bi]
                     let is_batch = bdef.get_view("batch") is .Some(.Bool { value: true })
                     sdk.register_behavior(bname, is_batch)
+                    if bdef.get_view("version") is .Some(v) {
+                        let _ = versions.insert(bname.clone(), (v.as_u64() ?? 1u64).to_u32())
+                    }
                     let def_st = match bdef.get_view("state") {
                         .Some(sv) => arcade_schema_defaults_json(sv.to_owned())
                         .None => "{}"
@@ -696,17 +707,94 @@ fn ActorSetup.read(project: Project, mut sdk: SdkStore) -> ActorSetup {
         }
     }
 
-    // A graph actor needs a world pose even when it is a transform-only
-    // parent or child. Collect parents once before admitting the batch.
-    let scene_graph = project.uses_scene_graph()
+    let roster = ActorRoster.of(project)
+    let parked = roster.parked_descendants(project)
+    ActorSetup { roster: move roster, parked: move parked, versions: move versions, comp_defaults: move comp_defaults, beh_param_defaults: move beh_param_defaults,
+        beh_state_defaults: move beh_state_defaults, enabled }
+}
+
+/// The simulation and both script interfaces use Rust Cast::new's actor
+/// selection. Authored scenery remains in the project for rendering, ray
+/// queries, emitters and navigation. A graph parent needs a live pose even
+/// when its only authored component is its transform.
+struct ActorRoster {
+    // The older, pre-SDK world view exposes scene objects by ID as well.
+    legacy_view: bool
+    graph: bool
+    parents: std.Set<str>
+}
+
+fn ActorRoster.of(project: Project) -> ActorRoster {
+    let graph = project.uses_scene_graph()
     let parents = std.Set.new<str>()
-    if scene_graph {
+    if graph {
         for i in 0u64..project.scene.entities.len() {
             if project.scene.entities[i].parent is .Some(id) { let _ = parents.insert(id.clone()) }
         }
     }
-    ActorSetup { scene_graph, parents: move parents, comp_defaults: move comp_defaults, beh_param_defaults: move beh_param_defaults,
-        beh_state_defaults: move beh_state_defaults, enabled }
+    let legacy_view = !(project.game.play is .Some(play) && play.sdk_json is .Some(_))
+    ActorRoster { legacy_view, graph, parents: move parents }
+}
+
+fn ActorRoster.includes(roster: ActorRoster, e: Entity) -> bool {
+    roster.legacy_view || e.has_pose() || !e.custom_json.is_empty() ||
+        (roster.graph && (e.parent is .Some(_) || roster.parents.contains(e.id)))
+}
+
+fn ActorRoster.count(roster: ActorRoster, project: Project, indices: [u64]) -> u64 {
+    if roster.legacy_view { return indices.len() }
+    let count = 0u64
+    for i in indices {
+        if roster.includes(project.scene.entities[i]) { count += 1u64 }
+    }
+    count
+}
+
+fn ActorRoster.live_links(roster: ActorRoster) -> bool {
+    roster.legacy_view || roster.graph
+}
+
+fn ActorRoster.links(roster: ActorRoster, project: Project, indices: [u64]) -> Vec<HierarchyLink> {
+    if !roster.live_links() || (roster.graph && roster.parents.is_empty()) { return [] }
+    build_hierarchy_links(project.scene.entities.view_of(), indices)
+}
+
+/// Park the whole subtree of a pooled root. Descendants do not themselves
+/// provide free slots. Visit each edge once even when children precede their
+/// parent in the file. Scenes without pools never build a child index.
+fn ActorRoster.parked_descendants(roster: ActorRoster, project: Project) -> std.Set<str> {
+    let parked = std.Set.new<str>()
+    if !roster.graph || roster.parents.is_empty() { return move parked }
+    let queue = Vec.new<u64>()
+    let size = project.scene.entities.len()
+    for i in 0u64..size {
+        let e = project.scene.entities[i]
+        if e.plugin_data.get_view("driver.pool") is .Some(text) &&
+           json_parse(text.to_owned()) is .Ok(.Str { value }) && !value.is_empty() {
+            let _ = parked.insert(e.id.clone())
+            queue.push(i)
+        }
+    }
+    if queue.is_empty() { return move parked }
+    let first = std.Map.new<str, u64>()
+    let next = Vec.filled<u64>(size, size)
+    for i in 0u64..size {
+        if project.scene.entities[i].parent is .Some(name) {
+            next[i] = first.lookup(name) ?? size
+            let _ = first.insert(name.clone(), i)
+        }
+    }
+    let head = 0u64
+    while head < queue.len() {
+        let id = project.scene.entities[queue[head]].id
+        let child = first.lookup(id) ?? size
+        while child < size {
+            if parked.insert(project.scene.entities[child].id.clone()) { queue.push(child) }
+            child = next[child]
+        }
+        head += 1u64
+    }
+    move parked
 }
 
 fn ActorSetup.instantiate(mut setup: ActorSetup, e: Entity, wp: Presentation) -> (Option<ActorPose>, SdkActor) {
@@ -717,9 +805,9 @@ fn ActorSetup.instantiate(mut setup: ActorSetup, e: Entity, wp: Presentation) ->
         }
         .None => .None
     }
-    let is_pooled = !(pool_name is .None)
+    let is_pooled = !(pool_name is .None) || setup.parked.contains(e.id)
     if is_pooled { setup.enabled = true }
-    let pose: Option<ActorPose> = if e.has_pose() || (setup.scene_graph && (e.parent is .Some(_) || setup.parents.contains(e.id))) {
+    let pose: Option<ActorPose> = if e.has_pose() || (setup.roster.graph && (e.parent is .Some(_) || setup.roster.parents.contains(e.id))) {
         let pose = ActorPose.new(wp)
         let hidden = is_pooled || (match e.driver { .Some(d) => d.hidden, .None => false })
         pose.visible = !hidden && (match e.visual { .Some(v) => v.visible, .None => true })
@@ -776,6 +864,8 @@ fn ActorSetup.instantiate(mut setup: ActorSetup, e: Entity, wp: Presentation) ->
                 let init_st = std.json.encode<std.json.Value>(state_val)
                 actor_binds.push(BehaviorBinding {
                     name: move bname
+                    version: setup.versions.get_cloned(mod_name) ?? 1u32
+                    enabled: !(bobj.get_view("disabled") is .Some(.Bool { value: true }))
                     module: move mod_name
                     params_json: std.json.encode<std.json.Value>(params_val)
                     state_json: init_st.clone()
@@ -843,8 +933,10 @@ priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
         move all
     }
 
-    let names = Vec.with_capacity<str>(indices.len())
-    let poses = Vec.with_capacity<Option<ActorPose>>(indices.len())
+    let slots = setup.roster.count(project, indices.view_of())
+    if !setup.roster.legacy_view { check_script_slots(slots, budgets.simulation.sdk_slots)? }
+    let names = Vec.with_capacity<str>(slots)
+    let poses = Vec.with_capacity<Option<ActorPose>>(slots)
     let locals = pe_codec.SortedMap.new<Transform>()
     let spots = pe_codec.SortedMap.new<str>()
     let policies = pe_codec.SortedMap.new<str>()
@@ -852,6 +944,7 @@ priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
     for k in 0u64..indices.len() {
         let i = indices[k]
         let e = project.scene.entities[i]
+        if !setup.roster.includes(e) { continue }
         let wp = match level_rt {
             .Some(lv) if lv.stream is .Some(_) => stream_member_pose(project, terrain, lv.stream, lv.grid, i, .None)?
             _ => authored_world_pose(project, terrain, i)
@@ -860,7 +953,7 @@ priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
         let is_pooled = !actor.active
         poses.push(move pose)
         names.push(e.id.clone())
-        if !(e.parent is .None) {
+        if setup.roster.live_links() && e.parent is .Some(_) {
             let _ = locals.insert(e.id.clone(), e.transform)
         }
         if e.plugin_data.get_view("npc.Spot") is .Some(sv) {
@@ -871,7 +964,7 @@ priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
         }
         sdk.register_actor(move actor)
         if bodies && e.body is .Some(b) {
-            if !setup.scene_graph && !(e.parent is .None) && !(b.kind is .Static) { return .Err("${e.id}: Body belongs on scene roots") }
+            if !setup.roster.graph && !(e.parent is .None) && !(b.kind is .Static) { return .Err("${e.id}: Body belongs on scene roots") }
             phys.insert(e.id, b, wp.translation, wp.rotation)?
             if is_pooled {
                 let _ = phys.apply(e.id, .Enabled { enabled: false })
@@ -896,7 +989,7 @@ priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
     a.poses = Poses.of(move names, move poses)
     a.open_emitters(project, indices, 0u32)
     a.locals = move locals
-    a.hierarchy = build_hierarchy_links(project.scene.entities.view_of(), indices.view_of())
+    a.hierarchy = setup.roster.links(project, indices.view_of())
     check_hit_regions(project)?
     a.animated_catalog = AnimatedCatalog.from_project(project)
     a.timelines = Timelines.from_project_entities(project, indices.view_of())
@@ -997,12 +1090,14 @@ pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, plugins: pe_plugin.Plu
     push_poses_json(mut jb, a.poses)
     jb.push_raw(",\"previous\":")
     push_poses_before_json(mut jb, a.poses)
+    if !a.locals.is_empty() { a.write_locals(mut jb) }
     a.runtime.append_flights(mut jb)
     jb.push_raw(",\"hits\":")
     jb.push_raw(a.hits_json)
     if a.sdk_on {
         jb.push_raw(",\"sdk\":")
-        a.sdk.append_snapshot_json(mut jb)
+        if a.sdk.version != 0u32 { a.sdk.write_storage(mut jb) }
+        else { a.sdk.append_snapshot_json(mut jb) }
     }
     if a.history is .Some(history) { history.write_trails(mut jb) }
     a.runtime.append_decals(mut jb)
@@ -1086,6 +1181,31 @@ priv fn arcade_nav_view_json(a: Arcade) -> str {
     let jb = JsonBuf.with_capacity(512u64)
     nav_followers(mut jb, nav, true)
     jb.into_str()
+}
+
+/// A plugin can supply a spot for a plain scene marker. Pull its fixed
+/// transform from the template only when a spot actually needs it. Movable
+/// markers keep reading their live pose each time the view is requested.
+fn Arcade.resolve_static_spots(mut a: Arcade, project: Project) {
+    for i in 0u64..a.runtime.spots.len() {
+        let .Some(id) = a.runtime.spots.key_at(i) else { continue }
+        if a.actor_index(id) is .Some(_) { continue }
+        let .Some(raw) = a.runtime.spots.val_at_view(i) else { continue }
+        let .Ok(v) = json_parse(raw.to_owned()) else { continue }
+        if !v.is_object() || v.get_view("position") is .Some(_) { continue }
+        let .Some(index) = project.find_entity(id) else { continue }
+        let wp = authored_world_pose(project, a.terrain, index)
+        let key = id.to_owned()
+        let text = std.json.encode<std.json.Value>(v)
+        let bytes: [u8] = text
+        let out = JsonBuf.with_capacity(bytes.len() + 64u64)
+        out.push_raw(std.text.from_utf8_lossy(bytes[0u64..(bytes.len() - 1u64)]))
+        if bytes.len() > 2u64 { out.push_byte(44u8) }
+        out.push_raw("\"position\":")
+        out.push_f32_3(wp.translation)
+        out.push_byte(125u8)
+        let _ = a.runtime.spots.insert(move key, out.into_str())
+    }
 }
 
 fn arcade_npc_view_json(a: Arcade) -> str {
@@ -1579,8 +1699,8 @@ fn arcade_apply_level_json(mut a: Arcade, text: str, tick: u32) -> Result<(), st
     let lv = match a.runtime.levels {
         .Some(lv0) => lv0.clone_level()
         .None => LevelRuntime {
-            active_level: a.sdk.world_id.clone(), entered_tick: 0u32
-            loader: LevelLoaderMachine.new(a.sdk.world_id)
+            active_level: a.sdk.scene_id.clone(), entered_tick: 0u32
+            loader: LevelLoaderMachine.new(a.sdk.scene_id)
             pending_carry: Vec.new<str>(), grid: .None, stream: .None
             frame_shift: [0.0f64, 0.0f64, 0.0f64], transitions: 0u32
         }
@@ -1832,7 +1952,10 @@ pub fn Arcade.apply_intents(
                     .Some(tr) => tr.id.clone()
                     .None => ""
                 }
+                if a.sdk.serial == std.u32.MAX { return .Err("message counter exhausted") }
+                a.sdk.serial += 1u32
                 a.sdk.inbox.push(SdkMessage {
+                    tick, sequence: a.sdk.serial
                     from_actor: from_actor.clone()
                     from_gen: from_gen
                     to_actor: move to_actor
@@ -2040,7 +2163,10 @@ priv fn arcade_process_intents<M: GameplayModule>(
                 jb.push_str(name)
                 jb.push_byte(125u8)
                 events.push(SimEvent.new(tick, "message.sent", jb.into_str()))
+                if a.sdk.serial == std.u32.MAX { return .Err(.Runtime { msg: "message counter exhausted" }) }
+                a.sdk.serial += 1u32
                 a.sdk.inbox.push(SdkMessage {
+                    tick, sequence: a.sdk.serial
                     from_actor: from_actor.clone()
                     from_gen: from_gen
                     to_actor: to_actor
@@ -2858,13 +2984,16 @@ pub fn Arcade.switch_level(
     let setup = ActorSetup.read(project, mut sdk)
     let spots = pe_codec.SortedMap.new<str>()
     let policies = pe_codec.SortedMap.new<str>()
-    let names = Vec.with_capacity<str>(indices.len())
-    let poses = Vec.with_capacity<Option<ActorPose>>(indices.len())
+    let slots = setup.roster.count(project, indices.view_of())
+    if !setup.roster.legacy_view { check_script_slots(slots, budgets.simulation.sdk_slots)? }
+    let names = Vec.with_capacity<str>(slots)
+    let poses = Vec.with_capacity<Option<ActorPose>>(slots)
     let locals = pe_codec.SortedMap.new<Transform>()
 
     for k in 0u64..indices.len() {
         let idx = indices[k]
         let e = project.scene.entities[idx]
+        if !setup.roster.includes(e) { continue }
         let wp = stream_member_pose(project, terrain, next_stream_opt, next_grid_opt, idx, .None)?
         if carried_poses.get_view(e.id) is .Some(cp) { wp = cp.at }
         let (pose, actor) = setup.instantiate(e, wp)
@@ -2875,7 +3004,7 @@ pub fn Arcade.switch_level(
             actor.rotation = wp.rotation
         } else { poses.push(move pose) }
         names.push(e.id.clone())
-        if e.parent is .Some(_) { let _ = locals.insert(e.id.clone(), e.transform) }
+        if setup.roster.live_links() && e.parent is .Some(_) { let _ = locals.insert(e.id.clone(), e.transform) }
         if e.plugin_data.get_view("npc.Spot") is .Some(sv) { let _ = spots.insert(e.id.clone(), sv.to_owned()) }
         if e.plugin_data.get_view("npc.Policy") is .Some(pv) { let _ = policies.insert(e.id.clone(), pv.to_owned()) }
         let enabled = actor.active
@@ -2910,7 +3039,7 @@ pub fn Arcade.switch_level(
     a.poses.jumped()
     a.open_emitters(project, indices, tick)
     a.locals = move locals
-    a.hierarchy = build_hierarchy_links(project.scene.entities.view_of(), indices.view_of())
+    a.hierarchy = setup.roster.links(project, indices.view_of())
     check_hit_regions(project)?
     a.animated_catalog = AnimatedCatalog.from_project(project)
     a.timelines = Timelines.from_project_entities(project, indices.view_of())

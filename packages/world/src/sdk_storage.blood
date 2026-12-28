@@ -1,0 +1,149 @@
+/// The serialized SDK state has a stable field order. A member is identified
+/// by its game, actor and generation, independently of scene order or level.
+/// Pose data belongs in play.poses, and never in an SDK handle.
+namespace world
+
+fn Arcade.write_locals(a: Arcade, mut out: JsonBuf) {
+    out.push_raw(",\"locals\":{")
+    for i in 0u64..a.locals.len() {
+        let .Some(name) = a.locals.key_at(i) else { continue }
+        let .Some(local) = a.locals.val_at_view(i) else { continue }
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_key(name)
+        out.push_raw("{\"translation\":")
+        out.push_f32_3(local.translation)
+        out.push_raw(",\"rotation\":")
+        out.push_f32_4(local.rotation)
+        out.push_raw(",\"scale\":")
+        out.push_f32_3(local.scale)
+        out.push_byte(125u8)
+    }
+    out.push_byte(125u8)
+}
+
+priv fn sdk_handle(mut out: JsonBuf, game: str, id: str, generation: u32) {
+    out.push_raw("{\"world\":")
+    out.push_str(game)
+    out.push_raw(",\"id\":")
+    out.push_str(id)
+    out.push_raw(",\"generation\":")
+    out.push_u32(generation)
+    out.push_byte(125u8)
+}
+
+priv fn sdk_address(actor: str, binding: str) -> str {
+    if actor.is_empty() { return "world" }
+    if binding.is_empty() { return actor.clone() }
+    "${actor}/${binding}"
+}
+
+priv fn write_member(mut out: JsonBuf, game: str, actor: SdkActor) {
+    out.push_raw("{\"handle\":")
+    sdk_handle(mut out, game, actor.id, actor.generation)
+    out.push_raw(",\"components\":{")
+    for i in 0u64..actor.components.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_key(actor.components.key_at(i) ?? "")
+        out.push_raw(actor.components.val_at_view(i) ?? "null")
+    }
+    out.push_raw("},\"bindings\":{")
+    let order = Vec.with_capacity<u64>(actor.bindings.len())
+    for i in 0u64..actor.bindings.len() { order.push(i) }
+    if order.len() > 1u64 {
+        order.sort_by(|x: u64, y: u64| -> Ordering { pe_codec.cmp_str_bytes(actor.bindings[x].name, actor.bindings[y].name) })
+    }
+    for i in 0u64..order.len() {
+        let b = actor.bindings[order[i]]
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_key(b.name)
+        out.push_raw("{\"module\":")
+        out.push_str(b.module)
+        out.push_raw(",\"version\":")
+        out.push_u32(b.version)
+        out.push_raw(",\"state\":")
+        out.push_raw(b.state_json)
+        out.push_raw(",\"enabled\":")
+        out.push_bool(b.enabled)
+        out.push_raw(",\"streams\":{},\"started\":")
+        out.push_bool(b.started)
+        out.push_raw(",\"active\":")
+        out.push_bool(b.active)
+        out.push_raw(",\"reload\":null}")
+    }
+    out.push_raw("}}")
+}
+
+fn SdkStore.write_storage(s: SdkStore, mut out: JsonBuf) {
+    out.push_raw("{\"version\":")
+    out.push_u32(s.version)
+    out.push_raw(",\"members\":{")
+    let order = Vec.with_capacity<u64>(s.actors.len())
+    for i in 0u64..s.actors.len() { order.push(i) }
+    if order.len() > 1u64 {
+        order.sort_by(|x: u64, y: u64| -> Ordering { pe_codec.cmp_str_bytes(s.actors[x].id, s.actors[y].id) })
+    }
+    let emitted = false
+    for i in order {
+        if !s.actors[i].active { continue }
+        if emitted { out.push_byte(44u8) }
+        emitted = true
+        out.push_key(s.actors[i].id)
+        write_member(mut out, s.world_id, s.actors[i])
+    }
+    // Inactive pool slots retain the last generation and no member.
+    out.push_raw("},\"generations\":{")
+    for i in 0u64..order.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let actor = s.actors[order[i]]
+        out.push_key(actor.id)
+        out.push_u32(actor.generation)
+    }
+    out.push_raw("},\"timers\":{")
+    let timers = pe_codec.SortedMap.with_capacity<u64>(s.timers.len())
+    for i in 0u64..s.timers.len() {
+        let timer = s.timers[i]
+        let owner = sdk_address(timer.owner_actor, timer.owner_binding)
+        let _ = timers.insert("${owner}/${timer.key}", i)
+    }
+    for i in 0u64..timers.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let .Some(index) = timers.val_at_view(i) else { continue }
+        let timer = s.timers[index.to_owned()]
+        out.push_key(timers.key_at(i) ?? "")
+        out.push_raw("{\"owner\":")
+        out.push_str(sdk_address(timer.owner_actor, timer.owner_binding))
+        out.push_raw(",\"key\":")
+        out.push_str(timer.key)
+        out.push_raw(",\"due\":")
+        out.push_u32(timer.due_tick)
+        out.push_raw(",\"interval\":")
+        out.push_u32(timer.interval)
+        out.push_raw(",\"data\":")
+        out.push_raw(timer.data_json)
+        out.push_byte(125u8)
+    }
+    out.push_raw("},\"queue\":[")
+    for i in 0u64..s.inbox.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let msg = s.inbox[i]
+        out.push_raw("{\"tick\":")
+        out.push_u32(msg.tick)
+        out.push_raw(",\"sequence\":")
+        out.push_u32(msg.sequence)
+        out.push_raw(",\"source\":")
+        out.push_str(if msg.from_actor.is_empty() { "world" } else { msg.from_actor })
+        out.push_raw(",\"sender\":")
+        if msg.from_actor.is_empty() || msg.from_actor == "world" { out.push_raw("null") }
+        else { sdk_handle(mut out, s.world_id, msg.from_actor, msg.from_gen) }
+        out.push_raw(",\"target\":")
+        out.push_str(sdk_address(msg.to_actor, msg.to_binding))
+        out.push_raw(",\"name\":")
+        out.push_str(msg.name)
+        out.push_raw(",\"data\":")
+        out.push_raw(msg.data_json)
+        out.push_byte(125u8)
+    }
+    out.push_raw("],\"streams\":{},\"results\":{},\"serial\":")
+    out.push_u32(s.serial)
+    out.push_raw(",\"reload\":null}")
+}

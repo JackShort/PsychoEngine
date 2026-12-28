@@ -22,16 +22,14 @@ pub struct BehaviorBinding {
     pub params_json: str
     pub state_json: str
     pub initial_state_json: str
+    pub version: u32 = 1u32
+    pub enabled: bool = true
+    pub started: bool = false
+    pub active: bool = false
 }
 
 pub fn BehaviorBinding.clone_binding(b: BehaviorBinding) -> BehaviorBinding {
-    BehaviorBinding {
-        name: b.name.clone()
-        module: b.module.clone()
-        params_json: b.params_json.clone()
-        state_json: b.state_json.clone()
-        initial_state_json: b.initial_state_json.clone()
-    }
+    b.clone()
 }
 
 pub struct SdkActor {
@@ -48,28 +46,7 @@ pub struct SdkActor {
 }
 
 pub fn SdkActor.clone_actor(a: SdkActor) -> SdkActor {
-    let comps = pe_codec.SortedMap.new<str>()
-    for i in 0u64..a.components.len() {
-        let k = match a.components.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
-        let v = match a.components.val_at_view(i) { .Some(vv) => vv.to_owned(), .None => "" }
-        let _ = comps.insert(move k, move v)
-    }
-    let binds = Vec.with_capacity<BehaviorBinding>(a.bindings.len())
-    for i in 0u64..a.bindings.len() {
-        binds.push(a.bindings[i].clone_binding())
-    }
-    SdkActor {
-        id: a.id.clone()
-        pool: match a.pool { .Some(s) => .Some(s.clone()), .None => .None }
-        active: a.active
-        generation: a.generation
-        translation: a.translation
-        rotation: a.rotation
-        scale: a.scale
-        visible: a.visible
-        components: move comps
-        bindings: move binds
-    }
+    a.clone()
 }
 
 pub struct SdkTimer {
@@ -95,6 +72,8 @@ pub fn SdkTimer.clone_timer(t: SdkTimer) -> SdkTimer {
 pub struct SdkMessage {
     pub from_actor: str
     pub from_gen: u32
+    pub tick: u32 = 0u32
+    pub sequence: u32 = 0u32
     pub to_actor: str // "" for "world"
     pub to_binding: str
     pub name: str
@@ -104,7 +83,7 @@ pub struct SdkMessage {
 pub fn SdkMessage.clone_msg(m: SdkMessage) -> SdkMessage {
     SdkMessage {
         from_actor: m.from_actor.clone()
-        from_gen: m.from_gen
+        from_gen: m.from_gen, tick: m.tick, sequence: m.sequence
         to_actor: m.to_actor.clone()
         to_binding: m.to_binding.clone()
         name: m.name.clone()
@@ -118,6 +97,10 @@ pub struct BehaviorDef {
 }
 
 pub struct SdkStore {
+    // A level may change without changing the world in an SDK handle.
+    scene_id: str
+    version: u32 = 0u32
+    serial: u32 = 0u32
     pub world_id: str
     pub actors: Vec<SdkActor>
     undo: ActorUndo = ActorUndo {}
@@ -128,6 +111,7 @@ pub struct SdkStore {
 
 pub fn SdkStore.new(world_id: str) -> SdkStore {
     SdkStore {
+        scene_id: world_id.clone()
         world_id: world_id.clone()
         actors: Vec.new<SdkActor>()
         timers: Vec.new<SdkTimer>()
@@ -140,20 +124,13 @@ pub fn SdkStore.clone_store(s: SdkStore) -> SdkStore { s.checkpoint(false) }
 
 fn SdkStore.checkpoint(s: SdkStore, lend_actors: bool) -> SdkStore {
     let actors = if lend_actors { Vec.new<SdkActor>() } else { s.actors.clone() }
-    let timers = Vec.with_capacity<SdkTimer>(s.timers.len())
-    for i in 0u64..s.timers.len() { timers.push(s.timers[i].clone_timer()) }
-    let inbox = Vec.with_capacity<SdkMessage>(s.inbox.len())
-    for i in 0u64..s.inbox.len() { inbox.push(s.inbox[i].clone_msg()) }
-    let behaviors = Vec.with_capacity<BehaviorDef>(s.behaviors.len())
-    for i in 0u64..s.behaviors.len() {
-        behaviors.push(BehaviorDef { name: s.behaviors[i].name.clone(), batch: s.behaviors[i].batch })
-    }
     SdkStore {
+        scene_id: s.scene_id.clone(), version: s.version, serial: s.serial
         world_id: s.world_id.clone()
         actors: move actors
-        timers: move timers
-        inbox: move inbox
-        behaviors: move behaviors
+        timers: s.timers.clone()
+        inbox: s.inbox.clone()
+        behaviors: s.behaviors.clone()
     }
 }
 

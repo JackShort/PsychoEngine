@@ -69,6 +69,61 @@ test "only_what_can_change_has_a_pose" {
     assert !f.visible
 }
 
+test "sdk scenes keep scenery out of actor slots and script plans" {
+    let project = yard_project()
+    let play = Play.default()
+    play.sdk_json = .Some(r#"{"version":1}"#)
+    project.game.play = .Some(move play)
+    let .Ok(a) = Arcade.from_project(project) else { assert false; return }
+    assert a.sdk.actors.len() == 3u64
+    assert a.sdk.find_actor("lamp") is .None
+    assert a.poses.id_of("lamp") is .None
+    let .Ok(plan) = ScriptPlan.from_project_full(project) else { assert false; return }
+    assert plan.actors.len() == 3u64
+    assert plan.names.get_view("lamp") is .None
+    assert project.find_entity("lamp") is .Some(_)
+    assert a.sdk.world_id == "yard" && plan.world == "yard"
+    let limits = Budgets.default()
+    limits.simulation.sdk_slots = .Some(3u64)
+    project.game.budgets = .Some(limits.clone())
+    assert Arcade.from_project(project) is .Ok(_)
+    limits.simulation.sdk_slots = .Some(2u64)
+    project.game.budgets = .Some(limits)
+    let .Err(why) = Arcade.from_project(project) else { assert false; return }
+    assert why.contains("observed 3 scripted slots, limit 2")
+    let .Err(plan_why) = ScriptPlan.from_project_full(project) else { assert false; return }
+    assert plan_why == why
+}
+
+test "pooled graph children wait without advertising extra free slots" {
+    let game = Game.default("fleet", "Fleet")
+    let play = Play.default()
+    play.sdk_json = .Some(r#"{"version":2}"#)
+    game.play = .Some(move play)
+    let scene = SceneData.new("dock")
+    let marker = Entity.new("mark", "Marker")
+    marker.parent = .Some("bow")
+    scene.entities.push(move marker)
+    let hull = Entity.new("boat", "Boat")
+    hull.driver = .Some(Driver { data: "{}" })
+    let _ = hull.plugin_data.insert("driver.pool", "\"boats\"")
+    scene.entities.push(move hull)
+    let bow = Entity.new("bow", "Bow")
+    bow.parent = .Some("boat")
+    scene.entities.push(move bow)
+    let project = Project.new(move game, move scene)
+    let .Ok(a) = Arcade.from_project(project) else { assert false; return }
+    assert a.sdk.actors.len() == 3u64
+    for actor in a.sdk.actors {
+        assert !actor.active && actor.generation == 0u32
+        let .Some(p) = a.poses.get_view(actor.id) else { assert false; return }
+        assert !p.visible
+    }
+    let free = a.sdk.free_pool_slots()
+    assert free.len() == 1u64 && free[0].slot.id == "boat"
+    assert free[0].slot.world_id == "fleet" && free[0].slot.generation == 1u32
+}
+
 test "a_tick_moves_the_camera_and_the_poses_on" {
     let .Ok(run) = Run.from_project(yard_project(), "", StillModule.new()) else { assert false; return }
     assert run.state.play.camera.cut && run.state.play.previous_camera.cut
