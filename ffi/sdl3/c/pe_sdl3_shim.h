@@ -96,6 +96,14 @@ typedef struct PeSdlSurfaceHandles {
 _Static_assert(sizeof(PeSdlSurfaceHandles) == 40, "PeSdlSurfaceHandles size");
 _Static_assert(_Alignof(PeSdlSurfaceHandles) == 8, "PeSdlSurfaceHandles align");
 
+/* The desktop can be rendered at more pixels than its display panel has. */
+typedef struct PeSdlPanelPixels {
+    uint32_t display;
+    uint32_t active_w, active_h;
+    uint32_t native_w, native_h;
+} PeSdlPanelPixels;
+_Static_assert(sizeof(PeSdlPanelPixels) == 20, "PeSdlPanelPixels size");
+
 typedef struct PeSdlHdrInfo {
     uint32_t enabled;
     uint32_t has_state;
@@ -265,6 +273,7 @@ uint64_t pe_sdl_window_create(uint32_t w, uint32_t h, const uint8_t *title, size
 void     pe_sdl_window_destroy(uint64_t win_id);
 int32_t  pe_sdl_window_surface_handles(uint64_t win_id, PeSdlSurfaceHandles *out);
 int32_t  pe_sdl_window_state(uint64_t win_id, PeSdlWindowState *out);
+int32_t  pe_sdl_window_panel(uint64_t win_id, PeSdlPanelPixels *cache);
 int32_t  pe_sdl_window_hdr_info(uint64_t win_id, PeSdlHdrInfo *out);
 /* Whether PE_SDL_MODE_FULLSCREEN is there on the screen where the window is */
 uint32_t pe_sdl_window_has_fullscreen(uint64_t win_id);

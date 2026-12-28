@@ -1,6 +1,4 @@
 /// The window of a game: how it opens, what can be seen of it, and its two kinds of full screen.
-///
-/// Not compiled yet.
 namespace pe_player_desktop
 
 /// The size in pixels of a page where nobody asks for another.
@@ -12,6 +10,7 @@ pub struct GameWindow {
     /// How SDL's shim calls it
     pub id: u64
     pub modes: ModeSwitch
+    panel: pe.ffi.sdl3.PeSdlPanelPixels = pe.ffi.sdl3.PeSdlPanelPixels {}
     /// What the last [[GameWindow.look]] saw
     pub seen: pe.ffi.sdl3.PeSdlWindowState
     /// What the card draws into
@@ -95,9 +94,32 @@ priv fn unseen_window() -> pe.ffi.sdl3.PeSdlWindowState {
     }
 }
 
+/// Same-shape reductions only. A rotated, virtual or absent panel supplies no cap.
+fn panel_share(p: pe.ffi.sdl3.PeSdlPanelPixels) -> f64 {
+    if p.active_w == 0u32 || p.active_h == 0u32 || p.native_w == 0u32 || p.native_h == 0u32 { return 1.0 }
+    let across = p.native_w.to_f64() / p.active_w.to_f64()
+    let down = p.native_h.to_f64() / p.active_h.to_f64()
+    if across < 1.0 && std.f64.abs(across/down - 1.0) < 0.01 { std.num.max(0.25, across) } else { 1.0 }
+}
+
+/// Retain the mouse and UI coordinate system when the macOS compositor
+/// downsamples a full-screen backing image to fewer physical pixels.
+fn fit_panel(mut seen: pe.ffi.sdl3.PeSdlWindowState, p: pe.ffi.sdl3.PeSdlPanelPixels) {
+    if seen.mode == pe.ffi.sdl3.MODE_WINDOWED || seen.pixel_w == 0u32 || seen.pixel_h == 0u32 { return }
+    let share = panel_share(p)
+    if share == 1.0 { return }
+    seen.pixel_w = std.f64.round(seen.pixel_w.to_f64() * share).to_u32()
+    seen.pixel_h = std.f64.round(seen.pixel_h.to_f64() * share).to_u32()
+    seen.scale = if seen.logical_w > 0u32 { seen.pixel_w.to_f32()/seen.logical_w.to_f32() } else { seen.scale * share.to_f32() }
+}
+
 priv fn GameWindow.read_state(mut w: GameWindow) -> bool needs { pe.ffi.sdl3.Sdl3Raw } {
     let now = unseen_window()
     if pe.ffi.sdl3.Sdl3Raw.window_state(w.id, mut now) != 0i32 { return false }
+    if std.os.target_os() == 1u8 && now.mode != pe.ffi.sdl3.MODE_WINDOWED
+        && pe.ffi.sdl3.Sdl3Raw.window_panel(w.id, mut w.panel) == 0i32 {
+        fit_panel(mut now, w.panel)
+    }
     w.seen = now
     true
 }

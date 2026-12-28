@@ -413,6 +413,14 @@ int32_t pe_sdl_window_surface_handles(uint64_t win_id, PeSdlSurfaceHandles *out)
 #endif
 }
 
+#if !defined(__APPLE__)
+int32_t pe_sdl_window_panel(uint64_t win_id, PeSdlPanelPixels *cache) {
+    (void)win_id;
+    (void)cache;
+    return -1;
+}
+#endif
+
 /* What the system shows, which can differ from what was asked for: changes take a while, and a player
  * can also use the buttons of the window. */
 static uint32_t shown_mode(const PeWinSlot *s) {

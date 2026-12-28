@@ -70,6 +70,45 @@ static id cocoa_window_of(uint64_t win_id) {
     return (id)SDL_GetPointerProperty(props, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
 }
 
+/* SDL display numbers are private to SDL. The Cocoa screen identifies the
+ * actual CoreGraphics display, including after a move between monitors. */
+int32_t pe_sdl_window_panel(uint64_t win_id, PeSdlPanelPixels *cache) {
+    id window = cocoa_window_of(win_id);
+    if (!window || !cache) return -1;
+    id screen = MSG0(id, window, sel_registerName("screen"));
+    id description = MSG0(id, screen, sel_registerName("deviceDescription"));
+    id number = MSG1(id, description, sel_registerName("objectForKey:"), id, (id)CFSTR("NSScreenNumber"));
+    if (!number) return -1;
+    CGDirectDisplayID display = MSG0(unsigned int, number, sel_registerName("unsignedIntValue"));
+    CGDisplayModeRef active = CGDisplayCopyDisplayMode(display);
+    if (!active) return -1;
+    uint32_t w = (uint32_t)CGDisplayModeGetPixelWidth(active);
+    uint32_t h = (uint32_t)CGDisplayModeGetPixelHeight(active);
+    CFRelease(active);
+    if (!w || !h) return -1;
+    /* An unchanged desktop need not enumerate all available modes per frame. */
+    if (display == cache->display && w == cache->active_w && h == cache->active_h) return 0;
+    const void *key = kCGDisplayShowDuplicateLowResolutionModes;
+    const void *value = kCFBooleanTrue;
+    CFDictionaryRef options = CFDictionaryCreate(NULL, &key, &value, 1,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, options);
+    if (options) CFRelease(options);
+    if (!modes) return -1;
+    const uint32_t native = 0x02000000u; /* kDisplayModeNativeFlag */
+    uint32_t best_w = 0, best_h = 0;
+    for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
+        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if (!(CGDisplayModeGetIOFlags(m) & native)) continue;
+        uint32_t x = (uint32_t)CGDisplayModeGetPixelWidth(m);
+        uint32_t y = (uint32_t)CGDisplayModeGetPixelHeight(m);
+        if (x > best_w || (x == best_w && y > best_h)) { best_w = x; best_h = y; }
+    }
+    CFRelease(modes);
+    *cache = (PeSdlPanelPixels){display, w, h, best_w, best_h};
+    return 0;
+}
+
 static double primary_screen_height(void) {
     Class cls = objc_getClass("NSScreen");
     if (!cls) return 0.0;
