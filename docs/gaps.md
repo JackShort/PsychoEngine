@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-170. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-172. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,18 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-171 · Codex (Heralds of Destruction) · Venom native export rejects the release player on macOS
+
+On 0.2.0-venom (0f3e6abe4) build the linked player with `scripts/native_player.py --game-only` on Apple silicon, then call `export.native`. The receipt records six libraries but `packages/engine/src/export_desktop.blood` rejects lists longer than three before cooking. The filename validation already admits SDL3, SSL, Crypto and three Brotli libraries individually. Confirmed with a linked game receipt.
+
+Validate at most one approved library per family, retain safe filenames and digest checks. Exercise all six, duplicates and invalid names and run the exported player. No manifest edits as a workaround.
+
+### ER-170 · Codex (Heralds of Destruction) · Venom strips disconnected geometry at distance
+
+On 0.2.0-venom (0f3e6abe4), use `asset.import` on the original ground-1-2, fixed-2-7 and defender-rifle GLBs with their distance levels. Their low meshes contain 64, 490 and 193 triangles against 248, 1,160 and 3,390 in the Rust cook. Of the 347 non-building assets, 183 have at least one triangle count more than 10% away. This comparison includes authored overrides and is not a count of confirmed defects.
+
+The port in `plugins/importers/src/import_levels.blood` omits the disconnected shell recovery and failed reduction fallback from `model/pipeline.rs`. Port the shell constraints, retain explicit targets and check protected geometry, level thresholds and actual in-game switches. No quality reduction accepted.
 
 ### ER-169 · Codex (Heralds of Destruction) · Compressed recordings import but the player rejects them
 
@@ -35,11 +47,6 @@ Heralds has a local per-seat separation with lazy allocation and release on resi
 At 31975820d, run a native game that calls `Frame.ray_first` repeatedly with a populated static scene. In The Capital each call follows `SceneCasts.ask` to `Physics.query` with an empty query index, visiting 1,041 bodies and rebuilding their bounds for every sweep. The reference reuses a `FrameQueries` index after six queries with at least 32 bodies. The full Venom native simulation at 1,000 units reached p95 17.95 ms before graphics.
 
 The Heralds integration is restoring per-frame index reuse in `packages/world/src/scene_queries.blood` and its adapters, with no change to the simulation or query count. Test nearest, ordered and missed hits, invalidate after physics changes and compare a seeded 1,920-tick run against linear queries and Rust. Measure CPU and rendered frames separately.
-### ER-166 · Codex (Heralds of Destruction) · Venom model workshop rejects source meshes well below the authoring limit
-
-In 0.2.0-venom through 47e880123, call `asset.import` for a 57 MiB or 122 MiB GLB in a trusted local project. A full-detail city cook rejects four large original meshes, including the Capitol, with `input exceeds deterministic MemoryBudget`. The CLI checks against 256 MiB input, then charges four times the source size plus 4096 bytes against a 128 MiB default. The reference has already cooked these original models. Splitting or simplifying them would change fracture behavior.
-
-The Heralds integration owns the fix in `plugins/importers/src/{scene_ir,cook}.blood` and `targets/pe/src/plugins.blood`. Align the default authoring reservation with the source envelope, preserve explicit budgets and strict untrusted limits, and test both boundaries. Reimport the four originals, cut breakables, verify the immutable assets and compare geometry against the reference. No workaround applied.
 ### ER-165 · Codex (Heralds of Destruction) · Venom drops high surface slots, streamed audio and high-output lights
 
 In the 0.2.0-venom authoring CLI from d1d6e8e78 and the player port through 0472b4101, import a surface ZIP with slot 158 or a FLAC with stream enabled and codec flac. The surface fails slot validation despite the 2016-layer art limit. The sound fails with a missing CodecsRaw path. In a recorded world, set a fire light to 3,000,000 lumens. The first tick fails on a Venom-only million-lumen ceiling. The corresponding Rust game has all three.
