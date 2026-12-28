@@ -2830,24 +2830,15 @@ priv fn drain_and_record_gpu_timings(
     mut times: FrameTimesTracker,
     mut gpu_rows: Vec<f32>,
 ) needs { pe.ffi.wgpu.WgpuRaw } {
+    times.timing_available = (b.features & pe.ffi.wgpu.FEAT_TIMESTAMP_QUERY) != 0u32
     let drained = b.drain_gpu_timings()
-    for i in 0u64..drained.len() {
-        let d = drained[i]
-        gpu_rows.push(d.frame.to_f32())
-        gpu_rows.push(d.total_ms)
-        for c in 0u64..10u64 {
-            gpu_rows.push(d.core_ms[c])
-        }
-        times.attach_gpu_row(GpuPartsRow {
-            frame: d.parts_row.frame
-            span_ms: d.parts_row.span_ms
-            unnamed_ms: d.parts_row.unnamed_ms
-            has_part: d.parts_row.has_part
-            parts_ms: d.parts_row.parts_ms
-            start_ms: d.parts_row.start_ms
-            ahead_ms: d.parts_row.ahead_ms
-            whole: d.parts_row.whole
-        })
+    for d in move drained {
+        let DecodedGpuFrame { frame, total_ms, core_ms, parts_row } = move d
+        parts_row.frame = times.gpu_origin + frame
+        gpu_rows.push(parts_row.frame.to_f32())
+        gpu_rows.push(total_ms)
+        for c in 0u64..10u64 { gpu_rows.push(core_ms[c]) }
+        times.attach_gpu_row(move parts_row)
     }
     let max_floats: u64 = 64u64 * 12u64
     if gpu_rows.len() > max_floats {
@@ -3181,6 +3172,7 @@ priv fn LiveWindowPicture.show(
     devices: DeviceInput,
     elapsed_ms: f32,
     capture_now: bool,
+    scripted: bool,
     mut clock: FrameClock,
 ) -> Result<bool, str> needs { std.sys.Env, std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
     hear_from_card(b.wgpu_ctx, mut g.keeper)
@@ -3198,9 +3190,10 @@ priv fn LiveWindowPicture.show(
         g.copy = live_window_copy_of(mut g.keeper, g.scene)?
     }
     g.follow_memory(b, now_frame)?
-    // Acquire the swapchain drawable ahead of direct-to-swapchain presentation so an occluded or
-    // outdated window skips GPU work cleanly and `Painter.present` writes straight to view `0`.
-    let ready = b.window_image(seen.pixel_w, seen.pixel_h)?
+    // Submit a direct single-view scene before asking for the drawable
+    // if the previous frame made it to the window without interruption.
+    clock.mark(CPU_UPDATE, std.perf.now_ns())
+    let ready = b.begin_window(seen.pixel_w, seen.pixel_h, g.scene.swapchain_present && g.scene.presented_views.len() < 2u64, scripted)?
     clock.mark(CPU_ACQUIRE, std.perf.now_ns())
     if !ready { return .Ok(false) }
     // Deliver any ready GPU readbacks without stalling.
@@ -3284,6 +3277,7 @@ priv fn LiveWindowPicture.show(
         g.send(b)?
     }
     clock.mark(CPU_PRESENT, std.perf.now_ns())
+    if !b.end_window(mut clock)? { return .Ok(false) }
     b.total_frames += 1u32
     .Ok(true)
 }
@@ -4081,7 +4075,7 @@ needs {
         drawn = if win_hidden_eff {
             false
         } else {
-            match shown.show(mut backend, window.seen, mut session, devices, elapsed_ms, capture_now, mut clock) {
+            match shown.show(mut backend, window.seen, mut session, devices, elapsed_ms, capture_now, scripted, mut clock) {
                 .Ok(did) => did
                 .Err(err) => {
                     backend.defer_present(false)
@@ -4111,6 +4105,8 @@ needs {
                     next_gpu.launch_ns = backend.launch_ns
                     next_gpu.first_frame_ns = backend.first_frame_ns
                     backend = move next_gpu
+                    times.restart_gpu()
+                    gpu_rows.clear()
                     if measuring_gpu && !backend.measure_gpu(true) {
                         session.ui.notice = "This graphics card cannot time work between passes"
                     }
@@ -4183,6 +4179,7 @@ needs {
         // 13. Advance `--script` steps after frame presentation.
         if script_opt.take() is .Some(sc) {
             let step_now = std.perf.now_ns()
+            if drawn { clock.mark(CPU_AFTER, step_now) }
             if backend.first_frame_ns == 0u64 { backend.first_frame_ns = std.perf.now_ns() - backend.launch_ns }
             drain_and_record_gpu_timings(backend, mut times, mut gpu_rows)
             shown.scene.screen_timings(backend)
@@ -4214,7 +4211,7 @@ needs {
                 shown.scene.presented_views.view_of(),
                 shown.scene.presentation_sim(),
                 gfx_extra,
-                mut devices, mut speaker, mut hold, mut screen, watched_script, times, pictures, step_now, tick_worker,
+                mut devices, mut speaker, mut hold, mut screen, watched_script, mut times, pictures, step_now, tick_worker,
             )
             script_opt = .Some(move sc)
             match step_res {
@@ -4244,11 +4241,17 @@ needs {
             if closing.due(step_now) { break }
         }
 
+        if drawn { clock.mark(if scripted { CPU_SCRIPT } else { CPU_AFTER }, std.perf.now_ns()) }
         let active = session.is_playing()
         let pause_ms = session.settings.video.cadence.wait_ms(frame_start_ns.to_f64() * 0.000001f64, std.perf.now_ns().to_f64() * 0.000001f64, active)
         if pause_ms > 0i64 { std.sys.Clock.sleep(std.time.millis(pause_ms)) }
 
-        clock = FrameClock.start(std.perf.now_ns())
+        let returned_ns = std.perf.now_ns()
+        if drawn {
+            clock.mark(if pause_ms > 0i64 { CPU_EVENT_WAIT } else { CPU_AFTER }, returned_ns)
+            times.finish_frame(pictures, clock, !shown.scene.swapchain_present)
+        }
+        clock = FrameClock.start(returned_ns)
         if cli.max_frames > 0u32 && turns >= cli.max_frames { break }
     }
     let _ = hold.sync(window.id, false)

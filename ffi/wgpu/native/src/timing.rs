@@ -38,6 +38,9 @@ pub const REQ_RAY_DEVICE_ERROR: u32 = 0xffff_ff02;
 pub const REQ_WINDOW_CAPTURE: u32 = 0xffff_ff03;
 /// Latest authored screen pass durations, separate from the fixed core row.
 pub const REQ_SCREEN_TIMINGS: u32 = 0xffff_ff04;
+/// A variable-length alternative to REQ_GPU_TIMINGS for the desktop recorder.
+/// Both requests drain the same completed frames. The original ABI stays intact.
+pub const REQ_GPU_TIMELINE: u32 = 0xffff_ff05;
 const SCREEN_STAGES: usize = 64;
 
 #[derive(Clone, Copy)]
@@ -55,8 +58,9 @@ fn screen_stage(label: &str) -> Option<(u32, u32)> {
     (i < SCREEN_STAGES as u32).then_some((group.parse().ok()?, i))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct RecordedPass {
+    label: String,
     core: Option<u8>,
     part: u8,
     screen: Option<(u32, u32)>,
@@ -70,15 +74,31 @@ struct SharedState {
     free: [bool; SLOTS],
     /// Monotonic frame counter incremented per completed 3D frame submission.
     next_frame: u32,
+    /// Ignore in-flight callbacks from the previous renderer after reset.
+    generation: u64,
     /// End tick of the previous completed frame (for non-overlapping `frame_span`).
     prev_end: u64,
     /// Completed frames waiting to be drained by the desktop player.
     ready: Vec<CompletedFrame>,
+    ahead: Vec<(u32, f64, f32)>,
     screen: Vec<Option<ScreenTime>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug)]
+struct Part {
+    at_ms: f32,
+    duration_ms: f32,
+    category: u8,
+    label: String,
+}
+
+#[derive(Clone)]
 pub struct CompletedFrame {
+    start_ms: f64,
+    whole: bool,
+    ahead_ms: f32,
+    detail_unnamed_ms: f32,
+    parts: Vec<Part>,
     pub frame: u32,
     pub total_ms: f32,
     pub core_ms: [f32; CORE_PASSES],
@@ -89,6 +109,33 @@ pub struct CompletedFrame {
 }
 
 impl CompletedFrame {
+    fn add_ahead(&mut self, start: f64, duration_ms: f32) {
+        let at_ms = (start - self.start_ms) as f32;
+        if at_ms.is_finite() && (-10_000.0..=0.0).contains(&at_ms) && duration_ms > 0.0 {
+            self.parts.push(Part { at_ms, duration_ms, category: u8::MAX, label: "rayStructures".into() });
+            self.parts.sort_by(|a, b| a.at_ms.total_cmp(&b.at_ms));
+            self.ahead_ms += duration_ms;
+        }
+    }
+
+    /// The fixed row is followed by start, ahead time, uncovered time,
+    /// source flag, count, then [offset, duration, category, label length, UTF-8].
+    fn write_timeline(&self, out: &mut Vec<u8>) {
+        self.write_le(out);
+        out.extend_from_slice(&self.start_ms.to_le_bytes());
+        out.extend_from_slice(&self.ahead_ms.to_le_bytes());
+        out.extend_from_slice(&self.detail_unnamed_ms.to_le_bytes());
+        out.extend_from_slice(&u32::from(self.whole).to_le_bytes());
+        out.extend_from_slice(&(self.parts.len() as u32).to_le_bytes());
+        for part in &self.parts {
+            out.extend_from_slice(&part.at_ms.to_le_bytes());
+            out.extend_from_slice(&part.duration_ms.to_le_bytes());
+            out.extend_from_slice(&u32::from(part.category).to_le_bytes());
+            out.extend_from_slice(&(part.label.len() as u32).to_le_bytes());
+            out.extend_from_slice(part.label.as_bytes());
+        }
+    }
+
     pub fn write_le(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.frame.to_le_bytes());
         out.extend_from_slice(&self.total_ms.to_le_bytes());
@@ -106,6 +153,8 @@ impl CompletedFrame {
 
 /// Active per-encoder capture state while recording one command buffer.
 pub struct FrameCapture {
+    generation: u64,
+    marked: bool,
     /// The setting is latched at the start of a frame, including delayed readback.
     measure_all: bool,
     slot: Option<usize>,
@@ -118,6 +167,7 @@ pub struct FrameCapture {
 
 pub struct GpuTiming {
     pub queries: w::QuerySet,
+    encoder_marks: bool,
     resolve_buf: w::Buffer,
     read_bufs: Vec<w::Buffer>,
     period_ns: f64,
@@ -155,7 +205,11 @@ impl GpuTiming {
         }
         let mut state = SharedState::default();
         state.free = [true; SLOTS];
-        Some(Self { queries, resolve_buf, read_bufs, period_ns, state: Arc::new(Mutex::new(state)) })
+        Some(Self {
+            queries, resolve_buf, read_bufs, period_ns,
+            encoder_marks: device.features().contains(w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
+            state: Arc::new(Mutex::new(state)),
+        })
     }
 
     pub fn measure(&self, on: bool) {
@@ -164,9 +218,11 @@ impl GpuTiming {
 
     pub fn reset(&self) {
         let mut st = self.state.lock().unwrap();
+        st.generation = st.generation.wrapping_add(1);
         st.next_frame = 0;
         st.prev_end = 0;
         st.ready.clear();
+        st.ahead.clear();
         st.screen.clear();
     }
 
@@ -184,7 +240,23 @@ impl GpuTiming {
             None
         };
         let cap = if slot.is_some() { 32 } else { 0 };
-        Some(FrameCapture { measure_all: st.measure_all, slot, passes: Vec::with_capacity(cap), sun_cascades: 0, distant_cascades: 0, bloom_end: None, saw_frame_pass: false })
+        Some(FrameCapture { generation: st.generation, marked: false, measure_all: st.measure_all, slot, passes: Vec::with_capacity(cap), sun_cascades: 0, distant_cascades: 0, bloom_end: None, saw_frame_pass: false })
+    }
+
+    pub fn marks_available(&self) -> bool {
+        self.encoder_marks
+    }
+
+    /// The first pair bounds the work of the whole encoder, including gaps.
+    /// Cards limited to in-pass timestamps continue to report only passes.
+    pub fn begin_marks(&self, cap: &mut FrameCapture, encoder: &mut w::CommandEncoder) {
+        if !cap.measure_all || !self.encoder_marks || cap.marked {
+            return;
+        }
+        if let Some(slot) = cap.slot {
+            encoder.write_timestamp(&self.queries, slot as u32 * QUERIES_PER_SLOT);
+            cap.marked = true;
+        }
     }
 
     /// Returns a slot that was acquired for an encoder that did not draw a 3D frame.
@@ -210,7 +282,11 @@ impl GpuTiming {
         let (core, part, is_frame) = if screen.is_some() {
             (None, 11, false)
         } else {
-            classify_pass(name, &mut cap.sun_cascades, &mut cap.distant_cascades)?
+            match classify_pass(name, &mut cap.sun_cascades, &mut cap.distant_cascades) {
+                Some(known) => known,
+                None if cap.measure_all && name.len() <= 255 => (None, u8::MAX, false),
+                None => return None,
+            }
         };
         if is_frame {
             cap.saw_frame_pass = true;
@@ -219,11 +295,13 @@ impl GpuTiming {
             return None;
         }
         let slot = cap.slot?;
-        if cap.passes.len() >= PAIRS_PER_SLOT {
+        let count = cap.passes.len() + usize::from(cap.marked);
+        if count >= PAIRS_PER_SLOT {
             return None;
         }
-        let pair_idx = cap.passes.len() as u32;
-        cap.passes.push(RecordedPass { core, part, screen });
+        let pair_idx = count as u32;
+        let label = if cap.measure_all && name.len() <= 255 { name.to_owned() } else { String::new() };
+        cap.passes.push(RecordedPass { label, core, part, screen });
         let base = (slot as u32) * QUERIES_PER_SLOT + pair_idx * 2;
         if matches!(name, "bloom" | "bloom of the last picture") {
             cap.bloom_end = Some(base + 1);
@@ -236,7 +314,7 @@ impl GpuTiming {
     /// Returns `Some(cap)` if the encoder drew a measured 3D frame and should be mapped after submit;
     /// otherwise frees any slot (advancing `next_frame` if a 3D frame drew unmeasured) and returns `None`.
     pub fn resolve(&self, mut cap: FrameCapture, encoder: &mut w::CommandEncoder) -> Option<FrameCapture> {
-        if !cap.saw_frame_pass {
+        if !cap.saw_frame_pass && (!cap.marked || !cap.passes.iter().any(|p| p.label == "rayStructures")) {
             self.cancel(cap);
             return None;
         }
@@ -251,8 +329,11 @@ impl GpuTiming {
             st.next_frame = st.next_frame.wrapping_add(1);
             return None;
         }
-        let used = (cap.passes.len() as u32) * 2;
+        let used = (cap.passes.len() as u32 + u32::from(cap.marked)) * 2;
         let base_query = (slot as u32) * QUERIES_PER_SLOT;
+        if cap.marked {
+            encoder.write_timestamp(&self.queries, base_query + 1);
+        }
         let resolve_offset = (slot as u64) * SLOT_BYTES;
         let copy_bytes = u64::from(used) * 8;
         encoder.resolve_query_set(&self.queries, base_query..base_query + used, &self.resolve_buf, resolve_offset);
@@ -269,11 +350,17 @@ impl GpuTiming {
         };
         let passes = cap.passes;
         let measure_all = cap.measure_all;
-        let used_bytes = (passes.len() as u64) * 16;
+        let ahead = !cap.saw_frame_pass;
+        let marked = cap.marked;
+        let generation = cap.generation;
+        let used_bytes = (passes.len() as u64 + u64::from(marked)) * 16;
         let frame = {
             let mut st = self.state.lock().unwrap();
-            st.next_frame = st.next_frame.wrapping_add(1);
-            st.next_frame
+            let frame = st.next_frame.wrapping_add(1);
+            if !ahead {
+                st.next_frame = frame;
+            }
+            frame
         };
         let buf = self.read_bufs[slot].clone();
         let state = self.state.clone();
@@ -281,18 +368,35 @@ impl GpuTiming {
         self.read_bufs[slot].map_async(w::MapMode::Read, 0..used_bytes, move |res| {
             let mut st = state.lock().unwrap();
             if res.is_ok() {
-                if let Ok(view) = buf.get_mapped_range(0..used_bytes) {
-                    let SharedState { prev_end, screen, .. } = &mut *st;
-                    if let Some(mut done) = decode_frame(frame, &passes, &view, period_ns, prev_end, screen) {
-                        // The low 30 bits name measured categories. Bit 31
-                        // marks a row collected with only the core timers.
-                        if !measure_all {
-                            done.part_mask |= 1 << 31;
+                if st.generation == generation && let Ok(view) = buf.get_mapped_range(0..used_bytes) {
+                    let mut prior = if ahead { 0 } else { st.prev_end };
+                    if let Some(mut done) = decode_frame(frame, &passes, &view, period_ns, &mut prior, &mut st.screen, marked) {
+                        if ahead {
+                            for p in done.parts.iter().filter(|p| p.label == "rayStructures") {
+                                let start = done.start_ms + f64::from(p.at_ms);
+                                if let Some(row) = st.ready.iter_mut().find(|r| r.frame == frame) {
+                                    row.add_ahead(start, p.duration_ms);
+                                } else if st.ahead.len() < SLOTS {
+                                    st.ahead.push((frame, start, p.duration_ms));
+                                }
+                            }
+                        } else {
+                            st.prev_end = prior;
+                            st.ahead.retain(|&(for_frame, start, ms)| {
+                                if for_frame == frame {
+                                    done.add_ahead(start, ms);
+                                }
+                                for_frame.wrapping_sub(frame) as i32 > 0
+                            });
+                            // Keep the original core-only flag in the stable fixed row.
+                            if !measure_all {
+                                done.part_mask |= 1 << 31;
+                            }
+                            if st.ready.len() >= 256 {
+                                st.ready.remove(0);
+                            }
+                            st.ready.push(done);
                         }
-                        if st.ready.len() >= 256 {
-                            st.ready.remove(0);
-                        }
-                        st.ready.push(done);
                     }
                 }
                 buf.unmap();
@@ -316,14 +420,18 @@ impl GpuTiming {
     }
 
     /// Drains all completed frame records into packed little-endian bytes.
-    pub fn drain_bytes(&self) -> Option<Vec<u8>> {
+    pub fn drain_bytes(&self, timeline: bool) -> Option<Vec<u8>> {
         let mut st = self.state.lock().unwrap();
         if st.ready.is_empty() {
             return None;
         }
         let mut out = Vec::with_capacity(st.ready.len() * RECORD_BYTES);
         for rec in st.ready.drain(..) {
-            rec.write_le(&mut out);
+            if timeline {
+                rec.write_timeline(&mut out);
+            } else {
+                rec.write_le(&mut out);
+            }
         }
         Some(out)
     }
@@ -332,13 +440,14 @@ impl GpuTiming {
 /// Maps a renderer pass label to `(core_slot: Option<0..10>, part_idx: 0..30, is_main_frame_pass)`.
 fn classify_pass(name: &str, sun_cascades: &mut u8, distant_cascades: &mut u8) -> Option<(Option<u8>, u8, bool)> {
     match name {
-        "cull and refine" => Some((Some(0), 0, false)),
+        "cull and refine" | "scene_order_compact" => Some((Some(0), 0, false)),
         "current conservative depth" => Some((Some(5), 5, false)),
         "sun cascade" => {
             let idx = if *sun_cascades == 0 { 1 } else { 2 };
             *sun_cascades = sun_cascades.saturating_add(1);
             Some((Some(idx), idx, false))
         }
+        "outer sun cascade" => Some((Some(2), 2, false)),
         "multi-bounce DDGI" => Some((Some(3), 3, false)),
         "sky and forward" => Some((Some(4), 4, true)),
         "depth pyramid" | "coarse depth pyramid" => Some((Some(5), 5, false)),
@@ -357,7 +466,7 @@ fn classify_pass(name: &str, sun_cascades: &mut u8, distant_cascades: &mut u8) -
         | "dof prefilter"
         | "dof near dilate"
         | "two-layer bokeh dof" => Some((None, 8, false)),
-        "present" => Some((Some(9), 9, true)),
+        "present" | "transfer" => Some((Some(9), 9, true)),
         "pe_ui_overlay" | "ui_over_scene" => Some((None, 10, false)),
         "particle order" | "particle layer" | "particle outlines reset" | "particles_sim" | "particles_draw" => Some((None, 12, false)),
         "volumetric inject" | "volumetric integrate" => Some((None, 13, false)),
@@ -369,6 +478,8 @@ fn classify_pass(name: &str, sun_cascades: &mut u8, distant_cascades: &mut u8) -
         | "soft shadows" => Some((None, 15, false)),
         "contact shadow and ambient occlusion" => Some((None, 16, false)),
         "occlusion filter" => Some((None, 17, false)),
+        "distant sun cascade 0" => Some((None, 18, false)),
+        "distant sun cascade 1" => Some((None, 19, false)),
         "distant sun cascade" => {
             let part = if *distant_cascades == 0 { 18 } else { 19 };
             *distant_cascades = distant_cascades.saturating_add(1);
@@ -391,95 +502,110 @@ fn classify_pass(name: &str, sun_cascades: &mut u8, distant_cascades: &mut u8) -
     }
 }
 
-fn decode_frame(frame: u32, passes: &[RecordedPass], raw: &[u8], period_ns: f64, prev_end: &mut u64, screen: &mut Vec<Option<ScreenTime>>) -> Option<CompletedFrame> {
+fn decode_frame(
+    frame: u32,
+    passes: &[RecordedPass],
+    raw: &[u8],
+    period_ns: f64,
+    prev_end: &mut u64,
+    screen: &mut Vec<Option<ScreenTime>>,
+    marked: bool,
+) -> Option<CompletedFrame> {
+    if !period_ns.is_finite() || period_ns <= 0.0 {
+        return None;
+    }
     let ms_per_tick = period_ns / 1_000_000.0;
     let max_ticks = (10_000.0 / ms_per_tick) as u64;
-    let mut intervals: Vec<(u64, u64, u8)> = Vec::with_capacity(passes.len());
-    let mut core_ticks = [0u64; CORE_PASSES];
-    let mut last_transfer: Option<(u64, u64)> = None;
-
-    for (i, p) in passes.iter().enumerate() {
-        let off = i * 16;
-        if off + 16 > raw.len() {
-            break;
+    let pair = |index: usize| -> Option<(u64, u64)> {
+        let off = index * 16;
+        let a = u64::from_le_bytes(raw.get(off..off + 8)?.try_into().ok()?);
+        let b = u64::from_le_bytes(raw.get(off + 8..off + 16)?.try_into().ok()?);
+        (a != 0 && b > a && b - a <= max_ticks).then_some((a, b))
+    };
+    let markers = if marked { Some(pair(0)?) } else { None };
+    let mut intervals = Vec::with_capacity(passes.len());
+    for i in 0..passes.len() {
+        if let Some((a, b)) = pair(i + usize::from(marked)) {
+            intervals.push((a, b, i));
         }
-        let a = u64::from_le_bytes(raw[off..off + 8].try_into().ok()?);
-        let b = u64::from_le_bytes(raw[off + 8..off + 16].try_into().ok()?);
-        if a == 0 || b <= a || b - a > max_ticks {
+    }
+    intervals.sort_by_key(|&(a, b, _)| (a, b));
+    let (start, end) = match markers {
+        Some(bounds) => bounds,
+        None => (intervals.first()?.0, intervals.iter().map(|&(_, b, _)| b).max()?),
+    };
+    if end - start > max_ticks || end <= *prev_end {
+        return None;
+    }
+    let begin = start.max(*prev_end);
+    let ms = |ticks: u64| (ticks as f64 * ms_per_tick) as f32;
+    let total_ms = ms(end - begin);
+    let mut core_ms = [0.0f32; CORE_PASSES];
+    let mut parts_ms = [0.0f32; GPU_PARTS];
+    let mut part_mask: u32 = 0;
+    let mut parts = Vec::with_capacity(intervals.len());
+    let mut covered = begin;
+    let mut unnamed = 0u64;
+    let mut extra = 0u64;
+    for (a, b, i) in intervals {
+        if b <= begin || a >= end {
             continue;
         }
+        let p = &passes[i];
         if let Some((group, stage)) = p.screen {
             let i = stage as usize;
             if screen.len() <= i {
                 screen.resize(i + 1, None);
             }
             if screen[i].is_none_or(|s| frame.wrapping_sub(s.frame) < 1 << 31) {
-                screen[i] = Some(ScreenTime { group, stage, frame, ms: ((b - a) as f64 * ms_per_tick) as f32 });
+                screen[i] = Some(ScreenTime { group, stage, frame, ms: ms(b - a) });
             }
         }
-        if let Some(c) = p.core {
-            let idx = c as usize;
-            if idx < CORE_PASSES {
-                core_ticks[idx] = core_ticks[idx].saturating_add(b - a);
-            }
-            if c == 9 {
-                last_transfer = Some((a, b));
-            }
+        if let Some(slot) = p.core {
+            core_ms[slot as usize] += ms(b - a);
         }
-        intervals.push((a, b, p.part));
+        let from = a.max(covered);
+        let to = b.min(end).max(from);
+        unnamed += from - covered;
+        covered = to;
+        let duration_ms = ms(to - from);
+        let category = p.part as usize;
+        if category < GPU_PARTS {
+            part_mask |= 1 << category;
+            parts_ms[category] += duration_ms;
+        } else {
+            // The legacy row has no column for additional names.
+            extra += to - from;
+        }
+        parts.push(Part { at_ms: ms(from - begin), duration_ms, category: p.part, label: p.label.clone() });
     }
-    if intervals.is_empty() {
+    if parts.is_empty() {
         return None;
     }
-    let mut core_ms = [0.0f32; CORE_PASSES];
-    for (c, &ticks) in core_ticks.iter().enumerate() {
-        if ticks > 0 && ticks <= max_ticks {
-            core_ms[c] = (ticks as f64 * ms_per_tick) as f32;
-        }
-    }
-
-    // Match origin/main:crates/render/src/timing.rs::{frame_end, frame_start, frame_span}.
-    let end = last_transfer.map_or_else(|| intervals.iter().map(|&(_, b, _)| b).max().unwrap_or(0), |(_, b)| b);
-    let start = intervals.iter().filter(|&&(_, b, _)| end == 0 || b <= end).map(|&(a, _, _)| a).min().unwrap_or(u64::MAX);
-    if start == u64::MAX || end <= start || end - start > max_ticks {
-        return None;
-    }
-    let span_start = if *prev_end > start && *prev_end < end { *prev_end } else { start };
-    let span_ticks = end.saturating_sub(span_start);
-    let total_ms = (span_ticks as f64 * ms_per_tick) as f32;
-    *prev_end = (*prev_end).max(end);
-
-    // Non-overlapping sweep-line attribution matching `frame_time.blood::split_gpu_parts`.
-    intervals.sort_by_key(|&(a, b, part)| (a, b, part));
-    let mut parts_ms = [0.0f32; GPU_PARTS];
-    let mut part_mask: u32 = 0;
-    let mut done = span_start;
-    let mut unnamed_ticks: u64 = 0;
-    for &(a, b, part) in &intervals {
-        let part_idx = part as usize;
-        if part_idx >= GPU_PARTS {
-            continue;
-        }
-        let from_t = a.clamp(span_start, end);
-        let to_t = b.min(end);
-        unnamed_ticks += from_t.saturating_sub(done);
-        let eff_start = from_t.max(done);
-        let dt = to_t.saturating_sub(eff_start);
-        part_mask |= 1u32 << part_idx;
-        parts_ms[part_idx] += (dt as f64 * ms_per_tick) as f32;
-        if to_t > done {
-            done = to_t;
-        }
-    }
-    unnamed_ticks += end.saturating_sub(done);
-    let unnamed_ms = (unnamed_ticks as f64 * ms_per_tick) as f32;
-
-    Some(CompletedFrame { frame, total_ms, core_ms, span_ms: total_ms, unnamed_ms, part_mask, parts_ms })
+    unnamed += end - covered;
+    *prev_end = end;
+    Some(CompletedFrame {
+        frame, total_ms, core_ms, span_ms: total_ms,
+        unnamed_ms: ms(unnamed + extra), part_mask, parts_ms,
+        whole: marked, start_ms: begin as f64 * ms_per_tick,
+        ahead_ms: 0.0, detail_unnamed_ms: ms(unnamed), parts,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_sun_layers_do_not_depend_on_draw_order_or_cache_hits() {
+        let (mut sun, mut distant) = (0, 0);
+        let mut which = |name| classify_pass(name, &mut sun, &mut distant);
+        assert_eq!(which("outer sun cascade"), Some((Some(2), 2, false)));
+        assert_eq!(which("sun cascade"), Some((Some(1), 1, false)));
+        assert_eq!(which("distant sun cascade 1"), Some((None, 19, false)));
+        assert_eq!(which("distant sun cascade 0"), Some((None, 18, false)));
+        assert_eq!(which("scene_order_compact"), Some((Some(0), 0, false)));
+    }
 
     #[test]
     fn all_screen_stages_fit_and_do_not_alias_builtin_labels() {
@@ -488,16 +614,60 @@ mod tests {
         assert_eq!(screen_stage("pe-screen/307/0/present"), Some((307, 0)));
         assert_eq!(screen_stage("pe-screen/307/63/end"), Some((307, 63)));
         assert_eq!(screen_stage("pe-screen/307/64/extra"), None);
-        let passes: Vec<_> = (0..64).map(|i| RecordedPass { core: None, part: 11, screen: Some((307, i)) }).collect();
+        let passes: Vec<_> = (0..64).map(|i| RecordedPass { label: String::new(), core: None, part: 11, screen: Some((307, i)) }).collect();
         let raw: Vec<_> = (1..=128u64).flat_map(u64::to_le_bytes).collect();
         let mut samples = Vec::new();
         let mut end = 0;
-        let done = decode_frame(32, &passes, &raw, 1000.0, &mut end, &mut samples).unwrap();
+        let done = decode_frame(32, &passes, &raw, 1000.0, &mut end, &mut samples, false).unwrap();
         assert_eq!(samples.len(), 64);
         let last = samples[63].unwrap();
         assert_eq!((last.group, last.stage, last.frame), (307, 63, 32));
         assert_eq!(last.ms, 0.001);
         assert_eq!(done.part_mask, 1 << 11);
         assert!((done.parts_ms[11] - 0.064).abs() < 0.000001);
+    }
+
+    fn pass(label: &str, part: u8) -> RecordedPass {
+        RecordedPass { label: label.into(), core: None, part, screen: None }
+    }
+
+    #[test]
+    fn marked_frame_preserves_gaps_duplicates_and_cross_pass_overlap() {
+        let passes = [pass("first", 1), pass("third", 255), pass("second", 1)];
+        let raw: Vec<_> = [100, 220, 103, 140, 190, 205, 137, 161].into_iter().flat_map(u64::to_le_bytes).collect();
+        let row = decode_frame(3, &passes, &raw, 1e6, &mut 0, &mut Vec::new(), true).unwrap();
+        assert_eq!((row.start_ms, row.span_ms, row.detail_unnamed_ms), (100.0, 120.0, 47.0));
+        assert_eq!(row.parts.iter().map(|p| (p.label.as_str(), p.at_ms, p.duration_ms)).collect::<Vec<_>>(),
+                   [("first",3.0,37.0), ("second",40.0,21.0), ("third",90.0,15.0)]);
+        assert_eq!(row.parts_ms[1], 58.0);
+        assert_eq!(row.unnamed_ms, 62.0);
+        let mut with_ahead = row.clone();
+        with_ahead.add_ahead(95.0, 3.0);
+        with_ahead.add_ahead(103.0, 1.0);
+        assert_eq!((with_ahead.ahead_ms, with_ahead.parts[0].at_ms), (3.0, -5.0));
+        assert_eq!(with_ahead.span_ms, row.span_ms);
+        let mut bytes = Vec::new();
+        row.write_le(&mut bytes);
+        assert_eq!(bytes.len(), 180);
+        let mut details = Vec::new();
+        row.write_timeline(&mut details);
+        assert_eq!(details[..180], bytes);
+        assert_eq!(details.len(), 180 + 24 + 3 * 16 + 16);
+    }
+
+    #[test]
+    fn disjoint_dropped_and_late_rows_leave_the_previous_endpoint_intact() {
+        let passes = [pass("a", 4)];
+        let mut end = 50;
+        let mut screen = Vec::new();
+        for [from, to] in [[10, 40], [51, 50], [0, 54], [51, 51], [80, 10081]] {
+            let raw: Vec<_> = [from,to].into_iter().flat_map(u64::to_le_bytes).collect();
+            assert!(decode_frame(7, &passes, &raw, 1e6, &mut end, &mut screen, false).is_none());
+            assert_eq!(end, 50);
+        }
+        let raw: Vec<_> = [45,65].into_iter().flat_map(u64::to_le_bytes).collect();
+        let frame = decode_frame(8, &passes, &raw, 1e6, &mut end, &mut screen, false).unwrap();
+        assert!(!frame.whole);
+        assert_eq!((frame.start_ms, frame.span_ms, end), (50.,15.,65));
     }
 }

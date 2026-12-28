@@ -145,6 +145,11 @@ impl Recorder {
         if !self.capture_tried {
             self.capture_tried = true;
             self.capture = timing.try_begin();
+            if let Some(cap) = self.capture.take() {
+                let mut cap = cap;
+                timing.begin_marks(&mut cap, self.encoder(c));
+                self.capture = Some(cap);
+            }
         }
         let cap = self.capture.as_mut()?;
         let (a, b) = timing.record_pass(cap, name)?;
@@ -187,12 +192,16 @@ struct Run<'a> {
     /// Only commands of a list are allowed.
     recording: bool,
     last_submission: u64,
+    /// A late acquisition can leave a complete scene but no destination.
+    /// Window passes are then skipped. Resource commands still take effect.
+    missed_display: bool,
+    skip_surface_pass: bool,
 }
 
 /// Read a stream on the thread that owns the card.
 pub fn execute(c: &Context, commands: &[u32], payload: &[u8], report: &mut Report) -> Step<u64> {
     c.errors.lock().unwrap().start();
-    let mut run = Run { c, report, list: Recorder::default(), waiting: vec![], recording: false, last_submission: 0 };
+    let mut run = Run { c, report, list: Recorder::default(), waiting: vec![], recording: false, last_submission: 0, missed_display: false, skip_surface_pass: false };
     let res = run.all(commands, payload);
     run.list.cancel_capture(c);
     res?;
@@ -201,7 +210,7 @@ pub fn execute(c: &Context, commands: &[u32], payload: &[u8], report: &mut Repor
 
 /// Make one command list. Several threads can do this at the same time.
 pub fn record(c: &Context, commands: &[u32], payload: &[u8], report: &mut Report) -> Step<Option<w::CommandBuffer>> {
-    let mut run = Run { c, report, list: Recorder::default(), waiting: vec![], recording: true, last_submission: 0 };
+    let mut run = Run { c, report, list: Recorder::default(), waiting: vec![], recording: true, last_submission: 0, missed_display: false, skip_surface_pass: false };
     let res = run.all(commands, payload);
     if res.is_err() {
         run.list.cancel_capture(c);
@@ -523,6 +532,24 @@ impl Run<'_> {
             }
             // 63: send off without showing the image of the window.
             63 => self.submit(false),
+            68 => {
+                if !r.words.is_empty() || self.list.render.is_some() || self.list.compute.is_some() {
+                    return Err(Stop::Broken);
+                }
+                if c.pending_window() {
+                    // Finish the scene encoder only. Its timestamps stay in
+                    // the open capture until the display encoder resolves
+                    // both halves together, once per presented frame.
+                    if let Some(scene) = self.list.encoder.take() {
+                        self.send(vec![scene.finish()], None);
+                    }
+                    self.missed_display = !c.ask_window(self.last_submission);
+                    if self.missed_display {
+                        self.list.cancel_capture(c);
+                        self.list.capture_tried = true;
+                    }
+                }
+            }
             // 64: lists that `record` made, in this order, after what is here already.
             64 => {
                 let n = r.count(2)?;
@@ -835,6 +862,9 @@ impl Run<'_> {
     }
 
     fn submit(&mut self, show: bool) {
+        if self.missed_display {
+            self.list.cancel_capture(self.c);
+        }
         let (list, cap) = self.list.finish(self.c);
         self.send(list.into_iter().collect(), cap);
         if show && self.c.present() {
@@ -887,6 +917,12 @@ impl Run<'_> {
 
     /// One command of a list.
     fn command(&mut self, op: u32, r: &mut Words, slots: &[Slot]) -> Step {
+        if self.skip_surface_pass {
+            if op == 19 {
+                self.skip_surface_pass = false;
+            }
+            return Ok(());
+        }
         let c = self.c;
         match op {
             17 => {
@@ -896,6 +932,10 @@ impl Run<'_> {
                 let (far, name) = (r.f()?, r.text()?);
                 let own;
                 let color = if color == 0 {
+                    if self.missed_display {
+                        self.skip_surface_pass = true;
+                        return Ok(());
+                    }
                     own = c.window_view();
                     own.as_ref()
                 } else {
@@ -1143,6 +1183,10 @@ impl Run<'_> {
                     colors.push(None);
                     continue;
                 }
+                Some(0) if self.missed_display => {
+                    self.skip_surface_pass = true;
+                    return Ok(());
+                }
                 Some(0) => window.get_or_init(|| c.window_view()).as_ref(),
                 Some(id) => view(slots, id),
             };
@@ -1219,7 +1263,15 @@ impl Run<'_> {
             self.refuse();
             return Ok(());
         };
+        let clock = if self.c.timing.as_ref().is_some_and(|t| t.marks_available()) {
+            self.list.auto_time(self.c, self.recording, "rayStructures")
+        } else {
+            None
+        };
         let encoder = self.list.encoder(self.c);
+        if let Some((set, Some(start), _)) = clock {
+            encoder.write_timestamp(set, start);
+        }
         match slots.get(tree as usize) {
             Some(Slot::Tlas(tlas)) => {
                 let mut tlas = tlas.lock().unwrap();
@@ -1232,6 +1284,9 @@ impl Run<'_> {
                 encoder.build_acceleration_structures(built.iter(), std::iter::once(&*tlas));
             }
             _ => encoder.build_acceleration_structures(built.iter(), std::iter::empty()),
+        }
+        if let Some((set, _, Some(end))) = clock {
+            encoder.write_timestamp(set, end);
         }
         Ok(())
     }

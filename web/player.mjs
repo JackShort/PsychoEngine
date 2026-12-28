@@ -74,6 +74,7 @@ export const OP = Object.freeze({
   WIDE_WRITE_TEXTURE: 62,
   SUBMIT_UNSEEN: 63,
   READBACK_LATER: 65,
+  SCENE_READY: 68,
 })
 const WIDE_OPS = new Set(Object.values(OP).filter((op) => op > OPCODE_COUNT))
 
@@ -1066,6 +1067,9 @@ export function createGpuDriver(device, options = {}) {
         device.queue.writeTexture(to, new Uint8Array(buf, payBase + off, u()), { offset: 0, bytesPerRow, rowsPerImage }, extent)
         return
       }
+      // Browser swapchains already acquire on the first request for their view.
+      case OP.SCENE_READY:
+        return
       case OP.SUBMIT_UNSEEN:
         passes.submit()
         return

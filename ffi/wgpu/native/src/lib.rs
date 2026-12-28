@@ -384,6 +384,39 @@ pub unsafe extern "C" fn pe_wgpu_context_configure_surface(id: u64, config: *con
     if done { 0 } else { -2 }
 }
 
+/// Timings for the last desktop draw. Only the time acquiring an image
+/// after the scene was submitted is included here. The caller measures
+/// the wait at begin itself, before it starts recording.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Handoff {
+    pub late_acquire_ns: u64,
+    pub submit_ns: u64,
+    pub present_ns: u64,
+    pub scene: u64,
+    pub submitted: u64,
+    pub offscreen: u32,
+    pub late: u32,
+}
+
+/// Enforce the configured frames-in-flight limit. A draw may defer taking
+/// the image until SCENE_READY if its last draw reached the window.
+#[unsafe(no_mangle)]
+pub extern "C" fn pe_wgpu_context_begin_window(id: u64, direct: u32, scripted: u32) -> i32 {
+    context(id).map_or(3, |c| c.begin_window(direct != 0, scripted != 0) as i32)
+}
+
+/// Return IMAGE_READY, IMAGE_NOT_NOW, IMAGE_OUTDATED, or IMAGE_GONE, as
+/// for context_window_image. The status includes a late surface refusal.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_wgpu_context_handoff(id: u64, out: *mut Handoff) -> i32 {
+    // SAFETY: the caller supplies writable storage for one result.
+    let (Some(c), Some(out)) = (context(id), unsafe { out.as_mut() }) else { return 3 };
+    let (status, handoff) = c.handoff();
+    *out = handoff;
+    status as i32
+}
+
 /// Whether the next frame has an image of the window to draw into, and takes it: 0 yes,
 /// 1 not now, 2 after the window was configured again, 3 not with this context.
 /// Without this call a frame takes the image itself, and one that gets none is an error.
@@ -540,8 +573,8 @@ pub unsafe extern "C" fn pe_wgpu_take_readback(id: u64, request: u32, out: *mut 
     }
     let _ = c.device.poll(w::PollType::Poll);
     let answers = &mut c.readbacks.lock().unwrap().ready;
-    if request == timing::REQ_GPU_TIMINGS && !answers.contains_key(&request) {
-        if let Some(bytes) = c.timing.as_ref().and_then(|t| t.drain_bytes()) {
+    if matches!(request, timing::REQ_GPU_TIMINGS | timing::REQ_GPU_TIMELINE) && !answers.contains_key(&request) {
+        if let Some(bytes) = c.timing.as_ref().and_then(|t| t.drain_bytes(request == timing::REQ_GPU_TIMELINE)) {
             answers.insert(request, Ok(bytes));
         }
     }

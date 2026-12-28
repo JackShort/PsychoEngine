@@ -1,0 +1,93 @@
+namespace pe_player_desktop
+
+priv fn test_timing_row(frame: u32) -> GpuPartsRow {
+    GpuPartsRow {
+        frame, span_ms: 8.0f32, unnamed_ms: 5.0f32
+        has_part: [false; 30], parts_ms: [0.0f32; 30]
+        core_sum: .Some(4.0f64), ahead_ms: 1.0f32, start_ms: 1000.0f64
+    }
+}
+
+test "GPU timing awaits completed frames and cannot cross a renderer replacement" {
+    let c = FrameClock.start(0u64)
+    c.mark(CPU_PRESENT, 19000000u64)
+    let t = FrameTimesTracker.new()
+    t.record_measured(1u32, 10.0f64, c)
+    assert t.report_json().contains("\"status\":\"unavailable\"")
+    t.timing_available = true
+    assert t.report_json().contains("\"status\":\"pending\"")
+    t.record_measured(2u32, 10.0f64, c)
+    t.attach_gpu_row(test_timing_row(2u32))
+    let report = t.report_json()
+    assert report.contains("\"status\":\"missing\"") && report.contains("\"status\":\"measured\"")
+    assert report.contains("\"passSumMs\":4.000,\"outsidePassesMs\":4.000")
+    t.restart_gpu()
+    t.record_measured(3u32, 10.0f64, c)
+    t.attach_gpu_row(test_timing_row(1u32))
+    t.attach_gpu_row(test_timing_row(61u32))
+    assert !t.records[0].has_gpu && t.records[1].has_gpu && !t.records[2].has_gpu
+    assert t.report_json().contains("\"status\":\"pending\"")
+    t.attach_gpu_row(test_timing_row(t.gpu_origin + 1u32))
+    assert t.records[2].has_gpu
+}
+
+test "GPU timing keeps pass order, gaps and repeated names, counting work done ahead" {
+    let row = test_timing_row(2u32)
+    row.ordered.push(GpuTimedPart { name: "rayStructures", at_ms: -1.5f32, ms: 1.0f32 })
+    row.ordered.push(GpuTimedPart { name: "plugin.ocean.water", at_ms: 0.5f32, ms: 1.0f32 })
+    row.ordered.push(GpuTimedPart { name: "forward", at_ms: 3.0f32, ms: 0.5f32 })
+    row.ordered.push(GpuTimedPart { name: "plugin.ocean.water", at_ms: 6.5f32, ms: 1.5f32 })
+    let prior = test_timing_row(1u32)
+    prior.whole = false
+    prior.start_ms = 980.0f64
+    let t = FrameTimesTracker.new()
+    t.record_frame_tick(.Some(1u32), 1u32, 10.0f64, 1.0f64, 1.0f64, 1.0f64, 1.0f64, 1.0f64, move prior)
+    t.record_frame_tick(.Some(2u32), 2u32, 10.0f64, 1.0f64, 1.0f64, 1.0f64, 1.0f64, 1.0f64, move row)
+    let report = t.report_json()
+    assert report.contains("\"gpu\":{\"frames\":1,\"timed\":\"allWork\",\"spanMs\":8.000,\"aheadMs\":1.000")
+    assert report.contains("\"plugin.ocean.water\":2.500")
+    let trace = t.trace_json()
+    assert trace.contains("\"name\":\"rayStructures\",\"ts\":18500,\"dur\":1000,")
+    assert trace.contains("\"name\":\"plugin.ocean.water\",\"ts\":20500,\"dur\":1000,")
+    assert trace.contains("\"name\":\"forward\",\"ts\":23000,\"dur\":500,")
+    assert trace.contains("\"name\":\"plugin.ocean.water\",\"ts\":26500,\"dur\":1500,")
+    assert t.trace_frames("2048") is .Ok(_)
+    assert t.trace_json() == trace
+}
+
+priv fn timing_le(mut bytes: Vec<u8>, at: u64, n: u32) {
+    for i in 0u64..4u64 { bytes[at + i] = (n >> (i.to_u32() * 8u32)).to_u8() }
+}
+
+test "GPU timing decodes an unaligned name and rejects a partial or invalid tail" {
+    let bytes = Vec.filled<u8>(223u64, 0u8)
+    timing_le(mut bytes, 0u64, 1u32)
+    timing_le(mut bytes, 4u64, 2.0f32.to_bits())
+    timing_le(mut bytes, 48u64, 2.0f32.to_bits())
+    timing_le(mut bytes, 184u64, 0x3ff00000u32)
+    timing_le(mut bytes, 192u64, 1.0f32.to_bits())
+    timing_le(mut bytes, 196u64, 1u32)
+    timing_le(mut bytes, 200u64, 1u32)
+    timing_le(mut bytes, 204u64, 0.125f32.to_bits())
+    timing_le(mut bytes, 208u64, 1.0f32.to_bits())
+    timing_le(mut bytes, 212u64, 255u32)
+    timing_le(mut bytes, 216u64, 3u32)
+    bytes[220] = 65u8
+    bytes[221] = 34u8
+    bytes[222] = 66u8
+    let got = decode_gpu_timeline(bytes.view_of())
+    assert got.len() == 1u64 && got[0].parts_row.start_ms == 1.0f64
+    assert got[0].parts_row.ordered[0].name == "A\"B"
+    let t = FrameTimesTracker.new()
+    let c = FrameClock.start(0u64)
+    t.record_measured(1u32, 16.0f64, c)
+    for d in move got {
+        let DecodedGpuFrame { parts_row, .. } = move d
+        t.attach_gpu_row(move parts_row)
+    }
+    assert std.json.Value.parse(t.trace_json())?.get_view("traceEvents") is .Some(_)
+    assert std.json.Value.parse(t.report_json())?.get_view("gpu") is .Some(_)
+    assert decode_gpu_timeline(bytes.view_of()[0u64..222u64]).len() == 0u64
+    timing_le(mut bytes, 204u64, 0x7fc00000u32)
+    assert decode_gpu_timeline(bytes.view_of()).len() == 0u64
+}

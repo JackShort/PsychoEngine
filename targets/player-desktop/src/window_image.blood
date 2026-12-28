@@ -1,16 +1,29 @@
 /// The picture of a window that the next frame is drawn into. A window has none while it is minimized,
 /// and an old one after its size changed. Neither is a reason to end a game.
-///
-/// Not compiled yet.
 namespace pe_player_desktop
 
 /// Whether a frame can be drawn into a window with `width` and `height` in real pixels. No means that
 /// this frame is left out. An error is one that only a new window or card helps against.
 pub fn NativeGpuBackend.window_image(mut b: NativeGpuBackend, width: u32, height: u32) -> Result<bool, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    b.acquire_window(width, height, .None)
+}
+
+/// A direct desktop picture may be submitted in two parts. Other users of
+/// window_image keep their eager acquisition contract.
+pub fn NativeGpuBackend.begin_window(mut b: NativeGpuBackend, width: u32, height: u32, direct: bool, scripted: bool) -> Result<bool, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    b.acquire_window(width, height, .Some((direct, scripted)))
+}
+
+priv fn NativeGpuBackend.acquire_window(mut b: NativeGpuBackend, width: u32, height: u32, desktop: Option<(bool, bool)>) -> Result<bool, str> needs { pe.ffi.wgpu.WgpuRaw } {
     if width == 0u32 || height == 0u32 { return .Ok(false) }
     if (width != b.width || height != b.height) && !b.configure_swapchain(width, height) { return .Err(b.window_lost()) }
     for turn in 0u32..2u32 {
-        let answer = pe.ffi.wgpu.WgpuRaw.context_window_image(b.wgpu_ctx)
+        let answer = match desktop {
+            .Some((direct, scripted)) => pe.ffi.wgpu.WgpuRaw.context_begin_window(
+                b.wgpu_ctx, if direct { 1u32 } else { 0u32 }, if scripted { 1u32 } else { 0u32 },
+            )
+            .None => pe.ffi.wgpu.WgpuRaw.context_window_image(b.wgpu_ctx)
+        }
         if answer == pe.ffi.wgpu.IMAGE_READY { return .Ok(true) }
         if answer == pe.ffi.wgpu.IMAGE_NOT_NOW { return .Ok(false) }
         if answer != pe.ffi.wgpu.IMAGE_OUTDATED { return .Err(b.window_lost()) }
@@ -18,6 +31,17 @@ pub fn NativeGpuBackend.window_image(mut b: NativeGpuBackend, width: u32, height
     }
     // It changed again meanwhile, as while somebody drags its corner.
     .Ok(false)
+}
+
+pub fn NativeGpuBackend.end_window(mut b: NativeGpuBackend, mut clock: FrameClock) -> Result<bool, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let handoff = pe.ffi.wgpu.PeWgpuHandoff {}
+    let answer = pe.ffi.wgpu.WgpuRaw.context_handoff(b.wgpu_ctx, mut handoff)
+    clock.handoff(handoff)
+    if answer == pe.ffi.wgpu.IMAGE_READY { return .Ok(true) }
+    if answer == pe.ffi.wgpu.IMAGE_NOT_NOW { return .Ok(false) }
+    let (width, height) = (b.width, b.height)
+    if answer == pe.ffi.wgpu.IMAGE_OUTDATED && b.configure_swapchain(width, height) { return .Ok(false) }
+    .Err(b.window_lost())
 }
 
 priv fn NativeGpuBackend.window_lost(b: NativeGpuBackend) -> str needs { pe.ffi.wgpu.WgpuRaw } {

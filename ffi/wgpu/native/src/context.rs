@@ -1,7 +1,7 @@
 //! One graphics card with everything a program made on it.
 use crate::{broken_off, codes};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::Future,
     pin::pin,
     sync::{
@@ -44,6 +44,54 @@ pub struct Window {
     current: Option<(w::SurfaceTexture, w::TextureView)>,
     /// Stands for the window where there is none.
     pub image: Option<(w::Texture, w::TextureView)>,
+    frames: WindowFrames,
+}
+
+/// Keep only the fences required by the configured depth. Once the scene
+/// has been handed over, the next frame need not wait for its transfer.
+#[derive(Default)]
+struct WindowFrames {
+    size: (u32, u32),
+    latency: usize,
+    flying: VecDeque<u64>,
+    prompt: bool,
+    active: bool,
+    defer: bool,
+    scripted: bool,
+    covered: bool,
+    missed: Option<Image>,
+    handoff: crate::Handoff,
+}
+
+impl WindowFrames {
+    fn begin(&mut self, direct: bool, scripted: bool) {
+        self.active = true;
+        self.defer = direct && self.prompt;
+        self.prompt = false;
+        self.scripted = scripted;
+        self.covered = false;
+        self.missed = None;
+        self.handoff = crate::Handoff::default();
+    }
+
+    fn due(&mut self, completed: u64) -> Option<u64> {
+        while self.flying.front().is_some_and(|&id| id <= completed) {
+            self.flying.pop_front();
+        }
+        if self.flying.len() >= self.latency.max(1) { self.flying.front().copied() } else { None }
+    }
+
+    fn close(&mut self) -> (Image, crate::Handoff) {
+        let out = self.handoff;
+        let id = if out.scene != 0 { out.scene } else { out.submitted };
+        if self.active && id != 0 {
+            self.flying.push_back(id);
+        }
+        self.active = false;
+        self.defer = false;
+        self.covered = false;
+        (self.missed.unwrap_or(Image::Ready), out)
+    }
 }
 
 /// Whether there is an image of the window to draw into.
@@ -322,6 +370,9 @@ impl Context {
                 granted |= 1 << bit;
             }
         }
+        if required_features.contains(w::Features::TIMESTAMP_QUERY) {
+            required_features |= adapter_features & w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        }
         let ray_offered = adapter_features.contains(w::Features::EXPERIMENTAL_RAY_QUERY);
         if ray_offered {
             granted |= 1 << 16;
@@ -383,7 +434,7 @@ impl Context {
                 kept.lock().unwrap().last = message;
             }
         });
-        let window = Window { surface, format: w::TextureFormat::Bgra8Unorm, configured: false, current: None, image: None };
+        let window = Window { surface, format: w::TextureFormat::Bgra8Unorm, configured: false, current: None, image: None, frames: WindowFrames::default() };
         Ok(Self {
             info: adapter.get_info(),
             features: granted,
@@ -489,6 +540,8 @@ impl Context {
         let Some(format) = codes::format(format, window.format) else { return false };
         let usage = if usage == 0 { w::TextureUsages::RENDER_ATTACHMENT } else { w::TextureUsages::from_bits_truncate(usage) };
         window.current = None;
+        window.image = None;
+        window.frames = WindowFrames { size, latency: latency.max(1) as usize, ..WindowFrames::default() };
         let Some(surface) = &window.surface else {
             let made = self.checked(|| {
                 let image = self.device.create_texture(&w::TextureDescriptor {
@@ -532,11 +585,70 @@ impl Context {
         done
     }
 
+    /// Take an image on the first draw, after reconfiguration or after a
+    /// missed draw. Otherwise we can use the scene boundary to ask late.
+    pub fn begin_window(&self, direct: bool, scripted: bool) -> Image {
+        let fence = {
+            let mut window = self.window.lock().unwrap();
+            if !window.configured && window.surface.is_some() {
+                return Image::Outdated;
+            }
+            window.frames.due(self.done.load(Acquire))
+        };
+        if let Some(id) = fence {
+            match self.poll(id, Duration::from_secs(1)) {
+                0 => {
+                    self.window.lock().unwrap().frames.due(id);
+                }
+                1 => return Image::NotNow,
+                _ => return Image::Gone,
+            }
+        }
+        {
+            let mut window = self.window.lock().unwrap();
+            let can_defer = direct && window.surface.is_some() && window.current.is_none();
+            window.frames.begin(can_defer, scripted);
+            if window.frames.defer {
+                return Image::Ready;
+            }
+        }
+        let status = self.take_image();
+        if status != Image::Ready {
+            self.window.lock().unwrap().frames.active = false;
+        }
+        status
+    }
+
+    pub fn pending_window(&self) -> bool {
+        self.window.lock().unwrap().frames.defer
+    }
+
+    /// This call happens after the scene commands are in the queue, not
+    /// merely after the CPU encoding of those commands has finished.
+    pub fn ask_window(&self, scene: u64) -> bool {
+        let start = Instant::now();
+        let status = self.take_image();
+        let mut window = self.window.lock().unwrap();
+        let frame = &mut window.frames;
+        frame.defer = false;
+        frame.handoff.scene = scene;
+        frame.handoff.late = 1;
+        frame.handoff.late_acquire_ns = start.elapsed().as_nanos() as u64;
+        if status != Image::Ready {
+            frame.missed = Some(status);
+        }
+        status == Image::Ready
+    }
+
+    pub fn handoff(&self) -> (Image, crate::Handoff) {
+        self.window.lock().unwrap().frames.close()
+    }
+
     /// The image that this frame shows, taken from the window by the first who asks.
     pub fn window_view(&self) -> Option<w::TextureView> {
         self.take_image();
         let window = self.window.lock().unwrap();
-        if window.surface.is_none() {
+        if window.surface.is_none() || window.frames.covered {
             return window.image.as_ref().map(|(_, view)| view.clone());
         }
         window.current.as_ref().map(|(_, view)| view.clone())
@@ -552,7 +664,7 @@ impl Context {
         let Some(surface) = &window.surface else {
             return if window.image.is_some() { Image::Ready } else { Image::Outdated };
         };
-        if window.current.is_some() {
+        if window.current.is_some() || window.frames.covered {
             return Image::Ready;
         }
         if !window.configured {
@@ -563,6 +675,31 @@ impl Context {
             C::Success(image) | C::Suboptimal(image) => {
                 let view = image.texture.create_view(&Default::default());
                 window.current = Some((image, view));
+                window.frames.defer = false;
+                window.image = None;
+                Image::Ready
+            }
+            // Scripted windows must still produce inspect and capture frames
+            // when covered. A timeout isn't proof of occlusion.
+            C::Occluded if window.frames.active && window.frames.scripted => {
+                if window.image.is_none() {
+                    let (width, height) = window.frames.size;
+                    let image = self.device.create_texture(&w::TextureDescriptor {
+                        label: Some("covered desktop display"),
+                        size: w::Extent3d { width, height, depth_or_array_layers: 1 },
+                        mip_level_count: 1, sample_count: 1,
+                        dimension: w::TextureDimension::D2,
+                        format: window.format,
+                        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+                        view_formats: &[],
+                        texture_binding_view_dimension: None,
+                    });
+                    let view = image.create_view(&Default::default());
+                    window.image = Some((image, view));
+                }
+                window.frames.handoff.offscreen = 1;
+                window.frames.covered = true;
+                window.frames.defer = false;
                 Image::Ready
             }
             C::Timeout | C::Occluded => Image::NotNow,
@@ -576,16 +713,27 @@ impl Context {
             return false;
         }
         let capture = self.capture_armed.swap(false, Relaxed);
-        let (taken, fmt) = {
+        let (taken, fmt, covered) = {
             let mut w = self.window.lock().unwrap();
-            (w.current.take(), w.format)
+            let offscreen = if capture && w.frames.covered { w.image.as_ref().map(|(image, _)| image.clone()) } else { None };
+            (w.current.take(), w.format, offscreen)
         };
+        if let Some(image) = covered {
+            let res = self.capture_texture_rgba8(&image, fmt);
+            self.readbacks.lock().unwrap().ready.insert(crate::timing::REQ_WINDOW_CAPTURE, res);
+        }
         taken.is_some_and(|(image, _)| {
             if capture {
                 let res = self.capture_texture_rgba8(&image.texture, fmt);
                 self.readbacks.lock().unwrap().ready.insert(crate::timing::REQ_WINDOW_CAPTURE, res);
             }
+            let start = Instant::now();
             self.queue.present(image);
+            let mut w = self.window.lock().unwrap();
+            if w.frames.active {
+                w.frames.handoff.present_ns = start.elapsed().as_nanos() as u64;
+                w.frames.prompt = true;
+            }
             true
         })
     }
@@ -672,9 +820,18 @@ impl Context {
     pub fn submit(&self, lists: Vec<w::CommandBuffer>) -> u64 {
         // Held until the end, so that the numbers have the order of the work.
         let mut submissions = self.submissions.lock().unwrap();
+        let start = Instant::now();
         let index = self.submit_now(lists);
+        let submit_ns = start.elapsed().as_nanos() as u64;
         let id = self.sent.load(Relaxed) + 1;
         self.sent.store(id, Release);
+        {
+            let mut w = self.window.lock().unwrap();
+            if w.frames.active {
+                w.frames.handoff.submitted = id;
+                w.frames.handoff.submit_ns += submit_ns;
+            }
+        }
         let done = self.done.clone();
         self.queue.on_submitted_work_done(move || {
             done.fetch_max(id, Release);
@@ -775,5 +932,38 @@ mod readback_tests {
         assert_eq!(answers.ready.remove(&40), Some(Ok(vec![3])));
         assert_eq!(answers.ready.remove(&41), Some(Err(())));
         assert!(answers.pending.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod desktop_flight_tests {
+    use super::*;
+
+    #[test]
+    fn surface_asks_early_after_start_and_miss_then_waits_for_the_scene() {
+        let mut f = WindowFrames { latency: 2, ..Default::default() };
+        f.begin(true, false);
+        assert!(!f.defer);
+        f.handoff.submitted = 9;
+        f.prompt = true;
+        f.close();
+        assert_eq!(f.due(0), None);
+        f.begin(true, false);
+        assert!(f.defer);
+        f.handoff.scene = 11;
+        f.handoff.submitted = 12;
+        f.missed = Some(Image::Outdated);
+        assert_eq!(f.close().0, Image::Outdated);
+        assert_eq!(f.due(0), Some(9));
+        assert_eq!(f.due(9), None);
+        f.begin(true, false);
+        assert!(!f.defer);
+        f.handoff.submitted = 13;
+        f.prompt = true;
+        f.close();
+        assert_eq!(f.due(10), Some(11));
+        assert_eq!(f.due(11), None);
+        f.begin(false, true);
+        assert!(!f.defer && f.scripted);
     }
 }
