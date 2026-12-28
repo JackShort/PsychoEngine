@@ -898,6 +898,18 @@ priv fn TestAuthorHost.run(
     let ap = FluidStudioAuthorPlugin {}
     let base_rev = "rev-${h.rev_num}"
     let ctx = pe_plugin.AuthorCtx.new(grants, base_rev)
+    // Match ProjectStore.author_snapshot. The next film must see every
+    // surface in its pinned revision before choosing a material slot.
+    if op == OP_FLUID_BAKE {
+        for i in 0u64..h.records.len() {
+            let .Some(path) = h.records.key_at(i) else { continue }
+            if !path.starts_with("assets/") || !path.ends_with(".asset.json") || path.len() <= 18u64 { continue }
+            if h.records.val_at_view(i) is .Some(record) {
+                let id: str = path[7u64..path.len()-11u64].clone()
+                let _ = ctx.asset_records.insert(move id, record.to_owned())
+            }
+        }
+    }
     for _ in 0u32..64u32 {
         match try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, op, args_json) {
             .Ok(out) => {
@@ -1346,7 +1358,13 @@ test "e2e_fluid_studio_bake_export_contracts" {
     let .Some(a1_txt) = host.records.get_cloned("assets/fire-film.asset.json") else { assert false; return }
     let .Some(a2_txt) = host.records.get_cloned("assets/pop-film.asset.json") else { assert false; return }
     assert a1_txt.contains("\"slot\":0") && a2_txt.contains("\"slot\":1")
-    assert !a1_txt.contains("fluid.bake") && !a2_txt.contains("fluid.bake")
+    // Authored records include origin and attribution. Runtime emitters
+    // and the script below must remain independent of the studio.
+    for txt in [a1_txt.clone(), a2_txt.clone()] {
+        assert txt.contains("\"uid\":\"fluid.bake:fire\"")
+        assert txt.contains("\"license\":\"MIT\"") && txt.contains("\"seller\":\"this project\"")
+    }
+    assert !em_json.contains("fluid.bake") && !bk2_s.contains("fluid.bake")
     assert a1_txt.contains("\"source\":\"assets/data/") && a2_txt.contains("\"source\":\"assets/data/")
 
     let .Some(game_after) = host.records.get_cloned("game.json") else { assert false; return }
@@ -1657,4 +1675,38 @@ test "author_plugin_film_surface_mat1_stack_passes_scene_maps_cook" {
     layers.push(move l3)
     layers.push(move l4)
     assert art.validate_scene_material_files(layers.view_of(), files).is_ok()
+}
+
+test "fluid bake saves chosen credits through film and volume jobs and preserves them on rebake" {
+    let host = TestAuthorHost.new()
+    let grants = pe_plugin.GrantSet.all()
+    let build = r#"{"id":"smoke","source":"fluid({ cell: 0.08, seconds: 0.5, fps: 12 })\nsource(\"fire\", sphere(0.25).at(0, 0.25, 0), { fuel: 1, heat: 1200, smoke: 0.5 })","quality":"draft","moments":[0.25,0.5]}"#
+    assert host.run(grants, OP_FLUID_BUILD, build) is .Ok(_)
+    for suffix in ["film", "volume"] {
+        let size = if suffix == "film" { "\"size\":512" } else { "\"volumeEdge\":24" }
+        let name = "assets/smoke-${suffix}.asset.json"
+        let base = "\"id\":\"smoke\",\"frames\":4,${size}"
+        let invalid = "{${base},\"license\":\"   \"}"
+        assert host.run(grants, OP_FLUID_BAKE, invalid) is .Err(pe_plugin.PluginError.Refused { code:"invalid_request", .. })
+        assert !host.records.contains(name)
+        let first = "{${base},\"license\":\"LicenseRef-Studio-Only\",\"author\":\"J. Peña & Co.\"}"
+        assert host.run(grants, OP_FLUID_BAKE, first) is .Ok(_)
+        let .Some(value) = host.records.get_cloned(name) else { assert false; return }
+        let record = std.json.Value.parse(value) catch { _ => .Null }
+        assert record.get_view("license") is .Some(.Str { value:"LicenseRef-Studio-Only" })
+        assert record.get_view("author") is .Some(.Str { value:"J. Peña & Co." })
+        let rebake = "{${base},\"author\":\"B\"}"
+        assert host.run(grants, OP_FLUID_BAKE, rebake) is .Ok(_)
+        let .Some(next) = host.records.get_cloned(name) else { assert false; return }
+        let updated = std.json.Value.parse(next) catch { _ => .Null }
+        let .Some(.Str { value:prior }) = record.get_view("digest") else { assert false; return }
+        let .Some(.Str { value:digest }) = updated.get_view("digest") else { assert false; return }
+        assert digest == prior
+        assert updated.get_view("license") is .Some(.Str { value:"LicenseRef-Studio-Only" })
+        assert updated.get_view("author") is .Some(.Str { value:"B" })
+        let .Some(settings) = updated.get_view("settings") else { assert false; return }
+        let .Some(source) = settings.get_view("provenance") else { assert false; return }
+        assert source.get_view("license") is .Some(.Str { value:"LicenseRef-Studio-Only" })
+        assert source.get_view("seller") is .Some(.Str { value:"B" })
+    }
 }

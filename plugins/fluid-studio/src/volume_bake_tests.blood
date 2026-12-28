@@ -93,3 +93,41 @@ test "volume and film assets share slots with imported PBR surfaces across the f
     let _ = records.remove("surface-137")
     assert allocate_film_surface_slot(records, .None, "fire") is .Ok(137u32)
 }
+
+test "film and volume credits are copied to the asset and provenance on every bake" {
+    let args = volume_args(r#"{"license":"LicenseRef-Studio-Only","author":"J. Peña & Co."}"#)
+    let .Ok(credit) = bake_credit(args, .Null) else { assert false; return }
+    for format in ["surface", "volume"] {
+        let record = credit.asset("smoke", format, "abc", 32u64, std.json.object())
+        assert record.get_view("license") is .Some(.Str { value:"LicenseRef-Studio-Only" })
+        assert record.get_view("author") is .Some(.Str { value:"J. Peña & Co." })
+        let .Some(settings) = record.get_view("settings") else { assert false; return }
+        let .Some(source) = settings.get_view("provenance") else { assert false; return }
+        assert source.get_view("uid") is .Some(.Str { value:"fluid.bake:smoke" })
+        assert source.get_view("license") is .Some(.Str { value:"LicenseRef-Studio-Only" })
+        assert source.get_view("seller") is .Some(.Str { value:"J. Peña & Co." })
+        let .Ok(keep) = bake_credit(.Null, record) else { assert false; return }
+        assert keep.license == credit.license && keep.author == credit.author
+        let .Ok(by) = bake_credit(volume_args(r#"{"license":"CC-BY"}"#), record) else { assert false; return }
+        assert by.license == "CC-BY" && by.author == credit.author
+        let .Ok(signed) = bake_credit(volume_args(r#"{"author":"B"}"#), record) else { assert false; return }
+        assert signed.license == credit.license && signed.author == "B"
+    }
+    let .Ok(defaults) = bake_credit(.Null, .Null) else { assert false; return }
+    assert defaults.license == "MIT" && defaults.author == "this project"
+}
+
+test "invalid credits are rejected before the fluid solver runs" {
+    for key in ["license", "author"] {
+        let limit = if key == "license" { 4096u64 } else { 256u64 }
+        let text = "é"
+        while std.bytes.of_str(text).len() < limit { text = "${text}${text}" }
+        let valid = std.json.object()
+        valid.push(key.clone(), .Str { value:text.clone() })
+        assert bake_credit(valid.finish(), .Null) is .Ok(_)
+        for bad in ["null", "7", "\"\"", "\"  \"", "\"x\\ny\"", "\"${text}é\""] {
+            let args = volume_args("{\"${key}\":${bad}}")
+            assert bake_credit(args, .Null) is .Err(_)
+        }
+    }
+}
