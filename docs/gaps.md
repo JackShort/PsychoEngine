@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-164. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-165. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,6 +18,11 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
+### ER-164 · Codex (Heralds of Destruction) · Venom macOS packaging rejects its own linked libraries
+
+Venom 0.2.0-venom at 3043e879b on Apple silicon, SDL 3.4.22, OpenSSL 3.6 and Brotli 1.2. Run `scripts/native.sh` and inspect `otool -L target/native/psychoengine-player.unstripped`. The native link succeeds with libssl.3, libcrypto.3, libbrotlidec and libbrotlienc. Relocation fails looking for libssl.3 under openssl@4. `scripts/macos_runtime.py` also omits the required Brotli libraries. No runnable local package results.
+
+Resolve the linked major from approved Homebrew origins, cover transitive Brotli, preserve checks for unexpected paths and verify signatures and package closure after the build. Check desktop launch without external search paths, and regression-test bad origins. The fix belongs to the Venom packager.
 ### ER-163 · Codex (Heralds of Destruction) · Venom players lose movement and timed effect commands
 
 On the Venom port at d1d6e8e78, compare a linked game with the 0.2.2 Rust reference at 14c96184f. Submit a nonzero Bézier flight, an axial muzzle billboard and a flickering light for a driven actor, advance several ticks and inspect the pose and component state. Clear the light modulation and hold the flight, then seek and replay. In the checkout, `packages/world/src/actor_changes.blood` stores the flight JSON but has no corresponding stepper and the light edits omit flicker. `packages/world/src/lens.blood` lacks the axis field used by the game. These gaps affect rockets, plume orientation and changing firelight. The frequency of each in the full scene is still under investigation.
