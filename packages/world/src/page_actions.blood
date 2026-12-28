@@ -1,0 +1,215 @@
+/// Input ownership, temporary drag capture and headset entry. The browser
+/// owns the physical press, pointer-lock lease and transient activation token.
+namespace world
+
+priv fn action_cursor_valid(mode: str) -> bool {
+    mode == "visible" || mode == "hidden" || mode == "captured"
+}
+priv fn action_cursor(q: std.json.Value) -> std.json.Value {
+    let d = tracked_field(q,"request")
+    let reset = tracked_string(d,"mode") == "default"
+    let mode = if reset { tracked_string(q,"normal") } else { tracked_string(d,"mode") }
+    let out = std.json.object()
+    if d.get_view("untilRelease") is .Some(button) {
+        let n = button.as_f64() ?? -1.0
+        if mode != "captured" || tracked_flag(d,"persist") || n < 0.0 || n > 4.0 || std.f64.floor(n) != n {
+            out.push("error",tv_str("Expected temporary mouse capture with button 0 through 4"))
+        } else { out.push("drag",tv_num(n)) }
+    } else if !action_cursor_valid(mode) {
+        out.push("error",tv_str("Expected visible, hidden, captured or default cursor"))
+    } else {
+        out.push("cursor",tv_str(mode))
+        out.push("reset",tv_bool(tracked_flag(q,"locked") && mode != "captured"))
+        out.push("store",tv_bool(tracked_flag(d,"persist")))
+        out.push("preference",if reset { std.json.Value.Null } else { tv_str(mode) })
+    }
+    out.finish()
+}
+
+priv fn action_arm(q: std.json.Value) -> std.json.Value {
+    if !tracked_flag(q,"trusted") || tracked_flag(q,"repeat") || tracked_flag(q,"composing") { return .Null }
+    if tracked_string(q,"type") == "keydown" {
+        if tracked_string(q,"code") == "Escape" || tracked_flag(q,"ctrl") || tracked_flag(q,"alt") || tracked_flag(q,"meta") { return .Null }
+    } else {
+        let device = tracked_string(q,"device")
+        if device != "" && device != "mouse" { return tv_bool(false) }
+    }
+    tv_bool(true)
+}
+
+priv fn action_trigger(q: std.json.Value, id: str) -> bool {
+    if q.get_view("triggers") is .Some(.List { items }) {
+        for i in 0u64..items.len() { if items[i] is .Str { value } && value == id { return true } }
+    }
+    false
+}
+priv fn action_hit(q: std.json.Value, xr: bool) -> bool {
+    let .Some(.List { items }) = q.get_view("nodes") else { return false }
+    let focus = tracked_string(q,"type") == "keydown"
+    let x = tracked_number(q,"x")
+    let y = tracked_number(q,"y")
+    for i in 0u64..items.len() {
+        let n = items[i]
+        if !tracked_flag(n,"interactive") || tracked_flag(n,"disabled") { continue }
+        if xr && tracked_string(n,"xr") != "enter" && !action_trigger(q,tracked_string(n,"id")) { continue }
+        if focus {
+            if tracked_string(n,"id") == tracked_string(q,"focus") { return true }
+            continue
+        }
+        let .Some(b) = n.get_view("bounds") else { continue }
+        let left = tracked_number(b,"x")
+        let top = tracked_number(b,"y")
+        if x >= left && y >= top && x < left+tracked_number(b,"width") && y < top+tracked_number(b,"height") { return true }
+    }
+    false
+}
+
+priv fn action_headset(q: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if !tracked_flag(q,"trusted") || !tracked_flag(q,"ready") { return out.finish() }
+    let pending = tracked_field(q,"age").as_f64()
+    out.push("clear",tv_bool(pending is .Some(_)))
+    if pending is .Some(age) && age < 5000.0 {
+        out.push("pending",tv_bool(true))
+        return out.finish()
+    }
+    let gate = !tracked_flag(q,"stereo") && !tracked_flag(q,"starting") && tracked_flag(q,"supported")
+    let kind = tracked_string(q,"type")
+    let code = tracked_string(q,"code")
+    let gesture = kind == "pointerup" || (kind == "keydown" && (code == "Enter" || code == "Space"))
+    out.push("enter",tv_bool(gate && gesture && action_hit(q,true)))
+    out.finish()
+}
+
+priv fn action_xr(q: std.json.Value) -> std.json.Value {
+    let d = tracked_field(q,"request")
+    let out = std.json.object()
+    if tracked_flag(d,"exit") {
+        out.push("action",tv_str("exit"))
+    } else if tracked_flag(d,"recenter") {
+        out.push("action",tv_str("recenter"))
+    } else if tracked_number(d,"snapTurn") != 0.0 {
+        let angle = tracked_number(d,"angleDeg",tracked_number(q,"angle"))
+        if angle == 0.0 { angle = 30.0 }
+        out.push("action",tv_str("turn"))
+        out.push("direction",tracked_field(d,"snapTurn"))
+        out.push("radians",tv_num(angle*3.141592653589793/180.0))
+    } else {
+        let panel = tracked_field(d,"diegetic").is_object()
+        let comfort = tracked_field(d,"comfort").is_object()
+        let hands = tracked_field(d,"hands") is .List { items: _ }
+        let select = !(panel || comfort || hands) || tracked_flag(d,"enter") || !tracked_flag(q,"stereo")
+        out.push("action",tv_str("configure"))
+        out.push("panel",tv_bool(panel))
+        out.push("comfort",tv_bool(comfort))
+        out.push("hands",tv_bool(hands))
+        out.push("remember",tv_bool(select && tracked_string(q,"focus") != ""))
+        out.push("enter",tv_bool(select && !tracked_flag(q,"stereo") && !tracked_flag(q,"starting")))
+    }
+    out.finish()
+}
+
+priv fn action_session(q: std.json.Value) -> std.json.Value {
+    let phase = tracked_string(q,"phase")
+    let playing = phase == "playing"
+    let replay = phase == "replay"
+    let active = (playing || replay) && !tracked_flag(q,"opening")
+    let live = playing && active
+    let menu = !live || tracked_flag(q,"modal") || tracked_flag(q,"editing")
+    let visible = tracked_flag(q,"focused") && !tracked_flag(q,"hidden")
+    let game = !menu && visible && tracked_flag(q,"ready") && !tracked_flag(q,"listening")
+    let panel = tracked_flag(q,"eyes") && match tracked_string(q,"panel") {
+        "always" => true
+        "off" => false
+        _ => !playing || tracked_flag(q,"modal") || tracked_flag(q,"editing")
+    }
+    let pause = match tracked_string(q,"loss") {
+        "hidden" => playing || replay
+        "blur" => playing && tracked_flag(q,"capturing")
+        "pad" | "pointer" => playing
+        _ => false
+    }
+    let previous = tracked_number(q,"previous")
+    let dt = if previous == 0.0 { 0.0f64 } else { tracked_number(q,"time")-previous }
+    let out = std.json.object()
+    out.push("game",tv_bool(game))
+    out.push("live",tv_bool(live))
+    out.push("active",tv_bool(active))
+    out.push("menu",tv_bool(menu))
+    out.push("panel",tv_bool(panel))
+    out.push("pause",tv_bool(pause))
+    out.push("showBindings",tv_bool(!playing))
+    out.push("loading",tv_bool(phase == "loading"))
+    out.push("openingCamera",tv_bool(phase == "menu" || phase == "loading"))
+    out.push("haptic",tv_bool(playing && visible && !tracked_flag(q,"modal")))
+    out.push("xrInput",tv_bool(tracked_flag(q,"eyes") && (panel || tracked_number(q,"count") > 0.0)))
+    out.push("look",tv_bool(live && tracked_flag(q,"locked")))
+    out.push("ms",tv_num(dt))
+    out.push("elapsed",tv_num(if active { std.num.min(dt*0.001,0.2) } else { 0.0f64 }))
+    out.push("speed",tv_num(if active { tracked_number(q,"speed") } else { 0.0f64 }))
+    out.push("hz",tv_num(if active { tracked_number(q,"hz") } else { 30.0f64 }))
+    out.finish()
+}
+
+priv fn action_paint(q: std.json.Value) -> std.json.Value {
+    let phase = tracked_string(q,"phase")
+    let current = tracked_string(q,"current")
+    let out = std.json.object()
+    out.push("playable",tv_bool(!tracked_flag(q,"pending") || phase != "menu" || tracked_number(q,"waited") >= 1500.0))
+    let tick = tracked_number(q,"time")-tracked_number(q,"alpha")*(1000.0/60.0)
+    out.push("lastTick",if phase == "playing" { tv_num(tick) } else { std.json.Value.Null })
+    out.push("again",tv_bool(tracked_flag(q,"busy") && !tracked_flag(q,"stereo") && phase == "playing" && current == "playing"))
+    out.push("pause",tv_bool(current == "replay" && tracked_number(q,"tick") >= tracked_number(q,"until")))
+    out.finish()
+}
+
+pub fn page_action(q: std.json.Value) -> std.json.Value {
+    match tracked_string(q,"mode") {
+        "cursor" => return action_cursor(q)
+        "valid" => return tv_bool(action_cursor_valid(tracked_string(q,"cursor")))
+        "arm" => return action_arm(q)
+        "drag" => {
+            let .Some(button) = tracked_field(q,"button").as_f64() else { return tv_bool(false) }
+            return tv_bool(tracked_flag(q,"active") && tracked_string(q,"cursor") != "captured" && tracked_field(q,"held").as_f64() == .Some(button))
+        }
+        "motor" => {
+            let hand = tracked_string(q,"hand")
+            return tv_bool(hand == "" || hand == "both" || tracked_number(q,"reached") == 0.0)
+        }
+        "hit" => return tv_bool(action_hit(q,false))
+        "gesture" => return action_headset(q)
+        "xr" => return action_xr(q)
+        "session" => return action_session(q)
+        "paint" => return action_paint(q)
+        "click" => {
+            let kind = tracked_string(q,"type")
+            return tv_bool(tracked_string(q,"phase") == "playing" && !tracked_flag(q,"modal") && !tracked_string(q,"device").starts_with("xr-") &&
+                (kind == "pointerup" || (kind == "pointerdown" && tracked_flag(q,"game") && !tracked_flag(q,"consumed"))))
+        }
+        _ => return .Null
+    }
+}
+
+test "page actions hold and release temporary drag capture" {
+    let d = std.json.Value.parse("{\"mode\":\"cursor\",\"request\":{\"mode\":\"captured\",\"untilRelease\":4}}") catch { _ => { assert false; return } }
+    assert tracked_number(page_action(d),"drag") == 4.0
+    let e = std.json.Value.parse("{\"mode\":\"cursor\",\"request\":{\"mode\":\"captured\",\"untilRelease\":0,\"persist\":true}}") catch { _ => { assert false; return } }
+    assert tracked_string(page_action(e),"error") != ""
+    let arm = std.json.Value.parse("{\"mode\":\"arm\",\"type\":\"keydown\",\"trusted\":true,\"code\":\"Escape\"}") catch { _ => { assert false; return } }
+    assert page_action(arm) is .Null
+}
+
+test "page actions let a modal own controls without stopping simulation" {
+    let q = std.json.Value.parse("{\"mode\":\"session\",\"phase\":\"playing\",\"ready\":true,\"focused\":true,\"modal\":true,\"time\":301,\"previous\":1,\"eyes\":true}") catch { _ => { assert false; return } }
+    let p = page_action(q)
+    assert tracked_flag(p,"active") && tracked_flag(p,"panel") && !tracked_flag(p,"game") && tracked_number(p,"elapsed") == 0.2 && tracked_flag(p,"menu")
+    let e = std.json.Value.parse("{\"mode\":\"click\",\"phase\":\"playing\",\"type\":\"pointerup\",\"consumed\":true}") catch { _ => { assert false; return } }
+    assert page_action(e) is .Bool { value: true }
+}
+
+test "page actions apply the XR gesture deadline and half open bounds" {
+    let q = std.json.Value.parse("{\"mode\":\"gesture\",\"ready\":true,\"trusted\":true,\"supported\":true,\"type\":\"pointerup\",\"x\":4,\"y\":1,\"nodes\":[{\"interactive\":true,\"xr\":\"enter\",\"bounds\":{\"x\":0,\"y\":0,\"width\":4,\"height\":4}}]}") catch { _ => { assert false; return } }
+    assert !tracked_flag(page_action(q),"enter")
+    let e = std.json.Value.parse("{\"mode\":\"gesture\",\"ready\":true,\"trusted\":true,\"age\":4999}") catch { _ => { assert false; return } }
+    assert tracked_flag(page_action(e),"pending")
+}

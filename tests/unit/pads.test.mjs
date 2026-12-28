@@ -15,6 +15,12 @@ function rig(){
     dropPad(index){read.push('drop '+index);return index===this.used}
     rumble(...args){read.push(args);return this.effects}
     rumbleRefused(){read.push('refused')}
+    surfaceIntent(request){
+      const command=JSON.parse(request)
+      assert.equal(command.mode,'motor')
+      assert.equal(command.reached,0)
+      return 'true'
+    }
     acceptHaptics(...args){read.push(args);return JSON.stringify(this.cues??[])}
     hapticsReached(count){read.push('reached '+count)}
     inspectHaptics(){return '{"enabled":true,"last":null}'}
