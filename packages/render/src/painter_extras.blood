@@ -949,44 +949,41 @@ pub fn Painter.enable_presentation_sim(mut t: Painter, mut k: Keeper) fails { Sh
 /// Recompiles `t.module` (with current `t.signals`, `t.wear.has_finer()`, and optional `ScreenGraph` surfaces)
 /// and rebuilds all forward, depth, sky, and shadow caster pipelines & groups.
 fn Painter.rebuild_forward_module(mut t: Painter, mut k: Keeper) fails { ShaderError, pe_gpu_abi.AbiError } {
-    let base = forward_text(ForwardText { detail: t.wear.has_finer(), pictures: !(t.atlas is .None) })?
-    let with_g = match t.extras.screen.programs {
-        .Some(sp) => with_graph_surfaces(base, .Some(sp.graph.clone()))?
-        .None => move base
-    }
-    let lighting = t.signals.link(with_g)?
+    let overrides = t.surface_overrides()
+    let lighting = lit_host(ForwardText { detail: t.wear.has_finer(), tiles: t.signals.feedback, pictures: !(t.atlas is .None) }, t.signals, overrides)?
     let module = k.dev.create_shader_module("visual and forward", linked_text(lighting, TextOptions { lighting: true })?)?
+    let prior = t.module
     t.module = module
     if t.ids is .Some(old_ids) { k.let_go([old_ids.fixed.lease, old_ids.models.lease]) }
     t.ids = .None
     let worn = worn_of(t.reads.view_of())
-    t.surfaces = Surfaces.new(mut k.dev, t.signals, t.module, t.surfaces.absent, t.reads.view_of(), t.crowd)?
-    t.casters = ShadowCast.new(mut k, t.module, t.light, t.frame, t.crowd, worn.view_of())?
+    let surfaces = Surfaces.new(mut k.dev, t.signals, t.module, t.surfaces.absent, t.reads.view_of(), t.crowd)?
+    let casters = ShadowCast.new(mut k, t.module, t.light, t.frame, t.crowd, worn.view_of())?
+    t.surfaces.give_back(mut k)
+    t.casters.give_back(mut k)
+    t.surfaces = move surfaces
+    t.casters = move casters
     let sky = forward_pipeline(mut k.dev, t.signals, t.module, "fullscreen", "sky", .Sky, 0u32, [])?
-    k.let_go([t.sky.1.lease])
+    k.let_go([t.sky.1.lease, t.sky.0.lease])
     let sky_group = drawing(mut k.dev, sky, 0u32, [whole(0u32, t.frame), view(22u32, t.outlook.background), sampler(23u32, t.samplers.tile)])?
     t.sky = (sky, sky_group)
-    let coverage = forward_pipeline(mut k.dev, t.signals, t.module, "scenery", "coverage", .Depth, 0u32, scenery_layout())?
-    let coverage_entries: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, t.frame)]
-    coverage_entries.append_copy(worn)
-    k.let_go([t.coverage.1.lease])
-    t.coverage = (coverage, drawing(mut k.dev, coverage, 0u32, coverage_entries.view_of())?)
-    let solid = forward_pipeline(mut k.dev, t.signals, t.module, "visual_depth", "solid_depth", .Depth, 0u32, crowd_layout())?
-    let solid_entries: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, t.frame)]
-    t.crowd.entries(mut solid_entries)
-    k.let_go([t.solid.1.lease])
-    t.solid = (solid, drawing(mut k.dev, solid, 0u32, solid_entries.view_of())?)
-    if t.pierced is .Some((_, old_pg)) {
-        k.let_go([old_pg.lease])
-        let made = forward_pipeline(mut k.dev, t.signals, t.module, "visual", "coverage", .Depth, 0u32, crowd_layout())?
-        solid_entries.append_copy(worn)
-        t.pierced = .Some((made, drawing(mut k.dev, made, 0u32, solid_entries.view_of())?))
-    }
+    let depth = ForwardDepth.new(mut k, t.signals, t.module, t.light, t.frame, t.crowd, worn, t.wear)?
+    k.let_go([t.coverage.1.lease, t.coverage.0.lease, t.solid.1.lease, t.solid.0.lease])
+    if t.pierced is .Some((old_p, old_pg)) { k.let_go([old_pg.lease, old_p.lease]) }
+    t.coverage = depth.coverage
+    t.solid = depth.solid
+    t.pierced = depth.pierced
     if !t.scene.is_empty() {
-        t.scene[0u64].pierced = forward_pipeline(mut k.dev, t.signals, t.module, "visual", "coverage", .Depth, 0u32, crowd_layout())?
-        t.scene[0u64].lit.clear()
-        t.scene[0u64].unbind(mut k)
+        let wanted = t.scene[0u64].active_surface_programs()
+        let pierced = forward_pipeline(mut k.dev, t.signals, t.module, "visual", "coverage", .Depth, 0u32, crowd_layout())?
+        t.scene[0u64].release_forward(mut k)
+        t.scene[0u64].pierced = pierced
+        t.admit_opening_surfaces(mut k, wanted)?
+        if !t.scene[0u64].wear.is_empty() {
+            let _ = t.scene[0u64].wear[0u64].programs.change_graph(mut k, move overrides)?
+        }
     }
+    k.let_go([prior.lease])
 }
 
 /// Packs one morph-target header + target weight row matching `main.wgsl::model_deltas` & `piece_poses.blood`.
@@ -1219,9 +1216,12 @@ fn PainterClear.prepare(
         let own: Option<ClearProgram> = m.clear[i]
         if own is .Some(c) {
             if c.absent & ~absent != 0u32 {
-                let _ = c.unbound(mut k, true)
                 let left = c.absent & absent
-                own = .Some(ClearProgram { absent: left, pipeline: make_clear_pipeline(mut k.dev, module, CLEAR_ENTRY_NAMES[i], left)? })
+                let pipeline = make_clear_pipeline(mut k.dev, module, CLEAR_ENTRY_NAMES[i], left)?
+                let _ = c.unbound(mut k, true)
+                k.let_go([c.pipeline.lease])
+                own = .Some(ClearProgram { absent: left, pipeline })
+                m.clear[i] = own
             }
         } else {
             own = .Some(ClearProgram { absent, pipeline: make_clear_pipeline(mut k.dev, module, CLEAR_ENTRY_NAMES[i], absent)? })
@@ -1478,23 +1478,45 @@ pub fn Painter.clear_storm(mut t: Painter) { t.extras.storm.active = false }
 /// - Compiles and fits all whole-picture `ScreenPrograms` passes over `t.canvas.composed`.
 /// - Rebinds temporal (`together`) and spatial (`alone`) resolve passes to read `ScreenPrograms.result`.
 pub fn Painter.set_screen_graph(mut t: Painter, mut k: Keeper, move graph: world.ScreenGraph, native_timing: bool = false) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
-    let has_mats = !graph.materials.is_empty()
-    let sp = ScreenPrograms.new(mut k, move graph)?
-    sp.native_timing = native_timing
-    sp.fit(mut k, t.drawn, t.frame, t.canvas.composed)?
+    let changed = !graph.materials.is_empty()
+    let former = std.mem.replace(mut t.extras.screen.programs, Option<ScreenPrograms>.None)
+    if former is .Some(old) {
+        changed = old.graph.material_shaders_changed(graph)
+        // A new default or actor list does not change shader code, the image plan or profiling.
+        if !changed && !old.graph.pass_shaders_changed(graph) && old.graph.budget == graph.budget
+            && old.graph.dedicated == graph.dedicated && old.native_timing == native_timing {
+            old.graph = move graph
+            t.extras.screen.programs = .Some(move old)
+            return
+        }
+        t.extras.screen.programs = .Some(move old)
+    }
+    let sp = ScreenPrograms.fitted(mut k, move graph, native_timing, t.drawn, t.frame, t.canvas.composed)?
+    let _ = t.remove_screen_programs(mut k)
     t.extras.screen.programs = .Some(move sp)
-    if has_mats { t.rebuild_forward_module(mut k)? }
+    if changed { t.rebuild_forward_module(mut k)? }
     t.rebind_resolve_source(mut k)?
+}
+
+/// Only the surface overrides link into game material modules. Frame uniforms
+/// and whole-picture passes stay with the installed screen graph.
+fn Painter.surface_overrides(t: Painter) -> Option<world.ScreenGraph> {
+    let .Some(sp) = t.extras.screen.programs else { return .None }
+    if sp.graph.materials.is_empty() { return .None }
+    .Some(sp.graph.clone_graph())
+}
+
+priv fn Painter.remove_screen_programs(mut t: Painter, mut k: Keeper) -> bool {
+    let former = std.mem.replace(mut t.extras.screen.programs, Option<ScreenPrograms>.None)
+    let .Some(sp) = move former else { return false }
+    let had_mats = !sp.graph.materials.is_empty()
+    sp.give_back(mut k)
+    had_mats
 }
 
 /// Removes any active `world.ScreenGraph` and rebinds resolve passes back to `t.canvas.composed`.
 pub fn Painter.clear_screen_graph(mut t: Painter, mut k: Keeper) fails { ShaderError, pe_gpu_abi.AbiError } {
-    let had_mats = match t.extras.screen.programs {
-        .Some(sp) => !sp.graph.materials.is_empty()
-        .None => false
-    }
-    t.extras.screen.programs = .None
-    if had_mats { t.rebuild_forward_module(mut k)? }
+    if t.remove_screen_programs(mut k) { t.rebuild_forward_module(mut k)? }
     t.rebind_resolve_source(mut k)?
 }
 

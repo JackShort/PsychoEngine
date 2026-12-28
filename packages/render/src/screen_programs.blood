@@ -99,6 +99,7 @@ pub struct ScreenPrograms {
     /// None where the picture is larger than the graph's budget. Then nothing of it runs.
     pub plan: Option<world.GraphPlan>
     items: Vec<ScreenProgram>
+    modules: Vec<pe_gpu_abi.ShaderModule>
     images: Vec<pe_gpu_abi.Image>
     views: Vec<pe_gpu_abi.ImageView>
     groups: Vec<pe_gpu_abi.BindGroup>
@@ -110,16 +111,28 @@ pub struct ScreenPrograms {
 
 pub fn ScreenPrograms.new(mut k: Keeper, move graph: world.ScreenGraph) -> ScreenPrograms fails { ShaderError, pe_gpu_abi.AbiError } {
     let items: Vec<ScreenProgram> = []
+    let modules = Vec.new<pe_gpu_abi.ShaderModule>()
     for i in 0u64..graph.passes.len() {
         let module = k.dev.create_shader_module(graph.passes[i].id, linked_text(graph.passes[i].wgsl(i), TextOptions {})?)?
+        modules.push(module)
         items.push(if graph.passes[i].stage == .Compute { .Kernel(k.dev.create_compute_pipeline(0u32, module, "invoke", false)?) } else { .Pixel(covering(mut k.dev, module, "post", HDR)?) })
     }
-    ScreenPrograms { graph: move graph, plan: .None, items: move items, images: [], views: [], groups: [] }
+    ScreenPrograms { graph: move graph, plan: .None, items: move items, modules: move modules, images: [], views: [], groups: [] }
 }
 
-/// Makes the images for a picture of this size. `frame` is the frame block that the passes of the
-/// screen read, and `picture` what they start from.
-pub fn ScreenPrograms.fit(mut s: ScreenPrograms, mut k: Keeper, size: [u32; 2], frame: pe_gpu_abi.Buffer, picture: pe_gpu_abi.ImageView) fails { KeepError, pe_gpu_abi.AbiError } {
+fn ScreenPrograms.fitted(
+    mut k: Keeper, move graph: world.ScreenGraph, native_timing: bool,
+    size: [u32; 2], frame: pe_gpu_abi.Buffer, picture: pe_gpu_abi.ImageView
+) -> ScreenPrograms fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    let sp = ScreenPrograms.new(mut k, move graph)?
+    sp.native_timing = native_timing
+    sp.fit(mut k, size, frame, picture) catch {
+        e => { sp.give_back(mut k); fail e }
+    }
+    move sp
+}
+
+priv fn ScreenPrograms.release_targets(mut s: ScreenPrograms, mut k: Keeper) {
     for i in 0u64..s.images.len() { k.release(.Rest, s.images[i]) }
     k.let_go([v.lease for v in s.views].view_of())
     k.let_go([g.lease for g in s.groups].view_of())
@@ -129,6 +142,26 @@ pub fn ScreenPrograms.fit(mut s: ScreenPrograms, mut k: Keeper, size: [u32; 2], 
     s.times.clear()
     s.labels.clear()
     s.plan = .None
+}
+
+/// A graph replacement also gives back the old pipeline and shader per pass.
+fn ScreenPrograms.give_back(mut s: ScreenPrograms, mut k: Keeper) {
+    s.release_targets(mut k)
+    for item in s.items {
+        match item {
+            .Kernel(p) => k.let_go([p.lease])
+            .Pixel(p) => k.let_go([p.lease])
+        }
+    }
+    k.let_go([m.lease for m in s.modules].view_of())
+    s.items.clear()
+    s.modules.clear()
+}
+
+/// Makes the images for a picture of this size. `frame` is the frame block that the passes of the
+/// screen read, and `picture` what they start from.
+pub fn ScreenPrograms.fit(mut s: ScreenPrograms, mut k: Keeper, size: [u32; 2], frame: pe_gpu_abi.Buffer, picture: pe_gpu_abi.ImageView) fails { KeepError, pe_gpu_abi.AbiError } {
+    s.release_targets(mut k)
     if !s.graph.within_profile(size[0u64], size[1u64]) { return }
     let plan = s.graph.schedule(size[0u64], size[1u64])
     for i in 0u32..plan.physical_count {

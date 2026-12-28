@@ -578,6 +578,316 @@ test "painter parity: storm encodes all 10 real WGSL passes across PreCompute, S
 // 9. Custom Whole-Picture Screen Programs (`screen_programs.blood`)
 // ---------------------------------------------------------------------------
 
+priv fn forward_test_picture() -> Picture {
+    let box = Placed { mesh: 0u32, place: pe_math.Mat4.identity(), tag: 1u32, look: Look {} }
+    parity_picture(64u32, 32u32, Models { meshes: [parity_box_mesh()], placed: [box] })
+}
+
+priv fn surface_graph(with_material: bool) -> world.ScreenGraph {
+    let graph = world.ScreenGraph {
+        version: 1u32
+        budget: world.GraphBudget { width: 512u32, height: 512u32, bytes: 16_777_216u64, operations_per_pixel: 256u32 }
+    }
+    if with_material {
+        graph.materials.push(world.GraphMaterial {
+            id: "pulse", entities: ["hero"], params: [0.2f32, 0.4f32, 0.6f32, 0.8f32]
+            source: "return SurfaceOutput(p.params.rgb, p.params.w, p.metallic, vec3f(0.));"
+        })
+    }
+    graph.passes.push(world.GraphPass {
+        id: "grade", stage: .Post, inputs: ["scene"], output: "graded"
+        params: [1.1f32, 1.0f32, 0.9f32, 1.0f32], source: "return p.color * p.params.rgb;"
+    })
+    move graph
+}
+
+test "a material graph renews the opaque and transparent programs admitted at open" {
+    let p = forward_test_picture()
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let t = Painter.new(mut k, p, PainterOptions {})?
+    t.let_models_move(mut k, p.models)?
+    let wanted = SurfaceKindSet.one(.Solid).union(SurfaceKindSet.one(.Sheer)).union(SurfaceKindSet.one(.Blend))
+    t.admit_opening_surfaces(mut k, wanted)?
+    let lit = t.scene[0u64].lit[0u64].pipeline
+    let .Some(sheer) = t.scene[0u64].clear[0u64] else { assert false; return }
+    let .Some(blend) = t.scene[0u64].clear[1u64] else { assert false; return }
+    let old = t.module
+    let .Some(late) = t.prepare_surface_program(mut k, SurfaceKind.Hair.index().to_u32())? else { assert false; return }
+    t.set_screen_graph(mut k, surface_graph(true))?
+    assert t.module != old
+    let .Some(now) = t.scene[0u64].clear[1u64] else { assert false; return }
+    assert now.pipeline != blend.pipeline
+    t.admit_surface_program(mut k, late)
+    assert t.scene[0u64].active_surface_programs() == wanted
+    let _ = t.draw(mut k, p, Onset { cut: true })?
+    k.sent(1u64)
+    k.finished(1u64)
+    for lease in [old.lease, lit.lease, sheer.pipeline.lease, blend.pipeline.lease, late.pipeline.lease] {
+        assert !k.dev.leases.is_live(lease)
+    }
+    assert k.dev.leases.is_live(now.pipeline.lease)
+}
+
+test "replacing a material graph with a graph without overrides restores the standard module" {
+    let p = forward_test_picture()
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let t = Painter.new(mut k, p, PainterOptions {})?
+    t.set_screen_graph(mut k, surface_graph(true))?
+    let customized = t.module
+    t.set_screen_graph(mut k, surface_graph(false))?
+    assert t.module != customized
+    let standard = t.module
+    t.clear_screen_graph(mut k)?
+    assert t.module == standard
+}
+
+test "repeated forward module changes release superseded pipeline and binding leases" {
+    let p = forward_test_picture()
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let t = Painter.new(mut k, p, PainterOptions {})?
+    t.let_models_move(mut k, p.models)?
+    t.admit_opening_surfaces(mut k, SurfaceKindSet.models())?
+    let steady = k.dev.leases.live_count()
+    for n in 1u64..7u64 {
+        let old = t.module
+        let depth = t.scene[0u64].pierced
+        let cast = t.casters.scenery[0u64]
+        let ground = t.surfaces.scenery
+        t.rebuild_forward_module(mut k)?
+        let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        k.sent(n)
+        k.finished(n)
+        for lease in [old.lease, depth.lease, cast.lease, ground.lease] {
+            assert !k.dev.leases.is_live(lease)
+        }
+        assert k.dev.leases.is_live(t.module.lease)
+        if n == 1u64 { steady = k.dev.leases.live_count() }
+        assert k.dev.leases.live_count() == steady
+        assert k.dev.leases.retired_count() == 0u64
+    }
+}
+
+test "removing a screen pass returns its scratch images and programs" {
+    let p = forward_test_picture()
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let t = Painter.new(mut k, p, PainterOptions {})?
+    let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    k.sent(1u64)
+    k.finished(1u64)
+    let bytes = k.total()
+    let resources = k.dev.leases.live_count()
+    for n in 2u64..7u64 {
+        let graph = surface_graph(false)
+        graph.check()?
+        t.set_screen_graph(mut k, move graph)?
+        assert t.resolved_source_view().id != t.canvas.composed.id
+        let former = t.resolved_source_view()
+        let revised = surface_graph(false)
+        revised.passes[0u64].source = "return p.color;"
+        revised.check()?
+        t.set_screen_graph(mut k, move revised)?
+        let current = t.resolved_source_view()
+        assert current.id != former.id
+        t.clear_screen_graph(mut k)?
+        assert t.resolved_source_view().id == t.canvas.composed.id
+        let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        k.sent(n)
+        k.finished(n)
+        assert !k.dev.leases.is_live(former.lease)
+        assert !k.dev.leases.is_live(current.lease)
+        assert k.total() == bytes
+        assert k.dev.leases.live_count() == resources
+    }
+}
+
+test "changing screen uniforms and target actors keeps the forward module and pass image" {
+    let p = forward_test_picture()
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let t = Painter.new(mut k, p, PainterOptions {})?
+    t.set_screen_graph(mut k, surface_graph(true))?
+    let module = t.module
+    let image = t.resolved_source_view()
+    let graph = surface_graph(true)
+    graph.materials[0u64].params = [0.4f32, 0.3f32, 0.2f32, 0.1f32]
+    graph.materials[0u64].entities = ["another"]
+    graph.passes[0u64].params = [1.2f32, 0.7f32, 0.6f32, 0.3f32]
+    t.set_screen_graph(mut k, move graph)?
+    assert t.module == module
+    assert t.resolved_source_view() == image
+    let .Some(sp) = t.extras.screen.programs else { assert false; return }
+    assert sp.graph.materials[0u64].entities[0u64] == "another"
+    assert sp.graph.passes[0u64].params[0u64] == 1.2f32
+}
+
+/// Count the modules in the actual GPU stream. The labels alone do not say
+/// whether a game material was linked with the world surface code.
+priv fn linked_graph_modules(d: pe_gpu_abi.GpuDevice, prefix: str, code: str) -> u32 {
+    let result = 0u32
+    let at = 0u64
+    while at < d.stream.cmds.len() {
+        let head = d.stream.cmds[at]
+        let words = (head >> 16u32).to_u64()
+        if words == 0u64 { break }
+        if (head & 0xffffu32) == pe_gpu_abi.OP_CREATE_SHADER_MODULE
+            && std.text.starts_with(stream_text(d, at, 4u64), prefix)
+            && (code.is_empty() || std.text.contains(stream_text(d, at, 2u64), code)) {
+            result += 1u32
+        }
+        at += words
+    }
+    result
+}
+
+test "an installed material graph reaches game shaders worn later" {
+    let p = forward_test_picture()
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let t = Painter.new(mut k, p, PainterOptions {})?
+    t.let_models_move(mut k, p.models)?
+    let graph = surface_graph(true)
+    let code = graph.materials[0u64].source.clone()
+    let digest = world.graph_materials_digest(.Some(graph.clone_graph()))
+    t.set_screen_graph(mut k, move graph)?
+    t.take_materials(mut k, small_materials(), "", MaterialSetup {})?
+    assert linked_graph_modules(k.dev, "visual and forward", code) == 1u32
+    assert linked_graph_modules(k.dev, "custom gbuf ", code) > 0u32
+    assert linked_graph_modules(k.dev, "custom material ", code) > 0u32
+    assert t.scene[0u64].wear[0u64].programs.env.graph == digest
+}
+
+test "game shaders follow graph additions changes and removal" {
+    let p = forward_test_picture()
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let t = Painter.new(mut k, p, PainterOptions {})?
+    t.let_models_move(mut k, p.models)?
+    t.take_materials(mut k, small_materials(), "", MaterialSetup {})?
+    let plain = t.scene[0u64].wear[0u64].programs.program(2u32, .Model)
+    assert plain is .Some(_)
+    let graph = surface_graph(true)
+    let code = graph.materials[0u64].source.clone()
+    t.set_screen_graph(mut k, move graph)?
+    let painted = t.scene[0u64].wear[0u64].programs.program(2u32, .Model)
+    assert painted is .Some(_) && painted != plain
+    assert linked_graph_modules(k.dev, "custom ", code) > 0u32
+    let generation = t.scene[0u64].wear[0u64].programs.generation
+    let values = surface_graph(true)
+    values.materials[0u64].params[2u64] = 0.0f32
+    t.set_screen_graph(mut k, move values)?
+    assert t.scene[0u64].wear[0u64].programs.generation == generation
+    let changed = surface_graph(true)
+    let next = "return SurfaceOutput(p.base, p.roughness, p.metallic, vec3f(0.));"
+    changed.materials[0u64].source = next.clone()
+    t.set_screen_graph(mut k, move changed)?
+    assert t.scene[0u64].wear[0u64].programs.program(2u32, .Model) != painted
+    assert linked_graph_modules(k.dev, "custom ", next) > 0u32
+    t.set_screen_graph(mut k, surface_graph(false))?
+    assert t.scene[0u64].wear[0u64].programs.program(2u32, .Model) == plain
+    t.set_screen_graph(mut k, surface_graph(true))?
+    assert t.scene[0u64].wear[0u64].programs.program(2u32, .Model) == painted
+    t.clear_screen_graph(mut k)?
+    assert t.scene[0u64].wear[0u64].programs.program(2u32, .Model) == plain
+    assert t.scene[0u64].wear[0u64].programs.env.graph == world.graph_materials_digest(.None)
+}
+
+test "the first forward module already owns the installed material graph" {
+    let p = forward_test_picture()
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let graph = surface_graph(true)
+    let code = graph.materials[0u64].source.clone()
+    let t = Painter.over(mut k, p, PainterOptions {}, p.traced(), .None, .Some(move graph), true)?
+    let _ = t.let_models_move(mut k, p.models)?
+    let wanted = SurfaceKindSet.one(.Blend)
+    t.admit_opening_surfaces(mut k, wanted)?
+    t.take_materials(mut k, small_materials(), "", MaterialSetup {})?
+    assert linked_graph_modules(k.dev, "visual and forward", "") == 1u32
+    assert linked_graph_modules(k.dev, "visual and forward", code) == 1u32
+    assert linked_graph_modules(k.dev, "custom material ", code) > 0u32
+    assert linked_graph_modules(k.dev, "custom gbuf ", code) > 0u32
+    assert linked_graph_modules(k.dev, "grade", "") == 1u32
+    let .Some(installed) = t.extras.screen.programs else { assert false; return }
+    assert installed.native_timing
+    assert t.resolved_source_view().id != t.canvas.composed.id
+    let .Some(blend) = t.scene[0u64].clear[1u64] else { assert false; return }
+    let module = t.module
+    let _ = t.draw(mut k, p, Onset { cut: true })?
+    k.sent(1u64)
+    k.finished(1u64)
+    assert k.dev.leases.is_live(blend.pipeline.lease)
+    t.clear_screen_graph(mut k)?
+    assert t.module != module
+    assert t.resolved_source_view().id == t.canvas.composed.id
+    let _ = t.draw(mut k, p, Onset {})?
+    k.sent(2u64)
+    k.finished(2u64)
+    assert !k.dev.leases.is_live(blend.pipeline.lease)
+}
+
+priv fn group_has_binding(d: pe_gpu_abi.GpuDevice, group: pe_gpu_abi.BindGroup, slot: u32) -> bool {
+    let at = 0u64
+    while at < d.stream.cmds.len() {
+        let head = d.stream.cmds[at]
+        let words = (head >> 16u32).to_u64()
+        if words == 0u64 { break }
+        if (head & 0xffffu32) == pe_gpu_abi.OP_CREATE_BIND_GROUP && d.stream.cmds[at + 1u64] == group.id {
+            for i in 0u64..d.stream.cmds[at + 5u64].to_u64() {
+                if d.stream.cmds[at + 6u64 + i * 5u64] == slot { return true }
+            }
+            return false
+        }
+        at += words
+    }
+    false
+}
+
+test "forward shader renewal preserves tiled depth bindings and the feedback target" {
+    let p = forward_test_picture()
+    p.tier = .Standard
+    let layer = art.MaterialLayer.default_slot(0u32, "wall", art.MAT_FLAG_MODEL)
+    layer.virtual_edge = .Some(4096u32)
+    p.textures = Textures { format: .Bc7, all: [Texture {
+        layer: move layer, shared: false, pending: true, packet: [], mean: pe_math.Vec3.zero()
+    }] }
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let t = Painter.new(mut k, p, PainterOptions {})?
+    assert t.signals.feedback
+    for i in 0u32..3u32 {
+        if i == 1u32 { t.set_screen_graph(mut k, surface_graph(true))? }
+        if i == 2u32 { t.clear_screen_graph(mut k)? }
+        assert group_has_binding(k.dev, t.coverage.1, 29u32)
+        assert group_has_binding(k.dev, t.solid.1, 29u32)
+        assert group_has_binding(k.dev, t.solid.1, 42u32)
+        assert t.feedback_view is .Some(_)
+    }
+}
+
+test "replacing the scene material library retires its warm shaders and pipelines" {
+    let p = forward_test_picture()
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let t = Painter.new(mut k, p, PainterOptions {})?
+    t.let_models_move(mut k, p.models)?
+    t.set_screen_graph(mut k, surface_graph(true))?
+    let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    k.sent(1u64)
+    k.finished(1u64)
+    let steady = k.dev.leases.live_count()
+    let bytes = k.total()
+    for n in 2u64..5u64 {
+        t.take_materials(mut k, small_materials(), "", MaterialSetup {})?
+        let .Some(first) = t.scene[0u64].wear[0u64].programs.program(2u32, .Model) else { assert false; return }
+        t.take_materials(mut k, small_materials(), "", MaterialSetup {})?
+        let .Some(second) = t.scene[0u64].wear[0u64].programs.program(2u32, .Model) else { assert false; return }
+        assert first != second
+        t.take_materials(mut k, world.MaterialLibrary {}, "", MaterialSetup {})?
+        assert t.scene[0u64].wear.is_empty()
+        let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        k.sent(n)
+        k.finished(n)
+        assert !k.dev.leases.is_live(first.lease)
+        assert !k.dev.leases.is_live(second.lease)
+        assert k.dev.leases.live_count() == steady
+        assert k.total() == bytes
+    }
+}
+
 test "painter parity: custom ScreenGraph injects material overrides, executes post/compute passes, and feeds resolve" {
     let p = parity_picture(64u32, 32u32, Models.none())
     let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)

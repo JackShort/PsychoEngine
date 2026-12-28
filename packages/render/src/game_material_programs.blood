@@ -548,6 +548,21 @@ priv fn MaterialShelf.put(mut s: MaterialShelf, move one: MaterialStock) -> u32 
     at
 }
 
+priv fn MaterialStock.give_back(s: MaterialStock, mut k: Keeper) {
+    if s.used == 0u64 { return }
+    let leases: Vec<gpu.ResourceId> = [s.module.lease]
+    if s.noting is .Some(m) { leases.push(m.lease) }
+    for i in 0u64..s.made.len() { if s.made[i] is .Some(p) { leases.push(p.lease) } }
+    for i in 0u64..s.tagged.len() { leases.push(s.tagged[i].2.lease) }
+    k.let_go(leases.view_of())
+}
+
+/// Replacing an entire library discards both caches, including warm programs.
+fn MaterialPrograms.give_back(p: MaterialPrograms, mut k: Keeper) {
+    for i in 0u64..p.thin.stock.len() { p.thin.stock[i].give_back(mut k) }
+    for i in 0u64..p.lit.stock.len() { p.lit.stock[i].give_back(mut k) }
+}
+
 /// Gives the oldest ones back that nothing uses, until as many are left as may stay.
 priv fn MaterialShelf.trim(mut s: MaterialShelf, mut k: Keeper, pinned: [bool]) {
     while s.len() > KEPT_SHADERS {
@@ -558,11 +573,7 @@ priv fn MaterialShelf.trim(mut s: MaterialShelf, mut k: Keeper, pinned: [bool]) 
             oldest = .Some(i)
         }
         let .Some(o) = oldest else { return }
-        let leases: Vec<gpu.ResourceId> = [s.stock[o].module.lease]
-        if s.stock[o].noting is .Some(m) { leases.push(m.lease) }
-        for i in 0u64..s.stock[o].made.len() { if s.stock[o].made[i] is .Some(p) { leases.push(p.lease) } }
-        for i in 0u64..s.stock[o].tagged.len() { leases.push(s.stock[o].tagged[i].2.lease) }
-        k.let_go(leases.view_of())
+        s.stock[o].give_back(mut k)
         s.stock[o].used = 0u64
         s.stock[o].text = ""
         s.stock[o].made.clear()
