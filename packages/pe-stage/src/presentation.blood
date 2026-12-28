@@ -7,6 +7,7 @@ pub struct StageMotion {
     live: Vec<pe_cloth.LiveSurfaces> = []
     // #endif pe-cloth
     bindings: Vec<pe_render.VertexMotion> = []
+    begin: Option<bool> = .None
 }
 
 @inline(never)
@@ -45,16 +46,160 @@ pub fn StageMotion.write_report(m: StageMotion, mut w: std.json.Writer) {
 
 @inline(never)
 pub fn StageMotion.present(mut m: StageMotion, mut painter: pe_render.Painter, mut k: pe_render.Keeper, a: world.Arcade,
-    picture: pe_render.Picture, tick: u32, cut: bool, reset: bool = false, advance: bool = false) -> Result<(),str> {
+    picture: pe_render.Picture, tick: u32, cut: bool, alpha: f32, advance: bool = false) -> Result<(),str> {
     // #if pe-cloth
     if m.active() && !painter.scene.is_empty() && !painter.scene[0u64].living.is_empty() {
+        let entered = if a.runtime.levels is .Some(lv) { lv.entered_tick } else { 0u32 }
         let clock = pe_cloth.PresentationTime {
             tick, seconds: picture.lens.seconds, wind: picture.now.weather.x, cut,
             origin: pe_render.scene_origin(a).truncate(), strands: painter.show_strands(picture),
-            reset, advance, film: picture.lens.film is .Some(_)
+            reset: m.begin ?? false, advance, film: m.begin is .Some(_)
+            step: if m.begin is .Some(_) { .Some(alpha/world.HZ.to_f32()) } else { .None }
+            seconds_in_level: std.u32.saturating_sub(tick,entered).to_f32()/world.HZ.to_f32()
         }
         m.live[0u64].present(mut painter.scene[0u64].living[0u64],mut k,a,clock)?
     }
     // #endif pe-cloth
     .Ok(())
+}
+
+/// A frame can be requested out of order or through a second shutter pass.
+/// At most 64 moments or 64 MiB remain beyond the current exposure.
+@derive(Copy, Eq)
+pub struct FilmPath { pub shot: u32, pub first: u32 }
+
+struct HeldMoment {
+    path: FilmPath
+    tick: u32
+    used: u64
+    bytes: u64 = 0u64
+    particles: Vec<pe_render.ParticleMoment> = []
+    // #if pe-cloth
+    models: Vec<pe_cloth.SurfaceFrame> = []
+    // #endif pe-cloth
+}
+
+pub struct StageLead {
+    held: Vec<HeldMoment> = []
+    at: Option<(FilmPath,u32)> = .None
+    opened: FilmPath = FilmPath { shot:0u32, first:0u32 }
+    epoch: u64 = 0u64
+    bytes: u64 = 0u64
+}
+
+pub fn RunningScene.simulates(s: RunningScene) -> bool {
+    s.motion.active() || s.painter.remembers_particles()
+}
+
+fn StageLead.remove(mut h: StageLead, mut k: pe_render.Keeper, index: u64) {
+    if index >= h.held.len() { return }
+    h.bytes -= h.held[index].bytes
+    for p in h.held[index].particles { p.leave(mut k) }
+    let .Ok(last) = (try h.held.pop()) else { return }
+    if index < h.held.len() { h.held[index] = move last }
+}
+
+pub fn StageLead.open(mut h: StageLead, mut k: pe_render.Keeper, path: FilmPath, afresh: bool) {
+    h.opened = path
+    h.epoch += 1u64
+    if afresh {
+        while !h.held.is_empty() { h.remove(mut k,h.held.len()-1u64) }
+        h.at = .None
+    }
+}
+
+/// Last retained tick at or before the target. The caller fills only the
+/// gaps between those ticks and the preceding target of this exposure.
+pub fn StageLead.start(mut h: StageLead, tick: u32) -> i32 {
+    let best = h.opened.first.to_i32()-1i32
+    let slot = h.held.len()
+    for i in 0u64..h.held.len() {
+        if h.held[i].path != h.opened || h.held[i].tick > tick { continue }
+        if h.held[i].tick.to_i32() > best { best=h.held[i].tick.to_i32(); slot=i }
+    }
+    if slot < h.held.len() { h.held[slot].used=h.epoch }
+    best
+}
+
+priv fn StageLead.hold(mut h: StageLead, mut k: pe_render.Keeper, m: StageMotion, painter: pe_render.Painter,
+                        path: FilmPath, tick: u32, keep: bool, filming: bool) -> Result<(),str> {
+    h.at = .Some((path,tick))
+    if !keep && (!filming || (tick-path.first)%64u32 != 0u32) { return .Ok(()) }
+    let now = HeldMoment { path,tick,used:if keep { h.epoch } else { h.epoch-1u64 } }
+    // #if pe-cloth
+    if m.active() {
+        let snap = m.live[0u64].hold()
+        now.bytes += snap.bytes
+        now.models.push(move snap)
+    }
+    // #endif pe-cloth
+    if painter.hold_particles(mut k)? is .Some(gpu) {
+        now.bytes += gpu.bytes
+        now.particles.push(move gpu)
+    }
+    let at = 0u64
+    while at < h.held.len() {
+        if !filming || (h.held[at].path == path && h.held[at].tick == tick) { h.remove(mut k,at) }
+        else { at+=1u64 }
+    }
+    h.bytes += now.bytes
+    h.held.push(move now)
+    while h.held.len() > 64u64 || h.bytes > 67108864u64 {
+        let old = h.epoch
+        let slot = h.held.len()
+        for i in 0u64..h.held.len() {
+            if h.held[i].used < old { old=h.held[i].used; slot=i }
+        }
+        if slot == h.held.len() { break }
+        h.remove(mut k,slot)
+    }
+    .Ok(())
+}
+
+/// Return to the exact tick before this exposure. Only consecutive
+/// preparation steps may consume the simulation already on the device.
+pub fn RunningScene.from_lead(mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade,
+                               path: FilmPath, advance: bool) -> Result<(),str> {
+    let previous = s.lead.at.take()
+    s.motion.begin = .Some(s.ticks<=path.first)
+    if s.ticks<=path.first { return .Ok(()) }
+    if advance && previous == .Some((path,s.ticks-1u32)) { return .Ok(()) }
+    for h in s.lead.held {
+        if h.path != path || h.tick != s.ticks-1u32 { continue }
+        // #if pe-cloth
+        if s.motion.active() {
+            if h.models.is_empty() { return .Err("no film models at the previous tick") }
+            s.motion.live[0u64].resume(h.models[0u64])?
+        }
+        // #endif pe-cloth
+        let epoch = if a.runtime.levels is .Some(v) { v.transitions } else { 0u32 }
+        for bank in h.particles { s.painter.restore_particles(mut k,bank,epoch)? }
+        return .Ok(())
+    }
+    .Err("cloth, hair and particles were not simulated to tick ${s.ticks-1u32}")
+}
+
+priv fn RunningScene.advance_shown(mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, path: FilmPath, keep: bool,
+                                    filming: bool) -> Result<(),str> {
+    if !s.painter.scene.is_empty() {
+        s.painter.scene[0u64].step_living(a.poses,1.0f32,s.picture.lens.seconds,true)
+    }
+    s.motion.present(mut s.painter,mut k,a,s.picture,s.ticks,true,1.0f32,true)?
+    s.sample_particles(mut k,a,1.0f32,s.motion.begin)?
+    s.painter.advance_particles(mut k,s.picture)?
+    s.lead.hold(mut k,s.motion,s.painter,path,s.ticks,keep,filming)
+}
+
+pub fn RunningScene.advance_film(mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, path: FilmPath, keep: bool,
+                                  filming: bool = true) -> Result<(),str> {
+    s.from_lead(mut k,a,path,true)?
+    let result = if s.directives.actors is .Some(layers) {
+        let sample = layered_picture(a,layers,1.0f32)?
+        s.refresh_layer(sample.view_of()[0u64])
+        let shown = s.advance_shown(mut k,sample.view_of()[0u64],path,keep,filming)
+        s.refresh_layer(a)
+        move shown
+    } else { s.advance_shown(mut k,a,path,keep,filming) }
+    s.motion.begin = .None
+    move result
 }

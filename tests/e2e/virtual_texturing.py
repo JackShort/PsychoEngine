@@ -565,7 +565,7 @@ def live_swap(c, state, out):
         call("runtime.close", "close", instance=instance)
 
 
-def film(engine, out):
+def flag_frames(engine, out, jobs, **render):
     """Cloth goes through every tick before an exposure, and the exposure loads its own tiles."""
     shots = {}
     for edge in (EDGE, 512):
@@ -589,10 +589,10 @@ def film(engine, out):
         source = dict(build=build_, recording=c("run.recording", run=run)["recording"], width=640, height=360, preset="review",
                       temporal=2, spatial=1, warmup=1, outputs=["png"], passes=["objectId"],
                       sequence=dict(version=1, title="Flag", sensorMm=36, aspect=[16, 9], fps=[60, 1], shots=[shot]))
-        for key, frames in ("both", [20, 80]), ("alone", [80]), ("traced", [80]):
+        for key, frames in jobs:
             trace = dict(pathTrace=dict(samples=16, bounces=2, denoise=True)) if key == "traced" else {}
             plan = c("film.plan", **source, **trace, frames=frames, requestKey="plan-" + key)["id"]
-            job = c("film.render", plan=plan, requestKey="render-" + key)["id"]
+            job = c("film.render", plan=plan, **render, requestKey="render-" + key)["id"]
             result = c("job.wait", job=job, timeoutMs=300000)
             assert result["state"] == "succeeded", str(result)[:1300]
             assert c("film.verify", plan=plan)["valid"]
@@ -602,14 +602,13 @@ def film(engine, out):
                     png=(folder / "png" / (name + ".png")).read_bytes(),
                     shape=(folder / "passes/objectId" / (name + ".exr")).read_bytes(),
                     report=json.loads((folder / "frames" / (name + ".json")).read_text())["reports"]["beauty"])
+    return shots
+
+
+def check_flag(shots, out):
     for edge in (EDGE, 512):
         assert shots[edge, "both", 80]["png"] == shots[edge, "alone", 80]["png"], ("alone", edge)
         assert shots[edge, "both", 20]["shape"] != shots[edge, "both", 80]["shape"], ("the cloth hangs still", edge)
-        traced = shots[edge, "traced", 80]
-        assert traced["shape"] == shots[edge, "both", 80]["shape"], ("the traced cloth hangs elsewhere", edge)
-        assert traced["report"]["simulation"]["ticks"], traced["report"]
-    tiles = shots[EDGE, "traced", 80]["report"]["virtualTiles"]
-    assert all(t["settled"] and t["tiles"] and not t["blurredLayers"] for t in tiles), tiles
     for frame in (20, 80):
         large, small = shots[EDGE, "both", frame], shots[512, "both", frame]
         assert large["shape"] == small["shape"], ("tiles changed the cloth", frame)
@@ -619,6 +618,26 @@ def film(engine, out):
     result = {str(k): dict(tiles=v["report"].get("virtualTiles"), simulation=v["report"]["simulation"]) for k, v in shots.items()}
     (out / "film.json").write_text(json.dumps(result, indent=2))
     print(json.dumps(result))
+
+
+def film(engine, out):
+    shots = flag_frames(engine, out, [("both", [20, 80]), ("alone", [80]), ("traced", [80])])
+    for edge in (EDGE, 512):
+        traced = shots[edge, "traced", 80]
+        assert traced["shape"] == shots[edge, "both", 80]["shape"], ("the traced cloth hangs elsewhere", edge)
+        assert traced["report"]["simulation"]["ticks"], traced["report"]
+    tiles = shots[EDGE, "traced", 80]["report"]["virtualTiles"]
+    assert all(t["settled"] and t["tiles"] and not t["blurredLayers"] for t in tiles), tiles
+    check_flag(shots, out)
+
+
+def browser_film(engine, out):
+    shots = flag_frames(engine, out, [("both", [20, 80]), ("alone", [80])], backend="browser")
+    for edge in (EDGE, 512):
+        for name, frame, count in [("both", 20, 21), ("both", 80, 60), ("alone", 80, 81)]:
+            report = shots[edge, name, frame]["report"]
+            assert report["simulation"]["ticks"] == count, (edge, name, frame, report)
+    check_flag(shots, out)
 
 
 def desktop(c, state, out):
@@ -657,6 +676,8 @@ def desktop(c, state, out):
 
 def check(args, out):
     c = Client(args.engine.resolve(), out / "state")
+    if args.browser_film:
+        return browser_film(args.engine.resolve(), out)
     if args.film:
         return film(args.engine.resolve(), out)
     if args.swap:
@@ -733,6 +754,7 @@ def main():
     parser.add_argument("--levels", action="store_true")
     parser.add_argument("--swap", action="store_true")
     parser.add_argument("--film", action="store_true")
+    parser.add_argument("--browser-film", action="store_true", help="Verify real WebGPU cloth, tile and shutter history")
     args = parser.parse_args()
     with workplace(args.out, "virtual-check-", keep=args.prepare) as out:
         check(args, out)

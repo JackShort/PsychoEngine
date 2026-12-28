@@ -1,0 +1,132 @@
+/// Spell out the path to each shutter sample once per shot, level and
+/// simulation interval. A resumed job derives the same path from the timeline.
+namespace pe_cinema
+
+pub struct LeadPaths {
+    next: pe_codec.SortedMap<u32> = pe_codec.SortedMap.new<u32>()
+}
+
+@deterministic
+pub fn Take.level_at(t: Take, tick: u32) -> Option<TakeLevelChange> {
+    for i in 0u64..t.level_changes.len() {
+        let v = t.level_changes[t.level_changes.len() - 1u64 - i]
+        if v.tick <= tick { return .Some(TakeLevelChange { level:v.level.clone(),tick:v.tick }) }
+    }
+    .None
+}
+
+@deterministic
+pub fn CameraSample.stamp(c: CameraSample, mut o: JObj) {
+    if c.entry is .Some(v) {
+        o.put("level", jstr(v.level))
+        o.put("levelSince", ju32(v.tick))
+    }
+}
+
+priv fn history_row(d: Director, index: u64, tick: u32) -> std.json.Value fails { CinemaError } {
+    let shot = d.seq.shots[index]
+    let frame = lead_visit(d.seq,index,tick.to_f64())
+    let fallback = false
+    let cam = d.history_camera(shot,frame,tick) catch {
+        _ => {
+            // A subject followed by this shot might not exist at this tick.
+            fallback = true
+            d.camera(shot,shot.range[0u64].to_f64())?
+        }
+    }
+    let camera = cam.optics_json([0.0,0.0],[0.0,0.0])
+    if fallback {
+        jset(mut camera,"alpha",jf64(1.0))
+        jset(mut camera,"seconds",jf64(tick.to_f64() / world.HZ.to_f64()))
+        let _ = jremove(mut camera,"filmActors")
+    }
+    let _ = jremove(mut camera,"filmLights")
+    let _ = jremove(mut camera,"filmParams")
+    let row = JObj.new()
+    row.put("tick",ju32(tick))
+    row.put("camera",move camera)
+    if d.take.level_at(tick) is .Some(v) {
+        row.put("level", jstr(v.level))
+        row.put("levelSince", ju32(v.tick))
+    }
+    row.build()
+}
+
+@deterministic
+priv fn lead_tick(d: Director, shot: Shot, frame: f64) -> u32 {
+    let t = shot.time(d.seq,frame)
+    std.f64.ceil(pe_math.f64_clamp(t,0.0,d.take.ticks.to_f64())).to_u32()
+}
+
+@deterministic
+priv fn lead_first(d: Director, shot: Shot, frame: u32, end_tick: u32) -> u32 {
+    let keys = shot.history_keys()
+    let first = if keys.is_empty() { 0u32 } else { d.take.ticks }
+    for f in keys { first = std.num.min(first,lead_tick(d,shot,f)) }
+    let earliest = end_tick
+    for delta in [-0.5f64,0.0f64,1.0f64,1.5f64] {
+        let f = pe_math.f64_clamp(frame.to_f64()+delta,shot.range[0u64].to_f64(),shot.range[1u64].to_f64())
+        earliest = std.num.min(earliest,lead_tick(d,shot,f))
+    }
+    let entered = if d.take.level_at(end_tick) is .Some(v) { v.tick } else { 0u32 }
+    lead_start(first,earliest,entered)
+}
+
+pub fn LeadPaths.frame(mut h: LeadPaths, d: Director, frame: u32, planes: pe_codec.SortedMap<std.json.Value>) -> std.json.Value fails { CinemaError } {
+    let views = d.seq.views(frame)
+    if views.is_empty() { fail cin_err("uncovered film frame") }
+    let primary = 0u64
+    for i in 1u64..views.len() {
+        if views[i].weight > views[primary].weight { primary = i }
+    }
+    let goals = Vec.new<LeadGoal>()
+    for i in 0u64..planes.len() {
+        let .Some(plane) = planes.val_at_view(i) else { continue }
+        if plane.get_view("samples") is .Some(.List { items }) {
+            for j in 0u64..items.len() { record_goal(mut goals,d.seq,views[primary].shot_index,items[j]) }
+        }
+        for key in ["previous","sample","camera"] {
+            if plane.get_view(key) is .Some(sample) { record_goal(mut goals,d.seq,views[primary].shot_index,sample) }
+        }
+    }
+
+    let leads = Vec.with_capacity<std.json.Value>(goals.len())
+    for goal in goals {
+        let shot = d.seq.shots[goal.index]
+        let start = lead_first(d,shot,frame,goal.tick)
+        let id = "${goal.index}/${start}"
+        let next = h.next.get_cloned(id) ?? start
+        let rows = Vec.new<std.json.Value>()
+        for tick in next..goal.tick { rows.push(history_row(d,goal.index,tick)?) }
+        let lead = JObj.new()
+        lead.put("shot",jstr(shot.id))
+        lead.put("run",ju32_pair(goal.index.to_u32(),start))
+        lead.put("first",ju32(next))
+        lead.put("rows",jlist(move rows))
+        leads.push(lead.build())
+        let _ = h.next.insert(id,std.num.max(next,goal.tick))
+    }
+    jlist(move leads)
+}
+
+@derive(Copy)
+struct LeadGoal { index: u64, tick: u32 }
+
+priv fn record_goal(mut goals: Vec<LeadGoal>, seq: Sequence, primary: u64, row: std.json.Value) {
+    let .Some(t) = row.get_view("tick") else { return }
+    let .Some(tick) = t.as_u64() else { return }
+    let index = primary
+    let shot = jread_str(row,"shot","","sample") catch { _ => "" }
+    if !shot.is_empty() {
+        for i in 0u64..seq.shots.len() {
+            if seq.shots[i].id == shot { index = i; break }
+        }
+    }
+    for i in 0u64..goals.len() {
+        if goals[i].index == index {
+            goals[i].tick = std.num.max(goals[i].tick,tick.to_u32())
+            return
+        }
+    }
+    goals.push(LeadGoal { index,tick:tick.to_u32() })
+}

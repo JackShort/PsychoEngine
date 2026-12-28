@@ -1,0 +1,50 @@
+/// An exposure holds the CPU emitter history and the matching device bank.
+/// The copies are submitted before another queue write may reuse the source.
+namespace pe_render
+
+pub struct ParticleMoment {
+    pub bytes: u64
+    flights: FlightsHeld
+    gpu: ParticlesHeld
+}
+
+pub fn Painter.remembers_particles(t: Painter) -> bool {
+    !t.particles.is_empty() && t.particles[0u64].flights.remembers()
+}
+
+pub fn Painter.advance_particles(mut t: Painter, mut k: Keeper, picture: Picture) -> Result<(),str> {
+    if t.particles.is_empty() || !t.particles[0u64].flights.has_stateful() { return .Ok(()) }
+    let f = still_frame(picture.lens,picture.sky,picture.now)
+    f.put_origin(picture.origin)
+    k.dev.queue_write_buffer(t.frame,0u32,f.bytes.view_of()) catch { _ => return .Err("failed to send the particle camera") }
+    t.particles[0u64].move_held(mut k)
+}
+
+priv fn SceneParticles.move_held(mut s: SceneParticles, mut k: Keeper) -> Result<(),str> {
+    let e = pe_gpu_abi.CommandEncoder.new()
+    s.card.send(mut k,s.flights,s.air) catch { _ => return .Err("failed to submit emitter records") }
+    s.card.move_on(mut e,s.programs,mut s.flights,true)
+    let _ = k.submit(e) catch { _ => return .Err("failed to advance the particle history") }
+    .Ok(())
+}
+
+pub fn Painter.hold_particles(t: Painter, mut k: Keeper) -> Result<Option<ParticleMoment>,str> {
+    if t.particles.is_empty() || !t.particles[0u64].flights.has_stateful() { return .Ok(.None) }
+    let e = pe_gpu_abi.CommandEncoder.new()
+    let gpu = t.particles[0u64].card.hold(mut k,mut e) catch { _ => return .Err("no space to hold the particle history") }
+    let _ = k.submit(e) catch { _ => { gpu.leave(mut k); return .Err("could not copy the particle history") } }
+    .Ok(.Some(ParticleMoment {
+        bytes: gpu.states.size + gpu.counters.size, gpu, flights:t.particles[0u64].flights.hold()
+    }))
+}
+
+pub fn Painter.restore_particles(mut t: Painter, mut k: Keeper, held: ParticleMoment, epoch: u32) -> Result<(),str> {
+    if t.particles.is_empty() { return .Err("different particles in this level") }
+    let e = pe_gpu_abi.CommandEncoder.new()
+    t.particles[0u64].card.go_on(mut e,held.gpu)
+    let _ = k.submit(e) catch { _ => return .Err("could not resume the particle history") }
+    t.particles[0u64].flights.go_on(epoch,held.flights)
+    .Ok(())
+}
+
+pub fn ParticleMoment.leave(held: ParticleMoment, mut k: Keeper) { held.gpu.leave(mut k) }

@@ -1,0 +1,122 @@
+/// A movie holds only the dynamic state for each tick. Constraints, body
+/// weights, rest meshes and strand ties remain shared by all the exposures.
+namespace pe_cloth
+
+struct Rips {
+    torn: Vec<bool>
+    active: Vec<bool>
+    triangles: Vec<bool>
+    tears: Vec<TearEvent>
+}
+
+struct FabricFrame {
+    points: Vec<pe_math.Vec3>
+    old: Vec<pe_math.Vec3>
+    velocities: Vec<pe_math.Vec3>
+    colliders: Vec<ClothCollider>
+    around: Around
+    time: f32
+    prior: pe_math.Mat4
+    rips: Vec<Rips>
+}
+
+struct HairFrame {
+    points: Vec<pe_math.Vec3>
+    old: Vec<pe_math.Vec3>
+    velocities: Vec<pe_math.Vec3>
+    head: pe_math.Mat4
+    time: f32
+}
+
+pub struct SurfaceFrame {
+    pub bytes: u64 = 0u64
+    origin: pe_math.Vec3
+    at: Option<f32>
+    cloth: Vec<Option<FabricFrame>> = []
+    hair: Vec<Option<HairFrame>> = []
+}
+
+pub fn LiveSurfaces.hold(m: LiveSurfaces) -> SurfaceFrame {
+    let held = SurfaceFrame { origin: m.origin, at: m.at }
+    for c in m.fabric {
+        if !c.active { held.cloth.push(.None); continue }
+        let s: view XpbdClothSim = c.surface.sim
+        let rips = Vec.new<Rips>()
+        if !s.tears.is_empty() {
+            rips.push(Rips {
+                torn: [d.torn for d in s.distance_constraints], active: [b.active for b in s.bend_constraints]
+                triangles: s.triangle_active.clone(), tears: s.tears.clone()
+            })
+        }
+        held.bytes += 36u64*s.positions.len()
+        held.cloth.push(.Some(FabricFrame {
+            points: s.positions.clone(), old: s.prev_positions.clone(), velocities: s.velocities.clone()
+            colliders: s.colliders.clone(), around: s.around.clone_around(), time: s.time
+            prior: c.prior, rips: move rips
+        }))
+    }
+    for g in m.grooms {
+        if !g.active { held.hair.push(.None); continue }
+        let s: view HairStrandGroomSim = g.sim
+        held.bytes += 36u64*s.positions.len()
+        held.hair.push(.Some(HairFrame {
+            points: s.positions.clone(), old: s.prev_positions.clone(), velocities: s.velocities.clone()
+            head: s.prev_head_transform, time: s.time
+        }))
+    }
+    move held
+}
+
+fn XpbdClothSim.mend(mut s: XpbdClothSim, from: [Rips]) {
+    if from.is_empty() && s.tears.is_empty() { return }
+    for i in 0u64..s.distance_constraints.len() {
+        s.distance_constraints[i].torn = !from.is_empty() && from[0u64].torn[i]
+    }
+    for i in 0u64..s.bend_constraints.len() {
+        s.bend_constraints[i].active = from.is_empty() || from[0u64].active[i]
+    }
+    for i in 0u64..s.triangle_active.len() { s.triangle_active[i] = from.is_empty() || from[0u64].triangles[i] }
+    if from.is_empty() { s.tears.clear() } else { s.tears = from[0u64].tears.clone() }
+}
+
+priv fn XpbdClothSim.recover(mut s: XpbdClothSim, h: FabricFrame) {
+    s.mend(h.rips)
+    s.positions = h.points.clone()
+    s.prev_positions = h.old.clone()
+    s.velocities = h.velocities.clone()
+    s.colliders = h.colliders.clone()
+    s.around = h.around.clone_around()
+    s.time = h.time
+    s.recompute_normals()
+}
+
+priv fn HairStrandGroomSim.recover(mut s: HairStrandGroomSim, h: HairFrame) {
+    s.positions = h.points.clone()
+    s.prev_positions = h.old.clone()
+    s.velocities = h.velocities.clone()
+    s.head_transform = h.head
+    s.prev_head_transform = h.head
+    s.time = h.time
+}
+
+pub fn LiveSurfaces.resume(mut m: LiveSurfaces, h: SurfaceFrame) -> Result<(),str> {
+    if m.fabric.len() != h.cloth.len() || m.grooms.len() != h.hair.len() {
+        return .Err("different models in the film history")
+    }
+    m.origin = h.origin
+    m.at = h.at
+    for i in 0u64..m.fabric.len() {
+        if h.cloth[i] is .Some(c) {
+            m.fabric[i].surface.sim.recover(c)
+            m.fabric[i].prior = c.prior
+            m.fabric[i].active = true
+        } else { m.fabric[i].active = false }
+    }
+    for i in 0u64..m.grooms.len() {
+        if h.hair[i] is .Some(g) {
+            m.grooms[i].sim.recover(g)
+            m.grooms[i].active = true
+        } else { m.grooms[i].active = false }
+    }
+    .Ok(())
+}

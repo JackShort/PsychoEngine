@@ -13,6 +13,8 @@ pub struct PresentationTime {
     pub reset: bool = false
     pub advance: bool = false
     pub film: bool = false
+    pub step: Option<f32> = .None
+    pub seconds_in_level: f32 = 0.0f32
 }
 
 priv fn HairStrandGroomSim.rebase(mut sim: HairStrandGroomSim, by: pe_math.Vec3) {
@@ -87,8 +89,9 @@ priv fn FabricMotion.update(mut e: FabricMotion, a: world.Arcade, living: pe_ren
     let near = gather_around_view(a.physics, .Some(a.terrain), clock.tick, e.owners, root, e.reach, e.surface.sim.around)
     e.surface.sim.around.follow(move near, reset)
     if reset {
+        if clock.film { e.surface.sim.mend([]) }
         e.surface.sim.reset(root)
-        if clock.film { e.surface.sim.time = clock.seconds }
+        if clock.film { e.surface.sim.time = clock.seconds_in_level }
     } else {
         e.surface.sim.set_root_transform(root)
         e.surface.sim.step(dt)
@@ -110,12 +113,14 @@ pub fn LiveSurfaces.present(mut m: LiveSurfaces, mut living: pe_render.LivingMod
     m.rebase(clock.origin)
     let gust = pe_math.Vec3.new(0.9325048f32,0.0f32,0.3611576f32).scale(clock.wind*4.0f32)
     let prior = m.at ?? clock.seconds
-    let reset = clock.reset || m.at is .None || clock.seconds < prior || clock.seconds-prior > 1.0f32
-    let dt = pe_math.f32_clamp(clock.seconds-prior,0.0f32,1.0f32/30.0f32)
+    let reset = clock.reset || m.at is .None || (clock.step is .None && (clock.seconds < prior || clock.seconds-prior > 1.0f32))
+    let dt = clock.step ?? pe_math.f32_clamp(clock.seconds-prior,0.0f32,1.0f32/30.0f32)
     m.active_cloth = 0u64
     m.active_hair = 0u64
     m.at = .Some(clock.seconds)
-    if m.frame == 0xffffffffu32 { m.frame = 0u32 } else { m.frame += 1u32 }
+    if !clock.advance {
+        if m.frame == 0xffffffffu32 { m.frame = 1u32 } else { m.frame += 1u32 }
+    }
     for i in 0u64..m.fabric.len() {
         let index = m.fabric[i].index
         let .Some(root) = living.motion_root(index) else {
@@ -124,7 +129,7 @@ pub fn LiveSurfaces.present(mut m: LiveSurfaces, mut living: pe_render.LivingMod
             continue
         }
         let jump = root.w_axis.truncate().distance(m.fabric[i].prior.w_axis.truncate())
-        let first = reset || !m.fabric[i].active || (clock.cut && jump > 1.5f32)
+        let first = reset || !m.fabric[i].active || (clock.step is .None && clock.cut && jump > 1.5f32)
         m.fabric[i].update(a,living,root,clock,dt,gust,first)
         m.active_cloth += 1u64
         if clock.advance { continue }
@@ -151,7 +156,7 @@ pub fn LiveSurfaces.present(mut m: LiveSurfaces, mut living: pe_render.LivingMod
         m.grooms[i].sim.lag = lag
         if first {
             m.grooms[i].sim.reset_to_pose(head)
-            if clock.film { m.grooms[i].sim.time = clock.seconds }
+            if clock.film { m.grooms[i].sim.time = clock.seconds_in_level }
         } else { m.grooms[i].sim.step(head, dt) }
         m.grooms[i].active = true
         m.active_hair += 1u64

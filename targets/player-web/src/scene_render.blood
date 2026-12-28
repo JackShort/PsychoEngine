@@ -1626,6 +1626,9 @@ pub fn WebScenePainter.draw_frame(
     let roll_ovr: Option<f32> = .None
     let cut_ovr = false
     let offline = sp.film_shadows > 0u32
+    let film_path: Option<pe_stage.FilmPath> = .None
+    let film_advance = false
+    let film_keep = false
     let directives = pe_render.SceneDirectives {}
     let film_camera = if offline { Option<pe_render.FilmCamera>.Some(pe_render.FilmCamera {}) } else { Option<pe_render.FilmCamera>.None }
     let rays = 0u32
@@ -1769,6 +1772,16 @@ pub fn WebScenePainter.draw_frame(
             }
             film_camera = pe_render.FilmCamera.read(root, offline)?
             directives = pe_render.SceneDirectives.read(root, offline)?
+            if offline && root.get_view("filmRun") is .Some(run) {
+                let .List { items } = run else { return .Err("filmRun must be [shot, first tick]") }
+                if items.len() != 2u64 { return .Err("filmRun must be [shot, first tick]") }
+                let shot = items[0u64].as_u64() ?? 4294967295u64
+                let first = items[1u64].as_u64() ?? 4294967295u64
+                if shot > 2147483647u64 || first > 2147483647u64 { return .Err("invalid film path") }
+                film_path = .Some(pe_stage.FilmPath { shot:shot.to_u32(),first:first.to_u32() })
+                if root.get_view("__filmAdvance") is .Some(v) { film_advance = v.as_bool() ?? false }
+                if root.get_view("__filmKeep") is .Some(v) { film_keep = v.as_bool() ?? false }
+            }
             if root.get_view("rays") is .Some(v) {
                 let .Some(n) = v.as_u64() else { return .Err("rays must be an unsigned integer") }
                 if n > std.u32.MAX.to_u64() { return .Err("rays must be an unsigned integer") }
@@ -1974,6 +1987,15 @@ pub fn WebScenePainter.draw_frame(
         primary.apply(mut rsl[0u64].picture.lens)
         rsl[0u64].direct(move directives)
         rsl[0u64].picture.lens.film = film_camera
+        if film_path is .Some(path) && rsl[0u64].simulates() {
+            if film_advance {
+                rsl[0u64].picture.lens.seconds = sec_ovr ?? base_sec
+                rsl[0u64].picture.now.weather.x = weather.wind
+                rsl[0u64].advance_film(mut sp.keeper,game.run.state.play,path,film_keep)?
+                return .Ok(sp.keeper.dev.finish_frame())
+            }
+            rsl[0u64].from_lead(mut sp.keeper,game.run.state.play,path,false)?
+        }
         rsl[0u64].picture.lens.focus = focus
         rsl[0u64].picture.lens.rays = rays
         rsl[0u64].picture.cluster_error = if offline && cluster_error_ovr is .None { .Some(0.0f32) } else { cluster_error_ovr }

@@ -3805,6 +3805,31 @@ export class Renderer {
     this._filmShadows = shadows
   }
 
+  filmLevelVersion() { return 1 }
+
+  filmSimulates() { return this._filmCommand(9) === 2 }
+
+  filmSimulationOpen(shot, first, goals, afresh) {
+    this._filmCommand(10, shot, first, afresh ? 1 : 0)
+    let previous = first - 1
+    return Int32Array.from(goals, goal => {
+      if (!Number.isInteger(goal) || goal <= previous) throw new Error('Expected increasing film ticks')
+      const start = Math.max(previous, this._filmCommand(11, goal) - 2)
+      previous = goal
+      return start
+    })
+  }
+
+  filmSimulationStep(game, options, keep) {
+    if (!game?._handle || !this._filmShadows) throw new Error('Simulation requires a film renderer and game')
+    const { exports: e } = requireWasm()
+    const camera = JSON.parse(options)
+    if (!Array.isArray(camera.filmRun)) throw new Error('Expected a film path')
+    const bytes = JSON.stringify({ ...camera, __filmAdvance: true, __filmKeep: !!keep })
+    this._driver.executeSessionFrame(this._handle, (h, ptr, words) =>
+      withU8(e, bytes, (p, n) => e.pe_gpu_draw_scene(h, game._handle, 1, p, n, ptr, words)))
+  }
+
   filmSample(weight, first, motion) {
     this._filmCommand(1, first ? 1 : 0, motion ? 1 : 0, weight)
   }
