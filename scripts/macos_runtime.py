@@ -15,8 +15,10 @@ import tempfile
 # its libraries installed, so no Homebrew path has to survive either launch.
 APP_LIBS = {
     "libSDL3": "sdl3",
-    "libssl": ("openssl@3", "openssl@4"),
-    "libcrypto": ("openssl@3", "openssl@4"),
+    # Match the ABI actually selected by the host linker. Never substitute
+    # one major for the other when collecting an already linked executable.
+    "libssl": {"3": "openssl@3", "4": "openssl@4"},
+    "libcrypto": {"3": "openssl@3", "4": "openssl@4"},
     "libbrotlidec": "brotli",
     "libbrotlienc": "brotli",
     "libbrotlicommon": "brotli",
@@ -60,27 +62,21 @@ def _dependency(name, approved):
     match = re.fullmatch(r"(lib[A-Za-z0-9+-]+)(?:\.([0-9]+)(?:\.[0-9]+)*)?\.dylib", leaf)
     if not match or match[1] not in approved:
         raise ValueError(f"Unreviewed native dependency {name}")
-    by_rpath = name == "@rpath/" + leaf
-    if not by_rpath and (not Path(name).is_absolute() or ".." in Path(name).parts):
-        raise ValueError(f"Unexpected origin of {name}")
-    packages = approved[match[1]]
-    if isinstance(packages, str):
-        packages = (packages,)
-    elif match[2]:
-        # Resolve the install name's ABI, even if brew's unversioned 'openssl'
-        # symlink currently selects another major. Only reviewed versions qualify.
-        packages = tuple(p for p in packages if p == f"openssl@{match[2]}")
-    found = []
-    for package in packages:
-        base = prefix(package) / "lib"
-        candidate = base / leaf
-        if not candidate.is_file() or not candidate.resolve().is_relative_to(base.resolve()):
-            continue
-        if by_rpath or Path(name).resolve() == candidate.resolve():
-            found.append(candidate)
-    if len(found) != 1:
-        raise ValueError(f"Unexpected origin of {name}: expected exactly one reviewed Homebrew library")
-    return found[0]
+    package = approved[match[1]]
+    if isinstance(package, dict):
+        major = match[2]
+        if major not in package:
+            raise ValueError(f"Unreviewed native ABI {name}")
+        package = package[major]
+    base = prefix(package) / "lib"
+    candidate = base / leaf
+    if not candidate.is_file() or not candidate.resolve().is_relative_to(base.resolve()):
+        raise ValueError(f"Expected {leaf} under {base}")
+    if name != "@rpath/" + leaf:
+        original = Path(name)
+        if not original.is_absolute() or ".." in original.parts or original.resolve() != candidate.resolve():
+            raise ValueError(f"Unexpected origin of {name}")
+    return candidate
 
 
 def _sign(path):
