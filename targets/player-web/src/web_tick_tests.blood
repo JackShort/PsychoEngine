@@ -287,3 +287,29 @@ test "late input invalidates descendants even when the owner recomputes the miss
     pe_tick_close(fresh)
     assert pe_game_close(gh)
 }
+
+test "Detached web worker ticks preserve emitter trails and digest identically to serial advance" {
+    let .Ok(serial) = WebGameSession.open(WORKER_WORLD, []) else { assert false; return }
+    assert serial.advance(8u32) == .Ok(8u32)
+    let text: [u8] = WORKER_WORLD
+    let gh = pe_game_open(text, [])
+    assert gh != 0u64
+    let job = pe_tick_begin(gh)
+    assert job != 0u64
+    for tick in 1u32..9u32 {
+        let row = pe_tick_record(gh, tick)
+        assert row != 0u64 && pe_tick_calculate(job, row)
+        assert pe_tick_publish(gh, row) == 1i32
+    }
+    pe_tick_close(job)
+    let .Some(gb) = std.hot.try_box_into_inner<std.Box<WebGameSession>>(gh) else { assert false; return }
+    let g = gb.take()
+    assert g.run.state.tick == 8u32
+    assert g.digest() == serial.digest()
+    let .Some(wh) = g.run.state.play.history else { assert false; return }
+    let .Some(sh) = serial.run.state.play.history else { assert false; return }
+    let .Some(wt) = wh.book.find("tail") else { assert false; return }
+    let .Some(st) = sh.book.find("tail") else { assert false; return }
+    assert wh.book.game_trail(wt).last_tick == 8u32
+    assert wh.book.game_trail(wt).total_births == sh.book.game_trail(st).total_births
+}
