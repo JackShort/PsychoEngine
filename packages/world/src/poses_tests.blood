@@ -350,3 +350,64 @@ test "saved_before_at only returns a separate pose from the previous tick" {
     assert p.saved_before_at(0u64) is .None
     assert p.before_at(0u64) is .Some(last) && !last.visible
 }
+
+test "detached pose updates preserve clocks, interpolation, lives and changes across accepted and rejected rows" {
+    let names = Vec.new<str>()
+    let poses = Vec.new<Option<ActorPose>>()
+    for i in 0u64..64u64 {
+        names.push("agent${100u64 + i}")
+        let pose = ActorPose.new(Presentation.default())
+        if i % 2u64 == 0u64 { pose.clip = .Some("idle") }
+        poses.push(.Some(move pose))
+    }
+    let worker = Poses.of(move names, move poses)
+    let live = worker.clone_poses()
+    for frame in 1u32..9u32 {
+        worker.stage()
+        worker.begin_tick()
+        assert worker.place(number(3u32), [frame.to_f32(), -0.0f32, 3.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        // A write may be invisible in the final camera list.
+        assert worker.edit(number(1u32), { mut pose: ActorPose => pose.opacity = 0.5f32 })
+        assert worker.edit(number(1u32), { mut pose: ActorPose => pose.opacity = 1.0f32 })
+        if frame == 2u32 { worker.begin_life(6u64, 3u32) }
+        if frame == 4u32 { worker.jump("agent103") }
+        worker.finish_tick()
+        let .Some(delta) = worker.capture_step() else { assert false; return }
+        assert delta.edits.len() == 2u64 && delta.seconds.len() == 64u64
+        let next = worker.checkpoint_copy(false, true)
+        assert next.now.is_empty() && next.names.is_empty()
+        assert next.accept_step(mut live, move delta)
+        live = move next
+        assert all_of(live) == all_of(worker)
+        assert is_changed(live, worker.changed())
+        for i in 0u64..64u64 {
+            assert live.now[i].seconds.to_bits() == worker.now[i].seconds.to_bits()
+            assert live.seconds_before(i).to_bits() == worker.seconds_before(i).to_bits()
+            assert live.key_at(i) == worker.key_at(i)
+        }
+        // The row cannot replace a game which has already taken that tick.
+        let .Some(late) = worker.capture_step() else { assert false; return }
+        let duplicate = worker.checkpoint_copy(false, true)
+        assert !duplicate.accept_step(mut live, move late)
+        assert all_of(live) == all_of(worker)
+    }
+    let prior = all_of(live)
+    live.stage()
+    live.begin_tick()
+    assert live.show(number(4u32), false, "fallen")
+    live.roll_back()
+    assert all_of(live) == prior && live.capture_step() is .None
+    // Writes before begin_tick are not represented by its interpolation log.
+    assert live.show(number(2u32), false, "hidden")
+    live.begin_tick()
+    live.finish_tick()
+    assert live.capture_step() is .None
+    live.begin_tick()
+    live.remove("agent104")
+    live.finish_tick()
+    assert live.capture_step() is .None
+    live.begin_tick()
+    for i in 10u32..60u32 { assert live.show(number(i), false, "run") }
+    live.finish_tick()
+    assert live.capture_step() is .None
+}

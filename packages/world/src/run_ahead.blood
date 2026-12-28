@@ -11,6 +11,7 @@ namespace world
 
 priv struct AheadCommit<M, P> {
     state: SimState
+    poses: Option<PoseStep>
     module: M
     plugins: P
     walk: WalkGround
@@ -227,9 +228,11 @@ priv fn Ahead.finished<M: GameplayModule, P: PluginSet>(
     match move result {
         .Ok(st) => {
             if !(ahead.shadow_state.result is .None) { ahead.stopped = true }
+            let poses = ahead.shadow_state.play.poses.capture_step()
             .Ready {
                 commit: AheadCommit {
-                    state: ahead.shadow_state.clone_state()
+                    state: ahead.shadow_state.checkpoint_copy(false, false, poses is .Some(_))
+                    poses: move poses
                     module: ahead.shadow_module.clone_module()
                     plugins: PluginSet.copy_for_checkpoint(ahead.shadow_plugins)
                     walk: ahead.shadow_walk.duplicate()
@@ -289,18 +292,29 @@ pub fn Run.publish_row<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move r
             .Err(move error)
         }
         .Ready { commit } => {
-            r.paused_error = .None
-            let old_state = std.mem.replace(mut r.state, move commit.state)
-            r.retire_state(move old_state)
-            r.module = move commit.module
-            r.walk = move commit.walk
-            let next_p = move commit.plugins
-            PluginSet.move_tables(mut next_p, mut r.plugins)
-            r.plugins = move next_p
-            r.commit_stepped(tick, commit.cmds.view_of(), move commit.step)
-            .Ok(true)
+            .Ok(r.accept_prepared(tick, move commit))
         }
     }
+}
+
+/// A queued row owns a snapshot distinct from the worker's mutable state.
+/// Both mailbox and local lookahead commit the row exactly once by move.
+priv fn Run.accept_prepared<M: GameplayModule, P: PluginSet>(
+    mut r: Run<M, P>, tick: u32, move commit: AheadCommit<M, P>,
+) -> bool {
+    if move commit.poses is .Some(delta) {
+        if !commit.state.play.poses.accept_step(mut r.state.play.poses, move delta) { return false }
+    }
+    r.paused_error = .None
+    let old_state = std.mem.replace(mut r.state, move commit.state)
+    r.retire_state(move old_state)
+    r.module = move commit.module
+    r.walk = move commit.walk
+    let next_p = move commit.plugins
+    PluginSet.move_tables(mut next_p, mut r.plugins)
+    r.plugins = move next_p
+    r.commit_stepped(tick, commit.cmds.view_of(), move commit.step)
+    true
 }
 
 /// Does the next outstanding step still describe this run and its inputs?
@@ -317,28 +331,24 @@ pub fn Run.can_take_ahead<M: GameplayModule, P: PluginSet>(r: Run<M, P>, ahead: 
     ahead.read[ahead.head] == r.inputs.count_at_tick(r.state.tick + 1u32)
 }
 
-priv fn clone_sim_step(s: SimStep) -> SimStep {
-    let ev = Vec.with_capacity<SimEvent>(s.events.len())
-    for i in 0u64..s.events.len() {
-        ev.push(SimEvent.new(s.events[i].tick, s.events[i].kind, s.events[i].detail))
+/// Release consumed rows immediately. A continuously extended lookahead
+/// must retain space for outstanding work only. Move a suffix only when
+/// at least as many slots have already been consumed.
+priv fn Ahead.discard_taken<M, P>(mut a: Ahead<M, P>) {
+    a.head += 1u64
+    if a.head == a.read.len() {
+        a.done.clear()
+        a.read.clear()
+        a.head = 0u64
+    } else if a.head >= 8u64 && a.head >= a.read.len() - a.head {
+        let n = a.done.len() - a.head
+        let m = a.read.len() - a.head
+        for i in 0u64..n { a.done.swap(i, a.head + i) }
+        for i in 0u64..m { a.read[i] = a.read[a.head + i] }
+        a.done.truncate(n)
+        a.read.truncate(m)
+        a.head = 0u64
     }
-    let rc = Vec.with_capacity<Receipt>(s.receipts.len())
-    for i in 0u64..s.receipts.len() {
-        let x = s.receipts[i]
-        rc.push(Receipt { tick: x.tick, id: x.id.clone(), accepted: x.accepted, reason: x.reason.clone() })
-    }
-    let prog: Option<Vec<ProgressSection>> = match s.progress {
-        .Some(ps) => {
-            let out = Vec.with_capacity<ProgressSection>(ps.len())
-            for i in 0u64..ps.len() {
-                let p = ps[i]
-                out.push(ProgressSection { name: p.name.clone(), version: p.version, data: p.data.clone() })
-            }
-            .Some(move out)
-        }
-        .None => .None
-    }
-    SimStep { events: move ev, receipts: move rc, progress: move prog }
 }
 
 /// Commit the next of these ticks, and wait for it if it is not finished. False when none is
@@ -350,29 +360,26 @@ pub fn Run.take_ahead<M: GameplayModule, P: PluginSet>(
 ) -> Result<bool, str> {
     if !r.can_take_ahead(ahead) { return .Ok(false) }
     let next = r.state.tick + 1u32
-    let idx = ahead.head
-    ahead.head += 1u64
-    if idx >= ahead.done.len() {
+    if ahead.head >= ahead.done.len() {
         let why = "the thread of the simulation ended"
         r.paused_error = .Some(why.clone())
         return .Err(move why)
     }
-    match ahead.done[idx] {
+    // Take ownership of the queue before detaching a generic row. The
+    // empty slot replaces it without disturbing the outstanding ticks.
+    let saved = move ahead.done
+    saved.push(.Empty)
+    let outcome = saved.swap_remove(ahead.head) catch {
+        _ => { saved.truncate(saved.len() - 1u64); ahead.done = move saved; return .Ok(false) }
+    }
+    ahead.done = move saved
+    let result: Result<bool, str> = match move outcome {
         .Ready { commit } => {
-            r.paused_error = .None
-            r.state = commit.state.clone_state()
-            r.module = commit.module.clone_module()
-            r.walk = commit.walk.duplicate()
-            let next_p = PluginSet.duplicate(commit.plugins)
-            PluginSet.move_tables(mut next_p, mut r.plugins)
-            r.plugins = move next_p
-            r.commit_stepped(next, commit.cmds.view_of(), clone_sim_step(commit.step))
-            .Ok(true)
+            .Ok(r.accept_prepared(next, move commit))
         }
         .Failed { error } => {
-            let why = error.clone()
-            r.paused_error = .Some(why.clone())
-            .Err(move why)
+            r.paused_error = .Some(error.clone())
+            .Err(move error)
         }
         .Empty => {
             let why = "the thread of the simulation ended"
@@ -380,6 +387,8 @@ pub fn Run.take_ahead<M: GameplayModule, P: PluginSet>(
             .Err(move why)
         }
     }
+    ahead.discard_taken()
+    move result
 }
 
 /// No further ticks follow these. Those that nobody took are given up

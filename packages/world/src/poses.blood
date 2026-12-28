@@ -116,6 +116,9 @@ pub struct Poses {
     body_places: Vec<u32>
     /// How often a pose was copied since the world began
     copies: u64
+    /// Only a complete, uninterrupted tick can describe a relative update.
+    completed: u64 = 0u64
+    relative: bool = false
 }
 
 pub fn Poses.new() -> Poses { Poses.of(Vec.new<str>(), Vec.new<Option<ActorPose>>()) }
@@ -193,12 +196,12 @@ priv fn Poses.push_place(mut p: Poses, number: u32, row: u32, move pose: ActorPo
 /// A copy that shares nothing with this one. Nothing undoes it.
 pub fn Poses.clone_poses(p: Poses) -> Poses { p.checkpoint_copy(false) }
 
-fn Poses.checkpoint_copy(p: Poses, opening_layout: bool) -> Poses {
-    let now = Vec.with_capacity<ActorPose>(p.now.len())
-    for i in 0u64..p.now.len() { now.push(p.now[i].clone_pose()) }
+fn Poses.checkpoint_copy(p: Poses, opening_layout: bool, relative: bool = false) -> Poses {
+    let now = Vec.with_capacity<ActorPose>(if relative { 0u64 } else { p.now.len() })
+    if !relative { for i in 0u64..p.now.len() { now.push(p.now[i].clone_pose()) } }
     Poses {
-        names: if opening_layout { pe_codec.SortedMap.new<u32>() } else { p.names.clone_map() }
-        places: if opening_layout { Vec.new<u32>() } else { p.places.clone() }
+        names: if opening_layout || relative { pe_codec.SortedMap.new<u32>() } else { p.names.clone_map() }
+        places: if opening_layout || relative { Vec.new<u32>() } else { p.places.clone() }
         lives: if opening_layout { Vec.new<u32>() } else { p.lives.clone() }
         now: move now
         numbers: p.numbers.clone()
@@ -216,8 +219,48 @@ fn Poses.checkpoint_copy(p: Poses, opening_layout: bool) -> Poses {
         undo: PoseUndo.none()
         bodies: p.bodies.clone()
         body_places: p.body_places.clone()
-        copies: p.copies + p.now.len() + p.old.len()
+        completed: p.completed
+        copies: p.copies + (if relative { p.old.len() } else { p.now.len() }) + p.old.len()
     }
+}
+
+/// A detached tick must send the current seconds even for actors with no
+/// clip. Every other write in a normal tick retains the original pose in
+/// old. Copy the new poses in that order. The camera change list alone
+/// cannot distinguish clock-only changes from every write to hidden state.
+struct PoseStep {
+    seconds: Vec<f32>
+    edits: Vec<ActorPose>
+}
+
+fn Poses.capture_step(p: Poses) -> Option<PoseStep> {
+    if p.now.len() < 32u64 || !p.relative || !p.kept_order() || !p.written.is_empty() ||
+        p.undo.on || p.clocks.len() != p.now.len() || p.old.len() > p.now.len() / 2u64 { return .None }
+    let seconds = Vec.with_capacity<f32>(p.now.len())
+    for i in 0u64..p.now.len() { seconds.push(p.now[i].seconds) }
+    let edits = Vec.with_capacity<ActorPose>(p.old.len())
+    for i in 0u64..p.old.len() {
+        edits.push(p.now[p.old[i].place.to_u64()].clone_pose())
+    }
+    .Some(PoseStep { seconds: move seconds, edits: move edits })
+}
+
+/// Never borrow live storage until publication has validated the input
+/// and the predecessor. On rejection the caller can continue serially.
+fn Poses.accept_step(mut p: Poses, mut prior: Poses, move delta: PoseStep) -> bool {
+    if prior.completed.wrapping_add(1u64) != p.completed || prior.now.len() != delta.seconds.len() ||
+        prior.lives.len() != p.lives.len() || prior.moved_on || prior.shifted || !prior.written.is_empty() ||
+        prior.undo.on || p.old.len() != delta.edits.len() { return false }
+    std.mem.swap(mut prior.names, mut p.names)
+    std.mem.swap(mut prior.places, mut p.places)
+    std.mem.swap(mut prior.now, mut p.now)
+    for i in 0u64..p.now.len() { p.now[i].seconds = delta.seconds[i] }
+    while !delta.edits.is_empty() {
+        let i = delta.edits.len() - 1u64
+        let pose = delta.edits.pop() catch { _ => break }
+        p.now[p.old[i].place.to_u64()] = move pose
+    }
+    true
 }
 
 // --- Finding an actor
@@ -577,6 +620,8 @@ priv fn Poses.rearrange(mut p: Poses, index: u64, move pose: Option<ActorPose>) 
 pub fn Poses.begin_tick(mut p: Poses) { p.begin_with_locks(.None, false) }
 
 fn Poses.begin_with_locks(mut p: Poses, locks: Option<ExperimentLocks>, animation_locked: bool) {
+    // Earlier writes can precede the interpolation log of this tick.
+    p.relative = !p.moved_on && !p.shifted && p.written.is_empty()
     for i in 0u64..p.old.len() { p.old_rows[p.old[i].place.to_u64()] = NOWHERE }
     if p.undo.on {
         std.mem.swap(mut p.undo.old, mut p.old)
@@ -647,6 +692,8 @@ fn Poses.begin_with_locks(mut p: Poses, locks: Option<ExperimentLocks>, animatio
 
 /// The tick is over and holds. Now it is known who changed.
 pub fn Poses.finish_tick(mut p: Poses) {
+    p.relative = p.relative && p.moved_on && !p.shifted
+    p.completed = p.completed.wrapping_add(1u64)
     p.changed.clear()
     for i in 0u64..p.written.len() {
         let place = p.written[i].to_u64()
@@ -697,6 +744,7 @@ fn Poses.stage(mut p: Poses) {
 
 /// Everything is as it was at `stage`.
 fn Poses.roll_back(mut p: Poses) {
+    p.relative = false
     if !p.undo.on { return }
     let undo = std.mem.replace(mut p.undo, PoseUndo.none())
     if !undo.all.is_empty() {
