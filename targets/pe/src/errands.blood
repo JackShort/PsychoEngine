@@ -2901,7 +2901,7 @@ pub fn execute_plugin_author_loop(
     bundle: StockPluginBundle,
     op: str,
     payload: str,
-) -> Result<str, engine.EngineFault> needs { AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Result<str, engine.EngineFault> needs { ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
     execute_plugin_job_loop(mut svc, bundle, op, payload, "")
 }
 
@@ -2911,7 +2911,7 @@ fn execute_plugin_job_loop(
     op: str,
     payload: str,
     job_folder: str,
-) -> Result<str, engine.EngineFault> needs { AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Result<str, engine.EngineFault> needs { ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
     execute_plugin_job_loop_with(mut svc, bundle, op, payload, job_folder, source_plugin_replay)
 }
 
@@ -2923,7 +2923,20 @@ fn execute_plugin_job_loop_with(
     job_folder: str,
     compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
     listener_secret: str = "",
-) -> Result<str, engine.EngineFault> needs { AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Result<str, engine.EngineFault> needs { ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    execute_plugin_job_observed(mut svc, bundle, op, payload, job_folder, compiled_op, listener_secret, |_line| true)
+}
+
+fn execute_plugin_job_observed(
+    mut svc: engine.EngineService,
+    bundle: StockPluginBundle,
+    op: str,
+    payload: str,
+    job_folder: str,
+    compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
+    listener_secret: str,
+    watch: |str| -> bool,
+) -> Result<str, engine.EngineFault> needs { ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if svc.try_live_plugin_op(op, payload) is .Some(res) { return res }
     let args = engine.parse_json_obj(payload)?
     let has_session = engine.j_opt_str(args, "session") is .Some(_)
@@ -2973,6 +2986,8 @@ fn execute_plugin_job_loop_with(
         return execute_gpu_scene_bake_sync(mut svc, move sess_opt, args, payload, at, grants, root)
     }
 
+    let model_monitor = ModelProgress.watch(op, args)
+    defer { stop_model_progress(move model_monitor) }
     let ctx = pe_plugin.AuthorCtx.new(grants, at)
     ctx.actor = svc.actor.clone()
     ctx.model_reader = svc.plugins.model_reader
@@ -2984,7 +2999,7 @@ fn execute_plugin_job_loop_with(
     let transient_blobs = pe_codec.SortedMap.new<Vec<u8>>()
 
     for _ in 0u64..HOST_PLUGIN_MAX_ASKS {
-        let done = try dispatch_in_workspace(bundle, svc.plugins.commands, root, sess_opt, mut ctx, op, dispatch_payload)
+        let done = try dispatch_in_workspace(model_monitor, bundle, svc.plugins.commands, root, sess_opt, mut ctx, op, dispatch_payload)
         let out = match move done {
             .Ok(it) => it.clone()
             .Err(.Waiting) => {
@@ -3074,7 +3089,7 @@ fn execute_plugin_job_loop_with(
                         .Err(f) => pe_plugin.Answer.Text {text:cinema_gpu_error_json(f)}
                     }
                 } else if ask is .Script { library, source, input } && library == "fluid_gpu" {
-                    host_answer_fluid_gpu_ask(root, source, input)
+                    host_answer_fluid_gpu_ask(root, source, input, watch)
                 } else {
                     engine.Errands.run(root, ask)
                 }
@@ -3238,7 +3253,7 @@ pub fn execute_plugin_with_network_host(
     op: str,
     payload: str,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Random, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+needs { std.sys.Random, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
     let out = if op == "network.listen" {
         execute_plugin_job_loop_with(mut svc, bundle, op, payload, "", source_plugin_replay, new_random_hex()?)?
     } else { execute_plugin_author_loop(mut svc, bundle, op, payload)? }
@@ -3283,7 +3298,7 @@ needs { std.sys.Random, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, st
 fn run_host_plugin(
     mut svc: engine.EngineService, bundle: StockPluginBundle, home: str, op: str, payload: str,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
-) -> Result<str, engine.EngineFault> needs { AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Result<str, engine.EngineFault> needs { ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if op == "scene.lint" {
         let args = engine.parse_json_obj(payload)?
         if engine.j_opt_str(args, "run") is .Some(id) {
@@ -3303,7 +3318,7 @@ priv fn run_plugin_op(
     bundle: StockPluginBundle,
     op: str,
     payload: str,
-) -> Result<str, engine.EngineFault> needs { AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Result<str, engine.EngineFault> needs { ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
     execute_plugin_author_loop(mut svc, bundle, op, payload)
 }
 

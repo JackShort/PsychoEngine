@@ -24,7 +24,7 @@ fn own_worker() -> Option<JobWorker> needs { std.sys.Process } {
 /// progress to `progress.json` and terminal outcome to `done.json` atomically.
 fn run_job_worker(args: [str]) -> u8
 needs {
-    AuthorCache, engine.Errands,
+    ModelProgress, AuthorCache, engine.Errands,
     std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock,
     pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
 } {
@@ -36,7 +36,7 @@ needs {
 
 fn run_job_worker_with(args: [str], run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>) -> u8
 needs {
-    AuthorCache, engine.Errands,
+    ModelProgress, AuthorCache, engine.Errands,
     std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock,
     pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
 } {
@@ -180,7 +180,7 @@ needs { std.sys.Fs, std.sys.Stdio } {
 
 priv fn work_in(folder: str, mut op_out: str, run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>) -> Result<str, engine.EngineFault>
 needs {
-    AuthorCache, engine.Errands,
+    ModelProgress, AuthorCache, engine.Errands,
     std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock,
     pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
 } {
@@ -1346,7 +1346,7 @@ priv fn work_plugin_job(
     folder: str, op: str, input: std.json.Value,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> Result<str, engine.EngineFault>
-needs { AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+needs { ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let project_root = resolve_worker_project_root(folder, input)
     let request = input_request_obj(input)
     let (svc, bundle, sid, head_rev, _) = worker_service_for(project_root, input)?
@@ -1373,7 +1373,14 @@ needs { AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std
     }
     tell_progress_in(folder, op, 1u64, 2u64, "")?
     let film = op == "film.render" || op == "film.resume"
-    let out = execute_plugin_job_loop_with(mut svc, bundle, op, req_json, if film { folder } else { "" }, run_compiled_op)?
+    let out = execute_plugin_job_observed(mut svc, bundle, op, req_json, if film { folder } else { "" }, run_compiled_op, "", |line| {
+        if is_detached_job_folder(folder) {
+            if is_detached_job_cancelled(folder) { return false }
+            write_detached_job_progress(folder, line)
+            return true
+        }
+        tell_service("{\"progress\":${line}}") is .Ok(_)
+    })?
     let _ = stage_project_if_mutated(folder, svc, head_rev)?
     if film {
         let reply = engine.parse_json_obj(out)?
@@ -1452,7 +1459,7 @@ needs { std.sys.Fs, std.sys.Stdio } {
 
 priv fn work_script_submit(folder: str, input: std.json.Value, run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>) -> Result<str, engine.EngineFault>
 needs {
-    AuthorCache, engine.Errands,
+    ModelProgress, AuthorCache, engine.Errands,
     std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process,
     std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
 } {

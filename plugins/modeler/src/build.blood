@@ -277,12 +277,12 @@ pub fn build_model(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { 
 /// original asset remains the history and permission baseline while cooking.
 fn build_model_seeded(mut ctx:pe_plugin.AuthorCtx,args_json:str,seed:Option<Record>) -> str fails { pe_plugin.PluginError } {
     let cache = kernel.eval.Cache.new()
-    cached_build(mut cache, mut ctx, args_json, seed)?
+    cached_build(mut cache, mut ctx, args_json, seed, |_phase| {})?
 }
 
 fn cached_build(
     mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx,
-    args_json: str, seed: Option<Record>,
+    args_json: str, seed: Option<Record>, mark: |str| -> (),
 ) -> str fails { pe_plugin.PluginError } {
     let args = std.json.Value.parse(args_json) catch { _ => fail pe_plugin.refused("invalid_request", "The arguments are no JSON object.", "{}") }
     let .Some(id) = text_arg(args, "id") else { fail pe_plugin.refused("invalid_request", "model.build needs the `id` of the model.", "{}") }
@@ -413,9 +413,11 @@ fn cached_build(
     // 7. Load the pictures visible in the finished document, including restored pieces.
     let decal_pngs=decal_bytes(mut ctx,doc,image_digests,active_kept)?
 
+    mark("shapes")
     let shapes_at = std.perf.now_ns()
     // 8. Evaluate geometry via `packages/kernel`!
     let (model, eval_stats) = kernel.eval.evaluate(doc, mut cache) catch { e => fail explained(e) }
+    mark("checks")
     let check_at = std.perf.now_ns()
     let gone = settle_shared(mut ctx, mut model, before_record)?
     let count = model.triangles()
@@ -436,10 +438,12 @@ fn cached_build(
     }
 
     // 10. Synthesize procedural PBR texture atlas & material layers!
+    mark("textures")
     let textures_at = std.perf.now_ns()
     finish_model(mut model, doc.finish, quality.texture, decal_pngs, .None) catch { e => fail explained(e) }
 
     // 11. Fit real colliders & construct canonical `Record`!
+    mark("colliders")
     let colliders_at = std.perf.now_ns()
     let (facts, marks, fits_by_part, reused_fits) = model_facts_with_history(model, before_record)
     let record = Record.describe(model, facts)
@@ -452,6 +456,7 @@ fn cached_build(
     record.attach(facts)
     record.remember(model, marks, doc.finish.contains("atlas"))
 
+    mark("pictures")
     let pictures_at = std.perf.now_ns()
     // 12. Draw the requested views and passes on one contact sheet.
     let out = Fields.new()
@@ -500,6 +505,7 @@ fn cached_build(
         }
     }
 
+    mark("the engine's copy and its levels")
     let cook_at = std.perf.now_ns()
     // 14. Cook `VMD1` binary & save asset record + history + optional scene placement (when `full && !dry_run`).
     out.put("id", id)
@@ -533,6 +539,7 @@ fn cached_build(
     }
 
     let levels_ns = 0u64
+    mark("")
     let imported_at = std.perf.now_ns()
     if full {
         let cooked = cook_kernel_model(id,model,quality,.Some(doc.finish.clone()))?

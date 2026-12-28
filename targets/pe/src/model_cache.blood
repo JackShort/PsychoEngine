@@ -2,6 +2,18 @@
 /// in one process. Keep the bounded session cache in their common host.
 namespace pe
 
+pub shareable service ModelProgress default ModelProgress.Silent {
+    fn watch(op: str, args: std.json.Value) -> Option<ModelMonitor>
+}
+
+pub layer ModelProgress.Silent: ModelProgress {
+    fn watch(_op: str, _args: std.json.Value) -> Option<ModelMonitor> { .None }
+}
+
+pub layer ModelProgress.Live: ModelProgress needs { std.sys.Threads, std.sys.Stdio } {
+    fn watch(op: str, args: std.json.Value) -> Option<ModelMonitor> { start_model_progress(op, args) }
+}
+
 pub service AuthorCache {
     fn visit(f: (mut pe_modeler.RecentModels) -> Result<str, pe_plugin.PluginError>) -> Result<str, pe_plugin.PluginError>
 }
@@ -18,6 +30,7 @@ pub layer AuthorCache.Live(): AuthorCache {
 }
 
 fn dispatch_in_workspace(
+    monitor: Option<ModelMonitor>,
     bundle: StockPluginBundle, reg: pe_plugin.CommandRegistry, root: str, session: Option<engine.Session>,
     mut ctx: pe_plugin.AuthorCtx, cmd: str, args: str,
 ) -> str needs { AuthorCache } fails { pe_plugin.PluginError } {
@@ -27,9 +40,148 @@ fn dispatch_in_workspace(
         let scope = pe_codec.digest(std.json.encode([root.clone(), s.id.clone(), s.actor.clone()]))
         let clean = strip_session_envelope(args)
         let answer = AuthorCache.visit { (mut recent: pe_modeler.RecentModels) -> Result<str, pe_plugin.PluginError> =>
-            try recent.command(scope, mut ctx, cmd, clean)
+            try recent.command(scope, mut ctx, cmd, clean, |phase| {
+                if monitor is .Some(active) {
+                    active.status.with_mutex { (mut s: ModelStages) -> () => s.enter(phase) }
+                }
+            })
         }
         return answer?
     }
     pe_plugin.dispatch_author_command<StockPluginBundle>(bundle, reg, mut ctx, cmd, args)?
+}
+
+/// One monitor spans the complete command, including host requests for
+/// pictures. The worker only reads a short string while the modeler works.
+priv struct ModelStages {
+    now: str = ""
+    done: Vec<str> = []
+}
+
+priv fn ModelStages.enter(mut s: ModelStages, next: str) {
+    // A resumed pure command starts its shape pass again with cached inputs.
+    if next == "shapes" {
+        s.done.clear()
+    } else if !s.now.is_empty() && !s.done.contains(s.now) {
+        s.done.push(s.now.clone())
+    }
+    s.now = next.clone()
+}
+
+priv fn ModelStages.line(s: ModelStages, id: str, seconds: u64) -> str {
+    let working = if s.now.is_empty() { "still at work" } else { "working on ${s.now}" }
+    let done = if s.done.is_empty() { "" } else { ". Done: ${std.text.join(s.done, ", ")}" }
+    "model.build ${id}, ${seconds} s: ${working}${done}"
+}
+
+priv linear struct ModelReporter {
+    id: str
+    start: u64
+    first: u64
+    next: u64
+    end: std.sync.Shared<std.sync.WaitFlag>
+    status: std.sync.Shared<std.sync.Mutex<ModelStages>>
+}
+
+pub linear struct ModelMonitor {
+    end: std.sync.Shared<std.sync.WaitFlag>
+    status: std.sync.Shared<std.sync.Mutex<ModelStages>>
+    thread: std.sys.Thread<()>
+}
+
+priv fn ModelReporter.close(move r: ModelReporter) {
+    let ModelReporter { end, status, .. } = move r
+    std.sync.Shared.release(move end)
+    std.sync.Shared.release_mutex(move status)
+}
+
+priv fn ModelReporter.work(r: ModelReporter, tell: |str| -> ()) {
+    let sleep = r.first
+    loop {
+        let ended = r.end.with { f => f.wait_timeout(sleep) }
+        if ended { return }
+        let seconds = (std.perf.now_ns() - r.start) / 1_000_000_000u64
+        let message = r.status.with_mutex { (mut s: ModelStages) -> str => s.line(r.id, seconds) }
+        tell(message)
+        sleep = r.next
+    }
+}
+
+priv fn tell_model_progress(move r: ModelReporter) needs { std.sys.Stdio } {
+    r.work { (line: str) -> () =>
+        let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("${line}\n"))
+    }
+    r.close()
+}
+
+priv fn start_model_progress(op: str, args: std.json.Value) -> Option<ModelMonitor>
+needs { std.sys.Threads, std.sys.Stdio } {
+    if op != "model.build" { return .None }
+    let .Some(id) = engine.j_opt_str(args, "id") else { return .None }
+    if !world.valid_id(id) { return .None }
+    let end = std.sync.Shared.new(std.sync.WaitFlag.new())
+    let status = std.sync.Shared.new_mutex(ModelStages {})
+    let job = ModelReporter {
+        id, start: std.perf.now_ns(), first: 10_000_000_000u64, next: 15_000_000_000u64
+        end: end.share(), status: status.share()
+    }
+    match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("build-progress") }, tell_model_progress) {
+        .Ok(thread) => return .Some(ModelMonitor { end: move end, status: move status, thread: move thread })
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move failed
+            arg.close()
+            std.sync.Shared.release(move end)
+            std.sync.Shared.release_mutex(move status)
+        }
+    }
+    .None
+}
+
+priv fn stop_model_progress(move monitor: Option<ModelMonitor>) {
+    match move monitor {
+        .Some(active) => {
+            let ModelMonitor { end, status, thread } = move active
+            end.with { f => f.notify_all() }
+            std.sys.Thread.join(move thread)
+            std.sync.Shared.release(move end)
+            std.sync.Shared.release_mutex(move status)
+        }
+        .None => {}
+    }
+}
+
+
+test "model progress names long work and its completed steps, finishing wakes a short build" {
+    let end = std.sync.Shared.new(std.sync.WaitFlag.new())
+    let status = std.sync.Shared.new_mutex(ModelStages {})
+    let reporter = ModelReporter {
+        id: "smithy", start: std.perf.now_ns(), first: 1_000_000u64, next: 1_000_000u64
+        end: end.share(), status: status.share()
+    }
+    status.with_mutex { (mut phases: ModelStages) -> () =>
+        phases.enter("shapes")
+        phases.enter("textures")
+    }
+    let seen = Vec.new<str>()
+    reporter.work { (line: str) -> () =>
+        seen.push(line.clone())
+        if seen.len() == 2u64 { end.with { ended => ended.notify_all() } }
+    }
+    reporter.work { (line: str) -> () => seen.push(line.clone()) }
+    reporter.close()
+    std.sync.Shared.release(move end)
+    std.sync.Shared.release_mutex(move status)
+    assert seen.len() == 2u64
+    for word in seen {
+        assert word.starts_with("model.build smithy, ")
+        assert word.ends_with(" s: working on textures. Done: shapes")
+    }
+
+    provide { std.sys.Threads.Live, std.sys.SystemStdio } {
+        let .Ok(args) = engine.parse_json_obj("{\"id\":\"cup\"}") else { assert false; return }
+        let watch = start_model_progress("model.build", args)
+        let started = watch is .Some(_)
+        stop_model_progress(move watch)
+        assert started
+    }
 }
