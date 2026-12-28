@@ -215,7 +215,7 @@ impl world.GameplayModule for WebGameplayModule {
             if m.typed_call == 0u64 { return .Err("the typed game requires an active game.wasm bridge") }
             return m.step_typed(mut a, tick, seat, seed, mut events, mut finish_out)
         }
-        if m.inner.still { return .Ok(true) }
+        if m.inner.still { m.inner.invocations += 1u64; return .Ok(true) }
         let view = a.make_world_view(tick, seat, seed, .None)
         let me = world.ActorRef { world_id: a.sdk.world_id.clone(), id: "world", generation: 0u32 }
         let budget = world.StepBudget.new(world.DEFAULT_GAMEPLAY_MAX_STEPS)
@@ -912,6 +912,20 @@ priv fn WebGameSession.script_runtime(g: WebGameSession) -> str {
     else { "venom-script" }
 }
 
+priv fn WebGameSession.script_calls(g: WebGameSession) -> u64 {
+    if !g.linked.is_empty() { return g.linked[0u64].run.invocations }
+    if g.wasm_bridge.attached { return g.wasm_bridge.calls }
+    g.run.module.inner.invocations
+}
+
+priv fn WebGameSession.script_bytes(g: WebGameSession) -> u64 {
+    if !g.linked.is_empty() { return g.linked[0u64].payload_bytes() }
+    if g.wasm_bridge.attached {
+        return g.wasm_bridge.state_json.len() + g.wasm_bridge.initial_json.len() + g.wasm_bridge.about_json.len()
+    }
+    g.run.module.inner.payload_bytes() + g.run.module.prev_state_json.len()
+}
+
 pub fn WebGameSession.status_json(mut g: WebGameSession) -> str {
     let digest = g.run.digest()
     let active_plugins = g.run.plugins.active_names()
@@ -967,6 +981,14 @@ pub fn WebGameSession.status_json(mut g: WebGameSession) -> str {
     }
     jb.push_raw("],\"issues\":")
     jb.push_u64(g.read_issues.len())
+    let calls = g.script_calls()
+    jb.push_raw(",\"script\":{\"calls\":")
+    jb.push_u64(calls)
+    jb.push_raw(",\"requests\":")
+    jb.push_u64(calls)
+    jb.push_raw(",\"heap\":")
+    jb.push_u64(g.script_bytes())
+    jb.push_raw("},\"scriptHeapScope\":\"hostPayloadBytes\"")
     jb.push_raw(",\"scriptRuntime\":")
     jb.push_str(g.script_runtime())
     jb.push_raw(",\"runtime\":\"venom-wasm32\"}")
@@ -1201,7 +1223,7 @@ pub fn WebGameSession.play_state_json(mut g: WebGameSession) -> str {
 
 pub fn WebGameSession.budget_telemetry_json(mut g: WebGameSession) -> str {
     let .Some(authored) = g.run.template else { return "{}" }
-    let out = g.run.budget_telemetry_json(authored.budgets())
+    let out = g.run.state.play.telemetry.to_json(authored.budgets(), .Some(g.script_bytes()))
     g.last_out = out.clone()
     out
 }

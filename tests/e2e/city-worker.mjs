@@ -39,6 +39,59 @@ function fixture(actors, bodies, kind = 'dynamic', moving = 0) {
   return JSON.stringify(w)
 }
 
+function budget(game) {
+  const { scriptHeapBytes, ...report } = JSON.parse(game.budgetTelemetry())
+  return report
+}
+
+function compareLimits() {
+  // Three static bodies. Only an explicit true makes a static one a
+  // recipient. Silence another driver without removing its scripted slot.
+  const w = JSON.parse(fixture(8, 3, 'static'))
+  w.scene.entities[1].components.Driver.receive = true
+  w.scene.entities[6].components.Driver.receive = false
+  w.game.budgets = {
+    simulation: { sdkSlots: 8, actorChanges: 2 }, world: { bodies: 3 },
+    rendering: { tier: 'high' },
+  }
+  for (const limit of [5, 4]) {
+    w.game.budgets.simulation.receivingActors = limit
+    const raw = JSON.stringify(w)
+    const reference = new rust.Game(raw, orders)
+    const serial = new Game(raw, new Uint8Array())
+    try {
+      assert.deepEqual(budget(serial), budget(reference), 'configured opening limits')
+      if (limit === 5) {
+        for (const game of [reference, serial]) game.advance(1)
+        const expected = budget(reference)
+        assert.equal(expected.simulation.receivingActors.current, limit)
+        assert.ok(expected.warnings.length >= 3)
+        assert.ok(expected.webPortabilityWarnings.length)
+        assert.deepEqual(budget(serial), expected, 'configured warning thresholds')
+      } else {
+        for (const game of [reference, serial]) {
+          for (let i = 0; i < 10; i++)
+            game.command(JSON.stringify({ action: 'input', seat: 0, tick: 1, id: 'p' + i, input: {} }))
+          const before = game.ledger()
+          for (let attempt = 0; attempt < 2; attempt++) {
+            assert.throws(() => game.advance(1), /simulation\.receivingActors budget exceeded/)
+            const error = JSON.parse(game.status()).error
+            assert.match(error, /^gameplay tick 1 stopped before commit:/)
+            assert.match(error, /\[input p0,p1,p2,p3,p4,p5,p6,p7, 10 total\]$/)
+          }
+          assert.equal(game.tick(), 0)
+          assert.equal(game.ledger(), before)
+        }
+        assert.equal(JSON.parse(serial.status()).error, JSON.parse(reference.status()).error)
+        assert.deepEqual(budget(serial), budget(reference), 'rejected tick')
+      }
+    } finally {
+      reference.free()
+      serial.free()
+    }
+  }
+}
+
 let states = 0, rejected = 0
 function compare(actors, falling) {
   const world = fixture(actors, falling)
@@ -57,6 +110,7 @@ function compare(actors, falling) {
   const check = tick => {
     const expected = reference.ledger()
     const digest = reference.digest()
+    const expectedBudget = budget(reference)
     const hud = JSON.parse(reference.hud())
     const status = JSON.parse(reference.status())
     for (const game of [serial, detached]) {
@@ -64,13 +118,26 @@ function compare(actors, falling) {
       assert.equal(game.tick(), tick, label)
       assert.equal(game.ledger(), expected, label + ' ledger')
       assert.equal(game.digest(), digest, label + ' digest')
+      assert.deepEqual(budget(game), expectedBudget, label + ' budget telemetry')
       const actualHud = JSON.parse(game.hud(false))
       for (const [key, value] of Object.entries(hud))
         assert.deepEqual(actualHud[key], value, label + ' HUD ' + key)
       const actualStatus = JSON.parse(game.status())
       for (const [key, value] of Object.entries(status)) {
-        // The source and script runtime differ between the two players.
-        if (key === 'simulation' || key === 'script') continue
+        // Rules fingerprints describe different source languages. Rust's
+        // VM heap and Venom's retained host payload use different scopes.
+        if (key === 'simulation') {
+          assert.match(actualStatus.simulation, /^[a-f0-9]{64}$/)
+          continue
+        }
+        if (key === 'script') {
+          assert.equal(actualStatus.script.calls, value.calls, label + ' calls')
+          assert.equal(actualStatus.script.requests, value.requests, label + ' requests')
+          assert.equal(actualStatus.scriptHeapScope, 'hostPayloadBytes')
+          assert.ok(Number.isSafeInteger(actualStatus.script.heap) && actualStatus.script.heap > 0)
+          assert.equal(JSON.parse(game.budgetTelemetry()).scriptHeapBytes, actualStatus.script.heap)
+          continue
+        }
         assert.deepEqual(actualStatus[key], value, label + ' status ' + key)
       }
     }
@@ -216,6 +283,7 @@ if (option === '--sample') {
   console.log(JSON.stringify(sample(target, scenario)))
 } else {
   for (const [actors, falling] of [[31, 0], [32, 0], [65, 3], [65, 65]]) compare(actors, falling)
+  compareLimits()
   if (option === '--bench') benchmark(target)
   console.log(JSON.stringify({ states, rejected }))
 }

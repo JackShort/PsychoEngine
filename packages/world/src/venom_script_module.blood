@@ -201,6 +201,9 @@ priv fn vm_source_callbacks(src: str) -> pe_codec.SortedMap<str> {
 
 /// Pure-Venom deterministic standalone script, shared by the authoring host and both players.
 pub struct VenomScriptModule {
+    /// Diagnostic only. Forks inherit the total so abandoned worker rows
+    /// never contribute calls to the published run.
+    pub invocations: u64 = 0u64
     pub state_json: str
     pub script_source: str
     pub rules_id: str
@@ -438,6 +441,7 @@ impl GameplayModule for VenomScriptModule {
     fn clone_module(m: VenomScriptModule) -> VenomScriptModule {
         VenomScriptModule {
             state_json: m.state_json.clone()
+            invocations: m.invocations
             script_source: m.script_source.clone()
             rules_id: m.rules_id.clone()
             still: m.still
@@ -468,7 +472,7 @@ impl GameplayModule for VenomScriptModule {
 
     fn step(mut m: VenomScriptModule, mut ctx: HookCtx) -> Result<(), ScriptError> {
         ctx.charge(1u64)?
-        if m.still { return .Ok(()) }
+        if m.still { m.invocations += 1u64; return .Ok(()) }
         m.world_hook("step", "", mut ctx)
     }
 
@@ -550,13 +554,14 @@ priv fn vm_hook_input(ctx: HookCtx, hook: str, extra: str, params: str, allowed:
 priv fn VenomScriptModule.world_hook(mut m: VenomScriptModule, hook: str, extra: str, mut ctx: HookCtx) -> Result<(), ScriptError> {
     let .Some(body) = m.callbacks.get_cloned(hook) else { return .Ok(()) }
     let input = vm_hook_input(ctx, hook, extra, "{}", .None)
+    m.invocations += 1u64
     let next = m.invoke(body, m.state_json, input, mut ctx, .None)?
     m.state_json = move next
     .Ok(())
 }
 
 priv fn VenomScriptModule.behavior_hook(
-    m: VenomScriptModule, module_name: str, hook: str, extra: str, topic: str,
+    mut m: VenomScriptModule, module_name: str, hook: str, extra: str, topic: str,
     mut ctx: HookCtx, mut state: str, params: str,
 ) -> Result<(), ScriptError> {
     for i in 0u64..m.behaviors.len() {
@@ -578,6 +583,7 @@ priv fn VenomScriptModule.behavior_hook(
         let input = vm_hook_input(ctx, hook, extra, params, .Some(def.read.clone()))
         let limit = ctx.budget.limit
         if def.budget < ctx.budget.remaining() { ctx.budget.limit = ctx.budget.used + def.budget }
+        m.invocations += 1u64
         let next = m.invoke(body, state, input, mut ctx, .Some(i))
         ctx.budget.limit = limit
         state = next?
@@ -3051,4 +3057,34 @@ pub fn step(state: str, _input: str) -> Result<str, str> {
     }
     let ctx = HookCtx.new(move view, "", "", ActorRef { world_id: "main", id: "world", generation: 0u32 }, StepBudget.new(3000u64))
     assert m.step(mut ctx) is .Err(.BudgetExceeded { .. })
+}
+
+priv fn script_words_bytes(words: Vec<str>) -> u64 {
+    let size = 0u64
+    for i in 0u64..words.len() { size += words[i].len() }
+    size
+}
+
+fn script_map_bytes(entries: pe_codec.SortedMap<str>) -> u64 {
+    let size = 0u64
+    for i in 0u64..entries.len() {
+        if entries.key_at(i) is .Some(key) { size += key.len() }
+        if entries.val_at_view(i) is .Some(value) { size += value.len() }
+    }
+    size
+}
+
+/// Logical bytes of the code, schema and state payloads held by the script
+/// module. A shared string may back multiple fields. No allocator, process
+/// or unrelated simulation memory enters this count.
+pub fn VenomScriptModule.payload_bytes(m: VenomScriptModule) -> u64 {
+    let size = m.state_json.len() + m.script_source.len() + m.state_schema.len() + m.module_sig.len() + m.rules_id.len()
+    size += script_map_bytes(m.callbacks) + script_map_bytes(m.event_schemas) + script_map_bytes(m.component_schemas)
+    for i in 0u64..m.behaviors.len() {
+        let b = m.behaviors[i]
+        size += b.source.len() + b.name.len() + b.script.len() + b.state_schema.len() + script_map_bytes(b.callbacks)
+        size += script_words_bytes(b.hooks) + script_words_bytes(b.read) + script_words_bytes(b.write)
+        size += script_words_bytes(b.publish) + script_words_bytes(b.subscribe) + script_words_bytes(b.pools)
+    }
+    size
 }

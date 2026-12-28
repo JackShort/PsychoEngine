@@ -63,6 +63,9 @@ function compare(name, actors, sdk, ticks = checkpoints, budget) {
       const label = name + ' at tick ' + t
       assert.equal(b.ledger(), a.ledger(), label + ' (ledger)')
       assert.equal(b.digest(), a.digest(), label + ' (digest)')
+      const { scriptHeapBytes: rustHeap, ...expected } = JSON.parse(a.budgetTelemetry())
+      const { scriptHeapBytes: venomHeap, ...actual } = JSON.parse(b.budgetTelemetry())
+      assert.deepEqual(actual, expected, label + ' (usage, limits and warnings)')
       matched++
     }
   } finally {

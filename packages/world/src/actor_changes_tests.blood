@@ -169,7 +169,7 @@ priv fn answer_to(id: str, move c: ActorChange) -> str {
 }
 
 test "a wrong change stops the tick with the sentence of main" {
-    let wrong = "actors.crate: invalid dynamic transform, material or animation value"
+    let wrong = "gameplay tick 1 stopped before commit: actors.crate: invalid dynamic transform, material or animation value"
     let far = ActorChange.none()
     far.translation = .Some([200000.0f32, 0.0f32, 0.0f32])
     assert answer_to("crate", move far) == wrong
@@ -190,15 +190,15 @@ test "a wrong change stops the tick with the sentence of main" {
     assert answer_to("crate", move early) == wrong
     let turned = ActorChange.none()
     turned.rotation = .Some([0.0f32, 0.0f32, 0.0f32, 0.0f32])
-    assert answer_to("crate", move turned) == "actors.crate: degenerate quaternion"
+    assert answer_to("crate", move turned) == "gameplay tick 1 stopped before commit: actors.crate: degenerate quaternion"
     let layers = ActorChange.none()
     layers.layer_blend = .Some(.Some(0.5f32))
     layers.layer_blend_offset = .Some(.Some(0.5f32))
     assert answer_to("crate", move layers)
-        == "actors.crate: cannot set both layerBlend and layerBlendOffset in the same change"
+        == "gameplay tick 1 stopped before commit: actors.crate: cannot set both layerBlend and layerBlendOffset in the same change"
     let pushed = ActorChange.none()
     pushed.impulse = .Some([1.0f32, 0.0f32, 0.0f32])
-    assert answer_to("wall", move pushed) == "actors.wall: Forces and impulses require a dynamic body"
+    assert answer_to("wall", move pushed) == "gameplay tick 1 stopped before commit: actors.wall: Forces and impulses require a dynamic body"
 
     let name = ""
     for _ in 0u64..513u64 { name = "${name}x" }
@@ -297,7 +297,7 @@ pub fn step(state: str, input: str) -> Result<str, str> {
     // Invalid billboard set directly via ActorChange reports the exact error sentence.
     let bad_bb = ActorChange.none()
     bad_bb.billboard = .Some(.Some(Billboard { anchor: 0.0f32, roll: 101.0f32, clearance: 0.0f32, sort_center: 0.0f32, sort_clearance: .None }))
-    assert answer_to("crate", move bad_bb) == "actors.crate: invalid billboard anchor, roll, sortCenter or clearance"
+    assert answer_to("crate", move bad_bb) == "gameplay tick 1 stopped before commit: actors.crate: invalid billboard anchor, roll, sortCenter or clearance"
 }
 
 test "a picture shows every actor as a search for it does" {
@@ -641,4 +641,49 @@ test "numeric effect rows preserve the last representation, validate and clone" 
         assert p.change(edit) is .Err(_)
         assert p.emitter is .Some(e) && e.rate == 11.0f32
     }
+}
+
+test "simulation budget counts distinct changed actors and rolls back rejected ticks" {
+    let .Ok(run) = changes_run() else { assert false; return }
+    run.state.play.telemetry.limits.actor_changes = 1u64
+    for _ in 0u64..4u64 { wish_for(mut run, "crate", ActorChange.none()) }
+    assert run.step() is .Ok(_)
+    assert run.state.play.telemetry.changed == 1u64
+    assert run.step() is .Ok(_)
+    assert run.state.play.telemetry.changed == 0u64 && run.state.play.telemetry.changed_peak == 1u64
+    let before = run.digest()
+    wish_for(mut run, "crate", ActorChange.none())
+    wish_for(mut run, "lift", ActorChange.none())
+    assert run.step() is .Err(e) && e.contains("simulation.actorChanges budget exceeded: observed 2 distinct actors, limit 1")
+    assert run.state.tick == 2u32 && run.digest() == before
+    assert run.state.play.telemetry.changed == 0u64 && run.state.play.telemetry.changed_peak == 1u64
+}
+
+test "simulation budget recipient totals survive activation, rollback and roster changes" {
+    let .Ok(run) = changes_run() else { assert false; return }
+    let .Some(crate) = run.state.play.actor_index("crate") else { assert false; return }
+    let before = run.state.play.sdk.recipients
+    assert before >= 1u64
+    let next = run.state.play.stage_tick(true)
+    next.sdk.set_active(crate, false)
+    next.sdk.set_active(crate, false)
+    assert next.sdk.recipients == before - 1u64
+    next.sdk.set_active(crate, true)
+    next.sdk.set_active(crate, true)
+    assert next.sdk.recipients == before
+    next.sdk.set_active(crate, false)
+    run.state.play.reject_tick(mut next)
+    assert run.state.play.sdk.recipients == before && run.state.play.sdk.actors[crate].active
+    let slot = run.state.play.sdk.actors[crate].clone_actor()
+    slot.id = "guest"
+    slot.active = false
+    slot.pool = .Some("guests")
+    run.state.play.sdk.register_actor(move slot)
+    let last = run.state.play.sdk.actors.len() - 1u64
+    assert run.state.play.sdk.recipients == before
+    run.state.play.sdk.set_active(last, true)
+    assert run.state.play.sdk.recipients == before + 1u64
+    run.state.play.sdk.actors.truncate(last)
+    run.state.play.sdk.recount_recipients()
+    assert run.state.play.sdk.recipients == before
 }

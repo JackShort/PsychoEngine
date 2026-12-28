@@ -797,7 +797,7 @@ pub fn Arcade.apply_script_changes_full(
                 let sa = plan.actors[idx]
                 if a.command_actor(idx, sa.id) is .Some(ai) {
                     a.sdk.editing_actor(ai)
-                    a.sdk.actors[ai].active = true
+                    a.sdk.set_active(ai, true)
                     a.sdk.actors[ai].visible = sa.visible
                     a.sdk.actors[ai].generation = r.target.generation
                     a.poses.begin_life(ai, r.target.generation)
@@ -824,7 +824,7 @@ pub fn Arcade.apply_script_changes_full(
                 let sa = plan.actors[idx]
                 if a.command_actor(idx, sa.id) is .Some(ai) {
                     a.sdk.editing_actor(ai)
-                    a.sdk.actors[ai].active = false
+                    a.sdk.set_active(ai, false)
                     a.sdk.actors[ai].visible = false
                     let ch = ActorChange.none()
                     ch.visible = .Some(false)
@@ -1451,4 +1451,22 @@ impl<S: pe.Program + ProgramFork> GameplayModule for CompiledProgramModule<S> {
     fn on_behavior_message(mut _m: CompiledProgramModule<S>, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
     fn on_behavior_timer(mut _m: CompiledProgramModule<S>, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _t: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
     fn on_behavior_destroy(mut _m: CompiledProgramModule<S>, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+}
+
+/// The linked program owns its private allocations. Count the host's
+/// retained save and the populated script store, excluding spare capacity.
+pub fn CompiledProgramModule.payload_bytes<S>(m: CompiledProgramModule<S>) -> u64 {
+    let store = m.run.store
+    let size = m.saved_json.len() + m.id.len()
+    size += store.generations.len() * std.mem.size_of<u32>() + store.live.len() * std.mem.size_of<bool>()
+    size += store.instances.len() * std.mem.size_of<InstanceRow>()
+    size += store.components.len() * std.mem.size_of<pe_codec.SortedMap<str>>()
+    for i in 0u64..store.components.len() { size += script_map_bytes(store.components[i]) }
+    size += store.timers.len() * std.mem.size_of<KeptTimer>()
+    for i in 0u64..store.timers.len() { size += store.timers[i].key.len() + store.timers[i].data.len() }
+    size += store.queue.len() * std.mem.size_of<KeptMessage>()
+    for i in 0u64..store.queue.len() { size += store.queue[i].name.len() + store.queue[i].data.len() }
+    size += store.results.len() * std.mem.size_of<KeptResult>()
+    for i in 0u64..store.results.len() { size += store.results[i].key.len() + store.results[i].data.len() }
+    size
 }

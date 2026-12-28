@@ -34,6 +34,8 @@ pub fn BehaviorBinding.clone_binding(b: BehaviorBinding) -> BehaviorBinding {
 
 pub struct SdkActor {
     pub id: str
+    /// An authored recipient with a pose. Static bodies opt in explicitly.
+    pub receives: bool = true
     pub pool: Option<str>
     pub active: bool
     pub generation: u32
@@ -103,6 +105,7 @@ pub struct SdkStore {
     serial: u32 = 0u32
     pub world_id: str
     pub actors: Vec<SdkActor>
+    recipients: u64 = 0u64
     undo: ActorUndo = ActorUndo {}
     pub timers: Vec<SdkTimer>
     pub inbox: Vec<SdkMessage>
@@ -128,6 +131,7 @@ fn SdkStore.checkpoint(s: SdkStore, lend_actors: bool) -> SdkStore {
         scene_id: s.scene_id.clone(), version: s.version, serial: s.serial
         world_id: s.world_id.clone()
         actors: move actors
+        recipients: s.recipients
         timers: s.timers.clone()
         inbox: s.inbox.clone()
         behaviors: s.behaviors.clone()
@@ -181,7 +185,27 @@ pub fn SdkStore.free_pool_slots(s: SdkStore) -> Vec<FreePoolSlot> {
 }
 
 pub fn SdkStore.register_actor(mut s: SdkStore, move actor: SdkActor) {
+    if actor.active && actor.receives { s.recipients += 1u64 }
     s.actors.push(move actor)
+}
+
+/// Keep the live total on the same side of the tick transaction as the
+/// actors. A regular tick does not have to walk every slot to count them.
+fn SdkStore.set_active(mut s: SdkStore, i: u64, active: bool) {
+    if s.actors[i].active == active { return }
+    s.editing_actor(i)
+    if s.actors[i].receives {
+        if active { s.recipients += 1u64 }
+        else if s.recipients != 0u64 { s.recipients -= 1u64 }
+    }
+    s.actors[i].active = active
+}
+
+fn SdkStore.recount_recipients(mut s: SdkStore) {
+    s.recipients = 0u64
+    for i in 0u64..s.actors.len() {
+        if s.actors[i].active && s.actors[i].receives { s.recipients += 1u64 }
+    }
 }
 
 pub fn SdkStore.register_behavior(mut s: SdkStore, name: str, batch: bool) {

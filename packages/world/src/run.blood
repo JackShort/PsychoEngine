@@ -465,6 +465,24 @@ fn level_target_exists(project: Project, lv: LevelRuntime, target: str) -> bool 
     false
 }
 
+/// Only the owner reports a failure. A speculative result that lost a race
+/// with new input must never pause the live simulation.
+fn Run.stop_before_commit<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, why: str) -> str {
+    let tick = r.state.tick + 1u32
+    let commands = r.inputs.at_tick(tick)
+    let message = "gameplay tick ${tick} stopped before commit: ${why}"
+    if !commands.is_empty() {
+        let ids = ""
+        for i in 0u64..std.num.min(8u64, commands.len()) {
+            if i != 0u64 { ids = "${ids}," }
+            ids = "${ids}${commands[i].id}"
+        }
+        message = "${message} [input ${ids}, ${commands.len()} total]"
+    }
+    r.paused_error = .Some(message.clone())
+    move message
+}
+
 /// Shared level transaction for directly linked and dynamically loaded
 /// guests. A level can change before code reads its first actor or camera.
 /// Until the complete tick succeeds we must retain the outgoing world.
@@ -476,15 +494,13 @@ pub fn Run.begin_guest_level<M: GameplayModule, P: PluginSet>(
     mut r: Run<M, P>,
 ) -> Result<GuestLevel<P>, str> {
     if r.state.result is .Some(_) { return .Err("match_finished") }
+    if r.paused_error is .Some(why) { return .Err(why.clone()) }
     r.hand_progress()
     r.hand_voters()?
     let next = r.state.tick + 1u32
     match r.prepare_due_level_transition(next) {
         .Ok(prior) => .Ok(GuestLevel<P> { prior: move prior })
-        .Err(why) => {
-            r.paused_error = .Some(why.clone())
-            .Err(move why)
-        }
+        .Err(why) => .Err(r.stop_before_commit(why))
     }
 }
 
@@ -492,15 +508,15 @@ pub fn Run.finish_guest_level<M: GameplayModule, P: PluginSet>(
     mut r: Run<M, P>, move level: GuestLevel<P>, move result: Result<(), str>,
 ) -> Result<(), str> {
     if move level.prior is .Some((previous, walk, plugins)) {
-        if result is .Err(why) {
+        if result is .Err(_) {
             r.state = move previous
             r.walk = move walk
             r.go_back_to(plugins)
-            r.paused_error = .Some(why.clone())
         } else {
             r.retire_state(move previous)
         }
     }
+    if result is .Err(why) { return .Err(r.stop_before_commit(why)) }
     move result
 }
 
@@ -554,6 +570,7 @@ priv fn Run.prepare_due_level_transition<M: GameplayModule, P: PluginSet>(
 pub fn Run.step_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storable>(
     mut r: Run<CompiledProgramModule<S>, P>,
 ) -> Result<(), str> {
+    if r.paused_error is .Some(why) { return .Err(why.clone()) }
     r.hand_progress()
     if !(r.state.result is .None) { return .Err("match_finished") }
     r.hand_voters()?
@@ -563,8 +580,7 @@ pub fn Run.step_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storabl
     let level_rollback = match r.prepare_due_level_transition(next_tick) {
         .Ok(rb) => move rb
         .Err(why) => {
-            r.paused_error = .Some(why.clone())
-            return .Err(move why)
+            return .Err(r.stop_before_commit(why))
         }
     }
 
@@ -631,9 +647,7 @@ pub fn Run.step_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storabl
             r.walk = move saved_walk
             r.go_back_to(saved_plugins)
         }
-        let err_msg = why.clone()
-        r.paused_error = .Some(err_msg.clone())
-        return .Err(move err_msg)
+        return .Err(r.stop_before_commit(why))
     }
     let finish = ended?
     if level_rollback is .Some((old_state, _, _)) { r.retire_state(move old_state) }
@@ -966,6 +980,7 @@ pub fn Run.input<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move cmd: Co
 }
 
 pub fn Run.step<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> Result<(), str> {
+    if r.paused_error is .Some(why) { return .Err(why.clone()) }
     r.hand_progress()
     if !(r.state.result is .None) { return .Err("match_finished") }
     r.hand_voters()?
@@ -975,8 +990,7 @@ pub fn Run.step<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> Result<(),
     let level_rollback = match r.prepare_due_level_transition(next_tick) {
         .Ok(rb) => move rb
         .Err(why) => {
-            r.paused_error = .Some(why.clone())
-            return .Err(move why)
+            return .Err(r.stop_before_commit(why))
         }
     }
     r.state.play.metrics = move observation
@@ -992,8 +1006,7 @@ pub fn Run.step<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> Result<(),
                 r.walk = move saved_walk
                 r.go_back_to(saved_plugins)
             }
-            r.paused_error = .Some(why.clone())
-            return .Err(move why)
+            return .Err(r.stop_before_commit(why))
         }
     }
     if level_rollback is .Some((old_state, _, _)) { r.retire_state(move old_state) }

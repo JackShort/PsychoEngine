@@ -889,8 +889,12 @@ fn ActorSetup.instantiate(mut setup: ActorSetup, e: Entity, wp: Presentation) ->
             }
         }
     }
+    let receives = if e.driver is .Some(driver) && driver.receive is .Some(value) {
+        value
+    } else { !(e.body is .Some(body) && body.kind is .Static) }
     let actor = SdkActor {
         id: e.id.clone()
+        receives: pose is .Some(_) && receives
         pool: move pool_name
         active: !is_pooled
         generation: if is_pooled { 0u32 } else { 1u32 }
@@ -1009,6 +1013,8 @@ priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
     a.timelines = Timelines.from_project_entities(project, indices.view_of())
     a.sound_sources = SoundSources.of_project(project)
     a.telemetry = move tel
+    a.telemetry.limits = budgets.simulation
+    if !setup.roster.legacy_view { a.telemetry.record_slots(slots) }
     a.progress.most = progress_limit(budgets.simulation)
     a.runtime.open_targets(project)?
     a.runtime.material_schema = project.material_schema.copied()
@@ -1930,7 +1936,7 @@ pub fn Arcade.apply_intents(
                 a.sdk_on = true
                 if a.actor_index(target.id) is .Some(ai) {
                     a.sdk.editing_actor(ai)
-                    a.sdk.actors[ai].active = true
+                    a.sdk.set_active(ai, true)
                     a.sdk.actors[ai].visible = true
                     a.sdk.actors[ai].generation += 1u32
                     a.poses.begin_life(ai, a.sdk.actors[ai].generation)
@@ -1950,7 +1956,7 @@ pub fn Arcade.apply_intents(
                 a.sdk_on = true
                 if a.actor_index(target.id) is .Some(ai) && a.sdk.actors[ai].active {
                     a.sdk.editing_actor(ai)
-                    a.sdk.actors[ai].active = false
+                    a.sdk.set_active(ai, false)
                     a.sdk.actors[ai].visible = false
                     a.sdk.clear_timers_for(target.id)
                     let _ = a.physics.apply(target.id, .Enabled { enabled: false })
@@ -2080,7 +2086,7 @@ priv fn arcade_process_intents<M: GameplayModule>(
                 a.sdk_on = true
                 if a.actor_index(target.id) is .Some(ai) {
                     a.sdk.editing_actor(ai)
-                    a.sdk.actors[ai].active = true
+                    a.sdk.set_active(ai, true)
                     a.sdk.actors[ai].visible = true
                     a.sdk.actors[ai].generation += 1u32
                     a.poses.begin_life(ai, a.sdk.actors[ai].generation)
@@ -2114,7 +2120,7 @@ priv fn arcade_process_intents<M: GameplayModule>(
                             )?
                         }
                         a.sdk.editing_actor(ai)
-                        a.sdk.actors[ai].active = false
+                        a.sdk.set_active(ai, false)
                         a.sdk.actors[ai].visible = false
                         a.sdk.clear_timers_for(target.id)
                         let _ = a.physics.apply(target.id, .Enabled { enabled: false })
@@ -2719,6 +2725,7 @@ fn Arcade.step_pre_scripts_compiled(
     a.runtime.sound_rt.clock_parameters(tick)
     a.runtime.step_pre_tick(tick, a.controls, mut a.weather, mut a.params, mut events)
     if a.metrics.phases.len() <= 2u64 { a.metrics.cut("cpu.perception") }
+    a.telemetry.record_receiving(a.sdk.recipients)?
     .Ok(a.advance_sequence_staged(tick))
 }
 
@@ -2734,6 +2741,7 @@ fn Arcade.step_post_scripts<P: PluginSet>(
     run_queries: bool,
     mut events: Vec<SimEvent>,
 ) -> Result<(), str> {
+    a.telemetry.record_changes(a.wishes.actor_count())?
     let audio_held = a.runtime.frozen("audio")
     a.runtime.sound_rt.step_clock(tick, seed, audio_held, mut events, mut a.effects, a.sound_sources, mut a.named_sounds)?
     a.runtime.haptic_events(tick, mut events)
@@ -3047,6 +3055,8 @@ pub fn Arcade.switch_level(
     a.sdk.changing_layout()
     std.mem.swap(mut sdk.undo, mut a.sdk.undo)
     a.sdk = move sdk
+    a.telemetry.limits = budgets.simulation
+    if !setup.roster.legacy_view { a.telemetry.record_slots(slots) }
     a.poses = Poses.of(move names, move poses)
     a.poses.jumped()
     a.open_emitters(project, indices, tick)

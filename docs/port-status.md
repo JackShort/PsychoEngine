@@ -69,6 +69,10 @@ All forward hashes and seeks matched. Across both clock modes, the median time f
 
 The city replay pass also sends four ticks ahead at a time. It checks the Rust ledger, digest, HUD fields and common game status against both serial and detached Venom at 264 states, including 31 and 32 actors, sparse motion, every body moving and a reset using the no-seat sentinel. The source fingerprint differs across languages. Script runtime measurements are checked separately. In each scene an input invalidates a completed tick and the owner drops all its successors.
 
+The player tests also compare configured limits, live and peak usage, warning order, and the errors and rollback state for an over-budget tick. Receiving actors are counted before dispatch, with static bodies opted out by default. Multiple writes to one actor consume a single change slot. The run remains paused on rejection until it is restored or reset.
+
+The browser status includes the number of script calls and requests. Both counters track dispatches. `scriptHeapScope: "hostPayloadBytes"` identifies the scope of `script.heap` and `budgetTelemetry().scriptHeapBytes`. The standalone path counts retained module strings, callbacks, schemas and state. The linked path counts its host-held save and populated store. A separate Wasm guest reports the metadata and state payloads held by the bridge. These counts exclude allocation overhead, spare capacity, native program internals and guest-private memory. Rust's VM heap uses a different allocator. Measure whole-player memory separately.
+
 Use the exported blank city for a separate timing run. The output file must be new.
 
 ```sh

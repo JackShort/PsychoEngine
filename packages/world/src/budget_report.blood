@@ -1,0 +1,106 @@
+namespace world
+
+/// Resolved limits remain numeric even when live usage reports null for
+/// a limit. Pairs is optional in the authored and resolved forms.
+pub fn ResolvedBudgets.write_limits(b: ResolvedBudgets, mut out: JsonBuf) {
+    out.push_raw("{\"target\":")
+    out.push_str(b.target.as_str())
+    out.push_raw(",\"simulation\":{\"sdkSlots\":")
+    out.push_u64(b.simulation.sdk_slots)
+    out.push_raw(",\"receivingActors\":")
+    out.push_u64(b.simulation.receiving_actors)
+    out.push_raw(",\"actorChanges\":")
+    out.push_u64(b.simulation.actor_changes)
+    out.push_raw("},\"world\":{\"entities\":")
+    out.push_u64(b.world.entities)
+    out.push_raw(",\"bodies\":")
+    out.push_u64(b.world.bodies)
+    out.push_raw(",\"pairs\":")
+    if b.world.pairs is .Some(pairs) { out.push_u64(pairs) } else { out.push_raw("null") }
+    out.push_raw("},\"geometry\":{\"vertices\":")
+    out.push_u64(b.geometry.vertices)
+    out.push_raw(",\"indices\":")
+    out.push_u64(b.geometry.indices)
+    out.push_raw("},\"particles\":{\"emitters\":")
+    out.push_u64(b.particles.emitters)
+    out.push_raw(",\"slots\":")
+    out.push_u32(b.particles.slots)
+    out.push_raw(",\"perEmitter\":")
+    out.push_u32(b.particles.per_emitter)
+    out.push_raw("},\"assets\":{\"maxFileBytes\":")
+    out.push_u64(b.assets.max_file_bytes)
+    out.push_raw(",\"totalBytes\":")
+    out.push_u64(b.assets.total_bytes)
+    out.push_raw(",\"maxAssets\":")
+    out.push_u64(b.assets.max_assets)
+    out.push_raw(",\"maxAudioFiles\":")
+    out.push_u64(b.assets.max_audio_files)
+    out.push_raw(",\"maxAudioDecodedBytes\":")
+    out.push_u64(b.assets.max_audio_decoded_bytes)
+    out.push_raw(",\"maxAudioFileBytes\":")
+    out.push_u64(b.assets.max_audio_file_bytes)
+    out.push_raw(",\"maxAudioStreamBytes\":")
+    out.push_u64(b.assets.max_audio_stream_bytes)
+    out.push_raw(",\"maxAudioSeconds\":")
+    out.push_u64(b.assets.max_audio_seconds)
+    out.push_raw("},\"rendering\":{\"tier\":")
+    out.push_str(b.rendering.tier.as_str())
+    out.push_raw(",\"sunShadow\":")
+    out.push_u32(b.rendering.sun_shadow)
+    out.push_raw(",\"localShadowAtlas\":")
+    out.push_u32(b.rendering.local_shadow_atlas)
+    out.push_raw(",\"virtualCacheMiB\":")
+    out.push_u32(b.rendering.virtual_cache_mib)
+    out.push_raw(",\"texturePoolMiB\":")
+    out.push_u32(b.rendering.texture_pool_mib)
+    out.push_raw(",\"geometryPoolMiB\":")
+    out.push_u32(b.rendering.geometry_pool_mib)
+    out.push_raw(",\"shadowPoolMiB\":")
+    out.push_u32(b.rendering.shadow_pool_mib)
+    out.push_raw(",\"cutIndices\":")
+    out.push_u32(b.rendering.cut_indices)
+    out.push_raw(",\"gpuBudgetMiB\":")
+    out.push_u32(b.rendering.gpu_budget_mib)
+    out.push_raw("}}")
+}
+
+priv fn check_web(mut out: Vec<str>, field: str, value: u64, max: u64, unlimited: u64 = UNLIMITED_COUNT) {
+    if value < unlimited && value > max {
+        out.push("${field} (${value}) exceeds baseline web guidance (${max})")
+    }
+}
+
+priv fn check_web_tier(mut out: Vec<str>, field: str, value: u32, max: u32) {
+    if value > max { out.push("rendering.${field} (${value}) exceeds Standard web tier (${max})") }
+}
+
+pub fn ResolvedBudgets.web_portability_warnings(b: ResolvedBudgets) -> Vec<str> {
+    let out = Vec.new<str>()
+    if b.target is .Native { out.push("game.budgets.target is \"native\" (excluded from export.web)") }
+    check_web(mut out, "simulation.sdkSlots", b.simulation.sdk_slots, MAX_SDK_SLOTS)
+    check_web(mut out, "simulation.receivingActors", b.simulation.receiving_actors, MAX_RECEIVING_ACTORS)
+    check_web(mut out, "simulation.actorChanges", b.simulation.actor_changes, MAX_ACTOR_CHANGES)
+    check_web(mut out, "world.entities", b.world.entities, DEFAULT_WORLD_ENTITIES)
+    check_web(mut out, "world.bodies", b.world.bodies, DEFAULT_WORLD_BODIES)
+    check_web(mut out, "geometry.vertices", b.geometry.vertices, MAX_GEOMETRY_VERTICES)
+    check_web(mut out, "geometry.indices", b.geometry.indices, MAX_GEOMETRY_INDICES)
+    check_web(mut out, "particles.emitters", b.particles.emitters, MAX_PARTICLE_EMITTERS)
+    check_web(mut out, "particles.slots", b.particles.slots.to_u64(), MAX_PARTICLE_SLOTS.to_u64(), UNLIMITED_U32.to_u64())
+    check_web(mut out, "assets.maxFileBytes", b.assets.max_file_bytes, DEFAULT_ASSET_MAX_FILE_BYTES, UNLIMITED_BYTES)
+    check_web(mut out, "assets.totalBytes", b.assets.total_bytes, DEFAULT_ASSET_TOTAL_BYTES, UNLIMITED_BYTES)
+    check_web(mut out, "assets.maxAssets", b.assets.max_assets, DEFAULT_ASSET_MAX_COUNT)
+    check_web(mut out, "assets.maxAudioDecodedBytes", b.assets.max_audio_decoded_bytes, DEFAULT_AUDIO_MAX_DECODED_BYTES, UNLIMITED_BYTES)
+    let current = b.rendering
+    let baseline = RenderTier.Standard.defaults()
+    if current.tier is .High || current.tier is .Ultra {
+        out.push("rendering.tier (\"${current.tier.as_str()}\") targets desktop hardware above Standard web tier")
+    }
+    check_web_tier(mut out, "sunShadow", current.sun_shadow, baseline.sun_shadow)
+    check_web_tier(mut out, "localShadowAtlas", current.local_shadow_atlas, baseline.local_shadow_atlas)
+    check_web_tier(mut out, "virtualCacheMiB", current.virtual_cache_mib, baseline.virtual_cache_mib)
+    check_web_tier(mut out, "geometryPoolMiB", current.geometry_pool_mib, baseline.geometry_pool_mib)
+    check_web_tier(mut out, "texturePoolMiB", current.texture_pool_mib, baseline.texture_pool_mib)
+    check_web_tier(mut out, "shadowPoolMiB", current.shadow_pool_mib, baseline.shadow_pool_mib)
+    check_web_tier(mut out, "gpuBudgetMiB", current.gpu_budget_mib, baseline.gpu_budget_mib)
+    move out
+}
