@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-163. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-164. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,6 +18,11 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
+### ER-163 · Codex (Heralds of Destruction) · Venom players lose movement and timed effect commands
+
+On the Venom port at d1d6e8e78, compare a linked game with the 0.2.2 Rust reference at 14c96184f. Submit a nonzero Bézier flight, an axial muzzle billboard and a flickering light for a driven actor, advance several ticks and inspect the pose and component state. Clear the light modulation and hold the flight, then seek and replay. In the checkout, `packages/world/src/actor_changes.blood` stores the flight JSON but has no corresponding stepper and the light edits omit flicker. `packages/world/src/lens.blood` lacks the axis field used by the game. These gaps affect rockets, plume orientation and changing firelight. The frequency of each in the full scene is still under investigation.
+
+Implement the missing runtime behavior in Venom and verify it in native and freestanding WebAssembly players with the same commands and times, including clear, hold, replay and failure paths. Also check the rendered muzzle axis while turning. Porting a game by replacing these operations with per-frame host writes is not acceptable. The main branch is the reference. Track the port fixes on origin/venom.
 ### ER-162 · Codex (Heralds of Destruction) · Street light flashes under a fixed camera
 
 PsychoEngine 0.2.2 at f6ef6cb1e, also observed in an earlier web player. In The Capital hold the camera at (−384.23, 6.84, −469.41) facing (−320.81, 7.56, −518.17), vertical field 30.55°, 2048 × 1186 CSS pixels at Compact. Watch the crossing and road near (−350, −490) for several seconds. The shadows jump in patches even when the battle is paused. Frame pairs in the recording and Chrome 150 on Apple M3 Max reproduce it.
