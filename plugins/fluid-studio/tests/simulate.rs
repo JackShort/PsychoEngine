@@ -46,6 +46,26 @@ fn play<'a>(gpu: &'a Gpu, source: &str, mut see: impl FnMut(&Solver, i64)) -> Ta
 const PLUME: &str = "fluid({ cell: 0.04, seconds: 1.5 })\nsource(\"smoke\", sphere(0.2).at(0, 0.3, 0), { smoke: 1, heat: 250 })\nturbulence({ strength: 2, scale: 0.4 })";
 const BLAST: &str = "fluid({ cell: 0.08, seconds: 1 })\nground()\nburst(\"blast\", sphere(0.5).at(0, 0.5, 0), { fuel: 3, heat: 1500, spread: 6, rough: 1 })\nburning({ rate: 5, soot: 1.2, expand: 3 })\nbreakup({ strength: 20, scale: 0.25 })";
 
+#[test]
+fn transported_mass_is_never_negative() {
+    let Some((gpu, _turn)) = card() else { return };
+    let mut peak = [0.0_f32; 3];
+    for source in [BLAST, PLUME] {
+        play(gpu, source, |s, frame| {
+            let volume = s.volume().unwrap();
+            for cell in &volume.gas {
+                // Channel 1 is temperature relative to ambient and can legitimately be negative.
+                for (slot, channel) in [0, 2, 3].into_iter().enumerate() {
+                    let mass = cell[channel].to_f32();
+                    assert!(mass.is_finite() && mass >= 0., "frame {frame}, channel {channel}, {mass}");
+                    peak[slot] = peak[slot].max(mass);
+                }
+            }
+        });
+    }
+    assert!(peak.iter().all(|&v| v > 0.));
+}
+
 /// A driver can refuse a shader that every check of ours accepts. This says so
 /// within seconds, and simulates nothing.
 #[test]
@@ -680,5 +700,54 @@ fn the_floor_gets_the_light_of_the_fire_that_one_sees() {
         let right = 0.32 / std::f64::consts::PI * sent * geometry;
         println!("smoke {smoke}, soot {soot}{}: the floor gets {got:.5}, {:+.1} % from {right:.5}", if detail.is_empty() { "" } else { " with detail" }, (got / right - 1.) * 100.);
         assert!((got / right - 1.).abs() < 0.2);
+    }
+}
+
+// A single advected row with a varying face velocity and two occupied cells.
+// Before the fix, the first-order value was 0.09 at the centre. The reverse
+// trace clamps that to zero, then the mixing term still subtracts 0.001349.
+// Test the actual two kernels, with a negative temperature to guard its sign.
+#[test]
+fn gas_diffusion_preserves_nonnegative_mass_and_signed_heat() {
+    let Some((gpu, _turn)) = card() else { return };
+    let src = concat!(include_str!("../src/shaders/common.wgsl"), include_str!("../src/shaders/advect.wgsl"));
+    let there = gpu.kernel("gas there", src, "gas_there", "urrrrrrwr");
+    let back = gpu.kernel("gas back", src, "gas_back", "urrrrrrwr");
+    const N: usize = 3 * 512;
+    let mut step = [[0_f32; 4]; 16];
+    step[0] = [1., 1., 0., 0.]; // dt = cell = 1
+    let params = gpu.uniform(&step);
+    let links = gpu.filled("links", &[0_u32; 3 * 27]);
+    let places = gpu.filled("places", &[[0_i32; 4]; 3]);
+    let list = gpu.filled("active", &[2_u32]);
+    let mut velocities = [[0_f32; 4]; N];
+    let mut kinds = [0_u32; N];
+    let mut gas = [[0_f32; 4]; N];
+    let mid = 2 * 512 + 3 + 8 * (3 + 8 * 3);
+    for i in 2 * 512..N {
+        kinds[i] = 1;
+        velocities[i][0] = 0.4 + 0.2 * ((i % 8) as f32 - 3.);
+        gas[i][1] = -2.;
+    }
+    gas[mid - 1] = [0.2, -2., 0.2, 0.2];
+    gas[mid + 1] = [0.85, -2., 0.85, 0.85];
+    let flow = gpu.filled("flow", &velocities);
+    let kinds = gpu.filled("kinds", &kinds);
+    let start = gpu.filled("start", &gas);
+    let size = (N * 16) as u64;
+    let half = gpu.buffer("there", size);
+    let end = gpu.buffer("back", size);
+    let mut work = gpu.work();
+    work.bricks(&there, &[&params, &links, &places, &list, &flow, &start, &start, &half, &kinds], 1);
+    work.bricks(&back, &[&params, &links, &places, &list, &flow, &start, &half, &end, &kinds], 1);
+    work.go();
+    let read = gpu.fetch(&[(&half, size), (&end, size)]).unwrap();
+    let half: Vec<[f32; 4]> = bytemuck::pod_collect_to_vec(&read[0]);
+    let end: Vec<[f32; 4]> = bytemuck::pod_collect_to_vec(&read[1]);
+    assert!((half[mid][0] - 0.09).abs() < 1e-5, "{:?}", half[mid]);
+    assert!((end[mid][1] + 2.).abs() < 1e-5, "{:?}", end[mid]);
+    for k in [0, 2, 3] {
+        assert!(end[mid - 1][k] > 0.);
+        assert!(end[2 * 512..].iter().all(|g| g[k].is_finite() && g[k] >= 0.), "{:?}", end[mid]);
     }
 }

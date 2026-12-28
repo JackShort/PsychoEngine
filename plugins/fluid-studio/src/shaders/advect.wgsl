@@ -102,7 +102,11 @@ fn mixing(b:u32,c:vec3i)->f32{
  var out=clamp(there[i]+.5*(from_[i]-again),came.low,came.high);
  let share=mixing(b,c);
  for(var a=0u;a<3u;a++){for(var k=-1;k<2;k+=2){let j=cell(b,c+k*AXES[a]);if j>=512u&&kinds[j]<SOLID{out+=share*(there[j]-there[i]);}}}
- to[i]=out;
+ // Diffusion uses the transported field. The correction can leave less
+ // material than that flux removes. Keep temperature relative to ambient
+ // signed, and let non-finite errors propagate to the solver diagnostics.
+ let finite=(bitcast<vec4u>(out)&vec4u(0x7f800000u))!=vec4u(0x7f800000u);
+ to[i]=select(out,vec4f(0.),finite&(out<vec4f(0.))&vec4<bool>(true,false,true,true));
 }
 fn flow_at(b:u32,p:vec3f,a:u32,back:bool)->vec3f{
  let q=p-select(vec3f(.5),vec3f(0.),vec3u(0u,1u,2u)==vec3u(a));
