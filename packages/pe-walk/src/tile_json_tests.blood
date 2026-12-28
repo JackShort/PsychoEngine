@@ -1,0 +1,42 @@
+namespace pe_walk
+
+test "PEWALK04 serialized tiles keep the packed graph and reject stale and damaged caches" {
+    let t = NavTerrain.flat_dry()
+    let cfg = WalkConfig.new([-4.0f32, -4.0f32, 4.0f32, 4.0f32], 0.5f32)
+    let a = tile_bake(cfg, 8u32, t, -2.0f32, NavPhysics.new()) catch { NavError { .. } => { assert false; return } }
+    assert a.spans() == 256u64
+    assert a.seams() > 0u64
+    assert a.valid_cache(cfg, 8u32)
+    let raw = a.to_json_bytes()
+    let b = NavTile.from_json_bytes(raw.view_of()) catch { std.json.Bad { .. } => { assert false; return } }
+    assert b.valid_cache(cfg, 8u32)
+    assert !b.valid_cache(cfg, 16u32)
+    let encoded = b.to_json_bytes()
+    assert encoded.view_of().eq(raw.view_of())
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    assert text.contains("\"seams_diag\":[{\"from\":")
+    assert !text.contains("\"seams_once\"")
+    let bad = text.replace("\"side\":16", "\"side\":257")
+    assert (try NavTile.from_json_bytes(bad)) is .Err(_)
+    assert (try NavTile.from_json_bytes(raw.view_of()[0u64..raw.len()-1u64])) is .Err(_)
+    let stale = text.replace("\"Remote\":[[", "\"Remote\":[[6000,")
+    assert (try NavTile.from_json_bytes(stale)) is .Err(_)
+    let unused = text.replace("\"digest\":\"", "\"digest\":\"1")
+    let stale_d = NavTile.from_json_bytes(unused) catch { std.json.Bad { .. } => { assert false; return } }
+    assert !stale_d.valid_cache(cfg, 8u32)
+    let other = text.replace("\"supports\":[\"", "\"supports\":[\"other-")
+    let changed = NavTile.from_json_bytes(other) catch { std.json.Bad { .. } => { assert false; return } }
+    assert !changed.valid_cache(cfg, 8u32)
+}
+
+test "PEWALK04 flat 32 metre cell has the Rust graph fingerprint and canonical bytes" {
+    let cfg = WalkConfig.new([-16.0f32, -16.0f32, 16.0f32, 16.0f32], 1.0f32)
+    let tile = tile_bake(cfg, 32u32, NavTerrain.flat_dry(), -10.0f32, NavPhysics.new()) catch { NavError { .. } => { assert false; return } }
+    assert tile.spans() == 1024u64
+    assert tile.digest == "9a1c300c9ff5d342eccd07d88bfe411dbd55a5a500e02d69ee2820964d7d41e9"
+    let raw = tile.to_json_bytes()
+    assert raw.len() == 60765u64
+    let data = pe_codec.asset_deflate(raw.view_of(), 2u8)
+    assert data.len() == 6206u64
+    assert pe_codec.sha256(data.view_of()) == "2bfdace0d68f9c2bf612f28137395cc83ab5226c146996a55dd61c81830772ef"
+}

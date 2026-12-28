@@ -23,7 +23,7 @@ pub enum PackedTarget {
     Remote { col: [i32; 2], y: f32 }
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Json)
 pub struct ExtraEdge {
     pub from: u32
     pub to: u32
@@ -31,7 +31,7 @@ pub struct ExtraEdge {
     pub sides: Option<[u32; 2]>
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct OrthoSeam {
     pub from: u32
     pub col: [i32; 2]
@@ -149,7 +149,7 @@ pub fn PackedLayer.local_at(pl: PackedLayer, i: u64, side: u32, margin: u32, gri
 pub fn PackedLayer.valid_cache(pl: PackedLayer, k: u32) -> bool {
     let n = pl.len()
     let col_count = k.to_u64() * k.to_u64()
-    if n > 1000000u64
+    if k == 0u32 || col_count > 4294967295u64 || n > 2147483647u64
         || pl.support_idx.len() != n || pl.mask.len() != n || pl.ys.len() != n || pl.normals.len() != n
     {
         return false
@@ -303,43 +303,16 @@ pub fn tile_side(config: WalkConfig, size: u32) -> (u32, u32) fails { NavError }
 
 @deterministic
 priv fn compute_tile_digest(k: u32, m: u32, grid_min: f32, spacing: f32, layers: pe_codec.SortedMap<PackedLayer>) -> str {
-    let h = pe_codec.Blake3Hasher.new()
-    h.update_str("tile-4:")
-    h.update_u32_le(k)
-    h.update_u32_le(m)
-    h.update_u32_le(std.f32.to_bits(grid_min))
-    h.update_u32_le(std.f32.to_bits(spacing))
-    h.update_u64_le(layers.len())
-    for i in 0u64..layers.len() {
-        if layers.key_at(i) is .Some(name) && layers.val_at_view(i) is .Some(pl) {
-            h.update_str(name)
-            h.update_u64_le(pl.columns.len())
-            for j in 0u64..pl.columns.len() {
-                h.update_u32_le(pl.columns[j])
-                h.update_u32_le(pl.support_idx[j])
-                h.update_u32_le(pl.mask[j].to_u32())
-                h.update_f32_le(pl.ys[j])
-                for a in 0u64..3u64 { h.update_f32_le(pl.normals[j][a]) }
-            }
-            h.update_u64_le(pl.extra.len())
-            for j in 0u64..pl.extra.len() {
-                h.update_u32_le(pl.extra[j].from)
-                h.update_u32_le(pl.extra[j].to)
-                h.update_u32_le(pl.extra[j].cost)
-            }
-            h.update_u64_le(pl.seams_ortho.len())
-            for j in 0u64..pl.seams_ortho.len() {
-                h.update_u32_le(pl.seams_ortho[j].from)
-                h.update_u32_le(pl.seams_ortho[j].col[0u64].to_u32())
-                h.update_u32_le(pl.seams_ortho[j].col[1u64].to_u32())
-                h.update_f32_le(pl.seams_ortho[j].y)
-                h.update_u32_le(pl.seams_ortho[j].cost)
-            }
-            h.update_u64_le(pl.seams_once.len())
-            h.update_u64_le(pl.seams_diag.len())
-        }
-    }
-    h.finish_hex()
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.str("tile-4")
+    w.u64(k.to_u64())
+    w.u64(m.to_u64())
+    w.u64(std.f32.to_bits(grid_min).to_u64())
+    w.u64(std.f32.to_bits(spacing).to_u64())
+    write_tile_layers(mut w, layers)
+    w.end_array()
+    pe_codec.digest(w.view_of())
 }
 
 @deterministic

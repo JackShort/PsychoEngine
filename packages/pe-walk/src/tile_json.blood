@@ -1,0 +1,249 @@
+/// PEWALK04 stores the same packed layers as the tile fingerprint. Keep field
+/// order, f32 spellings (including -0.0), and the Local/Remote tags stable.
+namespace pe_walk
+
+priv fn write_tile_target(mut w: std.json.Writer, dest: PackedTarget) {
+    w.begin_object()
+    match dest {
+        .Local { idx } => w.field_u64("Local", idx.to_u64())
+        .Remote { col, y } => {
+            w.key("Remote")
+            w.begin_array()
+            w.value(col)
+            w.f32(y)
+            w.end_array()
+        }
+    }
+    w.end_object()
+}
+
+priv fn write_tile_layer(mut w: std.json.Writer, layer: PackedLayer) {
+    w.begin_object()
+    w.key("supports")
+    w.begin_array()
+    for name in layer.supports {
+        w.str_with(name, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+    }
+    w.end_array()
+    w.key("columns")
+    w.value(layer.columns)
+    w.key("support_idx")
+    w.value(layer.support_idx)
+    w.key("mask")
+    w.value(layer.mask)
+    w.key("ys")
+    w.begin_array()
+    for y in layer.ys { w.f32(y) }
+    w.end_array()
+    w.key("xy_overrides")
+    w.begin_array()
+    for item in layer.xy_overrides {
+        w.begin_array()
+        w.u64(item.idx.to_u64())
+        w.value(item.xz)
+        w.end_array()
+    }
+    w.end_array()
+    w.key("normals")
+    w.begin_array()
+    for normal in layer.normals { w.value(normal) }
+    w.end_array()
+    w.key("extra")
+    w.value(layer.extra)
+    w.key("seams_ortho")
+    w.value(layer.seams_ortho)
+    w.key("seams_diag")
+    w.begin_array()
+    for seam in layer.seams_diag {
+        w.begin_object()
+        w.field_u64("from", seam.from.to_u64())
+        w.key("to")
+        write_tile_target(mut w, seam.to)
+        w.field_u64("cost", seam.cost.to_u64())
+        w.key("sides")
+        w.begin_array()
+        for side in seam.sides { write_tile_target(mut w, side) }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    if !layer.seams_once.is_empty() {
+        w.key("seams_once")
+        w.value(layer.seams_once)
+    }
+    w.end_object()
+}
+
+priv fn write_tile_layers(mut w: std.json.Writer, layers: pe_codec.SortedMap<PackedLayer>) {
+    w.begin_object()
+    for i in 0u64..layers.len() {
+        if layers.key_at(i) is .Some(name) && layers.val_at_view(i) is .Some(layer) {
+            w.key(name)
+            write_tile_layer(mut w, layer)
+        }
+    }
+    w.end_object()
+}
+
+pub fn NavTile.to_json_bytes(t: NavTile) -> Vec<u8> {
+    let w = std.json.Writer.with_capacity(256u64 + 24u64 * t.spans())
+    w.begin_object()
+    w.field_u64("side", t.side.to_u64())
+    w.field_u64("margin", t.margin.to_u64())
+    w.field_f32("grid_min", t.grid_min)
+    w.field_f32("spacing", t.spacing)
+    w.key("layers")
+    write_tile_layers(mut w, t.layers)
+    w.field_str("digest", t.digest)
+    w.end_object()
+    let bytes = w.finish_bytes()
+    bytes.into_vec()
+}
+
+@cold
+priv fn damaged_tile(at: u64) -> std.json.Bad {
+    std.json.Bad { at, field: .None, expected: "a valid navigation tile", found: .Other }
+}
+
+/// Match named fields in any order, rejecting duplicate known fields and
+/// skipping unknown fields as the stored representation does.
+priv fn tile_key(mut p: std.json.Pull, mut seen: u32, names: [str]) -> Option<u64> fails { std.json.Bad } {
+    loop {
+        let .Some(key) = p.next_field_key()? else { return .None }
+        for i in 0u64..names.len() {
+            if std.json.key_eq(key, names[i]) {
+                let bit = 1u32 << i.to_u32()
+                if seen & bit != 0u32 { fail damaged_tile(p.offset()) }
+                seen |= bit
+                return .Some(i)
+            }
+        }
+        p.skip_value()?
+    }
+}
+
+priv fn tile_item(mut p: std.json.Pull) fails { std.json.Bad } {
+    if p.next_elem_kind()? is .None { fail damaged_tile(p.offset()) }
+}
+
+priv fn tile_end(mut p: std.json.Pull) fails { std.json.Bad } {
+    if p.next_elem_kind()? is .Some(_) { fail damaged_tile(p.offset()) }
+}
+
+priv fn tile_target(mut p: std.json.Pull) -> PackedTarget fails { std.json.Bad } {
+    p.enter_object()?
+    let .Some(name) = p.next_field_key()? else { fail damaged_tile(p.offset()) }
+    let result = if std.json.key_eq(name, "Local") {
+        PackedTarget.Local { idx: p.decode<u32>()? }
+    } else if std.json.key_eq(name, "Remote") {
+        p.enter_array()?
+        tile_item(mut p)?
+        let col = p.decode<[i32; 2]>()?
+        tile_item(mut p)?
+        let y = p.decode<f32>()?
+        tile_end(mut p)?
+        PackedTarget.Remote { col, y }
+    } else { fail damaged_tile(p.offset()) }
+    if p.next_field_key()? is .Some(_) { fail damaged_tile(p.offset()) }
+    result
+}
+
+priv fn tile_diagonal(mut p: std.json.Pull) -> DiagSeam fails { std.json.Bad } {
+    p.enter_object()?
+    let seen = 0u32
+    let seam = DiagSeam {
+        from: 0u32, to: .Local { idx: 0u32 }, cost: 0u32,
+        sides: [PackedTarget.Local { idx: 0u32 }; 2]
+    }
+    while tile_key(mut p, mut seen, ["from", "to", "cost", "sides"])? is .Some(field) {
+        if field == 0u64 { seam.from = p.decode<u32>()? }
+        else if field == 1u64 { seam.to = tile_target(mut p)? }
+        else if field == 2u64 { seam.cost = p.decode<u32>()? }
+        else {
+            p.enter_array()?
+            for i in 0u64..2u64 {
+                tile_item(mut p)?
+                seam.sides[i] = tile_target(mut p)?
+            }
+            tile_end(mut p)?
+        }
+    }
+    if seen != 15u32 { fail damaged_tile(p.offset()) }
+    seam
+}
+
+priv fn tile_layer(mut p: std.json.Pull) -> PackedLayer fails { std.json.Bad } {
+    p.enter_object()?
+    let seen = 0u32
+    let layer = PackedLayer {
+        supports: [], columns: [], support_idx: [], mask: [], ys: [],
+        xy_overrides: [], normals: [], extra: [], seams_ortho: [], seams_diag: [], seams_once: []
+    }
+    while tile_key(mut p, mut seen, [
+        "supports", "columns", "support_idx", "mask", "ys", "xy_overrides",
+        "normals", "extra", "seams_ortho", "seams_diag", "seams_once"
+    ])? is .Some(field) {
+        if field == 0u64 { layer.supports = p.decode<Vec<str>>()? }
+        else if field == 1u64 { layer.columns = p.decode<Vec<u32>>()? }
+        else if field == 2u64 { layer.support_idx = p.decode<Vec<u32>>()? }
+        else if field == 3u64 { layer.mask = p.decode<Vec<u8>>()? }
+        else if field == 4u64 { layer.ys = p.decode<Vec<f32>>()? }
+        else if field == 5u64 {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                p.enter_array()?
+                tile_item(mut p)?
+                let idx = p.decode<u32>()?
+                tile_item(mut p)?
+                let xz = p.decode<[f32; 2]>()?
+                tile_end(mut p)?
+                layer.xy_overrides.push(XyOverride { idx, xz })
+            }
+        } else if field == 6u64 { layer.normals = p.decode<Vec<[f32; 3]>>()? }
+        else if field == 7u64 { layer.extra = p.decode<Vec<ExtraEdge>>()? }
+        else if field == 8u64 { layer.seams_ortho = p.decode<Vec<OrthoSeam>>()? }
+        else if field == 9u64 {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                layer.seams_diag.push(tile_diagonal(mut p)?)
+            }
+        } else { layer.seams_once = p.decode<Vec<OrthoSeam>>()? }
+    }
+    if seen & 1023u32 != 1023u32 { fail damaged_tile(p.offset()) }
+    move layer
+}
+
+/// Decode each f32 from the decimal token itself. Passing through a JSON
+/// number tree loses the sign of -0.0 and can change a tile's fingerprint.
+pub fn NavTile.from_json_bytes(raw: [u8]) -> NavTile fails { std.json.Bad } {
+    let p = std.json.Pull.new(raw)
+    p.enter_object()?
+    let seen = 0u32
+    let tile = NavTile {
+        side: 0u32, margin: 0u32, grid_min: 0.0f32, spacing: 0.0f32,
+        layers: pe_codec.SortedMap.new<PackedLayer>(), digest: ""
+    }
+    while tile_key(mut p, mut seen, ["side", "margin", "grid_min", "spacing", "layers", "digest"])? is .Some(field) {
+        if field == 0u64 { tile.side = p.decode<u32>()? }
+        else if field == 1u64 { tile.margin = p.decode<u32>()? }
+        else if field == 2u64 { tile.grid_min = p.decode<f32>()? }
+        else if field == 3u64 { tile.spacing = p.decode<f32>()? }
+        else if field == 4u64 {
+            p.enter_object()?
+            let scratch = std.bytes.Bytes.new()
+            while p.next_field_key_bytes(mut scratch)? is .Some(key) {
+                let name = std.text.from_utf8_slice(key) catch { std.Malformed => fail damaged_tile(p.offset()) }
+                let layer = tile_layer(mut p)?
+                if tile.layers.insert(move name, move layer) is .Some(_) { fail damaged_tile(p.offset()) }
+            }
+        } else { tile.digest = p.read_str()? }
+    }
+    if seen != 63u32 || !p.at_end() || tile.side < 4u32 || tile.side > 256u32 || tile.margin > tile.side {
+        fail damaged_tile(p.offset())
+    }
+    for i in 0u64..tile.layers.len() {
+        let .Some(layer) = tile.layers.val_at_view(i) else { fail damaged_tile(p.offset()) }
+        if !layer.valid_cache(tile.side) { fail damaged_tile(p.offset()) }
+    }
+    move tile
+}
