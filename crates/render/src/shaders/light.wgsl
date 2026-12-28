@@ -213,9 +213,9 @@ fn sun_soft(i:u32,p:vec3f,uv:vec2f,z:f32,n:vec3f,px:vec2f)->f32{
    // The pattern turns with the temporal jitter and is fixed without it.
    let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
    let spin=TAU*fract(52.9829189*fract(dot(px,vec2f(.06711056,.00583715)))+phase);
-   // The detail cascade searches as far in metres as the near one, so a
-   // wide penumbra keeps its width across the detail cascade's border.
-   let widest=24.*select(metres,f.cascade_pitch[0],i==SUN_DETAIL);
+   // The detail cascade searches as far in metres as the near one, and a larger map
+   // as one of 2048, so a wide penumbra keeps its width across borders and on any card.
+   let widest=24.*select(metres,f.cascade_pitch[0],i==SUN_DETAIL)*max(1.,sun_side(i)/2048.);
    let reach=clamp(f.soft.z,1.5*metres,widest)/metres*texel;
    let bias=(.5*metres+.02)/span;
    let start=vec2f(cos(spin),sin(spin));
