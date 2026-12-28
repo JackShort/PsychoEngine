@@ -226,8 +226,8 @@ fn Arcade.checkpoint_copy(a: Arcade, omit_actors: bool, opening_layout: bool, re
 /// The staged tick takes the live acceleration structures with it. Only a
 /// rollback needs to rebuild them from the immutable shape definitions.
 /// Persistent snapshots still include everything needed for direct queries.
-fn Arcade.stage_tick(mut a: Arcade, lend_actors: bool = false) -> Arcade {
-    let next = a.tick_checkpoint(false, lend_actors)
+fn Arcade.stage_tick(mut a: Arcade, lend_actors: bool = false, lend_bodies: bool = false) -> Arcade {
+    let next = a.tick_checkpoint(false, lend_actors, lend_bodies)
     if lend_actors {
         std.mem.swap(mut next.sdk.actors, mut a.sdk.actors)
         std.mem.swap(mut next.sdk.undo, mut a.sdk.undo)
@@ -235,6 +235,7 @@ fn Arcade.stage_tick(mut a: Arcade, lend_actors: bool = false) -> Arcade {
         next.swap_motion_tables(mut a)
     }
     std.mem.swap(mut next.physics, mut a.physics)
+    next.physics.staging_bodies = !a.physics.motion_rows.is_empty()
     next.physics.prepare_reads()
     std.mem.swap(mut next.poses, mut a.poses)
     std.mem.swap(mut next.sound_sources, mut a.sound_sources)
@@ -253,16 +254,16 @@ fn Arcade.swap_motion_tables(mut a: Arcade, mut other: Arcade) {
 fn Arcade.reject_tick(mut a: Arcade, mut next: Arcade) {
     if next.sdk.undo.active { next.swap_motion_tables(mut a) }
     next.sdk.give_back_actors(mut a.sdk)
-    a.physics.rebuild_shapes()
+    a.physics.restore_bodies(mut next.physics)
     next.poses.roll_back()
     std.mem.swap(mut next.poses, mut a.poses)
     std.mem.swap(mut next.sound_sources, mut a.sound_sources)
 }
 
-fn Arcade.tick_checkpoint(a: Arcade, ready: bool, lend_actors: bool = false) -> Arcade {
+fn Arcade.tick_checkpoint(a: Arcade, ready: bool, lend_actors: bool = false, lend_bodies: bool = false) -> Arcade {
     let lend_motion = !ready && lend_actors
     Arcade {
-        physics: a.physics.copy_physics(ready)
+        physics: a.physics.copy_physics(ready, lend_bodies)
         terrain: a.terrain.clone_terrain()
         water_y: a.water_y
         water_records: a.water_records.clone()

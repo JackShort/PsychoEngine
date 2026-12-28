@@ -38,6 +38,7 @@ pub fn SimState.finish_guest_tick<P: PluginSet>(
     state.play.step_post_scripts(mut plugins, tick, state.seed, move due, true, mut events)?
     state.play.sdk.finish_actor_edits()
     state.play.poses.finish_tick()
+    state.play.physics.finish_bodies()
     state.play.record_emitters(tick)
     let progress = state.play.progress.take_returned()
     state.tick = tick
@@ -61,11 +62,12 @@ pub fn Run.publish_guest_tick<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>,
 /// Keep the previous frame for rollback. Changes to persistent actor slots
 /// already retain their old values for interpolation, so the transaction can
 /// use those same entries as an undo log.
-pub fn Arcade.before_recorded(mut a: Arcade, lend_actors: bool = false) -> Arcade {
+pub fn Arcade.before_recorded(mut a: Arcade, lend_actors: bool = false, lend_bodies: bool = false) -> Arcade {
     a.runtime.new_actor_materials.clear()
     let slots = std.mem.replace(mut a.runtime.actor_materials, pe_codec.SortedMap.new<ActorMaterialSlots>())
     let previous = std.mem.replace(mut a.runtime.previous_actor_materials, pe_codec.SortedMap.new<ActorMaterialSlots>())
-    let saved = a.tick_checkpoint(false, lend_actors)
+    let saved = a.tick_checkpoint(false, lend_actors, lend_bodies)
+    a.physics.staging_bodies = !saved.physics.motion_rows.is_empty()
     if lend_actors { a.sdk.begin_actor_edits() }
     a.runtime.actor_materials = move slots
     saved.runtime.previous_actor_materials = move previous
@@ -76,7 +78,7 @@ pub fn Arcade.before_recorded(mut a: Arcade, lend_actors: bool = false) -> Arcad
 pub fn Arcade.abort_recorded(mut a: Arcade, move saved: Arcade) {
     if a.sdk.undo.active { a.swap_motion_tables(mut saved) }
     a.sdk.give_back_actors(mut saved.sdk)
-    saved.physics.rebuild_shapes()
+    saved.physics.restore_bodies(mut a.physics)
     a.poses.roll_back()
     std.mem.swap(mut saved.poses, mut a.poses)
     std.mem.swap(mut saved.sound_sources, mut a.sound_sources)
@@ -105,7 +107,7 @@ priv fn Run.step_recorded_inner<M: GameplayModule, P: PluginSet + std.Storable, 
 ) -> Result<(), str> {
     let next = run.state.tick + 1u32
     let commands = run.inputs.at_tick(next)
-    let rollback = run.state.play.before_recorded(PluginSet.tracks_actor_writes(run.plugins))
+    let rollback = run.state.play.before_recorded(PluginSet.tracks_actor_writes(run.plugins), PluginSet.tracks_body_writes(run.plugins))
     run.state.play.metrics = run.profile.begin()
     let old_state = run.module.snapshot_state_json()
     let staged = PluginSet.copy_without_tables(run.plugins)

@@ -3,26 +3,29 @@
 // scripts/wasm.sh client directory. The blank template's orders do nothing.
 // Use its empty source slot on the Venom side to isolate unlinked physics.
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
+import { performance } from 'node:perf_hooks'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const [root, client] = process.argv.slice(2)
+const [root, client, option, target, scenario] = process.argv.slice(2)
 const read = (dir, file) => readFileSync(resolve(dir, file))
 async function load(dir) {
   const mod = await import(pathToFileURL(resolve(dir, 'player.js')))
   const wasm = mod.initSync({ module: read(dir, 'player_bg.wasm') })
-  return { Game: mod.Game, e: wasm.exports }
+  return { Game: mod.Game, e: wasm.exports ?? wasm }
 }
-const rust = await load(root)
-const { Game, e } = await load(client)
+const rust = option === '--sample' && target !== 'rust' ? null : await load(root)
+const { Game, e } = option === '--sample' && target === 'rust' ? rust : await load(client)
 const project = JSON.parse(read(root, 'world.json'))
 const orders = read(root, 'orders.psbc')
 assert.equal(project.scripts[project.game.rules], '')
 assert.ok(project.scene.entities[0].components.Camera)
 delete project.files
 
-function fixture(actors, falling) {
+function fixture(actors, falling, kind = 'dynamic') {
   const w = { ...project, scene: { ...project.scene,
     entities: structuredClone(project.scene.entities.slice(0, actors + 1)) } }
   assert.equal(w.scene.entities.length, actors + 1)
@@ -30,7 +33,7 @@ function fixture(actors, falling) {
     if (!i) continue
     actor.components.Driver = {}
     if (i <= falling) actor.components.Body = {
-      kind: 'dynamic', shape: { type: 'sphere', radius: 0.018 }, mask: 0, terrain: false,
+      kind, shape: { type: 'sphere', radius: 0.018 }, mask: 0, terrain: false,
     }
   }
   return JSON.stringify(w)
@@ -92,5 +95,77 @@ function compare(actors, falling) {
     for (const game of [reference, serial, detached]) game.free()
   }
 }
-for (const [actors, falling] of [[31, 0], [32, 0], [65, 3], [65, 65]]) compare(actors, falling)
-console.log(JSON.stringify({ states, rejected }))
+// --bench report.json runs the three paths in fresh processes. Isolate the
+// cost of making and publishing a tick. Worker sleep, scheduling and draws
+// need separate end-to-end tests in a threaded player.
+function sample(mode, bodies) {
+  const world = fixture(1000, bodies, 'kinematic')
+  const bytes = () => e.memory.buffer.byteLength
+  const initial = bytes()
+  const started = performance.now()
+  const game = new Game(world, mode === 'rust' ? orders : new Uint8Array())
+  const handle = game._handle
+  const job = mode === 'worker' ? e.pe_tick_begin(handle) : null
+  if (mode === 'worker') assert.ok(job)
+  const startupMs = performance.now() - started
+  const opened = bytes()
+  function tick(i) {
+    if (!job) return game.advance(1)
+    const row = e.pe_tick_record(handle, i)
+    if (!row || e.pe_tick_calculate(job, row) !== 1 || e.pe_tick_publish(handle, row) !== 1)
+      throw new Error('detached tick failed at ' + i)
+  }
+  try {
+    const warmup = 200, count = 1800
+    for (let i = 1; i <= warmup; i++) tick(i)
+    const warmed = bytes()
+    const samples = new Float64Array(count)
+    for (let i = 0; i < count; i++) {
+      const start = performance.now()
+      tick(warmup + i + 1)
+      samples[i] = performance.now() - start
+    }
+    const final = bytes()
+    assert.equal(game.tick(), warmup + count)
+    const sorted = samples.slice().sort()
+    const percentile = p => sorted[Math.ceil(count * p) - 1]
+    return {
+      mode, actors: 1000, bodies, warmup, count, startupMs, p50: percentile(.5), p95: percentile(.95),
+      p99: percentile(.99), memoryBytes: { initial, opened, warmed, final },
+      digest: game.digest(), ledger: hash(game.ledger()), samplesMs: [...samples],
+    }
+  } finally {
+    if (job) e.pe_tick_close(job)
+    game.free()
+  }
+}
+function hash(bytes) {
+  return createHash('sha256').update(bytes).digest('hex')
+}
+function benchmark(output) {
+  assert.ok(output, 'provide a new JSON output path')
+  const report = { node: process.version, arch: process.arch, platform: process.platform,
+    rust: hash(read(root, 'player_bg.wasm')), venom: hash(read(client, 'player_bg.wasm')),
+    scene: hash(read(root, 'world.json')), orders: hash(orders), runs: [] }
+  for (const n of [0, 1000]) {
+    let reference
+    for (const mode of ['rust', 'serial', 'worker', 'worker', 'serial', 'rust']) {
+      const child = spawnSync(process.execPath, [process.argv[1], root, client, '--sample', mode, String(n)],
+        { encoding: 'utf8', timeout: 180000 })
+      if (child.status !== 0) throw new Error(child.error?.message ?? (child.stderr || child.stdout))
+      const result = JSON.parse(child.stdout)
+      if (!reference) reference = result
+      assert.equal(result.digest, reference.digest, mode + ' digest, bodies ' + n)
+      assert.equal(result.ledger, reference.ledger, mode + ' ledger, bodies ' + n)
+      report.runs.push(result)
+    }
+  }
+  writeFileSync(output, JSON.stringify(report) + '\n', { flag: 'wx' })
+}
+if (option === '--sample') {
+  console.log(JSON.stringify(sample(target, Number(scenario))))
+} else {
+  for (const [actors, falling] of [[31, 0], [32, 0], [65, 3], [65, 65]]) compare(actors, falling)
+  if (option === '--bench') benchmark(target)
+  console.log(JSON.stringify({ states, rejected }))
+}

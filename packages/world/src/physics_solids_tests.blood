@@ -227,3 +227,71 @@ test "a staged physics tick retains its tree and an aborted reshape restores the
     assert prior.step([], mut module, mut plugins, mut walk, 1000u64) is .Ok(_)
     assert state.tick == 1u32 && state.play.physics.snapshot_json() == prior.play.physics.snapshot_json()
 }
+
+test "compact body rollback keeps original solids after motion, replacement and a rejected reshape" {
+    let w = world_to_change()
+    assert w.insert("row", brick_row(59u64, [], 1.0f32), HOUSE_PLACE, HOUSE_TURN) is .Ok(_)
+    let a = Arcade.bare(move w, Terrain.flat(-20.0f32), -1000.0f32, SdkStore.new("main"))
+    let (_, i) = a.physics.find_body("row")
+    let original = a.physics.clone_physics()
+    let before = a.physics.snapshot_json()
+    let version = a.physics.body_revision
+    let id = a.physics.ref_at(a.physics.entries[i].index.to_u64())
+    for mode in 0u32..6u32 {
+        let next = a.stage_tick(true, true)
+        assert a.physics.entries.is_empty()
+        assert a.physics.motion_rows.len() == original.entries.len()
+        assert next.physics.before_edit is .None
+        assert next.physics.apply("crate", .Impulse { v: [1.0f32, 3.0f32, 2.0f32] }) is .Ok(_)
+        if mode == 1u32 {
+            let (_, at) = next.physics.find_body("crate")
+            let m = MassProperties.of(next.physics.entries[at].body)
+            m.mass = .Some(3.0f32)
+            assert next.physics.apply("crate", .MassProperties { patch: m }) is .Ok(_)
+        }
+        if mode == 2u32 {
+            assert next.physics.apply("wall", .CollisionFilter { layer: .Some(4u32), mask: .Some(0u32), group: .Some(9u32) }) is .Ok(_)
+        }
+        if mode == 3u32 {
+            assert next.physics.remove_many(["row", "crate"]) is .Ok(_)
+            assert next.physics.insert("aaa", Body.default(), HOUSE_PLACE, HOUSE_TURN) is .Ok(_)
+        }
+        if mode == 4u32 {
+            assert next.physics.replace_own_solids(row_remains("row", brick_row(59u64, [3u64], 1.0f32))) is .Ok(_)
+        }
+        if mode == 5u32 {
+            let scratch = next.physics.clone_physics()
+            assert scratch.remove_many(["row"]) is .Ok(_)
+            next.physics.accept_scratch(move scratch)
+        }
+        assert (next.physics.before_edit is .Some(_)) == (mode != 0u32)
+        a.reject_tick(mut next)
+        assert a.physics.snapshot_json() == before
+        assert a.physics.body_revision == version && a.physics.motion_rows.is_empty()
+        assert a.physics.ref_at(a.physics.entries[i].index.to_u64()) == id
+        let .Tree { tree: old } = original.entries[i].built else { assert false; return }
+        let .Tree { tree: after } = a.physics.entries[i].built else { assert false; return }
+        assert tree_difference(after, old) == ""
+    }
+}
+
+test "compact body rollback in a linked guest preserves targets and previous poses" {
+    let a = Arcade.bare(world_to_change(), Terrain.flat(-20.0f32), -1000.0f32, SdkStore.new("main"))
+    let (_, row) = a.physics.find_body("lift")
+    a.physics.entries[row].prev_pose = .Some((HOUSE_PLACE, HOUSE_TURN))
+    assert a.physics.apply("lift", .KinematicTarget { translation: [5.0f32, 5.5f32, 0.0f32], rotation: HOUSE_TURN }) is .Ok(_)
+    let before = a.physics.snapshot_json()
+    let saved = a.before_recorded(true, true)
+    assert saved.physics.entries.is_empty()
+    a.physics.entries[row].prev_pose = .None
+    a.physics.entries[row].target = .None
+    a.abort_recorded(move saved)
+    assert a.physics.snapshot_json() == before
+    assert a.physics.entries[row].prev_pose is .Some(_)
+    assert a.physics.entries[row].target is .Some(_)
+    let fallback = a.stage_tick()
+    assert a.physics.motion_rows.is_empty()
+    fallback.physics.entries[row].body.mass = 100.0f32
+    a.reject_tick(mut fallback)
+    assert a.physics.snapshot_json() == before
+}

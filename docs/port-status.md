@@ -65,6 +65,19 @@ The advancing runs had 5,418 visible props, 65,016 opaque visual triangles and 2
 
 All forward hashes and seeks matched. Across both clock modes, the median time for the eight seeks ranged from 5.03 to 5.71 ms for Rust and 0.71 to 0.83 ms for Venom. The remaining RGB differences are open. The synthetic city contains no combat logic or animated roster. Use `tests/e2e/linked_turn.py --city --threaded` for the animated roster, and compare the actual game on matching hardware before making a frame rate claim.
 
+## Simulation worker measurements
+
+The city replay pass also sends four ticks ahead at a time. It checks the Rust ledger and digest against both serial and detached Venom at 260 states, including 31 and 32 actors, sparse motion and every body moving. In each scene an input invalidates a completed tick and the owner drops all its successors.
+
+Use the exported blank city for a separate timing run. The output file must be new.
+
+```sh
+node tests/e2e/city-worker.mjs "$RUST_WEB"/app-* "$VENOM_WEB"/app-* \
+  --bench target/city-worker.json
+```
+
+Each path runs twice in separate Node processes in forward and reverse order. Each measurement uses 200 warmup ticks and 1,800 timed ticks. The input has 1,000 drivers and either zero or 1,000 independent kinematic spheres. The harness verifies the complete final ledger and digest. It records raw times, binary hashes and linear memory at load, opening, warmup and completion. It measures the worker calls synchronously and excludes scheduling, graphics and the cost of a linked game program. Recheck those costs in a threaded export under active camera input.
+
 ## Linked game setup
 
 Rows 1–3 and 13–16 have a working path for a game compiled with its player. Set `PE_LINK_GAME` to the absolute path of a manifest containing `game`, `rules`, `package`, `namespace` and a `packages` map from package names to relative paths. Generate the project’s rules file with `python3 scripts/link_game.py --script "$PE_LINK_GAME" > "$PROJECT/scripts/$RULES.venom"` from the engine checkout, where `PROJECT` is the game directory and `RULES` is the manifest’s rules name. Build the desktop and web players with the same manifest. A change to a linked package requires regenerating the binding and rebuilding both players.

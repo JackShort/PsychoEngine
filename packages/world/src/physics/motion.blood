@@ -1,0 +1,95 @@
+/// Rollback and detached ticks normally change only the moving part of
+/// each body. Retain the definitions on their owner until a shape, filter,
+/// mass property or the body table actually changes.
+namespace world
+
+struct BodyTickState {
+    pose: Pose
+    force: [f32; 3]
+    torque: [f32; 3]
+    quiet: u16
+    target: Option<([f32; 3], [f32; 4])>
+    controller: Option<CharacterMove>
+    wheels: Vec<Wheel>
+    frame_motion: Option<([f32; 3], [f32; 3])>
+    lift: Option<f32>
+    prev_pose: Option<([f32; 3], [f32; 4])>
+}
+
+fn Physics.capture_motion(w: Physics) -> Vec<BodyTickState> {
+    let rows = Vec.with_capacity<BodyTickState>(w.entries.len())
+    for e in w.entries {
+        let wheels = Vec.with_capacity<Wheel>(e.wheels.len())
+        for wheel in e.wheels { wheels.push(wheel) }
+        rows.push(BodyTickState {
+            pose: e.pose.clone_pose()
+            force: e.force
+            torque: e.torque
+            quiet: e.quiet
+            target: e.target
+            controller: e.controller
+            wheels: move wheels
+            frame_motion: e.frame_motion
+            lift: e.lift
+            prev_pose: e.prev_pose
+        })
+    }
+    move rows
+}
+
+fn Physics.restore_motion(mut w: Physics) {
+    while !w.motion_rows.is_empty() {
+        let i = w.motion_rows.len() - 1u64
+        let row = w.motion_rows.pop() catch { _ => break }
+        w.entries[i].pose = move row.pose
+        w.entries[i].force = row.force
+        w.entries[i].torque = row.torque
+        w.entries[i].quiet = row.quiet
+        w.entries[i].target = row.target
+        w.entries[i].controller = row.controller
+        w.entries[i].wheels = move row.wheels
+        w.entries[i].frame_motion = row.frame_motion
+        w.entries[i].lift = row.lift
+        w.entries[i].prev_pose = row.prev_pose
+    }
+    w.motion_rows = []
+}
+
+/// Save the original table once, before the first definition edit. The
+/// poses it contains may already have changed and are restored separately.
+fn Physics.editing_bodies(mut w: Physics) {
+    if w.staging_bodies && w.before_edit is .None {
+        w.before_edit = .Some(w.copy_entries(false))
+    }
+    w.body_revision = w.body_revision.wrapping_add(1u64)
+}
+
+/// Experiments, ragdolls and held pieces solve into a private copy. Their
+/// intermediate kinematic bodies never become the original definitions.
+fn Physics.accept_scratch(mut w: Physics, move next: Physics) {
+    if w.staging_bodies {
+        if next.body_revision != w.body_revision { w.editing_bodies() }
+        next.before_edit = w.before_edit.take()
+        next.staging_bodies = true
+    }
+    w = move next
+}
+
+fn Physics.finish_bodies(mut w: Physics) {
+    w.staging_bodies = false
+    w.before_edit = .None
+}
+
+fn Physics.restore_bodies(mut saved: Physics, mut live: Physics) {
+    if saved.motion_rows.is_empty() {
+        saved.rebuild_shapes()
+        return
+    }
+    if live.before_edit.take() is .Some(original) {
+        saved.entries = move original
+        saved.rebuild_shapes()
+    } else {
+        std.mem.swap(mut saved.entries, mut live.entries)
+    }
+    saved.restore_motion()
+}

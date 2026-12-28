@@ -911,6 +911,12 @@ priv fn clone_body_slots(slots: [u32], entries: [BodyEntry]) -> Vec<u32> {
 }
 
 pub struct Physics {
+    // Compact rows on rollback and detached snapshots only. Live bodies
+    // retain their definitions and collision accelerators during a step.
+    motion_rows: Vec<BodyTickState> = []
+    staging_bodies: bool = false
+    before_edit: Option<Vec<BodyEntry>> = .None
+    body_revision: u64 = 0u64
     // Derived collision data only. Cold on copies, resets and restores.
     recent_solids: RecentSolids = RecentSolids {}
     // Only actor motion is staged here. The body table keeps its order
@@ -2285,7 +2291,7 @@ fn Physics.rebuild_shapes(mut w: Physics) {
     }
 }
 
-fn Physics.copy_physics(w: Physics, ready: bool) -> Physics {
+fn Physics.copy_entries(w: Physics, ready: bool) -> Vec<BodyEntry> {
     let entries = Vec.with_capacity<BodyEntry>(w.entries.len())
     for i in 0u64..w.entries.len() {
         let e = w.entries[i]
@@ -2313,6 +2319,11 @@ fn Physics.copy_physics(w: Physics, ready: bool) -> Physics {
             prev_pose: e.prev_pose
         })
     }
+    move entries
+}
+
+fn Physics.copy_physics(w: Physics, ready: bool, lend_bodies: bool = false) -> Physics {
+    let entries = if lend_bodies { Vec.new<BodyEntry>() } else { w.copy_entries(ready) }
     // The source maps already have sorted, unique keys. Preserve that order
     // and deep-copy the versioned geometry directly.
     let versions = w.shape_versions.clone()
@@ -2335,13 +2346,15 @@ fn Physics.copy_physics(w: Physics, ready: bool) -> Physics {
     for i in 0u64..w.joint_impulses.len() { j_imp.push(w.joint_impulses[i]) }
     let c_imp = Vec.with_capacity<CachedManifold>(w.contact_impulses.len())
     for i in 0u64..w.contact_impulses.len() { c_imp.push(w.contact_impulses[i].clone_manifold()) }
-    let next_slots = clone_body_slots(w.body_slots.view_of(), entries.view_of())
+    let next_slots = clone_body_slots(w.body_slots.view_of(), w.entries.view_of())
     Physics {
         config: w.config.clone_config()
         held_pieces: w.held_pieces.clone_map()
         water_tick: w.water_tick
         entries: move entries
         body_slots: move next_slots
+        body_revision: w.body_revision
+        motion_rows: if lend_bodies { w.capture_motion() } else { Vec.new<BodyTickState>() }
         events: move events
         broken_joints: move broken
         joint_impulses: move j_imp
