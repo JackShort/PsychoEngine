@@ -387,6 +387,8 @@ pub(crate) struct Layer {
     pub frosted: bool,
     /// What they read of the copy.
     pub area: Area,
+    /// Union of the cells touched by the draws, across every eye.
+    painted: Area,
 }
 /// The part of the picture that a layer needs a copy of, in shares of its width and height.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -418,6 +420,18 @@ impl Area {
     }
 }
 impl Layer {
+    /// Only the draws in between can change a complete copy made earlier in
+    /// this pass. A partial copy or an unknown footprint starts over.
+    pub fn copy_after(&self, before: &Self) -> Area {
+        if self.frosted && self.area == Area::Whole && before.frosted && before.area == Area::Whole
+            && matches!(before.painted, Area::Part(_))
+        {
+            before.painted
+        } else {
+            self.area
+        }
+    }
+
     fn push(&mut self, k: usize, at: u32, frosted: bool) {
         self.frosted |= frosted;
         match self.runs.last_mut() {
@@ -479,6 +493,7 @@ pub(crate) fn layers(draws: &[crate::visual::Draw], reach: &[Vec4], clips: &[Mat
             }
             for (clip, taken) in clips.iter().zip(&mut taken) {
                 let [x, y] = cells(clip, ball, GRID);
+                layers[layer].painted.join(covered(&x, &y, GRID));
                 for y in y {
                     taken[y * GRID[0] + x.start..y * GRID[0] + x.end].fill(layer as u16 + 1);
                 }
@@ -491,13 +506,33 @@ pub(crate) fn layers(draws: &[crate::visual::Draw], reach: &[Vec4], clips: &[Mat
 fn outline(clip: &Mat4, ball: Vec4) -> Area {
     const FINE: [usize; 2] = [512, 512];
     let [x, y] = cells(clip, ball, FINE);
+    covered(&x, &y, FINE)
+}
+
+fn covered(x: &std::ops::Range<usize>, y: &std::ops::Range<usize>, grid: [usize; 2]) -> Area {
     if x.is_empty() || y.is_empty() {
         return Area::Nothing;
     }
     // Rows count upwards in clip space and downwards in the picture.
-    let [w, h] = FINE.map(|n| n as f32);
+    let [w, h] = grid.map(|n| n as f32);
     Area::Part([x.start as f32 / w, 1. - y.end as f32 / h, x.end as f32 / w, 1. - y.start as f32 / h])
 }
+/// Project affected texels through the blur filter. Four source texels on
+/// either side cover the widest 2.6 texel ring with bilinear filtering.
+/// Round outwards for odd sizes and the last levels of the chain.
+pub(crate) fn glass_next(area: [u32; 4], size: [u32; 2]) -> ([u32; 4], [u32; 2]) {
+    let mut bounds = [0; 4];
+    let next = size.map(|n| (n / 2).max(1));
+    for j in 0..2 {
+        let (n, m) = (size[j], next[j]);
+        let first = area[j].saturating_sub(4) * m / n;
+        let end = (area[j] + area[j + 2] + 4).min(n);
+        bounds[j] = first;
+        bounds[j + 2] = (end * m).div_ceil(n) - first;
+    }
+    (bounds, next)
+}
+
 /// The cells of a grid over the picture that a ball can cover.
 fn cells(clip: &Mat4, ball: Vec4, grid: [usize; 2]) -> [std::ops::Range<usize>; 2] {
     let (at, w) = (*clip * ball.truncate().extend(1.), clip.row(3));
@@ -554,6 +589,40 @@ mod tests {
     /// What WebGPU counts for one sample of these attachments.
     fn cost(formats: &[TextureFormat]) -> usize {
         format_cost(formats)
+    }
+
+    #[test]
+    fn frosted_snapshots_keep_only_unchanged_texels() {
+        let patch = Area::Part([0.2, 0.4, 0.35, 0.6]);
+        let mut earlier = Layer { area: Area::Whole, painted: patch, frosted: true, ..Default::default() };
+        let later = Layer { area: Area::Whole, frosted: true, ..Default::default() };
+        assert_eq!(later.copy_after(&earlier), patch);
+        earlier.area = patch;
+        assert_eq!(later.copy_after(&earlier), Area::Whole);
+        earlier.area = Area::Whole;
+        earlier.frosted = false;
+        assert_eq!(later.copy_after(&earlier), Area::Whole);
+        earlier.frosted = true;
+        earlier.painted = Area::Nothing;
+        assert_eq!(later.copy_after(&earlier), Area::Whole);
+
+        // Every footprint that can touch a changed source texel, including
+        // at a clamp edge and when dimensions are odd, must be redrawn.
+        for n in 1u32..=67 {
+            for x in 0..n {
+                let ([lo, _, width, _], [m, _]) = glass_next([x, 0, 1, 1], [n, 1]);
+                assert!(lo < m && width > 0 && lo + width <= m);
+                for i in 0..m {
+                    let centre = (i as f32 + 0.5) * n as f32 / m as f32;
+                    if (centre - (x as f32 + 0.5)).abs() <= 3.6 {
+                        assert!((lo..lo + width).contains(&i), "{n} {x} {i}");
+                    }
+                }
+            }
+        }
+        let (bounds, size) = glass_next([112, 70, 4, 4], [255, 145]);
+        assert_eq!(size, [127, 72]);
+        assert_eq!(bounds, [53, 32, 7, 7]);
     }
 
     /// Surfaces that lie over each other keep their order, and what a bending one can show is drawn

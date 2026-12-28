@@ -3587,8 +3587,14 @@ impl Renderer{
           w::Extent3d{width,height,depth_or_array_layers:1});
       // Rough glass reads a blurred scene. Each level is a small pass.
       if frosted{
+          let mut size=[color.width,color.height];
+          let mut bounds=[x,y,width,height];
           for (k,(view,source)) in levels.iter().enumerate(){
-              let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("refraction scene level"),color_attachments:&[attach(view,false)],..Default::default()});
+              (bounds,size)=opaque::glass_next(bounds,size);
+              let [x,y,width,height]=bounds;
+              let partial=width<size[0]||height<size[1];
+              let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("refraction scene level"),color_attachments:&[attach(view,partial)],..Default::default()});
+              if partial{pass.set_scissor_rect(x,y,width,height);}
               pass.set_pipeline(if k==0{&p.scene_first}else{&p.scene_level});pass.set_bind_group(0,source,&[]);pass.draw(0..3,0..1);
           }
       }
@@ -3611,8 +3617,11 @@ impl Renderer{
       // Without a copy all of them share one pass.
       let passes=layers.chunks(if scene.is_some(){1}else{layers.len().max(1)});
       let last=passes.len().saturating_sub(1);
-      for (k,layers) in passes.enumerate(){
-          if let Some((scene,levels))=scene.filter(|_|k>0){Self::copy_scene(e,&self.program,color,scene,levels,layers[0].area,layers[0].frosted);}
+      for (k,batch) in passes.enumerate(){
+          if let Some((scene,levels))=scene.filter(|_|k>0){
+              let area=batch[0].copy_after(&layers[k-1]);
+              Self::copy_scene(e,&self.program,color,scene,levels,area,batch[0].frosted);
+          }
           let timestamp_writes=timer.as_ref().map(|t|w::RenderPassTimestampWrites{query_set:t.query_set,
               beginning_of_pass_write_index:t.beginning_of_pass_write_index.filter(|_|k==0),
               end_of_pass_write_index:t.end_of_pass_write_index.filter(|_|k==last)})
@@ -3621,7 +3630,7 @@ impl Renderer{
               timestamp_writes,
               color_attachments:&opaque::transparent_attachments(color,motion,veil,k>0),
               depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{view:&depth.view,depth_ops:None,stencil_ops:None}),..Default::default()});
-          for layer in layers{self.record_transparent_models(&mut pass,i,base_scene,custom_scenes,&layer.runs);}
+          for layer in batch{self.record_transparent_models(&mut pass,i,base_scene,custom_scenes,&layer.runs);}
       }
   }
   /// The depth of the scene. `share` names the whole pieces of models that it draws.
