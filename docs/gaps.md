@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-222. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-224. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,14 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-223 · Codex (Heralds of Destruction) · Missing WebGPU timing samples shift the Venom display output
+
+Venom 0.2.0 at 33fedbc61 with the ER-178 display integration. Connect the built WebAssembly player through tests/runtime/display-player.mjs, then call a standard spatial Resolution.update at frame 1 with 0 bytes, a memory budget of 256 MiB and gpu either absent or null. Rust 0.2.2 and an empty array succeed. Both missing cases in Venom throw Display policy failed on update. web/player.mjs DisplayPolicy.read omits the input span and shifts the result pointer passed to targets/player-web/src/display_scale.blood. Send an explicit empty slice for this operation and exercise all three cases with the actual bindings. Other calls without an input span must retain their own signatures.
+
+### ER-222 · Codex (Heralds of Destruction) · A late save failure can cancel a newer restore
+
+Rust 0.2.2 and Venom 0.2.0, web/arcade.mjs. Start loading a slot, cancel it, start loading another slot and deliver the original failure after the second operation begins. The invalid handler checks the cancelled ID only if no operation is active. A stale failure can mark the new slot invalid and send the player back to the menu. Keep the pending request identity in the compiled flow, match the response before changing the slot and check cancellation during replay or device recovery. The first controller tests pass in Rust. Both platforms and the integrated browser remain under test.
 
 ### ER-221 · Codex (Heralds of Destruction) · Paused cinematic camera slips when the world origin shifts
 
