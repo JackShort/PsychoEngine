@@ -38,6 +38,88 @@ priv fn twins(space: world.EmitterSpace, burst: u32, rate: f32) -> EmitterStage 
     ])
 }
 
+test "a caught up world trail counts the very next pulse and empty sites retain current settings" {
+    let scene = twins(.World, 0u32, 0.0f32)
+    let f = scene.flights()
+    let g = scene.flights()
+    let _ = f.enter(1u32, false, [0.0f32; 3])
+    let _ = g.enter(1u32, false, [0.0f32; 3])
+    for tick in 0u32..45u32 {
+        scene.advance(tick, { t: u32, _: u64 => pulse(t) })
+        scene.look(1.0f32)
+        let frame = FlightMoment { tick, alpha: 1.0f32, seconds: tick.to_f32() / 60.0f32 }
+        g.prepare(scene.book, scene.poses, frame)
+        let direct = FlightPose { pose: pulse(tick), direct: true, trail_only: true }
+        f.prepare(scene.book, [.Some(direct), .Some(direct)], frame)
+        assert f.told() == g.told()
+        assert f.blocks.len() == g.blocks.len() && f.states.len() == g.states.len()
+        assert f.sites[0u64].window == g.sites[0u64].window
+        assert f.sites[0u64].enabled == g.sites[0u64].enabled
+        assert f.sites[0u64].samples == g.sites[0u64].samples
+        assert f.flying[0u64].births.taken == g.flying[0u64].births.taken
+        if tick == 10u32 {
+            assert FlightSite.dormant(mut f.sites[0u64], scene.book, .Some(direct), true, tick.to_f64()/60.0f64)
+            assert Births.caught_up(mut f.flying[0u64].births, 0u32, 0u32, 0.25)
+            assert !Births.caught_up(mut f.flying[0u64].births, 1u32, 0u32, 0.3)
+            assert !Births.caught_up(mut f.flying[0u64].births, 0u32, 1u32, 0.3)
+            assert f.flying[0u64].births.at == 0.25
+        }
+        if tick == 13u32 {
+            assert f.analytic_count == 5u32 && f.flying[0u64].births.live.len() == 5u64
+            assert !FlightSite.dormant(mut f.sites[0u64], scene.book, .Some(direct), true, tick.to_f64()/60.0f64)
+        }
+        if tick == 30u32 {
+            assert f.sites[0u64].rate == 300.0f32 && !f.sites[0u64].enabled
+            assert f.flying[0u64].site.rate == 300.0f32 && !f.flying[0u64].site.enabled
+        }
+        f.stepped_on()
+        g.stepped_on()
+    }
+}
+
+test "particle inputs reuse live actor slots, interpolate on resets and skip previous poses only for a settled trail" {
+    let .Ok(a) = world.Arcade.from_project(world.Project.new(world.Game.default("t", "T"), world.SceneData.new("main"))) else { assert false; return }
+    let scene = twins(.World, 0u32, 0.0f32)
+    let f = scene.flights()
+    let _ = f.enter(1u32, false, [0.0f32; 3])
+    for id in ["mover", "twin"] {
+        a.poses.set(id.clone(), world.ActorPose.new(world.Presentation {
+            translation: [0.0f32; 3], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], scale: [1.0f32; 3]
+        }))
+    }
+    a.poses.begin_tick()
+    for id in ["mover", "twin"] {
+        let .Some(who) = a.poses.ref_of(id) else { assert false; return }
+        assert a.poses.place(who, [8.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    }
+    a.poses.finish_tick()
+    let rows = ParticleRows {}
+    scene.advance(1u32, { tick: u32, _: u64 => pulse(tick) })
+    let moment = Airborne { world: 1u32, tick: 1u32, alpha: 0.25f32 }
+    rows.gather(scene.sources, f, a, scene.book, ["mover"], moment, 0.01f32)
+    let .Some(reset) = rows.poses[0u64] else { assert false; return }
+    assert !reset.trail_only && reset.pose.translation[0u64] == 2.0f32
+    f.prepare(scene.book, rows.poses, FlightMoment { tick: 1u32, alpha: moment.alpha, seconds: 0.01f32 })
+    f.stepped_on()
+    rows.hints[0u64] = .Some(1u64)
+    rows.hints[1u64] = .Some(0u64)
+    rows.gather(scene.sources, f, a, scene.book, ["mover"], moment, 0.01f32)
+    assert rows.hints[0u64] == .Some(0u64) && rows.hints[1u64] == .Some(1u64)
+    let .Some(current) = rows.poses[0u64] else { assert false; return }
+    assert current.trail_only && current.pose.translation[0u64] == 8.0f32
+    let .Some(root) = rows.tops[0u64] else { assert false; return }
+    assert root.translation[0u64] == 2.0f32
+    f.prepare(scene.book, rows.poses, FlightMoment { tick: 1u32, alpha: moment.alpha, seconds: 0.01f32 })
+    f.flying[0u64].births.clear = true
+    rows.gather(scene.sources, f, a, scene.book, [], moment, 0.01f32)
+    let .Some(force) = rows.poses[1u64] else { assert false; return }
+    assert !force.trail_only && force.pose.translation[0u64] == 2.0f32
+    f.stepped_on()
+    rows.gather(scene.sources, f, a, scene.book, [], moment, 0.01f32)
+    let .Some(resumed) = rows.poses[1u64] else { assert false; return }
+    assert resumed.trail_only && resumed.pose.translation[0u64] == 8.0f32
+}
+
 test "pulses give both ways of moving the same births at any rate of pictures" {
     for space in [world.EmitterSpace.World, world.EmitterSpace.Local] {
         for burst in [0u32, 7u32] {

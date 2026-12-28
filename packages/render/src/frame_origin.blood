@@ -1,0 +1,61 @@
+/// The local coordinate of the original world origin. A cell shift is
+/// subtracted from live actors, so these displacements have the opposite
+/// sign to the level's accumulated grid offset. W is the far terrain reach.
+namespace pe_render
+
+pub fn scene_origin(a: world.Arcade) -> pe_math.Vec4 {
+    if a.runtime.levels is .Some(lv) && lv.stream is .Some(_) && lv.grid is .Some(grid) && grid.stream is .Some(cfg) {
+        let reach = (cfg.far.cells.to_u64() + 16u64) * grid.size.to_u64()
+        return pe_math.Vec3.from_array(ArmController.frame_shift(a)).extend(reach.to_f32())
+    }
+    pe_math.vec4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+}
+
+/// Preserve the old camera in the new coordinate system. Reproject in
+/// double precision, as in lens::settle_clip, including beyond 2^24 m.
+fn FrameBlock.settle_origin(mut frame: FrameBlock, origin: pe_math.Vec4) -> bool {
+    let old = frame.row_at(OFF_FRAME_ORIGIN)
+    let by = origin.truncate().sub(old.truncate())
+    if by == pe_math.Vec3.zero() { return false }
+    frame.row(OFF_FRAME_ORIGIN, origin)
+    frame.lift_water_air(by.y)
+    let offset = by.extend(0.0f32)
+    for row in [OFF_FRAME_EYE, OFF_FRAME_VIEW] { frame.row(row, frame.row_at(row).add(offset)) }
+    for i in 0u64..4u64 {
+        let at = OFF_FRAME_CLIP + i * 4u64
+        let shift = frame.read_float(at).to_f64() * -by.x.to_f64()
+            + frame.read_float(at + 16u64).to_f64() * -by.y.to_f64()
+            + frame.read_float(at + 32u64).to_f64() * -by.z.to_f64()
+            + frame.read_float(at + 48u64).to_f64()
+        frame.float(at + 48u64, shift.to_f32())
+    }
+    for i in 0u64..BEND_ROWS {
+        let at = OFF_FRAME_BENDS + i * 64u64
+        frame.row(at, frame.row_at(at).add(offset))
+    }
+    true
+}
+
+priv fn FrameBlock.lift_water_air(mut frame: FrameBlock, by: f32) {
+    if by == 0.0f32 { return }
+    for at in [OFF_FRAME_WEATHER + 12u64, OFF_FRAME_AERIAL + 8u64] {
+        frame.float(at, frame.read_float(at) + by)
+    }
+}
+
+fn FrameBlock.put_origin(mut frame: FrameBlock, origin: pe_math.Vec4) {
+    frame.row(OFF_FRAME_ORIGIN, origin)
+    frame.lift_water_air(origin.y)
+}
+
+/// Each eye or texture owns a previous camera. The resident models and
+/// shadow atlas are shared and must move only once per change of origin.
+fn Painter.rebase_frame(mut t: Painter, origin: pe_math.Vec4) {
+    let _ = t.last.settle_origin(origin)
+    let by = origin.truncate().sub(t.models_origin)
+    if by == pe_math.Vec3.zero() { return }
+    t.models_origin = origin.truncate()
+    if !t.scene.is_empty() { t.scene[0u64].lists.shift(by) }
+    t.air.bends.shift(by)
+    t.invalidate_shadow_maps()
+}

@@ -36,9 +36,6 @@ pub struct SceneOptions {
     pub read: bool = false
 }
 
-/// Whoever carries an emitter of the scene, by the names of the world.
-priv struct Carried { own: str, root: str }
-
 pub struct RunningScene {
     pub directives: pe_render.SceneDirectives = pe_render.SceneDirectives {}
     decals: pe_render.DecalSites
@@ -56,7 +53,7 @@ pub struct RunningScene {
     /// Of each place in the book, and of each source and each top that the particles ask for
     mounts: Vec<world.EmitterMount>
     mount_places: Vec<Option<u64>> = []
-    flights: Vec<Carried>
+    particle_rows: pe_render.ParticleRows = pe_render.ParticleRows {}
     tops: Vec<str>
     /// Ticks since the start
     pub ticks: u32 = 0u32
@@ -104,13 +101,6 @@ pub fn RunningScene.sample_baked_mirror(s: RunningScene, pos: pe_math.Vec3, refl
 
 /// Number of resident scenery clusters (ground, mountains, river, props, prototypes).
 pub fn RunningScene.scenery_cluster_count(s: RunningScene) -> u64 { s.picture.scenery.clusters.len() }
-
-/// How an actor is shown between two ticks, for what hangs from it (ER-133: root pose only,
-/// never requesting fracture piece joints for attached lights, decals, or emitters).
-priv fn carried_pose(a: world.Arcade, id: str, t: f32) -> Option<world.EmitterPose> {
-    let .Some(shown) = a.root_presentation(id, t) else { return .None }
-    .Some(world.emitter_pose(shown, false))
-}
 
 /// Static sites have no driver. Several child emitters can share a driver.
 /// Verify the name before reusing a row after scene changes and actor reordering.
@@ -239,7 +229,7 @@ priv fn RunningScene.drawn(mut s: RunningScene, mut k: pe_render.Keeper, a: worl
     }
     s.picture.lens.seconds = seconds
     if s.picture.lens.film is .Some(observation) { observation.apply(mut s.picture.lens)? }
-    s.resolve_weather(a.weather.current(), a.water_y, s.picture.lens.eye, s.picture.lens.seconds)
+    s.resolve_weather(a.weather.current(), a.water_y, s.picture.lens.eye.sub(pe_render.scene_origin(a).truncate()), s.picture.lens.seconds)
     // A jump is one for the first picture after its tick, and not for others that follow before the next.
     let shown = s.last_shown ?? 0u32
     let missed = !unseen && a.runtime.missed_camera_cut(shown, s.ticks)
@@ -377,20 +367,18 @@ pub fn RunningScene.sample_particles(
     mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, t: f32,
     reset: Option<bool> = .None,
 ) -> Result<(), str> {
-    let poses: Vec<Option<pe_render.FlightPose>> = []
-    for f in s.flights {
-        let own = carried_pose(a, f.own, t)
-        let direct = !(own is .None)
-        let pose = if direct { own } else { carried_pose(a, f.root, t) }
-        poses.push(match pose { .Some(p) => .Some(pe_render.FlightPose { pose: p, direct: direct || f.own == f.root }), .None => .None })
-    }
-    let tops = [carried_pose(a, id, t) for id in s.tops]
     s.painter.particle_water(mut k, a.water_records)?
-    let flight = pe_render.Airborne { tick: s.ticks, alpha: t, fresh: reset ?? s.fresh, shown: s.options.effects }
+    s.picture.origin = pe_render.scene_origin(a)
+    let flight = pe_render.Airborne {
+        world: if a.runtime.levels is .Some(lv) { lv.transitions } else { 0u32 }
+        origin: s.picture.origin.truncate().to_array()
+        snow: s.picture.air.weather.snow
+        tick: s.ticks, alpha: t, fresh: reset ?? s.fresh, shown: s.options.effects
+    }
     if a.history is .Some(history) && history.book.same_sources(s.book) {
-        s.painter.fly(s.picture, history.book, poses, tops, flight)
+        s.painter.fly_game(s.picture, a, history.book, s.tops, flight, mut s.particle_rows)
     } else {
-        s.painter.fly(s.picture, s.book, poses, tops, flight)
+        s.painter.fly_game(s.picture, a, s.book, s.tops, flight, mut s.particle_rows)
     }
     .Ok(())
 }

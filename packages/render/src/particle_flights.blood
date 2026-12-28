@@ -50,12 +50,110 @@ pub fn flight_sources(p: world.Project, emitters: [world.SceneEmitter], moves: |
     out
 }
 
+/// Source order is stable even when the renderer admits only part of the
+/// authored inventory. A slot is a hint, checked against the live name on
+/// every frame so a restore or pool reuse cannot attach the wrong actor.
+pub struct ParticleRows {
+    hints: Vec<Option<u64>> = []
+    poses: Vec<Option<FlightPose>> = []
+    tops: Vec<Option<world.EmitterPose>> = []
+}
+
+priv fn flight_actor(p: world.Poses, id: str, hint: Option<u64>) -> Option<u64> {
+    if hint is .Some(slot) && p.key_at(slot) is .Some(name) && name == id { return hint }
+    let .Some(who) = p.ref_of(id) else { return .None }
+    p.place_of(who)
+}
+
+/// Most emitters only need the current tick's visibility and settings.
+/// A staged actor can change its transform outside the ordinary animation
+/// channels, so it still passes through the full root sampler.
+priv fn sample_carrier(a: world.Arcade, place: u64, t: f32, trail_only: bool) -> Option<FlightPose> {
+    let .Some(p) = a.poses.val_at_view(place) else { return .None }
+    let visible = a.is_shown(place)
+    if p.staged is .Some(_) {
+        let .Some(old) = a.poses.before_at(place) else { return .None }
+        let sampled = p.sample_root(old, a.poses.seconds_before(place), t, visible)
+        return .Some(FlightPose { pose: world.emitter_pose(sampled, false), direct: true })
+    }
+    let pose = world.emitter_pose(p, false)
+    if !trail_only && t < 1.0f32 && a.poses.before_at(place) is .Some(old) {
+        let was = world.EmitterPose {
+            translation: old.at.translation, rotation: old.at.rotation, scale: old.at.scale
+            visible: old.visible, tint: old.tint, emission: old.emission, opacity: old.opacity
+        }
+        pose = pose.between(was, t)
+    }
+    pose.visible = visible
+    .Some(FlightPose { pose, direct: true, trail_only })
+}
+
+priv fn ParticleRows.record(
+    mut out: ParticleRows, sources: [FlightSource], site: FlightSite, a: world.Arcade,
+    book: world.EmitterBook, t: f32, reset: bool, need_origin: bool
+) {
+    let i = site.of
+    let source: view FlightSource = sources[i]
+    let own = flight_actor(a.poses, source.id, out.hints[i])
+    out.hints[i] = own
+    out.poses[i] = .None
+    if own is .Some(place) {
+        let use_trail = (!reset && !need_origin) || t >= 1.0f32
+        let trail_only = use_trail && site.entry is .Some(n) && book.trail(n) is .Some(_)
+        out.poses[i] = sample_carrier(a, place, t, trail_only)
+    } else if source.id != source.root && flight_actor(a.poses, source.root, .None) is .Some(root) {
+        if sample_carrier(a, root, t, false) is .Some(row) {
+            out.poses[i] = .Some(FlightPose { direct: false, ..row })
+        }
+    }
+}
+
+fn ParticleRows.gather(mut out: ParticleRows, sources: [FlightSource], f: Flights, a: world.Arcade, book: world.EmitterBook, roots: [str], frame: Airborne, seconds: f32) {
+    let count = sources.len()
+    if out.hints.len() != count {
+        out.hints = Vec.filled<Option<u64>>(count, .None)
+        out.poses = Vec.filled<Option<FlightPose>>(count, .None)
+    }
+    let t = pe_math.f32_clamp(frame.alpha, 0.0f32, 1.0f32)
+    let reset = frame.fresh || frame.world != f.world || f.reset_pending
+    let now = pe_math.f32_clamp(seconds, 0.0f32, 86400.0f32)
+    let settled = if f.recorded is .Some(_) { f.last_seconds ?? now } else { f.stepped }
+    reset = !f.flying.is_empty() && (reset || f.restarts(frame.tick, now, settled))
+    for i in 0u64..f.sites.len() {
+        out.record(sources, f.sites[i], a, book, t, reset, false)
+    }
+    for i in 0u64..f.flying.len() {
+        let s: view FlyingSite = f.flying[i]
+        let life = if s.site.entry is .Some(slot) { book.life(slot) } else { 0u32 }
+        let local = s.site.config.attractor is .Some(attractor) && attractor.local
+        let origin = (f.recorded is .None && s.births.clear) || s.births.life != life || local
+        out.record(sources, s.site, a, book, t, reset, origin)
+    }
+    out.tops.clear()
+    for root in roots {
+        let pose: Option<world.EmitterPose> = .None
+        if flight_actor(a.poses, root, .None) is .Some(place) && sample_carrier(a, place, t, false) is .Some(row) {
+            pose = .Some(row.pose)
+        }
+        out.tops.push(pose)
+    }
+}
+
+priv fn Flights.restarts(f: Flights, tick: u32, seconds: f32, stepped: f32) -> bool {
+    match f.last_seconds {
+        .Some(last) => !(seconds - last >= -1.01f32 / 60.0f32 && seconds - last <= 1.0f32) || seconds - stepped > 1.0f32 || tick < f.tick
+        .None => true
+    }
+}
+
 /// The pose that carries an emitter in this picture.
 @derive(Copy, Eq, Show)
 pub struct FlightPose {
     pub pose: world.EmitterPose
     /// It is the emitter's own
     pub direct: bool
+    /// The birth trail supplies every field except the current origin, visibility and overrides.
+    trail_only: bool = false
 }
 
 /// `own` and `root` are the poses of the emitter itself and of the top of its tree, if a game has them.
@@ -516,17 +614,40 @@ priv struct Stand {
     scale: world.BirthScale
 }
 
-priv fn FlightSite.stand(mut s: FlightSite, pose: Option<FlightPose>, enabled: bool) -> Stand {
+/// Even an empty trail must remember actor overrides for the next pulse.
+priv fn FlightSite.settings(mut s: FlightSite, p: FlightPose) -> world.BirthScale {
+    if p.direct && p.pose.setting is .Some(e) {
+        s.rate = e.rate
+        s.color = e.color
+        return e.scale
+    }
+    world.BirthScale {}
+}
+
+fn FlightSite.dormant(mut s: FlightSite, book: world.EmitterBook, pose: Option<FlightPose>, enabled: bool, at: f64) -> bool {
+    let .Some(p) = pose else { return false }
+    if !p.trail_only { return false }
+    let .Some(n) = s.entry else { return false }
+    let .Some(trail) = book.trail(n) else { return false }
+    if !trail.samples.is_empty() && trail.samples[0u64].births != trail.total_births { return false }
+    let _ = s.settings(p)
+    s.enabled = enabled && p.pose.visible
+    s.window = trail.window(at, s.config)
+    s.samples = trail.samples.len()
+    true
+}
+
+priv fn FlightSite.stand(mut s: FlightSite, pose: Option<FlightPose>, enabled: bool, stateful: bool = false) -> Stand {
     let out = Stand { pos: s.position, color: [s.color[0u64], s.color[1u64], s.color[2u64], s.config.opacity], scale: world.BirthScale {} }
     s.enabled = enabled
     let .Some(p) = pose else { return out }
     // Hiding stops the drawing only. The emitter carries on out of sight.
     s.enabled = enabled && p.pose.visible
     out.pos = if p.direct { pe_math.Vec3.from_array(p.pose.translation) } else { p.pose.matrix().mul_vec4(s.local).truncate() }
-    if p.direct && p.pose.setting is .Some(e) {
-        s.rate = e.rate
-        s.color = e.color
-        out.scale = e.scale
+    out.scale = s.settings(p)
+    if stateful && p.trail_only {
+        out.color = [0.0f32; 4]
+        return out
     }
     for i in 0u64..3u64 { out.color[i] = s.color[i] * (p.pose.tint[i] * p.pose.emission) }
     out.color[3u64] = s.config.opacity * p.pose.opacity
@@ -553,8 +674,11 @@ pub fn Flights.prepare(mut f: Flights, book: world.EmitterBook, poses: [Option<F
     f.born.clear()
     f.states.clear()
     let seconds = std.num.clamp(now.seconds, 0.0f32, 86400.0f32)
+    let trail_time = world.trail_seconds(now.tick, now.alpha)
     for i in 0u64..f.sites.len() {
-        let stand = f.sites[i].stand(poses[f.sites[i].of], now.enabled)
+        let pose = poses[f.sites[i].of]
+        if f.sites[i].dormant(book, pose, now.enabled, trail_time) { continue }
+        let stand = f.sites[i].stand(pose, now.enabled)
         let (window, samples) = f.plain(i, book, stand, now, seconds)
         f.sites[i].window = window
         f.sites[i].samples = samples
@@ -683,10 +807,7 @@ priv fn Flights.fly(mut f: Flights, book: world.EmitterBook, poses: [Option<Flig
     }
     // A picture of a paused game falls back by the part of a tick that was not spent. That is not a
     // jump back in time.
-    let afresh = match f.last_seconds {
-        .Some(last) => !(seconds - last >= -1.01f32 / 60.0f32 && seconds - last <= 1.0f32) || seconds - f.stepped > 1.0f32 || moment.tick < f.tick
-        .None => true
-    }
+    let afresh = f.restarts(moment.tick, seconds, f.stepped)
     f.tick = moment.tick
     if afresh {
         // Nothing of what was drawn before may show.
@@ -726,7 +847,7 @@ priv fn Flights.fly(mut f: Flights, book: world.EmitterBook, poses: [Option<Flig
             f.flying[i].births.restart()
             f.flying[i].left = .None
         }
-        let stand = f.flying[i].site.stand(poses[f.flying[i].site.of], moment.enabled)
+        let stand = f.flying[i].site.stand(poses[f.flying[i].site.of], moment.enabled, true)
         f.flying[i].at = stand.pos
         let first = f.flying[i].take_births(book, stand, waited, Moments { at, now: now.to_f64(), last: last.to_f64() }, moment.enabled, mut f.runs, mut f.fresh)
         let life = f.flying[i].site.config.lifetime.to_f64()
@@ -788,12 +909,13 @@ priv fn Flights.fly(mut f: Flights, book: world.EmitterBook, poses: [Option<Flig
 
 /// Leaves the births since the last picture in `fresh`. Says whether it is the first time.
 priv fn FlyingSite.take_births(mut s: FlyingSite, book: world.EmitterBook, stand: Stand, waited: pe_math.Vec3, t: Moments, enabled: bool, mut runs: Vec<world.BirthRun>, mut fresh: Vec<Newborn>) -> bool {
-    for k in 0u64..s.births.waiting.len() { s.births.waiting[k].birth.position = s.births.waiting[k].birth.position.add(waited) }
-    let first = s.births.taken is .None
     fresh.clear()
     let life = if s.site.entry is .Some(n) { book.life(n) } else { 0u32 }
-    if s.births.life != life { s.births.end(life) }
     let trail: Option<view world.EmitterTrail> = if s.site.entry is .Some(n) { book.trail(n) } else { .None }
+    if trail is .Some(tr) && s.births.caught_up(tr.total_births, life, t.at) { return false }
+    for k in 0u64..s.births.waiting.len() { s.births.waiting[k].birth.position = s.births.waiting[k].birth.position.add(waited) }
+    let first = s.births.taken is .None
+    if s.births.life != life { s.births.end(life) }
     if trail is .Some(trail) {
         s.births.from_trail(trail, s.site.config, t.at, t.now, mut fresh)
     } else {
