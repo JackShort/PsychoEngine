@@ -252,6 +252,9 @@ export class PlayCursor {
     this.set('captured',true)
     if(!this.pending&&!this.locked)this.restoreMode()
   }
+  lossPolicy(){
+    return {temporary:this.restore!==null,cancelOnLoss:this.restore?.cancelOnLoss===true}
+  }
   restoreMode(){
     if(this.restore===null)return
     const mode=this.restore.mode
@@ -335,9 +338,14 @@ export class PlayCursor {
       this.error=null
       this.report(this.read())
     }else if(this.acquired){
+      // The worker may still have a drag request in flight. Retire the
+      // press before notifying the page, even if play stays active.
+      const policy=this.lossPolicy()
       this.acquired=false
       this.armed=false
-      this.lost()
+      this.held=null
+      this.restoreMode()
+      this.lost(policy)
       this.report(this.read())
     }
   }

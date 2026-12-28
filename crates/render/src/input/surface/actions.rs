@@ -132,6 +132,8 @@ fn session(q: &Value) -> Value {
             _ => !playing || q["modal"] == true || q["editing"] == true,
         };
     let cancel_drag = playing
+        && q["hidden"] != true
+        && q["temporary"] != false
         && q["cancelOnLoss"] == true
         && matches!(text(&q["loss"]), "pointer" | "blur");
     let pause = match text(&q["loss"]) {
@@ -212,6 +214,16 @@ mod tests {
     }
     #[test]
     fn interrupted_temporary_capture_is_opt_in_and_never_hides_a_real_pause() {
+        for loss in ["pointer", "blur"] {
+            for (temporary, hidden) in [(false, false), (true, true)] {
+                let state = session(&json!({
+                    "phase":"playing","capturing":true,"cancelOnLoss":true,"loss":loss,
+                    "temporary":temporary,"hidden":hidden
+                }));
+                assert_eq!(state["pause"], true);
+                assert_eq!(state["cancelDrag"], false);
+            }
+        }
         let cmd = cursor(
             &json!({"request":{"mode":"captured","untilRelease":2,"onLoss":"cancelDrag"}}),
         );

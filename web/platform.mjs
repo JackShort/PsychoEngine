@@ -92,11 +92,19 @@ const actionTrace=[],deviceTrace=[]
 let sentControls='',cursorDefault='visible',cursorPreference
 let releasedAt=-Infinity
 const cursor=new PlayCursor(surface,{
-  lost(){
-    releasedAt=performance.now()
-    const plan=deviceState({loss:'pointer'})
-    if(plan.pause){events.length=0;change('paused')}
-    else if(plan.cancelDrag){cursor.release();resetInput();route({type:'cancel'});cursorSync()}
+  lost(policy){
+    const plan=deviceState({loss:'pointer',...policy})
+    if(plan.pause){
+      releasedAt=performance.now()
+      events.length=0
+      change('paused')
+    }else if(plan.cancelDrag){
+      // Drop held device state and cancel the interface gesture. A late
+      // physical button-up must not complete the interrupted drag.
+      events.length=0
+      resetInput()
+      route({type:'cancel'})
+    }
   },
   report:state=>device({source:'mouse',kind:'cursor',owner:'platform',...state})
 })
@@ -105,7 +113,7 @@ const cursor=new PlayCursor(surface,{
 function deviceState(fields){
   return intent('actions',{mode:'session',phase,ready,focused,hidden:document.hidden,opening:!!loads.now,
     modal:!!feedback.modal,editing:!!feedback.editing,listening:!!bindingState.listening,
-    locked:cursor.locked,cancelOnLoss:cursor.restore?.cancelOnLoss,panel:xrDiegeticConfig.mode,...fields})
+    locked:cursor.locked,panel:xrDiegeticConfig.mode,...fields})
 }
 function inGame(){return !!rules&&deviceState().game}
 function cursorSync(){cursor.sync(inGame())}
@@ -789,7 +797,7 @@ function actions(){
   for(const name of ['pointerdown','pointermove','pointerup','pointercancel'])surface.addEventListener(name,point)
   addEventListener('blur',()=>{
     composing=false;justCommitted=null
-    if(rules&&deviceState({loss:'blur',capturing:!!(cursor.locked||cursor.pending)}).pause)change('paused')
+    if(rules&&deviceState({loss:'blur',capturing:!!(cursor.acquired||cursor.locked||cursor.pending),...cursor.lossPolicy()}).pause)change('paused')
     cursor.release();haptics?.stop();focused=false;bindingState.listening=null;device({kind:'blur',owner:'platform'});resetInput();route({type:'cancel'})})
   addEventListener('focus',()=>{focused=true})
   // The next poll would notice too. Release a pulled controller's input now.

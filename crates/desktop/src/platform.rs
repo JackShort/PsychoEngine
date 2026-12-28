@@ -856,6 +856,8 @@ impl Platform {
     /// records. A run boundary clears `input.menu` first.
     fn reset_input(&mut self) {
         self.input.reset();
+        // A hidden window can publish status before it samples another frame.
+        self.last_input.clear();
         self.sent_controls.clear();
     }
     fn bind(&mut self, mapping: Value) {
