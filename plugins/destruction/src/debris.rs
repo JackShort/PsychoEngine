@@ -410,15 +410,17 @@ fn append_wreck_packets(
         return;
     }
     let mut remaining_chips = max_fragments;
+    let (now, held) = wrecks.debris_time(tick);
     for (row, _def, matter) in wrecks.debris_events() {
         if out.len() >= cap || remaining_chips == 0 {
             break;
         }
-        if row.tick > tick || matches!(row.kind, WreckKind::Collapse) {
+        if row.tick > now || matches!(row.kind, WreckKind::Collapse) {
             continue;
         }
         let lifetime = if row.water { 0.55f32 } else { 3.4f32 };
-        if (tick - row.tick) as f32 > lifetime * 60.0 + 1.0 {
+        let age = now - row.tick;
+        if age as f32 > lifetime * 60.0 + 1.0 {
             continue;
         }
         let base_count = u32::from(matter.count).max(1);
@@ -457,10 +459,10 @@ fn append_wreck_packets(
         } else {
             [default_wind, 0.0, 0.0]
         };
-        out.push(make_packet(
+        let mut packet = make_packet(
             &row.target,
             row.sequence,
-            row.tick,
+            tick - age,
             row.point,
             appearance,
             matter.finish,
@@ -474,7 +476,13 @@ fn append_wreck_packets(
             drift,
             row.water,
             lifetime,
-        ));
+        );
+        if held {
+            // A normal stamp occupies 16 bits. Above it fragmentPose reads a
+            // fixed age, independent of both player tick and subframe alpha.
+            packet[0][3] = 65_536. + age as f32;
+        }
+        out.push(packet);
     }
 }
 

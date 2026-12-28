@@ -538,13 +538,14 @@ fn end_to_end_fracture_handoff_physics_landing_clearance_restore_and_debris() {
     // Verify all components and methods in script_schema & generated .d.ts!
     let schema = DestructionPlugin.script_schema();
     assert_eq!(schema.components.len(), 10);
-    assert_eq!(schema.methods.len(), 44);
+    assert_eq!(schema.methods.len(), 45);
     let unique_names: std::collections::BTreeSet<&str> = schema.methods.iter().map(|m| m.name).collect();
     assert_eq!(unique_names.len(), schema.methods.len(), "plugin script method names must be globally unique");
     let dts = typescript_declarations(&reg);
     for method in [
         "condition",
         "breaks",
+        "holdWrecks",
         "strike",
         "collapse",
         "repair",

@@ -719,6 +719,7 @@ impl PluginState for DestructionState {
         if r.u32()? != SNAPSHOT_VERSION_WRECKS {
             self.restore_assemblies(bytes)?;
             self.wrecks.clear();
+            self.rebuild_derived();
             return Ok(());
         }
         let own = r.u32()? as usize;
@@ -1261,7 +1262,6 @@ impl DestructionState {
         self.config = config;
         self.nodes = nodes;
         self.collections = collections;
-        self.rebuild_derived();
         Ok(())
     }
 }

@@ -124,7 +124,11 @@ fn cs_main(
     let effect = emitters[k + 6u];
     let seed = (u32(quota.y) | (u32(effect.w) << 24u)) + lane * 1447u;
 
-    let age = (f32((dest.ids.x - u32(origin.w)) & 65535u) + dest.clock.w - 1.0) / 60.0;
+    // Held wrecks carry a fixed age above the normal 16-bit birth stamp.
+    let held = origin.w >= 65536.0;
+    let elapsed = f32((dest.ids.x - u32(origin.w)) & 65535u) + dest.clock.w - 1.0;
+    let age = select(elapsed, origin.w - 65536.0, held) / 60.0;
+    let previous_age = select(max(0.0, age - 1.0 / 60.0), age, held);
     let lifetime = cleanup.z * (0.77 + 0.23 * chip_random(seed + 26u));
     let distance_m = distance(origin.xyz, f.eye.xyz);
     let pixels = 0.5 * f.screen.y * physics.x
@@ -151,13 +155,13 @@ fn cs_main(
         let wind = select(effect.yz, vec2f(f.weather.x * effect.y, 0.0), effect.z < -8000.0);
         let rate = physics.y * (0.6 + chip_random(seed + 23u));
         let a = chip_flight(age, origin.xyz, velocity, rate, physics, cleanup, floor_y, wind);
-        let b = chip_flight(max(0.0, age - 1.0 / 60.0), origin.xyz, velocity, rate, physics, cleanup, floor_y, wind);
+        let b = chip_flight(previous_age, origin.xyz, velocity, rate, physics, cleanup, floor_y, wind);
         let reentry = effect.x < 0.0 && a.landed > 0.0;
         let fade = smoothstep(0.74 * lifetime, lifetime, age);
         let sink = select(0.0, fade * amplitude * 2.2, cleanup.w > 1.5);
         let radius = select(amplitude, amplitude * (1.0 - fade), abs(cleanup.w - 1.0) < 0.5);
         let coverage = select(1.0, 1.0 - fade, cleanup.w < 0.5);
-        let previous_fade = smoothstep(0.74 * lifetime, lifetime, max(0.0, age - 1.0 / 60.0));
+        let previous_fade = smoothstep(0.74 * lifetime, lifetime, previous_age);
         let previous_radius = select(amplitude, amplitude * (1.0 - previous_fade), abs(cleanup.w - 1.0) < 0.5);
         let previous_sink = select(0.0, previous_fade * amplitude * 2.2, cleanup.w > 1.5);
         let foot = shard_dimensions(palette.w).y * 0.56;

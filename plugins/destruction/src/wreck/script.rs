@@ -38,6 +38,12 @@ pub fn methods() -> Vec<ScriptMethodDesc> {
             }}),
         ),
         ScriptMethodDesc::command(
+            "holdWrecks",
+            "Hold or resume all breakable models while the game keeps ticking. Returns BUSY if loose pieces are in shared physics.",
+            json!({"type": "object", "required": ["on"], "properties": {"on": {"type": "boolean"}}}),
+            ack.clone(),
+        ),
+        ScriptMethodDesc::command(
             "strike",
             "Damage breakable models around a world point, or along the line to another point. Without a target it reaches all of them within the radius. Pieces that are worn out break off.",
             json!({"type": "object", "properties": {
@@ -254,7 +260,30 @@ pub fn query(w: &Wrecks, method: &str, args: &Value, ctx: &world::plugin::QueryC
     }
 }
 
+fn hold(w: &mut Wrecks, args: &Value, tick: u32) -> Reply {
+    let Some(on) = args["on"].as_bool() else { return Reply::fail(MALFORMED) };
+    let changed = on != w.clock.since.is_some();
+    if changed && on {
+        // The shared solver would keep moving these while we were held.
+        // Refuse a partial pause rather than lose contacts or velocities.
+        if w.live.iter().any(|(_, w)| w.groups.iter().any(|g| g.solid)) {
+            return Reply::fail(crate::BUSY);
+        }
+        w.clock.since = Some(tick);
+    } else if !on && let Some(start) = w.clock.since.take() {
+        w.clock.skipped = w.clock.skipped.saturating_add(tick.saturating_sub(start));
+    }
+    Reply::ok(u32::from(changed), w.clock.tick(tick))
+}
+
 pub fn command(w: &mut Wrecks, method: &str, args: &Value, ctx: &mut TickCtx<'_>) -> Result<Option<Value>> {
+    if method == "holdWrecks" {
+        return Ok(Some(hold(w, args, ctx.tick).to_json()));
+    }
+    if w.clock.since.is_some() {
+        return Ok(Some(Reply::fail(crate::BUSY).to_json()));
+    }
+    let ctx = &mut w.clock.local(ctx);
     let target = args["target"].as_str().filter(|t| !t.is_empty());
     let known = |w: &Wrecks| target.is_some_and(|t| w.defs.contains_key(t));
     let reply = match method {

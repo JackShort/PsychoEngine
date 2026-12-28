@@ -442,12 +442,41 @@ pub struct ScheduledField {
 /// Maximum concurrent scheduled fields across breakable models.
 const MAX_WRECK_FIELDS: usize = 64;
 
+/// The first held tick and the length of completed holds. Commands run
+/// before physics, so holding tick n preserves the end of tick n - 1.
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+struct Clock {
+    since: Option<u32>,
+    skipped: u32,
+}
+impl Clock {
+    fn tick(self, world: u32) -> u32 {
+        self.since.map_or(world, |n| n.saturating_sub(1).min(world)).saturating_sub(self.skipped)
+    }
+
+    /// Enter the wreck timeline once per command or phase. Never change the
+    /// caller's clock, which is shared with assemblies and other plugins.
+    fn local<'a>(self, ctx: &'a mut TickCtx<'_>) -> TickCtx<'a> {
+        TickCtx {
+            tick: self.tick(ctx.tick),
+            dt: ctx.dt,
+            seed: ctx.seed,
+            stage: ctx.stage,
+            physics: ctx.physics,
+            poses: ctx.poses,
+            other_states: ctx.other_states,
+            registry: ctx.registry,
+        }
+    }
+}
+
 /// All breakable entities of a running game.
 #[derive(Clone, Default)]
 pub struct Wrecks {
     defs: Arc<BTreeMap<String, Def>>,
     /// Only projects with removal timers need to revisit sleeping pieces.
     removes_sleepers: bool,
+    clock: Clock,
     live: live::Live,
     log: Log,
     fields: Vec<ScheduledField>,
@@ -529,8 +558,12 @@ impl Wrecks {
         let mut known = vec![];
         project.scene.entities.iter().filter_map(|e| define(project, e, &mut known).err().map(|m| (e.id.clone(), m))).collect()
     }
+    pub(crate) fn debris_time(&self, world: u32) -> (u32, bool) {
+        (self.clock.tick(world), self.clock.since.is_some())
+    }
     pub fn is_empty(&self) -> bool {
-        self.live.is_empty()
+        self.clock == Clock::default()
+            && self.live.is_empty()
             && self.log.sequence == 0
             && self.fields.is_empty()
             && !self.unions_dirty
@@ -539,6 +572,7 @@ impl Wrecks {
             && self.playbacks.is_empty()
     }
     pub fn pieces(&self, entity: &str, alpha: f32) -> Option<Pieces> {
+        let alpha = if self.clock.since.is_some() { 1. } else { alpha };
         if !self.playbacks.is_empty() && let Some(cached) = self.playback_pieces(entity, alpha) {
             return cached;
         }
@@ -562,7 +596,8 @@ impl Wrecks {
         self.live.shown(entity).is_some()
     }
     pub fn save(&self) -> Vec<u8> {
-        let v1_only = self.fields.is_empty()
+        let v1_only = self.clock == Clock::default()
+            && self.fields.is_empty()
             && self.next_field == 0
             && !self.unions_dirty
             && self.caches.is_empty()
@@ -571,7 +606,7 @@ impl Wrecks {
         if v1_only {
             serde_json::to_vec(&(&self.live, &self.log)).unwrap_or_default()
         } else {
-            serde_json::to_vec(&serde_json::json!({
+            let mut saved = serde_json::json!({
                 "v": 2,
                 "live": &self.live,
                 "log": &self.log,
@@ -581,13 +616,18 @@ impl Wrecks {
                 "caches": &self.caches,
                 "recorders": &self.recorders,
                 "playbacks": &self.playbacks,
-            }))
-            .unwrap_or_default()
+            });
+            if self.clock != Clock::default() {
+                saved["clock"] = serde_json::json!(self.clock);
+            }
+            serde_json::to_vec(&saved).unwrap_or_default()
         }
     }
     pub fn load(&mut self, bytes: &[u8]) -> Result<()> {
         #[derive(Default, Deserialize)]
         struct Saved {
+            #[serde(default)]
+            clock: Clock,
             live: BTreeMap<String, Lent<Wreck>>,
             log: Log,
             #[serde(default)]
@@ -607,7 +647,7 @@ impl Wrecks {
         // rest_age reach serde_json's map-key decoder. An untagged enum buffers
         // them as ordinary strings before trying its alternatives.
         let bad = |e| format!("breakable models: {e}");
-        let Saved { live, log, fields, next_field, unions: saved_unions, caches, recorders, playbacks } =
+        let Saved { clock, live, log, fields, next_field, unions: saved_unions, caches, recorders, playbacks } =
             if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') {
                 let (live, log) = serde_json::from_slice(bytes).map_err(bad)?;
                 Saved { live, log, ..Default::default() }
@@ -642,6 +682,7 @@ impl Wrecks {
             Some(u) => (u, true),
             None => (self.authored_unions(), false),
         };
+        self.clock = clock;
         self.live = live.into();
         self.log = log;
         self.fields = fields;
@@ -663,6 +704,7 @@ impl Wrecks {
         out
     }
     pub fn clear(&mut self) {
+        self.clock = Clock::default();
         self.live = live::Live::default();
         self.log = Log::default();
         self.fields.clear();

@@ -907,3 +907,113 @@ fn fracture_on_release_is_opt_in_and_keeps_connected_heavy_sections() {
     all.sort_unstable();
     assert_eq!(all, upper);
 }
+
+#[test]
+fn live_hold_keeps_the_last_pose_and_resumes_on_the_next_wreck_tick() {
+    fn run(t: &mut Town, method: &str, args: Value) -> Value {
+        t.with(|s, ctx| DestructionPlugin.script_command(s, method, &args, ctx)).unwrap()
+    }
+    fn step(t: &mut Town, held: bool) {
+        t.tick += 1;
+        let reply = run(t, "holdWrecks", json!({"on": held}));
+        assert_eq!(reply["accepted"], true);
+        t.with(|s, ctx| DestructionPlugin.pre_physics(s, ctx)).unwrap();
+        t.physics.step(&t.stage.terrain, -100.).unwrap();
+        t.with(|s, ctx| DestructionPlugin.post_physics(s, ctx)).unwrap();
+    }
+    fn packets(t: &Town) -> &[crate::debris::DebrisPacket] {
+        &t.state.as_any().downcast_ref::<DestructionState>().unwrap().debris_packets
+    }
+    let mut a = tower(json!({"removeAfterTicks": 15}));
+    let intact = a.state.snapshot();
+    a.with(|s, _| s.config.loose_bodies = 0);
+    assert_eq!(run(&mut a, "holdWrecks", json!({}))["code"], crate::MALFORMED);
+    assert_eq!(run(&mut a, "cacheRecord", json!({"target":"house","name":"fall"}))["accepted"], true);
+    a.strike(Some("house"), [100., 14., 58.], 2., 25.);
+    let field = run(&mut a, "applyField", json!({
+        "target": "house", "mode": "strain", "point": [106, 22, 56],
+        "radius": 3.0, "amount": 120.0, "delay": 4, "duration": 3
+    }));
+    assert_eq!(field["effective"], 4);
+    step(&mut a, false);
+    assert!(a.now().moving > 0 && !packets(&a).is_empty());
+    let pose = a.wrecks().pieces("house", 1.).unwrap();
+    assert_ne!(pose.joints, a.wrecks().pieces("house", 0.).unwrap().joints);
+    let mut b = tower(json!({"removeAfterTicks": 15}));
+    b.state.restore(&a.state.snapshot()).unwrap();
+    b.physics = a.physics.clone();
+    b.tick = a.tick;
+    step(&mut b, true);
+    let frozen = b.wrecks().save();
+    let chips = packets(&b).to_vec();
+    assert_eq!(chips.len(), packets(&a).len());
+    for (held, active) in chips.iter().zip(packets(&a)) {
+        assert_eq!(held[0][3], 65_536. + a.tick as f32 - active[0][3]);
+    }
+    assert_eq!(run(&mut b, "collapse", json!({"target":"house"}))["code"], crate::BUSY);
+    let saved = b.state.snapshot();
+    b.state.restore(&intact).unwrap();
+    assert!(b.wrecks().is_empty() && packets(&b).is_empty());
+    b.state.restore(&saved).unwrap();
+    assert_eq!(b.state.snapshot(), saved);
+    assert_eq!(packets(&b), chips);
+    // Longer than a chip lifetime. The odd length also shifts the world support pass by one.
+    for _ in 1..211 {
+        step(&mut b, true);
+    }
+    assert_eq!(b.wrecks().save(), frozen);
+    assert_eq!(packets(&b), chips);
+    for alpha in [0., 0.3, 1.] {
+        let shown = b.wrecks().pieces("house", alpha).unwrap();
+        assert_eq!(shown.version, pose.version);
+        assert_eq!(shown.joints, pose.joints);
+    }
+    for i in 2..=180 {
+        if i == 8 {
+            for _ in 0..54 {
+                step(&mut b, true);
+            }
+        }
+        for t in [&mut a, &mut b] {
+            step(t, false);
+            if i == 9 {
+                assert_eq!(run(t, "strike", json!({"target":"house","point":[100,18,50],"radius":4,"damage":250}))["effective"], i);
+            }
+            if i == 15 {
+                assert_eq!(run(t, "cacheRecord", json!({"target":"house","stop":true}))["accepted"], true);
+            }
+        }
+        if matches!(i, 2 | 4 | 6 | 9 | 15 | 180) {
+            let mut resumed = b.wrecks().clone();
+            resumed.clock = Clock::default();
+            assert!(a.wrecks().save() == resumed.save(), "diverged at wreck tick {i}");
+            assert_eq!(packets(&a).len(), packets(&b).len());
+            for (active, resumed) in packets(&a).iter().zip(packets(&b)) {
+                assert_eq!(a.tick - active[0][3] as u32, b.tick - resumed[0][3] as u32);
+            }
+        }
+    }
+    assert_eq!(a.ask("fields", &json!({})).unwrap()["count"], 0);
+}
+
+#[test]
+fn live_hold_saves_before_the_first_hit_and_refuses_active_shared_bodies() {
+    let mut t = tower(json!({}));
+    let hold = |t: &mut Town, on| t.with(|s, ctx| command(&mut s.wrecks, "holdWrecks", &json!({"on":on}), ctx)).unwrap().unwrap();
+    let untouched = t.state.snapshot();
+    assert_eq!(hold(&mut t, false)["affected"], 0);
+    assert_eq!(t.state.snapshot(), untouched);
+    assert_eq!(hold(&mut t, true)["affected"], 1);
+    let held = t.state.snapshot();
+    t.state.restore(&untouched).unwrap();
+    t.state.restore(&held).unwrap();
+    assert_eq!(hold(&mut t, true)["affected"], 0);
+    assert_eq!(hold(&mut t, false)["affected"], 1);
+    assert_eq!(t.state.snapshot(), untouched);
+    t.strike(Some("house"), [100., 14., 58.], 2., 25.);
+    t.step(1);
+    assert!(t.physics.len() > 1);
+    let flying = t.state.snapshot();
+    assert_eq!(hold(&mut t, true)["code"], crate::BUSY);
+    assert_eq!(t.state.snapshot(), flying);
+}

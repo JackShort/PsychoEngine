@@ -1040,6 +1040,10 @@ impl Wrecks {
     /// Before the solver runs: tick scheduled fields, solve Cluster Unions & local structural
     /// support, and give new lumps their physics bodies.
     pub fn before(&mut self, ctx: &mut TickCtx<'_>, most: usize) -> Result<()> {
+        if self.clock.since.is_some() {
+            return Ok(());
+        }
+        let ctx = &mut self.clock.local(ctx);
         // Tick active scheduled spatial fields in deterministic ID order.
         if !self.fields.is_empty() {
             let due: Vec<ScheduledField> = self
@@ -1256,6 +1260,10 @@ impl Wrecks {
     }
 
     pub fn after_with_config(&mut self, ctx: &mut TickCtx<'_>, min_impact_floor: f32, couple_ocean: bool) -> Result<()> {
+        if self.clock.since.is_some() {
+            return Ok(());
+        }
+        let ctx = &mut self.clock.local(ctx);
         self.external_impacts(ctx, min_impact_floor);
         let active = self.live.iter().any(|(id, w)| {
             w.moves() || self.removes_sleepers && !w.rest_age.is_empty() && self.defs.get(id).is_some_and(|d| d.traits.remove_after_ticks > 0)

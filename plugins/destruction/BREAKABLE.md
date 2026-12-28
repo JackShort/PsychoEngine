@@ -90,6 +90,21 @@ const {health, falling} = stone.condition({target: "office"})
 
 [breakable.game.psy](examples/breakable.game.psy) reads them for dust.
 
+### Inspect a collapse while the camera still moves
+
+Call `holdWrecks` before any blows in `game.play`. Repeating the same setting has no effect.
+
+```js
+const stone = f.plugin("destruction").methods
+stone.holdWrecks("inspect-" + f.tick, {on: inspecting})
+```
+
+With `on: true` all breakable models keep their last pose and cosmetic debris age. Fields already scheduled, support checks, flight, settling, sleep removal and cache recording or playback wait. Queries still work. Keep new blows in game state until resume. While held, other breakable commands return `BUSY` (10) and contacts from the world cause no damage. Assemblies, the shared physics world and the rest of the game continue.
+
+With `on: false` the next wreck tick runs immediately. Break notice ticks, field deadlines and the `effective` tick of breakable commands all count only running ticks. A save remembers both the hold and this clock.
+
+For free camera inspection at any point in a fall, set `game.pluginConfigs.destruction.looseBodies` to `0`. If loose chunks already have bodies in shared physics, the hold returns `BUSY` and leaves the simulation running. Pause the entire player to stop shared physics as well.
+
 The damage of a blow comes off the building's health in full. It is spread over the pieces in reach and spills over to the next ones when these are worn out. A building also loses the health of what falls off it.
 
 A building breaks the same way in the browser and in the desktop player, so a recording of one plays on the other. `scripts/animation-parity.sh collapse_parity pe-destruction` shoots a tower down on both and compares all of it. The plugin's `clippy.toml` keeps out the functions that round differently from system to system, such as `f32::powf`.
