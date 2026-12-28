@@ -40,6 +40,41 @@ class NativePlayer(unittest.TestCase):
         ]:
             self.write(name, text)
 
+    def test_linked_level_is_explicit_and_changes_the_binding(self):
+        self.write("tables/package.blood", 'Package { name: "tables", caps: [], deps: [Dep { name: "pe-play" }] }')
+        self.write("tables/src/game.blood", """
+namespace tables
+pub struct Level { pub rows: Vec<u64> }
+pub struct State { pub n: u64 }
+pub fn level() -> Level { Level { rows: [3u64] } }
+pub fn start(data: Level) -> State { State { n: data.rows[0] } }
+pub fn step(data: Level, mut s: State, mut _f: pe.Frame) { s.n += data.rows[0] }
+pub fn report(_data: Level, s: State) -> str { std.json.encode(s.n) }
+""")
+        spec = dict(game="example", rules="game", package="tables",
+                    namespace="tables", packages={"tables": "tables"})
+
+        def binding(**extra):
+            self.write("link.json", json.dumps(dict(spec, **extra)))
+            return player.link_game.Link(self.root / "link.json")
+
+        stock = binding()
+        self.assertEqual(stock.script(), binding(level=False).script())
+        with self.assertRaisesRegex(ValueError, "level"):
+            binding(level="false")
+        linked = binding(level=True)
+        self.assertNotEqual(stock.digest, linked.digest)
+        self.write("stage/packages/pe-linked/package.blood", 'Package { name: "pe-linked", caps: [], deps: [] }')
+        self.write("stage/packages/pe-linked/src/source.blood", "")
+        linked.install(self.root / "stage")
+        folder = self.root / "stage/packages/pe-linked/src"
+        source = folder / "source.blood"
+        linked.verify_player(source)
+        with self.assertRaisesRegex(ValueError, "does not contain"):
+            stock.verify_player(source)
+        self.assertIn("tables.step(s.level[0], mut s.state, mut frame)", source.read_text())
+        self.assertTrue((folder / "checkpoint.blood").is_file())
+
     def test_linked_receipt_checks_the_embedded_game_and_menu(self):
         linked = ROOT / "tests/fixtures/linked-menu/binding.json"
         with mock.patch.dict(os.environ, {"PE_LINK_GAME": str(linked)}):
