@@ -144,6 +144,9 @@ pub struct RenderPassCtx {
 pub trait RenderPlugin<S, R> {
     fn id(p: Self) -> PluginId
     fn stages(p: Self) -> Vec<RenderStage>
+    /// An Overlay registration normally needs the complete HDR picture.
+    /// A UI hook composed on the final display can opt out.
+    fn draws_overlay(_p: Self) -> bool { true }
     fn create(p: Self, mut device: pe_gpu_abi.GpuDevice) -> R fails { PluginError }
     fn prepare(p: Self, mut inst: R, mut device: pe_gpu_abi.GpuDevice, sim: S, frame: FrameView) fails { PluginError }
     fn encode(p: Self, mut inst: R, stage: RenderStage, mut enc: pe_gpu_abi.CommandEncoder, ctx: RenderPassCtx) fails { PluginError }
@@ -153,6 +156,7 @@ pub trait RenderPlugin<S, R> {
 pub struct RenderPluginEntry {
     pub id: str
     pub stages: Vec<RenderStage>
+    pub draws_overlay: bool = true
 }
 
 /// Deterministic ordered registry of compiled-in render plugins with dormant filtering.
@@ -168,14 +172,23 @@ pub fn RenderRegistry.new() -> RenderRegistry {
 @inline pub fn RenderRegistry.is_empty(r: RenderRegistry) -> bool { r.entries.is_empty() }
 @inline pub fn RenderRegistry.contains(r: RenderRegistry, id: str) -> bool { r.entries.contains(id) }
 
-pub fn RenderRegistry.register(mut r: RenderRegistry, id: str, move stages: Vec<RenderStage>) fails { PluginError } {
+pub fn RenderRegistry.register(mut r: RenderRegistry, id: str, move stages: Vec<RenderStage>, draws_overlay: bool = true) fails { PluginError } {
     if !valid_id(id) {
         fail PluginError.InvalidId { id: id.clone() }
     }
     if r.entries.contains(id) {
         fail PluginError.DuplicatePlugin { id: id.clone() }
     }
-    let _ = r.entries.insert(id.clone(), RenderPluginEntry { id: id.clone(), stages: move stages })
+    let _ = r.entries.insert(id.clone(), RenderPluginEntry { id:id.clone(), stages:move stages, draws_overlay })
+}
+
+pub fn RenderRegistry.draws_overlay(r: RenderRegistry, enabled: [str]) -> bool {
+    for id in enabled {
+        if r.entries.get_view(id) is .Some(plugin) && plugin.draws_overlay {
+            for stage in plugin.stages { if stage == .Overlay { return true } }
+        }
+    }
+    false
 }
 
 pub fn RenderRegistry.ids(r: RenderRegistry) -> Vec<str> {

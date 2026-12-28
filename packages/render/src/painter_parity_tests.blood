@@ -623,6 +623,64 @@ test "painter parity: custom ScreenGraph injects material overrides, executes po
 // 10. Plugin Render Stage Hook (`pe_plugin.RenderStage` 0..=8 incl. Water) + UI Atlas Overlay
 // ---------------------------------------------------------------------------
 
+test "painter parity: Overlay receives resolved particles before transfer and an atlas-only UI stays fused" {
+    let graph = FrameGraph.new(FrameGraphConfig.default(128u32,72u32))
+    graph.register_plugin("dormant",[pe_plugin.RenderStage.Overlay],false)?
+    graph.register_plugin("ui",[pe_plugin.RenderStage.Overlay],true,false)?
+    graph.register_plugin("water",[pe_plugin.RenderStage.Water],true)?
+    assert !graph.onset(Onset {}).draws_overlay
+    let p = parity_picture(128u32,72u32,Models.none())
+    // Avoid bloom and lens work that would inhibit fusion for either case.
+    let grade = world.Grade.default()
+    grade.bloom = 0.0f32
+    grade.auto_exposure = .None
+    grade.motion_blur = .None
+    p.now.display = grade.compile().params
+    p.lens.focus = 0.0f32
+    let k = Keeper.new(128u32,72u32,1u64 << 30u64)
+    let painter = Painter.new(mut k,p,PainterOptions {})?
+    let show = ParticleShow.new(true)
+    let limits = FlightLimits {slots:1500u32,per_emitter:90u32,binding:134217728u64}
+    let air = Air.new(show.project,show.emitters,limits,0u32,false)
+    show.look(1.0f32)
+    let roots = air.roots()
+    let poses = [show.pose_of(id) for id in roots]
+    painter.bring(mut k,ParticlePlan {sources:[],air:move air,limits},show.book,|_name:str| -> Option<u32> { .None })?
+    for i in 0u64..2u64 {
+        if i == 1u64 { graph.register_plugin("picture",[pe_plugin.RenderStage.Overlay],true)? }
+        let how = graph.onset(Onset {cut:true})
+        assert how.draws_overlay == (i==1u64)
+        painter.fly(p,show.book,[],poses,Airborne {snow:1.0f32,fresh:true})
+        let target = 0u32
+        let image = 0u32
+        k.sent(i+1u64)
+        let _ = painter.draw_with_stages(mut k,p,how,
+            { stage:pe_plugin.RenderStage,ctx:PainterStageCtx,mut e:pe_gpu_abi.CommandEncoder,mut _gpu:pe_gpu_abi.GpuDevice =>
+                if stage==.Overlay && how.draws_overlay {
+                    target=ctx.color_view.id
+                    image=ctx.color_image.id
+                    e.begin_wide_pass("custom overlay",[pe_gpu_abi.PassColor {view:target,load:pe_gpu_abi.LOAD_KEEP}],.None,pe_gpu_abi.PassExtra {})
+                    e.end_render_pass()
+                }
+            })?
+        let report=inspect_stream(k.dev)
+        let passes=report.render_passes.view_of()
+        assert has_str(passes,"particle layer")
+        if i==0u64 {
+            assert has_str(passes,"color grade and transfer")
+            assert !has_str(passes,"particle overlay")
+        } else {
+            assert image == painter.canvas.history_images[painter.last_shown_turn].id
+            assert target == painter.canvas.history[painter.last_shown_turn].id
+            let order=Vec.new<str>()
+            for pass in passes {
+                if pass=="particle overlay" || pass=="custom overlay" || pass=="present" { order.push(pass.clone()) }
+            }
+            assert order==["particle overlay","custom overlay","present"]
+        }
+    }
+}
+
 test "painter parity: draw_with_stages fires all 9 RenderStages in order with live PluginFrame and Water target" {
     let p = parity_picture(64u32, 32u32, Models.none())
     let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)

@@ -448,10 +448,14 @@ fn Finish.is_done(t: Finish, f: FrameBlock) -> bool {
 
 /// Everything after picture `turn` is finished, for the frame `f`.
 fn Finish.record(mut t: Finish, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, f: FrameBlock, turn: u64, shown: pe_gpu_abi.ImageView) fails { KeepError, pe_gpu_abi.AbiError } {
-    t.record_port(mut k, mut e, f, turn, shown, .None, false)?
+    let from = t.develop(mut k, mut e, f, turn)?
+    t.transfer(mut e, shown, from, .None, false)
 }
 
-fn Finish.record_port(mut t: Finish, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, f: FrameBlock, turn: u64, shown: pe_gpu_abi.ImageView, port: Option<[u32; 4]>, keep: bool) fails { KeepError, pe_gpu_abi.AbiError } {
+/// Resolve the lens, bloom and exposure before a plugin writes the final
+/// linear image. Return the selected history or the motion-blurred target.
+fn Finish.develop(mut t: Finish, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, f: FrameBlock, turn: u64)
+    -> u64 fails { KeepError, pe_gpu_abi.AbiError } {
     if (moves(f) || focuses(f)) && t.lens is .None {
         let made = LensWork.new(mut k, t.screen, t.of)?
         t.bloom.also(mut k, t.of, made.blurred)?
@@ -469,6 +473,11 @@ fn Finish.record_port(mut t: Finish, mut k: Keeper, mut e: pe_gpu_abi.CommandEnc
     }
     if blooms(f) { t.bloom.record(mut e, from) }
     if adapts(f) { t.eye.record(mut e, from) }
+    from
+}
+
+fn Finish.transfer(t: Finish, mut e: pe_gpu_abi.CommandEncoder, shown: pe_gpu_abi.ImageView,
+                   from: u64, port: Option<[u32; 4]>, keep: bool) {
     if port is .Some(p) {
         let (x, y, w, h) = (p[0u64], p[1u64], p[2u64], p[3u64])
         let load = if keep { pe_gpu_abi.LOAD_KEEP } else { pe_gpu_abi.LOAD_CLEAR }

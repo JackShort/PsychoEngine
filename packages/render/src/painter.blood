@@ -36,6 +36,15 @@ pub struct Onset {
     pub read: bool = false
     /// Draws no picture. Bounced light alone goes on, with as many rays as the card can take at once.
     pub unseen: bool = false
+    /// A custom callback may read or write the resolved HDR image.
+    /// Conservatively assume it does unless its host knows otherwise.
+    pub draws_overlay: bool = true
+}
+
+pub fn Onset.with_overlay(how: Onset, active: bool) -> Onset {
+    let copy = how
+    copy.draws_overlay = active
+    copy
 }
 
 /// The programs that light surfaces. They leave out the code of what the scene lacks.
@@ -429,7 +438,7 @@ priv fn Painter.enter_quality(t: Painter, mut f: FrameBlock, q: ShadingQuality, 
 /// Puts everything that draws `p` on the device's stream and sends it. Its lens has the size that
 /// the painter was made for, and its ground, models and textures are those that it was made with.
 pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gpu.Fence fails { KeepError, ShaderError, MaterialGroupError, pe_gpu_abi.AbiError } {
-    t.draw_with_stages(mut k, p, how, { _stage: pe_plugin.RenderStage, _ctx: PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _gpu: pe_gpu_abi.GpuDevice => })?
+    t.draw_with_stages(mut k, p, how.with_overlay(false), { _stage: pe_plugin.RenderStage, _ctx: PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _gpu: pe_gpu_abi.GpuDevice => })?
 }
 
 /// Complete 1:1 `origin/main` render-graph frame draw invoking `on_stage` at every canonical
@@ -846,24 +855,36 @@ pub fn Painter.draw_with_stages(
         t.journal.add(.Spatial)
         cover(mut e, "spatial resolve", alone, [group], t.canvas.history[turn])
     }
-    // Stage 8: Overlay (resolved HDR overlays before grading/present)
+    // Particles can join transfer only if no earlier consumer needs the
+    // combined HDR image. An offline sample never acquires a display.
+    let display = !q.offline || how.read
+    let aloft = laid && display && !q.offline && !how.draws_overlay && t.finish.is_done(f)
+        && !t.present_to_swapchain && t.seats.active is .None
+    let from = turn
+    if laid && !aloft {
+        from = t.lay_aloft(mut e,turn)
+        t.journal.add(.ParticleOverlay)
+    }
+    t.last_shown_turn = from
+    let resolved = from
+    if display && !aloft {
+        if f.row_at(OFF_FRAME_DISPLAY + 48u64).z > 0.0f32 && !t.finish.bloom.ready { t.journal.add(.Bloom) }
+        resolved = t.finish.develop(mut k, mut e, f, from)?
+    }
+    // Stage 8 sees the exact image that transfer will read. In particular,
+    // IMAGE and VIEW must both name the resolved buffer, never the display.
+    let image = t.canvas.history_images[from]
+    let overlay_view = t.canvas.history[from]
+    if resolved == 2u64 && t.finish.lens is .Some(work) {
+        image = work.images[0u64]
+        overlay_view = work.blurred
+    }
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.Overlay.ordinal()
-    on_stage(.Overlay, t.make_stage_ctx(.Overlay, t.canvas.picture, t.canvas.history[turn], t.shown, turn), mut e, mut k.dev)
-    if q.offline && !how.read {
-        // The shutter samples the reconstructed HDR image, without display
-        // grading or acquisition of a swapchain image.
-        t.last_shown_turn = if laid { t.lay_aloft(mut e,turn) } else { turn }
-        if laid { t.journal.add(.ParticleOverlay) }
-    } else if laid && t.finish.is_done(f) && !t.present_to_swapchain && t.seats.active is .None {
-        t.last_shown_turn = turn
+    on_stage(.Overlay, t.make_stage_ctx(.Overlay, image, overlay_view, t.shown, turn), mut e, mut k.dev)
+    if aloft {
         t.present_aloft(mut e,t.canvas.shown.id,turn)
         t.journal.add(.PresentAloft)
-    } else {
-        // Whatever still changes the picture changes the particles in it too.
-        let from = if laid { t.lay_aloft(mut e,turn) } else { turn }
-        t.last_shown_turn = from
-        if laid { t.journal.add(.ParticleOverlay) }
-        if f.row_at(OFF_FRAME_DISPLAY + 48u64).z > 0.0f32 && !t.finish.bloom.ready { t.journal.add(.Bloom) }
+    } else if display {
         t.journal.add(.Present)
         let target_view = if t.present_to_swapchain {
             pe_gpu_abi.ImageView { id: 0u32, lease: t.canvas.shown.lease }
@@ -871,9 +892,9 @@ pub fn Painter.draw_with_stages(
             t.picture_view()
         }
         if t.seats.active is .Some(i) {
-            t.finish.record_port(mut k, mut e, f, from, target_view, .Some(t.seats.screens[i].size.port), i > 0u64)?
+            t.finish.transfer(mut e, target_view, resolved, .Some(t.seats.screens[i].size.port), i > 0u64)
         } else {
-            t.finish.record(mut k, mut e, f, from, target_view)?
+            t.finish.transfer(mut e, target_view, resolved, .None, false)
         }
     }
     t.keep_view(mut e)
