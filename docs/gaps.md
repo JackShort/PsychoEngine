@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-245. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-247. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,14 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-246 · Codex (Heralds of Destruction) · Align the GPU query workload and attribution between browser players
+
+Run the default 33-second seeded The Capital fly-through at 1280×800 with the compact preset and WebGPU timestamps. Venom 0.2.0 cd03c05a0fc30f74d73e resolved 1169 GPU samples for 1169 frames, while Rust 0.2.2 35b42997a8871aabae69 resolved 316 of 1577. Both desktop players normally sample one in five frames. Rust crates/render/src/timing.rs reports the interval from current depth through the pyramid when applicable. Venom targets/player-web/src/gpu_timing.blood counts only the depth pyramid label. Neither pass timing nor measurement overhead can be compared directly. Move the browser sampling decision out of web/player.mjs to the compiled engine, account for overlapping presentations, retain explicit detailed traces and verify identical slot semantics and measured cost on actual exports. No conclusion about the total FPS gap from this observation alone.
+
+### ER-245 · Codex (Heralds of Destruction) · Missing worker tick costs in Venom browser profiles
+
+PsychoEngine Venom 0.2.0 at 09a1bb73c with The Capital cd03c05a0fc30f74d73e. Profile the 1,000-unit threaded Chrome fly-through for 33 seconds at seed 1 with timestamp queries. The run reached tick 1796 but samples.cpu recorded only the initial tick. The Rust 35b42997a8871aabae69 run recorded all 1809 corresponding tick numbers in its own run. CPU percentiles derived from the first tick alone are invalid. Investigate targets/player-web/src/web_ticks.blood, checkpoint ownership and web/player.mjs. Keep the authoritative worker path. Check every committed step once across synchronous, worker, stale and restored batches, then exercise the actual exported game again.
 
 ### ER-244 · Codex (Heralds of Destruction) · Venom desktop reader rejects compressed-only exports
 
