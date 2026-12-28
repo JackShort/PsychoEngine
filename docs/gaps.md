@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-187. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-189. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,14 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-188 · Codex (Heralds of Destruction) · Slow first native pipeline creation
+
+The 0.2.0-venom Apple Dawn player at 03b56abf7 plus local bridge work took 89.879 s to start a cold run of the Capital. Native telemetry assigned 68.544 s to Metal pipeline preparation. Clear only a disposable run's shader caches, launch a release project and compare cold and warm player timings. Investigate targets/player-desktop and the pipeline setup in packages/render and ffi/wgpu/dawn for serial creation and redundant work. Verify the initial menu, first rendered battle, a warm restart and matching image quality. No reduced-quality startup preset. Timing attribution is provisional.
+
+### ER-187 · Codex (Heralds of Destruction) · Replacing a renderer loses menu lettering
+
+0.2.0-venom at 03b56abf7 plus the Apple Dawn player. Begin the level from the visible main menu, pause and inspect Resume. In the desktop battle the pause menu lost letters already used by the main menu. The interface atlas retains locations after the first GPU has consumed the dirty rectangles. The next renderer allocates a blank texture and receives only subsequent updates. Reupload resident pages into a fresh texture on creation in packages/render. Seven native interface checks and one render test pass locally. Confirm desktop and browser by reentering the paused menu after a level load.
 
 ### ER-186 · Codex (Heralds of Destruction) · Reduced model levels exceed their culling bounds
 
