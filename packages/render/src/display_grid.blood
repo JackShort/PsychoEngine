@@ -1,0 +1,67 @@
+/// Physical surface inputs are provided by the platform. Grid selection,
+/// quality, stereo budgets and output choices belong to the renderer.
+namespace pe_render
+
+priv fn surface_extent(n: f64, fallback: f64) -> f64 {
+    if std.f64.is_finite(n) && n > 0.0 { n } else { fallback }
+}
+
+pub fn display_grid(w: f64, h: f64, dpr: f64, max_edge: f64,
+    requested: u32, mobile: bool, cores: u32, output: u32, stereo: bool, fixed: f64,
+    mut result: [f64]) {
+    if result.len() < 8u64 { return }
+    let heights = [540.0f64,720.0f64,900.0f64,1080.0f64,1440.0f64,2160.0f64,2880.0f64,4320.0f64]
+    let x = surface_extent(w,64.0)
+    let y = surface_extent(h,48.0)
+    let tier = if requested >= 1u32 && requested <= 5u32 { requested }
+        else if mobile { 1u32 }
+        else if x < 740.0 || (cores > 0u32 && cores <= 4u32) { 2u32 } else { 3u32 }
+    let low = tier <= 2u32
+    let limit = if std.f64.is_finite(max_edge) && max_edge >= 64.0 { std.f64.floor(max_edge) } else { 16384.0f64 }
+    let desired = if stereo { 1.0f64 } else { std.num.min(surface_extent(dpr,1.0),2.0f64) }
+    let ratio = std.num.min(desired, std.num.min(limit/x,limit/y))
+    let width = std.num.max(64.0f64,std.f64.floor(x*ratio+0.5))
+    let height = std.num.max(48.0f64,std.f64.floor(y*ratio+0.5))
+    let menu = 513u32
+    for i in 0u64..8u64 {
+        if heights[i] < height || output == i.to_u32()+1u32 { menu = menu | (2u32 << i.to_u32()) }
+    }
+    let rw = width
+    let rh = height
+    if stereo {
+        let budget = if low { 1300000.0f64 } else { 16000000.0f64 }
+        let fit = std.num.min(1.0f64,std.f64.sqrt(budget/(width*height)))
+        rw = std.f64.floor(width*fit+0.5)
+        rh = std.f64.floor(height*fit+0.5)
+    } else if output >= 1u32 && output <= 9u32 {
+        if output != 9u32 { rh = std.num.min(height,heights[output.to_u64()-1u64]) }
+        rw = std.f64.floor(width*rh/height+0.5)
+    } else if low {
+        let scale = std.num.min(ratio,std.num.min(1280.0f64/x,960.0f64/y))
+        rw = std.f64.floor(x*scale+0.5)
+        rh = std.f64.floor(y*scale+0.5)
+    }
+    let r = DisplayResolution.new()
+    r.profile(low,tier == 1u32,0u32,0.0,if fixed >= 0.46 && fixed <= 2.0 { fixed } else { 0.0f64 },true)
+    result[0] = width
+    result[1] = height
+    result[2] = ratio
+    result[3] = std.num.max(64.0f64,std.num.min(width,rw))
+    result[4] = std.num.max(48.0f64,std.num.min(height,rh))
+    result[5] = tier.to_f64()
+    result[6] = menu.to_f64()
+    result[7] = r.scale
+}
+
+/// Packed host capacity. Low bits are simulation, retirement and page
+/// reads, followed by the draw preparation pool size.
+pub fn worker_plan(cores: u32) -> u32 {
+    if cores < 2u32 { return 0u32 }
+    let background = if cores >= 4u32 { 6u32 } else { 0u32 }
+    let preparation = std.num.min((cores / 2u32) - 1u32, 4u32)
+    1u32 | background | (preparation << 3u32)
+}
+
+pub fn stream_decoders(reduced: bool, cores: u32) -> u32 {
+    if reduced { 1u32 } else { std.num.min(8u32, std.num.max(2u32, cores >> 1u32)) }
+}

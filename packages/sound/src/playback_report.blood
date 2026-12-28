@@ -1,0 +1,254 @@
+/// Diagnostics are serialized on inspection. The device keeps only the existing
+/// 48 starts, the last 32 graph starts and one summary per finite baked clip.
+namespace sound
+
+@derive(Copy)
+pub struct CursorStart {
+    pub generation: u32
+    pub revision: u32
+    pub sample: u64
+    pub fraction: f64
+}
+
+struct BakedLevels {
+    plan: u64
+    digest: str
+    frames: u64
+    peak: f32
+    rms: f32
+    clipped: u64
+}
+
+priv fn Conductor.played_json(c: Conductor, p: Played, mut j: SoundJson) {
+    j.raw("{\"cue\":"); j.str_val(p.cue)
+    j.raw(",\"bus\":"); j.str_val(bank_bus_str(p.bus))
+    j.raw(",\"tick\":"); j.raw("${p.tick}")
+    j.raw(",\"time\":"); j.f64_val(p.time)
+    j.raw(",\"gain\":"); j.f64_val(p.gain)
+    j.raw(",\"pitch\":"); j.f64_val(p.pitch)
+    j.raw(",\"priority\":"); j.f64_val(p.priority)
+    if !p.instance.is_empty() { j.raw(",\"instance\":"); j.str_val(p.instance) }
+    if p.start_cursor is .Some(start) {
+        j.raw(",\"generation\":"); j.u32_val(start.generation)
+        j.raw(",\"revision\":"); j.u32_val(start.revision)
+        j.raw(",\"sourceSample\":"); j.u64_val(start.sample)
+        j.raw(",\"sourceFraction\":"); j.f64_val(start.fraction)
+    } else {
+        j.raw(",\"offsetSamples\":"); j.u64_val(p.offset_samples)
+        j.raw(",\"eventSample\":"); j.raw("${p.tick * 800i64 + p.offset_samples.to_i64()}")
+        j.raw(",\"clockSample\":"); j.u64_val(frame_at(p.time, 48000.0f64))
+    }
+    if p.duration > 0.0f64 { j.raw(",\"duration\":"); j.f64_val(p.duration) }
+    if p.graph_index is .Some(pi) {
+        j.raw(",\"graph\":"); j.str_val(c.plan.graph_plans[pi].id)
+        if p.continuous { j.raw(",\"continuous\":true") }
+        if p.placed { j.raw(",\"placed\":true") }
+        for i in 0u64..c.clip_levels.len() {
+            let clip = c.clip_levels[i]
+            if clip.plan != pi { continue }
+            j.raw(",\"sourcePeak\":"); j.f32_val(clip.peak)
+            j.raw(",\"sourceClipped\":"); j.u64_val(clip.clipped)
+            break
+        }
+    } else if p.recorded && c.plan.find(p.cue) is .Some(ci) {
+        if c.plan.cues[ci].shape.file is .Some(fi) && fi < c.plan.files.len() {
+            j.raw(",\"file\":"); j.str_val(c.plan.files[fi])
+        }
+    }
+    j.raw("}")
+}
+
+priv fn Conductor.recent_starts(c: Conductor, graphs: bool, mut j: SoundJson) {
+    j.raw(",\"history\":[")
+    let first = true
+    let skip = 0u64
+    if graphs && c.held_graphs < KEPT_GRAPHS {
+        let n = c.prior_graphs.len()
+        let wanted = KEPT_GRAPHS - c.held_graphs
+        let take = if n < wanted { n } else { wanted }
+        for i in 0u64..take {
+            if !first { j.raw(",") }
+            c.played_json(c.prior_graphs[(c.prior_next + n - take + i) % n], mut j)
+            first = false
+        }
+    } else if graphs { skip = c.held_graphs - KEPT_GRAPHS }
+    for i in 0u64..c.history.len() {
+        let p = c.history[i]
+        if graphs && p.graph_index is .None { continue }
+        if skip > 0u64 { skip -= 1u64; continue }
+        if !first { j.raw(",") }
+        c.played_json(p, mut j)
+        first = false
+    }
+    j.raw("]")
+}
+
+/// The UI can show these levels even when a game has no procedural graphs.
+/// Keep the peak of the most recent block separate from the all-time peak.
+fn Playback.device_report(s: Playback, mut j: SoundJson) {
+    let c = s.conductor
+    let m = s.mixer
+    let time = m.frame.to_f64() / m.rate
+    j.raw(",\"state\":"); j.str_val(if c.live { "running" } else { "suspended" })
+    j.raw(",\"running\":"); j.bool_val(c.running)
+    j.raw(",\"time\":"); j.f64_val(time)
+    j.raw(",\"beat\":"); j.u64_val(c.beat)
+    j.raw(",\"score\":")
+    if c.score.is_empty() { j.raw("null") } else { j.str_val(c.score) }
+    j.raw(",\"peak\":"); j.f32_val(m.peak)
+    j.raw(",\"loudest\":"); j.f32_val(m.loudest)
+    j.raw(",\"reduction\":"); j.f32_val(m.limiter.reduction)
+    j.raw(",\"lateVoices\":"); j.u64_val(m.late)
+    j.raw(",\"tickWaitMs\":")
+    if c.ticks.wait(time) is .Some(wait) { j.f64_val(std.f64.round(wait * 1000.0f64)) }
+    else { j.raw("null") }
+    j.raw(",\"master\":"); j.f32_val(m.master.value)
+    j.raw(",\"buses\":{")
+    let names = ["music", "ambient", "effects", "dialogue", "ui"]
+    for i in 0u64..5u64 {
+        if i > 0u64 { j.raw(",") }
+        j.key(names[i]); j.f32_val(m.levels[i].value)
+    }
+    j.raw("},\"sustained\":[")
+    for i in 0u64..c.sustained.len() {
+        if i > 0u64 { j.raw(",") }
+        j.str_val(c.sustained[i].request.instance)
+    }
+    j.raw("]")
+}
+
+fn Conductor.sound_report(c: Conductor, mut j: SoundJson) {
+    c.recent_starts(false, mut j)
+    j.raw(",\"virtualizations\":"); j.u64_val(c.counts.parked)
+    j.raw(",\"promotions\":"); j.u64_val(c.counts.returned)
+    j.raw(",\"realignments\":"); j.u64_val(c.counts.realigned)
+    j.raw(",\"voiceLimits\":{\"active\":"); j.u64_val(c.plan.voices)
+    j.raw(",\"tracked\":"); j.u64_val(c.plan.tracked)
+    j.raw("},\"virtual\":[")
+    for i in 0u64..c.waiting.len() {
+        if i > 0u64 { j.raw(",") }
+        let v = c.waiting[i]
+        j.raw("{\"id\":"); j.str_val(v.name)
+        j.raw(",\"cue\":"); j.str_val(v.cue)
+        j.raw(",\"generation\":"); j.u32_val(v.generation)
+        j.raw(",\"priority\":"); j.f64_val(v.priority)
+        j.raw(",\"sourceSample\":"); j.u64_val(v.sample)
+        j.raw(",\"tick\":"); j.u32_val(v.tick)
+        j.raw("}")
+    }
+    j.raw("],\"instances\":[")
+    for i in 0u64..c.followers.len() {
+        if i > 0u64 { j.raw(",") }
+        let v = c.followers[i]
+        j.raw("{\"id\":"); j.str_val(v.name)
+        j.raw(",\"cue\":"); j.str_val(v.cue)
+        j.raw(",\"generation\":"); j.u32_val(v.began.generation)
+        j.raw(",\"revision\":"); j.u32_val(v.began.revision)
+        j.raw(",\"startTick\":"); j.u32_val(v.began.tick)
+        j.raw(",\"driftSeconds\":"); j.f64_val(v.drift)
+        j.raw("}")
+    }
+    j.raw("]")
+}
+
+fn Playback.graph_report(s: Playback, live: DeviceBank, mut j: SoundJson) {
+    let c = s.conductor
+    j.raw(",\"graphs\":{\"ready\":true,\"rate\":48000,\"channels\":2")
+    j.raw(",\"scheduled\":"); j.u64_val(c.graph_scheduled)
+    j.raw(",\"dropped\":"); j.u64_val(c.graph_dropped + live.stream.dropped)
+    j.raw(",\"rebases\":"); j.u64_val(c.ticks.grown)
+    c.recent_starts(true, mut j)
+    if live.bank.sample_ids().is_empty() { j.raw(",\"samples\":null") }
+    else { live.bank.sample_section(mut j) }
+    j.raw(",\"clips\":[")
+    for i in 0u64..c.clip_levels.len() {
+        if i > 0u64 { j.raw(",") }
+        let clip = c.clip_levels[i]
+        j.raw("{\"id\":"); j.str_val(c.plan.graph_plans[clip.plan].id)
+        j.raw(",\"digest\":"); j.str_val(clip.digest)
+        j.raw(",\"rate\":48000,\"channels\":2,\"frames\":"); j.u64_val(clip.frames)
+        j.raw(",\"levels\":{\"peak\":"); j.f32_val(clip.peak)
+        j.raw(",\"rms\":"); j.f32_val(clip.rms)
+        j.raw(",\"clipped\":"); j.u64_val(clip.clipped)
+        j.raw("}}")
+    }
+    j.raw("],\"active\":[")
+    let first = true
+    for i in 0u64..c.voices.len() {
+        let v = c.voices[i]
+        let name = c.voice_name(v.id, v.bus)
+        let .Some(index) = c.plan.find_graph_binding(name) else { continue }
+        if !first { j.raw(",") }
+        j.raw("{\"id\":"); j.u64_val(v.id)
+        j.raw(",\"cue\":"); j.str_val(name)
+        j.raw(",\"graph\":"); j.str_val(c.plan.graph_bindings[index].graph)
+        j.raw(",\"bus\":"); j.str_val(bank_bus_str(v.bus))
+        j.raw(",\"priority\":"); j.f64_val(v.priority)
+        j.raw(",\"looping\":"); j.bool_val(v.looping)
+        j.raw(",\"ending\":"); j.bool_val(v.ending)
+        j.raw("}")
+        first = false
+    }
+    j.raw("],\"reverb\":")
+    if c.plan.graph_mix.zones.is_empty() {
+        j.raw("null")
+    } else {
+        j.raw("{\"zone\":")
+        if c.active_zone is .Some(zone) { j.str_val(zone) } else { j.raw("null") }
+        j.raw(",\"send\":"); j.f32_val(s.mixer.zone_send.value)
+        j.raw(",\"target\":"); j.f64_val(c.last_zone_send ?? 0.0f64)
+        j.raw(",\"impulseBytes\":"); j.u64_val(BANK_ZONE_IMPULSE_FRAMES * 16u64)
+        j.raw("}")
+    }
+    j.raw(",\"meters\":{\"master\":{\"peak\":"); j.f32_val(s.mixer.loudest)
+    j.raw(",\"clipped\":"); j.u64_val(s.mixer.clipped)
+    j.raw("}},\"scope\":\"peak after device limiting\",\"physicalOutput\":\"unmeasured\"}")
+}
+
+test "Playback inspect keeps source timing and bounded graph history" {
+    let spec = r#"{"base":{"graphs":{"hit":{"gain":0.1,"duration":0.02,"nodes":[{"type":"oscillator","id":"pulse","hz":440}]}}},"prefs":{"sound":true,"volume":1}}"#
+    let .Ok(player) = Playback.open(spec) else { assert false; return }
+    assert player.begin() is .Ok(_)
+    assert player.control(r#"{"op":"scene","phase":"playing","tick":0}"#) is .Ok(_)
+    let packet = Vec.filled<f32>(1600u64, 0.0f32)
+    for tick in 1u64..73u64 {
+        let detail = "{\"cue\":\"hit\",\"offsetSamples\":19}"
+        let row = "{\"tick\":${tick},\"id\":\"v${tick}\",\"kind\":\"audio\",\"detail\":${std.json.encode<str>(detail)}}"
+        let command = "{\"op\":\"state\",\"tick\":${tick},\"events\":[${row}]}"
+        assert player.control(command) is .Ok(_)
+        assert player.render(800u32, mut packet.view_of_mut()) is .Ok(())
+    }
+    let display = std.json.Value.parse(player.inspect()) catch { _ => {assert false; return} }
+    let .List { items: rows } = sound_part(display, "history") else { assert false; return }
+    assert rows.len() == 48u64
+    assert io_cap(rows[0u64], "eventSample", 0u64) == 20019u64
+    let graphs = sound_part(display, "graphs")
+    let .List { items: recent } = sound_part(graphs, "history") else { assert false; return }
+    assert recent.len() == 32u64
+    assert io_cap(recent[0u64], "eventSample", 0u64) == 32819u64
+    assert io_cap(graphs, "scheduled", 0u64) == 72u64
+    let master = sound_part(sound_part(graphs, "meters"), "master")
+    assert (sound_number(master, "peak") ?? 0.0f64) > 0.00001f64
+    assert io_cap(master, "clipped", 1u64) == 0u64
+}
+
+test "Playback reports re-enabling a muted game with no graphs" {
+    let config = r#"{"base":{"ambient":{"preset":"crowd","gain":0.3}},"prefs":{"sound":false,"volume":0.7}}"#
+    for paused in [false,true] {
+        let .Ok(player) = Playback.open(config) else { assert false; return }
+        assert player.begin() is .Ok(_)
+        assert player.control(r#"{"op":"scene","phase":"playing","tick":1}"#) is .Ok(_)
+        let packet = Vec.filled<f32>(1600u64, 0.0f32)
+        assert player.render(800u32, mut packet.view_of_mut()) is .Ok(())
+        assert player.inspect().contains("\"running\":false")
+        if paused { assert player.control(r#"{"op":"scene","phase":"paused","tick":1}"#) is .Ok(_) }
+        assert player.control(r#"{"op":"settings","prefs":{"sound":true,"volume":0.7}}"#) is .Ok(_)
+        if paused { assert player.control(r#"{"op":"scene","phase":"playing","tick":1}"#) is .Ok(_) }
+        for _ in 0u64..8u64 { assert player.render(800u32, mut packet.view_of_mut()) is .Ok(()) }
+        let row = std.json.Value.parse(player.inspect()) catch { _ => {assert false; return} }
+        assert sound_says(row, "running")
+        assert (sound_number(row, "peak") ?? 0.0f64) > 0.0f64
+        assert (sound_number(row, "master") ?? 0.0f64) > 0.0f64
+        assert (sound_number(sound_part(row, "buses"), "ambient") ?? 0.0f64) > 0.0f64
+    }
+}

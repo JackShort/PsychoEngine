@@ -1,6 +1,6 @@
 # Multiplayer
 
-The Rust authority advances the same fixed-step world as local play. Every native client has a confirmed world and a separate speculative world. Browser players can join an exported game with its sealed WebAssembly simulation, WebGPU renderer, compiled interface, audio and controls. The host supports replaceable transports: loopback HTTP (`http`), message-only TCP (`tcp-json`), direct LAN/reverse-proxied WebSocket with server push (`ws`), and an outbound NAT-friendly room relay (`relay` paired with standalone `pe relay`). Only the server commits input.
+The Venom authority advances the same fixed-step world as local play. Every native client has a confirmed world and a separate speculative world. Browser players can join an exported game with its sealed WebAssembly simulation, WebGPU renderer, compiled interface, audio and controls. The host supports replaceable transports: loopback HTTP (`http`), message-only TCP (`tcp-json`), direct LAN/reverse-proxied WebSocket with server push (`ws`), and an outbound NAT-friendly room relay (`relay` paired with standalone `pe relay`). Only the server commits input.
 
 The host can step explicitly or grant a listener a bounded interval of real-time play. Standalone single-player exports contain no listening endpoint. Hosted matchmaking and public account services remain outside the engine; `pe relay` provides a self-hostable zero-trust room relay for LAN and online play.
 
@@ -8,31 +8,17 @@ See [verification against P0-07 and chapter 18](#verification-against-p0-07-and-
 
 ## Export and play a local game
 
-Use [network-game.psy](../examples/programs/network-game.psy) with a sealed build. The same program works with different games and rosters. For example, save the following input for a Periastron build. Replace the build ID with the one returned by `job.wait`.
+Use the sealed build ID returned by `job.wait` and the session that owns the project. The [room plan](../examples/programs/network-game.venom) lists the operations. To open a two-seat room, supply those operations to the CLI or the registry.
 
-```json
-{
-  "build": "<build ID>",
-  "path": "dist/local-flight",
-  "players": [{ "client": "pilot" }, { "client": "systems" }],
-  "seats": [
-    { "axes": ["moveX", "moveY", "lookX", "lookY", "boost", "lift"], "entities": ["flight"] },
-    { "axes": ["track", "fire"] }
-  ],
-  "effects": { "game.down": { "label": "Relay clear", "durationMs": 1700 } },
-  "ttlSeconds": 300
-}
-```
+1. Call `network.open` with `build` and `seats`. For a shared ship, assign `moveX` and `moveY` to the pilot and `fire` to the systems operator. Keep the response's `network` ID and `handshake`.
+2. Call `network.join` for each client with that handshake and the assigned seat index, starting at zero.
+3. Call `network.export` with the room ID and a fresh project-relative `path` such as `dist/local-flight`. Check the result with `network.verify`.
+4. Call `network.listen` with the same ID, the client names in `clients` and that path in `package`. Keep the listener response private. Each player needs only the URL and their own invitation.
 
-Run the program with a private session for that project. The result contains per-player invitations. Keep it private.
+### Join and play
 
-```sh
-target/release/engine --session "$SESSION" script.run examples/programs/network-game.psy \
-  --key flight/launch --input "$(cat local-flight.json)"
-```
-
-1. Open `result.host.url` in two local browser windows. Enter the corresponding value from `result.host.invitations` in each window. Give players only their own invitation. The loopback address works on the host machine.
-2. After each player sees the game, use the returned `result.network` and `result.host.listener` to start the clock. The following grant runs for 30 simulation seconds.
+1. Open the listener’s `url` in two local browser windows. Enter the corresponding value from `invitations` in each window. Give players only their own invitation. The loopback address works on the host machine.
+2. After each player sees the game, use the returned `network` and `listener` to start the clock. The following grant runs for 30 simulation seconds.
 3. The pilot can move with WASD. The systems operator can hold F and Space together. Press F2 or open **Session** to see your controls, change game audio or disconnect. The host clock continues while the panel is open.
 4. Select **Reconnect** in the same tab before the reservation expires. The client restores the same seat with a new generation. The previous invitation expires. If the tab was lost, the host can use `network.reconnect` for a disconnected seat and issue a fresh invitation with `network.listen`.
 5. Pause the host clock with `network.pause`, schedule another interval with a fresh request key or end the room with `network.close`. Session and listener expiry also stop local access.
@@ -48,11 +34,17 @@ For games that initialize local controls through menus, pass `seatMenus` as a li
 
 ### Game package and runtime
 
-`network.export` writes an opt-in local network package under a fresh `dist/` directory. It pins the source build and seat layout, adds the browser runtime and copies the cooked player, world, bytecode, renderer assets, portable interface, audio, credits and, if the build has them, the [finished path tiles](streaming.md#precomputing-named-cells) of a streamed world. A peer asks its host for those tiles only when the world has a `navigationCacheKib`, and bakes its own when the host has none. It excludes authoring credentials, invitations, project source and the host executable. `network.verify` checks the manifest against its local export receipt and checks the listed file digests. Reuse the package with another compatible room by passing its project-relative path to `network.listen` as `package`. A different build, seat layout or shell needs a separate directory. Serve this package through the local host. The ordinary static export remains independent.
+The packaged game uses the [compiled Venom player](../targets/player-web/src/network_client.blood) for the network client and simulation. The browser supplies device events, a clock, timers, sockets, asset transfers, the canvas and audio output. It also presents the lobby and the session dialog. The player decides what those controls can do.
 
-The packaged browser uses the game's compiled HUD, camera and checked action bindings. It accepts keyboard, pointer and mapped gamepad input. Authored touch controls use the same interface command path. Any seat with `ui: true` can send interface events; the server merges `uiEvents` from all such seats in seat order and tags each event with its originating `seat` index. The portable model exposes `seat`, `client`, `slot`, `generation`, `status`, `confirmed`, `serverTick`, `caption` and a small recent event list under `network`. The browser also announces committed captions in an accessible live region. Session actions affect the local view. The client cannot load an arbitrary save, restart the room or change the host clock.
+- The [seat controller](../plugins/network/src/client_seat.blood) filters the game's checked action map by the assigned axes and `ui` permission. It releases held controls on focus changes, limits queued interface events and waits at six unconfirmed submissions. A spectator can inspect the roster and change the camera. Claiming an open seat installs the server's new map before input resumes.
+- The [room client](../plugins/network/src/client_room.blood) checks roster updates, reservations, reconnects, migration and shard handoffs. The server has final authority over seat ownership, input order and the clock. Reconnecting invalidates the previous invitation.
+- The [page controller](../plugins/network/src/client_page.blood) chooses prediction, polling, readiness, camera and recovery actions. The browser carries those actions out through the platform APIs. The compiled player also tracks committed events and filters duplicate deliveries across corrections.
 
-Committed events have stable IDs. Each newly verified event is delivered through the document's `network-event` custom event once, even if prediction is corrected. Its detail includes the game event, ID and recovery indicator. The ordinary mixer plays the game's audio cues. Procedural graph sounds play in the audio worklet as in single-player, so a bank with `graphMix.spatial` is heard in 3D with occlusion. See [Spatial audio](spatial-audio.md). The optional `effects` map adds a caption or a game cue to a named event. Use the exact committed kind. For example, a game script that emits `release` produces `game.release` on the wire. Labels accept `durationMs` from 250 to 5,000. The audio mixer and captions skip transients more than 12 ticks old. A returning client still receives their committed event IDs. New players start at the current baseline without replaying historical sounds.
+`network.export` writes an opt-in local network package under a fresh `dist/` directory. It pins the source build and seat layout, adds the browser runtime and copies the cooked player, world, `orders.venom`, renderer assets, portable interface, audio, credits and, if the build has them, the [finished path tiles](streaming.md#precomputing-named-cells) of a streamed world. A peer asks its host for those tiles only when the world has a `navigationCacheKib`, and bakes its own when the host has none. It excludes authoring credentials, invitations, project source and the host executable. `network.verify` checks the manifest against its local export receipt and checks the listed file digests. Reuse the package with another compatible room by passing its project-relative path to `network.listen` as `package`. A different build, seat layout or shell needs a separate directory. A compiled `pe.Frame` game also carries the manifest-pinned `scripts/game.wasm`. The verified and predicted worlds each get their own guest instance. Serve this package through the local host. The ordinary static export remains independent.
+
+The packaged interface accepts keyboard, pointer and mapped gamepad input. Authored touch controls use the same interface command path. Any seat with `ui: true` can send interface events; the server merges `uiEvents` from all such seats in seat order and tags each event with its originating `seat` index. The portable model exposes `seat`, `client`, `slot`, `generation`, `status`, `confirmed`, `serverTick`, `caption` and a small recent event list under `network`. The browser also announces committed captions in an accessible live region. Session actions affect the local view. The client cannot load an arbitrary save, restart the room or change the host clock.
+
+Committed events have stable IDs. Each newly verified event is delivered through the document's `network-event` custom event once, even if prediction is corrected. Its detail includes the game event, ID and recovery indicator. The compiled mixer plays the game's audio cues. A bank with `graphMix.spatial` uses the predicted world for occlusion and the confirmed tick for playback. The audio worklet supplies the resulting stereo samples to the device. See [Spatial audio](spatial-audio.md). The optional `effects` map adds a caption or a game cue to a named event. Use the exact committed kind. For example, a game script that emits `release` produces `game.release` on the wire. Labels accept `durationMs` from 250 to 5,000. The audio mixer and captions skip transients more than 12 ticks old. A returning client still receives their committed event IDs. New players start at the current baseline without replaying historical sounds.
 
 Import `inspect` from `./network-session.mjs` for a read-only browser report. It includes controls, interface semantics, clock, acknowledgment, speculative and confirmed ticks, renderer metrics, event counts, recovery, audio scheduling and errors. It excludes invitations. When a client outpaces its prediction allowance the status bar displays **Catching up**. A failed exchange offers a retry. A disconnected player sees the reservation deadline in host ticks.
 
@@ -76,23 +68,19 @@ The default deterministic lockstep/rollback mode (`mode: "lockstep"`, `engine-lo
 
 ## Reproduce the diagnostic check
 
-Build Periastron, then start a private session. The Psychoscript example takes the sealed build ID returned by `job.wait`.
+Build the native host and matching web player, then run the multiplayer checks from the repository root.
 
 ```sh
-target/release/engine session.open --project "$PWD/examples/periastron" --key demo/open
-target/release/engine --session "$SESSION" build.create --key demo/build
-target/release/engine --session "$SESSION" job.wait --job "$JOB"
-target/release/engine --session "$SESSION" script.run examples/programs/network-check.psy \
-  --key demo/network --input "{\"build\":\"$BUILD\"}"
+./scripts/build.sh
+./scripts/with-env node tests/unit/network-prediction-sharding.test.mjs
+./scripts/with-env node tests/e2e/network-projected.mjs projected multiroom migration spatial
 ```
 
-The example assigns movement to a pilot and the other controls to a systems operator. Each client runs the entire game. The two players share the existing ship. It checks a delayed input, correction to the server history and convergence before any intervention. Next it offsets one replica's `flight` presentation pose by 0.125 m at tick 18. The engine compares committed state before repair, locates the differing field and rebuilds that replica. The example verifies replay and event digests after repair. The server and original project never receive the transform change.
-
-Add `--traffic` for a longer transport check. Two independent browser clients submit controls during 600 host ticks with seeded latency, jitter and 15% simulated loss in both directions. It checks per-peer event uniqueness, corrections from local checkpoints, acknowledged sequences, clock completion, identical recorded inputs and final convergence. Timings include the browser's sync, optional submission and prediction. They exclude the wait between polls. The actual wall clock determines which tick receives a live action. Repeatability is checked against the resulting recording.
+The unit suite loads the packaged WebAssembly player. The process suite creates a temporary project, starts local listeners and checks projected replication, room isolation, migration and the audio connection. Use `gameplay`, `seats`, `defaults`, `package` or `voting` for the corresponding authority and export checks.
 
 ## Author through the registry
 
-Use the same names in the CLI, Psychoscript `call` and the MCP `call` tool. Load the `network` domain to expose the corresponding direct MCP tools such as `network_inspect`. The whole domain requires the session's `execute` grant. Every mutation needs a request key. Retry with the same key and arguments for the same intent. Use a new key for a new operation. A room belongs only to the creating session.
+Use the same registry names in the CLI and the MCP `call` tool. Load the `network` domain to expose the corresponding direct MCP tools such as `network_inspect`. The whole domain requires the session's `execute` grant. Every mutation needs a request key. Retry with the same key and arguments for the same intent. Use a new key for a new operation. A room belongs only to the creating session.
 
 ```js
 const opened = await call("network.open", {
@@ -162,9 +150,7 @@ A proposal can include `condition:{tick:52,observer:"pilot",target:"beacon",mete
 
 ### Replace the host transport
 
-The [public Rust host contract](../plugins/network/src/host.rs) exposes `pe_network::{HostTransport, HostRequest, HostReply, run_local_host}`. An adapter declares an opaque `Ticket`, `name()` and local `address()`. Its `receive(wait)` returns an optional ticket and request within the time budget. Its `respond(ticket,reply)` queues the reply without blocking the clock. Keep both queues bounded. The request variants represent an invited JSON message, a request for a cooked file, or invalid framing. A reply has status, media type and immutable bytes. The adapter receives no session object.
-
-A Rust host calls `run_local_host(db, session, args, adapter, ready)` with the same arguments as `network.listen`. The ready callback receives private listener information once. The runtime retains invitation checks, seat generations, the 32 KiB message bound, game logic, replay, pacing, package checks and expiry. The [HTTP adapter](../plugins/network/src/http.rs) and [TCP adapter](../plugins/network/src/tcp.rs) both use this contract.
+The [Venom transport contract](../plugins/network/src/transport.blood) defines `HostRequest` for received messages and file reads, and `HostReply` for status, content type and bytes. The [room host](../plugins/network/src/ws_host.blood) checks the room and processes requests. Socket and TLS resources belong to the native host.
 
 With `transport:"tcp-json"`, each native connection sends one line of UTF-8 JSON, such as `{"invitation":"<private>","message":{"op":"sync","handshake":{...}}}`, followed by a newline. The response contains `status` and `body`, followed by a newline and connection close. TCP mode serves messages only. For a reconnect send `disconnect`, then `rejoin` with the handshake and a new random `attempt` string. If that reply is lost, repeat the exact request with the original attempt ID to recover the rotated invitation.
 
@@ -207,6 +193,8 @@ pe --session "$SESSION" network.listen \
 
 ## Browser transport
 
+Serve `network.mjs` alongside the matching `player.js` and `player_bg.wasm`. An HTTP or HTTPS import initializes the player before the lobby or invitation form opens. The same WebAssembly instance handles transport decisions and game calls. The adapter passes sockets, buffers and timers across this boundary.
+
 `network.listen` takes an existing room, a `clients` array and optional `ttlSeconds` from 5 to 900. Open its local URL separately for each browser peer. Give each page only that client's invitation and the returned handshake. The host retains control of `network.advance`. An invitation expires when the room closes, the session ends, the client reconnects with a new generation, or the listener reaches its deadline.
 
 ```js
@@ -219,7 +207,22 @@ const pose = peer.actor("copilot", 0.5)
 peer.close()
 ```
 
-The browser SDK also accepts a transport object with an asynchronous `exchange(message)` method instead of an invitation. The provided adapter posts JSON to the same origin. The local HTTP service exposes the player simulation, its sealed world and bytecode, and the peer protocol. It accepts `input`, `sync`, `disconnect` and `rejoin`. Implement `media(name)` for a custom renderer source and `authorize(invitation)` for credential rotation. Call `await peer.disconnect()` to reserve a seat and `await peer.reconnect()` before expiry. It cannot modify source, deliver arbitrary files, set the server clock or run authoring commands. The SDK starts with rendering disabled. A verified package enables rendering automatically.
+For a Node test or an embedding that has already initialized the player, call `connectNetwork(player, module)` before constructing a transport. This uses the public bindings and the same compiled module that the game loads. The following setup assumes the three files are in the same folder.
+
+```js
+import {readFileSync} from "node:fs"
+import * as player from "./player.js"
+import {connectNetwork} from "./network.mjs"
+
+const bytes = readFileSync(new URL("./player_bg.wasm", import.meta.url))
+const module = new WebAssembly.Module(bytes)
+player.initSync({module})
+connectNetwork(player, module)
+```
+
+The player owns datagram fragmentation and reassembly, retries, replica baselines and prediction. `NetSession` keeps each peer's command history and replay state separate. The browser uses `WebSocket`, `WebTransport` or `fetch` to deliver the selected messages. See the [live peer tests](../tests/e2e/network-projected.mjs) for a Node client attached to a local listener.
+
+The browser SDK also accepts a transport object with an asynchronous `exchange(message)` method instead of an invitation. The provided adapter posts JSON to the same origin. The local HTTP service exposes the player simulation, its sealed world and Venom bundle, and the peer protocol. It accepts `input`, `sync`, `disconnect` and `rejoin`. Implement `media(name)` for a custom renderer source and `authorize(invitation)` for credential rotation. Call `await peer.disconnect()` to reserve a seat and `await peer.reconnect()` before expiry. It cannot modify source, deliver arbitrary files, set the server clock or run authoring commands. The SDK starts with rendering disabled. A verified package enables rendering automatically.
 
 Calls to `send` and `sync` on one peer execute in order, including concurrent submissions from different UI callbacks. A rejected submission leaves its sequence available to the next proposal. New input within an existing prediction recomputes that suffix. If a reply is lost, the browser repeats the identical message once, holding later inputs in order. The authority returns its original receipt even if the input already ran. `peer.retries` counts these attempts separately from the simulated packet losses. A replaceable transport can signal this condition by throwing an error with `retryable: true`. Input validation errors do not trigger a retry. After a prolonged connection drop, sync before making another proposal to pick up the server's sequence watermark. `peer.recording()` always returns the verified command history, even with speculative frames on screen. `peer.recordingText()` retains the exact serialized numbers for replay through another tool.
 
@@ -229,7 +232,7 @@ A gap longer than 180 confirmed ticks triggers a fresh baseline on sync. A retur
 
 ### Host a real-time interval
 
-The host keeps the session and listener ID. Give the browser peers time to connect and load media, then issue the following through Psychoscript or the equivalent CLI or MCP calls.
+The host keeps the session and listener ID. Give the browser peers time to connect and load media, then submit `network.play` through the CLI or MCP.
 
 ```js
 const started = await call("network.play", {
@@ -259,11 +262,11 @@ const after = view.report()
 view.close()
 ```
 
-Use `draw({camera,alpha,cut})` to override the game camera, set sub-tick interpolation from 0 to 1, or signal a discontinuity. Correction invalidates previous image history. The view never advances time or emits game commands. Read `displayed`, `confirmed`, `predicted`, `corrections` and the renderer statistics from `view.report()`. Use `view.resize(width,height,scale)` to set dimensions from 64 to 4096 and internal scale from 0.5 to 1. `compact` defaults to true and uses 256-pixel material tiles. Standard loads 512 first and can then stream [optional 1K or 2K material pairs](material-detail.md).
+Use `draw({camera,alpha,cut})` to override the game camera, set sub-tick interpolation from 0 to 1, or signal a discontinuity. Correction invalidates previous image history. The view never advances time or emits game commands. Read `displayed`, `confirmed`, `predicted`, `corrections` and the renderer statistics from `view.report()`. Use `view.resize(width,height,scale)` to set dimensions from 64 to 16,384 pixels and internal scale from 0.5 to 2, subject to device limits. `compact` defaults to true and uses 256-pixel material tiles. Standard loads 512 first and can then stream [optional 1K or 2K material pairs](material-detail.md).
 
 The view loads the active level before its first draw. This traffic appears in `peer.traffic.mediaBytes`. On a level change, `view.ready()` returns false while the renderer prepares the destination using a private simulation copy. The last complete image stays visible. Read `view.level` for the resident scene. A packaged game requests `portable:true` and uses the compiled interface. The bare SDK leaves input, interface, audio and presentation pacing to its caller. Use a fresh canvas when reattaching after closing a view.
 
-For an army game, `peer.attach(canvas,{clearance:true})` enables the exported [CameraClearance helper](../web/network-render.mjs). It samples the near view ray against terrain and approximate upright actor bounds, lifts the eye by up to 5.5 metres and eases it down in simulation time. It leaves the target and world intact. It does not test arbitrary scenery triangles. The packaged browser enables this helper for formations.
+When `draw` receives no camera override, the compiled view selects the game camera or the scene fallback. A camera cut or corrected replica revision resets the relevant temporal history on the next draw.
 
 ## Persistence and limits
 
@@ -281,7 +284,7 @@ This approach favors repeatability for local tests. Long histories increase reco
 | --- | --- |
 | Independent worlds and ownership | The pilot and systems operator ran separate copies of Periastron build `2717501c74fa07d693db`. Both inspected the same seat assignments. The pilot's speculative tick 1 included `moveX = 900` in fixed-point controls. The field was absent on the authority. |
 | Prediction and reconciliation | The pilot's first input was delayed nine transport ticks. The native client recorded four corrections and a maximum position error of 0.538 m. Both clients matched the server at confirmed tick 16 before any injected fault. |
-| Earliest committed difference | [The Psychoscript check](../examples/programs/network-check.psy) shifted one private replica by 0.125 m at tick 18. The engine identified system `presentation`, entity `flight`, component `Transform`, field `translation.x` and pointer `/play/poses/flight/translation/0`. The repaired mismatch remained inspectable. All three worlds agreed again at tick 28, including the command and event ledgers. Repeating the same requests reproduced the result. |
+| Earliest committed difference | The original Rust authority check shifted one private replica by 0.125 m at tick 18. The engine identified system `presentation`, entity `flight`, component `Transform`, field `translation.x` and pointer `/play/poses/flight/translation/0`. The repaired mismatch remained inspectable. All three worlds agreed again at tick 28, including the command and event ledgers. Repeating the same requests reproduced the result. |
 | Late arrival and interpolation | The independent diagnostics check used build `8073bb80a8873e974601`. One mismatch occurred at tick 5 and was observed first. Another occurred at tick 3 and arrived at tick 11. Comparison correctly chose tick 3. Both clients converged at tick 20. The measured midpoint of a remote pose was within 0.00000003 m of the arithmetic midpoint. |
 | Seeded impairment and traffic | The 600-tick test applied three ticks of latency, two of jitter and 15% loss in both directions. Browser clients submitted 34 and 25 actions. Their simulated links dropped 48 and 35 state packets. Clients recorded 54 and 47 corrections with zero full-recording fallbacks during ordinary checkpoint repairs. Both reached the same server digest and recording. |
 | Browser replicas | Two independent Chromium 147.0.7727.15 contexts lost and retried one reply, recovered after a 186-tick gap and matched at tick 346. Repeated sync delivered no duplicate events. Their verified recording drove a three-frame film preview. |
@@ -291,7 +294,7 @@ The reported traffic separates simulated packet sizes from actual HTTP applicati
 
 ### Exported multiplayer games
 
-On December 16, 2026, the public game test ran the same [Psychoscript launch program](../examples/programs/network-game.psy) for five projects. It used the CLI and the direct MCP `network_verify` tool, loaded each resulting package in independent Chromium 147.0.7727.15 contexts and played through the shipped controls. The host was release 148. Each sealed source included the Web146 player.
+On December 16, 2026, the public game test ran the same launch program on the Rust authority for five projects. It used the CLI and the direct MCP `network_verify` tool, loaded each resulting package in independent Chromium 147.0.7727.15 contexts and played through the shipped controls. The host was release 148. Each sealed source included the Web146 player.
 
 | Game and build | Browser result |
 | --- | --- |
@@ -324,4 +327,4 @@ The scripts of these runs have since been removed.
 | Independent single-player and network exports | Verified locally | Five standalone games omit the network runtime. The optional browser packages reuse their cooked assets, interface and audio. Local multiplayer requires a separate active host. No public service or host credential ships in a game. |
 | Optional services | Verified with [local adapters](network-services.md) | Identity labels, occupied lobby seats, scores, verified content delivery, a persistent queue and divergent saves from two local device IDs are covered. Public identity, cloud infrastructure, distributed trust and external recording delivery remain unavailable. |
 
-Run `./scripts/with-env cargo test --locked -p pe-network` for the rooms, transports, relay, lobby and standby, and `./scripts/with-env node tests/e2e/network-projected.mjs` for real engine processes with browser peers.
+For the Venom implementation, use the [current multiplayer checks](#reproduce-the-diagnostic-check).

@@ -1,0 +1,190 @@
+/// Network scene resolution, package traversal, material queues and temporal
+/// history. The host only transfers assets and executes renderer commands.
+namespace pe_network
+
+priv fn net_size(v: std.json.Value) -> str {
+    if client_flag(v, "unavailable") { return link_error("Wait until the view is ready before resizing.") }
+    let fields = pe_codec.SortedMap.new<str>()
+    for k in ["width", "height", "resolveWidth", "resolveHeight"] {
+        if k.starts_with("resolve") && v.get_view(k) is .None { continue }
+        let fallback = if k == "width" { "canvasWidth" } else if k == "height" { "canvasHeight" }
+            else if k == "resolveWidth" { "width" } else { "height" }
+        let key = if client_has(v, k) { k.clone() } else { fallback.clone() }
+        let n = client_number(v, key)
+        if n < 64.0 || n > 16384.0 || std.f64.floor(n) != n {
+            return link_error("Choose a canvas dimension from 64 through 16384 pixels")
+        }
+        let _ = fields.insert(k.clone(), pe_codec.fmt_f64_shortest(n))
+    }
+    let scale = client_number(v, "scale")
+    if scale < 0.5 || scale > 2.0 { return link_error("Choose a rendering scale from 0.5 through 2") }
+    client_copy(mut fields, v, ["scale"])
+    sorted_raw_json_map(fields)
+}
+priv fn net_index(index: std.json.Value) -> str {
+    let bad = link_error("The level index is invalid.")
+    let .Some(scenes) = index.get_view("scenes") else { return bad.clone() }
+    let .Object { keys, values } = scenes else { return bad.clone() }
+    if client_number(index, "version") != 1.0 || keys.len() == 0u64 || keys.len() > 4096u64 { return bad.clone() }
+    let .Some(.Str { value: first }) = index.get_view("initial") else { return bad.clone() }
+    if client_raw(scenes, first) != "\"\"" { return bad.clone() }
+    let seen = std.Map.new<str, bool>()
+    for i in 0u64..values.len() {
+        let .Str { value } = values[i] else { return bad.clone() }
+        if value != "" && (!value.starts_with("levels/") || value.len() != 28u64 || !value.ends_with("/")
+            || !link_hex(str_slice_range(value, 7u64, 27u64), 20u64)) { return bad.clone() }
+        if seen.lookup(value) is .Some(_) { return bad.clone() }
+        let _ = seen.insert(value.clone(), true)
+    }
+    "{\"scenes\":${scenes.encode()}}"
+}
+priv fn net_foundation(page: std.json.Value) -> str {
+    let plain = "{\"direct\":\"scenery/foundation.mesh\"}"
+    let .Some(.List { items }) = page.get_view("parts") else { return plain.clone() }
+    if items.len() == 0u64 { return plain.clone() }
+    let files = Vec.new<str>()
+    let offset = 0u64
+    let count = items.len() + 1u64
+    for i in 0u64..count {
+        let name = if i == 0u64 { "foundation" } else { client_text(items[i - 1u64], "name") }
+        let size = if i == 0u64 { client_number(page, "bytes", -1.0) } else { client_number(items[i - 1u64], "bytes", -1.0) }
+        if size < 0.0 || size > 4294967295.0 - offset.to_f64() || std.f64.floor(size) != size {
+            return link_error("Invalid foundation size")
+        }
+        let path = "scenery/${name}.mesh"
+        if !link_media(path) { return link_error("Unknown renderer asset") }
+        let bytes = size.to_u64()
+        files.push("{\"name\":\"${name}\",\"path\":\"${path}\",\"offset\":${offset},\"bytes\":${bytes}}")
+        offset += bytes
+    }
+    "{\"files\":${client_array(files.view_of())},\"bytes\":${offset}}"
+}
+priv fn net_bundle(v: std.json.Value) -> str {
+    let graph = client_row(v, "graph")
+    let compact = client_flag(v, "compact")
+    let sky = client_flag(v, "sky")
+    let edge = if compact { 256u64 } else { 512u64 }
+    let folder = client_text(v, "folder")
+    let fine = Vec.new<str>()
+    let chunks = Vec.new<str>()
+    let detail = Vec.new<str>()
+    if graph.get_view("materials") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let slot = client_count(items[i], "slot")
+            let high = client_count(items[i], "detailEdge")
+            fine.push("\"materials/${slot}-${edge}.mat\"")
+            if !compact && high != 0u64 {
+                let path = json_str_lit("${folder}materials/${slot}-${high}.mat")
+                detail.push("{\"slot\":${slot},\"edge\":${high},\"path\":${path}}")
+            }
+        }
+    }
+    let base = net_foundation(std.json.Value.Null)
+    if graph.get_view("pages") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let page = items[i]
+            if i == 0u64 {
+                base = net_foundation(page)
+                if base.starts_with("{\"error\"") { return base.clone() }
+            }
+            if client_number(page, "id", -1.0) != 0.0 {
+                let id = client_raw(page, "id")
+                let name = client_text(page, "name")
+                let path = json_str_lit("scenery/${name}.mesh")
+                chunks.push("{\"id\":${id},\"path\":${path}}")
+            }
+        }
+    }
+    if !compact && sky && client_count(graph, "backgroundWidth") != 0u64 {
+        let path = json_str_lit("${folder}background.sky")
+        detail.push("{\"background\":true,\"path\":${path}}")
+    }
+    let coarse = if fine.is_empty() { "null" } else { "\"materials/coarse.mat\"" }
+    let dome = if sky { "\"world.sky\"" } else { "null" }
+    let out = "{\"base\":${base},\"coarse\":${coarse},\"dome\":${dome},\"fine\":${client_array(fine.view_of())}"
+    out.push(",\"chunks\":${client_array(chunks.view_of())},\"detail\":${client_array(detail.view_of())}}")
+    out
+}
+priv fn net_setup(v: std.json.Value) -> str {
+    let header = client_row(v, "header")
+    let levels = client_row(v, "levels")
+    let id = client_text(header, "scene")
+    if !(levels is .Null) && !client_has(levels, id) { return link_error("The active level was not packaged.") }
+    let visible = std.Map.new<str, bool>()
+    if header.get_view("ids") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value } { let _ = visible.insert(value.clone(), true) }
+        }
+    }
+    let camera = "null"
+    if v.get_view("entities") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let actor = items[i]
+            let .Some(comp) = actor.get_view("components") else { continue }
+            if !client_has(comp, "Camera") || client_text(actor, "parent") != "" { continue }
+            if !(header is .Null) && visible.lookup(client_text(actor, "id")) is .None { continue }
+            let fields = pe_codec.SortedMap.new<str>()
+            client_overlay(mut fields, client_row(comp, "Camera"), false)
+            let eye = client_raw(client_row(comp, "Transform"), "translation", "[0,10,15]")
+            let _ = fields.insert("eye", move eye)
+            camera = sorted_raw_json_map(fields)
+            break
+        }
+    }
+    let env = if client_has(header, "environment") { client_row(header, "environment") } else { client_row(v, "environment") }
+    let folder = client_raw(levels, id, "\"\"")
+    let resident = client_raw(header, "scene")
+    let sky = client_text(client_row(env, "sky"), "asset") != ""
+    let ui = if client_flag(v, "portable") { "\"interface.pui\"" } else { "null" }
+    let planar = client_flag(v, "planar")
+    "{\"camera\":${camera},\"folder\":${folder},\"resident\":${resident},\"sky\":${sky},\"ui\":${ui},\"planar\":${planar}}"
+}
+priv fn net_draw(v: std.json.Value) -> str {
+    let alpha = client_number(v, "alpha", -1.0)
+    if alpha < 0.0 || alpha > 1.0 { return link_error("Interpolation must be within [0, 1]") }
+    let tick = client_number(v, "tick")
+    let last = client_number(v, "last", -1.0)
+    let clear = client_flag(v, "cut") || tick < last || client_raw(v, "revision") != client_raw(v, "previous")
+    let key = if client_has(v, "camera") { "camera" } else if client_has(v, "scripted") { "scripted" } else { "fallback" }
+    let lens = client_row(v, key)
+    let change = clear || client_flag(v, "requested") || (client_flag(lens, "cut") && tick != last)
+        || (key != "camera" && client_flag(v, "missed"))
+    let options = pe_codec.SortedMap.new<str>()
+    client_overlay(mut options, lens, false)
+    client_copy(mut options, v, ["alpha", "scale"])
+    let _ = options.insert("seconds", pe_codec.fmt_f64_shortest((tick - 1.0 + alpha).max(0.0) / 60.0))
+    let _ = options.insert("cut", "${change}")
+    let _ = options.insert("clearGi", "${clear}")
+    let _ = options.insert("live", "true")
+    "{\"options\":${sorted_raw_json_map(options)}}"
+}
+priv fn net_detail(v: std.json.Value) -> str {
+    let item = client_row(v, "item")
+    if client_flag(item, "background") { return "{\"action\":\"background\",\"missing\":{\"background\":true}}" }
+    let tracked = client_flag(v, "tracked")
+    if tracked && !client_flag(v, "wanted") { return "{\"action\":\"defer\"}" }
+    let edge = client_count(item, "edge")
+    let slot = client_raw(item, "slot")
+    if client_count(v, "resident") >= edge { return "{\"action\":\"skip\"}" }
+    "{\"action\":\"material\",\"repeat\":${tracked},\"missing\":{\"slot\":${slot},\"edge\":${edge}}}"
+}
+fn client_scene(v: std.json.Value) -> str {
+    let op = client_text(v, "op")
+    if op == "size" { return net_size(v) }
+    if op == "index" { return net_index(client_row(v, "index")) }
+    if op == "foundation" { return net_foundation(client_row(v, "page")) }
+    if op == "bundle" { return net_bundle(v) }
+    if op == "setup" { return net_setup(v) }
+    if op == "draw" { return net_draw(v) }
+    if op == "detail" { return net_detail(v) }
+    if op == "ready" {
+        if client_flag(v, "closed") { return link_error("The network view has been detached") }
+        if !client_flag(v, "levels") { return "\"ready\"" }
+        if client_flag(v, "loading") { return "\"wait\"" }
+        if client_flag(v, "fault") { return "\"fault\"" }
+        if client_raw(v, "resident") == client_raw(v, "desired") { return "\"ready\"" }
+        if !client_flag(v, "included") { return link_error("The destination is missing from this package.") }
+        return "\"load\""
+    }
+    link_error("Unknown network presentation operation")
+}

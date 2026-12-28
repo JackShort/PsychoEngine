@@ -111,12 +111,11 @@ test('the page knows which save it waits for',()=>{
   assert.equal(loads.leave().mode,'replay')
   assert.equal(loads.leave(),null)
 })
-test('a network session leaves the load to its host',()=>{
-  const session=source('network/session.mjs')
-  const start=session.indexOf('function command(name,data){'),end=session.indexOf('\nfunction predict(',start)
-  assert(start>=0&&end>start)
-  const said=[],never=new Proxy({},{get(){throw Error('it did something')}})
-  const command=vm.runInNewContext(session.slice(start,end)+';command',{effects:{caption:v=>said.push(v)},dialog:never,peer:never,settings:never})
-  for(const name of ['load','replay','cancelLoad','importRecording'])command(name,{slot:'local'})
-  assert.deepEqual(said,Array(4).fill('The host manages this action.'))
+test('a network session leaves the load to its host',async()=>{
+  await import('../runtime/display-player.mjs')
+  const {pe_net_query}=await import('../../target/client/player.js')
+  for(const name of ['load','replay','cancelLoad','importRecording']){
+    const plan=JSON.parse(pe_net_query('page',JSON.stringify({op:'command',name,data:{slot:'local'}})))
+    assert.deepEqual(plan,{action:'unavailable',reason:'The host manages this action.'})
+  }
 })

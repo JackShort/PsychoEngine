@@ -1,0 +1,162 @@
+/// Event-based live measurements. Observing a game must not change its digest.
+/// Position names stay unique across resets, including overlapping releases.
+namespace sound
+
+pub struct LiveCues {
+    mapped: std.json.Value
+    voices: u64 = 0u64
+    last: Vec<(str,u64)>
+}
+
+pub fn LiveCues.open(config:str) -> Result<LiveCues,str> {
+    let c=std.json.Value.parse(config) catch { std.json.Bad {..} => return .Err("Invalid acoustic probe configuration") }
+    .Ok(LiveCues { mapped:sound_part(c,"events"),last:Vec.new<(str,u64)>() })
+}
+
+pub fn LiveCues.jump(mut c:LiveCues) {c.last.clear()}
+
+fn LiveCues.select(mut c:LiveCues,e:std.json.Value,tick:u64) -> Option<std.json.Value> {
+    let .Some(kind)=sound_text(e,"kind") else {return .None}
+    if kind=="audio" {
+        let detail=sound_part(e,"detail")
+        if detail is .Str {value} {
+            let parsed=std.json.Value.parse(value) catch { std.json.Bad {..} => return .None }
+            return .Some(move parsed)
+        }
+        return .Some(move detail)
+    }
+    let mapping=sound_part(c.mapped,kind)
+    let .Object {keys,values}=mapping else {return .None}
+    if sound_number(mapping,"minTicks") is .Some(limit) {
+        let found=false
+        for i in 0u64..c.last.len() {
+            if c.last[i].0==kind {
+                let last=c.last[i].1
+                if tick>=last && (tick-last).to_f64()<limit {return .None}
+                c.last[i].1=tick
+                found=true
+                break
+            }
+        }
+        if !found {c.last.push((kind.clone(),tick))}
+    }
+    let packet=std.json.object()
+    for k in 0u64..keys.len() {
+        if keys[k]!="minTicks" { packet.push(keys[k],values[k]) }
+    }
+    .Some(packet.finish())
+}
+
+fn LiveCues.packets(mut c:LiveCues,events:std.json.Value) -> (str,str) {
+    let sounds=SoundJson.with_capacity(512u64)
+    let labels=SoundJson.with_capacity(128u64)
+    sounds.raw("[");labels.raw("[")
+    let comma=false
+    let marked=false
+    if events is .List {items} {
+        for i in 0u64..items.len() {
+            let row=items[i]
+            let tick=sound_part(row,"tick").as_u64() ?? 0u64
+            let .Some(packet)=c.select(row,tick) else {continue}
+            if !(packet is .Object {..}) || sound_says(packet,"cursor") {continue}
+            if comma {sounds.raw(",")}
+            comma=true
+            sounds.raw("{\"tick\":");sounds.u64_val(tick)
+            if sound_says(packet,"cue") && sound_says(packet,"at") {
+                let voice="v${c.voices}"
+                c.voices+=1u64
+                sounds.raw(",\"voice\":");sounds.str_val(voice)
+                if marked {labels.raw(",")}
+                marked=true
+                labels.raw("[");labels.u64_val(i);labels.raw(",");labels.str_val(voice);labels.raw("]")
+            } else if sound_text(row,"voice") is .Some(voice) {
+                sounds.raw(",\"voice\":");sounds.str_val(voice)
+            }
+            sounds.raw(",\"packet\":");sounds.raw(packet.encode());sounds.raw("}")
+        }
+    }
+    sounds.raw("]");labels.raw("]")
+    (sounds.into_str(),labels.into_str())
+}
+
+pub fn LiveCues.measure(mut c:LiveCues,mut probe:LiveProbe,bank:GraphBank,game:world.Arcade,now:u32,text:str) -> Result<str,str> {
+    let v=std.json.Value.parse(text) catch { std.json.Bad {..} => return .Err("Invalid acoustic probe batch") }
+    let .Some(eye)=io_vec(v,"eye") else {return .Err("Invalid acoustic probe listener")}
+    let submitted=sound_part(v,"clock").as_u64() ?? now.to_u64()
+    let tick=if submitted>4294967295u64 {now} else {submitted.to_u32()}
+    let (payload,labels)=c.packets(sound_part(v,"events"))
+    let rows=probe.measure(bank,game,tick,[eye[0u64].to_f32(),eye[1u64].to_f32(),eye[2u64].to_f32()],payload)?
+    .Ok("{\"labels\":${labels},\"rows\":${rows},\"voices\":${c.voices}}")
+}
+
+test "Live cue routing tracks positional labels, spacing, malformed packets and jumps" {
+    let .Ok(c)=LiveCues.open(r#"{"events":{"hit":{"cue":"shot","at":[1,2,3],"minTicks":5}}}"#) else {assert false;return}
+    let e=std.json.Value.parse(r#"[{"tick":12,"kind":"hit"},{"tick":13,"kind":"hit"},{"tick":14,"kind":"audio","detail":{"cursor":true}},{"tick":15,"kind":"audio","detail":"{\"cue\":\"x\",\"at\":[0,0,1]}"},{"tick":17,"kind":"hit"},{"tick":17,"kind":"audio","detail":"{"}]"#) catch {std.json.Bad {..} => {assert false;return}}
+    let (packets,labels)=c.packets(e)
+    assert labels==r#"[[0,"v0"],[3,"v1"],[4,"v2"]]"#
+    assert c.voices==3u64
+    c.jump()
+    assert c.last.is_empty()
+    let (_,labels2)=c.packets(e)
+    assert labels2==r#"[[0,"v3"],[3,"v4"],[4,"v5"]]"#
+}
+
+
+/// World-side owner for the room and ray measurements in a native session.
+/// Web sessions own the same LiveProbe and LiveCues on the simulation worker.
+pub struct WorldHearing {
+    bank: GraphBank
+    probe: LiveProbe
+    cues: LiveCues
+}
+
+pub fn WorldHearing.open(text: str) -> Result<Option<WorldHearing>, str> {
+    let bank = GraphBank.compile(text)?
+    let .Some(probe) = LiveProbe.new(bank) else { return .Ok(.None) }
+    let cues = LiveCues.open(text)?
+    .Ok(.Some(WorldHearing { bank: move bank, probe: move probe, cues: move cues }))
+}
+
+pub fn WorldHearing.jump(mut h: WorldHearing) {
+    h.probe.jump(h.bank)
+    h.cues.jump()
+}
+
+/// Annotate only positional events and preserve all other game news, including
+/// pre-existing future commands and arbitrary non-audio event strings.
+pub fn WorldHearing.measure(mut h: WorldHearing, game: world.Arcade, tick: u32, ear: Ear,
+    news: [SoundNews]) -> Result<(Vec<SoundNews>, std.json.Value), str> {
+    let out = Vec.with_capacity<SoundNews>(news.len())
+    let sounds = SoundJson.with_capacity(256u64)
+    sounds.raw("[")
+    let comma = false
+    for i in 0u64..news.len() {
+        let n = news[i]
+        let label = n.voice.clone()
+        if n.kind == "audio" || h.cues.mapped.get_view(n.kind) is .Some(_) {
+            let e = std.json.object()
+            e.push("kind", std.json.Value.Str { value: n.kind.clone() })
+            e.push("detail", std.json.Value.Str { value: n.detail.clone() })
+            let due = if n.tick >= 0i64 { n.tick.to_u64() } else { tick.to_u64() }
+            if h.cues.select(e.finish(), due) is .Some(packet) {
+                if packet is .Object { .. } && !sound_says(packet,"cursor") {
+                    if comma { sounds.raw(",") }
+                    comma = true
+                    sounds.raw("{\"tick\":"); sounds.u64_val(due)
+                    if sound_says(packet,"cue") && sound_says(packet,"at") {
+                        label = "v${h.cues.voices}"
+                        h.cues.voices += 1u64
+                        sounds.raw(",\"voice\":"); sounds.str_val(label)
+                    }
+                    sounds.raw(",\"packet\":"); sounds.raw(packet.encode()); sounds.raw("}")
+                }
+            }
+        }
+        out.push(SoundNews { tick: n.tick, kind: n.kind.clone(), detail: n.detail.clone(), voice: move label })
+    }
+    sounds.raw("]")
+    let eye = [ear.eye[0u64].to_f32(), ear.eye[1u64].to_f32(), ear.eye[2u64].to_f32()]
+    let paths = h.probe.measure(h.bank, game, tick, eye, sounds.into_str())?
+    let rows = std.json.Value.parse(paths) catch { std.json.Bad { .. } => return .Err("Invalid acoustic path batch") }
+    .Ok((move out, move rows))
+}

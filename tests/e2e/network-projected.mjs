@@ -502,15 +502,13 @@ async function testSpatialAudioWiring(ctx) {
   assert.match(effSrc, /new Mixer\([\s\S]*?peer\.module/)
   assert.match(effSrc, /new Occlusion\(SoundProbe,\s*config\)/)
   assert.match(effSrc, /this\.occlusion\.measure\(peer\.game/)
-  assert.match(effSrc, /this\.mixer\.events\(batch,\s*peer\.tick,\s*measured\)/)
+  assert.match(effSrc, /this\.mixer\.state\(peer\.tick,\s*play,\s*batch,\s*false,\s*measured\)/)
 
   // Confirm NetworkEffects runs cleanly with a projected peer (events + confirmedHUD + occlusion probe)
   const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'pe-proj-audio-'))
   tempDirs.push(stage)
   fs.copyFileSync(path.join(root, 'web/network/effects.mjs'), path.join(stage, 'effects.mjs'))
-  let mixerArgs = null
-  let acousticsCalls = []
-  let measureCalls = 0
+  const acousticsCalls = []
   fs.writeFileSync(path.join(stage, 'audio.mjs'), `
     export const audioConfig = a => a || {};
     export const words = text => text;
@@ -521,13 +519,14 @@ async function testSpatialAudioWiring(ctx) {
         this.graphLoad = Promise.resolve();
       }
       install(){} preload(){return Promise.resolve()} scene(){} update(){}
-      events(batch, tick, rows){ globalThis.__projAcoustics.push(rows) }
+      state(tick, play, batch, once, rows){ globalThis.__projAcoustics.push(rows); globalThis.__projBatch=batch }
       inspect(){ return {errors: [], worklet: Boolean(globalThis.__projMixerArgs?.mod)} }
       stop(){}
     }
   `)
-  fs.writeFileSync(path.join(stage, 'player.js'), 'export class SoundProbe{}\n')
-  fs.writeFileSync(path.join(stage, 'audio-graphs.mjs'), `
+  const playerUrl=pathToFileURL(path.join(root,'target/client/player.js')).href
+  fs.writeFileSync(path.join(stage, 'player.js'), 'export {NetEvents} from '+JSON.stringify(playerUrl)+';export class SoundProbe{}\n')
+  fs.appendFileSync(path.join(stage, 'audio.mjs'), `
     export class Occlusion {
       constructor(probe, cfg){ this.voices = 1; this.error = null }
       measure(game, eye, batch, tick){
@@ -548,7 +547,12 @@ async function testSpatialAudioWiring(ctx) {
     confirmedHUD: {play: {camera: {eye: [0, 1.6, 0]}}},
     events: [{id: 'e1', event: {kind: 'ping', tick: 5, detail: 'boxed'}, recovered: false}],
   }
-  const fakeTarget = {dispatchEvent(){}}
+  const seenEvents=[]
+  const fakeTarget = {dispatchEvent(e){
+    assert.equal(e.type,'network-event')
+    seenEvents.push(structuredClone(e.detail))
+    e.detail.detail='listener modified copy'
+  }}
   if (typeof globalThis.CustomEvent !== 'function') {
     globalThis.CustomEvent = class { constructor(t, o){ this.type = t; this.detail = o?.detail } }
   }
@@ -562,8 +566,14 @@ async function testSpatialAudioWiring(ctx) {
   assert.equal(globalThis.__projMeasureCalls, 1, 'Occlusion.measure ran on consume()')
   assert.equal(acousticsCalls.length, 1)
   assert.equal(acousticsCalls[0][0].obstruction[0], 0.2)
+  assert.equal(seenEvents.length,1)
+  assert.equal(seenEvents[0].recovered,false)
+  assert.equal(globalThis.__projBatch[0].detail,'boxed')
+  effects.consume(fakePeer)
+  assert.equal(seenEvents.length,1)
+  assert.equal(effects.report().cursor,1)
   effects.close()
-  console.log('   OK: AudioWorklet module + Occlusion.measure -> mixer.events verified')
+  console.log('   OK: AudioWorklet module + Occlusion.measure -> mixer.state verified')
 }
 
 

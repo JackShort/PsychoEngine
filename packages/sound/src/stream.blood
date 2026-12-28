@@ -10,6 +10,10 @@ namespace sound
 
 /// Command sent from `Conductor` to `Mixer`'s `ContinuousStream` via `Orders`.
 pub enum StreamOp {
+    /// The prepared sound bank is transferred once, outside the sample loop.
+    Install { ready: Vec<DeviceBank> }
+    /// Measurements from the authoritative game including room and diffraction paths.
+    Paths { rows: std.json.Value }
     /// Configure parameter declarations & spatial policy.
     Configure { params: Vec<AudioParameter>, spatial: bool, binaural: bool, speed_of_sound: f32, air_absorption: f32, limit: u64 }
     /// Authoring defaults before the first spatial voice starts.
@@ -130,6 +134,7 @@ priv fn ContinuousVoice.follow(
 
 /// Zero-allocation real-time continuous procedural graph engine embedded in `Mixer`.
 pub struct ContinuousStream {
+    pub device: Vec<DeviceBank> = []
     plans: Vec<GraphPlan>
     sample_names: Vec<str>
     sample_clips: Vec<Clip>
@@ -197,7 +202,7 @@ pub fn ContinuousStream.new() -> ContinuousStream {
 }
 
 pub fn ContinuousStream.is_empty(s: ContinuousStream) -> bool {
-    s.voices.is_empty()
+    s.device.is_empty() && s.voices.is_empty()
 }
 
 pub fn ContinuousStream.active_count(s: ContinuousStream) -> u64 {
@@ -252,7 +257,22 @@ priv fn ContinuousStream.find_plan(s: ContinuousStream, id: str) -> Option<u64> 
 
 /// Applies one control command (runs in `Mixer.obey` — may allocate DSP memory for new voices).
 pub fn ContinuousStream.apply(mut s: ContinuousStream, move op: StreamOp) {
+    if !s.device.is_empty() {
+        if op is .Reset { s.have_curr = false; s.phase = 0.0f64 }
+        if s.device[0u64].accept(move op) is .Err(e) { s.device[0u64].error = e.clone() }
+        return
+    }
     match move op {
+        .Install { ready } => {
+            s.device = move ready
+            s.device[0u64].stream.cursor = s.cursor
+            s.plans.clear()
+            s.sample_names.clear()
+            s.sample_clips.clear()
+            s.voices.clear()
+            s.have_curr = false
+        }
+        .Paths { .. } => {}
         .Configure { params, spatial, binaural, speed_of_sound, air_absorption, limit } => {
             s.param_specs = move params
             s.ramps.clear()
@@ -416,6 +436,18 @@ pub fn ContinuousStream.apply(mut s: ContinuousStream, move op: StreamOp) {
 /// `s.curr_placed` (`[10]` = 5 stereo buses each). Performs ZERO heap allocations.
 priv fn ContinuousStream.step_sample_48k(mut s: ContinuousStream) {
     for k in 0u64..10u64 { s.curr_dry[k] = 0.0f32; s.curr_placed[k] = 0.0f32 }
+    if !s.device.is_empty() {
+        s.device[0u64].frame(mut s.curr_dry.view_of_mut(), mut s.curr_placed.view_of_mut())
+        let live = s.device[0u64].stream
+        s.cursor = live.cursor
+        s.starts = live.starts
+        s.stops = live.stops
+        s.stolen = live.stolen
+        s.dropped = live.dropped
+        s.peak = live.peak
+        s.clipped = live.clipped
+        return
+    }
     let at = s.cursor
     // Update live parameter vector in place (zero allocation).
     for p in 0u64..s.ramps.len() {
@@ -537,7 +569,7 @@ pub fn ContinuousStream.render_part(
     mut placed_l: [f32],
     mut placed_r: [f32],
 ) {
-    if s.voices.is_empty() { return }
+    if s.is_empty() { return }
     let ratio = 48000.0f64 / device_rate
     if std.f64.abs(ratio - 1.0f64) < 1e-9f64 {
         for i in 0u64..PART {

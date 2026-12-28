@@ -1,0 +1,249 @@
+/// Per-seat ownership, event coalescing and one-shot submission. The public
+/// InputRules device queue still tracks all hardware transitions.
+namespace pe_network
+
+struct ClientSeat {
+    axes: std.Map<str, bool>
+    cursor: str = "visible"
+    look: bool = false
+    sensitivity: f64 = 1.0
+    invert: bool = false
+    x: f64 = 0.0
+    y: f64 = 0.0
+    pulse: pe_codec.SortedMap<str>
+    ui_events: Vec<str>
+    queue: Vec<str>
+    last: str = "{}"
+    ui: bool = false
+    modal: bool = false
+    editing: bool = false
+}
+fn ClientSeat.new() -> ClientSeat {
+    ClientSeat {
+        axes: std.Map.new<str, bool>(), pulse: pe_codec.SortedMap.new<str>()
+        ui_events: Vec.new<str>(), queue: Vec.new<str>()
+    }
+}
+priv fn seat_active(v: std.json.Value) -> bool {
+    client_flag(v, "active") && client_flag(v, "focused") && !client_flag(v, "hidden")
+}
+priv fn seat_player(v: std.json.Value) -> bool {
+    !client_flag(v, "spectator") && client_flag(v, "controller") && !client_flag(v, "ended") && !client_flag(v, "disconnected")
+}
+priv fn ClientSeat.focused(s: ClientSeat, v: std.json.Value) -> bool {
+    let clock = client_text(v, "clock")
+    !s.modal && !s.editing && seat_player(v) && !client_flag(v, "hidden") && clock != "paused" && clock != "expired"
+}
+priv fn ClientSeat.live(s: ClientSeat, v: std.json.Value) -> bool {
+    seat_active(v) && s.focused(v)
+}
+priv fn ClientSeat.owns(s: ClientSeat, key: str) -> bool {
+    s.axes.lookup(key) is .Some(_)
+}
+priv fn ClientSeat.configure(mut s: ClientSeat, v: std.json.Value) -> str {
+    let slot = client_row(v, "slot")
+    let map = client_row(v, "map")
+    if slot.get_view("axes") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value } { let _ = s.axes.insert(value.clone(), true) }
+        }
+    }
+    s.ui = client_flag(slot, "ui")
+    s.look = client_flag(map, "look")
+    s.invert = client_flag(map, "invertY")
+    s.sensitivity = client_number(map, "sensitivity", 1.0)
+    let cursor = client_text(map, "cursor")
+    if (!s.look || s.owns("lookX") || s.owns("lookY")) && cursor != "" { s.cursor = cursor.clone() }
+    let filtered = pe_codec.SortedMap.new<str>()
+    client_overlay(mut filtered, map, false)
+    if map.get_view("bindings") is .Some(.List { items }) {
+        let keys = Vec.new<str>()
+        for i in 0u64..items.len() {
+            if s.owns(client_text(items[i], "id")) { keys.push(items[i].encode()) }
+        }
+        let _ = filtered.insert("bindings", client_array(keys.view_of()))
+    }
+    "{\"map\":${sorted_raw_json_map(filtered)},\"cursor\":${json_str_lit(s.cursor)}}"
+}
+priv fn ClientSeat.clear(mut s: ClientSeat) {
+    s.x = 0.0
+    s.y = 0.0
+    s.pulse = pe_codec.SortedMap.new<str>()
+    s.ui_events = Vec.new<str>()
+    s.queue = Vec.new<str>()
+    s.queue.push("{\"type\":\"cancel\",\"source\":\"device\"}")
+}
+priv fn ClientSeat.push(mut s: ClientSeat, v: std.json.Value) -> str {
+    if !client_flag(v, "active") { return "null" }
+    let e = client_row(v, "event")
+    let movement = client_text(e, "type") == "pointermove"
+    if movement && !s.queue.is_empty() {
+        let old = client_json(s.queue[s.queue.len() - 1u64])
+        if client_text(old, "type") == "pointermove" && client_raw(old, "id") == client_raw(e, "id") {
+            let _ = s.queue.pop() catch { _ => return "null" }
+        }
+    }
+    let reset = s.queue.len() >= 96u64
+    if reset {
+        if movement { return "null" }
+        s.clear()
+    }
+    let out = pe_codec.SortedMap.new<str>()
+    let _ = out.insert("source", "\"device\"")
+    client_overlay(mut out, e, false)
+    s.queue.push(sorted_raw_json_map(out))
+    "{\"reset\":${reset}}"
+}
+priv fn ClientSeat.key(s: ClientSeat, v: std.json.Value, c: std.json.Value) -> str {
+    if !client_flag(c, "active") || client_flag(v, "composing") || client_flag(v, "prevented") || !client_flag(v, "eligible")
+        || (s.editing && client_flag(v, "printable")) { return "null" }
+    let code = client_text(v, "code")
+    let pause = client_flag(v, "locked") && code == "Escape"
+    let prevent = code.starts_with("Arrow") || code == "Tab" || code == "Space" || code == "Enter" || code == "Backspace" || code == "Escape"
+    let system = client_flag(v, "system")
+    let route = !client_flag(v, "repeat")
+    let arm = !s.editing
+    let out = "{\"capture\":${s.focused(c)},\"system\":${system},\"pause\":${pause}"
+    out.push(",\"arm\":${arm},\"prevent\":${prevent},\"route\":${route}}")
+    out
+}
+priv fn ClientSeat.motion(mut s: ClientSeat, v: std.json.Value) {
+    if !s.look { return }
+    let gain = (if client_text(v, "device") == "touch" { 0.059 } else { 0.034 }) * s.sensitivity
+    let sign = if s.invert { 1.0 } else { -1.0 }
+    s.x = (s.x + client_number(v, "dx") * gain).max(-1.0).min(1.0)
+    s.y = (s.y + client_number(v, "dy") * gain * sign).max(-1.0).min(1.0)
+}
+priv fn ClientSeat.route(mut s: ClientSeat, mut actions: Vec<str>, command: std.json.Value) -> bool {
+    let name = client_text(command, "name")
+    let kind = client_text(command, "kind")
+    if kind == "input" {
+        if !s.owns(name) { return false }
+        let _ = s.pulse.insert(name.clone(), client_raw(command, "value"))
+    } else if kind == "event" {
+        if !s.ui || s.ui_events.len() >= 16u64 { return false }
+        s.ui_events.push(client_raw(command, "event"))
+    } else if kind == "platform" {
+        let data = client_row(command, "data")
+        if name == "cursor" {
+            let mode = client_text(data, "mode")
+            if mode == "default" { mode = s.cursor.clone() }
+            actions.push("{\"action\":\"cursor\",\"mode\":${json_str_lit(mode)}}")
+        } else if name == "axis" {
+            let id = client_text(data, "name")
+            if !s.owns(id) { return false }
+            let level = pe_codec.fmt_f64_shortest(client_number(data, "value").max(-1.0).min(1.0))
+            actions.push("{\"action\":\"axis\",\"name\":${json_str_lit(id)},\"level\":${level}}")
+        } else {
+            let raw = client_raw(command, "data", "{}")
+            actions.push("{\"action\":\"platform\",\"name\":${json_str_lit(name)},\"data\":${raw}}")
+        }
+    }
+    true
+}
+priv fn ClientSeat.feedback(mut s: ClientSeat, v: std.json.Value, c: std.json.Value) -> str {
+    let packet = client_row(v, "packet")
+    let modal = client_flag(packet, "modal")
+    let editing = client_flag(packet, "editing")
+    let reset = (modal && !s.modal) || (editing && !s.editing)
+    if reset { s.clear() }
+    s.modal = modal
+    s.editing = editing
+    let actions = Vec.new<str>()
+    let withheld = 0u64
+    let count = 0u64
+    if client_flag(c, "active") {
+        if !modal && !editing && v.get_view("events") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                let e = items[i]
+                let used = false
+                if packet.get_view("input") is .Some(.List { items: flags }) && i < flags.len() && flags[i] is .Bool { value } {
+                    used = value
+                }
+                let kind = client_text(e, "type")
+                if kind == "pointermove" && !used { s.motion(e) }
+                let down = kind == "pointerdown"
+                if kind == "pointerup" || (down && s.live(c) && !used) {
+                    let pointer = client_text(e, "device") != "mouse"
+                    actions.push("{\"action\":\"button\",\"index\":${i},\"down\":${down},\"pointer\":${pointer}}")
+                }
+            }
+        }
+        if packet.get_view("commands") is .Some(.List { items }) {
+            count = items.len()
+            for i in 0u64..items.len() { if !s.route(mut actions, items[i]) { withheld += 1u64 } }
+        }
+    }
+    let out = "{\"reset\":${reset},\"actions\":${client_array(actions.view_of())}"
+    out.push(",\"commands\":${count},\"withheld\":${withheld}}")
+    out
+}
+priv fn ClientSeat.poll(mut s: ClientSeat, c: std.json.Value) -> str {
+    let sample = seat_player(c) && client_count(c, "pending") < 6u64
+    let active = seat_active(c)
+    let menu = !active || s.editing || s.modal
+    let out = "{\"live\":${s.live(c)},\"sample\":${sample},\"active\":${active},\"menu\":${menu}"
+    if sample && (s.x != 0.0 || s.y != 0.0) {
+        out.push(",\"aim\":{\"lookX\":${pe_codec.fmt_f64_shortest(s.x)},\"lookY\":${pe_codec.fmt_f64_shortest(s.y)}}")
+        s.x = 0.0
+        s.y = 0.0
+    }
+    out.push("}")
+    out
+}
+priv fn ClientSeat.submit(mut s: ClientSeat, v: std.json.Value) -> str {
+    let levels = pe_codec.SortedMap.new<str>()
+    if v.get_view("levels") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() { if s.owns(keys[i]) { let _ = levels.insert(keys[i].clone(), values[i].encode()) } }
+    }
+    let encoded = sorted_raw_json_map(levels)
+    if !s.ui_events.is_empty() { let _ = s.pulse.insert("uiEvents", client_array(s.ui_events.view_of())) }
+    let pulse = if client_flag(v, "active") { sorted_raw_json_map(s.pulse) } else { "{}" }
+    s.pulse = pe_codec.SortedMap.new<str>()
+    s.ui_events = Vec.new<str>()
+    if pulse == "{}" && s.last == encoded { return "null" }
+    s.last = if pulse == "{}" { encoded.clone() } else { "" }
+    client_overlay(mut levels, client_json(pulse), false)
+    "{\"levels\":${encoded},\"input\":${sorted_raw_json_map(levels)}}"
+}
+fn ClientSeat.command(mut s: ClientSeat, op: str, v: std.json.Value) -> Result<str, str> {
+    let c = client_row(v, "context")
+    if op == "seat_configure" { return .Ok(s.configure(v)) }
+    if op == "seat_active" { return .Ok("${s.live(c)}") }
+    if op == "seat_reset" {
+        s.clear()
+        if client_flag(v, "forget") { s.last = "{}" }
+        return .Ok("null")
+    }
+    if op == "seat_queue" { return .Ok(s.push(v)) }
+    if op == "seat_drain" {
+        let rows = client_array(s.queue.view_of())
+        s.queue = Vec.new<str>()
+        return .Ok(move rows)
+    }
+    if op == "seat_key" { return .Ok(s.key(v, c)) }
+    if op == "seat_motion" {
+        if client_flag(v, "locked") && s.live(c) { s.motion(v) }
+        return .Ok("null")
+    }
+    if op == "seat_pointer" {
+        let kind = client_text(v, "kind")
+        let route = client_flag(c, "active") && !(client_text(v, "device") == "mouse" && client_flag(v, "locked"))
+        let capture = kind == "pointerdown"
+        let reset = kind == "pointercancel"
+        return .Ok("{\"route\":${route},\"capture\":${capture},\"reset\":${reset}}")
+    }
+    if op == "seat_haptic" {
+        let cue = client_row(v, "cue")
+        if cue.get_view("seat") is .Some(_) && client_raw(cue, "seat") != client_raw(c, "seat") { return .Ok("null") }
+        let data = pe_codec.SortedMap.new<str>()
+        client_overlay(mut data, cue, false)
+        let _ = data.remove("seat")
+        let live = !client_flag(v, "recovered") && s.live(c)
+        return .Ok("{\"cue\":${sorted_raw_json_map(data)},\"live\":${live}}")
+    }
+    if op == "seat_feedback" { return .Ok(s.feedback(v, c)) }
+    if op == "seat_poll" { return .Ok(s.poll(c)) }
+    if op == "seat_submit" { return .Ok(s.submit(v)) }
+    .Err("Unknown seat control ${op}")
+}

@@ -1,0 +1,63 @@
+/// Use the same finite clip as SoundBank.clip, audio.inspect and offline
+/// rendering. Continuous and placed voices stay with the streaming bank.
+namespace sound
+
+fn Conductor.install_bank_clips(mut c: Conductor, mut bank: GraphBank) -> str {
+    if !c.device_bank { return "" }
+    let failure = ""
+    for pi in 0u64..c.plan.graph_plans.len() {
+        if c.plan.graph_plans[pi].continuous || c.baked_graphs[pi] is .Some(_) { continue }
+        let graph = c.plan.graph_plans[pi].id
+        let idx = match bank.ensure_clip(graph) {
+            .Ok(index) => index
+            .Err(message) => {
+                if failure.is_empty() { failure = message.clone() }
+                continue
+            }
+        }
+        let baked = bank.cache[idx]
+        let frames = baked.samples.len()
+        let data = Vec.with_capacity<f32>(frames * 2u64)
+        for i in 0u64..frames {
+            data.push(baked.samples[i][0u64])
+            data.push(baked.samples[i][1u64])
+        }
+        let rec = Recording { clip: c.next_clip_slot, rate: 48000.0f64, frames }
+        c.next_clip_slot += 1u64
+        c.clip_levels.push(BakedLevels {
+            plan: pi, digest: baked.digest.clone(), frames
+            peak: baked.levels.peak, rms: baked.levels.rms, clipped: baked.levels.clipped.to_u64()
+        })
+        c.orders.add_clip(Clip { channels: 2u64, rate: rec.rate, frames, data: move data })
+        c.baked_graphs[pi] = .Some(rec)
+        // A placed one-shot may still need the bank's stereo frames. An
+        // ordinary device keeps only the mixer's interleaved representation.
+        if !c.plan.graph_mix.spatial { bank.cache.clear() }
+    }
+    if c.running && !c.plan.graph_beds.is_empty() { c.start_lasting() }
+    failure
+}
+
+test "Playback finite noise and filter voices use the exported bank clip" {
+    let base = r#"{"graphs":{"hit":{"gain":0.3,"duration":0.03,"nodes":[{"type":"noise","id":"noise","color":"pink"},{"id":"smooth","type":"filter","input":"noise","mode":"lowpass","hz":3500}]}}}"#
+    let .Ok(bank) = GraphBank.compile(base) else { assert false; return }
+    let .Ok(i) = bank.ensure_clip("hit") else { assert false; return }
+    let .Ok(player) = Playback.open("{\"base\":${base}}") else { assert false; return }
+    assert player.begin() is .Ok(_)
+    assert player.inspect().contains(bank.cache[i].digest)
+    let .Some(rec) = player.conductor.baked_graphs[0u64] else { assert false; return }
+    assert pcm_digest(player.mixer.clips[rec.clip].data.view_of()) == bank.cache[i].digest
+    assert player.mixer.stream.device[0u64].bank.cache.is_empty()
+}
+
+test "Playback linked plugin voices use the exported bank clip" {
+    let base = r#"{"graphs":{"hit":{"gain":0.3,"duration":0.03,"nodes":[{"id":"body","type":"plugin","plugin":"audio","node":"glass","controls":{"hz":660}}]}}}"#
+    let .Ok(bank) = GraphBank.compile(base) else { assert false; return }
+    let .Ok(i) = bank.ensure_clip("hit") else { assert false; return }
+    let .Ok(player) = Playback.open("{\"base\":${base}}") else { assert false; return }
+    assert player.begin() is .Ok(_)
+    assert player.inspect().contains(bank.cache[i].digest)
+    let .Some(rec) = player.conductor.baked_graphs[0u64] else { assert false; return }
+    assert pcm_digest(player.mixer.clips[rec.clip].data.view_of()) == bank.cache[i].digest
+    assert player.mixer.stream.device[0u64].bank.cache.is_empty()
+}

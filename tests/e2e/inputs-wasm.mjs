@@ -8,7 +8,7 @@ const app = resolve(process.argv[2] || 'target/client')
 const {Game,InputRules,bindingCode,bindingSlots,buttonNames,rumbleEffect,initSync} =
   await import(pathToFileURL(resolve(app,'player.js')))
 initSync({module:readFileSync(resolve(app,'player_bg.wasm'))})
-const orders = resolve(app,'orders.psbc')
+const orders = resolve(app,'orders.venom')
 const project = existsSync(orders) ? JSON.parse(readFileSync(resolve(app,'world.json'),'utf8')) : {
   game:{schema:1,id:'controls',name:'Controls',scene:'main',seed:1,tickLimit:4000,terrain:{form:'flat',water:'dry'},
     environment:{},play:{state:{},physics:{}}},

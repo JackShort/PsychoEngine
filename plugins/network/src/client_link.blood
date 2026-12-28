@@ -1,0 +1,294 @@
+/// Shared multiplayer client protocol. The adapter supplies already parsed
+/// browser URLs, socket state and typed-array prefixes. No media body crosses
+/// the ABI simply to identify a reply.
+namespace pe_network
+
+fn link_hex(s: str, len: u64) -> bool {
+    let raw: [u8] = s
+    if raw.len() != len { return false }
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if !(b >= 48u8 && b <= 57u8) && !(b >= 97u8 && b <= 102u8) { return false }
+    }
+    true
+}
+priv fn link_short(s: str) -> bool {
+    let units = 0u64
+    for c in std.text.chars(s) {
+        units += if c >= 65536 { 2u64 } else { 1u64 }
+        if units > 512u64 { return false }
+    }
+    true
+}
+fn link_media(name: str) -> bool {
+    if name == "interface.pui" || name == "levels.json" { return true }
+    let path = name.clone()
+    if path.starts_with("levels/") {
+        let rest = str_slice_from(path, 7u64)
+        let .Some(end) = str_find_byte(rest, 47u8) else { return false }
+        if !link_hex(str_slice_range(rest, 0u64, end), 20u64) { return false }
+        path = str_slice_from(rest, end + 1u64)
+    }
+    if path == "world.sky" || path == "background.sky" || path == "scenery.json" { return true }
+    let .Some(slash) = str_find_byte(path, 47u8) else { return false }
+    let dir = str_slice_range(path, 0u64, slash)
+    if dir != "scenery" && dir != "materials" && dir != "actors" { return false }
+    let file = str_slice_from(path, slash + 1u64)
+    let .Some(dot) = str_rfind_byte(file, 46u8) else { return false }
+    let ext = str_slice_from(file, dot + 1u64)
+    if dot == 0u64 || (ext != "mat" && ext != "act" && ext != "mesh") { return false }
+    let bytes: [u8] = file
+    for i in 0u64..dot {
+        let b = bytes[i]
+        if b == 45u8 || b == 46u8 || b == 95u8 || (b >= 48u8 && b <= 57u8) { continue }
+        if !(b >= 65u8 && b <= 90u8) && !(b >= 97u8 && b <= 122u8) { return false }
+    }
+    true
+}
+fn link_error(message: str) -> str {
+    "{\"error\":${json_str_lit(message)}}"
+}
+priv fn link_retry(message: str) -> str {
+    "{\"error\":${json_str_lit(message)},\"retryable\":true}"
+}
+priv fn link_path(v: std.json.Value) -> str {
+    let name = client_text(v, "name")
+    if client_flag(v, "media") {
+        if !link_media(name) { return link_error("Unknown renderer asset") }
+        return "{\"path\":\"media/${name}\"}"
+    }
+    if name == "world.json" || name == "orders.venom"
+        || name == "scripts/game.wasm" || name == "navigation.tiles" || name == "player_bg.wasm" {
+        return "{\"path\":\"${name}\"}"
+    }
+    link_error("Unknown sealed simulation file ${name}")
+}
+priv fn link_bytes(v: std.json.Value, key: str) -> Option<Vec<u8>> {
+    let .Some(.List { items }) = v.get_view(key) else { return .None }
+    let bytes = Vec.new<u8>()
+    for i in 0u64..items.len() {
+        let .Some(n) = items[i].as_f64() else { return .None }
+        if n < 0.0 || n > 255.0 || std.f64.floor(n) != n { return .None }
+        bytes.push(n.to_u64().to_u8())
+    }
+    .Some(move bytes)
+}
+priv fn valid_link_pins(v: std.json.Value) -> bool {
+    let .Some(.List { items }) = v.get_view("pins") else { return false }
+    if items.len() < 1u64 || items.len() > 4u64 { return false }
+    for i in 0u64..items.len() {
+        if client_text(items[i], "algorithm") != "sha-256" { return false }
+        let .Some(bytes) = link_bytes(items[i], "value") else { return false }
+        if bytes.len() != 32u64 { return false }
+    }
+    true
+}
+priv fn link_pins(v: std.json.Value) -> str {
+    let url = client_text(v, "url")
+    if !url.starts_with("https://") || !link_short(url) { return "null" }
+    if valid_link_pins(v) { return client_raw(v, "pins") }
+    let .Some(.List { items }) = v.get_view("certificateHashes") else { return "null" }
+    if items.len() < 1u64 || items.len() > 4u64 { return "null" }
+    let rows = Vec.new<str>()
+    for i in 0u64..items.len() {
+        let .Str { value } = items[i] else { return "null" }
+        let text = ""
+        for c in std.text.chars(value) {
+            if c == 9 || c == 10 || c == 12 || c == 13 || c == 32 { continue }
+            std.text.push_char(mut text, c)
+        }
+        if text.len() == 43u64 { text.push("=") }
+        if text.len() != 44u64 { return "null" }
+        let bytes = pe_codec.base64_decode(text) catch { _ => return "null" }
+        if bytes.len() != 32u64 { return "null" }
+        let hash = "{\"algorithm\":\"sha-256\",\"value\":["
+        for j in 0u64..bytes.len() {
+            if j != 0u64 { hash.push(",") }
+            hash.push("${bytes[j]}")
+        }
+        hash.push("]}")
+        rows.push(move hash)
+    }
+    client_array(rows.view_of())
+}
+priv fn link_integer(v: std.json.Value, k: str, minimum: f64, fallback: f64) -> str {
+    let n = client_number(v, k, fallback)
+    if n >= minimum && n <= 9007199254740991.0 && std.f64.floor(n) == n { return pe_codec.fmt_f64_shortest(n) }
+    pe_codec.fmt_f64_shortest(fallback)
+}
+priv fn link_target(v: std.json.Value) -> str {
+    let .Some(.Str { value: ws }) = v.get_view("wsUrl") else { return "null" }
+    if !link_short(ws) { return "null" }
+    let target = pe_codec.SortedMap.new<str>()
+    let _ = target.insert("url", json_str_lit(client_text(v, "url")))
+    let _ = target.insert("wsUrl", json_str_lit(ws))
+    if client_flag(v, "handoff") {
+        if client_text(v, "shard") == "" || !client_text(v, "handoffToken").starts_with("shd1_") { return "null" }
+        for k in ["shard", "handoffToken", "sourceShard", "entity"] {
+            let raw = if v.get_view(k) is .Some(.Str { .. }) { client_raw(v, k) } else { "null" }
+            let _ = target.insert(k.clone(), move raw)
+        }
+        let _ = target.insert("handoffTick", link_integer(v, "handoffTick", -9007199254740991.0, 0.0))
+        let _ = target.insert("nextSeq", link_integer(v, "nextSeq", 1.0, 1.0))
+        let _ = target.insert("ackSeq", link_integer(v, "ackSeq", 0.0, 0.0))
+        let _ = target.insert("digest", json_str_lit(client_text(v, "digest")))
+    }
+    sorted_raw_json_map(target)
+}
+priv fn link_rtt(now: f64, start: f64) -> str {
+    pe_codec.fmt_f64_shortest(std.f64.round((now - start) * 10.0).max(0.0) / 10.0)
+}
+priv fn link_failure(status: u64, body: std.json.Value, busy: str) -> str {
+    if status == 503u64 { return link_retry(busy) }
+    let msg = client_text(body, "message")
+    if msg == "" { msg = "Peer disconnected or invitation expired" }
+    let out = "{\"error\":${json_str_lit(msg)},\"status\":${status}"
+    if client_has(body, "roster") {
+        let roster = client_raw(body, "roster")
+        out.push(",\"roster\":${roster}")
+    }
+    out.push("}")
+    out
+}
+priv fn link_incoming(v: std.json.Value) -> str {
+    let frame = client_row(v, "frame")
+    let dg = client_flag(v, "datagram")
+    let kind = client_text(frame, "type")
+    if kind == "hello" && dg {
+        let ok = client_flag(frame, "ok")
+        return "{\"action\":\"hello\",\"bound\":${ok}}"
+    }
+    if kind == "push" && client_has(frame, "body") {
+        let roster = client_text(client_row(frame, "body"), "kind") == "roster"
+        let action = if roster { "roster" } else { "push" }
+        return "{\"action\":\"${action}\",\"account\":true,\"push\":true}"
+    }
+    if kind == "pong" {
+        if dg {
+            let ms = "null"
+            if frame.get_view("t") is .Some(t) && t.as_f64() is .Some(start) {
+                ms = link_rtt(client_number(v, "now"), start)
+            }
+            return "{\"action\":\"rtt\",\"ms\":${ms}}"
+        }
+        let token = client_raw(frame, "t")
+        return "{\"action\":\"pong\",\"token\":${token}}"
+    }
+    if kind == "res" {
+        let status = client_count(frame, "status")
+        let id = client_raw(frame, "id")
+        let out = pe_codec.SortedMap.new<str>()
+        if status < 200u64 || status >= 300u64 {
+            let failure = link_failure(status, client_row(frame, "body"), "Host reply queue busy")
+            client_overlay(mut out, client_json(failure), false)
+        } else { let _ = out.insert("accepted", "true") }
+        let _ = out.insert("action", "\"reply\"")
+        let _ = out.insert("account", "true")
+        let _ = out.insert("id", move id)
+        return sorted_raw_json_map(out)
+    }
+    "{\"action\":\"ignore\"}"
+}
+priv fn link_frame(v: std.json.Value) -> str {
+    let size = client_count(v, "size")
+    let .Some(prefix) = link_bytes(v, "prefix") else { return "null" }
+    if size >= 3u64 && prefix.len() > 0u64 && prefix[0u64] == BINARY_MAGIC { return "{\"action\":\"binary\"}" }
+    if client_flag(v, "datagram") { return "{\"action\":\"message\"}" }
+    let .Some(header) = media_header(prefix.view_of(), size) else { return "null" }
+    let out = "{\"action\":\"media\",\"id\":${header.req_id}"
+    if header.status == 200u16 { out.push(",\"offset\":${header.offset}") }
+    else if header.status == 503u16 { out.push(",\"error\":\"Host media queue busy\",\"retryable\":true") }
+    else { out.push(",\"error\":\"Presentation unavailable for this invitation\"") }
+    out.push("}")
+    out
+}
+priv fn link_reach(v: std.json.Value) -> str {
+    let stopped = client_flag(v, "stopped")
+    let active = !stopped && client_number(v, "now") < client_number(v, "until") && client_flag(v, "retryable", true)
+    let pinned = client_flag(v, "pinned")
+    let next = pinned || client_count(v, "turn") % 2u64 == 0u64
+    let home = client_raw(v, "home")
+    let url = client_raw(v, "url")
+    if !active {
+        let restore = !pinned && !stopped && url != home
+        return "{\"stop\":true,\"restore\":${restore}}"
+    }
+    let target = if next { client_raw(v, "target") } else { home.clone() }
+    let datagram = client_raw(v, if next { "alternate" } else { "primary" })
+    let redirect = target != url || datagram != client_raw(v, "datagram")
+    let moved = target != home
+    "{\"next\":${next},\"redirect\":${redirect},\"moved\":${moved},\"delay\":400}"
+}
+priv fn link_packet(v: std.json.Value) -> str {
+    let id = client_raw(v, "id")
+    let key = client_raw(v, "invitation")
+    let kind = client_text(v, "kind")
+    let fallback = ""
+    let wire = ""
+    if kind == "media" {
+        let path = client_raw(v, "path")
+        wire = "{\"type\":\"media\",\"id\":${id},\"invitation\":${key},\"path\":${path}}"
+    } else if kind == "ping" {
+        wire = "{\"type\":\"ping\",\"t\":${id}}"
+    } else if kind == "hello" {
+        wire = "{\"type\":\"hello\",\"invitation\":${key}}"
+    } else if kind == "disable" {
+        wire = "{\"type\":\"datagrams\",\"on\":false,\"invitation\":${key}}"
+    } else if kind == "heartbeat" {
+        let now = client_number(v, "now")
+        if now - client_number(v, "heard") > 3500.0 { return "{\"drop\":true}" }
+        let t = link_rtt(now, 0.0)
+        wire = "{\"type\":\"ping\",\"t\":${t}}"
+    } else {
+        let m = client_row(v, "message")
+        if client_flag(v, "ready") && client_text(m, "op") == "input" {
+            let ms = client_number(v, "fast", client_number(v, "rtt", 40.0))
+            let delay = pe_codec.fmt_f64_shortest((ms * 3.0).max(80.0).min(400.0))
+            fallback = ",\"fallback\":${delay}"
+        }
+        wire = "{\"type\":\"req\",\"id\":${id},\"invitation\":${key},\"message\":${m.encode()}}"
+    }
+    "{\"wire\":${json_str_lit(wire)}${fallback}}"
+}
+priv fn link_timers() -> str {
+    let timers = "{\"connect\":10000,\"load\":20000,\"media\":25000,\"ping\":5000,\"bind\":5000,\"hello\":300"
+    timers.push(",\"attempts\":6,\"pause\":150,\"heartbeat\":1000,\"cooldown\":15000,\"migration\":150000,\"prefix\":8}")
+    timers
+}
+fn client_link(v: std.json.Value) -> str {
+    let op = client_text(v, "op")
+    if op == "timers" { return link_timers() }
+    if op == "invitation" {
+        let key = client_text(v, "key")
+        let kind = key.starts_with("peer_") || key.starts_with("spec_")
+        if !kind || !link_hex(str_slice_from(key, 5u64), 32u64) {
+            return link_error("Enter the private invitation from your host.")
+        }
+        let last = client_text(v, "last")
+        let rebind = client_flag(v, "ready") && last != "" && last != key
+        return "{\"key\":\"${key}\",\"rebind\":${rebind}}"
+    }
+    if op == "path" { return link_path(v) }
+    if op == "socket" {
+        let proto = client_text(v, "protocol")
+        if !client_flag(v, "credentials") {
+            if proto == "ws:" || proto == "http:" { return "{\"protocol\":\"ws:\"}" }
+            if proto == "wss:" || proto == "https:" { return "{\"protocol\":\"wss:\"}" }
+        }
+        return link_error("Enter a valid ws:// or wss:// host URL.")
+    }
+    if op == "pins" { return link_pins(v) }
+    if op == "target" { return link_target(v) }
+    if op == "reach" { return link_reach(v) }
+    if op == "packet" { return link_packet(v) }
+    if op == "rtt" { return link_rtt(client_number(v, "now"), client_number(v, "start")) }
+    if op == "reply" { return link_incoming(v) }
+    if op == "frame" { return link_frame(v) }
+    if op == "http" { return link_failure(client_count(v, "status"), client_row(v, "body"), "Local reply queue busy") }
+    if op == "start" {
+        let start = client_flag(v, "supported") && !client_flag(v, "closed") && client_flag(v, "offered")
+            && client_flag(v, "authorized") && !client_flag(v, "active") && client_number(v, "now") >= client_number(v, "retry")
+        return "${start}"
+    }
+    link_error("Unknown multiplayer transport operation")
+}

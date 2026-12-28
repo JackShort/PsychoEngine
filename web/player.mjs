@@ -4227,7 +4227,6 @@ export class Game {
 
     this._installNavigation()
 
-    this._sequence = null
     this._edition = ''
     this._instrumented = false
     this._durations = []
@@ -4521,6 +4520,11 @@ export class Game {
     return callOutString(e, name, 'pe_game_read_out', null, this._handle, [], 8192, false)
   }
 
+  captureCaption(config) {
+    const e=this._wasm()
+    return withU8(e,config,(p,n)=>callOutString(e,'pe_game_capture_caption','pe_game_read_out','pe_game_last_error',this._handle,[p,n],256,true))
+  }
+
   events(from = 0) {
     const idx = Math.max(0, from | 0)
     const e = this._wasm()
@@ -4605,7 +4609,6 @@ export class Game {
   }
   game_views(alpha = 1, width = 320, height = 180) {
     const e = this._wasm()
-    if (this._sequence) return '[]'
     return callOutString(e, 'pe_game_views', 'pe_game_read_out', null, this._handle,
       [Number(alpha) || 0, width >>> 0, height >>> 0], 1024)
   }
@@ -4615,7 +4618,6 @@ export class Game {
   }
   missed_cuts(shownTick = -1) {
     const e = this._wasm()
-    if (this._sequence) return ''
     return callOutString(e, 'pe_game_missed_cuts', 'pe_game_read_out', null, this._handle, [Math.max(0, shownTick) >>> 0], 128)
   }
   motion_sample(ids = '[]', alpha = 1) {
@@ -4908,80 +4910,24 @@ export class Game {
     return ret >>> 0
   }
 
-  load_sequence(text) {
-    const seq = safeJsonParse(text, null)
-    if (!seq || typeof seq !== 'object') throw new Error('Invalid sequence payload')
-    this._sequence = { loaded: true, playing: false, speed: 1, looping: false, seconds: 0, frame: 0, data: seq }
-    return this.sequence_status()
+  _sequenceCall(op, value = 0, text = '') {
+    const e = this._wasm()
+    if (!e.pe_game_sequence) throw new Error('This player was built without sequence playback')
+    return withU8(e, text, (ptr, len) =>
+      callOutString(e, 'pe_game_sequence', 'pe_game_read_out', 'pe_game_last_error',
+        this._handle, [op, value, ptr, len], 4096, true))
   }
 
-  sequence_play() {
-    if (this._sequence) this._sequence.playing = true
-    return this.sequence_status()
-  }
-
-  sequence_pause() {
-    if (this._sequence) this._sequence.playing = false
-    return this.sequence_status()
-  }
-
-  sequence_clear() { this._sequence = null }
-
-  sequence_seek(seconds) {
-    if (this._sequence) {
-      this._sequence.seconds = Math.max(0, Number(seconds) || 0)
-      this._sequence.frame = Math.round(this._sequence.seconds * 60)
-    }
-    return this.sequence_status()
-  }
-
-  sequence_seek_frame(frame) {
-    if (this._sequence) {
-      this._sequence.frame = Math.max(0, Number(frame) || 0)
-      this._sequence.seconds = this._sequence.frame / 60
-    }
-    return this.sequence_status()
-  }
-
-  sequence_set_speed(rate) {
-    if (this._sequence) this._sequence.speed = Number(rate) || 1
-    return this.sequence_status()
-  }
-
-  sequence_set_looping(looping) {
-    if (this._sequence) this._sequence.looping = Boolean(looping)
-    return this.sequence_status()
-  }
-
-  sequence_step(dtSeconds) {
-    if (this._sequence && this._sequence.playing) {
-      this._sequence.seconds = Math.max(0, this._sequence.seconds + (Number(dtSeconds) || 0) * this._sequence.speed)
-      this._sequence.frame = Math.round(this._sequence.seconds * 60)
-    }
-    return this.sequence_status()
-  }
-
-  sequence_status() {
-    if (!this._sequence) return JSON.stringify({ loaded: false, playing: false, sample: null })
-    const cam = safeJsonParse(this.game_camera(1), this._defaultCamera())
-    return JSON.stringify({
-      loaded: true,
-      playing: this._sequence.playing,
-      speed: this._sequence.speed,
-      looping: this._sequence.looping,
-      sample: {
-        frame: this._sequence.frame,
-        seconds: this._sequence.seconds,
-        alpha: 1,
-        shot: this._sequence.data?.shots?.[0]?.id ?? null,
-        camera: cam,
-        lighting: {},
-        cues: [],
-        markers: [],
-        triggers: [],
-      },
-    })
-  }
+  load_sequence(text) { return this._sequenceCall(1, 0, text) }
+  sequence_play() { return this._sequenceCall(2) }
+  sequence_pause() { return this._sequenceCall(3) }
+  sequence_clear() { this._sequenceCall(4) }
+  sequence_seek(seconds) { return this._sequenceCall(5, seconds) }
+  sequence_seek_frame(frame) { return this._sequenceCall(6, frame) }
+  sequence_set_speed(rate) { return this._sequenceCall(7, rate) }
+  sequence_set_looping(looping) { return this._sequenceCall(8, looping ? 1 : 0) }
+  sequence_step(dtSeconds) { return this._sequenceCall(9, dtSeconds) }
+  sequence_status() { return this._sequenceCall(0) }
 
   // An edition is immutable once installed. Keep the previous guest alive for
   // rewind and replay, and release abandoned branches when replacing at an
@@ -5372,6 +5318,16 @@ export function rumbleEffect(strong = 0, weak = 0, ticks = 1) {
 // The page already has an instance of the worker's player for input. Display
 // measurements use that instance and a reusable numeric transfer buffer.
 export class DisplayPolicy {
+  static grid(...args) {
+    const e = requireWasm().exports
+    const slot = allocBytes(e, 64, 16)
+    try {
+      guardWasmCall(() => e.pe_display_grid(...args, slot.ptr, 8))
+      return new Float64Array(e.memory.buffer, slot.ptr, 8).slice()
+    } finally {
+      freeBytes(e, slot.ptr, slot.cap)
+    }
+  }
   static settings(request) {
     return JSON.parse(decodePlayerText(runTwoPhase('pe_display_settings', toU8(request), [])))
   }
@@ -5687,6 +5643,21 @@ class NetworkClient extends NetworkHandle {
       callOutString(e, 'pe_net_command', 'pe_net_text', 'pe_net_text', handle, [a, b, c, d], 4096, true)))
   }
 }
+export class NetEvents extends NetworkHandle {
+  constructor(settings) {
+    const e = requireWasm().exports
+    const h = withU8(e, settings, (p, n) => guardWasmCall(() => e.pe_net_events_new(p, n)))
+    super(e, h, e.pe_net_events_free)
+  }
+  command(op, data) {
+    const { e, handle } = this
+    return withU8(e, op, (a, b) => withU8(e, data, (c, d) =>
+      callOutString(e, 'pe_net_events', 'pe_net_events_text', 'pe_net_events_text', handle, [a, b, c, d], 4096, true)))
+  }
+}
+export class NetSession extends NetworkClient {
+  constructor() { super(2, '', '') }
+}
 export class NetPredict extends NetworkClient {
   constructor(settings) { super(0, settings, '') }
 }
@@ -5885,6 +5856,64 @@ export class InputRules {
 // Real 48 kHz Stereo Audio Bank & Physics-Backed Acoustic Probe (`packages/sound`)
 // ---------------------------------------------------------------------------
 
+// Device ABI for the same stereo mixer used by the desktop player.
+export class SoundPlayer {
+  static words(text,lang) {
+    const e=activeWasm.exports
+    return withU8(e,text,(p,n)=>withU8(e,lang,(q,m)=>readStringExport('pe_speaker_words',[p,n,q,m])))
+  }
+  constructor(config) {
+    const e = this.e = activeWasm.exports
+    const slot = allocBytes(e, 4096, 16)
+    try {
+      new Uint8Array(e.memory.buffer,slot.ptr,4096).fill(0)
+      this.h = withU8(e, config, (p,n) => guardWasmCall(() => e.pe_speaker_open(p,n,slot.ptr,4096)))
+      if (!this.h) {
+        const data = new Uint8Array(e.memory.buffer,slot.ptr,4096)
+        throw Error(decodePlayerText(data.subarray(0,data.indexOf(0))) || 'Failed to start sound player')
+      }
+    } finally { freeBytes(e, slot.ptr, slot.cap) }
+  }
+  _call(op, text = '') {
+    return withU8(this.e, text, (p,n) => callOutString(this.e,'pe_speaker_call','pe_speaker_read','pe_speaker_error',this.h,[op,p,n],1024,true))
+  }
+  requests() { return this._call(0) }
+  begin() { return this._call(1) }
+  control(command) { return this._call(2,command) }
+  inspect() { return this._call(3) }
+  audition(text,bytes) {
+    const e=this.e
+    return withU8(e,text,(p,n)=>withU8(e,bytes,(b,l)=>callOutString(e,'pe_speaker_audition','pe_speaker_read','pe_speaker_error',this.h,[p,n,b,l],1024,true)))
+  }
+  recordGame(game,lens) {
+    const e=this.e, out=allocBytes(e,16384,16)
+    try {
+      const n=Number(withU8(e,lens,(p,l)=>guardWasmCall(()=>e.pe_speaker_record_game(this.h,game._handle,p,l,out.ptr,16384))))
+      if(n<0)throw Error(readSessionError(e,'pe_speaker_error',this.h,'Capture failed'))
+      return new Uint8Array(e.memory.buffer,out.ptr,n).slice()
+    } finally { freeBytes(e,out.ptr,out.cap) }
+  }
+  renderTap(frames) {
+    return callOutF32(this.e,'pe_speaker_tap',null,this.h,[frames],Math.min(frames>>>0,8192)*12,'pe_speaker_error',true)
+  }
+  bind(id, data) {
+    const e=this.e
+    const ok=withU8(e,id,(p,n)=>withU8(e,data,(b,l)=>guardWasmCall(()=>e.pe_speaker_bind(this.h,p,n,b,l))))
+    if (!ok) throw Error(readSessionError(e,'pe_speaker_error',this.h,'Recording rejected'))
+  }
+  packetSize(queued, missed) {
+    return guardWasmCall(()=>this.e.pe_speaker_packet_size(this.h,queued,missed))
+  }
+  render(frames) {
+    return callOutF32(this.e,'pe_speaker_render',null,this.h,[frames],Math.min(frames>>>0,8192)*2,'pe_speaker_error',true)
+  }
+  free() {
+    if (this.h) guardWasmCall(()=>this.e.pe_speaker_close(this.h))
+    this.h=0n
+  }
+}
+
+
 export class SoundBank {
   constructor(configJson = '{}') {
     const text = typeof configJson === 'string' ? configJson : JSON.stringify(configJson ?? {})
@@ -5893,7 +5922,6 @@ export class SoundBank {
       throw new Error('This player build does not include the sound graph runtime')
     }
     this._exports = e
-    this._spatial = Boolean(safeJsonParse(text, null)?.graphMix?.spatial)
     if (typeof e.pe_sound_open_checked === 'function') {
       const errSlot = allocBytes(e, 1024, 16)
       try {
@@ -5916,6 +5944,7 @@ export class SoundBank {
     } else {
       throw new Error('This player build does not include the sound graph runtime')
     }
+    if (!this._handle) throw new Error('SoundBank requires the compiled engine')
   }
 
   _wasm() {
@@ -5986,21 +6015,22 @@ export class SoundBank {
 
   streamBuses(eventsJson = '[]', frames = 128) {
     const n = Math.max(0, frames | 0)
-    const lanes = this._spatial ? 10 : 5
     const e = this._wasm()
     const text = typeof eventsJson === 'string' ? eventsJson : JSON.stringify(eventsJson ?? [])
-    return withU8(e, text, (ptr, len) =>
-      callOutF32(e, 'pe_sound_stream_buses', 'pe_sound_read_pcm', this._handle, [ptr, len, n >>> 0], Math.max(64, n * lanes * 2), 'pe_sound_last_error', true)
+    const out = withU8(e, text, (ptr, len) =>
+      callOutF32(e, 'pe_sound_stream_buses', 'pe_sound_read_pcm', this._handle, [ptr, len, n >>> 0], Math.min(81920, Math.max(64, n * 20)), 'pe_sound_last_error', true)
     )
+    return out
   }
 
   stream(eventsJson = '[]', frames = 128) {
     const n = Math.max(0, frames | 0)
     const e = this._wasm()
     const text = typeof eventsJson === 'string' ? eventsJson : JSON.stringify(eventsJson ?? [])
-    return withU8(e, text, (ptr, len) =>
-      callOutF32(e, 'pe_sound_stream', 'pe_sound_read_pcm', this._handle, [ptr, len, n >>> 0], Math.max(64, n * 2), 'pe_sound_last_error', true)
+    const out = withU8(e, text, (ptr, len) =>
+      callOutF32(e, 'pe_sound_stream', 'pe_sound_read_pcm', this._handle, [ptr, len, n >>> 0], Math.min(8192, Math.max(64, n * 2)), 'pe_sound_last_error', true)
     )
+    return out
   }
 
   streamInspect() {
@@ -6011,10 +6041,8 @@ export class SoundBank {
   mix(schedule) {
     const e = this._wasm()
     const text = typeof schedule === 'string' ? schedule : JSON.stringify(schedule ?? {})
-    const req = safeJsonParse(text, {}) || {}
-    const expected = Math.max(64, ((req.samples | 0) || 48000) * 2)
     return withU8(e, text, (ptr, len) =>
-      callOutF32(e, 'pe_sound_mix', 'pe_sound_read_pcm', this._handle, [ptr, len], expected, 'pe_sound_last_error', true)
+      callOutF32(e, 'pe_sound_mix', 'pe_sound_read_pcm', this._handle, [ptr, len], 4096, 'pe_sound_last_error', true)
     )
   }
 
@@ -6064,6 +6092,13 @@ export class SoundProbe {
   static open(configJson = '{}') {
     const probe = new SoundProbe(configJson)
     return probe._handle ? probe : undefined
+  }
+  measureEvents(game, text) {
+    if (!this._handle) throw new Error('SoundProbe has been freed')
+    const e = activeWasm.exports
+    return withU8(e, text, (ptr, len) =>
+      callOutString(e, 'pe_sound_probe_events', 'pe_sound_probe_read_out', 'pe_sound_probe_last_error',
+        this._handle, [game._handle, ptr, len], 2048, true))
   }
   measure(game, x, y, z, soundsJson = '[]', clock) {
     const e = activeWasm?.exports

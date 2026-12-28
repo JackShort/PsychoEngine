@@ -1,0 +1,326 @@
+/// Room membership, role transitions, renewed seats and cross-shard input replay.
+namespace pe_network
+
+priv fn room_name(raw: std.json.Value, key: str, fallback: str) -> str {
+    let s = client_text(raw, key)
+    if s == "" { return fallback.clone() }
+    json_str_lit(s)
+}
+priv fn room_error(message: str) -> str { "{\"error\":${json_str_lit(message)}}" }
+priv fn room_identity(mut row: pe_codec.SortedMap<str>, v: std.json.Value) {
+    client_copy(mut row, v, ["seat"], false)
+    if client_text(v, "name") != "" { client_copy(mut row, v, ["name"]) }
+}
+priv fn room_lobby(v: std.json.Value) -> str {
+    let method = client_text(v, "method")
+    let raw = client_text(v, "code")
+    let code = raw.trim()
+    if code == "" { return room_error("Enter the room join code from your host.") }
+    let row = pe_codec.SortedMap.new<str>()
+    let _ = row.insert("code", json_str_lit(code))
+    let _ = row.insert("op", json_str_lit("lobby_${method}"))
+    if method != "info" {
+        let _ = row.insert("handshake", client_raw(v, "handshake", client_raw(v, "current")))
+        room_identity(mut row, v)
+    }
+    sorted_raw_json_map(row)
+}
+priv fn room_roster(c: std.json.Value, s: std.json.Value, lobby: bool) -> str {
+    let fields = pe_codec.SortedMap.new<str>()
+    client_copy(mut fields, s, ["clock"])
+    if s.get_view("tick") is .Some(n) && n.as_f64() is .Some(_) {
+        if lobby { client_copy(mut fields, s, ["tick"]) }
+        else {
+            let tick = client_max(client_count(s, "tick"), client_count(c, "serverTick"))
+            let _ = fields.insert("serverTick", "${tick}")
+        }
+    }
+    if lobby {
+        if client_text(s, "network") != "" { client_copy(mut fields, s, ["network"]) }
+        client_copy(mut fields, s, ["handshake"], false)
+        if s.get_view("ended") is .Some(.Bool { .. }) { client_copy(mut fields, s, ["ended"]) }
+    }
+    if s.get_view("roster") is .Some(r) && r is .Object { .. } {
+        let _ = fields.insert("roster", r.encode())
+        if !lobby {
+            if !client_flag(c, "spectator") && r.get_view("seats") is .Some(.List { items }) {
+                let id = client_raw(c, "client")
+                for i in 0u64..items.len() {
+                    if client_raw(items[i], "client") == id {
+                        let ready = client_flag(items[i], "ready")
+                        let _ = fields.insert("ready", "${ready}")
+                        break
+                    }
+                }
+            } else { let _ = fields.insert("ready", "false") }
+        }
+        client_copy(mut fields, r, ["successor"])
+    }
+    sorted_raw_json_map(fields)
+}
+priv fn room_initial(v: std.json.Value) -> str {
+    let s = client_row(v, "initial")
+    let handshake = client_row(s, "handshake")
+    if client_text(s, "protocol") != "engine-local-v1" || client_number(handshake, "tickRate") != 60.0 {
+        return room_error("Unsupported peer protocol")
+    }
+    let projected = client_text(s, "mode") == "projected" || client_text(handshake, "mode") == "projected"
+    let binary = client_flag(v, "binary", projected)
+    let role = client_text(s, "role")
+    if role == "" { role = if client_has(s, "seat") { "player" } else { "spectator" } }
+    let observer = role == "spectator"
+    let fields = pe_codec.SortedMap.new<str>()
+    let _ = fields.insert("mode", if projected { "\"projected\"" } else { "\"lockstep\"" })
+    let _ = fields.insert("role", json_str_lit(role))
+    let _ = fields.insert("spectator", "${observer}")
+    let _ = fields.insert("name", room_name(s, "name", client_raw(s, "client")))
+    let _ = fields.insert("seat", client_raw(s, "seat"))
+    let _ = fields.insert("sequence", client_raw(s, "next"))
+    let _ = fields.insert("shard", client_raw(s, "shard"))
+    client_copy(mut fields, s, ["handshake", "client", "slot", "generation", "network", "maxPrediction"])
+    let owned = client_raw(v, "owner")
+    let slot = client_row(s, "slot")
+    if owned == "null" && slot.get_view("entities") is .Some(.List { items }) && items.len() != 0u64 {
+        owned = items[0u64].encode()
+    }
+    let again = binary && !client_flag(v, "requested")
+    let predict = projected && !observer
+    let local = client_raw(s, "next", "1")
+    let out = "{\"binary\":${binary},\"fields\":${sorted_raw_json_map(fields)},\"local\":${local}"
+    out.push(",\"predict\":${predict},\"owned\":${owned},\"again\":${again}}")
+    out
+}
+priv fn room_intent(v: std.json.Value, c: std.json.Value) -> str {
+    let observer = client_flag(c, "spectator")
+    let reserved = client_flag(c, "disconnected")
+    let authorize = client_flag(c, "authorize")
+    let action = client_text(v, "method")
+    if action == "disconnect" {
+        if observer { return room_error("Spectators cannot reserve a player seat.") }
+        if reserved { return room_error("The seat is already reserved.") }
+    }
+    if action == "rejoin" {
+        if observer { return room_error("Spectators cannot renew a player seat.") }
+        if !reserved { return room_error("The seat is still connected.") }
+        if !authorize { return room_error("This transport cannot renew a seat.") }
+    }
+    if action == "ready" && observer { return room_error("Spectators cannot mark ready.") }
+    if (action == "ready" || action == "sync") && reserved { return room_error("Reconnect this seat first.") }
+    if action == "leave_spectator" && !observer { return room_error("Only spectators can leave spectator mode.") }
+    if action == "lobby_claim" {
+        if !observer { return room_error("Already seated as a player.") }
+        if !authorize { return room_error("This transport cannot promote a spectator.") }
+    }
+    let row = pe_codec.SortedMap.new<str>()
+    let _ = row.insert("op", json_str_lit(action))
+    if action == "rejoin" {
+        client_copy(mut row, c, ["handshake"])
+        client_copy(mut row, v, ["attempt"])
+    } else if action == "lobby_claim" {
+        client_copy(mut row, c, ["handshake"])
+        if client_text(c, "name") != "" { client_copy(mut row, c, ["name"]) }
+        room_identity(mut row, v)
+    } else if action == "ready" { client_copy(mut row, v, ["ready"]) }
+    sorted_raw_json_map(row)
+}
+priv fn room_moved(v: std.json.Value, c: std.json.Value) -> str {
+    let a = client_row(v, "accepted")
+    let target = client_row(v, "target")
+    if !client_flag(a, "accepted") || client_text(a, "invitation") == "" { return room_error("Destination shard rejected handoff") }
+    let base = client_max(client_count(target, "nextSeq"), client_count(a, "nextSeq"))
+    let fields = pe_codec.SortedMap.new<str>()
+    let _ = fields.insert("shard", client_raw(a, "shard", client_raw(target, "shard")))
+    let _ = fields.insert("sequence", "${base}")
+    client_copy(mut fields, a, ["seat", "generation"])
+    if client_text(a, "network") != "" { client_copy(mut fields, a, ["network"]) }
+    if playback_positive(a, "ackSeq", true) is .Some(n) {
+        let ack = client_max(n, client_count(c, "ack"))
+        let _ = fields.insert("ack", "${ack}")
+    }
+    let local = client_max(base, client_count(c, "local"))
+    let invitation = client_raw(a, "invitation")
+    "{\"fields\":${sorted_raw_json_map(fields)},\"local\":${local},\"invitation\":${invitation}}"
+}
+priv fn room_orders(v: std.json.Value, next: u64, indices: bool, controller: bool) -> Vec<str> {
+    let rows = Vec.new<str>()
+    for key in ["pending", "predicted"] {
+        if key == "predicted" && (indices || !rows.is_empty()) { break }
+        if v.get_view(key) is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                let p = items[i]
+                if key == "pending" && (!client_has(p, "sequence") || client_count(p, "sequence") < next) { continue }
+                if indices { rows.push("${i}"); continue }
+                let row = pe_codec.SortedMap.new<str>()
+                let _ = row.insert("op", "\"input\"")
+                client_copy(mut row, p, ["condition"])
+                if controller { let _ = row.insert("input", client_raw(p, "input", "{}")) }
+                else { client_copy(mut row, p, ["command"]) }
+                rows.push(sorted_raw_json_map(row))
+            }
+        }
+    }
+    rows
+}
+priv fn room_handoff(v: std.json.Value, c: std.json.Value, controller: bool) -> str {
+    let target = client_row(v, "target")
+    let replay = room_orders(v, client_count(target, "nextSeq"), false, controller)
+    let request = pe_codec.SortedMap.new<str>()
+    let _ = request.insert("op", "\"handoff_accept\"")
+    client_copy(mut request, target, ["handoffToken"])
+    client_copy(mut request, c, ["handshake"])
+    client_copy(mut request, v, ["attempt"])
+    "{\"request\":${sorted_raw_json_map(request)},\"replay\":${client_array(replay.view_of())}}"
+}
+priv fn room_cursor(v: std.json.Value) -> str {
+    let msg = pe_codec.SortedMap.new<str>()
+    let _ = msg.insert("op", "\"sync\"")
+    client_copy(mut msg, v, ["handshake"])
+    if client_flag(v, "binary") { let _ = msg.insert("binaryDelta", "true") }
+    if !client_flag(v, "full") {
+        let _ = msg.insert("after", client_raw(v, "tick"))
+        client_copy(mut msg, v, ["digest"])
+    }
+    sorted_raw_json_map(msg)
+}
+priv fn room_description(v: std.json.Value) -> str {
+    let fields = pe_codec.SortedMap.new<str>()
+    let game = client_row(v, "game")
+    client_copy(mut fields, game, ["name", "description", "id"])
+    client_copy(mut fields, client_row(game, "play"), ["audio", "controls"])
+    let cameras = Vec.new<str>()
+    let visible = std.Map.new<str, bool>()
+    let limited = false
+    if v.get_view("ids") is .Some(.List { items }) {
+        limited = true
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value } { let _ = visible.insert(value.clone(), true) }
+        }
+    }
+    if v.get_view("entities") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let actor = items[i]
+            let id = client_text(actor, "id")
+            if limited && visible.lookup(id) is .None { continue }
+            let .Some(comp) = actor.get_view("components") else { continue }
+            if !client_has(comp, "Camera") { continue }
+            let row = pe_codec.SortedMap.new<str>()
+            let _ = row.insert("eye", client_raw(client_row(comp, "Transform"), "translation"))
+            client_copy(mut row, client_row(comp, "Camera"), ["target", "fov"])
+            cameras.push("[${json_str_lit(id)},${sorted_raw_json_map(row)}]")
+        }
+    }
+    let _ = fields.insert("cameras", client_array(cameras.view_of()))
+    sorted_raw_json_map(fields)
+}
+
+priv fn room_push(c: std.json.Value, s: std.json.Value) -> str {
+    let kind = client_text(s, "kind")
+    let redirect = client_flag(c, "redirect")
+    if kind == "migrate" && redirect && client_raw(c, "network") == client_raw(s, "network") { return "\"migrate\"" }
+    if kind == "handoff" && redirect && !client_flag(c, "handoff") { return "\"handoff\"" }
+    if kind == "handoff" || kind == "migrate" { return "\"ignore\"" }
+    if kind == "hotpatch" { return "\"patch\"" }
+    if kind == "hotpatch_rollback" { return "\"rollback\"" }
+    if client_flag(c, "disconnected") { return "\"ignore\"" }
+    "\"apply\""
+}
+priv fn room_connect(v: std.json.Value) -> str {
+    let binary = client_flag(v, "binary") || client_text(client_row(v, "handshake"), "mode") == "projected"
+    let n = client_number(v, "timeout")
+    let timeout = if n > 0.0 { n.min(600000.0) } else { 150000.0 }
+    let socket = client_text(v, "transport") == "ws" || client_text(v, "url") != ""
+    let request = pe_codec.SortedMap.new<str>()
+    let _ = request.insert("op", "\"sync\"")
+    client_copy(mut request, v, ["handshake"])
+    if binary { let _ = request.insert("binaryDelta", "true") }
+    let out = "{\"request\":${sorted_raw_json_map(request)},\"binary\":${binary}"
+    out.push(",\"timeout\":${pe_codec.fmt_f64_shortest(timeout)},\"socket\":${socket}}")
+    out
+}
+priv fn room_resent(v: std.json.Value, c: std.json.Value) -> str {
+    let a = client_row(v, "accepted")
+    let attempt = client_count(v, "sequence")
+    let at = playback_positive(a, "requestedTick", true)
+    if client_flag(v, "strict") && (client_number(a, "sequence", -1.0) != attempt.to_f64() || at is .None) {
+        return room_error("Invalid proposal receipt")
+    }
+    let seq = client_max(client_count(a, "sequence"), attempt) + 1u64
+    let local = client_max(client_count(c, "local"), seq)
+    let requested = client_max(client_count(c, "requested"), at ?? 0u64)
+    "{\"sequence\":${seq},\"local\":${local},\"requested\":${requested}}"
+}
+fn client_room(v: std.json.Value) -> str {
+    let op = client_text(v, "op")
+    if op == "lobby" { return room_lobby(v) }
+    if op == "initial" { return room_initial(v) }
+    if op == "cursor" { return room_cursor(v) }
+    if op == "connect" { return room_connect(v) }
+    if op == "description" { return room_description(v) }
+    if op == "retry" {
+        if client_flag(v, "closed") || !client_flag(v, "retryable") { return "\"fail\"" }
+        if client_count(v, "turn") == 0u64 { return "\"retry\"" }
+        if client_flag(v, "successor") && client_flag(v, "redirect") && !client_flag(v, "migrating") { return "\"migrate\"" }
+        return "\"fail\""
+    }
+    if op == "down" {
+        let down = !client_flag(v, "closed") && !client_flag(v, "reserved") && !client_flag(v, "migrating") && client_flag(v, "successor")
+        return "${down}"
+    }
+    if op == "pending" {
+        let orders = room_orders(v, client_count(v, "next"), true, false)
+        return client_array(orders.view_of())
+    }
+    let c = client_row(v, "context")
+    let s = client_row(v, "info")
+    let controller = client_flag(c, "controller") || client_text(c, "mode") == "projected"
+    if op == "intent" { return room_intent(v, c) }
+    if op == "roster" { return room_roster(c, s, client_flag(v, "lobby")) }
+    if op == "moved" { return room_moved(v, c) }
+    if op == "handoff" { return room_handoff(v, c, controller) }
+    if op == "push" { return room_push(c, s) }
+    if op == "renew" {
+        if client_raw(s, "client") != client_raw(c, "client") || client_raw(s, "seat") != client_raw(c, "seat")
+            || client_count(s, "generation") != client_count(c, "generation") + 1u64 {
+            return room_error("The host did not restore the original seat.")
+        }
+        let reply = pe_codec.SortedMap.new<str>()
+        client_copy(mut reply, s, ["generation", "invitation"])
+        return sorted_raw_json_map(reply)
+    }
+    if op == "claim" {
+        let fields = pe_codec.SortedMap.new<str>()
+        let _ = fields.insert("role", "\"player\"")
+        let _ = fields.insert("spectator", "false")
+        let _ = fields.insert("ready", "false")
+        let _ = fields.insert("name", room_name(s, "name", client_raw(s, "client")))
+        client_copy(mut fields, s, ["client", "seat", "generation"])
+        return sorted_raw_json_map(fields)
+    }
+    if op == "seat" {
+        let fields = pe_codec.SortedMap.new<str>()
+        let _ = fields.insert("sequence", client_raw(s, "next"))
+        client_copy(mut fields, s, ["slot", "ownership", "status", "maxPrediction", "ack"])
+        return sorted_raw_json_map(fields)
+    }
+    if op == "migrated" {
+        let reserved = client_flag(c, "disconnected")
+        let kind = client_text(client_row(v, "message"), "op")
+        let action = "resend"
+        if reserved { action = "reserved" }
+        else if kind == "sync" || kind == "input" { action = kind.clone() }
+        else if kind == "" { action = "empty" }
+        let retry = reserved && client_has(v, "message")
+        return "{\"action\":\"${action}\",\"retry\":${retry}}"
+    }
+    if op == "resent" { return room_resent(v, c) }
+    if op == "resend" {
+        let row = pe_codec.SortedMap.new<str>()
+        let _ = row.insert("op", "\"input\"")
+        client_copy(mut row, c, ["sequence"])
+        let key = if controller { "input" } else { "command" }
+        client_copy(mut row, client_row(v, "proposal"), ["condition", key])
+        client_copy(mut row, v, ["tick"])
+        return sorted_raw_json_map(row)
+    }
+    room_error("Unknown multiplayer room operation")
+}

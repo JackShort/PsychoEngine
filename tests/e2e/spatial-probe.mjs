@@ -8,9 +8,10 @@ import {pathToFileURL} from 'node:url'
 const app = resolve(process.argv[2] || 'target/client')
 const {Game,SoundProbe,initSync} = await import(pathToFileURL(resolve(app,'player.js')))
 initSync({module:readFileSync(resolve(app,'player_bg.wasm'))})
-const rules = resolve(app,'orders.psbc')
+const rules = resolve(app,'orders.venom')
 const blank = {
-  game:{schema:1,id:'hall',name:'Hall',scene:'main',seed:1,tickLimit:4000,terrain:{form:'flat',water:'dry'},
+  scripts:{hall:''},
+  game:{schema:1,id:'hall',name:'Hall',rules:'hall',scene:'main',seed:1,tickLimit:4000,terrain:{form:'flat',water:'dry'},
     environment:{},play:{state:{},physics:{}}},
   scene:{schema:1,scene:'main',entities:[
     {id:'camera',name:'Eye',components:{Transform:{translation:[0,2,6]},Camera:{target:[0,2,0],fov:45}}}

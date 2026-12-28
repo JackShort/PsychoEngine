@@ -146,6 +146,14 @@ pub fn encode_wav_pcm16_rate(interleaved: [f32], rate: u32) -> Result<EncodedWav
 /// channel count and sample rate so loop boundaries never lose a frame.
 /// Matches `crates/desktop/src/audio/mixer.rs::decode_pcm`.
 pub fn decode_pcm(bytes: [u8], max_bytes: u64, max_seconds: u64) -> Result<Clip, str> {
+    let left = if max_bytes == 0u64 { 18446744073709551615u64 } else { max_bytes }
+    let seconds = if max_seconds == 0u64 { 1.0e30f64 } else { max_seconds.to_f64() }
+    decode_pcm_with_limits(bytes, left, seconds)
+}
+
+/// Explicit allowances include zero. Check frames at the recording rate
+/// before allocating samples. A fractional second is a valid manifest limit.
+pub fn decode_pcm_with_limits(bytes: [u8], max_bytes: u64, max_seconds: f64) -> Result<Clip, str> {
     if bytes.len() < 12u64 {
         return .Err("Invalid PCM size or budget")
     }
@@ -207,12 +215,13 @@ pub fn decode_pcm(bytes: [u8], max_bytes: u64, max_seconds: u64) -> Result<Clip,
     if frames < 1u64 {
         return .Err("Invalid PCM frame count")
     }
-    if max_seconds > 0u64 && frames > max_seconds * rate {
-        return .Err("PCM duration exceeds budget")
+    let seconds = frames.to_f64() / rate.to_f64()
+    if seconds > max_seconds {
+        return .Err("Audio budget exceeded: ${seconds} seconds, limit ${max_seconds} (raise the audio limits in game.budgets.assets)")
     }
     let decoded_bytes = frames * channels * 4u64
-    if max_bytes > 0u64 && decoded_bytes > max_bytes {
-        return .Err("PCM decoded bytes exceed budget")
+    if decoded_bytes > max_bytes {
+        return .Err("Audio budget exceeded: ${decoded_bytes} decoded bytes, ${max_bytes} left (raise the audio limits in game.budgets.assets)")
     }
     let total_samples = frames * channels
     let data = Vec.with_capacity<f32>(total_samples)

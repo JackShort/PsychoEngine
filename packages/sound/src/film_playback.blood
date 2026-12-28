@@ -1,0 +1,354 @@
+/// Edited takes use the same Conductor, Mixer and DeviceBank as a play session.
+/// A take arrives already cut to film time. Queue its commands in sample order
+/// before each 128-frame quantum, including changes between simulation ticks.
+namespace sound
+
+priv const FILM_RANGE: str = "invalid PCM range or listener"
+priv const FILM_STEP: u64 = 128u64
+priv const FILM_KEY: u64 = 4294967296u64
+
+priv struct FilmRide {
+    voice: u64
+    until: u64
+    next: u64
+    keys: Vec<f64>
+    index: u64 = 0u64
+}
+
+struct FilmTrack {
+    first: u64
+    end: u64
+    done: u64 = 0u64
+    tick: u64 = 0u64
+    lens: SoundScene
+    stem: str
+    // Stable numeric order by sample and source row. At a tie the listener
+    // precedes starts and a start precedes its first measured obstruction.
+    order: Vec<u64>
+    rows: Vec<std.json.Value>
+    lenses: u64
+    events: u64
+    next: u64 = 0u64
+    voices: u64 = 0u64
+    paths: Option<u64> = .None
+    rides: Vec<FilmRide>
+    peak: f64 = 0.0f64
+    power: f64 = 0.0f64
+    clipped: u64 = 0u64
+}
+
+fn film_overlay(config: std.json.Value, film: std.json.Value) -> std.json.Value {
+    let overlay = sound_part(film,"audio")
+    if overlay is .Null { return config.clone() }
+    let base = io_merge(config,overlay,false)
+    let out = std.json.object()
+    for key in ["cues","graphs"] {
+        if overlay.get_view(key) is .Some(_) {
+            out.push(key,io_merge(sound_part(config,key),sound_part(overlay,key),false))
+        }
+    }
+    io_merge(base,out.finish(),false)
+}
+
+priv fn FilmTrack.append(mut t: FilmTrack, at: u64, v: std.json.Value) {
+    t.order.push(at*FILM_KEY+t.rows.len())
+    t.rows.push(v.clone())
+}
+
+priv fn film_scene(key: std.json.Value) -> SoundScene {
+    let v=std.json.object()
+    v.push("camera",key)
+    let scene=playback_scene(v.finish())
+    scene.gains=[1.0f64;6]
+    scene.tension=sound_number(key,"tension") ?? 0.0f64
+    scene
+}
+
+fn FilmTrack.read(v: std.json.Value, plan: SoundPlan, rate: u64) -> Result<FilmTrack,str> {
+    let count=io_cap(v,"samples",0u64)
+    let offset=io_cap(v,"offset",MAX_IO)
+    let total=count+offset
+    if count==0u64 || total>48000u64*600u64 || rate!=48000u64 {return .Err(FILM_RANGE)}
+    let .List {items:listeners}=sound_part(v,"listeners") else {return .Err(FILM_RANGE)}
+    if listeners.len()==0u64 {return .Err(FILM_RANGE)}
+    if plan.music.file is .None && !plan.music.preset.is_empty() && score(plan.music.preset) is .None {
+        return .Err("unknown score ${plan.music.preset}")
+    }
+    for i in 0u64..plan.ambient.len() {
+        let a=plan.ambient[i]
+        if a.file is .None && !a.preset.is_empty() && texture(a.preset).is_empty() {
+            return .Err("unknown ambient ${a.preset}")
+        }
+    }
+    let stem=sound_text(v,"stem") ?? "mix"
+    if stem.is_empty() {stem="mix"}
+    if stem!="mix" {
+        if stem!="music" && stem!="ambient" && stem!="effects" && stem!="dialogue" && stem!="ui" {
+            return .Err("unknown audio bus ${stem}")
+        }
+    }
+    let t=FilmTrack {
+        first:GUARD_SAMPLES+offset, end:GUARD_SAMPLES+total, stem:stem.clone()
+        lens:film_scene(listeners[0u64]), order:Vec.new<u64>(), rows:Vec.new<std.json.Value>()
+        lenses:0u64, events:0u64, rides:Vec.new<FilmRide>()
+    }
+    if io_cap(listeners[0u64],"sample",MAX_IO)>0u64 {t.append(0u64,listeners[0u64])}
+    for i in 0u64..listeners.len() {
+        let at=io_cap(listeners[i],"sample",MAX_IO)
+        if at==MAX_IO {return .Err(FILM_RANGE)}
+        if at<total {t.append(at,listeners[i])}
+    }
+    t.lenses=t.rows.len()
+    let seen=std.Map.new<str,u64>()
+    if sound_part(v,"events") is .List {items} {
+        for i in 0u64..items.len() {
+            let e=items[i]
+            let .Some(id)=sound_text(e,"id") else {return .Err("missing audio event identity")}
+            if seen.lookup(id) is .Some(_) {return .Err("duplicate audio event ${id}")}
+            let _=seen.insert(id.clone(),i)
+            let at=io_cap(e,"sample",MAX_IO)
+            if at>=total {return .Err("cue out of bounds ${id}")}
+            if !(sound_part(e,"cursor") is .Null) {
+                let end=io_cap(e,"untilSample",MAX_IO)
+                if end<=at || end>total {return .Err("invalid cursor interval ${id}")}
+            }
+            t.append(at,e)
+        }
+    }
+    t.events=t.rows.len()
+    if sound_part(v,"acoustics") is .List {items} {
+        t.paths=.Some(items.len())
+        if items.len()>0u64 && !plan.graph_mix.spatial {return .Err("acoustics require a graphMix.spatial stream")}
+        for i in 0u64..items.len() {
+            let row=items[i]
+            let at=io_cap(row,"sample",MAX_IO)
+            let .List {items:coefficients}=sound_part(row,"obstruction") else {return .Err("invalid acoustics row")}
+            if at>=total || sound_text(row,"voice") is .None || coefficients.len()!=4u64 {
+                return .Err("invalid acoustics row")
+            }
+            t.append(at,row)
+        }
+    }
+    if sound_part(v,"rooms") is .List {items} {
+        for i in 0u64..items.len() {
+            let at=io_cap(items[i],"sample",MAX_IO)
+            if at==MAX_IO {return .Err("invalid rooms row")}
+            if at<total {t.append(at,items[i])}
+        }
+    }
+    t.order.sort()
+    .Ok(move t)
+}
+
+fn FilmTrack.packet(t: FilmTrack) -> str {
+    let count=io_small(8192u64,t.end-t.done)
+    let skip=if t.first>t.done {io_small(count,t.first-t.done)} else {0u64}
+    "{\"count\":${count},\"skip\":${skip},\"done\":${t.done+count},\"total\":${t.end}}"
+}
+
+priv fn FilmTrack.level(t: FilmTrack, lens: std.json.Value, bus: u64) -> f32 {
+    let gains=sound_part(lens,"gains")
+    if bus==5u64 {return (sound_number(gains,"master") ?? 0.82f64).to_f32()}
+    let names=["music","ambient","effects","dialogue","ui"]
+    if t.stem!="mix" && t.stem!=names[bus] {return 0.0f32}
+    (sound_number(gains,names[bus]) ?? 1.0f64).to_f32()
+}
+
+priv fn FilmTrack.levels(t: FilmTrack, mut m: Mixer, at: u64, index: u64) {
+    let ramp:Option<u64> = .None
+    for i in index+1u64..t.order.len() {
+        let slot=t.order[i]%FILM_KEY
+        if slot<t.lenses {
+            if !sound_says(t.rows[slot],"cut") {ramp=.Some(i)}
+            break
+        }
+    }
+    let buses:[Bus;5]=[.Music,.Ambient,.Effects,.Dialogue,.Ui]
+    for i in 0u64..6u64 {
+        let knob=if i==5u64 {Knob.Master} else {Knob.Level {bus:buses[i]}}
+        let level=t.level(t.rows[t.order[index]%FILM_KEY],i)
+        m.turn(knob,at,Turn.Set {level})
+        if ramp is .Some(k) {
+            let end=GUARD_SAMPLES+t.order[k]/FILM_KEY
+            let target=t.level(t.rows[t.order[k]%FILM_KEY],i)
+            m.turn(knob,at,Turn.Line {level:target,end})
+        }
+    }
+}
+
+priv fn FilmTrack.cursor(mut t:FilmTrack,mut s:Playback,at:u64,e:std.json.Value) -> Result<(),str> {
+    let cursor=sound_part(e,"cursor")
+    let .Some(name)=sound_text(cursor,"instance") else {return .Err("missing cursor instance")}
+    let rows=std.json.object()
+    rows.push(name,cursor)
+    let named=io_cursors(rows.finish())
+    if named.len()!=1u64 || !s.conductor.start_named(named[0u64],at.to_f64()/48000.0f64) {return .Err("unresolved cursor cue")}
+    // A film interval already has a fixed end. It must not be retired by
+    // the live named-sound snapshot on the next simulation tick.
+    s.conductor.followers.truncate(s.conductor.followers.len()-1u64)
+    let id=s.conductor.next_id-1u64
+    let _=s.mixer.obey(mut s.conductor.orders)
+    let until=GUARD_SAMPLES+io_cap(e,"untilSample",0u64)
+    let .Some(index)=s.mixer.place_of(id) else {return .Err("missing cursor voice")}
+    for i in 0u64..s.mixer.voices[index].sources.len() {
+        s.mixer.voices[index].sources[i].stop=.Some(until)
+    }
+    if sound_part(e,"rates") is .List {items} && items.len()>0u64 {
+        let keys=Vec.with_capacity<f64>(items.len())
+        for i in 0u64..items.len() {
+            let rate=items[i].as_f64() ?? 0.0f64
+            if rate<=0.0f64 {return .Err("invalid cursor rate")}
+            keys.push(rate)
+        }
+        t.rides.push(FilmRide {voice:id,until,next:(at/FILM_STEP+1u64)*FILM_STEP,keys:move keys})
+    }
+    .Ok(())
+}
+
+priv fn FilmTrack.event(mut t:FilmTrack,mut s:Playback,at:u64,row:u64) -> Result<(),str> {
+    let e=t.rows[row]
+    if !(sound_part(e,"cursor") is .Null) {
+        let copy=e.clone()
+        t.cursor(mut s,at,copy)?
+        t.voices+=1u64
+        return .Ok(())
+    }
+    let .Some(ask)=SoundAsk.read(e.encode()) else {return .Err("invalid sound event")}
+    let age=io_cap(e,"sourceElapsed",0u64)
+    if age>4294967295u64 {return .Err("invalid graph offset")}
+    let start=at+(ask.shape.offset ?? 0u64)
+    if !s.mixer.stream.device.is_empty() {s.mixer.stream.device[0u64].film_age=age}
+    if ask.shape.control {
+        s.conductor.handle_control(ask,start.to_f64()/48000.0f64)
+    } else {
+        let before=s.conductor.counts.scheduled
+        s.conductor.resumed_age=age.to_u32()
+        s.conductor.play_at(ask,.Some(s.conductor.tick.to_i64()),at.to_f64()/48000.0f64)
+        s.conductor.resumed_age=0u32
+        if s.conductor.counts.scheduled!=before+1u64 {return .Err("unresolved cue ${ask.cue} at sample ${at-GUARD_SAMPLES}")}
+        let played=s.conductor.history[s.conductor.history.len()-1u64]
+        let observed=frame_at(played.time,48000.0f64)
+        let drift=if observed>start {observed-start} else {start-observed}
+        if drift>1u64 {return .Err("cue drift ${ask.cue}")}
+        if drift>(s.conductor.max_drift_samples ?? 0u64) {s.conductor.max_drift_samples=.Some(drift)}
+        t.voices+=1u64
+    }
+    let _=s.mixer.obey(mut s.conductor.orders)
+    if !s.mixer.stream.device.is_empty() {s.mixer.stream.device[0u64].film_age=0u64}
+    .Ok(())
+}
+
+priv fn FilmTrack.due(mut t:FilmTrack,mut s:Playback,end:u64) -> Result<(),str> {
+    while true {
+        let sample=if t.next<t.order.len() {io_small(t.tick,t.order[t.next]/FILM_KEY)} else {t.tick}
+        let at=sample+GUARD_SAMPLES
+        if at>=end {break}
+        if sample==t.tick {t.tick+=SAMPLES_PER_TICK}
+        let from=t.next
+        while t.next<t.order.len() && t.order[t.next]/FILM_KEY==sample {t.next+=1u64}
+        let cut=false
+        if !s.mixer.stream.device.is_empty() {s.mixer.stream.device[0u64].film_at=at}
+        for i in from..t.next {
+            let index=t.order[i]%FILM_KEY
+            if index>=t.lenses {break}
+            t.lens=film_scene(t.rows[index])
+            cut=t.lens.listener_cut
+            t.levels(mut s.mixer, at, i)
+        }
+        for i in from..t.next {
+            let index=t.order[i]%FILM_KEY
+            if index>=t.events {s.conductor.place_room(t.rows[index])}
+        }
+        let ended=s.mixer.take_ended()
+        s.conductor.look(s.mixer.frame,s.mixer.frame,ended.view_of())
+        let empty:[SoundNews;0]=[]
+        s.conductor.tick_offline((sample/SAMPLES_PER_TICK).to_u32(),at,t.lens,empty,cut)
+        t.lens.listener_cut=false
+        let _=s.mixer.obey(mut s.conductor.orders)
+        let paths=Vec.new<std.json.Value>()
+        for i in from..t.next {
+            let index=t.order[i]%FILM_KEY
+            if index<t.lenses {continue}
+            if index<t.events {t.event(mut s,at,index)?}
+            else {paths.push(t.rows[index].clone())}
+        }
+        if !paths.is_empty() {
+            s.conductor.measurements(std.json.Value.List {items:move paths.items})
+            let _=s.mixer.obey(mut s.conductor.orders)
+        }
+        if !s.mixer.stream.device.is_empty() {
+            s.mixer.stream.device[0u64].film_at=0u64
+            let error=s.mixer.stream.device[0u64].error
+            if !error.is_empty() {return .Err("stream mix: ${error}")}
+        }
+    }
+    .Ok(())
+}
+
+priv fn FilmTrack.rates(mut t: FilmTrack, mut m: Mixer) {
+    let keep=0u64
+    for i in 0u64..t.rides.len() {
+        if t.done>=t.rides[i].until {continue}
+        if t.done>=t.rides[i].next {
+            let .Some(v)=m.place_of(t.rides[i].voice) else {continue}
+            let rate=t.rides[i].keys[t.rides[i].index]
+            for j in 0u64..m.voices[v].sources.len() {m.voices[v].sources[j].pitch=rate}
+            t.rides[i].index+=1u64
+            t.rides[i].next+=FILM_STEP
+            if t.rides[i].index==t.rides[i].keys.len() {continue}
+        }
+        if keep!=i {t.rides.swap(keep,i)}
+        keep+=1u64
+    }
+    t.rides.truncate(keep)
+}
+
+fn FilmTrack.render(mut t:FilmTrack,mut s:Playback,mut output:[f32]) -> Result<(),str> {
+    let frames=output.len()/2u64
+    let left=t.end-t.done
+    if frames>left || (frames!=left && frames%FILM_STEP!=0u64) {return .Err("invalid film packet")}
+    let pos=0u64
+    while pos<frames {
+        let n=io_small(FILM_STEP,frames-pos)
+        let end=t.done+n
+        t.due(mut s,end)?
+        t.rates(mut s.mixer)
+        s.mixer.render(mut output[2u64*pos..2u64*(pos+n)],2u64)
+        let skip=if t.done<t.first {io_small(n,t.first-t.done)} else {0u64}
+        for i in 2u64*(pos+skip)..2u64*(pos+n) {
+            let v=std.f64.abs(output[i].to_f64())
+            if !std.f64.is_finite(v) {return .Err("nonfinite PCM output")}
+            if v>t.peak {t.peak=v}
+            t.power+=v*v
+            if v>1.0f64 {t.clipped+=1u64}
+        }
+        pos+=n
+        t.done=end
+    }
+    .Ok(())
+}
+
+fn FilmTrack.report(t:FilmTrack,s:Playback,mut j:SoundJson) {
+    let samples=t.end-t.first
+    j.raw("{\"rate\":48000,\"channels\":2,\"layout\":\"L R\",\"bits\":16,\"samples\":");j.u64_val(samples)
+    j.raw(",\"offset\":");j.u64_val(t.first-GUARD_SAMPLES)
+    j.raw(",\"peak\":");j.f64_val(t.peak)
+    j.raw(",\"rms\":");j.f64_val(std.f64.sqrt(t.power/(samples*2u64).to_f64()))
+    j.raw(",\"clipped\":");j.u64_val(t.clipped)
+    j.raw(",\"beats\":");j.u64_val(s.conductor.beat)
+    j.raw(",\"voices\":");j.u64_val(t.voices)
+    j.raw(",\"maxDriftSamples\":");j.u64_val(s.conductor.max_drift_samples ?? 0u64)
+    j.raw(",\"stem\":");j.str_val(t.stem)
+    j.raw(",\"files\":[")
+    for i in 0u64..s.conductor.plan.files.len() {
+        if i>0u64 {j.raw(",")}
+        j.str_val(s.conductor.plan.files[i])
+    }
+    j.raw("],\"continuous\":")
+    if s.mixer.stream.device.is_empty() {j.raw("null")} else {
+        let d=s.mixer.stream.device[0u64]
+        j.raw(d.stream.report_json(d.bank))
+    }
+    if t.paths is .Some(n) {j.raw(",\"acoustics\":");j.u64_val(n)}
+    j.raw("}")
+}

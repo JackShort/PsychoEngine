@@ -1,0 +1,106 @@
+/// Sound commands that survive suspension or a seek. A named graph owns only
+/// its latest start, spatial state and measurement, never its earlier releases.
+namespace sound
+
+priv struct Sustained {
+    request: SoundAsk
+    since: i64
+    path: std.json.Value = .Null
+}
+
+fn Conductor.keep_graph(mut c: Conductor, ask: SoundAsk, tick: i64) {
+    if c.offline || c.resuming || c.plan.graph_plans.is_empty() { return }
+    if !ask.parameter.is_empty() {
+        if find_parameter(c.plan.parameters.view_of(), ask.parameter) is .Some(k) &&
+            ask.param_value is .Some(v) && c.plan.parameters[k].accepts(v) {
+            for i in 0u64..c.settings.len() {
+                if c.settings[i].parameter == ask.parameter { c.settings[i] = ask.copied(); return }
+            }
+            c.settings.push(ask.copied())
+        }
+        return
+    }
+    if !ask.stop.is_empty() || !ask.move_id.is_empty() {
+        for i in 0u64..c.sustained.len() {
+            let name = c.sustained[i].request.instance
+            if name == ask.stop {
+                for k in i+1u64..c.sustained.len() { c.sustained.swap(k-1u64,k) }
+                c.sustained.truncate(c.sustained.len()-1u64)
+                return
+            }
+            if name == ask.move_id {
+                c.sustained[i].request.shape.at = ask.shape.at
+                c.sustained[i].request.velocity = ask.velocity
+                return
+            }
+        }
+        return
+    }
+    let .Some(bi) = c.plan.find_graph_binding(ask.cue) else {return}
+    let .Some(pi) = c.plan.find_graph_plan(c.plan.graph_bindings[bi].graph) else {return}
+    if !c.plan.graph_plans[pi].continuous {return}
+    let request = ask.copied()
+    if request.instance.is_empty() { request.instance = request.cue.clone() }
+    for i in 0u64..c.sustained.len() {
+        if c.sustained[i].request.instance == request.instance {
+            c.sustained[i] = Sustained {request:move request,since:tick}
+            return
+        }
+    }
+    if c.sustained.len() >= MAX_VOICES {
+        for i in 1u64..c.sustained.len() { c.sustained.swap(i-1u64,i) }
+        c.sustained.truncate(c.sustained.len()-1u64)
+    }
+    c.sustained.push(Sustained {request:move request,since:tick})
+}
+
+fn Conductor.keep_paths(mut c: Conductor, rows: buf<std.json.Value>) {
+    if c.offline || c.resuming {return}
+    for i in 0u64..rows.len() {
+        let .Some(name) = sound_text(rows[i],"voice") else {continue}
+        for k in 0u64..c.sustained.len() {
+            if c.sustained[k].request.voice_name == name {
+                c.sustained[k].path = rows[i].clone()
+                break
+            }
+        }
+    }
+}
+
+fn Conductor.recall_graphs(mut c: Conductor, rows: [SoundNews]) {
+    for i in 0u64..rows.len() {
+        let e = rows[i]
+        if e.tick > c.tick.to_i64() { continue }
+        let ask = SoundAsk.new("")
+        if e.kind == "audio" {
+            let .Some(a) = SoundAsk.read(e.detail) else {continue}
+            ask = move a
+        } else if c.plan.event(e.kind) is .Some(k) {
+            ask = c.plan.events[k].ask.copied()
+        } else { continue }
+        if !e.voice.is_empty() { ask.voice_name = e.voice.clone() }
+        c.keep_graph(ask,e.tick)
+    }
+}
+
+fn Conductor.restore_graphs(mut c: Conductor) {
+    if !c.usable() || c.offline || c.resuming {return}
+    c.resuming = true
+    let at = c.frame.to_f64()/c.rate + 0.002f64
+    for i in 0u64..c.settings.len() {
+        let param = c.settings[i].copied()
+        c.handle_control(param,at)
+    }
+    let paths = Vec.new<std.json.Value>()
+    for i in 0u64..c.sustained.len() {
+        let ask = c.sustained[i].request.copied()
+        let age = c.tick.to_i64() - c.sustained[i].since
+        let frames = if age > 0i64 {age.to_u64() * 800u64} else {0u64}
+        c.resumed_age = if frames>4294967295u64 {4294967295u32} else {frames.to_u32()}
+        c.play_at(ask,.None,at)
+        if !(c.sustained[i].path is .Null) {paths.push(c.sustained[i].path.clone())}
+    }
+    if !paths.is_empty() { c.orders.stream_op(StreamOp.Paths {rows:std.json.Value.List {items:move paths.items}}) }
+    c.resumed_age = 0u32
+    c.resuming = false
+}

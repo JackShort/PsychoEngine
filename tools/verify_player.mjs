@@ -1,7 +1,7 @@
 // Verify a self-contained public export. No authoring process or engine source.
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
-import { existsSync, readFileSync } from "node:fs"
+import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 
@@ -19,7 +19,7 @@ assert.deepEqual(Object.keys(gameData.play.plugins).sort(), packages)
 const { initSync, Game } = await import(pathToFileURL(resolve(directory,"player.js")).href)
 initSync({ module: wasm })
 const ticks = Number(count)
-const orders = existsSync(resolve(directory, "orders.venom")) ? read("orders.venom") : read("orders.psbc")
+const orders = read("orders.venom")
 const game = new Game(world, orders)
 try {
   game.advance(ticks)

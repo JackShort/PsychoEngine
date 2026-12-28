@@ -2293,3 +2293,143 @@ pub fn bank_mix_render(mut b: GraphBank, request_json: str) -> Result<BankMixOut
         clipped: levels.clipped, samples, scheduled: jobs.len(), dropped: drops.len()
     })
 }
+
+/// The live mixer and the standalone bank advance the same acoustic graph.
+/// The conductor resolves cue gain, pitch and bus once, before submitting a
+/// typed order. Spatial filters, diffraction and room returns have one owner.
+pub struct DeviceBank {
+    /// Exact time of the film command within this device quantum.
+    film_at: u64 = 0u64
+    film_age: u64 = 0u64
+    pub bank: GraphBank
+    pub stream: BankStream
+    pub error: str = ""
+}
+
+pub fn DeviceBank.new(move bank: GraphBank) -> DeviceBank {
+    let stream = BankStream.new(bank)
+    DeviceBank { bank: move bank, stream: move stream }
+}
+
+fn device_position(p: [f64; 3]) -> [f32; 3] {
+    [p[0u64].to_f32(), p[1u64].to_f32(), p[2u64].to_f32()]
+}
+
+fn device_listener(ear: Ear, velocity: [f32; 3], cut: bool, now: u64) -> SpatialKey {
+    let key = SpatialKey.default_key()
+    key.sample = now
+    key.cut = cut
+    key.eye = bv3_arr(device_position(ear.eye))
+    key.velocity = .Some(bv3_arr(velocity))
+    key.forward = bv3_arr(device_position(ear.target)).sub(key.eye).try_norm() ?? key.forward
+    let pole = if std.f32.abs(key.forward.y) > 0.99995f32 {
+        bv3(0.0f32, 0.0f32, -1.0f32)
+    } else { bv3(0.0f32, 1.0f32, 0.0f32) }
+    if ear.up is .Some(up) {
+        let proposed = bv3_arr(device_position(up))
+        if key.forward.cross(proposed).len_sq() > 1e-10f32 { pole = proposed.norm() }
+    }
+    let right = key.forward.cross(pole).norm()
+    let rot = bank_from_angle(ear.roll.to_f32())
+    key.side = right.mul(rot[0u64]).add(right.cross(key.forward).mul(rot[1u64]))
+    key
+}
+
+// A positional start can be scheduled a few samples ahead of the current
+// packet. Its first measurement must land at the same sample, after the
+// start. Subsequent measurements follow the current device cursor.
+fn BankStream.measure_at(s: BankStream, target: StreamTarget) -> u64 {
+    for i in 0u64..s.pending_cmd.len() {
+        if s.pending_cmd[i] is .Start { cmd } {
+            let hit = match target {
+                .Voice { id } => match cmd.voice { .Some(v) => id == v, .None => false }
+                .Instance { id } => cmd.instance == id
+            }
+            if hit && s.pending_at[i] > s.cursor { return s.pending_at[i] }
+        }
+    }
+    s.cursor
+}
+
+pub fn DeviceBank.accept(mut d: DeviceBank, move op: StreamOp) -> Result<(), str> {
+    let now = if d.film_at > d.stream.cursor { d.film_at } else { d.stream.cursor }
+    match move op {
+        .Start { graph, instance, voice_name, bus, gain, pitch, priority, range, at, velocity, start_sample, elapsed } => {
+            let .Some(pi) = d.bank.find_plan(graph) else { return .Err("Unknown live graph ${graph}") }
+            let .Some(bi) = d.bank.find_binding(graph) else { return .Err("Missing binding for graph ${graph}") }
+            let binding = d.bank.bindings[bi].clone_binding()
+            binding.bus = bus
+            binding.gain = gain
+            binding.pitch = pitch
+            binding.range = range
+            binding.priority = priority
+            let clip_idx: Option<u64> = .None
+            if d.bank.plans[pi].continuous {
+                d.bank.require_plan_samples(pi)?
+            } else {
+                clip_idx = .Some(d.bank.ensure_clip(graph)?)
+            }
+            let voice: Option<str> = if voice_name.is_empty() { .None } else { .Some(move voice_name) }
+            let loc: Option<[f32; 3]> = match at { .Some(p) => .Some(device_position(p)), .None => .None }
+            d.stream.push_pending(start_sample, StreamCmd.Start { cmd: StreamStartCmd {
+                binding: move binding, plan_idx: pi, instance: move instance, voice: move voice
+                at: loc, velocity: bv3_arr(velocity), clip_idx, elapsed
+                live_cost: d.bank.plans[pi].live_cost, delay_frames: d.bank.plans[pi].delay_frames
+            } })
+        }
+        .Listener { ear, velocity, cut } => {
+            d.stream.push_pending(now, StreamCmd.Listener { key: device_listener(ear, velocity, cut, now) })
+        }
+        .Stop { instance, at_sample } => {
+            d.stream.push_pending(at_sample, StreamCmd.Stop { instance: move instance })
+        }
+        .Move { instance, at, velocity, at_sample } => {
+            let loc: Option<Bv3> = match at { .Some(p) => .Some(bv3_arr(device_position(p))), .None => .None }
+            d.stream.push_pending(at_sample, StreamCmd.Move { instance: move instance, at: loc, velocity: bv3_arr(velocity) })
+        }
+        .SetParam { name, value, at_sample } => {
+            let .Some(slot) = find_parameter(d.bank.parameters.view_of(), name) else { return .Err("Unknown live parameter ${name}") }
+            if !d.bank.parameters[slot].accepts(value) { return .Err("Live parameter out of range") }
+            d.stream.push_pending(at_sample, StreamCmd.Set { slot, target: value, elapsed: d.film_age })
+        }
+        .Obstruct { target, gain, cutoff_hz } => {
+            let voice = StreamTarget.Voice { id: move target }
+            let at = d.stream.measure_at(voice)
+            d.stream.push_pending(at, StreamCmd.Obstruct { target: move voice, row: [gain, cutoff_hz, gain, cutoff_hz], diff: .None })
+        }
+        .Paths { rows: list } => {
+            let .List { items: rows } = list else { return .Err("Expected acoustic measurements") }
+            for i in 0u64..rows.len() {
+                let row = rows[i]
+                if sound_part(row, "obstruction") is .Null && sound_part(row, "rooms") is .Null { continue }
+                let (_, cmd) = d.stream.parse_event_at(mut d.bank, row, now)?
+                let at = match cmd {
+                    .Obstruct { target, .. } => if d.film_at>0u64 { now } else { d.stream.measure_at(target) }
+                    .Rooms { .. } => now
+                    _ => return .Err("Expected an acoustic path")
+                }
+                d.stream.push_pending(at, move cmd)
+            }
+        }
+        .Reset => {
+            d.stream = BankStream.new(d.bank)
+            d.stream.cursor = now
+        }
+        _ => return .Err("Cannot replace an active device graph")
+    }
+    .Ok(())
+}
+
+pub fn DeviceBank.frame(mut d: DeviceBank, mut dry: [f32], mut placed: [f32]) {
+    match move d.stream.frame_split(d.bank) {
+        .Ok(pair) => {
+            for b in 0u64..5u64 {
+                for ch in 0u64..2u64 {
+                    dry[2u64*b+ch] = pair.0[b][ch]
+                    placed[2u64*b+ch] = pair.1[b][ch]
+                }
+            }
+        }
+        .Err(e) => { d.error = move e }
+    }
+}

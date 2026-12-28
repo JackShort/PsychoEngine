@@ -114,6 +114,10 @@ For a host that already owns a Wasm Game instance, `import {gameControls} from '
 
 ## Sequence playback
 
+The stock web player includes sequence playback. For a custom web player, include `cinema` in `--plugins` when building the export. Players built without it report that sequence playback is unavailable.
+
+Sequence parameter tracks appear in `sample.params`. Read this field to present an authored value at the current frame. Seeking and stepping leave the game's parameter state unchanged. The Venom player's `Game.params()` returns game values directly, while the Rust player also reports parameter metadata and trigger counts. A sample's `triggers` array reports sequence crossings on both players.
+
 Pass one request object to `await player.sequence(request)`. Wasm owns the sequence clock, interpolation and event evaluation. The SDK translates requests to these methods.
 
 | Request | Game method | Result |
@@ -150,6 +154,8 @@ While loaded, the sequence owns the simulation even during a pause or after reac
 In a mount, the worker automatically steps a playing sequence once per scheduled draw, using elapsed time multiplied by the host speed. For manual stepping, set `player.setSpeed(0)`, keep the sequence playing, and call `step` with the desired delta. The direct `gameControls(game)` adapter always leaves scheduling to the caller. Use `seek` for exact positioning while paused. Supply either seconds or a frame, never both.
 
 Status contains the current `sample` when loaded, and as `subtitle` the [line](cutscenes.md#subtitles) of the frame. It is a text, one for each language, or null. The page draws it. Samples include track values and arrays of `cues`, `markers` and `triggers`. Mounted hosts receive `onEvent({type:'sequence', frame, seconds, cues, markers, triggers, finished})` when a step crosses events or finishes playback. Seeking and reading status do not dispatch these events. The host decides how to present cues.
+
+A loop includes the destination frame and excludes the starting frame. When a step crosses frame zero, each event list follows playback order, including in reverse. Events sharing a frame keep their authored order. Each authored row appears at most once per step, even if a large step spans multiple revolutions. For example, with markers at frames 0, 1, 4 and 9 in a ten-frame loop, a forward step from 8.5 to 1.5 reports 9, 0 and 1. A reverse step from 1.5 to 8.5 reports 1, 0 and 9 unless the destination shot mutes reverse events.
 
 ## Verification
 

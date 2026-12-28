@@ -1,0 +1,407 @@
+/// Reversible source replacement for the active game desk. The temporary
+/// bank has its own sources. The device still has one output and limiter.
+namespace sound
+
+struct Audition {
+    owner: str
+    info: std.json.Value
+    desks: Vec<Conductor>
+    origin: f64
+    prior: u64 = 0u64
+}
+
+struct AuditionRoute {
+    cue: str
+    pending: Vec<(SoundAsk,Option<i64>,f64)>
+}
+
+fn Conductor.send_to_preview(mut c: Conductor, ask: SoundAsk, tick: Option<i64>, when: f64) {
+    if std.mem.replace(mut c.route,.None) is .Some(r) {
+        r.pending.push((ask.copied(),tick,when))
+        c.route=.Some(move r)
+    }
+}
+
+priv fn Conductor.silence_cue(mut c: Conductor, mut m: Mixer, cue: str) {
+    let ids=Vec.new<u64>()
+    for i in 0u64..c.voice_names.len() {
+        if c.voice_names[i].1==cue {
+            let id=c.voice_names[i].0
+            ids.push(id)
+            m.remove(id)
+        }
+    }
+    c.look(m.frame,m.frame,ids.view_of())
+}
+
+priv fn Conductor.sync_device(mut c: Conductor, mut m: Mixer) {
+    let ended=m.take_ended()
+    c.look(m.frame,m.frame,ended.view_of())
+}
+
+fn Playback.audition_report(s:Playback,mut j:SoundJson) {
+    j.raw(",\"tapBuses\":[\"master\",\"music\",\"ambient\",\"effects\",\"dialogue\",\"ui\"]")
+    let names=["music","ambient","effects","dialogue","ui"]
+    j.raw(",\"voiceRows\":[")
+    for i in 0u64..s.mixer.voices.len() {
+        if i>0u64 {j.raw(",")}
+        let v=s.mixer.voices[i]
+        j.raw("{\"name\":"); j.str_val(s.conductor.voice_name(v.id,v.bus))
+        j.raw(",\"bus\":"); j.str_val(names[v.bus.index()])
+        j.raw(",\"gain\":"); j.f32_val(v.gain.value)
+        j.raw(",\"pan\":")
+        if v.placed {j.f32_val(v.pan.value)} else {j.raw("null")}
+        j.raw(",\"layers\":"); j.u64_val(v.sources.len())
+        j.raw("}")
+    }
+    j.raw("]")
+    j.raw(",\"tick\":"); j.u32_val(s.tick)
+    j.raw(",\"phase\":")
+    j.str_val(if s.paused is .Some(_) {"paused"} else {match s.phase {
+        .Playing => "playing"
+        .Replay => "replay"
+        .Over => "result"
+        .Paused => "paused"
+        .Menu => "menu"
+    }})
+    if s.preview is .Some(p) {
+        j.raw(",\"preview\":"); j.raw(p.info.encode())
+        if !s.guest.is_empty() && !s.guest[0u64].stream.device.is_empty() {
+            let live=s.guest[0u64].stream.device[0u64]
+            j.raw(",\"previewStream\":"); j.raw(live.stream.report_json(live.bank))
+        }
+    }
+}
+
+fn Playback.follow_preview(mut s:Playback,v:std.json.Value,flush:bool) {
+    let .Some(p)=std.mem.replace(mut s.preview,.None) else {return}
+    if !p.desks.is_empty() {
+        p.desks[0u64].sync_device(mut s.guest[0u64])
+        let op=sound_text(v,"op") ?? ""
+        if op=="state" {
+            let scene=playback_scene(sound_part(v,"state"))
+            let news=Vec.new<SoundNews>()
+            p.desks[0u64].measured_state(s.tick,scene,news.view_of(),sound_says(v,"jump"),sound_part(v,"acoustics"))
+        } else if op=="scene" && flush && s.paused is .None {
+            p.desks[0u64].scene(s.phase,s.tick)
+        } else if op=="suspend" && s.paused is .None {
+            p.desks[0u64].suspend()
+        } else if op=="resume" && s.paused is .None {
+            p.desks[0u64].resume()
+        }
+        if p.desks[0u64].prefs.on!=s.prefs.on {p.desks[0u64].set_prefs(s.prefs)}
+        if std.mem.replace(mut s.conductor.route,.None) is .Some(r) {
+            for i in 0u64..r.pending.len() {
+                let ask=r.pending[i].0
+                let at=std.f64.max(0.0f64,r.pending[i].2-p.origin)
+                if ask.shape.control {p.desks[0u64].handle_control(ask,at)}
+                else {p.desks[0u64].play_at(ask,r.pending[i].1,at)}
+            }
+            r.pending.clear()
+            s.conductor.route=.Some(move r)
+        }
+        p.desks[0u64].captions.clear()
+        let _=s.guest[0u64].obey(mut p.desks[0u64].orders)
+    }
+    s.preview=.Some(move p)
+}
+
+priv fn Playback.preview_recording(mut s:Playback,mut p:Audition,cue:str,id:str,raw:[u8]) -> Result<(),str> {
+    let .Some(ci)=s.conductor.plan.find(cue) else {return .Err("A WAV preview needs an existing WAV cue")}
+    let .Some(prior)=s.conductor.plan.cues[ci].shape.file else {return .Err("A WAV preview needs an existing WAV cue")}
+    if s.conductor.plan.find_graph_binding(cue) is .Some(_) {return .Err("A WAV preview needs an existing WAV cue")}
+    for i in 0u64..s.conductor.plan.files.len() {
+        if s.conductor.plan.files[i]==id {return .Err("Preview identity collision")}
+    }
+    let limit=io_cap(s.limits,"decodedBytes",MAX_IO)
+    if limit<=s.decoded || raw.len()>io_small(limit-s.decoded,io_cap(s.limits,"fileBytes",MAX_IO)) {
+        return .Err("Preview source exceeds decode budget")
+    }
+    let clip=decode_pcm(raw,limit-s.decoded,io_cap(s.limits,"seconds",0u64))?
+    let pcm=sound_part(p.info,"pcm")
+    if io_cap(pcm,"frames",0u64)!=clip.frames || io_cap(pcm,"channels",0u64)!=clip.channels ||
+       io_cap(pcm,"sampleRate",0u64).to_f64()!=clip.rate {
+        return .Err("Preview source clock mismatch")
+    }
+    let extra=std.json.object()
+    extra.push("prior",std.json.Value.Str {value:s.conductor.plan.files[prior].clone()})
+    extra.push("rate",sound_part(pcm,"sampleRate"))
+    extra.push("decodedFrames",sound_part(pcm,"frames"))
+    p.info=io_merge(p.info,extra.finish(),false)
+    p.prior=prior
+    s.conductor.silence_cue(mut s.mixer,cue)
+    let index=s.conductor.plan.files.len()
+    s.conductor.plan.files.push(id.clone())
+    s.conductor.plan.cues[ci].shape.file=.Some(index)
+    let rec=Recording {clip:s.mixer.clips.len(),frames:clip.frames,rate:clip.rate}
+    s.conductor.recordings.push(.Some(rec))
+    s.conductor.loaded_pcm.push((id.clone(),clip.channels,clip.frames,clip.rate.to_u64()))
+    s.mixer.clips.push(move clip)
+    .Ok(())
+}
+
+priv fn Playback.preview_bank(mut s:Playback,mut p:Audition,cue:str,v:std.json.Value,raw:[u8]) -> Result<(),str> {
+    let .Some(bi)=s.conductor.plan.find_graph_binding(cue) else {return .Err("A graph preview needs an existing graph cue")}
+    let bank=sound_part(v,"bank")
+    let id=sound_text(p.info,"graph") ?? ""
+    let node=sound_part(sound_part(bank,"graphs"),id)
+    if id.is_empty() || node is .Null || sound_text(sound_part(sound_part(bank,"cues"),cue),"graph")!=.Some(id) {
+        return .Err("Preview graph binding mismatch")
+    }
+    let j=SoundJson.with_capacity(512u64)
+    j.raw("{\"base\":"); j.raw(bank.encode())
+    j.raw(",\"rate\":"); j.u64_val(s.rate)
+    j.raw(",\"budgets\":"); j.raw(s.budgets.encode()); j.raw("}")
+    let next=Playback.open(j.into_str())?
+    let continuous=sound_says(node,"continuous")
+    if continuous {
+        for i in 0u64..next.conductor.plan.parameters.len() {
+            let param=next.conductor.plan.parameters[i]
+            let .Some(index)=find_parameter(s.conductor.plan.parameters.view_of(),param.name) else {
+                return .Err("Preview parameters require matching live declarations")
+            }
+            let live=s.conductor.plan.parameters[index]
+            if live.min!=param.min || live.max!=param.max {
+                return .Err("Preview parameters require matching live declarations")
+            }
+        }
+    }
+    if sound_part(v,"files") is .List {items} {
+        for i in 0u64..items.len() {
+            let key=sound_text(items[i],"file") ?? ""
+            let offset=io_cap(items[i],"offset",MAX_IO)
+            let count=io_cap(items[i],"bytes",MAX_IO)
+            if offset+count>raw.len() {return .Err("Incomplete sample")}
+            next.bind(key,raw[offset..offset+count])?
+        }
+    }
+    for i in 0u64..next.requests.len() {
+        if !next.requests[i].bound {return .Err("Missing preview recording")}
+    }
+    let _=next.begin()?
+    next.conductor.set_prefs(s.prefs)
+    next.conductor.scene(s.phase,s.tick)
+    let scene=SoundScene.new()
+    scene.ear=s.conductor.ear
+    let news=Vec.new<SoundNews>()
+    next.conductor.state(s.tick,scene,news.view_of(),false)
+    let _=next.mixer.obey(mut next.conductor.orders)
+    let extra=std.json.object()
+    extra.push("prior",std.json.Value.Str {value:s.conductor.plan.graph_bindings[bi].graph.clone()})
+    extra.push("continuous",std.json.Value.Bool {value:continuous})
+    extra.push("appliesTo",std.json.Value.Str {value:"new cue starts"})
+    p.info=io_merge(p.info,extra.finish(),false)
+    s.conductor.silence_cue(mut s.mixer,cue)
+    s.conductor.route=.Some(AuditionRoute {cue:cue.clone(),pending:Vec.new<(SoundAsk,Option<i64>,f64)>()})
+    p.desks.push(move next.conductor)
+    s.guest.push(move next.mixer)
+    .Ok(())
+}
+
+priv fn Playback.preview_begin(mut s:Playback,v:std.json.Value,raw:[u8]) -> Result<str,str> {
+    if s.preview is .Some(_) {return .Err("Restore the active audition before replacing another cue")}
+    let info=sound_part(v,"candidate")
+    let owner=sound_text(v,"attachment") ?? ""
+    let cue=sound_text(info,"cue") ?? ""
+    let id=sound_text(info,"preview") ?? ""
+    if owner.is_empty() || !is_sound_name(id) || !is_sound_name(cue) {return .Err("Missing audition identity")}
+    if raw.len()==0u64 || raw.len()>134217728u64 || io_cap(info,"bytes",0u64)!=raw.len() {
+        return .Err("Invalid preview size")
+    }
+    let kind=sound_text(info,"kind") ?? ""
+    let p=Audition {owner:owner.clone(),info:move info,desks:Vec.new<Conductor>(),origin:s.mixer.frame.to_f64()/s.rate.to_f64()}
+    if kind=="wav" {s.preview_recording(mut p,cue,id,raw)?}
+    else if kind=="graph" {s.preview_bank(mut p,cue,v,raw)?}
+    else {return .Err("Unsupported preview type")}
+    let answer=p.info.encode()
+    s.preview=.Some(move p)
+    .Ok(move answer)
+}
+
+priv fn Playback.preview_end(mut s:Playback,v:std.json.Value,detach:bool) -> Result<str,str> {
+    let owner=sound_text(v,"attachment") ?? ""
+    if !(s.preview is .Some(p) && p.owner==owner) {
+        if detach {return .Ok("null")}
+        return .Err("This attachment does not own an active audition")
+    }
+    let .Some(p)=std.mem.replace(mut s.preview,.None) else {return .Err("Missing audition")}
+    if !detach && sound_text(p.info,"preview")!=sound_text(v,"preview") {
+        s.preview=.Some(move p)
+        return .Err("Preview ID has changed")
+    }
+    if !s.guest.is_empty() {
+        s.conductor.route=.None
+        s.guest.clear()
+    } else {
+        let cue=sound_text(p.info,"cue") ?? ""
+        s.conductor.silence_cue(mut s.mixer,cue)
+        if s.conductor.plan.find(cue) is .Some(i) {s.conductor.plan.cues[i].shape.file=.Some(p.prior)}
+        s.conductor.plan.files.truncate(s.conductor.plan.files.len()-1u64)
+        s.conductor.recordings.truncate(s.conductor.recordings.len()-1u64)
+        s.conductor.loaded_pcm.truncate(s.conductor.loaded_pcm.len()-1u64)
+        s.mixer.clips.truncate(s.mixer.clips.len()-1u64)
+    }
+    .Ok(p.info.encode())
+}
+
+priv struct Trigger {
+    offset:u64
+    row:std.json.Value
+    guest:bool
+}
+
+priv fn Conductor.has_stream(c:Conductor) -> bool {
+    if c.plan.graph_mix.spatial {return true}
+    for i in 0u64..c.plan.graph_plans.len() {
+        if c.plan.graph_plans[i].continuous {return true}
+    }
+    false
+}
+
+/// Repetitions use the clock of the decoded file after both pitch factors.
+priv fn Conductor.trigger_seconds(c:Conductor,ask:SoundAsk) -> Result<Option<f64>,str> {
+    if c.plan.find_graph_binding(ask.cue) is .Some(_) {
+        if c.plan.is_continuous_cue(ask.cue) && ask.instance.is_empty() {
+            return .Err("Continuous DSP needs a stable instance")
+        }
+        return .Ok(.None)
+    }
+    let .Some(index)=c.plan.find(ask.cue) else {return .Err("Unknown cue ${ask.cue}")}
+    let shape=c.plan.cues[index].shape
+    let .Some(file)=shape.file else {return .Ok(.None)}
+    let .Some(rec)=c.recordings[file] else {return .Err("Cue is not decoded")}
+    .Ok(.Some(rec.seconds()/within(ask.shape.pitch*shape.pitch,0.22f64,4.0f64)))
+}
+
+priv fn Playback.triggers(s:Playback,v:std.json.Value,frames:u64) -> Result<Vec<Trigger>,str> {
+    let queue=Vec.new<Trigger>()
+    let .List {items}=sound_part(v,"events") else {return .Err("Expected audition events")}
+    for i in 0u64..items.len() {
+        let row=items[i]
+        let offset=io_cap(row,"offset",0u64)
+        let repeat=io_cap(row,"repeat",1u64)
+        if repeat<1u64 || repeat>8u64 {return .Err("Invalid repeat count")}
+        let .Some(ask)=SoundAsk.read(row.encode()) else {return .Err("Invalid audition event")}
+        let guest=false
+        let period:Option<f64> = .None
+        if !ask.cue.is_empty() {
+            if s.preview is .Some(p) && !p.desks.is_empty() && sound_text(p.info,"cue")==.Some(ask.cue.clone()) {
+                guest=true
+                period=p.desks[0u64].trigger_seconds(ask)?
+            } else {period=s.conductor.trigger_seconds(ask)?}
+        } else {
+            if !ask.parameter.is_empty() {
+                let .Some(slot)=find_parameter(s.conductor.plan.parameters.view_of(),ask.parameter) else {
+                    return .Err("Missing or out-of-range stream parameter")
+                }
+                if !(ask.param_value is .Some(x) && s.conductor.plan.parameters[slot].accepts(x)) {
+                    return .Err("Missing or out-of-range stream parameter")
+                }
+            } else if ask.stop.is_empty() {return .Err("Invalid control")}
+            let active=s.conductor.has_stream()
+            if s.preview is .Some(p) && !p.desks.is_empty() {active=active || p.desks[0u64].has_stream()}
+            if !active {return .Err("Continuous DSP is not active")}
+        }
+        if repeat>1u64 && period is .None {return .Err("Repeat requires a recorded WAV cue")}
+        for k in 0u64..repeat {
+            let at=offset+std.f64.round(k.to_f64()*(period ?? 0.0f64)*s.rate.to_f64()).to_u64()
+            if at>=frames || queue.len()>=1024u64 {return .Err("Expanded triggers exceed interval or event limit")}
+            let pos=queue.len()
+            queue.push(Trigger {offset:at,row:row.clone(),guest})
+            // Keep source order at a tie (e.g. stop and restart on one frame).
+            while pos>0u64 && queue[pos-1u64].offset>at {
+                queue.swap(pos,pos-1u64)
+                pos-=1u64
+            }
+        }
+    }
+    .Ok(move queue)
+}
+
+priv fn Conductor.issue(mut c:Conductor,mut m:Mixer,ask:SoundAsk,delay:u64) -> Option<u64> {
+    let t=(m.frame+delay).to_f64()/m.rate
+    if ask.shape.control {
+        c.handle_control(ask,t)
+        let _=m.obey(mut c.orders)
+        return .Some(delay)
+    }
+    let before=c.counts.scheduled
+    c.play_at(ask,.None,t)
+    let _=m.obey(mut c.orders)
+    if c.counts.scheduled==before {return .None}
+    if c.history.is_empty() {return .Some(delay)}
+    let when=std.f64.round(c.history[c.history.len()-1u64].time*m.rate).to_u64()
+    .Some(io_large(when,m.frame)-m.frame)
+}
+
+priv fn Playback.issue_guest(mut s:Playback,ask:SoundAsk,delay:u64) -> Option<u64> {
+    let .Some(p)=std.mem.replace(mut s.preview,.None) else {return .None}
+    let issued=p.desks[0u64].issue(mut s.guest[0u64],ask,delay)
+    s.preview=.Some(move p)
+    issued
+}
+
+priv fn Playback.schedule_audition(mut s:Playback,v:std.json.Value) -> Result<str,str> {
+    let now=io_cap(v,"now",0u64)
+    let horizon=io_cap(v,"device",now)+io_cap(v,"queued",0u64)
+    let rate=s.rate
+    let frames=io_cap(v,"frames",rate*8u64)
+    let start=io_cap(v,"start",io_large(now+rate/20u64,horizon+rate/100u64))
+    if frames==0u64 || frames>io_large(rate,48000u64)*600u64 || start+frames>now+io_large(rate,48000u64)*660u64 {
+        return .Err("Invalid game audio interval")
+    }
+    let events=s.triggers(v,frames)?
+    let earliest=io_large(now+(15u64*rate+999u64)/1000u64,horizon+(rate+499u64)/500u64)
+    if !events.is_empty() && (s.paused is .Some(_) || start+events[0u64].offset<earliest) {
+        return .Ok("{\"unavailable\":\"Earliest trigger needs 15 ms lead and must follow queued device samples\"}")
+    }
+    s.conductor.sync_device(mut s.mixer)
+    if !s.guest.is_empty() {s.follow_preview(std.json.Value.Null,false)}
+    let j=SoundJson.with_capacity(512u64)
+    j.raw("{\"scheduled\":[")
+    for i in 0u64..events.len() {
+        let e=events[i]
+        let sample=start+e.offset
+        let .Some(ask)=SoundAsk.read(e.row.encode()) else {return .Err("Invalid event")}
+        let delay=sample-horizon
+        let issued=if e.guest {s.issue_guest(ask,delay)} else {
+            s.conductor.issue(mut s.mixer,ask,delay)
+        }
+        if ask.shape.control && !s.guest.is_empty() {s.follow_preview(std.json.Value.Null,false)}
+        if i>0u64 {j.raw(",")}
+        j.raw("{")
+        if e.row is .Object {keys,values} {
+            for k in 0u64..keys.len() {
+                if keys[k]=="offset" || keys[k]=="repeat" {continue}
+                j.str_val(keys[k]); j.raw(":"); j.raw(values[k].encode()); j.raw(",")
+            }
+        }
+        j.raw("\"offset\":"); j.u64_val(e.offset)
+        j.raw(",\"sample\":"); j.u64_val(sample)
+        j.raw(",\"accepted\":"); j.bool_val(issued is .Some(_))
+        j.raw(",\"scheduledSample\":")
+        if issued is .Some(at) {j.u64_val(horizon+at)} else {j.raw("null")}
+        j.raw("}")
+    }
+    j.raw("],\"captions\":[")
+    for i in 0u64..s.conductor.captions.len() {
+        if i>0u64 {j.raw(",")}
+        let line=s.conductor.captions[i]
+        j.raw("["); j.raw(line.json); j.raw(","); j.f64_val(line.ms); j.raw("]")
+    }
+    s.conductor.captions.clear()
+    j.raw("]}")
+    .Ok(j.into_str())
+}
+
+/// The attachment host supplies verified bytes. There is no access to paths.
+pub fn Playback.audition(mut s:Playback,text:str,raw:[u8]) -> Result<str,str> {
+    if !s.started {return .Err("Sound player is not ready")}
+    if s.film is .Some(_) || s.clip is .Some(_) {return .Err("Offline transport is active")}
+    let v=std.json.Value.parse(text) catch {std.json.Bad {..} => return .Err("Invalid audition operation")}
+    let op=sound_text(v,"op") ?? ""
+    if op=="preview" {return s.preview_begin(v,raw)}
+    if op=="detach" || op=="restore" {return s.preview_end(v,op=="detach")}
+    if op=="schedule" {return s.schedule_audition(v)}
+    .Err("Unknown audition operation")
+}

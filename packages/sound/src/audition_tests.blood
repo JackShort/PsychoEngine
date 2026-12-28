@@ -1,0 +1,35 @@
+/// Metering must never introduce a second render or change frame boundaries.
+namespace sound
+
+test "Playback audition routes a scheduled desktop cue to the correct dry bus" {
+    let spec=r#"{"base":{"cues":{"note":{"preset":"ping","bus":"ui"}}},"rate":44100}"#
+    let .Ok(a)=Playback.open(spec) else {assert false;return}
+    let .Ok(b)=Playback.open(spec) else {assert false;return}
+    let start=r#"{"op":"scene","phase":"playing","tick":4}"#
+    let issue=r#"{"op":"schedule","device":50,"queued":128,"now":80,"start":1420,"frames":4096,"events":[{"cue":"note","offset":35}]}"#
+    let none=Vec.new<u8>()
+    assert a.begin() is .Ok(_)
+    assert b.begin() is .Ok(_)
+    assert a.control(start) is .Ok(_)
+    assert b.control(start) is .Ok(_)
+    assert a.audition(issue,none.view_of()) is .Ok(_)
+    assert b.audition(issue,none.view_of()) is .Ok(_)
+    let stereo=Vec.filled<f32>(8192u64,0.0f32)
+    assert a.render(4096u32,mut stereo.view_of_mut()) is .Ok(_)
+    let tapped=Vec.filled<f32>(49152u64,0.0f32)
+    assert b.render_tap(31u32,mut tapped.items.slice_mut(0u64,372u64)) is .Ok(_)
+    assert b.render_tap(4065u32,mut tapped.items.slice_mut(372u64,49152u64)) is .Ok(_)
+    let heard=false
+    for i in 0u64..4096u64 {
+        for side in 0u64..2u64 {
+            assert tapped[i*12u64+side]==stereo[i*2u64+side]
+            for bus in 1u64..5u64 {assert tapped[i*12u64+bus*2u64+side]==0.0f32}
+            if tapped[i*12u64+10u64+side]!=0.0f32 {
+                assert i>=1277u64
+                heard=true
+            }
+        }
+    }
+    assert heard
+    assert b.audition(r#"{"op":"schedule","events":[{"cue":"absent"}]}"#,none.view_of()) is .Err(_)
+}

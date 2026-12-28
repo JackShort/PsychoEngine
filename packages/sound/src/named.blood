@@ -3,7 +3,6 @@
 /// where in its recording each one is. The player only follows: it plays what the last picture names, so a
 /// load, a jump or a pause needs no order of its own.
 ///
-/// A name whose cue is a sound graph is not heard yet.
 namespace sound
 
 /// A named sound as the game has it after a tick
@@ -54,12 +53,17 @@ struct Follower {
     offset: f64
     /// Music steps back for it.
     ducks: bool
+    drift: f64 = 0.0f64
 }
 
 /// A named sound without a voice, because more important ones have them all
 struct Waiting {
     name: str
     generation: u32
+    cue: str
+    sample: u64
+    tick: u32
+    priority: f64
 }
 
 /// The named sounds as they are after the tick that comes next with `state`. Without this call there are none.
@@ -120,7 +124,10 @@ fn Conductor.follow_named(mut c: Conductor) {
         let i = order[k]
         waits[i] = true
         if !was_waiting(before.view_of(), rows[i]) { c.counts.parked += 1u64 }
-        c.waiting.push(Waiting { name: rows[i].name.clone(), generation: rows[i].state.generation })
+        c.waiting.push(Waiting {
+            name: rows[i].name.clone(), generation: rows[i].state.generation
+            cue: rows[i].cue.clone(), sample: rows[i].state.sample, tick: rows[i].state.tick, priority: ranks[i]
+        })
     }
     let f = 0u64
     let last = 0u64
@@ -158,7 +165,8 @@ priv fn Conductor.is_in_step(mut c: Conductor, f: u64, row: NamedSound, now: f64
         heard -= length * std.f64.round(heard / length)
         moved -= length * std.f64.round(moved / length)
     }
-    if std.f64.abs(moved) * b.source_rate.to_f64() < 0.5f64 && std.f64.abs(heard / a.speed) < 1.0f64 / 30.0f64 { return true }
+    c.followers[f].drift = heard / a.speed
+    if std.f64.abs(moved) * b.source_rate.to_f64() < 0.5f64 && std.f64.abs(c.followers[f].drift) < 1.0f64 / 30.0f64 { return true }
     c.counts.realigned += 1u64
     false
 }
@@ -205,13 +213,14 @@ fn Conductor.forget_silent(mut c: Conductor) {
 
 /// Lets a named sound be heard from where the game has it now.
 /// Supports both external recordings (`cues.<k>.file`) and compiled finite sound graphs.
-priv fn Conductor.start_named(mut c: Conductor, row: NamedSound, t: f64) -> bool {
+fn Conductor.start_named(mut c: Conductor, row: NamedSound, t: f64) -> bool {
     if !c.usable() { return false }
     let rec: Option<Recording> = .None
     let own_gain = 1.0f64
     let own_range = 20.0f64
     let own_ducks = false
     let is_recorded = true
+    let plan: Option<u64> = .None
 
     if c.plan.find(row.cue) is .Some(i) {
         let own = c.plan.cues[i].shape
@@ -226,6 +235,7 @@ priv fn Conductor.start_named(mut c: Conductor, row: NamedSound, t: f64) -> bool
             is_recorded = false
             if c.plan.find_graph_binding(row.cue) is .Some(bi) {
                 let bind = c.plan.graph_bindings[bi]
+                plan = c.plan.find_graph_plan(bind.graph)
                 own_gain = bind.gain.to_f64()
                 own_range = bind.range.to_f64()
                 own_ducks = bind.duck
@@ -261,7 +271,13 @@ priv fn Conductor.start_named(mut c: Conductor, row: NamedSound, t: f64) -> bool
     let ducks = bus == .Dialogue || own_ducks
     if ducks { c.duck(t, if s.looping { .None } else { .Some(t + (r.seconds() - offset) / s.speed) }) }
     c.counts.scheduled += 1u64
-    c.note(Played { cue: row.cue.clone(), bus, time: t, tick: s.tick.to_i64(), gain, pitch: s.speed, priority: wanted.priority, recorded: is_recorded })
+    c.note(Played {
+        cue: row.cue.clone(), bus, time: t, tick: s.tick.to_i64(), gain, pitch: s.speed
+        priority: wanted.priority, recorded: is_recorded, instance: row.name.clone(), graph_index: plan
+        start_cursor: .Some(CursorStart {
+            generation: s.generation, revision: s.revision, sample: s.sample, fraction: s.fraction
+        })
+    })
     c.followers.push(Follower { name: row.name.clone(), cue: row.cue.clone(), voice, began: s, start: t, offset, ducks })
     true
 }

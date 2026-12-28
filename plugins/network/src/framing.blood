@@ -405,16 +405,25 @@ pub struct BinaryMediaFrame {
     pub body: Vec<u8>
 }
 
-pub fn decode_binary_media(raw: [u8]) -> Option<BinaryMediaFrame> {
+pub struct MediaHeader {
+    pub req_id: u32
+    pub status: u16
+    pub offset: u64
+}
+pub fn media_header(raw: [u8], size: u64) -> Option<MediaHeader> {
     if raw.len() < 8u64 { return .None }
     let req_id = ((raw[0u64].to_u32()) << 24u32) | ((raw[1u64].to_u32()) << 16u32)
         | ((raw[2u64].to_u32()) << 8u32) | raw[3u64].to_u32()
     let status = ((raw[4u64].to_u16()) << 8u16) | raw[5u64].to_u16()
     let mlen = (((raw[6u64].to_u64()) << 8u64) | raw[7u64].to_u64())
-    if raw.len() < 8u64 + mlen { return .None }
-    let mime = utf8_from_slice(raw[8u64..(8u64 + mlen)]) catch { NetworkError { .. } => return .None }
-    let body = Vec.with_capacity<u8>(raw.len() - 8u64 - mlen)
-    push_bytes(mut body, raw[(8u64 + mlen)..raw.len()])
+    if size < 8u64 + mlen { return .None }
+    .Some(MediaHeader { req_id, status, offset: 8u64 + mlen })
+}
+pub fn decode_binary_media(raw: [u8]) -> Option<BinaryMediaFrame> {
+    let .Some(MediaHeader { req_id, status, offset }) = media_header(raw, raw.len()) else { return .None }
+    let mime = utf8_from_slice(raw[8u64..offset]) catch { NetworkError { .. } => return .None }
+    let body = Vec.with_capacity<u8>(raw.len() - offset)
+    push_bytes(mut body, raw[offset..raw.len()])
     .Some(BinaryMediaFrame { req_id, status, mime: move mime, body: move body })
 }
 

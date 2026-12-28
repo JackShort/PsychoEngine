@@ -1,0 +1,294 @@
+/// Seat-local state and the last two presented poses. The authoritative
+/// simulation remains on the server for projected multiplayer.
+namespace pe_network
+
+struct OrderedRows {
+    keys: Vec<str>
+    data: pe_codec.SortedMap<str>
+}
+priv fn OrderedRows.new() -> OrderedRows {
+    OrderedRows { keys: Vec.new<str>(), data: pe_codec.SortedMap.new<str>() }
+}
+priv fn OrderedRows.set(mut rows: OrderedRows, id: str, raw: str) {
+    if rows.data.insert(id.clone(), raw.clone()) is .None { rows.keys.push(id.clone()) }
+}
+priv fn OrderedRows.remove(mut rows: OrderedRows, snapshot: std.json.Value) {
+    if snapshot.get_view("removed") is .Some(.List { items }) && items.len() != 0u64 {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value } { let _ = rows.data.remove(value) }
+        }
+        let keep = Vec.new<str>()
+        for i in 0u64..rows.keys.len() {
+            if rows.data.contains(rows.keys[i]) { keep.push(rows.keys[i].clone()) }
+        }
+        rows.keys = move keep
+    }
+}
+priv fn OrderedRows.all(rows: OrderedRows, ids: bool) -> str {
+    let out = "["
+    for i in 0u64..rows.keys.len() {
+        if i != 0u64 { out.push(",") }
+        let key = rows.keys[i]
+        if ids { out.push(json_str_lit(key)) }
+        else if rows.data.get_view(key) is .Some(raw) { out.push(raw) }
+    }
+    out.push("]")
+    out
+}
+
+struct ReplicaView {
+    poses: OrderedRows
+    previous: pe_codec.SortedMap<str>
+    entities: OrderedRows
+    state: str = "null"
+    ended: bool = false
+    seen: std.Map<str, bool>
+}
+fn ReplicaView.new() -> ReplicaView {
+    ReplicaView {
+        poses: OrderedRows.new(), previous: pe_codec.SortedMap.new<str>(), entities: OrderedRows.new()
+        seen: std.Map.new<str, bool>()
+    }
+}
+fn client_copy(mut fields: pe_codec.SortedMap<str>, row: std.json.Value, names: [str], include_null: bool = true) {
+    for i in 0u64..names.len() {
+        let k = names[i]
+        if row.get_view(k) is .Some(value) && (include_null || !(value is .Null)) {
+            let _ = fields.insert(k.clone(), value.encode())
+        }
+    }
+}
+fn client_count(v: std.json.Value, key: str, fallback: u64 = 0u64) -> u64 {
+    client_number(v, key, fallback.to_f64()).max(0.0).to_u64()
+}
+priv fn same_peer(c: std.json.Value, s: std.json.Value, optional: bool) -> bool {
+    client_raw(c, "seat") == client_raw(s, "seat") && client_raw(c, "generation") == client_raw(s, "generation")
+        && ((optional && !client_has(s, "network")) || client_raw(c, "network") == client_raw(s, "network"))
+        && ((optional && !client_has(s, "client")) || client_raw(c, "client") == client_raw(s, "client"))
+}
+priv fn is_projected(c: std.json.Value, s: std.json.Value) -> bool {
+    client_text(c, "mode") == "projected" || client_text(s, "mode") == "projected" || client_flag(s, "projected")
+}
+fn client_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+priv fn peer_stamp(c: std.json.Value, s: std.json.Value) -> str {
+    let rebased = client_flag(c, "rebase")
+    let seq = client_count(s, "ackSeq", client_count(s, "lastAckSeq", client_count(s, "ack")))
+    let ack = if rebased { seq } else { client_max(seq, client_count(c, "ack")) }
+    let sequence = if rebased { client_count(s, "next", 1u64) } else { client_max(client_count(c, "sequence"), client_count(s, "next")) }
+    let local = client_max(client_count(c, "local"), sequence)
+    let requested = client_max(client_count(c, "requested"), client_count(s, "lastRequested"))
+    let fields = pe_codec.SortedMap.new<str>()
+    let _ = fields.insert("ack", "${ack}")
+    let _ = fields.insert("sequence", "${sequence}")
+    let _ = fields.insert("serverTick", client_raw(s, "serverTick", client_raw(s, "to")))
+    client_copy(mut fields, s, ["status", "clock", "ownership"])
+    if client_text(s, "name") != "" { let _ = fields.insert("name", client_raw(s, "name")) }
+    let pending = Vec.new<str>()
+    if c.get_view("pending") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i].as_f64() is .Some(n) && n <= ack.to_f64() { continue }
+            pending.push("${i}")
+        }
+    }
+    let out = "\"fields\":${sorted_raw_json_map(fields)},\"ack\":${seq},\"local\":${local}"
+    out.push(",\"requested\":${requested},\"pending\":${client_array(pending.view_of())}")
+    out
+}
+priv fn ReplicaView.actor(viewer: ReplicaView, v: std.json.Value) -> str {
+    let id = client_text(v, "id")
+    if id != "" && id == client_text(v, "owned") && client_flag(v, "initialized") { return "{\"predict\":true}" }
+    let .Some(now) = viewer.poses.data.get_view(id) else { return "null" }
+    let last = viewer.previous.get_cloned(id) ?? now.clone()
+    let a = PredictedPose.read(client_json(last))
+    let b = PredictedPose.read(client_json(now))
+    let t = client_number(v, "alpha", 1.0).max(0.0).min(1.0)
+    let at = a.at
+    for i in 0u64..3u64 { at[i] += (b.at[i] - a.at[i]) * t }
+    let dot = 0.0
+    for i in 0u64..4u64 { dot += a.rotation[i] * b.rotation[i] }
+    let sign = if dot < 0.0 { -1.0 } else { 1.0 }
+    let rot = a.rotation
+    let length = 0.0
+    for i in 0u64..4u64 {
+        rot[i] += (sign * b.rotation[i] - a.rotation[i]) * t
+        length += rot[i] * rot[i]
+    }
+    length = std.f64.sqrt(length)
+    if length > 0.0 { for i in 0u64..4u64 { rot[i] /= length } }
+    "{\"translation\":${pred_xyz(at)},\"rotation\":${pred_quat(rot)}}"
+}
+priv fn ReplicaView.hud(viewer: ReplicaView, v: std.json.Value) -> str {
+    let base = client_row(v, "hud")
+    let state = client_json(viewer.state)
+    if client_text(v, "mode") != "projected" || !(state is .Object { .. }) { return base.encode() }
+    let play = if state.get_view("play") is .Some(.Object { .. }) { client_row(state, "play") } else { state.clone() }
+    let local = client_row(base, "play")
+    let layer = pe_codec.SortedMap.new<str>()
+    client_overlay(mut layer, local, false)
+    client_overlay(mut layer, play, false)
+    if client_has(state, "camera") { let _ = layer.insert("camera", client_raw(state, "camera")) }
+    else if !client_has(play, "camera") { client_copy(mut layer, local, ["camera"]) }
+    let fields = pe_codec.SortedMap.new<str>()
+    client_overlay(mut fields, base, false)
+    let _ = fields.insert("play", sorted_raw_json_map(layer))
+    sorted_raw_json_map(fields)
+}
+priv fn peer_push(c: std.json.Value, s: std.json.Value) -> str {
+    if !same_peer(c, s, true) { return "{\"action\":\"ignore\"}" }
+    let tick = client_count(c, "tick")
+    let to = client_count(s, "to")
+    let projected = is_projected(c, s)
+    let delta = projected && !client_flag(s, "baseline")
+    let live = !projected && !client_has(s, "recording")
+    if delta && to < tick { return "{\"action\":\"ignore\"}" }
+    if (delta && to == tick) || (live && to <= tick) {
+        let fields = pe_codec.SortedMap.new<str>()
+        let server = client_max(client_count(c, "serverTick"), client_count(s, "serverTick"))
+        let _ = fields.insert("serverTick", "${server}")
+        client_copy(mut fields, s, ["clock", "status"], projected)
+        return "{\"action\":\"refresh\",\"fields\":${sorted_raw_json_map(fields)}}"
+    }
+    if live && client_count(s, "from") > tick { return "{\"action\":\"sync\"}" }
+    "{\"action\":\"apply\"}"
+}
+priv fn peer_binary(c: std.json.Value, f: std.json.Value) -> str {
+    let fields = pe_codec.SortedMap.new<str>()
+    if client_flag(f, "projected") { client_overlay(mut fields, f, false) }
+    else {
+        let changed = pe_codec.SortedMap.new<str>()
+        if f.get_view("entities") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                let e = items[i]
+                let at = client_raw(e, "at")
+                let rotation = client_raw(e, "rotation")
+                let _ = changed.insert(client_text(e, "id"), "{\"at\":${at},\"rotation\":${rotation}}")
+            }
+        }
+        let _ = fields.insert("changed", sorted_raw_json_map(changed))
+        let _ = fields.insert("commits", client_raw(f, "commits", "[]"))
+        let _ = fields.insert("removed", client_raw(f, "removed", "[]"))
+        let _ = fields.insert("clock", client_raw(f, "clock", client_raw(c, "clock")))
+        client_copy(mut fields, f, ["seat", "generation", "from", "to", "serverTick", "ack", "next", "digest"])
+    }
+    client_copy(mut fields, c, ["client", "network", "status", "ownership"])
+    sorted_raw_json_map(fields)
+}
+
+priv fn ReplicaView.entity(mut viewer: ReplicaView, e: std.json.Value) {
+    let id = client_text(e, "id")
+    let fields = pe_codec.SortedMap.new<str>()
+    if viewer.entities.data.get_view(id) is .Some(raw) { client_overlay(mut fields, client_json(raw), false) }
+    let keep = fields.get_cloned("components")
+    client_overlay(mut fields, e, false)
+    if !client_has(e, "components") && keep is .Some(old) { let _ = fields.insert("components", old.clone()) }
+    if fields.get_view("at") is .Some(at) && fields.get_view("rotation") is .Some(rot)
+        && at.starts_with("[") && rot.starts_with("[") {
+        viewer.poses.set(id, "{\"at\":${at},\"rotation\":${rot}}")
+    }
+    viewer.entities.set(id, sorted_raw_json_map(fields))
+}
+priv fn ReplicaView.project(mut viewer: ReplicaView, c: std.json.Value, s: std.json.Value, p: std.json.Value) -> Result<str, str> {
+    if !same_peer(c, s, true) { return .Err("The host returned a different seat or room.") }
+    let baseline = client_flag(s, "baseline")
+    let rewound = client_flag(s, "rewound")
+    if !baseline && !rewound && client_count(s, "to") < client_count(c, "tick") { return .Ok("null") }
+    viewer.previous = viewer.poses.data.clone()
+    if baseline { viewer.entities = OrderedRows.new(); viewer.poses = OrderedRows.new() }
+    if s.get_view("entities") is .Some(.List { items }) {
+        for i in 0u64..items.len() { viewer.entity(items[i]) }
+    }
+    viewer.poses.remove(s)
+    viewer.entities.remove(s)
+    if client_has(s, "state") {
+        viewer.state = client_raw(s, "state")
+        let state = client_json(viewer.state)
+        viewer.ended = viewer.ended || client_flag(state, "ended") || client_has(state, "result")
+    }
+    let rows = Vec.new<str>()
+    if s.get_view("events") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let e = items[i]
+            let id = client_text(e, "id")
+            let name = client_text(e, "kind")
+            if id == "" {
+                let tick = client_count(e, "tick")
+                let index = client_count(c, "events") + rows.len()
+                id = "${tick}:${name}:${index}"
+            }
+            if viewer.seen.lookup(id) is .Some(_) { continue }
+            let _ = viewer.seen.insert(id.clone(), true)
+            let tick = client_raw(e, "tick")
+            let detail = client_raw(e, "detail", "\"\"")
+            let event = "{\"tick\":${tick},\"kind\":${json_str_lit(name)},\"detail\":${detail}}"
+            rows.push("{\"id\":${json_str_lit(id)},\"event\":${event},\"recovered\":false}")
+        }
+    }
+    let tick = client_raw(s, "to")
+    let digest = client_text(s, "digest")
+    let work = if baseline { "baselines" } else { "commits" }
+    let out = "{${peer_stamp(c, s)},\"events\":${client_array(rows.view_of())},\"tick\":${tick}"
+    out.push(",\"digest\":${json_str_lit(digest)},\"ended\":${viewer.ended},\"work\":\"${work}\"")
+    if !(p is .Null) {
+        let id = client_text(p, "id")
+        out.push(",\"owned\":${json_str_lit(id)}")
+        if viewer.entities.data.get_view(id) is .Some(actor) && client_json(actor).get_view("at") is .Some(.List { .. }) {
+            let ready = client_flag(p, "ready")
+            let preserve = ready && client_flag(p, "preserve")
+            let reset = baseline && (!ready || preserve)
+            let force = client_flag(c, "rebase") || rewound
+            out.push(",\"motion\":{\"actor\":${actor},\"reset\":${reset},\"preserve\":${preserve},\"force\":${force}}")
+        }
+    }
+    out.push("}")
+    .Ok(move out)
+}
+priv fn ReplicaView.commit(mut viewer: ReplicaView, c: std.json.Value, s: std.json.Value) -> str {
+    let full = s.get_view("actors") is .Some(.Object { .. })
+    if full || client_count(s, "to") != client_count(s, "from") {
+        viewer.previous = viewer.poses.data.clone()
+        if full { viewer.poses = OrderedRows.new() }
+        let key = if full { "actors" } else { "changed" }
+        if s.get_view(key) is .Some(.Object { keys, values }) {
+            for i in 0u64..keys.len() { viewer.poses.set(keys[i], values[i].encode()) }
+        }
+        viewer.poses.remove(s)
+    }
+    "{${peer_stamp(c, s)}}"
+}
+priv fn ReplicaView.events(mut viewer: ReplicaView, v: std.json.Value) -> Result<str, str> {
+    let message = "Committed event count mismatch"
+    let .Some(.List { items: ids }) = v.get_view("ids") else { return .Err(message) }
+    let .Some(.List { items }) = v.get_view("events") else { return .Err(message) }
+    if ids.len() != items.len() { return .Err(message) }
+    let recovered = client_flag(v, "recovered")
+    let rows = Vec.new<str>()
+    for i in 0u64..ids.len() {
+        let .Str { value } = ids[i] else { return .Err(message) }
+        if viewer.seen.lookup(value) is .Some(_) { continue }
+        let _ = viewer.seen.insert(value.clone(), true)
+        rows.push("{\"id\":${ids[i].encode()},\"event\":${items[i].encode()},\"recovered\":${recovered}}")
+    }
+    let next = client_count(v, "start") + items.len()
+    .Ok("{\"next\":${next},\"rows\":${client_array(rows.view_of())}}")
+}
+fn ReplicaView.call(mut viewer: ReplicaView, op: str, v: std.json.Value) -> Result<str, str> {
+    if op == "hold" { viewer.previous = viewer.poses.data.clone(); return .Ok("null") }
+    if op == "actor" { return .Ok(viewer.actor(v)) }
+    if op == "replicated" { return .Ok(viewer.poses.all(true)) }
+    if op == "entities" { return .Ok(viewer.entities.all(false)) }
+    if op == "state" { return .Ok(viewer.state.clone()) }
+    if op == "hud" { return .Ok(viewer.hud(v)) }
+    if op == "events" { return viewer.events(v) }
+    let c = client_row(v, "context")
+    if op == "binary" { return .Ok(peer_binary(c, client_row(v, "frame"))) }
+    let s = client_row(v, "snapshot")
+    if op == "project" { return viewer.project(c, s, client_row(v, "predictor")) }
+    if op == "commit" { return .Ok(viewer.commit(c, s)) }
+    if op == "push" { return .Ok(peer_push(c, s)) }
+    if op == "gate" {
+        if is_projected(c, s) { return .Ok("\"project\"") }
+        if !same_peer(c, s, false) { return .Err("The host returned a different seat or room.") }
+        return .Ok("\"lockstep\"")
+    }
+    .Err("Unknown network view operation ${op}")
+}

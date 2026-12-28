@@ -1,0 +1,118 @@
+namespace sound
+
+test "Playback validates requests once and enforces preflight limits" {
+    let .Ok(player)=Playback.open(r#"{"base":{"music":{"file":"a"},"ambient":[{"file":"a"}],"cues":{"click":{"file":"b"}}},"limits":{"files":2,"fileBytes":8,"streamFileBytes":10}}"#) else {assert false;return}
+    assert player.requests_json()==r#"[{"id":"a","limit":10},{"id":"b","limit":10}]"#
+    let a=[0u8;11]
+    assert player.bind("c",a) is .Err(_)
+    assert player.bind("a",a) is .Err(_)
+    assert player.packet_size(2048u32,0u32)==0u32
+    assert player.packet_size(1280u32,1u32)>0u32
+    assert player.begin() is .Ok(_)
+    assert player.begin() is .Err(_)
+    assert Playback.open(r#"{"base":{"music":{"file":"../invalid"}}}"#) is .Err(_)
+}
+
+test "Playback places a voice at the same stereo sample across device packet sizes" {
+    let spec=r#"{"base":{"cues":{"a":{"preset":"ping","caption":"Signal"}}},"rate":48000}"#
+    let .Ok(a)=Playback.open(spec) else {assert false;return}
+    let .Ok(b)=Playback.open(spec) else {assert false;return}
+    let controls=[r#"{"op":"scene","phase":"playing","tick":0}"#,r#"{"op":"play","cue":"a"}"#]
+    assert a.begin() is .Ok(_)
+    assert b.begin() is .Ok(_)
+    for i in 0u64..2u64 {
+        let .Ok(x)=a.control(controls[i]) else {assert false;return}
+        let .Ok(y)=b.control(controls[i]) else {assert false;return}
+        assert x==y
+        if i==1u64 { assert x.contains("Signal") }
+    }
+    let all=Vec.filled<f32>(8192u64,0.0f32)
+    let one=Vec.filled<f32>(256u64,0.0f32)
+    assert a.render(4096u32,mut all.view_of_mut()) is .Ok(())
+    let audible=false
+    for i in 0u64..32u64 {
+        assert b.render(128u32,mut one.view_of_mut()) is .Ok(())
+        for k in 0u64..256u64 {
+            assert one[k]==all[i*256u64+k]
+            if std.f32.abs(one[k])>0.001f32 {audible=true}
+        }
+    }
+    assert audible
+    assert a.inspect()==b.inspect()
+    assert b.render(8193u32,mut one.view_of_mut()) is .Err(_)
+    assert a.control(r#"{"op":"state","tick":3,"state":{"camera":{"eye":[1,2,3],"target":[0,0,0]}},"events":[{"kind":"sound","tick":2,"detail":"{\"cue\":\"a\"}"}]}"#) is .Ok(_)
+    assert a.control(r#"{"op":"suspend"}"#) is .Ok(_)
+    assert a.control(r#"{"op":"resume"}"#) is .Ok(_)
+}
+test "Playback reports actual device delivery instead of internal block capacity" {
+    let .Ok(a)=Playback.open(r#"{"base":{"cues":{"a":{"preset":"ping"}}}}"#) else {assert false;return}
+    assert a.begin() is .Ok(_)
+    let out=Vec.filled<f32>(74u64,0.0f32)
+    assert a.render(37u32,mut out.view_of_mut()) is .Ok(())
+    assert a.delivered==37u64
+    assert a.render(37u32,mut out.view_of_mut()) is .Ok(())
+    assert a.delivered==74u64
+}
+
+
+test "Playback routes early obstruction through the device sound bank" {
+    let spec = r#"{"base":{"graphs":{"note":{"duration":0.2,"gain":0.25,"nodes":[{"type":"oscillator","hz":700,"id":"n"}]}},"graphMix":{"spatial":{}}}}"#
+    let .Ok(open) = Playback.open(spec) else { assert false; return }
+    let .Ok(closed) = Playback.open(spec) else { assert false; return }
+    assert open.begin() is .Ok(_)
+    assert closed.begin() is .Ok(_)
+    let play = r#"{"op":"scene","phase":"playing","tick":0}"#
+    assert open.control(play) is .Ok(_)
+    assert closed.control(play) is .Ok(_)
+    let launch = r#"{"op":"state","tick":1,"state":{"camera":{"eye":[0,0,0],"target":[0,0,-1]}},"events":[{"tick":1,"voice":"v8","kind":"audio","detail":{"cue":"note","at":[0,0,-2]}}]"#
+    assert open.control("${launch}}") is .Ok(_)
+    assert closed.control(r#"{"op":"state","tick":1,"state":{"camera":{"eye":[0,0,0],"target":[0,0,-1]}},"events":[{"tick":1,"voice":"v8","kind":"audio","detail":{"cue":"note","at":[0,0,-2]}}],"acoustics":[{"voice":"v8","obstruction":[0.12,850,0.12,850]}]}"#) is .Ok(_)
+    let a = Vec.filled<f32>(8192u64, 0.0f32)
+    let b = Vec.filled<f32>(8192u64, 0.0f32)
+    assert open.render(4096u32,mut a.view_of_mut()) is .Ok(_)
+    assert closed.render(4096u32,mut b.view_of_mut()) is .Ok(_)
+    assert open.mixer.stream.device.len() == 1u64
+    assert open.mixer.stream.device[0u64].error.is_empty()
+    assert closed.mixer.stream.device[0u64].error.is_empty()
+    assert open.mixer.stream.starts == 1u64
+    assert closed.mixer.stream.starts == 1u64
+    let clear = 0.0f32
+    let behind = 0.0f32
+    for i in 4096u64..8192u64 {
+        clear += a[i]*a[i]
+        behind += b[i]*b[i]
+    }
+    assert clear > 0.01f32
+    assert behind < clear * 0.1f32
+    assert behind > 0.0f32
+}
+
+test "Playback game clip keeps the streaming listener on the guarded sample" {
+    let spec = r#"{"base":{"graphs":{"hum":{"continuous":true,"nodes":[{"type":"oscillator","id":"n","hz":450}]}},"graphMix":{"spatial":{"panning":"pan"}}},"clip":{"tick":0,"samples":4800}}"#
+    let .Ok(p) = Playback.open(spec) else { assert false; return }
+    assert p.begin() is .Ok(_)
+    let game = world.Arcade.bare(world.Physics.default(), world.Terrain.default(), -1000.0f32, world.SdkStore.new("trip"))
+    let events: [world.SimEvent;0] = []
+    let out = Vec.filled<u8>(16384u64, 0u8)
+    let lens = r#"{"eye":[0,2,6],"target":[3,1,0]}"#
+    for tick in 0u32..3u32 {
+        assert p.record_game(game, tick, events, "{}", lens, mut out.view_of_mut()) is .Ok(_)
+        let bank = p.mixer.stream.device[0u64]
+        assert bank.stream.heard == .Some(GUARD_SAMPLES + tick.to_u64() * SAMPLES_PER_TICK)
+        assert bank.film_at == 0u64
+    }
+}
+
+test "Playback uses measured room positions and falls back to the strongest fixed zone" {
+    let spec = r#"{"base":{"graphs":{"clap":{"duration":0.05,"nodes":[{"type":"noise","id":"n"}]}},"graphMix":{"zones":[{"id":"tent","entity":"hut","center":[0,0,0],"halfExtents":[2,2,2],"send":1},{"id":"field","center":[0,0,0],"halfExtents":[5,5,5],"send":0.25}]}}}"#
+    let .Ok(p) = Playback.open(spec) else { assert false; return }
+    assert p.begin() is .Ok(_)
+    assert p.control(r#"{"op":"scene","phase":"playing","tick":0}"#) is .Ok(_)
+    assert p.control(r#"{"op":"state","state":{"camera":{"eye":[0,0,0],"target":[0,0,-1]}},"tick":1,"acoustics":[{"rooms":[],"room":{"zone":"tent","send":0.75}}]}"#) is .Ok(_)
+    assert p.conductor.active_zone == .Some("tent")
+    assert p.conductor.last_zone_send == .Some(0.75f64)
+    assert p.control(r#"{"op":"state","state":{"camera":{"eye":[0,0,0],"target":[0,0,-1]}},"tick":2,"acoustics":[{"rooms":[],"room":null}]}"#) is .Ok(_)
+    assert p.conductor.active_zone == .Some("field")
+    assert p.conductor.last_zone_send == .Some(0.25f64)
+    assert p.mixer.stream.device[0u64].error.is_empty()
+}

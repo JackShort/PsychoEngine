@@ -197,7 +197,7 @@ async function load(config){
   module??=await WebAssembly.compileStreaming(fetch('player_bg.wasm'))
   const list=read('scenery.json',true)
   const [world,orders,meta,base,runtime]=await Promise.all([
-    read('world.json',true),read('orders.venom').catch(()=>read('orders.psbc')),list,
+    read('world.json',true),read('orders.venom'),list,
     list.then(text=>foundation('',JSON.parse(text).pages)),init({module_or_path:module})
   ])
   wasm=runtime
@@ -519,7 +519,7 @@ export async function plane(message){
 export async function interface_(message){
   const {sample,options}=message
   const {width,height,rays,tileSize}=settings
-  host??=await window.interfaceHost({r,g,read,world:scene,size:[width,height],options,audio:'./audio.mjs',
+  host??=await window.interfaceHost({r,g,read,world:scene,size:[width,height],options,
     presentation:JSON.parse(await read('manifest.json',true)).presentation})
   await host.advance(sample.tick,tick=>reach(tick,undefined,false),()=>{finished();return new Promise(resolve=>setTimeout(resolve))})
   const simulation={ticks:0,seconds:0}

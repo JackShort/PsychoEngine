@@ -12,8 +12,7 @@ const stem=compact?'compact-':''
 const viewport={width:640,height:400}
 const entity='ridge'
 const view={eye:[0,2.25,7.5],target:[0,2.25,0],fov:45}
-const ordersFile=fs.existsSync(path.join(state.app,'orders.venom'))?'orders.venom':'orders.psbc'
-const source=Object.fromEntries(['player_bg.wasm','world.json','scenery.json',ordersFile].map(file=>
+const source=Object.fromEntries(['player_bg.wasm','world.json','scenery.json','orders.venom'].map(file=>
   [file,createHash('sha256').update(fs.readFileSync(path.join(state.app,file))).digest('hex')]))
 await fixture(async page=>{
   const snap=async name=>page.screenshot({path:path.join(out,stem+name+'.png')})

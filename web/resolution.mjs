@@ -1,5 +1,4 @@
-// The initial canvas is sized before the worker sends its compiled player.
-// The first world message connects this page's instance before any frame.
+// The worker plans the opening grid. The page connects before presenting it.
 let Policy
 export function connectDisplay(bindings){Policy=bindings.DisplayPolicy}
 const lowProfile=profile=>profile==='mobile'||profile==='compact'
@@ -89,23 +88,27 @@ const outputs=['auto',...heights.map(h=>h+'p'),'native']
 export const outputPreference=value=>outputs.includes(value)?value:'auto'
 
 export const MAX_CANVAS_DIMENSION=16384
-// The page and UI keep the full canvas. The scene resolves to a separate
-// pixel grid, with the existing profile budget in Auto. Render scale applies
-// *inside* this grid. Keep the saved choice through temporary resizes.
-export function sceneSize(w,h,pixelRatio,profile,mode,maxDimension=MAX_CANVAS_DIMENSION){
-  const limit=Number.isFinite(maxDimension)&&maxDimension>=64?Math.floor(maxDimension):MAX_CANVAS_DIMENSION
-  const ratio=Math.min(pixelRatio||1,2,limit/w,limit/h)
-  const width=Math.round(w*ratio),height=Math.round(h*ratio)
-  const low=profile==='compact'||profile==='mobile'
-  const auto=low?Math.min(ratio,1280/w,960/h):ratio
-  const selected=outputPreference(mode)
-  const outputResolutions=outputs.filter(key=>key==='auto'||key==='native'||key===selected||parseInt(key,10)<height)
-  let resolveWidth=Math.round(w*auto),resolveHeight=Math.round(h*auto)
-  if(selected!=='auto'){
-    resolveHeight=selected==='native'?height:Math.min(height,parseInt(selected,10))
-    resolveWidth=Math.round(width*resolveHeight/height)
-  }
-  return {width,height,ratio,outputResolutions,resolveWidth:clamp(resolveWidth,64,width),resolveHeight:clamp(resolveHeight,48,height)}
+// Translate display mode names and raw platform measurements at the ABI.
+// The same compiled grid is used during worker boot, resize and XR presentation.
+function planGrid(w,h,dpr,limit,choice,mobile,cores,mode,xr,fixed){
+  const [width,height,ratio,resolveWidth,resolveHeight,tier,mask,scale]=Policy.grid(
+    w,h,dpr,limit,QUALITY_MODES.indexOf(choice),mobile,cores,outputs.indexOf(mode),xr,fixed)
+  const outputResolutions=outputs.filter((_,i)=>mask&(1<<i))
+  return {width,height,ratio,resolveWidth,resolveHeight,profile:QUALITY_MODES[tier],outputResolutions,scale}
+}
+export function deviceProfile(choice,mobile,w,cores){
+  // Before the player arrives, retain the preference without applying it.
+  if(!Policy)return choice
+  return planGrid(w,48,1,MAX_CANVAS_DIMENSION,choice,mobile,cores,'auto',false,0).profile
+}
+export function bootDisplay(bindings,{w,h,dpr,choice,mobile,cores,mode,fixed}){
+  connectDisplay(bindings)
+  return planGrid(w,h,dpr,MAX_CANVAS_DIMENSION,choice,mobile,cores,mode,false,fixed)
+}
+export function sceneSize(w,h,pixelRatio,profile,mode,maxDimension=MAX_CANVAS_DIMENSION,xr=false){
+  const {width,height,ratio,resolveWidth,resolveHeight,outputResolutions}=
+    planGrid(w,h,pixelRatio,maxDimension,profile,false,0,mode,xr,0)
+  return xr?{width,height,resolveWidth,resolveHeight}:{width,height,ratio,outputResolutions,resolveWidth,resolveHeight}
 }
 // Quantize a spatial scale to clean even internal pixel dimensions so dynamic
 // TSR scaling never thrashes Targets on sub-step scale chatter.
@@ -210,9 +213,6 @@ export class Resolution {
     if(this.policy){
       this.read(this.policy.read('configure',null,this.low,this.profile==='mobile',this.floor,
         this.mode==='auto'?0:this.mode,frame,retarget))
-    }else{
-      // Only the first canvas allocation precedes the worker's world message.
-      this.scale=this.mode==='auto'?(this.profile==='mobile'?.66:this.low?.73:.88):this.mode
     }
   }
   retarget(profile='standard',frame=0,floor=0){
@@ -254,7 +254,7 @@ export class Resolution {
     const rh=Number.isFinite(resolveHeight)&&resolveHeight>=16?resolveHeight:this.resolveHeight
     const cache=sunCascadeRefresh?.staticCache,rest=memoryPools?.other
     const from=this.scale
-    const row=this.policy.read('update',gpu,frame,bytes,memoryBudgetMiB,scalableTargetBytes,
+    const row=this.policy.read('update',gpu??[],frame,bytes,memoryBudgetMiB,scalableTargetBytes,
       cache?.mode==='auto'?cache.usedBytes:0,!!rest,rest?.used,rest?.limit,
       device?.timestampsAvailable===false,targetHz,rw,rh)
     this.read(row)

@@ -34,14 +34,14 @@ function requireSpace(bytes){
 const files=new Map()
 for(const [name,item] of Object.entries(manifest.files)){
   if(/^stream\/(cells\/c|(pages|manifests|bundles)\/p)-?\d+_-?\d+_-?\d+\.json$/.test(name)||
-    /^(navigation\.tiles|orders\.venom|orders\.psbc|scripts\/game\.wasm|interface\.pui|levels\.json|world\.json|(actors|audio)\/[A-Za-z0-9_.-]+\.(act|wav))$/.test(name)||
+    /^(navigation\.tiles|orders\.venom|scripts\/game\.wasm|interface\.pui|levels\.json|world\.json|(actors|audio)\/[A-Za-z0-9_.-]+\.(act|wav))$/.test(name)||
     /^(levels\/[0-9a-f]{20}\/)?(scenery\.json|world\.sky|background\.sky|scenery\/[A-Za-z0-9_.-]+\.mesh|materials\/[A-Za-z0-9_.-]+\.mat)$/.test(name)){
     files.set(name,[path.join(entry,name),item.sha256])
   }
 }
 files.set('manifest.json',[path.join(build,'manifest.json')])
 for(const file of ['player.js','player_bg.wasm'])files.set(file,[path.join(client,file)])
-for(const file of ['audio.mjs','audio-graphs.mjs','levels.mjs','materials.mjs','pipelines.mjs'])files.set(file,[path.join(home,'../../web/'+file)])
+for(const file of ['levels.mjs','materials.mjs','pipelines.mjs'])files.set(file,[path.join(home,'../../web/'+file)])
 files.set('runtime.mjs',[path.join(home,'cinema-runtime.mjs')])
 files.set('mix.mjs',[path.join(home,'cinema-mix.mjs')])
 // Include the exact runtime files served to the film page in its receipt.

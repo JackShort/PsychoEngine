@@ -1,0 +1,349 @@
+/// Browser multiplayer page policy. The platform presents the model, drives
+/// hardware and timers, and passes the resulting data back to the player.
+namespace pe_network
+
+priv fn page_running(c: std.json.Value) -> bool {
+    let state = client_text(c, "clock")
+    state == "queued" || state == "running"
+}
+
+priv fn page_size(v: std.json.Value) -> str {
+    let w = client_number(v, "width").max(64.0)
+    let h = client_number(v, "height").max(64.0)
+    let scale = client_number(v, "ratio")
+    let ratio = (if scale > 0.0 { scale } else { 1.0 }).min(2.0).min(16384.0 / w).min(16384.0 / h)
+    let width = std.f64.floor(w * ratio + 0.5).max(64.0).to_u64()
+    let height = std.f64.floor(h * ratio + 0.5).max(64.0).to_u64()
+    let pixels = pe_codec.fmt_f64_shortest(ratio.max(0.25))
+    let safe = client_raw(v, "safeArea")
+    let out = "{\"size\":{\"width\":${width},\"height\":${height},\"resolveWidth\":${width},\"resolveHeight\":${height},\"scale\":1}"
+    out.push(",\"viewport\":{\"size\":[${w.to_u64()},${h.to_u64()}],\"pixelRatio\":${pixels},\"safeArea\":${safe}}}")
+    out
+}
+
+priv fn page_clock(c: std.json.Value) -> str {
+    if client_flag(c, "loading") { return "Loading scene" }
+    if client_text(c, "status") == "degraded" { return "Catching up" }
+    if client_flag(c, "ended") { return "Game complete" }
+    let state = client_text(c, "clock")
+    let title = if page_running(c) { "Playing" }
+        else if state == "expired" { "Clock expired" }
+        else if state == "paused" { "Host paused" }
+        else if client_count(c, "tick") > 0u64 { "Connected" }
+        else if client_flag(c, "dedicated") { "Waiting for players" } else { "Waiting for host" }
+    if client_flag(c, "spectator") { "Spectating · ${title}" } else { title.clone() }
+}
+
+priv fn page_cadence(v: std.json.Value, c: std.json.Value) -> str {
+    let live = page_running(c) || client_count(c, "pending") > 0u64
+    let push = client_flag(c, "push")
+    let active = client_text(c, "phase") == "playing"
+    let observer = client_flag(c, "spectator")
+    let sample = active && !observer
+    let sync = active && !client_flag(v, "syncing")
+    let now = client_number(v, "now")
+    let old = client_number(v, "last")
+    let ping = push && now - client_number(v, "ping") >= 2000.0
+    let first: u64 = if push { 300 } else { 0 }
+    let interval: u64 = if push { 300 } else if live { 28 } else { 76 }
+    let ended = client_flag(c, "ended")
+    let out = "{\"frame\":${active},\"sample\":${sample},\"sync\":${sync},\"ping\":${ping}"
+    out.push(",\"initial\":${first},\"interval\":${interval},\"result\":${ended}")
+    if client_text(c, "mode") == "projected" {
+        let dt = if old > 0.0 { ((now - old) / 1000.0).min(0.1) } else { 1.0 / 60.0 }
+        out.push(",\"smoothing\":${pe_codec.fmt_f64_shortest(dt)}")
+    }
+    if !observer {
+        if live {
+            let target = client_count(c, "serverTick") + 2u64
+            out.push(",\"predict\":${target}")
+        } else if client_raw(c, "tick") == client_raw(c, "serverTick") { out.push(",\"align\":true") }
+    }
+    out.push("}")
+    out
+}
+
+priv fn page_count(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(.List { items }) { return items.len() }
+    0u64
+}
+
+priv fn page_status(v: std.json.Value, c: std.json.Value) -> str {
+    let roster = client_row(v, "roster")
+    let seats = roster.get_view("seats") is .Some(.List { .. })
+    let observer = client_flag(c, "spectator")
+    let ready = !client_flag(c, "ended") && !observer
+    let quick = ready && !page_running(c)
+    let lag = client_text(c, "status") == "degraded"
+    let many = page_count(v, "ids") > 1u64
+    let camera = many && observer
+    let spectators = page_count(roster, "spectators")
+    let limit = client_count(roster, "maxSpectators")
+    let watch = limit > 0u64
+    let full = spectators >= limit
+    let seat = client_count(c, "seat")
+    let label = if observer { "Spectator" } else { "Seat ${seat + 1u64}" }
+    if !observer && roster.get_view("seats") is .Some(.List { items }) && seat < items.len() {
+        let explicit = client_text(items[seat], "label")
+        if explicit != "" { label = explicit.clone() }
+    }
+    let tick = client_count(c, "tick")
+    let lobby = if client_flag(c, "ended") { "Game complete" }
+        else if page_running(c) { "In progress · Tick ${tick}" }
+        else if tick > 0u64 { "Tick ${tick}" } else { "Waiting in lobby" }
+    if v.get_view("code") is .Some(.Str { value }) { lobby.push(" · ${value}") }
+    if client_flag(roster, "dedicated") { lobby.push(" · Dedicated server") }
+    let poll = client_text(c, "phase") == "lobby" && !client_flag(c, "push")
+    let clock = json_str_lit(page_clock(c))
+    let out = "{\"label\":${json_str_lit(label)},\"clock\":${clock},\"lag\":${lag},\"roster\":${seats}"
+    out.push(",\"ready\":${ready},\"quick\":${quick},\"showCameras\":${many},\"camera\":${camera}")
+    out.push(",\"spectators\":${spectators},\"watch\":${watch},\"full\":${full},\"lobby\":${json_str_lit(lobby)}")
+    out.push(",\"claim\":${observer},\"poll\":${poll},\"interval\":1200}")
+    out
+}
+
+priv fn page_phase(v: std.json.Value, c: std.json.Value) -> str {
+    let phase = client_text(c, "phase")
+    let mode = if client_text(v, "mode") == "lobby" { "lobby" } else { "invite" }
+    let join = phase == "join"
+    let session = phase == "playing"
+    let present = client_flag(v, "peer")
+    let reserved = phase == "reserved"
+    let error = phase == "error"
+    let recover = if !reserved && !error { "ignore" } else if !present || !client_flag(v, "view") { "reload" }
+        else if client_text(v, "failed") == "leaving" { "leave" }
+        else if client_flag(c, "disconnected") { "reconnect" } else { "sync" }
+    let observer = client_flag(c, "spectator")
+    let role = if observer { "spectator" } else { "player" }
+    let tabs = join && client_flag(v, "available")
+    let invite = join && mode == "invite"
+    let lobby = join && mode == "lobby"
+    let panel = phase == "lobby"
+    let connected = join && client_flag(v, "manifest")
+    let another = present && (reserved || error)
+    let fail = !error && !reserved && phase != "leaving" && phase != "closed"
+    let ready = session && present && !observer
+    let claim = session && observer
+    let clear = !observer && client_flag(c, "controller") && !client_flag(c, "ended")
+    let out = "{\"mode\":\"${mode}\",\"show\":${session},\"tabs\":${tabs},\"invite\":${invite},\"lobby\":${lobby}"
+    out.push(",\"panel\":${panel},\"join\":${connected},\"reconnect\":${reserved},\"retry\":${error}")
+    out.push(",\"another\":${another},\"recover\":\"${recover}\",\"role\":\"${role}\"")
+    out.push(",\"fail\":${fail},\"ready\":${ready},\"claim\":${claim},\"clear\":${clear}}")
+    out
+}
+
+priv fn page_message(text: str) -> str {
+    let out = ""
+    let units = 0u64
+    let bytes: [u8] = text
+    let safe = ""
+    let start = 0u64
+    let i = 0u64
+    while i + 37u64 <= bytes.len() {
+        if bytes[i] == 112u8 || bytes[i] == 115u8 {
+            let prefix = str_slice_range(text, i, i + 5u64)
+            if (prefix == "peer_" || prefix == "spec_") && link_hex(str_slice_range(text, i + 5u64, i + 37u64), 32u64) {
+                safe.push(str_slice_range(text, start, i))
+                safe.push("[invitation]")
+                i += 37u64
+                start = i
+                continue
+            }
+        }
+        i += 1u64
+    }
+    safe.push(str_slice_from(text, start))
+    for c in std.text.chars(safe) {
+        if units == 360u64 { break }
+        units += if c >= 65536 { 2u64 } else { 1u64 }
+        if units > 360u64 { out.push("�"); break }
+        std.text.push_char(mut out, c)
+    }
+    json_str_lit(out)
+}
+
+priv fn page_camera(v: std.json.Value) -> str {
+    let method = client_text(v, "method")
+    let selected = json_str_lit(client_text(v, "default"))
+    if v.get_view("ids") is .Some(.List { items }) {
+        if method == "cycle" {
+            if items.len() < 2u64 { return "null" }
+            let current = client_raw(v, "current")
+            let index = 0u64
+            for i in 0u64..items.len() {
+                if items[i].encode() == current { index = (i + 1u64) % items.len(); break }
+            }
+            selected = items[index].encode()
+        } else if method == "select" {
+            let id = client_raw(v, "id")
+            let found = false
+            for i in 0u64..items.len() { if items[i].encode() == id { found = true; break } }
+            if !found { return "null" }
+            selected = id.clone()
+        } else if client_text(v, "default") == "" && items.len() > 0u64 { selected = items[0].encode() }
+    } else if method == "cycle" || method == "select" { return "null" }
+    "{\"id\":${selected},\"cut\":true}"
+}
+
+priv fn page_lens(lens: std.json.Value) -> bool {
+    let fov = client_number(lens, "fov")
+    if fov < 5.0 || fov > 155.0 { return false }
+    let .Some(.List { items: eye }) = lens.get_view("eye") else { return false }
+    let .Some(.List { items: target }) = lens.get_view("target") else { return false }
+    if eye.len() != 3u64 || target.len() != 3u64 { return false }
+    let length = 0.0
+    for i in 0u64..3u64 {
+        let .Some(a) = eye[i].as_f64() else { return false }
+        let .Some(b) = target[i].as_f64() else { return false }
+        length += (a-b) * (a-b)
+    }
+    length >= 1.0e-8
+}
+
+priv fn page_kind(a: std.json.Value, b: std.json.Value) -> bool {
+    if a is .Bool { .. } { return b is .Bool { .. } }
+    if a is .Str { .. } { return b is .Str { .. } }
+    (a.as_f64() is .Some(_)) && (b.as_f64() is .Some(_))
+}
+
+priv fn page_command(v: std.json.Value) -> str {
+    let name = client_text(v, "name")
+    let d = client_row(v, "data")
+    if name == "resume" || name == "sound" { return "{\"action\":\"${name}\"}" }
+    if name == "pause" || name == "menu" || name == "start" || name == "restart" {
+        return "{\"action\":\"menu\"}"
+    }
+    if name == "axis" { return "{\"action\":\"ignore\"}" }
+    if name == "camera" {
+        let cameras = client_row(v, "cameras")
+        let id = client_text(d, "id")
+        let fallback = client_text(v, "default")
+        let lens = if id == "" { client_row(d, "lens") } else { client_row(cameras, id) }
+        if !(lens is .Null) && !page_lens(lens) {
+            return "{\"action\":\"invalid\",\"reason\":\"The camera definition is incomplete.\"}"
+        }
+        let key = if id == "" { json_str_lit(fallback) } else { json_str_lit(id) }
+        let choice = if lens is .Null { client_raw(cameras, fallback) } else { lens.encode() }
+        let cut = client_flag(d, "cut")
+        return "{\"action\":\"camera\",\"id\":${key},\"lens\":${choice},\"cut\":${cut}}"
+    }
+    if name == "audio" || name == "settings" {
+        let fields = pe_codec.SortedMap.new<str>()
+        let current = client_row(v, name)
+        if d is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if name == "settings" && k != "scale" && k != "textScale" && k != "reducedMotion" && k != "theme" && k != "locale" { continue }
+                if current.get_view(k) is .Some(old) && page_kind(old, values[i]) {
+                    let _ = fields.insert(k.clone(), values[i].encode())
+                }
+            }
+        }
+        return "{\"action\":\"${name}\",\"fields\":${sorted_raw_json_map(fields)}}"
+    }
+    "{\"action\":\"unavailable\",\"reason\":\"The host manages this action.\"}"
+}
+
+priv fn page_menu(v: std.json.Value, c: std.json.Value) -> str {
+    if v.get_view("node") is .Some(.Str { value }) {
+        let item = client_row(v, "item")
+        if client_flag(item, "interactive") && !client_flag(item, "disabled") {
+            return "{\"events\":[{\"type\":\"activate\",\"node\":${json_str_lit(value)},\"source\":\"accessibility\"}]}"
+        }
+        if client_number(v, "now") >= client_number(v, "until") {
+            return link_error("The game menu could not activate ${value}.")
+        }
+        return "{\"wait\":true}"
+    }
+    if v.get_view("packet") is .Some(packet) {
+        if packet.get_view("errors") is .Some(.List { items }) && items.len() > 0u64 {
+            return "{\"error\":${items[0].encode()}}"
+        }
+        let cameras = Vec.new<str>()
+        if packet.get_view("commands") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                let x = items[i]
+                if client_text(x, "kind") == "platform" && client_text(x, "name") == "camera" { cameras.push(x.encode()) }
+            }
+        }
+        return "{\"cameras\":${client_array(cameras.view_of())}}"
+    }
+    let nodes = if client_flag(c, "spectator") || page_count(v, "nodes") == 0u64 { "[]" } else { client_raw(v, "nodes") }
+    "{\"nodes\":${nodes},\"timeout\":1800}"
+}
+
+priv fn page_transport(v: std.json.Value) -> str {
+    for k in ["override", "active", "address", "lobby"] {
+        let raw = client_text(v, k)
+        if raw != "" {
+            let url = raw.trim()
+            if url != "" { return "{\"transport\":\"ws\",\"wsUrl\":${json_str_lit(url)}}" }
+            break
+        }
+    }
+    let info = client_row(v, "info")
+    if client_text(info, "transport") != "ws" { return "{}" }
+    let path = client_text(info, "wsPath")
+    let url = if path == "" { "./ws" } else { path.clone() }
+    let out = "{\"transport\":\"ws\",\"wsUrl\":${json_str_lit(url)}"
+    if info.get_view("datagram") is .Some(value) { out.push(",\"datagram\":${value.encode()}") }
+    out.push("}")
+    out
+}
+
+priv fn page_boot(v: std.json.Value) -> str {
+    if !client_flag(v, "supported") {
+        return link_error("Use a browser with WebGPU in a secure context (localhost or HTTPS).")
+    }
+    if client_text(v, "kind") != "local-network-game" || client_number(v, "schema") != 1.0 {
+        return link_error("Unsupported local game package.")
+    }
+    let ws = client_text(v, "ws")
+    let raw = client_text(v, "name")
+    let address = if ws == "" { client_text(v, "relay") } else { ws.clone() }
+    let name = if raw == "" { client_text(v, "saved") } else { raw.clone() }
+    let code = client_text(v, "code").trim()
+    let open = if code != "" { "join" } else if client_flag(v, "lobby") { "lobby" } else { "invite" }
+    let remote = address != "" || client_text(v, "transport") == "ws"
+    let out = "{\"address\":${json_str_lit(address)},\"code\":${json_str_lit(code)},\"name\":${json_str_lit(name.trim())}"
+    out.push(",\"remote\":${remote},\"open\":\"${open}\"}")
+    out
+}
+
+priv fn page_keyboard(v: std.json.Value, c: std.json.Value) -> str {
+    if client_text(c, "phase") != "playing" { return "null" }
+    let code = client_text(v, "code")
+    let dialog = client_flag(v, "dialog")
+    let action = if code == "F2" { if dialog { "resume" } else { "menu" } }
+        else if (code == "BracketLeft" || code == "BracketRight") && client_flag(c, "spectator") && !dialog { "cycle" }
+        else { return "null" }
+    if client_flag(v, "repeat") { "\"ignore\"" } else { json_str_lit(action) }
+}
+
+fn client_page(v: std.json.Value) -> str {
+    let op = client_text(v, "op")
+    let c = client_row(v, "context")
+    if op == "size" { return page_size(v) }
+    if op == "clock" { return json_str_lit(page_clock(c)) }
+    if op == "status" { return page_status(v, c) }
+    if op == "phase" { return page_phase(v, c) }
+    if op == "message" { return page_message(client_text(v, "text")) }
+    if op == "cadence" { return page_cadence(v, c) }
+    if op == "camera" { return page_camera(v) }
+    if op == "command" { return page_command(v) }
+    if op == "menu" { return page_menu(v, c) }
+    if op == "transport" { return page_transport(v) }
+    if op == "boot" { return page_boot(v) }
+    if op == "keyboard" { return page_keyboard(v, c) }
+    if op == "settings" {
+        let reduced = client_flag(v, "reduced")
+        return "{\"locale\":\"\",\"theme\":\"\",\"scale\":1,\"textScale\":1,\"variables\":{},\"reducedMotion\":${reduced}}"
+    }
+    if op == "model" {
+        let out = "{\"display\":{\"profile\":\"compact\",\"scale\":1,\"frameLimit\":\"auto\",\"targetHz\":60}"
+        out.push(",\"hasSave\":false,\"otherSaves\":[],\"persistence\":{\"mode\":\"network\"},\"caption\":\"\"}")
+        return out
+    }
+    if op == "limits" { return "{\"errors\":24,\"share\":1600,\"storage\":\"pe_player_name\"}" }
+    link_error("Unknown multiplayer screen operation")
+}

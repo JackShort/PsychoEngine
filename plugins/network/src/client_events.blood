@@ -1,0 +1,190 @@
+/// Replicas publish only committed events. A baseline, a replay and an
+/// interpolated presentation all share this single cursor.
+namespace pe_network
+
+pub struct EventLog {
+    bindings: std.json.Value
+    cursor: u64 = 0u64
+    seen: std.Map<str, bool>
+    order: Vec<str>
+    oldest: u64 = 0u64
+    history: Vec<str>
+    recent: Vec<str>
+    kinds: pe_codec.SortedMap<u64>
+    delivered: u64 = 0u64
+    duplicates: u64 = 0u64
+    dropped: u64 = 0u64
+    labels: u64 = 0u64
+    late: u64 = 0u64
+    caption: str = ""
+    until: f64 = 0.0
+}
+pub fn EventLog.new(bindings: std.json.Value) -> EventLog {
+    EventLog {
+        bindings: bindings.clone(), seen: std.Map.new<str, bool>(), order: Vec.new<str>()
+        history: Vec.new<str>(), recent: Vec.new<str>(), kinds: pe_codec.SortedMap.new<u64>()
+    }
+}
+priv fn EventLog.accept(mut log: EventLog, id: str) -> bool {
+    if log.seen.lookup(id) is .Some(_) {
+        log.duplicates += 1u64
+        return false
+    }
+    if log.order.len() == 8192u64 {
+        let old = log.order[log.oldest]
+        let _ = log.seen.remove(old)
+        log.order[log.oldest] = id.clone()
+        log.oldest = (log.oldest + 1u64) % 8192u64
+    } else { log.order.push(id.clone()) }
+    let _ = log.seen.insert(id.clone(), true)
+    log.delivered += 1u64
+    true
+}
+
+priv fn log_number(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    if v.get_view(key) is .Some(value) { return value.as_f64() ?? fallback }
+    fallback
+}
+priv fn log_string(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(.Str { value }) { return value.clone() }
+    ""
+}
+priv fn log_list(values: [str]) -> str {
+    let out = "["
+    for i in 0u64..values.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(values[i])
+    }
+    out.push("]")
+    out
+}
+priv fn log_caption(text: str) -> str {
+    let out = ""
+    let units = 0u64
+    for c in std.text.chars(text) {
+        if units == 240u64 { break }
+        units += if c >= 65536 { 2u64 } else { 1u64 }
+        if units > 240u64 {
+            out.push("�")
+            break
+        }
+        std.text.push_char(mut out, c)
+    }
+    out
+}
+priv fn EventLog.report(log: EventLog) -> str {
+    let kinds = "{"
+    for i in 0u64..log.kinds.len() {
+        if log.kinds.key_at(i) is .Some(key) {
+            if i > 0u64 { kinds.push(",") }
+            kinds.push("${json_str_lit(key)}:${log.kinds.val(i)}")
+        }
+    }
+    kinds.push("}")
+    let out = "{\"cursor\":${log.cursor},\"delivered\":${log.delivered},\"duplicates\":${log.duplicates}"
+    out.push(",\"labels\":${log.labels},\"lateLabels\":${log.late},\"summaryOverflow\":${log.dropped}")
+    out.push(",\"byKind\":${kinds},\"recent\":${log_list(log.history.view_of())}}")
+    out
+}
+priv fn EventLog.note(mut log: EventLog, summary: str, kind: str) {
+    let current = log.kinds.get_cloned(kind) ?? 0u64
+    let _ = log.kinds.insert(kind.clone(), current + 1u64)
+    log.history.push(summary.clone())
+    if log.history.len() > 96u64 { let _ = log.history.remove(0u64) catch { _ => return } }
+    if log.recent.len() < 32u64 { log.recent.push(summary.clone()) } else { log.dropped += 1u64 }
+}
+
+priv fn log_event_json(event: std.json.Value, id: str) -> str {
+    let out = "{\"id\":${json_str_lit(id)}"
+    if event is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == "id" { continue }
+            out.push(",${json_str_lit(keys[i])}:${values[i].encode()}")
+        }
+    }
+    out.push("}")
+    out
+}
+priv fn EventLog.plan(mut log: EventLog, kind: str, now: f64, at: f64, recovered: bool) -> str {
+    let out = "{\"recovered\":${recovered}"
+    if log.bindings.get_view(kind) is .Some(binding) && binding.get_view("label") is .Some(label) {
+        let shown = match label { .Str { value } => !value.is_empty(), .Object { .. } => true, _ => false }
+        if shown {
+            if now - at <= 12.0 {
+                log.labels += 1u64
+                let duration = log_number(binding, "durationMs", 1800.0)
+                out.push(",\"label\":${label.encode()},\"duration\":${pe_codec.fmt_f64_shortest(duration)}")
+            } else { log.late += 1u64 }
+        }
+    }
+    out.push("}")
+    out
+}
+priv fn EventLog.consume(mut log: EventLog, v: std.json.Value) -> str {
+    let batch = "["
+    let plan = "["
+    let now = log_number(v, "tick", 0.0)
+    if v.get_view("rows") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let row = items[i]
+            let id = log_string(row, "id")
+            log.cursor += 1u64
+            if !log.accept(id) { continue }
+            let event = row.get_view("event")
+            let data = match event { .Some(value) => value.to_owned(), .None => std.json.Value.Null }
+            let kind = log_string(data, "kind")
+            let at = log_number(data, "tick", 0.0)
+            let recovered = row.get_view("recovered") is .Some(.Bool { value: true })
+            let summary = "{\"id\":${json_str_lit(id)},\"kind\":${json_str_lit(kind)},\"tick\":${pe_codec.fmt_f64_shortest(at)},\"recovered\":${recovered}}"
+            log.note(summary, kind)
+            if batch.len() > 1u64 { batch.push(","); plan.push(",") }
+            batch.push(log_event_json(data, id))
+            plan.push(log.plan(kind, now, at, recovered))
+        }
+    }
+    batch.push("]")
+    plan.push("]")
+    "{\"batch\":${batch},\"plan\":${plan}}"
+}
+
+pub fn EventLog.command(mut log: EventLog, op: str, v: std.json.Value) -> Result<str, str> {
+    if op == "begin" {
+        if log.cursor.to_f64() > (v.as_f64() ?? 0.0) { return .Err("The host replaced the committed event log.") }
+        log.recent.clear()
+        return .Ok("${log.cursor}")
+    }
+    if op == "consume" { return .Ok(log.consume(v)) }
+    if op == "caption" {
+        log.caption = log_caption(log_string(v, "text"))
+        log.until = log_number(v, "now", 0.0) + log_number(v, "ms", 1800.0)
+        return .Ok("null")
+    }
+    if op == "text" {
+        if (v.as_f64() ?? 0.0) < log.until { return .Ok(json_str_lit(log.caption)) }
+        return .Ok("\"\"")
+    }
+    if op == "recent" { return .Ok(log_list(log.recent.view_of())) }
+    if op == "report" { return .Ok(log.report()) }
+    .Err("Unknown network effects operation")
+}
+
+test "event log limits the current summary and skips duplicates across frames" {
+    let config = std.json.Value.parse("{\"ping\":{\"label\":\"Ping\"}}") catch { _ => { assert false; return } }
+    let log = EventLog.new(config)
+    let rows = "["
+    for i in 0u64..100u64 {
+        if i > 0u64 { rows.push(",") }
+        rows.push("{\"id\":\"ev${i}\",\"event\":{\"kind\":\"ping\",\"tick\":${i}},\"recovered\":true}")
+    }
+    rows.push("]")
+    let doc = std.json.Value.parse("{\"tick\":100,\"rows\":${rows}}") catch { _ => { assert false; return } }
+    let _ = log.consume(doc)
+    assert log.history.len() == 96u64
+    assert log.recent.len() == 32u64
+    assert log.dropped == 68u64
+    assert log.labels == 12u64
+    assert log.late == 88u64
+    assert log.command("begin", .Null) is .Err(_)
+    assert !log.accept("ev2")
+    assert log.duplicates == 1u64
+}
