@@ -226,10 +226,15 @@ function growScratch(e, slot, needBytes) {
 
 function unwrapWasmInput(input) {
   if (input && typeof input === 'object' && !(input instanceof WebAssembly.Module) &&
-      !(input instanceof ArrayBuffer) && !ArrayBuffer.isView(input) && !(input instanceof URL) &&
-      !(typeof Response !== 'undefined' && input instanceof Response)) {
-    if ('module' in input && input.module !== undefined) return input.module
-    if ('module_or_path' in input && input.module_or_path !== undefined) return input.module_or_path
+      !(input instanceof ArrayBuffer) && !ArrayBuffer.isView(input) && !(input instanceof URL)) {
+    const proto = Object.getPrototypeOf(input)
+    const isPlain = proto === Object.prototype || proto === null
+    if ('module' in input && input.module !== undefined && (isPlain || !(typeof Response !== 'undefined' && input instanceof Response))) {
+      return input.module
+    }
+    if ('module_or_path' in input && input.module_or_path !== undefined && (isPlain || !(typeof Response !== 'undefined' && input instanceof Response))) {
+      return input.module_or_path
+    }
   }
   return input
 }
@@ -692,12 +697,12 @@ export function createGpuDriver(device, options = {}) {
   // The session pairs query indices with pass offsets. Here we only own
   // the WebGPU handles and the readback fence for each staging buffer.
   const planScratch = allocBytes(e, (3 + queryCount) * 4, 16)
-  function beginTiming(frameOpts, words, payloadBytes) {
+  function beginTiming(frameOpts, cmdPtr, words, payPtr, payloadBytes) {
     const slots = ensureTsSlots()
     if (!slots?.length) return
     const busy = slots.reduce((mask, slot, i) => slot.busy ? mask | (1 << i) : mask, 0)
     const index = e.pe_gpu_query_plan(meter, frameOpts.timingFrame, !!frameOpts.spans, busy, slots.length,
-      cmdScratch.ptr, words, payScratch.ptr, payloadBytes, planScratch.ptr, 3 + queryCount)
+      cmdPtr, words, payPtr, payloadBytes, planScratch.ptr, 3 + queryCount)
     if (index < 0) return
     // Canvas, format and pipeline callbacks may grow linear memory.
     const view = new Uint32Array(e.memory.buffer, planScratch.ptr, 3 + queryCount)
@@ -775,17 +780,46 @@ export function createGpuDriver(device, options = {}) {
   const pendingErrorScopes = []
   const seenOpcodes = new Set()
 
+  const EMPTY_U32 = new Uint32Array(0)
+  const EMPTY_F32 = new Float32Array(0)
+  const EMPTY_U8 = new Uint8Array(0)
+  const SHARED_UPLOAD_STEADY_CAP = 2 * 1024 * 1024
   const headerSlot = allocBytes(e, HEADER_WORDS * 4, 16)
   const keyScratch = allocBytes(e, 16 * 1024, 16)
   const cmdScratch = { ptr: 0, cap: 0 }
   const payScratch = { ptr: 0, cap: 0 }
+  let activePayPtr = 0
+  let activePayCap = 0
+  let sharedUploadScratch = null
   let closed = false
+
+  function nonSharedUploadView(payloadU8) {
+    if (payloadU8.byteLength === 0) return EMPTY_U8
+    const isShared = typeof SharedArrayBuffer !== 'undefined' && payloadU8.buffer instanceof SharedArrayBuffer
+    if (!isShared) return payloadU8
+    // WebGPU queue.writeBuffer/writeTexture reject SharedArrayBuffer-backed views in Chrome;
+    // keep a reusable non-shared scratch copy ONLY when linear memory is shared.
+    const need = payloadU8.byteLength
+    if (!sharedUploadScratch || sharedUploadScratch.byteLength < need) {
+      let next = Math.max(4096, sharedUploadScratch ? sharedUploadScratch.byteLength : 0)
+      if (need >= 1024 * 1024) {
+        next = Math.ceil(Math.max(need, next * 1.25) / 65536) * 65536
+      } else {
+        while (next < need) next *= 2
+      }
+      sharedUploadScratch = new Uint8Array(next)
+    } else if (sharedUploadScratch.byteLength > SHARED_UPLOAD_STEADY_CAP && need <= SHARED_UPLOAD_STEADY_CAP) {
+      sharedUploadScratch = new Uint8Array(SHARED_UPLOAD_STEADY_CAP)
+    }
+    sharedUploadScratch.set(payloadU8)
+    return sharedUploadScratch.subarray(0, need)
+  }
 
   // Venom keys contain stable references and the exact byte values of
   // embedded payloads. The browser owns only the device-local object maps.
   function cacheKey(cmds, ip, layout = 0, vertex = 0, fragment = 0) {
     const n = e.pe_gpu_cache_key(cmds.byteOffset + ip * 4, cmds[ip] >>> 16,
-      payScratch.ptr, payScratch.cap, layout, vertex, fragment, keyScratch.ptr, keyScratch.cap >>> 2)
+      activePayPtr, activePayCap, layout, vertex, fragment, keyScratch.ptr, keyScratch.cap >>> 2)
     if (!n) return null
     return preferredFormat + '/' + new Uint32Array(e.memory.buffer, keyScratch.ptr, n).join(',')
   }
@@ -962,7 +996,7 @@ export function createGpuDriver(device, options = {}) {
 
   // One operation from 40 on. Reads its words in the order in which packages/pe-gpu-abi/src/wide.blood
   // writes them; ffi/wgpu/native/src/stream.rs reads the same.
-  function wide(op, at, end, cmds, f32, buf, payBase, passes) {
+  function wide(op, at, end, cmds, f32, buf, payBase, uploadU8, passes) {
     const r = makeWideReaders(op, at, end, cmds, f32, buf, payBase)
     const { u, f, text, name, format } = r
     const rest = (n) => n || undefined
@@ -1077,8 +1111,8 @@ export function createGpuDriver(device, options = {}) {
       case OP.WIDE_WRITE_TEXTURE: {
         const to = image(), extent = size(), bytesPerRow = rest(u()), rowsPerImage = rest(u())
         to.aspect = name(W.aspect, u())
-        const off = u()
-        device.queue.writeTexture(to, new Uint8Array(buf, payBase + off, u()), { offset: 0, bytesPerRow, rowsPerImage }, extent)
+        const off = u(), byteLen = u()
+        device.queue.writeTexture(to, uploadU8.subarray(off, off + byteLen), { offset: 0, bytesPerRow, rowsPerImage }, extent)
         return
       }
       // Browser swapchains already acquire on the first request for their view.
@@ -1246,8 +1280,9 @@ export function createGpuDriver(device, options = {}) {
     return { id, desc, key, asyncFlag }
   }
 
-  function replayStream(cmds, f32, payloadU8, buf, payBase, started) {
+  function replayStream(cmds, f32, uploadU8, buf, payBase, started) {
     batchStart = null
+    const isShared = typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer
     // A prewarm visit gets an isolated handle map. Its pipeline cache is
     // device-local, but no session resource may be replaced or destroyed.
     const objects = started ? new Map() : resources
@@ -1390,14 +1425,14 @@ export function createGpuDriver(device, options = {}) {
         }
         case OP.WRITE_BUFFER: {
           const bufId = cmds[ip + 1], dstOff = cmds[ip + 2], payOff = cmds[ip + 3], byteLen = cmds[ip + 4]
-          device.queue.writeBuffer(resources.get(bufId), dstOff, payloadU8, payOff, byteLen)
+          device.queue.writeBuffer(resources.get(bufId), dstOff, uploadU8, payOff, byteLen)
           break
         }
         case OP.WRITE_TEXTURE: {
           const texId = cmds[ip + 1], mipLevel = cmds[ip + 2], x = cmds[ip + 3], y = cmds[ip + 4]
           const width = cmds[ip + 5], height = cmds[ip + 6], bytesPerRow = cmds[ip + 7]
           const payOff = cmds[ip + 8], byteLen = cmds[ip + 9]
-          const slice = new Uint8Array(buf, payBase + payOff, byteLen)
+          const slice = uploadU8.subarray(payOff, payOff + byteLen)
           device.queue.writeTexture(
             { texture: resources.get(texId), mipLevel, origin: { x, y, z: 0 } },
             slice,
@@ -1509,7 +1544,9 @@ export function createGpuDriver(device, options = {}) {
           const dynCount = cmds[ip + 4]
           const pass = passKind === 1 ? computePass : renderPass
           if (dynCount > 0) {
-            const dyn = cmds.subarray(ip + 5, ip + 5 + dynCount)
+            const dyn = isShared
+              ? cmds.slice(ip + 5, ip + 5 + dynCount)
+              : cmds.subarray(ip + 5, ip + 5 + dynCount)
             pass.setBindGroup(groupIdx, bg, dyn)
           } else {
             pass.setBindGroup(groupIdx, bg)
@@ -1572,7 +1609,7 @@ export function createGpuDriver(device, options = {}) {
             encoder: () => (encoderObj ??= device.createCommandEncoder()), render: renderPass, compute: computePass,
             submit: () => { if (encoderObj) device.queue.submit([encoderObj.finish()]); encoderObj = null },
           }
-          wide(op, ip + 1, ip + words, cmds, f32, buf, payBase, passes)
+          wide(op, ip + 1, ip + words, cmds, f32, buf, payBase, uploadU8, passes)
           renderPass = passes.render
           computePass = passes.compute
         }
@@ -1590,28 +1627,51 @@ export function createGpuDriver(device, options = {}) {
       throw new Error(`ABI version mismatch: expected ${ABI_VERSION}, got ${header.abiVersion}`)
     }
 
-    if (header.cmdWords > 0) {
+    let cmdPtr = cmdScratch.ptr
+    let payPtr = payScratch.ptr
+    let payCap = payScratch.cap
+    let directViews = false
+    if (!started && typeof e.pe_gpu_stream_views === 'function') {
+      const ok = guardWasmCall(() => e.pe_gpu_stream_views(handle, keyScratch.ptr, 4) >>> 0)
+      if (ok) {
+        const meta = new Uint32Array(e.memory.buffer, keyScratch.ptr, 4)
+        if (meta[1] === header.cmdWords && meta[3] === header.payloadBytes) {
+          cmdPtr = meta[0]
+          payPtr = meta[2]
+          payCap = header.payloadBytes
+          directViews = true
+        }
+      }
+    }
+
+    if (!directViews && header.cmdWords > 0) {
       growScratch(e, cmdScratch, header.cmdWords * 4)
+      cmdPtr = cmdScratch.ptr
       const got = guardWasmCall(() => e.pe_gpu_read_cmds(handle, cmdScratch.ptr, cmdScratch.cap >>> 2) >>> 0)
       if (got !== header.cmdWords) throw new Error(`Command word read mismatch: ${got} != ${header.cmdWords}`)
     }
-    const words = guardWasmCall(() => e.pe_gpu_prepare_packets(cmdScratch.ptr, header.cmdWords, header.cmdCount, !!started) >>> 0)
+    const words = guardWasmCall(() => e.pe_gpu_prepare_packets(cmdPtr, header.cmdWords, header.cmdCount, !!started) >>> 0)
     if (words === 0xffffffff) throw new Error('Malformed or unsupported GPU command stream')
     if (!words && started) return started
-    if (header.payloadBytes > 0) {
+    if (!directViews && header.payloadBytes > 0) {
       growScratch(e, payScratch, header.payloadBytes)
+      payPtr = payScratch.ptr
+      payCap = payScratch.cap
       const got = guardWasmCall(() => e.pe_gpu_read_payload(handle, payScratch.ptr, payScratch.cap) >>> 0)
       if (got !== header.payloadBytes) throw new Error(`Payload byte read mismatch: ${got} != ${header.payloadBytes}`)
     }
 
-    if (frameOpts?.timingFrame && hasTimestamps) beginTiming(frameOpts, words, header.payloadBytes)
+    activePayPtr = payPtr
+    activePayCap = payCap
+    if (frameOpts?.timingFrame && hasTimestamps) beginTiming(frameOpts, cmdPtr, words, payPtr, header.payloadBytes)
     // Re-acquire buffer after any potential memory.grow above.
     const buf = e.memory.buffer
-    const cmds = words > 0 ? new Uint32Array(buf, cmdScratch.ptr, words) : new Uint32Array(0)
-    const f32 = words > 0 ? new Float32Array(buf, cmdScratch.ptr, words) : new Float32Array(0)
-    const payloadU8 = header.payloadBytes > 0 ? new Uint8Array(buf, payScratch.ptr, header.payloadBytes) : new Uint8Array(0)
+    const cmds = words > 0 ? new Uint32Array(buf, cmdPtr, words) : EMPTY_U32
+    const f32 = words > 0 ? new Float32Array(buf, cmdPtr, words) : EMPTY_F32
+    const payloadU8 = header.payloadBytes > 0 ? new Uint8Array(buf, payPtr, header.payloadBytes) : EMPTY_U8
+    const uploadU8 = nonSharedUploadView(payloadU8)
 
-    const replay = replayStream(cmds, f32, payloadU8, buf, payScratch.ptr, started)
+    const replay = replayStream(cmds, f32, uploadU8, buf, payPtr, started)
     if (started) return started
     return { ok: true, header, replay, seenOpcodes: seenOpcodes.size }
   }
@@ -1722,6 +1782,7 @@ export function createGpuDriver(device, options = {}) {
     freeBytes(e, keyScratch.ptr, keyScratch.cap)
     freeBytes(e, cmdScratch.ptr, cmdScratch.cap)
     freeBytes(e, payScratch.ptr, payScratch.cap)
+    sharedUploadScratch = null
     for (const id of destroyable) {
       try { releaseResource(id) } catch {}
     }
@@ -4280,7 +4341,7 @@ export class Game {
   }
 
   _installNavigation() {
-    const e = activeWasm?.exports
+    const e = this._exports
     if (!this._handle || !this._navTiles?.byteLength || !e?.pe_game_install_navigation) return
     withU8(e, this._navTiles, (ptr, len) =>
       guardWasmCall(() => e.pe_game_install_navigation(this._handle, ptr, len)))
@@ -4841,6 +4902,7 @@ export class Game {
     let open = true
     const readProgress = () => {
       if (!open) return [0, 0]
+      if (e !== requireWasm().exports) throw new Error('Replay belongs to a previous Wasm instance')
       const slot = allocBytes(e, 8, 16)
       try {
         guardWasmCall(() => e.pe_game_replay_progress(rHandle, slot.ptr, 2))
@@ -4888,9 +4950,12 @@ export class Game {
       free() {
         if (!open) return
         open = false
+        const consumed = this._consumed
         this._replayHandle = 0n
         this._exports = null
-        if (!this._consumed && e === activeWasm?.exports && !poisoned) guardWasmCall(() => e.pe_game_replay_close(rHandle))
+        if (consumed || !e) return
+        if (e !== activeWasm?.exports) e.pe_game_replay_close(rHandle)
+        else if (!poisoned) guardWasmCall(() => e.pe_game_replay_close(rHandle))
       },
     }
   }
@@ -5147,13 +5212,14 @@ export class Game {
       this._gameWasmLive = 0n
     }
     this._gameWasm = null
-    if (!this._handle) return
+    const handle = this._handle
+    if (!handle) return
     const e = this._exports
-    this._exports = null
-    if (e === activeWasm?.exports && !poisoned) {
-      guardWasmCall(() => e.pe_game_close(this._handle))
-    }
     this._handle = 0n
+    this._exports = null
+    if (!e) return
+    if (e !== activeWasm?.exports) e.pe_game_close(handle)
+    else if (!poisoned) guardWasmCall(() => e.pe_game_close(handle))
   }
 }
 
@@ -5252,12 +5318,21 @@ export class FrameClock {
     }
   }
   free() {
-    if (!this._handle) return
+    const handle = this._handle
+    if (!handle) return
     const e = this._exports
-    guardWasmCall(() => e.pe_frame_close(this._handle))
-    freeBytes(e, this._slot.ptr, this._slot.cap)
+    const slot = this._slot
     this._handle = 0n
+    this._exports = null
     this._slot = { ptr: 0, cap: 0 }
+    if (!e) return
+    if (e !== activeWasm?.exports) {
+      e.pe_frame_close(handle)
+      freeBytes(e, slot.ptr, slot.cap)
+    } else if (!poisoned) {
+      guardWasmCall(() => e.pe_frame_close(handle))
+      freeBytes(e, slot.ptr, slot.cap)
+    }
   }
 }
 
@@ -5267,35 +5342,51 @@ export class CameraController {
   constructor(game, renderer, foundationBytes = new Uint8Array()) {
     const e = activeWasm?.exports
     if (!e?.pe_arm_open || !e.pe_arm_solve) throw new Error('CameraController requires the player Wasm module')
+    this._exports = e
     this._handle = guardWasmCall(() => e.pe_arm_open())
-    if (!this._handle) throw new Error('Could not allocate a camera controller')
-    this._renderer = renderer?._handle ?? 0n
-    if (this._renderer && game?._handle && e.pe_arm_bind) {
-      try {
+    if (!this._handle) {
+      this._exports = null
+      throw new Error('Could not allocate a camera controller')
+    }
+    try {
+      if (game && game._exports && game._exports !== e) {
+        throw new Error('Game belongs to a previous Wasm instance')
+      }
+      this._renderer = renderer?._handle ?? 0n
+      if (this._renderer && game?._handle && e.pe_arm_bind) {
         const bound = withU8(e, foundationBytes, (ptr, len) =>
           guardWasmCall(() => e.pe_arm_bind(this._handle, game._handle, this._renderer, ptr, len)))
         if (!bound) throw new Error('Camera controller requires a spatial scene')
-      } catch (error) {
-        this.free()
-        throw error
       }
+    } catch (error) {
+      this.free()
+      throw error
     }
   }
-  solve(game, renderer, requestJson, seconds = 0, cut = false) {
+  _wasm() {
     if (!this._handle) throw new Error('Camera controller was closed')
+    if (this._exports !== requireWasm().exports) throw new Error('CameraController belongs to a previous Wasm instance')
+    return this._exports
+  }
+  solve(game, renderer, requestJson, seconds = 0, cut = false) {
+    const e = this._wasm()
+    if (game && game._exports && game._exports !== e) throw new Error('Game belongs to a previous Wasm instance')
     if ((renderer?._handle ?? 0n) !== this._renderer) throw new Error('camera scenery changed, rebuild the camera controller')
     const text = typeof requestJson === 'string' ? requestJson : JSON.stringify(requestJson ?? {})
-    const e = activeWasm.exports
     return withU8(e, text, (ptr, len) =>
       callOutString(e, 'pe_arm_solve', 'pe_arm_read_out', 'pe_arm_last_error', this._handle,
         [game?._handle ?? 0n, ptr, len, Number(seconds), cut ? 1 : 0], 1024, true)
     )
   }
   free() {
-    if (!this._handle) return
-    const e = activeWasm?.exports
-    if (e?.pe_arm_close) guardWasmCall(() => e.pe_arm_close(this._handle))
+    const handle = this._handle
+    if (!handle) return
+    const e = this._exports
     this._handle = 0n
+    this._exports = null
+    if (!e?.pe_arm_close) return
+    if (e !== activeWasm?.exports) e.pe_arm_close(handle)
+    else if (!poisoned) guardWasmCall(() => e.pe_arm_close(handle))
   }
 }
 
@@ -6165,12 +6256,14 @@ export class SoundBank {
   }
 
   free() {
-    if (!this._handle) return
-    const e = this._exports
     const handle = this._handle
+    if (!handle) return
+    const e = this._exports
     this._handle = 0n
     this._exports = null
-    if (e === activeWasm?.exports && !poisoned) guardWasmCall(() => e.pe_sound_close(handle))
+    if (!e) return
+    if (e !== activeWasm?.exports) e.pe_sound_close(handle)
+    else if (!poisoned) guardWasmCall(() => e.pe_sound_close(handle))
   }
 }
 
@@ -6178,6 +6271,7 @@ export class SoundProbe {
   constructor(configJson = '{}') {
     const text = typeof configJson === 'string' ? configJson : JSON.stringify(configJson ?? {})
     this._handle = 0n
+    this._exports = null
     const e = activeWasm?.exports
     if (typeof e?.pe_sound_probe_open_checked === 'function') {
       const error = allocBytes(e, 1024, 16)
@@ -6197,21 +6291,28 @@ export class SoundProbe {
     } else if (typeof e?.pe_sound_probe_open === 'function') {
       this._handle = withU8(e, text, (ptr, len) => guardWasmCall(() => e.pe_sound_probe_open(ptr, len)))
     }
+    if (this._handle) this._exports = e
   }
   static open(configJson = '{}') {
     const probe = new SoundProbe(configJson)
     return probe._handle ? probe : undefined
   }
-  measureEvents(game, text) {
+  _wasm() {
     if (!this._handle) throw new Error('SoundProbe has been freed')
-    const e = activeWasm.exports
+    if (this._exports !== requireWasm().exports) throw new Error('SoundProbe belongs to a previous Wasm instance')
+    return this._exports
+  }
+  measureEvents(game, text) {
+    const e = this._wasm()
+    if (game && game._exports && game._exports !== e) throw new Error('Game belongs to a previous Wasm instance')
     return withU8(e, text, (ptr, len) =>
       callOutString(e, 'pe_sound_probe_events', 'pe_sound_probe_read_out', 'pe_sound_probe_last_error',
         this._handle, [game._handle, ptr, len], 2048, true))
   }
   measure(game, x, y, z, soundsJson = '[]', clock) {
-    const e = activeWasm?.exports
-    if (!this._handle || !e) return '[]'
+    if (!this._handle) return '[]'
+    const e = this._wasm()
+    if (game && game._exports && game._exports !== e) throw new Error('Game belongs to a previous Wasm instance')
     const text = typeof soundsJson === 'string' ? soundsJson : JSON.stringify(soundsJson ?? [])
     return withU8(e, text, (ptr, len) => {
       const args = [game?._handle || 0n, Number(x), Number(y), Number(z), ptr, len]
@@ -6222,15 +6323,18 @@ export class SoundProbe {
     })
   }
   jump() {
-    const e = activeWasm?.exports
-    if (this._handle && e?.pe_sound_probe_jump) guardWasmCall(() => e.pe_sound_probe_jump(this._handle))
+    if (!this._handle) return
+    const e = this._wasm()
+    if (e.pe_sound_probe_jump) guardWasmCall(() => e.pe_sound_probe_jump(this._handle))
   }
   free() {
-    if (!this._handle) return
-    const e = activeWasm?.exports
-    if (e && typeof e.pe_sound_probe_close === 'function') {
-      guardWasmCall(() => e.pe_sound_probe_close(this._handle))
-    }
+    const handle = this._handle
+    if (!handle) return
+    const e = this._exports
     this._handle = 0n
+    this._exports = null
+    if (!e || typeof e.pe_sound_probe_close !== 'function') return
+    if (e !== activeWasm?.exports) e.pe_sound_probe_close(handle)
+    else if (!poisoned) guardWasmCall(() => e.pe_sound_probe_close(handle))
   }
 }

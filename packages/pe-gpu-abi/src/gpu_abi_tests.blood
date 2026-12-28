@@ -260,3 +260,133 @@ test "late word writes match aligned byte payloads and reject invalid offsets be
     assert a.stream.cmds == b.stream.cmds
     assert a.stream.payload == b.stream.payload
 }
+
+test "o1_flush_reclaimed_bulk_teardown_and_slot_reuse" {
+    let dev = GpuDevice.new(64u32, 64u32, 42u64)
+    let desc = gpu.BufferDesc { size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST) }
+    let bufs = Vec.with_capacity<Buffer>(1024u64)
+    for _ in 0u64..1024u64 {
+        bufs.push(dev.create_buffer("b", desc)?)
+    }
+    assert dev.leases.live_count() == 1024u64
+    let enc = CommandEncoder.new()
+    for i in 0u64..1024u64 {
+        if (i & 1u64) == 0u64 { enc.clear_buffer(bufs[i], 0u32, 64u32) }
+    }
+    let fence = dev.queue_submit(enc)?
+    // Retire all 1024 resources: odd indices reclaim immediately via O(1) lookup,
+    // even indices wait until fence completion.
+    for i in 0u64..1024u64 {
+        assert dev.retire_resource(bufs[i].lease)
+    }
+    assert dev.leases.live_count() == 0u64
+    assert dev.leases.retired_count() == 512u64
+    assert dev.free_ids.len() == 512u64
+    // Completing the fence bulk-reclaims the remaining 512 in O(1) each.
+    assert dev.complete_fence(fence)
+    assert dev.leases.retired_count() == 0u64
+    assert dev.free_ids.len() == 1024u64
+    // Reallocate 256 resources and ensure slot_pos stays coherent across recycled IDs.
+    let reused = Vec.with_capacity<Buffer>(256u64)
+    for _ in 0u64..256u64 {
+        reused.push(dev.create_buffer("r", desc)?)
+    }
+    for i in 0u64..256u64 {
+        assert dev.retire_resource(reused[i].lease)
+    }
+    assert dev.leases.live_count() == 0u64
+    assert dev.free_ids.len() == 1024u64
+}
+
+test "queue_write_texture_direct_payload_padding_and_error_rollback" {
+    let dev = GpuDevice.new(64u32, 64u32, 9u64)
+    let tex = dev.create_texture(gpu.TextureDesc {
+        width: 3u32, height: 2u32, mip_levels: 1u32, samples: 1u32
+        format: .Rgba8Unorm
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_COPY_DST | gpu.TEX_SAMPLED)
+    }, 1u32)?
+    // Push 3 unaligned bytes so queue_write_texture must align payload to 16 bytes.
+    let _ = dev.stream.push_payload_bytes([1u8, 2u8, 3u8])
+    let before_err = dev.stream.payload.len()
+    // Short source slice must fail and roll back alignment padding cleanly.
+    assert (try dev.queue_write_texture(tex, 0u32, 0u32, 0u32, 3u32, 2u32, [9u8; 4])) is .Err(.InvalidLayout)
+    assert dev.stream.payload.len() == before_err
+
+    let src = Vec.with_capacity<u8>(24u64)
+    for i in 0u64..24u64 { src.push((i + 10u64).to_u8()) }
+    dev.queue_write_texture(tex, 0u32, 0u32, 0u32, 3u32, 2u32, src.view_of())?
+    let w = words_of(dev.stream.cmds.view_of(), OP_WRITE_TEXTURE)
+    assert w.len() == 9u64 && w[6u64] == 256u32 && w[7u64] == 16u32 && w[8u64] == 512u32
+    let base = w[7u64].to_u64()
+    // Row 0 tight bytes (12 bytes) + zero padding up to 256 bytes, then Row 1 tight bytes.
+    for i in 0u64..12u64 { assert dev.stream.payload[base + i] == (i + 10u64).to_u8() }
+    for i in 12u64..256u64 { assert dev.stream.payload[base + i] == 0u8 }
+    for i in 0u64..12u64 { assert dev.stream.payload[base + 256u64 + i] == (i + 22u64).to_u8() }
+    for i in 12u64..256u64 { assert dev.stream.payload[base + 256u64 + i] == 0u8 }
+}
+
+test "command_stream_clear_shrinks_oversized_buffers_to_steady_cap" {
+    let s = CommandStream.new()
+    let big_pay = Vec.filled<u8>(STREAM_STEADY_PAYLOAD_CAP + 65536u64, 7u8)
+    let _ = s.push_payload_bytes(big_pay.view_of())
+    for i in 0u64..(STREAM_STEADY_CMD_CAP + 64u64) { s.push_word(i.to_u32()) }
+    assert s.payload.cap() > STREAM_STEADY_PAYLOAD_CAP
+    assert s.cmds.cap() > STREAM_STEADY_CMD_CAP
+    s.clear()
+    assert s.payload.is_empty() && s.cmds.is_empty()
+    assert s.payload.cap() <= STREAM_STEADY_PAYLOAD_CAP
+    assert s.cmds.cap() <= STREAM_STEADY_CMD_CAP
+}
+
+test "reusable_and_direct_encoders_match_canonical_splice_stream_parity" {
+    let desc = gpu.BufferDesc { size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST) }
+    // 1. Compare canonical splice vs begin_direct/submit_direct when device already has prior uploads.
+    let a = GpuDevice.new(64u32, 64u32, 1u64)
+    let b = GpuDevice.new(64u32, 64u32, 1u64)
+    let ba = a.create_buffer("buf", desc)?
+    let bb = b.create_buffer("buf", desc)?
+    a.queue_write_buffer(ba, 0u32, [1u8, 2u8, 3u8, 4u8])?
+    b.queue_write_buffer(bb, 0u32, [1u8, 2u8, 3u8, 4u8])?
+
+    let ea = CommandEncoder.new()
+    ea.begin_render_pass("main", RenderPassDesc {})
+    ea.draw(3u32, 1u32, 0u32, 0u32)
+    ea.end_render_pass()
+    ea.clear_buffer(ba, 0u32, 64u32)
+    let _ = a.queue_submit(ea)?
+
+    let eb = b.begin_direct()
+    eb.begin_render_pass("main", RenderPassDesc {})
+    eb.draw(3u32, 1u32, 0u32, 0u32)
+    eb.end_render_pass()
+    eb.clear_buffer(bb, 0u32, 64u32)
+    let _ = b.submit_direct(move eb)?
+
+    let ha = a.finish_frame()
+    let hb = b.finish_frame()
+    assert ha.checksum == hb.checksum && a.stream.cmds == b.stream.cmds && a.stream.payload == b.stream.payload
+
+    // 2. Verify begin_direct rollback on open pass error.
+    let before_cmds = b.stream.cmds.len()
+    let before_pay = b.stream.payload.len()
+    let bad = b.begin_direct()
+    bad.begin_render_pass("unclosed", RenderPassDesc {})
+    assert (try b.submit_direct(move bad)) is .Err(.InvalidPassState)
+    assert b.stream.cmds.len() == before_cmds && b.stream.payload.len() == before_pay
+
+    // 3. Verify queue_submit_reusing zero-copy empty-stream swap and reuse across frames.
+    a.begin_frame()
+    b.begin_frame()
+    let reusable = CommandEncoder.new()
+    reusable.begin_compute_pass("c0")
+    reusable.dispatch_workgroups(1u32, 1u32, 1u32)
+    reusable.end_compute_pass()
+    let _ = a.queue_submit_reusing(mut reusable)?
+    assert reusable.stream.cmds.is_empty() && reusable.used_leases.is_empty()
+    let ec = CommandEncoder.new()
+    ec.begin_compute_pass("c0")
+    ec.dispatch_workgroups(1u32, 1u32, 1u32)
+    ec.end_compute_pass()
+    let _ = b.queue_submit(ec)?
+    assert a.stream.cmds == b.stream.cmds && a.stream.payload == b.stream.payload
+}

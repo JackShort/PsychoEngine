@@ -5,6 +5,11 @@ namespace pe_render
 /// write for each of them costs more than its bytes.
 pub const SENT_BLOCK: u64 = 7680u64
 
+/// Minimum CPU shadow capacity before shrinking after sustained smaller payloads.
+priv const SENT_SHRINK_MIN: u64 = 262144u64
+/// Consecutive under-utilized frames required before shrinking `SentRows.held`.
+priv const SENT_SHRINK_FRAMES: u32 = 4u32
+
 pub struct SentRows {
     pub buffer: pe_gpu_abi.Buffer
     /// Bytes that the last call of `send` sent
@@ -17,17 +22,18 @@ pub struct SentRows {
     known: u64 = 0u64
     /// Bytes before them that somebody else writes
     front: u64 = 0u64
+    small_frames: u32 = 0u32
 }
 
 /// `bytes` is how much fits before the buffer has to grow.
 pub fn SentRows.new(mut k: Keeper, pool: Pool, label: str, usage: u32, bytes: u64) -> SentRows fails { KeepError, pe_gpu_abi.AbiError } {
     let buffer = k.buffer(pool, label, bytes, usage)?
-    SentRows { buffer, pool, label: label.clone(), usage, held: Vec.filled<u8>(buffer.size, 0u8) }
+    SentRows { buffer, pool, label: label.clone(), usage, held: [] }
 }
 
 /// Rows in the first `bytes` of a buffer that has more behind them. There may never be more than fit there.
-pub fn SentRows.over(buffer: pe_gpu_abi.Buffer, bytes: u64, pool: Pool, usage: u32) -> SentRows {
-    SentRows { buffer, pool, label: "rows", usage, held: Vec.filled<u8>(bytes, 0u8) }
+pub fn SentRows.over(buffer: pe_gpu_abi.Buffer, _bytes: u64, pool: Pool, usage: u32) -> SentRows {
+    SentRows { buffer, pool, label: "rows", usage, held: [] }
 }
 
 /// Brings the card's rows to these. Returns whether the buffer is another one, so that all that binds it
@@ -41,9 +47,19 @@ pub fn SentRows.send_behind(mut s: SentRows, mut k: Keeper, front: u64, bytes: [
     if grows {
         k.release_buffer(s.pool, s.buffer)
         s.buffer = k.buffer(s.pool, s.label, power_of_two(front + bytes.len()), s.usage)?
-        s.held = Vec.filled<u8>(s.buffer.size, 0u8)
+        // Tight-fit the CPU shadow buffer to actual sent bytes rather than power_of_two(buffer.size).
+        s.held = Vec.with_capacity<u8>(bytes.len())
+        s.known = 0u64
+        s.small_frames = 0u32
+    } else if front != s.front {
+        s.known = 0u64
+        if s.held.cap() > SENT_SHRINK_MIN && bytes.len() * 4u64 < s.held.cap() {
+            s.held = Vec.with_capacity<u8>(bytes.len())
+        } else {
+            s.held.clear()
+        }
+        s.small_frames = 0u32
     }
-    if grows || front != s.front { s.known = 0u64 }
     s.front = front
     let known = std.num.min(s.known, bytes.len())
     let (at, from) = (0u64, 0u64)
@@ -60,14 +76,40 @@ pub fn SentRows.send_behind(mut s: SentRows, mut k: Keeper, front: u64, bytes: [
     }
     if !differs { from = known }
     if from < bytes.len() { s.write(mut k, bytes, from, bytes.len())? }
+    if s.held.cap() > SENT_SHRINK_MIN && bytes.len() * 4u64 < s.held.cap() {
+        s.small_frames += 1u32
+        if s.small_frames >= SENT_SHRINK_FRAMES {
+            let keep = std.num.min(s.known, bytes.len())
+            let next = Vec.with_capacity<u8>(bytes.len())
+            if keep > 0u64 { next.push_bytes(s.held.view_of()[0u64..keep]) }
+            s.held = move next
+            s.known = keep
+            s.small_frames = 0u32
+        }
+    } else {
+        s.small_frames = 0u32
+    }
     grows
 }
 
 priv fn SentRows.write(mut s: SentRows, mut k: Keeper, bytes: [u8], from: u64, to: u64) fails { pe_gpu_abi.AbiError } {
     k.dev.queue_write_buffer(s.buffer, (s.front + from).to_u32(), bytes[from..to])?
     s.written += to - from
-    s.known = std.num.max(s.known, to)
-    let _ = std.slice.copy_bytes(mut s.held.slice_mut(from, to), bytes[from..to])
+    let cur = s.held.len()
+    if to > s.held.cap() {
+        let cap = if cur == 0u64 { to } else { std.num.max(to, s.held.cap() + s.held.cap() / 4u64) }
+        let next = Vec.with_capacity<u8>(cap)
+        if cur > 0u64 { next.push_bytes(s.held.view_of()) }
+        s.held = move next
+    }
+    let overlap = std.num.min(cur, to)
+    if from < overlap {
+        let _ = std.slice.copy_bytes(mut s.held.slice_mut(from, overlap), bytes[from..overlap])
+    }
+    if to > cur {
+        s.held.push_bytes(bytes[cur..to])
+    }
+    s.known = s.held.len()
 }
 
 /// Writes rows that lie before those of `send_behind`.

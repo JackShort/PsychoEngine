@@ -277,17 +277,22 @@ export class PendingTick {
 
   publish_live(g, n) {
     const begun = this._begun(g) - g.tick()
-    return this.advance_live(g, Math.min(n, begun || 1))
+    const target = Math.min(4, Math.max(1, Math.ceil(Number(n) || 0) + 1))
+    return this._advance(g, Math.min(n, begun || 1), true, target)
   }
 
-  advance_live(g, n) { return this._advance(g, n, true) }
-  advance(g, n) { return this._advance(g, n, false) }
+  advance_live(g, n, lookahead) {
+    const target = Math.min(4, Math.max(1, Math.ceil(Number(lookahead ?? n) || 0) + 1))
+    return this._advance(g, n, true, target)
+  }
+  advance(g, n) { return this._advance(g, n, false, 1) }
 
-  _advance(g, n, live) {
+  _advance(g, n, live, lookahead = 1) {
     let left = Math.min(30, Math.max(0, n | 0))
     let deadline = null
+    const target = Math.min(4, Math.max(1, lookahead | 0))
     while (left && !g.ended() && this._valid(g)) {
-      if (!this.outstanding.length && !(live && this.start(g, 1))) break
+      if (!this.outstanding.length && !(live && this.start(g, Math.min(4, Math.max(target, left))))) break
       const record = this.outstanding[0]
       if (Atomics.load(this.cpu, record.slot) !== PE_READY) {
         const now = performance.now()

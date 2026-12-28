@@ -105,3 +105,33 @@ test "Loading, menus and timeline playback keep real time separate from tick deb
     assert out[0] == 1.0 && out[1] == 8.25
     assert pe_frame_close(h)
 }
+
+test "Restarting pipelined prediction after a stop schedules target lookahead depth immediately" {
+    let h = pe_frame_open()
+    let out = [0.0f64; 9]
+    // Enter a stopped/non-predict frame (e.g. menu/save/stopAtTick), clearing pipelined state.
+    assert pe_frame_begin(h, 5u32, 1.0 / 60.0, 1.0, true, 6u32,
+        false, false, false, false, false, false, true, true, true, true, true, false, true, mut out)
+    assert pe_frame_commit(h, 6u32, false, 0u32, false, mut out)
+    assert out[0] == 0.0
+    // Restarting prediction with carry = 1.4 and paid = 0 (worker just started) schedules
+    // min(ceil(1.4) + 1, 4) = 3 instead of leaving depth = 0 for a full frame.
+    assert pe_frame_begin(h, 6u32, 1.4 / 60.0, 1.0, false, 0u32,
+        false, false, false, false, false, false, true, true, true, true, true, false, true, mut out)
+    assert out[4] == 1.0
+    assert pe_frame_commit(h, 6u32, false, 0u32, false, mut out)
+    assert out[0] == 3.0
+    // Once pipelined, a stalled worker frame (paid = 0) still keeps depth = 0 to avoid duplicate input queueing.
+    assert pe_frame_begin(h, 6u32, 1.0 / 60.0, 1.0, false, 0u32,
+        false, false, false, false, false, false, true, true, true, true, true, false, true, mut out)
+    assert pe_frame_commit(h, 6u32, false, 0u32, false, mut out)
+    assert out[0] == 0.0
+    // Another stop followed by a sub-tick frame (steps = 0, carry = 0.5) warms lookahead to min(ceil(0.5) + 1, 4) = 2.
+    assert pe_frame_reset(h, false)
+    assert pe_frame_begin(h, 10u32, 0.5 / 60.0, 1.0, false, 0u32,
+        false, false, false, false, false, false, true, true, true, true, true, false, true, mut out)
+    assert out[1] == 0.0 && out[4] == 1.0
+    assert pe_frame_commit(h, 10u32, false, 0u32, false, mut out)
+    assert out[0] == 2.0
+    assert pe_frame_close(h)
+}

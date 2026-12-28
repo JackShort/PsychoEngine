@@ -106,3 +106,31 @@ test "row uploads catch a changed byte on both sides of lane and block boundarie
         assert !s.send(mut k, rows.view_of())? && s.written == 0u64
     }
 }
+
+test "shadow held buffer tight-fits actual bytes instead of power_of_two and shrinks after sustained drop" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let s = SentRows.new(mut k, .Geometry, "rows", gpu.BUF_STORAGE, 262144u64)?
+    // Starts empty before any bytes are sent.
+    assert s.held.cap() == 0u64
+    // Growing GPU buffer past 256 KiB doubles the GPU buffer to 512 KiB,
+    // while `held` stays tight-fit to actual sent bytes (266240 B, not 512 KiB).
+    let big = Vec.filled<u8>(266240u64, 5u8)
+    assert s.send(mut k, big.view_of())?
+    assert s.buffer.size == 524288u64
+    assert s.held.cap() == 266240u64
+    // Sending a small payload for 4 consecutive frames shrinks `held` cleanly while
+    // preserving diff state so zero redundant GPU writes occur on unchanged bytes.
+    let small = Vec.filled<u8>(4096u64, 5u8)
+    for _ in 0u32..4u32 {
+        assert !s.send(mut k, small.view_of())?
+        assert s.written == 0u64
+    }
+    assert s.held.cap() == 4096u64
+    // A subsequent edit in the shrunk prefix still diffs and uploads accurately.
+    small[128u64] = 9u8
+    let from = k.dev.stream.cmds.len()
+    assert !s.send(mut k, small.view_of())? && s.written == 4096u64
+    let card = Vec.filled<u8>(4096u64, 5u8)
+    written_to(k, s.buffer, from, mut card)
+    assert card.view_of() == small.view_of()
+}

@@ -59,6 +59,9 @@ pub struct SceneModels {
     /// The materials that the game writes itself. At most one, and `Painter.take_materials` makes it.
     pub books: Vec<MaterialBook> = []
     pub wear: Vec<SceneMaterials>
+    /// Reusable per-frame scratch buffers for `Behind.prepare`.
+    priv scratch_draws: Vec<PieceDraw> = []
+    priv scratch_boxes: Vec<PieceBox> = []
 }
 
 /// Makes the painter draw `lists` from now on, in place of the models that it was made with. `rows` is how
@@ -308,9 +311,17 @@ fn SceneModels.send(mut m: SceneModels, mut k: Keeper, light: Light, state: SunS
     m.lists.commit(light.sun.actions, plan.updates, plan.compositions, [light.sun.maps[0u64].tiles, light.sun.maps[1u64].tiles])
     if m.rows.send(mut k, m.lists.instances)? { m.unbind(mut k) }
     if !m.cuts.is_empty() { m.cuts[0u64].cut.cast(mut k, m.lists.cut_casts)? }
-    let draws = [PieceDraw { first_index: d.first, indices: d.count, first_instance: d.from, instances: d.to - d.from } for d in m.lists.solid.draws]
-    let boxes = [PieceBox.new(b.lo, b.hi) for b in m.lists.boxes]
-    m.behind.prepare(mut k, draws, boxes, true)?
+    m.scratch_draws.clear()
+    m.scratch_draws.reserve(m.lists.solid.draws.len())
+    for d in m.lists.solid.draws {
+        m.scratch_draws.push(PieceDraw { first_index: d.first, indices: d.count, first_instance: d.from, instances: d.to - d.from })
+    }
+    m.scratch_boxes.clear()
+    m.scratch_boxes.reserve(m.lists.boxes.len())
+    for b in m.lists.boxes {
+        m.scratch_boxes.push(PieceBox.new(b.lo, b.hi))
+    }
+    m.behind.prepare(mut k, m.scratch_draws.view_of(), m.scratch_boxes.view_of(), true)?
 }
 
 /// What the last pictures left out because it stands behind others.
@@ -512,16 +523,27 @@ fn SceneModels.cast_sun(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, caster
     }
 }
 
+@inline
+priv fn shadow_beside(b: PieceBatch, row: u32, volume: view LampVolume, moving: bool) -> bool {
+    let i = row.to_u64() - b.reach_start
+    if i >= b.reach.len() || i >= b.halves.len() { return !moving }
+    let r = b.reach[i]
+    moves_apart(r) == moving && volume.touches(r.truncate(), b.halves[i].add(pe_math.Vec3.splat(0.01f32)))
+}
+
 /// Casters near one face of a lamp, either those that move or the others.
 fn SceneModels.cast_lamp(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, casters: ShadowCast, face: LampDraw, moving: bool) {
     let (pipeline, group) = (casters.models[0u64], m.groups[0u64].lamps[face.slot])
     if m.lists.shadow.builtin_end > 0u64 { m.open(mut e, pipeline, group) }
-    let runs = Vec.new<[u32; 2]>()
     for i in 0u64..m.lists.shadow.builtin_end {
         let d = m.lists.shadow.draws[i]
-        runs.clear()
-        m.lists.shadow.near(d, face.volume, moving, mut runs)
-        for run in runs { e.draw_indexed(d.count, run[1u64] - run[0u64], d.first, 0i32, run[0u64]) }
+        let at = d.from
+        while at < d.to {
+            while at < d.to && !shadow_beside(m.lists.shadow, at, face.volume, moving) { at += 1u32 }
+            let from = at
+            while at < d.to && shadow_beside(m.lists.shadow, at, face.volume, moving) { at += 1u32 }
+            if at > from { e.draw_indexed(d.count, at - from, d.first, 0i32, from) }
+        }
     }
     m.cast_own_near(mut e, face, moving)
     m.cast_cuts(mut e, m.lists.lamp_cuts, (pipeline, group), 0u64, .Some((face, moving)))

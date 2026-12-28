@@ -96,6 +96,7 @@ priv struct WebFrameClock {
     play: bool
     asynchronous: bool
     ended: bool
+    pipelined: bool = false
     depth: u32
     alpha: f64
     fov_scale: f64
@@ -148,17 +149,29 @@ priv fn WebFrameClock.commit(mut c: WebFrameClock, tick: u32, ended: bool, advan
     c.ended = ended
     c.depth = 0u32
     let paid = if tick > c.before { tick - c.before } else { 0u32 }
+    if !c.plan.predict || ended || !c.asynchronous { c.pipelined = false }
     if !c.overlap && c.plan.steps > 0u32 {
         if c.levels {
             c.carry = if reset { 0.0 } else { c.carry - advanced.to_f64() }
         } else if c.plan.pipeline {
             c.carry -= paid.to_f64()
-            if paid > 0u32 && !ended {
-                c.depth = frame_bound(std.f64.floor(c.carry + 1.34), 1.0, 4.0).to_u32()
+            if !ended {
+                if paid > 0u32 {
+                    c.depth = frame_bound(std.f64.floor(c.carry + 1.34), 1.0, 4.0).to_u32()
+                    c.pipelined = true
+                } else if !c.pipelined && !c.plan.pulse {
+                    // Restarting prediction after a stop schedules full lookahead immediately
+                    // instead of leaving depth = 0 for an entire frame.
+                    c.depth = frame_bound(std.f64.ceil(c.carry) + 1.0, 1.0, 4.0).to_u32()
+                    c.pipelined = true
+                }
             }
         } else {
             c.carry -= if c.plan.deferred && !ended { paid.to_f64() } else { c.plan.steps.to_f64() }
         }
+    } else if !c.overlap && c.plan.pipeline && !ended && !c.pipelined && !c.plan.pulse {
+        c.depth = frame_bound(std.f64.ceil(c.carry) + 1.0, 1.0, 4.0).to_u32()
+        c.pipelined = true
     }
     if c.plan.predict && !c.plan.pipeline && !ended && c.asynchronous { c.depth = 4u32 }
 }
