@@ -167,10 +167,37 @@ pub struct BouncePiece {
 
 /// The bind dimensions in world units are independent of both pose and camera.
 fn BouncePiece.probe_budget(b: BouncePiece, world: pe_math.Mat4, ordinary: u64, available: u64) -> u64 {
-    if ordinary == available || b.compact_joints.len() < 2u64 { return ordinary }
+    let cells = !b.skinned && !b.ground && b.solids.len() > 1u64
+    if ordinary == available || (!cells && b.compact_joints.len() < 2u64) { return ordinary }
     let d = b.rest.hi.sub(b.rest.lo)
     let span = pe_math.vec3(world.x_axis.truncate().length_squared(), world.y_axis.truncate().length_squared(), world.z_axis.truncate().length_squared()).mul(d).mul(d)
+    // A single box around disconnected structures buries the probes that
+    // should light the open ground between them. Keep the cooked cells when
+    // a tile spans many probe rows. Don't split thin strips or terrain.
+    if cells {
+        return if span.x >= 2304.0f32 && span.z >= 2304.0f32 && span.y >= 9.0f32 { available } else { ordinary }
+    }
     if span.min_element() >= 36.0f32 { available } else { ordinary }
+}
+
+test "compact probes use separated cells of broad prop tiles only" {
+    let lo = pe_math.Vec3.zero()
+    let hi = pe_math.vec3(179.0f32, 15.0f32, 182.0f32)
+    let small = pe_math.Vec3.splat(4.0f32)
+    let a = art.SolidBox { lo, hi: small, slope: .None }
+    let b = art.SolidBox { lo: hi.sub(small), hi, slope: .None }
+    let tile = BouncePiece { rest: BoxSpan { lo, hi }, solids: [a, b], skinned: false, wind: .None, ground: false }
+    let identity = pe_math.Mat4.identity()
+    assert tile.probe_budget(identity, 0u64, 48u64) == 48u64
+    assert tile.probe_budget(pe_math.Mat4.from_scale(pe_math.vec3(0.1f32, 1.0f32, 1.0f32)), 0u64, 48u64) == 0u64
+    assert tile.probe_budget(pe_math.Mat4.from_scale(pe_math.vec3(1.0f32, 0.1f32, 1.0f32)), 0u64, 48u64) == 0u64
+    assert tile.probe_budget(pe_math.Mat4.from_rotation_y(1.4f32), 0u64, 48u64) == 48u64
+    tile.ground = true
+    assert tile.probe_budget(identity, 0u64, 48u64) == 0u64
+    tile.ground = false
+    tile.solids.clear()
+    tile.solids.push(a)
+    assert tile.probe_budget(identity, 0u64, 48u64) == 0u64
 }
 
 /// A piece whose triangles are still to come.
