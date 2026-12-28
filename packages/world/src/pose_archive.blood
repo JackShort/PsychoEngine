@@ -32,12 +32,19 @@ struct SavedPose {
     layer_blend_offset: Option<f32>
 }
 
+@derive(Copy, Eq)
+enum PoseRows { All, Previous, Edited }
+
 fn Poses.archive(p: Poses, previous: bool = false) -> Option<PoseArchive> {
-    let n = if previous { p.saved_count() } else { p.now.len() }
+    p.pack_rows(if previous { .Previous } else { .All })
+}
+
+fn Poses.pack_rows(p: Poses, which: PoseRows) -> Option<PoseArchive> {
+    let n = if which == .All { p.now.len() } else { p.saved_count() }
     if n < 32u64 { return .None }
     let extra = Vec.new<u64>()
     for i in 0u64..n {
-        let pose = p.at_archive_row(i, previous)
+        let pose = p.at_archive_row(i, which)
         if pose.staged is .Some(_) || pose.animation is .Some(_) || pose.light is .Some(_) || pose.emitter is .Some(_) {
             if extra.len() >= n / 4u64 { return .None }
             extra.push(i)
@@ -46,7 +53,7 @@ fn Poses.archive(p: Poses, previous: bool = false) -> Option<PoseArchive> {
     let extras = Vec.with_capacity<ExtendedPose>(extra.len())
     let rows = Vec.with_capacity<SavedPose>(n - extra.len())
     for i in 0u64..n {
-        let pose = p.at_archive_row(i, previous)
+        let pose = p.at_archive_row(i, which)
         if extras.len() < extra.len() && extra[extras.len()] == i {
             extras.push(ExtendedPose { index: i, pose: pose.clone_pose() })
             continue
@@ -77,6 +84,38 @@ fn PoseArchive.read(saved: PoseArchive, i: u64, mut extra: u64) -> ActorPose {
         roughness: row.roughness, metallic: row.metallic, wetness: row.wetness, wetness_direct: row.wetness_direct
         layer_blend: row.layer_blend, layer_blend_offset: row.layer_blend_offset
     }
+}
+
+/// Install one archived row into an existing slot. Normal motion edits
+/// reuse the two interpolation buffers, including their clip names. Keep
+/// rare animation and lighting payloads only on rows that have them.
+fn PoseArchive.write_into(saved: PoseArchive, i: u64, mut extra: u64, mut pose: ActorPose) {
+    if extra < saved.extras.len() && saved.extras[extra].index == i {
+        pose = saved.extras[extra].pose.clone_pose()
+        extra += 1u64
+        return
+    }
+    let row = saved.rows[i - extra]
+    if pose.light is .Some(_) { pose.light = .None }
+    if pose.emitter is .Some(_) { pose.emitter = .None }
+    if pose.animation is .Some(_) { pose.animation = .None }
+    if pose.staged is .Some(_) { pose.staged = .None }
+    pose.at = row.at
+    pose.visible = row.visible
+    if pose.clip != row.clip { pose.clip = row.clip.clone() }
+    pose.seconds = row.seconds
+    pose.tint = row.tint
+    pose.emission = row.emission
+    pose.opacity = row.opacity
+    pose.section_mask = row.section_mask
+    pose.sort_offset = row.sort_offset
+    pose.billboard = row.billboard
+    pose.roughness = row.roughness
+    pose.metallic = row.metallic
+    pose.wetness = row.wetness
+    pose.wetness_direct = row.wetness_direct
+    pose.layer_blend = row.layer_blend
+    pose.layer_blend_offset = row.layer_blend_offset
 }
 
 fn PoseArchive.open(saved: PoseArchive) -> Vec<ActorPose> {

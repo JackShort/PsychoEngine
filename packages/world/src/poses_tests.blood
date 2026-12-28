@@ -424,10 +424,82 @@ test "detached pose updates preserve clocks, interpolation, lives and changes ac
     live.remove("agent104")
     live.finish_tick()
     assert live.capture_step() is .None
+    let preceding = live.clone_poses()
     live.begin_tick()
     for i in 10u32..60u32 { assert live.show(number(i), false, "run") }
     live.finish_tick()
+    let .Some(dense) = live.capture_step() else { assert false; return }
+    assert dense.packed is .Some(_) && dense.edits.is_empty()
+    let accepted = live.checkpoint_copy(false, true, true)
+    assert accepted.accept_step(mut preceding, move dense)
+    assert all_of(accepted) == all_of(live)
+    // A cast with many large payloads retains the full checkpoint path.
+    live.begin_tick()
+    for i in 10u32..60u32 {
+        assert live.edit(number(i), { mut pose: ActorPose => pose.animation = .Some(Animation { rate: 0.5f32 }) })
+    }
+    live.finish_tick()
     assert live.capture_step() is .None
+}
+
+test "dense pose transfer preserves both pictures through cuts, reordered edits, reuse and rollback" {
+    let names = Vec.new<str>()
+    let poses = Vec.new<Option<ActorPose>>()
+    for i in 0u64..80u64 {
+        names.push("actor${i + 100u64}")
+        let pose = ActorPose.new(Presentation.default())
+        pose.clip = .Some("walk")
+        poses.push(.Some(move pose))
+    }
+    let worker = Poses.of(move names, move poses)
+    let live = worker.clone_poses()
+    for tick in 1u32..8u32 {
+        worker.begin_linked_step()
+        worker.stage()
+        // This write stays out of the interpolation log while other
+        // actors are densely packed. The second will be written twice.
+        let early = (tick + 79u32 * 31u32) % 80u32
+        assert worker.show(number(early), false, "early")
+        assert worker.show(number(tick), true, "double")
+        worker.begin_tick()
+        let count = if tick % 2u32 == 0u32 { 39u32 } else { 73u32 }
+        for i in 0u32..count {
+            let index = (i * 31u32 + tick) % 80u32
+            assert worker.edit(number(index), { mut pose: ActorPose =>
+                pose.at.translation = [index.to_f32(), tick.to_f32(), -0.0f32]
+                pose.visible = index % 7u32 != 0u32
+                pose.clip = if tick % 2u32 == 0u32 { .None } else { .Some("run") }
+                pose.wetness_direct = .Some(index % 3u32 == 0u32)
+                pose.layer_blend_offset = .Some(-0.0f32)
+                pose.section_mask = tick + i
+                pose.emitter = if i == 3u32 { .Some(ActorEmission { color: "#204080", rate: 5.0f32 }) } else { .None }
+                pose.staged = if i == 6u32 { .Some(StagedPose { part: "wheel", asset: "cart", inherit: true }) } else { .None }
+                pose.animation = if i == 9u32 { .Some(Animation { rate: 0.25f32 }) } else { .None }
+            })
+        }
+        worker.jump("actor${tick + 100u32}")
+        worker.finish_tick()
+        let .Some(delta) = worker.capture_step() else { assert false; return }
+        assert delta.packed is .Some(_) && delta.edits.len() == 1u64
+        assert delta.early.len() == 1u64 && delta.early[0u64] == early
+        let published = worker.checkpoint_copy(false, true, true)
+        assert published.old.is_empty() && published.now.is_empty()
+        assert published.accept_step(mut live, move delta)
+        live = move published
+        assert all_of(live) == all_of(worker)
+        assert is_changed(live, worker.changed())
+        for i in 0u64..worker.len() {
+            assert live.now[i].staged == worker.now[i].staged
+            assert live.now[i].animation == worker.now[i].animation
+            assert live.now[i].emitter == worker.now[i].emitter
+            assert same_bits(live.now[i].at.translation, worker.now[i].at.translation)
+        }
+        live.stage()
+        live.begin_tick()
+        assert live.show(number(6u32), false, "jump")
+        live.roll_back()
+        assert all_of(live) == all_of(worker)
+    }
 }
 
 test "linked pose updates include writes before interpolation without changing previous poses" {

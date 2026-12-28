@@ -209,8 +209,9 @@ pub fn Poses.clone_poses(p: Poses) -> Poses { p.checkpoint_copy(false) }
 
 fn Poses.saved_count(p: Poses) -> u64 { p.old.len() }
 
-fn Poses.at_archive_row(p: Poses, i: u64, previous: bool) -> view ActorPose {
-    if previous { return p.old[i].pose }
+fn Poses.at_archive_row(p: Poses, i: u64, which: PoseRows) -> view ActorPose {
+    if which == .Previous { return p.old[i].pose }
+    if which == .Edited { return p.now[p.old[i].place.to_u64()] }
     p.now[i]
 }
 
@@ -271,25 +272,38 @@ struct PoseStep {
     seconds: Vec<f32>
     edits: Vec<ActorPose>
     early: Vec<u32> = []
+    packed: Option<PosePair> = .None
+}
+
+/// A cut or a new actor life can change the start of interpolation.
+/// Copy both sides in write order. old_rows identifies each destination.
+struct PosePair {
+    before: PoseArchive
+    after: PoseArchive
 }
 
 fn Poses.capture_step(p: Poses) -> Option<PoseStep> {
     if p.now.len() < 32u64 || !p.relative || !p.kept_order() || !p.written.is_empty() ||
-        p.undo.on || p.clocks.len() != p.now.len() || p.old.len() > p.now.len() / 2u64 { return .None }
+        p.undo.on || p.clocks.len() != p.now.len() { return .None }
     let early = Vec.new<u32>()
     for place in p.early {
         if p.old_rows[place.to_u64()] == NOWHERE { early.push(place) }
     }
-    let count = p.old.len() + early.len()
-    if count > p.now.len() / 2u64 { return .None }
+    if early.len() > p.now.len() / 2u64 { return .None }
+    let packed: Option<PosePair> = .None
+    if p.old.len() >= 32u64 && p.pack_rows(.Previous) is .Some(before) && p.pack_rows(.Edited) is .Some(after) {
+        packed = .Some(PosePair { before: move before, after: move after })
+    }
+    let full = if packed is .Some(_) { 0u64 } else { p.old.len() }
+    if full + early.len() > p.now.len() / 2u64 { return .None }
     let seconds = Vec.with_capacity<f32>(p.now.len())
     for i in 0u64..p.now.len() { seconds.push(p.now[i].seconds) }
-    let edits = Vec.with_capacity<ActorPose>(count)
-    for i in 0u64..p.old.len() {
+    let edits = Vec.with_capacity<ActorPose>(full + early.len())
+    for i in 0u64..full {
         edits.push(p.now[p.old[i].place.to_u64()].clone_pose())
     }
     for place in early { edits.push(p.now[place.to_u64()].clone_pose()) }
-    .Some(PoseStep { seconds: move seconds, edits: move edits, early: move early })
+    .Some(PoseStep { seconds: move seconds, edits: move edits, early: move early, packed: move packed })
 }
 
 /// The old and new rows can leave large optional payloads empty. Avoid
@@ -333,21 +347,45 @@ fn Poses.accept_step(mut p: Poses, mut prior: Poses, move delta: PoseStep) -> bo
         prior.lives.len() != p.lives.len() || prior.moved_on || prior.shifted || !prior.written.is_empty() ||
         prior.undo.on || p.old_rows.len() != delta.seconds.len() ||
         p.old.len() + delta.early.len() != delta.edits.len() { return false }
+    if delta.packed is .Some(pair) {
+        if !p.old.is_empty() || pair.before.len() != pair.after.len() { return false }
+    }
     for place in delta.early {
         if place.to_u64() >= p.old_rows.len() || p.old_rows[place.to_u64()] != NOWHERE { return false }
     }
     std.mem.swap(mut prior.names, mut p.names)
     std.mem.swap(mut prior.places, mut p.places)
     std.mem.swap(mut prior.now, mut p.now)
-    // Each posted edit already includes its final time. Apply in slot
-    // order while the clock walk has the destination in hand.
-    for place in 0u64..p.now.len() {
-        let row = p.old_rows[place]
-        if row == NOWHERE { p.now[place].seconds = delta.seconds[place] }
-        else { p.now[place].take_posted(mut delta.edits[row.to_u64()]) }
+    let full = p.old.len()
+    if move delta.packed is .Some(pair) {
+        std.mem.swap(mut prior.old, mut p.old)
+        let count = pair.before.len()
+        if p.old.len() > count { p.old.truncate(count) }
+        if p.old.len() < count { p.old.reserve(count - p.old.len()) }
+        while p.old.len() < count {
+            p.old.push(KeptPose { place: 0u32, pose: ActorPose.new(Presentation.default()) })
+        }
+        for place in 0u64..p.old_rows.len() {
+            let row = p.old_rows[place]
+            if row == NOWHERE { p.now[place].seconds = delta.seconds[place] }
+            else { p.old[row.to_u64()].place = place.to_u32() }
+        }
+        let first = 0u64
+        let second = 0u64
+        for i in 0u64..count {
+            let place = p.old[i].place.to_u64()
+            pair.before.write_into(i, mut first, mut p.old[i].pose)
+            pair.after.write_into(i, mut second, mut p.now[place])
+        }
+    } else {
+        for place in 0u64..p.now.len() {
+            let row = p.old_rows[place]
+            if row == NOWHERE { p.now[place].seconds = delta.seconds[place] }
+            else { p.now[place].take_posted(mut delta.edits[row.to_u64()]) }
+        }
     }
     for i in 0u64..delta.early.len() {
-        p.now[delta.early[i].to_u64()].take_posted(mut delta.edits[p.old.len() + i])
+        p.now[delta.early[i].to_u64()].take_posted(mut delta.edits[full + i])
     }
     // The old state's release path owns the displaced poses. No references
     // to them remain in the live state or the private worker.
