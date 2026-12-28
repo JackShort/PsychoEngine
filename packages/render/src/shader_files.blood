@@ -1422,13 +1422,14 @@ struct DepthPoint{
     @invariant @builtin(position) pos:vec4f,
 }
 @vertex fn visual_depth(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->DepthPoint{
-    let v=model_vertex(corner);
-    let index=model_vertex_number(corner);
     let instance=model_instances[inst];
+    let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,false);
+    let index=model_vertex_number(corner);
     let m=deform(v,instance,false);
     let point=morph_point(v,instance.refs.w,index);
     let slab=slab_for(instance.refs.w);
-    let disp_n=transform_normal(m,v.norm.xyz);
+    var disp_n:vec3f;
+    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,v.norm.xyz);}
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
     var p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,false);
     /*OE_STREAM_DEPTH*/
@@ -1446,7 +1447,7 @@ struct ModelShadow {
     @location(4) p:vec3f,
 }
 fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
-    let v=model_vertex(corner);
+    let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,true);
     let index=model_vertex_number(corner);
     let m=deform(v,instance,false);
     let mask=instance.glow.w>0.&&instance.response.w<.5;
@@ -1460,7 +1461,8 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     let solid=tint_alpha>=.9999&&instance.response.w<.5&&instance.glow.w==0.;
     let separate=mask||solid;
     let slab=slab_for(instance.refs.w);
-    let disp_n=transform_normal(m,v.norm.xyz);
+    var disp_n:vec3f;
+    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,v.norm.xyz);}
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
     var swayed=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,false);
     /*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/
@@ -1517,7 +1519,13 @@ fn even_dots(at:vec2f)->f32{
     return (f32(fine*4u+wide)+.5)/16.;
 }
 @fragment fn visual_cutout(v:ModelShadow){
-    let coverage=model_alpha(v.kind,v.uv,dpdx(v.uv),dpdy(v.uv))*v.opacity.w;
+
+
+    let dx=dpdx(v.uv);let dy=dpdy(v.uv);
+    var coverage=v.opacity.w;
+    if v.opacity.y!=0.||v.opacity.z>.5||(v.custom_mat.z&2u)!=0u{
+        coverage=model_alpha(v.kind,v.uv,dx,dy)*v.opacity.w;
+    }
     if coverage<v.opacity.y||(v.opacity.y==0.&&v.opacity.w<.005){discard;}
     let opacity=abs(v.opacity.x)*select(1.,coverage,v.opacity.z>.5);
     if opacity<1.&&opacity<select(hash2(floor(v.pos.xy)),even_dots(v.pos.xy),v.opacity.x<0.){discard;}
@@ -4962,7 +4970,22 @@ fn model_bytes(least:u32,widths:u32,data:u32,at:u32)->vec4u{
 fn nibbles(widths:u32)->u32{return (widths&15u)+((widths>>4u)&15u)+((widths>>8u)&15u)+((widths>>12u)&15u);}
 
 fn model_vertex_number(index:u32)->u32{return model_words[(index>>10u)*64u]+(index&1023u);}
-fn model_vertex(index:u32)->ModelVertex{
+
+
+
+fn model_channels(data:u32,at:u32,w:vec4u)->vec4u{
+  let n=w.x+w.y+w.z+w.w;
+  if n==0u{return vec4u(0u);}
+  if n>32u{
+    return vec4u(model_bits(data,at,w.x),model_bits(data,at+w.x,w.y),model_bits(data,at+w.x+w.y,w.z),model_bits(data,at+w.x+w.y+w.z,w.w));
+  }
+  let v=model_bits(data,at,n);
+  return vec4u(extractBits(v,0u,w.x),extractBits(v,w.x,w.y),extractBits(v,w.x+w.y,w.z),extractBits(v,w.x+w.y+w.z,w.w));
+}
+
+
+
+fn model_decode(index:u32,uv_color:bool,normal:bool,tangent:bool,skinned:bool)->ModelVertex{
   let head=(index>>10u)*64u;
   let px=model_words[head+1u];
   let py=model_words[head+2u];
@@ -4976,34 +4999,46 @@ fn model_vertex(index:u32)->ModelVertex{
   let ny=(py>>24u)&31u;
   let nz=(pz>>24u)&31u;
   v.pos=vec3f(model_coordinate(px,data,at),model_coordinate(py,data,at+nx),model_coordinate(pz,data,at+nx+ny))*unit;
+  if !uv_color&&!normal&&!skinned{return v;}
   at+=nx+ny+nz;
   let tx=model_words[head+5u];
   let ty=model_words[head+6u];
   let nu=(tx>>24u)&31u;
-  v.uv=vec2f(model_coordinate(tx,data,at),model_coordinate(ty,data,at+nu))*bitcast<f32>((((format>>8u)&255u)-1u)<<23u);
+  if uv_color{
+    v.uv=vec2f(model_coordinate(tx,data,at),model_coordinate(ty,data,at+nu))*bitcast<f32>((((format>>8u)&255u)-1u)<<23u);
+  }
   at+=nu+((ty>>24u)&31u);
   let widths=model_words[head+9u];
-  v.color=vec4f(model_bytes(model_words[head+7u],widths,data,at))/255.;
+  if uv_color{v.color=vec4f(model_bytes(model_words[head+7u],widths,data,at))/255.;}
+  if !normal&&!skinned{return v;}
   at+=nibbles(widths);
-  let turned=vec4i(model_bytes(model_words[head+8u],widths>>16u,data,at))-vec4i(128);
+  var turned:vec4i;
+  if normal{
+    turned=vec4i(model_bytes(model_words[head+8u],widths>>16u,data,at))-vec4i(128);
+    v.norm=max(vec4f(turned)/127.,vec4f(-1.));
+  }
+  if !tangent&&!skinned{return v;}
   at+=nibbles(widths>>16u);
-  v.norm=max(vec4f(turned)/127.,vec4f(-1.));
   let side=model_words[head+10u];
   let ns=(side>>16u)&15u;
-  let turn=(side&65535u)+model_bits(data,at,ns);
-  at+=ns;
-  v.tangent=vec4f(0.);
-  if turn>0u{
+  if tangent{
+    var turn=side&65535u;
+    if ns!=0u{turn+=model_bits(data,at,ns);}
+    v.tangent=vec4f(0.);
+    if turn>0u{
 
 
-    let raw=vec3f(turned.xyz);
-    let n=select(vec3f(0.,1.,0.),normalize(raw),any(turned.xyz!=vec3i(0)));
-    let s=select(1.,-1.,turned.z<0);
-    let a=-1./(s+n.z);
-    let b=n.x*n.y*a;
-    let angle=f32((turn-1u)>>1u)*(6.283185307/511.);
-    v.tangent=vec4f(vec3f(1.+s*n.x*n.x*a,s*b,-s*n.x)*cos(angle)+vec3f(b,s+n.y*n.y*a,-n.y)*sin(angle),select(1.,-1.,((turn-1u)&1u)!=0u));
+      let raw=vec3f(turned.xyz);
+      let n=select(vec3f(0.,1.,0.),normalize(raw),any(turned.xyz!=vec3i(0)));
+      let s=select(1.,-1.,turned.z<0);
+      let a=-1./(s+n.z);
+      let b=n.x*n.y*a;
+      let angle=f32((turn-1u)>>1u)*(6.283185307/511.);
+      v.tangent=vec4f(vec3f(1.+s*n.x*n.x*a,s*b,-s*n.x)*cos(angle)+vec3f(b,s+n.y*n.y*a,-n.y)*sin(angle),select(1.,-1.,((turn-1u)&1u)!=0u));
+    }
   }
+  if !skinned{return v;}
+  at+=ns;
   let skin=model_words[head+13u];
   let j=(vec4u(skin)>>vec4u(0u,5u,10u,15u))&vec4u(31u);
   let j01=model_words[head+11u];
@@ -5013,12 +5048,28 @@ fn model_vertex(index:u32)->ModelVertex{
   let l=model_words[head+14u];
   var share=vec3u(l&255u,(l>>8u)&255u,(l>>16u)&255u);
   if skin!=0u{
-    v.joints+=vec4u(model_bits(data,at,j.x),model_bits(data,at+j.x,j.y),model_bits(data,at+j.x+j.y,j.z),model_bits(data,at+j.x+j.y+j.z,j.w));
-    at+=j.x+j.y+j.z+j.w;
-    share+=vec3u(model_bits(data,at,w.x),model_bits(data,at+w.x,w.y),model_bits(data,at+w.x+w.y,w.z));
+
+    if skin<32u{
+      v.joints.x+=model_bits(data,at,j.x);
+    }else{
+      v.joints+=model_channels(data,at,j);
+      at+=j.x+j.y+j.z+j.w;
+      share+=model_channels(data,at,vec4u(w,0u)).xyz;
+    }
   }
   v.weights=vec4f(vec3f(share),255.-f32(share.x+share.y+share.z))/255.;
   return v;
+}
+fn model_vertex(index:u32)->ModelVertex{
+  return model_decode(index,true,true,true,true);
+}
+
+
+
+fn projected_vertex(index:u32,refs:vec4u,flags:u32,shadow:bool)->ModelVertex{
+  let hook=(flags&16u)!=0u;
+  let normal=hook||(refs.w>>8u)!=0u||((refs.z>>18u)&127u)!=0u;
+  return model_decode(index,shadow||hook,normal,false,(refs.y&0x000fffffu)!=0u);
 }
 "#
 
@@ -6613,13 +6664,14 @@ struct DepthPoint{
 
 
 @vertex fn visual_depth(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->DepthPoint{
-    let v=model_vertex(corner);
-    let index=model_vertex_number(corner);
     let instance=model_instances[inst];
+    let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,false);
+    let index=model_vertex_number(corner);
     let m=deform(v,instance,false);
     let point=morph_point(v,instance.refs.w,index);
     let slab=slab_for(instance.refs.w);
-    let disp_n=transform_normal(m,v.norm.xyz);
+    var disp_n:vec3f;
+    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,v.norm.xyz);}
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
     var p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,false);
     /*OE_STREAM_DEPTH*/
@@ -6637,7 +6689,7 @@ struct ModelShadow {
     @location(4) p:vec3f,
 }
 fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
-    let v=model_vertex(corner);
+    let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,true);
     let index=model_vertex_number(corner);
     let m=deform(v,instance,false);
     let mask=instance.glow.w>0.&&instance.response.w<.5;
@@ -6651,7 +6703,8 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     let solid=tint_alpha>=.9999&&instance.response.w<.5&&instance.glow.w==0.;
     let separate=mask||solid;
     let slab=slab_for(instance.refs.w);
-    let disp_n=transform_normal(m,v.norm.xyz);
+    var disp_n:vec3f;
+    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,v.norm.xyz);}
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
     var swayed=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,false);
     /*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/
@@ -6694,7 +6747,13 @@ fn even_dots(at:vec2f)->f32{
     return (f32(fine*4u+wide)+.5)/16.;
 }
 @fragment fn visual_cutout(v:ModelShadow){
-    let coverage=model_alpha(v.kind,v.uv,dpdx(v.uv),dpdy(v.uv))*v.opacity.w;
+
+
+    let dx=dpdx(v.uv);let dy=dpdy(v.uv);
+    var coverage=v.opacity.w;
+    if v.opacity.y!=0.||v.opacity.z>.5||(v.custom_mat.z&2u)!=0u{
+        coverage=model_alpha(v.kind,v.uv,dx,dy)*v.opacity.w;
+    }
     if coverage<v.opacity.y||(v.opacity.y==0.&&v.opacity.w<.005){discard;}
     let opacity=abs(v.opacity.x)*select(1.,coverage,v.opacity.z>.5);
     if opacity<1.&&opacity<select(hash2(floor(v.pos.xy)),even_dots(v.pos.xy),v.opacity.x<0.){discard;}

@@ -630,13 +630,14 @@ struct DepthPoint{
 // Uses the same position algebra as `visual` so `Equal` depth tests match
 // without computing or exporting shading varyings.
 @vertex fn visual_depth(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->DepthPoint{
-    let v=model_vertex(corner);
-    let index=model_vertex_number(corner);
     let instance=model_instances[inst];
+    let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,false);
+    let index=model_vertex_number(corner);
     let m=deform(v,instance,false);
     let point=morph_point(v,instance.refs.w,index);
     let slab=slab_for(instance.refs.w);
-    let disp_n=transform_normal(m,v.norm.xyz);
+    var disp_n:vec3f;
+    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,v.norm.xyz);}
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
     var p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,false);
     /*OE_STREAM_DEPTH*/
@@ -654,7 +655,7 @@ struct ModelShadow {
     @location(4) p:vec3f,
 }
 fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
-    let v=model_vertex(corner);
+    let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,true);
     let index=model_vertex_number(corner);
     let m=deform(v,instance,false);
     let mask=instance.glow.w>0.&&instance.response.w<.5;
@@ -668,7 +669,8 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     let solid=tint_alpha>=.9999&&instance.response.w<.5&&instance.glow.w==0.;
     let separate=mask||solid;
     let slab=slab_for(instance.refs.w);
-    let disp_n=transform_normal(m,v.norm.xyz);
+    var disp_n:vec3f;
+    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,v.norm.xyz);}
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
     var swayed=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,false);
     /*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/
@@ -711,7 +713,13 @@ fn even_dots(at:vec2f)->f32{
     return (f32(fine*4u+wide)+.5)/16.;
 }
 @fragment fn visual_cutout(v:ModelShadow){
-    let coverage=model_alpha(v.kind,v.uv,dpdx(v.uv),dpdy(v.uv))*v.opacity.w;
+    // Opaque casters with no alpha cutoff only test vertex alpha. Keep
+    // derivatives outside the branch for masked and blended neighbors.
+    let dx=dpdx(v.uv);let dy=dpdy(v.uv);
+    var coverage=v.opacity.w;
+    if v.opacity.y!=0.||v.opacity.z>.5||(v.custom_mat.z&2u)!=0u{
+        coverage=model_alpha(v.kind,v.uv,dx,dy)*v.opacity.w;
+    }
     if coverage<v.opacity.y||(v.opacity.y==0.&&v.opacity.w<.005){discard;}
     let opacity=abs(v.opacity.x)*select(1.,coverage,v.opacity.z>.5);
     if opacity<1.&&opacity<select(hash2(floor(v.pos.xy)),even_dots(v.pos.xy),v.opacity.x<0.){discard;}

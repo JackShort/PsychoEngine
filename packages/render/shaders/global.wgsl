@@ -625,7 +625,22 @@ fn model_bytes(least:u32,widths:u32,data:u32,at:u32)->vec4u{
 fn nibbles(widths:u32)->u32{return (widths&15u)+((widths>>4u)&15u)+((widths>>8u)&15u)+((widths>>12u)&15u);}
 // The number of a vertex within its scene, which blend shapes count by.
 fn model_vertex_number(index:u32)->u32{return model_words[(index>>10u)*64u]+(index&1023u);}
-fn model_vertex(index:u32)->ModelVertex{
+// Read neighboring skin channels together. Four joint IDs can exceed
+// a word, so retain the individual reads for wide palettes. Skipping
+// zero-width groups also avoids a read past a record's last bit.
+fn model_channels(data:u32,at:u32,w:vec4u)->vec4u{
+  let n=w.x+w.y+w.z+w.w;
+  if n==0u{return vec4u(0u);}
+  if n>32u{
+    return vec4u(model_bits(data,at,w.x),model_bits(data,at+w.x,w.y),model_bits(data,at+w.x+w.y,w.z),model_bits(data,at+w.x+w.y+w.z,w.w));
+  }
+  let v=model_bits(data,at,n);
+  return vec4u(extractBits(v,0u,w.x),extractBits(v,w.x,w.y),extractBits(v,w.x+w.y,w.z),extractBits(v,w.x+w.y+w.z,w.w));
+}
+// Offset accounting is shared by surface, depth and shadow decoders.
+// An undeformed depth draw needs only XYZ. A skin still needs the final
+// channels, but can step across unused channels without decoding them.
+fn model_decode(index:u32,uv_color:bool,normal:bool,tangent:bool,skinned:bool)->ModelVertex{
   let head=(index>>10u)*64u;
   let px=model_words[head+1u];
   let py=model_words[head+2u];
@@ -639,34 +654,46 @@ fn model_vertex(index:u32)->ModelVertex{
   let ny=(py>>24u)&31u;
   let nz=(pz>>24u)&31u;
   v.pos=vec3f(model_coordinate(px,data,at),model_coordinate(py,data,at+nx),model_coordinate(pz,data,at+nx+ny))*unit;
+  if !uv_color&&!normal&&!skinned{return v;}
   at+=nx+ny+nz;
   let tx=model_words[head+5u];
   let ty=model_words[head+6u];
   let nu=(tx>>24u)&31u;
-  v.uv=vec2f(model_coordinate(tx,data,at),model_coordinate(ty,data,at+nu))*bitcast<f32>((((format>>8u)&255u)-1u)<<23u);
+  if uv_color{
+    v.uv=vec2f(model_coordinate(tx,data,at),model_coordinate(ty,data,at+nu))*bitcast<f32>((((format>>8u)&255u)-1u)<<23u);
+  }
   at+=nu+((ty>>24u)&31u);
   let widths=model_words[head+9u];
-  v.color=vec4f(model_bytes(model_words[head+7u],widths,data,at))/255.;
+  if uv_color{v.color=vec4f(model_bytes(model_words[head+7u],widths,data,at))/255.;}
+  if !normal&&!skinned{return v;}
   at+=nibbles(widths);
-  let turned=vec4i(model_bytes(model_words[head+8u],widths>>16u,data,at))-vec4i(128);
+  var turned:vec4i;
+  if normal{
+    turned=vec4i(model_bytes(model_words[head+8u],widths>>16u,data,at))-vec4i(128);
+    v.norm=max(vec4f(turned)/127.,vec4f(-1.));
+  }
+  if !tangent&&!skinned{return v;}
   at+=nibbles(widths>>16u);
-  v.norm=max(vec4f(turned)/127.,vec4f(-1.));
   let side=model_words[head+10u];
   let ns=(side>>16u)&15u;
-  let turn=(side&65535u)+model_bits(data,at,ns);
-  at+=ns;
-  v.tangent=vec4f(0.);
-  if turn>0u{
-    // The angle around the normal from a direction that the normal alone
-    // decides: `across` in pack.rs.
-    let raw=vec3f(turned.xyz);
-    let n=select(vec3f(0.,1.,0.),normalize(raw),any(turned.xyz!=vec3i(0)));
-    let s=select(1.,-1.,turned.z<0);
-    let a=-1./(s+n.z);
-    let b=n.x*n.y*a;
-    let angle=f32((turn-1u)>>1u)*(6.283185307/511.);
-    v.tangent=vec4f(vec3f(1.+s*n.x*n.x*a,s*b,-s*n.x)*cos(angle)+vec3f(b,s+n.y*n.y*a,-n.y)*sin(angle),select(1.,-1.,((turn-1u)&1u)!=0u));
+  if tangent{
+    var turn=side&65535u;
+    if ns!=0u{turn+=model_bits(data,at,ns);}
+    v.tangent=vec4f(0.);
+    if turn>0u{
+      // The angle around the normal from a direction that the normal alone
+      // decides: `across` in pack.rs.
+      let raw=vec3f(turned.xyz);
+      let n=select(vec3f(0.,1.,0.),normalize(raw),any(turned.xyz!=vec3i(0)));
+      let s=select(1.,-1.,turned.z<0);
+      let a=-1./(s+n.z);
+      let b=n.x*n.y*a;
+      let angle=f32((turn-1u)>>1u)*(6.283185307/511.);
+      v.tangent=vec4f(vec3f(1.+s*n.x*n.x*a,s*b,-s*n.x)*cos(angle)+vec3f(b,s+n.y*n.y*a,-n.y)*sin(angle),select(1.,-1.,((turn-1u)&1u)!=0u));
+    }
   }
+  if !skinned{return v;}
+  at+=ns;
   let skin=model_words[head+13u];
   let j=(vec4u(skin)>>vec4u(0u,5u,10u,15u))&vec4u(31u);
   let j01=model_words[head+11u];
@@ -676,10 +703,26 @@ fn model_vertex(index:u32)->ModelVertex{
   let l=model_words[head+14u];
   var share=vec3u(l&255u,(l>>8u)&255u,(l>>16u)&255u);
   if skin!=0u{
-    v.joints+=vec4u(model_bits(data,at,j.x),model_bits(data,at+j.x,j.y),model_bits(data,at+j.x+j.y,j.z),model_bits(data,at+j.x+j.y+j.z,j.w));
-    at+=j.x+j.y+j.z+j.w;
-    share+=vec3u(model_bits(data,at,w.x),model_bits(data,at+w.x,w.y),model_bits(data,at+w.x+w.y,w.z));
+    // On rigidly articulated parts only the first joint varies.
+    if skin<32u{
+      v.joints.x+=model_bits(data,at,j.x);
+    }else{
+      v.joints+=model_channels(data,at,j);
+      at+=j.x+j.y+j.z+j.w;
+      share+=model_channels(data,at,vec4u(w,0u)).xyz;
+    }
   }
   v.weights=vec4f(vec3f(share),255.-f32(share.x+share.y+share.z))/255.;
   return v;
+}
+fn model_vertex(index:u32)->ModelVertex{
+  return model_decode(index,true,true,true,true);
+}
+// A streamed or morphed piece may carry a slab. Wind and foliage use
+// normal.w. Custom vertex hooks also see the original UV, color and normal.
+// Shadow cutouts can always read the UV and vertex alpha.
+fn projected_vertex(index:u32,refs:vec4u,flags:u32,shadow:bool)->ModelVertex{
+  let hook=(flags&16u)!=0u;
+  let normal=hook||(refs.w>>8u)!=0u||((refs.z>>18u)&127u)!=0u;
+  return model_decode(index,shadow||hook,normal,false,(refs.y&0x000fffffu)!=0u);
 }
