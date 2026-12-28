@@ -245,3 +245,18 @@ test "late writes keep ordinary buffer operands, alignment and packet boundaries
     assert (try q.write_late(mut d,target,32u32,bytes)).is_err()
     assert d.stream.cmds.len() == last
 }
+
+test "late word writes match aligned byte payloads and reject invalid offsets before recording" {
+    let a = GpuDevice.new(32u32, 32u32, 1u64)
+    let b = GpuDevice.new(32u32, 32u32, 1u64)
+    let desc = gpu.BufferDesc { size: 16u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST) }
+    let x = a.create_buffer("cells", desc)?
+    let y = b.create_buffer("cells", desc)?
+    let words = [0x89ab_cdefu32, 0x0102_0304u32]
+    assert (try a.queue_write_words_late(x, 2u32, words)) is .Err(_)
+    assert (try a.queue_write_words_late(x, 12u32, words)) is .Err(_)
+    a.queue_write_words_late(x, 8u32, words)?
+    b.queue_write_late(y, 8u32, b"\xef\xcd\xab\x89\x04\x03\x02\x01")?
+    assert a.stream.cmds == b.stream.cmds
+    assert a.stream.payload == b.stream.payload
+}

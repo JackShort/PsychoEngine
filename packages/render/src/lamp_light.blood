@@ -39,6 +39,10 @@ pub struct LampLight {
     pub layout: ClusterLayout
     /// Rows that the last picture filled
     filled: u64 = 0u64
+    /// Last successful upload. Keep exact rows so changing a light in place
+    /// or replacing one with another at the same index also invalidates.
+    submitted: Vec<art.RadianceLight> = []
+    assigned: bool = false
     /// Nonzero radius and watts of the original rows, before luminance weighting.
     active: Vec<bool> = []
 }
@@ -70,19 +74,36 @@ pub fn LampLight.new(mut k: Keeper, lamps: [Lamp], profiles: [LightProfile], tie
 /// Sorts the lamps into the cells around `focus`, and sends both to the card.
 pub fn LampLight.assign(mut l: LampLight, mut k: Keeper, lamps: [art.RadianceLight], focus: pe_math.Vec3) fails { pe_gpu_abi.AbiError } {
     let n = std.num.min(lamps.len(), CLUSTER_MAX_LAMPS)
-    let reach = [FroxelLight.of(lamps[i]) for i in 0u64..n]
     let y_slices = l.layout.height_slices()
+    let same = l.assigned && n == l.filled && l.submitted.view_of() == lamps[0u64..n]
+    if same && l.lists.fits(l.layout, focus, y_slices) { return }
+
+    // Keep the cache invalid if recording either upload fails.
+    l.assigned = false
+    let reach = [FroxelLight.of(lamps[i]) for i in 0u64..n]
     l.lists.build(l.layout, focus, y_slices, reach.view_of())
-    let words = Vec.with_capacity<u8>(l.lists.words.len() * 4u64)
-    for i in 0u64..l.lists.words.len() { push_word(mut words, l.lists.words[i]) }
-    if !words.is_empty() { k.dev.queue_write_late(l.cells, 0u32, words.view_of())? }
-    // Rows that were in use and are not any more go dark.
-    let rows = std.pod.slice_to_bytes<art.RadianceLight>(lamps[0u64..n])
-    for _ in n..std.num.max(n, l.filled) { for _ in 0u64..art.RADIANCE_BYTES { rows.push(0u8) } }
-    if !rows.is_empty() { k.dev.queue_write_late(l.rows, 0u32, rows.view_of())? }
-    l.active.clear()
-    for i in 0u64..n { l.active.push(lamps[i].color_watts[3u64] > 0.0f32 && lamps[i].pos_radius[3u64] > 0.0f32) }
-    l.filled = n
+    if !l.lists.words.is_empty() {
+        k.dev.queue_write_words_late(l.cells, 0u32, l.lists.words.view_of())?
+    }
+    if !same {
+        l.submitted.clear()
+        l.submitted.reserve(std.num.max(n, l.filled))
+        if n > 0u64 { l.submitted.items.copy_from_slice(0u64, lamps, 0u64, n) }
+        // Clear rows that disappeared in the same write as the live prefix.
+        for _ in n..std.num.max(n, l.filled) {
+            l.submitted.push(art.RadianceLight {
+                pos_radius: [0.0f32; 4], color_watts: [0.0f32; 4], direction: [0.0f32; 4], cone: [0.0f32; 4]
+            })
+        }
+        if !l.submitted.is_empty() {
+            k.dev.queue_write_late(l.rows, 0u32, std.pod.vec_as_bytes<art.RadianceLight>(l.submitted))?
+        }
+        l.submitted.truncate(n)
+        l.active.clear()
+        for i in 0u64..n { l.active.push(lamps[i].color_watts[3u64] > 0.0f32 && lamps[i].pos_radius[3u64] > 0.0f32) }
+        l.filled = n
+    }
+    l.assigned = true
 }
 
 /// Tells the shaders of a picture how many lamps there are and how to find those of a cell.

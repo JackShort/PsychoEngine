@@ -810,6 +810,22 @@ priv fn GpuDevice.write_upload(mut d: GpuDevice, buf: Buffer, dst_off: u32, byte
         fail AbiError.Gpu { inner: .OutOfBounds }
     }
     let (pay_off, pay_len) = d.stream.push_payload_bytes(bytes)
+    d.write_op(buf, dst_off, pay_off, pay_len, late)
+}
+
+/// Pack little-endian light indices directly into the command stream, without
+/// building a temporary byte vector or changing the wire format.
+pub fn GpuDevice.queue_write_words_late(mut d: GpuDevice, buf: Buffer, dst_off: u32, words: [u32]) fails { AbiError } {
+    if dst_off.to_u64() % gpu.WEBGPU_COPY_ALIGN != 0u64 { fail AbiError.Gpu { inner: .Unaligned } }
+    let size = words.len() * 4u64
+    if dst_off.to_u64() + size > buf.size || size > std.u32.MAX.to_u64() { fail AbiError.Gpu { inner: .OutOfBounds } }
+    let start = d.stream.payload_start()
+    d.stream.payload.reserve(size)
+    for word in words { d.stream.payload.push_u32_le(word) }
+    d.write_op(buf, dst_off, start, size.to_u32(), true)
+}
+
+priv fn GpuDevice.write_op(mut d: GpuDevice, buf: Buffer, dst_off: u32, pay_off: u32, pay_len: u32, late: bool) {
     // Preserve the four original operands and the payload relocation index.
     d.stream.push_hdr(OP_WRITE_BUFFER, if late { 5u32 } else { 4u32 })
     d.stream.push_word(buf.id)
