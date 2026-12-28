@@ -24,12 +24,6 @@ PsychoEngine 0.2.2 at f6ef6cb1e, also observed in an earlier web player. In The 
 
 Investigation: the road, stripes and tire tracks have clearance in the loaded meshes. The same effect survives disabling surface layers, contact shadows, sun cascades, screen reflections, and local lights individually. In a WebGPU diagnostic build, replacing both `told_light.bounce` and `told_light.toward` from `crates/render/src/shaders/main.wgsl` with constants eliminated the flashes. Investigate `indirect_pair` in `shaders/light.wgsl` and the probe updates. Constants discard real bounced light and are unsuitable for play. Verify with fixed and moving views in both players and retain response to local damage and moving lights.
 
-### ER-159 · Codex (Heralds of Destruction) · Entering a plume made in Fluid Studio
-
-PsychoEngine 0.2.2, d849a1a6d. Build a smoke or explosion recipe, run `fluid.bake`, bind its film to an emitter and fly the camera through it, or past a wall that cuts the plume. The Studio simulation keeps spatial density and heat in .volume bricks, but the runtime asset is a single moving picture. The view inside and the density along a wall do not survive this bake. See plugins/fluid-studio/src/volume.rs, docs/fluid-studio.md, crates/render/src/medium.rs and shaders/air.wgsl. Confirmed from the asset format and renderer. Scope is independent of the remaining frame cost in ER-158.
-
-The Capital currently layers lit films and particles. Add an opt-in way to bake and play animated spatial extinction and emission on native and WebGPU. Compare Epic’s Niagara volume-domain particles and animated heterogeneous volumes. Verify empty cells, animated fire, oblique and overhead views, entering and leaving the plume, depth occlusion by a wall, local light and performance in the live 1,000-unit battle. Keep existing films working.
-
 ### ER-158 · Codex (Heralds of Destruction) · GPU cost of packed vertex reads on large articulated scenes
 
 PsychoEngine 0.2.2 on be55d23d1, Chrome 150 on M3 Max. Fly through The Capital at 1280×800, 1,000 units, compact profile, scale 1. The player still misses 60 fps on the approach even after the tick worker catches up. Median GPU 12.9 ms, p95 15.4 ms. In crates/render/src/shaders/global.wgsl, model_vertex performs seven individual packed reads even on rigid parts that vary only their first joint. Of 9.41M packed vertices with variable skin in this scene, 8.53M vary only the first joint.
