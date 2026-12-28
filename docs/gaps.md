@@ -22,10 +22,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 Venom 0.2.0 at 0d0bea5a0. Load a spatial package whose pinned page.mesh is distributed solely as a 19-byte Brotli stream with 1,048,576 decoded bytes through PackManifest.read and PackManifest.load. Even when the encoded and plain sizes and hashes agree, packages/art/src/pack_files.blood rejects only_packed with Unsupported compressed file. Rust's render bundle reader handles compressed-only members and both native-player guides promise these can stay compressed. Check every native opener and use the engine's codec backend without adding platform dependencies to art. Validate both hashes, output bounds, fallback and invalid data in tests.
 
-### ER-243 · Codex (Heralds of Destruction) · Standard Metal quality exceeds the fragment storage buffer limit
-
-Venom 0.2.0 on Apple M3 Max, The Capital 6212245c84a831d83702. Launch directly at --profile standard --size 640x360 with an empty data directory or select standard from compact. The first path fails before first presentation with 38 validation errors ending in pipeline 279 requesting 11 fragment storage buffers on a device permitting 10. The same failure reproduced independently before and after the menu fix. Check the shared renderer layouts and requested device limits in both engines before assigning cause. Compact starts, but a working high quality profile is required and disabling rendering features is not an acceptable fix.
-
 ### ER-239 · Codex (Heralds of Destruction) · Investigate ownership of oversized virtual texture pages
 
 Rust 0.2.2 e079f9775 and Venom 0.2.0 7017ec6db. Inspect repeated requests in web/levels.mjs when a single compressed page exceeds the resident cache budget. The current browser selection can evict that page on insertion before its waiting consumer receives it. Reproduce with a one-page scene and a smaller cache, recording transfers and decodes over subsequent frames. Compare native VirtualPageStream and TextureFeed behavior. Test shared compiled admission, one-shot handoff, duplicate requests, stale cancellations and retry under ER-178. No runtime workaround proposed. Verification pending.
