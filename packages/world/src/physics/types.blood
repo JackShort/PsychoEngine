@@ -181,18 +181,6 @@ pub fn Body.default() -> Body {
 }
 
 pub fn Body.clone_body(b: Body) -> Body {
-    let ps = Vec.with_capacity<Option<str>>(b.part_surfaces.len())
-    for i in 0u64..b.part_surfaces.len() {
-        ps.push(match b.part_surfaces[i] { .Some(s) => .Some(s.clone()), .None => .None })
-    }
-    let surfs = Vec.with_capacity<str>(b.surfaces.len())
-    for i in 0u64..b.surfaces.len() { surfs.push(b.surfaces[i].clone()) }
-    let tsurfs = Vec.with_capacity<u16>(b.triangle_surfaces.len())
-    for i in 0u64..b.triangle_surfaces.len() { tsurfs.push(b.triangle_surfaces[i]) }
-    let sections = Vec.with_capacity<u16>(b.triangle_sections.len())
-    for i in 0u64..b.triangle_sections.len() { sections.push(b.triangle_sections[i]) }
-    let uvs = Vec.with_capacity<[f32; 2]>(b.uvs.len())
-    for i in 0u64..b.uvs.len() { uvs.push(b.uvs[i]) }
     Body {
         kind: b.kind
         shape: b.shape.clone_shape()
@@ -218,12 +206,12 @@ pub fn Body.clone_body(b: Body) -> Body {
         can_sleep: b.can_sleep
         buoyancy: b.buoyancy
         surface: match b.surface { .Some(s) => .Some(s.clone()), .None => .None }
-        part_surfaces: move ps
-        surfaces: move surfs
-        triangle_surfaces: move tsurfs
-        triangle_sections: move sections
+        part_surfaces: b.part_surfaces.clone()
+        surfaces: b.surfaces.clone()
+        triangle_surfaces: b.triangle_surfaces.clone()
+        triangle_sections: b.triangle_sections.clone()
         separate_sections: b.separate_sections
-        uvs: move uvs
+        uvs: b.uvs.clone()
         frame: match b.frame { .Some(s) => .Some(s.clone()), .None => .None }
     }
 }
@@ -923,6 +911,8 @@ priv fn clone_body_slots(slots: [u32], entries: [BodyEntry]) -> Vec<u32> {
 }
 
 pub struct Physics {
+    // Derived collision data only. Cold on copies, resets and restores.
+    recent_solids: RecentSolids = RecentSolids {}
     // Only actor motion is staged here. The body table keeps its order
     // throughout that pass, and is queried by the solver after it ends.
     staging_fixed: bool = false
@@ -2323,14 +2313,10 @@ fn Physics.copy_physics(w: Physics, ready: bool) -> Physics {
             prev_pose: e.prev_pose
         })
     }
-    let versions = pe_codec.SortedMap.with_capacity<u64>(w.shape_versions.len())
-    for i in 0u64..w.shape_versions.len() {
-        if w.shape_versions.key_at(i) is .Some(id) { let _ = versions.insert(id.to_owned(), w.shape_version(id)) }
-    }
-    let changes = pe_codec.SortedMap.with_capacity<Vec<ShapeChange>>(w.shape_changes.len())
-    for i in 0u64..w.shape_changes.len() {
-        if w.shape_changes.key_at(i) is .Some(id) { let _ = changes.insert(id.to_owned(), w.known_changes(id)) }
-    }
+    // The source maps already have sorted, unique keys. Preserve that order
+    // and deep-copy the versioned geometry directly.
+    let versions = w.shape_versions.clone()
+    let changes = w.shape_changes.clone()
     let events = Vec.with_capacity<ContactEvent>(w.events.len())
     for i in 0u64..w.events.len() { events.push(w.events[i].clone_event()) }
     let broken = Vec.with_capacity<JointBreakEvent>(w.broken_joints.len())

@@ -143,8 +143,44 @@ priv fn same_solid(before: Body, p: SolidPlace, after: Body, q: SolidPlace) -> b
     true
 }
 
+/// A replacement may introduce a solid that another body has just used.
+/// Keep only small sections and bound the directory independently of the
+/// number of bodies or ticks. Slot collisions have no semantic effect. The
+/// exact indexed geometry, including winding, decides whether to reuse.
+struct RecentSolids {
+    slots: Vec<Option<SmallSolid>> = []
+    enabled: bool = true
+}
+
+struct SmallSolid {
+    vertices: Vec<[f32; 3]>
+    triangles: Vec<[u16; 3]>
+    tree: MeshTree
+}
+
+priv fn SmallSolid.matches(s: SmallSolid, vs: [[f32; 3]], ts: [[u16; 3]]) -> bool {
+    if s.vertices.len() != vs.len() || s.triangles.len() != ts.len() { return false }
+    for i in 0u64..vs.len() {
+        for j in 0u64..3u64 {
+            if std.f32.to_bits(s.vertices[i][j]) != std.f32.to_bits(vs[i][j]) { return false }
+        }
+    }
+    for i in 0u64..ts.len() { if s.triangles[i] != ts[i] { return false } }
+    true
+}
+
+priv fn MeshTree.take_new(mut t: MeshTree, mut staged: Vec<MeshBvhNode>, made: MeshTree, run: SolidPlace) {
+    let whole = SolidPlace {
+        section: run.section, corner: 0u64, corners: run.corners, face: 0u64, faces: run.faces
+        node: 0u64, nodes: made.nodes.len(), flat: 0u64, flats: made.vertex_flat.len(), radius: made.radius
+    }
+    t.take_solid(mut staged, made, whole, run)
+}
+
 /// The tree over one solid of a body, with its own numbers of corners and faces.
-priv fn Body.solid_tree(b: Body, run: SolidPlace) -> MeshTree {
+priv fn MeshTree.add_solid_tree(
+    mut t: MeshTree, mut staged: Vec<MeshBvhNode>, b: Body, run: SolidPlace, mut recent: RecentSolids,
+) {
     let vs = Vec.with_capacity<[f32; 3]>(run.corners)
     let ts = Vec.with_capacity<[u16; 3]>(run.faces)
     if b.shape is .Mesh { vertices, triangles } {
@@ -155,7 +191,28 @@ priv fn Body.solid_tree(b: Body, run: SolidPlace) -> MeshTree {
             ts.push([t[0u64] - by, t[1u64] - by, t[2u64] - by])
         }
     }
-    MeshTree.build(vs.view_of(), ts.view_of())
+    if !recent.enabled || vs.is_empty() || vs.len() > 48u64 || ts.len() > 64u64 {
+        let made = MeshTree.build(vs.view_of(), ts.view_of())
+        t.take_new(mut staged, made, run)
+        return
+    }
+    let slots = 1024u64
+    if recent.slots.is_empty() {
+        recent.slots.reserve(slots)
+        for _ in 0u64..slots { recent.slots.push(.None) }
+    }
+    let key = ts.len().to_u32()
+    for i in [0u64, vs.len() - 1u64] {
+        for j in 0u64..3u64 { key = pe.mix(key ^ std.f32.to_bits(vs[i][j])) }
+    }
+    let slot = key.to_u64() % slots
+    if recent.slots[slot] is .Some(old) && old.matches(vs.view_of(), ts.view_of()) {
+        t.take_new(mut staged, old.tree, run)
+        return
+    }
+    let made = MeshTree.build(vs.view_of(), ts.view_of())
+    t.take_new(mut staged, made, run)
+    recent.slots[slot] = .Some(SmallSolid { vertices: move vs, triangles: move ts, tree: move made })
 }
 
 /// Appends the solid at `p` of another tree. Its nodes wait in `staged` for their place, and there a
@@ -183,7 +240,7 @@ priv fn MeshTree.take_solid(mut t: MeshTree, mut staged: Vec<MeshBvhNode>, from:
 }
 
 /// One tree over all solids of a body. Those that `old` has too, at the places in `known`, come from there.
-priv fn MeshTree.of_solids(b: Body, runs: [SolidPlace], old: MeshTree, known: [u64]) -> MeshTree {
+priv fn MeshTree.of_solids(b: Body, runs: [SolidPlace], old: MeshTree, known: [u64], mut recent: RecentSolids) -> MeshTree {
     let t = MeshTree.empty()
     // Runs cover disjoint ranges of faces and corners in ascending order.
     // Reserve the flattened buffers once, including while growing the first
@@ -202,12 +259,7 @@ priv fn MeshTree.of_solids(b: Body, runs: [SolidPlace], old: MeshTree, known: [u
     for i in 0u64..runs.len() {
         let root = staged.len()
         if known[i] == NEW_SOLID {
-            let made = b.solid_tree(runs[i])
-            let whole = SolidPlace {
-                section: runs[i].section, corner: 0u64, corners: runs[i].corners, face: 0u64, faces: runs[i].faces
-                node: 0u64, nodes: made.nodes.len(), flat: 0u64, flats: made.vertex_flat.len(), radius: made.radius
-            }
-            t.take_solid(mut staged, made, whole, runs[i])
+            t.add_solid_tree(mut staged, b, runs[i], mut recent)
         } else {
             t.take_solid(mut staged, old, old.solids[known[i]], runs[i])
         }
@@ -248,11 +300,16 @@ priv fn place_solids(mut nodes: Vec<MeshBvhNode>, mut solids: Vec<SolidPlace>, s
 
 /// All that contacts need of a body after its checks.
 fn Built.of_body(b: Body) -> Built {
+    let cold = RecentSolids { enabled: false }
+    Built.of_body_with_solids(b, mut cold)
+}
+
+priv fn Built.of_body_with_solids(b: Body, mut recent: RecentSolids) -> Built {
     if !b.separate_sections { return Built.of(b.shape) }
     let .Ok(runs) = b.solid_runs() else { return .None }
     let known = Vec.with_capacity<u64>(runs.len())
     for _ in 0u64..runs.len() { known.push(NEW_SOLID) }
-    .Tree { tree: MeshTree.of_solids(b, runs.view_of(), MeshTree.empty(), known.view_of()) }
+    .Tree { tree: MeshTree.of_solids(b, runs.view_of(), MeshTree.empty(), known.view_of(), mut recent) }
 }
 
 // ---------------------------------------------------------------------------
@@ -261,7 +318,7 @@ fn Built.of_body(b: Body) -> Built {
 
 /// What `next` needs in the place of this body, and where the two shapes differ. That is known only if
 /// the body stays where it is, and if both consist of solids or both have sections.
-fn BodyEntry.remade(e: BodyEntry, next: Body, translation: [f32; 3], rotation: [f32; 4]) -> (Built, Option<Vec<[[f32; 3]; 2]>>) {
+fn BodyEntry.remade(e: BodyEntry, next: Body, translation: [f32; 3], rotation: [f32; 4], mut recent: RecentSolids) -> (Built, Option<Vec<[[f32; 3]; 2]>>) {
     let before = e.body
     let stays = e.pose.enabled && e.pose.translation == translation && e.pose.rotation == rotation
         && before.kind == next.kind && before.sensor == next.sensor && before.layer == next.layer && before.mask == next.mask
@@ -270,11 +327,11 @@ fn BodyEntry.remade(e: BodyEntry, next: Body, translation: [f32; 3], rotation: [
         let known = known_solids(before, tree.solids.view_of(), next, runs.view_of())
         let change: Option<Vec<[[f32; 3]; 2]>> = .None
         if stays { change = .Some(changed_solids(tree, next, runs.view_of(), known.view_of(), translation, rotation)) }
-        return (Built.Tree { tree: MeshTree.of_solids(next, runs.view_of(), tree, known.view_of()) }, move change)
+        return (Built.Tree { tree: MeshTree.of_solids(next, runs.view_of(), tree, known.view_of(), mut recent) }, move change)
     }
     let change: Option<Vec<[[f32; 3]; 2]>> = .None
     if stays { change = changed_sections(before, next, translation, rotation) }
-    (Built.of_body(next), move change)
+    (Built.of_body_with_solids(next, mut recent), move change)
 }
 
 /// The bounds of every solid that only one of the two has, or that differs.
@@ -402,4 +459,18 @@ priv fn box_in_world(l: pe_math.Vec3, h: pe_math.Vec3, at: [f32; 3], turn: [f32;
         hi = hi.max(p)
     }
     [lo.to_array(), hi.to_array()]
+}
+
+test "a cached solid with the same endpoints must agree on every corner and face" {
+    let vs: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32],
+    ]
+    let ts: Vec<[u16; 3]> = [[0u16, 1u16, 2u16]]
+    let old = SmallSolid { vertices: vs.clone(), triangles: ts.clone(), tree: MeshTree.empty() }
+    assert old.matches(vs.view_of(), ts.view_of())
+    ts[0u64] = [0u16, 2u16, 1u16]
+    assert !old.matches(vs.view_of(), ts.view_of())
+    ts[0u64] = [0u16, 1u16, 2u16]
+    vs[1u64] = [1.0000001192092896f32, 0.0f32, 0.0f32]
+    assert !old.matches(vs.view_of(), ts.view_of())
 }
