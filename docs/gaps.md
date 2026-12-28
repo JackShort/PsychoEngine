@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-206. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-209. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,18 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-208 · Codex (Heralds of Destruction) · Venom peer host rejects reserved-seat reconnect
+
+Venom 0.2.0 dac9eb61d and Rust 0.2.2 with compiled browser playback. Join the projected game from Chrome, run 24 ticks, disconnect, then rejoin using the invitation for the reserved seat. Venom responds with “unknown peer op” while Rust restores seat 0 at generation 2. plugins/network/src/ws_host.blood lacks a route to Room.reconnect. The local host patch passes 32 network tests including expiry and stale invitations. Both real browser players then resume for 20 additional authoritative ticks with active audio and no socket or page errors. Upstream integration pending.
+
+### ER-207 · Codex (Heralds of Destruction) · Venom native recordings lose short key and pointer transitions
+
+Desktop 337b9dc5f97fd1c41716 and Rust ed86fed4811bcec1d888. Record the same W and Shift flight, key release, freeze, resume and C camera return on the same slow presentation schedule. Rust captures 12 rows with sub-tick events and Venom captures eight. Compare crates/desktop/src/platform.rs around 1629 and 1715 with targets/player-desktop input handlers, ActionQueue.set_subtick and session_input_json_with_voters. Trace event time through the native queue, linked gameplay, controls, recording and replay. Preserve brief down/up pairs, wheel and pointer deltas exactly once across multi-tick batches. Separate correctness checks from FPS comparisons.
+
+### ER-206 · Codex (Heralds of Destruction) · Linked Venom desktop loses simulation time when rendering slows
+
+Venom 0.2.0 c12306359 with GPU cloth, desktop 337b9dc5f97fd1c41716. Run the linked Capital battle under rendering load, move with W and Shift, freeze and resume with Space, return with C. Across 84 pictures, Rust desktop ed86fed4811bcec1d888 recorded 92 ticks including 18 during 10 frozen pictures. Venom advanced exactly 84 and 10 respectively. targets/player-desktop/src/tick_worker.blood DesktopTicks.prepare_guest handles only one linked tick per picture. Respect the clock and advance the full bounded batch while preserving single ownership of mutable gameplay and one-shot edges. Local candidate advances 128 ticks over 84 pictures. Old serial executable replays all 396 new ticks and restores from ticks 289, 122 and 23 to the same final digest. Timing review and upstream integration remain open.
 
 ### ER-205 · Codex (Heralds of Destruction) · Unconfirmed browser input retirement after resuming linked gameplay
 
@@ -33,12 +45,6 @@ Rust 0.2.2 crates/desktop/src/audio/mixer.rs uses an integer duration limit. Ven
 ### ER-201 · Codex (Heralds of Destruction) · Intermittent stereo peaks escape the live limiter
 
 Rust 0.2.2 crates/desktop/src/audio/dsp.rs and Venom 0.2.0 packages/sound/src/limiter.blood. The six-millisecond detector applies its current gain to an older, sometimes louder pair. Run the seeded IMA recording damage corpus in tests/unit/audio-stream.mjs through the compiled player at 48 kHz, with reverb at zero and a dialogue cue. Both local compiled players returned peaks up to 1.132384 on valid headers. Device conversion can hard clip or distort the stereo image. Put a linked ceiling on the delayed pair without changing normal levels or the offline master. Confirm impulse response, both channels, ordinary cues, the streaming corpus and the actual device path.
-
-### ER-200 · Codex (Heralds of Destruction) · Linked Venom cloth skips detail and the batched GPU solver
-
-Rust 0.2.2 browser ed86fed4811bcec1d888 and Venom 0.2.0 browser b7354fed26dca70596f8. Load The Capital, move the camera along the sniper line and inspect cloth counts in the live player. Both export the same 4,320 and 4,281 cloak indices. Rust reports up to 289,268 fine vertices in a 63-sample flight. Venom processes 26,910 base vertices on CPU and reports zero fine vertices. Earlier fast exports with only 102 and 108 indices dropped geometry on import and cannot serve as the comparison.
-
-Rust crates/render/src/visual.rs selects in-view and shadow-casting pieces for plugins/cloth/src/xpbd. Venom packages/pe-stage/src/running.blood enters plugins/cloth/src/live_frame.blood before visibility selection. live_cast.blood leaves detail absent. The GPU helper in render.blood has no full live solver caller. Retain every shell, connect the fine surface and equivalent batched GPU path, keep the CPU fallback and compare visible and shadow poses, allocations, dispatches and timings in matched native and browser footage. Investigation confirmed in browser. Native and fixes remain open.
 
 ### ER-194 · Codex (Heralds of Destruction) · Near-field spatial mix differs between players
 
