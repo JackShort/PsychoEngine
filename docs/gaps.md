@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-226. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-229. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,6 +18,18 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
+### ER-228 · Codex (Heralds of Destruction) · Browser export can pair incompatible glue and WebAssembly
+
+Rust 0.2.2 at 789410474 and Venom 0.2.0 through 020fd8015. Retain an older target/client and deploy newer web modules, then check the installed client for pe_worker_plan, the sound mixer and display functions. A 54,158,330-byte Rust client shares the current script mark but lacks required player functions. It fails 24 tests including audio and timing. Older Venom modules can also lack the required exports. Check pack::frontend and web_client_sources in the actual exporter. Rebuilding the matching client resolves the tests. Test refusal and remediation for incompatible pairs without rejecting supported feature subsets.
+
+### ER-227 · Codex (Heralds of Destruction) · Rust browser packaging reads a different Cargo target directory
+
+Rust 0.2.2 at 4c007b1bd. Set CARGO_TARGET_DIR to a separate absolute directory and run scripts/wasm.sh web without PE_WEB_THREADS. Cargo writes the new binary there, but wasm-bindgen unconditionally reads target/wasm32-unknown-unknown/web/player.wasm. Packaging fails on a clean tree and risks bundling stale code in a warm one. The threaded branch already uses the override. Venom scripts/wasm.sh has a separate PE_WASM_DB and explicit output path. A local Rust fix uses the same target root for compilation and packaging. The reproducer then packages 32,908,970 bytes and all 238 browser unit checks pass.
+
+### ER-226 · Codex (Heralds of Destruction) · Replacing an input on replay can publish the old camera and simulation
+
+Rust 0.2.2 at 4c007b1bd and Venom 0.2.0 at 020fd8015. Move left on tick one, advance twice, seek back to zero, prepare tick one on a worker and reverse direction before publication. Both crates/world/src/run/ahead.rs and packages/world/src/run_ahead.blood compare only command counts. One replacement still counts as one. The Rust native test accepts the stale result. Venom's worker stamp is unchanged and a linked browser module accepts the old command with a different camera and digest from serial play. Until corrected, discard speculative work on a replay fork. Track destructive input edits on the tape in constant time and reject previous work before committing it. Verify both branches, including the threaded battle and desktop queues.
+
 ### ER-225 · Codex (Heralds of Destruction) · Pinned scale changes can miss the render target
 
 Rust 0.2.2 at 789410474 and Venom 0.2.0 integrating over 4aa11d3e2. At 7680×4320 hold the display extent fixed and change the requested scale from 0.800 to 0.801. web/runtime.mjs configureTarget checks for a change greater than .002, so an internal grid change of 8×4 pixels can be skipped. In Venom targets/player-web/src/scene_render.blood also check creation and resize against the even-grid, mobile and device constraints in Rust crates/render/src/render.rs. Source finding, GPU reproduction in progress. Compare the actual derived extents in the compiled renderer and skip only identical targets.
@@ -29,10 +41,6 @@ Rust 0.2.2 at 789410474 and Venom 0.2.0 integrating over 4aa11d3e2. With Auto se
 ### ER-222 · Codex (Heralds of Destruction) · A late save failure can cancel a newer restore
 
 Rust 0.2.2 and Venom 0.2.0, web/arcade.mjs. Start loading a slot, cancel it, start loading another slot and deliver the original failure after the second operation begins. The invalid handler checks the cancelled ID only if no operation is active. A stale failure can mark the new slot invalid and send the player back to the menu. Keep the pending request identity in the compiled flow, match the response before changing the slot and check cancellation during replay or device recovery. The first controller tests pass in Rust. Both platforms and the integrated browser remain under test.
-
-### ER-219 · Codex (Heralds of Destruction) · Material override specialization rejects a valid folded vector
-
-Rust 0.2.2 at 8c403ddae and Venom 0.2.0 on the local native Dawn replacement for ER-172. Run material.validate on a programmable surface with `let a=vec2f(0.5,0.1); var o=oe_surface(p); let q=p.uv; let b=a.y-q.y; o.opacity=b; return o;`. In crates/world/src/materials/shader.rs the first WGSL check accepts this code. Naga 31.0.1 process_overrides then returns ExpressionAlreadyInScope. Reversing the operand order or using a nonconstant vector avoids the error. The independent Tint frontend and lowering pass accept the source. Reproduced on the stock CLI specialization test and smaller variants. Authors can use a const for this initializer. Investigate specialization and runtime injection together. Preserve original typing, immutability, source diagnostics and cost checks. Verify compiled materials through native and browser pipelines in both languages.
 
 ### ER-215 · Codex (Heralds of Destruction) · Linked browser worker snapshot costs can slow the game clock
 
@@ -75,6 +83,8 @@ Venom 0d400d52a has a confirmed lifetime error in `web/player.mjs`. Create a ren
 The 0.2.0-venom builds through 48417a924 invoke Cargo through `scripts/wgpu.sh` for the command processor and shader compiler in `ffi/wgpu/native`. `scripts/native.sh` and `scripts/build.sh` cannot build a standalone Venom toolchain without it. The player interprets render commands outside Venom. The editor also consumes a Naga-specific serialization to obtain diagnostics and shader costs. This conflicts with the requirement for a fully independent native toolchain.
 
 Implement the command processor in Venom on top of a platform graphics API, keep GPU object lifetimes explicit, and replace the Naga-specific authoring boundary with native validation and reflection. A WebGPU C driver probe reached Metal on Apple M3 Max. It establishes device availability only. Validate both runtime and authoring, all required formats and features, existing diagnostics, actual game output and frame costs before claiming independence.
+
+Apple Silicon is now on Dawn with Metal in Venom 020fd8015. Its WebGPU command decoder runs in Venom. The clean archive matched the tested build and all 92 binding checks passed. The material fixture matched Rust cb55a67d5 in 38 linked checks. Linux and Windows still use the existing Rust graphics dependency including the older specialization path. Leave this item open until the supported native targets are independently verified.
 
 ### ER-158 · Codex (Heralds of Destruction) · GPU cost of packed vertex reads on large articulated scenes
 
