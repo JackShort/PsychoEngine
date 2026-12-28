@@ -586,7 +586,7 @@ priv fn sound_bus_name(b: sound.Bus) -> str {
     }
 }
 
-priv fn on_ui_control(semantics: [std.json.Value], cx: f64, cy: f64) -> bool {
+fn on_ui_control(semantics: [std.json.Value], cx: f64, cy: f64) -> bool {
     for i in 0u64..semantics.len() {
         let n = semantics[i]
         let disabled = match n.get_view("disabled") { .Some(.Bool { value }) => value, _ => false }
@@ -1277,93 +1277,45 @@ pub fn step_desktop_script(
 
         let game_model = build_ui_game_model(session,closing,window,mode_keeper,devices,hold)
 
-        // 1. Key / Tap
-        if interface.j_get_str(step, "key") is .Some(code) {
-            let down = match step.get_view("down") { .Some(.Bool { value }) => value, _ => true }
-            screen.used(now_ns, false)
+        // Script input uses the same logical coordinates, modifier bits,
+        // and command dispatch as a physical keyboard, mouse or touch.
+        for field in ["key","tap"] {
+            let .Some(code) = interface.j_get_str(step,field) else { continue }
+            let tap = field=="tap"
+            let down = tap || (interface.j_get_bool(step,"down") ?? true)
+            screen.used(now_ns,false)
             if world.Modifiers.code(code) is .Some(m) {
                 script.modifiers = if down { script.modifiers.union(m) } else { script.modifiers.without(m) }
             }
-            if down {
-                devices.using_pad = false
-                if session.is_playing() && devices.input.is_bound(code, script.modifiers) {
-                    devices.input.key_down(code, script.modifiers)
-                } else {
-                    let ke = std.json.object()
-                    ke.push("type", interface.j_str("key"))
-                    ke.push("key", interface.j_str(code))
-                    let cmds = session.route_ui(ke.finish(), game_model)
-                    for ci in 0u64..cmds.len() {
-                        dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut pools, now_ns)
-                    }
-                }
-            } else {
-                devices.input.key_up(code)
-            }
-        }
-        if interface.j_get_str(step, "tap") is .Some(code) {
-            screen.used(now_ns, false)
+            if !down { devices.input.key_up(code); continue }
             devices.using_pad = false
-            if session.is_playing() && devices.input.is_bound(code, script.modifiers) {
-                devices.input.key_down(code, script.modifiers)
+            let mods = script.held(step)
+            let repeated = !tap && interface.j_get_flag(step,"repeat")
+            if session.is_playing() && devices.input.is_bound(code,mods) {
+                if !repeated { devices.input.key_down(code,mods) }
             } else {
-                let ke = std.json.object()
-                ke.push("type", interface.j_str("key"))
-                ke.push("key", interface.j_str(code))
-                let cmds = session.route_ui(ke.finish(), game_model)
+                let key = script_event("key",mods)
+                key = interface.j_set(key,"key",interface.j_str(code))
+                key = interface.j_set(key,"repeat",interface.j_bool(repeated))
+                if interface.j_get_str(step,"typed") is .Some(text) {
+                    key = interface.j_set(key,"text",interface.j_str(text))
+                }
+                let cmds = session.route_ui(key,game_model)
                 for ci in 0u64..cmds.len() {
                     dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut pools, now_ns)
                 }
             }
-            script.release_keys.push(code)
+            if tap { script.release_keys.push(code.clone()) }
         }
-
-        // 2. Press node by semantic ID (pointermove -> pointerdown -> pointerup at center)
-        if interface.j_get_str(step, "press") is .Some(id) {
-            screen.used(now_ns, false)
-            let .Some((cx, cy)) = find_semantic_node_center(semantics.view_of(), id) else {
-                return .Err("no interface node ${id}")
-            }
-            let kinds: [str; 3] = ["pointermove", "pointerdown", "pointerup"]
-            for ki in 0u64..3u64 {
-                let pe_ev = std.json.object()
-                pe_ev.push("type", interface.j_str(kinds[ki]))
-                pe_ev.push("x", interface.j_f64(cx))
-                pe_ev.push("y", interface.j_f64(cy))
-                pe_ev.push("button", interface.j_i64(0i64))
-                pe_ev.push("device", interface.j_str("mouse"))
-                pe_ev.push("id", interface.j_i64(1i64))
-                let cmds = session.route_ui(pe_ev.finish(), game_model)
+        let packets = script_pointers(step,semantics.view_of())?
+        let mods = script.held(step)
+        for p in packets {
+            screen.used(now_ns,false)
+            if script.pointer(p,semantics.view_of(),mut devices,mut hold,session.is_playing(),mods,now_ns) is .Some(event) {
+                let cmds = session.route_ui(event,game_model)
                 for ci in 0u64..cmds.len() {
                     dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut pools, now_ns)
                 }
-            }
-        }
-
-        // 3. Click at coordinates (routes UI pointer events AND triggers bound gameplay mouse button 0 when not on a UI control)
-        if step.get_view("click") is .Some(.List { items }) && items.len() >= 2u64 {
-            screen.used(now_ns, false)
-            let cx = items[0u64].as_f64() ?? 0.0
-            let cy = items[1u64].as_f64() ?? 0.0
-            let hit_ui = on_ui_control(semantics.view_of(), cx, cy)
-            let kinds: [str; 3] = ["pointermove", "pointerdown", "pointerup"]
-            for ki in 0u64..3u64 {
-                let pe_ev = std.json.object()
-                pe_ev.push("type", interface.j_str(kinds[ki]))
-                pe_ev.push("x", interface.j_f64(cx))
-                pe_ev.push("y", interface.j_f64(cy))
-                pe_ev.push("button", interface.j_i64(0i64))
-                pe_ev.push("device", interface.j_str("mouse"))
-                pe_ev.push("id", interface.j_i64(1i64))
-                let cmds = session.route_ui(pe_ev.finish(), game_model)
-                for ci in 0u64..cmds.len() {
-                    dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut pools, now_ns)
-                }
-            }
-            if session.is_playing() && !hit_ui {
-                devices.using_pad = false
-                devices.input.button_down(0u32, script.modifiers)
-                devices.input.button_up(0u32)
             }
         }
 
@@ -1413,8 +1365,40 @@ pub fn step_desktop_script(
         if step.get_view("focus") is .Some(.Bool { value }) {
             devices.focused = value
             if !value {
+                if hold.locked && session.mode=="playing" {
+                    session.paused = true
+                    session.mode = "paused"
+                }
+                let _ = hold.sync(0u64,false)
                 script.modifiers = world.Modifiers.none()
+                devices.stop_rumble()
                 devices.let_go()
+                let blur = std.json.object()
+                blur.push("kind",interface.j_str("blur"))
+                blur.push("owner",interface.j_str("platform"))
+                session.device_trace.push(blur.finish())
+                let cmds = session.route_ui(script_event("cancel",script.modifiers),game_model)
+                for ci in 0u64..cmds.len() {
+                    dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut pools, now_ns)
+                }
+            }
+        }
+        if step.get_view("visible") is .Some(.Bool { value }) {
+            script.hidden = !value
+            session.carry = 0i64
+            if value {
+                speaker.resume()
+            } else {
+                let _ = hold.sync(0u64,false)
+                script.modifiers = world.Modifiers.none()
+                devices.stop_rumble()
+                devices.let_go()
+                if session.mode=="playing" || session.mode=="replay" {
+                    session.mode = "paused"
+                    session.paused = true
+                }
+                speaker.pause()
+                closing.hidden()
             }
         }
         if step.get_view("command") is .Some(cv) {

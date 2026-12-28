@@ -38,7 +38,7 @@ priv fn fork_tick_guest(
 struct DesktopGuestFrame {
     tick: world.GuestTick
     end: Option<world.MatchEnd>
-    saved: str
+    saved: Option<str>
 }
 
 priv fn stage_script(
@@ -48,11 +48,17 @@ priv fn stage_script(
 ) -> Result<DesktopGuestFrame,str> {
     world.PluginSet.swap_walk(mut plugins, mut walk)
     let frame = begin_desktop_guest(mut state, mut script, mut plugins, commands, mut cb)?
-    if frame.ran {
-        cb.module.commit_compiled_program()
-        cb.last_save = cb.module.saved_state()
+    // The linked guest has an input recording, not a restorable state
+    // string. Its keep handle stays alive until publish_row accepts the
+    // detached world. Only dynamic guest replicas can commit here.
+    let saved: Option<str> = if cb.module.recording_only() { .None } else {
+        if frame.ran {
+            cb.module.commit_compiled_program()
+            cb.last_save = cb.module.saved_state()
+        }
+        .Some(cb.last_save.clone())
     }
-    .Ok(DesktopGuestFrame { tick: move frame.tick, end: move frame.end, saved: cb.last_save.clone() })
+    .Ok(DesktopGuestFrame { tick: move frame.tick, end: move frame.end, saved: move saved })
 }
 
 priv fn finish_script(
@@ -61,7 +67,7 @@ priv fn finish_script(
 ) -> Result<world.SimStep,str> {
     let step = state.finish_guest_tick(mut plugins, move frame.tick)?
     world.PluginSet.swap_walk(mut plugins, mut walk)
-    put_desktop_compiled_save(mut state.play,frame.saved)
+    if move frame.saved is .Some(text) { put_desktop_compiled_save(mut state.play,text) }
     if frame.end is .Some(ended) { state.result=.Some(move ended) }
     .Ok(move step)
 }
@@ -197,6 +203,7 @@ struct BegunLook {
 /// At most thirty submitted rows need to be tracked. Map every result back
 /// to the command count observed before submission to reject late edits.
 struct DesktopTicks {
+    linked: bool = false
     guests: Vec<DesktopCompiledBridge> = []
     detached: Vec<world.Ahead<world.VenomScriptModule, pe_stock.DesktopPluginSet>> = []
     generation: u64 = 0u64
@@ -209,7 +216,11 @@ struct DesktopTicks {
     here: u32 = 0u32
 }
 
-fn DesktopTicks.forget(mut b: DesktopTicks) {
+fn DesktopTicks.forget(mut b: DesktopTicks, mut compiled: Vec<DesktopCompiledBridge>) {
+    if b.linked && !compiled.is_empty() && compiled[0].module.recording_only() {
+        compiled[0].module.rollback_compiled_program()
+    }
+    b.linked = false
     close_desktop_guests(mut b.guests)
     b.detached.clear()
     b.active = false
@@ -249,8 +260,11 @@ fn DesktopTicks.start(
     std.sync.Shared.with(worker.generation, { v => v.store(b.generation, .Release) })
     while worker.replies.try_recv() is .Ok(_) {}
     if !compiled.is_empty() {
-        let .Ok(guest) = fork_tick_guest(run, compiled[0u64]) else { return false }
-        b.guests.push(move guest)
+        b.linked = compiled[0].module.recording_only()
+        if !b.linked {
+            let .Ok(guest) = fork_tick_guest(run, compiled[0u64]) else { return false }
+            b.guests.push(move guest)
+        }
         b.detached.push(move state)
         b.active = true
         return true
@@ -273,13 +287,20 @@ priv fn stage_linked(
     })
 }
 
-priv fn DesktopTicks.prepare_guest(mut b: DesktopTicks, mut slot: DesktopTickSlot) -> bool {
-    if !b.guests.is_empty() {
+priv fn DesktopTicks.prepare_guest(
+    mut b: DesktopTicks, mut slot: DesktopTickSlot, mut compiled: Vec<DesktopCompiledBridge>,
+) -> bool {
+    if b.linked || !b.guests.is_empty() {
         if !b.pending.is_empty() || b.detached.is_empty() { return false }
         let started = std.perf.now_ns()
         let prepared = Vec.new<DesktopGuestFrame>()
-        stage_linked(mut b.detached[0u64], mut slot.row[0u64], mut b.guests[0u64], mut prepared)
-        if prepared.is_empty() { b.forget(); return false }
+        if b.linked {
+            if compiled.is_empty() { b.forget(mut compiled); return false }
+            stage_linked(mut b.detached[0u64], mut slot.row[0u64], mut compiled[0], mut prepared)
+        } else {
+            stage_linked(mut b.detached[0u64], mut slot.row[0u64], mut b.guests[0u64], mut prepared)
+        }
+        if prepared.is_empty() { b.forget(mut compiled); return false }
         slot.guests = move prepared
         slot.shadow = std.mem.replace(mut b.detached, Vec.new<world.Ahead<world.VenomScriptModule, pe_stock.DesktopPluginSet>>())
         slot.elapsed = std.perf.now_ns() - started
@@ -290,13 +311,13 @@ priv fn DesktopTicks.prepare_guest(mut b: DesktopTicks, mut slot: DesktopTickSlo
 fn DesktopTicks.submit(
     mut b: DesktopTicks, worker: DesktopTickWorker,
     run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
-    tick: u32,
+    tick: u32, mut compiled: Vec<DesktopCompiledBridge>,
 ) -> bool {
     let .Some(row) = run.ahead_row(tick) else { return false }
     let slot = DesktopTickSlot { generation: b.generation, tick, row: [move row] }
-    if !b.prepare_guest(mut slot) { return false }
+    if !b.prepare_guest(mut slot, mut compiled) { return false }
     let request = DesktopWork.Step { slot: move slot }
-    if worker.requests.try_send(move request).is_err() { b.forget(); return false }
+    if worker.requests.try_send(move request).is_err() { b.forget(mut compiled); return false }
     b.pending.push(PendingInput { tick, count: run.inputs.count_at_tick(tick) })
     true
 }
@@ -305,34 +326,35 @@ fn DesktopTicks.submit(
 fn DesktopTicks.take(
     mut b: DesktopTicks, worker: DesktopTickWorker,
     mut run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
-    wait: bool,
+    wait: bool, mut compiled: Vec<DesktopCompiledBridge>,
 ) -> Result<bool, str> {
     if b.pending.is_empty() { return .Ok(false) }
     let next = b.pending[0u64]
     if !run.valid_ahead_row(next.tick, next.count) {
-        b.forget()
+        b.forget(mut compiled)
         return .Ok(false)
     }
     loop {
         let slot = if wait {
             try { worker.replies.recv()? } catch {
-                std.sync.ChannelClosed => { b.forget(); return .Ok(false) }
+                std.sync.ChannelClosed => { b.forget(mut compiled); return .Ok(false) }
             }
         } else {
             let .Ok(ready) = worker.replies.try_recv() else { return .Ok(false) }
             move ready
         }
         if slot.generation != b.generation { continue }
-        if !slot.ready || slot.tick != next.tick { b.forget(); return .Ok(false) }
-        let .Ok(row) = try slot.row.pop() else { b.forget(); return .Ok(false) }
+        if !slot.ready || slot.tick != next.tick { b.forget(mut compiled); return .Ok(false) }
+        let .Ok(row) = try slot.row.pop() else { b.forget(mut compiled); return .Ok(false) }
         let _ = try b.pending.remove(0u64)
         let accepted = run.publish_row(move row)?
         if accepted {
+            if b.linked { compiled[0].module.commit_compiled_program() }
             if !slot.shadow.is_empty() { b.detached = move slot.shadow }
             b.measure(slot.elapsed)
             b.beside += 1u32
         }
-        if !accepted || run.state.result is .Some(_) { b.forget() }
+        if !accepted || run.state.result is .Some(_) { b.forget(mut compiled) }
         return .Ok(accepted)
     }
     .Ok(false)

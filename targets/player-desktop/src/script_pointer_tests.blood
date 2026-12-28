@@ -1,0 +1,56 @@
+namespace pe_player_desktop
+
+priv fn pointer_script() -> DesktopScript {
+    DesktopScript {
+        steps:[], next:0u64, base_dir:".", since_ns:0u64, deadline_ns:0u64, frames:0u64,
+        release_keys:[], modifiers:world.Modifiers.none(), pending_capture:.None,
+        scripted_pads:[], pads_overridden:false
+    }
+}
+
+test "desktop replay carries right mouse, modifiers, unbounded drag and release" {
+    let s = pointer_script()
+    let devices = DeviceInput.new(world.ControlPlan.none(),true)
+    let hold = MouseHold.new(.Visible)
+    hold.simulated = true
+    let _ = hold.follow(true)
+    let mods = world.Modifiers.flags(true,false,false,true)
+    let down = ScriptPointer { kind:"pointerdown", x:54.0, y:30.0, button:2i64 }
+    let .Some(first) = s.pointer(down,[],mut devices,mut hold,true,mods,1000000u64) else { assert false; return }
+    assert interface.j_get_i64(first,"button")==.Some(2i64)
+    assert interface.j_get_flag(first,"shift") && interface.j_get_flag(first,"meta")
+    assert interface.j_get_flag(first,"control") && !interface.j_get_flag(first,"ctrl")
+    assert interface.j_get_u64(first,"clicks")==.Some(1u64)
+    assert hold.drag(2i64)==.Some(pe.ffi.sdl3.CURSOR_CAPTURED)
+    let motion = ScriptPointer { kind:"motion", x:2000.0, y:-90.0 }
+    let .Some(moved) = s.pointer(motion,[],mut devices,mut hold,true,mods,2000000u64) else { assert false; return }
+    assert interface.j_get_str(moved,"type")==.Some("pointermove")
+    assert interface.j_get_f64(moved,"x")==.Some(2054.0)
+    assert interface.j_get_f64(moved,"y")==.Some(-60.0)
+    let up = ScriptPointer { kind:"pointerup", x:54.0, y:30.0, button:2i64 }
+    let .Some(finished) = s.pointer(up,[],mut devices,mut hold,true,mods,3000000u64) else { assert false; return }
+    assert interface.j_get_f64(finished,"x")==.Some(2054.0)
+    assert interface.j_get_i64(finished,"button")==.Some(2i64)
+    assert !hold.locked && hold.mode==.Visible
+    assert s.pointer(motion,[],mut devices,mut hold,true,mods,4000000u64) is .None
+    let .Some(double) = s.pointer(down,[],mut devices,mut hold,true,mods,5000000u64) else { assert false; return }
+    assert interface.j_get_u64(double,"clicks")==.Some(2u64)
+    let .Some(later) = s.pointer(down,[],mut devices,mut hold,true,mods,455000000u64) else { assert false; return }
+    assert interface.j_get_u64(later,"clicks")==.Some(1u64)
+}
+
+test "desktop replay separates touch, wheel and captured motion in script order" {
+    let .Ok(step) = try std.json.Value.parse(r#"{"pointer":"pointerdown","device":"touch","x":12,"y":50,"wheel":-5.5,"motion":[14,9],"meta":true}"#)
+        else { assert false; return }
+    let .Ok(seq) = script_pointers(step,[]) else { assert false; return }
+    assert seq.len()==3u64 && seq[0u64].device=="touch" && seq[1u64].kind=="wheel" && seq[2u64].kind=="motion"
+    let s = pointer_script()
+    let mods = s.held(step)
+    let devices = DeviceInput.new(world.ControlPlan.none(),true)
+    let hold = MouseHold.new(.Visible)
+    let .Some(wheel) = s.pointer(seq[1u64],[],mut devices,mut hold,true,mods,0u64) else { assert false; return }
+    assert interface.j_get_f64(wheel,"delta")==.Some(-5.5)
+    assert interface.j_get_f64(wheel,"x")==.Some(12.0)
+    assert interface.j_get_flag(wheel,"meta")
+    assert s.pointer(seq[2u64],[],mut devices,mut hold,true,mods,0u64) is .None
+}

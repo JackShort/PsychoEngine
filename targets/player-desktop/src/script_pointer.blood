@@ -1,0 +1,141 @@
+/// Script coordinates are logical points just like page pointer events.
+/// A captured script must never request a relative mouse from the OS.
+namespace pe_player_desktop
+
+fn DesktopScript.held(s: DesktopScript, step: std.json.Value) -> world.Modifiers {
+    s.modifiers.union(world.Modifiers.flags(
+        interface.j_get_flag(step,"shift"),interface.j_get_flag(step,"ctrl"),
+        interface.j_get_flag(step,"alt"),interface.j_get_flag(step,"meta")))
+}
+
+fn script_event(kind: str, held: world.Modifiers) -> std.json.Value {
+    let event = std.json.object()
+    let bits = held.bits
+    event.push("type",interface.j_str(kind))
+    event.push("shift",interface.j_bool((bits & 2u32) != 0u32))
+    event.push("ctrl",interface.j_bool((bits & 1u32) != 0u32))
+    event.push("alt",interface.j_bool((bits & 4u32) != 0u32))
+    event.push("meta",interface.j_bool((bits & 8u32) != 0u32))
+    event.push("control",interface.j_bool((bits & 9u32) != 0u32))
+    event.finish()
+}
+
+struct ScriptPointer {
+    kind: str
+    x: f64
+    y: f64
+    button: i64 = 0i64
+    device: str = "mouse"
+    delta: f64 = 0.0
+}
+
+priv fn click_sequence(mut packets: Vec<ScriptPointer>, x: f64, y: f64) {
+    let kinds = ["pointermove","pointerdown","pointerup"]
+    for kind in kinds { packets.push(ScriptPointer { kind:kind.clone(), x, y }) }
+}
+
+fn script_pointers(step: std.json.Value, semantics: [std.json.Value]) -> Result<Vec<ScriptPointer>,str> {
+    let packets = Vec.new<ScriptPointer>()
+    let x = interface.j_get_f64(step,"x") ?? 0.0
+    let y = interface.j_get_f64(step,"y") ?? 0.0
+    if interface.j_get_str(step,"pointer") is .Some(kind) {
+        packets.push(ScriptPointer {
+            kind:kind.clone(), x,y,button:interface.j_get_i64(step,"button") ?? 0i64,
+            device:interface.j_get_str(step,"device") ?? "mouse"
+        })
+    }
+    if step.get_view("click") is .Some(.List { items }) && items.len() >= 2u64 {
+        click_sequence(mut packets,items[0u64].as_f64() ?? 0.0,items[1u64].as_f64() ?? 0.0)
+    }
+    if interface.j_get_str(step,"press") is .Some(id) {
+        let .Some((cx,cy)) = find_semantic_node_center(semantics,id) else {
+            return .Err("no interface node ${id}")
+        }
+        click_sequence(mut packets,cx,cy)
+    }
+    if interface.j_get_f64(step,"wheel") is .Some(delta) {
+        packets.push(ScriptPointer { kind:"wheel",x,y,delta })
+    }
+    if step.get_view("motion") is .Some(.List { items }) && items.len() >= 2u64 {
+        packets.push(ScriptPointer {
+            kind:"motion",x:items[0u64].as_f64() ?? 0.0,y:items[1u64].as_f64() ?? 0.0
+        })
+    }
+    .Ok(move packets)
+}
+
+priv fn ScriptPointer.event(p: ScriptPointer, mods: world.Modifiers) -> std.json.Value {
+    let event = script_event(p.kind,mods)
+    event = interface.j_set(event,"x",interface.j_f64(p.x))
+    event = interface.j_set(event,"y",interface.j_f64(p.y))
+    if p.kind=="wheel" { return interface.j_set(event,"delta",interface.j_f64(p.delta)) }
+    event = interface.j_set(event,"device",interface.j_str(p.device))
+    event = interface.j_set(event,"button",interface.j_i64(p.button))
+    event = interface.j_set(event,"id",interface.j_i64(1i64))
+    event
+}
+
+fn DesktopScript.pointer(
+    mut s: DesktopScript, p: ScriptPointer, semantics: [std.json.Value],
+    mut devices: DeviceInput, mut hold: MouseHold, playing: bool,
+    mods: world.Modifiers, now_ns: u64,
+) -> Option<std.json.Value> {
+    if p.kind=="motion" {
+        if !hold.locked || !playing { return .None }
+        if hold.drag_by(p.x,p.y) is .Some(d) {
+            let drag = ScriptPointer {kind:"pointermove",button:d.button,x:d.x,y:d.y}
+            return .Some(drag.event(mods))
+        }
+        devices.input.look(p.x,p.y,.Captured,true)
+        return .None
+    }
+    if p.kind=="wheel" { return .Some(p.event(mods)) }
+    let at = [p.x,p.y]
+    let down = p.kind=="pointerdown"
+    let up = p.kind=="pointerup"
+    let hit = down && on_ui_control(semantics,p.x,p.y)
+    let held = devices.input.held_with(mods)
+    if p.device=="mouse" {
+        hold.observe(p.kind,p.button,1i64,p.x,p.y)
+        if up {
+            let (ended,_) = hold.end_drag(p.button)
+            if ended is .Some(d) {
+                devices.pointer = .Some(at)
+                let drag = ScriptPointer {kind:p.kind.clone(),button:d.button,x:d.x,y:d.y}
+                return .Some(drag.event(mods))
+            }
+        }
+        if down && playing && (hold.locked || !hit) && p.button>=0i64 {
+            devices.using_pad = false
+            devices.input.button_down(p.button.to_u32(),held)
+        }
+        if up && p.button>=0i64 { devices.input.button_up(p.button.to_u32()) }
+        if hold.locked { return .None }
+        if p.kind=="pointermove" && playing && devices.pointer is .Some(last) {
+            devices.input.look(p.x-last[0u64],p.y-last[1u64],.Pointer,false)
+        }
+        devices.pointer = .Some(at)
+    } else if p.device=="touch" {
+        if down {
+            if !hit { devices.input.fingers.land(0i64,1i64,at) }
+        } else if p.kind=="pointermove" {
+            devices.input.slide(1i64,at,playing,hold.locked)
+        } else { devices.input.fingers.lift(0i64,1i64) }
+    }
+    if p.kind=="pointercancel" { devices.let_go() }
+    let event = p.event(mods)
+    if down {
+        let dx = p.x-s.press_x
+        let dy = p.y-s.press_y
+        let again = s.presses>0u64 && now_ns>=s.press_ns && now_ns-s.press_ns<450000000u64
+            && p.button==s.press_button && dx*dx+dy*dy<36.0
+        s.presses = if again { (s.presses % 3u64)+1u64 } else { 1u64 }
+        s.press_x = p.x
+        s.press_y = p.y
+        s.press_button = p.button
+        s.press_ns = now_ns
+        event = interface.j_set(event,"modifiers",interface.j_u64(held.bits.to_u64()))
+        event = interface.j_set(event,"clicks",interface.j_u64(s.presses))
+    }
+    .Some(move event)
+}

@@ -1672,6 +1672,12 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     let .Some(proj) = r.template() else { return .Ok(false) }
     if !desktop_project_uses_compiled_pe_frame(proj) { return .Ok(false) }
     let cb = DesktopCompiledBridge.open(proj, r.state.seed, r.plugins, r.state.play)?
+    if cb.module.recording_only() {
+        let .Some(opening) = s.run.take() else { cb.close(); return .Ok(false) }
+        let published = pe_linked.publish_opening(mut opening,cb.module)
+        s.run = .Some(move opening)
+        if published is .Err(why) { cb.close(); return .Err(why) }
+    }
     if !s.compiled.is_empty() {
         s.compiled[0u64].close()
         s.compiled.clear()
@@ -1965,12 +1971,12 @@ fn PlaySession.settle_ticks(
     if !s.ticks.active { return }
     if s.run.take() is .Some(run) {
         while !s.ticks.pending.is_empty() && s.fault.is_empty() {
-            match s.ticks.take(worker, mut run, true) {
+            match s.ticks.take(worker, mut run, true, mut s.compiled) {
                 .Err(why) => { s.fault = why.clone(); break }
                 .Ok(false) => break
                 .Ok(true) => {}
             }
-            if !s.compiled.is_empty() {
+            if !s.compiled.is_empty() && !s.compiled[0].module.recording_only() {
                 s.compiled[0u64].last_save = desktop_guest_save(run.state.play)
                 s.compiled[0u64].refresh_before_step = true
             }
@@ -1979,7 +1985,7 @@ fn PlaySession.settle_ticks(
         }
         s.run = .Some(move run)
     }
-    s.ticks.forget()
+    s.ticks.forget(mut s.compiled)
     worker.cancel()
 }
 
@@ -2048,11 +2054,11 @@ fn PlaySession.step_with_worker(
         let before = run.state.tick
         let accepted = false
         if worker is .Some(pipe) && !s.ticks.pending.is_empty() {
-            match s.ticks.take(pipe, mut run, played == 0u32) {
+            match s.ticks.take(pipe, mut run, played == 0u32, mut s.compiled) {
                 .Ok(done) => accepted = done
-                .Err(why) => { s.fault = why; s.ticks.forget(); break }
+                .Err(why) => { s.fault = why; s.ticks.forget(mut s.compiled); break }
             }
-            if accepted && !s.compiled.is_empty() {
+            if accepted && !s.compiled.is_empty() && !s.compiled[0].module.recording_only() {
                 s.compiled[0u64].last_save = desktop_guest_save(run.state.play)
                 s.compiled[0u64].refresh_before_step = true
             }
@@ -2061,7 +2067,7 @@ fn PlaySession.step_with_worker(
             // Once the picture has a committed tick, leave unfinished work
             // beside the next picture. A late input starts a new batch.
             if s.ticks.beside > 0u32 || played >= most { break }
-            if s.ticks.active { s.ticks.forget() }
+            if s.ticks.active { s.ticks.forget(mut s.compiled) }
             s.offer_tick(mut run, devices, offer, voters.view_of(), multi_seat, before, first_tick is .None)
             if first_tick is .None { first_tick = .Some(before + 1u32) }
             let start = std.perf.now_ns()
@@ -2094,12 +2100,12 @@ fn PlaySession.step_with_worker(
         if !levels && worker is .Some(pipe) && s.fault.is_empty() && run.state.result is .None {
             let wanted = wanted_ticks(std.num.max(0i64, s.carry + elapsed.to_i64()).to_u64(), 0u64, room).to_u64()
             while s.ticks.pending.len() < wanted {
-                if !s.ticks.guests.is_empty() && !s.ticks.pending.is_empty() { break }
+                if (s.ticks.linked || !s.ticks.guests.is_empty()) && !s.ticks.pending.is_empty() { break }
                 let begun = s.ticks.begun(run.state.tick)
                 if begun >= last { break }
                 if s.ticks.active && !run.can_queue_tick(begun + 1u32) {
                     if !s.ticks.pending.is_empty() { break }
-                    s.ticks.forget()
+                    s.ticks.forget(mut s.compiled)
                 }
                 if !s.ticks.active && !s.ticks.start(pipe, mut run, s.compiled.view_of()) { break }
                 s.offer_tick(mut run, devices, offer, voters.view_of(), multi_seat, begun, first_tick is .None)
@@ -2107,7 +2113,7 @@ fn PlaySession.step_with_worker(
                 // A control can introduce a voter or progress change. It has
                 // already been recorded for this tick even if it must run here.
                 if first_tick is .None { first_tick = .Some(begun + 1u32) }
-                if !s.ticks.submit(pipe, run, begun + 1u32) { break }
+                if !s.ticks.submit(pipe, run, begun + 1u32, mut s.compiled) { break }
             }
         }
     }
@@ -2135,7 +2141,7 @@ fn PlaySession.step_with_worker(
         devices.input.commit()
         devices.menu.clear()
     }
-    if !s.fault.is_empty() || !s.is_running() { s.ticks.forget() }
+    if !s.fault.is_empty() || !s.is_running() { s.ticks.forget(mut s.compiled) }
     if !s.ticks.active && worker is .Some(pipe) { pipe.cancel() }
     s.tell_phase(mut speaker)
     played
@@ -2316,6 +2322,7 @@ fn PlaySession.restart_with(mut s: PlaySession, initial: world.Project, seed: u3
     if !s.compiled.is_empty() {
         let methods = world.plugin_script_methods<pe_stock.DesktopPluginSet>(fresh.plugins)
         let module = s.compiled[0u64].module.restarted(project,seed,move methods)?
+        if pe_linked.publish_opening(mut fresh,module) is .Err(why) { module.close(); return .Err(why) }
         let save = module.saved_state()
         fresh.simulation = project.program_identity()
         s.close_compiled_bridge()
@@ -2327,13 +2334,13 @@ fn PlaySession.restart_with(mut s: PlaySession, initial: world.Project, seed: u3
     close_desktop_guests(mut s.old_guests)
     s.replay_until=0u32
     let _ = s.progress.attach_run(mut fresh,false,false,now_ns/1_000_000u64)
-    s.ticks.forget()
+    s.ticks.forget(mut s.compiled)
     s.run = .Some(move fresh)
     .Ok(())
 }
 
 fn PlaySession.close_compiled_bridge(mut s: PlaySession) {
-    s.ticks.forget()
+    s.ticks.forget(mut s.compiled)
     if !s.compiled.is_empty() {
         s.compiled[0u64].close()
         s.compiled.clear()
@@ -3642,6 +3649,7 @@ needs {
     let screen = DisplayScreen.new(last)
     let sleep_watch = SleepWatch.new()
     let scripted = script_opt is .Some(_)
+    hold.simulated = scripted
     let drawn = true
     let turns: u32 = 0u32
     let pictures: u32 = 0u32
@@ -3927,7 +3935,8 @@ needs {
             closing.hidden()
             let _ = session.pause(mut devices)
         }
-        let has_mouse = !scripted && session.is_playing() && devices.focused && !window.is_hidden() && window.modes.pending() is .None
+        let win_hidden_eff = match script_opt { .Some(sc) => sc.hidden, .None => window.is_hidden() }
+        let has_mouse = session.is_playing() && devices.focused && !win_hidden_eff && window.modes.pending() is .None
         if hold.sync(window.id, has_mouse) is .Some(why) { std.sys.Stdio.eprintln("player-desktop: ${why}") }
         if !session.ui.script_rt.active && session.paused != pause_told {
             pause_told = session.paused
@@ -3937,7 +3946,6 @@ needs {
         clock.mark(CPU_EVENTS, std.perf.now_ns())
 
         // 8. Display keep-awake check (`display.keptOn`).
-        let win_hidden_eff = if scripted { false } else { window.is_hidden() }
         let watched_now = devices.focused && !win_hidden_eff && screen.watched(now, session.mode)
         if watched_now && screen.due(now) {
             let _ = pe.ffi.sdl3.Sdl3Raw.awake_touch()

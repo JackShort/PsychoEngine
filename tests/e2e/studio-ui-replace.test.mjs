@@ -370,3 +370,56 @@ test('portable menu stays in WebAssembly and responds to keyboard focus after re
     e.pe_gpu_close(handle)
   }
 })
+
+test('right-button details and handler annotations survive forwarding and a saved view', () => {
+  const handle = e.pe_gpu_open(320,180)
+  const r = new Renderer(handle,null,null)
+  try {
+    r.interface_load(pack(`
+      function annotate(e) {
+        const detail = e.detail
+        detail.side = detail['button'] === 2 ? 'right' : 'left'
+        e.kind = 'look'
+        e.x = detail.point[0]
+      }
+      function handle(e,s) {
+        if (e.action !== 'aim') return
+        annotate(e)
+        const msg = {type:e.kind}
+        for (const k of ['side','button','point']) msg[k] = e.detail[k]
+        msg.x = e.x
+        s.last = msg
+        send(msg)
+      }
+      function view(u) {
+        return __jsx('screen', {}, [
+          __jsx('button', {id:'flight',onPointerDown:'aim'}, ['Flight'], 'panel')
+        ], 'root')
+      }
+    `))
+    const frame = (events=[],width=320) => {
+      r.interface_frame({viewport:{size:[width,180]},timeMs:32,model:{phase:'playing'},events})
+      r._flushInterfaceFrame()
+      const out = JSON.parse(r.interface_feedback())
+      assert.deepEqual(out.errors, [])
+      return out
+    }
+    frame()
+    const click = (button,x) => ['pointerdown','pointerup'].map(type => ({
+      type,device:'mouse',id:1,button,x,y:18,
+    }))
+    const right = {type:'look',side:'right',button:2,point:[32,18],x:32}
+    assert.deepEqual(frame(click(2,32)).commands,[{kind:'event',event:right}])
+    const snapshot = JSON.parse(r.interface_snapshot())
+    assert.deepEqual(snapshot.state.last,right)
+    frame(click(0,28))
+    r.interface_restore(snapshot)
+    frame([{type:'cancel'}],640)
+    assert.deepEqual(JSON.parse(r.interface_snapshot()).state.last,right)
+    assert.deepEqual(frame(click(0,44),640).commands,[{
+      kind:'event',event:{type:'look',side:'left',button:0,point:[44,18],x:44}
+    }])
+  } finally {
+    e.pe_gpu_close(handle)
+  }
+})
