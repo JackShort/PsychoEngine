@@ -1,0 +1,103 @@
+/// Projection sees a patch of the source surface with each sample. Build
+/// its complete mip chain from the finest decoded tile. Streamed quality
+/// tiers may be incomplete and use independent lossy encodings.
+namespace pe_modeler
+
+priv struct BakeMap {
+    slot:u32
+    levels:Vec<art.MaterialTile>
+}
+
+priv fn bake_source_pyramid(move tile:art.MaterialTile)->BakeMap {
+    let slot=tile.slot
+    let levels:Vec<art.MaterialTile> = [tile]
+    while levels[levels.len()-1].edge>1u32 {
+        let top=levels[levels.len()-1]
+        let edge=top.edge/2u32
+        let color=top.color.clone()
+        let response=top.response.clone()
+        art.downsample_rgba(mut color,top.edge.to_u64(),true)
+        art.downsample_rgba(mut response,top.edge.to_u64(),false)
+        levels.push(art.MaterialTile{slot,edge,flags:top.flags,color:move color,response:move response})
+    }
+    BakeMap{slot,levels:move levels}
+}
+
+priv fn bake_sources(set:MeshSet)->Vec<BakeMap> fails {pe_plugin.PluginError} {
+    let maps=Vec.with_capacity<BakeMap>(set.maps.len())
+    for i in 0..set.maps.len() {
+        let tile=bake_top(set.maps[i].view_of(),i.to_u32())?
+        maps.push(bake_source_pyramid(move tile))
+    }
+    maps
+}
+
+/// Doubled areas in the source UV and physical frames give the number of
+/// texture repetitions per metre, before the material's own repeat.
+priv fn bake_face_area(p:MeshPiece,t:[u32;3])->f32 {
+    let a=p.positions[t[0].to_u64()]
+    let b=p.positions[t[1].to_u64()]
+    let c=p.positions[t[2].to_u64()]
+    DVec3.cross(b-a,c-a).length().to_f32()
+}
+
+priv fn bake_density(p:MeshPiece,t:[u32;3])->f32 {
+    if p.uvs.len()!=p.positions.len() {return 0.0f32}
+    let a=p.uvs[t[0].to_u64()]
+    let b=p.uvs[t[1].to_u64()]
+    let c=p.uvs[t[2].to_u64()]
+    let uv=(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])
+    std.f32.sqrt(std.f32.abs(uv)/kernel.single.max(bake_face_area(p,t),1.0e-12f32))
+}
+
+/// Wrap both neighbours across the seam and filter in the encoded space.
+/// Colour is squared only after interpolating the two mip samples.
+priv fn bake_channels_at(data:[u8],indices:[u64;4],fx:f32,fy:f32)->[f32;4] {
+    let out=[0.0f32;4]
+    for k in 0..4 {
+        let a=data[indices[0]+k].to_f32()
+        let b=data[indices[1]+k].to_f32()
+        let c=data[indices[2]+k].to_f32()
+        let d=data[indices[3]+k].to_f32()
+        let upper=a+(b-a)*fx
+        let lower=c+(d-c)*fx
+        out[k]=(upper+(lower-upper)*fy)/255.0f32
+    }
+    out
+}
+
+priv fn bake_filtered(tile:art.MaterialTile,coord:[f32;2])->([f32;4],[f32;4]) {
+    let edge=tile.edge.to_u64()
+    let f=[0.0f32;2]
+    let start=[0u64;2]
+    for k in 0..2 {
+        let x=(coord[k]-std.f32.floor(coord[k]))*edge.to_f32()-0.5f32
+        let y=std.f32.floor(x)
+        f[k]=x-y
+        start[k]=if y<0.0f32 {edge-1} else {y.to_u64()}
+    }
+    let x=start[0]
+    let i=(x+1)%edge
+    let y=start[1]*edge
+    let j=((start[1]+1)%edge)*edge
+    let indices=[4*(x+y),4*(i+y),4*(x+j),4*(i+j)]
+    (bake_channels_at(tile.color,indices,f[0],f[1]),bake_channels_at(tile.response,indices,f[0],f[1]))
+}
+
+priv fn bake_sample(map:BakeMap,uv:[f32;2],width:f32)->([f32;4],[f32;4]) {
+    let last=map.levels.len()-1
+    let footprint=kernel.single.max(1.0f32,width*map.levels[0].edge.to_f32())
+    let level=kernel.single.min(std.f32.log2(footprint),last.to_f32())
+    let k=level.to_u64()
+    let fraction=level-k.to_f32()
+    let (color,response)=bake_filtered(map.levels[k],uv)
+    if k<last && fraction>=0.02f32 {
+        let (base,mask)=bake_filtered(map.levels[k+1],uv)
+        for c in 0..4 {
+            color[c]+=(base[c]-color[c])*fraction
+            response[c]+=(mask[c]-response[c])*fraction
+        }
+    }
+    for c in 0..3 {color[c]*=color[c]}
+    (color,response)
+}

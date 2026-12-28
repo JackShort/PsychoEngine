@@ -9,6 +9,8 @@ priv const BAKE_SIDE:u64=16u64
 priv struct BakeTileFace {
     triangle:u64
     draw:BakeTri
+    span:f32
+    inherited:f32
 }
 priv struct BakeTile {
     projected:Vec<BakeReading> = []
@@ -26,8 +28,8 @@ priv struct BakeSheet {
     bright:f32
 }
 
-priv fn bake_tile(ask:BakeAsk,high:MeshSet,source:BakeSurface,tiles:[art.MaterialTile],low:MeshSet,surface:BakeSurface,cage:BakeCage,
-                  own:MeshSet,old:[art.MaterialTile],faces:[BakeTileFace],left:u64,top:u64)->BakeTile {
+priv fn bake_tile(ask:BakeAsk,high:MeshSet,source:BakeSurface,tiles:[BakeMap],low:MeshSet,surface:BakeSurface,cage:BakeCage,
+                  own:MeshSet,old:[BakeMap],faces:[BakeTileFace],left:u64,top:u64)->BakeTile {
     let samples=Vec.filled<BakeReading>(BAKE_SIDE*BAKE_SIDE,BakeReading{})
     let total=ask.fine*ask.fine
     let hits=bake_tile_coverage(faces,left,top,ask.fine)
@@ -53,14 +55,15 @@ priv fn bake_tile(ask:BakeAsk,high:MeshSet,source:BakeSurface,tiles:[art.Materia
         for sub in 0..total {
             let point=hits.points[at*total+sub]
             if point.local==faces.len() {continue}
-            let t=faces[point.local].triangle
+            let record=faces[point.local]
+            let t=record.triangle
             let face=surface.faces[t]
             let coord=point.weights
             let bad=tally.worst
             let data=if on {
-                bake_project(ask,high,source,tiles,low,surface,cage,t,coord,seed,rays,mut tally,coverage[at],count)
+                bake_project(ask,high,source,tiles,low,surface,cage,t,coord,seed,rays,mut tally,record.span,coverage[at],count)
             } else {
-                bake_project(ask,high,source,tiles,low,surface,cage,t,coord,seed,rays,mut rim,0,1)
+                bake_project(ask,high,source,tiles,low,surface,cage,t,coord,seed,rays,mut rim,record.span,0,1)
             }
             if on {
                 counts[point.local][1]+=1
@@ -69,7 +72,7 @@ priv fn bake_tile(ask:BakeAsk,high:MeshSet,source:BakeSurface,tiles:[art.Materia
             if !projected.is_empty() {bake_mix(mut projected[at],data)}
             if inherit {
                 let part=own.pieces[face.piece]
-                let before=bake_paint(part,part.triangles[face.local],coord,old)
+                let before=bake_paint(part,part.triangles[face.local],coord,old,record.inherited)
                 if !albedo {data.color=before.color;data.alpha=before.alpha}
                 if !rough {data.rough=before.rough}
                 if !metal {data.metal=before.metal}
@@ -124,8 +127,8 @@ priv fn bake_file_pixel(name:str,value:BakeReading)->Vec3 {
     Vec3.splat(value.cavity)
 }
 
-priv fn bake_sheet(ask:BakeAsk,high:MeshSet,source:BakeSurface,tiles:[art.MaterialTile],low:MeshSet,surface:BakeSurface,cage:BakeCage,
-                   original:MeshSet,old:[art.MaterialTile],worn:[u64])->BakeSheet fails {pe_plugin.PluginError} {
+priv fn bake_sheet(ask:BakeAsk,high:MeshSet,source:BakeSurface,tiles:[BakeMap],low:MeshSet,surface:BakeSurface,cage:BakeCage,
+                   original:MeshSet,old:[BakeMap],worn:[u64])->BakeSheet fails {pe_plugin.PluginError} {
     let edge=ask.edge
     let side=(edge+BAKE_SIDE-1)/BAKE_SIDE
     let bins=[Vec.new<BakeTileFace>() for _ in 0..side*side]
@@ -143,14 +146,20 @@ priv fn bake_sheet(ask:BakeAsk,high:MeshSet,source:BakeSurface,tiles:[art.Materi
         for uv in draw.points {
             if uv.x< -0.01 || uv.y< -0.01 || uv.x>edge.to_f64()+0.01 || uv.y>edge.to_f64()+0.01 {outside+=1;break}
         }
-        let q=surface.corners[t]
-        area+=Vec3.cross(q[1]-q[0],q[2]-q[0]).length().to_f64()
+        let twice=bake_face_area(low.pieces[f.piece],f.tri)
+        area+=twice.to_f64()
+        let pixels=kernel.single.max(std.f64.abs(draw.area).to_f32()*0.5f32,1.0e-9f32)
+        let span=std.f32.sqrt(twice*0.5f32/pixels)/ask.fine.to_f32()
+        let inherited=if old.is_empty() {0.0f32} else {
+            let p=original.pieces[f.piece]
+            span*bake_density(p,p.triangles[f.local])
+        }
         texels+=std.f64.abs(draw.area)
         let start_x=if draw.first[0]>0 {(draw.first[0]-1)/BAKE_SIDE} else {0u64}
         let start_y=if draw.first[1]>0 {(draw.first[1]-1)/BAKE_SIDE} else {0u64}
         for y in start_y..std.num.min(side,draw.end[1]/BAKE_SIDE+1) {
             for x in start_x..std.num.min(side,draw.end[0]/BAKE_SIDE+1) {
-                bins[y*side+x].push(BakeTileFace{triangle:t,draw})
+                bins[y*side+x].push(BakeTileFace{triangle:t,draw,span,inherited})
             }
         }
     }
