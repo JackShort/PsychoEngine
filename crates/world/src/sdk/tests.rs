@@ -52,6 +52,40 @@ fn run(p:&Project)->Run{
     p.game.budgets=Some(serde_json::from_value(json!({"target":"web"})).unwrap());
     assert!(run(&p).step().unwrap_err().contains("StepExceeded"));
 }
+#[test]
+fn world_state_accepts_replacements_and_keeps_timer_setters() {
+    let p = build(
+        r#"return {
+            onTimer(ctx) {
+                let state=ctx.state
+                Object.defineProperty(ctx, "state", {
+                    enumerable:true,
+                    get(){return state},
+                    set(value){state=value;state.writes++}
+                })
+            },
+            step(f) {
+                if(f.tick===1){f.schedule("remember",1);return {state:{writes:0,n:1}}}
+                if(f.tick===3){f.state={...f.state,n:103};return {}}
+                f.state.n++
+                return {state:f.state}
+            }
+        }"#,
+        "return {onTick(c){}}",
+        false,
+    );
+    let mut r = run(&p);
+    r.advance(2).unwrap();
+    assert_eq!(r.state.play.as_ref().unwrap().state, json!({"writes":1,"n":2}));
+    let saved = r.recording();
+    r.advance(2).unwrap();
+    assert_eq!(r.state.play.as_ref().unwrap().state, json!({"writes":1,"n":104}));
+    let end = r.state.digest();
+    r.restore(&saved).unwrap();
+    r.advance(2).unwrap();
+    assert_eq!(r.state.digest(), end);
+}
+
 #[test]fn lifecycle_and_runtime_birth(){
     let p=build(r#"
     return {step(f){

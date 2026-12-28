@@ -277,9 +277,12 @@ const __engineKit=(()=>{
         if(batch.migrate){frame.__handler="migrate";root.state=batch.migrate(root.state,root.fromVersion,root.version)}
         if(batch.onReload){frame.__handler="onReload";batch.onReload(root)}
       }else{
-        for(const timer of root.due)if(batch.onTimer){frame.__handler="onTimer";batch.onTimer(root,timer)}
-        for(const event of root.messages)if(batch.onMessage){frame.__handler="onMessage";batch.onMessage(root,event)}
-        for(const event of sequenceEvents)if(batch.onSequence){frame.__handler="onSequence";batch.onSequence(root,{...event})}
+        // Only the event hooks receive root. With no hooks called it remains
+        // an ordinary private data record whose state cannot have a setter.
+        let exposed=false
+        for(const timer of root.due)if(batch.onTimer){exposed=true;frame.__handler="onTimer";batch.onTimer(root,timer)}
+        for(const event of root.messages)if(batch.onMessage){exposed=true;frame.__handler="onMessage";batch.onMessage(root,event)}
+        for(const event of sequenceEvents)if(batch.onSequence){exposed=true;frame.__handler="onSequence";batch.onSequence(root,{...event})}
         const view={...frame,...root}
         delete view.__handler
         // Every named joint by name. The readings are copied when first used,
@@ -311,7 +314,10 @@ const __engineKit=(()=>{
         })
         frame.__handler="step"
         output=batch.step(view)||{}
-        root.state=output.state??view.state
+        // An unchanged object already lives in this private record. Skip
+        // walking its graph again. Preserve setters and primitive writes.
+        const next=output.state??view.state
+        if(exposed||typeof next!=="object"||next!==root.state)root.state=next
         delete output.state
       }
     }else{
