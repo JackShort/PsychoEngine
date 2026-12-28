@@ -278,8 +278,14 @@ async function setWindowMode(mode,list){
 }
 function route(event,gesture){
   if(!ready||(startupGate&&!playable))return
-  if(events.length>=100){if(event.type==='pointermove')return;events.shift()}
-  if(event.type==='pointermove'&&events.at(-1)?.type==='pointermove'&&events.at(-1).id===event.id)events.pop()
+  const last=events.at(-1)
+  // A queued object may carry a trusted activation in windowGestures.
+  // Keep its identity on this side of the engine boundary.
+  switch(rules.queueAction(events.length,event.type==='pointermove',last?.type==='pointermove'&&last.id===event.id)){
+    case 1:return
+    case 2:events.shift();break
+    case 3:events.pop();break
+  }
   const routed={source:'device',...event}
   if(gesture?.isTrusted)windowGestures.add(routed)
   events.push(routed)
@@ -513,6 +519,11 @@ function startSeed(value){
   if(value!=='session')return value??game.seed
   return launchSeed??=Math.max(1,crypto.getRandomValues(new Uint32Array(1))[0])
 }
+// Browser handles stay on the page. The player consumes device data and
+// returns the UI and game actions to dispatch in this same user gesture.
+function intent(kind,fields){
+  return JSON.parse(rules.surfaceIntent(JSON.stringify({op:'surface',kind,...fields})))
+}
 function command(c,list){
   if(c.kind==='input'){rules.menuInput(c.name,JSON.stringify(c.value??null));return}
   if(c.kind==='event'){rules.menuEvent(JSON.stringify(c.event??null));return}
@@ -524,11 +535,14 @@ function command(c,list){
       cursor.set(cursorPreference||cursorDefault)
       rules.clearMenu();resetInput();events.length=0;camera=d.camera?cameras[d.camera]:baseCamera;speed=1;nextId=1
       send('reset',{id:'start',seed:startSeed(d.seed),seat:d.seat??(c.name==='restart'?hud.seat:0)});progress.start();break
-    case 'pause':if(phase==='playing'||phase==='replay')change('paused');break
-    case 'resume':if(phase==='paused')change(previousMode==='replay'&&tick<replayUntil?'replay':'playing');break
+    case 'pause':case 'resume':{
+      const next=intent('phase',{command:c.name,phase,previous:previousMode,tick,until:replayUntil})
+      if(next.phase)change(next.phase)
+      break
+    }
     case 'menu':leaveSave();send('reset',{id:'menu',seed:game.seed,seat:0});progress.start();break
     case 'quit':sample(errors,'Quit is not available in a browser',24);break
-    case 'speed':speed=Math.min(16,Math.max(.1,+d.rate||1));break
+    case 'speed':speed=intent('speed',{rate:Number(d.rate)}).speed;break
     case 'audio':Object.assign(prefs,d);if(!prefs.sound)closeQuietOutput();audio?.settings();sound(false);break
     case 'windowMode':setWindowMode(d.mode,list);break
     case 'outputResolution':case 'antiAliasing':setGraphics(c.name,d.mode);break
@@ -598,38 +612,26 @@ function command(c,list){
     case 'exportRecording':download(d.slot||'local');break
     case 'importRecording':importRecording(d.replay===true);break
     case 'seek':if(!loads.hold('seek',{tick:d.tick,id:'seek'}))send('seek',{tick:d.tick,id:'seek'});break
-    case 'rebind':
-      rules.clearCapture()
-      if(d.listen&&axes.some(b=>b.ref===d.ref)){
-         resetInput()
-         bindingState={...bindingState,listening:d.ref,error:null};break
-      }
+    case 'rebind':{
+      const result=intent('rebind',{request:d,refs:axes.map(b=>b.ref)})
       bindingState.listening=null
-      if(d.reset||d.remap||(d.ref&&d.key!==undefined))send('rebind',{reset:d.reset,remap:d.remap,ref:d.ref,key:d.key})
-      else bindingState={...bindingState,error:'Expected a binding reference and key'}
+      if(result.listening){
+        resetInput()
+        bindingState={...bindingState,listening:result.listening,error:null}
+      }else if(result.send)send('rebind',{reset:d.reset,remap:d.remap,ref:d.ref,key:d.key})
+      else bindingState={...bindingState,error:result.error}
       break
+    }
     case 'axis':{
-       if(!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/.test(d.name))break
-       const level=Math.max(-1,Math.min(1,+d.value||0))
-       rules.axis(d.name,level);input.report()
-       break
+      if(intent('axis',{name:d.name,value:Number(d.value)}).report)input.report()
+      break
     }
     case 'camera':{
-       const lens=d.id?cameras[d.id]:d.lens
-       if(lens){
-          const near=lens.nearMeters??0.07,far=lens.farMeters??490
-          if(![lens.eye,lens.target].every(a=>Array.isArray(a)&&a.length===3&&a.every(Number.isFinite))||
-             Math.hypot(...lens.target.map((x,i)=>x-lens.eye[i]))<1e-4||!(lens.fov>=5&&lens.fov<=155)||
-             !(typeof near==='number'&&typeof far==='number'&&Number.isFinite(near)&&Number.isFinite(far)&&near>=0.001&&far<=1e7&&far>=near*1.0001)){
-             sample(errors,'Invalid camera lens',24);break
-          }
-          const {eye,target,fov,focus=0,roll=0,grade,optics,nearMeters,farMeters}=lens
-          camera={eye,target,fov,focus,roll,grade,optics}
-          if(nearMeters!==undefined)camera.nearMeters=nearMeters
-          if(farMeters!==undefined)camera.farMeters=farMeters
-          if(lens.arm)camera.arm=lens.arm
-       }else camera=baseCamera
-       cut=!!d.cut;break
+      const result=intent('camera',{id:d.id,lens:d.lens,cameras,cut:d.cut})
+      if(result.error){sample(errors,result.error,24);break}
+      camera=result.default?baseCamera:result.camera
+      cut=result.cut
+      break
     }
     case 'xr':
        if(d.exit){xrPendingGesture=null;stereo?.stop().catch(e=>{xr={...xr,error:e.message}})}
@@ -678,59 +680,30 @@ function pollDevices(xrMeta,time,diegeticOn){
    return {values,pulse}
 }
 function actions(){
-  const capture=(e,down,code=e.code)=>{
-     const key=input.capture(e,down,code)
-     if(key===undefined)return
-     const ref=bindingState.listening
-     bindingState.listening=null
-     if(key!=='Escape')send('rebind',{ref,key:key==='Backspace'?null:key})
+  const binding=result=>{
+    if(result.cancel||Object.hasOwn(result,'bind')){
+      const ref=bindingState.listening
+      bindingState.listening=null
+      if(!result.cancel)send('rebind',{ref,key:result.bind})
+    }
   }
+  const capture=(e,down,code=e.code)=>binding(intent('capture',{code,down,...keyFlags(e)}))
   addEventListener('keydown',e=>{
      sound()
      if(e.isComposing||composing||!ready)return
-     if(bindingState.listening){
-        if(!systemKey(e))e.preventDefault()
-        if(!e.repeat)capture(e,true)
-        return
-     }
-     if(feedback.editing&&lastEditor){
-       const chord=e.metaKey||e.ctrlKey
-       const select=chord&&!e.altKey&&e.code==='KeyA'
-       const movement=['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','PageUp','PageDown','Backspace','Delete'].includes(e.code)
-       // Control+Enter submits a multi-line field. Plain Enter breaks the line.
-       const submit=chord&&e.code==='Enter'
-       if(select||movement||submit){
-         e.preventDefault()
-         // Rust reads `control` as "by word", or "whole document" with
-         // Home and End. Option is the word key on a Mac, and Command with
-         // an arrow goes to the end of the line or of the text.
-         let key=e.code,control=e.ctrlKey||e.altKey||e.metaKey
-         const edge={ArrowLeft:['Home',false],ArrowRight:['End',false],ArrowUp:['Home',true],ArrowDown:['End',true]}[e.code]
-         if(e.metaKey&&edge)[key,control]=edge
-         route({type:'key',key,node:lastEditor,...keyFlags(e),control})
-         return
-       }
-     }
-     // Modified bindings can observe the press. Keep system shortcuts
-     // available and do not route unrelated ones into menus or gameplay.
-     const subtick=inGame()&&!e.repeat&&lastTickTimeMs!==null?Math.max(0,Math.min(0.999,((e.timeStamp||now())-lastTickTimeMs)/(1000/60))):undefined
-     if(subtick!==undefined)rules?.setSubtick?.(subtick)
-     const bound=inGame()&&input.keyDown(e)
-     if(subtick!==undefined)rules?.setSubtick?.(undefined)
-     const popup=e.altKey&&!e.metaKey&&!e.ctrlKey&&!feedback.editing&&(e.code==='ArrowDown'||e.code==='ArrowUp')
-     if(systemKey(e)&&!popup&&!/^(Control|Alt|Meta|Shift)(Left|Right)$/.test(e.code))return
-     if(e.code==='Escape'&&cursor.locked){
-       e.preventDefault();events.length=0;change('paused');return
-     }
-     if(e.code==='Escape'&&now()-releasedAt<150)return
-     if(!feedback.editing){cursor.arm(e);consumeXrGesture(e)}
-     if(feedback.editing&&e.key.length===1)return
-     if(e.code==='Tab'||e.code==='Space'||e.code.startsWith('Arrow')||e.code==='Enter'||e.code==='Backspace')e.preventDefault()
-     if(e.repeat||bound)return
-     // The typed character lets a select or list find an entry by name
-     // on any keyboard layout.
-     route({type:'key',key:e.code,...keyFlags(e),
-       text:!feedback.editing&&e.key.length===1&&e.key!==' '?e.key:undefined},e.code==='Escape'?null:e)
+     const result=intent('key',{
+       code:e.code,character:e.key,repeat:e.repeat,...keyFlags(e),
+       time:e.timeStamp||now(),lastTick:lastTickTimeMs,sinceRelease:now()-releasedAt,
+       listening:!!bindingState.listening,editor:!!lastEditor,editing:!!feedback.editing,
+       playing:inGame(),locked:cursor.locked
+     })
+     if(result.prevent)e.preventDefault()
+     if(result.report)input.report()
+     binding(result)
+     if(result.pause){events.length=0;change('paused');return}
+     if(result.arm){cursor.arm(e);consumeXrGesture(e)}
+     if(result.editor)route({type:'key',key:result.editor,node:lastEditor,...keyFlags(e),control:result.control})
+     if(result.key)route({type:'key',key:result.key,...keyFlags(e),text:result.text},result.gesture?e:null)
   })
   addEventListener('keyup',e=>{
      if(input)input.keyUp(e)
@@ -739,10 +712,9 @@ function actions(){
   entry.addEventListener('input',e=>{
     if(e.isComposing||composing||!lastEditor)return
     if(justCommitted!==null&&e.data===justCommitted){justCommitted=null;return}
-    if(e.inputType==='deleteContentBackward')route({type:'key',key:'Backspace',node:lastEditor})
-    else if(e.inputType==='deleteContentForward'||e.inputType==='deleteByCut')route({type:'key',key:'Delete',node:lastEditor})
-    else if(e.inputType==='insertLineBreak')route({type:'key',key:'Enter',node:lastEditor})
-    else if(e.data)route({type:'text',text:e.data,node:lastEditor})
+    const action=intent('entry',{inputType:e.inputType,text:e.data})
+    if(action.key)route({type:'key',key:action.key,node:lastEditor})
+    if(action.text)route({type:'text',text:action.text,node:lastEditor})
   })
   // A textarea reports a paste without its text, so read the clipboard here.
   entry.addEventListener('paste',e=>{
@@ -778,14 +750,10 @@ function actions(){
       const up=cursor.endDrag(e.button)
       if(up){route({type:'pointerup',device:'mouse',...up,...pointerFlags(e)});return}
     }
-    if(name==='mousedown'){
-      sound()
-      if(lastTickTimeMs!==null)rules?.setSubtick?.(Math.max(0,Math.min(0.999,((e.timeStamp||now())-lastTickTimeMs)/(1000/60))))
-    }
-    input.button(e.button,undefined,name==='mousedown',input.modifiers(e))
-    if(name==='mousedown')rules?.setSubtick?.(undefined)
+    if(name==='mousedown')sound()
+    intent('button',{button:e.button,down:name==='mousedown',time:e.timeStamp||now(),lastTick:lastTickTimeMs,...keyFlags(e)})
+    input.report()
   })
-  let press={t:-1e9,x:0,y:0,button:-1,count:0}
   function point(e){
      const {clientX:x,clientY:y,button,pointerType:device,type}=e
      if(device==='mouse'&&cursor.locked)return
@@ -801,10 +769,7 @@ function actions(){
        try{surface.setPointerCapture(e.pointerId)}catch{}
        if(device==='touch')rules?.land(e.pointerId,x,y,onControl(x,y))
        sound()
-       // Second and third presses in place select a word and a line.
-       const t=now(),again=t-press.t<450&&press.button===button&&Math.hypot(x-press.x,y-press.y)<6
-       press={t,x,y,button,count:again?press.count%3+1:1}
-       clicks=press.count
+       if(rules)clicks=intent('click',{time:now(),x,y,button}).clicks
      }
      if(type==='pointermove'){
        if(device==='touch')rules?.slide(e.pointerId,x,y,inGame(),cursor.locked)

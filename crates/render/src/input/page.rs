@@ -46,6 +46,7 @@ pub fn rumble_effect(strong: f64, weak: f64, ticks: f64) -> Vec<f64> {
 #[wasm_bindgen]
 pub struct InputRules {
     input: PlayerInput,
+    surface: super::surface::Surface,
     /// Controllers read for the next poll.
     pads: Vec<Pad>,
 }
@@ -53,7 +54,16 @@ pub struct InputRules {
 impl InputRules {
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
-        Self { input: PlayerInput::new(Order::Arrival), pads: vec![] }
+        Self { input: PlayerInput::new(Order::Arrival), surface: Default::default(), pads: vec![] }
+    }
+    /// Decide whether to coalesce motion without serializing a DOM event.
+    #[wasm_bindgen(js_name = queueAction)]
+    pub fn queue_action(&self, length: u32, motion: bool, same_pointer: bool) -> u8 {
+        super::interaction::queue_action(length as usize, motion, same_pointer) as u8
+    }
+    #[wasm_bindgen(js_name = surfaceIntent)]
+    pub fn surface_intent(&mut self, payload: &str) -> JsResult<String> {
+        Ok(self.surface.request(&mut self.input, &parse(payload)?).to_string())
     }
     /// Take the game's controls, set up its local seats and reset. True means
     /// the seats changed, so running rumble must stop.

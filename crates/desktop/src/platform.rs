@@ -19,6 +19,7 @@ use crate::saving::{Job, Saving};
 use crate::screen_reader::ScreenReader;
 use crate::storage::{Recovery, Saves, Store, Taken, state_build};
 use crate::video::Video;
+use render::input::interaction;
 use render::input::{Modifiers, Moment, Motion, Order, PlayerInput, Sample};
 use serde_json::{Map, Value, json};
 use std::{
@@ -513,7 +514,7 @@ pub struct Platform {
     opening: Option<Waiting>,
     last_pointer: Option<[f64; 2]>,
     /// The last press: time, position, button and how many in a row.
-    press: (f64, [f64; 2], i64, u8),
+    press: interaction::Presses,
     import: Option<bool>,
     frame_metrics: Value,
     last_swap: Value,
@@ -722,7 +723,7 @@ impl Platform {
             ops: vec![],
             opening: None,
             last_pointer: None,
-            press: (-1e9, [0.; 2], -1, 0),
+            press: interaction::Presses::default(),
             import: None,
             frame_metrics: Value::Null,
             last_swap: Value::Null,
@@ -789,14 +790,12 @@ impl Platform {
             return;
         }
         let moving = event["type"] == "pointermove";
-        if self.events.len() >= 100 {
-            if moving {
-                return;
-            }
-            self.events.remove(0);
-        }
-        if moving && self.events.last().is_some_and(|last| last["type"] == "pointermove" && last["id"] == event["id"]) {
-            self.events.pop();
+        let same = self.events.last().is_some_and(|last| last["type"] == "pointermove" && last["id"] == event["id"]);
+        match interaction::queue_action(self.events.len(), moving, same) {
+            interaction::QueueAction::Ignore => return,
+            interaction::QueueAction::DiscardFirst => { self.events.remove(0); }
+            interaction::QueueAction::ReplaceLast => { self.events.pop(); }
+            interaction::QueueAction::Push => {}
         }
         if event.get("source").is_none() {
             event["source"] = json!("device");
@@ -976,15 +975,9 @@ impl Platform {
                 let seat = d["seat"].as_u64().unwrap_or(if name == "restart" { self.hud["seat"].as_u64().unwrap_or(0) } else { 0 }) as u8;
                 self.ops.push(Op::Reset { id: "start", seed, seat });
             }
-            "pause" => {
-                if self.phase == "playing" || self.phase == "replay" {
-                    self.change("paused");
-                }
-            }
-            "resume" => {
-                if self.phase == "paused" {
-                    let replay = self.previous_mode == "replay" && self.tick < self.replay_until;
-                    self.change(if replay { "replay" } else { "playing" });
+            "pause" | "resume" => {
+                if let Some(next) = interaction::transition(name, &self.phase, &self.previous_mode, self.tick < self.replay_until) {
+                    self.change(next);
                 }
             }
             "menu" => {
@@ -993,8 +986,7 @@ impl Platform {
             }
             "quit" => self.closing.command(d),
             "speed" => {
-                let rate = d["rate"].as_f64().filter(|r| *r != 0. && r.is_finite()).unwrap_or(1.);
-                self.speed = rate.clamp(0.1, 16.);
+                self.speed = interaction::speed(d["rate"].as_f64().unwrap_or_default());
             }
             "audio" => {
                 if let (Some(prefs), Some(d)) = (self.prefs.as_object_mut(), d.as_object()) {
@@ -1214,33 +1206,10 @@ impl Platform {
                     None => d.get("lens").filter(|l| l.is_object()).cloned(),
                 };
                 if let Some(lens) = lens {
-                    let point = |v: &Value| audio::mixer::vector(v);
-                    let clip_opt = |key: &str| match lens.get(key) {
-                        None | Some(Value::Null) => Ok(None),
-                        Some(v) => v.as_f64().map(|n| Some(n as f32)).ok_or(()),
-                    };
-                    let clip_ok = match (clip_opt("nearMeters"), clip_opt("farMeters")) {
-                        (Ok(n), Ok(f)) => world::validate_clip_planes(n, f).is_ok(),
-                        _ => false,
-                    };
-                    let valid = clip_ok
-                        && match (point(&lens["eye"]), point(&lens["target"]), lens["fov"].as_f64()) {
-                            (Some(eye), Some(target), Some(fov)) => {
-                                (0..3).map(|i| (target[i] - eye[i]).powi(2)).sum::<f64>().sqrt() >= 1e-4 && (5. ..=155.).contains(&fov)
-                            }
-                            _ => false,
-                        };
-                    if !valid {
+                    let Some(camera) = interaction::presentation_lens(&lens) else {
                         self.note("Invalid camera lens");
                         return;
-                    }
-                    let mut camera = json!({"eye":lens["eye"],"target":lens["target"],"fov":lens["fov"],
-                        "focus":lens.get("focus").cloned().unwrap_or(json!(0)),"roll":lens.get("roll").cloned().unwrap_or(json!(0))});
-                    for key in ["grade", "optics", "arm", "nearMeters", "farMeters", "viewmodelFov", "viewmodelNearMeters", "viewmodel"] {
-                        if let Some(v) = lens.get(key).filter(|v| key != "arm" || truthy(v)) {
-                            camera[key] = v.clone();
-                        }
-                    }
+                    };
                     self.camera = Some(camera);
                     self.follows_default = false;
                 } else {
@@ -1529,10 +1498,6 @@ impl Platform {
         }
         if editing && !self.last_editor.is_empty() {
             let chord = mods.meta || mods.control;
-            let select = chord && !mods.alt && code == "KeyA";
-            let movement = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown", "Backspace", "Delete"].contains(&code);
-            // Control+Enter submits a multi-line field. Plain Enter breaks the line.
-            let submit = chord && code == "Enter";
             // The interface names the copied text in a `clipboard` command.
             // A paste reads the system clipboard here, as the page's paste
             // event does.
@@ -1547,24 +1512,14 @@ impl Platform {
                 }
                 return;
             }
-            if select || movement || submit {
-                // Rust reads `control` as "by word", or "whole document" with
-                // Home and End. Option is the word key on a Mac, and Command with
-                // an arrow goes to the end of the line or of the text.
-                let (key, control) = match code {
-                    "ArrowLeft" if mods.meta => ("Home", false),
-                    "ArrowRight" if mods.meta => ("End", false),
-                    "ArrowUp" if mods.meta => ("Home", true),
-                    "ArrowDown" if mods.meta => ("End", true),
-                    other => (other, mods.control || mods.alt || mods.meta),
-                };
+            if let Some((key, control)) = interaction::editor_key(code, mods.control, mods.alt, mods.meta) {
                 self.route(json!({"type":"key","key":key,"node":self.last_editor,"shift":mods.shift,"control":control,
                     "ctrl":mods.control,"alt":mods.alt,"meta":mods.meta}));
                 return;
             }
         }
         // Alt with Up or Down opens and closes a focused select.
-        let popup = mods.alt && !mods.meta && !mods.control && !editing && matches!(code, "ArrowDown" | "ArrowUp");
+        let popup = interaction::popup(code, mods.control, mods.alt, mods.meta, editing);
         if (mods.meta || mods.control || mods.alt) && !popup && !bound && Modifiers::code(code).is_none() {
             return;
         }
@@ -1711,12 +1666,8 @@ impl Platform {
         let mut event = mods.pointer(json!({"type":kind,"x":x,"y":y,"button":button,"device":device,"id":id}));
         if kind == "pointerdown" {
             event["modifiers"] = json!(held.bits());
-            // Second and third presses in place select a word and a line.
-            let (t, [px, py], last, count) = self.press;
             let now = self.now();
-            let again = now - t < 450. && last == button && (x - px).hypot(y - py) < 6.;
-            self.press = (now, [x, y], button, if again { count % 3 + 1 } else { 1 });
-            event["clicks"] = json!(self.press.3);
+            event["clicks"] = json!(self.press.next(now, x, y, button));
         }
         self.route(event);
     }

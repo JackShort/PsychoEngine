@@ -7,6 +7,7 @@
 //! actions and levels. Each frame a player polls its controllers, takes a
 //! `sample` for the next tick, and calls `commit` once a tick has used it.
 mod family;
+pub mod interaction;
 mod haptics;
 mod keys;
 mod look;
@@ -15,6 +16,8 @@ mod pads;
 #[cfg(target_arch = "wasm32")]
 mod page;
 mod queue;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod surface;
 pub use family::Family;
 pub use haptics::{Cue, Haptics};
 pub use world::controls::Modifiers;
