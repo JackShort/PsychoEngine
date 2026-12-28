@@ -60,9 +60,10 @@ pub fn Walkers.new() -> Walkers { Walkers { agents: pe_walk.NavAgents.new() } }
 /// A level in which nobody finds ways
 pub fn WalkGround.none() -> WalkGround { WalkGround { level: .None } }
 
-pub fn WalkGround.is_there(w: WalkGround) -> bool { w.level is .Some(_) }
+pub fn WalkGround.is_there(w: WalkGround) -> bool { w.level is .Some(_) || w.tiles is .Some(_) }
 
 pub fn WalkGround.has_profile(w: WalkGround, profile: str) -> bool {
+    if w.tiles is .Some(cache) { return cache.config.profiles.contains(profile) }
     match w.level { .Some(l) => l.mesh.layers.contains(profile), .None => false }
 }
 
@@ -73,7 +74,7 @@ pub fn WalkGround.mesh(w: WalkGround) -> Option<view pe_walk.NavMesh> {
 }
 
 pub fn WalkGround.duplicate(w: WalkGround) -> WalkGround {
-    let .Some(l) = w.level else { return WalkGround.none() }
+    let .Some(l) = w.level else { return WalkGround { level: .None, tiles: w.tiles.clone() } }
     WalkGround { tiles: w.tiles.clone(), level: .Some(WalkLevel { mesh: l.mesh.clone_mesh(), terrain: l.terrain.clone_terrain(), water_y: l.water_y }) }
 }
 
@@ -85,6 +86,10 @@ pub fn WalkGround.of_level<O: PluginServices>(project: Project, terrain: Terrain
     let config = match try pe_walk.WalkConfig.from_json_value(settings) {
         .Ok(read) => move read
         .Err(e) => return .Err("game.play.navigation: ${e.message}")
+    }
+    if play.levels is .Some(plan) && plan.streamed && plan.build_cell_grid()? is .Some(grid) && grid.stream is .Some(_) {
+        let cache = WalkTiles.new(project, plan, grid, move config)?
+        return .Ok(WalkGround { level: .None, tiles: .Some(move cache) })
     }
     let field: WalkWater<O> = WalkWater { services: plugins, water_y, supplied: PluginServices.has_water(plugins) }
     match try pe_walk.NavMesh.bake_with_water(config, terrain, water_y, physics, field) {

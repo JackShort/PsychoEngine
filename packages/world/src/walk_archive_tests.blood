@@ -1,0 +1,114 @@
+namespace world
+
+priv const CACHE_GAME: str = r#"{
+    "schema":1,"id":"cache","name":"Streamed walk tiles","scene":"main","seed":1,"tickLimit":600,"rules":"game",
+    "environment":{"waterY":-2},"terrain":{"form":"flat","water":"dry"},
+    "play":{"state":{},"physics":{"gravity":[0,0,0]},
+        "navigation":{"bounds":[-16,-16,16,16],"cell":1,"expansionsPerTick":4096},
+        "levels":{"version":1,"initial":"center","shared":["camera","hero"],"references":["hero"],
+            "scenes":{"center":{},"west":{},"east":{}},
+            "cells":{"size":32,"origins":{"east":[1,0,0],"center":[0,0,0],"west":[-1,0,0]},"focus":"hero",
+                "stream":{"extent":{"min":[-2,0,-1],"max":[2,0,1]},"assign":true,
+                    "budget":{"maxLive":25,"loadsPerTick":4,"maxEntities":4096,"maxParked":32,"navigationCacheKib":512}}}}}
+}"#
+
+priv const CACHE_SCENE: str = r#"{
+    "schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"Cam","components":{"Transform":{"translation":[0,2,6]},"Camera":{"target":[0,1,0],"fov":50}}},
+        {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,2,0]},"Driver":{}}}
+    ]
+}"#
+
+priv const CACHE_SCRIPT: str = r#"@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    .Ok("{\"camera\":{\"eye\":[0,2,6],\"target\":[0,1,0],\"fov\":50}}")
+}
+"#
+
+priv fn cache_game(kib: u32) -> Project {
+    let game = CACHE_GAME.replace(":512", ":${kib}")
+    if kib == 60u32 {
+        // Every uncompressed tile must also fit this budget. With eleven
+        // identical cells the first nine compressed rows fit in 60 KiB.
+        game = game.replace(r#""west":{}"#, r#""west":{},"a":{},"b":{},"c":{},"d":{},"e":{},"f":{},"g":{},"h":{}"#)
+        game = game.replace(r#""west":[-1,0,0]"#,r#""west":[-1,0,0],"a":[2,0,0],"b":[3,0,0],"c":[4,0,0],"d":[5,0,0],"e":[6,0,0],"f":[7,0,0],"g":[8,0,0],"h":[9,0,0]"#)
+    }
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", CACHE_SCENE.clone())
+    let _ = texts.scripts.insert("game", CACHE_SCRIPT.clone())
+    let Reading { project, issues, .. } = read_project_playable(texts)
+    assert issues.is_empty()
+    move project
+}
+
+priv fn cache_run(p: Project) -> Result<Run<VenomScriptModule,NoPlugins>,str> {
+    Run.start(p.clone_project(), CACHE_SCRIPT, VenomScriptModule.for_script(CACHE_SCRIPT, "game"), 17u32)
+}
+
+test "PEWALK04 enforces the byte budget and sorts named cells by distance then signed coordinate" {
+    let disabled = cache_game(0u32)
+    let small = cache_game(1u32)
+    let large = cache_game(512u32)
+    assert large.simulation_identity() == disabled.simulation_identity()
+    assert disabled.bake_navigation() is .Ok(.None)
+    assert small.bake_navigation() is .Ok(.None)
+    let .Ok(.Some(full)) = large.bake_navigation() else { assert false; return }
+    assert full.len() == 18814u64
+    assert cache_game(13u32).bake_navigation() is .Ok(.None)
+    let .Ok(.Some(half)) = cache_game(60u32).bake_navigation() else { assert false; return }
+    assert half.len() == 136u64 + 9u64 * 6226u64
+    let view = full.view_of()
+    assert view[0u64..8u64].eq("PEWALK04")
+    assert view[136u64..].eq(half.view_of()[136u64..full.len()])
+    assert std.bytes.load_u32_le(view,136u64) == 0u32
+    assert std.bytes.load_u32_le(view,6362u64).to_i32() == -1i32
+    assert std.bytes.load_u32_le(view,12588u64) == 1u32
+    assert std.bytes.load_u32_le(view,148u64) == 60765u32
+    assert std.bytes.load_u32_le(view,152u64) == 6206u32
+}
+
+priv fn fix_walk_sum(mut data: Vec<u8>) {
+    let sum = pe_codec.digest(data.view_of()[136u64..])
+    let bytes: [u8] = sum
+    for i in 0u64..64u64 { data[72u64+i] = bytes[i] }
+}
+
+test "PEWALK04 ignores stale or damaged indexes and only rebakes unreadable rows without changing replay" {
+    let p = cache_game(512u32)
+    let .Ok(.Some(raw)) = p.bake_navigation() else { assert false; return }
+    let .Ok(live) = cache_run(p) else { assert false; return }
+    let .Ok(cold) = cache_run(cache_game(0u32)) else { assert false; return }
+    assert live.install_navigation(raw.view_of()[0u64..raw.len()-1u64]) == 0u64
+    for at in [0u64,8u64,72u64,140u64,6362u64] {
+        let broken = raw.clone()
+        broken[at] ^= 1u8
+        assert live.install_navigation(broken.view_of()) == 0u64
+    }
+    for at in [136u64,148u64,152u64,6362u64] {
+        let broken = raw.clone()
+        for j in 0u64..4u64 { broken[at+j] = 0u8 }
+        if at == 136u64 { broken[at] = 2u8 }
+        fix_walk_sum(mut broken)
+        assert live.install_navigation(broken.view_of()) == 0u64
+    }
+    assert live.install_navigation(raw.view_of()) == 3u64
+    let .Ok(damaged) = cache_run(p) else { assert false; return }
+    let bad = raw.clone()
+    bad[156u64] = 7u8
+    fix_walk_sum(mut bad)
+    assert damaged.install_navigation(bad.view_of()) == 3u64
+    for _ in 0u64..2u64 {
+        assert cold.step_n(9u32) is .Ok(_)
+        assert live.step_n(9u32) is .Ok(_)
+        assert damaged.step_n(9u32) is .Ok(_)
+        assert live.digest() == cold.digest()
+        assert damaged.digest() == cold.digest()
+    }
+    let (loaded, baked) = live.walk.navigation_counts()
+    assert loaded == 3u64
+    assert damaged.walk.navigation_counts() == (2u64,baked + 1u64)
+    assert cold.walk.navigation_counts() == (0u64,baked + 3u64)
+    let d = cold.digest()
+    assert live.seek(0u32) is .Ok(_)
+    assert live.seek(18u32) == .Ok(d)
+}

@@ -1,0 +1,145 @@
+/// Optional streamed navigation archive. Each named cell can be inflated on
+/// demand. Only immutable floors travel, never live blockers, links or routes.
+namespace world
+
+pub const WALK_FILE: str = "navigation.tiles"
+priv const WALK_MAGIC: str = "PEWALK04"
+priv const WALK_HEADER: u64 = 136u64
+priv const WALK_ROW: u64 = 20u64
+
+struct PackedWalkTile {
+    raw_len: u64
+    bytes: Vec<u8>
+}
+
+priv fn walk_budget(grid: CellGrid) -> u64 {
+    let .Some(sc) = grid.stream else { return 0u64 }
+    sc.budget.navigation_cache_kib.to_u64() * 1024u64
+}
+
+pub fn Project.navigation_budget(p: Project) -> u64 {
+    let .Some(play) = p.game.play else { return 0u64 }
+    if play.navigation_json is .None { return 0u64 }
+    let .Some(plan) = play.levels else { return 0u64 }
+    if !plan.streamed { return 0u64 }
+    let .Ok(.Some(grid)) = plan.build_cell_grid() else { return 0u64 }
+    walk_budget(grid)
+}
+
+priv fn parse_walk_archive(bytes: [u8], source: str, grid: CellGrid) -> Option<pe_codec.SortedMap<PackedWalkTile>> {
+    let limit = walk_budget(grid)
+    if bytes.len() > limit || bytes.len() < WALK_HEADER + WALK_ROW { return .None }
+    if !bytes[0u64..8u64].eq(WALK_MAGIC) || !bytes[8u64..72u64].eq(source)
+        || !bytes[72u64..WALK_HEADER].eq(pe_codec.digest(bytes[WALK_HEADER..])) { return .None }
+    let out = pe_codec.SortedMap.new<PackedWalkTile>()
+    let offset = WALK_HEADER
+    while offset < bytes.len() {
+        if bytes.len() - offset < WALK_ROW { return .None }
+        let c = CellCoord.new(
+            std.bytes.load_u32_le(bytes,offset).to_i32(), std.bytes.load_u32_le(bytes,offset+4u64).to_i32(),
+            std.bytes.load_u32_le(bytes,offset+8u64).to_i32())
+        let raw_len = std.bytes.load_u32_le(bytes,offset+12u64).to_u64()
+        let len = std.bytes.load_u32_le(bytes,offset+16u64).to_u64()
+        offset += WALK_ROW
+        if raw_len == 0u64 || raw_len > limit || len == 0u64 || len > bytes.len() - offset { return .None }
+        let key = stream_cell_name(c)
+        if grid.find_name(c) is .None || out.contains(key) { return .None }
+        let data = Vec.with_capacity<u8>(len)
+        data.push_bytes(bytes[offset..offset+len])
+        let _ = out.insert(move key, PackedWalkTile { raw_len, bytes: move data })
+        offset += len
+    }
+    .Some(move out)
+}
+
+/// Reject the entire index on a mismatch. A damaged individual payload is
+/// a local miss and takes the normal cell bake path.
+fn WalkTiles.read_archive(cache: WalkTiles, name: str, size: u32) -> Option<pe_walk.NavTile> {
+    let .Some(blob) = cache.cooked.get_view(name) else { return .None }
+    let raw = std.compress.deflate.inflate_raw(blob.bytes.view_of(),blob.raw_len) catch { _ => return .None }
+    if raw.len() != blob.raw_len { return .None }
+    let tile = pe_walk.NavTile.from_json_bytes(raw.view_of()) catch { _ => return .None }
+    if !tile.valid_cache(cache.config,size) { return .None }
+    .Some(move tile)
+}
+
+pub fn WalkGround.install_navigation(mut w: WalkGround, project: Project, bytes: [u8]) -> u64 {
+    let .Some(play) = project.game.play else { return 0u64 }
+    let .Some(plan) = play.levels else { return 0u64 }
+    let .Ok(.Some(grid)) = plan.build_cell_grid() else { return 0u64 }
+    let .Some(cache) = w.tiles.take() else { return 0u64 }
+    cache.cooked = parse_walk_archive(bytes, project.simulation_identity(), grid) ?? pe_codec.SortedMap.new<PackedWalkTile>()
+    let count = cache.cooked.len()
+    w.tiles = .Some(move cache)
+    count
+}
+
+/// Install prior to the first tick. A rewind retains the immutable archive.
+pub fn Run.install_navigation<M: GameplayModule, P: PluginSet>(mut run: Run<M,P>, bytes: [u8]) -> u64 {
+    let .Some(p) = run.template else { return 0u64 }
+    run.walk.install_navigation(p, bytes)
+}
+
+pub fn Run.navigation_counts<M: GameplayModule, P: PluginSet>(run: Run<M,P>) -> (u64, u64) {
+    run.walk.navigation_counts()
+}
+
+pub fn WalkGround.navigation_counts(w: WalkGround) -> (u64, u64) {
+    let .Some(cache) = w.tiles else { return (0u64, 0u64) }
+    (cache.loaded, cache.baked)
+}
+
+priv fn WalkTiles.compress_tile(cache: WalkTiles, cell: CellCoord, grid: CellGrid, terrain: Terrain, play: Play,
+    water: f32, limit: u64) -> Result<Option<PackedWalkTile>,str> {
+    let tile = cache.bake(cell, grid, terrain, water, play.physics)?
+    let raw = tile.to_json_bytes()
+    if raw.len() > limit || raw.len() > 4294967295u64 { return .Ok(.None) }
+    let data = pe_codec.asset_deflate(raw.view_of(), 2u8)
+    .Ok(.Some(PackedWalkTile { raw_len: raw.len(), bytes: move data }))
+}
+
+pub fn Project.bake_navigation(p: Project) -> Result<Option<Vec<u8>>,str> {
+    let .Some(play) = p.game.play else { return .Ok(.None) }
+    let .Some(raw) = play.navigation_json else { return .Ok(.None) }
+    let .Some(plan) = play.levels else { return .Ok(.None) }
+    if !plan.streamed { return .Ok(.None) }
+    let .Some(grid) = plan.build_cell_grid()? else { return .Ok(.None) }
+    let limit = walk_budget(grid)
+    if limit < WALK_HEADER + WALK_ROW || grid.origins.is_empty() { return .Ok(.None) }
+    let value = json_parse(raw)?
+    let cfg = match try pe_walk.WalkConfig.from_json_value(value) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(e.message.clone())
+    }
+    let cache = WalkTiles.new(p, plan, grid, move cfg)?
+    let initial = CellCoord.from_array(cache.initial)
+    let ground = p.window_ground(plan, grid, initial, 1u32, plan.initial)?
+    let cells = Vec.with_capacity<CellCoord>(grid.origins.len())
+    for entry in grid.origins { cells.push(entry.cell) }
+    cells.sort_by(|a: CellCoord, b: CellCoord| -> Ordering {
+        let da = cell_distance(a,initial)
+        let db = cell_distance(b,initial)
+        if da < db { .Less } else if da > db { .Greater } else { cell_cmp(a,b) }
+    })
+    let out = std.bytes.Bytes.with_capacity(std.num.min(limit, 65536u64))
+    out.push_str(WALK_MAGIC)
+    out.push_str(p.simulation_identity())
+    out.resize(WALK_HEADER,0u8)
+    // Implicit extent cells are demand-baked. Stop at the first named row
+    // that does not fit, so a smaller archive is a prefix of a larger one.
+    for c in cells {
+        let .Some(row) = cache.compress_tile(c,grid,ground,play,p.game.environment.water_y,limit)? else { continue }
+        let len = row.bytes.len()
+        if len > 4294967295u64 || out.len() + WALK_ROW + len > limit { break }
+        for component in c.to_array() { out.push_u32_le(component.to_u32()) }
+        out.push_u32_le(row.raw_len.to_u32())
+        out.push_u32_le(len.to_u32())
+        out.push_bytes(row.bytes.view_of())
+    }
+    if out.len() == WALK_HEADER { return .Ok(.None) }
+    let data = out.into_vec()
+    let checksum = pe_codec.digest(data.view_of()[WALK_HEADER..])
+    let digits: [u8] = checksum
+    for i in 0u64..64u64 { data[72u64+i] = digits[i] }
+    .Ok(.Some(move data))
+}

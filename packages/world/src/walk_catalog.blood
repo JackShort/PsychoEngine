@@ -1,0 +1,165 @@
+/// Cell walk data depends on authored trees and deterministic stamps, even
+/// when the corresponding region is not loaded. Movers and live blockers
+/// are evaluated against the assembled region separately.
+namespace world
+
+struct WalkSolid {
+    id: str
+    body: Body
+    root: Transform
+    /// Body first, then its parents, excluding the root. Apply in reverse order.
+    local: Vec<Transform>
+}
+
+struct WalkCatalog {
+    solids: pe_codec.SortedMap<Vec<WalkSolid>>
+    stamps: Vec<StreamStampTemplate>
+    bodies: u64
+}
+
+priv fn walk_omits(cfg: pe_walk.WalkConfig, id: str) -> bool {
+    for b in cfg.blockers { if b == id { return true } }
+    for link in cfg.links { if link.body is .Some(body) && body == id { return true } }
+    false
+}
+
+fn WalkCatalog.of_runtime(a: Arcade, origin: CellCoord, grid: CellGrid, cfg: pe_walk.WalkConfig) -> Result<WalkCatalog, str> {
+    let solids = pe_codec.SortedMap.new<Vec<WalkSolid>>()
+    for entry in a.physics.entries {
+        if !(entry.body.kind is .Static) || entry.body.sensor || !entry.pose.enabled || walk_omits(cfg, entry.id) { continue }
+        let home = CellAddress.new(origin, entry.pose.translation, grid.size)?
+        let root = Transform.default()
+        root.translation = home.local
+        root.translation[1u64] -= walk_root_height(a.terrain, home.cell, home.local[0u64], home.local[2u64])
+        root.rotation = entry.pose.rotation
+        let key = stream_cell_name(home.cell)
+        let list = solids.remove(key) ?? Vec.new<WalkSolid>()
+        list.push(WalkSolid { id: entry.id.clone(), body: entry.body.clone_body(), root, local: [] })
+        let _ = solids.insert(move key, move list)
+    }
+    .Ok(WalkCatalog { solids: move solids, stamps: [], bodies: a.physics.body_limit ?? std.num.max(1u64, a.physics.entries.len()) })
+}
+
+fn WalkCatalog.of_project(p: Project, plan: LevelPlan, grid: CellGrid, cfg: pe_walk.WalkConfig) -> Result<WalkCatalog, str> {
+    let .Some(raw) = plan.cells_json else { return .Err("missing cell grid") }
+    let cells = json_parse(raw)?
+    let .Some(stream) = cells.get_view("stream") else { return .Err("missing stream") }
+    let stamps = stream_parse_stamp_templates(p, stream, grid.size)?
+    let result = WalkCatalog {
+        solids: pe_codec.SortedMap.new<Vec<WalkSolid>>(), stamps: move stamps, bodies: p.budgets().world.bodies
+    }
+    let layout = p.stream_layout(plan, grid)?
+    let places = std.Map.new<str, u64>()
+    for i in 0u64..p.scene.entities.len() { let _ = places.insert(p.scene.entities[i].id.clone(), i) }
+    for i in 0u64..layout.len() {
+        let .Some(home) = layout[i].home else { continue }
+        let entity = p.scene.entities[i]
+        let .Some(body) = entity.body else { continue }
+        if !(body.kind is .Static) || walk_omits(cfg, entity.id) { continue }
+        let root_index = layout[i].root
+        let root = p.scene.entities[root_index].transform
+        root.translation = home.local
+        let local = Vec.new<Transform>()
+        let at = i
+        while at != root_index {
+            if local.len() >= layout.len() { return .Err("navigation: cyclic transform tree") }
+            let node = p.scene.entities[at]
+            local.push(node.transform)
+            let .Some(parent) = node.parent else { return .Err("navigation: missing transform parent") }
+            let .Some(next) = places.lookup(parent) else { return .Err("navigation: unknown transform parent") }
+            at = next
+        }
+        let key = stream_cell_name(home.cell)
+        let entries = result.solids.remove(key) ?? Vec.new<WalkSolid>()
+        entries.push(WalkSolid { id: entity.id.clone(), body: body.clone_body(), root, local: move local })
+        let _ = result.solids.insert(move key, move entries)
+    }
+    .Ok(move result)
+}
+
+/// Sample the four corners in the owner's frame, even if the tile is
+/// anchored in a different layer. A stitched field uses triangles.
+priv fn walk_root_height(ground: Terrain, owner: CellCoord, x: f32, z: f32) -> f32 {
+    let .Some(f) = ground.field else { return ground.height(x, z) }
+    let .Some(w) = f.window else { return ground.height(x, z) }
+    let n = w.tiles.segments.to_i64()
+    let qx = x.to_f64() / w.spacing.to_f64()
+    let qz = z.to_f64() / w.spacing.to_f64()
+    let ix = std.f64.floor(qx)
+    let iz = std.f64.floor(qz)
+    let gx = owner.x.to_i64() * n + ix.to_i64()
+    let gz = owner.z.to_i64() * n + iz.to_i64()
+    window_triangle((qx - ix).to_f32(), (qz - iz).to_f32(),
+        w.lattice_at(gx, gz, owner.y, false).0.to_f32(),
+        w.lattice_at(gx + 1i64, gz, owner.y, false).0.to_f32(),
+        w.lattice_at(gx, gz + 1i64, owner.y, false).0.to_f32(),
+        w.lattice_at(gx + 1i64, gz + 1i64, owner.y, false).0.to_f32()) * 0.01f32
+}
+
+priv fn walk_parent(root: Transform, terrain: Terrain, owner: CellCoord, tile: CellCoord, size: u32) -> Presentation {
+    let p = stream_place(owner, root.translation, tile, size)
+    p[1u64] += walk_root_height(terrain, owner, root.translation[0u64], root.translation[2u64])
+    let r = root.rotation
+    let q = pe_math.Quat.from_xyzw(r[0u64], r[1u64], r[2u64], r[3u64]).normalize()
+    Presentation { translation: p, rotation: [q.x,q.y,q.z,q.w], scale: root.scale }
+}
+
+priv fn walk_child(parent: Presentation, at: Transform) -> Presentation {
+    let (translation, rotation, scale) = compose_world_pose(parent, at)
+    Presentation { translation, rotation, scale }
+}
+
+priv fn WalkTiles.insert_cell(w: WalkTiles, mut physics: Physics, ground: Terrain, cell: CellCoord, tile: CellCoord, size: u32) -> Result<(), str> {
+    if w.catalog.solids.get_view(stream_cell_name(cell)) is .Some(list) {
+        for solid in list {
+            let pose = walk_parent(solid.root, ground, cell, tile, size)
+            let n = solid.local.len()
+            while n > 0u64 {
+                n -= 1u64
+                pose = walk_child(pose, solid.local[n])
+            }
+            physics.insert(solid.id, solid.body, pose.translation, pose.rotation)?
+        }
+    }
+    if w.catalog.stamps.is_empty() { return .Ok(()) }
+    let trees = stream_expand_stamps_for_cell(w.catalog.stamps.view_of(), cell, CellCoord.from_array(w.initial), size)
+    for tree in trees {
+        if tree.is_empty() { continue }
+        let poses = Vec.with_capacity<Presentation>(tree.len())
+        let places = std.Map.new<str, u64>()
+        for i in 0u64..tree.len() {
+            let e = tree[i]
+            let pos = if i == 0u64 {
+                walk_parent(e.transform, ground, cell, tile, size)
+            } else {
+                let parent = if e.parent is .Some(id) { places.lookup(id) ?? 0u64 } else { 0u64 }
+                walk_child(poses[parent], e.transform)
+            }
+            if e.body is .Some(body) && body.kind is .Static && !walk_omits(w.config, e.id) {
+                physics.insert(e.id, body, pos.translation, pos.rotation)?
+            }
+            let _ = places.insert(e.id.clone(), i)
+            poses.push(pos)
+        }
+    }
+    .Ok(())
+}
+
+fn WalkTiles.static_region(w: WalkTiles, cell: CellCoord, grid: CellGrid, terrain: Terrain, config: PhysicsConfig) -> Result<Physics, str> {
+    let physics = Physics.with_body_limit(config.clone_config(), w.catalog.bodies)?
+    for dy in -1i64..2i64 {
+        let y = cell.y.to_i64() + dy
+        if y < -2147483648i64 || y > 2147483647i64 { continue }
+        for dz in -1i64..2i64 {
+            let z = cell.z.to_i64() + dz
+            if z < -2147483648i64 || z > 2147483647i64 { continue }
+            for dx in -1i64..2i64 {
+                let x = cell.x.to_i64() + dx
+                if x < -2147483648i64 || x > 2147483647i64 { continue }
+                let n = CellCoord.new(x.to_i32(), y.to_i32(), z.to_i32())
+                if grid.exists(n) { w.insert_cell(mut physics, terrain, n, cell, grid.size)? }
+            }
+        }
+    }
+    .Ok(move physics)
+}

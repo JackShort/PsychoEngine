@@ -5,15 +5,26 @@ namespace world
 
 struct WalkTiles {
     config: pe_walk.WalkConfig
+    catalog: WalkCatalog
+    cooked: pe_codec.SortedMap<PackedWalkTile> = pe_codec.SortedMap.new<PackedWalkTile>()
+    loaded: u64 = 0u64
+    baked: u64 = 0u64
     initial: [i32; 3]
     tiles: pe_codec.SortedMap<pe_walk.NavTile>
     recent: Vec<str>
     spare: u64
 }
 
-priv fn WalkTiles.cell_ground(terrain: Terrain, cell: CellCoord) -> Terrain {
-    let .Some(f) = terrain.field else { return terrain.clone_terrain() }
-    let .Some(w) = f.window else { return terrain.clone_terrain() }
+fn WalkTiles.new(p: Project, plan: LevelPlan, grid: CellGrid, move config: pe_walk.WalkConfig) -> Result<WalkTiles, str> {
+    let catalog = WalkCatalog.of_project(p, plan, grid, config)?
+    let initial = (grid.find_origin(plan.initial) ?? CellCoord.zero()).to_array()
+    .Ok(WalkTiles { config: move config, catalog: move catalog, initial,
+        tiles: pe_codec.SortedMap.new<pe_walk.NavTile>(), recent: [], spare: 0u64 })
+}
+
+priv fn WalkTiles.cell_ground(terrain: Terrain, cell: CellCoord) -> Result<Terrain, str> {
+    let .Some(f) = terrain.field else { return .Ok(terrain.clone_terrain()) }
+    let .Some(w) = f.window else { return .Ok(terrain.clone_terrain()) }
     let n = w.tiles.segments.to_i64()
     let width = 3u64 * n.to_u64() + 3u64
     let mid = (width / 2u64).to_i64()
@@ -22,46 +33,35 @@ priv fn WalkTiles.cell_ground(terrain: Terrain, cell: CellCoord) -> Terrain {
         let gz = cell.z.to_i64() * n + j.to_i64() - mid
         for i in 0u64..width {
             let gx = cell.x.to_i64() * n + i.to_i64() - mid
-            let (h, _, _) = w.lattice_at(gx, gz, cell.y, false)
+            let (h, gap, _) = w.lattice_at(gx, gz, cell.y, false)
+            if gap > w.tiles.max_seam { return .Err("terrain seam at ${stream_cell_name(cell)} exceeds maxSeam") }
             cm.push(h)
         }
     }
     let result = Terrain.flat(0.0f32)
     let start = -mid.to_f32() * f.spacing
-    result.field = .Some(HeightField { columns: width, rows: width, spacing: f.spacing, origin: [start, start], cm: move cm })
-    result.max_grade = terrain.max_grade
-    result.wade_depth = terrain.wade_depth
-    move result
+    let local = w.duplicate()
+    local.origin = cell
+    local.span = 3u32
+    local.trails.clear()
+    result.field = .Some(HeightField { columns: width, rows: width, spacing: f.spacing,
+        origin: [start, start], cm: move cm, window: .Some(move local) })
+    let source = w.sources[w.source(cell) ?? 0u64]
+    result.max_grade = source.max_grade
+    result.wade_depth = source.wade_depth
+    .Ok(move result)
 }
 
-priv fn WalkTiles.bake(
-    cache: WalkTiles, cell: CellCoord, grid: CellGrid, stream: StreamLive, a: Arcade,
+fn WalkTiles.bake(
+    cache: WalkTiles, cell: CellCoord, grid: CellGrid, terrain: Terrain, water_y: f32, cfg: PhysicsConfig,
 ) -> Result<pe_walk.NavTile, str> {
-    let physics = Physics.new(a.physics.config.clone_config())?
-    let offset = stream_offset(cell, stream.origin, grid.size)
-    for i in 0u64..a.physics.entries.len() {
-        let entry = a.physics.entries[i]
-        if !(entry.body.kind is .Static) || entry.body.sensor || !entry.pose.enabled { continue }
-        let excluded = false
-        for id in cache.config.blockers { if id == entry.id { excluded = true; break } }
-        for link in cache.config.links {
-            if link.body is .Some(id) && id == entry.id { excluded = true; break }
-        }
-        if excluded { continue }
-        let p = entry.pose.translation
-        let near = true
-        for j in 0u64..3u64 {
-            p[j] = (p[j].to_f64() - offset[j]).to_f32()
-            if std.f32.abs(p[j]) > 1.5f32 * grid.size.to_f32() { near = false }
-        }
-        if near { physics.insert(entry.id, entry.body, p, entry.pose.rotation)? }
-    }
+    let physics = cache.static_region(cell, grid, terrain, cfg)?
     let half = grid.size.to_f32() * 0.5f32
     let below = cell.y > -2147483648i32 && grid.exists(CellCoord.new(cell.x, cell.y - 1i32, cell.z))
     let above = cell.y < 2147483647i32 && grid.exists(CellCoord.new(cell.x, cell.y + 1i32, cell.z))
     let vertical = [if below { -half } else { -1.0e30f32 }, if above { half } else { 1.0e30f32 }]
-    let ground = WalkTiles.cell_ground(a.terrain, cell)
-    match try pe_walk.tile_bake_in(cache.config, grid.size, ground, a.water_y, physics, vertical) {
+    let ground = WalkTiles.cell_ground(terrain, cell)?
+    match try pe_walk.tile_bake_in(cache.config, grid.size, ground, water_y, physics, vertical) {
         .Ok(tile) => .Ok(move tile)
         .Err(e) => .Err("navigation tile ${stream_cell_name(cell)}: ${e.message}")
     }
@@ -80,7 +80,16 @@ priv fn WalkTiles.region(
         let key = stream_cell_name(c)
         let tile = match cache.tiles.remove(key) {
             .Some(old) => move old
-            .None => cache.bake(c, grid, stream, a)?
+            .None => {
+                if cache.read_archive(key, grid.size) is .Some(tile) {
+                    cache.loaded += 1u64
+                    move tile
+                } else {
+                    let fresh = cache.bake(c, grid, a.terrain, a.water_y, a.physics.config)?
+                    cache.baked += 1u64
+                    move fresh
+                }
+            }
         }
         placed.push(pe_walk.PlacedTileInput { cell: c.to_array(), tile: move tile })
         let _ = needed.insert(key.clone())
@@ -151,7 +160,10 @@ pub fn WalkGround.prepare_stream(mut w: WalkGround, a: Arcade) -> Result<(), str
             for k in 0u64..3u64 {
                 initial[k] = (initial[k].to_i64() - std.f64.round(lv.frame_shift[k] / grid.size.to_f64()).to_i64()).to_i32()
             }
-            WalkTiles { config: move config, initial, tiles: pe_codec.SortedMap.new<pe_walk.NavTile>(), recent: [], spare: 0u64 }
+            // An SDK client may attach a live grid to an already open
+            // unstreamed scene. Take a static snapshot in cell coordinates.
+            let catalog = WalkCatalog.of_runtime(a, stream.origin, grid, config)?
+            WalkTiles { config: move config, catalog: move catalog, initial, tiles: pe_codec.SortedMap.new<pe_walk.NavTile>(), recent: [], spare: 0u64 }
         }
     }
     let result = cache.region(grid, stream, a)
