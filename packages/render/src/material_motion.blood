@@ -175,6 +175,46 @@ priv fn ShownPart.move_rows(
     changed
 }
 
+/// The material table grants rows in scene order. Visit only the actors
+/// with controls now or in the last picture, keeping that same order.
+/// Previous entries must still be visited once to remove their old paint.
+struct MaterialWork {
+    active: Vec<u32> = []
+    rows: Vec<u32> = []
+    all: bool = false
+}
+
+/// Return true for a complete visit. A master table change invalidates every
+/// lease, and a dense map is cheaper to walk in scene order by default.
+priv fn MaterialWork.prepare(mut work: MaterialWork, mut names: ActorNameIndex, shown: [ShownActor], ids: [str], changed: bool) -> bool {
+    let full = changed || work.all
+    work.all = false
+    work.rows.clear()
+    std.mem.swap(mut work.rows, mut work.active)
+    if ids.len() > shown.len() / 4u64 {
+        work.all = true
+        return true
+    }
+    for id in ids {
+        let found = names.lookup_roots([], shown, id)
+        // The decal index keeps only the first root with a given name.
+        // Material controls must continue to affect all matching roots.
+        if names.index.len() != shown.len() {
+            work.all = true
+            return true
+        }
+        if found is .Some(i) {
+            work.active.push(i)
+            if !full { work.rows.push(i) }
+        }
+    }
+    if !full {
+        work.rows.sort_unstable()
+        work.rows.dedup()
+    }
+    full
+}
+
 priv fn actor_material_frames(
     mut l: LivingModels, mut lists: InstanceLists, mut wear: Vec<SceneMaterials>,
     book: MaterialBook, rt: world.ArcadeRuntime, alpha: f32,
@@ -197,7 +237,10 @@ priv fn actor_material_frames(
     }
     let empty = world.ActorMaterialSlots { slots: pe_codec.SortedMap.new<world.MaterialOverride>() }
     while l.material_overlays.len() < l.shown.len() { l.material_overlays.push(MaterialDress {}) }
-    for i in 0u64..l.shown.len() {
+    let full = l.material_work.prepare(mut l.names, l.shown, rt.actor_materials.keys_view(), moved)
+    let count = if full { l.shown.len() } else { l.material_work.rows.len() }
+    for k in 0u64..count {
+        let i = if full { k } else { l.material_work.rows[k].to_u64() }
         let g = i / ACTORS_PER_GROUP
         let a = i % ACTORS_PER_GROUP
         let repaint = l.material_overlays[i].sample(rt, l.shown[i].id, alpha)
@@ -289,4 +332,36 @@ test "ER-151 a shader parameter update never retains a previous builtin override
     assert worn.sample(rt, "actor", 1.0f32) && !worn.parameters_only
     let _ = rt.actor_materials.insert("actor", patch("paper", 5.0f32, false))
     assert worn.sample(rt, "actor", 1.0f32) && worn.parameters_only
+}
+
+test "material visits keep scene order and clear removed, duplicate and dense controls" {
+    let shown: Vec<ShownActor> = []
+    for id in ["z", "x", "y", "a", "b", "c", "d", "e"] {
+        shown.push(ShownActor { id: id.clone(), entity: shown.len().to_u32(), movable: false, breaks: false, parts: [] })
+    }
+    let names = ActorNameIndex.new()
+    let work = MaterialWork {}
+    assert !work.prepare(mut names, shown, [], false)
+    assert !names.built && work.rows.is_empty()
+    assert !work.prepare(mut names, shown, ["a", "z"], false)
+    assert work.rows == [0u32, 3u32]
+    assert !work.prepare(mut names, shown, ["b", "z"], false)
+    assert work.rows == [0u32, 3u32, 4u32]
+    assert !work.prepare(mut names, shown, ["missing"], false)
+    assert work.rows == [0u32, 4u32]
+    assert !work.prepare(mut names, shown, [], false)
+    assert work.rows.is_empty()
+    assert work.prepare(mut names, shown, ["e"], true)
+    assert !work.prepare(mut names, shown, [], false)
+    assert work.rows == [7u32]
+    assert work.prepare(mut names, shown, ["a", "b", "c"], false)
+    assert work.prepare(mut names, shown, ["x"], false)
+    assert !work.prepare(mut names, shown, [], false)
+    assert work.rows == [1u32]
+    names.forget()
+    shown[7u64].id = "z"
+    assert work.prepare(mut names, shown, ["z"], false)
+    assert work.prepare(mut names, shown, [], false)
+    assert !work.prepare(mut names, shown, [], false)
+    assert work.rows.is_empty()
 }

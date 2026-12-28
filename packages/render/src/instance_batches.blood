@@ -165,6 +165,14 @@ pub fn group_row(groups: [ActorGroup], at: u32) -> ObjectRow {
     groups[(at >> GROUP_ROW_BITS).to_u64()].lists.objects[(at & GROUP_ROW_MASK).to_u64()]
 }
 
+/// Copy one grouped row into its final slot without returning a 192-byte
+/// ObjectRow through an intermediate value. The batch reserves all slots first.
+@inline
+priv fn push_group_row(mut out: Vec<ObjectRow>, groups: [ActorGroup], at: u32) {
+    let rows = groups[(at >> GROUP_ROW_BITS).to_u64()].lists.objects.view_of()
+    out.items.copy_from_slice(out.len(), rows, (at & GROUP_ROW_MASK).to_u64(), 1u64)
+}
+
 @inline
 pub fn group_number(group: u32, row: u64) -> u32 { (group << GROUP_ROW_BITS) | row.to_u32() }
 
@@ -227,7 +235,7 @@ priv fn PieceBatch.arrange(mut b: PieceBatch) {
     // From near to far, so the first copy of a mesh is its nearest.
     for i in 0u64..n {
         let key = b.keys[i]
-        let p = b.pending[key & 0xffff_ffffu64]
+        let p: view ListedPiece = b.pending[key & 0xffff_ffffu64]
         let kind = p.kind()
         let slot = ((((kind.to_u64() << 32u64) | p.start.to_u64()).wrapping_mul(0x9e37_79b9_7f4a_7c15u64)) >> 32u64) & (size - 1u64)
         loop {
@@ -283,13 +291,19 @@ pub fn PieceBatch.compile_solid(mut b: PieceBatch, groups: [ActorGroup], mut ins
         b.halves.clear()
     }
     if b.keeps_boxes { b.boxed.clear() }
+    instances.reserve(b.pending.len())
     b.arrange()
+    b.write_solid(groups, mut instances)
+    b.pending.clear()
+}
+
+priv fn PieceBatch.write_solid(mut b: PieceBatch, groups: [ActorGroup], mut instances: Vec<ObjectRow>) {
     let program = 0u64
     let builtin_done = false
     let at = 0u64
     for r in 0u64..b.ranked.len() {
         let end = at + b.runs[b.ranked[r].to_u64()].count.to_u64()
-        let head = b.pending[b.order[at].to_u64()]
+        let head: view ListedPiece = b.pending[b.order[at].to_u64()]
         if head.master == 0u32 {
             let own = head.program.to_u64()
             for p in program + 1u64..own + 1u64 { b.starts[p] = b.draws.len() }
@@ -301,8 +315,8 @@ pub fn PieceBatch.compile_solid(mut b: PieceBatch, groups: [ActorGroup], mut ins
         }
         let from = instances.len().to_u32()
         for i in at..end {
-            let item = b.pending[b.order[i].to_u64()]
-            instances.push(group_row(groups, item.object))
+            let item: view ListedPiece = b.pending[b.order[i].to_u64()]
+            push_group_row(mut instances, groups, item.object)
             if b.keeps_reach {
                 b.reach.push(item.reach)
                 b.halves.push(item.half)
@@ -329,7 +343,6 @@ pub fn PieceBatch.compile_solid(mut b: PieceBatch, groups: [ActorGroup], mut ins
         b.builtin_end = b.draws.len()
         for p in program + 1u64..PIECE_PROGRAMS { b.starts[p] = b.builtin_end }
     }
-    b.pending.clear()
 }
 
 priv fn PieceBatch.count_deferred(mut b: PieceBatch) {
