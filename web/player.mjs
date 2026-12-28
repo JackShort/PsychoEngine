@@ -689,17 +689,35 @@ export function createGpuDriver(device, options = {}) {
     return tsSlots
   }
 
-  function attachPassTiming(desc) {
-    if (!activeTiming || desc.timestampWrites) return
-    if (activeTiming.used + 2 > queryCount) return
-    const begin = activeTiming.used
-    const end = begin + 1
-    activeTiming.used += 2
-    activeTiming.records.push(desc.label)
-    desc.timestampWrites = {
-      querySet: activeTiming.slot.querySet,
-      beginningOfPassWriteIndex: begin,
-      endOfPassWriteIndex: end,
+  // The session pairs query indices with pass offsets. Here we only own
+  // the WebGPU handles and the readback fence for each staging buffer.
+  const planScratch = allocBytes(e, (3 + queryCount) * 4, 16)
+  function beginTiming(frameOpts, words, payloadBytes) {
+    const slots = ensureTsSlots()
+    if (!slots?.length) return
+    const busy = slots.reduce((mask, slot, i) => slot.busy ? mask | (1 << i) : mask, 0)
+    const index = e.pe_gpu_query_plan(meter, frameOpts.timingFrame, !!frameOpts.spans, busy, slots.length,
+      cmdScratch.ptr, words, payScratch.ptr, payloadBytes, planScratch.ptr, 3 + queryCount)
+    if (index < 0) return
+    // Canvas, format and pipeline callbacks may grow linear memory.
+    const view = new Uint32Array(e.memory.buffer, planScratch.ptr, 3 + queryCount)
+    const plan = view.slice(0, 3 + 2 * view[2])
+    const slot = slots[index]
+    slot.busy = true
+    activeTiming = { frame: frameOpts.timingFrame, generation: timingGeneration, slot, plan, at: 3,
+      used: plan[0], prior: plan[1], records: [], custom: frameOpts.custom, spans: frameOpts.spans, traceGeneration }
+  }
+
+  function attachPassTiming(desc, offset) {
+    const t = activeTiming
+    if (!t || t.plan[t.at] !== offset || desc.timestampWrites) return
+    const index = t.plan[t.at + 1]
+    t.at += 2
+    if (t.used) {
+      t.records.push(desc.label)
+      desc.timestampWrites = { querySet: t.slot.querySet, beginningOfPassWriteIndex: index, endOfPassWriteIndex: index + 1 }
+    } else {
+      desc.timestampWrites = { querySet: t.slot.querySet, endOfPassWriteIndex: index }
     }
   }
 
@@ -1006,7 +1024,7 @@ export function createGpuDriver(device, options = {}) {
           desc.depthStencilAttachment = depth
         }
         Object.assign(desc, clock())
-        attachPassTiming(desc)
+        attachPassTiming(desc, at - 1)
         const occlusion = resources.get(u())
         if (occlusion) desc.occlusionQuerySet = occlusion
         passes.render = passes.encoder().beginRenderPass(desc)
@@ -1014,7 +1032,7 @@ export function createGpuDriver(device, options = {}) {
       }
       case OP.WIDE_COMPUTE_PASS: {
         const desc = { label: text(), ...clock() }
-        attachPassTiming(desc)
+        attachPassTiming(desc, at - 1)
         passes.compute = passes.encoder().beginComputePass(desc)
         return
       }
@@ -1417,7 +1435,7 @@ export function createGpuDriver(device, options = {}) {
               depthClearValue: f32[ip + 9],
             }
           }
-          attachPassTiming(desc)
+          attachPassTiming(desc, ip)
           renderPass = encoderObj.beginRenderPass(desc)
           break
         }
@@ -1425,7 +1443,7 @@ export function createGpuDriver(device, options = {}) {
           encoderObj ??= device.createCommandEncoder()
           const label = readStr(buf, payBase, cmds[ip + 1], cmds[ip + 2])
           const cdesc = { label }
-          attachPassTiming(cdesc)
+          attachPassTiming(cdesc, ip)
           computePass = encoderObj.beginComputePass(cdesc)
           break
         }
@@ -1565,7 +1583,7 @@ export function createGpuDriver(device, options = {}) {
     return { decoded, readbacks: pendingReadbacks.length, errorScopes: pendingErrorScopes.length }
   }
 
-  function replaySessionHeader(handle, headerPtr = headerSlot.ptr, started = null) {
+  function replaySessionHeader(handle, headerPtr = headerSlot.ptr, started = null, frameOpts = null) {
     if (closed) throw new Error('GPU driver is closed')
     const header = decodeHeader(e.memory.buffer, headerPtr)
     if (header.abiVersion !== ABI_VERSION) {
@@ -1586,6 +1604,7 @@ export function createGpuDriver(device, options = {}) {
       if (got !== header.payloadBytes) throw new Error(`Payload byte read mismatch: ${got} != ${header.payloadBytes}`)
     }
 
+    if (frameOpts?.timingFrame && hasTimestamps) beginTiming(frameOpts, words, header.payloadBytes)
     // Re-acquire buffer after any potential memory.grow above.
     const buf = e.memory.buffer
     const cmds = words > 0 ? new Uint32Array(buf, cmdScratch.ptr, words) : new Uint32Array(0)
@@ -1601,18 +1620,6 @@ export function createGpuDriver(device, options = {}) {
     if (closed) throw new Error('GPU driver is closed')
     frameTex = null
     frameView = null
-    if (frameOpts?.timingFrame && hasTimestamps && e.pe_gpu_timing_due(frameOpts.timingFrame, !!frameOpts.spans)) {
-      const slots = ensureTsSlots()
-      if (slots) {
-        const busy = slots.reduce((mask, s, i) => s.busy ? mask | (1 << i) : mask, 0)
-        const free = slots[e.pe_gpu_query_slot(busy, slots.length)]
-        if (free) {
-          free.busy = true
-          activeTiming = { frame: frameOpts.timingFrame, generation: timingGeneration, slot: free, used: 0, records: [],
-            custom: frameOpts.custom, spans: frameOpts.spans, traceGeneration }
-        }
-      }
-    }
     try {
       const ok = guardWasmCall(() => callFn(handle, headerSlot.ptr, HEADER_WORDS) >>> 0)
       if (!ok) {
@@ -1621,7 +1628,7 @@ export function createGpuDriver(device, options = {}) {
           : 'Wasm GPU frame call returned failure'
         throw new Error(msg)
       }
-      const res = replaySessionHeader(handle)
+      const res = replaySessionHeader(handle, headerSlot.ptr, null, frameOpts)
       if (frameOpts?.scene) {
         res.live = !!e.pe_gpu_draw_state(handle, frameOpts.timingFrame ? meter : 0n)
       }
@@ -1641,7 +1648,7 @@ export function createGpuDriver(device, options = {}) {
             try {
               if (closed || timing.generation !== timingGeneration) return
               const raw = new BigUint64Array(timing.slot.readBuf.getMappedRange(0, byteLen))
-              const labels = JSON.stringify({ labels: timing.records, custom: timing.custom?.map(p => p.id) })
+              const labels = JSON.stringify({ labels: timing.records, prior: timing.prior, custom: timing.custom?.map(p => p.id) })
               withU8(e, raw, p => withU8(e, labels, (q, n) =>
                 e.pe_gpu_timing_submit(meter, timing.frame, p, raw.length, q, n,
                   timing.spans && timing.traceGeneration === traceGeneration)))
@@ -1659,6 +1666,7 @@ export function createGpuDriver(device, options = {}) {
       return res
     } finally {
       if (activeTiming) {
+        e.pe_gpu_query_abort(meter)
         activeTiming.slot.busy = false
         activeTiming = null
       }
@@ -1710,6 +1718,7 @@ export function createGpuDriver(device, options = {}) {
       tsSlots = null
     }
     freeBytes(e, headerSlot.ptr, headerSlot.cap)
+    freeBytes(e, planScratch.ptr, planScratch.cap)
     freeBytes(e, keyScratch.ptr, keyScratch.cap)
     freeBytes(e, cmdScratch.ptr, cmdScratch.cap)
     freeBytes(e, payScratch.ptr, payScratch.cap)

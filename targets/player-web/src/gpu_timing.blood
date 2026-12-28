@@ -7,7 +7,11 @@ namespace pe_player_web
 /// clock's zero-based counter and retain full resolution for traces.
 @export("pe_gpu_timing_due")
 pub fn pe_gpu_timing_due(frame: u32, detailed: bool) -> bool {
-    frame != 0u32 && (detailed || (frame - 1u32) % 5u32 == 0u32)
+    timing_due(frame, detailed)
+}
+
+priv fn timing_due(frame: u32, detailed: bool) -> bool {
+    frame != 0u32 && (detailed || pe_gpu_abi.core_sample(frame - 1u32))
 }
 
 priv const GPU_FRAME_LIMIT: u64 = 512u64
@@ -35,11 +39,106 @@ struct GpuTiming {
     present: Option<GpuPassTime>
     last_frame: u32
     last_end: u64
+    closing: [u32; 3] = [0u32; 3]
 }
 
 fn GpuTiming.new() -> GpuTiming {
     GpuTiming { rows: [], spans: [], names: [], latest: [], shadows: [],
                 present: .None, last_frame: 0u32, last_end: 0u64 }
+}
+
+/// Only the final transfer and UI passes of an otherwise untimed picture
+/// need an end timestamp. Read those queries with the next picture to avoid
+/// an extra queue submission and mapping on the skipped frame.
+priv fn closes_picture(bytes: [u8], text: str, prefix: bool) -> bool {
+    let name: [u8] = text
+    if bytes.len() < name.len() || (!prefix && bytes.len() != name.len()) { return false }
+    for i in 0u64..name.len() {
+        if bytes[i] != name[i] { return false }
+    }
+    true
+}
+
+priv fn last_output(label: [u8]) -> bool {
+    closes_picture(label, "present", false) || closes_picture(label, "web_present_swapchain", false) ||
+    closes_picture(label, "transfer", false) || closes_picture(label, "pe_ui_overlay", false) ||
+    closes_picture(label, "web_ui_over_", true)
+}
+
+/// Layout: queries to resolve (zero means end stamps only), carried end
+/// stamps, number of passes, then command offset / query index pairs.
+/// Existing timestamps on a wide pass always belong to its author.
+fn GpuTiming.plan(mut t: GpuTiming, frame: u32, trace: bool, busy: u32, available: u32,
+                  words: [u32], payload: [u8], mut out: [u32]) -> i32 {
+    let old = t.closing
+    t.closing = [0u32; 3]
+    if frame == 0u32 || out.len() < 7u64 { return -1i32 }
+    let sample = timing_due(frame, trace)
+    if !sample && !pe_gpu_abi.core_sample(frame) { return -1i32 }
+    let keep = sample && old[2] != 0u32 && old[0] == frame - 1u32 &&
+        old[1] < available && busy & (1u32 << old[1]) == 0u32
+    let slot = if keep { old[1].to_i32() } else { free_query_slot(busy, available) }
+    if slot < 0i32 { return -1i32 }
+    let prior = if keep { old[2] } else { 0u32 }
+    let used = prior
+    let count = 0u64
+    let ip = 0u64
+    while ip < words.len() {
+        let hdr = words[ip]
+        let op = hdr & 65535u32
+        let n = (hdr >> 16u32).to_u64()
+        if !pe_gpu_abi.command_fits(op, n, words.len() - ip) { return -1i32 }
+        let next = ip + n
+        let label = 0u64
+        if op == pe_gpu_abi.OP_BEGIN_RENDER_PASS && n == 12u64 { label = ip + 10u64 }
+        else if op == pe_gpu_abi.OP_BEGIN_COMPUTE_PASS && n == 3u64 { label = ip + 1u64 }
+        else if op == pe_gpu_abi.OP_WIDE_RENDER_PASS && n >= 15u64 && words[next - 4u64] == 0u32 { label = ip + 1u64 }
+        else if op == pe_gpu_abi.OP_WIDE_COMPUTE_PASS && n == 6u64 && words[next - 3u64] == 0u32 { label = ip + 1u64 }
+        if label != 0u64 {
+            if sample {
+                if used + 2u32 > GPU_MAX_QUERIES || 5u64 + 2u64 * count > out.len() { break }
+                out[3u64 + count * 2u64] = ip.to_u32()
+                out[4u64 + count * 2u64] = used
+                count += 1u64
+                used += 2u32
+            } else {
+                let a = words[label].to_u64()
+                let b = a + words[label + 1u64].to_u64()
+                if b > payload.len() { return -1i32 }
+                if last_output(payload[a..b]) {
+                    if count == 2u64 { out[3] = out[5]; count = 1u64 }
+                    out[3u64 + count * 2u64] = ip.to_u32()
+                    out[4u64 + count * 2u64] = count.to_u32()
+                    count += 1u64
+                }
+            }
+        }
+        ip = next
+    }
+    if count == 0u64 { return -1i32 }
+    out[0] = if sample { used } else { 0u32 }
+    out[1] = prior
+    out[2] = count.to_u32()
+    if !sample { t.closing = [frame, slot.to_u32(), count.to_u32()] }
+    slot
+}
+
+@export("pe_gpu_query_plan")
+pub fn pe_gpu_query_plan(handle: u64, frame: u32, trace: bool, busy: u32, available: u32,
+                         words: [u32], payload: [u8], mut out: [u32]) -> i32 {
+    let .Some(b) = std.hot.try_box_take<std.Box<GpuTiming>>(handle) else { return -1i32 }
+    defer { std.hot.box_put<std.Box<GpuTiming>>(handle, move b) }
+    let t = b.view_of_mut()
+    t[0].plan(frame, trace, busy, available, words, payload, mut out)
+}
+
+@export("pe_gpu_query_abort")
+pub fn pe_gpu_query_abort(handle: u64) -> bool {
+    let .Some(b) = std.hot.try_box_take<std.Box<GpuTiming>>(handle) else { return false }
+    defer { std.hot.box_put<std.Box<GpuTiming>>(handle, move b) }
+    let t = b.view_of_mut()
+    t[0].closing = [0u32; 3]
+    true
 }
 
 priv fn gpu_pass_index(name: str, custom: std.json.Value) -> u64 {
@@ -97,7 +196,10 @@ fn GpuTiming.recent(t: GpuTiming, index: u64) -> Option<GpuPassTime> {
 fn GpuTiming.admit(mut t: GpuTiming, frame: u32, raw: [u64], metadata: str, trace: bool) -> bool {
     let info = std.json.Value.parse(metadata) catch { _ => return false }
     let .Some(.List { items }) = info.get_view("labels") else { return false }
-    if items.len() * 2u64 != raw.len() || raw.len() > GPU_MAX_QUERIES.to_u64() { return false }
+    let prior = if info.get_view("prior") is .Some(value) { value.as_u64() ?? 3u64 } else { 0u64 }
+    if prior > 2u64 || items.len() * 2u64 + prior != raw.len() || raw.len() > GPU_MAX_QUERIES.to_u64() { return false }
+    let closed = 0u64
+    for i in 0u64..prior { closed = std.num.max(closed, raw[i]) }
     let start = 0xffff_ffff_ffff_ffffu64
     let end = 0u64
     let row = [std.f32.NAN; 12]
@@ -109,8 +211,8 @@ fn GpuTiming.admit(mut t: GpuTiming, frame: u32, raw: [u64], metadata: str, trac
     let depth = 0u64
     let depth_end = 0u64
     for i in 0u64..items.len() {
-        let a = raw[i * 2u64]
-        let b = raw[i * 2u64 + 1u64]
+        let a = raw[prior + i * 2u64]
+        let b = raw[prior + i * 2u64 + 1u64]
         if a == 0u64 || b < a { continue }
         start = std.num.min(start, a)
         end = std.num.max(end, b)
@@ -142,7 +244,8 @@ fn GpuTiming.admit(mut t: GpuTiming, frame: u32, raw: [u64], metadata: str, trac
         }
     }
     if start > end { return true }
-    let first = if t.last_frame + 1u32 == frame { std.num.max(start, t.last_end) } else { start }
+    let before = if frame > 0u32 && t.last_frame == frame - 1u32 { std.num.max(closed, t.last_end) } else { closed }
+    let first = std.num.max(start, before)
     row[1] = if end > first { ((end - first).to_f64() * 1.0e-6).to_f32() } else { 0.0f32 }
     if frame > t.last_frame { t.last_frame = frame; t.last_end = end }
     if t.rows.len() >= GPU_FRAME_LIMIT {

@@ -1,5 +1,56 @@
 namespace pe_player_web
 
+test "GPU clock carries output end markers across the sampling boundary, not authored clocks" {
+    let meter = GpuTiming.new()
+    let plan = [0u32; 515]
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    enc.begin_wide_compute("depth pyramid", .None)
+    enc.end_compute_pass()
+    enc.begin_wide_compute("ui effect", .Some(pe_gpu_abi.PassClock { queries: 7u32, begin: 0u32, end: 1u32 }))
+    enc.end_compute_pass()
+    let present = enc.stream.cmds.len().to_u32()
+    enc.begin_wide_pass("present", [], .None, pe_gpu_abi.PassExtra {})
+    enc.end_render_pass()
+    let overlay = enc.stream.cmds.len().to_u32()
+    enc.begin_wide_pass("web_ui_over_2", [], .None, pe_gpu_abi.PassExtra {})
+    enc.end_render_pass()
+    let cmds = enc.stream.cmds.view_of()
+    let data = enc.stream.payload.view_of()
+    assert meter.plan(1u32, false, 0u32, 4u32, cmds, data, mut plan) == 0i32
+    assert plan[0] == 6u32 && plan[1] == 0u32 && plan[2] == 3u32
+    assert meter.plan(2u32, false, 0u32, 4u32, cmds, data, mut plan) == -1i32
+    assert meter.plan(3u32, true, 0u32, 4u32, cmds, data, mut plan) == 0i32
+    assert meter.plan(4u32, false, 0u32, 4u32, cmds, data, mut plan) == -1i32
+    assert meter.plan(5u32, false, 3u32, 4u32, cmds, data, mut plan) == 2i32
+    assert plan[0] == 0u32 && plan[1] == 0u32 && plan[2] == 2u32
+    assert plan[3] == present && plan[4] == 0u32 && plan[5] == overlay && plan[6] == 1u32
+    assert meter.plan(6u32, false, 0u32, 4u32, cmds, data, mut plan) == 2i32
+    assert plan[0] == 8u32 && plan[1] == 2u32 && plan[2] == 3u32
+    assert plan[3] == 0u32 && plan[4] == 2u32 && plan[5] == present && plan[6] == 4u32
+    assert meter.plan(10u32, false, 0u32, 4u32, cmds, data, mut plan) == 0i32
+    assert meter.plan(11u32, false, 1u32, 4u32, cmds, data, mut plan) == 1i32
+    assert plan[1] == 0u32
+    assert meter.plan(15u32, false, 0u32, 4u32, cmds, data, mut plan) == 0i32
+    assert meter.plan(21u32, false, 0u32, 4u32, cmds, data, mut plan) == 0i32
+    assert plan[1] == 0u32
+    assert meter.plan(26u32, false, 15u32, 4u32, cmds, data, mut plan) == -1i32
+    assert meter.plan(30u32, false, 0u32, 4u32, cmds, [], mut plan) == -1i32
+    assert meter.plan(31u32, false, 0u32, 4u32, [0u32], [], mut plan) == -1i32
+}
+
+test "GPU clock excludes presentation overlap even with nonconsecutive timing rows" {
+    let meter = GpuTiming.new()
+    let raw = [4_000_000u64, 5_000_000u64, 2_000_000u64, 9_000_000u64]
+    let labels = r#"{"labels":["sky and forward"],"prior":2}"#
+    assert meter.admit(6u32, raw, labels, true)
+    assert meter.rows[0][1] == 4.0f32
+    assert meter.rows[0][6] == 7.0f32
+    assert meter.spans[0][1] == 2.0
+    assert !meter.admit(7u32, raw, r#"{"labels":[],"prior":4}"#, true)
+    assert !meter.admit(8u32, raw, r#"{"labels":["present"],"prior":1}"#, true)
+    assert meter.rows.len() == 1u64
+}
+
 test "GPU recovery distinguishes slow compilation, a startup retry and repeated losses" {
     assert pe_gpu_connection(59999.0, -1.0, false, 0.0) == -1.0
     assert pe_gpu_connection(60000.0, -1.0, false, 0.0) == 120000.0
