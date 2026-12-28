@@ -1,0 +1,205 @@
+/// Preserve thin connections that can disappear under a small position
+/// error. Test topology on welded positions and keep complete source wedges.
+namespace pe_importers
+
+// Bound this second import pass independently of the authored detail size.
+const MAX_SHELL_CORNERS: u64 = 3u64 * 32_768u64
+const MAX_SHELL_VALENCE: u64 = 64u64
+const MAX_SHELL_ROUNDS: u64 = 48u64
+
+priv struct ClosedFans {
+    offsets: Vec<u64>
+    corners: Vec<u64>
+    ids: Vec<u64>
+}
+
+@inline priv fn fan_next(i: u64) -> u64 {
+    if i % 3u64 == 2u64 { i - 2u64 } else { i + 1u64 }
+}
+
+priv fn ClosedFans.new(remap: [u32], indices: [u32]) -> ClosedFans {
+    let offsets = Vec.filled<u64>(remap.len() + 1u64, 0u64)
+    let ids = Vec.with_capacity<u64>(indices.len())
+    for i in indices {
+        let a = remap[i.to_u64()].to_u64()
+        offsets[a] += 1u64
+        ids.push(a)
+    }
+    let end = 0u64
+    for i in 0u64..offsets.len() { end += offsets[i]; offsets[i] = end }
+    let corners = Vec.filled<u64>(ids.len(), 0u64)
+    let at = ids.len()
+    while at > 0u64 {
+        at -= 1u64
+        let a = ids[at]
+        offsets[a] -= 1u64
+        corners[offsets[a]] = at
+    }
+    ClosedFans { offsets: move offsets, corners: move corners, ids: move ids }
+}
+
+/// A closed surface has a single oriented cycle around every vertex. A
+/// second walk catches disjoint closed components after a neck disappears.
+priv fn ClosedFans.closed(f: ClosedFans) -> Option<i64> {
+    let n = f.offsets.len() - 1u64
+    let successor = Vec.filled<u64>(n, n)
+    let nodes = 0i64
+    let start = n
+    for a in 0u64..n {
+        let first = f.offsets[a]
+        let end = f.offsets[a + 1u64]
+        if end == first { continue }
+        if end - first < 3u64 { return .None }
+        nodes += 1i64
+        start = a
+        for k in first..end {
+            let i = f.corners[k]
+            let b = f.ids[fan_next(i)]
+            if b == a || successor[b] != n { return .None }
+            successor[b] = f.ids[fan_next(fan_next(i))]
+        }
+        let head = f.ids[fan_next(f.corners[first])]
+        let v = head
+        for _ in first..end {
+            if v == n { return .None }
+            let w = successor[v]
+            successor[v] = n
+            v = w
+        }
+        if v != head { return .None }
+    }
+    if start == n { return .None }
+    let stack: Vec<u64> = [start]
+    let seen = Vec.filled<bool>(n, false)
+    let count = 0i64
+    while !stack.is_empty() {
+        let .Ok(a) = try stack.pop() else { break }
+        if seen[a] { continue }
+        seen[a] = true
+        count += 1i64
+        for k in f.offsets[a]..f.offsets[a + 1u64] { stack.push(f.ids[fan_next(f.corners[k])]) }
+    }
+    if count == nodes { .Some(nodes - f.ids.len().to_i64() / 6i64) } else { .None }
+}
+
+priv fn ClosedFans.cost(f: ClosedFans, points: [pe_math.DVec3], a: u64, b: u64) -> Option<f64> {
+    let delta = points[b].sub(points[a])
+    let plane = 0.0f64
+    for k in f.offsets[a]..f.offsets[a + 1u64] {
+        let j = fan_next(f.corners[k])
+        let u = f.ids[j]
+        let v = f.ids[fan_next(j)]
+        if u == b || v == b { continue }
+        let old = points[u].sub(points[a]).cross(points[v].sub(points[a]))
+        let next = points[u].sub(points[b]).cross(points[v].sub(points[b]))
+        if old.dot(next) <= 0.0f64 { return .None }
+        let d = old.dot(delta)
+        let part = d * d / old.length_squared()
+        if part > plane { plane = part }
+    }
+    .Some(plane + 0.005f64 * delta.length_squared())
+}
+
+priv fn wedge_cost(a: art.ModelVertex, b: art.ModelVertex) -> f64 {
+    let change = 0.0f64
+    for i in 0u64..3u64 {
+        let d = a.normal[i].to_f64() - b.normal[i].to_f64()
+        change += d * d
+    }
+    for i in 0u64..2u64 {
+        let d = a.uv[i].to_f64() - b.uv[i].to_f64()
+        change += d * d * 1_000_000.0f64
+    }
+    for i in 0u64..4u64 {
+        let d = a.color[i].to_f64() - b.color[i].to_f64()
+        change += d * d
+    }
+    change
+}
+
+priv fn ClosedFans.round(f: ClosedFans, vertices: [art.ModelVertex], points: [pe_math.DVec3], indices: [u32], limit: u64) -> Vec<u32> {
+    let mark = Vec.filled<u64>(points.len(), points.len())
+    let rank = Vec.with_capacity<(f64, u64, u64)>(points.len())
+    for a in 0u64..points.len() {
+        let first = f.offsets[a]
+        let end = f.offsets[a + 1u64]
+        if first == end || end - first > MAX_SHELL_VALENCE { continue }
+        for k in first..end { mark[f.ids[fan_next(f.corners[k])]] = a }
+        let best = 1.0e100f64
+        let to = a
+        for k in first..end {
+            let b = f.ids[fan_next(f.corners[k])]
+            // Only the two opposite vertices may be common neighbours.
+            if f.offsets[b + 1u64] - f.offsets[b] > MAX_SHELL_VALENCE { continue }
+            let common = 0u64
+            for j in f.offsets[b]..f.offsets[b + 1u64] {
+                if mark[f.ids[fan_next(f.corners[j])]] == a { common += 1u64 }
+            }
+            if common != 2u64 { continue }
+            if f.cost(points, a, b) is .Some(c) {
+                if c < best { best = c; to = b }
+            }
+        }
+        if to != a { rank.push((best, a, to)) }
+    }
+    rank.sort_by(|a, b| if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) })
+    let replacement = Vec.with_capacity<u32>(indices.len())
+    for index in indices { replacement.push(index) }
+    let room = (indices.len() - limit + 5u64) / 6u64
+    let busy = Vec.filled<bool>(points.len(), false)
+    for item in rank {
+        if room == 0u64 { break }
+        let a = item.1
+        let b = item.2
+        if busy[a] || busy[b] { continue }
+        busy[a] = true
+        for k in f.offsets[a]..f.offsets[a + 1u64] {
+            let i = f.corners[k]
+            busy[f.ids[fan_next(i)]] = true
+            let old = vertices[indices[i].to_u64()]
+            let best = 1.0e100f64
+            for q in f.offsets[b]..f.offsets[b + 1u64] {
+                let j = f.corners[q]
+                let cost = wedge_cost(old, vertices[indices[j].to_u64()])
+                if cost < best { best = cost; replacement[i] = indices[j] }
+            }
+        }
+        room -= 1u64
+    }
+    move replacement
+}
+
+fn recover_closed_shell(vertices: [art.ModelVertex], source: [u32], reduced: [u32], limit: u64) -> Vec<u32> {
+    if source.len() <= limit || reduced.len() >= source.len() || limit < 12u64 ||
+        source.len() > MAX_SHELL_CORNERS || vertices.len() > MAX_SHELL_CORNERS { return [] }
+    let positions = shell_points(vertices)
+    let remap = art.meshopt_position_remap(positions.view_of())
+    let output = ClosedFans.new(remap.view_of(), reduced).closed()
+    let fans = ClosedFans.new(remap.view_of(), source)
+    let .Some(topology) = fans.closed() else { return [] }
+    if output == .Some(topology) { return [] }
+    let points = Vec.with_capacity<pe_math.DVec3>(positions.len())
+    for p in positions { points.push(pe_math.dvec3(p.x.to_f64(), p.y.to_f64(), p.z.to_f64())) }
+    let indices = Vec.with_capacity<u32>(source.len())
+    for i in source { indices.push(i) }
+    let goal = if reduced.len() >= 12u64 && reduced.len() < limit { reduced.len() } else { limit }
+    for _ in 0u64..MAX_SHELL_ROUNDS {
+        if indices.len() <= goal { break }
+        let changed = fans.round(vertices, points.view_of(), indices.view_of(), goal)
+        let old = indices.len()
+        indices.clear()
+        for t in 0u64..changed.len() / 3u64 {
+            let i = t * 3u64
+            let a = remap[changed[i].to_u64()]
+            let b = remap[changed[i + 1u64].to_u64()]
+            let c = remap[changed[i + 2u64].to_u64()]
+            if a != b && b != c && c != a {
+                indices.push(changed[i]); indices.push(changed[i + 1u64]); indices.push(changed[i + 2u64])
+            }
+        }
+        if indices.len() >= old { return [] }
+        fans = ClosedFans.new(remap.view_of(), indices.view_of())
+    }
+    if indices.len() <= goal && fans.closed() == .Some(topology) { return move indices }
+    []
+}

@@ -1,0 +1,86 @@
+/// One closed pipe with a tapered neck and an elbow. Merely checking the
+/// error or triangle budget misses the disconnected sections.
+namespace pe_importers
+
+priv fn thin_pipe() -> art.VisualStream {
+    let stops: [(f32, f32, f32, f32, f32); 14] = [
+        (0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.20f32), (0.2f32, 0.0f32, 0.0f32, 1.0f32, 0.20f32), (0.4f32, 0.0f32, 0.0f32, 1.0f32, 0.10f32),
+        (6.6f32, 0.0f32, 0.0f32, 1.0f32, 0.09f32), (7.0f32, 0.06f32, 0.25f32, 0.97f32, 0.08f32), (7.3f32, 0.18f32, 0.5f32, 0.87f32, 0.08f32),
+        (7.55f32, 0.38f32, 0.71f32, 0.71f32, 0.07f32), (7.78f32, 0.7f32, 0.87f32, 0.5f32, 0.07f32), (7.9f32, 1.0f32, 0.97f32, 0.25f32, 0.06f32),
+        (7.95f32, 1.35f32, 1.0f32, 0.0f32, 0.06f32), (7.95f32, 1.5f32, 1.0f32, 0.0f32, 0.06f32), (7.95f32, 1.65f32, 1.0f32, 0.0f32, 0.16f32),
+        (7.95f32, 2.3f32, 1.0f32, 0.0f32, 0.16f32), (7.95f32, 2.4f32, 1.0f32, 0.0f32, 0.08f32),
+    ]
+    let k = 0.70710677f32
+    let ring: [(f32, f32); 8] = [(1.0f32, 0.0f32), (k, k), (0.0f32, 1.0f32), (-k, k), (-1.0f32, 0.0f32), (-k, -k), (0.0f32, -1.0f32), (k, -k)]
+    let pipe = art.VisualStream.new()
+    for (y, z, s, c, r) in stops {
+        let start = pipe.vertices.len().to_u32()
+        for (x, t) in ring {
+            let n = pe_math.vec3(x, t * s, -t * c)
+            let p = pe_math.vec3(0.0f32, y, z).add(n.scale(r))
+            pipe.vertices.push(art.ModelVertex.new(p, n, pe_math.vec2(0.0f32, 0.0f32)))
+        }
+        if start != 0u32 {
+            for i in 0u32..8u32 {
+                let a = start - 8u32 + i
+                let b = start - 8u32 + (i + 1u32) % 8u32
+                for v in [a, b, b + 8u32, a, b + 8u32, a + 8u32] { pipe.indices.push(v) }
+            }
+        }
+    }
+    for i in 1u32..7u32 {
+        for v in [0u32, i + 1u32, i, 104u32, 104u32 + i, 105u32 + i] { pipe.indices.push(v) }
+    }
+    move pipe
+}
+
+test "closed shell survives low-error coarse reduction" {
+    let pipe = thin_pipe()
+    assert pipe.indices.len() == 220u64 * 3u64
+    for budget in [60u64, 64u64] {
+        let plan = ImportLevels {
+            fine: 220u64, coarse: budget, threshold: 90.0f32, max_error: .None, lock_borders: false, between: []
+        }
+        let low = import_reduce(pipe.vertices.view_of(), pipe.indices.view_of(), [], [], false, art.Finish {}, plan, budget, true)?
+        assert low.indices.len() <= budget * 3u64
+        let n = low.vertices.len()
+        let edges = Vec.filled<bool>(n * n, false)
+        for i in 0u64..low.indices.len() {
+            let a = low.indices[i].to_u64()
+            let j = if i % 3u64 == 2u64 { i - 2u64 } else { i + 1u64 }
+            let b = low.indices[j].to_u64()
+            assert !edges[a * n + b]
+            edges[a * n + b] = true
+        }
+        for a in 0u64..n {
+            for b in 0u64..n { assert edges[a * n + b] == edges[b * n + a] }
+        }
+        assert n == low.indices.len() / 6u64 + 2u64
+        let base = false
+        let end = false
+        for v in low.vertices {
+            if v.pos[1u64] < 0.3f32 { base = true }
+            if v.pos[2u64] > 2.2f32 { end = true }
+        }
+        assert base && end
+    }
+}
+
+test "closed shell recovery skips open disjoint and valid surfaces" {
+    let pipe = thin_pipe()
+    let open_faces = pipe.indices.clone()
+    for _ in 0u64..3u64 { let .Ok(_) = try open_faces.pop() else { assert false; return } }
+    assert recover_closed_shell(pipe.vertices.view_of(), open_faces.view_of(), [], 180u64).is_empty()
+    let intact = recover_closed_shell(pipe.vertices.view_of(), pipe.indices.view_of(), [], 180u64)
+    assert intact.len() == 180u64
+    assert recover_closed_shell(pipe.vertices.view_of(), pipe.indices.view_of(), intact.view_of(), 180u64).is_empty()
+    let vertices = pipe.vertices.clone()
+    let indices = pipe.indices.clone()
+    for v in pipe.vertices {
+        let other = v.clone()
+        other.pos[0u64] += 10.0f32
+        vertices.push(other)
+    }
+    for i in pipe.indices { indices.push(i + pipe.vertices.len().to_u32()) }
+    assert recover_closed_shell(vertices.view_of(), indices.view_of(), [], 180u64).is_empty()
+}
