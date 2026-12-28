@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-192. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-193. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,10 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-192 · Codex (Heralds of Destruction) · Standalone authoring builds require the sound mixer
+
+With 0.2.0-venom through 675b3b095 compile the declared transitive package graph for a command using pe-importers, art and world without the desktop or web player. packages/world/src/audio_orders.blood refers to preset at line 129 and audio_mix_u32 at lines 571 and 587–588 from a downstream sound package. Compiling the entire engine conceals these unresolved names. Share the built-in cue identifiers with project validation and use world.mix directly for deterministic random selection. Verify a fresh isolated build of the level author and preset and selection regressions. A full release author now builds against the local patch.
 
 ### ER-191 · Codex (Heralds of Destruction) · Rubble differs between strict asset cooks
 
