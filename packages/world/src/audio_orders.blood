@@ -119,6 +119,12 @@ priv fn parse_condition(v: std.json.Value, params: [AudioParameter]) -> Result<O
     .Ok(.Some(ParamCondition { parameter: pname, min: lo, max: hi }))
 }
 
+/// The sounds that every game has without a file (`packages/sound/src/layers.blood`).
+pub const DEFAULT_CUE_NAMES: [str; 30] = [
+    "zap", "burst", "impact", "boom", "boost", "charge", "shield", "warning", "beep", "ping", "pickup", "chime", "bell", "score", "win",
+    "lose", "bounce", "swish", "rim", "squeak", "step", "breath", "heartbeat", "creak", "door", "knock", "click", "rumble", "whoosh", "rustle",
+]
+
 priv fn has_declared_cue_or_graph(audio: std.json.Value, id: str) -> bool {
     if sound_part(audio, "graphs") is .Object { keys, .. } {
         for i in 0u64..keys.len() { if keys[i] == id { return true } }
@@ -126,7 +132,8 @@ priv fn has_declared_cue_or_graph(audio: std.json.Value, id: str) -> bool {
     if sound_part(audio, "cues") is .Object { keys, .. } {
         for i in 0u64..keys.len() { if keys[i] == id { return true } }
     }
-    !preset(id).is_empty()
+    for i in 0u64..DEFAULT_CUE_NAMES.len() { if DEFAULT_CUE_NAMES[i] == id { return true } }
+    false
 }
 
 /// Compiles `soundEvents` and `parameters` from a `play.audio` JSON value.
@@ -568,7 +575,7 @@ priv fn SoundTimeline.select_layer(
     let base: u32 = seed ^ 2166136261u32
     for i in 0u64..kb.len() { base = (base ^ kb[i].to_u32()) * 16777619u32 }
     let draws = t.history[hi].draws
-    let x = audio_mix_u32(base ^ audio_mix_u32(draws))
+    let x = world.mix(base ^ world.mix(draws))
     t.history[hi].draws = draws + 1u32
 
     let sum = 0u64
@@ -584,8 +591,8 @@ priv fn SoundTimeline.select_layer(
     let v = layer.variants[chosen_vi]
     t.history[hi].previous = v.cue.clone()
 
-    let g_rand = ((audio_mix_u32(x ^ 0x1678efe1u32) >> 8u32).to_f32() / 8388608.0f32) - 1.0f32
-    let p_rand = ((audio_mix_u32(x ^ 0x6b5a3a18u32) >> 8u32).to_f32() / 8388608.0f32) - 1.0f32
+    let g_rand = ((world.mix(x ^ 0x1678efe1u32) >> 8u32).to_f32() / 8388608.0f32) - 1.0f32
+    let p_rand = ((world.mix(x ^ 0x6b5a3a18u32) >> 8u32).to_f32() / 8388608.0f32) - 1.0f32
     let gain = std.f32.clamp(call.gain * (v.gain + v.gain_spread * g_rand), 0.0f32, 3.0f32)
     let pitch = std.f32.clamp(call.pitch * (v.pitch + v.pitch_spread * p_rand), 0.22f32, 4.0f32)
     let bus: Option<Bus> = match call.bus { .Some(b) => .Some(b), .None => v.bus }
