@@ -409,6 +409,12 @@ priv fn Painter.draw_clear(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.Comm
 /// Light and occlusion that hang on the size of the picture, resolved shading overrides, and what the painter can do.
 priv fn Painter.enter_quality(t: Painter, mut f: FrameBlock, q: ShadingQuality, glossy: bool) {
     let _ = t
+    f.words(OFF_FRAME_SHADING, [
+        q.features,
+        0u32,
+        q.mesh_lamp_visits,
+        q.proxy_lamp_visits,
+    ])
     f.row(OFF_FRAME_OCCLUSION, pe_math.Vec4.from_array(q.occlusion))
     f.row(OFF_FRAME_OCCLUSION_RANGE, pe_math.Vec4.new(
         q.occlusion_range[0u64],
@@ -507,7 +513,15 @@ pub fn Painter.draw_with_stages(
     let shadow_collect = shadow_request && (!p.freeze_shadow_attribution || t.shadow_samples.is_empty())
     if moves { t.scene[0u64].lists.frame.attribute_sun = shadow_collect }
     if !t.scenery.props.is_empty() { t.scenery.props[0u64].actors.attribute_sun = shadow_collect }
-    t.scenery.prepare_copies(mut k, p, p.lens.sight_beside(aside), views.frustums, t.light.lamps.shadows.plan.faces > 0u64, q.cascades.pair())?
+    // An unobserved live view with local maps disabled keeps its atlas
+    // estimates, but needs no caster lists. Plugin stages alone do not inspect
+    // these lists. Freshly mapped lamps must enter the decision this frame.
+    let audit = moves && t.scene[0u64].lists.frame.audit
+    let gather_lamps = painter_needs_lamp_casters(
+        f, t.light.lamps.shadows.plan.faces > 0u64, p.live, q.offline,
+        p.inspect_geometry || shadow_request, audit, p.debug, p.tiles_only, how.unseen
+    )
+    t.scenery.prepare_copies(mut k, p, p.lens.sight_beside(aside), views.frustums, gather_lamps, q.cascades.pair())?
     // Before the lamps, whose maps depend on what of the models has moved.
     if moves {
         let bias = live_model_bias(q.offline, p.live, compact, p.cluster_error_scale)
@@ -519,11 +533,8 @@ pub fn Painter.draw_with_stages(
         t.scene[0u64].lists.frame.strands = !t.is_hair_tying() && q.has(SHADE_STRANDS)
         if t.signals.baked { t.follow_bake(mut k,p.sky)? }
         t.light.lamps.shadows.plan.detail = t.scene[0u64].turn(mut k, p, p.lens.sight().clip, !t.smooth.is_temporal())?
-        if t.extras.lamps.sources is .Some(_) {
-            scene_models_look_with_lamps(mut t.scene[0u64], mut k, p, p.lens.sight_beside(aside), views.frustums, q.cascades, t.light.lamps.shadows.plan, lamp_rows.view_of(), t.count, fresh)?
-        } else {
-            t.scene[0u64].look(mut k, p, p.lens.sight_beside(aside), views.frustums, q.cascades, t.light.lamps.shadows.plan, t.count, fresh)?
-        }
+        t.scene[0u64].look(mut k, p, p.lens.sight_beside(aside), views.frustums, q.cascades,
+            t.light.lamps.shadows.plan, lamp_rows.view_of(), gather_lamps, t.count, fresh)?
     }
     let instances_ns = world.profile_clock_ns()
     let e = pe_gpu_abi.CommandEncoder.new()
@@ -531,13 +542,13 @@ pub fn Painter.draw_with_stages(
     if !secondary {
         t.air.enter(mut k, mut e, mut f, p, q, t.scene, t.light.lamps.cells, t.wear.links.view_of(), t.samplers.smooth, cloud_turn, fresh)?
         t.apply_extra_decals(mut k, mut f, p, q)?
-        if moves {
+        if moves && gather_lamps {
             let still = t.scene[0u64].lists.keys.clone()
             let movers = t.scene[0u64].lists.movers.clone()
-            t.commit_frame_lamps(mut k, mut e, mut f, p, q, lamp_rows.view_of(), still.view_of(), movers.view_of())?
+            t.commit_frame_lamps(mut k, mut e, mut f, p, q, ask.skip, lamp_rows.view_of(), still.view_of(), movers.view_of())?
         } else {
-            // Everything stands still and is drawn into every map, so the plan need not know what it is.
-            t.commit_frame_lamps(mut k, mut e, mut f, p, q, lamp_rows.view_of(), [], [])?
+            // Static scenery and parked maps need no per-model caster lists.
+            t.commit_frame_lamps(mut k, mut e, mut f, p, q, ask.skip, lamp_rows.view_of(), [], [])?
         }
     }
     t.light.bounced.grids.hurry = how.unseen && !t.preparing_targets

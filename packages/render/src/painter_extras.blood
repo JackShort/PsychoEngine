@@ -626,14 +626,14 @@ pub fn painter_needs_lamp_casters(
     f: FrameBlock,
     has_faces: bool,
     live: bool,
-    observed: bool,
     offline: bool,
-    has_overrides: bool,
-    settle: u32,
-    has_film_lights: bool,
-    has_shadow_boxes: bool,
+    inspecting: bool,
+    audit: bool,
+    debug: u32,
+    tiles_only: bool,
+    settle: bool,
 ) -> bool {
-    has_faces && LampShadowView.of(f).needs_casters(live, observed, offline, has_overrides, settle, has_film_lights, has_shadow_boxes)
+    has_faces && LampShadowView.of(f).needs_casters(live, offline, inspecting, audit, debug, tiles_only, settle)
 }
 
 /// Replaces bindings 28/29/33/44/45/46 in an entry list with the painter's current lamp buffers/views.
@@ -721,6 +721,7 @@ fn Painter.commit_frame_lamps(
     mut f: FrameBlock,
     p: Picture,
     q: ShadingQuality,
+    skip: bool,
     rows: [art.RadianceLight],
     still: [LampCaster],
     moving: [LampCaster],
@@ -731,14 +732,17 @@ fn Painter.commit_frame_lamps(
     t.light.lamps.assign(mut k, rows, p.lens.target)?
     t.light.lamps.enter(mut f)
     let traces = q.has(SHADE_MESH_TRACING)
-    f.words(OFF_FRAME_SHADING, [
-        q.features,
-        0u32,
-        q.mesh_lamp_visits,
-        q.proxy_lamp_visits,
-    ])
-    t.light.lamps.shadows.plan.plan(rows, lamp_camera(p.lens, p.lens.sight()), still, moving, LampFrame { hold: false })
-    if traces { t.light.lamps.lists.budget_mesh_lamps(mut t.light.lamps.shadows.plan.modes, rows, CLUSTER_MAX_MESH_LAMPS) }
+    let view = LampShadowView.of(f)
+    if q.offline && view.first { t.light.lamps.shadows.plan.clear() }
+    let sways = !t.scenery.casts.is_empty() || !t.scenery.props.is_empty() ||
+        (q.offline && !t.scene.is_empty() && t.scene[0u64].lists.has_wind)
+    let overridden = if t.extras.lamps.sources is .Some(s) { s.overridden } else { false }
+    let frame = LampFrame {
+        wind: sways && p.now.weather.x != 0.0f32, hold: !q.offline, maps: view.maps,
+        overrides: overridden || !p.extra_boxes.is_empty(), skip
+    }
+    t.light.lamps.shadows.plan.plan(rows, lamp_camera(p.lens, p.lens.sight()), still, moving, frame)
+    if !q.offline && traces { t.light.lamps.lists.budget_mesh_lamps(mut t.light.lamps.shadows.plan.modes, rows, CLUSTER_MAX_MESH_LAMPS) }
     t.light.lamps.shadows.prepare(mut k, mut f, t.light.lamps.cells)?
     if t.extras.lamps.reach_place is .Some(place) {
         let taken = std.mem.replace(mut t.extras.lamps.sources, Option<SceneLamps>.None)
@@ -753,47 +757,6 @@ fn Painter.commit_frame_lamps(
     }
 }
 
-/// Runs `SceneModels.look` using active `SceneLamps` rows for lamp caster reach culling.
-fn scene_models_look_with_lamps(
-    mut m: SceneModels,
-    mut k: Keeper,
-    p: Picture,
-    sight: Sight,
-    maps: [OrthoFrustum; 5],
-    plan: CascadePlan,
-    lamps: LampPlan,
-    rows: [art.RadianceLight],
-    count: u32,
-    fresh: bool,
-) fails { KeepError, pe_gpu_abi.AbiError } {
-    let compact = p.tier.is_compact()
-    m.lists.frame.sight.look([ListView { eye: p.lens.eye, clip: sight.clip, px: sight.pixels, compact }])
-    m.lists.frame.sun = .Some(maps)
-    m.lists.frame.picture = std.num.max(count, 1u32)
-    m.lists.frame.keyed = lamps.faces > 0u64
-    lamps.reaches(rows, mut m.lists.frame.lamps)
-    m.lists.frame.lamps_known = true
-    m.lists.frame.focus = p.lens.target
-    m.lists.frame.pair = plan.pair()
-    m.lists.frame.wind = p.now.weather.x
-    m.lists.frame.wind_clock = p.lens.seconds
-    m.lists.frame.seconds = p.lens.seconds
-    m.lists.frame.reset = fresh
-    m.lists.frame.turn = lamps.detail.turn
-    if m.living.is_empty() { m.lists.prepare(m.states, m.posed) } else {
-        m.living[0u64].prepare(mut m.lists)
-        if m.living[0u64].send(mut k)? {
-            m.geometry.joints = m.living[0u64].joints.buffer
-            m.unbind(mut k)
-        }
-    }
-    if !m.cuts.is_empty() {
-        let err = p.cluster_error ?? -1.0f32
-        let scale = pe_math.f32_clamp(p.cluster_error_scale, 1.0f32, 16.0f32)
-        m.cuts[0u64].take(mut k, m.lists.placed, p.lens.width.to_f32() * p.lens.height.to_f32(), err, scale,
-            m.software, m.lists.instances, m.software_excluded)?
-    }
-}
 
 // ---------------------------------------------------------------------------
 // 6. Projected Decals (`decal_rows.blood`)
