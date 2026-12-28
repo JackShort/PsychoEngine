@@ -856,6 +856,14 @@ fn cloud_trace(@builtin(global_invocation_id) gid: vec3u) {
     let scene_d = rd.w;
     let log_scene_d = select(20.0, log2(1.0 + scene_d), solid);
 
+    // A known clear ray is fresh even on the frames between Bayer samples.
+    // Mark it separately to keep the last sky from bleeding into a foreground edge.
+    if solid && below_clouds(scene_d) {
+        textureStore(cloud_out_a, vec2i(gid.xy), vec4f(0.0, 0.0, 0.0, 1.0));
+        textureStore(cloud_out_b, vec2i(gid.xy), vec4f(log_scene_d, 0.0, 2.0, 0.0));
+        return;
+    }
+
     let temporal_on = (f.cloud_ctrl.w & 1u) != 0u && f.aux.x >= 0.0;
     let is_reset = f.settings.y != 0u || !temporal_on;
     let bayer_idx = (gid.x & 1u) | ((gid.y & 1u) << 1u);
@@ -919,7 +927,7 @@ fn cloud_resolve(@builtin(global_invocation_id) gid: vec3u) {
     let temporal_on = (f.cloud_ctrl.w & 1u) != 0u && f.aux.x >= 0.0;
     let is_reset = f.settings.y != 0u || !temporal_on;
 
-    if is_reset {
+    if is_reset || raw_meta.z > 1.5 {
         let out_c = vec4f(max(vec3f(0.0), raw_col.rgb), sat(raw_col.a));
         textureStore(cloud_out_a, ipx, out_c);
         textureStore(cloud_out_b, ipx, vec4f(raw_meta.x, raw_meta.y, 0.20, 1.0 - out_c.a));
@@ -1025,6 +1033,10 @@ fn cloud_diagnostic(@builtin(global_invocation_id) gid: vec3u) {
     let z = textureLoad(cloud_scene_depth, vec2i(gid.xy), 0);
     let solid = z > 0.0;
     let rd = cloud_ray_and_dist(uv, z);
+    if solid && below_clouds(rd.w) {
+        textureStore(cloud_out_a, vec2i(gid.xy), vec4f(0.0, 1.0, 0.0, 0.0));
+        return;
+    }
     let full_log_d = select(20.0, log2(1.0 + rd.w), solid);
     let cdim = textureDimensions(cloud_hist_prev);
     let cmax = vec2i(cdim) - vec2i(1);
@@ -1075,13 +1087,6 @@ fn cloud_diagnostic(@builtin(global_invocation_id) gid: vec3u) {
     if w_sum > 1e-4 {
         col = sum_c / w_sum;
         log_d = select(0.0, sum_d / dw_sum, dw_sum > 1e-6);
-    } else if solid {
-        let alt_eye = planet_altitude(f.eye.xyz);
-        let h0 = f.cloud_shell.y - f.aerial.z;
-        if alt_eye < h0 && rd.w < (h0 - alt_eye) {
-            col = vec4f(0.0, 0.0, 0.0, 1.0);
-            log_d = 0.0;
-        }
     }
     let opacity = sat(1.0 - col.a);
     let depth_km = select(0.0, (exp2(clamp(log_d, 0.0, 20.0)) - 1.0) * 0.001, opacity > 1e-4 && log_d > 0.01);

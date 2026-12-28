@@ -1144,6 +1144,14 @@ fn all_altitudes_and_3d_depth_occlusion_without_haloing() {
     q.submit([cmd.finish()]);
     let diag_occ = run_diagnostic(&d, &q, &programs, &u, &depth, &targets, 0, w_px, h_px);
 
+    // Even the trace samples omitted by the Bayer pattern know the wall is
+    // entirely in front of the cloud shells. Only the sky still needs a march.
+    let tags = read_tex_2d_hdr(&d, &q, &targets.raw_meta.texture, targets.width, targets.height);
+    for (index, tag) in tags.iter().enumerate() {
+        let wall = index as u32 % targets.width < targets.width / 2;
+        assert_eq!(tag[2] == 2., wall, "wrong clear-ray mark at {index}");
+    }
+
     // Every pixel on the foreground occluded left half (including 1px next to silhouette!) must have ~0 cloud opacity.
     let mut left_max_opacity = 0.0f32;
     let mut right_max_opacity = 0.0f32;
@@ -1186,6 +1194,9 @@ fn all_altitudes_and_3d_depth_occlusion_without_haloing() {
     let mut cmd = d.create_command_encoder(&Default::default());
     targets.record(&mut cmd, &programs, 0, None);
     q.submit([cmd.finish()]);
+    // The same geometry now lies inside the deck and has clouds in front.
+    let tags = read_tex_2d_hdr(&d, &q, &targets.raw_meta.texture, targets.width, targets.height);
+    assert!(tags.iter().all(|tag| tag[2] != 2.));
     let diag_pierce = run_diagnostic(&d, &q, &programs, &u, &depth, &targets, 0, w_px, h_px);
     let mut left_sum = 0.0f32;
     let mut right_sum = 0.0f32;

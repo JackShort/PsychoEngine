@@ -264,6 +264,13 @@ fn planet_altitude(p:vec3f)->f32{
     let dist=sqrt(max(1.,xz2+rh*rh));
     return (xz2+h*(2.*r+h))/(dist+r);
 }
+// Altitude can increase by at most one metre per metre along a view ray.
+// A wall closer than even the nearest cloud shell cannot be veiled by one.
+// Test both shells, since a scene can place its cirrus below the cumulus.
+fn below_clouds(d: f32) -> bool {
+    let bottom = min(f.cloud_shell.y, f.cloud_shell.w) - f.aerial.z;
+    return d < bottom - planet_altitude(f.eye.xyz);
+}
 // Smoke and other see-through pieces that only cast shadows. The map holds how much light their
 // layers take, and that times their depth and its square: see haze_shadow.rs.
 fn haze_shadow(p:vec3f)->f32{
