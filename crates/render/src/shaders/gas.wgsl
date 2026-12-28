@@ -13,7 +13,8 @@ struct GasRow {
     drift:vec4f,      // crop minimum in fixed UVW, vertical detail phase
     curve:vec4f,      // use the artist heat ramp, normalisation per metre, xz drift or shear
     upper:vec4f,      // crop maximum in fixed UVW, plume base (negative for translation)
-    from_a:vec4f, from_b:vec4f, // fixed texels to focused frame (translation, zoom)
+    from_a:vec4f, from_b:vec4f,
+    xy:vec4f, yz:vec4f, zx:vec4f, // pairwise sum min/max, difference min/max in fixed UVW
 }
 @group(0) @binding(1) var<storage,read> gas_instances:array<GasRow>;
 @group(0) @binding(2) var gas_opaque:texture_depth_2d;
@@ -95,6 +96,18 @@ struct GasPixel {
     @location(1) hidden:vec4f,
 }
 const GAS_CLEAR=GasPixel(vec4f(0.),vec4f(0.));
+// Intersect the extra diagonal slabs only after the primary box/depth test.
+// A parallel axis leaves the interval open rather than introducing a false rejection.
+fn gas_slabs(o:vec3f,d:vec3f,lower:vec3f,upper:vec3f)->vec2f {
+    let parallel=abs(d)<vec3f(1e-9);
+    let inv=1./select(d,vec3f(1.),parallel);
+    let a=(lower-o)*inv;
+    let b=(upper-o)*inv;
+    let lo=select(min(a,b),vec3f(-1e18),parallel);
+    let hi=select(max(a,b),vec3f(1e18),parallel);
+    return vec2f(max(lo.x,max(lo.y,lo.z)),min(hi.x,min(hi.y,hi.z)));
+}
+
 fn gas_pixel(v:GasQuad,jitter:vec2f,layer:bool)->GasPixel {
     let row=gas_instances[v.index];
     let fade=sat(row.smoke.w);
@@ -136,11 +149,17 @@ fn gas_pixel(v:GasQuad,jitter:vec2f,layer:bool)->GasPixel {
         return GAS_CLEAR;
     }
 
+    let sum_span=gas_slabs(o+o.yzx,d+d.yzx,vec3f(row.xy.x,row.yz.x,row.zx.x),vec3f(row.xy.y,row.yz.y,row.zx.y));
+    let diff_span=gas_slabs(o-o.yzx,d-d.yzx,vec3f(row.xy.z,row.yz.z,row.zx.z),vec3f(row.xy.w,row.yz.w,row.zx.w));
+    let first_gas=max(front,max(sum_span.x,diff_span.x));
+    let last_gas=min(back,min(sum_span.y,diff_span.y));
+    if last_gas<=first_gas{return GAS_CLEAR;}
+
     let n=row.first.w;
     let scale=1./vec3f(textureDimensions(gas_atlas));
     let blend=sat(row.second.w);
 
-    // Tile turns. With a 21:8 frequency ratio both octaves wrap after eight turns.
+    // All three scales, including the rotated curl, wrap after eight tile turns.
     let detail_hz=0.062;
     let advection=fract(vec3f(row.curve.z,row.drift.w,row.curve.w)*(detail_hz*.125))*8.;
     let thermal=row.curve.x>0.;
@@ -167,7 +186,7 @@ fn gas_pixel(v:GasQuad,jitter:vec2f,layer:bool)->GasPixel {
     // Skip only entire steps. The first two cells are split into five, so
     // retain those if the crop intersects either. The final step is likewise
     // sampled in full, bounded by the true far cap and opaque depth.
-    let skip=floor(max(0.,(front-base)/stride));
+    let skip=floor(max(0.,(first_gas-base)/stride));
     let initial=select(0u,u32(skip)+3u,skip>=2.);
     var t=base+select(0.,skip,skip>=2.)*stride;
     // The translucent pass accumulates a premultiplied depth and opacity.
@@ -196,7 +215,7 @@ fn gas_pixel(v:GasQuad,jitter:vec2f,layer:bool)->GasPixel {
         var eddy=vec4f(0.);
         var small=vec4f(0.);
         if row.quality.y>0.{
-            // Both octaves move through one continuous coordinate system.
+            // All octaves move through one continuous coordinate system.
             // Linear translation follows finite bursts independent of crop.
             var noise_uv=raw*detail_hz-advection;
             if row.upper.w>=0.{
@@ -210,6 +229,19 @@ fn gas_pixel(v:GasQuad,jitter:vec2f,layer:bool)->GasPixel {
             eddy=(textureSampleLevel(gas_detail,sky_sampler,noise_uv,0.)*2.-1.)*row.quality.y;
             let twisted=noise_uv.yzx*2.625+eddy.zxy*.031;
             small=(textureSampleLevel(gas_detail,sky_sampler,twisted,0.)*2.-1.)*row.quality.y;
+            // Very close to the eye, a coarse vortex can fill the whole
+            // frame. Project a finer curl through the same moving gas.
+            // Fade in clip space so a crop change never resets the phase.
+            let local_range=length(d)*mid;
+            if local_range<0.405{
+                let near_share=(1.-smoothstep(0.105,0.405,local_range))*row.quality.y;
+                // Rotate the finest octave away from the axes of the voxel grid.
+                // Orthogonal integer columns keep the eight-tile advection period.
+                let spin=mat3x3f(vec3f(1.,-2.,2.),vec3f(2.,2.,1.),vec3f(-2.,1.,2.));
+                let curl_uv=(spin*noise_uv)*2.5+eddy.yzx*0.046+small.xyz*.058;
+                let curl=(textureSampleLevel(gas_detail,sky_sampler,curl_uv,0.)*2.-1.)*near_share;
+                small+=curl*vec4f(0.535,0.535,0.535,0.865);
+            }
         }
         let perturb=clamp(eddy.xyz*0.82+small.xyz*0.46,vec3f(-1.28),vec3f(1.28));
         let q=clamp(raw*row.from_a.w+row.from_a.xyz+perturb,vec3f(.5),vec3f(n-.5));
@@ -267,7 +299,7 @@ fn gas_pixel(v:GasQuad,jitter:vec2f,layer:bool)->GasPixel {
             energy+=w;
             through*=clear;
         }
-        if t>=back||through<.0001{break;}
+        if t>=last_gas||through<.0001{break;}
     }
     if energy<=1e-8{return GAS_CLEAR;}
     let distance_to_gas=clamp(moment/energy,front,back);

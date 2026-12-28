@@ -4,7 +4,7 @@ use super::*;
 use std::collections::BTreeMap;
 use world::gas::{Clip, Gas, Info};
 
-type Row = [[f32; 4]; 15];
+type Row = [[f32; 4]; 18];
 const DETAIL: u32 = 48;
 /// A periodic displacement texture at three scales. The pattern is fixed to
 /// the clip coordinates. Changing camera or cropped frame bounds never reseeds it.
@@ -95,12 +95,15 @@ struct Atlas {
 struct Bounds {
     lo: [u32; 3],
     hi: [u32; 3],
+    // In xy, yz and zx, record the minimum and maximum sum and difference.
+    diagonal: [[i32; 4]; 3],
 }
 impl Bounds {
     fn active(voxels: &[u8], e: u32) -> Self {
         let mut b = Self {
             lo: [e; 3],
             hi: [0; 3],
+            diagonal: [[i32::MAX, i32::MIN, i32::MAX, i32::MIN]; 3],
         };
         for (i, c) in voxels.chunks_exact(4).enumerate() {
             // Sky attenuation alone cannot scatter or emit light.
@@ -108,7 +111,15 @@ impl Bounds {
                 continue;
             }
             let k = i as u32;
-            for (j, v) in [k % e, k / e % e, k / e / e].into_iter().enumerate() {
+            let cell = [k % e, k / e % e, k / e / e];
+            for (j, v) in cell.into_iter().enumerate() {
+                let a = v as i32;
+                let other = cell[(j + 1) % 3] as i32;
+                let d = &mut b.diagonal[j];
+                d[0] = d[0].min(a + other);
+                d[1] = d[1].max(a + other);
+                d[2] = d[2].min(a - other);
+                d[3] = d[3].max(a - other);
                 b.lo[j] = b.lo[j].min(v);
                 b.hi[j] = b.hi[j].max(v + 1);
             }
@@ -125,6 +136,7 @@ impl Bounds {
             return Window {
                 lo: Vec3::splat(n),
                 hi: Vec3::ZERO,
+                diagonal: [[2., 0., 1., -1.]; 3],
             };
         }
         let mut lo = Vec3::ZERO;
@@ -140,7 +152,25 @@ impl Bounds {
                 hi[axis] = (origin + (self.hi[axis] as f32 + 2.) * crop[3]).min(n);
             }
         }
-        Window { lo, hi }
+        let step = crop[3] / n;
+        let diagonal = std::array::from_fn(|i| {
+            let j = (i + 1) % 3;
+            if self.lo[i] == 0 || self.lo[j] == 0 || self.hi[i] == edge || self.hi[j] == edge {
+                return [0., 2., -1., 1.];
+            }
+            // Each cell centre is half a voxel above its index. Two axes
+            // contribute 2 * (0.5 + 2) cells of displacement and filtering.
+            let sum = crop[i] + crop[j] + step;
+            let diff = crop[i] - crop[j];
+            let [a, b, c, d] = self.diagonal[i];
+            [
+                sum + (a - 5) as f32 * step,
+                sum + (b + 5) as f32 * step,
+                diff + (c - 5) as f32 * step,
+                diff + (d + 5) as f32 * step,
+            ]
+        });
+        Window { lo, hi, diagonal }
     }
 }
 
@@ -148,8 +178,21 @@ impl Bounds {
 struct Window {
     lo: Vec3,
     hi: Vec3,
+    diagonal: [[f32; 4]; 3],
 }
 impl Window {
+    fn planes(self, b: Self) -> [[f32; 4]; 3] {
+        std::array::from_fn(|i| {
+            let u = self.diagonal[i];
+            let v = b.diagonal[i];
+            [
+                u[0].min(v[0]),
+                u[1].max(v[1]),
+                u[2].min(v[2]),
+                u[3].max(v[3]),
+            ]
+        })
+    }
     fn pair(self, b: Self) -> Option<(Vec3, Vec3)> {
         let lo = self.lo.min(b.lo);
         let hi = self.hi.max(b.hi);
@@ -487,6 +530,7 @@ impl Volumes {
             };
             let local = t * src.gas.speed + src.gas.offset;
             let [drift_x, drift_y, drift_z, base] = atlas.motion.phase(local);
+            let [xy, yz, zx] = aa.planes(bb);
             let row = [
                 rect,
                 inv.row(0).to_array(),
@@ -510,6 +554,9 @@ impl Volumes {
                 (hi / n).extend(base).to_array(),
                 source_a,
                 source_b,
+                xy,
+                yz,
+                zx,
             ];
             self.items
                 .push((src.atlas, center.distance(view.eye) + sort, row));
@@ -631,11 +678,17 @@ mod tests {
         assert_eq!(b.hi, Vec3::splat(3.));
         assert_eq!(a.pair(b), Some((vec3(1.75, 1.75, 1.), a.hi)));
         assert_eq!(a.pair(b), b.pair(a));
+        assert_eq!(a.diagonal[0], [0.6875, 1.3125, -0.375, 0.25]);
+        assert_eq!(a.planes(b)[0], [0.4375, 1.3125, -0.375, 0.25]);
+        assert_eq!(a.planes(b), b.planes(a));
+        let empty = Bounds::active(&[], 8).mapped([0., 0., 0., 1.], 8);
+        assert_eq!(empty.planes(a), a.diagonal);
         // A nonempty clamped rim can contribute all the way to the clip edge.
         data[0] = 1;
         *data.last_mut().unwrap() = 1;
         let c = Bounds::active(&data, 8).mapped([0.25, 0.25, 0.25, 0.25], 8);
         assert_eq!(c.pair(c), Some((Vec3::ZERO, Vec3::splat(8.))));
+        assert_eq!(c.planes(c), [[0., 2., -1., 1.]; 3]);
     }
     #[test]
     fn gas_inside_and_outside() {
@@ -651,7 +704,7 @@ mod tests {
     }
     #[test]
     fn gas_memory_layout() {
-        assert_eq!(std::mem::size_of::<Row>(), 240);
+        assert_eq!(std::mem::size_of::<Row>(), 288);
         assert_eq!(shape(32, 32, 256), Ok([4, 4, 2]));
         assert_eq!(shape(48, 64, 256), Ok([4; 3]));
         assert!(shape(48, 64, 160).is_err());
