@@ -31,6 +31,8 @@ pub struct ControlsState {
     /// The seats that may vote from this tick on, if the host of a room said so in it. Only a sequence
     /// that players can skip asks for them.
     pub voters: Option<Vec<u32>> = .None
+    /// The host supplied individual seat records in this tick.
+    priv seats_updated: bool = false
     /// UI click/interaction events delivered in this tick (when read via `read_input_full`).
     pub ui_events: Vec<str> = Vec.new<str>()
     /// Runtime parameter values sent in this tick's input (`input.params`).
@@ -82,6 +84,7 @@ pub fn ControlsState.clone_controls(c: ControlsState) -> ControlsState {
         xr_json: match c.xr_json { .Some(x) => .Some(x.clone()), .None => .None }
         xr: c.xr, previous_xr: c.previous_xr
         seat_axes: move seats
+        seats_updated: c.seats_updated
         previous_seats: clone_seat_controls(c.previous_seats)
     }
 }
@@ -144,6 +147,7 @@ fn ControlsState.begin_tick(mut c: ControlsState) {
     if !c.seat_axes.is_empty() || !c.previous_seats.is_empty() { c.previous_seats = clone_seat_controls(c.seat_axes) }
     c.timed = pe_codec.SortedMap.new<i64>()
     c.voters = .None
+    c.seats_updated = false
     c.ui_events.clear()
     c.input_params = pe_codec.SortedMap.new<str>()
     c.input_triggers.clear()
@@ -183,7 +187,7 @@ priv fn ControlsState.apply_mode(mut c: ControlsState, input_json: str, allow_ui
     }
     for i in 0u64..input.input_triggers.len() { c.input_triggers.push(input.input_triggers[i].clone()) }
     if input.xr_update is .Some(next) { c.xr = next; c.xr_json = xr_frame(next, c.previous_xr) }
-    if input.compact { c.seat_axes = move input.seat_axes }
+    if input.compact { c.seat_axes = move input.seat_axes; c.seats_updated = true }
     .Ok(match input.progress { .Some(text) => .Some(text.clone()), .None => .None })
 }
 
@@ -699,4 +703,84 @@ fn ControlsState.matches_input(c: ControlsState, input: InputRecord) -> bool {
     if input.xr_update is .Some(xr) && xr != c.xr { return false }
     input.timed.is_empty() && input.input_params.is_empty() && input.ui_events.is_empty()
         && input.input_triggers.is_empty() && input.progress is .None
+}
+
+/// With separate records the seat belongs to the record, even when several
+/// seats pressed the same button. Flat inputs use the local P2..P16 suffix.
+fn ControlsState.cutscene_presses(c: ControlsState, key: str) -> Vec<u32> {
+    let presses = Vec.new<u32>()
+    if c.seats_updated {
+        for i in 0u64..c.seat_axes.len() {
+            let .Some(seat) = c.seat_axes.key_at(i) else { continue }
+            let .Some(now) = c.seat_axes.val_at_view(i) else { continue }
+            for j in 0u64..now.len() {
+                let .Some(name) = now.key_at(j) else { continue }
+                if !cutscene_control_matches(key,name) { continue }
+                if c.previous_seats.get_view(seat) is .Some(was) && was.contains(name) { continue }
+                presses.push((seat.parse_u64() ?? NET_MAX_COMPACT_SEATS).to_u32())
+                break
+            }
+        }
+    } else {
+        for i in 0u64..c.held.len() {
+            let .Some(name) = c.held.key_at(i) else { continue }
+            if c.before.contains(name) { continue }
+            if cutscene_seat(key,name) is .Some(seat) { presses.push(seat) }
+        }
+    }
+    if !c.held.contains(key) && xr_axis(c.xr,key) != 0i64 && xr_axis(c.previous_xr,key) == 0i64 {
+        presses.push(0u32)
+    }
+    presses
+}
+
+/// A skip spends only the new press. The button stays down at its actual
+/// strength and its later release is still delivered. Do this in typed
+/// controls, without a save/parse of a synthetic pair of inputs.
+priv fn spend_button(mut before: pe_codec.SortedMap<i64>, now: pe_codec.SortedMap<i64>, key: str) {
+    for i in 0u64..now.len() {
+        let .Some(name) = now.key_at(i) else { continue }
+        if cutscene_control_matches(key,name) {
+            let _ = before.insert(name.to_owned(),now.get_cloned(name) ?? 0i64)
+        }
+    }
+}
+
+fn ControlsState.for_sequence(c: ControlsState, iso: CutsceneSkipIsolation) -> ControlsState {
+    if iso.held_input {
+        let hidden = ControlsState.default()
+        for key in c.seat_axes.keys_view() {
+            let _ = hidden.seat_axes.insert(key.clone(),pe_codec.SortedMap.new<i64>())
+        }
+        if iso.first_held {
+            hidden.before = c.before.clone_map()
+            hidden.previous_seats = clone_seat_controls(c.previous_seats)
+            hidden.previous_xr = c.previous_xr
+            hidden.sync()
+        }
+        return hidden
+    }
+    let out = c.clone_controls()
+    let .Some(key) = iso.spent_control else { return out }
+    spend_button(mut out.before,c.held,key)
+    if xr_axis(c.xr,key) != 0i64 { let _ = out.before.insert(key.clone(),xr_axis(c.xr,key)) }
+    for name in c.timed.keys_view() {
+        if cutscene_control_matches(key,name) { let _ = out.timed.remove(name) }
+    }
+    for seat in c.seat_axes.keys_view() {
+        let .Some(now) = c.seat_axes.get_view(seat) else { continue }
+        let prev = out.previous_seats.remove(seat) ?? pe_codec.SortedMap.new<i64>()
+        spend_button(mut prev,now,key)
+        let _ = out.previous_seats.insert(seat.clone(),move prev)
+    }
+    out.sync()
+    out
+}
+
+/// Most ticks have no input interception. Produce script rows directly, and
+/// transfer ownership to the script view without rebuilding their names.
+fn ControlsState.visible_rows(c: ControlsState, iso: CutsceneSkipIsolation, seat: u32) -> Vec<SeenControl> {
+    if iso.held_input && !iso.first_held { return Vec.new<SeenControl>() }
+    if iso.held_input || iso.spent_control is .Some(_) { return c.for_sequence(iso).script_rows(seat) }
+    c.script_rows(seat)
 }

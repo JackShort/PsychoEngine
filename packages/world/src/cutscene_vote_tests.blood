@@ -346,3 +346,136 @@ test "cutscene markers retain tied order across replacement and stopping" {
     assert rt.tick_events.len() == 1u64 && rt.event_json(0u64).contains("\"type\":\"stop\"")
     assert rt.state_json() == "null"
 }
+
+test "sequence order rejects invalid options before replacing a scheduled play" {
+    let .Ok(rt) = CutsceneRuntime.load(INTRO_MARKERS) else { assert false; return }
+    assert rt.command(r#"{"play":"intro","prepare":600,"blendIn":600,"blendOut":600,"skip":"fire","skipBy":"all"}"#,1u32) is .Ok(_)
+    for bad in [
+        r#"{"play":"intro","prepare":-1}"#, r#"{"play":"intro","prepare":601}"#,
+        r#"{"play":"intro","blendIn":0.5}"#, r#"{"play":"intro","blendOut":601}"#,
+        r#"{"play":"intro","holdInput":1}"#, r#"{"play":"intro","skip":0}"#,
+        r#"{"play":"intro","skip":"wrong key"}"#, r#"{"play":"intro","skip":true,"skipBy":"majority"}"#,
+        r#"{"play":"intro","stop":true}"#, r#"{"play":"intro","skipBy":"all"}"#,
+        r#"{"play":"intro","blend":4}"#, r#"{"play":"other"}"#,
+        r#"{"stop":true,"speed":1}"#, r#"{"skip":true,"stop":true}"#, r#"{"skip":false}"#,
+    ] {
+        std.test.assert_eq(bad, rt.command(bad,2u32) is .Err(_),true)
+        assert rt.pending_play is .Some(p) && p.at_tick == 602u32
+        assert rt.pending_request is .None
+    }
+    let empty = CutsceneRuntime.new()
+    assert empty.command(r#"{"play":"intro"}"#,1u32) is .Err(_)
+}
+
+test "sequence order recounts votes on departure and respects an explicitly empty room" {
+    let .Ok(rt) = CutsceneRuntime.load(INTRO_MARKERS) else { assert false; return }
+    let c = ControlsState.default()
+    let poses = Poses.new()
+    assert rt.command(r#"{"play":"intro","skip":"jump","skipBy":"all"}"#,0u32) is .Ok(_)
+    for levels in [r#"{"voters":[]}"#,r#"{"jump":1}"#] {
+        c.begin_tick()
+        assert c.apply(levels) is .Ok(_)
+        let _ = rt.advance(if levels.contains("jump") { 2u32 } else { 1u32 },c,poses)
+        assert rt.state_json().contains(r#""skipVotes":{"seats":[],"of":0,"needed":1}"#)
+    }
+    c.begin_tick()
+    assert c.apply(r#"{"jump":0,"voters":[0,1,2]}"#) is .Ok(_)
+    let _ = rt.advance(3u32,c,poses)
+    c.begin_tick()
+    assert c.apply(r#"{"jump":1,"jumpP2":1}"#) is .Ok(_)
+    let _ = rt.advance(4u32,c,poses)
+    assert rt.state_json().contains(r#""seats":[0,1],"of":3,"needed":3"#)
+    c.begin_tick()
+    assert c.apply(r#"{"voters":[0,1]}"#) is .Ok(_)
+    let _ = rt.advance(5u32,c,poses)
+    assert !rt.is_active()
+}
+
+test "sequence order counts compact seats independently and supports all sixteen local seats" {
+    let poses = Poses.new()
+    for compact in [true,false] {
+        let .Ok(rt) = CutsceneRuntime.load(INTRO_MARKERS) else { assert false; return }
+        let c = ControlsState.default()
+        assert rt.command(r#"{"play":"intro","skip":"jump","skipBy":"all"}"#,0u32) is .Ok(_)
+        c.begin_tick()
+        assert c.apply(if compact { r#"{"voters":[3,7]}"# } else { r#"{"voters":[3,15]}"# }) is .Ok(_)
+        let _ = rt.advance(1u32,c,poses)
+        c.begin_tick()
+        assert c.apply(if compact { r#"{"v":2,"seats":{"3":{"jump":1},"5":{"jump":1}}}"# } else { r#"{"jumpP4":1,"jumpP17":1}"# }) is .Ok(_)
+        let _ = rt.advance(2u32,c,poses)
+        assert rt.state_json().contains(r#""seats":[3],"of":2,"needed":2"#)
+        c.begin_tick()
+        assert c.apply(if compact { r#"{"v":2,"seats":{"3":{"jump":1},"5":{"jump":1},"7":{"jump":1}}}"# } else { r#"{"jumpP4":1,"jumpP16":1}"# }) is .Ok(_)
+        let _ = rt.advance(3u32,c,poses)
+        assert !rt.is_active()
+        assert rt.skip_isolation.spent_control is .None
+    }
+}
+
+test "sequence order waits through a scripts freeze and hears seat changes without playing a frame" {
+    let .Ok(a) = echo_build_arcade() else { assert false; return }
+    let .Ok(rt) = CutsceneRuntime.load(INTRO_MARKERS) else { assert false; return }
+    a.runtime.sequences = move rt
+    let events = Vec.new<SimEvent>()
+    let receipts = Vec.new<Receipt>()
+    let none = Vec.new<Command>()
+    assert a.runtime.sequences.command(r#"{"play":"intro","prepare":1,"holdInput":true,"skip":"jump","skipBy":"all"}"#,0u32) is .Ok(_)
+    a.runtime.locks = .Some(ExperimentLocks { systems: ["scripts"] })
+    assert a.step_pre_scripts_compiled(1u32,0u8,none.view_of(),mut events,mut receipts) is .Ok(.None)
+    assert a.runtime.sequences.pending_play is .Some(n) && n.at_tick == 3u32
+    a.runtime.locks = .None
+    assert a.step_pre_scripts_compiled(2u32,0u8,none.view_of(),mut events,mut receipts) is .Ok(.None)
+    let start = [Command.input("in",3u32,0u8,r#"{"voters":[0,1,2],"jump":1}"#)]
+    assert a.step_pre_scripts_compiled(3u32,0u8,start,mut events,mut receipts) is .Ok(.Some(_))
+    assert a.runtime.sequences.state_json().contains(r#""seats":[0],"of":3"#)
+    assert a.step_pre_scripts_compiled(4u32,0u8,none.view_of(),mut events,mut receipts) is .Ok(.Some(_))
+    let frame = a.runtime.sequences.elapsed_ticks
+    let n = events.len()
+    a.runtime.locks = .Some(ExperimentLocks { systems: ["scripts"] })
+    let leave = [Command.input("out",5u32,0u8,r#"{"voters":[1,2]}"#)]
+    assert a.step_pre_scripts_compiled(5u32,0u8,leave,mut events,mut receipts) is .Ok(.None)
+    assert a.runtime.sequences.skip_isolation.held_input
+    assert a.runtime.sequences.state_json().contains(r#""seats":[],"of":2"#)
+    assert a.runtime.sequences.elapsed_ticks == frame && events.len() == n
+    assert a.runtime.sequences.tick_events.is_empty()
+    a.runtime.locks = .None
+    assert a.step_pre_scripts_compiled(6u32,0u8,none.view_of(),mut events,mut receipts) is .Ok(.Some(_))
+    assert a.runtime.sequences.elapsed_ticks == frame+1u32
+}
+
+test "sequence order returns held controls with the skip edge and timestamp spent only once" {
+    let .Ok(a) = echo_build_arcade() else { assert false; return }
+    let .Ok(rt) = CutsceneRuntime.load(INTRO_MARKERS) else { assert false; return }
+    a.runtime.sequences = move rt
+    assert a.runtime.sequences.command(r#"{"play":"intro","holdInput":true,"skip":"menu"}"#,1u32) is .Ok(_)
+    for tick in 1u32..8u32 {
+        let input = if tick < 3u32 { r#"{"right":1}"# }
+            else if tick == 4u32 || tick == 7u32 { r#"{"right":0.5,"menu":1,"subtick":{"menu":0.6,"left":0.2}}"# }
+            else if tick == 5u32 { r#"{"right":0.5,"menu":1}"# }
+            else { r#"{"right":0.5}"# }
+        a.controls.begin_tick()
+        assert a.controls.apply(input) is .Ok(_)
+        let _ = a.runtime.sequences.advance(tick,a.controls,a.poses)
+        let view = a.make_world_view(tick,0u8,1u32,.None)
+        let c = view.controls
+        let rows = a.controls.visible_rows(a.runtime.sequences.skip_isolation,0u32)
+        if tick == 2u32 { assert rows.len() == 1u64 && rows[0u64].flags == pe.CONTROL_RELEASED }
+        if tick == 3u32 { assert rows.is_empty() }
+        if tick == 4u32 {
+            assert rows.len() == 3u64
+            assert rows[0u64].name == "left" && rows[0u64].flags == pe.CONTROL_TIMED
+            assert rows[1u64].name == "menu" && rows[1u64].flags == pe.CONTROL_HELD
+            assert rows[2u64].name == "right" && rows[2u64].flags == pe.CONTROL_HELD
+        }
+        if tick == 1u32 { assert c.pressed("right") }
+        if tick == 2u32 { assert c.released("right") && !c.is_held("right") }
+        if tick == 3u32 { assert !c.released("right") && !c.is_held("right") }
+        if tick == 4u32 || tick == 5u32 {
+            assert c.axis("right") == 0.5f32 && !c.pressed("right")
+            assert c.is_held("menu") && !c.pressed("menu") && c.moment("menu") is .None
+            if tick == 4u32 { assert c.moment("left") == .Some(0.2f32) }
+        }
+        if tick == 6u32 { assert c.released("menu") }
+        if tick == 7u32 { assert c.pressed("menu") && c.moment("menu") == .Some(0.6f32) }
+    }
+}

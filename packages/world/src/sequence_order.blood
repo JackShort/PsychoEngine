@@ -1,0 +1,132 @@
+/// Script commands are checked before mutation. A play starts at the beginning
+/// of the next game tick, plus any preparation time.
+namespace world
+
+priv enum SequenceWish {
+    Play { next: PendingCutscenePlay }
+    Ask { action: str }
+    Pause { paused: bool }
+    Seek { to: u32 }
+    Rate { rate: f64 }
+}
+
+priv const BAD_SEQUENCE_ORDER: str = "sequence takes {play:\"name\",speed,blendIn,blendOut,holdInput,skip,skipBy,prepare}, {skip:true} or {stop:true}"
+
+priv fn CutsceneRuntime.read_order(rt: CutsceneRuntime, order: std.json.Value, tick: u32) -> Result<SequenceWish, str> {
+    let .Object { keys, values } = order else { return .Err("sequence: expected an object") }
+    let legacy = order.get_view("action") is .Some(.Str { .. })
+    let action = ""
+    let name: Option<str> = .None
+    let stop = false
+    let skip = false
+    let control: Option<str> = .None
+    let by = "one"
+    let hold = false
+    let rate: Option<f64> = .None
+    let blend_in = 0u32
+    let blend_out = 0u32
+    let prepare = 0u32
+    let seek: Option<u32> = .None
+    let change: Option<f64> = .None
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        let v = values[i]
+        if legacy && key == "action" {
+            action = v.as_str() ?? ""
+        } else if key == "play" || (legacy && (key == "id" || key == "sequence")) {
+            if v is .Null && !legacy { continue }
+            let .Str { value } = v else { return .Err(BAD_SEQUENCE_ORDER) }
+            if name is .Some(_) { return .Err(BAD_SEQUENCE_ORDER) }
+            name = .Some(value.clone())
+        } else if key == "stop" || key == "holdInput" {
+            let .Bool { value } = v else { return .Err(BAD_SEQUENCE_ORDER) }
+            if key == "stop" { stop = value } else { hold = value }
+        } else if key == "skip" {
+            if v is .Bool { value } {
+                skip = value
+            } else if v is .Str { value } && valid_id(value) {
+                skip = true
+                control = .Some(value.clone())
+            } else { return .Err("sequence skip must be true, false or the name of a control") }
+        } else if key == "skipBy" {
+            by = v.as_str() ?? ""
+            if by != "one" && by != "majority" && by != "all" {
+                return .Err("sequence: unknown skipBy ${by}")
+            }
+        } else if key == "speed" {
+            if v is .Null { continue }
+            let f = v.as_f64() ?? 0.0f64
+            if !(f >= 0.05f64 && f <= 8.0f64) { return .Err("sequence speed must be 0.05 to 8") }
+            rate = .Some(f)
+        } else if key == "prepare" || key == "blendIn" || key == "blendOut" {
+            let ticks = v.as_u64() ?? 601u64
+            if ticks > 600u64 {
+                if key == "prepare" { return .Err("sequence prepare is 0 to 600 ticks") }
+                return .Err("sequence blendIn and blendOut are 0 to 600 ticks")
+            }
+            if key == "prepare" { prepare = ticks.to_u32() }
+            else if key == "blendIn" { blend_in = ticks.to_u32() }
+            else { blend_out = ticks.to_u32() }
+        } else if legacy && key == "tick" {
+            let to = v.as_u64() ?? 4294967296u64
+            if to > 4294967295u64 { return .Err("invalid sequence seek") }
+            seek = .Some(to.to_u32())
+        } else if legacy && key == "rate" {
+            let f = v.as_f64() ?? -1.0f64
+            if !(f >= 0.0f64 && f <= 8.0f64) { return .Err("sequence rate must be 0..8") }
+            change = .Some(f)
+        } else { return .Err("sequence: unknown field ${key}") }
+    }
+    if legacy {
+        if action == "stop" { stop = true }
+        if action == "skip" { skip = true }
+        if (seek is .Some(_) && action != "seek") || (change is .Some(_) && action != "rate") { return .Err(BAD_SEQUENCE_ORDER) }
+    }
+    if name is .Some(id) && !stop && (!legacy || action == "play") {
+        let .Some(sp) = rt.sequences.get_view(id) else { return .Err("sequence: play.sequences has no ${id}") }
+        // Only pre-v1 games stored a default binding on the sequence itself.
+        if sp.skippable && order.get_view("skip") is .None {
+            skip = true
+            control = .Some(sp.skip_control.clone())
+        }
+        if by != "one" && control is .None { return .Err("sequence skipBy needs a control to vote with, so skip must be its name") }
+        return .Ok(.Play { next: PendingCutscenePlay {
+            id: id.clone(), at_tick: std.u32.saturating_add(tick,1u32+prepare)
+            hold_input: hold, active_skippable: skip, active_skip_control: move control
+            skip_by: move by, rate: rate ?? 1.0f64, blend_in, blend_out
+        } })
+    }
+    if name is .Some(_) || control is .Some(_) || by != "one" || hold || rate is .Some(_) ||
+        blend_in != 0u32 || blend_out != 0u32 || prepare != 0u32 { return .Err(BAD_SEQUENCE_ORDER) }
+    if stop != skip {
+        let which = if stop { "stop" } else { "skip" }
+        if legacy && action != which { return .Err(BAD_SEQUENCE_ORDER) }
+        return .Ok(.Ask { action: move which })
+    }
+    if legacy && !stop {
+        if action == "pause" || action == "resume" { return .Ok(.Pause { paused: action == "pause" }) }
+        if action == "seek" { return .Ok(.Seek { to: seek ?? 0u32 }) }
+        if action == "rate" { return .Ok(.Rate { rate: change ?? 1.0f64 }) }
+    }
+    .Err(BAD_SEQUENCE_ORDER)
+}
+
+pub fn CutsceneRuntime.validate_order(rt: CutsceneRuntime, order: std.json.Value) -> str {
+    match rt.read_order(order,0u32) { .Err(reason) => move reason, .Ok(_) => "" }
+}
+
+pub fn CutsceneRuntime.command(mut rt: CutsceneRuntime, order_json: str, tick: u32) -> Result<(), str> {
+    let .Ok(v) = json_parse(order_json) else { return .Err("invalid sequence JSON") }
+    match rt.read_order(v,tick)? {
+        .Play { next } => { rt.pending_play = .Some(move next) }
+        .Ask { action } => {
+            if rt.playing_id is .Some(_) || (action == "stop" && rt.pending_play is .Some(_)) {
+                rt.pending_request = .Some(move action)
+            }
+        }
+        .Pause { paused } => { rt.paused = paused }
+        .Seek { to } => { rt.began_tick = std.u32.saturating_sub(tick,to); rt.elapsed_ticks = to }
+        .Rate { rate } => { rt.rate = rate }
+    }
+    .Ok(())
+}

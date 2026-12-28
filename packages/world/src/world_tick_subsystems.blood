@@ -838,6 +838,8 @@ pub struct PendingCutscenePlay {
     pub active_skip_control: Option<str>
     pub skip_by: str
     pub rate: f64
+    pub blend_in: u32 = 0u32
+    pub blend_out: u32 = 0u32
 }
 
 priv fn clone_pending_play(o: Option<PendingCutscenePlay>) -> Option<PendingCutscenePlay> {
@@ -846,7 +848,7 @@ priv fn clone_pending_play(o: Option<PendingCutscenePlay>) -> Option<PendingCuts
             id: p.id.clone(), at_tick: p.at_tick, hold_input: p.hold_input
             active_skippable: p.active_skippable
             active_skip_control: match p.active_skip_control { .Some(s) => .Some(s.clone()), .None => .None }
-            skip_by: p.skip_by.clone(), rate: p.rate
+            skip_by: p.skip_by.clone(), rate: p.rate, blend_in: p.blend_in, blend_out: p.blend_out
         })
         .None => .None
     }
@@ -1015,7 +1017,7 @@ pub fn CutsceneRuntime.clone_cutscene(c: CutsceneRuntime, lend: bool = false) ->
         voters: match c.voters { .Some(vs) => .Some(vs.clone()), .None => .None }
         votes_cast: c.votes_cast.clone()
         skip_isolation: CutsceneSkipIsolation {
-            held_input: c.skip_isolation.held_input
+            held_input: c.skip_isolation.held_input, first_held: c.skip_isolation.first_held
             spent_control: match c.skip_isolation.spent_control { .Some(s) => .Some(s.clone()), .None => .None }
         }
         tick_events: c.tick_events.clone()
@@ -1028,13 +1030,25 @@ pub fn CutsceneRuntime.clone_cutscene(c: CutsceneRuntime, lend: bool = false) ->
 
 pub fn CutsceneRuntime.is_active(c: CutsceneRuntime) -> bool { !(c.playing_id is .None) || !(c.pending_play is .None) }
 
-/// Whether `name` is `base` (seat 0) or one of its local multi-seat variants (`<base>P2`..`<base>P4`).
-pub fn cutscene_control_matches(base: str, name: str) -> bool {
-    if name == base { return true }
-    for seat in 1u32..4u32 {
-        if name == "${base}P${seat + 1u32}" { return true }
+/// A local control names seat zero directly. Parse only canonical P2..P16
+/// suffixes, without allocating a string per player on each control edge.
+fn cutscene_seat(base: str, name: str) -> Option<u32> {
+    if name == base { return .Some(0u32) }
+    let extra = std.u64.saturating_sub(name.len(),base.len())
+    if (extra != 2u64 && extra != 3u64) || !name.starts_with(base) { return .None }
+    let b: [u8] = name
+    let n = base.len()
+    if b[n] != 80u8 { return .None }
+    let d = b[n+1u64]
+    if extra == 2u64 && d >= 50u8 && d <= 57u8 { return .Some(d.to_u32()-49u32) }
+    if extra == 3u64 && d == 49u8 && b[n+2u64] >= 48u8 && b[n+2u64] <= 54u8 {
+        return .Some(9u32 + (b[n+2u64].to_u32()-48u32))
     }
-    false
+    .None
+}
+
+pub fn cutscene_control_matches(base: str, name: str) -> bool {
+    cutscene_seat(base,name) is .Some(_)
 }
 
 priv fn cutscene_votes_needed(skip_by: str, seats: u64) -> u64 {
@@ -1047,33 +1061,32 @@ priv fn cutscene_votes_needed(skip_by: str, seats: u64) -> u64 {
     }
 }
 
-priv fn cutscene_normalize_seats(seats: [u32]) -> Vec<u32> {
-    let out = Vec.with_capacity<u32>(seats.len())
-    for i in 0u64..seats.len() {
-        let s = seats[i]
-        let seen = false
-        for j in 0u64..out.len() { if out[j] == s { seen = true; break } }
-        if !seen {
-            out.push(s)
-            let at = out.len() - 1u64
-            while at > 0u64 && out[at - 1u64] > out[at] {
-                out.swap(at - 1u64, at)
-                at -= 1u64
-            }
-        }
-    }
-    out
+priv fn CutsceneRuntime.hear_voters(mut rt: CutsceneRuntime, controls: ControlsState) {
+    if rt.skip_by == "one" || rt.active_skip_control is .None { return }
+    let .Some(seats) = controls.voters else { return }
+    // read_voters has already sorted the roster and removed duplicates.
+    if rt.voters is .Some(old) && old == seats { return }
+    let kept = Vec.new<u32>()
+    for seat in rt.votes_cast.view_of() { if seats.contains(seat) { kept.push(seat) } }
+    rt.votes_cast = move kept
+    rt.voters = .Some(seats.clone())
 }
 
-priv fn cutscene_pressed_seats(controls: ControlsState, ctrl: str) -> Vec<u32> {
-    let out = Vec.new<u32>()
-    for seat in 0u32..4u32 {
-        let name = if seat == 0u32 { ctrl.clone() } else { "${ctrl}P${seat + 1u32}" }
-        if controls.pressed(name) {
-            out.push(seat)
-        }
+/// A scripts lock pauses the scheduled start and every playing clock, but the
+/// roster can change while frozen. Orders are retained until the lock lifts.
+fn CutsceneRuntime.freeze_tick(mut rt: CutsceneRuntime, controls: ControlsState) {
+    rt.tick_events.clear()
+    rt.skip_isolation.spent_control = .None
+    rt.skip_isolation.held_input = rt.hold_input
+    rt.skip_isolation.first_held = false
+    if rt.playing_id is .Some(_) {
+        rt.began_tick = std.u32.saturating_add(rt.began_tick,1u32)
+        rt.hear_voters(controls)
     }
-    out
+    if std.mem.replace(mut rt.pending_play,Option<PendingCutscenePlay>.None) is .Some(p) {
+        p.at_tick = std.u32.saturating_add(p.at_tick,1u32)
+        rt.pending_play = .Some(move p)
+    }
 }
 
 priv fn seq_json_f32_3(v: std.json.Value, key: str, def: [f32; 3]) -> [f32; 3] {
@@ -1268,123 +1281,6 @@ fn CutsceneRuntime.load(json_text: str) -> Result<CutsceneRuntime, str> {
     .Ok(move rt)
 }
 
-priv fn sequence_order_action(order: std.json.Value) -> str {
-    if order.get_view("action") is .Some(av) {
-        return av.as_str() ?? "play"
-    }
-    if order.get_view("stop") is .Some(.Bool { value: true }) {
-        return "stop"
-    }
-    if order.get_view("play") is .Some(.Str { .. }) {
-        return "play"
-    }
-    if order.get_view("skip") is .Some(.Bool { value: true }) {
-        return "skip"
-    }
-    "play"
-}
-
-/// Validates a sequence command object for `ScriptWorld.sequence_fault`.
-pub fn CutsceneRuntime.validate_order(rt: CutsceneRuntime, order: std.json.Value) -> str {
-    if !order.is_object() { return "sequence: expected an object" }
-    let action = sequence_order_action(order)
-    if action != "play" && action != "stop" && action != "skip" && action != "pause" && action != "resume" && action != "seek" && action != "rate" {
-        return "sequence: unknown action ${action}"
-    }
-    if action == "play" {
-        let id = if order.get_view("sequence") is .Some(iv) { iv.as_str() ?? "" }
-            else if order.get_view("play") is .Some(iv) { iv.as_str() ?? "" }
-            else if order.get_view("id") is .Some(iv) { iv.as_str() ?? "" }
-            else { "" }
-        if id.is_empty() { return "sequence: play requires sequence id" }
-        if !rt.sequences.is_empty() && !rt.sequences.contains(id) { return "sequence: unknown sequence ${id}" }
-        if order.get_view("speed") is .Some(sv) {
-            let rate = sv.as_f64() ?? 0.0f64
-            if !(rate >= 0.05f64 && rate <= 8.0f64) { return "sequence speed must be 0.05 to 8" }
-        }
-        if order.get_view("skipBy") is .Some(sbv) {
-            let sb = sbv.as_str() ?? ""
-            if sb != "one" && sb != "majority" && sb != "all" {
-                return "sequence: unknown skipBy ${sb}"
-            }
-        }
-    }
-    ""
-}
-
-/// Executes a sequence command (`play`, `stop`, `skip`, `pause`, `resume`, `seek`, `rate`).
-/// Matches `origin/main:crates/world/src/arcade/cutscene.rs`: `play`, `skip`, and `stop` take
-/// effect at the start of the NEXT tick (`tick + 1`), before scripts run, so tick `T + 1` shows
-/// frame 0 on `play` and carries out `skip` cleanly on `T + 1`.
-pub fn CutsceneRuntime.command(mut rt: CutsceneRuntime, order_json: str, tick: u32) -> Result<(), str> {
-    let v = std.json.Value.parse(order_json) catch { std.json.Bad { .. } => return .Err("invalid sequence JSON") }
-    let fault = rt.validate_order(v)
-    if !fault.is_empty() { return .Err(fault) }
-    let action = sequence_order_action(v)
-    if action == "play" {
-        let id = if v.get_view("sequence") is .Some(iv) { iv.as_str() ?? "" }
-            else if v.get_view("play") is .Some(iv) { iv.as_str() ?? "" }
-            else if v.get_view("id") is .Some(iv) { iv.as_str() ?? "" }
-            else { "" }
-        let spec_skippable = false
-        let spec_skip_ctrl = "skip"
-        if rt.sequences.get_view(id) is .Some(sp) {
-            spec_skippable = sp.skippable
-            spec_skip_ctrl = sp.skip_control.clone()
-        }
-        let hold_input = match v.get_view("holdInput") { .Some(.Bool { value }) => value, _ => false }
-        let active_skippable = spec_skippable
-        let active_skip_control: Option<str> = if spec_skippable { .Some(spec_skip_ctrl) } else { .None }
-        if v.get_view("skip") is .Some(skv) {
-            if skv is .Str { value } {
-                active_skippable = true
-                active_skip_control = .Some(value.clone())
-            } else if skv is .Bool { value } {
-                active_skippable = value
-                active_skip_control = .None
-            }
-        }
-        let skip_by = match v.get_view("skipBy") { .Some(.Str { value }) => value.clone(), _ => "one" }
-        let rate = match v.get_view("speed") {
-            .Some(sv) => sv.as_f64() ?? 1.0f64
-            .None => 1.0f64
-        }
-        let prepare = match v.get_view("prepare") {
-            .Some(pv) => (pv.as_f64() ?? 0.0).to_u32()
-            .None => 0u32
-        }
-        rt.pending_play = .Some(PendingCutscenePlay {
-            id: move id
-            at_tick: tick + 1u32 + prepare
-            hold_input
-            active_skippable
-            active_skip_control: move active_skip_control
-            skip_by: move skip_by
-            rate
-        })
-    } else if action == "stop" {
-        if !(rt.playing_id is .None) || !(rt.pending_play is .None) {
-            rt.pending_request = .Some("stop")
-        }
-    } else if action == "skip" {
-        if !(rt.playing_id is .None) {
-            rt.pending_request = .Some("skip")
-        }
-    } else if action == "pause" {
-        rt.paused = true
-    } else if action == "resume" {
-        rt.paused = false
-    } else if action == "seek" {
-        let to = if v.get_view("tick") is .Some(x) { (x.as_f64() ?? 0.0).to_u32() } else { 0u32 }
-        rt.elapsed_ticks = to
-    } else if action == "rate" {
-        let r = if v.get_view("rate") is .Some(x) { x.as_f64() ?? 1.0f64 } else { 1.0f64 }
-        if !(r >= 0.0f64 && r <= 8.0f64) { return .Err("sequence rate must be 0..8") }
-        rt.rate = r
-    }
-    .Ok(())
-}
-
 priv fn CutsceneRuntime.clear_playing(mut rt: CutsceneRuntime) {
     rt.playing_id = .None
     rt.active_shot_lights.clear()
@@ -1428,6 +1324,7 @@ fn CutsceneRuntime.advance_noted(
     rt.tick_events.clear()
     rt.skip_isolation.spent_control = .None
     rt.skip_isolation.held_input = false
+    rt.skip_isolation.first_held = false
 
     let req = std.mem.replace(mut rt.pending_request, Option<str>.None)
     if req == .Some("stop") { rt.pending_play = .None }
@@ -1467,47 +1364,36 @@ fn CutsceneRuntime.advance_noted(
         rt.active_shot_lights.clear()
         return .None
     }
+    rt.hear_voters(controls)
     let .Some(spec_v) = rt.sequences.get_view(seq_id) else {
         rt.clear_playing()
         return .None
     }
 
-    // Hear host/player `voters` updates (retaining only votes from seats still present).
-    if controls.voters is .Some(vs) {
-        let norm = cutscene_normalize_seats(vs.view_of())
-        let kept_votes = Vec.new<u32>()
-        for vi in 0u64..rt.votes_cast.len() {
-            let s = rt.votes_cast[vi]
-            if norm.contains(s) { kept_votes.push(s) }
-        }
-        rt.votes_cast = move kept_votes
-        rt.voters = .Some(move norm)
-    }
-    let active_voters: Vec<u32> = match rt.voters {
-        .Some(vs) => if vs.is_empty() { [0u32] } else { vs.clone() }
-        .None => [0u32]
-    }
-
     let skip_now = req == .Some("skip") && rt.active_skippable
     let spent_ctrl: Option<str> = .None
-    if !skip_now && rt.active_skippable {
-        if rt.active_skip_control is .Some(ctrl_name) {
-            let pressed = cutscene_pressed_seats(controls, ctrl_name)
-            if !pressed.is_empty() {
-                if rt.skip_by == "one" {
-                    skip_now = true
-                } else {
-                    let merged = rt.votes_cast.clone()
-                    for pi in 0u64..pressed.len() {
-                        let ps = pressed[pi]
-                        if active_voters.contains(ps) { merged.push(ps) }
+    if rt.active_skippable && rt.active_skip_control is .Some(ctrl_name) {
+        let pressed = controls.cutscene_presses(ctrl_name)
+        if rt.skip_by == "one" {
+            skip_now = skip_now || !pressed.is_empty()
+        } else {
+            for ps in pressed.view_of() {
+                let present = match rt.voters { .Some(vs) => vs.contains(ps), .None => ps == 0u32 }
+                if present && !rt.votes_cast.contains(ps) {
+                    rt.votes_cast.push(ps)
+                    let at = rt.votes_cast.len()-1u64
+                    while at > 0u64 && rt.votes_cast[at-1u64] > ps {
+                        rt.votes_cast.swap(at-1u64,at)
+                        at -= 1u64
                     }
-                    rt.votes_cast = cutscene_normalize_seats(merged.view_of())
-                    let needed = cutscene_votes_needed(rt.skip_by, active_voters.len())
-                    if rt.votes_cast.len() >= needed { skip_now = true }
                 }
-                if skip_now { spent_ctrl = .Some(ctrl_name.clone()) }
             }
+            // A departure alone can lower the threshold to the votes on hand.
+            let count = match rt.voters { .Some(vs) => vs.len(), .None => 1u64 }
+            skip_now = skip_now || rt.votes_cast.len() >= cutscene_votes_needed(rt.skip_by,count)
+        }
+        if skip_now && (rt.hold_input || spec_v.skippable) && !pressed.is_empty() {
+            spent_ctrl = .Some(ctrl_name.clone())
         }
     }
     // Compute elapsed ticks from `began_tick` so the opening tick shows frame 0 (`elapsed_ticks == 0`).
@@ -1538,6 +1424,7 @@ fn CutsceneRuntime.advance_noted(
     }
     // Cutscene remains active for this tick: apply `holdInput` isolation for gameplay scripts.
     rt.skip_isolation.held_input = rt.hold_input
+    rt.skip_isolation.first_held = rt.hold_input && tick == rt.began_tick
     let now_t = rt.elapsed_ticks
     for ei in 0u64..spec_v.events.len() {
         if spec_v.events[ei].0 == now_t {
@@ -1643,7 +1530,7 @@ pub fn CutsceneRuntime.state_json(rt: CutsceneRuntime) -> str {
     jb.push_bool(rt.hold_input)
     if rt.active_skippable && (rt.active_skip_control is .Some(_)) && rt.skip_by != "one" {
         let of_n: u64 = match rt.voters {
-            .Some(vs) => if vs.is_empty() { 1u64 } else { vs.len() }
+            .Some(vs) => vs.len()
             .None => 1u64
         }
         let needed = cutscene_votes_needed(rt.skip_by, of_n)

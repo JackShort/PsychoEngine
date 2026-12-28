@@ -1326,105 +1326,6 @@ fn arcade_npc_view_json(a: Arcade) -> str {
     jb.into_str()
 }
 
-priv fn arcade_mask_controls_for_cutscene(c: ControlsState, iso: CutsceneSkipIsolation, seat: u32) -> ControlsState {
-    if iso.held_input {
-        return ControlsState.default()
-    }
-    let .Some(spent) = iso.spent_control else {
-        return c.clone_controls()
-    }
-    let raw = c.rows(seat)
-    let has_spent = false
-    for i in 0u64..raw.len() {
-        if cutscene_control_matches(spent, raw[i].name) {
-            has_spent = true
-            break
-        }
-    }
-    if !has_spent {
-        return c.clone_controls()
-    }
-    // Reconstruct filtered `ControlsState` omitting `spent` (and its P2..P4 seat variants)
-    // while preserving exact held/pressed/released/timed state of all other controls.
-    let prev_jb = JsonBuf.with_capacity(128u64)
-    prev_jb.push_byte(123u8)
-    let prev_first = true
-    for i in 0u64..raw.len() {
-        let name = raw[i].name
-        if cutscene_control_matches(spent, name) { continue }
-        let was_held = c.released(name) || (c.is_held(name) && !c.pressed(name))
-        if was_held {
-            if !prev_first { prev_jb.push_byte(44u8) }
-            prev_jb.push_key(name)
-            prev_jb.push_f64(1.0)
-            prev_first = false
-        }
-    }
-    prev_jb.push_byte(125u8)
-
-    let now_jb = JsonBuf.with_capacity(128u64)
-    now_jb.push_byte(123u8)
-    let now_first = true
-    let has_timed = false
-    for i in 0u64..raw.len() {
-        let name = raw[i].name
-        if cutscene_control_matches(spent, name) { continue }
-        if c.is_held(name) {
-            if !now_first { now_jb.push_byte(44u8) }
-            now_jb.push_key(name)
-            now_jb.push_f64(c.axis(name).to_f64())
-            now_first = false
-        }
-        if c.moment(name) is .Some(_) { has_timed = true }
-    }
-    if has_timed {
-        if !now_first { now_jb.push_byte(44u8) }
-        now_jb.push_raw("\"subtick\":{")
-        let tf = true
-        for i in 0u64..raw.len() {
-            let name = raw[i].name
-            if cutscene_control_matches(spent, name) { continue }
-            if c.moment(name) is .Some(at) {
-                if !tf { now_jb.push_byte(44u8) }
-                now_jb.push_key(name)
-                now_jb.push_f64(at.to_f64())
-                tf = false
-            }
-        }
-        now_jb.push_byte(125u8)
-    }
-    now_jb.push_byte(125u8)
-
-    let out = ControlsState.default()
-    let _ = out.apply(prev_jb.into_str())
-    out.begin_tick()
-    let _ = out.apply(now_jb.into_str())
-    out.voters = match c.voters { .Some(vs) => .Some(vs.clone()), .None => .None }
-    out.ui_events = c.ui_events.clone()
-    out.input_params = clone_str_map(c.input_params)
-    out.input_triggers = c.input_triggers.clone()
-    out.xr_json = match c.xr_json { .Some(x) => .Some(x.clone()), .None => .None }
-    out.xr = c.xr
-    out.previous_xr = c.previous_xr
-    let seats_out = pe_codec.SortedMap.new<pe_codec.SortedMap<i64>>()
-    for si in 0u64..c.seat_axes.len() {
-        if c.seat_axes.key_at(si) is .Some(sk) && c.seat_axes.val_at_view(si) is .Some(sm) {
-            let fm = pe_codec.SortedMap.new<i64>()
-            for fi in 0u64..sm.len() {
-                if sm.key_at(fi) is .Some(fk) {
-                    if !cutscene_control_matches(spent, fk) {
-                        let _ = fm.insert(fk.to_owned(), sm.get_cloned(fk) ?? 0i64)
-                    }
-                }
-            }
-            let _ = seats_out.insert(sk.to_owned(), move fm)
-        }
-    }
-    out.seat_axes = move seats_out
-    out.previous_seats = clone_seat_controls(c.previous_seats)
-    out
-}
-
 /// Builds a direct typed `WorldView` of `a` for a hook or external runner step.
 pub fn Arcade.make_world_view(
     a: Arcade,
@@ -1439,7 +1340,7 @@ pub fn Arcade.make_world_view(
     }
     let controls = match controls_override {
         .Some(c) => c.clone_controls()
-        .None => arcade_mask_controls_for_cutscene(a.controls, a.runtime.sequences.skip_isolation, seat.to_u32())
+        .None => a.controls.for_sequence(a.runtime.sequences.skip_isolation)
     }
     a.runtime.sound_rt.show_clock(mut controls, tick)
     let level_json = match a.runtime.levels {
@@ -1746,45 +1647,6 @@ fn arcade_apply_level_json(mut a: Arcade, text: str, tick: u32) -> Result<(), st
     .Ok(())
 }
 
-fn arcade_normalize_sequence_json(text: str) -> str {
-    let .Ok(v) = json_parse(text) else { return text.clone() }
-    if !v.is_object() || v.get_view("action") is .Some(_) { return text.clone() }
-    let has_play = v.get_view("play") is .Some(.Str { .. })
-    let has_stop = v.get_view("stop") is .Some(.Bool { value: true })
-    let .Object { keys, values } = v else { return text.clone() }
-    let jb = JsonBuf.with_capacity(128u64)
-    jb.push_byte(123u8)
-    let first = true
-    for i in 0u64..keys.len() {
-        let k = keys[i]
-        if k == "play" && values[i] is .Str { .. } {
-            if !first { jb.push_byte(44u8) }
-            jb.push_raw("\"action\":\"play\",\"sequence\":")
-            jb.push_raw(std.json.encode<std.json.Value>(values[i]))
-            first = false
-            continue
-        }
-        if k == "stop" && values[i] is .Bool { value: true } {
-            if !first { jb.push_byte(44u8) }
-            jb.push_raw("\"action\":\"stop\"")
-            first = false
-            continue
-        }
-        if !has_play && !has_stop && k == "skip" && values[i] is .Bool { value: true } {
-            if !first { jb.push_byte(44u8) }
-            jb.push_raw("\"action\":\"skip\"")
-            first = false
-            continue
-        }
-        if !first { jb.push_byte(44u8) }
-        jb.push_key(k)
-        jb.push_raw(std.json.encode<std.json.Value>(values[i]))
-        first = false
-    }
-    jb.push_byte(125u8)
-    jb.into_str()
-}
-
 fn arcade_enqueue_sound_order(mut a: Arcade, order_json: str) {
     if a.runtime.sound_rt.scheduled is .Some(_) { a.effects.order(order_json); return }
     let .Ok(v) = json_parse(order_json) else {
@@ -2058,7 +1920,7 @@ pub fn Arcade.apply_intents(
                 a.runtime.script_weather(mut a.weather, weather_json)?
             }
             .Sequence { sequence_json } => {
-                a.runtime.sequences.command(arcade_normalize_sequence_json(sequence_json), tick)?
+                a.runtime.sequences.command(sequence_json, tick)?
             }
             .Progress { progress_json } => {
                 a.wish_progress(progress_json)?
@@ -2246,7 +2108,7 @@ priv fn arcade_process_intents<M: GameplayModule>(
                 if a.runtime.script_weather(mut a.weather, weather_json) is .Err(msg) { return .Err(.Runtime { msg }) }
             }
             .Sequence { sequence_json } => {
-                if a.runtime.sequences.command(arcade_normalize_sequence_json(sequence_json), tick) is .Err(msg) {
+                if a.runtime.sequences.command(sequence_json, tick) is .Err(msg) {
                     return .Err(.Runtime { msg })
                 }
             }
@@ -2670,6 +2532,10 @@ pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
 }
 
 priv fn Arcade.advance_sequence_staged(mut a: Arcade, tick: u32, mut events: Vec<SimEvent>) -> Option<(Lens, Vec<(str, StagedPose)>)> {
+    if a.runtime.frozen("scripts") {
+        a.runtime.sequences.freeze_tick(a.controls)
+        return .None
+    }
     a.runtime.sequences.advance_noted(tick, a.controls, a.poses, a.animated_catalog, mut events)
 }
 
@@ -2819,7 +2685,7 @@ fn Arcade.step_post_scripts<P: PluginSet>(
         a.sdk.follow_body(ai, body.pose.translation, body.pose.rotation)
     }
     // Apply cutscene-staged actor poses after `begin_tick` + physics follow and before queries (`arcade.rs:2399`).
-    if !a.runtime.sequences.staged_actors.is_empty() || !cutscene_staged.is_empty() {
+    if !a.runtime.frozen("scripts") && (!a.runtime.sequences.staged_actors.is_empty() || !cutscene_staged.is_empty()) {
         a.apply_cutscene_staged(cutscene_staged.view_of())
     }
     a.metrics.cut("cpu.follow")
