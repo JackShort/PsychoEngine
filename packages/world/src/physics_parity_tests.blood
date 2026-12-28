@@ -94,6 +94,55 @@ test "ccd stops fast dynamic ball at thin wall while non-ccd tunnels through" {
     assert np.translation[0u64] > 2.0f32
 }
 
+test "ccd impact uses exact margins only for participating pairs" {
+    let w = Physics.default()
+    w.config.gravity = [0.0f32, 0.0f32, 0.0f32]
+    w.config.substeps = 4u8
+    for i in 0u64..2u64 {
+        let y = 2.0f32 + i.to_f32() * 3.0f32
+        let wall = parity_box(.Static, 0.25f32, 0.6f32, 1.0f32)
+        let ball = parity_sphere(.Dynamic, 0.25f32)
+        ball.ccd = i == 1u64
+        ball.restitution = 1.0f32
+        ball.velocity = [4.0f32, 0.0f32, 0.0f32]
+        assert w.insert("wall${i}", wall, [0.504f32, y, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+        assert w.insert("ball${i}", ball, [0.0f32, y, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    }
+    assert w.step(parity_flat_terrain(), 0.0f32) is .Ok(_)
+    let .Some(ordinary) = w.pose("ball0") else { assert false; return }
+    let .Some(swept) = w.pose("ball1") else { assert false; return }
+    // At 4 m/s, impact after travelling 4 mm leaves 62.667 mm for rebound.
+    // The separate ordinary pair keeps its speculative four-substep response.
+    assert std.f32.abs(swept.translation[0u64] + 0.05866667f32) < 0.000002f32
+    assert std.f32.abs(ordinary.translation[0u64] + 0.046f32) < 0.000002f32
+}
+
+test "ccd impact transfers momentum through a joint before the substep ends" {
+    let w = Physics.default()
+    w.config.gravity = [0.0f32, 0.0f32, 0.0f32]
+    w.config.substeps = 1u8
+    let target = parity_sphere(.Dynamic, 0.25f32)
+    assert w.insert("front", target, [0.0f32, 2.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.insert("rear", target, [1.0f32, 2.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    let bar = Joint.default("front", "rear")
+    bar.kind = .Ball
+    bar.anchor_a = [0.5f32, 0.0f32, 0.0f32]
+    bar.anchor_b = [-0.5f32, 0.0f32, 0.0f32]
+    assert w.add_joint(move bar) is .Ok(_)
+    let ball = parity_sphere(.Dynamic, 0.25f32)
+    ball.ccd = true
+    ball.velocity = [120.0f32, 0.0f32, 0.0f32]
+    assert w.insert("ball", ball, [-1.5f32, 2.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.step(parity_flat_terrain(), 0.0f32) is .Ok(_)
+    let .Some(front) = w.pose("front") else { assert false; return }
+    let .Some(rear) = w.pose("rear") else { assert false; return }
+    // Three equal masses share the impulse halfway through the only substep.
+    // The rear must travel roughly one third of a metre in that same tick.
+    assert std.f32.abs(rear.translation[0u64] - 1.3333334f32) < 0.001f32
+    assert std.f32.abs(rear.translation[0u64] - front.translation[0u64] - 1.0f32) < 0.00001f32
+    assert std.f32.abs(rear.velocity[0u64] - 40.0f32) < 0.1f32
+}
+
 test "ccd parallel independent sub-islands are bit-exact across 1T, 2T, 4T, 8T" {
     let terrain = parity_flat_terrain()
     let build = || -> Physics {
