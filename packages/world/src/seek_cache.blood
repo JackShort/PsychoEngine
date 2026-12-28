@@ -13,6 +13,7 @@ pub struct SeekPoint<P> {
     state: SimState
     actors: Option<Vec<ChangedActor>>
     opening_layout: bool
+    poses: Option<PoseArchive> = .None
     plugins: P
     rules: str
     event_count: u64
@@ -75,13 +76,31 @@ priv fn same_pose_layout(now: Poses, opening: Poses) -> bool {
     true
 }
 
+/// A cache point can name the opening definitions only while they still
+/// describe the entire table. Check the public fields too. Tools can edit a
+/// body directly between ticks without going through Physics.apply.
+priv fn same_body_definitions(now: Physics, opening: Physics) -> bool {
+    if now.entries.is_empty() || now.entries.len() != opening.entries.len() ||
+        now.body_revision != opening.body_revision { return false }
+    for i in 0u64..now.entries.len() {
+        let a = now.entries[i]
+        let b = opening.entries[i]
+        if a.id != b.id || a.index != b.index || a.owner != b.owner || a.cell_owner != b.cell_owner ||
+            a.principal != b.principal || a.moments != b.moments || a.body != b.body { return false }
+    }
+    true
+}
+
 pub fn Run.cache_point<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> SeekPoint<P> {
     let actors = actor_changes(r.state.play.sdk, r.initial.play.sdk)
     let layout = same_pose_layout(r.state.play.poses, r.initial.play.poses)
-    let state = r.state.checkpoint_copy(actors is .Some(_), layout)
+    let poses: Option<PoseArchive> = if layout { r.state.play.poses.archive() } else { .None }
+    let bodies = same_body_definitions(r.state.play.physics, r.initial.play.physics)
+    let reuse = CheckpointReuse { poses: poses is .Some(_), bodies }
+    let state = r.state.checkpoint_copy(actors is .Some(_), layout, reuse)
     state.play.metrics = RuntimeMetrics.empty()
     SeekPoint {
-        state: move state, actors: move actors, opening_layout: layout,
+        state: move state, actors: move actors, opening_layout: layout, poses: move poses,
         plugins: PluginSet.copy_for_checkpoint(r.plugins)
         rules: r.module.snapshot_state_json()
         event_count: r.events.len(), receipt_count: r.receipts.len()
@@ -93,7 +112,7 @@ pub fn Run.cache_point<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> SeekPoi
 /// rows, so eviction of any other checkpoint is independent of this one.
 pub fn SeekPoint.clone_point<P: PluginSet>(sn: SeekPoint<P>) -> SeekPoint<P> {
     SeekPoint {
-        state: sn.state.clone_state(), actors: sn.actors.clone(), opening_layout: sn.opening_layout
+        state: sn.state.clone_state(), actors: sn.actors.clone(), opening_layout: sn.opening_layout, poses: sn.poses.clone()
         plugins: PluginSet.duplicate(sn.plugins), rules: sn.rules.clone()
         event_count: sn.event_count, receipt_count: sn.receipt_count
         applied_interventions: sn.applied_interventions
@@ -111,6 +130,16 @@ pub fn Run.restore_cached<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, ind
         }
         point.state.play.sdk.actors = move rows
     }
+    if !point.state.play.physics.motion_rows.is_empty() {
+        if point.state.play.physics.motion_rows.len() != r.initial.play.physics.entries.len() ||
+            point.state.play.physics.body_revision != r.initial.play.physics.body_revision {
+            return .Err("checkpoint does not fit the opening bodies")
+        }
+        point.state.play.physics.entries = r.initial.play.physics.copy_entries(true)
+        point.state.play.physics.restore_motion()
+        point.state.play.physics.prepare_reads()
+    }
+    if point.poses is .Some(saved) { point.state.play.poses.now = saved.open() }
     if point.opening_layout {
         point.state.play.poses.names = r.initial.play.poses.names.clone_map()
         point.state.play.poses.places = r.initial.play.poses.places.clone()

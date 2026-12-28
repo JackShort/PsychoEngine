@@ -105,7 +105,7 @@ function sample(mode, bodies) {
   const started = performance.now()
   const game = new Game(world, mode === 'rust' ? orders : new Uint8Array())
   const handle = game._handle
-  const job = mode === 'worker' ? e.pe_tick_begin(handle) : null
+  let job = mode === 'worker' ? e.pe_tick_begin(handle) : null
   if (mode === 'worker') assert.ok(job)
   const startupMs = performance.now() - started
   const opened = bytes()
@@ -127,12 +127,29 @@ function sample(mode, bodies) {
     }
     const final = bytes()
     assert.equal(game.tick(), warmup + count)
+    if (job) {
+      e.pe_tick_close(job)
+      job = null
+    }
+    const digest = game.digest(), ledger = hash(game.ledger())
+    const seeks = []
+    // Restore a retained boundary, an earlier tick, a non-boundary tick
+    // and the opening. Finish by replaying through the final state.
+    for (const tick of [1920, 480, 1985, 120, 0, 2000]) {
+      const start = performance.now()
+      game.seek(tick)
+      const ms = performance.now() - start
+      assert.equal(game.tick(), tick)
+      seeks.push({ tick, ms, digest: game.digest(), ledger: hash(game.ledger()) })
+    }
+    assert.equal(seeks.at(-1).digest, digest)
+    assert.equal(seeks.at(-1).ledger, ledger)
     const sorted = samples.slice().sort()
     const percentile = p => sorted[Math.ceil(count * p) - 1]
     return {
       mode, actors: 1000, bodies, warmup, count, startupMs, p50: percentile(.5), p95: percentile(.95),
       p99: percentile(.99), memoryBytes: { initial, opened, warmed, final },
-      digest: game.digest(), ledger: hash(game.ledger()), samplesMs: [...samples],
+      digest, ledger, seeks, samplesMs: [...samples],
     }
   } finally {
     if (job) e.pe_tick_close(job)
@@ -157,6 +174,10 @@ function benchmark(output) {
       if (!reference) reference = result
       assert.equal(result.digest, reference.digest, mode + ' digest, bodies ' + n)
       assert.equal(result.ledger, reference.ledger, mode + ' ledger, bodies ' + n)
+      for (const [i, seek] of result.seeks.entries()) {
+        assert.equal(seek.digest, reference.seeks[i].digest, mode + ' digest at ' + seek.tick)
+        assert.equal(seek.ledger, reference.seeks[i].ledger, mode + ' ledger at ' + seek.tick)
+      }
       report.runs.push(result)
     }
   }

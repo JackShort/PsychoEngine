@@ -1,0 +1,84 @@
+namespace world
+
+/// Replays need exact clocks and transforms even for actors which never
+/// change their appearance. Keep large optional effects and animation
+/// records only where they exist. A dense, animated cast keeps full poses.
+struct PoseArchive {
+    rows: Vec<SavedPose>
+    extras: Vec<ExtendedPose>
+}
+
+struct ExtendedPose {
+    index: u64
+    pose: ActorPose
+}
+
+struct SavedPose {
+    at: Presentation
+    visible: bool
+    clip: Option<str>
+    seconds: f32
+    tint: [f32; 3]
+    emission: f32
+    opacity: f32
+    section_mask: u32
+    sort_offset: f32
+    billboard: Option<Billboard>
+    roughness: Option<f32>
+    metallic: Option<f32>
+    wetness: Option<f32>
+    wetness_direct: Option<bool>
+    layer_blend: Option<f32>
+    layer_blend_offset: Option<f32>
+}
+
+fn Poses.archive(p: Poses) -> Option<PoseArchive> {
+    if p.now.len() < 32u64 { return .None }
+    let extra = Vec.new<u64>()
+    for i in 0u64..p.now.len() {
+        let pose = p.now[i]
+        if pose.staged is .Some(_) || pose.animation is .Some(_) || pose.light is .Some(_) || pose.emitter is .Some(_) {
+            if extra.len() >= p.now.len() / 4u64 { return .None }
+            extra.push(i)
+        }
+    }
+    let extras = Vec.with_capacity<ExtendedPose>(extra.len())
+    let rows = Vec.with_capacity<SavedPose>(p.now.len() - extra.len())
+    for i in 0u64..p.now.len() {
+        let pose = p.now[i]
+        if extras.len() < extra.len() && extra[extras.len()] == i {
+            extras.push(ExtendedPose { index: i, pose: pose.clone_pose() })
+            continue
+        }
+        rows.push(SavedPose {
+            at: pose.at, visible: pose.visible, clip: pose.clip.clone(), seconds: pose.seconds
+            tint: pose.tint, emission: pose.emission, opacity: pose.opacity, section_mask: pose.section_mask
+            sort_offset: pose.sort_offset, billboard: pose.billboard
+            roughness: pose.roughness, metallic: pose.metallic, wetness: pose.wetness, wetness_direct: pose.wetness_direct
+            layer_blend: pose.layer_blend, layer_blend_offset: pose.layer_blend_offset
+        })
+    }
+    .Some(PoseArchive { rows: move rows, extras: move extras })
+}
+
+fn PoseArchive.open(saved: PoseArchive) -> Vec<ActorPose> {
+    let n = saved.rows.len() + saved.extras.len()
+    let out = Vec.with_capacity<ActorPose>(n)
+    let extra = 0u64
+    for i in 0u64..n {
+        if extra < saved.extras.len() && saved.extras[extra].index == i {
+            out.push(saved.extras[extra].pose.clone_pose())
+            extra += 1u64
+            continue
+        }
+        let row = saved.rows[i - extra]
+        out.push(ActorPose {
+            at: row.at, visible: row.visible, clip: row.clip.clone(), seconds: row.seconds
+            tint: row.tint, emission: row.emission, opacity: row.opacity, section_mask: row.section_mask
+            sort_offset: row.sort_offset, billboard: row.billboard
+            roughness: row.roughness, metallic: row.metallic, wetness: row.wetness, wetness_direct: row.wetness_direct
+            layer_blend: row.layer_blend, layer_blend_offset: row.layer_blend_offset
+        })
+    }
+    move out
+}

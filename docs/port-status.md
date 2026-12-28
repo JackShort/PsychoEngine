@@ -76,7 +76,7 @@ node tests/e2e/city-worker.mjs "$RUST_WEB"/app-* "$VENOM_WEB"/app-* \
   --bench target/city-worker.json
 ```
 
-Each path runs twice in separate Node processes in forward and reverse order. Each measurement uses 200 warmup ticks and 1,800 timed ticks. The input has 1,000 drivers and either zero or 1,000 independent kinematic spheres. The harness verifies the complete final ledger and digest. It records raw times, binary hashes and linear memory at load, opening, warmup and completion. It measures the worker calls synchronously and excludes scheduling, graphics and the cost of a linked game program. Recheck those costs in a threaded export under active camera input.
+Each path runs twice in separate Node processes in forward and reverse order. Each measurement uses 200 warmup ticks and 1,800 timed ticks. The input has 1,000 drivers and either zero or 1,000 independent kinematic spheres. The harness verifies the complete final ledger and digest, then repeats the comparison at ticks 1,920, 480, 1,985, 120, 0 and 2,000. It records raw times, binary hashes and linear memory at load, opening, warmup and completion. It measures the worker calls synchronously and excludes scheduling, graphics and the cost of a linked game program. Recheck those costs in a threaded export under active camera input.
 
 ## Linked game setup
 
