@@ -1,0 +1,489 @@
+/// Decisions for the original single-seat interface, shared by adapters.
+/// The host reads device capabilities, presents menus and submits frames.
+namespace world
+
+priv fn shell_string(v: std.json.Value, key: str, fallback: str) -> str {
+    let name = tracked_string(v,key)
+    if name.is_empty() { fallback.clone() } else { move name }
+}
+priv fn shell_profile(env: std.json.Value, saved: str) -> str {
+    for profile in ["mobile","compact","standard","high","ultra"] { if saved == profile { return saved.clone() } }
+    if tracked_flag(env,"phone") { return "mobile" }
+    if tracked_number(env,"width") < 740.0 || tracked_number(env,"cores",5.0) <= 4.0 ||
+        (tracked_number(env,"touch") > 0.0 && tracked_number(env,"height") < 680.0) { return "compact" }
+    "standard"
+}
+priv fn shell_viewport(env: std.json.Value, saved: str) -> std.json.Value {
+    let profile = shell_profile(env,saved)
+    let compact = profile == "mobile" || profile == "compact"
+    let w = std.num.max(1.0,tracked_number(env,"width"))
+    let h = std.num.max(1.0,tracked_number(env,"height"))
+    let longer = if compact { 1280.0f64 } else { 16384.0f64 }
+    let shorter = if compact { 720.0f64 } else { 16384.0f64 }
+    let ratio = std.num.min(tracked_number(env,"dpr",1.0),std.num.min(longer/std.num.max(w,h),shorter/std.num.min(w,h)))
+    let scale = if profile == "mobile" { 0.7f64 } else if compact { 0.74f64 } else { 0.84f64 }
+    let out = std.json.object()
+    out.push("quality",tv_str(profile))
+    out.push("compact",tv_bool(compact))
+    out.push("width",tv_num(std.num.max(1.0,std.f64.floor(w*ratio+0.5))))
+    out.push("height",tv_num(std.num.max(1.0,std.f64.floor(h*ratio+0.5))))
+    out.push("scale",tv_num(scale))
+    out.push("w",tv_num(w))
+    out.push("h",tv_num(h))
+    out.finish()
+}
+priv fn shell_boot(q: std.json.Value) -> std.json.Value {
+    let env = tracked_field(q,"env")
+    let saved = tracked_field(q,"saved")
+    let defaults = std.json.object()
+    let prefs = std.json.object()
+    defaults.push("quality",tv_str("auto"))
+    let quality = if saved.get_view("quality") is .Some(.Str { value }) { value.clone() } else { "auto" }
+    prefs.push("quality",tv_str(quality))
+    let flags = ["contrast","motion","sound","captions","invertY","pointerLock"]
+    let initial = [false,tracked_flag(env,"motion"),true,true,false,false]
+    for i in 0u64..6u64 {
+        defaults.push(flags[i],tv_bool(initial[i]))
+        prefs.push(flags[i],tv_bool(tracked_flag(saved,flags[i],initial[i])))
+    }
+    let names = ["fovScale","textSize","volume","ambient","music","effects","dialogue","ui","deadzone","sensitivity"]
+    let numbers = [1.0f64,1.0,0.75,0.74,0.52,0.91,1.0,0.65,0.18,1.0]
+    for i in 0u64..10u64 {
+        defaults.push(names[i],tv_num(numbers[i]))
+        prefs.push(names[i],tv_num(tracked_number(saved,names[i],numbers[i])))
+    }
+    prefs.push("keys",std.json.object().finish())
+    let slots = std.buf.new<std.json.Value>()
+    for key in ["manual","auto","last","recovery","imported"] {
+        let slot = std.json.object()
+        slot.push("id",tv_str(key))
+        slot.push("label",tv_str(shell_slot_name(key)))
+        slot.push("stored",tv_bool(key!="imported"))
+        slots.push(slot.finish())
+    }
+    let levels = std.buf.new<std.json.Value>()
+    for row in [["volume","Master"],["music","Music"],["ambient","Ambience"],["effects","Effects"],["dialogue","Dialogue"],["ui","Interface"]] {
+        levels.push(tv_list([tv_str(row[0]),tv_str(row[1])]))
+    }
+    let out = std.json.object()
+    out.push("defaults",defaults.finish())
+    out.push("prefs",prefs.finish())
+    out.push("slots",std.json.Value.List { items: slots })
+    out.push("display",shell_viewport(env,quality))
+    out.push("levels",std.json.Value.List { items: levels })
+    out.finish()
+}
+
+priv fn shell_menu_camera(q: std.json.Value) -> std.json.Value {
+    let id = tracked_string(q,"id")
+    if id.is_empty() && q.get_view("camera") is .Some(camera) && camera.is_object() { return camera.to_owned() }
+    let .Some(.List { items }) = q.get_view("landmarks") else { return .Null }
+    let found = items.len()
+    for i in 0u64..items.len() {
+        if items[i].get_view("components") is .Some(c) && c.get_view("Camera") is .Some(cam) && cam.is_object() {
+            if found == items.len() { found = i }
+            if tracked_string(items[i],"id") == id { found = i; break }
+        }
+    }
+    if found == items.len() { return .Null }
+    let c = tracked_field(items[found],"components")
+    let camera = tracked_field(c,"Camera")
+    let out = std.json.object()
+    out.push("eye",tracked_field(tracked_field(c,"Transform"),"translation"))
+    out.push("target",tracked_field(camera,"target"))
+    out.push("fov",tracked_field(camera,"fov"))
+    out.finish()
+}
+
+priv fn shell_frame(q: std.json.Value) -> std.json.Value {
+    let phase = tracked_string(q,"phase")
+    let active = phase == "playing" || (phase == "replay" && !tracked_flag(q,"paused"))
+    let menu = phase == "menu" || phase == "loading"
+    let fps = if active { if tracked_flag(q,"compact") { 30.0f64 } else { 60.0f64 } }
+        else if menu { 30.0f64 } else { 12.0f64 }
+    let time = tracked_number(q,"now")
+    let deadline = tracked_number(q,"deadline")
+    let stamp = tracked_number(q,"stamp")
+    if deadline != 0.0 && time < deadline-0.65 { return .Null }
+    let interval = 1000.0/fps
+    let next = if deadline == 0.0 || time-deadline > interval { time+interval } else { deadline+interval }
+    let delta = if stamp == 0.0 { 0.0 } else { time-stamp }
+    let until = 1.0f64
+    if q.get_view("end") is .Some(raw) && raw.as_f64() is .Some(end) { until = (end-tracked_number(q,"tick"))/60.0 }
+    let elapsed = if active { std.num.min(0.2,std.num.min(delta*0.001,until)) } else { 0.0 }
+    let seconds = time*0.001
+    let out = std.json.object()
+    out.push("stamp",tv_num(time))
+    out.push("deadline",tv_num(next))
+    out.push("delta",tv_num(if active && delta>0.0 { delta } else { 0.0 }))
+    out.push("elapsed",tv_num(elapsed))
+    out.push("speed",tv_num(if active { 1.0 } else { 0.0 }))
+    out.push("menu",tv_bool(menu))
+    out.push("time",tv_num(seconds))
+    if menu && q.get_view("camera") is .Some(camera) && camera.is_object() {
+        let eye = tracker_vector(camera,"eye")
+        let drift = if tracked_flag(q,"motion") { 0.0 } else { std.num.clamp(tracked_number(q,"drift"),0.0,10.0) }
+        let x = eye[0]+std.f64.sin(seconds*0.21)*drift
+        let fov = tracked_number(camera,"fov")
+        if tracked_flag(q,"portrait") {
+            let scale = tracked_number(q,"portraitScale")
+            fov = std.num.min(105.0,fov*(if scale == 0.0 { 1.25 } else { scale }))
+        }
+        let lens = std.json.object()
+        lens.push("eye",tv_numbers([x,eye[1],eye[2]]))
+        lens.push("target",tracked_field(camera,"target"))
+        lens.push("fov",tv_num(fov))
+        out.push("camera",lens.finish())
+    }
+    out.finish()
+}
+
+priv fn shell_join(line: str, joint: str, item: str) -> str {
+    if item.is_empty() { return line.clone() }
+    if line.is_empty() { return item.clone() }
+    "${line}${joint}${item}"
+}
+priv fn shell_keys(q: std.json.Value) -> std.json.Value {
+    let controls = std.buf.new<std.json.Value>()
+    let pad = tracked_field(q,"names")
+    if q.get_view("bindings") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let b = items[i]
+            let name = ""
+            let other = ""
+            if b.get_view("keys") is .Some(.List { items: names }) {
+                for j in 0u64..names.len() {
+                    let shown = arcade_key_name(arcade_text(names[j]))
+                    if j == 0u64 { name = shown.clone() }
+                    else { other = shell_join(other," · ",shown) }
+                }
+            }
+            if name.is_empty() { name = "Assign" }
+            other = shell_join(other," · ",arcade_pointer(tracked_number(b,"mouse",-1.0)))
+            let axis = tracked_number(b,"axis",-1.0)
+            let button = tracked_number(b,"button",-1.0)
+            if axis >= 0.0 { other = shell_join(other," · ",if axis < 2.0 { "Left stick" } else { "Right stick" }) }
+            else if button >= 0.0 { other = shell_join(other," · ",arcade_text(arcade_element(pad,button.to_u64()))) }
+            let label = tracked_string(b,"label")
+            let row = std.json.object()
+            row.push("ref",tracked_field(b,"ref"))
+            row.push("label",tv_str(label))
+            row.push("name",tv_str(name))
+            row.push("other",tv_str(other))
+            row.push("access",tv_str("${label} · ${name}"))
+            row.push("instruction",tv_str("Press a key, tap a modifier or hold it with a key or click for ${label}."))
+            controls.push(row.finish())
+        }
+    }
+    let tips = tracked_string(q,"tips")
+    if tracked_flag(q,"look") { tips = shell_join(tips," ","Drag to look around.") }
+    let start = arcade_text(arcade_element(pad,9u64))
+    let out = std.json.object()
+    out.push("controls",std.json.Value.List { items: controls })
+    out.push("help",tv_str(shell_join(tips," ","Escape or ${start} pauses the game.")))
+    out.finish()
+}
+
+priv fn shell_keyboard(q: std.json.Value) -> std.json.Value {
+    let system = tracked_flag(q,"ctrl") || tracked_flag(q,"alt") || tracked_flag(q,"meta")
+    let repeated = tracked_flag(q,"repeat")
+    let out = std.json.object()
+    if tracked_flag(q,"capture") {
+        out.push("handled",tv_bool(true))
+        out.push("prevent",tv_bool(!system))
+        out.push("capture",tv_bool(!repeated))
+    } else if !system {
+        let key = tracked_string(q,"key")
+        let phase = tracked_string(q,"phase")
+        if key == "Escape" {
+            out.push("handled",tv_bool(true))
+            out.push("prevent",tv_bool(true))
+            out.push("back",tv_bool(!repeated))
+        } else if tracked_flag(q,"panel") { out.push("handled",tv_bool(true)) }
+        else if !tracked_flag(q,"editing") && ((key == "Enter" && phase != "playing") || (key == "Space" && phase == "replay")) {
+            out.push("handled",tv_bool(true))
+            out.push("prevent",tv_bool(true))
+            out.push("accept",tv_bool(!repeated))
+        }
+    }
+    out.finish()
+}
+
+priv fn shell_navigate(q: std.json.Value) -> str {
+    let phase = tracked_string(q,"phase")
+    let saved = tracked_flag(q,"saved")
+    match tracked_string(q,"input") {
+        "back" => {
+            if tracked_flag(q,"capture") { return "cancel" }
+            if tracked_flag(q,"panel") { return "close" }
+            if tracked_flag(q,"opening") { return "leave" }
+            if phase == "replay" { return "menu" }
+            if phase == "paused" { return "resume" }
+            if phase == "playing" { return "pause" }
+        }
+        "accept" => {
+            if tracked_flag(q,"panel") { return "" }
+            if phase == "paused" || (phase == "menu" && saved) { return "resume" }
+            if phase == "menu" || phase == "result" { return "begin" }
+            if phase == "replay" { return "playback" }
+        }
+        "recover" => {
+            if phase == "playing" || phase == "paused" { return "paused" }
+            if phase == "replay" && tracked_flag(q,"replay") { return "replay" }
+            if phase == "result" { return "result" }
+            return "menu"
+        }
+        "pause" => {
+            if phase == "replay" { return "replayPause" }
+            if phase == "playing" { return "pause" }
+        }
+        "resume" => {
+            if phase == "paused" { return "enter" }
+            if saved { return "restore" }
+        }
+        "enter" => {
+            if tracked_flag(q,"outcome") { return "result" }
+            if tracked_flag(q,"hidden") { return "pause" }
+            return "enter"
+        }
+        _ => {}
+    }
+    ""
+}
+
+priv fn shell_phase(q: std.json.Value) -> std.json.Value {
+    let phase = tracked_string(q,"phase")
+    let out = std.json.object()
+    out.push("world",tv_bool(phase == "playing" || phase == "replay"))
+    out.push("tools",tv_bool(phase == "menu" || phase == "paused" || phase == "result"))
+    out.push("transport",tv_bool(phase == "replay"))
+    out.push("playing",tv_bool(phase == "playing"))
+    out.push("close",tv_bool(phase != "recovering"))
+    out.push("clearStatus",tv_bool(tracked_string(q,"previous") != phase))
+    out.finish()
+}
+
+priv fn shell_screen(q: std.json.Value) -> std.json.Value {
+    let ui = tracked_field(q,"ui")
+    let labels = tracked_field(ui,"strings")
+    let saved = tracked_flag(q,"saved")
+    let out = std.json.object()
+    match tracked_string(q,"screen") {
+        "menu" => {
+            let phase = tracked_string(q,"phase")
+            out.push("eyebrow",tracked_field(ui,"eyebrow"))
+            out.push("heading",tracked_field(ui,"title"))
+            out.push("body",tv_str(hud_string(ui,"description",tracked_string(q,"description"))))
+            out.push("actions",if saved { tv_list([tv_str("resume"),tv_str("begin")]) } else { tv_list([tv_str("begin")]) })
+            out.push("begin",tv_str(shell_string(ui,"start",hud_string(labels,"play","Play"))))
+            out.push("resume",tv_str(hud_string(labels,"continue","Continue")))
+            out.push("primary",tv_bool(!saved))
+            out.push("restart",tv_bool(phase == "paused" || phase == "replay" || phase == "result"))
+        }
+        "pause" => {
+            out.push("eyebrow",tracked_field(q,"name"))
+            out.push("heading",tv_str(hud_string(labels,"paused","Paused")))
+            out.push("body",tv_str(shell_string(ui,"tips",tracked_string(q,"description"))))
+            out.push("resume",tv_str(hud_string(labels,"resume","Resume")))
+            out.push("actions",tv_list([tv_str("resume"),tv_str("save"),tv_str("restart"),tv_str("home")]))
+            out.push("focus",tv_str("resume"))
+            out.push("save",tv_bool(tracked_number(q,"tick")>0.0))
+        }
+        "result" => {
+            let outcome = tracked_field(q,"outcome")
+            let heading = if tracked_number(outcome,"winner",-1.0) == 0.0 {
+                shell_string(ui,"win",hud_string(labels,"won","Complete"))
+            } else { shell_string(ui,"lose",hud_string(labels,"lost","Game over")) }
+            let reason = tracked_string(outcome,"reason").replace("_"," ")
+            out.push("eyebrow",tracked_field(q,"name"))
+            out.push("heading",tv_str(heading))
+            out.push("body",tv_str(shell_string(q,"result",reason)))
+            out.push("begin",tv_str(hud_string(labels,"again","Play again")))
+            out.push("primary",tv_bool(true))
+            out.push("actions",tv_list([tv_str("begin"),tv_str("home")]))
+            out.push("focus",tv_str("begin"))
+        }
+        _ => return .Null
+    }
+    out.finish()
+}
+
+priv fn shell_slot_name(slot: str) -> str {
+    match slot {
+        "manual" => "Saved game"
+        "auto" => "Autosave"
+        "last" => "Last run"
+        "recovery" => "Recovery"
+        "imported" => "Imported file"
+        _ => ""
+    }
+}
+
+priv fn shell_records(q: std.json.Value) -> std.json.Value {
+    let rows = std.buf.new<std.json.Value>()
+    let latest = std.json.Value.Null
+    let resume = std.json.Value.Null
+    let other_saves = false
+    for key in ["items","foreign"] {
+        let .Some(.List { items }) = q.get_view(key) else { continue }
+        let foreign = key == "foreign"
+        if foreign && items.len()>0u64 { other_saves = true }
+        let order = Vec.new<u64>()
+        for i in 0u64..items.len() {
+            order.push(i)
+            if foreign { continue }
+            let j = i
+            let when = tracked_number(items[i],"date")
+            while j>0u64 && tracked_number(items[order[j-1u64]],"date") < when {
+                order[j] = order[j-1u64]
+                j -= 1u64
+            }
+            order[j] = i
+        }
+        if !foreign && !order.is_empty() { latest = std.json.Value.from_u64(order[0u64]) }
+        for pos in 0u64..order.len() {
+            let i = order[pos]
+            let item = items[i]
+            let slot = tracked_string(item,"slot")
+            let invalid = tracked_flag(item,"invalid")
+            let allowed = !tracked_flag(item,"ended") && !invalid
+            if resume is .Null && allowed && slot != "last" && slot != "imported" {
+                let choice = std.json.object()
+                choice.push("index",std.json.Value.from_u64(i))
+                choice.push("foreign",tv_bool(foreign))
+                resume = choice.finish()
+            }
+            let explanation = if invalid && (foreign || tracked_flag(item,"other")) { "From another version of this game. It does not fit this one." }
+                else if invalid { "Cannot restore this recording." }
+                else if foreign { "From another version of this game." } else { "" }
+            let name = shell_slot_name(slot)
+            let row = std.json.object()
+            row.push("index",std.json.Value.from_u64(i))
+            row.push("foreign",tv_bool(foreign))
+            row.push("slot",tv_str(if foreign { "other" } else { slot.clone() }))
+            row.push("label",tv_str(if name.is_empty() { slot.clone() } else { name.clone() }))
+            row.push("description",tv_str(explanation))
+            row.push("resume",tv_bool(allowed))
+            row.push("replay",tv_bool(!foreign && tracked_number(item,"ticks")>0.0 && !invalid))
+            rows.push(row.finish())
+        }
+    }
+    let out = std.json.object()
+    out.push("latest",latest)
+    out.push("resume",resume)
+    out.push("rows",std.json.Value.List { items: rows })
+    out.push("tell",tv_bool(!tracked_flag(q,"told") && other_saves && tracked_string(q,"phase") == "menu" && (resume is .Null)))
+    out.finish()
+}
+
+priv fn shell_foreign(q: std.json.Value) -> std.json.Value {
+    let parts = tracked_string(q,"key").split(".")
+    if parts.len() != 2u64 || parts[0] == tracked_string(q,"simulation") || shell_slot_name(parts[1]).is_empty()
+        || !tracked_flag(q,"record") || !tracked_flag(q,"validDate") { return .Null }
+    if q.get_view("previous") is .Some(prev) && prev.as_f64() is .Some(n) && n >= tracked_number(q,"date") { return .Null }
+    let out = std.json.object()
+    out.push("from",tv_str(parts[0]))
+    out.push("slot",tv_str(parts[1]))
+    out.finish()
+}
+priv fn shell_status(q: std.json.Value) -> std.json.Value {
+    let phase = tracked_string(q,"phase")
+    let playing = phase == "playing"
+    let active = playing || (phase == "replay" && !tracked_flag(q,"paused"))
+    let sync = tracked_flag(q,"all")
+    let ended = playing && tracked_flag(q,"ended")
+    let out = std.json.object()
+    out.push("jump",tv_bool(sync))
+    out.push("update",tv_bool(!tracked_flag(q,"busy") && (playing || phase == "replay")))
+    out.push("sound",tv_bool(!sync && active))
+    out.push("haptics",tv_bool(playing && !tracked_flag(q,"hidden")))
+    out.push("result",tv_bool(ended))
+    out.push("autosave",tv_bool(playing && !ended && tracked_number(q,"tick")-tracked_number(q,"last") >= 1800.0))
+    out.finish()
+}
+fn arcade_shell(q: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    match tracked_string(q,"request") {
+        "boot" => return shell_boot(q)
+        "viewport" => return shell_viewport(tracked_field(q,"env"),tracked_string(q,"quality"))
+        "camera" => return shell_menu_camera(q)
+        "frame" => return shell_frame(q)
+        "keys" => return shell_keys(q)
+        "keyboard" => return shell_keyboard(q)
+        "navigate" => return tv_str(shell_navigate(q))
+        "phase" => return shell_phase(q)
+        "screen" => return shell_screen(q)
+        "records" => return shell_records(q)
+        "foreign" => return shell_foreign(q)
+        "status" => return shell_status(q)
+        "record" => {
+            let ticks = tracked_number(q,"ticks",-1.0)
+            return tv_bool(tracked_string(q,"simulation") == tracked_string(q,"expected") && ticks>=0.0 && std.f64.trunc(ticks)==ticks)
+        }
+        "saved" => {
+            let slot = tracked_string(q,"slot")
+            let saved = tracked_flag(q,"saved")
+            out.push("removeAuto",tv_bool(slot == "last" && saved && tracked_number(q,"auto")<=tracked_number(q,"date")))
+            out.push("notice",tv_str(if slot != "manual" { "" } else if saved { "Game saved" } else { "Storage unavailable. Download the save before leaving." }))
+        }
+        "readSlot" => return tv_bool(tracked_flag(q,"fallback") && (!tracked_flag(q,"persistent") || tracked_number(q,"date")>tracked_number(q,"previous")))
+        "file" => return tv_bool(tracked_number(q,"size")<=134217728.0)
+        "turnBack" => return tv_bool(tracked_flag(q,"opening") && (!tracked_flag(q,"pointer") || tracked_number(q,"since")>=400.0))
+        "start" => {
+            if !tracked_flag(q,"ready") || tracked_flag(q,"busy") { return .Null }
+            let saved = tracked_flag(q,"item")
+            let watch = tracked_flag(q,"watch")
+            out.push("heading",tv_str(if !saved { "Starting" } else if watch { "Opening replay" } else { "Restoring game" }))
+            out.push("lock",tv_bool(!watch))
+            out.push("restore",tv_bool(saved))
+        }
+        "seek" => return tv_num(std.num.min(std.num.max(0.0,std.f64.floor(tracked_number(q,"tick")+0.5)),tracked_number(q,"end")))
+        "time" => {
+            let tick = tracked_number(q,"tick")
+            let end = tracked_number(q,"end")
+            out.push("elapsed",tv_num(std.f64.floor(tick/60.0)))
+            out.push("duration",tv_num(std.f64.floor(end/60.0)))
+            out.push("done",tv_bool(tick>=end))
+        }
+        "playback" => {
+            let paused = tracked_flag(q,"paused")
+            out.push("icon",tv_str(if paused { "play" } else { "pause" }))
+            out.push("label",tv_str(if paused { "Play replay" } else { "Pause replay" }))
+            out.push("sound",tv_str(if paused { "paused" } else { "replay" }))
+        }
+        "settings" => {
+            let sound = tracked_flag(q,"sound")
+            out.push("font",tv_num(16.0*tracked_number(q,"size")))
+            out.push("motion",tv_str(if tracked_flag(q,"motion") { "reduced" } else { "normal" }))
+            out.push("icon",tv_str(if sound { "audio" } else { "muted" }))
+            out.push("label",tv_str(if sound { "Mute sound" } else { "Enable sound" }))
+        }
+        "title" => {
+            let width = tracked_number(q,"width")*(if tracked_flag(q,"bold") { 0.94 } else { 0.985 })
+            let longest = tracked_number(q,"longest")
+            if longest <= width || longest <= 0.0 { return .Null }
+            return tv_num(std.num.max(26.0,std.f64.floor(tracked_number(q,"base")*width/longest)))
+        }
+        "load" => {
+            let amount = tracked_number(q,"amount")
+            if tracked_flag(q,"slow") { return tv_str(tracked_string(q,"caption")) }
+            return tv_str(if amount < 0.4 { "Loading assets" } else if amount < 0.6 { "Preparing the simulation" } else { "Preparing lighting" })
+        }
+        _ => return .Null
+    }
+    out.finish()
+}
+
+test "arcade shell holds late frames and chooses recent resume" {
+    let env = std.json.Value.parse("{\"request\":\"boot\",\"env\":{\"motion\":true,\"width\":1430,\"height\":880,\"dpr\":2,\"cores\":4},\"saved\":{\"volume\":0.35,\"motion\":12}}") catch { _ => { assert false; return } }
+    let boot = arcade_shell(env)
+    assert tracked_flag(tracked_field(boot,"prefs"),"motion")
+    assert tracked_number(tracked_field(boot,"prefs"),"volume") == 0.35
+    assert tracked_string(tracked_field(boot,"display"),"quality") == "compact"
+    let frame = std.json.Value.parse("{\"request\":\"frame\",\"phase\":\"menu\",\"deadline\":100,\"now\":99}") catch { _ => { assert false; return } }
+    assert arcade_shell(frame) is .Null
+    let records = std.json.Value.parse("{\"request\":\"records\",\"items\":[{\"slot\":\"last\",\"date\":9},{\"slot\":\"auto\",\"date\":1},{\"slot\":\"manual\",\"date\":8}]}") catch { _ => { assert false; return } }
+    let r = arcade_shell(records)
+    assert tracked_number(tracked_field(r,"resume"),"index") == 2.0
+    assert tracked_string(arcade_element(tracked_field(r,"rows"),0u64),"slot") == "last"
+}

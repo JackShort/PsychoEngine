@@ -78,5 +78,45 @@ for(const [value,decimals]of [[.15,1],[-2.55,1],[2.675,2],[1.125,2],[9.999,2]]){
   const row=hud('state',{stats:[{value,decimals}]}).stats[0].row
   assert.equal(row.display,value.toFixed(decimals))
 }
+const plan=(request,fields)=>ask('shell',{request,...fields})
+const boot=plan('boot',{env:{width:1280,height:780,cores:4,dpr:2,motion:true},saved:{volume:.35,motion:42}})
+assert.equal(boot.display.quality,'compact')
+assert.equal(boot.display.width,1182)
+assert.equal(boot.prefs.volume,.35)
+assert(boot.prefs.motion)
+const frame={phase:'menu',now:100,deadline:100,camera:{eye:[1,2,3],target:[0,0,0],fov:90},portrait:true}
+assert.equal(plan('frame',frame).camera.fov,105)
+assert.equal(plan('frame',{...frame,now:99}),null)
+assert.equal(plan('frame',{phase:'replay',tick:49,end:50,stamp:10,now:200}).elapsed,1/60)
+assert.equal(plan('navigate',{input:'accept',phase:'menu',saved:true}),'resume')
+assert.equal(plan('navigate',{input:'back',phase:'starting',opening:true}),'leave')
+assert.equal(plan('turnBack',{opening:true,pointer:true,since:100}),false)
+assert.equal(plan('turnBack',{opening:true,pointer:true,since:400}),true)
+assert.equal(plan('turnBack',{opening:true,pointer:false,since:0}),true)
+assert.equal(plan('turnBack',{opening:false,pointer:false,since:0}),false)
+const items=[{slot:'last',date:9},{slot:'auto',date:1},{slot:'manual',date:8}]
+assert.equal(plan('records',{items}).resume.index,2)
+// A live page no longer awaiting restore must let that worker discard its slices.
+const page=readFileSync(new URL('../../web/arcade.mjs',import.meta.url),'utf8')
+const cut=(a,b)=>page.slice(page.indexOf(a),page.indexOf(b,page.indexOf(a)))
+const check=(operation,press)=>{
+  const posted=[]
+  const run=Function('plan','operation','post','screen','show','phase','tellForeign','comeBack','now',`
+    let replay,cut,left,shown=0
+    ${cut('function menu(){','function pause(){')}
+    ${cut('function turnBack(e){','function comeBack(')}
+    if(${press===null})menu()
+    else turnBack(${press==='escape'?'undefined':'{}'})
+    return operation
+  `)
+  const current=run(plan,operation,msg=>posted.push(msg),()=>({}),()=>{},()=>{},()=>{},()=>{},()=>press)
+  return {current,posted}
+}
+const save={id:'open-1',item:{record:''},previous:'menu'}
+assert.deepEqual(check(save,null),{current:null,posted:['leaveSave']})
+assert.deepEqual(check({id:'new'},null),{current:null,posted:[]})
+assert.deepEqual(check(save,100),{current:save,posted:[]})
+assert.deepEqual(check(save,400),{current:null,posted:['leaveSave']})
+assert.deepEqual(check(save,'escape'),{current:null,posted:['leaveSave']})
 rules.free()
 console.log('PASS single-seat bindings, analog motion, menu buttons and HUD')
