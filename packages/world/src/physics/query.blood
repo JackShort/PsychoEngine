@@ -644,14 +644,14 @@ fn QueryIndex.none(w: Physics) -> QueryIndex {
 /// more expensive than scanning a single compact leaf for the whole burst.
 /// Use existing trees directly when available, and partition large worlds
 /// immediately. This index must not outlive the script's frozen scene.
-fn Physics.scene_index(w: Physics) -> QueryIndex {
+fn Physics.scene_index(w: Physics, mask: u32) -> QueryIndex {
     if w.fixed_bvh_valid || w.len() > 2048u64 { return w.query_index() }
     let x = QueryIndex.none(w)
     x.trees = true
     let items = Vec.with_capacity<QueryBvhItem>(w.entries.len())
     for i in 0u64..w.entries.len() {
         let e = w.entries[i]
-        if !e.pose.enabled { continue }
+        if !e.pose.enabled || (e.body.layer & mask) == 0u32 { continue }
         items.push(QueryBvhItem { bounds: e.bounds_in(w.config.plane), entry_idx: i.to_u32() })
     }
     if !items.is_empty() {
@@ -1012,6 +1012,14 @@ priv fn QueryIndex.query_core(
         .None => match filter.subtick { .Some(s) => s.to_f64() < 1.0, .None => false }
     }
     if !regions_active && !use_subtick {
+        // first and find use the same distance, penetration and id order.
+        // A single result never needs the full sorted intermediate list.
+        if filter.limit == 1u64 {
+            if x.first(w, terrain, a) is .Some(hit) {
+                return .Ok([hit.hit(w.entries.view_of(), terrain, w.config.terrain_surface)])
+            }
+            return .Ok([])
+        }
         let found = x.find(w, terrain, a)
         found.truncate(filter.limit)
         let hits = Vec.with_capacity<Hit>(found.len())
