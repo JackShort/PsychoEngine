@@ -64,7 +64,9 @@ pub fn PieceStore.put(mut ps: PieceStore, tree_json: str) -> str {
         chunk_ids.push(empty_d)
     } else {
         while offset < n {
-            let end = if offset + PIECE_CHUNK_BYTES < n { offset + PIECE_CHUNK_BYTES } else { n }
+            // Chunks are stored as strings. A byte cut through a scalar would
+            // insert replacement characters and invalidate the tree digest.
+            let end = std.bytes.utf8_safe_prefix_len(b, offset + PIECE_CHUNK_BYTES)
             let part = std.text.from_utf8_lossy(b[offset..end])
             let cid = pe_codec.digest_str(part)
             if !ps.chunks.contains(cid) {
@@ -84,7 +86,8 @@ pub fn PieceStore.get(ps: PieceStore, digest: str) -> Result<str, EngineFault> {
     let .Some(chunk_ids) = ps.manifests.get_view(digest) else {
         return .Err(EngineFault.new("store_missing", "unknown tree digest '${digest}'"))
     }
-    let out = std.bytes.Bytes.with_capacity(2048u64)
+    let size = match ps.sizes.get_view(digest) { .Some(n) => n.to_owned(), .None => 0u64 }
+    let out = std.bytes.Bytes.with_capacity(size)
     for i in 0u64..chunk_ids.len() {
         let cid = chunk_ids[i]
         let .Some(part) = ps.chunks.get_view(cid) else {
@@ -1648,4 +1651,24 @@ pub fn ProjectStore.load_from_disk(root: str) -> Result<ProjectStore, EngineFaul
         }
     }
     .Ok(move st)
+}
+
+test "revision pieces preserve Unicode across every interior UTF-8 cut" {
+    let store = PieceStore.new()
+    for scalar in ["é", "…", "🪐"] {
+        for split in 1u64..scalar.len() {
+            let tree = std.bytes.Bytes.with_capacity(PIECE_CHUNK_BYTES * 3u64)
+            for _ in 0u64..(PIECE_CHUNK_BYTES - split) { tree.push_byte(97u8) }
+            tree.push_str(scalar)
+            for _ in 0u64..(PIECE_CHUNK_BYTES - scalar.len() - split) { tree.push_byte(98u8) }
+            tree.push_str(scalar)
+            tree.push_str("tail")
+            let original = tree.into_str_lossy()
+            let digest = store.put(original)
+            assert store.get(digest) is .Ok(actual) && actual == original
+            let count = store.unique_chunks()
+            assert store.put(original) == digest && store.unique_chunks() == count
+            assert store.clone_store().get(digest) is .Ok(again) && again == original
+        }
+    }
 }
