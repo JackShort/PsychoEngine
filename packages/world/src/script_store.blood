@@ -39,6 +39,7 @@ pub struct InstanceRow {
     pub enabled: bool
     pub started: bool
     pub active: bool
+    pub reload: Option<u32> = .None
 }
 
 pub struct ScriptStore {
@@ -55,6 +56,7 @@ pub struct ScriptStore {
     /// Those of an owner stand together.
     pub results: Vec<KeptResult>
     pub serial: u32
+    pub reload: Option<u32> = .None
 }
 
 pub fn ScriptStore.empty() -> ScriptStore {
@@ -103,7 +105,7 @@ pub fn ScriptStore.clone_store(s: ScriptStore) -> ScriptStore {
             for m in s.queue
         ]
         results: [KeptResult { owner: r.owner, key: r.key.clone(), data: r.data.clone() } for r in s.results]
-        serial: s.serial
+        serial: s.serial, reload: s.reload
     }
 }
 
@@ -224,7 +226,7 @@ pub fn ScriptStore.write(s: ScriptStore, plan: ScriptPlan, states: [(str, str)],
             out.push_str(states[b].0)
             out.push_str(",\"enabled\":${r.enabled},\"streams\":")
             out.push_str(states[b].1)
-            out.push_str(",\"started\":${r.started},\"active\":${r.active},\"reload\":null}")
+            out.push_str(",\"started\":${r.started},\"active\":${r.active},\"reload\":${saved_reload(r.reload)}}")
         }
         out.push_str("}}")
     }
@@ -234,15 +236,28 @@ pub fn ScriptStore.write(s: ScriptStore, plan: ScriptPlan, states: [(str, str)],
         if k > 0u64 { out.push_str(",") }
         out.push_str("${std.json.encode(plan.actors[i].id)}:${s.generations[i]}")
     }
-    out.push_str("},\"timers\":[")
-    for k in 0u64..s.timers.len() {
-        let t = s.timers[k]
+    out.push_str("},\"timers\":{")
+    // Timers use numeric owners for live lookup. Save in the byte order
+    // of the complete owner/key string, including the world owner.
+    let slots = Vec.with_capacity<str>(s.timers.len())
+    let order = Vec.with_capacity<u64>(s.timers.len())
+    for i in 0u64..s.timers.len() {
+        let t = s.timers[i]
+        slots.push("${plan.owner_name(t.owner)}/${t.key}")
+        order.push(i)
+    }
+    if order.len() > 1u64 {
+        order.sort_by({ a: u64, b: u64 => pe_codec.cmp_str_bytes(slots[a], slots[b]) })
+    }
+    for k in 0u64..order.len() {
+        let t = s.timers[order[k]]
         if k > 0u64 { out.push_str(",") }
+        out.push_str("${std.json.encode(slots[order[k]])}:")
         out.push_str("{\"owner\":${std.json.encode(plan.owner_name(t.owner))},\"key\":${std.json.encode(t.key)},\"due\":${t.due},\"interval\":${t.interval},\"data\":")
         out.push_str(t.data)
         out.push_str("}")
     }
-    out.push_str("],\"queue\":[")
+    out.push_str("},\"queue\":[")
     for k in 0u64..s.queue.len() {
         let m = s.queue[k]
         if k > 0u64 { out.push_str(",") }
@@ -254,15 +269,38 @@ pub fn ScriptStore.write(s: ScriptStore, plan: ScriptPlan, states: [(str, str)],
     }
     out.push_str("],\"streams\":")
     out.push_str(streams)
-    out.push_str(",\"results\":[")
-    for k in 0u64..s.results.len() {
-        let r = s.results[k]
-        if k > 0u64 { out.push_str(",") }
-        out.push_str("{\"owner\":${std.json.encode(plan.owner_name(r.owner))},\"key\":${std.json.encode(r.key)},\"data\":")
-        out.push_str(r.data)
-        out.push_str("}")
+    out.push_str(",\"results\":{")
+    // Runtime answers are compact rows. Keep their representation in the
+    // guest and group by owner only on the checkpoint boundary.
+    let names = Vec.with_capacity<str>(s.results.len())
+    let rows = Vec.with_capacity<u64>(s.results.len())
+    for i in 0u64..s.results.len() {
+        names.push(plan.owner_name(s.results[i].owner))
+        rows.push(i)
     }
-    out.push_str("],\"serial\":${s.serial}}")
+    if rows.len() > 1u64 {
+        rows.sort_by(|a: u64, b: u64| -> Ordering {
+            let same = s.results[a].owner == s.results[b].owner
+            // serde_json::Value retains the request order within each owner.
+            if same { a.cmp(b) }
+            else { pe_codec.cmp_str_bytes(names[a], names[b]) }
+        })
+    }
+    for k in 0u64..rows.len() {
+        let r = s.results[rows[k]]
+        if k == 0u64 || s.results[rows[k - 1u64]].owner != r.owner {
+            if k > 0u64 { out.push_str("},") }
+            out.push_str("${std.json.encode(names[rows[k]])}:{")
+        } else { out.push_str(",") }
+        out.push_str("${std.json.encode(r.key)}:")
+        out.push_str(r.data)
+    }
+    if !rows.is_empty() { out.push_str("}") }
+    out.push_str("},\"serial\":${s.serial},\"reload\":${saved_reload(s.reload)}}")
+}
+
+priv fn saved_reload(value: Option<u32>) -> str {
+    match value { .Some(n) => "${n}", .None => "null" }
 }
 
 /// An actor as the log and a save name it.
@@ -289,6 +327,7 @@ pub fn ScriptStore.read(plan: ScriptPlan, move v: std.json.Value) -> Result<Save
         let f = move open
         s.version = f.count("version", 1u32)
         s.serial = f.count("serial", 0u32)
+        s.reload = f.maybe_count_u32("reload")
         for g in f.members("generations") {
             let .Some(i) = plan.names.get_cloned(g.0) else { wrong = "the save has the actor ${g.0}, which the game does not have"; continue }
             s.generations[i.to_u64()] = (g.1.as_u64() ?? 0u64).to_u32()
@@ -298,9 +337,8 @@ pub fn ScriptStore.read(plan: ScriptPlan, move v: std.json.Value) -> Result<Save
             s.live[i.to_u64()] = true
             if read_member(plan, i, m.1, mut s, mut states) is .Some(e) { wrong = move e }
         }
-        for t in f.list("timers") {
-            let .Some(owner) = plan.owner_named(text_in(t, "owner")) else { wrong = "a timer of an unknown owner"; continue }
-            s.timers.push(KeptTimer { owner, key: text_in(t, "key"), due: count_in(t, "due"), interval: count_in(t, "interval"), data: raw_in(t, "data") })
+        if f.take("timers") is .Some(timers) {
+            if read_timers(plan, move timers, mut s) is .Some(e) { wrong = move e }
         }
         for m in f.list("queue") {
             let source = plan.owner_named(text_in(m, "source")) ?? OWNER_WORLD
@@ -311,9 +349,8 @@ pub fn ScriptStore.read(plan: ScriptPlan, move v: std.json.Value) -> Result<Save
             }
             s.queue.push(KeptMessage { tick: count_in(m, "tick"), sequence: count_in(m, "sequence"), source, sender, target, name: text_in(m, "name"), data: raw_in(m, "data") })
         }
-        for r in f.list("results") {
-            let .Some(owner) = plan.owner_named(text_in(r, "owner")) else { wrong = "an answer for an unknown owner"; continue }
-            s.results.push(KeptResult { owner, key: text_in(r, "key"), data: raw_in(r, "data") })
+        if f.take("results") is .Some(results) {
+            if read_results(plan, move results, mut s) is .Some(e) { wrong = move e }
         }
         if f.maybe("streams") is .Some(x) { streams = json_text(x) }
         f.end([], mut issues)
@@ -321,6 +358,66 @@ pub fn ScriptStore.read(plan: ScriptPlan, move v: std.json.Value) -> Result<Save
     if issues.len() > 0u64 { return .Err("${issues[0].path}: ${issues[0].message}") }
     if wrong.len() > 0u64 { return .Err(wrong) }
     .Ok(SavedScripts { store: move s, states, streams })
+}
+
+/// Old Venom checkpoints stored lists of rows. Accept those on read and
+/// always write the same maps as the Rust player, in serialized key order.
+priv fn read_timer(plan: ScriptPlan, slot: Option<str>, t: std.json.Value, mut s: ScriptStore) -> Option<str> {
+    let name = text_in(t, "owner")
+    let .Some(owner) = plan.owner_named(name) else { return .Some("a timer of an unknown owner") }
+    let key = text_in(t, "key")
+    if slot is .Some(id) && id != "${name}/${key}" { return .Some("a timer with a mismatched owner or key") }
+    s.timers.push(KeptTimer { owner, key: move key, due: count_in(t, "due"), interval: count_in(t, "interval"), data: raw_in(t, "data") })
+    .None
+}
+
+priv fn read_timers(plan: ScriptPlan, move v: std.json.Value, mut s: ScriptStore) -> Option<str> {
+    match move v {
+        .List { items } => {
+            for i in 0u64..items.len() { if read_timer(plan, .None, items[i], mut s) is .Some(e) { return .Some(move e) } }
+        }
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if read_timer(plan, .Some(keys[i].clone()), values[i], mut s) is .Some(e) { return .Some(move e) }
+            }
+        }
+        _ => return .Some("timers must be a map or a list")
+    }
+    // timer_place does a binary search by numeric owner, not by slot.
+    if s.timers.len() > 1u64 {
+        s.timers.sort_by(|a: KeptTimer, b: KeptTimer| -> Ordering {
+            if a.owner != b.owner { a.owner.cmp(b.owner) } else { pe_codec.cmp_str_bytes(a.key, b.key) }
+        })
+        for i in 1u64..s.timers.len() {
+            if s.timers[i - 1u64].owner == s.timers[i].owner && s.timers[i - 1u64].key == s.timers[i].key {
+                return .Some("a duplicate timer in the save")
+            }
+        }
+    }
+    .None
+}
+
+priv fn read_results(plan: ScriptPlan, move v: std.json.Value, mut s: ScriptStore) -> Option<str> {
+    match move v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let r = items[i]
+                let .Some(owner) = plan.owner_named(text_in(r, "owner")) else { return .Some("an answer for an unknown owner") }
+                s.results.push(KeptResult { owner, key: text_in(r, "key"), data: raw_in(r, "data") })
+            }
+        }
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let .Some(owner) = plan.owner_named(keys[i]) else { return .Some("an answer for an unknown owner") }
+                let .Object { keys: names, values: answers } = values[i] else { return .Some("expected answers by query key") }
+                for k in 0u64..names.len() {
+                    s.results.push(KeptResult { owner, key: names[k].clone(), data: json_text(answers[k]) })
+                }
+            }
+        }
+        _ => return .Some("results must be a map or a list")
+    }
+    .None
 }
 
 priv fn read_member(plan: ScriptPlan, actor: u32, v: std.json.Value, mut s: ScriptStore, mut states: Vec<(str, str)>) -> Option<str> {
@@ -338,6 +435,11 @@ priv fn read_member(plan: ScriptPlan, actor: u32, v: std.json.Value, mut s: Scri
         let .Some(x) = bindings.get_view(p.key) else { return .Some("${p.owner} is not in the save") }
         if text_in(x, "module") != plan.config.modules[p.module.to_u64() - 1u64].name { return .Some("${p.owner} is another behavior in the save") }
         s.instances[b] = InstanceRow { version: count_in(x, "version"), enabled: flag_in(x, "enabled"), started: flag_in(x, "started"), active: flag_in(x, "active") }
+        if x.get_view("reload") is .Some(value) && !value.is_null() {
+            let .Some(n) = value.as_u64() else { return .Some("invalid reload version") }
+            if n > 4294967295u64 { return .Some("invalid reload version") }
+            s.instances[b].reload = .Some(n.to_u32())
+        }
         states[b] = (raw_in(x, "state"), raw_in(x, "streams"))
     }
     .None

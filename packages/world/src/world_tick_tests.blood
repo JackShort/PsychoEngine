@@ -967,3 +967,42 @@ test "scripted_run_live_cast_named_sound_progress_spawn_and_weather_transition" 
     fbox.add_point(pe_math.DVec3.new(1.0, 2.0, 1.0))
     std.test.assert_eq("framing center y", fbox.center().y, 1.0f64)
 }
+
+test "Typed SDK restores Rust storage and legacy rows with timers, streams, owner queries and reload state" {
+    let project = arcade_bound_program_project()
+    let .Ok(plan) = ScriptPlan.from_project_full(project) else { assert false; return }
+    // Round-tripped through world::sdk::Storage. Owner maps are sorted,
+    // but the query object for world preserves insertion order (z, a).
+    let input = provide { std.sys.SystemFs } {
+        std.sys.Fs.read_text("tests/fixtures/sdk-storage.json") catch { _ => "" }
+    }
+    let reference = input.trim()
+    assert !reference.is_empty()
+    let .Ok(value) = json_parse(reference) else { assert false; return }
+    let .Ok(saved) = ScriptStore.read(plan, move value) else { assert false; return }
+    assert saved.store.timers.len() == 2u64 && saved.store.timers[0u64].owner == OWNER_WORLD
+    assert saved.store.timers[1u64].due == 3u32 && saved.store.results.len() == 3u64
+    assert saved.store.reload == .Some(2u32) && saved.store.instances[0u64].reload == .Some(3u32)
+    let bytes = std.bytes.Bytes.new()
+    saved.store.write(plan, saved.states, saved.streams, mut bytes)
+    std.test.assert_eq("Rust storage", std.text.from_utf8_lossy(bytes.view_of()), reference)
+    let copy = saved.store.clone_store()
+    assert copy.reload == .Some(2u32) && copy.drop_timer(1u32, "wake")
+    assert copy.drop_timer(OWNER_WORLD, "flare") && copy.timers.is_empty()
+    let bad = reference.replace("sled/m/wake", "world/wake")
+    let .Ok(wrong) = json_parse(bad) else { assert false; return }
+    assert ScriptStore.read(plan, move wrong) is .Err(_)
+    let legacy = r##"{
+        "version":1, "generations":{}, "members":{},
+        "timers":[{"owner":"world","key":"flare","due":11,"interval":0,"data":{"amount":2}}],
+        "queue":[], "streams":{}, "serial":0,
+        "results":[{"owner":"world","key":"z","data":42}]
+    }"##
+    let .Ok(old) = json_parse(legacy) else { assert false; return }
+    let .Ok(recovered) = ScriptStore.read(plan, move old) else { assert false; return }
+    let upgraded = std.bytes.Bytes.new()
+    recovered.store.write(plan, recovered.states, recovered.streams, mut upgraded)
+    let text = std.text.from_utf8_lossy(upgraded.view_of())
+    assert text.contains(r#""timers":{"world/flare":{"owner":"world""#)
+    assert text.contains(r#""results":{"world":{"z":42}},"serial":0,"reload":null"#)
+}
