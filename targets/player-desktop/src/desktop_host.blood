@@ -829,7 +829,7 @@ pub fn build_inspect_json(
     report: pe_render.PainterPoolReport,
     pools: DesktopPoolControl,
     presented_views: [[u32; 4]],
-    presentation_sim: (u64, u64),
+    presentation_stage: [pe_stage.RunningScene],
     gfx_extra: DesktopGraphicsExtra,
     devices: DeviceInput,
     hold: MouseHold,
@@ -937,11 +937,9 @@ pub fn build_inspect_json(
     let ray_path_val = std.json.Value.parse(backend.ray_choice.report()) catch { _ => std.json.Value.Null }
     dev_gpu.push("rayQueryPath", ray_path_val)
 
-    let pres_sim = std.json.object()
-    pres_sim.push("activeCloth", interface.j_u64(presentation_sim.0))
-    pres_sim.push("activeGrooms", interface.j_u64(presentation_sim.1))
-    pres_sim.push("clothCount", interface.j_u64(presentation_sim.0))
-    pres_sim.push("groomCount", interface.j_u64(presentation_sim.1))
+    // Only an explicit inspection needs the full report. Retain the
+    // distinction between assigned garments and those visible this frame.
+    let pres_sim = pe_stage.presentation_report(presentation_stage)
     let visuals_obj = std.json.object()
     if gfx_extra.visuals is .Object { keys, values } {
         for i in 0u64..keys.len() { visuals_obj.push(keys[i], values[i].clone()) }
@@ -951,7 +949,8 @@ pub fn build_inspect_json(
         .None => visuals_obj.push("refinement", std.json.Value.Null)
     }
     let geo_obj = std.json.object()
-    geo_obj.push("presentationSim", pres_sim.finish())
+    visuals_obj.push("presentationSim", pres_sim.clone())
+    geo_obj.push("presentationSim", pres_sim)
     geo_obj.push("visuals", visuals_obj.finish())
     if gfx_extra.placements is .Object { keys, values } {
         for i in 0u64..keys.len() { geo_obj.push(keys[i], values[i].clone()) }
@@ -1225,7 +1224,7 @@ pub fn step_desktop_script(
     pool_report: pe_render.PainterPoolReport,
     mut pools: DesktopPoolControl,
     presented_views: [[u32; 4]],
-    presentation_sim: (u64, u64),
+    presentation_stage: [pe_stage.RunningScene],
     gfx_extra: DesktopGraphicsExtra,
     mut devices: DeviceInput,
     mut speaker: SoundOutput,
@@ -1468,7 +1467,7 @@ pub fn step_desktop_script(
         }
         if interface.j_get_str(step, "inspect") is .Some(rel) {
             let path = script.resolve_path(rel)
-            let state_val = build_inspect_json(session, window, mode_keeper, backend, keeper, pool_report, pools, presented_views, presentation_sim, gfx_extra, devices, hold, speaker, true, screen, watched_now, times, pictures)
+            let state_val = build_inspect_json(session, window, mode_keeper, backend, keeper, pool_report, pools, presented_views, presentation_stage, gfx_extra, devices, hold, speaker, true, screen, watched_now, times, pictures)
             let encoded = std.json.encode<std.json.Value>(state_val)
             std.sys.Fs.write(path, std.bytes.of_str(encoded)) catch {
                 std.sys.IoError { kind, .. } => return .Err("${path}: ${kind.message()}")
