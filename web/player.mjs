@@ -2605,16 +2605,151 @@ function __show(next) {
   const tree = Array.isArray(value) ? value : (value ? [value] : []);
   return {tree, state: ui.state, local: ui.local, commands: __commands, windows: __windows};
 }
-return function __frame(input) {
-  ui = input;
-  __commands = [];
-  __windows = {};
-  __handle();
-  return __show();
-};
-`
-  return new Function(body)()
+return {
+  handle(input) {
+    ui = input;
+    __commands = [];
+    __windows = {};
+    return __handle();
+  },
+  show(observed) {
+    ui = observed;
+    return __show();
+  },
 }
+`
+  return retainUiView(new Function(body)(), code.includes('opening'))
+}
+
+// Keep handlers separate from the reads of view(). Ordinary enumerable getters
+// preserve Object.keys, spread, structuredClone and property order. Only values
+// read by the view are compared on the next frame. Comparing JSON also preserves
+// the order of records nested inside a field, including those in arrays.
+function retainUiView(program, namesOpening) {
+  const isRecord = v => v !== null && typeof v === 'object' && !Array.isArray(v)
+  const shape = v => JSON.stringify(Object.keys(v))
+  // Type tags distinguish e.g. a record from a string containing its JSON.
+  const stamp = v => typeof v === 'object' ? 'json:' + JSON.stringify(v) :
+    typeof v === 'string' ? 'str:' + v : v
+  const same = (fields, source) => {
+    for (const [key, old] of fields) {
+      if (!Object.is(old, stamp(source[key]))) return false
+    }
+    return true
+  }
+  const matches = (reads, input) => {
+    if (reads.viewport !== stamp(input.viewport) || reads.keys !== shape(input.game)
+        || !same(reads.ui, input) || !same(reads.game, input.game)) return false
+    if (reads.stateKeys == null) return true
+    const state = input.game.state
+    return isRecord(state) && reads.stateKeys === shape(state) && same(reads.state, state)
+  }
+  let last = null
+  function frame(input) {
+    const old = last
+    last = null
+    const hadEvents = input.events?.length > 0
+    // A handler gets a private, writable game snapshot for this frame.
+    // Mutating it must invalidate both this view and the next fresh one.
+    if (hadEvents) input.game = structuredClone(input.game)
+    const snapshot = () => JSON.stringify([input.game, input.state, input.local])
+    const before = hadEvents ? snapshot() : null
+    const handled = program.handle(input)
+    const changed = hadEvents && (before !== snapshot() || !Object.isExtensible(input.game)
+      || (isRecord(input.game.state) && !Object.isExtensible(input.game.state)))
+    if (!changed && old && !Object.keys(handled.windows).length && matches(old.reads, input)) {
+      last = old
+      return { tree:old.tree, windows:old.windows, commands:handled.commands,
+        state:input.state, local:input.local, reused:true, readOpening:namesOpening && old.reads.game.has('opening') }
+    }
+    const reads = { ui:new Map(), game:new Map(), state:new Map(),
+      keys:shape(input.game), viewport:stamp(input.viewport), stateKeys:null }
+    let dirty = false
+    const copies = []
+    function observe(record, fields) {
+      const copy = {}
+      for (const key of Object.keys(record)) {
+        let read = false, value
+        Object.defineProperty(copy, key, { enumerable:true, configurable:true,
+          get() {
+            if (read) return value
+            read = true
+            const raw = record[key]
+            if (fields === reads.ui && key === 'game') {
+              value = observe(raw, reads.game)
+            } else if (fields === reads.game && key === 'state' && isRecord(raw)) {
+              reads.stateKeys = shape(raw)
+              value = observe(raw, reads.state)
+            } else {
+              // Only materialize a writable copy of the fields the program
+              // actually reads. A scripted mutation cannot alter a later save.
+              fields.set(key,stamp(raw))
+              value = fields === reads.ui || hadEvents || raw == null || typeof raw !== 'object'
+                ? raw : structuredClone(raw)
+              if (value !== raw) copies.push(() => fields.get(key) !== stamp(value))
+            }
+            return value
+          },
+          set(next) {
+            if (Object.isFrozen(copy)) throw new TypeError('Cannot modify a frozen UI record')
+            dirty = read = true
+            value = next
+          },
+        })
+      }
+      if (Object.isFrozen(record)) Object.freeze(copy)
+      copies.push(() => shape(record) !== shape(copy))
+      return copy
+    }
+    const count = handled.commands.length
+    const shown = program.show(observe(input,reads.ui))
+    shown.readOpening = namesOpening && reads.game.has('opening')
+    if (!changed && !dirty && shown.commands.length === count && !copies.some(changed => changed()) && matches(reads,input)) {
+      last = {reads,tree:shown.tree,windows:shown.windows}
+    }
+    return shown
+  }
+  frame.invalidate = () => { last = null }
+  return frame
+}
+
+// Capture the tick's state text at bind time. Parsing can wait until a script
+// reads state or the user takes a snapshot, even if the game has since advanced.
+function bindUiModel(platform, game) {
+  const model = platform && typeof platform === 'object' ? { ...platform } : {}
+  let hud
+  if (game && typeof game.hud === 'function') {
+    try { hud = JSON.parse(typeof game._uiModel === 'function' ? game._uiModel() : game.hud()) } catch {}
+  }
+  if (hud?.tick !== undefined) model.tick = hud.tick
+  if (hud?.outcome !== undefined) model.outcome = hud.outcome
+  if (model.state === undefined) model.state = {}
+  if (typeof game?.playState === 'function') {
+    try {
+      const committed = game.playState()
+      const initial = model.state
+      let parsed = false, state
+      Object.defineProperty(model, 'state', { enumerable:true, configurable:true,
+        get() {
+          if (!parsed) { state = safeJsonParse(committed, initial); parsed = true }
+          return state
+        },
+        set(value) { state = value; parsed = true },
+      })
+    } catch {}
+  } else if (typeof game?.ledger === 'function') {
+    try {
+      const led = safeJsonParse(game.ledger(), null)
+      if (led?.play?.state !== undefined) model.state = led.play.state
+    } catch {}
+  }
+  if (hud?.ui !== undefined) model.hud = hud.ui
+  else if (hud?.play !== undefined) model.hud = hud.play
+  if (hud?.play?.camera !== undefined) model.camera = hud.play.camera
+  if (hud?.play?.level !== undefined) model.level = hud.play.level
+  return model
+}
+
 
 function resolveLocaleStrings(stringsMap, locale = 'en') {
   const map = (stringsMap && typeof stringsMap === 'object') ? stringsMap : {}
@@ -4557,34 +4692,7 @@ export class Renderer {
     this._uiPendingFrame = null
     this._uiDirty = false
     const game = gameOverride ?? this._game
-    const model = (parsed.model && typeof parsed.model === 'object') ? { ...parsed.model } : {}
-    // Match `origin/main:crates/interface/src/lib.rs::bind_state`: bind live `tick`, `outcome`,
-    // `state`, `hud`, `camera`, and `level` from the committed simulation into `u.game`!
-    if (game) {
-      if (typeof game.hud === 'function') {
-        try {
-          const h = JSON.parse(game.hud())
-          if (h.tick !== undefined) model.tick = h.tick
-          if (h.outcome !== undefined) model.outcome = h.outcome
-          if (h.ui !== undefined) model.hud = h.ui
-          else if (h.play !== undefined) model.hud = h.play
-          if (h.play?.camera !== undefined) model.camera = h.play.camera
-          if (h.play?.level !== undefined) model.level = h.play.level
-        } catch {}
-      }
-      if (typeof game.playState === 'function') {
-        try {
-          const st = safeJsonParse(game.playState(), null)
-          if (st !== null && st !== undefined) model.state = st
-        } catch {}
-      } else if (typeof game.ledger === 'function') {
-        try {
-          const led = safeJsonParse(game.ledger(), null)
-          if (led?.play?.state !== undefined) model.state = led.play.state
-        } catch {}
-      }
-    }
-    if (model.state === undefined) model.state = {}
+    const model = bindUiModel(parsed.model, game)
     const viewport = parsed.viewport || { size: [this._info.width, this._info.height] }
     const timeMs = Number.isFinite(parsed.timeMs) ? parsed.timeMs : (Number.isFinite(parsed.time) ? parsed.time : 0)
     const incomingEvents = pending
@@ -4636,6 +4744,7 @@ export class Renderer {
         state: this._uiAppState,
         local: this._uiLocal,
         opening: model.opening ?? null,
+        readOpening: initOut.readOpening,
       })
       this._uiMounted = true
       if (!incomingEvents.length) return
@@ -4649,18 +4758,21 @@ export class Renderer {
       routed = safeJsonParse(rawRoute, routed) || routed
     }
     const stepOut = runJs(routed.events || [], routed)
+    const retained = stepOut.reused && this._uiInfo?.retainedPieces
     sendFrame({
-      pieces: stepOut.tree,
+      pieces: retained ? undefined : stepOut.tree,
+      reusePieces: retained || undefined,
       viewport,
       timeMs,
-      windows: stepOut.windows,
+      windows: retained ? undefined : stepOut.windows,
       commands: stepOut.commands,
       state: this._uiAppState,
       local: this._uiLocal,
       inputResults: routed.results || [],
       errors: routed.errors || [],
-      sourceEvents: incomingEvents,
+      sourceEvents: routed.events ?? incomingEvents,
       opening: model.opening ?? null,
+      readOpening: stepOut.readOpening,
     })
   }
 
@@ -4670,6 +4782,7 @@ export class Renderer {
     if (e && typeof e.pe_gpu_ui_frame === 'function' && this._handle) {
       const parsed = safeJsonParse(text, null)
       const directPieces = parsed && (parsed.pieces !== undefined || parsed.roots !== undefined || parsed.piece !== undefined)
+      if (directPieces) this._uiProg?.invalidate()
       if (!directPieces && parsed && this._uiProg) {
         // Store pending frame to be evaluated with live `game` in `draw()` or `interface_layer()`
         // (matching `origin/main:crates/render/src/ui.rs::Overlay::frame`).
@@ -4739,6 +4852,7 @@ export class Renderer {
         if (this._uiProg) {
           this._uiPendingFrame = null
           this._uiFeedbackOverride = null
+          this._uiProg.invalidate()
           this._uiBoundModel = parsed.model ?? {}
           this._uiLastFrame = {
             model: this._uiBoundModel,
@@ -5697,6 +5811,14 @@ export class Game {
       digest: this.digest(),
       simulation: { runtime: 'venom-wasm32', tickRate: 60, plugins: COMPILED_PLUGIN_COUNT },
     })
+  }
+
+  _uiModel() {
+    const e = this._wasm()
+    if (typeof e?.pe_game_ui_model === 'function') {
+      return callOutString(e, 'pe_game_ui_model', 'pe_game_read_out', null, this._handle, [], 2048, false)
+    }
+    return this.hud()
   }
 
   hud() {

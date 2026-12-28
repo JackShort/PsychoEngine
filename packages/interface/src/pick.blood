@@ -846,22 +846,35 @@ pub fn Surface.update_pieces(
     if !std.f32.is_finite(time) || time < 0.0f32 {
         fail UiError.Invalid("UI clock requires a finite non-negative time")
     }
-    s.requested_view = view_in.clone_vp()
     let view = s.resolve_viewport(view_in)?
+    s.roots = move roots
+    s.resolve_retained(view_in,view,time,matrix)?
+}
+
+// Keep the committed roots in place while CSS and layout respond to
+// animations, hover, focus and projection changes. Only overlay composition
+// requires making a second tree of pieces.
+priv fn Surface.resolve_retained(
+    mut s: Surface,
+    view_in: Viewport,
+    view: Viewport,
+    time: f32,
+    matrix: Option<[f32; 16]>,
+) fails { UiError } {
+    s.requested_view = view_in.clone_vp()
     s.strings = s.locale_strings(view.locale)
     s.view = view.clone_vp()
-    s.roots = move roots
-
-    let effective = Vec.with_capacity<Piece>(s.roots.len() + s.overlays.len() + 1u64)
-    for i in 0u64..s.roots.len() { effective.push(s.roots[i].clone_piece()) }
-    for i in 0u64..s.overlays.len() { effective.push(Piece.from_json(s.overlays[i])) }
-    if s.shown_opening is .Some(op) {
-        effective.push(op.piece(view.locale))
+    let composite = !s.overlays.is_empty() || s.shown_opening is .Some(_)
+    let effective = Vec.new<Piece>()
+    if composite {
+        for i in 0u64..s.roots.len() { effective.push(s.roots[i].clone_piece()) }
+        for i in 0u64..s.overlays.len() { effective.push(Piece.from_json(s.overlays[i])) }
+        if s.shown_opening is .Some(op) { effective.push(op.piece(view.locale)) }
     }
 
     s.tree.resolve(
         mut s.package,
-        effective.view_of(),
+        if composite { effective.view_of() } else { s.roots.view_of() },
         s.router.input,
         s.strings,
         view.clone_vp(),
@@ -884,7 +897,7 @@ pub fn Surface.update_pieces(
         s.state_version += 1u64
         s.tree.resolve(
             mut s.package,
-            effective.view_of(),
+            if composite { effective.view_of() } else { s.roots.view_of() },
             s.router.input,
             s.strings,
             view,
@@ -1754,17 +1767,18 @@ pub trait UiProgram {
     fn view(mut p: Self, mut ctx: UiContext) -> Vec<Piece> fails { UiError }
 }
 
-priv fn Surface.finish_cached_step(
+/// Respond to CSS and layout changes without invoking the script again.
+pub fn Surface.finish_cached_step(
     mut s: Surface,
     view_in: Viewport,
     time: f32,
     matrix: Option<[f32; 16]>,
 ) fails { UiError } {
-    // Re-resolve CSS/layout/reconcile on existing roots (e.g. `:hover` or pointer motion)
-    // without re-evaluating `program.view()` or cloning `game.state`!
-    let roots_copy = Vec.with_capacity<Piece>(s.roots.len())
-    for i in 0u64..s.roots.len() { roots_copy.push(s.roots[i].clone_piece()) }
-    s.update_pieces(move roots_copy, view_in, time, matrix)?
+    if !std.f32.is_finite(time) || time < 0.0f32 {
+        fail UiError.Invalid("UI clock requires a finite non-negative time")
+    }
+    let view = s.resolve_viewport(view_in)?
+    s.resolve_retained(view_in,view,time,matrix)?
 }
 
 priv fn Surface.eval_and_commit_program<P: UiProgram>(
