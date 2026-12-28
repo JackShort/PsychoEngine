@@ -1036,6 +1036,7 @@ priv fn pwe_read_project_with_texts(root: str) -> (world.Reading, PweRawTexts) n
 }
 
 priv struct PweFilmPrevious {
+    pieces: pe_render.PieceSamples = pe_render.PieceSamples {}
     data: Option<std.json.Value> = .None
     film: Option<pe_render.FilmCamera>
     play: world.Arcade
@@ -1061,7 +1062,7 @@ priv fn pwe_film_previous(
         .Some(st) => st.clone_state().play
         .None => world.Arcade.at_rest(prior.proj_stage)?
     }
-    .Ok(.Some(std.Box.new(PweFilmPrevious { play: move play, tick, alpha: prior.alpha, lens, film: prior.film, data: move prior.film_data })))
+    .Ok(.Some(std.Box.new(PweFilmPrevious { play: move play, tick, alpha: prior.alpha, lens, film: prior.film, data: move prior.film_data, pieces: move prior.pieces })))
 }
 
 /// The renderer keeps the previous GPU model and camera data until the next
@@ -1094,6 +1095,7 @@ priv struct PwePreparedScene {
     motion: bool = false
     film: Option<pe_render.FilmCamera> = .None
     film_data: Option<std.json.Value> = .None
+    pieces: pe_render.PieceSamples = pe_render.PieceSamples {}
     film_rays: u32 = 16u32
     film_shadows: u32 = 2048u32
     prior: Option<std.Box<PweFilmPrevious>> = .None
@@ -2765,6 +2767,7 @@ priv fn pwe_prepare_scene(
     let proj_stage = proj_raw.clone_project()
     let sim_state_opt: Option<world.SimState> = .None
     let fluids: Option<pe_fluids.FluidsState> = .None
+    let pieces = pe_render.PieceSamples {}
     lead.close()
     match PweRun.open(proj, seed, req, commands_opt, if has_v1_seqs { 0u32 } else { tick }) {
         .Ok(run) => {
@@ -2852,6 +2855,7 @@ priv fn pwe_prepare_scene(
                 }
             }
             fluids = run.fluid_frame()
+            pieces = run.fractures(proj_stage, alpha)
             if !applied_v1_cutscene {
                 sim_state_opt = .Some(run.state().clone_state())
             }
@@ -2922,7 +2926,7 @@ priv fn pwe_prepare_scene(
     let want_full = load_full_picture || pwe_has_baked_light_asset(proj_raw)
     let picture: pe_render.Picture = if want_full {
         let (pic, _old_lim, _lacks) = opening_picture(root, proj, backend, width, height, camera, .Some(pools.tier), resolved_materials,
-            match sim_state_opt { .Some(st) => .Some(st.play), .None => .None }, alpha, seconds)
+            match sim_state_opt { .Some(st) => .Some(st.play), .None => .None }, alpha, seconds, pieces)
         move pic
     } else {
         let ov = pe_render.OpeningView.of(proj, width, height, camera)
@@ -2965,6 +2969,7 @@ priv fn pwe_prepare_scene(
         camera
         film
         film_data: move eff_cam
+        pieces: move pieces
         film_rays: pwe_j_u32(req, "rays", 16u32)
         film_shadows: pwe_j_u32(req, "shadows", 2048u32)
         scenery_root: pwe_j_str(req, "sceneryRoot")
@@ -3570,6 +3575,7 @@ priv fn pwe_render_stage_views_once(
     })?
     rs.options.pages = .None
     rs.tick(a)
+    rs.painter.replace_pieces(prep.pieces.rows.view_of(), prep.pieces.names.view_of())
     rs.ticks = prep.tick
     rs.picture.lens.near = first_v.near ?? prep.picture.lens.near
     rs.picture.lens.far = first_v.far ?? prep.picture.lens.far
@@ -3706,6 +3712,7 @@ priv fn pwe_render_stage_views_once(
             if prep.prior is .Some(boxed) {
                 let previous = boxed.view_of()[0u64]
                 rs.ticks = previous.tick
+                rs.painter.replace_pieces(previous.pieces.rows.view_of(), previous.pieces.names.view_of())
                 rs.picture.lens.film = previous.film
                 if previous.data is .Some(data) { rs.direct(pe_render.SceneDirectives.read(data, true)?) }
                 else { rs.direct(pe_render.SceneDirectives {}) }
@@ -3713,6 +3720,7 @@ priv fn pwe_render_stage_views_once(
                 let _ = pwe_sent_and_heard(ctx, mut keeper, mut rs)?
             }
             rs.ticks = prep.tick
+            rs.painter.replace_pieces(prep.pieces.rows.view_of(), prep.pieces.names.view_of())
             rs.picture.lens.film = prep.film
             if prep.film_data is .Some(data) { rs.direct(pe_render.SceneDirectives.read(data, true)?) }
             else { rs.direct(pe_render.SceneDirectives {}) }

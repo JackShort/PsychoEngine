@@ -21,11 +21,18 @@ pub struct Staged {
     pub issues: Vec<world.Issue>
 }
 
+/// Fragments at one sub-tick, available after the worker has closed its plugin run.
+pub struct PieceSamples {
+    pub names: Vec<str> = []
+    pub rows: Vec<world.ShownPieces> = []
+}
+
 /// The looks of a project while they become models: every shape once, whoever has it.
 priv struct Casting {
     seconds: f32 = 0.0f32
     state: ActorState = ActorState {}
     actor: Option<world.ActorPose> = .None
+    fragments: Vec<pe_math.Mat4> = []
     models: Models
     eye: pe_math.Vec3
     sight: Sight
@@ -39,6 +46,7 @@ priv struct Casting {
 /// What a part takes over from those that it belongs to.
 @derive(Copy)
 priv struct Heir {
+    broken: Option<bool> = .None
     place: pe_math.Mat4
     opacity: f32
     casts: bool
@@ -112,6 +120,7 @@ pub fn OpeningView.of(p: world.Project, width: u32, height: u32, selected: Optio
 /// `library` holds the models from files and the materials.
 pub fn Staged.of(p: world.Project, library: Library, width: u32, height: u32, supplied: bool = false, selected: Option<OpeningCamera> = .None, compact: bool = false, materials: Option<world.MaterialLibrary> = .None,
     sample: Option<view world.Arcade> = .None, alpha: f32 = 1.0f32, seconds: f32 = 0.0f32,
+    pieces: PieceSamples = PieceSamples {},
 ) -> Staged {
     let t = p.game.terrain_or_default()
     let env = p.game.environment
@@ -147,6 +156,17 @@ pub fn Staged.of(p: world.Project, library: Library, width: u32, height: u32, su
                 if !c.state.visible || c.state.opacity <= 0.0f32 { continue }
                 parent = pe_math.Mat4.from_scale_rotation_translation(c.state.scale, c.state.rotation.normalize(), c.state.translation)
             } else if !v.visible { continue }
+            c.fragments.clear()
+            if v.breaks() {
+                for row in 0u64..pieces.names.len() {
+                    if pieces.names[row] != e.id { continue }
+                    if pieces.rows[row].version != 0u64 {
+                        c.state.pieces = .Some(pieces.rows[row].version)
+                        c.fragments.append_copy(pieces.rows[row].joints)
+                    }
+                    break
+                }
+            }
             let whole = Heir { place: parent, opacity: 1.0f32, casts: true, decals: true, bounces: true }
             c.part(p, library, v, whole, FIRST_TAG + i.to_u32(), "entities.${e.id}.Visual")
         }
@@ -195,13 +215,15 @@ pub fn undrawn_places(t: world.Terrain, env: world.Environment) -> Vec<world.Iss
 /// One part of a look and those that belong to it.
 fn Casting.part(mut c: Casting, p: world.Project, library: Library, v: world.VisualSpec, from: Heir, tag: u32, path: str) {
     let here = Heir {
+        broken: match v.form { .Some(form) => .Some(form == .Broken), .None => from.broken }
         place: from.place.mul_mat4(visual_local_matrix(v))
         opacity: from.opacity * v.opacity
         casts: from.casts && v.casts_shadow
         decals: from.decals && v.receives_decals
         bounces: from.bounces && v.gi
     }
-    if v.kind != "group" && here.opacity > 0.0f32 {
+    let stands = match here.broken { .Some(form) => form == (c.state.pieces is .Some(_)), .None => true }
+    if stands && v.kind != "group" && here.opacity > 0.0f32 {
         if v.kind == "model" {
             match library.models.get_view(v.asset ?? "") {
                 .Some(m) => c.model(m, v, here, tag, path)
@@ -334,6 +356,18 @@ fn Casting.model(mut c: Casting, m: LibraryModel, v: world.VisualSpec, at: Heir,
     let pose = model.rig.pose(m.tracks, clip, seconds * v.speed, looping)
     if c.actor is .Some(actor) && (!(actor.animation is .None) || !(actor.staged is .None)) {
         let _ = pose.controlled(model.rig, m.tracks, actor, place, v.speed, looping)
+    }
+    if at.broken == .Some(true) {
+        // ShownPieces is indexed by rig node. A node may be shared by
+        // several skins and each records its own address in the palette.
+        pose.turn_to(model.rig, m.tracks, .None, 0.0f32, false)
+        for skin in 0u64..model.rig.skins.len() {
+            let offset = pose.starts[skin]
+            for j in 0u64..model.rig.skins[skin].joints.len() {
+                let node = model.rig.skins[skin].joints[j]
+                pose.joints[offset + j] = if node < c.fragments.len() { c.fragments[node] } else { pe_math.Mat4.zero() }
+            }
+        }
     }
     let extent = m.extent(place, pose)
     let wide = extent.pixels(c.eye, c.sight)
