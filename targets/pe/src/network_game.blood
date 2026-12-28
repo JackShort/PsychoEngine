@@ -269,6 +269,18 @@ fn NetworkGame.open(
 ) -> Result<NetworkGame, str> {
     let played = engine.PlayedProject.of_playable(project)
     let run = played.start_venom_with(PeWorldPluginSet.new(), room.config.seed)?
+    if room.server.world.tick == 0u32 {
+        for i in 0u64..room.config.seats.len() {
+            let seat = room.config.seats[i]
+            if played.reading.project.game.play is .None && (seat.ui || !seat.axes.is_empty()) {
+                return .Err("axes and UI belong to scripted scenes")
+            }
+            for j in 0u64..seat.entities.len() {
+                let id = seat.entities[j]
+                if run.state.play.poses.get_view(id) is .None { return .Err("unknown network entity ${id}") }
+            }
+        }
+    }
     let sessions = Vec.new<engine.EngineCompiledSession>()
     if engine.project_uses_compiled_pe_frame(played.reading.project) {
         sessions.push(compile(played.reading.project, room.config.seed, run.plugins)?)
@@ -302,6 +314,48 @@ fn network_legacy_author(
     network_project_author(mut svc, raw, input, network_source_only)
 }
 
+/// Initialize replication from the sealed game, not from the caller's current
+/// editing branch. The manifest can rebind controls without editing the game.
+fn network_initial_room(
+    mut room: pe_network.Room, project: engine.Project, args: std.json.Value, controls: str,
+    explicit_seats: bool,
+) -> Result<(), engine.EngineFault> {
+    let cfg = std.mem.replace(mut room.config, pe_network.RoomConfig.dormant())
+    let game_text = project.record("game.json")
+    let scene_text = project.record(pe_network.network_scene_path(game_text))
+    if !explicit_seats {
+        let played = engine.PlayedProject.of_playable(project)
+        let seat = pe_network.SeatConfig.default()
+        if played.reading.project.game.play is .Some(_) {
+            let checked = if !controls.is_empty() && controls != "null" {
+                world.ControlPlan.resolve(controls, "{}")
+            } else {
+                world.resolve_project_controls(played.reading.project, "{}")
+            }
+            let plan = match checked {
+                .Ok(value) => move value
+                .Err(why) => return .Err(engine.EngineFault.new("invalid_controls", why))
+            }
+            let ids = pe_codec.SortedMap.new<bool>()
+            for i in 0u64..plan.bindings.len() { let _ = ids.insert(plan.bindings[i].id.clone(), true) }
+            for i in 0u64..ids.len() { if ids.key_at(i) is .Some(id) { seat.axes.push(id.to_owned()) } }
+            seat.ui = true
+        }
+        cfg.seats.clear()
+        cfg.seats.push(move seat)
+        cfg.compact_inputs = match try pe_network.validate_seats_with_mode(cfg.seats.view_of(), cfg.mode, cfg.compact_inputs) {
+            .Ok(value) => value
+            .Err(err) => return .Err(engine.EngineFault.new(err.code, err.message))
+        }
+    }
+    let (rules, initial) = match try cfg.projection(game_text, scene_text, args) {
+        .Ok(pair) => move pair
+        .Err(err) => return .Err(engine.EngineFault.new(err.code, err.message))
+    }
+    room = pe_network.Room.new(move cfg, move rules, move initial)
+    .Ok(())
+}
+
 fn network_project_author(
     mut svc: engine.EngineService, raw: str, input: str,
     compile: |world.Project, u32, PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str>,
@@ -317,6 +371,10 @@ fn network_project_author(
     }
     let build = d.room.config.build.clone()
     if svc.jobs.seals.get_view(build) is .Some(seal) {
+        if opening && opts.get_view("args") is .Some(args) && args.get_view("seats") is .None &&
+            seal.manifest_sha256 != d.room.config.seal {
+            return .Err(engine.EngineFault.new("build_mismatch", "network manifest changed"))
+        }
         if !opening && (seal.manifest_sha256 != d.room.config.seal || seal.revision != d.room.config.revision) {
             return .Err(engine.EngineFault.new("build_mismatch", "room build no longer matches its sealed revision"))
         }
@@ -331,6 +389,10 @@ fn network_project_author(
         let seed = engine.j_opt_u64(game, "seed", d.room.config.seed.to_u64())?.to_u32()
         d.room.config.seed = seed
         d.room.server.world.seed = seed
+    }
+    if opening && opts.get_view("args") is .Some(args) {
+        let controls = match opts.get_view("controls") { .Some(v) => std.json.encode<std.json.Value>(v), .None => "null" }
+        network_initial_room(mut d.room, project, args, controls, args.get_view("seats") is .Some(_))?
     }
     let game = match NetworkGame.open(project, mut d.room, compile) {
         .Ok(g) => move g

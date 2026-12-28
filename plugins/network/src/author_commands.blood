@@ -871,23 +871,6 @@ priv fn check_doc_version(doc: RoomDocument, args: std.json.Value) fails { pe_pl
     }
 }
 
-priv fn ownership_json(cfg: RoomConfig) -> str {
-    let out = Vec.new<u8>()
-    out.push(91u8)
-    for i in 0u64..cfg.seats.len() {
-        if i > 0u64 { out.push(44u8) }
-        let s = cfg.seats[i]
-        let head = "{\"seat\":${i},\"axes\":["
-        let hb: [u8] = head; push_bytes(mut out, hb)
-        for j in 0u64..s.axes.len() { if j > 0u64 { out.push(44u8) }; append_json_escaped_str(mut out, s.axes[j]) }
-        push_bytes(mut out, b"],\"entities\":[")
-        for j in 0u64..s.entities.len() { if j > 0u64 { out.push(44u8) }; append_json_escaped_str(mut out, s.entities[j]) }
-        push_bytes(mut out, b"]}")
-    }
-    out.push(93u8)
-    std.text.from_utf8_lossy(out.view_of())
-}
-
 priv fn total_replica_steps(r: Room) -> u64 {
     let n: u64 = 0u64
     for i in 0u64..r.peers.len() { n += r.peers[i].replica_steps }
@@ -928,174 +911,26 @@ pub fn execute_network_author_command(
     // --- Group 2: network.open ---
     if cmd == "network.open" {
         let build = arg_opt_str(args, "build").unwrap_or("build-local")
-        let seed = arg_opt_u64(args, "seed").unwrap_or(1u64).to_u32()
-        // Default mode is "lockstep" matching Rust `config.rs:177` (projected requires explicit mode:"projected").
-        let mode_s = arg_opt_str(args, "mode").unwrap_or("lockstep")
-        let mode = if mode_s == "lockstep" { ReplicationMode.Lockstep }
-            else if mode_s == "projected" { ReplicationMode.Projected }
-            else { fail pe_plugin.refused("invalid_mode", "mode must be lockstep or projected", "{}") }
-
-        let seats = Vec.new<SeatConfig>()
-        if arg_opt_val(args, "seats") is .Some(.List { items }) {
-            for i in 0u64..items.len() {
-                let sv = items[i]
-                let sc = SeatConfig.default()
-                if arg_opt_val(sv, "axes") is .Some(.List { items: ax }) {
-                    for j in 0u64..ax.len() { if ax[j] is .Str { value } { sc.axes.push(value.clone()) } }
-                }
-                if arg_opt_val(sv, "entities") is .Some(.List { items: en }) {
-                    for j in 0u64..en.len() { if en[j] is .Str { value } { sc.entities.push(value.clone()) } }
-                }
-                sc.ui = arg_opt_bool(sv, "ui").unwrap_or(false)
-                sc.team = arg_opt_str(sv, "team")
-                seats.push(move sc)
-            }
-        }
-        if seats.is_empty() {
-            let s0 = SeatConfig.default()
-            s0.axes.push("moveX"); s0.axes.push("moveY"); s0.entities.push("p0")
-            seats.push(move s0)
-        }
-        let explicit_compact = arg_opt_bool(args, "compactInputs").unwrap_or(false)
-        let compact = validate_seats_with_mode(seats.view_of(), mode, explicit_compact) catch { e => fail net_err_to_plugin(e) }
-
-        let cfg = RoomConfig.default_with_seats(move seats, seed)
-        cfg.build = build.clone()
+        let cfg = RoomConfig.open_args(args, build, 1u32, "lockstep", .None)?
+        let mode = cfg.mode
+        let seed = cfg.seed
         cfg.revision = ctx.revision.clone()
         let manifest_opt = ctx.file(".engine/builds/${build}/manifest.json")?
-        cfg.seal = match manifest_opt {
-            .Some(mtxt) => if !mtxt.is_empty() { pe_codec.sha256_str(mtxt) } else { pe_codec.sha256_str("${build}:${ctx.revision}:${seed}") }
-            .None => pe_codec.sha256_str("${build}:${ctx.revision}:${seed}")
-        }
-        cfg.mode = mode
-        cfg.compact_inputs = compact
-        cfg.diagnostics = RoomConfig.default_diagnostics(mode, cfg.seats.len())
-        if arg_opt_str(args, "diagnostics") is .Some(ds) {
-            cfg.diagnostics = if ds == "off" { .Off } else if ds == "sampled" { .Sampled } else if ds == "all" { .All }
-                else { fail pe_plugin.refused("invalid_diagnostics", "diagnostics must be all, sampled, or off", "{}") }
-        }
-        if arg_opt_u64(args, "diagnosticsSample") is .Some(ds) { cfg.diagnostics_sample = ds }
-        if arg_opt_bool(args, "checkpointJournal") is .Some(cj) { cfg.checkpoint_journal = cj }
-        if arg_opt_bool(args, "retainRecording") is .Some(rr) { cfg.retain_recording = rr }
-        if arg_opt_u64(args, "checkpointBytes") is .Some(cb) { cfg.checkpoint_bytes = cb }
-        if arg_opt_u64(args, "checkpointOps") is .Some(co) { cfg.checkpoint_ops = co }
-        if arg_opt_u64(args, "snapshotTicks") is .Some(v) { cfg.snapshot_ticks = v.to_u32() }
-        if arg_opt_u64(args, "maxPrediction") is .Some(v) { cfg.max_prediction = v.to_u32() }
-        if arg_opt_u64(args, "graceTicks") is .Some(v) { cfg.grace_ticks = v.to_u32() }
-        if arg_opt_u64(args, "lagTicks") is .Some(v) { cfg.lag_ticks = v.to_u32() }
-        if arg_opt_val(args, "link") is .Some(lv) {
-            cfg.link = parse_impairment(lv) catch { e => fail net_err_to_plugin(e) }
-        }
-
-        // Load declarative project state, `game.play.network` rules & active scene entities.
-        let rules = NetworkRules.new()
-        let world = SimWorld.new(seed, MAX_TICKS)
-        let scene_id: str = "main"
-        if ctx.record("game.json")? is .Some(game_raw) {
-            if (try std.json.Value.parse(game_raw)) is .Ok(gv) {
-                if arg_opt_str(gv, "scene") is .Some(sid) && !sid.is_empty() {
-                    scene_id = move sid
-                } else if arg_opt_val(gv, "levels") is .Some(lv) {
-                    if arg_opt_str(lv, "initial") is .Some(init_s) && !init_s.is_empty() {
-                        scene_id = move init_s
-                    }
-                }
-                if arg_opt_val(gv, "play") is .Some(pv) {
-                    if arg_opt_val(pv, "state") is .Some(stv) && !(stv is .Null) {
-                        world.play_state_json = canonical_json_value(stv)
-                    }
-                    if arg_opt_val(pv, "network") is .Some(pnv) {
-                        if arg_opt_val(pnv, "relevancy") is .Some(rv) {
-                            parse_relevancy_overrides(mut cfg.relevancy, rv)
-                        }
-                        rules.merge_from_json(pnv)
-                    }
-                }
+        let controls = "null"
+        cfg.seal = pe_codec.sha256_str("${build}:${ctx.revision}:${seed}")
+        if manifest_opt is .Some(mtxt) && !mtxt.is_empty() {
+            cfg.seal = pe_codec.sha256_str(mtxt)
+            if (try std.json.Value.parse(mtxt)) is .Ok(manifest) &&
+                manifest.get_view("presentation") is .Some(presentation) &&
+                presentation.get_view("controls") is .Some(layout) {
+                controls = std.json.encode<std.json.Value>(layout)
             }
         }
-        if arg_opt_val(args, "relevancy") is .Some(rv) {
-            parse_relevancy_overrides(mut cfg.relevancy, rv)
-        }
-        cfg.relevancy.validate() catch { e => fail net_err_to_plugin(e) }
-
-        if ctx.record("scenes/${scene_id}.scene.json")? is .Some(scene_raw) {
-            if (try std.json.Value.parse(scene_raw)) is .Ok(sv) {
-                if arg_opt_val(sv, "entities") is .Some(.List { items }) {
-                    for ei in 0u64..items.len() {
-                        let ev = items[ei]
-                        let .Some(eid) = arg_opt_str(ev, "id") else { continue }
-                        if eid.is_empty() || world.find_entity(eid) is .Some(_) { continue }
-                        let tr: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
-                        let rot: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
-                        let sc: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
-                        let vis_flag: bool = true
-                        let comps = ComponentMap.new()
-                        let parent_id: Option<str> = match rules.parents.get_view(eid) {
-                            .Some(p) => .Some(p.to_owned())
-                            .None => arg_opt_str(ev, "parent")
-                        }
-                        if parent_id is .Some(p) && !rules.parents.contains(eid) {
-                            let _ = rules.parents.insert(eid.clone(), p.clone())
-                        }
-                        if arg_opt_val(ev, "components") is .Some(cv) {
-                            if arg_opt_val(cv, "Transform") is .Some(tv) {
-                                if arg_opt_val(tv, "translation") is .Some(v) { tr = parse_f32_3(v, tr) }
-                                if arg_opt_val(tv, "rotation") is .Some(v) { rot = parse_f32_4(v, rot) }
-                                if arg_opt_val(tv, "scale") is .Some(v) { sc = parse_f32_3(v, sc) }
-                            }
-                            if arg_opt_val(cv, "Driver") is .Some(dv) {
-                                if arg_opt_bool(dv, "hidden").unwrap_or(false) { vis_flag = false }
-                                if arg_opt_str(dv, "visibility") is .Some(vs) {
-                                    if !rules.entity_visibility.contains(eid) {
-                                        if parse_visibility(vs) is .Some(pv_enum) {
-                                            let _ = rules.entity_visibility.insert(eid.clone(), pv_enum)
-                                        }
-                                    }
-                                }
-                                if arg_opt_val(dv, "componentVisibility") is .Some(.Object { keys: ck, values: cv_list }) {
-                                    for ci in 0u64..ck.len() {
-                                        if cv_list[ci] is .Str { value } {
-                                            let scoped = "${eid}.${ck[ci]}"
-                                            if !rules.component_visibility.contains(scoped) {
-                                                if parse_visibility(value) is .Some(pv_enum) {
-                                                    let _ = rules.component_visibility.insert(move scoped, pv_enum)
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if arg_opt_val(dv, "components") is .Some(.Object { keys: dk, values: dvals }) {
-                                    for di in 0u64..dk.len() {
-                                        comps.insert(dk[di], canonical_json_value(dvals[di]))
-                                    }
-                                }
-                                if arg_opt_val(dv, "data") is .Some(datav) && !(datav is .Null) {
-                                    comps.insert("data", canonical_json_value(datav))
-                                }
-                            }
-                        }
-                        let owner: Option<u64> = .None
-                        for si in 0u64..cfg.seats.len() {
-                            if cfg.seats[si].owns_entity(eid) { owner = .Some(si); break }
-                        }
-                        let ent = SimEntity {
-                            id: move eid
-                            translation: tr
-                            rotation: rot
-                            scale: sc
-                            velocity: [0.0f32, 0.0f32, 0.0f32]
-                            angular_velocity: [0.0f32, 0.0f32, 0.0f32]
-                            visible: vis_flag
-                            parent_id: move parent_id
-                            owner_seat: owner
-                            components: move comps
-                        }
-                        world.add_entity(move ent)
-                    }
-                }
-            }
-        }
-        // Ensure seat-referenced entities always exist even without a scene record.
+        let game_text = if ctx.project_backed { Option<str>.None } else { ctx.record("game.json")? }
+        let scene_text = if ctx.project_backed { Option<str>.None } else { ctx.record(network_scene_path(game_text))? }
+        let (rules, world) = cfg.projection(game_text, scene_text, args) catch { e => fail net_err_to_plugin(e) }
+        // Unbound transport tools can declare their own initial entities.
+        if !ctx.project_backed && scene_text is .None {
         for si in 0u64..cfg.seats.len() {
             for ei in 0u64..cfg.seats[si].entities.len() {
                 let eid = cfg.seats[si].entities[ei]
@@ -1105,22 +940,23 @@ pub fn execute_network_author_command(
             }
         }
 
+        }
         let net_id = match arg_opt_str(args, "network") {
             .Some(n) => if valid_id(n) { n } else { fail pe_plugin.refused("invalid_network", "invalid network ID", "{}") }
             .None => "net_${pe_codec.sha256_str("${build}:${ctx.revision}:${seed}:${cfg.seats.len()}")[0u64..8u64]}"
         }
-        let own = ownership_json(cfg)
-        let diag_s = cfg.diagnostics.as_str()
-        let compact_f = cfg.compact_inputs
-        let snap_t = cfg.snapshot_ticks
-        let max_p = cfg.max_prediction
         let room = Room.new(move cfg, move rules, move world)
         let doc = RoomDocument { id: net_id.clone(), version: 1u64, room: move room, listener: .None, clock: PacerClock.idle(), clock_seq: 0u32 }
         if ctx.project_backed {
             let explicit_seed = arg_opt_u64(args, "seed") is .Some(_)
-            let opened = ctx.script("network.game", room_doc_to_json(doc), "{\"ticks\":0,\"settle\":false,\"open\":true,\"explicitSeed\":${explicit_seed}}")?
+            let opened = ctx.script("network.game", room_doc_to_json(doc), "{\"ticks\":0,\"settle\":false,\"open\":true,\"explicitSeed\":${explicit_seed},\"controls\":${controls},\"args\":${args_json}}")?
             doc = room_doc_from_json(opened)?
         }
+        let own = doc.room.ownership_json()
+        let diag_s = doc.room.config.diagnostics.as_str()
+        let compact_f = doc.room.config.compact_inputs
+        let snap_t = doc.room.config.snapshot_ticks
+        let max_p = doc.room.config.max_prediction
         let auth_dig = doc.room.server.world.digest()
         let hs = doc.room.config.handshake_json()
         ctx.lean = true
@@ -1188,7 +1024,7 @@ pub fn execute_network_author_command(
         doc.version += 1u64
         ctx.lean = true
         ctx.write(room_record_path(net_id), room_doc_to_json(doc))
-        return "{\"network\":${json_str_lit(net_id)},\"client\":${json_str_lit(client)},\"seat\":${seat},\"generation\":${gen},\"version\":${doc.version},\"handshake\":${doc.room.config.handshake_json()},\"ownership\":${ownership_json(doc.room.config)},\"baseline\":{\"tick\":${doc.room.tick()},\"digest\":${json_str_lit(doc.room.server.world.digest())}}}"
+        return "{\"network\":${json_str_lit(net_id)},\"client\":${json_str_lit(client)},\"seat\":${seat},\"generation\":${gen},\"version\":${doc.version},\"handshake\":${doc.room.config.handshake_json()},\"ownership\":${doc.room.ownership_json()},\"baseline\":{\"tick\":${doc.room.tick()},\"digest\":${json_str_lit(doc.room.server.world.digest())}}}"
     }
 
     if cmd == "network.input" {
@@ -1368,7 +1204,7 @@ pub fn execute_network_author_command(
         let cli_field = match client_opt { .Some(c) => json_str_lit(c), .None => "null" }
         let hp_summary = doc.room.hotpatches.summary_json()
         let clk_field = doc.clock_json()
-        return "{\"network\":${json_str_lit(net_id)},\"build\":${json_str_lit(doc.room.config.build)},\"revision\":${json_str_lit(doc.room.config.revision)},\"tick\":${doc.room.tick()},\"version\":${doc.version},\"mode\":${json_str_lit(doc.room.config.mode.as_str())},\"diagnostics\":${json_str_lit(doc.room.config.diagnostics.as_str())},\"compactInputs\":${doc.room.config.compact_inputs},\"view\":${json_str_lit(view_s)},\"client\":${cli_field},\"configured\":true,\"closed\":${doc.room.closed},\"converged\":${doc.room.is_converged()},\"confirmedTick\":${doc.room.tick()},\"handshake\":${doc.room.config.handshake_json()},\"clock\":${clk_field},\"simSteps\":{\"authority\":${doc.room.server.authority_steps},\"replicas\":${total_replica_steps(doc.room)}},\"hotpatches\":${hp_summary},\"world\":{\"tick\":${doc.room.server.world.tick},\"seed\":${doc.room.server.world.seed},\"entities\":${doc.room.server.world.entities.len()},\"ended\":${doc.room.server.world.ended},\"digest\":${json_str_lit(doc.room.server.world.digest())}},\"ownership\":${ownership_json(doc.room.config)},\"clients\":${clients_summary_json(doc.room)},\"server\":{\"tick\":${doc.room.tick()},\"digest\":${json_str_lit(doc.room.server.world.digest())},\"ended\":${doc.room.server.world.ended}}}"
+        return "{\"network\":${json_str_lit(net_id)},\"build\":${json_str_lit(doc.room.config.build)},\"revision\":${json_str_lit(doc.room.config.revision)},\"tick\":${doc.room.tick()},\"version\":${doc.version},\"mode\":${json_str_lit(doc.room.config.mode.as_str())},\"diagnostics\":${json_str_lit(doc.room.config.diagnostics.as_str())},\"compactInputs\":${doc.room.config.compact_inputs},\"view\":${json_str_lit(view_s)},\"client\":${cli_field},\"configured\":true,\"closed\":${doc.room.closed},\"converged\":${doc.room.is_converged()},\"confirmedTick\":${doc.room.tick()},\"handshake\":${doc.room.config.handshake_json()},\"clock\":${clk_field},\"simSteps\":{\"authority\":${doc.room.server.authority_steps},\"replicas\":${total_replica_steps(doc.room)}},\"hotpatches\":${hp_summary},\"world\":{\"tick\":${doc.room.server.world.tick},\"seed\":${doc.room.server.world.seed},\"entities\":${doc.room.server.world.entities.len()},\"ended\":${doc.room.server.world.ended},\"digest\":${json_str_lit(doc.room.server.world.digest())}},\"ownership\":${doc.room.ownership_json()},\"clients\":${clients_summary_json(doc.room)},\"server\":{\"tick\":${doc.room.tick()},\"digest\":${json_str_lit(doc.room.server.world.digest())},\"ended\":${doc.room.server.world.ended}}}"
     }
 
     if cmd == "network.actors" {
@@ -1512,15 +1348,15 @@ pub fn execute_network_author_command(
         let b1: [u8] = f_index
         let b2: [u8] = f_net
         let b3: [u8] = f_player
-        let manifest = "{\"kind\":\"psycho-network-package\",\"schema\":1,\"build\":${json_str_lit(doc.room.config.build)},\"revision\":${json_str_lit(doc.room.config.revision)},\"seal\":${json_str_lit(doc.room.config.seal)},\"seats\":${ownership_json(doc.room.config)},\"files\":{\"index.html\":{\"path\":\"index.html\",\"bytes\":${b1.len()},\"sha256\":${json_str_lit(pe_codec.sha256_str(f_index))}},\"network.mjs\":{\"path\":\"network.mjs\",\"bytes\":${b2.len()},\"sha256\":${json_str_lit(pe_codec.sha256_str(f_net))}},\"player.js\":{\"path\":\"player.js\",\"bytes\":${b3.len()},\"sha256\":${json_str_lit(pe_codec.sha256_str(f_player))}}}}"
+        let manifest = "{\"kind\":\"psycho-network-package\",\"schema\":1,\"build\":${json_str_lit(doc.room.config.build)},\"revision\":${json_str_lit(doc.room.config.revision)},\"seal\":${json_str_lit(doc.room.config.seal)},\"seats\":${seats_array_json(doc.room.config.seats.view_of())},\"files\":{\"index.html\":{\"path\":\"index.html\",\"bytes\":${b1.len()},\"sha256\":${json_str_lit(pe_codec.sha256_str(f_index))}},\"network.mjs\":{\"path\":\"network.mjs\",\"bytes\":${b2.len()},\"sha256\":${json_str_lit(pe_codec.sha256_str(f_net))}},\"player.js\":{\"path\":\"player.js\",\"bytes\":${b3.len()},\"sha256\":${json_str_lit(pe_codec.sha256_str(f_player))}}}}"
         let mb: [u8] = manifest
         let mvec = Vec.with_capacity<u8>(mb.len())
         push_bytes(mut mvec, mb)
         let manifest_sha = pe_codec.sha256_str(manifest)
         let kept_dig = ctx.keep("json", move mvec)
         let total_bytes = b1.len() + b2.len() + b3.len() + mb.len()
-        let receipt_stored = "{\"path\":${json_str_lit(raw_path)},\"build\":${json_str_lit(doc.room.config.build)},\"revision\":${json_str_lit(doc.room.config.revision)},\"manifestSha256\":${json_str_lit(manifest_sha)},\"manifestDigest\":${json_str_lit(kept_dig)},\"files\":4,\"bytes\":${total_bytes},\"verified\":true,\"seats\":${ownership_json(doc.room.config)},\"requiresHost\":true}"
-        let receipt_reply = "{\"path\":${json_str_lit(raw_path)},\"build\":${json_str_lit(doc.room.config.build)},\"manifestSha256\":${json_str_lit(manifest_sha)},\"manifestDigest\":${json_str_lit(kept_dig)},\"files\":4,\"bytes\":${total_bytes},\"verified\":true,\"seats\":${ownership_json(doc.room.config)},\"requiresHost\":true}"
+        let receipt_stored = "{\"path\":${json_str_lit(raw_path)},\"build\":${json_str_lit(doc.room.config.build)},\"revision\":${json_str_lit(doc.room.config.revision)},\"manifestSha256\":${json_str_lit(manifest_sha)},\"manifestDigest\":${json_str_lit(kept_dig)},\"files\":4,\"bytes\":${total_bytes},\"verified\":true,\"seats\":${seats_array_json(doc.room.config.seats.view_of())},\"requiresHost\":true}"
+        let receipt_reply = "{\"path\":${json_str_lit(raw_path)},\"build\":${json_str_lit(doc.room.config.build)},\"manifestSha256\":${json_str_lit(manifest_sha)},\"manifestDigest\":${json_str_lit(kept_dig)},\"files\":4,\"bytes\":${total_bytes},\"verified\":true,\"seats\":${seats_array_json(doc.room.config.seats.view_of())},\"requiresHost\":true}"
         ctx.lean = true
         ctx.write(export_record_path(slug), receipt_stored)
         return receipt_reply
@@ -1734,7 +1570,7 @@ pub fn Room.game_overview(
     let sl = "{\"tick\":${slab.tick},\"entities\":${slab.current.len()},\"lastTickDirty\":${slab.last_tick_dirty},\"slabBytes\":${slab.bytes.len()},\"totalQuantizations\":${slab.total_quantizations}}"
     let authority = "{\"tick\":${r.tick()},\"digest\":${json_str_lit(server.world.digest())},\"inputs\":${inputs},\"events\":${server.world.events.len()},\"pending\":${server.scheduled.len()},\"ended\":${server.world.ended}}"
     let head = "{\"build\":${json_str_lit(r.config.build)},\"revision\":${json_str_lit(r.config.revision)},\"version\":${version},\"mode\":${json_str_lit(r.config.mode.as_str())},\"diagnostics\":${json_str_lit(r.config.diagnostics.as_str())},\"compactInputs\":${r.config.compact_inputs},\"view\":${json_str_lit(view_name)},\"client\":${json_str_lit(client)},\"configured\":true,\"closed\":${r.closed},\"converged\":${r.is_converged()},\"confirmedTick\":${r.confirmed_tick()},\"handshake\":${r.config.handshake_json()},\"clock\":${clock_json}"
-    "${head},\"wireTick\":${r.wire_clock},\"snapshotTicks\":${r.config.snapshot_ticks},\"maxPrediction\":${r.config.max_prediction},\"diagnostic\":${r.interventions>0u32},\"simSteps\":{\"authority\":${r.server.authority_steps},\"replicas\":${total_replica_steps(r)}},\"hotpatches\":${r.hotpatches.summary_json()},\"ownership\":${ownership_json(r.config)},\"clients\":${clients_summary_json(r)},\"server\":${authority},\"slab\":${sl},${state[1u64..state.len()]}"
+    "${head},\"wireTick\":${r.wire_clock},\"snapshotTicks\":${r.config.snapshot_ticks},\"maxPrediction\":${r.config.max_prediction},\"diagnostic\":${r.interventions>0u32},\"simSteps\":{\"authority\":${r.server.authority_steps},\"replicas\":${total_replica_steps(r)}},\"hotpatches\":${r.hotpatches.summary_json()},\"ownership\":${r.ownership_json()},\"clients\":${clients_summary_json(r)},\"server\":${authority},\"slab\":${sl},${state[1u64..state.len()]}"
 }
 
 /// Parse one untrusted player envelope for both author calls and live peers.
@@ -1815,4 +1651,203 @@ pub fn Room.submit_record(mut r: Room, client: str, args: std.json.Value) -> (u3
     let condition = input_condition(args)?
     let sequence = r.submit_input(client, tick, delay, move axes, move condition, extra)?
     (sequence, tick)
+}
+
+priv fn configured_ticks(args: std.json.Value, name: str, fallback: u32, low: u32, high: u32) -> u32 fails { pe_plugin.PluginError } {
+    let n = input_number(args, name, fallback) catch { e => fail net_err_to_plugin(e) }
+    if n < low || n > high { fail pe_plugin.refused("invalid_ticks", "${name} must be ${low}–${high} ticks", "{}") }
+    n
+}
+
+pub fn network_scene_path(game_text: Option<str>) -> str {
+    let scene_id = "main"
+    if game_text is .Some(game_raw) && (try std.json.Value.parse(game_raw)) is .Ok(gv) {
+        if arg_opt_str(gv, "scene") is .Some(sid) && !sid.is_empty() {
+            scene_id = move sid
+        } else if arg_opt_val(gv, "levels") is .Some(lv) {
+            if arg_opt_str(lv, "initial") is .Some(init_s) && !init_s.is_empty() {
+                scene_id = move init_s
+            }
+        }
+    }
+    "scenes/${scene_id}.scene.json"
+}
+
+pub fn RoomConfig.projection(mut cfg: RoomConfig, game_text: Option<str>, scene_text: Option<str>,
+    args: std.json.Value,
+) -> (NetworkRules, SimWorld) fails { NetworkError } {
+    // Load declarative project state, `game.play.network` rules & active scene entities.
+    let rules = NetworkRules.new()
+    let world = SimWorld.new(cfg.seed, MAX_TICKS)
+    if game_text is .Some(game_raw) {
+        if (try std.json.Value.parse(game_raw)) is .Ok(gv) {
+            if arg_opt_val(gv, "play") is .Some(pv) {
+                if arg_opt_val(pv, "state") is .Some(stv) && !(stv is .Null) {
+                    world.play_state_json = canonical_json_value(stv)
+                }
+                if arg_opt_val(pv, "network") is .Some(pnv) {
+                    if arg_opt_val(pnv, "relevancy") is .Some(rv) {
+                        parse_relevancy_overrides(mut cfg.relevancy, rv)
+                    }
+                    rules.merge_from_json(pnv)
+                }
+            }
+        }
+    }
+    if arg_opt_val(args, "relevancy") is .Some(rv) {
+        parse_relevancy_overrides(mut cfg.relevancy, rv)
+    }
+    cfg.relevancy.validate()?
+
+    if scene_text is .Some(scene_raw) {
+        if (try std.json.Value.parse(scene_raw)) is .Ok(sv) {
+            if arg_opt_val(sv, "entities") is .Some(.List { items }) {
+                for ei in 0u64..items.len() {
+                    let ev = items[ei]
+                    let .Some(eid) = arg_opt_str(ev, "id") else { continue }
+                    if eid.is_empty() || world.find_entity(eid) is .Some(_) { continue }
+                    let tr: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                    let rot: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                    let sc: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+                    let vis_flag: bool = true
+                    let comps = ComponentMap.new()
+                    let parent_id: Option<str> = match rules.parents.get_view(eid) {
+                        .Some(p) => .Some(p.to_owned())
+                        .None => arg_opt_str(ev, "parent")
+                    }
+                    if parent_id is .Some(p) && !rules.parents.contains(eid) {
+                        let _ = rules.parents.insert(eid.clone(), p.clone())
+                    }
+                    if arg_opt_val(ev, "components") is .Some(cv) {
+                        if arg_opt_val(cv, "Transform") is .Some(tv) {
+                            if arg_opt_val(tv, "translation") is .Some(v) { tr = parse_f32_3(v, tr) }
+                            if arg_opt_val(tv, "rotation") is .Some(v) { rot = parse_f32_4(v, rot) }
+                            if arg_opt_val(tv, "scale") is .Some(v) { sc = parse_f32_3(v, sc) }
+                        }
+                        if arg_opt_val(cv, "Driver") is .Some(dv) {
+                            if arg_opt_bool(dv, "hidden").unwrap_or(false) { vis_flag = false }
+                            if arg_opt_str(dv, "visibility") is .Some(vs) {
+                                if !rules.entity_visibility.contains(eid) {
+                                    if parse_visibility(vs) is .Some(pv_enum) {
+                                        let _ = rules.entity_visibility.insert(eid.clone(), pv_enum)
+                                    }
+                                }
+                            }
+                            if arg_opt_val(dv, "componentVisibility") is .Some(.Object { keys: ck, values: cv_list }) {
+                                for ci in 0u64..ck.len() {
+                                    if cv_list[ci] is .Str { value } {
+                                        let scoped = "${eid}.${ck[ci]}"
+                                        if !rules.component_visibility.contains(scoped) {
+                                            if parse_visibility(value) is .Some(pv_enum) {
+                                                let _ = rules.component_visibility.insert(move scoped, pv_enum)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if arg_opt_val(dv, "components") is .Some(.Object { keys: dk, values: dvals }) {
+                                for di in 0u64..dk.len() {
+                                    comps.insert(dk[di], canonical_json_value(dvals[di]))
+                                }
+                            }
+                            if arg_opt_val(dv, "data") is .Some(datav) && !(datav is .Null) {
+                                comps.insert("data", canonical_json_value(datav))
+                            }
+                        }
+                    }
+                    let owner: Option<u64> = .None
+                    for si in 0u64..cfg.seats.len() {
+                        if cfg.seats[si].owns_entity(eid) { owner = .Some(si); break }
+                    }
+                    let ent = SimEntity {
+                        id: move eid
+                        translation: tr
+                        rotation: rot
+                        scale: sc
+                        velocity: [0.0f32, 0.0f32, 0.0f32]
+                        angular_velocity: [0.0f32, 0.0f32, 0.0f32]
+                        visible: vis_flag
+                        parent_id: move parent_id
+                        owner_seat: owner
+                        components: move comps
+                    }
+                    world.add_entity(move ent)
+                }
+            }
+        }
+    }
+    (move rules, move world)
+}
+
+/// Both authoring and dedicated rooms use the same seat and simulation
+/// limits. Project and manifest identity are set by the owning host.
+pub fn RoomConfig.open_args(
+    args: std.json.Value, build_id: str, default_seed: u32,
+    default_mode: str, default_diagnostics: Option<DiagnosticsMode>,
+) -> RoomConfig fails { pe_plugin.PluginError } {
+    let build = build_id.clone()
+    let seed = arg_opt_u64(args, "seed").unwrap_or(default_seed.to_u64()).to_u32()
+    // Default mode is "lockstep" matching Rust `config.rs:177` (projected requires explicit mode:"projected").
+    let mode_s = arg_opt_str(args, "mode").unwrap_or(default_mode.clone())
+    let mode = if mode_s == "lockstep" { ReplicationMode.Lockstep }
+        else if mode_s == "projected" { ReplicationMode.Projected }
+        else { fail pe_plugin.refused("invalid_mode", "mode must be lockstep or projected", "{}") }
+
+    let seats = Vec.new<SeatConfig>()
+    if arg_opt_val(args, "seats") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let sv = items[i]
+            let sc = SeatConfig.default()
+            if arg_opt_val(sv, "axes") is .Some(.List { items: ax }) {
+                for j in 0u64..ax.len() { if ax[j] is .Str { value } { sc.axes.push(value.clone()) } }
+            }
+            if arg_opt_val(sv, "entities") is .Some(.List { items: en }) {
+                for j in 0u64..en.len() { if en[j] is .Str { value } { sc.entities.push(value.clone()) } }
+            }
+            sc.ui = arg_opt_bool(sv, "ui").unwrap_or(false)
+            sc.team = arg_opt_str(sv, "team")
+            seats.push(move sc)
+        }
+    }
+    if args.get_view("seats") is .Some(_) && seats.is_empty() {
+        fail pe_plugin.refused("invalid_seats", "provide at least one seat", "{}")
+    }
+    if seats.is_empty() {
+        let s0 = SeatConfig.default()
+        s0.axes.push("moveX"); s0.axes.push("moveY"); s0.entities.push("p0")
+        seats.push(move s0)
+    }
+    let explicit_compact = arg_opt_bool(args, "compactInputs").unwrap_or(false)
+    let compact = validate_seats_with_mode(seats.view_of(), mode, explicit_compact) catch { e => fail net_err_to_plugin(e) }
+
+    let cfg = RoomConfig.default_with_seats(move seats, seed)
+    cfg.build = build.clone()
+    cfg.mode = mode
+    cfg.compact_inputs = compact
+    if mode == .Projected { cfg.checkpoint_journal = true; cfg.retain_recording = false }
+    cfg.diagnostics = default_diagnostics ?? RoomConfig.default_diagnostics(mode, cfg.seats.len())
+    if arg_opt_str(args, "diagnostics") is .Some(ds) {
+        cfg.diagnostics = if ds == "off" { .Off } else if ds == "sampled" { .Sampled } else if ds == "all" { .All }
+            else { fail pe_plugin.refused("invalid_diagnostics", "diagnostics must be all, sampled, or off", "{}") }
+    }
+    if arg_opt_u64(args, "diagnosticsSample") is .Some(ds) { cfg.diagnostics_sample = ds }
+    if arg_opt_bool(args, "checkpointJournal") is .Some(cj) { cfg.checkpoint_journal = cj }
+    if arg_opt_bool(args, "retainRecording") is .Some(rr) { cfg.retain_recording = rr }
+    if arg_opt_u64(args, "checkpointBytes") is .Some(cb) { cfg.checkpoint_bytes = cb }
+    if arg_opt_u64(args, "checkpointOps") is .Some(co) { cfg.checkpoint_ops = co }
+    if cfg.diagnostics_sample < 1u64 || cfg.diagnostics_sample > 16u64 {
+        fail pe_plugin.refused("invalid_diagnostics", "diagnosticsSample must be 1–16", "{}")
+    }
+    if cfg.checkpoint_bytes != 0u64 && (cfg.checkpoint_bytes < 4096u64 || cfg.checkpoint_bytes > 134217728u64) {
+        fail pe_plugin.refused("invalid_checkpoint", "checkpointBytes must be 0 or 4096–134217728", "{}")
+    }
+    if cfg.checkpoint_ops > 400000u64 { fail pe_plugin.refused("invalid_checkpoint", "checkpointOps must be 0–400000", "{}") }
+    cfg.snapshot_ticks = configured_ticks(args, "snapshotTicks", 3u32, 1u32, 60u32)?
+    cfg.max_prediction = configured_ticks(args, "maxPrediction", 12u32, 1u32, 120u32)?
+    cfg.grace_ticks = configured_ticks(args, "graceTicks", 180u32, 1u32, 1800u32)?
+    cfg.lag_ticks = configured_ticks(args, "lagTicks", 24u32, 0u32, 120u32)?
+    if arg_opt_val(args, "link") is .Some(lv) {
+        cfg.link = parse_impairment(lv) catch { e => fail net_err_to_plugin(e) }
+    }
+    move cfg
 }

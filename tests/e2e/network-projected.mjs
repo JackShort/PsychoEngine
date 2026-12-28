@@ -3,7 +3,7 @@
 // datagram continuity, and networked 3D spatial audio wiring.
 //
 // Run:
-//   node tests/e2e/network-projected.mjs [projected] [multiroom] [migration] [spatial] [gameplay] [seats]
+//   node tests/e2e/network-projected.mjs [projected] [multiroom] [migration] [spatial] [gameplay] [seats] [defaults]
 import assert from 'node:assert/strict'
 import {spawn, spawnSync} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
@@ -180,20 +180,10 @@ function createProjectedProject(label = 'proj', ops = projectedProjectOps()) {
   return {...ctx, build: end.build, playRevision: patched.revision, dir, standbyProject}
 }
 
-// Import decodeBinaryDelta + WebSocketTransport + LobbyClient directly from web/network.mjs
-// without loading player.js WASM (top-level static import `./player.js` needs a tiny stub or
-// exported package; let's export a package OR load from a staged temp directory with a stub player.js!).
+// The SDK loads the actual player lazily when a game replica requests it.
 async function loadNetworkModule() {
-  const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'pe-proj-sdk-'))
-  tempDirs.push(stage)
-  fs.copyFileSync(path.join(root, 'web/network.mjs'), path.join(stage, 'network.mjs'))
-  fs.writeFileSync(
-    path.join(stage, 'player.js'),
-    'export default async function init(){}\nexport class Game{constructor(){} tick(){return 0} digest(){return ""} ended(){return false} hud(){return "{}"} free(){}}\nexport class SoundProbe{constructor(){} free(){}}\n'
-  )
-  // Provide minimal globalThis.location for wsHref() in Node
   if (!globalThis.location) globalThis.location = {href: 'http://127.0.0.1/'}
-  return import(pathToFileURL(path.join(stage, 'network.mjs')).href)
+  return import(pathToFileURL(path.join(root, 'web/network.mjs')).href)
 }
 
 async function testProjectedAndBinaryDeltas(ctx, sdk) {
@@ -362,8 +352,32 @@ async function testMultiRoomPeHost(ctx, sdk) {
   assert.equal(l1.network, r1.network)
   assert.equal(l2.network, r2.network)
   await assert.rejects(() => sdk.LobbyClient.open(r2.joinCode, {wsUrl: r1.wsUrl}), /join code/i)
-  l1.close()
-  l2.close()
+  const alice = await l1.claim({seat: 0, name: 'alice'})
+  const transport = alice.transport
+  const state = {names: new Map(), baselines: new Map()}
+  const frames = []
+  transport.onbinarypush = bytes => frames.push(sdk.decodeBinaryDelta(bytes, state))
+  try {
+    const sync = await transport.exchange({op: 'sync', handshake: alice.handshake, binaryDelta: true})
+    assert.equal(sync.mode, 'projected')
+    assert.ok(sync.entities.some(e => e.id === 'turretBarrel'))
+    assert.ok(!JSON.stringify(sync).includes('top-secret-42'))
+    const ready = await transport.exchange({op: 'ready', ready: true})
+    assert.equal(ready.autoStarted, true)
+    await until('room-1 projected authority ticks', () => frames.some(f => f.to >= 12))
+    const doc = await (await fetch(summary.roomsUrl)).json()
+    assert.ok(doc.rooms[0].tick >= 12)
+    assert.equal(doc.rooms[1].tick, 0)
+    const frame = frames.at(-1)
+    const p0 = state.baselines.get([...state.names.entries()].find(([, name]) => name === 'p0')?.[0])
+    assert.ok(p0 && Math.abs(p0.at[0] - frame.to*0.25) < 0.002, 'expected game script to move p0')
+    assert.equal(doc.rooms[0].started, true)
+    assert.equal(doc.rooms[1].started, false)
+  } finally {
+    transport.close()
+    l1.close()
+    l2.close()
+  }
 
   // A request to stop drains the rooms
   proc.stop()
@@ -374,6 +388,8 @@ async function testMultiRoomPeHost(ctx, sdk) {
   assert.equal(status.code, 0, `pe host stderr: ${stderr}`)
   assert.equal(ended.reason, 'drained')
   assert.equal(ended.rooms.length, 2)
+  assert.ok(ended.rooms[0].tick >= 12)
+  assert.equal(ended.rooms[1].tick, 0)
   console.log(`   OK: 2 isolated rooms on ${new URL(summary.url).host}, drained cleanly with exit 0`)
 }
 
@@ -693,6 +709,35 @@ async function testSeatAuthority() {
   }
 }
 
+async function testDefaultOwnership(ctx) {
+  console.log('7) Derive controls from a sealed build and pin them to its revision...')
+  const build = ctx.build
+  ctx.write('network.open', {build, seats: []}, /at least one seat|invalid_seats/)
+  ctx.write('network.open', {build, seats: [{entities: ['never-built']}]}, /missing|unknown|entity|not in/)
+  const next = ctx.write('scene.patch', {base: ctx.playRevision, ops: [
+    {op: 'game.set', field: 'play', value: {controls: {actions: [{id: 'reload', key: 'KeyR'}]}}},
+  ]})
+  assert.notEqual(next.revision, ctx.playRevision)
+  const opened = ctx.write('network.open', {build})
+  const {network, handshake} = opened
+  const put = (op, args, failure) => ctx.write('network.' + op, {network, ...args}, failure)
+  try {
+    const seat = {seat: 0, client: null, reservedUntil: null, axes: ['fire', 'moveX', 'moveY'], entities: [], ui: true}
+    assert.deepEqual(opened.ownership, [seat])
+    const joined = put('join', {client: 'solo', seat: 0, handshake})
+    assert.deepEqual(joined.ownership, [{...seat, client: 'solo'}])
+    put('input', {client: 'solo', tick: 1, sequence: 1, input: {reload: 1}}, /own|axis|control/)
+    put('input', {client: 'solo', tick: 1, sequence: 1, input: {fire: 1, moveX: 0.5, uiEvents: [{code: 9}]}})
+    put('advance', {ticks: 2, settle: true})
+    const {recording} = ctx.read('network.recording', {network})
+    assert.equal(recording.inputs[0].input.uiEvents[0].code, 9)
+    assert.equal(recording.inputs[0].input.fire, 1)
+    console.log('   OK: implicit ownership and older sealed build', recording.digest)
+  } finally {
+    put('close', {})
+  }
+}
+
 async function main() {
   const sdk = await loadNetworkModule()
   const ctx = createProjectedProject('main')
@@ -702,6 +747,7 @@ async function main() {
   if (wanted('spatial')) await testSpatialAudioWiring(ctx)
   if (wanted('gameplay')) await testGameplayAuthority(sdk)
   if (wanted('seats')) await testSeatAuthority()
+  if (wanted('defaults')) await testDefaultOwnership(createProjectedProject('defaults'))
   console.log('ALL PROJECTED NETWORK CHECKS PASSED')
 }
 
