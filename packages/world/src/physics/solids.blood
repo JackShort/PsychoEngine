@@ -174,7 +174,7 @@ priv fn MeshTree.take_new(mut t: MeshTree, mut staged: Vec<MeshBvhNode>, made: M
         section: run.section, corner: 0u64, corners: run.corners, face: 0u64, faces: run.faces
         node: 0u64, nodes: made.nodes.len(), flat: 0u64, flats: made.vertex_flat.len(), radius: made.radius
     }
-    t.take_solid(mut staged, made, whole, run)
+    t.take_solid(mut staged, made, whole, run, true)
 }
 
 /// The tree over one solid of a body, with its own numbers of corners and faces.
@@ -215,15 +215,19 @@ priv fn MeshTree.add_solid_tree(
     recent.slots[slot] = .Some(SmallSolid { vertices: move vs, triangles: move ts, tree: move made })
 }
 
-/// Appends the solid at `p` of another tree. Its nodes wait in `staged` for their place, and there a
-/// branch counts from the root of its solid.
-priv fn MeshTree.take_solid(mut t: MeshTree, mut staged: Vec<MeshBvhNode>, from: MeshTree, p: SolidPlace, run: SolidPlace) {
-    let node = staged.len()
+/// New solids must retain their nodes until placement. For a reused solid
+/// the previous tree still owns them and they can go straight to their final slot.
+priv fn MeshTree.take_solid(
+    mut t: MeshTree, mut staged: Vec<MeshBvhNode>, from: MeshTree, p: SolidPlace, run: SolidPlace, staging: bool,
+) {
+    let node = if staging { staged.len() } else { p.node }
     let flat = t.vertex_flat.len()
-    for i in p.node..p.node + p.nodes {
-        let n = from.nodes[i]
-        n.first = if n.count > 0u32 { (n.first.to_u64() - p.face + run.face).to_u32() } else { n.first - p.node.to_u32() }
-        staged.push(n)
+    if staging {
+        for i in p.node..p.node + p.nodes {
+            let n = from.nodes[i]
+            n.first = if n.count > 0u32 { (n.first.to_u64() - p.face + run.face).to_u32() } else { n.first - p.node.to_u32() }
+            staged.push(n)
+        }
     }
     for i in p.face..p.face + p.faces {
         t.order.push((from.order[i].to_u64() - p.face + run.face).to_u32())
@@ -256,17 +260,22 @@ priv fn MeshTree.of_solids(b: Body, runs: [SolidPlace], old: MeshTree, known: [u
     t.solids.reserve(runs.len())
     let staged = Vec.with_capacity<MeshBvhNode>(runs.len())
     let items = Vec.with_capacity<TriItem>(runs.len())
+    let reused = 0u64
     for i in 0u64..runs.len() {
-        let root = staged.len()
-        if known[i] == NEW_SOLID {
+        let bounds = if known[i] == NEW_SOLID {
+            let root = staged.len()
             t.add_solid_tree(mut staged, b, runs[i], mut recent)
+            staged[root].bounds
         } else {
-            t.take_solid(mut staged, old, old.solids[known[i]], runs[i])
+            let existing = old.solids[known[i]]
+            reused += existing.nodes
+            t.take_solid(mut staged, old, existing, runs[i], false)
+            old.nodes[existing.node].bounds
         }
-        items.push(TriItem { idx: i.to_u32(), bounds: staged[root].bounds })
+        items.push(TriItem { idx: i.to_u32(), bounds })
     }
-    let nodes = Vec.with_capacity<MeshBvhNode>(staged.len() + runs.len())
-    place_solids(mut nodes, mut t.solids, staged.view_of(), mut items.slice_mut(0u64, runs.len()))
+    let nodes = Vec.with_capacity<MeshBvhNode>(staged.len() + reused + runs.len())
+    place_solids(mut nodes, mut t.solids, staged.view_of(), old, known, mut items.slice_mut(0u64, runs.len()))
     t.nodes = move nodes
     t
 }
@@ -274,16 +283,29 @@ priv fn MeshTree.of_solids(b: Body, runs: [SolidPlace], old: MeshTree, known: [u
 /// The branches above the solids, split like the faces of a mesh. A walk comes to the solids in the
 /// same order as on `main`, where two of them share a leaf.
 @deterministic
-priv fn place_solids(mut nodes: Vec<MeshBvhNode>, mut solids: Vec<SolidPlace>, staged: [MeshBvhNode], mut items: [TriItem]) {
+priv fn place_solids(
+    mut nodes: Vec<MeshBvhNode>, mut solids: Vec<SolidPlace>, staged: [MeshBvhNode],
+    old: MeshTree, known: [u64], mut items: [TriItem],
+) {
     let count = items.len()
     let here = nodes.len()
     if count == 1u64 {
         let k = items[0u64].idx.to_u64()
         let p = solids[k]
-        for i in p.node..p.node + p.nodes {
-            let n = staged[i]
-            if n.count == 0u32 { n.first += here.to_u32() }
-            nodes.push(n)
+        if known[k] == NEW_SOLID {
+            for i in p.node..p.node + p.nodes {
+                let n = staged[i]
+                if n.count == 0u32 { n.first += here.to_u32() }
+                nodes.push(n)
+            }
+        } else {
+            let source = old.solids[known[k]]
+            for i in p.node..p.node + p.nodes {
+                let n = old.nodes[i]
+                n.first = if n.count > 0u32 { (n.first.to_u64() - source.face + p.face).to_u32() }
+                    else { n.first - source.node.to_u32() + here.to_u32() }
+                nodes.push(n)
+            }
         }
         solids[k].node = here
         return
@@ -293,9 +315,9 @@ priv fn place_solids(mut nodes: Vec<MeshBvhNode>, mut solids: Vec<SolidPlace>, s
     if count > 2u64 { sort_tri_items(mut items, bounds.widest_axis()) }
     let mid = count / 2u64
     nodes.push(MeshBvhNode { bounds, first: 0u32, count: 0u32 })
-    place_solids(mut nodes, mut solids, staged, mut items[0u64..mid])
+    place_solids(mut nodes, mut solids, staged, old, known, mut items[0u64..mid])
     nodes[here].first = nodes.len().to_u32()
-    place_solids(mut nodes, mut solids, staged, mut items[mid..count])
+    place_solids(mut nodes, mut solids, staged, old, known, mut items[mid..count])
 }
 
 /// All that contacts need of a body after its checks.
@@ -318,10 +340,18 @@ priv fn Built.of_body_with_solids(b: Body, mut recent: RecentSolids) -> Built {
 
 /// What `next` needs in the place of this body, and where the two shapes differ. That is known only if
 /// the body stays where it is, and if both consist of solids or both have sections.
-fn BodyEntry.remade(e: BodyEntry, next: Body, translation: [f32; 3], rotation: [f32; 4], mut recent: RecentSolids) -> (Built, Option<Vec<[[f32; 3]; 2]>>) {
+fn BodyEntry.remade(mut e: BodyEntry, next: Body, translation: [f32; 3], rotation: [f32; 4], mut recent: RecentSolids) -> (Built, Option<Vec<[[f32; 3]; 2]>>) {
     let before = e.body
     let stays = e.pose.enabled && e.pose.translation == translation && e.pose.rotation == rotation
         && before.kind == next.kind && before.sensor == next.sensor && before.layer == next.layer && before.mask == next.mask
+    // A replacement can change body properties without moving any solid.
+    // The caller retires this entry immediately. Move the complete existing
+    // tree when both the indexed mesh and the section boundaries match.
+    if before.separate_sections && next.separate_sections && e.built is .Tree { .. }
+        && before.triangle_sections == next.triangle_sections && before.shape == next.shape {
+        let change: Option<Vec<[[f32; 3]; 2]>> = if stays { .Some([]) } else { .None }
+        return (std.mem.replace(mut e.built, .None), move change)
+    }
     if before.separate_sections && next.separate_sections && e.built is .Tree { tree } {
         let .Ok(runs) = next.solid_runs() else { return (Built.None, Option<Vec<[[f32; 3]; 2]>>.None) }
         let known = known_solids(before, tree.solids.view_of(), next, runs.view_of())
