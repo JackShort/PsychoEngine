@@ -340,9 +340,10 @@ pub fn WebGameWasmBridge.none() -> WebGameWasmBridge {
 
 pub struct WebGameSession {
     linked: Vec<world.CompiledProgramModule<pe_linked.Program>> = []
+    // Both normal and fallback runs own the authored project in run.template.
+    // Borrow it at the point of use so edits, seeks and reloads have one source.
     pub world_text: str
     pub script_source: str
-    pub project: world.Project
     pub read_issues: Vec<world.Issue>
     pub material_library: world.MaterialLibrary
     pub run: world.Run<WebGameplayModule, WebPluginSet>
@@ -461,7 +462,8 @@ priv fn build_param_store_from_project(project: world.Project) -> world.ParamSto
     store
 }
 
-fn WebGameSession.reconcile_params_from_project(mut g: WebGameSession, project: world.Project) {
+fn WebGameSession.reconcile_params_from_project(mut g: WebGameSession) {
+    let .Some(project) = g.run.template else { return }
     let next_store = build_param_store_from_project(project)
     let next_params = pe_codec.SortedMap.new<str>()
     let next_sources = pe_codec.SortedMap.new<str>()
@@ -565,7 +567,6 @@ pub fn WebGameSession.open(world_text: str, code_bytes: [u8]) -> Result<WebGameS
         linked: move linked
         world_text: world_text.clone()
         script_source: move script_src
-        project: move project
         read_issues: move issues
         material_library: move reading.library
         run: move run
@@ -720,10 +721,11 @@ pub fn WebGameSession.command(mut g: WebGameSession, cmd_json: str) -> Result<u3
 }
 
 pub fn WebGameSession.reset(mut g: WebGameSession, seed_opt: Option<u32>, seat_opt: Option<u8>) -> Result<(), str> {
+    let .Some(authored) = g.run.template else { return .Err("web session has no authored project") }
     let seed = match seed_opt { .Some(s) => s, .None => g.run.state.seed }
     let seat = match seat_opt { .Some(s) => s, .None => g.run.state.player }
-    let (new_run, started) = build_run_for_project(g.project, g.script_source, seed, seat)?
-    let linked = linked_for_play(g.project, g.script_source, started, mut new_run)?
+    let (new_run, started) = build_run_for_project(authored, g.script_source, seed, seat)?
+    let linked = linked_for_play(authored, g.script_source, started, mut new_run)?
     g.linked = move linked
     g.run = move new_run
     g.scene_epoch += 1u32
@@ -982,7 +984,7 @@ pub fn WebGameSession.status_json(mut g: WebGameSession) -> str {
     jb.push_raw(",\"receipts\":")
     jb.push_u64(g.run.receipts.len())
     jb.push_raw(",\"entities\":")
-    jb.push_u64(g.project.scene.entities.len())
+    jb.push_u64(if g.run.template is .Some(authored) { authored.scene.entities.len() } else { 0u64 })
     jb.push_raw(",\"activePlugins\":[")
     for i in 0u64..active_plugins.len() {
         if i > 0u64 { jb.push_byte(44u8) }
@@ -1200,7 +1202,8 @@ pub fn WebGameSession.play_state_json(mut g: WebGameSession) -> str {
 }
 
 pub fn WebGameSession.budget_telemetry_json(mut g: WebGameSession) -> str {
-    let out = g.run.budget_telemetry_json(g.project.budgets())
+    let .Some(authored) = g.run.template else { return "{}" }
+    let out = g.run.budget_telemetry_json(authored.budgets())
     g.last_out = out.clone()
     out
 }
@@ -1352,40 +1355,41 @@ priv fn extract_level_environment_json(raw_world_json: str, level_id: str, fallb
 }
 
 pub fn WebGameSession.level_header_json(mut g: WebGameSession) -> str {
+    let .Some(authored) = g.run.template else { return "{}" }
     let active_scene = match g.run.state.play.runtime.levels {
         .Some(lv) => lv.active_level.clone()
-        .None => g.project.scene.scene.clone()
+        .None => authored.scene.scene.clone()
     }
     let jb = world.JsonBuf.with_capacity(256u64)
     jb.push_raw("{\"scene\":")
     jb.push_str(active_scene)
     jb.push_raw(",\"ids\":[")
     let wrote_scoped = false
-    if g.project.game.play is .Some(play) {
+    if authored.game.play is .Some(play) {
         if play.levels is .Some(plan) {
             if plan.streamed {
                 if g.run.state.play.runtime.levels is .Some(lv) {
                     if lv.grid is .Some(grid) && lv.stream is .Some(st) && !st.cells.is_empty() {
                         let coords = Vec.with_capacity<world.CellCoord>(st.cells.len())
                         for ci in 0u64..st.cells.len() { coords.push(st.cells[ci].cell) }
-                        if g.project.stream_cell_entities(plan, grid, coords.view_of()) is .Ok(indices) {
+                        if authored.stream_cell_entities(plan, grid, coords.view_of()) is .Ok(indices) {
                             for i in 0u64..indices.len() {
                                 if i > 0u64 { jb.push_byte(44u8) }
                                 let idx = indices[i]
-                                if idx < g.project.scene.entities.len() {
-                                    jb.push_str(g.project.scene.entities[idx].id)
+                                if idx < authored.scene.entities.len() {
+                                    jb.push_str(authored.scene.entities[idx].id)
                                 }
                             }
                             wrote_scoped = true
                         }
                     }
                 }
-            } else if g.project.level_entities(plan, active_scene) is .Ok(indices) {
+            } else if authored.level_entities(plan, active_scene) is .Ok(indices) {
                 for i in 0u64..indices.len() {
                     if i > 0u64 { jb.push_byte(44u8) }
                     let idx = indices[i]
-                    if idx < g.project.scene.entities.len() {
-                        jb.push_str(g.project.scene.entities[idx].id)
+                    if idx < authored.scene.entities.len() {
+                        jb.push_str(authored.scene.entities[idx].id)
                     }
                 }
                 wrote_scoped = true
@@ -1393,9 +1397,9 @@ pub fn WebGameSession.level_header_json(mut g: WebGameSession) -> str {
         }
     }
     if !wrote_scoped {
-        for i in 0u64..g.project.scene.entities.len() {
+        for i in 0u64..authored.scene.entities.len() {
             if i > 0u64 { jb.push_byte(44u8) }
-            jb.push_str(g.project.scene.entities[i].id)
+            jb.push_str(authored.scene.entities[i].id)
         }
     }
     jb.push_raw("],\"standins\":[],\"environment\":")
@@ -1516,6 +1520,7 @@ pub fn WebGameSession.swap_scene_json(
     to_rev: str,
     pose_mode_str: str,
 ) -> Result<str, str> {
+    let .Some(authored) = g.run.template else { return .Err("web session has no authored project") }
     let reading = read_web_project(next_world_json)
     let mode_name = if pose_mode_str == "authored" {
         "authored"
@@ -1531,13 +1536,12 @@ pub fn WebGameSession.swap_scene_json(
     } else {
         .Preserve
     }
-    let rearranged = is_scene_rearranged_only(g.project, reading.project)
+    let rearranged = is_scene_rearranged_only(authored, reading.project)
     let baked = match g.run.swap_scene(reading.project, mode) {
         .Ok(ops) => move ops
         .Err(why) => { g.last_err = why.clone(); return .Err(why) }
     }
-    if g.run.template() is .Some(tpl) { g.project = move tpl }
-    g.reconcile_params_from_project(g.project)
+    g.reconcile_params_from_project()
     g.world_text = next_world_json.clone()
     g.material_library = move reading.library
     g.read_issues = move reading.issues
@@ -1652,11 +1656,12 @@ pub fn WebGameSession.describe_params_json(mut g: WebGameSession) -> str {
 }
 
 pub fn WebGameSession.set_param(mut g: WebGameSession, name: str, val_json: str) -> Result<u32, str> {
+    let .Some(authored) = g.run.template else { return .Err("web session has no authored project") }
     let parsed = std.json.Value.parse(val_json) catch { _ => {
         g.last_err = "invalid parameter JSON"
         return .Err("invalid parameter JSON")
     } }
-    let pv = match g.run.state.play.params.host_value(g.project,name,parsed) {
+    let pv = match g.run.state.play.params.host_value(authored,name,parsed) {
         .Ok(v) => v
         .Err(why) => { g.last_err = why.clone(); return .Err(why) }
     }
@@ -1670,11 +1675,12 @@ pub fn WebGameSession.set_param(mut g: WebGameSession, name: str, val_json: str)
 }
 
 pub fn WebGameSession.set_param_preview(mut g: WebGameSession, name: str, val_json: str) -> Result<(), str> {
+    let .Some(authored) = g.run.template else { return .Err("web session has no authored project") }
     let parsed = std.json.Value.parse(val_json) catch { _ => {
         g.last_err = "invalid parameter preview JSON"
         return .Err("invalid parameter preview JSON")
     } }
-    let pv = match g.run.state.play.params.host_value(g.project,name,parsed) {
+    let pv = match g.run.state.play.params.host_value(authored,name,parsed) {
         .Ok(v) => v
         .Err(why) => { g.last_err = why.clone(); return .Err(why) }
     }

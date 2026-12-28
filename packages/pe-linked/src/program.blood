@@ -85,13 +85,27 @@ pub fn seek<M: world.GameplayModule, P: world.PluginSet + std.Storable>(
     project: world.Project, mut run: world.Run<M, P>,
     mut linked: Vec<world.CompiledProgramModule<Program>>, target: u32,
 ) -> Result<str, str> {
+    seek_from(.Some(project), mut run, mut linked, target)
+}
+
+/// When the run owns the only copy of the project, borrow the replay's
+/// template after the fork. This avoids aliasing the run being replaced.
+pub fn seek_from<M: world.GameplayModule, P: world.PluginSet + std.Storable>(
+    supplied: Option<view world.Project>, mut run: world.Run<M, P>,
+    mut linked: Vec<world.CompiledProgramModule<Program>>, target: u32,
+) -> Result<str, str> {
     if linked.is_empty() { return run.seek(target) }
     if target > run.horizon { return .Err("seek_past_horizon") }
     if target == run.state.tick && run.paused_error is .None { return .Ok(run.digest()) }
     let next = run.fork_empty()?
     next.inputs = run.inputs.clone_tape()
     next.horizon = run.horizon
-    let module = for_run(project, next)?
+    let module = if supplied is .Some(project) {
+        for_run(project, next)?
+    } else {
+        let .Some(opening) = next.template else { return .Err("linked seek has no authored project") }
+        for_run(opening, next)?
+    }
     while next.state.tick < target && next.state.result is .None {
         next.step_recorded(mut module)?
     }

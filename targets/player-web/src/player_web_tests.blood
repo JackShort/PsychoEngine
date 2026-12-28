@@ -1638,7 +1638,8 @@ test "web_scene_painter_placeholder_materials_rgba8_and_bc7" {
     // Install directly into a real `TextureStore` via `WebScenePainter.open` using a scene whose catalogue has materials
     let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
     let empty_sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
-    let .Ok(cooked) = try art.cook_scene(g.project, empty_sources) else { assert false; return }
+    let .Some(authored) = g.run.template else { assert false; return }
+    let .Ok(cooked) = try art.cook_scene(authored, empty_sources) else { assert false; return }
     let .Some(sc_raw) = cooked.files.get_view("scenery.json") else { assert false; return }
     let .Some(f_raw) = cooked.files.get_view("scenery/foundation.mesh") else { assert false; return }
     // Inject a material entry into scenery.json with empty coarse_bytes (exact browser `Renderer.connect` path!)
@@ -1972,7 +1973,7 @@ test "web_scene_painter_multi_level_scoped_open_virtual_texture_and_budget_safet
     }
     """
     let .Ok(mlg) = WebGameSession.open(ml_world, []) else { assert false; return }
-    let hall_proj = scoped_project_for_active_level(mlg)
+    let .Ok(hall_proj) = scoped_project_for_active_level(mlg) else { assert false; return }
     assert hall_proj.scene.scene == "hall"
     assert hall_proj.scene.entities.len() == 2u64
     let empty_sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
@@ -2183,7 +2184,7 @@ pub fn step(state: str, input: str) -> Result<str, str> {
 
     // 2. `WebScenePainter`: `jitter: false`, `clusterError`, `clusterDepth`, `presentationSim`,
     //    `clusterAdvice`, transparent UI composite clear, and `prepare/decode/release_cluster_snapshot`
-    let scoped = scoped_project_for_active_level(g)
+    let .Ok(scoped) = scoped_project_for_active_level(g) else { assert false; return }
     let empty_sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
     let .Ok(cooked) = try art.cook_scene(scoped, empty_sources) else { assert false; return }
     let .Some(sc_raw) = cooked.files.get_view("scenery.json") else { assert false; return }
@@ -2301,7 +2302,7 @@ test "web_scoped_level_overrides_terrain_environment_and_header" {
     let .Ok(g) = WebGameSession.open(trip_world, sb) else { assert false; return }
 
     // Initial level `shore` keeps base terrain/environment
-    let p_shore = scoped_project_for_active_level(g)
+    let .Ok(p_shore) = scoped_project_for_active_level(g) else { assert false; return }
     assert p_shore.scene.scene == "shore"
     assert p_shore.game.terrain_or_default().turf == 0x557744u32
     assert p_shore.game.environment.fog < 0.01f32
@@ -2314,7 +2315,7 @@ test "web_scoped_level_overrides_terrain_environment_and_header" {
     assert hdr_vault.contains("\"fog\":0.12")
 
     // Scoped project for `vault` applies `vault`'s terrain (`#315B6D`) and environment (`fog: 0.12`, `sun`)!
-    let p_vault = scoped_project_for_active_level(g)
+    let .Ok(p_vault) = scoped_project_for_active_level(g) else { assert false; return }
     assert p_vault.scene.scene == "vault"
     assert p_vault.game.terrain_or_default().turf == 0x315B6Du32
     assert std.f32.abs(p_vault.game.environment.fog - 0.12f32) < 1.0e-4f32
@@ -2339,7 +2340,7 @@ test "web_scene_painter_settle_and_clear_gi_warmup" {
     // (unseen hurried GI warmup without presenting) and `"clearGi"` (relight reset vs preservation).
     let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
     assert g.advance(4u32) == .Ok(4u32)
-    let scoped = scoped_project_for_active_level(g)
+    let .Ok(scoped) = scoped_project_for_active_level(g) else { assert false; return }
     let empty_sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
     let .Ok(cooked) = try art.cook_scene(scoped, empty_sources) else { assert false; return }
     let .Some(sc_raw) = cooked.files.get_view("scenery.json") else { assert false; return }
@@ -2467,7 +2468,7 @@ test "web_streamed_cell_crossing_matches_native_run_digest_and_recording" {
 
 test "web_scene_painter_clustered_set_limit_released_requests_and_mixed_levels" {
     let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
-    let scoped = scoped_project_for_active_level(g)
+    let .Ok(scoped) = scoped_project_for_active_level(g) else { assert false; return }
     let empty_sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
     let .Ok(cooked) = try art.cook_scene(scoped, empty_sources) else { assert false; return }
     let .Some(sc_raw) = cooked.files.get_view("scenery.json") else { assert false; return }
@@ -2832,24 +2833,25 @@ test "web_scene_survey_keeps_pending_readbacks_separate_across_release_and_resiz
 test "web_scene_painter_rejects_missing_damaged_and_mismatched_foundations" {
     let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
     let empty_sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
-    let .Ok(cooked) = try art.cook_scene(g.project, empty_sources) else { assert false; return }
+    let .Some(authored) = g.run.template else { assert false; return }
+    let .Ok(cooked) = try art.cook_scene(authored, empty_sources) else { assert false; return }
     let .Some(sc) = cooked.files.get_view("scenery.json") else { assert false; return }
     let .Some(f) = cooked.files.get_view("scenery/foundation.mesh") else { assert false; return }
     let manifest = std.text.from_utf8_lossy(sc.view_of())
     let bytes = f.view_of()
     let short = bytes[0u64..bytes.len() - 1u64]
-    let .Err(missing) = build_web_scene_pack(g.world_text, g.project, manifest, [], [], [], .Rgba8) else { assert false; return }
+    let .Err(missing) = build_web_scene_pack(g.world_text, authored, manifest, [], [], [], .Rgba8) else { assert false; return }
     assert missing.contains("missing foundation.mesh")
-    let .Err(no_manifest) = build_web_scene_pack(g.world_text, g.project, "", bytes, [], [], .Rgba8) else { assert false; return }
+    let .Err(no_manifest) = build_web_scene_pack(g.world_text, authored, "", bytes, [], [], .Rgba8) else { assert false; return }
     assert no_manifest.contains("missing scenery.json")
-    let .Err(bad) = build_web_scene_pack(g.world_text, g.project, "?", bytes, [], [], .Rgba8) else { assert false; return }
+    let .Err(bad) = build_web_scene_pack(g.world_text, authored, "?", bytes, [], [], .Rgba8) else { assert false; return }
     assert bad.contains("scenery.json")
-    let .Err(truncated) = build_web_scene_pack(g.world_text, g.project, manifest, short, [], [], .Rgba8) else { assert false; return }
+    let .Err(truncated) = build_web_scene_pack(g.world_text, authored, manifest, short, [], [], .Rgba8) else { assert false; return }
     assert truncated.contains("foundation.mesh")
     let wrong = bytes.to_vec()
     wrong[0u64] ^= 1u8
-    assert build_web_scene_pack(g.world_text, g.project, manifest, wrong.view_of(), [], [], .Rgba8) is .Err(_)
-    assert build_web_scene_pack(g.world_text, g.project, "", [], [], [], .Rgba8) is .Ok(_)
+    assert build_web_scene_pack(g.world_text, authored, manifest, wrong.view_of(), [], [], .Rgba8) is .Err(_)
+    assert build_web_scene_pack(g.world_text, authored, "", [], [], [], .Rgba8) is .Ok(_)
     let .Ok((sp, _)) = WebScenePainter.open(
         g, manifest, bytes, [], [], 160u32, 90u32, 160u32, 90u32, true, 0u32, 134_217_728u64, false, "{}",
     ) else { assert false; return }
@@ -2861,7 +2863,8 @@ test "web_scene_painter_rejects_missing_damaged_and_mismatched_foundations" {
 test "web_scene_painter_matches_large_page_profiles_and_enforces_adapter_bounds" {
     let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
     let empty_sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
-    let .Ok(cooked) = try art.cook_scene(g.project, empty_sources) else { assert false; return }
+    let .Some(authored) = g.run.template() else { assert false; return }
+    let .Ok(cooked) = try art.cook_scene(authored, empty_sources) else { assert false; return }
     let .Some(sc) = cooked.files.get_view("scenery.json") else { assert false; return }
     let .Some(f) = cooked.files.get_view("scenery/foundation.mesh") else { assert false; return }
     let .Ok(catalogue) = try art.Catalogue.read(sc.view_of()) else { assert false; return }
@@ -2874,8 +2877,8 @@ test "web_scene_painter_matches_large_page_profiles_and_enforces_adapter_bounds"
     for target in [world.BudgetTarget.Any, world.BudgetTarget.Native, world.BudgetTarget.Web] {
         let budgets = world.Budgets.default()
         budgets.target = .Some(target)
-        g.project.game.budgets = .Some(move budgets)
-        let result = build_web_scene_pack(g.world_text, g.project, manifest, f.view_of(), [], [], .Rgba8)
+        authored.game.budgets = .Some(move budgets)
+        let result = build_web_scene_pack(g.world_text, authored, manifest, f.view_of(), [], [], .Rgba8)
         if target == .Web {
             let .Err(reason) = move result else { assert false; return }
             assert reason.contains("page list")
@@ -2884,7 +2887,8 @@ test "web_scene_painter_matches_large_page_profiles_and_enforces_adapter_bounds"
             assert pack.native && pack.catalogue.scene.pages[1u64].id == art.CLUSTER_PORTABLE.max_page_id
         }
     }
-    let (limits, _) = make_web_pool_limits(.Compact, g.project, "{\"maxTextureArrayLayers\":256,\"maxTextureDimension2D\":4096}")
+    let .Some(authored) = g.run.template else { assert false; return }
+    let (limits, _) = make_web_pool_limits(.Compact, authored, "{\"maxTextureArrayLayers\":256,\"maxTextureDimension2D\":4096}")
     let room = pe_render.TextureRoom.of(limits, .Compact)
     assert room.layers == 256u32 && room.max_tex_2d == 4096u32
     let k = pe_render.Keeper.within(160u32, 90u32, limits)
@@ -2897,7 +2901,7 @@ test "web_scene_painter_matches_large_page_profiles_and_enforces_adapter_bounds"
         _ => false
     }
     assert rejected
-    let (big, _) = make_web_pool_limits(.Standard, g.project, "{\"maxTextureArrayLayers\":2048}")
+    let (big, _) = make_web_pool_limits(.Standard, authored, "{\"maxTextureArrayLayers\":2048}")
     assert pe_render.TextureRoom.of(big, .Standard).layers.to_u64() == art.MAX_LAYERS
 }
 

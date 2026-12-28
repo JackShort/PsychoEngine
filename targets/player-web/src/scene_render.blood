@@ -322,12 +322,13 @@ priv fn web_apply_level_overrides(mut proj: world.Project, raw_game_or_world_jso
     }
 }
 
-/// Clones `game.project` scoped strictly to the currently active level (or resident streamed cells)
+/// Clones the authored project scoped strictly to the currently active level (or resident streamed cells)
 /// so `ScenePack` / `SceneCast.of` matches the active level's cooked `scenery.json` 1:1, applies
 /// per-level `terrain` and `environment` overrides, and never trips `"missing visual slot"` on
 /// entities belonging to other levels (`hall` vs `vault`).
-fn scoped_project_for_active_level(game: WebGameSession) -> world.Project {
-    let proj = game.project.clone_project()
+fn scoped_project_for_active_level(game: WebGameSession) -> Result<world.Project, str> {
+    let .Some(authored) = game.run.template else { return .Err("web session has no authored project") }
+    let proj = authored.clone_project()
     if proj.game.play is .Some(play) && play.levels is .Some(plan) {
         if plan.streamed {
             // Streamed worlds cook `scenery.json` from the shared shell (shared roots + descendants,
@@ -402,7 +403,7 @@ fn scoped_project_for_active_level(game: WebGameSession) -> world.Project {
             web_apply_level_overrides(mut proj, game.world_text, active)
         }
     }
-    proj
+    .Ok(move proj)
 }
 
 /// Computes `Mat4` from `(translation, rotation, scale)` matching `scene_actors.blood::placing`.
@@ -1090,7 +1091,7 @@ priv fn prepare_web_scene_pack_meta(
     str,
     str,
 ), str> {
-    let scoped_proj = scoped_project_for_active_level(game)
+    let scoped_proj = scoped_project_for_active_level(game)?
     let pack = web_scene_geometry(
         move scoped_proj, game.material_library, scenery_json, foundation_bytes, coarse_bytes, sky_bytes, format,
     )?
@@ -1388,11 +1389,12 @@ pub fn WebScenePainter.open_boxed(
     has_surface: bool,
     options_json: str,
 ) -> Result<(std.Box<WebScenePainter>, pe_gpu_abi.FrameHeader), str> {
+    let .Some(authored) = game.run.template else { return .Err("web session has no authored project") }
     let opts = parse_web_scene_open_opts(
         width, height, resolve_width, resolve_height,
         compact, block_format_code, binding_limit_in, options_json,
     )?
-    let opening_grade = game.project.game.environment.grade ?? world.Grade.default()
+    let opening_grade = authored.game.environment.grade ?? world.Grade.default()
     let max_side = 8192u32
     if (try std.json.Value.parse(options_json)) is .Ok(limits) {
         if limits.get_view("maxTextureDimension2D") is .Some(v) && v.as_u64() is .Some(n) && n >= 2048u64 && n <= 32768u64 {
@@ -1405,7 +1407,7 @@ pub fn WebScenePainter.open_boxed(
         proxies_count, proxies_digest, conventional_json,
     ) = prepare_web_scene_pack_meta(game, scenery_json, foundation_bytes, coarse_bytes, sky_bytes, opts.format)?
 
-    let (keeper_box, resolved_budgets) = open_keeper_boxed(opts.rw, opts.rh, opts.tier, game.project, options_json)
+    let (keeper_box, resolved_budgets) = open_keeper_boxed(opts.rw, opts.rh, opts.tier, authored, options_json)
     let running = {
         let kl = keeper_box.view_of_mut()
         open_running_scene_boxed(mut kl[0u64], move pack_box, game, pe_stage.SceneOptions {
@@ -1423,8 +1425,8 @@ pub fn WebScenePainter.open_boxed(
     }
 
     let can_coat = false
-    for i in 0u64..game.project.scripts.len() {
-        if game.project.scripts.val_at_view(i) is .Some(raw) && raw.contains("coat") { can_coat = true; break }
+    for i in 0u64..authored.scripts.len() {
+        if authored.scripts.val_at_view(i) is .Some(raw) && raw.contains("coat") { can_coat = true; break }
     }
     .Ok(finish_web_scene_painter_boxed(
         move keeper_box,
@@ -1679,6 +1681,7 @@ fn WebScenePainter.prepare_picture(
     alpha_in: f32,
     opts_json: str,
 ) -> Result<WebPreparedView, str> {
+    let .Some(authored) = game.run.template else { return .Err("web session has no authored project") }
     sp.begin_stream()
 
     let alpha = pe_math.f32_clamp(alpha_in, 0.0f32, 1.0f32)
@@ -1922,11 +1925,11 @@ fn WebScenePainter.prepare_picture(
         }
     }
     if !held_poses.is_empty() {
-        let scoped_now = scoped_project_for_active_level(game)
+        let scoped_now = scoped_project_for_active_level(game)?
         apply_actor_transforms(mut sp, scoped_now, held_poses.view_of())
         sp.held_active = true
     } else if sp.held_active {
-        let scoped_now = scoped_project_for_active_level(game)
+        let scoped_now = scoped_project_for_active_level(game)?
         apply_actor_transforms(mut sp, scoped_now, [])
         sp.held_active = false
     }
@@ -1983,7 +1986,7 @@ fn WebScenePainter.prepare_picture(
     let scene_grade = if !has_custom_cam && base_lens.grade is .Some(_) { base_lens.grade } else { game.run.state.play.runtime.post_grade }
     let effective_grade = match grade_ovr {
         .Some(g) => g
-        .None => scene_grade ?? (game.project.game.environment.grade ?? world.Grade.default())
+        .None => scene_grade ?? (authored.game.environment.grade ?? world.Grade.default())
     }
     let eff_optics: Option<world.CameraOptics> = if stereo_ovr { .None } else if !has_custom_cam && optics_ovr is .None { base_lens.optics } else { optics_ovr }
     let tier_lens = !offline && sp.tier.lens_effects()
@@ -2009,7 +2012,7 @@ fn WebScenePainter.prepare_picture(
         effective_grade.streaks(lens_optics)
     }
     let adapts = effective_grade.adapts()
-    let is_graded = offline || !(grade_ovr is .None) || !(scene_grade is .None) || !(game.project.game.environment.grade is .None) || !(exposure_ovr is .None)
+    let is_graded = offline || !(grade_ovr is .None) || !(scene_grade is .None) || !(authored.game.environment.grade is .None) || !(exposure_ovr is .None)
     let want_jitter = !offline && jitter_ovr && sp.smooth.is_temporal() && debug_ovr == 0u32
     let has_weather_ovr = !(sun_ovr is .None) || !(strength_ovr is .None) || !(clouds_ovr is .None) || !(rain_ovr is .None) || !(wind_ovr is .None) || fog_ovr is .Some(_) || exposure_ovr is .Some(_)
     let weather = game.run.state.play.weather.current()
@@ -2121,7 +2124,7 @@ fn WebScenePainter.prepare_picture(
             ) else { return .Err("invalid stereo tracking pose") }
             ui.rig = .Some(rig)
             if xr_hands is .Some(hands) {
-                rsl[0u64].xr_actors = hands.resolve(rig, game.project, game.run.state.play.controls)?
+                rsl[0u64].xr_actors = hands.resolve(rig, authored, game.run.state.play.controls)?
             }
         }
         rsl[0u64].painter.ui_needs_depth = ui.loaded && ui.spatial()
@@ -2368,6 +2371,7 @@ pub fn WebScenePainter.replace_scene(
     coarse_bytes: [u8],
     sky_bytes: [u8],
 ) -> Result<(str, pe_gpu_abi.FrameHeader), str> {
+    let .Some(authored) = game.run.template else { return .Err("web session has no authored project") }
     if expected_tick >= 0i64 && game.run.state.tick.to_i64() != expected_tick {
         return .Err("Scene replacement tick mismatch")
     }
@@ -2447,7 +2451,7 @@ pub fn WebScenePainter.replace_scene(
     jw.begin_object()
     jw.field_u64("tick", game.run.state.tick.to_u64())
     jw.field_u64("modelGeneration", sp.model_generation)
-    jw.field_u64("entities", game.project.scene.entities.len())
+    jw.field_u64("entities", authored.scene.entities.len())
     jw.field_bool("pipelinesRebuilt", false)
     jw.field_bool("targetsRebuilt", false)
     jw.end_object()
@@ -2460,7 +2464,7 @@ pub fn WebScenePainter.relocate(mut sp: WebScenePainter, game: WebGameSession) {
         let running = sp.running.view_of_mut()
         running[0u64].relocate(game.run.state.play, game.run.state.tick)
     }
-    let scoped_now = scoped_project_for_active_level(game)
+    let .Ok(scoped_now) = scoped_project_for_active_level(game) else { return }
     apply_actor_transforms(mut sp, scoped_now, [])
     sp.live.last_sight_valid = false
     sp.held_active = false
@@ -2477,6 +2481,7 @@ pub fn WebScenePainter.rearrange_scene(
     game: WebGameSession,
     expected_tick: i64,
 ) -> Result<str, str> {
+    let .Some(authored) = game.run.template else { return .Err("web session has no authored project") }
     if expected_tick >= 0i64 && game.run.state.tick.to_i64() != expected_tick {
         return .Err("Scene replacement tick mismatch")
     }
@@ -2484,13 +2489,13 @@ pub fn WebScenePainter.rearrange_scene(
         let rsl = sp.running.view_of_mut()
         rsl[0u64].sync_tick(game.run.state.play, game.run.state.tick, true)
     }
-    let scoped_now = scoped_project_for_active_level(game)
+    let scoped_now = scoped_project_for_active_level(game)?
     apply_actor_transforms(mut sp, scoped_now, [])
     sp.held_active = false
     sp.last_tick_seen = game.run.state.tick
     sp.last_scene_epoch = game.scene_epoch
     sp.model_generation += 1u64
-    let entities = game.project.scene.entities.len()
+    let entities = authored.scene.entities.len()
     let jw = std.json.Writer.new()
     jw.begin_object()
     jw.field_u64("tick", game.run.state.tick.to_u64())
@@ -2829,9 +2834,10 @@ pub fn WebScenePainter.requests(mut sp: WebScenePainter) -> Vec<u32> {
 // ---------------------------------------------------------------------------
 
 priv fn WebScenePainter.prepare_streamed_cells(mut sp: WebScenePainter, game: WebGameSession, eye: pe_math.Vec3, alpha: f32) -> Result<(), str> {
+    let .Some(authored) = game.run.template else { return .Err("web session has no authored project") }
     if game.run.state.play.runtime.levels is .None { return .Ok(()) }
     let rsl = sp.running.view_of_mut()
-    let _ = rsl[0u64].want_cell_models(game.project, game.run.state.play)
+    let _ = rsl[0u64].want_cell_models(authored, game.run.state.play)
     rsl[0u64].prepare_cells(mut sp.keeper, game.run.state.play, eye, alpha) catch {
         _ => return .Err("could not prepare streamed cell GPU resources")
     }
@@ -2840,12 +2846,13 @@ priv fn WebScenePainter.prepare_streamed_cells(mut sp: WebScenePainter, game: We
 
 /// Geometry pages that the models of the live cells still lack (`origin/main:far_field.rs::cell_pages`).
 pub fn WebScenePainter.cell_pages(mut sp: WebScenePainter, game: WebGameSession) -> Vec<u32> {
+    let .Some(authored) = game.run.template else { return [] }
     let out = Vec.new<u32>()
     let rsl = sp.running.view_of_mut()
     if rsl[0u64].painter.scene.is_empty() || rsl[0u64].painter.scene[0u64].pages.is_empty() {
         return out
     }
-    let needed = rsl[0u64].want_cell_models(game.project, game.run.state.play)
+    let needed = rsl[0u64].want_cell_models(authored, game.run.state.play)
     for i in 0u64..needed.len() {
         let pg = needed[i]
         if !rsl[0u64].painter.scene[0u64].pages[0u64].pages.has(pg) {

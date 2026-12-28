@@ -53,11 +53,12 @@ priv fn WebGameSession.revision(g: WebGameSession) -> WebRevision {
 }
 
 fn WebGameSession.check_replacement(g: WebGameSession, reading: world.Reading) -> Result<(), str> {
+    let .Some(authored) = g.run.template else { return .Err("web session has no authored project") }
     if g.program_changes.len() >= 4096u64 { return .Err("at most 4096 live epochs per run") }
     for issue in reading.issues {
         if !g.read_issues.contains(issue) { return .Err("${issue.path}: ${issue.message}") }
     }
-    g.project.check_program_topology(reading.project)
+    authored.check_program_topology(reading.project)
 }
 
 fn WebGameSession.begin_typed_reload(
@@ -156,7 +157,7 @@ fn WebGameSession.commit_program(
     mut g: WebGameSession, move change: WebProgramChange, move module: WebGameplayModule, before: str,
 ) -> str {
     let previous = g.revision()
-    let old_project = g.project.clone_project()
+    let old_project = g.run.template.take()
     let old_code = g.run.script_code.clone()
     let identity = if change.digest.is_empty() {
         world.gameplay_identity(change.project.simulation_identity(), module)
@@ -168,9 +169,8 @@ fn WebGameSession.commit_program(
     let code: [u8] = change.script
     g.run.script_code = code.to_vec()
     g.script_source = move change.script
-    g.project = move change.project
-    g.run.template = .Some(g.project.clone_project())
-    g.reconcile_params_from_project(g.project)
+    g.run.template = .Some(move change.project)
+    g.reconcile_params_from_project()
     g.world_text = move change.world_text
     g.material_library = move change.material_library
     g.read_issues = move change.read_issues
@@ -183,7 +183,9 @@ fn WebGameSession.commit_program(
         before: before.clone(), after: g.run.digest(), kind: .Some("program"), pose_mode: .None
     }
     let text = stamp.text()
-    g.run.remember_program(move old_project, move old_code, move stamp)
+    if old_project is .Some(previous_project) {
+        g.run.remember_program(move previous_project, move old_code, move stamp)
+    }
     g.program_changes.truncate(g.applied_changes)
     g.program_changes.push(WebProgramEpoch { previous: move previous, next: g.revision() })
     g.applied_changes += 1u64
@@ -218,7 +220,6 @@ fn WebGameSession.sync_program(mut g: WebGameSession) {
     let rev = if index == 0u64 {
         g.program_changes[0u64].previous.duplicate()
     } else { g.program_changes[index - 1u64].next.duplicate() }
-    if g.run.template() is .Some(project) { g.project = move project }
     g.script_source = move rev.script
     g.edition = move rev.edition
     // A seek across a program epoch restores its presentation data as well as its code.
