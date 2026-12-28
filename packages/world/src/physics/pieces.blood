@@ -107,6 +107,7 @@ pub fn Physics.insert_pieces(mut w: Physics, pieces: [Piece]) -> Result<(), str>
         let id = pieces[order[k]].id
         if id == pieces[order[k - 1u64]].id { return .Err("Expected a unique body ID and at most ${limit} bodies, got \"${id}\"") }
     }
+    let layout = w.before_body_edits([])
     let places = Vec.with_capacity<u64>(order.len())
     for k in 0u64..order.len() {
         let (_, at) = w.find_body(pieces[order[k]].id)
@@ -144,6 +145,7 @@ pub fn Physics.insert_pieces(mut w: Physics, pieces: [Piece]) -> Result<(), str>
         w.indices.moved(index, i)
     }
     w.forget_places()
+    w.after_body_edits(layout.view_of())
     .Ok(())
 }
 
@@ -256,7 +258,9 @@ priv fn Physics.check_remains(w: Physics, all: [Remains]) -> Result<Vec<bool>, s
 /// All of them or, with an error, none.
 priv fn Physics.replace_all(mut w: Physics, move all: Vec<Remains>) -> Result<(), str> {
     let gone = w.check_remains(all.view_of())?
+    if all.is_empty() { return .Ok(()) }
     w.let_go(gone.view_of())
+    let layout = w.before_body_edits(gone.view_of())
     // Those that get no body leave first, so that there is room for the others
     let leaves = w.no_marks()
     let any = false
@@ -292,6 +296,7 @@ priv fn Physics.replace_all(mut w: Physics, move all: Vec<Remains>) -> Result<()
     }
     // Removing and reinserting the fractured bodies invalidated the lookup hints.
     // The rest of the tick still has to visit the actors (`physics/pieces.rs`, `4afe466c7`).
+    w.after_body_edits(layout.view_of())
     w.prepare_reads()
     .Ok(())
 }
@@ -334,6 +339,7 @@ priv fn Physics.is_marked(w: Physics, marks: [bool], id: str) -> bool {
 /// Takes the marked bodies out.
 priv fn Physics.leave(mut w: Physics, gone: [bool]) {
     w.let_go(gone)
+    let layout = w.before_body_edits(gone)
     let kept = 0u64
     for i in 0u64..gone.len() {
         let index = w.entries[i].index
@@ -349,6 +355,7 @@ priv fn Physics.leave(mut w: Physics, gone: [bool]) {
     }
     w.entries.truncate(kept)
     w.forget_places()
+    w.after_body_edits(layout.view_of())
 }
 
 /// Drops every contact and every result of the last tick that names a marked body.
@@ -366,11 +373,18 @@ priv fn Physics.let_go(mut w: Physics, gone: [bool]) {
         let kept = 0u64
         for i in 0u64..w.events.len() {
             if !w.is_marked(gone, w.events[i].a) && !w.is_marked(gone, w.events[i].b) {
-                if kept != i { w.events.swap(kept, i) }
+                if kept != i {
+                    w.events.swap(kept, i)
+                    if w.has_sleep_groups { w.sleep_groups.event_owners.swap(kept, i) }
+                }
                 kept += 1u64
             }
         }
         w.events.truncate(kept)
+        if w.has_sleep_groups {
+            w.sleep_groups.event_owners.truncate(kept)
+            w.sleep_groups.stale = true
+        }
     }
     let drop_imp = false
     for i in 0u64..w.contact_impulses.len() {
@@ -383,11 +397,18 @@ priv fn Physics.let_go(mut w: Physics, gone: [bool]) {
         let kept = 0u64
         for i in 0u64..w.contact_impulses.len() {
             if !w.is_marked(gone, w.contact_impulses[i].a) && !w.is_marked(gone, w.contact_impulses[i].b) {
-                if kept != i { w.contact_impulses.swap(kept, i) }
+                if kept != i {
+                    w.contact_impulses.swap(kept, i)
+                    if w.has_sleep_groups { w.sleep_groups.manifold_owners.swap(kept, i) }
+                }
                 kept += 1u64
             }
         }
         w.contact_impulses.truncate(kept)
+        if w.has_sleep_groups {
+            w.sleep_groups.manifold_owners.truncate(kept)
+            w.sleep_groups.stale = true
+        }
     }
 
     for i in 0u64..gone.len() {
@@ -401,14 +422,16 @@ priv fn Physics.let_go(mut w: Physics, gone: [bool]) {
         let rode = false
         if w.entries[i].pose.frame is .Some(id) { rode = w.is_marked(gone, id) }
         if rode { w.entries[i].pose.frame = .None }
+        let released = stood || rode
         let next: Option<Movement> = .None
         if w.entries[i].pose.movement is .Some(m) { next = w.movement_without(gone, m) }
-        if next is .Some(_) { w.entries[i].pose.movement = move next }
+        if next is .Some(_) { released = true; w.entries[i].pose.movement = move next }
         for wi in 0u64..w.entries[i].pose.wheels.len() {
             let clear_w = false
             if w.entries[i].pose.wheels[wi].hit is .Some(h) { clear_w = w.is_marked(gone, h.id) }
-            if clear_w { w.entries[i].pose.wheels[wi].hit = .None }
+            if clear_w { released = true; w.entries[i].pose.wheels[wi].hit = .None }
         }
+        if released && w.has_sleep_groups { let _ = w.sleep_groups.touch_body(i) }
     }
 }
 

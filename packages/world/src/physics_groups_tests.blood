@@ -404,3 +404,183 @@ test "an unrelated piece can leave without disturbing resting contacts" {
     // Stepping on after removing "far" matches a fresh ungrouped copy bit-for-bit.
     assert stays_equal(mut w, ground, 121u32, 10u32)
 }
+
+/// Reprise the upstream moving row with one body which cannot fall asleep.
+/// Compare every sparse step to a full visit of the same committed world.
+priv fn resting_row() -> Result<Physics, str> {
+    let w = Physics.default()
+    for i in 0u64..20u64 {
+        let id = if i < 10u64 { "box0${i}" } else { "box${i}" }
+        w.insert(id, box_of(0.25f32, 0.25f32, 0.25f32), [i.to_f32(), 0.26f32, 0.0f32], NO_TURN)?
+    }
+    let restless = ball_of(0.2f32)
+    restless.can_sleep = false
+    w.insert("restless", restless, [0.0f32, 0.2f32, 40.0f32], NO_TURN)?
+    .Ok(move w)
+}
+
+priv fn group_left_out(w: Physics, i: u64) -> bool {
+    if !w.has_sleep_groups || w.sleep_groups.within[i] { return false }
+    let g = w.sleep_groups.body_group[i]
+    g == NONE_U32 || !w.sleep_groups.awake[g.to_u64()]
+}
+
+priv fn idle_boxes(w: Physics) -> u64 {
+    let n = 0u64
+    for i in 0u64..w.entries.len() {
+        if w.entries[i].id.starts_with("box") && group_left_out(w, i) { n += 1u64 }
+    }
+    n
+}
+
+priv fn resting_wall(x: f32, y: f32, z: f32) -> Body {
+    let b = box_of(x, y, z)
+    b.kind = .Static
+    b
+}
+
+test "sparse sleep groups: only a body touching the changed wall wakes" {
+    let .Ok(w) = resting_row() else { assert false; return }
+    let t = Terrain.default()
+    let near = [7.0f32, 0.8f32, 0.0f32]
+    let far = [0.0f32, 0.3f32, -30.0f32]
+    let own = resting_wall(0.3f32, 0.3f32, 0.3f32)
+    let broken = resting_wall(0.1f32, 0.3f32, 0.3f32)
+    assert w.insert("far_wall", own, far, NO_TURN) is .Ok(_)
+    assert w.insert("wall", own, near, NO_TURN) is .Ok(_)
+    assert stays_equal(mut w, t, 1u32, 120u32)
+    assert idle_boxes(w) == 20u64
+    assert w.replace_own("far_wall", .Some(broken.clone_body()), far, NO_TURN) is .Ok(true)
+    assert idle_boxes(w) == 20u64
+    assert stays_equal(mut w, t, 121u32, 1u32)
+    assert w.return_own("far_wall", .Some(own.clone_body()), far, NO_TURN) is .Ok(_)
+    assert idle_boxes(w) == 20u64
+    assert stays_equal(mut w, t, 122u32, 1u32)
+    assert w.replace_own("far_wall", .None, far, NO_TURN) is .Ok(true)
+    assert idle_boxes(w) == 20u64
+    assert stays_equal(mut w, t, 123u32, 1u32)
+    assert w.replace_own("wall", .Some(broken.clone_body()), near, NO_TURN) is .Ok(true)
+    let (found, at) = w.find_body("box07")
+    assert found && !group_left_out(w, at) && idle_boxes(w) == 19u64
+    assert stays_equal(mut w, t, 124u32, 300u32)
+    assert idle_boxes(w) == 20u64
+    assert w.return_own("wall", .Some(own.clone_body()), near, NO_TURN) is .Ok(_)
+    assert !group_left_out(w, at) && idle_boxes(w) == 19u64
+    assert stays_equal(mut w, t, 424u32, 300u32)
+    assert idle_boxes(w) == 20u64 && w.shape_version("wall") == 2u64 && w.piece_owner("wall") is .None
+}
+
+priv fn sleep_rope(a: str, b: str, length: f32, enabled: bool) -> Joint {
+    let j = Joint.default(a, b)
+    j.id = .Some("${a}.${b}")
+    j.kind = .Rope { length }
+    j.enabled = enabled
+    j
+}
+
+priv fn tied_row() -> Result<Physics, str> {
+    let w = resting_row()?
+    w.insert("post", resting_wall(0.1f32, 0.1f32, 0.1f32), [8.0f32, 1.5f32, 1.0f32], NO_TURN)?
+    let _ = w.add_joint(sleep_rope("box02", "box03", 1.1f32, true))?
+    let _ = w.add_joint(sleep_rope("box05", "box06", 1.1f32, false))?
+    .Ok(move w)
+}
+
+priv fn edit_tied_row(mut w: Physics, what: u64) -> Result<(str, str), str> {
+    match what {
+        0u64 => { w.set_joint_enabled(1u64, true)?; return .Ok(("box05", "box06")) }
+        1u64 => { w.set_joint_enabled(0u64, false)? }
+        2u64 => { w.set_joint_enabled(0u64, false)?; w.set_joint_enabled(0u64, true)? }
+        3u64 | 6u64 => {
+            let edit = if what == 3u64 { "{\"contacts\":true}" } else { "{\"length\":0.9,\"breakForce\":0.001}" }
+            let patch = std.json.Value.parse(edit) catch { _ => return .Err("invalid joint edit") }
+            w.tune("box02.box03", patch)?
+        }
+        4u64 => {
+            if w.add_joint(sleep_rope("box08", "post", 1.7f32, true))? != 2u64 { return .Err("joint index changed") }
+            return .Ok(("box08", "post"))
+        }
+        5u64 => {
+            w.insert("box07b", resting_wall(0.1f32, 0.1f32, 0.1f32), [9.0f32, 1.5f32, 1.0f32], NO_TURN)?
+            let _ = w.add_joint(sleep_rope("box07b", "box09", 1.7f32, true))?
+            return .Ok(("box09", "box07b"))
+        }
+        _ => { let _ = w.remove_joint(0u64)? }
+    }
+    .Ok(("box02", "box03"))
+}
+
+test "sparse sleep groups: joints that come, go, change or break wake only their ends" {
+    let t = Terrain.default()
+    for what in 0u64..8u64 {
+        let .Ok(w) = tied_row() else { assert false; return }
+        assert stays_equal(mut w, t, 1u32, 120u32)
+        assert idle_boxes(w) == 20u64
+        let .Ok((a, b)) = edit_tied_row(mut w, what) else { assert false; return }
+        assert stays_equal(mut w, t, 121u32, 1u32)
+        assert w.broken_joints.len() == (if what == 6u64 { 1u64 } else { 0u64 })
+        for i in 0u64..w.entries.len() {
+            let id = w.entries[i].id
+            if id.starts_with("box") { assert group_left_out(w, i) == (id != a && id != b) }
+        }
+        assert stays_equal(mut w, t, 122u32, 400u32)
+        assert idle_boxes(w) >= 20u64
+        assert w.apply(a, .Enabled { enabled: true }) is .Ok(_)
+        let j = w.config.joints.len()
+        let clock = 522u32
+        while j > 0u64 {
+            j -= 1u64
+            assert w.retune(j, .Rope { length: 0.9f32 }) is .Ok(_)
+            assert stays_equal(mut w, t, clock, 3u32)
+            clock += 3u32
+        }
+        while !w.config.joints.is_empty() {
+            assert w.remove_joint(0u64) is .Ok(_)
+            assert stays_equal(mut w, t, clock, 3u32)
+            clock += 3u32
+        }
+        let (known, slot) = w.find_body("box15")
+        assert known && group_left_out(w, slot)
+    }
+}
+
+priv fn edited_row_history(what: u64) -> Result<[u64; 3], str> {
+    let t = Terrain.default()
+    let history = [0u64, 0u64, 0u64]
+    let checkpoints = [0u32, 1u32, 4u32]
+    for i in 0u64..checkpoints.len() {
+        let w = tied_row()?
+        for _ in 0u32..120u32 { w.step(t, 0.0f32)? }
+        if idle_boxes(w) < 20u64 { return .Err("row failed to sleep") }
+        let _ = edit_tied_row(mut w, what)?
+        for _ in 0u32..checkpoints[i] { w.step(t, 0.0f32)? }
+        let kept = w.clone_physics()
+        let loaded = Physics.from_snapshot_json(w.snapshot_json())?
+        if !w.has_sleep_groups || loaded.has_sleep_groups { return .Err("sleep metadata leaked into a checkpoint or was discarded by the edit") }
+        for _ in 0u32..90u32 {
+            w.step(t, 0.0f32)?
+            loaded.step(t, 0.0f32)?
+            if w.digest_u64() != loaded.digest_u64() { return .Err("saved state moved differently") }
+        }
+        history[i] = w.digest_u64()
+        for _ in 0u32..90u32 { kept.step(t, 0.0f32)? }
+        if kept.digest_u64() != history[i] { return .Err("fork moved differently") }
+    }
+    .Ok(history)
+}
+
+test "sparse sleep groups: changed joints survive save and replay identically across 1, 3, 8 and 16 threads" {
+    for what in 0u64..8u64 {
+        let expected = [0u64, 0u64, 0u64]
+        for threads in [1u64, 3u64, 8u64, 16u64] {
+            let result = std.sync.SimPool.with_threads<Result<[u64; 3], str>>(threads, || edited_row_history(what))
+            match result {
+                .Ok(digests) => {
+                    if threads == 1u64 { expected = digests }
+                    assert expected == digests
+                }
+                .Err(why) => std.test.assert_eq("saved row", why, "ok")
+            }
+        }
+    }
+}

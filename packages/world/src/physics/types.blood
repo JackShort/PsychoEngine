@@ -1316,6 +1316,7 @@ pub fn Physics.insert(
 ) -> Result<(), str> {
     w.check_new(id, body, translation, rotation, 0u64, NO_PLACE)?
     if body.ccd { w.holds_ccd = true }
+    let layout = w.before_body_edits([])
     let (_, idx) = w.find_body(id)
     let index = w.indices.take(idx)
     let j = w.entries.len()
@@ -1327,6 +1328,7 @@ pub fn Physics.insert(
         j -= 1u64
     }
     w.forget_places()
+    w.after_body_edits(layout.view_of())
     .Ok(())
 }
 
@@ -1339,7 +1341,7 @@ fn BodyEntry.wake(mut e: BodyEntry) {
 /// Wakes a body that has changed, and tells everything that ticks and rays keep from one tick to the
 /// next. Every change of a body ends here. `beyond` says that the change may matter to bodies that
 /// have nothing to do with this one yet.
-fn Physics.touch(mut w: Physics, idx: u64, beyond: bool) {
+fn Physics.touch(mut w: Physics, idx: u64, beyond: bool, old: Option<Bounds> = .None) {
     let fixed = w.entries[idx].body.kind is .Static
     if fixed {
         w.fixed_bvh_valid = false
@@ -1347,7 +1349,10 @@ fn Physics.touch(mut w: Physics, idx: u64, beyond: bool) {
     }
     if w.entries[idx].pose.sleeping { w.resting_bvh_valid = false }
     w.entries[idx].wake()
-    if fixed || beyond {
+    if fixed && w.has_sleep_groups {
+        let bounds = w.entries[idx].footprint(w.config.plane)
+        w.sleep_groups.move_fixed(idx, old, bounds)
+    } else if beyond {
         w.forget_sleep_groups()
     } else if w.has_sleep_groups && !w.sleep_groups.touch_body(idx) {
         w.forget_sleep_groups()
@@ -1359,13 +1364,22 @@ fn Physics.wake_body(mut w: Physics, id: str) {
     if found { w.touch(i, false) }
 }
 
-/// For a joint that is new or holds in another way: the groups of its bodies are no longer right.
+/// A joint brings only its two groups into the next solve. A fixed endpoint
+/// participates too but does not disturb unrelated contacts on the same body.
 fn Physics.wake_joint(mut w: Physics, index: u64) {
-    w.forget_sleep_groups()
-    let a = w.config.joints[index].a.clone()
-    let b = w.config.joints[index].b.clone()
-    w.wake_body(a)
-    w.wake_body(b)
+    let (fa, a) = w.find_body(w.config.joints[index].a)
+    let (fb, b) = w.find_body(w.config.joints[index].b)
+    if w.has_sleep_groups && (!fa || !fb || !w.sleep_groups.link(index.to_u32(), a, b)) {
+        w.forget_sleep_groups()
+    }
+    if fa {
+        if w.entries[a].pose.sleeping { w.resting_bvh_valid = false }
+        w.entries[a].wake()
+    }
+    if fb {
+        if w.entries[b].pose.sleeping { w.resting_bvh_valid = false }
+        w.entries[b].wake()
+    }
 }
 
 /// Connects two bodies from the next tick on. The answer is the place of the joint in the list.

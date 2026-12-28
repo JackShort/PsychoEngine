@@ -1,0 +1,214 @@
+namespace world
+
+/// New or reconfigured joints participate in the next solve even when both
+/// endpoints used to sleep. Include a fixed end without waking other groups.
+fn SleepGroups.link(mut g: SleepGroups, joint: u32, a: u64, b: u64) -> bool {
+    if a >= g.world_len || b >= g.world_len { return false }
+    if g.body_group[a] == NONE_U32 && g.body_group[b] == NONE_U32 { return false }
+    g.include_body(a.to_u32())
+    g.include_body(b.to_u32())
+    g.active_joints.push(joint)
+    g.asked = true
+    g.stale = true
+    true
+}
+
+/// Removing a joint closes the gap in the dense joint array. Renumber its
+/// references both in the active solve and in the still sleeping groups.
+fn SleepGroups.unlink(mut g: SleepGroups, joint: u32) {
+    let kept = 0u64
+    for i in 0u64..g.active_joints.len() {
+        let j = g.active_joints[i]
+        if j == joint { continue }
+        g.active_joints[kept] = if j > joint { j - 1u32 } else { j }
+        kept += 1u64
+    }
+    g.active_joints.truncate(kept)
+    kept = 0u64
+    for grp in 0u64..g.awake.len() {
+        let lo = g.group_joint_lo[grp].to_u64()
+        let hi = g.group_joint_hi[grp].to_u64()
+        g.group_joint_lo[grp] = kept.to_u32()
+        for k in lo..hi {
+            let j = g.group_joints[k]
+            if j == joint { continue }
+            g.group_joints[kept] = if j > joint { j - 1u32 } else { j }
+            kept += 1u64
+        }
+        g.group_joint_hi[grp] = kept.to_u32()
+    }
+    g.group_joints.truncate(kept)
+    g.stale = true
+}
+
+fn BodyEntry.footprint(e: BodyEntry, plane: Option<Plane>) -> Option<Bounds> {
+    if !e.pose.enabled { return .None }
+    .Some(e.bounds_in(plane).grow(PHYS_MARGIN))
+}
+
+fn SleepGroups.disturb(mut g: SleepGroups, region_box: Option<Bounds>) {
+    let .Some(bounds) = region_box else { return }
+    let hits = Vec.new<u32>()
+    g.reach(bounds, 0.0, mut hits)
+    for i in 0u64..hits.len() {
+        let group = g.body_group[hits[i].to_u64()]
+        if group != NONE_U32 { g.wake_group(group) }
+    }
+}
+
+/// Prepare the old side of a body edit. Static bodies do not have a group,
+/// but may be referenced by a joint or a moving frame.
+fn SleepGroups.depart(mut g: SleepGroups, at: u64, old: Option<Bounds>) {
+    if g.touch_body(at) { return }
+    g.disturb(old)
+    for group in 0u64..g.awake.len() {
+        if g.awake[group] { continue }
+        let lo = g.group_body_lo[group].to_u64()
+        let hi = g.group_body_hi[group].to_u64()
+        for k in lo..hi {
+            if g.group_bodies[k].to_u64() == at { g.wake_group(group.to_u32()); break }
+        }
+    }
+}
+
+/// A fixed body moved or changed its collision filter. It cannot discover
+/// sleepers on its own. Disturb both footprints, including the old support.
+fn SleepGroups.move_fixed(mut g: SleepGroups, at: u64, old: Option<Bounds>, now: Option<Bounds>) {
+    g.depart(at, old)
+    g.disturb(now)
+    let items = Vec.with_capacity<QueryBvhItem>(g.rest_bvh.items.len() + 1u64)
+    for i in 0u64..g.rest_bvh.items.len() {
+        if g.rest_bvh.items[i].entry_idx.to_u64() != at { items.push(g.rest_bvh.items[i]) }
+    }
+    if now is .Some(bounds) { items.push(QueryBvhItem { bounds, entry_idx: at.to_u32() }) }
+    g.rest_bvh = QueryBvh.build(move items)
+}
+
+/// Body rows have stable numbers even when insertion changes the alphabetical
+/// order. Save just the numbers for a whole batch. A replaced body keeps its
+/// public number but counts as a new entry for contact and sleep purposes.
+fn Physics.before_body_edits(mut w: Physics, gone: [bool]) -> Vec<u32> {
+    if !w.has_sleep_groups { return Vec.new<u32>() }
+    let ids = Vec.with_capacity<u32>(w.entries.len())
+    for i in 0u64..w.entries.len() {
+        if i < gone.len() && gone[i] {
+            let bounds = w.entries[i].footprint(w.config.plane)
+            w.sleep_groups.depart(i, bounds)
+            ids.push(NONE_U32)
+        } else {
+            ids.push(w.entries[i].index)
+        }
+    }
+    // The index is unusable during the edit. Rebuild its row mapping once,
+    // after all insertions, removals and replacements have been applied.
+    w.has_sleep_groups = false
+    ids
+}
+
+fn Physics.after_body_edits(mut w: Physics, ids: [u32]) {
+    if ids.is_empty() { return }
+    let g = std.mem.replace(mut w.sleep_groups, SleepGroups.empty())
+    let kept = g.remap_rows(ids, w.indices, w.entries.view_of(), w.config.plane)
+    w.sleep_groups = move g
+    w.has_sleep_groups = kept
+}
+
+priv fn remap_list(mut items: Vec<u32>, places: [u32]) {
+    let kept = 0u64
+    for i in 0u64..items.len() {
+        let old = items[i].to_u64()
+        if old >= places.len() || places[old] == NONE_U32 { continue }
+        items[kept] = places[old]
+        kept += 1u64
+    }
+    items.truncate(kept)
+}
+
+priv fn SleepGroups.remap_rows(
+    mut g: SleepGroups, ids: [u32], indices: BodyIndices, entries: [BodyEntry], plane: Option<Plane>,
+) -> bool {
+    let count = entries.len()
+    if ids.len() != g.world_len || count == 0u64 { return false }
+    let places = Vec.with_capacity<u32>(ids.len())
+    let prior = Vec.with_capacity<u32>(count)
+    for _ in 0u64..count { prior.push(NONE_U32) }
+    for i in 0u64..ids.len() {
+        let dest = if ids[i] == NONE_U32 { NONE_U32 } else { indices.places[ids[i].to_u64()] }
+        places.push(dest)
+        if dest != NONE_U32 { prior[dest.to_u64()] = i.to_u32() }
+    }
+    // Query the previous index before changing its row numbers.
+    for i in 0u64..count {
+        if prior[i] != NONE_U32 { continue }
+        let e = entries[i]
+        if e.pose.frame is .Some(_) { return false }
+        if e.body.ccd { g.has_ccd = true }
+        if e.body.kind is .Static { g.disturb(e.footprint(plane)) }
+    }
+    g.gather()
+    let items = Vec.with_capacity<QueryBvhItem>(count)
+    for i in 0u64..g.rest_bvh.items.len() {
+        let old = g.rest_bvh.items[i]
+        let at = places[old.entry_idx.to_u64()]
+        if at != NONE_U32 { items.push(QueryBvhItem { bounds: old.bounds, entry_idx: at }) }
+    }
+    remap_list(mut g.active_bodies, places.view_of())
+    let ne = g.event_owners.len()
+    let nm = g.manifold_owners.len()
+    remap_list(mut g.event_owners, places.view_of())
+    remap_list(mut g.manifold_owners, places.view_of())
+    if ne != g.event_owners.len() || nm != g.manifold_owners.len() { return false }
+    let kept = 0u64
+    for group in 0u64..g.awake.len() {
+        let lo = g.group_body_lo[group].to_u64()
+        let hi = g.group_body_hi[group].to_u64()
+        g.group_body_lo[group] = kept.to_u32()
+        for k in lo..hi {
+            let at = places[g.group_bodies[k].to_u64()]
+            if at == NONE_U32 { continue }
+            g.group_bodies[kept] = at
+            kept += 1u64
+        }
+        g.group_body_hi[group] = kept.to_u32()
+    }
+    g.group_bodies.truncate(kept)
+    let within = Vec.with_capacity<bool>(count)
+    let groups = Vec.with_capacity<u32>(count)
+    for i in 0u64..count {
+        let before = prior[i]
+        if before != NONE_U32 {
+            within.push(g.within[before.to_u64()])
+            groups.push(g.body_group[before.to_u64()])
+        } else if entries[i].body.kind is .Static {
+            within.push(false)
+            groups.push(NONE_U32)
+            if entries[i].footprint(plane) is .Some(bounds) {
+                items.push(QueryBvhItem { bounds, entry_idx: i.to_u32() })
+            }
+        } else {
+            // The new mobile participates immediately, on its own until the
+            // solver connects it to existing groups.
+            within.push(true)
+            groups.push(g.awake.len().to_u32())
+            g.awake.push(true)
+            g.active_bodies.push(i.to_u32())
+            g.group_body_lo.push(g.group_bodies.len().to_u32())
+            g.group_bodies.push(i.to_u32())
+            g.group_body_hi.push(g.group_bodies.len().to_u32())
+            g.group_joint_lo.push(g.group_joints.len().to_u32())
+            g.group_joint_hi.push(g.group_joints.len().to_u32())
+            g.group_pairs.push(0u32)
+            g.unsettle()
+        }
+    }
+    g.body_group = move groups
+    g.within = move within
+    g.rest_bvh = QueryBvh.build(move items)
+    g.world_len = count
+    g.stale = true
+    g.asked = true
+    g.refresh()
+    // A succession of batched edits can leave empty groups. Bound their
+    // bookkeeping by the size of the world even when no body is moving.
+    g.awake.len() <= count + std.num.max(count, 128u64)
+}

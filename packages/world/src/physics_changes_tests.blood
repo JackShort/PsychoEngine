@@ -260,3 +260,33 @@ test "what an impulse throws too fast goes on at the limit, and all numbers are 
     assert text.contains("\"velocity\":[0.14285715,0.14285715,-0.071428575],\"angularVelocity\":[0.0,0.0,0.0]")
     assert w.digest_u64() == digest_prefix_u64("b89d51476cd04e00")
 }
+
+test "a splinter thrown by an impulse keeps moving at the limit and invalid actions still fail" {
+    let t = Terrain.default()
+    let w = Physics.default()
+    let ids = ["spun", "thrown", "both"]
+    for i in 0u64..ids.len() {
+        let body = box_of(0.02f32, 0.01f32, 0.03f32)
+        body.mass = 0.01f32
+        assert w.insert(ids[i], body, [i.to_f32() * 40.0f32, 5.0f32, 0.0f32], UPRIGHT) is .Ok(_)
+    }
+    assert w.apply("spun", .AngularImpulse { w: [3.0f32, -1.0f32, 0.0f32] }) is .Ok(_)
+    assert w.apply("thrown", .Impulse { v: [0.0f32, 900.0f32, 0.0f32] }) is .Ok(_)
+    let .Some(s) = w.pose("spun") else { assert false; return }
+    let spin = s.angular_velocity
+    assert spin[0u64] == MAX_SPIN && spin[1u64] < 0.0f32 && spin[2u64] == 0.0f32
+    assert w.pose("thrown") is .Some(b) && b.velocity == [0.0f32, MAX_SPEED, 0.0f32]
+    assert w.apply("both", .Force { v: [0.0f32, 0.0f32, 90000.0f32] }) is .Ok(_)
+    assert w.apply("both", .Torque { w: [0.0f32, 9000.0f32, 0.0f32] }) is .Ok(_)
+    for _ in 0u64..3u64 {
+        assert w.step(t, 0.0f32) is .Ok(_)
+        for i in 0u64..ids.len() {
+            let .Some(pose) = w.pose(ids[i]) else { assert false; return }
+            assert bounded3(pose.velocity, MAX_SPEED) && bounded3(pose.angular_velocity, MAX_SPIN)
+        }
+    }
+    let before = w.digest_u64()
+    assert w.apply("spun", .AngularImpulse { w: [std.f32.NAN, 0.0f32, 0.0f32] }) is .Err(_)
+    assert w.apply("spun", .AngularVelocity { w: [MAX_SPIN * 2.0f32, 0.0f32, 0.0f32] }) is .Err(_)
+    assert w.digest_u64() == before
+}
