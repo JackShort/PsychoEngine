@@ -1246,7 +1246,7 @@ priv fn UiEvalCtx.get_prop(mut ctx: UiEvalCtx, obj: UiVal, prop: str) -> UiVal {
             .Undefined
         }
         .Str { v } => {
-            if prop == "length" { return .Num { v: v.len().to_f64() } }
+            if prop == "length" { return .Num { v: interface.count_utf16_units(v).to_f64() } }
             .Undefined
         }
         _ => .Undefined
@@ -2402,4 +2402,48 @@ priv fn UiEvalCtx.delete_property(mut ctx: UiEvalCtx, expr: u64, mut sc: UiScope
         }
     }
     .Bool { v:true }
+}
+
+priv fn menu_words_bytes(words: [str]) -> u64 {
+    let bytes = words.len() * std.mem.size_of<str>()
+    for word in words { bytes += word.len() }
+    bytes
+}
+
+/// The portable interpreter's retained expression, statement and function
+/// tables. Referenced game state, render trees and font pages belong to the
+/// host. A statically linked menu has no interpreter tables.
+pub fn UiScriptRuntime.program_bytes(rt: UiScriptRuntime) -> u64 {
+    let script = rt.script
+    let bytes = script.exprs.len()*std.mem.size_of<UiExpr>()
+        +script.stmts.len()*std.mem.size_of<UiStmt>()
+        +script.funcs.len()*std.mem.size_of<UiFn>()
+        +script.top_stmts.len()*std.mem.size_of<u64>()
+    for f in script.funcs {
+        bytes += f.name.len()+menu_words_bytes(f.params.view_of())
+    }
+    for expr in script.exprs {
+        match expr {
+            .Str { v } => bytes += v.len()
+            .Ident { name } => bytes += name.len()
+            .Member { prop,.. } => bytes += prop.len()
+            .Array { items } => bytes += items.len()*std.mem.size_of<u64>()
+            .Call { args,.. } => bytes += args.len()*std.mem.size_of<u64>()
+            .Arrow { params,.. } => bytes += menu_words_bytes(params.view_of())
+            .Object { keys,vals,spreads } => {
+                bytes += menu_words_bytes(keys.view_of())+vals.len()*std.mem.size_of<u64>()
+                    +spreads.len()*std.mem.size_of<bool>()
+            }
+            _ => {}
+        }
+    }
+    for stmt in script.stmts {
+        match stmt {
+            .VarDecl { names, inits } => bytes += menu_words_bytes(names.view_of())+inits.len()*std.mem.size_of<Option<u64>>()
+            .ForOf { name,.. } => bytes += name.len()
+            .Block { stmts } => bytes += stmts.len()*std.mem.size_of<u64>()
+            _ => {}
+        }
+    }
+    bytes
 }

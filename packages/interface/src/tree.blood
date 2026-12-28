@@ -404,7 +404,39 @@ impl MeasureCallback for TreeMeasurer {
 // Retained UI Tree (`Tree`)
 // ---------------------------------------------------------------------------
 
+priv fn same_measure(a: MeasureSpec, b: MeasureSpec) -> bool {
+    match (a,b) {
+        (.None,.None) => true
+        (.Image(x),.Image(y)) => x[0u64]==y[0u64] && x[1u64]==y[1u64]
+        (.Text(x,s),.Text(y,t)) => x==y && s.eq_ts(t)
+        (.Rich(x,s),.Rich(y,t)) => {
+            if x.len()!=y.len() || !s.eq_ts(t) { return false }
+            for i in 0u64..x.len() {
+                if !x[i].eq_r(y[i]) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+// Handle zero is the implicit viewport. All authored boxes receive their
+// handle in pre-order, so a child at handle k belongs to nodes[k - 1].
+// Compare keys, not numeric positions, when siblings have been inserted.
+priv fn same_child_keys(a: LayoutNode, a_nodes: [Node], b: LayoutNode, b_nodes: [Node]) -> bool {
+    if a.children.len()!=b.children.len() { return false }
+    for i in 0u64..a.children.len() {
+        if a_nodes[a.children[i]-1u64].id != b_nodes[b.children[i]-1u64].id { return false }
+    }
+    true
+}
+
 pub struct Tree {
+    // Last successful solve. Retain complete measured inputs for keyed
+    // invalidation across events, while repainting and projecting each view.
+    priv prior_layout: LayoutTree
+    priv prior_measures: Vec<MeasureSpec>
+    priv prior_package: str
     pub nodes: Vec<Node>
     pub panels: Vec<Panel>
     pub diegetic: Option<DiegeticSurface>
@@ -423,6 +455,9 @@ pub struct Tree {
 
 pub fn Tree.empty() -> Tree {
     Tree {
+        prior_layout: LayoutTree.new()
+        prior_measures: Vec.new<MeasureSpec>()
+        prior_package: ""
         nodes: Vec.new<Node>()
         panels: Vec.new<Panel>()
         diegetic: .None
@@ -838,8 +873,6 @@ priv fn mount_piece_rec(
         rich
         layout_handle: handle
     })
-    tree.updated += 1u64
-
     ancestors.push(move cascade_entry)
     let child_handles = Vec.new<u64>()
     match replaced_kids {
@@ -898,10 +931,14 @@ pub fn Tree.resolve(
     diegetic_opt: Option<Diegetic>,
 ) fails { UiError } {
     view.validate()?
-    tree.nodes.clear()
+    // Disarm reuse before mounting. A failed cascade or projection must
+    // never leave a half-built node list paired with the last layout.
+    let prior_nodes = std.mem.replace(mut tree.nodes,Vec.new<Node>())
+    let prior_lookup = std.mem.replace(mut tree.lookup,pe_codec.SortedMap.new<u64>())
+    let prior = std.mem.replace(mut tree.prior_layout,LayoutTree.new())
+    let prior_specs = std.mem.replace(mut tree.prior_measures,Vec.new<MeasureSpec>())
     tree.panels.clear()
     tree.diegetic = .None
-    tree.lookup.clear()
     tree.stack.clear()
     tree.order.clear()
     tree.modal = .None
@@ -950,12 +987,38 @@ pub fn Tree.resolve(
     tree.motions = move live_motions
 
     // Move `pkg.fonts` temporarily into `TreeMeasurer` to execute layout with zero font copies
-    let moved_fonts = Fonts.empty()
-    let tmp_fonts = pkg.fonts
-    pkg.fonts = move moved_fonts
-    let measurer = TreeMeasurer { fonts: move tmp_fonts, specs: move specs }
-    layout.compute<TreeMeasurer>(root_handle, AvailableSpace.Definite(content_w), AvailableSpace.Definite(content_h), mut measurer)
-    pkg.fonts = move measurer.fonts
+    let have_layout = prior.nodes.len() == prior_nodes.len()+1u64
+        && prior_specs.len() == prior.nodes.len() && tree.prior_package == pkg.digest
+    let reuse = have_layout && prior.nodes.len() == layout.nodes.len()
+        && layout.nodes[root_handle].style.same_flow(prior.nodes[root_handle].style)
+    for i in 0u64..tree.nodes.len() {
+        let h = tree.nodes[i].layout_handle
+        let changed = true
+        if have_layout && prior_lookup.get_view(tree.nodes[i].id) is .Some(old_i) {
+            let previous = old_i.to_owned()
+            let k = prior_nodes[previous].layout_handle
+            if h != k { reuse = false }
+            changed = !layout.nodes[h].style.same_flow(prior.nodes[k].style)
+                || !same_measure(specs[h],prior_specs[k])
+                || !same_child_keys(layout.nodes[h],tree.nodes.view_of(),prior.nodes[k],prior_nodes.view_of())
+        }
+        if changed {
+            tree.updated += 1u64
+            reuse = false
+        }
+    }
+    if reuse {
+        // The entire set of constraints, dimensions, fonts, text and
+        // child order matches, including the available viewport space.
+        for i in 0u64..layout.nodes.len() { layout.nodes[i].layout = prior.nodes[i].layout }
+    } else {
+        let tmp_fonts = pkg.fonts
+        pkg.fonts = Fonts.empty()
+        let measurer = TreeMeasurer { fonts: move tmp_fonts, specs: move specs }
+        layout.compute<TreeMeasurer>(root_handle, AvailableSpace.Definite(content_w), AvailableSpace.Definite(content_h), mut measurer)
+        pkg.fonts = move measurer.fonts
+        specs = move measurer.specs
+    }
 
     let screen = Box2 { x: 0.0f32, y: 0.0f32, width, height }
     if diegetic_opt is .Some(spec) {
@@ -1232,6 +1295,9 @@ pub fn Tree.resolve(
     }
 
     sort_order_by_modal_layer(mut tree.order, tree.nodes.view_of(), tree.modal)
+    tree.prior_package = pkg.digest.clone()
+    tree.prior_layout = move layout
+    tree.prior_measures = move specs
     tree.dirty = false
     tree.version += 1u64
 }
@@ -1810,21 +1876,59 @@ pub fn Tree.elements_diff(t: Tree, last: [Element]) -> (Vec<Element>, u64) {
 /// 9-point occlusion probe matching `crates/interface/src/tree.rs::Tree::hit_point`.
 pub fn Tree.hit_point(t: Tree, node_idx: u64) -> Option<[f32; 2]> {
     let n = t.nodes[node_idx]
-    if !n.visible || !n.action() || !t.in_scope(node_idx) { return .None }
+    if !n.visible || n.disabled || !n.action() || !t.in_scope(node_idx) { return .None }
     let vis = n.bounds.intersect(n.clip)
     if vis.area() <= 0.0f32 { return .None }
-    let fx: [f32; 9] = [0.5f32, 0.2f32, 0.8f32, 0.2f32, 0.8f32, 0.5f32, 0.5f32, 0.2f32, 0.8f32]
-    let fy: [f32; 9] = [0.5f32, 0.2f32, 0.2f32, 0.8f32, 0.8f32, 0.2f32, 0.8f32, 0.5f32, 0.5f32]
+    let fx: [f32; 9] = [0.5f32, 0.25f32, 0.75f32, 0.5f32, 0.5f32, 0.25f32, 0.75f32, 0.75f32, 0.25f32]
+    let fy: [f32; 9] = [0.5f32, 0.5f32, 0.5f32, 0.25f32, 0.75f32, 0.25f32, 0.75f32, 0.25f32, 0.75f32]
     for k in 0u64..9u64 {
         let p = pe_math.Vec2.new(vis.x + vis.width * fx[k], vis.y + vis.height * fy[k])
         if t.target_index(p) is .Some(hit_i) {
             if hit_i == node_idx {
-                let s = t.viewport.scale
-                return .Some([p.x * s, p.y * s])
+                return .Some([p.x,p.y])
             }
         }
     }
     .None
+}
+
+priv fn TextStyle.inspection(text: TextStyle) -> std.json.Value {
+    let row = std.json.object()
+    row.push("size",j_f32(text.size))
+    row.push("line",j_f32(text.line))
+    row.push("letter",j_f32(text.letter))
+    row.push("family",j_str(text.family))
+    row.push("weight",j_u64(text.weight.to_u64()))
+    row.push("wrap",j_bool(text.wrap))
+    row.push("rtl",j_bool(text.rtl))
+    row.push("align",j_str(text.align))
+    row.push("lang",j_str(text.lang))
+    row.finish()
+}
+
+priv fn Tree.inspection_surface(t: Tree) -> std.json.Value {
+    let .Some(d) = t.diegetic else { return .Null }
+    let item = std.json.object()
+    item.push("center",j_f32_arr3(d.spec.center))
+    item.push("orientation",j_f32_arr4(d.spec.orientation))
+    item.push("width",j_f32(d.spec.width))
+    item.push("height",j_f32(d.spec.height))
+    item.push("curvatureRadius",j_f32(d.radius))
+    item.push("segments",j_u64(d.strips.len()))
+    item.push("depth",j_str(d.spec.depth))
+    item.finish()
+}
+
+priv fn Tree.inspection_contrast(t: Tree, i: u64) -> std.json.Value {
+    let ratio = std.json.object()
+    if t.node_contrast_ratio(i) is .Some(cr) {
+        ratio.push("ratio",j_f32(cr))
+        ratio.push("source",j_str("sRGB foreground and opaque ancestor"))
+    } else {
+        ratio.push("ratio",std.json.Value.Null)
+        ratio.push("reason",j_str("game pixels, image, gradient or alpha blending"))
+    }
+    ratio.finish()
 }
 
 /// Detailed paginated inspection tree matching `crates/interface/src/tree.rs::Tree::inspect`.
@@ -1834,6 +1938,14 @@ pub fn Tree.inspect(t: Tree, input: Interaction, start: u64, limit: u64, hidden:
     let total: u64 = 0u64
     let clipped: u64 = 0u64
     let missing_glyphs: u64 = 0u64
+    let elements = t.elements()
+    let reading = pe_codec.SortedMap.new<u64>()
+    let order = Vec.with_capacity<std.json.Value>(elements.len())
+    for i in 0u64..elements.len() {
+        let about=elements[i].about
+        let _=reading.insert(about.id.clone(),i)
+        order.push(j_str(about.id))
+    }
 
     for i in 0u64..t.nodes.len() {
         let n = t.nodes[i]
@@ -1859,18 +1971,48 @@ pub fn Tree.inspect(t: Tree, input: Interaction, start: u64, limit: u64, hidden:
         row.push("focused", j_bool(input.focus == n.id))
         row.push("hovered", j_bool(input.hover == n.id))
         row.push("text", j_str(n.text))
-        row.push("accessibleName", j_str(n.label()))
-        if n.edit_value is .Some(ev) { row.push("value", j_str(ev)) }
-        row.push("bounds", j_box2(n.bounds.scale(scale)))
-        row.push("visibleBounds", j_box2(vis.scale(scale)))
-        if t.hit_point(i) is .Some(hp) { row.push("hitPoint", j_f32_arr2(hp)) }
-        if t.node_contrast_ratio(i) is .Some(cr) { row.push("contrast", j_f32(cr)) }
-        if n.paint.scrollable {
-            let sc = std.json.object()
-            sc.push("offset", j_f32(n.scroll * scale))
-            sc.push("limit", j_f32(n.scroll_limit * scale))
-            row.push("scroll", sc.finish())
+        row.push("source",j_str(n.path))
+        row.push("parent",match n.parent { .Some(p) => j_str(t.nodes[p].id), .None => std.json.Value.Null })
+        row.push("stringKey",j_get(n.props,"stringKey"))
+        row.push("command",j_get(n.props, if j_has(n.props,"action") { "action" } else { "onPress" }))
+        row.push("props",n.props.clone())
+        row.push("style",fields_to_json(n.style))
+        row.push("textStyle",n.paint.text.inspection())
+        row.push("screen",j_str(t.nodes[n.scope].id))
+        row.push("alpha",j_f32(n.alpha))
+        row.push("depth",match n.depth { .Some(depth) => j_f32(depth), .None => std.json.Value.Null })
+        row.push("tabIndex",j_i64(n.tab.to_i64()))
+        row.push("focus",j_bool(input.focus==n.id))
+        if reading.get_cloned(n.id) is .Some(at) {
+            row.push("accessibleName",j_str(elements[at].about.name))
+            row.push("readingIndex",j_u64(at))
+        } else {
+            row.push("accessibleName",std.json.Value.Null)
+            row.push("readingIndex",std.json.Value.Null)
         }
+        if n.edit_value is .Some(ev) { row.push("value", j_str(ev)) }
+        row.push("bounds",j_box2(n.bounds))
+        row.push("physical",j_box2(n.bounds.scale(scale*t.viewport.pixel_ratio)))
+        row.push("visibleBounds",j_box2(vis.scale(scale)))
+        row.push("clip",j_box2(vis))
+        row.push("clipped",j_bool(vis.area()+0.5f32<n.bounds.area()))
+        row.push("hit",match t.target_index(n.bounds.center()) {
+            .Some(hit) => j_str(t.nodes[hit].id), .None => std.json.Value.Null
+        })
+        row.push("hitPoint",match t.hit_point(i) { .Some(hp) => j_f32_arr2(hp), .None => std.json.Value.Null })
+        row.push("contrast",t.inspection_contrast(i))
+        row.push("scroll",j_f32(n.scroll))
+        row.push("scrollMax",j_f32(n.scroll_limit))
+        let overlap=Vec.new<std.json.Value>()
+        if vis.area()>0.0f32 {
+            for r in t.nodes {
+                if r.visible && r.parent==n.parent && r.id!=n.id && vis.intersect(r.bounds.intersect(r.clip)).area()>0.0f32 {
+                    overlap.push(j_str(r.id))
+                    if overlap.len()==12u64 { break }
+                }
+            }
+        }
+        row.push("overlaps",j_list(overlap))
         if n.field is .Some(f) {
             let p_opt: Option<Panel> = match n.panel_idx {
                 .Some(pi) => if pi < t.panels.len() { .Some(t.panels[pi].clone_panel()) } else { .None }
@@ -1896,11 +2038,9 @@ pub fn Tree.inspect(t: Tree, input: Interaction, start: u64, limit: u64, hidden:
             }
             row.push("lines", j_list(l_arr))
         }
-        if n.panel_idx is .Some(pi) {
-            if pi < t.panels.len() {
-                row.push("surface", t.panels[pi].inspect(n.local, n.matrix))
-            }
-        }
+        if n.panel_idx is .Some(pi) && pi<t.panels.len() {
+            row.push("surface", t.panels[pi].inspect(n.local, n.matrix))
+        } else { row.push("surface",std.json.Value.Null) }
         if n.rich.len() > 0u64 {
             let r_arr = Vec.with_capacity<std.json.Value>(n.rich.len())
             for ri in 0u64..n.rich.len() {
@@ -1911,26 +2051,58 @@ pub fn Tree.inspect(t: Tree, input: Interaction, start: u64, limit: u64, hidden:
                 ro.push("weight", j_u64(rn.style.text.weight.to_u64()))
                 ro.push("size", j_f32(rn.style.text.size))
                 ro.push("color", j_f32_arr4(rn.style.color))
-                if rn.style.icon is .Some(ic) { ro.push("icon", j_str(ic)) }
+                ro.push("family",j_str(rn.style.text.family))
+                ro.push("icon",match rn.style.icon { .Some(ic) => j_str(ic), .None => std.json.Value.Null })
                 r_arr.push(ro.finish())
             }
             row.push("runs", j_list(r_arr))
+            if n.paragraph is .Some(pr) {
+                let sizes=Vec.with_capacity<std.json.Value>(pr.lines.len())
+                for ln in pr.lines { sizes.push(j_f32_arr2([ln.width,ln.height])) }
+                row.push("lines",j_list(sizes))
+            } else { row.push("lines",std.json.Value.Null) }
         }
         if n.paragraph is .Some(pr) {
             let mf = Vec.with_capacity<std.json.Value>(pr.missing.len())
-            for mi in 0u64..pr.missing.len() { mf.push(j_u64(pr.missing[mi].to_u64())) }
+            for mi in 0u64..pr.missing.len() {
+                let glyph=""
+                if std.text.Char.check(pr.missing[mi]) is .Some(ch) { std.text.push_char(mut glyph,ch) }
+                mf.push(j_str(glyph))
+            }
             row.push("fontMissing", j_list(mf))
+            row.push("textSize",j_f32_arr2(pr.size))
+            row.push("overflow",j_bool(pr.size[0]>n.content.width+1.0f32 || pr.size[1]>n.content.height+1.0f32))
+        } else {
+            row.push("fontMissing",std.json.Value.Null)
+            row.push("textSize",std.json.Value.Null)
+            row.push("overflow",j_bool(false))
         }
         rows.push(row.finish())
     }
 
-    let tabs = t.tabs_indices()
+    let tabs = t.stops_indices()
     let tab_arr = Vec.with_capacity<std.json.Value>(tabs.len())
     for ti in 0u64..tabs.len() { tab_arr.push(j_str(t.nodes[tabs[ti]].id)) }
 
     let out = std.json.object()
+    let stack=Vec.new<std.json.Value>()
+    for idx in t.stack { if t.nodes[idx].visible { stack.push(j_str(t.nodes[idx].id)) } }
+    out.push("backend",j_str("venom"))
+    out.push("viewport",snapshot_view(t.viewport))
+    out.push("stack",j_list(stack))
+    out.push("focus",j_str(input.focus))
+    out.push("capture",j_str(input.capture))
+    out.push("contacts",input.contacts_json())
+    out.push("hover",j_str(input.hover))
+    out.push("drag",j_str(input.drag))
+    out.push("rayHit",input.ray_json())
+    out.push("diegetic",t.inspection_surface())
+    out.push("readingOrder",j_list(order))
+    out.push("changedBoxes",j_u64(t.updated))
+    out.push("timeMs",j_f32(t.time))
     out.push("total", j_u64(total))
     out.push("start", j_u64(start))
+    out.push("next", if start<total && limit<total-start { j_u64(start+limit) } else { std.json.Value.Null })
     out.push("limit", j_u64(limit))
     out.push("clipped", j_u64(clipped))
     out.push("missingGlyphs", j_u64(missing_glyphs))

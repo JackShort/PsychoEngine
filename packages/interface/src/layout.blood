@@ -372,6 +372,50 @@ pub struct BoxStyle {
     pub overflow_y: Overflow
 }
 
+priv fn tracks_equal(a: [GridTrack], b: [GridTrack]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Compare the computed flow inputs, excluding paint-only declarations.
+fn BoxStyle.same_flow(a: BoxStyle, b: BoxStyle) -> bool {
+    a.display == b.display
+        && a.position == b.position
+        && a.inset == b.inset
+        && a.margin == b.margin
+        && a.padding == b.padding
+        && a.border == b.border
+        && a.width == b.width
+        && a.height == b.height
+        && a.min_width == b.min_width
+        && a.min_height == b.min_height
+        && a.max_width == b.max_width
+        && a.max_height == b.max_height
+        && ((a.aspect_ratio ?? -1.0f32) == (b.aspect_ratio ?? -1.0f32))
+        && a.gap_col == b.gap_col
+        && a.gap_row == b.gap_row
+        && a.flex_direction == b.flex_direction
+        && a.flex_wrap == b.flex_wrap
+        && a.flex_grow == b.flex_grow
+        && a.flex_shrink == b.flex_shrink
+        && a.flex_basis == b.flex_basis
+        && a.align_items == b.align_items
+        && a.align_self == b.align_self
+        && a.justify_items == b.justify_items
+        && a.justify_self == b.justify_self
+        && a.align_content == b.align_content
+        && a.justify_content == b.justify_content
+        && tracks_equal(a.grid_template_columns.view_of(), b.grid_template_columns.view_of())
+        && tracks_equal(a.grid_template_rows.view_of(), b.grid_template_rows.view_of())
+        && a.grid_column_start == b.grid_column_start
+        && a.grid_column_end == b.grid_column_end
+        && a.grid_row_start == b.grid_row_start
+        && a.grid_row_end == b.grid_row_end
+        && a.overflow_x == b.overflow_x
+        && a.overflow_y == b.overflow_y
+}
+
 pub fn BoxStyle.default() -> BoxStyle {
     BoxStyle {
         display: .Flex
@@ -1295,8 +1339,28 @@ priv fn layout_node<M: MeasureCallback>(
         layout_absolute_children<M>(mut tree, id, final_w, final_h, padding, border, mut measurer)
         tree.nodes[id].layout.width = final_w
         tree.nodes[id].layout.height = final_h
-        tree.nodes[id].layout.content_width = content_w
-        tree.nodes[id].layout.content_height = content_h
+        // Absolute children contribute to the scroll extent even though
+        // they do not size their parent. Only visible overflow propagates
+        // past the child's own border box to higher scroll containers.
+        let extent_w = content_w
+        let extent_h = content_h
+        for i in 0u64..tree.nodes[id].children.len() {
+            let child = tree.nodes[id].children[i]
+            if tree.nodes[child].style.display == .None { continue }
+            let box = tree.nodes[child].layout
+            let w = if tree.nodes[child].style.overflow_x == .Visible {
+                f32_max(box.width,box.content_width)
+            } else { box.width }
+            let h = if tree.nodes[child].style.overflow_y == .Visible {
+                f32_max(box.height,box.content_height)
+            } else { box.height }
+            if w>0.0f32 && h>0.0f32 {
+                extent_w = f32_max(extent_w,box.x + w)
+                extent_h = f32_max(extent_h,box.y + h)
+            }
+        }
+        tree.nodes[id].layout.content_width = extent_w
+        tree.nodes[id].layout.content_height = extent_h
         tree.nodes[id].layout.padding = padding
         tree.nodes[id].layout.border = border
     }
@@ -1357,7 +1421,10 @@ priv fn layout_absolute_children<M: MeasureCallback>(
             kw,
             kh,
             AvailableSpace.Definite(cb_w),
-            AvailableSpace.Definite(cb_h),
+            // One vertical inset leaves an absolute box free to grow past
+            // its containing block. A select menu needs the height of all
+            // its options even when the trigger is only one line high.
+            if kh is .None { AvailableSpace.MaxContent } else { AvailableSpace.Definite(cb_h) },
             .Some(cb_w),
             .Some(cb_h),
             true,

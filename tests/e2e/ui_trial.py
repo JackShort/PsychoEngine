@@ -65,6 +65,14 @@ function handle(e,s,u) {
     assert [r["source"] for r in first["timeline"]] == ["direct experiment"]*2 + ["recorded device"]
     assert first["timeline"][2]["timeMs"] == 75
     assert first["snapshot"]["state"]["n"] == 1
+    # Captured with the independent Rust player. Check focus, interaction
+    # and handler state together, including the original tuple spelling.
+    assert first["ui"]["digest"] == "20d3995b0e2ea683cb4749f27e4413a10c6d53db4ffe2adfda02e5281b615c2d"
+    assert first["timeline"][0]["digest"] == "f0048fc5ad1e7afe2efd340c09709a9d3c6b194bffabbf4318b6b09f426572fd"
+    row = next(r for r in first["ui"]["rows"] if r["id"] == "counter")
+    assert row["hitPoint"] == [64, 20] and row["accessibleName"] == "Count 1"
+    assert row["physical"] == row["bounds"] and row["readingIndex"] == 1
+    assert first["ui"]["heapBytes"] > 0 and first["ui"]["changedBoxes"] == 1
     assert first["gpu"]["unavailable"] == "Headless UI run"
     restored = client("ui.test", source=source, snapshot=first["snapshot"], inputs=[
         dict(type="key", key="Enter"), dict(type="viewport", viewport=dict(size=[360, 600], scale=1.25)),
@@ -163,10 +171,19 @@ def toolkit(client, project, folder):
                  dict(type="composition", text="ming"), dict(type="compositionend", text="明"),
                  dict(type="paste", text=" שלום"), *keys("ArrowUp"), dict(type="text", text="!"))
     assert state["note"].endswith("\n明 שלום") and "!" in state["note"], state
+    assert len(state["note"]) == 59
+    note = next(r for r in report["ui"]["rows"] if r["id"] == "note")
+    assert note["fontMissing"] == ["ו", "ל", "ם", "ש", "明"]
+    # The vertical caret goal is a fractional f32. Widening during the
+    # digest would conceal a replay mismatch at this intermediate sample.
+    assert report["timeline"][6]["digest"] == "6a6617c7bf38e69c279ce15d98c9eabf8a0cf254a037beaf42ae2177db2a577a"
     state = play("options", *tap("tab-options"), *keys("Tab", "Enter", "ArrowDown", "Enter"))
     assert state["size"] == "1.25" and node("size")["role"] == "combobox", state
     play("select", *tap("theme"))
     assert node("theme/option1")["role"] == "option"
+    rows = {r["id"]: r for r in report["ui"]["rows"]}
+    assert rows["theme/list"]["bounds"] == dict(x=30, y=305, width=236, height=80)
+    assert (rows["theme"]["scrollMax"], rows["options"]["scrollMax"]) == (80, 78)
     assert play("noon", *tap("theme/option1"))["theme"] == "noon"
     assert any(c["name"] == "settings" and c["data"].get("textScale") == 1.25 for c in commands)
     assert any(c["name"] == "settings" and c["data"].get("theme") == "noon" for c in commands)

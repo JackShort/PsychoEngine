@@ -442,7 +442,68 @@ pub fn VmInputKey.reads_like(now: VmInputKey, last: VmInputKey, read: std.Set<st
     true
 }
 
+// The state used to lay out a retained view. Pointer movement inside an
+// unchanged target and an unrelated model tick never invalidate geometry.
+priv struct ResolveKey {
+    package_digest: str
+    input: Interaction
+    opening: Option<Opening>
+    overlays: Vec<std.json.Value>
+    diegetic: Option<Diegetic>
+    matrix: Option<[f32; 16]>
+}
+
+priv fn same_resolve_input(a: Interaction,b: Interaction) -> bool {
+    if a.focus!=b.focus || a.hover!=b.hover || a.active!=b.active ||
+       a.composing!=b.composing || a.pinned!=b.pinned || a.popup!=b.popup ||
+       a.highlight!=b.highlight || a.carry!=b.carry || a.over!=b.over ||
+       a.contacts.len()!=b.contacts.len() || a.selections.len()!=b.selections.len() ||
+       !fields_eq(a.text,b.text) || !sorted_f32_map_eq(a.scroll,b.scroll) { return false }
+    for i in 0u64..a.contacts.len() {
+        let c=a.contacts[i]
+        let d=b.contacts[i]
+        if c.id!=d.id || c.target!=d.target || c.drag!=d.drag || c.moved!=d.moved ||
+           c.origin[0u64]!=d.origin[0u64] || c.origin[1u64]!=d.origin[1u64] { return false }
+    }
+    for i in 0u64..a.selections.len() {
+        match (a.selections.key_at(i),b.selections.key_at(i),a.selections.val_at_view(i),b.selections.val_at_view(i)) {
+            (.Some(x),.Some(y),.Some(left),.Some(right)) => if x!=y || left.to_owned()!=right.to_owned() { return false }
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn ResolveKey.current(
+    k: ResolveKey, s: Surface, view: Viewport, time: f32, matrix: Option<[f32; 16]>,
+) -> bool {
+    if s.tree.version==0u64 || s.tree.dirty || k.package_digest!=s.package.digest ||
+        !Viewport.eq_vp(view,s.view) || !Viewport.eq_vp(view,s.tree.viewport) ||
+        k.opening!=s.shown_opening || k.overlays.len()!=s.overlays.len() ||
+        !same_resolve_input(k.input,s.router.input) ||
+        (s.last_ms!=time && s.tree.has_active_motion(time)) { return false }
+    for i in 0u64..k.overlays.len() {
+        if !json_same_order(k.overlays[i],s.overlays[i]) { return false }
+    }
+    match (k.diegetic,s.diegetic) {
+        (.None,.None) => {}
+        (.Some(a),.Some(b)) => if !a.eq_d(b) { return false }
+        _ => return false
+    }
+    if s.diegetic is .Some(_) || s.tree.has_spatial() {
+        match (k.matrix,matrix) {
+            (.None,.None) => {}
+            (.Some(a),.Some(b)) => {
+                for i in 0u64..16u64 { if a[i]!=b[i] { return false } }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
 pub struct Surface {
+    priv resolved: Option<ResolveKey> = .None
     pub package: Package
     pub tree: Tree
     pub router: Router
@@ -836,6 +897,18 @@ pub fn Surface.script_context(s: Surface, pkg: Package, view: Viewport, time_ms:
 }
 
 /// Mounts & resolves a piece tree for the given viewport, time, and optional camera VP matrix.
+priv fn same_pieces(before: [Piece], now: [Piece]) -> bool {
+    if before.len()!=now.len() { return false }
+    for i in 0u64..before.len() {
+        let a=before[i]
+        let b=now[i]
+        if a.tag!=b.tag || a.nothing!=b.nothing || a.text!=b.text || a.source!=b.source ||
+            !json_same_order(a.props,b.props) || !json_same_order(a.runs,b.runs) ||
+            !same_pieces(a.children.view_of(),b.children.view_of()) { return false }
+    }
+    true
+}
+
 pub fn Surface.update_pieces(
     mut s: Surface,
     move roots: Vec<Piece>,
@@ -845,6 +918,13 @@ pub fn Surface.update_pieces(
 ) fails { UiError } {
     if !std.f32.is_finite(time) || time < 0.0f32 {
         fail UiError.Invalid("UI clock requires a finite non-negative time")
+    }
+    // A script can run and emit the same tree (e.g. waiting after a
+    // handler). Keep the resolved pieces through this no-op, while still
+    // checking changes to geometry, input, viewport and animation.
+    if s.resolved is .Some(_) && same_pieces(s.roots.view_of(),roots.view_of()) {
+        s.finish_cached_step(view_in,time,matrix)?
+        return
     }
     let view = s.resolve_viewport(view_in)?
     s.roots = move roots
@@ -861,6 +941,7 @@ priv fn Surface.resolve_retained(
     time: f32,
     matrix: Option<[f32; 16]>,
 ) fails { UiError } {
+    s.resolved = .None
     s.requested_view = view_in.clone_vp()
     s.strings = s.locale_strings(view.locale)
     s.view = view.clone_vp()
@@ -883,17 +964,10 @@ priv fn Surface.resolve_retained(
         s.diegetic,
     )?
 
-    let before_h = pe_codec.Blake3Hasher.new()
-    s.router.input.hash_into(mut before_h)
-    let before_sig = before_h.finish_hex()
-
+    let input = s.router.input.clone_in()
     s.router.reconcile(s.tree)
-
-    let after_h = pe_codec.Blake3Hasher.new()
-    s.router.input.hash_into(mut after_h)
-    let after_sig = after_h.finish_hex()
-
-    if before_sig != after_sig {
+    if !same_resolve_input(input,s.router.input) {
+        input = s.router.input.clone_in()
         s.state_version += 1u64
         s.tree.resolve(
             mut s.package,
@@ -907,6 +981,13 @@ priv fn Surface.resolve_retained(
         )?
     }
 
+    let overlays=Vec.with_capacity<std.json.Value>(s.overlays.len())
+    for i in 0u64..s.overlays.len() { overlays.push(s.overlays[i].clone()) }
+    s.resolved = .Some(ResolveKey {
+        package_digest:s.package.digest.clone()
+        input: move input, opening:s.shown_opening, overlays: move overlays, matrix
+        diegetic:match s.diegetic { .Some(d)=>.Some(d.clone_d()), .None=>.None }
+    })
     s.tree.time = time
     s.last_ms = time
     s.last_matrix = matrix
@@ -1127,33 +1208,102 @@ pub fn Surface.take_commands(mut s: Surface) -> Vec<std.json.Value> {
     out
 }
 
-priv fn canon_json_str(v: std.json.Value) -> str {
-    let raw = v.encode()
-    try { pe_codec.canonicalize_json(raw)? } catch { std.json.Bad { .. } => raw }
-}
-
-/// Deterministic BLAKE3 digest of UI state, interaction, focus stack, scope, and overlays.
-pub fn Surface.digest(s: Surface) -> str {
-    let h = pe_codec.Blake3Hasher.new()
-    h.update_str(canon_json_str(s.state))
-    h.update_str(canon_json_str(s.local))
-    s.router.input.hash_into(mut h)
-    h.update_u32_le(s.router.saved_focus.len().to_u32())
-    for i in 0u64..s.router.saved_focus.len() {
-        if s.router.saved_focus.key_at(i) is .Some(k) && s.router.saved_focus.val_at_view(i) is .Some(v) {
-            h.update_str(k)
-            h.update_str(v)
+/// Keep the wire order of the interaction structure. Each map inside it
+/// has stable key order while the fields follow the serialized record.
+priv fn Interaction.snapshot_json(input: Interaction) -> std.json.Value {
+    let inp = std.json.object()
+    inp.push("focus", j_str(input.focus))
+    inp.push("hover", j_str(input.hover))
+    inp.push("active", j_str(input.active))
+    inp.push("capture", j_str(input.capture))
+    inp.push("drag", j_str(input.drag))
+    if !input.contacts.is_empty() { inp.push("contacts",input.contacts_json()) }
+    inp.push("text", fields_to_json(input.text))
+    let sels = std.json.object()
+    for i in 0u64..input.selections.len() {
+        if input.selections.key_at(i) is .Some(k) && input.selections.val_at_view(i) is .Some(sel) {
+            let so = std.json.object()
+            so.push("anchor", j_u64(sel.anchor))
+            so.push("caret", j_u64(sel.caret))
+            if sel.upstream { so.push("upstream", j_bool(true)) }
+            sels.push(k.to_owned(), so.finish())
         }
     }
-    h.update_str(s.router.scope)
-    h.update_u32_le(s.overlays.len().to_u32())
-    for i in 0u64..s.overlays.len() {
-        h.update_str(canon_json_str(s.overlays[i]))
+    if input.selections.len()>0u64 { inp.push("selections", sels.finish()) }
+    let scs = std.json.object()
+    for i in 0u64..input.scroll.len() {
+        if input.scroll.key_at(i) is .Some(k) && input.scroll.val_at_view(i) is .Some(val) {
+            scs.push(k.to_owned(), j_f32(val))
+        }
     }
+    inp.push("scroll", scs.finish())
+    inp.push("pointer", j_f32_arr2(input.pointer))
+    inp.push("composing", j_str(input.composing))
+    if input.column is .Some(col) { inp.push("column", j_f32(col)) }
+    if input.pinned { inp.push("pinned",j_bool(true)) }
+    if !input.popup.is_empty() { inp.push("popup",j_str(input.popup)) }
+    if input.highlight>0u64 { inp.push("highlight",j_u64(input.highlight)) }
+    if !input.typed.is_empty() { inp.push("typed",j_str(input.typed)) }
+    if input.typed_at!=0.0f32 { inp.push("typedAt",j_f32(input.typed_at)) }
+    if !input.carry.is_empty() { inp.push("carry",j_str(input.carry)) }
+    if !input.over.is_empty() { inp.push("over",j_str(input.over)) }
+    if input.ray_hit is .Some(_) { inp.push("rayHit",input.ray_json()) }
+    inp.finish()
+}
+
+// Interaction coordinates are f32 on the wire. The snapshot object is
+// untyped JSON and widens them to f64, so hashing that object's raw number
+// spelling would give a different digest for fractional caret positions.
+priv fn write_input_digest(mut out: std.json.Writer, v: std.json.Value) {
+    match v {
+        .Object { keys, values } => {
+            out.begin_object()
+            for i in 0u64..keys.len() {
+                out.key(keys[i])
+                write_input_digest(mut out,values[i])
+            }
+            out.end_object()
+        }
+        .List { items } => {
+            out.begin_array()
+            for i in 0u64..items.len() { write_input_digest(mut out,items[i]) }
+            out.end_array()
+        }
+        .Number {value} => {
+            if (value.text.contains(".") || value.text.contains("e")) && v.as_f64() is .Some(n) {
+                out.f32(n.to_f32())
+            } else { out.value(v) }
+        }
+        _ => out.value(v)
+    }
+}
+
+/// Hash the player-independent wire tuple. Field boundaries and escaped
+/// strings matter here, including an empty scope and empty overlay list.
+pub fn Surface.digest(s: Surface) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("[")
+    h.update_str(s.state.encode())
+    h.update_str(",")
+    h.update_str(s.local.encode())
+    h.update_str(",")
+    let interaction = std.json.Writer.new()
+    write_input_digest(mut interaction,s.router.input.snapshot_json())
+    h.update_str(interaction.finish())
+    h.update_str(",")
+    h.update_str(fields_to_json(s.router.saved_focus).encode())
+    h.update_str(",")
+    h.update_str(j_str(s.router.scope).encode())
+    h.update_str(",[")
+    for i in 0u64..s.overlays.len() {
+        if i>0u64 { h.update_str(",") }
+        h.update_str(s.overlays[i].encode())
+    }
+    h.update_str("]]")
     h.finish_hex()
 }
 
-priv fn snapshot_view(v: Viewport) -> std.json.Value {
+fn snapshot_view(v: Viewport) -> std.json.Value {
     let out = std.json.object()
     out.push("size",j_f32_arr2(v.size))
     out.push("safeArea",j_f32_arr4(v.safe_area))
@@ -1254,26 +1404,8 @@ priv fn restore_ray_hit(hit: std.json.Value) -> RayHit fails { UiError } {
     }
 }
 
-/// Captures a deterministic JSON snapshot of UI state, interaction, focus stack, scope,
-/// virtual windows, and overlays (`lib.rs::Surface::snapshot`).
-pub fn Surface.snapshot(s: Surface) -> std.json.Value {
-    let inp = std.json.object()
-    inp.push("focus", j_str(s.router.input.focus))
-    inp.push("hover", j_str(s.router.input.hover))
-    inp.push("active", j_str(s.router.input.active))
-    inp.push("capture", j_str(s.router.input.capture))
-    inp.push("drag", j_str(s.router.input.drag))
-    inp.push("pointer", j_f32_arr2(s.router.input.pointer))
-    inp.push("composing", j_str(s.router.input.composing))
-    if s.router.input.column is .Some(col) { inp.push("column", j_f32(col)) }
-    if s.router.input.pinned { inp.push("pinned",j_bool(true)) }
-    if !s.router.input.popup.is_empty() { inp.push("popup",j_str(s.router.input.popup)) }
-    if s.router.input.highlight>0u64 { inp.push("highlight",j_u64(s.router.input.highlight)) }
-    if !s.router.input.typed.is_empty() { inp.push("typed",j_str(s.router.input.typed)) }
-    if s.router.input.typed_at!=0.0f32 { inp.push("typedAt",j_f32(s.router.input.typed_at)) }
-    if !s.router.input.carry.is_empty() { inp.push("carry",j_str(s.router.input.carry)) }
-    if !s.router.input.over.is_empty() { inp.push("over",j_str(s.router.input.over)) }
-    if s.router.input.ray_hit is .Some(hit) {
+fn Interaction.ray_json(input: Interaction) -> std.json.Value {
+    if input.ray_hit is .Some(hit) {
         let ray = std.json.object()
         ray.push("panel",j_str(hit.panel))
         ray.push("local",j_f32_arr2(hit.local))
@@ -1282,11 +1414,15 @@ pub fn Surface.snapshot(s: Surface) -> std.json.Value {
         ray.push("distance",j_f32(hit.distance))
         if !hit.device.is_empty() { ray.push("device",j_str(hit.device)) }
         if !hit.hand.is_empty() { ray.push("hand",j_str(hit.hand)) }
-        inp.push("rayHit",ray.finish())
+        return ray.finish()
     }
-    if !s.router.input.contacts.is_empty() {
+    .Null
+}
+
+fn Interaction.contacts_json(input: Interaction) -> std.json.Value {
+    if !input.contacts.is_empty() {
         let cs = std.json.object()
-        for c in s.router.input.contacts {
+        for c in input.contacts {
             let co = std.json.object()
             co.push("target",j_str(c.target))
             co.push("drag",j_bool(c.drag))
@@ -1294,34 +1430,20 @@ pub fn Surface.snapshot(s: Surface) -> std.json.Value {
             if c.moved { co.push("moved",j_bool(true)) }
             cs.push(c.id.clone(),co.finish())
         }
-        inp.push("contacts",cs.finish())
+        return cs.finish()
     }
-    inp.push("text", fields_to_json(s.router.input.text))
-    let sels = std.json.object()
-    for i in 0u64..s.router.input.selections.len() {
-        if s.router.input.selections.key_at(i) is .Some(k) && s.router.input.selections.val_at_view(i) is .Some(sel) {
-            let so = std.json.object()
-            so.push("anchor", j_u64(sel.anchor))
-            so.push("caret", j_u64(sel.caret))
-            so.push("upstream", j_bool(sel.upstream))
-            sels.push(k.to_owned(), so.finish())
-        }
-    }
-    if s.router.input.selections.len()>0u64 { inp.push("selections", sels.finish()) }
-    let scs = std.json.object()
-    for i in 0u64..s.router.input.scroll.len() {
-        if s.router.input.scroll.key_at(i) is .Some(k) && s.router.input.scroll.val_at_view(i) is .Some(val) {
-            scs.push(k.to_owned(), j_f32(val))
-        }
-    }
-    inp.push("scroll", scs.finish())
+    j_empty_obj()
+}
 
+/// Captures a deterministic JSON snapshot of UI state, interaction, focus stack, scope,
+/// virtual windows, and overlays (`lib.rs::Surface::snapshot`).
+pub fn Surface.snapshot(s: Surface) -> std.json.Value {
     let out = std.json.object()
     out.push("version",j_u64(s.package.config.version.to_u64()))
     out.push("state",s.state)
     out.push("local",s.local)
     if s.windows is .Object { keys, .. } && keys.len()>0u64 { out.push("windows",s.windows) }
-    out.push("interaction",inp.finish())
+    out.push("interaction",s.router.input.snapshot_json())
     out.push("focusStack",fields_to_json(s.router.saved_focus))
     out.push("scope",j_str(s.router.scope))
     out.push("overlays",j_list(s.overlays))
@@ -1624,8 +1746,11 @@ pub fn Surface.rollback(mut s: Surface, reason: str) -> bool {
 
 /// Full UI inspection report matching `crates/interface/src/lib.rs::Surface::inspect`.
 pub fn Surface.inspect(s: Surface, start: u64, limit: u64, hidden: bool) -> std.json.Value {
-    let base = s.tree.inspect(s.router.input, start, limit, hidden)
+    let base = s.tree.inspect(s.router.input, std.num.min(start,MAX_NODES), std.num.max(1u64,std.num.min(limit,4096u64)), hidden)
     let out = j_set(base, "revision", j_u64(s.revision.to_u64()))
+    out = j_set(out, "digest", j_str(s.digest()))
+    out = j_set(out, "package", j_str(s.package.digest))
+    out = j_set(out, "views", j_u64(s.view_evals))
     out = j_set(out, "focus", j_str(s.router.input.focus))
     out = j_set(out, "hover", j_str(s.router.input.hover))
     out = j_set(out, "active", j_str(s.router.input.active))
@@ -1794,6 +1919,18 @@ pub fn Surface.finish_cached_step(
         fail UiError.Invalid("UI clock requires a finite non-negative time")
     }
     let view = s.resolve_viewport(view_in)?
+    if s.resolved is .Some(key) && key.current(s,view,time,matrix) {
+        s.router.reconcile(s.tree)
+        if same_resolve_input(key.input,s.router.input) {
+            s.requested_view = view_in.clone_vp()
+            s.view = view.clone_vp()
+            s.last_ms = time
+            s.last_matrix = matrix
+            s.tree.time = time
+            return
+        }
+        s.state_version += 1u64
+    }
     s.resolve_retained(view_in,view,time,matrix)?
 }
 

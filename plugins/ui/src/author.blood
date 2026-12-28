@@ -300,122 +300,13 @@ priv fn canon_chord_key(raw: str) -> str from {} {
 
 /// Resolves portable control bindings + optional `remap`, rejecting duplicate key conflicts.
 pub fn resolve_bindings(controls: std.json.Value, remap: std.json.Value) -> std.json.Value fails { pe_plugin.PluginError } {
-    validate_controls(controls)?
-    let move_on = match controls.get_view("move") { .Some(v) => v.as_bool() ?? true, .None => true }
-    let look_on = match controls.get_view("look") { .Some(v) => v.as_bool() ?? false, .None => false }
-    let look_delta = match controls.get_view("lookDelta") { .Some(v) => v.as_bool() ?? false, .None => false }
-    let move_dz = match controls.get_view("moveDeadzone") { .Some(v) => v.as_f64() ?? 0.15, .None => 0.15 }
-    let look_dz = match controls.get_view("lookDeadzone") { .Some(v) => v.as_f64() ?? 0.12, .None => 0.12 }
-    let cursor: str = match controls.get_view("cursor") {
-        .Some(v) => match v { .Str { value } => value.clone(), _ => "visible" }
-        .None => "visible"
+    let plan = match world.ControlPlan.resolve(controls.encode(),remap.encode()) {
+        .Ok(p) => move p
+        .Err(why) => fail pe_plugin.PluginError.ValidationFailed { reason:move why }
     }
-
-    let bindings = Vec.new<std.json.Value>()
-    let used_keys = pe_codec.SortedMap.new<str>()
-
-    if controls.get_view("actions") is .Some(av) {
-        if av is .List { items } {
-            for i in 0u64..items.len() {
-                let act = items.get(i)
-                let id = match act.get_view("id") {
-                    .Some(iv) => match iv { .Str { value } => value.clone(), _ => "" }
-                    .None => ""
-                }
-                if id.len() == 0u64 {
-                    fail pe_plugin.PluginError.ValidationFailed { reason: "action requires non-empty id" }
-                }
-                let ref_name = "${id}+"
-                let key_list = Vec.new<str>()
-                let remapped = match remap.get_view(ref_name) {
-                    .Some(rv) => !rv.is_null()
-                    .None => false
-                }
-                if remapped {
-                    if remap.get_view(ref_name) is .Some(rv) {
-                        match rv {
-                            .Str { value } => key_list.push(canon_chord_key(value.clone()))
-                            .List { items: ks } => {
-                                for k in 0u64..ks.len() {
-                                    if ks.get(k) is .Str { value } { key_list.push(canon_chord_key(value.clone())) }
-                                }
-                            }
-                            .Object { .. } => {
-                                if rv.get_view("keys") is .Some(kv) {
-                                    if kv is .List { items: ks } {
-                                        for k in 0u64..ks.len() {
-                                            if ks.get(k) is .Str { value } { key_list.push(canon_chord_key(value.clone())) }
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                } else {
-                    if act.get_view("key") is .Some(kv) {
-                        match kv {
-                            .Str { value } => key_list.push(canon_chord_key(value.clone()))
-                            .List { items: ks } => {
-                                for k in 0u64..ks.len() {
-                                    if ks.get(k) is .Str { value } { key_list.push(canon_chord_key(value.clone())) }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if act.get_view("keys") is .Some(ksv) {
-                        if ksv is .List { items: ks } {
-                            for k in 0u64..ks.len() {
-                                if ks.get(k) is .Str { value } { key_list.push(canon_chord_key(value.clone())) }
-                            }
-                        }
-                    }
-                }
-                for k in 0u64..key_list.len() {
-                    let key_name = key_list[k]
-                    let slots = match world.Chord.parse(key_name) {
-                        .Some(c) => c.slots()
-                        .None => {
-                            let one = Vec.with_capacity<str>(1u64)
-                            one.push(key_name.clone())
-                            move one
-                        }
-                    }
-                    for si in 0u64..slots.len() {
-                        let slot_name = slots[si]
-                        if used_keys.get_view(slot_name) is .Some(owner) {
-                            if owner != id {
-                                fail pe_plugin.PluginError.ValidationFailed { reason: "${slot_name} cannot be assigned to both ${owner} and ${id}" }
-                            }
-                        } else {
-                            let _ = used_keys.insert(slot_name.clone(), id.clone())
-                        }
-                    }
-                }
-                let entry = std.json.object()
-                entry.push("id", interface.j_str(id))
-                entry.push("ref", interface.j_str(ref_name))
-                let kvals = Vec.with_capacity<std.json.Value>(key_list.len())
-                for k in 0u64..key_list.len() { kvals.push(interface.j_str(key_list[k])) }
-                entry.push("keys", interface.j_list(kvals))
-                if act.get_view("mouse") is .Some(mv) && !mv.is_null() { entry.push("mouse", mv.to_owned()) }
-                if act.get_view("button") is .Some(bv) && !bv.is_null() { entry.push("button", bv.to_owned()) }
-                if act.get_view("axis") is .Some(axv) && !axv.is_null() { entry.push("axis", axv.to_owned()) }
-                bindings.push(entry.finish())
-            }
-        }
+    std.json.Value.parse(plan.mapping_json()) catch {
+        _ => fail pe_plugin.PluginError.ValidationFailed { reason:"invalid resolved control mapping" }
     }
-
-    let out = std.json.object()
-    out.push("bindings", interface.j_list(bindings))
-    out.push("move", interface.j_bool(move_on))
-    out.push("look", interface.j_bool(look_on))
-    if look_on { out.push("lookDelta", interface.j_bool(look_delta)) }
-    out.push("moveDeadzone", interface.j_f64(move_dz))
-    out.push("lookDeadzone", interface.j_f64(look_dz))
-    out.push("cursor", interface.j_str(cursor))
-    out.finish()
 }
 
 // ---------------------------------------------------------------------------
