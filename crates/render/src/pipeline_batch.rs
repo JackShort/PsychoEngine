@@ -447,6 +447,18 @@ pub fn try_together<T>(d: &w::Device, progress: &Progress, build: impl Fn() -> T
     run(d, build, true, progress, None)
 }
 
+fn source_for_device(code: &str) -> w::ShaderSource<'_> {
+    // The native backend applies pipeline constants with Naga. Supply the
+    // same representation used in author validation and avoid parsing twice.
+    // Leave parser diagnostics to the device if the source is malformed.
+    if code.contains("override")
+        && let Ok(module) = world::override_emission::parse(code)
+    {
+        return w::ShaderSource::Naga(std::borrow::Cow::Owned(module));
+    }
+    w::ShaderSource::Wgsl(code.into())
+}
+
 /// A shader module and its compile timing, shared by both runs of a group.
 pub fn module_timed(d: &w::Device, name: &str, code: String) -> (w::ShaderModule, CompileRecord) {
     let known = BATCH.with_borrow(|b| {
@@ -458,7 +470,7 @@ pub fn module_timed(d: &w::Device, name: &str, code: String) -> (w::ShaderModule
     if let Some(result) = known {
         return result;
     }
-    let (made, record) = measure(|| d.create_shader_module(w::ShaderModuleDescriptor { label: Some(name), source: w::ShaderSource::Wgsl(code.as_str().into()) }));
+    let (made, record) = measure(|| d.create_shader_module(w::ShaderModuleDescriptor { label: Some(name), source: source_for_device(&code) }));
     BATCH.with_borrow_mut(|b| {
         if let Some(b) = b {
             b.modules.insert(code, made.clone());
@@ -562,6 +574,36 @@ mod tests {
             }
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn native_pipeline_specializes_a_folded_vector_without_re_emitting_its_operands() {
+        let Some((d, _)) = crate::test_card::device() else { return };
+        let code = r#"
+            override weight: f32 = 0.4;
+            @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+            @compute @workgroup_size(1) fn evaluate(@builtin(global_invocation_id) id: vec3u) {
+                let foot = vec2f(0.5, 1.0 - 0.267);
+                let q = foot + (vec2f(id.xy) - foot) * weight;
+                let alpha = foot.y - q.y;
+                result[id.x] = alpha;
+            }
+        "#;
+        let (_, failure) = crate::ray_query::caught(&d, || {
+            let shader = module(&d, "folded member", code.into());
+            d.create_compute_pipeline(&w::ComputePipelineDescriptor {
+                label: Some("folded member"),
+                layout: None,
+                module: &shader,
+                entry_point: Some("evaluate"),
+                compilation_options: w::PipelineCompilationOptions {
+                    constants: &[("weight", 0.75)],
+                    ..Default::default()
+                },
+                cache: None,
+            })
+        });
+        assert_eq!(failure, None);
     }
 
     #[test]

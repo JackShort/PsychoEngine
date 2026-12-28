@@ -1693,7 +1693,7 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
     }
 
     fn compile_naga(source: &str) -> crate::Result<naga::Module> {
-        let module = naga::front::wgsl::parse_str(source).map_err(|e| e.emit_to_string(source))?;
+        let module = crate::override_emission::parse(source).map_err(|e| e.emit_to_string(source))?;
         let info = Validator::new(ValidationFlags::all(), Capabilities::CUBE_ARRAY_TEXTURES)
             .validate(&module)
             .map_err(|e| e.emit_to_string(source))?;
@@ -2915,7 +2915,7 @@ mod tests {
 
     #[cfg(feature = "compiler")]
     #[test]
-    fn native_specialization_reports_a_folded_let_and_accepts_const_or_var() {
+    fn native_specialization_accepts_folded_let_const_and_var() {
         let mut mat = MaterialAsset::default();
         let functions = BTreeMap::new();
         for binding in ["let", "const", "var"] {
@@ -2927,15 +2927,7 @@ mod tests {
                  o.opacity = alpha;\n\
                  return o;"
             ));
-            let result = validate_material("apron", &mat, &functions);
-            if binding == "let" {
-                let error = result.unwrap_err();
-                for part in ["apron", "specialization", "vec2f(0.5, 1.0 - 0.267)", "const", "var"] {
-                    assert!(error.contains(part), "{error}");
-                }
-            } else {
-                result.unwrap();
-            }
+            validate_material("apron", &mat, &functions).unwrap();
         }
     }
 

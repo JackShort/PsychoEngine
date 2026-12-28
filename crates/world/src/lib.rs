@@ -23,6 +23,8 @@ pub use physics::{Body,BodyKind,Shape,Physics,PhysicsConfig,BodyAction};
 pub mod shading;
 pub mod shader_text;
 pub mod materials;
+#[cfg(feature = "shader-ir")]
+pub mod override_emission;
 pub use materials::{MaterialAsset,MaterialFunction,MaterialInstance};
 pub mod visual;
 pub use visual::Visual;
