@@ -1099,11 +1099,43 @@ priv fn outer_views() -> Vec<[pe_math.Vec3; 3]> {
     out
 }
 
+/// Resolves the effective intra-piece `SimPool` worker budget for a cluster build.
+/// `0` means "use all currently configured `SimPool` threads"; `>= 1` caps at `min(requested, avail)`.
+/// Automatically returns `1` on `wasm32`, the BIR VM, or inside an active `SimPool` dispatch.
+priv fn cluster_threads(requested: u64) -> u64 {
+    let avail = std.sync.SimPool.configured_threads()
+    if avail <= 1u64 { return 1u64 }
+    if requested == 0u64 { return avail }
+    min_u64(requested, avail)
+}
+
+priv struct OuterScratch {
+    flat: Vec<[pe_math.Vec3; 3]>
+    p_depth: Vec<f32>
+    p_owner: Vec<u32>
+    backs: Vec<u8>
+}
+
+priv fn OuterScratch.new(nfaces: u64) -> OuterScratch {
+    OuterScratch {
+        flat: Vec.with_capacity<([pe_math.Vec3; 3])>(nfaces)
+        p_depth: Vec.new<f32>()
+        p_owner: Vec.new<u32>()
+        backs: Vec.with_capacity<u8>(nfaces)
+    }
+}
+
 @deterministic
-priv fn outer_look(faces: [[pe_math.Vec3; 3]], basis: [pe_math.Vec3; 3], step: f32, mut seen: [OuterSeen]) {
+priv fn outer_look_with(
+    faces: [[pe_math.Vec3; 3]],
+    basis: [pe_math.Vec3; 3],
+    step: f32,
+    mut seen: [OuterSeen],
+    mut sc: OuterScratch,
+) {
     let right = basis[0u64]; let up = basis[1u64]; let to = basis[2u64]
     let nfaces = faces.len()
-    let flat = Vec.with_capacity<([pe_math.Vec3; 3])>(nfaces)
+    sc.flat.clear()
     let lo = pe_math.Vec3.splat(std.f32.MAX)
     let hi = pe_math.Vec3.splat(-std.f32.MAX)
     for i in 0u64..nfaces {
@@ -1113,14 +1145,22 @@ priv fn outer_look(faces: [[pe_math.Vec3; 3]], basis: [pe_math.Vec3; 3], step: f
         let f2 = pe_math.Vec3.new(f[2u64].dot(right) / step, f[2u64].dot(up) / step, f[2u64].dot(to))
         lo = lo.min(f0).min(f1).min(f2)
         hi = hi.max(f0).max(f1).max(f2)
-        flat.push([f0, f1, f2])
+        sc.flat.push([f0, f1, f2])
     }
     let w = (hi.x - lo.x).to_u64() + 2u64
     let h = (hi.y - lo.y).to_u64() + 2u64
-    let p_depth = Vec.filled<f32>(w * h, -std.f32.MAX)
-    let p_owner = Vec.filled<u32>(w * h, std.u32.MAX)
+    let pixels = w * h
+    if sc.p_depth.len() < pixels {
+        sc.p_depth = Vec.filled<f32>(pixels, -std.f32.MAX)
+        sc.p_owner = Vec.filled<u32>(pixels, std.u32.MAX)
+    } else {
+        for pi in 0u64..pixels {
+            sc.p_depth[pi] = -std.f32.MAX
+            sc.p_owner[pi] = std.u32.MAX
+        }
+    }
     for n in 0u64..nfaces {
-        let f = flat[n]
+        let f = sc.flat[n]
         let a = pe_math.Vec3.new(f[0u64].x - lo.x, f[0u64].y - lo.y, f[0u64].z)
         let b = pe_math.Vec3.new(f[1u64].x - lo.x, f[1u64].y - lo.y, f[1u64].z)
         let c = pe_math.Vec3.new(f[2u64].x - lo.x, f[2u64].y - lo.y, f[2u64].z)
@@ -1133,43 +1173,50 @@ priv fn outer_look(faces: [[pe_math.Vec3; 3]], basis: [pe_math.Vec3; 3], step: f
         let top = pe_math.f32_max(std.f32.ceil(least.y - 0.5f32), 0.0f32).to_u64()
         let blim = min_u64(pe_math.f32_max(most.y + 0.5f32, 0.0f32).to_u64(), h)
         let n32 = n.to_u32()
+        let cov: u32 = 0u32
         for y in top..blim {
             let py = y.to_f32() + 0.5f32
+            let cy_py = c.y - py
+            let by_py = b.y - py
+            let ay_py = a.y - py
+            let row_off = y * w
             for x in left..rlim {
                 let px = x.to_f32() + 0.5f32
-                let u = ((b.x - px) * (c.y - py) - (c.x - px) * (b.y - py)) / area
-                let v = ((c.x - px) * (a.y - py) - (a.x - px) * (c.y - py)) / area
-                if u < 0.0f32 || v < 0.0f32 || u + v > 1.0f32 { continue }
+                let u = ((b.x - px) * cy_py - (c.x - px) * by_py) / area
+                if u < 0.0f32 { continue }
+                let v = ((c.x - px) * ay_py - (a.x - px) * cy_py) / area
+                if v < 0.0f32 || u + v > 1.0f32 { continue }
                 let depth = a.z * u + b.z * v + c.z * (1.0f32 - u - v)
-                seen[n].covered += 1u32
-                let idx = y * w + x
-                if depth > p_depth[idx] {
-                    p_depth[idx] = depth
-                    p_owner[idx] = n32
+                cov += 1u32
+                let idx = row_off + x
+                if depth > sc.p_depth[idx] {
+                    sc.p_depth[idx] = depth
+                    sc.p_owner[idx] = n32
                 }
             }
         }
+        seen[n].covered += cov
     }
-    let backs = Vec.with_capacity<u64>(nfaces)
+    sc.backs.clear()
     for n in 0u64..nfaces {
         let f = faces[n]
         let is_back = f[1u64].sub(f[0u64]).cross(f[2u64].sub(f[0u64])).dot(to) <= 0.0f32
-        let bk: u64 = if is_back { 1u64 } else { 0u64 }
-        backs.push(bk)
-        let fl = flat[n]
+        let bk: u8 = if is_back { 1u8 } else { 0u8 }
+        sc.backs.push(bk)
+        let fl = sc.flat[n]
         let mid = fl[0u64].add(fl[1u64]).add(fl[2u64]).scale(1.0f32 / 3.0f32)
         let mx = min_u64(pe_math.f32_max(mid.x - lo.x, 0.0f32).to_u64(), w - 1u64)
         let my = min_u64(pe_math.f32_max(mid.y - lo.y, 0.0f32).to_u64(), h - 1u64)
-        let there = p_depth[my * w + mx]
+        let there = sc.p_depth[my * w + mx]
         if mid.z + step >= there {
-            seen[n].near[bk] += 1u32
+            seen[n].near[bk.to_u64()] += 1u32
         }
     }
-    for pi in 0u64..(w * h) {
-        let owner = p_owner[pi]
+    for pi in 0u64..pixels {
+        let owner = sc.p_owner[pi]
         if owner != std.u32.MAX {
             let ou = owner.to_u64()
-            seen[ou].won[backs[ou]] += 1u32
+            seen[ou].won[sc.backs[ou].to_u64()] += 1u32
         }
     }
 }
@@ -1230,6 +1277,7 @@ pub fn cluster_outer_arrange<V: ClusterVertex, O: MeshoptSeam>(
     ids: [u32],
     error: f32,
     hides: bool,
+    threads: u64 = 0u64,
 ) -> (Vec<u32>, u32) {
     let ntris = ids.len() / 3u64
     if ntris == 0u64 { return (Vec.new<u32>(), 0u32) }
@@ -1256,6 +1304,9 @@ pub fn cluster_outer_arrange<V: ClusterVertex, O: MeshoptSeam>(
     faces.sort_unstable_by({ a: OuterLaid, b: OuterLaid => outer_laid_part_cmp(a, b) })
     if hides {
         let views = outer_views()
+        let views_v = views.view_of()
+        let use_t = cluster_threads(threads)
+        let avail = std.sync.SimPool.configured_threads()
         let kept = Vec.with_capacity<OuterLaid>(faces.len())
         let pi: u64 = 0u64
         while pi < faces.len() {
@@ -1281,8 +1332,53 @@ pub fn cluster_outer_arrange<V: ClusterVertex, O: MeshoptSeam>(
                 for k in pi..pend { kept.push(faces[k]) }
             } else {
                 let seen = Vec.filled<OuterSeen>(plen, OuterSeen.zero())
-                for vi in 0u64..views.len() {
-                    outer_look(corners.view_of(), views[vi], step, mut seen.items.slice_mut(0u64, plen))
+                if use_t > 1u64 && plen >= 128u64 {
+                    let workers = min_u64(use_t, views_v.len())
+                    let corners_v = corners.view_of()
+                    let partials = Vec.with_capacity<Vec<OuterSeen>>(workers)
+                    for _ in 0u64..workers { partials.push(Vec.new<OuterSeen>()) }
+                    if workers < avail {
+                        std.sync.SimPool.with_threads<()>(workers, || {
+                            std.sync.SimPool.par_chunks_mut<Vec<OuterSeen>>(mut partials.items.slice_mut(0u64, workers), 1u64,
+                                |wi: u64, mut slot: [Vec<OuterSeen>]| {
+                                    let local_seen = Vec.filled<OuterSeen>(plen, OuterSeen.zero())
+                                    let sc = OuterScratch.new(plen)
+                                    let vi = wi
+                                    while vi < views_v.len() {
+                                        outer_look_with(corners_v, views_v[vi], step, mut local_seen.items.slice_mut(0u64, plen), mut sc)
+                                        vi += workers
+                                    }
+                                    slot[0u64] = move local_seen
+                                })
+                        })
+                    } else {
+                        std.sync.SimPool.par_chunks_mut<Vec<OuterSeen>>(mut partials.items.slice_mut(0u64, workers), 1u64,
+                            |wi: u64, mut slot: [Vec<OuterSeen>]| {
+                                let local_seen = Vec.filled<OuterSeen>(plen, OuterSeen.zero())
+                                let sc = OuterScratch.new(plen)
+                                let vi = wi
+                                while vi < views_v.len() {
+                                    outer_look_with(corners_v, views_v[vi], step, mut local_seen.items.slice_mut(0u64, plen), mut sc)
+                                    vi += workers
+                                }
+                                slot[0u64] = move local_seen
+                            })
+                    }
+                    for wi in 0u64..workers {
+                        let part_seen = partials[wi].view_of()
+                        for li in 0u64..plen {
+                            seen[li].covered += part_seen[li].covered
+                            seen[li].won[0u64] += part_seen[li].won[0u64]
+                            seen[li].won[1u64] += part_seen[li].won[1u64]
+                            seen[li].near[0u64] += part_seen[li].near[0u64]
+                            seen[li].near[1u64] += part_seen[li].near[1u64]
+                        }
+                    }
+                } else {
+                    let sc = OuterScratch.new(plen)
+                    for vi in 0u64..views_v.len() {
+                        outer_look_with(corners.view_of(), views_v[vi], step, mut seen.items.slice_mut(0u64, plen), mut sc)
+                    }
                 }
                 for li in 0u64..plen {
                     let sd = seen[li].sides()
@@ -2003,7 +2099,6 @@ priv fn tri_pair_cmp(x: TriPair, y: TriPair) -> std.Ordering {
 priv struct BuildEdges {
     first: Vec<u32>
     other: Vec<u32>
-    side: Vec<u8>
 }
 
 @deterministic
@@ -2071,7 +2166,7 @@ priv fn build_edges_new<V: ClusterVertex>(vertices: [V], faces: [BuildTri]) -> B
     for k in 0u64..nf { first[k + 1u64] += first[k] }
     let other = Vec.with_capacity<u32>(pairs.len())
     for pi in 0u64..pairs.len() { other.push(pairs[pi].b) }
-    BuildEdges { first: move first, other: move other, side: Vec.filled<u8>(nf, 0u8) }
+    BuildEdges { first: move first, other: move other }
 }
 
 @deterministic
@@ -2083,19 +2178,19 @@ priv fn halve_tris(mut faces: [BuildTri], count: u64, axis: u64) {
     })
 }
 
-priv fn BuildEdges.mark(mut ed: BuildEdges, faces: [BuildTri], count: u64) {
+priv fn edges_mark_side(mut side: [u8], faces: [BuildTri], count: u64) {
     for k in 0u64..faces.len() {
-        ed.side[faces[k].ordinal] = if k < count { 1u8 } else { 2u8 }
+        side[faces[k].ordinal] = if k < count { 1u8 } else { 2u8 }
     }
 }
 
-priv fn BuildEdges.gain(ed: BuildEdges, t: u64) -> i32 {
-    let own = ed.side[t]
+priv fn BuildEdges.gain_with(ed: BuildEdges, side: [u8], t: u64) -> i32 {
+    let own = side[t]
     let g: i32 = 0i32
     let a = ed.first[t].to_u64()
     let b = ed.first[t + 1u64].to_u64()
     for i in a..b {
-        let s = ed.side[ed.other[i].to_u64()]
+        let s = side[ed.other[i].to_u64()]
         if s == 0u8 { continue }
         if s == own { g -= 1i32 } else { g += 1i32 }
     }
@@ -2103,33 +2198,33 @@ priv fn BuildEdges.gain(ed: BuildEdges, t: u64) -> i32 {
 }
 
 @deterministic
-priv fn BuildEdges.split(mut ed: BuildEdges, mut faces: [BuildTri], count: u64, slack: u64) -> u64 {
+priv fn BuildEdges.split_with(ed: BuildEdges, mut side: [u8], mut faces: [BuildTri], count: u64, slack: u64) -> u64 {
     let best_cut: u64 = std.u64.MAX
     let best_axis: u64 = 0u64
     for axis in 0u64..3u64 {
         halve_tris(mut faces, count, axis)
-        ed.mark(faces, count)
+        edges_mark_side(mut side, faces, count)
         let cut: u64 = 0u64
         for k in 0u64..count {
             let t = faces[k].ordinal
             let a = ed.first[t].to_u64(); let b = ed.first[t + 1u64].to_u64()
-            for i in a..b { if ed.side[ed.other[i].to_u64()] == 2u8 { cut += 1u64 } }
+            for i in a..b { if side[ed.other[i].to_u64()] == 2u8 { cut += 1u64 } }
         }
         if cut < best_cut { best_cut = cut; best_axis = axis }
     }
     halve_tris(mut faces, count, best_axis)
-    ed.mark(faces, count)
+    edges_mark_side(mut side, faces, count)
     let low = count
     for _ in 0u32..8u32 {
         let moved = false
         for fi in 0u64..faces.len() {
             let t = faces[fi].ordinal
-            let leaving = ed.side[t] == 1u8
+            let leaving = side[t] == 1u8
             let next = if leaving { low - 1u64 } else { low + 1u64 }
             if abs_diff_u64(next, count) > slack || next == 0u64 || next == faces.len() { continue }
-            let g = ed.gain(t)
+            let g = ed.gain_with(side, t)
             if g > 0i32 || (g == 0i32 && abs_diff_u64(next, count) < abs_diff_u64(low, count)) {
-                ed.side[t] = if leaving { 2u8 } else { 1u8 }
+                side[t] = if leaving { 2u8 } else { 1u8 }
                 low = next
                 moved = true
             }
@@ -2138,10 +2233,10 @@ priv fn BuildEdges.split(mut ed: BuildEdges, mut faces: [BuildTri], count: u64, 
     }
     // Sort faces by (side[ordinal], ordinal)
     std.slice.sort_unstable_by(mut faces, |a: BuildTri, b: BuildTri| -> std.Ordering {
-        let sa = ed.side[a.ordinal]; let sb = ed.side[b.ordinal]
+        let sa = side[a.ordinal]; let sb = side[b.ordinal]
         if sa != sb { sa.cmp(sb) } else { a.ordinal.cmp(b.ordinal) }
     })
-    for fi in 0u64..faces.len() { ed.side[faces[fi].ordinal] = 0u8 }
+    for fi in 0u64..faces.len() { side[faces[fi].ordinal] = 0u8 }
     low
 }
 
@@ -2149,7 +2244,7 @@ priv struct ClusterBuilderState {
     skinned: bool
     solid: bool
     cutout: bool
-    remap: Vec<u32>
+    has_rim: bool
     islands: BuildIslands
     regions: BuildRegions
     rim: Vec<bool>
@@ -2250,14 +2345,17 @@ priv fn builder_collapse_surface<V: ClusterVertex, O: MeshoptSeam>(
             ki += 1u64
         }
     }
-    let topology = Vec.with_capacity<u32>(local.len())
-    for k in 0u64..local.len() { topology.push(equivalents[local[k].to_u64()]) }
-    let edges = directed_border(topology.view_of())
     let locks = Vec.filled<u8>(orig_n, 0u8)
-    for ei in 0u64..edges.len() {
-        let ea = edges[ei].a.to_u64(); let eb = edges[ei].b.to_u64()
-        if !whole || st.rim[original[ea].to_u64()] { locks[ea] = CLUSTER_LOCK }
-        if !whole || st.rim[original[eb].to_u64()] { locks[eb] = CLUSTER_LOCK }
+    let edges = Vec.new<BorderPair>()
+    if !whole || st.has_rim {
+        let topology = Vec.with_capacity<u32>(local.len())
+        for k in 0u64..local.len() { topology.push(equivalents[local[k].to_u64()]) }
+        edges = directed_border(topology.view_of())
+        for ei in 0u64..edges.len() {
+            let ea = edges[ei].a.to_u64(); let eb = edges[ei].b.to_u64()
+            if !whole || st.rim[original[ea].to_u64()] { locks[ea] = CLUSTER_LOCK }
+            if !whole || st.rim[original[eb].to_u64()] { locks[eb] = CLUSTER_LOCK }
+        }
     }
     let creases = false
     for i in 0u64..orig_n {
@@ -2463,7 +2561,8 @@ priv fn builder_collapse<V: ClusterVertex, O: MeshoptSeam>(
 priv fn builder_simplify<V: ClusterVertex, O: MeshoptSeam>(
     opt: O,
     vertices: [V],
-    mut st: ClusterBuilderState,
+    st: ClusterBuilderState,
+    mut remap: [u32],
     indices: [u32],
     whole_isl: [u32],
     inherited: f32,
@@ -2490,9 +2589,7 @@ priv fn builder_simplify<V: ClusterVertex, O: MeshoptSeam>(
             }
         }
         if kept.is_empty() { break }
-        let remap = std.mem.take(mut st.remap)
-        let reduced = builder_collapse(opt, vertices, st, mut remap.items.slice_mut(0u64, remap.len()), kept.view_of(), target, budget, false)
-        st.remap = move remap
+        let reduced = builder_collapse(opt, vertices, st, mut remap, kept.view_of(), target, budget, false)
         let (next, err) = match move reduced {
             .Some((n, e)) => (move n, e)
             .None => (move kept, 0.0f32)
@@ -2513,7 +2610,9 @@ priv fn builder_simplify<V: ClusterVertex, O: MeshoptSeam>(
 priv fn builder_node<V: ClusterVertex, O: MeshoptSeam>(
     opt: O,
     vertices: [V],
-    mut st: ClusterBuilderState,
+    st: ClusterBuilderState,
+    mut remap: [u32],
+    mut side: [u8],
     mut faces: [BuildTri],
 ) -> BuildPatch {
     let lo = pe_math.Vec3.splat(std.f32.MAX)
@@ -2535,7 +2634,7 @@ priv fn builder_node<V: ClusterVertex, O: MeshoptSeam>(
     let parts = min_u64(div_ceil_u64(faces.len(), st.target), 4u64)
     let children = Vec.new<BuildPatch>()
     if parts > 1u64 {
-        builder_partition(opt, vertices, mut st, mut faces, parts, mut children)
+        builder_partition_serial(opt, vertices, st, mut remap, mut side, mut faces, parts, mut children)
         let indices = Vec.new<u32>()
         let inherited: f32 = 0.0f32
         let all_leaf = true
@@ -2548,7 +2647,7 @@ priv fn builder_node<V: ClusterVertex, O: MeshoptSeam>(
             child_sum += c_ids.len()
         }
         let whole = st.islands.whole_in(faces)
-        let (final_ids, err) = match builder_simplify(opt, vertices, mut st, indices.view_of(), whole.view_of(), inherited) {
+        let (final_ids, err) = match builder_simplify(opt, vertices, st, mut remap, indices.view_of(), whole.view_of(), inherited) {
             .Some((ni, e)) => (move ni, e)
             .None => (move indices, inherited)
         }
@@ -2567,16 +2666,18 @@ priv fn builder_node<V: ClusterVertex, O: MeshoptSeam>(
 }
 
 @deterministic
-priv fn builder_partition<V: ClusterVertex, O: MeshoptSeam>(
+priv fn builder_partition_serial<V: ClusterVertex, O: MeshoptSeam>(
     opt: O,
     vertices: [V],
-    mut st: ClusterBuilderState,
+    st: ClusterBuilderState,
+    mut remap: [u32],
+    mut side: [u8],
     mut faces: [BuildTri],
     parts: u64,
     mut out: Vec<BuildPatch>,
 ) {
     if parts <= 1u64 {
-        out.push(builder_node(opt, vertices, mut st, mut faces))
+        out.push(builder_node(opt, vertices, st, mut remap, mut side, mut faces))
         return
     }
     let middle = parts / 2u64
@@ -2584,10 +2685,204 @@ priv fn builder_partition<V: ClusterVertex, O: MeshoptSeam>(
     let room_l = std.u64.saturating_sub(st.target * middle, count)
     let room_r = std.u64.saturating_sub(st.target * (parts - middle), faces.len() - count)
     let slack = if faces.len() > st.target * parts { count / 8u64 } else { min_u64(room_l, room_r) }
-    let split_at = st.edges.split(mut faces, count, slack)
+    let split_at = st.edges.split_with(mut side, mut faces, count, slack)
     let n_faces = faces.len()
-    builder_partition(opt, vertices, mut st, mut faces[0u64..split_at], middle, mut out)
-    builder_partition(opt, vertices, mut st, mut faces[split_at..n_faces], parts - middle, mut out)
+    builder_partition_serial(opt, vertices, st, mut remap, mut side, mut faces[0u64..split_at], middle, mut out)
+    builder_partition_serial(opt, vertices, st, mut remap, mut side, mut faces[split_at..n_faces], parts - middle, mut out)
+}
+
+@deterministic
+priv fn split_root_ranges(
+    ed: BuildEdges,
+    mut side: [u8],
+    target: u64,
+    mut faces: [BuildTri],
+    base: u64,
+    parts: u64,
+    mut ranges: Vec<(u64, u64)>,
+) {
+    if parts <= 1u64 {
+        ranges.push((base, base + faces.len()))
+        return
+    }
+    let middle = parts / 2u64
+    let count = (faces.len() * middle) / parts
+    let room_l = std.u64.saturating_sub(target * middle, count)
+    let room_r = std.u64.saturating_sub(target * (parts - middle), faces.len() - count)
+    let slack = if faces.len() > target * parts { count / 8u64 } else { min_u64(room_l, room_r) }
+    let split_at = ed.split_with(mut side, mut faces, count, slack)
+    let n_faces = faces.len()
+    split_root_ranges(ed, mut side, target, mut faces[0u64..split_at], base, middle, mut ranges)
+    split_root_ranges(ed, mut side, target, mut faces[split_at..n_faces], base + split_at, parts - middle, mut ranges)
+}
+
+priv struct RootBuilt {
+    patch: Option<BuildPatch>
+    faces: Vec<BuildTri>
+}
+
+/// Partitions `faces` into `parts` independent root subtrees, building each root subtree in
+/// parallel across up to `threads` `SimPool` workers while preserving 100% bit-exact output.
+@deterministic
+priv fn builder_partition<V: ClusterVertex, O: MeshoptSeam>(
+    opt: O,
+    vertices: [V],
+    st: ClusterBuilderState,
+    mut faces: [BuildTri],
+    parts: u64,
+    mut out: Vec<BuildPatch>,
+    threads: u64 = 0u64,
+) {
+    let nv = vertices.len()
+    let nf = st.edges.first.len() - 1u64
+    let use_t = cluster_threads(threads)
+    let avail = std.sync.SimPool.configured_threads()
+    if use_t <= 1u64 {
+        let remap = Vec.filled<u32>(nv, std.u32.MAX)
+        let side = Vec.filled<u8>(nf, 0u8)
+        builder_partition_serial(opt, vertices, st, mut remap.items.slice_mut(0u64, nv), mut side.items.slice_mut(0u64, nf), mut faces, parts, mut out)
+        return
+    }
+    if parts >= 2u64 {
+        let side = Vec.filled<u8>(nf, 0u8)
+        let ranges = Vec.with_capacity<(u64, u64)>(parts)
+        split_root_ranges(st.edges, mut side.items.slice_mut(0u64, nf), st.target, mut faces, 0u64, parts, mut ranges)
+        let nr = ranges.len()
+        let ranges_v = ranges.view_of()
+        let faces_v: [BuildTri] = faces
+        let built = Vec.with_capacity<RootBuilt>(nr)
+        for _ in 0u64..nr { built.push(RootBuilt { patch: .None, faces: Vec.new<BuildTri>() }) }
+        if use_t < avail {
+            std.sync.SimPool.with_threads<()>(use_t, || {
+                std.sync.SimPool.par_chunks_mut<RootBuilt>(mut built.items.slice_mut(0u64, nr), 1u64,
+                    |ri: u64, mut slot: [RootBuilt]| {
+                        let (r0, r1) = ranges_v[ri]
+                        let my_faces = Vec.with_capacity<BuildTri>(r1 - r0)
+                        for k in r0..r1 { my_faces.push(faces_v[k]) }
+                        let my_remap = Vec.filled<u32>(nv, std.u32.MAX)
+                        let my_side = Vec.filled<u8>(nf, 0u8)
+                        let patch = builder_node(
+                            opt, vertices, st,
+                            mut my_remap.items.slice_mut(0u64, nv),
+                            mut my_side.items.slice_mut(0u64, nf),
+                            mut my_faces.items.slice_mut(0u64, my_faces.len()),
+                        )
+                        slot[0u64] = RootBuilt { patch: .Some(move patch), faces: move my_faces }
+                    })
+            })
+        } else {
+            std.sync.SimPool.par_chunks_mut<RootBuilt>(mut built.items.slice_mut(0u64, nr), 1u64,
+                |ri: u64, mut slot: [RootBuilt]| {
+                    let (r0, r1) = ranges_v[ri]
+                    let my_faces = Vec.with_capacity<BuildTri>(r1 - r0)
+                    for k in r0..r1 { my_faces.push(faces_v[k]) }
+                    let my_remap = Vec.filled<u32>(nv, std.u32.MAX)
+                    let my_side = Vec.filled<u8>(nf, 0u8)
+                    let patch = builder_node(
+                        opt, vertices, st,
+                        mut my_remap.items.slice_mut(0u64, nv),
+                        mut my_side.items.slice_mut(0u64, nf),
+                        mut my_faces.items.slice_mut(0u64, my_faces.len()),
+                    )
+                    slot[0u64] = RootBuilt { patch: .Some(move patch), faces: move my_faces }
+                })
+        }
+        let all_leaves = true
+        for ri in 0u64..nr {
+            if std.mem.take(mut built[ri].patch) is .Some(p) {
+                if !p.children.is_empty() { all_leaves = false }
+                out.push(move p)
+            }
+        }
+        // Only write back permuted faces if a retry (`leaves_only`) will inspect `faces` again.
+        if all_leaves {
+            for ri in 0u64..nr {
+                let (r0, r1) = ranges[ri]
+                let mf = built[ri].faces.view_of()
+                for k in 0u64..(r1 - r0) { faces[r0 + k] = mf[k] }
+            }
+        }
+        return
+    }
+    // Single root (`parts <= 1`): parallelize its top-level 2..4 child subtrees when large.
+    let child_parts = min_u64(div_ceil_u64(faces.len(), st.target), 4u64)
+    if child_parts <= 1u64 {
+        let remap = Vec.filled<u32>(nv, std.u32.MAX)
+        let side = Vec.filled<u8>(nf, 0u8)
+        out.push(builder_node(opt, vertices, st, mut remap.items.slice_mut(0u64, nv), mut side.items.slice_mut(0u64, nf), mut faces))
+        return
+    }
+    let lo = pe_math.Vec3.splat(std.f32.MAX)
+    let hi = pe_math.Vec3.splat(-std.f32.MAX)
+    for fi in 0u64..faces.len() {
+        let f = faces[fi]
+        for k in 0u64..3u64 {
+            let p = pe_math.Vec3.from_array(ClusterVertex.cv_place(vertices[f.v[k].to_u64()]))
+            lo = lo.min(p); hi = hi.max(p)
+        }
+    }
+    let node = ClusterNode {
+        min: [lo.x, lo.y, lo.z]
+        max: [hi.x, hi.y, hi.z]
+        error: 0.0f32
+        geometry: [0u32; 3]
+        children: [0u32; 2]
+    }
+    let children = Vec.with_capacity<BuildPatch>(child_parts)
+    builder_partition(opt, vertices, st, mut faces, child_parts, mut children, use_t)
+    let indices = Vec.new<u32>()
+    let inherited: f32 = 0.0f32
+    let all_leaf = true
+    let child_sum: u64 = 0u64
+    for ci in 0u64..children.len() {
+        let c_ids = children[ci].indices.view_of()
+        for k in 0u64..c_ids.len() { indices.push(c_ids[k]) }
+        inherited = pe_math.f32_max(inherited, children[ci].node.error)
+        if !children[ci].children.is_empty() { all_leaf = false }
+        child_sum += c_ids.len()
+    }
+    let whole = st.islands.whole_in(faces)
+    let remap = Vec.filled<u32>(nv, std.u32.MAX)
+    let (final_ids, err) = match builder_simplify(opt, vertices, st, mut remap.items.slice_mut(0u64, nv), indices.view_of(), whole.view_of(), inherited) {
+        .Some((ni, e)) => (move ni, e)
+        .None => (move indices, inherited)
+    }
+    node.error = err
+    if all_leaf && child_sum == final_ids.len() {
+        children.clear()
+    }
+    out.push(BuildPatch { node, indices: move final_ids, children: move children })
+}
+
+@deterministic
+priv fn apex_try<V: ClusterVertex, O: MeshoptSeam>(
+    opt: O,
+    vertices: [V],
+    st: ClusterBuilderState,
+    mut remap: [u32],
+    source: [u32],
+    goal: u64,
+    lim: f32,
+) -> Option<(Vec<u32>, f32, f32)> {
+    let kept = Vec.with_capacity<u32>(source.len())
+    let lost: f32 = 0.0f32
+    let ntris = source.len() / 3u64
+    for t in 0u64..ntris {
+        let i0 = source[t * 3u64]; let i1 = source[t * 3u64 + 1u64]; let i2 = source[t * 3u64 + 2u64]
+        let island = st.islands.of[i0.to_u64()]
+        let alone = st.islands.alone[island.to_u64()]
+        if alone <= lim && !st.cutout {
+            lost = pe_math.f32_max(lost, alone)
+        } else {
+            kept.push(i0); kept.push(i1); kept.push(i2)
+        }
+    }
+    if kept.is_empty() { return .None }
+    let (next, err) = match builder_collapse(opt, vertices, st, mut remap, kept.view_of(), goal, lim, true) {
+        .Some((n, e)) => (move n, e)
+        .None => (move kept, 0.0f32)
+    }
+    .Some((move next, err, lost))
 }
 
 @deterministic
@@ -2597,43 +2892,83 @@ priv fn builder_apex<V: ClusterVertex, O: MeshoptSeam>(
     st: ClusterBuilderState,
     source: [u32],
     coarse: u64,
+    threads: u64 = 0u64,
 ) -> Vec<(Vec<u32>, f32)> {
     let goal = clamp_u64(coarse / 3u64, 4u64, CLUSTER_FEW_TRIANGLES) * 3u64
     let most = st.limit * 12.0f32
     let before_area: [f64; 2] = if st.cutout { cluster_area_pair(vertices, source) } else { [0.0, 0.0] }
-    let levels = Vec.new<(Vec<u32>, f32)>()
+    let limits = Vec.new<f32>()
     let lim = st.limit * 0.0625f32
-    let remap = Vec.filled<u32>(vertices.len(), std.u32.MAX)
     while lim <= most * 1.5f32 {
-        let kept = Vec.with_capacity<u32>(source.len())
-        let lost: f32 = 0.0f32
-        let ntris = source.len() / 3u64
-        for t in 0u64..ntris {
-            let i0 = source[t * 3u64]; let i1 = source[t * 3u64 + 1u64]; let i2 = source[t * 3u64 + 2u64]
-            let island = st.islands.of[i0.to_u64()]
-            let alone = st.islands.alone[island.to_u64()]
-            if alone <= lim && !st.cutout {
-                lost = pe_math.f32_max(lost, alone)
-            } else {
-                kept.push(i0); kept.push(i1); kept.push(i2)
-            }
-        }
-        if kept.is_empty() { break }
-        let (next, err) = match builder_collapse(opt, vertices, st, mut remap.items.slice_mut(0u64, remap.len()), kept.view_of(), goal, lim, true) {
-            .Some((n, e)) => (move n, e)
-            .None => (move kept, 0.0f32)
-        }
-        if st.cutout && !cluster_covers(before_area, cluster_area_pair(vertices, next.view_of())) {
-            break
-        }
-        let last_len = if levels.is_empty() { source.len() } else { levels[levels.len() - 1u64].0.len() }
-        let floor_err: f32 = if levels.is_empty() { 0.0f32 } else { levels[levels.len() - 1u64].1 }
-        let done = next.len() <= goal
-        if next.len() * 4u64 <= last_len * 3u64 && next.len() * 2u64 <= source.len() {
-            levels.push((move next, pe_math.f32_max(pe_math.f32_max(err, lost), floor_err)))
-        }
-        if done { break }
+        limits.push(lim)
         lim *= 1.5f32
+    }
+    let levels = Vec.new<(Vec<u32>, f32)>()
+    let use_t = cluster_threads(threads)
+    let avail = std.sync.SimPool.configured_threads()
+    if use_t <= 1u64 || limits.len() <= 1u64 {
+        let remap = Vec.filled<u32>(vertices.len(), std.u32.MAX)
+        for li in 0u64..limits.len() {
+            let .Some((next, err, lost)) = apex_try(opt, vertices, st, mut remap.items.slice_mut(0u64, remap.len()), source, goal, limits[li]) else { break }
+            if st.cutout && !cluster_covers(before_area, cluster_area_pair(vertices, next.view_of())) {
+                break
+            }
+            let last_len = if levels.is_empty() { source.len() } else { levels[levels.len() - 1u64].0.len() }
+            let floor_err: f32 = if levels.is_empty() { 0.0f32 } else { levels[levels.len() - 1u64].1 }
+            let done = next.len() <= goal
+            if next.len() * 4u64 <= last_len * 3u64 && next.len() * 2u64 <= source.len() {
+                levels.push((move next, pe_math.f32_max(pe_math.f32_max(err, lost), floor_err)))
+            }
+            if done { break }
+        }
+    } else {
+        // Dispatch largest error budgets first within each batch so the heaviest collapses start at
+        // t = 0 and lighter attempts backfill any early-finishing worker, then consume results in
+        // strict ascending index order for 100% bit-exact determinism.
+        let batch_size = if st.cutout { use_t } else { limits.len() }
+        let nv = vertices.len()
+        let offset: u64 = 0u64
+        let stopped = false
+        while offset < limits.len() && !stopped {
+            let end = min_u64(offset + batch_size, limits.len())
+            let batch_len = end - offset
+            let batch_lims = limits.view_of()[offset..end]
+            let results = Vec.with_capacity<Option<(Vec<u32>, f32, f32)>>(batch_len)
+            for _ in 0u64..batch_len { results.push(.None) }
+            if use_t < avail {
+                std.sync.SimPool.with_threads<()>(use_t, || {
+                    std.sync.SimPool.par_chunks_mut<Option<(Vec<u32>, f32, f32)>>(mut results.items.slice_mut(0u64, batch_len), 1u64,
+                        |ci: u64, mut slot: [Option<(Vec<u32>, f32, f32)>]| {
+                            let orig = batch_len - 1u64 - ci
+                            let my_remap = Vec.filled<u32>(nv, std.u32.MAX)
+                            slot[0u64] = apex_try(opt, vertices, st, mut my_remap.items.slice_mut(0u64, nv), source, goal, batch_lims[orig])
+                        })
+                })
+            } else {
+                std.sync.SimPool.par_chunks_mut<Option<(Vec<u32>, f32, f32)>>(mut results.items.slice_mut(0u64, batch_len), 1u64,
+                    |ci: u64, mut slot: [Option<(Vec<u32>, f32, f32)>]| {
+                        let orig = batch_len - 1u64 - ci
+                        let my_remap = Vec.filled<u32>(nv, std.u32.MAX)
+                        slot[0u64] = apex_try(opt, vertices, st, mut my_remap.items.slice_mut(0u64, nv), source, goal, batch_lims[orig])
+                    })
+            }
+            for bi in 0u64..batch_len {
+                let ci = batch_len - 1u64 - bi
+                let .Some((next, err, lost)) = std.mem.take(mut results[ci]) else { stopped = true; break }
+                if st.cutout && !cluster_covers(before_area, cluster_area_pair(vertices, next.view_of())) {
+                    stopped = true
+                    break
+                }
+                let last_len = if levels.is_empty() { source.len() } else { levels[levels.len() - 1u64].0.len() }
+                let floor_err: f32 = if levels.is_empty() { 0.0f32 } else { levels[levels.len() - 1u64].1 }
+                let done = next.len() <= goal
+                if next.len() * 4u64 <= last_len * 3u64 && next.len() * 2u64 <= source.len() {
+                    levels.push((move next, pe_math.f32_max(pe_math.f32_max(err, lost), floor_err)))
+                }
+                if done { stopped = true; break }
+            }
+            offset = end
+        }
     }
     while levels.len() > CLUSTER_MAX_APEX {
         let best_k: u64 = 1u64
@@ -2732,6 +3067,14 @@ priv fn weld_hash_cmp(a: WeldHashItem, b: WeldHashItem) -> std.Ordering {
     a.vid.cmp(b.vid)
 }
 
+priv enum PreprocSlot {
+    Empty
+    Islands { val: BuildIslands }
+    Regions { val: BuildRegions }
+    Rim { val: Vec<bool> }
+    Edges { val: BuildEdges }
+}
+
 /// Builds a multi-level clustered geometry DAG + whole-group apex levels using a pluggable `MeshoptSeam`.
 /// Exact 1:1 port of `crates/art/src/refinement/builder.rs::build_on`.
 @deterministic
@@ -2743,6 +3086,7 @@ pub fn build_cluster_draft_with<V: ClusterVertex, O: MeshoptSeam>(
     settings: ClusterSettings,
     slot: u32,
     piece: u32,
+    threads: u64 = 0u64,
 ) -> Option<ClusterDraft> {
     let count = indices.len() / 3u64
     if count < settings.leaf_triangles * 2u64 || (indices.len() % 3u64) != 0u64 {
@@ -2753,6 +3097,8 @@ pub fn build_cluster_draft_with<V: ClusterVertex, O: MeshoptSeam>(
         if indices[k].to_u64() >= nv { return .None }
     }
     let target = settings.leaf_triangles
+    let use_t = cluster_threads(threads)
+    let avail = std.sync.SimPool.configured_threads()
 
     // Bit-exact vertex welding (welds only complete bit-identical vertex records)
     let canonical = Vec.filled<u32>(nv, std.u32.MAX)
@@ -2801,10 +3147,50 @@ pub fn build_cluster_draft_with<V: ClusterVertex, O: MeshoptSeam>(
         faces.push(BuildTri { v: [c0, c1, c2], center: [mid.x, mid.y, mid.z], ordinal: ord })
     }
 
-    let islands = build_islands_new(vertices, faces.view_of())
-    let regions = build_regions_new(vertices, faces.view_of())
-    let rim = build_rim(vertices, faces.view_of())
-    let edges = build_edges_new(vertices, faces.view_of())
+    let islands = BuildIslands { of: Vec.new<u32>(), triangles: Vec.new<u32>(), alone: Vec.new<f32>() }
+    let regions = BuildRegions { of: Vec.new<u32>(), repeats: Vec.new<bool>() }
+    let rim = Vec.new<bool>()
+    let edges = BuildEdges { first: Vec.new<u32>(), other: Vec.new<u32>() }
+    if use_t > 1u64 && count >= 4096u64 {
+        let faces_v = faces.view_of()
+        let slots = Vec.with_capacity<PreprocSlot>(4u64)
+        for _ in 0u64..4u64 { slots.push(.Empty) }
+        let pre_t = min_u64(use_t, 4u64)
+        if pre_t < avail {
+            std.sync.SimPool.with_threads<()>(pre_t, || {
+                std.sync.SimPool.par_chunks_mut<PreprocSlot>(mut slots.items.slice_mut(0u64, 4u64), 1u64,
+                    |wi: u64, mut slot: [PreprocSlot]| {
+                        if wi == 0u64 { slot[0u64] = .Edges { val: build_edges_new(vertices, faces_v) } }
+                        else if wi == 1u64 { slot[0u64] = .Rim { val: build_rim(vertices, faces_v) } }
+                        else if wi == 2u64 { slot[0u64] = .Regions { val: build_regions_new(vertices, faces_v) } }
+                        else { slot[0u64] = .Islands { val: build_islands_new(vertices, faces_v) } }
+                    })
+            })
+        } else {
+            std.sync.SimPool.par_chunks_mut<PreprocSlot>(mut slots.items.slice_mut(0u64, 4u64), 1u64,
+                |wi: u64, mut slot: [PreprocSlot]| {
+                    if wi == 0u64 { slot[0u64] = .Edges { val: build_edges_new(vertices, faces_v) } }
+                    else if wi == 1u64 { slot[0u64] = .Rim { val: build_rim(vertices, faces_v) } }
+                    else if wi == 2u64 { slot[0u64] = .Regions { val: build_regions_new(vertices, faces_v) } }
+                    else { slot[0u64] = .Islands { val: build_islands_new(vertices, faces_v) } }
+                })
+        }
+        for wi in 0u64..4u64 {
+            match std.mem.replace(mut slots[wi], .Empty) {
+                .Edges { val } => { edges = move val }
+                .Rim { val } => { rim = move val }
+                .Regions { val } => { regions = move val }
+                .Islands { val } => { islands = move val }
+                .Empty => {}
+            }
+        }
+    } else {
+        islands = build_islands_new(vertices, faces.view_of())
+        regions = build_regions_new(vertices, faces.view_of())
+        rim = build_rim(vertices, faces.view_of())
+        edges = build_edges_new(vertices, faces.view_of())
+    }
+    let has_rim = for ri in 0u64..rim.len() { if rim[ri] { break true } } else { false }
     let roots = min_u64(
         max_u64(div_ceil_u64(coarse, target), div_ceil_u64(count, target * 64u64)),
         max_u64(count / (target * 3u64), 1u64),
@@ -2823,7 +3209,7 @@ pub fn build_cluster_draft_with<V: ClusterVertex, O: MeshoptSeam>(
         skinned
         solid
         cutout
-        remap: Vec.filled<u32>(nv, std.u32.MAX)
+        has_rim
         islands: move islands
         regions: move regions
         rim: move rim
@@ -2837,7 +3223,7 @@ pub fn build_cluster_draft_with<V: ClusterVertex, O: MeshoptSeam>(
         source.push(f.v[0u64]); source.push(f.v[1u64]); source.push(f.v[2u64])
     }
     let front = Vec.with_capacity<BuildPatch>(roots)
-    builder_partition(opt, vertices, mut st, mut faces.items.slice_mut(0u64, faces.len()), roots, mut front)
+    builder_partition(opt, vertices, st, mut faces.items.slice_mut(0u64, faces.len()), roots, mut front, use_t)
     // On a sparse sheet the point penalty alone may exceed the entire
     // geometric error allowance for every edge. Preserve the same hard
     // surface, silhouette, island, joint and coverage constraints. Retry
@@ -2848,15 +3234,15 @@ pub fn build_cluster_draft_with<V: ClusterVertex, O: MeshoptSeam>(
     if leaves_only {
         st.regularize = false
         front.clear()
-        builder_partition(opt, vertices, mut st, mut faces.items.slice_mut(0u64, faces.len()), roots, mut front)
+        builder_partition(opt, vertices, st, mut faces.items.slice_mut(0u64, faces.len()), roots, mut front, use_t)
         st.regularize = true
     }
-    let apex = builder_apex(opt, vertices, st, source.view_of(), coarse)
+    let apex = builder_apex(opt, vertices, st, source.view_of(), coarse, use_t)
 
     let hides = !cutout && (!skinned || solid)
     let closed = Vec.with_capacity<u32>(apex.len())
     for ai in 0u64..apex.len() {
-        let (arranged, cl) = cluster_outer_arrange(opt, vertices, apex[ai].0.view_of(), apex[ai].1, hides)
+        let (arranged, cl) = cluster_outer_arrange(opt, vertices, apex[ai].0.view_of(), apex[ai].1, hides, use_t)
         apex[ai].0 = move arranged
         closed.push(cl)
     }
@@ -2916,7 +3302,22 @@ pub fn build_cluster_draft<V: ClusterVertex>(
     slot: u32,
     piece: u32,
 ) -> Option<ClusterDraft> {
-    build_cluster_draft_with(PureQemMeshopt {}, vertices, indices, coarse, settings, slot, piece)
+    build_cluster_draft_with(PureQemMeshopt {}, vertices, indices, coarse, settings, slot, piece, 0u64)
+}
+
+/// Builds a clustered geometry DAG with an explicit intra-piece `SimPool` worker budget
+/// (`1` forces serial execution; `0` uses all configured `SimPool` threads). Bit-exact across all counts.
+@deterministic
+pub fn build_cluster_draft_on<V: ClusterVertex>(
+    threads: u64,
+    vertices: [V],
+    indices: [u32],
+    coarse: u64,
+    settings: ClusterSettings,
+    slot: u32,
+    piece: u32,
+) -> Option<ClusterDraft> {
+    build_cluster_draft_with(PureQemMeshopt {}, vertices, indices, coarse, settings, slot, piece, threads)
 }
 
 // ---------------------------------------------------------------------------

@@ -98,44 +98,120 @@ fn ClusterDraftBatch.restore(mut b: ClusterDraftBatch, i: u64, bytes: [u8]) -> b
 priv struct DraftPiece {
     model: u64
     piece: u64
+    count: u64
     settings: ClusterSettings
 }
 
-priv fn build_piece(data: SceneModel, job: DraftPiece) -> Option<ClusterDraft> {
+priv fn build_piece_on(data: SceneModel, job: DraftPiece, threads: u64) -> Option<ClusterDraft> {
     let (coarse, range, settings) = cluster_piece_recipe(data.model, job.piece, job.settings)
     let start = range[0u64].to_u64()
     let end = start + range[1u64].to_u64()
     if data.model.detail is .Some(_) {
-        return build_cluster_draft(data.detail.vertices.view_of(), data.detail.indices.view_of()[start..end],
+        return build_cluster_draft_on(threads, data.detail.vertices.view_of(), data.detail.indices.view_of()[start..end],
             coarse, settings, 0u32, job.piece.to_u32())
     }
-    build_cluster_draft(data.stream.vertices.view_of(), data.stream.indices.view_of()[start..end],
+    build_cluster_draft_on(threads, data.stream.vertices.view_of(), data.stream.indices.view_of()[start..end],
         coarse, settings, 0u32, job.piece.to_u32())
 }
 
 /// Return just the indices of the newly made parts, so a warm cook
 /// doesn't re-encode or rewrite a cache hit.
+///
+/// Distributes the `SimPool` worker budget cleanly without nested dispatch:
+/// - When enough balanced pieces exist to saturate all workers (`n >= total_threads` and no
+///   single piece dominates the critical path), fans out pieces largest-first across the outer
+///   `SimPool` with `1` thread per piece.
+/// - Otherwise (e.g. `MOD0` single-model edits, small model counts on wide CPUs, or a few large
+///   hero pieces alongside small props), runs small pieces together and executes each large piece
+///   at top level with the full `SimPool` budget so intra-piece `partition`, `apex`, and `outer`
+///   parallelism saturate all available cores.
 fn ClusterDraftBatch.build(
     mut b: ClusterDraftBatch, models: pe_codec.SortedMap<Result<SceneModel, str>>,
 ) -> Vec<u64> {
     let missing: Vec<u64> = []
     let jobs: Vec<DraftPiece> = []
     let results: Vec<Option<ClusterDraft>> = []
+    let total_inds: u64 = 0u64
+    let max_inds: u64 = 0u64
     for i in 0u64..b.wanted.len() {
         let job = b.wanted[i]
         if b.ready.contains(job.name) { continue }
         missing.push(i)
         for piece in 0u64..job.pieces {
-            jobs.push(DraftPiece { model: job.index, piece, settings: job.settings })
+            let cnt: u64 = 0u64
+            if models.val_at_view(job.index) is .Some(.Ok(data)) {
+                let (_, range, _) = cluster_piece_recipe(data.model, piece, job.settings)
+                cnt = range[1u64].to_u64()
+            }
+            total_inds += cnt
+            if cnt > max_inds { max_inds = cnt }
+            jobs.push(DraftPiece { model: job.index, piece, count: cnt, settings: job.settings })
             results.push(.None)
         }
     }
     let n = jobs.len()
+    let total_threads = std.sync.SimPool.configured_threads()
     if n > 0u64 {
-        std.sync.SimPool.par_chunks_mut<Option<ClusterDraft>>(mut results.items.slice_mut(0u64, n), 1u64,
-            |i: u64, mut slot: [Option<ClusterDraft>]| {
-                if models.val_at_view(jobs[i].model) is .Some(.Ok(data)) { slot[0u64] = build_piece(data, jobs[i]) }
+        if total_threads <= 1u64 {
+            for i in 0u64..n {
+                if models.val_at_view(jobs[i].model) is .Some(.Ok(data)) {
+                    results[i] = build_piece_on(data, jobs[i], 1u64)
+                }
+            }
+        } else if n >= total_threads && total_inds >= max_inds * max_u64(total_threads / 2u64, 2u64) {
+            // Sort piece order largest-first (LPT) so long pieces launch at t = 0.
+            let order = Vec.with_capacity<u64>(n)
+            for i in 0u64..n { order.push(i) }
+            order.sort_unstable_by({ x: u64, y: u64 =>
+                if jobs[y].count != jobs[x].count { jobs[y].count.cmp(jobs[x].count) } else { x.cmp(y) }
             })
+            let order_v = order.view_of()
+            let ordered_res: Vec<Option<ClusterDraft>> = []
+            for _ in 0u64..n { ordered_res.push(.None) }
+            std.sync.SimPool.par_chunks_mut<Option<ClusterDraft>>(mut ordered_res.items.slice_mut(0u64, n), 1u64,
+                |oi: u64, mut slot: [Option<ClusterDraft>]| {
+                    let ji = order_v[oi]
+                    if models.val_at_view(jobs[ji].model) is .Some(.Ok(data)) {
+                        slot[0u64] = build_piece_on(data, jobs[ji], 1u64)
+                    }
+                })
+            for oi in 0u64..n {
+                results[order[oi]] = std.mem.take(mut ordered_res[oi])
+            }
+        } else {
+            let small_idx = Vec.new<u64>()
+            let big_idx = Vec.new<u64>()
+            for i in 0u64..n {
+                if jobs[i].count < 12_000u64 { small_idx.push(i) } else { big_idx.push(i) }
+            }
+            if small_idx.len() >= 2u64 {
+                let ns = small_idx.len()
+                let small_v = small_idx.view_of()
+                let small_res: Vec<Option<ClusterDraft>> = []
+                for _ in 0u64..ns { small_res.push(.None) }
+                std.sync.SimPool.par_chunks_mut<Option<ClusterDraft>>(mut small_res.items.slice_mut(0u64, ns), 1u64,
+                    |si: u64, mut slot: [Option<ClusterDraft>]| {
+                        let ji = small_v[si]
+                        if models.val_at_view(jobs[ji].model) is .Some(.Ok(data)) {
+                            slot[0u64] = build_piece_on(data, jobs[ji], 1u64)
+                        }
+                    })
+                for si in 0u64..ns {
+                    results[small_idx[si]] = std.mem.take(mut small_res[si])
+                }
+            } else if small_idx.len() == 1u64 {
+                let ji = small_idx[0u64]
+                if models.val_at_view(jobs[ji].model) is .Some(.Ok(data)) {
+                    results[ji] = build_piece_on(data, jobs[ji], total_threads)
+                }
+            }
+            for bi in 0u64..big_idx.len() {
+                let ji = big_idx[bi]
+                if models.val_at_view(jobs[ji].model) is .Some(.Ok(data)) {
+                    results[ji] = build_piece_on(data, jobs[ji], total_threads)
+                }
+            }
+        }
     }
     let next = 0u64
     for i in missing {
