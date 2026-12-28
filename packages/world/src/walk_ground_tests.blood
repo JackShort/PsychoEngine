@@ -207,3 +207,48 @@ test "river reaches are baked and confined to their authored banks" {
     assert pe_walk.Ground.wet_at(t, terrain_stream(0.0f32), 0.0f32)
     assert !pe_walk.Ground.wet_at(t, terrain_stream(0.0f32) + 4.68f32, 0.0f32)
 }
+
+test "walk goals can delegate steering and accept partial paths" {
+    let goals = walks_goals()
+    let ordinary = goals[0u64].navigation()
+    assert ordinary.avoid && !ordinary.partial
+    goals[1u64].avoid = false
+    goals[1u64].partial = true
+    let routed = goals[1u64].navigation()
+    assert !routed.avoid && routed.partial
+    assert routed.speed == 2.5f32 && routed.priority == 2.0f32
+    assert routed.to == goals[1u64].to && routed.profile == "walk"
+}
+
+test "typed walkers retain steering overrides, partial routes and rebased goals through restore" {
+    let .Ok(run) = Run.start(walks_level(), "", StillModule.new(), 1u32) else { assert false; return }
+    let walkers = Walkers.new()
+    let goals = walks_goals()
+    goals[0u64].avoid = false
+    goals[0u64].partial = true
+    goals[0u64].priority = 4.0f32
+    let steps = run.walk.travel(mut walkers, run.state.play.physics, 1u32, goals.view_of())
+    assert steps.len() == 2u64 && steps[0u64] is .Some(_) && steps[1u64] is .Some(_)
+    let saved = walkers.clone()
+    let .Some(before) = saved.agents.followers.get_view("east") else { assert false; return }
+    let .Some(ordinary) = saved.agents.followers.get_view("west") else { assert false; return }
+    assert before.goal.partial && !before.goal.avoid && before.goal.priority == 4.0f32
+    assert !ordinary.goal.partial && ordinary.goal.avoid && ordinary.goal.priority == 2.0f32
+    let .Some(plan) = before.route else { assert false; return }
+    let offset = [-64.0f32, 8.0f32, 32.0f32]
+    walkers.shift(offset)
+    let .Some(moved) = walkers.agents.followers.get_view("east") else { assert false; return }
+    let .Some(ticket) = moved.route else { assert false; return }
+    for k in 0u64..3u64 {
+        assert moved.goal.to[k] == before.goal.to[k] + offset[k]
+        assert moved.last[k] == before.last[k] + offset[k]
+        assert ticket.to[k] == plan.to[k] + offset[k]
+    }
+    assert moved.goal.partial && !moved.goal.avoid
+    assert before.goal.to == goals[0u64].to
+    let restored = saved.clone()
+    let replay = saved.clone()
+    let a = run.walk.travel(mut restored, run.state.play.physics, 2u32, goals.view_of())
+    let b = run.walk.travel(mut replay, run.state.play.physics, 2u32, goals.view_of())
+    assert a == b && a[0u64] is .Some(_)
+}
