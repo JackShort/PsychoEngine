@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes the shaders of the renderer into Venom, which cannot read a file while it compiles.
 
-    python3 scripts/shader_texts.py          rewrite packages/render/src/shader_files.blood
+    python3 scripts/shader_texts.py          update the embedded shader sources
     python3 scripts/shader_texts.py --check  fail if that file is not what the shaders give
 
 Run it after a change to a file in packages/render/shaders or packages/world/shaders. A test
@@ -55,8 +55,20 @@ def written(folders=FOLDERS, namespace="pe_render"):
     return "\n".join(parts)
 
 
+def material_library():
+    """Keep material comments and whitespace intact. Program cache keys include them."""
+    path = ROOT / "packages/world/src/game_material_texts.blood"
+    source = (ROOT / "packages/world/shaders/stdlib.wgsl").read_text(encoding="utf-8")
+    mark = 'pub const MATERIAL_STDLIB: str = r#"'
+    before, found, rest = path.read_text(encoding="utf-8").partition(mark)
+    _, end, after = rest.partition('"#')
+    if not found or not end or '"#' in source:
+        sys.exit("cannot embed the material standard library in its raw string")
+    return path, before + mark + source + end + after
+
+
 if __name__ == "__main__":
-    files = [(OUT, written())]
+    files = [(OUT, written()), material_library()]
     for plugin in ("destruction", "ocean"):
         folder = ROOT / "plugins" / plugin
         files.append((folder / "src/shader_files.blood",
