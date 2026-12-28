@@ -4,6 +4,8 @@
 //! anisotropic grain, focal clustered sites, or concentric radial rings & spokes). Space may be
 //! bent by 3D noise before measuring distance, so break borders wander organically without gaps.
 pub(super) use crate::wreck::random;
+use super::MOST_CELLS;
+use anyhow::{Result, ensure};
 use glam::{DMat3, DVec3, IVec3, Mat3, UVec3, Vec3};
 use std::f32::consts::TAU;
 
@@ -53,10 +55,25 @@ pub(super) struct Cells {
     /// Metres by which a break wanders off its plane.
     rough: f32,
 }
+// Check before reserving or generating sites. The dimensions of an imported model
+// need not fit in the cell index, even when every recipe length is in range.
+fn grid_count(span: Vec3, piece: Vec3) -> Result<UVec3> {
+    let count = (span / piece).round().max(Vec3::ONE).as_uvec3();
+    let n = u128::from(count.x) * u128::from(count.y) * u128::from(count.z);
+    ensure!(n <= u128::from(MOST_CELLS), "a grid of {n} cells is over the limit of {MOST_CELLS}. Use larger pieces");
+    Ok(count)
+}
+
+// Keep the inset within thin or flat source meshes.
+fn inset(p: Vec3, lo: Vec3, hi: Vec3, margin: f32) -> Vec3 {
+    let d = ((hi - lo) * 0.5).min(Vec3::splat(margin));
+    p.max(lo + d).min(hi - d).clamp(lo, hi)
+}
+
 impl Cells {
-    pub fn new(lo: Vec3, hi: Vec3, piece: Vec3, jitter: f32, rough: f32, seed: u32) -> Self {
+    pub fn new(lo: Vec3, hi: Vec3, piece: Vec3, jitter: f32, rough: f32, seed: u32) -> Result<Self> {
         let span = (hi - lo).max(Vec3::splat(0.01));
-        let count = (span / piece).round().max(Vec3::ONE).as_uvec3();
+        let count = grid_count(span, piece)?;
         // An even grid has corners where eight cells meet, with no order among them.
         let jitter = jitter.max(0.02);
         let mut sites = Vec::with_capacity(count.element_product() as usize);
@@ -70,7 +87,7 @@ impl Cells {
                 }
             }
         }
-        Self {
+        Ok(Self {
             origin: lo,
             size: span / count.as_vec3(),
             count,
@@ -80,13 +97,13 @@ impl Cells {
             aniso_inv: Mat3::IDENTITY,
             seed,
             rough,
-        }
+        })
     }
 
     /// Staggered brick/masonry courses: straighter bed joints with alternating half-block stagger.
-    pub fn masonry(lo: Vec3, hi: Vec3, piece: Vec3, stagger: f32, jitter: f32, rough: f32, seed: u32) -> Self {
+    pub fn masonry(lo: Vec3, hi: Vec3, piece: Vec3, stagger: f32, jitter: f32, rough: f32, seed: u32) -> Result<Self> {
         let span = (hi - lo).max(Vec3::splat(0.01));
-        let count = (span / piece).round().max(Vec3::ONE).as_uvec3();
+        let count = grid_count(span, piece)?;
         let j = jitter.clamp(0.015, 0.25);
         let st = stagger.clamp(0., 0.75);
         let mut sites = Vec::with_capacity(count.element_product() as usize);
@@ -103,7 +120,7 @@ impl Cells {
                 }
             }
         }
-        Self {
+        Ok(Self {
             origin: lo,
             size: span / count.as_vec3(),
             count,
@@ -113,35 +130,18 @@ impl Cells {
             aniso_inv: Mat3::IDENTITY,
             seed,
             rough: rough * 0.35,
-        }
+        })
     }
 
     /// Anisotropic Voronoi stretched along `grain` by `elongation` (ideal for wood/timber splinters).
-    pub fn directional(lo: Vec3, hi: Vec3, piece: Vec3, grain: Vec3, elongation: f32, jitter: f32, rough: f32, seed: u32) -> Self {
+    pub fn directional(lo: Vec3, hi: Vec3, piece: Vec3, grain: Vec3, elongation: f32, jitter: f32, rough: f32, seed: u32) -> Result<Self> {
         let g = grain.normalize_or(Vec3::Y);
         let e = elongation.clamp(1.0, 16.0);
         // Compress space along `grain` by `1/e` before distance checks => pieces elongate along `grain`.
         let outer = Mat3::from_cols(g * g.x, g * g.y, g * g.z);
         let aniso = Mat3::IDENTITY + outer * (1.0 / e - 1.0);
         let aniso_inv = Mat3::IDENTITY + outer * (e - 1.0);
-        let center = (lo + hi) * 0.5;
-        let mut tlo = Vec3::MAX;
-        let mut thi = Vec3::MIN;
-        for k in 0..8 {
-            let corner = Vec3::new([lo.x, hi.x][k & 1], [lo.y, hi.y][(k >> 1) & 1], [lo.z, hi.z][k >> 2]);
-            let q = center + aniso * (corner - center);
-            tlo = tlo.min(q);
-            thi = thi.max(q);
-        }
-        let mut c = Self::new(tlo, thi, piece, jitter, rough, seed);
-        c.aniso = aniso;
-        c.aniso_inv = aniso_inv;
-        // Shift origin relative to center so `bend` maps world -> anisotropic -> cell space cleanly.
-        c.origin = tlo;
-        // Adjust sites slightly so cell origin matches `center + aniso * (p - center) - tlo`.
-        let _ = center;
-        // Store untransformed anchor in `aniso` space via `bend_origin` helper below:
-        // Actually `aniso * p` is linear! Map directly with `lo_a = min(aniso * corners)` so `bend` needs no center!
+        // The metric is linear. Only the projected bounds are needed.
         let mut alo = Vec3::MAX;
         let mut ahi = Vec3::MIN;
         for k in 0..8 {
@@ -150,10 +150,10 @@ impl Cells {
             alo = alo.min(q);
             ahi = ahi.max(q);
         }
-        let mut out = Self::new(alo, ahi, piece, jitter, rough, seed);
+        let mut out = Self::new(alo, ahi, piece, jitter, rough, seed)?;
         out.aniso = aniso;
         out.aniso_inv = aniso_inv;
-        out
+        Ok(out)
     }
 
     /// Build arbitrary Voronoi cells with spatial bucket acceleration (used by Clustered & Radial).
@@ -195,9 +195,9 @@ impl Cells {
         jitter: f32,
         rough: f32,
         seed: u32,
-    ) -> Self {
+    ) -> Result<Self> {
         let coarse = piece * 1.45;
-        let base_grid = Self::new(lo, hi, coarse, jitter, rough, seed);
+        let base_grid = Self::new(lo, hi, coarse, jitter, rough, seed)?;
         let mut world_sites: Vec<Vec3> = base_grid.sites.iter().map(|&q| q * base_grid.size + base_grid.origin).collect();
         let extra = (target_pieces as usize).saturating_sub(world_sites.len()).max(centers.len() * 6).min(1024);
         let radius = spread.max(piece.min_element() * 0.5);
@@ -210,12 +210,12 @@ impl Cells {
                 random(seed, at, 2) * 2. - 1.,
             );
             let dist = random(seed, at, 3).powf(0.6) * radius;
-            let p = (c + r.normalize_or(Vec3::X) * dist).clamp(lo + Vec3::splat(0.01), hi - Vec3::splat(0.01));
+            let p = inset(c + r.normalize_or(Vec3::X) * dist, lo, hi, 0.01);
             if world_sites.iter().all(|q| q.distance_squared(p) > 1e-4) {
                 world_sites.push(p);
             }
         }
-        Self::from_world_sites(lo, hi, world_sites, piece, rough, seed)
+        Ok(Self::from_world_sites(lo, hi, world_sites, piece, rough, seed))
     }
 
     /// Radial web fracture: concentric rings and angular spokes around `center` orthogonal to `axis`.
@@ -234,12 +234,16 @@ impl Cells {
         let u = n.any_orthonormal_vector();
         let v = n.cross(u);
         let span = (hi - lo).max(Vec3::splat(0.01));
+        // Scale site insets and duplicate rejection with props smaller
+        // than the nominal radius. Fixed centimetre thresholds would
+        // discard every spoke of a small, otherwise valid model.
+        let scale = (span.max_element() / 0.25).min(1.);
         let max_r = (0..8)
             .map(|k| {
                 let c = Vec3::new([lo.x, hi.x][k & 1], [lo.y, hi.y][(k >> 1) & 1], [lo.z, hi.z][k >> 2]) - center;
                 c.dot(u).hypot(c.dot(v))
             })
-            .fold(0.25f32, f32::max);
+            .fold(0.25f32 * scale, f32::max);
         let (ax_lo, ax_hi) = (0..8).fold((f32::MAX, f32::MIN), |(a, b), k| {
             let c = Vec3::new([lo.x, hi.x][k & 1], [lo.y, hi.y][(k >> 1) & 1], [lo.z, hi.z][k >> 2]);
             let d = (c - center).dot(n);
@@ -247,7 +251,7 @@ impl Cells {
         });
         let rings = rings.clamp(1, 32);
         let spokes = spokes.clamp(3, 64);
-        let ref_pitch = (max_r / rings as f32).clamp(0.1, span.max_element());
+        let ref_pitch = (max_r / rings as f32).max(0.1 * scale).min(span.max_element());
         let ax_span = (ax_hi - ax_lo).max(0.01);
         let layers = ((ax_span / (ref_pitch * 1.5)).round() as u32).clamp(1, 8);
         let mut world_sites = Vec::with_capacity(((rings * spokes + 1) * layers) as usize);
@@ -261,7 +265,7 @@ impl Cells {
                 random(seed, IVec3::new(l as i32, 7, 13), 2) - 0.5,
             ) * (ref_pitch * 0.08);
             let hub = center + n * ax_pos + hub_off;
-            world_sites.push(hub.clamp(lo + Vec3::splat(0.01), hi - Vec3::splat(0.01)));
+            world_sites.push(inset(hub, lo, hi, 0.01 * scale));
             for r in 0..rings {
                 let rad = ((r as f32 + 0.55) / rings as f32) * max_r * 0.85;
                 for s in 0..spokes {
@@ -270,9 +274,9 @@ impl Cells {
                     let da = (random(seed, at, 1) * 2. - 1.) * j * (TAU / spokes as f32) * 0.3;
                     let dz = (random(seed, at, 2) * 2. - 1.) * (ax_span / layers as f32) * 0.14;
                     let ang = twist + (s as f32 + 0.5) / spokes as f32 * TAU + da;
-                    let p = (center + n * (ax_pos + dz) + (u * ang.cos() + v * ang.sin()) * (rad + dr).max(0.02))
-                        .clamp(lo + Vec3::splat(0.02), hi - Vec3::splat(0.02));
-                    if world_sites.iter().all(|q| q.distance_squared(p) > 1e-3) {
+                    let spoke = center + n * (ax_pos + dz) + (u * ang.cos() + v * ang.sin()) * (rad + dr).max(0.02 * scale);
+                    let p = inset(spoke, lo, hi, 0.02 * scale);
+                    if world_sites.iter().all(|q| q.distance_squared(p) > 1e-3 * scale * scale) {
                         world_sites.push(p);
                     }
                 }
@@ -346,7 +350,10 @@ impl Cells {
                 return best;
             }
             let home = q.floor().as_ivec3().clamp(IVec3::ZERO, self.count.as_ivec3() - 1);
+            // Each larger search revisits the smaller box. Counting the
+            // same site twice would invent a border in an empty bucket.
             for radius in [2i32, 4] {
+                best = [(u32::MAX, f32::MAX); 2];
                 for z in -radius..=radius {
                     for y in -radius..=radius {
                         for x in -radius..=radius {
@@ -366,6 +373,7 @@ impl Cells {
                     return best;
                 }
             }
+            best = [(u32::MAX, f32::MAX); 2];
             for (i, s) in self.sites.iter().enumerate() {
                 let d = s.distance_squared(q);
                 if d < best[0].1 {
@@ -547,5 +555,30 @@ impl Cells {
             p -= n * (g / slope).clamp(-0.2, 0.2);
         }
         if p.distance(start) > 1.5 * self.rough + 0.05 { start } else { p }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wider_bucket_search_never_counts_the_first_site_twice() {
+        let first = Vec3::splat(0.5);
+        for x in [3.5, 8.5] {
+            let mut sites = vec![first, Vec3::new(x, 0.5, 0.5)];
+            sites.extend((0..255).map(|i| Vec3::new(20. + i as f32 * 0.03, 0.5, 0.5)));
+            let cells = Cells::from_world_sites(Vec3::ZERO, Vec3::new(32., 1., 1.), sites, Vec3::ONE, 0., 1);
+            let [a, b] = cells.nearest(first);
+            assert_eq!((a.0, b.0), (0, 1));
+            assert_eq!(b.1, (x - 0.5) * (x - 0.5));
+        }
+    }
+
+    #[test]
+    fn site_margins_cannot_move_a_site_out_of_a_thin_pane() {
+        let lo = Vec3::new(-1., 0., 0.);
+        let hi = Vec3::new(1., 1., 0.005);
+        assert_eq!(inset(hi, lo, hi, 0.02), Vec3::new(0.98, 0.98, 0.0025));
     }
 }

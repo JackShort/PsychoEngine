@@ -313,3 +313,35 @@ fn dataflow_modifier_ops_override_materials_seams_anchors_and_clusters() {
     assert!(table.joins.iter().any(|j| (j.strength - 0.2).abs() < 0.01));
     assert!(table.parts.iter().any(|p| p.cluster.first() == Some(&99)));
 }
+
+#[test]
+fn radial_grid_fits_a_model_smaller_than_the_default_pitch() {
+    let whole = model(&[(Vec3::ZERO, v(0.08, 0.06, 0.08))]);
+    let recipe = Recipe {
+        pattern: Pattern::Radial { center: None, axis: [0., 0., 1.], rings: 2, spokes: 4 },
+        rubble: 0.,
+        grain: 0.,
+        ..Default::default()
+    };
+    let w = cut(&whole, &recipe).unwrap();
+    assert!(w.report["pieces"].as_u64().unwrap() > 1, "{}", w.report);
+    let (volumes, open) = measure(&w);
+    assert_eq!(open, 0);
+    assert!((volumes.iter().sum::<f64>() - 0.000384).abs() < 1e-6, "{volumes:?}");
+}
+
+#[test]
+fn oversized_fracture_grids_are_refused_before_allocating_sites() {
+    let whole = model(&[(Vec3::ZERO, v(4096., 4096., 4096.))]);
+    for pattern in [
+        Pattern::Voronoi,
+        Pattern::Masonry { stagger: 0.5 },
+        Pattern::Directional { grain: [0., 1., 0.], elongation: 3. },
+        Pattern::Clustered { centers: vec![[1., 1., 1.]], spread: 1. },
+        Pattern::Planar { planes: vec![CutPlane { point: [1.; 3], normal: [1., 0., 0.] }] },
+    ] {
+        let recipe = Recipe { pattern, size: Some([1.; 3]), ..Default::default() };
+        let error = cut(&whole, &recipe).err().expect("grid too large");
+        assert!(error.to_string().contains("over the limit of 65536"), "{error}");
+    }
+}

@@ -630,25 +630,23 @@ pub fn cut(data: &Imported, recipe: &Recipe) -> Result<Wreck> {
         // A border that wanders further than this folds over in small pieces.
         let rough = recipe.rough.min(size.min_element() * 0.18);
         let built = match &recipe.pattern {
-            Pattern::Voronoi => cells::Cells::new(lo, hi, size, recipe.jitter, rough, recipe.seed),
-            Pattern::Masonry { stagger } => cells::Cells::masonry(lo, hi, size, *stagger, recipe.jitter, rough, recipe.seed),
+            Pattern::Voronoi => cells::Cells::new(lo, hi, size, recipe.jitter, rough, recipe.seed)?,
+            Pattern::Masonry { stagger } => cells::Cells::masonry(lo, hi, size, *stagger, recipe.jitter, rough, recipe.seed)?,
             Pattern::Directional { grain, elongation } => {
-                cells::Cells::directional(lo, hi, size, Vec3::from_array(*grain), *elongation, recipe.jitter, rough, recipe.seed)
+                cells::Cells::directional(lo, hi, size, Vec3::from_array(*grain), *elongation, recipe.jitter, rough, recipe.seed)?
             }
             Pattern::Clustered { centers, spread } => {
                 let cs: Vec<Vec3> = centers.iter().copied().map(Vec3::from_array).collect();
-                cells::Cells::clustered(lo, hi, size, &cs, *spread, recipe.pieces, recipe.jitter, rough, recipe.seed)
+                cells::Cells::clustered(lo, hi, size, &cs, *spread, recipe.pieces, recipe.jitter, rough, recipe.seed)?
             }
             Pattern::Radial { center, axis, rings, spokes } => {
                 let c = center.map(Vec3::from_array).unwrap_or((lo + hi) * 0.5);
                 cells::Cells::radial(lo, hi, c, Vec3::from_array(*axis), *rings, *spokes, recipe.jitter, rough, recipe.seed)
             }
-            Pattern::Planar { .. } => cells::Cells::new(lo, hi, size, recipe.jitter, 0., recipe.seed),
+            Pattern::Planar { .. } => cells::Cells::new(lo, hi, size, recipe.jitter, 0., recipe.seed)?,
         };
         field = Some(built);
         let field = field.as_ref().unwrap();
-        let n = field.count.element_product();
-        ensure!(n <= MOST_CELLS, "a grid of {n} cells is over the limit of {MOST_CELLS}. Use larger pieces");
         let filled = field.filled(solids.iter().map(|s| (s.lo, s.hi)));
         ensure!(filled <= crate::MAX_PARTS, "{filled} pieces of {} m are over the limit of {}", field.size, crate::MAX_PARTS);
         let fixed_pattern = matches!(recipe.pattern, Pattern::Clustered { .. } | Pattern::Radial { .. } | Pattern::Planar { .. });
