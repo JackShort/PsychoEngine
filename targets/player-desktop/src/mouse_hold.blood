@@ -28,8 +28,8 @@ pub struct MouseHold {
     pub error: str
     /// Active mouse button press observed outside lock (for `untilRelease` viewport drag)
     held: Option<DragHold>
-    /// Previous cursor mode to restore once a temporary viewport drag ends or is interrupted
-    restore: Option<world.CursorMode>
+    /// Previous mode and the focus-loss policy of this drag only.
+    restore: Option<(world.CursorMode, bool)>
 }
 
 pub fn MouseHold.new(mode: world.CursorMode) -> MouseHold {
@@ -58,6 +58,27 @@ pub fn parse_cursor_mode_name(s: str, default_mode: world.CursorMode) -> Option<
     else if s == "hidden" { .Some(.Hidden) }
     else if s == "captured" { .Some(.Captured) }
     else { .None }
+}
+
+/// A cursor command can opt into cancelling just the drag on focus loss.
+fn temporary_capture(mode: Option<world.CursorMode>, data: std.json.Value) -> Result<Option<(i64,bool)>,str> {
+    let requested = data.get_view("untilRelease")
+    let button = match requested { .Some(v) => v.as_i64() ?? -1i64, _ => -1i64 }
+    let valid = mode == .Some(.Captured) && !interface.j_get_flag(data,"persist") && button >= 0i64 && button <= 4i64
+    if data.get_view("onLoss") is .Some(_) {
+        if valid && interface.j_get_str(data,"onLoss") == .Some("cancelDrag") {
+            return .Ok(.Some((button,true)))
+        }
+        return .Err("Expected onLoss cancelDrag with temporary mouse capture")
+    }
+    if requested is .None { return .Ok(.None) }
+    if !valid { return .Err("Expected temporary mouse capture with button 0 through 4") }
+    .Ok(.Some((button,false)))
+}
+
+fn MouseHold.cancels_on_blur(h: MouseHold) -> bool {
+    if h.locked && h.restore is .Some((_, cancel)) { return cancel }
+    false
 }
 
 pub fn MouseHold.actual_name(h: MouseHold) -> str {
@@ -99,7 +120,7 @@ pub fn MouseHold.set_mode(mut h: MouseHold, mode: world.CursorMode) -> Option<u3
 
 /// Requests temporary unbounded pointer capture for a currently held mouse button (`0..=4`).
 /// A tap already released before this command arrives is ignored.
-pub fn MouseHold.drag(mut h: MouseHold, button: i64) -> Option<u32> {
+pub fn MouseHold.drag(mut h: MouseHold, button: i64, cancel_on_loss: bool = false) -> Option<u32> {
     if !h.active || h.mode == .Captured { return .None }
     let .Some(held) = h.held else { return .None }
     if held.button != button { return .None }
@@ -107,7 +128,7 @@ pub fn MouseHold.drag(mut h: MouseHold, button: i64) -> Option<u32> {
     h.mode = .Captured
     h.locked = true
     h.error = ""
-    h.restore = .Some(prev)
+    h.restore = .Some((prev,cancel_on_loss))
     .Some(pe.ffi.sdl3.CURSOR_CAPTURED)
 }
 
@@ -126,7 +147,7 @@ pub fn MouseHold.drag_by(mut h: MouseHold, dx: f64, dy: f64) -> Option<DragHold>
 pub fn MouseHold.end_drag(mut h: MouseHold, button: i64) -> (Option<DragHold>, Option<u32>) {
     let .Some(d) = h.held else { return (.None, .None) }
     if d.button != button { return (.None, .None) }
-    let .Some(prev) = h.restore.take() else { return (.None, .None) }
+    let .Some((prev,_)) = h.restore.take() else { return (.None, .None) }
     h.held = .None
     let sdl = h.set_mode(prev)
     (.Some(d), sdl)
@@ -138,7 +159,7 @@ fn MouseHold.follow(mut h: MouseHold, active: bool) -> Option<u32> {
     h.active = active
     if !active {
         h.held = .None
-        if h.restore.take() is .Some(prev) {
+        if h.restore.take() is .Some((prev,_)) {
             h.mode = prev
         }
         h.locked = false
@@ -154,7 +175,7 @@ fn MouseHold.follow(mut h: MouseHold, active: bool) -> Option<u32> {
 fn MouseHold.refused(mut h: MouseHold, why: str) {
     h.locked = false
     h.error = why.clone()
-    if h.restore.take() is .Some(prev) {
+    if h.restore.take() is .Some((prev,_)) {
         h.mode = prev
     }
 }

@@ -373,18 +373,13 @@ pub fn dispatch_desktop_command(
     } else if name == "cursor" {
         let wanted = interface.j_get_str(data, "mode") ?? ""
         let parsed = parse_cursor_mode_name(wanted, hold.default_mode)
-        if data.get_view("untilRelease") is .Some(ur) {
-            let persist = match data.get_view("persist") { .Some(.Bool { value }) => value, _ => false }
-            let btn_ok = match ur.as_i64() {
-                .Some(b) => b >= 0i64 && b <= 4i64
-                .None => false
+        let drag = temporary_capture(parsed,data)
+        if drag is .Err(why) {
+            session.ui.notice = why.clone()
+        } else if drag is .Ok(.Some((button,cancel))) {
+            if session.is_playing() {
+                let _ = hold.apply_mode(window.id, hold.drag(button,cancel))
             }
-            if parsed == .Some(.Captured) && !persist && btn_ok {
-                if session.is_playing() {
-                    let b = ur.as_i64() ?? 0i64
-                    let _ = hold.apply_mode(window.id, hold.drag(b))
-                }
-            } else { session.ui.notice="Expected temporary mouse capture with button 0 through 4" }
         } else if parsed is .Some(m) {
             let leaving = hold.locked && m != .Captured
             let _ = hold.apply_mode(window.id, hold.set_mode(m))
@@ -1390,7 +1385,7 @@ pub fn step_desktop_script(
         if step.get_view("focus") is .Some(.Bool { value }) {
             devices.focused = value
             if !value {
-                if hold.locked && session.mode=="playing" {
+                if hold.locked && !hold.cancels_on_blur() && session.mode=="playing" {
                     session.paused = true
                     session.mode = "paused"
                 }

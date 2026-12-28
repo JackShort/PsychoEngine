@@ -114,6 +114,19 @@ for(const reason of ['cancel','denied','lost','paused']){
   assert(!d.locked)
 }
 d.release()
+// A temporary lease must never change the next request's loss policy.
+d.set('visible')
+d.sync(true)
+d.press(down);d.arm(down);d.drag(2,true);acquire()
+assert.equal(d.restore.cancelOnLoss,true)
+doc.exitPointerLock()
+assert.equal(d.restore,null)
+assert.equal(d.read().mode,'visible')
+d.sync(true)
+d.press(down);d.arm(down);d.drag(2);acquire()
+assert.equal(d.restore.cancelOnLoss,false)
+d.endDrag(2)
+d.release()
 console.log('Held viewport drag, unbounded motion and restoration passed')
 
 // Exercise decisions that run during a queued click, without borrowing
@@ -129,6 +142,15 @@ assert.equal(blocked.elapsed,.2)
 assert.equal(ask('session',{...controls,opening:true}).elapsed,0)
 assert.equal(ask('session',{...controls,loss:'blur',capturing:true}).pause,true)
 assert.equal(ask('session',{phase:'replay',loss:'hidden'}).pause,true)
+const temporary=ask('cursor',{request:{mode:'captured',untilRelease:2,onLoss:'cancelDrag'}})
+assert.deepEqual(temporary,{drag:2,cancelOnLoss:true})
+for(const loss of ['pointer','blur','pad','hidden']){
+  const plan=ask('session',{...controls,loss,capturing:true,...temporary})
+  const cancel=['pointer','blur'].includes(loss)
+  assert.equal(plan.cancelDrag,cancel)
+  assert.equal(plan.pause,!cancel)
+}
+assert.match(ask('cursor',{request:{mode:'captured',onLoss:'cancelDrag'}}).error,/temporary/)
 assert.equal(ask('click',{phase:'playing',game:true,type:'pointerdown',consumed:true}),false)
 assert.equal(ask('click',{phase:'playing',game:false,type:'pointerup',consumed:true}),true)
 assert.equal(ask('click',{phase:'playing',type:'pointerup',device:'xr-left'}),false)

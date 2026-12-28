@@ -3801,6 +3801,13 @@ needs {
             if session.ui.script_rt.active && session.ui.listen_key(mut devices,ev) {continue}
             let game_owns = session.is_playing() && session.mode!="replay" && devices.is_bound(ev)
             if !game_owns && window.takes(ev, now) { continue }
+            // End the capture immediately, even if focus returns in this same event batch.
+            // DeviceInput.hear below also drops keys, buttons and relative motion.
+            let lost_drag = ev.kind == pe.ffi.sdl3.EV_WIN_FOCUS_LOST && hold.cancels_on_blur()
+            if lost_drag {
+                let _ = hold.sync(window.id, false)
+                devices.stop_rumble()
+            }
             if session.ui.script_rt.active {
                 let model_now = build_ui_game_model(mut session,closing,window,mode_keeper,devices,hold)
                 let k = page_scale(window.seen)
@@ -3845,7 +3852,9 @@ needs {
                     }
                 }
                 if drag_routed { continue }
-                let (consumed,ui_ev) = session.ui.script_input(ev,window.seen,game_owns,hold.locked)
+                let (consumed,ui_ev) = if lost_drag {
+                    (false,.Some(script_event("cancel",world.Modifiers.none())))
+                } else { session.ui.script_input(ev,window.seen,game_owns,hold.locked) }
                 if ui_ev is .Some(ue) {
                     let cmds = session.route_ui(ue, model_now)
                     for ci in 0u64..cmds.len() {

@@ -247,15 +247,15 @@ export class PlayCursor {
       }
     }
   }
-  drag(button){
+  drag(button,cancelOnLoss=false){
     if(!pageRules('actions','drag',{active:this.active,held:this.held?.button,button,cursor:this.mode}))return
-    this.restore=this.mode
+    this.restore={mode:this.mode,cancelOnLoss}
     this.set('captured',true)
     if(!this.pending&&!this.locked)this.restoreMode()
   }
   restoreMode(){
     if(this.restore===null)return
-    const mode=this.restore
+    const mode=this.restore.mode
     this.restore=null
     this.set(mode)
   }
@@ -349,7 +349,7 @@ export class PlayCursor {
     if(this.owns)this.doc.exitPointerLock()
   }
   release(){
-    if(this.restore!==null)this.mode=this.restore
+    if(this.restore!==null)this.mode=this.restore.mode
     this.restore=null
     this.held=null
     this.active=false
