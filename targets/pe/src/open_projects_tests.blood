@@ -77,13 +77,13 @@ test "each session gets its own project, also after a restart" {
         let (one, two) = (json_path(folder_in(root, "one")), json_path(folder_in(root, "two")))
         let .Some(m) = many_projects(root) else { assert false; return }
         let .Some(v) = visitor(mut m.room, .Unix, 1u64) else { assert false; return }
-        let a = told_text(told_op(mut m, mut v, "session.open", "{\"project\":${one},\"branch\":\"main\"}"), "session")
-        let b = told_text(told_op(mut m, mut v, "session.open", "{\"project\":${two},\"branch\":\"main\"}"), "session")
+        let a = told_text(told_op(mut m, mut v, "session.open", "{\"requestKey\":\"open-one\",\"project\":${one},\"branch\":\"main\"}"), "session")
+        let b = told_text(told_op(mut m, mut v, "session.open", "{\"requestKey\":\"open-two\",\"project\":${two},\"branch\":\"main\"}"), "session")
         assert a.len() > 0u64 && b.len() > 0u64 && m.all.list.len() == 3u64
         assert told_text(told_op(mut m, mut v, "project.inspect", args_with(a)), "id") == "one"
         assert told_text(told_op(mut m, mut v, "project.inspect", args_with(b)), "id") == "two"
         // The same folder again is the same project
-        let _ = told_op(mut m, mut v, "session.open", "{\"project\":${one}}")
+        let _ = told_op(mut m, mut v, "session.open", "{\"requestKey\":\"open-again\",\"project\":${one}}")
         assert m.all.list.len() == 3u64
         // Two requests at once, each for its own
         let first = engine.encode_daemon_request_envelope("t", "local", "project.inspect", args_with(b))
@@ -122,8 +122,8 @@ test "a project that is gone keeps no other from its work" {
         let moved = json_path(folder_in(root, "elsewhere"))
         let .Some(m) = many_projects(root) else { assert false; return }
         let .Some(v) = visitor(mut m.room, .Unix, 1u64) else { assert false; return }
-        let a = told_text(told_op(mut m, mut v, "session.open", "{\"project\":${json_path(one)}}"), "session")
-        let b = told_text(told_op(mut m, mut v, "session.open", "{\"project\":${json_path(two)}}"), "session")
+        let a = told_text(told_op(mut m, mut v, "session.open", "{\"requestKey\":\"open-one\",\"project\":${json_path(one)}}"), "session")
+        let b = told_text(told_op(mut m, mut v, "session.open", "{\"requestKey\":\"open-two\",\"project\":${json_path(two)}}"), "session")
         close_all(move m, mut v)
         assert (try std.sys.Fs.rename(one, "${root}/elsewhere")).is_ok()
 
@@ -133,10 +133,10 @@ test "a project that is gone keeps no other from its work" {
         assert lost.contains("\"project_gone\"") && lost.contains("one") && n.all.list.len() == 1u64
         assert told_text(told_op(mut n, mut w, "project.inspect", args_with(b)), "id") == "two"
         // Neither is a folder without a project, a path that means another folder elsewhere, or one outside
-        assert told_op(mut n, mut w, "session.open", "{\"project\":${json_path(root)}}").contains("\"no_project\"")
-        assert told_op(mut n, mut w, "session.open", "{\"project\":\"two\"}").contains("\"invalid_request\"")
+        assert told_op(mut n, mut w, "session.open", "{\"requestKey\":\"open-root\",\"project\":${json_path(root)}}").contains("\"no_project\"")
+        assert told_op(mut n, mut w, "session.open", "{\"requestKey\":\"open-relative\",\"project\":\"two\"}").contains("\"invalid_request\"")
         n.all.list[0u64].svc.scope = two.clone()
-        assert told_op(mut n, mut w, "session.open", "{\"project\":${moved}}").contains("\"outside_root\"")
+        assert told_op(mut n, mut w, "session.open", "{\"requestKey\":\"open-moved\",\"project\":${moved}}").contains("\"outside_root\"")
         assert !(std.sys.Fs.exists("${root}/.engine") catch { _ => true }) && n.all.list.len() == 2u64
         close_all(move n, mut w)
         let _ = try std.sys.Fs.remove_tree(root)
@@ -151,8 +151,8 @@ test "a project that nobody uses closes, and one that is in use does not" {
         let root = two_projects("unused")
         let .Some(m) = many_projects(root) else { assert false; return }
         let .Some(v) = visitor(mut m.room, .Unix, 1u64) else { assert false; return }
-        let a = told_text(told_op(mut m, mut v, "session.open", "{\"project\":${json_path(folder_in(root, ONE))}}"), "session")
-        let b = told_text(told_op(mut m, mut v, "session.open", "{\"project\":${json_path(folder_in(root, TWO))}}"), "session")
+        let a = told_text(told_op(mut m, mut v, "session.open", "{\"requestKey\":\"open-one\",\"project\":${json_path(folder_in(root, ONE))}}"), "session")
+        let b = told_text(told_op(mut m, mut v, "session.open", "{\"requestKey\":\"open-two\",\"project\":${json_path(folder_in(root, TWO))}}"), "session")
         // From here on the test says how late it is
         let now = std.perf.now_ns()
         m.all.close_unused(mut m.room.poller, now + UNUSED_PROJECT_NS - 60_000_000_000u64)
@@ -196,9 +196,9 @@ test "a session says whether another service holds its project" {
         let there: Option<engine.SqliteProjectStore> = .Some(move opened_there)
         let .Some(m) = many_projects(root) else { assert false; return }
         let .Some(v) = visitor(mut m.room, .Unix, 1u64) else { assert false; return }
-        let opened = told_op(mut m, mut v, "session.open", "{\"project\":${json_path(one)}}")
+        let opened = told_op(mut m, mut v, "session.open", "{\"requestKey\":\"open-one\",\"project\":${json_path(one)}}")
         assert opened.contains("\"projectInUse\":true") && told_text(opened, "project") == one
-        assert told_op(mut m, mut v, "session.open", "{\"project\":${json_path(two)}}").contains("\"projectInUse\":false")
+        assert told_op(mut m, mut v, "session.open", "{\"requestKey\":\"open-two\",\"project\":${json_path(two)}}").contains("\"projectInUse\":false")
         let ask = args_with(told_text(opened, "session"))
         assert told_op(mut m, mut v, "session.attach", ask).contains("\"projectInUse\":true")
 
@@ -248,7 +248,7 @@ test "the project that nobody has used for longest makes room for another one" {
             let id = "p${i}"
             assert (try std.sys.Fs.make_dir_all("${root}/${id}")).is_ok()
             assert engine.write_project_dir("${root}/${id}", engine.Project.blank(id, id)) is .Ok(_)
-            let session = told_text(told_op(mut m, mut v, "session.open", "{\"project\":${json_path(folder_in(root, id))}}"), "session")
+            let session = told_text(told_op(mut m, mut v, "session.open", "{\"requestKey\":\"open-${id}\",\"project\":${json_path(folder_in(root, id))}}"), "session")
             assert session.len() > 0u64
         }
         // The one that the service was started with is open too, so the last one took the place of the first
@@ -260,7 +260,7 @@ test "the project that nobody has used for longest makes room for another one" {
 
         // With something unsaved everywhere, none may go
         for i in 1u64..m.all.list.len() { m.all.list[i].svc.jobs.unsaved_jobs.push("j") }
-        let ask = "{\"project\":${json_path(folder_in(root, ONE))}}"
+        let ask = "{\"requestKey\":\"open-full\",\"project\":${json_path(folder_in(root, ONE))}}"
         assert told_op(mut m, mut v, "session.open", ask).contains("\"too_many_projects\"") && m.all.list.len() == MOST_OPEN_PROJECTS
         for i in 1u64..m.all.list.len() { m.all.list[i].svc.jobs.unsaved_jobs.clear() }
         close_all(move m, mut v)
