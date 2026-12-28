@@ -430,36 +430,15 @@ pub fn Arcade.step_script_tick<S: pe.Program, P: PluginSet + std.Storable>(
 ) -> Result<Option<MatchEnd>, str> {
     let finish_out: Option<MatchEnd> = .None
 
-    // 1. Controls (`begin_tick` + `apply_full` accepting `uiEvents`, `params`, `triggers`, `xr`, `voters`, `subtick`)
-    a.controls.begin_tick()
-    for i in 0u64..commands.len() {
-        let cmd = commands[i]
-        let own = cmd.seat == seat
-        if own {
-            let document = a.controls.apply_full(cmd.input_json)?
-            if document is .Some(text) { a.progress.handed = .Some(text.clone()) }
-        }
-        receipts.push(Receipt { tick, id: cmd.id.clone(), accepted: own, reason: if own { "accept" } else { "foreign" } })
+    let cutscene_due = a.step_pre_scripts_compiled(tick, seat, commands, mut events, mut receipts)?
+    a.sense_people(mut plugins,tick,seed)?
+    if a.runtime.frozen("scripts") {
+        a.last_steps_used = 0u64
+        a.step_post_scripts(mut plugins,tick,seed,move cutscene_due,false,mut events,true)?
+        a.poses.finish_tick()
+        a.record_emitters(tick)
+        return .Ok(.None)
     }
-
-    // 2. Named sounds + delayed sounds + weather transition + cutscene advance
-    a.named_sounds.advance(tick, a.runtime.frozen("audio"), mut events)?
-    a.runtime.sound_rt.clock_parameters(tick)
-    a.runtime.step_pre_tick(tick, a.controls, mut a.weather, mut a.params, mut events)
-    let cutscene_cam: Option<Lens> = .None
-    if a.runtime.sequences.advance(tick, a.controls, a.poses) is .Some((clens, staged_list)) {
-        cutscene_cam = .Some(clens)
-        for si in 0u64..staged_list.len() {
-            if a.poses.ref_of(staged_list[si].0) is .Some(who) {
-                let sp = staged_list[si].1.clone()
-                let _ = a.poses.edit(who, |mut pose: ActorPose| -> () { pose.staged = .Some(sp.clone()) })
-            }
-        }
-    }
-
-    // 3. Populate `ScriptSeen` & run `ScriptRun<S>.step` BEFORE physics!
-    a.sense_people(mut plugins, tick, seed)?
-    a.telemetry.record_receiving(a.sdk.recipients)?
     script_run.measure_calls = a.metrics.enabled
     a.fill_script_seen(script_run.plan, tick, seat, mut seen)
     let bridge = ArcadeScriptWorld {
@@ -480,57 +459,12 @@ pub fn Arcade.step_script_tick<S: pe.Program, P: PluginSet + std.Storable>(
 
     // 4. Carry out ALL validated `ScriptChanges`
     a.apply_script_changes(script_run.plan, changes, tick, mut events, mut finish_out)?
-    a.telemetry.record_changes(a.wishes.actor_count())?
-    // The low-level ScriptedRun also exposes this tick's raw requests
-    // until step_pre_tick. They are deliberately absent from checkpoints.
-    let audio_held = a.runtime.frozen("audio")
-    a.runtime.sound_rt.step_clock(tick, seed, audio_held, mut events, mut a.effects, a.sound_sources, mut a.named_sounds)?
-    a.runtime.haptic_events(tick, mut events)
-
-    // 5. Plugin calls -> camera -> audio/events -> clocks -> actors + hierarchy -> anim graphs
-    let at = PluginTick.at(tick, seed, a.water_y)
-    at.weather = a.weather
-    a.carry_out_plugin_calls(mut plugins, at)?
-    a.commit_people(mut plugins, at)?
-    if cutscene_cam is .Some(clens) { let _ = a.wish_camera(clens) }
-    a.carry_out_camera()
-    a.effects.tell_with_runtime(tick, a.sound_sources, mut a.named_sounds, mut a.runtime.sound_rt, mut events)?
-    a.carry_sound_events(tick, mut events)
-
-    a.poses.begin_tick()
-    a.carry_out_navigation(mut plugins, at)?
-    a.carry_out_actors(tick)?
-    a.runtime.step_animation_subsystems(mut a.poses)
-
-    // 6. PrePhysics -> Physics -> Follow & Hierarchy Sync -> Contacts -> Animation -> PostPhysics
-    PluginSet.run(mut plugins, .PrePhysics, at, a.terrain, mut a.physics, mut a.poses)?
-    a.telemetry.bodies_at_edge.clear()
-    PluginSet.step_physics(plugins, mut a.physics, a.terrain, a.water_y, tick)?
-    let (tb, ta, ts, tst) = a.physics.body_counts()
-    a.telemetry.bodies = tb
-    a.telemetry.bodies_active = ta
-    a.telemetry.bodies_sleeping = ts
-    a.telemetry.bodies_static = tst
-    a.poses.follow(a.physics)
-    a.sync_hierarchy_after_physics()?
-    for i in 0u64..a.physics.entries.len() {
-        let body = a.physics.entries[i]
-        if body.body.kind is .Static || !body.pose.enabled { continue }
-        // Pose handles can outlive an unloaded cell. An SDK row, however, is
-        // compacted when the member leaves. Only accept a matching hint.
-        let .Some(hint) = a.poses.actor_of_body(i) else { continue }
-        let ai = if hint < a.sdk.actors.len() && a.sdk.actors[hint].id == body.id { hint }
-            else if a.sdk.find_actor(body.id) is .Some(row) { row } else { continue }
-        a.sdk.follow_body(ai, body.pose.translation, body.pose.rotation)
-    }
-    arcade_tell_contacts(a, tick, mut events)
-    PluginSet.run(mut plugins, .Animation, at, a.terrain, mut a.physics, mut a.poses)?
-    PluginSet.run(mut plugins, .PostPhysics, at, a.terrain, mut a.physics, mut a.poses)?
-
-    a.advance_cells(tick, mut events)?
+    // Run the same clock, physics, pose, query, streaming and lock phases as
+    // the linked player. The low-level runner exposes raw haptic requests
+    // through the end of the tick for callers that inspect them.
+    a.step_post_scripts(mut plugins,tick,seed,move cutscene_due,true,mut events,true)?
     a.poses.finish_tick()
     a.record_emitters(tick)
-    a.effects.end_tick()
     .Ok(move finish_out)
 }
 

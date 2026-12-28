@@ -521,8 +521,24 @@ test "Recording-only programs publish actor state and lifecycle without serializ
     assert !arc.sdk.actors[ai].bindings[0u64].started
 }
 
-test "arcade_executes_pe_play_scripts_with_all_outputs_and_atomic_rollback" {
+priv fn arcade_motion_program_project() -> Project needs { std.test.Asserts } {
     let project = arcade_bound_program_project()
+    let visual = VisualSpec.default()
+    visual.kind = "model"
+    visual.asset = .Some("walker")
+    visual.clip = .Some("idle")
+    assert project.scene.entities[1u64].id == "lamp"
+    project.scene.entities[1u64].visual = .Some(move visual)
+    let _ = project.assets.insert("walker", Asset {
+        digest: "0000000000000000000000000000000000000000000000000000000000000000"
+        format: "model", source: "assets/walker.glb", license: "CC0", author: "Test"
+        distribute: false, bytes: 1024u64, settings: test_motion_settings_json(test_motion_db()), surface: .None
+    })
+    project
+}
+
+test "arcade_executes_pe_play_scripts_with_all_outputs_and_atomic_rollback" {
+    let project = arcade_motion_program_project()
     // Verify `npc_json`, `sdk_json`, `Policy`, and `Spot` were preserved cleanly!
     let .Some(play) = project.game.play else { assert false; return }
     assert play.npc_json is .Some(_) && play.sdk_json is .Some(_)
@@ -1005,4 +1021,37 @@ test "Typed SDK restores Rust storage and legacy rows with timers, streams, owne
     let text = std.text.from_utf8_lossy(upgraded.view_of())
     assert text.contains(r#""timers":{"world/flare":{"owner":"world""#)
     assert text.contains(r#""results":{"world":{"z":42}},"serial":0,"reload":null"#)
+}
+
+test "scripted runner shares frozen clocks and sequence publication with linked games" {
+    let p = arcade_motion_program_project()
+    let .Ok(r) = ScriptedRun.start(p,pe.BuiltIn.new(ArcadeTestProgram { fail_on_tick: 2u32 }),NoPlugins {},9u32) else { assert false; return }
+    let .Ok(rt) = CutsceneRuntime.load(r#"{"demo":{"version":1,"fps":[60,1],"shots":[{"id":"a","range":[0,40],"tracks":{"eye":[3,2,1],"target":[0,0,0]}}],"markers":[{"frame":1,"label":"first"}]}}"#) else { assert false; return }
+    r.arcade.runtime.sequences = move rt
+    assert r.arcade.runtime.sequences.command(r#"{"play":"demo"}"#,0u32) is .Ok(_)
+    if r.step() is .Err(reason) { std.test.assert_eq("first tick ${reason}",reason,""); return }
+    assert r.arcade.runtime.sequences.elapsed_ticks == 0u32
+    // Calling the program at tick 2 would fail. Its sequence must pause as well.
+    r.arcade.runtime.locks = .Some(ExperimentLocks { systems: ["scripts"] })
+    assert r.step() is .Ok(_)
+    assert r.arcade.runtime.sequences.elapsed_ticks == 0u32
+    r.arcade.runtime.locks = .None
+    assert r.step() is .Ok(_)
+    assert r.arcade.runtime.sequences.elapsed_ticks == 1u32
+    let starts = 0u32
+    let markers = 0u32
+    for evt in r.events.view_of() {
+        if evt.kind == "sequence.start" { assert evt.tick == 1u32; starts += 1u32 }
+        if evt.kind == "sequence.marker" { assert evt.tick == 3u32; markers += 1u32 }
+    }
+    assert starts == 1u32 && markers == 1u32
+}
+
+test "scripted runner rolls back locomotion without an indexed visual" {
+    let project = arcade_bound_program_project()
+    let .Ok(r) = ScriptedRun.start(project,pe.BuiltIn.new(ArcadeTestProgram { fail_on_tick: 0u32 }),NoPlugins {},9u32) else { assert false; return }
+    let before = r.digest()
+    let .Err(why) = r.step() else { assert false; return }
+    assert why.contains("actor lamp needs an indexed root visual")
+    assert r.tick == 0u32 && r.digest() == before
 }
