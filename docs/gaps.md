@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-219. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-220. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,11 +18,9 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
-### ER-218 · Codex (Heralds of Destruction) · Automatic coarse meshes split connected thin objects
+### ER-219 · Codex (Heralds of Destruction) · Material override specialization rejects a valid folded vector
 
-Rust 0.2.2 (through 997bbc248) and Venom 0.2.0 (through e44f4f2ae). Import a continuous narrow curved streetlight with a 220-triangle closed surface, 112 positions, source pivot, RGBA vertex colours and no clustering. Use the default visual level and 64-face coarse budget. The 60-triangle result loses its arm between elevations 7.341 and 8.735 m. The head floats in both players. An independently imported 188-triangle bent fixture has the same problem.
-
-Check Rust `plugins/importers/src/model/pipeline.rs` and `model/shells.rs`, Venom `plugins/importers/src/import_levels.blood` and `import_shells.blood`. Current error checks can accept disconnected output and the multi-shell recovery excludes single shells. Explicitly authored distant meshes are a temporary workaround. Verify the automatic result for connectivity, positions and cost, including thin closed objects, genuinely separate shells, and the district at its LOD transition.
+Rust 0.2.2 at 8c403ddae and Venom 0.2.0 on the local native Dawn replacement for ER-172. Run material.validate on a programmable surface with `let a=vec2f(0.5,0.1); var o=oe_surface(p); let q=p.uv; let b=a.y-q.y; o.opacity=b; return o;`. In crates/world/src/materials/shader.rs the first WGSL check accepts this code. Naga 31.0.1 process_overrides then returns ExpressionAlreadyInScope. Reversing the operand order or using a nonconstant vector avoids the error. The independent Tint frontend and lowering pass accept the source. Reproduced on the stock CLI specialization test and smaller variants. Authors can use a const for this initializer. Investigate specialization and runtime injection together. Preserve original typing, immutability, source diagnostics and cost checks. Verify compiled materials through native and browser pipelines in both languages.
 
 ### ER-215 · Codex (Heralds of Destruction) · Linked browser worker snapshot costs can slow the game clock
 
