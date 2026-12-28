@@ -16,8 +16,8 @@ fn GasBounds.active(voxels: [u8], edge: u32) -> GasBounds {
         let coord = [k % edge, k / edge % edge, k / edge / edge]
         for axis in 0u64..3u64 {
             let v = coord[axis]
-            let low = if v < 2u32 { 0u32 } else { v - 2u32 }
-            let high = if v + 3u32 > edge { edge } else { v + 3u32 }
+            let low = v
+            let high = v + 1u32
             if low < b.lo[axis] { b.lo[axis] = low }
             if high > b.hi[axis] { b.hi[axis] = high }
         }
@@ -25,25 +25,39 @@ fn GasBounds.active(voxels: [u8], edge: u32) -> GasBounds {
     b
 }
 
-/// Round each occupied interval outwards in common clip space. These limits
-/// may shorten a ray, but must leave its sampling lattice in place.
-fn GasBounds.mapped(b: GasBounds, crop: [f32; 4], edge: u32) -> GasBounds {
-    if b.hi[0u64] == 0u32 || crop[3u64] == 1.0f32 { return b }
-    let mapped = b
-    for i in 0u64..3u64 {
-        let begin = crop[i] * edge.to_f32()
-        mapped.lo[i] = std.f32.floor(begin + crop[3u64] * b.lo[i].to_f32()).to_u32()
-        mapped.hi[i] = std.f32.ceil(begin + crop[3u64] * b.hi[i].to_f32()).to_u32()
-    }
-    mapped
+@derive(Copy, Eq, Show)
+struct GasWindow {
+    lo: [f32; 3]
+    hi: [f32; 3]
 }
 
-fn GasBounds.pair(a: GasBounds, b: GasBounds) -> Option<(pe_math.Vec3, pe_math.Vec3)> {
+/// Filtering extends half a texel beyond each occupied face. gas.wgsl
+/// clamps displacement to 1.28 source texels, including wind and close
+/// eddies. Pad by two before projecting, even across a moving crop edge.
+fn GasBounds.mapped(b: GasBounds, crop: [f32; 4], edge: u32) -> GasWindow {
+    let n = edge.to_f32()
+    if b.hi[0u64] == 0u32 { return GasWindow { lo: [n; 3], hi: [0.0f32; 3] } }
+    let lo = [0.0f32; 3]
+    let hi = [n; 3]
+    for i in 0u64..3u64 {
+        let origin = crop[i] * n
+        // An occupied clamp cell extends all the way to the common edge.
+        if b.lo[i] > 0u32 {
+            lo[i] = pe_math.f32_max(0.0f32, origin + (b.lo[i].to_f32() - 2.0f32)*crop[3u64])
+        }
+        if b.hi[i] < edge {
+            hi[i] = pe_math.f32_min(n, origin + (b.hi[i].to_f32() + 2.0f32)*crop[3u64])
+        }
+    }
+    GasWindow { lo, hi }
+}
+
+fn GasWindow.pair(a: GasWindow, b: GasWindow) -> Option<(pe_math.Vec3, pe_math.Vec3)> {
     let lo = [0.0f32; 3]
     let hi = [0.0f32; 3]
     for i in 0u64..3u64 {
-        lo[i] = pe_math.f32_min(a.lo[i].to_f32(), b.lo[i].to_f32())
-        hi[i] = pe_math.f32_max(a.hi[i].to_f32(), b.hi[i].to_f32())
+        lo[i] = pe_math.f32_min(a.lo[i], b.lo[i])
+        hi[i] = pe_math.f32_max(a.hi[i], b.hi[i])
         if lo[i] >= hi[i] { return .None }
     }
     .Some((pe_math.Vec3.from_array(lo), pe_math.Vec3.from_array(hi)))
