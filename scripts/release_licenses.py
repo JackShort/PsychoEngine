@@ -28,6 +28,7 @@ WORKSPACE_MANIFESTS = {
     "engine": "crates/engine/Cargo.toml",
     "pe": "crates/pe/Cargo.toml",
     "player": "crates/player/Cargo.toml",
+    "pe-transfer": "crates/pe-transfer/Cargo.toml",
     "interface": "crates/interface/Cargo.toml",
     "world": "crates/world/Cargo.toml",
     "art": "crates/art/Cargo.toml",
@@ -154,7 +155,7 @@ def graph(root, env, target, lock):
     packages = {(p["name"], p["version"]): p for p in meta["packages"]}
     require(len(packages) == len(meta["packages"]), "multiple sources for one package version")
     roles = {}
-    for name, platform, role in [("pe", target, "native"), ("player", WEB, "web"), ("desktop", target, "desktop")]:
+    for name, platform, role in [("pe", target, "native"), ("player", WEB, "web"), ("pe-transfer", WEB, "web"), ("desktop", target, "desktop")]:
         for edges, usage in [("normal,build", role + "-build"), ("normal,no-proc-macro", role)]:
             text = command(root, env, "cargo", "tree", "--locked", "--offline", "-p", name,
                            "--target", platform, "--edges", edges, "--prefix", "none", "--format", "{p}")
@@ -179,7 +180,8 @@ def graph(root, env, target, lock):
                 uses = roles.setdefault(key, set())
                 uses.discard(role + "-build")
                 uses.add(usage)
-            require(name in seen and "psychoscript" in seen, "incomplete " + role + " dependency graph")
+            anchor = "brotli-decompressor" if name == "pe-transfer" else "psychoscript"
+            require(name in seen and anchor in seen, "incomplete " + role + " dependency graph")
     return [(packages[key], lock[key].get("checksum"), sorted(roles[key])) for key in sorted(roles)]
 
 

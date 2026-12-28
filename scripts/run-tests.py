@@ -71,9 +71,10 @@ def prepare_player():
     """Share one current browser build across all Node suites."""
     target = ROOT / "target" / "client"
     binary, adapter = target / "player_bg.wasm", target / "player.js"
-    if binary.is_file() and adapter.is_file():
-        built = min(p.stat().st_mtime_ns for p in (binary, adapter))
-        inputs = ["Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "scripts/wasm.sh", "scripts/release_env.py"]
+    decoder = target / "transfer.wasm"
+    if binary.is_file() and adapter.is_file() and decoder.is_file():
+        built = min(p.stat().st_mtime_ns for p in (binary, adapter, decoder))
+        inputs = ["Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "scripts/wasm.sh", "scripts/transfer.sh", "scripts/release_env.py"]
         if all((ROOT / name).stat().st_mtime_ns <= built for name in inputs):
             files = (p for root in ("crates", "plugins") for p in (ROOT / root).rglob("*")
                      if p.suffix in {".rs", ".wgsl", ".toml"})

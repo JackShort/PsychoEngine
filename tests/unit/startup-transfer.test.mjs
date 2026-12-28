@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {brotliCompressSync,brotliDecompressSync,constants} from 'node:zlib'
-import {unpack} from '../../web/transfer.mjs'
+import {unpack} from '../runtime/transfer-player.mjs'
 
 function encode(plain,q,postfix=0) {
   return brotliCompressSync(plain,{params:{
@@ -52,5 +52,5 @@ test('size, truncation, trailing bytes, window and dictionary are guarded',()=>{
   const text=Buffer.from('compression algorithm transformation structured dictionary')
   const dictionary=Buffer.from('GzkA4KVAyPoQYISBRqpML78UaSyDcpEB','base64')
   assert.ok(text.equals(brotliDecompressSync(dictionary)))
-  assert.throws(()=>unpack(dictionary,text.length))
+  assert.ok(text.equals(unpack(dictionary,text.length)))
 })

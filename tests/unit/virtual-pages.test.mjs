@@ -39,8 +39,8 @@ test('fetches two pages at once, decodes one and serves only masked tiles',async
   assert.equal(net.calls.length,3)
   assert.equal(dec.calls.length,1)
   assert.deepEqual([dec.calls[0].args[1],dec.calls[0].args[2]],[0b1100,1])
-  // The cache keeps its own copy of the compressed bytes.
-  assert.notEqual(dec.calls[0].args[0],v.cache.get('materials/3-v0-2-1.mat'))
+  // The request already owns this ticket. Do not duplicate its compressed data.
+  assert.equal(dec.calls[0].args[0],v.cache.get('materials/3-v0-2-1.mat'))
   net.calls[1].resolve(new Uint8Array(50))
   await flush()
   v.pump(want,1)
@@ -89,7 +89,11 @@ test('keeps recent compressed pages within the limit and serves a returning came
   v.pump(requests(page(1,0,1,0,3)),1)
   assert.equal(net.calls.length,3,'a cached page needs no fetch')
   assert.equal(v.stats.hits,1)
-  assert.deepEqual([...v.cache.keys()],['materials/1-v0-2-0.mat','materials/1-v0-1-0.mat'])
+  // A hit promotes the page in compiled policy, independent of Map order.
+  v.pump(requests(page(1,0,3,0,1)),1)
+  net.calls[3].resolve(new Uint8Array(100))
+  await flush()
+  assert.deepEqual([...v.cache.keys()],['materials/1-v0-1-0.mat','materials/1-v0-3-0.mat'])
   assert(v.stats.peakCached<=250)
 })
 
@@ -122,12 +126,153 @@ test('failures and level changes drop work without retry storms',async()=>{
   assert(!quiet.busy)
 })
 
+test('a compressed page larger than the budget bypasses cache once without evicting a hit',async()=>{
+  const net=control(),dec=control()
+  const v=new VirtualPages({fetch:net.call,decode:dec.call,limit:10,fetches:1})
+  const a=requests(page(1,0,2,0,7)),b=requests(page(1,0,3,0,4))
+  v.pump(a,1)
+  net.calls[0].resolve(new Uint8Array(8))
+  await flush()
+  v.pump(a,1);v.pump(b,1)
+  const single=new Uint8Array(24)
+  net.calls[1].resolve(single)
+  await flush()
+  v.pump(b,1);v.pump(requests(page(1,0,3,0,4),page(1,0,4,0,4)),1)
+  assert.equal(net.calls.length,2,'unserved one-shot still owns a read slot')
+  assert.equal(dec.calls.length,1)
+  assert.equal(v.cached,8)
+  dec.calls[0].resolve(new Uint8Array([1]))
+  await flush()
+  assert.equal(v.take().name,'materials/1-v0-2-0.mat')
+  v.pump(b,1)
+  assert.equal(dec.calls.length,2)
+  assert.equal(dec.calls[1].args[0],single,'no duplicate copy of uncached data')
+  assert.equal(dec.calls[1].args[1],4)
+  dec.calls[1].resolve(new Uint8Array([2]))
+  await flush()
+  v.pump(b,1)
+  assert.equal(net.calls.length,2,'ready page remains pending until upload')
+  assert.equal(v.take().name,'materials/1-v0-3-0.mat')
+  v.pump(a,1)
+  assert.equal(net.calls.length,2,'oversize did not evict the older hit')
+})
+
+test('decode and device rejection suppress repeated work until explicit retry',async()=>{
+  const net=control(),dec=control()
+  const v=new VirtualPages({fetch:net.call,decode:dec.call})
+  const want=requests(page(3,0,2,1,1))
+  v.pump(want,1)
+  net.calls[0].resolve(new Uint8Array(8))
+  await flush()
+  v.pump(want,1)
+  dec.calls[0].reject(Error('bad payload'))
+  await flush()
+  v.pump(want,1)
+  assert.equal(dec.calls.length,1)
+  assert.equal(v.retry(),1)
+  assert.equal(v.retry(),0)
+  v.pump(want,1)
+  dec.calls[1].resolve(new Uint8Array([1]))
+  await flush()
+  v.uploadFailed(v.take())
+  v.pump(want,1)
+  assert.equal(dec.calls.length,2)
+  assert.equal(v.report().failedPages,1)
+  assert.equal(v.report().applied,0)
+  assert.equal(v.retry(),1)
+  v.pump(want,1)
+  v.reset()
+  dec.calls[2].resolve(new Uint8Array([2]))
+  await flush()
+  assert.equal(v.take(),null)
+  assert.equal(v.report().failedPages,0)
+})
+
+test('borrowed pages return on success and decode failure, never after eviction or reset',async()=>{
+  for(const final of ['success','error','lost','evicted','reset']){
+    const net=control(),dec=control()
+    const v=new VirtualPages({fetch:net.call,decode:dec.call,limit:4})
+    const name=VirtualPages.file(1,0,0,0), want=requests(page(1,0,0,0,1))
+    const original=Uint8Array.of(1,2,3,4)
+    v.pump(want,1)
+    net.calls[0].resolve(original)
+    await flush()
+    v.pump(want,1)
+    const job=dec.calls[0], [source,,,restore]=job.args
+    const transferred=structuredClone(source,{transfer:[source.buffer]})
+    assert.equal(original.byteLength,0)
+    assert.equal(v.cached,4)
+    v.pump(want,1)
+    assert.equal(dec.calls.length,1)
+    if(final==='reset')v.reset()
+    if(final==='evicted'){
+      v.pump(requests(page(1,0,1,0,2)),1)
+      net.calls[1].resolve(Uint8Array.of(4,3,2,1))
+      await flush()
+      assert(!v.cache.has(name))
+    }
+    if(final!=='lost')restore(structuredClone(transferred,{transfer:[transferred.buffer]}))
+    if(final==='error'||final==='lost')job.reject(Error(final))
+    else job.resolve(Uint8Array.of(1))
+    await flush()
+    if(final==='reset'){
+      assert.equal(v.cached,0)
+      assert.equal(v.take(),null)
+    }else if(final==='evicted'){
+      assert.equal(v.cached,4)
+      assert(!v.cache.has(name))
+      assert.equal(v.take().slot,1)
+    }else if(final==='lost'){
+      assert(!v.cache.has(name))
+      assert.equal(v.cached,0)
+      assert.equal(v.retry(),1)
+      v.pump(want,1)
+      assert.equal(net.calls.length,2)
+    }else{
+      assert.deepEqual([...v.cache.get(name)],[1,2,3,4])
+      if(final==='success')assert.equal(v.take().slot,1)
+      else assert.equal(v.retry(),1)
+      v.pump(want,1)
+      assert.equal(net.calls.length,1)
+      assert.equal(dec.calls.length,2)
+    }
+  }
+})
+
+test('material worker transfers borrowed input back with either result',()=>{
+  const code=readFileSync(new URL('../../web/materials.mjs',import.meta.url),'utf8').replace(/^import .*$/m,'')
+  const replies=[]
+  const ctx={self:{},initSync:()=>({memory:new WebAssembly.Memory({initial:1})}),
+    prepare_virtual_page:(bytes,ok)=>{if(!ok)throw Error('bad tile');return Uint8Array.of(bytes[0])},
+    postMessage:(message,transfer)=>replies.push(structuredClone(message,{transfer}))}
+  vm.runInNewContext(code,ctx)
+  ctx.self.onmessage({data:{module:true}})
+  for(const borrowed of [false,true])for(const mask of [0,1]){
+    const bytes=Uint8Array.of(17,31)
+    ctx.self.onmessage({data:{id:8,virtual:{mask,format:1},bytes,borrowed}})
+    const reply=replies.shift()
+    if(mask)assert.deepEqual([...reply.tile],[17])
+    else assert.match(reply.error,/bad tile/)
+    assert.equal(bytes.byteLength,borrowed?0:2)
+    if(borrowed)assert.deepEqual([...reply.source],[17,31])
+    else assert.equal(reply.source,undefined)
+  }
+})
+
 test('a compressed page larger than the budget reaches its decoder once without evicting resident data',async()=>{
   for(const limit of [0,32]){
     const net=control(),dec=control()
     const v=new VirtualPages({fetch:net.call,decode:dec.call,limit,fetches:1})
     const want=requests(page(1,0,0,0,1),page(1,0,0,0,1))
-    if(limit)v.store('held',new Uint8Array(limit))
+    // Seed one resident in the same book that performs admission.
+    if(limit){
+      v.pump(new Uint32Array(),1)
+      const id=v.book.register()
+      v.files.set('held',id);v.names[id]='held'
+      assert.ok(v.book.store(id,limit))
+      v.cache.set('held',new Uint8Array(limit))
+      v.stats.peakCached=v.cached
+    }
     v.pump(want,1)
     const packet=new Uint8Array(80).fill(91)
     net.calls[0].resolve(packet)
@@ -168,6 +313,7 @@ test('compressed arrivals retain bounded ownership through eviction, decoder pre
   for(let i=0;i<30;i++)v.pump(want,1)
   assert.equal(net.calls.length,2,'no unbounded queue behind busy decoders')
   assert.equal(dec.calls.length,0)
+  assert.equal(v.report().waiting,2)
   assert.equal(v.cached,10)
   count=1
   v.pump(want,1)
@@ -179,6 +325,7 @@ test('compressed arrivals retain bounded ownership through eviction, decoder pre
   v.take()
   v.pump(new Uint32Array(),1)
   assert.equal(dec.calls.length,1,'withdrawn requests are never decoded')
+  assert.equal(v.report().waiting,0)
   v.pump(requests(page(1,0,2,0,4)),1)
   assert.equal(net.calls.length,4)
   assert.equal(v.cached,10)
@@ -202,7 +349,7 @@ test('failed and stale one-shot results respect explicit retry and level changes
   v.pump(want,1)
   assert.equal(net.calls.length,1)
   assert.equal(v.report().failedPages,1)
-  v.failed.clear()
+  assert.equal(v.retry(),1)
   await submit(1)
   v.reset()
   await submit(2)
@@ -215,4 +362,30 @@ test('failed and stale one-shot results respect explicit retry and level changes
   assert.deepEqual([...v.take().packet],[2])
   assert.equal(v.report().decoding,0)
   assert.equal(v.report().cachedBytes,0)
+})
+
+test('decoder transfers preserve shared source views and current request priority',async()=>{
+  for(const limit of [0,16]){
+    const net=control(),dec=control()
+    const v=new VirtualPages({fetch:net.call,decode:dec.call,limit,fetches:2})
+    const a=page(2,0,0,0,2), b=page(2,0,1,0,4)
+    v.pump(requests(a,b),1)
+    const joint=Uint8Array.of(1,2,3,4,5,6,7,8)
+    net.calls[0].resolve(joint.subarray(0,4))
+    net.calls[1].resolve(joint.subarray(4))
+    await flush()
+    v.pump(requests(b,a),2)
+    assert.equal(dec.calls.length,1)
+    const [source,mask,format,restore]=dec.calls[0].args
+    assert.deepEqual([mask,format],[4,2])
+    const moved=structuredClone(source,{transfer:[source.buffer]})
+    assert.deepEqual([...moved],[5,6,7,8])
+    assert.deepEqual([...joint],[1,2,3,4,5,6,7,8])
+    if(limit)restore(moved)
+    dec.calls[0].resolve(Uint8Array.of(11))
+    await flush()
+    assert.equal(v.take().name,VirtualPages.file(2,0,1,0))
+    v.pump(requests(a),2)
+    assert.deepEqual([...dec.calls[1].args[0]],[1,2,3,4])
+  }
 })

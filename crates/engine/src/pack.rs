@@ -343,6 +343,15 @@ pub(crate) fn build_frontend(p:&Project)->Result<BTreeMap<String,Vec<u8>>>{
     load_frontend(Some(p),!p.budgets().is_native())
 }
 
+fn transfer_reader(path: &Path) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .with_context(|| format!("missing {}, rebuild with scripts/wasm.sh web", path.display()))?
+        .take(1_048_577).read_to_end(&mut bytes)?;
+    client_abi::transfer_client(&bytes)?;
+    Ok(bytes)
+}
+
 fn load_frontend(project:Option<&Project>,browser:bool)->Result<BTreeMap<String,Vec<u8>>>{
    let home=root();let web=home.join("web");let client=web_client(&home)?;
    ensure!(client.join("player_bg.wasm").is_file()&&client.join("player.js").is_file(),
@@ -368,6 +377,12 @@ fn load_frontend(project:Option<&Project>,browser:bool)->Result<BTreeMap<String,
    }
    for name in ["arcade.html","platform.html"]{files.insert(name.into(),fs::read(web.join(name))?);}
    ensure!(files.contains_key(NOTICES),"missing web/{NOTICES}");
+   if files.get("runtime.mjs").is_some_and(|src|client_abi::needs_transfer(src)){
+       // Custom linked players can use the engine's identical standalone reader.
+       let own=client.join("transfer.wasm");
+       let reader=if own.is_file()||!web_threads_enabled(){own}else{home.join("target/client/transfer.wasm")};
+       files.insert("transfer.wasm".into(),transfer_reader(&reader)?);
+   }
    if browser {
       let mode=project.map(|p|{
           if p.ui.is_null(){client_abi::Surface::Arcade}
@@ -428,7 +443,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    check_notice_link(&template,"{{APP}}",true)?;
    for file in ["arcade.html","platform.html"]{files.remove(file);}
    if portable{
-       files.retain(|name,_|matches!(name.as_str(),NOTICES|"platform.mjs"|"resolution.mjs"|"input.mjs"|"storage.mjs"|"progress.mjs"|"audio.mjs"|"audio-graphs.mjs"|"audio-worklet.mjs"|"runtime.mjs"|"presentation.mjs"|"pipelines.mjs"|"embed.mjs"|"transfer.mjs"|"levels.mjs"|"keep.mjs"|"player.js"|"player_bg.wasm"|"materials.mjs"|"support.mjs"|"xr.mjs"));
+       files.retain(|name,_|matches!(name.as_str(),NOTICES|"platform.mjs"|"resolution.mjs"|"input.mjs"|"storage.mjs"|"progress.mjs"|"audio.mjs"|"audio-graphs.mjs"|"audio-worklet.mjs"|"runtime.mjs"|"presentation.mjs"|"pipelines.mjs"|"embed.mjs"|"transfer.mjs"|"transfer.wasm"|"levels.mjs"|"keep.mjs"|"player.js"|"player_bg.wasm"|"materials.mjs"|"support.mjs"|"xr.mjs"));
        let main=files.remove("platform.mjs").context("missing portable player")?;
        files.insert("main.mjs".into(),main);
    }else{
@@ -731,6 +746,18 @@ fn verify_layout(dest:&Path, hosted:Option<ExportOptions>, copies:bool, checked:
    }
    if entries.values().any(|item|item["brotli"]["only"]==1){
       ensure!(entries.contains_key("transfer.mjs"),"compressed-only export requires transfer.mjs");
+   }
+   // Existing self-contained adapters remain valid. The compiled adapter
+   // always needs a bounded, directly readable and pinned bootstrap image.
+   let runtime = read_logical(&local(dest,&folder)?,"runtime.mjs",entries.get("runtime.mjs"))?;
+   if client_abi::needs_transfer(&runtime)||entries.contains_key("transfer.wasm"){
+       ensure!(entries.contains_key("transfer.mjs"),"missing transfer.mjs");
+       let binding=read_logical(&local(dest,&folder)?,"transfer.mjs",entries.get("transfer.mjs"))?;
+       ensure!(client_abi::needs_transfer(&binding),"incompatible transfer.mjs");
+       let pin=entries.get("transfer.wasm").context("missing transfer.wasm")?;
+       ensure!(pin["brotli"]["direct"]!=1&&pin["brotli"]["only"]!=1,"transfer.wasm must bootstrap without a decoder");
+       let reader=transfer_reader(&local(dest,&format!("{folder}/transfer.wasm"))?)?;
+       ensure!(pin["bytes"]==reader.len() as u64&&pin["sha256"]==sha(&reader),"invalid transfer.wasm pin");
    }
    crate::levels::verify(&local(dest,&folder)?,entries)?;
    let notice_path=format!("{folder}/{NOTICES}");

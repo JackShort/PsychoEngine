@@ -6,7 +6,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
 import {brotliCompressSync, constants} from 'node:zlib'
-import {unpack} from '../../web/transfer.mjs'
+import {decoderBytes,unpack} from '../runtime/transfer-player.mjs'
 
 const sha = bytes => createHash('sha256').update(bytes).digest('hex')
 
@@ -19,7 +19,7 @@ function encodeStandalone(plain) {
   })
 }
 
-function loadRuntimeHelpers(baseUrl, manifest, fetchImpl) {
+function loadRuntimeHelpers(baseUrl, manifest, fetchImpl, entries=[], decoderFetch) {
   const runtimeSource = fs.readFileSync(path.resolve('web/runtime.mjs'), 'utf8')
   const startIdx = runtimeSource.indexOf('let explicitTransfer')
   const endIdx = runtimeSource.indexOf('function nextGeneration()')
@@ -36,9 +36,15 @@ function loadRuntimeHelpers(baseUrl, manifest, fetchImpl) {
     'manifest',
     'performance',
     'fetch',
-    `${snippet}\nreturn { transferFor, asset, setExplicit(v){ explicitTransfer = v } }`
+    `${snippet}\nreturn { transferFor, asset, setKept(v){kept=v}, setExplicit(v){ explicitTransfer = v } }`
   )
-  return factory(manifest, {getEntriesByName: () => []}, fetchImpl)
+  const files = {...manifest.files}
+  if (files['transfer.mjs'] && !('transfer.wasm' in files))
+    files['transfer.wasm'] = {bytes:decoderBytes.length,sha256:sha(decoderBytes)}
+  const request = (url,options) => String(url).endsWith('/transfer.wasm')
+    ? decoderFetch ? decoderFetch(url,options) : new Response(decoderBytes)
+    : fetchImpl(url,options)
+  return factory({...manifest,files}, {getEntriesByName: () => entries}, request)
 }
 
 test('runtime loads compressed-only .br asset even when world.json uses Content-Encoding: br', async () => {
@@ -138,4 +144,138 @@ test('a file is read into the room that it is given', async () => {
       await assert.rejects(() => read(new Uint8Array(plain.length)), message)
     }
   }
+})
+
+test('startup probes every host observation before a player is present', async () => {
+  const base='https://engine.example/game/'
+  for(let bits=0;bits<32;bits++){
+    const files={'player.js':{bytes:400, transfer:100, brotli:{}},'world.json':{brotli:bits&8?{}:null}}
+    if(bits&1)files['transfer.mjs']={}
+    if(bits&2)files['page.mesh']={startup:true,brotli:{direct:1}}
+    const timing={encodedBodySize:bits&16?400:0}
+    const rt=loadRuntimeHelpers(base,{files},()=>assert.fail('no network probe'),[timing])
+    const world=new Response('',{headers:{'Content-Encoding':bits&4?'br':'identity'}})
+    const expected=!!(bits&1 && bits&2 && !(bits&4) && bits&24)
+    assert.equal(!!(await rt.transferFor(world)),expected,'boot observations '+bits)
+    timing.contentEncoding='br'
+    assert.equal(rt.transferFor(world),undefined,'already decoded script '+bits)
+  }
+})
+
+test('optional sidecars can be absent, required ones cannot switch URL',async()=>{
+  const base='https://engine.example/game/', name='page.mesh'
+  const raw=Buffer.alloc(70000,7), packed=encodeStandalone(raw)
+  const sidecar={bytes:packed.length,sha256:sha(packed),direct:1}
+  const files={'transfer.mjs':{},[name]:{bytes:raw.length,sha256:sha(raw),brotli:sidecar}}
+  for(const only of [0,1])for(const failure of [403,404,406,429,500,'codec','digest']){
+    sidecar.only=only
+    const seen=[],rt=loadRuntimeHelpers(base,{files},async (url,options)=>{
+      const br=String(url).endsWith('.br')
+      seen.push([br,options.cache])
+      if(seen.length===1){
+        if(typeof failure==='number')return new Response(null,{status:failure})
+        if(failure==='digest')return new Response(Buffer.alloc(packed.length))
+      }
+      return new Response(br?packed:raw)
+    })
+    const reject=()=>{throw Error('decoder unavailable')}
+    rt.setExplicit(failure==='codec'?reject:unpack)
+    assert.deepEqual(Buffer.from(await rt.asset(name)),raw)
+    // Only the packaged decoder is allowed for a required file.
+    if(only&&failure==='codec')assert.deepEqual(seen,[[true,'default']])
+    else assert.deepEqual(seen,[[true,'default'],[!!only||![403,404,406,'codec'].includes(failure),'reload']])
+  }
+  sidecar.only=1
+  for(const direct of [0,1]){
+    sidecar.direct=direct
+    const rt=loadRuntimeHelpers(base,{files:{[name]:files[name]}},()=>assert.fail('invalid transfer'))
+    await assert.rejects(()=>rt.asset(name),direct?/Missing Brotli decoder/:/Unsupported compressed file/)
+  }
+})
+
+test('pending reads bypass old storage, bad cached pins drop once and cancellation never retries',async()=>{
+  const base='https://engine.example/game/', name='page.mesh', raw=Buffer.from([3,4,1]), sum=sha(raw)
+  const files={[name]:{bytes:raw.length,sha256:sum}}
+  const events=[],rt=loadRuntimeHelpers(base,{files},async(url,{cache})=>{
+    events.push(cache)
+    return new Response(raw)
+  })
+  rt.setKept({
+    async read(hash){assert.equal(hash,sum);events.push('keep');return new Response([1,2,3])},
+    drop(hash){assert.equal(hash,sum);events.push('drop')},
+    add(hash){assert.equal(hash,sum);events.push('add')},
+  })
+  assert.deepEqual(Buffer.from(await rt.asset(name)),raw)
+  assert.deepEqual(events,['keep','drop','default','add'])
+  events.length=0
+  assert.deepEqual(Buffer.from(await rt.asset(name,false,null,{response:new Response(raw)})),raw)
+  assert.deepEqual(events,[])
+  rt.setKept(null)
+  const abort=new AbortController()
+  abort.abort()
+  await assert.rejects(()=>rt.asset(name,false,abort.signal),{name:'AbortError'})
+  assert.deepEqual(events,[])
+})
+
+
+test('a compressed foundation part is decoded directly into its signed slice', async () => {
+  const raw=Buffer.alloc(1024*1024)
+  for (let i=0;i<raw.length;i++)raw[i]=((i%7)+((i>>8)&3))*19
+  const packed=encodeStandalone(raw), name='scenery/foundation-part.mesh'
+  const file={bytes:raw.length,sha256:sha(raw),brotli:{only:1,direct:1,bytes:packed.length,sha256:sha(packed)}}
+  const manifest={files:{'transfer.mjs':{},[name]:file}}
+  const rt=loadRuntimeHelpers('https://engine.example/game/',manifest,async()=>new Response(packed))
+  const all=new Uint8Array(raw.length+107).fill(211), place=all.subarray(8,8+raw.length)
+  assert.equal(await rt.asset(name,false,undefined,null,undefined,place),place)
+  assert.deepEqual(Buffer.from(place),raw)
+  assert.ok(all.subarray(0,8).every(x=>x===211) && all.subarray(-99).every(x=>x===211))
+  assert.throws(()=>unpack(packed,raw.length,place.subarray(0,raw.length-1)),/Unsupported/)
+  assert.throws(()=>unpack(packed,raw.length,new Uint8Array(raw.length+1)),/Unsupported/)
+  const overlapping=new Uint8Array(raw.length)
+  overlapping.set(packed)
+  assert.throws(()=>unpack(overlapping.subarray(0,packed.length),raw.length,overlapping),/Unsupported/)
+  file.sha256='0'.repeat(64)
+  await assert.rejects(()=>rt.asset(name,false,undefined,null,undefined,place),/Content has changed/)
+})
+
+
+test('plain static hosts authenticate and share a lazy decoder, including before player start',async()=>{
+  const base='https://engine.example/game/'
+  const raw=Buffer.from('compression algorithm transformation structured dictionary')
+  const packed=Buffer.from('GzkA4KVAyPoQYISBRqpML78UaSyDcpEB','base64')
+  const name='player_bg.wasm'
+  const file={bytes:raw.length,sha256:sha(raw),brotli:{only:1,direct:1,bytes:packed.length,sha256:sha(packed)}}
+  const pin={bytes:decoderBytes.length,sha256:sha(decoderBytes)}
+  const files={'transfer.mjs':{},'transfer.wasm':pin,[name]:file}
+  const sidecar=url=>{assert.equal(String(url),base+name+'.br');return new Response(packed)}
+  let loads=0
+  const boot=()=>{loads++;return new Response(decoderBytes)}
+  const rt=loadRuntimeHelpers(base,{files},sidecar,[],boot)
+  assert.equal(rt.transferFor(null),undefined)
+  assert.equal(loads,0)
+  for(const out of await Promise.all([rt.asset(name),rt.asset(name)]))assert.deepEqual(Buffer.from(out),raw)
+  assert.equal(loads,1)
+  for(const bad of [undefined,{...pin,bytes:1048577},{...pin,brotli:{only:1}},{...pin,brotli:{direct:1}}]){
+    const badFiles={...files,'transfer.wasm':bad}
+    const loader=loadRuntimeHelpers(base,{files:badFiles},sidecar,[],boot)
+    await assert.rejects(loader.asset(name),/Missing Brotli decoder/)
+  }
+  assert.equal(loads,1)
+  const wrong={...files,'transfer.wasm':{...pin,sha256:'0'.repeat(64)}}
+  await assert.rejects(loadRuntimeHelpers(base,{files:wrong},sidecar,[],boot).asset(name),/Missing Brotli decoder/)
+  assert.equal(loads,3)
+  const offline=loadRuntimeHelpers(base,{files},sidecar,[],async()=>new Response(null,{status:404}))
+  await assert.rejects(offline.asset(name),/Missing Brotli decoder/)
+  // Preferred transfers can still use pinned originals. Stop trying the
+  // optional sidecars after the helper was definitively unavailable.
+  const lazy={...files,'world.json':{brotli:{}},[name]:{...file,startup:true,brotli:{...file.brotli,only:0}}}
+  const seen=[]
+  const optional=loadRuntimeHelpers(base,{files:lazy},url=>{
+    seen.push(String(url))
+    return new Response(String(url).endsWith('.br') ? packed : raw)
+  },[],async()=>new Response(null,{status:404}))
+  optional.setExplicit(optional.transferFor(new Response('')))
+  assert.deepEqual(Buffer.from(await optional.asset(name)),raw)
+  assert.deepEqual(Buffer.from(await optional.asset(name)),raw)
+  assert.deepEqual(seen,[base+name+'.br',base+name,base+name])
 })

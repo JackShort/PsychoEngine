@@ -8,6 +8,7 @@ pub mod scene;
 pub mod camera;
 pub mod radiance;
 pub mod backdrop;
+pub mod transfer;
 pub mod refinement;
 pub mod visual;
 pub mod trace;

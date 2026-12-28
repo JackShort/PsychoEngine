@@ -3,7 +3,7 @@
 // plus truncation, wrong-size, trailing-garbage, bit-flip, and arbitrary-garbage rejection checks.
 import zlib from "node:zlib";
 import { assert, choice, expect, host, test, type Choice } from "@anomaly/tear/mbt";
-import { unpack } from "../../web/transfer.mjs";
+import { unpack } from "../../tests/runtime/transfer-player.mjs";
 
 type Act =
   | { op: "roundtrip"; kind: number; len: number; seed: number; quality: number; mode: number }

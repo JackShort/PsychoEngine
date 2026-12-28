@@ -101,6 +101,7 @@ function startDecoder(){
      const job=decoder.jobs.get(data.id)
      if(!job)return
      decoder.jobs.delete(data.id)
+     if(job.restore && data.source)job.restore(data.source)
      if(data.error)job.reject(Error(data.error))
      else{decoder.bytes=data.bytes;job.resolve(data.tile)}
    }
@@ -118,7 +119,7 @@ function startDecoder(){
 function maxDecoders(){
    return streamPolicy.e.pe_stream_decoders(reduced(),globalThis.navigator?.hardwareConcurrency||4)
 }
-function prepare(bytes,background=false,virtual=null,edge=undefined){
+function prepare(bytes,background=false,virtual=null,edge=undefined,restore=undefined){
    let decoder=decoders.find(d=>!d.jobs.size)
    if(!decoder&&decoders.length<maxDecoders()){
       try{decoder=startDecoder()}
@@ -127,8 +128,10 @@ function prepare(bytes,background=false,virtual=null,edge=undefined){
    decoder??=decoders.reduce((a,b)=>b.jobs.size<a.jobs.size?b:a)
    return new Promise((resolve,reject)=>{
       const id=++nextTile
-      decoder.jobs.set(id,{resolve,reject})
-      decoder.worker.postMessage({id,bytes,background,virtual,edge,format:blockFormat()},[bytes.buffer])
+      decoder.jobs.set(id,{resolve,reject,restore})
+      try{
+        decoder.worker.postMessage({id,bytes,background,virtual,edge,format:blockFormat(),borrowed:!!restore},[bytes.buffer])
+      }catch(e){decoder.jobs.delete(id);reject(e)}
    })
 }
 // Virtual material pages. The renderer names the pages its tile feedback
@@ -139,97 +142,103 @@ function prepare(bytes,background=false,virtual=null,edge=undefined){
 class VirtualPages{
   constructor({fetch,decode,limit=128*1024*1024,fetches=2,decodes=()=>1,idle=120}){
     Object.assign(this,{fetch,decode,limit,fetches,decodes,idleFrames:idle})
-    this.cache=new Map();this.cached=0
-    this.generation=0
     this.reset()
     this.stats={requested:0,fetched:0,fetchedBytes:0,decoded:0,decodeMs:0,hits:0,failed:0,applied:0,peakCached:0}
   }
   reset(){
-    this.generation++
-    this.pending=new Set();this.failed=new Set();this.ready=[]
-    // A completed fetch owns one slot until its first decode or withdrawal.
-    // The LRU may evict the same bytes independently of that consumer.
-    this.arrivals=new Map();this.frame=0
-    this.loading=0;this.decoding=0;this.idle=this.idleFrames
-    this.cache.clear();this.cached=0
+    this.book?.free()
+    this.book=null
+    this.files=new Map();this.names=[]
+    this.cache=new Map();this.arrivals=new Map();this.ready=[]
   }
   static file(slot,level,x,y){return 'materials/'+slot+'-v'+level+'-'+x+'-'+y+'.mat'}
-  // Whether work is under way or was asked for recently.
-  get busy(){return this.loading>0||this.decoding>0||this.ready.length>0||this.idle<this.idleFrames}
+  get busy(){return this.book?.busy(this.idleFrames)??false}
+  get cached(){return Number(this.book?.cached()??0)}
+  get loading(){return this.book?.loading()??0}
+  retry(){return this.book?.retry()??0}
   pump(requests,format){
-    this.idle=requests?.length?0:this.idle+1
-    if(!requests?.length){this.arrivals.clear();return}
-    const generation=this.generation,frame=++this.frame
-    for(let i=0;i+4<requests.length;i+=5){
-      const [slot,level,x,y,mask]=requests.subarray?requests.subarray(i,i+5):requests.slice(i,i+5)
-      const name=VirtualPages.file(slot,level,x,y)
-      const arrival=this.arrivals.get(name),resident=this.cache.get(name)
-      if(arrival)arrival.frame=frame
-      const action=streamPolicy.e.pe_stream_tile(this.pending.has(name),this.failed.has(name),
-        !!(resident||arrival),this.loading+this.arrivals.size,this.fetches,this.decoding,this.decodes())
-      if(action===2){
-        if(arrival)this.arrivals.delete(name)
-        if(resident){
-          this.cache.delete(name);this.cache.set(name,resident)
-          this.stats.hits++
-        }
-        // The worker transfers the backing buffer. Copy only if the cache
-        // still needs it or the view shares storage with other data.
-        const bytes=resident||arrival.data
-        const payload=resident||bytes.byteLength!==bytes.buffer.byteLength?bytes.slice():bytes
-        this.pending.add(name);this.decoding++
-        const start=performance.now()
-        this.decode(payload,mask,format).then(packet=>{
-          if(generation!==this.generation)return
-          this.stats.decoded++;this.stats.decodeMs+=performance.now()-start
-          this.ready.push({slot,name,packet})
-        },()=>{if(generation===this.generation){this.failed.add(name);this.pending.delete(name);this.stats.failed++}})
-          .finally(()=>{if(generation===this.generation)this.decoding--})
-      }else if(action===1){
-        this.pending.add(name);this.loading++;this.stats.requested++
-        this.fetch(name).then(data=>{
-          if(generation!==this.generation)return
-          this.stats.fetched++;this.stats.fetchedBytes+=data.byteLength
-          this.arrivals.set(name,{data,frame})
-          this.store(name,data)
-        },()=>{if(generation===this.generation){this.failed.add(name);this.stats.failed++}})
-          .finally(()=>{if(generation===this.generation){this.loading--;this.pending.delete(name)}})
+    const book=this.book??=streamPolicy.streamBook(this.limit)
+    book.frame(!!requests?.length)
+    const decoders=this.decodes()
+    for(let i=0;requests&&i+4<requests.length;i+=5){
+      const slot=requests[i],mask=requests[i+4]
+      const name=VirtualPages.file(slot,requests[i+1],requests[i+2],requests[i+3])
+      let id=this.files.get(name)
+      if(!id){id=book.register();this.files.set(name,id);this.names[id]=name}
+      const action=book.tile(id,this.fetches,decoders)
+      if(action===1)this.read(book,id)
+      if(action===2||action===3){
+        const resident=action===2
+        if(resident)this.stats.hits++
+        const bytes=resident?this.cache.get(name):this.arrivals.get(id)
+        this.arrivals.delete(id)
+        // Transfer a dedicated buffer directly. A subarray may share a
+        // backing allocation with unrelated assets, which must stay live.
+        const payload=bytes.byteLength===bytes.buffer.byteLength?bytes:bytes.slice()
+        this.prepare(book,id,slot,mask,format,payload,resident)
       }
     }
-    if(this.arrivals.size)for(const [name,item] of this.arrivals){
-      if(item.frame!==frame)this.arrivals.delete(name)
-    }
+    // The compiled owner alone decides which unstarted jobs are obsolete.
+    for(let id;this.arrivals.size&&(id=book.withdraw());)this.arrivals.delete(id)
   }
-  store(name,data){
-    this.cache.set(name,data)
-    const used=this.cached+data.byteLength
-    let drop=used>this.limit?streamPolicy.evict(this.cache,used,this.limit):0
-    // The compiled eviction plan includes the newest page only when it
-    // cannot fit on its own. Bypass the cache and retain the older entries.
-    if(drop===this.cache.size){this.cache.delete(name);return}
-    this.cached=used
-    for(const [old,bytes] of this.cache){
-      if(!drop--)break
-      this.cache.delete(old);this.cached-=bytes.byteLength
-    }
-    this.stats.peakCached=Math.max(this.stats.peakCached,this.cached)
+  async read(book,id){
+    this.stats.requested++
+    const name=this.names[id]
+    try{
+      const bytes=await this.fetch(name)
+      if(book!==this.book)return
+      this.stats.fetched++;this.stats.fetchedBytes+=bytes.byteLength
+      const action=book.fetched(id,bytes.byteLength)
+      // The first consumer retains a reference independent of cache
+      // admission. Eviction cannot orphan a completed read.
+      if(action)this.arrivals.set(id,bytes)
+      if(action===1){
+        this.cache.set(name,bytes)
+        for(let old;(old=book.evicted());)this.cache.delete(this.names[old])
+        this.stats.peakCached=Math.max(this.stats.peakCached,Number(book.cached()))
+      }
+    }catch{if(book===this.book){book.reject(id);this.stats.failed++}}
   }
-  // The next decoded page, or null. Its name may be asked for again.
+  async prepare(book,id,slot,mask,format,bytes,borrowed=false){
+    const start=performance.now()
+    try{
+      let packet
+      try{
+        packet=await (borrowed ? this.decode(bytes,mask,format,source=>{bytes=source})
+          : this.decode(bytes,mask,format))
+      }finally{
+        // On worker loss the transferred buffer is detached. The book
+        // decides whether these bytes still belong to the active cache.
+        if(borrowed && book===this.book){
+          const name=this.names[id]
+          if(book.reclaim(id,bytes.byteLength))this.cache.set(name,bytes)
+          else this.cache.delete(name)
+        }
+      }
+      if(book!==this.book||!book.queue(id))return
+      this.stats.decoded++;this.stats.decodeMs+=performance.now()-start
+      this.ready.push({slot,id,name:this.names[id],packet})
+    }catch{if(book===this.book){book.reject(id);this.stats.failed++}}
+  }
   take(){
     const item=this.ready.shift()
     if(!item)return null
-    this.pending.delete(item.name)
+    this.book.finish(item.id)
     this.stats.applied++
     return item
   }
+  uploadFailed(item){
+    this.book.reject(item.id)
+    this.stats.applied--;this.stats.failed++
+  }
   report(){return {...this.stats,cachedBytes:this.cached,cachedPages:this.cache.size,limit:this.limit,
-    loading:this.loading,waiting:this.arrivals.size,decoding:this.decoding,ready:this.ready.length,failedPages:this.failed.size}}
+    loading:this.loading,waiting:this.arrivals.size,decoding:this.book?.decoding()??0,ready:this.ready.length,failedPages:this.book?.failed()??0}}
 }
 // End of VirtualPages.
 const virtualPages=new VirtualPages({
   fetch:name=>asset(levelPrefix+name,false,streamAbort.signal),
   // A decoder that cannot start rejects rather than throwing into the frame.
-  decode:(bytes,mask,format)=>Promise.resolve().then(()=>prepare(bytes,false,{mask,format})),
+  decode:(bytes,mask,format,restore)=>Promise.resolve().then(()=>prepare(bytes,false,{mask,format},undefined,restore)),
   // After a jump of the camera many are wanted at once. One per decoder.
   fetches:8,decodes:()=>maxDecoders(),
 })
@@ -309,38 +318,58 @@ const progress = (amount, caption) => send('load', {amount, caption})
 const normal = (v, lo, hi) => Math.max(lo,Math.min(hi,Number(v)||0))
 
 let explicitTransfer
+// Generated by art's transfer policy. The exporter verifies this declaration.
+// These reads include the player itself and run in workers without a player.
+const transferPolicy={"probe":[0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0],"open":[3,0,3,1,3,0,6,1,3,0,3,9,3,0,6,9,3,0,3,1,3,0,6,1,3,0,3,9,3,0,6,9,2,0,2,1,2,0,5,1,2,0,2,8,2,0,5,8,3,0,3,1,3,0,6,1,3,0,3,9,3,0,6,9],"read":[null,null,["","keep",3,3,0],["","default",4,4,0],["","reload",0,0,0],[".br","keep",6,3,0],[".br","default",7,4,0],[".br","reload",0,0,0],[".br","keep",9,9,1],[".br","default",10,10,1],[".br","reload",0,0,1]],"absent":[403,404,406],"max":536870912,"room":262144,"tail":65536,"overlap":262144,"decoder":1048576}
 let brotliDecoder
 let kept=null // The store of an earlier visit, see keep.mjs.
+// Bootstrapping must work without Content-Encoding or a running player.
+// The helper always has a canonical raw route and never requests itself.
+function hasTransfer(files) {
+  const pin=files['transfer.wasm']
+  return !!files['transfer.mjs'] && Number.isSafeInteger(pin?.bytes) &&
+    pin.bytes>0 && pin.bytes<=transferPolicy.decoder &&
+    pin.brotli?.only!==1 && pin.brotli?.direct!==1
+}
 function loadTransfer() {
-  if (!manifest.files['transfer.mjs']) return null
-  return (brotliDecoder ??= import('./transfer.mjs').then(m=>m.unpack,()=>null))
+  if (!hasTransfer(manifest.files)) return null
+  return (brotliDecoder ??= Promise.all([
+    import('./transfer.mjs'),
+    asset('transfer.wasm',false,undefined,null,undefined,new Uint8Array(manifest.files['transfer.wasm'].bytes)),
+  ]).then(async ([binding,bytes])=>binding.bindTransfer(await WebAssembly.compile(bytes)))
+    .catch(()=>{brotliDecoder=null;explicitTransfer=undefined;return null}))
 }
 async function checked(name, bytes, pin) {
   if (bytes.byteLength !== pin.bytes) throw Error('Incomplete file • '+name)
   const hash = new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))
   if ([...hash].map(n=>n.toString(16).padStart(2,'0')).join('') !== pin.sha256) throw Error('Content has changed • '+name)
 }
-// Prefer native streaming. Probe only files that already have a Brotli copy.
-// Missing timing information leaves the original loader in charge.
+// The platform only reports observations. The loader is chosen before
+// WebAssembly instantiation without an additional probe request.
 function transferFor(world) {
-  if (!manifest.files['transfer.mjs'] || !Object.values(manifest.files).some(f=>f.startup && f.brotli?.direct === 1)) return
-  const glue = manifest.files['player.js']
-  const url = new URL('./player.js',import.meta.url)
-  const timing = performance.getEntriesByName?.(url.href)?.at(-1)
-  const encoding = world?.headers.get('Content-Encoding')
-  if (encoding === 'br' || timing?.contentEncoding === 'br') return
-  if (!(world && manifest.files['world.json']?.brotli) &&
-      !(glue?.brotli && timing && [glue.bytes,glue.transfer].includes(timing.encodedBodySize))) return
-  return loadTransfer()
+  const files=manifest.files, glue=files['player.js']
+  const url=new URL('./player.js',import.meta.url)
+  const timing=performance.getEntriesByName?.(url.href)?.at(-1)
+  const observed=hasTransfer(files)
+    | Object.values(files).some(f=>f.startup && f.brotli?.direct===1)<<1
+    | (world?.headers.get('Content-Encoding')==='br'||timing?.contentEncoding==='br')<<2
+    | !!(world && files['world.json']?.brotli)<<3
+    | !!(glue?.brotli && timing && [glue.bytes,glue.transfer].includes(timing.encodedBodySize))<<4
+  if(transferPolicy.probe[observed])return loadTransfer()
+}
+function readCommand(file,pending) {
+  const observed=(file?.brotli?.only===1) | (file?.brotli?.direct===1)<<1
+    | !!explicitTransfer<<2 | hasTransfer(manifest.files)<<3 | !!pending<<4 | !!kept<<5
+  return transferPolicy.open[observed]
 }
 // `into` has the room for it already. Otherwise it gets room of its own.
 async function bodyBytes(name, response, size, nearingEnd, into) {
-  if (!Number.isSafeInteger(size) || size<=0 || size>512*1024*1024 || !response.body) throw Error('Invalid transfer • '+name)
+  if (!Number.isSafeInteger(size) || size<=0 || size>transferPolicy.max || !response.body) throw Error('Invalid transfer • '+name)
   const bytes = into || new Uint8Array(size)
   // Where the browser can, one small room is filled again and again. Otherwise every step
   // leaves its bytes behind until the browser clears them away.
   let reader, room, written = 0
-  try { reader = response.body.getReader({mode:'byob'}); room = new ArrayBuffer(262144) }
+  try { reader = response.body.getReader({mode:'byob'}); room = new ArrayBuffer(transferPolicy.room) }
   catch { reader = response.body.getReader() }
   try {
     for (;;) {
@@ -353,7 +382,7 @@ async function bodyBytes(name, response, size, nearingEnd, into) {
       bytes.set(value,written)
       written += value.byteLength
       if (room) room = value.buffer
-      if (size-written <= 65536) nearingEnd?.()
+      if (size-written <= transferPolicy.tail) nearingEnd?.()
     }
   } finally { reader.releaseLock() }
   if (written !== size) throw Error('Incomplete file • '+name)
@@ -365,28 +394,29 @@ async function asset(name, module = false, signal, pending, nearingEnd, into) {
   if (!file) throw Error('Missing file in this build • '+name)
   const url = new URL(name, import.meta.url)
   if (url.origin !== self.location.origin) throw Error('Invalid content reference')
-  const compressedOnly = file.brotli?.only === 1
-  if (compressedOnly && file.brotli?.direct !== 1) throw Error('Unsupported compressed file • '+name)
-  const decoder = compressedOnly ? loadTransfer() : explicitTransfer
-  if (compressedOnly && !decoder) throw Error('Missing Brotli decoder • '+name)
-  let direct = compressedOnly || (!!decoder && file.brotli?.direct === 1)
-  const keep = !pending && kept
+  let step=readCommand(file,pending)
+  if(step===0)throw Error('Unsupported compressed file • '+name)
+  if(step===1)throw Error('Missing Brotli decoder • '+name)
+  const first=transferPolicy.read[step]
+  const decoder=first[4] ? loadTransfer() : explicitTransfer
+  const keep=first[1]==='keep' && kept
   let error
-  for (let attempt = keep ? -1 : 0; attempt < 2; attempt++) {
-    const sum = (direct ? file.brotli : file).sha256
+  while(step) {
+    const [suffix,cache,retry,absent]=transferPolicy.read[step]
+    step=retry
+    const sum=(suffix ? file.brotli : file).sha256
     try {
-      const early = !attempt && pending ? await pending : null
-      if (early?.error) throw early.error
-      const stored = attempt < 0 ? await keep.read(sum) : null
+      const early=cache==='default' && pending ? await pending : null
+      if(early?.error)throw early.error
+      const stored=cache==='keep' ? await keep.read(sum) : null
       signal?.throwIfAborted()
-      if (attempt < 0 && !stored) continue
-      const res = stored ?? early?.response ?? await fetch(direct ? url.href+'.br' : url, {cache:attempt ? 'reload':'default',signal})
-      if (!res.ok) {
-        // Some CDNs hide sidecars. Keep ordinary raw / gzip hosting usable.
-        if (!compressedOnly && [403,404,406].includes(res.status)) direct = false
+      if(cache==='keep' && !stored)continue
+      const res=stored ?? early?.response ?? await fetch(suffix ? url.href+suffix : url,{cache,signal})
+      if(!res.ok) {
+        if(transferPolicy.absent.includes(res.status))step=absent
         throw Error('Could not load '+name+' ('+res.status+')')
       }
-      const packed = direct && res.headers.get('Content-Encoding') !== 'br'
+      const packed=suffix && res.headers.get('Content-Encoding')!=='br'
       if (!packed) nearingEnd?.()
       const compiled = module && !packed && WebAssembly.compileStreaming ? WebAssembly.compileStreaming(res.clone()).catch(()=>null) : null
       let bytes = packed ? await bodyBytes(name,res,file.brotli.bytes,nearingEnd) :
@@ -398,8 +428,8 @@ async function asset(name, module = false, signal, pending, nearingEnd, into) {
         try {
           const unpack = await decoder
           if (!unpack) throw Error('Missing Brotli decoder • '+name)
-          bytes = unpack(bytes,file.bytes)
-        } catch(e) { if (!compressedOnly) direct = false; throw e }
+          bytes = unpack(bytes,file.bytes,into)
+        } catch(e) { step=absent; throw e }
       }
       await checked(name,bytes,file)
       if (keep && !stored) keep.add(sum,res.url)
@@ -407,7 +437,7 @@ async function asset(name, module = false, signal, pending, nearingEnd, into) {
       return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
     } catch(e) {
       nearingEnd?.(); if(signal?.aborted)throw e; error = e
-      if (attempt < 0) keep.drop(sum)
+      if (cache==='keep') keep.drop(sum)
     }
   }
   throw error
@@ -665,9 +695,8 @@ async function start(data) {
   // Overlap the non-streaming decoder and compilation with the final coarse
   // material bytes. The entire base set remains required for the first frame.
   const coarse = !planar && manifest.files['materials/coarse.mat']
-  const wasmDirect = manifest.files['player_bg.wasm']?.brotli?.only === 1 ||
-    (!!explicitTransfer && manifest.files['player_bg.wasm']?.brotli?.direct === 1)
-  const overlap = wasmDirect && coarse?.transfer >= 262144
+  const wasmRead = transferPolicy.read[readCommand(manifest.files['player_bg.wasm'])]
+  const overlap = wasmRead?.[0] && coarse?.transfer >= transferPolicy.overlap
   let nearingEnd
   const tail = overlap ? new Promise(resolve=>{nearingEnd=resolve}) : null
   const [module, world, code, meta, foundation, materials, skyData, uiData, levelIndex, walkTiles] = await Promise.all([
@@ -689,6 +718,8 @@ async function start(data) {
   program=module
   if(bindings.pe_cpu_run && !self.crossOriginIsolated)
     throw Error('This threaded player requires cross-origin isolation. Serve it with COOP same-origin and COEP require-corp, or use a standard build.')
+  virtualPages.reset()
+  cellFeed?.free();cellFeed=null
   frameClock?.free()
   wasm = initSync({module})
   frameClock=new FrameClock(bindings)
@@ -894,7 +925,7 @@ function readPages(items){
   try{
     pageReader.postMessage({
       files:items.map(({id,url})=>({id,url,pin:manifest.files[url]})),
-      decoder:!!manifest.files['transfer.mjs'],direct:!!explicitTransfer,store:!!kept,
+      decoder:hasTransfer(manifest.files) && manifest.files['transfer.wasm'],direct:!!explicitTransfer,store:!!kept,
     })
   }catch{stopReader(true)}
 }
@@ -920,7 +951,7 @@ async function fetchPages({files,decoder,direct,store}){
     kept=await readerStore
   }
   manifest??={files:Object.create(null)}
-  if(decoder)manifest.files['transfer.mjs']=true
+  if(decoder){manifest.files['transfer.mjs']=true;manifest.files['transfer.wasm']=decoder}
   if(direct)explicitTransfer=loadTransfer()
   for(const {id,url,pin} of files){
     manifest.files[url]=pin
@@ -984,6 +1015,7 @@ function stream(earlyOnly=false) {
     // As many as the next upload has room for.
     let page
     while(renderer.virtualRoom()&&(page=virtualPages.take()))try{renderer.virtualTiles(page.slot,page.packet)}catch(e){
+      virtualPages.uploadFailed(page)
       recordDetailFailure(`virtual:${page.slot}`,{kind:'virtual',id:page.slot,name:`virtual-${page.slot}`,url:'',reason:message(e)},'Virtual material tiles unavailable. Keeping the resident maps.')
     }
     virtualPages.pump(renderer.virtualRequests(),renderer.virtualFormat())
@@ -1308,10 +1340,7 @@ async function handle(data) {
           retried++
         }
       }
-      if (virtualPages?.failed?.size) {
-        retried += virtualPages.failed.size
-        virtualPages.failed.clear()
-      }
+      retried += virtualPages.retry()
       failed.clear()
       failedDetails.clear()
       if (retried > 0) mustRefresh = true

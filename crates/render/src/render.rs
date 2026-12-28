@@ -42,6 +42,7 @@ mod level_render;
 mod replacement;
 #[path="far_field.rs"]
 mod far_field;
+pub use far_field::stream_archive::StreamArchive;
 #[cfg(not(target_arch="wasm32"))]
 #[path="native.rs"]
 pub mod native;

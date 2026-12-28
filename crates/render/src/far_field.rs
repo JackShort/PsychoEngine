@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[path = "stream_cells.rs"]
 mod stream_cells;
 use stream_cells::*;
+#[path = "stream_archive.rs"]
+pub mod stream_archive;
 #[path = "far_stands.rs"]
 mod stands;
 pub(crate) use stands::casts::View as CastView;
@@ -1507,6 +1509,34 @@ impl Renderer {
 
 #[wasm_bindgen]
 impl Renderer {
+    /// A bounded offline film read uses its own archive until delivery.
+    #[wasm_bindgen(js_name = cellArchive)]
+    pub fn cell_archive(&self) -> stream_archive::StreamArchive {
+        stream_archive::StreamArchive::new()
+    }
+
+    /// Receive a signed page or a cell file without round-tripping JSON
+    /// through a second browser string.
+    #[wasm_bindgen(js_name = cellReceive)]
+    pub fn cell_receive(&mut self, archive: &mut stream_archive::StreamArchive, path: &str, bytes: &[u8]) -> bool {
+        let Ok(text) = std::str::from_utf8(bytes) else { return false };
+        archive.accept(path, bytes) && self.cells.install_data(text).is_ok()
+    }
+
+    /// Consume a single verified bundle range directly from the IO archive.
+    /// No partial JSON envelope, host strings or duplicate digest pass.
+    #[wasm_bindgen(js_name = cellRestore)]
+    pub fn cell_restore(&mut self, archive: &stream_archive::StreamArchive, page: &str, key: &str) -> bool {
+        let Some(raw) = archive.member(page, key) else { return false };
+        let Ok(pack) = serde_json::from_slice::<Pack>(raw) else { return false };
+        if cell_key(pack.cell) != key || Field::validate_pack(&pack).is_err()
+            || self.cells.install_pack(pack).is_err() {
+            return false;
+        }
+        self.cells.bundles.insert(page.to_owned());
+        true
+    }
+
     /// Install a fetched page, page manifest, cell bundle, cell package or asset mesh.
     #[wasm_bindgen(js_name = cellData)]
     pub fn cell_data(&mut self, text: &str) -> JsResult<()> {

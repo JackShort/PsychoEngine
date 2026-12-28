@@ -62,10 +62,6 @@ const FOUNDATION: [&str; 4] = [
 /// What the other files of a foundation begin with, one for each large model.
 const PART: &str = "scenery/foundation-";
 
-fn prefetch_budget_allows(cap: Option<u64>, total: u64) -> bool {
-    cap.is_some_and(|c| (1024..=MAX_PREFETCH_BYTES).contains(&c) && total <= c)
-}
-
 fn folder(prefix: &str) -> bool {
     prefix.len() == 28
         && prefix.starts_with("levels/")
@@ -316,21 +312,15 @@ impl Levels {
             .map(|(_, name)| name)
             .chain(self.store.pins.keys().filter(|key| key.strip_prefix(prefix).is_some_and(|name| name.starts_with(PART))).cloned())
             .collect();
-        let lengths: Vec<Option<u64>> = required
-            .iter()
-            .map(|key| self.store.pins.get(key).map(|p| p.bytes).filter(|n| *n > 0))
-            .collect();
-        let measured = lengths.iter().all(Option::is_some);
-        let total: u64 = lengths.iter().flatten().sum();
-        hint.bytes = Some(if measured { total } else { 0 });
-        let listed = pkg["foundation"].as_array();
-        let priced = prefetch_budget_allows(cap, total)
-            && listed.is_some_and(|l| {
-                l.len() == required.len() && required.iter().all(|r| l.iter().any(|v| v == r))
-            })
-            && measured
-            && pkg["foundationBytes"].as_u64() == Some(total);
-        if !priced {
+        let quote = render::prefetch_quote(
+            required.iter().map(|key| (key.as_str(), self.store.pins.get(key).map(|pin| pin.bytes))),
+            &pkg["foundation"],
+            cap,
+            pkg["foundationBytes"].as_u64(),
+            MAX_PREFETCH_BYTES,
+        );
+        hint.bytes = Some(quote.unsigned_abs());
+        if quote <= 0 {
             Self::report(events, &hint, "prefetchSkipped", Some("unverified or over budget"), now);
             self.warm = Some(hint);
             return;
@@ -617,6 +607,13 @@ mod tests {
     fn prefetch_budget_accepts_packages_up_to_2_gib() {
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;
+        let prefetch_budget_allows = |cap, bytes| {
+            render::prefetch_quote(
+                [("mesh", Some(bytes))].into_iter(),
+                &json!(["mesh"]),
+                cap, Some(bytes), MAX_PREFETCH_BYTES,
+            ) > 0
+        };
         assert!(prefetch_budget_allows(Some(64 * MIB), 64 * MIB));
         assert!(prefetch_budget_allows(Some(512 * MIB), 512 * MIB));
         assert!(prefetch_budget_allows(Some(GIB), 800 * MIB));

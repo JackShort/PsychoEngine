@@ -31,6 +31,50 @@ pub fn pe_level_observe(
     if self_level { 4 } else { 5 }
 }
 
+/// Signed byte count for a speculative package. Positive admits the hint,
+/// negative reports its measured cost but declines it, zero means unknown.
+/// Called once per new hint. Repeated hints are settled without any metadata.
+pub fn prefetch_quote<'a>(
+    needed: impl Iterator<Item = (&'a str, Option<u64>)>,
+    listed: &serde_json::Value,
+    cap: Option<u64>,
+    estimate: Option<u64>,
+    ceiling: u64,
+) -> i64 {
+    use std::collections::BTreeSet;
+    let mut names = BTreeSet::new();
+    let mut total = 0u64;
+    for (name, length) in needed {
+        let Some(n) = length else { return 0 };
+        if n == 0 || n > (1u64 << 53) - 1 - total || name.is_empty() || !names.insert(name) {
+            return 0;
+        }
+        total += n;
+    }
+    let verified = estimate == Some(total)
+        && cap.is_some_and(|limit| (1024..=ceiling).contains(&limit) && total <= limit)
+        && listed.as_array().is_some_and(|items| {
+            items.len() == names.len()
+                && items.iter().all(|value| value.as_str().is_some_and(|name| names.remove(name)))
+        });
+    if verified { total as i64 } else { -(total as i64) }
+}
+
+#[wasm_bindgen]
+pub fn pe_level_quote(metadata: &str) -> f64 {
+    let Ok(input) = serde_json::from_str::<serde_json::Value>(metadata) else { return 0.0 };
+    let Some(files) = input[0].as_array() else { return 0.0 };
+    prefetch_quote(
+        files.iter().map(|row| (row[0].as_str().unwrap_or(""), row[1].as_u64())),
+        &input[1],
+        input[2].as_u64(),
+        input[3].as_u64(),
+        512 * 1024 * 1024,
+    ) as f64
+}
+
+
+
 /// 0 evict, 1 keep, 2 remember a declined request, 3 admit and prepare.
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]

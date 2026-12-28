@@ -352,6 +352,9 @@ pub(crate) struct CellBundleHeader {
     pub name: String,
     #[serde(default)]
     pub partial: bool,
+    // Ignore values but have serde reject repeated top-level cells keys.
+    #[serde(default)]
+    pub cells: Option<serde::de::IgnoredAny>,
 }
 
 // ---------------------------------------------------------------------------
@@ -537,7 +540,8 @@ pub(crate) fn extract_json_object_slices(bytes: &[u8], target_key: &str) -> Opti
                 }
                 let val_start = skip_ws(i + 1);
                 let val_end = skip_value(val_start)?;
-                out.insert(ckey, (val_start, val_end));
+                // A repeated name is ambiguous even if the outer file is pinned.
+                if out.insert(ckey, (val_start, val_end)).is_some() { return None; }
                 i = skip_ws(val_end);
                 if bytes.get(i) == Some(&b',') {
                     i = skip_ws(i + 1);

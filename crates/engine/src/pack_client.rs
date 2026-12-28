@@ -189,6 +189,26 @@ impl<'a> Client<'a> {
     }
 }
 
+// The bootstrap module runs before the game and may not import even memory.
+pub(super) fn transfer_client(bytes: &[u8]) -> Result<()> {
+    ensure!(bytes.len() <= 1_048_576, "oversized transfer.wasm");
+    let reader = Client::read(bytes, false)
+        .map_err(|why| anyhow::anyhow!("transfer.wasm: {why}"))?;
+    ensure!(reader.imports.is_empty(), "transfer.wasm requires host imports");
+    for (name, inputs) in [
+        ("pe_transfer_prepare", 2),
+        ("pe_transfer_unpack", 0),
+        ("pe_transfer_release", 0),
+    ] {
+        ensure!(reader.functions.get(name) == Some(&inputs), "incompatible transfer.wasm export {name}");
+    }
+    Ok(())
+}
+
+pub(super) fn needs_transfer(source: &[u8]) -> bool {
+    tokens(source).windows(2).any(|pair| pair[0] == b"bindTransfer" && pair[1] == b"(")
+}
+
 // The generated adapter is ES module source. Read its declarations and calls,
 // never documentation, strings, templates, or comments containing example code.
 fn tokens(mut js: &[u8]) -> Vec<&[u8]> {
@@ -366,7 +386,18 @@ fn check_modules(
     client: &Client<'_>,
     mode: Option<Surface>,
 ) -> Result<()> {
+    if files.get("runtime.mjs").is_some_and(|src| needs_transfer(src)) {
+        ensure!(files.get("transfer.mjs").is_some_and(|src| needs_transfer(src)), "missing transfer.mjs binding");
+        transfer_client(files.get("transfer.wasm").context("missing transfer.wasm")?)?;
+    }
     let mut sources = BTreeMap::new();
+    if let Some(worker) = files.get("runtime.mjs") {
+        let code = std::str::from_utf8(worker)?;
+        if code.contains("const transferPolicy=") {
+            let required = art::transfer::declaration();
+            ensure!(code.lines().any(|line| line == required), "runtime.mjs transfer policy is stale");
+        }
+    }
     // Pair each capability with the module that consumes it. A smaller
     // player with no corresponding caller need not implement that feature.
     for (module, used, binding, required) in [
@@ -381,6 +412,60 @@ fn check_modules(
             ".pe_stream_capacity(",
             "function pe_stream_capacity(",
             "pe_stream_capacity",
+        ),
+        (
+            "levels.mjs",
+            ".pe_level_quote(",
+            "function pe_level_quote(",
+            "pe_level_quote",
+        ),
+        (
+            "levels.mjs",
+            ".StreamArchive(",
+            "class StreamArchive ",
+            "streamarchive_bundle",
+        ),
+        (
+            "levels.mjs",
+            ".cellArchive(",
+            "class Renderer ",
+            "renderer_cellArchive",
+        ),
+        (
+            "levels.mjs",
+            ".cellReceive(",
+            "class Renderer ",
+            "renderer_cellReceive",
+        ),
+        (
+            "levels.mjs",
+            ".cellRestore(",
+            "class Renderer ",
+            "renderer_cellRestore",
+        ),
+        (
+            "presentation.mjs",
+            ".StreamBook(",
+            "class StreamBook ",
+            "streambook_new",
+        ),
+        (
+            "levels.mjs",
+            ".StreamBook(",
+            "class StreamBook ",
+            "streambook_cell",
+        ),
+        (
+            "runtime.mjs",
+            "book.reclaim(",
+            "class StreamBook ",
+            "streambook_reclaim",
+        ),
+        (
+            "runtime.mjs",
+            "book.withdraw(",
+            "class StreamBook ",
+            "streambook_withdraw",
         ),
         (
             "presentation.mjs",
@@ -680,6 +765,46 @@ mod tests {
             b"// frameClock.feedback(g,refresh,all)".to_vec(),
         );
         check_modules(&files, &stale, &Client::default(), None).unwrap();
+    }
+
+    #[test]
+    fn bootstrap_reader_requires_private_memory_and_a_matched_binding() {
+        let mut files = fixture();
+        files.insert("runtime.mjs".into(), b"binding.bindTransfer(mod)".to_vec());
+        assert!(check(&files, false, None).is_err());
+        files.insert("transfer.mjs".into(), b"export function bindTransfer(mod){}".to_vec());
+        assert!(check(&files, false, None).is_err());
+        let mut wasm = b"\0asm\x01\0\0\0\x01\x0e\x03\x60\x02\x7f\x7f\x01\x7f\x60\x00\x01\x7f\x60\0\0".to_vec();
+        wasm.extend(b"\x03\x04\x03\0\x01\x02\x05\x03\x01\0\x01\x07");
+        let mut exports = b"\x04\x06memory\x02\0".to_vec();
+        for (i, name) in ["pe_transfer_prepare", "pe_transfer_unpack", "pe_transfer_release"].iter().enumerate() {
+            put(&mut exports, name.as_bytes());
+            exports.extend([0, i as u8]);
+        }
+        put(&mut wasm, &exports);
+        wasm.push(10);
+        let mut code = vec![3];
+        for _ in 0..2 {
+            put(&mut code, b"\0\x41\0\x0b");
+        }
+        put(&mut code, b"\0\x0b");
+        put(&mut wasm, &code);
+        files.insert("transfer.wasm".into(), wasm);
+        check(&files, false, None).unwrap();
+        files.get_mut("transfer.wasm").unwrap()[27] = 1;
+        assert!(check(&files, false, None).is_err());
+        assert!(transfer_client(&files["player_bg.wasm"]).is_err());
+        assert!(transfer_client(&vec![0; 1_048_577]).is_err());
+    }
+
+    #[test]
+    fn disallow_a_stale_bootstrap_transfer_table() {
+        let mut files = fixture();
+        let current = art::transfer::declaration();
+        files.insert("runtime.mjs".into(), current.as_bytes().to_vec());
+        check(&files, false, None).unwrap();
+        files.insert("runtime.mjs".into(), current.replace("403", "405").into_bytes());
+        assert!(check(&files, false, None).unwrap_err().to_string().contains("transfer policy"));
     }
 
     #[test]

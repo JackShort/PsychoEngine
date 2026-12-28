@@ -122,16 +122,14 @@ export class LevelStream {
     const cap=this.index.cells?.maxBytes
     const pkg=this.index.cells?.packages?.[to]
     const folder=this.index.scenes[to]
-    // Price the precise set that fetch() will request. An absent or stale
-    // estimate disables speculation and leaves activation checks intact.
+    // Pass only the names and lengths the fetch would actually request.
     const required=[folder+'scenery.json',...foundationFiles(this.files,folder),
       ...['materials/coarse.mat','world.sky'].map(name=>folder+name).filter(name=>this.files[name])]
-    const lengths=required.map(key=>this.files[key]?.bytes)
-    const measured=lengths.every(n=>Number.isSafeInteger(n)&&n>0)
-    hint.bytes=measured?lengths.reduce((sum,n)=>sum+n,0):0
-    const complete=measured&&Array.isArray(pkg?.foundation)&&pkg.foundation.length===required.length&&
-      required.every(name=>pkg.foundation.includes(name))&&typeof cap==='number'&&typeof pkg.foundationBytes==='number'
-    if(this.policy.pe_level_prefetch(known,to!==status.id,false,cap,complete,hint.bytes,pkg?.foundationBytes)!==3){
+    const quote=this.policy.pe_level_quote(JSON.stringify([
+      required.map(name=>[name,this.files[name]?.bytes]),pkg?.foundation,cap,pkg?.foundationBytes,
+    ]))
+    hint.bytes=Math.abs(quote)
+    if(!(quote>0)){
       this.report(hint,'prefetchSkipped','unverified or over budget')
       return
     }
@@ -348,276 +346,116 @@ export class LevelStream {
   }
 }
 
-async function sha256Hex(bytes){
-  const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))
-  return [...digest].map(b=>b.toString(16).padStart(2,'0')).join('')
-}
-
-function cellKeyToPage(key){
-  const m=/^stream\/cells\/(c(-?\d+)_(-?\d+)_(-?\d+))\.json$/.exec(key)
-  if(!m)return null
-  const x=Number(m[2]),y=Number(m[3]),z=Number(m[4])
-  const px=Math.floor(x/16),pz=Math.floor(z/16)
-  return {cellId:m[1],page:[px,pz],y,pageName:`p${px}_${y}_${pz}`}
-}
-
-function pageKeyToName(key){
-  const m=/^stream\/pages\/(p-?\d+_-?\d+_-?\d+)\.json$/.exec(key)
-  return m?m[1]:null
-}
-
-// Extract exact UTF-8 byte slices of each direct member inside a top-level
-// JSON object's `"cells"` map so per-cell SHA-256 verification matches the
-// exporter's exact canonical bytes without JSON float reformatting drift.
-export function extractBundleCellSlices(bytes){
-  const len=bytes.byteLength
-  const skipWs=i=>{while(i<len&&(bytes[i]===32||bytes[i]===9||bytes[i]===10||bytes[i]===13))i++;return i}
-  const readStr=start=>{
-    if(bytes[start]!==34)return null
-    let i=start+1
-    while(i<len){
-      if(bytes[i]===92){i+=2;continue}
-      if(bytes[i]===34)return [JSON.parse(text(bytes.subarray(start,i+1))),i+1]
-      i++
-    }
-    return null
-  }
-  const skipVal=start=>{
-    let i=skipWs(start)
-    if(i>=len)return null
-    const b=bytes[i]
-    if(b===123||b===91){
-      let depth=0,inStr=false
-      while(i<len){
-        const ch=bytes[i]
-        if(inStr){
-          if(ch===92){i+=2;continue}
-          if(ch===34)inStr=false
-        }else if(ch===34){inStr=true}
-        else if(ch===123||ch===91){depth++}
-        else if(ch===125||ch===93){depth--;if(depth===0)return i+1}
-        i++
-      }
-      return null
-    }
-    if(b===34){const r=readStr(i);return r?r[1]:null}
-    while(i<len&&bytes[i]!==44&&bytes[i]!==125&&bytes[i]!==93&&bytes[i]!==32&&bytes[i]!==9&&bytes[i]!==10&&bytes[i]!==13)i++
-    return i
-  }
-  let i=skipWs(0)
-  if(bytes[i]!==123)return null
-  i=skipWs(i+1)
-  while(i<len&&bytes[i]!==125){
-    const kr=readStr(i)
-    if(!kr)return null
-    const key=kr[0]
-    i=skipWs(kr[1])
-    if(bytes[i]!==58)return null
-    i=skipWs(i+1)
-    if(key==='cells'){
-      if(bytes[i]!==123)return null
-      i=skipWs(i+1)
-      const slices=new Map()
-      while(i<len&&bytes[i]!==125){
-        const cr=readStr(i)
-        if(!cr)return null
-        const ckey=cr[0]
-        i=skipWs(cr[1])
-        if(bytes[i]!==58)return null
-        const vs=skipWs(i+1)
-        const ve=skipVal(vs)
-        if(ve==null)return null
-        slices.set(ckey,bytes.subarray(vs,ve))
-        i=skipWs(ve)
-        if(bytes[i]===44)i=skipWs(i+1)
-        else break
-      }
-      return slices
-    }
-    const end=skipVal(i)
-    if(end==null)return null
-    i=skipWs(end)
-    if(bytes[i]===44)i=skipWs(i+1)
-    else break
-  }
-  return null
-}
-
 // Catalogue pages, paged manifests, per-page cell bundles and inline cell
 // packages of a streamed world. The worker asks the renderer what it would
 // draw, fetches a few digest-checked files at a time and installs them
 // between frames. Arrival order only changes what is drawn.
 export class CellFeed {
-  constructor(files,asset,{policy,limit,every,index=null,bundleCacheLimit}={}){
+  constructor(files,asset,{limit,every,index,bundleCacheLimit,policy}={}){
     this.files=files
     this.asset=asset
     this.policy=policy
     this.limit=limit??policy.pe_level_defaults(1)
     this.every=every??policy.pe_level_defaults(2)
-    this.index=index
     this.mode=index?.stream?.manifest?.mode||null
     this.bundleCacheLimit=Math.max(1,bundleCacheLimit??policy.pe_level_defaults(3))
-    this.frame=0
-    this.flight=new Set()
-    this.unpacking=new Set()
-    this.queued=new Set()
+    this.invalidate()
+  }
+  free(){
+    this.book?.free();this.book=null
+    this.archive?.free();this.archive=null
     this.ready=[]
-    this.failed=new Map()
-    this.manifests=new Map()
-    this.bundles=new Map()
-    this.bytes=0
-    this.installed=0
-    this.manifestsLoaded=0
-    this.bundlesLoaded=0
   }
-  recordFailure(key){
-    this.failed.set(key,(this.failed.get(key)||0)+1)
+  // A replacement can reuse coordinates and file names. Each outstanding
+  // operation refers to one generation and may only publish back to it.
+  invalidate(){
+    this.free()
+    this.book=new this.policy.StreamBook(BigInt(this.bundleCacheLimit))
+    this.archive=new this.policy.StreamArchive()
+    this.names=new Map();this.pages=[];this.addresses=[]
+    this.stats=null;this.frame=0
+    this.bytes=this.installed=this.manifestsLoaded=this.bundlesLoaded=0
   }
-  enqueue(key,payload,count=true){
-    if(this.queued.has(key))return
-    this.queued.add(key)
-    this.ready.push({key,payload,count})
+  ticket(path){
+    let id=this.names.get(path)
+    if(!id){id=this.book.register();this.names.set(path,id)}
+    return id
   }
-  cacheBundle(pageName,entry){
-    if(this.bundles.has(pageName))this.bundles.delete(pageName)
-    while(this.bundles.size>=this.bundleCacheLimit){
-      const oldest=this.bundles.keys().next().value
-      if(oldest===undefined)break
-      this.bundles.delete(oldest)
-    }
-    this.bundles.set(pageName,entry)
+  attempts(path){return this.book.attempts(this.names.get(path)||0)}
+  address(id,path){
+    if(this.addresses[id])return this.addresses[id]
+    const page=this.archive.region(path),key=path.slice(13,-5)
+    const mKey='stream/manifests/'+page+'.json',bKey='stream/bundles/'+page+'.json'
+    const manifest=this.files[mKey]?this.ticket(mKey):0,bundle=this.files[bKey]?this.ticket(bKey):0
+    if(bundle)this.pages[bundle]=page
+    return this.addresses[id]={page,key,mKey,bKey,manifest,bundle}
   }
-  fetchManifest(pageName,mKey,bKey){
-    this.flight.add(mKey)
-    this.asset(mKey,false).then(bytes=>{
+  async read(id,path,kind){
+    const book=this.book
+    try{
+      const bytes=await this.asset(path,false)
+      if(book!==this.book)return
       this.bytes+=bytes.byteLength
-      const raw=text(bytes)
-      const parsed=JSON.parse(raw)
-      if(!parsed||parsed.version!==1||parsed.name!==pageName||
-         !parsed.cells||typeof parsed.cells!=='object'||
-         !parsed.pageFile||typeof parsed.pageFile.sha256!=='string'){
-        throw Error('Invalid page manifest '+mKey)
+      if(kind===4){
+        const page=this.pages[id]
+        if(!this.archive.bundle(page,bytes)||!book.store(id,1)){
+          book.reject(id)
+          return
+        }
+        book.finish(id)
+        for(let old;(old=book.evicted());)this.archive.discard(this.pages[old])
+        this.bundlesLoaded++
+      }else if(book.queue(id)){
+        this.ready.push({id,path,kind,bytes})
       }
-      if(parsed.mode==='paged'&&(!parsed.bundle||parsed.bundle.path!==bKey||
-         !Number.isSafeInteger(parsed.bundle.bytes)||typeof parsed.bundle.sha256!=='string')){
-        throw Error('Invalid paged bundle metadata in '+mKey)
-      }
-      this.manifests.set(pageName,parsed)
-      this.manifestsLoaded++
-      this.enqueue(mKey,raw,false)
-    }).catch(()=>this.recordFailure(mKey))
-      .finally(()=>this.flight.delete(mKey))
-  }
-  fetchBundle(pageName,bKey){
-    const manifest=this.manifests.get(pageName)
-    if(!manifest?.bundle)return
-    this.flight.add(bKey)
-    this.asset(bKey,false).then(async bytes=>{
-      this.bytes+=bytes.byteLength
-      if(bytes.byteLength!==manifest.bundle.bytes){
-        throw Error('Bundle size mismatch '+bKey)
-      }
-      const digest=await sha256Hex(bytes)
-      if(digest!==manifest.bundle.sha256){
-        throw Error('Bundle digest mismatch '+bKey)
-      }
-      const slices=extractBundleCellSlices(bytes)
-      if(!slices||slices.size===0){
-        throw Error('Empty or invalid bundle '+bKey)
-      }
-      const parsed=JSON.parse(text(bytes))
-      if(parsed?.version!==1||parsed?.name!==pageName||!Array.isArray(parsed.page)){
-        throw Error('Invalid bundle header '+bKey)
-      }
-      this.cacheBundle(pageName,{page:parsed.page,y:parsed.y??0,name:pageName,slices})
-      this.bundlesLoaded++
-    }).catch(()=>this.recordFailure(bKey))
-      .finally(()=>this.flight.delete(bKey))
-  }
-  unpackCellFromBundle(key,info){
-    const {cellId,pageName}=info
-    const manifest=this.manifests.get(pageName)
-    const bundle=this.bundles.get(pageName)
-    if(!manifest||!bundle)return
-    // Refresh LRU order.
-    this.bundles.delete(pageName)
-    this.bundles.set(pageName,bundle)
-    const meta=manifest.cells?.[cellId]
-    const slice=bundle.slices.get(cellId)
-    if(!meta||!slice||slice.byteLength!==meta.bytes){
-      this.recordFailure(key)
-      return
-    }
-    this.unpacking.add(key)
-    sha256Hex(slice).then(digest=>{
-      if(digest!==meta.sha256){
-        this.recordFailure(key)
-        return
-      }
-      const envelope=`{"version":1,"partial":true,"page":${JSON.stringify(bundle.page)},"y":${bundle.y},"name":${JSON.stringify(pageName)},"cells":{${JSON.stringify(cellId)}:${text(slice)}}}`
-      this.enqueue(key,envelope,true)
-    }).catch(()=>this.recordFailure(key))
-      .finally(()=>this.unpacking.delete(key))
+    }catch{if(book===this.book)book.reject(id)}
   }
   tick(renderer,game){
-    while(this.ready.length){
-      const item=this.ready.shift()
-      this.queued.delete(item.key)
-      const payload=typeof item.payload==='string'?item.payload:text(item.payload)
+    if(this.generation!==undefined&&this.generation!==renderer.cellGeneration)this.invalidate()
+    this.generation=renderer.cellGeneration
+    const book=this.book
+    for(const {id,path,kind,bytes} of this.ready){
       try{
-        renderer.cellData(payload)
-        if(item.count)this.installed++
-      }catch{
-        this.recordFailure(item.key||'decode')
-      }
+        if(!renderer.cellReceive(this.archive,path,bytes)){book.reject(id);continue}
+        if(kind===3){book.publish(id);this.manifestsLoaded++}
+        else{book.finish(id);this.installed++}
+      }catch{book.reject(id)}
     }
+    this.ready.length=0
     if((this.frame++)%this.every)return
     const want=JSON.parse(renderer.cellWants(game))
     if(!want)return
     this.stats=want
-    for(const key of want.cells||[]){
-      const info=cellKeyToPage(key),pageName=info?.pageName
-      const mKey=`stream/manifests/${pageName}.json`,bKey=`stream/bundles/${pageName}.json`
-      const action=this.policy.pe_level_cell(
-        this.queued.has(key)||this.unpacking.has(key),this.failed.get(key)||0,this.flight.size>=this.limit,
-        !!this.files[key],this.flight.has(key),!!info,this.mode==='paged'||want.mode==='paged',
-        !!this.files[mKey],this.manifests.has(pageName),this.flight.has(mKey),this.failed.get(mKey)||0,
-        !!this.files[bKey],this.bundles.has(pageName),this.flight.has(bKey),this.failed.get(bKey)||0)
+    const restored=[]
+    for(const path of want.cells||[]){
+      const id=this.ticket(path),a=this.address(id,path)
+      const action=book.cell(id,this.limit,!!this.files[path],!!a.page,this.mode==='paged'||want.mode==='paged',a.manifest,a.bundle)
       if(action===1)break
-      if(action===3)this.fetchManifest(pageName,mKey,bKey)
-      if(action===4)this.fetchBundle(pageName,bKey)
-      if(action===5)this.unpackCellFromBundle(key,info)
-      if(action===2){
-        this.flight.add(key)
-        this.asset(key,false).then(bytes=>{this.bytes+=bytes.byteLength;this.enqueue(key,bytes,true)})
-          .catch(()=>this.recordFailure(key))
-          .finally(()=>this.flight.delete(key))
+      if(action===2)this.read(id,path,action)
+      if(action===3)this.read(a.manifest,a.mKey,action)
+      if(action===4)this.read(a.bundle,a.bKey,action)
+      if(action===5){
+        try{
+          if(!renderer.cellRestore(this.archive,a.page,a.key)){book.reject(id);continue}
+          this.installed++
+          restored.push(id)
+        }catch{book.reject(id)}
       }
     }
-    for(const key of want.pages||[]){
-      const action=this.policy.pe_level_page(this.queued.has(key),this.failed.get(key)||0,
-        this.flight.size>=this.limit,!!this.files[key],this.flight.has(key))
+    for(const id of restored)book.finish(id)
+    for(const path of want.pages||[]){
+      const id=this.ticket(path)
+      const action=book.page(id,this.limit,!!this.files[path])
       if(action===1)break
-      if(action!==2)continue
-      this.flight.add(key)
-      this.asset(key,false).then(async bytes=>{
-        this.bytes+=bytes.byteLength
-        const pName=pageKeyToName(key)
-        const pf=pName?this.manifests.get(pName)?.pageFile:null
-        if(pf&&(bytes.byteLength!==pf.bytes||(await sha256Hex(bytes))!==pf.sha256)){
-          throw Error('Page digest mismatch '+key)
-        }
-        this.enqueue(key,bytes,true)
-      }).catch(()=>this.recordFailure(key))
-        .finally(()=>this.flight.delete(key))
+      if(action===2)this.read(id,path,action)
     }
   }
   report(){
     return {
-      inFlight:this.flight.size+this.unpacking.size,
+      inFlight:this.book.loading()+this.book.decoding(),
       installed:this.installed,
       bytes:this.bytes,
-      failed:this.failed.size,
+      failed:this.book.failed(),
       manifestsLoaded:this.manifestsLoaded,
       bundlesLoaded:this.bundlesLoaded,
       ...(this.stats||{}),
@@ -639,30 +477,31 @@ export async function finishCellFrame(renderer,game,eye,read){
   }
   const want=query()
   if(!want.cells.length&&!want.pages.length)return
-  for(const path of want.manifests||[])renderer.cellData(text(await read(path)))
-  for(const path of want.pages)renderer.cellData(text(await read(path)))
-  if(want.mode==='inline'){
-    for(const path of want.cells)renderer.cellData(text(await read(path)))
-  }else{
-    const groups=new Map()
-    for(const path of want.cells){
-      const info=cellKeyToPage(path)
-      if(!info)throw Error('invalid film cell '+path)
-      if(!groups.has(info.pageName))groups.set(info.pageName,[])
-      groups.get(info.pageName).push(info)
+  const archive=renderer.cellArchive()
+  const receive=async path=>{
+    if(!renderer.cellReceive(archive,path,await read(path)))throw Error('missing film cell data '+path)
+  }
+  try{
+    const manifests=new Set(want.manifests||[]),groups=new Map()
+    if(want.mode==='paged')for(const path of want.cells){
+      const name=archive.region(path)
+      if(!name)throw Error('invalid film cell '+path)
+      manifests.add('stream/manifests/'+name+'.json')
+      if(!groups.has(name))groups.set(name,[])
+      groups.get(name).push(path.slice(13,-5))
     }
+    for(const path of manifests)await receive(path)
+    for(const path of want.pages)await receive(path)
+    if(want.mode==='inline')for(const path of want.cells)await receive(path)
     for(const [name,items] of groups){
       const bytes=await read('stream/bundles/'+name+'.json')
-      const slices=extractBundleCellSlices(bytes)
-      for(const {cellId,page,y} of items){
-        const part=slices?.get(cellId)
-        if(!part)throw Error('missing film cell '+cellId)
-        // Keep exact member bytes for the renderer's per-cell digest check.
-        const prefix=JSON.stringify({version:1,partial:true,page,y,name}).slice(0,-1)
-        renderer.cellData(prefix+',"cells":{'+JSON.stringify(cellId)+':'+text(part)+'}}')
+      if(!archive.bundle(name,bytes))throw Error('missing film cell bundle '+name)
+      for(const key of items){
+        if(!renderer.cellRestore(archive,name,key))throw Error('missing film cell '+key)
       }
+      archive.discard(name)
     }
-  }
+  }finally{archive.free()}
   const after=query()
   if(after.cells.length||after.pages.length)throw Error('incomplete streamed film frame')
 }

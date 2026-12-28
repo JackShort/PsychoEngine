@@ -16,12 +16,13 @@ pub(super) fn needs_gzip_digest(version: &Value) -> bool {
 }
 
 // The explicit fallback handles only files consumed by the verified binary
-// loader. Ordinary HTTP still negotiates the same RFC 7932 stream. Avoid a
-// 122,784-byte shared dictionary in the fallback decoder.
+// loader. A plain static host must be able to load the decoder itself.
+// Keep the dictionary-free encoder for compatibility with older readers.
 const MAX_DIRECT: usize = 512 * 1024 * 1024;
 
 pub(super) fn standalone(name: &str, bytes: usize) -> bool {
-    (32_768..=MAX_DIRECT).contains(&bytes)
+    name.rsplit('/').next() != Some("transfer.wasm")
+        && (32_768..=MAX_DIRECT).contains(&bytes)
         && (matches!(
             name.rsplit('.').next(),
             Some("wasm" | "act" | "mesh" | "pui" | "sky" | "mat" | "psbc")
@@ -322,6 +323,10 @@ mod tests {
     #[test]
     fn direct_streams_bound_resources_and_save_a_request_margin() {
         assert_eq!(MAX_DIRECT, 512 * 1024 * 1024);
+        for name in ["transfer.wasm", "app-id/transfer.wasm"] {
+            assert!(!standalone(name, 200_000));
+            assert!(!direct(name, 200_000, 100_000, 50_000));
+        }
         for ext in ["wasm", "act", "mesh", "pui", "mat", "sky", "psbc"] {
             let name = format!("app/assets/file.{ext}");
             assert!(direct(&name, 32_768, 20_000, 11_808));

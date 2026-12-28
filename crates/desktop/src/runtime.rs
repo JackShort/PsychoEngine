@@ -6,12 +6,13 @@ use crate::bundle::{Bundle, Res, page_file};
 use crate::frame_time::FrameTimes;
 use crate::levels::{LevelBundle, Levels, Tick};
 use crate::play::{Passed, Play, presentation_clock};
+use render::stream_book::{StreamBook, StreamNames};
 use render::stream_policy::{self, Candidate};
 use render::{CameraController, Connecting, Game, Opening, Packet, PlanarRenderer, Renderer, Screen};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
+use render::StreamArchive;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     sync::{
         Arc,
         mpsc::{Receiver, Sender, channel},
@@ -570,12 +571,11 @@ pub struct VirtualTransferStats {
 /// failure suppression to prevent retry storms.
 pub struct VirtualPageStream {
     generation: u64,
-    pending: HashSet<String>,
-    failed: HashSet<String>,
+    book: StreamBook,
+    names: StreamNames,
     ready: VecDeque<(u32, String, Vec<u8>)>,
     active: usize,
-    cache: VecDeque<(String, Vec<u8>)>,
-    cached_bytes: usize,
+    cache: BTreeMap<u32, Arc<Vec<u8>>>,
     cache_limit: usize,
     pub stats: VirtualTransferStats,
 }
@@ -590,12 +590,11 @@ impl VirtualPageStream {
     pub fn new(cache_limit: usize) -> Self {
         Self {
             generation: 0,
-            pending: HashSet::new(),
-            failed: HashSet::new(),
+            book: StreamBook::new(cache_limit as u64),
+            names: StreamNames::default(),
             ready: VecDeque::new(),
             active: 0,
-            cache: VecDeque::new(),
-            cached_bytes: 0,
+            cache: BTreeMap::new(),
             cache_limit,
             stats: VirtualTransferStats::default(),
         }
@@ -611,7 +610,7 @@ impl VirtualPageStream {
 
     #[cfg(test)]
     pub fn cached_bytes(&self) -> usize {
-        self.cached_bytes
+        self.book.cached() as usize
     }
 
     #[cfg(test)]
@@ -621,7 +620,7 @@ impl VirtualPageStream {
 
     #[cfg(test)]
     pub fn is_failed(&self, file: &str) -> bool {
-        self.failed.contains(file)
+        self.book.attempts(self.names.find(file)) > 0
     }
 
     /// Fence all in-flight work and drop cached/pending/failed pages. Called on
@@ -629,11 +628,10 @@ impl VirtualPageStream {
     /// can never receive stale tiles from a previous build.
     pub fn reset(&mut self) -> u64 {
         self.generation += 1;
-        self.pending.clear();
-        self.failed.clear();
+        self.book = StreamBook::new(self.cache_limit as u64);
+        self.names = StreamNames::default();
         self.ready.clear();
         self.cache.clear();
-        self.cached_bytes = 0;
         self.stats.cache_resets += 1;
         self.generation
     }
@@ -652,49 +650,48 @@ impl VirtualPageStream {
         y: u32,
     ) -> Option<(String, String)> {
         let file = Self::page_file(slot, level, x, y);
-        if self.pending.contains(&file) || self.failed.contains(&file) {
+        let id = self.names.key(&mut self.book, &file);
+        if self.book.pending(id) || self.book.attempts(id) > 0 {
             return None;
         }
         let full = format!("{level_prefix}{file}");
         if !bundle.has(&full) {
-            self.failed.insert(file);
+            self.book.reject(id);
             self.stats.failed += 1;
             return None;
         }
         Some((file, full))
     }
 
-    pub fn cache_get(&mut self, key: &str) -> Option<Vec<u8>> {
-        let pos = self.cache.iter().position(|(k, _)| k == key)?;
-        let (k, bytes) = self.cache.remove(pos)?;
-        let copy = bytes.clone();
-        self.cache.push_back((k, bytes));
+    // The decoder borrows a shared immutable file. Its worker can outlive
+    // the cache entry without making a second compressed-page allocation.
+    fn cache_reference(&mut self, key: &str) -> Option<Arc<Vec<u8>>> {
+        let id = self.names.find(key);
+        if !self.book.touch(id) {
+            return None;
+        }
         self.stats.hits += 1;
-        Some(copy)
+        self.cache.get(&id).cloned()
     }
 
     pub fn cache_store(&mut self, key: String, bytes: Vec<u8>) {
-        if self.cache_limit == 0 || bytes.len() > self.cache_limit {
+        let id = self.names.key(&mut self.book, &key);
+        let Ok(cost) = u32::try_from(bytes.len()) else { return };
+        if !self.book.store(id, cost) {
             return;
         }
-        if let Some(pos) = self.cache.iter().position(|(k, _)| k == &key) {
-            if let Some((_, old)) = self.cache.remove(pos) {
-                self.cached_bytes = self.cached_bytes.saturating_sub(old.len());
-            }
+        loop {
+            let old = self.book.evicted();
+            if old == 0 { break; }
+            self.cache.remove(&old);
         }
-        while self.cached_bytes + bytes.len() > self.cache_limit {
-            let Some((_, evicted)) = self.cache.pop_front() else {
-                break;
-            };
-            self.cached_bytes = self.cached_bytes.saturating_sub(evicted.len());
-        }
-        self.cached_bytes += bytes.len();
-        self.stats.peak_cached = self.stats.peak_cached.max(self.cached_bytes);
-        self.cache.push_back((key, bytes));
+        self.cache.insert(id, Arc::new(bytes));
+        self.stats.peak_cached = self.stats.peak_cached.max(self.book.cached() as usize);
     }
 
     pub fn begin_job(&mut self, file: String) -> u64 {
-        self.pending.insert(file);
+        let id = self.names.key(&mut self.book, &file);
+        self.book.begin(id);
         self.active += 1;
         self.stats.requested += 1;
         self.generation
@@ -717,6 +714,7 @@ impl VirtualPageStream {
             self.stats.dropped_stale += 1;
             return None;
         }
+        let id = self.names.find(&file);
         match result {
             Ok(packet) => {
                 if let Some(raw) = raw_bytes {
@@ -724,13 +722,13 @@ impl VirtualPageStream {
                     self.stats.fetched_bytes += raw.len() as u64;
                     self.cache_store(cache_key, raw);
                 }
+                self.book.queue(id);
                 self.stats.decoded += 1;
                 self.ready.push_back((slot, file, packet));
                 None
             }
             Err(e) => {
-                self.pending.remove(&file);
-                self.failed.insert(file);
+                self.book.reject(id);
                 self.stats.failed += 1;
                 Some(e)
             }
@@ -739,7 +737,7 @@ impl VirtualPageStream {
 
     pub fn take_ready(&mut self) -> Option<(u32, String, Vec<u8>)> {
         let (slot, file, packet) = self.ready.pop_front()?;
-        self.pending.remove(&file);
+        self.book.finish(self.names.find(&file));
         Some((slot, file, packet))
     }
 
@@ -750,8 +748,8 @@ impl VirtualPageStream {
     /// Record a GPU upload failure so the renderer does not request the same
     /// broken page on every subsequent frame.
     pub fn mark_apply_failed(&mut self, file: String) {
-        self.pending.remove(&file);
-        self.failed.insert(file);
+        let id = self.names.key(&mut self.book, &file);
+        self.book.reject(id);
         self.stats.failed += 1;
     }
 
@@ -767,12 +765,12 @@ impl VirtualPageStream {
             "droppedStale": self.stats.dropped_stale,
             "cacheResets": self.stats.cache_resets,
             "peakCached": self.stats.peak_cached,
-            "cachedBytes": self.cached_bytes,
+            "cachedBytes": self.book.cached(),
             "cachedPages": self.cache.len(),
             "limit": self.cache_limit,
             "active": self.active,
             "ready": self.ready.len(),
-            "failedPages": self.failed.len(),
+            "failedPages": self.book.failed(),
         })
     }
 }
@@ -780,175 +778,19 @@ impl VirtualPageStream {
 /// Bounded LRU cache capacity (pages) for verified per-page cell bundles.
 const STREAM_BUNDLE_CACHE_PAGES: usize = 32;
 
-fn sha256_hex_bytes(data: &[u8]) -> String {
-    use std::fmt::Write;
-    Sha256::digest(data)
-        .iter()
-        .fold(String::with_capacity(64), |mut s, b| {
-            let _ = write!(s, "{b:02x}");
-            s
-        })
-}
-
-fn parse_stream_cell_key(key: &str) -> Option<(String, [i32; 2], i32, String)> {
-    let stem = key.strip_prefix("stream/cells/")?.strip_suffix(".json")?;
-    let rest = stem.strip_prefix('c')?;
-    let mut parts = rest.split('_');
-    let x = parts.next()?.parse::<i32>().ok()?;
-    let y = parts.next()?.parse::<i32>().ok()?;
-    let z = parts.next()?.parse::<i32>().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let page = [x.div_euclid(16), z.div_euclid(16)];
-    let page_name = format!("p{}_{}_{}", page[0], y, page[1]);
-    Some((stem.to_string(), page, y, page_name))
-}
-
-fn parse_stream_page_key(key: &str) -> Option<String> {
-    let stem = key.strip_prefix("stream/pages/")?.strip_suffix(".json")?;
-    stem.starts_with('p').then(|| stem.to_string())
-}
-
-/// Extract exact UTF-8 byte slices of each direct entry inside the top-level
-/// `"cells"` object of a page bundle JSON, matching the exporter's SHA-256 bytes.
-fn extract_bundle_cell_slices(bytes: &[u8]) -> Option<BTreeMap<String, Vec<u8>>> {
-    let skip_ws = |mut i: usize| -> usize {
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
-            i += 1;
-        }
-        i
-    };
-    let read_string = |start: usize| -> Option<(String, usize)> {
-        if bytes.get(start) != Some(&b'"') {
-            return None;
-        }
-        let mut i = start + 1;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'\\' => i += 2,
-                b'"' => {
-                    let s: String = serde_json::from_slice(&bytes[start..=i]).ok()?;
-                    return Some((s, i + 1));
-                }
-                _ => i += 1,
-            }
-        }
-        None
-    };
-    let skip_value = |start: usize| -> Option<usize> {
-        let mut i = skip_ws(start);
-        match *bytes.get(i)? {
-            b'{' | b'[' => {
-                let mut depth = 0usize;
-                let mut in_str = false;
-                while i < bytes.len() {
-                    let b = bytes[i];
-                    if in_str {
-                        if b == b'\\' {
-                            i += 2;
-                            continue;
-                        }
-                        if b == b'"' {
-                            in_str = false;
-                        }
-                    } else {
-                        match b {
-                            b'"' => in_str = true,
-                            b'{' | b'[' => depth += 1,
-                            b'}' | b']' => {
-                                depth = depth.checked_sub(1)?;
-                                if depth == 0 {
-                                    return Some(i + 1);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    i += 1;
-                }
-                None
-            }
-            b'"' => read_string(i).map(|(_, end)| end),
-            _ => {
-                while i < bytes.len()
-                    && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
-                {
-                    i += 1;
-                }
-                Some(i)
-            }
-        }
-    };
-    let mut i = skip_ws(0);
-    if bytes.get(i) != Some(&b'{') {
-        return None;
-    }
-    i = skip_ws(i + 1);
-    while i < bytes.len() && bytes[i] != b'}' {
-        let (key, next) = read_string(i)?;
-        i = skip_ws(next);
-        if bytes.get(i) != Some(&b':') {
-            return None;
-        }
-        i = skip_ws(i + 1);
-        if key == "cells" {
-            if bytes.get(i) != Some(&b'{') {
-                return None;
-            }
-            i = skip_ws(i + 1);
-            let mut out = BTreeMap::new();
-            while i < bytes.len() && bytes[i] != b'}' {
-                let (ckey, cnext) = read_string(i)?;
-                i = skip_ws(cnext);
-                if bytes.get(i) != Some(&b':') {
-                    return None;
-                }
-                let val_start = skip_ws(i + 1);
-                let val_end = skip_value(val_start)?;
-                out.insert(ckey, bytes[val_start..val_end].to_vec());
-                i = skip_ws(val_end);
-                if bytes.get(i) == Some(&b',') {
-                    i = skip_ws(i + 1);
-                } else {
-                    break;
-                }
-            }
-            return Some(out);
-        }
-        i = skip_ws(skip_value(i)?);
-        if bytes.get(i) == Some(&b',') {
-            i = skip_ws(i + 1);
-        } else {
-            break;
-        }
-    }
-    None
-}
-
-struct CachedPageManifest {
-    page_bytes: u64,
-    page_sha256: String,
-    bundle: Option<(String, u64, String)>,
-    cells: BTreeMap<String, (u64, String)>,
-}
-
-struct CachedPageBundle {
-    page: [i32; 2],
-    y: i32,
-    slices: BTreeMap<String, Vec<u8>>,
-}
-
 enum StreamJobKind {
     InlineCell,
     Page,
-    Manifest(String),
+    Manifest,
     Bundle(String),
 }
 
 trait CellSink {
     fn cell_wants(&mut self) -> Value;
     fn cell_data(&mut self, text: &str) -> Res<()>;
+    fn cell_restore(&mut self, archive: &StreamArchive, page: &str, key: &str) -> bool {
+        archive.envelope(page, key).is_some_and(|text| self.cell_data(&text).is_ok())
+    }
 }
 
 struct RendererCellSink<'a> {
@@ -967,6 +809,9 @@ impl CellSink for RendererCellSink<'_> {
     fn cell_data(&mut self, text: &str) -> Res<()> {
         self.renderer.cell_data(text)
     }
+    fn cell_restore(&mut self, archive: &StreamArchive, page: &str, key: &str) -> bool {
+        self.renderer.cell_restore(archive, page, key)
+    }
 }
 
 /// Streamed-world catalogue page, paged manifest, per-page bundle and inline
@@ -978,12 +823,11 @@ pub struct StreamedCellFeed {
     pub frame: u64,
     mode: Option<String>,
     bundle_cache_limit: usize,
-    flight: BTreeSet<String>,
-    queued: BTreeSet<String>,
-    ready: VecDeque<(String, String, bool)>,
-    failed: BTreeMap<String, u32>,
-    manifests: BTreeMap<String, CachedPageManifest>,
-    bundles: VecDeque<(String, CachedPageBundle)>,
+    book: StreamBook,
+    names: StreamNames,
+    archive: StreamArchive,
+    bundle_names: BTreeMap<u32, String>,
+    ready: VecDeque<(String, Vec<u8>, bool)>,
     bytes: u64,
     installed: u64,
     manifests_loaded: u64,
@@ -1005,12 +849,11 @@ impl StreamedCellFeed {
             frame: 0,
             mode,
             bundle_cache_limit: STREAM_BUNDLE_CACHE_PAGES,
-            flight: BTreeSet::new(),
-            queued: BTreeSet::new(),
+            book: StreamBook::new(STREAM_BUNDLE_CACHE_PAGES as u64),
+            names: StreamNames::default(),
+            archive: StreamArchive::new(),
+            bundle_names: BTreeMap::new(),
             ready: VecDeque::new(),
-            failed: BTreeMap::new(),
-            manifests: BTreeMap::new(),
-            bundles: VecDeque::new(),
             bytes: 0,
             installed: 0,
             manifests_loaded: 0,
@@ -1021,47 +864,13 @@ impl StreamedCellFeed {
         }
     }
 
-    fn record_failure(&mut self, key: String) {
-        *self.failed.entry(key).or_default() += 1;
-    }
-
-    fn enqueue(&mut self, key: String, payload: String, count_install: bool) {
-        if self.queued.insert(key.clone()) {
-            self.ready.push_back((key, payload, count_install));
-        }
-    }
-
-    fn get_bundle_mut(&mut self, page_name: &str) -> Option<&CachedPageBundle> {
-        let pos = self.bundles.iter().position(|(k, _)| k == page_name)?;
-        if let Some(entry) = self.bundles.remove(pos) {
-            self.bundles.push_back(entry);
-        }
-        self.bundles.back().map(|(_, b)| b)
-    }
-
-    fn cache_bundle(&mut self, page_name: String, entry: CachedPageBundle) {
-        if let Some(pos) = self.bundles.iter().position(|(k, _)| k == &page_name) {
-            self.bundles.remove(pos);
-        }
-        while self.bundles.len() >= self.bundle_cache_limit {
-            self.bundles.pop_front();
-        }
-        self.bundles.push_back((page_name, entry));
-    }
-
-    fn uses_paged(&self, bundle: &Bundle, want: &Value, cell_key: &str, page_name: &str) -> bool {
-        if self.mode.as_deref() == Some("paged") || want["mode"].as_str() == Some("paged") {
-            return true;
-        }
-        let bkey = format!("stream/bundles/{page_name}.json");
-        !bundle.has(cell_key) && bundle.has(&bkey)
-    }
+    fn attempts(&self, key: &str) -> u32 { self.book.attempts(self.names.find(key)) }
 
     fn spawn_job(&mut self, bundle: &Bundle, key: String, kind: StreamJobKind) {
         let Ok((reader, name, pin)) = bundle.job(&key) else {
+            self.book.reject(self.names.find(&key));
             return;
         };
-        self.flight.insert(key);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let result = reader.read(&name, &pin);
@@ -1069,158 +878,32 @@ impl StreamedCellFeed {
         });
     }
 
-    fn handle_manifest_bytes(&mut self, key: &str, page_name: &str, bytes: &[u8]) -> Res<()> {
-        let raw = std::str::from_utf8(bytes).map_err(|_| "invalid utf8 manifest".to_string())?;
-        let v: Value = serde_json::from_str(raw).map_err(|e| format!("invalid manifest: {e}"))?;
-        let expected_bundle = format!("stream/bundles/{page_name}.json");
-        if v["version"] != 1 || v["name"].as_str() != Some(page_name) {
-            return Err("invalid page manifest header".into());
-        }
-        let pf = &v["pageFile"];
-        let (Some(page_bytes), Some(page_sha256)) =
-            (pf["bytes"].as_u64(), pf["sha256"].as_str().map(String::from))
-        else {
-            return Err("page manifest missing pageFile digest".into());
-        };
-        let bundle_meta = if v["mode"].as_str() == Some("paged") {
-            let b = &v["bundle"];
-            let (Some(path), Some(bb), Some(bsha)) = (
-                b["path"].as_str().map(String::from),
-                b["bytes"].as_u64(),
-                b["sha256"].as_str().map(String::from),
-            ) else {
-                return Err("paged manifest missing bundle digest".into());
-            };
-            if path != expected_bundle {
-                return Err("paged manifest bundle path mismatch".into());
-            }
-            Some((path, bb, bsha))
-        } else {
-            None
-        };
-        let cells_obj = v["cells"].as_object().ok_or("page manifest missing cells")?;
-        let mut cells = BTreeMap::new();
-        for (ck, meta) in cells_obj {
-            if let (Some(cb), Some(csha)) = (meta["bytes"].as_u64(), meta["sha256"].as_str()) {
-                cells.insert(ck.clone(), (cb, csha.to_string()));
-            }
-        }
-        self.manifests.insert(
-            page_name.to_string(),
-            CachedPageManifest {
-                page_bytes,
-                page_sha256,
-                bundle: bundle_meta,
-                cells,
-            },
-        );
-        self.manifests_loaded += 1;
-        self.enqueue(key.to_string(), raw.to_string(), false);
-        Ok(())
-    }
-
-    fn handle_bundle_bytes(&mut self, page_name: &str, bytes: &[u8]) -> Res<()> {
-        let Some(manifest) = self.manifests.get(page_name) else {
-            return Err("missing page manifest for bundle".into());
-        };
-        let Some((_, exp_bytes, ref exp_sha)) = manifest.bundle else {
-            return Err("manifest has no bundle entry".into());
-        };
-        if bytes.len() as u64 != exp_bytes || sha256_hex_bytes(bytes) != *exp_sha {
-            return Err(format!("streamed bundle {page_name} failed digest verification"));
-        }
-        let v: Value =
-            serde_json::from_slice(bytes).map_err(|e| format!("invalid bundle json: {e}"))?;
-        let page_arr = v["page"].as_array().ok_or("bundle missing page coords")?;
-        if v["version"] != 1 || v["name"].as_str() != Some(page_name) || page_arr.len() != 2 {
-            return Err("invalid bundle header".into());
-        }
-        let px = page_arr[0].as_i64().ok_or("invalid bundle page x")? as i32;
-        let pz = page_arr[1].as_i64().ok_or("invalid bundle page z")? as i32;
-        let y = v["y"].as_i64().unwrap_or(0) as i32;
-        let slices = extract_bundle_cell_slices(bytes)
-            .filter(|s| !s.is_empty())
-            .ok_or("empty or malformed bundle cells map")?;
-        self.cache_bundle(page_name.to_string(), CachedPageBundle { page: [px, pz], y, slices });
-        self.bundles_loaded += 1;
-        Ok(())
-    }
-
-    fn unpack_cell_from_bundle(&mut self, key: &str, cell_id: &str, page_name: &str) {
-        let Some((exp_bytes, exp_sha)) = self
-            .manifests
-            .get(page_name)
-            .and_then(|m| m.cells.get(cell_id))
-            .cloned()
-        else {
-            self.record_failure(key.to_string());
-            return;
-        };
-        let Some((page, y, slice)) = self.get_bundle_mut(page_name).and_then(|b| {
-            b.slices
-                .get(cell_id)
-                .map(|s| (b.page, b.y, s.clone()))
-        }) else {
-            self.record_failure(key.to_string());
-            return;
-        };
-        if slice.len() as u64 != exp_bytes || sha256_hex_bytes(&slice) != exp_sha {
-            self.record_failure(key.to_string());
-            return;
-        }
-        let Ok(cell_raw) = String::from_utf8(slice) else {
-            self.record_failure(key.to_string());
-            return;
-        };
-        let envelope = format!(
-            "{{\"version\":1,\"partial\":true,\"page\":[{},{}],\"y\":{},\"name\":{},\"cells\":{{{}:{}}}}}",
-            page[0],
-            page[1],
-            y,
-            json!(page_name),
-            json!(cell_id),
-            cell_raw
-        );
-        self.enqueue(key.to_string(), envelope, true);
-    }
-
     fn collect(&mut self, (key, kind, result): (String, StreamJobKind, Res<Vec<u8>>)) {
-        self.flight.remove(&key);
-        let bytes = match result {
-            Ok(b) => {
-                self.bytes += b.len() as u64;
-                b
-            }
-            Err(_) => return self.record_failure(key),
+        let id = self.names.find(&key);
+        if !self.book.pending(id) { return; }
+        let Ok(bytes) = result else {
+            self.book.reject(id);
+            return;
         };
-        match kind {
-            StreamJobKind::Manifest(page_name) => {
-                if self.handle_manifest_bytes(&key, &page_name, &bytes).is_err() {
-                    self.record_failure(key);
+        self.bytes += bytes.len() as u64;
+        if let StreamJobKind::Bundle(page) = kind {
+            if !self.archive.bundle(&page, bytes) || !self.book.store(id, 1) {
+                self.book.reject(id);
+                return;
+            }
+            self.book.finish(id);
+            self.bundle_names.insert(id, page);
+            loop {
+                let old = self.book.evicted();
+                if old == 0 { break; }
+                if let Some(name) = self.bundle_names.remove(&old) {
+                    self.archive.discard(&name);
                 }
             }
-            StreamJobKind::Bundle(page_name) => {
-                if self.handle_bundle_bytes(&page_name, &bytes).is_err() {
-                    self.record_failure(key);
-                }
-            }
-            StreamJobKind::Page => {
-                if let Some(pname) = parse_stream_page_key(&key)
-                    && let Some(m) = self.manifests.get(&pname)
-                    && (bytes.len() as u64 != m.page_bytes
-                        || sha256_hex_bytes(&bytes) != m.page_sha256)
-                {
-                    return self.record_failure(key);
-                }
-                match String::from_utf8(bytes) {
-                    Ok(text) => self.enqueue(key, text, true),
-                    Err(_) => self.record_failure(key),
-                }
-            }
-            StreamJobKind::InlineCell => match String::from_utf8(bytes) {
-                Ok(text) => self.enqueue(key, text, true),
-                Err(_) => self.record_failure(key),
-            },
+            debug_assert!(self.bundle_names.len() <= self.bundle_cache_limit);
+            self.bundles_loaded += 1;
+        } else if self.book.queue(id) {
+            self.ready.push_back((key, bytes, matches!(kind, StreamJobKind::Manifest)));
         }
     }
 
@@ -1228,15 +911,18 @@ impl StreamedCellFeed {
         while let Ok(job) = self.rx.try_recv() {
             self.collect(job);
         }
-        while let Some((key, payload, count_install)) = self.ready.pop_front() {
-            self.queued.remove(&key);
-            match sink.cell_data(&payload) {
-                Ok(()) => {
-                    if count_install {
-                        self.installed += 1;
-                    }
-                }
-                Err(_) => self.record_failure(key),
+        while let Some((key, bytes, manifest)) = self.ready.pop_front() {
+            let id = self.names.find(&key);
+            if !self.archive.accept(&key, &bytes)
+                || !std::str::from_utf8(&bytes).is_ok_and(|text| sink.cell_data(text).is_ok())
+            {
+                self.book.reject(id);
+            } else if manifest {
+                self.book.publish(id);
+                self.manifests_loaded += 1;
+            } else {
+                self.book.finish(id);
+                self.installed += 1;
             }
         }
     }
@@ -1246,81 +932,51 @@ impl StreamedCellFeed {
         let frame = self.frame;
         self.frame += 1;
         if frame % self.every == 0 {
-            let want = sink.cell_wants();
-            self.request(bundle, want);
+            self.request(bundle, sink);
         }
     }
 
-    /// Ask for what is missing, a few files at a time. Returns how many cells
-    /// and pages that is.
-    fn request(&mut self, bundle: &Bundle, want: Value) -> usize {
-        if want.is_null() {
-            return 0;
-        }
-        let names = |field: &str| -> Vec<String> {
-            want[field]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        };
-        let want_cells = names("cells");
-        let want_pages = names("pages");
-        let missing = want_cells.len() + want_pages.len();
-        self.stats = Some(want.clone());
-
-        for key in want_cells {
-            if self.queued.contains(&key) || self.failed.get(&key).is_some_and(|n| *n >= 3) {
-                continue;
-            }
-            if let Some((cell_id, _, _, page_name)) = parse_stream_cell_key(&key)
-                && self.uses_paged(bundle, &want, &key, &page_name)
-            {
-                let mkey = format!("stream/manifests/{page_name}.json");
-                let bkey = format!("stream/bundles/{page_name}.json");
-                if !self.manifests.contains_key(&page_name) {
-                    if self.flight.len() < self.limit
-                        && !self.flight.contains(&mkey)
-                        && !self.failed.get(&mkey).is_some_and(|n| *n >= 3)
-                    {
-                        self.spawn_job(bundle, mkey, StreamJobKind::Manifest(page_name));
+    /// The IO host owns threads and buffers. The shared book owns the
+    /// priority decisions, in-flight suppression, retries and evictions.
+    fn request(&mut self, bundle: &Bundle, sink: &mut dyn CellSink) -> usize {
+        let want = sink.cell_wants();
+        if want.is_null() { return 0; }
+        let paged = self.mode.as_deref() == Some("paged") || want["mode"].as_str() == Some("paged");
+        let mut missing = 0;
+        let mut restored = Vec::new();
+        for key in want["cells"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            missing += 1;
+            let id = self.names.key(&mut self.book, key);
+            let (cell, page) = StreamArchive::address(key).unwrap_or_default();
+            let mk = format!("stream/manifests/{page}.json");
+            let bk = format!("stream/bundles/{page}.json");
+            let m = if bundle.has(&mk) { self.names.key(&mut self.book, &mk) } else { 0 };
+            let b = if bundle.has(&bk) { self.names.key(&mut self.book, &bk) } else { 0 };
+            match self.book.cell(id, self.limit as u32, bundle.has(key), !page.is_empty(), paged, m, b) {
+                2 => self.spawn_job(bundle, key.to_owned(), StreamJobKind::InlineCell),
+                3 => self.spawn_job(bundle, mk, StreamJobKind::Manifest),
+                4 => self.spawn_job(bundle, bk, StreamJobKind::Bundle(page)),
+                5 => {
+                    if sink.cell_restore(&self.archive, &page, cell) {
+                        restored.push(id);
+                        self.installed += 1;
+                        missing -= 1;
+                    } else {
+                        self.book.reject(id);
                     }
-                    continue;
                 }
-                if !self.bundles.iter().any(|(k, _)| k == &page_name) {
-                    if self.flight.len() < self.limit
-                        && !self.flight.contains(&bkey)
-                        && !self.failed.get(&bkey).is_some_and(|n| *n >= 3)
-                    {
-                        self.spawn_job(bundle, bkey, StreamJobKind::Bundle(page_name));
-                    }
-                    continue;
-                }
-                self.unpack_cell_from_bundle(&key, &cell_id, &page_name);
-            } else {
-                if self.flight.len() >= self.limit {
-                    break;
-                }
-                if self.flight.contains(&key) {
-                    continue;
-                }
-                self.spawn_job(bundle, key, StreamJobKind::InlineCell);
+                _ => {}
             }
         }
-
-        for key in want_pages {
-            if self.flight.len() >= self.limit {
-                break;
+        for id in restored { self.book.finish(id); }
+        for key in want["pages"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            missing += 1;
+            let id = self.names.key(&mut self.book, key);
+            if self.book.page(id, self.limit as u32, bundle.has(key)) == 2 {
+                self.spawn_job(bundle, key.to_owned(), StreamJobKind::Page);
             }
-            if self.flight.contains(&key)
-                || self.queued.contains(&key)
-                || self.failed.get(&key).is_some_and(|n| *n >= 3)
-            {
-                continue;
-            }
-            self.spawn_job(bundle, key, StreamJobKind::Page);
         }
+        self.stats = Some(want);
         missing
     }
 
@@ -1357,9 +1013,8 @@ impl StreamedCellFeed {
         loop {
             step()?;
             self.install(sink);
-            let want = sink.cell_wants();
-            let missing = self.request(bundle, want);
-            let idle = self.flight.is_empty() && self.ready.is_empty();
+            let missing = self.request(bundle, sink);
+            let idle = self.book.loading() == 0 && self.ready.is_empty();
             if missing == 0 || idle || start.elapsed() >= limit {
                 return Ok(missing);
             }
@@ -1375,18 +1030,23 @@ impl StreamedCellFeed {
     /// failed for good is not.
     fn waiting(&self) -> bool {
         let Some(want) = &self.stats else { return true };
-        let lost = |key: &str| self.failed.get(key).is_some_and(|n| *n >= 3);
+        let lost = |key: &str| {
+            self.attempts(key) >= 3 || StreamArchive::address(key).is_some_and(|(_, page)| {
+                self.attempts(&format!("stream/manifests/{page}.json")) >= 3
+                    || self.attempts(&format!("stream/bundles/{page}.json")) >= 3
+            })
+        };
         let names = |field: &str| want[field].as_array().into_iter().flatten().filter_map(Value::as_str);
-        !self.flight.is_empty() || !self.ready.is_empty() || names("cells").chain(names("pages")).any(|key| !lost(key))
+        self.book.loading() > 0 || !self.ready.is_empty() || names("cells").chain(names("pages")).any(|key| !lost(key))
     }
 
     pub fn report(&self) -> Value {
         let mut out = json!({
             "phase": "cells",
-            "inFlight": self.flight.len(),
+            "inFlight": self.book.loading(),
             "installed": self.installed,
             "bytes": self.bytes,
-            "failed": self.failed.len(),
+            "failed": self.book.failed(),
             "manifestsLoaded": self.manifests_loaded,
             "bundlesLoaded": self.bundles_loaded,
         });
@@ -2977,7 +2637,7 @@ impl Runtime {
         mask: u32,
         format: u32,
     ) {
-        let cached = self.virtual_pages.cache_get(&full_name);
+        let cached = self.virtual_pages.cache_reference(&full_name);
         let from_cache = cached.is_some();
         let vgen = self.virtual_pages.begin_job(file.clone());
         let tx = self.tx.clone();
@@ -4369,6 +4029,7 @@ impl Runtime {
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+    use std::collections::BTreeSet;
     use std::path::PathBuf;
 
     const LAYERS: [(u32, u32, u32, bool); 3] = [
@@ -4633,7 +4294,7 @@ mod tests {
             );
             assert_eq!(stream.cached_bytes(), limit);
             assert_eq!(stream.cached_pages(), usize::from(limit > 0));
-            assert!(stream.cache_get(&file).is_none());
+            assert!(stream.cache_reference(&file).is_none());
             assert_eq!(stream.take_ready(), Some((3, file, vec![19])));
             assert!(stream.take_ready().is_none());
             assert_eq!(stream.stats.fetched, 1);
@@ -4682,9 +4343,15 @@ mod tests {
         }
         assert_eq!(vt.cached_bytes(), 200);
         assert_eq!(vt.cached_pages(), 2);
-        assert!(vt.cache_get(&k0).is_none(), "oldest page should have been evicted");
-        assert_eq!(vt.cache_get("materials/3-v0-1-0.mat").unwrap(), vec![2u8; 100]);
+        assert!(vt.cache_reference(&k0).is_none(), "oldest page should have been evicted");
+        let a = vt.cache_reference("materials/3-v0-1-0.mat").unwrap();
+        assert_eq!(a.as_slice(), &[2u8; 100]);
         assert_eq!(vt.stats.hits, 1);
+        let b = vt.cache_reference("materials/3-v0-1-0.mat").unwrap();
+        assert!(Arc::ptr_eq(&a, &b), "decoder shares the original page");
+        vt.cache_store("too-large".into(), vec![0; 251]);
+        assert_eq!(vt.cached_bytes(), 200);
+        assert_eq!(vt.cached_pages(), 2);
 
         // GPU apply failure marks page failed so it is not re-requested endlessly.
         let (f1, k1) = vt.resolve_request(&bundle_a, "", 3, 0, 1, 0).unwrap();
@@ -5250,7 +4917,7 @@ mod tests {
         until(|| {
             feed_bad.tick_sink(&bundle_bad, &mut sink_bad);
             sink_bad.installed_cells.contains("stream/cells/c0_0_0.json")
-                && feed_bad.failed.get("stream/cells/c1_0_0.json") >= Some(&3)
+                && feed_bad.attempts("stream/cells/c1_0_0.json") >= 3
         });
         // It has given up on the cell, so nothing more may come.
         for _ in 0..8 {
@@ -5259,7 +4926,7 @@ mod tests {
         }
         assert!(sink_bad.installed_cells.contains("stream/cells/c0_0_0.json"));
         assert!(!sink_bad.installed_cells.contains("stream/cells/c1_0_0.json"));
-        assert_eq!(feed_bad.failed.get("stream/cells/c1_0_0.json"), Some(&3));
+        assert_eq!(feed_bad.attempts("stream/cells/c1_0_0.json"), 3);
         assert!(feed_bad.report()["failed"].as_u64().unwrap() >= 1);
         // A capture ends its wait too, and counts what is missing.
         sink_bad.installed_cells.clear();

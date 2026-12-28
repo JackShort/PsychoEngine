@@ -28,8 +28,10 @@ if [ "${PE_WEB_THREADS:-}" = 1 ]; then
   tool=cargo-web-threads
   out="$out-threaded"
   target="$target/web-threaded"
-  export CARGO_TARGET_DIR="$target"
 fi
+# The decoder must be independent of the game and its shared memory.
+sh scripts/transfer.sh "$out"
+export CARGO_TARGET_DIR="$target"
 scripts/with-env python3 -B scripts/release_env.py "$tool" build --locked -p player --target wasm32-unknown-unknown --profile "$mode" $extras
 mkdir -p "$out"
 scripts/with-env wasm-bindgen --target web --no-typescript $symbols --out-dir "$out" --out-name player "$target/wasm32-unknown-unknown/$profile/player.wasm"

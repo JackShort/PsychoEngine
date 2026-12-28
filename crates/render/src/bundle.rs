@@ -129,6 +129,8 @@ impl Bundle {
                     only: b["only"] == 1,
                     direct: b["direct"] == 1,
                 }),
+                // A malformed only-sidecar entry must never authorize an ordinary file.
+                _ if b["only"] == 1 => return Err(format!("Unsupported compressed file • {name}")),
                 _ => None,
             };
             files.insert(
@@ -204,21 +206,23 @@ impl Reader {
             _ => self.root.join(name),
         };
         let only = pin.packed.as_ref().is_some_and(|p| p.only);
-        // A static-host export can keep just the standalone Brotli payload.
-        if !only && path.is_file() {
-            let data = fs::read(&path).map_err(|e| format!("Could not load {name} ({e})"))?;
-            checked(name, &data, pin.bytes, &pin.sha256)?;
-            return Ok(data);
-        }
-        let Some(packed) = pin.packed.as_ref().filter(|p| p.direct) else {
-            return Err(if only {
-                format!("Unsupported compressed file • {name}")
-            } else {
-                format!("Could not load {name}")
-            });
+        let direct = pin.packed.as_ref().is_some_and(|p| p.direct);
+        let ordinary = !only && path.is_file();
+        use art::transfer::{source, Source};
+        let packed = match source(only, direct, !ordinary, true) {
+            Source::File if ordinary => {
+                let data = fs::read(&path).map_err(|e| format!("Could not load {name} ({e})"))?;
+                checked(name, &data, pin.bytes, &pin.sha256)?;
+                return Ok(data);
+            }
+            Source::File => return Err(format!("Could not load {name}")),
+            Source::Required | Source::Preferred => pin.packed.as_ref()
+                .ok_or_else(|| format!("Unsupported compressed file • {name}"))?,
+            Source::Unsupported | Source::NoDecoder =>
+                return Err(format!("Unsupported compressed file • {name}")),
         };
         // Desktop builds can carry much larger meshes and textures than the
-        // browser's 64 MiB transfer ceiling; bound local decompression at 4 GiB.
+        // browser's transfer ceiling; bound local decompression at 4 GiB.
         const MAX_DIRECT_DECOMPRESS_BYTES: u64 = 4 * 1024 * 1024 * 1024;
         if pin.bytes == 0 || pin.bytes > MAX_DIRECT_DECOMPRESS_BYTES {
             return Err(format!("Invalid transfer • {name}"));
@@ -320,6 +324,46 @@ mod page_tests {
         assert_eq!(file(0).as_deref(), Some("cave/scenery/foundation.mesh"));
         assert_eq!(file(33), None);
         assert_eq!(super::page_file(&serde_json::Value::Null, "", 1), None);
+    }
+
+    #[test]
+    fn desktop_verifies_both_pins_of_signed_brotli_pages_before_use() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("pe-packed-page-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let wire = [91,255,255,15,64,60,96,108,94,58,126,11,135,236,253,3,40,167,59];
+        let data = b"01234567".repeat(131072);
+        let raw = super::hex(&data);
+        let br = super::hex(&wire);
+        let n = data.len();
+        let read = |sha: &str, compressed: &str, bytes: usize, direct: bool, only: bool| {
+            let metadata = serde_json::json!({"schema":1,"build":"b","files":{"p.mesh":{
+                "bytes":bytes,"sha256":sha,
+                "brotli":{"bytes":19,"sha256":compressed,"direct":u8::from(direct),"only":u8::from(only)}
+            }}});
+            fs::write(root.join("manifest.json"), metadata.to_string()).unwrap();
+            super::Bundle::open(&root)?.read("p.mesh")
+        };
+        fs::write(root.join("p.mesh.br"), wire).unwrap();
+        assert_eq!(read(&raw, &br, n, true, true).unwrap(), data);
+        assert_eq!(read(&raw, &raw, n, true, true).unwrap_err(), "Content has changed • p.mesh.br");
+        assert_eq!(read(&br, &br, n, true, true).unwrap_err(), "Content has changed • p.mesh");
+        assert!(read(&raw, &br, n - 1, true, true).is_err());
+        assert!(read(&raw, &br, n + 1, true, true).is_err());
+        assert_eq!(read(&raw, &br, n, true, false).unwrap(), data);
+        fs::write(root.join("p.mesh"), b"unrelated").unwrap();
+        assert_eq!(read(&raw, &br, n, true, false).unwrap_err(), "Incomplete file • p.mesh");
+        assert_eq!(read(&raw, &br, n, true, true).unwrap(), data);
+        assert_eq!(read(&raw, &br, n, false, true).unwrap_err(), "Unsupported compressed file • p.mesh");
+        fs::write(root.join("p.mesh.br"), b"too short").unwrap();
+        assert_eq!(read(&raw, &br, n, true, true).unwrap_err(), "Incomplete file • p.mesh.br");
+        let malformed = serde_json::json!({"schema":1,"build":"b","files":{"p.mesh":{
+            "bytes":n,"sha256":raw,"brotli":{"direct":1,"only":1}
+        }}});
+        fs::write(root.join("manifest.json"), malformed.to_string()).unwrap();
+        fs::write(root.join("p.mesh"), data).unwrap();
+        assert!(super::Bundle::open(&root).is_err_and(|e| e.contains("Unsupported compressed file")));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

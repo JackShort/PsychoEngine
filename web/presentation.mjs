@@ -81,6 +81,7 @@ export class StreamPolicy {
     this.buffer = new ArrayBuffer(0)
     this.display = JSON.parse(bindings.pe_display_catalog())
   }
+  streamBook(limit) { return new this.e.StreamBook(BigInt(limit)) }
   rows(n, Type = Float64Array) {
     const bytes = n * Type.BYTES_PER_ELEMENT
     if (this.buffer.byteLength < bytes) this.buffer = new ArrayBuffer(bytes)

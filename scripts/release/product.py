@@ -160,7 +160,7 @@ def common(out,source,host,player,installers,public_key,version,fixture):
                 require(rel.parts[0] in {"game.json","game.lock","scenes","scripts","ui","routes","kits"} and
                         p.suffix in {".json",".lock",".psy",".jsx",".css"},"Unexpected template input "+k)
                 write(out/"templates"/name/k,safe_source(project,k).read_bytes())
-    for f in ("player.js","player_bg.wasm"):
+    for f in ("player.js","player_bg.wasm","transfer.wasm"):
         src=safe_source(player,f)
         release_env.verify(src)
         write(out/"target/client"/f,src.read_bytes())
@@ -223,7 +223,7 @@ def product_paths(root):
 
 def allow_common(key):
     if key in {"VERSION","signing-public.pem","build.json","docs/api.json","docs/psychoscript.d.ts",
-        "scripts/install.ps1","scripts/install.sh","package.json","target/client/player_bg.wasm","target/client/player.js","target/client/player.transfer"}:
+        "scripts/install.ps1","scripts/install.sh","package.json","target/client/player_bg.wasm","target/client/player.js","target/client/player.transfer","target/client/transfer.wasm"}:
         return True
     return bool(re.fullmatch(r"templates/blank/(?:game\.(?:json|lock)|(?:scenes|routes|kits|ui|scripts)/[^/]+\.(?:json|psy|jsx|css))",key))
 

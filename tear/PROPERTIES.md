@@ -154,7 +154,7 @@ cargo test --manifest-path tear/Cargo.toml --target-dir target/tear
 #### `web-transfer` (`tear/web/transfer.tear.ts`, `tear/web/`)
 | ID | Property |
 | --- | --- |
-| `M-TRANSFER-1` | `web/transfer.mjs` `unpack(bytes, size)` reproduces standalone RFC 7932 Brotli streams bit-for-bit across qualities `0..11`, postfix/direct settings, and structured/low-entropy/binary/long-distance payloads. |
+| `M-TRANSFER-1` | The compiled `transfer.wasm` reader through `web/transfer.mjs` reproduces standalone RFC 7932 Brotli streams bit-for-bit across qualities `0..11`, postfix/direct settings, and structured/low-entropy/binary/long-distance payloads. |
 | `M-TRANSFER-2` | Truncated streams, wrong declared sizes, trailing garbage, and arbitrary corrupt inputs are rejected cleanly with `'Unsupported game transfer'` (no hangs or silent corruption). |
 
 ---
