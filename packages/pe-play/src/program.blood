@@ -42,6 +42,9 @@ pub trait Game {
 
 /// A program that the engine can also set back.
 pub trait Program {
+    /// Linked games may keep private, non-JSON state. Their reports are for
+    /// inspection and digests. Restore them by replaying input from tick zero.
+    fn recording_only(_p: Self) -> bool { false }
     /// As [[Game.enter]]. After a stop inside of a script the states are gone, until [[Program.back]].
     fn enter(mut p: Self, move l: Lent) -> i64
     /// Why the last call stopped inside of a script, or an empty text.
@@ -201,7 +204,37 @@ pub fn World.enter<S: std.Json + std.Storable>(mut w: World<S>, move l: Lent, h:
         let .Some(s) = w.state else { return refuse(l, "the world script has no state") }
         return give(l, std.json.encode(s), w.streams)
     }
-    if mode == MODE_WHERE { return say_where(l, w.sites) }
+    w.play(move l, h)
+}
+
+/// Run a world whose state stays in the player. Only the game's compact
+/// report travels to the inspector. A report cannot stand in for a save.
+pub fn World.enter_recorded<S: std.Storable>(
+    mut w: World<S>, move l: Lent, start: fn() -> S, step: fn(mut S, mut Frame) -> (), report: fn(S) -> str,
+) -> i64 {
+    if l.call.mode == MODE_ABOUT { return tell_about(l, []) }
+    if l.call.module != 0u32 { return refuse(l, "this linked game has no behavior scripts") }
+    let mode = l.call.mode
+    if mode == MODE_MAKE || mode == MODE_MOVE {
+        if !l.data_text(l.call.state).is_empty() {
+            return refuse(l, "linked games restore from a recording, not a state report")
+        }
+        w.state = .Some(start())
+        w.streams.clear()
+        return 1i64
+    }
+    if mode == MODE_DROP { w.state = .None; return 1i64 }
+    if mode == MODE_GIVE {
+        let .Some(s) = w.state else { return refuse(l, "the linked game has no state") }
+        return give(l, report(s), w.streams)
+    }
+    w.play(move l, WorldHooks {
+        start, step, on_timer: .None, on_message: .None, on_sequence: .None, on_reload: .None, migrate: .None
+    })
+}
+
+priv fn World.play<S: std.Storable>(mut w: World<S>, move l: Lent, h: WorldHooks<S>) -> i64 {
+    if l.call.mode == MODE_WHERE { return say_where(l, w.sites) }
     let taken = std.mem.replace(mut w.state, .None)
     let .Some(state) = move taken else { return refuse(l, "the world script has no state") }
     let streams: Vec<Vec<Stream>> = [std.mem.take(mut w.streams)]

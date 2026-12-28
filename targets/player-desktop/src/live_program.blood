@@ -19,8 +19,12 @@ priv fn desktop_shipped_library(executable: str, stamp: pe_script.NativeGameStam
     .Ok(move file)
 }
 
-priv fn desktop_library(proj: world.Project) -> Result<pe_script.GameLibrary,str>
+priv fn desktop_library(proj: world.Project) -> Result<DesktopProgram,str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let source = proj.scripts.get_cloned(proj.game.rules) ?? ""
+    if pe_linked.accepts(proj, source)? {
+        return .Ok(DesktopProgram { built_in: [pe_linked.Program.new()] })
+    }
     // Report script-plan errors before opening a native library handle.
     let _ = world.ScriptPlan.from_project_full(proj)?
     let _ = proj.initial_state_json()?
@@ -29,11 +33,13 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
         let exe = std.sys.Process.self_path() catch { _ => return .Err("Cannot locate the exported program") }
         if exe.is_empty() { return .Err("Cannot locate the exported program") }
         let file = desktop_shipped_library(exe,stamp,scripts.ship_identity(proj.game.id))?
-        return pe_script.GameLibrary.load(file)
+        let lib = pe_script.GameLibrary.load(file)?
+        return .Ok(DesktopProgram { lib: [move lib] })
     }
     let opts = pe_script.CompileOptions.default(pe_script.script_cache_folder(), proj.game.id, "")
     let built = pe_script.compile_game(opts, scripts)?
-    pe_script.GameLibrary.load(built.path)
+    let lib = pe_script.GameLibrary.load(built.path)?
+    .Ok(DesktopProgram { lib: [move lib] })
 }
 
 /// A reload takes ownership of the old program. Work on an independently
@@ -61,7 +67,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
         .Ok(program) => move program
         .Err(why) => { copy.close(); return .Err(why) }
     }
-    if copy.module.reload<pe_script.GameLibrary,pe_stock.DesktopPluginSet>(
+    if copy.module.reload<DesktopProgram,pe_stock.DesktopPluginSet>(
         next,move lib,mut staged.state.play,mut staged.plugins,
         staged.state.tick,staged.state.player,seed,
     ) is .Err(why) {
@@ -84,6 +90,9 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     let compiled = desktop_project_uses_compiled_pe_frame(proj)
     // Legacy JSON callbacks and pe.Frame have different owner, timer and
     // delivery queues. An ordinary state JSON cannot represent that change.
+    if !session.compiled.is_empty() && session.compiled[0].module.recording_only() {
+        return .Err("restart_required: linked program changes require a rebuilt player")
+    }
     if compiled != !session.compiled.is_empty() {
         return .Err("restart_required: incompatible game script runtimes")
     }

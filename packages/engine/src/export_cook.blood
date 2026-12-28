@@ -3495,6 +3495,11 @@ priv fn build_scripts_manifest_and_orders(
 pub fn cook_project_scripts(p: Project) -> Result<CookedScriptsResult, EngineFault> {
     let game = value_or_empty(p.files, "game.json")
     let together = p.scripts_together(game)
+    // Statically linked worlds share the player's memory on both targets.
+    // Keep their binding in the sealed project, with no second game.wasm.
+    if linked_binding(p.game.rules, p.scripts)? is .Some(_) {
+        return build_scripts_manifest_and_orders(p, true, true, .None, .None)
+    }
     let typed_pe = together
     let glue_opt: Option<str> = if typed_pe {
         match p.scripts_to_compile(game) {
@@ -3519,6 +3524,11 @@ pub fn cook_project_scripts_disk(
 ) -> Result<CookedScriptsResult, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let game = value_or_empty(p.files, "game.json")
     let together = p.scripts_together(game)
+    // Statically linked worlds share the player's memory on both targets.
+    // Keep their binding in the sealed project, with no second game.wasm.
+    if linked_binding(p.game.rules, p.scripts)? is .Some(_) {
+        return build_scripts_manifest_and_orders(p, true, true, .None, .None)
+    }
     let typed_pe = together
     if !typed_pe {
         return cook_project_scripts(p)
@@ -3726,7 +3736,13 @@ pub fn load_web_frontend_from(
 ) -> Result<LoadedWebFrontend, EngineFault> needs { std.sys.Fs } {
     let web_dir = "${engine_home}/web"
     let raw_files = web_client_sources(engine_home, client_dir, threaded)?
-    let wasm_len = match raw_files.get_view("player_bg.wasm") { .Some(bytes) => bytes.len(), .None => 0u64 }
+    let .Some(wasm) = raw_files.get_view("player_bg.wasm") else {
+        return .Err(EngineFault.new("invalid_player", "Missing player_bg.wasm"))
+    }
+    if linked_binding(p.game.rules, p.scripts)? is .Some(binding) {
+        check_linked_player(wasm.view_of(), binding)?
+    }
+    let wasm_len = wasm.len()
     let js_len = match raw_files.get_view("player.js") { .Some(bytes) => bytes.len(), .None => 0u64 }
     let tmpl_name = pack_template_name(p)
     let tmpl_text = std.sys.Fs.read_text("${web_dir}/${tmpl_name}") catch {

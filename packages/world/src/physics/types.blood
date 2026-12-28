@@ -60,20 +60,8 @@ pub fn Shape.clone_shape(s: Shape) -> Shape {
         .Capsule { radius, half_height } => .Capsule { radius, half_height }
         .Cylinder { radius, half_height, center, axis } => .Cylinder { radius, half_height, center, axis }
         .Cone { radius, half_height, center, axis } => .Cone { radius, half_height, center, axis }
-        .Mesh { vertices, triangles } => {
-            let vs = Vec.with_capacity<[f32; 3]>(vertices.len())
-            for i in 0u64..vertices.len() { vs.push(vertices[i]) }
-            let ts = Vec.with_capacity<[u16; 3]>(triangles.len())
-            for i in 0u64..triangles.len() { ts.push(triangles[i]) }
-            .Mesh { vertices: move vs, triangles: move ts }
-        }
-        .Convex { vertices, triangles } => {
-            let vs = Vec.with_capacity<[f32; 3]>(vertices.len())
-            for i in 0u64..vertices.len() { vs.push(vertices[i]) }
-            let ts = Vec.with_capacity<[u16; 3]>(triangles.len())
-            for i in 0u64..triangles.len() { ts.push(triangles[i]) }
-            .Convex { vertices: move vs, triangles: move ts }
-        }
+        .Mesh { vertices, triangles } => .Mesh { vertices: vertices.clone(), triangles: triangles.clone() }
+        .Convex { vertices, triangles } => .Convex { vertices: vertices.clone(), triangles: triangles.clone() }
         .Compound { parts } => {
             let out = Vec.with_capacity<Shape>(parts.len())
             for i in 0u64..parts.len() { out.push(parts[i].clone_shape()) }
@@ -935,6 +923,10 @@ priv fn clone_body_slots(slots: [u32], entries: [BodyEntry]) -> Vec<u32> {
 }
 
 pub struct Physics {
+    // Only actor motion is staged here. The body table keeps its order
+    // throughout that pass, and is queried by the solver after it ends.
+    staging_fixed: bool = false
+    fixed_edits: Vec<bool> = []
     /// Pre-physics requests, consumed by the solver and never included in a snapshot.
     held_pieces: pe_codec.SortedMap<bool> = pe_codec.SortedMap.new<bool>()
     pub config: PhysicsConfig
@@ -1351,7 +1343,14 @@ fn Physics.touch(mut w: Physics, idx: u64, beyond: bool, old: Option<Bounds> = .
     w.entries[idx].wake()
     if fixed && w.has_sleep_groups {
         let bounds = w.entries[idx].footprint(w.config.plane)
-        w.sleep_groups.move_fixed(idx, old, bounds)
+        if w.staging_fixed {
+            if w.fixed_edits.is_empty() {
+                w.fixed_edits = Vec.with_capacity<bool>(w.entries.len())
+                for _ in 0u64..w.entries.len() { w.fixed_edits.push(false) }
+            }
+            w.fixed_edits[idx] = true
+        }
+        w.sleep_groups.move_fixed(idx, old, bounds, w.staging_fixed)
     } else if beyond {
         w.forget_sleep_groups()
     } else if w.has_sleep_groups && !w.sleep_groups.touch_body(idx) {
@@ -2284,7 +2283,19 @@ pub fn Physics.snapshot_json(w: Physics) -> str {
     w.snapshot_json_buf().into_str()
 }
 
-pub fn Physics.clone_physics(w: Physics) -> Physics {
+pub fn Physics.clone_physics(w: Physics) -> Physics { w.copy_physics(true) }
+
+/// A checkpoint for rollback only needs the source shapes. The acceleration
+/// structures can be rebuilt on the exceptional path, without copying all
+/// mesh trees and convex hulls on every successful game step.
+fn Physics.rebuild_shapes(mut w: Physics) {
+    for i in 0u64..w.entries.len() {
+        let built = Built.of_body(w.entries[i].body)
+        w.entries[i].built = move built
+    }
+}
+
+fn Physics.copy_physics(w: Physics, ready: bool) -> Physics {
     let entries = Vec.with_capacity<BodyEntry>(w.entries.len())
     for i in 0u64..w.entries.len() {
         let e = w.entries[i]
@@ -2306,7 +2317,7 @@ pub fn Physics.clone_physics(w: Physics) -> Physics {
             frame_motion: e.frame_motion
             moments: e.moments
             principal: e.principal
-            built: e.built.duplicate()
+            built: if ready { e.built.duplicate() } else { .None }
             owner: match e.owner { .Some(owner) => .Some(owner.clone()), .None => .None }
             cell_owner: e.cell_owner.clone()
             prev_pose: e.prev_pose

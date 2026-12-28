@@ -77,6 +77,72 @@ priv fn project_walk_config(project: world.Project) -> Option<pe_walk.WalkConfig
     .Some(pe_walk.WalkConfig.from_json_value(val)?)
 }
 
+/// Only a complete, unmodified opening scene is interchangeable with the
+/// authored bodies used by standalone plugin validation. Streaming and
+/// inactive pool members can change which colliders belong to that scene.
+priv fn can_share_opening(project: world.Project, physics: world.Physics) -> bool {
+    if physics.is_empty() || (project.game.play is .Some(play) && play.levels is .Some(_)) { return false }
+    let count = 0u64
+    for e in project.scene.entities {
+        let .Some(body) = e.body else { continue }
+        let .Some(index) = physics.find_body_present(e.id) else { return false }
+        if physics.entries[index].pose.enabled != body.enabled { return false }
+        count += 1u64
+    }
+    count == physics.len()
+}
+
+priv fn make_initial_state(
+    project: world.Project, config_json: str, seed: u32, terrain: world.Terrain, init_phys: world.Physics,
+) -> SimState fails { pe_plugin.PluginError } {
+    let cfg = pe_walk.NavConfig.from_json_str(config_json) catch { e => fail nav_refused(e) }
+    let walk_cfg = project_walk_config(project) catch { e => fail nav_refused(e) }
+    let water_y = project.game.environment.water_y
+    let (nav_state, baked_mesh, prof_name) = NavPluginState.from_world_scene(
+        terrain, water_y, walk_cfg, init_phys, cfg, seed, .None,
+    ) catch { e => fail nav_refused(e) }
+    let keeper: Option<pe_walk.MeshKeeper> = match move baked_mesh {
+        .Some(m) => .Some(pe_walk.MeshKeeper.new(move m))
+        .None => .None
+    }
+    SimState {
+        nav: move nav_state
+        walk_config: move walk_cfg
+        keeper: move keeper
+        agents: pe_walk.NavAgents.new()
+        goals: pe_codec.SortedMap.new<pe_walk.Goal>()
+        blocker_refs: Vec.new<Option<world.BodyRef>>()
+        world_terrain: .Some(terrain.clone_terrain())
+        profile_name: prof_name
+        water_y
+        baked_live: false
+    }
+}
+
+/// Called only after the plugin roll has selected navigation.
+pub fn start_on<O: world.PluginServices>(
+    project: world.Project, seed: u32, terrain: world.Terrain, physics: world.Physics, mut issues: Vec<world.Issue>,
+) -> Option<SimState> {
+    if !can_share_opening(project, physics) {
+        return world.start_plugin<SimState, O, Sim<O>>(Sim {}, project, seed, terrain, mut issues)
+    }
+    let id = pe_walk.NAV_PLUGIN_ID
+    let config = project.game.plugin_configs.get_cloned(id) ?? "null"
+    match try make_initial_state(project, config, seed, terrain, physics) {
+        .Ok(state) => .Some(move state)
+        .Err(e) => {
+            issues.push(world.Issue { path: "game.pluginConfigs.${id}", message: "the plugin did not start: ${e}" })
+            .None
+        }
+    }
+}
+
+pub fn SimState.opening_mesh(state: SimState, project: world.Project, terrain: world.Terrain, water_y: f32, physics: world.Physics) -> Option<world.WalkGround> {
+    if !state.baked_live || state.water_y != water_y || !can_share_opening(project, physics) { return .None }
+    let .Some(k) = state.keeper else { return .None }
+    .Some(world.WalkGround.from_baked(k.mesh(), terrain, water_y))
+}
+
 priv fn nav_refused(e: pe_walk.NavError) -> pe_plugin.PluginError {
     .ValidationFailed { reason: e.message.clone() }
 }
@@ -403,29 +469,8 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
     fn start(
         _p: Sim<O>, project: world.Project, config_json: str, seed: u32, terrain: world.Terrain,
     ) -> SimState fails { pe_plugin.PluginError } {
-        let cfg = pe_walk.NavConfig.from_json_str(config_json) catch { e => fail nav_refused(e) }
-        let walk_cfg = project_walk_config(project) catch { e => fail nav_refused(e) }
-        let water_y = project.game.environment.water_y
-        let init_phys = project_initial_physics(project, terrain)?
-        let (nav_state, baked_mesh, prof_name) = NavPluginState.from_world_scene(
-            terrain, water_y, walk_cfg, init_phys, cfg, seed, .None,
-        ) catch { e => fail nav_refused(e) }
-        let keeper: Option<pe_walk.MeshKeeper> = match move baked_mesh {
-            .Some(m) => .Some(pe_walk.MeshKeeper.new(move m))
-            .None => .None
-        }
-        SimState {
-            nav: move nav_state
-            walk_config: move walk_cfg
-            keeper: move keeper
-            agents: pe_walk.NavAgents.new()
-            goals: pe_codec.SortedMap.new<pe_walk.Goal>()
-            blocker_refs: Vec.new<Option<world.BodyRef>>()
-            world_terrain: .Some(terrain.clone_terrain())
-            profile_name: prof_name
-            water_y
-            baked_live: false
-        }
+        let physics = project_initial_physics(project, terrain)?
+        make_initial_state(project, config_json, seed, terrain, physics)?
     }
 
     fn refresh(

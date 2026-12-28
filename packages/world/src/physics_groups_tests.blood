@@ -439,6 +439,34 @@ priv fn resting_wall(x: f32, y: f32, z: f32) -> Body {
     b
 }
 
+test "batched static motion wakes intermediate contacts and publishes final bounds" {
+    let .Ok(w) = resting_row() else { assert false; return }
+    let terrain = Terrain.default()
+    let wall = resting_wall(0.3f32, 0.3f32, 0.3f32)
+    let far = [0.0f32, 0.3f32, -30.0f32]
+    let near = [7.0f32, 0.8f32, 0.0f32]
+    assert w.insert("wall", wall, far, NO_TURN) is .Ok(_)
+    assert w.insert("other", wall, [1.0f32, 0.3f32, -30.0f32], NO_TURN) is .Ok(_)
+    assert stays_equal(mut w, terrain, 1u32, 120u32)
+    assert idle_boxes(w) == 20u64
+    w.begin_actor_motion()
+    assert w.apply("wall", .Teleport { translation: near, rotation: NO_TURN }) is .Ok(_)
+    assert w.apply("wall", .Teleport { translation: far, rotation: NO_TURN }) is .Ok(_)
+    assert w.apply("other", .Enabled { enabled: false }) is .Ok(_)
+    w.end_actor_motion()
+    let (found, at) = w.find_body("box07")
+    assert found && !group_left_out(w, at) && idle_boxes(w) == 19u64
+    let (_, wall_at) = w.find_body("wall")
+    let (_, other_at) = w.find_body("other")
+    let copies = 0u64
+    for item in w.sleep_groups.rest_bvh.items {
+        assert item.entry_idx.to_u64() != other_at
+        if item.entry_idx.to_u64() == wall_at { copies += 1u64 }
+    }
+    assert copies == 1u64
+    assert stays_equal(mut w, terrain, 121u32, 90u32)
+}
+
 test "sparse sleep groups: only a body touching the changed wall wakes" {
     let .Ok(w) = resting_row() else { assert false; return }
     let t = Terrain.default()

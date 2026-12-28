@@ -189,7 +189,7 @@ priv fn route_platform_json() -> str needs { std.sys.Env } {
 /// must replay the same tape through step_compiled_n, so script queries,
 /// commands and plugins execute in the same order as live ticks.
 priv fn desktop_restore_compiled(
-    mut run: world.Run<world.CompiledProgramModule<pe_script.GameLibrary>, pe_stock.DesktopPluginSet>,
+    mut run: world.Run<world.CompiledProgramModule<DesktopProgram>, pe_stock.DesktopPluginSet>,
     text: str,
 ) -> Result<(),str> {
     let rec = match world.read_recording(text) {
@@ -272,6 +272,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw } {
     if !tiles.is_empty() { let _ = run.install_navigation(tiles.view_of()) }
     run.state.player = seat
     run.initial.player = seat
+    let linked = pe_linked.for_play(proj, script_src, true, mut run)?
 
     // Trigger intentional crash test after game initialization (no window, no GPU opened).
     if cli.crash_test is .Some(kind) {
@@ -306,7 +307,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw } {
                     .Ok(r) => r.as_written()
                     .Err(why) => return .Err("route recording invalid: ${why}")
                 }
-                if run.restore(rec) is .Err(why) {
+                if pe_linked.restore(proj, mut run, mut linked, rec) is .Err(why) {
                     return .Err("route restore failed: ${why}")
                 }
                 true
@@ -318,7 +319,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw } {
     if !has_rec {
         for _ in 0u64..ticks {
             if run.state.result is .Some(_) { break }
-            if run.step() is .Err(why) {
+            let step = if linked.is_empty() { run.step() } else { run.step_recorded(mut linked[0]) }
+            if step is .Err(why) {
                 return .Err("route step failed: ${why}")
             }
         }
@@ -337,8 +339,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw } {
     let all_cp_match = true
     for fi in 0u64..3u64 {
         let cp_tick = std.f64.floor(length.to_f64() * fracs[fi]).to_u32()
-        let at = run.seek(cp_tick)?
-        let back = run.seek(length)?
+        let at = pe_linked.seek(proj, mut run, mut linked, cp_tick)?
+        let back = pe_linked.seek(proj, mut run, mut linked, length)?
         let matched = back == digest
         if !matched { all_cp_match = false }
         if fi > 0u64 { cp_jb.push_byte(44u8) }
@@ -353,7 +355,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw } {
     cp_jb.push_byte(93u8)
     let checkpoints_json = cp_jb.into_str()
 
-    let restored = run.restore_text(saved).is_ok() && run.digest() == digest
+    let record = world.read_recording(saved)?
+    let restored = pe_linked.restore(proj, mut run, mut linked, record).is_ok() && run.digest() == digest
     let pass = restored && all_cp_match
     let route_id = opt_str_field(route_val, "id") ?? "inline"
     write_route_report(
@@ -385,7 +388,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe_scri
     let content_dir = locate_content(cli.play)?
     let target = read_live_target(content_dir, std.sys.Env.var("ENGINE_HOME"))?
     let proj = target.reading.project.clone_project()
-    if !desktop_project_uses_compiled_pe_frame(proj) {
+    let source = proj.scripts.get_cloned(proj.game.rules) ?? ""
+    if pe_linked.requested(source) || !desktop_project_uses_compiled_pe_frame(proj) {
         return run_route(cli)
     }
     let game_id = if proj.game.id.is_empty() { "game" } else { proj.game.id.clone() }

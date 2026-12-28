@@ -1,0 +1,158 @@
+/// A private typed state is retained across steps. Replay starts it again
+/// from the opening and can be advanced in chunks.
+namespace world
+
+priv struct TrialState { n: u32 = 0u32, ticks: Vec<u32> = [] }
+@derive(std.Json)
+priv struct TrialLens { eye: [f32; 3], target: [f32; 3], fov: f32, probeTarget: [f32;3], focus: f32 }
+@derive(std.Json)
+priv struct TrialFlight {
+    seconds: f64 = 0.05, velocity: [f64; 3] = [60.0, 0.0, 0.0], hide: bool = true
+    acceleration: [f64; 3] = [0.0,-9.8,0.0], spin: [f64; 3] = [0.0,0.0,4.0]
+}
+@derive(std.Json)
+priv struct TrialCurve {
+    seconds: f64 = 0.1, curve: [[f64; 3];4] = [[1.0,3.0,5.0],[1.0,3.0,7.0],[1.0,3.0,9.0],[1.0,3.0,11.0]]
+    face: str = "camera", offset: [f64;3] = [0.0,0.0,-1.0]
+}
+@derive(std.Json)
+priv struct TrialHold { hold: bool }
+@derive(std.Json)
+priv struct TrialPaint { emission: f32 }
+@derive(std.Json)
+priv struct TrialSlots { hull: TrialPaint }
+@derive(std.Json)
+priv struct TrialLight { lumens: f32 }
+priv fn trial_start() -> TrialState { TrialState {} }
+priv fn trial_step(mut s: TrialState, mut f: pe.Frame) {
+    s.n += 1u32
+    s.ticks.push(f.tick)
+    let y = f.input("moveX")
+    f.set_translation("hero", [s.n.to_f32(), y, 1.0f32])
+    if s.n == 1u32 {
+        f.set_field("shell", "flight", TrialFlight {})
+        f.set_field("shell", "light", TrialLight { lumens: 4500000.0f32 })
+        f.set_field("wing", "flight", TrialCurve {})
+    }
+    let paint = TrialSlots { hull: TrialPaint { emission: s.n.to_f32() } }
+    f.set_field("hero", "materials", paint)
+    if s.n == 2u32 { f.set_field("wing", "flight", TrialHold { hold: true }) }
+    if s.n == 3u32 { f.set_field("wing", "flight", TrialHold { hold: false }) }
+    if !f.has("shell","Emitter") || !f.has("shell","Light") || !f.has("hero","Driver") { f.blame("missing component") }
+    let wall = f.ray_first(pe.Ray { origin:[-5.0f32, 4.0f32, 0.0f32], direction:[0.0f32,-1.0f32,0.0f32], distance:8.0f32, mask:1u32, terrain:false })
+    if wall is .Some(h) {
+        if f.name(h.id()) != "wall" { f.blame("bad wall id") }
+    } else { f.blame("no wall") }
+    f.camera(TrialLens { eye: [s.n.to_f32(), 5.0f32, 3.0f32], target: [0.0f32, y, 0.0f32], fov: 55.0f32, probeTarget: [s.n.to_f32(), 0.5f32, 0.0f32], focus: 2.25f32 })
+    f.sound("shot", pe.Plain {})
+    // Failure after the game has advanced must roll back its private state.
+    if f.input("explode") > 0.0f32 {
+        f.set_field("shell", "materials", paint)
+        f.set_field("hero", "materials", TrialSlots { hull: TrialPaint { emission: 9.0f32 } })
+        f.set_field("wing", "flight", TrialFlight { seconds: 0.0 })
+    }
+    let hit = f.ray_first(pe.Ray { origin:[0.0f32, 2.0f32, 0.0f32], direction:[0.0f32,-1.0f32,0.0f32], distance:8.0f32 })
+    if hit is .None { f.blame("no terrain") }
+    f.event("step", s.n)
+}
+priv fn trial_report(s: TrialState) -> str { "{\"n\":${s.n},\"ticks\":${s.ticks.len()}}" }
+
+
+priv struct RecordedGame { root: pe.World<TrialState> }
+impl pe.Game for RecordedGame {
+    fn enter(mut g: RecordedGame, move l: pe.Lent) -> i64 {
+        g.root.enter_recorded(move l, trial_start, trial_step, trial_report)
+    }
+}
+impl GameFork for RecordedGame {
+    fn fork_game(g: RecordedGame) -> RecordedGame { g.clone() }
+}
+priv fn recorded_guest(p: Project) -> Result<CompiledProgramModule<pe.BuiltIn<RecordedGame>>, str> {
+    let game = pe.BuiltIn.new<RecordedGame>(RecordedGame { root: pe.World.new<TrialState>() })
+    CompiledProgramModule.start<pe.BuiltIn<RecordedGame>>(p, move game, [], 42u32)
+}
+
+priv fn trial_materials(rt: ArcadeRuntime) -> bool {
+    if rt.actor_materials.contains("shell") { return false }
+    let .Some(cur) = rt.actor_materials.get_view("hero") else { return false }
+    let .Some(prev) = rt.previous_actor_materials.get_view("hero") else { return false }
+    let .Some(a) = cur.slots.get_view("hull") else { return false }
+    let .Some(b) = prev.slots.get_view("hull") else { return false }
+    (a.emission ?? 0.0f32) == 4.0f32 && (b.emission ?? 0.0f32) == 3.0f32
+}
+
+priv fn recorded_trip() -> Result<(), str> {
+    let game = r##"{
+        "schema":1,"id":"smoke","name":"Linked","scene":"main","seed":42,"tickLimit":300,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},
+        "play":{"physics":{"gravity":[0,0,0]}}
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,0,0],"fov":50}}},
+            {"id":"shell","name":"Shell","components":{"Transform":{"translation":[1,10,2]},"Driver":{},"Visual":{"kind":"sphere"},"Light":{"color":"#ffffff","lumens":120,"radius":6},"Emitter":{"kind":"smoke","color":"#ff8800","rate":30}}},
+            {"id":"wing","name":"Wing","components":{"Transform":{"translation":[0,1,1]},"Driver":{},"Visual":{"kind":"box"},"Body":{"kind":"kinematic","shape":{"type":"sphere","radius":0.4},"layer":2,"mask":4,"terrain":false}}},
+            {"id":"wall","name":"Wall","components":{"Transform":{"translation":[-5,1,0]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.5,1,1]},"layer":1,"mask":1,"terrain":false}}},
+            {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,0.5,0]},"Visual":{"kind":"sphere"},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"sphere","radius":0.4},"layer":2,"mask":4,"terrain":false}}}
+        ]
+    }"##
+    let source = ""
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene)
+    let _ = texts.scripts.insert("game", source.clone())
+    let reading = read_project_playable(texts)
+    if reading.issues.len() > 0u64 { return .Err(reading.issues[0].message.clone()) }
+    let p = move reading.project
+    let r = Run.start(p, source, VenomScriptModule.for_script(source,"game"), 42u32)?
+    r.simulation = p.program_identity()
+    let m = recorded_guest(p)?
+    let _ = r.input(Command.input("move", 1u32, 0u8, "{\"moveX\":0.75}"))?
+    for i in 1u32..5u32 {
+        r.step_recorded(mut m)?
+        let lens = r.state.play.camera
+        if lens.fov != 55.0f32 || lens.focus != 2.25f32 || lens.eye[0] != i.to_f32() || lens.target[1] != 0.75f32 {
+            return .Err("camera failure ${i}: ${lens.eye[0]}, ${lens.fov}, ${lens.focus}, ${lens.target[1]}")
+        }
+        let .Some(at) = lens.probe_target else { return .Err("missing probe target") }
+        if at[0] != i.to_f32() { return .Err("wrong probe target") }
+        let .Some(shell) = r.state.play.poses.get_view("shell") else { return .Err("no shell") }
+        let x = shell.at.translation[0]
+        let elapsed = (i-1u32).to_f32()/60.0f32
+        if std.f32.abs(x - i.to_f32()) > 0.00001f32 || std.f32.abs(shell.at.translation[1] - (10.0f32 - 4.9f32*elapsed*elapsed)) > 0.00001f32 { return .Err("flight ${i} wrong position ${x}") }
+        if i == 1u32 && !(shell.light is .Some(l) && l.lumens == 4500000.0f32) { return .Err("overbright light lost") }
+        if i == 2u32 && std.f32.abs(shell.at.rotation[2]) < 0.01f32 { return .Err("ballistic spin missing") }
+        if i == 4u32 {
+            if shell.visible || (shell.light is .Some(l) && l.lumens != 0.0f32) || (shell.emitter is .Some(e) && e.rate != 0.0f32) { return .Err("hide incomplete") }
+        }
+        let .Some(wing) = r.state.play.poses.get_view("wing") else { return .Err("no wing") }
+        let z = wing.at.translation[2]
+        let goal = if i == 1u32 { 4.0f32 } else if i == 4u32 { 6.0f32 } else { 5.0f32 }
+        if std.f32.abs(z - goal) > 0.001f32 { return .Err("hold ${i} wrong position ${z}") }
+        let up = pe_math.Quat.from_array(wing.at.rotation).mul_vec3(pe_math.Vec3.unit_y())
+        if std.f32.abs(up.z + 1.0f32) > 0.0001f32 { return .Err("camera face lost its orientation") }
+        let .Some(hero) = r.state.play.poses.get_view("hero") else { return .Err("no hero") }
+        if hero.at.translation[0] != i.to_f32() || hero.at.translation[1] != 0.75f32 { return .Err("bad pose ${i}: ${hero.at.translation[0]},${hero.at.translation[1]}") }
+    }
+    if !trial_materials(r.state.play.runtime) { return .Err("materials not retained") }
+    let saved = m.saved_world_state()?
+    if saved != "{\"n\":4,\"ticks\":4}" { return .Err(saved) }
+    if r.count_events("game.step") != 4u64 { return .Err("step events=${r.count_events("game.step")}") }
+    if r.count_events("audio") != 4u64 { return .Err("sound events=${r.count_events("audio")}") }
+    let digest = r.digest()
+    let replay = r.replay_text(r.recording_text())?
+    let rm = recorded_guest(p)?
+    if replay.advance_recorded(mut rm, 2u32)? || !replay.advance_recorded(mut rm, 2u32)? { return .Err("replay advance failure") }
+    let rr = replay.finish()?
+    if rr.digest() != digest { return .Err("replay mismatch") }
+    let _ = r.input(Command.input("boom", 5u32, 0u8, "{\"explode\":1}"))?
+    if r.step_recorded(mut m) is .Ok(_) { return .Err("failed tick was committed") }
+    if !trial_materials(r.state.play.runtime) { return .Err("material rollback mismatch") }
+    if r.state.tick != 4u32 || r.digest() != digest || m.saved_world_state()? != saved {
+        return .Err("rollback mismatch")
+    }
+    .Ok(())
+}
+
+test "recorded typed steps drive flights, kinematics, camera, rays, events, sound, rollback and replay" {
+    if recorded_trip() is .Err(why) { std.test.assert_eq("recorded step", why, "") }
+}

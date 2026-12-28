@@ -34,17 +34,30 @@ priv fn collect_text_map(v: std.json.Value) -> pe_codec.SortedMap<str> {
 fn web_game_value(text: str) -> std.json.Value fails { std.json.Bad } {
     let bytes: [u8] = text
     let cur = std.json.Cursor.new(bytes)
+    let bundled = ""
     while cur.next_field()? is .Some(field) {
-        if world.member_name(field)? == "game" && field.value.kind()? is .Object {
+        let key = world.member_name(field)?
+        if key == "game" && field.value.kind()? is .Object {
             return std.json.Value.parse(std.text.from_utf8_lossy(field.value.raw()?))?
         }
+        // The played bundle stores game.json separately from the large
+        // scene. Decode that one member, even when files precedes game.
+        if key == "files" && field.value.kind()? is .Object {
+            let files = std.json.Cursor.new(field.value.raw()?)
+            while files.next_field()? is .Some(file) {
+                if world.member_name(file)? == "game.json" {
+                    bundled = std.text.from_utf8_lossy(file.value.raw()?)
+                    break
+                }
+            }
+        }
     }
-    let root = std.json.Value.parse(text)?
-    if root.get_view("files") is .Some(files) && files.get_view("game.json") is .Some(game) {
+    if !bundled.is_empty() {
+        let game = std.json.Value.parse(bundled)?
         if game is .Str { value } { return std.json.Value.parse(value)? }
-        if game.is_object() { return game.to_owned() }
+        if game.is_object() { return move game }
     }
-    move root
+    std.json.Value.parse(text)?
 }
 
 /// Reads either an exported `world.json` OR a multi-file `ProjectTexts` JSON bundle
@@ -325,6 +338,7 @@ pub fn WebGameWasmBridge.none() -> WebGameWasmBridge {
 }
 
 pub struct WebGameSession {
+    linked: Vec<world.CompiledProgramModule<pe_linked.Program>> = []
     pub world_text: str
     pub script_source: str
     pub project: world.Project
@@ -502,6 +516,7 @@ pub fn WebGameSession.open(world_text: str, code_bytes: [u8]) -> Result<WebGameS
 
     let seed = project.game.seed
     let (run, started_as_game) = build_run_for_project(project, script_src, seed, 0u8)?
+    let linked = linked_for_play(project, script_src, started_as_game, mut run)?
     let audio_json = match project.game.play {
         .Some(pl) => pl.audio_json.clone()
         .None => "{}"
@@ -545,6 +560,7 @@ pub fn WebGameSession.open(world_text: str, code_bytes: [u8]) -> Result<WebGameS
     }
 
     .Ok(WebGameSession {
+        linked: move linked
         world_text: world_text.clone()
         script_source: move script_src
         project: move project
@@ -623,7 +639,8 @@ pub fn WebGameSession.advance(mut g: WebGameSession, ticks: u32) -> Result<u32, 
         // discrete `plan.scenes` and streamed cell IDs via `grid.find_origin` / `stream_parse_cell`
         // + `grid.exists`, plus plugin/walk refresh and rollback) and `step_stream_levels_after_tick`,
         // keeping browser stepping 1:1 bit-exact with native `Run.step()`.
-        if g.run.step() is .Err(why) {
+        let result = if g.linked.is_empty() { g.run.step() } else { g.run.step_recorded(mut g.linked[0]) }
+        if result is .Err(why) {
             g.last_err = why.clone()
             return .Err(why)
         }
@@ -703,6 +720,8 @@ pub fn WebGameSession.reset(mut g: WebGameSession, seed_opt: Option<u32>, seat_o
     let seed = match seed_opt { .Some(s) => s, .None => g.run.state.seed }
     let seat = match seat_opt { .Some(s) => s, .None => g.run.state.player }
     let (new_run, started) = build_run_for_project(g.project, g.script_source, seed, seat)?
+    let linked = linked_for_play(g.project, g.script_source, started, mut new_run)?
+    g.linked = move linked
     g.run = move new_run
     g.scene_epoch += 1u32
     g.program_changes.clear()
@@ -719,7 +738,8 @@ pub fn WebGameSession.reset(mut g: WebGameSession, seed_opt: Option<u32>, seat_o
 
 pub fn WebGameSession.seek(mut g: WebGameSession, target_tick: u32) -> Result<u32, str> {
     g.wasm_bridge.exchange = pe.WireExchange.new()
-    match g.run.seek(target_tick) {
+    let outcome = if g.linked.is_empty() { g.run.seek(target_tick) } else { g.seek_linked(target_tick) }
+    match move outcome {
         .Ok(_) => {
             g.scene_epoch += 1u32
             g.sync_program()
@@ -753,6 +773,7 @@ pub fn WebGameSession.save_json(mut g: WebGameSession) -> str {
 
 /// Chunked replay session wrapper (`world.Replay<WebGameplayModule, WebPluginSet>`) for Wasm handles.
 pub struct WebReplaySession {
+    linked: Vec<world.CompiledProgramModule<pe_linked.Program>> = []
     pub replay: world.Replay<WebGameplayModule, WebPluginSet>
     pub exchange: pe.WireExchange = pe.WireExchange.new()
     pub last_err: str
@@ -818,7 +839,7 @@ pub fn WebGameSession.replay_parts_json(mut g: WebGameSession, parts_json: str) 
 @inline(never)
 pub fn WebGameSession.replay_text_boxed(mut g: WebGameSession, rec_text: str) -> Result<std.Box<WebReplaySession>, str> {
     let rp = g.replay_text(rec_text)?
-    .Ok(std.Box.new(WebReplaySession { replay: move rp, last_err: "" }))
+    .Ok(std.Box.new(g.replay_session(move rp)?))
 }
 
 /// Opens a boxed chunked `WebReplaySession` from multi-part journal recordings JSON without
@@ -826,15 +847,16 @@ pub fn WebGameSession.replay_text_boxed(mut g: WebGameSession, rec_text: str) ->
 @inline(never)
 pub fn WebGameSession.replay_parts_boxed(mut g: WebGameSession, parts_json: str) -> Result<std.Box<WebReplaySession>, str> {
     let rp = g.replay_parts_json(parts_json)?
-    .Ok(std.Box.new(WebReplaySession { replay: move rp, last_err: "" }))
+    .Ok(std.Box.new(g.replay_session(move rp)?))
 }
 
 /// Consumes a boxed `WebReplaySession`, verifies completion, and installs the resulting `Run` into `g`.
 @inline(never)
 pub fn WebGameSession.finish_replay_boxed(mut g: WebGameSession, move rs_box: std.Box<WebReplaySession>) -> Result<(), str> {
-    let WebReplaySession { replay, .. } = rs_box.take()
+    let WebReplaySession { replay, linked, .. } = rs_box.take()
     match replay.finish() {
         .Ok(restored) => {
+            g.linked = move linked
             g.install_replayed_run(move restored)
             .Ok(())
         }
@@ -863,28 +885,34 @@ pub fn WebGameSession.install_replayed_run(mut g: WebGameSession, move restored:
 
 pub fn WebGameSession.restore_json(mut g: WebGameSession, rec_text: str) -> Result<(), str> {
     let rp = g.replay_text(rec_text)?
-    match rp.advance(|_t: u32| -> bool { false }) {
+    let session = g.replay_session(move rp)?
+    match session.advance(4294967295u32) {
         .Ok(_) => {}
         .Err(why) => { g.last_err = why.clone(); return .Err(why) }
     }
-    let restored = match rp.finish() {
+    let WebReplaySession { replay, linked, .. } = move session
+    let restored = match replay.finish() {
         .Ok(r) => move r
         .Err(why) => { g.last_err = why.clone(); return .Err(why) }
     }
+    g.linked = move linked
     g.install_replayed_run(move restored)
     .Ok(())
 }
 
 pub fn WebGameSession.restore_parts_json(mut g: WebGameSession, parts_json: str) -> Result<(), str> {
     let rp = g.replay_parts_json(parts_json)?
-    match rp.advance(|_t: u32| -> bool { false }) {
+    let session = g.replay_session(move rp)?
+    match session.advance(4294967295u32) {
         .Ok(_) => {}
         .Err(why) => { g.last_err = why.clone(); return .Err(why) }
     }
-    let restored = match rp.finish() {
+    let WebReplaySession { replay, linked, .. } = move session
+    let restored = match replay.finish() {
         .Ok(r) => move r
         .Err(why) => { g.last_err = why.clone(); return .Err(why) }
     }
+    g.linked = move linked
     g.install_replayed_run(move restored)
     .Ok(())
 }
@@ -893,6 +921,12 @@ pub fn WebGameSession.digest(mut g: WebGameSession) -> str {
     let d = g.run.digest()
     g.last_out = d.clone()
     d
+}
+
+priv fn WebGameSession.script_runtime(g: WebGameSession) -> str {
+    if !g.linked.is_empty() { "venom-linked" }
+    else if g.wasm_bridge.attached { "game.wasm" }
+    else { "venom-script" }
 }
 
 pub fn WebGameSession.status_json(mut g: WebGameSession) -> str {
@@ -954,7 +988,7 @@ pub fn WebGameSession.status_json(mut g: WebGameSession) -> str {
     jb.push_raw("],\"issues\":")
     jb.push_u64(g.read_issues.len())
     jb.push_raw(",\"scriptRuntime\":")
-    jb.push_str(if g.wasm_bridge.attached { "game.wasm" } else { "venom-script" })
+    jb.push_str(g.script_runtime())
     jb.push_raw(",\"runtime\":\"venom-wasm32\"}")
     let out = jb.into_str()
     g.last_out = out.clone()
@@ -1571,7 +1605,7 @@ pub fn WebGameSession.reload_program_json(
 fn WebGameSession.reload_program_from(
     mut g: WebGameSession, next_world_json: str, code_bytes: [u8], to_rev: str, from_rev: str,
 ) -> Result<str, str> {
-    if g.wasm_bridge.attached { return .Err("restart_required: incompatible game script runtimes") }
+    if g.wasm_bridge.attached || !g.linked.is_empty() { return .Err("restart_required: incompatible game script runtimes") }
     let reading = read_web_project(next_world_json)
     g.check_replacement(reading)?
     let project = move reading.project
@@ -1724,7 +1758,8 @@ pub fn WebGameSession.render_audio(mut g: WebGameSession, frames: u64) -> u64 {
 pub fn WebGameSession.clone_copy(g: WebGameSession) -> Result<WebGameSession, str> {
     let sb: [u8] = g.script_source
     let copy = WebGameSession.open(g.world_text, sb)?
-    if g.wasm_bridge.attached || !g.program_changes.is_empty() {
+    if !g.linked.is_empty() || g.wasm_bridge.attached || !g.program_changes.is_empty() {
+        if !g.linked.is_empty() { copy.linked = [g.linked[0].clone_module()] }
         copy.program_changes = [entry.duplicate() for entry in g.program_changes]
         copy.applied_changes = g.applied_changes
         copy.run.simulation = g.run.simulation.clone()
@@ -1775,6 +1810,7 @@ pub fn WebGameSession.attach_game_wasm(
     about_json: str,
     initial_state_json: str,
 ) -> Result<str, str> {
+    if !g.linked.is_empty() { return .Err("a statically linked game cannot attach another game.wasm") }
     let expected = pe.shape()
     if shape != expected {
         let msg = "game.wasm ABI shape mismatch: expected ${expected}, got ${shape}"
@@ -1913,7 +1949,7 @@ pub fn WebGameSession.wasm_info_json(mut g: WebGameSession) -> str {
     jw.field_u64("abiVersion", g.wasm_bridge.abi_version.to_u64())
     jw.field_u64("behaviorCount", g.wasm_bridge.behavior_count.to_u64())
     jw.field_u64("calls", g.wasm_bridge.calls)
-    jw.field_str("scriptRuntime", if g.wasm_bridge.attached { "game.wasm" } else { "venom-script" })
+    jw.field_str("scriptRuntime", g.script_runtime())
     jw.field_raw("about", g.wasm_bridge.about_json) catch { _ => jw.field_str("about", "{}") }
     jw.field_raw("state", g.wasm_bridge.state_json) catch { _ => jw.field_str("state", "{}") }
     jw.end_object()

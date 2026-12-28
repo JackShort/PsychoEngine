@@ -25,6 +25,7 @@ import sys
 
 sys.dont_write_bytecode = True
 import release_env
+import link_game
 import shader_compiler
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,17 +49,22 @@ SOURCES = (
     "workspace.blood",
     "pkg",
     "packages/art",
+    "packages/boolean",
     "packages/interface",
+    "packages/kernel",
+    "packages/overlay",
     "packages/pe-codec",
     "packages/pe-gpu-abi",
     "packages/pe-math",
     "packages/pe-play",
+    "packages/pe-linked",
     "packages/pe-plugin",
     "packages/pe-project",
     "packages/pe-script",
     "packages/pe-stage",
     "packages/pe-stock",
     "packages/pe-walk",
+    "packages/recipe",
     "packages/render",
     "packages/sound",
     "packages/test-plugin",
@@ -115,6 +121,9 @@ def source_digest(root=ROOT):
                 if not f.startswith(".")
             ]
     state = hashlib.sha256()
+    link = link_game.configured()
+    if link:
+        state.update(("linked:" + link.digest + "\n").encode())
     for name in sorted(set(names), key=str.encode):
         state.update((name + "\0" + sha((root / name).read_bytes()) + "\n").encode())
     return state.hexdigest()
@@ -202,7 +211,8 @@ def native(binary, jobs=None, entry=ENTRY):
         str(built),
     ]
     print(f"==> [native] Building Venom player-desktop ({entry} --release --fp-strict)...", file=sys.stderr)
-    subprocess.run(cmd, cwd=ROOT, check=True, stdout=sys.stderr, env=env)
+    with link_game.native_workspace(ROOT, SOURCES) as workspace:
+        subprocess.run(cmd, cwd=workspace, check=True, stdout=sys.stderr, env=env)
     require(built.is_file(), f"Venom build did not produce {built}")
 
     if built.suffix == ".exe":
@@ -282,6 +292,8 @@ def build(target, jobs=None, self_test=False, game_only=False):
     (out / RECEIPT).unlink(missing_ok=True)
 
     source = source_digest()
+    link = link_game.configured()
+    require(not link or target == here, "Build a linked native player on the target host")
     libraries = {}
     if target == here:
         libraries = native(binary, jobs, entry=ENTRY)
@@ -320,6 +332,8 @@ def build(target, jobs=None, self_test=False, game_only=False):
 
     require(source_digest() == source, "The player's source changed during the build. Run it again")
     record = receipt(target, triple, binary.read_bytes(), (out / NOTICES).read_bytes(), source)
+    if link:
+        record["linkedGame"] = link.digest
     if libraries:
         record["dylibs"] = libraries
     (out / RECEIPT).write_bytes((json.dumps(record, indent=2) + "\n").encode())

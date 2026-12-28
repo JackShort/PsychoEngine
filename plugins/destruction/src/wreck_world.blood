@@ -33,6 +33,13 @@ pub struct NewLump {
     pub spin: [f32; 3]
 }
 
+/// A fractured model and the solids that still belong to it.
+pub struct WreckRemains {
+    pub id: str
+    pub body: Option<BodyDef>
+    pub at: Motion
+}
+
 /// The bodies. A change that fails has an effect on nothing else, since the tick is given up then.
 pub trait WreckBodies {
     /// The gravity
@@ -63,6 +70,16 @@ pub trait WreckBodies {
 
     /// What is left of a model, or nothing, takes the place of its body.
     fn leave_remains(mut b: Self, id: str, move body: Option<BodyDef>, at: Motion) -> Result<(), str>
+
+    /// No model reads another's replacement while the broken shapes are
+    /// installed. Hosts can update their collision indices once for this tick.
+    fn leave_all(mut b: Self, move all: Vec<WreckRemains>) -> Result<(), str> {
+        for row in move all {
+            let WreckRemains { id, body, at } = move row
+            Self.leave_remains(mut b, id, move body, at)?
+        }
+        .Ok(())
+    }
 
     /// The model is whole again and has the body that the scene gave it.
     fn give_back_own(mut b: Self, id: str, body: Option<world.Body>, at: Motion) -> Result<(), str>
@@ -205,12 +222,21 @@ impl WreckBodies for world.Physics {
     fn push(mut b: world.Physics, id: str, impulse: [f32; 3]) { let _ = b.apply(id, .Impulse { v: impulse }) }
 
     fn leave_remains(mut b: world.Physics, id: str, move body: Option<BodyDef>, at: Motion) -> Result<(), str> {
-        let given: Option<world.Body> = match move body {
-            .Some(d) => .Some(body_in_game(move d))
-            .None => .None
+        let one: Vec<WreckRemains> = [WreckRemains { id: id.clone(), body: move body, at }]
+        WreckBodies.leave_all(mut b, move one)
+    }
+
+    fn leave_all(mut b: world.Physics, move all: Vec<WreckRemains>) -> Result<(), str> {
+        let remains = Vec.with_capacity<world.Remains>(all.len())
+        for row in move all {
+            let WreckRemains { id, body, at } = move row
+            let given: Option<world.Body> = match move body {
+                .Some(d) => .Some(body_in_game(move d))
+                .None => .None
+            }
+            remains.push(world.Remains { entity: move id, body: move given, translation: at.t, rotation: at.q })
         }
         // A model that a joint holds keeps its body.
-        let remains: Vec<world.Remains> = [world.Remains { entity: id.clone(), body: move given, translation: at.t, rotation: at.q }]
         b.replace_own_solids(move remains)
     }
 
