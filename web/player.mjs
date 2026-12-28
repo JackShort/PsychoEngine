@@ -6318,6 +6318,94 @@ export class Game {
   }
 }
 
+// Numeric ABI for the worker's Venom clock. One buffer is reused across
+// phases. Re-read the backing buffer after each call in case memory grew.
+export class FrameClock {
+  constructor() {
+    const { exports: e } = requireWasm()
+    this._exports = e
+    this._handle = guardWasmCall(() => e.pe_frame_open())
+    if (!this._handle) throw Error('Could not allocate the player clock')
+    this._slot = { ptr: 0, cap: 0 }
+  }
+  _read(name, ...args) {
+    const e = this._exports, slot = this._slot
+    growScratch(e, slot, 9 * 8)
+    if (!guardWasmCall(() => e[name](this._handle, ...args, slot.ptr, 9))) throw Error(name + ' failed')
+    return new Float64Array(e.memory.buffer, slot.ptr, 9)
+  }
+  begin(data, tick, ended, hold, levels, timeline, play, workers, asynchronous) {
+    const [rate, steps, seconds, predict, pipeline, deferred, controls, pulse, cancelHold] =
+      this._read('pe_frame_begin', tick, Number(data.elapsed) || 0, Number(data.speed) || 0,
+        data.stopAtTick !== undefined, data.stopAtTick, !!hold, !!levels, !!timeline,
+        !!data.menu, !!data.stereo, !!ended, !!workers, !!workers?.publish_live, !!asynchronous,
+        !!play, data.input !== undefined, !!data.pulse, !!workers?.advance_live)
+    return {rate, steps, seconds, predict, pipeline, deferred, controls, pulse, cancelHold}
+  }
+  commit(tick, ended, level) {
+    return this._read('pe_frame_commit', tick, !!ended, level?.advanced, !!level?.resetCarry)[0]
+  }
+  release(first) {
+    const [release, count] = this._read('pe_frame_release', first)
+    return {release, count}
+  }
+  present(data, inputTick, held, sample) {
+    const [alpha, seconds] = this._read('pe_frame_present', inputTick,
+      Number(data.pulse?.lookDX) || 0, Number(data.pulse?.lookDY) || 0, !!held, data.time,
+      sample?.alpha ?? NaN, sample?.seconds ?? NaN, Number(data.fovScale ?? 1) || 0, !!data.reducedMotion)
+    return {alpha, seconds}
+  }
+  camera(data, lens, missed, refresh, sample, stereo, views) {
+    const lp = data.lookPreview
+    const [cut, fov, resetRoll, preview, yaw, pitch, maxPitchDeg, viewmodel] =
+      this._read('pe_frame_camera', !!lens?.cut, !!missed?.camera, !!(data.cut || refresh),
+        !!sample, !!data.camera, !!stereo, !!views.length, lens?.fov, !!lp,
+        lp?.yawRad ?? NaN, lp?.pitchRad ?? NaN, lp?.maxPitchDeg ?? NaN, lp?.viewmodel !== false)
+    if (lens && Number.isFinite(fov)) lens.fov = fov
+    if (lens && resetRoll) lens.roll = 0
+    return {cut: !!cut, ...(preview && {lookPreview: {yaw, pitch, maxPitchDeg, viewmodel: !!viewmodel}})}
+  }
+  views(group, missed, keys) {
+    const e = this._exports, slot = this._slot
+    const n = keys ? keys.length : group.length
+    if (!n) return group
+    growScratch(e, slot, n * 4 * 8)
+    const input = new Float64Array(e.memory.buffer, slot.ptr, n * 4)
+    for (let i = 0; i < n; i++) {
+      const id = keys ? keys[i] : i, camera = group[id]
+      input[i * 4] = +!!camera.cut
+      input[i * 4 + 1] = +!!missed?.includes(id)
+      input[i * 4 + 2] = Number(camera.fov) || 0
+    }
+    if (!guardWasmCall(() => e.pe_frame_views(this._handle, !!keys, slot.ptr, n * 4))) {
+      throw Error('Could not read view histories')
+    }
+    const output = new Float64Array(e.memory.buffer, slot.ptr, n * 4)
+    for (let i = 0; i < n; i++) {
+      const camera = group[keys ? keys[i] : i]
+      camera.cut = !!output[i * 4]
+      if (!keys) {
+        camera.fov = output[i * 4 + 2]
+        if (output[i * 4 + 3]) camera.roll = 0
+      }
+    }
+    return group
+  }
+  reset(cutsOnly = false) {
+    if (!guardWasmCall(() => this._exports.pe_frame_reset(this._handle, cutsOnly))) {
+      throw Error('Could not reset the player clock')
+    }
+  }
+  free() {
+    if (!this._handle) return
+    const e = this._exports
+    guardWasmCall(() => e.pe_frame_close(this._handle))
+    freeBytes(e, this._slot.ptr, this._slot.cap)
+    this._handle = 0n
+    this._slot = { ptr: 0, cap: 0 }
+  }
+}
+
 export class CameraController {
   // Verified ART1 geometry is limited by the address space of the guest.
   static foundationLimit() { return 0xffff_ffff }

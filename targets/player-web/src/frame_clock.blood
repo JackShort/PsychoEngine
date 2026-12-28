@@ -1,0 +1,345 @@
+/// Frame scheduling for the page worker. The host supplies elapsed time and
+/// reports how many ticks its workers published. Keep fractional time and the
+/// last submitted look samples on this instance, outside the saved world.
+namespace pe_player_web
+
+priv fn frame_bound(value: f64, lo: f64, hi: f64) -> f64 {
+    if value < lo { lo } else if value > hi { hi } else { value }
+}
+
+priv fn frame_bit(value: bool) -> f64 { if value { 1.0 } else { 0.0 } }
+
+priv struct WebFrameInput {
+    tick: u32
+    elapsed: f64
+    speed: f64
+    stopping: bool
+    stop_tick: u32
+    hold: bool
+    levels: bool
+    timeline: bool
+    menu: bool
+    stereo: bool
+    ended: bool
+    worker: bool
+    publish: bool
+    asynchronous: bool
+    play: bool
+    input: bool
+    pulse: bool
+    live: bool
+}
+
+priv struct WebFramePlan {
+    rate: f64
+    steps: u32
+    sequence_seconds: f64
+    predict: bool
+    pipeline: bool
+    deferred: bool
+    controls: bool
+    pulse: bool
+}
+
+priv fn WebFrameInput.plan(r: WebFrameInput, mut carry: f64) -> WebFramePlan {
+    let rate = if r.hold && !r.timeline && !r.menu && !r.stereo { 0.0 } else { frame_bound(r.speed, 0.0, 16.0) }
+    let elapsed = frame_bound(r.elapsed, 0.0, 0.24)
+    // A timeline owns its clock. A level load or explicit stop tick must
+    // complete synchronously. Predicted jobs never cross these boundaries.
+    let predict = r.worker && !r.levels && rate > 0.0 && !r.timeline && !r.menu && !r.stereo && !r.stopping
+    let controls = r.play && r.input
+    let pipeline = predict && r.publish && controls && rate == 1.0 && r.asynchronous
+    let steps = 0u32
+    if !r.timeline && rate > 0.0 && !r.ended {
+        carry += elapsed * 60.0 * rate
+        let limit = std.f64.ceil(rate * 15.0)
+        if limit < 30.0 { limit = 30.0 }
+        steps = frame_bound(std.f64.floor(carry), 0.0, limit).to_u32()
+        if r.stopping {
+            let left = if r.stop_tick > r.tick { r.stop_tick - r.tick } else { 0u32 }
+            if steps > left { steps = left }
+        }
+    }
+    WebFramePlan {
+        rate, steps, sequence_seconds: elapsed * rate, predict, pipeline
+        deferred: predict && !r.pulse && r.live
+        controls, pulse: controls && r.pulse
+    }
+}
+
+priv struct WebLookDelta {
+    tick: u32
+    delta: [f64; 2]
+}
+
+priv struct WebFrameClock {
+    carry: f64
+    committed: [f64; 2]
+    pending: [f64; 2]
+    queued: Vec<WebLookDelta>
+    // The primary camera, local split views and render targets each have
+    // independent histories. A single camera cut is fresh once per tick.
+    cuts: [Option<u32>; 3]
+    tick: u32
+    before: u32
+    plan: WebFramePlan
+    levels: bool
+    timeline: bool
+    menu: bool
+    play: bool
+    asynchronous: bool
+    ended: bool
+    depth: u32
+    alpha: f64
+    fov_scale: f64
+    reduced_motion: bool
+}
+
+priv fn WebFrameClock.new() -> WebFrameClock {
+    WebFrameClock {
+        carry: 0.0, committed: [0.0, 0.0], pending: [0.0, 0.0], queued: []
+        cuts: [.None, .None, .None], tick: 0u32, before: 0u32
+        plan: WebFramePlan {
+            rate: 0.0, steps: 0u32, sequence_seconds: 0.0, predict: false
+            pipeline: false, deferred: false, controls: false, pulse: false
+        }
+        levels: false, timeline: false, menu: false, play: false
+        asynchronous: false, ended: false, depth: 0u32, alpha: 1.0
+        fov_scale: 1.0, reduced_motion: false
+    }
+}
+
+priv fn WebFrameClock.begin(mut c: WebFrameClock, request: WebFrameInput) {
+    c.before = request.tick
+    c.plan = request.plan(mut c.carry)
+    c.levels = request.levels
+    c.timeline = request.timeline
+    c.menu = request.menu
+    c.play = request.play
+    c.asynchronous = request.asynchronous
+}
+
+/// Debit only the prefix actually published when a worker defers work.
+/// Streaming can discard the waiting interval explicitly at a level change.
+priv fn WebFrameClock.commit(mut c: WebFrameClock, tick: u32, ended: bool, advanced: u32, reset: bool) {
+    c.tick = tick
+    c.ended = ended
+    c.depth = 0u32
+    let paid = if tick > c.before { tick - c.before } else { 0u32 }
+    if c.plan.steps > 0u32 {
+        if c.levels {
+            c.carry = if reset { 0.0 } else { c.carry - advanced.to_f64() }
+        } else if c.plan.pipeline {
+            c.carry -= paid.to_f64()
+            if paid > 0u32 && !ended {
+                c.depth = frame_bound(std.f64.floor(c.carry + 1.34), 1.0, 4.0).to_u32()
+            }
+        } else {
+            c.carry -= if c.plan.deferred && !ended { paid.to_f64() } else { c.plan.steps.to_f64() }
+        }
+    }
+    if c.plan.predict && !c.plan.pipeline && !ended && c.asynchronous { c.depth = 4u32 }
+}
+
+/// Submit a pulse once, then restore held inputs on the next free tick.
+priv fn WebFrameClock.release(c: WebFrameClock, first: u32) -> (u32, u32) {
+    let count = if first > c.tick { first - c.tick } else { 0u32 }
+    let release = if c.plan.pulse && count < c.depth { count } else { 0u32 }
+    (release, if c.depth > count { c.depth } else { count })
+}
+
+priv fn WebFrameClock.look(mut c: WebFrameClock, input_tick: u32, delta: [f64; 2]) {
+    c.pending = [0.0, 0.0]
+    if c.menu || c.plan.rate == 0.0 || c.ended || c.timeline {
+        c.committed = [0.0, 0.0]
+        c.queued.clear()
+        return
+    }
+    let advanced = if c.tick > c.before { c.tick - c.before } else { 0u32 }
+    if advanced > 0u32 { c.committed = [0.0, 0.0] }
+    if input_tick != 0u32 && (delta[0] != 0.0 || delta[1] != 0.0) {
+        c.queued.push(WebLookDelta { tick: input_tick, delta })
+    }
+    while !c.queued.is_empty() && c.queued[0u64].tick <= c.tick {
+        if c.queued[0u64].tick == c.tick { c.committed = c.queued[0u64].delta }
+        let _ = c.queued.remove(0u64) catch { _ => break }
+    }
+    if !c.plan.pipeline && advanced == 1u32 { c.committed = delta }
+    if advanced == 0u32 { c.pending = delta }
+    for q in c.queued {
+        c.pending[0] += q.delta[0]
+        c.pending[1] += q.delta[1]
+    }
+}
+
+priv fn WebFrameClock.present(mut c: WebFrameClock, held: bool, time: f64, sample_alpha: f64,
+    sample_seconds: f64, fov_scale: f64, reduced_motion: bool) -> f64 {
+    c.fov_scale = frame_bound(fov_scale, 0.6, 1.5)
+    c.reduced_motion = reduced_motion
+    c.alpha = if std.f64.is_finite(sample_alpha) { sample_alpha }
+        else if c.plan.rate > 0.0 && !held && !c.ended { frame_bound(c.carry, 0.0, 1.0) }
+        else { 1.0 }
+    if std.f64.is_finite(sample_seconds) { return sample_seconds }
+    if c.menu { return time }
+    let stamp = c.tick.to_f64() - 1.0 + c.alpha
+    if stamp > 0.0 { stamp / 60.0 } else { 0.0 }
+}
+
+priv fn WebFrameClock.fresh(mut c: WebFrameClock, group: u64, cut: bool) -> bool {
+    if !cut { return false }
+    if c.cuts[group] is .Some(t) { if t == c.tick { return false } }
+    c.cuts[group] = .Some(c.tick)
+    true
+}
+
+/// The uncommitted part stays visible until camera interpolation catches up.
+/// At a hard cut the previous tick must no longer influence the new camera.
+priv fn WebFrameClock.preview(mut c: WebFrameClock, cut: bool, enabled: bool,
+    yaw: f64, pitch: f64) -> Option<[f64; 2]> {
+    if cut { c.committed = [0.0, 0.0] }
+    if !enabled || c.menu || c.plan.rate == 0.0 || c.ended { return .None }
+    let lag = if cut || c.alpha >= 1.0 { 0.0 } else { 1.0 - c.alpha }
+    let dx = c.pending[0] + lag * c.committed[0]
+    let dy = c.pending[1] + lag * c.committed[1]
+    if dx == 0.0 && dy == 0.0 { return .None }
+    let limit = 6.283185307179586
+    .Some([frame_bound(dx * yaw, -limit, limit), frame_bound(dy * pitch, -limit, limit)])
+}
+
+// A single reusable 9-double result slot avoids serializing camera and input
+// JSON through the planner. The page worker owns one handle per instance.
+@export("pe_frame_open")
+pub fn pe_frame_open() -> u64 {
+    std.hot.box_new<std.Box<WebFrameClock>>(std.Box.new(WebFrameClock.new()))
+}
+
+@export("pe_frame_close")
+pub fn pe_frame_close(handle: u64) -> bool {
+    std.hot.try_box_drop<std.Box<WebFrameClock>>(handle)
+}
+
+@export("pe_frame_reset")
+pub fn pe_frame_reset(handle: u64, cuts_only: bool) -> bool {
+    let .Some(b) = std.hot.try_box_take<std.Box<WebFrameClock>>(handle) else { return false }
+    defer { std.hot.box_put<std.Box<WebFrameClock>>(handle, move b) }
+    let c = b.view_of_mut()
+    if cuts_only { c[0].cuts = [.None, .None, .None] }
+    else { c[0] = WebFrameClock.new() }
+    true
+}
+
+@export("pe_frame_begin")
+pub fn pe_frame_begin(handle: u64, tick: u32, elapsed: f64, speed: f64, stopping: bool, stop_tick: u32,
+    hold: bool, levels: bool, timeline: bool, menu: bool, stereo: bool, ended: bool,
+    worker: bool, publish: bool, asynchronous: bool, play: bool, input: bool, pulse: bool, live: bool,
+    mut out: [f64]) -> bool {
+    if out.len() < 9u64 { return false }
+    let .Some(b) = std.hot.try_box_take<std.Box<WebFrameClock>>(handle) else { return false }
+    defer { std.hot.box_put<std.Box<WebFrameClock>>(handle, move b) }
+    let c = b.view_of_mut()
+    c[0].begin(WebFrameInput {
+        tick, elapsed, speed, stopping, stop_tick, hold, levels, timeline, menu, stereo,
+        ended, worker, publish, asynchronous, play, input, pulse, live
+    })
+    let p = c[0].plan
+    out[0] = p.rate
+    out[1] = p.steps.to_f64()
+    out[2] = p.sequence_seconds
+    out[3] = frame_bit(p.predict)
+    out[4] = frame_bit(p.pipeline)
+    out[5] = frame_bit(p.deferred)
+    out[6] = frame_bit(p.controls)
+    out[7] = frame_bit(p.pulse)
+    out[8] = frame_bit(timeline || menu || stereo)
+    true
+}
+
+@export("pe_frame_commit")
+pub fn pe_frame_commit(handle: u64, tick: u32, ended: bool, advanced: u32, reset: bool, mut out: [f64]) -> bool {
+    if out.is_empty() { return false }
+    let .Some(b) = std.hot.try_box_take<std.Box<WebFrameClock>>(handle) else { return false }
+    defer { std.hot.box_put<std.Box<WebFrameClock>>(handle, move b) }
+    let c = b.view_of_mut()
+    c[0].commit(tick, ended, advanced, reset)
+    out[0] = c[0].depth.to_f64()
+    true
+}
+
+@export("pe_frame_release")
+pub fn pe_frame_release(handle: u64, first: u32, mut out: [f64]) -> bool {
+    if out.len() < 2u64 { return false }
+    let .Some(b) = std.hot.try_box_take<std.Box<WebFrameClock>>(handle) else { return false }
+    defer { std.hot.box_put<std.Box<WebFrameClock>>(handle, move b) }
+    let c = b.view_of()
+    let (release, count) = c[0].release(first)
+    out[0] = release.to_f64()
+    out[1] = count.to_f64()
+    true
+}
+
+@export("pe_frame_present")
+pub fn pe_frame_present(handle: u64, input_tick: u32, dx: f64, dy: f64, held: bool, time: f64,
+    sample_alpha: f64, sample_seconds: f64, fov_scale: f64, reduced_motion: bool, mut out: [f64]) -> bool {
+    if out.len() < 2u64 { return false }
+    let .Some(b) = std.hot.try_box_take<std.Box<WebFrameClock>>(handle) else { return false }
+    defer { std.hot.box_put<std.Box<WebFrameClock>>(handle, move b) }
+    let c = b.view_of_mut()
+    c[0].look(input_tick, [dx, dy])
+    let seconds = c[0].present(held, time, sample_alpha, sample_seconds, fov_scale, reduced_motion)
+    out[0] = c[0].alpha
+    out[1] = seconds
+    true
+}
+
+@export("pe_frame_camera")
+pub fn pe_frame_camera(handle: u64, lens_cut: bool, missed: bool, forced: bool, sample: bool,
+    manual: bool, stereo: bool, views: bool, fov: f64, preview: bool, yaw: f64, pitch: f64,
+    max_pitch: f64, viewmodel: bool, mut out: [f64]) -> bool {
+    if out.len() < 8u64 { return false }
+    let .Some(b) = std.hot.try_box_take<std.Box<WebFrameClock>>(handle) else { return false }
+    defer { std.hot.box_put<std.Box<WebFrameClock>>(handle, move b) }
+    let c = b.view_of_mut()
+    let fresh = c[0].fresh(0u64, lens_cut)
+    let cut = forced || fresh || (!sample && !manual && missed)
+    let adjust = !sample && c[0].play && !c[0].menu
+    out[0] = frame_bit(cut)
+    out[1] = if adjust { fov * c[0].fov_scale } else { fov }
+    out[2] = frame_bit(adjust && c[0].reduced_motion)
+    let enabled = preview && !stereo && !views && !sample && !manual
+    let sensitivity_x = if std.f64.is_finite(yaw) { yaw } else { 1.0 }
+    let sensitivity_y = if std.f64.is_finite(pitch) { pitch } else { 1.0 }
+    out[3] = 0.0
+    if c[0].preview(cut, enabled, sensitivity_x, sensitivity_y) is .Some(delta) {
+        out[3] = 1.0
+        out[4] = delta[0]
+        out[5] = delta[1]
+        out[6] = if std.f64.is_finite(max_pitch) { max_pitch } else { 89.0 }
+        out[7] = frame_bit(viewmodel)
+    }
+    true
+}
+
+/// All views in a group share a history epoch. Each row is
+/// [cut, missed cut, fov, reset roll], including offscreen render targets.
+@export("pe_frame_views")
+pub fn pe_frame_views(handle: u64, targets: bool, mut rows: [f64]) -> bool {
+    if rows.len() % 4u64 != 0u64 { return false }
+    let .Some(b) = std.hot.try_box_take<std.Box<WebFrameClock>>(handle) else { return false }
+    defer { std.hot.box_put<std.Box<WebFrameClock>>(handle, move b) }
+    let c = b.view_of_mut()
+    let count = rows.len() / 4u64
+    let any_cut = false
+    for i in 0u64..count {
+        if rows[i * 4u64] != 0.0 { any_cut = true }
+    }
+    let fresh = c[0].fresh(if targets { 2u64 } else { 1u64 }, any_cut)
+    for i in 0u64..count {
+        let offset = i * 4u64
+        rows[offset] = frame_bit((fresh && rows[offset] != 0.0) || rows[offset + 1u64] != 0.0)
+        if !targets {
+            rows[offset + 2u64] = frame_bound(rows[offset + 2u64] * c[0].fov_scale, 5.0, 155.0)
+            rows[offset + 3u64] = frame_bit(c[0].reduced_motion)
+        }
+    }
+    true
+}
