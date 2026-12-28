@@ -172,13 +172,13 @@ pub(super) fn job(
     let id = a.text("id")?;
     let report = json!({"fluid":id,"digest":run.digest,"info":clip.info,"frames":frames});
     let settings = json!({"volume":report});
-    let source = json!({"uid":format!("{OP}:{id}"),"license":"MIT","seller":"this project"});
     for _ in 0..8 {
         let head = store::head(&db.sql, &s.branch)?;
         let request = json!({"base":head,"requestKey":format!("{}:{head}",world::fingerprint(a))});
         match db.edit(s,OP,&request,|p|{
        ensure!(p.assets.get(&wish.asset).is_none_or(|old|old.format=="volume"),"asset name already in use");
-       surfaces::stage(&db.root,p,&wish.asset,&source,"volume",&content,&settings,&json!({}))?;
+       let source = wish.credit.source(id, p.assets.get(&wish.asset));
+       surfaces::stage_authored(&db.root,p,&wish.asset,&source,"volume",&content,&settings,&json!({}))?;
        if let Some(entity)=&wish.entity{
            if let Some(e)=p.scene.entities.iter_mut().find(|e|e.id==*entity){
                e.components.gas=Some(gas.clone());

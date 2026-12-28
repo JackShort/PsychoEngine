@@ -143,6 +143,8 @@ turbulence({ strength: 2, scale: 0.25, speed: 2 })
 
 ## games
 
+Both films and volumes accept optional `license` and `author` strings. Each field keeps the previous asset’s value when omitted on a rebake. New assets default to `MIT` and `this project`. Set the terms and attribution explicitly when these defaults do not apply. Use nonblank text without control characters, up to 4096 UTF-8 bytes for the license and 256 for the author.
+
 Use a volume for an effect the camera can enter. Add `volumeEdge` to `fluid.bake` to get an animated three-dimensional asset and a `Gas` component.
 
     fluid.build  id: "stack" source: …

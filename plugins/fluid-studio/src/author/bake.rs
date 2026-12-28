@@ -62,9 +62,36 @@ fn target(a: &Value) -> Result<String> {
     Ok(error::id(&a.opt("as").map_or_else(|| format!("{}-{suffix}", a.text("id").unwrap_or_default()), str::to_owned))?.to_owned())
 }
 
+/// Preserve unspecified fields from the current asset at commit time. Credits
+/// are metadata only and do not change the cached simulation or film.
+#[derive(Default)]
+struct BakeCredit {
+    license: Option<String>,
+    author: Option<String>,
+}
+impl BakeCredit {
+    fn read(a: &Value) -> Result<Self> {
+        let field = |name: &str, limit: usize| -> Result<Option<String>> {
+            let Some(value) = a.get(name) else { return Ok(None) };
+            let text = value.as_str().unwrap_or_default();
+            if text.trim().is_empty() || text.len() > limit || text.bytes().any(|b| b.is_ascii_control()) {
+                return fault("invalid_request", &format!("{name} must be nonblank text without control characters, up to {limit} UTF-8 bytes"), json!({}));
+            }
+            Ok(Some(text.to_owned()))
+        };
+        Ok(Self { license: field("license", 4096)?, author: field("author", 256)? })
+    }
+    fn source(&self, id: &str, old: Option<&Asset>) -> Value {
+        let license = self.license.as_deref().or_else(|| old.map(|a| a.license.as_str())).unwrap_or("MIT");
+        let seller = self.author.as_deref().or_else(|| old.map(|a| a.author.as_str())).unwrap_or("this project");
+        json!({"uid":format!("{OP}:{id}"),"license":license,"seller":seller})
+    }
+}
+
 /// What a request asks for, checked.
 struct Wish {
     asset: String,
+    credit: BakeCredit,
     azimuth: f32,
     elevation: f32,
     frames: Option<u32>,
@@ -107,7 +134,7 @@ impl Wish {
         ensure!(position.is_none() || entity.is_some(), "position needs an entity to put there");
         let [right, ..] = lens::axes(azimuth, elevation);
         let right = a.flag("hide") && right.dot(p.game.environment.sun.into()) > 0.;
-        Ok(Self { asset, azimuth, elevation, frames, ease: ease as f32, edge, bytes, entity, position, light: a.get("light").is_none_or(|v| v != &json!(false)), hide: a.flag("hide"), right })
+        Ok(Self { asset, credit: BakeCredit::read(a)?, azimuth, elevation, frames, ease: ease as f32, edge, bytes, entity, position, light: a.get("light").is_none_or(|v| v != &json!(false)), hide: a.flag("hide"), right })
     }
 }
 
@@ -409,8 +436,8 @@ fn save(db: &Db, p: &mut Project, wish: &Wish, baked: &Baked, film: &Film, stand
     let levels: Vec<u32> = material::parse(&content).map_err(anyhow::Error::msg)?.iter().map(|t| t.edge).collect();
     let mut settings = json!({"slot":slot,"flags":flags,"importer":1,"levels":levels,"visualOnly":true});
     settings["film"] = about.clone();
-    let source = json!({"uid":format!("{OP}:{}", about["fluid"].as_str().unwrap_or_default()),"license":"MIT","seller":"this project"});
-    surfaces::stage(&db.root, p, &wish.asset, &source, "surface", &content, &settings, &json!({}))?;
+    let source = wish.credit.source(about["fluid"].as_str().unwrap_or_default(), p.assets.get(&wish.asset));
+    surfaces::stage_authored(&db.root, p, &wish.asset, &source, "surface", &content, &settings, &json!({}))?;
     let (mut lit, mut other) = (None, None);
     if let Some(entity) = &wish.entity {
         let at = wish.position.map(|at| std::array::from_fn::<f32, 3, _>(|k| at[k] + stand[k]));
@@ -792,8 +819,56 @@ pub fn export(db: &Db, s: &Session, a: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     #[test]
+    fn film_and_volume_preserve_authored_credits_and_the_existing_marketplace_policy() -> Result<()> {
+        let mut p = project::template("blank")?;
+        let root = std::path::Path::new(".");
+        let dry = json!({"dryRun":true});
+        for (format, mut a) in [("surface", json!({"id":"smoke"})), ("volume", json!({"id":"smoke","volumeEdge":32}))] {
+            let defaults = Wish::new(&p, &a)?;
+            let source = defaults.credit.source("smoke", None);
+            assert_eq!(source, json!({"uid":"fluid.bake:smoke","license":"MIT","seller":"this project"}));
+            a["license"] = json!("LicenseRef-Studio-Only");
+            a["author"] = json!("J. Peña & Co.");
+            let wish = Wish::new(&p, &a)?;
+            let source = wish.credit.source("smoke", None);
+            let settings = if format == "surface" { json!({"slot":1}) } else { json!({}) };
+            let out = surfaces::stage_authored(root, &mut p, &wish.asset, &source, format, b"test", &settings, &dry)?;
+            let saved = &p.assets[&wish.asset];
+            assert_eq!(saved.license, a["license"]);
+            assert_eq!(saved.author, a["author"]);
+            assert_eq!(out["asset"]["settings"]["provenance"], source);
+            assert_eq!(source["license"], a["license"]);
+            assert_eq!(source["seller"], a["author"]);
+            assert_eq!(defaults.credit.source("smoke", Some(saved)), source);
+            let changed = BakeCredit::read(&json!({"license":"CC-BY"}))?.source("smoke", Some(saved));
+            assert_eq!(changed["license"], "CC-BY");
+            assert_eq!(changed["seller"], a["author"]);
+            let changed = BakeCredit::read(&json!({"author":"B"}))?.source("smoke", Some(saved));
+            assert_eq!(changed["license"], a["license"]);
+            assert_eq!(changed["seller"], "B");
+            let imported = surfaces::stage(root, &mut p, &wish.asset, &source, format, b"test", &settings, &dry)?;
+            assert_eq!(imported["asset"]["license"], "Fab Standard");
+        }
+        Ok(())
+    }
+    #[test]
+    fn bad_credits_are_rejected_before_simulation() -> Result<()> {
+        let p = project::template("blank")?;
+        for (name, limit) in [("license", 4096), ("author", 256)] {
+            for mut a in [json!({"id":"smoke"}), json!({"id":"smoke","volumeEdge":32})] {
+                a[name] = json!("é".repeat(limit / 2));
+                assert!(Wish::new(&p, &a).is_ok());
+                for invalid in [Value::Null, json!(7), json!(""), json!("  "), json!("x\ny"), json!("é".repeat(limit / 2 + 1))] {
+                    a[name] = invalid;
+                    assert!(Wish::new(&p, &a).is_err(), "{name}");
+                }
+            }
+        }
+        Ok(())
+    }
+    #[test]
     fn a_film_is_drawn_again_when_it_would_look_different() {
-        let wish = Wish { asset: "film".into(), azimuth: 0., elevation: 0., frames: None, ease: 1., edge: 512, bytes: 0, entity: None, position: None, light: true, hide: false, right: false };
+        let wish = Wish { asset: "film".into(), credit: BakeCredit::default(), azimuth: 0., elevation: 0., frames: None, ease: 1., edge: 512, bytes: 0, entity: None, position: None, light: true, hide: false, right: false };
         let lens = lens::Lens { at: [0.; 3], radius: 1., aspect: 1., foot: 0., zoom: [1.; 2] };
         let plan = Plan { frames: vec![0, 1], seconds: 1., ease: 1., looped: false, lens };
         let of = |look: &str| {

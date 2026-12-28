@@ -350,12 +350,20 @@ pub fn local_source(root:&Path,hash:&str)->Result<(Value,Vec<u8>)>{
     ensure!(world::digest(&data)==hash&&meta["bytes"]==data.len()as u64,"source integrity failure");Ok((meta,data))
 }
 pub fn stage(root:&Path,p:&mut Project,key:&str,source:&Value,format:&str,content:&[u8],settings:&Value,a:&Value)->Result<Value>{
-    let key=id(key)?;
-    let hash=world::digest(content);let mut settings=settings.clone();
-    settings["provenance"]=source.clone();
     let license=match source.opt("license"){
         Some("CC-BY")=>"CC BY 4.0",Some("CC0"|"CC-0")=>"CC0 1.0",Some("MIT")=>"MIT",_=>"Fab Standard"
     };
+    stage_record(root,p,key,source,format,content,settings,a,license)
+}
+/// Generated project assets carry the author's own terms, independent of the
+/// marketplace license identifiers normalized by stage().
+pub fn stage_authored(root:&Path,p:&mut Project,key:&str,source:&Value,format:&str,content:&[u8],settings:&Value,a:&Value)->Result<Value>{
+    stage_record(root,p,key,source,format,content,settings,a,source.text("license")?)
+}
+fn stage_record(root:&Path,p:&mut Project,key:&str,source:&Value,format:&str,content:&[u8],settings:&Value,a:&Value,license:&str)->Result<Value>{
+    let key=id(key)?;
+    let hash=world::digest(content);let mut settings=settings.clone();
+    settings["provenance"]=source.clone();
     let record=Asset{digest:hash.clone(),format:format.into(),source:assets::source_name(&hash,format),license:license.into(),
         author:source.text("seller")?.into(),distribute:true,bytes:content.len(),settings};
     let old=p.assets.insert(key.to_string(),record.clone());

@@ -383,7 +383,7 @@ fn commands() -> [CommandDef; 4] {
             domain: "fluid",
             grant: "stage",
             effect: "edit",
-            signature: "base id as? entity? position?:array light?:boolean view? hide?:boolean frames?:integer ease?:number size?:integer volumeEdge?:integer heatRange?:array holdFrom?:integer maxBytes?:integer waitMs?:integer background?:boolean requestKey",
+            signature: "base id as? license? author? entity? position?:array light?:boolean view? hide?:boolean frames?:integer ease?:number size?:integer volumeEdge?:integer heatRange?:array holdFrom?:integer maxBytes?:integer waitMs?:integer background?:boolean requestKey",
             result: "asset id revision sheet?:object emitter?:object volume?:object gas?:object light?:object place?:array size?:array bytes:integer graphicsBytes?:integer voxelBytes?:integer sharpFrom?:number notices?:array previews?:array thumbnails?:array job? state?",
             summary: "Bake a simulation into a film and Emitter, or use volumeEdge (24, 32, 48) for an animated 3D volume and Gas component the camera can enter. Give an entity to place it. See guide fluid games.",
             handler: Arc::new(|ctx, args| {

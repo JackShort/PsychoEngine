@@ -60,6 +60,8 @@ The simulator works out how far each cell near the surface is from it, on bricks
 
 ## Bake for a game
 
+Both films and volumes accept optional `license` and `author` strings. Each field keeps the previous asset’s value when omitted on a rebake. New assets default to `MIT` and `this project`. Set the terms and attribution explicitly when these defaults do not apply. Use nonblank text without control characters, up to 4096 UTF-8 bytes for the license and 256 for the author.
+
 `fluid.bake` films the stored fluid and saves two things a game can play without the studio: a surface with all pictures of the film, and an emitter that shows it on one particle. The scene lights the smoke and the fire glows, as [particle sheets](particle-sheets.md) describe.
 
 ```sh

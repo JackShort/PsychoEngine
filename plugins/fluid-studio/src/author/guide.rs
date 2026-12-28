@@ -37,6 +37,8 @@ pub fn schema(op: &str, root: &mut Value) {
     say("background", "Return the job at once. job.status and job.wait with a short timeoutMs say how far it is.".into());
     match op {
         "fluid.bake" => {
+            say("license", "Asset license, up to 4096 UTF-8 bytes. Keeps the previous license on a rebake. Defaults to MIT on a new asset.".into());
+            say("author", "Asset author, up to 256 UTF-8 bytes. Keeps the previous author on a rebake. Defaults to this project on a new asset.".into());
             say("as", "Asset ID. Defaults to ID-film or ID-volume. Baking to the same name replaces it.".into());
             say("entity", "Attach the Emitter or Gas component to this entity, creating it if necessary.".into());
             say("position", "Where in the scene the recipe's origin goes, for `entity`. The emitter may sit above that, see `place` in the answer.".into());
@@ -111,7 +113,7 @@ mod tests {
     #[test]
     fn bake_publishes_the_volume_options_accepted_by_the_solver() {
         let mut root = json!({"properties":{
-            "as":{}, "entity":{}, "maxBytes":{}, "size":{}, "view":{},
+            "as":{}, "license":{}, "author":{}, "entity":{}, "maxBytes":{}, "size":{}, "view":{},
             "volumeEdge":{"type":"integer","minimum":0},
             "heatRange":{"type":"array","items":{}},
             "holdFrom":{"type":"integer","minimum":0}
@@ -123,7 +125,7 @@ mod tests {
         assert_eq!(p["heatRange"]["maxItems"], 2);
         assert_eq!(p["heatRange"]["items"], json!({"type":"number","minimum":0,"maximum":65504}));
         assert_eq!(p["holdFrom"]["minimum"], 0);
-        for (key, word) in [("holdFrom", "volume"), ("as", "ID-volume"), ("entity", "Gas"), ("maxBytes", "24 MiB")] {
+        for (key, word) in [("license", "4096"), ("author", "256"), ("holdFrom", "volume"), ("as", "ID-volume"), ("entity", "Gas"), ("maxBytes", "24 MiB")] {
             assert!(p[key]["description"].as_str().unwrap().contains(word), "{key}");
         }
         assert_eq!(p["size"]["enum"], json!(super::super::bake::EDGES));
