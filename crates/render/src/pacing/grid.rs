@@ -2,8 +2,8 @@
 //! profile, render grid, presentation grid and available output sizes.
 use wasm_bindgen::prelude::wasm_bindgen;
 
-const HEIGHTS: [u32; 8] = [540, 720, 900, 1080, 1440, 2160, 2880, 4320];
-const MAX_EDGE: f64 = 16384.;
+pub(super) const HEIGHTS: [u32; 8] = [540, 720, 900, 1080, 1440, 2160, 2880, 4320];
+pub(super) const MAX_EDGE: f64 = 16384.;
 fn physical(n: f64, minimum: f64) -> f64 {
     if n.is_finite() && n > 0. { n } else { minimum }
 }
@@ -71,7 +71,7 @@ pub fn pe_display_grid(
         };
         ((w * scale).round(), (h * scale).round())
     };
-    let start = if (0.46..=2.).contains(&fixed) {
+    let start = if super::fixed_scale(fixed) {
         fixed
     } else if profile == 1 {
         0.66

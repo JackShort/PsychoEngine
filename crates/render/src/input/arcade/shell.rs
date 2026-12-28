@@ -275,7 +275,7 @@ fn cover(q: &Value) -> Value {
             json!({"eyebrow":ui["eyebrow"],"heading":ui["title"],"body":if ui["description"].is_null(){&q["description"]}else{&ui["description"]},
             "actions":if saved{json!(["resume","begin"])}else{json!(["begin"])},
             "begin":title(&ui["start"],&localized("play","Play")),"resume":localized("continue","Continue"),"primary":!saved,
-            "restart":matches!(text(&q["phase"]),"paused"|"replay"|"result")})
+            "restart":super::flow::restart(text(&q["phase"]))})
         }
         "pause" => {
             json!({"eyebrow":q["name"],"heading":localized("paused","Paused"),"body":title(&ui["tips"],text(&q["description"])),
@@ -451,7 +451,10 @@ pub(super) fn request(q: &Value) -> Value {
         ),
         "file" => json!(number(&q["size"]) <= 128. * 1024. * 1024.),
         "turnBack" => {
-            json!(q["opening"] == true && (q["pointer"] != true || number(&q["since"]) >= 400.))
+            json!(
+                q["opening"] == true
+                    && super::flow::can_leave(q["pointer"] == true, number(&q["since"]))
+            )
         }
         "start" => {
             if q["ready"] != true || q["busy"] == true {
@@ -459,21 +462,12 @@ pub(super) fn request(q: &Value) -> Value {
             } else {
                 let saved = q["item"] == true;
                 let watch = q["watch"] == true;
-                json!({"heading":if !saved{"Starting"}else if watch{"Opening replay"}else{"Restoring game"},"lock":!watch,"restore":saved})
+                json!({"heading":super::flow::heading(saved,watch),"lock":!watch,"restore":saved})
             }
         }
-        "seek" => json!(number(&q["tick"]).round().max(0.).min(number(&q["end"]))),
-        "time" => {
-            json!({"elapsed":(number(&q["tick"])/60.).floor(),"duration":(number(&q["end"])/60.).floor(),
-            "done":number(&q["tick"])>=number(&q["end"])})
-        }
-        "playback" => {
-            if q["paused"] == true {
-                json!({"icon":"play","label":"Play replay","sound":"paused"})
-            } else {
-                json!({"icon":"pause","label":"Pause replay","sound":"replay"})
-            }
-        }
+        "seek" => json!(super::flow::target(number(&q["tick"]), number(&q["end"]))),
+        "time" => super::flow::time(number(&q["tick"]), number(&q["end"])),
+        "playback" => super::flow::playback(q["paused"] == true),
         "settings" => {
             json!({"font":16.*number(&q["size"]),"motion":if q["motion"]==true{"reduced"}else{"normal"},
             "icon":if q["sound"]==true{"audio"}else{"muted"},"label":if q["sound"]==true{"Mute sound"}else{"Enable sound"}})

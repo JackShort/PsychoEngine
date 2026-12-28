@@ -41,8 +41,12 @@ pub struct Cadence {
     history: Vec<Value>,
 }
 impl Cadence {
+    pub(crate) fn base_hz(compact: bool) -> f64 {
+        if compact { 30. } else { 60. }
+    }
+
     pub fn new(compact: bool, preference: Option<f64>) -> Self {
-        let base = if compact { 30. } else { 60. };
+        let base = Self::base_hz(compact);
         let mut this = Self {
             base,
             limit: None,
@@ -239,6 +243,10 @@ impl Cadence {
     }
 }
 
+pub(crate) fn valid_web_limit(fixed: f64) -> bool {
+    [30., 40., 60., 90., 120., 144., 165., 240., 360.].contains(&fixed)
+}
+
 #[wasm_bindgen]
 pub struct WebCadence(Cadence);
 
@@ -256,10 +264,10 @@ impl WebCadence {
     }
 
     pub fn reset(&mut self, low: bool, fixed: f64, frame: f64) -> f64 {
-        if ![0., 30., 40., 60., 90., 120., 144., 165., 240., 360.].contains(&fixed) {
+        if fixed != 0. && !valid_web_limit(fixed) {
             return 0.;
         }
-        self.0.base = if low { 30. } else { 60. };
+        self.0.base = Cadence::base_hz(low);
         self.0.limit = (fixed != 0.).then_some(fixed);
         self.0.reset_at(frame);
         self.0.selected

@@ -10,6 +10,9 @@ use std::ops::Deref;
 #[derive(Clone, Default)]
 pub struct Tape {
     rows: BTreeMap<u32, Vec<Command>>,
+    /// Counts at a tick catch appends. Cutting a replay can replace a command
+    /// while preserving that count. This revision only belongs to live jobs.
+    pub(super) revision: u64,
     /// The commands up to and including tick `upto` as JSON, with commas between them.
     text: String,
     upto: u32,
@@ -35,10 +38,11 @@ fn append(out: &mut String, start: usize, command: &Command) {
 }
 impl Tape {
     pub(super) fn clear(&mut self) {
-        *self = Self::default();
+        *self = Self { revision: self.revision.wrapping_add(1), ..Self::default() };
     }
     /// Forget the commands after `tick`.
     pub(super) fn cut(&mut self, tick: u32) {
+        self.revision = self.revision.wrapping_add(1);
         self.rows.split_off(&(tick + 1));
         self.handed.split_off(&(tick + 1));
         self.unwrite(tick);
@@ -56,6 +60,7 @@ impl Tape {
     }
     /// The commands after `tick`, to change them.
     pub(super) fn after(&mut self, tick: u32) -> impl Iterator<Item = &mut Command> {
+        self.revision = self.revision.wrapping_add(1);
         self.unwrite(tick);
         self.rows.range_mut(tick + 1..).flat_map(|(_, v)| v)
     }

@@ -4,7 +4,7 @@
 use crate::{runtime::Size, storage::Store};
 use render::{
     Renderer,
-    scalability::{CompiledGraphics, GraphicsSettings, QUALITY_MODES, Vsync},
+    scalability::{CompiledGraphics, GraphicsSettings, QUALITY_MODES, Vsync, parse_shadow_cache},
 };
 use serde_json::{Value, json};
 
@@ -46,25 +46,6 @@ fn choices(height: u32, current: &str) -> impl Iterator<Item = &'static str> {
                 .filter_map(move |(id, lines)| (lines < height || id == current).then_some(id)),
         )
         .chain(std::iter::once("native"))
-}
-
-fn parse_shadow_cache(value: &Value) -> Result<Option<u32>, &'static str> {
-    match value {
-        Value::String(s) if s == "auto" => Ok(None),
-        Value::String(s)
-            if (s == "0" || (s.starts_with(|c: char| c.is_ascii_digit() && c != '0') && s.bytes().all(|b| b.is_ascii_digit()))) =>
-        {
-            s.parse::<u32>()
-                .map(Some)
-                .map_err(|_| "Expected shadow cache auto or a whole MiB value")
-        }
-        Value::Number(n) => n
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
-            .map(Some)
-            .ok_or("Expected shadow cache auto or a whole MiB value"),
-        _ => Err("Expected shadow cache auto or a whole MiB value"),
-    }
 }
 
 pub struct Video {

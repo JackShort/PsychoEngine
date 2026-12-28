@@ -1,6 +1,6 @@
 //! Numeric browser interface for the shared display policy. The adapter sends
 //! display observations, receives the new scale, and retains public histories.
-use super::{Memory, Resolution, Window, bounded_scale};
+use super::{Memory, Resolution, Window, bounded_scale, catalog};
 use crate::scalability::GraphicsSettings;
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -10,13 +10,26 @@ pub fn pe_display_settings(request: &str) -> String {
     let Ok(input) = serde_json::from_str::<Value>(request) else {
         return json!({"error":"Invalid graphics settings"}).to_string();
     };
+    if input["catalog"] == true {
+        return catalog::catalog().to_string();
+    }
+    if let Some(values) = input.get("preferences") {
+        return catalog::preferences(values).to_string();
+    }
     let mut settings = GraphicsSettings::from_stored(input["stored"].as_str().unwrap_or("{}"));
-    if let Some(patch) = input.get("patch") {
-        return match settings.apply_patch(patch) {
-            Ok(()) => settings.model(),
-            Err(error) => json!({"error":error}),
-        }
-        .to_string();
+    if let Some(load) = input["load"].as_str() {
+        settings = settings.load_stored(load);
+    }
+    if let Some(patch) = input.get("patch")
+        && let Err(error) = settings.apply_patch(patch)
+    {
+        return json!({"error":error}).to_string();
+    }
+    if input["read"] == true {
+        return json!({"model":settings.model(), "stored":settings.to_stored()}).to_string();
+    }
+    if input.get("patch").is_some() {
+        return settings.model().to_string();
     }
     let options = settings.compile(input.get("relief"));
     json!({"shading":options.shading,"clusterErrorScale":options.cluster_error_scale}).to_string()
@@ -27,16 +40,24 @@ pub fn pe_quantize_scale(scale: f64, width: u32, height: u32, floor: f64, ceilin
     bounded_scale(scale, width, height, floor, ceiling)
 }
 
+fn transition(before: usize, after: usize) -> f64 {
+    match after.cmp(&before) {
+        std::cmp::Ordering::Greater => 1.,
+        std::cmp::Ordering::Less => 2.,
+        std::cmp::Ordering::Equal => 0.,
+    }
+}
+
 fn bit(v: bool) -> f64 {
     u8::from(v).into()
 }
 
 #[wasm_bindgen]
-pub struct WebDisplayScale(Resolution);
+pub struct WebDisplayScale(Resolution, [u32; 2]);
 
 impl Default for WebDisplayScale {
     fn default() -> Self {
-        Self(Resolution::new(false, None))
+        Self(Resolution::new(false, None), [0; 2])
     }
 }
 
@@ -46,7 +67,7 @@ impl WebDisplayScale {
     fn report(&self) -> Vec<f64> {
         let r = &self.0;
         let (least, most) = r.unhelped.unwrap_or((-1., 0.));
-        let mut row = vec![0.; 30];
+        let mut row = vec![0.; 32];
         row[..11].copy_from_slice(&[
             r.scale,
             r.floor,
@@ -78,6 +99,18 @@ impl WebDisplayScale {
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Keep the page grid separate from the last submitted picture. A
+    /// delayed sample or a temporary headset grid cannot replace the fallback.
+    pub fn size(&mut self, width: f64, height: f64) {
+        self.1 = [width, height].map(|n| {
+            if n.is_finite() && n >= 16. {
+                n.round() as u32
+            } else {
+                0
+            }
+        });
     }
 
     pub fn configure(
@@ -138,8 +171,8 @@ impl WebDisplayScale {
         pool_limit: f64,
         unavailable: bool,
         target_hz: f64,
-        width: u32,
-        height: u32,
+        width: f64,
+        height: f64,
         gpu: &[f64],
     ) -> Vec<f64> {
         let (bytes, limit, reclaim) = if pool {
@@ -155,12 +188,23 @@ impl WebDisplayScale {
         };
         // Browser canvases expose their own output-resolution menu. Desktop
         // may also trim the resolve target on a high-density monitor.
-        self.0.resolve_w = width;
-        self.0.resolve_h = height;
+        let edge = |n: f64, fallback| {
+            if n.is_finite() && n >= 16. {
+                n as u32
+            } else {
+                fallback
+            }
+        };
+        self.0.resolve_w = edge(width, self.1[0]);
+        self.0.resolve_h = edge(height, self.1[1]);
         let change = self
             .0
             .update_from(frame, held, gpu, true, !unavailable, target_hz, reclaim);
         let mut row = self.report();
+        if !matches!(self.0.mode, super::Scale::Auto) {
+            return row;
+        }
+        row[31] = 1.;
         if let Some(w) = self.0.latest {
             row[15..23].copy_from_slice(&[
                 1.,
@@ -174,19 +218,15 @@ impl WebDisplayScale {
             ]);
             if let Some((demote, promote, tier)) = w.relief {
                 row[25..29].copy_from_slice(&[1., demote, promote, tier as f64]);
+                row[30] = transition(tier, self.0.relief.tier());
             }
         }
         if let Some(change) = change {
-            row[23] = match change["reason"].as_str() {
-                Some("memory") => 1.,
-                Some("headroom") => 2.,
-                Some("gpu far over") => 3.,
-                Some("gpu") => 4.,
-                Some("missed frames") => 5.,
-                Some("little gain") => 6.,
-                _ => 0.,
-            };
-            row[24] = change["saved"].as_f64().unwrap_or(0.);
+            row[23] = catalog::SCALE_REASONS
+                .iter()
+                .position(|reason| Some(*reason) == change["reason"].as_str())
+                .unwrap_or_default() as f64;
+            row[24] = change["saved"].as_f64().unwrap_or(f64::NAN);
         }
         row
     }
@@ -234,6 +274,7 @@ impl WebDisplayScale {
         }
         let mut row = self.report();
         if evaluate {
+            row[30] = transition(before, self.0.relief.tier());
             row[25..29].copy_from_slice(&[
                 1.,
                 budget * ratio,
@@ -287,8 +328,8 @@ mod tests {
                 0.,
                 false,
                 60.,
-                1920,
-                1080,
+                1920.,
+                1080.,
                 &gpu(tick - 31, 40.),
             )
         };
@@ -319,8 +360,8 @@ mod tests {
             0.,
             false,
             60.,
-            1920,
-            1080,
+            1920.,
+            1080.,
             &gpu(1, 50.),
         );
         assert_eq!((fixed[0], fixed[15]), (1.2, 0.));
@@ -336,8 +377,8 @@ mod tests {
             32.,
             true,
             0.,
-            640,
-            480,
+            640.,
+            480.,
             &[],
         );
         assert_eq!((pool[0], pool[23]), (0.58, 1.));

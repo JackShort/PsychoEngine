@@ -1,6 +1,7 @@
 //! Controls for projects with a single-seat presentation. They use the same
 //! chords, per-source queue, stick dead zones and reserved keys as the full UI.
 mod dashboard;
+mod flow;
 mod shell;
 use super::radial;
 use serde_json::{Value, json};
@@ -223,6 +224,7 @@ fn prompt(b: &Value, device: &str, names: &Value) -> String {
 }
 #[derive(Default)]
 pub struct ArcadeControls {
+    flow: flow::ArcadeFlow,
     bindings: Vec<Value>,
     walks: bool,
     looks: bool,
@@ -362,6 +364,7 @@ impl ArcadeControls {
         match text(&q["mode"]) {
             "dashboard" => return dashboard::request(q),
             "shell" => return shell::request(q),
+            "flow" => return self.flow.request(q),
             "bindings" => return Value::Array(bindings(q)),
             "name" => return json!(key_name(text(&q["code"]))),
             "pointerName" => return json!(pointer_name(&q["button"])),

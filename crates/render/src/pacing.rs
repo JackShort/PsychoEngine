@@ -4,6 +4,11 @@
 mod relief;
 mod grid;
 mod web_display;
+mod catalog;
+
+fn fixed_scale(v: f64) -> bool {
+    (0.46..=2.).contains(&v)
+}
 pub use crate::cadence::Cadence;
 use relief::{Relief, Window};
 use serde_json::{Value, json};
@@ -276,7 +281,7 @@ impl Resolution {
         if mode == "auto" {
             self.mode = Scale::Auto;
             self.scale = self.start;
-        } else if let Some(v) = mode.as_f64().filter(|v| (0.46..=2.).contains(v)) {
+        } else if let Some(v) = mode.as_f64().filter(|v| fixed_scale(*v)) {
             self.mode = Scale::Fixed(v);
             self.scale = v;
         } else {

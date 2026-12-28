@@ -27,8 +27,8 @@ pub(super) const DEMOTE: f64 = 1.8;
 const LATE: f64 = 1.03;
 /// And the GPU is why if it works for this share of that time.
 const BUSY: f64 = 0.8;
-const DEMOTE_WINDOWS: u32 = 2;
-const PROMOTE_WINDOWS: u32 = 6;
+pub(super) const DEMOTE_WINDOWS: u32 = 2;
+pub(super) const PROMOTE_WINDOWS: u32 = 6;
 
 /// One full timing window at the floor of the render scale.
 pub struct Window {
@@ -63,6 +63,19 @@ pub struct Relief {
 impl Relief {
     pub fn new(low: bool) -> Self {
         Self { steps: if low { LOW } else { STANDARD }, step: 0, lines: Lines::default(), slow: 0, fast: 0, last: Value::Null }
+    }
+    /// Describe the actual ladder without exposing the mutable controller.
+    pub(super) fn tiers(low: bool) -> Value {
+        let mut policy = Self::new(low);
+        let mut rows = Vec::new();
+        for step in 0..=policy.max_tier() {
+            policy.step = step;
+            rows.push(json!({
+                "active":policy.active(), "label":policy.label(), "disabled":policy.disabled(),
+                "shading":policy.shading().unwrap_or_else(|| json!({}))
+            }));
+        }
+        Value::Array(rows)
     }
     pub fn active(&self) -> bool {
         self.step > 0 || self.lines.fewer

@@ -12,6 +12,26 @@ pub const AO_MODES: [&str; 4] = ["auto", "off", "low", "high"];
 pub const TOGGLE_MODES: [&str; 3] = ["auto", "off", "on"];
 pub const VSYNC_MODES: [&str; 3] = ["on", "adaptive", "off"];
 
+/// An explicit zero disables the pool. Corrupt preferences must never do that.
+pub fn parse_shadow_cache(value: &Value) -> Result<Option<u32>, &'static str> {
+    match value {
+        Value::String(s) if s == "auto" => Ok(None),
+        Value::String(s)
+            if (s == "0" || (s.starts_with(|c: char| c.is_ascii_digit() && c != '0') && s.bytes().all(|b| b.is_ascii_digit()))) =>
+        {
+            s.parse::<u32>()
+                .map(Some)
+                .map_err(|_| "Expected shadow cache auto or a whole MiB value")
+        }
+        Value::Number(n) => n
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .map(Some)
+            .ok_or("Expected shadow cache auto or a whole MiB value"),
+        _ => Err("Expected shadow cache auto or a whole MiB value"),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Level {
@@ -263,10 +283,15 @@ impl GraphicsSettings {
 
     /// Leniently load persisted settings, ignoring unknown or malformed keys.
     pub fn from_stored(text: &str) -> Self {
+        Self::default().load_stored(text)
+    }
+
+    /// Overlay individually valid stored fields without clearing other selections.
+    pub(crate) fn load_stored(self, text: &str) -> Self {
         let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(text) else {
-            return Self::default();
+            return self;
         };
-        let mut out = Self::default();
+        let mut out = self;
         if let Some(v) = obj.get("shadows").and_then(Value::as_str).and_then(Level::parse) {
             out.shadows = v;
         }

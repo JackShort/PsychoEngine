@@ -13,6 +13,7 @@ pub struct Ahead{
     pub until:u32,
     /// How many commands each of them read, the next one first.
     read:std::collections::VecDeque<usize>,
+    revision:u64,
     done:Receiver<Done>,
     /// The next one, when it is there and nobody took it yet.
     next:Option<Done>,
@@ -59,7 +60,7 @@ impl Run{
             rules.keep();
             let _=back.send(temp);
         });
-        let mut ahead=Ahead{until:self.state.tick,read:Default::default(),done,next:None,more:Some(more),temp:rest};
+        let mut ahead=Ahead{until:self.state.tick,revision:self.inputs.revision,read:Default::default(),done,next:None,more:Some(more),temp:rest};
         began.then(||{self.send_ahead(&mut ahead,ticks);ahead})
     }
     /// Something that a step alone doesn't do.
@@ -69,7 +70,7 @@ impl Run{
     }
     /// Whether further ticks may follow these. If not, take them all and begin anew.
     pub fn may_extend(&self,ahead:&Ahead)->bool{
-        ahead.more.is_some()&&ahead.until<self.state.limit&&!self.more_than_steps()&&!self.has_progress_to_hand()
+        ahead.revision==self.inputs.revision&&ahead.more.is_some()&&ahead.until<self.state.limit&&!self.more_than_steps()&&!self.has_progress_to_hand()
     }
     /// Begin the ticks after these, `ticks` at most. Their input is what `control_after` got.
     pub fn extend_ahead(&mut self,ahead:&mut Ahead,ticks:u32)->bool{
@@ -89,7 +90,7 @@ impl Run{
     /// Does the next outstanding step still describe this run and its inputs?
     /// This is non-consuming so a player can avoid waiting for stale work.
     pub fn can_take_ahead(&self,ahead:&Ahead)->bool{
-        self.state.tick<ahead.until&&self.state.result.is_none()&&self.paused_error.is_none()
+        ahead.revision==self.inputs.revision&&self.state.tick<ahead.until&&self.state.result.is_none()&&self.paused_error.is_none()
             &&ahead.until-self.state.tick==ahead.read.len() as u32
             &&ahead.read.front().copied()==Some(self.inputs.get(&(self.state.tick+1)).map_or(0,Vec::len))
     }
@@ -127,6 +128,30 @@ mod tests{
 
     fn text(run:&Run)->String{serde_json::to_string(&run.state).unwrap()}
     fn push(run:&mut Run,value:u32){run.control(json!({"right":value%2})).unwrap();}
+
+    #[test]
+    fn replay_branch_replacing_one_command_rejects_the_old_tick() {
+        let (p, code) = game(false);
+        let mut run = Run::new(&p, &code, 9, 0).unwrap();
+        run.control(json!({"moveX": -1})).unwrap();
+        run.advance(2).unwrap();
+        run.seek(0).unwrap();
+        let mut old = run.begin_ahead(1).unwrap();
+        assert!(run.can_take_ahead(&old));
+        run.control(json!({"moveX": 1})).unwrap();
+        assert_eq!(run.inputs.get(&1).map(Vec::len), Some(1));
+        assert!(!run.may_extend(&old));
+        assert!(!run.can_take_ahead(&old));
+        assert!(!run.take_ahead(&mut old).unwrap());
+        run.end_ahead(old);
+        let mut fresh = run.begin_ahead(1).unwrap();
+        assert!(run.take_ahead(&mut fresh).unwrap());
+        run.end_ahead(fresh);
+        let mut serial = Run::new(&p, &code, 9, 0).unwrap();
+        serial.control(json!({"moveX": 1})).unwrap();
+        serial.advance(1).unwrap();
+        assert_eq!(text(&run), text(&serial));
+    }
 
     #[test]
     fn taking_background_ticks_respects_the_live_seek_policy(){

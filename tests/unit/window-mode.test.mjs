@@ -3,7 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import vm from 'node:vm'
-import {Resolution,ANTI_ALIASING_MODES,outputPreference,deviceProfile,sceneSize} from '../../web/resolution.mjs'
+import {Resolution,ANTI_ALIASING_MODES,GRAPHICS_OPTIONS,QUALITY_MODES,GraphicsSettings,Cadence,displayPreferences,deviceProfile,sceneSize} from '../../web/resolution.mjs'
 import {keyFlags,pointerFlags,systemKey} from '../../web/input.mjs'
 
 // Exercise the stock host's actual route → worker feedback → platform command
@@ -14,12 +14,13 @@ const settled=()=>new Promise(resolve=>setImmediate(resolve))
 
 // The browser host's saved settings, viewport, and platform command handler.
 function graphics(store){
-  const ctx={deviceProfile,sceneSize,outputPreference,ANTI_ALIASING_MODES,profile:'compact',Resolution,
+  const ctx={deviceProfile,sceneSize,displayPreferences,ANTI_ALIASING_MODES,GRAPHICS_OPTIONS,QUALITY_MODES,GraphicsSettings,Cadence,Resolution,
+    phone:()=>false,navigator:{hardwareConcurrency:4},presented:[],
     localStorage:store,innerWidth:960,innerHeight:600,devicePixelRatio:2,currentFrame:()=>0,stereo:null,
     settings:{scale:1},resetPresentation(){},getComputedStyle:()=>({}),byId(){},
     sample:(items,msg)=>items.push(msg),errors:[]}
   const api=vm.runInNewContext([
-    block('function preference(','const preferred='),block('const resolution=new Resolution','const shadowKey='),
+    block('function preference(','export function setShadowCacheBudget('),'restoreDisplay()',
     block('function size()','// Drop device state'),block('function intent(','function pollDevices('),
     `let view=size()
     renderFeatures={spatial:true,antiAliasing:true}
@@ -238,13 +239,12 @@ test('platform host accepts all five quality tiers, lifted speed, Reverse-Z clip
     const ctx={
       localStorage:{getItem:k=>k==='game.renderer.profile'?tier:null,setItem(){}},
       phone:()=>false,innerWidth:3840,innerHeight:2160,devicePixelRatio:1,navigator:{hardwareConcurrency:8},
-      deviceProfile,sceneSize,outputPreference,ANTI_ALIASING_MODES,Resolution,currentFrame:()=>0,stereo:null,
+      deviceProfile,sceneSize,displayPreferences,ANTI_ALIASING_MODES,GRAPHICS_OPTIONS,QUALITY_MODES,GraphicsSettings,Cadence,Resolution,currentFrame:()=>0,stereo:null,
       settings:{scale:1},resetPresentation(){},getComputedStyle:()=>({}),byId(){},
       rules:new InputRules(),sample:(items,msg)=>items.push(msg),errors:[],speed:1,camera:null,baseCamera:null,cameras:{},cut:false
     }
     const api=vm.runInNewContext([
-      block('function preference(','const resolution='),
-      block('const resolution=new Resolution','const shadowKey='),
+      block('function preference(','export function setShadowCacheBudget('),'restoreDisplay()',
       block('function size()','// Drop device state'),
       block('function intent(','function pollDevices('),
       block('function headsetShape(','function settleStereo('),

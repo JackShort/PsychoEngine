@@ -32,11 +32,11 @@ let defaults,prefs,slots,levels,quality,width,height,scale,compact
 const profile=()=>plan('viewport',{env:environment(),quality:prefs.quality}).quality
 let worker,game,config,ui={},hud,sim,input,display,audio,menuCamera
 let cameraArm,progress
-let mode='loading',ready=false,frameJob,operation,replay,recovery,sequence=0
+let mode='loading',ready=false,frameJob,pendingRecord,replay,sequence=0
+let opening=false,busy=false,active=false
 let stamp=0,deadline=0,tick=0,cut=true,lastAuto=0,capture,noticeTimeout,run=0,neutral=false
 const records=new Map()
 const metrics={shell:now(),frames:0,skips:0,visibility:0,resizes:0,recoveries:0,intervals:[],input:[],phases:[],levels:[]}
-const playing=()=>mode==='playing'||mode==='replay'&&!replay.paused
 const s=(id,fallback)=>typeof ui.strings?.[id]==='string'?ui.strings[id]:fallback
 const bounded=(list,item,capacity=72)=>{if(list.length===capacity)list.shift();list.push(item)}
 
@@ -102,11 +102,6 @@ function cover(eyebrow,name,body,actions,progress){
   announce('tips',mode==='menu'?ui.tips:'')
   if(progress)announce('progress',progress)
 }
-function wait(heading){
-  phase('starting')
-  $('load').removeAttribute('value')
-  cover('',ui.title,'',[],heading)
-}
 function screen(name){
   return plan('screen',{screen:name,phase:mode,tick,saved:!!resumeSlot(),name:game.name,description:game.description,
     outcome:hud.outcome,result:hud.play?.result,ui:{eyebrow:ui.eyebrow,title:ui.title,description:ui.description,
@@ -119,50 +114,68 @@ function show(view){
   cover(view.eyebrow,view.heading,view.body,view.actions)
   if(view.focus)focus(view.focus)
 }
-function menu(){
-  const view=screen('menu')
-  if(operation?.item)post('leaveSave')
-  replay=null;operation=null
-  phase('menu')
-  if(view.restart){
-    run++
-    post('reset',{id:'menu-'+(++sequence),seed:game.seed,seat:0})
-    progress.start()
+// The input surface owns run boundaries, save tokens and the replay cursor.
+// Only this adapter handles the recording bytes, gestures and actual worker.
+function transition(event,fields,item){
+  if(!input)return
+  const v=input.decide('flow',{event,tick,observed:hud.tick,ended:!!hud.outcome,hidden:document.hidden,...fields})
+  if(!v)return
+  ;({ready,run,active,busy,opening,replay}=v.state)
+  if(v.dropFrame)frameJob=null
+  if(v.lost)metrics.recoveries++
+  if(v.leave)post('leaveSave')
+  if(v.failed)progress.failed()
+  if(v.invalid==='foreign'){refuse(pendingRecord);foreignTold=true}
+  if(v.invalid==='record')pendingRecord.invalid=true
+  if(!opening)pendingRecord=null
+  if(v.resume!=null)progress.start(true,v.resume)
+  if(v.begun)progress.begun()
+  if(v.neutral!=null)neutral=v.neutral
+  if(v.opened)tick=lastAuto=hud.tick
+  if(v.sync)tick=hud.tick
+  if(v.cut)cut=true
+  if(v.opened||v.resetDisplay)display.reset()
+  if(v.phase)phase(v.phase)
+  if(v.screen)show(screen(v.screen))
+  if(v.foreign)tellForeign()
+  if(v.heading||v.graphics){
+    $('load').removeAttribute('value')
+    cover('',v.graphics?game?.name:ui.title,'',[],v.heading||v.graphics)
   }
-  cut=true
-  show(view)
-  tellForeign()
+  if(v.progress!=null)$('load').value=v.progress
+  if(v.reveal){$('actions').hidden=$('turnBack').hidden=false;focus('turnBack')}
+  if(v.gesture!=null)gesture(v.gesture)
+  if(v.restore){
+    pendingRecord=item
+    post('restore',{id:v.restore,request:v.restore,record:item.record,state:item.state})
+  }
+  if(v.reset){post('reset',{id:v.reset,seed:game.seed,seat:0});progress.start()}
+  if(v.save)post('save',{id:v.save})
+  if(v.activate)input.activate()
+  if(v.update)display.update(hud.play)
+  if(v.sound||v.playback){
+    stamp=deadline=0
+    audio.scene(v.playback?.sound||v.sound,tick)
+  }
+  if(v.playback){
+    icon('playback',v.playback.icon,v.playback.label)
+    $('scrub').max=replay.end
+  }
+  if(v.seek)post('seek',v.seek)
+  if(v.time){
+    $('scrub').value=tick
+    announce('elapsed',clock(v.time.elapsed)+' / '+clock(v.time.duration))
+  }
+  if(v.notice)notice(v.notice,v.duration)
 }
-function pause(){
-  if(!prefs)return
-  const action=plan('navigate',{input:'pause',phase:mode})
-  if(action==='replayPause')return replayPaused(true)
-  if(action!=='pause')return
-  phase('paused')
-  const view=screen('pause')
-  show(view)
-  if(view.save)post('save',{id:'auto'})
-}
-function enter(releaseHeld=mode==='paused'){
-  if(mode==='paused')run++
-  neutral=releaseHeld
-  tick=hud.tick
-  phase('playing')
-  const action=plan('navigate',{input:'enter',outcome:!!hud.outcome,hidden:document.hidden})
-  if(action==='result')return result()
-  if(action==='pause')return pause()
-  input.activate()
-  display.update(hud.play)
-}
-function result(){
-  phase('result')
-  show(screen('result'))
-  post('save',{id:'last'})
-}
+const menu=()=>transition('menu')
+const pause=()=>transition('pause')
+const turnBack=e=>transition('cancel',{pointer:!!e,now:now()})
+const toggleReplay=()=>transition('toggle')
+const start=(item,watch=false)=>transition('start',{saved:!!item,slot:item?.slot,ticks:item?.ticks,watch},item)
 function fail(reason){
   if(mode==='failure')return
-  ready=false;operation=null;frameJob=null
-  if(prefs)phase('failure')
+  if(input)transition('failure')
   else mode=document.body.dataset.phase='failure' // Startup can fail before a module is available.
   const text=failureText(reason,'Unable to continue',360)
   cover(game?.name||document.title,text.title,text.message,prefs&&latest()?['again','recover']:['again'])
@@ -347,88 +360,6 @@ function gesture(play=false){
   audio.unlock()
   if(play)input.requestLock()
 }
-function start(item,watch=false){
-  const action=plan('start',{ready,busy:!!operation,item:!!item,watch})
-  if(!action)return
-  const id='open-'+(++sequence)
-  operation={id,item,watch,previous:mode}
-  wait(action.heading)
-  gesture(action.lock)
-  if(action.restore)post('restore',{record:item.record,state:item.state,id})
-  else post('reset',{id,seed:game.seed,seat:0})
-  // A save opens in slices, and the run before it is there until `restored` comes.
-  if(!item)progress.start()
-}
-// The game goes on as it stood, unless the save was open before the worker heard of this.
-let left
-let shown=0
-function turnBack(e){
-  // A second press on Continue does not mean the button that came up in between. Escape does.
-  if(!plan('turnBack',{opening:!!operation?.item,pointer:!!e,since:now()-shown}))return
-  post('leaveSave')
-  left=operation;operation=null
-  comeBack(left)
-}
-function comeBack({previous}){
-  if(plan('return',{phase:previous})==='paused'){phase('playing');pause()}
-  else menu()
-}
-function opened(id){
-  const one=operation??left
-  if(one?.id!==id)return
-  const {item,watch}=one
-  operation=left=null
-  tick=lastAuto=hud.tick
-  run++
-  cut=true
-  display.reset()
-  if(watch){
-    replay={end:item.ticks,paused:false,seek:null,desired:0}
-    phase('replay')
-    icon('playback','pause','Pause replay')
-    $('scrub').max=item.ticks
-    seek(0)
-  }else enter(!!item)
-}
-function replayPaused(paused){
-  if(mode!=='replay')return
-  replay.paused=paused
-  stamp=deadline=0
-  const action=plan('playback',{paused})
-  icon('playback',action.icon,action.label)
-  audio.scene(action.sound,tick)
-}
-function seek(n){
-  if(!replay)return
-  replay.desired=plan('seek',{tick:n,end:replay.end})
-  if(replay.seek)return
-  replay.seek='seek-'+(++sequence)
-  post('seek',{id:replay.seek,tick:replay.desired})
-}
-function replayTime(){
-  if(!replay||replay.seek)return
-  $('scrub').value=tick
-  const time=plan('time',{tick,end:replay.end})
-  announce('elapsed',clock(time.elapsed)+' / '+clock(time.duration))
-  if(time.done&&!replay.paused)replayPaused(true)
-}
-function seeked({id}){
-  if(!replay)return
-  const action=plan('seeked',{id,pending:replay.seek,desired:replay.desired,tick:hud.tick})
-  if(!action)return
-  replay.seek=null
-  if(action==='again')return seek(replay.desired)
-  tick=hud.tick
-  run++;cut=true;stamp=deadline=0
-  display.reset();display.update(hud.play)
-  audio.scene(replay.paused?'paused':'replay',tick)
-  replayTime()
-}
-function toggleReplay(){
-  if(!replay)return
-  if(plan('time',{tick,end:replay.end}).done)seek(0)
-  replayPaused(!replay.paused)
-}
 
 function settings(){
   const {keys,...values}=prefs
@@ -520,7 +451,7 @@ function showPanel(page){
 }
 function navigate(intent){
   if(!prefs)return
-  const action=plan('navigate',{input:intent,phase:mode,panel:panel.open,capture:!!capture,opening:!!operation,saved:!!resumeSlot()})
+  const action=plan('navigate',{input:intent,phase:mode,panel:panel.open,capture:!!capture,opening,saved:!!resumeSlot()})
   switch(action){
     case 'cancel':
       capture.dataset.capture='false'
@@ -534,7 +465,7 @@ function navigate(intent){
     case 'pause':pause();break
     case 'begin':$('begin').click();break
     case 'playback':toggleReplay();break
-    case 'enter':gesture(true);enter();break
+    case 'enter':transition('enter');break
     case 'restore':start(resumeSlot());break
   }
 }
@@ -604,7 +535,7 @@ function bindPage(){
   document.addEventListener('fullscreenchange',()=>icon('expand',document.fullscreenElement?'collapse':'expand',
     document.fullscreenElement?'Exit full screen':'Full screen'))
   $('playback').onclick=toggleReplay
-  $('scrub').oninput=e=>{replayPaused(true);seek(e.target.valueAsNumber)}
+  $('scrub').oninput=e=>transition('scrub',{target:e.target.valueAsNumber})
   document.addEventListener('visibilitychange',()=>{
     stamp=deadline=0;metrics.visibility++
     if(document.hidden){pause();progress?.flush();audio?.suspend()}
@@ -612,7 +543,7 @@ function bindPage(){
   // A controller can start play before the browser permits Web Audio. The
   // first trusted interaction on the page can unlock it without a restart.
   for(const name of ['pointerdown','keydown'])document.addEventListener(name,e=>{
-    if(e.isTrusted&&playing()&&prefs?.sound&&audio?.ctx?.state!=='running')audio?.unlock()
+    if(e.isTrusted&&active&&prefs?.sound&&audio?.ctx?.state!=='running')audio?.unlock()
   })
   window.addEventListener('blur',pause)
   window.addEventListener('pagehide',()=>{pause();progress?.flush()})
@@ -634,6 +565,7 @@ function configure(data){
   if(saved&&typeof saved==='object'&&!Array.isArray(saved))prefs.keys=saved
   readSlots()
   input=new PlayerInput(canvas,config.controls||{},prefs,{pause,notice,back,accept,key:keyboard,pad:padChanged})
+  transition('boot')
   display=new Display(ui,prefs,input)
   audio=new Mixer({base:config.audio},prefs,build,(caption,ms)=>display.caption(caption,ms),data.audioModule,game.budgets)
   const mixer=audio
@@ -655,35 +587,16 @@ function resize(){
   fitTitle()
   cut=true;metrics.resizes++
 }
-function suspendGraphics(changing){
-  if(recovery)return
-  ready=false;frameJob=null
-  if(!changing)metrics.recoveries++
-  recovery={prior:mode,changing}
-  phase('recovering')
-  $('load').removeAttribute('value')
-  cover('',game?.name,'',[],changing?'Updating graphics':'Restoring graphics')
-}
 function changeQuality(){
-  suspendGraphics(true)
+  transition('suspend',{changing:true})
   quality=profile()
   resize()
   post('quality',{quality})
 }
-function recovered(){
-  const prior=plan('navigate',{input:'recover',phase:recovery?.prior,replay:!!replay})
-  ready=true;cut=true;recovery=null
-  if(prior==='paused'){
-    phase('playing');pause()
-  }else if(prior==='replay'){
-    phase('replay');replayPaused(true)
-  }else if(prior==='result')result()
-  else menu()
-}
 
 function changed(data){
   hud=data.hud
-  const event=plan('status',{phase:mode,paused:replay?.paused,all:data.all,busy:!!(operation||replay?.seek),
+  const event=plan('status',{phase:mode,paused:replay?.paused,all:data.all,busy,
     hidden:document.hidden,tick:hud.tick,last:lastAuto,ended:!!hud.outcome})
   if(event.jump){cameraArm=undefined;audio?.state(hud.tick,data.listener?{...hud.play,camera:data.listener}:hud.play,data.events,true,data.acoustics)}
   if(!event.update)return
@@ -692,7 +605,7 @@ function changed(data){
     audio.state(hud.tick,data.listener?{...hud.play,camera:data.listener}:hud.play,data.events,false,data.acoustics)
     input?.haptics.events(data.events,hud.tick,{live:event.haptics})
   }
-  if(event.result)result()
+  if(event.result)transition('result')
   else if(event.autosave){
     lastAuto=hud.tick
     post('save',{id:'auto'})
@@ -703,7 +616,7 @@ function receivedFrame(data){
   if(!job)return
   const previous=metrics.input.at(-1)
   const action=plan('receipt',{
-    expected:job.sequence,sequence:data.sequence,run,owner:job.run,busy:!!(operation||replay?.seek),
+    expected:job.sequence,sequence:data.sequence,run,owner:job.run,busy,
     phase:mode,input:!!job.input,elapsed:job.elapsed,tick:data.tick,last:job.tick,
     neutral:job.neutral,changed:job.changed,held:!!(previous&&Object.keys(previous.values).length),
   })
@@ -731,7 +644,7 @@ function receivedFrame(data){
   }
   if(action.draw){
     display.draw(data.matrix)
-    replayTime()
+    if(replay)transition('time')
   }
 }
 function receive({data:d}){
@@ -744,34 +657,18 @@ function receive({data:d}){
       break
     case 'world':configure(d);break
     case 'ready':
-      ready=true;metrics.ready=now();metrics.load=d.metrics
+      transition('ready');metrics.ready=now();metrics.load=d.metrics
       $('load').value=.92;announce('progress','Drawing the first frame');break
     case 'frame':receivedFrame(d);break
     case 'state':changed(d);break
     case 'progress':progress.take(d.write);break
-    case 'opening':
-      $('load').value=d.tick/d.ticks
-      if(operation&&$('turnBack').hidden){$('actions').hidden=$('turnBack').hidden=false;shown=now();$('turnBack').focus()}
-      break
-    case 'restored':progress.start(true,(operation??left)?.item?.slot==='imported') // And on as after a reset.
-    case 'reset':progress.begun();opened(d.id);break
+    case 'opening':transition('opening',{id:d.request,done:d.tick,ticks:d.ticks,now:now()});break
+    case 'restored':case 'reset':case 'seeked':case 'invalid':
+      transition(d.type,{id:d.id,reason:d.reason});break
     case 'snapshot':store(d);break
-    case 'seeked':seeked(d);break
-    case 'invalid':{
-      if(!operation&&left?.id===d.id)break
-      progress.failed()
-      const other=operation?.item&&String(d.reason).includes('other_version')
-      if(other)refuse(operation.item)
-      else if(operation?.item)operation.item.invalid=true
-      if(other)foreignTold=true
-      const from=operation
-      operation=null
-      comeBack(from??{})
-      notice(other?'This save is from another version of the game and does not fit this one. It stays stored.':'This recording could not be restored. '+d.reason,other?8000:4400);break
-    }
     case 'statistics':metrics.graphics={frame:d.frame,internal:d.internal,bytes:d.bytes,gi:d.gi,profile:d.profile};break
-    case 'recovering':suspendGraphics(false);break
-    case 'recovered':recovered();break
+    case 'recovering':transition('suspend');break
+    case 'recovered':transition('recover');break
     case 'skip':frameJob=null;metrics.skips++;break
     case 'level':bounded(metrics.levels,d,48);break
     case 'notice':notice(d.text);break
@@ -784,7 +681,7 @@ function frame(t){
   requestAnimationFrame(frame)
   if(document.hidden)return
   input?.poll()
-  if(!ready||frameJob||operation||replay?.seek)return
+  if(!ready||frameJob||busy)return
   const timing=plan('frame',{phase:mode,paused:replay?.paused,compact,now:t,deadline,stamp,tick,end:replay?.end,
     camera:menuCamera,motion:prefs.motion,drift:ui.drift,portrait:innerHeight>innerWidth,portraitScale:ui.portraitFovScale})
   if(!timing)return

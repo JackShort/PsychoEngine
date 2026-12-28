@@ -19,13 +19,15 @@ if [ "${2:-}" = "--verification" ]; then
   symbols=""
 fi
 tool=cargo
-target=target
+# Read the output from the same directory that Cargo writes, even when the
+# caller isolates intermediates from the installation under target/client.
+target="${CARGO_TARGET_DIR:-target}"
 # Keep the regular player and its release seed intact. The caller supplies a
 # nightly with rust-src. Never opt into RUSTC_BOOTSTRAP from a build script.
 if [ "${PE_WEB_THREADS:-}" = 1 ]; then
   tool=cargo-web-threads
   out="$out-threaded"
-  target="${CARGO_TARGET_DIR:-target}/web-threaded"
+  target="$target/web-threaded"
   export CARGO_TARGET_DIR="$target"
 fi
 scripts/with-env python3 -B scripts/release_env.py "$tool" build --locked -p player --target wasm32-unknown-unknown --profile "$mode" $extras

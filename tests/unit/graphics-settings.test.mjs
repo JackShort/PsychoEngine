@@ -10,7 +10,7 @@ import {
   GRAPHICS_OPTIONS,
   QUALITY_MODES,
   ANTI_ALIASING_MODES,
-  outputPreference,
+  displayPreferences,
   deviceProfile,sceneSize,
   shadowCacheBudget,
 } from '../../web/resolution.mjs'
@@ -18,7 +18,7 @@ import {
 const hostSrc = readFileSync(new URL('../../web/platform.mjs', import.meta.url), 'utf8')
 const block = (a, b) => hostSrc.slice(hostSrc.indexOf(a), hostSrc.indexOf(b, hostSrc.indexOf(a)))
 
-function makeHost(saved = new Map()) {
+function makeHost(saved = new Map(), resizeAtConnection = null) {
   const storage = {
     getItem: k => (saved.has(k) ? saved.get(k) : null),
     setItem: (k, v) => saved.set(k, String(v)),
@@ -26,13 +26,14 @@ function makeHost(saved = new Map()) {
   }
   const sent = []
   const ctx = {
+    resizeAtConnection,
     Resolution,
     Cadence,
     GraphicsSettings,
     GRAPHICS_OPTIONS,
     QUALITY_MODES,
     ANTI_ALIASING_MODES,
-    outputPreference,
+    displayPreferences,
     deviceProfile,sceneSize,
     shadowCacheBudget,
     phone: () => false,
@@ -66,11 +67,13 @@ function makeHost(saved = new Map()) {
       block('function size()', '// Drop device state'),
       block('function command(', 'function pollDevices('),
       block('export function displayControl()', 'export function inspect()').replace(/\bexport function /g, 'function '),
-      `let view = size()
+      `if (resizeAtConnection) [innerWidth,innerHeight]=resizeAtConnection
+      restoreDisplay()
+      let view = size()
       renderFeatures = { spatial: true, antiAliasing: true }
       const ctrl = displayControl()
       ;({
-        ctrl,
+        ctrl, displayInputs,
         read: graphicsDisplay,
         command: (name, data) => command({ kind: 'platform', name, data }),
         compile: () => graphicsSettings.compile(resolution.shading),
@@ -272,4 +275,19 @@ test('the outer sun cascade is optional across storage, relief and reset', () =>
   assert.equal(g.compile({outerSunCascade:true}).shading.outerSunCascade, false)
   g.applyPatch({reset:true})
   assert.equal(g.compile().shading, null)
+})
+
+test('a resize during startup changes the viewport without splitting the worker and page profiles', () => {
+  const stored = new Map([['game.renderer.cadence','90'],['game.renderer.resolution','0.72'],
+    ['game.renderer.graphics','{"ambientOcclusion":"low"}'],['game.renderer.shadowCacheMiB','0']])
+  const { api } = makeHost(stored,[600,400])
+  assert.equal(api.displayInputs.w,1920)
+  assert.equal(api.profile,'standard')
+  assert.deepEqual([...api.view.viewport.size],[600,400])
+  assert.equal(api.ctrl.read().scale,.72)
+  assert.equal(api.ctrl.read().targetHz,90)
+  assert.equal(api.ctrl.read().shadowCacheMiB,0)
+  assert.equal(api.ctrl.read().graphics.ambientOcclusion,'low')
+  assert.equal(api.ctrl.apply({quality:'compact'}).display.scale,.72)
+  assert.equal(api.ctrl.read().targetHz,90)
 })
