@@ -151,6 +151,13 @@ priv fn ear_intersects(pool: EarPool, p1: u32, q1: u32, p2: u32, q2: u32) -> boo
     let o2 = ear_sign(ear_node_area(pool, p1, q1, q2))
     let o3 = ear_sign(ear_node_area(pool, p2, q2, p1))
     let o4 = ear_sign(ear_node_area(pool, p2, q2, q1))
+    if pool.single {
+        // The cut polygon treats identical edges as crossings. Endpoint
+        // and collinear contacts use the side test in the source plane.
+        return (ear_equals(pool,p1,p2) && ear_equals(pool,q1,q2))
+            || (ear_equals(pool,p1,q2) && ear_equals(pool,q1,p2))
+            || ((o1>0i32)!=(o2>0i32) && (o3>0i32)!=(o4>0i32))
+    }
     if o1 != o2 && o3 != o4 { return true }
     if o1 == 0i32 && ear_on_segment(pool, p1, p2, q1) { return true }
     if o2 == 0i32 && ear_on_segment(pool, p1, q2, q1) { return true }
@@ -197,19 +204,20 @@ priv fn ear_middle_inside(pool: EarPool, a: u32, b: u32) -> bool {
     let inside = false
     let an = pool.nodes[a.to_u64()]
     let bn = pool.nodes[b.to_u64()]
-    let px = (an.x + bn.x) * 0.5
-    let py = (an.y + bn.y) * 0.5
+    let px = if pool.single { ((an.x.to_f32()+bn.x.to_f32())*0.5f32).to_f64() } else { (an.x + bn.x) * 0.5 }
+    let py = if pool.single { ((an.y.to_f32()+bn.y.to_f32())*0.5f32).to_f64() } else { (an.y + bn.y) * 0.5 }
     let guard: u64 = 0u64
     let limit = pool.nodes.len() + 2u64
     while guard < limit {
         guard += 1u64
         let pn = pool.nodes[p.to_u64()]
         let pnext = pool.nodes[pn.next.to_u64()]
-        if ((pn.y > py) != (pnext.y > py))
-            && pnext.y != pn.y
-            && px < (pnext.x - pn.x) * (py - pn.y) / (pnext.y - pn.y) + pn.x
-        {
-            inside = !inside
+        if (pn.y > py) != (pnext.y > py) && pnext.y != pn.y {
+            let at = if pool.single {
+                ((pnext.x.to_f32()-pn.x.to_f32())*(py.to_f32()-pn.y.to_f32())
+                    /(pnext.y.to_f32()-pn.y.to_f32())+pn.x.to_f32()).to_f64()
+            } else { (pnext.x - pn.x) * (py - pn.y) / (pnext.y - pn.y) + pn.x }
+            if px < at { inside = !inside }
         }
         p = pn.next
         if p == a { break }
@@ -224,6 +232,9 @@ priv fn ear_is_valid_diagonal(pool: EarPool, a: u32, b: u32) -> bool {
     let bi = pool.nodes[b.to_u64()].i
     if pool.nodes[an.to_u64()].i == bi || pool.nodes[ap.to_u64()].i == bi { return false }
     if ear_intersects_polygon(pool, a, b) { return false }
+    if pool.single {
+        return ear_locally_inside(pool,a,b) && ear_locally_inside(pool,b,a) && ear_middle_inside(pool,a,b)
+    }
     let bp = pool.nodes[b.to_u64()].prev
     let bn = pool.nodes[b.to_u64()].next
     (ear_locally_inside(pool, a, b)
@@ -387,13 +398,18 @@ priv fn ear_find_hole_bridge(pool: EarPool, hole: u32, outer_node: u32) -> u32 {
             if x <= hx && x > qx {
                 qx = x
                 m = if pn.x < pnext.x { p } else { pn.next }
-                if x == hx { return m }
+                if x == hx {
+                    if !pool.single { return m }
+                    if hy == pn.y { return p }
+                    if hy == pnext.y { return pn.next }
+                }
             }
         }
         p = pn.next
         if p == outer_node { break }
     }
     if m == NO_NODE { return NO_NODE }
+    if pool.single && hx == qx { return pool.nodes[m.to_u64()].prev }
 
     // Look for points inside the triangle of hole point, segment intersection and endpoint.
     let stop = m
@@ -401,12 +417,16 @@ priv fn ear_find_hole_bridge(pool: EarPool, hole: u32, outer_node: u32) -> u32 {
     let mx = mn.x
     let my = mn.y
     let tan_min = 1.0e300
-    p = m
+    p = if pool.single { mn.next } else { m }
     guard = 0u64
     while guard < limit {
         guard += 1u64
         let pn = pool.nodes[p.to_u64()]
-        let in_tri = if hy < my {
+        let in_tri = if pool.single {
+            let left = if hy < my { hx } else { qx }
+            let right = if hy < my { qx } else { hx }
+            ear_point_in_triangle(true,left,hy,mx,my,right,hy,pn.x,pn.y)
+        } else if hy < my {
             ear_point_in_triangle(pool.single, hx, hy, qx, hy, mx, my, pn.x, pn.y)
         } else {
             ear_point_in_triangle(pool.single, qx, hy, hx, hy, mx, my, pn.x, pn.y)
@@ -418,7 +438,7 @@ priv fn ear_find_hole_bridge(pool: EarPool, hole: u32, outer_node: u32) -> u32 {
             if ear_locally_inside(pool, p, hole)
                 && (tan < tan_min
                     || (tan == tan_min
-                        && (pn.x > pool.nodes[m.to_u64()].x || ear_sector_contains_sector(pool, m, p))))
+                        && (pn.x > pool.nodes[m.to_u64()].x || (!pool.single && ear_sector_contains_sector(pool, m, p)))))
             {
                 m = p
                 tan_min = tan
@@ -440,7 +460,10 @@ priv fn ear_get_leftmost(pool: EarPool, start: u32) -> u32 {
         guard += 1u64
         let pn = pool.nodes[p.to_u64()]
         let ln = pool.nodes[leftmost.to_u64()]
-        if pn.x < ln.x || (pn.x == ln.x && pn.y < ln.y) {
+        // In a single precision cut the first vertex inserted at this x
+        // wins, even when the outline had to be traversed in reverse.
+        let before = if pool.single { p < leftmost } else { pn.y < ln.y }
+        if pn.x < ln.x || (pn.x == ln.x && before) {
             leftmost = p
         }
         p = pn.next
@@ -455,7 +478,10 @@ priv fn ear_eliminate_hole(mut pool: EarPool, hole: u32, outer_node: u32) -> u32
     if bridge == NO_NODE { return outer_node }
     let bridge_reverse = ear_split_polygon(mut pool, bridge, hole)
     let _ = ear_filter_points(mut pool, bridge_reverse, pool.nodes[bridge_reverse.to_u64()].next)
-    ear_filter_points(mut pool, bridge, pool.nodes[bridge.to_u64()].next)
+    // A cut surface resumes clipping from its original outer contour.
+    // Starting at the bridge changes the diagonals of a non-planar cap.
+    let start = if pool.single { outer_node } else { bridge }
+    ear_filter_points(mut pool, start, pool.nodes[start.to_u64()].next)
 }
 
 @deterministic
@@ -477,7 +503,7 @@ priv fn ear_eliminate_holes(
             queue.push(ear_get_leftmost(pool, list))
         }
     }
-    // Insertion sort holes by leftmost x (then y, then slope) matching earcut
+    // Cuts sort holes stably by x. Profiles break ties by y and slope.
     let n = queue.len()
     let i: u64 = 1u64
     while i < n {
@@ -485,7 +511,7 @@ priv fn ear_eliminate_holes(
         while j > 0u64 {
             let a = pool.nodes[queue[j - 1u64].to_u64()]
             let b = pool.nodes[queue[j].to_u64()]
-            let gt = if a.x != b.x {
+            let gt = if pool.single || a.x != b.x {
                 a.x > b.x
             } else if a.y != b.y {
                 a.y > b.y
@@ -698,7 +724,7 @@ priv fn ear_cure_local_intersections(mut pool: EarPool, start_in: u32, mut trian
         p = pool.nodes[p.to_u64()].next
         if p == start { break }
     }
-    ear_filter_points(mut pool, p, NO_NODE)
+    if pool.single { p } else { ear_filter_points(mut pool, p, NO_NODE) }
 }
 
 @deterministic
@@ -766,6 +792,9 @@ priv fn ear_linked(
             triangles.push(pool.nodes[ear.to_u64()].i.to_u64())
             triangles.push(pool.nodes[next.to_u64()].i.to_u64())
             pool.remove_node(ear)
+            // A large concave cut can require many loops over the ring.
+            // Each clipped vertex shortens it, so count only stalled work.
+            if pool.single { guard = 0u64 }
             ear = pool.nodes[next.to_u64()].next
             stop = pool.nodes[next.to_u64()].next
             continue
@@ -776,7 +805,8 @@ priv fn ear_linked(
                 let filtered = ear_filter_points(mut pool, ear, NO_NODE)
                 ear_linked(mut pool, filtered, mut triangles, min_x, min_y, inv_size, 1u32)
             } else if pass == 1u32 {
-                let cured = ear_cure_local_intersections(mut pool, ear_filter_points(mut pool, ear, NO_NODE), mut triangles)
+                let start = if pool.single { ear } else { ear_filter_points(mut pool, ear, NO_NODE) }
+                let cured = ear_cure_local_intersections(mut pool, start, mut triangles)
                 ear_linked(mut pool, cured, mut triangles, min_x, min_y, inv_size, 2u32)
             } else if pass == 2u32 {
                 ear_split_earcut(mut pool, ear, mut triangles, min_x, min_y, inv_size)
