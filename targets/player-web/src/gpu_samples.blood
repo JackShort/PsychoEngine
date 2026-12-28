@@ -1,0 +1,144 @@
+/// A sample ticket owns the metadata and staging lease of exactly one
+/// presented frame. Never keep a borrowed player or scene over mapAsync.
+namespace pe_player_web
+
+struct WebSampleOrder {
+    owner: u64
+    samples: pe_render.ResolvedSamples
+    lease: gpu.ResourceId
+    grade: world.Grade
+    optics: Option<world.CameraOptics>
+}
+
+priv fn write_sample_rgb(mut jw: std.json.Writer, px: [f32; 4]) {
+    jw.begin_array()
+    for c in 0u64..3u64 { jw.f64(px[c].to_f64()) }
+    jw.end_array()
+}
+
+fn sample_report(
+    pixels: [[u32; 2]], size: [u32; 2], frame: u32, exposure: f32, tan_half: f32,
+    grade: world.Grade, optics: Option<world.CameraOptics>, bytes: [u8],
+) -> str {
+    if pixels.len() == 0u64 || bytes.len() != pixels.len() * 8u64 { return "" }
+    let width = size[0].to_f32()
+    let height = size[1].to_f32()
+    let jw = std.json.Writer.new()
+    jw.begin_object()
+    jw.field_u64("gpuFrame", frame.to_u64())
+    jw.field_u64("frame", frame.to_u64())
+    jw.field_u64("width", size[0].to_u64())
+    jw.field_u64("height", size[1].to_u64())
+    jw.field_f64("exposure", exposure.to_f64())
+    jw.field_f64("fov", (std.f32.atan(tan_half) * 360.0f32 / std.f32.PI).to_f64())
+    jw.key("grade")
+    write_web_grade_json(mut jw, grade)
+    jw.key("optics")
+    write_web_optics_json(mut jw, optics)
+    jw.field_u64("readBytes", bytes.len())
+    jw.field_str("source", "Resolved scene-linear sRGB D65 before sharpening, defocus, bloom, grade, grain and UI")
+    jw.key("samples")
+    jw.begin_array()
+    for i in 0u64..pixels.len() {
+        let px = [0.0f32; 4]
+        for c in 0u64..4u64 {
+            let h = read_u16_le_live(bytes, i * 8u64 + c * 2u64)
+            px[c] = f16_bits_to_f32(h)
+            if !std.f32.is_finite(px[c]) { return "" }
+        }
+        let x = pixels[i][0]
+        let y = pixels[i][1]
+        let u = (x.to_f32() + 0.5f32) / width
+        let v = (y.to_f32() + 0.5f32) / height
+        let sx = (2.0f32 * u - 1.0f32) * tan_half * width / height
+        let sy = (2.0f32 * v - 1.0f32) * tan_half
+        let depth = px[3] / std.f32.sqrt(1.0f32 + (sx * sx + sy * sy))
+        jw.begin_object()
+        jw.field_u64("x", x.to_u64())
+        jw.field_u64("y", y.to_u64())
+        jw.key("uv")
+        jw.begin_array()
+        jw.f64(u.to_f64())
+        jw.f64(v.to_f64())
+        jw.end_array()
+        jw.key("rgb")
+        write_sample_rgb(mut jw, px)
+        jw.key("linear")
+        write_sample_rgb(mut jw, px)
+        jw.field_f64("depthMeters", depth.to_f64())
+        jw.field_f64("luma", px[0].to_f64() * 0.2126 + px[1].to_f64() * 0.7152 + px[2].to_f64() * 0.0722)
+        jw.end_object()
+    }
+    jw.end_array()
+    jw.end_object()
+    jw.finish()
+}
+
+fn WebScenePainter.prepare_samples(mut sp: WebScenePainter, owner: u64, points: str) -> Result<(WebSampleOrder, pe_gpu_abi.FrameHeader), str> {
+    let samples = sp.running.view_of()[0].painter.resolved_samples(points)?
+    sp.begin_stream()
+    let lease = samples.submit(mut sp.keeper)?
+    let order = WebSampleOrder { owner, samples: move samples, lease, grade: sp.last_grade, optics: sp.last_optics }
+    .Ok((move order, sp.keeper.dev.finish_frame()))
+}
+
+@export("pe_gpu_samples_begin")
+pub fn pe_gpu_samples_begin(handle: u64, points: [u8], mut header: [u32]) -> u64 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u64 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u64 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0].scene_painter) is .Some(spb) {
+        let res = {
+            let spl = spb.view_of_mut()
+            spl[0].prepare_samples(handle, std.text.from_utf8_lossy(points))
+        }
+        sl[0].scene_painter = .Some(move spb)
+        return match move res {
+            .Ok((order, fh)) => {
+                let _ = fh.write_words(mut header)
+                std.hot.box_new<std.Box<WebSampleOrder>>(std.Box.new(move order))
+            }
+            .Err(why) => {
+                sl[0].last_scene_err = move why
+                0u64
+            }
+        }
+    }
+    sl[0].last_scene_err = "expected a presented game frame"
+    0u64
+}
+
+@export("pe_gpu_samples_decode")
+pub fn pe_gpu_samples_decode(ticket: u64, bytes: [u8], mut out: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<std.Box<WebSampleOrder>>(ticket) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebSampleOrder>>(ticket, move b) }
+    let orders = b.view_of()
+    let q = orders[0].samples
+    let text = sample_report(q.pixels.view_of(), q.size, q.frame, q.exposure, q.tan_half,
+                             orders[0].grade, orders[0].optics, bytes)
+    write_str_out(text, mut out)
+}
+
+@export("pe_gpu_samples_release")
+pub fn pe_gpu_samples_release(handle: u64, ticket: u64, mut header: [u32]) -> u32 {
+    // A closed driver has already destroyed the staging buffer. Consume
+    // the ticket in either case so no stale handle can retire another copy.
+    let .Some(b) = std.hot.try_box_into_inner<std.Box<WebSampleOrder>>(ticket) else { return 0u32 }
+    if handle == 0u64 || handle != b.view_of()[0].owner || header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0].scene_painter) is .Some(spb) {
+        let fh = {
+            let spl = spb.view_of_mut()
+            spl[0].begin_stream()
+            spl[0].keeper.let_go([b.view_of()[0].lease])
+            let _ = try spl[0].keeper.submit(pe_gpu_abi.CommandEncoder.new())
+            spl[0].keeper.dev.finish_frame()
+        }
+        sl[0].scene_painter = .Some(move spb)
+        return if fh.write_words(mut header) { 1u32 } else { 0u32 }
+    }
+    0u32
+}
