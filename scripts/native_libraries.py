@@ -142,7 +142,14 @@ def compiler():
         cxx = shutil.which(os.environ["CXX"])
     else:
         usual = Path(os.environ.get("ProgramFiles", "")) / "LLVM/bin/clang++.exe"
-        cxx = shutil.which("clang++") or (str(usual) if usual.is_file() else None) or shutil.which("cl" if os.name == "nt" else "c++")
+        tools = tools_beside_checkout()
+        bundled = next((p for p in sorted(tools.glob("llvm-*/bin/clang++.exe"), reverse=True) if p.is_file()), None) if tools.is_dir() else None
+        cxx = (
+            shutil.which("clang++")
+            or (str(bundled) if bundled else None)
+            or (str(usual) if usual.is_file() else None)
+            or shutil.which("cl" if os.name == "nt" else "c++")
+        )
     if not cxx:
         raise ValueError("meshoptimizer needs clang++. Install LLVM, or set CXX")
     if Path(cxx).stem.lower() == "cl":
@@ -167,10 +174,9 @@ def meshoptimizer(name, check):
     windows, visual = name.startswith("windows"), Path(cxx).stem.lower() == "cl"
     flags = ["-c", "-std=c++11", "-O2", "-fno-exceptions", "-fno-rtti"]
     if visual:
-        flags = ["/nologo", "/c", "/O2", "/MT", "/GR-", "/Zl"]
+        flags = ["/nologo", "/c", "/O2", "/MD", "/GR-", "/Zl"]
     elif windows:
-        # Like /Zl: the program that links it chooses the C runtime.
-        flags += ["--target=x86_64-pc-windows-msvc", "-fms-omit-default-lib"]
+        flags += ["--target=x86_64-pc-windows-msvc", "-fms-runtime-lib=dll"]
     elif name.startswith("macos"):
         flags += ["-arch", "arm64", "-mmacosx-version-min=13.0"]
     else:

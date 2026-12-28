@@ -11,12 +11,17 @@
 set -eu
 die() { printf 'get-venom.sh: %s\n' "$*" >&2; exit 1; }
 
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) is_win=1; exe=.exe ;;
+  *) is_win=0; exe="" ;;
+esac
+
 here=$(CDPATH='' cd -P -- "$(dirname -- "$0")" && pwd)
-field() { sed -n "s/^$1=//p" "$here/venom.pin"; }
+field() { sed -n "s/^$1=//p" "$here/venom.pin" | tr -d '\r'; }
 name=$(field name) pin=$(field library) want=$(field compiler)
 [ -n "$name" ] && [ -n "$pin" ] && [ -n "$want" ] || die 'scripts/venom.pin is incomplete'
 out=$HOME/.blood/toolchains/$name
-if [ -x "$out/venom" ] && [ -d "$out/std-store" ]; then
+if [ -x "$out/venom$exe" ] && [ -d "$out/std-store" ]; then
   echo "ok: $out is there already"
   exit 0
 fi
@@ -35,21 +40,32 @@ fi
 # An installed version whose compiler is the wanted one. venom-v5 was made before versions said so.
 compiler=
 for old in "$HOME"/.blood/toolchains/venom-*; do
-  has=$(cat "$old/compiler" 2>/dev/null || true)
+  has=$(tr -d '\r\n' < "$old/compiler" 2>/dev/null || true)
   if [ "${old##*/}" = venom-v5 ]; then has=b817c0b2; fi
-  if [ -x "$old/venom" ] && [ "$has" = "$want" ]; then compiler=$old/venom; fi
+  if [ -x "$old/venom$exe" ] && [ "$has" = "$want" ]; then compiler=$old/venom$exe; fi
 done
 if [ -n "$compiler" ]; then
-  (cd "$src" && BLOOD_STD_STORE=0 "$compiler" --db "$work/db" build --std-store "$work/std-store")
-  cp "$compiler" "$work/venom"
+  if [ "$is_win" -eq 1 ]; then
+    db_arg=$(cygpath -m "$work/db")
+    store_arg=$(cygpath -m "$work/std-store")
+  else
+    db_arg=$work/db
+    store_arg=$work/std-store
+  fi
+  (cd "$src" && BLOOD_STD_STORE=0 "$compiler" --db "$db_arg" build --std-store "$store_arg")
+  cp "$compiler" "$work/venom$exe"
 else
   sh "$src/tools/bootstrap-venom.sh" "$work/built"
-  mv "$work/built/bin/venom" "$work/venom"
+  if [ -f "$work/built/bin/venom$exe" ]; then
+    mv "$work/built/bin/venom$exe" "$work/venom$exe"
+  else
+    mv "$work/built/bin/venom" "$work/venom$exe"
+  fi
   mv "$work/built/std-store" "$work/std-store"
 fi
 
 mkdir -p "$out"
 mv "$work/std-store" "$out/std-store"
-mv "$work/venom" "$out/venom"
+mv "$work/venom$exe" "$out/venom$exe"
 echo "$want" > "$out/compiler"
-echo "ok: $out ($("$out/venom" --version))"
+echo "ok: $out ($("$out/venom$exe" --version))"

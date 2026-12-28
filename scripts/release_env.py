@@ -34,7 +34,8 @@ def resolve_venom(env=None):
     pin = (Path(__file__).parent / "venom.pin").read_text()
     name = next(line[5:].strip() for line in pin.splitlines() if line.startswith("name="))
     chosen = home / ".blood/toolchains" / name
-    venom = e.get("VENOM_BIN", "").strip() or str(chosen / "venom")
+    default_bin = chosen / ("venom.exe" if os.name == "nt" else "venom")
+    venom = e.get("VENOM_BIN", "").strip() or str(default_bin)
     store = e.get("BLOOD_STD_STORE", "").strip() or str(chosen / "std-store")
     return venom, store
 
@@ -69,13 +70,26 @@ def tool_environment(env):
     env["BLOOD_STD_STORE"] = store
     env.setdefault("ENGINE_HOME", str(ROOT))
     parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
-    for extra in (
+    extras = [
         str(Path(venom).parent),
-        str(Path(env.get("HOME") or Path.home()) / ".blood/bin"),
+        str(Path(env.get("HOME") or env.get("USERPROFILE") or Path.home()) / ".blood/bin"),
         "/opt/homebrew/opt/lld@22/bin",
         "/opt/homebrew/opt/lld/bin",
         "/opt/homebrew/bin",
-    ):
+    ]
+    if os.name == "nt":
+        sdl_lib = ROOT / "ffi/sdl3/vendor/windows-x64/lib"
+        if sdl_lib.is_dir():
+            extras.append(str(sdl_lib))
+        tools_dir = ROOT.parent / "PsychoEngine-tools"
+        for candidate in sorted(tools_dir.glob("llvm-*/bin"), reverse=True) if tools_dir.is_dir() else []:
+            if (candidate / "clang.exe").is_file():
+                extras.append(str(candidate))
+                break
+        prog_llvm = Path(env.get("ProgramFiles", r"C:\Program Files")) / "LLVM/bin"
+        if (prog_llvm / "clang.exe").is_file():
+            extras.append(str(prog_llvm))
+    for extra in extras:
         if Path(extra).is_dir() and extra not in parts:
             parts.insert(0, extra)
     env["PATH"] = os.pathsep.join(parts)
