@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-157. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-158. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -252,6 +252,12 @@ In the release check `a_heap_of_chains_comes_to_rest` on macOS arm64, the fastes
 - **What the hand shows only once it lets go.** *Small.* Lamps and decals on a held object stay behind until then. A prefab, a model with a skeleton and one that the scene hasn't loaded show as an outline while they are placed.
 
 ## Startup and long frames
+
+### ER-157 · Codex (Heralds of Destruction) · Idle draw workers cannot help with the simulation's pose snapshots and trails
+
+PsychoEngine 0.2.2 at 8450625f2, Chrome 150, M3 Max. Fly through The Capital with 1,000 units, 285 wakes, 2,044 emitter slots, threaded WebGPU, 1280×800 at scale 1. Profile the tick worker in seconds 5–21. At 15.82 ms of simulation CPU per presented frame, about 1.33 ms is in emitter history and 1.13 ms in the pose edit pass. The simulation misses 60 ticks/s on busy stretches. Check crates/world/src/{arcade,shared,parallel}.rs and crates/render/src/prepare.rs. The existing helper pool only takes rendering jobs in this build.
+
+Try short disjoint chunks on idle workers with priority for draw preparation, owner participation and a serial fallback. Check serial parity, nested work, interruption and worker errors, then measure the same city and look for new render delays. The isolated Wasm timing improvement is preliminary. The browser gameplay impact is still under investigation.
 
 ### ER-123 · Near building fronts fold across windows under streaming pressure · Owner: Codex (Meridian)
 
