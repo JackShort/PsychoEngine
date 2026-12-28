@@ -261,14 +261,23 @@ priv fn normalize_hits_array_json(hits_json: str) -> str {
 /// (with `other_a/b`, `part_a/b`, and `surface_a/b` terms), single- and multi-seat controls,
 /// all 16 `VALUE_*` areas, markers, people, and deciding actors.
 pub fn Arcade.fill_script_seen_full<S>(a: Arcade, mut run: ScriptRun<S>, tick: u32, seat: u8, mut seen: ScriptSeen) {
-    a.read_script_frame(mut run, tick, seat, mut seen, false)
+    let places = ScriptPlaces {}
+    a.read_script_frame(mut run, tick, seat, mut seen, false, mut places)
 }
 
-priv fn Arcade.read_script_frame<S>(
-    a: Arcade, mut run: ScriptRun<S>, tick: u32, seat: u8, mut seen: ScriptSeen, adjacent: bool,
+// Only the module that owns the committed frame can reuse this mapping.
+// It never enters a script, transaction, fork, or persisted checkpoint.
+struct ScriptPlaces {
+    poses: Vec<u32> = []
+    bodies: Vec<u32> = []
+}
+
+fn Arcade.read_script_frame<S>(
+    a: Arcade, mut run: ScriptRun<S>, tick: u32, seat: u8, mut seen: ScriptSeen, adjacent: bool, mut places: ScriptPlaces,
 ) {
     let reuse = adjacent && seen.tick > 0u32 && tick > seen.tick && tick - seen.tick == 1u32
         && seen.poses.len() == run.plan.actors.len() && a.poses.kept_order()
+        && places.poses.len() == a.poses.len()
     seen.tick = tick
     seen.seat = seat.to_u32()
     let n = run.plan.actors.len()
@@ -277,19 +286,26 @@ priv fn Arcade.read_script_frame<S>(
         seen.tick = tick
         seen.seat = seat.to_u32()
     }
-    // Both the script plan and Poses use lexicographic names. The position
-    // already known by a pose usually names the matching script row. Check
-    // the name as well for streamed levels, pools and partial scenes.
+    // The plan lives for one module. Poses marks every change to the
+    // ordered names, including edits to pools and streamed scenes.
+    if !reuse {
+        places.poses.clear()
+        for place in 0u64..a.poses.len() {
+            let idx = if a.poses.key_at(place) is .Some(id) {
+                let row = a.poses.name_position(place)
+                if row < n && run.plan.actors[row].id == id { row.to_u32() }
+                else { run.plan.names.get_cloned(id) ?? pe.NONE }
+            } else { pe.NONE }
+            places.poses.push(idx)
+        }
+    }
     for i in 0u64..n {
         seen.stirs[i] = false
         seen.parts[i] = if reuse { seen.parts[i] & (pe.ACTOR_LIGHT | pe.ACTOR_EMITTER) } else { 0u32 }
     }
     for place in 0u64..a.poses.len() {
-        let .Some(id) = a.poses.key_at(place) else { continue }
-        let row = a.poses.name_position(place)
-        let i = if row < n && run.plan.actors[row].id == id { row }
-            else if run.plan.names.get_cloned(id) is .Some(idx) { idx.to_u64() }
-            else { continue }
+        let i = places.poses[place].to_u64()
+        if i >= n { continue }
         let .Some(p) = a.poses.val_at_view(place) else { continue }
         if reuse && a.poses.clock_only(place) {
             seen.looks[i].seconds = p.seconds
@@ -311,9 +327,20 @@ priv fn Arcade.read_script_frame<S>(
         if !(p.emitter is .None) { seen.parts[i] |= pe.ACTOR_EMITTER }
     }
     // A static collider need not have a Driver or a presentation pose.
-    for be in a.physics.entries {
-        let .Some(idx) = run.plan.names.get_cloned(be.id) else { continue }
-        let i = idx.to_u64()
+    // Plugins can reorder physics entries independently. Check the
+    // previous hint against the current name before using it.
+    places.bodies.truncate(a.physics.entries.len())
+    for entry in 0u64..a.physics.entries.len() {
+        let be = a.physics.entries[entry]
+        let hint = if entry < places.bodies.len() { places.bodies[entry].to_u64() } else { n }
+        let i = if hint < n && run.plan.actors[hint].id == be.id { hint }
+            else {
+                let idx = run.plan.names.get_cloned(be.id) ?? pe.NONE
+                if entry >= places.bodies.len() { places.bodies.push(idx) }
+                else { places.bodies[entry] = idx }
+                idx.to_u64()
+            }
+        if i >= n { continue }
         seen.parts[i] |= pe.ACTOR_BODY
         let bp = be.pose
         let sup = match bp.support { .Some(sid) => run.plan.names.get_cloned(sid) ?? pe.NONE, .None => pe.NONE }
@@ -1011,6 +1038,7 @@ pub struct CompiledProgramModule<S> {
     pre_tick: Option<ScriptKept>
     // Only the transaction which filled the previous view can reuse it.
     seen_committed: bool = false
+    places: ScriptPlaces = ScriptPlaces {}
 }
 
 /// Starts a compiled typed `pe.Frame` `GameplayModule` for `project`, `program`, and plugin `methods`.
@@ -1091,7 +1119,7 @@ pub fn CompiledProgramModule.step_with_plugins<S: pe.Program, P: PluginSet + std
     m.run.measure_calls = a.metrics.enabled
     let adjacent = m.seen_committed
     m.seen_committed = false
-    a.read_script_frame(mut m.run, tick, seat, mut m.seen, adjacent)
+    a.read_script_frame(mut m.run, tick, seat, mut m.seen, adjacent, mut m.places)
     let arc_in = std.mem.replace(mut a, Arcade.bare(Physics.default(), Terrain.default(), -1000.0f32, SdkStore.new("")))
     let dummy_plugins = PluginSet.placeholder(plugins)
     let plug_in = std.mem.replace(mut plugins, move dummy_plugins)
