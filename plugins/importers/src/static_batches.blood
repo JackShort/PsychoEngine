@@ -2,6 +2,37 @@
 /// The original combined vertex allocation is shared across chunk edges.
 namespace pe_importers
 
+struct SpatialStats {
+    batches: u64 = 0u64
+    chunks: u64 = 0u64
+    largest: f32 = 0.0f32
+}
+
+fn SpatialStats.attach(s: SpatialStats, move report: std.json.Value) -> std.json.Value {
+    if s.batches == 0u64 { return move report }
+    let chunks = std.json.object()
+    chunks.push("batches", j_u64(s.batches))
+    chunks.push("chunks", j_u64(s.chunks))
+    chunks.push("maxSpanMetres", report_f32(std.f32.round(s.largest * 100.0f32) / 100.0f32))
+    imp_json_obj_set(report, "spatialChunks", chunks.finish())
+}
+
+/// Compute the fitted bounds from the referenced vertices. A primitive
+/// can share a GLB vertex buffer with another tile.
+fn fitted_bounds(
+    vertices: [art.ModelVertex], ids: [u32], matrix: pe_math.Mat4,
+) -> (pe_math.Vec3, pe_math.Vec3) {
+    if ids.is_empty() { return (pe_math.Vec3.zero(), pe_math.Vec3.zero()) }
+    let lo = pe_math.Vec3.splat(std.f32.MAX)
+    let hi = pe_math.Vec3.splat(-std.f32.MAX)
+    for id in ids {
+        let point = matrix.transform_point3(pe_math.Vec3.from_array(vertices[id.to_u64()].pos))
+        lo = lo.min(point)
+        hi = hi.max(point)
+    }
+    (lo, hi)
+}
+
 struct StaticChunkPlan {
     fit: pe_math.Mat4
     caps: Vec<u64> = []
@@ -115,9 +146,12 @@ priv fn append_shared_chunk(mut stream: art.VisualStream, mut lookup: Vec<u32>, 
 
 fn append_static_chunks(
     pp: PreparedCookPiece, move groups: Vec<Vec<u32>>, levels: ImportLevels, detail: bool,
+    fit: pe_math.Mat4, mut stats: SpatialStats,
     mut base: art.VisualStream, mut fine: art.VisualStream, mut pieces: Vec<art.Piece>,
     mut ranges: Vec<[u32;2]>, mut error: f32,
 ) fails { ImportError } {
+    stats.batches += 1u64
+    stats.chunks += groups.len()
     let count = pp.fine.vertices.len()
     let same = pp.coarse.indices.len()==pp.fine.indices.len()
     let sizes = [ids.len()/3u64 for ids in groups]
@@ -128,6 +162,8 @@ fn append_static_chunks(
     let low = Vec.filled<u32>(if same { count } else { 0u64 },0xffff_ffffu32)
     for i in 0u64..groups.len() {
         let local = chunk_mesh(pp.fine.vertices.view_of(),groups[i].view_of(),mut scratch)?
+        let (world_lo,world_hi) = static_bounds(local,fit)
+        stats.largest = pe_math.f32_max(stats.largest, world_hi.sub(world_lo).max_element())
         let (lo,hi) = mo_piece_bounds(local.vertices.view_of(),local.indices.view_of())
         if detail { ranges.push(append_shared_chunk(mut fine,mut high,local)) }
         let range = if same { append_shared_chunk(mut base,mut low,local) } else {

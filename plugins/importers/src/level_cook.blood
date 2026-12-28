@@ -99,12 +99,13 @@ priv fn finish_levels(
     move cook: LevelCook, levels: ImportLevels, move base_stream: art.VisualStream,
     move rig: world.Rig, move maps: Vec<Vec<u8>>, pixels: f32,
     settings: std.json.Value, existing_fit: Option<pe_math.Mat4>,
-) -> (art.ModelFile, u64, f32) fails { ImportError } {
+) -> (art.ModelFile, u64, f32, SpatialStats) fails { ImportError } {
     let merge_static = cook.merge_static && !cook.atlas
     let use_detail = cook.use_detail
     let welded = cook.welded
     let error = cook.coarse_error
     let spatial = static_chunk_plan(cook,settings,existing_fit)?
+    let stats = SpatialStats {}
     let prepared_pieces = move cook.prepared_pieces
     let fine_stream = art.VisualStream.new()
     if cook.merge_static { rig = world.Rig.none() }
@@ -122,7 +123,8 @@ priv fn finish_levels(
             if cap>1u64 {
                 let groups = plan_static_chunks(pp.fine.vertices.view_of(),pp.fine.indices.view_of(),spatial.fit,cap)
                 if !groups.is_empty() {
-                    append_static_chunks(pp,move groups,levels,use_detail,mut base_stream,mut fine_stream,mut pieces,mut detail_ranges,mut error)?
+                    append_static_chunks(pp, move groups, levels, use_detail, spatial.fit, mut stats,
+                        mut base_stream, mut fine_stream, mut pieces, mut detail_ranges, mut error)?
                     continue
                 }
             }
@@ -194,6 +196,21 @@ priv fn finish_levels(
             }
         }
     }
+    // A tight error bound may retain all triangles in the smaller pieces.
+    // Do not emit a second identical page in that case.
+    if use_detail && stats.batches > 0u64 {
+        let changed = for i in 0u64..pieces.len() {
+            if pieces[i].count != detail_ranges[i][1u64] { break true }
+        } else { false }
+        if !changed {
+            if !levels.between.is_empty() {
+                fail .InvalidData { reason: "levels has nothing to go between: this model has no more than coarseTriangles" }
+            }
+            use_detail = false
+            detail_ranges.clear()
+            fine_stream = art.VisualStream.new()
+        }
+    }
     let steps = between_steps(mut fine_stream, pieces.view_of(), detail_ranges.view_of(), levels)?
 
     if pieces.is_empty() {
@@ -225,7 +242,7 @@ priv fn finish_levels(
         detail: move fine_stream
         maps: move maps
     }
-    (move mf, welded, error)
+    (move mf, welded, error, stats)
 }
 
 fn level_warnings(mut warnings: Vec<str>, mf: art.ModelFile, levels: ImportLevels) {
@@ -286,7 +303,7 @@ fn rebuild_levels(
     mut mf: art.ModelFile, settings: std.json.Value, plan: ImportLevels, allocation: [u64],
     move edits: Vec<RawPrimitive>, move groom: Vec<Option<GrownStrandsResult>>,
     move atlas_coarse: Vec<Option<RawPrimitive>>,
-) -> (u64, u64, u64, f32) fails { ImportError } {
+) -> (u64, u64, u64, f32, SpatialStats) fails { ImportError } {
     let detail = mf.model.detail is .Some(_)
     let source_count = if detail { mf.detail.vertices.len() } else { mf.stream.vertices.len() }
     let lookup = Vec.filled<u32>(if edits.is_empty() { source_count } else { 0u64 }, 0xffff_ffffu32)
@@ -360,12 +377,12 @@ fn rebuild_levels(
     base.packed = mf.stream.packed.clone()
     let rig = std.mem.replace(mut mf.model.rig, world.Rig.none())
     let maps = std.mem.replace(mut mf.maps, Vec.new<Vec<u8>>())
-    let (output, welded, error) = finish_levels(move cook, plan, move base, move rig,
+    let (output, welded, error, stats) = finish_levels(move cook, plan, move base, move rig,
         move maps, mf.model.strand_pixels, settings, .Some(mo_correction(mf.model)))?
     output.model.correction = .Some(mo_correction(mf.model))
     mf.model = move output.model
     mf.stream = move output.stream
     mf.detail = move output.detail
     mf.maps = move output.maps
-    (triangles, vertices, welded, error)
+    (triangles, vertices, welded, error, stats)
 }

@@ -1020,6 +1020,15 @@ pub fn cook_scene_to_model_file(
     let transforms = if merge_static { rig.at_rest() } else { Vec.new<pe_math.Mat4>() }
     let source_nodes = rig.nodes.len()
     let cook = LevelCook.new(merge_static, input_triangles)
+    // Fit the complete source before reduction moves or drops extrema.
+    let basis = if merge_static {
+        mo_fit_basis(settings, pe_math.Mat4.identity()) catch {
+            pe_plugin.PluginError.Refused { message, .. } => fail .InvalidData { reason: message.clone() }
+            _ => fail .InvalidData { reason: "invalid model transform" }
+        }
+    } else { pe_math.Mat4.identity() }
+    let source_lo = pe_math.Vec3.splat(std.f32.MAX)
+    let source_hi = pe_math.Vec3.splat(-std.f32.MAX)
     let any_groom = false
     let groom_total = GroomSummary.zero()
 
@@ -1051,6 +1060,11 @@ pub fn cook_scene_to_model_file(
         if merge_static && m.node_index is .Some(original) && original.to_u64() < old_to_new.len() {
             let mapped = old_to_new[original.to_u64()]
             if mapped < transforms.len() { bake_piece_transform(mut fine_verts, mut fine_idx, transforms[mapped])? }
+        }
+        if merge_static {
+            let (lo, hi) = fitted_bounds(fine_verts.view_of(), fine_idx.view_of(), basis)
+            source_lo = source_lo.min(lo)
+            source_hi = source_hi.max(hi)
         }
         if merge_static && !has_morphs && !has_groom_setting && weld_verts {
             cook.welded += weld_model_vertices(mut fine_verts, mut fine_idx)
@@ -1107,11 +1121,19 @@ pub fn cook_scene_to_model_file(
         let groom: Option<GroomSummary> = if any_groom { .Some(move groom_total) } else { .None }
         return finish_prepared_import(move source, move raw, settings, scene, relief_reports.view_of(), groom)?
     }
-    let (mf, welded, coarse_error) = finish_levels(move cook, levels, move base_stream,
-        move rig, move map_pool.maps, pixels, settings, .None)?
-    let (correction, lo, hi) = mo_compute_fits(mf, settings) catch {
-        pe_plugin.PluginError.Refused { message, .. } => fail .InvalidData { reason: message.clone() }
-        _ => fail .InvalidData { reason: "invalid model transform" }
+    let fitted = if merge_static {
+        mo_resolve_fit(settings, basis, source_lo, source_hi) catch {
+            pe_plugin.PluginError.Refused { message, .. } => fail .InvalidData { reason: message.clone() }
+            _ => fail .InvalidData { reason: "invalid model transform" }
+        }
+    } else { (basis, source_lo, source_hi) }
+    let (mf, welded, coarse_error, spatial) = finish_levels(move cook, levels, move base_stream,
+        move rig, move map_pool.maps, pixels, settings, .Some(fitted.0))?
+    let (correction, lo, hi) = if merge_static { fitted } else {
+        mo_compute_fits(mf, settings) catch {
+            pe_plugin.PluginError.Refused { message, .. } => fail .InvalidData { reason: message.clone() }
+            _ => fail .InvalidData { reason: "invalid model transform" }
+        }
     }
     mf.model.correction = .Some(correction)
     let (motion, locomotion) = import_timing(mut mf, settings, correction, lo)?
@@ -1133,7 +1155,7 @@ pub fn cook_scene_to_model_file(
     let base_report = enrich_import_report(move summary, scene, verified.model, levels,
         welded, coarse_error, source_nodes, motion, locomotion, lo, hi)
     let groom_opt_rep: Option<GroomSummary> = if any_groom { .Some(groom_total) } else { .None }
-    let report = mo_attach_report_extras(move base_report, relief_reports.view_of(), groom_opt_rep)
+    let report = mo_attach_report_extras(spatial.attach(move base_report), relief_reports.view_of(), groom_opt_rep)
     CookedModelOutput {
         vmd1_bytes: move vmd1
         digest
@@ -3559,7 +3581,7 @@ fn prepare_source_model(
     }
     let original_triangles = edited.original_triangles
     let original_vertices = edited.original_vertices
-    let (input_triangles, source_vertices, welded, coarse_error) = rebuild_levels(mut mf, settings, plan, [], move edited.rows, move edited.grown, move edited.atlas_coarse) catch {
+    let (input_triangles, source_vertices, welded, coarse_error, spatial) = rebuild_levels(mut mf, settings, plan, [], move edited.rows, move edited.grown, move edited.atlas_coarse) catch {
         e => fail pe_plugin.refused("invalid_request", e.message(), "{}")
     }
     level_warnings(mut warnings, mf, plan)
@@ -3574,6 +3596,7 @@ fn prepare_source_model(
     report = import_clip_report(move report, verified.model.rig, motion, final_lo, final_hi)
     report = level_report(move report, verified.model, plan, welded, coarse_error,
         source_file, source_nodes, source_pieces)
+    report = spatial.attach(move report)
     report = material_summary(move report, verified.model, .Null)
     let prep = std.json.object()
     prep.push("sourceTriangles", j_u64(if original_triangles > 0u64 { original_triangles } else { input_triangles }))
