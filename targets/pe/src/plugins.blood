@@ -1053,6 +1053,7 @@ pub fn build_room_runtime_from_doc(
     net_id: str,
     doc_json_opt: Option<str>,
     reply_json: str,
+    listener_key: str,
 ) -> pe_network.RoomHostRuntime {
     let seed: u32 = 1u32
     let mode: pe_network.ReplicationMode = .Projected
@@ -1240,7 +1241,7 @@ pub fn build_room_runtime_from_doc(
     if doc_json_opt is .Some(doc) && parsed_doc is .Some(v) && v.get_view("journal") is .Some(_) {
         if pe_network.RoomDocument.read(doc) is .Ok(saved) { room = move saved.room }
     }
-    let rt = pe_network.RoomHostRuntime.new(net_id, move room, move lobby, standby_tok)
+    let rt = pe_network.RoomHostRuntime.new(net_id, move room, move lobby, standby_tok, listener_key)
 
     // Bind exact `invitations` map issued by `network.listen` so peers authenticate with the returned keys!
     if parsed_reply is .Some(rv) {
@@ -1343,7 +1344,7 @@ pub fn spawn_network_host_listener(
     args_json: str,
     plugin_reply_json: str,
     doc_json_opt: Option<str>,
-) -> Result<(HostNetworkListener, str), engine.EngineFault> needs { std.sys.Net, std.sys.Clock } {
+) -> Result<(HostNetworkListener, str), engine.EngineFault> needs { std.sys.Random, std.sys.Net, std.sys.Clock } {
     let rv_top = engine.parse_json_obj(plugin_reply_json)?
     let av = engine.parse_json_obj(args_json)?
     let net_id = match rv_top.get_view("details") {
@@ -1375,7 +1376,8 @@ pub fn spawn_network_host_listener(
     let want_lobby = engine.j_opt_bool(av, "lobby", false) || (engine.j_opt_str(rv_top, "joinCode") is .Some(_))
     let want_dg = engine.j_opt_bool(av, "datagram", false) || (rv_top.get_view("datagram") is .Some(.Object { .. }))
 
-    let rt = build_room_runtime_from_doc(net_id, doc_json_opt, plugin_reply_json)
+    let listener_key = new_random_hex()?
+    let rt = build_room_runtime_from_doc(net_id, doc_json_opt, plugin_reply_json, listener_key)
 
     // Relay mode with explicit relay server URL -> connect a real `pe_network.RelayClient`!
     if transport == "relay" {
@@ -1705,7 +1707,7 @@ pub fn NetworkListenerHost.after_network_command(
     reply_json: str,
     doc_json_opt: Option<str>,
     svc: engine.EngineService,
-) -> Result<str, engine.EngineFault> needs { std.sys.Net, std.sys.Clock } {
+) -> Result<str, engine.EngineFault> needs { std.sys.Random, std.sys.Net, std.sys.Clock } {
     if cmd == "network.listen" || cmd == "network.standby" {
         let (listener, patched) = spawn_network_host_listener(cmd, args_json, reply_json, doc_json_opt)?
         if !listener.is_standby {
@@ -2054,8 +2056,9 @@ pub fn run_network_worker_process(
     stop_sig_fd: Option<std.os.BorrowedFd>,
     compile: |world.Project, u32, PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str>,
 ) -> u8
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe_script.ScriptDlRaw } {
+needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe_script.ScriptDlRaw } {
     if args.len() == 0u64 { return 2u8 }
+    let .Ok(listener_key) = new_random_hex() else { return 1u8 }
     let worker_dir = args[0u64]
     let startup_raw = std.sys.Fs.read_text("${worker_dir}/startup.json") catch { _ => return 2u8 }
     let sv = match engine.parse_json_obj(startup_raw) { .Ok(v) => move v, .Err(_) => return 2u8 }
@@ -2154,7 +2157,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std
         .None => "{\"transport\":\"ws\",\"wsPath\":\"./ws\",\"wsUrl\":\"${live_ws}\",\"push\":true,\"binaryDelta\":true,\"lobby\":${want_lobby},\"network\":\"${initial_net_id}\"}"
     }
 
-    let rt = build_room_runtime_from_doc(initial_net_id, doc_json_opt, reply_json)
+    let rt = build_room_runtime_from_doc(initial_net_id, doc_json_opt, reply_json, listener_key)
     let games = Vec.new<NetworkGame>()
     if !is_standby {
         match NetworkGame.open(project, mut rt.room, compile) {
@@ -2411,7 +2414,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std
                                                         .Ok(mv) => engine.j_opt_str(mv, "op") ?? ""
                                                         .Err(_) => ""
                                                     }
-                                                    if (msg_op == "standby" || msg_op == "standby.register" || msg_op == "standby.pull")
+                                                    if (msg_op == "standby" || msg_op == "standby.register" || msg_op == "standby.pull" || (msg_op == "sync" && rt.room.config.mode == .Lockstep && rt.find_invitation(inv) is .Some(_)))
                                                         && !games.is_empty() { games[0u64].save(mut rt.room) }
                                                     let mb: [u8] = msg_json
                                                     let body_vec = Vec.with_capacity<u8>(mb.len())
@@ -2693,7 +2696,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std
                 .None => .None
             }
             if !polled_ok && ever_heard && (std.sys.Clock.now() - last_heard_ns) >= takeover_secs * 1_000_000_000u64 {
-                match try pe_network.RoomHostRuntime.promote_from_standby_reply(last_snapshot_json) {
+                match try pe_network.RoomHostRuntime.promote_from_standby_reply(last_snapshot_json, listener_key) {
                     .Ok(promoted_rt) => {
                         match move standby_ws { .Some(c) => c.close(), .None => () }
                         standby_ws = .None

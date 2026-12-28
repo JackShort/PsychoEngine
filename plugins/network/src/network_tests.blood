@@ -714,6 +714,7 @@ test "layer1_hmac_handoff_and_layer2_mesh_split_merge_proxy" {
 // ============================================================================
 
 priv struct TestAuthorStore {
+    listener_secret: str
     pub records: pe_codec.SortedMap<str>
     pub files: pe_codec.SortedMap<str>
     pub blobs: pe_codec.SortedMap<Vec<u8>>
@@ -721,8 +722,9 @@ priv struct TestAuthorStore {
     pub rev_num: u64
 }
 
-priv fn TestAuthorStore.new() -> TestAuthorStore {
+priv fn TestAuthorStore.new(listener_secret: str) -> TestAuthorStore {
     TestAuthorStore {
+        listener_secret: listener_secret.clone()
         records: pe_codec.SortedMap.new<str>()
         files: pe_codec.SortedMap.new<str>()
         blobs: pe_codec.SortedMap.new<Vec<u8>>()
@@ -741,6 +743,9 @@ priv fn run_author_cmd(
 ) -> Result<str, pe_plugin.PluginError> {
     let base_rev = "rev-e2e-${store.rev_num}"
     let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), base_rev)
+    if cmd == "network.listen" {
+        let _ = ctx.plugin_configs.insert("network.listenerSecret", store.listener_secret.clone())
+    }
     for _ in 0u32..32u32 {
         match try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, cmd, args_json) {
             .Ok(out) => {
@@ -879,7 +884,7 @@ test "sim_plugin_dormancy_pent_snapshot_restore_and_all_27_author_commands" {
     assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut unpriv, "network.open", "{}")).is_err()
 
     // Execute ALL 27 commands against persistent AuthorCtx project record & blob storage!
-    let store = TestAuthorStore.new()
+    let store = TestAuthorStore.new(provide { std.sys.Random.Live } { listener_random()? })
     let called = Vec.new<str>()
 
     // 1. network.open (lockstep with full diagnostic replicas for all 27 commands + projected room check)
@@ -1426,7 +1431,8 @@ test "ws_host_lobby_subscription_upgrade_and_leave" {
 test "live_loopback_projected_room_host_binary_delta_and_json_fallback" {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let room = build_soak_room(2u64, .Projected, Impairment.default(), 17u32)?
-        let rt = RoomHostRuntime.new("arena-1", move room, Lobby.new(false, .None, 4u64, 0u64), .None)
+        let rt_secret = provide { std.sys.Random.Live } { listener_random()? }
+        let rt = RoomHostRuntime.new("arena-1", move room, Lobby.new(false, .None, 4u64, 0u64), .None, rt_secret)
         let .Some(inv_a) = rt.invitation_of("peer_0") else { assert false; return }
         let .Some(inv_b) = rt.invitation_of("peer_1") else { assert false; return }
 
@@ -1572,7 +1578,8 @@ test "live_loopback_multi_room_host_isolation_rooms_json_and_healthz_drain" {
 test "live_loopback_standby_failover_and_adopted_invitation_migration" {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let p_room = build_soak_room(2u64, .Projected, Impairment.default(), 33u32)?
-        let primary_rt = RoomHostRuntime.new("room-fo", move p_room, Lobby.new(false, .None, 4u64, 0u64), .Some("stby_secret_42"))
+        let primary_rt_secret = provide { std.sys.Random.Live } { listener_random()? }
+        let primary_rt = RoomHostRuntime.new("room-fo", move p_room, Lobby.new(false, .None, 4u64, 0u64), .Some("stby_secret_42"), primary_rt_secret)
         let .Some(orig_inv) = primary_rt.invitation_of("peer_0") else { assert false; return }
         let adopted_dig = pe_codec.sha256_str(orig_inv)
 
@@ -1620,7 +1627,8 @@ test "live_loopback_standby_failover_and_adopted_invitation_migration" {
             let s_room = build_soak_room(2u64, .Projected, Impairment.default(), 33u32)?
             let adopted = Vec.new<(str, u64, u32, str)>()
             adopted.push(("peer_0", 0u64, 1u32, adopted_dig))
-            let standby_rt = RoomHostRuntime.promote_from_standby("room-fo", move s_room, Lobby.new(false, .None, 4u64, 0u64), adopted.view_of())
+            let standby_rt_secret = provide { std.sys.Random.Live } { listener_random()? }
+            let standby_rt = RoomHostRuntime.promote_from_standby("room-fo", move s_room, Lobby.new(false, .None, 4u64, 0u64), adopted.view_of(), standby_rt_secret)
 
             // Returning player connects to standby with original primary invitation!
             let ws_ret = WsClient.connect(s_host.ws_url, empty_h, 3000u64)?
@@ -1891,7 +1899,7 @@ priv fn extract_entity_ids_from_json(body: std.json.Value) -> Vec<str> {
 test "e2e_network_projected_handshake_redaction_hierarchy_0xb1_and_hotpatch" {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let ap = NetworkAuthorPlugin {}
-        let store = TestAuthorStore.new()
+        let store = TestAuthorStore.new(provide { std.sys.Random.Live } { listener_random()? })
 
         // Seed exact project records matching `tests/e2e/network-projected.mjs::projectedProjectOps()`
         let _ = store.records.insert("game.json", "{\"name\":\"Projected Test Arena\",\"rules\":\"game\",\"scene\":\"main\",\"play\":{\"state\":{\"tick\":0,\"publicScore\":0,\"serverOnly\":{\"secret\":\"top-secret-42\"}},\"network\":{\"relevancy\":{\"cellSize\":16,\"radius\":40,\"dormancyTicks\":3,\"byteBudget\":4096},\"stateVisibility\":{\"serverOnly\":\"serverOnly\"}}}}")
@@ -1941,7 +1949,8 @@ test "e2e_network_projected_handshake_redaction_hierarchy_0xb1_and_hotpatch" {
         // 3. Hydrate live `RoomHostRuntime` from the persisted `RoomDoc` and run real WS loopback!
         let .Some(doc_raw) = store.records.get_view(room_record_path(net_id)) else { assert false; return }
         let persisted = room_doc_from_json(doc_raw.to_owned())?
-        let rt = RoomHostRuntime.new(net_id, move persisted.room, Lobby.new(false, .None, 4u64, 0u64), .Some("stby_proj_tok_1"))
+        let rt_secret = provide { std.sys.Random.Live } { listener_random()? }
+        let rt = RoomHostRuntime.new(net_id, move persisted.room, Lobby.new(false, .None, 4u64, 0u64), .Some("stby_proj_tok_1"), rt_secret)
         let .Some(inv_a) = rt.invitation_of("alice") else { assert false; return }
         let .Some(inv_b) = rt.invitation_of("bob") else { assert false; return }
 
@@ -2096,7 +2105,7 @@ test "e2e_network_projected_handshake_redaction_hierarchy_0xb1_and_hotpatch" {
 /// - Multi-room `lobby_info` join-code isolation (`room-1` accepts `r1.joinCode`, rejects `r2.joinCode` with `/join code/i`)!
 test "e2e_network_standby_datagram_continuity_and_multiroom_lobby_isolation" {
     let ap = NetworkAuthorPlugin {}
-    let store = TestAuthorStore.new()
+    let store = TestAuthorStore.new(provide { std.sys.Random.Live } { listener_random()? })
 
     // 1. Standby command accepts `takeoverSeconds: 2` and emits base64 32-byte `certificateHashes`
     let r_stby = must_author_cmd(mut store, ap, "network.standby", "{\"host\":\"ws://127.0.0.1:9100/r1/ws\",\"token\":\"stby_abcdef1234567890\",\"transport\":\"ws\",\"bind\":\"127.0.0.1:0\",\"datagram\":true,\"takeoverSeconds\":2,\"ttlSeconds\":120}")
@@ -2114,9 +2123,11 @@ test "e2e_network_standby_datagram_continuity_and_multiroom_lobby_isolation" {
 
     // 2. Primary `RoomHostRuntime` validates standby datagram metadata & advertises it in `roster`
     let room1 = build_soak_room(2u64, .Lockstep, Impairment.default(), 11u32)?
-    let rt1 = RoomHostRuntime.new("room-1", move room1, Lobby.new(true, .Some("AAAA-BBBB"), 4u64, 1u64), .Some("stby_tok_99"))
+    let rt1_secret = provide { std.sys.Random.Live } { listener_random()? }
+    let rt1 = RoomHostRuntime.new("room-1", move room1, Lobby.new(true, .Some("AAAA-BBBB"), 4u64, 1u64), .Some("stby_tok_99"), rt1_secret)
     let room2 = build_soak_room(2u64, .Lockstep, Impairment.default(), 22u32)?
-    let rt2 = RoomHostRuntime.new("room-2", move room2, Lobby.new(true, .Some("CCCC-DDDD"), 4u64, 1u64), .None)
+    let rt2_secret = provide { std.sys.Random.Live } { listener_random()? }
+    let rt2 = RoomHostRuntime.new("room-2", move room2, Lobby.new(true, .Some("CCCC-DDDD"), 4u64, 1u64), .None, rt2_secret)
 
     // Invalid hex certificateHash (not 32-byte base64) MUST be rejected with 400!
     let bad_reg_b = Vec.new<u8>()
@@ -2145,4 +2156,33 @@ test "e2e_network_standby_datagram_continuity_and_multiroom_lobby_isolation" {
     let li_r2_b = Vec.new<u8>(); push_bytes(mut li_r2_b, b"{\"op\":\"lobby_info\",\"code\":\"CCCC-DDDD\"}")
     let li_r2 = rt2.handle_request(HostRequest.Message { invitation: "", body: move li_r2_b }, 100u64)
     assert li_r2.status == 200u16 && std.text.from_utf8_lossy(li_r2.body.view_of()).contains("\"network\":\"room-2\"")
+}
+
+test "network_listener_restarts_keep_the_game_and_rotate_secrets" {
+    let a = build_soak_room(2u64, .Lockstep, Impairment.default(), 191u32)?
+    let b = build_soak_room(2u64, .Lockstep, Impairment.default(), 191u32)?
+    let one_secret = provide { std.sys.Random.Live } { listener_random()? }
+    let one = RoomHostRuntime.new("same", move a, Lobby.new(false, .None, 0u64, 0u64), .None, one_secret)
+    let two_secret = provide { std.sys.Random.Live } { listener_random()? }
+    let two = RoomHostRuntime.new("same", move b, Lobby.new(false, .None, 0u64, 0u64), .None, two_secret)
+    let .Some(first) = one.invitation_of("peer_0") else { assert false; return }
+    let .Some(second) = two.invitation_of("peer_0") else { assert false; return }
+    let independent = first.len() == 37u64 && first.starts_with("peer_") && first != second
+    assert independent
+    assert two.find_invitation(first) is .None
+    assert two.find_invitation(second) is .Some(0u64)
+    assert one.room.config.handshake_json() == two.room.config.handshake_json()
+    assert one.room.server.world.digest() == two.room.server.world.digest()
+    let _ = one.room.advance(7u32, true)?
+    let _ = two.room.advance(7u32, true)?
+    assert one.room.server.world.digest() == two.room.server.world.digest()
+
+    let adopted = [("peer_0", 0u64, 1u32, pe_codec.sha256_str(first))]
+    let promoted_secret = provide { std.sys.Random.Live } { listener_random()? }
+    let promoted = RoomHostRuntime.promote_from_standby("same", move two.room, move two.lobby, adopted, promoted_secret)
+    assert promoted.invitation_of("peer_0") is .None
+    assert promoted.find_invitation("") is .None
+    assert promoted.find_invitation(second) is .None
+    assert promoted.find_invitation(first) is .Some(0u64)
+    assert promoted.find_invitation(first) is .Some(0u64)
 }

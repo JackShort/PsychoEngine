@@ -5438,7 +5438,7 @@ priv fn execute_direct_network_cli_op(
     payload_json: str,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> Result<str, engine.EngineFault>
-needs { AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+needs { std.sys.Random, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
     let state_dir = svc.library.home.clone()
     let ctrl_op = if op == "network.play" { "play" }
         else if op == "network.pause" { "pause" }
@@ -5485,7 +5485,9 @@ needs { AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, s
         }
     }
 
-    let out = run_host_plugin(mut svc, bundle, state_dir, op, payload_json, run_compiled_op)?
+    let out = if op == "network.listen" {
+        execute_plugin_job_loop_with(mut svc, bundle, op, payload_json, "", run_compiled_op, new_random_hex()?)?
+    } else { run_host_plugin(mut svc, bundle, state_dir, op, payload_json, run_compiled_op)? }
     if op == "network.listen" || op == "network.standby" {
         let transport = match engine.parse_json_obj(out) {
             .Ok(ov) => engine.j_opt_str(ov, "transport") ?? "ws"
@@ -6282,6 +6284,14 @@ needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     for ri in 0u64..room_count {
         let slug = "room-${ri + 1u64}"
         let net_id = "net_${slug}"
+        let listener_key = match new_random_hex() {
+            .Ok(key) => key
+            .Err(e) => {
+                let _ = try std.sys.Poll.close(mut poller)
+                raw_fd_close_quiet(listener_raw)
+                return .Err(move e)
+            }
+        }
         let jcode = if ri == 0u64 && explicit_code is .Some(ec) {
             match try pe_network.validate_join_code(ec) {
                 .Ok(c) => c
@@ -6292,8 +6302,13 @@ needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
                 }
             }
         } else {
-            let mix = (((ri + 1u64) * 0x9e3779b9u64) & 0xFFFF_FFFFu64).to_u32()
-            pe_network.generate_join_code_seeded(seed_base ^ mix)
+            pe_network.new_listener_code(listener_key) catch {
+                e => {
+                    let _ = try std.sys.Poll.close(mut poller)
+                    raw_fd_close_quiet(listener_raw)
+                    return .Err(engine.EngineFault.new("no_random", e.message))
+                }
+            }
         }
         let seats = Vec.with_capacity<pe_network.SeatConfig>(seats_n)
         for si in 0u64..seats_n {
@@ -6314,7 +6329,7 @@ needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
         }
         let room = pe_network.Room.new(move cfg, pe_network.NetworkRules.new(), move world)
         let lobby = pe_network.Lobby.new(true, .Some(jcode.clone()), max_spec, min_ready)
-        let rt = pe_network.RoomHostRuntime.new(net_id, move room, move lobby, .None)
+        let rt = pe_network.RoomHostRuntime.new(net_id, move room, move lobby, .None, listener_key)
         let r_url = if multi_room { "${base_url}/${slug}/" } else { "${base_url}/" }
         let r_ws = if multi_room { "${base_ws}/${slug}/ws" } else { "${base_ws}/ws" }
         rooms.push(HostRoomSlot {
@@ -6486,6 +6501,11 @@ priv fn host_dispatch_ws_text(mut srv: HostServer, ci: u64, text: str, now_sec: 
     let msg_json = engine.j_field_json(val, "message") ?? "{}"
     if engine.parse_json_obj(msg_json) is .Ok(mv) {
         let op = engine.j_opt_str(mv, "op") ?? ""
+        if (op == "standby" || op == "standby.register" || op == "standby.pull" ||
+            (op == "sync" && srv.rooms[room_idx].rt.room.config.mode == .Lockstep && srv.rooms[room_idx].rt.find_invitation(inv) is .Some(_)))
+            && !srv.rooms[room_idx].games.is_empty() {
+            srv.rooms[room_idx].games[0u64].save(mut srv.rooms[room_idx].rt.room)
+        }
         if op == "lobby_info" {
             let code_opt: Option<str> = match engine.j_opt_str(mv, "code") {
                 .Some(c) => .Some(c)

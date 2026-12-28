@@ -448,6 +448,8 @@ pub struct AuthCommit {
     pub digest: str
     pub seat_frames: Vec<SeatAxisFrame>
     pub event_ids: Vec<str>
+    /// Command bytes from the authoritative game. Only web lockstep peers consume these.
+    pub commands_json: str = "[]"
 }
 
 pub fn AuthCommit.duplicate(c: AuthCommit) -> AuthCommit {
@@ -455,7 +457,7 @@ pub fn AuthCommit.duplicate(c: AuthCommit) -> AuthCommit {
     for i in 0u64..c.seat_frames.len() { sf.push(c.seat_frames[i].duplicate()) }
     let evs = Vec.with_capacity<str>(c.event_ids.len())
     for i in 0u64..c.event_ids.len() { evs.push(c.event_ids[i].clone()) }
-    AuthCommit { tick: c.tick, digest: c.digest.clone(), seat_frames: move sf, event_ids: move evs }
+    AuthCommit { tick: c.tick, digest: c.digest.clone(), seat_frames: move sf, event_ids: move evs, commands_json: c.commands_json.clone() }
 }
 
 struct ScheduledDue {
@@ -570,6 +572,10 @@ pub fn Authority.disconnect_client(mut a: Authority, client: str, seat: u64) {
 /// Confirmed and speculative client timelines have distinct track names. The authority
 /// uses the empty track. The game executes before the rewind checkpoint and wire slab.
 pub trait RoomGame {
+    /// Poll the connected roster only on a tick collecting skip votes.
+    fn voting(_game: Self) -> bool { false }
+    fn voters(mut _game: Self, _cfg: RoomConfig, _present: [u8]) {}
+    fn commands_json(_game: Self, _tick: u32) -> str { "[]" }
     fn play(mut game: Self, mut w: SimWorld, cfg: RoomConfig, changes: [SeatAxisFrame], track: str) -> Result<(), str>
 }
 
@@ -682,6 +688,7 @@ fn Authority.advance_game<G: RoomGame>(mut a: Authority, cfg: RoomConfig, mut tr
         digest: a.world.digest()
         seat_frames: move applied_frames
         event_ids: move ev_ids
+        commands_json: if cfg.mode == .Lockstep { game.commands_json(tick) } else { "[]" }
     }
     a.commits.push(commit.duplicate())
     commit
@@ -969,6 +976,8 @@ pub struct PeerReplica {
     pub previous_tick: u32
     pub confirmed_tick: u32
     pub confirmed_digest: str
+    /// Lazily sealed for a sync cursor behind the authority; never part of the room's journal.
+    pub sync_baseline: str = ""
     pub replica_steps: u64
     pub disconnected_until: Option<u32>
     pub errors: PredictionErrors
@@ -1167,7 +1176,8 @@ pub fn PeerReplica.send_delta(
         return
     }
     let slice = Vec.new<AuthCommit>()
-    for i in 0u64..auth.commits.len() {
+    let lo = if p.sent_tick > auth.commits_base_tick { (p.sent_tick - auth.commits_base_tick).to_u64() } else { 0u64 }
+    for i in lo..auth.commits.len() {
         let c = auth.commits[i]
         if c.tick > p.sent_tick && c.tick <= to {
             slice.push(c.duplicate())
@@ -1894,6 +1904,13 @@ pub fn Room.advance_game<G: RoomGame>(mut r: Room, ticks: u32, settle: bool, mut
                 r.peers[i].deliver_upstream(r.config, r.wire_clock, mut r.server)?
                 r.peers[i].predict_game(r.config, next_tick, false, mut game)?
             }
+        }
+        if game.voting() {
+            let present = Vec.with_capacity<u8>(r.peers.len())
+            for i in 0u64..r.peers.len() {
+                if r.peers[i].disconnected_until is .None { present.push(r.peers[i].seat.to_u8()) }
+            }
+            game.voters(r.config, present.view_of())
         }
         let _ = r.hotpatches.apply_due(mut r.server.world, next_tick)
         let _ = r.server.advance_game(r.config, mut r.trace, mut game)?

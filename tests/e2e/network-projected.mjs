@@ -738,15 +738,16 @@ async function testDefaultOwnership(ctx) {
   }
 }
 
-async function testNetworkPackage() {
+async function testNetworkPackage(sdk) {
   console.log('8) Verify the sealed multiplayer player, typed game and every installed file...')
   const ops = projectedProjectOps()
-  ops.find(x => x.field === 'play').value.state = {steps: 0}
+  ops.find(x => x.field === 'play').value.state = {steps: 0, travel: 0}
   ops.find(x => x.op === 'script.set').source = [
     '@derive(std.Json)',
-    'pub struct State { pub steps: u32 = 0u32 }',
+    'pub struct State { pub steps: u32 = 0u32, pub travel: f32 = 0.0f32 }',
     'pub fn step(mut s: State, mut f: pe.Frame) {',
     '    s.steps += 1u32',
+    '    s.travel += f.input("moveX")',
     '    f.set_translation("p0", [s.steps.to_f32(), 0.0f32, 0.0f32])',
     '}',
   ].join('\n')
@@ -816,10 +817,46 @@ async function testNetworkPackage() {
     put('export', {...options, effects: {ping: {label: 'Different'}}}, /different|differs|conflict/)
     assert.equal(sha(read('manifest.json')), report.manifestSha256)
     const payload = read(manifest.gameWasm)
+    const configPayload = Buffer.from(payload)
     payload[33] ^= 1
     fs.writeFileSync(path.join(destination, manifest.gameWasm), payload)
     cli('network.verify', {session: ctx.session, network, path: folder}, /digest|changed/)
     put('export', options, /different|differs|conflict/)
+    fs.writeFileSync(path.join(destination, manifest.gameWasm), configPayload)
+    put('join', {client: 'guest', seat: 0, handshake})
+    const host = put('listen', {clients: ['guest'], transport: 'ws', bind: '127.0.0.1:0', ttlSeconds: 120})
+    const socket = new sdk.WebSocketTransport(host.invitations.guest, {url: host.wsUrl})
+    const {default: init, ...bindings} = player
+    const config = {player: bindings, manifest, world: read('world.json').toString(), code: read('orders.venom'),
+      gameWasm: read(manifest.gameWasm)}
+    const replica = await sdk.NetworkPeer.connect(socket, handshake, config)
+    try {
+      assert.equal(replica.tick, 9)
+      assert.equal(replica.mode, 'lockstep')
+      assert.equal(JSON.parse(replica.game.playState()).steps, 9)
+      const atJoin = replica.digest
+      const command = await replica.send({moveX: 0.5}, 10)
+      assert.equal(command.requestedTick, 10)
+      put('play', {listener: host.listener, ticks: 18})
+      await until('committed script commands over the lockstep socket', () => replica.tick >= 15)
+      await replica.sync()
+      assert.ok(replica.reconciliation.commits >= 6)
+      const change = await socket.exchange({op: 'sync', handshake, after: 9, digest: atJoin})
+      assert.equal(change.commandEncoding, 'json-text')
+      assert.equal(change.from, 9)
+      assert.equal(change.commits[0].tick, 10)
+      assert.ok(change.commits[0].commands.every(value => typeof value === 'string'))
+      assert.ok(change.commits[0].commands.some(value => JSON.parse(value).id === 'net-10'))
+      const recovery = await socket.exchange({op: 'sync', handshake, after: 9, digest: 'different'})
+      assert.equal(recovery.rewound, true)
+      assert.equal(JSON.parse(recovery.recording).digest, recovery.digest)
+      const state = JSON.parse(replica.game.playState())
+      assert.ok(state.steps >= 15 && state.travel === (state.steps - 9) * 0.5)
+      assert.equal(replica.digest, replica.game.digest())
+      assert.equal(replica.eventGap, 0)
+    } finally {
+      replica.close()
+    }
     console.log('   OK: verified', names.length, 'files,', bytes, 'bytes, typed Wasm digest and tamper rejection')
   } finally {
     put('close', {})
@@ -836,7 +873,7 @@ async function main() {
   if (wanted('gameplay')) await testGameplayAuthority(sdk)
   if (wanted('seats')) await testSeatAuthority()
   if (wanted('defaults')) await testDefaultOwnership(createProjectedProject('defaults'))
-  if (wanted('package')) await testNetworkPackage()
+  if (wanted('package')) await testNetworkPackage(sdk)
   console.log('ALL PROJECTED NETWORK CHECKS PASSED')
 }
 

@@ -978,7 +978,8 @@ pub fn execute_network_author_command(
         } else { "" }
         let sb_doc = "{\"network\":${json_str_lit(sb_id)},\"url\":${json_str_lit(url)},\"wsUrl\":${json_str_lit(ws_url)},\"listener\":${json_str_lit(lst_id)},\"transport\":${json_str_lit(transport)},\"standby\":true,\"following\":${json_str_lit(host_url)},\"takeoverSeconds\":${takeover},\"expiresAt\":${ttl},\"handshake\":{\"protocol\":${json_str_lit(PROTOCOL)}},\"standbyToken\":${json_str_lit(token)}${dg_field}}"
         ctx.lean = true
-        ctx.write("documents/network-standby-${sb_id}.json", sb_doc)
+        let brief = "{\"network\":${json_str_lit(sb_id)},\"listener\":${json_str_lit(lst_id)},\"standby\":true,\"following\":${json_str_lit(host_url)},\"takeoverSeconds\":${takeover},\"expiresAt\":${ttl}}"
+        ctx.write("documents/network-standby-${sb_id}.json", brief)
         return sb_doc
     }
 
@@ -1394,14 +1395,19 @@ pub fn execute_network_author_command(
         let datagram = arg_opt_bool(args, "datagram").unwrap_or(false)
         let presentation = arg_opt_bool(args, "presentation").unwrap_or(false) || arg_opt_str(args, "package") is .Some(_)
         let max_spec = arg_opt_u64(args, "maxSpectators").unwrap_or(if lobby { DEFAULT_MAX_SPECTATORS } else { 0u64 })
+        // The host injects this after building the project snapshot. Consume it
+        // before writing back plugin configuration or the room document.
+        let .Some(listener_seed) = ctx.plugin_configs.remove("network.listenerSecret") else {
+            fail pe_plugin.refused("missing_host", "starting a listener needs a native host", "{}")
+        }
         let join_code: Option<str> = if lobby {
             match arg_opt_str(args, "joinCode") {
                 .Some(jc) => .Some(validate_join_code(jc) catch { e => fail net_err_to_plugin(e) })
-                .None => .Some(generate_join_code_seeded(doc.room.config.seed ^ doc.version.to_u32()))
+                .None => .Some(new_listener_code(listener_seed) catch { e => fail net_err_to_plugin(e) })
             }
         } else { .None }
         let sb_tok: Option<str> = if standby {
-            .Some("stby_${pe_codec.sha256_str("standby:${net_id}:${doc.version}")[0u64..24u64]}")
+            .Some(listener_token(listener_seed, "stby", 0u64))
         } else { .None }
         let lst_id = "lst_${net_id}_${doc.version}"
         let url = if transport == "tcp-json" { "tcp://127.0.0.1:0" } else { "http://127.0.0.1:0/${net_id}/" }
@@ -1421,7 +1427,7 @@ pub fn execute_network_author_command(
                         fail pe_plugin.refused("unknown_client", "unknown client `${value}` in network.listen", "{}")
                     }
                     if inv_count > 0u64 { invs.push(44u8) }
-                    let key = "peer_${pe_codec.sha256_str("${net_id}:${value}:${doc.version}")[0u64..32u64]}"
+                    let key = listener_token(listener_seed, "peer", i)
                     append_json_escaped_str(mut invs, value)
                     invs.push(58u8)
                     append_json_escaped_str(mut invs, key)
@@ -1432,7 +1438,7 @@ pub fn execute_network_author_command(
             for i in 0u64..doc.room.peers.len() {
                 if inv_count > 0u64 { invs.push(44u8) }
                 let cid = doc.room.peers[i].id
-                let key = "peer_${pe_codec.sha256_str("${net_id}:${cid}:${doc.version}")[0u64..32u64]}"
+                let key = listener_token(listener_seed, "peer", i)
                 append_json_escaped_str(mut invs, cid)
                 invs.push(58u8)
                 append_json_escaped_str(mut invs, key)
@@ -1447,8 +1453,10 @@ pub fn execute_network_author_command(
             url: url.clone()
             ws_url: ws_url.clone()
             expires_at: ttl
-            join_code: match join_code { .Some(s) => .Some(s.clone()), .None => .None }
-            standby_token: match sb_tok { .Some(s) => .Some(s.clone()), .None => .None }
+            // Only the live reply carries credentials. World data and exports
+            // remain portable without handing another build access to the room.
+            join_code: .None
+            standby_token: .None
             datagram_json: match dg_json { .Some(s) => .Some(s.clone()), .None => .None }
         })
         doc.version += 1u64

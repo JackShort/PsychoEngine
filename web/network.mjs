@@ -7,7 +7,7 @@ async function loadPlayerBindings(override=null){
 }
 
 const MEDIA_PATTERN=/^(interface\.pui|levels\.json|(levels\/[0-9a-f]{20}\/)?(world\.sky|background\.sky|scenery\.json|(scenery|materials|actors)\/[a-zA-Z0-9_.-]+\.(mesh|mat|act)))$/
-const ASSET_PATTERN=/^(world\.json|orders\.psbc|navigation\.tiles|player_bg\.wasm)$/
+const ASSET_PATTERN=/^(world\.json|orders\.(?:venom|psbc)|scripts\/game\.wasm|navigation\.tiles|player_bg\.wasm)$/
 const INVITATION_PATTERN=/^(?:peer|spec)_[a-f0-9]{32}$/
 
 export class ReliableTransport{
@@ -1508,7 +1508,22 @@ export class NetworkPeer{
       try{return await fetchAsset('orders.venom')}
       catch{return await fetchAsset('orders.psbc')}
     }
-    const [world,code]=await Promise.all([fetchAsset('world.json',true),fetchCode()])
+    // A sealed pe.Frame game needs an independent guest handle in both the
+    // verified replica and the predicted branch. Immutable code can be shared.
+    const guestName=options?.manifest?.gameWasm??initial.gameWasm
+    if(guestName!=null&&guestName!=='scripts/game.wasm')throw Error('Unsupported sealed game module')
+    const assetEntry=guestName?options?.manifest?.files?.[guestName]:null
+    if(guestName&&options?.manifest&&!assetEntry)throw Error('Game module is absent from the sealed manifest')
+    const [world,code,guest]=await Promise.all([
+      fetchAsset('world.json',true), fetchCode(),
+      options?.gameWasm??(guestName?fetchAsset(guestName):null)
+    ])
+    if(guest&&assetEntry){
+      if(guest.byteLength!==assetEntry.bytes)throw Error('Game module length does not match the sealed manifest')
+      const hash=await crypto.subtle.digest('SHA-256',guest)
+      const digest=Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('')
+      if(digest!==assetEntry.sha256)throw Error('Game module digest does not match the sealed manifest')
+    }
     const scene=JSON.parse(world)
     // The finished path tiles of a streamed world. Without them it bakes its own, which only
     // takes longer, so a build that has none is as good.
@@ -1532,9 +1547,16 @@ export class NetworkPeer{
     peer.mode=isProjected?'projected':'lockstep'
     peer.#binaryDelta=options?.binaryDelta!==undefined?Boolean(options.binaryDelta):isProjected
     const walk=await tiles
-    const open=()=>walk?Game.with_navigation(world,code,walk):new Game(world,code)
+    if(guest&&typeof bindings.instantiateGameWasm!=='function')throw Error('This player cannot load the game module')
+    const compiled=guest?await bindings.instantiateGameWasm(guest):null
+    const open=()=>{
+      const g=walk?Game.with_navigation(world,code,walk):new Game(world,code)
+      try{if(compiled)g.attachGameWasm(compiled)}
+      catch(e){g.free();throw e}
+      return g
+    }
     peer.#verified=open()
-    peer.game=open()
+    try{peer.game=open()}catch(e){peer.#verified.free();throw e}
     peer.#scene=scene
     peer.#controllers=Boolean(peer.#scene.game?.play)
     peer.handshake=initial.handshake
@@ -1563,7 +1585,7 @@ export class NetworkPeer{
     peer.corrections=[]
     peer.events=[]
     peer.eventGap=0
-    peer.#apply(initial)
+    try{peer.#apply(initial)}catch(e){peer.close();throw e}
     peer.#previous={...peer.#actors}
     if(typeof link==='object'&&link&&'onpush' in link){
       link.onpush=snapshot=>peer.#onPush(snapshot)

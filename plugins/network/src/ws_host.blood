@@ -973,6 +973,7 @@ pub fn WsHostHandle.respond(h: WsHostHandle, move ticket: WsTicket, move reply: 
 }
 
 pub fn WsHostHandle.has_subscriber(h: WsHostHandle, invitation: str) -> bool {
+    if invitation.is_empty() { return false }
     std.sync.Shared.with_mutex(h.shared, |mut st| { st.has_sub(invitation) })
 }
 
@@ -1495,6 +1496,38 @@ pub fn JsonLinesHandle.release(move h: JsonLinesHandle) {
 // 5. Live Room Host Protocol Processor (`host.rs` + `standby.rs`)
 // ============================================================================
 
+/// Entropy belongs to the live listener. Never derive access credentials
+/// from the public room identity, engine seed, tick or project version.
+pub fn listener_random() -> str needs { std.sys.Random } fails { NetworkError } {
+    let bytes = std.sys.Random.bytes(32u64) catch {
+        std.os.Errno { .. } => fail net_err("the system cannot create a listener secret")
+    }
+    if bytes.len() != 32u64 { fail net_err("incomplete listener secret") }
+    pe_codec.hex_encode(bytes.view_of())
+}
+
+/// A unique purpose and sequence for each grant, under a fresh key which
+/// the native host supplies privately and never journals with the game.
+fn listener_token(seed: str, kind: str, counter: u64) -> str {
+    let material = "${kind}-${counter}"
+    // The browser invitation protocol fixes this field to 16 bytes of hex.
+    let full = hmac_sha256_hex(seed, material)
+    "${kind}_${full[0u64..32u64]}"
+}
+
+pub fn new_listener_code(seed: str) -> str fails { NetworkError } {
+    let alphabet: [u8] = CODE_ALPHABET
+    let bytes = pe_codec.hex_decode(hmac_sha256_hex(seed, "join-code")) catch {
+        _ => fail net_err("could not encode lobby code")
+    }
+    let out = Vec.with_capacity<u8>(9u64)
+    for i in 0u64..8u64 {
+        if i == 4u64 { out.push(45u8) }
+        out.push(alphabet[(bytes[i] & 31u8).to_u64()])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 pub struct PeerInvitation {
     pub client: str
     pub seat: u64
@@ -1521,6 +1554,8 @@ pub struct RoomHostRuntime {
     pub lobby: Lobby
     pub clock: PacerClock
     pub invitations: Vec<PeerInvitation>
+    listener_key: str
+    issued: u64
     pub standby: Option<StandbyInfo>
     pub static_files: pe_codec.SortedMap<str>
     pub journal_ops: Vec<str>
@@ -1531,11 +1566,12 @@ pub fn RoomHostRuntime.new(
     move room: Room,
     move lobby: Lobby,
     standby_token: Option<str>,
+    listener_key: str,
 ) -> RoomHostRuntime {
     let invs = Vec.new<PeerInvitation>()
     for i in 0u64..room.peers.len() {
         let p = room.peers[i]
-        let key = "peer_${pe_codec.sha256_str("${network_id}:${p.id}:${p.generation}")[0u64..32u64]}"
+        let key = listener_token(listener_key, "peer", i)
         invs.push(PeerInvitation {
             client: p.id.clone()
             seat: p.seat
@@ -1555,6 +1591,8 @@ pub fn RoomHostRuntime.new(
         room: move room
         lobby: move lobby
         clock: PacerClock.idle()
+        listener_key: listener_key.clone()
+        issued: invs.len()
         invitations: move invs
         standby: move sb
         static_files: pe_codec.SortedMap.new<str>()
@@ -1564,21 +1602,27 @@ pub fn RoomHostRuntime.new(
 
 pub fn RoomHostRuntime.invitation_of(rt: RoomHostRuntime, client: str) -> Option<str> {
     for i in 0u64..rt.invitations.len() {
-        if rt.invitations[i].client == client { return .Some(rt.invitations[i].key.clone()) }
+        if rt.invitations[i].client == client && rt.invitations[i].adopted_digest is .None {
+            return .Some(rt.invitations[i].key.clone())
+        }
     }
     .None
 }
 
-priv fn RoomHostRuntime.find_invitation(mut rt: RoomHostRuntime, key: str) -> Option<u64> {
+pub fn RoomHostRuntime.find_invitation(mut rt: RoomHostRuntime, key: str) -> Option<u64> {
+    if key.is_empty() { return .None }
+    let offered: [u8] = key
     for i in 0u64..rt.invitations.len() {
-        if rt.invitations[i].key == key { return .Some(i) }
         if rt.invitations[i].adopted_digest is .Some(dig) {
-            if pe_codec.sha256_str(key) == dig {
+            let fingerprint = pe_codec.sha256_str(key)
+            if ct_eq(fingerprint, dig) {
                 // Returning player bound an adopted standby seat with their original invitation!
                 rt.invitations[i].key = key.clone()
                 rt.invitations[i].adopted_digest = .None
                 return .Some(i)
             }
+        } else if ct_eq(offered, rt.invitations[i].key) {
+            return .Some(i)
         }
     }
     .None
@@ -1749,10 +1793,11 @@ pub fn RoomHostRuntime.handle_request(mut rt: RoomHostRuntime, req: HostRequest,
                 let .Some(seat) = claimed else {
                     return HostReply.json(409u16, "{\"message\":\"all seats occupied\"}")
                 }
+                let key = listener_token(rt.listener_key, "peer", rt.issued)
+                rt.issued += 1u64
                 let jres = try rt.room.join(client, seat, Impairment.default(), Interest.default())
                 match jres {
                     .Ok(gen) => {
-                        let key = "peer_${pe_codec.sha256_str("${rt.network_id}:${client}:${gen}")[0u64..32u64]}"
                         rt.invitations.push(PeerInvitation {
                             client: client.clone(), seat, generation: gen, key: key.clone(),
                             adopted_digest: .None, binary_delta: false, synced_tick: 0u32,
@@ -1772,7 +1817,8 @@ pub fn RoomHostRuntime.handle_request(mut rt: RoomHostRuntime, req: HostRequest,
                     return HostReply.json(403u16, "{\"code\":${json_str_lit(e.code)},\"message\":${json_str_lit(e.message)}}")
                 }
                 let name = json_str_field(val, "name").unwrap_or("Spectator")
-                let skey = "spec_${pe_codec.sha256_str("spec:${rt.network_id}:${rt.lobby.next_spec}:${now_sec}")[0u64..32u64]}"
+                let skey = listener_token(rt.listener_key, "spec", rt.issued)
+                rt.issued += 1u64
                 let sres = try rt.lobby.add_spectator(name, skey, now_sec)
                 match sres {
                     .Ok(sid) => return HostReply.json(200u16, "{\"role\":\"spectator\",\"spectator\":${json_str_lit(sid)},\"network\":${json_str_lit(rt.network_id)},\"invitation\":${json_str_lit(skey)},\"handshake\":${rt.room.config.handshake_json()},\"roster\":${rt.roster_json()}}")
@@ -1894,6 +1940,17 @@ pub fn RoomHostRuntime.handle_request(mut rt: RoomHostRuntime, req: HostRequest,
                         }
                     }
                 }
+                if rt.room.config.mode == .Lockstep && !rt.room.server.world.game_digest.is_empty() {
+                    let .Some(pi) = rt.room.find_peer(client) else { return HostReply.invalid() }
+                    let after = json_u32_field(val, "after")
+                    if after is .Some(n) && n > rt.room.peers[pi].confirmed_tick && json_str_field(val, "digest") is .None {
+                        return HostReply.json(400u16, "{\"message\":\"cursor beyond last confirmed tick\"}")
+                    }
+                    let body = rt.lockstep_reply(pi, after, json_str_field(val, "digest"))
+                    rt.invitations[inv_idx].binary_delta = false
+                    rt.invitations[inv_idx].synced_tick = rt.room.peers[pi].confirmed_tick
+                    return HostReply.json(200u16, body)
+                }
                 let want_bin = json_bool_field(val, "binaryDelta").unwrap_or(rt.invitations[inv_idx].binary_delta)
                 rt.invitations[inv_idx].binary_delta = want_bin
                 rt.invitations[inv_idx].synced_tick = rt.room.tick()
@@ -1946,7 +2003,7 @@ pub fn RoomHostRuntime.handle_request(mut rt: RoomHostRuntime, req: HostRequest,
                 match sres {
                     .Ok((seq, req_tick)) => {
                         rt.journal_ops.push("input:${client}:${seq}:${req_tick}")
-                        return HostReply.json(200u16, "{\"sequence\":${seq},\"requestedTick\":${req_tick}}")
+                        return HostReply.json(200u16, "{\"sequence\":${seq},\"requestedTick\":${req_tick},\"tick\":${rt.room.tick()}}")
                     }
                     .Err(e) => return HostReply.json(400u16, "{\"message\":${json_str_lit(e.message)}}")
                 }
@@ -2038,8 +2095,9 @@ pub fn RoomHostRuntime.promote_from_standby(
     move room: Room,
     move lobby: Lobby,
     adopted_entries: [(str, u64, u32, str)],
+    listener_key: str,
 ) -> RoomHostRuntime {
-    let rt = RoomHostRuntime.new(network_id, move room, move lobby, .None)
+    let rt = RoomHostRuntime.new(network_id, move room, move lobby, .None, listener_key)
     rt.invitations.clear()
     for i in 0u64..adopted_entries.len() {
         let (cli, seat, gen, dig) = adopted_entries[i]
@@ -2047,7 +2105,7 @@ pub fn RoomHostRuntime.promote_from_standby(
             client: cli.clone()
             seat
             generation: gen
-            key: "adopted_placeholder_${i}"
+            key: ""
             adopted_digest: .Some(dig.clone())
             binary_delta: false
             synced_tick: 0u32
@@ -2150,6 +2208,7 @@ priv fn ws_parse_canonical_map(val: std.json.Value, field: str) -> pe_codec.Sort
 }
 
 priv fn ws_key_in_list(list: [str], target: str) -> bool {
+    if target.is_empty() { return false }
     for i in 0u64..list.len() {
         if list[i] == target { return true }
     }
@@ -2303,6 +2362,19 @@ priv fn RoomHostRuntime.collect_committed_pushes(
     for i in 0u64..rt.invitations.len() {
         let inv = rt.invitations[i]
         if !ws_key_in_list(subscribed_keys, inv.key) { continue }
+        if rt.room.config.mode == .Lockstep && !rt.room.server.world.game_digest.is_empty() {
+            let .Some(pi) = rt.room.find_peer(inv.client) else { continue }
+            let end = rt.room.peers[pi].confirmed_tick
+            if inv.synced_tick >= end { continue }
+            let body = rt.lockstep_reply(pi, .Some(inv.synced_tick), .None)
+            out.push(OutboundPeerPush {
+                invitation: inv.key.clone()
+                binary: false
+                payload: ws_str_to_vec("{\"type\":\"push\",\"body\":${body}}")
+            })
+            rt.invitations[i].synced_tick = end
+            continue
+        }
         let seat = inv.seat
         let team: Option<str> = if seat < rt.room.config.seats.len() {
             match rt.room.config.seats[seat].team { .Some(t) => .Some(t.clone()), .None => .None }
@@ -2477,7 +2549,7 @@ pub fn RoomHostRuntime.rollback_hotpatch_from_args(
 /// reconstructing `RoomConfig` (including exact `handshake`), `NetworkRules`, `SimWorld`,
 /// active `PeerReplica`s, and `adopted_digest` invitations so returning clients reconnect
 /// seamlessly with their original primary invitation key!
-pub fn RoomHostRuntime.promote_from_standby_reply(reply_json: str) -> RoomHostRuntime fails { NetworkError } {
+pub fn RoomHostRuntime.promote_from_standby_reply(reply_json: str, listener_key: str) -> RoomHostRuntime fails { NetworkError } {
     let val = std.json.Value.parse(reply_json) catch {
         _ => fail net_err("invalid standby snapshot JSON")
     }
@@ -2560,7 +2632,7 @@ pub fn RoomHostRuntime.promote_from_standby_reply(reply_json: str) -> RoomHostRu
         }
     }
     let lobby = Lobby.new(false, .None, 4u64, 0u64)
-    RoomHostRuntime.promote_from_standby(net_id, move room, move lobby, adopted.view_of())
+    RoomHostRuntime.promote_from_standby(net_id, move room, move lobby, adopted.view_of(), listener_key)
 }
 
 // ============================================================================
@@ -2630,7 +2702,8 @@ test "ws_host_projected_worker_step_0xb1_hotpatch_and_inspect" {
     let _ = room.join("alice", 0u64, Impairment.default(), Interest.default())?
     let _ = room.join("bob", 1u64, Impairment.default(), Interest.default())?
     let hs = room.config.handshake_json()
-    let rt = RoomHostRuntime.new("net_proj_test", move room, Lobby.new(false, .None, 4u64, 0u64), .None)
+    let rt_secret = provide { std.sys.Random.Live } { listener_random()? }
+    let rt = RoomHostRuntime.new("net_proj_test", move room, Lobby.new(false, .None, 4u64, 0u64), .None, rt_secret)
     let alice_key = rt.invitation_of("alice").unwrap_or("")
     let bob_key = rt.invitation_of("bob").unwrap_or("")
 
@@ -2754,7 +2827,8 @@ test "ws_host_standby_datagram_roster_and_promotion_accepts_original_invitation"
     let room = Room.new(move cfg, NetworkRules.new(), move world)
     let _ = room.join("alice", 0u64, Impairment.default(), Interest.default())?
     let hs = room.config.handshake_json()
-    let primary = RoomHostRuntime.new("net_mig_1", move room, Lobby.new(false, .None, 4u64, 0u64), .Some("stby_secret_tok"))
+    let primary_secret = provide { std.sys.Random.Live } { listener_random()? }
+    let primary = RoomHostRuntime.new("net_mig_1", move room, Lobby.new(false, .None, 4u64, 0u64), .Some("stby_secret_tok"), primary_secret)
     let alice_key = primary.invitation_of("alice").unwrap_or("")
 
     let cert_h = cert_hash_base64("cert:standby:1")
@@ -2770,7 +2844,8 @@ test "ws_host_standby_datagram_roster_and_promotion_accepts_original_invitation"
     assert roster_j.contains(cert_h)
 
     // Promote standby from snapshot reply; returning Alice authenticates with ORIGINAL invitation key
-    let promoted = RoomHostRuntime.promote_from_standby_reply(sb_json)?
+    let promoted_secret = provide { std.sys.Random.Live } { listener_random()? }
+    let promoted = RoomHostRuntime.promote_from_standby_reply(sb_json, promoted_secret)?
     let resumed = promoted.handle_request(.Message {
         invitation: alice_key.clone()
         body: ws_str_to_vec("{\"op\":\"sync\",\"after\":0,\"handshake\":${hs}}")
@@ -2778,4 +2853,117 @@ test "ws_host_standby_datagram_roster_and_promotion_accepts_original_invitation"
     assert resumed.status == 200u16
     let rtxt = std.text.from_utf8_lossy(resumed.body.view_of())
     assert rtxt.contains("\"client\":\"alice\"") && rtxt.contains("\"network\":\"net_mig_1\"")
+}
+
+
+/// Send the peer's confirmed view, not an unconfirmed prediction or the
+/// most recent projection. Event IDs accompany contiguous command batches.
+priv fn RoomHostRuntime.lockstep_reply(
+    rt: RoomHostRuntime, pi: u64, after: Option<u32>, known: Option<str>,
+) -> str {
+    let p = rt.room.peers[pi]
+    let auth = rt.room.server
+    let end = p.confirmed_tick
+    let last = rt.room.tick()
+    let base = auth.commits_base_tick
+    let original = after ?? 0u32
+    let rewound = original > end
+    if original > 0u32 && known is .Some(digest) {
+        if original <= base || (original-base).to_u64() > auth.commits.len() ||
+            auth.commits[(original-base-1u32).to_u64()].digest != digest { rewound = true }
+    }
+    let start = if rewound { 0u32 } else { original }
+    let retained = start >= base && (end-base).to_u64() <= auth.commits.len()
+    let baseline = rewound || after is .None || end-start > 180u32 || !retained
+    let status = if p.disconnected_until is .Some(until) {
+        if last < until { "disconnected" } else { "expired" }
+    } else if last - end > rt.room.config.max_prediction { "degraded" } else { "connected" }
+    let out = Vec.with_capacity<u8>(2048u64)
+    let ownership = rt.room.ownership_for_viewer_json(.Some(p.seat), .None)
+    let identity = "{\"protocol\":${json_str_lit(PROTOCOL)},\"network\":${json_str_lit(rt.network_id)},\"role\":\"player\",\"spectator\":false,\"client\":${json_str_lit(p.id)},\"generation\":${p.generation},\"seat\":${p.seat},\"mode\":\"lockstep\",\"handshake\":${rt.room.config.handshake_json()},\"slot\":${seat_slot_json(rt.room.config, .Some(p.seat))},\"ownership\":${ownership}"
+    let counters = ",\"serverTick\":${last},\"status\":\"${status}\",\"from\":${start},\"to\":${end},\"ack\":${p.ack},\"next\":${p.next_seq},\"maxPrediction\":${rt.room.config.max_prediction},\"lastRequested\":${p.last_requested},\"digest\":${json_str_lit(p.confirmed_digest_str())},\"commandEncoding\":\"json-text\",\"roster\":${rt.roster_json()}"
+    push_bytes(mut out, identity)
+    push_bytes(mut out, counters)
+    if rewound { push_bytes(mut out, b",\"rewound\":true") }
+
+    let delta = !baseline && (start == end || start == p.previous_tick)
+    if delta { push_bytes(mut out, b",\"changed\":{") }
+    else { push_bytes(mut out, b",\"actors\":{") }
+    let comma = false
+    if !delta || end != start {
+        for i in 0u64..p.cur_poses.len() {
+            if p.cur_poses.key_at(i) is .Some(id) && p.cur_poses.val_at_view(i) is .Some(pose) {
+                if delta && p.prev_poses.get_view(id) is .Some(prev) && prev.to_owned() == pose.to_owned() { continue }
+                if comma { out.push(44u8) }
+                append_json_escaped_str(mut out, id)
+                push_bytes(mut out, b":{\"at\":")
+                push_f32_3_json(mut out, pose.at)
+                push_bytes(mut out, b",\"rotation\":")
+                push_f32_4_json(mut out, pose.rotation)
+                out.push(125u8)
+                comma = true
+            }
+        }
+    }
+    out.push(125u8)
+    if delta {
+        push_bytes(mut out, b",\"removed\":[")
+        comma = false
+        if start != end {
+            for i in 0u64..p.prev_poses.len() {
+                if p.prev_poses.key_at(i) is .Some(id) && p.cur_poses.get_view(id) is .None {
+                    if comma { out.push(44u8) }
+                    append_json_escaped_str(mut out, id)
+                    comma = true
+                }
+            }
+        }
+        out.push(93u8)
+    }
+
+    if baseline {
+        push_bytes(mut out, b",\"recording\":")
+        if end == last { append_json_escaped_str(mut out, auth.recording_json) }
+        else { append_json_escaped_str(mut out, p.sync_baseline) }
+        push_bytes(mut out, b",\"hotpatches\":")
+        push_bytes(mut out, rt.room.hotpatches.baseline_entries_json())
+        if !rewound && after is .Some(_) && retained {
+            let lo = (start-base).to_u64()
+            let hi = (end-base).to_u64()
+            let total = 0u64
+            for i in lo..hi { total += auth.commits[i].event_ids.len() }
+            let gap = if total > 4096u64 { total - 4096u64 } else { 0u64 }
+            let skip = gap
+            let header = ",\"eventGap\":${gap},\"eventIds\":["
+            push_bytes(mut out, header)
+            comma = false
+            for i in lo..hi {
+                for j in 0u64..auth.commits[i].event_ids.len() {
+                    if skip > 0u64 { skip -= 1u64; continue }
+                    if comma { out.push(44u8) }
+                    append_json_escaped_str(mut out, auth.commits[i].event_ids[j])
+                    comma = true
+                }
+            }
+            out.push(93u8)
+        }
+    } else {
+        let lo = (start-base).to_u64()
+        let hi = (end-base).to_u64()
+        push_bytes(mut out, b",\"commits\":[")
+        for i in lo..hi {
+            let c = auth.commits[i]
+            if i != lo { out.push(44u8) }
+            let entry = "{\"tick\":${c.tick},\"digest\":${json_str_lit(c.digest)},\"commands\":${c.commands_json},\"events\":["
+            push_bytes(mut out, entry)
+            for j in 0u64..c.event_ids.len() {
+                if j != 0u64 { out.push(44u8) }
+                append_json_escaped_str(mut out, c.event_ids[j])
+            }
+            push_bytes(mut out, b"]}")
+        }
+        out.push(93u8)
+    }
+    out.push(125u8)
+    std.text.from_utf8_lossy(out.view_of())
 }

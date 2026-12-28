@@ -570,7 +570,7 @@ function prepare(){
 async function attachAndPlay(linkOrInvitation,connectOpts={}){
   const context=openAudio()
   try{
-    peer=await NetworkPeer.connect(linkOrInvitation,manifest.handshake,connectOpts)
+    peer=await NetworkPeer.connect(linkOrInvitation,manifest.handshake,{...connectOpts,manifest})
     description=peer.description
     effects=new NetworkEffects(peer,manifest,description,context)
     // The peer has already started this module for its own copy of the game.

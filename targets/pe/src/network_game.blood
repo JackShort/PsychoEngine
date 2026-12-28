@@ -13,6 +13,7 @@ struct NetworkGame {
     authority: NetworkTrack
     replicas: Vec<NetworkTrack>
     sessions: Vec<engine.EngineCompiledSession>
+    vote: Option<world.Command> = .None
 }
 
 priv fn network_axes(mut out: engine.JsonOut, held: pe_network.SeatAxisFrame, comma: bool) -> bool {
@@ -190,6 +191,7 @@ priv fn NetworkTrack.project(mut t: NetworkTrack, mut w: pe_network.SimWorld, cf
 priv fn NetworkTrack.tick(
     mut t: NetworkTrack, mut w: pe_network.SimWorld, cfg: pe_network.RoomConfig,
     changes: [pe_network.SeatAxisFrame], mut sessions: Vec<engine.EngineCompiledSession>,
+    move vote: Option<world.Command>,
 ) -> Result<(), str> {
     let next = t.run.state.tick + 1u32
     let before = t.run.events.len()
@@ -198,6 +200,7 @@ priv fn NetworkTrack.tick(
         if cfg.portable_inputs { let _ = t.run.issue(move cmd)? }
         else { let _ = t.run.enqueue(move cmd)? }
     }
+    if vote is .Some(row) { let _ = t.run.enqueue(move row)? }
     engine.step_venom_session(mut t.run, mut sessions)?
     t.project(mut w, cfg, before)
     .Ok(())
@@ -214,11 +217,53 @@ priv fn NetworkGame.replay_to(g: NetworkTrack, name: str, tick: u32, mut session
     .Ok(NetworkTrack { name: name.clone(), run: move run, digest })
 }
 
+/// In compact mode the room chooses the player. A flat record names that
+/// player in the axis itself, e.g. fireP3 is seat 2.
+priv fn network_vote_seats(cfg: pe_network.RoomConfig, present: [u8], key: str) -> Vec<u32> {
+    let seen = Vec.filled<bool>(254u64, false)
+    for seat in present {
+        let index = seat.to_u64()
+        if index >= cfg.seats.len() || index >= seen.len() { continue }
+        for player in 0u32..16u32 {
+            let name = if player == 0u32 { key.clone() } else { "${key}P${player+1u32}" }
+            if cfg.seats[index].has_axis(name) {
+                let mapped = if cfg.compact_inputs { index } else { player.to_u64() }
+                seen[mapped] = true
+            }
+        }
+    }
+    [i.to_u32() for i in 0u64..seen.len() if seen[i]]
+}
+
 impl pe_network.RoomGame for NetworkGame {
+    fn voting(g: NetworkGame) -> bool { g.authority.run.voting() is .Some(_) }
+
+    fn voters(mut g: NetworkGame, cfg: pe_network.RoomConfig, present: [u8]) {
+        if g.authority.run.voting() is .Some(key) {
+            let seats = network_vote_seats(cfg, present, key)
+            g.vote = g.authority.run.name_voters(seats.view_of())
+        }
+    }
+
+    fn commands_json(g: NetworkGame, tick: u32) -> str {
+        let commands = g.authority.run.inputs.at_tick(tick)
+        if commands.is_empty() { return "[]" }
+        let batch = world.JsonBuf.with_capacity(192u64)
+        batch.push_byte(91u8)
+        for i in 0u64..commands.len() {
+            if i > 0u64 { batch.push_byte(44u8) }
+            let jb = world.JsonBuf.with_capacity(128u64)
+            world.push_command(mut jb, commands[i])
+            batch.push_str(jb.into_str())
+        }
+        batch.push_byte(93u8)
+        batch.into_str()
+    }
     fn play(mut g: NetworkGame, mut w: pe_network.SimWorld, cfg: pe_network.RoomConfig, changes: [pe_network.SeatAxisFrame], track: str) -> Result<(), str> {
         if track.is_empty() {
             if g.authority.run.state.tick != w.tick { return .Err("game and room clocks differ") }
-            return g.authority.tick(mut w, cfg, changes, mut g.sessions)
+            let vote = std.mem.replace(mut g.vote, Option<world.Command>.None)
+            return g.authority.tick(mut w, cfg, changes, mut g.sessions, move vote)
         }
         let index = for i in 0u64..g.replicas.len() {
             if g.replicas[i].name == track { break i }
@@ -229,7 +274,15 @@ impl pe_network.RoomGame for NetworkGame {
         } else if g.replicas[index].run.state.tick != w.tick || g.replicas[index].digest != w.game_digest {
             g.replicas[index] = NetworkGame.replay_to(g.authority, track, w.tick, mut g.sessions)?
         }
-        g.replicas[index].tick(mut w, cfg, changes, mut g.sessions)
+        let vote: Option<world.Command> = .None
+        if track.starts_with("confirmed/") && g.replicas[index].run.voting() is .Some(_) {
+            let next = w.tick + 1u32
+            let commands = g.authority.run.inputs.at_tick(next)
+            for i in 0u64..commands.len() {
+                if commands[i].id == "voters-${next}" { vote = .Some(commands[i].clone_cmd()); break }
+            }
+        }
+        g.replicas[index].tick(mut w, cfg, changes, mut g.sessions, move vote)
     }
 }
 
@@ -257,6 +310,14 @@ priv fn NetworkGame.restore(mut g: NetworkGame, mut room: pe_network.Room) -> Re
     while g.authority.run.state.tick < tick { engine.step_venom_session(mut g.authority.run, mut g.sessions)? }
     if !room.server.world.game_digest.is_empty() && room.server.world.game_digest != g.authority.run.digest() {
         return .Err("room replay failed its game digest")
+    }
+    // Wire deltas store seat inputs. Recreate the losslessly encoded command
+    // strings for web peers from the checked replay; never persist them twice.
+    if room.config.mode == .Lockstep {
+        for i in 0u64..room.server.commits.len() {
+            let at = room.server.commits[i].tick
+            room.server.commits[i].commands_json = pe_network.RoomGame.commands_json(g, at)
+        }
     }
     g.authority.project(mut room.server.world, room.config, 0u64)
     if room.server.recording_json.is_empty() { room.refresh_game_projection() }
@@ -298,7 +359,22 @@ fn NetworkGame.open(
 }
 
 fn NetworkGame.save(g: NetworkGame, mut room: pe_network.Room) {
-    room.server.recording_json = g.authority.run.recording_text()
+    let full = g.authority.run.full_recording()
+    room.server.recording_json = full.text()
+    if room.config.mode != .Lockstep { return }
+    for i in 0u64..room.peers.len() {
+        let end = room.peers[i].confirmed_tick
+        room.peers[i].sync_baseline = ""
+        if end == full.ticks { continue }
+        let branch = g.authority.run.stretch(0u32)
+        let count = 0u64
+        while count < branch.inputs.len() && branch.inputs[count].tick <= end { count += 1u64 }
+        branch.inputs.truncate(count)
+        branch.ticks = end
+        branch.digest = room.peers[i].confirmed_digest_str()
+        branch.seal()
+        room.peers[i].sync_baseline = branch.text()
+    }
 }
 
 
@@ -424,7 +500,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
 }
 
 fn run_network_worker_live(args: [str], stop_sig_fd: Option<std.os.BorrowedFd>) -> u8
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock,
+needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock,
         pe_script.ScriptDlRaw, pe_script.GameDlRaw, std.Unsafe } {
     run_network_worker_process(args, stop_sig_fd,
         |project: world.Project, seed: u32, plugins: PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str> {
@@ -606,7 +682,7 @@ priv fn NetworkGame.read_track(
                 w.set_seat_input(frame.duplicate())
                 changes.push(move frame)
             }
-            branch.tick(mut w, room.config, changes.view_of(), mut g.sessions)?
+            branch.tick(mut w, room.config, changes.view_of(), mut g.sessions, .None)?
         }
         if branch.digest != p.predicted.digest() { return .Err("prediction replay disagrees with the speculative timeline") }
     }
