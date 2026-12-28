@@ -1608,10 +1608,8 @@ export function createGpuDriver(device, options = {}) {
         throw new Error(msg)
       }
       const res = replaySessionHeader(handle)
-      if (frameOpts?.timingFrame) {
-        const opts = frameOpts.shadowCamera, view = opts?.liveView
-        e.pe_gpu_timing_inspect(meter, !!opts?.freezeShadowAttribution, !!opts?.shadowAttribution,
-          !!view?.active, !!view?.freezeShadows, !!view?.shadowHighlight, !!view?.overlays?.includes('shadowCasters'))
+      if (frameOpts?.scene) {
+        res.live = !!e.pe_gpu_draw_state(handle, frameOpts.timingFrame ? meter : 0n)
       }
       if (typeof frameOpts?.onAfterFrame === 'function') {
         frameOpts.onAfterFrame(frameTex)
@@ -2186,24 +2184,6 @@ function wasmBlake3Hex(bytes) {
   return (h0.toString(16).padStart(8, '0') + h1.toString(16).padStart(8, '0')).repeat(4)
 }
 
-function applyMat4(m, x, y, z) {
-  return [
-    m[0] * x + m[4] * y + m[8] * z + m[12],
-    m[1] * x + m[5] * y + m[9] * z + m[13],
-    m[2] * x + m[6] * y + m[10] * z + m[14],
-    m[3] * x + m[7] * y + m[11] * z + m[15],
-  ]
-}
-
-function f16BitsToF32(h) {
-  const s = (h >>> 15) & 1
-  const e = (h >>> 10) & 0x1f
-  const f = h & 0x3ff
-  if (e === 0) return (s ? -1 : 1) * (f / 1024) * Math.pow(2, -14)
-  if (e === 31) return f ? NaN : (s ? -Infinity : Infinity)
-  return (s ? -1 : 1) * (1 + f / 1024) * Math.pow(2, e - 15)
-}
-
 function unpadRows(raw, rowBytes, tightRow, height) {
   if (!raw || height <= 0 || tightRow <= 0) return new Uint8Array(0)
   if (rowBytes === tightRow && raw.byteLength === tightRow * height) return raw
@@ -2245,213 +2225,6 @@ const LIVE_PICK_VAL_READBACK_ID = 0x5049434c
 const DIAG_READBACK_MIN_ID = 4096
 const DIAG_READBACK_MAX_ID = 8191
 const AA_MODE_CODES = Object.freeze({ off: 0, fxaa: 1, taa: 2, tsr: 2 })
-const WEB_HDR_HEADROOM = 3.0
-
-function wgpuFormatToPascal(fmt) {
-  switch (String(fmt || '').toLowerCase()) {
-    case 'rgba16float': return 'Rgba16Float'
-    case 'bgra8unorm': return 'Bgra8Unorm'
-    case 'rgba8unorm': return 'Rgba8Unorm'
-    case 'bgra8unorm-srgb': return 'Bgra8UnormSrgb'
-    case 'rgba8unorm-srgb': return 'Rgba8UnormSrgb'
-    default: return 'Bgra8Unorm'
-  }
-}
-
-// Exact 1:1 port of `origin/main:crates/render/src/quality.rs` + `render.rs::shading_report`
-function buildShadingReport(info, overrides = {}, clusterErrorScale = 1, dims = [320, 180, 320, 180]) {
-  const ov = (overrides && typeof overrides === 'object') ? overrides : {}
-  const compact = Boolean(info.compact || info.tier === 'compact' || info.tier === 'mobile')
-  const offline = false
-  const aa = info.antiAliasing || 'tsr'
-  const [iw, ih, rw, rh] = dims
-  const scale = Number.isFinite(info.scale) ? Math.max(0.1, Math.min(2, info.scale)) : 1
-
-  const flag = (key, def) => (ov[key] !== undefined && ov[key] !== null) ? Boolean(ov[key]) : def
-  const aoEnabled = flag('ambientOcclusion', true)
-  const aoLow = compact || ov.ambientOcclusionQuality === 'low'
-  const aoSlices = aoLow ? 2 : 3
-  const aoSteps = aoLow ? 3 : 4
-  const aoReach = aoLow ? 0.12 : 0.18
-  const aoDepthTaps = aoEnabled ? (aoSlices * aoSteps * 2) : 0
-
-  const shadowCascades = flag('shadowCascades', true)
-  const softShadows = !compact && flag('softShadows', true)
-  const sunDetail = flag('sunDetail', true)
-  const localSoft = !compact && flag('localSoftShadows', true)
-  const localMaps = flag('localShadowMaps', true)
-  const areaLights = flag('areaLights', true)
-  const lightProfiles = flag('lightProfiles', true)
-  const lightClusters = flag('lightClusters', true)
-  const meshTracing = !compact && flag('meshTracing', true)
-  const glossyPass = meshTracing && flag('glossyPass', true)
-  const refraction = flag('refraction', true)
-  const decals = flag('decals', true)
-  const decalMaps = decals && flag('decalMaps', true)
-  const subsurface = !compact && flag('subsurface', true)
-  const strands = !compact && flag('strands', true)
-  const visBuffer = !compact && flag('visBuffer', true)
-  const occlusionMaps = flag('occlusionMaps', true)
-  const parallax = flag('parallax', true)
-  const anisotropy = flag('anisotropy', true)
-  const eyes = flag('eyes', true)
-  const layerBlend = flag('layerBlend', true)
-  const skinMaps = flag('skinMaps', true)
-  const wrinkles = flag('wrinkles', true)
-  const tsrTemporal = aa === 'tsr' || aa === 'taa'
-  const rcasEnabled = tsrTemporal && flag('tsrSharpening', true)
-  const bloom = flag('bloom', true)
-  const motionBlur = !compact && flag('motionBlur', true)
-  const depthOfField = !compact && flag('depthOfField', true)
-
-  return {
-    antiAliasing: aa,
-    ambientOcclusion: {
-      enabled: aoEnabled,
-      method: 'horizon',
-      quality: aoLow ? 'low' : 'high',
-      radiusM: aoEnabled ? 1.1 : 0,
-      strength: 1,
-      slices: aoSlices,
-      stepsPerSide: aoSteps,
-      depthTaps: aoDepthTaps,
-      fadeM: [80, 112],
-      maxFootprintPx: Math.max(8, aoReach * ih),
-      resolution: 'half',
-      appliesTo: 'ambient share of each opaque pixel',
-      timing: { unavailable: 'No completed timestamp batch for an interactive frame.' },
-    },
-    refraction: {
-      enabled: refraction,
-      sceneTaps: refraction ? 8 : 0,
-      minThicknessM: 0.005,
-      maxThicknessM: 0.75,
-      maxBlurFrameHeights: 0.25,
-      sceneBytes: 0,
-      drawn: false,
-      appliesTo: 'glass family surfaces over the opaque scene',
-      timing: { unavailable: 'No completed timestamp batch drew glass.' },
-    },
-    strands: {
-      enabled: strands,
-      drawn: false,
-      parts: 0,
-      triangles: 0,
-      widestPx: 0,
-      minimumPx: 2,
-      fadeFrames: 8,
-      appliesTo: 'hair imported with groom, once it is wide enough on screen',
-    },
-    subsurface: {
-      enabled: subsurface,
-      available: !compact,
-      drawn: false,
-      reachPx: 0,
-      lightBytes: 0,
-      method: 'normalized diffusion',
-      taps: 16,
-      appliesTo: 'diffuse light on skin family surfaces near the camera',
-    },
-    meshTracing: {
-      requested: meshTracing,
-      enabled: false,
-      probeVisits: meshTracing ? 4096 : 0,
-      reflectionReachM: meshTracing ? 48 : 0,
-      reflectionRoughness: meshTracing ? [0.05, 0.55] : [0, 0],
-      reflectionVisits: meshTracing ? 512 : 0,
-      lampVisits: meshTracing ? 128 : 0,
-      glossyPass: {
-        enabled: glossyPass,
-        fromRoughness: glossyPass ? 0.08 : 0,
-        resolution: 'half',
-        drawn: false,
-        targetBytes: 0,
-        rayQueries: false,
-      },
-      scene: { triangles: 0, instances: 0, nodes: 0, compact },
-      appliesTo: 'irradiance probe rays, glossy reflections, and bright proxy-shadowed lamp rays',
-    },
-    localSoftShadows: {
-      enabled: localSoft,
-      method: 'blocker search and variable disk',
-      blockerTaps: localSoft ? 8 : 0,
-      comparisonTaps: localSoft ? 12 : (compact ? 1 : 4),
-      maxSearchTexels: 16,
-      appliesTo: 'mapped local lights with a source',
-    },
-    areaLights: {
-      enabled: areaLights,
-      diffuse: 'exact polygon and line irradiance clipped to the surface\'s horizon',
-      specular: 'linearly transformed cosines fitted to the engine\'s lobe',
-      appliesTo: 'rect and tube sources; points at their centre when off',
-    },
-    localShadowMaps: {
-      enabled: localMaps,
-      appliesTo: 'lights with shadow map; proxies when off',
-    },
-    lightProfiles: {
-      enabled: lightProfiles,
-      taps: lightProfiles ? 1 : 0,
-      appliesTo: 'spot lights with a photometric or projected profile; the plain cone when off',
-    },
-    sunDetail: {
-      enabled: sunDetail,
-      widthM: 18,
-      appliesTo: 'sunlit surfaces near the camera, inside the detail cascade; the near cascade when off',
-    },
-    sunShadows: {
-      cascades: shadowCascades ? (compact ? 2 : 4) : 1,
-      soft: softShadows,
-      detail: sunDetail,
-    },
-    visBuffer: {
-      enabled: visBuffer,
-      supported: false,
-      drawn: false,
-      swClusters: 0,
-      swTriangles: 0,
-      hwClusters: 0,
-      foliageDenseClusters: 0,
-      bufferBytes: 0,
-      method: 'lock-free reverse-z compute visibility buffer',
-    },
-    occlusionMaps: { enabled: occlusionMaps },
-    parallax: { enabled: parallax, method: parallax ? 'steep' : 'off' },
-    anisotropy: { enabled: anisotropy, lights: ['sun', 'local', 'environment'] },
-    decals: { enabled: decals },
-    decalMaps: { enabled: decalMaps, channels: ['color', 'opacity', 'normal', 'roughness', 'metalness', 'emission'] },
-    eyes: { enabled: eyes },
-    layerBlend: { enabled: layerBlend, channels: ['color', 'normal', 'roughness', 'metalness'] },
-    skinMaps: { enabled: skinMaps, channels: ['scattering', 'cavity'] },
-    wrinkles: { enabled: wrinkles, maps: ['stretched', 'compressed'], regions: 4 },
-    lightClusters: { enabled: lightClusters, proxyLampVisits: compact ? 192 : 256 },
-    foliageBends: { active: 0, limit: 64 },
-    screenSpaceGi: {
-      enabled: !compact,
-      separatedSpecularSsr: !compact,
-      halfResolution: [Math.max(1, iw >> 1), Math.max(1, ih >> 1)],
-      bytes: 0,
-    },
-    upscaling: {
-      mode: aa,
-      internal: [iw, ih],
-      resolve: [rw, rh],
-      scale: Math.round(scale * 1000) / 1000,
-      active: !offline && scale < 0.99,
-      rcasEnabled,
-      rcasGain: rcasEnabled ? 0.25 : 0,
-      jitterPhases: tsrTemporal ? (scale < 0.99 ? 16 : 8) : 1,
-    },
-    postProcess: {
-      bloom,
-      motionBlur,
-      depthOfField,
-    },
-    geometry: {
-      clusterErrorScale: Number.isFinite(clusterErrorScale) ? Math.max(1, Math.min(16, clusterErrorScale)) : 1,
-    },
-  }
-}
 
 export class Renderer {
   constructor(handle, driver, device, info = {}) {
@@ -2475,15 +2248,11 @@ export class Renderer {
       ...info,
     }
     this._frameNumber = 0
-    this._lastSeconds = null
     this._lastHeader = null
     this._lastDrawMs = 0
     this._instrumented = false
     this._scenery = null
-    this._lastShadingOverrides = {}
-    this._clusterErrorScale = 1
-    this._lastDrawOpts = {}
-    this._liveView = null
+    this._liveView = false
     this._uiPack = null
     this._uiBackup = null
     this._uiFeedbackOverride = null
@@ -2736,9 +2505,7 @@ export class Renderer {
   draw(arg0 = 1 / 60, arg1) {
     const { exports: e } = requireWasm()
     let dtSec = 1 / 60
-    let alpha = 1.0
     let gameHandle = this._gameHandle
-    let opts = null
     let optsText = ''
     if (typeof arg0 === 'number') {
       dtSec = Number.isFinite(arg0) && arg0 > 0 ? arg0 : 1 / 60
@@ -2752,27 +2519,6 @@ export class Renderer {
       }
       if (arg1 !== undefined) {
         optsText = typeof arg1 === 'string' ? arg1 : JSON.stringify(arg1)
-        opts = safeJsonParse(optsText, null)
-        if (opts) {
-          if (Number.isFinite(opts.alpha)) alpha = Math.max(0, Math.min(1, opts.alpha))
-          if (Number.isFinite(opts.scale)) this._info.scale = opts.scale
-          this._lastShadingOverrides = (opts.shading && typeof opts.shading === 'object') ? opts.shading : {}
-          this._clusterErrorScale = Number.isFinite(opts.clusterErrorScale)
-            ? Math.max(1, Math.min(16, opts.clusterErrorScale))
-            : 1
-          this._liveView = (opts.liveView && typeof opts.liveView === 'object') ? opts.liveView : null
-          this._lastDrawOpts = opts
-          if (Number.isFinite(opts.seconds)) {
-            if (this._lastSeconds !== null && opts.seconds > this._lastSeconds) {
-              dtSec = Math.min(0.25, Math.max(1 / 240, opts.seconds - this._lastSeconds))
-            }
-            this._lastSeconds = opts.seconds
-          }
-        }
-      } else {
-        this._lastDrawOpts = null
-        this._lastShadingOverrides = {}
-        this._liveView = null
       }
     }
 
@@ -2786,7 +2532,7 @@ export class Renderer {
     const nextFrame = this._frameNumber + 1
     const frameOpts = {
       timingFrame: this._filmShadows ? 0 : nextFrame,
-      shadowCamera: this._lastDrawOpts,
+      scene: !!gameHandle,
       spans: this._instrumented,
       custom: this._game?._world?.game?.gpu?.passes,
       onAfterFrame: this._presentedArmed ? (tex) => {
@@ -2821,13 +2567,13 @@ export class Renderer {
     let res
     if (gameHandle && typeof e.pe_gpu_draw_scene === 'function') {
       res = this._driver.executeSessionFrame(this._handle, (h, ptr, words) =>
-        withU8(e, optsText, (oPtr, oLen) => e.pe_gpu_draw_scene(h, gameHandle, alpha, oPtr, oLen, ptr, words)),
+        withU8(e, optsText, (oPtr, oLen) => e.pe_gpu_draw_scene(h, gameHandle, 1, oPtr, oLen, ptr, words)),
         frameOpts,
       )
       this._scenePainter = true
     } else if (gameHandle && typeof e.pe_gpu_frame_game === 'function') {
       res = this._driver.executeSessionFrame(this._handle, (h, ptr, words) =>
-        e.pe_gpu_frame_game(h, gameHandle, alpha, dtSec, ptr, words),
+        e.pe_gpu_frame_game(h, gameHandle, 1, dtSec, ptr, words),
         frameOpts,
       )
     } else {
@@ -2840,7 +2586,8 @@ export class Renderer {
     this._lastHeader = res.header
 
     // Live-view modes copy diagnostic targets GPU-to-GPU; drop only unused staging readbacks pushed by THIS draw.
-    if (this._liveView?.active) {
+    this._liveView = !!res.live
+    if (this._liveView) {
       this._driver.discardPendingReadbacksFrom(rbMark, DIAG_READBACK_MIN_ID, DIAG_READBACK_MAX_ID)
     }
     this._driver.discardPendingReadbacksFrom(rbMark, UI_LAYER_READBACK_ID, UI_LAYER_READBACK_ID)
@@ -2966,43 +2713,21 @@ export class Renderer {
     return JSON.stringify({ enabled: this._info.debugDraw, lines: 0 })
   }
 
-  _fallbackOutputObject() {
-    const hdr = Boolean(this._info.outputHdr)
-    const fmt = wgpuFormatToPascal(this._info.surfaceFormat ?? this._info.preferredFormat ?? 'bgra8unorm')
-    const w = Math.max(1, (this._info.width ?? 1) >>> 0)
-    const h = Math.max(1, (this._info.height ?? 1) >>> 0)
-    const hr = hdr ? (Number(this._info.outputHeadroom) || WEB_HDR_HEADROOM) : 1
-    const pt = this._driver.latestPresentTiming()
-    return {
-      requested: this._info.outputRequested ?? 'sdr',
-      mode: hdr ? 'hdr' : 'sdr',
-      reason: this._info.outputReason ?? 'requested',
-      displayRange: this._info.displayRange ?? 'unknown',
-      format: fmt,
-      colorSpace: hdr ? 'extended-srgb' : 'srgb',
-      surfaceWhite: 1,
-      headroom: hr,
-      targetHeadroom: hr,
-      headroomSource: hdr ? (this._info.outputHeadroomSource ?? 'assumed') : 'none',
-      surfaceBytes: w * h * (fmt === 'Rgba16Float' ? 8 : 4),
-      timing: pt
-        ? { frame: pt.frame, presentMs: pt.presentMs, source: pt.source }
-        : { unavailable: 'No completed timestamp batch for an interactive frame.' },
-    }
+  _stockReport() {
+    const e = requireWasm().exports, info = this._info
+    const opts = JSON.stringify({ ...info.openOptions, scale: info.scale, antiAliasing: info.antiAliasing })
+    return withU8(e, opts, (p, n) => JSON.parse(readStringExport('pe_gpu_stock_report',
+      [this._handle, info.compact, info.resolveWidth, info.resolveHeight, info.mode === 'planar', p, n])))
   }
 
   outputReport() {
-    const e = activeWasm?.exports
-    if (this._scenePainter && e && typeof e.pe_gpu_output_report === 'function' && this._handle) {
-      const raw = callOutString(e, 'pe_gpu_output_report', 'pe_gpu_read_out', null, this._handle, [], 1024, false)
-      const parsed = safeJsonParse(raw, null)
-      if (parsed && typeof parsed === 'object') {
-        const pt = this._driver.latestPresentTiming()
-        if (pt) parsed.timing = { frame: pt.frame, presentMs: pt.presentMs, source: pt.source }
-        return JSON.stringify(parsed)
-      }
-    }
-    return JSON.stringify(this._fallbackOutputObject())
+    const e = requireWasm().exports
+    const output = this._scenePainter
+      ? JSON.parse(callOutString(e, 'pe_gpu_output_report', 'pe_gpu_read_out', null, this._handle, [], 1024, false))
+      : this._stockReport().output
+    const timing = this._driver.latestPresentTiming()
+    if (timing) output.timing = timing
+    return JSON.stringify(output)
   }
 
   capturePresented() {
@@ -3051,90 +2776,36 @@ export class Renderer {
   }
 
   report(bounded = false) {
-    const e = activeWasm?.exports
-    if (this._scenePainter && e && typeof e.pe_gpu_report === 'function' && this._handle) {
-      const raw = callOutString(e, 'pe_gpu_report', 'pe_gpu_read_out', null, this._handle, [bounded ? 1 : 0], 8192, false)
-      const parsed = safeJsonParse(raw, null)
-      if (parsed && typeof parsed === 'object') {
-        if (this._info.deviceReport) {
-          parsed.device = this._info.deviceReport
-          parsed.deviceLimits = parsed.device.limits
-        }
-        parsed.resources = this._driver.resourceCount()
-        if (parsed.customMaterials) this._driver.materialTimes(parsed.customMaterials)
-        this._driver.applyGpuTimings(parsed)
-        parsed.timing = {
-          cpuMs: this._lastDrawMs,
-          draws: this._lastHeader?.drawCalls ?? 0,
-          dispatches: this._lastHeader?.computeDispatches ?? 0,
-        }
-        const pt = this._driver.latestPresentTiming()
-        if (parsed.output && typeof parsed.output === 'object' && pt) {
-          parsed.output.timing = { frame: pt.frame, presentMs: pt.presentMs, source: pt.source }
-        }
-        if (this._uiPack !== null) {
-          parsed.interface = {
-            loaded: true,
-            backend: 'wgpu',
-            pass: 'interface',
-            package: this._uiInfo?.digest ?? '',
-            nodes: this._uiInfo?.nodes ?? 0,
-          }
-        }
-        return JSON.stringify(parsed)
+    const e = requireWasm().exports
+    const report = this._scenePainter
+      ? JSON.parse(callOutString(e, 'pe_gpu_report', 'pe_gpu_read_out', null, this._handle, [bounded ? 1 : 0], 8192, false))
+      : this._stockReport()
+    if (this._info.deviceReport) {
+      report.device = this._info.deviceReport
+      report.deviceLimits = report.device.limits
+    }
+    report.resources = this._driver.resourceCount()
+    if (report.customMaterials) this._driver.materialTimes(report.customMaterials)
+    this._driver.applyGpuTimings(report)
+    if (!this._scenePainter) report.memoryEstimate = e.memory.buffer.byteLength
+    report.timing = {
+      cpuMs: this._lastDrawMs,
+      draws: this._lastHeader?.drawCalls ?? 0,
+      dispatches: this._lastHeader?.computeDispatches ?? 0,
+    }
+    const timing = this._driver.latestPresentTiming()
+    if (report.output && timing) report.output.timing = timing
+    if (this._uiPack !== null) {
+      report.interface = {
+        ...report.interface,
+        loaded: true,
+        backend: 'wgpu',
+        pass: 'interface',
+        package: this._uiInfo?.digest ?? '',
+        nodes: this._uiInfo?.nodes ?? 0,
       }
     }
-    // Fallback for direct `Renderer.connect(canvas, w, h)` demo sessions without a Game
-    const w = this._info.width ?? 0
-    const h = this._info.height ?? 0
-    const dims = this._dimensions()
-    const [internalW, internalH] = dims
-    const shading = buildShadingReport(this._info, this._lastShadingOverrides, this._clusterErrorScale, dims)
-    return JSON.stringify({
-      abiVersion: ABI_VERSION,
-      runtime: 'venom-wasm32',
-      mode: this._info.mode ?? 'spatial',
-      plane: this._info.mode === 'planar' ? { width: w, height: h } : null,
-      device: this._info.deviceReport ?? describeWebGpuDevice(null, this._device, this._info.hasSurface, this._vFormat),
-      profile: this._info.tier ?? 'standard',
-      width: w,
-      height: h,
-      display: [w, h],
-      internal: dims,
-      frame: this._frameNumber,
-      resources: this._driver.resourceCount(),
-      memoryEstimate: activeWasm?.memory?.buffer?.byteLength ?? 0,
-      tier: { name: this._info.tier ?? 'standard', gpuBudgetMiB: this._info.compact ? 256 : 512 },
-      memoryPools: { geometryBytes: 0, textureBytes: 0 },
-      scalableTargetBytes: internalW * internalH * 16,
-      lighting: { bytes: 0, probes: 0 },
-      localLights: [],
-      cellLights: { lamps: 0, distant: 0, enclosed: 0, room: 0, withoutRoom: 0, sharedWithoutRoom: 0 },
-      pluginLights: null,
-      grade: {},
-      optics: {},
-      localShadows: 0,
-      localLightShadowModes: {},
-      sunCascadeRefresh: 0,
-      shading,
-      opaqueTriangles: this._lastHeader?.drawCalls ?? 0,
-      overdraw: 1,
-      timing: { cpuMs: this._lastDrawMs, draws: this._lastHeader?.drawCalls ?? 0, dispatches: this._lastHeader?.computeDispatches ?? 0 },
-      jitter: [0, 0],
-      sky: { ready: true },
-      terrainLayers: 0,
-      effects: { plugins: COMPILED_PLUGIN_COUNT },
-      graphics: { enabled: false },
-      atmosphere: { active: true },
-      materials: { slots: 0, resident: [] },
-      geometry: { resident: [0], residentPages: 1, modelGeneration: 1, visuals: { clusterAdvice: { models: [] } } },
-      output: this._fallbackOutputObject(),
-      interface: this._uiPack !== null
-        ? { loaded: true, backend: 'wgpu', pass: 'interface', package: this._uiInfo?.digest ?? '', nodes: this._uiInfo?.nodes ?? 0 }
-        : { loaded: false, backend: 'wgpu' },
-      inheritedMaterials: false,
-      virtualTexture: { enabled: false },
-    })
+    return JSON.stringify(report)
   }
 
   sky(bytes) {
@@ -3482,155 +3153,57 @@ export class Renderer {
   }
 
   async objectIds() {
-    if (this._lastDrawOpts?.debug !== 4) throw new Error('set debug to 4 for object IDs')
-    const [width, height] = this._dimensions()
-    const rgb = await this._readHdrRegion(false, 0, 0, width, height)
-    const ids = new Uint32Array(width * height)
-    for (let i = 0, j = 0; i < ids.length; i++, j += 3) {
-      ids[i] = Math.round(rgb[j] * 255)
-        | (Math.round(rgb[j + 1] * 255) << 8)
-        | (Math.round(rgb[j + 2] * 255) << 16)
-    }
-    return ids
+    return this._readHdrRegion(2)
   }
 
-  async _readHdrRegion(resolved, x = 0, y = 0, width, height, view = 0) {
+  async _readHdrRegion(mode, x = 0, y = 0, width, height, view = 0) {
     return this._enqueueReadback(async () => {
-      const e = activeWasm?.exports
-      if (!this._scenePainter || !e || typeof e.pe_gpu_read_hdr_region !== 'function' || !this._handle) {
-        throw new Error('HDR region readback requires an active Wasm pe_render.Painter scene')
-      }
-      const layout = JSON.parse(this.viewLayout())
-      if (!Number.isInteger(view) || view < 0 || view >= layout.views.length) throw new Error('no such view')
-      const [iw, ih, rw, rh] = layout.views[view].internal ?? this._dimensions()
-      const maxW = resolved ? rw : iw
-      const maxH = resolved ? rh : ih
-      const ox = (Number(x) || 0) >>> 0
-      const oy = (Number(y) || 0) >>> 0
-      const w = (width === undefined ? maxW : Number(width)) >>> 0
-      const h = (height === undefined ? maxH : Number(height)) >>> 0
-      if (ox >= maxW || oy >= maxH || w === 0 || h === 0 || w > maxW - ox || h > maxH - oy) {
-        throw new Error('invalid capture region')
-      }
-      await this._driver.waitPainterReadbacks()
-      const hdrPtr = this._driver.headerPtr()
-      const byteLen = guardWasmCall(() => e.pe_gpu_read_view_region
-        ? e.pe_gpu_read_view_region(this._handle, view, resolved ? 1 : 0, ox, oy, w, h, hdrPtr, HEADER_WORDS)
-        : e.pe_gpu_read_hdr_region(this._handle, resolved ? 1 : 0, ox, oy, w, h, hdrPtr, HEADER_WORDS)
-      ) >>> 0
-      if (!byteLen) {
-        throw new Error(readSessionError(e, 'pe_gpu_last_error', this._handle, 'invalid capture region'))
-      }
-      this._driver.replaySessionHeader(this._handle)
-      const req = this._driver.takeReadbackById(HDR_REGION_READBACK_ID)
-      try {
-        const raw = await this._driver.mapReadback(req)
-        if (!raw || raw.byteLength < w * h * 12) {
-          throw new Error('Missing GPU readback for HDR region')
+      const e = requireWasm().exports
+      if (!this._scenePainter || !this._handle) throw new Error('expected a presented game frame')
+      // Reject invalid WebIDL numbers before conversion to the u32 ABI.
+      if (!Number.isInteger(view) || view < 0 || view > 0xffffffff) throw new Error('no such view')
+      for (const n of [x, y, width, height]) {
+        if (n !== undefined && (!Number.isInteger(n) || n < 0 || n >= 0xffffffff)) {
+          throw new Error('invalid capture region')
         }
-        return new Float32Array(raw.buffer, raw.byteOffset, w * h * 3).slice()
+      }
+      const driver = this._driver, handle = this._handle
+      await driver.waitPainterReadbacks()
+      if (driver !== this._driver || handle !== this._handle) throw new Error('renderer was closed')
+      let byteLen = 0
+      try {
+        driver.executeSessionFrame(handle, (h, ptr, words) => {
+          byteLen = e.pe_gpu_region(h, mode, view, x, y, width ?? 0xffffffff, height ?? 0xffffffff, ptr, words) >>> 0
+          return byteLen
+        })
+        const raw = await driver.mapReadback(driver.takeReadbackById(HDR_REGION_READBACK_ID))
+        if (raw?.byteLength !== byteLen) throw new Error('missing GPU readback for HDR region')
+        if (mode === 2) {
+          return withU8(e, raw, (ptr, len) => gpuLayout(e, 'pe_gpu_object_ids', [ptr, len / 4], len / 12))
+        }
+        return new Float32Array(raw.buffer, raw.byteOffset, byteLen / 4)
       } finally {
-        if (typeof e.pe_gpu_read_hdr_release === 'function' && this._handle) {
-          try {
-            this._driver.executeSessionFrame(this._handle, (hd, ptr, words) => e.pe_gpu_read_hdr_release(hd, ptr, words))
-          } catch {}
+        if (byteLen && handle === this._handle && driver === this._driver) {
+          driver.executeSessionFrame(handle, (h, ptr, words) => e.pe_gpu_read_hdr_release(h, ptr, words))
         }
       }
     })
   }
 
   async viewPixels(view, resolved = false) {
-    if (this._frameNumber === 0) throw new Error('expected a presented game frame')
-    return this._readHdrRegion(resolved, 0, 0, undefined, undefined, view)
+    return this._readHdrRegion(resolved ? 4 : 3, 0, 0, undefined, undefined, view)
   }
 
   async resolvedPixels(x = 0, y = 0, width, height) {
-    const dbg = Number(this._lastDrawOpts?.debug ?? 0) >>> 0
-    if (this._frameNumber === 0 || this._filmShadows || dbg !== 0) {
-      throw new Error('expected a presented game frame')
-    }
-    return this._readHdrRegion(true, x, y, width, height)
+    return this._readHdrRegion(1, x, y, width, height)
   }
 
   async linearPixels(x = 0, y = 0, width, height) {
-    const e = activeWasm?.exports
-    if (this._scenePainter && this._frameNumber > 0 && e && typeof e.pe_gpu_read_hdr_region === 'function' && this._handle) {
-      return this._readHdrRegion(false, x, y, width, height)
-    }
-    const dbg = Number(this._lastDrawOpts?.debug ?? 0) >>> 0
-    if (dbg === 11) {
-      // Debug mode 11: linear view-space axial distance (`1 / clip_inv.w`, 0 on sky) matching main.wgsl `case 11u`.
-      const diag = await this.diagnosticFrame(this._game, JSON.stringify({ passes: ['ids', 'depth'] }))
-      const rep = safeJsonParse(diag.report, { width: 1, height: 1 })
-      const iw = Math.max(1, rep.width >>> 0)
-      const ih = Math.max(1, rep.height >>> 0)
-      const rw = Math.max(1, (width ?? iw) >>> 0)
-      const rh = Math.max(1, (height ?? ih) >>> 0)
-      const ox = Math.max(0, x >>> 0)
-      const oy = Math.max(0, y >>> 0)
-      const out = new Float32Array(rw * rh * 3)
-      const sight = diag.sight
-      const inv = Array.isArray(rep.inverse) && rep.inverse.length >= 16 ? rep.inverse : null
-      if (sight && sight.byteLength >= iw * ih * 16 && inv) {
-        const u32 = new Uint32Array(sight.buffer, sight.byteOffset, sight.byteLength / 4)
-        const f32 = new Float32Array(sight.buffer, sight.byteOffset, sight.byteLength / 4)
-        for (let row = 0; row < rh; row++) {
-          const sy = Math.min(ih - 1, oy + row)
-          const ny = 1 - ((sy + 0.5) / ih) * 2
-          for (let col = 0; col < rw; col++) {
-            const sx = Math.min(iw - 1, ox + col)
-            const p4 = (sy * iw + sx) * 4
-            const id = u32[p4]
-            const nz = f32[p4 + 3]
-            let z = 0
-            if (id !== 0 || nz > 0) {
-              const nx = ((sx + 0.5) / iw) * 2 - 1
-              const cw = inv[3] * nx + inv[7] * ny + inv[11] * nz + inv[15]
-              if (Number.isFinite(cw) && cw > 0) z = 1 / cw
-            }
-            const di = (row * rw + col) * 3
-            out[di] = z
-            out[di + 1] = z
-            out[di + 2] = z
-          }
-        }
-      }
-      return out
-    }
-    const DEBUG_PASS = {
-      0: 'color', 1: 'direct', 2: 'indirect', 3: 'specular', 6: 'shadow', 7: 'albedo',
-      8: 'bounce', 10: 'emission', 13: 'fog', 14: 'normals', 15: 'material', 16: 'velocity',
-    }
-    const passName = DEBUG_PASS[dbg] ?? 'color'
-    const diag = await this.diagnosticFrame(this._game, JSON.stringify({ passes: [passName] }))
-    const rep = safeJsonParse(diag.report, { width: 1, height: 1 })
-    const iw = Math.max(1, rep.width >>> 0)
-    const ih = Math.max(1, rep.height >>> 0)
-    const rw = Math.max(1, (width ?? iw) >>> 0)
-    const rh = Math.max(1, (height ?? ih) >>> 0)
-    const ox = Math.max(0, x >>> 0)
-    const oy = Math.max(0, y >>> 0)
-    const buf = diag[passName] ?? diag.color
-    const out = new Float32Array(rw * rh * 3)
-    if (buf && buf.byteLength >= iw * ih * 8) {
-      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
-      for (let row = 0; row < rh; row++) {
-        const sy = Math.min(ih - 1, oy + row)
-        for (let col = 0; col < rw; col++) {
-          const sx = Math.min(iw - 1, ox + col)
-          const bOff = (sy * iw + sx) * 8
-          const di = (row * rw + col) * 3
-          out[di] = f16BitsToF32(dv.getUint16(bOff, true))
-          out[di + 1] = f16BitsToF32(dv.getUint16(bOff + 2, true))
-          out[di + 2] = f16BitsToF32(dv.getUint16(bOff + 4, true))
-        }
-      }
-    }
-    return out
+    return this._readHdrRegion(0, x, y, width, height)
   }
 
   liveCompiling() {
-    return !!this._liveView?.active && (this._driver?.pipelineProgress().waiting ?? 0) > 0
+    return this._liveView && (this._driver?.pipelineProgress().waiting ?? 0) > 0
   }
 
   async livePick(game, u, v) {

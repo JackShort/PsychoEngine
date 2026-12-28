@@ -1,0 +1,71 @@
+/// The browser hands draw options through once. Inspect the actual committed
+/// picture for shadow timing, diagnostics and view sizes.
+namespace pe_player_web
+
+@export("pe_gpu_draw_state")
+pub fn pe_gpu_draw_state(handle: u64, meter: u64) -> bool {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return false }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0].scene_painter) is .Some(spb) {
+        let live = {
+            let sp = spb.view_of()
+            if meter != 0u64 {
+                let scene = sp[0].running.view_of()
+                let _ = pe_gpu_timing_inspect(meter, scene[0].picture.freeze_shadow_attribution,
+                    scene[0].picture.shadow_attribution, false, false, false, false)
+            }
+            sp[0].last_live_view.active
+        }
+        sl[0].scene_painter = .Some(move spb)
+        return live
+    }
+    false
+}
+
+fn WebScenePainter.prepare_region(
+    mut sp: WebScenePainter, mode: u32, index: u32, x: u32, y: u32, w: u32, h: u32,
+) -> Result<(u32, pe_gpu_abi.FrameHeader), str> {
+    let plan = sp.running.view_of()[0].painter.display_region_for(mode, index, x, y, w, h)?
+    sp.prepare_view_readback(index, plan.resolved, x, y, plan.width, plan.height)
+}
+
+@export("pe_gpu_region")
+pub fn pe_gpu_region(handle: u64, mode: u32, index: u32, x: u32, y: u32,
+                     w: u32, h: u32, mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0].scene_painter) is .Some(spb) {
+        let res = {
+            let sp = spb.view_of_mut()
+            sp[0].prepare_region(mode, index, x, y, w, h)
+        }
+        sl[0].scene_painter = .Some(move spb)
+        return match res {
+            .Ok((len, fh)) => if fh.write_words(mut header) { len } else { 0u32 }
+            .Err(why) => {
+                sl[0].last_scene_err = why
+                0u32
+            }
+        }
+    }
+    0u32
+}
+
+/// Debug 4 encodes a 24-bit tag in RGB, least significant byte first.
+@export("pe_gpu_object_ids")
+pub fn pe_gpu_object_ids(rgb: [f32], mut out: [u32]) -> bool {
+    if rgb.len() != out.len() * 3u64 { return false }
+    for i in 0u64..out.len() {
+        let tag = 0u32
+        for c in 0u64..3u64 {
+            let v = rgb[3u64*i + c]
+            if !std.f32.is_finite(v) || v < 0.0f32 || v > 1.0f32 { return false }
+            tag = tag | ((v * 255.0f32 + 0.5f32).to_u32() << (8u32 * c.to_u32()))
+        }
+        out[i] = tag
+    }
+    true
+}

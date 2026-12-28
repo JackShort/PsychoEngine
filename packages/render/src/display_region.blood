@@ -1,0 +1,40 @@
+/// All modes address the exact targets of the selected view. A view can have
+/// its own draw and reconstruction sizes, independent of the window size.
+namespace pe_render
+
+pub struct DisplayRegion {
+    pub resolved: bool
+    pub width: u32
+    pub height: u32
+}
+
+pub fn display_region(mode: u32, drawn: [u32; 2], shown: [u32; 2], generation: u32, filming: bool,
+                      debug: u32, x: u32, y: u32, width: u32, height: u32) -> Result<DisplayRegion, str> {
+    // linearPixels, resolvedPixels, objectIds and the two viewPixels modes.
+    if mode > 4u32 { return .Err("invalid capture mode") }
+    if mode == 2u32 && debug != 4u32 { return .Err("set debug to 4 for object IDs") }
+    if mode == 1u32 && (generation == 0u32 || filming || debug != 0u32) {
+        return .Err("expected a presented game frame")
+    }
+    if mode >= 3u32 && (generation == 0u32 || filming) { return .Err("expected a presented game frame") }
+    let resolved = mode == 1u32 || mode == 4u32
+    let size = if resolved { shown } else { drawn }
+    let w = if width == std.u32.MAX { size[0] } else { width }
+    let h = if height == std.u32.MAX { size[1] } else { height }
+    if x >= size[0] || y >= size[1] || w == 0u32 || h == 0u32 || w > size[0]-x || h > size[1]-y {
+        return .Err("invalid capture region")
+    }
+    .Ok(DisplayRegion { resolved, width: w, height: h })
+}
+
+pub fn Painter.display_region_for(t: Painter, mode: u32, index: u32, x: u32, y: u32, w: u32, h: u32) -> Result<DisplayRegion, str> {
+    let i = index.to_u64()
+    if i >= std.num.max(1u64, t.seats.screens.len()) { return .Err("no such view") }
+    if t.count == 0u32 { return .Err("expected a presented game frame") }
+    let debug = t.last.read_word(OFF_FRAME_SETTINGS + 8u64)
+    if !t.seats.screens.is_empty() {
+        let seat = t.seats.screens[i]
+        return display_region(mode, seat.size.drawn, seat.size.shown, seat.generation, t.filming(), debug, x, y, w, h)
+    }
+    display_region(mode, t.drawn, t.shown, t.settled, t.filming(), debug, x, y, w, h)
+}
