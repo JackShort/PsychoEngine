@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 pub(super) struct Surface {
     presses: interaction::Presses,
     tracked: super::tracked::Tracked,
+    arcade: super::arcade::ArcadeControls,
 }
 
 fn text(v: &Value) -> &str {
@@ -132,6 +133,7 @@ impl Surface {
     pub(super) fn request(&mut self, input: &mut PlayerInput, v: &Value) -> Value {
         match text(&v["kind"]) {
             "tracked" => self.tracked.request(v),
+            "arcade" => self.arcade.request(v),
             "key" => key_down(input, v),
             "capture" => capture(input, v, flag(&v["down"])),
             "entry" => match text(&v["inputType"]) {

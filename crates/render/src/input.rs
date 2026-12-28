@@ -6,6 +6,7 @@
 //! Device state belongs to the player. The simulation receives only named
 //! actions and levels. Each frame a player polls its controllers, takes a
 //! `sample` for the next tick, and calls `commit` once a tick has used it.
+pub mod arcade;
 mod family;
 pub mod interaction;
 mod haptics;
