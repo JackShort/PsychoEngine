@@ -603,6 +603,9 @@ function applyGpuTimings(report, values) {
 // JavaScript. Recovery and startup decisions use the compiled engine.
 export class GpuPolicy {
   static delay() { return requireWasm().exports.pe_gpu_loss_delay() }
+  static materials(enabled, ready, total, failed, elapsed, timeout) {
+    return requireWasm().exports.pe_gpu_materials_wait(enabled,ready,total,failed,elapsed,timeout)
+  }
   static connection(age, lossAge, opened, report) {
     return requireWasm().exports.pe_gpu_connection(age, lossAge, opened, report)
   }

@@ -274,6 +274,11 @@ test('platform host accepts all five quality tiers, lifted speed, Reverse-Z clip
     assert.equal(api.camera.nearMeters,0.01)
     assert.equal(api.camera.farMeters,1e7)
     assert.equal(ctx.errors.length,0)
+    // A close pair is valid when it has enough positive separation.
+    api.set('camera',{lens:{eye:[0,0,0],target:[0,0,-1],fov:60,nearMeters:0.01,farMeters:0.01002}})
+    assert.equal(api.camera.nearMeters,0.01)
+    assert.equal(api.camera.farMeters,0.01002)
+    assert.equal(ctx.errors.length,0)
     const accepted=api.camera
     api.set('camera',{lens:{eye:[0,0,0],target:[0,0,-1],fov:60,nearMeters:0.001,farMeters:1e7}})
     api.set('camera',{lens:{eye:[0,0,0],target:[0,0,-1],fov:60,nearMeters:0.0005,farMeters:100}})
