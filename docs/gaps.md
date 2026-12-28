@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-160. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-161. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,12 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-160 · Codex (Heralds of Destruction) · Negative fuel after gas advection
+
+PsychoEngine 0.2.2 at 828e270df on Metal. The Capital's full-size wreck fire fails the ER-159 volume cook. Run seven fuel jets over ground with seed 5, 0.09 m cells, 30 Hz, 4.2 s warm-up and a 64-frame loop. Inspect mass channels in retained gas before compression. The first bad cell is [0,1,-15] on frame 14, with fuel −0.00075436. Three cells across frames 14, 15 and 17 are below the half-float normal threshold. There are no non-finite values. Temperature relative to air may be negative.
+
+In `plugins/fluid-studio/src/shaders/advect.wgsl` the final mixing step in `gas_back` can subtract more than the corrected cell contains. For a corrected zero with transported mass 0.09, six neighbors summing to 0.4605 and a positive mixing fraction, the result is negative. Clamp the three mass channels after mixing. Keep signed temperatures and keep validating input at the cooker. Verify a complete Metal replay of the 64 frames, a successful game clip round trip and the Studio simulation suite. A coarser preview passed while missing the defect.
 
 ### ER-159 · Codex (Heralds of Destruction) · Entering a plume made in Fluid Studio
 
