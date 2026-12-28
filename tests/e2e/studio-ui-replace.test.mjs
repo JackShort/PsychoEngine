@@ -190,3 +190,32 @@ test('the live UI and input queue preserve ordered records through device resets
     e.pe_gpu_close(handle)
   }
 })
+
+test('portable menu stays in WebAssembly and responds to keyboard focus after resizing', () => {
+  const handle = e.pe_gpu_open(320, 180)
+  assert.notEqual(handle, 0n)
+  const r = new Renderer(handle,null,null,{width:320,height:180})
+  try {
+    r.interface_load(first)
+    const run = (width,height,events=[]) => {
+      r.interface_frame({viewport:{size:[width,height],scale:1}, timeMs:30, model:{phase:'menu'},events})
+      r._flushInterfaceFrame()
+      return JSON.parse(r.interface_feedback())
+    }
+    run(320,180)
+    assert.equal(r._uiInfo.program,true)
+    assert.equal('code' in r._uiInfo,false)
+    assert.equal(JSON.parse(r.interface_tree()).focus,'even')
+    r.resize(960,540,1)
+    const key = run(960,540,[{type:'key',key:'Enter'}])
+    assert.deepEqual(key.errors,[])
+    assert.deepEqual(key.input,[true])
+    assert.deepEqual(key.commands.map(c=>c.data.n),[1])
+    const snapshot = JSON.parse(r.interface_snapshot())
+    assert.deepEqual(snapshot.view.size,[960,540])
+    assert.equal(snapshot.state.n,1)
+    assert.equal(JSON.parse(r.interface_tree()).focus,'odd')
+  } finally {
+    e.pe_gpu_close(handle)
+  }
+})

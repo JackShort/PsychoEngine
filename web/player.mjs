@@ -2495,137 +2495,6 @@ function parseOutputOptions(options) {
   return { requested, displayRange, headroom }
 }
 
-// Exact 1:1 port of `origin/main:crates/interface/src/ui.psy` runtime host for `.pui` code
-function compileUiProgram(code) {
-  if (typeof code !== 'string' || !code.trim()) return null
-  const body = `
-"use strict";
-let ui, __commands, __windows;
-function __jsx(kind, props, children, source) {
-  const list = [];
-  function add(v) {
-    if (Array.isArray(v)) { for (const item of v) add(item); }
-    else if (v !== "" && v !== false && v !== null && v !== undefined && v !== true) list.push(v);
-  }
-  add(children);
-  if (kind === "") return list;
-  if (typeof kind === "function") return kind({...(props || {}), children: list}, ui);
-  const nested = [];
-  let text = "";
-  let inline = kind === "text" || kind === "heading" || kind === "label" || kind === "status" || kind === "span";
-  for (const child of list) {
-    if (typeof child === "object") {
-      nested.push(child);
-      if (child.tag !== "span" && child.tag !== "icon" && child.tag !== "br") inline = false;
-    } else text += String(child);
-  }
-  if (inline && nested.length) {
-    const runs = [];
-    text = "";
-    for (const child of list) {
-      if (typeof child === "object") {
-        runs.push(child);
-        text += child.tag === "br" ? "\\n" : (child.text || "");
-      } else {
-        const part = String(child);
-        text += part;
-        if (runs.length && typeof runs[runs.length - 1] === "string") runs[runs.length - 1] += part;
-        else runs.push(part);
-      }
-    }
-    return {tag: kind, props: props || {}, children: [], text, runs, source};
-  }
-  return {tag: kind, props: props || {}, children: nested, text, source};
-}
-function t(key, fallback) {
-  const v = ui.strings && ui.strings[key];
-  return typeof v === "string" ? v : (fallback || key);
-}
-function local(key, init) {
-  if (!ui.local[key]) ui.local[key] = {...(init || {})};
-  return ui.local[key];
-}
-function emit(name, value = 1) { __commands.push({kind: "input", name, value}); }
-function command(name, data = {}) { __commands.push({kind: "platform", name, data}); }
-function send(event) { __commands.push({kind: "event", event}); }
-function virtualize(id, items, rowHeight, count, make, overscan = 2, keyOf) {
-  if (typeof id !== "string" || !id || __windows[id] !== undefined ||
-      !Array.isArray(items) || !Number.isInteger(count) || count < 1 ||
-      !Number.isInteger(overscan) || overscan < 0 || !Number.isFinite(rowHeight) ||
-      !(rowHeight > 0) || !Number.isFinite(items.length * rowHeight) ||
-      items.length * rowHeight > 1e9) throw new Error("Invalid virtual window " + id);
-  function itemKey(item, i) {
-    let key = keyOf ? keyOf(item, i) : item;
-    if (!keyOf && typeof item === "object") key = item?.key ?? item?.id ?? i;
-    if (typeof key !== "string" && !Number.isInteger(key)) throw new Error("Expected string or integer key in " + id);
-    return String(key);
-  }
-  const keys = [];
-  if (items.length <= 65536) { for (let i = 0; i < items.length; i++) keys.push(itemKey(items[i], i)); }
-  const maxIndex = Math.max(0, items.length - count);
-  const scroll = Number((ui.scroll && ui.scroll[id]) || 0);
-  const position = Math.max(0, Math.min(maxIndex, Number.isFinite(scroll) ? scroll / rowHeight : 0));
-  const index = Math.floor(position);
-  const from = Math.max(0, index - overscan);
-  const to = Math.min(items.length, Math.ceil(position) + count + overscan);
-  const rows = [];
-  function gap(n) {
-    if (n <= 0) return;
-    rows.push(__jsx("spacer", {style: {height: n * rowHeight, flexShrink: 0}}, [], "virtualize"));
-  }
-  gap(from);
-  for (let i = from; i < to; i++) {
-    const key = keys.length ? keys[i] : (keyOf ? itemKey(items[i], i) : String(i));
-    const row = make(items[i], i);
-    if (!row || typeof row.tag !== "string") throw new Error("Expected one row per item in " + id);
-    const props = {key, ...row.props, virtualList: id, virtualKey: key, virtualIndex: i, virtualCount: items.length};
-    rows.push({...row, props});
-  }
-  gap(items.length - to);
-  __windows[id] = {from, to, index, rowHeight, count, total: items.length, keys};
-  return rows;
-}
-${code}
-function __handle() {
-  for (const event of (ui.events || [])) {
-    if (typeof handle === "function") {
-      const next = handle(event, ui.state, ui);
-      if (next !== null && next !== undefined) ui.state = next;
-    }
-  }
-  return {commands: __commands, windows: __windows};
-}
-function __show(next) {
-  if (next) {
-    next.soundCursor = ui.soundCursor;
-    ui = next;
-    __commands = [];
-  }
-  const value = typeof view === "function" ? view(ui) : null;
-  const tree = Array.isArray(value) ? value : (value ? [value] : []);
-  return {tree, state: ui.state, local: ui.local, commands: __commands, windows: __windows};
-}
-return function __frame(input) {
-  ui = input;
-  __commands = [];
-  __windows = {};
-  __handle();
-  return __show();
-};
-`
-  return new Function(body)()
-}
-
-function resolveLocaleStrings(stringsMap, locale = 'en') {
-  const map = (stringsMap && typeof stringsMap === 'object') ? stringsMap : {}
-  const out = { ...(map.en || {}) }
-  const loc = String(locale || 'en')
-  const dash = loc.indexOf('-')
-  if (dash > 0 && map[loc.slice(0, dash)]) Object.assign(out, map[loc.slice(0, dash)])
-  if (map[loc]) Object.assign(out, map[loc])
-  return out
-}
-
 // Exact 1:1 port of `origin/main:crates/render/src/quality.rs` + `render.rs::shading_report`
 function buildShadingReport(info, overrides = {}, clusterErrorScale = 1, dims = [320, 180, 320, 180]) {
   const ov = (overrides && typeof overrides === 'object') ? overrides : {}
@@ -2859,12 +2728,9 @@ export class Renderer {
     this._uiInfo = null
     this._uiProg = null
     this._uiMounted = false
-    this._uiAppState = {}
-    this._uiLocal = {}
     this._uiState = { model: null, viewport: null, timeMs: 0 }
     this._uiPendingFrame = null
     this._uiLastFrame = null
-    this._uiBoundModel = null
     this._uiDirty = false
     this._uiFeedback = null
     this._uiApart = false
@@ -4436,26 +4302,26 @@ export class Renderer {
     if (!e || typeof e.pe_gpu_ui_load !== 'function' || !this._handle) throw new Error('UI renderer unavailable')
     const previous = this._uiPack == null ? null : {
       pack: this._uiPack, info: this._uiInfo, prog: this._uiProg, mounted: this._uiMounted,
-      state: this._uiAppState, local: this._uiLocal, feedback: this._uiFeedback, feedbackOverride: this._uiFeedbackOverride,
-      lastFrame: this._uiLastFrame, model: this._uiBoundModel, pending: this._uiPendingFrame, dirty: this._uiDirty,
+      feedback: this._uiFeedback, feedbackOverride: this._uiFeedbackOverride,
+      lastFrame: this._uiLastFrame, pending: this._uiPendingFrame, dirty: this._uiDirty,
     }
     const ok = withU8(e, bytes, (ptr, len) => Number(guardWasmCall(() => e.pe_gpu_ui_load(this._handle, ptr, len))))
-    if (ok < 0) throw new Error(readSessionError(e, 'pe_gpu_ui_last_error', this._handle, 'interface_load failed'))
+    if (ok < 0) {
+      const reason = readSessionError(e, 'pe_gpu_ui_last_error', this._handle, 'interface_load failed')
+      if (reason.startsWith('Invalid UI syntax')) throw new SyntaxError(reason)
+      throw new Error(reason)
+    }
     try {
       const rawInfo = callOutString(e, 'pe_gpu_ui_info', 'pe_gpu_ui_info', null, this._handle, [], 16384, false)
       const info = JSON.parse(rawInfo)
-      const program = compileUiProgram(info.code)
+      const program = Boolean(info.program)
       const replacing = Boolean(previous && info.replaced)
-      const copy = value => value && typeof value === 'object' ? JSON.parse(JSON.stringify(value)) : {}
       this._uiPack = bytes.slice()
       this._uiInfo = info
       this._uiProg = program
-      this._uiAppState = copy(replacing ? previous.state : info.initial)
-      this._uiLocal = copy(replacing ? previous.local : {})
       this._uiMounted = false
       this._uiPendingFrame = null
       this._uiLastFrame = replacing ? previous.lastFrame : null
-      this._uiBoundModel = replacing ? previous.model : null
       this._uiDirty = false
       this._uiFeedbackOverride = null
       if (replacing && program) {
@@ -4504,12 +4370,9 @@ export class Renderer {
     this._uiPack = previous.pack
     this._uiInfo = previous.info
     this._uiProg = previous.prog
-    this._uiAppState = previous.state
-    this._uiLocal = previous.local
     this._uiMounted = previous.mounted
     this._uiPendingFrame = previous.pending
     this._uiLastFrame = previous.lastFrame
-    this._uiBoundModel = previous.model
     this._uiDirty = previous.dirty
     this._uiFeedback = previous.feedback
     this._uiFeedbackOverride = mounting ? previous.feedbackOverride ?? previous.feedback : null
@@ -4556,112 +4419,19 @@ export class Renderer {
     if (!parsed) return
     this._uiPendingFrame = null
     this._uiDirty = false
+    // The portable interface program, game model, events, state and layout
+    // run in the same WebAssembly instance. Pass only the host frame and handles.
     const game = gameOverride ?? this._game
-    const model = (parsed.model && typeof parsed.model === 'object') ? { ...parsed.model } : {}
-    // Match `origin/main:crates/interface/src/lib.rs::bind_state`: bind live `tick`, `outcome`,
-    // `state`, `hud`, `camera`, and `level` from the committed simulation into `u.game`!
-    if (game) {
-      if (typeof game.hud === 'function') {
-        try {
-          const h = JSON.parse(game.hud())
-          if (h.tick !== undefined) model.tick = h.tick
-          if (h.outcome !== undefined) model.outcome = h.outcome
-          if (h.ui !== undefined) model.hud = h.ui
-          else if (h.play !== undefined) model.hud = h.play
-          if (h.play?.camera !== undefined) model.camera = h.play.camera
-          if (h.play?.level !== undefined) model.level = h.play.level
-        } catch {}
-      }
-      if (typeof game.playState === 'function') {
-        try {
-          const st = safeJsonParse(game.playState(), null)
-          if (st !== null && st !== undefined) model.state = st
-        } catch {}
-      } else if (typeof game.ledger === 'function') {
-        try {
-          const led = safeJsonParse(game.ledger(), null)
-          if (led?.play?.state !== undefined) model.state = led.play.state
-        } catch {}
-      }
-    }
-    if (model.state === undefined) model.state = {}
-    const viewport = parsed.viewport || { size: [this._info.width, this._info.height] }
-    const timeMs = Number.isFinite(parsed.timeMs) ? parsed.timeMs : (Number.isFinite(parsed.time) ? parsed.time : 0)
-    const incomingEvents = pending
-      ? (Array.isArray(parsed.events) ? parsed.events : (parsed.event ? [parsed.event] : []))
-      : []
-    const runJs = (semanticEvents, routeState) => {
-      const locale = routeState?.locale || viewport?.locale || this._uiInfo?.locale || 'en'
-      const strings = resolveLocaleStrings(this._uiInfo?.strings, locale)
-      const res = this._uiProg({
-        game: model,
-        state: this._uiAppState,
-        local: this._uiLocal,
-        events: semanticEvents,
-        strings,
-        scroll: routeState?.scroll || {},
-        viewport,
-        timeMs,
-        focus: routeState?.focus || '',
-        hover: routeState?.hover || '',
-        drag: routeState?.drag || '',
-        over: routeState?.over || '',
-        pointer: routeState?.pointer || [0, 0],
-        rtl: routeState?.rtl ?? /^(he|ar|fa|ur|yi)(-|$)/.test(locale),
-        reducedMotion: routeState?.reducedMotion ?? !!viewport.reducedMotion,
-        soundCursor: null,
-      })
-      if (res.state && typeof res.state === 'object') this._uiAppState = res.state
-      if (res.local && typeof res.local === 'object') this._uiLocal = res.local
-      return res
-    }
-    const sendFrame = (payload) => {
-      const enc = JSON.stringify({ ...payload, diegetic: parsed.diegetic ?? null })
-      this._uiFeedback = withU8(e, enc, (ptr, len) =>
-        callOutString(e, 'pe_gpu_ui_frame', 'pe_gpu_ui_read_out', 'pe_gpu_ui_last_error', this._handle, [ptr, len], 8192, true)
-      )
-      // Keep the committed game model on the side that evaluates the
-      // program. Only serialize it into the save when a snapshot is read.
-      this._uiBoundModel = model
-    }
-    if (!this._uiMounted) {
-      const initOut = runJs([], { locale: viewport?.locale, scroll: {}, focus: this._uiInfo?.focus ?? '' })
-      if (validating && initOut.commands?.length) throw new Error('UI replacements cannot emit commands during mounting')
-      sendFrame({
-        pieces: initOut.tree,
-        viewport,
-        timeMs,
-        windows: initOut.windows,
-        commands: initOut.commands,
-        state: this._uiAppState,
-        local: this._uiLocal,
-        opening: model.opening ?? null,
-      })
-      this._uiMounted = true
-      if (!incomingEvents.length) return
-    }
-    let routed = { events: [], results: [], errors: [], scroll: {}, locale: viewport?.locale || 'en', focus: '' }
-    if (typeof e.pe_gpu_ui_route_events === 'function') {
-      const routeReq = JSON.stringify({ events: incomingEvents, viewport, timeMs })
-      const rawRoute = withU8(e, routeReq, (ptr, len) =>
-        callOutString(e, 'pe_gpu_ui_route_events', 'pe_gpu_ui_read_out', 'pe_gpu_ui_last_error', this._handle, [ptr, len], 4096, true)
-      )
-      routed = safeJsonParse(rawRoute, routed) || routed
-    }
-    const stepOut = runJs(routed.events || [], routed)
-    sendFrame({
-      pieces: stepOut.tree,
-      viewport,
-      timeMs,
-      windows: stepOut.windows,
-      commands: stepOut.commands,
-      state: this._uiAppState,
-      local: this._uiLocal,
-      inputResults: routed.results || [],
-      errors: routed.errors || [],
-      sourceEvents: incomingEvents,
-      opening: model.opening ?? null,
+    const frame = JSON.stringify({
+      program: true, validating, model: parsed.model ?? {},
+      viewport: parsed.viewport ?? { size: [this._info.width, this._info.height] },
+      timeMs: parsed.timeMs ?? parsed.time ?? 0, diegetic: parsed.diegetic ?? null,
+      events: pending ? (parsed.events ?? (parsed.event ? [parsed.event] : [])) : [],
     })
+    this._uiFeedback = withU8(e, frame, (ptr, len) =>
+      callOutString(e, 'pe_gpu_ui_frame_game', 'pe_gpu_ui_read_out', 'pe_gpu_ui_last_error',
+        this._handle, [game?._handle ?? 0n, ptr, len], 8192, true))
+    this._uiMounted = true
   }
 
   interface_frame(data) {
@@ -4720,8 +4490,7 @@ export class Renderer {
     const e = activeWasm?.exports
     if (e && typeof e.pe_gpu_ui_snapshot === 'function' && this._handle) {
       const raw = callOutString(e, 'pe_gpu_ui_snapshot', 'pe_gpu_ui_read_out', null, this._handle, [], 4096, false)
-      if (!this._uiProg || !this._uiBoundModel) return raw
-      return JSON.stringify({ ...JSON.parse(raw), model: this._uiBoundModel })
+      return raw
     }
     return JSON.stringify(this._uiState)
   }
@@ -4734,14 +4503,11 @@ export class Renderer {
       const ok = withU8(e, text, (ptr, len) => Number(guardWasmCall(() => e.pe_gpu_ui_restore(this._handle, ptr, len))))
       if (ok < 0) throw new Error(readSessionError(e, 'pe_gpu_ui_last_error', this._handle, 'Invalid interface snapshot'))
       if (parsed && typeof parsed === 'object') {
-        if (parsed.state && typeof parsed.state === 'object') this._uiAppState = parsed.state
-        if (parsed.local && typeof parsed.local === 'object') this._uiLocal = parsed.local
         if (this._uiProg) {
           this._uiPendingFrame = null
           this._uiFeedbackOverride = null
-          this._uiBoundModel = parsed.model ?? {}
           this._uiLastFrame = {
-            model: this._uiBoundModel,
+            model: parsed.model ?? {},
             viewport: parsed.view ?? this._uiLastFrame?.viewport,
             timeMs: parsed.timeMs ?? 0,
             events: [],
@@ -4763,11 +4529,8 @@ export class Renderer {
     this._uiInfo = null
     this._uiProg = null
     this._uiMounted = false
-    this._uiAppState = {}
-    this._uiLocal = {}
     this._uiPendingFrame = null
     this._uiLastFrame = null
-    this._uiBoundModel = null
     this._uiDirty = false
     this._uiFeedback = null
     this._uiApart = false

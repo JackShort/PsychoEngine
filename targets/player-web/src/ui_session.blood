@@ -2,7 +2,7 @@
 /// `Package`, `Sheet`, `Piece`, `Viewport`, `Opening`, `Diegetic`) for `targets/player-web`.
 ///
 /// Supports loading `.pui` bundles (`Surface.load` / hot `Surface.replace`) AND raw CSS + Piece JSON trees,
-/// two-stage interactive event routing (`route_events` -> JS `ui.psy` `handle`/`view` -> `frame`),
+/// shared Venom menu programs and interactive event routing,
 /// live `semantics` emission, accessibility trees (`inspect`), snapshots/restores, and real
 /// `interface.UiDraw` quads/panels for `pe_render.encode_ui_overlay`.
 ///
@@ -11,6 +11,8 @@ namespace pe_player_web
 
 pub struct WebUiSession {
     pub attached_game: u64 = 0u64
+    program: pe_menu.UiScriptRuntime = pe_menu.UiScriptRuntime.none()
+    mounted: bool = false
     pub rig: Option<pe_render.StereoRig> = .None
     pub diegetic: Option<interface.Diegetic> = .None
     pub surface: Option<interface.Surface>
@@ -68,7 +70,7 @@ priv fn push_fields_json(mut jb: world.JsonBuf, f: interface.Fields) {
 }
 
 priv fn build_ui_info_json(surf: interface.Surface, replaced: bool) -> (str, str) {
-    let code_str = std.text.from_utf8_lossy(surf.package.code.view_of())
+    let executable = !surf.package.code.is_empty() || surf.package.config.entry.starts_with("venom:")
     let load_jb = world.JsonBuf.with_capacity(256u64)
     load_jb.push_raw("{\"pass\":\"interface\",\"package\":")
     load_jb.push_str(surf.package.digest)
@@ -83,7 +85,7 @@ priv fn build_ui_info_json(surf: interface.Surface, replaced: bool) -> (str, str
     load_jb.push_byte(125u8)
     let load_report = load_jb.into_str()
 
-    let info_jb = world.JsonBuf.with_capacity(512u64 + code_str.len())
+    let info_jb = world.JsonBuf.with_capacity(512u64)
     info_jb.push_raw("{\"pass\":\"interface\",\"package\":")
     info_jb.push_str(surf.package.digest)
     info_jb.push_raw(",\"digest\":")
@@ -96,8 +98,8 @@ priv fn build_ui_info_json(surf: interface.Surface, replaced: bool) -> (str, str
     info_jb.push_bool(replaced)
     info_jb.push_raw(",\"focus\":")
     info_jb.push_str(surf.router.input.focus)
-    info_jb.push_raw(",\"code\":")
-    info_jb.push_str(code_str)
+    info_jb.push_raw(",\"program\":")
+    info_jb.push_bool(executable)
     info_jb.push_raw(",\"initial\":")
     info_jb.push_raw(std.json.Value.encode(surf.package.config.initial))
     info_jb.push_raw(",\"locale\":")
@@ -153,7 +155,15 @@ pub fn WebUiSession.load_pui(mut u: WebUiSession, bytes: [u8]) -> Result<(), str
                 u.last_err = e.message()
                 return .Err(e.message())
             } }
-            let mounting: Option<Vec<interface.Piece>> = if pkg.code.is_empty() { .None }
+            let program = match open_ui_program(pkg) {
+                .Ok(p) => move p
+                .Err(why) => {
+                    u.surface = .Some(move existing)
+                    u.last_err = why.clone()
+                    return .Err(move why)
+                }
+            }
+            let mounting: Option<Vec<interface.Piece>> = if !program.active { .None }
                 else { .Some(Vec.new<interface.Piece>()) }
             let atlas = existing.stage_replacement(move pkg,move mounting) catch { e => {
                 u.surface = .Some(move existing)
@@ -162,6 +172,8 @@ pub fn WebUiSession.load_pui(mut u: WebUiSession, bytes: [u8]) -> Result<(), str
             } }
             let (rep, info) = build_ui_info_json(existing,true)
             u.surface = .Some(move existing)
+            u.program = move program
+            u.mounted = false
             u.rollback_events.clear()
             u.atlas = .Some(move atlas)
             u.loaded = true
@@ -184,7 +196,13 @@ pub fn WebUiSession.load_pui(mut u: WebUiSession, bytes: [u8]) -> Result<(), str
         u.last_err = e.message()
         return .Err(e.message())
     } }
+    let program = match open_ui_program(surf.package) {
+        .Ok(p) => move p
+        .Err(why) => { u.last_err = why.clone(); return .Err(move why) }
+    }
     let (rep, info) = build_ui_info_json(surf, false)
+    u.program = move program
+    u.mounted = false
     u.surface = .Some(move surf)
     u.atlas = .Some(move atlas)
     u.rollback_events.clear()
@@ -208,7 +226,13 @@ pub fn WebUiSession.load_css(mut u: WebUiSession, css: str) -> Result<(), str> {
         u.last_err = e.message()
         return .Err(e.message())
     } }
+    let program = match open_ui_program(surf.package) {
+        .Ok(p) => move p
+        .Err(why) => { u.last_err = why.clone(); return .Err(move why) }
+    }
     let (rep, info) = build_ui_info_json(surf, false)
+    u.program = move program
+    u.mounted = false
     u.surface = .Some(move surf)
     u.atlas = .Some(move atlas)
     u.rollback_events.clear()
@@ -325,6 +349,8 @@ pub fn WebUiSession.rollback_ui(mut u: WebUiSession, reason: str, mounting: bool
         return .Err(e.message())
     }
     u.atlas = .Some(move atlas)
+    u.program = pe_menu.UiScriptRuntime.from_package(surf.package)
+    u.mounted = !surf.roots.is_empty()
     u.viewport = surf.requested_view.clone_vp()
     u.time_ms = surf.last_ms
     u.last_info = move info
@@ -430,7 +456,7 @@ priv fn build_feedback_json(
 /// Routes raw device events (pointer/key/activate/focus/etc.) against the currently laid-out
 /// `interface.Surface`, drains semantic router events (`surf.router.events`), and returns
 /// `{ events, results, errors, scroll, locale, theme, strings, focus, state, local }` so the
-/// JS `ui.psy` runner can invoke `handle(e, s, u)` and `view(u)`.
+/// low-level interface inspector can examine the event stream.
 pub fn WebUiSession.route_events(mut u: WebUiSession, data_json: str) -> Result<str, str> {
     let parsed = std.json.Value.parse(data_json) catch { _ => {
         u.last_err = "invalid interface route JSON"
@@ -544,6 +570,93 @@ pub fn WebUiSession.route_events(mut u: WebUiSession, data_json: str) -> Result<
     .Ok(move out)
 }
 
+priv fn open_ui_program(pkg: interface.Package) -> Result<pe_menu.UiScriptRuntime,str> {
+    let program = pe_menu.UiScriptRuntime.from_package(pkg)
+    if !program.error.is_empty() { return .Err(program.error.clone()) }
+    if !program.active && !pkg.code.is_empty() {
+        return .Err("Invalid UI syntax or missing view function")
+    }
+    .Ok(move program)
+}
+
+priv fn ui_model_value(text: str) -> std.json.Value {
+    std.json.Value.parse(text) catch { _ => interface.j_empty_obj() }
+}
+
+/// Bind the committed simulation while the handle is borrowed, then release
+/// it before event routing can request the camera or a scene pick.
+priv fn committed_ui_model(handle: u64, supplied: std.json.Value) -> std.json.Value {
+    let model = if supplied.is_object() { supplied.clone() } else { interface.j_empty_obj() }
+    if handle == 0u64 {
+        if !interface.j_has(model,"state") { model = interface.j_set(model,"state",interface.j_empty_obj()) }
+        return move model
+    }
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return move model }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    let tick = gl[0u64].run.state.tick.to_u64()
+    let hud = ui_model_value(gl[0u64].run.state.play.ui_json)
+    let outcome = ui_model_value(gl[0u64].run.state.outcome_json())
+    let camera = ui_model_value(gl[0u64].run.state.play.camera_json())
+    let state = ui_model_value(gl[0u64].run.module.snapshot_state_json())
+    let levels = gl[0u64].run.state.play.runtime.levels is .Some(_)
+    let out = std.json.object()
+    if model is .Object { keys,values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if k=="tick" || k=="state" || k=="hud" || k=="camera" || k=="outcome" || (k=="level" && levels) { continue }
+            out.push(k.clone(),values[i])
+        }
+    }
+    out.push("tick",interface.j_u64(tick))
+    out.push("hud",hud)
+    out.push("outcome",outcome)
+    out.push("state",state)
+    out.push("camera",camera)
+    if levels {
+        let saved = std.mem.replace(mut gl[0u64].last_out,"")
+        out.push("level",ui_model_value(gl[0u64].level_status_json()))
+        gl[0u64].last_out = move saved
+    }
+    out.finish()
+}
+
+/// Evaluate a portable menu and submit its pieces directly to the shared
+/// interface renderer. The surface owns the accepted state and snapshot.
+priv fn WebUiSession.render_program(
+    mut u: WebUiSession, mut surf: interface.Surface, sources: [std.json.Value], validating: bool,
+) -> Result<(),str> {
+    if !u.program.active { return .Err("The UI package has no program") }
+    let view = surf.resolve_viewport(u.viewport.clone_vp()) catch { e => return .Err(e.message()) }
+    u.program.frame = surf.script_context(surf.package,view,u.time_ms)
+    u.program.state = surf.state.clone()
+    u.program.local = surf.local.clone()
+    let events = std.mem.replace(mut surf.router.events,Vec.new<std.json.Value>())
+    if surf.can_rollback() {
+        u.rollback_events.clear()
+        for event in events { u.rollback_events.push(event.clone()) }
+    }
+    let commands = Vec.new<std.json.Value>()
+    for event in events {
+        let sent = u.program.eval_handle(event,surf.model)
+        if !u.program.error.is_empty() { return .Err(u.program.error.clone()) }
+        for cmd in sent { commands.push(cmd.clone()) }
+    }
+    let (pieces,sent) = u.program.eval_view(surf.model)
+    if !u.program.error.is_empty() { return .Err(u.program.error.clone()) }
+    for cmd in sent { commands.push(cmd.clone()) }
+    if validating && !commands.is_empty() { return .Err("UI replacements cannot emit commands during mounting") }
+    surf.set_windows(u.program.windows) catch { e => return .Err(e.message()) }
+    let matrix = surf.last_matrix
+    surf.update_pieces(move pieces,u.viewport.clone_vp(),u.time_ms,matrix) catch { e => return .Err(e.message()) }
+    for cmd in commands { surf.push_command(cmd,sources) catch { e => return .Err(e.message()) } }
+    surf.state = u.program.state.clone()
+    surf.local = u.program.local.clone()
+    u.mounted = true
+    .Ok(())
+}
+
+
 /// Processes a frame update (`pieces` / `roots`, `viewport`, `events`, `commands`, `windows`,
 /// `state`, `local`, `inputResults`, `errors`, `time`, `opening`, `css`) and updates
 /// `last_feedback` with real semantics, commands, focus, digest, and quad count.
@@ -591,7 +704,11 @@ pub fn WebUiSession.frame(mut u: WebUiSession, data_json: str) -> Result<str, st
     if parsed.get_view("local") is .Some(loc) {
         surf.local = loc.to_owned()
     }
-    if parsed.get_view("model") is .Some(model) { surf.model = model.to_owned() }
+    let run_program = j_bool_or(parsed,"program",false)
+    let validating = j_bool_or(parsed,"validating",false)
+    if run_program {
+        surf.model = committed_ui_model(u.attached_game,interface.j_get(parsed,"model"))
+    } else if parsed.get_view("model") is .Some(model) { surf.model = model.to_owned() }
     if parsed.get_view("windows") is .Some(wv) && wv.is_object() {
         let _ = try surf.set_windows(wv.to_owned())
     }
@@ -645,7 +762,22 @@ pub fn WebUiSession.frame(mut u: WebUiSession, data_json: str) -> Result<str, st
         }
     }
 
-    // Route any direct incoming UI events (for single-stage callers / unit tests)
+    // On the first pointer/key event a tree must exist for hit testing.
+    if run_program && !u.mounted {
+        let has_input = match parsed.get_view("events") {
+            .Some(.List { items }) => items.len()>0u64
+            _ => parsed.get_view("event") is .Some(_)
+        }
+        if has_input {
+            if u.render_program(mut surf,[],validating) is .Err(why) {
+                u.surface = .Some(move surf)
+                u.last_err = why.clone()
+                return .Err(move why)
+            }
+        }
+    }
+
+    // Route direct incoming UI events against the current surface.
     let source_events = Vec.new<std.json.Value>()
     if parsed.get_view("sourceEvents") is .Some(.List { items }) {
         for i in 0u64..items.len() { source_events.push(items[i].clone()) }
@@ -674,7 +806,14 @@ pub fn WebUiSession.frame(mut u: WebUiSession, data_json: str) -> Result<str, st
         }
     }
 
-    // Enqueue commands produced by JS `handle(e, s, u)` (`command`, `emit`, `send`)
+    if run_program {
+        if u.render_program(mut surf,source_events.view_of(),validating) is .Err(why) {
+            u.surface = .Some(move surf)
+            u.last_err = why.clone()
+            return .Err(move why)
+        }
+    }
+    // Commands supplied by callers submitting an already resolved tree.
     if parsed.get_view("commands") is .Some(.List { items }) {
         for i in 0u64..items.len() {
             if (try surf.push_command(items[i], source_events.view_of())) is .Err(e) {
@@ -763,6 +902,8 @@ pub fn WebUiSession.restore_json(mut u: WebUiSession, snap_json: str) -> Result<
         u.last_err = e.message()
         return .Err(e.message())
     }
+    u.program = pe_menu.UiScriptRuntime.from_package(surf.package)
+    u.mounted = !surf.roots.is_empty()
     u.viewport = surf.requested_view.clone_vp()
     u.time_ms = surf.last_ms
     u.rollback_events.clear()
@@ -803,6 +944,8 @@ pub fn WebUiSession.close(mut u: WebUiSession) {
     u.atlas = .None
     u.rollback_events.clear()
     u.loaded = false
+    u.program = pe_menu.UiScriptRuntime.none()
+    u.mounted = false
     u.last_info = "{}"
     let quiet = "{\"backend\":\"wgpu\",\"focus\":\"\",\"locale\":\"en\",\"autofocusPending\":false,\"input\":[],\"errors\":[],\"modal\":false,\"stack\":[],\"editing\":false,\"digest\":\"\",\"quadCount\":0,\"panelCount\":0,\"commands\":[],\"semantics\":[]}"
     u.last_feedback = quiet.clone()

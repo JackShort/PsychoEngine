@@ -28,10 +28,19 @@ class Link:
         self.rules = checked(config["rules"], r"[a-zA-Z0-9_.-]+", "rules")
         self.package = checked(config["package"], r"[a-zA-Z0-9_-]+", "package")
         self.namespace = checked(config["namespace"], r"[a-zA-Z_][a-zA-Z_0-9]*", "namespace")
+        self.menu = self.menu_namespace = None
+        if "menu" in config:
+            m = config["menu"]
+            if not isinstance(m, dict):
+                raise ValueError("Linked menu needs a package and namespace")
+            self.menu = checked(m.get("package"), r"[a-zA-Z0-9_-]+", "menu package")
+            self.menu_namespace = checked(m.get("namespace"), r"[a-zA-Z_][a-zA-Z_0-9]*", "menu namespace")
         self.files = {}
         entries = config["packages"]
         if not isinstance(entries, dict) or self.package not in entries:
             raise ValueError("Linked game package missing from packages")
+        if self.menu and self.menu not in entries:
+            raise ValueError("Linked menu package missing from packages")
         for key, rel in entries.items():
             name = checked(key, r"[a-zA-Z0-9_-]+", "package name")
             root = (path.parent / rel).resolve(strict=True)
@@ -51,10 +60,14 @@ class Link:
                 self.files[f"{name}/{source.relative_to(root).as_posix()}"] = source.read_bytes()
         digest = hashlib.sha256()
         digest.update(json.dumps([self.game, self.rules, self.package, self.namespace]).encode())
+        if self.menu:
+            digest.update(json.dumps([self.menu, self.menu_namespace]).encode())
         for filename, data in sorted(self.files.items()):
             digest.update(filename.encode() + b"\0" + hashlib.sha256(data).digest())
         self.digest = digest.hexdigest()
         self.directive = f"// @linked {self.package} {self.digest}"
+        if self.menu:
+            self.directive += f"\n// @menu venom:{self.menu}"
 
     def script(self):
         ns = self.namespace
@@ -72,6 +85,8 @@ pub fn report(s: {ns}.State) -> str {{ {ns}.report(s) }}
             out = packages / filename
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_bytes(data)
+        if self.menu:
+            self.install_menu(packages / "pe-menu")
         link = packages / "pe-linked"
         manifest = link / "package.blood"
         old = manifest.read_text(encoding="utf-8")
@@ -95,6 +110,31 @@ impl pe.Game for Source {{
     fn enter(mut s: Source, move l: pe.Lent) -> i64 {{
         s.root.enter_recorded(move l, start, step, report)
     }}
+}}
+''', encoding="utf-8")
+
+    def install_menu(self, root):
+        manifest = root / "package.blood"
+        old = manifest.read_text(encoding="utf-8")
+        needle = "deps: ["
+        if old.count(needle) != 1:
+            raise ValueError("Unexpected pe-menu dependencies")
+        manifest.write_text(old.replace(needle, needle + '\n        Dep { name: "' +
+                                       self.menu + '", caps: [] }'), encoding="utf-8")
+        ns = self.menu_namespace
+        (root / "src/linked.blood").write_text(f'''/// Generated from the build-time project manifest.
+namespace pe_menu
+
+priv const ENTRY: str = "venom:{self.menu}"
+
+priv fn linked_view(game: std.json.Value, frame: std.json.Value, state: std.json.Value) -> Vec<interface.Piece> {{
+    {ns}.view(game, frame, state)
+}}
+
+priv fn linked_handle(
+    event: std.json.Value, game: std.json.Value, frame: std.json.Value, mut state: std.json.Value,
+) -> Vec<std.json.Value> {{
+    {ns}.handle(event, game, frame, mut state)
 }}
 ''', encoding="utf-8")
 
