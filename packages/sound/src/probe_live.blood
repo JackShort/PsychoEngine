@@ -103,7 +103,7 @@ priv fn LiveProbe.discard(mut p: LiveProbe, sample: u64) {
     }
 }
 
-priv fn LiveProbe.observe(mut p: LiveProbe, bank: GraphBank, row: std.json.Value, tick: u32) {
+fn LiveProbe.observe(mut p: LiveProbe, bank: GraphBank, row: std.json.Value, tick: u32) {
     let .Some(e) = row.get_view("packet") else { return }
     if !probe_event(e) { return }
     let event_tick = sound_part(row, "tick").as_u64() ?? tick.to_u64()
@@ -199,7 +199,60 @@ priv fn LiveProbe.due(p: LiveProbe, now: u64, ear: Bv3) -> Vec<ProbeDue> {
     move due
 }
 
-priv fn LiveProbe.trace(mut p: LiveProbe, bank: GraphBank, game: world.Arcade, now: u64, ear: Bv3, shift: Bv3) -> Result<Vec<ProbeRow>, str> {
+/// Submit enough voices together to amortize the worker handoff, even
+/// with a blocked ray that needs additional diffraction tests.
+priv const PROBE_GROUP: u64 = 12u64
+
+@derive(Copy)
+priv struct ProbePath {
+    endpoint: Bv3
+    route: Option<BankRoute>
+}
+
+priv fn ProbePath.cost(path: ProbePath, cfg: ProbeSettings) -> u32 {
+    cfg.rays + if path.route is .Some(r) { std.num.max(r.hops.to_u32(), 1u32) + 1u32 } else { 0u32 }
+}
+
+priv fn ProbePath.maximum(path: ProbePath, cfg: ProbeSettings) -> u32 {
+    path.cost(cfg) + if cfg.diffraction && path.route is .None { cfg.max_edges * 2u32 } else { 0u32 }
+}
+
+priv struct ProbeReading {
+    path: ProbePath
+    obstruction: [f32; 4] = [0.0f32; 4]
+    diffraction: Option<BankDiffractionPath> = .None
+    rays: u32 = 0u32
+    problem: Option<str> = .None
+}
+
+priv fn ProbeReading.cast(mut r: ProbeReading, mut x: ProbeTrace, q: world.QueryIndex, w: world.Physics,
+    t: world.Terrain, cfg: ProbeSettings, ear: Bv3) -> Result<(), str> {
+    let path = r.path
+    let at = path.endpoint
+    let (direct, blocker) = x.direct(q, w, t, cfg, ear, at)?
+    let bent = if path.route is .Some(door) { x.bent(q, w, t, cfg, ear, at, door)? } else { ProbeMaterial {} }
+    if cfg.diffraction && path.route is .None && direct.pass < 0.999f32 && blocker is .Some(id) {
+        r.diffraction = x.diffract(q, w, t, cfg, ear, at, id)?
+    }
+    r.obstruction = [direct.pass, direct.hz, bent.pass, bent.hz]
+    .Ok(())
+}
+
+/// One immutable index covers every voice in the tick. A private ray count
+/// is safe only for a group guaranteed to fit even if every edge blocks.
+priv fn probe_group(mut group: [ProbeReading], q: world.QueryIndex, w: world.Physics,
+    t: world.Terrain, cfg: ProbeSettings, ear: Bv3, shift: Bv3) {
+    pe_codec.PreparePool.par_chunks_mut<ProbeReading>(mut group, 2u64, |_: u64, mut part: [ProbeReading]| {
+        for i in 0u64..part.len() {
+            let local = ProbeTrace { shift }
+            if part[i].cast(mut local, q, w, t, cfg, ear) is .Err(why) { part[i].problem = .Some(move why) }
+            part[i].rays = local.rays
+        }
+    })
+}
+
+fn LiveProbe.trace_ordered(mut p: LiveProbe, bank: GraphBank, game: world.Arcade, now: u64,
+    ear: Bv3, shift: Bv3, parallel: bool) -> Result<Vec<ProbeRow>, str> {
     let due = p.due(now, ear)
     if due.is_empty() { return .Ok([]) }
     let .Some(scene) = p.scene else { return .Ok([]) }
@@ -207,25 +260,57 @@ priv fn LiveProbe.trace(mut p: LiveProbe, bank: GraphBank, game: world.Arcade, n
     let q = game.physics.query_index()
     let x = ProbeTrace { shift }
     let rows = Vec.with_capacity<ProbeRow>(due.len())
-    for i in 0u64..due.len() {
-        let d = due[i]
-        let route = scene.route(d.at, ear)
-        let legs = if route is .Some(path) { std.num.max(path.hops.to_u32(), 1u32) + 1u32 } else { 0u32 }
-        if x.rays > 0u32 && x.rays + cfg.rays + legs > cfg.budget {
+    let group = Vec.new<ProbeReading>()
+    let first = 0u64
+    while first < due.len() {
+        let d = due[first]
+        let path = ProbePath { endpoint: d.at, route: scene.route(d.at, ear) }
+        if x.rays > 0u32 && x.rays + path.cost(cfg) > cfg.budget {
             p.deferred += 1u64
+            first += 1u64
             continue
         }
-        let (direct, blocker) = x.direct(q, game.physics, game.terrain, cfg, ear, d.at)?
-        let bent = if route is .Some(path) { x.bent(q, game.physics, game.terrain, cfg, ear, d.at, path)? } else { ProbeMaterial {} }
-        let diffraction: Option<BankDiffractionPath> = .None
-        if cfg.diffraction && route is .None && direct.pass < 0.999f32 && blocker is .Some(id) {
-            diffraction = x.diffract(q, game.physics, game.terrain, cfg, ear, d.at, id)?
+        let rest = due.len() - first
+        let most = x.rays + path.maximum(cfg)
+        if parallel && rest >= PROBE_GROUP && most.to_u64() + (PROBE_GROUP - 1u64) * cfg.rays.to_u64() <= cfg.budget.to_u64()
+            && pe_codec.PreparePool.configured_threads() > 1u64 {
+            group.clear()
+            group.push(ProbeReading { path })
+            for index in first + 1u64..due.len() {
+                let at = due[index].at
+                let next = ProbePath { endpoint: at, route: scene.route(at, ear) }
+                most += next.maximum(cfg)
+                if most > cfg.budget { break }
+                group.push(ProbeReading { path: next })
+            }
+            if group.len() >= PROBE_GROUP {
+                probe_group(mut group.slice_mut(0u64, group.len()), q, game.physics, game.terrain, cfg, ear, shift)
+                for i in 0u64..group.len() {
+                    if group[i].problem is .Some(why) { return .Err(why.clone()) }
+                    x.rays += group[i].rays
+                }
+                for i in 0u64..group.len() {
+                    let row = due[first + i]
+                    p.sources[row.idx].last = .Some(now)
+                    rows.push(ProbeRow {
+                        voice: p.sources[row.idx].voice.clone(), sample: row.sample
+                        obstruction: group[i].obstruction, diffraction: group[i].diffraction
+                    })
+                }
+                first += group.len()
+                continue
+            }
         }
+        // The last few voices share the exact remaining budget, including
+        // the first audible voice's allowance to test a single corner.
+        let reading = ProbeReading { path }
+        reading.cast(mut x, q, game.physics, game.terrain, cfg, ear)?
         p.sources[d.idx].last = .Some(now)
         rows.push(ProbeRow {
             voice: p.sources[d.idx].voice.clone(), sample: d.sample
-            obstruction: [direct.pass, direct.hz, bent.pass, bent.hz], diffraction
+            obstruction: reading.obstruction, diffraction: reading.diffraction
         })
+        first += 1u64
     }
     p.measured += rows.len()
     p.rays += x.rays.to_u64()
@@ -261,7 +346,7 @@ pub fn LiveProbe.measure(mut p: LiveProbe, bank: GraphBank, game: world.Arcade, 
         let .Ok(.List { items }) = (try std.json.Value.parse(events)) else { return .Err("sounds must be a JSON array") }
         for i in 0u64..items.len() { p.observe(bank, items[i], tick) }
         let now = tick.to_u64() * SAMPLES_PER_TICK
-        let rows = p.trace(bank, game, now, ear, shift)?
+        let rows = p.trace_ordered(bank, game, now, ear, shift, true)?
         p.discard(now)
         for i in 0u64..rows.len() {
             if comma { out.push_byte(44u8) }

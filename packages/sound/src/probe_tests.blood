@@ -101,3 +101,67 @@ test "acoustic probes: malformed layers, surfaces and ray budgets are refused by
     assert GraphBank.compile("{\"graphMix\":{\"spatial\":{\"occlusion\":{\"surfaces\":{\"wall\":\"missing\"}}}}}") is .Err(_)
     assert GraphBank.compile("{\"graphMix\":{\"spatial\":{\"occlusion\":{\"layers\":[{\"mask\":2,\"material\":\"missing\"}]}}}}") is .Err(_)
 }
+
+priv fn voice_field() -> world.Arcade {
+    let physics = world.Physics.default()
+    for i in 0u32..24u32 {
+        let wall = world.Body.default()
+        wall.kind = .Static
+        wall.shape = .Box { half_extents: [1.1f32, 2.0f32, 0.2f32] }
+        let theta = i.to_f32() * 0.7f32
+        let radius = 4.0f32 + i.to_f32() * 0.5f32
+        let at = [std.f32.cos(theta)*radius, 1.0f32, std.f32.sin(theta)*radius]
+        assert physics.insert("wall${i}", wall, at, world.IDENTITY_QUAT) is .Ok(())
+    }
+    let terrain = world.Terrain.default()
+    terrain.form = .Void
+    world.Arcade.bare(move physics, move terrain, -1000.0f32, world.SdkStore.new("street"))
+}
+
+priv fn voice_bank(budget: u32, corners: bool) -> Result<GraphBank, str> {
+    let json = r#"{"graphs":{"hum":{"continuous":true,"gain":0.4,"nodes":[{"id":"n","type":"oscillator","hz":500}]}},
+        "graphMix":{"spatial":{"occlusion":{"rays":3,"budget":BUDGET,"default":{"transmission":0.25,"lowpass":800},
+        "diffraction":{"enabled":CORNERS,"margin":0.2,"maxDetour":16,"maxEdges":4}}}}}"#
+    GraphBank.compile(json.replace("BUDGET", "${budget}").replace("CORNERS", if corners { "true" } else { "false" }))
+}
+
+priv fn voice_probe(bank: GraphBank, count: u32) -> Option<LiveProbe> {
+    let .Some(p) = LiveProbe.new(bank) else { return .None }
+    for i in 0u32..count {
+        let radius = 6.0f32 + i.to_f32() * 0.4f32
+        let x = std.f32.cos(i.to_f32()) * radius
+        let y = 1u32 + i % 3u32
+        let z = std.f32.sin(i.to_f32()) * radius
+        let raw = "{\"packet\":{\"cue\":\"hum\",\"instance\":\"v${i}\",\"at\":[${x},${y},${z}]}}"
+        let .Ok(event) = (try std.json.Value.parse(raw)) else { return .None }
+        p.observe(bank, event, 0u32)
+    }
+    .Some(move p)
+}
+
+test "acoustic probes: forty simultaneous voices agree with ordered single queries for every ray budget" {
+    let game = voice_field()
+    let ear = bv3(0.0f32,1.5f32,0.0f32)
+    for budget in [1u32,5u32,11u32,12u32,40u32,96u32,1000u32] {
+        for corners in [false,true] {
+            let .Ok(bank) = voice_bank(budget, corners) else { assert false; return }
+            std.sync.SimPool.with_threads<()>(4u64, || {
+                let .Some(one) = voice_probe(bank, 40u32) else { assert false; return }
+                let .Some(many) = voice_probe(bank, 40u32) else { assert false; return }
+                for tick in 0u64..6u64 {
+                    let t = tick * SAMPLES_PER_TICK
+                    let .Ok(serial) = one.trace_ordered(bank, game, t, ear, bv3_zero(), false) else { assert false; return }
+                    let .Ok(group) = many.trace_ordered(bank, game, t, ear, bv3_zero(), true) else { assert false; return }
+                    assert !serial.is_empty() && serial.len() == group.len()
+                    if budget == 1000u32 { assert group.len() == 40u64 }
+                    for i in 0u64..serial.len() {
+                        assert serial[i].voice == group[i].voice && serial[i].sample == group[i].sample
+                        assert serial[i].obstruction == group[i].obstruction && serial[i].diffraction == group[i].diffraction
+                    }
+                    assert one.rays == many.rays && one.peak == many.peak
+                    assert one.deferred == many.deferred && one.measured == many.measured
+                }
+            })
+        }
+    }
+}
