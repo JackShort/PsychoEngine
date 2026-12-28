@@ -7,15 +7,32 @@ const PROBE: &str = "
 @group(0) @binding(1) var<storage, read_write> told: array<array<vec4f, 7>>;
 @compute @workgroup_size(64) fn probe(@builtin(global_invocation_id) id: vec3u) {
   if id.x >= arrayLength(&ask) { return; }
-  let v = model_vertex(ask[id.x]);
-  told[id.x] = array(vec4f(v.pos, f32(model_vertex_number(ask[id.x]))), v.norm, v.color, vec4f(v.joints), vec4f(v.uv, 0., 0.), v.weights, v.tangent);
+  let index = ask[id.x];
+  let v = model_vertex(index);
+  // Bits: shadow, skinned, wind, slab/stream, custom vertex hook. The two
+  // spare lanes of the UV row report the first failing mode and attribute.
+  var failure = vec2f(0.);
+  for (var mode = 0u; mode < 32u; mode++) {
+      let shadow = (mode & 1u) != 0u;
+      let skin = (mode & 2u) != 0u;
+      let wind = (mode & 4u) != 0u;
+      let slab = (mode & 8u) != 0u;
+      let hook = (mode & 16u) != 0u;
+      let refs = vec4u(0u, select(0x80000000u, 1u, skin), select(0u, 1u << 18u, wind), select(255u, 256u, slab));
+      let p = projected_vertex(index, refs, mode, shadow);
+      if any(p.pos != v.pos) { failure = vec2f(f32(mode), 1.); break; }
+      if skin && (any(p.joints != v.joints) || any(p.weights != v.weights)) { failure = vec2f(f32(mode), 2.); break; }
+      if (slab || wind || hook) && any(p.norm != v.norm) { failure = vec2f(f32(mode), 3.); break; }
+      if (shadow || hook) && (any(p.uv != v.uv) || any(p.color != v.color)) { failure = vec2f(f32(mode), 4.); break; }
+  }
+  told[id.x] = array(vec4f(v.pos, f32(model_vertex_number(ask[id.x]))), v.norm, v.color, vec4f(v.joints), vec4f(v.uv, failure), v.weights, v.tangent);
 }";
 
 fn vertices() -> Vec<ModelVertex> {
     let mut dice = art::Dice::new(9);
     let mut some = |least: f32, most: f32| dice.f(least, most);
-    // Whole groups with wide channels, one without a skin and a short one.
-    (0..3000)
+    // Groups with wide, single, narrow, exactly 32-bit and no joint channels.
+    (0..4600)
         .map(|k| {
             let normal = Vec3::new(some(-1., 1.), some(-1., 1.), some(-1., 1.)).normalize_or(Vec3::Y);
             let mut v = ModelVertex::new(Vec3::new(some(-40., 40.), some(0., 9.), some(-0.1, 0.1)), normal, Vec2::new(some(-3., 7.), some(0., 1.)));
@@ -24,6 +41,17 @@ fn vertices() -> Vec<ModelVertex> {
                 v.joints = std::array::from_fn(|_| some(0., 900.) as u16);
                 let a = some(0., 200.) as u8;
                 v.weights = [a, 255 - a, 0, 0];
+            } else if k < 2048 {
+                v.joints = [(k % 300) as u16, 0, 0, 0];
+                v.weights = [255, 0, 0, 0];
+            } else if k < 3072 {
+                v.joints = [(k % 8) as u16, (k % 32) as u16, (k % 7) as u16, 1];
+                let a = (k % 100) as u8;
+                let b = (k % 90) as u8;
+                v.weights = [a, b, 245 - a - b, 10];
+            } else if k < 4096 {
+                v.joints = [(k % 256) as u16; 4];
+                v.weights = [64, 64, 64, 63];
             }
             if k % 3 > 0 {
                 let t = normal.any_orthonormal_vector() * 127.;
@@ -77,6 +105,7 @@ fn compare(offset: usize) {
             let r = rows.next().unwrap();
             assert_eq!((&r[..3], r[3]), (&v.pos[..], (h.first + k as u32) as f32), "vertex {k}");
             assert_eq!(&r[16..18], &v.uv);
+            assert_eq!(&r[18..20], &[0., 0.], "projected vertex {k}, [mode, attribute]");
             assert_eq!(&r[12..16], &v.joints.map(f32::from));
             let near = |got: &[f32], want: [f32; 4], slack: f32| assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() <= slack), "vertex {k}: {got:?} {want:?}");
             near(&r[4..8], v.normal.map(|n| f32::from(n) / 127.), 1e-5);
