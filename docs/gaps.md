@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-250. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-251. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,6 +18,10 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
+### ER-250 · Codex (Heralds of Destruction) · Detailed Metal clocks reopen across a deferred swapchain acquire
+
+Venom 0.2.0 e3aafa448 through f0dd8d874. With timestamp queries enabled in the native Dawn driver, measure a long scene pass, submit it via dawn_submit_scene, then encode and submit the display pass in the same job. The returned whole-frame start can be later than the first pass start, or the boundary can vanish. Job::commands in ffi/wgpu/dawn/device.hpp starts a fresh timing boundary whenever a new encoder sees an empty batch. Late acquisition has already emptied that batch. Retain the first boundary until the frame closes. The desktop raw test also needs to consume the sixteen additional timing bytes before looking at labels. Both failures reproduced on Metal. A local guard and an updated test passed five paired repetitions on the pinned Dawn build. No user-side workaround required. The existing Rust renderer already keeps its opening timestamp across picture submission.
+
 ### ER-249 · Codex (Heralds of Destruction) · Compressed web interface can require an unsupported dictionary
 
 On the Venom 0.2.0 threaded release 505, request interface.pui.br through the shipped transfer module. The full native decoder reconstructs the signed size and SHA-256 but the web path rejects a seven-byte dictionary reference at offset 14, distance 56. Rust release 481 reads its own interface. Inspect wire_brotli_stream and both loaders. Venom calls BrotliEncoderCompress, which may use the static dictionary. An optional sidecar then wastes a transfer before retrying the plain file. A compressed-only file has no such fallback. Verify both engines with real scenes, identity checks and a corrupted payload. Keep decompression and format decisions inside the compiled engines.
@@ -29,10 +33,6 @@ Two isolated Venom 0.2.0 desktop runs of The Capital cd03c05a0fc30f74d73e failed
 ### ER-246 · Codex (Heralds of Destruction) · Align the GPU query workload and attribution between browser players
 
 Run the default 33-second seeded The Capital fly-through at 1280×800 with the compact preset and WebGPU timestamps. Venom 0.2.0 cd03c05a0fc30f74d73e resolved 1169 GPU samples for 1169 frames, while Rust 0.2.2 35b42997a8871aabae69 resolved 316 of 1577. Both desktop players normally sample one in five frames. Rust crates/render/src/timing.rs reports the interval from current depth through the pyramid when applicable. Venom targets/player-web/src/gpu_timing.blood counts only the depth pyramid label. Neither pass timing nor measurement overhead can be compared directly. Move the browser sampling decision out of web/player.mjs to the compiled engine, account for overlapping presentations, retain explicit detailed traces and verify identical slot semantics and measured cost on actual exports. No conclusion about the total FPS gap from this observation alone.
-
-### ER-245 · Codex (Heralds of Destruction) · Missing worker tick costs in Venom browser profiles
-
-PsychoEngine Venom 0.2.0 at 09a1bb73c with The Capital cd03c05a0fc30f74d73e. Profile the 1,000-unit threaded Chrome fly-through for 33 seconds at seed 1 with timestamp queries. The run reached tick 1796 but samples.cpu recorded only the initial tick. The Rust 35b42997a8871aabae69 run recorded all 1809 corresponding tick numbers in its own run. CPU percentiles derived from the first tick alone are invalid. Investigate targets/player-web/src/web_ticks.blood, checkpoint ownership and web/player.mjs. Keep the authoritative worker path. Check every committed step once across synchronous, worker, stale and restored batches, then exercise the actual exported game again.
 
 ### ER-244 · Codex (Heralds of Destruction) · Venom desktop reader rejects compressed-only exports
 
