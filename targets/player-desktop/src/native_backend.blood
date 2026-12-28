@@ -131,11 +131,11 @@ pub struct DecodedGpuFrame {
     pub parts_row: GpuPartsRow
 }
 
-/// Only a live Apple window submits a large opening batch through Dawn. Keep
+/// Live desktop windows submit a large opening batch through Dawn. Keep
 /// half the configured CPU budget for game, streaming, audio and the OS.
 /// Bits 0..15 retain the validation, debug and ray options on every backend.
 priv fn metal_worker_bits(surface: u32, threads: u64) -> u32 {
-    if surface != pe.ffi.sdl3.SURFACE_METAL { return 0u32 }
+    if surface == 0u32 { return 0u32 }
     let cap = if threads < 4u64 { 1u32 } else if threads >= 16u64 { 8u32 } else { (threads / 2u64).to_u32() }
     cap << 16u32
 }
@@ -153,10 +153,11 @@ priv fn ray_switch_flag_bits(s: pe_render.RaySwitch) -> u32 {
     code << 8u32
 }
 
-test "Metal worker budget reserves host capacity and preserves other adapter flags" {
+test "Dawn worker budget reserves host capacity and preserves other adapter flags" {
     let metal = pe.ffi.sdl3.SURFACE_METAL
+    let win32 = pe.ffi.sdl3.SURFACE_WIN32
     assert metal_worker_bits(0u32, 32u64) == 0u32
-    assert metal_worker_bits(2u32, 32u64) == 0u32
+    assert metal_worker_bits(win32, 32u64) == (8u32 << 16u32)
     assert metal_worker_bits(metal, 1u64) == (1u32 << 16u32)
     assert metal_worker_bits(metal, 4u64) == (2u32 << 16u32)
     assert metal_worker_bits(metal, 11u64) == (5u32 << 16u32)
@@ -504,18 +505,14 @@ pub fn NativeGpuBackend.drain_gpu_timings(b: NativeGpuBackend) -> Vec<DecodedGpu
     let out = Vec.new<DecodedGpuFrame>()
     if !b.has_wgpu_native || b.wgpu_ctx == 0u64 { return out }
     let empty: [u8; 0] = []
-    let metal = std.os.target_os() == 1u8
-    let request = if metal { REQ_GPU_TIMINGS } else { REQ_GPU_TIMELINE }
-    let need = pe.ffi.wgpu.WgpuRaw.take_readback(b.wgpu_ctx, request, mut empty)
+    let need = pe.ffi.wgpu.WgpuRaw.take_readback(b.wgpu_ctx, REQ_GPU_TIMINGS, mut empty)
     if need <= 0i64 { return out }
     let nbytes = need.to_u64()
-    if !metal && nbytes < GPU_TIMELINE_HEADER_BYTES { return out }
     let buf = Vec.filled<u8>(nbytes, 0u8)
-    let got = pe.ffi.wgpu.WgpuRaw.take_readback(b.wgpu_ctx, request, mut buf.items.slice_mut(0u64, nbytes))
+    let got = pe.ffi.wgpu.WgpuRaw.take_readback(b.wgpu_ctx, REQ_GPU_TIMINGS, mut buf.items.slice_mut(0u64, nbytes))
     if got <= 0i64 { return out }
     let avail = std.num.min<u64>(got.to_u64(), nbytes)
-    if metal { return metal_timings(buf.items.slice(0u64, avail)) }
-    decode_gpu_timeline(buf.items.slice(0u64, avail))
+    metal_timings(buf.items.slice(0u64, avail))
 }
 
 /// Keep the renderer-independent transport agnostic of game plugin names.
@@ -1261,21 +1258,12 @@ pub fn NativeGpuBackend.capture_readback_digest(
 
 pub fn NativeGpuBackend.defer_present(b: NativeGpuBackend, defer: bool) needs { pe.ffi.wgpu.WgpuRaw } {
     if b.wgpu_ctx == 0u64 { return }
-    if std.os.target_os() == 1u8 {
-        pe.ffi.wgpu.WgpuRaw.dawn_defer_present(b.wgpu_ctx, if defer { 1u32 } else { 0u32 })
-        return
-    }
-    let tag = if defer { "__pe_present:defer" } else { "__pe_present:now" }
-    let _ = pe.ffi.wgpu.WgpuRaw.compile_wgsl(b.wgpu_ctx, tag, "")
+    pe.ffi.wgpu.WgpuRaw.dawn_defer_present(b.wgpu_ctx, if defer { 1u32 } else { 0u32 })
 }
 
 pub fn NativeGpuBackend.arm_window_capture(b: NativeGpuBackend) needs { pe.ffi.wgpu.WgpuRaw } {
     if b.wgpu_ctx == 0u64 { return }
-    if std.os.target_os() == 1u8 {
-        pe.ffi.wgpu.WgpuRaw.dawn_capture(b.wgpu_ctx)
-        return
-    }
-    let _ = pe.ffi.wgpu.WgpuRaw.compile_wgsl(b.wgpu_ctx, "__pe_capture:arm", "")
+    pe.ffi.wgpu.WgpuRaw.dawn_capture(b.wgpu_ctx)
 }
 
 pub fn NativeGpuBackend.take_window_capture(b: NativeGpuBackend, size: [u32; 2]) -> Result<Vec<u8>, str> needs { pe.ffi.wgpu.WgpuRaw } {
