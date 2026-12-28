@@ -310,6 +310,13 @@ impl Field {
         self.gpu.is_some() && self.lamps
     }
 
+    /// Rebuild the view from a new origin in the same world. Previously
+    /// supplied cell packs may be the only copy available to the renderer.
+    pub(crate) fn relocate(&mut self) {
+        self.signature = 0;
+        self.stands = Default::default();
+    }
+
     /// A level or a scene can publish different contents at the same cell
     /// coordinates. Forget its manifests and packs together, so cell_wants
     /// asks for the new ones. Keep the device's layout, built-ins and capacity.
@@ -1738,6 +1745,15 @@ mod tests {
         assert!(field.bundles.contains("p0_0_0"));
         assert_eq!(field.packs[&[0, 0, 0]].visuals.len(), 2);
         assert_eq!(field.packs[&[0, 0, 0]].hlod.as_ref().unwrap().clusters.len(), 2);
+
+        // A relocation can draw immediately, without a second upload.
+        field.signature = 73;
+        field.relocate();
+        assert_eq!(field.signature, 0);
+        assert_eq!(field.packs[&[0, 0, 0]].visuals.len(), 2);
+        assert!(field.packs.contains_key(&[1, 0, 0]));
+        assert!(field.bundles.contains("p0_0_0"));
+        assert!(!field.manifests.is_empty());
 
         // A warm replacement reuses coordinates and file names, not contents.
         field.invalidate();

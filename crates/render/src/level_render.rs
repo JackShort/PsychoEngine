@@ -360,7 +360,11 @@ impl Renderer {
         *self.frame = Frame::default();
         self.generation = 0;
         self.light_frame = 0;
-        self.cells.invalidate();
+        if kept {
+            self.cells.relocate();
+        } else {
+            self.cells.invalidate();
+        }
         *self.reference.borrow_mut() = None;
         self.shadow_attribution = None;
         self.frozen_shadow_attribution = None;
