@@ -88,7 +88,7 @@ def native_views(p, revision):
     print("Native gas wall, interior, exterior and empty frame", views)
 
 
-def install(p, native=False):
+def setup(p):
     # A volume is a cooked asset. Seed that immutable file before opening this
     # project, as a checked-in game would, then import its ordinary GLB room.
     p.session = None
@@ -122,12 +122,18 @@ console.log(blake3Hex(Buffer.from(process.argv[2],'hex')))
         dict(op="terrain.configure", value=dict(form="flat", elevation=0, water="dry")),
         dict(op="game.set", field="environment", value=dict(fog=.29, atmosphere=dict(volumes=[mist]))),
     ])
-    app = p.export(opened["revision"])
+    return opened["revision"], digest
+
+
+def install(p, native=False):
+    revision, digest = setup(p)
+    raw = volume()
+    app = p.export(revision)
     meta = json.loads((app/"scenery.json").read_text())
     assert meta["pages"][0]["gas"]["smoke"] == dict(bytes=len(raw), digest=digest)
     assert (app/"scenery/foundation.mesh").read_bytes().endswith(raw)
     if native:
-        native_views(p, opened["revision"])
+        native_views(p, revision)
     return app
 
 
