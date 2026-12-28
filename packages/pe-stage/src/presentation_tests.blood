@@ -1,0 +1,48 @@
+/// A static authored Visual must still receive pose rows when only the
+/// presentational solver moves it. Exercise the complete cooked scene.
+namespace pe_stage
+
+test "a placed flag writes a real displacement stream and leaves the simulation untouched" {
+    let scene = world.SceneData.new("main")
+    let e = world.Entity.new("hero","Flag")
+    let v = world.VisualSpec.default()
+    v.kind = "model"
+    v.asset = .Some("hero")
+    e.visual = .Some(move v)
+    e.transform.translation = [0.0f32,4.0f32,0.0f32]
+    scene.entities.push(move e)
+    let p = world.Project.new(world.Game.default("flag","Flag"),move scene)
+    let raw = st_make_dense_model()
+    let _ = p.assets.insert("hero",st_asset("model","hero.model",raw.view_of(),r#"{"liveCloth":{"wind":[1,0,-1.5]}}"#))
+    let inputs = pe_codec.SortedMap.new<Result<Vec<u8>,str>>()
+    let _ = inputs.insert("hero",.Ok(move raw))
+    let cooked = art.cook_scene(p,inputs)?
+    assert cooked.faults.is_empty() && cooked.lacks.is_empty()
+    let manifest = art.PackManifest.of_files(move cooked.files)
+    let reading = world.Reading { project:p.clone_project(),issues:[],library: world.MaterialLibrary {} }
+    let .Ok(a) = world.Arcade.at_rest(p) else { assert false; return }
+    let k = pe_render.Keeper.new(96u32,72u32,1024u64*1024u64*1024u64)
+    provide { std.sys.MemFs } {
+        let .Ok(pack) = ScenePack.of(move reading,manifest,"",art.BlockFormat.Bc7) else { assert false; return }
+        let options = SceneOptions { drawn:[96u32,72u32],shown:[96u32,72u32],traces:false }
+        let .Ok(boxed) = RunningScene.open_boxed(mut k,move pack,a,move options) else { assert false; return }
+        let stage = boxed.view_of_mut()
+        assert stage[0u64].motion.active()
+        assert stage[0u64].painter.scene[0u64].living[0u64].motion_count() == 1u64
+        for tick in 0u32..11u32 {
+            if tick != 0u32 { stage[0u64].tick(a) }
+            let .Ok(_) = stage[0u64].draw(mut k,a,1.0f32) else { assert false; return }
+            assert stage[0u64].motion.counts() == (1u64,0u64)
+            let .Some(samples) = stage[0u64].motion.live[0u64].samples(0u64) else { assert false; return }
+            assert samples.len() == 2u64*25u64*17u64
+            let delta = 0.0f32
+            for i in 0u64..samples.len()/2u64 {
+                let pos = samples[2u64*i]
+                delta += std.f32.abs(pos[0u64])+std.f32.abs(pos[1u64])+std.f32.abs(pos[2u64])
+            }
+            if tick == 0u32 { assert delta < 0.01f32 }
+            if tick == 10u32 { assert delta > 0.1f32 }
+        }
+        assert p.scene.entities[0u64].transform.translation == [0.0f32,4.0f32,0.0f32]
+    }
+}

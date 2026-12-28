@@ -1,0 +1,188 @@
+/// Each placement owns its simulation, while guide ties and the model mesh
+/// are shared. The unmodified visual stream is consumed before GPU packing.
+namespace pe_cloth
+
+struct FabricMotion {
+    surface: ClothSurface
+    index: u64
+    model: u64
+    samples: Vec<[f32;4]> = []
+    owners: Vec<str>
+    owner: str
+    driver: Option<str>
+    reach: Reach
+    wind: pe_math.Vec3
+    local: Vec<ClothCollider>
+    limbs: Vec<Limb> = []
+    allow_limbs: bool
+    stand_in: StandIn
+    prior: pe_math.Mat4 = pe_math.Mat4.identity()
+    active: bool = false
+    fine: Option<u64> = .None
+    detail: Vec<ClothWrap> = []
+    detail_base: u32 = 0u32
+}
+
+struct GroomMotion {
+    sim: HairStrandGroomSim
+    index: u64
+    model: u64
+    samples: Vec<[f32;4]> = []
+    ties: u64
+    wind: pe_math.Vec3
+    active: bool = false
+}
+
+pub struct LiveSurfaces {
+    pub bindings: Vec<pe_render.VertexMotion> = []
+    fabric: Vec<FabricMotion> = []
+    grooms: Vec<GroomMotion> = []
+    ties: Vec<HairTies> = []
+    pub budget: u64 = 0u64
+    pub allocated: u64 = 0u64
+    pub skipped: u64 = 0u64
+    pub frame: u32 = 0u32
+    pub active_cloth: u64 = 0u64
+    pub active_hair: u64 = 0u64
+    origin: pe_math.Vec3 = pe_math.Vec3.zero()
+    pub at: Option<f32> = .None
+}
+
+pub fn LiveSurfaces.cloth_count(m: LiveSurfaces) -> u64 { m.fabric.len() }
+pub fn LiveSurfaces.hair_count(m: LiveSurfaces) -> u64 { m.grooms.len() }
+pub fn LiveSurfaces.active(m: LiveSurfaces) -> bool { !m.bindings.is_empty() }
+
+priv fn LiveSurfaces.register(mut m: LiveSurfaces, key: pe_render.VertexMotion) -> Option<u64> {
+    let size = 32u64 + key.count.to_u64()*64u64
+    if key.count == 0u32 || key.count.to_u64() > LIVE_VERTEX_SPAN || size > m.budget-m.allocated {
+        m.skipped += 1u64
+        return .None
+    }
+    m.allocated += size
+    let row = m.bindings.len()
+    m.bindings.push(key)
+    .Some(row)
+}
+
+priv fn strand_ties(stream: art.VisualStream, corners: [u32]) -> Option<HairTies> {
+    if corners.len() < 6u64 { return .None }
+    let lo = corners[0u64]
+    let hi = lo
+    for id in corners { lo=std.num.min(lo,id); hi=std.num.max(hi,id) }
+    if hi.to_u64() >= stream.vertices.len() || (hi-lo).to_u64() >= LIVE_VERTEX_SPAN { return .None }
+    let vertices = Vec.with_capacity<HairMeshVertex>((hi-lo+1u32).to_u64())
+    for i in lo.to_u64()..(hi.to_u64()+1u64) {
+        let v = stream.vertices[i]
+        vertices.push(HairMeshVertex { pos: v.pos, uv: v.uv, joints: v.joints, weights: v.weights })
+    }
+    let indices = [i-lo for i in corners]
+    let .Some(job) = HairTying.new(move vertices, move indices, .None) else { return .None }
+    let .Some(ties) = job.finish() else { return .None }
+    ties.base_vertex += lo
+    .Some(move ties)
+}
+
+priv fn live_head(guides: [GuideStrandInput]) -> Option<ClothCollider> {
+    if guides.len() < 4u64 { return .None }
+    let sum = pe_math.Vec3.zero()
+    for g in guides {
+        if g.rest_local_points.is_empty() { return .None }
+        sum = sum.add(g.rest_local_points[0u64])
+    }
+    let center = sum.scale(1.0f32/guides.len().to_f32()).sub(pe_math.Vec3.new(0.0f32,0.06f32,0.0f32))
+    let near = std.f32.MAX
+    let far = 0.0f32
+    for g in guides {
+        let radius = g.rest_local_points[0u64].sub(center).length()
+        near = std.num.min(near,radius)
+        far = std.num.max(far,radius)
+    }
+    if near >= 0.05f32 && far <= 0.35f32 && far/near <= 2.5f32 {
+        .Some(.Sphere { center, radius: near*0.82f32 })
+    } else { .None }
+}
+
+priv fn LiveSurfaces.add_groom(mut m: LiveSurfaces, key: pe_render.VertexMotion, slot: u64, ti: u64, cfg: LiveAsset, skin: Option<u64>) {
+    let spec = key
+    spec.first = m.ties[ti].base_vertex
+    spec.count = m.ties[ti].vertex_span
+    spec.travel = m.ties[ti].travel
+    if skin is .Some(at) && m.ties[ti].bone is .Some(b) { spec.bone = .Some((at,b)) }
+    let .Some(index) = m.register(spec) else { return }
+    let local = cfg.hair_colliders.clone()
+    if local.is_empty() && live_head(m.ties[ti].guides) is .Some(c) { local.push(c) }
+    let sim = HairStrandGroomSim.new(m.ties[ti].guides,move local,pe_math.Mat4.identity(),cfg.hair)
+    m.grooms.push(GroomMotion { sim: move sim,index,model: slot,ties: ti,wind: cfg.hair.wind })
+}
+
+priv fn live_asset(p: world.Project, m: art.Model) -> LiveAsset {
+    let .Some(asset) = p.assets.get_view(m.source) else { return LiveAsset {} }
+    if asset.settings.is_empty() { return LiveAsset {} }
+    let value = jparse(asset.settings) catch { _ => return LiveAsset {} }
+    LiveAsset.read(value)
+}
+
+/// Account for all non-simulation addresses in binding 26 before reserving
+/// either bank. Earlier placements keep their space when a device is full.
+pub fn LiveSurfaces.discover(project: world.Project, cast: pe_render.SceneCast, cat: art.Catalogue,
+                              stream: art.VisualStream, budget: u64) -> LiveSurfaces {
+    let out = LiveSurfaces { budget: std.num.min(268435456u64,budget) }
+    if cat.models.is_empty() || cast.actors.is_empty() { return move out }
+    let clusters = std.Map.new<(u64,u64),bool>()
+    for group in cat.groups { let _ = clusters.insert((group.slot.to_u64(),group.piece.to_u64()),true) }
+    let config = [live_asset(project,m) for m in cat.models]
+    let tied = std.Map.new<(u64,u64),u64>()
+    for actor in 0u64..cast.actors.len() {
+        let root: view pe_render.SceneActor = cast.actors[actor]
+        for part in 0u64..root.parts.len() {
+            let shown: view pe_render.ActorPart = root.parts[part]
+            if shown.held { continue }
+            let slot = shown.model.to_u64()
+            if slot >= cat.models.len() { continue }
+            let cfg: view LiveAsset = config[slot]
+            let model: view art.Model = cat.models[slot]
+            let material = cast.shown[actor].parts[part].finish.shading
+            for piece in 0u64..model.pieces.len() {
+                if clusters.lookup((slot,piece)) is .Some(_) { continue }
+                let p: view art.Piece = model.pieces[piece]
+                let at = p.first.to_u64()
+                let end = at+p.count.to_u64()
+                if end > stream.indices.len() { continue }
+                let corners = stream.indices.view_of()[at..end]
+                let key = pe_render.VertexMotion { actor,part,piece,first: 0u32,count: 0u32,travel: 0.0f32 }
+                if p.tress == .Some(.Strands) {
+                    if cfg.hair_disabled { continue }
+                    if tied.lookup((slot,piece)) is .None {
+                        let .Some(h) = strand_ties(stream,corners) else { continue }
+                        let _ = tied.insert((slot,piece),out.ties.len())
+                        out.ties.push(move h)
+                    }
+                    let .Some(ti) = tied.lookup((slot,piece)) else { continue }
+                    out.add_groom(key,slot,ti,cfg,p.skin)
+                    continue
+                }
+                if !is_worn_cloth(p,cfg,material,false) { continue }
+                let params = cfg.cloth ?? ClothParams.default()
+                let .Some(surface) = ClothSurface.of(stream.vertices,corners,params,cfg.cloth_colliders) else { continue }
+                let first = surface.unique[0u64]
+                key.first = first
+                key.count = surface.unique[surface.unique.len()-1u64] - first + 1u32
+                key.travel = surface.travel
+                key.bone = cloth_dominant_bone(stream.vertices,surface.unique,p.skin)
+                let .Some(index) = out.register(key) else { continue }
+                let owner = cast.shown[actor].id.clone()
+                let driver = limb_wearer(project,owner)
+                let owners: Vec<str> = [owner.clone()]
+                if driver is .Some(name) && name != owner { owners.push(name.clone()) }
+                let reach = Reach.new(surface.sim.rest_positions,surface.sim.inv_masses)
+                let stand_in = StandIn.new(surface.sim.rest_positions,surface.sim.triangles,surface.sim.inv_masses)
+                out.fabric.push(FabricMotion {
+                    index,model: slot,owners: move owners,owner: move owner,driver: move driver,reach,stand_in: move stand_in,
+                    wind: params.wind,local: cfg.cloth_colliders.clone(), allow_limbs: cfg.limbs, surface: move surface
+                })
+            }
+        }
+    }
+    out.find_limbs(project,cast,cat,stream,config,clusters)
+    move out
+}

@@ -1,0 +1,119 @@
+/// Model-level opt-ins for presentation motion. Values have the same units
+/// and bounds as plugins/cloth/src/xpbd on the native reference player.
+namespace pe_cloth
+
+priv fn live_number(obj: std.json.Value, key: str) -> Option<f32> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    j_as_f32(v)
+}
+
+priv fn live_iterations(obj: std.json.Value, key: str, old: u32, high: u32) -> u32 {
+    let .Some(v) = obj.get_view(key) else { return old }
+    let .Some(n) = j_as_u64(v) else { return old }
+    std.num.max(1u32, std.num.min(n.to_u32(), high))
+}
+
+priv fn live_vector(obj: std.json.Value, key: str) -> Option<pe_math.Vec3> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    let .List { items } = v else { return .None }
+    if items.len() != 3u64 { return .None }
+    let .Some(x) = j_as_f32(items[0u64]) else { return .None }
+    let .Some(y) = j_as_f32(items[1u64]) else { return .None }
+    let .Some(z) = j_as_f32(items[2u64]) else { return .None }
+    let xyz = pe_math.Vec3.new(x,y,z)
+    if xyz.is_finite() { .Some(xyz) } else { .None }
+}
+
+priv fn live_colliders(obj: std.json.Value) -> Vec<ClothCollider> {
+    let out = Vec.new<ClothCollider>()
+    let .Some(v) = obj.get_view("colliders") else { return move out }
+    let .List { items } = v else { return move out }
+    for at in 0u64..items.len() {
+        let item: view std.json.Value = items[at]
+        if out.len() >= 64u64 { break }
+        let .Some(radius) = live_number(item, "radius") else { continue }
+        if !std.f32.is_finite(radius) || radius <= 0.0001f32 { continue }
+        if live_vector(item, "a") is .Some(a) && live_vector(item, "b") is .Some(b) {
+            out.push(.Capsule { a,b,radius })
+        } else if live_vector(item,"center") is .Some(center) {
+            out.push(.Sphere { center,radius })
+        }
+    }
+    move out
+}
+
+priv fn live_adjust(value: f32, lo: f32, hi: f32) -> f32 {
+    std.num.min(hi, std.num.max(lo, value))
+}
+
+priv fn read_live_cloth(v: std.json.Value) -> ClothParams {
+    let p = ClothParams.default()
+    p.gravity = live_vector(v,"gravity") ?? p.gravity
+    p.wind = live_vector(v,"wind") ?? p.wind
+    p.drag_coeff = live_adjust(live_number(v,"drag") ?? (live_number(v,"dragCoeff") ?? p.drag_coeff),0.0f32,8.0f32)
+    p.lift_coeff = live_adjust(live_number(v,"lift") ?? (live_number(v,"liftCoeff") ?? p.lift_coeff),0.0f32,4.0f32)
+    p.damping = live_adjust(live_number(v,"damping") ?? p.damping,0.0f32,20.0f32)
+    p.stretch_compliance = std.num.max(0.0f32,live_number(v,"stretchCompliance") ?? p.stretch_compliance)
+    p.shear_compliance = std.num.max(0.0f32,live_number(v,"shearCompliance") ?? p.shear_compliance)
+    p.bend_compliance = std.num.max(0.0f32,live_number(v,"bendCompliance") ?? p.bend_compliance)
+    p.friction = live_adjust(live_number(v,"friction") ?? p.friction,0.0f32,1.0f32)
+    p.thickness = live_adjust(live_number(v,"thickness") ?? p.thickness,0.0f32,0.25f32)
+    p.substeps = live_iterations(v,"substeps",p.substeps,16u32)
+    p.iterations = live_iterations(v,"iterations",p.iterations,16u32)
+    if live_number(v,"maxStretchRatio") is .Some(limit) && limit > 1.0f32 && limit < 10.0f32 {
+        p.max_stretch_ratio = .Some(limit)
+    }
+    p
+}
+
+priv fn read_live_groom(v: std.json.Value) -> HairSimParams {
+    let p = HairSimParams.default()
+    p.gravity = live_vector(v,"gravity") ?? p.gravity
+    p.wind = live_vector(v,"wind") ?? p.wind
+    p.drag_coeff = live_adjust(live_number(v,"drag") ?? (live_number(v,"dragCoeff") ?? p.drag_coeff),0.0f32,8.0f32)
+    p.damping = live_adjust(live_number(v,"damping") ?? p.damping,0.0f32,20.0f32)
+    p.friction = live_adjust(live_number(v,"friction") ?? p.friction,0.0f32,1.0f32)
+    p.thickness = live_adjust(live_number(v,"thickness") ?? p.thickness,0.0f32,0.25f32)
+    p.ftl_damping = live_adjust(live_number(v,"ftlDamping") ?? p.ftl_damping,0.0f32,0.95f32)
+    p.inertia = live_adjust(live_number(v,"inertia") ?? p.inertia,0.0f32,1.0f32)
+    p.max_head_step = live_adjust(live_number(v,"maxHeadStep") ?? p.max_head_step,0.05f32,20.0f32)
+    p.substeps = live_iterations(v,"substeps",p.substeps,12u32)
+    p
+}
+
+struct LiveAsset {
+    cloth: Option<ClothParams> = .None
+    cloth_disabled: bool = false
+    limbs: bool = true
+    cloth_colliders: Vec<ClothCollider> = []
+    hair: HairSimParams = HairSimParams.default()
+    hair_asked: bool = false
+    hair_disabled: bool = false
+    hair_colliders: Vec<ClothCollider> = []
+}
+
+fn LiveAsset.read(v: std.json.Value) -> LiveAsset {
+    let out = LiveAsset { hair_disabled: asset_groom_disabled(v) }
+    for key in ["liveCloth","cloth"] {
+        if v.get_view(key) is .Some(val) && j_as_bool(val) == .Some(false) { out.cloth_disabled=true }
+    }
+    for key in ["liveCloth","cloth"] {
+        let .Some(val) = v.get_view(key) else { continue }
+        if j_is_object(val) || j_as_bool(val) == .Some(true) {
+            out.cloth = .Some(read_live_cloth(val))
+            out.cloth_colliders = live_colliders(val)
+            if val.get_view("limbs") is .Some(flag) { out.limbs = j_as_bool(flag) != .Some(false) }
+        }
+        break
+    }
+    for key in ["liveGroom","groomSim"] {
+        let .Some(val) = v.get_view(key) else { continue }
+        if j_is_object(val) || j_as_bool(val) == .Some(true) {
+            out.hair = read_live_groom(val)
+            out.hair_asked = true
+            out.hair_colliders = live_colliders(val)
+        }
+        break
+    }
+    move out
+}

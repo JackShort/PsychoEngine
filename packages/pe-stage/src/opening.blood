@@ -15,7 +15,7 @@ priv struct Troupe {
 
 /// Measures all models and lets the actors take their places. `s` is the geometry of the models, which is
 /// packed after this.
-priv fn cast_scene(mut k: pe_render.Keeper, project: world.Project, c: art.Catalogue, mut s: art.VisualStream, ground: art.Geometry, book: pe_render.MaterialBook, traces: bool) -> Result<Troupe, str> fails {
+priv fn cast_scene(mut k: pe_render.Keeper, project: world.Project, c: art.Catalogue, mut s: art.VisualStream, ground: art.Geometry, book: pe_render.MaterialBook, traces: bool, mut motion: StageMotion, binding: u64) -> Result<Troupe, str> fails {
     pe_render.KeepError, pe_gpu_abi.AbiError
 } {
     let tracks = s.take_tracks()
@@ -81,12 +81,14 @@ priv fn cast_scene(mut k: pe_render.Keeper, project: world.Project, c: art.Catal
     }
     for g in c.groups { poses[g.slot.to_u64()].shapes[g.piece.to_u64()].include_bones(g) }
     s.indices.append_copy(more)
-    s.pack()
     let deltas = s.deltas.len()
     for m in models { for p in m.model.pieces { if p.detail_morph is .Some(d) { deltas += d.count() } } }
+    motion.discover(project,cast,c,s,poses,deltas,binding)
+    cast.require_motion(mut draws,motion.bindings)
+    s.pack()
     let pieces = 0u64
     for a in cast.actors { for p in a.parts { pieces += p.paints.len() } }
-    let (living, actors) = pe_render.LivingModels.of(mut k, move cast, move models, move poses, move shapes, move tracks, s.deltas, deltas)?
+    let (living, actors) = pe_render.LivingModels.of(mut k, move cast, move models, move poses, move shapes, move tracks, s.deltas, deltas,motion.bindings,binding)?
     living.light.trace(move found)
     .Ok(Troupe { living: move living, lists: pe_render.InstanceLists.new(move draws, move actors), traced: move traced, pieces })
 }
@@ -271,12 +273,14 @@ priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcad
         picture.scenery.absorb(landscape[0u64])
     }
     let offsets = pe_render.insert_scenery_pages(mut picture.scenery, scenery_pages.view_of(), options.binding)?
+    let motion = StageMotion {}
     let painter = if catalogue.models.is_empty() {
         k.release_buffer(.Rest, table.buffer)
         pe_render.Painter.opened(mut k, picture, how, move traced)?
     } else {
         table.teach(library, mut looks, layer_of)
-        let made = cast_scene(mut k, project, catalogue, mut visuals, picture.scenery, looks, traces)?
+        let made = cast_scene(mut k, project, catalogue, mut visuals, picture.scenery, looks, traces, mut motion, options.binding)?
+        how.presentation_sim = motion.active()
         let Troupe { living, lists, traced: over, pieces } = match move made { .Ok(t) => move t, .Err(why) => return .Err(why) }
         over.colour(picture.textures)
         let groups = [g.copied() for g in catalogue.groups]
@@ -327,7 +331,7 @@ priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcad
         arm_source.push(ArmSource { project: move project, visuals: move positions, authored })
     }
     .Ok(std.Box.new(RunningScene {
-        arm_source: move arm_source, decals: move decals
+        arm_source: move arm_source, decals: move decals, motion: move motion
         painter: move painter, picture: move picture, options: move options, feed: move feed, sky: move sky
         book: move book, mounts: move mounts, tops: move tops
         baked_light: move baked_light, light_meta: move light_meta, prototypes: move prototypes

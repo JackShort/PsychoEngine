@@ -128,7 +128,7 @@ fn PlayerFiles.gather_runtime(
         }
     }
 
-    p.copy_transitive_deps(root, known, mut wanted, mut members, is_web)?
+    p.copy_transitive_deps(root, known, mut wanted, mut members, is_web, true)?
 
     pe_codec.sort_strings(mut members)
     pe_codec.sort_strings(mut p.in_world)
@@ -815,6 +815,7 @@ priv fn PlayerFiles.copy_transitive_deps(
     mut wanted: Vec<str>,
     mut members: Vec<str>,
     enforce_web_purity: bool,
+    runtime: bool = false,
 ) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
     let at = 0u64
     while at < wanted.len() {
@@ -834,11 +835,25 @@ priv fn PlayerFiles.copy_transitive_deps(
         let has_batches = clean_manifest.contains("batches:")
         let found = read_folder_for_build("${root}/${place}", !has_batches)?
         let stripped = if has_batches { raw_manifest.clone() } else { strip_test_deps(raw_manifest) }
+        // A selected player that omits cloth has no simulation arrays,
+        // solver source, or dependency to compile.
+        let omit_cloth = runtime && name == "pe-stage" && !p.in_world.contains("pe-cloth")
+        if omit_cloth {
+            let line = "        Dep { name: \"pe-cloth\", caps: [] }\n"
+            if !stripped.contains(line) { return .Err(refuse("missing pe-stage deformation dependency")) }
+            stripped = stripped.replace(line, "")
+        }
         let deps = deps_of(without_comments(stripped))
         for i in 0u64..deps.len() {
             if deps[i].source is .None { wanted.push(deps[i].name.clone()) }
         }
         p.add_folder(place, found)
+        if omit_cloth {
+            let path = "${place}/src/presentation.blood"
+            let .Some(contents) = p.files.get_view(path) else { return .Err(refuse("missing pe-stage deformation adapter")) }
+            let body = runtime_without_effect(std.text.from_utf8_lossy(contents.view_of()), "pe-cloth")?
+            p.put(path, body)
+        }
         if !has_batches { p.put("${place}/package.blood", stripped) }
         members.push(place.to_owned())
     }

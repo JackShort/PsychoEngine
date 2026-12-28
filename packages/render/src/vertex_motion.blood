@@ -1,0 +1,206 @@
+/// Checked vertex streams for live surfaces. The renderer owns offsets,
+/// object words and visibility. A simulation supplies world-space offsets
+/// and normals for a range of the model's original vertices.
+namespace pe_render
+
+@derive(Copy)
+pub struct VertexMotion {
+    pub actor: u64
+    pub part: u64
+    pub piece: u64
+    pub first: u32
+    pub count: u32
+    pub travel: f32
+    pub fine: bool = false
+    pub bone: Option<(u64,u64)> = .None
+}
+
+@derive(Copy)
+struct MotionRow {
+    binding: VertexMotion
+    piece: u64
+    slab: u32
+    descriptor: u32
+    start: u32
+    bank: u32
+    submitted: u32 = 0u32
+    sent: bool = false
+    parity: u32 = 0u32
+}
+
+/// A rigid model can still carry a cloth. Give it the same placement and
+/// bounds calculation as a rig, without changing the order of actor rows.
+pub fn SceneCast.require_motion(mut c: SceneCast, mut models: Vec<DrawModel>, selected: [VertexMotion]) {
+    if selected.is_empty() { return }
+    let watched = [!(actor.posed is .None) for actor in c.actors]
+    for key in selected {
+        if key.actor >= c.actors.len() || key.part >= c.actors[key.actor].parts.len() { continue }
+        let slot = c.actors[key.actor].parts[key.part].model.to_u64()
+        if slot >= models.len() || key.piece >= models[slot].pieces.len() { continue }
+        watched[key.actor] = true
+        models[slot].pieces[key.piece].posed = true
+    }
+    c.posed = 0u32
+    for i in 0u64..c.actors.len() {
+        if !watched[i] { continue }
+        c.actors[i].posed = .Some(c.posed)
+        for part in c.actors[i].parts {
+            c.posed += models[part.model.to_u64()].pieces.len().to_u32()
+        }
+    }
+}
+
+fn stream_actors(c: SceneCast, keys: [VertexMotion]) -> Vec<Option<u64>> {
+    if keys.is_empty() { return [] }
+    let actors = Vec.with_capacity<Option<u64>>(c.actors.len())
+    let cursor = 0u64
+    for actor in c.actors {
+        if actor.posed is .None { actors.push(.None); continue }
+        actors.push(.Some(cursor))
+        cursor += actor.parts.len()
+    }
+    move actors
+}
+
+fn stream_rows(c: SceneCast, posed: PiecePoses, roots: [Option<u64>], keys: [VertexMotion], headers: u64, start: u64) -> Vec<MotionRow> {
+    let rows = Vec.with_capacity<MotionRow>(keys.len())
+    let next = start
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        let actor: view SceneActor = c.actors[key.actor]
+        let piece = posed.parts[(roots[key.actor] ?? 0u64)+key.part].first.to_u64() + key.piece
+        let slab = actor.parts[key.part].paints[key.piece].slab
+        let bank = key.count * 32u32
+        rows.push(MotionRow {
+            binding: key, piece, slab, descriptor: (headers+2u64*i).to_u32()
+            start: next.to_u32(), bank
+        })
+        next += 2u64*bank.to_u64()
+    }
+    move rows
+}
+
+/// Size of the two alternating banks and the descriptor table, excluding
+/// the existing rows of layered paint, shapes and displacements.
+pub fn motion_bytes(keys: [VertexMotion]) -> u64 {
+    let total = 0u64
+    for key in keys { total += 32u64 + key.count.to_u64()*64u64 }
+    total
+}
+
+pub fn LivingModels.motion_root(l: LivingModels, index: u64) -> Option<pe_math.Mat4> {
+    if index >= l.motion.len() { return .None }
+    let row = l.motion[index]
+    let one = l.posed.pieces[row.piece]
+    if one.part == 0u32 { return .None }
+    let .Some(pose) = l.posed.pose_of(one.part.to_u64()-1u64) else { return .None }
+    if row.binding.bone is .Some((skin,joint)) && skin < pose.starts.len() {
+        let at = pose.starts[skin]+joint
+        if at < pose.joints.len() { return .Some(one.place.mul_mat4(pose.joints[at])) }
+    }
+    .Some(one.place)
+}
+
+pub fn LivingModels.motion_attachment(l: LivingModels, root: u64, part: u64, skin: u64, joint: u64) -> Option<pe_math.Mat4> {
+    if root >= l.motion_roots.len() { return .None }
+    let .Some(start) = l.motion_roots[root] else { return .None }
+    if start+part >= l.posed.parts.len() { return .None }
+    let first = l.posed.parts[start+part].first.to_u64()
+    if first >= l.posed.pieces.len() { return .None }
+    let one = l.posed.pieces[first]
+    if one.part == 0u32 { return .None }
+    let .Some(pose) = l.posed.pose_of(one.part.to_u64()-1u64) else { return .None }
+    if skin >= pose.starts.len() { return .None }
+    let at = pose.starts[skin]+joint
+    if at >= pose.joints.len() { return .None }
+    .Some(one.place.mul_mat4(pose.joints[at]))
+}
+
+pub fn LivingModels.motion_count(l: LivingModels) -> u64 { l.motion.len() }
+
+pub fn LivingModels.retire_motion(mut l: LivingModels, index: u64) {
+    if index >= l.motion.len() { return }
+    let row = l.motion[index]
+    l.motion[index].sent = false
+    let one = l.posed.pieces[row.piece]
+    if row.binding.fine { one.detail_morph = 0u32 } else { one.morph = 0u32 }
+    one.simulated = (one.detail_morph | one.morph) & 0x80000000u32 != 0u32
+    if !one.simulated { one.travel = 0.0f32 }
+    l.posed.pieces[row.piece] = one
+}
+
+@pod
+@repr(C,nopad)
+struct MotionWord { value: [f32;4] }
+
+priv fn write_bank(mut l: LivingModels, mut k: Keeper, offset: u32, samples: [[f32;4]]) fails { pe_gpu_abi.AbiError } {
+    l.motion_words.clear()
+    for sample in samples { l.motion_words.push(MotionWord { value: sample }) }
+    k.dev.queue_write_buffer(l.table.buffer,offset,std.pod.vec_as_bytes<MotionWord>(l.motion_words))?
+}
+
+/// A cut uses the current bank as the previous bank. Replaying a camera
+/// for another pass in the same exposure keeps both addresses unchanged.
+pub fn LivingModels.send_motion(mut l: LivingModels, mut k: Keeper, index: u64, epoch: u32,
+    first: u32, samples: [[f32; 4]], cut: bool, previous: [[f32;4]] = []) -> Result<(),str> {
+    if index >= l.motion.len() { return .Err("unknown vertex motion stream") }
+    let row = l.motion[index]
+    let size = samples.len()*16u64
+    if samples.is_empty() || samples.len()%2u64 != 0u64 || size > row.bank.to_u64() {
+        return .Err("deformed surface exceeds its reserved range")
+    }
+    let current = epoch & 1u32
+    let now = row.start + row.bank*current
+    let prior = row.start + row.bank*(1u32-current)
+    let old = if cut || (!row.sent && previous.is_empty()) { now } else { prior }
+    if !previous.is_empty() && old != now {
+        if previous.len() != samples.len() { return .Err("unequal vertex motion banks") }
+        write_bank(mut l,mut k,old,previous) catch {
+            _ => return .Err("failed to upload previous surface")
+        }
+    }
+    write_bank(mut l,mut k,now,samples) catch {
+        _ => return .Err("failed to upload current surface")
+    }
+    let words = [first,now/4u32,old/4u32,row.slab,1u32,0x3f800000u32,0x3f800000u32,std.f32.to_bits(row.binding.travel)]
+    let header = Vec.with_capacity<u8>(32u64)
+    for w in words { push_word(mut header,w) }
+    k.dev.queue_write_buffer(l.table.buffer,row.descriptor*16u32,header.view_of()) catch {
+        _ => return .Err("failed to upload surface descriptor")
+    }
+    let key = 0x80000000u32 | ((row.descriptor+1u32)<<8u32)
+    let one = l.posed.pieces[row.piece]
+    one.travel = row.binding.travel
+    if row.binding.fine { one.detail_morph = key } else { one.morph = key }
+    one.simulated = true
+    one.pose = 0x8000000000000000u64 | epoch.to_u64()
+    l.posed.pieces[row.piece] = one
+    l.motion[index].sent = true
+    l.motion[index].parity = current
+    l.motion[index].submitted = epoch
+    .Ok(())
+}
+
+/// Reserve room for the ordinary draw table before giving the solver a
+/// budget. Its last spare paint span and the resident shapes never alias
+/// a deformation bank, including when a higher level of detail arrives.
+pub fn deformation_budget(c: SceneCast, poses: [PoseModel], deltas: u64, binding: u64) -> u64 {
+    let base = deltas*12u64
+    let most = 0u64
+    for actor in c.actors {
+        let worn = 0u64
+        for part in actor.parts {
+            worn += part.paints.len()*32u64
+            for shape in poses[part.model.to_u64()].shapes {
+                if shape.span is .Some(span) { base += 32u64*(1u64+span.scales.len()) }
+            }
+        }
+        base += worn
+        most = std.num.max(most,worn)
+    }
+    if base+most >= binding { 0u64 } else { binding-base-most }
+}
+
+pub fn Painter.show_strands(t: Painter, p: Picture) -> bool {
+    !t.is_hair_tying() && p.resolved_shading(t.smooth,t.drawn[1u64].to_f32()).has(SHADE_STRANDS)
+}

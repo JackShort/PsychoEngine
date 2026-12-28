@@ -37,6 +37,9 @@ pub struct LivingModels {
     joints: SentRows
     table: SentRows
     rows: Vec<TableRow>
+    motion: Vec<MotionRow> = []
+    motion_words: Vec<MotionWord> = []
+    motion_roots: Vec<Option<u64>> = []
 }
 
 /// The ids of all that move an actor with a part for the pieces of a broken model, sorted.
@@ -55,6 +58,7 @@ priv fn breakable_ones(c: SceneCast) -> Vec<str> {
 /// with those of the meshes that come and go. The second one is for `InstanceLists.new`.
 pub fn LivingModels.of(
     mut k: Keeper, move cast: SceneCast, move models: Vec<ShownModel>, move poses: Vec<PoseModel>, move shapes: Vec<BounceModel>, move tracks: world.RigTracks, deltas: [art.MorphDelta], most: u64,
+    streams: [VertexMotion] = [], binding: u64 = 134217728u64,
 ) -> (LivingModels, Vec<SceneActor>) fails { KeepError, pe_gpu_abi.AbiError } {
     let states = ActorStates.new(cast.controllers)
     let posed = PiecePoses.new(cast, models, poses)
@@ -62,13 +66,22 @@ pub fn LivingModels.of(
     let breaks = breakable_ones(cast)
     let piece_rows = [states.row_of(id) ?? states.rows.len() for id in breaks]
     let pieces = [world.ShownPieces.new() for _ in breaks]
+    let descriptors = posed.room
+    let base_size = descriptors*TABLE_ROW + std.num.max(most,deltas.len())*STEP_BYTES
+    let total = base_size + motion_bytes(streams)
+    posed.room += 2u64*streams.len()
+    if !streams.is_empty() && (total > binding || posed.room > 0x7fffffu64) {
+        fail KeepError.Full { label: "model deformation streams", wanted: total, left: binding }
+    }
+    let motion_roots = stream_actors(cast,streams)
+    let motion = stream_rows(cast,posed,motion_roots,streams,descriptors,base_size+32u64*streams.len())
     let front = posed.room * TABLE_ROW
-    let table = k.buffer(.Geometry, "shapes and layered shading", std.num.max(front + std.num.max(most, deltas.len()) * STEP_BYTES, TABLE_ROW), gpu.BUF_STORAGE)?
+    let table = k.buffer(.Geometry, "shapes and layered shading", std.num.max(total,TABLE_ROW), gpu.BUF_STORAGE)?
     if !deltas.is_empty() { k.dev.queue_write_buffer(table, front.to_u32(), std.pod.slice_to_bytes<art.MorphDelta>(deltas))? }
     let SceneCast { actors, shown, slabs, .. } = move cast
     let l = LivingModels {
         shown: move shown, models: move models, poses: move poses, shapes: move shapes, tracks: move tracks, states: move states, posed: move posed, slabs: move slabs, light: move light, breaks: move breaks
-        piece_rows: move piece_rows, pieces: move pieces
+        piece_rows: move piece_rows, pieces: move pieces, motion_roots: move motion_roots, motion: move motion
         joints: SentRows.new(mut k, .Geometry, "model joints", gpu.BUF_STORAGE, 64u64 * JOINT_BYTES)?, table: SentRows.over(table, front, .Geometry, gpu.BUF_STORAGE), rows: []
     }
     (move l, move actors)

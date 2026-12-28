@@ -1,0 +1,60 @@
+/// Deformation effects are optional in linked players. Bindings, draw
+/// counts and frame history belong to the mounted scene.
+namespace pe_stage
+
+pub struct StageMotion {
+    // #if pe-cloth
+    live: Vec<pe_cloth.LiveSurfaces> = []
+    // #endif pe-cloth
+    bindings: Vec<pe_render.VertexMotion> = []
+}
+
+@inline(never)
+fn StageMotion.discover(mut m: StageMotion, p: world.Project, cast: pe_render.SceneCast, cat: art.Catalogue,
+    stream: art.VisualStream, poses: [pe_render.PoseModel], deltas: u64, binding: u64) {
+    // #if pe-cloth
+    let budget = pe_render.deformation_budget(cast,poses,deltas,binding)
+    let live = pe_cloth.LiveSurfaces.discover(p,cast,cat,stream,budget)
+    if live.active() || live.skipped != 0u64 {
+        m.bindings = live.bindings.clone()
+        m.live.push(move live)
+    }
+    // #endif pe-cloth
+}
+
+pub fn StageMotion.active(m: StageMotion) -> bool { !m.bindings.is_empty() }
+
+pub fn StageMotion.counts(m: StageMotion) -> (u64,u64) {
+    // #if pe-cloth
+    if !m.live.is_empty() { return (m.live[0u64].active_cloth,m.live[0u64].active_hair) }
+    // #endif pe-cloth
+    (0u64,0u64)
+}
+
+pub fn StageMotion.write_report(m: StageMotion, mut w: std.json.Writer) {
+    // #if pe-cloth
+    if !m.live.is_empty() { m.live[0u64].write_report(mut w); return }
+    // #endif pe-cloth
+    w.begin_object()
+    w.field_u64("activeCloth",0u64)
+    w.field_u64("activeGrooms",0u64)
+    w.field_u64("clothCount",0u64)
+    w.field_u64("groomCount",0u64)
+    w.end_object()
+}
+
+@inline(never)
+pub fn StageMotion.present(mut m: StageMotion, mut painter: pe_render.Painter, mut k: pe_render.Keeper, a: world.Arcade,
+    picture: pe_render.Picture, tick: u32, cut: bool, reset: bool = false, advance: bool = false) -> Result<(),str> {
+    // #if pe-cloth
+    if m.active() && !painter.scene.is_empty() && !painter.scene[0u64].living.is_empty() {
+        let clock = pe_cloth.PresentationTime {
+            tick, seconds: picture.lens.seconds, wind: picture.now.weather.x, cut,
+            origin: pe_render.scene_origin(a).truncate(), strands: painter.show_strands(picture),
+            reset, advance, film: picture.lens.film is .Some(_)
+        }
+        m.live[0u64].present(mut painter.scene[0u64].living[0u64],mut k,a,clock)?
+    }
+    // #endif pe-cloth
+    .Ok(())
+}
