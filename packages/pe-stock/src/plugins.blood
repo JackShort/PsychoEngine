@@ -53,6 +53,8 @@ pub fn DesktopPluginSlots.empty() -> DesktopPluginSlots {
 }
 
 pub struct DesktopPluginSet {
+    // Present only on a detached row, never on an active player or checkpoint.
+    pending_keeper: Option<pe_navigation.KeeperVersion> = .None
     pub order: Vec<u64>
     /// Heap-boxed active plugin slots: empty when dormant (0 active plugins), 1 element when active.
     pub slots: Vec<DesktopPluginSlots>
@@ -511,6 +513,9 @@ priv fn desktop_project_for_roll(project: world.Project) -> world.Project {
 impl world.PluginSet for DesktopPluginSet {
     fn tracks_actor_writes(_s: DesktopPluginSet) -> bool { true }
     fn tracks_body_writes(_s: DesktopPluginSet) -> bool { true }
+    fn tracks_material_writes(_s: DesktopPluginSet) -> bool { true }
+    fn tracks_mesh_trees(_s: DesktopPluginSet) -> bool { true }
+    fn retains_fixed_walk(_s: DesktopPluginSet) -> bool { true }
     fn start(
         like: DesktopPluginSet,
         project: world.Project,
@@ -584,6 +589,28 @@ impl world.PluginSet for DesktopPluginSet {
         }
     }
 
+    fn begin_shadow_tables(mut s: DesktopPluginSet) {
+        if s.slots.is_empty() { return }
+        if std.mem.take(mut s.slots[0u64].navigation) is .Some(nav) {
+            nav.begin_shadow_step()
+            s.slots[0u64].navigation = .Some(move nav)
+        }
+    }
+
+    fn copy_for_next(s: DesktopPluginSet) -> DesktopPluginSet {
+        if !s.slots.is_empty() && s.slots[0u64].navigation is .Some(nav) && nav.unchanged_keeper() is .Some(expected) {
+            let light = world.PluginSet.copy_without_tables(s)
+            light.pending_keeper = .Some(move expected)
+            return move light
+        }
+        world.PluginSet.copy_for_checkpoint(s)
+    }
+
+    fn shadow_tables_fit(s: DesktopPluginSet, owner: DesktopPluginSet) -> bool {
+        let .Some(expected) = s.pending_keeper else { return true }
+        expected.matches(world.PluginServices.current_walk(owner))
+    }
+
     fn copy_for_checkpoint(s: DesktopPluginSet) -> DesktopPluginSet {
         let kept = world.PluginSet.copy_without_tables(s)
         if !s.slots.is_empty() { kept.slots[0u64].navigation = s.slots[0u64].navigation.clone() }
@@ -605,6 +632,7 @@ impl world.PluginSet for DesktopPluginSet {
     }
 
     fn move_tables(mut s: DesktopPluginSet, mut from: DesktopPluginSet) {
+        s.pending_keeper = .None
         if s.slots.is_empty() || from.slots.is_empty() { return }
         world.hand_tables(mut s.slots[0u64].destruction, mut from.slots[0u64].destruction)
         world.hand_tables(mut s.slots[0u64].navigation, mut from.slots[0u64].navigation)

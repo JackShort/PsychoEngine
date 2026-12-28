@@ -153,3 +153,54 @@ test "stationary bodies skip actor undo but record even signed zero changes exac
     play.reject_tick(mut staged)
     assert actors_json(play.sdk) == before
 }
+
+test "SDK actor edits on a shadow send the final row once and preserve the previous generation on rejection" {
+    let .Ok(play) = echo_build_arcade() else { assert false; return }
+    let old = play.sdk.clone_store()
+    let before = actors_json(old)
+    play.sdk.begin_shadow_edits()
+    change_first_actor(mut play)
+    play.sdk.finish_actor_edits()
+    let .Some(change) = play.sdk.take_shadow_edits() else { assert false; return }
+    assert change.rows.len() == 1u64 && change.rows[0u64].index == 0u64
+    assert play.sdk.undo.rows.is_empty() && actors_json(old) == before
+    let after = actors_json(play.sdk)
+    let state = play.sdk.checkpoint(true)
+
+    // The worker can already be working on the next tick.
+    play.sdk.begin_shadow_edits()
+    play.sdk.editing_actor(0u64)
+    play.sdk.actors[0u64].visible = !play.sdk.actors[0u64].visible
+    let .Some(second) = play.sdk.take_shadow_edits() else { assert false; return }
+    assert second.rows.len() == 1u64
+    assert state.accept_shadow_edits(mut old, move change)
+    assert old.actors.is_empty() && actors_json(state) == after
+    assert !old.accept_shadow_edits(mut state, ActorDelta { count: 0u64, rows: [] })
+    assert actors_json(state) == after
+    assert old.accept_shadow_edits(mut state, move second)
+    assert actors_json(old) == actors_json(play.sdk)
+    play.sdk.begin_shadow_edits()
+    let .Some(none) = play.sdk.take_shadow_edits() else { assert false; return }
+    assert none.rows.is_empty()
+    assert state.accept_shadow_edits(mut old, move none)
+    assert actors_json(state) == actors_json(play.sdk)
+}
+
+test "SDK actor edits on changed shadow layouts use complete stores" {
+    let .Ok(play) = echo_build_arcade() else { assert false; return }
+    assert play.sdk.take_shadow_edits() is .None
+    play.sdk.begin_shadow_edits()
+    change_first_actor(mut play)
+    play.sdk.changing_layout()
+    play.sdk.actors.swap(1u64, 0u64)
+    assert play.sdk.take_shadow_edits() is .None
+    play.sdk.begin_shadow_edits()
+    let another = play.sdk.actors[0u64].clone_actor()
+    another.id = "appended"
+    play.sdk.register_actor(move another)
+    assert play.sdk.take_shadow_edits() is .None
+    play.sdk.begin_shadow_edits()
+    play.sdk.editing_actor(0u64)
+    let .Some(reused) = play.sdk.take_shadow_edits() else { assert false; return }
+    assert reused.rows.len() == 1u64
+}

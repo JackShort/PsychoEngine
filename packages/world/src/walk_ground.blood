@@ -30,6 +30,33 @@ struct WalkLevel {
 pub struct WalkGround {
     level: Option<WalkLevel>
     tiles: Option<WalkTiles> = .None
+    // Private, single-tick provenance. A duplicate or a replacement is new.
+    adjacent: bool = false
+}
+
+/// Only an accepted, adjoining row may leave the same level mesh in place.
+/// This does not cover the plugin's live MeshKeeper and its mutable repairs.
+enum GroundStep {
+    Retain { revision: str }
+    Replace { ground: WalkGround }
+}
+
+fn WalkGround.begin_ground_step(mut g: WalkGround, enabled: bool) {
+    g.adjacent = enabled && g.tiles is .None && g.level is .Some(v) && !v.mesh.is_tiled
+}
+
+fn WalkGround.finish_ground_step(mut g: WalkGround, adjacent: bool) -> GroundStep {
+    let keep = adjacent && g.adjacent
+    g.adjacent = false
+    if keep && g.tiles is .None && g.level is .Some(v) && !v.mesh.is_tiled {
+        return .Retain { revision: v.mesh.revision.clone() }
+    }
+    .Replace { ground: g.duplicate() }
+}
+
+fn GroundStep.fits(step: GroundStep, previous: WalkGround) -> bool {
+    let .Retain { revision } = step else { return true }
+    previous.tiles is .None && previous.level is .Some(v) && !v.mesh.is_tiled && v.mesh.revision == revision
 }
 
 /// Where somebody wants to go. `actor` names a body that is an upright capsule.

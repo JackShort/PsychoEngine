@@ -156,3 +156,38 @@ priv fn Run.step_recorded_inner<M: GameplayModule, P: PluginSet + std.Storable, 
         }
     }
 }
+
+/// One linked program and world on a private worker generation. No live
+/// rollback copy is needed here. The owner rejects the entire generation
+/// on a failed row and never hands any of its later results to the run.
+pub fn SimState.step_linked_shadow<M: GameplayModule, P: PluginSet + std.Storable, S: pe.Program + ProgramFork, T>(
+    mut state: SimState, mut script: M, mut plugins: P, mut walk: WalkGround,
+    commands: [Command], mut module: CompiledProgramModule<S>,
+    mut updates: Vec<WorkerCheckpoint<T>>, capture: |mut S| -> T from {},
+) -> Result<SimStep, str> {
+    if PluginSet.tracks_actor_writes(plugins) {
+        state.play.sdk.begin_shadow_edits()
+        state.play.poses.begin_linked_step()
+        state.play.physics.begin_mesh_step(PluginSet.tracks_mesh_trees(plugins))
+        PluginSet.begin_shadow_tables(mut plugins)
+        walk.begin_ground_step(PluginSet.retains_fixed_walk(plugins))
+    }
+    let names = module.worker_names()
+    PluginSet.swap_walk(mut plugins, mut walk)
+    let frame = state.begin_linked_guest_tick(mut plugins, commands)?
+    let end: Option<MatchEnd> = .None
+    let ran = !state.play.runtime.frozen("scripts")
+    if ran {
+        module.advance_compiled<S, P>(mut state.play, mut plugins, frame.tick,
+            state.player, state.seed, mut frame.events, mut end)?
+        let saved = module.saved_world_state()?
+        if script.restore_state_json(saved) is .Err(err) { return .Err(err.message()) }
+    }
+    let result = state.finish_guest_tick(mut plugins, move frame)
+    PluginSet.swap_walk(mut plugins, mut walk)
+    if result is .Ok(_) {
+        if end is .Some(ended) { state.result = .Some(move ended) }
+        updates.push(module.worker_checkpoint<S, T>(names, ran, capture))
+    }
+    move result
+}

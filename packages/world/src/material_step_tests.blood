@@ -1,0 +1,86 @@
+namespace world
+
+priv fn sample_slots(level: f32, label: str) -> ActorMaterialSlots {
+    let m = MaterialOverride.default()
+    m.roughness = .Some(level)
+    let _ = m.params.insert("label", .Text(label.clone()))
+    let _ = m.params.insert("edge", .Vec2([level, std.f32.from_bits(0x80000000u32)]))
+    let slots = pe_codec.SortedMap.new<MaterialOverride>()
+    let _ = slots.insert("paint", move m)
+    ActorMaterialSlots { slots: move slots }
+}
+
+test "sparse materials apply replacements and out of order insertions after validation" {
+    let opening = ArcadeRuntime.empty()
+    for name in ["bb", "dd", "ff", "hh", "jj"] {
+        let _ = opening.actor_materials.insert(name.clone(), sample_slots(0.1f32, name))
+    }
+    // A raw caller can supply a negative zero. The first, complete
+    // publication canonicalizes the base before forwarding is allowed.
+    let old = opening.clone_runtime()
+    assert opening.actor_materials.val(0u64).slots.val(0u64).params.val(0u64) is .Vec2(a) && a[1u64].to_bits() == 0x80000000u32
+    assert old.actor_materials.val(0u64).slots.val(0u64).params.val(0u64) is .Vec2(b) && b[1u64].to_bits() == 0u32
+    let worker = old.clone_runtime()
+    let label = "a long value stored outside the inline string"
+    for name in ["kk", "bb", "cc", "dd", "ii", "aa"] {
+        let prior = worker.actor_materials.insert(name.clone(), sample_slots(0.7f32, label))
+        let before = match move prior {
+            .Some(slots) => move slots
+            .None => {
+                worker.new_actor_materials.push(name.clone())
+                ActorMaterialSlots { slots: pe_codec.SortedMap.new<MaterialOverride>() }
+            }
+        }
+        let _ = worker.previous_actor_materials.insert(name.clone(), move before)
+    }
+    let .Some(step) = worker.material_step() else { assert false; return }
+    let next = worker.clone_runtime()
+    next.actor_materials.clear()
+    worker.actor_materials.clear()
+    worker.previous_actor_materials.clear()
+    let wrong = old.clone_runtime()
+    let _ = wrong.actor_materials.remove("dd")
+    assert !step.fits(next, wrong)
+    let _ = wrong.actor_materials.insert("ee", sample_slots(0.1f32, "wrong"))
+    assert !step.fits(next, wrong)
+    assert !step.fits(old, old)
+    assert step.fits(next, old)
+    assert old.actor_materials.len() == 5u64 && next.actor_materials.is_empty()
+    let saved = old.clone_runtime()
+    next.receive_material_step(mut old, move step)
+    assert old.actor_materials.is_empty() && saved.actor_materials.len() == 5u64
+    assert next.actor_materials.len() == 9u64
+    let expected = ["aa", "bb", "cc", "dd", "ff", "hh", "ii", "jj", "kk"]
+    for i in 0u64..9u64 {
+        assert next.actor_materials.keys_view()[i] == expected[i]
+        let m: view MaterialOverride = next.actor_materials.val(i).slots.val(0u64)
+        let changed = next.previous_actor_materials.contains(expected[i])
+        if changed {
+            assert m.params.val(1u64) is .Text(title) && title == label
+            assert m.roughness == .Some(0.7f32)
+        } else {
+            assert m.params.val(1u64) is .Text(title) && title == expected[i]
+            assert m.roughness == .Some(0.1f32)
+        }
+        assert m.params.val(0u64) is .Vec2(v) && v[1u64].to_bits() == 0u32
+    }
+    assert next.previous_actor_materials.val(0u64).slots.is_empty()
+    assert next.previous_actor_materials.val(1u64).slots.val(0u64).roughness == .Some(0.1f32)
+}
+
+test "sparse materials handle quiet steps and decline incomplete or dense records" {
+    let state = ArcadeRuntime.empty()
+    assert state.material_step() is .None
+    let _ = state.actor_materials.insert("quiet", sample_slots(0.2f32, "still"))
+    let .Some(unchanged) = state.material_step() else { assert false; return }
+    assert unchanged.writes.is_empty() && unchanged.prior_count == 1u64
+    let _ = state.previous_actor_materials.insert("quiet", sample_slots(0.5f32, "earlier"))
+    assert state.material_step() is .None
+    let _ = state.actor_materials.insert("other", sample_slots(0.8f32, "another"))
+    state.new_actor_materials.push("missing")
+    assert state.material_step() is .None
+    state.new_actor_materials.clear()
+    state.previous_actor_materials.clear()
+    let _ = state.previous_actor_materials.insert("gone", sample_slots(0.25f32, "removed"))
+    assert state.material_step() is .None
+}

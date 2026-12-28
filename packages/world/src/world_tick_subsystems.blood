@@ -1644,12 +1644,7 @@ pub struct ActorMaterialSlots {
 }
 
 pub fn MaterialOverride.clone_override(m: MaterialOverride) -> MaterialOverride {
-    let params = pe_codec.SortedMap.new<MaterialValue>()
-    for i in 0u64..m.params.len() {
-        if m.params.key_at(i) is .Some(k) && m.params.val_at_view(i) is .Some(v) {
-            let _ = params.insert(k.to_owned(), v.canonical())
-        }
-    }
+    let params = copy_material_values(m.params)
     MaterialOverride {
         tint: m.tint, emission: m.emission, emission_color: m.emission_color, opacity: m.opacity
         roughness: m.roughness, metallic: m.metallic, wetness: m.wetness, wetness_direct: m.wetness_direct
@@ -1663,13 +1658,10 @@ pub fn MaterialOverride.clone_override(m: MaterialOverride) -> MaterialOverride 
 }
 
 pub fn ActorMaterialSlots.clone_slots(s: ActorMaterialSlots) -> ActorMaterialSlots {
-    let out = pe_codec.SortedMap.new<MaterialOverride>()
-    for i in 0u64..s.slots.len() {
-        if s.slots.key_at(i) is .Some(k) && s.slots.val_at_view(i) is .Some(v) {
-            let _ = out.insert(k.to_owned(), v.clone_override())
-        }
-    }
-    ActorMaterialSlots { slots: move out }
+    let names = s.slots.keys_cloned()
+    let overrides = Vec.with_capacity<MaterialOverride>(s.slots.len())
+    for i in 0u64..s.slots.len() { overrides.push(s.slots.val(i).clone_override()) }
+    ActorMaterialSlots { slots: pe_codec.SortedMap.from_sorted(move names, move overrides) }
 }
 
 /// Consolidated live runtime subsystems hosted on `Arcade`.
@@ -1766,7 +1758,7 @@ priv fn clone_anim_graph(g: AnimGraphMachine) -> AnimGraphMachine {
     }
 }
 
-pub fn ArcadeRuntime.clone_runtime(rt: ArcadeRuntime, lend_motion: bool = false) -> ArcadeRuntime {
+pub fn ArcadeRuntime.clone_runtime(rt: ArcadeRuntime, lend_motion: bool = false, omit_materials: bool = false) -> ArcadeRuntime {
     let decals = Vec.with_capacity<RuntimeDecal>(rt.decals.len())
     for i in 0u64..rt.decals.len() {
         decals.push(rt.decals[i].clone_decal())
@@ -1777,12 +1769,6 @@ pub fn ArcadeRuntime.clone_runtime(rt: ArcadeRuntime, lend_motion: bool = false)
         bends.push(RuntimeBend {
             id: b.id.clone(), center: b.center, radius: b.radius, direction: b.direction, strength: b.strength
         })
-    }
-    let amats = pe_codec.SortedMap.new<ActorMaterialSlots>()
-    for i in 0u64..rt.actor_materials.len() {
-        if rt.actor_materials.key_at(i) is .Some(k) && rt.actor_materials.val_at_view(i) is .Some(v) {
-            let _ = amats.insert(k.to_owned(), v.clone_slots())
-        }
     }
     let agraphs = pe_codec.SortedMap.new<AnimGraphMachine>()
     for i in 0u64..rt.anim_graphs.len() {
@@ -1802,7 +1788,7 @@ pub fn ArcadeRuntime.clone_runtime(rt: ArcadeRuntime, lend_motion: bool = false)
         bends: move bends
         rumble: Vec.new<RumbleState>()
         xr_json: match rt.xr_json { .Some(x) => .Some(x.clone()), .None => .None }
-        actor_materials: move amats
+        actor_materials: if omit_materials { pe_codec.SortedMap.new<ActorMaterialSlots>() } else { copy_actor_slots(rt.actor_materials) }
         anim_graphs: move agraphs
         flights: rt.flights.clone_map()
         spots: clone_str_map(rt.spots)

@@ -1053,6 +1053,7 @@ pub fn CompiledProgramModule.start<S: pe.Program>(
 pub struct WorkerCheckpoint<T> {
     state: T
     store: ScriptStore
+    actors: bool
     words: Vec<str>
     terms: Option<pe_codec.SortedMap<u32>>
     costs: Vec<ScriptCost>
@@ -1098,9 +1099,11 @@ pub fn CompiledProgramModule.worker_checkpoint<S: pe.Program + ProgramFork, T>(
     m.seen_committed = ran
     let names = Vec.new<str>()
     for i in from_names.words..m.run.view.lasting { names.push(m.run.view.words.text(i.to_u32())) }
+    let actors = ran && m.run.commit.wrote_actors()
     WorkerCheckpoint {
         state: capture(mut m.run.program)
-        store: m.run.store.clone_store()
+        store: m.run.store.copy_tick(actors)
+        actors
         words: move names
         terms: if m.run.terms.len() == from_names.terms { .None } else { .Some(m.run.terms.clone()) }
         costs: m.run.costs.clone()
@@ -1116,9 +1119,9 @@ pub fn CompiledProgramModule.accept_worker<S, T>(
     mut m: CompiledProgramModule<S>, move checkpoint: WorkerCheckpoint<T>,
     install: |mut S, move T| -> () from {},
 ) {
-    let WorkerCheckpoint { state, store, words, terms, costs, told, saved, root_len } = move checkpoint
+    let WorkerCheckpoint { state, store, actors, words, terms, costs, told, saved, root_len } = move checkpoint
     install(mut m.run.program, move state)
-    m.run.store = move store
+    m.run.store.accept_tick(move store, actors)
     if !words.is_empty() {
         m.run.view.words.cut(m.run.view.lasting)
         for name in words { let _ = m.run.view.lasting_word(name) }
@@ -1158,15 +1161,30 @@ pub fn CompiledProgramModule.step_with_plugins<S: pe.Program, P: PluginSet + std
     let old_pre = std.mem.replace(mut m.pre_tick, .None)
     if move old_pre is .Some(pk) { m.run.forget(pk) }
     let pre_kept = m.run.keep()?
-    let intents = match m.run.json_world_turn(mut a, tick, seat, seed) {
-        .Ok(pending) => move pending
+    match m.advance_compiled<S, P>(mut a, mut plugins, tick, seat, seed, mut events, mut finish_out) {
+        .Ok(_) => {
+            m.pre_tick = .Some(move pre_kept)
+            .Ok(())
+        }
         .Err(why) => {
             let _ = m.run.back(pre_kept)
             m.run.forget(pre_kept)
-            return .Err(why)
+            .Err(move why)
         }
     }
+}
 
+/// One script step inside the caller's transaction. The live player keeps
+/// a rollback point above. A detached worker instead discards its entire
+/// generation on failure, so it only copies the successful result.
+fn CompiledProgramModule.advance_compiled<S: pe.Program, P: PluginSet + std.Storable>(
+    mut m: CompiledProgramModule<S>,
+    mut a: Arcade, mut plugins: P,
+    tick: u32, seat: u8, seed: u32,
+    mut events: Vec<SimEvent>, mut finish_out: Option<MatchEnd>,
+) -> Result<(), str> {
+    if !m.run.spoiled.is_empty() { return .Err(m.run.spoiled.clone()) }
+    let intents = m.run.json_world_turn(mut a, tick, seat, seed)?
     m.run.measure_calls = a.metrics.enabled
     let adjacent = m.seen_committed
     m.seen_committed = false
@@ -1181,34 +1199,11 @@ pub fn CompiledProgramModule.step_with_plugins<S: pe.Program, P: PluginSet + std
     a = move back.arcade
     plugins = move back.plugins
 
-    let changes = match move step_res {
-        .Ok(ch) => move ch
-        .Err(e) => {
-            let _ = m.run.back(pre_kept)
-            m.run.forget(pre_kept)
-            return .Err(e)
-        }
-    }
+    let changes = step_res?
     m.run.record_calls(mut a, tick)
-    if a.apply_intents(intents.view_of(), tick, mut finish_out) is .Err(e) {
-        let _ = m.run.back(pre_kept)
-        m.run.forget(pre_kept)
-        return .Err(e)
-    }
-    if a.apply_script_changes_full(m.run.plan, changes, tick, mut events, mut finish_out) is .Err(e) {
-        let _ = m.run.back(pre_kept)
-        m.run.forget(pre_kept)
-        return .Err(e)
-    }
-    let (root, next_saved) = match m.run.state_and_save_for_play(mut a) {
-        .Ok(t) => move t
-        .Err(e) => {
-            let _ = m.run.back(pre_kept)
-            m.run.forget(pre_kept)
-            return .Err(e)
-        }
-    }
-    m.pre_tick = .Some(move pre_kept)
+    a.apply_intents(intents.view_of(), tick, mut finish_out)?
+    a.apply_script_changes_full(m.run.plan, changes, tick, mut events, mut finish_out)?
+    let (root, next_saved) = m.run.state_and_save_for_play(mut a)?
     m.saved_root_len = root.len()
     m.saved_json = move next_saved
     a.last_steps_used = m.run.last_steps_used()

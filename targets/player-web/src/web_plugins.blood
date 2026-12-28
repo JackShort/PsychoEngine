@@ -60,6 +60,8 @@ pub fn WebPluginSlots.empty() -> WebPluginSlots {
 }
 
 pub struct WebPluginSet {
+    // Present only on a detached row, never on an active player or checkpoint.
+    pending_keeper: Option<pe_navigation.KeeperVersion> = .None
     pub order: Vec<u64>
     /// Heap-boxed active plugin slots: empty when dormant (0 active plugins), 1 element when active.
     pub slots: Vec<WebPluginSlots>
@@ -633,6 +635,9 @@ impl pe_plugin.WaterField for WebPluginSet {
 impl world.PluginSet for WebPluginSet {
     fn tracks_actor_writes(_s: WebPluginSet) -> bool { true }
     fn tracks_body_writes(_s: WebPluginSet) -> bool { true }
+    fn tracks_material_writes(_s: WebPluginSet) -> bool { true }
+    fn tracks_mesh_trees(_s: WebPluginSet) -> bool { true }
+    fn retains_fixed_walk(_s: WebPluginSet) -> bool { true }
     fn start(
         like: WebPluginSet,
         project: world.Project,
@@ -705,6 +710,29 @@ impl world.PluginSet for WebPluginSet {
         }
     }
 
+    fn begin_shadow_tables(mut s: WebPluginSet) {
+        if s.slots.is_empty() { return }
+        if std.mem.take(mut s.slots[0u64].navigation) is .Some(nav) {
+            let rows = nav.view_of_mut()
+            rows[0u64].begin_shadow_step()
+            s.slots[0u64].navigation = .Some(move nav)
+        }
+    }
+
+    fn copy_for_next(s: WebPluginSet) -> WebPluginSet {
+        if !s.slots.is_empty() && s.slots[0u64].navigation is .Some(nav) && nav.view_of()[0u64].unchanged_keeper() is .Some(expected) {
+            let light = world.PluginSet.copy_without_tables(s)
+            light.pending_keeper = .Some(move expected)
+            return move light
+        }
+        world.PluginSet.copy_for_checkpoint(s)
+    }
+
+    fn shadow_tables_fit(s: WebPluginSet, owner: WebPluginSet) -> bool {
+        let .Some(expected) = s.pending_keeper else { return true }
+        expected.matches(world.PluginServices.current_walk(owner))
+    }
+
     fn copy_for_checkpoint(s: WebPluginSet) -> WebPluginSet {
         let kept = world.PluginSet.copy_without_tables(s)
         if !s.slots.is_empty() { kept.slots[0u64].navigation = clone_box_state(s.slots[0u64].navigation) }
@@ -726,6 +754,7 @@ impl world.PluginSet for WebPluginSet {
     }
 
     fn move_tables(mut s: WebPluginSet, mut from: WebPluginSet) {
+        s.pending_keeper = .None
         if s.slots.is_empty() || from.slots.is_empty() { return }
         hand_tables_box(mut s.slots[0u64].destruction, mut from.slots[0u64].destruction)
         hand_tables_box(mut s.slots[0u64].navigation, mut from.slots[0u64].navigation)

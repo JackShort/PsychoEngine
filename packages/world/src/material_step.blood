@@ -1,0 +1,74 @@
+/// A successful linked step has one previous entry for each actor whose
+/// materials changed, including actors receiving their first override.
+/// Only the two compiled players opt in to using this log for publication.
+namespace world
+
+struct ActorMaterialWrite {
+    prior: Option<u64>
+    slots: ActorMaterialSlots
+}
+
+struct ActorMaterialStep {
+    prior_count: u64
+    // One current value for every key in the checkpoint's previous map.
+    writes: Vec<ActorMaterialWrite>
+}
+
+fn ArcadeRuntime.material_step(rt: ArcadeRuntime) -> Option<ActorMaterialStep> {
+    let current = rt.actor_materials
+    let changed = rt.previous_actor_materials.keys_view()
+    if changed.len() >= current.len() || rt.new_actor_materials.len() > changed.len() {
+        return .None
+    }
+    // A newly painted actor may precede a previously painted one in key
+    // order. Subtract all earlier additions to obtain the owner's index.
+    let added = rt.new_actor_materials.clone()
+    added.sort_by(|a: str, b: str| -> Ordering { pe_codec.cmp_str_bytes(a, b) })
+    let n = 0u64
+    let writes = Vec.with_capacity<ActorMaterialWrite>(changed.len())
+    for name in changed {
+        let .Some(i) = current.index_of(name) else { return .None }
+        let prior: Option<u64> = if n < added.len() && name == added[n] {
+            n += 1u64
+            .None
+        } else {
+            if i < n { return .None }
+            .Some(i - n)
+        }
+        writes.push(ActorMaterialWrite { prior, slots: current.val(i).clone_slots() })
+    }
+    if n != added.len() { return .None }
+    .Some(ActorMaterialStep { prior_count: current.len() - n, writes: move writes })
+}
+
+fn ActorMaterialStep.fits(s: ActorMaterialStep, next: ArcadeRuntime, old: ArcadeRuntime) -> bool {
+    let keys = next.previous_actor_materials.keys_view()
+    if !next.actor_materials.is_empty() || old.actor_materials.len() != s.prior_count ||
+        s.writes.len() != keys.len() { return false }
+    for i in 0u64..keys.len() {
+        if s.writes[i].prior is .Some(at) {
+            if at >= s.prior_count || old.actor_materials.keys_view()[at] != keys[i] { return false }
+        } else if old.actor_materials.contains(keys[i]) { return false }
+    }
+    true
+}
+
+/// All predecessor checks have succeeded. Apply writes from right to left
+/// so inserting a new key cannot shift any remaining replacement index.
+fn ArcadeRuntime.receive_material_step(
+    mut next: ArcadeRuntime, mut old: ArcadeRuntime, move changes: ActorMaterialStep,
+) {
+    std.mem.swap(mut next.actor_materials, mut old.actor_materials)
+    while !changes.writes.is_empty() {
+        let ActorMaterialWrite { prior, slots } = changes.writes.pop() catch { _ => break }
+        if prior is .Some(at) {
+            next.actor_materials.with_val_mut_arg(at, move slots,
+                |mut item: ActorMaterialSlots, move update: ActorMaterialSlots| -> () {
+                    item = move update
+                })
+        } else {
+            let key = next.previous_actor_materials.keys_view()[changes.writes.len()].clone()
+            let _ = next.actor_materials.insert(move key, move slots)
+        }
+    }
+}

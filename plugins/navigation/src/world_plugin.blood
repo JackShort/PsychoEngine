@@ -137,6 +137,39 @@ pub fn start_on<O: world.PluginServices>(
     }
 }
 
+/// Only a private linked step can borrow its owner's previous keeper.
+pub fn SimState.begin_shadow_step(mut state: SimState) {
+    if state.keeper.take() is .Some(k) {
+        k.begin_shadow_step()
+        state.keeper = .Some(move k)
+    }
+}
+
+/// Carried only by an uncommitted row that omitted its keeper.
+pub struct KeeperVersion {
+    revision: str
+    epoch: u32
+    jobs: u32
+    columns: u64
+}
+
+pub fn SimState.unchanged_keeper(state: SimState) -> Option<KeeperVersion> {
+    let .Some(k) = state.keeper else { return .None }
+    if !k.unchanged_since_step() { return .None }
+    .Some(KeeperVersion {
+        revision: k.mesh().revision.clone(), epoch: k.repair.epoch
+        jobs: k.repair.jobs, columns: k.repair.columns_rebuilt
+    })
+}
+
+/// Check before any live SDK or pose tables change hands.
+pub fn KeeperVersion.matches(expected: KeeperVersion, previous: Option<world.WalkView>) -> bool {
+    let .Some(walk) = previous else { return false }
+    let k: view pe_walk.MeshKeeper = walk.keeper
+    !k.repair.busy() && k.repair.epoch == expected.epoch && k.repair.jobs == expected.jobs &&
+        k.repair.columns_rebuilt == expected.columns && k.mesh().revision == expected.revision
+}
+
 pub fn SimState.opening_mesh(state: SimState, project: world.Project, terrain: world.Terrain, water_y: f32, physics: world.Physics) -> Option<world.WalkGround> {
     if !state.baked_live || state.water_y != water_y || !can_share_opening(project, physics) { return .None }
     let .Some(k) = state.keeper else { return .None }

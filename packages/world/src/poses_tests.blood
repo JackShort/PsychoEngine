@@ -36,6 +36,24 @@ priv fn is_changed(p: Poses, places: [u32]) -> bool {
     true
 }
 
+test "the opening pose table reserves the populated rows and keeps sparse actor numbering" {
+    let names = Vec.new<str>()
+    let rows = Vec.new<Option<ActorPose>>()
+    for i in 0u64..111u64 {
+        names.push("name${200u64 - i}")
+        if i % 3u64 == 0u64 { rows.push(.Some(ActorPose.new(Presentation.default()))) }
+        else { rows.push(.None) }
+    }
+    let p = Poses.of(move names, move rows)
+    assert p.actor_count() == 111u64 && p.len() == 37u64
+    assert p.now.cap() == Vec.with_capacity<ActorPose>(37u64).cap()
+    for i in 0u64..111u64 {
+        let .Some(id) = p.id_of("name${200u64 - i}") else { assert false; return }
+        assert id.index.to_u64() == i
+        assert (p.place_of(id) is .Some(_)) == (i % 3u64 == 0u64)
+    }
+}
+
 test "an actor is found by its number and by its place" {
     let p = few_poses()
     assert p.len() == 2u64 && p.reordered()
@@ -410,4 +428,97 @@ test "detached pose updates preserve clocks, interpolation, lives and changes ac
     for i in 10u32..60u32 { assert live.show(number(i), false, "run") }
     live.finish_tick()
     assert live.capture_step() is .None
+}
+
+test "linked pose updates include writes before interpolation without changing previous poses" {
+    let names = Vec.new<str>()
+    let poses = Vec.new<Option<ActorPose>>()
+    for i in 0u64..64u64 {
+        names.push("agent${100u64 + i}")
+        poses.push(.Some(ActorPose.new(Presentation.default())))
+    }
+    let worker = Poses.of(move names, move poses)
+    let live = worker.clone_poses()
+    for frame in 1u32..=12u32 {
+        worker.begin_linked_step()
+        worker.stage()
+        // One actor changes early only. A second changes both early and
+        // during the tick. A touch changes visibility outside the pose.
+        assert worker.show(number(3u32), frame % 2u32 == 0u32, "inspect")
+        assert worker.edit(number(1u32), { mut p: ActorPose => p.opacity = 0.41f32 })
+        assert worker.touch(number(5u32))
+        worker.begin_tick()
+        assert worker.edit(number(1u32), { mut p: ActorPose => p.opacity = 0.8f32 })
+        assert worker.place(number(4u32), [frame.to_f32(), 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        worker.finish_tick()
+        let .Some(delta) = worker.capture_step() else { assert false; return }
+        assert delta.early.len() == 2u64 && delta.edits.len() == 4u64
+        let posted = worker.checkpoint_copy(false, true)
+        assert posted.accept_step(mut live, move delta)
+        assert posted.copies() == worker.copies() + 6u64
+        assert all_of(posted) == all_of(worker)
+        assert is_changed(posted, worker.changed())
+        for place in 0u64..64u64 {
+            assert posted.now[place].seconds.to_bits() == worker.now[place].seconds.to_bits()
+            assert posted.seconds_before(place).to_bits() == worker.seconds_before(place).to_bits()
+            assert (posted.saved_before_at(place) is .Some(_)) == (worker.saved_before_at(place) is .Some(_))
+        }
+        live = move posted
+    }
+
+    let saved = all_of(live)
+    live.begin_linked_step()
+    live.stage()
+    assert live.show(number(2u32), false, "rolled-back")
+    live.begin_tick()
+    live.roll_back()
+    assert all_of(live) == saved && live.capture_step() is .None
+    // Pending owner work is earlier than the private step.
+    assert live.show(number(6u32), false, "outside")
+    live.begin_linked_step()
+    live.begin_tick()
+    live.finish_tick()
+    assert live.capture_step() is .None
+    live.begin_linked_step()
+    for i in 0u32..40u32 { assert live.touch(number(i)) }
+    live.begin_tick()
+    live.finish_tick()
+    assert live.capture_step() is .None
+    live.begin_linked_step()
+    live.remove("agent104")
+    live.begin_tick()
+    live.finish_tick()
+    assert live.capture_step() is .None
+}
+
+test "posted poses transfer both directions of optional ownership and preserve all visible state" {
+    let first = ActorPose.new(Presentation.default())
+    let second = ActorPose.new(Presentation.default())
+    second.at.translation = [0.2f32, 0.4f32, -1.0f32]
+    second.animation = .Some(Animation { graph: .Some("moving".clone()), rate: 1.25f32 })
+    second.light = .Some(LightSpec.default())
+    second.staged = .Some(StagedPose { part: "arm".clone(), asset: "rig".clone(), inherit: true })
+    second.emitter = .Some(ActorEmission { color: "#04a0ff".clone(), rate: 12.0f32 })
+    second.billboard = .Some(Billboard { anchor: 4.0f32 })
+    second.clip = .Some("wave".clone())
+    second.visible = false
+    second.seconds = -0.0f32
+    second.tint = [0.6f32, 0.5f32, 0.4f32]
+    second.emission = 3.0f32
+    second.opacity = 0.625f32
+    second.section_mask = 3u32
+    second.sort_offset = 0.005f32
+    second.roughness = .Some(0.6f32)
+    second.metallic = .Some(0.5f32)
+    second.wetness = .Some(0.4f32)
+    second.wetness_direct = .Some(true)
+    second.layer_blend = .Some(0.3f32)
+    second.layer_blend_offset = .Some(-0.1f32)
+    let current = first.clone_pose()
+    for i in 0u32..12u32 {
+        let next = if i % 4u32 < 2u32 { second.clone_pose() } else { first.clone_pose() }
+        let expected = next.clone_pose()
+        current.take_posted(mut next)
+        assert current.looks_like(expected) && current.seconds.to_bits() == expected.seconds.to_bits()
+    }
 }

@@ -18,6 +18,8 @@ priv struct TrialCurve {
 @derive(std.Json)
 priv struct TrialHold { hold: bool }
 @derive(std.Json)
+priv struct TrialCounter { n: i64 }
+@derive(std.Json)
 priv struct TrialPaint { emission: f32 }
 @derive(std.Json)
 priv struct TrialSlots { hull: TrialPaint }
@@ -36,6 +38,7 @@ priv fn trial_step(mut s: TrialState, mut f: pe.Frame) {
     }
     let paint = TrialSlots { hull: TrialPaint { emission: s.n.to_f32() } }
     f.set_field("hero", "materials", paint)
+    if s.n == 1u32 && f.input("paintWing") > 0.0f32 { f.set_field("wing", "materials", paint) }
     if s.n == 2u32 { f.set_field("wing", "flight", TrialHold { hold: true }) }
     if s.n == 3u32 { f.set_field("wing", "flight", TrialHold { hold: false }) }
     if !f.has("shell","Emitter") || !f.has("shell","Light") || !f.has("hero","Driver") { f.blame("missing component") }
@@ -53,6 +56,11 @@ priv fn trial_step(mut s: TrialState, mut f: pe.Frame) {
     }
     let hit = f.ray_first(pe.Ray { origin:[0.0f32, 2.0f32, 0.0f32], direction:[0.0f32,-1.0f32,0.0f32], distance:8.0f32 })
     if hit is .None { f.blame("no terrain") }
+    if f.input("edit") > 0.0f32 {
+        if s.n == 2u32 { f.add("hero", "probe", TrialCounter { n: 1i64 }) }
+        if s.n == 3u32 { f.write("hero", "probe", TrialCounter { n: 2i64 }) }
+        if s.n == 5u32 { f.remove("hero", "probe") }
+    }
     f.event("step", s.n)
 }
 priv fn trial_report(s: TrialState) -> str { "{\"n\":${s.n},\"ticks\":${s.ticks.len()}}" }
@@ -85,7 +93,8 @@ priv fn recorded_project() -> Result<Project, str> {
     let game = r##"{
         "schema":1,"id":"smoke","name":"Linked","scene":"main","seed":42,"tickLimit":300,"rules":"game",
         "environment":{},"terrain":{"form":"flat"},
-        "play":{"physics":{"gravity":[0,0,0]}}
+        "play":{"physics":{"gravity":[0,0,0]},
+            "sdk":{"version":1,"components":{"probe":{"type":"object","properties":{"n":{"type":"integer","default":0}}}}}}
     }"##
     let scene = r##"{
         "schema":1,"scene":"main","entities":[
@@ -206,4 +215,185 @@ priv fn worker_trip() -> Result<(), str> {
 
 test "recorded worker checkpoints follow accepted rows and survive a late edit" {
     if worker_trip() is .Err(why) { std.test.assert_eq("recorded worker", why, "") }
+}
+
+/// A counted keep makes a second hidden copy per worker tick observable.
+priv struct CountedGuest {
+    inner: pe.BuiltIn<RecordedGame>
+    keeps: u32 = 0u32
+}
+impl pe.Program for CountedGuest {
+    fn enter(mut p: CountedGuest, move l: pe.Lent) -> i64 { p.inner.enter(move l) }
+    fn stopped(_p: CountedGuest) -> str { "" }
+    fn keep(mut p: CountedGuest) -> u64 { p.keeps += 1u32; p.inner.keep() }
+    fn back(mut p: CountedGuest, kept: u64) -> bool { p.inner.back(kept) }
+    fn forget(mut p: CountedGuest, kept: u64) { p.inner.forget(kept) }
+    fn close(mut p: CountedGuest) { p.inner.close() }
+}
+impl ProgramFork for CountedGuest {
+    fn fork_program(p: CountedGuest) -> CountedGuest {
+        CountedGuest { inner: p.inner.fork_program() }
+    }
+    fn drop_fork(mut p: CountedGuest) { p.inner.drop_fork() }
+}
+
+priv fn discarded_trip() -> Result<(), str> {
+    let p = recorded_project()?
+    let run = Run.start(p, "", VenomScriptModule.for_script("", "game"), 42u32)?
+    let _ = run.input(Command.input("explode", 2u32, 0u8, "{\"explode\":1}"))?
+    let owner = recorded_guest(p)?
+    let worker = owner.worker_copy<pe.BuiltIn<RecordedGame>, CountedGuest>(
+        { g => CountedGuest { inner: g.fork_program() } })
+    let .Some(ahead) = run.detached_ahead() else { return .Err("no worker") }
+    let rows = Vec.new<AheadRow<VenomScriptModule, NoPlugins>>()
+    for i in 1u32..4u32 {
+        let .Some(row) = run.ahead_row(i) else { return .Err("no input row") }
+        rows.push(move row)
+    }
+    for i in 1u32..4u32 {
+        let .Ok(row) = try rows.remove(0u64) else { return .Err("missing queued row") }
+        let updates = Vec.new<WorkerCheckpoint<RecordedGame>>()
+        ahead.calculate_with(mut row, { mut state, mut script, mut plugins, mut walk, move commands =>
+            let result = state.step_linked_shadow<VenomScriptModule, NoPlugins, CountedGuest, RecordedGame>(
+                mut script, mut plugins, mut walk, commands.view_of(), mut worker, mut updates,
+                { mut g => g.inner.game.clone() })
+            (move commands, move result)
+        })
+        if worker.run.program.keeps != 0u32 { return .Err("shadow kept a rollback copy") }
+        if i == 1u32 {
+            if updates.len() != 1u64 || !run.publish_row(move row)? { return .Err("valid row lost") }
+            let .Ok(update) = try updates.pop() else { return .Err("no checkpoint") }
+            owner.accept_worker<pe.BuiltIn<RecordedGame>, RecordedGame>(
+                move update, { mut g, move copy => g.game = move copy })
+        } else {
+            if !updates.is_empty() { return .Err("failed generation published a checkpoint") }
+            if i == 2u32 && run.publish_row(move row) is .Ok(_) { return .Err("missing worker fault") }
+        }
+    }
+    if run.state.tick != 1u32 || owner.saved_world_state()? != "{\"n\":1,\"ticks\":1}" {
+        return .Err("rejected generation reached the owner")
+    }
+    .Ok(())
+}
+
+test "recorded worker discards a failed generation without copying the rollback state" {
+    if discarded_trip() is .Err(why) { std.test.assert_eq("discarded step", why, "") }
+}
+
+priv fn actor_checkpoint_trip() -> Result<(), str> {
+    let p = recorded_project()?
+    let run = Run.start(p, "", VenomScriptModule.for_script("", "game"), 42u32)?
+    let _ = run.input(Command.input("edit", 1u32, 0u8, "{\"edit\":1}"))?
+    let owner = recorded_guest(p)?
+    let worker = owner.clone_module()
+    let .Some(hero) = owner.run.plan.names.get_cloned("hero") else { return .Err("no hero") }
+    // Queue every checkpoint before accepting any. Only a real component
+    // edit needs the actor table. A retained table must survive quiet rows.
+    let pending = Vec.new<WorkerCheckpoint<RecordedGame>>()
+    for i in 1u32..7u32 {
+        let names = worker.worker_names()
+        run.step_recorded(mut worker)?
+        let packet = worker.worker_checkpoint<pe.BuiltIn<RecordedGame>, RecordedGame>(
+            names, true, { mut g => g.game.clone() })
+        let changed = i == 2u32 || i == 3u32 || i == 5u32
+        let expected = if changed { owner.run.store.live.len() } else { 0u64 }
+        if packet.actors != changed || packet.store.components.len() != expected ||
+            packet.store.live.len() != expected || packet.store.generations.len() != expected {
+            return .Err("wrong worker actor transfer at tick ${i}")
+        }
+        pending.push(move packet)
+    }
+    let expected = ["", "{\"n\":1}", "{\"n\":2}", "{\"n\":2}", "", ""]
+    for item in expected {
+        let .Ok(packet) = try pending.remove(0u64) else { return .Err("no packet") }
+        owner.accept_worker<pe.BuiltIn<RecordedGame>, RecordedGame>(
+            move packet, { mut g, move copy => g.game = move copy })
+        if !owner.run.store.is_live(hero) || owner.run.store.id_of(hero).generation != 1u32 {
+            return .Err("missing script actor")
+        }
+        let actual = owner.run.store.components[hero.to_u64()].get_cloned("probe") ?? ""
+        if actual != item { return .Err("expected ${item}, got ${actual}") }
+    }
+    .Ok(())
+}
+
+test "recorded worker transfers only changed actor tables and retains intervening data" {
+    if actor_checkpoint_trip() is .Err(why) { std.test.assert_eq("worker actor table", why, "") }
+}
+
+priv fn recorded_slot_step() -> Result<(), str> {
+    let p = recorded_project()?
+    let run = Run.start(p, "", VenomScriptModule.for_script("", "game"), 42u32)?
+    run.simulation = p.program_identity()
+    let _ = run.input(Command.input("steady", 1u32, 0u8, "{\"paintWing\":1}"))?
+    let owner = recorded_guest(p)?
+    let worker = owner.worker_copy<pe.BuiltIn<RecordedGame>, CountedGuest>(
+        { g => CountedGuest { inner: g.fork_program() } })
+    let .Some(ahead) = run.detached_ahead() else { return .Err("no worker") }
+    let rows = Vec.new<AheadRow<VenomScriptModule, NoPlugins>>()
+    let updates = Vec.new<WorkerCheckpoint<RecordedGame>>()
+    // Queue an entire burst before accepting any row. Only hero changes
+    // after the initial full snapshot, wing retains its first material.
+    for i in 1u32..7u32 {
+        let .Some(row) = run.ahead_row(i) else { return .Err("no input row") }
+        ahead.calculate_with(mut row, { mut state, mut script, mut plugins, mut walk, move commands =>
+            let result = state.step_linked_shadow<VenomScriptModule, NoPlugins, CountedGuest, RecordedGame>(
+                mut script, mut plugins, mut walk, commands.view_of(), mut worker, mut updates,
+                { mut g => g.inner.game.clone() })
+            (move commands, move result)
+        }, true, true)
+        let .Ready { commit } = row.outcome else { return .Err("no calculated row") }
+        if i == 1u32 {
+            if !(commit.materials is .None) { return .Err("first row needs a complete table") }
+        } else {
+            let .Some(step) = commit.materials else { return .Err("no sparse materials") }
+            if step.writes.len() != 1u64 || !commit.state.play.runtime.actor_materials.is_empty() {
+                return .Err("expected one tracked material")
+            }
+        }
+        rows.push(move row)
+    }
+    // Even after tracked steps, an ordinary callback may write a nested
+    // value directly. Its complete snapshot must include the change.
+    let .Some(direct) = run.ahead_row(7u32) else { return .Err("no callback row") }
+    ahead.calculate_with(mut direct, { mut state, mut script, mut plugins, mut walk, move commands =>
+        let result = state.step_linked_shadow<VenomScriptModule, NoPlugins, CountedGuest, RecordedGame>(
+            mut script, mut plugins, mut walk, commands.view_of(), mut worker, mut updates,
+            { mut g => g.inner.game.clone() })
+        state.play.runtime.actor_materials.with_val_mut(1u64, |mut actor: ActorMaterialSlots| {
+            actor.slots.with_val_mut(0u64, |mut ink: MaterialOverride| { ink.emission = .Some(99.0f32) })
+        })
+        (move commands, move result)
+    })
+    let .Ready { commit } = direct.outcome else { return .Err("no callback result") }
+    if !(commit.materials is .None) { return .Err("callback was compressed") }
+    let .Some(repaint) = commit.state.play.runtime.actor_materials.get_view("wing") else { return .Err("no direct paint") }
+    if repaint.slots.val(0u64).emission != .Some(99.0f32) { return .Err("callback paint lost") }
+    for i in 1u32..5u32 {
+        let .Ok(row) = try rows.remove(0u64) else { return .Err("missing row") }
+        if !run.publish_row(move row)? { return .Err("row rejected") }
+        let .Ok(update) = try updates.remove(0u64) else { return .Err("missing checkpoint") }
+        owner.accept_worker<pe.BuiltIn<RecordedGame>, RecordedGame>(
+            move update, { mut g, move copy => g.game = move copy })
+        let .Some(wing) = run.state.play.runtime.actor_materials.get_view("wing") else { return .Err("wing missing") }
+        if wing.slots.val(0u64).emission != .Some(1.0f32) { return .Err("steady material changed") }
+        let .Some(hero) = run.state.play.runtime.actor_materials.get_view("hero") else { return .Err("hero missing") }
+        if hero.slots.val(0u64).emission != .Some(i.to_f32()) { return .Err("current material lost") }
+    }
+    if !trial_materials(run.state.play.runtime) { return .Err("interpolation mismatch") }
+    let replay = run.replay_text(run.recording_text())?
+    let rm = recorded_guest(p)?
+    if replay.advance_recorded(mut rm, 2u32)? || !replay.advance_recorded(mut rm, 2u32)? { return .Err("replay stopped early") }
+    let restored = replay.finish()?
+    if restored.digest() != run.digest() || !trial_materials(restored.state.play.runtime) { return .Err("replay mismatch") }
+    let _ = run.input(Command.input("invalidate", 5u32, 0u8, "{\"moveX\":1}"))?
+    for row in move rows {
+        if run.publish_row(move row)? { return .Err("accepted a stale row") }
+    }
+    if !trial_materials(run.state.play.runtime) { return .Err("stale interpolation") }
+    .Ok(())
+}
+
+test "sparse materials survive a linked burst, stale controls and recorded replay" {
+    if recorded_slot_step() is .Err(why) { std.test.assert_eq("material transfer", why, "") }
 }

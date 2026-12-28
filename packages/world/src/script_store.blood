@@ -95,9 +95,16 @@ pub fn ScriptStore.settle(mut s: ScriptStore, plan: ScriptPlan, actor: u32) {
     for b in own.from.to_u64()..own.to.to_u64() { s.instances[b] = first_row(plan, plan.bindings[b]) }
 }
 
-pub fn ScriptStore.clone_store(s: ScriptStore) -> ScriptStore {
+pub fn ScriptStore.clone_store(s: ScriptStore) -> ScriptStore { s.copy_tick(true) }
+
+/// A detached tick transmits a new actor table only when it changed. A full
+/// rollback snapshot still always owns its complete copy.
+fn ScriptStore.copy_tick(s: ScriptStore, actors: bool) -> ScriptStore {
     ScriptStore {
-        version: s.version, generations: s.generations.clone(), live: s.live.clone(), components: s.components.clone()
+        version: s.version
+        generations: if actors { s.generations.clone() } else { [] }
+        live: if actors { s.live.clone() } else { [] }
+        components: if actors { s.components.clone() } else { [] }
         instances: s.instances.clone()
         timers: [KeptTimer { owner: t.owner, key: t.key.clone(), due: t.due, interval: t.interval, data: t.data.clone() } for t in s.timers]
         queue: [
@@ -107,6 +114,15 @@ pub fn ScriptStore.clone_store(s: ScriptStore) -> ScriptStore {
         results: [KeptResult { owner: r.owner, key: r.key.clone(), data: r.data.clone() } for r in s.results]
         serial: s.serial, reload: s.reload
     }
+}
+
+fn ScriptStore.accept_tick(mut s: ScriptStore, move next: ScriptStore, actors: bool) {
+    if !actors {
+        next.generations = std.mem.take(mut s.generations)
+        next.live = std.mem.take(mut s.live)
+        next.components = std.mem.take(mut s.components)
+    }
+    s = move next
 }
 
 /// The actor with that id, or why it is not there.

@@ -920,6 +920,10 @@ pub struct Physics {
     body_revision: u64 = 0u64
     // Derived collision data only. Cold on copies, resets and restores.
     recent_solids: RecentSolids = RecentSolids {}
+    // A detached linked row can receive immutable acceleration data when
+    // it succeeds its predecessor. Snapshots and active worlds leave this empty.
+    pending_meshes: Vec<(u64, u64)> = []
+    forwarding_trees: bool = false
     // Only actor motion is staged here. The body table keeps its order
     // throughout that pass, and is queried by the solver after it ends.
     staging_fixed: bool = false
@@ -2305,10 +2309,55 @@ fn Physics.rebuild_shapes(mut w: Physics) {
     }
 }
 
+/// A private linked step starts with its immediate predecessor's trees.
+/// Remember their positions before any plugin enters. Rebuilt trees have
+/// no predecessor, including streamed bodies and edited destructible meshes.
+fn Physics.begin_mesh_step(mut w: Physics, enabled: bool) {
+    w.forwarding_trees = enabled
+    if !enabled { return }
+    for i in 0u64..w.entries.len() {
+        if !(w.entries[i].built is .Tree { .. }) { continue }
+        if w.entries[i].built is .Tree { tree } && tree.predecessor == .Some(i) { continue }
+        let previous = std.mem.replace(mut w.entries[i].built, .None)
+        if move previous is .Tree { tree } {
+            tree.predecessor = .Some(i)
+            w.entries[i].built = .Tree { tree: move tree }
+        }
+    }
+}
+
+/// Only a validated, consecutive receipt can take its predecessor's trees.
+/// Bodies retain their full local shape. Defensively rebuild from that shape
+/// if a predecessor is missing, re-ordered or belongs to another body.
+fn Physics.receive_meshes(mut w: Physics, mut old: Physics) {
+    if w.pending_meshes.is_empty() { return }
+    for row in std.mem.take(mut w.pending_meshes) {
+        let i = row.0
+        let j = row.1
+        if j < old.entries.len() && old.entries[j].built is .Tree { .. }
+            && old.entries[j].index == w.entries[i].index && old.entries[j].id == w.entries[i].id {
+            w.entries[i].built = std.mem.replace(mut old.entries[j].built, .None)
+        } else {
+            let built = Built.of_body(w.entries[i].body)
+            w.entries[i].built = move built
+        }
+    }
+}
+
 fn Physics.copy_entries(w: Physics, ready: bool) -> Vec<BodyEntry> {
+    let pending = Vec.new<(u64, u64)>()
+    w.copy_entries_for_step(ready, false, mut pending)
+}
+
+fn Physics.copy_entries_for_step(w: Physics, ready: bool, forward_meshes: bool, mut pending: Vec<(u64, u64)>) -> Vec<BodyEntry> {
     let entries = Vec.with_capacity<BodyEntry>(w.entries.len())
     for i in 0u64..w.entries.len() {
         let e = w.entries[i]
+        let transfer = false
+        if forward_meshes && w.forwarding_trees && ready && e.built is .Tree { tree } && tree.predecessor is .Some(j) && e.body.shape is .Mesh { .. } {
+            pending.push((i, j))
+            transfer = true
+        }
         let bcopy = e.body.clone_body()
         let ws_copy = Vec.with_capacity<Wheel>(e.wheels.len())
         for wi in 0u64..e.wheels.len() { ws_copy.push(e.wheels[wi]) }
@@ -2327,7 +2376,7 @@ fn Physics.copy_entries(w: Physics, ready: bool) -> Vec<BodyEntry> {
             frame_motion: e.frame_motion
             moments: e.moments
             principal: e.principal
-            built: if ready { e.built.duplicate() } else { .None }
+            built: if ready && !transfer { e.built.duplicate() } else { .None }
             owner: match e.owner { .Some(owner) => .Some(owner.clone()), .None => .None }
             cell_owner: e.cell_owner.clone()
             prev_pose: e.prev_pose
@@ -2336,8 +2385,9 @@ fn Physics.copy_entries(w: Physics, ready: bool) -> Vec<BodyEntry> {
     move entries
 }
 
-fn Physics.copy_physics(w: Physics, ready: bool, lend_bodies: bool = false) -> Physics {
-    let entries = if lend_bodies { Vec.new<BodyEntry>() } else { w.copy_entries(ready) }
+fn Physics.copy_physics(w: Physics, ready: bool, lend_bodies: bool = false, forward_meshes: bool = false) -> Physics {
+    let pending = Vec.new<(u64, u64)>()
+    let entries = if lend_bodies { Vec.new<BodyEntry>() } else { w.copy_entries_for_step(ready, forward_meshes, mut pending) }
     let details = w.motion_details.clone()
     let rows = if lend_bodies { w.capture_motion(mut details) } else { w.motion_rows.clone() }
     // The source maps already have sorted, unique keys. Preserve that order
@@ -2366,6 +2416,7 @@ fn Physics.copy_physics(w: Physics, ready: bool, lend_bodies: bool = false) -> P
     Physics {
         config: w.config.clone_config()
         held_pieces: w.held_pieces.clone_map()
+        pending_meshes: move pending
         water_tick: w.water_tick
         entries: move entries
         body_slots: move next_slots

@@ -56,9 +56,12 @@ fn MaterialSchema.copied(s: MaterialSchema) -> MaterialSchema {
 }
 
 pub fn copy_material_values(values: pe_codec.SortedMap<MaterialValue>) -> pe_codec.SortedMap<MaterialValue> {
-    let out = pe_codec.SortedMap.new<MaterialValue>()
-    for i in 0u64..values.len() { let _ = out.insert(values.keys_view()[i].clone(), values.val(i).canonical()) }
-    move out
+    // The map already has unique, sorted keys. Preserve their order and
+    // canonicalize values, including strings and zeroes from direct plugin edits.
+    let names = values.keys_cloned()
+    let params = Vec.with_capacity<MaterialValue>(values.len())
+    for i in 0u64..values.len() { params.push(values.val(i).canonical()) }
+    pe_codec.SortedMap.from_sorted(move names, move params)
 }
 
 pub fn copy_named_materials(values: pe_codec.SortedMap<pe_codec.SortedMap<MaterialValue>>) -> pe_codec.SortedMap<pe_codec.SortedMap<MaterialValue>> {
@@ -68,9 +71,12 @@ pub fn copy_named_materials(values: pe_codec.SortedMap<pe_codec.SortedMap<Materi
 }
 
 fn copy_actor_slots(values: pe_codec.SortedMap<ActorMaterialSlots>) -> pe_codec.SortedMap<ActorMaterialSlots> {
-    let out = pe_codec.SortedMap.new<ActorMaterialSlots>()
-    for i in 0u64..values.len() { let _ = out.insert(values.keys_view()[i].clone(), values.val(i).clone_slots()) }
-    move out
+    // Plugins can edit slots directly or clear just one side of a tick.
+    // A checkpoint keeps an independent copy of each map.
+    let names = values.keys_cloned()
+    let actors = Vec.with_capacity<ActorMaterialSlots>(values.len())
+    for i in 0u64..values.len() { actors.push(values.val(i).clone_slots()) }
+    pe_codec.SortedMap.from_sorted(move names, move actors)
 }
 
 fn ArcadeRuntime.begin_material_tick(mut rt: ArcadeRuntime) {
@@ -162,4 +168,61 @@ test "material edits: instance values persist across ticks and invalid changes a
     assert mid.previous_named_materials.val(0u64).val(0u64).canonical() == MaterialValue.Scalar(0.2f32)
     assert rt.edit_named_materials("{\"silk\":{\"wind\":null}}") is .Ok(_)
     assert rt.named_materials.is_empty()
+}
+
+test "material checkpoint copies current and previous plugin edits in key order" {
+    let fill = |level: f32| -> ActorMaterialSlots {
+        let material = MaterialOverride.default()
+        material.opacity = .Some(level)
+        material.render_target = .Some("live-map")
+        let negative = std.f32.from_bits(0x80000000u32)
+        let _ = material.params.insert("wind", .Vec4([negative, level, 1.0f32, 0.0f32]))
+        let _ = material.params.insert("ink", .Text("atlas"))
+        let _ = material.params.insert("height", .Scalar(level))
+        let _ = material.params.insert("edge", .Vec2([level, negative]))
+        let _ = material.params.insert("color", .Vec3([level, level, level]))
+        let slots = pe_codec.SortedMap.new<MaterialOverride>()
+        let _ = slots.insert("shell", move material)
+        let _ = slots.insert("*", MaterialOverride.default())
+        ActorMaterialSlots { slots: move slots }
+    }
+    let rt = ArcadeRuntime.empty()
+    for id in ["worker-z", "a", "worker-a"] {
+        let _ = rt.actor_materials.insert(id.clone(), fill(0.75f32))
+    }
+    let _ = rt.previous_actor_materials.insert("worker-z", fill(0.25f32))
+    let _ = rt.previous_actor_materials.insert("removed", fill(0.125f32))
+    let saved = rt.clone_runtime()
+    // A plugin may write to the nested parameter map directly. Its write
+    // can preserve every key and length, bypassing the usual actor edits.
+    rt.actor_materials.with_val_mut(2u64, |mut actor: ActorMaterialSlots| {
+        actor.slots.with_val_mut(1u64, |mut m: MaterialOverride| {
+            m.opacity = .Some(0.625f32)
+            let _ = m.params.insert("height", .Scalar(0.625f32))
+        })
+    })
+    rt.previous_actor_materials.clear()
+    let later = rt.clone_runtime()
+    rt.actor_materials.clear()
+    assert later.previous_actor_materials.is_empty()
+    assert later.actor_materials.val(2u64).slots.val(1u64).params.val(2u64) is .Scalar(x) && x == 0.625f32
+    assert saved.actor_materials.len() == 3u64 && saved.previous_actor_materials.len() == 2u64
+    assert saved.actor_materials.keys_view()[2u64] == "worker-z"
+    assert saved.previous_actor_materials.keys_view()[0u64] == "removed"
+    assert !saved.actor_materials.contains("removed")
+    assert !saved.previous_actor_materials.contains("worker-a")
+    let restored = saved.clone_runtime()
+    saved.actor_materials.clear()
+    saved.previous_actor_materials.clear()
+    let now: view MaterialOverride = restored.actor_materials.val(2u64).slots.val(1u64)
+    let old: view MaterialOverride = restored.previous_actor_materials.val(1u64).slots.val(1u64)
+    assert now.render_target == .Some("live-map") && now.params.len() == 5u64
+    assert now.params.val(1u64) is .Vec2(v) && v[1u64].to_bits() == 0u32
+    assert now.params.val(4u64) is .Vec4(w) && w[0u64].to_bits() == 0u32
+    assert now.params.val(3u64) is .Text(name) && name == "atlas"
+    let mid = old.interpolate(now, 0.5f32)
+    assert old.opacity == .Some(0.25f32) && now.opacity == .Some(0.75f32) && mid.opacity == .Some(0.5f32)
+    assert mid.params.val(2u64) is .Scalar(x) && x == 0.5f32
+    assert mid.params.val(0u64) is .Vec3(v) && v == [0.5f32, 0.5f32, 0.5f32]
+    assert restored.actor_materials.val(2u64).slots.val(0u64).params.is_empty()
 }

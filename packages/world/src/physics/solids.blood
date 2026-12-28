@@ -158,14 +158,17 @@ struct SmallSolid {
     tree: MeshTree
 }
 
-priv fn SmallSolid.matches(s: SmallSolid, vs: [[f32; 3]], ts: [[u16; 3]]) -> bool {
+priv fn SmallSolid.matches(s: SmallSolid, vs: [[f32; 3]], ts: [[u16; 3]], base: u16) -> bool {
     if s.vertices.len() != vs.len() || s.triangles.len() != ts.len() { return false }
     for i in 0u64..vs.len() {
         for j in 0u64..3u64 {
             if std.f32.to_bits(s.vertices[i][j]) != std.f32.to_bits(vs[i][j]) { return false }
         }
     }
-    for i in 0u64..ts.len() { if s.triangles[i] != ts[i] { return false } }
+    for i in 0u64..ts.len() {
+        let f = ts[i]
+        if s.triangles[i] != [f[0u64] - base, f[1u64] - base, f[2u64] - base] { return false }
+    }
     true
 }
 
@@ -181,38 +184,43 @@ priv fn MeshTree.take_new(mut t: MeshTree, mut staged: Vec<MeshBvhNode>, made: M
 priv fn MeshTree.add_solid_tree(
     mut t: MeshTree, mut staged: Vec<MeshBvhNode>, b: Body, run: SolidPlace, mut recent: RecentSolids,
 ) {
-    let vs = Vec.with_capacity<[f32; 3]>(run.corners)
-    let ts = Vec.with_capacity<[u16; 3]>(run.faces)
-    if b.shape is .Mesh { vertices, triangles } {
-        let by = run.corner.to_u16()
-        for i in run.corner..run.corner + run.corners { vs.push(vertices[i]) }
-        for i in run.face..run.face + run.faces {
-            let t = triangles[i]
-            ts.push([t[0u64] - by, t[1u64] - by, t[2u64] - by])
+    // solid_runs already checked the ranges and each triangle's base.
+    // Compare borrowed source slices first. A cache hit needs no private
+    // corners or rebased faces and never hands the directory to the tree.
+    let .Mesh { vertices, triangles } = b.shape else { return }
+    let vs = vertices.items.slice(run.corner, run.corner + run.corners)
+    let ts = triangles.items.slice(run.face, run.face + run.faces)
+    let by = run.corner.to_u16()
+    let keep = recent.enabled && run.corners > 0u64 && run.corners <= 48u64 && run.faces <= 64u64
+    let slot = 0u64
+    if keep {
+        let slots = 1024u64
+        if recent.slots.is_empty() {
+            recent.slots.reserve(slots)
+            for _ in 0u64..slots { recent.slots.push(.None) }
+        }
+        let key = ts.len().to_u32()
+        for i in [0u64, vs.len() - 1u64] {
+            for j in 0u64..3u64 { key = pe.mix(key ^ std.f32.to_bits(vs[i][j])) }
+        }
+        slot = key.to_u64() % slots
+        if recent.slots[slot] is .Some(old) && old.matches(vs, ts, by) {
+            t.take_new(mut staged, old.tree, run)
+            return
         }
     }
-    if !recent.enabled || vs.is_empty() || vs.len() > 48u64 || ts.len() > 64u64 {
-        let made = MeshTree.build(vs.view_of(), ts.view_of())
-        t.take_new(mut staged, made, run)
-        return
+    let faces = Vec.with_capacity<[u16; 3]>(run.faces)
+    for i in 0u64..ts.len() {
+        let f = ts[i]
+        faces.push([f[0u64] - by, f[1u64] - by, f[2u64] - by])
     }
-    let slots = 1024u64
-    if recent.slots.is_empty() {
-        recent.slots.reserve(slots)
-        for _ in 0u64..slots { recent.slots.push(.None) }
-    }
-    let key = ts.len().to_u32()
-    for i in [0u64, vs.len() - 1u64] {
-        for j in 0u64..3u64 { key = pe.mix(key ^ std.f32.to_bits(vs[i][j])) }
-    }
-    let slot = key.to_u64() % slots
-    if recent.slots[slot] is .Some(old) && old.matches(vs.view_of(), ts.view_of()) {
-        t.take_new(mut staged, old.tree, run)
-        return
-    }
-    let made = MeshTree.build(vs.view_of(), ts.view_of())
+    let made = MeshTree.build(vs, faces.view_of())
     t.take_new(mut staged, made, run)
-    recent.slots[slot] = .Some(SmallSolid { vertices: move vs, triangles: move ts, tree: move made })
+    if keep {
+        let corners = Vec.with_capacity<[f32; 3]>(run.corners)
+        corners.items.copy_from_slice(0u64, vs, 0u64, run.corners)
+        recent.slots[slot] = .Some(SmallSolid { vertices: move corners, triangles: move faces, tree: move made })
+    }
 }
 
 /// New solids must retain their nodes until placement. For a reused solid
@@ -229,13 +237,25 @@ priv fn MeshTree.take_solid(
             staged.push(n)
         }
     }
-    for i in p.face..p.face + p.faces {
-        t.order.push((from.order[i].to_u64() - p.face + run.face).to_u32())
-        t.tri_normals.push(from.tri_normals[i])
-        t.tri_edges.push(from.tri_edges[i])
+    // of_solids reserves these arrays for every face and corner before
+    // the first section. Only indices whose base moved need translation.
+    if p.face == run.face {
+        t.order.items.copy_from_slice(run.face, from.order.view_of(), p.face, p.faces)
+    } else {
+        for i in p.face..p.face + p.faces {
+            t.order.push((from.order[i].to_u64() - p.face + run.face).to_u32())
+        }
     }
-    for i in p.corner..p.corner + p.corners { t.canon.push((from.canon[i].to_u64() - p.flat + flat).to_u32()) }
-    for i in p.flat..p.flat + p.flats { t.vertex_flat.push(from.vertex_flat[i]) }
+    t.tri_normals.items.copy_from_slice(run.face, from.tri_normals.view_of(), p.face, p.faces)
+    t.tri_edges.items.copy_from_slice(run.face, from.tri_edges.view_of(), p.face, p.faces)
+    if p.flat == flat {
+        t.canon.items.copy_from_slice(run.corner, from.canon.view_of(), p.corner, p.corners)
+    } else {
+        for i in p.corner..p.corner + p.corners {
+            t.canon.push((from.canon[i].to_u64() - p.flat + flat).to_u32())
+        }
+    }
+    t.vertex_flat.items.copy_from_slice(flat, from.vertex_flat.view_of(), p.flat, p.flats)
     t.radius = pe_math.f64_max(t.radius, p.radius)
     t.solids.push(SolidPlace {
         section: run.section, corner: run.corner, corners: run.corners, face: run.face, faces: run.faces
@@ -497,10 +517,10 @@ test "a cached solid with the same endpoints must agree on every corner and face
     ]
     let ts: Vec<[u16; 3]> = [[0u16, 1u16, 2u16]]
     let old = SmallSolid { vertices: vs.clone(), triangles: ts.clone(), tree: MeshTree.empty() }
-    assert old.matches(vs.view_of(), ts.view_of())
+    assert old.matches(vs.view_of(), ts.view_of(), 0u16)
     ts[0u64] = [0u16, 2u16, 1u16]
-    assert !old.matches(vs.view_of(), ts.view_of())
+    assert !old.matches(vs.view_of(), ts.view_of(), 0u16)
     ts[0u64] = [0u16, 1u16, 2u16]
     vs[1u64] = [1.0000001192092896f32, 0.0f32, 0.0f32]
-    assert !old.matches(vs.view_of(), ts.view_of())
+    assert !old.matches(vs.view_of(), ts.view_of(), 0u16)
 }

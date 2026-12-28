@@ -4,18 +4,26 @@
 namespace pe_player_web
 
 priv struct WebTickState {
+    owner: u64
+    epoch: u32
+    linked: Vec<world.CompiledProgramModule<pe_linked.Program>> = []
     pending: world.Ahead<WebGameplayModule, WebPluginSet>
 }
 
 priv struct WebTickRecord {
+    owner: u64
+    epoch: u32
+    linked: bool
+    updates: Vec<world.WorkerCheckpoint<pe_linked.ProgramState>> = []
     row: world.AheadRow<WebGameplayModule, WebPluginSet>
 }
 
 priv fn WebGameSession.can_predict(g: WebGameSession) -> bool {
     let .Some(authored) = g.run.template else { return false }
-    // Ahead owns only a clone of run.module. A linked program lives in
-    // g.linked and needs step_recorded. A guest Wasm needs its owner callbacks.
-    g.linked.is_empty() && !g.run.module.typed && authored.game.play is .Some(_) &&
+    // A dynamically attached Wasm guest can only use callbacks on its
+    // owning instance. Statically linked programs can fork their own state.
+    !g.wasm_bridge.attached && (!g.linked.is_empty() || !g.run.module.typed) &&
+        authored.game.play is .Some(_) &&
         g.run.state.play.runtime.levels is .None && g.run.interventions.is_empty() &&
         g.run.applied_programs == g.run.program_epochs.len() && !g.run.profile.enabled
 }
@@ -27,7 +35,9 @@ pub fn pe_tick_begin(handle: u64) -> u64 {
     let gl = gb.view_of_mut()
     if !gl[0u64].can_predict() { return 0u64 }
     let .Some(pending) = gl[0u64].run.detached_ahead() else { return 0u64 }
-    let job = std.Box.new(WebTickState { pending: move pending })
+    let state = WebTickState { owner: handle, epoch: gl[0].scene_epoch, pending: move pending }
+    if !gl[0].linked.is_empty() { state.linked.push(gl[0].linked[0].clone_module()) }
+    let job = std.Box.new(move state)
     match std.hot.try_box_new_shared<std.Box<WebTickState>>(move job) {
         .Ok(key) => key
         .Err(_) => 0u64
@@ -41,7 +51,10 @@ pub fn pe_tick_record(handle: u64, tick: u32) -> u64 {
     let gl = gb.view_of()
     if !gl[0u64].can_predict() { return 0u64 }
     let .Some(row) = gl[0u64].run.ahead_row(tick) else { return 0u64 }
-    let packet = std.Box.new(WebTickRecord { row: move row })
+    let packet = std.Box.new(WebTickRecord {
+        owner: handle, epoch: gl[0].scene_epoch
+        linked: !gl[0].linked.is_empty(), row: move row
+    })
     match std.hot.try_box_new_shared<std.Box<WebTickRecord>>(move packet) {
         .Ok(key) => key
         .Err(_) => 0u64
@@ -68,7 +81,27 @@ pub fn pe_tick_calculate(job: u64, packet: u64) -> bool {
     defer { std.hot.box_put<std.Box<WebTickRecord>>(packet, move rb) }
     let sl = sb.view_of_mut()
     let rl = rb.view_of_mut()
-    sl[0u64].pending.calculate(mut rl[0u64].row)
+    calculate_row(mut sl[0], mut rl[0])
+}
+
+priv fn calculate_row(mut job: WebTickState, mut packet: WebTickRecord) -> bool {
+    if job.owner != packet.owner || job.epoch != packet.epoch ||
+        packet.linked == job.linked.is_empty() { return false }
+    if packet.linked {
+        let linked = std.mem.take(mut job.linked)
+        let updates = Vec.new<world.WorkerCheckpoint<pe_linked.ProgramState>>()
+        job.pending.calculate_with(mut packet.row,
+            { mut state, mut script, mut plugins, mut walk, move commands =>
+                let result = state.step_linked_shadow<WebGameplayModule, WebPluginSet, pe_linked.Program, pe_linked.ProgramState>(
+                    mut script, mut plugins, mut walk, commands.view_of(), mut linked[0], mut updates,
+                    { mut p => p.worker_state() })
+                (move commands, move result)
+            }, true, true)
+        job.linked = move linked
+        packet.updates = move updates
+    } else {
+        job.pending.calculate(mut packet.row)
+    }
     true
 }
 
@@ -78,16 +111,29 @@ pub fn pe_tick_publish(handle: u64, packet: u64) -> i32 {
     let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0i32 }
     defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
     let gl = gb.view_of_mut()
-    if !gl[0u64].can_predict() { return 0i32 }
-    let record = rb.take()
-    match gl[0u64].run.publish_row(move record.row) {
+    install_row(mut gl[0], handle, rb.take())
+}
+
+priv fn install_row(mut game: WebGameSession, handle: u64, move record: WebTickRecord) -> i32 {
+    if !game.can_predict() { return 0i32 }
+    if handle != record.owner || game.scene_epoch != record.epoch ||
+        record.linked == game.linked.is_empty() { return 0 }
+    match game.run.publish_row(move record.row) {
         .Ok(published) => {
             if !published { return 0i32 }
-            gl[0u64].sync_program()
-            gl[0u64].sync_sound_after_step(false)
+            if record.linked {
+                let .Ok(checkpoint) = try record.updates.pop() else {
+                    game.last_err = "linked step did not carry a program checkpoint"
+                    return -1
+                }
+                game.linked[0].accept_worker<pe_linked.Program, pe_linked.ProgramState>(
+                    move checkpoint, { mut p, move state => p.accept_worker_state(move state) })
+            }
+            if !game.run.module.typed { game.sync_program() }
+            game.sync_sound_after_step(false)
             1i32
         }
-        .Err(why) => { gl[0u64].last_err = move why; -1i32 }
+        .Err(why) => { game.last_err = move why; -1i32 }
     }
 }
 

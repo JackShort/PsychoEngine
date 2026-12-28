@@ -6,6 +6,8 @@ namespace world
 
 struct ActorUndo {
     active: bool = false
+    forward: bool = false
+    changed: Vec<u64> = []
     original: u64 = 0u64
     marked: Vec<bool> = []
     rows: Vec<(u64, SdkActor)> = []
@@ -20,12 +22,13 @@ fn SdkStore.begin_actor_edits(mut s: SdkStore) {
 /// Call before the first write to an existing SDK row, including writes to
 /// a binding or component inside it. Repeated writes in a tick cost one test.
 pub fn SdkStore.editing_actor(mut s: SdkStore, index: u64) {
-    if !s.undo.active || index >= s.undo.original || s.undo.layout is .Some(_) { return }
+    if (!s.undo.active && !s.undo.forward) || index >= s.undo.original || s.undo.layout is .Some(_) { return }
     if s.undo.marked.len() < s.undo.original {
         s.undo.marked = Vec.filled<bool>(s.undo.original, false)
     }
     if !s.undo.marked[index] {
-        s.undo.rows.push((index, s.actors[index].clone_actor()))
+        if s.undo.forward { s.undo.changed.push(index) }
+        else { s.undo.rows.push((index, s.actors[index].clone_actor())) }
         s.undo.marked[index] = true
     }
 }
@@ -41,6 +44,7 @@ priv fn ActorUndo.restore(mut undo: ActorUndo, mut actors: Vec<SdkActor>) {
 
 /// Capture the original order once, before removing or reordering actors.
 pub fn SdkStore.changing_layout(mut s: SdkStore) {
+    if s.undo.forward { s.cancel_shadow_edits(); return }
     if !s.undo.active || s.undo.layout is .Some(_) { return }
     let actors = s.actors.clone()
     s.undo.restore(mut actors)
@@ -74,4 +78,51 @@ fn SdkStore.follow_body(mut s: SdkStore, i: u64, at: [f32; 3], turn: [f32; 4]) {
     s.editing_actor(i)
     s.actors[i].translation = at
     s.actors[i].rotation = turn
+}
+
+/// Only a detached worker may send these rows. The immediate predecessor
+/// is owned by the publisher until it accepts the tick and current inputs.
+/// A saved state, seek point or new worker generation still stands alone.
+struct ActorDelta {
+    count: u64
+    rows: Vec<ChangedActor>
+}
+
+fn SdkStore.begin_shadow_edits(mut s: SdkStore) {
+    s.undo.forward = true
+    s.undo.original = s.actors.len()
+}
+
+priv fn SdkStore.cancel_shadow_edits(mut s: SdkStore) {
+    for i in 0u64..s.undo.changed.len() { s.undo.marked[s.undo.changed[i]] = false }
+    s.undo.changed.clear()
+    s.undo.forward = false
+}
+
+fn SdkStore.take_shadow_edits(mut s: SdkStore) -> Option<ActorDelta> {
+    if !s.undo.forward { return .None }
+    if s.actors.len() != s.undo.original {
+        s.cancel_shadow_edits()
+        return .None
+    }
+    let rows = Vec.with_capacity<ChangedActor>(s.undo.changed.len())
+    for i in 0u64..s.undo.changed.len() {
+        let index = s.undo.changed[i]
+        rows.push(ChangedActor { index, value: s.actors[index].clone_actor() })
+    }
+    s.cancel_shadow_edits()
+    .Some(ActorDelta { count: s.actors.len(), rows: move rows })
+}
+
+/// Only called after the owner has validated the row. An incompatible
+/// predecessor requires another generation, with no changes to this one.
+fn ActorDelta.fits(d: ActorDelta, s: SdkStore, old: SdkStore) -> bool {
+    old.actors.len() == d.count && s.actors.is_empty()
+}
+
+fn SdkStore.accept_shadow_edits(mut s: SdkStore, mut old: SdkStore, move delta: ActorDelta) -> bool {
+    if !delta.fits(s, old) { return false }
+    std.mem.swap(mut s.actors, mut old.actors)
+    for row in move delta.rows { s.actors[row.index] = move row.value }
+    true
 }

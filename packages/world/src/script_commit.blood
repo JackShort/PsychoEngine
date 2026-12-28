@@ -138,6 +138,8 @@ pub struct ScriptCommit {
     finished: bool
     /// Components came or went.
     changed: bool
+    /// A write may replace data without changing the component names.
+    rewrote: bool = false
     data: std.bytes.Bytes
     log: Vec<SimEvent>
     results: Vec<KeptResult>
@@ -178,6 +180,7 @@ priv fn ScriptCommit.clear(mut c: ScriptCommit, tick: u32) {
     for i in 0u64..c.puts.len() { if c.puts[i].len() > 0u64 { c.puts[i] = "" } }
     c.finished = false
     c.changed = false
+    c.rewrote = false
     c.data = std.bytes.Bytes.new()
     c.log = []
     c.results = []
@@ -686,7 +689,7 @@ priv fn ScriptCommit.component(mut c: ScriptCommit, plan: ScriptPlan, mut store:
     c.reserve(plan, actor, place * 2u32, "data:${k}")?
     let i = actor.to_u64()
     let id = plan.actors[i].id.clone()
-    if r.op != pe.OP_WRITE { c.changed = true }
+    if r.op == pe.OP_WRITE { c.rewrote = true } else { c.changed = true }
     let there = store.components[i].contains(k)
     if (r.op == pe.OP_ADD) == there { fail script_fault("${id}.${k} cannot ${pe.op_name(r.op)} in its current state") }
     if r.op == pe.OP_REMOVE {
@@ -1054,6 +1057,9 @@ fn read_plugin_call(v: std.json.Value) -> Result<PluginCall, str> {
 
 /// Whether the rows of the actors are out of date.
 fn ScriptCommit.reshaped(c: ScriptCommit) -> bool { c.changed || c.born.len() > 0u64 || c.gone.len() > 0u64 }
+/// Data writes, births and retirements all affect a worker checkpoint.
+/// A transform, material or other engine field lives in the world rows.
+fn ScriptCommit.wrote_actors(c: ScriptCommit) -> bool { c.rewrote || c.reshaped() }
 /// The actors that came into the world and stayed.
 fn ScriptCommit.births(c: ScriptCommit) -> Vec<u32> { [a for a in c.born if !c.retired[a.to_u64()]] }
 

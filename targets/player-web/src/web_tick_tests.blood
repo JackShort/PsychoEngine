@@ -237,3 +237,31 @@ test "Replacing one replay command invalidates a pending tick even if the count 
     assert pe_game_tick(gh) == 1u32
     assert pe_game_close(gh)
 }
+
+test "A detached world cannot install a row in another session or revision" {
+    let text: [u8] = WORKER_WORLD
+    let a = pe_game_open(text, [])
+    let b = pe_game_open(text, [])
+    let job = pe_tick_begin(a)
+    let wrong = pe_tick_record(b, 1)
+    assert job != 0 && wrong != 0 && a != b
+    assert !pe_tick_calculate(job, wrong)
+    pe_tick_drop(wrong)
+    let row = pe_tick_record(a, 1)
+    assert pe_tick_calculate(job, row)
+    assert pe_tick_publish(b, row) == 0
+    assert pe_game_tick(a) == 0 && pe_game_tick(b) == 0
+    pe_tick_close(job)
+    let next = pe_tick_begin(a)
+    let late = pe_tick_record(a, 1)
+    assert pe_tick_calculate(next, late)
+    let .Some(boxed) = std.hot.try_box_take<std.Box<WebGameSession>>(a) else { assert false; return }
+    let states = boxed.view_of_mut()
+    states[0].scene_epoch += 1
+    std.hot.box_put<std.Box<WebGameSession>>(a, move boxed)
+    assert pe_tick_publish(a, late) == 0
+    assert pe_game_tick(a) == 0
+    pe_tick_close(next)
+    assert pe_game_close(a)
+    assert pe_game_close(b)
+}

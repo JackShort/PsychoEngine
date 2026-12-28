@@ -302,6 +302,17 @@ pub trait PluginSet {
     /// membership. Sets or compiled modules that access body definitions
     /// directly retain the independent full rollback table by default.
     fn tracks_body_writes(_s: Self) -> bool { false }
+    /// Allow sparse publication only for material edits routed through the
+    /// runtime API. Direct writes and removals need independent full maps.
+    fn tracks_material_writes(_s: Self) -> bool { false }
+    /// Opt in only if mesh acceleration data is immutable once built.
+    /// Replace geometry through the physics API so a new tree accompanies it.
+    /// Other plugins retain full trees, even if they track SDK actor edits.
+    fn tracks_mesh_trees(_s: Self) -> bool { false }
+
+    /// Can lend an immutable, non-streamed WalkGround for a linked tick.
+    /// A custom plugin set may replace the ground and must opt in explicitly.
+    fn retains_fixed_walk(_s: Self) -> bool { false }
     /// The set with the states that this game starts with, or everything that keeps it from
     /// starting. `like` only says which set is meant. Its states count for nothing.
     fn start(like: Self, project: Project, seed: u32, terrain: Terrain) -> Result<Self, Vec<Issue>>
@@ -332,6 +343,18 @@ pub trait PluginSet {
     /// Immutable tables can be lent to a restored checkpoint. A set with
     /// mutable tables (e.g. navigation repairs) must retain those in its copy.
     fn copy_for_checkpoint(s: Self) -> Self { Self.copy_without_tables(s) }
+
+    /// Called only on the private linked worker before consecutive steps.
+    /// A plugin may track private table mutations until copy_for_next.
+    fn begin_shadow_tables(mut _s: Self) {}
+
+    /// This receipt is usable only after acceptance by its exact predecessor.
+    /// A set that did not track changes must keep a complete checkpoint.
+    fn copy_for_next(s: Self) -> Self { Self.copy_for_checkpoint(s) }
+
+    /// Check a forward receipt before moving any of the owner's rows.
+    /// Ordinary checkpoints retain all mutable tables and require no check.
+    fn shadow_tables_fit(_s: Self, _owner: Self) -> bool { true }
 
     /// `take_tables` of every plugin
     fn move_tables(mut _s: Self, mut _from: Self) {}
@@ -635,6 +658,7 @@ impl PluginServices for NoPlugins {}
 impl PluginSet for NoPlugins {
     fn tracks_actor_writes(_s: NoPlugins) -> bool { true }
     fn tracks_body_writes(_s: NoPlugins) -> bool { true }
+    fn tracks_material_writes(_s: NoPlugins) -> bool { true }
     fn start(_like: NoPlugins, project: Project, _seed: u32, _terrain: Terrain) -> Result<NoPlugins, Vec<Issue>> {
         let issues = Vec.new<Issue>()
         let _ = PluginRoll.new().order(project, mut issues)

@@ -338,3 +338,158 @@ test "compact body motion restores sparse attachments and clears expired details
     assert saved.entries[lift].lift is .Some(v) && v.to_bits() == (-0.0f32).to_bits()
     assert saved.entries[lift].pose.movement is .Some(m) && m.stepped
 }
+
+/// Full scalar results include section, distance, contact point and normal.
+priv fn row_samples(p: Physics) -> str {
+    let out = "".clone()
+    for i in 0u64..8u64 {
+        let f = QueryFilter.default()
+        f.terrain = false
+        let ask: PhysicsQuery = .Ray {
+            origin: [i.to_f32() * 2.0f32 + 0.42f32, 6.0f32, 0.3f32]
+            direction: [0.0f32, -1.0f32, 0.0f32], distance: 9.0f32, filter: f
+        }
+        let .Ok(hits) = p.query(Terrain.default(), ask) else { return "error" }
+        out.push(hits_json(hits))
+    }
+    out
+}
+
+test "linked mesh handoff moves unchanged trees only after publication" {
+    let old = Physics.default()
+    assert old.insert("row", brick_row(7u64, [], 1.0f32), HOUSE_PLACE, HOUSE_TURN) is .Ok(_)
+    let serial = old.clone_physics()
+    let shadow = old.clone_physics()
+    let before = row_samples(old)
+    shadow.begin_mesh_step(true)
+    let stale = shadow.copy_physics(true, false, true)
+    assert stale.pending_meshes.len() == 1u64 && stale.entries[0].built is .None
+    assert row_samples(old) == before && before != "error"
+    let first = shadow.copy_physics(true, false, true)
+    let second = shadow.copy_physics(true, false, true)
+    assert shadow.entries[0].built is .Tree { .. }
+    first.receive_meshes(mut old)
+    assert old.entries[0].built is .None && first.pending_meshes.is_empty()
+    assert row_samples(first) == before
+    second.receive_meshes(mut first)
+    assert first.entries[0].built is .None
+    assert second.entries[0].built is .Tree { .. } && row_samples(second) == before
+    assert row_samples(shadow) == row_samples(serial) && serial.snapshot_json() == second.snapshot_json()
+    let rollback = second.copy_physics(false)
+    assert rollback.entries[0].built is .None && rollback.pending_meshes.is_empty()
+    rollback.rebuild_shapes()
+    assert row_samples(rollback) == before
+}
+
+test "linked mesh handoff follows changed shapes, section numbers, removals and body insertion order" {
+    let old = Physics.default()
+    assert old.insert("row", brick_row(7u64, [], 1.0f32), HOUSE_PLACE, HOUSE_TURN) is .Ok(_)
+    let shadow = old.clone_physics()
+    for step in 0u64..6u64 {
+        let before = row_samples(old)
+        shadow.begin_mesh_step(true)
+        if step == 0u64 {
+            assert shadow.replace_own_solids(row_remains("row", brick_row(7u64, [3u64], 1.0f32))) is .Ok(_)
+        } else if step == 1u64 {
+            let changed = brick_row(7u64, [3u64], 1.0f32)
+            for i in 0u64..12u64 { changed.triangle_sections[i] = 3u16 }
+            assert shadow.replace_own_solids(row_remains("row", move changed)) is .Ok(_)
+        } else if step == 2u64 {
+            assert shadow.insert("first", brick_row(2u64, [], 2.0f32), HOUSE_PLACE, HOUSE_TURN) is .Ok(_)
+        } else if step == 3u64 {
+            assert shadow.remove("first") is .Ok(_)
+        } else if step == 4u64 {
+            // Changing just one corner table must invalidate reuse even when
+            // the other body metadata and all face indices still agree.
+            let changed = brick_row(7u64, [3u64], 1.5f32)
+            for i in 0u64..12u64 { changed.triangle_sections[i] = 3u16 }
+            let tree = Built.of_body(changed)
+            shadow.entries[0].body = move changed
+            shadow.entries[0].built = move tree
+        } else {
+            assert shadow.apply("row", .Teleport { translation: [0.0f32, 2.0f32, 0.0f32], rotation: HOUSE_TURN }) is .Ok(_)
+        }
+        let pending = shadow.copy_physics(true, false, true)
+        if step == 0u64 || step == 1u64 || step == 4u64 {
+            // The worker already built the changed tree. The renderer
+            // must receive it at once, without repeating the work.
+            assert pending.pending_meshes.is_empty() && pending.entries[0].built is .Tree { .. }
+        } else { assert pending.pending_meshes.len() == 1u64 }
+        let expected = row_samples(shadow)
+        assert expected != "error" && expected != before
+        pending.receive_meshes(mut old)
+        assert pending.pending_meshes.is_empty() && pending.snapshot_json() == shadow.snapshot_json()
+        assert row_samples(pending) == expected
+        for i in 0u64..pending.entries.len() {
+            let .Tree { tree: actual } = pending.entries[i].built else { assert false; return }
+            let .Tree { tree: master } = shadow.entries[i].built else { assert false; return }
+            assert tree_difference(actual, master) == ""
+        }
+        old = move pending
+    }
+}
+
+test "linked mesh handoff requires the tree contract and tolerates a missing predecessor" {
+    let shadow = Physics.default()
+    assert shadow.insert("row", brick_row(7u64, [], 1.0f32), HOUSE_PLACE, HOUSE_TURN) is .Ok(_)
+    let expected = row_samples(shadow)
+    assert !PluginSet.tracks_mesh_trees(NoPlugins {})
+    shadow.begin_mesh_step(true)
+    let pending = shadow.copy_physics(true, false, true)
+    assert pending.pending_meshes.len() == 1u64
+    let unrelated = Physics.default()
+    assert unrelated.insert("other", brick_row(2u64, [], 3.0f32), HOUSE_PLACE, HOUSE_TURN) is .Ok(_)
+    pending.receive_meshes(mut unrelated)
+    assert unrelated.entries[0].built is .Tree { .. } && row_samples(pending) == expected
+    let saved = shadow.clone_physics()
+    let saved_copy = saved.copy_physics(true, false, true)
+    assert saved_copy.pending_meshes.is_empty() && row_samples(saved_copy) == expected
+    shadow.begin_mesh_step(false)
+    let full = shadow.copy_physics(true, false, true)
+    assert full.pending_meshes.is_empty() && row_samples(full) == expected
+}
+
+test "cached solids rebase all faces and corners and still compare complete geometry" {
+    let w = Physics.default()
+    assert w.insert("row", brick_row(1u64, [], 1.0f32), HOUSE_PLACE, HOUSE_TURN) is .Ok(_)
+    for pass in 0u64..8u64 {
+        // Reinsert the same sections at other bases, including a run
+        // preceded by a section that moved to the head of the mesh.
+        let next = if pass % 2u64 == 0u64 {
+            brick_row(8u64, [0u64, 3u64], 1.0f32)
+        } else { brick_row(8u64, [1u64, 2u64, 5u64], 1.0f32) }
+        if pass == 2u64 || pass == 4u64 {
+            // Deliberately preserve the key's first and last corners and
+            // face count. A cache collision must not reuse stale geometry.
+            let shape = std.mem.replace(mut next.shape, Shape.Sphere { radius: 0.5f32 })
+            let .Mesh { vertices, triangles } = move shape else { assert false; return }
+            if pass == 2u64 { vertices[2u64][1u64] += 0.125f32 }
+            if pass == 4u64 {
+                let f = triangles[3u64]
+                triangles[3u64] = [f[1u64], f[2u64], f[0u64]]
+            }
+            next.shape = .Mesh { vertices: move vertices, triangles: move triangles }
+        }
+        let fresh = Physics.default()
+        assert fresh.insert("row", next.clone_body(), HOUSE_PLACE, HOUSE_TURN) is .Ok(_)
+        assert w.replace_own_solids(row_remains("row", move next)) is .Ok(_)
+        let .Tree { tree: kept } = w.entries[0u64].built else { assert false; return }
+        let .Tree { tree: made } = fresh.entries[0u64].built else { assert false; return }
+        assert tree_difference(kept, made) == ""
+        for i in 0u64..8u64 {
+            let ask: PhysicsQuery = .Ray {
+                origin: [i.to_f32() * 2.0f32 + 0.3f32, 5.0f32, 0.4f32]
+                direction: [0.0f32, -1.0f32, 0.0f32], distance: 9.0f32, filter: QueryFilter.default()
+            }
+            let .Ok(a) = w.query(Terrain.default(), ask) else { assert false; return }
+            let .Ok(b) = fresh.query(Terrain.default(), ask) else { assert false; return }
+            assert a.len() == b.len()
+            for j in 0u64..a.len() {
+                assert a[j].id == b[j].id && a[j].section == b[j].section && a[j].triangle == b[j].triangle
+                assert a[j].point == b[j].point && a[j].normal == b[j].normal
+                assert a[j].distance.to_bits() == b[j].distance.to_bits()
+                assert a[j].fraction.to_bits() == b[j].fraction.to_bits()
+            }
+        }
+    }
+}

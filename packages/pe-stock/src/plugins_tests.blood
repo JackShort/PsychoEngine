@@ -1,0 +1,61 @@
+namespace pe_stock
+
+test "linked navigator borrows only a clean consecutive desktop table" {
+    let game = r#"{"schema":1,"id":"pier","name":"Pier","scene":"main","seed":17,"tickLimit":600,"rules":"game","environment":{"waterY":-2},"terrain":{"form":"flat"},"play":{"state":{},"controls":{},"navigation":{"bounds":[-6,-4,6,4],"cell":0.5,"rebakePerTick":1}}}"#
+    let scene = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"cam","components":{"Transform":{"translation":[0,6,10]},"Camera":{"target":[0,0,0],"fov":50}}},
+        {"id":"pier","name":"pier","components":{"Transform":{"translation":[0,1,0]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[1.0,1.0,1.0]}}}}
+    ]}"#
+    let texts = world.ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene)
+    let _ = texts.scripts.insert("game", "")
+    let reading = world.read_project(texts)
+    assert reading.issues.is_empty()
+    let .Ok(run) = world.Run.start_with(reading.project, "", world.StillModule.new(), DesktopPluginSet.new(), 17u32) else { assert false; return }
+    assert run.step_n(2u32) is .Ok(_)
+    let old = world.PluginSet.duplicate(run.plugins)
+    let worker = world.PluginSet.duplicate(run.plugins)
+    let unarmed = world.PluginSet.copy_for_next(worker)
+    assert world.PluginServices.current_walk(unarmed) is .Some(_)
+    world.PluginSet.begin_shadow_tables(mut worker)
+    let checkpoint = world.PluginSet.copy_for_checkpoint(worker)
+    let duplicate = world.PluginSet.duplicate(worker)
+    let rejected = world.PluginSet.copy_for_next(worker)
+    assert world.PluginServices.current_walk(checkpoint) is .Some(_)
+    assert world.PluginServices.current_walk(duplicate) is .Some(_)
+    assert world.PluginServices.current_walk(rejected) is .None
+    assert world.PluginServices.current_walk(old) is .Some(_)
+    let accepted = world.PluginSet.copy_for_next(worker)
+    assert world.PluginSet.shadow_tables_fit(accepted, old)
+    assert !world.PluginSet.shadow_tables_fit(accepted, DesktopPluginSet.new())
+    let stale = world.PluginSet.duplicate(old)
+    let .Some(nav) = stale.slots[0u64].navigation.take() else { assert false; return }
+    let .Some(k) = nav.keeper.take() else { assert false; return }
+    k.repair.epoch += 1u32
+    nav.keeper = .Some(move k)
+    stale.slots[0u64].navigation = .Some(move nav)
+    assert !world.PluginSet.shadow_tables_fit(accepted, stale)
+    assert world.PluginSet.shadow_tables_fit(checkpoint, stale)
+    assert world.PluginServices.current_walk(stale) is .Some(_)
+    world.PluginSet.move_tables(mut accepted, mut old)
+    assert world.PluginSet.shadow_tables_fit(accepted, old)
+    assert world.PluginServices.current_walk(old) is .None
+    assert world.PluginServices.current_walk(accepted) is .Some(_)
+    // A repair touches just one column. Its frontier must survive publication.
+    world.PluginSet.begin_shadow_tables(mut worker)
+    let physics = run.state.play.physics.clone_physics()
+    assert physics.apply("pier", .Enabled { enabled: false }) is .Ok(_)
+    let poses = world.Poses.new()
+    let at = world.PluginTick.at(3u32, 17u32, -2.0f32)
+    assert world.PluginSet.command(mut worker, "navigation", "repair", "{}", at, run.state.play.terrain, mut physics, mut poses) is .Ok(_)
+    let changed = world.PluginSet.copy_for_next(worker)
+    let .Some(current) = world.PluginServices.current_walk(worker) else { assert false; return }
+    let n = current.keeper.repair.pending()
+    assert n > 0u64
+    world.PluginSet.move_tables(mut changed, mut accepted)
+    let .Some(received) = world.PluginServices.current_walk(changed) else { assert false; return }
+    assert current.keeper.mesh().revision == received.keeper.mesh().revision
+    assert received.keeper.repair.pending() == n
+    let .Some(unchanged) = world.PluginServices.current_walk(checkpoint) else { assert false; return }
+    assert unchanged.keeper.repair.pending() == 0u64
+}

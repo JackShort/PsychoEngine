@@ -312,3 +312,50 @@ test "a set of numbers gives the lowest first" {
     s.put(3u64)
     assert s.pop() == .Some(3u64)
 }
+
+test "linked navigator notices changed lookup hints and keeps partial mesh repairs" {
+    let t = NavTerrain.flat_dry()
+    let p = NavPhysics.new()
+    p.insert("wall", NavBody.default_static_box([0.8f32, 1.0f32, 0.8f32]), [0.0f32, 1.0f32, 0.0f32], UNIT_QUAT)?
+    let c = WalkConfig.from_json_value(std.json.decode<std.json.Value>(r#"{"bounds":[-5,-4,5,4],"cell":0.5,"rebakePerTick":1}"#)?)?
+    let k = MeshKeeper.new(NavMesh.bake(c, t, -2.0f32, p)?)
+    assert !k.unchanged_since_step()
+    // First contact establishes known, but leaves the mesh unchanged.
+    k.begin_shadow_step()
+    k.step(t, p, still(t), 1u32)?
+    assert !k.unchanged_since_step() && k.repair.epoch == 0u32
+    k.begin_shadow_step()
+    k.step(t, p, still(t), 2u32)?
+    assert k.unchanged_since_step()
+    // An unrelated moving body slots in before the wall. The next lookup
+    // needs a different place even though no floor changed.
+    let actor = NavBody.default_static_box([0.1f32, 0.1f32, 0.1f32])
+    actor.kind = .Kinematic
+    p.insert("actor", actor, [-3.0f32, 1.0f32, 0.0f32], UNIT_QUAT)?
+    k.begin_shadow_step()
+    k.step(t, p, still(t), 3u32)?
+    assert !k.unchanged_since_step() && k.repair.epoch == 0u32
+    k.step(t, p, still(t), 3u32)?
+    assert !k.unchanged_since_step()
+    k.begin_shadow_step()
+    k.step(t, p, still(t), 4u32)?
+    assert k.unchanged_since_step()
+    p.apply("wall", .Teleport { translation: [1.5f32, 1.0f32, 0.0f32], rotation: UNIT_QUAT })?
+    k.begin_shadow_step()
+    k.step(t, p, still(t), 5u32)?
+    assert !k.unchanged_since_step() && k.repair.busy()
+    let tick = 5u32
+    for _ in 0u32..1000u32 {
+        if !k.repair.busy() { break }
+        tick += 1u32
+        k.begin_shadow_step()
+        k.step(t, p, still(t), tick)?
+        assert !k.unchanged_since_step()
+    }
+    assert !k.repair.busy() && differs(k.mesh, NavMesh.bake(c, t, -2.0f32, p)?) == ""
+    k.begin_shadow_step()
+    k.step(t, p, still(t), tick + 1u32)?
+    assert k.unchanged_since_step()
+    let fresh = MeshKeeper.new(k.mesh.clone_mesh())
+    assert !fresh.unchanged_since_step()
+}

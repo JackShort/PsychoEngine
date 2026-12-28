@@ -51,6 +51,9 @@ struct MovedBody {
 
 /// How far the repair of one mesh has come
 pub struct MeshRepair {
+    // Only a private linked step sets this. Repair work and changes to
+    // the body's lookup hints both prevent lending the preceding keeper.
+    predecessor: bool = false
     /// Counts the ticks in which the mesh changed; 0 is the bake
     pub epoch: u32
     pub jobs: u32
@@ -137,6 +140,18 @@ pub fn MeshKeeper.new(move bake: NavMesh) -> MeshKeeper {
 @deterministic
 pub fn MeshKeeper.mesh(k: MeshKeeper) -> view NavMesh { k.mesh }
 
+/// Mark a keeper on the private shadow of a consecutive worker step.
+/// A replacement starts unmarked, even if its baked revision is identical.
+@deterministic
+pub fn MeshKeeper.begin_shadow_step(mut k: MeshKeeper) {
+    k.repair.predecessor = !k.repair.busy()
+}
+
+/// A forward-only receipt may take the immediately preceding keeper.
+/// Snapshots and ordinary checkpoints always own their own complete copy.
+@deterministic
+pub fn MeshKeeper.unchanged_since_step(k: MeshKeeper) -> bool { k.repair.predecessor }
+
 @deterministic
 pub fn MeshKeeper.step<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(mut k: MeshKeeper, terrain: G, physics: B, water: W, tick: u32) fails { NavError } {
     if k.mesh.config.rebake_per_tick == 0u64 || k.mesh.is_tiled { return }
@@ -161,6 +176,9 @@ fn MeshRepair.look<B: WalkBodies>(mut r: MeshRepair, physics: B) -> Vec<MovedBod
             while at < n && pe_codec.cmp_str_bytes(physics.name(at), r.bodies[i].id) is .Less { at += 1u64 }
             known = at < n && physics.name(at) == r.bodies[i].id
         }
+        // A new physics row can change lookup hints without moving
+        // a baked body or changing the mesh revision.
+        if r.bodies[i].place != at || r.bodies[i].known != known { r.predecessor = false }
         r.bodies[i].place = at
         r.bodies[i].known = known
         let now: Option<([f32; 3], [f32; 4])> = .None
@@ -172,6 +190,7 @@ fn MeshRepair.look<B: WalkBodies>(mut r: MeshRepair, physics: B) -> Vec<MovedBod
         }
         let was = r.bodies[i].now
         if now == was && shape == r.bodies[i].shape { continue }
+        r.predecessor = false
         let parts: Option<Vec<[[f32; 3]; 2]>> = .None
         if now == was && now is .Some(_) { parts = physics.reshaped(at, r.bodies[i].shape) }
         moved.push(MovedBody { body: i, was, parts })
@@ -193,6 +212,9 @@ fn MeshRepair.step<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterCo
     tick: u32,
     moved: [MovedBody],
 ) fails { NavError } {
+    // Includes partial progress and failed repairs, even when no layer
+    // changes enough to bump its epoch.
+    r.predecessor = false
     let (names, layers) = std.mem.replace(mut mesh.layers, pe_codec.SortedMap.new<NavLayer>()).into_parts()
     let stats: Vec<BakeStats> = []
     let touched: Vec<Vec<u32>> = []
