@@ -407,3 +407,35 @@ test "textures of twelve bits fit into the words of a row" {
     assert (r.refs[3u64] & 0xffu32) | (((r.custom[2u64] >> GLOW_SLOT_HIGH) & 0xfu32) << 8u32) == 2015u32
     assert l.demand.scores[500u64] > 0.0f32 && l.demand.clear_scores[500u64] > 0.0f32 && l.demand.clear_scores[2015u64] > 0.0f32
 }
+
+test "solid rows keep group and source order across overlapping passes" {
+    let groups = blank_rows(2u32)
+    groups.push(ActorGroup { index: 1u32, actors: [], lists: ActorLists.new(), props: CompactProps.new() })
+    for _ in 0u64..2u64 { groups[1u64].lists.objects.push(ObjectRow.none()) }
+    for g in 0u64..2u64 {
+        for k in 0u64..2u64 {
+            let value = 1u32 + g.to_u32() * 2u32 + k.to_u32()
+            groups[g].lists.objects[k].current[0u64][0u64] = value.to_f32()
+            groups[g].lists.objects[k].custom[3u64] = value
+        }
+    }
+    let out: Vec<ObjectRow> = [ObjectRow.none()]
+    let b = PieceBatch.new(true, true)
+    for pass in 0u64..3u64 {
+        let from = out.len()
+        for (group, row, distance) in [(1u32, 1u64, 9.0f32), (0u32, 1u64, 2.0f32), (1u32, 0u64, 4.0f32), (0u32, 1u64, 3.0f32)] {
+            b.pending.push(ListedPiece { start: 8u32, count: 12u32, distance, object: group_number(group, row) })
+        }
+        b.compile_solid(groups, mut out)
+        assert b.draws.len() == 1u64 && b.draws[0u64].from == from.to_u32() && b.draws[0u64].to == out.len().to_u32()
+        assert b.reach_start == from && b.reach.len() == 4u64 && b.boxed.len() == 4u64
+        assert out.len() == 1u64 + (pass + 1u64) * 4u64
+    }
+    assert out[0u64].custom[3u64] == 0u32
+    let expected = [2u32, 2u32, 3u32, 4u32]
+    for k in 1u64..out.len() {
+        let value = expected[(k - 1u64) % 4u64]
+        assert out[k].custom[3u64] == value
+        assert out[k].current[0u64][0u64] == value.to_f32()
+    }
+}
