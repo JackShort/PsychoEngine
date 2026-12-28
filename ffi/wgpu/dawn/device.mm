@@ -274,6 +274,8 @@ int pe_wgpu_context_adapter_info(Q id, CardInfo *out) {
     if (!c)
         return -1;
     *out = c->info;
+    // The high byte carries the granted color attachment budget. Match raw.blood.
+    out->features |= std::min<U>(c->limits.maxColorAttachmentBytesPerSample, 255u) << 24;
     return 0;
 }
 int pe_wgpu_context_limits(Q id, Capabilities *out) {
