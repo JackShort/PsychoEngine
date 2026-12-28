@@ -239,7 +239,7 @@ pub struct Run<M, P> {
     pub inputs: Tape
     pub events: Vec<SimEvent>
     pub receipts: Vec<Receipt>
-    pub cache: Vec<RunSnapshot<P>>
+    pub cache: Vec<SeekPoint<P>>
     pub program_epochs: Vec<ProgramEpoch<M, P>> = []
     pub interventions: Vec<Intervention> = []
     pub applied_interventions: u64 = 0u64
@@ -310,7 +310,7 @@ pub fn Run.with_plugins<M: GameplayModule, P: PluginSet>(
         inputs: Tape.new()
         events: move events
         receipts: Vec.new<Receipt>()
-        cache: Vec.new<RunSnapshot<P>>()
+        cache: Vec.new<SeekPoint<P>>()
         module: move module
         initial_module: move mod_copy
         plugins: move plugins
@@ -688,8 +688,7 @@ pub fn Run.seek_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storabl
             r.cache.truncate(r.cache.len() - 1u64)
         }
         if r.cache.len() > 0u64 && !r.module.recording_only() {
-            let sn = r.cache[r.cache.len() - 1u64].clone_snap()
-            let _ = r.restore_snapshot(sn)?
+            r.restore_cached(r.cache.len() - 1u64)?
         } else {
             r.state = r.initial.clone_state()
             r.module.drop_fork()
@@ -1068,7 +1067,7 @@ fn Run.commit_stepped<M: GameplayModule, P: PluginSet>(
                     r.cache.truncate(kept)
                 }
             }
-            r.cache.push(r.save_snapshot())
+            r.cache.push(r.cache_point())
             let pos = r.cache.len() - 1u64
             while pos > 0u64 && r.cache[pos - 1u64].state.tick > cur {
                 r.cache.swap(pos - 1u64, pos)
@@ -1158,6 +1157,17 @@ pub fn Run.save_snapshot<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> RunSn
 }
 
 pub fn Run.restore_snapshot<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, snap: RunSnapshot<P>) -> Result<str, str> {
+    let point = SeekPoint {
+        state: snap.state.clone_state(), actors: .None, opening_layout: false
+        plugins: PluginSet.duplicate(snap.plugins), rules: snap.rules.clone()
+        event_count: snap.event_count, receipt_count: snap.receipt_count
+        applied_interventions: snap.applied_interventions
+    }
+    r.install_point(move point)?
+    .Ok(r.digest())
+}
+
+fn Run.install_point<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move snap: SeekPoint<P>) -> Result<(), str> {
     if snap.state.play.history is .Some(history) && !history.fits(snap.state.tick) {
         return .Err("the births of particles do not fit the state")
     }
@@ -1166,10 +1176,11 @@ pub fn Run.restore_snapshot<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, s
         return .Err(e.message())
     }
     r.module = move restored_mod
-    r.state = snap.state.clone_state()
+    r.state = move snap.state
     r.applied_interventions = snap.applied_interventions
     r.state.play.poses.jumped()
-    r.go_back_to(snap.plugins)
+    PluginSet.move_tables(mut snap.plugins, mut r.plugins)
+    r.plugins = move snap.plugins
     r.paused_error = .None
     if snap.event_count < r.events.len() {
         let ev = Vec.with_capacity<SimEvent>(snap.event_count)
@@ -1186,7 +1197,7 @@ pub fn Run.restore_snapshot<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, s
         }
         r.receipts = move rc
     }
-    .Ok(r.digest())
+    .Ok(())
 }
 
 /// The plugins as they were at another tick of this run. Their tables stay.
@@ -1346,9 +1357,9 @@ pub fn Run.seek<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, target_tick: 
             r.cache.truncate(r.cache.len() - 1u64)
         }
         if r.cache.len() > 0u64 {
-            let sn = r.cache[r.cache.len() - 1u64].clone_snap()
-            r.rewind_program(.Some(sn.state.tick))
-            let _ = r.restore_snapshot(sn)?
+            let last = r.cache.len() - 1u64
+            r.rewind_program(.Some(r.cache[last].tick()))
+            r.restore_cached(last)?
         } else {
             r.state = r.initial.clone_state()
             r.module.drop_compiled_fork()

@@ -1,0 +1,119 @@
+/// Periodic seeks belong to one run and share its immutable opening. Unlike
+/// a public RunSnapshot, they never cross the save or recording boundary.
+namespace world
+
+/// Keep changed rows in actor order. A dense table has no dependency on the
+/// opening, including when streaming replaces or resizes the roster.
+struct ChangedActor {
+    index: u64
+    value: SdkActor
+}
+
+pub struct SeekPoint<P> {
+    state: SimState
+    actors: Option<Vec<ChangedActor>>
+    opening_layout: bool
+    plugins: P
+    rules: str
+    event_count: u64
+    receipt_count: u64
+    applied_interventions: u64
+}
+
+pub fn SeekPoint.tick<P>(point: SeekPoint<P>) -> u32 { point.state.tick }
+
+/// Compare the backing state, even fields that the presentation and the
+/// public report omit. A negative zero also has to survive a round trip.
+priv fn same_cached_actor(a: SdkActor, b: SdkActor) -> bool {
+    if a.generation != b.generation || a.active != b.active || a.visible != b.visible ||
+        a.id != b.id || a.pool != b.pool || a.bindings.len() != b.bindings.len() { return false }
+    for i in 0u64..3u64 {
+        if a.translation[i].to_bits() != b.translation[i].to_bits() ||
+            a.scale[i].to_bits() != b.scale[i].to_bits() { return false }
+    }
+    for i in 0u64..4u64 {
+        if a.rotation[i].to_bits() != b.rotation[i].to_bits() { return false }
+    }
+    for i in 0u64..a.bindings.len() {
+        let x = a.bindings[i]
+        let y = b.bindings[i]
+        if x.name != y.name || x.module != y.module || x.params_json != y.params_json ||
+            x.state_json != y.state_json || x.initial_state_json != y.initial_state_json { return false }
+    }
+    same_strings(a.components, b.components)
+}
+
+priv fn actor_changes(now: SdkStore, opening: SdkStore) -> Option<Vec<ChangedActor>> {
+    let count = now.actors.len()
+    if count < 64u64 || count != opening.actors.len() { return .None }
+    // Inspect the current rows, including direct plugin writes and edits
+    // outside a tick. Do not depend on the tick undo journal being active.
+    let changed = Vec.new<u64>()
+    for i in 0u64..count {
+        if !same_cached_actor(now.actors[i], opening.actors[i]) {
+            if changed.len() >= count / 4u64 { return .None }
+            changed.push(i)
+        }
+    }
+    let rows = Vec.with_capacity<ChangedActor>(changed.len())
+    for i in changed { rows.push(ChangedActor { index: i, value: now.actors[i].clone() }) }
+    .Some(move rows)
+}
+
+/// An actor's sorted name, number, slot and generation are independent of
+/// its current pose. Moving a body need not copy all four index arrays.
+priv fn same_pose_layout(now: Poses, opening: Poses) -> bool {
+    if now.names.len() < 64u64 || now.names.len() != opening.names.len() ||
+        now.places.len() != opening.places.len() || now.lives.len() != opening.lives.len() { return false }
+    for i in 0u64..now.places.len() { if now.places[i] != opening.places[i] { return false } }
+    for i in 0u64..now.lives.len() { if now.lives[i] != opening.lives[i] { return false } }
+    for i in 0u64..now.names.len() {
+        if now.names.key_at(i) != opening.names.key_at(i) ||
+            now.names.val_at_view(i) != opening.names.val_at_view(i) { return false }
+    }
+    true
+}
+
+pub fn Run.cache_point<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> SeekPoint<P> {
+    let actors = actor_changes(r.state.play.sdk, r.initial.play.sdk)
+    let layout = same_pose_layout(r.state.play.poses, r.initial.play.poses)
+    let state = r.state.checkpoint_copy(actors is .Some(_), layout)
+    state.play.metrics = RuntimeMetrics.empty()
+    SeekPoint {
+        state: move state, actors: move actors, opening_layout: layout,
+        plugins: PluginSet.copy_for_checkpoint(r.plugins)
+        rules: r.module.snapshot_state_json()
+        event_count: r.events.len(), receipt_count: r.receipts.len()
+        applied_interventions: r.applied_interventions
+    }
+}
+
+/// Used only by forks with the same opening. The copy still owns its changed
+/// rows, so eviction of any other checkpoint is independent of this one.
+pub fn SeekPoint.clone_point<P: PluginSet>(sn: SeekPoint<P>) -> SeekPoint<P> {
+    SeekPoint {
+        state: sn.state.clone_state(), actors: sn.actors.clone(), opening_layout: sn.opening_layout
+        plugins: PluginSet.duplicate(sn.plugins), rules: sn.rules.clone()
+        event_count: sn.event_count, receipt_count: sn.receipt_count
+        applied_interventions: sn.applied_interventions
+    }
+}
+
+pub fn Run.restore_cached<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, index: u64) -> Result<(), str> {
+    if index >= r.cache.len() { return .Err("no cached checkpoint at that index") }
+    let point = r.cache[index].clone_point()
+    if point.actors.take() is .Some(changes) {
+        let rows = r.initial.play.sdk.actors.clone()
+        for change in move changes {
+            if change.index >= rows.len() { return .Err("checkpoint does not fit the opening actors") }
+            rows[change.index] = move change.value
+        }
+        point.state.play.sdk.actors = move rows
+    }
+    if point.opening_layout {
+        point.state.play.poses.names = r.initial.play.poses.names.clone_map()
+        point.state.play.poses.places = r.initial.play.poses.places.clone()
+        point.state.play.poses.lives = r.initial.play.poses.lives.clone()
+    }
+    r.install_point(move point)
+}
