@@ -63,3 +63,60 @@ test "animated gas stationary loop has no drift" {
     }
     assert GasMotion.fit(c).velocity.to_array() == [0.0f32; 3]
 }
+
+priv fn gas_test_clip() -> world.GasClip {
+    world.GasClip {
+        info: world.GasInfo {
+            edge: 8u32, frames: 3u32, origin: [-2.0f32, 0.0f32, -2.0f32], extent: 4.0f32
+            seconds: 2.0f32, ease: 1.0f32, looped: false, extinction: 2.0f32, emission: 6.0f32, smoke: [0.25f32; 3]
+        }
+        voxels: Vec.filled<u8>(6144u64, 0u8)
+    }
+}
+
+test "gas atlas padding, dimensions and instance ABI" {
+    assert std.mem.size_of<GasRow>() == 240u64
+    assert gas_atlas_shape(32u32, 32u32, 256u32) == .Ok([4u32, 4u32, 2u32])
+    assert gas_atlas_shape(48u32, 64u32, 256u32) == .Ok([4u32; 3])
+    assert gas_atlas_shape(48u32, 64u32, 160u32) is .Err(_)
+    assert gas_atlas_shape(48u32, 1u32, 32u32) is .Err(_)
+    assert gas_tile_offset([4u32, 4u32], 32u32, 31u32) == [96u32, 96u32, 32u32]
+    let text = gas_text()?
+    for entry in ["gas_vertex(", "gas_vertex_layer(", "gas_scene(", "gas_layer(", "gas_lamps(", "gas_haze("] {
+        assert std.text.contains(text, "fn ${entry}")
+    }
+}
+
+test "gas upload packs actor clock, tint, fade, emission and source transforms" {
+    let clip = gas_test_clip()
+    clip.info.heat = .Some([500.0f32, 1650.0f32])
+    for i in 0u64..3u64 { clip.voxels[4u64 * (i * 512u64 + 219u64)] = 100u8 }
+    let k = Keeper.new(64u32, 64u32, 1u64 << 20u64)
+    let atlas = GasAtlas.new(mut k, move clip, [3u32, 1u32, 1u32])?
+    assert atlas.occupied[0u64] == atlas.occupied[1u64] && atlas.occupied[1u64] == atlas.occupied[2u64]
+    let eye = pe_math.vec3(0.0f32, 2.0f32, 6.0f32)
+    let lens = Lens { eye, target: pe_math.vec3(0.0f32, 2.0f32, -4.0f32), near: 0.1f32, far: 200.0f32, width: 64u32, height: 64u32 }
+    let sight = lens.sight()
+    let view = AirView { eye, clip: sight.clip, px: sight.pixels, compact: false }
+    let src = GasSource {
+        id: "fire", gas: world.Gas { actor_clock: true, asset: "clip", fire: 2.0f32, density: 0.5f32, fade: [1.0f32, 0.0f32] }
+        pose: GasPose { seconds: 0.5f32, tint: [0.5f32, 0.25f32, 0.125f32], opacity: 0.75f32, emission: 3.0f32, sort_offset: 2.0f32 }
+        animated: true, atlas: 0u64
+    }
+    let shift = pe_math.vec3(200.0f32, 0.0f32, 0.0f32)
+    let .Some((distance, row)) = src.row(atlas, view, shift, 3.0f32) else { assert false; return }
+    assert distance == eye.length() + 2.0f32
+    assert row.first == [0.0f32, 0.0f32, 0.0f32, 8.0f32] && row.second == [8.0f32, 0.0f32, 0.0f32, 0.5f32]
+    assert row.smoke == [0.125f32, 0.0625f32, 0.03125f32, 0.375f32]
+    assert row.warm == [3.0f32, 1.5f32, 0.75f32, 1.0f32] && row.curve[0u64] == 1.0f32
+    assert row.u == [0.25f32, 0.0f32, 0.0f32, 0.5f32]
+    src.pose.visible = false
+    assert src.row(atlas, view, shift, 0.5f32) is .None
+    src.pose.visible = true
+    src.pose.scale[2u64] = 0.0f32
+    assert src.row(atlas, view, shift, 0.5f32) is .None
+    src.pose.scale[2u64] = 1.0f32
+    src.animated = false
+    assert src.row(atlas, view, shift, 0.5f32) is .None
+    assert src.row(atlas, view, pe_math.Vec3.zero(), 0.5f32) is .Some(_)
+}

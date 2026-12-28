@@ -1,0 +1,219 @@
+/// Hold the same scene as the Rust gas regression at camera entry, behind
+/// an opaque slab, beyond the volume and on an empty frame of the clip.
+/// There is no emitter, film or custom game material in this test.
+namespace pe.ffi.wgpu
+
+priv fn gas_fixture() -> world.GasClip {
+    let info = world.GasInfo {
+        edge: 8u32, frames: 2u32, origin: [-2.0f32, 0.0f32, -2.0f32], extent: 4.0f32
+        seconds: 2.0f32, ease: 1.0f32, looped: true, extinction: 2.0f32, emission: 6.0f32, smoke: [0.24f32; 3]
+    }
+    let voxels = Vec.filled<u8>(4096u64, 0u8)
+    for z in 1u64..7u64 {
+        for y in 1u64..7u64 {
+            for x in 1u64..7u64 {
+                let at = 4u64 * (x + 8u64 * y + 64u64 * z)
+                voxels[at] = 180u8
+                voxels[at + 2u64] = 255u8
+            }
+        }
+    }
+    world.GasClip { info: move info, voxels: move voxels }
+}
+
+priv fn gas_project() -> world.Project {
+    let e = world.Entity.new("fire", "Fire")
+    e.gas = .Some(world.Gas { asset: "flame", actor_clock: true })
+    e.driver = .Some(world.Driver {})
+    let scene = world.SceneData.new("main")
+    scene.entities.push(move e)
+    let p = world.Project.new(world.Game.default("volume", "Volume"), move scene)
+    let _ = p.assets.insert("flame", world.Asset {
+        digest: "", format: "volume", source: "", license: "test", author: "", distribute: true
+        bytes: 0u64, settings: "", surface: .None
+    })
+    move p
+}
+
+priv fn gas_room() -> pe_render.Picture {
+    let grey = art.surface_mat(0x484848u32, art.MAT_ROCK)
+    let mesh = art.Mesh.new()
+    mesh.cuboid(pe_math.vec3(-1.0f32, 2.0f32, 2.5f32), pe_math.vec3(2.0f32, 4.0f32, 0.24f32), grey)
+    mesh.cuboid(pe_math.vec3(0.0f32, 2.0f32, -4.0f32), pe_math.vec3(24.0f32, 16.0f32, 0.2f32), grey)
+    let scenery = art.Geometry.new()
+    scenery.add(mesh, 1000u32, 0u32, art.SCENE_FIXED | art.SCENE_CAST, 0u32)
+    let lens = pe_render.Lens {
+        eye: pe_math.vec3(0.0f32, 2.0f32, 6.0f32), target: pe_math.vec3(0.0f32, 2.0f32, -4.0f32)
+        fov: 48.0f32, near: 0.1f32, far: 200.0f32, width: 256u32, height: 144u32
+    }
+    let gray = pe_math.vec4(0.3f32, 0.3f32, 0.3f32, 0.0f32)
+    let mist = pe_render.FogVolume {
+        center: [0.0f32, 2.0f32, 4.0f32], radii: [20.0f32, 4.0f32, 20.0f32]
+        density: 0.026f32, albedo: [0.79f32, 0.83f32, 0.89f32], mist: true, scale: 8.0f32, erosion: 0.56f32
+    }
+    pe_render.Picture {
+        lens, sky: plain_sky(pe_math.vec3(0.0f32, 0.6f32, 0.8f32)), scenery: move scenery
+        models: pe_render.Models.none(), absent: pe_render.FWD_ABSENT_ALL, bounce: 3u32
+        now: pe_render.Conditions {
+            exposure: 1.0f32, display: world.Grade { bloom: 0.0f32, grain: 0.0f32, ..world.Grade.default() }.compile().params
+            weather: pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -9.0f32), fog: 0.29f32, land: gray, trail: gray, lake: gray
+        }
+        air: pe_render.PictureAir { volumes: [mist] }
+    }
+}
+
+priv fn gas_red(pixels: Vec<u32>, x: u64) -> i32 {
+    let pixel = pixels[256u64 * 72u64 + x]
+    (pixel & 255u32).to_i32() - ((pixel >> 16u32) & 255u32).to_i32()
+}
+
+test "gas renders through fog, stops at a wall and allows camera entry in both passes" {
+    provide { WgpuRaw } {
+        if std.os.target_os() != 1u8 { return }
+        let .Some(card) = Card.open(0u32) else { assert false; return }
+        let ctx = card.ctx
+        defer { WgpuRaw.context_destroy(ctx) }
+        let project = gas_project()
+        let p = gas_room()
+        let .Ok(bytes) = gas_fixture().encode() else { assert false; return }
+        let _ = p.scenery.gas.insert("flame", move bytes)
+        for smooth in [pe_render.AntiAliasing.Off, pe_render.AntiAliasing.Tsr] {
+            let k = pe_render.Keeper.new(256u32, 144u32, 1u64 << 30u64)
+            let painter = match move pe_render.Painter.open(mut k, p, pe_render.PainterOptions { smooth }) {
+                .Ok(one) => move one
+                .Err(why) => { std.test.assert_eq("painter", why, ""); return }
+            }
+            let air = pe_render.FirstAir.of(project, 128u64 << 20u64, false)
+            if painter.bring_first(mut k, p, mut air) is .Err(why) { std.test.assert_eq("gas", why, ""); return }
+            assert painter.particles.is_empty() && painter.gas_count() == 1u64 && painter.gas_id(0u64) == .Some("fire")
+            for (i, z) in [(0u32, 6.0f32), (1u32, 0.0f32), (2u32, -2.6f32), (3u32, 6.0f32)] {
+                p.lens.eye.z = z
+                let pose = pe_render.GasPose { seconds: if i == 3u32 { 1.0f32 } else { 0.0f32 } }
+                painter.prepare_gas(p, [.Some(pose)], [0.0f32; 3], true)
+                let pixels = drawn(ctx, mut k, mut painter, p, 5u32, true)
+                assert pixels.len() == 256u64 * 144u64
+                let (left, right) = (gas_red(pixels, 102u64), gas_red(pixels, 154u64))
+                if i == 0u32 { assert right > 24i32 && left < right / 2i32 }
+                else if i == 1u32 { assert left > 24i32 && right > 24i32 }
+                else { assert left < 24i32 && right < 24i32 }
+                let .Some(report) = painter.gas_report() else { assert false; return }
+                assert report.clips == 1u64 && report.actors == 1u64
+                if i == 1u32 { assert report.bounds_screens >= 1.0f32 }
+                if i == 2u32 { assert report.visible == 0u64 }
+            }
+            WgpuRaw.clear_resources(ctx)
+        }
+    }
+}
+
+priv fn green_lamp(watts: f32) -> art.RadianceLight {
+    art.RadianceLight.point(pe_math.vec3(0.0f32, 2.0f32, -0.5f32), 3.0f32, pe_math.vec3(0.0f32, 1.0f32, 0.0f32), watts, 0.1f32)
+}
+
+test "gas renders clustered lamp scattering and survives a temporal resize" {
+    provide { WgpuRaw } {
+        if std.os.target_os() != 1u8 { return }
+        let .Some(card) = Card.open(0u32) else { assert false; return }
+        let ctx = card.ctx
+        defer { WgpuRaw.context_destroy(ctx) }
+        let project = gas_project()
+        let p = gas_room()
+        p.air.volumes.clear()
+        p.now.fog = 0.0f32
+        p.lens.eye.z = 0.0f32
+        p.scenery = art.Geometry.new()
+        p.lamps.push(pe_render.Lamp { id: "green", light: green_lamp(0.0f32) })
+        p.absent &= ~pe_render.FWD_ABSENT_LAMPS
+        let .Ok(bytes) = gas_fixture().encode() else { assert false; return }
+        let _ = p.scenery.gas.insert("flame", move bytes)
+        let k = pe_render.Keeper.new(256u32, 144u32, 1u64 << 30u64)
+        let painter = match move pe_render.Painter.open(mut k, p, pe_render.PainterOptions { smooth: .Tsr }) {
+            .Ok(one) => move one
+            .Err(why) => { std.test.assert_eq("painter", why, ""); return }
+        }
+        let air = pe_render.FirstAir.of(project, 128u64 << 20u64, false)
+        if painter.bring_first(mut k, p, mut air) is .Err(why) { std.test.assert_eq("gas", why, ""); return }
+        let pose = pe_render.GasPose { emission: 0.0f32 }
+        painter.prepare_gas(p, [.Some(pose)], [0.0f32; 3], true)
+        let dark = drawn(ctx, mut k, mut painter, p, 3u32, true)
+        p.lamps[0u64].light = green_lamp(300.0f32)
+        let lit = drawn(ctx, mut k, mut painter, p, 3u32, true)
+        let mid = 72u64 * 256u64 + 128u64
+        let g = (lit[mid] >> 8u32) & 255u32
+        assert g > ((dark[mid] >> 8u32) & 255u32) + 16u32
+        assert g > (lit[mid] & 255u32) + 16u32
+        let report = painter.frame_graph_json(p, 6u32, 0u32, false, false)
+        assert std.text.contains(report, "\"gas\":{\"clips\":1,\"actors\":1,\"visible\":1")
+        let size = [192u32, 108u32]
+        if painter.resize(mut k, size, size) is .Err(why) { std.test.assert_eq("resize", why, ""); return }
+        p.lens.width = size[0u64]
+        p.lens.height = size[1u64]
+        let small = drawn(ctx, mut k, mut painter, p, 3u32, true)
+        let center = 54u64 * 192u64 + 96u64
+        assert small.len() == 192u64 * 108u64 && ((small[center] >> 8u32) & 255u32) > (small[center] & 255u32) + 16u32
+        // A pooled actor with no new pose must not leave a visible copy.
+        painter.prepare_gas(p, [.None], [0.0f32; 3], true)
+        let gone = drawn(ctx, mut k, mut painter, p, 1u32, false)
+        assert unlike(gone, small, 12u32) > 1000u64
+        assert painter.gas_report() is .Some(after) && after.visible == 0u64
+    }
+}
+
+/// Optional real-asset proof. Set PE_GAS_FILES to a newline-delimited list
+/// of volume paths and PE_GAS_PICTURES to a scratch output directory.
+test "gas captures imported clips on the device when requested" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let .Some(files) = std.sys.Env.var("PE_GAS_FILES") else { return }
+        let .Some(dir) = std.sys.Env.var("PE_GAS_PICTURES") else { assert false; return }
+        std.sys.Fs.make_dir_all(dir)?
+        let .Some(card) = Card.open(0u32) else { assert false; return }
+        let ctx = card.ctx
+        defer { WgpuRaw.context_destroy(ctx) }
+        let project = gas_project()
+        let n = 0u64
+        for name in files.split("\n") {
+            if name.is_empty() { continue }
+            let file = std.sys.Fs.read(name)?
+            let .Ok(info) = world.GasClip.header(file.view_of()) else { assert false; return }
+            let p = gas_room()
+            let ground = art.Mesh.new()
+            ground.cuboid(pe_math.vec3(0.0f32, -0.5f32, 0.0f32), pe_math.vec3(300.0f32, 1.0f32, 300.0f32), art.surface_mat(0x454549u32, art.MAT_ROCK))
+            p.scenery = art.Geometry.new()
+            p.scenery.add(ground, 1000u32, 0u32, art.SCENE_FIXED | art.SCENE_CAST, 0u32)
+            p.air.volumes.clear()
+            p.now.fog = 0.05f32
+            let e = info.extent
+            let focus = pe_math.vec3(0.0f32, 0.25f32 * e, 0.0f32)
+            p.lens = pe_render.Lens {
+                eye: focus.add(pe_math.vec3(0.15f32, 0.04f32, 0.84f32).scale(e)), target: focus, fov: 48.0f32
+                near: 0.05f32, far: 250.0f32, width: 640u32, height: 360u32
+            }
+            let _ = p.scenery.gas.insert("flame", move file)
+            let k = pe_render.Keeper.new(640u32, 360u32, 1u64 << 30u64)
+            let painter = match move pe_render.Painter.open(mut k, p, pe_render.PainterOptions { smooth: .Tsr }) {
+                .Ok(one) => move one
+                .Err(why) => { std.test.assert_eq("painter", why, ""); return }
+            }
+            let air = pe_render.FirstAir.of(project, 128u64 << 20u64, false)
+            if painter.bring_first(mut k, p, mut air) is .Err(why) { std.test.assert_eq("gas", why, ""); return }
+            let first = Vec.new<u32>()
+            let different = 0u64
+            for (i, time) in [(0u32, 0.04f32), (1u32, 0.12f32), (2u32, 0.32f32), (3u32, 0.68f32)] {
+                let pose = pe_render.GasPose { seconds: time * info.seconds }
+                painter.prepare_gas(p, [.Some(pose)], [0.0f32; 3], true)
+                let pixels = drawn(ctx, mut k, mut painter, p, 4u32, i == 0u32)
+                let rows = Vec.with_capacity<u8>(pixels.len() * 4u64)
+                for w in pixels { rows.push_u32_le(w) }
+                let png = art.png_encode_rgba(rows.view_of(), 640u32, 360u32)?
+                std.sys.Fs.write("${dir}/clip-${n}-${i}.png", png)?
+                let report = painter.frame_graph_json(p, 4u32 * (i + 1u32), 0u32, false, false)
+                std.sys.Fs.write("${dir}/clip-${n}-${i}.json", std.bytes.of_str(report))?
+                if i == 0u32 { first = move pixels } else { different += unlike(first, pixels, 12u32) }
+            }
+            assert different > 512u64
+            n += 1u64
+            WgpuRaw.clear_resources(ctx)
+        }
+        assert n > 0u64
+    }
+}

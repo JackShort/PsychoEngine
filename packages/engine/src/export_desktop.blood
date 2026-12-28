@@ -1169,14 +1169,14 @@ priv fn desktop_dylib_name(name: str) -> bool {
 
 /// Each approved library may appear once, even if two different filenames
 /// select different ABI releases of the same library.
-priv fn check_mac_libraries(names: [str]) -> Result<(), EngineFault> {
+priv fn validate_desktop_libraries(names: [str]) -> Result<(), EngineFault> {
     if names.len() > 6u64 { return .Err(EngineFault.new("invalid_player", "unexpected macOS runtime library count")) }
     let seen = std.Set.new<str>()
     for name in names {
         if !desktop_dylib_name(name) { return .Err(EngineFault.new("invalid_player", "unapproved macOS player library")) }
         let parts = name.split(".")
         if !seen.insert(parts[0u64].clone()) {
-            return .Err(EngineFault.new("invalid_player", "duplicate macOS player library family"))
+            return .Err(EngineFault.new("invalid_player", "duplicate macOS runtime library family"))
         }
     }
     .Ok(())
@@ -1238,7 +1238,7 @@ priv fn open_verified_player(
         let .Object { keys, values } = deps else {
             return .Err(EngineFault.new("invalid_player", "invalid macOS runtime library list"))
         }
-        check_mac_libraries(keys.view_of())?
+        validate_desktop_libraries(keys.view_of())?
         for i in 0u64..keys.len() {
             let name = keys[i]
             let dep = "${folder}/${name}"
@@ -2401,13 +2401,13 @@ pub fn handle_export_zip_op(
 }
 
 test "Mac player receipts allow all six libraries and reject repeated families" {
-    assert check_mac_libraries(["libSDL3.0.dylib", "libcrypto.4.dylib", "libssl.4.dylib",
+    assert validate_desktop_libraries(["libSDL3.0.dylib", "libcrypto.4.dylib", "libssl.4.dylib",
         "libbrotlicommon.1.dylib", "libbrotlienc.1.dylib", "libbrotlidec.1.dylib"]) is .Ok(_)
-    assert check_mac_libraries(["libssl.4.dylib", "libssl.3.dylib"]) is .Err(_)
-    assert check_mac_libraries(["libSDL3.dylib", "libSDL3.dylib"]) is .Err(_)
-    assert check_mac_libraries(["libbrotlienc.1.dylib", "libbrotlienc.dylib"]) is .Err(_)
-    assert check_mac_libraries(["../libcrypto.4.dylib"]) is .Err(_)
-    assert check_mac_libraries(["libSDL3.0.dylib", "libcrypto.4.dylib", "libssl.4.dylib",
+    assert validate_desktop_libraries(["libssl.4.dylib", "libssl.3.dylib"]) is .Err(_)
+    assert validate_desktop_libraries(["libSDL3.dylib", "libSDL3.dylib"]) is .Err(_)
+    assert validate_desktop_libraries(["libbrotlienc.1.dylib", "libbrotlienc.dylib"]) is .Err(_)
+    assert validate_desktop_libraries(["../libcrypto.4.dylib"]) is .Err(_)
+    assert validate_desktop_libraries(["libSDL3.0.dylib", "libcrypto.4.dylib", "libssl.4.dylib",
         "libbrotlicommon.1.dylib", "libbrotlienc.1.dylib", "libbrotlidec.1.dylib", "libother.dylib"]) is .Err(_)
 }
 
@@ -2420,4 +2420,13 @@ test "a Mac player receipt permits the three Brotli libraries and rejects paths 
                  "libbrotlihelper.1.dylib", "libbrotlienc.1.dylib.extra", "/libSDL3.0.dylib"] {
         assert !desktop_dylib_name(name)
     }
+}
+
+test "a Mac receipt admits the six player libraries together and disallows a second version" {
+    assert validate_desktop_libraries([
+        "libSDL3.0.dylib", "libssl.3.dylib", "libcrypto.3.dylib",
+        "libbrotlienc.1.dylib", "libbrotlidec.1.dylib", "libbrotlicommon.1.dylib",
+    ]) is .Ok(_)
+    assert validate_desktop_libraries(["libssl.3.dylib", "libssl.4.dylib"]) is .Err(_)
+    assert validate_desktop_libraries(["libSDL3.0.dylib", "../libssl.dylib"]) is .Err(_)
 }

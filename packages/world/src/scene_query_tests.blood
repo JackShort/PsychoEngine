@@ -68,6 +68,90 @@ test "scene query fast rays match interpolated geometry, names and filters" {
     assert a.script_ray(plan, ray, mut names) is .Err(_)
 }
 
+priv fn scene_cast_city() -> Arcade {
+    let a = query_test_actor()
+    let wall = Body.default()
+    wall.kind = .Static
+    wall.shape = .Box { half_extents: [0.4f32; 3] }
+    for i in 0u64..40u64 {
+        let x = if i < 2u64 { 2.0f32 } else { 6.0f32 + i.to_f32() }
+        let _ = a.physics.insert("wall-${i}", wall, [x, 5.0f32, 2.0f32], IDENTITY_QUAT)
+    }
+    move a
+}
+
+test "scene query reuses the current index and keeps interpolated hits, filters and tie order" {
+    let a = scene_cast_city()
+    let casts = SceneCasts {}
+    let wall = PhysicsQuery.Ray {
+        origin: [2.0f32, 5.0f32, -2.0f32], direction: [0.0f32, 0.0f32, 1.0f32], distance: 8.0f32
+        filter: QueryFilter.default()
+    }
+    let .Ok(expected) = a.query_physics(wall) else { assert false; return }
+    assert expected.len() == 3u64
+    assert expected[1u64].id == "wall-0" && expected[2u64].id == "wall-1"
+    for i in 0u64..130u64 {
+        let .Ok(found) = casts.ask(a, wall) else { assert false; return }
+        assert hits_json(found.view_of()) == hits_json(expected.view_of())
+        if i < 5u64 { assert casts.index is .None }
+        else {
+            let .Some(index) = casts.index else { assert false; return }
+            if i < 127u64 { assert index.rest.nodes.len() == 1u64 }
+            else { assert index.rest.nodes.len() > 1u64 }
+        }
+    }
+    let plan = toy_plan(0i64)?
+    let names = Vec.new<str>()
+    let ray = pe.CastRow {
+        origin: [1.0f32, 6.0f32, -2.0f32], direction: [0.0f32, 0.0f32, 1.0f32], distance: 4.0f32
+        layer: 1u32, mask: 1u32, ignore: pe.NONE, flags: pe.CAST_REGIONS | pe.CAST_TIMED
+        subtick: 0.5f32, limit: 1u32, spare: [0u32; 3]
+    }
+    let .Ok(half) = casts.ray(a, plan, ray, mut names) else { assert false; return }
+    assert half.len() == 1u64 && names[half[0u64].hit_region.to_u64() - 1u64] == "head"
+    ray.flags = pe.CAST_REGIONS
+    ray.origin[0u64] = 2.0f32
+    let .Ok(current) = casts.ray(a, plan, ray, mut names) else { assert false; return }
+    assert current.len() == 1u64 && current[0u64].hit_region == half[0u64].hit_region
+    ray.mask = 0u32
+    let .Ok(none) = casts.ray(a, plan, ray, mut names) else { assert false; return }
+    assert none.is_empty()
+    let raw = r#"{"type":"overlap","shape":{"type":"sphere","radius":0.7},"translation":[2,5,2],"filter":{"ignore":"wall-0"}}"#
+    let .Ok(q) = json_parse(raw) else { assert false; return }
+    let plugins = NoPlugins {}
+    let at = PluginTick.at(31u32, 4u32, a.water_y)
+    let .Ok(batch) = casts.scene(mut a, mut plugins, at, q, []) else { assert false; return }
+    let .Ok(single) = inspect_query(a, raw) else { assert false; return }
+    assert batch == single
+}
+
+test "scene query shares bounds across reads and releases them before plugin commands" {
+    let bridge = CompiledArcadeWorld {
+        arcade: scene_cast_city(), plugins: CounterTestPlugins { total: 1i64 }, tick: 1u32, seed: 2u32
+    }
+    let plan = toy_plan(0i64)?
+    let names = Vec.new<str>()
+    let ray = pe.CastRow {
+        origin: [2.0f32, 5.0f32, -2.0f32], direction: [0.0f32, 0.0f32, 1.0f32], distance: 3.0f32
+        layer: 1u32, mask: 1u32, ignore: pe.NONE, flags: 0u32
+        subtick: 1.0f32, limit: 1u32, spare: [0u32; 3]
+    }
+    for i in 0u64..6u64 {
+        let .Ok(hits) = bridge.cast(plan, ray, mut names) else { assert false; return }
+        assert hits.len() == 1u64
+    }
+    assert bridge.plugin_query("counter", "value", "{}") is .Ok(_)
+    assert bridge.casts.index is .Some(_)
+    assert bridge.plugin_command("counter", "add", "{}") is .Ok(_)
+    assert bridge.casts.index is .None && bridge.casts.scans == 0u64
+    ray.origin[0u64] = -2.0f32
+    assert bridge.arcade.physics.apply("a", .Teleport {
+        translation: [-2.0f32, 5.0f32, 0.0f32], rotation: IDENTITY_QUAT
+    }) is .Ok(_)
+    let .Ok(after) = bridge.cast(plan, ray, mut names) else { assert false; return }
+    assert after.len() == 1u64
+}
+
 test "scene query keeps oriented shapes and predicts a move without mutating the body" {
     let a = query_test_actor()
     let .Ok(before) = inspect_query(a, "{\"type\":\"overlap\",\"shape\":{\"type\":\"box\",\"halfExtents\":[1.5,0.1,0.1]},\"translation\":[2,5,1]}") else { assert false; return }

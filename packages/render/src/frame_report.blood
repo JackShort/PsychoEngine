@@ -94,6 +94,8 @@ pub struct FrameFacts {
     pub moving_cloth: bool = false
     /// Particles have a layer of their own.
     pub particle_layer: bool = false
+    /// At least one instanced volume is visible in this picture.
+    pub gas: bool = false
     pub graph: Option<world.ScreenGraph> = .None
     /// The IDs of the plugins
     pub plugins: Vec<str> = []
@@ -276,7 +278,9 @@ pub fn FrameReport.passes(mut r: FrameReport, j: FrameJournal, f: FrameFacts) {
                 if f.cloud_shadow { reads.push("cloudShadow") }
                 if f.haze_shadow { reads.push("softShadow") }
                 if f.clouds { reads.push("cloudHistory"); reads.push("cloudMeta") }
-                r.stage("atmosphere", "render", reads.view_of(), ["scene"], ["lights", "particles"])
+                let buffers: Vec<str> = ["lights", "particles"]
+                if f.gas && !j.has(.ParticleLayer) { buffers.push("gas") }
+                r.stage("atmosphere", "render", reads.view_of(), ["scene"], buffers.view_of())
             }
             .Deformation => { if f.moving_cloth { r.stage("presentationSim", "compute", [], [], ["vertex history"]) } }
             .Plugin(i, stage) => { if i.to_u64() < f.plugins.len() { r.plugin_stage(f.plugins[i.to_u64()], stage, light.view_of(), shown) } }
@@ -290,7 +294,11 @@ pub fn FrameReport.passes(mut r: FrameReport, j: FrameJournal, f: FrameFacts) {
             .Temporal => r.stage("temporal", "render", [last_scene.clone(), "motion", "previous"], ["current"], [])
             .PathResolve => r.stage("pathResolve", "render", [], ["current"], ["path radiance"])
             .Spatial => r.stage("spatialResolve", "render", [last_scene.clone()], ["current"], [])
-            .ParticleLayer => r.stage("particleLayer", "render", ["scene", "depth"], ["particleLayer", "particleHidden"], ["particles"])
+            .ParticleLayer => {
+                let buffers: Vec<str> = ["particles"]
+                if f.gas { buffers.push("gas"); buffers.push("lights") }
+                r.stage("particleLayer", "render", ["scene", "depth"], ["particleLayer", "particleHidden"], buffers.view_of())
+            }
             .ParticleOverlay => {
                 r.stage("particleOverlay", "render", ["current", "motion", "particleLayer", "particleHidden", "particleOutlinesPrevious"], ["previous", "particleOutlines"], [])
                 shown = "previous"

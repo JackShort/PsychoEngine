@@ -45,6 +45,40 @@ struct SeatSize {
     shown: [u32; 2]
 }
 
+/// A resolved readback includes the overlay. Temporal reconstruction must
+/// sample the clean surface, while glow and silhouettes use the camera's
+/// previous detached layer. Allocate these only for seats showing a layer.
+@derive(Copy)
+priv struct SeatLayer {
+    clean: pe_gpu_abi.Image
+    light: pe_gpu_abi.Image
+    outline: pe_gpu_abi.Image
+}
+
+priv fn SeatLayer.new(mut k: Keeper, size: SeatSize) -> SeatLayer fails { KeepError, pe_gpu_abi.AbiError } {
+    let usage = gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST
+    let clean = k.image(.Rest, "view temporal history", pe_gpu_abi.ImageDesc {
+        width: size.shown[0u64], height: size.shown[1u64], format: HDR, usage
+    })?
+    let light = k.image(.Rest, "view particle history", pe_gpu_abi.ImageDesc {
+        width: size.drawn[0u64], height: size.drawn[1u64], format: HDR, usage
+    }) catch {
+        e => { k.release(.Rest, clean); fail e }
+    }
+    let outline = k.image(.Rest, "view particle outline", pe_gpu_abi.ImageDesc {
+        width: size.shown[0u64], height: size.shown[1u64], format: pe_gpu_abi.FMT_R8UNORM, usage
+    }) catch {
+        e => { k.release(.Rest, clean); k.release(.Rest, light); fail e }
+    }
+    SeatLayer { clean, light, outline }
+}
+
+priv fn SeatLayer.leave(s: SeatLayer, mut k: Keeper) {
+    k.release(.Rest, s.clean)
+    k.release(.Rest, s.light)
+    k.release(.Rest, s.outline)
+}
+
 struct SeatScreen {
     size: SeatSize
     color: (pe_gpu_abi.Image, pe_gpu_abi.ImageView)
@@ -53,6 +87,8 @@ struct SeatScreen {
     previous: FrameBlock
     ui_depth: Option<(pe_gpu_abi.Image, pe_gpu_abi.ImageView)> = .None
     fog: Option<pe_gpu_abi.Image> = .None
+    layer: Option<SeatLayer> = .None
+    laid: bool = false
     generation: u32 = 0u32
 }
 
@@ -122,6 +158,7 @@ priv fn SeatScreen.leave(s: SeatScreen, mut k: Keeper) {
     k.release(.Rest, s.color.0)
     k.release(.Rest, s.history.0)
     k.release_buffer(.Rest, s.exposure)
+    if s.layer is .Some(layer) { layer.leave(mut k) }
     if s.fog is .Some(fog) { k.release(.Rest, fog) }
     if s.ui_depth is .Some((img, v)) { k.let_go([v.lease]); k.release(.Rest, img) }
 }
@@ -184,16 +221,40 @@ priv fn seat_copy(mut e: pe_gpu_abi.CommandEncoder, source: pe_gpu_abi.Image, ta
     e.copy_image(.Image { image: source.id, mip: 0u32, origin }, .Image { image: target.id, mip: 0u32, origin }, [size[0u64], size[1u64], 1u32])
 }
 
-fn Painter.restore_view(t: Painter, mut e: pe_gpu_abi.CommandEncoder, turn: u64, fresh: bool) {
+fn Painter.restore_view(
+    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, turn: u64, fresh: bool,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    if fresh && !t.aloft.is_empty() { t.aloft[0u64].rest() }
     let .Some(i) = t.seats.active else { return }
-    let s = t.seats.screens[i]
-    if !fresh { seat_copy(mut e, s.history.0, t.canvas.history_images[1u64 - turn], s.size.shown) }
-    e.copy_buffer_to_buffer(s.exposure, 0u32, t.under.exposure, 0u32, 272u32)
+    let size = t.seats.screens[i].size
+    if !fresh && t.seats.screens[i].laid && t.seats.screens[i].layer is .Some(old) {
+        t.ensure_layer(mut k)?
+        seat_copy(mut e, old.clean, t.canvas.history_images[1u64 - turn], size.shown)
+        seat_copy(mut e, old.light, t.aloft[0u64].picture(), size.drawn)
+        seat_copy(mut e, old.outline, t.aloft[0u64].images[3u64 - turn], size.shown)
+        t.aloft[0u64].idle = false
+    } else {
+        if !t.aloft.is_empty() { t.aloft[0u64].rest() }
+        if !fresh { seat_copy(mut e, t.seats.screens[i].history.0, t.canvas.history_images[1u64 - turn], size.shown) }
+    }
+    e.copy_buffer_to_buffer(t.seats.screens[i].exposure, 0u32, t.under.exposure, 0u32, 272u32)
 }
 
-fn Painter.keep_view(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
+fn Painter.keep_view(
+    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, turn: u64, laid: bool,
+) fails { KeepError, pe_gpu_abi.AbiError } {
     let .Some(i) = t.seats.active else { return }
+    if laid && t.seats.screens[i].layer is .None {
+        let size = t.seats.screens[i].size
+        t.seats.screens[i].layer = .Some(SeatLayer.new(mut k, size)?)
+    }
+    t.seats.screens[i].laid = laid
     let s = t.seats.screens[i]
+    if laid && s.layer is .Some(dest) {
+        seat_copy(mut e, t.canvas.history_images[turn], dest.clean, s.size.shown)
+        seat_copy(mut e, t.aloft[0u64].picture(), dest.light, s.size.drawn)
+        seat_copy(mut e, t.aloft[0u64].images[2u64 + turn], dest.outline, s.size.shown)
+    }
     seat_copy(mut e, t.canvas.painted, s.color.0, s.size.drawn)
     if s.ui_depth is .Some((img, _)) { seat_copy(mut e, t.canvas.depth_image, img, s.size.drawn) }
     seat_copy(mut e, t.canvas.history_images[t.last_shown_turn], s.history.0, s.size.shown)

@@ -5,6 +5,13 @@ namespace world
 fn Arcade.script_scene<P: PluginSet>(
     mut a: Arcade, mut plugins: P, at: PluginTick, query: std.json.Value, actors: [ScriptActor] = [],
 ) -> Result<str, str> {
+    let casts = SceneCasts {}
+    casts.scene(mut a, mut plugins, at, query, actors)
+}
+
+fn SceneCasts.scene<P: PluginSet>(
+    mut casts: SceneCasts, mut a: Arcade, mut plugins: P, at: PluginTick, query: std.json.Value, actors: [ScriptActor],
+) -> Result<str, str> {
     let kind = if query.get_view("type") is .Some(t) { t.as_str() ?? "" } else { "" }
     if kind == "terrain" { return a.scene_terrain(query) }
     if kind == "atmosphere" { return a.scene_air(query, at.tick) }
@@ -26,12 +33,14 @@ fn Arcade.script_scene<P: PluginSet>(
     }
     if kind == "route" || kind == "routeCheck" || kind == "path" || kind == "reachable" {
         let method = if kind == "routeCheck" { "check" } else { "route" }
+        // The routing plugin receives mutable access to the world.
+        casts = SceneCasts {}
         return PluginSet.scene_route(mut plugins, method, query, at, mut a)
     }
     if kind == "spots" {
         return PluginSet.scene_spots(plugins, query, at, a, actors)
     }
-    let hits = a.query_physics(scene_physics_question(query)?)?
+    let hits = casts.ask(a, scene_physics_question(query)?)?
     .Ok(hits_json(hits.view_of()))
 }
 
@@ -95,14 +104,20 @@ fn scene_physics_question(query: std.json.Value) -> Result<PhysicsQuery, str> {
     .Err("invalid physics query")
 }
 
-/// Shared by deferred queries in one tick. Only animated region links need
-/// interpolated bones. Only moved actors need a previous transform.
-struct SceneCasts {
+/// Lives for one frozen view of the world. Never carried across ticks or
+/// commands that can mutate physics. Direct, JSON and deferred queries all
+/// begin caching bounds at the same thresholds as FrameQueries in
+/// physics/query_index.rs.
+pub struct SceneCasts {
+    scans: u64 = 0u64
+    index: Option<QueryIndex> = .None
     previous: pe_codec.SortedMap<([f32; 3], [f32; 4])> = pe_codec.SortedMap.new<([f32; 3], [f32; 4])>()
     have_previous: bool = false
     at: Option<f32> = .None
     regions: Vec<ActorRegions> = Vec.new<ActorRegions>()
 }
+
+pub fn SceneCasts.new() -> SceneCasts { SceneCasts {} }
 
 pub fn Arcade.query_physics(a: Arcade, q: PhysicsQuery) -> Result<Vec<Hit>, str> {
     let casts = SceneCasts {}
@@ -149,6 +164,21 @@ fn SceneCasts.ask(mut casts: SceneCasts, a: Arcade, q: PhysicsQuery) -> Result<V
         let selected: Option<[ActorRegions]> = if regions { .Some(casts.regions.view_of()) } else { .None }
         return a.physics.query_subtick(a.terrain, q, alpha.to_f64(), casts.previous, selected)
     }
+    // At a subtick the current-position bounds may exclude the interpolated
+    // body. Only current-pose casts above the small-batch cutoff use the BVH.
+    casts.scans += 1u64
+    if casts.scans >= 6u64 && a.physics.len() >= 32u64 && casts.index is .None {
+        casts.index = .Some(a.physics.scene_index())
+    } else if casts.scans == 128u64 {
+        if casts.index.take() is .Some(index) {
+            index.partition_scene()
+            casts.index = .Some(move index)
+        }
+    }
+    if casts.index is .Some(index) {
+        if regions { return index.query_with_hit_regions(a.physics, a.terrain, q, casts.regions.view_of()) }
+        return index.query(a.physics, a.terrain, q)
+    }
     if regions { return a.physics.query_with_hit_regions(a.terrain, q, casts.regions.view_of()) }
     a.physics.query(a.terrain, q)
 }
@@ -163,6 +193,11 @@ priv fn bridge_intern_name(mut names: Vec<str>, text: str) -> u32 {
 }
 
 fn Arcade.script_ray(a: Arcade, plan: ScriptPlan, row: pe.CastRow, mut names: Vec<str>) -> Result<Vec<pe.RayHit>, str> {
+    let casts = SceneCasts {}
+    casts.ray(a, plan, row, mut names)
+}
+
+fn SceneCasts.ray(mut casts: SceneCasts, a: Arcade, plan: ScriptPlan, row: pe.CastRow, mut names: Vec<str>) -> Result<Vec<pe.RayHit>, str> {
     let filter = QueryFilter {
         layer: row.layer
         mask: row.mask
@@ -175,7 +210,7 @@ fn Arcade.script_ray(a: Arcade, plan: ScriptPlan, row: pe.CastRow, mut names: Ve
         terrain: (row.flags & pe.CAST_TERRAIN) != 0u32
         limit: row.limit.to_u64()
     }
-    let found = a.query_physics(
+    let found = casts.ask(a,
         .Ray { origin: row.origin, direction: row.direction, distance: row.distance, filter },
     )?
     let out = Vec.with_capacity<pe.RayHit>(found.len())

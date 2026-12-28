@@ -18,6 +18,8 @@ test "framed gas requires an in-bounds subcube per sample" {
     let .Ok(bytes) = c.encode() else { assert false; return }
     let .Ok(decoded) = GasClip.decode(bytes.view_of()) else { assert false; return }
     assert decoded.info == c.info
+    assert decoded.info.crop(1u32) == c.info.crops[1u64]
+    assert decoded.info.json() == c.info.json()
     for bad in [
         [0.0f32; 4], [0.0f32, 0.0f32, 0.0f32, 0.125f32],
         [0.0f32, 0.0f32, 0.76f32, 0.25f32], [-1.0f32, 0.0f32, 0.0f32, 0.5f32],
@@ -80,4 +82,27 @@ test "gas instance defaults and validation survive project and prefab loading" {
     let bad = Gas { asset: "puff", turbulence: 1.1f32 }
     assert bad.check(ok.project) is .Err(_)
     assert Gas.read(std.json.Value.parse(r#"{"asset":"puff","extra":true}"#)?) is .Err(_)
+}
+
+priv fn gas_project(format: str, extra: str, driver: str) -> Reading {
+    let t = ProjectTexts.new(r#"{"schema":1,"id":"gas","name":"Gas","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{}}"#)
+    let _ = t.scripts.insert("game", "")
+    let _ = t.scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"plume\",\"name\":\"Plume\",\"components\":{\"Gas\":{\"asset\":\"smoke\"${extra}}${driver}}}]}")
+    let _ = t.assets.insert("smoke", "{\"digest\":\"0\",\"format\":\"${format}\",\"source\":\"\",\"license\":\"test\"}")
+    read_project_playable(t)
+}
+
+test "gas validates asset kind, playback settings and driver on project load" {
+    let clock = ",\"actorClock\":true"
+    let r = gas_project("volume", clock, ",\"Driver\":{}")
+    assert r.issues.is_empty()
+    let p = r.project.clone_project()
+    let .Some(gas) = p.scene.entities[0u64].gas else { assert false; return }
+    assert gas.actor_clock && gas.asset == "smoke"
+    assert Gas.read(gas.value()) is .Ok(copy) && copy == gas
+    assert !gas_project("volume", clock, "").issues.is_empty()
+    assert !gas_project("surface", "", "").issues.is_empty()
+    for extra in [",\"fade\":[1,-1]", ",\"density\":257", ",\"turbo\":0", ",\"turbulence\":1.1"] {
+        assert !gas_project("volume", extra, "").issues.is_empty()
+    }
 }

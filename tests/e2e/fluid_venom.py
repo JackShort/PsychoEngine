@@ -4,6 +4,9 @@ Run with scripts/with-env python3 tests/e2e/fluid_venom.py --engine target/relea
 Use --author-only on a machine without a graphics card.
 """
 import argparse
+import hashlib
+import json
+import zlib
 from pathlib import Path
 import re
 
@@ -41,6 +44,34 @@ PROGRAM = """pub fn run(_state: str, input: str) -> Result<str, str> {
     s.finish()
 }
 """
+
+
+def check_volume(c, folder, revision, digest):
+    """One shot held at frame two, placed in a scene and verified on disk."""
+    request = dict(base=revision, id="sample", frames=8, volumeEdge=24,
+                   holdFrom=2, heatRange=[450, 1300], ease=2)
+    refused(lambda: c("fluid.bake", size=512, requestKey="mixed", **request), "invalid_request")
+    baked = c("fluid.bake", entity="column", position=[1, 2, 3], requestKey="volume", **request)
+    report = baked["volume"]
+    assert report["digest"] == digest and report["frames"][:2] == [2, 2], report
+    assert report["frames"][-1] == 24 and report["info"]["heat"] == [450, 1300], report
+    assert baked["voxelBytes"] == 8 * 24**3 * 4
+    checked = c("asset.inspect", id=baked["asset"], revision=baked["revision"], verify=True)
+    record = checked["asset"]
+    assert record["format"] == "volume" and record["settings"]["volume"] == report
+    c("workspace.sync", base=baked["revision"], requestKey="volume-sync")
+    scene = json.loads((folder / "scenes/main.scene.json").read_bytes())
+    column, = [e["components"] for e in scene["entities"] if e["id"] == "column"]
+    assert column["Transform"]["translation"] == [1, 2, 3]
+    assert column["Gas"]["asset"] == baked["asset"] and "Emitter" not in column
+    data = (folder / record["source"]).read_bytes()
+    assert data[:8] == b"PEGAS001" and hashlib.sha256(data).hexdigest() == checked["sha256"]
+    end = 12 + int.from_bytes(data[8:12], "little")
+    assert json.loads(data[12:end]) == report["info"]
+    pixels = zlib.decompress(data[end:])
+    stride = 24**3 * 4
+    assert len(pixels) == baked["voxelBytes"] and max(pixels[0::4]) > 0
+    assert pixels[:stride] == pixels[stride:2*stride]
 
 
 def run(engine, out, author_only):
@@ -107,9 +138,10 @@ def run(engine, out, author_only):
     assert first["hottest"] > 1000 and spread(first["previews"][0]) > 60, first
     numbers = c("fluid.inspect", id="sample", what="numbers", limit=100)
     assert numbers["digest"] == first["digest"] and len(numbers["rows"]) == 25, numbers
+    check_volume(c, folder, head(), first["digest"])
     film = c("fluid.bake", base=head(), id="sample", ease=2, size=512, frames=16, waitMs=250000, requestKey="bake")
     assert film["emitter"]["simulation"]["sheet"]["ease"] == 2 and spread(film["previews"][0]) > 60, film
-    print("GPU simulation, images, measurements and baked film verified.", first["digest"], film["sheet"])
+    print("GPU simulation, images, measurements, placed volume and film verified.", first["digest"], film["sheet"])
 
 
 if __name__ == "__main__":

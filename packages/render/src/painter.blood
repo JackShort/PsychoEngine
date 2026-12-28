@@ -125,7 +125,10 @@ pub struct Painter {
     feedback_view: Option<pe_gpu_abi.ImageView>
     /// At most one. `bring` makes it.
     pub particles: Vec<SceneParticles>
-    gas: Vec<GasVolumes> = []
+    pub gas: Vec<SceneGas> = []
+    /// Gas and sprites share one temporal layer, including its outline history.
+    aloft: Vec<ParticleLayer> = []
+    layers: Vec<LayerPrograms> = []
     /// At most one. `follow_models` makes it, and then `crowd` shows nothing.
     pub scene: Vec<SceneModels>
     /// Complete pass wiring (plugin frame, storm, screen programs, skin, hair, morphs, lamps, decals, haze, path tracer)
@@ -550,7 +553,7 @@ pub fn Painter.draw_with_stages(
     }
     let instances_ns = world.profile_clock_ns()
     let e = pe_gpu_abi.CommandEncoder.new()
-    t.restore_view(mut e, turn, fresh)
+    t.restore_view(mut k, mut e, turn, fresh)?
     if !secondary {
         t.air.enter(mut k, mut e, mut f, p, q, t.scene, t.light.lamps.cells, t.wear.links.view_of(), t.samplers.smooth, cloud_turn, fresh)?
         t.apply_extra_decals(mut k, mut f, p, q)?
@@ -746,7 +749,7 @@ pub fn Painter.draw_with_stages(
         if t.wear.has_tiles() { t.wear.tiles.encode(mut k, mut e, fb, t.drawn)? }
     }
     let before_glow = e.stream.cmd_count
-    if !q.offline && !secondary && t.smooth.is_temporal() { t.finish.glow(mut k, mut e, f, turn, t.aloft_before())? }
+    if !q.offline && !secondary && t.smooth.is_temporal() { t.finish.glow(mut k, mut e, f, turn, t.shown_before())? }
     if before_glow != e.stream.cmd_count { t.journal.add(.Glow) }
     let before_glossy = e.stream.cmd_count
     if glossy { if t.glossy is .Some(both) { both.1.record(mut e, both.0, turn, t.canvas.color) } }
@@ -772,8 +775,11 @@ pub fn Painter.draw_with_stages(
         } else { t.particles[0u64].move_all(mut k, mut e)? }
     }
     if before_particles != e.stream.compute_dispatches { t.journal.add(.Particles) }
-    let apart = !q.offline && t.smooth.is_temporal() && !secondary
-    t.prepare_volumes(mut k,p,apart)?
+    let apart = !q.offline && t.smooth.is_temporal()
+    if !t.gas.is_empty() {
+        let reads = GasReads.of(t)
+        t.gas[0u64].prepare(mut k, p, reads, apart)?
+    }
     let (compose, joined, joined_more) = t.compose
     t.journal.add(.Compose)
     e.begin_wide_pass("contact, atmosphere, water and particles", [pe_gpu_abi.PassColor { view: t.canvas.composed.id }], .None, pe_gpu_abi.PassExtra {})
@@ -782,7 +788,7 @@ pub fn Painter.draw_with_stages(
     e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, joined_more, [])
     e.draw(3u32, 1u32, 0u32, 0u32)
     if !secondary { t.record_path_picture_overlay(mut e) }
-    if !apart { draw_volumes(t.gas.view_of(),mut e,false) }
+    if !apart && !t.gas.is_empty() { t.gas[0u64].draw(mut e) }
     if !apart && flies && t.particles[0u64].card.any() { t.particles[0u64].draw_within(mut e) }
     e.end_render_pass()
 
@@ -821,11 +827,15 @@ pub fn Painter.draw_with_stages(
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.Translucent.ordinal()
     on_stage(.Translucent, t.make_stage_ctx(.Translucent, comp_img, t.canvas.composed, t.drawn, turn), mut e, mut k.dev)
 
-    if t.target_plan is .Some(plan) && t.atlas is .Some(a) {
+    if t.target_plan is .Some(plan) {
+        let shown = turn
         if plan.taa {
             cover(mut e, "secondary temporal", t.together.0, [t.together.1[turn]], t.canvas.history[turn])
+            if apart && t.draw_apart(mut k, mut e, turn)? {
+                shown = t.aloft[0u64].lay(mut e, t.layers[0u64], turn)
+            }
         }
-        a.resolve(mut e, plan, turn)
+        if t.atlas is .Some(a) { a.resolve(mut e, plan, shown) }
         t.last = move f
         t.settled = t.settled.saturating_add(1u32)
         return k.submit(e)?
@@ -841,7 +851,8 @@ pub fn Painter.draw_with_stages(
     }
 
     let laid = false
-    if apart { laid = t.draw_aloft(mut k,mut e,turn)? }
+    if apart { laid = t.draw_apart(mut k, mut e, turn)? }
+    else if !t.aloft.is_empty() { t.aloft[0u64].rest() }
     if laid { t.journal.add(.ParticleLayer) }
     if t.record_path_resolve(mut e, t.canvas.history[turn]) {
         t.journal.add(.PathResolve)
@@ -862,7 +873,7 @@ pub fn Painter.draw_with_stages(
         && !t.present_to_swapchain && t.seats.active is .None
     let from = turn
     if laid && !aloft {
-        from = t.lay_aloft(mut e,turn)
+        from = t.aloft[0u64].lay(mut e, t.layers[0u64], turn)
         t.journal.add(.ParticleOverlay)
     }
     t.last_shown_turn = from
@@ -882,7 +893,7 @@ pub fn Painter.draw_with_stages(
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.Overlay.ordinal()
     on_stage(.Overlay, t.make_stage_ctx(.Overlay, image, overlay_view, t.shown, turn), mut e, mut k.dev)
     if aloft {
-        t.present_aloft(mut e,t.canvas.shown.id,turn)
+        t.aloft[0u64].present(mut e, t.layers[0u64], t.canvas.shown.id, turn)
         t.journal.add(.PresentAloft)
     } else if display {
         t.journal.add(.Present)
@@ -897,7 +908,7 @@ pub fn Painter.draw_with_stages(
             t.finish.transfer(mut e, target_view, resolved, .None, false)
         }
     }
-    t.keep_view(mut e)
+    t.keep_view(mut k, mut e, turn, laid)?
     if how.read { t.read(mut k, mut e)? }
     if t.extras.path.armed { t.extras.path.armed_drawn = true }
     t.extras.last_quality = q
@@ -1299,7 +1310,9 @@ pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2],
         t.together.0 = next_together
     }
 
-    t.resized_gas(mut k)
+    while !t.aloft.is_empty() {
+        if (try t.aloft.pop()) is .Ok(old) { old.leave(mut k) } else { break }
+    }
     if !t.particles.is_empty() {
         t.particles[0u64].resize(mut k, t.frame, t.light.bounced.card.rows, t.canvas.depth) catch {
             e => { old_canvas.leave(mut k); fail e }

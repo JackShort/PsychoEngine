@@ -189,8 +189,19 @@ fn EngineService.inspect_asset_file(mut svc: EngineService, args_json: str) -> R
     let out = parse_json_obj(told)?
     let asset = take_object(mut out.clone(), "asset") ?? empty_object()
     let digest = j_req_str(asset, "digest")?
-    match Errands.run(svc.store.root_label, pe_plugin.Ask.Stored { digest, format: j_req_str(asset, "format")? }) {
-        .Bytes { bytes } => { set_member(mut out, "sha256", text_value(pe_codec.sha256(bytes.view_of()))) }
+    let format = j_req_str(asset, "format")?
+    match Errands.run(svc.store.root_label, pe_plugin.Ask.Stored { digest: digest.clone(), format: format.clone() }) {
+        .Bytes { bytes } => {
+            if format == "volume" {
+                if bytes.len() != j_opt_u64(asset, "bytes", 0u64)? || pe_codec.digest(bytes.view_of()) != digest {
+                    return .Err(EngineFault.new("invalid_volume", "The volume does not match its asset record"))
+                }
+                if world.GasClip.decode(bytes.view_of()) is .Err(why) {
+                    return .Err(EngineFault.new("invalid_volume", why))
+                }
+            }
+            set_member(mut out, "sha256", text_value(pe_codec.sha256(bytes.view_of())))
+        }
         .Refused { code, message, details: _ } => return .Err(EngineFault.new(code, message))
         _ => return .Err(EngineFault.new("missing_file", "the file of this asset is not stored with the project"))
     }

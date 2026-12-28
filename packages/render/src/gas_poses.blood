@@ -1,144 +1,138 @@
+/// The same actor pose can be drawn through several cameras. Bounds, sorting,
+/// clip time and jitter-independent rays belong to the current camera.
 namespace pe_render
 
-/// A 15-row shader record. One pose row is uploaded per visible source.
-@pod
-@repr(C, nopad)
-@derive(Copy)
-struct GasRow {
-    values: [[f32; 4]; 15]
+@derive(Copy, Eq, Show)
+pub struct GasPose {
+    pub translation: [f32; 3] = [0.0f32; 3]
+    pub rotation: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    pub scale: [f32; 3] = [1.0f32; 3]
+    pub visible: bool = true
+    pub seconds: f32 = 0.0f32
+    pub tint: [f32; 3] = [1.0f32; 3]
+    pub opacity: f32 = 1.0f32
+    pub emission: f32 = 1.0f32
+    pub sort_offset: f32 = 0.0f32
 }
 
-@derive(Copy)
-struct GasPose {
-    at: world.Transform
-    seconds: f32
-    tint: pe_math.Vec3 = pe_math.Vec3.splat(1.0f32)
-    opacity: f32 = 1.0f32
-    emission: f32 = 1.0f32
-    sort_offset: f32 = 0.0f32
+pub fn GasPose.of(p: world.ActorPose) -> GasPose {
+    GasPose {
+        translation: p.at.translation, rotation: p.at.rotation, scale: p.at.scale
+        visible: p.visible, seconds: p.seconds, tint: p.tint, opacity: p.opacity
+        emission: p.emission, sort_offset: p.sort_offset
+    }
 }
 
 struct GasSource {
     id: str
     gas: world.Gas
-    at: world.Transform
+    pose: GasPose
     animated: bool
     atlas: u64
-    posed: Option<GasPose> = .None
 }
 
-@derive(Copy)
-struct GasItem {
-    atlas: u64
-    order: u64
-    distance: f32
-    row: GasRow
+/// Actor order is scene order, independent of the order of the asset IDs.
+pub struct GasPlan {
+    sources: Vec<GasSource> = []
+    assets: Vec<str> = []
 }
 
-pub fn Painter.sample_gas(mut t: Painter, a: world.Arcade, alpha: f32, effects: bool) {
-    if t.gas.is_empty() { return }
-    t.gas[0u64].enabled = effects
-    t.gas[0u64].origin = pe_math.Vec3.from_array(ArmController.frame_shift(a))
-    if !effects { return }
-    for i in 0u64..t.gas[0u64].sources.len() {
-        if !t.gas[0u64].sources[i].animated { continue }
-        t.gas[0u64].sources[i].posed = .None
-        let .Some(p) = a.root_presentation(t.gas[0u64].sources[i].id,alpha) else { continue }
-        if !p.visible || p.opacity <= 0.0f32 { continue }
-        t.gas[0u64].sources[i].posed = .Some(GasPose {
-            at: world.Transform { translation: p.at.translation, rotation: p.at.rotation, scale: p.at.scale }
-            seconds: p.seconds, tint: pe_math.Vec3.from_array(p.tint)
-            opacity: p.opacity, emission: pe_math.f32_max(p.emission,0.0f32), sort_offset: p.sort_offset
-        })
-    }
-}
-
-priv fn GasSource.item(
-    src: GasSource, atlas: GasAtlas, order: u64, lens: Lens, clip: pe_math.Mat4, origin: pe_math.Vec3, compact: bool,
-) -> Option<GasItem> {
-    let pose = if src.animated {
-        let .Some(p) = src.posed else { return .None }
-        p
-    } else {
-        let at = src.at
-        at.translation = pe_math.Vec3.from_array(at.translation).add(origin).to_array()
-        GasPose { at, seconds: lens.seconds }
-    }
-    let t = if src.animated && src.gas.actor_clock { pose.seconds } else { lens.seconds }
-    let .Some((a,b,blend,fade)) = atlas.info.sample(src.gas,t) else { return .None }
-    let (first, source_a) = atlas.window(a)
-    let (second, source_b) = atlas.window(b)
-    let .Some((lo,hi)) = first.pair(second) else { return .None }
-    let scale = pe_math.Vec3.from_array(pose.at.scale)
-    if !scale.is_finite() || scale.abs().min_element() < 0.00001f32 || fade * pose.opacity <= 0.0f32 { return .None }
-    let position = pe_math.Vec3.from_array(pose.at.translation)
-    let at = pe_math.Mat4.from_scale_rotation_translation(scale, pe_math.Quat.from_array(pose.at.rotation), position)
-    let grid = at.mul_mat4(pe_math.Mat4.from_scale_rotation_translation(
-        pe_math.Vec3.splat(atlas.info.extent), pe_math.Quat.identity(), pe_math.Vec3.from_array(atlas.info.origin)))
-    let n = atlas.info.edge.to_f32()
-    let crop = pe_math.Mat4.from_scale_rotation_translation(hi.sub(lo).scale(1.0f32/n), pe_math.Quat.identity(), lo.scale(1.0f32/n))
-    let .Some(rect) = gas_rectangle(clip, grid.mul_mat4(crop)) else { return .None }
-    let inv = mat4_inverse(grid).transpose()
-    if !inv.x_axis.is_finite() || !inv.y_axis.is_finite() || !inv.z_axis.is_finite() || !inv.w_axis.is_finite() { return .None }
-
-    let per_m = 1.0f32 / scale.abs().max_element()
-    let strength = src.gas.fire * pose.emission
-    let power = atlas.info.emission * strength * per_m
-    let density = atlas.info.extinction * src.gas.density * per_m
-    let warm = pose.tint.mul(pe_math.Vec3.new(1.0f32,0.22f32,0.035f32)).scale(power)
-    let hot = pose.tint.mul(pe_math.Vec3.new(1.0f32,0.72f32,0.42f32)).scale(power)
-    let albedo = pose.tint.mul(pe_math.Vec3.from_array(atlas.info.smoke))
-    let thermal = atlas.info.heat is .Some(_)
-    let fire = if thermal { pose.tint.scale(strength) } else { warm }
-    let quality = if compact { [1.14f32,src.gas.turbulence,1.0f32,3.0f32] } else { [1.48f32,src.gas.turbulence,1.0f32,4.0f32] }
-    let drift = atlas.motion.phase(t * src.gas.speed + src.gas.offset)
-    let values = [
-        rect, inv.x_axis.to_array(), inv.y_axis.to_array(), inv.z_axis.to_array(),
-        atlas.offset(a).extend(n).to_array(), atlas.offset(b).extend(blend).to_array(),
-        albedo.extend(pose.opacity * fade).to_array(), fire.extend(density).to_array(),
-        hot.extend(8.0f32 * src.gas.density).to_array(), quality,
-        lo.scale(1.0f32/n).extend(drift[1u64]).to_array(),
-        [if thermal { 1.0f32 } else { 0.0f32 }, atlas.info.emission * src.gas.density * per_m, drift[0u64], drift[2u64]],
-        hi.scale(1.0f32/n).extend(drift[3u64]).to_array(), source_a, source_b
-    ]
-    // Sort by the authored anchor. Changing cropped bounds alone must never
-    // reverse the order of two otherwise stationary translucent volumes.
-    .Some(GasItem { atlas: src.atlas, order, distance: position.distance(lens.eye) + pose.sort_offset, row: GasRow { values } })
-}
-
-fn GasVolumes.prepare(mut volumes: GasVolumes, mut k: Keeper, p: Picture) fails { pe_gpu_abi.AbiError } {
-    volumes.items.clear()
-    volumes.rows.clear()
-    if !volumes.enabled || p.debug != 0u32 { return }
-    let clip = p.lens.sight().clip
-    for i in 0u64..volumes.sources.len() {
-        let src = volumes.sources[i]
-        if src.item(volumes.atlases[src.atlas],i,p.lens,clip,volumes.origin,p.tier.is_compact()) is .Some(one) {
-            volumes.items.push(one)
+pub fn GasPlan.of(p: world.Project, binding: u64) -> Result<GasPlan, str> {
+    let plan = GasPlan {}
+    let ids = pe_codec.SortedMap.new<u64>()
+    for e in p.scene.entities {
+        let .Some(gas) = e.gas else { continue }
+        gas.check(p)?
+        if gas.actor_clock && e.driver is .None { return .Err("Gas.actorClock requires Driver") }
+        let atlas = match ids.get_view(gas.asset) {
+            .Some(n) => n.to_owned()
+            .None => {
+                let index = plan.assets.len()
+                let _ = ids.insert(gas.asset.clone(), index)
+                plan.assets.push(gas.asset.clone())
+                index
+            }
         }
+        let pose = GasPose {
+            translation: e.transform.translation, rotation: e.transform.rotation, scale: e.transform.scale
+            visible: !(e.driver is .Some(d) && d.hidden)
+        }
+        plan.sources.push(GasSource { id: e.id.clone(), gas: gas.clone(), pose, animated: e.driver is .Some(_), atlas })
     }
-    if volumes.items.is_empty() { return }
-    volumes.items.sort_by({ a: GasItem, b: GasItem =>
-        if a.distance == b.distance { a.order.cmp(b.order) }
-        else if a.distance > b.distance { Ordering.Less } else { Ordering.Greater }
-    })
-    for item in volumes.items { volumes.rows.push(item.row) }
-    k.dev.queue_write_buffer(volumes.buffer,0u32,std.pod.vec_as_bytes<GasRow>(volumes.rows))?
+    if plan.sources.len() * std.mem.size_of<GasRow>() > binding { return .Err("too many gas instances") }
+    .Ok(move plan)
 }
 
-pub fn Painter.write_gas_report(t: Painter, mut w: std.json.Writer) {
-    if t.gas.is_empty() { w.null(); return }
-    let volumes = t.gas[0u64]
-    let area = 0.0f32
-    for row in volumes.rows {
-        let b = row.values[0u64]
-        area += (b[2u64]-b[0u64])*(b[3u64]-b[1u64])*0.25f32
+pub fn GasPlan.is_empty(p: GasPlan) -> bool { p.sources.is_empty() }
+
+/// 15 vec4f per visible instance, matching GasRow in gas.wgsl.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+struct GasRow {
+    rect: [f32; 4]
+    u: [f32; 4]
+    v: [f32; 4]
+    w: [f32; 4]
+    first: [f32; 4]
+    second: [f32; 4]
+    smoke: [f32; 4]
+    warm: [f32; 4]
+    hot: [f32; 4]
+    quality: [f32; 4]
+    drift: [f32; 4]
+    curve: [f32; 4]
+    upper: [f32; 4]
+    from_a: [f32; 4]
+    from_b: [f32; 4]
+}
+
+fn GasSource.row(src: GasSource, atlas: GasAtlas, camera: AirView, origin: pe_math.Vec3, clock: f32) -> Option<(f32, GasRow)> {
+    let pose = src.pose
+    if !pose.visible || pose.opacity <= 0.0f32 { return .None }
+    let scale = pe_math.Vec3.from_array(pose.scale)
+    if !scale.is_finite() || scale.abs().min_element() < 1e-5f32 { return .None }
+    let info: view world.GasInfo = atlas.info
+    let gas: view world.Gas = src.gas
+    let t = if src.animated && gas.actor_clock { pose.seconds } else { clock }
+    let (first, second, blend, fade) = info.sample(gas, t)?
+    if fade <= 0.0f32 { return .None }
+    let (a, from_a) = atlas.window(first)
+    let (b, from_b) = atlas.window(second)
+    let (lo, hi) = a.pair(b)?
+    let n = info.edge.to_f32()
+    let pos = pe_math.Vec3.from_array(pose.translation)
+    if !src.animated { pos = pos.add(origin) }
+    let at = pe_math.Mat4.from_scale_rotation_translation(scale, pe_math.Quat.from_array(pose.rotation), pos)
+    let grid = at.mul_mat4(pe_math.Mat4.from_scale_rotation_translation(
+        pe_math.Vec3.splat(info.extent), pe_math.Quat.identity(), pe_math.Vec3.from_array(info.origin)
+    ))
+    let crop = pe_math.Mat4.from_scale_rotation_translation(hi.sub(lo).scale(1.0f32 / n), pe_math.Quat.identity(), lo.scale(1.0f32 / n))
+    let rect = gas_rectangle(camera.clip, grid.mul_mat4(crop))?
+    let inv = world.mat4_undone(grid).transpose()
+    if !inv.x_axis.is_finite() || !inv.y_axis.is_finite() || !inv.z_axis.is_finite() || !inv.w_axis.is_finite() { return .None }
+    let tint = pe_math.Vec3.from_array(pose.tint)
+    let per_m = 1.0f32 / scale.abs().max_element()
+    let strength = gas.fire * pe_math.f32_max(0.0f32, pose.emission)
+    let power = info.emission * strength * per_m
+    let density = info.extinction * gas.density * per_m
+    let thermal = info.heat is .Some(_)
+    let warm = if thermal { tint.scale(strength) } else { tint.mul(pe_math.vec3(1.0f32, 0.22f32, 0.035f32)).scale(power) }
+    let hot = tint.mul(pe_math.vec3(1.0f32, 0.72f32, 0.42f32)).scale(power)
+    let albedo = tint.mul(pe_math.Vec3.from_array(info.smoke))
+    let quality = if camera.compact { [1.14f32, gas.turbulence, 1.0f32, 3.0f32] } else { [1.48f32, gas.turbulence, 1.0f32, 4.0f32] }
+    let drift = atlas.motion.phase(t * gas.speed + gas.offset)
+    let row = GasRow {
+        rect, u: inv.x_axis.to_array(), v: inv.y_axis.to_array(), w: inv.z_axis.to_array()
+        first: atlas.offset(first).extend(n).to_array(), second: atlas.offset(second).extend(blend).to_array()
+        smoke: albedo.extend(pose.opacity * fade).to_array()
+        warm: warm.extend(density).to_array(), hot: hot.extend(8.0f32 * gas.density).to_array()
+        quality, drift: lo.scale(1.0f32 / n).extend(drift[1u64]).to_array()
+        curve: [if thermal { 1.0f32 } else { 0.0f32 }, info.emission * gas.density * per_m, drift[0u64], drift[2u64]]
+        upper: hi.scale(1.0f32 / n).extend(drift[3u64]).to_array()
+        from_a, from_b
     }
-    w.begin_object()
-    w.field_u64("clips",volumes.atlases.len())
-    w.field_u64("actors",volumes.sources.len())
-    w.field_u64("visible",volumes.items.len())
-    w.field_f64("boundsScreens",area.to_f64())
-    w.field_u64("bytes",volumes.bytes)
-    w.end_object()
+    // Sort by the authored anchor. Crop bounds can jump even while the
+    // camera and the effect are both stationary.
+    .Some((pos.distance(camera.eye) + pose.sort_offset, row))
 }

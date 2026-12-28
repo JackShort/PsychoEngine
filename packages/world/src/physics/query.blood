@@ -639,6 +639,37 @@ fn QueryIndex.none(w: Physics) -> QueryIndex {
     }
 }
 
+/// A short burst of current-pose queries needs the expensive shape bounds
+/// only once. If the fixed tree is stale, partitioning every body can be
+/// more expensive than scanning a single compact leaf for the whole burst.
+/// Use existing trees directly when available, and partition large worlds
+/// immediately. This index must not outlive the script's frozen scene.
+fn Physics.scene_index(w: Physics) -> QueryIndex {
+    if w.fixed_bvh_valid || w.len() > 2048u64 { return w.query_index() }
+    let x = QueryIndex.none(w)
+    x.trees = true
+    let items = Vec.with_capacity<QueryBvhItem>(w.entries.len())
+    for i in 0u64..w.entries.len() {
+        let e = w.entries[i]
+        if !e.pose.enabled { continue }
+        items.push(QueryBvhItem { bounds: e.bounds_in(w.config.plane), entry_idx: i.to_u32() })
+    }
+    if !items.is_empty() {
+        let bounds = items[0u64].bounds
+        for i in 1u64..items.len() { bounds = bounds.union_b(items[i].bounds) }
+        x.rest.nodes.push(QueryBvhNode { bounds, first: 0u32, right: 0u32, count: items.len().to_u32() })
+        x.rest.items = move items
+    }
+    x
+}
+
+/// Longer bursts amortize a full tree. Reuse the sampled bounds.
+fn QueryIndex.partition_scene(mut x: QueryIndex) {
+    if x.rest.nodes.len() != 1u64 || x.rest.items.len() < 32u64 { return }
+    let items = std.mem.replace(mut x.rest.items, Vec.new<QueryBvhItem>())
+    x.rest = QueryBvh.build(move items)
+}
+
 pub fn Physics.query_index(w: Physics) -> QueryIndex {
     let bodies = w.entries.view_of()
     let pl = w.config.plane
