@@ -2239,6 +2239,7 @@ function callOutU32(e, fnName, handle, extraArgs = [], initialLen = 128) {
 
 const UI_LAYER_READBACK_ID = 0x55494c59
 const HDR_REGION_READBACK_ID = 0x48445252
+const RESOLVED_SAMPLES_ID = 0x53414d50
 const LIVE_PICK_SIGHT_READBACK_ID = 0x5049434b
 const LIVE_PICK_VAL_READBACK_ID = 0x5049434c
 const DIAG_READBACK_MIN_ID = 4096
@@ -2481,7 +2482,6 @@ export class Renderer {
     this._scenery = null
     this._lastShadingOverrides = {}
     this._clusterErrorScale = 1
-    this._lastCamera = { eye: [0, 3.2, 8.2], target: [0, 1, 0], fov: 48, roll: 0, near: 0.1, far: 500 }
     this._lastDrawOpts = {}
     this._liveView = null
     this._uiPack = null
@@ -2767,16 +2767,6 @@ export class Renderer {
               dtSec = Math.min(0.25, Math.max(1 / 240, opts.seconds - this._lastSeconds))
             }
             this._lastSeconds = opts.seconds
-          }
-          if (Array.isArray(opts.eye) && Array.isArray(opts.target)) {
-            this._lastCamera = {
-              eye: opts.eye.slice(0, 3),
-              target: opts.target.slice(0, 3),
-              fov: Number.isFinite(opts.fov) ? opts.fov : (this._lastCamera.fov || 48),
-              roll: Number.isFinite(opts.roll) ? opts.roll : 0,
-              near: Number.isFinite(opts.nearMeters) ? opts.nearMeters : 0.1,
-              far: Number.isFinite(opts.farMeters) ? opts.farMeters : 500,
-            }
           }
         }
       } else {
@@ -3785,69 +3775,29 @@ export class Renderer {
   }
 
   async resolvedSamples(pointsJson = '[]') {
-    const pts = safeJsonParse(pointsJson, [])
-    if (!Array.isArray(pts) || pts.length < 1 || pts.length > 128) {
-      throw new Error('expected 1-128 normalized [u,v] positions')
+    const e = requireWasm().exports
+    const driver = this._driver, handle = this._handle
+    if (!handle || !this._scenePainter) throw new Error('expected a presented game frame')
+    const text = typeof pointsJson === 'string' ? pointsJson : JSON.stringify(pointsJson)
+    let ticket = 0n
+    try {
+      driver.executeSessionFrame(handle, (h, ptr, words) => withU8(e, text, (p, n) => {
+        ticket = e.pe_gpu_samples_begin(h, p, n, ptr, words)
+        return !!ticket
+      }))
+      // Claim this request before another draw can consume the queued map.
+      const bytes = await driver.mapReadback(driver.takeReadbackById(RESOLVED_SAMPLES_ID))
+      if (!bytes) throw new Error('missing resolved sample readback')
+      const report = withU8(e, bytes, (p, n) => readStringExport('pe_gpu_samples_decode', [ticket, p, n]))
+      if (!report) throw new Error('incomplete or non-finite HDR sample')
+      return report
+    } finally {
+      if (ticket) {
+        if (handle === this._handle && driver === this._driver) {
+          driver.executeSessionFrame(handle, (h, ptr, words) => e.pe_gpu_samples_release(h, ticket, ptr, words))
+        } else e.pe_gpu_samples_release(0n, ticket, 0, 0)
+      }
     }
-    // Capture the frame number synchronously before awaiting GPU readback so subsequent
-    // draw() ticks cannot advance gpuFrame past the frame whose resolved light was sampled.
-    const gpuFrame = this._frameNumber
-    const diag = await this.diagnosticFrame(this._game, JSON.stringify({ passes: ['color'] }))
-    const rep = safeJsonParse(diag.report, null)
-    const [dimW, dimH] = this._dimensions()
-    const iw = Math.max(1, (rep?.width >>> 0) || dimW)
-    const ih = Math.max(1, (rep?.height >>> 0) || dimH)
-    const colorBuf = diag.color
-    const colorView = (colorBuf && colorBuf.byteLength >= iw * ih * 8)
-      ? new DataView(colorBuf.buffer, colorBuf.byteOffset, colorBuf.byteLength)
-      : null
-    const sightBuf = diag.sight
-    const sightView = (sightBuf && sightBuf.byteLength >= iw * ih * 16)
-      ? new DataView(sightBuf.buffer, sightBuf.byteOffset, sightBuf.byteLength)
-      : null
-    const samples = pts.map((p) => {
-      const u = Number(p?.[0])
-      const v = Number(p?.[1])
-      const isNorm = Number.isFinite(u) && Number.isFinite(v) && u >= 0 && u <= 1 && v >= 0 && v <= 1
-      const x = Math.max(0, Math.min(iw - 1, Math.floor(isNorm ? u * iw : (u || 0))))
-      const y = Math.max(0, Math.min(ih - 1, Math.floor(isNorm ? v * ih : (v || 0))))
-      let r = 0, g = 0, b = 0
-      if (colorView) {
-        const bOff = (y * iw + x) * 8
-        r = f16BitsToF32(colorView.getUint16(bOff, true))
-        g = f16BitsToF32(colorView.getUint16(bOff + 2, true))
-        b = f16BitsToF32(colorView.getUint16(bOff + 4, true))
-      }
-      let depthMeters = 0
-      if (sightView) {
-        const sOff = (y * iw + x) * 16
-        const matPlus1 = sightView.getUint32(sOff + 4, true)
-        if (matPlus1 > 0) {
-          const d = sightView.getFloat32(sOff + 8, true)
-          if (Number.isFinite(d) && d >= 0) depthMeters = d
-        }
-      }
-      const rgb = [r, g, b]
-      return {
-        x, y,
-        uv: [(x + 0.5) / iw, (y + 0.5) / ih],
-        rgb,
-        linear: rgb,
-        depthMeters,
-        luma: rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722,
-      }
-    })
-    return JSON.stringify({
-      gpuFrame,
-      frame: gpuFrame,
-      width: iw,
-      height: ih,
-      exposure: Number.isFinite(rep?.exposure) ? rep.exposure : 1,
-      fov: Number.isFinite(this._lastCamera?.fov) ? this._lastCamera.fov : 48,
-      samples,
-      readBytes: samples.length * 8,
-      source: 'Resolved scene-linear sRGB D65 before sharpening, defocus, bloom, grade, grain and UI',
-    })
   }
 
   release_survey() {

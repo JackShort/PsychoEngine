@@ -1,0 +1,87 @@
+/// Sparse scene-linear sampling. Capture source, presentation metadata and
+/// texel centers together before queue submission. The client can continue
+/// drawing while each request maps its own staging buffer.
+namespace pe_render
+
+pub const RESOLVED_SAMPLES_ID: u32 = 0x53414d50u32
+priv const INVALID_SAMPLES: str = "expected 1-128 normalized [u,v] positions"
+
+pub struct ResolvedSamples {
+    pub pixels: Vec<[u32; 2]>
+    pub size: [u32; 2]
+    pub frame: u32
+    pub exposure: f32
+    pub tan_half: f32
+    image: u32
+}
+
+priv fn sample_texel(v: std.json.Value, size: [u32; 2]) -> Result<[u32; 2], str> {
+    let .List { items } = v else { return .Err(INVALID_SAMPLES) }
+    if items.len() != 2u64 { return .Err(INVALID_SAMPLES) }
+    let xy = [0u32, 0u32]
+    for i in 0u64..2u64 {
+        let .Some(c) = items[i].as_f64() else { return .Err(INVALID_SAMPLES) }
+        if !(c >= 0.0 && c <= 1.0) { return .Err(INVALID_SAMPLES) }
+        xy[i] = std.num.min((c * size[i].to_f64()).to_u32(), size[i] - 1u32)
+    }
+    .Ok(xy)
+}
+
+pub fn resolved_texels(points: str, size: [u32; 2]) -> Result<Vec<[u32; 2]>, str> {
+    if size[0] == 0u32 || size[1] == 0u32 { return .Err("expected a presented game frame") }
+    let root = std.json.Value.parse(points) catch { _ => return .Err(INVALID_SAMPLES) }
+    let .List { items } = root else { return .Err(INVALID_SAMPLES) }
+    if items.len() == 0u64 || items.len() > 128u64 { return .Err(INVALID_SAMPLES) }
+    let pixels = Vec.with_capacity<[u32; 2]>(items.len())
+    for i in 0u64..items.len() { pixels.push(sample_texel(items[i], size)?) }
+    .Ok(move pixels)
+}
+
+priv fn resolved_plan(points: str, image: u32, size: [u32; 2], frame: u32, f: FrameBlock) -> Result<ResolvedSamples, str> {
+    let focal = f.row_at(OFF_FRAME_LENS).x
+    let height = f.row_at(OFF_FRAME_SCREEN).y
+    if f.read_word(OFF_FRAME_SETTINGS + 8u64) != 0u32 || !(focal > 0.0f32 && height > 0.0f32) {
+        return .Err("expected a presented game frame")
+    }
+    let pixels = resolved_texels(points, size)?
+    .Ok(ResolvedSamples {
+        image, size, pixels: move pixels, frame,
+        exposure: f.row_at(OFF_FRAME_GRADE).y, tan_half: height / (2.0f32 * focal)
+    })
+}
+
+pub fn Painter.resolved_samples(t: Painter, points: str) -> Result<ResolvedSamples, str> {
+    if t.count == 0u32 || t.settled == 0u32 || t.filming() { return .Err("expected a presented game frame") }
+    if !t.seats.screens.is_empty() {
+        let s = t.seats.screens[0u64]
+        if s.generation == 0u32 { return .Err("expected a presented game frame") }
+        return resolved_plan(points, s.history.0.id, s.size.shown, t.count, s.previous)
+    }
+    resolved_plan(points, t.canvas.history_images[t.last_shown_turn].id, t.shown, t.count, t.last)
+}
+
+/// Each RGBA16Float texel is one eight-byte copy. A single row needs no
+/// bytesPerRow or rowsPerImage. Hold the lease until mapping is over.
+pub fn ResolvedSamples.submit(q: ResolvedSamples, mut k: Keeper) -> Result<gpu.ResourceId, str> {
+    let len = q.pixels.len() * 8u64
+    let result = try {
+        let stage = k.dev.create_buffer("scene linear samples", gpu.BufferDesc {
+            size: len, usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST | gpu.BUF_MAP_READ)
+        })?
+        let e = pe_gpu_abi.CommandEncoder.new()
+        for i in 0u64..q.pixels.len() {
+            let xy = q.pixels[i]
+            e.copy_image(
+                .Image { image: q.image, mip: 0u32, origin: [xy[0], xy[1], 0u32] },
+                .Texels { buffer: stage.id, offset: (i * 8u64).to_u32(), row_bytes: 0u32, rows: 0u32 },
+                [1u32, 1u32, 1u32],
+            )
+        }
+        e.read_later(RESOLVED_SAMPLES_ID, stage, 0u32, len.to_u32())
+        let _ = k.submit(e)?
+        Result<gpu.ResourceId, str>.Ok(stage.lease)
+    } catch {
+        err => Result<gpu.ResourceId, str>.Err("scene linear sample readback failed: ${err}")
+    }
+    result
+}

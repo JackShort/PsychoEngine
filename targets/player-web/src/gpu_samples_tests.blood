@@ -1,0 +1,43 @@
+namespace pe_player_web
+
+test "GPU samples use normalized coordinates, clamp far edges and preserve duplicates" {
+    let size = [960u32, 540u32]
+    let .Ok(xy) = pe_render.resolved_texels("[[0,0],[0.5,0.5],[1,1],[0.5,0.5]]", size) else { assert false; return }
+    assert xy.len() == 4u64
+    assert xy[0] == [0u32, 0u32]
+    assert xy[1] == [480u32, 270u32]
+    assert xy[2] == [959u32, 539u32]
+    assert xy[3] == xy[1]
+    for invalid in ["[]", "null", "{}", "bad", "[[1]]", "[[1,0,0]]", "[[1.1,0]]", "[[-0.1,1]]", "[[true,0]]"] {
+        assert pe_render.resolved_texels(invalid, size) is .Err(_)
+    }
+    assert pe_render.resolved_texels("[[0,0]]", [0u32, 2u32]) is .Err(_)
+    let list = "[[0,0]"
+    for _ in 1u64..128u64 { list.push(",[0,0]") }
+    assert pe_render.resolved_texels("${list}]", size) is .Ok(_)
+    assert pe_render.resolved_texels("${list},[0,0]]", size) is .Err(_)
+}
+
+test "GPU samples decode half-float color, project depth and reject missing or non-finite bytes" {
+    let xy = [[1u32, 1u32]]
+    let size = [3u32, 3u32]
+    let rgba = [0u8, 60u8, 0u8, 56u8, 0u8, 64u8, 0u8, 72u8]
+    let report = sample_report(xy, size, 17u32, 1.0f32, 1.0f32, world.Grade.default(), .None, rgba)
+    assert report.contains(r#""gpuFrame":17"#)
+    assert report.contains(r#""readBytes":8"#)
+    let data = std.json.Value.parse(report) catch { _ => { assert false; return } }
+    let .List { items } = interface.j_get(data, "samples") else { assert false; return }
+    assert items.len() == 1u64
+    assert interface.j_get(items[0], "depthMeters").as_f64() == .Some(8.0)
+    let .List { items: uv } = interface.j_get(items[0], "uv") else { assert false; return }
+    assert uv.len() == 2u64 && uv[0].as_f64() == .Some(0.5) && uv[1].as_f64() == .Some(0.5)
+    let .List { items: rgb } = interface.j_get(items[0], "rgb") else { assert false; return }
+    assert rgb.len() == 3u64 && rgb[0].as_f64() == .Some(1.0) && rgb[1].as_f64() == .Some(0.5) && rgb[2].as_f64() == .Some(2.0)
+    assert std.f64.abs((interface.j_get(data, "fov").as_f64() ?? 0.0) - 90.0) < 0.0001
+    assert report.contains(r#""optics":null"#)
+    assert sample_report(xy, size, 1u32, 1.0f32, 1.0f32, world.Grade.default(), .None, []) == ""
+    rgba[7] = 124u8
+    assert sample_report(xy, size, 1u32, 1.0f32, 1.0f32, world.Grade.default(), .None, rgba) == ""
+    rgba[6] = 1u8
+    assert sample_report(xy, size, 1u32, 1.0f32, 1.0f32, world.Grade.default(), .None, rgba) == ""
+}

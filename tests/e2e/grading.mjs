@@ -36,6 +36,16 @@ const row=await page.evaluate(async({grade,points,width,height})=>{
        await draw({...base,grade},4)
        const frame=r.frame_number()
        const rgb=await r.resolvedPixels(0,0,width,height)
+       // Sparse sampling must address the same post-reconstruction history.
+       const uv=points.map(([x,y])=>[(x+.5)/width,(y+.5)/height])
+       const sparse=JSON.parse(await r.resolvedSamples(JSON.stringify(uv)))
+       if(sparse.gpuFrame!==frame||sparse.readBytes!==8*points.length||sparse.samples.length!==points.length)
+         throw Error('wrong resolved sample frame or byte count')
+       points.forEach(([x,y],k)=>{
+         const start=3*(x+y*width)
+         if(!sparse.samples[k].rgb.every((channel,j)=>channel===rgb[start+j]))
+           throw Error('sparse and dense resolved colors disagree')
+       })
        if(frame!==r.frame_number())throw Error("HDR readback advanced the renderer")
        const report=JSON.parse(r.report())
        return {frame,grade:report.grade,exposure:report.exposure,state:g.digest(),

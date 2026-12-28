@@ -1,0 +1,213 @@
+/// Single-seat control plans for projects authored with the original menu.
+namespace world
+
+priv fn arcade_element(v: std.json.Value, index: u64) -> std.json.Value {
+    if v is .List { items } && index < items.len() { return items[index].clone() }
+    .Null
+}
+priv fn arcade_text(v: std.json.Value) -> str {
+    if v is .Str { value } { return value.clone() }
+    ""
+}
+priv fn arcade_part(part: str) -> str {
+    match part {
+        "ArrowUp" => return "↑"
+        "ArrowDown" => return "↓"
+        "ArrowLeft" => return "←"
+        "ArrowRight" => return "→"
+        "ShiftLeft" => return "Shift"
+        "ShiftRight" => return "R Shift"
+        "Control" => return "Ctrl"
+        "ControlLeft" => return "L Ctrl"
+        "ControlRight" => return "R Ctrl"
+        "AltLeft" => return "L Alt"
+        "AltRight" => return "R Alt"
+        "MetaLeft" => return "L Meta"
+        "MetaRight" => return "R Meta"
+        "Mouse0" => return "Left click"
+        "Mouse1" => return "Middle click"
+        "Mouse2" => return "Right click"
+        "Mouse3" => return "Mouse 4"
+        "Mouse4" => return "Mouse 5"
+        "Equal" => return "+"
+        "Minus" => return "−"
+        "Period" => return "."
+        "Comma" => return ","
+        "Slash" => return "/"
+        "Backslash" => return "\\"
+        "BracketLeft" => return "["
+        "BracketRight" => return "]"
+        _ => {
+            let b: [u8] = part
+            if part.starts_with("Key") { return std.text.from_utf8_lossy(b[3u64..b.len()]) }
+            if part.starts_with("Digit") { return std.text.from_utf8_lossy(b[5u64..b.len()]) }
+            return part.clone()
+        }
+    }
+}
+
+priv fn arcade_key_name(code: str) -> str {
+    let tokens = code.split("+")
+    let name = ""
+    for i in 0u64..tokens.len() {
+        let joint = if i == 0u64 { "" } else { "+" }
+        name = "${name}${joint}${arcade_part(tokens[i])}"
+    }
+    name
+}
+priv fn arcade_pointer(button: f64) -> str {
+    if button == 0.0 { return "Left click" }
+    if button == 1.0 { return "Middle click" }
+    if button == 2.0 { return "Right click" }
+    ""
+}
+
+priv fn arcade_chords(raw: std.json.Value, replacement: str) -> std.json.Value {
+    let names = Vec.new<str>()
+    if raw is .List { items } {
+        for i in 0u64..items.len() {
+            if Chord.parse(arcade_text(items[i])) is .Some(chord) { names.push(chord.name()) }
+        }
+    } else if Chord.parse(arcade_text(raw)) is .Some(chord) { names.push(chord.name()) }
+    if Chord.parse(replacement) is .Some(chord) {
+        if names.is_empty() { names.push(chord.name()) }
+        else { names[0u64] = chord.name() }
+    }
+    let unique = Vec.new<str>()
+    let list = std.buf.new<std.json.Value>()
+    for i in 0u64..names.len() {
+        if unique.contains(names[i]) { continue }
+        unique.push(names[i].clone())
+        list.push(tv_str(names[i]))
+    }
+    .List { items: list }
+}
+
+struct ArcadeTable { rows: Vec<std.json.Value> = [], remap: std.json.Value }
+
+priv fn ArcadeTable.add(mut table: ArcadeTable, id: str, sign: f64, label: str, raw: std.json.Value,
+    axis: i64 = -1i64, button: std.json.Value = .Null, touch: bool = false,
+    action: bool = false, mouse: std.json.Value = .Null) {
+    if !valid_id(id) { return }
+    for i in 0u64..table.rows.len() {
+        if tracked_string(table.rows[i],"id") == id && (action || tracked_number(table.rows[i],"sign") == sign) { return }
+    }
+    let control = if sign < 0.0 { "${id}-" } else { "${id}+" }
+    let row = std.json.object()
+    row.push("id",tv_str(id))
+    row.push("sign",tv_num(sign))
+    row.push("ref",tv_str(control))
+    row.push("label",tv_str(if label.is_empty() { id.clone() } else { label.clone() }))
+    row.push("keys",arcade_chords(raw,tracked_string(table.remap,control)))
+    if axis >= 0i64 { row.push("axis",tv_num(axis.to_f64())) }
+    else { row.push("touch",tv_bool(touch)) }
+    if !(button is .Null) { row.push("button",button) }
+    if !(mouse is .Null) { row.push("mouse",mouse) }
+    if action { row.push("action",tv_bool(true)) }
+    table.rows.push(row.finish())
+}
+
+priv fn arcade_binding_rows(q: std.json.Value) -> Vec<std.json.Value> {
+    let controls = tracked_field(q,"controls")
+    let table = ArcadeTable { remap: tracked_field(q,"remap") }
+    let look = tracked_flag(controls,"look")
+    if tracked_flag(controls,"move",true) {
+        let letters = ["KeyS","KeyW","KeyA","KeyD"]
+        let arrows = ["ArrowDown","ArrowUp","ArrowLeft","ArrowRight"]
+        let labels = ["Back","Forward","Left","Right"]
+        for i in 0u64..4u64 {
+            let keys = if look { tv_str(letters[i]) } else { tv_list([tv_str(letters[i]),tv_str(arrows[i])]) }
+            table.add(if i < 2u64 { "moveY" } else { "moveX" },if i%2u64 == 0u64 { -1.0 } else { 1.0 },
+                labels[i],keys,if i < 2u64 { 1i64 } else { 0i64 })
+        }
+    }
+    if look {
+        table.add("lookX",-1.0,"Look left",tv_str("ArrowLeft"),2i64)
+        table.add("lookX",1.0,"Look right",tv_str("ArrowRight"),2i64)
+        table.add("lookY",-1.0,"Look down",tv_str("ArrowDown"),3i64)
+        table.add("lookY",1.0,"Look up",tv_str("ArrowUp"),3i64)
+    }
+    if controls.get_view("axes") is .Some(.List { items }) {
+        for i in 0u64..std.num.min(6u64,items.len()) {
+            let id = tracked_string(items[i],"id")
+            let name = tracked_string(items[i],"label")
+            if name.is_empty() { name = id.clone() }
+            let labels = tracked_field(items[i],"labels")
+            let buttons = tracked_field(items[i],"buttons")
+            for slot in 0u64..2u64 {
+                let neg = slot == 0u64
+                let label = arcade_text(arcade_element(labels,slot))
+                if label.is_empty() { label = if neg { "${name} −" } else { "${name} +" } }
+                let keys = tracked_field(items[i],if neg { "negative" } else { "positive" })
+                table.add(id,if neg { -1.0 } else { 1.0 },label,keys,-1i64,
+                    arcade_element(buttons,slot),tracked_flag(items[i],"touch",true))
+            }
+        }
+    }
+    if controls.get_view("actions") is .Some(.List { items }) {
+        let defaults = ["Space","KeyE","ShiftLeft","KeyR","KeyF","KeyQ"]
+        let buttons = [0.0f64,2.0,1.0,3.0,4.0,5.0]
+        for i in 0u64..std.num.min(16u64,items.len()) {
+            let key = tracked_field(items[i],"key")
+            let button = tracked_field(items[i],"button")
+            if i < 6u64 {
+                if key is .Null { key = tv_str(defaults[i]) }
+                if button is .Null { button = tv_num(buttons[i]) }
+            }
+            table.add(tracked_string(items[i],"id"),1.0,tracked_string(items[i],"label"),key,
+                -1i64,button,tracked_flag(items[i],"touch",true),true,tracked_field(items[i],"mouse"))
+        }
+    } else {
+        table.add("fire",1.0,"Fire",tv_str("Space"),-1i64,tv_num(0.0),true,true,tv_num(0.0))
+    }
+    move table.rows
+}
+
+priv fn arcade_conflict(rows: [std.json.Value], control: str, code: str) -> str {
+    let .Some(chord) = Chord.parse(code) else { return "Choose a key, modifier or combination." }
+    let slots = chord.slots()
+    for i in 0u64..slots.len() {
+        let found = rows.len()
+        for n in 0u64..rows.len() {
+            if found == rows.len() && rows[n].get_view("keys") is .Some(.List { items }) {
+                for j in 0u64..items.len() {
+                    if Chord.parse(arcade_text(items[j])) is .Some(key) && key.slots().contains(slots[i]) {
+                        found = n
+                        break
+                    }
+                }
+            }
+            let mouse = tracked_number(rows[n],"mouse",-1.0).to_i64()
+            if mouse >= 0i64 && "mouse ${mouse}" == slots[i] { found = n }
+        }
+        if found < rows.len() && tracked_string(rows[found],"ref") != control {
+            let label = tracked_string(rows[found],"label")
+            return "${arcade_key_name(code)} is assigned to ${label}."
+        }
+    }
+    ""
+}
+
+priv fn arcade_prompt(q: std.json.Value, rows: [std.json.Value]) -> std.json.Value {
+    let out = std.json.object()
+    let id = tracked_string(q,"id")
+    let device = tracked_string(q,"device")
+    for i in 0u64..rows.len() {
+        if tracked_string(rows[i],"id") != id || !tracked_flag(rows[i],"action") { continue }
+        let label = ""
+        if device == "touch" { label = tracked_string(rows[i],"label") }
+        else if device == "gamepad" {
+            let button = tracked_number(rows[i],"button",-1.0)
+            if button >= 0.0 { label = arcade_text(arcade_element(tracked_field(q,"names"),button.to_u64())) }
+        } else {
+            label = arcade_key_name(arcade_text(arcade_element(tracked_field(rows[i],"keys"),0u64)))
+            if label.is_empty() { label = arcade_pointer(tracked_number(rows[i],"mouse",-1.0)) }
+        }
+        out.push("binding",rows[i])
+        out.push("label",tv_str(label))
+        return out.finish()
+    }
+    out.push("binding",std.json.Value.Null)
+    out.push("label",tv_str(""))
+    out.finish()
+}
