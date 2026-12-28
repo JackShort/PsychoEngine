@@ -1,0 +1,83 @@
+namespace world
+
+priv fn gas_fixture() -> GasClip {
+    let info = GasInfo {
+        edge: 8u32, frames: 4u32, origin: [-1.0f32, 0.0f32, -1.0f32],
+        extent: 2.0f32, seconds: 2.0f32, ease: 1.0f32, looped: false,
+        extinction: 5.0f32, emission: 1.0f32, smoke: [0.2f32; 3],
+    }
+    let voxels = Vec.filled<u8>(8192u64, 0u8)
+    for i in 0u64..4u64 { voxels[i * 2048u64 + (128u64 + 8u64 + 2u64) * 4u64] = (70u64 * i).to_u8() }
+    GasClip { info, voxels }
+}
+
+test "framed gas requires an in-bounds subcube per sample" {
+    let c = gas_fixture()
+    c.info.crops = Vec.filled<[f32;4]>(4u64, [0.0f32, 0.25f32, 0.75f32, 0.25f32])
+    c.info.heat = .Some([480.0f32, 1600.0f32])
+    let .Ok(bytes) = c.encode() else { assert false; return }
+    let .Ok(decoded) = GasClip.decode(bytes.view_of()) else { assert false; return }
+    assert decoded.info == c.info
+    for bad in [
+        [0.0f32; 4], [0.0f32, 0.0f32, 0.0f32, 0.125f32],
+        [0.0f32, 0.0f32, 0.76f32, 0.25f32], [-1.0f32, 0.0f32, 0.0f32, 0.5f32],
+        [0.0f32, std.f32.from_bits(0x7fc0_0000u32), 0.0f32, 0.5f32],
+    ] {
+        c.info.crops[2u64] = bad
+        assert c.encode() is .Err(_)
+    }
+    c.info.crops.truncate(2u64)
+    assert c.encode() is .Err(_)
+}
+
+test "bounded gas playback survives round trip and rejects corrupt sizes" {
+    let a = gas_fixture()
+    let .Ok(data) = a.encode() else { assert false; return }
+    let .Ok(b) = GasClip.decode(data.view_of()) else { assert false; return }
+    assert b.info == a.info
+    assert b.voxels.view_of().eq(a.voxels.view_of())
+    for n in 0u64..data.len() { assert GasClip.decode(data[0u64..n]) is .Err(_) }
+    let _ = a.voxels.pop()?
+    assert a.encode() is .Err(_)
+    a.info.frames = std.u32.MAX
+    assert a.info.raw_len() is .Err(_)
+    a.info.frames = 512u32
+    a.info.edge = 96u32
+    assert a.info.raw_len() is .Err(_)
+    a.info.edge = 0u32
+    assert a.info.raw_len() is .Err(_)
+}
+
+test "gas smoke remains continuous across the loop and a fireball does not restart" {
+    let c = gas_fixture().info
+    let g = Gas { fade: [0.0f32, 0.5f32] }
+    assert c.sample(g, 1.75f32) == .Some((2u32, 3u32, 0.625f32, 0.5f32))
+    assert c.sample(g, 2.0f32) is .None
+    assert c.sample(g, -1.0f32) is .None
+    c.looped = true
+    assert c.sample(g, 1.75f32) == .Some((3u32, 0u32, 0.5f32, 1.0f32))
+    assert c.sample(g, 2.25f32) == .Some((0u32, 1u32, 0.5f32, 1.0f32))
+    c.ease = 2.0f32
+    assert c.raw_len() is .Err(_)
+    c.looped = false
+    assert c.sample(g, 1.0f32) == .Some((2u32, 3u32, 0.25f32, 1.0f32))
+}
+
+test "gas instance defaults and validation survive project and prefab loading" {
+    let game = r#"{"id":"fire","name":"Fire","scene":"main","rules":"main"}"#
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scripts.insert("main", "{}")
+    let _ = texts.scenes.insert("main", r#"{"scene":"main","entities":[{"id":"plume","components":{"Gas":{"asset":"puff"}}}]}"#)
+    let read = read_project_playable(texts)
+    let .Some(g) = read.project.scene.entities[0u64].gas else { assert false; return }
+    assert g.asset == "puff" && !g.actor_clock && g.fade[1u64] == 0.2f32
+    assert g.speed == 1.0f32 && g.turbulence == 1.0f32 && g.density == 1.0f32 && g.fire == 1.0f32
+    assert g.check(read.project) is .Err(_)
+    assert Gas.read(g.value()) == .Ok(g.clone())
+    let _ = texts.assets.insert("puff", r#"{"digest":"0000000000000000000000000000000000000000000000000000000000000000","format":"volume","source":"assets/puff.volume","license":"test","bytes":256}"#)
+    let ok = read_project_playable(texts)
+    assert g.check(ok.project) is .Ok(_)
+    let bad = Gas { asset: "puff", turbulence: 1.1f32 }
+    assert bad.check(ok.project) is .Err(_)
+    assert Gas.read(std.json.Value.parse(r#"{"asset":"puff","extra":true}"#)?) is .Err(_)
+}

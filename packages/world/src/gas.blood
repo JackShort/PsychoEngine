@@ -1,0 +1,251 @@
+/// Resident animated smoke and fire. A gas instance references an immutable
+/// clip held once by the foundation page. Playback only interpolates samples.
+namespace world
+
+pub const MAX_GAS_PACKED: u64 = 24u64 << 20u64
+pub const MAX_GAS_RAW: u64 = 32u64 << 20u64
+priv const GAS_HEADER_LIMIT: u64 = 32u64 << 10u64
+priv const GAS_MAGIC: [u8; 8] = b"PEGAS001"
+
+@derive(Eq, Show)
+pub struct Gas {
+    pub asset: str = ""
+    pub actor_clock: bool = false
+    pub offset: f32 = 0.0f32
+    pub speed: f32 = 1.0f32
+    pub density: f32 = 1.0f32
+    pub fire: f32 = 1.0f32
+    pub turbulence: f32 = 1.0f32
+    pub fade: [f32; 2] = [0.0f32, 0.2f32]
+}
+
+pub fn Gas.default() -> Gas { Gas {} }
+
+fn read_gas(move f: Fields, mut issues: Vec<Issue>) -> Gas {
+    let gas = Gas {
+        asset: f.text("asset", "")
+        actor_clock: f.flag("actorClock", false)
+        offset: f.number("offset", 0.0f32)
+        speed: f.number("speed", 1.0f32)
+        density: f.number("density", 1.0f32)
+        fire: f.number("fire", 1.0f32)
+        turbulence: f.number("turbulence", 1.0f32)
+        fade: f.pair("fade", [0.0f32, 0.2f32])
+    }
+    f.end([], mut issues)
+    move gas
+}
+
+pub fn Gas.read(value: std.json.Value) -> Result<Gas, str> {
+    let issues = Vec.new<Issue>()
+    let .Some(f) = Fields.of(value.clone(), "Gas", mut issues) else { return .Err("Gas needs an object") }
+    let gas = read_gas(move f, mut issues)
+    if !issues.is_empty() { return .Err("${issues[0u64].path} ${issues[0u64].message}") }
+    .Ok(move gas)
+}
+
+pub fn Gas.text(g: Gas) -> str {
+    let w = Written.new()
+    w.text("asset", g.asset)
+    w.raw("actorClock", if g.actor_clock { "true" } else { "false" })
+    w.number("offset", g.offset)
+    w.number("speed", g.speed)
+    w.number("density", g.density)
+    w.number("fire", g.fire)
+    w.number("turbulence", g.turbulence)
+    w.numbers("fade", g.fade)
+    w.done()
+}
+
+pub fn Gas.value(g: Gas) -> std.json.Value {
+    std.json.Value.parse(g.text()) catch { _ => .Null }
+}
+
+pub fn Gas.check(g: Gas, project: Project) -> Result<(), str> {
+    if !(project.assets.get_view(g.asset) is .Some(a) && a.format == "volume") {
+        return .Err("Gas needs a volume asset, got ${g.asset}")
+    }
+    if !(std.f32.abs(g.offset) <= 3600.0f32 && g.speed >= 0.0f32 && g.speed <= 256.0f32
+        && g.density >= 0.0f32 && g.density <= 256.0f32 && g.fire >= 0.0f32 && g.fire <= 256.0f32
+        && g.turbulence >= 0.0f32 && g.turbulence <= 1.0f32
+        && g.fade[0u64] >= 0.0f32 && g.fade[0u64] <= 3600.0f32
+        && g.fade[1u64] >= 0.0f32 && g.fade[1u64] <= 3600.0f32) {
+        return .Err("check Gas offset, speed, density, fire, turbulence and fade")
+    }
+    .Ok(())
+}
+
+/// A one-voxel empty gutter surrounds each frame. X varies fastest, then
+/// Y, then Z. The RGBA8 values are linear: extinction, depth / 8 and two
+/// emission weights or extinction-weighted thermal moments.
+@derive(Eq, Show)
+pub struct GasInfo {
+    pub edge: u32
+    pub frames: u32
+    pub origin: [f32; 3]
+    pub extent: f32
+    pub seconds: f32
+    pub ease: f32
+    pub looped: bool
+    pub extinction: f32
+    pub emission: f32
+    pub smoke: [f32; 3]
+    pub heat: Option<[f32; 2]> = .None
+    pub crops: Vec<[f32; 4]> = []
+}
+
+pub fn GasInfo.raw_len(info: GasInfo) -> Result<u64, str> {
+    if !(info.edge >= 4u32 && info.edge <= 96u32 && info.frames >= 1u32 && info.frames <= 512u32
+        && (info.crops.is_empty() || info.crops.len() == info.frames.to_u64())
+        && info.extent >= 0.0001f32 && info.extent <= 1e5f32
+        && info.seconds >= 0.0001f32 && info.seconds <= 3600.0f32
+        && info.ease >= 1.0f32 && info.ease <= 16.0f32 && (!info.looped || info.ease == 1.0f32)
+        && info.extinction >= 0.0f32 && info.extinction <= 65536.0f32
+        && info.emission >= 0.0f32 && info.emission <= 65536.0f32) {
+        return .Err("invalid gas sequence header")
+    }
+    if info.heat is .Some(h) && !(h[0u64] >= 0.0f32 && h[0u64] < h[1u64] && h[1u64] <= 65504.0f32) {
+        return .Err("invalid gas sequence header")
+    }
+    for i in 0u64..3u64 {
+        if !(std.f32.abs(info.origin[i]) <= 1e5f32 && info.smoke[i] >= 0.0f32 && info.smoke[i] <= 1.0f32) {
+            return .Err("invalid gas sequence header")
+        }
+    }
+    for crop in info.crops {
+        let size = crop[3u64]
+        if !(size >= 0.25f32 && size <= 1.0f32) { return .Err("invalid gas sequence header") }
+        for i in 0u64..3u64 {
+            if !(crop[i] >= 0.0f32 && crop[i] + size <= 1.0f32) { return .Err("invalid gas sequence header") }
+        }
+    }
+    let n = info.edge.to_u64()
+    let raw = 4u64 * n * n * n * info.frames.to_u64()
+    if raw > MAX_GAS_RAW { return .Err("gas sequence exceeds 32 MiB decoded") }
+    .Ok(raw)
+}
+
+/// A looping clip crosses back to the first sample. A one-shot expires
+/// before it could interpolate into the original flash.
+pub fn GasInfo.sample(info: GasInfo, gas: Gas, clock: f32) -> Option<(u32, u32, f32, f32)> {
+    let t = clock * gas.speed + gas.offset
+    if !std.f32.is_finite(t) || t < 0.0f32 || info.frames == 0u32 { return .None }
+    let alpha = 1.0f32
+    let u = t / info.seconds
+    let fraction = if info.looped {
+        u - std.f32.floor(u)
+    } else {
+        if t >= info.seconds { return .None }
+        if gas.fade[0u64] > 0.0f32 { alpha = pe_math.f32_min(alpha, t / gas.fade[0u64]) }
+        if gas.fade[1u64] > 0.0f32 { alpha = pe_math.f32_min(alpha, (info.seconds - t) / gas.fade[1u64]) }
+        1.0f32 - std.f32.pow(1.0f32 - u, info.ease)
+    }
+    let k = fraction * (if info.looped { info.frames } else { info.frames - 1u32 }).to_f32()
+    let i = if k < info.frames.to_f32() { k.to_u32() } else { info.frames - 1u32 }
+    let j = if i + 1u32 < info.frames { i + 1u32 } else if info.looped { 0u32 } else { i }
+    .Some((i, j, k - std.f32.floor(k), alpha))
+}
+
+
+pub fn GasInfo.text(info: GasInfo) -> str {
+    let w = Written.new()
+    w.count("edge", info.edge.to_u64())
+    w.count("frames", info.frames.to_u64())
+    w.numbers("origin", info.origin)
+    w.number("extent", info.extent)
+    w.number("seconds", info.seconds)
+    w.number("ease", info.ease)
+    w.raw("looped", if info.looped { "true" } else { "false" })
+    w.number("extinction", info.extinction)
+    w.number("emission", info.emission)
+    w.numbers("smoke", info.smoke)
+    if info.heat is .Some(h) { w.numbers("heat", h) }
+    if !info.crops.is_empty() {
+        let rows = Vec.with_capacity<str>(info.crops.len())
+        for c in info.crops { rows.push(numbers_text(c)) }
+        w.list("crops", rows.view_of())
+    }
+    w.done()
+}
+
+pub fn GasInfo.read(text: str) -> Result<GasInfo, str> {
+    let issues = Vec.new<Issue>()
+    let .Some(f) = Fields.of_text(text, "gas sequence", mut issues) else { return .Err("invalid gas sequence header") }
+    f.needs(["edge", "frames", "origin", "extent", "seconds", "ease", "looped", "extinction", "emission", "smoke"])
+    let info = GasInfo {
+        edge: f.count("edge", 0u32)
+        frames: f.count("frames", 0u32)
+        origin: f.triple("origin", [0.0f32; 3])
+        extent: f.number("extent", 0.0f32)
+        seconds: f.number("seconds", 0.0f32)
+        ease: f.number("ease", 0.0f32)
+        looped: f.flag("looped", false)
+        extinction: f.number("extinction", 0.0f32)
+        emission: f.number("emission", 0.0f32)
+        smoke: f.triple("smoke", [0.0f32; 3])
+        heat: f.maybe_pair("heat")
+        crops: f.quads("crops")
+    }
+    f.end([], mut issues)
+    if !issues.is_empty() { return .Err("${issues[0u64].path} ${issues[0u64].message}") }
+    let _ = info.raw_len()?
+    .Ok(move info)
+}
+
+pub struct GasClip {
+    pub info: GasInfo
+    pub voxels: Vec<u8>
+}
+
+pub fn GasClip.encode(clip: GasClip) -> Result<Vec<u8>, str> {
+    if clip.voxels.len() != clip.info.raw_len()? { return .Err("gas voxel count does not match header") }
+    let text = clip.info.text()
+    let header: [u8] = text
+    if header.len() > GAS_HEADER_LIMIT { return .Err("gas header too large") }
+    let compressed = pe_codec.asset_deflate(clip.voxels.view_of(), 6u8)
+    let size = 18u64 + header.len() + compressed.len()
+    if size > MAX_GAS_PACKED { return .Err("gas sequence exceeds 24 MiB, reduce resolution or frame count") }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_bytes(GAS_MAGIC)
+    let n = header.len().to_u32()
+    for s in [0u32, 8u32, 16u32, 24u32] { out.push_byte((n >> s).to_u8()) }
+    out.push_bytes(header)
+    // zlib level 6 envelope around the same deterministic DEFLATE stream as
+    // other cooked assets. The trailer is the Adler checksum in network order.
+    out.push_byte(120u8)
+    out.push_byte(156u8)
+    out.push_bytes(compressed.view_of())
+    let checksum = std.compress.deflate.adler32(clip.voxels.view_of())
+    for s in [24u32, 16u32, 8u32, 0u32] { out.push_byte((checksum >> s).to_u8()) }
+    .Ok(out.into_vec())
+}
+
+priv fn gas_parse(data: [u8]) -> Result<(GasInfo, u64), str> {
+    if data.len() < 12u64 || data.len() > MAX_GAS_PACKED { return .Err("invalid gas sequence") }
+    for i in 0u64..8u64 { if data[i] != GAS_MAGIC[i] { return .Err("invalid gas sequence") } }
+    let n = data[8u64].to_u64() | (data[9u64].to_u64() << 8u64)
+        | (data[10u64].to_u64() << 16u64) | (data[11u64].to_u64() << 24u64)
+    if n > GAS_HEADER_LIMIT || data.len() <= 12u64 + n { return .Err("truncated gas header") }
+    let header = std.bytes.Bytes.with_capacity(n)
+    header.push_bytes(data[12u64..12u64 + n])
+    let .Ok(text) = (try std.text.from_utf8(header.into_vec())) else { return .Err("invalid gas sequence header") }
+    let info = GasInfo.read(text)?
+    .Ok((move info, 12u64 + n))
+}
+
+/// Metadata readers never allocate or inflate a frame.
+pub fn GasClip.header(data: [u8]) -> Result<GasInfo, str> {
+    let (info, _) = gas_parse(data)?
+    .Ok(move info)
+}
+
+pub fn GasClip.decode(data: [u8]) -> Result<GasClip, str> {
+    let (info, at) = gas_parse(data)?
+    let size = info.raw_len()?
+    let options = std.compress.deflate.Options { max_out: size, max_blocks: std.u64.MAX, size_hint: size }
+    let voxels = std.compress.deflate.inflate_zlib(data[at..data.len()], options) catch {
+        _ => return .Err("invalid compressed gas frame data")
+    }
+    if voxels.len() != size { return .Err("truncated gas frame data") }
+    .Ok(GasClip { info: move info, voxels: move voxels })
+}
