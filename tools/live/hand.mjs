@@ -470,12 +470,18 @@ export function handMath() {
         if (o.lo[i] > box.hi[i] + reach || o.hi[i] < box.lo[i] - reach) continue
         const away = Math.max(0, o.lo[j] - box.hi[j], box.lo[j] - o.hi[j], o.lo[k] - box.hi[k], box.lo[k] - o.hi[k])
         if (away > reach) continue
+        // When a desk already touches its neighbour, line up with that desk
+        // before reaching across a gap. Use the contact tolerance of until().
+        const beside = away <= 1e-3
+        if (best?.beside && !beside) continue
         const its = [o.lo[i], o.hi[i], (o.lo[i] + o.hi[i]) / 2]
         for (const [a, b] of [[0, 0], [0, 1], [1, 0], [1, 1], [2, 2]]) {
           const d = its[b] - mine[a]
           // Of two that are as near, the one beside it wins over the one farther off, and a side over the middle.
           const cost = Math.abs(d) + away * 1e-3 + (a === 2 ? 1e-3 : 0)
-          if (Math.abs(d) <= tolerance && (!best || cost < best.cost)) best = { d, cost, value: its[b], o }
+          if (Math.abs(d) <= tolerance && (!best || beside !== best.beside || cost < best.cost)) {
+            best = { d, cost, value: its[b], o, beside }
+          }
         }
       }
       if (!best) continue
