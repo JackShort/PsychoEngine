@@ -79,12 +79,16 @@ test "runtime parameters pack two GPU ranges and keep preview values out of snap
     assert text.contains(r#""lock":{"count":0,"slot":0}"#)
 }
 
-priv fn editable_params(params: str, triggers: str) -> Project {
+priv fn declared_params(params: str, triggers: str, sequences: str = "{}") -> Reading {
     let raw = r#"{"game":{"schema":1,"id":"switch","name":"Switch","scene":"main","seed":9,"tickLimit":600,"rules":"game",
-        "environment":{},"terrain":{"form":"void","water":"dry"},"play":{"state":{},"params":PARAMS,"triggers":TRIGGERS}},
+        "environment":{},"terrain":{"form":"void","water":"dry"},"play":{"state":{},"params":PARAMS,"triggers":TRIGGERS,"sequences":SEQUENCES}},
         "scripts":{"game":""},"scene":{"schema":1,"scene":"main","entities":[{"id":"camera","name":"Camera","tags":[],"components":{
         "Transform":{"translation":[0,3,9],"rotation":[0,0,0,1],"scale":[1,1,1]},"Camera":{"target":[0,1,0],"fov":48}}}]}}"#
-    read_world(raw.replace("PARAMS",params).replace("TRIGGERS",triggers)).project
+    read_world(raw.replace("PARAMS",params).replace("TRIGGERS",triggers).replace("SEQUENCES",sequences))
+}
+
+priv fn editable_params(params: str, triggers: str) -> Project {
+    declared_params(params,triggers).project
 }
 
 test "runtime parameters preserve valid writes and restore retired triggers or pending values after edits" {
@@ -131,4 +135,27 @@ test "runtime parameters preserve valid writes and restore retired triggers or p
     assert run.parameter_info(preview,true).contains("\"pending\":5")
     assert run.step() is .Ok(_)
     assert run.state.play.params.get("power") == .Some(.Number { v: 5.0f32 })
+}
+
+test "runtime parameters validate in the reader and combine host and sequence triggers in the script frame" {
+    let seq = r#"{"intro":{"version":1,"fps":[60,1],"shots":[{"id":"wide","range":[0,12],"camera":"camera"}],
+        "triggers":[{"frame":0,"name":"door","detail":"scene"}]}}"#
+    let bad = declared_params(r#"{"broken":{"type":"bool","default":0}}"#,r#"{"door":{"writers":["script"]}}"#,seq)
+    let declaration = false
+    let binding = false
+    for issue in bad.issues.view_of() {
+        if issue.path.contains("params") { declaration = true }
+        if issue.path.contains("sequences.intro") && issue.message.contains("sequence writer") { binding = true }
+    }
+    assert declaration && binding
+    let valid = declared_params("{}",r#"{"door":{"writers":["sequence","host"]}}"#,seq)
+    let .Ok(a) = Arcade.from_project(valid.project) else { assert false; return }
+    assert a.runtime.sequences.command(r#"{"play":"intro"}"#,0u32) is .Ok(_)
+    let events = Vec.new<SimEvent>()
+    let receipts = Vec.new<Receipt>()
+    let commands = [Command.input("host",1u32,0u8,r#"{"triggers":["door"]}"#)]
+    assert a.step_pre_scripts_compiled(1u32,0u8,commands,mut events,mut receipts) is .Ok(_)
+    let frame = a.make_world_view(1u32,0u8,1u32,.None)
+    assert frame.triggers_json == r#"[{"name":"door","source":"host","tick":1,"count":1},{"name":"door","source":"sequence","tick":1,"count":2,"detail":"scene"}]"#
+    assert a.params.history.get_view("door") is .Some(h) && h.last.source == .Sequence && h.count == 2u32
 }

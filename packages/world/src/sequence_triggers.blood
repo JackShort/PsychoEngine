@@ -1,0 +1,75 @@
+/// Sequence triggers share the world's write history. The declaration is
+/// checked once during loading. Keep order among entries on the same frame
+/// even if the author supplied the rest of the list out of order.
+namespace world
+
+pub struct SequenceTrigger {
+    pub frame: u32
+    pub name: str
+    pub detail: str
+    order: u32
+}
+
+fn sequence_triggers(sequence: std.json.Value, end: f64) -> Result<Vec<SequenceTrigger>,str> {
+    let .Some(value) = sequence.get_view("triggers") else { return .Ok([]) }
+    let .List { items } = value else { return .Err("triggers must be an array") }
+    if items.len() > MAX_TRIGGERS_PER_TICK {
+        return .Err("${items.len()} triggers, at most 32 are allowed in a sequence that a game plays, because a skip brings all of them in one tick")
+    }
+    let out = Vec.with_capacity<SequenceTrigger>(items.len())
+    for i in 0u64..items.len() {
+        let row = items[i]
+        let .Some(.Str { value: name }) = row.get_view("name") else { return .Err("missing trigger name") }
+        let .Some(at) = row.get_view("frame") else { return .Err("missing trigger frame") }
+        let .Some(frame) = at.as_u64() else { return .Err("invalid trigger frame") }
+        if frame > 4294967295u64 || frame.to_f64() >= end {
+            return .Err("trigger ${name} at frame ${frame} outside sequence")
+        }
+        let detail = if row.get_view("detail") is .Some(v) { v.encode() } else { "null" }
+        if detail.len() > 1024u64 { return .Err("trigger ${name} at frame ${frame}: detail is over 1024 bytes") }
+        out.push(SequenceTrigger { frame: frame.to_u32(), name: name.clone(), detail: move detail, order: i.to_u32() })
+    }
+    if out.len() > 1u64 {
+        out.sort_by(|a: SequenceTrigger,b: SequenceTrigger| -> Ordering {
+            if a.frame == b.frame { a.order.cmp(b.order) } else { a.frame.cmp(b.frame) }
+        })
+    }
+    .Ok(move out)
+}
+
+fn CutsceneRuntime.validate_bindings(rt: CutsceneRuntime, params: ParamStore) -> Result<(),str> {
+    for i in 0u64..rt.sequences.len() {
+        let spec = rt.sequences.val(i)
+        params.check_sequence_triggers(spec.triggers.view_of())?
+    }
+    .Ok(())
+}
+
+fn ParamStore.check_sequence_triggers(params: ParamStore, triggers: [SequenceTrigger]) -> Result<(),str> {
+    for item in triggers {
+        let .Some(decl) = params.triggers.get_view(item.name) else {
+            return .Err("unknown runtime trigger ${item.name}")
+        }
+        if !decl.allows(.Sequence) { return .Err("sequence writer not allowed for trigger ${item.name}") }
+    }
+    .Ok(())
+}
+
+priv fn SequenceSpec.trigger_after(spec: SequenceSpec, at: f64) -> u64 {
+    let lo = 0u64
+    let hi = spec.triggers.len()
+    while lo < hi {
+        let mid = lo + (hi-lo)/2u64
+        if spec.triggers[mid].frame.to_f64() <= at { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+fn SequenceSpec.fire_between(spec: SequenceSpec, tick: u32, after: f64, frame: f64, to: f64, skip: bool,
+    mut params: ParamStore, mut events: Vec<SimEvent>) -> Result<(),str> {
+    for i in spec.trigger_after(after)..spec.trigger_after(to) {
+        let t = spec.triggers[i]
+        params.fire(t.name,t.detail,.Sequence,tick,skip && t.frame.to_f64() > frame,mut events)?
+    }
+    .Ok(())
+}

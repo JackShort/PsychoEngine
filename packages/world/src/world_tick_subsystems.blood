@@ -888,6 +888,7 @@ pub struct SequenceSpec {
     pub events: Vec<(u32, str)>
     pub subtitles: Vec<pe_codec.Subtitle> = []
     pub markers: Vec<SequenceMarker> = []
+    pub triggers: Vec<SequenceTrigger> = []
 }
 
 fn SequenceSpec.frame(spec: SequenceSpec, elapsed: u32, speed: f64) -> f64 {
@@ -989,7 +990,7 @@ pub fn CutsceneRuntime.clone_cutscene(c: CutsceneRuntime, lend: bool = false) ->
                 id: sp.id.clone(), fps_num: sp.fps_num, fps_den: sp.fps_den
                 duration_ticks: sp.duration_ticks, end_frame: sp.end_frame
                 skippable: sp.skippable, skip_control: sp.skip_control.clone()
-                shots: move shots, events: move evs, subtitles: sp.subtitles.clone(), markers: sp.markers.clone()
+                shots: move shots, events: move evs, subtitles: sp.subtitles.clone(), markers: sp.markers.clone(), triggers: sp.triggers.clone()
             })
         }
     }
@@ -1272,10 +1273,11 @@ fn CutsceneRuntime.load(json_text: str) -> Result<CutsceneRuntime, str> {
             return .Err("sequences.${keys[i]}: ${why}")
         }
         let markers = sequence_markers(sv, end_frame)?
+        let triggers = sequence_triggers(sv, end_frame)?
         let _ = rt.sequences.insert(keys[i].clone(), SequenceSpec {
             id: keys[i].clone(), fps_num, fps_den, duration_ticks: dur, end_frame
             skippable, skip_control: move skip_control
-            shots: move shots, events: move evs, subtitles: move subtitles, markers: move markers
+            shots: move shots, events: move evs, subtitles: move subtitles, markers: move markers, triggers: move triggers
         })
     }
     .Ok(move rt)
@@ -1314,13 +1316,18 @@ pub fn CutsceneRuntime.advance_with_catalog(
     catalog: AnimatedCatalog,
 ) -> Option<(Lens, Vec<(str, StagedPose)>)> {
     let events = Vec.new<SimEvent>()
-    rt.advance_noted(tick, controls, poses, catalog, mut events)
+    // A standalone camera preview has no simulation sink.
+    let params = ParamStore.new()
+    match rt.advance_noted(tick, controls, poses, catalog, mut events, mut params, false) {
+        .Ok(out) => move out
+        .Err(_) => .None
+    }
 }
 
 fn CutsceneRuntime.advance_noted(
     mut rt: CutsceneRuntime, tick: u32, controls: ControlsState, poses: Poses,
-    catalog: AnimatedCatalog, mut events: Vec<SimEvent>,
-) -> Option<(Lens, Vec<(str, StagedPose)>)> {
+    catalog: AnimatedCatalog, mut events: Vec<SimEvent>, mut params: ParamStore, commit: bool = true
+) -> Result<Option<(Lens, Vec<(str, StagedPose)>)>,str> {
     rt.tick_events.clear()
     rt.skip_isolation.spent_control = .None
     rt.skip_isolation.held_input = false
@@ -1362,12 +1369,12 @@ fn CutsceneRuntime.advance_noted(
 
     let .Some(seq_id) = rt.playing_id else {
         rt.active_shot_lights.clear()
-        return .None
+        return .Ok(.None)
     }
     rt.hear_voters(controls)
     let .Some(spec_v) = rt.sequences.get_view(seq_id) else {
         rt.clear_playing()
-        return .None
+        return .Ok(.None)
     }
 
     let skip_now = req == .Some("skip") && rt.active_skippable
@@ -1408,8 +1415,11 @@ fn CutsceneRuntime.advance_noted(
     if skip_now {
         sequence_note(mut rt.tick_events,mut events,tick,seq_id,"skip",pe_math.f64_min(frame,to))
     }
+    let after = if dt_ticks == 0u32 { -1.0f64 } else { spec_v.frame(dt_ticks-1u32,rt.rate) }
+    if commit && !spec_v.triggers.is_empty() && !rt.paused {
+        spec_v.fire_between(tick,after,frame,to,skip_now,mut params,mut events)?
+    }
     if !spec_v.markers.is_empty() && !rt.paused {
-        let after = if dt_ticks == 0u32 { -1.0f64 } else { spec_v.frame(dt_ticks-1u32,rt.rate) }
         for i in spec_v.marker_after(after)..spec_v.marker_after(to) {
             let marker = spec_v.markers[i]
             let at = marker.frame.to_f64()
@@ -1420,7 +1430,7 @@ fn CutsceneRuntime.advance_noted(
         sequence_note(mut rt.tick_events,mut events,tick,seq_id,"end",spec_v.end_frame,skip_now)
         rt.clear_playing()
         rt.skip_isolation.spent_control = move spent_ctrl
-        return .None
+        return .Ok(.None)
     }
     // Cutscene remains active for this tick: apply `holdInput` isolation for gameplay scripts.
     rt.skip_isolation.held_input = rt.hold_input
@@ -1432,7 +1442,7 @@ fn CutsceneRuntime.advance_noted(
         }
     }
     let shot_idx = spec_v.shot_at(frame)
-    let .Some(si) = shot_idx else { return .None }
+    let .Some(si) = shot_idx else { return .Ok(.None) }
     let sh = spec_v.shots[si]
     let is_cut = match rt.last_shot_idx { .Some(prev) => prev != si, .None => true }
     rt.last_shot_idx = .Some(si)
@@ -1501,7 +1511,7 @@ fn CutsceneRuntime.advance_noted(
     let lens = Lens.opening(eye, target, sh.fov)
     lens.roll = roll
     lens.cut = is_cut
-    .Some((lens, move staged_out))
+    .Ok(.Some((lens, move staged_out)))
 }
 
 pub fn CutsceneRuntime.state_json(rt: CutsceneRuntime) -> str {
