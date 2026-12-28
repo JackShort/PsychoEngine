@@ -55,7 +55,9 @@ impl Mix {
 
 /// How high a heap of radius one stands at a distance from its middle.
 fn profile(r: f32) -> f32 {
-    0.42 * (1. - r).max(0.).powf(1.25)
+    // A one-bit difference in platform powf changes the cooked mesh digest.
+    let x = f64::from((1. - r).max(0.));
+    0.42 * (x * x.sqrt().sqrt()) as f32
 }
 pub(super) fn heap(index: usize, seed: u32, at: Vec3, radius: f32, solids: &[Solid], first: u32, out: &mut Vec<Triangle>) -> Mound {
     let mut dice = Dice { seed, heap: index as i32, turn: 0 };
@@ -147,4 +149,25 @@ pub(super) fn heap(index: usize, seed: u32, at: Vec3, radius: f32, solids: &[Sol
         }
     }
     mound
+}
+
+/// Positions feed the packed model digest. Round x^(5/4) once to f32
+/// before applying the same height scale as the rest of the geometry.
+#[test]
+fn rubble_profile_is_independent_of_platform_powf() {
+    assert_eq!(profile(0.), 0.42);
+    assert_eq!(profile(1.), 0.);
+    assert_eq!(profile(1.05), 0.);
+    // Radii from a seeded fracture. The expected powers were rounded
+    // independently by comparing x^5 with fourth powers of f32 midpoints.
+    for (radius, expected) in [
+        (0x3f61_8eeb, 0x3cf0_41c5),
+        (0x3f0c_744f, 0x3e1f_1b96),
+        (0x3e48_bfb3, 0x3ea3_b445),
+    ] {
+        assert_eq!(
+            profile(std::hint::black_box(f32::from_bits(radius))).to_bits(),
+            expected
+        );
+    }
 }
