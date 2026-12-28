@@ -13,7 +13,10 @@ pub const SHELF_MOST_BYTES: u64 = 1073741824u64
 /// Leading BLAKE3 seal length per part file (`checkpoint.rs::DIGEST`).
 pub const SHELF_DIGEST_LEN: u64 = 32u64
 /// Binary cache magic header for cooked scenery scopes stored on the shelf.
-pub const COOK_PART_CACHE_MAGIC: str = "pe-cook-part-1"
+pub const COOK_PART_CACHE_MAGIC: str = "pe-cook-part-2"
+/// Maximum bytes for a single whole-scene snapshot stored in `.engine/cook-parts` (128 MiB)
+/// so large multi-building scenes do not evict per-model cluster drafts under `SHELF_MOST_BYTES`.
+priv const SHELF_MAX_WHOLE_SCENE_BYTES: u64 = 134217728u64
 
 /// Computes the 32-byte BLAKE3 seal over `(name, body)` (`checkpoint.rs::seal`).
 /// Covering `name` ensures a file copied over another key is rejected as missing.
@@ -34,23 +37,24 @@ priv fn shelf_valid_part_name(name: str) -> bool {
     true
 }
 
-/// Atomically writes `[seal(name, body), body]` to `<folder>/<name>` (`checkpoint.rs::put`).
-pub fn shelf_put(folder: str, name: str, body: [u8]) -> Result<(), EngineFault> needs { std.sys.Fs } {
+/// Atomically writes a caller-preframed `[0..32 seal placeholder, body]` buffer by computing
+/// `shelf_seal(name, body)` directly into `framed[0..32]` with zero extra copy of `body`.
+pub fn shelf_put_preframed(folder: str, name: str, move framed: Vec<u8>) -> Result<(), EngineFault> needs { std.sys.Fs } {
     if !shelf_valid_part_name(name) {
         return .Err(EngineFault.new("invalid_request", "invalid shelf part name '${name}'"))
+    }
+    if framed.len() < SHELF_DIGEST_LEN {
+        return .Err(EngineFault.new("invalid_request", "preframed shelf buffer shorter than seal"))
     }
     std.sys.Fs.make_dir_all(folder) catch {
         _ => return .Err(EngineFault.new("io_error", "failed to create shelf directory '${folder}'"))
     }
-    let seal = shelf_seal(name, body)
+    let seal = shelf_seal(name, framed.view_of()[SHELF_DIGEST_LEN..framed.len()])
+    for i in 0u64..SHELF_DIGEST_LEN { framed[i] = seal[i] }
     let seal_hex = pe_codec.hex_encode(seal)
     let suffix = short_digest(seal_hex, 12u64)
     let path = "${folder}/${name}"
     let part = "${folder}/${name}.${suffix}.part"
-
-    let framed = Vec.with_capacity<u8>(SHELF_DIGEST_LEN + body.len())
-    framed.push_bytes(seal)
-    framed.push_bytes(body)
 
     let wrote = std.sys.Fs.write(part, framed) catch {
         _ => {
@@ -68,18 +72,42 @@ pub fn shelf_put(folder: str, name: str, body: [u8]) -> Result<(), EngineFault> 
     .Ok(())
 }
 
-/// Reads `<folder>/<name>` if present and its leading 32-byte BLAKE3 seal matches (`checkpoint.rs::get`).
-pub fn shelf_get(folder: str, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+/// Atomically writes `[seal(name, body), body]` to `<folder>/<name>` (`checkpoint.rs::put`).
+pub fn shelf_put(folder: str, name: str, body: [u8]) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    if !shelf_valid_part_name(name) {
+        return .Err(EngineFault.new("invalid_request", "invalid shelf part name '${name}'"))
+    }
+    let framed = Vec.with_capacity<u8>(SHELF_DIGEST_LEN + body.len())
+    for _ in 0u64..SHELF_DIGEST_LEN { framed.push(0u8) }
+    framed.push_bytes(body)
+    shelf_put_preframed(folder, name, move framed)
+}
+
+/// Verifies a raw on-disk shelf buffer `[seal, body]` in-place without allocating a copy.
+pub fn shelf_verify_raw(name: str, raw: [u8]) -> bool {
+    if !shelf_valid_part_name(name) || raw.len() < SHELF_DIGEST_LEN { return false }
+    let body = raw[SHELF_DIGEST_LEN..raw.len()]
+    let expected = shelf_seal(name, body)
+    for i in 0u64..SHELF_DIGEST_LEN {
+        if raw[i] != expected[i] { return false }
+    }
+    true
+}
+
+/// Reads `<folder>/<name>` and verifies its leading 32-byte BLAKE3 seal, returning the raw
+/// sealed buffer (body starts at `SHELF_DIGEST_LEN`) with zero extra payload copy.
+pub fn shelf_get_raw_verified(folder: str, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     if !shelf_valid_part_name(name) { return .None }
     let path = "${folder}/${name}"
     let raw = std.sys.Fs.read(path) catch { _ => return .None }
-    if raw.len() < SHELF_DIGEST_LEN { return .None }
-    let view = raw.view_of()
-    let body = view[SHELF_DIGEST_LEN..raw.len()]
-    let expected = shelf_seal(name, body)
-    for i in 0u64..SHELF_DIGEST_LEN {
-        if view[i] != expected[i] { return .None }
-    }
+    if !shelf_verify_raw(name, raw.view_of()) { return .None }
+    .Some(move raw)
+}
+
+/// Reads `<folder>/<name>` if present and its leading 32-byte BLAKE3 seal matches (`checkpoint.rs::get`).
+pub fn shelf_get(folder: str, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Some(raw) = shelf_get_raw_verified(folder, name) else { return .None }
+    let body = raw.view_of()[SHELF_DIGEST_LEN..raw.len()]
     let out = Vec.with_capacity<u8>(body.len())
     out.push_bytes(body)
     .Some(move out)
@@ -256,14 +284,14 @@ priv fn scenery_game_record(raw: str) -> str {
     std.json.encode<std.json.Value>(game)
 }
 
-/// Computes a deterministic BLAKE3 cache key over every project record and asset payload that
-/// affects `art.cook_scene` / `art.cook_scene_with_cells` / `art.cook_scene_streamed`.
-pub fn cook_scenery_cache_key(
+/// Computes a deterministic BLAKE3 cache key using pre-computed `(byte_len, blake3_bytes)`
+/// digests per source asset so verified disk loads never re-hash multi-megabyte source files.
+pub fn cook_scenery_cache_key_with_digests(
     kind: str,
     level_name: str,
     base_project: Project,
     scoped_project: Project,
-    sources: pe_codec.SortedMap<Result<Vec<u8>, str>>,
+    source_digests: pe_codec.SortedMap<Result<(u64, [u8; 32]), str>>,
     fail_on_faults: bool,
 ) -> str {
     let h = pe_codec.Blake3Hasher.new()
@@ -307,19 +335,19 @@ pub fn cook_scenery_cache_key(
     }
     h.update_u64_le(fcount)
 
-    // Hash every resolved source asset payload (or error message) in sorted ID order.
-    h.update_u64_le(sources.len())
-    for i in 0u64..sources.len() {
-        let .Some(aid) = sources.key_at(i) else { continue }
-        let .Some(val) = sources.val_at_view(i) else { continue }
+    let nsrc = source_digests.len()
+    h.update_u64_le(nsrc)
+    for i in 0u64..nsrc {
+        let .Some(aid) = source_digests.key_at(i) else { continue }
+        let .Some(val) = source_digests.val_at_view(i) else { continue }
         h.update_str("src:")
         h.update_u64_le(aid.len())
         h.update_str(aid)
         match val {
-            .Ok(bytes) => {
+            .Ok((blen, b3)) => {
                 h.update_u32_le(1u32)
-                h.update_u64_le(bytes.len())
-                h.update(pe_codec.digest_bytes(bytes.view_of()))
+                h.update_u64_le(blen)
+                h.update(b3)
             }
             .Err(why) => {
                 h.update_u32_le(0u32)
@@ -329,6 +357,43 @@ pub fn cook_scenery_cache_key(
         }
     }
     "s-${h.finish_hex()}"
+}
+
+/// Computes a deterministic BLAKE3 cache key over every project record and asset payload that
+/// affects `art.cook_scene` / `art.cook_scene_with_cells` / `art.cook_scene_streamed`.
+pub fn cook_scenery_cache_key(
+    kind: str,
+    level_name: str,
+    base_project: Project,
+    scoped_project: Project,
+    sources: pe_codec.SortedMap<Result<Vec<u8>, str>>,
+    fail_on_faults: bool,
+) -> str {
+    let nsrc = sources.len()
+    let src_digests = Vec.filled<[u8; 32]>(nsrc, [0u8; 32])
+    if nsrc >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<[u8; 32]>(mut src_digests.items.slice_mut(0u64, nsrc), 1u64, |idx: u64, mut slot: [[u8; 32]]| {
+            if sources.val_at_view(idx) is .Some(.Ok(bytes)) {
+                slot[0u64] = pe_codec.digest_bytes(bytes.view_of())
+            }
+        })
+    } else {
+        for i in 0u64..nsrc {
+            if sources.val_at_view(i) is .Some(.Ok(bytes)) {
+                src_digests[i] = pe_codec.digest_bytes(bytes.view_of())
+            }
+        }
+    }
+    let dm = pe_codec.SortedMap.new<Result<(u64, [u8; 32]), str>>()
+    for i in 0u64..nsrc {
+        let .Some(aid) = sources.key_at(i) else { continue }
+        let .Some(val) = sources.val_at_view(i) else { continue }
+        match val {
+            .Ok(bytes) => { let _ = dm.insert(aid.to_owned(), .Ok((bytes.len(), src_digests[i]))) }
+            .Err(why) => { let _ = dm.insert(aid.to_owned(), .Err(why.clone())) }
+        }
+    }
+    cook_scenery_cache_key_with_digests(kind, level_name, base_project, scoped_project, dm, fail_on_faults)
 }
 
 priv fn push_shelf_u64(mut out: Vec<u8>, v: u64) {
@@ -370,20 +435,21 @@ priv fn read_shelf_str(b: [u8], mut off: u64) -> Option<str> {
     .Some(move s)
 }
 
-/// Encodes a `CookedSceneryResult` into a deterministic binary blob for `.engine/cook-parts`.
-pub fn encode_cooked_scenery_part(res: CookedSceneryResult) -> Vec<u8> {
+priv fn encode_cooked_scenery_part_prefixed(res: CookedSceneryResult, lead_zeros: u64) -> Vec<u8> {
     let magic: [u8] = COOK_PART_CACHE_MAGIC
-    let est: u64 = 128u64
+    let est: u64 = lead_zeros + 128u64
     for i in 0u64..res.files.len() {
         if res.files.val_at_view(i) is .Some(v) { est += v.len() + 48u64 }
     }
     let out = Vec.with_capacity<u8>(est)
+    for _ in 0u64..lead_zeros { out.push(0u8) }
     out.push_bytes(magic)
     push_shelf_u64(mut out, res.model_count)
     push_shelf_u64(mut out, res.material_layer_count)
     push_shelf_u64(mut out, res.page_count)
     out.push(if res.has_sky { 1u8 } else { 0u8 })
     out.push(if res.is_native_target { 1u8 } else { 0u8 })
+    out.push(if res.has_coarse_traced { 1u8 } else { 0u8 })
     push_shelf_str(mut out, res.target_name)
     push_shelf_u64(mut out, res.faults.len())
     for i in 0u64..res.faults.len() { push_shelf_str(mut out, res.faults[i]) }
@@ -400,6 +466,11 @@ pub fn encode_cooked_scenery_part(res: CookedSceneryResult) -> Vec<u8> {
     out
 }
 
+/// Encodes a `CookedSceneryResult` into a deterministic binary blob for `.engine/cook-parts`.
+pub fn encode_cooked_scenery_part(res: CookedSceneryResult) -> Vec<u8> {
+    encode_cooked_scenery_part_prefixed(res, 0u64)
+}
+
 /// Decodes a `CookedSceneryResult` from `.engine/cook-parts` bytes; returns `.None` on any format mismatch.
 pub fn decode_cooked_scenery_part(b: [u8]) -> Option<CookedSceneryResult> {
     let magic: [u8] = COOK_PART_CACHE_MAGIC
@@ -412,10 +483,11 @@ pub fn decode_cooked_scenery_part(b: [u8]) -> Option<CookedSceneryResult> {
     let .Some(model_count) = read_shelf_u64(b, mut off) else { return .None }
     let .Some(material_layer_count) = read_shelf_u64(b, mut off) else { return .None }
     let .Some(page_count) = read_shelf_u64(b, mut off) else { return .None }
-    if off + 2u64 > b.len() { return .None }
+    if off + 3u64 > b.len() { return .None }
     let has_sky = b[off] != 0u8
     let is_native_target = b[off + 1u64] != 0u8
-    off += 2u64
+    let has_coarse_traced = b[off + 2u64] != 0u8
+    off += 3u64
     let .Some(target_name) = read_shelf_str(b, mut off) else { return .None }
     let .Some(nfaults) = read_shelf_u64(b, mut off) else { return .None }
     let faults = Vec.with_capacity<str>(nfaults)
@@ -447,6 +519,7 @@ pub fn decode_cooked_scenery_part(b: [u8]) -> Option<CookedSceneryResult> {
         material_layer_count
         page_count
         has_sky
+        has_coarse_traced
         faults: move faults
         lacks: move lacks
         is_native_target
@@ -454,40 +527,39 @@ pub fn decode_cooked_scenery_part(b: [u8]) -> Option<CookedSceneryResult> {
     })
 }
 
-/// Stores a cooked scenery scope (and its individual binary scenery/material parts) into `.engine/cook-parts`.
+/// Stores a cooked scenery scope snapshot into `.engine/cook-parts` when within size bounds
+/// (zero-copy preframed write: seals directly into the reserved 32-byte header).
+/// Per-model cluster forests are stored individually by `cook_shelved_scene` so partial model
+/// edits never redundantly write or re-hash hundreds of per-page `.mesh` copies.
 pub fn shelf_store_cooked_scenery(
     mut shelf: CookPartsShelf,
     scope_key: str,
     res: CookedSceneryResult,
 ) needs { std.sys.Fs } {
-    if !shelf.is_active() { return }
-    let encoded = encode_cooked_scenery_part(res)
-    shelf.keep(scope_key, encoded.view_of())
+    let .Some(folder) = shelf.folder else { return }
+    let est: u64 = 128u64
     for i in 0u64..res.files.len() {
-        if res.files.key_at(i) is .Some(k) && res.files.val_at_view(i) is .Some(v) {
-            if k.ends_with(".mesh") || k.ends_with(".mat") || k.ends_with(".sky") {
-                let pkey = "p-${pe_codec.digest(v.view_of())}"
-                shelf.keep_if_missing(pkey, v.view_of())
-            }
-        }
+        if res.files.val_at_view(i) is .Some(v) { est += v.len() + 48u64 }
+    }
+    if est > SHELF_MAX_WHOLE_SCENE_BYTES { return }
+    let framed = encode_cooked_scenery_part_prefixed(res, SHELF_DIGEST_LEN)
+    if shelf_put_preframed(folder, scope_key, move framed) is .Ok(()) {
+        shelf.used.push(scope_key.clone())
+        shelf.stores += 1u64
     }
 }
 
-/// Attempts to load a cached `CookedSceneryResult` from `.engine/cook-parts` and marks its parts used.
+/// Attempts to load a cached `CookedSceneryResult` from `.engine/cook-parts` without copying
+/// the intermediate sealed payload buffer.
 pub fn shelf_load_cooked_scenery(
     mut shelf: CookPartsShelf,
     scope_key: str,
 ) -> Option<CookedSceneryResult> needs { std.sys.Fs } {
-    if !shelf.is_active() { return .None }
-    let .Some(raw) = shelf.find(scope_key) else { return .None }
-    let .Some(res) = decode_cooked_scenery_part(raw.view_of()) else { return .None }
-    for i in 0u64..res.files.len() {
-        if res.files.key_at(i) is .Some(k) && res.files.val_at_view(i) is .Some(v) {
-            if k.ends_with(".mesh") || k.ends_with(".mat") || k.ends_with(".sky") {
-                shelf.mark_used("p-${pe_codec.digest(v.view_of())}")
-            }
-        }
-    }
+    let .Some(folder) = shelf.folder else { return .None }
+    let .Some(raw) = shelf_get_raw_verified(folder, scope_key) else { return .None }
+    shelf.used.push(scope_key.clone())
+    shelf.hits += 1u64
+    let .Some(res) = decode_cooked_scenery_part(raw.view_of()[SHELF_DIGEST_LEN..raw.len()]) else { return .None }
     .Some(move res)
 }
 

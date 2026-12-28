@@ -1406,3 +1406,258 @@ test "packed world checks source, rig and mesh of each referenced animation pin"
     p.scene.entities.clear()
     assert check_model_pins_mem(p,blobs,.None) is .Ok(_)
 }
+
+priv fn make_clustered_grid_vmd1(source: str, grid_n: u32, amp: f32) -> Vec<u8> {
+    let st = art.VisualStream.new()
+    for y in 0u32..(grid_n + 1u32) {
+        for x in 0u32..(grid_n + 1u32) {
+            let u = x.to_f32() / grid_n.to_f32()
+            let v = y.to_f32() / grid_n.to_f32()
+            let z = std.f32.sin(u * 6.283185f32) * std.f32.cos(v * 6.283185f32) * amp
+            let at = pe_math.Vec3.new(u * 12.0f32, v * 12.0f32, z)
+            st.vertices.push(art.ModelVertex.new(at, pe_math.Vec3.unit_z(), pe_math.Vec2.new(u, v)))
+        }
+    }
+    for y in 0u32..grid_n {
+        for x in 0u32..grid_n {
+            let a = y * (grid_n + 1u32) + x
+            let b = a + 1u32
+            let c = a + grid_n + 1u32
+            let d = c + 1u32
+            for idx in [a, b, d, d, c, a] { st.indices.push(idx) }
+        }
+    }
+    let m = art.Model.none()
+    m.source = source.clone()
+    m.pieces.push(art.Piece {
+        first: 0u32
+        count: st.indices.len().to_u32()
+        min: [0.0f32, 0.0f32, -amp]
+        max: [12.0f32, 12.0f32, amp]
+    })
+    let file = art.ModelFile { model: move m, stream: move st, detail: art.VisualStream.new(), maps: [] }
+    file.write()
+}
+
+priv fn assert_builds_byte_identical(label: str, dir_a: str, rep_a: WebExportReport, dir_b: str, rep_b: WebExportReport) needs { std.sys.Fs, std.test.Asserts } {
+    std.test.assert_eq("${label}: build_id", rep_a.build_id, rep_b.build_id)
+    std.test.assert_eq("${label}: manifest_sha256", rep_a.manifest_sha256, rep_b.manifest_sha256)
+    std.test.assert_eq("${label}: file_count", rep_a.file_count, rep_b.file_count)
+    let ma_txt = std.sys.Fs.read_text("${dir_a}/manifest.json") catch { _ => "" }
+    let mb_txt = std.sys.Fs.read_text("${dir_b}/manifest.json") catch { _ => "" }
+    std.test.assert_eq("${label}: manifest.json", ma_txt, mb_txt)
+    let .Ok(ma) = parse_json_obj(ma_txt) else { assert false; return }
+    if ma.get_view("files") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let dpath = match j_opt_str(values[i], "path") { .Some(s) => s, .None => continue }
+            let ba = std.sys.Fs.read("${dir_a}/${dpath}") catch { _ => { assert false; return } }
+            let bb = std.sys.Fs.read("${dir_b}/${dpath}") catch { _ => { assert false; return } }
+            std.test.assert_eq("${label}: raw ${dpath}", pe_codec.sha256(ba.view_of()), pe_codec.sha256(bb.view_of()))
+            if values[i].get_view("gzipSha256") is .Some(_) {
+                let gza = std.sys.Fs.read("${dir_a}/${dpath}.gz") catch { _ => { assert false; return } }
+                let gzb = std.sys.Fs.read("${dir_b}/${dpath}.gz") catch { _ => { assert false; return } }
+                std.test.assert_eq("${label}: gz ${dpath}", pe_codec.sha256(gza.view_of()), pe_codec.sha256(gzb.view_of()))
+            }
+        }
+    }
+}
+
+test "incremental build reuses unchanged clustered assets/pages/packs bit-exact and invalidates selectively" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.codecs.CodecsRaw } {
+        let tmp = "/tmp/pe-inc-reuse-regression-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let proj_dir = "${tmp}/project"
+        assert (try std.sys.Fs.make_dir_all("${proj_dir}/.engine")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("${proj_dir}/assets/data")).is_ok()
+
+        let p = Project.blank("inc-city", "Incremental City")
+        let alpha_bytes = make_clustered_grid_vmd1("alpha", 40u32, 0.35f32)
+        let beta_bytes = make_clustered_grid_vmd1("beta", 40u32, 0.55f32)
+        let alpha_d = pe_codec.digest(alpha_bytes.view_of())
+        let beta_d = pe_codec.digest(beta_bytes.view_of())
+        assert (try std.sys.Fs.write("${proj_dir}/${canonical_asset_source(alpha_d, "model")}", alpha_bytes.clone())).is_ok()
+        assert (try std.sys.Fs.write("${proj_dir}/${canonical_asset_source(beta_d, "model")}", beta_bytes.clone())).is_ok()
+        let _ = import_asset_bytes(mut p, "alpha", "model", alpha_bytes.view_of(), "tester", "CC0-1.0", true, "{\"clustered\":true}")
+        let _ = import_asset_bytes(mut p, "beta", "model", beta_bytes.view_of(), "tester", "CC0-1.0", true, "{\"clustered\":true}")
+
+        let mat_a = "{\"color\":\"#886644\",\"roughness\":0.8,\"metallic\":0.0,\"wetness\":0.1,\"opacity\":1.0,\"emission\":0.0}"
+        assert p.put_record("materials/stone.json", .Some(mat_a)) is .Ok(_)
+        let bake_opts = BakeMaterialOptions { edge: 512u32, time: 0.0f32, wetness: 0.1f32, tile_scale: 1.0f32, virtual_texture: false, slot: .Some(1u32) }
+        match bake_project_material(.Some(proj_dir.clone()), mut p, "stone-mat", "stone", bake_opts, false, pe_codec.SortedMap.new<Vec<u8>>()) {
+            .Ok(_) => {}
+            .Err(f) => { std.test.assert_eq("bake stone-mat: ${f.message}", f.message, ""); return }
+        }
+
+        let scene1 = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Cam\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,6,18],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"target\":[0,2,0],\"fov\":52}}},{\"id\":\"a1\",\"name\":\"A1\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[-15,0,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"model\",\"asset\":\"alpha\"}}},{\"id\":\"b1\",\"name\":\"B1\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[15,0,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"model\",\"asset\":\"beta\"}}}]}"
+        assert p.put_record("scenes/main.scene.json", .Some(scene1.clone())) is .Ok(_)
+        assert write_project_dir(proj_dir, p) is .Ok(_)
+
+        // 1. Cold build populates `.engine/cook-parts` with cluster drafts + scope cache (zero dead `p-*` files!)
+        let d_cold = "${tmp}/b1-cold"
+        let req1 = WebExportRequest.defaults(proj_dir, d_cold)
+        req1.include_frontend = false
+        let rep1 = match export_web_project(p, req1) {
+            .Ok(r) => r
+            .Err(f) => { std.test.assert_eq("cold export: ${f.message}", f.message, ""); return }
+        }
+        assert verify_web_export_dir(d_cold, .None, true, .None) is .Ok(_)
+        let parts_entries = std.sys.Fs.list("${proj_dir}/.engine/cook-parts") catch { _ => { assert false; return } }
+        assert !parts_entries.is_empty()
+        for pi in 0u64..parts_entries.len() {
+            assert !parts_entries[pi].name.starts_with("p-")
+        }
+
+        // 2. Single-entity placement edit -> DevImmutable reuses unchanged pages/materials and matches fresh cold build byte-for-byte
+        let p_move = p.clone_project()
+        let scene_move = scene1.replace("[-15,0,0]", "[-12,0,0]")
+        assert p_move.put_record("scenes/main.scene.json", .Some(scene_move)) is .Ok(_)
+        let d_move_inc = "${tmp}/b2-move-inc"
+        let req_mv = WebExportRequest.defaults(proj_dir, d_move_inc)
+        req_mv.include_frontend = false
+        req_mv.previous_dir = .Some(d_cold.clone())
+        let rep_mv_inc = match export_web_project(p_move, req_mv) {
+            .Ok(r) => r
+            .Err(f) => { std.test.assert_eq("move inc export: ${f.message}", f.message, ""); return }
+        }
+        assert verify_web_export_dir(d_move_inc, .None, true, .None) is .Ok(_)
+        let .Ok(r_mv) = parse_json_obj(rep_mv_inc.reuse_summary_json) else { assert false; return }
+        let mv_linked = j_opt_u64(r_mv, "linkedFiles", 0u64) catch { _ => 0u64 }
+        let mv_misses = j_opt_u64(r_mv, "failedCopies", 99u64) catch { _ => 99u64 }
+        assert mv_linked >= 2u64 && mv_misses == 0u64
+
+        // Fresh cold build of `p_move` with empty `.engine/cook-parts` must be byte-identical!
+        let d_move_cold = "${tmp}/b2-move-cold"
+        let _ = try std.sys.Fs.remove_tree("${proj_dir}/.engine/cook-parts")
+        let req_mv_cold = WebExportRequest.defaults(proj_dir, d_move_cold)
+        req_mv_cold.include_frontend = false
+        let rep_mv_cold = match export_web_project(p_move, req_mv_cold) {
+            .Ok(r) => r
+            .Err(f) => { std.test.assert_eq("move cold export: ${f.message}", f.message, ""); return }
+        }
+        assert_builds_byte_identical("move_inc_vs_cold", d_move_inc, rep_mv_inc, d_move_cold, rep_mv_cold)
+
+        // 3. Modify ONLY `alpha` model -> `beta` pages are reused & `alpha` is invalidated; output matches fresh cold build byte-for-byte
+        let p_mod = p_move.clone_project()
+        let alpha2_bytes = make_clustered_grid_vmd1("alpha", 42u32, 0.85f32)
+        let alpha2_d = pe_codec.digest(alpha2_bytes.view_of())
+        assert (try std.sys.Fs.write("${proj_dir}/${canonical_asset_source(alpha2_d, "model")}", alpha2_bytes.clone())).is_ok()
+        let _ = import_asset_bytes(mut p_mod, "alpha", "model", alpha2_bytes.view_of(), "tester", "CC0-1.0", true, "{\"clustered\":true}")
+        let d_mod_inc = "${tmp}/b3-mod-inc"
+        let req_mod = WebExportRequest.defaults(proj_dir, d_mod_inc)
+        req_mod.include_frontend = false
+        req_mod.previous_dir = .Some(d_move_inc.clone())
+        let rep_mod_inc = match export_web_project(p_mod, req_mod) {
+            .Ok(r) => r
+            .Err(f) => { std.test.assert_eq("mod inc export: ${f.message}", f.message, ""); return }
+        }
+        assert rep_mod_inc.build_id != rep_mv_inc.build_id
+        assert verify_web_export_dir(d_mod_inc, .None, true, .None) is .Ok(_)
+        let .Ok(r_mod) = parse_json_obj(rep_mod_inc.reuse_summary_json) else { assert false; return }
+        let mod_linked = j_opt_u64(r_mod, "linkedFiles", 0u64) catch { _ => 0u64 }
+        let mod_misses = j_opt_u64(r_mod, "failedCopies", 99u64) catch { _ => 99u64 }
+        assert mod_linked >= 1u64 && mod_misses == 0u64
+
+        let d_mod_cold = "${tmp}/b3-mod-cold"
+        let _ = try std.sys.Fs.remove_tree("${proj_dir}/.engine/cook-parts")
+        let req_mod_cold = WebExportRequest.defaults(proj_dir, d_mod_cold)
+        req_mod_cold.include_frontend = false
+        let rep_mod_cold = match export_web_project(p_mod, req_mod_cold) {
+            .Ok(r) => r
+            .Err(f) => { std.test.assert_eq("mod cold export: ${f.message}", f.message, ""); return }
+        }
+        assert_builds_byte_identical("mod_alpha_inc_vs_cold", d_mod_inc, rep_mod_inc, d_mod_cold, rep_mod_cold)
+
+        // 4. Script-only edit -> invalidates scripts/orders while reusing ALL scenery & material pages!
+        let p_scr = p_mod.clone_project()
+        let step_src = r#"@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let _ = state
+    let _ = input
+    .Ok("{\"state\":{\"ok\":true}}")
+}
+"#
+        assert p_scr.put_record("scripts/game.venom", .Some(step_src)) is .Ok(_)
+        let d_scr_inc = "${tmp}/b4-scr-inc"
+        let req_scr = WebExportRequest.defaults(proj_dir, d_scr_inc)
+        req_scr.include_frontend = false
+        req_scr.previous_dir = .Some(d_mod_inc.clone())
+        let rep_scr_inc = match export_web_project(p_scr, req_scr) {
+            .Ok(r) => r
+            .Err(f) => { std.test.assert_eq("scr inc export: ${f.message}", f.message, ""); return }
+        }
+        assert rep_scr_inc.build_id != rep_mod_inc.build_id
+        assert verify_web_export_dir(d_scr_inc, .None, true, .None) is .Ok(_)
+        let .Ok(r_scr) = parse_json_obj(rep_scr_inc.reuse_summary_json) else { assert false; return }
+        let scr_linked = j_opt_u64(r_scr, "linkedFiles", 0u64) catch { _ => 0u64 }
+        assert scr_linked > mod_linked
+        let d_scr_cold = "${tmp}/b4-scr-cold"
+        let _ = try std.sys.Fs.remove_tree("${proj_dir}/.engine/cook-parts")
+        let req_scr_cold = WebExportRequest.defaults(proj_dir, d_scr_cold)
+        req_scr_cold.include_frontend = false
+        let rep_scr_cold = match export_web_project(p_scr, req_scr_cold) {
+            .Ok(r) => r
+            .Err(f) => { std.test.assert_eq("scr cold export: ${f.message}", f.message, ""); return }
+        }
+        assert_builds_byte_identical("scr_edit_inc_vs_cold", d_scr_inc, rep_scr_inc, d_scr_cold, rep_scr_cold)
+
+        // 5. Material edit -> invalidates material layer outputs cleanly (different build ID, byte-identical to cold)
+        let p_mat = p_scr.clone_project()
+        assert p_mat.put_record("materials/stone.json", .Some("{\"color\":\"#2255aa\",\"roughness\":0.3,\"metallic\":0.2,\"wetness\":0.1,\"opacity\":1.0,\"emission\":0.0}")) is .Ok(_)
+        match bake_project_material(.Some(proj_dir.clone()), mut p_mat, "stone-mat", "stone", bake_opts, false, pe_codec.SortedMap.new<Vec<u8>>()) {
+            .Ok(_) => {}
+            .Err(f) => { std.test.assert_eq("rebake stone-mat: ${f.message}", f.message, ""); return }
+        }
+        let d_mat_inc = "${tmp}/b5-mat-inc"
+        let req_mat = WebExportRequest.defaults(proj_dir, d_mat_inc)
+        req_mat.include_frontend = false
+        req_mat.previous_dir = .Some(d_scr_inc.clone())
+        let rep_mat_inc = match export_web_project(p_mat, req_mat) {
+            .Ok(r) => r
+            .Err(f) => { std.test.assert_eq("mat inc export: ${f.message}", f.message, ""); return }
+        }
+        assert rep_mat_inc.build_id != rep_scr_inc.build_id
+        assert verify_web_export_dir(d_mat_inc, .None, true, .None) is .Ok(_)
+        let d_mat_cold = "${tmp}/b5-mat-cold"
+        let _ = try std.sys.Fs.remove_tree("${proj_dir}/.engine/cook-parts")
+        let req_mat_cold = WebExportRequest.defaults(proj_dir, d_mat_cold)
+        req_mat_cold.include_frontend = false
+        let rep_mat_cold = match export_web_project(p_mat, req_mat_cold) {
+            .Ok(r) => r
+            .Err(f) => { std.test.assert_eq("mat cold export: ${f.message}", f.message, ""); return }
+        }
+        assert_builds_byte_identical("mat_edit_inc_vs_cold", d_mat_inc, rep_mat_inc, d_mat_cold, rep_mat_cold)
+
+        // 6. Isolated mode: never hardlinks (`linkedFiles == 0`) and detects same-length bit-flip corruption!
+        let m_mod_txt = std.sys.Fs.read_text("${d_mod_inc}/manifest.json") catch { _ => "" }
+        let .Ok(m_mod_v) = parse_json_obj(m_mod_txt) else { assert false; return }
+        let flip_path = ""
+        if m_mod_v.get_view("files") is .Some(.Object { keys, values }) {
+            for i in 0u64..keys.len() {
+                let sz = j_opt_u64(values[i], "bytes", 0u64) catch { _ => 0u64 }
+                if sz >= 32768u64 {
+                    if j_opt_str(values[i], "path") is .Some(dp) { flip_path = dp; break }
+                }
+            }
+        }
+        if !flip_path.is_empty() {
+            let victim = "${d_mod_inc}/${flip_path}"
+            let orig = std.sys.Fs.read(victim) catch { _ => { assert false; return } }
+            let flipped = orig.clone()
+            flipped[0u64] = flipped[0u64] ^ 1u8
+            assert (try std.sys.Fs.write(victim, flipped)).is_ok()
+
+            let d_iso = "${tmp}/b6-isolated"
+            let req_iso = WebExportRequest.defaults(proj_dir, d_iso)
+            req_iso.include_frontend = false
+            req_iso.reuse_mode = .Isolated
+            req_iso.previous_dir = .Some(d_mod_inc.clone())
+            let .Ok(rep_iso) = export_web_project(p_mod, req_iso) else { assert false; return }
+            assert_builds_byte_identical("isolated_corruption_recovery", d_iso, rep_iso, d_mod_cold, rep_mod_cold)
+            let .Ok(r_iso) = parse_json_obj(rep_iso.reuse_summary_json) else { assert false; return }
+            let iso_linked = j_opt_u64(r_iso, "linkedFiles", 99u64) catch { _ => 99u64 }
+            let iso_misses = j_opt_u64(r_iso, "failedCopies", 0u64) catch { _ => 0u64 }
+            assert iso_linked == 0u64 && iso_misses >= 1u64
+        }
+    }
+}

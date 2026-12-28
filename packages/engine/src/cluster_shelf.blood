@@ -11,16 +11,74 @@ fn cook_shelved_scene(
     library: world.MaterialLibrary,
 ) -> art.CookedScene needs { std.sys.Fs } fails { art.ArtError } {
     let scene = art.prepare_scene(project, sources, move looks, library)?
-    if shelf.is_active() {
+    if shelf.folder is .Some(folder) {
         let keys = scene.draft_keys()
-        for i in 0u64..keys.len() {
-            if shelf.find(keys[i]) is .Some(body) {
-                let _ = scene.restore_draft(i, body.view_of())
+        let nk = keys.len()
+        if nk >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
+            let raws = Vec.with_capacity<Option<Vec<u8>>>(nk)
+            for i in 0u64..nk {
+                let k = keys[i]
+                let item: Option<Vec<u8>> = if !k.is_empty() {
+                    match (try std.sys.Fs.read("${folder}/${k}")) {
+                        .Ok(buf) => .Some(move buf)
+                        .Err(_) => .None
+                    }
+                } else {
+                    .None
+                }
+                raws.push(move item)
+            }
+            let valid = Vec.filled<bool>(nk, false)
+            std.sync.SimPool.par_chunks_mut<bool>(mut valid.items.slice_mut(0u64, nk), 1u64, |i: u64, mut slot: [bool]| {
+                if raws[i] is .Some(buf) {
+                    slot[0u64] = shelf_verify_raw(keys[i], buf.view_of())
+                }
+            })
+            for i in 0u64..nk {
+                if valid[i] {
+                    if raws[i] is .Some(buf) {
+                        shelf.mark_used(keys[i])
+                        shelf.hits += 1u64
+                        let _ = scene.restore_draft(i, buf.view_of()[SHELF_DIGEST_LEN..buf.len()])
+                    }
+                }
+            }
+        } else {
+            for i in 0u64..nk {
+                if shelf_get_raw_verified(folder, keys[i]) is .Some(buf) {
+                    shelf.mark_used(keys[i])
+                    shelf.hits += 1u64
+                    let _ = scene.restore_draft(i, buf.view_of()[SHELF_DIGEST_LEN..buf.len()])
+                }
             }
         }
         let pending = scene.make_drafts()
-        for i in pending {
-            if scene.encode_draft(i) is .Some(bytes) { shelf.keep(keys[i], bytes.view_of()) }
+        let np = pending.len()
+        if np >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
+            let encoded = Vec.with_capacity<Option<Vec<u8>>>(np)
+            for _ in 0u64..np { encoded.push(.None) }
+            std.sync.SimPool.par_chunks_mut<Option<Vec<u8>>>(mut encoded.items.slice_mut(0u64, np), 1u64, |pi: u64, mut slot: [Option<Vec<u8>>]| {
+                let idx = pending[pi]
+                if scene.encode_draft(idx) is .Some(bytes) {
+                    let framed = Vec.with_capacity<u8>(SHELF_DIGEST_LEN + bytes.len())
+                    for _ in 0u64..SHELF_DIGEST_LEN { framed.push(0u8) }
+                    framed.push_bytes(bytes.view_of())
+                    slot[0u64] = .Some(move framed)
+                }
+            })
+            for pi in 0u64..np {
+                let idx = pending[pi]
+                if std.mem.take(mut encoded[pi]) is .Some(framed) {
+                    if shelf_put_preframed(folder, keys[idx], move framed) is .Ok(()) {
+                        shelf.mark_used(keys[idx])
+                        shelf.stores += 1u64
+                    }
+                }
+            }
+        } else {
+            for i in pending {
+                if scene.encode_draft(i) is .Some(bytes) { shelf.keep(keys[i], bytes.view_of()) }
+            }
         }
     }
     art.cook_prepared_player_scene(project, sources, pe_stock.DesktopPluginSet.static_water(project),

@@ -180,42 +180,87 @@ pub fn AuthoringMarkers.is_clean(m: AuthoringMarkers) -> bool {
     !m.has_path_tracer && m.authoring_tools.is_empty()
 }
 
+/// Zero-allocation Boyer-Moore-Horspool ASCII byte subsequence check
+/// (skips up to `needle.len()` bytes per step; avoids lossy UTF-8 copies of 25+ MiB binaries).
+pub fn bytes_contains_ascii(haystack: [u8], needle: str) -> bool {
+    let nb: [u8] = needle
+    let m = nb.len()
+    if m == 0u64 { return true }
+    let n = haystack.len()
+    if m > n { return false }
+    let last_idx = m - 1u64
+    let last = nb[last_idx]
+    let skip: [u64; 256] = [0u64; 256]
+    for bi in 0u64..256u64 { skip[bi] = m }
+    for j in 0u64..last_idx {
+        skip[nb[j].to_u64()] = last_idx - j
+    }
+    let limit = n - m
+    let i: u64 = 0u64
+    while i <= limit {
+        let tail = haystack[i + last_idx]
+        if tail == last {
+            let ok = true
+            let k: u64 = 0u64
+            while k < last_idx {
+                if haystack[i + k] != nb[k] { ok = false; break }
+                k += 1u64
+            }
+            if ok { return true }
+        }
+        i += skip[tail.to_u64()]
+    }
+    false
+}
+
 /// Scans a shipping player binary for forbidden authoring-only markers (`fn path_trace(` or
 /// `pe-authoring-only: NAME`), matching `desktop.rs::Authoring::of`.
 pub fn scan_authoring_markers(program: [u8]) -> AuthoringMarkers {
-    let text = std.text.from_utf8_lossy(program)
-    let has_tracer = text.contains("fn path_trace(")
+    let has_tracer = bytes_contains_ascii(program, "fn path_trace(")
     let tools = Vec.new<str>()
     let mark: [u8] = "pe-authoring-only: "
     let mlen = mark.len()
     let n = program.len()
-    let i: u64 = 0u64
-    while i + mlen <= n {
-        if program[i] == mark[0u64] {
-            let matched = true
-            for k in 1u64..mlen {
-                if program[i + k] != mark[k] { matched = false; break }
-            }
-            if matched {
-                let start = i + mlen
-                let end = start
-                while end < n && (end - start) < 64u64 {
-                    let c = program[end]
-                    let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8
-                    if !ok { break }
-                    end += 1u64
-                }
-                if end > start {
-                    let tname = std.text.from_utf8_lossy(program[start..end])
-                    let dup = false
-                    for j in 0u64..tools.len() { if tools[j] == tname { dup = true; break } }
-                    if !dup { tools.push(tname) }
-                }
-                i = end
-                continue
-            }
+    if mlen <= n {
+        let last_idx = mlen - 1u64
+        let last = mark[last_idx]
+        let skip: [u64; 256] = [0u64; 256]
+        for bi in 0u64..256u64 { skip[bi] = mlen }
+        for j in 0u64..last_idx {
+            skip[mark[j].to_u64()] = last_idx - j
         }
-        i += 1u64
+        let limit = n - mlen
+        let i: u64 = 0u64
+        while i <= limit {
+            let tail = program[i + last_idx]
+            if tail == last {
+                let matched = true
+                let k: u64 = 0u64
+                while k < last_idx {
+                    if program[i + k] != mark[k] { matched = false; break }
+                    k += 1u64
+                }
+                if matched {
+                    let start = i + mlen
+                    let end = start
+                    while end < n && (end - start) < 64u64 {
+                        let c = program[end]
+                        let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8
+                        if !ok { break }
+                        end += 1u64
+                    }
+                    if end > start {
+                        let tname = std.text.from_utf8_lossy(program[start..end])
+                        let dup = false
+                        for j in 0u64..tools.len() { if tools[j] == tname { dup = true; break } }
+                        if !dup { tools.push(tname) }
+                    }
+                    i = end
+                    continue
+                }
+            }
+            i += skip[tail.to_u64()]
+        }
     }
     pe_codec.sort_strings(mut tools)
     AuthoringMarkers { has_path_tracer: has_tracer, authoring_tools: move tools }
@@ -225,11 +270,10 @@ pub fn scan_authoring_markers(program: [u8]) -> AuthoringMarkers {
 /// (`origin/main` commits `d36e4a569` / `039a9500c`), distinguishing unmarked legacy players
 /// from players built against a different engine version.
 pub fn player_script_misfit(player: [u8], expected_mark: str) -> Option<str> {
-    let text = std.text.from_utf8_lossy(player)
-    if text.contains(expected_mark) {
+    if bytes_contains_ascii(player, expected_mark) {
         return .None
     }
-    if text.contains("pe-script-modules:") {
+    if bytes_contains_ascii(player, "pe-script-modules:") {
         return .Some("and this engine were built from different versions, so the player can't run the scripts of a game")
     }
     .Some("is from before players named the scripts that they run, so nothing says whether it can run a game")

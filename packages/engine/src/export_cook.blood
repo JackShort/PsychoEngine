@@ -725,6 +725,7 @@ pub struct CookedSceneryResult {
     pub material_layer_count: u64
     pub page_count: u64
     pub has_sky: bool
+    pub has_coarse_traced: bool = false
     pub faults: Vec<str>
     pub lacks: Vec<str>
     pub is_native_target: bool
@@ -750,11 +751,13 @@ priv fn finalize_cooked_scenery(
     let model_count: u64 = 0u64
     let mat_count: u64 = 0u64
     let page_count: u64 = 0u64
+    let has_coarse_traced = false
     if cooked.files.get_view("scenery.json") is .Some(sc) {
         if (try art.Catalogue.read(sc.view_of())) is .Ok(cat) {
             model_count = cat.models.len()
             mat_count = cat.scene.materials.len()
             page_count = cat.scene.pages.len()
+            has_coarse_traced = !cat.traced.coarse.is_empty()
         }
     }
     let has_sky = cooked.files.contains("world.sky")
@@ -771,6 +774,7 @@ priv fn finalize_cooked_scenery(
         material_layer_count: mat_count
         page_count
         has_sky
+        has_coarse_traced
         faults: move faults
         lacks: move lacks
         is_native_target: is_native
@@ -1185,10 +1189,12 @@ priv fn cook_project_levels_scenery_disk(
 
     let all_files = pe_codec.SortedMap.new<Vec<u8>>()
     let disk_cache = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let disk_digests = pe_codec.SortedMap.new<Result<(u64, [u8; 32]), str>>()
     let total_models: u64 = 0u64
     let total_mats: u64 = 0u64
     let total_pages: u64 = 0u64
     let has_sky = false
+    let has_coarse_traced = false
     let all_faults = Vec.new<str>()
     let all_lacks = Vec.new<str>()
 
@@ -1202,17 +1208,33 @@ priv fn cook_project_levels_scenery_disk(
         let world_proj = move reading.project
         scoped.select_bake(mut world_proj,.Some(level_name.clone()))
         let wanted = art.scene_assets(world_proj)
-        let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+        let to_load = Vec.new<str>()
         for i in 0u64..wanted.len() {
-            let aid = wanted[i]
-            if !disk_cache.contains(aid) {
-                if p.assets.get_view(aid) is .Some(asset) {
-                    match renderer_asset_bytes(project_dir, aid, asset, reader) {
-                        .Ok(raw) => { let _ = disk_cache.insert(aid.clone(), .Ok(move raw)) }
-                        .Err(f) => { let _ = disk_cache.insert(aid.clone(), .Err(f.message.clone())) }
+            if !disk_cache.contains(wanted[i]) { to_load.push(wanted[i].clone()) }
+        }
+        if !to_load.is_empty() {
+            let (loaded_src, loaded_dig) = load_renderer_assets_parallel(project_dir, p, to_load.view_of(), reader)
+            for li in 0u64..loaded_src.len() {
+                if loaded_src.key_at(li) is .Some(k) {
+                    let key = k.to_owned()
+                    let val = loaded_src.with_val_mut(li, |mut v: Result<Vec<u8>, str>| -> Result<Vec<u8>, str> {
+                        std.mem.replace(mut v, .Err(""))
+                    })
+                    let _ = disk_cache.insert(key.clone(), move val)
+                    if loaded_dig.get_view(key) is .Some(d) {
+                        let dcopy: Result<(u64, [u8; 32]), str> = match d {
+                            .Ok(pair) => .Ok(pair)
+                            .Err(why) => .Err(why.clone())
+                        }
+                        let _ = disk_digests.insert(move key, move dcopy)
                     }
                 }
             }
+        }
+        let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+        let source_digests = pe_codec.SortedMap.new<Result<(u64, [u8; 32]), str>>()
+        for i in 0u64..wanted.len() {
+            let aid = wanted[i]
             match disk_cache.get_view(aid) {
                 .Some(.Ok(cached)) => {
                     let copy = Vec.with_capacity<u8>(cached.len())
@@ -1222,8 +1244,13 @@ priv fn cook_project_levels_scenery_disk(
                 .Some(.Err(why)) => { let _ = sources.insert(aid.clone(), .Err(why.clone())) }
                 .None => {}
             }
+            match disk_digests.get_view(aid) {
+                .Some(.Ok(pair)) => { let _ = source_digests.insert(aid.clone(), .Ok(pair)) }
+                .Some(.Err(why)) => { let _ = source_digests.insert(aid.clone(), .Err(why.clone())) }
+                .None => {}
+            }
         }
-        let cache_key = cook_scenery_cache_key("level", level_name, p, scoped, sources, fail_on_faults)
+        let cache_key = cook_scenery_cache_key_with_digests("level", level_name, p, scoped, source_digests, fail_on_faults)
         if shelf_load_cooked_scenery(mut shelf, cache_key) is .Some(cached_lvl) {
             for fi in 0u64..cached_lvl.faults.len() { all_faults.push("level ${level_name}: ${cached_lvl.faults[fi]}") }
             for li in 0u64..cached_lvl.lacks.len() { all_lacks.push("level ${level_name}: ${cached_lvl.lacks[li]}") }
@@ -1231,6 +1258,7 @@ priv fn cook_project_levels_scenery_disk(
             total_mats += cached_lvl.material_layer_count
             total_pages += cached_lvl.page_count
             if cached_lvl.has_sky { has_sky = true }
+            if cached_lvl.has_coarse_traced { has_coarse_traced = true }
             for fi in 0u64..cached_lvl.files.len() {
                 if cached_lvl.files.key_at(fi) is .Some(k) && cached_lvl.files.val_at_view(fi) is .Some(v) {
                     let dest_key = "${prefix}${k.to_owned()}"
@@ -1254,6 +1282,7 @@ priv fn cook_project_levels_scenery_disk(
             total_mats += lvl_res.material_layer_count
             total_pages += lvl_res.page_count
             if lvl_res.has_sky { has_sky = true }
+            if lvl_res.has_coarse_traced { has_coarse_traced = true }
             for fi in 0u64..lvl_res.files.len() {
                 if lvl_res.files.key_at(fi) is .Some(k) && lvl_res.files.val_at_view(fi) is .Some(v) {
                     let dest_key = "${prefix}${k.to_owned()}"
@@ -1278,6 +1307,7 @@ priv fn cook_project_levels_scenery_disk(
         material_layer_count: total_mats
         page_count: total_pages
         has_sky
+        has_coarse_traced
         faults: move all_faults
         lacks: move all_lacks
         is_native_target: is_native
@@ -3066,6 +3096,148 @@ pub fn cook_project_streamed_scenery_mem_with_threshold(
     .Ok(move res)
 }
 
+priv struct ParallelAssetLoadItem {
+    aid: str
+    expected_bytes: u64
+    expected_digest: str
+    source_path: str
+    is_exchange: bool
+    raw: Option<Vec<u8>>
+    err: Option<str>
+    b3_bytes: [u8; 32]
+    b3_hex: str
+}
+
+/// Loads all `wanted` assets from `project_dir`, verifying BLAKE3 digests in parallel via
+/// `SimPool` (single hash pass per asset!) and returning both the resolved renderer payloads
+/// and their pre-computed `(byte_len, blake3_bytes)` digests for `cook_scenery_cache_key_with_digests`.
+priv fn load_renderer_assets_parallel(
+    project_dir: str,
+    p: Project,
+    wanted: [str],
+    reader: Option<pe_plugin.ModelReader>,
+) -> (pe_codec.SortedMap<Result<Vec<u8>, str>>, pe_codec.SortedMap<Result<(u64, [u8; 32]), str>>) needs { std.sys.Fs } {
+    let items = Vec.with_capacity<ParallelAssetLoadItem>(wanted.len())
+    let seen = std.Set.new<str>()
+    for i in 0u64..wanted.len() {
+        let aid = wanted[i]
+        if seen.contains(aid) { continue }
+        let .Some(asset) = p.assets.get_view(aid) else { continue }
+        let _ = seen.insert(aid.clone())
+        let raw_opt: Option<Vec<u8>> = .None
+        let err_opt: Option<str> = .None
+        match project_asset_path_on_disk(project_dir, asset) {
+            .Ok(.Some(full)) => {
+                match (try std.sys.Fs.read(full)) {
+                    .Ok(buf) => { raw_opt = .Some(move buf) }
+                    .Err(_) => { err_opt = .Some("cannot read asset '${aid}' at '${asset.source}'") }
+                }
+            }
+            .Ok(.None) => { err_opt = .Some("cannot read asset '${aid}' at '${asset.source}'") }
+            .Err(f) => { err_opt = .Some(f.message.clone()) }
+        }
+        items.push(ParallelAssetLoadItem {
+            aid: aid.clone()
+            expected_bytes: asset.bytes
+            expected_digest: asset.digest.clone()
+            source_path: asset.source.clone()
+            is_exchange: pe_plugin.model_exchange_format(asset.format)
+            raw: move raw_opt
+            err: move err_opt
+            b3_bytes: [0u8; 32]
+            b3_hex: ""
+        })
+    }
+    let n = items.len()
+    if n >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<ParallelAssetLoadItem>(mut items.items.slice_mut(0u64, n), 1u64, |_: u64, mut slot: [ParallelAssetLoadItem]| {
+            if slot[0u64].raw is .Some(buf) {
+                let d = pe_codec.digest_bytes(buf.view_of())
+                slot[0u64].b3_bytes = d
+                slot[0u64].b3_hex = pe_codec.hex_encode(d)
+            }
+        })
+    } else {
+        for i in 0u64..n {
+            if items[i].raw is .Some(buf) {
+                let d = pe_codec.digest_bytes(buf.view_of())
+                items[i].b3_bytes = d
+                items[i].b3_hex = pe_codec.hex_encode(d)
+            }
+        }
+    }
+
+    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let digests = pe_codec.SortedMap.new<Result<(u64, [u8; 32]), str>>()
+    let exchange_rehash_keys = Vec.new<str>()
+    for i in 0u64..n {
+        let aid = items[i].aid.clone()
+        if items[i].err is .Some(msg) {
+            let _ = sources.insert(aid.clone(), .Err(msg.clone()))
+            let _ = digests.insert(move aid, .Err(msg.clone()))
+            continue
+        }
+        let .Some(raw) = std.mem.take(mut items[i].raw) else {
+            let msg = "cannot read asset '${aid}' at '${items[i].source_path}'"
+            let _ = sources.insert(aid.clone(), .Err(msg.clone()))
+            let _ = digests.insert(move aid, .Err(msg))
+            continue
+        }
+        if (items[i].expected_bytes > 0u64 && raw.len() != items[i].expected_bytes) || items[i].b3_hex != items[i].expected_digest {
+            let msg = "asset '${aid}' at '${items[i].source_path}' does not match its BLAKE3 digest"
+            let _ = sources.insert(aid.clone(), .Err(msg.clone()))
+            let _ = digests.insert(move aid, .Err(msg))
+            continue
+        }
+        if !items[i].is_exchange {
+            let blen = raw.len()
+            let b3 = items[i].b3_bytes
+            let _ = sources.insert(aid.clone(), .Ok(move raw))
+            let _ = digests.insert(move aid, .Ok((blen, b3)))
+            continue
+        }
+        if p.assets.get_view(aid) is .Some(asset) {
+            if pe_project.cached_model(project_dir, asset.digest, asset.format, asset.settings_json) is .Some(hit) {
+                let _ = sources.insert(aid.clone(), .Ok(move hit))
+                exchange_rehash_keys.push(move aid)
+            } else {
+                match model_source_bytes(reader, asset, move raw) {
+                    .Ok(decoded) => {
+                        let _ = sources.insert(aid.clone(), .Ok(move decoded))
+                        exchange_rehash_keys.push(move aid)
+                    }
+                    .Err(f) => {
+                        let _ = sources.insert(aid.clone(), .Err(f.message.clone()))
+                        let _ = digests.insert(move aid, .Err(f.message.clone()))
+                    }
+                }
+            }
+        }
+    }
+    // Hash any decoded exchange models (typically empty when already imported as VMD1).
+    let ne = exchange_rehash_keys.len()
+    if ne > 0u64 {
+        let ex_dig = Vec.filled<(u64, [u8; 32])>(ne, (0u64, [0u8; 32]))
+        if ne >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
+            std.sync.SimPool.par_chunks_mut<(u64, [u8; 32])>(mut ex_dig.items.slice_mut(0u64, ne), 1u64, |idx: u64, mut slot: [(u64, [u8; 32])]| {
+                if sources.get_view(exchange_rehash_keys[idx]) is .Some(.Ok(bytes)) {
+                    slot[0u64] = (bytes.len(), pe_codec.digest_bytes(bytes.view_of()))
+                }
+            })
+        } else {
+            for idx in 0u64..ne {
+                if sources.get_view(exchange_rehash_keys[idx]) is .Some(.Ok(bytes)) {
+                    ex_dig[idx] = (bytes.len(), pe_codec.digest_bytes(bytes.view_of()))
+                }
+            }
+        }
+        for idx in 0u64..ne {
+            let _ = digests.insert(exchange_rehash_keys[idx].clone(), .Ok(ex_dig[idx]))
+        }
+    }
+    (move sources, move digests)
+}
+
 priv fn cook_project_streamed_scenery_disk(
     p: Project,
     map: LevelMap,
@@ -3081,17 +3253,8 @@ priv fn cook_project_streamed_scenery_disk(
     let looks = stream_build_looks(sw)
     art.select_baked_light(mut shell,.None,"")
     let wanted = art.scene_assets_with_visuals(shell, looks.visuals.view_of())
-    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
-    for i in 0u64..wanted.len() {
-        let aid = wanted[i]
-        if p.assets.get_view(aid) is .Some(asset) {
-            match renderer_asset_bytes(project_dir, aid, asset, reader) {
-                .Ok(raw) => { let _ = sources.insert(aid.clone(), .Ok(move raw)) }
-                .Err(f) => { let _ = sources.insert(aid.clone(), .Err(f.message.clone())) }
-            }
-        }
-    }
-    let cache_key = cook_scenery_cache_key("stream", "", p, p, sources, fail_on_faults)
+    let (sources, source_digests) = load_renderer_assets_parallel(project_dir, p, wanted.view_of(), reader)
+    let cache_key = cook_scenery_cache_key_with_digests("stream", "", p, p, source_digests, fail_on_faults)
     if shelf_load_cooked_scenery(mut shelf, cache_key) is .Some(cached) {
         shelf.finish()
         return .Ok(move cached)
@@ -3162,17 +3325,8 @@ pub fn cook_project_scenery_disk(
     let world_proj = move reading.project
     p.select_bake(mut world_proj,.None)
     let wanted = art.scene_assets(world_proj)
-    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
-    for i in 0u64..wanted.len() {
-        let aid = wanted[i]
-        if p.assets.get_view(aid) is .Some(asset) {
-            match renderer_asset_bytes(project_dir, aid, asset, reader) {
-                .Ok(raw) => { let _ = sources.insert(aid.clone(), .Ok(move raw)) }
-                .Err(f) => { let _ = sources.insert(aid.clone(), .Err(f.message.clone())) }
-            }
-        }
-    }
-    let cache_key = cook_scenery_cache_key("scene", "", p, p, sources, fail_on_faults)
+    let (sources, source_digests) = load_renderer_assets_parallel(project_dir, p, wanted.view_of(), reader)
+    let cache_key = cook_scenery_cache_key_with_digests("scene", "", p, p, source_digests, fail_on_faults)
     if shelf_load_cooked_scenery(mut shelf, cache_key) is .Some(cached) {
         shelf.finish()
         return .Ok(move cached)
@@ -3805,37 +3959,32 @@ fn load_target_frontend(
     let portable = !(p.ui_json == "null" || p.ui_json.trim().is_empty())
     let files = pe_codec.SortedMap.new<Vec<u8>>()
     let mod_count: u64 = 0u64
+    let raw_keys = raw_files.keys_cloned()
 
     if portable {
-        for i in 0u64..raw_files.len() {
-            if raw_files.key_at(i) is .Some(k) && raw_files.val_at_view(i) is .Some(v) {
-                let name = k.to_owned()
-                if !is_portable_web_file(name) { continue }
-                let dest_name = if name == "platform.mjs" { "main.mjs" } else { name }
-                let copy = Vec.with_capacity<u8>(v.len())
-                copy.push_bytes(v.view_of())
-                let _ = files.insert(dest_name, move copy)
-            }
+        for i in 0u64..raw_keys.len() {
+            let name = raw_keys[i]
+            if !is_portable_web_file(name) { continue }
+            let .Some(v) = raw_files.remove(name) else { continue }
+            let dest_name = if name == "platform.mjs" { "main.mjs" } else { name.clone() }
+            let _ = files.insert(dest_name, move v)
         }
         if !files.contains("main.mjs") {
             return .Err(EngineFault.new("missing_frontend", "missing web/platform.mjs portable player"))
         }
     } else {
-        for i in 0u64..raw_files.len() {
-            if raw_files.key_at(i) is .Some(k) && raw_files.val_at_view(i) is .Some(v) {
-                let name = k.to_owned()
-                if name == "platform.mjs" || name == "resolution.mjs" || name == "xr.mjs" { continue }
-                let dest_name = if name == "arcade.css" {
-                    "style.css"
-                } else if name == "arcade.mjs" {
-                    "main.mjs"
-                } else {
-                    name
-                }
-                let copy = Vec.with_capacity<u8>(v.len())
-                copy.push_bytes(v.view_of())
-                let _ = files.insert(dest_name, move copy)
+        for i in 0u64..raw_keys.len() {
+            let name = raw_keys[i]
+            if name == "platform.mjs" || name == "resolution.mjs" || name == "xr.mjs" { continue }
+            let .Some(v) = raw_files.remove(name) else { continue }
+            let dest_name = if name == "arcade.css" {
+                "style.css"
+            } else if name == "arcade.mjs" {
+                "main.mjs"
+            } else {
+                name.clone()
             }
+            let _ = files.insert(dest_name, move v)
         }
         if !files.contains("main.mjs") || !files.contains("style.css") {
             return .Err(EngineFault.new("missing_frontend", "missing web/arcade.mjs or web/arcade.css game player"))
@@ -3973,8 +4122,7 @@ pub fn clusters_warning_json(
         let .Some(name) = files.key_at(fi) else { continue }
         let .Some(bytes) = files.val_at_view(fi) else { continue }
         let .Some(level) = browser_layers_scene_name(name) else { continue }
-        let text = std.text.from_utf8_lossy(bytes.view_of())
-        if !text.contains("\"conventional\"") && !text.contains("\"unclustered\"") {
+        if !bytes_contains_ascii(bytes.view_of(), "\"conventional\"") && !bytes_contains_ascii(bytes.view_of(), "\"unclustered\"") {
             continue
         }
         // Prefer parallel zero-DOM `art.Catalogue.read` for full cooked `scenery.json`, falling back
@@ -3996,6 +4144,7 @@ pub fn clusters_warning_json(
             }
             continue
         }
+        let text = std.text.from_utf8_lossy(bytes.view_of())
         let root = std.json.Value.parse(text) catch {
             std.json.Bad { .. } => {
                 return .Err(EngineFault.new("cook_failed", "malformed ${name} while inspecting clustered models"))

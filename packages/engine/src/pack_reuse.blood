@@ -243,6 +243,31 @@ pub fn ReuseState.could_lend(r: ReuseState, byte_len: u64) -> bool {
     }
 }
 
+/// Checks if `previous` holds an exact reusable match for `(key, byte_len, sha256, startup)`
+/// using an already-computed SHA-256 digest (`pack_reuse.rs::entry`).
+pub fn ReuseState.find_entry_with_sha(
+    r: ReuseState,
+    key: str,
+    byte_len: u64,
+    sha256: str,
+    startup: bool,
+) -> Option<PreviousFileMeta> {
+    if !r.could_lend(byte_len) { return .None }
+    let .Some(prev) = r.previous else { return .None }
+    if prev.wire_format != WIRE_FORMAT { return .None }
+    let .Some(item) = prev.files.get_view(key) else { return .None }
+    let expected_path = "app-${prev.build_id}/${key}"
+    let same_originals = (item.gzip_sha256 is .None) == r.originals
+    let ok = item.startup == startup
+        && !item.brotli_only
+        && same_originals
+        && item.mime == mime_for_path(key)
+        && item.raw_bytes == byte_len
+        && item.delivery_path == expected_path
+        && item.sha256 == sha256
+    if ok { .Some(item.clone_meta()) } else { .None }
+}
+
 /// Checks if `previous` holds an exact reusable match for `(key, data, startup)` (`pack_reuse.rs::entry`).
 pub fn ReuseState.find_entry(r: ReuseState, key: str, data: [u8], startup: bool) -> Option<PreviousFileMeta> {
     if !r.could_lend(data.len()) { return .None }
@@ -263,6 +288,175 @@ pub fn ReuseState.find_entry(r: ReuseState, key: str, data: [u8], startup: bool)
 
 pub fn ReuseState.lends(r: ReuseState, key: str, data: [u8], startup: bool) -> bool {
     r.find_entry(key, data, startup) is .Some(_)
+}
+
+priv fn reuse_ensure_parent(full_path: str, mut made_dirs: std.Set<str>) -> bool needs { std.sys.Fs } {
+    let .Some((parent, _)) = rsplit_once_byte(full_path, 47u8) else { return true }
+    if made_dirs.contains(parent) { return true }
+    if (try std.sys.Fs.make_dir_all(parent)).is_err() { return false }
+    let _ = made_dirs.insert(parent.clone())
+    true
+}
+
+priv fn reuse_link_or_copy_one(
+    src_full: str,
+    dst_full: str,
+    expected_len: u64,
+    dest_fresh_empty: bool,
+    mut made_dirs: std.Set<str>,
+) -> Option<bool> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(src_full) catch { std.sys.IoError { .. } => return .None }
+    if !(st.kind is std.sys.FileKind.File) || st.len != expected_len { return .None }
+    if !reuse_ensure_parent(dst_full, mut made_dirs) { return .None }
+    if dest_fresh_empty {
+        if (try std.sys.Fs.link_os(std.path.OsPath.from_str(src_full), std.path.OsPath.from_str(dst_full))).is_ok() {
+            return .Some(true)
+        }
+        let copied = std.sys.Fs.copy_file_with(src_full, dst_full, std.sys.CopyOptions { overwrite: .FailIfExists }) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if copied != expected_len {
+            let _ = try std.sys.Fs.remove(dst_full)
+            return .None
+        }
+        return .Some(false)
+    }
+    let tmp = "${dst_full}.reusing"
+    let _ = try std.sys.Fs.remove(tmp)
+    let linked = (try std.sys.Fs.link_os(std.path.OsPath.from_str(src_full), std.path.OsPath.from_str(tmp))).is_ok()
+    if !linked {
+        let copied = std.sys.Fs.copy_file_with(src_full, tmp, std.sys.CopyOptions { overwrite: .FailIfExists }) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if copied != expected_len {
+            let _ = try std.sys.Fs.remove(tmp)
+            return .None
+        }
+    }
+    if (try std.sys.Fs.rename(tmp, dst_full)).is_err() {
+        let _ = try std.sys.Fs.remove(tmp)
+        return .None
+    }
+    .Some(linked)
+}
+
+/// Installs an unchanged sealed entry from `previous.root` into `dest_dir` at `dpath` (`pack_reuse.rs::emit`).
+/// - In `ReuseMode.DevImmutable`: O(1) `lstat` + `std.sys.Fs.link_os` hardlink for raw + `.gz` + `.br`
+///   with copy fallback on cross-device links (zero reads, zero re-hashing, zero per-file `fsync`).
+/// - In `ReuseMode.Isolated`: full read + SHA-256 verification + independent write (never hardlinked).
+/// Returns `.Some((meta, hardlinked))` on hit, or `.None` (with partial files cleaned up and `r.misses`
+/// incremented) so the caller transparently falls back to fresh encoding.
+pub fn ReuseState.try_install_from_disk(
+    mut r: ReuseState,
+    dest_dir: str,
+    dpath: str,
+    key: str,
+    byte_len: u64,
+    sha256: str,
+    startup: bool,
+    dest_fresh_empty: bool,
+    mut made_dirs: std.Set<str>,
+) -> Option<(PreviousFileMeta, bool)> needs { std.sys.Fs } {
+    let .Some(item) = r.find_entry_with_sha(key, byte_len, sha256, startup) else { return .None }
+    let .Some(prev) = r.previous else { return .None }
+
+    let targets = Vec.with_capacity<str>(3u64)
+    let out_bytes: u64 = 0u64
+
+    if prev.mode == .DevImmutable {
+        let all_linked = true
+        let raw_src = "${prev.root}/${item.delivery_path}"
+        let raw_dst = "${dest_dir}/${dpath}"
+        let .Some(raw_linked) = reuse_link_or_copy_one(raw_src, raw_dst, item.raw_bytes, dest_fresh_empty, mut made_dirs) else {
+            r.misses += 1u64
+            return .None
+        }
+        targets.push(raw_dst)
+        out_bytes += item.raw_bytes
+        if !raw_linked { all_linked = false }
+
+        if item.gzip_sha256 is .Some(_) {
+            let gz_src = "${prev.root}/${item.delivery_path}.gz"
+            let gz_dst = "${dest_dir}/${dpath}.gz"
+            let .Some(gz_linked) = reuse_link_or_copy_one(gz_src, gz_dst, item.transfer_bytes, dest_fresh_empty, mut made_dirs) else {
+                for ti in 0u64..targets.len() { let _ = try std.sys.Fs.remove(targets[ti]) }
+                r.misses += 1u64
+                return .None
+            }
+            targets.push(gz_dst)
+            out_bytes += item.transfer_bytes
+            if !gz_linked { all_linked = false }
+        }
+
+        if item.brotli_bytes is .Some(bb) && item.brotli_sha256 is .Some(_) {
+            let br_src = "${prev.root}/${item.delivery_path}.br"
+            let br_dst = "${dest_dir}/${dpath}.br"
+            let .Some(br_linked) = reuse_link_or_copy_one(br_src, br_dst, bb, dest_fresh_empty, mut made_dirs) else {
+                for ti in 0u64..targets.len() { let _ = try std.sys.Fs.remove(targets[ti]) }
+                r.misses += 1u64
+                return .None
+            }
+            targets.push(br_dst)
+            out_bytes += bb
+            if !br_linked { all_linked = false }
+        }
+
+        r.hits += 1u64
+        r.input_bytes += byte_len
+        r.output_bytes += out_bytes
+        if all_linked {
+            r.linked_files += 1u64
+            r.linked_bytes += out_bytes
+        }
+        return .Some((move item, all_linked))
+    }
+
+    // Isolated / ReleaseStrict mode: full byte read + SHA-256 verification + independent write.
+    let copy_verified = |src_rel: str, dst_rel: str, expected_len: u64, expected_sha: str| -> bool {
+        let src_full = "${prev.root}/${src_rel}"
+        let dst_full = "${dest_dir}/${dst_rel}"
+        let st = std.sys.Fs.lstat(src_full) catch { std.sys.IoError { .. } => return false }
+        if !(st.kind is std.sys.FileKind.File) || st.len != expected_len { return false }
+        let bytes = std.sys.Fs.read(src_full) catch { std.sys.IoError { .. } => return false }
+        if bytes.len() != expected_len || pe_codec.sha256(bytes.view_of()) != expected_sha { return false }
+        if !reuse_ensure_parent(dst_full, mut made_dirs) { return false }
+        let ok = if dest_fresh_empty {
+            (try std.sys.Fs.write(dst_full, bytes)).is_ok()
+        } else {
+            (try stage_pack_member(dst_full, bytes.view_of())).is_ok()
+        }
+        if ok { targets.push(dst_full) }
+        ok
+    }
+
+    if !copy_verified(item.delivery_path, dpath, item.raw_bytes, item.sha256) {
+        r.misses += 1u64
+        return .None
+    }
+    out_bytes += item.raw_bytes
+
+    if item.gzip_sha256 is .Some(gz_sha) {
+        if !copy_verified("${item.delivery_path}.gz", "${dpath}.gz", item.transfer_bytes, gz_sha) {
+            for ti in 0u64..targets.len() { let _ = try std.sys.Fs.remove(targets[ti]) }
+            r.misses += 1u64
+            return .None
+        }
+        out_bytes += item.transfer_bytes
+    }
+
+    if item.brotli_bytes is .Some(bb) && item.brotli_sha256 is .Some(bsha) {
+        if !copy_verified("${item.delivery_path}.br", "${dpath}.br", bb, bsha) {
+            for ti in 0u64..targets.len() { let _ = try std.sys.Fs.remove(targets[ti]) }
+            r.misses += 1u64
+            return .None
+        }
+        out_bytes += bb
+    }
+
+    r.hits += 1u64
+    r.input_bytes += byte_len
+    r.output_bytes += out_bytes
+    .Some((move item, false))
 }
 
 /// Attempts verified byte-exact reuse of raw + `.gz` + `.br` payloads from `previous.root` on disk.
