@@ -120,7 +120,7 @@ pub fn schema(name: &str, root: &mut Value) {
                 "wind":xyz,"gust":xyz}}
     }});
     let metres = json!({"type":"number","minimum":0.00001,"maximum":0.1});
-    p["settings"]["properties"] = json!({
+    let mut settings = json!({
         "surface":{"type":"string","description":"Apply a project surface before unwrapping. Import a local image or map ZIP via asset.import with settings.kind set to surface."},
         "rig":{"description":"auto, humanoid, quadruped, chain or custom. Options include type, forward, joints, axis, segments, softness, smooth, replace, testPose, zones and weightCopies. A zone limits selected piece indices to listed joint names or #indices.",
             "properties":{"weightCopies":super::rigging::weight_copies::schema(),
@@ -146,16 +146,10 @@ pub fn schema(name: &str, root: &mut Value) {
         "wetness":{"type":["number","null"],"minimum":0,"maximum":1,"default":1,"description":"Rain wetness response multiplier in [0, 1] for imported materials (top level or per material under materials.<name>.wetness, or carried in extras.psychoengine.wetness). 1 applies full scene wetness; 0 keeps porous surfaces such as bark matte in rain. Null resets to 1."},
         "material":{"type":["string","null"],"description":"Optional first-class Material, MaterialInstance, or surface ID assigned as default Finish.materialRef across model material slots (overridden per slot by materials.<slot>.material; null clears)."},
         "materials":{"type":"object","description":"Per-material-slot import overrides keyed by source material name. Supports material (Material/MaterialInstance/surface ID or null), shading, wetness, loadEarly, wind, groom, cutoff, relief, heightMm, textureEdge and texture map overrides."},
-        "loadEarly":{"type":"boolean","default":false,"description":"Stream imported material maps as if they were already in the foreground, for held items and other surfaces about to appear close up (top level or per material under materials.<name>.loadEarly, or carried in extras.psychoengine.loadEarly). Reorders downloads only and does not hold the first frame."},
-        "wind":{"description":"Opt-in procedural foliage wind driven by weather.wind without per-actor animation. Set true or {amplitude,flutter,frequency,source,rootHeight,tipHeight,exponent} at top level (applies to foliage materials or primitives carrying _WIND_WEIGHT) or per material under materials.<name>.wind. Per-vertex bend weight (0 = anchored root/wood, 1 = tip) comes from glTF _WIND_WEIGHT, COLOR_0 channels or fitted height above rootHeight.","oneOf":[{"type":"boolean"},{"type":"object","additionalProperties":false,"properties":{
-            "amplitude":{"type":"number","exclusiveMinimum":0,"maximum":2,"default":0.14},
-            "flutter":{"type":"number","minimum":0,"maximum":0.5,"default":0.035},
-            "frequency":{"type":"number","minimum":0.5,"maximum":4,"default":1.0},
-            "source":{"type":"string","enum":["auto","attribute","height","colorRed","colorGreen","colorBlue","colorAlpha"],"default":"auto"},
-            "rootHeight":{"type":"number"},
-            "tipHeight":{"type":"number"},
-            "exponent":{"type":"number","minimum":0.25,"maximum":6,"default":1.5}
-        }}]},
+        "loadEarly":{"type":"boolean","default":false,"description":"Stream imported material maps as if they were already in the foreground, for held items and other surfaces about to appear close up (top level or per material under materials.<name>.loadEarly, or carried in extras.psychoengine.loadEarly). Reorders downloads only and does not hold the first frame."}
+    });
+    if let Value::Object(tail) = json!({
+        "wind":wind(),
         "lodAdvice":{"type":"object","additionalProperties":false,
             "description":"models.prepare dryRun only on an existing rigid model. Give coarseTriangles as a hard cap. Compares conventional startup to fine geometry and measures seam-preserving area and face allocations. Read details.lodAdvice. When recommended, use recommendation.settings unchanged with the same source and base in a separate models.prepare. No asset changes during advice.",
             "required":["maxStreamBytes","maxAddedStretch","maxSilhouetteError"],
@@ -185,7 +179,8 @@ pub fn schema(name: &str, root: &mut Value) {
         "liveCloth":live_cloth(),
         "liveGroom":live_groom(),
         "threshold":{"type":"integer","minimum":1,"maximum":1_048_576,"default":112,"description":"Projected diameter in pixels for fine geometry."},
-        "mergeStatic":{"type":"boolean","default":true,"description":"Merge rigid static primitives by material and deduplicate exact-attribute vertices. Large conventional opaque pieces (> 32 m, >= 4,096 triangles) are automatically split into spatially tight chunks with shared vertices so frustum and shadow culling remain effective."},
+        "mergeStatic":{"type":"boolean","default":true,"description":"Merge rigid static primitives by material and deduplicate exact-attribute vertices. Large conventional opaque pieces (> 32 m, >= 4,096 triangles) are automatically split into spatially tight chunks with shared vertices so frustum and shadow culling remain effective unless spatialChunks is false."},
+        "spatialChunks":{"type":"boolean","default":true,"description":"Split large merged conventional opaque static pieces (> 32 m, >= 4,096 triangles) into spatially tight chunks with shared vertices for culling. Set false to keep one continuous welded piece per source material."},
         "morphs":{"type":"boolean","default":true,"description":"Keep blend shapes, rest weights and weight animation tracks on both levels. False uses the unmodified base mesh."},
         "metresPerUnit":{"type":"number"},
         "up":{"type":"string","enum":["X","Y","Z"]},
@@ -193,7 +188,22 @@ pub fn schema(name: &str, root: &mut Value) {
         "pivot":{"type":"string","enum":["source","center","floor"]},
         "offset":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Translation in metres after pivoting."},
         "fitHeight":{"type":"number"},"fitWidth":{"type":"number"},"fitDepth":{"type":"number"}
-    });
+    }) {
+        settings.as_object_mut().unwrap().extend(tail);
+    }
+    p["settings"]["properties"] = settings;
+}
+
+fn wind() -> Value {
+    json!({"description":"Opt-in procedural foliage wind driven by weather.wind without per-actor animation. Set true or {amplitude,flutter,frequency,source,rootHeight,tipHeight,exponent} at top level (applies to foliage materials or primitives carrying _WIND_WEIGHT) or per material under materials.<name>.wind. Per-vertex bend weight (0 = anchored root/wood, 1 = tip) comes from glTF _WIND_WEIGHT, COLOR_0 channels or fitted height above rootHeight.","oneOf":[{"type":"boolean"},{"type":"object","additionalProperties":false,"properties":{
+        "amplitude":{"type":"number","exclusiveMinimum":0,"maximum":2,"default":0.14},
+        "flutter":{"type":"number","minimum":0,"maximum":0.5,"default":0.035},
+        "frequency":{"type":"number","minimum":0.5,"maximum":4,"default":1.0},
+        "source":{"type":"string","enum":["auto","attribute","height","colorRed","colorGreen","colorBlue","colorAlpha"],"default":"auto"},
+        "rootHeight":{"type":"number"},
+        "tipHeight":{"type":"number"},
+        "exponent":{"type":"number","minimum":0.25,"maximum":6,"default":1.5}
+    }}]})
 }
 
 /// What the player reads. It clamps numbers to these ranges.

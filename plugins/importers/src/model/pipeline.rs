@@ -418,6 +418,11 @@ impl Source {
             Some(Value::Bool(v)) => *v,
             Some(_) => bail!("keepFoliage must be true or false"),
         };
+        let spatial_chunks = match settings.get("spatialChunks") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(v)) => *v,
+            Some(_) => bail!("spatialChunks must be true or false"),
+        };
         let levels = Between::read(settings, requested, coarse, threshold)?;
         ensure!(
             levels.is_empty() || self.atlas_coarse.is_empty() && self.rig.morphs.is_empty(),
@@ -680,7 +685,7 @@ impl Source {
         // Plan per-batch spatial chunk budgets for large conventional static
         // pieces so frustum and shadow culling stay effective without clusters.
         let mut chunk_caps = vec![1usize; batches.len()];
-        if merge && !clustered_explicit && !atlas {
+        if merge && spatial_chunks && !clustered_explicit && !atlas {
             let mut eligible = Vec::new();
             let mut weights = Vec::new();
             for (i, b) in batches.iter().enumerate() {

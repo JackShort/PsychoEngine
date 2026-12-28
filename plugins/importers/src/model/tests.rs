@@ -1458,6 +1458,347 @@ fn large_static_glb_welds_losslessly_chunks_spatially_and_stays_deterministic() 
     assert_eq!(clustered.imported.stream.vertices.len(), 4_290);
 }
 
+#[test]
+fn spatial_chunks_opt_out_preserves_welding_contact_poses_and_validates_settings() {
+    fn sample_height(stream: &art::visual::Stream, x: f32, z: f32) -> Option<f32> {
+        let target = Vec3::new(x, 0., z);
+        for tri in stream.indices.chunks_exact(3) {
+            let a = Vec3::from_array(stream.vertices[tri[0] as usize].pos);
+            let b = Vec3::from_array(stream.vertices[tri[1] as usize].pos);
+            let c = Vec3::from_array(stream.vertices[tri[2] as usize].pos);
+            let p = Vec3::new(a.x, 0., a.z);
+            let q = Vec3::new(b.x, 0., b.z);
+            let r = Vec3::new(c.x, 0., c.z);
+            let whole = (q - p).cross(r - p).y;
+            if whole.abs() <= 1e-8 {
+                continue;
+            }
+            let u = (r - q).cross(target - q).y / whole;
+            let v = (p - r).cross(target - r).y / whole;
+            let w = (q - p).cross(target - p).y / whole;
+            if u >= -1e-4 && v >= -1e-4 && w >= -1e-4 {
+                return Some(u * a.y + v * b.y + w * c.y);
+            }
+        }
+        None
+    }
+
+    // Two adjacent unindexed primitives sharing material "road" across x = 60 m (32x64 each ->
+    // 8,192 total road tris over 120 m x 120 m) plus one large "plaza" primitive (64x32 ->
+    // 4,096 tris over 120 m x 60 m), carrying RGBA vertex colors.
+    fn multi_material_ground_glb() -> Vec<u8> {
+        let mut f = Document::default();
+        let mut add_strip = |x0: usize, x1: usize, z0: usize, z1: usize, z_offset: f32, alpha: u8| {
+            let nx = 64usize;
+            let nz = 64usize;
+            let span = 120.0f32;
+            let mut positions = Vec::new();
+            let mut normals = Vec::new();
+            let mut uvs = Vec::new();
+            let mut colors = Vec::new();
+            let mut indices = Vec::new();
+            let mut lo = [f32::MAX; 3];
+            let mut hi = [f32::MIN; 3];
+            for z in z0..z1 {
+                for x in x0..x1 {
+                    let vtx = |ix: usize, iz: usize| {
+                        let fx = ix as f32 / nx as f32;
+                        let fz = iz as f32 / nz as f32;
+                        let y = if ix >= 32 { (ix - 32) as f32 * 0.05 } else { 0.0 };
+                        let p = [fx * span, y, fz * span + z_offset];
+                        let c = [200u8, 160u8, 120u8, alpha];
+                        (p, [fx, fz], c)
+                    };
+                    let corners = [vtx(x, z), vtx(x + 1, z), vtx(x, z + 1), vtx(x + 1, z + 1)];
+                    for tri in [[0, 2, 1], [1, 2, 3]] {
+                        for k in tri {
+                            let (p, uv, c) = corners[k];
+                            for a in 0..3 {
+                                lo[a] = lo[a].min(p[a]);
+                                hi[a] = hi[a].max(p[a]);
+                            }
+                            indices.push(positions.len() as u32);
+                            positions.push(p);
+                            normals.push([0f32, 1., 0.]);
+                            uvs.push(uv);
+                            colors.push(c);
+                        }
+                    }
+                }
+            }
+            let pos = f.add("VEC3", 5126, &positions);
+            f.accessors[pos]["min"] = json!(lo);
+            f.accessors[pos]["max"] = json!(hi);
+            let norm = f.add("VEC3", 5126, &normals);
+            let uv = f.add("VEC2", 5126, &uvs);
+            let col = f.add("VEC4", 5121, &colors);
+            f.accessors[col]["normalized"] = json!(true);
+            let idx = f.add("SCALAR", 5125, &indices);
+            json!({"attributes":{"POSITION":pos,"NORMAL":norm,"TEXCOORD_0":uv,"COLOR_0":col},"indices":idx})
+        };
+        let mut road_west = add_strip(0, 32, 0, 64, 0.0, 128);
+        road_west["material"] = json!(0);
+        let mut road_east = add_strip(32, 64, 0, 64, 0.0, 128);
+        road_east["material"] = json!(0);
+        let mut plaza = add_strip(0, 64, 0, 32, 125.0, 200);
+        plaza["material"] = json!(1);
+        let doc = json!({
+            "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+            "nodes":[{"mesh":0,"name":"district"}],
+            "materials":[
+                {"name":"road","pbrMetallicRoughness":{"baseColorFactor":[0.6,0.6,0.6,1.0]}},
+                {"name":"plaza","pbrMetallicRoughness":{"baseColorFactor":[0.8,0.75,0.7,1.0]}}
+            ],
+            "meshes":[{"primitives":[road_west, road_east, plaza]}],
+            "buffers":[{"byteLength":f.data.len()}],"bufferViews":f.views,"accessors":f.accessors
+        });
+        glb((doc, f.data))
+    }
+
+    // 1. Default (omitted), spatialChunks:true, and spatialChunks:null stay byte-identical with
+    //    the exact existing multi-piece spatial chunk partition count.
+    let raw = unindexed_terrain_glb(64, 64, 120.);
+    let default_settings = json!({
+        "visual": true, "pivot": "source", "triangles": 8_192, "coarseTriangles": 8_192,
+        "threshold": 90, "clustered": false
+    });
+    let omitted = convert("ground.glb", &raw, &default_settings).unwrap();
+    let explicit_true = convert(
+        "ground.glb",
+        &raw,
+        &json!({
+            "visual": true, "pivot": "source", "triangles": 8_192, "coarseTriangles": 8_192,
+            "threshold": 90, "clustered": false, "spatialChunks": true
+        }),
+    )
+    .unwrap();
+    let explicit_null = convert(
+        "ground.glb",
+        &raw,
+        &json!({
+            "visual": true, "pivot": "source", "triangles": 8_192, "coarseTriangles": 8_192,
+            "threshold": 90, "clustered": false, "spatialChunks": null
+        }),
+    )
+    .unwrap();
+    assert_eq!(omitted.imported.model.pieces.len(), 16);
+    assert_eq!(omitted.report["spatialChunks"]["chunks"], 16);
+    assert_eq!(omitted.encode().unwrap(), explicit_true.encode().unwrap());
+    assert_eq!(omitted.encode().unwrap(), explicit_null.encode().unwrap());
+
+    // 2. spatialChunks:false with mergeStatic:true & clustered:false keeps ONE continuous welded
+    //    piece while preserving exact vertex welding and ground-contact surface heights.
+    let one_piece = convert(
+        "ground.glb",
+        &raw,
+        &json!({
+            "visual": true, "pivot": "source", "triangles": 8_192, "coarseTriangles": 8_192,
+            "threshold": 90, "clustered": false, "mergeStatic": true, "spatialChunks": false
+        }),
+    )
+    .unwrap();
+    assert_eq!(one_piece.imported.model.pieces.len(), 1);
+    assert_eq!(one_piece.report["parts"], 1);
+    assert!(one_piece.report.get("spatialChunks").is_none());
+    assert!(one_piece.imported.model.detail.is_none());
+    assert_eq!(one_piece.imported.stream.vertices.len(), 4_290);
+    assert_eq!(one_piece.report["weldedVertices"], 24_576 - 4_290);
+    assert_eq!(one_piece.imported.stream.indices.len(), 8_192 * 3);
+    assert_eq!(one_piece.imported.model.pieces[0].min, [0.0, 0.0, 0.0]);
+    assert_eq!(one_piece.imported.model.pieces[0].max, [120.0, 1.6, 120.0]);
+    // Verify ground contact poses across chunk seams and ridge match the default import exactly.
+    for &(x, z) in &[
+        (15.0f32, 15.0f32),
+        (30.0, 30.0),
+        (60.0, 45.0),
+        (75.5, 60.0),
+        (90.0, 90.0),
+        (118.0, 112.0),
+    ] {
+        let a = sample_height(&omitted.imported.stream, x, z).expect("default sample");
+        let b = sample_height(&one_piece.imported.stream, x, z).expect("one-piece sample");
+        assert!((a - b).abs() < 1e-5, "contact height mismatch at ({x}, {z}): {a} vs {b}");
+    }
+
+    // Contrast: mergeStatic:false keeps 1 piece too, but loses exact vertex welding (24,576 soup verts).
+    let unmerged = convert(
+        "ground.glb",
+        &raw,
+        &json!({
+            "visual": true, "pivot": "source", "triangles": 8_192, "coarseTriangles": 8_192,
+            "threshold": 90, "clustered": false, "mergeStatic": false
+        }),
+    )
+    .unwrap();
+    assert_eq!(unmerged.imported.model.pieces.len(), 1);
+    assert_eq!(unmerged.imported.stream.vertices.len(), 24_576);
+    assert!(unmerged.report.get("weldedVertices").is_none());
+
+    // Deferred LOD mode with spatialChunks:false also keeps 1 continuous piece in both LODs.
+    let one_piece_lod = convert(
+        "ground.glb",
+        &raw,
+        &json!({
+            "visual": true, "pivot": "source", "triangles": 8_192, "coarseTriangles": 1_200,
+            "threshold": 90, "clustered": false, "spatialChunks": false
+        }),
+    )
+    .unwrap();
+    assert_eq!(one_piece_lod.imported.model.pieces.len(), 1);
+    assert!(one_piece_lod.report.get("spatialChunks").is_none());
+    let detail = one_piece_lod.imported.model.detail.as_ref().expect("detail stream");
+    assert_eq!(detail.ranges.len(), 1);
+    assert_eq!(one_piece_lod.imported.detail.vertices.len(), 4_290);
+    assert!(one_piece_lod.imported.stream.indices.len() / 3 <= 1_400);
+
+    // 3. Multi-material / multi-primitive static GLB with RGBA vertex colors:
+    //    default splits both material batches into many spatial pieces; spatialChunks:false
+    //    produces one continuous welded piece per source material (2 pieces) with RGBA preserved.
+    let district = multi_material_ground_glb();
+    let district_default = convert(
+        "district.glb",
+        &district,
+        &json!({
+            "visual": true, "pivot": "source", "vertexColors": "rgba",
+            "triangles": 12_288, "coarseTriangles": 12_288, "threshold": 90, "clustered": false
+        }),
+    )
+    .unwrap();
+    assert!(district_default.imported.model.pieces.len() > 2);
+    assert_eq!(district_default.report["spatialChunks"]["batches"], 2);
+
+    let district_welded = convert(
+        "district.glb",
+        &district,
+        &json!({
+            "visual": true, "pivot": "source", "vertexColors": "rgba",
+            "triangles": 12_288, "coarseTriangles": 12_288, "threshold": 90,
+            "clustered": false, "mergeStatic": true, "spatialChunks": false
+        }),
+    )
+    .unwrap();
+    assert_eq!(district_welded.imported.model.pieces.len(), 2);
+    assert_eq!(district_welded.report["parts"], 2);
+    assert!(district_welded.report.get("spatialChunks").is_none());
+    // Road: 65 * 65 = 4,225 welded verts across both merged halves; Plaza: 65 * 33 = 2,145 verts.
+    assert_eq!(district_welded.imported.stream.vertices.len(), 65 * 65 + 65 * 33);
+    assert_eq!(
+        district_welded.report["weldedVertices"],
+        (12_288 * 3) - (65 * 65 + 65 * 33)
+    );
+    let mut names: Vec<_> = district_welded
+        .imported
+        .model
+        .pieces
+        .iter()
+        .map(|p| p.material_name.as_deref().unwrap_or(""))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, vec!["plaza", "road"]);
+    // Verify RGBA vertex alpha was preserved on both source materials (128 on road, 200 on plaza).
+    for part in &district_welded.imported.model.pieces {
+        let want_alpha = if part.material_name.as_deref() == Some("road") { 128 } else { 200 };
+        let ids = &district_welded.imported.stream.indices
+            [part.first as usize..(part.first + part.count) as usize];
+        assert!(ids
+            .iter()
+            .all(|&i| district_welded.imported.stream.vertices[i as usize].color[3] == want_alpha));
+    }
+
+    // 4. End-to-end `asset.import` + `models.prepare`: re-preparing an already-chunked model
+    //    with spatialChunks:false re-welds into 1 continuous piece, and invalid spatialChunks
+    //    is rejected in models.prepare as well.
+    let base = std::env::temp_dir().join(format!(
+        "engine-spatial-chunks-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&base).unwrap();
+    let _workspace = Workspace(base.clone());
+    crate::register_host();
+    fs::create_dir(base.join("assets")).unwrap();
+    fs::write(base.join("assets/ground.glb"), &raw).unwrap();
+    let mut p = project::template("blank").unwrap();
+    let imported = assets::import(
+        &base,
+        &mut p,
+        &json!({
+            "id": "ground_chunked", "path": "assets/ground.glb",
+            "author": "Test", "license": "Test fixture", "distribute": true,
+            "settings": {
+                "visual": true, "pivot": "source", "triangles": 8_192,
+                "coarseTriangles": 8_192, "threshold": 90, "clustered": false
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(imported["report"]["parts"], 16);
+    assert_eq!(imported["report"]["spatialChunks"]["chunks"], 16);
+    let prepared = prep::prepare(
+        &base,
+        &mut p,
+        &json!({
+            "id": "ground_welded",
+            "source": "ground_chunked",
+            "settings": {"triangles": 8_192, "coarseTriangles": 8_192, "spatialChunks": false}
+        }),
+    )
+    .unwrap();
+    assert_eq!(prepared["report"]["parts"], 1);
+    assert_eq!(prepared["report"]["vertices"], 4_290);
+    assert!(prepared["report"].get("spatialChunks").is_none());
+    let bad_prep = prep::prepare(
+        &base,
+        &mut p,
+        &json!({
+            "id": "ground_bad",
+            "source": "ground_chunked",
+            "settings": {"spatialChunks": "yes"}
+        }),
+    )
+    .err()
+    .expect("models.prepare accepted invalid spatialChunks")
+    .to_string();
+    assert!(bad_prep.contains("spatialChunks must be true or false"), "{bad_prep}");
+
+    // 5. Invalid non-boolean spatialChunks settings are rejected cleanly in every mode.
+    let small = terrain_tile(4, 4.);
+    for bad in [json!("yes"), json!("false"), json!(123), json!(0), json!({}), json!([])] {
+        for (label, bytes, extra) in [
+            ("large", raw.as_slice(), json!({"triangles": 8_192, "coarseTriangles": 8_192})),
+            ("unmerged", raw.as_slice(), json!({"mergeStatic": false})),
+            ("clustered", raw.as_slice(), json!({"clustered": true})),
+            ("small", small.as_slice(), json!({})),
+        ] {
+            let mut opts = extra;
+            opts["spatialChunks"] = bad.clone();
+            let err = convert("tile.glb", bytes, &opts)
+                .err()
+                .unwrap_or_else(|| panic!("{label} accepted invalid spatialChunks={bad}"))
+                .to_string();
+            assert!(
+                err.contains("spatialChunks must be true or false"),
+                "{label} ({bad}): {err}"
+            );
+        }
+    }
+
+    // 6. Schema exposes spatialChunks with boolean type and default true.
+    let mut schema = json!({"type": "object", "properties": {"settings": {"type": "object"}}});
+    prep::guide::schema("models.prepare", &mut schema);
+    let sp = &schema["properties"]["settings"]["properties"]["spatialChunks"];
+    assert_eq!(sp["type"], json!("boolean"));
+    assert_eq!(sp["default"], json!(true));
+    assert!(sp["description"].as_str().unwrap().contains("continuous welded piece"));
+    assert!(schema["properties"]["settings"]["properties"]["mergeStatic"]["description"]
+        .as_str()
+        .unwrap()
+        .contains("spatialChunks"));
+}
+
 /// A flat square of `n` by `n` quads.
 fn dense(n: usize) -> Vec<u8> {
     let mut f = Document::default();
