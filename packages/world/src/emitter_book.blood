@@ -454,8 +454,8 @@ pub fn record_world_trails_ordered(
 ) -> Result<(), str> {
     assert mounts.len() == places.len()
     let (keys, vals) = std.mem.replace(mut trails, pe_codec.SortedMap.new<EmitterTrail>()).into_parts()
-    let paired_places = Vec.new<u64>()
-    let paired_slots = Vec.new<u64>()
+    let paired_places = Vec.with_capacity<u64>(places.len())
+    let paired_slots = Vec.with_capacity<u64>(places.len())
     let attempts = 0u32
     while attempts < 2u32 {
         attempts += 1u32
@@ -466,7 +466,8 @@ pub fn record_world_trails_ordered(
         let ordered = 0u64
         let rest_from = keys.len()
         let next = 0u64
-        for pi in 0u64..places.len() {
+        let order = RecordingOrder.new(places)
+        while order.next_index(places) is .Some(pi) {
             if places[pi].config.space == .Local { continue }
             let id = places[pi].id
             if rest_from == keys.len() {
@@ -552,11 +553,44 @@ pub fn record_world_trails_ordered(
     .Ok(())
 }
 
-pub fn emitter_pose(p: ActorPose, off: bool) -> EmitterPose {
+/// 1-entry pigment cache matching `crates/world/src/arcade.rs::Emitted::of` (`555c6bda4`):
+/// pool neighbours usually share a pigment, so repeated actor emitter colors skip
+/// `emitter_color(e.color)` hex parsing without heap allocation.
+@derive(Copy)
+struct LastEmitterColor {
+    raw: [u8; 16] = [0u8; 16]
+    len: u8 = 255u8
+    color: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+}
+
+fn LastEmitterColor.hit(cache: LastEmitterColor, text: str) -> Option<[f32; 3]> {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    if n > 16u64 || cache.len.to_u64() != n { return .None }
+    for i in 0u64..n {
+        if cache.raw[i] != bytes[i] { return .None }
+    }
+    .Some(cache.color)
+}
+
+fn LastEmitterColor.resolve(mut cache: LastEmitterColor, text: str) -> [f32; 3] {
+    if cache.hit(text) is .Some(color) { return color }
+    let color = emitter_color(text)
+    let bytes: [u8] = text
+    let n = bytes.len()
+    if n <= 16u64 {
+        for i in 0u64..n { cache.raw[i] = bytes[i] }
+        cache.len = n.to_u8()
+        cache.color = color
+    }
+    color
+}
+
+priv fn emitter_pose_cached(p: ActorPose, off: bool, mut last_color: LastEmitterColor) -> EmitterPose {
     let setting: Option<EmitterSetting> = .None
     if p.emitter is .Some(e) {
         setting = .Some(EmitterSetting {
-            rate: e.rate, color: emitter_color(e.color)
+            rate: e.rate, color: last_color.resolve(e.color)
             scale: BirthScale { size: e.size, speed: e.speed }
         })
     }
@@ -566,12 +600,19 @@ pub fn emitter_pose(p: ActorPose, off: bool) -> EmitterPose {
     }
 }
 
+pub fn emitter_pose(p: ActorPose, off: bool) -> EmitterPose {
+    let cache = LastEmitterColor {}
+    emitter_pose_cached(p, off, mut cache)
+}
+
 /// Static sites have no driver. Several child emitters can share a driver.
 /// Verify the name before reusing a row after scene changes and actor reordering.
 pub fn follow_emitters(p: Poses, places: [EmitterPlace], mut slots: Vec<Option<u64>>, mut mounts: Vec<EmitterMount>) {
     while slots.len() < places.len() { slots.push(.None) }
     slots.truncate(places.len())
     mounts.clear()
+    let last_color = LastEmitterColor {}
+    let last_before = LastEmitterColor {}
     for i in 0u64..places.len() {
         let .Some(id) = places[i].actor else {
             slots[i] = .None
@@ -592,8 +633,18 @@ pub fn follow_emitters(p: Poses, places: [EmitterPlace], mut slots: Vec<Option<u
         }
         slots[i] = at
         if at is .Some(place) && p.val_at_view(place) is .Some(now) && p.before_at(place) is .Some(old) {
+            let now_pose = emitter_pose_cached(now, false, mut last_color)
+            let old_pose = if old.emitter is .Some(oe) && last_color.hit(oe.color) is .Some(rgb) {
+                EmitterPose {
+                    translation: old.at.translation, rotation: old.at.rotation, scale: old.at.scale
+                    visible: old.visible, tint: old.tint, emission: old.emission, opacity: old.opacity
+                    setting: .Some(EmitterSetting { rate: oe.rate, color: rgb, scale: BirthScale { size: oe.size, speed: oe.speed } })
+                }
+            } else {
+                emitter_pose_cached(old, false, mut last_before)
+            }
             mounts.push(EmitterMount {
-                pose: .Some(emitter_pose(now, false)), before: .Some(emitter_pose(old, false))
+                pose: .Some(now_pose), before: .Some(old_pose)
                 enabled: !p.is_off(place)
             })
         } else {

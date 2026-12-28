@@ -2,6 +2,136 @@
 /// Budget each source primitive before merging opaque material slots.
 namespace pe_importers
 
+/// Serial fallback executor (used inside `pub layer` entrypoints like `ImportersAssetCooker`
+/// where Venom's capability/service-wiring rules disallow implicit `SimPool` dispatch).
+priv fn imp_seq_chunks_mut<T: std.Portable>(
+    mut items: [T], chunk_len: u64, f: |u64, mut [T]| -> () from {},
+) {
+    let n = items.len()
+    if n == 0u64 { return }
+    let count = 1u64 + (n - 1u64) / chunk_len
+    for idx in 0u64..count {
+        let lo = idx * chunk_len
+        let len = std.num.min(n - lo, chunk_len)
+        f(idx, mut items[lo..lo + len])
+    }
+}
+
+priv fn run_finalize_piece_job(fi: u64, mut job: FinalizePieceJob, caps: [u64]) {
+    let cap = if fi < caps.len() { caps[fi] } else { 1u64 }
+    if cap > 1u64 { return }
+    if !(job.pp.tress is .None && !job.pp.material.blend && job.pp.material.color[3u64] >= 1.0f32) { return }
+    if !job.pp.pre_welded || job.pp.combined {
+        job.welded = weld_model_vertices(mut job.pp.fine.vertices, mut job.pp.fine.indices)
+    }
+    if job.pp.combined || job.pp.fine.indices.len() >= 3072u64 {
+        match try job.pp.fine.reorder() {
+            .Ok(_) => {}
+            .Err(e) => { job.err = .Some(move e); return }
+        }
+        if job.pp.fine.indices.len() == job.pp.coarse.indices.len() {
+            job.pp.coarse.vertices = job.pp.fine.vertices.clone()
+            job.pp.coarse.indices = job.pp.fine.indices.clone()
+        } else {
+            let _ = weld_model_vertices(mut job.pp.coarse.vertices, mut job.pp.coarse.indices)
+            match try job.pp.coarse.reorder() {
+                .Ok(_) => {}
+                .Err(e) => { job.err = .Some(move e); return }
+            }
+        }
+    }
+    job.pp.pre_finalized = true
+}
+
+priv trait ImpExec {
+    fn piece_jobs(e: Self, mut items: [PieceCookJob], atlas: bool, input_triangles: u64, levels: ImportLevels, bounds_basis: pe_math.Mat4, scene_meshes: [ImportMesh])
+    fn finalize_jobs(e: Self, mut items: [FinalizePieceJob], caps: [u64])
+    fn chunk_coarse(e: Self, mut items: [ChunkCoarseJob], mat: art.Finish, levels: ImportLevels, lock_cut: bool)
+    fn between_jobs(e: Self, mut items: [BetweenPieceJob], plan: ImportLevels)
+    fn views_measured(e: Self, mut items: [ModelProjectionView], mf: art.ModelFile, high: bool, pts: [pe_math.Vec3], verts: [art.ModelVertex], idx: [u32], maps: [art.MaterialTile])
+    fn views_authored(e: Self, mut items: [ModelProjectionView], mf: art.ModelFile, source: [RawPrimitive], pts: [pe_math.Vec3], bases: [u64], maps: [art.MaterialTile])
+    fn rig_score(e: Self, mut items: [Result<RigMix, ImportError>], chunk_sz: u64, n_bones: u64, pts: [pe_math.Vec3], ptz: [u64], pre: [RigBonePrecomp], jids: [u16], za: [Vec<bool>], two_soft_sq: f32)
+    fn rig_smooth(e: Self, mut items: [Result<RigMix, ImportError>], chunk_sz: u64, n_bones: u64, pts: [pe_math.Vec3], edges: [Vec<u64>], skin: [RigMix], jids: [u16], scale: f32)
+}
+
+@derive(Copy)
+priv struct SeqExec {}
+impl ImpExec for SeqExec {
+    fn piece_jobs(_e: SeqExec, mut items: [PieceCookJob], atlas: bool, input_triangles: u64, levels: ImportLevels, bounds_basis: pe_math.Mat4, scene_meshes: [ImportMesh]) {
+        for i in 0u64..items.len() { execute_piece_cook_job(mut items[i], atlas, input_triangles, levels, bounds_basis, scene_meshes) }
+    }
+    fn finalize_jobs(_e: SeqExec, mut items: [FinalizePieceJob], caps: [u64]) {
+        for i in 0u64..items.len() { run_finalize_piece_job(i, mut items[i], caps) }
+    }
+    fn chunk_coarse(_e: SeqExec, mut items: [ChunkCoarseJob], mat: art.Finish, levels: ImportLevels, lock_cut: bool) {
+        for i in 0u64..items.len() { run_chunk_coarse_job(mut items[i], mat, levels, lock_cut) }
+    }
+    fn between_jobs(_e: SeqExec, mut items: [BetweenPieceJob], plan: ImportLevels) {
+        for i in 0u64..items.len() { run_between_piece_job(mut items[i], plan) }
+    }
+    fn views_measured(_e: SeqExec, mut items: [ModelProjectionView], mf: art.ModelFile, high: bool, pts: [pe_math.Vec3], verts: [art.ModelVertex], idx: [u32], maps: [art.MaterialTile]) {
+        for i in 0u64..items.len() { draw_measured_view(mut items[i], mf, high, pts, verts, idx, maps) }
+    }
+    fn views_authored(_e: SeqExec, mut items: [ModelProjectionView], mf: art.ModelFile, source: [RawPrimitive], pts: [pe_math.Vec3], bases: [u64], maps: [art.MaterialTile]) {
+        for i in 0u64..items.len() { draw_authored_view(mut items[i], mf, source, pts, bases, maps) }
+    }
+    fn rig_score(_e: SeqExec, mut items: [Result<RigMix, ImportError>], chunk_sz: u64, n_bones: u64, pts: [pe_math.Vec3], ptz: [u64], pre: [RigBonePrecomp], jids: [u16], za: [Vec<bool>], two_soft_sq: f32) {
+        imp_seq_chunks_mut<Result<RigMix, ImportError>>(mut items, chunk_sz, |ci: u64, mut dst: [Result<RigMix, ImportError>]| {
+            run_rig_score_chunk(ci, mut dst, chunk_sz, n_bones, pts, ptz, pre, jids, za, two_soft_sq)
+        })
+    }
+    fn rig_smooth(_e: SeqExec, mut items: [Result<RigMix, ImportError>], chunk_sz: u64, n_bones: u64, pts: [pe_math.Vec3], edges: [Vec<u64>], skin: [RigMix], jids: [u16], scale: f32) {
+        imp_seq_chunks_mut<Result<RigMix, ImportError>>(mut items, chunk_sz, |ci: u64, mut dst: [Result<RigMix, ImportError>]| {
+            run_rig_smooth_chunk(ci, mut dst, chunk_sz, n_bones, pts, edges, skin, jids, scale)
+        })
+    }
+}
+
+@derive(Copy)
+priv struct ParExec {}
+impl ImpExec for ParExec {
+    fn piece_jobs(_e: ParExec, mut items: [PieceCookJob], atlas: bool, input_triangles: u64, levels: ImportLevels, bounds_basis: pe_math.Mat4, scene_meshes: [ImportMesh]) {
+        pe_codec.PreparePool.par_chunks_mut<PieceCookJob>(mut items, 1u64, |_ji: u64, mut dst: [PieceCookJob]| {
+            execute_piece_cook_job(mut dst[0u64], atlas, input_triangles, levels, bounds_basis, scene_meshes)
+        })
+    }
+    fn finalize_jobs(_e: ParExec, mut items: [FinalizePieceJob], caps: [u64]) {
+        pe_codec.PreparePool.par_chunks_mut<FinalizePieceJob>(mut items, 1u64, |fi: u64, mut dst: [FinalizePieceJob]| {
+            run_finalize_piece_job(fi, mut dst[0u64], caps)
+        })
+    }
+    fn chunk_coarse(_e: ParExec, mut items: [ChunkCoarseJob], mat: art.Finish, levels: ImportLevels, lock_cut: bool) {
+        pe_codec.PreparePool.par_chunks_mut<ChunkCoarseJob>(mut items, 1u64, |_ci: u64, mut dst: [ChunkCoarseJob]| {
+            run_chunk_coarse_job(mut dst[0u64], mat, levels, lock_cut)
+        })
+    }
+    fn between_jobs(_e: ParExec, mut items: [BetweenPieceJob], plan: ImportLevels) {
+        pe_codec.PreparePool.par_chunks_mut<BetweenPieceJob>(mut items, 1u64, |_ji: u64, mut dst: [BetweenPieceJob]| {
+            run_between_piece_job(mut dst[0u64], plan)
+        })
+    }
+    fn views_measured(_e: ParExec, mut items: [ModelProjectionView], mf: art.ModelFile, high: bool, pts: [pe_math.Vec3], verts: [art.ModelVertex], idx: [u32], maps: [art.MaterialTile]) {
+        pe_codec.PreparePool.par_chunks_mut<ModelProjectionView>(mut items, 1u64, |_vi: u64, mut dst: [ModelProjectionView]| {
+            draw_measured_view(mut dst[0u64], mf, high, pts, verts, idx, maps)
+        })
+    }
+    fn views_authored(_e: ParExec, mut items: [ModelProjectionView], mf: art.ModelFile, source: [RawPrimitive], pts: [pe_math.Vec3], bases: [u64], maps: [art.MaterialTile]) {
+        pe_codec.PreparePool.par_chunks_mut<ModelProjectionView>(mut items, 1u64, |_vi: u64, mut dst: [ModelProjectionView]| {
+            draw_authored_view(mut dst[0u64], mf, source, pts, bases, maps)
+        })
+    }
+    fn rig_score(_e: ParExec, mut items: [Result<RigMix, ImportError>], chunk_sz: u64, n_bones: u64, pts: [pe_math.Vec3], ptz: [u64], pre: [RigBonePrecomp], jids: [u16], za: [Vec<bool>], two_soft_sq: f32) {
+        pe_codec.PreparePool.par_chunks_mut<Result<RigMix, ImportError>>(mut items, chunk_sz, |ci: u64, mut dst: [Result<RigMix, ImportError>]| {
+            run_rig_score_chunk(ci, mut dst, chunk_sz, n_bones, pts, ptz, pre, jids, za, two_soft_sq)
+        })
+    }
+    fn rig_smooth(_e: ParExec, mut items: [Result<RigMix, ImportError>], chunk_sz: u64, n_bones: u64, pts: [pe_math.Vec3], edges: [Vec<u64>], skin: [RigMix], jids: [u16], scale: f32) {
+        pe_codec.PreparePool.par_chunks_mut<Result<RigMix, ImportError>>(mut items, chunk_sz, |ci: u64, mut dst: [Result<RigMix, ImportError>]| {
+            run_rig_smooth_chunk(ci, mut dst, chunk_sz, n_bones, pts, edges, skin, jids, scale)
+        })
+    }
+}
+
 priv struct PreparedCookPiece {
     targets: Vec<MorphTargetData>
     coarse_targets: Vec<MorphTargetData>
@@ -10,6 +140,8 @@ priv struct PreparedCookPiece {
     coarse: ReducedMesh
     coarse_budget: u64
     combined: bool = false
+    pre_welded: bool = false
+    pre_finalized: bool = false
     node_opt: Option<u64>
     skin_opt: Option<u64>
     material: art.Finish
@@ -40,26 +172,48 @@ priv fn atlas_mesh(move vertices: Vec<art.ModelVertex>, move indices: Vec<u32>, 
     ReducedMesh { vertices: move vertices, indices: move indices, source: move source, error: 0.0f32 }
 }
 
-priv fn push_level_piece(
-    mut cook: LevelCook, levels: ImportLevels, move fine_verts: Vec<art.ModelVertex>,
-    move fine_idx: Vec<u32>, move raw_targets: Vec<MorphTargetData>, node_opt: Option<u64>,
-    skin_opt: Option<u64>, move fin: art.Finish, move slot_name: Option<str>,
-    move grown_opt: Option<GrownStrandsResult>, tress: Option<art.Tress>, override: Option<u64>,
-    move atlas_low: Option<RawPrimitive> = .None,
-) fails { ImportError } {
+priv fn push_prepared_piece(mut cook: LevelCook, move pp: PreparedCookPiece) {
+    cook.coarse_error = pe_math.f32_max(cook.coarse_error, pp.coarse.error)
+    cook.use_detail = cook.use_detail || pp.fine.indices.len() != pp.coarse.indices.len() || pp.grown is .Some(_)
+    if cook.merge_static && pp.tress is .None && !pp.material.blend && pp.material.color[3u64] >= 1.0f32 {
+        let key = MoJson.with_capacity(320u64)
+        key.finish_obj(pp.material)
+        if pp.material_name is .Some(slot) { key.str_val(slot) }
+        let material = key.into_str()
+        if cook.batches.get_cloned(material) is .Some(at) {
+            cook.prepared_pieces[at].fine.append(move pp.fine)
+            cook.prepared_pieces[at].coarse.append(move pp.coarse)
+            cook.prepared_pieces[at].coarse_budget += pp.coarse_budget
+            cook.prepared_pieces[at].combined = true
+            cook.prepared_pieces[at].pre_welded = false
+            return
+        }
+        cook.batches.insert(material, cook.prepared_pieces.len())
+    }
+    cook.prepared_pieces.push(move pp)
+}
+
+priv fn build_prepared_piece(
+    atlas: bool, input_triangles: u64, levels: ImportLevels,
+    move fine_verts: Vec<art.ModelVertex>, move fine_idx: Vec<u32>,
+    move raw_targets: Vec<MorphTargetData>, node_opt: Option<u64>, skin_opt: Option<u64>,
+    move fin: art.Finish, move slot_name: Option<str>, move grown_opt: Option<GrownStrandsResult>,
+    tress: Option<art.Tress>, override: Option<u64>, move atlas_low: Option<RawPrimitive>,
+    pre_welded: bool,
+) -> PreparedCookPiece fails { ImportError } {
     let targets = raw_targets.view_of()
     let coarse_limit = if levels.coarse < levels.fine { levels.coarse } else { levels.fine }
     let count = fine_idx.len() / 3u64
-    let budget = import_piece_budget(levels.fine, count, cook.input_triangles)
+    let budget = import_piece_budget(levels.fine, count, input_triangles)
     let coarse_targets: Vec<MorphTargetData> = []
-    let fine = if cook.atlas {
+    let fine = if atlas {
         atlas_mesh(move fine_verts, move fine_idx, !targets.is_empty())
     } else {
         import_reduce(fine_verts.view_of(), fine_idx.view_of(), targets, [],
             skin_opt is .Some(_), fin, levels, budget, false)?
     }
-    let coarse_budget = override ?? import_piece_budget(coarse_limit,count,cook.input_triangles)
-    let coarse = if cook.atlas {
+    let coarse_budget = override ?? import_piece_budget(coarse_limit, count, input_triangles)
+    let coarse = if atlas {
         if move atlas_low is .Some(low) {
             coarse_targets = move low.targets
             atlas_mesh(move low.vertices, move low.indices, !coarse_targets.is_empty())
@@ -70,33 +224,137 @@ priv fn push_level_piece(
         import_reduce(fine.vertices.view_of(), fine.indices.view_of(), targets, fine.source.view_of(),
             skin_opt is .Some(_), fin, levels, coarse_budget, true)?
     }
-    cook.coarse_error = pe_math.f32_max(cook.coarse_error, coarse.error)
-    cook.use_detail = cook.use_detail || fine.indices.len() != coarse.indices.len() || grown_opt is .Some(_)
-    if cook.merge_static && tress is .None && !fin.blend && fin.color[3u64] >= 1.0f32 {
-        let key = MoJson.with_capacity(320u64)
-        key.finish_obj(fin)
-        if slot_name is .Some(slot) { key.str_val(slot) }
-        let material = key.into_str()
-        if cook.batches.get_cloned(material) is .Some(at) {
-            cook.prepared_pieces[at].fine.append(move fine)
-            cook.prepared_pieces[at].coarse.append(move coarse)
-            cook.prepared_pieces[at].coarse_budget += coarse_budget
-            cook.prepared_pieces[at].combined = true
-            return
-        }
-        cook.batches.insert(material, cook.prepared_pieces.len())
+    PreparedCookPiece {
+        targets: move raw_targets, coarse_targets: move coarse_targets, fine: move fine, coarse: move coarse,
+        tress, node_opt, skin_opt, material: move fin, material_name: move slot_name,
+        grown: move grown_opt, coarse_budget, pre_welded,
     }
-    cook.prepared_pieces.push(PreparedCookPiece {
-        targets: move raw_targets, coarse_targets: move coarse_targets, fine: move fine, coarse: move coarse, tress,
-        node_opt, skin_opt, material: move fin, material_name: move slot_name,
-        grown: move grown_opt, coarse_budget,
-    })
+}
+
+priv fn push_level_piece(
+    mut cook: LevelCook, levels: ImportLevels, move fine_verts: Vec<art.ModelVertex>,
+    move fine_idx: Vec<u32>, move raw_targets: Vec<MorphTargetData>, node_opt: Option<u64>,
+    skin_opt: Option<u64>, move fin: art.Finish, move slot_name: Option<str>,
+    move grown_opt: Option<GrownStrandsResult>, tress: Option<art.Tress>, override: Option<u64>,
+    move atlas_low: Option<RawPrimitive> = .None, pre_welded: bool = false,
+) fails { ImportError } {
+    let pp = build_prepared_piece(
+        cook.atlas, cook.input_triangles, levels, move fine_verts, move fine_idx, move raw_targets,
+        node_opt, skin_opt, move fin, move slot_name, move grown_opt, tress, override, move atlas_low,
+        pre_welded,
+    )?
+    push_prepared_piece(mut cook, move pp)
+}
+
+priv struct PieceCookJob {
+    mesh_index: Option<u64> = .None
+    fine_verts: Vec<art.ModelVertex> = []
+    fine_idx: Vec<u32> = []
+    raw_targets: Vec<MorphTargetData> = []
+    atlas_low: Option<RawPrimitive> = .None
+    node_opt: Option<u64> = .None
+    skin_opt: Option<u64> = .None
+    material: art.Finish = art.Finish {}
+    material_name: Option<str> = .None
+    grown: Option<GrownStrandsResult> = .None
+    tress: Option<art.Tress> = .None
+    override_budget: Option<u64> = .None
+    bake_xform: Option<pe_math.Mat4> = .None
+    atlas_low_bake_xform: Option<pe_math.Mat4> = .None
+    do_tangents: bool = false
+    do_weld: bool = false
+    do_hair_flow: bool = false
+    compute_bounds: bool = false
+    // Outputs
+    piece_verts: u64 = 0u64
+    welded_count: u64 = 0u64
+    piece_lo: pe_math.Vec3 = pe_math.Vec3.zero()
+    piece_hi: pe_math.Vec3 = pe_math.Vec3.zero()
+    prepared: Option<PreparedCookPiece> = .None
+    err: Option<ImportError> = .None
+}
+
+priv fn execute_piece_cook_job(
+    mut job: PieceCookJob,
+    atlas: bool,
+    input_triangles: u64,
+    levels: ImportLevels,
+    bounds_basis: pe_math.Mat4,
+    scene_meshes: [ImportMesh],
+) {
+    let fine_verts = std.mem.replace(mut job.fine_verts, Vec.new<art.ModelVertex>())
+    let fine_idx = std.mem.replace(mut job.fine_idx, Vec.new<u32>())
+    if job.mesh_index is .Some(mi) {
+        let m = scene_meshes[mi]
+        fine_verts = m.to_model_vertices()
+        fine_idx = m.indices.clone()
+    }
+    let low: Option<RawPrimitive> = .None
+    if atlas && job.atlas_low.take() is .Some(row) {
+        let _ = art.tangent_generate(mut row.vertices, row.indices.view_of())
+        if job.atlas_low_bake_xform is .Some(xf) {
+            match try bake_piece_transform(mut row.vertices, mut row.indices, xf) {
+                .Ok(_) => {}
+                .Err(e) => { job.err = .Some(move e); return }
+            }
+        }
+        low = .Some(move row)
+    }
+    if job.do_tangents {
+        let _ = art.tangent_generate(mut fine_verts, fine_idx.view_of())
+    }
+    job.piece_verts = fine_verts.len()
+    if job.bake_xform is .Some(xf) {
+        match try bake_piece_transform(mut fine_verts, mut fine_idx, xf) {
+            .Ok(_) => {}
+            .Err(e) => { job.err = .Some(move e); return }
+        }
+    }
+    if job.compute_bounds {
+        let (lo, hi) = fitted_bounds(fine_verts.view_of(), fine_idx.view_of(), bounds_basis)
+        job.piece_lo = lo
+        job.piece_hi = hi
+    }
+    if job.do_weld {
+        job.welded_count = weld_model_vertices(mut fine_verts, mut fine_idx)
+    }
+    if job.do_hair_flow {
+        let _ = art.flow_from_uv(mut fine_verts, fine_idx.view_of())
+    }
+    let pre_welded = job.do_weld && !job.do_hair_flow
+    let raw_targets = std.mem.replace(mut job.raw_targets, Vec.new<MorphTargetData>())
+    let mat = std.mem.replace(mut job.material, art.Finish {})
+    let slot_name = job.material_name.take()
+    let grown = job.grown.take()
+    match try build_prepared_piece(
+        atlas, input_triangles, levels, move fine_verts, move fine_idx, move raw_targets,
+        job.node_opt, job.skin_opt, move mat, move slot_name, move grown, job.tress,
+        job.override_budget, move low, pre_welded,
+    ) {
+        .Ok(pp) => { job.prepared = .Some(move pp) }
+        .Err(e) => { job.err = .Some(move e) }
+    }
+}
+
+priv struct FinalizePieceJob {
+    pp: PreparedCookPiece
+    welded: u64 = 0u64
+    err: Option<ImportError> = .None
 }
 
 /// Finalize page ranges and derive the unaddressed model payload. A scene
 /// assigns source and vertex addresses when it installs the asset.
 priv fn finish_levels(
     move cook: LevelCook, levels: ImportLevels, move base_stream: art.VisualStream,
+    move rig: world.Rig, move maps: Vec<Vec<u8>>, pixels: f32,
+    settings: std.json.Value, existing_fit: Option<pe_math.Mat4>,
+) -> (art.ModelFile, u64, f32, SpatialStats) fails { ImportError } {
+    finish_levels_with<SeqExec>(SeqExec {}, move cook, levels, move base_stream, move rig,
+        move maps, pixels, settings, existing_fit)?
+}
+
+priv fn finish_levels_with<E: ImpExec + Copy>(
+    exec: E, move cook: LevelCook, levels: ImportLevels, move base_stream: art.VisualStream,
     move rig: world.Rig, move maps: Vec<Vec<u8>>, pixels: f32,
     settings: std.json.Value, existing_fit: Option<pe_math.Mat4>,
 ) -> (art.ModelFile, u64, f32, SpatialStats) fails { ImportError } {
@@ -118,16 +376,40 @@ priv fn finish_levels(
     }
     let pieces = Vec.with_capacity<art.Piece>(prepared_pieces.len() * 2u64)
     let detail_ranges = Vec.with_capacity<[u32; 2]>(prepared_pieces.len() * 2u64)
-    let slot = 0u64
+    // Parallelize independent non-chunked `weld` + `reorder` when there are >= 2 static pieces.
+    let fin_jobs = Vec.with_capacity<FinalizePieceJob>(prepared_pieces.len())
+    let par_fin_count = 0u64
+    let check_slot = 0u64
     for pp in move prepared_pieces {
+        let cap = if check_slot < spatial.caps.len() { spatial.caps[check_slot] } else { 1u64 }
+        check_slot += 1u64
+        if merge_static && cap <= 1u64 && pp.tress is .None && !pp.material.blend && pp.material.color[3u64] >= 1.0f32
+            && (pp.combined || pp.fine.indices.len() >= 3072u64 || !pp.pre_welded) {
+            par_fin_count += 1u64
+        }
+        fin_jobs.push(FinalizePieceJob { pp: move pp })
+    }
+    if merge_static && par_fin_count >= 2u64 {
+        let caps_v = spatial.caps.view_of()
+        let n_fin = fin_jobs.len()
+        ImpExec.finalize_jobs(exec, mut fin_jobs.items.slice_mut(0u64, n_fin), caps_v)
+    }
+    let slot = 0u64
+    for fj in move fin_jobs {
         let cap = if slot<spatial.caps.len() { spatial.caps[slot] } else { 1u64 }
         slot += 1u64
-        if merge_static && pp.tress is .None && !pp.material.blend && pp.material.color[3u64] >= 1.0f32 {
-            welded += weld_model_vertices(mut pp.fine.vertices, mut pp.fine.indices)
+        if move fj.err is .Some(e) { fail e }
+        let pp = move fj.pp
+        if pp.pre_finalized {
+            welded += fj.welded
+        } else if merge_static && pp.tress is .None && !pp.material.blend && pp.material.color[3u64] >= 1.0f32 {
+            if !pp.pre_welded || pp.combined {
+                welded += weld_model_vertices(mut pp.fine.vertices, mut pp.fine.indices)
+            }
             if cap>1u64 {
                 let groups = plan_static_chunks(pp.fine.vertices.view_of(),pp.fine.indices.view_of(),spatial.fit,cap)
                 if !groups.is_empty() {
-                    append_static_chunks(pp, move groups, levels, use_detail, spatial.fit, mut stats,
+                    append_static_chunks_with<E>(exec, pp, move groups, levels, use_detail, spatial.fit, mut stats,
                         mut base_stream, mut fine_stream, mut pieces, mut detail_ranges, mut error,
                         auto_lock, mut locked_cuts)?
                     continue
@@ -144,7 +426,10 @@ priv fn finish_levels(
                 }
             }
         }
-        let (plo, phi) = mo_piece_bounds(pp.fine.vertices.view_of(), pp.fine.indices.view_of())
+        let (plo, phi) = mo_union_piece_bounds(
+            pp.fine.vertices.view_of(), pp.fine.indices.view_of(),
+            pp.coarse.vertices.view_of(), pp.coarse.indices.view_of(),
+        )
         let targets = pp.targets.view_of()
         let coarse_targets = if pp.coarse_targets.is_empty() { targets } else { pp.coarse_targets.view_of() }
         let (first, count, morph) = append_reduced(mut base_stream, pp.coarse, coarse_targets)
@@ -164,7 +449,13 @@ priv fn finish_levels(
         if use_detail {
             // 4c. Append grown strands piece (`Tress::Strands`: stub in `base_stream`, full strands in `fine_stream`)
             if move pp.grown is .Some(gr) {
-                let (slo, shi) = mo_piece_bounds(gr.vertices.view_of(), gr.indices.view_of())
+                let (slo, shi) = if gr.vertices.is_empty() || gr.indices.is_empty() {
+                    (gr.stub_vertex.pos, gr.stub_vertex.pos)
+                } else {
+                    let (lo, hi) = mo_piece_bounds(gr.vertices.view_of(), gr.indices.view_of())
+                    mo_extend_bounds_point(mut lo, mut hi, gr.stub_vertex.pos)
+                    (lo, hi)
+                }
                 let sf_vbase = fine_stream.vertices.len().to_u32()
                 let sf_ibase = fine_stream.indices.len().to_u32()
                 for vi in 0u64..gr.vertices.len() { fine_stream.vertices.push(gr.vertices[vi]) }
@@ -216,7 +507,7 @@ priv fn finish_levels(
             fine_stream = art.VisualStream.new()
         }
     }
-    let steps = between_steps(mut fine_stream, pieces.view_of(), detail_ranges.view_of(), levels, locked_cuts.view_of())?
+    let steps = between_steps_with<E>(exec, mut fine_stream, mut pieces, detail_ranges.view_of(), levels, locked_cuts.view_of())?
 
     if pieces.is_empty() {
         fail .InvalidData { reason: "cooked model has zero valid pieces" }
@@ -309,6 +600,14 @@ fn rebuild_levels(
     move edits: Vec<RawPrimitive>, move groom: Vec<Option<GrownStrandsResult>>,
     move atlas_coarse: Vec<Option<RawPrimitive>>,
 ) -> (u64, u64, u64, f32, SpatialStats) fails { ImportError } {
+    rebuild_levels_with<SeqExec>(SeqExec {}, mut mf, settings, plan, allocation, move edits, move groom, move atlas_coarse)?
+}
+
+fn rebuild_levels_with<E: ImpExec + Copy>(
+    exec: E, mut mf: art.ModelFile, settings: std.json.Value, plan: ImportLevels, allocation: [u64],
+    move edits: Vec<RawPrimitive>, move groom: Vec<Option<GrownStrandsResult>>,
+    move atlas_coarse: Vec<Option<RawPrimitive>>,
+) -> (u64, u64, u64, f32, SpatialStats) fails { ImportError } {
     let detail = mf.model.detail is .Some(_)
     let source_count = if detail { mf.detail.vertices.len() } else { mf.stream.vertices.len() }
     let lookup = Vec.filled<u32>(if edits.is_empty() { source_count } else { 0u64 }, 0xffff_ffffu32)
@@ -334,6 +633,7 @@ fn rebuild_levels(
     if !allocation.is_empty() && allocation.len() != mf.model.pieces.len() {
         fail .InvalidData { reason: "coarseAllocation needs one target for each material section" }
     }
+    let jobs = Vec.with_capacity<PieceCookJob>(mf.model.pieces.len())
     for i in 0u64..mf.model.pieces.len() {
         let piece = mf.model.pieces[i]
         let raw = if edits.is_empty() { raw_primitive(mf, i, mut lookup) } else {
@@ -341,28 +641,20 @@ fn rebuild_levels(
         }
         if raw.indices.is_empty() { continue }
         let low: Option<RawPrimitive> = .None
+        let low_bake: Option<pe_math.Mat4> = .None
         if atlas && atlas_coarse[i].take() is .Some(row) {
-            let _ = art.tangent_generate(mut row.vertices, row.indices.view_of())
             if merge_static && piece.node is .Some(n) {
                 if n >= transforms.len() { fail .InvalidData { reason: "model piece references a missing node" } }
-                bake_piece_transform(mut row.vertices, mut row.indices, transforms[n])?
+                low_bake = .Some(transforms[n])
             }
             low = .Some(move row)
         }
-        // Topology repairs and UV projection can invalidate a source tangent.
-        // Regenerate only missing values before any weld or simplification.
-        let _ = art.tangent_generate(mut raw.vertices, raw.indices.view_of())
-        vertices += raw.vertices.len()
         let node = piece.node
-        if merge_static {
-            if node is .Some(n) {
-                if n >= transforms.len() { fail .InvalidData { reason: "model piece references a missing node" } }
-                bake_piece_transform(mut raw.vertices, mut raw.indices, transforms[n])?
-                node = .None
-            }
-            if !atlas && piece.tress is .None {
-                cook.welded += weld_model_vertices(mut raw.vertices, mut raw.indices)
-            }
+        let bake_xform: Option<pe_math.Mat4> = .None
+        if merge_static && node is .Some(n) {
+            if n >= transforms.len() { fail .InvalidData { reason: "model piece references a missing node" } }
+            bake_xform = .Some(transforms[n])
+            node = .None
         }
         let material = mo_clone_finish(piece.material)
         let slot = piece.material_name ?? "default"
@@ -373,8 +665,42 @@ fn rebuild_levels(
         }
         let limit: Option<u64> = if allocation.is_empty() { .None } else { .Some(allocation[i]) }
         let grown: Option<GrownStrandsResult> = if i < groom.len() { groom[i].take() } else { .None }
-        push_level_piece(mut cook, plan, move raw.vertices, move raw.indices, move raw.targets, node, piece.skin,
-            move material, piece.material_name.clone(), move grown, piece.tress, limit, move low)?
+        jobs.push(PieceCookJob {
+            fine_verts: move raw.vertices
+            fine_idx: move raw.indices
+            raw_targets: move raw.targets
+            atlas_low: move low
+            node_opt: node
+            skin_opt: piece.skin
+            material: move material
+            material_name: piece.material_name.clone()
+            grown: move grown
+            tress: piece.tress
+            override_budget: limit
+            bake_xform
+            atlas_low_bake_xform: low_bake
+            do_tangents: true
+            do_weld: merge_static && !atlas && piece.tress is .None
+        })
+    }
+    let n_jobs = jobs.len()
+    let id_basis = pe_math.Mat4.identity()
+    let empty_meshes: Vec<ImportMesh> = []
+    if n_jobs >= 2u64 && triangles >= 256u64 {
+        ImpExec.piece_jobs(exec, mut jobs.items.slice_mut(0u64, n_jobs), atlas, triangles, plan, id_basis, empty_meshes.view_of())
+    } else {
+        for ji in 0u64..n_jobs {
+            execute_piece_cook_job(mut jobs[ji], atlas, triangles, plan, id_basis, empty_meshes.view_of())
+        }
+    }
+    for job in move jobs {
+        if move job.err is .Some(e) { fail e }
+        vertices += job.piece_verts
+        cook.welded += job.welded_count
+        let .Some(pp) = move job.prepared else {
+            fail .InvalidData { reason: "missing rebuilt model piece" }
+        }
+        push_prepared_piece(mut cook, move pp)
     }
 
     let base = art.VisualStream.new()
@@ -382,7 +708,7 @@ fn rebuild_levels(
     base.packed = mf.stream.packed.clone()
     let rig = std.mem.replace(mut mf.model.rig, world.Rig.none())
     let maps = std.mem.replace(mut mf.maps, Vec.new<Vec<u8>>())
-    let (output, welded, error, stats) = finish_levels(move cook, plan, move base, move rig,
+    let (output, welded, error, stats) = finish_levels_with<E>(exec, move cook, plan, move base, move rig,
         move maps, mf.model.strand_pixels, settings, .Some(mo_correction(mf.model)))?
     output.model.correction = .Some(mo_correction(mf.model))
     mf.model = move output.model

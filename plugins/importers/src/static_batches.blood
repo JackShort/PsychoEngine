@@ -17,16 +17,43 @@ fn SpatialStats.attach(s: SpatialStats, move report: std.json.Value) -> std.json
     imp_json_obj_set(report, "spatialChunks", chunks.finish())
 }
 
+@inline
+priv fn mat4_is_identity(m: pe_math.Mat4) -> bool {
+    let c = m.to_cols_array()
+    c[0u64] == 1.0f32 && c[5u64] == 1.0f32 && c[10u64] == 1.0f32 && c[15u64] == 1.0f32
+        && c[1u64] == 0.0f32 && c[2u64] == 0.0f32 && c[3u64] == 0.0f32
+        && c[4u64] == 0.0f32 && c[6u64] == 0.0f32 && c[7u64] == 0.0f32
+        && c[8u64] == 0.0f32 && c[9u64] == 0.0f32 && c[11u64] == 0.0f32
+        && c[12u64] == 0.0f32 && c[13u64] == 0.0f32 && c[14u64] == 0.0f32
+}
+
 /// Compute the fitted bounds from the referenced vertices. A primitive
 /// can share a GLB vertex buffer with another tile.
+@overflow(wrap)
 fn fitted_bounds(
     vertices: [art.ModelVertex], ids: [u32], matrix: pe_math.Mat4,
 ) -> (pe_math.Vec3, pe_math.Vec3) {
     if ids.is_empty() { return (pe_math.Vec3.zero(), pe_math.Vec3.zero()) }
+    if mat4_is_identity(matrix) {
+        let p0 = vertices[ids[0u64].to_u64()].pos
+        let lx = p0[0u64]; let ly = p0[1u64]; let lz = p0[2u64]
+        let hx = lx; let hy = ly; let hz = lz
+        for i in 1u64..ids.len() {
+            let p = vertices[ids[i].to_u64()].pos
+            let x = p[0u64]; let y = p[1u64]; let z = p[2u64]
+            if x < lx { lx = x }
+            if x > hx { hx = x }
+            if y < ly { ly = y }
+            if y > hy { hy = y }
+            if z < lz { lz = z }
+            if z > hz { hz = z }
+        }
+        return (pe_math.Vec3.new(lx, ly, lz), pe_math.Vec3.new(hx, hy, hz))
+    }
     let lo = pe_math.Vec3.splat(std.f32.MAX)
     let hi = pe_math.Vec3.splat(-std.f32.MAX)
-    for id in ids {
-        let point = matrix.transform_point3(pe_math.Vec3.from_array(vertices[id.to_u64()].pos))
+    for i in 0u64..ids.len() {
+        let point = matrix.transform_point3(pe_math.Vec3.from_array(vertices[ids[i].to_u64()].pos))
         lo = lo.min(point)
         hi = hi.max(point)
     }
@@ -44,11 +71,30 @@ priv fn can_split_static(pp: PreparedCookPiece) -> bool {
         pp.fine.indices.len()>=3u64*CHUNK_MIN_TRIANGLES
 }
 
+@overflow(wrap)
 priv fn static_bounds(mesh: ReducedMesh, fit: pe_math.Mat4) -> (pe_math.Vec3,pe_math.Vec3) {
+    let verts = mesh.vertices.view_of()
+    if verts.is_empty() { return (pe_math.Vec3.splat(std.f32.MAX), pe_math.Vec3.splat(-std.f32.MAX)) }
+    if mat4_is_identity(fit) {
+        let p0 = verts[0u64].pos
+        let lx = p0[0u64]; let ly = p0[1u64]; let lz = p0[2u64]
+        let hx = lx; let hy = ly; let hz = lz
+        for i in 1u64..verts.len() {
+            let p = verts[i].pos
+            let x = p[0u64]; let y = p[1u64]; let z = p[2u64]
+            if x < lx { lx = x }
+            if x > hx { hx = x }
+            if y < ly { ly = y }
+            if y > hy { hy = y }
+            if z < lz { lz = z }
+            if z > hz { hz = z }
+        }
+        return (pe_math.Vec3.new(lx, ly, lz), pe_math.Vec3.new(hx, hy, hz))
+    }
     let lo = pe_math.Vec3.splat(std.f32.MAX)
     let hi = pe_math.Vec3.splat(-std.f32.MAX)
-    for v in mesh.vertices {
-        let point = fit.transform_point3(pe_math.Vec3.from_array(v.pos))
+    for i in 0u64..verts.len() {
+        let point = fit.transform_point3(pe_math.Vec3.from_array(verts[i].pos))
         lo = lo.min(point)
         hi = hi.max(point)
     }
@@ -175,8 +221,39 @@ priv fn shared_relief(vertices: [art.ModelVertex], groups: [Vec<u32>], mut scrat
     shared && varying[0u64] && varying[1u64] && varying[2u64]
 }
 
+priv struct ChunkCoarseJob {
+    local: ReducedMesh
+    share: u64
+    coarse: Option<ReducedMesh> = .None
+    err: Option<ImportError> = .None
+}
+
+priv fn run_chunk_coarse_job(mut job: ChunkCoarseJob, mat: art.Finish, levels: ImportLevels, lock_cut: bool) {
+    match try import_reduce(job.local.vertices.view_of(), job.local.indices.view_of(),
+        [], [], false, mat, levels, job.share, true, lock_cut) {
+        .Ok(coarse) => {
+            let _ = weld_model_vertices(mut coarse.vertices, mut coarse.indices)
+            match try coarse.reorder() {
+                .Ok(_) => { job.coarse = .Some(move coarse) }
+                .Err(e) => { job.err = .Some(move e) }
+            }
+        }
+        .Err(e) => { job.err = .Some(move e) }
+    }
+}
+
 fn append_static_chunks(
     pp: PreparedCookPiece, move groups: Vec<Vec<u32>>, levels: ImportLevels, detail: bool,
+    fit: pe_math.Mat4, mut stats: SpatialStats,
+    mut base: art.VisualStream, mut fine: art.VisualStream, mut pieces: Vec<art.Piece>,
+    mut ranges: Vec<[u32;2]>, mut error: f32, auto_lock: bool, mut locked_cuts: Vec<bool>,
+) fails { ImportError } {
+    append_static_chunks_with<SeqExec>(SeqExec {}, pp, move groups, levels, detail, fit, mut stats,
+        mut base, mut fine, mut pieces, mut ranges, mut error, auto_lock, mut locked_cuts)?
+}
+
+fn append_static_chunks_with<E: ImpExec + Copy>(
+    exec: E, pp: PreparedCookPiece, move groups: Vec<Vec<u32>>, levels: ImportLevels, detail: bool,
     fit: pe_math.Mat4, mut stats: SpatialStats,
     mut base: art.VisualStream, mut fine: art.VisualStream, mut pieces: Vec<art.Piece>,
     mut ranges: Vec<[u32;2]>, mut error: f32, auto_lock: bool, mut locked_cuts: Vec<bool>,
@@ -196,6 +273,43 @@ fn append_static_chunks(
     }
     let high = Vec.filled<u32>(if detail { count } else { 0u64 },0xffff_ffffu32)
     let low = Vec.filled<u32>(if same { count } else { 0u64 },0xffff_ffffu32)
+    if !same && groups.len() >= 2u64 {
+        let jobs = Vec.with_capacity<ChunkCoarseJob>(groups.len())
+        for i in 0u64..groups.len() {
+            let local = chunk_mesh(pp.fine.vertices.view_of(), groups[i].view_of(), mut scratch)?
+            jobs.push(ChunkCoarseJob { local: move local, share: shares[i] })
+        }
+        let n_jobs = jobs.len()
+        let mat = pp.material
+        ImpExec.chunk_coarse(exec, mut jobs.items.slice_mut(0u64, n_jobs), mat, levels, lock_cut)
+        for job in move jobs {
+            if move job.err is .Some(e) { fail e }
+            let local = move job.local
+            let (world_lo, world_hi) = static_bounds(local, fit)
+            stats.largest = pe_math.f32_max(stats.largest, world_hi.sub(world_lo).max_element())
+            let (lo, hi) = mo_piece_bounds(local.vertices.view_of(), local.indices.view_of())
+            if detail { ranges.push(append_shared_chunk(mut fine, mut high, local)) }
+            let .Some(coarse) = move job.coarse else {
+                fail .InvalidData { reason: "missing reduced static chunk" }
+            }
+            error = pe_math.f32_max(error, coarse.error)
+            if !coarse.vertices.is_empty() && !coarse.indices.is_empty() {
+                if local.vertices.is_empty() || local.indices.is_empty() {
+                    let (clo, chi) = mo_piece_bounds(coarse.vertices.view_of(), coarse.indices.view_of())
+                    lo = clo
+                    hi = chi
+                } else {
+                    mo_extend_piece_bounds(mut lo, mut hi, coarse.vertices.view_of(), coarse.indices.view_of())
+                }
+            }
+            let (at, n, _) = append_reduced(mut base, coarse, [])
+            pieces.push(art.Piece {
+                first: at, count: n, min: lo, max: hi,
+                material: pp.material.clone(), material_name: pp.material_name.clone()
+            })
+        }
+        return
+    }
     for i in 0u64..groups.len() {
         let local = chunk_mesh(pp.fine.vertices.view_of(),groups[i].view_of(),mut scratch)?
         let (world_lo,world_hi) = static_bounds(local,fit)
@@ -208,6 +322,15 @@ fn append_static_chunks(
             error = pe_math.f32_max(error,coarse.error)
             let _ = weld_model_vertices(mut coarse.vertices,mut coarse.indices)
             coarse.reorder()?
+            if !coarse.vertices.is_empty() && !coarse.indices.is_empty() {
+                if local.vertices.is_empty() || local.indices.is_empty() {
+                    let (clo, chi) = mo_piece_bounds(coarse.vertices.view_of(), coarse.indices.view_of())
+                    lo = clo
+                    hi = chi
+                } else {
+                    mo_extend_piece_bounds(mut lo, mut hi, coarse.vertices.view_of(), coarse.indices.view_of())
+                }
+            }
             let (at,n,_) = append_reduced(mut base,coarse,[])
             [at,n]
         }

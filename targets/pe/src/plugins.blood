@@ -945,6 +945,44 @@ pub fn cook_model_via_importers(
     }
 }
 
+pub fn cook_model_via_importers_parallel(
+    file: str,
+    raw: [u8],
+    settings_json: str,
+) -> Result<engine.CookedModelAsset, engine.EngineFault> {
+    let limits = pe_importers.ImportLimits.verified_model(raw.len())
+    if raw.len() > limits.max_file_bytes {
+        return .Err(engine.EngineFault.new("limit_exceeded", "${file}: input asset exceeds max_file_bytes"))
+    }
+    let mem = std.fuel.MemoryBudget.new(limits.memory_budget)
+    let est_bytes = raw.len() * 4u64 + 4096u64
+    if mem.try_reserve(est_bytes).is_err() {
+        return .Err(engine.EngineFault.new("limit_exceeded", "${file}: input exceeds deterministic MemoryBudget"))
+    }
+    let err_opt: Option<pe_importers.ImportError> = .None
+    let metered = std.fuel.run_metered<Option<pe_importers.CookedModelOutput>>(limits.fuel_budget, || {
+        match try pe_importers.import_model_asset_with_limits_parallel(file, raw, settings_json, limits) {
+            .Ok(out) => .Some(move out)
+            .Err(e) => { err_opt = .Some(move e); .None }
+        }
+    })
+    match metered {
+        .Ok(.Some(out)) => .Ok(engine.CookedModelAsset {
+            vmd1_bytes: move out.vmd1_bytes
+            digest: out.digest
+            report_json: out.report_json
+        })
+        .Ok(.None) => match err_opt {
+            .Some(e) => .Err(import_error_to_fault(file, e))
+            .None => .Err(engine.EngineFault.new("import_failed", "${file}: model import failed"))
+        }
+        .Err(_) => .Err(engine.EngineFault.new(
+            "fuel_exhausted",
+            "${file}: importer fuel exhausted (${std.fuel.consumed()}/${limits.fuel_budget})",
+        ))
+    }
+}
+
 /// Host `engine.AssetCooker` layer binding `pe-importers` into `engine`'s zero-plugin-dep
 /// `asset.import` pipeline (`GLB`, `glTF`, `FBX`, `OBJ`, `USD`/`USDA`/`USDC`/`USDZ`, `STL`, `PLY`, `ZIP`).
 ///
@@ -966,7 +1004,7 @@ pub fn import_model_asset_host(
     // One route for direct, resident, SDK and custom authoring calls.
     // Decoding uses the native codec service only in the child.
     svc.import_asset_with(args_json, |file: str, raw: [u8], settings_json: str| -> Result<engine.CookedModelAsset, engine.EngineFault> {
-        cook_model_via_importers(file, raw, settings_json)
+        cook_model_via_importers_parallel(file, raw, settings_json)
     }, true)
 }
 

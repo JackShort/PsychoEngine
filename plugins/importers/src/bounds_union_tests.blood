@@ -1,0 +1,224 @@
+/// ER-186 regression tests: conservative piece culling bounds (`piece.min` / `piece.max`)
+/// must enclose every rendered vertex across fine, coarse, grown strand stubs, spatial chunks,
+/// and intermediate `between` detail levels with `0.0 m` overshoot.
+namespace pe_importers
+
+priv fn bu_vertex(x: f32, y: f32, z: f32) -> art.ModelVertex {
+    let v = art.ModelVertex.zeroed()
+    v.pos = [x, y, z]
+    v.normal[1u64] = 127i8
+    v.color = [255u8; 4]
+    v.weights[0u64] = 255u8
+    v
+}
+
+priv fn bu_max_overshoot(
+    stream: art.VisualStream, first: u32, count: u32, lo: [f32; 3], hi: [f32; 3],
+) -> f32 {
+    let worst = 0.0f32
+    let beg = first.to_u64()
+    let end = beg + count.to_u64()
+    for i in beg..end {
+        let p = stream.vertices[stream.indices[i].to_u64()].pos
+        for c in 0u64..3u64 {
+            if p[c] < lo[c] {
+                let d = lo[c] - p[c]
+                if d > worst { worst = d }
+            }
+            if p[c] > hi[c] {
+                let d = p[c] - hi[c]
+                if d > worst { worst = d }
+            }
+        }
+    }
+    worst
+}
+
+priv fn bu_assert_zero_overshoot(mf: art.ModelFile) {
+    let n = mf.model.pieces.len()
+    for i in 0u64..n {
+        let p = mf.model.pieces[i]
+        assert bu_max_overshoot(mf.stream, p.first, p.count, p.min, p.max) == 0.0f32
+        if mf.model.detail is .Some(detail) {
+            let r = detail.ranges[i]
+            assert bu_max_overshoot(mf.detail, r[0u64], r[1u64], p.min, p.max) == 0.0f32
+        }
+        for si in 0u64..mf.model.steps.len() {
+            let r = mf.model.steps[si].ranges[i]
+            assert bu_max_overshoot(mf.detail, r[0u64], r[1u64], p.min, p.max) == 0.0f32
+        }
+    }
+}
+
+test "er186 finish_levels unions protruding coarse bounds with fine bounds" {
+    let fine_verts: Vec<art.ModelVertex> = [
+        bu_vertex(0.0f32, 0.0f32, 0.0f32),
+        bu_vertex(1.0f32, 0.0f32, 0.0f32),
+        bu_vertex(0.0f32, 1.0f32, 0.0f32),
+        bu_vertex(1.0f32, 1.0f32, 0.0f32),
+    ]
+    let fine_idx: Vec<u32> = [0u32, 1u32, 2u32, 1u32, 3u32, 2u32]
+    // Atlas coarse mesh protrudes beyond fine on all 6 faces.
+    let coarse_verts: Vec<art.ModelVertex> = [
+        bu_vertex(-0.5f32, -0.25f32, -0.75f32),
+        bu_vertex(2.25f32, 0.0f32, 0.5f32),
+        bu_vertex(0.25f32, 1.75f32, 1.25f32),
+    ]
+    let coarse_idx: Vec<u32> = [0u32, 1u32, 2u32]
+
+    let settings = std.json.object().finish()
+    let levels = ImportLevels.read(settings)?
+    let cook = LevelCook.new(false, 2u64)
+    cook.atlas = true
+    let low = RawPrimitive { vertices: move coarse_verts, indices: move coarse_idx, targets: [] }
+    push_level_piece(mut cook, levels, move fine_verts, move fine_idx, [], .None, .None,
+        art.Finish {}, .Some("shell"), .None, .None, .None, .Some(move low))?
+    let (mf, _, _, _) = finish_levels(move cook, levels, art.VisualStream.new(), world.Rig.none(),
+        [], 0.0f32, settings, .None)?
+
+    assert mf.model.pieces.len() == 1u64
+    let p = mf.model.pieces[0u64]
+    assert p.min == [-0.5f32, -0.25f32, -0.75f32]
+    assert p.max == [2.25f32, 1.75f32, 1.25f32]
+    bu_assert_zero_overshoot(mf)
+}
+
+test "er186 finish_levels unions grown strand stub vertex into strand culling bounds" {
+    let card_verts: Vec<art.ModelVertex> = [
+        bu_vertex(0.0f32, 0.0f32, 0.0f32),
+        bu_vertex(1.0f32, 0.0f32, 0.0f32),
+        bu_vertex(0.0f32, 1.0f32, 0.0f32),
+    ]
+    let card_idx: Vec<u32> = [0u32, 1u32, 2u32]
+
+    let strand_verts: Vec<art.ModelVertex> = [
+        bu_vertex(0.1f32, 0.1f32, 0.1f32),
+        bu_vertex(0.9f32, 0.1f32, 0.1f32),
+        bu_vertex(0.5f32, 0.8f32, 0.2f32),
+    ]
+    let strand_idx: Vec<u32> = [0u32, 1u32, 2u32]
+    let stub = bu_vertex(-0.4f32, 1.6f32, -0.3f32)
+    let zero_anchor = GroomAnchor { corners: [0u32; 3], weights: [1.0f32, 0.0f32, 0.0f32] }
+    let grown = GrownStrandsResult {
+        vertices: move strand_verts
+        indices: move strand_idx
+        anchors: [zero_anchor, zero_anchor, zero_anchor]
+        stub_vertex: stub
+        stub_anchor: zero_anchor
+        material: art.Finish {}
+        summary: GroomSummary.zero()
+    }
+
+    let settings = std.json.object().finish()
+    let levels = ImportLevels.read(settings)?
+    let cook = LevelCook.new(false, 1u64)
+    push_level_piece(mut cook, levels, move card_verts, move card_idx, [], .None, .None,
+        art.Finish {}, .Some("hair"), .Some(move grown), .Some(.Cards), .None)?
+    let (mf, _, _, _) = finish_levels(move cook, levels, art.VisualStream.new(), world.Rig.none(),
+        [], 0.0f32, settings, .None)?
+
+    assert mf.model.pieces.len() == 2u64
+    let strands = mf.model.pieces[1u64]
+    assert strands.tress == .Some(.Strands)
+    assert strands.min == [-0.4f32, 0.1f32, -0.3f32]
+    assert strands.max == [0.9f32, 1.6f32, 0.2f32]
+    bu_assert_zero_overshoot(mf)
+}
+
+test "er186 between_steps extends piece bounds with intermediate reduced levels" {
+    let stream = art.VisualStream.new()
+    // 5x5 grid spanning [-1.0, 2.0] x [-0.5, 1.5] x [-0.25, 1.75] (32 triangles).
+    for z in 0u32..5u32 {
+        for x in 0u32..5u32 {
+            let fx = -1.0f32 + x.to_f32() * 0.75f32
+            let fz = -0.25f32 + z.to_f32() * 0.5f32
+            let fy = if (x + z) % 2u32 == 0u32 { -0.5f32 } else { 1.5f32 }
+            stream.vertices.push(bu_vertex(fx, fy, fz))
+            if x < 4u32 && z < 4u32 {
+                let a = z * 5u32 + x
+                for offset in [0u32, 5u32, 1u32, 1u32, 5u32, 6u32] { stream.indices.push(a + offset) }
+            }
+        }
+    }
+    let fine_count = stream.indices.len().to_u32()
+    // Initialize piece bounds artificially tight inside the grid interior to prove
+    // `between_steps` expands `pieces[pi].min`/`max` for every intermediate level.
+    let pieces: Vec<art.Piece> = [art.Piece {
+        first: 0u32
+        count: 3u32
+        min: [0.25f32, 0.25f32, 0.25f32]
+        max: [0.5f32, 0.5f32, 0.5f32]
+        material: art.Finish {}
+    }]
+    let fine_ranges: [[u32; 2]; 1] = [[0u32, fine_count]]
+    let plan = ImportLevels {
+        fine: 32u64
+        coarse: 4u64
+        threshold: 64.0f32
+        lock_borders: false
+        preserve_shells: false
+        max_error: .None
+        between: [BetweenLevel { triangles: 12u64, below: 200.0f32 }]
+    }
+    let steps = between_steps(mut stream, mut pieces, fine_ranges, plan, [])?
+    assert steps.len() == 1u64
+    let mid = steps[0u64].ranges[0u64]
+    assert mid[1u64] > 0u32
+    assert bu_max_overshoot(stream, mid[0u64], mid[1u64], pieces[0u64].min, pieces[0u64].max) == 0.0f32
+    // Verify the bounds genuinely expanded beyond the initial tight box.
+    assert pieces[0u64].min[0u64] < 0.25f32 || pieces[0u64].max[0u64] > 0.5f32
+}
+
+test "er186 spatial chunks and intermediate steps have zero culling bound overshoot" {
+    let mf = spatial_model(
+        "{\"triangles\":12800,\"coarseTriangles\":400,\"threshold\":90,\"levels\":[{\"triangles\":5200,\"below\":200}]}",
+        true,
+    )?
+    assert mf.model.pieces.len() >= 8u64
+    assert mf.model.steps.len() == 1u64
+    bu_assert_zero_overshoot(mf)
+}
+
+priv fn bu_make_spatial_cook(levels: ImportLevels) -> LevelCook fails { ImportError } {
+    let source = spatial_grid()
+    for i in 0u64..source.vertices.len() {
+        let k = (i % 81u64) + i / 81u64
+        source.vertices[i].pos[1u64] = (k % 7u64).to_f32() * 0.05f32
+    }
+    let cook = LevelCook.new(true, 12800u64)
+    push_level_piece(mut cook, levels, move source.vertices, move source.indices, [], .None, .None,
+        art.Finish {}, .Some("ground"), .None, .None, .None)?
+    move cook
+}
+
+test "er186 ParExec matches SeqExec bit-for-bit on spatial chunks, between steps, and prepare_source_model" {
+    let text = "{\"triangles\":12800,\"coarseTriangles\":400,\"threshold\":90,\"levels\":[{\"triangles\":5200,\"below\":200}]}"
+    let .Ok(settings) = (try std.json.Value.parse(text)) else { assert false; return }
+    let levels = ImportLevels.read(settings)?
+
+    let (seq_mf, seq_w, seq_e, _) = finish_levels_with<SeqExec>(SeqExec {}, bu_make_spatial_cook(levels)?, levels,
+        art.VisualStream.new(), world.Rig.none(), [], 0.0f32, settings, .None)?
+    let (par_mf, par_w, par_e, _) = finish_levels_with<ParExec>(ParExec {}, bu_make_spatial_cook(levels)?, levels,
+        art.VisualStream.new(), world.Rig.none(), [], 0.0f32, settings, .None)?
+    assert seq_w == par_w && seq_e == par_e
+    assert seq_mf.write() == par_mf.write()
+    bu_assert_zero_overshoot(par_mf)
+
+    // Also verify `prepare_source_model_with<ParExec>` matches `SeqExec` bit-for-bit
+    // across `model_baseline`, `rebuild_levels`, `finish_levels`, and `variant_metrics`.
+    let prep_cfg = imp_json_parse("{\"triangles\":12800,\"coarseTriangles\":400,\"threshold\":90,\"levels\":[{\"triangles\":3200,\"below\":180}]}")
+    let seq_copy = art.ModelFile.read(seq_mf.write().view_of())?
+    let par_copy = art.ModelFile.read(seq_mf.write().view_of())?
+    let inh_s = std.json.Value.Null
+    let inh_p = std.json.Value.Null
+    let (s_bytes, s_dig, s_rep, _) = prepare_source_model_with<SeqExec>(
+        SeqExec {}, mut seq_copy, prep_cfg, mut inh_s, .None, SourceGeometry { rows: [] }, "derived", [],
+    )?
+    let (p_bytes, p_dig, p_rep, _) = prepare_source_model_with<ParExec>(
+        ParExec {}, mut par_copy, prep_cfg, mut inh_p, .None, SourceGeometry { rows: [] }, "derived", [],
+    )?
+    assert s_dig == p_dig
+    assert s_bytes == p_bytes
+    assert std.json.encode(s_rep) == std.json.encode(p_rep)
+    bu_assert_zero_overshoot(par_copy)
+}

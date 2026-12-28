@@ -1248,28 +1248,66 @@ pub fn ImportMesh.recompute_bounds(mut m: ImportMesh) {
 }
 
 /// Converts an `ImportMesh` to packed 48-byte `art.ModelVertex` records.
-@deterministic
+@deterministic @overflow(wrap)
 pub fn ImportMesh.to_model_vertices(m: ImportMesh) -> Vec<art.ModelVertex> {
-    let n = m.positions.len()
+    let pos_s = m.positions.view_of()
+    let nrm_s = m.normals.view_of()
+    let uv_s = m.uv0.view_of()
+    let col_s = m.colors.view_of()
+    let jnt_s = m.joints.view_of()
+    let wgt_s = m.weights.view_of()
+    let sp_s = m.spare_byte.view_of()
+    let tan_s = m.tangents.view_of()
+    let n = pos_s.len()
+    let n_nrm = nrm_s.len()
+    let n_uv = uv_s.len()
+    let n_col = col_s.len()
+    let n_jnt = jnt_s.len()
+    let n_wgt = wgt_s.len()
+    let n_sp = sp_s.len()
+    let n_tan = tan_s.len()
     let out = Vec.with_capacity<art.ModelVertex>(n)
+    if n_nrm >= n && n_uv >= n && n_jnt == 0u64 && n_wgt == 0u64 && n_sp == 0u64 && n_tan == 0u64 {
+        if n_col >= n {
+            for i in 0u64..n {
+                let mv = art.ModelVertex.new(
+                    pe_math.Vec3.from_array(pos_s[i]),
+                    pe_math.Vec3.from_array(nrm_s[i]),
+                    pe_math.Vec2.from_array(uv_s[i]),
+                )
+                mv.color = col_s[i]
+                out.push(mv)
+            }
+            return move out
+        } else if n_col == 0u64 {
+            for i in 0u64..n {
+                out.push(art.ModelVertex.new(
+                    pe_math.Vec3.from_array(pos_s[i]),
+                    pe_math.Vec3.from_array(nrm_s[i]),
+                    pe_math.Vec2.from_array(uv_s[i]),
+                ))
+            }
+            return move out
+        }
+    }
     for i in 0u64..n {
-        let pos = pe_math.Vec3.from_array(m.positions[i])
-        let norm = if i < m.normals.len() { pe_math.Vec3.from_array(m.normals[i]) } else { pe_math.Vec3.unit_y() }
-        let uv = if i < m.uv0.len() { pe_math.Vec2.from_array(m.uv0[i]) } else { pe_math.Vec2.zero() }
+        let pos = pe_math.Vec3.from_array(pos_s[i])
+        let norm = if i < n_nrm { pe_math.Vec3.from_array(nrm_s[i]) } else { pe_math.Vec3.unit_y() }
+        let uv = if i < n_uv { pe_math.Vec2.from_array(uv_s[i]) } else { pe_math.Vec2.zero() }
         let mv = art.ModelVertex.new(pos, norm, uv)
-        if i < m.colors.len() { mv.color = m.colors[i] }
-        if i < m.joints.len() { mv.joints = m.joints[i] }
-        if i < m.weights.len() { mv.weights = m.weights[i] }
-        if i < m.spare_byte.len() { mv.normal[3u64] = m.spare_byte[i] }
-        if i < m.tangents.len() {
-            let t = m.tangents[i]
+        if i < n_col { mv.color = col_s[i] }
+        if i < n_jnt { mv.joints = jnt_s[i] }
+        if i < n_wgt { mv.weights = wgt_s[i] }
+        if i < n_sp { mv.normal[3u64] = sp_s[i] }
+        if i < n_tan {
+            let t = tan_s[i]
             if std.f32.is_finite(t[0u64]) && std.f32.is_finite(t[1u64]) && std.f32.is_finite(t[2u64]) && std.f32.is_finite(t[3u64]) {
                 mv.tangent = art.tangent_encode(pe_math.Vec3.new(t[0u64], t[1u64], t[2u64]), t[3u64])
             }
         }
         out.push(mv)
     }
-    out
+    move out
 }
 
 /// Local TRS transform matching `art::visual::Local`.

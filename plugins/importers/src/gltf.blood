@@ -601,28 +601,115 @@ priv fn read_accessor_u32_s(
     out
 }
 
+/// Direct COLOR_0 reader with gamma-2 RGB + alpha packing matching `gltf_scene.rs`.
+/// Uses a 256-entry LUT for normalized U8 accessors (zero temp `Vec<f32>`, zero per-vertex `sqrt`).
+@overflow(wrap)
+priv fn read_accessor_color0_s(
+    acc: GltfAccessor,
+    views: [GltfBufferView],
+    glb_buf_idx: i64,
+    glb_bin: [u8],
+    buffers: [Vec<u8>],
+) -> Vec<[u8; 4]> fails { ImportError } {
+    let vcount = acc.count
+    let ncomp = acc.num_components
+    if vcount == 0u64 { return Vec.new<[u8; 4]>() }
+    if acc.component_type == GLTF_COMP_U8 && acc.normalized && acc.sparse is .None && acc.buffer_view is .Some(bvi) {
+        let bv = views[bvi]
+        let buf = gltf_buf_slice(bv.buffer, glb_buf_idx, glb_bin, buffers)
+        let elem_size = ncomp
+        let stride = match bv.byte_stride { .Some(s) => s, .None => elem_size }
+        if stride < elem_size || stride > 252u64 {
+            fail .ValidationFailed { reason: "invalid accessor stride or range ${stride}" }
+        }
+        if acc.byte_offset > bv.byte_length || elem_size > bv.byte_length - acc.byte_offset {
+            fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
+        }
+        let max_extra = bv.byte_length - acc.byte_offset - elem_size
+        if (vcount - 1u64) > max_extra / stride {
+            fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
+        }
+        let end_off = acc.byte_offset + (vcount - 1u64) * stride + elem_size
+        if bv.byte_offset + end_off > buf.len() {
+            fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
+        }
+        let gamma_lut = [0u8; 256]
+        let alpha_lut = [0u8; 256]
+        for x in 0u64..256u64 {
+            let f = x.to_f32() / 255.0f32
+            gamma_lut[x] = std.f32.round(std.f32.sqrt(f) * 255.0f32).to_u8()
+            alpha_lut[x] = std.f32.round(f * 255.0f32).to_u8()
+        }
+        let out = Vec.with_capacity<[u8; 4]>(vcount)
+        let at = bv.byte_offset + acc.byte_offset
+        if ncomp == 4u64 {
+            for _ in 0u64..vcount {
+                out.push([
+                    gamma_lut[buf[at].to_u64()],
+                    gamma_lut[buf[at + 1u64].to_u64()],
+                    gamma_lut[buf[at + 2u64].to_u64()],
+                    alpha_lut[buf[at + 3u64].to_u64()],
+                ])
+                at += stride
+            }
+        } else {
+            for _ in 0u64..vcount {
+                out.push([
+                    gamma_lut[buf[at].to_u64()],
+                    gamma_lut[buf[at + 1u64].to_u64()],
+                    gamma_lut[buf[at + 2u64].to_u64()],
+                    255u8,
+                ])
+                at += stride
+            }
+        }
+        return move out
+    }
+    let craw = read_accessor_f32_s(acc, views, glb_buf_idx, glb_bin, buffers)?
+    let out = Vec.with_capacity<[u8; 4]>(vcount)
+    let craw_s = craw.view_of()
+    let off = 0u64
+    for _ in 0u64..vcount {
+        let r = pe_math.f32_clamp(craw_s[off], 0.0f32, 1.0f32)
+        let g = pe_math.f32_clamp(craw_s[off + 1u64], 0.0f32, 1.0f32)
+        let b = pe_math.f32_clamp(craw_s[off + 2u64], 0.0f32, 1.0f32)
+        let a = if ncomp == 4u64 { pe_math.f32_clamp(craw_s[off + 3u64], 0.0f32, 1.0f32) } else { 1.0f32 }
+        out.push([
+            std.f32.round(std.f32.sqrt(r) * 255.0f32).to_u8(),
+            std.f32.round(std.f32.sqrt(g) * 255.0f32).to_u8(),
+            std.f32.round(std.f32.sqrt(b) * 255.0f32).to_u8(),
+            std.f32.round(a * 255.0f32).to_u8(),
+        ])
+        off += ncomp
+    }
+    move out
+}
+
 /// Generate smooth area-weighted normals when a primitive has no `NORMAL` attribute.
-@deterministic
+@deterministic @overflow(wrap)
 pub fn compute_vertex_normals(positions: [[f32; 3]], indices: [u32]) -> Vec<[f32; 3]> {
     let n = positions.len()
     let acc = Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+    let acc_m = acc.items.slice_mut(0u64, n)
     let tris = indices.len() / 3u64
-    for ti in 0u64..tris {
-        let i0 = indices[ti * 3u64].to_u64()
-        let i1 = indices[ti * 3u64 + 1u64].to_u64()
-        let i2 = indices[ti * 3u64 + 2u64].to_u64()
+    let base = 0u64
+    for _ in 0u64..tris {
+        let i0 = indices[base].to_u64()
+        let i1 = indices[base + 1u64].to_u64()
+        let i2 = indices[base + 2u64].to_u64()
+        base += 3u64
         if i0 >= n || i1 >= n || i2 >= n { continue }
         let a = pe_math.Vec3.from_array(positions[i0])
         let b = pe_math.Vec3.from_array(positions[i1])
         let c = pe_math.Vec3.from_array(positions[i2])
         let fn_v = b.sub(a).cross(c.sub(a))
-        acc[i0] = acc[i0].add(fn_v)
-        acc[i1] = acc[i1].add(fn_v)
-        acc[i2] = acc[i2].add(fn_v)
+        acc_m[i0] = acc_m[i0].add(fn_v)
+        acc_m[i1] = acc_m[i1].add(fn_v)
+        acc_m[i2] = acc_m[i2].add(fn_v)
     }
     let out = Vec.with_capacity<[f32; 3]>(n)
     for i in 0u64..n {
-        let v = acc[i]
+        let v = acc_m[i]
         let nrm = if v.length_squared() < 1.0e-14f32 { pe_math.Vec3.unit_y() } else { v.normalize() }
         out.push(nrm.to_array())
     }
@@ -1742,21 +1829,7 @@ pub fn parse_gltf_scene<C: ImporterCodecSeam>(
                         if json_u64_opt(attrs, "COLOR_0") is .Some(cai) {
                             let cacc = accessors[cai]
                             if (cacc.num_components == 3u64 || cacc.num_components == 4u64) && cacc.count == vcount {
-                                let craw = read_accessor_f32_s(cacc, views.view_of(), glb_buf_idx, glb_bin_slice, buffers.view_of())?
-                                let stride = cacc.num_components
-                                im.colors = Vec.with_capacity<[u8; 4]>(vcount)
-                                for vi in 0u64..vcount {
-                                    let r = pe_math.f32_clamp(craw[vi * stride], 0.0f32, 1.0f32)
-                                    let g = pe_math.f32_clamp(craw[vi * stride + 1u64], 0.0f32, 1.0f32)
-                                    let b = pe_math.f32_clamp(craw[vi * stride + 2u64], 0.0f32, 1.0f32)
-                                    let a = if stride == 4u64 { pe_math.f32_clamp(craw[vi * stride + 3u64], 0.0f32, 1.0f32) } else { 1.0f32 }
-                                    im.colors.push([
-                                        std.f32.round(std.f32.sqrt(r) * 255.0f32).to_u8(),
-                                        std.f32.round(std.f32.sqrt(g) * 255.0f32).to_u8(),
-                                        std.f32.round(std.f32.sqrt(b) * 255.0f32).to_u8(),
-                                        std.f32.round(a * 255.0f32).to_u8(),
-                                    ])
-                                }
+                                im.colors = read_accessor_color0_s(cacc, views.view_of(), glb_buf_idx, glb_bin_slice, buffers.view_of())?
                             }
                         }
 

@@ -32,7 +32,16 @@ pub fn import_model_asset_with_limits(
     file: str, bytes: [u8], settings_json: str, limits: ImportLimits,
 ) -> CookedModelOutput fails { ImportError } {
     let scene = import_scene_auto(file, bytes, .None, limits, PureFallbackCodecSeam {})?
-    cook_scene_to_model_file(move scene, settings_json)?
+    cook_scene_to_model_file_with<SeqExec>(SeqExec {}, move scene, settings_json)?
+}
+
+/// Parallel `PreparePool` variant of `import_model_asset_with_limits` for non-layer host callers
+/// (e.g. `import_model_asset_host`), accelerating multi-piece, chunked, and multi-LOD imports.
+pub fn import_model_asset_with_limits_parallel(
+    file: str, bytes: [u8], settings_json: str, limits: ImportLimits,
+) -> CookedModelOutput fails { ImportError } {
+    let scene = import_scene_auto(file, bytes, .None, limits, PureFallbackCodecSeam {})?
+    cook_scene_to_model_file_with<ParExec>(ParExec {}, move scene, settings_json)?
 }
 
 // ============================================================================
@@ -420,6 +429,40 @@ priv fn mo_piece_deformed(
     (pe_math.Vec3.new(px, py, pz), mo_vec3_normalize_or(pe_math.Vec3.new(nx, ny, nz), pe_math.Vec3.unit_y()))
 }
 
+@inline
+priv fn mo_piece_deformed_pos_for_row(
+    part: art.Piece,
+    stream: art.VisualStream,
+    detail: bool,
+    vertex: u32,
+    pose: world.RigPose,
+    mrow_opt: Option<u64>,
+) -> pe_math.Vec3 {
+    let v = stream.vertices[vertex.to_u64()]
+    let px = v.pos[0u64]; let py = v.pos[1u64]; let pz = v.pos[2u64]
+    if mrow_opt is .Some(ri) && ri < pose.weights.len() {
+        let ws = pose.weights[ri].view_of()
+        if detail && part.detail_morph is .Some(ms) {
+            for ti in 0u64..ms.scales.len() {
+                let w = if ti < ws.len() { ws[ti] } else { 0.0f32 }
+                if w == 0.0f32 { continue }
+                let d = mo_span_delta(ms, stream, ti, vertex)
+                let disp = d.displacement(ms.scales[ti])
+                px += disp.x * w; py += disp.y * w; pz += disp.z * w
+            }
+        } else if part.morph is .Some(ms) {
+            for ti in 0u64..ms.scales.len() {
+                let w = if ti < ws.len() { ws[ti] } else { 0.0f32 }
+                if w == 0.0f32 { continue }
+                let d = mo_span_delta(ms, stream, ti, vertex)
+                let disp = d.displacement(ms.scales[ti])
+                px += disp.x * w; py += disp.y * w; pz += disp.z * w
+            }
+        }
+    }
+    pe_math.Vec3.new(px, py, pz)
+}
+
 priv fn mo_model_point(
     xf: pe_math.Mat4,
     part: art.Piece,
@@ -504,18 +547,76 @@ priv fn mo_build_morph_span_and_deltas(
     }
 }
 
+@overflow(wrap)
 priv fn mo_piece_bounds(verts: [art.ModelVertex], indices: [u32]) -> ([f32; 3], [f32; 3]) {
     if indices.is_empty() || verts.is_empty() { return ([0.0f32; 3], [0.0f32; 3]) }
     let p0 = verts[indices[0u64].to_u64()].pos
-    let lo = [p0[0u64], p0[1u64], p0[2u64]]
-    let hi = [p0[0u64], p0[1u64], p0[2u64]]
-    for i in 1u64..indices.len() {
+    let lx = p0[0u64]; let ly = p0[1u64]; let lz = p0[2u64]
+    let hx = lx; let hy = ly; let hz = lz
+    let n = indices.len()
+    for i in 1u64..n {
         let p = verts[indices[i].to_u64()].pos
-        for c in 0u64..3u64 {
-            if p[c] < lo[c] { lo[c] = p[c] }
-            if p[c] > hi[c] { hi[c] = p[c] }
-        }
+        let x = p[0u64]; let y = p[1u64]; let z = p[2u64]
+        if x < lx { lx = x }
+        if x > hx { hx = x }
+        if y < ly { ly = y }
+        if y > hy { hy = y }
+        if z < lz { lz = z }
+        if z > hz { hz = z }
     }
+    ([lx, ly, lz], [hx, hy, hz])
+}
+
+@overflow(wrap)
+priv fn mo_extend_piece_bounds(
+    mut lo: [f32; 3],
+    mut hi: [f32; 3],
+    verts: [art.ModelVertex],
+    indices: [u32],
+) {
+    if indices.is_empty() || verts.is_empty() { return }
+    let lx = lo[0u64]; let ly = lo[1u64]; let lz = lo[2u64]
+    let hx = hi[0u64]; let hy = hi[1u64]; let hz = hi[2u64]
+    let n = indices.len()
+    for i in 0u64..n {
+        let p = verts[indices[i].to_u64()].pos
+        let x = p[0u64]; let y = p[1u64]; let z = p[2u64]
+        if x < lx { lx = x }
+        if x > hx { hx = x }
+        if y < ly { ly = y }
+        if y > hy { hy = y }
+        if z < lz { lz = z }
+        if z > hz { hz = z }
+    }
+    lo = [lx, ly, lz]
+    hi = [hx, hy, hz]
+}
+
+@inline
+priv fn mo_extend_bounds_point(mut lo: [f32; 3], mut hi: [f32; 3], p: [f32; 3]) {
+    let lx = lo[0u64]; let ly = lo[1u64]; let lz = lo[2u64]
+    let hx = hi[0u64]; let hy = hi[1u64]; let hz = hi[2u64]
+    if p[0u64] < lx { lx = p[0u64] }
+    if p[0u64] > hx { hx = p[0u64] }
+    if p[1u64] < ly { ly = p[1u64] }
+    if p[1u64] > hy { hy = p[1u64] }
+    if p[2u64] < lz { lz = p[2u64] }
+    if p[2u64] > hz { hz = p[2u64] }
+    lo = [lx, ly, lz]
+    hi = [hx, hy, hz]
+}
+
+priv fn mo_union_piece_bounds(
+    a_verts: [art.ModelVertex],
+    a_indices: [u32],
+    b_verts: [art.ModelVertex],
+    b_indices: [u32],
+) -> ([f32; 3], [f32; 3]) {
+    if a_indices.is_empty() || a_verts.is_empty() {
+        return mo_piece_bounds(b_verts, b_indices)
+    }
+    let (lo, hi) = mo_piece_bounds(a_verts, a_indices)
+    mo_extend_piece_bounds(mut lo, mut hi, b_verts, b_indices)
     (lo, hi)
 }
 
@@ -788,6 +889,14 @@ pub fn cook_scene_to_model_file(
     move scene: ImportedScene,
     settings_json: str,
 ) -> CookedModelOutput fails { ImportError } {
+    cook_scene_to_model_file_with<SeqExec>(SeqExec {}, move scene, settings_json)?
+}
+
+fn cook_scene_to_model_file_with<E: ImpExec + Copy>(
+    exec: E,
+    move scene: ImportedScene,
+    settings_json: str,
+) -> CookedModelOutput fails { ImportError } {
     let settings = if settings_json.is_empty() {
         std.json.object().finish()
     } else {
@@ -1033,86 +1142,162 @@ pub fn cook_scene_to_model_file(
     let any_groom = false
     let groom_total = GroomSummary.zero()
 
+    let active_mesh_count = 0u64
+    let any_groom_setting = false
     for mi in 0u64..scene.meshes.len() {
         let m = scene.meshes[mi]
         if m.positions.is_empty() || m.indices.len() < 3u64 { continue }
-        let fine_verts = m.to_model_vertices()
-        let fine_idx = Vec.with_capacity<u32>(m.indices.len())
-        for ii in 0u64..m.indices.len() { fine_idx.push(m.indices[ii]) }
-        let has_morphs = keep_morphs && !m.morph_targets.is_empty()
-
-        let fin = art.Finish {}
-        let piece_groom: Option<GroomSetting> = .None
-        let mat_idx_opt: Option<u64> = .None
+        active_mesh_count += 1u64
         if m.material_index is .Some(mti) && mti.to_u64() < cooked_mats.len() {
-            let idx = mti.to_u64()
-            mat_idx_opt = .Some(idx)
-            if cooked_mats[idx] is .Some(cm) {
+            if cooked_mats[mti.to_u64()] is .Some(cm) && cm.groom is .Some(_) { any_groom_setting = true }
+        } else if default_cooked is .Some(cm) && cm.groom is .Some(_) {
+            any_groom_setting = true
+        }
+    }
+
+    if !preparing && !any_groom_setting && active_mesh_count >= 2u64 && input_triangles >= 512u64 {
+        let jobs = Vec.with_capacity<PieceCookJob>(active_mesh_count)
+        for mi in 0u64..scene.meshes.len() {
+            let m = scene.meshes[mi]
+            if m.positions.is_empty() || m.indices.len() < 3u64 { continue }
+            let has_morphs = keep_morphs && !m.morph_targets.is_empty()
+            let fin = art.Finish {}
+            if m.material_index is .Some(mti) && mti.to_u64() < cooked_mats.len() {
+                if cooked_mats[mti.to_u64()] is .Some(cm) { fin = mo_clone_finish(cm.finish) }
+            } else if default_cooked is .Some(cm) {
+                fin = mo_clone_finish(cm.finish)
+            }
+            let bake_xform: Option<pe_math.Mat4> = .None
+            if merge_static && m.node_index is .Some(original) && original.to_u64() < old_to_new.len() {
+                let mapped = old_to_new[original.to_u64()]
+                if mapped < transforms.len() { bake_xform = .Some(transforms[mapped]) }
+            }
+            let node_opt: Option<u64> = match m.node_index {
+                .Some(on) => if on.to_u64() < old_to_new.len() { .Some(old_to_new[on.to_u64()]) } else { .None }
+                .None => .None
+            }
+            let skin_opt: Option<u64> = match m.skin_index {
+                .Some(sk) => if sk.to_u64() < rig.skins.len() { .Some(sk.to_u64()) } else { .None }
+                .None => .None
+            }
+            if merge_static { node_opt = .None }
+            let name = m.material_name.clone()
+            let targets = if has_morphs {
+                std.mem.replace(mut scene.meshes[mi].morph_targets, Vec.new<MorphTargetData>())
+            } else { Vec.new<MorphTargetData>() }
+            let is_hair = fin.shading is .Some(sh) && sh.family == .Hair
+            jobs.push(PieceCookJob {
+                mesh_index: .Some(mi)
+                raw_targets: move targets
+                node_opt
+                skin_opt
+                material: move fin
+                material_name: move name
+                bake_xform
+                do_tangents: gen_tangents
+                do_weld: merge_static && !has_morphs && weld_verts
+                do_hair_flow: is_hair
+                compute_bounds: merge_static
+            })
+        }
+        let n_jobs = jobs.len()
+        let meshes_v = scene.meshes.view_of()
+        ImpExec.piece_jobs(exec, mut jobs.items.slice_mut(0u64, n_jobs), false, input_triangles, levels, basis, meshes_v)
+        for job in move jobs {
+            if move job.err is .Some(e) { fail e }
+            if merge_static {
+                source_lo = source_lo.min(job.piece_lo)
+                source_hi = source_hi.max(job.piece_hi)
+            }
+            cook.welded += job.welded_count
+            let .Some(pp) = move job.prepared else {
+                fail .InvalidData { reason: "missing cooked model piece" }
+            }
+            push_prepared_piece(mut cook, move pp)
+        }
+    } else {
+        for mi in 0u64..scene.meshes.len() {
+            let m = scene.meshes[mi]
+            if m.positions.is_empty() || m.indices.len() < 3u64 { continue }
+            let fine_verts = m.to_model_vertices()
+            let fine_idx = m.indices.clone()
+            let has_morphs = keep_morphs && !m.morph_targets.is_empty()
+
+            let fin = art.Finish {}
+            let piece_groom: Option<GroomSetting> = .None
+            let mat_idx_opt: Option<u64> = .None
+            if m.material_index is .Some(mti) && mti.to_u64() < cooked_mats.len() {
+                let idx = mti.to_u64()
+                mat_idx_opt = .Some(idx)
+                if cooked_mats[idx] is .Some(cm) {
+                    fin = mo_clone_finish(cm.finish)
+                    piece_groom = cm.groom
+                }
+            } else if default_cooked is .Some(cm) {
                 fin = mo_clone_finish(cm.finish)
                 piece_groom = cm.groom
             }
-        } else if default_cooked is .Some(cm) {
-            fin = mo_clone_finish(cm.finish)
-            piece_groom = cm.groom
-        }
 
-        let has_groom_setting = piece_groom is .Some(_)
-        if gen_tangents && !preparing { let _ = art.tangent_generate(mut fine_verts, fine_idx.view_of()) }
-        if merge_static && m.node_index is .Some(original) && original.to_u64() < old_to_new.len() {
-            let mapped = old_to_new[original.to_u64()]
-            if mapped < transforms.len() { bake_piece_transform(mut fine_verts, mut fine_idx, transforms[mapped])? }
-        }
-        if merge_static {
-            let (lo, hi) = fitted_bounds(fine_verts.view_of(), fine_idx.view_of(), basis)
-            source_lo = source_lo.min(lo)
-            source_hi = source_hi.max(hi)
-        }
-        if merge_static && !has_morphs && !has_groom_setting && weld_verts {
-            cook.welded += weld_model_vertices(mut fine_verts, mut fine_idx)
-        }
-        if fin.shading is .Some(sh) && sh.family == .Hair {
-            let _ = art.flow_from_uv(mut fine_verts, fine_idx.view_of())
-        }
+            let has_groom_setting = piece_groom is .Some(_)
+            if gen_tangents && !preparing { let _ = art.tangent_generate(mut fine_verts, fine_idx.view_of()) }
+            if merge_static && m.node_index is .Some(original) && original.to_u64() < old_to_new.len() {
+                let mapped = old_to_new[original.to_u64()]
+                if mapped < transforms.len() { bake_piece_transform(mut fine_verts, mut fine_idx, transforms[mapped])? }
+            }
+            if merge_static {
+                let (lo, hi) = fitted_bounds(fine_verts.view_of(), fine_idx.view_of(), basis)
+                source_lo = source_lo.min(lo)
+                source_hi = source_hi.max(hi)
+            }
+            let did_weld = merge_static && !has_morphs && !has_groom_setting && weld_verts
+            if did_weld {
+                cook.welded += weld_model_vertices(mut fine_verts, mut fine_idx)
+            }
+            let is_hair = fin.shading is .Some(sh) && sh.family == .Hair
+            if is_hair {
+                let _ = art.flow_from_uv(mut fine_verts, fine_idx.view_of())
+            }
 
-        let grown_opt: Option<GrownStrandsResult> = match piece_groom {
-            .Some(gset) => {
-                let pig_v: Option<view GroomPigment> = match mat_idx_opt {
-                    .Some(idx) => match cooked_mats[idx] {
-                        .Some(cm) => match cm.pigment { .Some(p) => .Some(p), .None => .None }
+            let grown_opt: Option<GrownStrandsResult> = match piece_groom {
+                .Some(gset) => {
+                    let pig_v: Option<view GroomPigment> = match mat_idx_opt {
+                        .Some(idx) => match cooked_mats[idx] {
+                            .Some(cm) => match cm.pigment { .Some(p) => .Some(p), .None => .None }
+                            .None => .None
+                        }
                         .None => .None
                     }
-                    .None => .None
+                    mo_groom_grow_piece(fine_verts.view_of(), fine_idx.view_of(), fin, gset, 1.0f32, pig_v)
                 }
-                mo_groom_grow_piece(fine_verts.view_of(), fine_idx.view_of(), fin, gset, 1.0f32, pig_v)
+                .None => .None
             }
-            .None => .None
-        }
-        if grown_opt is .Some(gr) {
-            any_groom = true
-            groom_total.add(gr.summary)
-        }
+            if grown_opt is .Some(gr) {
+                any_groom = true
+                groom_total.add(gr.summary)
+            }
 
-        let node_opt: Option<u64> = match m.node_index {
-            .Some(on) => if on.to_u64() < old_to_new.len() { .Some(old_to_new[on.to_u64()]) } else { .None }
-            .None => .None
+            let node_opt: Option<u64> = match m.node_index {
+                .Some(on) => if on.to_u64() < old_to_new.len() { .Some(old_to_new[on.to_u64()]) } else { .None }
+                .None => .None
+            }
+            let skin_opt: Option<u64> = match m.skin_index {
+                .Some(sk) => if sk.to_u64() < rig.skins.len() { .Some(sk.to_u64()) } else { .None }
+                .None => .None
+            }
+            if merge_static { node_opt = .None }
+            let name = m.material_name.clone()
+            let targets = if has_morphs {
+                std.mem.replace(mut scene.meshes[mi].morph_targets, Vec.new<MorphTargetData>())
+            } else { Vec.new<MorphTargetData>() }
+            let hair: Option<art.Tress> = if grown_opt is .Some(_) { .Some(.Cards) } else { .None }
+            if preparing {
+                let raw = RawPrimitive { vertices: move fine_verts, indices: move fine_idx, targets: move targets }
+                source.add_original(mut draft, mut base_stream, move raw, move fin, move name, node_opt, skin_opt, hair, move grown_opt)?
+                continue
+            }
+            push_level_piece(mut cook, levels, move fine_verts, move fine_idx, move targets, node_opt, skin_opt,
+                move fin, move name, move grown_opt, hair, .None, .None, did_weld && !is_hair)?
         }
-        let skin_opt: Option<u64> = match m.skin_index {
-            .Some(sk) => if sk.to_u64() < rig.skins.len() { .Some(sk.to_u64()) } else { .None }
-            .None => .None
-        }
-        if merge_static { node_opt = .None }
-        let name = m.material_name.clone()
-        let targets = if has_morphs {
-            std.mem.replace(mut scene.meshes[mi].morph_targets, Vec.new<MorphTargetData>())
-        } else { Vec.new<MorphTargetData>() }
-        let hair: Option<art.Tress> = if grown_opt is .Some(_) { .Some(.Cards) } else { .None }
-        if preparing {
-            let raw = RawPrimitive { vertices: move fine_verts, indices: move fine_idx, targets: move targets }
-            source.add_original(mut draft, mut base_stream, move raw, move fin, move name, node_opt, skin_opt, hair, move grown_opt)?
-            continue
-        }
-        push_level_piece(mut cook, levels, move fine_verts, move fine_idx, move targets, node_opt, skin_opt,
-            move fin, move name, move grown_opt, hair, .None)?
     }
     let pixels = if any_groom { groom_total.pixels } else { 0.0f32 }
     if preparing {
@@ -1120,7 +1305,7 @@ pub fn cook_scene_to_model_file(
         draft.strand_pixels = pixels
         let raw = art.ModelFile { model: move draft, stream: move base_stream, detail: art.VisualStream.new(), maps: move map_pool.maps }
         let groom: Option<GroomSummary> = if any_groom { .Some(move groom_total) } else { .None }
-        return finish_prepared_import(move source, move raw, settings, scene, relief_reports.view_of(), groom)?
+        return finish_prepared_import_with<E>(exec, move source, move raw, settings, scene, relief_reports.view_of(), groom)?
     }
     let fitted = if merge_static {
         mo_resolve_fit(settings, basis, source_lo, source_hi) catch {
@@ -1128,7 +1313,7 @@ pub fn cook_scene_to_model_file(
             _ => fail .InvalidData { reason: "invalid model transform" }
         }
     } else { (basis, source_lo, source_hi) }
-    let (mf, welded, coarse_error, spatial) = finish_levels(move cook, levels, move base_stream,
+    let (mf, welded, coarse_error, spatial) = finish_levels_with<E>(exec, move cook, levels, move base_stream,
         move rig, move map_pool.maps, pixels, settings, .Some(fitted.0))?
     let (correction, lo, hi) = if merge_static { fitted } else {
         mo_compute_fits(mf, settings) catch {
@@ -1272,36 +1457,57 @@ pub fn eval_model_pose(
     let hi = [0.0f32; 3]
     let total_tris: u64 = 0u64
 
-    let st_vlen = if use_fine { mf.detail.vertices.len() } else { mf.stream.vertices.len() }
+    let stream = if use_fine { mf.detail } else { mf.stream }
+    let st_vlen = stream.vertices.len()
+    let verts_s = stream.vertices.view_of()
+    let idx_s = stream.indices.view_of()
+    let seen = Vec.filled<u32>(st_vlen, 0u32)
+    let seen_m = seen.items.slice_mut(0u64, st_vlen)
+    let lx = 0.0f32; let ly = 0.0f32; let lz = 0.0f32
+    let hx = 0.0f32; let hy = 0.0f32; let hz = 0.0f32
     for pi in 0u64..mf.model.pieces.len() {
         let p = mf.model.pieces[pi]
         let (first, count) = mo_piece_range(mf.model, use_fine, pi)
         total_tris += count / 3u64
+        let mrow_opt: Option<u64> = match p.node {
+            .Some(ni) => mo_find_morph_row(rig, ni)
+            .None => .None
+        }
+        let has_morph_span = if mrow_opt is .Some(ri) && ri < pose.weights.len() {
+            (use_fine && p.detail_morph is .Some(_)) || p.morph is .Some(_)
+        } else { false }
+        let stamp = (pi + 1u64).to_u32()
 
         // Visit unique vertices in this piece range
-        let seen = Vec.filled<bool>(st_vlen, false)
         for ii in first..(first + count) {
-            let vi_u32 = if use_fine { mf.detail.indices[ii] } else { mf.stream.indices[ii] }
+            let vi_u32 = idx_s[ii]
             let vi = vi_u32.to_u64()
-            if seen[vi] { continue }
-            seen[vi] = true
-            let (local_p, _local_n) = if use_fine {
-                mo_piece_deformed(p, rig, mf.detail, true, vi_u32, pose)
+            if seen_m[vi] == stamp { continue }
+            seen_m[vi] = stamp
+            let vert = verts_s[vi]
+            let local_p = if has_morph_span {
+                mo_piece_deformed_pos_for_row(p, stream, use_fine, vi_u32, pose, mrow_opt)
             } else {
-                mo_piece_deformed(p, rig, mf.stream, false, vi_u32, pose)
+                pe_math.Vec3.from_array(vert.pos)
             }
-            let vert = if use_fine { mf.detail.vertices[vi] } else { mf.stream.vertices[vi] }
             let world_p = mo_model_point(xf, p, pose, vert, local_p)
-            let wp = world_p.to_array()
             if !have_pt {
-                lo = wp; hi = wp; have_pt = true
+                lx = world_p.x; ly = world_p.y; lz = world_p.z
+                hx = world_p.x; hy = world_p.y; hz = world_p.z
+                have_pt = true
             } else {
-                for c in 0u64..3u64 {
-                    if wp[c] < lo[c] { lo[c] = wp[c] }
-                    if wp[c] > hi[c] { hi[c] = wp[c] }
-                }
+                if world_p.x < lx { lx = world_p.x }
+                if world_p.x > hx { hx = world_p.x }
+                if world_p.y < ly { ly = world_p.y }
+                if world_p.y > hy { hy = world_p.y }
+                if world_p.z < lz { lz = world_p.z }
+                if world_p.z > hz { hz = world_p.z }
             }
         }
+    }
+    if have_pt {
+        lo = [lx, ly, lz]
+        hi = [hx, hy, hz]
     }
 
     ModelPoseEval {
@@ -3450,10 +3656,23 @@ pub fn prepare_model_file(
     mut inherited: std.json.Value,
     donor_opt: Option<(art.ModelFile, std.json.Value)>,
 ) -> (Vec<u8>, str, std.json.Value, Option<std.json.Value>) fails { pe_plugin.PluginError } {
-    prepare_source_model(mut mf, settings, mut inherited, donor_opt, SourceGeometry { rows: [] }, "derived", [])?
+    prepare_source_model_with<ParExec>(ParExec {}, mut mf, settings, mut inherited, donor_opt, SourceGeometry { rows: [] }, "derived", [])?
 }
 
 fn prepare_source_model(
+    mut mf: art.ModelFile,
+    settings: std.json.Value,
+    mut inherited: std.json.Value,
+    donor_opt: Option<(art.ModelFile, std.json.Value)>,
+    move incoming: SourceGeometry,
+    source_file: str,
+    source_warnings: [str],
+) -> (Vec<u8>, str, std.json.Value, Option<std.json.Value>) fails { pe_plugin.PluginError } {
+    prepare_source_model_with<SeqExec>(SeqExec {}, mut mf, settings, mut inherited, donor_opt, move incoming, source_file, source_warnings)?
+}
+
+fn prepare_source_model_with<E: ImpExec + Copy>(
+    exec: E,
     mut mf: art.ModelFile,
     settings: std.json.Value,
     mut inherited: std.json.Value,
@@ -3511,7 +3730,7 @@ fn prepare_source_model(
                 (settings.get_view("topology") is .Some(_) || settings.get_view("uv") is .Some(_)) {
                 fail pe_plugin.refused("invalid_request", "rig.weightCopies requires authored mesh topology and UVs. Omit settings.topology and settings.uv", "{}")
             }
-            let rr = mo_apply_rig(mut mf, rv)?
+            let rr = mo_apply_rig_with<E>(exec, mut mf, rv)?
             inherited = std.json.Value.Null
             .Some(rr)
         }
@@ -3550,7 +3769,7 @@ fn prepare_source_model(
 
     let edited = move incoming
     if !edited.rows.is_empty() { edited.refresh(mf)? }
-    let baseline = model_baseline(mf, edited.rows.view_of())?
+    let baseline = model_baseline_with<E>(exec, mf, edited.rows.view_of())?
 
     // 7. Markers + rootMotion extraction/stripping
     let motion = build_motion_tracks(mut mf, settings, final_matrix)?
@@ -3585,7 +3804,7 @@ fn prepare_source_model(
     }
     let original_triangles = edited.original_triangles
     let original_vertices = edited.original_vertices
-    let (input_triangles, source_vertices, welded, coarse_error, spatial) = rebuild_levels(mut mf, settings, plan, [], move edited.rows, move edited.grown, move edited.atlas_coarse) catch {
+    let (input_triangles, source_vertices, welded, coarse_error, spatial) = rebuild_levels_with<E>(exec, mut mf, settings, plan, [], move edited.rows, move edited.grown, move edited.atlas_coarse) catch {
         e => fail pe_plugin.refused("invalid_request", e.message(), "{}")
     }
     level_warnings(mut warnings, mf, plan)
@@ -3618,8 +3837,8 @@ fn prepare_source_model(
         if mo_json_bool(uv, "baked", false) { baseline.maps = measure_maps(verified)? }
         prep.push("uv", atlas_report(move uv, verified)?)
     }
-    prep.push("variants", level_variants(variant_metrics(baseline, verified, true, false),
-        variant_metrics(baseline, verified, false, false)))
+    prep.push("variants", level_variants(variant_metrics_with<E>(exec, baseline, verified, true, false),
+        variant_metrics_with<E>(exec, baseline, verified, false, false)))
     report = imp_json_obj_set(report, "preparation", prep.finish())
     if loco_report is .Some(lr) {
         report = imp_json_obj_set(report, "locomotion", lr)

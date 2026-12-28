@@ -99,11 +99,12 @@ pub struct CookedModelPackage {
 // Lossless Exact-Attribute Vertex Welding (1:1 with `optimize.rs::weld`)
 // ============================================================================
 
-@inline
+@inline(always)
 priv fn canonical_f32_zero(x: f32) -> f32 {
     if x == 0.0f32 { 0.0f32 } else { x }
 }
 
+@inline(always)
 priv fn model_vertex_eq(a: art.ModelVertex, b: art.ModelVertex) -> bool {
     std.f32.to_bits(a.pos[0u64]) == std.f32.to_bits(b.pos[0u64])
         && std.f32.to_bits(a.pos[1u64]) == std.f32.to_bits(b.pos[1u64])
@@ -122,72 +123,78 @@ priv fn model_vertex_eq(a: art.ModelVertex, b: art.ModelVertex) -> bool {
         && a.tangent[2u64] == b.tangent[2u64] && a.tangent[3u64] == b.tangent[3u64]
 }
 
+@inline(always) @overflow(wrap)
 priv fn model_vertex_hash(v: art.ModelVertex) -> u64 {
     let h: u64 = 14695981039346656037u64
-    let mix = |mut acc: u64, x: u64| -> u64 {
-        acc = acc ^ x
-        acc.wrapping_mul(1099511628211u64)
-    }
-    h = mix(mut h, std.f32.to_bits(v.pos[0u64]).to_u64())
-    h = mix(mut h, std.f32.to_bits(v.pos[1u64]).to_u64())
-    h = mix(mut h, std.f32.to_bits(v.pos[2u64]).to_u64())
-    h = mix(mut h, std.f32.to_bits(v.uv[0u64]).to_u64())
-    h = mix(mut h, std.f32.to_bits(v.uv[1u64]).to_u64())
-    h = mix(mut h, (v.normal[0u64].to_u8().to_u64()) | (v.normal[1u64].to_u8().to_u64() << 8u64)
-        | (v.normal[2u64].to_u8().to_u64() << 16u64) | (v.normal[3u64].to_u8().to_u64() << 24u64))
-    h = mix(mut h, (v.color[0u64].to_u64()) | (v.color[1u64].to_u64() << 8u64)
-        | (v.color[2u64].to_u64() << 16u64) | (v.color[3u64].to_u64() << 24u64))
-    h = mix(mut h, (v.tangent[0u64].to_u8().to_u64()) | (v.tangent[1u64].to_u8().to_u64() << 8u64)
-        | (v.tangent[2u64].to_u8().to_u64() << 16u64) | (v.tangent[3u64].to_u8().to_u64() << 24u64))
-    h
+    h = (h ^ std.f32.to_bits(v.pos[0u64]).to_u64()) * 1099511628211u64
+    h = (h ^ std.f32.to_bits(v.pos[1u64]).to_u64()) * 1099511628211u64
+    h = (h ^ std.f32.to_bits(v.pos[2u64]).to_u64()) * 1099511628211u64
+    h = (h ^ std.f32.to_bits(v.uv[0u64]).to_u64()) * 1099511628211u64
+    h = (h ^ std.f32.to_bits(v.uv[1u64]).to_u64()) * 1099511628211u64
+    let n_pack = (v.normal[0u64].to_u8().to_u64()) | (v.normal[1u64].to_u8().to_u64() << 8u64)
+        | (v.normal[2u64].to_u8().to_u64() << 16u64) | (v.normal[3u64].to_u8().to_u64() << 24u64)
+    h = (h ^ n_pack) * 1099511628211u64
+    let c_pack = (v.color[0u64].to_u64()) | (v.color[1u64].to_u64() << 8u64)
+        | (v.color[2u64].to_u64() << 16u64) | (v.color[3u64].to_u64() << 24u64)
+    h = (h ^ c_pack) * 1099511628211u64
+    let t_pack = (v.tangent[0u64].to_u8().to_u64()) | (v.tangent[1u64].to_u8().to_u64() << 8u64)
+        | (v.tangent[2u64].to_u8().to_u64() << 16u64) | (v.tangent[3u64].to_u8().to_u64() << 24u64)
+    (h ^ t_pack) * 1099511628211u64
 }
 
 /// Deterministic open-addressed lossless exact-attribute vertex welder matching `optimize.rs::weld`
 /// bit-for-bit: canonicalizes `-0.0 -> +0.0`, assigns IDs in exact `indices` traversal order,
 /// and returns the count of eliminated duplicate vertices.
-@deterministic
+@deterministic @overflow(wrap)
 pub fn weld_model_vertices(mut vertices: Vec<art.ModelVertex>, mut indices: Vec<u32>) -> u64 {
     let before = vertices.len()
-    if before == 0u64 || indices.is_empty() { return 0u64 }
+    let idx_len = indices.len()
+    if before == 0u64 || idx_len == 0u64 { return 0u64 }
     let cap: u64 = 16u64
-    while cap < before * 2u64 { cap = cap << 1u64 }
+    let target_cap = before << 1u64
+    while cap < target_cap { cap = cap << 1u64 }
     let mask = cap - 1u64
     let slots = Vec.filled<u32>(cap, 0xffff_ffffu32)
     let remap = Vec.filled<u32>(before, 0xffff_ffffu32)
     let compact = Vec.with_capacity<art.ModelVertex>(before)
+    let slots_m = slots.items.slice_mut(0u64, cap)
+    let remap_m = remap.items.slice_mut(0u64, before)
+    let verts_s = vertices.view_of()
+    let idx_s = indices.view_of()
 
-    for ii in 0u64..indices.len() {
-        let old = indices[ii].to_u64()
+    for ii in 0u64..idx_len {
+        let old = idx_s[ii].to_u64()
         if old >= before { continue }
-        if remap[old] != 0xffff_ffffu32 { continue }
-        let v = vertices[old]
+        if remap_m[old] != 0xffff_ffffu32 { continue }
+        let v = verts_s[old]
         v.pos = [canonical_f32_zero(v.pos[0u64]), canonical_f32_zero(v.pos[1u64]), canonical_f32_zero(v.pos[2u64])]
         v.uv = [canonical_f32_zero(v.uv[0u64]), canonical_f32_zero(v.uv[1u64])]
         let slot = model_vertex_hash(v) & mask
         while true {
-            let existing = slots[slot]
+            let existing = slots_m[slot]
             if existing == 0xffff_ffffu32 {
                 let new_id = compact.len().to_u32()
                 compact.push(v)
-                slots[slot] = new_id
-                remap[old] = new_id
+                slots_m[slot] = new_id
+                remap_m[old] = new_id
                 break
             }
             if model_vertex_eq(compact[existing.to_u64()], v) {
-                remap[old] = existing
+                remap_m[old] = existing
                 break
             }
             slot = (slot + 1u64) & mask
         }
     }
     if compact.len() == before { return 0u64 }
-    for ii in 0u64..indices.len() {
-        let old = indices[ii].to_u64()
-        if old < before { indices[ii] = remap[old] }
+    let idx_m = indices.items.slice_mut(0u64, idx_len)
+    for ii in 0u64..idx_len {
+        let old = idx_m[ii].to_u64()
+        if old < before { idx_m[ii] = remap_m[old] }
     }
-    vertices.clear()
-    for i in 0u64..compact.len() { vertices.push(compact[i]) }
-    before - vertices.len()
+    let after = compact.len()
+    vertices = move compact
+    before - after
 }
 
 /// Bakes a static node transform into `art.ModelVertex` positions, cofactor normals, and tangents

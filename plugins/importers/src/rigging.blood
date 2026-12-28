@@ -899,6 +899,124 @@ priv fn rig_fit_chain(mf: art.ModelFile, bounds: RigRange, n: u64, axis_str: str
 
 /// Share cumulative rounding, stable ties and zero-weight joint indices
 /// with exchange imports. Quantization feeds the next smoothing pass.
+@derive(Copy, Eq)
+priv struct RigWeldKey {
+    qx: i64
+    qy: i64
+    qz: i64
+    z: u64
+}
+
+@inline(always) @overflow(wrap)
+priv fn rig_weld_hash(k: RigWeldKey) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = (h ^ k.qx.to_u64()) * 1099511628211u64
+    h = (h ^ k.qy.to_u64()) * 1099511628211u64
+    h = (h ^ k.qz.to_u64()) * 1099511628211u64
+    (h ^ k.z) * 1099511628211u64
+}
+
+@derive(Copy)
+priv struct RigBonePrecomp {
+    start: pe_math.Vec3
+    d: pe_math.Vec3
+    dlen2: f32
+    rad2: f32
+}
+
+@overflow(wrap)
+priv fn rig_score_point(
+    pt: pe_math.Vec3,
+    allowed: [bool],
+    pre: [RigBonePrecomp],
+    joint_ids: [u16],
+    two_soft_sq: f32,
+    mut scores: Vec<f32>,
+) -> Result<RigMix, ImportError> {
+    let n_bones = pre.len()
+    let closest = 3.4e38f32
+    for bi in 0u64..n_bones {
+        if !allowed[bi] {
+            scores[bi] = 3.4e38f32
+            continue
+        }
+        let b = pre[bi]
+        let t = pe_math.f32_clamp(pt.sub(b.start).dot(b.d) / b.dlen2, 0.0f32, 1.0f32)
+        let proj = b.start.add(b.d.scale(t))
+        let sc = pt.distance_squared(proj) / b.rad2
+        scores[bi] = sc
+        if sc < closest { closest = sc }
+    }
+    for bi in 0u64..n_bones {
+        if !allowed[bi] {
+            scores[bi] = 0.0f32
+        } else {
+            let arg = -(scores[bi] - closest) / two_soft_sq
+            scores[bi] = pe_math.libm_exp_f32(arg)
+        }
+    }
+    match try pack_skin_weights(joint_ids, scores.view_of(), n_bones) {
+        .Ok((joints, values)) => .Ok(RigMix { joints, values })
+        .Err(e) => .Err(e)
+    }
+}
+
+@overflow(wrap)
+priv fn rig_smooth_point(
+    i: u64,
+    pts: [pe_math.Vec3],
+    nbrs: [u64],
+    skin: [RigMix],
+    joint_ids: [u16],
+    scale: f32,
+    mut scores: Vec<f32>,
+) -> Result<RigMix, ImportError> {
+    let n_bones = joint_ids.len()
+    for bi in 0u64..n_bones { scores[bi] = 0.0f32 }
+    let sum = 0.0f32
+    let pi = pts[i]
+    for ei in 0u64..nbrs.len() {
+        let k = nbrs[ei]
+        let w = 1.0f32 / (1.0f32 + pi.distance_squared(pts[k]) * scale)
+        rig_mix_add(skin[k], mut scores, w)
+        sum += w
+    }
+    if sum > 0.0f32 {
+        let inv = 0.34f32 / sum
+        for bi in 0u64..n_bones { scores[bi] *= inv }
+    }
+    rig_mix_add(skin[i], mut scores, 0.66f32)
+    match try pack_skin_weights(joint_ids, scores.view_of(), n_bones) {
+        .Ok((joints, values)) => .Ok(RigMix { joints, values })
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn run_rig_score_chunk(
+    ci: u64, mut dst: [Result<RigMix, ImportError>], chunk_sz: u64, n_bones: u64,
+    pts: [pe_math.Vec3], ptz: [u64], pre: [RigBonePrecomp], jids: [u16],
+    za: [Vec<bool>], two_soft_sq: f32,
+) {
+    let local_scores = Vec.filled<f32>(n_bones, 0.0f32)
+    let base_i = ci * chunk_sz
+    for k in 0u64..dst.len() {
+        let pi = base_i + k
+        dst[k] = rig_score_point(pts[pi], za[ptz[pi]].view_of(), pre, jids, two_soft_sq, mut local_scores)
+    }
+}
+
+priv fn run_rig_smooth_chunk(
+    ci: u64, mut dst: [Result<RigMix, ImportError>], chunk_sz: u64, n_bones: u64,
+    pts: [pe_math.Vec3], edges: [Vec<u64>], skin: [RigMix], jids: [u16], scale: f32,
+) {
+    let local_scores = Vec.filled<f32>(n_bones, 0.0f32)
+    let base_i = ci * chunk_sz
+    for k in 0u64..dst.len() {
+        let idx = base_i + k
+        dst[k] = rig_smooth_point(idx, pts, edges[idx].view_of(), skin, jids, scale, mut local_scores)
+    }
+}
+
 priv fn rig_pack_mix(ids: [u16], scores: [f32]) -> RigMix fails { pe_plugin.PluginError } {
     let (joints, values) = pack_skin_weights(ids, scores, ids.len()) catch {
         e => fail pe_plugin.refused("invalid_request", e.message(), "{}")
@@ -964,6 +1082,14 @@ priv fn rig_validate_weight_copies(
 /// `zones`, `weightCopies`, `smooth`, `softness`, `forward`, `axis`, `segments`, `testPose`,
 /// `replace`) onto `mf` and returns the canonical `rigging` report object.
 pub fn mo_apply_rig(
+    mut mf: art.ModelFile,
+    rig_val: std.json.Value,
+) -> std.json.Value fails { pe_plugin.PluginError } {
+    mo_apply_rig_with<SeqExec>(SeqExec {}, mut mf, rig_val)?
+}
+
+fn mo_apply_rig_with<E: ImpExec + Copy>(
+    exec: E,
     mut mf: art.ModelFile,
     rig_val: std.json.Value,
 ) -> std.json.Value fails { pe_plugin.PluginError } {
@@ -1113,31 +1239,50 @@ pub fn mo_apply_rig(
     }
 
     // Weld vertices by quantized position + zone for identical seam influences
-    let shared = std.Map.new<str, u64>()
-    let points = Vec.new<pe_math.Vec3>()
-    let pt_zone = Vec.new<u64>()
-    let vert_to_pt = Vec.filled<u64>(mf.stream.vertices.len(), 0u64)
+    // using a zero-allocation open-addressed hash table on `(qx, qy, qz, z)`.
+    let vtotal = mf.stream.vertices.len()
+    let wcap: u64 = 16u64
+    while wcap < vtotal * 2u64 { wcap = wcap << 1u64 }
+    let wmask = wcap - 1u64
+    let wslots = Vec.filled<u64>(wcap, 0xffff_ffff_ffff_ffffu64)
+    let wkeys = Vec.with_capacity<RigWeldKey>(vtotal)
+    let points = Vec.with_capacity<pe_math.Vec3>(vtotal)
+    let pt_zone = Vec.with_capacity<u64>(vtotal)
+    let vert_to_pt = Vec.filled<u64>(vtotal, 0u64)
     let inv_span = 1e6f32 / extent
+    let verts_s = mf.stream.vertices.view_of()
+    let wslots_m = wslots.items.slice_mut(0u64, wcap)
+    let v2p_m = vert_to_pt.items.slice_mut(0u64, vtotal)
     for pi in 0u64..n_pieces {
         let z = zone_owner[pi]
         let pr = piece_ranges[pi]
         for vi in pr[0u64]..pr[1u64] {
-            let pt = pe_math.Vec3.from_array(mf.stream.vertices[vi].pos)
-            let qx = std.f32.round((pt.x - bounds.lo.x) * inv_span).to_i64()
-            let qy = std.f32.round((pt.y - bounds.lo.y) * inv_span).to_i64()
-            let qz = std.f32.round((pt.z - bounds.lo.z) * inv_span).to_i64()
-            let key = "${qx}:${qy}:${qz}:${z}"
-            let pid = match shared.lookup(key) {
-                .Some(existing) => existing
-                .None => {
-                    let next_id = points.len()
+            let pt = pe_math.Vec3.from_array(verts_s[vi].pos)
+            let key = RigWeldKey {
+                qx: std.f32.round((pt.x - bounds.lo.x) * inv_span).to_i64()
+                qy: std.f32.round((pt.y - bounds.lo.y) * inv_span).to_i64()
+                qz: std.f32.round((pt.z - bounds.lo.z) * inv_span).to_i64()
+                z
+            }
+            let slot = rig_weld_hash(key) & wmask
+            let pid = 0u64
+            while true {
+                let existing = wslots_m[slot]
+                if existing == 0xffff_ffff_ffff_ffffu64 {
+                    pid = points.len()
+                    wslots_m[slot] = pid
+                    wkeys.push(key)
                     points.push(pt)
                     pt_zone.push(z)
-                    shared.insert(move key, next_id)
-                    next_id
+                    break
                 }
+                if wkeys[existing] == key {
+                    pid = existing
+                    break
+                }
+                slot = (slot + 1u64) & wmask
             }
-            vert_to_pt[vi] = pid
+            v2p_m[vi] = pid
         }
     }
 
@@ -1145,39 +1290,47 @@ pub fn mo_apply_rig(
         fail pe_plugin.refused("invalid_request", "skin weighting exceeds the vertex by joint budget. Simplify the input", "{}")
     }
 
-    // Capsule distance scoring + Gaussian softmax weights
-    let scores = Vec.filled<f32>(n_bones, 0.0f32)
+    // Capsule distance scoring + Gaussian softmax weights (precomputed bone metrics + parallel chunks)
+    let pre_bones = Vec.with_capacity<RigBonePrecomp>(n_bones)
+    for bi in 0u64..n_bones {
+        let b = bones[bi]
+        let d = b.tip.sub(b.start)
+        pre_bones.push(RigBonePrecomp {
+            start: b.start
+            d
+            dlen2: pe_math.f32_max(d.length_squared(), 1e-14f32)
+            rad2: b.radius * b.radius
+        })
+    }
     let joint_ids = Vec.with_capacity<u16>(n_bones)
     for i in 0u64..n_bones { joint_ids.push(i.to_u16()) }
-    let skin = Vec.with_capacity<RigMix>(points.len())
+    let n_pts = points.len()
+    let skin = Vec.filled<RigMix>(n_pts, RigMix { joints: [0u16; 4], values: [255u8, 0u8, 0u8, 0u8] })
     let two_soft_sq = 2.0f32 * options.softness * options.softness
-    for pi in 0u64..points.len() {
-        let pt = points[pi]
-        let z = pt_zone[pi]
-        let closest = 3.4e38f32
-        for bi in 0u64..n_bones {
-            if !zone_allowed[z][bi] {
-                scores[bi] = 3.4e38f32
-                continue
-            }
-            let b = bones[bi]
-            let d = b.tip.sub(b.start)
-            let dlen2 = pe_math.f32_max(d.length_squared(), 1e-14f32)
-            let t = pe_math.f32_clamp(pt.sub(b.start).dot(d) / dlen2, 0.0f32, 1.0f32)
-            let proj = b.start.add(d.scale(t))
-            let sc = pt.distance_squared(proj) / (b.radius * b.radius)
-            scores[bi] = sc
-            if sc < closest { closest = sc }
-        }
-        for bi in 0u64..n_bones {
-            if !zone_allowed[z][bi] {
-                scores[bi] = 0.0f32
-            } else {
-                let arg = -(scores[bi] - closest) / two_soft_sq
-                scores[bi] = pe_math.libm_exp_f32(arg)
+    let scores = Vec.filled<f32>(n_bones, 0.0f32)
+    if n_pts >= 256u64 {
+        let skin_res = Vec.with_capacity<Result<RigMix, ImportError>>(n_pts)
+        for _ in 0u64..n_pts { skin_res.push(.Ok(RigMix { joints: [0u16; 4], values: [255u8, 0u8, 0u8, 0u8] })) }
+        let chunk_sz = std.num.max(64u64, (n_pts + 7u64) / 8u64)
+        let pts_v = points.view_of()
+        let ptz_v = pt_zone.view_of()
+        let pre_v = pre_bones.view_of()
+        let jids_v = joint_ids.view_of()
+        let za_v = zone_allowed.view_of()
+        ImpExec.rig_score(exec, mut skin_res.items.slice_mut(0u64, n_pts), chunk_sz, n_bones, pts_v, ptz_v, pre_v, jids_v, za_v, two_soft_sq)
+        for pi in 0u64..n_pts {
+            match skin_res[pi] {
+                .Ok(m) => { skin[pi] = m }
+                .Err(e) => fail pe_plugin.refused("invalid_request", e.message(), "{}")
             }
         }
-        skin.push(rig_pack_mix(joint_ids.view_of(), scores.view_of())?)
+    } else {
+        for pi in 0u64..n_pts {
+            match rig_score_point(points[pi], zone_allowed[pt_zone[pi]].view_of(), pre_bones.view_of(), joint_ids.view_of(), two_soft_sq, mut scores) {
+                .Ok(m) => { skin[pi] = m }
+                .Err(e) => fail pe_plugin.refused("invalid_request", e.message(), "{}")
+            }
+        }
     }
 
     // Laplacian smoothing over welded triangle adjacency
@@ -1220,22 +1373,30 @@ pub fn mo_apply_rig(
         }
         let next = Vec.filled<RigMix>(points.len(), RigMix { joints: [0u16; 4], values: [255u8, 0u8, 0u8, 0u8] })
         let scale = 1.0f32 / ((extent * 0.08f32) * (extent * 0.08f32))
+        let n_pts_s = points.len()
         for _pass in 0u64..options.smooth {
-            for i in 0u64..points.len() {
-                for bi in 0u64..n_bones { scores[bi] = 0.0f32 }
-                let sum = 0.0f32
-                for ei in 0u64..edges[i].len() {
-                    let k = edges[i][ei]
-                    let w = 1.0f32 / (1.0f32 + points[i].distance_squared(points[k]) * scale)
-                    rig_mix_add(skin[k], mut scores, w)
-                    sum += w
+            if n_pts_s >= 256u64 {
+                let sm_res = Vec.with_capacity<Result<RigMix, ImportError>>(n_pts_s)
+                for _ in 0u64..n_pts_s { sm_res.push(.Ok(RigMix { joints: [0u16; 4], values: [255u8, 0u8, 0u8, 0u8] })) }
+                let chunk_sz = std.num.max(64u64, (n_pts_s + 7u64) / 8u64)
+                let pts_v = points.view_of()
+                let edges_v = edges.view_of()
+                let skin_v = skin.view_of()
+                let jids_v = joint_ids.view_of()
+                ImpExec.rig_smooth(exec, mut sm_res.items.slice_mut(0u64, n_pts_s), chunk_sz, n_bones, pts_v, edges_v, skin_v, jids_v, scale)
+                for i in 0u64..n_pts_s {
+                    match sm_res[i] {
+                        .Ok(m) => { next[i] = m }
+                        .Err(e) => fail pe_plugin.refused("invalid_request", e.message(), "{}")
+                    }
                 }
-                if sum > 0.0f32 {
-                    let inv = 0.34f32 / sum
-                    for bi in 0u64..n_bones { scores[bi] *= inv }
+            } else {
+                for i in 0u64..n_pts_s {
+                    match rig_smooth_point(i, points.view_of(), edges[i].view_of(), skin.view_of(), joint_ids.view_of(), scale, mut scores) {
+                        .Ok(m) => { next[i] = m }
+                        .Err(e) => fail pe_plugin.refused("invalid_request", e.message(), "{}")
+                    }
                 }
-                rig_mix_add(skin[i], mut scores, 0.66f32)
-                next[i] = rig_pack_mix(joint_ids.view_of(), scores.view_of())?
             }
             let tmp = std.mem.replace(mut skin, next)
             next = move tmp

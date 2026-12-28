@@ -310,22 +310,22 @@ fn QForm.add(mut q: QForm, r: QForm) {
     q.weight += r.weight
 }
 
-@inline
-priv fn QGradient.add(mut g: QGradient, r: QGradient) {
+@inline(always)
+priv fn QGradient.add(mut g: QGradient, r: view QGradient) {
     g.dir = g.dir.add(r.dir)
     g.offset += r.offset
 }
 
-@inline
-priv fn QForm.eval(q: QForm, v: pe_math.Vec3) -> f32 {
+@inline(always)
+priv fn QForm.eval(q: view QForm, v: pe_math.Vec3) -> f32 {
     let x = q_fma(q.diagonal.x, v.x, q_fma(q.mixed.x, v.y, q.linear.x) * 2.0f32)
     let y = q_fma(q.diagonal.y, v.y, q_fma(q.mixed.z, v.z, q.linear.y) * 2.0f32)
     let z = q_fma(q.diagonal.z, v.z, q_fma(q.mixed.y, v.x, q.linear.z) * 2.0f32)
     q_fma(z, v.z, q_fma(y, v.y, q_fma(x, v.x, q.constant)))
 }
 
-@inline
-fn QForm.distance(q: QForm, v: pe_math.Vec3) -> f32 {
+@inline(always)
+fn QForm.distance(q: view QForm, v: pe_math.Vec3) -> f32 {
     let scale = if q.weight == 0.0f32 { 0.0f32 } else { 1.0f32 / q.weight }
     std.f32.abs(q.eval(v)) * scale
 }
@@ -444,6 +444,7 @@ priv fn QMetric.new(
 /// Fit each weighted channel over a triangle. The geometric terms are
 /// shared across channels, but keep separate gradients for UVs, normals
 /// and skin weights at each wedge.
+@overflow(wrap)
 priv fn QMetric.add_attributes(mut m: QMetric, a: u64, b: u64, c: u64) {
     let p = m.points[a]
     let u = m.points[b].sub(p)
@@ -458,27 +459,41 @@ priv fn QMetric.add_attributes(mut m: QMetric, a: u64, b: u64, c: u64) {
     let gv = q_madd(v, uu, u.scale(-uv)).scale(scale)
     let q = QForm.zero()
     q.weight = w
-    for k in 0u64..m.channels {
-        let ia = a * m.channels + k
-        let ib = b * m.channels + k
-        let ic = c * m.channels + k
-        let x = m.samples[ia]
-        let g = q_madd(gu, m.samples[ib] - x, gv.scale(m.samples[ic] - x))
+    let ch = m.channels
+    let split = ch & ~3u64
+    let ba = a * ch
+    let bb = b * ch
+    let bc = c * ch
+    let samps = m.samples.view_of()
+    for k in 0u64..split {
+        let ia = ba + k
+        let ib = bb + k
+        let ic = bc + k
+        let x = samps[ia]
+        let g = q_madd(gu, samps[ib] - x, gv.scale(samps[ic] - x))
         let h = q_fma(-p.z, g.z, q_fma(-p.y, g.y, q_fma(-p.x, g.x, x)))
         let terms = pe_math.Vec3.new(g.y * g.x, g.z * g.x, g.z * g.y)
-        // The reference cook reduces full four-channel groups in input
-        // order with rounded products. Its scalar tail contracts the add.
-        if k < m.channels / 4u64 * 4u64 {
-            q.diagonal = q.diagonal.add(g.mul(g).scale(w))
-            q.mixed = q.mixed.add(terms.scale(w))
-            q.linear = q.linear.add(g.scale(h).scale(w))
-            q.constant += w * (h * h)
-        } else {
-            q.diagonal = q_madd(g.mul(g), w, q.diagonal)
-            q.mixed = q_madd(terms, w, q.mixed)
-            q.linear = q_madd(g.scale(h), w, q.linear)
-            q.constant = q_fma(w, h * h, q.constant)
-        }
+        q.diagonal = q.diagonal.add(g.mul(g).scale(w))
+        q.mixed = q.mixed.add(terms.scale(w))
+        q.linear = q.linear.add(g.scale(h).scale(w))
+        q.constant += w * (h * h)
+        let gradient = QGradient { dir: g.scale(w), offset: w * h }
+        m.gradients[ia].add(gradient)
+        m.gradients[ib].add(gradient)
+        m.gradients[ic].add(gradient)
+    }
+    for k in split..ch {
+        let ia = ba + k
+        let ib = bb + k
+        let ic = bc + k
+        let x = samps[ia]
+        let g = q_madd(gu, samps[ib] - x, gv.scale(samps[ic] - x))
+        let h = q_fma(-p.z, g.z, q_fma(-p.y, g.y, q_fma(-p.x, g.x, x)))
+        let terms = pe_math.Vec3.new(g.y * g.x, g.z * g.x, g.z * g.y)
+        q.diagonal = q_madd(g.mul(g), w, q.diagonal)
+        q.mixed = q_madd(terms, w, q.mixed)
+        q.linear = q_madd(g.scale(h), w, q.linear)
+        q.constant = q_fma(w, h * h, q.constant)
         let gradient = QGradient { dir: g.scale(w), offset: w * h }
         m.gradients[ia].add(gradient)
         m.gradients[ib].add(gradient)
@@ -489,16 +504,32 @@ priv fn QMetric.add_attributes(mut m: QMetric, a: u64, b: u64, c: u64) {
     m.attributes[c].add(q)
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn QMetric.attr_error(m: QMetric, a: u64, b: u64) -> f32 {
-    let q = m.attributes[a]
+    let q: view QForm = m.attributes[a]
     let p = m.points[b]
     let r = q.eval(p)
-    for k in 0u64..m.channels {
-        let gradient = m.gradients[a * m.channels + k]
-        let x = m.samples[b * m.channels + k]
+    let qw = q.weight
+    let ch = m.channels
+    let split = ch & ~3u64
+    let ba = a * ch
+    let bb = b * ch
+    let grads = m.gradients.view_of()[ba..ba + ch]
+    let samps = m.samples.view_of()[bb..bb + ch]
+    for k in 0u64..split {
+        let gradient: view QGradient = grads[k]
+        let x = samps[k]
         let y = q_dot(p, gradient.dir) + gradient.offset
-        let factor = q_fma(x, q.weight, -2.0f32 * y)
-        if k < m.channels / 4u64 * 4u64 { r += x * factor } else { r = q_fma(x, factor, r) }
+        let factor = q_fma(x, qw, -2.0f32 * y)
+        r += x * factor
+    }
+    for k in split..ch {
+        let gradient: view QGradient = grads[k]
+        let x = samps[k]
+        let y = q_dot(p, gradient.dir) + gradient.offset
+        let factor = q_fma(x, qw, -2.0f32 * y)
+        r = q_fma(x, factor, r)
     }
     std.f32.abs(r)
 }
@@ -588,16 +619,17 @@ priv fn q_pick(mut candidates: Vec<QCollapse>, cap: u64, ids: [u32], t: QTopolog
     }
 }
 
-@inline
+@inline(always)
 priv fn q_bin(cost: f32) -> u64 {
     min_u64(((std.f32.to_bits(cost) >> 19u32) & 4095u32).to_u64(), 2559u64)
 }
 
 /// Stable counting sort using the exponent and high four mantissa bits.
 /// A comparison sort changes topology for equal and closely ranked costs.
+@overflow(wrap)
 priv fn q_order(mut order: Vec<u32>, candidates: [QCollapse]) {
     let bins = [0u32; 2560]
-    for c in candidates { bins[q_bin(c.cost)] += 1u32 }
+    for i in 0u64..candidates.len() { bins[q_bin(candidates[i].cost)] += 1u32 }
     let at = 0u32
     for i in 0u64..2560u64 {
         let count = bins[i]
@@ -611,15 +643,22 @@ priv fn q_order(mut order: Vec<u32>, candidates: [QCollapse]) {
     }
 }
 
+@overflow(wrap)
 priv fn QAdjacency.flips(adj: QAdjacency, points: [pe_math.Vec3], changes: [u32], src: u64, dst: u64) -> bool {
-    for i in adj.starts[src].to_u64()..adj.starts[src + 1u64].to_u64() {
-        let a = changes[adj.edges[i].next.to_u64()].to_u64()
-        let b = changes[adj.edges[i].prev.to_u64()].to_u64()
+    let p_src = points[src]
+    let p_dst = points[dst]
+    let start = adj.starts[src].to_u64()
+    let end = adj.starts[src + 1u64].to_u64()
+    let edges = adj.edges.view_of()[start..end]
+    for i in 0u64..edges.len() {
+        let e = edges[i]
+        let a = changes[e.next.to_u64()].to_u64()
+        let b = changes[e.prev.to_u64()].to_u64()
         if a == b || a == dst || b == dst { continue }
         let origin = points[a]
         let axis = points[b].sub(origin)
-        let before = q_cross(axis, points[src].sub(origin))
-        let after = q_cross(axis, points[dst].sub(origin))
+        let before = q_cross(axis, p_src.sub(origin))
+        let after = q_cross(axis, p_dst.sub(origin))
         if q_dot(before, after) <= 0.25f32 * std.f32.sqrt(q_dot(before, before) * q_dot(after, after)) {
             return true
         }

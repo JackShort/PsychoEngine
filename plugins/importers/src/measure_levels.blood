@@ -108,61 +108,124 @@ priv fn measure_sample(
     out
 }
 
+@inline(always)
 priv fn projected_limit(n: f32) -> u64 {
     pe_math.f32_clamp(n, 0.0f32, 96.0f32).to_u64()
 }
 
-priv fn ModelProjectionView.triangle(
-    mut image: ModelProjectionView, points: [pe_math.Vec3; 3], corners: [art.ModelVertex; 3],
-    finish: art.Finish, maps: [art.MaterialTile],
+@overflow(wrap)
+priv fn ModelProjectionView.draw_piece(
+    mut image: ModelProjectionView,
+    points: [pe_math.Vec3],
+    verts: [art.ModelVertex],
+    indices: [u32],
+    first: u64,
+    count: u64,
+    point_base: u64,
+    finish: art.Finish,
+    maps: [art.MaterialTile],
 ) {
-    let a = image.basis.point(points[0u64])
-    let b = image.basis.point(points[1u64])
-    let c = image.basis.point(points[2u64])
-    let ab = b.sub(a)
-    let ac = c.sub(a)
-    let det = ab.x * ac.y - ab.y * ac.x
-    if std.f32.abs(det) < 1.0e-8f32 { return }
-    let lo = a.min(b).min(c)
-    let hi = a.max(b).max(c)
-    let min_x = projected_limit(std.f32.ceil(lo.x - 0.5f32))
-    let min_y = projected_limit(std.f32.ceil(lo.y - 0.5f32))
-    let max_x = projected_limit(std.f32.floor(hi.x + 0.5f32))
-    let max_y = projected_limit(std.f32.floor(hi.y + 0.5f32))
-    if min_x >= max_x || min_y >= max_y { return }
-    let uv = [[0.0f32; 2]; 3]
-    let colors = [[0.0f32; 3]; 3]
-    for i in 0u64..3u64 {
-        for k in 0u64..2u64 { uv[i][k] = corners[i].uv[k] * finish.repeat }
-        for k in 0u64..3u64 {
-            let channel = corners[i].color[k].to_f32() / 255.0f32
-            colors[i][k] = channel * channel
-        }
-    }
-    for iy in min_y..max_y {
-        let py = iy.to_f32() + 0.5f32 - a.y
-        for ix in min_x..max_x {
-            let px = ix.to_f32() + 0.5f32 - a.x
-            let u = (px * ac.y - py * ac.x) / det
-            let w = (ab.x * py - ab.y * px) / det
-            if u < -1.0e-5f32 || w < -1.0e-5f32 || u + w > 1.00001f32 { continue }
-            let z = a.z + ab.z * u + ac.z * w
-            let at = iy * MODEL_PROJECTION_EDGE + ix
-            if z <= image.pixels[at].z { continue }
-            let s = 1.0f32 - u - w
-            let tx = uv[0u64][0u64] * s + uv[1u64][0u64] * u + uv[2u64][0u64] * w
-            let ty = uv[0u64][1u64] * s + uv[1u64][1u64] * u + uv[2u64][1u64] * w
-            let texel = measure_sample(maps, finish.texture, tx, ty)
-            let tint = (corners[0u64].color[3u64].to_f32() * s + corners[1u64].color[3u64].to_f32() * u
-                + corners[2u64].color[3u64].to_f32() * w) / 255.0f32
-            let coverage = texel[3u64] * finish.color[3u64] * tint
-            if coverage < finish.cutoff || finish.blend && coverage < 0.05f32 { continue }
-            let rgb = [0.0f32; 3]
-            for k in 0u64..3u64 {
-                let vertex = colors[0u64][k] * s + colors[1u64][k] * u + colors[2u64][k] * w
-                rgb[k] = finish.color[k] * vertex * texel[k] * texel[k]
+    let basis = image.basis
+    let pixels_m = image.pixels.items.slice_mut(0u64, MODEL_PROJECTION_EDGE * MODEL_PROJECTION_EDGE)
+    let has_tex = finish.texture is .Some(_)
+    let tex_slot = finish.texture
+    let repeat = finish.repeat
+    let fc0 = finish.color[0u64]
+    let fc1 = finish.color[1u64]
+    let fc2 = finish.color[2u64]
+    let fc3 = finish.color[3u64]
+    let cutoff = finish.cutoff
+    let is_blend = finish.blend
+    let idx_at = first
+    let idx_end = first + (count / 3u64) * 3u64
+    while idx_at < idx_end {
+        let i0 = indices[idx_at].to_u64()
+        let i1 = indices[idx_at + 1u64].to_u64()
+        let i2 = indices[idx_at + 2u64].to_u64()
+        idx_at += 3u64
+        let a = basis.point(points[point_base + i0])
+        let b = basis.point(points[point_base + i1])
+        let c = basis.point(points[point_base + i2])
+        let ab = b.sub(a)
+        let ac = c.sub(a)
+        let det = ab.x * ac.y - ab.y * ac.x
+        if std.f32.abs(det) < 1.0e-8f32 { continue }
+        let lo = a.min(b).min(c)
+        let hi = a.max(b).max(c)
+        let min_x = projected_limit(std.f32.ceil(lo.x - 0.5f32))
+        let min_y = projected_limit(std.f32.ceil(lo.y - 0.5f32))
+        let max_x = projected_limit(std.f32.floor(hi.x + 0.5f32))
+        let max_y = projected_limit(std.f32.floor(hi.y + 0.5f32))
+        if min_x >= max_x || min_y >= max_y { continue }
+        let col0 = verts[i0].color
+        let col1 = verts[i1].color
+        let col2 = verts[i2].color
+        let r0 = col0[0u64].to_f32() / 255.0f32; let c00 = r0 * r0
+        let g0 = col0[1u64].to_f32() / 255.0f32; let c01 = g0 * g0
+        let b0 = col0[2u64].to_f32() / 255.0f32; let c02 = b0 * b0
+        let a0 = col0[3u64].to_f32()
+        let r1 = col1[0u64].to_f32() / 255.0f32; let c10 = r1 * r1
+        let g1 = col1[1u64].to_f32() / 255.0f32; let c11 = g1 * g1
+        let b1 = col1[2u64].to_f32() / 255.0f32; let c12 = b1 * b1
+        let a1 = col1[3u64].to_f32()
+        let r2 = col2[0u64].to_f32() / 255.0f32; let c20 = r2 * r2
+        let g2 = col2[1u64].to_f32() / 255.0f32; let c21 = g2 * g2
+        let b2 = col2[2u64].to_f32() / 255.0f32; let c22 = b2 * b2
+        let a2 = col2[3u64].to_f32()
+        if !has_tex {
+            for iy in min_y..max_y {
+                let py = iy.to_f32() + 0.5f32 - a.y
+                let py_acx = py * ac.x
+                let py_abx = ab.x * py
+                let row = iy * MODEL_PROJECTION_EDGE
+                for ix in min_x..max_x {
+                    let px = ix.to_f32() + 0.5f32 - a.x
+                    let u = (px * ac.y - py_acx) / det
+                    let w = (py_abx - ab.y * px) / det
+                    if u < -1.0e-5f32 || w < -1.0e-5f32 || u + w > 1.00001f32 { continue }
+                    let z = a.z + ab.z * u + ac.z * w
+                    let at = row + ix
+                    if z <= pixels_m[at].z { continue }
+                    let s = 1.0f32 - u - w
+                    let tint = (a0 * s + a1 * u + a2 * w) / 255.0f32
+                    let coverage = fc3 * tint
+                    if coverage < cutoff || (is_blend && coverage < 0.05f32) { continue }
+                    let cr = fc0 * (c00 * s + c10 * u + c20 * w)
+                    let cg = fc1 * (c01 * s + c11 * u + c21 * w)
+                    let cb = fc2 * (c02 * s + c12 * u + c22 * w)
+                    pixels_m[at] = ModelHit { z, color: pe_math.Vec3.new(cr, cg, cb) }
+                }
             }
-            image.pixels[at] = ModelHit { z, color: pe_math.Vec3.from_array(rgb) }
+        } else {
+            let u0 = verts[i0].uv[0u64] * repeat; let v0 = verts[i0].uv[1u64] * repeat
+            let u1 = verts[i1].uv[0u64] * repeat; let v1 = verts[i1].uv[1u64] * repeat
+            let u2 = verts[i2].uv[0u64] * repeat; let v2 = verts[i2].uv[1u64] * repeat
+            for iy in min_y..max_y {
+                let py = iy.to_f32() + 0.5f32 - a.y
+                let py_acx = py * ac.x
+                let py_abx = ab.x * py
+                let row = iy * MODEL_PROJECTION_EDGE
+                for ix in min_x..max_x {
+                    let px = ix.to_f32() + 0.5f32 - a.x
+                    let u = (px * ac.y - py_acx) / det
+                    let w = (py_abx - ab.y * px) / det
+                    if u < -1.0e-5f32 || w < -1.0e-5f32 || u + w > 1.00001f32 { continue }
+                    let z = a.z + ab.z * u + ac.z * w
+                    let at = row + ix
+                    if z <= pixels_m[at].z { continue }
+                    let s = 1.0f32 - u - w
+                    let tx = u0 * s + u1 * u + u2 * w
+                    let ty = v0 * s + v1 * u + v2 * w
+                    let texel = measure_sample(maps, tex_slot, tx, ty)
+                    let tint = (a0 * s + a1 * u + a2 * w) / 255.0f32
+                    let coverage = texel[3u64] * fc3 * tint
+                    if coverage < cutoff || (is_blend && coverage < 0.05f32) { continue }
+                    let cr = fc0 * (c00 * s + c10 * u + c20 * w) * texel[0u64] * texel[0u64]
+                    let cg = fc1 * (c01 * s + c11 * u + c21 * w) * texel[1u64] * texel[1u64]
+                    let cb = fc2 * (c02 * s + c12 * u + c22 * w) * texel[2u64] * texel[2u64]
+                    pixels_m[at] = ModelHit { z, color: pe_math.Vec3.new(cr, cg, cb) }
+                }
+            }
         }
     }
 }
@@ -178,27 +241,132 @@ priv struct ModelReference {
     seconds: f32
 }
 
-priv fn draw_measured(
-    mf: art.ModelFile, maps: [art.MaterialTile], fine: bool, pose: world.RigPose,
+priv fn draw_measured_view(
+    mut view: ModelProjectionView, mf: art.ModelFile, high: bool,
+    pts: [pe_math.Vec3], verts: [art.ModelVertex], idx: [u32], maps: [art.MaterialTile],
+) {
+    let n_pieces = mf.model.pieces.len()
+    for i in 0u64..n_pieces {
+        let part = mf.model.pieces[i]
+        let (first, count) = mo_piece_range(mf.model, high, i)
+        view.draw_piece(pts, verts, idx, first, count, 0u64, part.material, maps)
+    }
+}
+
+priv fn draw_authored_view(
+    mut view: ModelProjectionView, mf: art.ModelFile, source: [RawPrimitive],
+    pts: [pe_math.Vec3], bases: [u64], maps: [art.MaterialTile],
+) {
+    for i in 0u64..source.len() {
+        let part = source[i]
+        view.draw_piece(
+            pts, part.vertices.view_of(), part.indices.view_of(),
+            0u64, part.indices.len(), bases[i], mf.model.pieces[i].material, maps,
+        )
+    }
+}
+
+@overflow(wrap)
+priv fn draw_measured_with<E: ImpExec + Copy>(
+    exec: E, mf: art.ModelFile, maps: [art.MaterialTile], fine: bool, pose: world.RigPose,
     mut views: Vec<ModelProjectionView>,
 ) {
     let high = fine && mf.model.detail is .Some(_)
     let stream = if high { mf.detail } else { mf.stream }
     let basis = mo_correction(mf.model)
-    for i in 0u64..mf.model.pieces.len() {
+    let n_pieces = mf.model.pieces.len()
+    let vlen = stream.vertices.len()
+    let verts_s = stream.vertices.view_of()
+    let idx_s = stream.indices.view_of()
+    let points = Vec.filled<pe_math.Vec3>(vlen, pe_math.Vec3.zero())
+    let pts_m = points.items.slice_mut(0u64, vlen)
+    let owner = Vec.filled<u32>(vlen, 0xffff_ffffu32)
+    let own_m = owner.items.slice_mut(0u64, vlen)
+    let conflict = false
+    let total_tris = 0u64
+
+    for i in 0u64..n_pieces {
         let part = mf.model.pieces[i]
         let (first, count) = mo_piece_range(mf.model, high, i)
-        for j in 0u64..(count / 3u64) {
-            let vertices = [art.ModelVertex.zeroed(); 3]
-            let p = [pe_math.Vec3.zero(); 3]
-            for k in 0u64..3u64 {
-                let id = stream.indices[first + j * 3u64 + k]
-                let v = stream.vertices[id.to_u64()]
-                let local = mo_piece_deformed(part, mf.model.rig, stream, high, id, pose).0
-                vertices[k] = v
-                p[k] = mo_model_point(basis, part, pose, v, local)
+        total_tris += count / 3u64
+        let mrow_opt: Option<u64> = match part.node {
+            .Some(ni) => mo_find_morph_row(mf.model.rig, ni)
+            .None => .None
+        }
+        let has_morph_span = if mrow_opt is .Some(ri) && ri < pose.weights.len() {
+            (high && part.detail_morph is .Some(_)) || part.morph is .Some(_)
+        } else { false }
+        let tag = i.to_u32()
+        for ii in first..(first + count) {
+            let id = idx_s[ii]
+            let vi = id.to_u64()
+            let prev = own_m[vi]
+            if prev == tag { continue }
+            if prev != 0xffff_ffffu32 {
+                let pp = mf.model.pieces[prev.to_u64()]
+                if pp.skin == part.skin && pp.node == part.node
+                    && pp.morph is .None && pp.detail_morph is .None
+                    && part.morph is .None && part.detail_morph is .None {
+                    continue
+                }
+                conflict = true
+                break
             }
-            for k in 0u64..views.len() { views[k].triangle(p, vertices, part.material, maps) }
+            own_m[vi] = tag
+            let v = verts_s[vi]
+            let local = if has_morph_span {
+                mo_piece_deformed_pos_for_row(part, stream, high, id, pose, mrow_opt)
+            } else {
+                pe_math.Vec3.from_array(v.pos)
+            }
+            pts_m[vi] = mo_model_point(basis, part, pose, v, local)
+        }
+        if conflict { break }
+    }
+
+    if conflict {
+        // Fallback when pieces with distinct transforms/morphs share stream vertices.
+        let p_pts = Vec.filled<pe_math.Vec3>(vlen, pe_math.Vec3.zero())
+        let stamp = Vec.filled<u32>(vlen, 0u32)
+        for i in 0u64..n_pieces {
+            let part = mf.model.pieces[i]
+            let (first, count) = mo_piece_range(mf.model, high, i)
+            let mrow_opt: Option<u64> = match part.node {
+                .Some(ni) => mo_find_morph_row(mf.model.rig, ni)
+                .None => .None
+            }
+            let has_morph_span = if mrow_opt is .Some(ri) && ri < pose.weights.len() {
+                (high && part.detail_morph is .Some(_)) || part.morph is .Some(_)
+            } else { false }
+            let cur_stamp = (i + 1u64).to_u32()
+            for ii in first..(first + count) {
+                let id = idx_s[ii]
+                let vi = id.to_u64()
+                if stamp[vi] == cur_stamp { continue }
+                stamp[vi] = cur_stamp
+                let v = verts_s[vi]
+                let local = if has_morph_span {
+                    mo_piece_deformed_pos_for_row(part, stream, high, id, pose, mrow_opt)
+                } else {
+                    pe_math.Vec3.from_array(v.pos)
+                }
+                p_pts[vi] = mo_model_point(basis, part, pose, v, local)
+            }
+            let p_pts_v = p_pts.view_of()
+            for k in 0u64..views.len() {
+                views[k].draw_piece(p_pts_v, verts_s, idx_s, first, count, 0u64, part.material, maps)
+            }
+        }
+        return
+    }
+
+    let pts_v = points.view_of()
+    let n_views = views.len()
+    if n_views > 1u64 && total_tris >= 256u64 {
+        ImpExec.views_measured(exec, mut views.items.slice_mut(0u64, n_views), mf, high, pts_v, verts_s, idx_s, maps)
+    } else {
+        for k in 0u64..n_views {
+            draw_measured_view(mut views[k], mf, high, pts_v, verts_s, idx_s, maps)
         }
     }
 }
@@ -242,8 +410,8 @@ priv fn authored_points(
     move out
 }
 
-fn capture_measurement(
-    mf: art.ModelFile, maps: [art.MaterialTile], move clip: Option<str>, time: f32, source: [RawPrimitive],
+fn capture_measurement_with<E: ImpExec + Copy>(
+    exec: E, mf: art.ModelFile, maps: [art.MaterialTile], move clip: Option<str>, time: f32, source: [RawPrimitive],
 ) -> ModelReference fails { pe_plugin.PluginError } {
     let sample = eval_model_pose(mf, clip, time, false, .None, "fine")?
     let lo = pe_math.Vec3.from_array(sample.bounds_min)
@@ -263,22 +431,25 @@ fn capture_measurement(
         views.push(ModelProjectionView.new(ModelProjection.new(centre, radius, axis)))
     }
     if source.len() == 0u64 {
-        draw_measured(mf, maps, true, sample.pose, mut views)
+        draw_measured_with<E>(exec, mf, maps, true, sample.pose, mut views)
     } else {
+        let bases = Vec.with_capacity<u64>(source.len())
         let base = 0u64
+        let total_tris = 0u64
         for i in 0u64..source.len() {
-            let part = source[i]
-            for j in 0u64..(part.indices.len() / 3u64) {
-                let vertices = [art.ModelVertex.zeroed(); 3]
-                let p = [pe_math.Vec3.zero(); 3]
-                for k in 0u64..3u64 {
-                    let id = part.indices[j * 3u64 + k].to_u64()
-                    vertices[k] = part.vertices[id]
-                    p[k] = points[base + id]
-                }
-                for k in 0u64..views.len() { views[k].triangle(p, vertices, mf.model.pieces[i].material, maps) }
+            bases.push(base)
+            base += source[i].vertices.len()
+            total_tris += source[i].indices.len() / 3u64
+        }
+        let pts_v = points.view_of()
+        let bases_v = bases.view_of()
+        let n_views = views.len()
+        if n_views > 1u64 && total_tris >= 256u64 {
+            ImpExec.views_authored(exec, mut views.items.slice_mut(0u64, n_views), mf, source, pts_v, bases_v, maps)
+        } else {
+            for k in 0u64..n_views {
+                draw_authored_view(mut views[k], mf, source, pts_v, bases_v, maps)
             }
-            base += part.vertices.len()
         }
     }
     ModelReference { views: move views, clip: move clip, seconds: time }
@@ -291,8 +462,8 @@ fn measure_unavailable(reason: str) -> std.json.Value {
     v.finish()
 }
 
-fn measure_against(
-    reference: ModelReference, mf: art.ModelFile, maps: [art.MaterialTile], fine: bool,
+fn measure_against_with<E: ImpExec + Copy>(
+    exec: E, reference: ModelReference, mf: art.ModelFile, maps: [art.MaterialTile], fine: bool,
 ) -> std.json.Value {
     let clip: Option<u64> = if reference.clip is .Some(name) { mf.model.rig.clip(name) } else { .None }
     if reference.clip is .Some(_) && clip is .None { return measure_unavailable("clip unavailable") }
@@ -300,7 +471,7 @@ fn measure_against(
     let pose = mf.model.rig.pose(tracks, clip, reference.seconds, false)
     let views = Vec.with_capacity<ModelProjectionView>(4u64)
     for v in reference.views { views.push(ModelProjectionView.new(v.basis)) }
-    draw_measured(mf, maps, fine, pose, mut views)
+    draw_measured_with<E>(exec, mf, maps, fine, pose, mut views)
     let (covered, matched) = (0u64, 0u64)
     let (squared, difference) = (0.0f64, 0.0f64)
     for i in 0u64..views.len() {
@@ -343,12 +514,18 @@ struct ModelBaseline {
 }
 
 fn model_baseline(mf: art.ModelFile, source: [RawPrimitive] = []) -> ModelBaseline fails { pe_plugin.PluginError } {
+    model_baseline_with<SeqExec>(SeqExec {}, mf, source)?
+}
+
+fn model_baseline_with<E: ImpExec + Copy>(
+    exec: E, mf: art.ModelFile, source: [RawPrimitive] = [],
+) -> ModelBaseline fails { pe_plugin.PluginError } {
     let maps = measure_maps(mf)?
-    let rest = capture_measurement(mf, maps.view_of(), .None, 0.0f32, source)?
+    let rest = capture_measurement_with<E>(exec, mf, maps.view_of(), .None, 0.0f32, source)?
     let animation: Option<ModelReference> = .None
     for clip in mf.model.rig.clips {
         if clip.length > 0.0f32 {
-            animation = .Some(capture_measurement(mf, maps.view_of(), .Some(clip.name.clone()), clip.length * 0.5f32, source)?)
+            animation = .Some(capture_measurement_with<E>(exec, mf, maps.view_of(), .Some(clip.name.clone()), clip.length * 0.5f32, source)?)
             break
         }
     }
@@ -358,14 +535,20 @@ fn model_baseline(mf: art.ModelFile, source: [RawPrimitive] = []) -> ModelBaseli
 fn variant_metrics(
     baseline: ModelBaseline, mf: art.ModelFile, fine: bool, rigid: bool,
 ) -> std.json.Value {
+    variant_metrics_with<SeqExec>(SeqExec {}, baseline, mf, fine, rigid)
+}
+
+fn variant_metrics_with<E: ImpExec + Copy>(
+    exec: E, baseline: ModelBaseline, mf: art.ModelFile, fine: bool, rigid: bool,
+) -> std.json.Value {
     let stream = if fine && mf.model.detail is .Some(_) { mf.detail } else { mf.stream }
     let v = std.json.object()
     v.push("vertices", j_u64(stream.vertices.len()))
     v.push("triangles", j_u64(stream.indices.len() / 3u64))
     v.push("streamBytes", j_u64(stream.byte_len()))
-    v.push("bind", measure_against(baseline.rest, mf, baseline.maps.view_of(), fine))
+    v.push("bind", measure_against_with<E>(exec, baseline.rest, mf, baseline.maps.view_of(), fine))
     let deformed = if baseline.animation is .Some(pose) {
-        measure_against(pose, mf, baseline.maps.view_of(), fine)
+        measure_against_with<E>(exec, pose, mf, baseline.maps.view_of(), fine)
     } else {
         measure_unavailable(if rigid { "rigid source" } else { "no nonzero-duration clip" })
     }

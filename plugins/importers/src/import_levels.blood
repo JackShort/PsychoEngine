@@ -157,6 +157,7 @@ struct ReductionInput {
     weights: Vec<f32>
 }
 
+@overflow(wrap)
 priv fn reduction_input(
     vertices: [art.ModelVertex], targets: [MorphTargetData], source: [u64],
     skinned: bool, wind: bool, chain: bool,
@@ -171,33 +172,55 @@ priv fn reduction_input(
     if !deformation.is_empty() { for _ in 0u64..3u64 { weights.push(0.08f32) } }
     if wind { weights.push(0.08f32) }
     if painted { for _ in 0u64..4u64 { weights.push(0.02f32) } }
-    let position = Vec.with_capacity<f32>(vertices.len() * 3u64)
-    let attributes = Vec.with_capacity<f32>(vertices.len() * weights.len())
-    for i in 0u64..vertices.len() {
-        let v = vertices[i]
-        for n in 0u64..3u64 {
-            position.push(v.pos[n])
-            attributes.push(v.normal[n].to_f32() / 127.0f32)
+    let n_verts = vertices.len()
+    let position = Vec.with_capacity<f32>(n_verts * 3u64)
+    let attributes = Vec.with_capacity<f32>(n_verts * weights.len())
+    if joints.is_empty() && deformation.is_empty() && !wind && !painted {
+        for i in 0u64..n_verts {
+            let v = vertices[i]
+            position.push(v.pos[0u64]); position.push(v.pos[1u64]); position.push(v.pos[2u64])
+            attributes.push(v.normal[0u64].to_f32() / 127.0f32)
+            attributes.push(v.normal[1u64].to_f32() / 127.0f32)
+            attributes.push(v.normal[2u64].to_f32() / 127.0f32)
+            attributes.push(v.uv[0u64])
+            attributes.push(v.uv[1u64])
         }
+        return ReductionInput { position, attributes, weights }
+    }
+    let joints_v = joints.view_of()
+    let def_v = deformation.view_of()
+    let has_def = !def_v.is_empty()
+    for i in 0u64..n_verts {
+        let v = vertices[i]
+        position.push(v.pos[0u64]); position.push(v.pos[1u64]); position.push(v.pos[2u64])
+        attributes.push(v.normal[0u64].to_f32() / 127.0f32)
+        attributes.push(v.normal[1u64].to_f32() / 127.0f32)
+        attributes.push(v.normal[2u64].to_f32() / 127.0f32)
         attributes.push(v.uv[0u64])
         attributes.push(v.uv[1u64])
-        for joint in joints {
-            let influence = for lane in 0u64..4u64 {
-                if v.joints[lane] == joint { break v.weights[lane].to_f32() / 255.0f32 }
-            } else { 0.0f32 }
+        for ji in 0u64..joints_v.len() {
+            let joint = joints_v[ji]
+            let influence = if v.joints[0u64] == joint { v.weights[0u64].to_f32() / 255.0f32 }
+                else if v.joints[1u64] == joint { v.weights[1u64].to_f32() / 255.0f32 }
+                else if v.joints[2u64] == joint { v.weights[2u64].to_f32() / 255.0f32 }
+                else if v.joints[3u64] == joint { v.weights[3u64].to_f32() / 255.0f32 }
+                else { 0.0f32 }
             attributes.push(influence)
         }
-        if !deformation.is_empty() {
-            attributes.push(deformation[i].x)
-            attributes.push(deformation[i].y)
-            attributes.push(deformation[i].z)
+        if has_def {
+            attributes.push(def_v[i].x)
+            attributes.push(def_v[i].y)
+            attributes.push(def_v[i].z)
         }
         if wind {
             let w = v.normal[3u64]
             attributes.push(if w > 0i8 { w.to_f32() / 127.0f32 } else { 0.0f32 })
         }
         if painted {
-            for lane in 0u64..4u64 { attributes.push(v.color[lane].to_f32() / 255.0f32) }
+            attributes.push(v.color[0u64].to_f32() / 255.0f32)
+            attributes.push(v.color[1u64].to_f32() / 255.0f32)
+            attributes.push(v.color[2u64].to_f32() / 255.0f32)
+            attributes.push(v.color[3u64].to_f32() / 255.0f32)
         }
     }
     ReductionInput { position, attributes, weights }
@@ -278,26 +301,31 @@ fn import_reduce(
     pack_reduced(vertices, kept, source, error, false)?
 }
 
+@overflow(wrap)
 fn pack_reduced(
     vertices: [art.ModelVertex], kept: [u32], source: [u64], error: f32, reorder: bool,
 ) -> ReducedMesh fails { ImportError } {
-    let ids = art.MeshoptSeam.optimize_vertex_cache(art.PureQemMeshopt {}, kept, vertices.len())
+    let vlen = vertices.len()
+    let ids = art.MeshoptSeam.optimize_vertex_cache(art.PureQemMeshopt {}, kept, vlen)
     if reorder {
         ids = art.mesh_overdraw_order(vertices, ids.view_of(), 1.05f32)
         if ids.len() != kept.len() { fail .InvalidData { reason: "invalid indices in merged mesh" } }
     }
-    let lookup = Vec.filled<u32>(vertices.len(), 0xffff_ffffu32)
-    let packed = Vec.with_capacity<art.ModelVertex>(vertices.len())
-    let order: Vec<u64> = []
-    for i in 0u64..ids.len() {
-        let id = ids[i].to_u64()
-        if id >= vertices.len() { fail .InvalidData { reason: "vertex index out of bounds" } }
-        if lookup[id] == 0xffff_ffffu32 {
-            lookup[id] = packed.len().to_u32()
+    let lookup = Vec.filled<u32>(vlen, 0xffff_ffffu32)
+    let lookup_m = lookup.items.slice_mut(0u64, vlen)
+    let packed = Vec.with_capacity<art.ModelVertex>(vlen)
+    let order = Vec.with_capacity<u64>(vlen)
+    let ids_m = ids.items.slice_mut(0u64, ids.len())
+    let has_src = !source.is_empty()
+    for i in 0u64..ids_m.len() {
+        let id = ids_m[i].to_u64()
+        if id >= vlen { fail .InvalidData { reason: "vertex index out of bounds" } }
+        if lookup_m[id] == 0xffff_ffffu32 {
+            lookup_m[id] = packed.len().to_u32()
             packed.push(vertices[id])
-            order.push(if source.len() > id { source[id] } else { id })
+            order.push(if has_src && id < source.len() { source[id] } else { id })
         }
-        ids[i] = lookup[id]
+        ids_m[i] = lookup_m[id]
     }
     ReducedMesh { vertices: move packed, indices: move ids, source: move order, error }
 }
@@ -333,11 +361,43 @@ fn append_reduced(
     (first, mesh.indices.len().to_u32(), move span)
 }
 
+priv struct BetweenPieceJob {
+    local: Vec<art.ModelVertex>
+    idx: Vec<u32>
+    skinned: bool
+    material: art.Finish
+    budget: u64
+    lock_cut: bool
+    out: Option<ReducedMesh> = .None
+    err: Option<ImportError> = .None
+}
+
+priv fn run_between_piece_job(mut job: BetweenPieceJob, plan: ImportLevels) {
+    match try import_reduce(job.local.view_of(), job.idx.view_of(), [], [],
+        job.skinned, job.material, plan, job.budget, true, job.lock_cut) {
+        .Ok(mesh) => {
+            let _ = weld_model_vertices(mut mesh.vertices, mut mesh.indices)
+            match try mesh.reorder() {
+                .Ok(_) => { job.out = .Some(move mesh) }
+                .Err(e) => { job.err = .Some(move e) }
+            }
+        }
+        .Err(e) => { job.err = .Some(move e) }
+    }
+}
+
 /// Each requested intermediate level is reduced from the fine primitive. The
 /// preceding simplification must not change the vertex data or budgets used
 /// by the next one.
 fn between_steps(
-    mut stream: art.VisualStream, pieces: [art.Piece], fine: [[u32; 2]], plan: ImportLevels,
+    mut stream: art.VisualStream, mut pieces: Vec<art.Piece>, fine: [[u32; 2]], plan: ImportLevels,
+    locked_cuts: [bool],
+) -> Vec<art.ModelStep> fails { ImportError } {
+    between_steps_with<SeqExec>(SeqExec {}, mut stream, mut pieces, fine, plan, locked_cuts)?
+}
+
+fn between_steps_with<E: ImpExec + Copy>(
+    exec: E, mut stream: art.VisualStream, mut pieces: Vec<art.Piece>, fine: [[u32; 2]], plan: ImportLevels,
     locked_cuts: [bool],
 ) -> Vec<art.ModelStep> fails { ImportError } {
     let steps: Vec<art.ModelStep> = []
@@ -348,26 +408,91 @@ fn between_steps(
     for level in plan.between {
         let budgets = allocate_coarse_budgets(counts.view_of(), level.triangles)
         let ranges = Vec.with_capacity<[u32; 2]>(fine.len())
-        for pi in 0u64..fine.len() {
-            let first = fine[pi][0u64].to_u64()
-            let end = first + fine[pi][1u64].to_u64()
-            let local: Vec<art.ModelVertex> = []
-            let idx = Vec.with_capacity<u32>(end - first)
-            for j in first..end {
-                let global = stream.indices[j].to_u64()
-                if lookup[global] == 0xffff_ffffu32 {
-                    lookup[global] = local.len().to_u32()
-                    local.push(stream.vertices[global])
+        if fine.len() >= 2u64 {
+            let jobs = Vec.with_capacity<BetweenPieceJob>(fine.len())
+            for pi in 0u64..fine.len() {
+                let first = fine[pi][0u64].to_u64()
+                let end = first + fine[pi][1u64].to_u64()
+                let local: Vec<art.ModelVertex> = []
+                let idx = Vec.with_capacity<u32>(end - first)
+                for j in first..end {
+                    let global = stream.indices[j].to_u64()
+                    if lookup[global] == 0xffff_ffffu32 {
+                        lookup[global] = local.len().to_u32()
+                        local.push(stream.vertices[global])
+                    }
+                    idx.push(lookup[global])
                 }
-                idx.push(lookup[global])
+                for j in first..end { lookup[stream.indices[j].to_u64()] = 0xffff_ffffu32 }
+                jobs.push(BetweenPieceJob {
+                    local: move local
+                    idx: move idx
+                    skinned: pieces[pi].skin is .Some(_)
+                    material: mo_clone_finish(pieces[pi].material)
+                    budget: budgets[pi]
+                    lock_cut: pi < locked_cuts.len() && locked_cuts[pi]
+                })
             }
-            for j in first..end { lookup[stream.indices[j].to_u64()] = 0xffff_ffffu32 }
-            let mesh = import_reduce(local.view_of(), idx.view_of(), [], [], pieces[pi].skin is .Some(_),
-                pieces[pi].material, plan, budgets[pi], true, pi < locked_cuts.len() && locked_cuts[pi])?
-            let _ = weld_model_vertices(mut mesh.vertices, mut mesh.indices)
-            mesh.reorder()?
-            let (at, count, _) = append_reduced(mut stream, mesh, [])
-            ranges.push([at, count])
+            let n_jobs = jobs.len()
+            ImpExec.between_jobs(exec, mut jobs.items.slice_mut(0u64, n_jobs), plan)
+            let pi = 0u64
+            for job in move jobs {
+                if move job.err is .Some(e) { fail e }
+                let .Some(mesh) = move job.out else {
+                    fail .InvalidData { reason: "missing reduced intermediate level" }
+                }
+                if !mesh.vertices.is_empty() && !mesh.indices.is_empty() {
+                    if pieces[pi].count == 0u32 && fine[pi][1u64] == 0u32 {
+                        let (lo, hi) = mo_piece_bounds(mesh.vertices.view_of(), mesh.indices.view_of())
+                        pieces[pi].min = lo
+                        pieces[pi].max = hi
+                    } else {
+                        let lo = pieces[pi].min
+                        let hi = pieces[pi].max
+                        mo_extend_piece_bounds(mut lo, mut hi, mesh.vertices.view_of(), mesh.indices.view_of())
+                        pieces[pi].min = lo
+                        pieces[pi].max = hi
+                    }
+                }
+                let (at, count, _) = append_reduced(mut stream, mesh, [])
+                ranges.push([at, count])
+                pi += 1u64
+            }
+        } else {
+            for pi in 0u64..fine.len() {
+                let first = fine[pi][0u64].to_u64()
+                let end = first + fine[pi][1u64].to_u64()
+                let local: Vec<art.ModelVertex> = []
+                let idx = Vec.with_capacity<u32>(end - first)
+                for j in first..end {
+                    let global = stream.indices[j].to_u64()
+                    if lookup[global] == 0xffff_ffffu32 {
+                        lookup[global] = local.len().to_u32()
+                        local.push(stream.vertices[global])
+                    }
+                    idx.push(lookup[global])
+                }
+                for j in first..end { lookup[stream.indices[j].to_u64()] = 0xffff_ffffu32 }
+                let mesh = import_reduce(local.view_of(), idx.view_of(), [], [], pieces[pi].skin is .Some(_),
+                    pieces[pi].material, plan, budgets[pi], true, pi < locked_cuts.len() && locked_cuts[pi])?
+                let _ = weld_model_vertices(mut mesh.vertices, mut mesh.indices)
+                mesh.reorder()?
+                if !mesh.vertices.is_empty() && !mesh.indices.is_empty() {
+                    if pieces[pi].count == 0u32 && fine[pi][1u64] == 0u32 {
+                        let (lo, hi) = mo_piece_bounds(mesh.vertices.view_of(), mesh.indices.view_of())
+                        pieces[pi].min = lo
+                        pieces[pi].max = hi
+                    } else {
+                        let lo = pieces[pi].min
+                        let hi = pieces[pi].max
+                        mo_extend_piece_bounds(mut lo, mut hi, mesh.vertices.view_of(), mesh.indices.view_of())
+                        pieces[pi].min = lo
+                        pieces[pi].max = hi
+                    }
+                }
+                let (at, count, _) = append_reduced(mut stream, mesh, [])
+                ranges.push([at, count])
+            }
         }
         steps.push(art.ModelStep { below: level.below, ranges: move ranges })
     }

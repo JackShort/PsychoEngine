@@ -1,0 +1,118 @@
+/// Regression tests for ER-141 `emitter_book.blood` callers:
+/// 1. `record_world_trails_ordered` wired to `RecordingOrder.new(places)`.
+/// 2. `follow_emitters` / `emitter_pose` 1-entry `LastEmitterColor` pigment cache.
+namespace world
+
+priv fn eb_test_place(id: str, actor: Option<str>, rate: f32, space: EmitterSpace) -> EmitterPlace {
+    EmitterPlace {
+        id: id.clone(), actor: actor.clone(), direct: actor is .Some(_)
+        local: pe_math.Mat4.identity(), position: [0.0f32; 3], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        rate, color: [1.0f32; 3], config: EmitterConfig { space }
+    }
+}
+
+priv fn eb_births(trails: pe_codec.SortedMap<EmitterTrail>, k: str) -> u32 {
+    match trails.get_view(k) { .Some(t) => t.total_births, .None => 0u32 }
+}
+
+test "record_world_trails_ordered interleaves unmounted and mounted runs via RecordingOrder" {
+    // Stage order: unmounted sites sorted ("a", "m", "z") followed by mounted sites sorted ("b", "local_only", "y").
+    // RecordingOrder interleaves them as ["a", "b", "local_only", "m", "y", "z"] matching SortedMap key order directly.
+    let places = [
+        eb_test_place("a", .None, 60.0f32, .World),
+        eb_test_place("m", .None, 120.0f32, .World),
+        eb_test_place("z", .None, 180.0f32, .World),
+        eb_test_place("b", .Some("b"), 240.0f32, .World),
+        eb_test_place("local_only", .Some("local_only"), 60.0f32, .Local),
+        eb_test_place("y", .Some("y"), 300.0f32, .World),
+    ]
+    let order = EmitterPlace.recording_order(places)
+    assert order.len() == 6u64
+    assert places[order[0u64]].id == "a"
+        && places[order[1u64]].id == "b"
+        && places[order[2u64]].id == "local_only"
+        && places[order[3u64]].id == "m"
+        && places[order[4u64]].id == "y"
+        && places[order[5u64]].id == "z"
+
+    let mounted = EmitterMount { pose: .Some(EmitterPose {}), before: .Some(EmitterPose {}), member: true, enabled: true }
+    let mounts = [EmitterMount {}, EmitterMount {}, EmitterMount {}, mounted, mounted, mounted]
+
+    let trails = pe_codec.SortedMap.new<EmitterTrail>()
+    for tick in 1u32..=2u32 {
+        assert record_world_trails_ordered(places, mounts, tick, mut trails) is .Ok(())
+    }
+    assert trails.len() == 5u64
+    assert trails.get_view("local_only") is .None
+    std.test.assert_eq("births after 2 ticks", [eb_births(trails, "a"), eb_births(trails, "b"), eb_births(trails, "m"), eb_births(trails, "y"), eb_births(trails, "z")], [2u32, 8u32, 4u32, 10u32, 6u32])
+
+    // Missing middle key triggers rebuild pass without double-recording the already-matched prefix.
+    let _ = trails.remove("m")
+    assert record_world_trails_ordered(places, mounts, 3u32, mut trails) is .Ok(())
+    std.test.assert_eq("births after rebuild", [eb_births(trails, "a"), eb_births(trails, "b"), eb_births(trails, "m"), eb_births(trails, "y"), eb_births(trails, "z")], [3u32, 12u32, 2u32, 15u32, 9u32])
+
+    // Duplicate ID across unmounted + mounted runs is rejected cleanly.
+    let dup_places = [
+        eb_test_place("a", .None, 60.0f32, .World),
+        eb_test_place("a", .Some("a"), 60.0f32, .World),
+    ]
+    let dup_mounts = [EmitterMount {}, mounted]
+    assert record_world_trails_ordered(dup_places, dup_mounts, 4u32, mut trails) is .Err(msg) && msg.contains("duplicate emitter ID")
+}
+
+test "follow_emitters 1-entry color cache matches emitter_pose across steady, mixed, and transition pools" {
+    let places = [
+        eb_test_place("e0", .Some("e0"), 10.0f32, .World),
+        eb_test_place("e1", .Some("e1"), 10.0f32, .World),
+        eb_test_place("e2", .Some("e2"), 10.0f32, .World),
+        eb_test_place("e3", .Some("e3"), 10.0f32, .World),
+        eb_test_place("e4", .Some("e4"), 10.0f32, .World),
+    ]
+    let colors_before: [str; 5] = ["#204060", "#204060", "#204060", "not-a-short-hex-color-token", "#204060"]
+    let colors_after: [str; 5] = ["#e08040", "#e08040", "#40c080", "not-a-short-hex-color-token", "#e08040"]
+
+    let poses = Poses.new()
+    for i in 0u64..5u64 {
+        let p = ActorPose.new(Presentation.default())
+        p.emitter = .Some(ActorEmission { color: colors_before[i].clone(), rate: 12.0f32 + i.to_f32(), size: 1.5f32, speed: 0.75f32 })
+        poses.set(places[i].id, move p)
+    }
+    poses.begin_tick()
+    for i in 0u64..5u64 {
+        let p = ActorPose.new(Presentation.default())
+        p.emitter = .Some(ActorEmission { color: colors_after[i].clone(), rate: 20.0f32 + i.to_f32(), size: 2.0f32, speed: 1.25f32 })
+        poses.set(places[i].id, move p)
+    }
+    poses.finish_tick()
+
+    let slots = Vec.new<Option<u64>>()
+    let mounts = Vec.new<EmitterMount>()
+    follow_emitters(poses, places, mut slots, mut mounts)
+    assert mounts.len() == 5u64
+
+    for i in 0u64..5u64 {
+        let .Some(pose) = mounts[i].pose else { assert false; return }
+        let .Some(before) = mounts[i].before else { assert false; return }
+        let .Some(set_now) = pose.setting else { assert false; return }
+        let .Some(set_old) = before.setting else { assert false; return }
+        std.test.assert_eq("now color ${i}", set_now.color, emitter_color(colors_after[i]))
+        std.test.assert_eq("before color ${i}", set_old.color, emitter_color(colors_before[i]))
+        assert set_now.rate == 20.0f32 + i.to_f32()
+        assert set_old.rate == 12.0f32 + i.to_f32()
+    }
+
+    // Verify LastEmitterColor hit/miss transitions directly, including strings > 16 bytes.
+    let cache = LastEmitterColor {}
+    assert cache.hit("#e08040") is .None
+    let c1 = cache.resolve("#e08040")
+    assert c1 == emitter_color("#e08040")
+    assert cache.hit("#e08040") == .Some(c1)
+    assert cache.hit("#204060") is .None
+    let c2 = cache.resolve("#204060")
+    assert c2 == emitter_color("#204060")
+    assert cache.hit("#204060") == .Some(c2)
+    assert cache.hit("#e08040") is .None
+    let long_c = cache.resolve("very-long-invalid-color-string")
+    assert long_c == [1.0f32, 1.0f32, 1.0f32]
+    assert cache.hit("#204060") == .Some(c2)
+}
