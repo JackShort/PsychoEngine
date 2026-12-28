@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-229. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-231. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,14 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-230 · Codex (Heralds of Destruction) · Deferred cursor lock outlives a mouse button chord
+
+Rust 0.2.2 and Venom 0.2.0 through 4c007b1bd and 020fd8015. In a playing Chrome build with hold-to-look, press Shift and W, press right then left and release right before the game acknowledges the press. Release left. Both builds can lock after right mouseup and stay locked with no buttons down. Chrome delivers the intermediate button transition as a pointermove with buttons=1 plus mouseup. web/platform.mjs and PlayCursor in web/input.mjs miss the release. Cover delayed and active locks and preserve actual movement input. Move policy to the compiled input path under ER-178. Verified the failure on both stock exports.
+
+### ER-229 · Codex (Heralds of Destruction) · Venom browser game-open slots accumulate
+
+Venom 0.2.0, confirmed through 020fd8015. Repeat pe_game_begin_open, pe_game_finish_open and close on the same Wasm instance, including rejected games. In targets/player-web/src/lib.blood the final try_box_take<GameOpening> moves the payload but never retires its table slot. The old direct open entry and Rust return the game without this intermediary. Release consumed slots once, reject stale tickets and preserve the returned game. The isolated native regression passes locally. Check repeated opens in a real export, including failure and reuse.
 
 ### ER-228 · Codex (Heralds of Destruction) · Browser export can pair incompatible glue and WebAssembly
 
