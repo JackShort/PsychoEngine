@@ -331,7 +331,6 @@ priv fn shell_records(q: std.json.Value) -> std.json.Value {
         let order = Vec.new<u64>()
         for i in 0u64..items.len() {
             order.push(i)
-            if foreign { continue }
             let j = i
             let when = tracked_number(items[i],"date")
             while j>0u64 && tracked_number(items[order[j-1u64]],"date") < when {
@@ -401,6 +400,41 @@ priv fn shell_status(q: std.json.Value) -> std.json.Value {
     out.push("autosave",tv_bool(playing && !ended && tracked_number(q,"tick")-tracked_number(q,"last") >= 1800.0))
     out.finish()
 }
+// Stale replies finish their host work but cannot retire an input edge.
+priv fn shell_receipt(q: std.json.Value) -> std.json.Value {
+    if tracked_number(q,"sequence") != tracked_number(q,"expected") { return .Null }
+    let current = tracked_number(q,"run") == tracked_number(q,"owner") && !tracked_flag(q,"busy")
+    let phase = tracked_string(q,"phase")
+    let playing = phase == "playing"
+    let commit = current && playing && tracked_flag(q,"input") && tracked_number(q,"elapsed")>0.0 &&
+        tracked_number(q,"tick")>tracked_number(q,"last")
+    let out = std.json.object()
+    out.push("current",tv_bool(current))
+    out.push("release",tv_bool(commit && tracked_flag(q,"neutral")))
+    out.push("commit",tv_bool(commit && !tracked_flag(q,"neutral")))
+    out.push("trace",tv_bool(commit && (tracked_flag(q,"changed") || tracked_flag(q,"held"))))
+    out.push("first",tv_bool(current && phase == "loading"))
+    out.push("draw",tv_bool(current && (playing || phase == "replay")))
+    out.finish()
+}
+priv fn shell_controller(q: std.json.Value) -> std.json.Value {
+    let command = tracked_string(q,"menu")
+    let cycle = tracked_number(q,"cycle")
+    let adjust = tracked_number(q,"adjust")
+    let action = if command == "activate" {
+        if tracked_flag(q,"interactive") { "click" } else { "accept" }
+    } else if command != "" { command }
+      else if cycle != 0.0 { "cycle" }
+      else if adjust == 0.0 { "" }
+      else if tracked_flag(q,"range") { if adjust < 0.0 { "lower" } else { "raise" } }
+      else if tracked_flag(q,"select") { "select" }
+      else { "cycle" }
+    let out = std.json.object()
+    out.push("action",tv_str(action))
+    out.push("direction",tv_num(if cycle != 0.0 { cycle } else { adjust }))
+    out.finish()
+}
+
 fn arcade_shell(q: std.json.Value) -> std.json.Value {
     let out = std.json.object()
     match tracked_string(q,"request") {
@@ -416,6 +450,13 @@ fn arcade_shell(q: std.json.Value) -> std.json.Value {
         "records" => return shell_records(q)
         "foreign" => return shell_foreign(q)
         "status" => return shell_status(q)
+        "receipt" => return shell_receipt(q)
+        "controller" => return shell_controller(q)
+        "seeked" => {
+            if tracked_string(q,"id") != tracked_string(q,"pending") { return tv_str("") }
+            return tv_str(if tracked_number(q,"desired") != tracked_number(q,"tick") { "again" } else { "play" })
+        }
+        "return" => return tv_str(if tracked_string(q,"phase") == "paused" { "paused" } else { "menu" })
         "record" => {
             let ticks = tracked_number(q,"ticks",-1.0)
             return tv_bool(tracked_string(q,"simulation") == tracked_string(q,"expected") && ticks>=0.0 && std.f64.trunc(ticks)==ticks)

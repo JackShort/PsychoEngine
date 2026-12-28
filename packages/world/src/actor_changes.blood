@@ -43,6 +43,10 @@ pub struct ActorChange {
     /// Full script actor change fields (`origin/main:crates/world/src/arcade.rs::Change`).
     pub light_json: Option<str> = .None
     pub emitter_json: Option<str> = .None
+    // The numeric and general forms set the same script field. A later
+    // edit replaces the previous form, including with a different encoding.
+    light_lumens: Option<f32> = .None
+    emitter_rate: Option<f32> = .None
     pub animation_json: Option<str> = .None
     pub materials_json: Option<str> = .None
     pub mass: Option<f32> = .None
@@ -94,8 +98,10 @@ pub fn ActorChange.take_over(mut c: ActorChange, move later: ActorChange) {
     if later.impulse is .Some(v) { c.impulse = .Some(v) }
     if later.force is .Some(v) { c.force = .Some(v) }
     if later.torque is .Some(v) { c.torque = .Some(v) }
-    if later.light_json is .Some(v) { c.light_json = .Some(v.clone()) }
-    if later.emitter_json is .Some(v) { c.emitter_json = .Some(v.clone()) }
+    if later.light_json is .Some(v) { c.light_json = .Some(v.clone()); c.light_lumens = .None }
+    else if later.light_lumens is .Some(v) { c.light_lumens = .Some(v); c.light_json = .None }
+    if later.emitter_json is .Some(v) { c.emitter_json = .Some(v.clone()); c.emitter_rate = .None }
+    else if later.emitter_rate is .Some(v) { c.emitter_rate = .Some(v); c.emitter_json = .None }
     if later.animation_json is .Some(v) { c.animation_json = .Some(v.clone()) }
     if later.materials_json is .Some(v) { c.materials_json = .Some(v.clone()) }
     if later.mass is .Some(v) { c.mass = .Some(v) }
@@ -124,6 +130,8 @@ pub fn ActorChange.clone_change(c: ActorChange) -> ActorChange {
         impulse: c.impulse, force: c.force, torque: c.torque
         light_json: clone_opt_text(c.light_json)
         emitter_json: clone_opt_text(c.emitter_json)
+        light_lumens: c.light_lumens
+        emitter_rate: c.emitter_rate
         animation_json: clone_opt_text(c.animation_json)
         materials_json: clone_opt_text(c.materials_json)
         mass: c.mass, inertia: c.inertia, inertia_orientation: c.inertia_orientation
@@ -461,7 +469,23 @@ fn ActorPose.change(mut p: ActorPose, c: ActorChange) -> Result<(), str> {
         if !(v is .None) { p.layer_blend = .None }
     }
     if c.light_json is .Some(lj) { apply_light_edit_json(mut p, lj)? }
+    else if c.light_lumens is .Some(x) {
+        if p.light is .None { return .Err("missing Light component") }
+        if !std.f32.is_finite(x) || x < 0.0f32 { return .Err("light.lumens: light lumens out of range") }
+        if p.light is .Some(l) && l.source is .Some(_) {
+            // Inherited area lights also validate their source, radius and spot.
+            apply_light_edit_json(mut p, "{\"lumens\":${std.json.encode(x)}}")?
+        } else if p.light.take() is .Some(light) {
+            light.lumens = x
+            p.light = .Some(move light)
+        }
+    }
     if c.emitter_json is .Some(ej) { apply_emitter_edit_json(mut p, ej)? }
+    else if c.emitter_rate is .Some(x) {
+        if p.emitter is .None { return .Err("missing Emitter component") }
+        if !(x >= 0.0f32 && x <= 100000.0f32) { return .Err("emitter rate out of range") }
+        if p.emitter.take() is .Some(emitter) { emitter.rate = x; p.emitter = .Some(move emitter) }
+    }
     let rate = p.clip_rate()
     if c.animation_json is .Some(aj) { p.apply_animation_json(aj)? }
     // The clip that already runs goes on, a new one begins at its start

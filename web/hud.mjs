@@ -36,43 +36,38 @@ function statNode(){
   return {el,label,value,fill,track}
 }
 
-function path(c,x,y,r,shape,angle){
+// The engine supplies reusable unit paths. Only the canvas transform
+// and actual drawing depend on the host graphics context.
+function symbol(c,brushes,x,y,r,shape,tint,angle=0,focus=false){
+  const paths=brushes.paths
+  const path=Object.hasOwn(paths,shape)?paths[shape]:paths.diamond
+  const pen=focus?brushes.focus:brushes.normal
   c.save()
   c.translate(x,y)
   c.beginPath()
-  if(shape==='arrow'){
-    c.rotate(angle)
-    c.moveTo(r,0);c.lineTo(-r,r*.75);c.lineTo(-.45*r,0);c.lineTo(-r,-r*.75);c.closePath()
-  }else if(shape==='bracket'){
-    for(let i=0;i<4;i++){
-      c.moveTo(-.4*r,-r);c.lineTo(-r,-r);c.lineTo(-r,-.4*r)
-      c.rotate(Math.PI/2)
+  if(path.turn)c.rotate(angle)
+  if(path.arc)c.arc(0,0,r*path.arc,0,Math.PI*2)
+  else{
+    const {points,copies=1}=path
+    for(let i=0;i<copies;i++){
+      c.moveTo(points[0][0]*r,points[0][1]*r)
+      for(let j=1;j<points.length;j++)c.lineTo(points[j][0]*r,points[j][1]*r)
+      if(path.closed)c.closePath()
+      if(copies>1)c.rotate(2*Math.PI/copies)
     }
-  }else if(shape==='cross'){
-    for(let i=0;i<4;i++){
-      c.moveTo(.4*r,0);c.lineTo(r,0)
-      c.rotate(Math.PI/2)
-    }
-  }else if(shape==='dot'||shape==='ring'){
-    c.arc(0,0,shape==='dot'?r*.32:r,0,Math.PI*2)
-  }else{
-    c.moveTo(0,-r);c.lineTo(-r,0);c.lineTo(0,r);c.lineTo(r,0);c.closePath()
   }
   c.restore()
-}
-function symbol(c,x,y,r,shape,tint,angle=0,focus=false){
-  path(c,x,y,r,shape,angle)
-  c.lineWidth=focus?4.6:3.8
-  c.strokeStyle='rgba(2,8,13,.76)'
+  c.lineWidth=pen.outline
+  c.strokeStyle=brushes.shadow
   c.stroke()
-  if(shape==='dot'||shape==='arrow'){
+  if(path.fill){
     c.fillStyle=tint;c.fill()
   }else{
-    c.lineWidth=focus?2.4:1.55
+    c.lineWidth=pen.stroke
     c.strokeStyle=tint;c.stroke()
   }
-  if(shape==='bracket'||shape==='ring'){
-    c.beginPath();c.arc(x,y,1.5,0,Math.PI*2);c.fillStyle=tint;c.fill()
+  if(path.center){
+    c.beginPath();c.arc(x,y,brushes.center,0,Math.PI*2);c.fillStyle=tint;c.fill()
   }
 }
 
@@ -80,6 +75,7 @@ export class Display {
   constructor(ui,prefs,input){
     this.ui=ui
     this.palette=theme(ui)
+    this.brushes=plan('brushes',{})
     this.prefs=prefs
     this.input=input
     this.ctx=$('marks').getContext('2d')
@@ -229,17 +225,17 @@ export class Display {
     })
     for(const {record,tint,focus} of view.marks){
       const {x,y,radius,shape,angle,label,rect}=record
-      symbol(c,x,y,radius,shape,tint,angle,focus)
+      symbol(c,this.brushes,x,y,radius,shape,tint,angle,focus)
       this.projected.push(record)
       if(!rect)continue
       const {left,top,width:w,height:h}=rect
       c.fillStyle=view.background
-      c.beginPath();c.roundRect(left,top,w,h,3);c.fill()
-      c.fillStyle='#fff'
-      c.fillText(label,left+w/2,top+h/2,w-10)
+      c.beginPath();c.roundRect(left,top,w,h,this.brushes.corner);c.fill()
+      c.fillStyle=this.brushes.ink
+      c.fillText(label,left+w/2,top+h/2,w-this.brushes.padding)
     }
     const dot=view.reticle
-    if(dot)symbol(c,dot.x,dot.y,dot.radius,dot.shape,dot.tint)
+    if(dot)symbol(c,this.brushes,dot.x,dot.y,dot.radius,dot.shape,dot.tint)
   }
   inspect(){
     return {stats:this.rows,markers:this.projected,crosshair:this.crosshair,prompt:this.prompt,meter:this.meter,

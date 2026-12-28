@@ -222,18 +222,25 @@ export class PlayerInput {
     }
   }
   menuPad({menu,cycle,adjust}){
+    if(!menu&&!cycle&&!adjust)return
     const el=document.activeElement
-    if(menu==='activate')return el?.matches('button,input,a')?el.click():this.api.accept()
-    if(menu)return this.api[menu]()
-    if(cycle)return selectMenu(cycle)
-    if(!adjust)return
-    if(el?.matches('input[type=range]')){
-      adjust<0?el.stepDown():el.stepUp()
-      el.dispatchEvent(new Event('input',{bubbles:true}))
-    }else if(el?.matches('select')){
-      el.selectedIndex=this.decide('navigate',{index:el.selectedIndex,direction:adjust,count:el.length})
-      el.dispatchEvent(new Event('change',{bubbles:true}))
-    }else selectMenu(adjust)
+    const {action,direction}=this.decide('shell',{
+      request:'controller',menu,cycle,adjust,interactive:!!el?.matches('button,input,a'),
+      range:!!el?.matches('input[type=range]'),select:!!el?.matches('select'),
+    })
+    switch(action){
+      case 'click':el.click();break
+      case 'accept':case 'back':case 'pause':this.api[action]();break
+      case 'cycle':selectMenu(direction);break
+      case 'lower':case 'raise':
+        if(action==='lower')el.stepDown();else el.stepUp()
+        el.dispatchEvent(new Event('input',{bubbles:true}))
+        break
+      case 'select':
+        el.selectedIndex=this.decide('navigate',{index:el.selectedIndex,direction,count:el.length})
+        el.dispatchEvent(new Event('change',{bubbles:true}))
+        break
+    }
   }
   poll(){
     let pads
