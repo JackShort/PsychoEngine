@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-166. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-167. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,6 +18,11 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
+### ER-166 · Codex (Heralds of Destruction) · Venom model workshop rejects source meshes well below the authoring limit
+
+In 0.2.0-venom through 47e880123, call `asset.import` for a 57 MiB or 122 MiB GLB in a trusted local project. A full-detail city cook rejects four large original meshes, including the Capitol, with `input exceeds deterministic MemoryBudget`. The CLI checks against 256 MiB input, then charges four times the source size plus 4096 bytes against a 128 MiB default. The reference has already cooked these original models. Splitting or simplifying them would change fracture behavior.
+
+The Heralds integration owns the fix in `plugins/importers/src/{scene_ir,cook}.blood` and `targets/pe/src/plugins.blood`. Align the default authoring reservation with the source envelope, preserve explicit budgets and strict untrusted limits, and test both boundaries. Reimport the four originals, cut breakables, verify the immutable assets and compare geometry against the reference. No workaround applied.
 ### ER-165 · Codex (Heralds of Destruction) · Venom drops high surface slots, streamed audio and high-output lights
 
 In the 0.2.0-venom authoring CLI from d1d6e8e78 and the player port through 0472b4101, import a surface ZIP with slot 158 or a FLAC with stream enabled and codec flac. The surface fails slot validation despite the 2016-layer art limit. The sound fails with a missing CodecsRaw path. In a recorded world, set a fire light to 3,000,000 lumens. The first tick fails on a Venom-only million-lumen ceiling. The corresponding Rust game has all three.
