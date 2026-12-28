@@ -83,6 +83,8 @@ const RULES:&[(&str,&str,&str)]=&[
  ("emitter.bounds","Use a supported emitter kind, valid hex color, and a finite non-negative particle rate.","component.Emitter"),
  ("decal.bounds","Give each size axis 0.01–64 metres, an sRGB hex triplet, shape box or disc, and opacity, edge and roughness within 0–1.","component.Decal"),
  ("decal.capacity","A scene may have any number of decals, and a script may keep 2048 more at once. A frame draws at most 4096. The scene's come first, those nearest to the camera when there are more, and then as many of the newest from script as still fit.","component.Decal"),
+ ("gas.invalid","Use a volume asset from fluid.bake with volumeEdge. Set nonnegative speed, density and fire values up to 256, turbulence in [0, 1] and two fade durations in seconds.","component.Gas"),
+ ("gas.driver","For an independent playback clock set actorClock and add a Driver. Otherwise Gas plays on scene time.","component.Gas"),
  ("bendVolume.bounds","Give each size axis 0.05–16 metres, rotation a unit quaternion, edge 0.01–4 metres, strength 0–1, flex 0.01–1 and easeIn and easeOut 0–10 seconds.","component.BendVolume"),
  ("bendVolume.capacity","A level holds at most 4096 foliage bend volumes, authored and scripted together, and the 64 most important ones are drawn. Remove one, or move one from script with bends.set.","component.BendVolume"),
  ("clearing.bounds","Give areas 1 to 32 rectangles with a size of 0.05–1000 metres and a center within ±1000 metres of the entity.","component.Clearing"),
@@ -149,6 +151,7 @@ pub static INDEX: LazyLock<Vec<Value>>=LazyLock::new(||{
             row["class"]=schema["class"].clone();
             row["defaults"]=match *name{
                 "Body"=>json!(world::Body::default()),"Driver"=>json!(world::Driver::default()),
+                "Gas"=>json!(world::gas::Gas::default()),
                 "Transform"=>json!(world::Transform::default()),_=>Value::Null
             };
             row["rules"]=json!(RULES.iter().filter(|(_,_,related)|row["name"]==*related).map(|(k,_,_)|format!("rule.{k}")).collect::<Vec<_>>());
@@ -224,6 +227,16 @@ pub fn describe(name:&str)->Result<Value>{
 #[cfg(test)]
 mod tests{
     /// Texts for authors state limits that are constants somewhere else.
+    #[test]
+    fn describe_gas_matches_the_playback_fields(){
+        let entry=super::describe("component.Gas").unwrap();
+        let fields=entry["inputSchema"]["properties"].as_object().unwrap();
+        let defaults=entry["defaults"].as_object().unwrap();
+        assert_eq!(fields.len(),defaults.len());
+        for key in defaults.keys(){ assert!(fields.contains_key(key),"{key}"); }
+        assert_eq!(entry["inputSchema"]["required"][0],"asset");
+        assert_eq!(entry["rules"].as_array().unwrap().len(),2);
+    }
     #[test]
     fn texts_state_the_limits_of_the_code(){
         let decals=include_str!("../../render/src/decals.rs").split_once("pub const MAX: usize = ").unwrap().1.split_once(';').unwrap().0.parse().unwrap();

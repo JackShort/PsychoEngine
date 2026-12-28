@@ -22,6 +22,9 @@ pub mod mesh;
 pub mod order;
 pub mod recipe;
 pub mod volume;
+pub mod resample;
+#[cfg(feature = "author")]
+pub mod sequence;
 
 #[cfg(feature = "worker")]
 pub mod gpu;

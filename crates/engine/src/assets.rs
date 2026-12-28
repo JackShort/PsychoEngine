@@ -9,7 +9,7 @@ use serde_json::{Value,json};
 
 const MAX_FILE: u64 = world::budgets::DEFAULT_ASSET_MAX_FILE_BYTES;
 pub fn users(p:&Project,id:&str)->Vec<String>{
-    let mut out=p.scene.entities.iter().filter(|e|e.components.prop.as_ref().and_then(|v|v.asset.as_deref())==Some(id)||e.components.visual.as_ref().is_some_and(|v|v.uses(id))).map(|e|e.id.clone()).collect::<Vec<_>>();
+    let mut out=p.scene.entities.iter().filter(|e|e.components.prop.as_ref().and_then(|v|v.asset.as_deref())==Some(id)||e.components.visual.as_ref().is_some_and(|v|v.uses(id))||e.components.gas.as_ref().is_some_and(|g|g.asset==id)).map(|e|e.id.clone()).collect::<Vec<_>>();
     // A spot light shaped by a photometric or projected profile.
     out.extend(p.scene.entities.iter().filter(|e|e.components.light.as_ref().and_then(|l|l.profile.as_ref()).is_some_and(|q|q.asset==id)).map(|e|format!("light:{}",e.id)));
     // The same in a prefab that a streamed world stamps while it runs: the
@@ -95,7 +95,8 @@ pub fn validate(p:&Project)->Result<()>{
     for(k,asset)in &p.assets{
         id(k)?;
         ensure!(asset.bytes>0&&(asset.bytes as u64)<=ab.max_file_bytes&&asset.digest.len()==64&&asset.digest.bytes().all(|b|b.is_ascii_hexdigit()),"invalid source metadata for {k}");
-        ensure!(matches!(asset.format.as_str(),"glb"|"gltf"|"png"|"ttf"|"otf"|"glyphs"|"svg"|"wav"|"sky"|"surface"|"prototype"|"model"|"profile"|"light"),"unsupported format {}",asset.format);
+        ensure!(matches!(asset.format.as_str(),"glb"|"gltf"|"png"|"ttf"|"otf"|"glyphs"|"svg"|"wav"|"sky"|"surface"|"prototype"|"model"|"profile"|"light"|"volume"),"unsupported format {}",asset.format);
+        if asset.format=="volume"{ensure!(asset.bytes<=art::scene::MAX_GAS_CLIP_BYTES,"volume asset {k} exceeds 24 MiB")}
         ensure!(asset.source==source_name(&asset.digest,&asset.format),"asset {k} has a noncanonical source path");
         ensure!(!asset.license.trim().is_empty()&&asset.license.len()<=4096&&!asset.author.trim().is_empty()&&asset.author.len()<=256,"enter an author and license for {k}");
         if asset.format=="wav"{ensure!(world::valid_id(asset.settings.text("cue")?),"audio requires a cue event")}
@@ -120,6 +121,9 @@ pub fn validate(p:&Project)->Result<()>{
         budget=budget.saturating_add(asset.bytes as u64);
     }
     for e in &p.scene.entities{
+        if let Some(g)=&e.components.gas{
+            ensure!(p.assets.get(&g.asset).is_some_and(|a|a.format=="volume"),"{}.Gas needs volume asset {}",e.id,g.asset);
+        }
         if let Some(prop)=e.components.prop.as_ref(){
             if let Some(key)=&prop.asset{ensure!(prop.kind=="mesh"&&p.assets.get(key).is_some_and(|v|matches!(v.format.as_str(),"png"|"glb"|"gltf"|"prototype")),"Prop.asset needs a mesh or PNG on a mesh prop")}
         }
@@ -319,7 +323,7 @@ pub fn meshes(base:&Path,p:&Project)->Result<BTreeMap<String,Mesh>>{
     let vertex_limit=p.budgets().geometry.vertices;
     let mut out=BTreeMap::new();let mut vertices=0usize;
     for(k,v)in &p.assets{
-        if matches!(v.format.as_str(),"wav"|"sky"|"surface"|"model"|"profile"|"light"){continue}
+        if matches!(v.format.as_str(),"wav"|"sky"|"surface"|"model"|"profile"|"light"|"volume"){continue}
         if v.format!="prototype"&&!p.scene.entities.iter().any(|e|e.components.prop.as_ref().and_then(|p|p.asset.as_deref())==Some(k.as_str())){continue}
         let b=bytes(base,v)?;
         if v.format=="prototype"{

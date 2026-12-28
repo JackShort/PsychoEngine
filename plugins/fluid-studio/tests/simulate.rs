@@ -398,7 +398,14 @@ fn a_film_drawn_in_passing_is_the_run_that_was_kept() {
     let film = |name: &str, passing: bool| -> Vec<Vec<f32>> {
         let here = folder.join(name);
         std::fs::create_dir_all(&here).unwrap();
-        let order = Order { doc: doc(BLAST), run: here.join("run"), keep: vec![], shots: shots.clone(), passing };
+        let source = doc(BLAST);
+        let mut settings = pe_fluid_studio::resample::Settings::new(24, &source.look, source.air);
+        settings.heat = Some([500., 1400.]);
+        settings.follow = true;
+        let lattice = Some(pe_fluid_studio::order::Lattice {
+            frames: vec![8, 24], bounds: ([-2., 0., -2.], [2., 4., 2.]), settings,
+        });
+        let order = Order { doc: source, run: here.join("run"), keep: vec![], shots: shots.clone(), lattice, passing };
         std::fs::write(here.join("order.json"), serde_json::to_vec(&order).unwrap()).unwrap();
         let mut kept = usize::MAX;
         worker::work(gpu, &here, &mut |w| {
@@ -413,6 +420,15 @@ fn a_film_drawn_in_passing_is_the_run_that_was_kept() {
         (0..shots.len()).map(read).collect()
     };
     let (kept, passed) = (film("kept", false), film("passed", true));
+    // A replay should give exactly the same focused grids as sampling the cached frames.
+    // The worker must write both even if the retained volume cache is empty.
+    for number in [8, 24] {
+        let file = pe_fluid_studio::order::sample(number);
+        let grid = |name: &str| std::fs::read(folder.join(name).join(&file)).unwrap();
+        let reference = grid("kept");
+        assert!(reference.len() >= 24 * 24 * 24 * 12 && reference[24..].iter().any(|&b| b != 0));
+        assert!(reference == grid("passed"), "lattice at frame {number}");
+    }
     let _ = std::fs::remove_dir_all(&folder);
     // Equal says no to a number that is none.
     assert!(kept == passed && kept.iter().all(|p| p.len() == 96 * 96 * 4));
@@ -471,7 +487,7 @@ fn pictures(gpu: &Gpu, source: &str, frames: &[u32], channel: Channel) -> Vec<Ve
     let doc = doc(source);
     let camera = |f: u32| Camera { azimuth: 0., elevation: 0., zoom: 1., at: Some([doc.wind[0] * f as f32 / doc.fps, 0., 0.]), span: Some([1.6, 1.6]), hide: false, right: false, width: 128, height: 128 };
     let shots: Vec<Shot> = frames.iter().map(|f| Shot { frame: *f, channel, camera: camera(*f) }).collect();
-    let order = Order { doc: doc.clone(), run: folder.join("run"), keep: vec![], shots, passing: true };
+    let order = Order { doc: doc.clone(), run: folder.join("run"), keep: vec![], shots, lattice: None, passing: true };
     std::fs::write(folder.join("order.json"), serde_json::to_vec(&order).unwrap()).unwrap();
     worker::work(gpu, &folder, &mut |_| Ok(())).unwrap();
     let read = |i| std::fs::read(folder.join(Order::picture(i))).unwrap().as_chunks::<2>().0.iter().map(|b| f16::from_le_bytes(*b).to_f32()).collect();

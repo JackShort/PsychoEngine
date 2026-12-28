@@ -94,6 +94,25 @@ A film is one picture that turns with the camera. It cannot show the gas from ab
 
 `fluid.export` writes such a film as `dist/<name>.png` for other programs, with its grid, timing and channels in a JSON file beside it. The light of its fire is in `dist/<name>-fire.png` with its own colors, and the motion between its pictures in `dist/<name>-motion.png`, if it has them.
 
+## Smoke and fire the camera can enter
+
+Use a volume for an effect the camera can enter. Add `volumeEdge` to `fluid.bake` to get an animated three-dimensional asset and a `Gas` component.
+
+    fluid.build  id: "stack" source: …
+    fluid.bake   id: "stack" entity: "column" position: [2, 0, -3] volumeEdge: 32 frames: 48
+
+- The volume stays in recipe space. Its origin sits at the entity position. The camera can move around it and walls cut through it at their actual depth.
+- Choose 24, 32 or 48 samples per side, including a one-cell transparent rim. Each frame costs `4 × volumeEdge³` bytes unpacked. All instances of a clip share its texture. The limit per clip is 32 MiB unpacked and 24 MiB packed. Start with 32 and reserve 48 for close views.
+- Use `heatRange: [600, 1725]` for an ember-to-white ramp at these temperatures above ambient in kelvin. Omit it to use the recipe's fire curve. `holdFrom: 2` on a complete one-shot holds solver pose 2 for earlier samples and keeps the simulation's full clock. Loops close at the end of their period.
+- `Gas.density` and `Gas.fire` scale smoke extinction and radiance. `turbulence: 0` disables the finer moving detail. Use a `speed` multiplier and an `offset` in seconds to change playback, or `actorClock: true` to use the actor's seconds. The two `fade` values are times at the start and end of a one-shot.
+- Volume playback uses the scene sun, lights and atmosphere. Place a light separately to illuminate the surroundings. The film options `size`, `view`, `light` and `hide` don't apply to volumes.
+
+An ordinary film is useful for hundreds of tiny distant fires. Use separate asset names to bake both representations of one fluid. To check a transition, keep time, camera, exposure and simulation identical and examine the first flash, the darkening cloud, nearby walls and the interior. Avoid adding two full-strength copies of the same flame.
+
+The Studio worker can replay the solver and stream small sampled grids to the bake. It only needs the current source volume in memory. A shared calibration across frames preserves the intensity of a dying plume. Moving crops keep the initial flash detailed in a long one-shot. The player reconstructs both adjacent poses in the common coordinate system before blending. It estimates fine motion once from the clip. This is recorded gas and doesn't run the fluid solver on the player's machine.
+
+The real-time renderer integrates the gas along view rays up to solid depth, using local illumination and sky self-shadowing. It uses the local fog up to the plume. Several transparent surfaces crossing one pixel use a single opacity-weighted depth. Overlapping clips are sorted per instance. Strongly interleaved smoke and glass can therefore differ from a joint volume solve. `fluid.export` continues to write films.
+
 ## How it works
 
 Space is divided into bricks of 8 × 8 × 8 cells. Only bricks with gas in them, and those around it, take memory. They wake ahead of the gas and are given back behind it. There is no limit to their number but `memory`, 4 GiB unless the recipe says otherwise. When that is not enough, the run ends before the frame that did not fit and `limited` says at which moment and what it would have needed. Nothing is left out of a frame without a word.

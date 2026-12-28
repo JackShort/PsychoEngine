@@ -444,6 +444,7 @@ fn merge_components_onto(base: &mut Components, overlay: &Components) {
     if overlay.camera.is_some() { base.camera = overlay.camera.clone(); }
     if overlay.render_target.is_some() { base.render_target = overlay.render_target.clone(); }
     if overlay.emitter.is_some() { base.emitter = overlay.emitter.clone(); }
+    if overlay.gas.is_some() { base.gas = overlay.gas.clone(); }
     if overlay.decal.is_some() { base.decal = overlay.decal.clone(); }
     if overlay.bend_volume.is_some() { base.bend_volume = overlay.bend_volume.clone(); }
     if overlay.clearing.is_some() { base.clearing = overlay.clearing.clone(); }
@@ -744,6 +745,8 @@ pub struct Components {
     pub render_target:Option<RenderTarget>,
     #[serde(skip_serializing_if="Option::is_none")]
     pub emitter:Option<Emitter>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub gas:Option<crate::gas::Gas>,
     #[serde(skip_serializing_if="Option::is_none")]
     pub decal:Option<Decal>,
     #[serde(rename="BendVolume",default,skip_serializing_if="Option::is_none")]
@@ -1171,6 +1174,10 @@ impl Project {
                 );
             }
             if let Some(v)=&c.visual{if let Err(message)=v.validate(self){check(false,"visual.invalid",id,&message)}}
+            if let Some(gas)=&c.gas{
+                if let Err(message)=gas.check(self){check(false,"gas.invalid",id,&message)}
+                if gas.actor_clock && c.driver.is_none(){check(false,"gas.driver",id,"Gas.actorClock requires Driver")}
+            }
             if let Some(driver)=&c.driver{
                 check(self.game.play.as_ref().is_some_and(|s|s.sdk.is_some())||(driver.pool.is_none()&&driver.bindings.is_empty()&&driver.components.is_empty()),"sdk.required",id,"Actor bindings and pools need a play.sdk contract");
             }

@@ -11,7 +11,7 @@ pub fn rule(r:&str)->Value{
     };
     json!({"rule":r,"explanation":text})
 }
-pub const COMPONENTS:&[&str]=&["Transform","Driver","Body","Visual","Prop","Collider","Light","Camera","RenderTarget","Emitter","Decal","BendVolume","Clearing","Policy","Spot","Custom"];
+pub const COMPONENTS:&[&str]=&["Transform","Driver","Body","Visual","Prop","Collider","Light","Camera","RenderTarget","Emitter","Gas","Decal","BendVolume","Clearing","Policy","Spot","Custom"];
 
 /// The one part of `game.play` that a player touches directly.
 fn controls()->Value{
@@ -185,6 +185,16 @@ pub fn component(name:&str)->Result<Value>{
             "texture":{"type":"string","description":"surface asset painted through the box: colour, opacity, normal, roughness and metalness"},
             "metallic":range(0.,1.,"replaces the surface metalness"),"normal":range(0.,2.,"strength of the texture's normal map, default 1"),
             "emission":range(0.,128.,"light given off as a multiple of the colour, default 0"),"emissive":{"type":"string","description":"surface asset whose colour the decal gives off"}}),json!(["size","color"])),
+        "Gas"=>("presentation",json!({
+            "asset":{"type":"string","minLength":1,"description":"Animated volume from fluid.bake with volumeEdge"},
+            "actorClock":{"type":"boolean","default":false,"description":"Use the Driver clock in place of scene seconds"},
+            "offset":range(-3600.,3600.,"Clip time offset in seconds"),
+            "speed":range(0.,256.,"Playback speed, default 1"),
+            "density":range(0.,256.,"Optical thickness multiplier, default 1"),
+            "fire":range(0.,256.,"Emitted light multiplier, default 1"),
+            "turbulence":range(0.,1.,"Motion detail, zero preserves the sampled grid"),
+            "fade":{"type":"array","minItems":2,"maxItems":2,"items":range(0.,3600.,"seconds"),"description":"Fade in and out in clip time. Ignored on loops."}
+        }),json!(["asset"])),
         "BendVolume"=>("presentation",json!({
             "size":{"type":"array","minItems":3,"maxItems":3,"items":range(0.05,16.,"metres: width, height above the underside and length of the box whose leaves are pressed. Make the height reach the tallest leaves.")},
             "offset":{"type":"array","minItems":3,"maxItems":3,"items":range(-100.,100.,"metres"),"description":"Centre of the underside in the entity's space, default [0,0,0]. The transform's scale is not applied."},

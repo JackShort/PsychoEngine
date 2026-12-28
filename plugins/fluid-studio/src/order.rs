@@ -24,6 +24,19 @@ pub struct Order {
     /// for a film of more frames than there is room for.
     #[serde(default)]
     pub passing: bool,
+    /// Filter frames while the solver holds them, without retaining sparse
+    /// velocity, advection and pressure data for the whole run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lattice: Option<Lattice>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Lattice {
+    pub frames: Vec<u32>,
+    pub bounds: Range,
+    pub settings: crate::resample::Settings,
+}
+pub fn sample(frame: u32) -> String {
+    format!("{frame:05}.lattice")
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Shot {
@@ -41,6 +54,9 @@ impl Order {
     pub fn frames(&self) -> Vec<u32> {
         let shown = if self.passing { &[][..] } else { &self.shots };
         let mut out: Vec<u32> = shown.iter().map(|s| s.frame).chain(self.keep.iter().copied()).collect();
+        if !self.passing && let Some(grid) = &self.lattice {
+            out.extend_from_slice(&grid.frames);
+        }
         out.sort_unstable();
         out.dedup();
         out

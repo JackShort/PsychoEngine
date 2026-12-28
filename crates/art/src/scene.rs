@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use world::Project;
 
 pub mod foundation;
+mod gas;
+pub use gas::{GasClip, MAX_GAS_BYTES, MAX_GAS_CLIP_BYTES};
 /// The first word of a page.
 const MAGIC:u32=0x41525431;
 
@@ -16,6 +18,8 @@ pub const MAX_PROXIES:usize=262_144;
 #[derive(Default)]
 pub struct Geometry{
     pub mesh:Mesh,pub clusters:Vec<Cluster>,pub visuals:crate::visual::Stream,
+    /// One packed volume per referenced asset, on page zero only.
+    pub gas:BTreeMap<String,Vec<u8>>,
 }
 #[repr(C)]
 #[derive(Clone,Copy,Default,Pod,Zeroable,Debug)]
@@ -227,6 +231,8 @@ pub struct Page{
  /// The other files of the foundation, in the order of their names. What is said of its models
  /// counts them, while the digest and the bytes are those of `foundation.mesh`.
  #[serde(default,skip_serializing_if="Vec::is_empty")]pub parts:Vec<foundation::Part>,
+ /// The trailing clips of this file, in asset ID order, before any parts.
+ #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub gas:BTreeMap<String,GasClip>,
 }
 
 impl Page{
@@ -278,7 +284,7 @@ impl Geometry{
         let mut out=*c;out.coarse[0]+=offset;out
     }))
  }
- pub fn size(&self)->usize{self.mesh.verts.len()*VERTEX_BYTES+self.mesh.indices.len()*4+self.clusters.len()*std::mem::size_of::<Cluster>()+self.visuals.byte_len()}
+ pub fn size(&self)->usize{self.mesh.verts.len()*VERTEX_BYTES+self.mesh.indices.len()*4+self.clusters.len()*std::mem::size_of::<Cluster>()+self.visuals.byte_len()+self.gas.values().map(Vec::len).sum::<usize>()}
  /// The number of the page is only in the list. In the file it would change with
  /// every page more or less in the models before it, and the file with it.
  pub fn encode(&self,id:u32,name:&str,priority:u32)->(Page,Vec<u8>){
@@ -289,7 +295,8 @@ impl Geometry{
     buf.extend_from_slice(bytemuck::cast_slice(&self.mesh.indices));
     buf.extend_from_slice(bytemuck::cast_slice(&self.clusters));
     self.visuals.write(&mut buf);
-    let page=Page{id,name:name.into(),visual_vertices:self.visuals.vertices.len()as u32,visual_indices:self.visuals.indices.len()as u32,visual_blocks:self.visuals.blocks()as u32,digest:world::digest(&buf),vertex_count:header[2],index_count:header[3],cluster_count:header[4],sphere:self.mesh.bounds(),bytes:buf.len(),priority,parts:vec![]};
+    let gas=self.write_gas(&mut buf);
+    let page=Page{id,name:name.into(),visual_vertices:self.visuals.vertices.len()as u32,visual_indices:self.visuals.indices.len()as u32,visual_blocks:self.visuals.blocks()as u32,digest:world::digest(&buf),vertex_count:header[2],index_count:header[3],cluster_count:header[4],sphere:self.mesh.bounds(),bytes:buf.len(),priority,parts:vec![],gas};
     (page,buf)
  }
  pub fn decode(page:&Page,bytes:&[u8])->Result<Self,String>{
@@ -306,7 +313,7 @@ impl Geometry{
         let mut v=vec![T::zeroed();count as usize];
         bytemuck::cast_slice_mut::<T,u8>(&mut v).copy_from_slice(data);*input=rest;Ok(v)
     }
-    let files=bytes.len().checked_sub(page.parts.iter().map(|p|p.bytes).sum());
+    let files=page.parts.iter().try_fold(bytes.len(),|left,p|left.checked_sub(p.bytes));
     let (bytes,parts)=bytes.split_at_checked(page.bytes).filter(|_|files==Some(page.bytes)).ok_or_else(||format!("invalid geometry page {}",page.id))?;
     if world::digest(bytes)!=page.digest{return Err(format!("invalid geometry page {}",page.id))}
     let mut cursor=bytes;
@@ -316,6 +323,7 @@ impl Geometry{
     let verts=list::<Vertex>(&mut cursor,header[2])?;
     let indices=list::<u32>(&mut cursor,header[3])?;
     let clusters=list::<Cluster>(&mut cursor,header[4])?;
+    let gas=page.read_gas(&mut cursor)?;
     let mut visuals=if page.parts.is_empty(){crate::visual::Stream::packed_for(cursor,native)?}else{foundation::whole(page,cursor,parts,native)?};
     drop(all);
     visuals.finish(native)?;
@@ -328,7 +336,7 @@ impl Geometry{
             pair[0].coarse[0]+pair[0].fallback_indices()>pair[1].coarse[0])){
         return Err("invalid art ranges".into())
     }
-    Ok(Self{mesh:Mesh{verts,indices,..Default::default()},clusters,visuals})
+    Ok(Self{mesh:Mesh{verts,indices,..Default::default()},clusters,visuals,gas})
  }
 }
 /// The world pose an entity is authored with. The way up to the root is a list

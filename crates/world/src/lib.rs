@@ -47,6 +47,7 @@ pub mod graphics;
 #[cfg(feature = "compiler")]
 mod lost_stores;
 pub mod particles;
+pub mod gas;
 pub mod illumination;
 pub mod light_profile;
 pub mod reflections;

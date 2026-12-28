@@ -30,6 +30,8 @@ use serde_json::{Value, json};
 use std::io::Cursor;
 use world::{Asset, Project};
 
+#[path="volume_bake.rs"]
+mod volume;
 pub const OP: &str = "fluid.bake";
 /// Edges that a transparent surface may have.
 pub const EDGES: [u32; 3] = [2048, 1024, 512];
@@ -56,7 +58,8 @@ pub fn bake(db: &Db, s: &Session, a: &Value) -> Result<Value> {
     wait_for(db, s, a, &done, json!({"asset":target(a)?}))
 }
 fn target(a: &Value) -> Result<String> {
-    Ok(error::id(&a.opt("as").map_or_else(|| format!("{}-film", a.text("id").unwrap_or_default()), str::to_owned))?.to_owned())
+    let suffix=if volume::edge(a)?.is_some(){"volume"}else{"film"};
+    Ok(error::id(&a.opt("as").map_or_else(|| format!("{}-{suffix}", a.text("id").unwrap_or_default()), str::to_owned))?.to_owned())
 }
 
 /// What a request asks for, checked.
@@ -79,7 +82,9 @@ struct Wish {
 impl Wish {
     fn new(p: &Project, a: &Value) -> Result<Self> {
         let asset = target(a)?;
-        if p.assets.get(&asset).is_some_and(|x| x.format != "surface") {
+        let volume=volume::edge(a)?;
+        let format=if volume.is_some(){"volume"}else{"surface"};
+        if p.assets.get(&asset).is_some_and(|x| x.format != format) {
             return fault("id_taken", &format!("`{asset}` is another asset of this project."), json!({"fix":format!("as: \"{asset}-sheet\"")}));
         }
         let (azimuth, elevation) = match a.get("view") {
@@ -92,7 +97,10 @@ impl Wish {
         ensure!(frames.is_none_or(|n| (4..=256).contains(&n)), "frames must be 4 to 256");
         let ease = a.get("ease").map_or(Some(1.), Value::as_f64).filter(|e| (1. ..=8.).contains(e));
         let Some(ease) = ease else { return fault("bad_ease", "`ease` is a number from 1 to 8, as an emitter has it.", json!({"fix":"ease: 1.5"})) };
-        let bytes = a.int("maxBytes", BYTES)?;
+        let bytes = a.int("maxBytes", if volume.is_some(){world::gas::MAX_PACKED as u32}else{BYTES})?;
+        if let Some(n)=volume {
+            ensure!(frames.is_none_or(|k| k as usize * 4 * (n as usize).pow(3) <= world::gas::MAX_RAW), "reduce frames or volumeEdge to stay within 32 MiB");
+        }
         ensure!(bytes >= 16 << 10, "maxBytes must be at least 16384");
         let entity = a.opt("entity").map(|e| error::id(e).map(str::to_owned)).transpose()?;
         let position = a.get("position").map(|v| serde_json::from_value::<[f32; 3]>(v.clone())).transpose()?;
@@ -116,7 +124,10 @@ pub fn job(db: &Db, s: &Session, a: &Value, watch: tool::Watch) -> Result<Value>
     let wish = Wish::new(&p, a)?;
     let place = tool::place(db, &doc)?;
     let run = tool::run(db, &place, &doc, watch)?;
-    let Some(plan) = lens::plan(&doc, &run, wish.azimuth, wish.elevation, wish.frames, wish.ease) else { return empty() };
+    let Some(plan) = lens::plan(&doc, &run, wish.azimuth, wish.elevation, wish.frames.or(volume::edge(a)?.map(|_|64)), wish.ease) else { return empty() };
+    if let Some(edge)=volume::edge(a)? {
+        return volume::job(db,s,a,&place,&doc,&run,&plan,&wish,edge,watch)
+    }
     // Kept beside the run, so that another size or name simulates nothing.
     let key = key(&doc, &plan, &wish)?;
     let kept = place.beside(&format!("{key}.film"), || {

@@ -180,7 +180,19 @@ pub fn cook_lit(project:&Project,meshes:&BTreeMap<String,Mesh>,models:BTreeMap<S
  }
  index.lights=emissive_lights;
  index.lights.extend(regular_lights);
+ let mut gas_bytes=0;
  for (i,e) in project.scene.entities.iter().enumerate(){
+    if let Some(g)=&e.components.gas && !base.gas.contains_key(&g.asset){
+       let id=&g.asset;
+       let asset=project.assets.get(id).filter(|a|a.format=="volume").ok_or_else(||format!("{} needs volume asset {id}",e.id))?;
+       if !world::valid_id(id)||!(1..=MAX_GAS_CLIP_BYTES).contains(&asset.bytes){return Err(format!("invalid gas clip {id}"))}
+       gas_bytes+=asset.bytes;
+       if gas_bytes>MAX_GAS_BYTES{return Err("gas clips exceed 64 MiB per foundation".into())}
+       let load=source.ok_or("the foundation needs a source for its gas clips")?;
+       let bytes=load(asset).map_err(|e|format!("gas clip {id}: {e}"))?;
+       if bytes.len()!=asset.bytes{return Err(format!("gas clip size mismatch for {id}"))}
+       base.gas.insert(id.clone(),bytes);
+    }
     let id=2000+i as u32;
     let mut m=entity_matrix(project,e);
     index.labels.insert(id,e.id.clone());
@@ -693,6 +705,24 @@ fn rock(m:&mut Mesh,detail:bool,d:&mut Dice){
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]fn two_emitters_share_one_resident_clip(){
+    let mut project=world::fixtures::example();
+    project.assets.clear();
+    let data=vec![7u8,8,9];
+    project.assets.insert("clip".into(),serde_json::from_value(serde_json::json!({
+        "digest":world::digest(&data),"format":"volume","source":"fixture","license":"original","bytes":data.len()
+    })).unwrap());
+    project.scene.entities=(0..2).map(|i|world::Entity{
+        id:format!("emitter{i}"),name:"gas".into(),parent:None,tags:vec![],
+        components:world::Components{gas:Some(serde_json::from_value(serde_json::json!({"asset":"clip"})).unwrap()),..Default::default()}
+    }).collect();
+    let calls=std::cell::Cell::new(0);
+    let load=|_:&world::Asset|{calls.set(calls.get()+1);Ok(data.clone())};
+    let made=cook_with_surfaces(&project,&BTreeMap::new(),BTreeMap::new(),Some(&load),usize::MAX,&crate::work::Bare).unwrap();
+    assert_eq!(calls.get(),1);
+    let read=Geometry::decode(&made.index.pages[0],&made.foundation()).unwrap();
+    assert_eq!(read.gas,BTreeMap::from([("clip".to_owned(),data)]));
+ }
  #[test]fn small_replacements_keep_their_whole_silhouette_with_a_bounded_resident_budget(){
     let mut project=world::fixtures::example();
     project.assets.clear();

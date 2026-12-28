@@ -54,6 +54,15 @@ pub fn work(gpu: &Gpu, folder: &Path, say: &mut dyn FnMut(&Word) -> Res<()>) -> 
     let range = run.range.unwrap_or(([-0.5, 0., -0.5], [0.5, 1., 0.5]));
     let mut easel = Easel { gpu, painter: Painter::new(gpu)?, order: &order, folder, range, tops: vec![0.; order.shots.len()], done: 0 };
     let mut shown: Vec<u32> = order.shots.iter().map(|s| s.frame).filter(|f| *f < end(&run)).collect();
+    if let Some(request) = &order.lattice {
+        crate::resample::Grid::fit(request.bounds, request.settings)?;
+        let bytes = (request.settings.edge as u64).pow(3) * 4 * request.frames.len() as u64;
+        if request.frames.is_empty() || request.frames.len() > 512 || bytes > 32 << 20
+            || request.frames.iter().any(|&n| n >= end(&run) || n > order.doc.frames()) {
+            return Err("invalid volume frame selection".into());
+        }
+        shown.extend_from_slice(&request.frames);
+    }
     shown.sort_unstable();
     shown.dedup();
     if order.passing && shown.iter().any(|f| !run.kept.contains(f)) {
@@ -92,6 +101,10 @@ struct Easel<'a> {
 impl Easel<'_> {
     /// Every shot of one frame.
     fn paint(&mut self, frame: u32, volume: &Volume, say: &mut dyn FnMut(&Word) -> Res<()>) -> Res<()> {
+        if let Some(request) = self.order.lattice.as_ref().filter(|v| v.frames.contains(&frame)) {
+            let grid = crate::resample::Grid::fit(request.bounds, request.settings)?;
+            grid.capture(volume)?.write(&self.folder.join(order::sample(frame)))?;
+        }
         let mut lit: Vec<(Lamps, Scene)> = vec![];
         for (i, Shot { camera, channel, .. }) in self.order.shots.iter().enumerate().filter(|(_, s)| s.frame == frame) {
             say(&Word::Drawing { done: self.done, of: self.order.shots.len() })?;

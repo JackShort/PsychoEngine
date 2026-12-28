@@ -10,7 +10,7 @@ use serde_json::{json,Value};
 pub(crate) fn fixed_signature(m:&Manifest,base:&[u8])->String{
     let geometry=world::digest(&base[..Geometry::fixed_bytes(base).unwrap_or(base.len())]);
     let pages=m.pages.iter().filter(|p|p.id>0&&p.id<32).collect::<Vec<_>>();
-    world::fingerprint(&(m.version,geometry,pages,&m.prototypes,&m.prototype_hierarchy,&m.proxies,&m.lights,&m.labels))
+    world::fingerprint(&(m.version,geometry,pages,m.pages.first().map(|p|&p.gas),&m.prototypes,&m.prototype_hierarchy,&m.proxies,&m.lights,&m.labels))
 }
 
 /// Maximum static box proxies admitted in a scenery manifest.
@@ -34,6 +34,7 @@ pub(crate) struct StaticShadowCluster{
 }
 
 pub struct Resources{
+ pub(crate) gas:Option<crate::render::gas::Volumes>,
  pub native:bool,
  pub fixed_signature:String,pub model_generation:u32,
  pub manifest:Manifest,pub visuals:Option<crate::visual::Visuals>,pub instances:crate::instances::Instances,
@@ -79,6 +80,7 @@ impl Resources{
     let fixed_signature=fixed_signature(&manifest,&base);
     let mut g=Geometry::decode_for(&manifest.pages[0],base,native)?;
     art::refinement::validate_prototypes(&manifest,&g)?;
+    let gas=crate::render::gas::Volumes::new(d,q,p,std::mem::take(&mut g.gas))?;
     // Traced geometry comes from the same resident pages. The compact profile has none.
     let scenery_trace=crate::traced::scenery(&g,&manifest.traced,if compact{0}else{crate::traced::SCENERY_ROWS});
     let visuals=crate::visual::Visuals::new(d,q,p,&manifest,std::mem::take(&mut g.visuals),if compact{0}else{crate::traced::VISUAL_ROWS},budgets,sims)?;
@@ -136,8 +138,8 @@ impl Resources{
     let sorted=empty(d,"compact visible indices",B::STORAGE|B::INDEX|B::COPY_SRC,max_indices*4);
     let commands=empty(d,"indexed indirect commands and counters",B::STORAGE|B::INDIRECT|B::COPY_DST|B::COPY_SRC,48+16*g.clusters.len().max(1));
     let bytes=[&fixed,&source,&shadow,&clusters,&sorted,&commands,&instances.buffer].iter().map(|b|b.size()as usize).sum::<usize>()
-        +instances.cuts.as_ref().map_or(0,|v|v.bytes);
-    Ok(Self{native,fixed_signature,model_generation:0,manifest,visuals,instances,scenery_trace,fixed,source,shadow,shadow_count,shadow_clusters,sorted,commands,clusters,
+        +instances.cuts.as_ref().map_or(0,|v|v.bytes)+gas.as_ref().map_or(0,|v|v.bytes);
+    Ok(Self{native,gas,fixed_signature,model_generation:0,manifest,visuals,instances,scenery_trace,fixed,source,shadow,shadow_count,shadow_clusters,sorted,commands,clusters,
        ranges:g.clusters,resident:BTreeSet::from([0]),requests:vec![],released:vec![],vertex_count,index_count,bytes,pending:0,max_extent:0.,checks:0,misses:0,peak_error:0.})
  }
  /// Models count as they are now. Fine cloth, hair and instance lists add buffers while the game runs.

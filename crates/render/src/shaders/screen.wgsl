@@ -1784,8 +1784,10 @@ fn aloft(uv:vec2f)->Aloft{
         covered=max(covered,max(max(hidden.x,hidden.y),max(hidden.z,hidden.w)));
         clear=min(clear,min(min(through.x,through.y),min(through.z,through.w)));
     }
-    if covered==0.&&1.-clear<.004{return NOTHING_ALOFT;}
     var layer=textureSampleLevel(particle_layer,interpolate_color,uv,0.);
+    // A flame can emit light without carrying soot. No opacity to divide by.
+    if 1.-layer.a<.004&&any(layer.rgb>vec3f(.004)){return Aloft(layer,1.);}
+    if covered==0.&&1.-clear<.004{return NOTHING_ALOFT;}
     if covered==0.{return Aloft(layer,1.);}
     // Means over three by three texels, whose weights reach zero where those change.
     // The one most open texel instead showed as squares when upscaled.

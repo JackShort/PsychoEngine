@@ -130,6 +130,7 @@ impl Graph{
     }
     fn components(&mut self,p:&Project,key:&str,c:&world::Components){
         if let Some(id)=c.prop.as_ref().and_then(|v|v.asset.as_ref()){self.edge(key,&asset(id),"Prop.asset")}
+        if let Some(g)=&c.gas{self.edge(key,&asset(&g.asset),"Gas.asset")}
         if let Some(v)=&c.visual{
             for name in p.assets.keys().filter(|n|v.uses(n)){self.edge(key,&asset(name),"Visual model or material")}
             for name in p.materials.keys().filter(|n|v.uses(n)){self.edge(key,&format!("material:{name}"),"Visual material")}
@@ -270,6 +271,12 @@ fn attach_build(&mut self,db:&Db,p:&Project,id:&str)->Result<()>{
         ensure!(pack::sha(&bytes)==scene_meta["sha256"],"sealed scenery index was changed");
         let s:Value=serde_json::from_slice(&bytes)?;
         let base=&c("scenery/foundation.mesh");
+        if let Some(clips)=s["pages"][0]["gas"].as_object(){
+            for id in clips.keys(){
+                self.edge(base,&asset(id),"resident gas clip");
+                self.edge(&c("scenery.json"),&asset(id),"gas clip size and digest");
+            }
+        }
         let mut slots:Map<u64,Set<String>>=Map::new();
         for mat in members(&s["materials"]){
             let key=mat.text("id")?.split('/').next().unwrap();

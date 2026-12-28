@@ -76,13 +76,13 @@ pub fn run(db: &Db, place: &Place, doc: &Doc, watch: Watch) -> Result<Run> {
     if let Some(run) = place.known() {
         return Ok(run);
     }
-    Ok(ask(db, place, Order { doc: doc.clone(), run: place.run.clone(), keep: vec![], shots: vec![], passing: false }, watch)?.1)
+    Ok(ask(db, place, Order { doc: doc.clone(), run: place.run.clone(), keep: vec![], shots: vec![], lattice: None, passing: false }, watch)?.1)
 }
 /// The numbers of a film's shots, four `f16` a pixel, drawn while a second
 /// simulation passes them.
 pub fn film(db: &Db, place: &Place, doc: &Doc, shots: Vec<Shot>, watch: Watch) -> Result<Vec<Vec<u8>>> {
     let sizes: Vec<usize> = shots.iter().map(|s| (s.camera.width * s.camera.height * 8) as usize).collect();
-    let (folder, _, _) = ask(db, place, Order { doc: doc.clone(), run: place.run.clone(), keep: vec![], shots, passing: true }, watch)?;
+    let (folder, _, _) = ask(db, place, Order { doc: doc.clone(), run: place.run.clone(), keep: vec![], shots, lattice: None, passing: true }, watch)?;
     let mut out = vec![];
     for (i, size) in sizes.iter().enumerate() {
         let pixels = fs::read(folder.0.join(Order::picture(i))).context("the tool left out a picture")?;
@@ -119,8 +119,22 @@ fn ask(db: &Db, place: &Place, order: Order, watch: Watch) -> Result<(Folder, Ru
     let (run, tops) = hear(&place.player, &folder.0, watch)?;
     Ok((folder, run, tops))
 }
+/// The solver writes filtered voxels into the temporary order folder. Keep
+/// its lifetime through the exposure and packing passes and drop it on error.
+pub(super) fn lattice(db: &Db, place: &Place, doc: &Doc, take: &crate::sequence::Sequence<'_>, watch: Watch) -> Result<world::gas::Clip> {
+    let request = crate::order::Lattice { frames: take.frames.to_vec(), bounds: take.bounds, settings: take.settings };
+    let order = Order { doc: doc.clone(), run: place.run.clone(), keep: vec![], shots: vec![], passing: true, lattice: Some(request) };
+    let (folder, _, _) = ask(db, place, order, watch)?;
+    take.filtered(&folder.0, |i,n| {
+        if i % 4 == 0 || i == n {
+            watch(&json!({"stage":"volume","done":i,"total":n})).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }).map_err(anyhow::Error::msg)
+}
+
 pub fn work(db: &Db, place: &Place, doc: &Doc, keep: Vec<u32>, shots: Vec<Shot>, watch: Watch) -> Result<Drawn> {
-    let (folder, run, tops) = ask(db, place, Order { doc: doc.clone(), run: place.run.clone(), keep, shots: shots.clone(), passing: false }, watch)?;
+    let (folder, run, tops) = ask(db, place, Order { doc: doc.clone(), run: place.run.clone(), keep, shots: shots.clone(), lattice: None, passing: false }, watch)?;
     let mut pictures = vec![];
     for (i, shot) in shots.iter().enumerate() {
         if !run.kept.contains(&shot.frame) {

@@ -4,6 +4,8 @@ use serde_json::{Value, json};
 use world::shading::{Family, Shading};
 
 const SIZE: [u32; 2] = [480, 360];
+#[path="gas_tests.rs"]
+mod volume_tests;
 
 #[derive(Default)]
 pub(crate) struct Room {
@@ -24,6 +26,7 @@ pub(crate) struct Room {
     /// Metres that both models move in a tick.
     pub(crate) speed: f32,
     compact: bool,
+    gas: Option<Vec<u8>>,
 }
 impl Room {
     /// One piece of boxes, each given by its middle and its half size.
@@ -69,7 +72,12 @@ impl Room {
     /// At a size, and under a sky of its own.
     pub(crate) fn open_in(mut self, size: [u32; 2], environment: Option<Value>) -> (Game, Renderer) {
         let panes = self.panes.map(|(first, casts)| (self.pieces.split_off(first), casts));
-        let geometry = art::scene::Geometry { visuals: self.stream, ..Default::default() };
+        let mut geometry = art::scene::Geometry { visuals: self.stream, ..Default::default() };
+        let volume = self.gas.map(|data| {
+            let asset = json!({"format":"volume","digest":world::digest(&data),"source":"smoke.volume","license":"fixture","bytes":data.len()});
+            geometry.gas.insert("smoke".into(), data);
+            asset
+        });
         let (page, base) = geometry.encode(0, "base.bin", 0);
         let mut manifest = art::scene::Manifest { version: 1, ..Default::default() };
         manifest.pages.push(page);
@@ -92,6 +100,10 @@ impl Room {
             {"id":"room","name":"Room","components":{"Transform":{"translation":[0,0,0]},"Visual":{"kind":"model","asset":"room","castsShadow":!self.shadowless}}}
         ]);
         let list = entities.as_array_mut().unwrap();
+        if let Some(asset) = volume {
+            project.assets.insert("smoke".into(), serde_json::from_value(asset).unwrap());
+            list.push(json!({"id":"plume","name":"Plume","components":{"Transform":{},"Gas":{"asset":"smoke"}}}));
+        }
         if let Some((pieces, casts)) = panes {
             manifest.visuals.models.push(art::visual::Model { source: "panes".into(), pieces, ..Default::default() });
             manifest.visuals.slots.push(1);

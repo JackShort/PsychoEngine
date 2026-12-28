@@ -442,7 +442,12 @@ pub(super) fn component_hashes(p: &Project) -> Result<ComponentHashes> {
     // and dynamic light intensity/color/spot changes so those edits take the zero-cook fast path.
     let prop_ids = prop_ancestors(p);
     let mut prop_assets = BTreeSet::new();
+    let mut gas = BTreeMap::new();
     for e in &p.scene.entities {
+        if let Some(g) = &e.components.gas {
+            let source = p.assets.get(&g.asset).map(|a| (&a.format, &a.digest, a.bytes));
+            gas.insert(e.id.as_str(), (g, source));
+        }
         if let Some(asset) = e.components.prop.as_ref().and_then(|v| v.asset.as_deref()) {
             prop_assets.insert(asset);
         }
@@ -511,6 +516,14 @@ pub(super) fn component_hashes(p: &Project) -> Result<ComponentHashes> {
         level_cfg,
         streamed.then_some(&p.scene.prefabs),
     ))?;
+
+    // Rebinding two live emitters can leave the set of resident clips
+    // unchanged. Keep the binding and source together in the cook key.
+    let fixed_scenery = if gas.is_empty() {
+        fixed_scenery
+    } else {
+        sha_json(&(&fixed_scenery, gas))?
+    };
 
     // 2. Visuals: entity visuals / animated models / actors + referenced model/actor asset hashes.
     let visual_entities: Vec<_> = p
@@ -1550,6 +1563,46 @@ mod tests {
                 settings: json!({"slot": slot, "flags": art::material::MODEL}),
             },
         );
+        Ok(())
+    }
+
+    #[test]
+    fn only_referenced_gas_sources_and_their_bindings_change_the_cook() -> Result<()> {
+        let mut p = project::template("blank")?;
+        p.scene.entities.clear();
+        let initial = component_hashes(&p)?;
+        for id in ["smoke", "steam"] {
+            let digest = world::digest(id.as_bytes());
+            p.assets.insert(id.into(), world::Asset {
+                source: assets::source_name(&digest, "volume"),
+                digest, format: "volume".into(), bytes: id.len(), license: "MIT".into(),
+                author: "fixture".into(), distribute: true, settings: json!({}),
+            });
+        }
+        assert_eq!(component_hashes(&p)?.cook_key, initial.cook_key);
+        for (index, asset) in ["smoke", "steam"].into_iter().enumerate() {
+            p.scene.entities.push(world::Entity {
+                id: format!("emitter{index}"), name: "gas".into(), parent: None, tags: vec![],
+                components: world::Components {
+                    gas: Some(serde_json::from_value(json!({"asset": asset}))?),
+                    ..Default::default()
+                },
+            });
+        }
+        assets::validate(&p)?;
+        assert_eq!(assets::users(&p, "smoke"), ["emitter0"]);
+        let first = component_hashes(&p)?;
+        p.scene.entities[0].components.gas.as_mut().unwrap().asset = "steam".into();
+        p.scene.entities[1].components.gas.as_mut().unwrap().asset = "smoke".into();
+        let swapped = component_hashes(&p)?;
+        assert_ne!(first.fixed_scenery, swapped.fixed_scenery);
+        assert_ne!(first.cook_key, swapped.cook_key);
+        let asset = p.assets.get_mut("steam").unwrap();
+        asset.digest = world::digest(b"other");
+        asset.source = assets::source_name(&asset.digest, "volume");
+        assert_ne!(swapped.cook_key, component_hashes(&p)?.cook_key);
+        p.assets.remove("steam");
+        assert!(assets::validate(&p).is_err());
         Ok(())
     }
 

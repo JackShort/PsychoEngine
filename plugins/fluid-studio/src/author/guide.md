@@ -143,6 +143,19 @@ turbulence({ strength: 2, scale: 0.25, speed: 2 })
 
 ## games
 
+Use a volume for an effect the camera can enter. Add `volumeEdge` to `fluid.bake` to get an animated three-dimensional asset and a `Gas` component.
+
+    fluid.build  id: "stack" source: …
+    fluid.bake   id: "stack" entity: "column" position: [2, 0, -3] volumeEdge: 32 frames: 48
+
+- The volume stays in recipe space. Its origin sits at the entity position. The camera can move around it and walls cut through it at their actual depth.
+- Choose 24, 32 or 48 samples per side, including a one-cell transparent rim. Each frame costs `4 × volumeEdge³` bytes unpacked. All instances of a clip share its texture. The limit per clip is 32 MiB unpacked and 24 MiB packed. Start with 32 and reserve 48 for close views.
+- Use `heatRange: [600, 1725]` for an ember-to-white ramp at these temperatures above ambient in kelvin. Omit it to use the recipe's fire curve. `holdFrom: 2` on a complete one-shot holds solver pose 2 for earlier samples and keeps the simulation's full clock. Loops close at the end of their period.
+- `Gas.density` and `Gas.fire` scale smoke extinction and radiance. `turbulence: 0` disables the finer moving detail. Use a `speed` multiplier and an `offset` in seconds to change playback, or `actorClock: true` to use the actor's seconds. The two `fade` values are times at the start and end of a one-shot.
+- Volume playback uses the scene sun, lights and atmosphere. Place a light separately to illuminate the surroundings. The film options `size`, `view`, `light` and `hide` don't apply to volumes.
+
+### Films
+
 `fluid.bake` films a simulated fluid and gives the game a sheet of pictures and an emitter that plays them on a particle. The scene lights the smoke, and the fire glows by itself.
 
     fluid.build  id: "campfire" source: …

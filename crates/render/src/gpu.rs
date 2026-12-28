@@ -220,7 +220,8 @@ pub fn raster_with_constants_timed(d:&Device,module:&ShaderModule,vs:&str,fs:Opt
 }
 fn raster_now(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool,constants:&[(&str,f64)])->w::RenderPipeline{
  let shadow=matches!(vs,"terrain_near"|"terrain_far"|"visual_near"|"visual_far");let sky=fs==Some("sky");
- let layer=fs==Some("dust_layer");let particles=layer||fs==Some("dust");
+ let gas=matches!(fs,Some("gas_scene"|"gas_layer"));
+ let layer=matches!(fs,Some("dust_layer"|"gas_layer"));let particles=layer||fs==Some("dust")||gas;
  let depth_only=fs==Some("solid_depth");
  let vis_resolve=fs==Some("vis_resolve");
  let custom_resolve=fs==Some("custom_resolve");
@@ -253,7 +254,7 @@ fn raster_now(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F
      // The second target gathers the opacity that things in front hide.
      let sum=w::BlendComponent{src_factor:w::BlendFactor::One,dst_factor:w::BlendFactor::One,operation:w::BlendOperation::Add};
      let gather=w::BlendComponent{src_factor:w::BlendFactor::OneMinusDst,dst_factor:w::BlendFactor::One,operation:w::BlendOperation::Add};
-     Some(w::ColorTargetState{format,blend:blend.then_some(if haze{w::BlendState{color:sum,alpha:sum}}else if hides{w::BlendState{color:gather,alpha:gather}}else if share{w::BlendState{alpha,..w::BlendState::ALPHA_BLENDING}}else{w::BlendState::ALPHA_BLENDING}),
+     Some(w::ColorTargetState{format,blend:blend.then_some(if haze{w::BlendState{color:sum,alpha:sum}}else if hides{w::BlendState{color:gather,alpha:gather}}else if gas{w::BlendState{alpha,..w::BlendState::PREMULTIPLIED_ALPHA_BLENDING}}else if share{w::BlendState{alpha,..w::BlendState::ALPHA_BLENDING}}else{w::BlendState::ALPHA_BLENDING}),
         write_mask:if !writes{w::ColorWrites::empty()}else if blend&&!share&&!haze{w::ColorWrites::RED|w::ColorWrites::GREEN|w::ColorWrites::BLUE}else{w::ColorWrites::ALL}})
  }).collect();
  d.create_render_pipeline(&w::RenderPipelineDescriptor{label:Some(if vs=="fullscreen"{fs.unwrap_or(vs)}else{vs}),layout:None,

@@ -323,8 +323,22 @@ pub(crate) fn cook_scope_with(p:&Project,level:Option<&str>,looks:Option<&world:
     crate::surfaces::leaf_clusters::apply(root,p,&mut meshes,&mut visuals.materials)?;
     let placed=p.scene.entities.len()-looks.map_or(0,|l|l.visuals.len());
     let light=if looks.is_none(){crate::baked_light::plan(p,level,root)?}else{None};
+    // The foundation asks once per referenced volume. Validate one clip at
+    // a time here and retain only its packed source for art and the player.
+    let gas_bytes=std::cell::Cell::new(0usize);
+    let source=|asset:&world::Asset|->Result<Vec<u8>,String>{
+        let data=crate::assets::bytes(root,asset).map_err(|e|e.to_string())?;
+        if asset.format=="volume"{
+            let bytes=world::gas::Clip::decode(&data)?.voxels.len();
+            if bytes>32<<20{return Err("gas clip exceeds 32 MiB unpacked".into())}
+            let total=gas_bytes.get()+bytes;
+            if total>96<<20{return Err("gas clips exceed 96 MiB unpacked per foundation".into())}
+            gas_bytes.set(total);
+        }
+        Ok(data)
+    };
     let mut cooked=art::props::cook_lit(p,&meshes,visuals.models,
-        Some(&|asset|crate::assets::bytes(root,asset).map_err(|e|e.to_string())),placed,&crate::shelf::Parts::of(root),light.as_ref().map(|l|&l.ask)).map_err(anyhow::Error::msg)?;
+        Some(&source),placed,&crate::shelf::Parts::of(root),light.as_ref().map(|l|&l.ask)).map_err(anyhow::Error::msg)?;
     match light.map(|l|l.kept){
         Some(Some(kept))=>{cooked.lay(&kept).map_err(anyhow::Error::msg)?;}
         Some(None)=>{

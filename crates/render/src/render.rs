@@ -16,6 +16,7 @@ mod film_history;
 #[path="custom_pipelines.rs"]mod custom_pipelines;
 #[path="frame_graph.rs"]mod frame_graph;
 use frame_graph::{Journal,Pass};
+#[path="gas.rs"]pub(crate) mod gas;
 #[path="medium.rs"]mod medium;
 #[path="local_shadow.rs"]mod local_shadow;
 #[path="distant_shadow.rs"]mod distant_shadow;
@@ -342,8 +343,9 @@ impl ParticleLayer{
  }
  fn images(&self)->[&Image;4]{[&self.image,&self.hidden,&self.open[0],&self.open[1]]}
  /// Draw this frame's particles, once the scene is finished.
- fn draw(&self,e:&mut w::CommandEncoder,d:&Device,p:&Programs,r:&Persistent,groups:Option<&ParticleGroups>,i:usize){
-    let (Some(groups),Some(layer_pipe))=(groups,p.particles.layer_pipeline(d,r.fx.look(p.detail)))else{return};
+ fn draw(&self,e:&mut w::CommandEncoder,d:&Device,p:&Programs,r:&Persistent,groups:Option<&ParticleGroups>,i:usize,volumes:Option<&gas::Draw<'_>>){
+    let dust=groups.filter(|_|r.fx.airborne()).and_then(|g|Some((g,p.particles.layer_pipeline(d,r.fx.look(p.detail))?)));
+    if volumes.is_none()&&dust.is_none(){return}
     let clear=|view,color|Some(w::RenderPassColorAttachment{view,depth_slice:None,resolve_target:None,
         ops:w::Operations{load:w::LoadOp::Clear(color),store:w::StoreOp::Store}});
     if self.idle.take(){
@@ -352,8 +354,11 @@ impl ParticleLayer{
     }
     let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("particle layer"),
         color_attachments:&[clear(&self.image.view,w::Color::BLACK),clear(&self.hidden.view,w::Color::TRANSPARENT)],..Default::default()});
-    pass.set_pipeline(layer_pipe);pass.set_bind_group(0,&groups.layer,&[]);
-    r.fx.draw(&mut pass);
+    if let Some(gas)=volumes{gas.record(&mut pass);}
+    if let Some((groups,layer_pipe))=dust{
+        pass.set_pipeline(layer_pipe);pass.set_bind_group(0,&groups.layer,&[]);
+        r.fx.draw(&mut pass);
+    }
     self.drawn.set(true);
  }
  /// Lay the particles over the resolved `history[i]`. The result replaces the other
@@ -2146,7 +2151,7 @@ impl Renderer{
        let bytes=self.non_cache_bytes(Some(&mut allocations))+cache;
        allocations.push(json!({"id":"sunStaticCache","bytes":cache}));
        let mut report=json!({"forwardFeatures":self.program.forward.report(),"graphics":self.targets.custom.report(&self.program.graph,self.clock.as_ref()),
-          "atmosphere":{"optics":r.dome.optics_report(&f),"lighting":r.medium.report(&f,self.clock.as_ref()),"clouds":r.clouds.report(&f,&self.targets.clouds,&r.dome,self.clock.as_ref()),"volumes":f.air_counts[0],"snow":f.storm.x,"lightning":f.storm.y,"wetness":f.storm.z,"snowCover":f.storm.w},
+          "atmosphere":{"optics":r.dome.optics_report(&f),"lighting":r.medium.report(&f,self.clock.as_ref()),"clouds":r.clouds.report(&f,&self.targets.clouds,&r.dome,self.clock.as_ref()),"volumes":f.air_counts[0],"gas":r.world.gas.as_ref().map(|g|g.report()),"snow":f.storm.x,"lightning":f.storm.y,"wetness":f.storm.z,"snowCover":f.storm.w},
           "interface":self.overlay.as_ref().map(|r|{
               let mut info=r.report();if let Some((frame,ms))=self.clock.as_ref().and_then(|c|c.ui()){
                 info["timing"]=json!({"frame":frame,"gpu":ms,"unit":"ms","source":"timestamp-query"});
@@ -2605,6 +2610,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
       // The interface needs nothing of the picture, so it runs beside the models.
       let interface=self.overlay.as_mut().filter(|l|!offline&&!l.apart&&(tex.is_some()||late)&&self.ports.is_empty());
       let (queue,world,custom,boxes)=(&self.queue,&mut r.world,&mut r.custom_materials,camera.boxes.len());
+      if let Some(g)=&mut world.gas{g.prepare(queue,posed_state,view,origin.truncate(),camera.seconds,alpha,camera.debug==0&&camera.effects);}
       let (fx,materials,mut tiles)=(&mut r.fx,&mut r.materials,None);
       world::parallel::beside(move||{
           world.update(queue,sight,posed_state,ground,alpha,reset,camera.audit,boxes,Some(custom))},||{
@@ -2684,7 +2690,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
           self.targets.ensure_lens(&self.device,&self.program,&r.closing,&r.exposure);
           for sub in &mut self.subs{sub.ensure_lens(&self.device,&self.program,&r.closing);}
       }
-      if !offline&&self.quality.anti_aliasing.temporal()&&self.steady.fx.airborne(){
+      if !offline&&self.quality.anti_aliasing.temporal()&&(self.steady.fx.airborne()||self.steady.world.gas.as_ref().is_some_and(|g|g.active())){
           self.targets.ensure_particles(&self.device,&self.program,&self.steady.uniform,&self.steady.closing,&self.steady.exposure);
       }
       if !due_rtt.is_empty(){
@@ -2845,6 +2851,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
          let populated_mask=self.render_rtt_views(game,&camera,posed,&due_rtt,&base_frame,i,alpha,weather,cut,camera.debug==0&&camera.effects,camera.cluster_depth&&!offline,&mut journal);
          self.frame.rtt=[0,populated_mask,0,0];
          let r=&mut self.steady;
+         if let Some(g)=&mut r.world.gas{g.prepare(&self.queue,posed,view,origin.truncate(),camera.seconds,alpha,camera.debug==0&&camera.effects);}
          r.fx.prepare(&self.queue,posed,view,camera.seconds,alpha,weather.x,weather.z,self.frame.storm.x,camera.debug==0&&camera.effects,run.is_none());
          r.world.rewind(&self.queue);
          self.queue.write(&r.uniform,0,bytemuck::bytes_of(&*self.frame));
@@ -4335,6 +4342,7 @@ impl Renderer{
             journal.end(e);
         }
         let aloft=self.particle_layer(shown).is_some();
+        let volumes=gas::draw(&self.device,p,r,&v.depth,&v.water,&v.veil,aloft);
         {
             journal.add(Pass::Compose);
             journal.part(e,"atmosphere");
@@ -4345,6 +4353,7 @@ impl Renderer{
                 color_attachments:&[attach(&v.water.view,false)],..Default::default()});
             pass.set_pipeline(&p.compose);pass.set_bind_group(0,&v.compose[i],&[]);pass.set_bind_group(1,&v.compose_indirect,&[]);pass.draw(0..3,0..1);
             #[cfg(any(test,feature="path-tracer"))]if self.path.shown(){self.path.draw(&mut pass)}
+            if !aloft&&let Some(g)=&volumes{g.record(&mut pass);}
             if !aloft&&r.fx.airborne()&&let (Some(dust),Some(scene_pipe))=(v.dust.as_ref(),p.particles.scene_pipeline(&self.device,r.fx.look(p.detail))){
                 pass.set_pipeline(scene_pipe);pass.set_bind_group(0,&dust.scene,&[]);
                 r.fx.draw(&mut pass);
@@ -4364,7 +4373,7 @@ impl Renderer{
         journal.part(e,"screenPrograms");
         v.custom.record(&p.graph,e,&v.water,timer);
         journal.end(e);
-        if let Some(layer)=v.particles.as_ref().filter(|_|aloft){journal.add(Pass::ParticleLayer);journal.part(e,"particles");layer.draw(e,&self.device,p,r,v.dust.as_ref(),i);journal.end(e);}
+        if let Some(layer)=v.particles.as_ref().filter(|_|aloft){journal.add(Pass::ParticleLayer);journal.part(e,"particles");layer.draw(e,&self.device,p,r,v.dust.as_ref(),i,volumes.as_ref());journal.end(e);}
         self.reel.turn(&self.device,e);
     }else{
         self.record_viewmodel(e,i,&v.color.view,ids);
@@ -4375,7 +4384,7 @@ impl Renderer{
   }
   /// The particles in the air, if this picture draws them after it is resolved.
   fn particle_layer(&self,shown:bool)->Option<&ParticleLayer>{
-    self.targets.particles.as_ref().and_then(|v|v.wanted(shown&&self.quality.anti_aliasing.temporal()&&self.steady.fx.airborne()))
+    self.targets.particles.as_ref().and_then(|v|v.wanted(shown&&self.quality.anti_aliasing.temporal()&&(self.steady.fx.airborne()||self.steady.world.gas.as_ref().is_some_and(|g|g.active()))))
   }
   /// Take the glow from the last picture, if there is one that this one goes on from.
   /// See bloom.rs.

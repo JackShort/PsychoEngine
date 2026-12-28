@@ -383,9 +383,9 @@ fn commands() -> [CommandDef; 4] {
             domain: "fluid",
             grant: "stage",
             effect: "edit",
-            signature: "base id as? entity? position?:array light?:boolean view? hide?:boolean frames?:integer ease?:number size?:integer maxBytes?:integer waitMs?:integer background?:boolean requestKey",
-            result: "asset id revision sheet:object emitter:object light?:object place:array size:array bytes:integer graphicsBytes:integer sharpFrom:number notices:array previews:array thumbnails:array job? state?",
-            summary: "Turn a simulated fluid into a film that particles play in a game: a surface with its frames, lit by the scene, and an Emitter that fits it. Name an entity to put it there. The game holds nothing of the simulation. See guide fluid games.",
+            signature: "base id as? entity? position?:array light?:boolean view? hide?:boolean frames?:integer ease?:number size?:integer volumeEdge?:integer heatRange?:array holdFrom?:integer maxBytes?:integer waitMs?:integer background?:boolean requestKey",
+            result: "asset id revision sheet?:object emitter?:object volume?:object gas?:object light?:object place?:array size?:array bytes:integer graphicsBytes?:integer voxelBytes?:integer sharpFrom?:number notices?:array previews?:array thumbnails?:array job? state?",
+            summary: "Bake a simulation into a film and Emitter, or use volumeEdge (24, 32, 48) for an animated 3D volume and Gas component the camera can enter. Give an entity to place it. See guide fluid games.",
             handler: Arc::new(|ctx, args| {
                 let (db, s) = ctx.active_session()?;
                 bake::bake(db, s, args)

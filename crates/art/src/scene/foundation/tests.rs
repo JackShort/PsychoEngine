@@ -83,6 +83,67 @@ fn files_of_a_foundation_are_the_one_file_again() {
     }
 }
 #[test]
+fn gas_clips_follow_the_resident_stream_before_any_model_files() {
+    for models in [&CITY[..1], &CITY[..]] {
+        let original = files(models);
+        let old = serde_json::to_value(&original.0).unwrap();
+        assert!(old.get("gas").is_none());
+        let legacy: Page = serde_json::from_value(old).unwrap();
+        assert!(Geometry::decode(&legacy, &joined(&original)).unwrap().gas.is_empty());
+
+        let (visuals, shares) = scene(models);
+        let mut g = Geometry { visuals, ..Default::default() };
+        g.mesh.cuboid(crate::Vec3::ZERO, crate::Vec3::ONE, 0xabcdef);
+        g.gas.insert("steam".into(), vec![4, 5]);
+        g.gas.insert("dust".into(), vec![1, 2, 3]);
+        let expected = g.gas.clone();
+        let made = g.encode_foundation(&shares, |slot| format!("model-{slot}"));
+        assert_eq!(made.1.strip_prefix(&original.1[..]).unwrap(), [1, 2, 3, 4, 5]);
+        assert_eq!(made.2, original.2);
+        assert_eq!(made.0.parts, original.0.parts);
+        assert_eq!(made.0.bytes, made.1.len());
+        assert_eq!(made.0.digest, world::digest(&made.1));
+        let wire = serde_json::to_value(&made.0).unwrap();
+        assert_eq!(wire["gas"]["dust"]["bytes"], 3);
+        let page: Page = serde_json::from_value(wire).unwrap();
+        for native in [false, true] {
+            let read = Geometry::decode_for(&page, joined(&made), native).unwrap();
+            assert_eq!(read.gas, expected);
+            assert_eq!(raw(&read.visuals), raw(&scene(models).0));
+        }
+    }
+}
+
+#[test]
+fn invalid_gas_clip_ranges_and_digests_are_rejected() {
+    let mut g = Geometry::default();
+    g.gas.insert("dust".into(), vec![1, 2, 3]);
+    let (page, bytes) = g.encode(0, "foundation", 0);
+    assert!(Geometry::decode(&page, &bytes).is_ok());
+    let mut bad = page.clone();
+    bad.id = 1;
+    assert!(Geometry::decode(&bad, &bytes).is_err());
+    for n in [0, 2, 4, u32::MAX] {
+        let mut bad = page.clone();
+        bad.gas.get_mut("dust").unwrap().bytes = n;
+        assert!(Geometry::decode(&bad, &bytes).is_err());
+    }
+    let mut bad = page.clone();
+    for id in ["dust", "mist", "steam"] {
+        let mut clip = page.gas["dust"].clone();
+        clip.bytes = 24 << 20;
+        bad.gas.insert(id.into(), clip);
+    }
+    assert!(Geometry::decode(&bad, &bytes).err().unwrap().contains("64 MiB"));
+    let mut changed = bytes;
+    *changed.last_mut().unwrap() ^= 1;
+    assert!(Geometry::decode(&page, &changed).is_err());
+    let mut bad = page;
+    bad.digest = world::digest(&changed);
+    assert!(Geometry::decode(&bad, &changed).err().unwrap().contains("digest mismatch for dust"));
+}
+
+#[test]
 fn a_changed_model_leaves_the_files_of_the_others() {
     let before = files(&CITY);
     let mut models = CITY;

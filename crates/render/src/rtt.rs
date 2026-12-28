@@ -1086,7 +1086,10 @@ impl Renderer {
                     effects,
                     camera.film_run.is_none(),
                 );
-                if r.fx.airborne()
+                if let Some(g) = &mut r.world.gas {
+                    g.prepare(&self.queue, posed, rtt_view, f.origin.truncate(), camera.seconds, alpha, effects);
+                }
+                if (r.fx.airborne() || r.world.gas.as_ref().is_some_and(|g| g.active()))
                     && slot.particles.is_none()
                     && let Some(history) = &slot.history
                 {
@@ -1418,7 +1421,8 @@ impl Renderer {
         if f.cloud_ctrl[0] != 0 {
             slot.clouds.record(e, &p.clouds, cloud_idx, None);
         }
-        let layer = slot.particles.as_ref().and_then(|v| v.wanted(r.fx.airborne()));
+        let layer = slot.particles.as_ref().and_then(|v| v.wanted(r.fx.airborne() || r.world.gas.as_ref().is_some_and(|g| g.active())));
+        let volumes = gas::draw(&self.device, p, r, &slot.depth, &slot.water, &slot.veil, layer.is_some());
         {
             let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("rtt compose"),
@@ -1430,6 +1434,9 @@ impl Renderer {
             pass.set_bind_group(0, &slot.compose[probe_idx][cloud_idx], &[]);
             pass.set_bind_group(1, &slot.compose_indirect, &[]);
             pass.draw(0..3, 0..1);
+            if layer.is_none() && let Some(g) = &volumes {
+                g.record(&mut pass);
+            }
             if layer.is_none()
                 && r.fx.airborne()
                 && let (Some(dust), Some(scene_pipe)) =
@@ -1489,7 +1496,7 @@ impl Renderer {
             // What the player holds is not in the pictures of other cameras.
             quad(e, "rtt temporal", p.temporal.of(1., false), &taa[h], &history[h].view, None);
             let shown = layer.map_or(h, |layer| {
-                layer.draw(e, &self.device, p, r, slot.dust.as_ref(), h);
+                layer.draw(e, &self.device, p, r, slot.dust.as_ref(), h, volumes.as_ref());
                 if layer.drawn.take() { layer.lay(e, p, history, h) } else { h }
             });
             quad(
