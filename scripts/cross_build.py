@@ -129,10 +129,30 @@ def exclusive(lab):
         yield
 
 
+def resolve_venom_bin(venom):
+    if os.name == "nt" and not Path(venom).is_file() and Path(venom + ".exe").is_file():
+        return venom + ".exe"
+    return venom
+
+
+def posix_sh():
+    found = shutil.which("sh")
+    if found:
+        return found
+    if os.name == "nt":
+        for candidate in (
+            r"C:\Program Files\Git\bin\sh.exe",
+            r"C:\Program Files\Git\usr\bin\sh.exe",
+        ):
+            if Path(candidate).is_file():
+                return candidate
+    return "sh"
+
+
 def plan(args):
     triple, zig_arch = TARGETS[args.target]
     env = release_env.tool_environment(os.environ)
-    venom = env["VENOM_BIN"]
+    venom = resolve_venom_bin(env["VENOM_BIN"])
     store = env["BLOOD_STD_STORE"]
     require(Path(venom).is_file(), f"Venom compiler not found at VENOM_BIN={venom}")
     require(Path(store).is_dir(), f"Venom std-store not found at BLOOD_STD_STORE={store}")
@@ -165,7 +185,7 @@ def plan(args):
     if args.check:
         command = [venom, "check", "--all-errors", "--db", str(db_dir), pkg_dir]
     elif args.target == "wasm32":
-        command = ["sh", str(ROOT / "scripts/wasm.sh"), "web"]
+        command = [posix_sh(), str(ROOT / "scripts/wasm.sh"), "web"]
         artifact = ROOT / "target/client/player_bg.wasm"
     else:
         command = [
@@ -261,7 +281,7 @@ def build(args):
         if p["package"] in ("engine", "desktop") and not args.check and p.get("target") == p.get("host"):
             wgpu_script = ROOT / "scripts/wgpu.sh"
             if wgpu_script.is_file():
-                subprocess.run(["sh", str(wgpu_script)], cwd=ROOT, env=env, stdout=sys.stderr, check=True)
+                subprocess.run([posix_sh(), str(wgpu_script)], cwd=ROOT, env=env, stdout=sys.stderr, check=True)
         subprocess.run(p["command"], cwd=ROOT, env=env, stdout=sys.stderr, check=True)
         if args.check:
             return p

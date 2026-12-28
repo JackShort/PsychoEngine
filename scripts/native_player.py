@@ -187,9 +187,30 @@ def write_notices(triple, out_path):
     out_path.write_text("\n".join(parts) + "\n", encoding="utf-8")
 
 
+def resolve_venom_bin(venom):
+    if os.name == "nt" and not Path(venom).is_file() and Path(venom + ".exe").is_file():
+        return venom + ".exe"
+    return venom
+
+
+def posix_sh():
+    found = shutil.which("sh")
+    if found:
+        return found
+    if os.name == "nt":
+        for candidate in (
+            r"C:\Program Files\Git\bin\sh.exe",
+            r"C:\Program Files\Git\usr\bin\sh.exe",
+        ):
+            if Path(candidate).is_file():
+                return candidate
+    return "sh"
+
+
 def native(binary, jobs=None, entry=ENTRY):
     env = release_env.tool_environment(os.environ)
-    venom = env["VENOM_BIN"]
+    venom = resolve_venom_bin(env["VENOM_BIN"])
+    env["VENOM_BIN"] = venom
     require(Path(venom).is_file(), f"Venom compiler not found at VENOM_BIN={venom}")
     require(Path(env["BLOOD_STD_STORE"]).is_dir(), f"Venom std-store not found at BLOOD_STD_STORE={env['BLOOD_STD_STORE']}")
 
@@ -200,7 +221,7 @@ def native(binary, jobs=None, entry=ENTRY):
     db_dir = Path(env.get("VENOM_DB") or ROOT / "target/venom-db")
 
     mac = sys.platform == "darwin"
-    built = binary.with_name(binary.name + ".unstripped")
+    built = binary.with_name(binary.stem + ".unstripped" + binary.suffix)
     built.unlink(missing_ok=True)
 
     cmd = [
@@ -227,7 +248,7 @@ def native(binary, jobs=None, entry=ENTRY):
     if os.name == "nt":
         shader_compiler.make_way(binary)
 
-    fresh = binary.with_name(binary.name + ".new")
+    fresh = binary.with_name(binary.stem + ".new" + binary.suffix)
     shutil.copy2(built, fresh)
     libraries = {}
     if mac:
@@ -265,7 +286,14 @@ def cross(target, binary, jobs):
 
 def build_wasm():
     source = source_digest()
-    subprocess.run(["sh", str(ROOT / "scripts/wasm.sh"), "web"], cwd=ROOT, check=True, stdout=sys.stderr)
+    cmd = ["sh", str(ROOT / "scripts/wasm.sh"), "web"]
+    try:
+        subprocess.run(cmd, cwd=ROOT, check=True, stdout=sys.stderr)
+    except FileNotFoundError:
+        sh_bin = posix_sh()
+        if sh_bin == "sh":
+            raise
+        subprocess.run([sh_bin, *cmd[1:]], cwd=ROOT, check=True, stdout=sys.stderr)
     wasm_path = ROOT / "target/client/player_bg.wasm"
     require(wasm_path.is_file(), f"Wasm build did not produce {wasm_path}")
     raw = wasm_path.read_bytes()
@@ -312,6 +340,12 @@ def build(target, jobs=None, self_test=False, game_only=False):
     write_notices(triple, out / NOTICES)
 
     if target.startswith("windows-"):
+        sdl_dll = ROOT / "ffi/sdl3/vendor" / target / "lib/SDL3.dll"
+        if sdl_dll.is_file():
+            dst_sdl = out / "SDL3.dll"
+            if os.name == "nt":
+                shader_compiler.make_way(dst_sdl)
+            shutil.copy2(sdl_dll, dst_sdl)
         subprocess.run(
             [
                 sys.executable,
@@ -333,6 +367,13 @@ def build(target, jobs=None, self_test=False, game_only=False):
     if target == here and not game_only:
         authoring_dir = out / "authoring"
         authoring_dir.mkdir(parents=True, exist_ok=True)
+        if target.startswith("windows-"):
+            sdl_dll = ROOT / "ffi/sdl3/vendor" / target / "lib/SDL3.dll"
+            if sdl_dll.is_file():
+                dst_sdl = authoring_dir / "SDL3.dll"
+                if os.name == "nt":
+                    shader_compiler.make_way(dst_sdl)
+                shutil.copy2(sdl_dll, dst_sdl)
         authoring_binary = authoring_dir / (NAME + (".exe" if target.startswith("windows-") else ""))
         native(authoring_binary, jobs, entry=AUTHORING_ENTRY)
         release_env.verify(authoring_binary)

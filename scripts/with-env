@@ -2,19 +2,41 @@
 # Optional project-local Venom + Node toolchain wrapper. No shell profile or global changes.
 set -eu
 home=$(CDPATH='' cd -P -- "$(dirname -- "$0")/.." && pwd)
-export ENGINE_HOME="${ENGINE_HOME:-$home}"
+
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    is_win=1
+    exe=.exe
+    home_native=$(cygpath -m "$home")
+    ;;
+  *)
+    is_win=0
+    exe=""
+    home_native=$home
+    ;;
+esac
+
+export ENGINE_HOME="${ENGINE_HOME:-$home_native}"
 
 # Use the Venom that this branch names, unless the caller chose one.
-venom_name=$(sed -n 's/^name=//p' "$home/scripts/venom.pin")
+venom_name=$(sed -n 's/^name=//p' "$home/scripts/venom.pin" | tr -d '\r')
 toolchain=$HOME/.blood/toolchains/$venom_name
+if [ "$is_win" -eq 1 ]; then
+  toolchain_native=$(cygpath -m "$toolchain")
+else
+  toolchain_native=$toolchain
+fi
 if [ -z "${VENOM_BIN:-}${BLOOD_STD_STORE:-}" ] && [ ! -d "$toolchain/std-store" ]; then
   echo "with-env: $venom_name is not installed. Run scripts/get-venom.sh once (about a minute)." >&2
 fi
-export VENOM_BIN="${VENOM_BIN:-$toolchain/venom}"
-export BLOOD_STD_STORE="${BLOOD_STD_STORE:-$toolchain/std-store}"
+export VENOM_BIN="${VENOM_BIN:-$toolchain_native/venom$exe}"
+export BLOOD_STD_STORE="${BLOOD_STD_STORE:-$toolchain_native/std-store}"
 
 prepend_path() {
   dir="$1"
+  if [ "$is_win" -eq 1 ] && [ -n "$dir" ]; then
+    dir=$(cygpath -u "$dir")
+  fi
   if [ -n "$dir" ] && [ -d "$dir" ]; then
     case ":$PATH:" in
       *":$dir:"*) ;;
@@ -30,8 +52,30 @@ if [ -x "$VENOM_BIN" ]; then
   prepend_path "$(dirname -- "$VENOM_BIN")"
 fi
 
-# Locate wasm-ld (Homebrew LLVM/LLD first, then system LLVM locations).
-if ! command -v wasm-ld >/dev/null 2>&1; then
+# Locate LLVM/LLD (clang, lld-link, wasm-ld).
+if [ "$is_win" -eq 1 ]; then
+  if ! command -v clang >/dev/null 2>&1 || ! command -v wasm-ld >/dev/null 2>&1; then
+    scoop_llvm=""
+    if [ -n "${USERPROFILE:-}" ]; then
+      scoop_llvm="$(cygpath -u "$USERPROFILE")/scoop/apps/llvm/current/bin"
+    fi
+    for dir in \
+      "$home/../PsychoEngine-tools"/llvm-*/bin \
+      "$home/../PsychoEngine-tools/llvm/bin" \
+      "/c/Program Files/LLVM/bin" \
+      "$scoop_llvm"; do
+      if [ -n "$dir" ] && { [ -x "$dir/clang.exe" ] || [ -x "$dir/wasm-ld.exe" ]; }; then
+        prepend_path "$dir"
+        if [ -f "$dir/LLVM-C.dll" ]; then
+          llvm_dll=$(cygpath -m "$dir/LLVM-C.dll")
+          export BLOOD_LLVM_DLL="${BLOOD_LLVM_DLL:-$llvm_dll}"
+          export BLOOD_LIBLLVM="${BLOOD_LIBLLVM:-$llvm_dll}"
+        fi
+        break
+      fi
+    done
+  fi
+elif ! command -v wasm-ld >/dev/null 2>&1; then
   for dir in \
     "/opt/homebrew/opt/lld@22/bin" \
     "/opt/homebrew/opt/lld/bin" \
@@ -49,7 +93,7 @@ fi
 
 # The source CLI resolves its own pinned runtime and honors explicit overrides.
 # Only standalone tools need to discover Node modules and a cached test browser.
-if [ "${1:-}" != "$home/target/release/engine" ]; then
+if [ "${1:-}" != "$home/target/release/engine" ] && [ "${1:-}" != "$home/target/release/engine.exe" ]; then
   if [ -z "${NODE_LIB:-}" ] && [ ! -d "$home/node_modules/playwright" ]; then
     cached="$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules"
     if [ -f "$cached/playwright/index.mjs" ]; then
@@ -66,20 +110,22 @@ if [ -z "${DEFAULT_GPU:-}" ]; then
   if [ "$(uname -s)" = Linux ]; then export DEFAULT_GPU=0; else export DEFAULT_GPU=1; fi
 fi
 
-case "$(uname -s)" in
-  MINGW*|MSYS*|CYGWIN*)
-    if ! python3 -c "" >/dev/null 2>&1; then
-      prepend_path "$home/scripts/windows"
-    fi
-    # Python reads and writes text in the system code page by default on Windows.
-    export PYTHONUTF8=1
-    if [ -f "$home/target/native/dxcompiler.dll" ]; then
-      prepend_path "$home/target/native"
-    fi
-    windows_cache=$(cygpath -u "${LOCALAPPDATA:-$HOME/AppData/Local}")/PsychoEngine/browser
-    ;;
-  *) windows_cache="" ;;
-esac
+if [ "$is_win" -eq 1 ]; then
+  if ! python3 -c "" >/dev/null 2>&1; then
+    prepend_path "$home/scripts/windows"
+  fi
+  # Python reads and writes text in the system code page by default on Windows.
+  export PYTHONUTF8=1
+  if [ -f "$home/ffi/sdl3/vendor/windows-x64/lib/SDL3.dll" ]; then
+    prepend_path "$home/ffi/sdl3/vendor/windows-x64/lib"
+  fi
+  if [ -f "$home/target/native/dxcompiler.dll" ]; then
+    prepend_path "$home/target/native"
+  fi
+  windows_cache=$(cygpath -u "${LOCALAPPDATA:-$HOME/AppData/Local}")/PsychoEngine/browser
+else
+  windows_cache=""
+fi
 
 if ! command -v node >/dev/null 2>&1; then
   for dir in ${windows_cache:+"$windows_cache"/v1/node-*/node-*} \

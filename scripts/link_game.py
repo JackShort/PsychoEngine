@@ -141,7 +141,7 @@ impl pe.Game for Source {{
         s.root.enter_recorded(move l, start, step, report)
     }}
 }}
-''', encoding="utf-8")
+''', encoding="utf-8", newline="\n")
 
     def install_level(self, root):
         ns = self.namespace

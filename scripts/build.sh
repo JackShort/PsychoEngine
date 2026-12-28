@@ -51,11 +51,16 @@ mkdir -p "$ROOT/target/release" "$DB_DIR"
 python3 -B "$ROOT/scripts/native_libraries.py"
 "$ROOT/scripts/wgpu.sh"
 
-out_bin="$ROOT/target/release/engine"
-tmp_bin="$out_bin.new"
+exe=""
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) exe=.exe ;;
+esac
+
+out_bin="$ROOT/target/release/engine$exe"
+tmp_bin="$ROOT/target/release/engine.new$exe"
 rm -f "$tmp_bin"
 
-echo "==> [build] Building Pure-Venom CLI (targets/pe -> target/release/engine, --release --fp-strict)..."
+echo "==> [build] Building Pure-Venom CLI (targets/pe -> target/release/engine$exe, --release --fp-strict)..."
 (
   cd "$ROOT"
   "$VENOM_BIN" build pe.main \
