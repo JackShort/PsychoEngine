@@ -196,7 +196,29 @@ priv fn Poses.push_place(mut p: Poses, number: u32, row: u32, move pose: ActorPo
 /// A copy that shares nothing with this one. Nothing undoes it.
 pub fn Poses.clone_poses(p: Poses) -> Poses { p.checkpoint_copy(false) }
 
-fn Poses.checkpoint_copy(p: Poses, opening_layout: bool, relative: bool = false) -> Poses {
+fn Poses.saved_count(p: Poses) -> u64 { p.old.len() }
+
+fn Poses.at_archive_row(p: Poses, i: u64, previous: bool) -> view ActorPose {
+    if previous { return p.old[i].pose }
+    p.now[i]
+}
+
+/// Writes can arrive in any order. Invert the saved mapping to preserve
+/// both the interpolation lookup and the original order of the writes.
+fn Poses.restore_previous(mut p: Poses, saved: PoseArchive) {
+    let places = Vec.filled<u32>(saved.len(), 0u32)
+    for i in 0u64..p.old_rows.len() {
+        if p.old_rows[i] != NOWHERE { places[p.old_rows[i].to_u64()] = i.to_u32() }
+    }
+    let previous = Vec.with_capacity<KeptPose>(saved.len())
+    let extra = 0u64
+    for i in 0u64..saved.len() {
+        previous.push(KeptPose { place: places[i], pose: saved.read(i, mut extra) })
+    }
+    p.old = move previous
+}
+
+fn Poses.checkpoint_copy(p: Poses, opening_layout: bool, relative: bool = false, packed_previous: bool = false) -> Poses {
     let now = Vec.with_capacity<ActorPose>(if relative { 0u64 } else { p.now.len() })
     if !relative { for i in 0u64..p.now.len() { now.push(p.now[i].clone_pose()) } }
     Poses {
@@ -210,7 +232,7 @@ fn Poses.checkpoint_copy(p: Poses, opening_layout: bool, relative: bool = false)
         off: p.off.clone()
         marks: p.marks.clone()
         old_rows: p.old_rows.clone()
-        old: KeptPose.clone_all(p.old)
+        old: if packed_previous { Vec.new<KeptPose>() } else { KeptPose.clone_all(p.old) }
         written: p.written.clone()
         shifted: p.shifted
         changed: p.changed.clone()

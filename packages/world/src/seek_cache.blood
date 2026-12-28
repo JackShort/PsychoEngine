@@ -14,6 +14,7 @@ pub struct SeekPoint<P> {
     actors: Option<Vec<ChangedActor>>
     opening_layout: bool
     poses: Option<PoseArchive> = .None
+    previous: Option<PoseArchive> = .None
     plugins: P
     rules: str
     event_count: u64
@@ -96,11 +97,12 @@ pub fn Run.cache_point<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> SeekPoi
     let layout = same_pose_layout(r.state.play.poses, r.initial.play.poses)
     let poses: Option<PoseArchive> = if layout { r.state.play.poses.archive() } else { .None }
     let bodies = same_body_definitions(r.state.play.physics, r.initial.play.physics)
-    let reuse = CheckpointReuse { poses: poses is .Some(_), bodies }
+    let previous = r.state.play.poses.archive(true)
+    let reuse = CheckpointReuse { poses: poses is .Some(_), previous: previous is .Some(_), bodies }
     let state = r.state.checkpoint_copy(actors is .Some(_), layout, reuse)
     state.play.metrics = RuntimeMetrics.empty()
     SeekPoint {
-        state: move state, actors: move actors, opening_layout: layout, poses: move poses,
+        state: move state, actors: move actors, opening_layout: layout, poses: move poses, previous: move previous,
         plugins: PluginSet.copy_for_checkpoint(r.plugins)
         rules: r.module.snapshot_state_json()
         event_count: r.events.len(), receipt_count: r.receipts.len()
@@ -113,6 +115,7 @@ pub fn Run.cache_point<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> SeekPoi
 pub fn SeekPoint.clone_point<P: PluginSet>(sn: SeekPoint<P>) -> SeekPoint<P> {
     SeekPoint {
         state: sn.state.clone_state(), actors: sn.actors.clone(), opening_layout: sn.opening_layout, poses: sn.poses.clone()
+        previous: sn.previous.clone()
         plugins: PluginSet.duplicate(sn.plugins), rules: sn.rules.clone()
         event_count: sn.event_count, receipt_count: sn.receipt_count
         applied_interventions: sn.applied_interventions
@@ -140,6 +143,7 @@ pub fn Run.restore_cached<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, ind
         point.state.play.physics.prepare_reads()
     }
     if point.poses is .Some(saved) { point.state.play.poses.now = saved.open() }
+    if point.previous is .Some(saved) { point.state.play.poses.restore_previous(saved) }
     if point.opening_layout {
         point.state.play.poses.names = r.initial.play.poses.names.clone_map()
         point.state.play.poses.places = r.initial.play.poses.places.clone()

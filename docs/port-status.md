@@ -89,7 +89,7 @@ These are means of the two process medians in milliseconds and final Wasm linear
 | 50 falling | 0.242 | 0.101 | 0.180 | 43.00 | 28.25 | 31.38 |
 | 1,000 falling | 1.972 | 0.978 | 1.202 | 45.69 | 49.38 | 59.63 |
 
-Dense motion exposed a memory regression against Rust despite faster tick times. Linear memory includes retained allocator capacity. The table cannot distinguish live state from allocator slack or predict the frame rate of a linked game.
+Dense motion exposed a memory regression against Rust despite faster tick times. The previous frame was still using a full actor pose for each moving actor in all 16 retained checkpoints. Packing those poses too (player `9fbe8ca96836d8f0`) reduced dense serial and worker memory to 31.19 and 39.31 MiB with identical replay checks. The dense medians in that repeat were 2.007 ms for Rust, 0.971 ms for serial Venom and 1.231 ms for the worker. Linear memory includes retained allocator capacity. The table cannot distinguish live state from allocator slack or predict the frame rate of a linked game.
 
 ## Linked game setup
 

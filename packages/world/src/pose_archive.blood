@@ -32,20 +32,21 @@ struct SavedPose {
     layer_blend_offset: Option<f32>
 }
 
-fn Poses.archive(p: Poses) -> Option<PoseArchive> {
-    if p.now.len() < 32u64 { return .None }
+fn Poses.archive(p: Poses, previous: bool = false) -> Option<PoseArchive> {
+    let n = if previous { p.saved_count() } else { p.now.len() }
+    if n < 32u64 { return .None }
     let extra = Vec.new<u64>()
-    for i in 0u64..p.now.len() {
-        let pose = p.now[i]
+    for i in 0u64..n {
+        let pose = p.at_archive_row(i, previous)
         if pose.staged is .Some(_) || pose.animation is .Some(_) || pose.light is .Some(_) || pose.emitter is .Some(_) {
-            if extra.len() >= p.now.len() / 4u64 { return .None }
+            if extra.len() >= n / 4u64 { return .None }
             extra.push(i)
         }
     }
     let extras = Vec.with_capacity<ExtendedPose>(extra.len())
-    let rows = Vec.with_capacity<SavedPose>(p.now.len() - extra.len())
-    for i in 0u64..p.now.len() {
-        let pose = p.now[i]
+    let rows = Vec.with_capacity<SavedPose>(n - extra.len())
+    for i in 0u64..n {
+        let pose = p.at_archive_row(i, previous)
         if extras.len() < extra.len() && extra[extras.len()] == i {
             extras.push(ExtendedPose { index: i, pose: pose.clone_pose() })
             continue
@@ -61,24 +62,26 @@ fn Poses.archive(p: Poses) -> Option<PoseArchive> {
     .Some(PoseArchive { rows: move rows, extras: move extras })
 }
 
-fn PoseArchive.open(saved: PoseArchive) -> Vec<ActorPose> {
-    let n = saved.rows.len() + saved.extras.len()
-    let out = Vec.with_capacity<ActorPose>(n)
-    let extra = 0u64
-    for i in 0u64..n {
-        if extra < saved.extras.len() && saved.extras[extra].index == i {
-            out.push(saved.extras[extra].pose.clone_pose())
-            extra += 1u64
-            continue
-        }
-        let row = saved.rows[i - extra]
-        out.push(ActorPose {
-            at: row.at, visible: row.visible, clip: row.clip.clone(), seconds: row.seconds
-            tint: row.tint, emission: row.emission, opacity: row.opacity, section_mask: row.section_mask
-            sort_offset: row.sort_offset, billboard: row.billboard
-            roughness: row.roughness, metallic: row.metallic, wetness: row.wetness, wetness_direct: row.wetness_direct
-            layer_blend: row.layer_blend, layer_blend_offset: row.layer_blend_offset
-        })
+fn PoseArchive.len(saved: PoseArchive) -> u64 { saved.rows.len() + saved.extras.len() }
+
+fn PoseArchive.read(saved: PoseArchive, i: u64, mut extra: u64) -> ActorPose {
+    if extra < saved.extras.len() && saved.extras[extra].index == i {
+        extra += 1u64
+        return saved.extras[extra - 1u64].pose.clone_pose()
     }
+    let row = saved.rows[i - extra]
+    ActorPose {
+        at: row.at, visible: row.visible, clip: row.clip.clone(), seconds: row.seconds
+        tint: row.tint, emission: row.emission, opacity: row.opacity, section_mask: row.section_mask
+        sort_offset: row.sort_offset, billboard: row.billboard
+        roughness: row.roughness, metallic: row.metallic, wetness: row.wetness, wetness_direct: row.wetness_direct
+        layer_blend: row.layer_blend, layer_blend_offset: row.layer_blend_offset
+    }
+}
+
+fn PoseArchive.open(saved: PoseArchive) -> Vec<ActorPose> {
+    let out = Vec.with_capacity<ActorPose>(saved.len())
+    let extra = 0u64
+    for i in 0u64..saved.len() { out.push(saved.read(i, mut extra)) }
     move out
 }

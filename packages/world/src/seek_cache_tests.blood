@@ -115,6 +115,10 @@ test "seek cache retains clocks and sparse extended poses independently of later
     arc.poses = Poses.of(move names, move rows)
     let .Ok(run) = Run.new(SimState.new(move arc, 1u32, 600u32, 0u8), StillModule.new(), "seek") else { assert false; return }
     run.state.play.poses.begin_tick()
+    for row in 0u32..88u32 {
+        let who = ActorId { index: 87u32 - row, generation: 1u32 }
+        assert run.state.play.poses.place(who, [row.to_f32(), 4.0f32, 9.0f32], [0.0f32,0.0f32,0.0f32,1.0f32])
+    }
     assert run.state.play.poses.show(ActorId { index: 19u32, generation: 1u32 }, false, "run")
     run.state.play.poses.finish_tick()
     let before = run.state.play.poses.clone_poses()
@@ -122,6 +126,8 @@ test "seek cache retains clocks and sparse extended poses independently of later
     assert point.state.play.poses.now.is_empty()
     let .Some(packed) = point.poses else { assert false; return }
     assert packed.rows.len() == 93u64 && packed.extras.len() == 3u64
+    assert point.state.play.poses.saved_count() == 0u64
+    assert point.previous is .Some(saved) && saved.len() == before.saved_count()
     run.cache.push(point.clone_point())
     for _ in 0u64..2u64 {
         run.state.play.poses = Poses.new()
@@ -129,9 +135,15 @@ test "seek cache retains clocks and sparse extended poses independently of later
         let actual = run.state.play.poses
         for j in 0u64..96u64 {
             assert actual.now[j].looks_like(before.now[j])
+            assert actual.old_rows[j] == before.old_rows[j]
+            let .Some(was) = before.before_at(j) else { assert false; return }
+            let .Some(restored) = actual.before_at(j) else { assert false; return }
+            assert restored.looks_like(was)
+            assert restored.at.translation[1u64].to_bits() == was.at.translation[1u64].to_bits()
             assert actual.now[j].seconds.to_bits() == before.now[j].seconds.to_bits()
             assert actual.now[j].sort_offset.to_bits() == (-0.0f32).to_bits()
-            assert actual.now[j].at.translation[1u64].to_bits() == (-0.0f32).to_bits()
+            assert actual.now[j].at.translation[1u64].to_bits() == before.now[j].at.translation[1u64].to_bits()
+            assert restored.at.translation[1u64].to_bits() == (-0.0f32).to_bits()
             assert actual.now[j].layer_blend_offset is .Some(x) && x.to_bits() == (-0.0f32).to_bits()
             assert actual.seconds_before(j).to_bits() == before.seconds_before(j).to_bits()
         }
