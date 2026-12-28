@@ -89,7 +89,7 @@ export const FORMATS = Object.freeze([
   'rgba16float',      // 8
   'rgba32float',      // 9
   'depth32float',     // 10
-  // 11 to 35: the same numbers as `format` in ffi/wgpu/native/src/codes.rs
+  // 11 to 35: the same numbers as `pe::format` in ffi/wgpu/dawn/objects.cpp
   ...'r32uint r32float r32sint rg32uint rg32float rgba32uint rgba16uint rg8unorm rg16float rgb9e5ufloat '
     .concat('r8uint r16uint rg16uint rgba8uint rgba8snorm rgb10a2unorm rg11b10ufloat depth24plus depth16unorm ')
     .concat('depth32float-stencil8 stencil8 r8snorm rg8snorm rgba16sint rgba32sint').split(' '),
@@ -111,7 +111,7 @@ const ERROR_FILTERS = ['validation', 'out-of-memory', 'internal']
 const QUERY_TYPES = ['occlusion', 'timestamp']
 const VIEW_DIMS = ['2d', '2d-array', 'cube', 'cube-array', '3d', '1d']
 
-// Names for the other numbers of the wide operations, as in ffi/wgpu/native/src/codes.rs.
+// Names for the other numbers of the wide operations, matching ffi/wgpu/dawn/objects.cpp and pipelines.cpp.
 const NONE = 0xff
 const W = Object.freeze({
   attribute: [, ...'uint8x2 uint8x4 unorm8x2 unorm8x4 snorm8x4 uint16x2 uint16x4 unorm16x2 unorm16x4 snorm16x2 snorm16x4 float16x2 '
@@ -995,7 +995,7 @@ export function createGpuDriver(device, options = {}) {
   }
 
   // One operation from 40 on. Reads its words in the order in which packages/pe-gpu-abi/src/wide.blood
-  // writes them; ffi/wgpu/native/src/stream.rs reads the same.
+  // writes them; ffi/wgpu/commands.blood reads the same.
   function wide(op, at, end, cmds, f32, buf, payBase, uploadU8, passes) {
     const r = makeWideReaders(op, at, end, cmds, f32, buf, payBase)
     const { u, f, text, name, format } = r
