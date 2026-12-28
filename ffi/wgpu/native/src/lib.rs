@@ -280,7 +280,8 @@ pub unsafe extern "C" fn pe_wgpu_context_adapter_info(id: u64, out: *mut Adapter
         card_kind: kind(&c.info),
         vendor_id: c.info.vendor,
         device_id: c.info.device,
-        features: c.features,
+        // The high byte carries the granted color attachment budget. Match raw.blood.
+        features: c.features | (c.device.limits().max_color_attachment_bytes_per_sample.min(255) << 24),
         name_len: len as u32,
         name,
     };
