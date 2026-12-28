@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-254. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-255. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,10 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-254 · Codex (Heralds of Destruction) · Preserve a welded static mesh through import
+
+Rust e283eb09a and Venom 64dc7ddf3. Reimport unanimated fixed-3-7, fixed-3-8 and fixed-6-10 in The Capital using source pivot, visual geometry, RGBA vertex colors, original triangle count, threshold 90 and clustered disabled. Both CLIs now produce 14, 9 and 11 spatial pieces respectively. Our ground contact authoring pass needs one continuous welded surface per source material. The original surfaces each occupied one piece. Turning off mergeStatic loses exact vertex welding. Forcing clustered refinement changes the intended representation. The split is selected in plugins/importers/src/model/pipeline.rs at the merged batch budget and plugins/importers/src/static_batches.blood in Venom. Expose an independent spatialChunks opt-out without changing defaults. Verify both CLIs against the existing contact poses, one-piece imports, default partition counts and invalid settings.
 
 ### ER-253 · Codex (Heralds of Destruction) · A page sizing call decodes the entire texture before its actual decode
 
