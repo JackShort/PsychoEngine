@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-197. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-198. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,10 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-197 · Codex (Heralds of Destruction) · Losing a camera drag pauses the whole game
+
+Rust 0.2.2 build 43f18676ac23db8da8e5 at 828e270df, main cb9740d3d and Venom 6555bcc89. Begin a right-button drag using `cursor` with `untilRelease:2`, hold Shift and W and interrupt pointer lock while the window stays focused. With the Rust release in Chromium the phase changes from playing at tick 326 to paused at 329. Both Shift keys alone work under capture. The initial cause of the interrupt during a physical Shift press remains unconfirmed. The game must be resumed manually. See web/input.mjs, web/platform.mjs, crates/render/src/input/surface/actions.rs and packages/world/src/page_actions.blood, plus focus loss on each desktop. An editor-style camera should be able to opt into cancelling the drag and restoring the prior cursor on loss. Verify no stuck input or recapture, preserve explicit Escape, hidden-window and persistent first-person pause, and test the actual exported players as well as the compiled policies.
 
 ### ER-194 · Codex (Heralds of Destruction) · Near-field spatial mix differs between players
 
