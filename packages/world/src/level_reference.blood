@@ -9,13 +9,21 @@ pub struct LevelReference {
 }
 
 fn Project.level_references(p: Project, plan: LevelPlan, grid: Option<CellGrid>) -> Result<Vec<LevelReference>, str> {
-    let refs = Vec.with_capacity<LevelReference>(plan.references.len())
-    if plan.references.is_empty() { return .Ok(move refs) }
-    if plan.references.len() > LEVEL_MAX_REFERENCES { return .Err("levels permits up to 4096 references") }
-    let owners = if plan.streamed {
+    if plan.references.is_empty() { return .Ok([]) }
+    let owners = p.level_owner_names(plan,grid)?
+    p.references_for(plan,owners)
+}
+
+priv fn Project.level_owner_names(p:Project,plan:LevelPlan,grid:Option<CellGrid>)->Result<Vec<str>,str> {
+    if plan.streamed {
         let .Some(g) = grid else { return .Err("missing streamed level grid") }
-        p.stream_owner_names(plan, g)?
-    } else { p.level_owners(plan)? }
+        p.stream_owner_names(plan, g)
+    } else { p.level_owners(plan) }
+}
+
+priv fn Project.references_for(p:Project,plan:LevelPlan,owners:[str])->Result<Vec<LevelReference>,str> {
+    let refs = Vec.with_capacity<LevelReference>(plan.references.len())
+    if plan.references.is_empty() {return .Ok(move refs)}
     let by_name = std.Map.new<str, u64>()
     for i in 0u64..p.scene.entities.len() { let _ = by_name.insert(p.scene.entities[i].id.clone(), i) }
     let named = std.Set.new<str>()
@@ -33,7 +41,24 @@ fn Project.level_references(p: Project, plan: LevelPlan, grid: Option<CellGrid>)
 
 fn Project.validate_level_activity(p: Project, plan: LevelPlan) -> Result<(), str> {
     let grid = plan.build_cell_grid()?
-    let _ = p.level_references(plan, grid)?
+    let owners = p.level_owner_names(plan,grid)?
+    let _ = p.references_for(plan,owners)?
+    // Index cameras once, including explicitly shared cameras. An unnamed
+    // camera belongs to the opening level unless assigned by a streamed cell.
+    let cameras = std.Map.new<str,u64>()
+    let available = std.Set.new<str>()
+    for i in 0..owners.len() {
+        if p.scene.entities[i].camera is .None {continue}
+        let _ = cameras.insert(p.scene.entities[i].id.clone(),i)
+        let _ = available.insert(owners[i].clone())
+    }
+    let shared = available.contains("")
+    for scene in plan.scenes {
+        let ok = if scene.camera is .Some(id) {
+            if cameras.lookup(id) is .Some(index) { owners[index].is_empty() || owners[index] == scene.id } else {false}
+        } else { shared || available.contains(scene.id) }
+        if !ok {return .Err("${scene.id}: missing opening Camera in the level or shared roots")}
+    }
     if move grid is .Some(g) { g.bind_tracks(p, plan)? }
     .Ok(())
 }

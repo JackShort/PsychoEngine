@@ -68,7 +68,7 @@ fn read_level_plan(move f: Fields, mut issues: Vec<Issue>) -> LevelPlan {
         scenes: Vec.new<LevelScene>()
         shared: f.texts("shared")
         references: f.texts("references")
-        lead_ticks: f.whole("leadTicks", 2i64, 1i64, 600i64).to_u32()
+        lead_ticks: f.whole("leadTicks", 2i64, 0i64, 4294967295i64).to_u32()
         cancel_input: f.maybe_text("cancelInput")
         streamed: false
     }
@@ -179,26 +179,7 @@ fn Project.stream_layout(p: Project, plan: LevelPlan, grid: CellGrid) -> Result<
     let places = std.Map.new<str, u64>()
     for i in 0u64..entities.len() { let _ = places.insert(entities[i].id.clone(), i) }
 
-    let is_shared = Vec.filled<bool>(entities.len(), false)
-    for i in 0u64..plan.shared.len() {
-        if places.lookup(plan.shared[i]) is .Some(at) { is_shared[at] = true }
-    }
-    // Map explicit named scene roots/tags to their cell origin if declared in grid.origins
-    let root_cell: Vec<Option<CellCoord>> = Vec.with_capacity<Option<CellCoord>>(entities.len())
-    for _ in 0u64..entities.len() { root_cell.push(.None) }
-    for k in 0u64..plan.scenes.len() {
-        let sc = plan.scenes[k]
-        let .Some(coord) = grid.find_origin(sc.id) else { continue }
-        for ri in 0u64..sc.roots.len() {
-            if places.lookup(sc.roots[ri]) is .Some(at) { root_cell[at] = .Some(coord) }
-        }
-        for ei in 0u64..entities.len() {
-            if entities[ei].parent is .None && has_tag(entities[ei], sc.tags.view_of()) {
-                root_cell[ei] = .Some(coord)
-            }
-        }
-    }
-
+    let (names,assigned) = p.named_roots(plan,places)?
     let assign_by_pos = match grid.stream { .Some(sc) => sc.assign, .None => false }
     let origin = grid.find_origin(plan.initial) ?? CellCoord.zero()
     let out = Vec.with_capacity<StreamMember>(entities.len())
@@ -206,15 +187,17 @@ fn Project.stream_layout(p: Project, plan: LevelPlan, grid: CellGrid) -> Result<
         // Walk up to root
         let root = i
         let steps: u64 = 0u64
-        while entities[root].parent is .Some(up) && steps <= entities.len() {
-            let .Some(next) = places.lookup(up) else { break }
+        while entities[root].parent is .Some(up) {
+            let .Some(next) = places.lookup(up) else { return .Err("${entities[i].id}: missing parent ${up}") }
             root = next
             steps += 1u64
+            if steps > entities.len() { return .Err("${entities[i].id}: parent cycle detected at ${up}") }
         }
         let entity = entities[root]
-        let home: Option<CellAddress> = if is_shared[root] || entity.camera is .Some(_) {
+        let home: Option<CellAddress> = if assigned[root] && names[root].is_empty() {
             .None
-        } else if root_cell[root] is .Some(named) {
+        } else if assigned[root] {
+            let .Some(named) = grid.find_origin(names[root]) else { return .Err("cells.origins needs ${names[root]}") }
             .Some(CellAddress { cell: named, local: entity.transform.translation })
         } else if assign_by_pos {
             .Some(CellAddress.new(origin, entity.transform.translation, grid.size)?)
@@ -274,8 +257,9 @@ pub fn Project.level_entities(p: Project, plan: LevelPlan, level: str) -> Result
     .Ok(move ordered)
 }
 
-/// The level of every entity, in the order of the scene. A shared one has an empty name.
-fn Project.level_owners(p: Project, plan: LevelPlan) -> Result<Vec<str>, str> {
+/// A level has the same roots, tags and cancellation rules whether the
+/// runtime streams its cells or switches between discrete scenes.
+priv fn Project.named_roots(p: Project, plan: LevelPlan, places: std.Map<str,u64>) -> Result<(Vec<str>,Vec<bool>),str> {
     let has_initial = false
     let names_fit = true
     for i in 0u64..plan.scenes.len() {
@@ -285,13 +269,11 @@ fn Project.level_owners(p: Project, plan: LevelPlan) -> Result<Vec<str>, str> {
     if plan.version != 1i64 || !has_initial || !names_fit || plan.scenes.len() > LEVEL_MAX_SCENES {
         return .Err("levels needs version 1, one to ${LEVEL_MAX_SCENES} named scenes and an existing initial ID")
     }
-    if plan.streamed {
-        return .Err("this version cannot tell yet which entities a level of a streamed world has")
+    let bad_cancel = plan.cancel_input is .Some(action) && (!is_level_label(action) || action == "uiEvents")
+    if plan.references.len() > LEVEL_MAX_REFERENCES || plan.lead_ticks == 0u32 || plan.lead_ticks > LEVEL_MAX_LEAD || bad_cancel {
+        return .Err("levels permits up to 4096 references, 1–600 leadTicks and an optional cancelInput action")
     }
-
     let entities = p.scene.entities.view_of()
-    let places = std.Map.new<str, u64>()
-    for i in 0u64..entities.len() { let _ = places.insert(entities[i].id.clone(), i) }
     let owners = Vec.with_capacity<str>(entities.len())
     let owned = Vec.with_capacity<bool>(entities.len())
     for _ in 0u64..entities.len() {
@@ -317,6 +299,19 @@ fn Project.level_owners(p: Project, plan: LevelPlan) -> Result<Vec<str>, str> {
             }
         }
     }
+    .Ok((move owners,move owned))
+}
+
+/// The level of every entity, in the order of the scene. A shared one has an empty name.
+fn Project.level_owners(p: Project, plan: LevelPlan) -> Result<Vec<str>, str> {
+    if plan.streamed {
+        let .Some(grid) = plan.build_cell_grid()? else { return .Err("missing streamed level grid") }
+        return p.stream_owner_names(plan, grid)
+    }
+    let entities = p.scene.entities.view_of()
+    let places = std.Map.new<str,u64>()
+    for i in 0u64..entities.len() { let _ = places.insert(entities[i].id.clone(),i) }
+    let (owners,owned) = p.named_roots(plan,places)?
     for i in 0u64..entities.len() {
         if entities[i].parent is .None && !owned[i] { owners[i] = plan.initial.clone() }
     }

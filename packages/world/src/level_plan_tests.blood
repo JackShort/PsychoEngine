@@ -77,10 +77,29 @@ test "another level has what is named for it" {
     assert play.clone_play() == play
 }
 
-test "the levels of a streamed world are refused" {
-    // Where an entity belongs depends on its place there
-    let p = levelled("{\"version\":1,\"initial\":\"yard\",\"scenes\":{\"yard\":{}},\"cells\":{\"size\":64,\"stream\":{\"assign\":true}}}")
-    assert listed(p, p.opening_entities()) == "ERR this version cannot tell yet which entities a level of a streamed world has"
+test "streamed levels use the same root and camera assignments as their cell windows" {
+    let p = levelled(r#"{"version":1,"initial":"yard","scenes":{"yard":{},"cave":{"roots":["hut","cave-eye"]}},"cells":{"size":64,"origins":{"yard":[0,0,0],"cave":[1,0,0]},"stream":{"assign":true,"extent":{"min":[-3,0,-3],"max":[3,0,3]}}}}"#)
+    let .Some(play) = p.game.play else { assert false; return }
+    let .Some(plan) = play.levels else { assert false; return }
+    assert listed(p, p.opening_entities()) == "yard-eye lamp eye hero hat well rope"
+    assert listed(p, p.level_entities(plan, "cave")) == "cave-eye hut door knob"
+    // Move an unassigned root across the seam. Its child travels with it.
+    p.scene.entities[6u64].transform.translation = [64.0f32, 0.0f32, 0.0f32]
+    assert listed(p, p.opening_entities()) == "yard-eye lamp eye well rope"
+    assert listed(p, p.level_entities(plan, "cave")) == "cave-eye hut door knob hero hat"
+}
+
+test "shared cameras remain usable in streamed levels and foreign cameras fail" {
+    let cells = r#"{"size":64,"origins":{"yard":[0,0,0],"cave":[1,0,0]},"stream":{"assign":true,"extent":{"min":[-3,0,-3],"max":[3,0,3]}}}"#
+    let shared = levelled("{\"version\":1,\"initial\":\"yard\",\"scenes\":{\"yard\":{\"camera\":\"eye\"},\"cave\":{\"roots\":[\"yard-eye\",\"cave-eye\"]}},\"shared\":[\"eye\"],\"cells\":${cells}}")
+    assert listed(shared, shared.opening_entities()) == "eye lamp hut door knob hero hat well rope"
+    let foreign = levelled("{\"version\":1,\"initial\":\"yard\",\"scenes\":{\"yard\":{\"camera\":\"cave-eye\"},\"cave\":{\"roots\":[\"cave-eye\"]}},\"cells\":${cells}}")
+    assert listed(foreign, foreign.opening_entities()) == "ERR yard: missing opening Camera in the level or shared roots"
+}
+
+test "a streamed level still needs an origin for every scene" {
+    let p = levelled(r#"{"version":1,"initial":"yard","scenes":{"yard":{}},"cells":{"size":64,"stream":{"assign":true}}}"#)
+    assert listed(p, p.opening_entities()) == "ERR cells.origins needs one unique integer XYZ address for every level"
 }
 
 test "streamed ground carries the same triangles beyond a patch and across a rebase" {
