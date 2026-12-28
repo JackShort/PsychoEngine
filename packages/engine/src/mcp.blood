@@ -147,6 +147,24 @@ priv fn is_direct_plugin_command(srv: McpServer, svc: EngineService, pdef: pe_pl
     false
 }
 
+/// A dynamically loaded tool belongs to the session whose schema was
+/// advertised. Fixed tools remain available on any explicitly named session.
+pub fn McpServer.direct_arguments(
+    srv: McpServer, mut plugins: EnginePluginHost, name: str, args: std.json.Value, text: str,
+) -> Result<str, EngineFault> {
+    if srv.filter_plugin_tools && !is_main_tool(name) && j_opt_str(args, "session") != srv.active_session {
+        let domain = if plugins.commands.get_view(name) is .Some(def) { def.domain.clone() }
+        else if find_core_command(name) is .Some(c) { c.domain.clone() }
+        else { "" }
+        let fixed = false
+        for item in srv.fixed_domains {
+            if matches_domain_entry(item, name, domain) { fixed = true; break }
+        }
+        if !fixed { return .Err(EngineFault.new("invalid_request", "schema loaded for a different session. Attach or call by registry name")) }
+    }
+    plugins.prepare_arguments(name, text)
+}
+
 /// Whether a dotted operation `op_name` is exposed as a direct MCP tool on `srv`.
 pub fn McpServer.is_direct_op(srv: McpServer, svc: EngineService, op_name: str) -> bool {
     if svc.plugins.commands.get_view(op_name) is .Some(def) {
@@ -291,13 +309,14 @@ priv fn inject_session_arg(args_json: str, session_id: str) -> Result<str, Engin
     if j_opt_str(v, "session") is .Some(_) {
         return .Err(EngineFault.new("invalid_request", "pass session at the top level of call, not inside args"))
     }
+    let session = json_str_literal(session_id)
     let trimmed = args_json.trim()
     if trimmed == "{}" {
-        return .Ok("{\"session\":\"${session_id}\"}")
+        return .Ok("{\"session\":${session}}")
     }
     let tb: [u8] = trimmed
     let inner = std.text.from_utf8_lossy(tb[1u64..(tb.len() - 1u64)])
-    .Ok("{\"session\":\"${session_id}\",${inner}}")
+    .Ok("{\"session\":${session},${inner}}")
 }
 
 /// Parses a `psychoengine://...` resource URI and executes the corresponding read operation.
@@ -514,27 +533,21 @@ priv fn McpServer.handle_one_hosted<P: pe_plugin.AuthorPlugin>(
     }
 
     if method == "tools/call" {
-        let .Some(tool_name) = j_opt_str(params, "name") else {
-            return .Some(rpc_err(id_json, JSONRPC_INVALID_PARAMS, "expected tool name"))
+        let tool_name = match j_req_str(params, "name") {
+            .Ok(name) => name
+            .Err(f) => return .Some(rpc_err(id_json, JSONRPC_INVALID_PARAMS, f.message))
         }
         let args_str = match j_field_json(params, "arguments") { .Some(s) => s, .None => "{}" }
-        let args_val = match parse_json_obj(args_str) {
+        let args_val = match parse_json_any(args_str) {
             .Ok(v) => move v
             .Err(f) => return .Some(rpc_err(id_json, JSONRPC_INVALID_PARAMS, f.message))
         }
 
         // Route `call` generic dotted dispatcher
         if tool_name == "call" {
-            let .Some(op_name) = j_opt_str(args_val, "name") else {
-                return .Some(rpc_err(id_json, JSONRPC_INVALID_PARAMS, "call requires name"))
-            }
-            let inner_args = match j_field_json(args_val, "args") { .Some(s) => s, .None => "{}" }
-            let final_args = match j_opt_str(args_val, "session") {
-                .Some(sid) => match inject_session_arg(inner_args, sid) {
-                    .Ok(s) => s
-                    .Err(f) => return .Some(rpc_ok(id_json, mcp_tool_result(f.to_envelope_json(op_name), true)))
-                }
-                .None => inner_args
+            let (op_name, final_args) = match svc.plugins.prepare_mcp_call(args_val) {
+                .Ok(pair) => move pair
+                .Err(f) => return .Some(rpc_ok(id_json, mcp_tool_result(f.to_envelope_json(tool_name), true)))
             }
             let outcome: Result<str, EngineFault> = if host(mut svc, op_name, final_args, srv.active_session) is .Some(handled) {
                 handled
@@ -558,7 +571,7 @@ priv fn McpServer.handle_one_hosted<P: pe_plugin.AuthorPlugin>(
                     srv.sync_after_call(svc, op_name, eff_sid)
                     return .Some(rpc_ok(id_json, mcp_tool_result(val, false)))
                 }
-                .Err(f) => return .Some(rpc_ok(id_json, mcp_tool_result(f.to_envelope_json(op_name), true)))
+                .Err(f) => return .Some(rpc_ok(id_json, mcp_tool_result(f.to_envelope_json(tool_name), true)))
             }
         }
 
@@ -568,15 +581,19 @@ priv fn McpServer.handle_one_hosted<P: pe_plugin.AuthorPlugin>(
             let dotted = pkeys[i]
             if dotted.replace(".", "_") == tool_name {
                 if svc.plugins.commands.get_view(dotted) is .Some(pdef) && is_direct_plugin_command(srv, svc, pdef) {
-                    let outcome: Result<str, EngineFault> = if host(mut svc, dotted, args_str, srv.active_session) is .Some(handled) {
+                    let checked = match srv.direct_arguments(mut svc.plugins, dotted, args_val, args_str) {
+                        .Ok(payload) => move payload
+                        .Err(f) => return .Some(rpc_ok(id_json, mcp_tool_result(f.to_envelope_json(tool_name), true)))
+                    }
+                    let outcome: Result<str, EngineFault> = if host(mut svc, dotted, checked, srv.active_session) is .Some(handled) {
                         handled
                     } else { match plugin_opt {
-                        .Some(p) => svc.call_plugin<P>(p, dotted, args_str)
+                        .Some(p) => svc.call_plugin<P>(p, dotted, checked)
                         .None => .Err(EngineFault.new("unknown_operation", "plugin handler not bound for '${dotted}'"))
                     } }
                     return match outcome {
                         .Ok(val) => .Some(rpc_ok(id_json, mcp_tool_result(val, false)))
-                        .Err(f) => .Some(rpc_ok(id_json, mcp_tool_result(f.to_envelope_json(dotted), true)))
+                        .Err(f) => .Some(rpc_ok(id_json, mcp_tool_result(f.to_envelope_json(tool_name), true)))
                     }
                 }
             }
@@ -587,9 +604,13 @@ priv fn McpServer.handle_one_hosted<P: pe_plugin.AuthorPlugin>(
         for i in 0u64..builtins.len() {
             let c = builtins[i]
             if c.mcp_name() == tool_name && is_direct_command(srv, svc, c) {
-                let outcome = match host(mut svc, c.name, args_str, srv.active_session) {
+                let checked = match srv.direct_arguments(mut svc.plugins, c.name, args_val, args_str) {
+                    .Ok(payload) => move payload
+                    .Err(f) => return .Some(rpc_ok(id_json, mcp_tool_result(f.to_envelope_json(tool_name), true)))
+                }
+                let outcome = match host(mut svc, c.name, checked, srv.active_session) {
                     .Some(handled) => handled
-                    .None => svc.run(c.name, args_str)
+                    .None => svc.run(c.name, checked)
                 }
                 match outcome {
                     .Ok(val) => {
@@ -603,11 +624,11 @@ priv fn McpServer.handle_one_hosted<P: pe_plugin.AuthorPlugin>(
                         srv.sync_after_call(svc, c.name, eff_sid)
                         return .Some(rpc_ok(id_json, mcp_tool_result(val, false)))
                     }
-                    .Err(f) => return .Some(rpc_ok(id_json, mcp_tool_result(f.to_envelope_json(c.name), true)))
+                    .Err(f) => return .Some(rpc_ok(id_json, mcp_tool_result(f.to_envelope_json(tool_name), true)))
                 }
             }
         }
-        return .Some(rpc_err(id_json, JSONRPC_INVALID_PARAMS, "unknown tool '${tool_name}'"))
+        return .Some(rpc_err(id_json, JSONRPC_INVALID_PARAMS, "unknown tool"))
     }
 
     if method == "resources/list" {

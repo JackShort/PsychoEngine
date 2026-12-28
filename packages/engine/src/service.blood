@@ -75,11 +75,20 @@ pub fn EngineService.call_plugin<P: pe_plugin.AuthorPlugin>(
     args_json: str,
 ) -> Result<str, EngineFault> needs { Errands } {
     let args = parse_json_obj(args_json)?
+    if args.get_view("session") is .None && svc.plugins.commands.get_view(op) is .Some(def)
+        && def.grant is .None && def.effect is .Read {
+        return svc.try_plugin<P>(plugin, op, args_json)
+    }
     let sess = svc.store.get_session(svc.actor, j_req_str(args, "session")?)?
     if !sess.active {
         return .Err(EngineFault.new("session_closed", "Session is already closed"))
     }
     sess.grants = pe_plugin.GrantSet { bits: sess.grants.bits & svc.allowed_grants.bits }
+    // A caller without the grant must not learn the current branch head
+    // through a stale base or an existing receipt.
+    if svc.plugins.commands.get_view(op) is .Some(def) && def.grant is .Some(grant) {
+        sess.require_grant(grant)?
+    }
     let edits = match svc.plugins.commands.get_view(op) { .Some(def) => def.effect is .Edit, .None => false }
     let saves = edits && !j_opt_bool(args, "dryRun", false)
     if saves { svc.check_hold()? }
@@ -1821,7 +1830,8 @@ priv fn EngineService.dispatch_script_run_impl(
                         continue
                     }
                     check_author_timeout(started, std.perf.now_ns() / 1_000_000u64, budget)?
-                    let res = dispatch_call(mut svc, call_op, call_json)?
+                    let checked = svc.plugins.prepare_arguments(call_op, call_json)?
+                    let res = dispatch_call(mut svc, call_op, checked)?
                     check_author_timeout(started, std.perf.now_ns() / 1_000_000u64, budget)?
                     response_bytes += res.len()
                     calls_executed += 1u64

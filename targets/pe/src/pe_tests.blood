@@ -240,23 +240,31 @@ test "mcp_jsonrpc_dispatches_all_22_plugins_and_enforces_grants" {
 
         // Additional live JSON-RPC dispatches across diverse compiled plugins (incl. model_build Stage Grant check!)
         let mcp = engine.McpServer.new([], .None)
-        let ro_r = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+        let ro_r = match mcp.handle_raw_hosted<StockPluginBundle>(
             mut svc,
             .Some(bundle),
-            "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"branch\":\"main\",\"capabilities\":[\"read\"]}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"project\":\".\",\"requestKey\":\"mcp-open-read\",\"branch\":\"main\",\"capabilities\":[\"read\"]}}}",
+            // This fixture serves the in-memory project without opening a disk folder.
+            |mut s: engine.EngineService, op: str, payload: str, _active: Option<str>| -> Option<Result<str, engine.EngineFault>> {
+                if op == "session.open" { .Some(s.call(op, payload)) } else { .None }
+            },
         ) { .Some(x) => x, .None => { assert false; return } }
         let .Some(ro_sid) = extract_session_from_mcp_reply(ro_r) else { assert false; return }
         let mod_denied = match mcp.handle_raw_with_plugin<StockPluginBundle>(
             mut svc,
             .Some(bundle),
-            "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"tools/call\",\"params\":{\"name\":\"model_build\",\"arguments\":{\"session\":\"${ro_sid}\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"tools/call\",\"params\":{\"name\":\"model_build\",\"arguments\":{\"id\":\"test\",\"base\":\"read-only\",\"requestKey\":\"no-stage\",\"session\":\"${ro_sid}\"}}}",
         ) { .Some(x) => x, .None => { assert false; return } }
         assert mod_denied.contains("\"isError\":true") && mod_denied.contains("capability_denied")
 
-        let open_r = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+        let open_r = match mcp.handle_raw_hosted<StockPluginBundle>(
             mut svc,
             .Some(bundle),
-            "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\",\"execute\"]}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"project\":\".\",\"requestKey\":\"mcp-open-full\",\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\",\"execute\"]}}}",
+            // This fixture serves the in-memory project without opening a disk folder.
+            |mut s: engine.EngineService, op: str, payload: str, _active: Option<str>| -> Option<Result<str, engine.EngineFault>> {
+                if op == "session.open" { .Some(s.call(op, payload)) } else { .None }
+            },
         ) { .Some(x) => x, .None => { assert false; return } }
         let .Some(sid) = extract_session_from_mcp_reply(open_r) else { assert false; return }
 

@@ -1,0 +1,224 @@
+/// Check public arguments against the same catalog served by describe,
+/// MCP and the SDK. Nested domain constraints belong to the handler.
+namespace engine
+
+struct ArgumentField {
+    kind: str
+    encoded: str
+}
+
+struct CommandArguments {
+    fields: pe_codec.SortedMap<ArgumentField>
+    required: Vec<str>
+    accepted: Vec<str>
+    keyed: bool
+}
+
+fn CommandArguments.read(host: EnginePluginHost, spec: CommandSpec) -> CommandArguments {
+    let schema = object_value(public_input_schema(host, spec))
+    let fields = pe_codec.SortedMap.new<ArgumentField>()
+    let accepted: Vec<str> = []
+    if schema.get_view("properties") is .Some(props) && props is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            accepted.push(keys[i].clone())
+            let kind = j_opt_str(values[i], "type") ?? ""
+            let encoded = j_field_json(values[i], "type") ?? "null"
+            let _ = fields.insert(keys[i].clone(), ArgumentField { kind, encoded })
+        }
+    }
+    CommandArguments {
+        fields: move fields, required: j_opt_str_list(schema, "required"), accepted: move accepted
+        keyed: spec.effect == "edit" || spec.effect == "checkout"
+    }
+}
+
+priv fn argument_type_ok(kind: str, v: std.json.Value) -> bool {
+    match kind {
+        "object" => v.is_object()
+        "string" => v.is_str()
+        "integer" => v.as_u64() is .Some(_)
+        "number" => v.is_number()
+        "boolean" => v.is_bool()
+        "array" => v.is_array()
+        // A union or oneOf has no unique top-level type.
+        _ => true
+    }
+}
+
+priv fn CommandArguments.missing_fault(c: CommandArguments, name: str, missing: [str], unknown: [str]) -> EngineFault {
+    let detail = JsonOut.new()
+    detail.push_raw("{\"field\":"); detail.push_str(missing[0])
+    detail.push_raw(",\"name\":"); detail.push_str(name)
+    detail.push_raw(",\"unknown\":"); detail.push_str_list(unknown)
+    detail.push_raw(",\"missing\":{")
+    let names = ""
+    for i in 0u64..missing.len() {
+        if i > 0u64 { detail.push_byte(44u8); names.push(", ") }
+        names.push(missing[i])
+        detail.push_str(missing[i])
+        detail.push_byte(58u8)
+        if c.fields.get_view(missing[i]) is .Some(field) { detail.push_raw(field.encoded) }
+        else { detail.push_raw("null") }
+    }
+    detail.push_raw("}}")
+    EngineFault.with_detail("missing_argument", "${name} needs ${names}. See describe for an example", detail.into_str())
+}
+
+priv fn CommandArguments.check(c: CommandArguments, name: str, args: std.json.Value) -> Result<(), EngineFault> {
+    let .Object { keys, values } = args else { return .Err(EngineFault.new("bad_arguments", "Expected a JSON object")) }
+    let missing: Vec<str> = []
+    for key in c.required {
+        if args.get_view(key) is .None { missing.push(key.clone()) }
+    }
+    // Rust enables serde_json's preserve_order. Report the first supplied
+    // field and present the accepted fields in signature order.
+    let unknown: Vec<str> = []
+    let bad: Option<u64> = .None
+    for i in 0u64..keys.len() {
+        if c.fields.get_view(keys[i]) is .Some(field) {
+            if bad is .None && !argument_type_ok(field.kind, values[i]) {
+                bad = .Some(i)
+            }
+        } else {
+            unknown.push(keys[i].clone())
+        }
+    }
+    if !missing.is_empty() { return .Err(c.missing_fault(name, missing.view_of(), unknown.view_of())) }
+    if !unknown.is_empty() {
+        let detail = JsonOut.new()
+        detail.push_raw("{\"field\":"); detail.push_str(unknown[0])
+        detail.push_raw(",\"name\":"); detail.push_str(name)
+        detail.push_raw(",\"unknown\":"); detail.push_str_list(unknown.view_of())
+        detail.push_raw(",\"accepted\":"); detail.push_str_list(c.accepted.view_of())
+        detail.push_byte(125u8)
+        return .Err(EngineFault.with_detail("unknown_argument", "Unknown argument. Check the command signature", detail.into_str()))
+    }
+    if bad is .Some(i) && c.fields.get_view(keys[i]) is .Some(field) {
+        let detail = JsonOut.new()
+        detail.push_raw("{\"field\":"); detail.push_str(keys[i])
+        detail.push_raw(",\"expected\":"); detail.push_raw(field.encoded)
+        detail.push_byte(125u8)
+        return .Err(EngineFault.with_detail("bad_type", "Argument has the wrong type", detail.into_str()))
+    }
+    if c.keyed && !j_opt_bool(args, "dryRun", false) { let _ = extract_request_key(args)? }
+    .Ok(())
+}
+
+fn CommandArguments.prepare(c: CommandArguments, name: str, text: str) -> Result<str, EngineFault> {
+    let args = parse_json_any(text)?
+    if !args.is_object() { return .Err(EngineFault.new("bad_arguments", "Expected a JSON object")) }
+    let changed = false
+    for alias in ["key", "request_key"] {
+        if args.get_view(alias) is .None { continue }
+        if args.get_view("requestKey") is .Some(_) { return .Err(EngineFault.new("invalid_request", "duplicate request key")) }
+        if take_member(mut args, alias) is .Some(value) {
+            let _ = drop_member(mut args, alias)
+            set_member(mut args, "requestKey", move value)
+            changed = true
+        }
+    }
+    if name == "model.build" && args.get_view("only") is .Some(_) {
+        set_member(mut args, "dryRun", std.json.Value.Bool { value: true })
+        changed = true
+    }
+    for key in ["session", "requestKey"] {
+        if !c.fields.contains(key) && args.get_view(key) is .Some(_) {
+            let _ = drop_member(mut args, key)
+            changed = true
+        }
+    }
+    c.check(name, args)?
+    if changed { .Ok(std.json.encode<std.json.Value>(args)) } else { .Ok(text.clone()) }
+}
+
+/// A host may have only some of the stock plugins, or its own custom
+/// commands. Leave unregistered names to the existing routing diagnostics.
+priv fn EnginePluginHost.cache_arguments(mut host: EnginePluginHost, name: str) -> bool {
+    if !host.argument_checks.contains(name) {
+        let spec = if host.commands.get_view(name) is .Some(def) { linked_command(host, def) }
+        else if find_core_command(name) is .Some(core) { move core }
+        else { return false }
+        let rules = CommandArguments.read(host, spec)
+        let _ = host.argument_checks.insert(name.clone(), move rules)
+    }
+    true
+}
+
+pub fn EnginePluginHost.prepare_arguments(mut host: EnginePluginHost, name: str, text: str) -> Result<str, EngineFault> {
+    if !host.cache_arguments(name) { return .Ok(text.clone()) }
+    let .Some(c) = host.argument_checks.get_view(name) else { return .Err(EngineFault.new("internal", "Missing argument definition")) }
+    c.prepare(name, text)
+}
+
+/// MCP's generic call takes the registry name and session outside the
+/// operation payload. Verify the outer fields before touching any project.
+pub fn EnginePluginHost.prepare_mcp_call(mut host: EnginePluginHost, outer: std.json.Value) -> Result<(str, str), EngineFault> {
+    let .Object { keys, .. } = outer else { return .Err(EngineFault.new("invalid_request", "unexpected call argument")) }
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if key != "name" && key != "session" && key != "args" { return .Err(EngineFault.new("invalid_request", "unexpected call argument")) }
+    }
+    let name = j_req_str(outer, "name")?
+    if !host.cache_arguments(name) {
+        let detail = JsonOut.new()
+        detail.push_raw("{\"name\":"); detail.push_str(name); detail.push_byte(125u8)
+        return .Err(EngineFault.with_detail("unknown_operation", "Use search to find an available operation", detail.into_str()))
+    }
+    let .Some(c) = host.argument_checks.get_view(name) else { return .Err(EngineFault.new("internal", "Missing argument definition")) }
+    let payload = outer.get_view("args")
+    let invalid = "pass args as an object and session on the call"
+    let .Some(args) = payload else { return .Err(EngineFault.new("invalid_request", invalid)) }
+    if !args.is_object() || args.get_view("session") is .Some(_) { return .Err(EngineFault.new("invalid_request", invalid)) }
+    let inner = std.json.encode<std.json.Value>(args)
+    if c.fields.contains("session") {
+        let required = false
+        for k in c.required { if k == "session" { required = true } }
+        let sid: Option<str> = if required { .Some(j_req_str(outer, "session")?) } else { j_opt_str(outer, "session") }
+        if sid is .Some(s) { inner = inject_session_arg(inner, s)? }
+    }
+    let checked = c.prepare(name, inner)?
+    .Ok((move name, move checked))
+}
+
+test "command payload aliases are canonical before validation and replay" {
+    let host = EnginePluginHost.new()
+    for alias in ["request_key", "key"] {
+        let input = "{\"session\":\"s\",\"base\":\"r\",\"ops\":[],\"${alias}\":\"retry\"}"
+        let .Ok(text) = host.prepare_arguments("scene.patch", input) else { assert false; return }
+        let .Ok(v) = parse_json_obj(text) else { assert false; return }
+        assert j_opt_str(v, "requestKey") == .Some("retry")
+        assert v.get_view(alias) is .None
+        assert host.prepare_arguments("scene.patch", text) == .Ok(text.clone())
+    }
+    let .Err(both) = host.prepare_arguments("scene.patch", r#"{"request_key":"a","key":"b"}"#) else { assert false; return }
+    assert both.code == "invalid_request" && both.message == "duplicate request key"
+    let .Ok(guide) = host.prepare_arguments("guide", r#"{"requestKey":false,"session":1,"topic":"model"}"#) else { assert false; return }
+    assert guide == r#"{"topic":"model"}"#
+    let preview = r#"{"session":"id","base":"r","ops":[],"dryRun":true}"#
+    assert host.prepare_arguments("scene.patch", preview) == .Ok(preview.clone())
+}
+
+test "command diagnostics preserve signature order and caller order independently" {
+    let host = EnginePluginHost.new()
+    let .Err(missing) = host.prepare_arguments("scene.patch", r#"{"z":true,"a":false}"#) else { assert false; return }
+    assert missing.code == "missing_argument"
+    assert missing.detail_json.contains(r#""unknown":["z","a"]"#)
+    assert missing.message == "scene.patch needs base, ops, session. See describe for an example"
+    let .Err(bad) = host.prepare_arguments("scene.patch", r#"{"session":"s","ops":2,"base":null}"#) else { assert false; return }
+    assert bad.code == "bad_type" && bad.detail_json == r#"{"field":"ops","expected":"array"}"#
+    let .Err(unknown) = host.prepare_arguments("scene.patch", r#"{"session":"s","ops":2,"base":null,"z":1,"a":2}"#) else { assert false; return }
+    assert unknown.code == "unknown_argument"
+    assert unknown.detail_json.contains(r#""field":"z""#) && unknown.detail_json.contains(r#""unknown":["z","a"]"#)
+}
+
+test "MCP separates outer arguments and quotes the session as data" {
+    let host = EnginePluginHost.new()
+    let with_session = object_value(r#"{"name":"scene.patch","args":{"session":false}}"#)
+    let .Err(bad) = host.prepare_mcp_call(with_session) else { assert false; return }
+    assert bad.message == "pass args as an object and session on the call"
+    let outer = object_value(r#"{"name":"scene.patch","session":"x\",\"dryRun\":true,\"a\":\"","args":{"base":"r","ops":[],"requestKey":"k"}}"#)
+    let .Ok((name, text)) = host.prepare_mcp_call(outer) else { assert false; return }
+    let .Ok(payload) = parse_json_obj(text) else { assert false; return }
+    assert name == "scene.patch" && j_opt_str(payload, "session") == j_opt_str(outer, "session")
+    assert payload.get_view("dryRun") is .None && payload.get_view("a") is .None
+}

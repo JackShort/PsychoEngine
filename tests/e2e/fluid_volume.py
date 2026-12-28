@@ -98,13 +98,15 @@ def run(engine, out):
         (dict(volumeEdge=48, frames=76), "32 MiB"),
         (dict(holdFrom=1), "volumeEdge"),
         (dict(volumeEdge=24, author=" \t"), "author must be nonblank text"),
-        (dict(volumeEdge=24, license={}), "license must be nonblank text"),
-        (dict(volumeEdge=24, license=None), "license must be nonblank text"),
+        (dict(volumeEdge=24, license={}), "bad_type"),
+        (dict(volumeEdge=24, license=None), "bad_type"),
         (dict(volumeEdge=24, author="A\nB"), "author must be nonblank text"),
         (dict(volumeEdge=24, author="ø" * 129), "256 UTF-8 bytes"),
         (dict(volumeEdge=24, license="ø" * 2049), "4096 UTF-8 bytes"),
     ]):
-        refused(lambda: bake(f"bad-{i}", id="flare", **opts), reason)
+        error = refused(lambda: bake(f"bad-{i}", id="flare", **opts), reason)
+        if reason == "bad_type":
+            assert "'field': 'license'" in error and "'expected': 'string'" in error, error
         assert head() == before
     options = dict(id="flare", volumeEdge=24, holdFrom=2, frames=16, heatRange=[500, 1400], ease=2)
     first = bake("first", entity="impact", position=[1, 0, -3], **options)

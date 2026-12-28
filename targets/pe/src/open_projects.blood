@@ -407,7 +407,11 @@ priv fn OpenProject.try_answer_host_envelope(
     if engine.j_opt_str(req, "actor") is .Some(a) && a != p.svc.actor { return .None }
     if engine.j_opt_str(req, "schema") is .Some(sc) && !sc.is_empty() && sc != schema { return .None }
     let id_json = match engine.j_field_json(req, "id") { .Some(s) => s, .None => "null" }
-    let args_json = match engine.j_field_json(req, "args") { .Some(a) => a, .None => "{}" }
+    let raw = match engine.j_field_json(req, "args") { .Some(a) => a, .None => "{}" }
+    let args_json = match p.svc.plugins.prepare_arguments(op_name, raw) {
+        .Ok(pl) => move pl
+        .Err(_) => return .None
+    }
     if daemon_browser_operation(p.svc, op_name, args_json) { return .None }
 
     let reply = ""
@@ -422,7 +426,11 @@ priv fn OpenProject.try_answer_host_envelope(
         let cli_is_bg_op = cli_op != "build.create" && engine.JobKind.of_operation(cli_op) is .Some(_)
         let wants_host = cli_op.starts_with("runtime.") || p.svc.plugins.commands.contains(cli_op) || cli_is_bg_op
         if !wants_host { return .None }
-        let cli_payload = match build_direct_args_json_checked(cli_op, argv.view_of()) {
+        let cli_raw = match build_direct_args_json_checked(cli_op, argv.view_of()) {
+            .Ok(pl) => pl
+            .Err(_) => return .None
+        }
+        let cli_payload = match p.svc.plugins.prepare_arguments(cli_op, cli_raw) {
             .Ok(pl) => pl
             .Err(_) => return .None
         }

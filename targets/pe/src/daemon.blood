@@ -340,7 +340,11 @@ priv fn execute_resident_cli_op(
     }
 
     // Direct engine or compiled plugin command
-    let payload_json = match build_direct_args_json_checked(op, argv) {
+    let raw = match build_direct_args_json_checked(op, argv) {
+        .Ok(p) => p
+        .Err(f) => return (1u8, .Some(f.to_envelope_json(op)), .None)
+    }
+    let payload_json = match svc.plugins.prepare_arguments(op, raw) {
         .Ok(p) => p
         .Err(f) => return (1u8, .Some(f.to_envelope_json(op)), .None)
     }
@@ -526,7 +530,11 @@ priv fn dispatch_daemon_message(
     let schema = engine.registry_schema_digest()
     let id_json = match engine.j_field_json(req, "id") { .Some(s) => s, .None => "null" }
     let op_name = match engine.j_opt_str(req, "op") { .Some(o) => o, .None => "" }
-    let args_json = match engine.j_field_json(req, "args") { .Some(a) => a, .None => "{}" }
+    let raw = match engine.j_field_json(req, "args") { .Some(a) => a, .None => "{}" }
+    let args_json = match svc.plugins.prepare_arguments(op_name, raw) {
+        .Ok(p) => move p
+        .Err(f) => return (.Some(fault_envelope(svc.actor, id_json, schema, op_name, f)), false)
+    }
 
     if op_name == engine.DAEMON_SHUTDOWN_OP || op_name == "shutdown" {
         let res = "{\"ok\":true,\"shuttingDown\":true,\"requestsServed\":${requests_served}}"
@@ -1870,6 +1878,16 @@ needs {
             return (cli_envelope(req_actor, id_json, schema, 1u8, .Some(f.to_envelope_json(eff_op)), .None), false)
         }
         return (fault_envelope(req_actor, id_json, schema, eff_op, f), false)
+    }
+
+    match svc.plugins.prepare_arguments(eff_op, eff_args) {
+        .Ok(p) => { eff_args = move p }
+        .Err(f) => {
+            if is_cli_wrap {
+                return (cli_envelope(req_actor, id_json, schema, 1u8, .Some(f.to_envelope_json(eff_op)), .None), false)
+            }
+            return (fault_envelope(req_actor, id_json, schema, eff_op, f), false)
+        }
     }
 
     // Resolve and open project SQLite store for this request only.

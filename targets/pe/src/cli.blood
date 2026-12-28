@@ -264,10 +264,14 @@ pub fn run_mcp_self_test(
     let all_exposed = missing_cmds == 0u64 && reg_cmds.len() == reg_summary.total_commands
 
     // 3. Open READ-ONLY session + FULL session via tools/call
-    let ro_resp = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+    let ro_resp = match mcp.handle_raw_hosted<StockPluginBundle>(
         mut svc,
         .Some(bundle),
-        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"branch\":\"main\",\"capabilities\":[\"read\"]}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"project\":\".\",\"requestKey\":\"mcp-open-read\",\"branch\":\"main\",\"capabilities\":[\"read\"]}}}",
+        // This fixture serves the in-memory project without opening a disk folder.
+        |mut s: engine.EngineService, op: str, payload: str, _active: Option<str>| -> Option<Result<str, engine.EngineFault>> {
+            if op == "session.open" { .Some(s.call(op, payload)) } else { .None }
+        },
     ) {
         .Some(r) => r
         .None => return .Err(engine.EngineFault.new("mcp_error", "session_open(read) returned no response"))
@@ -276,10 +280,14 @@ pub fn run_mcp_self_test(
         return .Err(engine.EngineFault.new("mcp_error", "failed to extract read-only session id"))
     }
 
-    let full_resp = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+    let full_resp = match mcp.handle_raw_hosted<StockPluginBundle>(
         mut svc,
         .Some(bundle),
-        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\",\"execute\"]}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"project\":\".\",\"requestKey\":\"mcp-open-full\",\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\",\"execute\"]}}}",
+        // This fixture serves the in-memory project without opening a disk folder.
+        |mut s: engine.EngineService, op: str, payload: str, _active: Option<str>| -> Option<Result<str, engine.EngineFault>> {
+            if op == "session.open" { .Some(s.call(op, payload)) } else { .None }
+        },
     ) {
         .Some(r) => r
         .None => return .Err(engine.EngineFault.new("mcp_error", "session_open(full) returned no response"))
@@ -337,7 +345,7 @@ pub fn run_mcp_self_test(
         let r = match mcp.handle_raw_with_plugin<StockPluginBundle>(
             mut svc,
             .Some(bundle),
-            "{\"jsonrpc\":\"2.0\",\"id\":${next_id},\"method\":\"tools/call\",\"params\":{\"name\":\"model_inspect\",\"arguments\":{\"session\":\"${ro_sid}\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":${next_id},\"method\":\"tools/call\",\"params\":{\"name\":\"model_inspect\",\"arguments\":{\"id\":\"trial\",\"session\":\"${ro_sid}\"}}}",
         ) { .Some(x) => x, .None => "" }
         next_id += 1u64
         // The modeler plugin handles `model.inspect` directly (returning a real response or parameter fault, never UnknownMethod).
@@ -352,30 +360,41 @@ pub fn run_mcp_self_test(
         let denied = match mcp.handle_raw_with_plugin<StockPluginBundle>(
             mut svc,
             .Some(bundle),
-            "{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"tools/call\",\"params\":{\"name\":\"navigation_clear\",\"arguments\":{\"session\":\"${ro_sid}\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"tools/call\",\"params\":{\"name\":\"navigation_clear\",\"arguments\":{\"base\":\"read-only\",\"requestKey\":\"no-stage\",\"session\":\"${ro_sid}\"}}}",
         ) { .Some(x) => x, .None => "" }
         grant_denied_ok = denied.contains("\"isError\":true") && denied.contains("capability_denied")
 
+        let mcp_base = svc.store.branch_head("main")?
         let allowed = match mcp.handle_raw_with_plugin<StockPluginBundle>(
             mut svc,
             .Some(bundle),
-            "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/call\",\"params\":{\"name\":\"navigation_clear\",\"arguments\":{\"session\":\"${full_sid}\",\"requestKey\":\"mcp-nav-clear\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/call\",\"params\":{\"name\":\"navigation_clear\",\"arguments\":{\"base\":\"${mcp_base}\",\"session\":\"${full_sid}\",\"requestKey\":\"mcp-nav-clear\"}}}",
         ) { .Some(x) => x, .None => "" }
         grant_allowed_ok = allowed.contains("\"isError\":false")
     } else if bundle.filter.has(IDX_OCEAN) {
         let denied = match mcp.handle_raw_with_plugin<StockPluginBundle>(
             mut svc,
             .Some(bundle),
-            "{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"tools/call\",\"params\":{\"name\":\"water_clear\",\"arguments\":{\"session\":\"${ro_sid}\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"tools/call\",\"params\":{\"name\":\"water_clear\",\"arguments\":{\"base\":\"read-only\",\"requestKey\":\"no-stage\",\"session\":\"${ro_sid}\"}}}",
         ) { .Some(x) => x, .None => "" }
         grant_denied_ok = denied.contains("\"isError\":true") && denied.contains("capability_denied")
 
+        // Clearing an absent ocean configuration correctly fails. Stage a real
+        // spectrum first, then clear the resulting revision in the same project.
+        let initial_base = svc.store.branch_head("main")?
+        let configured = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/call\",\"params\":{\"name\":\"water_configure\",\"arguments\":{\"base\":\"${initial_base}\",\"session\":\"${full_sid}\",\"requestKey\":\"mcp-water-create\",\"value\":{\"spectral\":{\"level\":0.25,\"wind\":[-8,0],\"fetch\":80000}}}}}",
+        ) { .Some(x) => x, .None => "" }
+        let mcp_base = svc.store.branch_head("main")?
         let allowed = match mcp.handle_raw_with_plugin<StockPluginBundle>(
             mut svc,
             .Some(bundle),
-            "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/call\",\"params\":{\"name\":\"water_clear\",\"arguments\":{\"session\":\"${full_sid}\",\"requestKey\":\"mcp-water-clear\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":52,\"method\":\"tools/call\",\"params\":{\"name\":\"water_clear\",\"arguments\":{\"base\":\"${mcp_base}\",\"session\":\"${full_sid}\",\"requestKey\":\"mcp-water-clear\"}}}",
         ) { .Some(x) => x, .None => "" }
-        grant_allowed_ok = allowed.contains("\"isError\":false")
+        grant_allowed_ok = configured.contains("\"isError\":false") && mcp_base != initial_base
+            && allowed.contains("\"isError\":false")
     }
 
     // 6. resources/read
@@ -2572,38 +2591,32 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std
     let args_str = match engine.j_field_json(params, "arguments") { .Some(s) => s, .None => "{}" }
     let .Ok(args_val) = engine.parse_json_obj(args_str) else { return .None }
 
-    let (op_name, eff_args): (str, str) = if tname == "call" {
+    let (op_name, eff_args) = if tname == "call" {
         let cand = engine.j_opt_str(args_val, "name") ?? ""
-        let is_rt = host_live_operation(svc, cand)
-        let is_kg = cand == "kit.generate"
-        if !is_rt && !is_kg { return .None }
-        let inner = match engine.j_field_json(args_val, "args") { .Some(s) => s, .None => "{}" }
-        let merged = match engine.j_opt_str(args_val, "session") {
-            .Some(sid) => inject_session_into_json(inner, .Some(sid))
-            .None => inner
+        if cand != "kit.generate" && !host_live_operation(svc, cand) { return .None }
+        match svc.plugins.prepare_mcp_call(args_val) {
+            .Ok(pair) => move pair
+            .Err(f) => return .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
         }
-        (cand, merged)
-    } else if tname == "kit_generate" {
-        if !mcp.is_direct_op(svc, "kit.generate") { return .None }
-        ("kit.generate", args_str)
-    } else if host_live_operation(svc, tname.replace("_", ".")) {
-        let dotted = tname.replace("_", ".")
-        if !mcp.is_direct_op(svc, dotted) { return .None }
-        (dotted, args_str)
     } else {
-        return .None
+        let dotted = tname.replace("_", ".")
+        if (dotted != "kit.generate" && !host_live_operation(svc, dotted)) || !mcp.is_direct_op(svc, dotted) { return .None }
+        let checked = match mcp.direct_arguments(mut svc.plugins, dotted, args_val, args_str) {
+            .Ok(v) => move v
+            .Err(f) => return .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
+        }
+        (move dotted, move checked)
     }
-
     if op_name == "kit.generate" {
         return match svc.kit_generate(eff_args) {
             .Ok(val) => .Some(mcp_stdio_tool_reply(id_json, val, false))
-            .Err(f) => .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json("kit.generate"), true))
+            .Err(f) => .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
         }
     }
 
     match execute_host_runtime_op(mut svc, home, op_name, eff_args) {
         .Ok(val) => .Some(mcp_stdio_tool_reply_with_thumbs(svc, id_json, val, false))
-        .Err(f) => .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(op_name), true))
+        .Err(f) => .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
     }
 }
 
@@ -2741,25 +2754,22 @@ needs { ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std
     let args_str = match engine.j_field_json(params, "arguments") { .Some(s) => s, .None => "{}" }
     let .Ok(args_val) = engine.parse_json_obj(args_str) else { return .None }
 
-    let (op_name, eff_args): (str, str) = if tname == "call" {
+    let (op_name, eff_args) = if tname == "call" {
         let cand = engine.j_opt_str(args_val, "name") ?? ""
         if !mcp_hosted_op(cand) { return .None }
-        let inner = match engine.j_field_json(args_val, "args") { .Some(s) => s, .None => "{}" }
-        if engine.parse_json_obj(inner) is .Ok(iv) && iv.get_view("session") is .Some(_) {
-            let f = engine.EngineFault.new("invalid_request", "pass session at the top level of call, not inside args")
-            return .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(cand), true))
+        match svc.plugins.prepare_mcp_call(args_val) {
+            .Ok(pair) => move pair
+            .Err(f) => return .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
         }
-        let merged = match engine.j_opt_str(args_val, "session") {
-            .Some(sid) => inject_session_into_json(inner, .Some(sid))
-            .None => inject_session_into_json(inner, mcp.active_session)
-        }
-        (cand, merged)
     } else {
         let dotted = tname.replace("_", ".")
         if !mcp_hosted_op(dotted) || !mcp.is_direct_op(svc, dotted) { return .None }
-        (dotted, inject_session_into_json(args_str, mcp.active_session))
+        let checked = match mcp.direct_arguments(mut svc.plugins, dotted, args_val, args_str) {
+            .Ok(v) => move v
+            .Err(f) => return .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
+        }
+        (move dotted, move checked)
     }
-
     if op_name.starts_with("job.") || op_name == "script.submit" {
         reconcile_detached_cli_jobs(mut svc, direct_db)
     }
@@ -2779,7 +2789,7 @@ needs { ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std
     }
     match move outcome {
         .Ok(val) => .Some(mcp_stdio_tool_reply(id_json, val, false))
-        .Err(f) => .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(op_name), true))
+        .Err(f) => .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
     }
 }
 
@@ -2925,19 +2935,15 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
 
     let eff_args = if tname == "build_create" {
         if !mcp.is_direct_op(svc, "build.create") { return .None }
-        args_str
+        match mcp.direct_arguments(mut svc.plugins, "build.create", args_val, args_str) {
+            .Ok(v) => move v
+            .Err(f) => return .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
+        }
     } else if tname == "call" {
         if (engine.j_opt_str(args_val, "name") ?? "") != "build.create" { return .None }
-        let inner = match engine.j_field_json(args_val, "args") { .Some(s) => s, .None => "{}" }
-        match engine.j_opt_str(args_val, "session") {
-            .Some(sid) => {
-                if engine.parse_json_obj(inner) is .Ok(iv) && engine.j_opt_str(iv, "session") is .Some(_) {
-                    let f = engine.EngineFault.new("invalid_request", "pass session at the top level of call, not inside args")
-                    return .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json("build.create"), true))
-                }
-                inject_session_into_json(inner, .Some(sid))
-            }
-            .None => inner
+        match svc.plugins.prepare_mcp_call(args_val) {
+            .Ok((_, v)) => move v
+            .Err(f) => return .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
         }
     } else {
         return .None
@@ -2945,7 +2951,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
 
     match execute_sync_build_create(mut svc, eff_args) {
         .Ok(val) => .Some(mcp_stdio_tool_reply(id_json, val, false))
-        .Err(f) => .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json("build.create"), true))
+        .Err(f) => .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
     }
 }
 
@@ -4835,7 +4841,10 @@ needs { ModelProgress, AuthorCache, engine.Errands,
         .Ok(p) => p
         .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
     }
-    let payload_json = inject_session_into_json(raw_payload, lead_session)
+    let payload_json = match svc.plugins.prepare_arguments(op, inject_session_into_json(raw_payload, lead_session)) {
+        .Ok(p) => move p
+        .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
+    }
     let guide_text_only = op == "guide" && has_flag(args.view_of(), "--text")
 
     // 13a. Auto-forward eligible run calls (`RESIDENT_CALLS`) to stay-alive `pe __resident <addr>`
