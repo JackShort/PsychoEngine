@@ -8,7 +8,7 @@ fn DesktopScript.held(s: DesktopScript, step: std.json.Value) -> world.Modifiers
         interface.j_get_flag(step,"alt"),interface.j_get_flag(step,"meta")))
 }
 
-fn script_event(kind: str, held: world.Modifiers) -> std.json.Value {
+fn script_event(kind: str, held: world.Modifiers, drag: Option<DragHold> = .None) -> std.json.Value {
     let event = std.json.object()
     let bits = held.bits
     event.push("type",interface.j_str(kind))
@@ -17,6 +17,13 @@ fn script_event(kind: str, held: world.Modifiers) -> std.json.Value {
     event.push("alt",interface.j_bool((bits & 4u32) != 0u32))
     event.push("meta",interface.j_bool((bits & 8u32) != 0u32))
     event.push("control",interface.j_bool((bits & 9u32) != 0u32))
+    if drag is .Some(d) {
+        event.push("device",interface.j_str("mouse"))
+        event.push("id",interface.j_i64(d.id))
+        event.push("button",interface.j_i64(d.button))
+        event.push("x",interface.j_f64(d.x))
+        event.push("y",interface.j_f64(d.y))
+    }
     event.finish()
 }
 
@@ -83,8 +90,7 @@ fn DesktopScript.pointer(
     if p.kind=="motion" {
         if !hold.locked || !playing { return .None }
         if hold.drag_by(p.x,p.y) is .Some(d) {
-            let drag = ScriptPointer {kind:"pointermove",button:d.button,x:d.x,y:d.y}
-            return .Some(drag.event(mods))
+            return .Some(script_event("pointermove",d.mods,.Some(d)))
         }
         devices.input.look(p.x,p.y,.Captured,true)
         return .None
@@ -96,13 +102,12 @@ fn DesktopScript.pointer(
     let hit = down && on_ui_control(semantics,p.x,p.y)
     let held = devices.input.held_with(mods)
     if p.device=="mouse" {
-        hold.observe(p.kind,p.button,1i64,p.x,p.y)
+        hold.observe(p.kind,p.button,1i64,p.x,p.y,.Some(mods))
         if up {
             let (ended,_) = hold.end_drag(p.button)
             if ended is .Some(d) {
                 devices.pointer = .Some(at)
-                let drag = ScriptPointer {kind:p.kind.clone(),button:d.button,x:d.x,y:d.y}
-                return .Some(drag.event(mods))
+                return .Some(script_event("pointerup",mods,.Some(d)))
             }
         }
         if down && playing && (hold.locked || !hit) && p.button>=0i64 {
