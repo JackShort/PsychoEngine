@@ -30,15 +30,44 @@ await fixture(async(page, errors)=>{
       if(before!==g.digest())throw Error('Rendering changed simulation state')
       g.advance(1)
     }
-    return samples
+    // Keep the right seat outside the volume while the left goes from a
+    // settled background to gas and back. Resize the two seats independently
+    // and then drop the split without resetting the exposure.
+    const split=[]
+    const before=g.digest()
+    for(let i=0;i<=18;i++){
+      const effects=(i>=9 && i<12) || i>=14
+      const size=i>=14 ? .375 : .5
+      const near={eye:[0,2,0],target:[0,2,-4],fov:48}
+      const far={...near,eye:[0,2,-2.6]}
+      const views=i===18?undefined:[{...near,rect:[0,0,size,1]},{...far,rect:[size,0,1-size,1]}]
+      await new Promise(requestAnimationFrame)
+      r.capturePresented()
+      const opts={...near,views,seconds:0,strength:0,jitter:true,alpha:1,grade:{bloom:.7,grain:0},
+        fog:0,exposure:1,effects,cut:i===0}
+      if(!r.draw(g,JSON.stringify(opts)))throw Error('Lost split gas frame '+i)
+      const pixels=await r.presentedPixels()
+      const red=x=>{
+        const at=(width*(height/2)+x)*3
+        return Math.round(pixels[at]*255)-Math.round(pixels[at+2]*255)
+      }
+      split.push({i,effects,left:red(i===18?128:64),right:red(192)})
+    }
+    if(before!==g.digest())throw Error('Split presentation changed gameplay')
+    return {samples,split}
   },{width,height})
   console.log(JSON.stringify(views))
   assert.deepEqual(errors,[])
-  for(const [i,{left,right,lighting,clips}] of views.entries()){
+  for(const [i,{left,right,lighting,clips}] of views.samples.entries()){
     assert.equal(lighting,true,'Participating fog lighting')
     assert.equal(clips,1,'One clip in the resident page')
     if(i===0)assert.ok(right>24 && left<Math.trunc(right/2),'The wall occludes half the gas')
     else if(i===1)assert.ok(left>24 && right>24,'Both rays originate in the gas')
     else assert.ok(left<24 && right<24,i===2?'Volume behind camera':'Empty second frame')
+  }
+  for(const {i,effects,left,right} of views.split){
+    if(i<18)assert.ok(right<24,'Gas leaked into the other camera at frame '+i)
+    if(effects)assert.ok(left>24,'Visible gas missing at frame '+i)
+    else if(i===13 || i===8)assert.ok(left<24,'Stale gas persisted at frame '+i)
   }
 },{root:path.dirname(base),client:app,content:app,width,height})
