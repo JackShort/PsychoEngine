@@ -1,0 +1,110 @@
+/// The same frame ranges and localized lines are used by the game player,
+/// the Cinema editor and the browser timeline. End frames are exclusive.
+namespace pe_codec
+
+pub const CAPTION_BYTES: u64 = 640u64
+pub const CAPTION_LOCALES: u64 = 64u64
+pub const CAPTION_ERROR: str = "a caption is a text of up to 640 bytes, or one for each language, such as {\"en\":\"Yes\",\"de\":\"Ja\"}"
+
+pub struct Subtitle {
+    pub start: u32
+    pub end: u32
+    pub text: std.json.Value
+}
+
+pub fn caption_tag(tag: str) -> bool {
+    if tag.len() < 2u64 || tag.len() > 35u64 { return false }
+    let bytes: [u8] = tag
+    for c in bytes {
+        if c != 45u8 && !(c >= 48u8 && c <= 57u8) && !(c >= 65u8 && c <= 90u8) && !(c >= 97u8 && c <= 122u8) { return false }
+    }
+    true
+}
+
+pub fn valid_caption(text: std.json.Value) -> bool {
+    if text is .Str { value } { return value.len() <= CAPTION_BYTES }
+    let .Object { keys, values } = text else { return false }
+    if keys.len() == 0u64 || keys.len() > CAPTION_LOCALES { return false }
+    for i in 0u64..keys.len() {
+        if !caption_tag(keys[i]) { return false }
+        let .Str { value } = values[i] else { return false }
+        if value.len() > CAPTION_BYTES { return false }
+    }
+    true
+}
+
+pub fn language(locale: str) -> str {
+    let bytes: [u8] = locale
+    for i in 0u64..bytes.len() { if bytes[i] == 45u8 { return locale[0u64..i].clone() } }
+    locale.clone()
+}
+
+/// Match the exact tag, its language, English, then the first tag by name.
+pub fn caption_in(text: std.json.Value, locale: str) -> str {
+    if text is .Str { value } { return value.clone() }
+    let .Object { keys, values } = text else { return "" }
+    if keys.len() == 0u64 { return "" }
+    let base = language(locale)
+    let best = 0u64
+    let rank = 4u32
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        let .Str { .. } = values[i] else { return "" }
+        let r = if key == locale { 0u32 } else if key == base { 1u32 } else if key == "en" { 2u32 } else { 3u32 }
+        if r < rank || (r == rank && cmp_str_bytes(key, keys[best]) is .Less) {
+            rank = r
+            best = i
+        }
+    }
+    values[best].as_str() ?? ""
+}
+
+pub fn read_subtitles(sequence: std.json.Value) -> Result<Vec<Subtitle>, str> {
+    let .Some(subtitles) = sequence.get_view("subtitles") else { return .Ok([]) }
+    let .List { items } = subtitles else { return .Err("subtitles must be an array") }
+    let out = Vec.with_capacity<Subtitle>(items.len())
+    for index in 0u64..items.len() {
+        let line = items[index]
+        let .Object { keys, .. } = line else { return .Err("expected a subtitle object") }
+        for i in 0u64..keys.len() {
+            let key = keys[i]
+            if key != "range" && key != "text" { return .Err("unknown field ${key} in subtitle") }
+        }
+        let .Some(.List { items: pair }) = line.get_view("range") else { return .Err("expected subtitle range") }
+        if pair.len() != 2u64 { return .Err("expected a pair of subtitle frame numbers") }
+        let invalid = 4294967296u64
+        let start = pair[0u64].as_u64() ?? invalid
+        let end = pair[1u64].as_u64() ?? invalid
+        if start >= invalid || end >= invalid { return .Err("expected unsigned subtitle frame numbers") }
+        let .Some(text) = line.get_view("text") else { return .Err("missing subtitle text") }
+        out.push(Subtitle { start: start.to_u32(), end: end.to_u32(), text: text.to_owned() })
+    }
+    .Ok(move out)
+}
+
+pub fn check_subtitles(lines: [Subtitle], end_frame: u32, in_game: bool) -> Result<(), str> {
+    let free = 0u32
+    for line in lines {
+        if line.start < free { return .Err("subtitle at frame ${line.start}: it starts before the one in front of it has ended") }
+        if line.end <= line.start || line.end > end_frame {
+            return .Err("subtitle at frame ${line.start}: its range needs a frame at least, and ends with the sequence at the latest")
+        }
+        if !valid_caption(line.text) { return .Err("subtitle at frame ${line.start}: ${CAPTION_ERROR}") }
+        free = line.end
+    }
+    if in_game && lines.len() > 1024u64 {
+        return .Err("${lines.len()} subtitles, at most 1024 are allowed in a sequence that a game plays")
+    }
+    .Ok(())
+}
+
+pub fn subtitle_at(lines: [Subtitle], frame: f64) -> Option<view std.json.Value> {
+    let lo = 0u64
+    let hi = lines.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if lines[mid].start.to_f64() <= frame { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 || frame >= lines[lo - 1u64].end.to_f64() { return .None }
+    .Some(lines[lo - 1u64].text)
+}

@@ -1,0 +1,45 @@
+namespace pe_codec
+
+test "subtitles use half open ranges, gaps and locale precedence independent of JSON order" {
+    let .Ok(seq) = try std.json.Value.parse(r#"{"subtitles":[
+        {"range":[0,4],"text":"Start"},
+        {"range":[4,7],"text":{"de":"Hallo","en":"Hi","pt":"Oi","pt-BR":"Olá"}},
+        {"range":[10,12],"text":{"fr":"Oui","de":"Ja"}}
+    ]}"#) else { assert false; return }
+    let .Ok(lines) = read_subtitles(seq) else { assert false; return }
+    assert check_subtitles(lines.view_of(),12u32,true) is .Ok(_)
+    assert check_subtitles(lines.view_of(),11u32,false) is .Err(_)
+    assert subtitle_at(lines.view_of(),-1.0f64) is .None
+    let .Some(a) = subtitle_at(lines.view_of(),3.99f64) else { assert false; return }
+    assert caption_in(a,"en") == "Start"
+    let .Some(b) = subtitle_at(lines.view_of(),4.0f64) else { assert false; return }
+    assert caption_in(b,"de-AT") == "Hallo" && caption_in(b,"ja") == "Hi"
+    assert caption_in(b,"pt-BR") == "Olá" && caption_in(b,"pt-PT") == "Oi"
+    assert subtitle_at(lines.view_of(),7.0f64) is .None
+    let .Some(c) = subtitle_at(lines.view_of(),11.99f64) else { assert false; return }
+    assert caption_in(c,"ja") == "Ja"
+    assert subtitle_at(lines.view_of(),12.0f64) is .None
+}
+
+test "subtitles reject invalid captions, range types and overlapping lines" {
+    let invalid = [
+        r#"{"range":[0,1],"text":{} }"#,
+        r#"{"range":[0,1],"text":{"ja":1}}"#,
+        r#"{"range":[0,1],"text":{"x":"one"}}"#,
+        r#"{"range":[0,1],"text":{"en_US":"two"}}"#,
+        r#"{"range":[1,1],"text":"x"}"#,
+        r#"{"range":[3,2],"text":"x"}"#,
+        r#"{"range":[0,8],"text":"x"},{"range":[7,9],"text":"y"}"#,
+        r#"{"range":[0,1],"text":"x","speaker":"extra"}"#,
+        r#"{"range":[0,4294967296],"text":"x"}"#
+    ]
+    for row in invalid {
+        let .Ok(v) = try std.json.Value.parse("{\"subtitles\":[${row}]}") else { assert false; return }
+        if read_subtitles(v) is .Ok(lines) { assert check_subtitles(lines.view_of(),10u32,true) is .Err(_) }
+    }
+    let s = std.bytes.Bytes.new()
+    for i in 0u64..320u64 { s.push_str("é") }
+    let full = s.into_str_lossy()
+    assert valid_caption(.Str { value: full.clone() })
+    assert !valid_caption(.Str { value: "${full}a" })
+}

@@ -957,6 +957,7 @@ pub fn Sequence.validate(seq: Sequence, scene: CinemaScene) fails { CinemaError 
         fail cin_err("fps is a rational pair from 1 to 120 fps")
     }
     if seq.shots.is_empty() { fail cin_err("expected at least one shot") }
+    if pe_codec.check_subtitles(seq.subtitles.view_of(), seq.end(), false) is .Err(why) { fail cin_err(why) }
     if !valid_rect(seq.crop) { fail cin_err("crop must be normalized [left,top,right,bottom]") }
     if seq.aspect is .Some(a) {
         if a[0u64] < 1u32 || a[0u64] > 65536u32 || a[1u64] < 1u32 || a[1u64] > 65536u32 {
@@ -1307,7 +1308,7 @@ pub fn Sequence.from_json(v: std.json.Value) -> Sequence fails { CinemaError } {
     check_unknown_fields(v, [
         "version", "title", "fps", "sensorMm", "sensorWidthMm", "crop", "aspect",
         "shutter", "shutterAngle", "aperture", "startTick", "shots", "bindings",
-        "cues", "audio", "markers",
+        "cues", "audio", "markers", "subtitles",
     ], "sequence")?
     let version = jread_u32(v, "version", 0u32, "sequence")?
     let title = jread_str(v, "title", "", "sequence")?
@@ -1405,8 +1406,13 @@ pub fn Sequence.from_json(v: std.json.Value) -> Sequence fails { CinemaError } {
         }
         .None => "null"
     }
+    let subtitles = match pe_codec.read_subtitles(v) {
+        .Ok(lines) => move lines
+        .Err(why) => { fail cin_err(why) }
+    }
     Sequence {
         version, title, fps, sensor_mm, crop, aspect, shutter, aperture, start_tick,
+        subtitles: move subtitles
         shots: move shots, bindings: move bindings, cues: move cues, audio_json, markers: move markers
     }
 }
@@ -1528,5 +1534,15 @@ pub fn Sequence.to_json(seq: Sequence) -> std.json.Value {
         mk.push(mo.build())
     }
     o.put("markers", jlist(move mk))
+    if !seq.subtitles.is_empty() {
+        let subtitles = Vec.with_capacity<std.json.Value>(seq.subtitles.len())
+        for line in seq.subtitles {
+            let entry = JObj.new()
+            entry.put("range", ju32_pair(line.start, line.end))
+            entry.put("text", line.text.clone())
+            subtitles.push(entry.build())
+        }
+        o.put("subtitles", jlist(move subtitles))
+    }
     o.build()
 }
