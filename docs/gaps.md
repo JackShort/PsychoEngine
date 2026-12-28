@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-162. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-163. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,12 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-162 · Codex (Heralds of Destruction) · Street light flashes under a fixed camera
+
+PsychoEngine 0.2.2 at f6ef6cb1e, also observed in an earlier web player. In The Capital hold the camera at (−384.23, 6.84, −469.41) facing (−320.81, 7.56, −518.17), vertical field 30.55°, 2048 × 1186 CSS pixels at Compact. Watch the crossing and road near (−350, −490) for several seconds. The shadows jump in patches even when the battle is paused. Frame pairs in the recording and Chrome 150 on Apple M3 Max reproduce it.
+
+Investigation: the road, stripes and tire tracks have clearance in the loaded meshes. The same effect survives disabling surface layers, contact shadows, sun cascades, screen reflections, and local lights individually. In a WebGPU diagnostic build, replacing both `told_light.bounce` and `told_light.toward` from `crates/render/src/shaders/main.wgsl` with constants eliminated the flashes. Investigate `indirect_pair` in `shaders/light.wgsl` and the probe updates. Constants discard real bounced light and are unsuitable for play. Verify with fixed and moving views in both players and retain response to local damage and moving lights.
 
 ### ER-159 · Codex (Heralds of Destruction) · Entering a plume made in Fluid Studio
 
