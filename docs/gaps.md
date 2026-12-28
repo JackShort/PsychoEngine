@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-247. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-250. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,18 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-249 · Codex (Heralds of Destruction) · Compressed web interface can require an unsupported dictionary
+
+On the Venom 0.2.0 threaded release 505, request interface.pui.br through the shipped transfer module. The full native decoder reconstructs the signed size and SHA-256 but the web path rejects a seven-byte dictionary reference at offset 14, distance 56. Rust release 481 reads its own interface. Inspect wire_brotli_stream and both loaders. Venom calls BrotliEncoderCompress, which may use the static dictionary. An optional sidecar then wastes a transfer before retrying the plain file. A compressed-only file has no such fallback. Verify both engines with real scenes, identity checks and a corrupted payload. Keep decompression and format decisions inside the compiled engines.
+
+### ER-248 · Codex (Heralds of Destruction) · Venom GPU packet validation disagrees with the scene-ready marker
+
+Venom cd5168525. In the scene-ready test in packages/pe-gpu-abi/src/lists.blood, call validate_command_words after enc.scene_ready(). The one-word command 0x00010044 is opcode 68, while wire.blood ends known_op at 67. Native ffi/wgpu/commands.blood handles a one-word marker at a pass boundary and targets/player-web/src/gpu_packets.blood preserves it on normal replay but also admits a malformed longer marker. Check both validators and warm-up filtering with standalone, misplaced, truncated and overlong packets. Keep acquisition and command list boundaries intact.
+
+### ER-247 · Codex (Heralds of Destruction) · Resizing the local light atlas invalidates in-flight shadow tiles
+
+Two isolated Venom 0.2.0 desktop runs of The Capital cd03c05a0fc30f74d73e failed in the first 33 seconds of the guided 1,000-unit route. Seed 1, compact with medium shadows and the outer cascade, windowed 1280×800 at scale 1. Metal rejected a 64-pixel composition tile at x=960 on a 512-pixel target and a 64-pixel static-depth tile at x=1280 on a 1024-pixel target. A warm-up on that same build completed. In packages/render/src/painter_extras.blood the lamp commit asks for a new map after creating the face jobs and uniforms for the old edge. packages/render/src/lamp_shadow.blood subsequently records those jobs against the new image. Rust crates/render/src/render.rs consumes the previous request before the view is bound. Restore the order in shared Venom rendering code. Exercise growth, shrinkage and repeated views, assert tile bounds and matching shader pitch and rerun both real players. Clipping rectangles or disabling shadows is not a fix.
 
 ### ER-246 · Codex (Heralds of Destruction) · Align the GPU query workload and attribution between browser players
 
