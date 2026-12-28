@@ -1,0 +1,150 @@
+/// Device and surface selection for BrowserWebGPU. The browser supplies measured
+/// capabilities and tries the ordered descriptors. Both scene construction
+/// and the platform boundary use the same open options and output selection.
+namespace pe_player_web
+
+priv fn gpu_measured(caps: std.json.Value, key: str, otherwise: u64) -> u64 {
+    if caps.get_view(key) is .Some(v) && v.as_u64() is .Some(n) && n > 0u64 { return n }
+    otherwise
+}
+
+priv fn gpu_has(caps: std.json.Value, key: str) -> bool {
+    if caps.get_view(key) is .Some(v) && v.as_bool() is .Some(b) { return b }
+    false
+}
+
+priv fn gpu_string(caps: std.json.Value, key: str, otherwise: str) -> str {
+    if caps.get_view(key) is .Some(v) && v.as_str() is .Some(s) { return s.clone() }
+    otherwise.clone()
+}
+
+priv fn gpu_limit(mut jw: std.json.Writer, caps: std.json.Value, key: str, target: u64) {
+    let observed = gpu_measured(caps, key, 0u64)
+    if observed > 0u64 { jw.field_u64(key, std.num.min(observed, target)) }
+}
+
+/// Per-page visual vertices, indices and encoded blocks. Older manifests omit
+/// the encoded count. Share the packer's exact upper bound in that case.
+priv fn gpu_model_bytes(pages: [u32]) -> u64 {
+    let blocks = 0u64
+    let indices = 0u64
+    for i in 0u64..(pages.len() / 3u64) {
+        let j = i * 3u64
+        let packed = pages[j + 2u64].to_u64()
+        blocks += if packed > 0u64 { packed } else { art.pack_most_blocks(pages[j].to_u64()) }
+        indices += pages[j + 1u64].to_u64()
+    }
+    std.num.max(blocks * art.VISUAL_PACK_BLOCK * 4u64, indices * 4u64)
+}
+
+priv fn gpu_surface(mut jw: std.json.Writer, opts: ParsedOpenOpts, fmt: str,
+                    extended: bool, copy: bool, tone: str) {
+    let (hdr, reason) = web_choose_output(opts.output_requested, extended, opts.display_range)
+    jw.begin_object()
+    jw.field_bool("hdr", hdr)
+    jw.field_str("output", if hdr { "hdr" } else { "sdr" })
+    jw.field_str("reason", reason)
+    jw.field_bool("extendedSurface", extended)
+    jw.field_bool("copySrc", copy)
+    jw.key("descriptor")
+    jw.begin_object()
+    jw.field_str("format", if hdr { "rgba16float" } else { fmt })
+    jw.field_str("alphaMode", "opaque")
+    // GPUTextureUsage.RENDER_ATTACHMENT, optionally combined with COPY_SRC.
+    jw.field_u64("usage", if copy { 17u64 } else { 16u64 })
+    if !tone.is_empty() {
+        jw.key("toneMapping")
+        jw.begin_object()
+        jw.field_str("mode", tone)
+        jw.end_object()
+    }
+    jw.end_object()
+    jw.end_object()
+}
+
+priv fn gpu_device_plan(input: str, pages: [u32]) -> Result<str, str> {
+    let caps = std.json.Value.parse(input) catch { _ => return .Err("invalid WebGPU capabilities") }
+    let compact = gpu_has(caps, "compact")
+    let opts = parse_web_scene_open_opts(1u32, 1u32, 1u32, 1u32, compact, 0u32, 0u64, input)?
+    let texture = gpu_string(caps, "textures", "")
+    if !texture.is_empty() && texture != "bc7" && texture != "astc" && texture != "etc2" && texture != "rgba8" {
+        return .Err("unknown texture format ${texture}")
+    }
+    let bc = "texture-compression-bc"
+    let astc = "texture-compression-astc"
+    let etc2 = "texture-compression-etc2"
+    let block = if (texture.is_empty() || texture == "bc7") && gpu_has(caps, bc) { 1u64 }
+        else if (texture.is_empty() || texture == "astc") && gpu_has(caps, astc) { 2u64 }
+        else if (texture.is_empty() || texture == "etc2") && gpu_has(caps, etc2) { 3u64 }
+        else { 0u64 }
+    let model = gpu_model_bytes(pages)
+    let buffer = std.num.min(gpu_measured(caps, "maxBufferSize", 0xffff_ffff_ffff_ffffu64),
+                             std.num.max(268_435_456u64, model))
+    let binding = gpu_measured(caps, "maxStorageBufferBindingSize", 134_217_728u64)
+    let jw = std.json.Writer.new()
+    jw.begin_object()
+    jw.key("descriptor")
+    jw.begin_object()
+    jw.key("requiredLimits")
+    jw.begin_object()
+    gpu_limit(mut jw, caps, "maxTextureArrayLayers", art.MAX_LAYERS)
+    gpu_limit(mut jw, caps, "maxStorageBuffersPerShaderStage", 8u64)
+    gpu_limit(mut jw, caps, "maxSampledTexturesPerShaderStage", 16u64)
+    gpu_limit(mut jw, caps, "maxColorAttachments", 8u64)
+    gpu_limit(mut jw, caps, "maxBindGroups", 4u64)
+    gpu_limit(mut jw, caps, "maxComputeWorkgroupStorageSize", 16_384u64)
+    gpu_limit(mut jw, caps, "maxBufferSize", buffer)
+    gpu_limit(mut jw, caps, "maxStorageBufferBindingSize", std.num.min(buffer, std.num.max(134_217_728u64, model)))
+    jw.end_object()
+    jw.key("requiredFeatures")
+    jw.begin_array()
+    if gpu_has(caps, "shader-f16") { jw.str("shader-f16") }
+    if block == 1u64 { jw.str(bc) }
+    if block == 2u64 { jw.str(astc) }
+    if block == 3u64 { jw.str(etc2) }
+    if gpu_has(caps, "timestamp-query") { jw.str("timestamp-query") }
+    jw.end_array()
+    jw.end_object()
+    jw.field_u64("blockFormat", block)
+    jw.field_u64("bindingLimit", std.num.max(16_777_216u64, binding))
+    jw.field_u64("maxTextureDimension2D", gpu_measured(caps, "maxTextureDimension2D", 8192u64))
+    jw.field_u64("maxTextureArrayLayers", gpu_measured(caps, "maxTextureArrayLayers", art.BROWSER_LAYERS))
+    jw.field_bool("prewarm", gpu_has(caps, "asyncRender") && gpu_has(caps, "asyncCompute"))
+    jw.field_str("tier", gpu_string(caps, "tier", if compact { "compact" } else { "standard" }))
+    jw.field_str("requested", opts.output_requested)
+    jw.field_str("displayRange", opts.display_range)
+    jw.field_f64("headroom", opts.output_headroom.to_f64())
+    jw.field_str("headroomSource", opts.output_headroom_source)
+    let fmt = gpu_string(caps, "preferredFormat", "bgra8unorm")
+    jw.key("surfaces")
+    jw.begin_array()
+    if !gpu_has(caps, "configurable") {
+        gpu_surface(mut jw, opts, fmt, true, false, "")
+    } else {
+        if opts.output_hdr {
+            gpu_surface(mut jw, opts, fmt, true, true, "extended")
+            gpu_surface(mut jw, opts, fmt, true, false, "extended")
+        }
+        gpu_surface(mut jw, opts, fmt, !opts.output_hdr, true, "standard")
+        gpu_surface(mut jw, opts, fmt, !opts.output_hdr, true, "")
+        gpu_surface(mut jw, opts, fmt, !opts.output_hdr, false, "")
+    }
+    jw.end_array()
+    jw.end_object()
+    .Ok(jw.finish())
+}
+
+@export("pe_gpu_device_plan")
+pub fn pe_gpu_device_plan(input: [u8], pages: [u32], mut out: [u8]) -> u32 {
+    let result = match (gpu_device_plan(std.text.from_utf8_lossy(input), pages)) {
+        .Ok(s) => s
+        .Err(msg) => {
+            let jw = std.json.Writer.new()
+            jw.begin_object()
+            jw.field_str("error", msg)
+            jw.end_object()
+            jw.finish()
+        }
+    }
+    write_str_out(result, mut out)
+}

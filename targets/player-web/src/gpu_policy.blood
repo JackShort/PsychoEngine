@@ -1,0 +1,43 @@
+/// Browser GPU recovery. The host supplies browser events and elapsed times.
+/// Keep this decision table identical to the Rust player.
+namespace pe_player_web
+
+@export("pe_gpu_loss_delay")
+pub fn pe_gpu_loss_delay() -> u32 { 1000u32 }
+
+/// -2 aborts a pending connection. -1 keeps waiting. Zero changes the
+/// caption only. A positive time also schedules the next console warning.
+@export("pe_gpu_connection")
+pub fn pe_gpu_connection(age: f64, loss_age: f64, opened: bool, report: f64) -> f64 {
+    if loss_age >= 5000.0 { return -2.0 }
+    if age < 60000.0 || opened { return -1.0 }
+    if age >= report { age * 2.0 } else { 0.0 }
+}
+
+/// One fresh start before opening (1). After opening allow two restores (2/3)
+/// in a row. A minute without a device loss resets the count.
+@export("pe_gpu_recover")
+pub fn pe_gpu_recover(reason: [u8], terminal: bool, unavailable: bool, opened: bool, attempts: u32, since: f64) -> u32 {
+    let message = std.text.from_utf8_lossy(reason)
+    let lost = !terminal && (message.contains("device_lost") || message.contains("Device was lost"))
+    if !opened {
+        if !terminal && (lost || unavailable) && attempts == 0u32 { return 1u32 }
+        return 0u32
+    }
+    let spent = if since >= 60000.0 { 0u32 } else { attempts }
+    if lost && spent < 2u32 { 2u32 + spent } else { 0u32 }
+}
+
+@export("pe_gpu_second")
+pub fn pe_gpu_second(unavailable: bool, seen: bool) -> bool { unavailable && seen }
+
+@export("pe_gpu_later")
+pub fn pe_gpu_later(frame: u32) -> bool { frame >= 3u32 }
+
+/// Keep the first tile deadline and release promptly on a completed view.
+@export("pe_gpu_hold")
+pub fn pe_gpu_hold(known: bool, found: bool, elapsed: f64, prior: f64) -> f64 {
+    let deadline = if known && prior < 0.0 { elapsed + 400.0 } else { prior }
+    let limit = if deadline >= 0.0 { deadline } else { 2000.0 }
+    if found || elapsed > limit { -1.0 } else { deadline }
+}

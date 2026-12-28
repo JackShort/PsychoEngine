@@ -1,0 +1,87 @@
+/// pe_gpu_abi.GpuDevice owns resource leases, reuse and fence completion.
+/// The platform retains opaque WebGPU handles. Only resources whose native
+/// lifetime can be ended explicitly need a destroy() on retire or close.
+namespace pe_player_web
+
+priv const GPU_QUERY_SLOTS: u32 = 8u32
+priv const GPU_MAX_QUERIES: u32 = 512u32
+priv const GPU_QUERY_BYTES: u32 = 8u32
+priv const GPU_READBACK: u32 = gpu.BUF_COPY_DST | gpu.BUF_MAP_READ
+
+@export("pe_gpu_owned")
+pub fn pe_gpu_owned(kind: u32) -> bool {
+    kind == pe_gpu_abi.RES_BUFFER || kind == pe_gpu_abi.RES_TEXTURE || kind == pe_gpu_abi.RES_QUERY_SET
+}
+
+/// Query staging is independent of scene resources. Avoid mapping a buffer
+/// that can still be referenced by a command encoder.
+@export("pe_gpu_query_layout")
+pub fn pe_gpu_query_layout(available: bool, mut out: [u32]) -> bool {
+    if out.len() < 6u64 { return false }
+    out[0] = if available { GPU_QUERY_SLOTS } else { 0u32 }
+    out[1] = GPU_MAX_QUERIES
+    out[2] = GPU_MAX_QUERIES * GPU_QUERY_BYTES
+    out[3] = gpu.BUF_QUERY_RESOLVE | gpu.BUF_COPY_SRC
+    out[4] = GPU_READBACK
+    out[5] = GPU_QUERY_BYTES
+    true
+}
+
+@export("pe_gpu_query_slot")
+pub fn pe_gpu_query_slot(mask: u32, available: u32) -> i32 {
+    for i in 0u32..std.num.min(available, GPU_QUERY_SLOTS) {
+        if mask & (1u32 << i) == 0u32 { return i.to_i32() }
+    }
+    -1i32
+}
+
+/// The browser can provide a linear or sRGB RGBA/BGRA surface and an
+/// extended linear RGBA16F surface. Keep RGB channel order in the result.
+@export("pe_gpu_capture_layout")
+pub fn pe_gpu_capture_layout(width: u32, height: u32, name: [u8], limit: u64, mut out: [u32]) -> bool {
+    if out.len() < 5u64 { return false }
+    let fmt = std.text.from_utf8_lossy(name)
+    let mode = if fmt == "rgba16float" { 2u32 }
+        else if fmt == "bgra8unorm" || fmt == "bgra8unorm-srgb" { 1u32 }
+        else if fmt == "rgba8unorm" || fmt == "rgba8unorm-srgb" { 0u32 }
+        else { return false }
+    let bpp = if mode == 2u32 { 8u32 } else { 4u32 }
+    let pixels = width.to_u64() * height.to_u64()
+    if pixels > 0xffff_ffffu64 / 12u64 { return false }
+    let .Some(p) = pe_render.plan_readback(width, height, bpp, limit) else { return false }
+    if p.stripe_count != 1u32 || p.stripe_bytes > 0xffff_ffffu64 { return false }
+    out[0] = mode
+    out[1] = p.aligned_bpr
+    out[2] = p.stripe_bytes.to_u32()
+    out[3] = GPU_READBACK
+    out[4] = (pixels * 3u64).to_u32()
+    true
+}
+
+@export("pe_gpu_capture_rgb")
+pub fn pe_gpu_capture_rgb(width: u32, height: u32, mode: u32, pitch: u32,
+                          bytes: [u8], mut out: [f32]) -> bool {
+    let bpp = if mode == 2u32 { 8u64 } else { 4u64 }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let row = pitch.to_u64()
+    if mode > 2u32 || w == 0u64 || h == 0u64 || w * bpp > row ||
+       row * h > bytes.len() || w * h > out.len() / 3u64 { return false }
+    let red = if mode == 1u32 { 2u64 } else { 0u64 }
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let src = y * row + x * bpp
+            let dst = (y * w + x) * 3u64
+            if mode == 2u32 {
+                for c in 0u64..3u64 {
+                    out[dst + c] = f16_bits_to_f32(read_u16_le_live(bytes, src + c * 2u64))
+                }
+            } else {
+                out[dst] = bytes[src + red].to_f32() / 255.0f32
+                out[dst + 1u64] = bytes[src + 1u64].to_f32() / 255.0f32
+                out[dst + 2u64] = bytes[src + 2u64 - red].to_f32() / 255.0f32
+            }
+        }
+    }
+    true
+}
