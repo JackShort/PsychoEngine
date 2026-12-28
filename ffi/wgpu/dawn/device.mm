@@ -450,9 +450,10 @@ U pe_wgpu_broken_off_context_count(Q id) {
     return c ? c->signals->interrupted.load() : 0;
 }
 void pe_wgpu_broken_off_inject_for_test(Q id, U count) {
-    if (auto c = find(id)) {
+    // Preview retries observe the process counter even when device
+    // creation was interrupted before there was a context to retain.
+    if (auto c = find(id))
         c->signals->interrupted += count;
-        interrupted += count;
-    }
+    interrupted += count;
 }
 }
