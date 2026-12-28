@@ -84,6 +84,9 @@ def build(root, database, output, threaded, compiler):
         stage = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="pe-player-web-stage.")))
         pending = Path(resources.enter_context(tempfile.TemporaryDirectory(dir=output.parent, prefix=".player-web.")))
         prepare(root, stage)
+        # The object cache must live outside the staged checkout. The
+        # compiler database, unlike the cache, records its input checkout.
+        compiler_db = database
         link = None
         if os.environ.get("PE_LINK_GAME"):
             from link_game import configured
@@ -91,14 +94,14 @@ def build(root, database, output, threaded, compiler):
             link.install(stage)
             # A --db associated with an existing stock checkout redirects
             # Venom away from our staged source. Keep linked projects local.
-            database = stage / "target/linked-player-db"
-            database.mkdir(parents=True)
+            compiler_db = stage / "target/linked-player-db"
+            compiler_db.mkdir(parents=True)
         wasm = pending / "player_bg.wasm"
         adapter = pending / "player.js"
         shutil.copyfile(root / "web/player.mjs", adapter)
         if threaded:
             configure_threads(root, stage, database)
-        run([*compiler, "--db", str(database), "-o", str(wasm)], stage)
+        run([*compiler, "--db", str(compiler_db), "-o", str(wasm)], stage)
         profile = [sys.executable, "-B", root / "scripts/wasm_profile.py", wasm]
         if threaded:
             from wasm_profile import thread_pages
