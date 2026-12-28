@@ -91,6 +91,29 @@ def run(p):
     p.call("models.character", id="body", action="greet", profile=PROFILE, clip="rig-check", reject="choose action or clip")
     p.call("models.character", id="body", profile={"odd": True}, reject="odd")
 
+    for command in ("models.character", "models.assemble"):
+        properties = p.call("describe", name=command)["inputSchema"]["properties"]
+        limits = properties["parts"]
+        assert limits["maxProperties"] == 256
+        alternatives = limits["additionalProperties"]["oneOf"]
+        option_lists = [case["properties"]["options"] for case in alternatives
+                        if "options" in case.get("properties", {})]
+        assert len(option_lists) == 1 and option_lists[0]["maxItems"] == 512
+        expressions = properties["profile"]["properties"]["expressions"]
+        assert expressions["additionalProperties"]["maxItems"] == 2048
+
+    absent = dict(asset="absent")
+    slots = {f"s{i}": dict(optional=True, options=[absent]) for i in range(256)}
+    slots["s0"]["options"] = [absent] * 257
+    preview = inspect(parts=slots)
+    assert preview["compatible"] and len(preview["summary"]["choices"]) == 256
+    slots["s0"]["options"].append(absent)
+    inspect(parts=slots, reject="at most 256 slots and 512 candidates")
+    slots["s0"]["options"] = [absent]
+    slots["extra"] = absent
+    inspect(parts=slots, reject="at most 256 slots and 512 candidates")
+    print("Verified 256 slots and 512 candidates, refusing each limit plus one")
+
     dressed = assemble("dressed", profile=PROFILE, parts={"light": LAMP})
     assert dressed["digest"] == "31bacaaf5718fa7f78c815c0acc3c45692ce4fba6f2f2a90c9e2157d789c2137"
     assert dressed["report"]["clips"][0]["markers"] == [dict(name="wave", time=.5)]
