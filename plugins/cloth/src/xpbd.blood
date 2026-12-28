@@ -133,6 +133,32 @@ pub fn ClothCollider.push_out(c: ClothCollider, pos: pe_math.Vec3, margin: f32) 
     })
 }
 
+/// One broad-phase box per interpolated collider and solver substep.
+/// Use the evaluated end of the spine, which can differ from the stored
+/// endpoint after cancellation in a + (b - a) * t. Every clamped projection
+/// lies between these two values. Strict comparisons leave tangent points
+/// and rounded boundary points to the original narrow phase.
+priv struct ClothContact {
+    low: pe_math.Vec3
+    high: pe_math.Vec3
+    collider: ClothCollider
+}
+
+@deterministic
+priv fn ClothContact.of(c: ClothCollider, margin: f32) -> ClothContact {
+    let (a,b,radius) = c.endpoints_radius()
+    let end = a.add(b.sub(a))
+    let r = pe_math.Vec3.splat(radius+pe_math.f32_max(margin,0.0f32))
+    ClothContact { low: a.min(end).sub(r), high: a.max(end).add(r), collider: c }
+}
+
+@deterministic @inline(always)
+priv fn ClothContact.outside(c: ClothContact, p: pe_math.Vec3) -> bool {
+    p.x < c.low.x || p.x > c.high.x ||
+    p.y < c.low.y || p.y > c.high.y ||
+    p.z < c.low.z || p.z > c.high.z
+}
+
 @derive(Copy, Eq, Show)
 pub struct ClothParams {
     pub gravity: pe_math.Vec3
@@ -2103,10 +2129,10 @@ priv fn XpbdClothSim.step_impl(mut sim: XpbdClothSim, dt_in: f32, use_parallel: 
                 i_c += 1u64
             }
         } else {
-            let cols_now = Vec.with_capacity<ClothCollider>(n_cols)
+            let cols_now = Vec.with_capacity<ClothContact>(n_cols)
             for ci in 0u64..n_cols {
                 let before = if ci < sim.colliders_before.len() { sim.colliders_before[ci] } else { sim.colliders[ci] }
-                cols_now.push(sim.colliders[ci].back(before, back))
+                cols_now.push(ClothContact.of(sim.colliders[ci].back(before, back),thickness))
             }
             let meetings = Vec.new<SurrMeeting>()
             for i_c in 0u64..n_verts {
@@ -2115,7 +2141,8 @@ priv fn XpbdClothSim.step_impl(mut sim: XpbdClothSim, dt_in: f32, use_parallel: 
                 let start = pe_math.Vec3.new(ppx_m[i_c], ppy_m[i_c], ppz_m[i_c])
                 let prev = start
                 for ci in 0u64..n_cols {
-                    if cols_now[ci].push_out(pos, thickness) is .Some(hit) {
+                    if cols_now[ci].outside(pos) { continue }
+                    if cols_now[ci].collider.push_out(pos, thickness) is .Some(hit) {
                         pos = hit.pos
                         let disp = pos.sub(prev)
                         let disp_n = hit.normal.scale(disp.dot(hit.normal))
@@ -2643,4 +2670,32 @@ pub fn cloth_wrap_fans(node_count: u64, triangles: [[u32; 3]]) -> Vec<u32> {
         }
     }
     out
+}
+
+test "cloth contact broad phase keeps tangent, collapsed and rounded spine contacts" {
+    let a = pe_math.Vec3.new(-0.125f32,-0.25f32,0.25f32)
+    let b = pe_math.Vec3.new(0.5f32,0.375f32,-0.5f32)
+    let colliders = [
+        ClothCollider.Sphere { center: a, radius: 0.125f32 },
+        ClothCollider.Capsule { a, b, radius: 0.25f32 },
+        ClothCollider.Capsule { a: b, b: a, radius: 0.25f32 },
+        ClothCollider.Capsule { a, b: a, radius: -0.01f32 },
+        ClothCollider.Capsule { a: pe_math.Vec3.new(1073741824.0f32,0.0f32,0.0f32), b: pe_math.Vec3.unit_x(), radius: 0.01f32 }
+    ]
+    for c in colliders {
+        for margin in [-0.125f32,0.0f32,0.0625f32] {
+            let broad = ClothContact.of(c,margin)
+            for x in 0u64..21u64 {
+                for y in 0u64..21u64 {
+                    for z in 0u64..21u64 {
+                        let p = pe_math.Vec3.new(x.to_f32(),y.to_f32(),z.to_f32()).sub(pe_math.Vec3.splat(10.0f32)).scale(0.0625f32)
+                        if broad.outside(p) { assert c.push_out(p,margin) is .None }
+                    }
+                }
+            }
+        }
+    }
+    let tip = colliders[4u64]
+    assert tip.push_out(pe_math.Vec3.zero(),0.0f32) is .Some(_)
+    assert !ClothContact.of(tip,0.0f32).outside(pe_math.Vec3.zero())
 }
