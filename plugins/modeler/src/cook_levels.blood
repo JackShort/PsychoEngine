@@ -152,74 +152,81 @@ priv fn append_level_vertices(mut stream:art.VisualStream,vertices:[art.ModelVer
 
 priv fn cook_layers(source_label:str,set:MeshSet,wants:Vec<LevelWant>,moves:Vec<str>=[],original:Option<art.ModelFile> = .None)->CookedModel fails {pe_plugin.PluginError} {
     if set.triangle_count()==0 {fail pe_plugin.refused("empty_mesh","The model has no triangles to cook.","{}")}
-    let layers:Vec<MeshSet> = [set.clone()]
-    let (packets,slot)=level_original_maps(mut layers[0])?
+    let base_layer=MeshSet{
+        materials_at:set.materials_at.clone(),baked:set.baked,correction:set.correction,
+        strand_pixels:set.strand_pixels,pieces:set.pieces.clone(),rig:set.rig.clone(),
+        keys:set.keys.clone(),maps:[]
+    }
+    let (packets,slot)=level_compact_maps(mut base_layer.pieces,set.maps)?
+    let layers:Vec<MeshSet> = [move base_layer]
     let notices=Vec.new<str>()
     let rows=Vec.new<LodRow>()
     let levels_start=std.perf.now_ns()
     let alternatives=Vec.new<Vec<Option<art.Finish>>>()
-    let high=mesh_rest(layers[0])
-    let cuts=level_chains(layers[0],high,wants)
-    let coated=for p in set.pieces {if compare_name(p.material_name).1 {break true}} else {false}
-    let wrapped:Option<LevelWrap> = .None
-    for i in 0..wants.len() {
-        let w=wants[i]
-        let .Some(cut)=cuts[i].take() else {
-            fail pe_plugin.refused("levels_empty","Could not find a surface to simplify.","{}")
-        }
-        let row=move cut.row
-        let next=move cut.set
-        let body=Vec.new<u64>()
-        let middle=i+1<wants.len()
-        let torn=!w.inherited && !coated && row.good_to<60
-        if w.shell==.Some(true) || (w.shell is .None && (level_baked(w) || torn)) {
-            let most=w.triangles ?? row.triangles
-            let cover=level_cover(layers[0],high,middle,moves)
-            let same=if wrapped is .Some(old) {old.cover.body==cover.body && old.cover.homes==cover.homes} else {false}
-            if !same {wrapped=level_wrap(high,cover,most)}
-            if wrapped.take() is .Some(envelope) {
-                if level_shell(layers[0],high,mut envelope,most,i+1) is .Some(shell) {
-                    let fits=if w.error is .Some(e) {shell.row.error<=e} else {true}
-                    if w.shell==.Some(true) || fits && shell.row.good_to>row.good_to {
-                        let other=row.good_to
-                        row=move shell.row
-                        if w.shell is .None {row.other_good_to=.Some(other)}
-                        next=move shell.set
-                        body=cover.body.clone()
-                    } else {row.other_good_to=.Some(shell.row.good_to)}
-                }
-                wrapped=.Some(move envelope)
+    if !wants.is_empty() {
+        let high=mesh_rest(layers[0])
+        let cuts=level_chains(layers[0],high,wants)
+        let coated=for p in set.pieces {if compare_name(p.material_name).1 {break true}} else {false}
+        let wrapped:Option<LevelWrap> = .None
+        for i in 0..wants.len() {
+            let w=wants[i]
+            let .Some(cut)=cuts[i].take() else {
+                fail pe_plugin.refused("levels_empty","Could not find a surface to simplify.","{}")
             }
-        }
-        if row.way=="shell" {
-            for k in 0..next.pieces.len() {
-                if !next.pieces[k].triangles.is_empty() && body[k]>=body.len() {
-                    let (name,_)=compare_name(next.pieces[k].material_name)
-                    if !row.keeps.contains(name) {row.keeps.push(move name)}
+            let row=move cut.row
+            let next=move cut.set
+            let body=Vec.new<u64>()
+            let middle=i+1<wants.len()
+            let torn=!w.inherited && !coated && row.good_to<60
+            if w.shell==.Some(true) || (w.shell is .None && (level_baked(w) || torn)) {
+                let most=w.triangles ?? row.triangles
+                let cover=level_cover(layers[0],high,middle,moves)
+                let same=if wrapped is .Some(old) {old.cover.body==cover.body && old.cover.homes==cover.homes} else {false}
+                if !same {wrapped=level_wrap(high,cover,most)}
+                if wrapped.take() is .Some(envelope) {
+                    if level_shell(layers[0],high,mut envelope,most,i+1) is .Some(shell) {
+                        let fits=if w.error is .Some(e) {shell.row.error<=e} else {true}
+                        if w.shell==.Some(true) || fits && shell.row.good_to>row.good_to {
+                            let other=row.good_to
+                            row=move shell.row
+                            if w.shell is .None {row.other_good_to=.Some(other)}
+                            next=move shell.set
+                            body=move cover.body
+                        } else {row.other_good_to=.Some(shell.row.good_to)}
+                    }
+                    wrapped=.Some(move envelope)
                 }
             }
-            row.keeps.sort()
-        } else if w.shell==.Some(true) {
-            notices.push("Level ${i+1} is no shell, since everything in this model keeps a mesh of its own. It was made from the parts.")
+            if row.way=="shell" {
+                for k in 0..next.pieces.len() {
+                    if !next.pieces[k].triangles.is_empty() && body[k]>=body.len() {
+                        let (name,_)=compare_name(next.pieces[k].material_name)
+                        if !row.keeps.contains(name) {row.keeps.push(move name)}
+                    }
+                }
+                row.keeps.sort()
+            } else if w.shell==.Some(true) {
+                notices.push("Level ${i+1} is no shell, since everything in this model keeps a mesh of its own. It was made from the parts.")
+            }
+            let own=Vec.filled<Option<art.Finish>>(set.pieces.len(),.None)
+            if level_baked(w) || row.way=="shell" {
+                row.maps=level_apply_maps(set,mut next,row,w,middle,body,mut packets,mut slot,mut own)?
+            }
+            if w.triangles is .Some(t) && row.triangles>t && w.error is .None {
+                notices.push("Level ${i+1} stopped at ${row.triangles} triangles. Fewer would lose a whole piece or material.")
+            }
+            if row.good_to<60 {
+                let before=if i==0 {set.triangle_count()} else {rows[i-1].triangles}
+                notices.push("Level ${i+1} is good to only ${row.good_to} pixels, so it hardly ever shows, and $before triangles are drawn until then. Its verdict says why. Allow it more triangles, or give it maps of its own with maps: true.")
+            }
+            if i>0 && row.way=="shell" && rows[i-1].good_to<row.good_to {
+                notices.push("Level $i never shows, since level ${i+1} is good to more pixels with fewer triangles. Leave level $i out, or give it many more triangles.")
+            }
+            level_absent(layers[0],mut next)
+            rows.push(move row)
+            layers.push(move next)
+            alternatives.push(move own)
         }
-        let own=Vec.filled<Option<art.Finish>>(set.pieces.len(),.None)
-        if level_baked(w) || row.way=="shell" {
-            row.maps=level_apply_maps(set,mut next,row,w,middle,body,mut packets,mut slot,mut own)?
-        }
-        if w.triangles is .Some(t) && row.triangles>t && w.error is .None {
-            notices.push("Level ${i+1} stopped at ${row.triangles} triangles. Fewer would lose a whole piece or material.")
-        }
-        if row.good_to<60 {
-            let before=if i==0 {set.triangle_count()} else {rows[i-1].triangles}
-            notices.push("Level ${i+1} is good to only ${row.good_to} pixels, so it hardly ever shows, and $before triangles are drawn until then. Its verdict says why. Allow it more triangles, or give it maps of its own with maps: true.")
-        }
-        if i>0 && row.way=="shell" && rows[i-1].good_to<row.good_to {
-            notices.push("Level $i never shows, since level ${i+1} is good to more pixels with fewer triangles. Leave level $i out, or give it many more triangles.")
-        }
-        level_absent(layers[0],mut next)
-        rows.push(move row)
-        layers.push(move next)
-        alternatives.push(move own)
     }
     if !rows.is_empty() && rows[rows.len()-1].triangles>2000 {
         notices.push("The last level is always in memory, near or far. A level of 2000 triangles or fewer after it saves most of that.")
@@ -229,12 +236,22 @@ priv fn cook_layers(source_label:str,set:MeshSet,wants:Vec<LevelWant>,moves:Vec<
     let last=layers.len()-1
     let base=art.VisualStream.new()
     let detail=art.VisualStream.new()
+    base.vertices=Vec.with_capacity<art.ModelVertex>(layers[last].vertex_count())
+    base.indices=Vec.with_capacity<u32>(layers[last].triangle_count()*3)
+    let detail_verts=0u64
+    let detail_inds=0u64
+    for k in 0..last {
+        detail_verts+=layers[k].vertex_count()
+        detail_inds+=layers[k].triangle_count()*3
+    }
+    detail.vertices=Vec.with_capacity<art.ModelVertex>(detail_verts)
+    detail.indices=Vec.with_capacity<u32>(detail_inds)
     base.keys=set.keys.clone()
     let rig=set.rig.clone()
     let plain=rig.nodes.is_empty()
-    let pieces=Vec.new<art.Piece>()
-    let pending=[Vec.new<u32>() for _ in 0..last]
-    let ranges=[Vec.new<[u32;2]>() for _ in 0..last]
+    let pieces=Vec.with_capacity<art.Piece>(set.pieces.len())
+    let pending=[Vec.with_capacity<u32>(layers[k].triangle_count()*3) for k in 0..last]
+    let ranges=[Vec.with_capacity<[u32;2]>(set.pieces.len()) for _ in 0..last]
     for i in 0..set.pieces.len() {
         let p=set.pieces[i]
         if plain {
@@ -261,9 +278,8 @@ priv fn cook_layers(source_label:str,set:MeshSet,wants:Vec<LevelWant>,moves:Vec<
         }
         let morph=piece_morphs(mut base,layers[last..layers.len()],i,offset)
         let detail_morph=piece_morphs(mut detail,layers[0..last],i,fine_start)
-        let materials=[level[i].clone() for level in alternatives]
-        let any=for finish in materials {if finish is .Some(_) {break true}} else {false}
-        if !any {materials=[]}
+        let any=for level in alternatives {if level[i] is .Some(_) {break true}} else {false}
+        let materials=if any {[std.mem.take(mut alternatives[k][i]) for k in 0..alternatives.len()]} else {[]}
         pieces.push(art.Piece{
             level_materials:move materials,
             first,count:indices.len().to_u32(),min:lo,max:hi,boxes:move boxes,
@@ -272,16 +288,16 @@ priv fn cook_layers(source_label:str,set:MeshSet,wants:Vec<LevelWant>,moves:Vec<
             material:piece_finish(layers[0].pieces[i],!set.maps.is_empty()),material_name:.Some(p.material_name.clone())
         })
     }
-    let steps=Vec.new<art.ModelStep>()
+    let steps=Vec.with_capacity<art.ModelStep>(if last>1 {last-1} else {0u64})
     let top:Option<art.ModelDetail> = .None
     for k in 0..last {
         let offset=detail.indices.len().to_u32()
         for i in 0..ranges[k].len() {ranges[k][i][0]+=offset}
         for idx in pending[k] {detail.indices.push(idx)}
         if k==0 {
-            top=.Some(art.ModelDetail{page:art.VISUAL_FIRST_DETAIL_PAGE,threshold:pixels[last-1],ranges:ranges[0].clone()})
+            top=.Some(art.ModelDetail{page:art.VISUAL_FIRST_DETAIL_PAGE,threshold:pixels[last-1],ranges:std.mem.take(mut ranges[0])})
         } else {
-            steps.push(art.ModelStep{below:pixels[k-1],ranges:ranges[k].clone()})
+            steps.push(art.ModelStep{below:pixels[k-1],ranges:std.mem.take(mut ranges[k])})
         }
     }
     let model=art.Model{

@@ -12,6 +12,258 @@ test "model_mesh_levels descending thresholds separate adjacent sizes by one f32
     assert huge[0]==8192.0f32 && huge[1].to_bits()==huge[0].to_bits()-1u32 && huge[2].to_bits()==huge[0].to_bits()-2u32
     let small=level_pixels([projected_level_row(0)])
     assert small[0]==1.0f32
+    let floor_ties=level_pixels([projected_level_row(0),projected_level_row(1),projected_level_row(1)])
+    assert floor_ties[2]==1.0f32 && floor_ties[1].to_bits()==floor_ties[2].to_bits()+1u32 && floor_ties[0].to_bits()==floor_ties[1].to_bits()+1u32
+    let ordered=level_pixels([projected_level_row(200),projected_level_row(50)])
+    assert ordered[0]==200.0f32 && ordered[1]==50.0f32
+    let inverted=level_pixels([projected_level_row(50),projected_level_row(200)])
+    assert inverted[1]==200.0f32 && inverted[0].to_bits()==inverted[1].to_bits()+1u32
+}
+
+priv fn push_outward_box(mut piece:MeshPiece,lo:[f64;3],hi:[f64;3],nx:u64,ny:u64,nz:u64) {
+    let add_face=|mut p:MeshPiece,origin:DVec3,du:DVec3,dv:DVec3,n:DVec3,su:u64,sv:u64| {
+        let base=p.positions.len().to_u32()
+        for iv in 0..(sv+1) {
+            let fv=iv.to_f64()/sv.to_f64()
+            for iu in 0..(su+1) {
+                let fu=iu.to_f64()/su.to_f64()
+                p.positions.push(origin+du*fu+dv*fv)
+                p.normals.push(n)
+                p.uvs.push([fu.to_f32(),fv.to_f32()])
+            }
+        }
+        let stride=(su+1).to_u32()
+        for iv in 0..sv {
+            for iu in 0..su {
+                let a=base+iv.to_u32()*stride+iu.to_u32()
+                let b=a+1u32
+                let c=a+stride+1u32
+                let d=a+stride
+                p.triangles.push([a,b,c])
+                p.triangles.push([a,c,d])
+            }
+        }
+    }
+    let dx=hi[0]-lo[0]
+    let dy=hi[1]-lo[1]
+    let dz=hi[2]-lo[2]
+    // +Z
+    add_face(mut piece,DVec3.new(lo[0],lo[1],hi[2]),DVec3.new(dx,0.0,0.0),DVec3.new(0.0,dy,0.0),DVec3.Z,nx,ny)
+    // -Z
+    add_face(mut piece,DVec3.new(hi[0],lo[1],lo[2]),DVec3.new(-dx,0.0,0.0),DVec3.new(0.0,dy,0.0),-DVec3.Z,nx,ny)
+    // +X
+    add_face(mut piece,DVec3.new(hi[0],lo[1],hi[2]),DVec3.new(0.0,0.0,-dz),DVec3.new(0.0,dy,0.0),DVec3.X,nz,ny)
+    // -X
+    add_face(mut piece,DVec3.new(lo[0],lo[1],lo[2]),DVec3.new(0.0,0.0,dz),DVec3.new(0.0,dy,0.0),-DVec3.X,nz,ny)
+    // +Y
+    add_face(mut piece,DVec3.new(lo[0],hi[1],hi[2]),DVec3.new(dx,0.0,0.0),DVec3.new(0.0,0.0,-dz),DVec3.Y,nx,nz)
+    // -Y
+    add_face(mut piece,DVec3.new(lo[0],lo[1],lo[2]),DVec3.new(dx,0.0,0.0),DVec3.new(0.0,0.0,dz),-DVec3.Y,nx,nz)
+}
+
+priv fn frustum_planes_from_clip(clip:pe_math.Mat4)->[pe_math.Vec4;6] {
+    let row=|r:u64|->pe_math.Vec4 {
+        match r {
+            0u64=>pe_math.Vec4.new(clip.x_axis.x,clip.y_axis.x,clip.z_axis.x,clip.w_axis.x)
+            1u64=>pe_math.Vec4.new(clip.x_axis.y,clip.y_axis.y,clip.z_axis.y,clip.w_axis.y)
+            2u64=>pe_math.Vec4.new(clip.x_axis.z,clip.y_axis.z,clip.z_axis.z,clip.w_axis.z)
+            _=>pe_math.Vec4.new(clip.x_axis.w,clip.y_axis.w,clip.z_axis.w,clip.w_axis.w)
+        }
+    }
+    let norm=|p:pe_math.Vec4|->pe_math.Vec4 {
+        let len=std.f32.sqrt(p.x*p.x+p.y*p.y+p.z*p.z)
+        if len>1.0e-6f32 {pe_math.Vec4.new(p.x/len,p.y/len,p.z/len,p.w/len)} else {pe_math.Vec4.zero()}
+    }
+    let (r0,r1,r2,r3)=(row(0),row(1),row(2),row(3))
+    [norm(r3.add(r0)),norm(r3.sub(r0)),norm(r3.add(r1)),norm(r3.sub(r1)),norm(r2),norm(r3.sub(r2))]
+}
+
+/// Exact same 6-plane AABB frustum visibility test (with 0.05 m pad) used by `packages/render`.
+priv fn frustum_sees_aabb(planes:[pe_math.Vec4;6],lo:pe_math.Vec3,hi:pe_math.Vec3,pad:f32)->bool {
+    let c=lo.add(hi).scale(0.5f32)
+    let e=hi.sub(lo).scale(0.5f32)
+    for p in planes {
+        let r=std.f32.abs(p.x)*e.x+std.f32.abs(p.y)*e.y+std.f32.abs(p.z)*e.z+pad
+        if p.x*c.x+p.y*c.y+p.z*c.z+p.w< -r {return false}
+    }
+    true
+}
+
+priv fn frustum_sees_point(planes:[pe_math.Vec4;6],pt:pe_math.Vec3)->bool {
+    for p in planes {
+        if p.x*pt.x+p.y*pt.y+p.z*pt.z+p.w<0.0f32 {return false}
+    }
+    true
+}
+
+test "model_mesh_levels armored machine projected shells extend bounds across all levels and stay visible at screen edges" {
+    let spare=map_source([20u8,120u8,90u8])?
+    let hull_map=map_source([90u8,110u8,80u8])?
+    let visor_map=map_source([245u8,160u8,20u8])?
+    let hull=MeshPiece{
+        name:"hull",node:.Some(0),skin:.None,material_index:0u32,material_name:"armor_hull",
+        color:[1.0f32;4],roughness:0.6f32,metallic:0.4f32,
+        finish:.Some(art.Finish{texture:.Some(1u32),roughness:0.6f32,metallic:0.4f32,average:[0.2f32,0.25f32,0.18f32]}),
+        positions:[],normals:[],uvs:[],colors:[],joints:[],weights:[],triangles:[]
+    }
+    push_outward_box(mut hull,[-3.0,0.0,-1.2],[3.0,1.2,1.2],1,1,1)
+    push_outward_box(mut hull,[-2.6,0.1,-1.5],[2.6,0.9,-1.2],1,1,1)
+    push_outward_box(mut hull,[-2.6,0.1,1.2],[2.6,0.9,1.5],1,1,1)
+
+    let turret=MeshPiece{
+        name:"turret",node:.Some(1),skin:.None,material_index:1u32,material_name:"armor_turret",
+        color:[1.0f32;4],roughness:0.5f32,metallic:0.6f32,
+        finish:.Some(art.Finish{texture:.Some(1u32),emissive_map:.Some(3u32),glow:[1.0f32;3],roughness:0.5f32,metallic:0.6f32,average:[0.2f32,0.25f32,0.18f32]}),
+        positions:[],normals:[],uvs:[],colors:[],joints:[],weights:[],triangles:[]
+    }
+    push_outward_box(mut turret,[-0.8,1.2,-0.85],[1.2,2.0,0.85],1,1,1)
+    push_outward_box(mut turret,[1.2,1.5,-0.14],[4.6,1.76,0.14],1,1,1)
+    push_outward_box(mut turret,[-3.9,0.15,-0.9],[-3.0,1.15,0.9],1,1,1)
+
+    let rig=world.Rig.none()
+    rig.nodes.push(world.RigNode{name:"hull",parent:.None,rest:world.BoneTrs.identity(),matrix:.None})
+    rig.nodes.push(world.RigNode{name:"turret",parent:.Some(0),rest:world.BoneTrs.identity(),matrix:.None})
+    let raw_set=MeshSet{
+        pieces:[move hull,move turret],rig:move rig,keys:[],
+        maps:[spare.clone(),hull_map.clone(),spare.clone(),visor_map.clone(),spare]
+    }
+    // First cook a single-level imported VMD1 baseline (with sparse maps compacted to [hull_map, visor_map]).
+    let base_cooked=cook_layers("armored",raw_set,[])?
+    let imported=art.ModelFile.read(base_cooked.bytes)?
+    assert imported.maps.len()==2 && imported.maps[0]==hull_map && imported.maps[1]==visor_map
+    // Mark a pre-quantised normal on piece 0 to prove primary bytes survive projected level cooking.
+    let first_v=imported.stream.indices[0].to_u64()
+    imported.stream.vertices[first_v].normal=[-88i8,29i8,88i8,0i8]
+    let primary_by_piece=[
+        [imported.stream.vertices[imported.stream.indices[imported.model.pieces[pi].first.to_u64()+j].to_u64()]
+            for j in 0..imported.model.pieces[pi].count.to_u64()]
+        for pi in 0..imported.model.pieces.len()
+    ]
+    let orig_hull_min=imported.model.pieces[0].min
+    let orig_hull_max=imported.model.pieces[0].max
+    assert orig_hull_min[0]== -3.0f32 && orig_hull_max[0]==3.0f32
+
+    // Cook two levels: an intermediate reduced level (inheriting original maps)
+    // and a far wrapped projected shell (with its own baked 512x512 atlas).
+    let set=mesh_set_from_model_file(imported,0,true)
+    let wants:Vec<LevelWant> = [
+        LevelWant{triangles:.Some(48),shell:.Some(false)},
+        LevelWant{triangles:.Some(24),maps:.Some(512),shell:.Some(true)},
+    ]
+    let cooked=cook_layers("armored",set,wants,[],.Some(imported.clone()))?
+    assert cooked.levels.len()==2 && cooked.levels[0].way=="reduced" && cooked.levels[1].way=="shell"
+    let saved=art.ModelFile.read(cooked.bytes)?
+
+    // 1. Ordered thresholds survive VMD1 round-trip strictly descending in [1, 8192]
+    // and match Model.level selection across far / middle / finest pixel sizes.
+    let .Some(det)=saved.model.detail else {assert false;return}
+    assert saved.model.steps.len()==1
+    assert det.threshold>=1.0f32 && saved.model.steps[0].below>det.threshold && saved.model.steps[0].below<=8192.0f32
+    assert saved.model.level(0.5f32,false,.Base)==.Base
+    assert saved.model.level(det.threshold,false,.Base)==.Fine{step:1}
+    assert saved.model.level(saved.model.steps[0].below,false,.Base)==.Fine{step:0}
+
+    // 2. Primary vertices preserved bit-for-bit, AND every vertex across ALL levels is strictly inside piece.min/max (0.0 m overshoot).
+    let hull_piece=saved.model.pieces[0]
+    let coarse_min_x=std.f32.INFINITY
+    let coarse_max_x= -std.f32.INFINITY
+    let coarse_min_pt=pe_math.Vec3.zero()
+    let coarse_max_pt=pe_math.Vec3.zero()
+    for pi in 0..saved.model.pieces.len() {
+        let p=saved.model.pieces[pi]
+        // Primary level (Fine step 0) exact byte preservation + containment.
+        let r0=saved.model.range(.Fine{step:0},pi)
+        assert r0[1].to_u64()==primary_by_piece[pi].len()
+        for j in 0..r0[1].to_u64() {
+            let v=saved.detail.vertices[saved.detail.indices[r0[0].to_u64()+j].to_u64()]
+            assert v==primary_by_piece[pi][j]
+            for k in 0..3 {assert v.pos[k]>=p.min[k] && v.pos[k]<=p.max[k]}
+        }
+        // Intermediate level (Fine step 1) containment.
+        let r1=saved.model.range(.Fine{step:1},pi)
+        for j in 0..r1[1].to_u64() {
+            let v=saved.detail.vertices[saved.detail.indices[r1[0].to_u64()+j].to_u64()]
+            for k in 0..3 {assert v.pos[k]>=p.min[k] && v.pos[k]<=p.max[k]}
+        }
+        // Coarsest resident level (Base) containment.
+        let rb=saved.model.range(.Base,pi)
+        for j in 0..rb[1].to_u64() {
+            let v=saved.stream.vertices[saved.stream.indices[rb[0].to_u64()+j].to_u64()]
+            for k in 0..3 {assert v.pos[k]>=p.min[k] && v.pos[k]<=p.max[k]}
+            if pi==0 {
+                if v.pos[0]<coarse_min_x {coarse_min_x=v.pos[0];coarse_min_pt=pe_math.Vec3.from_array(v.pos)}
+                if v.pos[0]>coarse_max_x {coarse_max_x=v.pos[0];coarse_max_pt=pe_math.Vec3.from_array(v.pos)}
+            }
+        }
+        // Proxy boxes remain ordered and inside the saved conservative AABB.
+        for b in p.boxes {
+            for k in 0..3 {assert b[0][k]>=p.min[k] && b[0][k]<=b[1][k] && b[1][k]<=p.max[k]}
+        }
+    }
+    // Confirm the projected shell genuinely protrudes past the original hull piece bounds on BOTH ends!
+    assert coarse_min_x<orig_hull_min[0]-0.15f32 && coarse_max_x>orig_hull_max[0]+0.15f32
+    assert hull_piece.min[0]<=coarse_min_x && hull_piece.max[0]>=coarse_max_x
+
+    // 3. Material maps preserved cleanly across levels: originals kept at [0, 1],
+    // reduced middle level inherits compacted original maps, far shell gets its own valid map slot.
+    assert saved.maps.len()>=3 && saved.maps[0]==hull_map && saved.maps[1]==visor_map
+    assert hull_piece.material.texture==.Some(0u32)
+    assert saved.model.pieces[1].material.texture==.Some(0u32) && saved.model.pieces[1].material.emissive_map==.Some(1u32)
+    assert hull_piece.level_materials.len()==2
+    assert hull_piece.level_materials[0] is .None
+    let .Some(m2)=hull_piece.level_materials[1] else {assert false;return}
+    let .Some(t2)=m2.texture else {assert false;return}
+    assert t2>=2u32 && t2.to_u64()<saved.maps.len()
+    for packet in saved.maps {
+        let spans=art.parse_material_stream(packet.view_of())?
+        assert !spans.is_empty()
+    }
+    let read_mid=mesh_set_from_model_file(saved,1,true)
+    let read_far=mesh_set_from_model_file(saved,2,true)
+    assert !read_mid.baked && read_far.baked
+    assert read_mid.pieces[0].finish is .Some(f1) && f1.texture==.Some(0u32)
+    assert read_far.pieces[0].finish is .Some(f2) && f2.texture==.Some(t2)
+
+    // 4. Edge-of-screen visibility / frustum culling check on BOTH left and right screen edges.
+    // Long-range camera (z=200, FOV_Y=10 deg, aspect=1.0) matching a distant armored vehicle switching to its far shell.
+    let proj=pe_math.Mat4.perspective_infinite_reverse_rh(0.17453292f32,1.0f32,0.1f32)
+    let view=pe_math.Mat4.look_at_rh(pe_math.Vec3.new(0.0f32,1.0f32,200.0f32),pe_math.Vec3.new(0.0f32,1.0f32,0.0f32),pe_math.Vec3.unit_y())
+    let planes=frustum_planes_from_clip(proj.mul_mat4(view))
+    let orig_lo=pe_math.Vec3.from_array(orig_hull_min)
+    let orig_hi=pe_math.Vec3.from_array(orig_hull_max)
+    let saved_lo=pe_math.Vec3.from_array(hull_piece.min)
+    let saved_hi=pe_math.Vec3.from_array(hull_piece.max)
+    let orig_c=orig_lo.add(orig_hi).scale(0.5f32)
+    let orig_e=orig_hi.sub(orig_lo).scale(0.5f32)
+    let pad=0.05f32
+    // Right edge (planes[1], p.x < 0): place original hull 0.02 m outside the padded right frustum plane.
+    let pr=planes[1]
+    let rr=std.f32.abs(pr.x)*orig_e.x+std.f32.abs(pr.y)*orig_e.y+std.f32.abs(pr.z)*orig_e.z+pad
+    let sx_right=(-rr-0.02f32-(pr.y*orig_c.y+pr.z*orig_c.z+pr.w))/pr.x-orig_c.x
+    let shift_right=pe_math.Vec3.new(sx_right,0.0f32,0.0f32)
+    assert !frustum_sees_aabb(planes,orig_lo.add(shift_right),orig_hi.add(shift_right),pad)
+    assert frustum_sees_point(planes,coarse_min_pt.add(shift_right))
+    assert frustum_sees_aabb(planes,saved_lo.add(shift_right),saved_hi.add(shift_right),pad)
+    // Left edge (planes[0], p.x > 0): place original hull 0.02 m outside the padded left frustum plane.
+    let pl=planes[0]
+    let rl=std.f32.abs(pl.x)*orig_e.x+std.f32.abs(pl.y)*orig_e.y+std.f32.abs(pl.z)*orig_e.z+pad
+    let sx_left=(-rl-0.02f32-(pl.y*orig_c.y+pl.z*orig_c.z+pl.w))/pl.x-orig_c.x
+    let shift_left=pe_math.Vec3.new(sx_left,0.0f32,0.0f32)
+    assert !frustum_sees_aabb(planes,orig_lo.add(shift_left),orig_hi.add(shift_left),pad)
+    assert frustum_sees_point(planes,coarse_max_pt.add(shift_left))
+    assert frustum_sees_aabb(planes,saved_lo.add(shift_left),saved_hi.add(shift_left),pad)
+
+    // 5. Removing levels (wants = []) preserves primary vertices, conservative bounds, and compacts back to original maps.
+    let stripped_set=mesh_set_from_model_file(saved,0,true)
+    let stripped=cook_layers("armored",stripped_set,[],[],.Some(saved.clone()))?
+    let clean=art.ModelFile.read(stripped.bytes)?
+    assert clean.model.detail is .None && clean.model.steps.is_empty()
+    assert clean.maps.len()==2 && clean.maps[0]==hull_map && clean.maps[1]==visor_map
+    assert clean.model.pieces[0].min[0]<=coarse_min_x && clean.model.pieces[0].max[0]>=coarse_max_x
+    for j in 0..primary_by_piece[0].len() {
+        let v=clean.stream.vertices[clean.stream.indices[clean.model.pieces[0].first.to_u64()+j].to_u64()]
+        assert v==primary_by_piece[0][j]
+    }
 }
 
 test "model_mesh_levels cover protruding coarse and intermediate vertices on opposite screen edges" {

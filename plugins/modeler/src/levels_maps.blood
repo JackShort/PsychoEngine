@@ -17,21 +17,60 @@ priv fn level_open(piece:MeshPiece,middle:bool)->bool {
 
 priv fn level_baked(w:LevelWant)->bool {w.maps is .Some(_) || w.shell==.Some(true)}
 
+priv fn level_used_maps(pieces:[MeshPiece],maps_len:u64)->Vec<bool> fails {pe_plugin.PluginError} {
+    let used=Vec.filled<bool>(maps_len,false)
+    for p in pieces {
+        let f=piece_finish(p,maps_len>0)
+        for slot in [f.texture,f.emissive_map,f.relief_map,f.layer_map,f.compressed_map,f.stretched_map] {
+            if slot is .Some(id) {
+                if id.to_u64()>=maps_len {fail pe_plugin.refused("bad_texture","Model texture $id is missing.","{}")}
+                used[id.to_u64()]=true
+            }
+        }
+    }
+    used
+}
+
+priv fn level_remap_finishes(mut pieces:[MeshPiece],layers:[u32]) {
+    let remap=|index:Option<u32>| -> Option<u32> {
+        if index is .Some(n) {.Some(layers[n.to_u64()])} else {.None}
+    }
+    for i in 0..pieces.len() {
+        let .Some(f)=std.mem.take(mut pieces[i].finish) else {continue}
+        f.texture=remap(f.texture)
+        f.emissive_map=remap(f.emissive_map)
+        f.relief_map=remap(f.relief_map)
+        f.layer_map=remap(f.layer_map)
+        f.compressed_map=remap(f.compressed_map)
+        f.stretched_map=remap(f.stretched_map)
+        pieces[i].finish=.Some(move f)
+    }
+}
+
+/// Compact only referenced source maps directly from the input slice so
+/// cooking never clones unused texture packets into an intermediate layer.
+priv fn level_compact_maps(mut pieces:[MeshPiece],maps:[Vec<u8>])->(Vec<Vec<u8>>,u32) fails {pe_plugin.PluginError} {
+    let used=level_used_maps(pieces,maps.len())?
+    let layers=Vec.filled<u32>(maps.len(),0u32)
+    let before=Vec.new<Vec<u8>>()
+    for i in 0..maps.len() {
+        if !used[i] {continue}
+        let slot=before.len().to_u32()
+        let _=model_map_span(maps[i].view_of(),slot) catch {e=>fail pe_plugin.refused("bad_texture","Stored material stream: $e","{}")}
+        layers[i]=slot
+        before.push(maps[i].clone())
+    }
+    level_remap_finishes(mut pieces,layers)
+    let next=before.len().to_u32()
+    (move before,next)
+}
+
 /// A VMD1 texture is a complete MAT1 stream, potentially with several
 /// resolutions. Its material handle is the stream's position in the model.
 /// Compact only the copy used for output, so projections can still read the
 /// original maps by their old indices. Input order breaks ties as in prep::levels.
 priv fn level_original_maps(mut set:MeshSet)->(Vec<Vec<u8>>,u32) fails {pe_plugin.PluginError} {
-    let used=Vec.filled<bool>(set.maps.len(),false)
-    for p in set.pieces {
-        let f=piece_finish(p,!set.maps.is_empty())
-        for slot in [f.texture,f.emissive_map,f.relief_map,f.layer_map,f.compressed_map,f.stretched_map] {
-            if slot is .Some(id) {
-                if id.to_u64()>=set.maps.len() {fail pe_plugin.refused("bad_texture","Model texture $id is missing.","{}")}
-                used[id.to_u64()]=true
-            }
-        }
-    }
+    let used=level_used_maps(set.pieces,set.maps.len())?
     let raw=std.mem.replace(mut set.maps,Vec.new<Vec<u8>>())
     let layers=Vec.filled<u32>(raw.len(),0u32)
     let before=Vec.new<Vec<u8>>()
@@ -42,19 +81,7 @@ priv fn level_original_maps(mut set:MeshSet)->(Vec<Vec<u8>>,u32) fails {pe_plugi
         layers[i]=slot
         before.push(std.mem.take(mut raw[i]))
     }
-    let remap=|index:Option<u32>| -> Option<u32> {
-        if index is .Some(n) {.Some(layers[n.to_u64()])} else {.None}
-    }
-    for i in 0..set.pieces.len() {
-        let .Some(f)=std.mem.take(mut set.pieces[i].finish) else {continue}
-        f.texture=remap(f.texture)
-        f.emissive_map=remap(f.emissive_map)
-        f.relief_map=remap(f.relief_map)
-        f.layer_map=remap(f.layer_map)
-        f.compressed_map=remap(f.compressed_map)
-        f.stretched_map=remap(f.stretched_map)
-        set.pieces[i].finish=.Some(move f)
-    }
+    level_remap_finishes(mut set.pieces,layers)
     let next=before.len().to_u32()
     (move before,next)
 }
@@ -120,8 +147,7 @@ priv fn level_apply_maps(high:MeshSet,mut low:MeshSet,row:LodRow,want:LevelWant,
     low.maps=[]
     next=bake_dress(mut low,selected,sheet,next)?
     if next.to_u64()>art.MAX_LAYERS {fail pe_plugin.refused("too_many_textures","Model levels exceed ${art.MAX_LAYERS} material layers.","{}")}
-    for packet in low.maps {packets.push(packet.clone())}
-    low.maps=[]
+    packets.append_move(std.mem.take(mut low.maps))
     for i in selected {finishes[i]=low.pieces[i].finish.clone()}
     let t=sheet.tally
     .Some(LevelMaps{texels:edge,texel:bake_metres(sheet.texel),filled:bake_ratio(t.filled,edge*edge),
