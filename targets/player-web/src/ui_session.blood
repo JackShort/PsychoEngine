@@ -614,10 +614,8 @@ priv fn committed_ui_model(handle: u64, supplied: std.json.Value) -> std.json.Va
     out.push("outcome",outcome)
     out.push("state",state)
     out.push("camera",camera)
-    if levels {
-        let saved = std.mem.replace(mut gl[0u64].last_out,"")
-        out.push("level",ui_model_value(gl[0u64].level_status_json()))
-        gl[0u64].last_out = move saved
+    if gl[0u64].run.state.play.runtime.levels is .Some(level) {
+        out.push("level",ui_model_value(level.summary_json()))
     }
     out.finish()
 }
@@ -625,7 +623,7 @@ priv fn committed_ui_model(handle: u64, supplied: std.json.Value) -> std.json.Va
 /// Evaluate a portable menu and submit its pieces directly to the shared
 /// interface renderer. The surface owns the accepted state and snapshot.
 priv fn WebUiSession.render_program(
-    mut u: WebUiSession, mut surf: interface.Surface, sources: [std.json.Value], validating: bool,
+    mut u: WebUiSession, mut surf: interface.Surface, model: std.json.Value, validating: bool,
 ) -> Result<(),str> {
     if !u.program.active { return .Err("The UI package has no program") }
     let view = surf.resolve_viewport(u.viewport.clone_vp()) catch { e => return .Err(e.message()) }
@@ -639,18 +637,16 @@ priv fn WebUiSession.render_program(
     }
     let commands = Vec.new<std.json.Value>()
     for event in events {
-        let sent = u.program.eval_handle(event,surf.model)
+        let sent = u.program.eval_handle(event,model)
         if !u.program.error.is_empty() { return .Err(u.program.error.clone()) }
         for cmd in sent { commands.push(cmd.clone()) }
     }
-    let (pieces,sent) = u.program.eval_view(surf.model)
-    if !u.program.error.is_empty() { return .Err(u.program.error.clone()) }
+    surf.local = u.program.local.clone()
+    let sent = u.program.draw_frame(mut surf,model,u.viewport,view,u.time_ms)?
     for cmd in sent { commands.push(cmd.clone()) }
     if validating && !commands.is_empty() { return .Err("UI replacements cannot emit commands during mounting") }
-    surf.set_windows(u.program.windows) catch { e => return .Err(e.message()) }
-    let matrix = surf.last_matrix
-    surf.update_pieces(move pieces,u.viewport.clone_vp(),u.time_ms,matrix) catch { e => return .Err(e.message()) }
-    for cmd in commands { surf.push_command(cmd,sources) catch { e => return .Err(e.message()) } }
+    for cmd in commands { surf.push_command(cmd,events.view_of()) catch { e => return .Err(e.message()) } }
+    surf.model = model.clone()
     surf.state = u.program.state.clone()
     surf.local = u.program.local.clone()
     u.mounted = true
@@ -707,9 +703,12 @@ pub fn WebUiSession.frame(mut u: WebUiSession, data_json: str) -> Result<str, st
     }
     let run_program = j_bool_or(parsed,"program",false)
     let validating = j_bool_or(parsed,"validating",false)
-    if run_program {
-        surf.model = committed_ui_model(u.attached_game,interface.j_get(parsed,"model"))
-    } else if parsed.get_view("model") is .Some(model) { surf.model = model.to_owned() }
+    let current = if run_program {
+        committed_ui_model(u.attached_game,interface.j_get(parsed,"model"))
+    } else {
+        if parsed.get_view("model") is .Some(model) { surf.model = model.to_owned() }
+        std.json.Value.Null
+    }
     if parsed.get_view("windows") is .Some(wv) && wv.is_object() {
         let _ = try surf.set_windows(wv.to_owned())
     }
@@ -742,6 +741,7 @@ pub fn WebUiSession.frame(mut u: WebUiSession, data_json: str) -> Result<str, st
     }
 
     if has_pieces || j_bool_or(parsed,"reusePieces",false) {
+        if has_pieces { surf.view_cache_valid = false }
         let vp = surf.last_matrix
         let up_res = if has_pieces {
             try surf.update_pieces(move roots, u.viewport.clone_vp(), u.time_ms, vp)
@@ -776,7 +776,7 @@ pub fn WebUiSession.frame(mut u: WebUiSession, data_json: str) -> Result<str, st
             _ => parsed.get_view("event") is .Some(_)
         }
         if has_input {
-            if u.render_program(mut surf,[],validating) is .Err(why) {
+            if u.render_program(mut surf,current,validating) is .Err(why) {
                 u.surface = .Some(move surf)
                 u.last_err = why.clone()
                 return .Err(move why)
@@ -814,7 +814,7 @@ pub fn WebUiSession.frame(mut u: WebUiSession, data_json: str) -> Result<str, st
     }
 
     if run_program {
-        if u.render_program(mut surf,source_events.view_of(),validating) is .Err(why) {
+        if u.render_program(mut surf,current,validating) is .Err(why) {
             u.surface = .Some(move surf)
             u.last_err = why.clone()
             return .Err(move why)
@@ -907,7 +907,10 @@ pub fn WebUiSession.restore_json(mut u: WebUiSession, snap_json: str) -> Result<
         u.last_err = e.message()
         return .Err(e.message())
     }
-    u.program = pe_menu.UiScriptRuntime.from_package(surf.package)
+    // Snapshot restoration rebinds state to the same loaded module. Reset
+    // only the observed values, not its module-level declarations.
+    u.program.invalidate()
+    surf.view_cache_valid = false
     u.mounted = !surf.roots.is_empty()
     u.viewport = surf.requested_view.clone_vp()
     u.time_ms = surf.last_ms

@@ -1,0 +1,56 @@
+namespace pe_menu
+
+// Handlers always run. Only the view can be reused, and only if its
+// observed input fields and the shape of each bound record are unchanged.
+priv fn UiScriptRuntime.can_reuse_view(rt: UiScriptRuntime, surf: interface.Surface, model: std.json.Value, vp: interface.Viewport) -> bool {
+    if rt.linked || !rt.settled || !surf.view_cache_valid ||
+        !interface.Viewport.eq_vp(vp,surf.view) ||
+        !interface.json_same_order(surf.state,rt.state) ||
+        !interface.j_object_keys_same_order(surf.model,model) ||
+        !surf.reads_game_like(model,.None,0u64) { return false }
+    for key in surf.last_ui_reads.items_view() {
+        match (rt.view_frame.get_view(key),rt.frame.get_view(key)) {
+            (.Some(before),.Some(now)) => if !interface.json_same_order(before,now) { return false }
+            (.None,.None) => {}
+            _ => return false
+        }
+    }
+    true
+}
+
+
+/// Resolve one already-bound frame for desktop, Studio and WebAssembly. The
+/// caller commits the model after drawing so comparison sees the last frame.
+pub fn UiScriptRuntime.draw_frame(
+    mut rt: UiScriptRuntime, mut surf: interface.Surface, model: std.json.Value,
+    vp: interface.Viewport, display: interface.Viewport, time_ms: f32,
+) -> Result<Vec<std.json.Value>,str> {
+    let cmds = Vec.new<std.json.Value>()
+    let last_matrix = surf.last_matrix
+    let opening = interface.j_get(model,"opening")
+    if rt.can_reuse_view(surf,model,display) {
+        let read = rt.names_opening && surf.last_read_keys.contains("opening")
+        surf.scripted_opening(opening,read,time_ms)
+        surf.finish_cached_step(vp,time_ms,last_matrix) catch { e => return .Err(e.message()) }
+    } else {
+        surf.view_cache_valid = false
+        rt.local = surf.local.clone()
+        let (pieces,emitted) = rt.eval_view(model)
+        if !rt.error.is_empty() { return .Err(rt.error.clone()) }
+        surf.set_windows(rt.windows) catch { e => return .Err(e.message()) }
+        surf.local = rt.local.clone()
+        let read = rt.names_opening && rt.read_game.contains("opening")
+        surf.scripted_opening(opening,read,time_ms)
+        surf.update_pieces(move pieces,vp,time_ms,last_matrix) catch { e => return .Err(e.message()) }
+        surf.last_model_keys = interface.j_object_keys(model)
+        surf.last_read_keys = std.mem.replace(mut rt.read_game,Set.new<str>())
+        surf.last_state_reads = std.mem.replace(mut rt.read_state,Set.new<str>())
+        surf.last_ui_reads = std.mem.replace(mut rt.read_ui,Set.new<str>())
+        surf.takes_state_whole = rt.whole_state
+        surf.view_evals += 1u64
+        surf.view_cache_valid = rt.settled
+        cmds = move emitted
+    }
+    surf.needs_view = false
+    .Ok(move cmds)
+}

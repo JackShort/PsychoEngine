@@ -38,3 +38,58 @@ test "a missing or mixed Venom menu fails at load" {
     let mixed = UiScriptRuntime.from_package(pkg)
     assert !mixed.active && mixed.error.contains("cannot also contain")
 }
+
+test "UI program shares event writes through aliases without mutating the delivered record" {
+    let pkg = interface.Package.empty()
+    pkg.code = std.bytes.of_str(r#"
+        let calls=0
+        function enrich(evt) {
+            evt.flank = evt.detail.button===2 ? 'right' : 'left'
+            const detail = evt.detail
+            detail.translated = detail.button + 4
+            Object.assign(evt,{note:'hello'})
+            delete evt.detail.stale
+        }
+        function handle(e,s,u) {
+            enrich(e)
+            const action = {}
+            action.kind = e.flank
+            action.count = ++calls
+            action.coord = e.detail.translated
+            s.last = e
+            command('flight', action)
+        }
+        function view(u) {
+            return __jsx('text',{},[String(calls),':',u.state.last.flank,':','\ud83d\ude80'],'line')
+        }
+    "#)
+    let rt = UiScriptRuntime.from_package(pkg)
+    assert rt.active
+    let event = std.json.Value.parse(r#"{"kind":"pointerdown","detail":{"button":2,"stale":true}}"#) catch { _ => interface.j_null() }
+    let model = interface.j_empty_obj()
+    for count in 1u64..4u64 {
+        let commands = rt.eval_handle(event,model)
+        assert commands.len()==1u64 && rt.error.is_empty()
+        let data = interface.j_get(commands[0u64],"data")
+        assert interface.j_get_str(data,"kind")==.Some("right")
+        assert interface.j_get_u64(data,"coord")==.Some(6u64)
+        assert interface.j_get_u64(data,"count")==.Some(count)
+        let last = interface.j_get(rt.state,"last")
+        assert interface.j_get_str(last,"note")==.Some("hello")
+        assert !interface.j_has(interface.j_get(last,"detail"),"stale")
+        let (pieces,_) = rt.eval_view(model)
+        assert pieces.len()==1u64 && rt.error.is_empty()
+        assert pieces[0u64].text=="${count}:right:🚀"
+        assert event.get_view("flank") is .None
+        assert interface.j_get_bool(interface.j_get(event,"detail"),"stale")==.Some(true)
+    }
+}
+
+test "UI property enumeration follows JavaScript integer indices before named keys" {
+    let pkg = interface.Package.empty()
+    pkg.code = std.bytes.of_str("function view(u){return __jsx('text',{},[Object.keys(u.game.state).join()],'line')}")
+    let rt = UiScriptRuntime.from_package(pkg)
+    let game = std.json.Value.parse(r#"{"state":{"b":1,"9":2,"1":3,"01":4,"a":5}}"#) catch { _ => interface.j_null() }
+    let (pieces,_) = rt.eval_view(game)
+    assert pieces.len()==1u64 && pieces[0u64].text == "1,9,b,01,a"
+}

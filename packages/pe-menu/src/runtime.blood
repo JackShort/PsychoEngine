@@ -133,7 +133,25 @@ priv fn js_tokenize(src: str) -> Vec<JsTok> {
                         }
                         if ok {
                             i += 4u64
-                            if code < 0x80u32 {
+                            if code >= 0xd800u32 && code <= 0xdbffu32 && i+6u64 < n &&
+                                b[i+1u64]==92u8 && b[i+2u64]==117u8 {
+                                let low = 0u32
+                                for k in 3u64..7u64 {
+                                    let .Some(nibble) = hex_value(b[i+k]) else { return Vec.new<JsTok>() }
+                                    low = low*16u32+nibble.to_u32()
+                                }
+                                if low>=0xdc00u32 && low<=0xdfffu32 {
+                                    code = 0x10000u32+(code-0xd800u32)*1024u32+low-0xdc00u32
+                                    i += 6u64
+                                }
+                            }
+                            if code>=0xd800u32 && code<=0xdfffu32 { code=0xfffdu32 }
+                            if code >= 0x10000u32 {
+                                buf.push_byte((0xf0u32 | (code >> 18u32)).to_u8())
+                                buf.push_byte((0x80u32 | ((code >> 12u32) & 0x3fu32)).to_u8())
+                                buf.push_byte((0x80u32 | ((code >> 6u32) & 0x3fu32)).to_u8())
+                                buf.push_byte((0x80u32 | (code & 0x3fu32)).to_u8())
+                            } else if code < 0x80u32 {
                                 buf.push_byte(code.to_u8())
                             } else if code < 0x800u32 {
                                 buf.push_byte((0xC0u32 | (code >> 6u32)).to_u8())
@@ -737,6 +755,10 @@ priv fn JsParser.parse_primary(mut p: JsParser) -> u64 {
     if t.kind == TK_LPAREN {
         p.pos += 1u64
         let inner = p.parse_expr()
+        while p.eat(TK_COMMA) {
+            let next = p.parse_expr()
+            inner = p.add_expr(.Binary { op:TK_COMMA, lhs:inner, rhs:next })
+        }
         let _ = p.eat(TK_RPAREN)
         return inner
     }
@@ -875,6 +897,9 @@ priv enum UiVal {
     GameObj
     LiveStateObj
     StateObj
+    // A handler may enrich the event before passing the original or any
+    // alias of it to another function. Keep one private value per dispatch.
+    EventObj { path: Vec<str> }
     LocalObj { key: str }
     MathObj
     Func { idx: u64 }
@@ -909,6 +934,7 @@ priv fn UiVal.clone_val(v: UiVal) -> UiVal {
         .GameObj => .GameObj
         .LiveStateObj => .LiveStateObj
         .StateObj => .StateObj
+        .EventObj { path } => .EventObj { path:ui_copy_path(path.view_of()) }
         .LocalObj { key } => .LocalObj { key: key.clone() }
         .MathObj => .MathObj
         .Func { idx } => .Func { idx }
@@ -956,6 +982,18 @@ priv fn uival_from_json(v: std.json.Value) -> UiVal {
     }
 }
 
+priv fn ui_copy_path(path: [str]) -> Vec<str> {
+    let keys = Vec.with_capacity<str>(path.len()+1u64)
+    for key in path { keys.push(key.clone()) }
+    keys
+}
+
+priv fn UiEvalCtx.event_at(ctx: UiEvalCtx,path:[str]) -> std.json.Value {
+    let part = ctx.event_root.clone()
+    for key in path { part = interface.j_get(part,key) }
+    part
+}
+
 priv fn UiEvalCtx.json_value(mut ctx: UiEvalCtx, v: UiVal) -> std.json.Value {
     match v {
         .FrameObj => {
@@ -976,6 +1014,7 @@ priv fn UiEvalCtx.json_value(mut ctx: UiEvalCtx, v: UiVal) -> std.json.Value {
             ctx.whole_state = true
             interface.j_get(ctx.game,"state")
         }
+        .EventObj { path } => ctx.event_at(path.view_of())
         .StateObj => ctx.state.clone()
         .LocalObj { key } => if key.is_empty() { ctx.local.clone() } else { interface.j_get(ctx.local,key) }
 
@@ -1118,6 +1157,7 @@ priv struct UiEvalCtx {
     commands: Vec<std.json.Value>
     steps: u64
     globals: UiScope
+    event_root: std.json.Value = std.json.Value.Null
     local: std.json.Value
     windows: std.json.Value
     depth: u32 = 0u32
@@ -1145,6 +1185,16 @@ priv fn UiEvalCtx.in_budget(mut ctx: UiEvalCtx) -> bool {
 
 priv fn UiEvalCtx.get_prop(mut ctx: UiEvalCtx, obj: UiVal, prop: str) -> UiVal {
     match obj {
+        .EventObj { path } => {
+            let node = ctx.event_at(path.view_of())
+            let .Some(field) = node.get_view(prop) else { return .Undefined }
+            if field.is_object() {
+                let keys = ui_copy_path(path.view_of())
+                keys.push(prop.clone())
+                return .EventObj { path:move keys }
+            }
+            uival_from_json(field.to_owned())
+        }
         .FrameObj => {
             if prop == "game" { return .GameObj }
             if prop == "state" { return .StateObj }
@@ -1201,6 +1251,12 @@ priv fn UiEvalCtx.get_prop(mut ctx: UiEvalCtx, obj: UiVal, prop: str) -> UiVal {
         }
         _ => .Undefined
     }
+}
+
+priv fn UiEvalCtx.assign_name(mut ctx: UiEvalCtx, mut sc: UiScope, key: str, move value: UiVal) {
+    if !sc.keys.contains(key) && ctx.globals.keys.contains(key) {
+        ctx.globals.set(key,move value)
+    } else { sc.set(key,move value) }
 }
 
 priv fn UiEvalCtx.lookup(ctx: UiEvalCtx, sc: UiScope, name: str) -> UiVal {
@@ -1696,7 +1752,7 @@ priv fn UiEvalCtx.eval_expr(mut ctx: UiEvalCtx, idx: u64, mut sc: UiScope) -> Ui
                 let v = ctx.eval_expr(vals[i], mut sc)
                 if spreads[i] {
                     if (v is .FrameObj) || (v is .GameObj) || (v is .LiveStateObj) ||
-                        (v is .LocalObj { .. }) || (v is .StateObj) {
+                        (v is .LocalObj { .. }) || (v is .StateObj) || (v is .EventObj { .. }) {
                         v = uival_from_json(ctx.json_value(v))
                     }
                     if v is .Object { keys: sk, vals: sv } {
@@ -1746,6 +1802,7 @@ priv fn UiEvalCtx.eval_expr(mut ctx: UiEvalCtx, idx: u64, mut sc: UiScope) -> Ui
             }
             let lv = ctx.eval_expr(lhs, mut sc)
             let rv = ctx.eval_expr(rhs, mut sc)
+            if op == TK_COMMA { return move rv }
             if op == TK_EQEQEQ { return .Bool { v: uival_strict_eq(lv, rv) } }
             if op == TK_NEQEQ { return .Bool { v: !uival_strict_eq(lv, rv) } }
             if op == TK_EQEQ { return .Bool { v: uival_loose_eq(lv, rv) } }
@@ -1784,7 +1841,7 @@ priv fn UiEvalCtx.eval_expr(mut ctx: UiEvalCtx, idx: u64, mut sc: UiScope) -> Ui
                     let k = uival_num(iv).to_i64()
                     if k >= 0i64 && k.to_u64() < items.len() { items[k.to_u64()].clone_val() } else { .Undefined }
                 }
-                .Object { .. } | .StateObj | .LocalObj { .. } | .FrameObj | .GameObj | .LiveStateObj => ctx.get_prop(ov, uival_str(iv))
+                .Object { .. } | .StateObj | .LocalObj { .. } | .EventObj { .. } | .FrameObj | .GameObj | .LiveStateObj => ctx.get_prop(ov, uival_str(iv))
                 _ => .Undefined
             }
         }
@@ -1803,7 +1860,7 @@ priv fn UiEvalCtx.eval_expr(mut ctx: UiEvalCtx, idx: u64, mut sc: UiScope) -> Ui
                         for item in eval_args { values.push(item.clone_val()) }
                         let count = values.len()
                         let assigned = UiVal.Array { items:move values }
-                        if ctx.script.exprs[obj] is .Ident { name } { sc.set(name.clone(),move assigned) }
+                        if ctx.script.exprs[obj] is .Ident { name } { ctx.assign_name(mut sc,name,move assigned) }
                         else { ctx.assign_property(obj,assigned,mut sc) }
                         return .Num { v:count.to_f64() }
                     }
@@ -1819,7 +1876,7 @@ priv fn UiEvalCtx.eval_expr(mut ctx: UiEvalCtx, idx: u64, mut sc: UiScope) -> Ui
             let next = if increment { prev+1.0 } else { prev-1.0 }
             if target < ctx.script.exprs.len() {
                 match ctx.script.exprs[target] {
-                    .Ident { name } => sc.set(name.clone(),UiVal.Num { v: next })
+                    .Ident { name } => ctx.assign_name(mut sc,name,UiVal.Num { v: next })
                     .Member { .. } | .Index { .. } => ctx.assign_property(target,UiVal.Num { v: next },mut sc)
                     _ => { ctx.error = "Invalid increment target" }
                 }
@@ -1830,7 +1887,7 @@ priv fn UiEvalCtx.eval_expr(mut ctx: UiEvalCtx, idx: u64, mut sc: UiScope) -> Ui
             let rv = ctx.eval_expr(val, mut sc)
             if target < ctx.script.exprs.len() {
                 match ctx.script.exprs[target] {
-                    .Ident { name } => sc.set(name.clone(), rv.clone_val())
+                    .Ident { name } => ctx.assign_name(mut sc,name,rv.clone_val())
                     .Member { .. } | .Index { .. } => ctx.assign_property(target,rv,mut sc)
                     _ => {}
                 }
@@ -1871,9 +1928,17 @@ pub struct UiScriptRuntime {
     pub settled: bool = false
     pub names_opening: bool = false
     pub view_frame: std.json.Value = std.json.Value.Null
+    globals: Option<UiScope> = .None
     transient_game: Option<std.json.Value> = .None
     frozen_game: bool = false
     frozen_state: bool = false
+}
+
+pub fn UiScriptRuntime.invalidate(mut rt: UiScriptRuntime) {
+    rt.settled = false
+    rt.transient_game = .None
+    rt.frozen_game = false
+    rt.frozen_state = false
 }
 
 pub fn UiScriptRuntime.none() -> UiScriptRuntime {
@@ -1953,10 +2018,14 @@ pub fn UiScriptRuntime.eval_view(mut rt: UiScriptRuntime, game_model: std.json.V
         local: if rt.local.is_object() { rt.local.clone() } else { interface.j_empty_obj() }
         windows: interface.j_empty_obj()
     }
-    ctx.begin()
+    match std.mem.replace(mut rt.globals,Option<UiScope>.None) {
+        .Some(globals) => ctx.globals = move globals
+        .None => ctx.begin()
+    }
     let args = Vec.with_capacity<UiVal>(1u64)
     args.push(.FrameObj)
     let res = ctx.call_fn_idx(idx, args.view_of())
+    rt.globals = .Some(move ctx.globals)
     rt.script = move ctx.script
     rt.error = move ctx.error
     if !rt.error.is_empty() { return (move pieces, move cmds) }
@@ -2010,14 +2079,21 @@ pub fn UiScriptRuntime.eval_handle(mut rt: UiScriptRuntime, event: std.json.Valu
         local: if rt.local.is_object() { rt.local.clone() } else { interface.j_empty_obj() }
         windows: interface.j_empty_obj()
     }
-    ctx.begin()
+    match std.mem.replace(mut rt.globals,Option<UiScope>.None) {
+        .Some(globals) => ctx.globals = move globals
+        .None => ctx.begin()
+    }
     let args = Vec.with_capacity<UiVal>(3u64)
-    args.push(uival_from_json(event))
+    if event.is_object() {
+        ctx.event_root = event.clone()
+        args.push(.EventObj { path:Vec.new<str>() })
+    } else { args.push(uival_from_json(event)) }
     args.push(.StateObj)
     args.push(.FrameObj)
     let result = ctx.call_fn_idx(idx, args.view_of())
     if !ctx.error.is_empty() {
         rt.error = move ctx.error
+        rt.globals = .Some(move ctx.globals)
         rt.script = move ctx.script
         rt.settled = false
         return Vec.new<std.json.Value>()
@@ -2034,6 +2110,7 @@ pub fn UiScriptRuntime.eval_handle(mut rt: UiScriptRuntime, event: std.json.Valu
         rt.frozen_state = ctx.frozen_state
         rt.settled = false
     }
+    rt.globals = .Some(move ctx.globals)
     rt.script = move ctx.script
     rt.error = move ctx.error
     rt.local = move ctx.local
@@ -2156,6 +2233,13 @@ priv fn UiEvalCtx.assign_property(mut ctx: UiEvalCtx, target: u64, assigned: UiV
     loop {
         if part >= ctx.script.exprs.len() || path.len() > 64u64 { return }
         let head = ctx.eval_expr(part,mut sc)
+        if head is .EventObj { path:prefix } {
+            let keys = ui_copy_path(prefix.view_of())
+            for i in 0u64..path.len() { keys.push(path[path.len()-1u64-i].clone()) }
+            let value = ctx.json_value(assigned)
+            ctx.event_root = ui_value_at_path(ctx.event_root,keys.view_of(),value)
+            return
+        }
         if (head is .StateObj) || (head is .LocalObj { .. }) || (head is .GameObj) || (head is .LiveStateObj) {
             let keys = Vec.with_capacity<str>(path.len()+1u64)
             if head is .LocalObj { key } && !key.is_empty() { keys.push(key.clone()) }
@@ -2184,7 +2268,7 @@ priv fn UiEvalCtx.assign_property(mut ctx: UiEvalCtx, target: u64, assigned: UiV
                     let parent = ctx.json_value(head)
                     let value = ctx.json_value(assigned)
                     let updated = ui_value_at_path(parent,keys.view_of(),value)
-                    sc.set(name.clone(),uival_from_json(updated))
+                    ctx.assign_name(mut sc,name,uival_from_json(updated))
                 }
                 return
             }
@@ -2210,13 +2294,13 @@ priv fn UiEvalCtx.enumerate(mut ctx: UiEvalCtx, object: UiVal, method: str) -> U
             list.push("state")
             move list
         }
-        .GameObj => interface.j_object_keys(ctx.game)
+        .GameObj => interface.json_js_key_order(ctx.game)
         .LiveStateObj => {
-            if ctx.game.get_view("state") is .Some(state) { interface.j_object_keys(state) }
+            if ctx.game.get_view("state") is .Some(state) { interface.json_js_key_order(state) }
             else { Vec.new<str>() }
         }
-        .StateObj => interface.j_object_keys(ctx.state)
-        .LocalObj { .. } | .Object { .. } => interface.j_object_keys(ctx.json_value(object))
+        .StateObj => interface.json_js_key_order(ctx.state)
+        .EventObj { .. } | .LocalObj { .. } | .Object { .. } => interface.json_js_key_order(ctx.json_value(object))
         .Array { items } => {
             let list = Vec.with_capacity<str>(items.len())
             for i in 0u64..items.len() { list.push("${i}") }
@@ -2272,6 +2356,10 @@ priv fn UiEvalCtx.call_object(mut ctx: UiEvalCtx, method: str, args: [UiVal]) ->
                 }
             }
         }
+        if args[0u64] is .EventObj { path } {
+            ctx.event_root = ui_value_at_path(ctx.event_root,path.view_of(),target)
+            return args[0u64].clone_val()
+        }
         if args[0u64] is .StateObj { ctx.state = target.clone() }
         if args[0u64] is .GameObj { ctx.game_dirty = true; ctx.game = target.clone() }
         if args[0u64] is .LiveStateObj {
@@ -2292,6 +2380,10 @@ priv fn UiEvalCtx.delete_property(mut ctx: UiEvalCtx, expr: u64, mut sc: UiScope
     }
     let parent = ctx.eval_expr(obj,mut sc)
     match parent {
+        .EventObj { path } => {
+            let next = interface.j_remove(ctx.event_at(path.view_of()),prop)
+            ctx.event_root = ui_value_at_path(ctx.event_root,path.view_of(),next)
+        }
         .StateObj => ctx.state = interface.j_remove(ctx.state,prop)
         .GameObj => {
             if ctx.frozen_game { ctx.error="Cannot delete a frozen property"; return .Bool { v:false } }

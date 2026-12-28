@@ -676,56 +676,12 @@ pub fn PlayerUi.update_scripted(
     .Ok(move view_cmds)
 }
 
-// Handlers always run. Only the view can be reused, and only if its
-// observed input fields and the shape of each bound record are unchanged.
-priv fn PlayerUi.can_reuse_view(ui: PlayerUi, model: std.json.Value, vp: interface.Viewport) -> bool {
-    if !ui.script_rt.settled || !ui.surface.view_cache_valid ||
-        !interface.Viewport.eq_vp(vp,ui.surface.view) ||
-        !interface.json_same_order(ui.surface.state,ui.script_rt.state) ||
-        !interface.j_object_keys_same_order(ui.surface.model,model) ||
-        !ui.surface.reads_game_like(model,.None,0u64) { return false }
-    for key in ui.surface.last_ui_reads.items_view() {
-        match (ui.script_rt.view_frame.get_view(key),ui.script_rt.frame.get_view(key)) {
-            (.Some(before),.Some(now)) => if !interface.json_same_order(before,now) { return false }
-            (.None,.None) => {}
-            _ => return false
-        }
-    }
-    true
-}
-
 priv fn PlayerUi.draw_scripted(
     mut ui: PlayerUi, model: std.json.Value, vp: interface.Viewport, time_ms: f32,
 ) -> Result<Vec<std.json.Value>,str> {
     let display = ui.surface.resolve_viewport(vp) catch { e => return .Err(e.message()) }
     ui.script_rt.frame = ui.surface.script_context(ui.surface.package,display,time_ms)
-    let cmds = Vec.new<std.json.Value>()
-    let last_matrix = ui.surface.last_matrix
-    let opening = interface.j_get(model,"opening")
-    if ui.can_reuse_view(model,display) {
-        let read = ui.script_rt.names_opening && ui.surface.last_read_keys.contains("opening")
-        ui.surface.scripted_opening(opening,read,time_ms)
-        ui.surface.finish_cached_step(vp,time_ms,last_matrix) catch { e => return .Err(e.message()) }
-    } else {
-        ui.surface.view_cache_valid = false
-        ui.script_rt.local = ui.surface.local.clone()
-        let (pieces,emitted) = ui.script_rt.eval_view(model)
-        if !ui.script_rt.error.is_empty() { return .Err(ui.script_rt.error.clone()) }
-        ui.surface.set_windows(ui.script_rt.windows) catch { e => return .Err(e.message()) }
-        ui.surface.local = ui.script_rt.local.clone()
-        let read = ui.script_rt.names_opening && ui.script_rt.read_game.contains("opening")
-        ui.surface.scripted_opening(opening,read,time_ms)
-        ui.surface.update_pieces(move pieces,vp,time_ms,last_matrix) catch { e => return .Err(e.message()) }
-        ui.surface.last_model_keys = interface.j_object_keys(model)
-        ui.surface.last_read_keys = std.mem.replace(mut ui.script_rt.read_game,Set.new<str>())
-        ui.surface.last_state_reads = std.mem.replace(mut ui.script_rt.read_state,Set.new<str>())
-        ui.surface.last_ui_reads = std.mem.replace(mut ui.script_rt.read_ui,Set.new<str>())
-        ui.surface.takes_state_whole = ui.script_rt.whole_state
-        ui.surface.view_evals += 1u64
-        ui.surface.view_cache_valid = ui.script_rt.settled
-        cmds = move emitted
-    }
-    ui.surface.needs_view = false
+    let cmds = ui.script_rt.draw_frame(mut ui.surface,model,vp,display,time_ms)?
     ui.atlas.prepare(ui.surface) catch { e => return .Err(e.message()) }
     if ui.atlas.dropped>0u64 && ui.surface.can_rollback() {
         return .Err("replacement exceeds the UI atlas or draw budget")
