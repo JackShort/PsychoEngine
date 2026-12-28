@@ -548,7 +548,7 @@ pub(super) fn build(root: &DiskPath, p: &Project, name: &str, a: &Value) -> Resu
     };
     ensure!(
         serde_json::to_vec(&character)?.len() <= MAX_METADATA,
-        "character metadata exceeds 192 KiB"
+        "character metadata exceeds {} MiB", MAX_METADATA / (1024 * 1024)
     );
     metadata["character"] = json!(character);
     Ok(Plan {

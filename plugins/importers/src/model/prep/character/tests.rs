@@ -45,9 +45,42 @@ fn registered_commands_have_working_examples() {
         if op != "models.cast" {
             let spec = &schema["properties"];
             assert!(spec["profile"]["properties"]["sockets"].is_object());
-            assert_eq!(spec["parts"]["maxProperties"], 32);
+            assert_eq!(spec["parts"]["maxProperties"], 256);
+            let options = &spec["parts"]["additionalProperties"]["oneOf"][2]["properties"]["options"];
+            assert_eq!(options["maxItems"], 512);
+            let controls = &spec["profile"]["properties"]["expressions"]["additionalProperties"];
+            assert_eq!(controls["maxItems"], world::visual::MAX_MORPH_CONTROLS);
         }
     }
+}
+
+#[test]
+fn advertised_character_limits_work_for_ordered_choices() {
+    let root = Workspace::new();
+    let mut p = engine::project::template("blank").unwrap();
+    body(&root.0, &mut p);
+    let mut schema = json!({"properties":{}});
+    super::super::guide::schema("models.character", &mut schema);
+    let parts = &schema["properties"]["parts"];
+    let n = parts["maxProperties"].as_u64().unwrap() as usize;
+    let choices = &parts["additionalProperties"]["oneOf"][2]["properties"]["options"];
+    let max = choices["maxItems"].as_u64().unwrap() as usize;
+    let absent = json!({"asset":"absent"});
+    let mut slots = json!({});
+    for i in 0..n {
+        slots[format!("s{i}")] = json!({"optional":true, "options":[absent]});
+    }
+    let options = vec![absent.clone(); max - n + 1];
+    slots["s0"]["options"] = json!(options);
+    let mut request = json!({"id":"body", "parts":slots});
+    let preview = character(&root.0, &p, "r1", &request).unwrap();
+    assert_eq!(preview["compatible"], true);
+    assert_eq!(preview["summary"]["choices"].as_array().unwrap().len(), n);
+    request["parts"]["s0"]["options"].as_array_mut().unwrap().push(absent.clone());
+    assert!(character(&root.0, &p, "r1", &request).is_err());
+    request["parts"]["s0"]["options"] = json!([absent]);
+    request["parts"]["extra"] = json!(absent);
+    assert!(character(&root.0, &p, "r1", &request).is_err());
 }
 
 #[test]

@@ -131,7 +131,7 @@ A character can play only the clips and targets it actually contains. Action ali
 
 For motion-selected action phases, `animation.locomotion` accepts the [same requests as model pose inspection](locomotion.md). For authored clips, choose one `action` alias or a raw `clip` name. When blending face and body motion, a named expression adds one layer to any existing `animation.layers`.
 
-A package can have up to 32 slots, 64 candidates total, 64 sockets including automatic roles, 64 expressions and 256 clips including generated expression clips. The model and animation budgets in [Models](models.md) also apply. Page large queries and check animation status if a requested blend exceeds the runtime layer budget.
+A package can have up to 256 slots, 512 candidates total, 512 sockets including automatic roles, 1,024 expressions and 4,096 clips including generated expression clips. Each expression can use up to 2,048 morph controls. The character record is limited to 4 MiB. The model and animation budgets in [Models](models.md) also apply. Page large queries and check animation status if a requested blend exceeds the runtime layer budget.
 
 ## Reproduce the acceptance check
 

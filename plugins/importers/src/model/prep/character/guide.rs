@@ -36,10 +36,10 @@ pub fn schema(name: &str, root: &mut Value) -> bool {
         "tolerance":{"type":"number","minimum":0,"maximum":1,"default":0.02},
         "translation":vector(3),"rotation":vector(4),"scale":vector(3)
     }});
-    p["parts"] = json!({"type":"object","maxProperties":32,
+    p["parts"] = json!({"type":"object","maxProperties":super::MAX_SLOTS,
         "description":"Slot name to one part, ordered options with an optional fallback, or null to detach. Quaternions use XYZW.",
         "additionalProperties":{"oneOf":[spec,{"type":"null"},{"type":"object","required":["options"],"additionalProperties":false,"properties":{
-            "options":{"type":"array","minItems":1,"maxItems":64,"items":spec},"optional":{"type":"boolean"}}}]}});
+            "options":{"type":"array","minItems":1,"maxItems":super::MAX_OPTIONS,"items":spec},"optional":{"type":"boolean"}}}]}});
     p["profile"] = json!({"type":"object","additionalProperties":false,
     "description":"Body roles, metric sockets, face expressions, action aliases, material regions, measurement pieces and an optional controller capsule.",
     "properties":{"roles":aliases,"actions":aliases,"regions":{"type":"object","additionalProperties":sections},
@@ -48,7 +48,7 @@ pub fn schema(name: &str, root: &mut Value) -> bool {
             "properties":{"center":vector(3),"radius":{"type":"number"},"halfHeight":{"type":"number"}}},
         "sockets":{"type":"object","additionalProperties":{"type":"object","oneOf":[{"required":["node"]},{"required":["role"]}],
             "properties":{"node":{"type":"string"},"role":{"type":"string"},"offset":vector(3),"rotation":vector(4),"accepts":names}}},
-        "expressions":{"type":"object","additionalProperties":{"type":"array","minItems":1,"maxItems":128,"items":{
+        "expressions":{"type":"object","additionalProperties":{"type":"array","minItems":1,"maxItems":world::visual::MAX_MORPH_CONTROLS,"items":{
             "type":"object","required":["node","target","weight"],"properties":{"node":{"type":"string"},"target":{"type":"string"},"weight":{"type":"number"},"mix":{"type":"number","minimum":0,"maximum":1}}}}}
     }});
     if name == "models.assemble" {
