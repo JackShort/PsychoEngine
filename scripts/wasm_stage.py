@@ -84,9 +84,15 @@ def build(root, database, output, threaded, compiler):
         stage = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="pe-player-web-stage.")))
         pending = Path(resources.enter_context(tempfile.TemporaryDirectory(dir=output.parent, prefix=".player-web.")))
         prepare(root, stage)
+        link = None
         if os.environ.get("PE_LINK_GAME"):
             from link_game import configured
-            configured().install(stage)
+            link = configured()
+            link.install(stage)
+            # A --db associated with an existing stock checkout redirects
+            # Venom away from our staged source. Keep linked projects local.
+            database = stage / "target/linked-player-db"
+            database.mkdir(parents=True)
         wasm = pending / "player_bg.wasm"
         adapter = pending / "player.js"
         shutil.copyfile(root / "web/player.mjs", adapter)
@@ -105,6 +111,8 @@ def build(root, database, output, threaded, compiler):
                 f.write((root / "web/thread-player.mjs").read_bytes())
         run(profile, root)
         run([sys.executable, "-B", root / "scripts/release_env.py", "game", wasm], root)
+        if link:
+            link.verify_player(wasm)
         os.replace(wasm, output / wasm.name)
         os.replace(adapter, output / adapter.name)
         # The analyzer holds exactly the inode we installed. Later builds can

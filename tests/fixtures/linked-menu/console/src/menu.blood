@@ -1,0 +1,68 @@
+/// An authored Venom menu for both linked players. The command packet is
+/// shared with data-defined interfaces and survives a saved UI snapshot.
+namespace fixture_console
+
+priv fn button(id:str, label:str, focus:bool) -> interface.Piece {
+    let props=std.json.object()
+    props.push("id",interface.j_str(id))
+    props.push("onPress",interface.j_str(id))
+    props.push("autofocus",interface.j_bool(focus))
+    interface.Piece.element("button",props.finish(),label,Vec.new<interface.Piece>())
+}
+
+pub fn view(game:std.json.Value, frame:std.json.Value, state:std.json.Value) -> Vec<interface.Piece> {
+    let phase=interface.j_get_str(game,"phase") ?? "menu"
+    let actions=interface.j_get_u64(state,"actions") ?? 0u64
+    let turns=interface.j_get_u64(interface.j_get(game,"state"),"turns") ?? 0u64
+    let captions=interface.j_get_bool(interface.j_get(game,"settings"),"captions") ?? false
+    let label=if captions { "Captions on" } else { "Captions off" }
+    let kids=Vec.new<interface.Piece>()
+    if phase=="playing" || phase=="replay" {
+        kids.push(button("pause","Pause",true))
+        kids.push(button("turn","Turn camera",false))
+        let panel=std.json.object()
+        panel.push("id",interface.j_str("flight"))
+        panel.push("onPointerDown",interface.j_str("look"))
+        kids.push(interface.Piece.element("panel",panel.finish(),"",Vec.new<interface.Piece>()))
+    } else if phase=="paused" {
+        kids.push(button("resume","Resume",true))
+        kids.push(button("save","Save",false))
+        if interface.j_get_bool(game,"hasSave") ?? false {
+            kids.push(button("load","Restore",false))
+        }
+    } else {
+        kids.push(button("start","Launch",true))
+    }
+    kids.push(button("prefs",label,false))
+    let counter=interface.j_set(interface.j_empty_obj(),"id",interface.j_str("status"))
+    kids.push(interface.Piece.element("text",counter,"${phase} ${turns} ${actions}",Vec.new<interface.Piece>()))
+    let roots=Vec.new<interface.Piece>()
+    roots.push(interface.Piece.element("screen",interface.j_empty_obj(),"",move kids))
+    roots
+}
+
+pub fn handle(event:std.json.Value, game:std.json.Value, frame:std.json.Value, mut state:std.json.Value) -> Vec<std.json.Value> {
+    let action=interface.j_get_str(event,"action") ?? ""
+    let sent=Vec.new<std.json.Value>()
+    let out=std.json.object()
+    if action=="look" || action=="turn" {
+        if action=="look" && interface.j_get_u64(interface.j_get(event,"detail"),"button")!=.Some(2u64) { return move sent }
+        out.push("kind",interface.j_str("event"))
+        out.push("event",interface.j_set(interface.j_empty_obj(),"kind",interface.j_str("turn")))
+    } else {
+        let data=std.json.object()
+        let cmd=if action=="prefs" {
+            data.push("volume",interface.j_f64(0.375))
+            data.push("captions",interface.j_bool(true))
+            "audio"
+        } else if action=="start" || action=="pause" || action=="resume" || action=="save" || action=="load" {
+            action.clone()
+        } else { return move sent }
+        out.push("kind",interface.j_str("platform"))
+        out.push("name",interface.j_str(cmd))
+        out.push("data",data.finish())
+    }
+    state=interface.j_set(state,"actions",interface.j_u64((interface.j_get_u64(state,"actions") ?? 0u64)+1u64))
+    sent.push(out.finish())
+    sent
+}

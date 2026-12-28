@@ -77,6 +77,12 @@ pub fn step(mut s: {ns}.State, mut frame: pe.Frame) {{ {ns}.step(mut s, mut fram
 pub fn report(s: {ns}.State) -> str {{ {ns}.report(s) }}
 """
 
+    def verify_player(self, path):
+        # Verify the complete rules binding, including the optional compiled
+        # menu and entry points. export.native and export.web require it too.
+        if self.script().strip().encode("utf-8") not in path.read_bytes():
+            raise ValueError(f"The player does not contain the requested linked game {self.digest}")
+
     def install(self, stage):
         packages = stage / "packages"
         for name in {key.split("/")[0] for key in self.files}:

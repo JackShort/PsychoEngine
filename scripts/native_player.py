@@ -193,8 +193,11 @@ def native(binary, jobs=None, entry=ENTRY):
     require(Path(venom).is_file(), f"Venom compiler not found at VENOM_BIN={venom}")
     require(Path(env["BLOOD_STD_STORE"]).is_dir(), f"Venom std-store not found at BLOOD_STD_STORE={env['BLOOD_STD_STORE']}")
 
+    # A Venom database records its source checkout. Reusing a stock
+    # database can build that checkout instead of the staged game, even
+    # when the compiler's working directory points at the linked sources.
+    link = link_game.configured()
     db_dir = Path(env.get("VENOM_DB") or ROOT / "target/venom-db")
-    db_dir.mkdir(parents=True, exist_ok=True)
 
     mac = sys.platform == "darwin"
     built = binary.with_name(binary.name + ".unstripped")
@@ -206,15 +209,18 @@ def native(binary, jobs=None, entry=ENTRY):
         entry,
         "--release",
         "--fp-strict",
-        "--db",
-        str(db_dir),
         "-o",
         str(built),
     ]
     print(f"==> [native] Building Venom player-desktop ({entry} --release --fp-strict)...", file=sys.stderr)
     with link_game.native_workspace(ROOT, SOURCES) as workspace:
-        subprocess.run(cmd, cwd=workspace, check=True, stdout=sys.stderr, env=env)
+        if link:
+            db_dir = workspace / "target/linked-player-db"
+        db_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.run([*cmd, "--db", str(db_dir)], cwd=workspace, check=True, stdout=sys.stderr, env=env)
     require(built.is_file(), f"Venom build did not produce {built}")
+    if link and entry == ENTRY:
+        link.verify_player(built)
 
     if built.suffix == ".exe":
         release_env.windows_stack(built)
@@ -334,6 +340,7 @@ def build(target, jobs=None, self_test=False, game_only=False):
     require(source_digest() == source, "The player's source changed during the build. Run it again")
     record = receipt(target, triple, binary.read_bytes(), (out / NOTICES).read_bytes(), source)
     if link:
+        link.verify_player(binary)
         record["linkedGame"] = link.digest
     if libraries:
         record["dylibs"] = libraries

@@ -40,6 +40,49 @@ class NativePlayer(unittest.TestCase):
         ]:
             self.write(name, text)
 
+    def test_linked_receipt_checks_the_embedded_game_and_menu(self):
+        linked = ROOT / "tests/fixtures/linked-menu/binding.json"
+        with mock.patch.dict(os.environ, {"PE_LINK_GAME": str(linked)}):
+            link = player.link_game.configured()
+            with self.assertRaisesRegex(ValueError, "does not contain"):
+                self.build("macos-arm64", "macos-arm64")
+            # A marker without the game code or a different menu cannot
+            # be shipped, even if the digest appears in a debug string.
+            for text in (link.directive, link.script().replace(link.menu, "elsewhere")):
+                with self.assertRaisesRegex(ValueError, "does not contain"):
+                    self.build("macos-arm64", "macos-arm64", payload=text.encode())
+            built = self.build("macos-arm64", "macos-arm64", payload=link.script().encode())
+            self.assertEqual(built["linkedGame"], link.digest)
+            self.assertEqual(built["sourceSha256"], player.source_digest(self.root))
+        self.assertNotEqual(built["sourceSha256"], player.source_digest(self.root))
+
+    def test_linked_compiler_uses_a_private_checkout_database(self):
+        linked = ROOT / "tests/fixtures/linked-menu/binding.json"
+        self.sources()
+        for package in ("pe-linked", "pe-menu"):
+            self.write(f"packages/{package}/package.blood", 'Package { deps: [] }')
+            self.write(f"packages/{package}/src/lib.blood", "")
+        db = self.root / "live-stock-db"
+        env = {"VENOM_BIN": sys.executable, "BLOOD_STD_STORE": str(self.root),
+               "VENOM_DB": str(db), "PE_LINK_GAME": str(linked)}
+        seen = []
+
+        def compile_player(command, cwd, **_):
+            selected = Path(command[command.index("--db") + 1])
+            self.assertNotEqual(selected, db)
+            self.assertIn(cwd, selected.parents)
+            self.assertIn("fixture-pilot", (cwd / "packages/pe-linked/src/source.blood").read_text())
+            seen.append(selected)
+            Path(command[command.index("-o") + 1]).write_bytes(b"stock image")
+
+        with mock.patch.dict(os.environ, env), mock.patch.object(player, "ROOT", self.root), \
+                mock.patch.object(player.release_env, "tool_environment", return_value=env), \
+                mock.patch.object(player.subprocess, "run", side_effect=compile_player):
+            with self.assertRaisesRegex(ValueError, "does not contain"):
+                player.native(self.root / "player")
+        self.assertEqual(len(seen), 1)
+        self.assertFalse(seen[0].exists())
+
     def test_source_digest_tracks_venom_sources_and_ignores_tests(self):
         self.sources()
         initial = player.source_digest(self.root)
