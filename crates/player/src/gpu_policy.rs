@@ -13,6 +13,20 @@ impl GpuPolicy {
         1_000
     }
 
+    /// Material wait after the first visible loading frame. A failed map
+    /// completes its slot. Return -2 for no gate, -1 on timeout, zero when
+    /// complete or the next background poll interval in milliseconds.
+    pub fn materials(enabled: bool, ready: u32, total: u32, failed: u32, elapsed: f64, timeout: f64) -> i32 {
+        if !enabled {
+            return -2;
+        }
+        if ready.saturating_add(failed) >= total {
+            return 0;
+        }
+        let limit = if timeout.is_finite() { timeout.clamp(100., 60_000.) } else { 12_000. };
+        if elapsed >= limit { -1 } else { 33 }
+    }
+
     /// Negative values mean abort (-2) or wait (-1). Zero updates the caption
     /// only. A positive value also gives the next time to log a warning.
     pub fn connection(age: f64, loss_age: f64, opened: bool, report: f64) -> f64 {
@@ -75,6 +89,16 @@ impl GpuPolicy {
 #[cfg(test)]
 mod tests {
     use super::GpuPolicy as P;
+
+    #[test]
+    fn material_wait_counts_failed_slots_and_starts_after_shader_setup() {
+        assert_eq!(P::materials(false, 0, 2, 0, 0., 0.), -2);
+        assert_eq!(P::materials(true, 0, 2, 0, 0., f64::NAN), 33);
+        assert_eq!(P::materials(true, 1, 2, 0, 12_000., f64::NAN), -1);
+        assert_eq!(P::materials(true, 1, 2, 1, 12_000., 100.), 0);
+        assert_eq!(P::materials(true, 1, 2, 0, 99., 0.), 33);
+        assert_eq!(P::materials(true, 1, 2, 0, 60_000., 90_000.), -1);
+    }
 
     #[test]
     fn loss_is_distinct_from_a_slow_first_compile() {

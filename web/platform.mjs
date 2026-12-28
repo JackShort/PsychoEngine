@@ -1,6 +1,6 @@
 // Browser adapters only. The portable engine tree owns focus, hit testing,
 // layout, typography, animation, semantic actions and all visible game UI.
-import {PadHub,Haptics,ActionQueue,PlayCursor,XrInput,afterRules,keyFlags,pointerFlags,systemKey} from './input.mjs'
+import {PadHub,Haptics,ActionQueue,PlayCursor,XrInput,afterRules,playerBindings,keyFlags,pointerFlags,systemKey} from './input.mjs'
 import {Mixer,audioConfig} from './audio.mjs'
 import {Saves,States,Loading,told} from './storage.mjs'
 import {Progress,Keeper} from './progress.mjs'
@@ -113,19 +113,20 @@ let startupGate,playable=false
 // The portable loading screen runs on the opening camera, with no gameplay
 // ticks. Its clock begins on the first presented frame, after pipeline setup.
 function materialGate(config,initial){
-  if(config?.waitForEarlyMaterials!==true||!initial)return
-  const limit=Number.isFinite(config.timeoutMs)?Math.min(60000,Math.max(100,config.timeoutMs)):12000
-  let first
+  if(!initial)return
+  const gpu=playerBindings().GpuPolicy
+  const timeout=typeof config?.timeoutMs==='number'?config.timeoutMs:NaN
+  const poll=({ready,total,failed=0},elapsed)=>gpu.materials(config?.waitForEarlyMaterials===true,ready,total,failed,elapsed,timeout)
+  let first,decision=poll(initial,0)
+  if(decision===-2)return
   return {
     status:{...initial,elapsedMs:0,timedOut:false},
-    get waiting(){
-      const {ready,total,failed=0,timedOut}=this.status
-      return !timedOut&&ready+failed<total
-    },
+    get waiting(){return decision>0},
     update(counts,arrival){
       first??=arrival
-      this.status={...counts,elapsedMs:arrival-first,timedOut:false}
-      this.status.timedOut=this.waiting&&this.status.elapsedMs>=limit
+      const elapsedMs=arrival-first
+      decision=poll(counts,elapsedMs)
+      this.status={...counts,elapsedMs,timedOut:decision===-1}
     }
   }
 }

@@ -1,4 +1,4 @@
-import {StreamPolicy} from '../runtime/display-player.mjs'
+import {GpuPolicy,StreamPolicy} from '../runtime/display-player.mjs'
 const streamPolicy=new StreamPolicy()
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -20,7 +20,7 @@ function stream(requests,{pages=0,prepare=decoded,slow=false}={}){
   const events=[],packets=[],warnings=[]
   let clock=0
   const ctx={
-    streamPolicy,
+    GpuPolicy,streamPolicy,
     now:()=>slow?clock+=100:clock,
     reading:[],activeLoads:0,activePages:0,loadGeneration:1,pageWorker:null,backgroundRequest:false,levelPrefix:'',AbortController,streamAbort:new AbortController(),
     virtualPages:{reset(){}},
