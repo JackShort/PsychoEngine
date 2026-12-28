@@ -88,9 +88,88 @@ priv fn restored_session(q: std.json.Value) -> std.json.Value {
     out.finish()
 }
 
+// The host supplies metadata and opaque file handles stay outside these
+// requests. Recompute the menu only when a save changes or gets refused.
+priv fn saved_slot(q: std.json.Value) -> str {
+    let slot = tracked_string(q,"slot")
+    if slot.is_empty() { "local" } else { move slot }
+}
+priv fn saved_view(found: bool, tick: std.json.Value) -> std.json.Value {
+    let view = std.json.object()
+    view.push("hasSave",tv_bool(found))
+    if !(tick is .Null) { view.push("lastSaved",tick.clone()) }
+    view.finish()
+}
+priv fn other_save(q: std.json.Value, previous: std.json.Value) -> std.json.Value {
+    if q.get_view("others") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if tracked_string(items[i],"slot") != "local" || !(items[i].get_view("refused") is .Some(.Bool { value: false })) { continue }
+            let tick = tracked_field(items[i],"tick")
+            if tick is .Null { return saved_view(true,previous) }
+            return saved_view(true,tick)
+        }
+    }
+    saved_view(false,previous)
+}
+priv fn initial_saves(q: std.json.Value) -> std.json.Value {
+    let entry = tracked_field(q,"entry")
+    let out = std.json.object()
+    let persistence = std.json.object()
+    // The journal's openable slot wins even if unrelated refused or damaged
+    // generations fill its diagnostic list.
+    if entry.is_object() { out.push("view",saved_view(true,tracked_field(entry,"tick"))) }
+    else { out.push("view",other_save(q,.Null)) }
+    if entry.is_object() && tracked_string(entry,"from").is_empty() {
+        persistence.push("mode",tv_str("persistent"))
+        persistence.push("slot",tv_str("local"))
+        persistence.push("tick",tracked_field(entry,"tick"))
+        persistence.push("generation",tracked_field(entry,"generation"))
+        persistence.push("recovered",tv_bool(tracked_flag(entry,"recovered")))
+        persistence.push("legacy",tv_bool(tracked_flag(entry,"legacy")))
+    } else { persistence.push("mode",tv_str("none")) }
+    out.push("persistence",persistence.finish())
+    out.finish()
+}
+priv fn recording_fits(q: std.json.Value) -> bool {
+    let size = tracked_number(q,"size",-1.0)
+    size >= 0.0 && size <= 134217728.0 && std.f64.floor(size) == size
+}
+priv fn save_action(q: std.json.Value) -> std.json.Value {
+    let slot = saved_slot(q)
+    let out = std.json.object()
+    match tracked_string(q,"action") {
+        "key" => return tv_str("game.${tracked_string(q,"game")}.${slot}")
+        "slot" => return tv_str(slot)
+        "initial" => return initial_saves(q)
+        "snapshot" | "refused" => {
+            if slot != "local" { return tracked_field(q,"view") }
+            if tracked_string(q,"action") == "snapshot" { return saved_view(true,tracked_field(q,"tick")) }
+            return other_save(q,tracked_field(tracked_field(q,"view"),"lastSaved"))
+        }
+        "failure" => {
+            let id = tracked_string(q,"id")
+            if id != "load" && id != "replay" { out.push("report",tv_bool(true)) }
+            else if !tracked_string(q,"reason").contains("other_version") { out.push("error",tracked_field(q,"reason")) }
+            else if tracked_flag(q,"external") { out.push("error",tv_str("This recording is from another version of the game and does not fit this one.")) }
+            else { out.push("refuse",tv_bool(true)) }
+        }
+        "import" => {
+            if !recording_fits(q) { out.push("error",tv_str("Recording must be under 128 MiB.")) }
+            else { out.push("operation",tv_str(if tracked_flag(q,"replay") { "replay" } else { "load" })) }
+        }
+        "filename" => {
+            let tick = match q.get_view("ticks") { .Some(n) => n.as_u64() ?? 0u64, _ => 0u64 }
+            return tv_str("${tracked_string(q,"game")}-${tick}.recording.json")
+        }
+        _ => return .Null
+    }
+    out.finish()
+}
+
 pub fn page_lifecycle(q: std.json.Value) -> std.json.Value {
     let out = std.json.object()
     match tracked_string(q,"mode") {
+        "saves" => return save_action(q)
         "launch" => return launch_parameters(q)
         "window" => return window_request(q)
         "bind" => return bound_cursor(q)
@@ -117,10 +196,14 @@ pub fn page_lifecycle(q: std.json.Value) -> std.json.Value {
         "restore" => {
             let operation = tracked_string(q,"operation")
             let load = operation == "load"
+            let local = match q.get_view("build") {
+                .Some(.Str { value }) => value == tracked_string(q,"sourceBuild")
+                _ => tracked_flag(q,"local")
+            }
             out.push("release",tv_bool(!load || tracked_flag(q,"captured")))
             out.push("camera",tv_bool(load))
             out.push("replay",tv_bool(operation == "replay"))
-            out.push("interface",tv_bool(load && tracked_flag(q,"local")))
+            out.push("interface",tv_bool(load && local))
         }
         "transition" => {
             let next = tracked_string(q,"next")
@@ -128,10 +211,7 @@ pub fn page_lifecycle(q: std.json.Value) -> std.json.Value {
             out.push("release",tv_bool(next != "playing"))
             out.push("remember",tv_bool(next == "paused"))
         }
-        "recording" => {
-            let size = tracked_number(q,"size",-1.0)
-            return tv_bool(size >= 0.0 && size <= 134217728.0 && std.f64.floor(size) == size)
-        }
+        "recording" => return tv_bool(recording_fits(q))
         _ => return .Null
     }
     out.finish()
@@ -152,4 +232,12 @@ test "page launch uses a trusted click for an available window transition" {
     let d = std.json.Value.parse("{\"mode\":\"window\",\"current\":\"windowed\",\"target\":\"fullscreen\",\"trusted\":true,\"focused\":true,\"choices\":[\"windowed\",\"fullscreen\"]}") catch { _ => { assert false; return } }
     let intent = page_lifecycle(d)
     assert tracked_string(intent,"target") == "fullscreen" && tracked_flag(intent,"consume")
+}
+
+test "save shelf shows the first usable local slot" {
+    let older = std.json.Value.parse("{\"action\":\"initial\",\"others\":[{\"slot\":\"camp\",\"tick\":21,\"refused\":false},{\"slot\":\"local\",\"tick\":18,\"refused\":true},{\"slot\":\"local\",\"tick\":6,\"refused\":false}]}") catch { _ => { assert false; return } }
+    let view = tracked_field(save_action(older),"view")
+    assert tracked_flag(view,"hasSave") && tracked_number(view,"lastSaved") == 6.0
+    let q = std.json.Value.parse("{\"action\":\"failure\",\"id\":\"load\",\"reason\":\"other_version\"}") catch { _ => { assert false; return } }
+    assert tracked_flag(save_action(q),"refuse")
 }

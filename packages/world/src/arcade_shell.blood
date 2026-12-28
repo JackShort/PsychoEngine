@@ -385,6 +385,65 @@ priv fn shell_foreign(q: std.json.Value) -> std.json.Value {
     out.push("slot",tv_str(parts[1]))
     out.finish()
 }
+// Mark precisely one recording for this build. Replacing the slot or
+// opening it in a newer build gives it a fresh compatibility check.
+priv const ARCADE_REFUSALS: u64 = 64u64
+priv fn arcade_save_keys(q: std.json.Value) -> std.json.Value {
+    let family = "arcade.${tracked_string(q,"game")}."
+    let out = std.json.object()
+    out.push("family",tv_str(family))
+    out.push("prefix",tv_str("${family}${tracked_string(q,"simulation")}."))
+    out.push("refused",tv_str("${family}refused"))
+    out.push("notice",tv_str("A saved game from another version is still here. See Saves & replays."))
+    out.push("duration",tv_num(8000.0))
+    out.finish()
+}
+priv fn arcade_refusals(q: std.json.Value, limit: u64) -> Vec<str> {
+    let kept = Vec.new<str>()
+    let history = tracked_field(q,"history")
+    if q.get_view("build") is .Some(.Str { value }) && value == tracked_string(history,"build") {
+        if history.get_view("saves") is .Some(.List { items }) {
+            let first = if items.len() > limit { items.len()-limit } else { 0u64 }
+            for i in first..items.len() {
+                if items[i] is .Str { value: key } { kept.push(key.clone()) }
+            }
+        }
+    }
+    move kept
+}
+priv fn arcade_mark(q: std.json.Value, simulation: str, slot: str) -> str {
+    "${simulation}.${slot}.${tracked_string(q,"dateKey")}"
+}
+priv fn arcade_remember(q: std.json.Value) -> std.json.Value {
+    let from = match q.get_view("from") { .Some(.Str { value }) => value.clone(), _ => tracked_string(q,"simulation") }
+    let prior = arcade_refusals(q,ARCADE_REFUSALS-1u64)
+    let kept = std.buf.new<std.json.Value>()
+    for i in 0u64..prior.len() { kept.push(tv_str(prior[i])) }
+    kept.push(tv_str(arcade_mark(q,from,tracked_string(q,"slot"))))
+    let out = std.json.object()
+    out.push("build",tracked_field(q,"build"))
+    out.push("saves",std.json.Value.List { items: kept })
+    out.finish()
+}
+priv fn arcade_catalog(q: std.json.Value) -> std.json.Value {
+    if !tracked_flag(q,"record") || !tracked_flag(q,"validDate") || tracked_flag(q,"known") { return .Null }
+    let out = std.json.object()
+    let from = tracked_string(q,"simulation")
+    let slot = tracked_string(q,"slot")
+    if tracked_flag(q,"foreign") {
+        let candidate = shell_foreign(q)
+        if candidate is .Null { return .Null }
+        from = tracked_string(candidate,"from")
+        slot = tracked_string(candidate,"slot")
+        out.push("from",tv_str(from))
+    }
+    let blocked = arcade_refusals(q,ARCADE_REFUSALS).contains(arcade_mark(q,from,slot))
+    out.push("slot",tv_str(slot))
+    out.push("other",tv_bool(blocked))
+    out.push("invalid",tv_bool(blocked))
+    out.finish()
+}
+
 priv fn shell_status(q: std.json.Value) -> std.json.Value {
     let phase = tracked_string(q,"phase")
     let playing = phase == "playing"
@@ -449,6 +508,9 @@ fn arcade_shell(q: std.json.Value) -> std.json.Value {
         "screen" => return shell_screen(q)
         "records" => return shell_records(q)
         "foreign" => return shell_foreign(q)
+        "saveKeys" => return arcade_save_keys(q)
+        "remember" => return arcade_remember(q)
+        "catalog" => return arcade_catalog(q)
         "status" => return shell_status(q)
         "receipt" => return shell_receipt(q)
         "controller" => return shell_controller(q)
@@ -516,4 +578,31 @@ test "arcade shell holds late frames and chooses recent resume" {
     let r = arcade_shell(records)
     assert tracked_number(tracked_field(r,"resume"),"index") == 2.0
     assert tracked_string(arcade_element(tracked_field(r,"rows"),0u64),"slot") == "last"
+}
+
+test "save shelf refusal is scoped to a build slot and recording" {
+    let history = std.json.Value.Null
+    for i in 0u64..66u64 {
+        let q = std.json.object()
+        q.push("history",history)
+        q.push("build",tv_str("one"))
+        q.push("from",tv_str("past"))
+        q.push("slot",tv_str("manual"))
+        q.push("dateKey",tv_str("${i}"))
+        history = arcade_remember(q.finish())
+    }
+    let .Some(.List { items }) = history.get_view("saves") else { assert false; return }
+    assert items.len() == 64u64 && (items[0u64] is .Str { value: "past.manual.2" })
+    for build in ["one","two"] {
+        let packet = std.json.object()
+        packet.push("history",history.clone())
+        packet.push("build",tv_str(build))
+        packet.push("record",tv_bool(true))
+        packet.push("validDate",tv_bool(true))
+        packet.push("foreign",tv_bool(true))
+        packet.push("dateKey",tv_str("65"))
+        packet.push("key",tv_str("past.manual"))
+        packet.push("simulation",tv_str("here"))
+        assert tracked_flag(arcade_catalog(packet.finish()),"invalid") == (build == "one")
+    }
 }

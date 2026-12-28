@@ -827,6 +827,13 @@ pub struct WebScenePainter {
     pub slice_buf: Vec<u8>
 }
 
+priv fn web_display_limit(root: std.json.Value) -> u32 {
+    if root.get_view("maxTextureDimension2D") is .Some(v) && v.as_u64() is .Some(n) && n >= 2048u64 && n <= 32768u64 {
+        return n.to_u32()
+    }
+    8192u32
+}
+
 priv fn make_web_pool_limits(
     tier: pe_render.QualityTier,
     project: world.Project,
@@ -840,9 +847,7 @@ priv fn make_web_pool_limits(
     let max_layers = art.BROWSER_LAYERS.to_u32()
     if !options_json.trim().is_empty() {
         if (try std.json.Value.parse(options_json)) is .Ok(root) {
-            if root.get_view("maxTextureDimension2D") is .Some(v) {
-                if v.as_u64() is .Some(n) && n >= 2048u64 && n <= 32768u64 { max_tex_2d = n.to_u32() }
-            }
+            max_tex_2d = web_display_limit(root)
             if root.get_view("maxTextureArrayLayers") is .Some(v) {
                 if v.as_u64() is .Some(n) && n > 0u64 { max_layers = std.num.min(n, art.MAX_LAYERS).to_u32() }
             }
@@ -1128,6 +1133,7 @@ priv fn open_running_scene_boxed(
 }
 
 priv struct ParsedOpenOpts {
+    max_side: u32
     half_floats: bool = false
     surface_w: u32
     surface_h: u32
@@ -1162,10 +1168,7 @@ priv fn parse_web_scene_open_opts(
     binding_limit_in: u64,
     options_json: str,
 ) -> Result<ParsedOpenOpts, str> {
-    let w = std.num.max<u32>(width, 1u32)
-    let h = std.num.max<u32>(height, 1u32)
-    let rw = std.num.max<u32>(if resolve_width > 0u32 { resolve_width } else { w }, 1u32)
-    let rh = std.num.max<u32>(if resolve_height > 0u32 { resolve_height } else { h }, 1u32)
+    let max_side = 8192u32
     let scale = 1.0f32
     let tier_name = ""
     let output_requested = "sdr"
@@ -1178,6 +1181,7 @@ priv fn parse_web_scene_open_opts(
 
     if !options_json.trim().is_empty() {
         if (try std.json.Value.parse(options_json)) is .Ok(root) {
+            max_side = web_display_limit(root)
             if root.get_view("tier") is .Some(v) { if v.as_str() is .Some(s) { tier_name = s.clone() } }
             if root.get_view("output") is .Some(v) && !v.is_null() {
                 if v.as_str() is .Some(s) {
@@ -1213,7 +1217,7 @@ priv fn parse_web_scene_open_opts(
             if root.get_view("preferredFormat") is .Some(v) { if v.as_str() is .Some(s) { preferred_format = s.clone() } }
             if root.get_view("antiAliasing") is .Some(v) { if v.as_str() is .Some(s) { aa_name = s.clone() } }
             if root.get_view("scale") is .Some(v) {
-                if v.as_f64() is .Some(n) && n >= 0.1 && n <= 2.0 { scale = n.to_f32() }
+                if v.as_f64() is .Some(n) && std.f64.is_finite(n) { scale = n.to_f32() }
             }
         }
     }
@@ -1231,10 +1235,11 @@ priv fn parse_web_scene_open_opts(
     let smooth = aa_from_name(aa_name)
     let format = block_format_from_code(block_format_code)
     let binding_limit = if binding_limit_in >= 65536u64 { binding_limit_in } else { 134_217_728u64 }
-    let iw = std.num.max<u32>((rw.to_f32() * scale + 0.5f32).to_u32(), 1u32)
-    let ih = std.num.max<u32>((rh.to_f32() * scale + 0.5f32).to_u32(), 1u32)
+    let (surface, shown) = pe_render.display_targets([width, height], [resolve_width, resolve_height], max_side)
+    let drawn = pe_render.display_drawn(tier, shown, scale, max_side)
     .Ok(ParsedOpenOpts {
-        surface_w: w, surface_h: h, iw, ih, rw, rh, scale, tier, smooth, format, binding_limit, half_floats
+        max_side, surface_w: surface[0], surface_h: surface[1]
+        iw: drawn[0], ih: drawn[1], rw: shown[0], rh: shown[1], scale, tier, smooth, format, binding_limit, half_floats
         output_requested, output_mode, output_hdr, output_reason, display_range
         preferred_format: eff_fmt, surface_format_pascal, output_headroom, output_headroom_source
     })
@@ -1395,12 +1400,7 @@ pub fn WebScenePainter.open_boxed(
         compact, block_format_code, binding_limit_in, options_json,
     )?
     let opening_grade = authored.game.environment.grade ?? world.Grade.default()
-    let max_side = 8192u32
-    if (try std.json.Value.parse(options_json)) is .Ok(limits) {
-        if limits.get_view("maxTextureDimension2D") is .Some(v) && v.as_u64() is .Some(n) && n >= 2048u64 && n <= 32768u64 {
-            max_side = n.to_u32()
-        }
-    }
+    let max_side = opts.max_side
     let (
         pack_box, active_cloth, active_grooms,
         labels, material_layers, pages_meta, groups_meta, models_meta,
@@ -1693,6 +1693,7 @@ fn WebScenePainter.prepare_picture(
     let roll_ovr: Option<f32> = .None
     let cut_ovr = false
     let offline = sp.film_shadows > 0u32
+    let requested_scale = sp.scale
     let film_path: Option<pe_stage.FilmPath> = .None
     let film_advance = false
     let film_keep = false
@@ -1741,6 +1742,9 @@ fn WebScenePainter.prepare_picture(
 
     if !opts_json.trim().is_empty() {
         if (try std.json.Value.parse(opts_json)) is .Ok(root) {
+            if !offline && root.get_view("scale") is .Some(v) && v.as_f64() is .Some(n) && std.f64.is_finite(n) {
+                requested_scale = n.to_f32()
+            }
             if root.get_view("renderTargets") is .Some(v) {
                 target_overrides = world.RenderTargetState.read_overrides(v.encode())?
             }
@@ -1924,6 +1928,12 @@ fn WebScenePainter.prepare_picture(
                 held_poses = parse_held_poses(hv.to_owned())
             }
         }
+    }
+    // A direct draw can request a new render scale independently of the
+    // worker resize message. Record the resize in this same frame stream.
+    if requested_scale != sp.scale {
+        let (surface, shown) = ([sp.surface_width, sp.surface_height], sp.shown)
+        sp.fit_display(surface, shown, requested_scale)?
     }
     if !held_poses.is_empty() {
         let scoped_now = scoped_project_for_active_level(game)?
@@ -2269,39 +2279,43 @@ pub fn WebScenePainter.resize(
     scale_in: f32,
 ) -> Result<pe_gpu_abi.FrameHeader, str> {
     sp.begin_stream()
-    let rw = std.num.max<u32>(if resolve_width > 0u32 { resolve_width } else { width }, 1u32)
-    let rh = std.num.max<u32>(if resolve_height > 0u32 { resolve_height } else { height }, 1u32)
-    let sc = if scale_in >= 0.1f32 && scale_in <= 2.0f32 { scale_in } else { sp.scale }
-    let iw = std.num.max<u32>((rw.to_f32() * sc + 0.5f32).to_u32(), 1u32)
-    let ih = std.num.max<u32>((rh.to_f32() * sc + 0.5f32).to_u32(), 1u32)
+    let limit = sp.keeper.limits.max_texture_side
+    let (surface, shown) = pe_render.display_targets([width, height], [resolve_width, resolve_height], limit)
+    let scale = if std.f32.is_finite(scale_in) { scale_in } else { sp.scale }
+    sp.fit_display(surface, shown, scale)?
+    .Ok(sp.keeper.dev.finish_frame())
+}
 
-    sp.scale = sc
-    sp.surface_width = std.num.max<u32>(width, 1u32)
-    sp.surface_height = std.num.max<u32>(height, 1u32)
-    sp.keeper.dev.width = rw
-    sp.keeper.dev.height = rh
-    if [iw, ih] == sp.drawn && [rw, rh] == sp.shown {
-        return .Ok(sp.keeper.dev.finish_frame())
-    }
-
-    sp.drawn = [iw, ih]
-    sp.shown = [rw, rh]
+priv fn WebScenePainter.fit_display(
+    mut sp: WebScenePainter,
+    surface: [u32; 2],
+    shown: [u32; 2],
+    scale: f32,
+) -> Result<(), str> {
+    let drawn = pe_render.display_drawn(sp.tier, shown, scale, sp.keeper.limits.max_texture_side)
+    sp.scale = scale
+    sp.surface_width = surface[0]
+    sp.surface_height = surface[1]
+    sp.keeper.dev.width = shown[0]
+    sp.keeper.dev.height = shown[1]
+    if drawn == sp.drawn && shown == sp.shown { return .Ok(()) }
     sp.live.release_gpu(mut sp.keeper)
-
     {
         let rsl = sp.running.view_of_mut()
-        rsl[0u64].options.drawn = [iw, ih]
-        rsl[0u64].options.shown = [rw, rh]
-        rsl[0u64].picture.lens.width = iw
-        rsl[0u64].picture.lens.height = ih
-        rsl[0u64].painter.resize(mut sp.keeper, [iw, ih], [rw, rh])?
+        rsl[0].painter.resize(mut sp.keeper, drawn, shown)?
+        rsl[0].options.drawn = drawn
+        rsl[0].options.shown = shown
+        rsl[0].picture.lens.width = drawn[0]
+        rsl[0].picture.lens.height = drawn[1]
     }
+    sp.drawn = drawn
+    sp.shown = shown
     if sp.present is .Some(pb_in) {
         let pb = pb_in
         let _ = try pb.rebind_picture(mut sp.keeper, sp.running.view_of()[0u64].painter.picture_view())
         sp.present = .Some(pb)
     }
-    .Ok(sp.keeper.dev.finish_frame())
+    .Ok(())
 }
 
 fn read_ui_target(
@@ -3440,7 +3454,8 @@ pub fn WebScenePainter.output_report_json(mut sp: WebScenePainter) -> str {
 /// `Painter`, `Keeper`, `TextureStore`, `ModelPages`, and `Cuts`!
 pub fn WebScenePainter.report_json(mut sp: WebScenePainter, ui: WebUiSession, bounded: bool) -> str {
     let rsl = sp.running.view_of_mut()
-    let (frame_num, drawn_sz, clip_mat, _inv, frame_exp) = rsl[0u64].painter.diag_frame_meta()
+    let (frame_num, _, clip_mat, _inv, frame_exp) = rsl[0u64].painter.diag_frame_meta()
+    let (drawn_sz, resolved) = rsl[0].painter.primary_display()
     let eff_exposure: f64 = if frame_num > 0u32 && frame_exp > 0.0f32 {
         frame_exp.to_f64()
     } else {
@@ -3529,11 +3544,11 @@ pub fn WebScenePainter.report_json(mut sp: WebScenePainter, ui: WebUiSession, bo
     jw.field_str("profile", sp.tier.name())
     jw.field_u64("width", sp.shown[0u64].to_u64())
     jw.field_u64("height", sp.shown[1u64].to_u64())
-    jw.key("display"); jw.begin_array(); jw.u64(sp.shown[0u64].to_u64()); jw.u64(sp.shown[1u64].to_u64()); jw.end_array()
+    jw.key("display"); jw.begin_array(); jw.u64(sp.surface_width.to_u64()); jw.u64(sp.surface_height.to_u64()); jw.end_array()
     jw.key("internal")
     jw.begin_array()
     jw.u64(drawn_sz[0u64].to_u64()); jw.u64(drawn_sz[1u64].to_u64())
-    jw.u64(sp.shown[0u64].to_u64()); jw.u64(sp.shown[1u64].to_u64())
+    jw.u64(resolved[0].to_u64()); jw.u64(resolved[1].to_u64())
     jw.end_array()
     jw.field_u64("frame", std.num.max<u32>(frame_num, sp.frames_drawn).to_u64())
     jw.field_u64("memoryEstimate", pool_rep.total_bytes)
@@ -3616,8 +3631,8 @@ pub fn WebScenePainter.report_json(mut sp: WebScenePainter, ui: WebUiSession, bo
     // Full `shading` object (`live-graphics.test.mjs` + `mesh-tracing.mjs` + `lighting-depth.mjs` + `sun-detail.mjs` + `material-depth.mjs` 1:1 contract!)
     let iw_u64 = drawn_sz[0u64].to_u64()
     let ih_u64 = drawn_sz[1u64].to_u64()
-    let rw_u64 = sp.shown[0u64].to_u64()
-    let rh_u64 = sp.shown[1u64].to_u64()
+    let rw_u64 = resolved[0].to_u64()
+    let rh_u64 = resolved[1].to_u64()
     jw.key("shading")
     jw.begin_object()
     jw.field_str("antiAliasing", sp.smooth.name())

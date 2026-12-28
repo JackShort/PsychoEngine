@@ -60,7 +60,7 @@ let outputChoice=outputOptions().output
 function resetPresentation(frame=currentFrame()){resolution.reset(frame);cadence.reset(frame)}
 let worker,game,hud,ready=false,busy=false,tick=0,sequence=0,frame,phase='menu',camera,menuCamera,view
 let cameraArm
-let presentation={},controls={},cameras={},baseCamera,previousMode='playing',replayUntil=0,lastSaved,slotAvailable=false
+let presentation={},controls={},cameras={},baseCamera,previousMode='playing',replayUntil=0,saveView={hasSave:false}
 const loads=new Loading()
 let saves,states,progress,otherSaves=[],persistence={mode:"none"},recoveries=[],recovering=false
 let audio,axes=[],previous=0,lastTickTimeMs=null,cut=true,caption='',captionUntil=0
@@ -495,14 +495,23 @@ function accessibility(packet){
     entry.hidden=true
   }
 }
-// Another version's save may fit. Only opening it shows that.
-function older(){return otherSaves.find(s=>s.slot==='local'&&s.refused===false)}
-function storageKey(name){return 'game.'+game.id+'.'+(name||'local')}
+// Keep the actual recording, file handles and binary snapshot on the host.
+// Compute availability once per save change, outside the frame loop.
+function savePlan(action,fields){return intent('lifecycle',{mode:'saves',action,...fields})}
+function storageKey(slot){return savePlan('key',{game:game.id,slot})}
+function saveSlot(slot){return savePlan('slot',{slot})}
+function readSaveView(){
+  const item=saves.openable('local')
+  const {from,tick,generation,recovered,legacy}=item||{}
+  otherSaves=saves.others()
+  ;({view:saveView,persistence}=savePlan('initial',{others:otherSaves,
+    entry:item&&{from,tick,generation,recovered,legacy}}))
+}
 function download(name){
   try{
     const data=saves.recording(name)
     const a=document.createElement('a')
-    a.download=game.id+'-'+JSON.parse(data).ticks+'.recording.json'
+    a.download=savePlan('filename',{game:game.id,ticks:JSON.parse(data).ticks})
     a.href=URL.createObjectURL(new Blob([data],{type:'application/json'}))
     a.click()
     setTimeout(()=>URL.revokeObjectURL(a.href),30000)
@@ -513,7 +522,7 @@ function restore(item,mode,external=false,slot=''){
   if(!load)return
   // A load initiated in the menu may still carry its trusted click. An
   // active surface must relinquish ownership before replacing the world.
-  const plan=intent('lifecycle',{mode:'restore',operation:mode,captured:cursor.active,local:item.build===build})
+  const plan=intent('lifecycle',{mode:'restore',operation:mode,captured:cursor.active,sourceBuild:item.build,build})
   if(plan.release)cursor.release()
   persistence.error=null
   const restoredView={nextId:item.nextId,camera:plan.camera?item.camera:undefined,external}
@@ -538,8 +547,9 @@ function importRecording(replay){
     const file=picker.files[0]
     if(!file)return
     try{
-       if(!intent('lifecycle',{mode:'recording',size:file.size}))throw Error('Recording must be under 128 MiB.')
-       restore(saves.importRecording(await file.text()),replay?'replay':'load',true)
+       const filePlan=savePlan('import',{size:file.size,replay})
+       if(filePlan.error)throw Error(filePlan.error)
+       restore(saves.importRecording(await file.text()),filePlan.operation,true)
     }catch(e){persistence={...persistence,error:e.message}}
   }
   picker.click()
@@ -637,10 +647,18 @@ function command(c,list){
       if(!haptics.enabled)haptics.stop()
       try{localStorage.setItem('game.input.haptics',haptics.enabled?'on':'off')}catch{}
       break
-    case 'save':if(!loads.hold('save',{id:d.slot||'local'}))send('save',{id:d.slot||'local'});break
-    case 'load':case 'replay':restore(saves.openable(d.slot||'local'),c.name,false,d.slot||'local');break
+    case 'save':{
+      const id=saveSlot(d.slot)
+      if(!loads.hold('save',{id}))send('save',{id})
+      break
+    }
+    case 'load':case 'replay':{
+      const slot=saveSlot(d.slot)
+      restore(saves.openable(slot),c.name,false,slot)
+      break
+    }
     case 'cancelLoad':leaveSave();break
-    case 'exportRecording':download(d.slot||'local');break
+    case 'exportRecording':download(saveSlot(d.slot));break
     case 'importRecording':importRecording(d.replay===true);break
     case 'seek':if(!loads.hold('seek',{tick:d.tick,id:'seek'}))send('seek',{tick:d.tick,id:'seek'});break
     case 'rebind':{
@@ -880,14 +898,7 @@ function receive({data:d}){
       states=new States(saves)
       progress=new Keeper(new Progress(game.id,build),document=>send('progress',{document}))
       progress.start()
-      const openable=saves.openable('local'),storedSave=openable?.from?null:openable
-      otherSaves=saves.others()
-      slotAvailable=!!storedSave
-      if(storedSave){
-        persistence={mode:'persistent',slot:'local',tick:storedSave.tick,generation:storedSave.generation,
-          recovered:!!storedSave.recovered,legacy:!!storedSave.legacy}
-        lastSaved=storedSave.tick
-      }
+      readSaveView()
       audio=new Mixer(audioConfig(game.play?.audio,presentation.audio),prefs,build,(str,ms)=>{caption=str;captionUntil=now()+(ms||2000)},d.audioModule,game.budgets)
       {const mixer=audio;mixer.graphLoad?.then(()=>{if(mixer.occlusion)send('acoustics',{config:mixer.occlusion})})}
       prepareOutput()
@@ -949,7 +960,7 @@ function receive({data:d}){
         const status=saves.commit(d.id,d)
         states.keep(d.id,status,d.state)
         persistence=told(persistence,d.id,status)
-        if(d.id==='local'){slotAvailable=true;lastSaved=d.tick}
+        saveView=savePlan('snapshot',{slot:d.id,view:saveView,tick:d.tick})
       }catch(e){persistence={...persistence,error:e.message}}
       break
    }
@@ -975,20 +986,19 @@ function receive({data:d}){
       for(const message of load?.after??[])send(...message)
       break
    }
-   case 'invalid':case 'rejected':
-      if(d.id==='load'||d.id==='replay'){
-        const load=loads.end(d.request)
-        if(!load)break
-        const {slot,item,external}=load
-        previous=0
-        if(!String(d.reason).includes('other_version'))persistence={...persistence,error:d.reason}
-        else if(external)persistence={...persistence,error:'This recording is from another version of the game and does not fit this one.'}
-        else{
-          saves.refuse(slot,item);otherSaves=saves.others()
-          if(slot==='local')slotAvailable=false
-        }
-      }else sample(errors,d.reason)
+   case 'invalid':case 'rejected':{
+      const failure=savePlan('failure',{id:d.id,reason:d.reason,external:loads.now?.external})
+      if(failure.report){sample(errors,d.reason);break}
+      const load=loads.end(d.request)
+      if(!load)break
+      previous=0
+      if(failure.refuse){
+        saves.refuse(load.slot,load.item)
+        otherSaves=saves.others()
+        saveView=savePlan('refused',{slot:load.slot,view:saveView,others:otherSaves})
+      }else persistence={...persistence,error:failure.error}
       break
+   }
    // A skipped draw can still acknowledge simulation ticks. A skip before
    // simulation carries no sequence and leaves the sampled input pending.
    case 'skip':
@@ -1092,7 +1102,7 @@ function step(time,eyes,after=false){
  const shading=compiled.shading
  const model={phase,input:state.showBindings?{...controls,...bindingState}:undefined,title:game.name,description:game.description,cameras,view:camera,
     ...(loading&&{loading:{ready:startupGate.status.ready,total:startupGate.status.total}}),
-    cursor:cursor.read(),controller:pads?.controller??null,display:{...windowDisplay(),...graphicsDisplay(),profile,resolution:resolution.mode,scale:view.scale,relief:resolution.relief.active?{tier:resolution.relief.tier,label:resolution.relief.label,disabled:resolution.relief.disabled.slice()}:null,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:xrDisplay},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable||!!older(),lastSaved:slotAvailable?lastSaved:older()?.tick??lastSaved,otherSaves,persistence,opening:loads.model(),progress:progress?.progress.status??{mode:'none'},touch:navigator.maxTouchPoints>0,
+    cursor:cursor.read(),controller:pads?.controller??null,display:{...windowDisplay(),...graphicsDisplay(),profile,resolution:resolution.mode,scale:view.scale,relief:resolution.relief.active?{tier:resolution.relief.tier,label:resolution.relief.label,disabled:resolution.relief.disabled.slice()}:null,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:xrDisplay},settings:prefs,caption:now()<captionUntil?caption:'',...saveView,otherSaves,persistence,opening:loads.model(),progress:progress?.progress.status??{mode:'none'},touch:navigator.maxTouchPoints>0,
     // A page cannot close its own tab, so a menu hides the entry.
     quit:{supported:false,requested:false}}
  const shape=eyes?headsetShape(eyes.size):view

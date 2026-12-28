@@ -69,3 +69,25 @@ pub fn worker_plan(cores: u32) -> u32 {
 pub fn stream_decoders(reduced: bool, cores: u32) -> u32 {
     if reduced { 1u32 } else { std.num.min(8u32, std.num.max(2u32, cores >> 1u32)) }
 }
+
+/// Constrain the presentation surface and the optional whole resolve pair.
+/// The native canvas and its backing store must use the same dimensions.
+pub fn display_targets(surface: [u32; 2], resolve: [u32; 2], limit: u32) -> ([u32; 2], [u32; 2]) {
+    let cap = std.num.max(8u32, std.num.min(limit, DISPLAY_CAP))
+    let w = std.num.max(8u32, std.num.min(surface[0], cap))
+    let h = std.num.max(8u32, std.num.min(surface[1], cap))
+    if resolve[0] == 0u32 || resolve[1] == 0u32 { return ([w, h], [w, h]) }
+    ([w, h], [std.num.max(8u32, std.num.min(resolve[0], w)), std.num.max(8u32, std.num.min(resolve[1], h))])
+}
+
+/// Both hosts use the same f32 scale, including the mobile pixel budget.
+/// Limit supersampling uniformly before aligning each target to an even edge.
+pub fn display_drawn(tier: QualityTier, shown: [u32; 2], scale: f32, limit: u32) -> [u32; 2] {
+    let even = std.num.max(8u32, std.num.min(limit, DISPLAY_CAP) & ~1u32)
+    let selected = tier.internal_scale(scale, shown[0], shown[1])
+    let bounded = if std.f32.is_finite(selected) { pe_math.f32_clamp(selected, 0.46f32, 2.0f32) } else { 1.0f32 }
+    let s = pe_math.f32_min(bounded, even.to_f32() / std.num.max(shown[0], shown[1]).to_f32())
+    let w = std.num.max((shown[0].to_f32() * s).to_u32(), 8u32)
+    let h = std.num.max((shown[1].to_f32() * s).to_u32(), 8u32)
+    [std.num.min((w + 1u32) & ~1u32, even), std.num.min((h + 1u32) & ~1u32, even)]
+}

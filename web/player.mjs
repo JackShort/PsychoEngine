@@ -2242,8 +2242,8 @@ export class Renderer {
     }
     width = Math.max(1, width)
     height = Math.max(1, height)
-    const rw = Math.max(1, (resolveWidth ?? width) >>> 0)
-    const rh = Math.max(1, (resolveHeight ?? height) >>> 0)
+    let rw = Math.max(1, (resolveWidth ?? width) >>> 0)
+    let rh = Math.max(1, (resolveHeight ?? height) >>> 0)
     const mode = options.mode ?? (this === PlanarRenderer ? 'planar' : 'spatial')
 
     const { exports: e } = requireWasm()
@@ -2268,6 +2268,10 @@ export class Renderer {
     const plan = gpuDevicePlan(device, options, compact, preferredFormat, context)
     let surface
     let failure
+    if (mode !== 'planar' && attachedGame?._handle && typeof e.pe_gpu_open_scene === 'function') {
+      ;[width, height, rw, rh] = gpuLayout(e, 'pe_display_targets',
+        [width, height, resolveWidth ?? 0, resolveHeight ?? 0, plan.maxTextureDimension2D], 4)
+    }
     sizePresentationCanvas(context?.canvas ?? canvas, width, height)
     for (const candidate of plan.surfaces) {
       try {
@@ -2362,6 +2366,7 @@ export class Renderer {
     const renderer = new this(handle, driver, device, {
       mode,
       scenePainter,
+      maxTextureDimension2D: plan.maxTextureDimension2D,
       context,
       width,
       height,
@@ -2564,20 +2569,24 @@ export class Renderer {
   }
 
   resize(width, height, scale, resolveWidth, resolveHeight) {
-    const w = Math.max(1, width >>> 0)
-    const h = Math.max(1, height >>> 0)
+    const e = activeWasm?.exports
+    let w = Math.max(1, width >>> 0)
+    let h = Math.max(1, height >>> 0)
+    let rw = Number.isFinite(resolveWidth) ? Math.max(1, resolveWidth >>> 0) : w
+    let rh = Number.isFinite(resolveHeight) ? Math.max(1, resolveHeight >>> 0) : h
+    if (this._scenePainter && e && this._handle) {
+      ;[w, h, rw, rh] = gpuLayout(e, 'pe_display_targets',
+        [w, h, resolveWidth ?? 0, resolveHeight ?? 0, this._info.maxTextureDimension2D], 4)
+    }
     sizePresentationCanvas(this._info.context?.canvas, w, h)
     this._info.width = w
     this._info.height = h
     if (Number.isFinite(scale)) this._info.scale = scale
-    const rw = Number.isFinite(resolveWidth) ? Math.max(1, resolveWidth >>> 0) : w
-    const rh = Number.isFinite(resolveHeight) ? Math.max(1, resolveHeight >>> 0) : h
     this._info.resolveWidth = rw
     this._info.resolveHeight = rh
-    const e = activeWasm?.exports
     if (this._scenePainter && e && typeof e.pe_gpu_resize_scene === 'function' && this._handle) {
       this._driver.executeSessionFrame(this._handle, (hd, ptr, words) =>
-        e.pe_gpu_resize_scene(hd, w, h, rw, rh, Number(this._info.scale) || 1, ptr, words)
+        e.pe_gpu_resize_scene(hd, w, h, rw, rh, this._info.scale, ptr, words)
       )
       return
     }

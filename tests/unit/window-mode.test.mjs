@@ -313,3 +313,26 @@ test('session launches, camera selection and restoration use the compiled page r
   assert.equal(ask('headset').comfort.snapAngleDeg,30)
   rules.free()
 })
+
+test('worker forwards small fixed scale changes once and keeps the scale across a bare resize',()=>{
+  const runtime=readFileSync(new URL('../../web/runtime.mjs',import.meta.url),'utf8')
+  const begin=runtime.indexOf('function configureTarget(')
+  const code=runtime.slice(begin,runtime.indexOf('\n}',begin)+2)
+  const sizes=[]
+  const packet={width:1920,height:1080,resolveWidth:1920,resolveHeight:1080}
+  const policy=new Resolution('standard',.5)
+  const ctx={...packet,scale:policy.scale,renderer:{resize(...args){sizes.push(args)}}}
+  vm.runInNewContext(code,ctx)
+  assert.equal(ctx.scale,.5)
+  assert.equal(policy.configure(.501),true)
+  ctx.configureTarget({...packet,scale:policy.scale})
+  ctx.configureTarget({...packet,scale:policy.scale})
+  ctx.configureTarget({...packet,width:1921})
+  assert.deepEqual(sizes,[[1920,1080,.501,1920,1080],[1921,1080,.501,1920,1080]])
+  const wide={width:7680,height:4320,resolveWidth:7680,resolveHeight:4320}
+  for(const scale of [.8,.801]){
+    assert.equal(policy.configure(scale),true)
+    ctx.configureTarget({...wide,scale:policy.scale})
+  }
+  assert.deepEqual(sizes.slice(-2),[[7680,4320,.8,7680,4320],[7680,4320,.801,7680,4320]])
+})

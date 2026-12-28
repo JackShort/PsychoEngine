@@ -185,7 +185,7 @@ function fail(reason){
 
 // Saves retain the worker's original checksummed recording, including all inputs.
 // The simulation fingerprint selects compatible slots across presentation builds.
-const prefix=()=> 'arcade.'+game.id+'.'+sim+'.'
+let saveKeys
 // Keep recording bytes and browser storage handles out of the menu query.
 function library(){
   const local=[...records.values()]
@@ -241,27 +241,27 @@ let foreign=[],foreignTold=false
 function tellForeign(){
   if(!library().tell)return
   foreignTold=true
-  notice('A saved game from another version is still here. See Saves & replays.',8000)
+  notice(saveKeys.notice,saveKeys.duration)
 }
-// What this build tried and could not go on from. Another build tries again.
-const mark=item=>(item.from??sim)+'.'+item.slot+'.'+item.date
-function marks(){
-  const kept=storage.read('arcade.'+game.id+'.refused')
-  return kept?.build===build&&Array.isArray(kept.saves)?kept.saves:[]
+// Only the metadata crosses into the input surface. Dates come from a
+// browser store and may be legacy strings, so retain their original keys.
+function catalog(item,history,fields){
+  const date=new Date(item?.date).getTime()
+  return plan('catalog',{...fields,build,simulation:sim,history,record:typeof item?.record==='string',
+    validDate:Number.isFinite(date),date,dateKey:String(item?.date)})
 }
 function refuse(item){
   item.invalid=item.other=true
-  storage.write('arcade.'+game.id+'.refused',{build,saves:[...marks(),mark(item)].slice(-64)})
+  const history=storage.read(saveKeys.refused)
+  storage.write(saveKeys.refused,plan('remember',{build,simulation:sim,history,
+    from:item.from,slot:item.slot,dateKey:String(item.date)}))
 }
 async function readForeign(){
-  const family='arcade.'+game.id+'.',items=new Map(),refused=marks()
+  const {family}=saveKeys,items=new Map(),history=storage.read(saveKeys.refused)
   const add=(key,item)=>{
-    const match=plan('foreign',{key:key.slice(family.length),simulation:sim,record:typeof item?.record==='string',
-      validDate:Number.isFinite(new Date(item?.date).getTime()),previous:items.get(key)?.date,date:item?.date})
-    if(!match)return
-    const row={...item,...match}
-    row.invalid=row.other=refused.includes(mark(row))
-    items.set(key,row)
+    const previous=new Date(items.get(key)?.date).getTime()
+    const match=catalog(item,history,{foreign:true,key:key.slice(family.length),previous})
+    if(match)items.set(key,{...item,...match})
   }
   const db=await database()
   const keys=db?await new Promise(resolve=>{
@@ -282,20 +282,22 @@ async function readForeign(){
 }
 async function readSlots(){
   const savedSlots=slots.filter(s=>s.stored).map(s=>s.id)
-  const saved=await Promise.all(savedSlots.map(slot=>transact(prefix()+slot)))
+  const saved=await Promise.all(savedSlots.map(slot=>transact(saveKeys.prefix+slot)))
+  const history=storage.read(saveKeys.refused)
   for(const [i,slot]of savedSlots.entries()){
-    const fallback=storage.read(prefix()+slot)
+    const fallback=storage.read(saveKeys.prefix+slot)
     const local=plan('readSlot',{fallback:!!fallback,persistent:!!saved[i],date:fallback?.date,previous:saved[i]?.date})
     const item=local?fallback:saved[i]
-    if(!item?.record||!Number.isFinite(new Date(item.date).getTime())||records.has(slot))continue
-    try{const {ticks}=parseRecord(item.record);const row={...item,ticks,slot};row.invalid=row.other=marks().includes(mark(row));records.set(slot,row)}catch{}
+    const match=catalog(item,history,{slot,known:records.has(slot)})
+    if(!match)continue
+    try{const {ticks}=parseRecord(item.record);records.set(slot,{...item,...match,ticks})}catch{}
   }
   updateSlots()
   await readForeign()
 }
 async function store({id:slot,record,state:kept,hud:state}){
   if(!game||!slots.some(item=>item.id===slot))return
-  const item={record,ticks:state.tick,ended:!!state.outcome,date:Date.now(),slot,state:kept},key=prefix()+slot
+  const item={record,ticks:state.tick,ended:!!state.outcome,date:Date.now(),slot,state:kept},key=saveKeys.prefix+slot
   records.set(slot,item)
   updateSlots()
   // The state only spares a replay. Without room for both, the recording goes alone.
@@ -308,8 +310,8 @@ async function store({id:slot,record,state:kept,hud:state}){
   if(final.notice)notice(final.notice,4000)
   if(final.removeAuto){
     records.delete('auto')
-    storage.remove(prefix()+'auto')
-    await transact(prefix()+'auto',null)
+    storage.remove(saveKeys.prefix+'auto')
+    await transact(saveKeys.prefix+'auto',null)
     updateSlots()
   }
 }
@@ -563,6 +565,7 @@ function configure(data){
   menuCamera=plan('camera',{id:ui.menuCamera,camera:data.initial.play?.camera,landmarks})
   const saved=storage.read('arcade.keys.'+game.id)
   if(saved&&typeof saved==='object'&&!Array.isArray(saved))prefs.keys=saved
+  saveKeys=plan('saveKeys',{game:game.id,simulation:sim})
   readSlots()
   input=new PlayerInput(canvas,config.controls||{},prefs,{pause,notice,back,accept,key:keyboard,pad:padChanged})
   transition('boot')
