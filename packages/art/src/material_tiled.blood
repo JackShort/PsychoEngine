@@ -278,15 +278,28 @@ pub fn decode_virtual_tile(bytes: [u8], page: VirtualPage, tile_idx: u32) -> (Ve
     (move color, move response)
 }
 
-/// Decode masked tiles of an `MVP1` page and block-encode them into an `MVR1` packet.
-pub fn prepare_virtual_page(page_bytes: [u8], mask_in: u32, format: BlockFormat) -> Vec<u8> fails { ArtError } {
+/// Plan one page from its validated layout. Each selected slot has a fixed
+/// encoded size, independent of the compressed plane contents.
+fn virtual_page_request(page_bytes: [u8], mask_in: u32) -> (VirtualPage, u32) fails { ArtError } {
     let (page, end) = parse_virtual_page_at(page_bytes, 0u64)?
     if end != page_bytes.len() { fail .InvalidData("expected one virtual material page") }
     let mask = mask_in & vt_mask_all(page.count())
     if mask == 0u32 { fail .InvalidData("no tiles requested from the virtual page") }
-    let active = std.u32.popcount(mask).to_u64()
-    let per = vt_tile_bytes(format)
-    let out = Vec.with_capacity<u8>(VT_PREPARED_HEADER + active * 2u64 * per)
+    (move page, mask)
+}
+
+fn virtual_packet_size(mask: u32, format: BlockFormat) -> u64 {
+    VT_PREPARED_HEADER + std.u32.popcount(mask).to_u64() * 2u64 * vt_tile_bytes(format)
+}
+
+/// Decode masked tiles of an `MVP1` page and block-encode them into an `MVR1` packet.
+pub fn prepare_virtual_page(page_bytes: [u8], mask_in: u32, format: BlockFormat) -> Vec<u8> fails { ArtError } {
+    let (page, mask) = virtual_page_request(page_bytes, mask_in)?
+    encode_virtual_selection(page_bytes, page, mask, format)?
+}
+
+fn encode_virtual_selection(page_bytes: [u8], page: VirtualPage, mask: u32, format: BlockFormat) -> Vec<u8> fails { ArtError } {
+    let out = Vec.with_capacity<u8>(virtual_packet_size(mask, format))
     out.push(77u8); out.push(86u8); out.push(82u8); out.push(49u8) // "MVR1"
     push_u32_le(mut out, page.edge)
     push_u32_le(mut out, page.level)
@@ -338,8 +351,7 @@ pub fn parse_prepared_virtual_page(bytes: [u8]) -> PreparedVirtualHeader fails {
     }
     let span = vt_tiles(edge, level) / side
     if x >= span || y >= span { fail .InvalidData("prepared virtual page lies outside its level") }
-    let expected = std.u32.popcount(mask).to_u64() * 2u64 * vt_tile_bytes(format)
-    if bytes.len() - VT_PREPARED_HEADER != expected { fail .InvalidData("bad prepared virtual page size") }
+    if bytes.len() != virtual_packet_size(mask, format) { fail .InvalidData("bad prepared virtual page size") }
     PreparedVirtualHeader { edge, level, x, y, format, mask, side }
 }
 

@@ -1,0 +1,90 @@
+namespace art
+
+test "worker material preflight shares the mip layout with authoring and writes atomically" {
+    let edge = 64u32
+    let pixels = edge.to_u64() * edge.to_u64() * 4u64
+    let color = Vec.filled<u8>(pixels, 88u8)
+    let response = Vec.filled<u8>(pixels, 128u8)
+    let tile = encode_mat1_from_rgba(7u32, edge, MAT_FLAG_MODEL, color.view_of(), response.view_of())?
+    let empty: [u8; 0] = []
+    let formats: [BlockFormat; 4] = [.Rgba8, .Bc7, .Astc4x4, .Etc2Rgba8]
+    for format in formats {
+        let code = format.code()
+        let packet = prepare_material(tile.view_of(), format, .None)?
+        let needed = packet.len()
+        let header = prepared_material_header(packet.view_of(), needed)?
+        assert header.format == format && header.edge == edge
+        assert prepare_tile_into(tile.view_of(), code, edge * 2u32, mut empty) == needed.to_i64()
+        let out = Vec.filled<u8>(needed, 187u8)
+        assert prepare_tile_into(tile.view_of(), code, edge, mut out.items.slice_mut(0u64, needed - 1u64)) == needed.to_i64()
+        assert out == Vec.filled<u8>(needed, 187u8)
+        assert prepare_tile_into(tile.view_of(), code, 0u32, mut out.items.slice_mut(0u64, needed)) == needed.to_i64()
+        assert out == packet
+    }
+    assert prepare_tile_into(tile.view_of(), 9u32, edge, mut empty) == -3i64
+    let two = tile.view_of().to_vec()
+    push_slice(mut two, tile.view_of())
+    assert prepare_tile_into(two.view_of(), 0u32, edge, mut empty) == -4i64
+
+    // A bad opacity stream must not be decompressed during sizing.
+    let layers = parse_material_stream(tile.view_of())?
+    let needed = prepare_tile_into(tile.view_of(), 0u32, edge, mut empty)
+    tile[layers[0u64].extra_start] = 255u8
+    let out = Vec.filled<u8>(needed.to_u64(), 137u8)
+    assert prepare_tile_into(tile.view_of(), 0u32, edge, mut out.items.slice_mut(0u64, needed.to_u64() - 1u64)) == needed
+    assert prepare_tile_into(tile.view_of(), 0u32, edge, mut out.items.slice_mut(0u64, needed.to_u64())) == -4i64
+    assert out == Vec.filled<u8>(needed.to_u64(), 137u8)
+}
+
+test "worker JPEG sizes require a bounded frame and preserve the destination on failures" {
+    let rgb = Vec.filled<u8>(16u64 * 8u64 * 3u64, 96u8)
+    let jpeg = jpeg_encode_baseline(rgb.view_of(), 16u32, 8u32, 3u8, 95u32)?
+    let empty: [u8; 0] = []
+    let size = 16u64 + 16u64 * 8u64 * 4u64
+    assert prepare_background_into(jpeg.view_of(), mut empty) == size.to_i64()
+    let out = Vec.filled<u8>(size, 193u8)
+    assert prepare_background_into(jpeg.view_of(), mut out.items.slice_mut(0u64, size - 1u64)) == size.to_i64()
+    assert out == Vec.filled<u8>(size, 193u8)
+    assert prepare_background_into(jpeg.view_of(), mut out.items.slice_mut(0u64, size)) == size.to_i64()
+    let decoded = jpeg_decode(jpeg.view_of(), .Rgba, true)?
+    assert starts_with4(out.view_of(), 77u8, 66u8, 71u8, 49u8)
+    assert read_u32_le(out.view_of(), 4u64) == 16u32 && read_u32_le(out.view_of(), 8u64) == 8u32
+    assert read_u32_le(out.view_of(), 12u64) == 512u32
+    assert out.view_of()[16u64..size].to_vec() == decoded.pixels
+    assert prepare_background_into(jpeg.view_of()[0u64..jpeg.len() - 1u64], mut empty) == -5i64
+
+    // Duplicate a full SOF0 marker after the checked dimensions. The
+    // baseline decoder supports a single frame and must reject a second.
+    let sof = 2u64
+    while sof + 4u64 < jpeg.len() && (jpeg[sof] != 255u8 || jpeg[sof + 1u64] != 192u8) { sof += 1u64 }
+    assert sof + 9u64 < jpeg.len()
+    let end = sof + 2u64 + read_u16_be(jpeg.view_of(), sof + 2u64).to_u64()
+    let repeated = jpeg.view_of()[0u64..end].to_vec()
+    push_slice(mut repeated, jpeg.view_of()[sof..jpeg.len()])
+    let before = out.view_of().to_vec()
+    assert prepare_background_into(repeated.view_of(), mut empty) == size.to_i64()
+    assert prepare_background_into(repeated.view_of(), mut out.items.slice_mut(0u64, size)) == -5i64
+    assert out == before
+
+    let panorama = Vec.filled<u8>(BACKDROP_HEADER, 172u8)
+    panorama[0u64] = 68u8
+    panorama[1u64] = 77u8
+    panorama[2u64] = 68u8
+    panorama[3u64] = 49u8
+    push_slice(mut panorama, jpeg.view_of())
+    assert prepare_background_into(panorama.view_of(), mut empty) == -4i64
+    // Advertise the largest valid dimensions without allocating pixels.
+    // The only available bytes are the tiny test image above.
+    panorama[BACKDROP_HEADER + sof + 5u64] = 32u8
+    panorama[BACKDROP_HEADER + sof + 6u64] = 0u8
+    panorama[BACKDROP_HEADER + sof + 7u64] = 64u8
+    panorama[BACKDROP_HEADER + sof + 8u64] = 0u8
+    let needed = (BACKDROP_HEADER + 16384u64 * 8192u64 * 4u64).to_i64()
+    assert prepare_background_into(panorama.view_of(), mut empty) == needed
+    assert prepare_background_into(panorama.view_of(), mut out.items.slice_mut(0u64, size)) == needed
+    assert out == before
+    assert prepare_background_into(panorama.view_of()[0u64..panorama.len() - 1u64], mut empty) == -4i64
+
+    for i in 5u64..9u64 { jpeg[sof + i] = 255u8 }
+    assert prepare_background_into(jpeg.view_of(), mut empty) == -5i64
+}

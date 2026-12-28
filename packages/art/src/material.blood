@@ -278,25 +278,37 @@ pub fn pyramid_bytes(format: BlockFormat, edge: u32) -> u64 {
 
 /// Prepare a single `MAT1` tile into an encoded `MLB1` (compressed) or `MLV1` (RGBA8) mip pyramid packet.
 pub fn prepare_material(raw: [u8], format: BlockFormat, limit: Option<u32>) -> Vec<u8> fails { ArtError } {
+    let (layer, edge) = material_request(raw, limit)?
+    let tile = decode_material_tile(raw, layer)?
+    prepare_material_from_tile(tile, format, edge)
+}
+
+fn material_request(raw: [u8], limit: Option<u32>) -> (EncodedMaterialSpan, u32) fails { ArtError } {
     let layers = parse_material_stream(raw)?
     if layers.len() != 1u64 { fail .InvalidData("expected one streamed tile") }
-    let tile = decode_material_tile(raw, layers[0u64])?
+    let layer = layers[0u64]
     let edge = match limit {
-        .Some(lim) => min_u32(lim, tile.edge)
-        .None => tile.edge
+        .Some(lim) => min_u32(lim, layer.edge)
+        .None => layer.edge
     }
-    if edge < tile.edge && !edge_is_detail(edge) {
+    if edge < layer.edge && !edge_is_detail(edge) {
         fail .InvalidDimensions("expected 1024 or 2048 material detail")
     }
-    prepare_material_from_tile(tile, format, edge)
+    (layer, edge)
+}
+
+/// Byte offsets shared by the worker query, encoder and reader.
+/// Two complete map pyramids precede the optional uncompressed albedo.
+fn material_packet_layout(format: BlockFormat, edge: u32) -> (u64, u64, u64) {
+    let side = min_u32(edge, ALBEDO_EDGE).to_u64()
+    let albedo = if format.compressed() { 4u64 * side * side } else { 0u64 }
+    let header = if format.compressed() { 20u64 } else { 16u64 }
+    (header, pyramid_bytes(format, edge), albedo)
 }
 
 /// Encode an already-decoded `MaterialTile` into an `MLB1` or `MLV1` pyramid packet.
 pub fn prepare_material_from_tile(tile: MaterialTile, format: BlockFormat, edge: u32) -> Vec<u8> {
-    let total = pyramid_bytes(format, edge)
-    let albedo_side = min_u32(edge, ALBEDO_EDGE).to_u64()
-    let albedo: u64 = if format.compressed() { 4u64 * albedo_side * albedo_side } else { 0u64 }
-    let head_len: u64 = if format.compressed() { 20u64 } else { 16u64 }
+    let (head_len, total, albedo) = material_packet_layout(format, edge)
     let out = Vec.filled<u8>(head_len + 2u64 * total + albedo, 0u8)
     out[0u64] = 77u8 // 'M'
     out[1u64] = 76u8 // 'L'
@@ -366,10 +378,9 @@ pub fn prepared_material_header(raw: [u8], total_bytes: u64) -> PreparedMaterial
     let encoded = raw[2u64] == 66u8 // 'B'
     let format: BlockFormat = if encoded { BlockFormat.from_code(read_u32_le(raw, 16u64))? } else { BlockFormat.Rgba8 }
     if encoded != format.compressed() { fail .InvalidFormat("invalid material format") }
-    let start: u64 = if encoded { 20u64 } else { 16u64 }
-    let end = start + 2u64 * pyramid_bytes(format, edge)
-    let albedo_side = min_u32(edge, ALBEDO_EDGE).to_u64()
-    let expected_total = end + (if encoded { 4u64 * albedo_side * albedo_side } else { 0u64 })
+    let (start, total, albedo) = material_packet_layout(format, edge)
+    let end = start + 2u64 * total
+    let expected_total = end + albedo
     if total_bytes != expected_total { fail .InvalidData("bad texture pyramid size") }
     PreparedMaterialHeader { slot, edge, flags, format, start, end }
 }

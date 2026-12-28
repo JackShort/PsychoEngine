@@ -501,6 +501,7 @@ pub fn jpeg_probe(data: [u8]) -> JpegInfo fails { ArtError } {
             if width == 0u32 || height == 0u32 || (comps != 1u8 && comps != 3u8) {
                 fail .Unsupported("unsupported JPEG dimensions or component count")
             }
+            if body_len < 6u64 + 3u64 * comps.to_u64() { fail .Truncated("truncated SOF components") }
             let is_rgb = comps == 3u8 && (adobe_transform == 0i32
                 || (body_len >= 15u64 && data[body + 6u64] == 82u8 && data[body + 9u64] == 71u8 && data[body + 12u64] == 66u8))
             return JpegInfo { width, height, components: comps, is_rgb }
@@ -618,6 +619,9 @@ pub fn jpeg_decode(data: [u8], out_color: JpegColorSpace, strict: bool) -> JpegI
                 adobe_transform = data[body + 11u64].to_i32()
             }
         } else if marker == 0xc0u8 || marker == 0xc1u8 {
+            // Sizing and callers' dimension checks use the first frame.
+            // A second frame must not replace its shape before allocation.
+            if seen_sof { fail .InvalidData("multiple JPEG frame headers") }
             // SOF0 / SOF1
             if end - body < 6u64 { fail .Truncated("truncated SOF") }
             if data[body] != 8u8 { fail .Unsupported("only 8-bit JPEG is supported") }
