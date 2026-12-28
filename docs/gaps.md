@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-209. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-211. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,6 +18,14 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
+### ER-210 · Codex (Heralds of Destruction) · Compiled browser sound reports omit verified playback information
+
+Rust 0.2.2 and Venom 0.2.0 ER-178 local integration 505. Run tests/plugins/audio.py and tests/plugins/sound-events.mjs against a live graph and a named cursor that exceeds the physical voice budget. Rust crates/render/src/playback/graphs.rs reports null graph meters. Venom packages/sound/src/playback.blood omits scheduled sample history and voice promotion counts. Align the inspection contract with the existing player and both compiled mixers. Bound history, read actual gains, clipping and sample numbers, and ensure the device callback never serializes diagnostics. Verify through compiled players, projected clients and preview.
+
+### ER-209 · Codex (Heralds of Destruction) · Cropped gas volumes can lose the outer filter margin
+
+Rust 0.2.2 fa93bc1db crates/render/src/gas.rs and Venom 0.2.0 02c375dca packages/render/src/gas_bounds.blood. Bake a moving crop with resolution 8, scale 0.5, Y offset 0.125 and a luminous voxel at Y 6. A 1.28 texel warp plus half-cell linear filter reaches common Y 5.39. Clamping the padded local bound at 8 before mapping clips it to 5. Actors flying beside it can see an edge change. Project the padded bounds, union both frames in the common domain, clamp only to that domain and preserve the ray lattice. Isolated candidate passed four Rust and three Venom focused tests. Check unclipped shader renders, temporal continuity and GPU time on tactical and close flights.
+
 ### ER-208 · Codex (Heralds of Destruction) · Venom peer host rejects reserved-seat reconnect
 
 Venom 0.2.0 dac9eb61d and Rust 0.2.2 with compiled browser playback. Join the projected game from Chrome, run 24 ticks, disconnect, then rejoin using the invitation for the reserved seat. Venom responds with “unknown peer op” while Rust restores seat 0 at generation 2. plugins/network/src/ws_host.blood lacks a route to Room.reconnect. The local host patch passes 32 network tests including expiry and stale invitations. Both real browser players then resume for 20 additional authoritative ticks with active audio and no socket or page errors. Upstream integration pending.
@@ -25,6 +33,8 @@ Venom 0.2.0 dac9eb61d and Rust 0.2.2 with compiled browser playback. Join the pr
 ### ER-207 · Codex (Heralds of Destruction) · Venom native recordings lose short key and pointer transitions
 
 Desktop 337b9dc5f97fd1c41716 and Rust ed86fed4811bcec1d888. Record the same W and Shift flight, key release, freeze, resume and C camera return on the same slow presentation schedule. Rust captures 12 rows with sub-tick events and Venom captures eight. Compare crates/desktop/src/platform.rs around 1629 and 1715 with targets/player-desktop input handlers, ActionQueue.set_subtick and session_input_json_with_voters. Trace event time through the native queue, linked gameplay, controls, recording and replay. Preserve brief down/up pairs, wheel and pointer deltas exactly once across multi-tick batches. Separate correctness checks from FPS comparisons.
+
+Rust main fa93bc1db also uses two clock origins. The redraw uses Host.origin and input uses Runtime.origin created later. A large startup offset stamps presses at zero. Use the same monotonic Instant for both. Verify an actual redraw before accepting an interval test alone.
 
 ### ER-206 · Codex (Heralds of Destruction) · Linked Venom desktop loses simulation time when rendering slows
 
