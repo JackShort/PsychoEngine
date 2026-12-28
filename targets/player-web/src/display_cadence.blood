@@ -1,62 +1,11 @@
-/// Display cadence controls picture delivery only. Simulation and camera
-/// interpolation always use elapsed time, irrespective of the selected Hz.
+/// The page receives redraw callbacks. Desktop receives the display rate
+/// directly. Both feed the same renderer cadence controller.
 namespace pe_player_web
 
-priv fn display_min(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
-priv fn display_max(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
-priv fn display_limit(x: f64, lo: f64, hi: f64) -> f64 { display_min(display_max(x, lo), hi) }
-priv fn display_flag(v: bool) -> f64 { if v { 1.0 } else { 0.0 } }
-priv fn display_round(x: f64) -> f64 {
-    // Nearest integer, ties toward positive infinity. A fractional loss
-    // smaller than half a unit retains the negative sign in the report.
-    let whole = std.f64.floor(x)
-    if x - whole < 0.5 { return whole }
-    if whole == -1.0 { return -0.0 }
-    whole + 1.0
-}
-
-priv fn display_sample(frame: f64, seen: f64, through: f64) -> bool {
-    frame > seen && frame <= through && frame <= 9007199254740991.0 && frame == std.f64.floor(frame)
-}
-
-// These are short windows of positive, finite display or GPU measurements.
-priv fn display_sort(mut xs: Vec<f64>) {
-    for i in 1u64..xs.len() {
-        let x = xs[i]
-        let j = i
-        while j > 0u64 && xs[j - 1u64] > x {
-            xs[j] = xs[j - 1u64]
-            j -= 1u64
-        }
-        xs[j] = x
-    }
-}
-
-priv fn display_rank(xs: Vec<f64>, rank: f64) -> f64 {
-    xs[std.f64.ceil(xs.len().to_f64() * rank).to_u64() - 1u64]
-}
-
 priv struct WebDisplayCadence {
-    base: f64
-    fixed: f64
-    selected: f64
-    refresh: f64
-    scans: Vec<f64>
-    seen: f64
-    costs: Vec<f64>
-    initial: bool
-    headroom: u64
-    slow: u64
-    next: Option<f64>
-    p80: f64
-}
-
-priv fn WebDisplayCadence.new() -> WebDisplayCadence {
-    WebDisplayCadence {
-        base: 60.0, fixed: 0.0, selected: 60.0, refresh: 1000.0 / 60.0,
-        scans: [], seen: 0.0, costs: [], initial: true, headroom: 0u64,
-        slow: 0u64, next: .None, p80: -1.0
-    }
+    policy: pe_render.DisplayCadence = pe_render.DisplayCadence.new()
+    scans: Vec<f64> = Vec.new<f64>()
+    next: Option<f64> = .None
 }
 
 priv fn WebDisplayCadence.reset(mut c: WebDisplayCadence, low: bool, fixed: f64, frame: f64) -> bool {
@@ -64,97 +13,51 @@ priv fn WebDisplayCadence.reset(mut c: WebDisplayCadence, low: bool, fixed: f64,
         fixed != 120.0 && fixed != 144.0 && fixed != 165.0 && fixed != 240.0 && fixed != 360.0 {
         return false
     }
-    c.base = if low { 30.0 } else { 60.0 }
-    c.fixed = fixed
-    c.selected = if fixed != 0.0 { fixed } else { c.base }
-    c.seen = frame
-    c.costs.clear()
-    c.initial = true
-    c.headroom = 0u64
-    c.slow = 0u64
+    c.policy.configure(low, if fixed == 0.0f64 { .None } else { .Some(fixed) }, frame.to_u32())
     c.next = .None
-    c.p80 = -1.0
     true
 }
 
-/// Median callback time measures the display, independently of GPU speed.
 priv fn WebDisplayCadence.scan(mut c: WebDisplayCadence, ms: f64) {
-    if !std.f64.is_finite(ms) || ms < 1.5 || ms > 45.0 { return }
+    if !std.f64.is_finite(ms) || ms < 1.5f64 || ms > 45.0f64 { return }
     c.scans.push(ms)
     if c.scans.len() < 32u64 { return }
-    display_sort(mut c.scans)
-    let hz = 1000.0 / ((c.scans[15] + c.scans[16]) * 0.5)
-    let rate = display_round(hz)
-    let common: [f64; 17] = [24.0,30.0,48.0,50.0,60.0,72.0,75.0,80.0,90.0,96.0,100.0,120.0,144.0,165.0,240.0,360.0,480.0]
-    for target in common {
-        if std.f64.abs(hz - target) < target * 0.016 {
-            rate = target
-            break
-        }
-    }
-    c.refresh = 1000.0 / rate
+    c.scans.sort_by { a, b => {
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    } }
+    c.policy.display_rate(1000.0f64 / ((c.scans[15] + c.scans[16]) * 0.5f64), true)
     c.scans.clear()
 }
 
-/// Only one outstanding worker message is allowed. Skip missed slots after
-/// interruption and permit an idle screen to wake on direct interaction.
+/// Skip missed slots after interruption and permit an idle screen to wake
+/// on direct interaction.
 priv fn WebDisplayCadence.due(mut c: WebDisplayCadence, time: f64, active: bool, events: bool) -> bool {
-    let interval = 1000.0 / (if active { c.selected } else { 30.0 })
+    let interval = 1000.0f64 / (if active { c.policy.selected } else { 30.0f64 })
     if c.next is .Some(next) && time - next <= interval {
-        let early = time < next - 0.48 * display_min(c.refresh, interval)
+        let early = time < next - 0.48f64 * std.num.min(c.policy.refresh_ms, interval)
         if early && (active || !events) { return false }
         c.next = .Some(if early { time + interval } else { next + interval })
-    } else {
-        c.next = .Some(time + interval)
-    }
+    } else { c.next = .Some(time + interval) }
     true
 }
 
-/// Read the compact 12-value rows emitted by the browser GPU adapter.
-/// Results are [selected Hz, p80, change, display Hz, p95, sample count].
 priv fn WebDisplayCadence.feedback(mut c: WebDisplayCadence, frame: f64, gpu: [f64], mut out: [f64]) {
-    out[0] = c.selected
-    out[1] = c.p80
+    let change = c.policy.feedback_f64(frame, gpu)
+    out[0] = c.policy.selected
+    out[1] = c.policy.p80
     out[2] = 0.0
-    if c.fixed != 0.0 { return }
-    for i in 0u64..(gpu.len() / 12u64) {
-        let id = gpu[i * 12u64]
-        if !display_sample(id, c.seen, frame) { continue }
-        c.seen = id
-        let ms = gpu[i * 12u64 + 1u64]
-        if std.f64.is_finite(ms) && ms > 0.0 { c.costs.push(ms) }
+    if change is .Some(event) {
+        c.next = .None
+        out[2] = if event.pressure { 1.0 } else if event.initial { 2.0 } else { 3.0 }
+        out[3] = event.display
+        out[4] = event.p95
+        out[5] = event.samples.to_f64()
     }
-    if c.costs.len() < 20u64 { return }
-    let samples = c.costs.len()
-    display_sort(mut c.costs)
-    c.p80 = display_rank(c.costs, 0.8)
-    let p95 = display_rank(c.costs, 0.95)
-    c.costs.clear()
-    out[1] = c.p80
-    let display_hz = display_round(1000.0 / c.refresh)
-    let fast_hz = if c.base == 60.0 { display_hz } else { display_hz / std.f64.ceil(display_hz / 45.0) }
-    let eligible = display_hz >= 80.0 && fast_hz >= c.base + 5.0
-    let ceiling = display_min(1000.0 / fast_hz * 1.16, 1000.0 / c.base * 0.64)
-    let strong = c.initial && samples >= 24u64 && p95 <= 1000.0 / fast_hz * 0.56
-    c.initial = false
-    if eligible && c.p80 <= ceiling { c.headroom += if strong { 2u64 } else { 1u64 } }
-    else { c.headroom = 0u64 }
-    if !eligible || c.p80 > ceiling * 1.22 { c.slow += 1u64 } else { c.slow = 0u64 }
-    let next = if !eligible || c.slow >= 2u64 { c.base }
-        else if c.headroom >= 2u64 { fast_hz } else { c.selected }
-    if next == c.selected { return }
-    c.selected = next
-    c.next = .None
-    out[0] = next
-    out[2] = if next == c.base { 1.0 } else if strong { 2.0 } else { 3.0 }
-    out[3] = display_hz
-    out[4] = p95
-    out[5] = samples.to_f64()
 }
 
 @export("pe_cadence_open")
 pub fn pe_cadence_open() -> u64 {
-    std.hot.box_new<std.Box<WebDisplayCadence>>(std.Box.new(WebDisplayCadence.new()))
+    std.hot.box_new<std.Box<WebDisplayCadence>>(std.Box.new(WebDisplayCadence {}))
 }
 
 @export("pe_cadence_close")
@@ -166,7 +69,7 @@ pub fn pe_cadence_reset(handle: u64, low: bool, fixed: f64, frame: f64) -> f64 {
     defer { std.hot.box_put<std.Box<WebDisplayCadence>>(handle, move b) }
     let c = b.view_of_mut()
     if !c[0].reset(low, fixed, frame) { return 0.0 }
-    c[0].selected
+    c[0].policy.selected
 }
 
 @export("pe_cadence_scan")
@@ -175,7 +78,7 @@ pub fn pe_cadence_scan(handle: u64, ms: f64) -> f64 {
     defer { std.hot.box_put<std.Box<WebDisplayCadence>>(handle, move b) }
     let c = b.view_of_mut()
     c[0].scan(ms)
-    c[0].refresh
+    c[0].policy.refresh_ms
 }
 
 @export("pe_cadence_due")

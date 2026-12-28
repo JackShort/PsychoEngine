@@ -1,0 +1,55 @@
+namespace pe_render
+
+test "Display timing tables agree across native floats and browser doubles" {
+    let native = DisplayResolution.new()
+    let canvas = DisplayResolution.new()
+    let grid = [1920u32, 1080u32]
+    native.fit(grid, false)
+    canvas.profile(false, false, 0u32, 0.5f64, 0.0f64, true)
+    let window = DisplayCadence.new()
+    let page = DisplayCadence.new()
+    window.display_rate(120.0f64)
+    page.display_rate(120.0f64, true)
+    let pressure = DisplayMemory { held: 418.0f64, budget: 384.0f64, scalable: 140.0f64 }
+    let calm = DisplayMemory { held: 150.0f64, budget: 384.0f64, scalable: 80.0f64 }
+    let rows = Vec.filled<f32>(384u64, 0.0f32)
+    let wide = [0.0f64; 384]
+    for block in 0u32..36u32 {
+        let ms = if block < 4u32 { 4.0f32 } else if block < 12u32 { 36.0f32 }
+            else if block < 24u32 { 17.0f32 } else { 3.0f32 }
+        for i in 0u64..32u64 {
+            let id = 1u32 + block * 32u32 + i.to_u32()
+            let at = i * 12u64
+            rows[at] = id.to_f32()
+            rows[at + 1u64] = ms
+            wide[at] = id.to_f64()
+            wide[at + 1u64] = ms.to_f64()
+            native.present(id, 16.6f64, window.refresh_ms)
+            canvas.present(id, 16.6f64, page.refresh_ms)
+        }
+        let frame = 32u32 * (block + 1u32)
+        let held = if block >= 15u32 && block < 20u32 { pressure } else { calm }
+        native.update(frame, held, rows, true, window.selected)
+        canvas.update_f64(frame, held, wide, true, page.selected, grid)
+        window.feedback(frame, rows)
+        let _ = page.feedback_f64(frame.to_f64(), wide)
+        assert native.scale == canvas.scale
+        assert native.relief.step == canvas.relief.step
+        assert native.windows == canvas.windows
+        assert native.memory_stuck == canvas.memory_stuck
+        assert native.oscillations == canvas.oscillations
+        assert window.selected == page.selected && window.p80 == page.p80
+    }
+}
+
+test "A reclaimable shadow cache is counted only in the overall memory budget" {
+    let canvas = DisplayResolution.new()
+    canvas.profile(false, false, 0u32, 0.5f64, 0.0f64, true)
+    let held = DisplayMemory { held: 450.0f64, budget: 390.0f64, scalable: 10.0f64, reclaim: 70.0f64 }
+    let rows = [0.0f64; 12]
+    canvas.update_f64(1u32, held, rows, false, 60.0f64, [1920u32, 1080u32])
+    assert !canvas.memory_stuck && canvas.least_bytes < 390.0f64
+    assert canvas.scale == 0.76f64
+    canvas.profile(true, true, 1u32, 0.0f64, 0.0f64, true)
+    assert canvas.scale == 0.66f64 && canvas.floor == 0.58f64
+}

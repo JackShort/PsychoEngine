@@ -1,22 +1,33 @@
-/// Adaptive resolution and display cadence from desktop/pacing.rs and relief.rs.
-/// The simulation and the interface never inherit the scene's resolution or pacing.
-namespace pe_player_desktop
+/// Presentation pacing shared by the desktop and web players. The host
+/// provides intervals, GPU rows and memory reports. The policy only changes
+/// scene detail and the time of a submission. The world clock is independent.
+namespace pe_render
 
 priv fn pace_number(n: f64) -> std.json.Value {
     if n < 0.0f64 { std.json.Value.Null } else { interface.j_f64(n) }
 }
-priv fn pace_round(n: f64) -> f64 { std.f64.floor(n * 100.0f64 + 0.5f64) / 100.0f64 }
+priv fn pace_round(n: f64) -> f64 {
+    let rounded = std.f64.floor(n * 100.0f64 + 0.5f64) / 100.0f64
+    if rounded == 0.0f64 && n < 0.0f64 { -0.0f64 } else { rounded }
+}
 priv fn pace_square(n: f64) -> f64 { n * n }
 priv fn pace_grid(dim: u32, scale: f64) -> u32 {
     std.num.max(std.f64.floor(dim.to_f64() * scale * 0.5f64 + 0.5f64).to_u32() * 2u32, 8u32)
 }
-priv fn pace_quantize(scale: f64, size: [u32; 2]) -> f64 {
-    if scale <= 0.500001f64 { return 0.50f64 }
-    if scale >= 0.999999f64 { return 1.0f64 }
-    if size[0] < 16u32 || size[1] < 16u32 { return pace_round(scale) }
-    let s = pace_round(pace_grid(size[1], scale).to_f64() / size[1].to_f64())
-    std.num.min(1.0f64, std.num.max(0.50f64, s))
+/// Snap the internal scene to an even pixel grid and hundredths of scale.
+pub fn quantize_scene_scale(value: f64, width: f64, height: f64, floor: f64, ceiling: f64) -> f64 {
+    let scale = std.num.min(ceiling, std.num.max(floor, value))
+    if scale <= floor + 0.000001f64 { return floor }
+    if scale >= ceiling - 0.000001f64 { return ceiling }
+    if width < 16.0f64 || height < 16.0f64 { return pace_round(scale) }
+    let lines = std.num.max(8.0f64, std.f64.floor(height * scale * 0.5f64 + 0.5f64) * 2.0f64)
+    std.num.min(ceiling, std.num.max(floor, pace_round(lines / height)))
 }
+
+priv fn pace_quantize(value: f64, size: [u32; 2], floor: f64) -> f64 {
+    quantize_scene_scale(value, size[0].to_f64(), size[1].to_f64(), floor, 1.0f64)
+}
+
 priv fn pace_fewer(size: [u32; 2]) -> Option<[u32; 2]> {
     let lines = std.num.max(1440u32, size[1] * 2u32 / 3u32)
     if lines * 10u32 > size[1] * 9u32 { return .None }
@@ -48,13 +59,23 @@ priv fn pace_append(base: std.json.Value, extra: std.json.Value) -> std.json.Val
     row.finish()
 }
 
-struct DesktopCadence {
+@derive(Copy)
+pub struct CadenceChange {
+    pub previous: f64
+    pub display: f64
+    pub p95: f64
+    pub samples: u64
+    pub pressure: bool
+    pub initial: bool
+}
+
+pub struct DisplayCadence {
     base_hz: f64 = 60.0f64
-    selected: f64 = 60.0f64
-    refresh_ms: f64 = 16.666666666666668f64
-    limit: Option<f64> = .None
-    p80: f64 = -1.0f64
-    seen: u32 = 0u32
+    pub selected: f64 = 60.0f64
+    pub refresh_ms: f64 = 16.666666666666668f64
+    pub limit: Option<f64> = .None
+    pub p80: f64 = -1.0f64
+    seen: f64 = 0.0f64
     headroom: u32 = 0u32
     slow: u32 = 0u32
     initial: bool = true
@@ -63,12 +84,14 @@ struct DesktopCadence {
     next_ms: f64 = 0.0f64
 }
 
-fn DesktopCadence.configure(mut c: DesktopCadence, compact: bool, limit: Option<f64>, frame: u32) {
+pub fn DisplayCadence.new() -> DisplayCadence { DisplayCadence {} }
+
+pub fn DisplayCadence.configure(mut c: DisplayCadence, compact: bool, limit: Option<f64>, frame: u32) {
     c.base_hz = if compact { 30.0f64 } else { 60.0f64 }
     c.selected = limit ?? c.base_hz
     c.limit = limit
     c.p80 = -1.0f64
-    c.seen = frame
+    c.seen = frame.to_f64()
     c.headroom = 0u32
     c.slow = 0u32
     c.initial = true
@@ -76,9 +99,10 @@ fn DesktopCadence.configure(mut c: DesktopCadence, compact: bool, limit: Option<
     c.next_ms = 0.0f64
 }
 
-fn DesktopCadence.display_rate(mut c: DesktopCadence, hz: f64) {
+pub fn DisplayCadence.display_rate(mut c: DisplayCadence, hz: f64, measured: bool = false) {
     if !(hz >= 20.0f64 && hz <= 1000.0f64) { return }
     for standard in [24.0f64, 30.0f64, 48.0f64, 50.0f64, 60.0f64, 72.0f64, 75.0f64, 80.0f64, 90.0f64, 96.0f64, 100.0f64, 120.0f64, 144.0f64, 165.0f64, 180.0f64, 240.0f64, 300.0f64, 360.0f64, 480.0f64] {
+        if measured && (standard == 180.0f64 || standard == 300.0f64) { continue }
         if std.f64.abs(hz - standard) < standard * 0.016f64 {
             c.refresh_ms = 1000.0f64 / standard
             return
@@ -87,17 +111,45 @@ fn DesktopCadence.display_rate(mut c: DesktopCadence, hz: f64) {
     c.refresh_ms = 1000.0f64 / std.f64.round(hz)
 }
 
-fn DesktopCadence.feedback(mut c: DesktopCadence, frame: u32, gpu: Vec<f32>) {
+pub fn DisplayCadence.feedback(mut c: DisplayCadence, frame: u32, gpu: Vec<f32>) {
     if c.limit is .Some(_) { return }
     for i in 0u64..(gpu.len() / 12u64) {
         let id = gpu[i * 12u64]
         if !(id > c.seen.to_f32() && id <= frame.to_f32()) || id != std.f32.floor(id) { continue }
-        c.seen = id.to_u32()
+        c.seen = id.to_f64()
         let cost = gpu[i * 12u64 + 1u64]
         if cost > 0.0f32 && std.f32.is_finite(cost) { c.times.push(cost.to_f64()) }
     }
+    let .Some(event) = c.evaluate() else { return }
+    let change = std.json.object()
+    change.push("frame", interface.j_u64(frame.to_u64()))
+    change.push("from", interface.j_f64(event.previous))
+    change.push("to", interface.j_f64(c.selected))
+    change.push("displayHz", interface.j_f64(event.display))
+    change.push("p80", interface.j_f64(c.p80))
+    change.push("p95", interface.j_f64(event.p95))
+    change.push("samples", interface.j_u64(event.samples))
+    change.push("reason", interface.j_str(if event.pressure { "pressure" } else if event.initial { "initial headroom" } else { "sustained headroom" }))
+    pace_note(mut c.history, change.finish())
+}
+
+/// Some adapters supply double-precision timestamp pairs. Keep them at
+/// source precision until the same timing window makes its decision.
+pub fn DisplayCadence.feedback_f64(mut c: DisplayCadence, frame: f64, gpu: [f64]) -> Option<CadenceChange> {
+    if c.limit is .Some(_) { return .None }
+    for i in 0u64..(gpu.len() / 12u64) {
+        let id = gpu[i * 12u64]
+        if !(id > c.seen && id <= frame && id <= 9007199254740991.0f64) || id != std.f64.floor(id) { continue }
+        c.seen = id
+        let cost = gpu[i * 12u64 + 1u64]
+        if cost > 0.0f64 && std.f64.is_finite(cost) { c.times.push(cost) }
+    }
+    c.evaluate()
+}
+
+priv fn DisplayCadence.evaluate(mut c: DisplayCadence) -> Option<CadenceChange> {
     let n = c.times.len()
-    if n < 20u64 { return }
+    if n < 20u64 { return .None }
     pace_ascending(mut c.times)
     c.p80 = pace_rank(c.times, 80u64)
     let p95 = pace_rank(c.times, 95u64)
@@ -105,33 +157,25 @@ fn DesktopCadence.feedback(mut c: DesktopCadence, frame: u32, gpu: Vec<f32>) {
     let display = std.f64.round(1000.0f64 / c.refresh_ms)
     let fast = if c.base_hz == 60.0f64 { display } else { display / std.f64.ceil(display / 45.0f64) }
     let eligible = display >= 80.0f64 && fast >= c.base_hz + 5.0f64
-    let ceiling = std.num.min(1160.0f64 / fast, 640.0f64 / c.base_hz)
-    let strong = c.initial && n >= 24u64 && p95 <= 560.0f64 / fast
+    let ceiling = std.num.min(1000.0f64 / fast * 1.16f64, 1000.0f64 / c.base_hz * 0.64f64)
+    let strong = c.initial && n >= 24u64 && p95 <= 1000.0f64 / fast * 0.56f64
     c.initial = false
     c.headroom = if eligible && c.p80 <= ceiling {
         c.headroom + if strong { 2u32 } else { 1u32 }
     } else { 0u32 }
     c.slow = if !eligible || c.p80 > ceiling * 1.22f64 { c.slow + 1u32 } else { 0u32 }
     let next = if !eligible || c.slow >= 2u32 { c.base_hz } else if c.headroom >= 2u32 { fast } else { c.selected }
-    if next == c.selected { return }
-    let change = std.json.object()
-    change.push("frame", interface.j_u64(frame.to_u64()))
-    change.push("from", interface.j_f64(c.selected))
-    change.push("to", interface.j_f64(next))
-    change.push("displayHz", interface.j_f64(display))
-    change.push("p80", interface.j_f64(c.p80))
-    change.push("p95", interface.j_f64(p95))
-    change.push("samples", interface.j_u64(n))
-    change.push("reason", interface.j_str(if next == c.base_hz { "pressure" } else if strong { "initial headroom" } else { "sustained headroom" }))
-    pace_note(mut c.history, change.finish())
+    if next == c.selected { return .None }
+    let previous = c.selected
     c.selected = next
     c.next_ms = 0.0f64
+    .Some(CadenceChange { previous, display, p95, samples: n, pressure: next == c.base_hz, initial: strong })
 }
 
-fn DesktopCadence.mode(c: DesktopCadence) -> std.json.Value {
+pub fn DisplayCadence.mode(c: DisplayCadence) -> std.json.Value {
     match c.limit { .Some(limit) => interface.j_f64(limit), .None => interface.j_str("auto") }
 }
-fn DesktopCadence.report(c: DesktopCadence) -> std.json.Value {
+pub fn DisplayCadence.report(c: DisplayCadence) -> std.json.Value {
     let out = std.json.object()
     out.push("mode", c.mode())
     out.push("targetHz", interface.j_f64(c.selected))
@@ -143,7 +187,7 @@ fn DesktopCadence.report(c: DesktopCadence) -> std.json.Value {
 
 /// The display adapter presents on a refresh boundary. Ask for a drawable
 /// just under half a refresh early, preserving the target phase across jitter.
-fn DesktopCadence.wait_ms(mut c: DesktopCadence, frame_ms: f64, after_ms: f64, active: bool) -> i64 {
+pub fn DisplayCadence.wait_ms(mut c: DisplayCadence, frame_ms: f64, after_ms: f64, active: bool) -> i64 {
     let span = if active { 1000.0f64 / c.selected } else { 1000.0f64 / 30.0f64 }
     if c.next_ms <= 0.0f64 || frame_ms - c.next_ms > span || frame_ms < c.next_ms - 0.48f64 * std.num.min(span, c.refresh_ms) {
         c.next_ms = frame_ms
@@ -153,27 +197,35 @@ fn DesktopCadence.wait_ms(mut c: DesktopCadence, frame_ms: f64, after_ms: f64, a
     std.f64.round(std.num.max(0.0f64, c.next_ms - after_ms - slack)).to_i64()
 }
 
-struct DesktopRelief {
+@derive(Copy)
+pub struct ReliefEvaluation {
+    pub demote: f64
+    pub promote: f64
+    pub tier: u32
+}
+
+pub struct DisplayRelief {
+    pub evaluation: Option<ReliefEvaluation> = .None
     compact: bool = false
-    step: u32 = 0u32
+    pub step: u32 = 0u32
     allowed: bool = false
-    fewer: bool = false
+    pub fewer: bool = false
     before: f64 = -1.0f64
     gain: f64 = -1.0f64
     slow: u32 = 0u32
     fast: u32 = 0u32
     last: std.json.Value = std.json.Value.Null
 }
-fn DesktopRelief.active(r: DesktopRelief) -> bool { r.fewer || r.step > 0u32 }
-priv fn DesktopRelief.max_step(r: DesktopRelief) -> u32 { if r.compact { 2u32 } else { 4u32 } }
-priv fn DesktopRelief.label(r: DesktopRelief) -> str {
+pub fn DisplayRelief.active(r: DisplayRelief) -> bool { r.fewer || r.step > 0u32 }
+pub fn DisplayRelief.max_step(r: DisplayRelief) -> u32 { if r.compact { 2u32 } else { 4u32 } }
+priv fn DisplayRelief.label(r: DisplayRelief) -> str {
     if r.step == 0u32 { return if r.fewer { "fewer-lines" } else { "full" } }
     if r.step == r.max_step() { return "no-ambient-occlusion" }
     if r.compact || r.step == 2u32 { return "no-sun-detail" }
     if r.step == 3u32 { return "hard-shadows" }
     "no-mesh-tracing"
 }
-priv fn DesktopRelief.disabled(r: DesktopRelief) -> Vec<str> {
+priv fn DisplayRelief.disabled(r: DisplayRelief) -> Vec<str> {
     let keys = Vec.new<str>()
     if !r.compact && r.step >= 1u32 { keys.push("meshTracing") }
     if (r.compact && r.step >= 1u32) || r.step >= 2u32 { keys.push("sunDetail") }
@@ -181,20 +233,20 @@ priv fn DesktopRelief.disabled(r: DesktopRelief) -> Vec<str> {
     if r.step == r.max_step() { keys.push("ambientOcclusion") }
     keys
 }
-fn DesktopRelief.shading(r: DesktopRelief) -> Option<std.json.Value> {
+pub fn DisplayRelief.shading(r: DisplayRelief) -> Option<std.json.Value> {
     if r.step == 0u32 { return .None }
     let keys = r.disabled()
     let off = std.json.object()
     for i in 0u64..keys.len() { off.push(keys[i], interface.j_bool(false)) }
     .Some(off.finish())
 }
-priv fn DesktopRelief.disabled_list(r: DesktopRelief) -> std.json.Value {
+priv fn DisplayRelief.disabled_list(r: DisplayRelief) -> std.json.Value {
     let keys = r.disabled()
     let items = Vec.new<std.json.Value>()
     for i in 0u64..keys.len() { items.push(interface.j_str(keys[i])) }
     interface.j_list(items)
 }
-fn DesktopRelief.summary(r: DesktopRelief, full: bool) -> std.json.Value {
+pub fn DisplayRelief.summary(r: DisplayRelief, full: bool) -> std.json.Value {
     if !full && !r.active() { return std.json.Value.Null }
     let row = std.json.object()
     row.push("tier", interface.j_u64(r.step.to_u64()))
@@ -220,13 +272,15 @@ struct PaceWindow {
     drops: f64
     memory: bool
 }
-priv fn DesktopRelief.reset_window(mut r: DesktopRelief) {
+priv fn DisplayRelief.reset_window(mut r: DisplayRelief) {
     r.slow = 0u32
     r.fast = 0u32
 }
-priv fn DesktopRelief.evaluate(mut r: DesktopRelief, w: PaceWindow) -> Option<std.json.Value> {
+priv fn DisplayRelief.evaluate(mut r: DisplayRelief, w: PaceWindow, ratio: f64 = 1.8f64,
+    demote_after: u32 = 2u32, promote_after: u32 = 6u32) -> Option<std.json.Value> {
+    r.evaluation = .None
     if w.p90 < 0.0f64 { r.reset_window(); return .None }
-    let demote = w.gpu_budget * 1.8f64
+    let demote = w.gpu_budget * ratio
     let promote = std.num.min(w.gpu_budget * 0.65f64, w.interval * 0.88f64)
     if r.fewer && r.step == 0u32 {
         if r.before > 0.0f64 && w.p50 > 0.0f64 { r.gain = std.num.min(2.5f64, std.num.max(1.1f64, r.before / w.p50)) }
@@ -235,6 +289,7 @@ priv fn DesktopRelief.evaluate(mut r: DesktopRelief, w: PaceWindow) -> Option<st
     }
     let to_fewer = r.allowed && !r.active()
     let late = to_fewer && w.pace > w.interval * 1.03f64 && w.p50 > w.pace * 0.8f64
+    r.evaluation = .Some(ReliefEvaluation { demote, promote, tier: r.step })
     let prev = std.json.object()
     prev.push("frame", interface.j_u64(w.frame.to_u64()))
     prev.push("p90", pace_number(w.p90))
@@ -250,15 +305,15 @@ priv fn DesktopRelief.evaluate(mut r: DesktopRelief, w: PaceWindow) -> Option<st
     else if r.active() && !w.memory && w.p90 < promote && w.drops < 0.04f64 { r.fast += 1u32; r.slow = 0u32 }
     else { r.reset_window() }
     let earlier = r.step
-    let reason = if r.slow >= 2u32 && to_fewer {
+    let reason = if r.slow >= demote_after && to_fewer {
         r.fewer = true
         r.before = w.p50
         r.gain = -1.0f64
         "gpu relief"
-    } else if r.slow >= 2u32 && r.step < r.max_step() {
+    } else if r.slow >= demote_after && r.step < r.max_step() {
         r.step += 1u32
         "gpu relief"
-    } else if r.fast >= 6u32 {
+    } else if r.fast >= promote_after && r.active() {
         if r.step > 0u32 { r.step -= 1u32 }
         else { r.fewer = false; r.gain = -1.0f64; r.before = -1.0f64 }
         "relief headroom"
@@ -276,18 +331,44 @@ priv fn DesktopRelief.evaluate(mut r: DesktopRelief, w: PaceWindow) -> Option<st
 }
 
 @derive(Copy)
-struct DesktopPaceMemory {
-    held: f64 = 0.0f64
-    budget: f64 = 0.0f64
-    scalable: f64 = 0.0f64
+pub struct DisplayMemory {
+    /// Shadow-cache bytes that may be returned before the scene shrinks.
+    pub reclaim: f64 = 0.0f64
+    pub held: f64 = 0.0f64
+    pub budget: f64 = 0.0f64
+    pub scalable: f64 = 0.0f64
 }
-struct DesktopResolution {
+@derive(Copy)
+pub struct DisplayWindow {
+    pub p90: f64
+    pub p50: f64
+    pub samples: u64
+    pub drops: f64
+    pub memory: bool
+    pub promotion: f64
+    pub fits: bool
+}
+
+pub struct DisplayScaleChange {
+    pub previous: f64
+    pub next: f64
+    pub reason: str
+    pub saved: Option<f64>
+}
+
+pub struct DisplayResolution {
+    pub window: Option<DisplayWindow> = .None
+    pub changed: Option<DisplayScaleChange> = .None
+    pub windows: u32 = 0u32
+    pub floor: f64 = 0.5f64
+    pub least_bytes: f64 = 0.0f64
+    record: bool = true
     compact: bool = false
-    scale: f64 = 0.88f64
-    target_ms: f64 = 16.666666666666668f64
-    gpu_budget: f64 = 12.0f64
-    memory_budget: f64 = 402653184.0f64
-    memory_stuck: bool = false
+    pub scale: f64 = 0.88f64
+    pub target_ms: f64 = 16.666666666666668f64
+    pub gpu_budget: f64 = 12.0f64
+    pub memory_budget: f64 = 402653184.0f64
+    pub memory_stuck: bool = false
     memory: std.json.Value = std.json.Value.Null
     full: [u32; 2] = [0u32; 2]
     boundary: u32 = 0u32
@@ -295,23 +376,26 @@ struct DesktopResolution {
     slow: u32 = 0u32
     fast: u32 = 0u32
     direction: i32 = 0i32
-    oscillations: u32 = 0u32
+    pub oscillations: u32 = 0u32
     ceiling: f64 = -1.0f64
     stable_windows: u32 = 0u32
     last_change: u32 = 0u32
     trial_scale: f64 = -1.0f64
     trial_ms: f64 = -1.0f64
     trial_poor: f64 = -1.0f64
-    least: f64 = -1.0f64
-    most: f64 = -1.0f64
+    pub least: f64 = -1.0f64
+    pub most: f64 = -1.0f64
     calm: u32 = 0u32
     gpu: Vec<f64> = Vec.new<f64>()
     intervals: Vec<f64> = Vec.new<f64>()
     last: std.json.Value = std.json.Value.Null
-    history: Vec<std.json.Value> = Vec.new<std.json.Value>()
-    relief: DesktopRelief = DesktopRelief {}
+    pub history: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    pub relief: DisplayRelief = DisplayRelief {}
 }
-fn DesktopResolution.restart(mut r: DesktopResolution, frame: u32) {
+pub fn DisplayResolution.new() -> DisplayResolution { DisplayResolution {} }
+
+priv fn DisplayResolution.restart(mut r: DisplayResolution, frame: u32) {
+    r.windows = 0u32
     r.boundary = frame
     r.seen = frame
     r.fast = 0u32
@@ -321,15 +405,19 @@ fn DesktopResolution.restart(mut r: DesktopResolution, frame: u32) {
     r.last = std.json.Value.Null
     r.relief.reset_window()
 }
-fn DesktopResolution.reset(mut r: DesktopResolution, frame: u32) {
+pub fn DisplayResolution.reset(mut r: DisplayResolution, frame: u32) {
+    r.window = .None
+    r.changed = .None
+    r.relief.evaluation = .None
     r.trial_scale = -1.0f64
     r.least = -1.0f64
     r.most = -1.0f64
     r.calm = 0u32
     r.restart(frame)
 }
-fn DesktopResolution.configure(mut r: DesktopResolution, compact: bool, frame: u32) {
+pub fn DisplayResolution.configure(mut r: DisplayResolution, compact: bool, frame: u32) {
     if compact != r.compact { r.history.clear() }
+    r.floor = 0.5f64
     r.compact = compact
     r.scale = if compact { 0.73f64 } else { 0.88f64 }
     r.target_ms = 1000.0f64 / if compact { 30.0f64 } else { 60.0f64 }
@@ -342,13 +430,37 @@ fn DesktopResolution.configure(mut r: DesktopResolution, compact: bool, frame: u
     r.ceiling = -1.0f64
     r.stable_windows = 0u32
     r.last_change = 0u32
-    r.relief = DesktopRelief { compact }
+    r.relief = DisplayRelief { compact }
     r.reset(frame)
 }
-fn DesktopResolution.size(r: DesktopResolution) -> [u32; 2] {
+/// Explicit host settings. A mobile canvas can start smaller, keep a
+/// different minimum and maintain its own user-facing history.
+pub fn DisplayResolution.profile(mut r: DisplayResolution, compact: bool, mobile: bool, frame: u32,
+    floor: f64, fixed: f64, retarget: bool) {
+    let budget = r.memory_budget
+    r.configure(compact, frame)
+    r.record = false
+    r.floor = if floor >= 0.46f64 && floor <= 0.95f64 { floor } else if compact { 0.58f64 } else { 0.5f64 }
+    if fixed > 0.0f64 { r.scale = fixed } else if mobile { r.scale = 0.66f64 }
+    if !retarget { r.memory_budget = budget }
+}
+
+/// A host can evaluate the optional shading tiers alone while controlling
+/// its own spatial grid. This uses the same ladder as automatic resolution.
+pub fn DisplayResolution.adjust_relief(mut r: DisplayResolution, compact: bool, clear: bool, reset: bool,
+    timed: bool, at_floor: bool, p90: f64, drops: f64, memory: bool, budget: f64, interval: f64,
+    ratio: f64, demote: u32, promote: u32) {
+    r.relief.evaluation = .None
+    if clear || r.relief.compact != compact { r.relief = DisplayRelief { compact } }
+    if clear || reset || !timed || !at_floor { r.relief.reset_window(); return }
+    let sample = PaceWindow { frame: 0u32, gpu_budget: budget, interval, p90, p50: -1.0f64, pace: -1.0f64, drops, memory }
+    let _ = r.relief.evaluate(sample, ratio, demote, promote)
+}
+
+pub fn DisplayResolution.size(r: DisplayResolution) -> [u32; 2] {
     if r.relief.fewer { pace_fewer(r.full) ?? r.full } else { r.full }
 }
-fn DesktopResolution.fit(mut r: DesktopResolution, full: [u32; 2], automatic: bool) {
+pub fn DisplayResolution.fit(mut r: DisplayResolution, full: [u32; 2], automatic: bool) {
     r.full = full
     r.relief.allowed = automatic && !r.compact && pace_fewer(full) is .Some(_)
     if !r.relief.allowed && r.relief.fewer {
@@ -358,17 +470,19 @@ fn DesktopResolution.fit(mut r: DesktopResolution, full: [u32; 2], automatic: bo
         r.scale = 0.50f64
     }
 }
-fn DesktopResolution.present(mut r: DesktopResolution, frame: u32, interval: f64, refresh: f64) {
+pub fn DisplayResolution.present(mut r: DisplayResolution, frame: u32, interval: f64, refresh: f64) {
     if frame <= r.boundary + 2u32 || !(interval > 0.0f64 && interval < 250.0f64) || refresh > r.target_ms * 1.2f64 { return }
     r.intervals.push(interval)
     if r.intervals.len() > 96u64 { let _ = try r.intervals.remove(0u64) }
 }
-priv fn DesktopResolution.weigh(mut r: DesktopResolution, held: DesktopPaceMemory) -> bool {
-    if held.budget > 0.0f64 { r.memory_budget = held.budget }
-    let least = held.held - held.scalable * (1.0f64 - pace_square(0.50f64 / r.scale))
+priv fn DisplayResolution.weigh(mut r: DisplayResolution, held: DisplayMemory) -> bool {
+    if std.f64.is_finite(held.budget) && held.budget > 0.0f64 { r.memory_budget = held.budget }
+    let least = held.held - held.reclaim - held.scalable * (1.0f64 - pace_square(r.floor / r.scale))
+    r.least_bytes = least
     let room = if r.memory_stuck { 0.95f64 } else { 1.0f64 }
     r.memory_stuck = !r.compact && least > r.memory_budget * room
     let over = held.held > r.memory_budget
+    if !r.record { return over && !r.memory_stuck }
     let row = std.json.object()
     row.push("bytes", interface.j_f64(held.held))
     row.push("budget", interface.j_f64(r.memory_budget))
@@ -378,25 +492,28 @@ priv fn DesktopResolution.weigh(mut r: DesktopResolution, held: DesktopPaceMemor
     r.memory = row.finish()
     over && !r.memory_stuck
 }
-priv fn DesktopResolution.promote_windows(r: DesktopResolution) -> u32 {
+pub fn DisplayResolution.promote_windows(r: DisplayResolution) -> u32 {
     6u32 + std.num.min(3u32, r.oscillations) * 4u32
 }
-priv fn DesktopResolution.change(mut r: DesktopResolution, frame: u32, next: f64, reason: str, saved: Option<f64>) {
-    let info = std.json.object()
-    info.push("from", interface.j_f64(r.scale))
-    info.push("to", interface.j_f64(next))
-    info.push("reason", interface.j_str(reason))
-    if saved is .Some(v) { info.push("saved", interface.j_f64(pace_round(v))) }
-    let change = pace_append(r.last, info.finish())
+priv fn DisplayResolution.change(mut r: DisplayResolution, frame: u32, next: f64, reason: str, saved: Option<f64>) {
+    let ratio: Option<f64> = if saved is .Some(v) { .Some(pace_round(v)) } else { .None }
+    r.changed = .Some(DisplayScaleChange { previous: r.scale, next, reason: reason.clone(), saved: ratio })
+    if r.record {
+        let info = std.json.object()
+        info.push("from", interface.j_f64(r.scale))
+        info.push("to", interface.j_f64(next))
+        info.push("reason", interface.j_str(reason))
+        if ratio is .Some(v) { info.push("saved", interface.j_f64(v)) }
+        pace_note(mut r.history, pace_append(r.last, info.finish()))
+    }
     r.scale = next
     r.last_change = frame
-    pace_note(mut r.history, move change)
     r.restart(frame)
 }
 
 /// A lower scale is useful only if the GPU gets faster. Check two full
 /// independent windows before reversing a change with too little benefit.
-priv fn DesktopResolution.judge(mut r: DesktopResolution, frame: u32, ms: f64, held: DesktopPaceMemory) -> bool {
+priv fn DisplayResolution.judge(mut r: DisplayResolution, frame: u32, ms: f64, held: DisplayMemory) -> bool {
     if r.trial_scale < 0.0f64 { return false }
     let share = pace_square(r.scale / r.trial_scale)
     if share > 0.75f64 { return false }
@@ -411,11 +528,11 @@ priv fn DesktopResolution.judge(mut r: DesktopResolution, frame: u32, ms: f64, h
     r.most = std.num.max(r.most, r.trial_ms)
     r.slow = 0u32
     let growth = held.scalable * (pace_square(back / r.scale) - 1.0f64)
-    if !r.memory_stuck && held.held + growth > r.memory_budget { return true }
+    if !r.memory_stuck && held.held - held.reclaim + growth > r.memory_budget { return true }
     r.change(frame, back, "little gain", .Some(best))
     true
 }
-priv fn DesktopResolution.check_relief(mut r: DesktopResolution, w: PaceWindow) -> bool {
+priv fn DisplayResolution.check_relief(mut r: DisplayResolution, w: PaceWindow) -> bool {
     let fewer = r.relief.fewer
     if r.relief.evaluate(w) is .Some(info) {
         let delta = std.json.object()
@@ -425,7 +542,7 @@ priv fn DesktopResolution.check_relief(mut r: DesktopResolution, w: PaceWindow) 
             delta.push("resolve", pace_json_size(r.size()))
         }
         delta.push("to", interface.j_f64(r.scale))
-        pace_note(mut r.history, pace_append(info, delta.finish()))
+        if r.record { pace_note(mut r.history, pace_append(info, delta.finish())) }
         r.trial_scale = -1.0f64
         r.restart(w.frame)
         return true
@@ -437,7 +554,7 @@ priv fn DesktopResolution.check_relief(mut r: DesktopResolution, w: PaceWindow) 
     }
     false
 }
-fn DesktopResolution.update(mut r: DesktopResolution, frame: u32, held: DesktopPaceMemory, rows: Vec<f32>, timestamps: bool, target_hz: f64) {
+pub fn DisplayResolution.update(mut r: DisplayResolution, frame: u32, held: DisplayMemory, rows: Vec<f32>, timestamps: bool, target_hz: f64) {
     for i in 0u64..(rows.len() / 12u64) {
         let id = rows[i * 12u64]
         let ms = rows[i * 12u64 + 1u64]
@@ -446,9 +563,33 @@ fn DesktopResolution.update(mut r: DesktopResolution, frame: u32, held: DesktopP
             r.seen = id.to_u32()
         }
     }
+    r.evaluate(frame, held, timestamps, target_hz)
+}
+
+/// Retain full timestamp precision when the host provides doubles.
+pub fn DisplayResolution.update_f64(mut r: DisplayResolution, frame: u32, held: DisplayMemory,
+    rows: [f64], timestamps: bool, target_hz: f64, dimensions: [u32; 2]) {
+    r.full = dimensions
+    for i in 0u64..(rows.len() / 12u64) {
+        let id = rows[i * 12u64]
+        let ms = rows[i * 12u64 + 1u64]
+        if id > r.seen.to_f64() && id > r.boundary.to_f64() + 3.0f64 && id <= frame.to_f64() &&
+            id == std.f64.floor(id) && ms > 0.0f64 && std.f64.is_finite(ms) {
+            r.gpu.push(ms)
+            r.seen = id.to_u32()
+        }
+    }
+    r.evaluate(frame, held, timestamps, target_hz)
+}
+
+priv fn DisplayResolution.evaluate(mut r: DisplayResolution, frame: u32, held: DisplayMemory,
+    timestamps: bool, target_hz: f64) {
+    r.window = .None
+    r.changed = .None
+    r.relief.evaluation = .None
     let timed = r.gpu.len() >= 24u64
     let fallback = !timed && r.intervals.len() >= 48u64 && (!timestamps || frame > r.seen + 110u32)
-    let at_floor = r.scale <= 0.500001f64 || r.relief.active()
+    let at_floor = r.scale <= r.floor + 0.000001f64 || r.relief.active()
     let memory = r.weigh(held)
     if !(memory && !at_floor) && !timed && !fallback { return }
     pace_ascending(mut r.gpu)
@@ -464,23 +605,27 @@ fn DesktopResolution.update(mut r: DesktopResolution, frame: u32, held: DesktopP
     let drops = if r.intervals.is_empty() { -1.0f64 } else { dropped.to_f64() / r.intervals.len().to_f64() }
     let pace = if r.intervals.len() < 24u64 { -1.0f64 } else { sum_ms / r.intervals.len().to_f64() }
     let size = r.size()
-    let goal = pace_quantize(std.num.min(1.0f64, pace_round(r.scale + 0.05f64)), size)
+    let goal = pace_quantize(std.num.min(1.0f64, pace_round(r.scale + 0.05f64)), size, r.floor)
     let interval = if target_hz > 0.0f64 && std.f64.is_finite(target_hz) { 1000.0f64 / target_hz } else { r.target_ms }
     let base = std.num.min(r.gpu_budget * 0.65f64, interval * 0.88f64 * pace_square(r.scale / goal))
     let promotion = base * std.num.max(0.72f64, 1.0f64 - r.oscillations.to_f64() * 0.1f64)
     let growth = held.scalable * (pace_square(goal / r.scale) - 1.0f64)
-    let fits = growth == 0.0f64 || r.memory_stuck || held.held + growth <= r.memory_budget
-    let last = std.json.object()
-    last.push("frame", interface.j_u64(frame.to_u64()))
-    last.push("p90", pace_number(p90))
-    last.push("p50", pace_number(p50))
-    last.push("samples", interface.j_u64(r.gpu.len()))
-    last.push("drops", pace_number(drops))
-    last.push("memory", interface.j_bool(memory))
-    last.push("promotionBudget", interface.j_f64(promotion))
-    last.push("headroomRatio", if timed { interface.j_f64((r.gpu_budget - p90) / r.gpu_budget) } else { std.json.Value.Null })
-    last.push("fits", interface.j_bool(fits))
-    r.last = last.finish()
+    let fits = growth == 0.0f64 || r.memory_stuck || held.held - held.reclaim + growth <= r.memory_budget
+    r.window = .Some(DisplayWindow { p90, p50, samples: r.gpu.len(), drops, memory, promotion, fits })
+    r.windows += 1u32
+    if r.record {
+        let last = std.json.object()
+        last.push("frame", interface.j_u64(frame.to_u64()))
+        last.push("p90", pace_number(p90))
+        last.push("p50", pace_number(p50))
+        last.push("samples", interface.j_u64(r.gpu.len()))
+        last.push("drops", pace_number(drops))
+        last.push("memory", interface.j_bool(memory))
+        last.push("promotionBudget", interface.j_f64(promotion))
+        last.push("headroomRatio", if timed { interface.j_f64((r.gpu_budget - p90) / r.gpu_budget) } else { std.json.Value.Null })
+        last.push("fits", interface.j_bool(fits))
+        r.last = last.finish()
+    }
     r.gpu.clear()
     r.intervals.clear()
     let over = if timed { p90 > r.gpu_budget } else { drops > 0.16f64 }
@@ -522,13 +667,13 @@ fn DesktopResolution.update(mut r: DesktopResolution, frame: u32, held: DesktopP
         else if far { std.f64.sqrt(r.gpu_budget * 0.88f64 / p50) }
         else if timed { std.num.min(0.935f64, std.num.max(0.82f64, std.f64.sqrt(r.gpu_budget * 0.88f64 / p90))) }
         else { 0.90f64 }
-        std.num.max(0.50f64, pace_round(r.scale * factor))
+        std.num.max(r.floor, pace_round(r.scale * factor))
     } else { goal }
-    if far && !memory && raw < 0.52f64 { raw = 0.50f64 }
-    let next = pace_quantize(raw, size)
+    if far && !memory && raw < r.floor + 0.02f64 { raw = r.floor }
+    let next = pace_quantize(raw, size, r.floor)
     let difference = std.f64.abs(next - r.scale)
     if difference < 0.000001f64 { return }
-    if !memory && difference < 0.019999f64 && next > 0.500001f64 && next < 0.999999f64 { return }
+    if !memory && difference < 0.019999f64 && next > r.floor + 0.000001f64 && next < 0.999999f64 { return }
     if !memory && size[0] >= 16u32 && size[1] >= 16u32 && pace_grid(size[0], next) == pace_grid(size[0], r.scale) && pace_grid(size[1], next) == pace_grid(size[1], r.scale) { return }
     if next < r.scale && !memory {
         if r.direction == 1i32 { r.oscillations = std.num.min(3u32, r.oscillations + 1u32) }
@@ -551,7 +696,7 @@ fn DesktopResolution.update(mut r: DesktopResolution, frame: u32, held: DesktopP
     let reason = if memory { "memory" } else if !pressure { "headroom" } else if far { "gpu far over" } else if timed { "gpu" } else { "missed frames" }
     r.change(frame, next, reason, .None)
 }
-fn DesktopResolution.report(r: DesktopResolution, fixed: Option<f64>) -> std.json.Value {
+pub fn DisplayResolution.report(r: DisplayResolution, fixed: Option<f64>) -> std.json.Value {
     let row = std.json.object()
     row.push("mode", match fixed { .Some(n) => interface.j_f64(n), .None => interface.j_str("auto") })
     row.push("scale", interface.j_f64(fixed ?? r.scale))
