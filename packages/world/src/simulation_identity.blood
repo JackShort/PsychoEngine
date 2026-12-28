@@ -80,6 +80,50 @@ priv fn GameHash.levels(mut key: GameHash, lv: LevelPlan) {
     } else { key.text("") }
 }
 
+// The level plan names prefab templates. Changing a referenced body or a
+// parent's transform changes projected physics even if no entity text in
+// the initial scene changed. Visit each template once in sorted name order.
+priv fn GameHash.stamp_sources(mut key: GameHash, p: Project, graph: bool) {
+    let .Some(play) = p.game.play else { return }
+    let .Some(plan) = play.levels else { return }
+    if !plan.streamed { return }
+    let .Some(raw) = plan.cells_json else { return }
+    let .Ok(cells) = json_parse(raw) else { return }
+    let .Some(stream) = cells.get_view("stream") else { return }
+    let .Some(.List { items }) = stream.get_view("stamps") else { return }
+    let names = pe_codec.SortedMap.new<bool>()
+    for stamp in items.view_of() {
+        if stamp.get_view("prefab") is .Some(.Str { value }) { let _ = names.insert(value.clone(), true) }
+    }
+    if names.len() == 0u64 { return }
+    key.text("stream-stamps.v1")
+    key.h.update_u64_le(names.len())
+    for name in names.keys_view() {
+        key.text(name)
+        let parts = match p.scene.expand_prefab(name) { .Ok(nodes) => move nodes, .Err(_) => Vec.new<PrefabPart>() }
+        key.h.update_u64_le(parts.len())
+        for part in parts {
+            key.text(part.path)
+            key.text(part.parent ?? "")
+            key.text(part.name)
+            key.strings(part.tags.view_of())
+            // Color changes are cosmetic. A new clip or root motion is not.
+            let issues = Vec.new<Issue>()
+            let entity = part.entity(part.path, part.path, mut issues)
+            key.motion(p, entity)
+            let data = std.json.object()
+            if part.components is .Object { keys, values } {
+                for i in 0u64..keys.len() {
+                    let k = keys[i]
+                    if k == "Visual" || k == "Decal" || k == "Gas" || (!graph && k == "Light") { continue }
+                    data.push(k, values[i].clone())
+                }
+            }
+            key.value(data.finish().encode())
+        }
+    }
+}
+
 priv fn GameHash.controls(mut key: GameHash, c: ControlPlan) {
     key.strings(c.suffixes.view_of())
     key.h.update_u32_le(c.players)
@@ -340,6 +384,7 @@ pub fn Project.simulation_identity(project: Project) -> str {
     if levels {
         key.text(project.game.id)
         key.environment(project.game.environment)
+        key.stamp_sources(project, graph)
     }
     key.flag(project.game.terrain is .Some(_))
     if project.game.terrain is .Some(t) { key.ground(t, project.game.environment.water_y) }

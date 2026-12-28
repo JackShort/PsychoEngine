@@ -124,3 +124,31 @@ test "stream budget rejects unknown, fractional and overflowing fields before na
     let .Ok(parsed) = StreamBudget.parse(value) else { assert false; return }
     assert parsed.navigation_cache_kib == 512u32 && parsed.max_live == 25u32 && parsed.loads_per_tick == 3u32
 }
+
+priv fn stamp_walk_fixture(width: str, paint: str, extra: str) -> Project {
+    let game = CACHE_GAME.replace(r#""budget":{"maxLive""#,
+        r#""stamps":[{"id":"block","prefab":"crate","count":2,"seed":4,"margin":2,"spacing":3,"yaw":true}],"budget":{"maxLive""#)
+    let scene = CACHE_SCENE.replace(r#""entities":["#, r#""prefabs":{
+        "crate":{"Transform":{"translation":[0,0.5,0]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[WIDTH,0.5,0.5]}},
+        "Visual":{"kind":"box","size":[1,1,1],"color":"PAINT"}}EXTRA},"entities":["#)
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene.replace("WIDTH", width).replace("PAINT", paint).replace("EXTRA", extra))
+    let _ = texts.scripts.insert("game", CACHE_SCRIPT.clone())
+    let Reading { project, issues, .. } = read_project_playable(texts)
+    assert issues.is_empty()
+    move project
+}
+
+test "PEWALK04 refuses the old archive when a referenced stamp changes collision" {
+    let a = stamp_walk_fixture("0.5", "#A07040", "")
+    let b = stamp_walk_fixture("0.5", "#FF00FF", r#","unused":{"Body":{"kind":"static"}}"#)
+    let c = stamp_walk_fixture("1.6", "#FF00FF", r#","unused":{"Body":{"kind":"static"}}"#)
+    let .Ok(.Some(first)) = a.bake_navigation() else { assert false; return }
+    let .Ok(.Some(second)) = c.bake_navigation() else { assert false; return }
+    assert !first.view_of()[136u64..].eq(second.view_of()[136u64..])
+    assert a.simulation_identity() == b.simulation_identity()
+    let .Ok(run) = cache_run(c) else { assert false; return }
+    assert run.install_navigation(first.view_of()) == 0u64
+    assert run.install_navigation(second.view_of()) == 3u64
+    assert a.simulation_identity() != c.simulation_identity()
+}
