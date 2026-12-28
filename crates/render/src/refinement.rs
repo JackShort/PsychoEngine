@@ -610,6 +610,21 @@ fn pose(records:&[Record],bones:&[Posed],roots:u32,joints:&[Mat4],out:&mut Vec<R
     Some(floor)
 }
 
+/// Scenery stores plain u32 indices. Only the packed visual stream
+/// represents a whole triangle with a single source word.
+fn index_span(prototype:bool,first:u32,words:u32)->(u32,u32){
+    if prototype{(first,words)}else{(first*3,words*3)}
+}
+
+#[test]
+fn diagnostic_spans_count_plain_and_packed_page_indices_once(){
+    // A small prototype detail page near the end of the scenery buffer.
+    let (at,n)=index_span(true,557304,22620);
+    assert_eq!(at..at+n,557304..579924);
+    // The packed visual path still addresses three indices per word.
+    assert_eq!(index_span(false,185768,7540),(at,n));
+}
+
 impl Cuts{
     /// `budget` is the profile's shared output in indices; see `Sizing::output`.
     /// `reserved` are groups that live cells place later, see `follow`.
@@ -682,13 +697,13 @@ impl Cuts{
         Ok(Some(out))
     }
     /// Publish a page after its vertex and index writes are queued.
-    /// `length` is the number of indices its allocation holds.
-    /// `first` is where the words of its triangles start. Here they count as
-    /// three indices each, which keeps them apart from the plain ones before.
-    pub fn install(&mut self,q:&Queue,page:u32,first:u32,triangles:u32){
+    /// The GPU addresses each source in its native words. CPU replay and
+    /// validation count individual indices for both kinds of geometry.
+    pub fn install(&mut self,q:&Queue,page:u32,first:u32,words:u32){
         if !self.pages.contains(&page){return}
-        self.offsets[page as usize]=[first*3,1];
-        self.extent[page as usize]=triangles*3;
+        let (start,length)=index_span(self.prototype,first,words);
+        self.offsets[page as usize]=[start,1];
+        self.extent[page as usize]=length;
         self.version+=1;
         self.kept.lose(q,&self.addresses,page);
         q.write_buffer(&self.addresses,u64::from(page)*8,bytemuck::cast_slice(&[first,1u32]));
