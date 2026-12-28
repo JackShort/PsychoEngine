@@ -496,7 +496,7 @@ def package(out, source, binary, resources, licenses, target, version, *, deskto
                 libraries = receipt.get("dylibs", {})
                 require(isinstance(libraries, dict) and libraries, "Missing player library receipts")
                 for name, digest in libraries.items():
-                    require(re.fullmatch(r"lib(?:SDL3|crypto|ssl)(?:\.[0-9]+)*\.dylib", name),
+                    require(re.fullmatch(r"lib(?:SDL3|crypto|ssl|brotli(?:dec|enc|common))(?:\.[0-9]+)*\.dylib", name),
                             "Unreviewed player library")
                     lib = safe_source(desktop_player.parent, name)
                     require(sha(lib) == digest, f"Modified player library {name}")

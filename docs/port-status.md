@@ -92,7 +92,7 @@ All of them wait for row 2, and those that draw wait for row 22.
 | # | System | State | What is there | What is not | Done when |
 | --- | --- | --- | --- | --- | --- |
 | 34 | Player or tool with chosen plugins | Parts | For `desktop`, a workspace with a program, copies of the packages that it needs and the plugins, also one from outside of the engine (`targets/pe/src/custom_player.blood`). `--compile` builds it. It names its plugins and starts them on a project. | Playing: it opens no window and has no tick with plugins (row 2). For `web` and `pe` only a manifest and a list are written. Long paths on Windows. | `python3 tests/e2e/custom_player.py`. The built player starts and `pe plugins list` of the built tool names only the chosen ones. |
-| 35 | Releases, installing, updates | Missing | Versions, pins and going back for an installed copy. | A release. The scripts call `cargo` and read a `Cargo.toml` that this branch no longer has (`scripts/release/driver.py:154`, `scripts/tasks.py:80`). | `python3 tests/e2e/distribution.py` on an installed release. |
+| 35 | Releases, installing, updates | Parts | Versions, pins and going back for an installed copy. Local Apple silicon player and authoring builds package and verify the linked OpenSSL major and Brotli closure. Tested with SDL 3.4.22, OpenSSL 3 and Brotli 1.2 using `scripts/native.sh` and `--headless --self-test`. OpenSSL 4 resolution has a fixture only. | A release. The scripts call `cargo` and read a `Cargo.toml` that this branch no longer has (`scripts/release/driver.py:154`, `scripts/tasks.py:80`). | `python3 tests/e2e/distribution.py` on an installed release. |
 
 ## Tests that prove less than their name
 

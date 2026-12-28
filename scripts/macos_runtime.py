@@ -15,8 +15,13 @@ import tempfile
 # its libraries installed, so no Homebrew path has to survive either launch.
 APP_LIBS = {
     "libSDL3": "sdl3",
-    "libssl": "openssl@4",
-    "libcrypto": "openssl@4",
+    # Match the ABI actually selected by the host linker. Never substitute
+    # one major for the other when collecting an already linked executable.
+    "libssl": {"3": "openssl@3", "4": "openssl@4"},
+    "libcrypto": {"3": "openssl@3", "4": "openssl@4"},
+    "libbrotlidec": "brotli",
+    "libbrotlienc": "brotli",
+    "libbrotlicommon": "brotli",
 }
 COMPILER_LIBS = {
     "libclang-cpp": "llvm@22",
@@ -57,7 +62,13 @@ def _dependency(name, approved):
     match = re.fullmatch(r"(lib[A-Za-z0-9+-]+)(?:\.[0-9]+)*\.dylib", leaf)
     if not match or match[1] not in approved:
         raise ValueError(f"Unreviewed native dependency {name}")
-    base = prefix(approved[match[1]]) / "lib"
+    package = approved[match[1]]
+    if isinstance(package, dict):
+        major = leaf.split(".")[1]
+        if major not in package:
+            raise ValueError(f"Unreviewed native ABI {name}")
+        package = package[major]
+    base = prefix(package) / "lib"
     candidate = base / leaf
     if not candidate.is_file() or not candidate.resolve().is_relative_to(base.resolve()):
         raise ValueError(f"Expected {leaf} under {base}")
