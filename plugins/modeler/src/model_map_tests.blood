@@ -39,6 +39,47 @@ test "model_mapped_level separates imported paint and emission with equal packet
     let .Some(own)=checked.model.pieces[0].level_materials[0] else {assert false;return}
     assert own.texture==.Some(2u32) && own.emissive_map==.Some(3u32)
     let high=mesh_set_from_model_file(checked,0,true)
-    let (kept,next)=level_original_maps(high)?
+    let (kept,next)=level_original_maps(mut high)?
     assert next==2u32 && kept.len()==2 && kept[0]==file.maps[0] && kept[1]==file.maps[1]
+}
+
+test "model_mapped_level compacts sparse handles and rebakes two independent emissive levels" {
+    let lab=ModelerLab.new()
+    let first=cube_mesh_args_json("sparse",0.5,"[]").replace("2,3,7,2,7,6,1,2,6,1,6,5,3,0,4,3,4,7","3,7,6,3,6,2,1,2,6,1,6,5,0,4,7,0,7,3")
+    let made=lab.call_json("model.mesh",first)
+    let .Some(bytes)=lab.blobs.get_cloned("${j_str(made,"digest")}.model") else {assert false;return}
+    let file=art.ModelFile.read(bytes)?
+    let spare=map_source([11u8,134u8,85u8])?
+    let red=map_source([238u8,0u8,0u8])?
+    let green=map_source([0u8,247u8,0u8])?
+    file.maps=[spare.clone(),red.clone(),spare.clone(),green.clone(),spare.clone()]
+    file.model.pieces[0].material=art.Finish{texture:.Some(1u32),emissive_map:.Some(3u32),glow:[1.0f32;3]}
+    let a=LevelWant{triangles:.Some(10),maps:.Some(512),shell:.Some(false)}
+    let b=LevelWant{triangles:.Some(8),maps:.Some(512),shell:.Some(false)}
+    for pass in 0..2 {
+        let set=mesh_set_from_model_file(file,0,true)
+        let result=cook_layers("sparse",set,[a.clone(),b.clone()])?
+        let cooked=art.ModelFile.read(result.bytes)?
+        assert cooked.maps.len()==6 && cooked.maps[0]==red && cooked.maps[1]==green
+        let p=cooked.model.pieces[0]
+        assert p.material.texture==.Some(0u32) && p.material.emissive_map==.Some(1u32)
+        assert p.level_materials.len()==2
+        for i in 0u64..2u64 {
+            let .Some(f)=p.level_materials[i] else {assert false;return}
+            let slot=(i.to_u32()+1u32)*2u32
+            assert f.texture==.Some(slot) && f.emissive_map==.Some(slot+1u32)
+            let level=mesh_set_from_model_file(cooked,i+1,true)
+            assert level.baked && level.pieces[0].finish is .Some(actual) && actual.texture==f.texture && actual.emissive_map==f.emissive_map
+        }
+        file=move cooked
+    }
+    let all=mesh_set_from_model_file(file,0,true)
+    all.maps=[spare.clone(),red,spare.clone(),green,spare.clone(),spare.clone(),spare.clone(),spare]
+    all.pieces[0].finish=.Some(art.Finish{texture:.Some(1u32),emissive_map:.Some(3u32),relief_map:.Some(4u32),
+        layer_map:.Some(5u32),compressed_map:.Some(6u32),stretched_map:.Some(7u32)})
+    let (kept,next)=level_original_maps(mut all)?
+    assert kept.len()==6 && next==6u32
+    let .Some(f)=all.pieces[0].finish else {assert false;return}
+    assert f.texture==.Some(0u32) && f.emissive_map==.Some(1u32) && f.relief_map==.Some(2u32)
+    assert f.layer_map==.Some(3u32) && f.compressed_map==.Some(4u32) && f.stretched_map==.Some(5u32)
 }
