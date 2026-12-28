@@ -1183,7 +1183,7 @@ pub fn preset_ir_impulse(name: str) -> Vec<f32> {
 
 /// Pre-allocated runtime DSP processor node (zero heap allocation inside `step`).
 priv enum DspNode {
-    Sample { clip_idx: u64, start: u64, end: u64, looping: bool, pos: f64, done: bool, rate: DspLane }
+    Sample { clip_idx: u64, head: u64, start: u64, end: u64, looping: bool, pos: f64, done: bool, rate: DspLane }
     Osc { wave: Wave, phase: f64, hz: DspLane, depth: DspLane }
     Noise { state: u32, color: NoiseColor, mem: [f32; 3] }
     Gain { gain: DspLane, pan: DspLane }
@@ -1201,6 +1201,20 @@ priv enum DspNode {
 pub struct VoiceDsp {
     nodes: Vec<DspNode>
     slots: Vec<[f32; 2]>
+    heads: Vec<StreamPlayhead>
+}
+
+/// Each sample node owns its own read position and two-block cache. Graph nodes
+/// can seek, loop or play at different pitches against the same compressed file.
+priv fn read_graph_frame(c: Clip, frame: u64, mut heads: Vec<StreamPlayhead>, index: u64) -> [f32; 2] {
+    if frame >= c.frames { return [0.0f32; 2] }
+    if c.stream is .Some(info) {
+        if index >= heads.len() { return [0.0f32; 2] }
+        return heads[index].at(info, frame)
+    }
+    let base = frame * c.channels
+    let l = c.data[base]
+    [l, if c.channels == 1u64 { l } else { c.data[base + 1u64] }]
 }
 
 priv fn find_sample_idx(names: [str], target: str) -> Option<u64> {
@@ -1211,6 +1225,7 @@ priv fn find_sample_idx(names: [str], target: str) -> Option<u64> {
 pub fn VoiceDsp.new(plan: GraphPlan, sample_names: [str], clips: [Clip]) -> Result<VoiceDsp, str> {
     let count = plan.order.len()
     let nodes = Vec.with_capacity<DspNode>(count)
+    let heads = Vec.new<StreamPlayhead>()
     for s in 0u64..count {
         let gnode = plan.nodes[plan.order[s]]
         let proc = match gnode.op {
@@ -1222,7 +1237,11 @@ pub fn VoiceDsp.new(plan: GraphPlan, sample_names: [str], clips: [Clip]) -> Resu
                 let st = start.to_u64()
                 let en = match end { .Some(e) => if e.to_u64() < clip_frames { e.to_u64() } else { clip_frames }, .None => clip_frames }
                 let clamped_st = if st < en { st } else { en }
-                DspNode.Sample { clip_idx: idx, start: clamped_st, end: en, looping, pos: clamped_st.to_f64(), done: clamped_st >= en, rate: DspLane.from_control(rate) }
+                let head = heads.len()
+                if idx < clips.len() && clips[idx].stream is .Some(info) {
+                    heads.push(StreamPlayhead.new(idx, info))
+                }
+                DspNode.Sample { clip_idx: idx, head, start: clamped_st, end: en, looping, pos: clamped_st.to_f64(), done: clamped_st >= en, rate: DspLane.from_control(rate) }
             }
             .Oscillator { wave, hz, phase, depth, .. } => {
                 let p0 = phase.to_f64() - std.f64.floor(phase.to_f64())
@@ -1253,11 +1272,12 @@ pub fn VoiceDsp.new(plan: GraphPlan, sample_names: [str], clips: [Clip]) -> Resu
                         let c = clips[idx]
                         let max_f = if c.frames < 192000u64 { c.frames } else { 192000u64 }
                         let ir_stereo = Vec.with_capacity<f32>(max_f * 2u64)
+                        let ir_heads = Vec.new<StreamPlayhead>()
+                        if c.stream is .Some(info) { ir_heads.push(StreamPlayhead.new(idx, info)) }
                         for f in 0u64..max_f {
-                            let l = c.data[f * c.channels]
-                            let r = if c.channels == 1u64 { l } else { c.data[f * c.channels + 1u64] }
-                            ir_stereo.push(l)
-                            ir_stereo.push(r)
+                            let frame = read_graph_frame(c, f, mut ir_heads, 0u64)
+                            ir_stereo.push(frame[0u64])
+                            ir_stereo.push(frame[1u64])
                         }
                         let sc = room_scale(ir_stereo.view_of(), 2u64, GRAPH_HZ)
                         conv = .Some(Room.new(ir_stereo.view_of(), 2u64, sc))
@@ -1277,7 +1297,7 @@ pub fn VoiceDsp.new(plan: GraphPlan, sample_names: [str], clips: [Clip]) -> Resu
         }
         nodes.push(move proc)
     }
-    .Ok(VoiceDsp { nodes: move nodes, slots: Vec.filled<[f32; 2]>(count, [0.0f32; 2]) })
+    .Ok(VoiceDsp { nodes: move nodes, heads: move heads, slots: Vec.filled<[f32; 2]>(count, [0.0f32; 2]) })
 }
 
 /// Evaluates one stereo 48 kHz sample through the compiled graph.
@@ -1298,7 +1318,7 @@ pub fn VoiceDsp.frame(
         let v: [f32; 2] = [0.0f32; 2]
         let node = std.mem.replace(mut dsp.nodes[s], DspNode.Mix)
         let next_node = match move node {
-            .Sample { clip_idx, start, end, looping, pos, done, rate } => {
+            .Sample { clip_idx, head, start, end, looping, pos, done, rate } => {
                 let p_cur = pos
                 let is_done = done
                 let r_lane = move rate
@@ -1317,23 +1337,15 @@ pub fn VoiceDsp.frame(
                             let j = p_cur.to_u64()
                             let t = (p_cur - j.to_f64()).to_f32()
                             let k = if j + 1u64 < end { j + 1u64 } else if looping { start } else { j }
-                            let l0 = c.data[j * c.channels]
-                            let l1 = c.data[k * c.channels]
-                            let l = l0 + t * (l1 - l0)
-                            let r = if c.channels == 1u64 {
-                                l
-                            } else {
-                                let r0 = c.data[j * c.channels + 1u64]
-                                let r1 = c.data[k * c.channels + 1u64]
-                                r0 + t * (r1 - r0)
-                            }
-                            v = [l, r]
+                            let a = read_graph_frame(c, j, mut dsp.heads, head)
+                            let b = read_graph_frame(c, k, mut dsp.heads, head)
+                            v = [a[0u64] + t * (b[0u64] - a[0u64]), a[1u64] + t * (b[1u64] - a[1u64])]
                             let r_val = r_lane.at(i, params)
                             p_cur += r_val.to_f64() * pitch.to_f64() * c.rate / GRAPH_HZ.to_f64()
                         }
                     }
                 }
-                DspNode.Sample { clip_idx, start, end, looping, pos: p_cur, done: is_done, rate: move r_lane }
+                DspNode.Sample { clip_idx, head, start, end, looping, pos: p_cur, done: is_done, rate: move r_lane }
             }
             .Osc { wave, phase, hz, depth } => {
                 let ph = phase

@@ -614,7 +614,7 @@ priv fn decode_flac_residual(mut r: FlacBitReader, bytes: [u8], mut out: Vec<i32
     .Ok(())
 }
 
-priv fn decode_flac_subframe(mut r: FlacBitReader, bytes: [u8], n: u64, bps_in: u32) -> Result<Vec<i32>, str> {
+priv fn decode_flac_subframe(mut r: FlacBitReader, bytes: [u8], n: u64, bps_in: u32, mut out: Vec<i32>) -> Result<(), str> {
     let bps = bps_in
     let header = r.read_u32(bytes, 8u32)?
     if (header & 0x80u32) != 0u32 { return .Err("invalid FLAC subframe padding bit") }
@@ -625,7 +625,8 @@ priv fn decode_flac_subframe(mut r: FlacBitReader, bytes: [u8], n: u64, bps_in: 
         if wasted >= bps { return .Err("invalid FLAC wasted bits") }
         bps -= wasted
     }
-    let out = Vec.filled<i32>(n, 0i32)
+    out.clear()
+    for _ in 0u64..n { out.push(0i32) }
     if kind == 0u32 {
         let val = r.read_signed(bytes, bps)?
         for i in 0u64..n { out[i] = val }
@@ -676,14 +677,14 @@ priv fn decode_flac_subframe(mut r: FlacBitReader, bytes: [u8], n: u64, bps_in: 
     if wasted > 0u32 {
         for i in 0u64..n { out[i] = (out[i].to_i64() << wasted.to_i64()).to_i32() }
     }
-    .Ok(move out)
+    .Ok(())
 }
 
 priv fn clamp_i16(v: i32) -> i16 {
     if v < -32768i32 { -32768i16 } else if v > 32767i32 { 32767i16 } else { v.to_i16() }
 }
 
-priv fn decode_flac_frame_bytes(frame: [u8], info: BankStreamInfo, want_frames: u64, mut out: Vec<i16>) -> Result<(), str> {
+priv fn decode_flac_frame_bytes(frame: [u8], info: BankStreamInfo, want_frames: u64, mut out: Vec<i16>, mut ch0: Vec<i32>, mut ch1: Vec<i32>) -> Result<(), str> {
     let bs_code = frame[2u64] >> 4u8
     let sr_code = frame[2u64] & 0x0fu8
     let ch_assign = frame[3u64] >> 4u8
@@ -712,11 +713,9 @@ priv fn decode_flac_frame_bytes(frame: [u8], info: BankStreamInfo, want_frames: 
     let payload = frame[pos..(frame.len() - 2u64)]
     let reader = FlacBitReader { byte: 0u64, bit: 0u8 }
     let n = info.channels
-    let ch0 = decode_flac_subframe(mut reader, payload, block_size, if ch_assign == 9u8 { 17u32 } else { 16u32 })?
-    let ch1 = if n == 2u64 {
-        decode_flac_subframe(mut reader, payload, block_size, if ch_assign == 8u8 || ch_assign == 10u8 { 17u32 } else { 16u32 })?
-    } else {
-        Vec.new<i32>()
+    decode_flac_subframe(mut reader, payload, block_size, if ch_assign == 9u8 { 17u32 } else { 16u32 }, mut ch0)?
+    if n == 2u64 {
+        decode_flac_subframe(mut reader, payload, block_size, if ch_assign == 8u8 || ch_assign == 10u8 { 17u32 } else { 16u32 }, mut ch1)?
     }
     out.clear()
     if n == 1u64 {
@@ -786,6 +785,16 @@ priv fn decode_adpcm_asset_block(a: BankStreamAsset, block_idx: u32, want_frames
 }
 
 pub fn BankStreamAsset.decode_block(a: BankStreamAsset, block_idx: u32, mut out: Vec<i16>) -> Result<(), str> {
+    let left = Vec.new<i32>()
+    let right = Vec.new<i32>()
+    a.decode_into(block_idx, mut out, mut left, mut right)
+}
+
+/// Reuses channel workspaces owned by a live mixer playhead. An indexed FLAC frame
+/// can be decoded independently on a seek or a loop across block boundaries.
+pub fn BankStreamAsset.decode_into(
+    a: BankStreamAsset, block_idx: u32, mut out: Vec<i16>, mut left: Vec<i32>, mut right: Vec<i32>
+) -> Result<(), str> {
     let blocks = a.info.blocks()
     if block_idx.to_u64() >= blocks { return .Err("stream block index out of range") }
     let want = a.block_len(block_idx)
@@ -795,7 +804,7 @@ pub fn BankStreamAsset.decode_block(a: BankStreamAsset, block_idx: u32, mut out:
             let i = block_idx.to_u64()
             let s = a.offsets[i].to_u64()
             let e = a.offsets[i + 1u64].to_u64()
-            decode_flac_frame_bytes(a.data.view_of()[s..e], a.info, want, mut out)
+            decode_flac_frame_bytes(a.data.view_of()[s..e], a.info, want, mut out, mut left, mut right)
         }
     }
 }
@@ -931,6 +940,21 @@ pub fn PcmAsset.decode(src: [u8]) -> Result<PcmAsset, str> {
         peak: peak_u.to_f32() * (1.0f32 / 32768.0f32)
         backing: PcmBacking.Pcm16 { data: move copy }
     })
+}
+
+/// Carries an already validated graph-bank sample into the live mixer without
+/// parsing the container a second time or expanding compressed audio to PCM.
+pub fn PcmAsset.mixer_clip(p: PcmAsset) -> Clip {
+    match p.backing {
+        .Stream { asset } => Clip.from_stream(StreamInfo.from_index(asset.clone_asset()))
+        .Pcm16 { data } => {
+            let samples = Vec.with_capacity<f32>(p.frames.to_u64() * p.channels.to_u64())
+            for i in 0u64..(data.len() / 2u64) {
+                samples.push(le_i16(data.view_of(), i * 2u64).to_f32() * (1.0f32 / 32768.0f32))
+            }
+            Clip { rate: p.hz.to_f64(), channels: p.channels.to_u64(), frames: p.frames.to_u64(), data: move samples }
+        }
+    }
 }
 
 pub fn PcmAsset.decode_all(p: PcmAsset, max_frames: u64) -> Result<Vec<[f32; 2]>, str> {

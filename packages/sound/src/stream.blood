@@ -677,12 +677,13 @@ pub fn SoundBank.new(config_json: str) -> Result<SoundBank, str> {
     })
 }
 
-/// Binds a project WAV or cooked IMA-ADPCM recording by ID for `sample` / `ir.file` nodes.
+/// Binds PCM, cooked IMA-ADPCM or FLAC by ID for `sample` and `ir.file` nodes.
 pub fn SoundBank.bind_sample(mut b: SoundBank, id: str, bytes: [u8]) -> Result<(), str> {
-    let clip = decode_audio_file(bytes, 0u64, 0u64)?
-    let copy_data = Vec.with_capacity<f32>(clip.data.len())
-    for i in 0u64..clip.data.len() { copy_data.push(clip.data[i]) }
-    let stream_clip = Clip { channels: clip.channels, rate: clip.rate, frames: clip.frames, data: move copy_data }
+    let clip = match parse_recording_stream(bytes)? {
+        .Some(info) => Clip.from_stream(move info)
+        .None => decode_audio_file(bytes, 0u64, 0u64)?
+    }
+    let stream_clip = clip.clone_sample()
     b.stream.apply(StreamOp.BindSample { name: id.clone(), clip: move stream_clip })
     for i in 0u64..b.sample_names.len() {
         if b.sample_names[i] == id {
@@ -827,10 +828,7 @@ pub fn SoundBank.mix(mut b: SoundBank, request_json: str) -> Result<BankMixResul
     })
     for i in 0u64..b.plans.len() { m.stream.apply(StreamOp.RegisterGraph { plan: b.plans[i].clone_plan() }) }
     for i in 0u64..b.sample_names.len() {
-        let sc = b.sample_clips[i]
-        let copy = Vec.with_capacity<f32>(sc.data.len())
-        for k in 0u64..sc.data.len() { copy.push(sc.data[k]) }
-        m.stream.apply(StreamOp.BindSample { name: b.sample_names[i].clone(), clip: Clip { channels: sc.channels, rate: sc.rate, frames: sc.frames, data: move copy } })
+        m.stream.apply(StreamOp.BindSample { name: b.sample_names[i].clone(), clip: b.sample_clips[i].clone_sample() })
     }
 
     // Pre-bake all finite graphs into Mixer.clips so they can be played at any scheduled sample.

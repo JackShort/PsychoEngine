@@ -538,3 +538,74 @@ test "audio_budget_inspect_and_sound_timeline_snapshot_roundtrip" {
     }
     std.test.assert_eq("restored inspect matches", tl2.inspect_json(sb, 10u32), end_inspect)
 }
+
+test "live mixer streams indexed FLAC for direct cues, finite graph bakes and looping samples" {
+    let bytes = hex_to_bytes(AREA6_FLAC_HEX)
+    let audio = "{\"reverb\":0,\"cues\":{\"direct\":{\"file\":\"clip\"}},\"graphs\":{\"hit\":{\"duration\":0.06,\"nodes\":[{\"id\":\"take\",\"type\":\"sample\",\"file\":\"clip\",\"start\":470,\"end\":1100,\"loop\":true}]},\"bed\":{\"continuous\":true,\"nodes\":[{\"id\":\"take\",\"type\":\"sample\",\"file\":\"clip\",\"start\":935,\"end\":1180,\"loop\":true}]}}}"
+    let s = stage(audio)
+    let .Ok(rec) = s.c.load_file("clip", bytes.view_of()) else { assert false; return }
+    assert rec.is_stream && rec.frames == 1200u64
+    assert s.c.loaded_streams.len() == 1u64
+    assert s.c.loaded_streams[0u64].1.codec == .Flac
+    assert s.c.loaded_streams[0u64].1.encoded_bytes == bytes.len()
+    let _ = s.m.obey(mut s.c.orders)
+    assert s.m.adpcm_streams.len() == 1u64 && s.m.clips.len() == 1u64
+    let stream = s.m.adpcm_streams[0u64]
+    let head = StreamPlayhead.new(0u64, stream)
+    let .Ok(source) = PcmAsset.decode(bytes.view_of()) else { assert false; return }
+    let .Ok(pcm) = source.decode_all(rec.frames) else { assert false; return }
+    // Last partial block, a backwards seek, repeated cross-block interpolation and a loop.
+    for f in [1199u64, 0u64, 511u64, 512u64, 511u64, 1024u64, 1179u64, 935u64] {
+        let got = head.at(stream, f)
+        assert got[0u64] == pcm[f][0u64] && got[1u64] == pcm[f][1u64]
+    }
+    assert decode_audio_file(bytes.view_of(), 8u64, 0u64) is .Err(_)
+    let .Ok(full) = decode_audio_file(bytes.view_of(), 0u64, 0u64) else { assert false; return }
+    assert full.frames == rec.frames && full.data.len() == full.channels * full.frames
+    assert s.c.load_file("bad", bytes.view_of()[0u64..32u64]) is .Err(_)
+    s.scene(.Playing, 0u32, 800u64)
+    let scene = SoundScene.new()
+    for t in 1u32..37u32 {
+        let news = Vec.new<SoundNews>()
+        if t == 1u32 { cue_news(mut news, t.to_i64(), "{\"cue\":\"direct\"}") }
+        if t == 12u32 { cue_news(mut news, t.to_i64(), "{\"cue\":\"hit\"}") }
+        if t == 24u32 { cue_news(mut news, t.to_i64(), "{\"cue\":\"bed\",\"instance\":\"a\"}") }
+        s.step(t, scene, news.view_of())
+    }
+    assert s.m.stream.active_count() == 1u64
+    for start in [1u64, 12u64, 24u64] {
+        let mut_energy = 0.0f64
+        for i in (start * 1600u64)..((start + 10u64) * 1600u64) {
+            let v = s.out[i].to_f64()
+            mut_energy += v * v
+        }
+        assert mut_energy > 0.001f64
+    }
+}
+
+test "live mixer binds spatial one-shots from a cooked IMA recording without a continuous graph" {
+    let pcm = Vec.new<i16>()
+    for i in 0u64..4100u64 { pcm.push(if (i % 100u64) < 50u64 { 4000i16 } else { -4000i16 }) }
+    let (bytes, _) = encode_adpcm_stream(48000u32, 1u64, pcm.view_of())
+    let audio = "{\"graphs\":{\"hit\":{\"duration\":0.1,\"nodes\":[{\"id\":\"take\",\"type\":\"sample\",\"file\":\"clip\",\"loop\":true}]}},\"graphMix\":{\"spatial\":{\"panning\":\"pan\"}}}"
+    let s = stage(audio)
+    let .Ok(rec) = s.c.load_file("clip", bytes.view_of()) else { assert false; return }
+    assert rec.is_stream && s.c.loaded_streams[0u64].1.codec == .ImaAdpcm
+    s.scene(.Playing, 0u32, 800u64)
+    let scene = seen_from(0.0f64)
+    for t in 1u32..12u32 {
+        let news = Vec.new<SoundNews>()
+        if t == 1u32 { cue_news(mut news, t.to_i64(), "{\"cue\":\"hit\",\"at\":[-3,1.5,-2]}") }
+        s.step(t, scene, news.view_of())
+    }
+    assert s.c.history.len() == 1u64 && s.c.history[0u64].placed
+    let left = 0.0f64
+    let right = 0.0f64
+    for i in 0u64..(s.out.len() / 2u64) {
+        let l = s.out[2u64*i].to_f64()
+        let r = s.out[2u64*i + 1u64].to_f64()
+        left += l * l
+        right += r * r
+    }
+    assert left > 0.001f64 && left > right
+}

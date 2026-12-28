@@ -230,7 +230,7 @@ pub fn decode_pcm(bytes: [u8], max_bytes: u64, max_seconds: u64) -> Result<Clip,
     .Ok(Clip { channels, rate: rate.to_f64(), frames, data: move data })
 }
 
-/// Validated cooked IMA-ADPCM (`0x11`) stream container (`crates/desktop/src/audio/streamed.rs`).
+/// Validated project recording. FLAC uses the same frame index and decoder as GraphBank.
 pub struct StreamInfo {
     pub channels: u64
     pub rate: f64
@@ -241,14 +241,45 @@ pub struct StreamInfo {
     pub data_offset: u64
     pub window: u64
     pub bytes: Vec<u8>
+    pub codec: BankStreamCodec = .ImaAdpcm
+    pub encoded_bytes: u64 = 0u64
+    indexed: Option<BankStreamAsset> = .None
+}
+
+/// Conductor metadata and playhead sizes do not require a second copy of the asset.
+pub fn StreamInfo.description(s: StreamInfo) -> StreamInfo {
+    StreamInfo {
+        channels: s.channels, rate: s.rate, frames: s.frames, block_frames: s.block_frames
+        block_align: s.block_align, blocks: s.blocks, data_offset: s.data_offset, window: s.window
+        codec: s.codec, encoded_bytes: s.encoded_bytes, bytes: Vec.new<u8>()
+    }
 }
 
 pub fn StreamInfo.clone_info(s: StreamInfo) -> StreamInfo {
-    let copy = Vec.with_capacity<u8>(s.bytes.len())
-    for i in 0u64..s.bytes.len() { copy.push(s.bytes[i]) }
+    let copy = s.description()
+    if s.indexed is .Some(asset) {
+        copy.indexed = .Some(asset.clone_asset())
+    } else {
+        copy.bytes = Vec.with_capacity<u8>(s.bytes.len())
+        for i in 0u64..s.bytes.len() { copy.bytes.push(s.bytes[i]) }
+    }
+    copy
+}
+
+/// Asset suffixes are historical. Inspect the bytes before choosing the container.
+pub fn parse_recording_stream(bytes: [u8]) -> Result<Option<StreamInfo>, str> {
+    if !match_tag(bytes, 0u64, b"fLaC") { return parse_adpcm_stream(bytes) }
+    let .Some(asset) = parse_stream_asset(bytes)? else { return .Err("invalid FLAC stream") }
+    .Ok(.Some(StreamInfo.from_index(move asset)))
+}
+
+pub fn StreamInfo.from_index(move asset: BankStreamAsset) -> StreamInfo {
+    let info = asset.info
+    let win = if info.frames < info.rate * STREAM_WINDOW_SECONDS { info.frames } else { info.rate * STREAM_WINDOW_SECONDS }
     StreamInfo {
-        channels: s.channels, rate: s.rate, frames: s.frames, block_frames: s.block_frames
-        block_align: s.block_align, blocks: s.blocks, data_offset: s.data_offset, window: s.window, bytes: move copy
+        channels: info.channels, rate: info.rate.to_f64(), frames: info.frames, block_frames: info.block_frames
+        block_align: 0u64, blocks: info.blocks(), data_offset: 0u64, window: win * info.channels * 4u64
+        bytes: Vec.new<u8>(), codec: info.codec, encoded_bytes: asset.data.len(), indexed: .Some(move asset)
     }
 }
 
@@ -306,14 +337,15 @@ pub fn parse_adpcm_stream(bytes: [u8]) -> Result<Option<StreamInfo>, str> {
     for i in 0u64..bytes.len() { copy.push(bytes[i]) }
     .Ok(.Some(StreamInfo {
         channels, rate: rate.to_f64(), frames, block_frames: ADPCM_BLOCK, block_align, blocks
-        data_offset: ADPCM_HEADER, window, bytes: move copy
+        data_offset: ADPCM_HEADER, window, bytes: move copy, encoded_bytes: bytes.len()
     }))
 }
 
-/// Decodes one IMA-ADPCM block into interleaved `i16` samples (`out` is cleared and filled).
-/// Performs ZERO heap allocations when `out` already has capacity `>= block_frames * channels`.
+/// Decodes one independently seekable block into interleaved `i16` samples.
 pub fn StreamInfo.decode_block(s: StreamInfo, block_idx: u64, mut out: Vec<i16>) -> Result<(), str> {
-    if block_idx >= s.blocks { return .Err("IMA-ADPCM block index out of range") }
+    if block_idx >= s.blocks { return .Err("recording block index out of range") }
+    if s.indexed is .Some(asset) { return asset.decode_block(block_idx.to_u32(), mut out) }
+    if s.bytes.is_empty() { return .Err("missing recording data") }
     let base = s.data_offset + block_idx * s.block_align
     let n = s.channels
     let needed = s.block_frames * n
@@ -379,7 +411,7 @@ pub fn StreamInfo.decode_all(s: StreamInfo) -> Result<Clip, str> {
     .Ok(Clip { channels: s.channels, rate: s.rate, frames: s.frames, data: move data })
 }
 
-/// Zero-allocation 2-block LRU streaming playhead for cooked IMA-ADPCM streams
+/// Two-block streaming playhead for cooked FLAC and IMA-ADPCM streams
 /// (`crates/desktop/src/audio/streamed.rs::Playhead`).
 pub struct StreamPlayhead {
     pub stream_id: u64
@@ -387,17 +419,22 @@ pub struct StreamPlayhead {
     buf0: Vec<i16>
     key1: Option<u64>
     buf1: Vec<i16>
+    left: Vec<i32>
+    right: Vec<i32>
 }
 
 pub fn StreamPlayhead.new(stream_id: u64, info: StreamInfo) -> StreamPlayhead {
     let cap = info.block_frames * info.channels
+    let scratch = if info.codec == .Flac { info.block_frames } else { 0u64 }
     StreamPlayhead {
+        left: Vec.with_capacity<i32>(scratch), right: Vec.with_capacity<i32>(if info.channels == 2u64 { scratch } else { 0u64 })
         stream_id, key0: .None, buf0: Vec.with_capacity<i16>(cap), key1: .None, buf1: Vec.with_capacity<i16>(cap)
     }
 }
 
 /// Reads frame `frame` (below `info.frames`) as stereo `[left, right]` with ZERO heap allocations.
 pub fn StreamPlayhead.at(mut p: StreamPlayhead, info: StreamInfo, frame: u64) -> [f32; 2] {
+    if frame >= info.frames || info.block_frames == 0u64 { return [0.0f32; 2] }
     let block = info.block_frames
     let index = frame / block
     if p.key0 != .Some(index) {
@@ -407,7 +444,11 @@ pub fn StreamPlayhead.at(mut p: StreamPlayhead, info: StreamInfo, frame: u64) ->
         std.mem.swap(mut p.buf0, mut p.buf1)
         if p.key0 != .Some(index) {
             p.key0 = .Some(index)
-            if info.decode_block(index, mut p.buf0) is .Err(_) {
+            let decoded = match info.indexed {
+                .Some(asset) => asset.decode_into(index.to_u32(), mut p.buf0, mut p.left, mut p.right)
+                .None => info.decode_block(index, mut p.buf0)
+            }
+            if decoded is .Err(_) {
                 p.buf0.clear()
             }
         }
@@ -419,10 +460,12 @@ pub fn StreamPlayhead.at(mut p: StreamPlayhead, info: StreamInfo, frame: u64) ->
     [l, r]
 }
 
-/// Decodes any supported project audio file (PCM16 WAV, Float32 WAV, or cooked IMA-ADPCM WAV)
+/// Decodes any supported project audio file (PCM16 WAV, Float32 WAV, cooked IMA-ADPCM or FLAC)
 /// into a `Clip`.
 pub fn decode_audio_file(bytes: [u8], max_bytes: u64, max_seconds: u64) -> Result<Clip, str> {
-    if parse_adpcm_stream(bytes)? is .Some(info) {
+    if parse_recording_stream(bytes)? is .Some(info) {
+        if max_bytes > 0u64 && info.frames * info.channels * 4u64 > max_bytes { return .Err("Recording decoded bytes exceed budget") }
+        if max_seconds > 0u64 && info.frames > max_seconds * info.rate.to_u64() { return .Err("Recording duration exceeds budget") }
         return info.decode_all()
     }
     decode_pcm(bytes, max_bytes, max_seconds)
