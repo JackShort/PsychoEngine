@@ -216,7 +216,7 @@ pub mod test_hooks {
         };
         let cur_ent = make_ent(cur);
         let prev_ent = prev.map(make_ent);
-        let delta = codec::BinaryEntityDelta::from_quantized(
+        let delta = codec::from_quantized(
             &cur_ent,
             prev_ent.as_ref(),
             Some(&cur.components),

@@ -139,14 +139,7 @@ impl Proposal {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Commit {
-    pub tick: u32,
-    pub digest: String,
-    pub commands: Vec<Command>,
-    pub events: Vec<String>,
-}
+pub(super) use world::network_view::wire::Commit;
 pub(super) struct Due {
     pub client: String,
     pub proposal: Proposal,

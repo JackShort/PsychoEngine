@@ -184,20 +184,15 @@ function createProjectedProject(label = 'proj') {
   return {...ctx, build: end.build, dir, standbyProject}
 }
 
-// Import decodeBinaryDelta + WebSocketTransport + LobbyClient directly from web/network.mjs
-// without loading player.js WASM (top-level static import `./player.js` needs a tiny stub or
-// exported package; let's export a package OR load from a staged temp directory with a stub player.js!).
+// Drive the same compiled player and codec as the packaged network client.
 async function loadNetworkModule() {
-  const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'pe-proj-sdk-'))
-  tempDirs.push(stage)
-  fs.copyFileSync(path.join(root, 'web/network.mjs'), path.join(stage, 'network.mjs'))
-  fs.writeFileSync(
-    path.join(stage, 'player.js'),
-    'export default async function init(){}\nexport class Game{constructor(){} tick(){return 0} digest(){return ""} ended(){return false} hud(){return "{}"} free(){}}\nexport class SoundProbe{constructor(){} free(){}}\n'
-  )
-  // Provide minimal globalThis.location for wsHref() in Node
-  if (!globalThis.location) globalThis.location = {href: 'http://127.0.0.1/'}
-  return import(pathToFileURL(path.join(stage, 'network.mjs')).href)
+  const player=await import('../../target/client/player.js')
+  const module=new WebAssembly.Module(fs.readFileSync(path.join(root,'target/client/player_bg.wasm')))
+  player.initSync({module})
+  const network=await import('../../web/network.mjs')
+  network.connectNetwork(player,module)
+  if(!globalThis.location)globalThis.location={href:'http://127.0.0.1/'}
+  return network
 }
 
 async function testProjectedAndBinaryDeltas(ctx, sdk) {

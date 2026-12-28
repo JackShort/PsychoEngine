@@ -137,6 +137,7 @@ mod frame_clock;
 pub mod save_book;
 pub mod progress_book;
 mod web_journal;
+mod network_client;
 pub mod stream_policy;
 pub mod pacing;
 mod quality;mod cascades;mod decals;

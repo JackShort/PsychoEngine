@@ -634,7 +634,7 @@ impl MeshProxy {
             }
 
             let quantized = ent.to_quantized(wire_id, parent_wire_id);
-            let Some(delta) = BinaryEntityDelta::from_quantized(
+            let Some(delta) = crate::codec::from_quantized(
                 &quantized,
                 prev,
                 Some(&quantized.components),

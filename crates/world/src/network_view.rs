@@ -3,6 +3,12 @@
 //!
 //! All new schema fields default to `None` / empty and are skipped on serialization,
 //! preserving byte-identical digests, build fingerprints, and v1 recordings when unused.
+pub mod wire;
+pub mod datagram;
+pub mod patch;
+pub mod predict;
+pub mod replica;
+
 use crate::{Project, Result, Run, State, valid_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};

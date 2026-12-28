@@ -602,7 +602,7 @@ fn project_for_seat_inner(
         let filtered_comps = filter_entity_components(project, ent, owner, target_team, viewer);
         let prev_comps = seat_state.sent_components.get(&net_id);
 
-        let Some(delta) = BinaryEntityDelta::from_quantized(
+        let Some(delta) = codec::from_quantized(
             ent,
             if is_baseline { None } else { prev },
             Some(&filtered_comps),

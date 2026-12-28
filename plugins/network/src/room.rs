@@ -1044,7 +1044,7 @@ impl Room {
             if ent.last_changed_tick <= after {
                 continue;
             }
-            if let Some(delta) = codec::BinaryEntityDelta::from_quantized(ent, None, None, None) {
+            if let Some(delta) = codec::from_quantized(ent, None, None, None) {
                 names.push((net_id, ent.id.clone()));
                 entities.push(delta);
             }

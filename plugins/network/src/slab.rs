@@ -8,150 +8,12 @@
 use super::*;
 use std::collections::HashMap;
 
-pub(super) const BIT_POS: u16 = 1 << 0;
-pub(super) const BIT_ROT: u16 = 1 << 1;
-pub(super) const BIT_SCALE: u16 = 1 << 2;
-pub(super) const BIT_VIS: u16 = 1 << 3;
-pub(super) const BIT_ANIM: u16 = 1 << 4;
-pub(super) const BIT_STYLE: u16 = 1 << 5;
-pub(super) const BIT_PARENT: u16 = 1 << 6;
-pub(super) const BIT_COMPONENTS: u16 = 1 << 7;
-/// Wire-only flag combined with `BIT_POS`: encodes mm delta relative to the peer's baseline.
-pub(super) const BIT_POS_DELTA: u16 = 1 << 8;
-
-/// Millimetre quantization (1 unit = 0.001 m; covers +/- 2,000 km).
-pub(super) fn quantize_pos(p: [f32; 3]) -> [i32; 3] {
-    let q = |v: f32| {
-        if v.is_finite() {
-            (v * 1000.0).round().clamp(-2_000_000_000.0, 2_000_000_000.0) as i32
-        } else {
-            0
-        }
-    };
-    [q(p[0]), q(p[1]), q(p[2])]
-}
-
-pub(super) fn dequantize_pos(q: [i32; 3]) -> [f32; 3] {
-    [
-        q[0] as f32 / 1000.0,
-        q[1] as f32 / 1000.0,
-        q[2] as f32 / 1000.0,
-    ]
-}
-
-/// Smallest-three quaternion packing into 32 bits:
-/// - Bits 31..30: index of largest magnitude component (0..3)
-/// - Bits 29..20, 19..10, 9..0: remaining 3 components mapped from [-1/sqrt(2), +1/sqrt(2)] to [0..1023]
-/// Reconstruction accuracy is better than 0.0007 rad (~0.04 deg).
-pub(super) fn pack_quat_smallest_three(raw: [f32; 4]) -> u32 {
-    let q = glam::Quat::from_array(raw);
-    let mut a = if q.is_finite() && q.length_squared() > 1e-12 {
-        q.normalize().to_array()
-    } else {
-        [0.0, 0.0, 0.0, 1.0]
-    };
-    let mut largest = 0usize;
-    let mut max_abs = a[0].abs();
-    for i in 1..4 {
-        let m = a[i].abs();
-        if m > max_abs {
-            max_abs = m;
-            largest = i;
-        }
-    }
-    if a[largest] < 0.0 {
-        for v in &mut a {
-            *v = -*v;
-        }
-    }
-    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
-    let enc = |v: f32| -> u32 {
-        let norm = ((v / inv_sqrt2) * 0.5 + 0.5).clamp(0.0, 1.0);
-        (norm * 1023.0).round() as u32 & 0x3FF
-    };
-    let mut lanes = [0u32; 3];
-    let mut dst = 0usize;
-    for (i, &v) in a.iter().enumerate() {
-        if i != largest {
-            lanes[dst] = enc(v);
-            dst += 1;
-        }
-    }
-    ((largest as u32) << 30) | (lanes[0] << 20) | (lanes[1] << 10) | lanes[2]
-}
-
-pub(super) fn unpack_quat_smallest_three(bits: u32) -> [f32; 4] {
-    let largest = ((bits >> 30) & 3) as usize;
-    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
-    let dec = |u: u32| -> f32 { ((u as f32 / 1023.0) * 2.0 - 1.0) * inv_sqrt2 };
-    let lanes = [
-        dec((bits >> 20) & 0x3FF),
-        dec((bits >> 10) & 0x3FF),
-        dec(bits & 0x3FF),
-    ];
-    let mut out = [0.0f32; 4];
-    let mut src = 0usize;
-    let mut sum_sq = 0.0f32;
-    for (i, slot) in out.iter_mut().enumerate() {
-        if i != largest {
-            let v = lanes[src];
-            *slot = v;
-            sum_sq += v * v;
-            src += 1;
-        }
-    }
-    out[largest] = (1.0 - sum_sq).max(0.0).sqrt();
-    let q = glam::Quat::from_array(out);
-    if q.length_squared() > 1e-12 {
-        q.normalize().to_array()
-    } else {
-        [0.0, 0.0, 0.0, 1.0]
-    }
-}
-
-pub(super) fn quantize_scale(s: [f32; 3]) -> [i32; 3] {
-    let q = |v: f32| {
-        if v.is_finite() {
-            (v * 1000.0).round().clamp(1.0, 1_000_000.0) as i32
-        } else {
-            1000
-        }
-    };
-    [q(s[0]), q(s[1]), q(s[2])]
-}
-
-pub(super) fn dequantize_scale(q: [i32; 3]) -> [f32; 3] {
-    [
-        q[0] as f32 / 1000.0,
-        q[1] as f32 / 1000.0,
-        q[2] as f32 / 1000.0,
-    ]
-}
-
-pub(super) fn quantize_tint(t: [f32; 3]) -> [u8; 3] {
-    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    [q(t[0]), q(t[1]), q(t[2])]
-}
-
-pub(super) fn dequantize_tint(q: [u8; 3]) -> [f32; 3] {
-    [q[0] as f32 / 255.0, q[1] as f32 / 255.0, q[2] as f32 / 255.0]
-}
-
-pub(super) fn quantize_emission(e: f32) -> u16 {
-    (e.clamp(0.0, 255.0) * 256.0).round().min(u16::MAX as f32) as u16
-}
-
-pub(super) fn dequantize_emission(q: u16) -> f32 {
-    q as f32 / 256.0
-}
-
-pub(super) fn quantize_opacity(o: f32) -> u8 {
-    (o.clamp(0.0, 1.0) * 255.0).round() as u8
-}
-
-pub(super) fn dequantize_opacity(q: u8) -> f32 {
-    q as f32 / 255.0
-}
+pub(super) use world::network_view::wire::{
+    BIT_POS, BIT_ROT, BIT_SCALE, BIT_VIS, BIT_ANIM, BIT_STYLE, BIT_PARENT, BIT_COMPONENTS, BIT_POS_DELTA,
+    quantize_pos, dequantize_pos, pack_quat_smallest_three, unpack_quat_smallest_three,
+    quantize_scale, dequantize_scale, quantize_tint, dequantize_tint, quantize_emission, dequantize_emission,
+    quantize_opacity, dequantize_opacity,
+};
 
 /// Reserved component key carrying compact quantized `world::visual::Pieces` joint palettes
 /// for broken `destruction.breakable` entities under `mode: "projected"`.
@@ -227,80 +89,6 @@ pub(super) fn encode_quantized_pieces(pieces: &world::visual::Pieces) -> Value {
         obj.insert("s".into(), json!(scaled));
     }
     Value::Object(obj)
-}
-
-/// Reconstruct `world::visual::Pieces` from a projected `"_pieces"` component payload.
-#[allow(dead_code)]
-pub(super) fn decode_quantized_pieces(raw: &Value) -> Option<world::visual::Pieces> {
-    let obj = raw.as_object()?;
-    let version = obj.get("v")?.as_u64()?;
-    let count = obj.get("n")?.as_u64()? as usize;
-    if count > 4096 {
-        return None;
-    }
-    let mut joints = vec![glam::Mat4::IDENTITY; count];
-    if let Some(zeros) = obj.get("z").and_then(Value::as_array) {
-        for z in zeros {
-            let idx = z.as_u64()? as usize;
-            if idx < count {
-                joints[idx] = glam::Mat4::ZERO;
-            }
-        }
-    }
-    if let Some(rigids) = obj.get("m").and_then(Value::as_array) {
-        for row in rigids {
-            let arr = row.as_array()?;
-            if arr.len() != 5 {
-                return None;
-            }
-            let idx = arr[0].as_u64()? as usize;
-            if idx >= count {
-                continue;
-            }
-            let pos = dequantize_pos([
-                arr[1].as_i64()? as i32,
-                arr[2].as_i64()? as i32,
-                arr[3].as_i64()? as i32,
-            ]);
-            let rot = unpack_quat_smallest_three(arr[4].as_u64()? as u32);
-            joints[idx] = glam::Mat4::from_rotation_translation(
-                glam::Quat::from_array(rot),
-                glam::Vec3::from_array(pos),
-            );
-        }
-    }
-    if let Some(scaled) = obj.get("s").and_then(Value::as_array) {
-        for row in scaled {
-            let arr = row.as_array()?;
-            if arr.len() != 8 {
-                return None;
-            }
-            let idx = arr[0].as_u64()? as usize;
-            if idx >= count {
-                continue;
-            }
-            let pos = dequantize_pos([
-                arr[1].as_i64()? as i32,
-                arr[2].as_i64()? as i32,
-                arr[3].as_i64()? as i32,
-            ]);
-            let rot = unpack_quat_smallest_three(arr[4].as_u64()? as u32);
-            let sc = dequantize_scale([
-                arr[5].as_i64()? as i32,
-                arr[6].as_i64()? as i32,
-                arr[7].as_i64()? as i32,
-            ]);
-            joints[idx] = glam::Mat4::from_scale_rotation_translation(
-                glam::Vec3::from_array(sc),
-                glam::Quat::from_array(rot),
-                glam::Vec3::from_array(pos),
-            );
-        }
-    }
-    Some(world::visual::Pieces {
-        version,
-        joints: joints.into(),
-    })
 }
 
 pub(super) fn quantize_seconds(s: f32) -> u32 {
@@ -857,7 +645,7 @@ mod tests {
         assert_eq!(encoded["s"].as_array().unwrap().len(), 1);
 
         // Round-trip through `0xB1` binary delta codec + decoder.
-        let delta = codec::BinaryEntityDelta::from_quantized(
+        let delta = codec::from_quantized(
             &slab.current[&hid],
             None,
             Some(&slab.current[&hid].components),
@@ -888,7 +676,7 @@ mod tests {
         let decoded = codec::decode_delta(&wire).unwrap();
         let comps: BTreeMap<String, Value> =
             serde_json::from_slice(decoded.entities[0].components_json.as_deref().unwrap()).unwrap();
-        let out = decode_quantized_pieces(&comps[PIECES_COMPONENT_KEY]).unwrap();
+        let out = world::network_view::wire::decode_quantized_pieces(&comps[PIECES_COMPONENT_KEY]).unwrap();
         assert_eq!(out.version, pieces.version);
         assert_eq!(out.joints.len(), 4);
         assert_eq!(out.joints[0], glam::Mat4::IDENTITY);

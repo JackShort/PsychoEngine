@@ -100,394 +100,84 @@ export function handoffTargetOf(value){
     }
   }catch{return null}
 }
-// Canonical JSON + FIPS 180-4 SHA-256 (byte-identical to Rust hotpatch::HotPatch::compute_digest).
-const SHA256_K=new Uint32Array([
-  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
-  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
-  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
-  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
-  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
-])
-export function sha256Hex(input){
-  const data=typeof input==='string'?new TextEncoder().encode(input):(input instanceof Uint8Array?input:new Uint8Array(input))
-  const bitLen=data.length*8
-  const paddedLen=Math.ceil((data.length+9)/64)*64
-  const buf=new Uint8Array(paddedLen)
-  buf.set(data)
-  buf[data.length]=0x80
-  const dv=new DataView(buf.buffer)
-  dv.setUint32(paddedLen-8,Math.floor(bitLen/0x100000000),false)
-  dv.setUint32(paddedLen-4,bitLen>>>0,false)
-  let h0=0x6a09e667,h1=0xbb67ae85,h2=0x3c6ef372,h3=0xa54ff53a
-  let h4=0x510e527f,h5=0x9b05688c,h6=0x1f83d9ab,h7=0x5be0cd19
-  const w=new Uint32Array(64)
-  for(let off=0;off<paddedLen;off+=64){
-    for(let i=0;i<16;i++)w[i]=dv.getUint32(off+i*4,false)
-    for(let i=16;i<64;i++){
-      const s0=((w[i-15]>>>7)|(w[i-15]<<25))^((w[i-15]>>>18)|(w[i-15]<<14))^(w[i-15]>>>3)
-      const s1=((w[i-2]>>>17)|(w[i-2]<<15))^((w[i-2]>>>19)|(w[i-2]<<13))^(w[i-2]>>>10)
-      w[i]=(w[i-16]+s0+w[i-7]+s1)>>>0
-    }
-    let a=h0,b=h1,c=h2,d=h3,e=h4,f=h5,g=h6,h=h7
-    for(let i=0;i<64;i++){
-      const S1=((e>>>6)|(e<<26))^((e>>>11)|(e<<21))^((e>>>25)|(e<<7))
-      const ch=(e&f)^((~e)&g)
-      const t1=(h+S1+ch+SHA256_K[i]+w[i])>>>0
-      const S0=((a>>>2)|(a<<30))^((a>>>13)|(a<<19))^((a>>>22)|(a<<10))
-      const maj=(a&b)^(a&c)^(b&c)
-      const t2=(S0+maj)>>>0
-      h=g;g=f;f=e;e=(d+t1)>>>0;d=c;c=b;b=a;a=(t1+t2)>>>0
-    }
-    h0=(h0+a)>>>0;h1=(h1+b)>>>0;h2=(h2+c)>>>0;h3=(h3+d)>>>0
-    h4=(h4+e)>>>0;h5=(h5+f)>>>0;h6=(h6+g)>>>0;h7=(h7+h)>>>0
-  }
-  return [h0,h1,h2,h3,h4,h5,h6,h7].map(v=>v.toString(16).padStart(8,'0')).join('')
+// The transport and game share the public player instance. In a packaged
+// game player.js and player_bg.wasm are public build files available before
+// the private invitation. A worker or Node host can attach its own loaded
+// instance instead of fetching another one.
+let networkPlayer, playerModule
+export function connectNetwork(bindings,module){
+  if(typeof bindings?.NetPredict!=='function'||typeof bindings?.NetReplica!=='function')
+    throw Error('The player is missing the network client')
+  networkPlayer=bindings
+  playerModule=module
 }
-export function canonicalJson(value){
-  if(value===null||value===undefined)return 'null'
-  if(typeof value==='boolean')return value?'true':'false'
-  if(typeof value==='number'){
-    if(!Number.isFinite(value))return '0'
-    if(Object.is(value,-0))return '0'
-    return JSON.stringify(value)
-  }
-  if(typeof value==='string')return JSON.stringify(value)
-  if(Array.isArray(value))return '['+value.map(v=>canonicalJson(v)).join(',')+']'
-  if(typeof value==='object'){
-    const keys=Object.keys(value).sort()
-    return '{'+keys.map(k=>JSON.stringify(k)+':'+canonicalJson(value[k])).join(',')+'}'
-  }
-  return 'null'
+export async function prepareNetwork(){
+  if(networkPlayer)return
+  const bindings=await loadPlayerBindings()
+  const module=await compilePlayer(null)
+  await bindings.default({module_or_path:module})
+  connectNetwork(bindings,module)
 }
-export function computeHotPatchDigest(patch){
-  const payload={
-    patchId:patch.patchId,
-    version:patch.version,
-    applyTick:patch.applyTick,
-    scriptSha256:patch.scriptSha256??null,
-    tuning:patch.tuning&&typeof patch.tuning==='object'?patch.tuning:{},
-    tables:patch.tables&&typeof patch.tables==='object'?patch.tables:{}
-  }
-  return sha256Hex(canonicalJson(payload))
-}
-export function verifyHotPatchDigest(patch){
-  if(!patch||typeof patch.patchId!=='string'||!Number.isSafeInteger(patch.version)||!Number.isSafeInteger(patch.applyTick))
-    return {ok:false,reason:'malformed_patch',expected:'',actual:String(patch?.digest??'')}
-  if(typeof patch.digest!=='string'||patch.digest.length!==64)
-    return {ok:false,reason:'missing_digest',expected:'',actual:String(patch.digest??'')}
-  const expected=computeHotPatchDigest(patch)
-  if(expected!==patch.digest)
-    return {ok:false,reason:'digest_mismatch',expected,actual:patch.digest}
-  return {ok:true,expected,actual:patch.digest}
-}
-function clampAxis(v){
-  const n=Number(v)
-  return Number.isFinite(n)?Math.max(-1,Math.min(1,n)):0
-}
-function clonePose(pose){
-  return {
-    at:[Number(pose?.at?.[0])||0,Number(pose?.at?.[1])||0,Number(pose?.at?.[2])||0],
-    rotation:Array.isArray(pose?.rotation)&&pose.rotation.length===4?[...pose.rotation]:[0,0,0,1],
-    vel:Array.isArray(pose?.vel)&&pose.vel.length===3?[...pose.vel]:[0,0,0],
-    grounded:typeof pose?.grounded==='boolean'?pose.grounded:undefined
-  }
-}
-function defaultKinematicStep(pose,input,dt,cfg){
-  const p=[pose.at[0],pose.at[1],pose.at[2]]
-  const v=[pose.vel[0],pose.vel[1],pose.vel[2]]
-  const rot=[...pose.rotation]
-  const ix=clampAxis(input?.moveX??input?.x??0)
-  const iz=clampAxis(input?.moveZ??input?.z??input?.moveY??0)
-  const sprint=Math.max(0,clampAxis(input?.sprint??input?.boost??0))
-  const speedMult=1+0.5*sprint
-  v[0]=ix*cfg.moveSpeed*speedMult
-  v[2]=iz*cfg.strafeSpeed*speedMult
-  const jump=Number(input?.jump??0)
-  const onGround=pose.grounded??(p[1]<=cfg.groundY+1e-4)
-  if(jump>0&&onGround&&v[1]<=0)v[1]=cfg.jumpSpeed
-  if(!onGround||v[1]>0)v[1]+=cfg.gravity*dt
-  p[0]+=v[0]*dt
-  p[1]+=v[1]*dt
-  p[2]+=v[2]*dt
-  let grounded=false
-  if(p[1]<=cfg.groundY){
-    p[1]=cfg.groundY
-    v[1]=0
-    grounded=true
-  }
-  return {at:p,rotation:rot,vel:v,grounded}
-}
-function resolveCollider(options){
-  if(typeof options?.collider==='function')return options.collider
-  if(typeof options?.collider?.predictMove==='function'){
-    return req=>options.collider.predictMove(req)
-  }
-  const game=options?.game
-  if(game&&typeof game.predictMove==='function'){
-    return req=>{
-      const raw=game.predictMove(JSON.stringify(req))
-      return typeof raw==='string'?JSON.parse(raw):raw
-    }
-  }
-  if(game&&typeof game.predict_move==='function'){
-    return req=>{
-      const raw=game.predict_move(JSON.stringify(req))
-      return typeof raw==='string'?JSON.parse(raw):raw
-    }
-  }
-  return null
-}
-function collisionKinematicStep(pose,input,dt,cfg){
-  const p=[pose.at[0],pose.at[1],pose.at[2]]
-  const v=[pose.vel[0],pose.vel[1],pose.vel[2]]
-  const rot=[...pose.rotation]
-  const ix=clampAxis(input?.moveX??input?.x??0)
-  const iz=clampAxis(input?.moveZ??input?.z??input?.moveY??0)
-  const sprint=Math.max(0,clampAxis(input?.sprint??input?.boost??0))
-  const speedMult=1+0.5*sprint
-  v[0]=ix*cfg.moveSpeed*speedMult
-  v[2]=iz*cfg.strafeSpeed*speedMult
-  const jump=Number(input?.jump??0)
-  const onGround=pose.grounded??(p[1]<=cfg.groundY+1e-4)
-  if(jump>0&&onGround&&v[1]<=0){
-    v[1]=cfg.jumpSpeed
-  }else if(!onGround||v[1]>0){
-    v[1]+=cfg.gravity*dt
-  }else{
-    // Small downward probe velocity keeps grounded contact across slopes/stairs.
-    v[1]=Math.min(v[1],-0.05)
-  }
-  const disp=[v[0]*dt,v[1]*dt,v[2]*dt]
-  const req={
-    translation:p,
-    rotation:rot,
-    displacement:disp,
-    staticOnly:cfg.staticOnly,
-    ...(cfg.entityId&&{entityId:cfg.entityId}),
-    ...(Number.isFinite(cfg.radius)&&{radius:cfg.radius}),
-    ...(Number.isFinite(cfg.halfHeight)&&{halfHeight:cfg.halfHeight}),
-    ...(Number.isFinite(cfg.stepHeight)&&{stepHeight:cfg.stepHeight}),
-    ...(Number.isFinite(cfg.snapDistance)&&{snapDistance:cfg.snapDistance}),
-    ...(Number.isFinite(cfg.maxSlopeDegrees)&&{maxSlopeDegrees:cfg.maxSlopeDegrees}),
-  }
-  const moved=cfg.collider(req)
-  if(!moved||!Array.isArray(moved.translation)||moved.translation.length!==3){
-    return defaultKinematicStep(pose,input,dt,cfg)
-  }
-  const nextP=[
-    Number(moved.translation[0])||0,
-    Number(moved.translation[1])||0,
-    Number(moved.translation[2])||0,
-  ]
-  const grounded=Boolean(moved.grounded)
-  if(grounded&&v[1]<0)v[1]=0
-  if(moved.blocked&&Array.isArray(moved.hits)){
-    for(const h of moved.hits){
-      const n=h?.normal
-      if(!Array.isArray(n)||n.length!==3)continue
-      const dot=v[0]*n[0]+v[1]*n[1]+v[2]*n[2]
-      if(dot<0){
-        v[0]-=dot*n[0]
-        v[1]-=dot*n[1]
-        v[2]-=dot*n[2]
-      }
-    }
-  }
-  return {at:nextP,rotation:rot,vel:v,grounded}
-}
-// Client-side prediction & server reconciliation engine for `mode: "projected"`.
-// Maintains a bounded ring buffer of unacknowledged inputs, advances local visual
-// motion immediately at zero latency, reconciles against authoritative projected
-// deltas carrying `ackSeq`, replays unacked inputs on misprediction, and smoothly
-// damps small visual error offsets instead of hard-teleporting.
-export class ProjectedPredictor{
-  #cfg
-  #ring=[]
-  #predicted=clonePose(null)
-  #errorOffset=[0,0,0]
-  #lastAckSeq=0
-  #reconciliations=0
-  #mispredictions=0
-  #maxErrorM=0
-  #collisionSteps=0
-  #initialized=false
-  constructor(options={}){
-    const tickRate=Number.isFinite(options.tickRate)&&options.tickRate>0?options.tickRate:60
-    const halfLifeMs=Number.isFinite(options.smoothingHalfLifeMs)&&options.smoothingHalfLifeMs>0?options.smoothingHalfLifeMs:60
-    const collider=options.collision===false?null:resolveCollider(options)
-    this.#cfg={
-      maxPending:Number.isSafeInteger(options.maxPending)&&options.maxPending>0?Math.min(options.maxPending,1024):128,
-      tickRate,
-      dt:1/tickRate,
-      moveSpeed:Number.isFinite(options.moveSpeed)?options.moveSpeed:6.0,
-      strafeSpeed:Number.isFinite(options.strafeSpeed)?options.strafeSpeed:(Number.isFinite(options.moveSpeed)?options.moveSpeed:6.0),
-      jumpSpeed:Number.isFinite(options.jumpSpeed)?options.jumpSpeed:6.5,
-      gravity:Number.isFinite(options.gravity)?options.gravity:-18.0,
-      groundY:Number.isFinite(options.groundY)?options.groundY:0.0,
-      epsilon:Number.isFinite(options.epsilon)&&options.epsilon>=0?options.epsilon:0.01,
-      snapThreshold:Number.isFinite(options.snapThreshold)&&options.snapThreshold>0?options.snapThreshold:2.5,
-      smoothingRate:Number.isFinite(options.smoothingRate)&&options.smoothingRate>0?options.smoothingRate:(Math.LN2/(halfLifeMs/1000)),
-      entityId:typeof options.entityId==='string'?options.entityId:null,
-      stepFn:typeof options.stepFn==='function'?options.stepFn:null,
-      collider,
-      staticOnly:options.staticOnly!==false,
-      radius:Number.isFinite(options.radius)?options.radius:undefined,
-      halfHeight:Number.isFinite(options.halfHeight)?options.halfHeight:undefined,
-      stepHeight:Number.isFinite(options.stepHeight)?options.stepHeight:undefined,
-      snapDistance:Number.isFinite(options.snapDistance)?options.snapDistance:undefined,
-      maxSlopeDegrees:Number.isFinite(options.maxSlopeDegrees)?options.maxSlopeDegrees:undefined,
-    }
-  }
-  get entityId(){return this.#cfg.entityId}
-  set entityId(id){this.#cfg.entityId=id||null}
-  get initialized(){return this.#initialized}
-  get predictedPose(){return clonePose(this.#predicted)}
-  get errorOffset(){return [...this.#errorOffset]}
-  get pendingBuffer(){return this.#ring.map(e=>({seq:e.seq,tick:e.tick,dt:e.dt,input:structuredClone(e.input),predictedPose:clonePose(e.predictedPose)}))}
-  pendingFrom(minSeq){
-    return this.#ring.filter(e=>e.seq>=minSeq).map(e=>({seq:e.seq,tick:e.tick,dt:e.dt,input:structuredClone(e.input)}))
-  }
-  #step(pose,input,dt){
-    if(this.#cfg.stepFn)return clonePose(this.#cfg.stepFn(clonePose(pose),input,dt,this.#cfg))
-    if(this.#cfg.collider){
-      try{
-        this.#collisionSteps++
-        return clonePose(collisionKinematicStep(pose,input,dt,this.#cfg))
-      }catch{
-        return defaultKinematicStep(pose,input,dt,this.#cfg)
-      }
-    }
-    return defaultKinematicStep(pose,input,dt,this.#cfg)
-  }
-  reset(pose,ackSeq=0,{preserveVisualOffset=false}={}){
-    const prevVis=this.#initialized?this.visualPose():null
-    this.#predicted=clonePose(pose)
-    this.#lastAckSeq=Math.max(0,Number(ackSeq)||0)
-    this.#ring=this.#ring.filter(e=>e.seq>this.#lastAckSeq)
-    if(preserveVisualOffset&&prevVis){
-      const d=[prevVis.at[0]-this.#predicted.at[0],prevVis.at[1]-this.#predicted.at[1],prevVis.at[2]-this.#predicted.at[2]]
-      const mag=Math.hypot(d[0],d[1],d[2])
-      this.#errorOffset=mag<=this.#cfg.snapThreshold?d:[0,0,0]
-    }else{
-      this.#errorOffset=[0,0,0]
-    }
-    this.#initialized=true
-    return this.visualPose()
-  }
-  recordInput(seq,tick,input,dt=this.#cfg.dt){
-    const stepDt=Number.isFinite(dt)&&dt>0?dt:this.#cfg.dt
-    this.#initialized=true
-    this.#predicted=this.#step(this.#predicted,input??{},stepDt)
-    const entry={seq,tick,dt:stepDt,input:structuredClone(input??{}),predictedPose:clonePose(this.#predicted)}
-    const existingIdx=this.#ring.findIndex(e=>e.seq===seq)
-    if(existingIdx>=0)this.#ring[existingIdx]=entry
-    else this.#ring.push(entry)
-    if(this.#ring.length>this.#cfg.maxPending){
-      this.#ring.splice(0,this.#ring.length-this.#cfg.maxPending)
-    }
-    return this.visualPose()
-  }
-  reconcile(authoritativePose,ackSeq,{force=false}={}){
-    const ack=Math.max(0,Number(ackSeq)||0)
-    if(!force&&this.#initialized&&ack<this.#lastAckSeq){
-      return {reconciled:false,mispredicted:false,errorM:0,visual:this.visualPose()}
-    }
-    const auth=clonePose(authoritativePose)
-    if(!this.#initialized){
-      this.reset(auth,ack)
-      this.#reconciliations++
-      return {reconciled:true,mispredicted:false,errorM:0,visual:this.visualPose()}
-    }
-    const prevVisual=this.visualPose()
-    let predictedAtAck=null
-    let dropCount=0
-    for(let i=0;i<this.#ring.length;i++){
-      if(this.#ring[i].seq<=ack){
-        if(this.#ring[i].seq===ack)predictedAtAck=this.#ring[i].predictedPose
-        dropCount=i+1
-      }else break
-    }
-    if(dropCount>0)this.#ring.splice(0,dropCount)
-    this.#lastAckSeq=force?ack:Math.max(this.#lastAckSeq,ack)
-    this.#reconciliations++
+if(/^https?:/.test(import.meta.url))await prepareNetwork()
 
-    const compareTarget=predictedAtAck??(this.#ring.length===0?this.#predicted:null)
-    let err=0
-    if(compareTarget){
-      err=Math.hypot(
-        auth.at[0]-compareTarget.at[0],
-        auth.at[1]-compareTarget.at[1],
-        auth.at[2]-compareTarget.at[2]
-      )
-    }else{
-      // Auth acked a sequence older than the ring buffer (or unknown): replay from auth to measure drift.
-      let probe=clonePose(auth)
-      for(const item of this.#ring)probe=this.#step(probe,item.input,item.dt)
-      err=Math.hypot(
-        probe.at[0]-this.#predicted.at[0],
-        probe.at[1]-this.#predicted.at[1],
-        probe.at[2]-this.#predicted.at[2]
-      )
-    }
-    if(err>this.#maxErrorM)this.#maxErrorM=err
-
-    let mispredicted=false
-    if(err>this.#cfg.epsilon){
-      mispredicted=true
-      this.#mispredictions++
-      let replayed=clonePose(auth)
-      for(const item of this.#ring){
-        replayed=this.#step(replayed,item.input,item.dt)
-        item.predictedPose=clonePose(replayed)
-      }
-      this.#predicted=replayed
-      const d=[prevVisual.at[0]-replayed.at[0],prevVisual.at[1]-replayed.at[1],prevVisual.at[2]-replayed.at[2]]
-      const dMag=Math.hypot(d[0],d[1],d[2])
-      this.#errorOffset=dMag>this.#cfg.snapThreshold?[0,0,0]:d
-    }else if(this.#ring.length===0){
-      this.#predicted=auth
-    }
-    return {reconciled:true,mispredicted,errorM:err,visual:this.visualPose()}
-  }
-  stepSmoothing(dt=this.#cfg.dt){
-    const stepDt=Number.isFinite(dt)&&dt>0?dt:0
-    if(stepDt>0){
-      const decay=Math.exp(-this.#cfg.smoothingRate*stepDt)
-      this.#errorOffset[0]*=decay
-      this.#errorOffset[1]*=decay
-      this.#errorOffset[2]*=decay
-      if(Math.hypot(this.#errorOffset[0],this.#errorOffset[1],this.#errorOffset[2])<1e-4){
-        this.#errorOffset=[0,0,0]
-      }
-    }
-    return this.visualPose()
-  }
-  visualPose(){
-    return {
-      at:[
-        this.#predicted.at[0]+this.#errorOffset[0],
-        this.#predicted.at[1]+this.#errorOffset[1],
-        this.#predicted.at[2]+this.#errorOffset[2]
-      ],
-      rotation:[...this.#predicted.rotation]
-    }
-  }
-  get telemetry(){
-    return {
-      pendingInputs:this.#ring.length,
-      lastAckSeq:this.#lastAckSeq,
-      reconciliations:this.#reconciliations,
-      mispredictions:this.#mispredictions,
-      collisionSteps:this.#collisionSteps,
-      collisionEnabled:Boolean(this.#cfg.collider),
-      maxErrorM:Math.round(this.#maxErrorM*10000)/10000,
-      smoothingOffsetM:Math.round(Math.hypot(this.#errorOffset[0],this.#errorOffset[1],this.#errorOffset[2])*10000)/10000
-    }
-  }
+const query=(op,value)=>networkPlayer.pe_net_query(op,JSON.stringify(value??null))
+export function sha256Hex(value){
+  const bytes=typeof value==='string'?new TextEncoder().encode(value):new Uint8Array(value)
+  return networkPlayer.pe_net_sha256(bytes)
 }
+export const canonicalJson=value=>query('canonical',value)
+export const computeHotPatchDigest=patch=>query('digest',patch)
+export const verifyHotPatchDigest=patch=>JSON.parse(query('verify',patch))
+
+// Projected prediction, collision displacement, correction and smoothing run
+// inside the engine. A cast uses the Game's read-only collision interface.
+export class ProjectedPredictor {
+  #model
+  #collider
+  #step
+  constructor({game,collider,stepFn,...settings}={}){
+    const move=game?.predictMove??game?.predict_move
+    this.#collider=typeof collider==='function'?collider
+      :typeof collider?.predictMove==='function'?r=>collider.predictMove(r)
+      :typeof move==='function'?r=>move.call(game,JSON.stringify(r)):null
+    this.#step=typeof stepFn==='function'?stepFn:null
+    this.#model=new networkPlayer.NetPredict(JSON.stringify({
+      ...settings,hasCollider:!!this.#collider,custom:!!this.#step
+    }))
+  }
+  #call(op,data=null){
+    let out=JSON.parse(this.#model.command(op,JSON.stringify(data)))
+    while(out?.cast||out?.step){
+      let result
+      if(out.cast){
+        try{
+          result=this.#collider(out.cast)
+          if(typeof result==='string')result=JSON.parse(result)
+        }catch{result=null}
+      }else{
+        const {pose,input,dt,config}=out.step
+        result=this.#step(pose,input,dt,config)
+      }
+      out=JSON.parse(this.#model.command('reply',JSON.stringify(result??null)))
+    }
+    return out
+  }
+  get entityId(){return this.#call('entity')}
+  set entityId(id){this.#call('assign',id||null)}
+  get initialized(){return this.#call('ready')}
+  get predictedPose(){return this.#call('pose')}
+  get errorOffset(){return this.#call('offset')}
+  get pendingBuffer(){return this.#call('pending')}
+  get telemetry(){return this.#call('telemetry')}
+  pendingFrom(seq){return this.#call('since',{seq})}
+  reset(pose,ack=0,{preserveVisualOffset:preserve=false}={}){return this.#call('reset',{pose,ack,preserve})}
+  recordInput(seq,tick,input,dt){return this.#call('predict',{seq,tick,input:input??{},dt})}
+  reconcile(pose,ack,{force=false}={}){return this.#call('reconcile',{pose,ack,force})}
+  stepSmoothing(dt){return this.#call('smooth',{dt})}
+  visualPose(){return this.#call('visual')}
+  free(){this.#model.free()}
+}
+
 // Host migration. A room that has a standby names it in the roster. The
 // address comes from the host this client already trusts with the game.
 function successorOf(value){
@@ -500,61 +190,23 @@ function successorOf(value){
     }
   }catch{return null}
 }
-// Datagrams. A frame is the same JSON text the WebSocket carries, split over
-// at most 64 datagrams: a magic byte, a frame number, this datagram's
-// index and the count, then a slice of the frame. Nothing is sent again.
-const DATAGRAM_MAGIC=0xD1
-const DATAGRAM_HEADER=7
-const DATAGRAM_CHUNK=1000
-const DATAGRAM_FRAGMENTS=64
-function splitFrame(id,bytes,chunk=DATAGRAM_CHUNK){
-  if(!bytes.length||bytes.length>chunk*DATAGRAM_FRAGMENTS)return null
-  const count=Math.ceil(bytes.length/chunk)
-  const parts=[]
-  for(let index=0;index<count;index++){
-    const body=bytes.subarray(index*chunk,(index+1)*chunk)
-    const part=new Uint8Array(DATAGRAM_HEADER+body.length)
-    part[0]=DATAGRAM_MAGIC
-    new DataView(part.buffer).setUint32(1,id,false)
-    part[5]=index
-    part[6]=count
-    part.set(body,DATAGRAM_HEADER)
-    parts.push(part)
-  }
-  return parts
+// Raw datagram slices and diagnostic maps are JS platform values. The
+// compiled codec owns the frame size, byte layout and atomic baseline.
+let outgoing
+export function splitFrame(id,bytes){
+  outgoing??=new networkPlayer.NetFrames()
+  const count=outgoing.split(id,bytes)
+  return count?Array.from({length:count},(_,i)=>outgoing.part(i)):null
 }
-// Puts frames back together from datagrams that arrive in any order, more
-// than once or not at all. It holds at most 64 unfinished frames.
-class Reassembly{
-  #partial=new Map()
-  #done=[]
+export class Reassembly{
+  #inbox=new networkPlayer.NetFrames()
   accept(datagram){
-    if(datagram.length<=DATAGRAM_HEADER||datagram[0]!==DATAGRAM_MAGIC)return null
-    const id=new DataView(datagram.buffer,datagram.byteOffset,datagram.byteLength).getUint32(1,false)
-    const index=datagram[5],count=datagram[6]
-    if(!count||count>DATAGRAM_FRAGMENTS||index>=count||this.#done.includes(id))return null
-    const body=datagram.subarray(DATAGRAM_HEADER)
-    if(count===1)return this.#finish(id,[body])
-    let entry=this.#partial.get(id)
-    if(!entry){
-      if(this.#partial.size===64)this.#partial.delete(this.#partial.keys().next().value)
-      entry={parts:new Array(count).fill(null),missing:count}
-      this.#partial.set(id,entry)
-    }
-    if(entry.parts.length!==count||entry.parts[index])return null
-    entry.parts[index]=body.slice()
-    if(--entry.missing)return null
-    this.#partial.delete(id)
-    return this.#finish(id,entry.parts)
+    const complete=this.#inbox.accept(datagram)
+    return complete.length?complete:null
   }
-  #finish(id,parts){
-    if(this.#done.push(id)>64)this.#done.shift()
-    const whole=new Uint8Array(parts.reduce((n,p)=>n+p.length,0))
-    let at=0
-    for(const part of parts){whole.set(part,at);at+=part.length}
-    return whole
-  }
+  free(){this.#inbox.free()}
 }
+
 function datagramOf(value){
   if(!value||typeof value.url!=='string'||!value.url.startsWith('https://')||value.url.length>512)return null
   if(Array.isArray(value.hashes)&&value.hashes.length&&value.hashes.length<=4&&
@@ -571,284 +223,32 @@ function datagramOf(value){
     return {url:new URL(value.url).href,hashes,maxFrameBytes:value.maxFrameBytes}
   }catch{return null}
 }
-// Compact 0xB1 binary delta wire codec decoder (exact parity with Rust network/codec.rs).
-const BINARY_DELTA_MAGIC=0xB1
-const BINARY_DELTA_VERSION=1
-const FLAG_BASELINE=1<<0
-const FLAG_STATE=1<<1
-const FLAG_EVENTS=1<<2
-const FLAG_CLOCK=1<<3
-const FLAG_COMMITS=1<<4
-const FLAG_REWOUND=1<<5
-const FLAG_PROJECTED=1<<6
-const FLAG_ACK_SEQ=1<<7
-const BIT_POS=1<<0
-const BIT_ROT=1<<1
-const BIT_SCALE=1<<2
-const BIT_VIS=1<<3
-const BIT_ANIM=1<<4
-const BIT_STYLE=1<<5
-const BIT_PARENT=1<<6
-const BIT_COMPONENTS=1<<7
-const BIT_POS_DELTA=1<<8
-
-function unpackQuatSmallestThree(bits){
-  const largest=(bits>>>30)&3
-  const invSqrt2=Math.SQRT1_2
-  const dec=u=>((u/1023)*2-1)*invSqrt2
-  const lanes=[dec((bits>>>20)&0x3FF),dec((bits>>>10)&0x3FF),dec(bits&0x3FF)]
-  const out=[0,0,0,0]
-  let src=0,sumSq=0
-  for(let i=0;i<4;i++){
-    if(i!==largest){
-      const v=lanes[src++]
-      out[i]=v
-      sumSq+=v*v
-    }
-  }
-  out[largest]=Math.sqrt(Math.max(0,1-sumSq))
-  const len=Math.hypot(...out)||1
-  return out.map(v=>v/len)
+const replicas=new WeakMap()
+function releaseReplica(state){
+  replicas.get(state)?.free()
+  replicas.delete(state)
 }
-
-function writeTrsMat4(dst,off,px,py,pz,q,sx,sy,sz){
-  const [x,y,z,w]=q
-  const x2=x+x,y2=y+y,z2=z+z
-  const xx=x*x2,xy=x*y2,xz=x*z2
-  const yy=y*y2,yz=y*z2,zz=z*z2
-  const wx=w*x2,wy=w*y2,wz=w*z2
-  dst[off+0]=(1-(yy+zz))*sx; dst[off+1]=(xy+wz)*sx;     dst[off+2]=(xz-wy)*sx;     dst[off+3]=0
-  dst[off+4]=(xy-wz)*sy;     dst[off+5]=(1-(xx+zz))*sy; dst[off+6]=(yz+wx)*sy;     dst[off+7]=0
-  dst[off+8]=(xz+wy)*sz;     dst[off+9]=(yz-wx)*sz;     dst[off+10]=(1-(xx+yy))*sz;dst[off+11]=0
-  dst[off+12]=px;            dst[off+13]=py;            dst[off+14]=pz;            dst[off+15]=1
-}
-
-export function decodeProjectedPieces(raw){
-  if(!raw||typeof raw!=='object')return null
-  const count=raw.n|0
-  if(count<=0||count>4096)return null
-  const joints=new Float32Array(count*16)
-  for(let i=0;i<count;i++){
-    const o=i*16
-    joints[o]=1;joints[o+5]=1;joints[o+10]=1;joints[o+15]=1
-  }
-  if(Array.isArray(raw.z)){
-    for(const idx of raw.z){
-      if(idx>=0&&idx<count)joints.fill(0,idx*16,idx*16+16)
-    }
-  }
-  if(Array.isArray(raw.m)){
-    for(const row of raw.m){
-      const idx=row[0]|0
-      if(idx<0||idx>=count)continue
-      writeTrsMat4(joints,idx*16,row[1]/1000,row[2]/1000,row[3]/1000,unpackQuatSmallestThree(row[4]>>>0),1,1,1)
-    }
-  }
-  if(Array.isArray(raw.s)){
-    for(const row of raw.s){
-      const idx=row[0]|0
-      if(idx<0||idx>=count)continue
-      writeTrsMat4(joints,idx*16,row[1]/1000,row[2]/1000,row[3]/1000,unpackQuatSmallestThree(row[4]>>>0),row[5]/1000,row[6]/1000,row[7]/1000)
-    }
-  }
-  return {version:raw.v??0,count,joints}
-}
-
+const asPieces=row=>row?{...row,joints:new Float32Array(row.joints)}:null
+export function decodeProjectedPieces(raw){return asPieces(JSON.parse(query('pieces',raw)))}
 export function decodeBinaryDelta(input,state){
-  const bytes=input instanceof Uint8Array?input:new Uint8Array(input)
-  if(bytes.length<3||bytes[0]!==BINARY_DELTA_MAGIC||bytes[1]!==BINARY_DELTA_VERSION)
-    throw Error('Unsupported 0xB1 binary delta header')
-  const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength)
-  const decoder=new TextDecoder()
-  const names=state?.names??null
-  const baselines=state?.baselines??null
-  const nextNames=new Map(names??[])
-  const nextBaselines=new Map()
-  let pos=3
-  const readUvarint=()=>{
-    let out=0,mult=1
-    for(let i=0;i<10;i++){
-      if(pos>=bytes.length)throw Error('Truncated varint in 0xB1 delta')
-      const b=bytes[pos++]
-      out+=(b&0x7F)*mult
-      if((b&0x80)===0)return out
-      mult*=128
-    }
-    throw Error('Varint overflow in 0xB1 delta')
+  let native=state&&replicas.get(state)
+  if(!native){
+    native=new networkPlayer.NetReplica(
+      JSON.stringify([...(state?.names??[])]),JSON.stringify([...(state?.baselines??[])]))
+    if(state)replicas.set(state,native)
   }
-  const readIvarint=()=>{
-    const u=readUvarint()>>>0
-    return ((u>>>1)^-(u&1))|0
-  }
-  const readBytes=()=>{
-    const len=readUvarint()
-    if(pos+len>bytes.length)throw Error('Truncated slice in 0xB1 delta')
-    const slice=bytes.subarray(pos,pos+len)
-    pos+=len
-    return slice
-  }
-  const readStr=()=>decoder.decode(readBytes())
-  const readDigest=()=>{
-    if(pos>=bytes.length)throw Error('Truncated digest length')
-    const len=bytes[pos++]
-    if(pos+len>bytes.length)throw Error('Truncated digest bytes')
-    const slice=bytes.subarray(pos,pos+len)
-    pos+=len
-    if(len===32){
-      let hex=''
-      for(let i=0;i<32;i++)hex+=slice[i].toString(16).padStart(2,'0')
-      return hex
+  try{
+    const bytes=input instanceof Uint8Array?input:new Uint8Array(input)
+    const {frame,names,changed,removed}=JSON.parse(native.decode(bytes))
+    for(const entity of frame.entities)if(entity.pieces)entity.pieces=asPieces(entity.pieces)
+    if(state?.names)for(const [key,value] of names)state.names.set(key,value)
+    if(state?.baselines){
+      if(frame.baseline)state.baselines.clear()
+      for(const [key,value] of changed)state.baselines.set(key,value)
+      for(const key of removed)state.baselines.delete(key)
     }
-    return decoder.decode(slice)
-  }
-  const flags=bytes[2]
-  const baseline=Boolean(flags&FLAG_BASELINE)
-  const rewound=Boolean(flags&FLAG_REWOUND)
-  const projected=Boolean(flags&FLAG_PROJECTED)
-  const from=readUvarint()
-  const to=readUvarint()
-  const serverTick=readUvarint()
-  const ack=readUvarint()
-  const next=readUvarint()
-  if(pos>=bytes.length)throw Error('Truncated seat byte')
-  const seatByte=bytes[pos++]
-  const seat=seatByte===255?null:seatByte
-  const generation=readUvarint()
-  const digest=readDigest()
-
-  const nameCount=readUvarint()
-  for(let i=0;i<nameCount;i++){
-    const netId=readUvarint()
-    const name=readStr()
-    nextNames.set(netId,name)
-  }
-
-  if(!baseline&&baselines){
-    for(const [k,v] of baselines)nextBaselines.set(k,v)
-  }
-  const entityCount=readUvarint()
-  const entities=[]
-  for(let i=0;i<entityCount;i++){
-    const netId=readUvarint()
-    const mask=readUvarint()
-    const prev=nextBaselines.get(netId)||{
-      qpos:[0,0,0],at:[0,0,0],rotation:[0,0,0,1],scale:[1,1,1],
-      visible:true,clip:'',seconds:0,tint:[1,1,1],emission:1,opacity:1,parentNetId:0,components:{}
-    }
-    const cur={
-      qpos:[...prev.qpos],at:[...prev.at],rotation:[...prev.rotation],scale:[...prev.scale],
-      visible:prev.visible,clip:prev.clip,seconds:prev.seconds,tint:[...prev.tint],
-      emission:prev.emission,opacity:prev.opacity,parentNetId:prev.parentNetId,
-      components:{...prev.components}
-    }
-    if(mask&BIT_POS){
-      const x=readIvarint(),y=readIvarint(),z=readIvarint()
-      if(mask&BIT_POS_DELTA){
-        cur.qpos=[(prev.qpos[0]+x)|0,(prev.qpos[1]+y)|0,(prev.qpos[2]+z)|0]
-      }else{
-        cur.qpos=[x,y,z]
-      }
-      cur.at=[cur.qpos[0]/1000,cur.qpos[1]/1000,cur.qpos[2]/1000]
-    }
-    if(mask&BIT_ROT){
-      if(pos+4>bytes.length)throw Error('Truncated quaternion')
-      const bits=view.getUint32(pos,true)
-      pos+=4
-      cur.rotation=unpackQuatSmallestThree(bits)
-    }
-    if(mask&BIT_SCALE){
-      cur.scale=[readIvarint()/1000,readIvarint()/1000,readIvarint()/1000]
-    }
-    if(mask&BIT_VIS){
-      if(pos>=bytes.length)throw Error('Truncated visibility')
-      cur.visible=bytes[pos++]!==0
-    }
-    if(mask&BIT_ANIM){
-      cur.clip=readStr()
-      cur.seconds=readUvarint()/1000
-    }
-    if(mask&BIT_STYLE){
-      if(pos+3>bytes.length)throw Error('Truncated tint')
-      cur.tint=[bytes[pos]/255,bytes[pos+1]/255,bytes[pos+2]/255]
-      pos+=3
-      cur.emission=readUvarint()/256
-      if(pos>=bytes.length)throw Error('Truncated opacity')
-      cur.opacity=bytes[pos++]/255
-    }
-    if(mask&BIT_PARENT){
-      cur.parentNetId=readUvarint()
-    }
-    if(mask&BIT_COMPONENTS){
-      cur.components=JSON.parse(readStr())
-    }
-    nextBaselines.set(netId,cur)
-    const id=nextNames.get(netId)||('#'+netId)
-    const parent=cur.parentNetId?(nextNames.get(cur.parentNetId)||null):null
-    const pieces=cur.components?._pieces?decodeProjectedPieces(cur.components._pieces):null
-    entities.push({
-      id,netId,parent,at:cur.at,rotation:cur.rotation,scale:cur.scale,visible:cur.visible,
-      clip:cur.clip||null,seconds:cur.seconds,tint:cur.tint,emission:cur.emission,
-      opacity:cur.opacity,components:cur.components,...(pieces?{pieces}:{})
-    })
-  }
-
-  const removedCount=readUvarint()
-  const removed=[]
-  for(let i=0;i<removedCount;i++){
-    const netId=readUvarint()
-    nextBaselines.delete(netId)
-    const name=nextNames.get(netId)
-    if(name)removed.push(name)
-  }
-
-  const stateJson=(flags&FLAG_STATE)?JSON.parse(readStr()):undefined
-  const events=[]
-  if(flags&FLAG_EVENTS){
-    const count=readUvarint()
-    for(let i=0;i<count;i++){
-      events.push({tick:readUvarint(),id:readStr(),kind:readStr(),detail:readStr()})
-    }
-  }
-  const clock=(flags&FLAG_CLOCK)?JSON.parse(readStr()):undefined
-  const commits=[]
-  if(flags&FLAG_COMMITS){
-    const count=readUvarint()
-    for(let i=0;i<count;i++){
-      const tick=readUvarint()
-      const cDigest=readDigest()
-      const cmdCount=readUvarint()
-      const commands=[]
-      for(let j=0;j<cmdCount;j++)commands.push(readStr())
-      const evCount=readUvarint()
-      const evIds=[]
-      for(let j=0;j<evCount;j++)evIds.push(readStr())
-      commits.push({tick,digest:cDigest,commands,events:evIds})
-    }
-  }
-  let ackSeq,ackTick
-  if(flags&FLAG_ACK_SEQ){
-    ackSeq=readUvarint()
-    ackTick=readUvarint()
-  }
-  // Commit staged decoder state only after the entire frame parses cleanly, so
-  // truncated or corrupt datagrams never wipe or half-mutate client baselines.
-  if(names){
-    names.clear()
-    for(const [k,v] of nextNames)names.set(k,v)
-  }
-  if(baselines){
-    baselines.clear()
-    for(const [k,v] of nextBaselines)baselines.set(k,v)
-  }
-  return {
-    binary:true,mode:projected?'projected':'lockstep',projected,baseline,rewound,
-    from,to,serverTick,ack,next,seat,generation,digest,entities,removed,
-    ...(ackSeq!==undefined?{ackSeq,lastAckSeq:ackSeq,ackTick}:{}),
-    ...(stateJson!==undefined?{state:stateJson}:{}),
-    ...(events.length?{events}:{}),
-    ...(clock!==undefined?{clock}:{}),
-    ...(commits.length?{commits}:{})
-  }
+    return frame
+  }finally{if(!state)native.free()}
 }
 
 const MIGRATION_TIMEOUT_MS=150000
@@ -964,7 +364,7 @@ export class WebSocketTransport{
         if(!frame)continue
         this.#wtHeard=performance.now()
         this.counters.datagramsReceived++
-        if(frame.length>=3&&frame[0]===BINARY_DELTA_MAGIC){
+        if(networkPlayer.pe_net_binary(frame[0]??0,frame.length)){
           this.counters.received+=frame.byteLength
           this.counters.pushes++
           this.counters.datagramPushes++
@@ -984,7 +384,7 @@ export class WebSocketTransport{
         if(head.type==='push')this.counters.datagramPushes++
         if(head.type==='push'||head.type==='res')this.#onMessage(text)
       }
-    }catch{}
+    }catch{}finally{inbox.free()}
   }
   #sendDatagram(text){
     const parts=this.#wtWriter&&splitFrame(this.#wtNext++>>>0,new TextEncoder().encode(text))
@@ -1113,7 +513,7 @@ export class WebSocketTransport{
   #onMessage(data){
     if(data instanceof ArrayBuffer){
       this.counters.received+=data.byteLength
-      if(data.byteLength>=3&&new Uint8Array(data,0,1)[0]===BINARY_DELTA_MAGIC){
+      if(networkPlayer.pe_net_binary(new Uint8Array(data)[0]??0,data.byteLength)){
         this.counters.pushes++
         this.counters.binaryPushes++
         this.counters.binaryBytes+=data.byteLength
@@ -1407,7 +807,6 @@ export class LobbyClient{
   }
 }
 
-let playerModule
 async function compilePlayer(link){
   if(link)return WebAssembly.compile(await link.asset('player_bg.wasm'))
   const reply=await fetch(new URL('player_bg.wasm',import.meta.url),{mode:'same-origin',redirect:'error',signal:AbortSignal.timeout(30000)})
@@ -1516,8 +915,7 @@ export class NetworkPeer{
     // Compile the player once. The sound bank's audio worklet runs the same
     // module, so graph sounds play in 3D as in single-player.
     if(!options?.player){
-      playerModule??=await compilePlayer(options?.remoteAssets&&typeof link.asset==='function'?link:null)
-      await init({module_or_path:playerModule})
+      await prepareNetwork()
       peer.module=playerModule
     }else if(typeof init==='function'){
       await init()
@@ -1808,6 +1206,7 @@ export class NetworkPeer{
       if(accepted.seat!==undefined)this.seat=accepted.seat
       if(accepted.generation!==undefined)this.generation=accepted.generation
       this.shard=accepted.shard??target.shard
+      releaseReplica(this.#binaryState)
       this.#binaryState={names:new Map(),baselines:new Map()}
       this.#lastRequested=0
       const baseSeq=Math.max(accepted.nextSeq??target.nextSeq,target.nextSeq)
@@ -2458,6 +1857,8 @@ export class NetworkPeer{
     this.onroster=null
     this.#transport?.close?.()
     this.#view?.close()
+    this.#predictor?.free()
+    releaseReplica(this.#binaryState)
     this.game.free()
     this.#verified.free()
     this.#pending.length=0
