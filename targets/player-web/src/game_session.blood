@@ -313,10 +313,7 @@ pub struct WebGameSession {
     pub level_serial: u32
     pub scene_epoch: u32
     pub next_cmd_seq: u64
-    pub params_json: pe_codec.SortedMap<str>
-    pub host_params: pe_codec.SortedMap<str>
-    pub param_sources: pe_codec.SortedMap<str>
-    pub param_previews: pe_codec.SortedMap<str>
+    pub param_previews: pe_codec.SortedMap<world.ParamValue>
     pub wasm_bridge: WebGameWasmBridge
     pending_reload: Vec<WebProgramChange> = []
     program_changes: Vec<WebProgramEpoch> = []
@@ -328,130 +325,17 @@ pub struct WebGameSession {
     pub last_err: str
 }
 
-priv fn param_val_to_json(v: world.ParamValue) -> str {
-    let jb = world.JsonBuf.with_capacity(64u64)
-    match v {
-        .Bool { v: b } => jb.push_bool(b)
-        .Number { v: n } => jb.push_f32(n)
-        .Vec2 { v: a } => {
-            jb.push_byte(91u8)
-            jb.push_f32(a[0u64]); jb.push_byte(44u8); jb.push_f32(a[1u64])
-            jb.push_byte(93u8)
-        }
-        .Vec3 { v: a } => jb.push_f32_3(a)
-        .Vec4 { v: a } => jb.push_f32_4(a)
-    }
-    jb.into_str()
-}
-
-priv fn parse_param_val_for_kind(kind: world.ParamType, v: std.json.Value) -> Option<world.ParamValue> {
-    match world.parse_param_input("value",kind,.None,.None,v) {
-        .Ok(pv) => .Some(pv)
-        .Err(_) => .None
-    }
-}
-
-priv fn build_param_store_from_project(project: world.Project) -> world.ParamStore {
-    let store = world.ParamStore.new()
-    let .Some(play) = project.game.play else { return store }
-    if !play.params_json.trim().is_empty() {
-        if (try std.json.Value.parse(play.params_json)) is .Ok(.Object { keys, values }) {
-            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
-            for i in 0u64..n {
-                let name = keys[i]
-                let sv = values[i]
-                if !sv.is_object() { continue }
-                let kind_str = match sv.get_view("type") { .Some(t) => t.as_str() ?? "number", .None => "number" }
-                let kind: world.ParamType = if kind_str == "bool" { .Bool }
-                    else if kind_str == "vec2" { .Vec2 }
-                    else if kind_str == "vec3" { .Vec3 }
-                    else if kind_str == "color" { .Color }
-                    else if kind_str == "vec4" { .Vec4 }
-                    else { .Number }
-                let def_val: world.ParamValue = match sv.get_view("default") {
-                    .Some(dv) => parse_param_val_for_kind(kind, dv.to_owned()) ?? match kind {
-                        .Bool => .Bool { v: false }
-                        .Number => .Number { v: 0.0f32 }
-                        .Vec2 => .Vec2 { v: [0.0f32, 0.0f32] }
-                        .Vec3 | .Color => .Vec3 { v: [0.0f32, 0.0f32, 0.0f32] }
-                        .Vec4 => .Vec4 { v: [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
-                    }
-                    .None => match kind {
-                        .Bool => .Bool { v: false }
-                        .Number => .Number { v: 0.0f32 }
-                        .Vec2 => .Vec2 { v: [0.0f32, 0.0f32] }
-                        .Vec3 | .Color => .Vec3 { v: [0.0f32, 0.0f32, 0.0f32] }
-                        .Vec4 => .Vec4 { v: [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
-                    }
-                }
-                let min_v: Option<f32> = match sv.get_view("min") {
-                    .Some(mv) => match mv.as_f64() { .Some(f) => .Some(f.to_f32()), .None => .None }
-                    .None => .None
-                }
-                let max_v: Option<f32> = match sv.get_view("max") {
-                    .Some(mv) => match mv.as_f64() { .Some(f) => .Some(f.to_f32()), .None => .None }
-                    .None => .None
-                }
-                let unit = match sv.get_view("unit") { .Some(u) => u.as_str() ?? "", .None => "" }
-                let description = match sv.get_view("description") { .Some(d) => d.as_str() ?? "", .None => "" }
-                let slot: Option<u8> = match sv.get_view("slot") {
-                    .Some(sl) => match sl.as_f64() { .Some(f) if f >= 0.0 && f < 64.0 => .Some(f.to_u8()), _ => .None }
-                    .None => .None
-                }
-                let _ = store.define(name, world.ParamSpec {
-                    kind, default_val: def_val, min: min_v, max: max_v, unit, description, slot,
-                })
-            }
-        }
-    }
-    if !play.triggers_json.trim().is_empty() {
-        if (try std.json.Value.parse(play.triggers_json)) is .Ok(.Object { keys, values }) {
-            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
-            for i in 0u64..n {
-                let tv = values[i]
-                let desc = match tv.get_view("description") { .Some(d) => d.as_str() ?? "", .None => "" }
-                let slot: Option<u8> = match tv.get_view("slot") {
-                    .Some(sl) => match sl.as_f64() { .Some(f) if f >= 0.0 && f < 64.0 => .Some(f.to_u8()), _ => .None }
-                    .None => .None
-                }
-                let _ = store.triggers.insert(keys[i].clone(), world.TriggerSpec { description: desc, slot })
-            }
-        }
-    }
-    store
-}
-
 fn WebGameSession.reconcile_params_from_project(mut g: WebGameSession) {
-    let .Some(project) = g.run.template else { return }
-    let next_store = build_param_store_from_project(project)
-    let next_params = pe_codec.SortedMap.new<str>()
-    let next_sources = pe_codec.SortedMap.new<str>()
-    for i in 0u64..next_store.specs.len() {
-        let .Some(k) = next_store.specs.key_at(i) else { continue }
-        let ks = k.to_owned()
-        let .Some(sp) = next_store.specs.val_at_view(i) else { continue }
-        let committed_json = param_val_to_json(sp.default_val)
-        let source = "default"
-        if g.host_params.get_cloned(ks) is .Some(hv_json) && (try std.json.Value.parse(hv_json)) is .Ok(hv) {
-            if next_store.host_value(project,ks,hv) is .Ok(pv) {
-                let _ = next_store.set(ks,pv)
-                committed_json = param_val_to_json(pv)
-                source = "host"
-            }
+    let next = pe_codec.SortedMap.new<world.ParamValue>()
+    for i in 0u64..g.param_previews.len() {
+        let name = g.param_previews.keys_view()[i]
+        let old = g.param_previews.val(i).to_owned()
+        if (try std.json.Value.parse(old.json_text())) is .Ok(raw) &&
+            g.run.state.play.params.checked_value(name,raw,.Host) is .Ok(value) {
+            let _ = next.insert(name.clone(),value)
         }
-        if g.param_previews.get_cloned(ks) is .Some(pv_json) {
-            if (try std.json.Value.parse(pv_json)) is .Ok(pv_v) && next_store.host_value(project,ks,pv_v) is .Ok(pv) {
-                let _ = next_store.set(ks,pv)
-            } else {
-                let _ = g.param_previews.remove(ks)
-            }
-        }
-        let _ = next_params.insert(ks.clone(), committed_json)
-        let _ = next_sources.insert(ks, source)
     }
-    g.run.state.play.params = move next_store
-    g.params_json = move next_params
-    g.param_sources = move next_sources
+    g.param_previews = move next
 }
 
 priv fn is_scene_rearranged_only(old_p: world.Project, new_p: world.Project) -> bool {
@@ -515,29 +399,6 @@ pub fn WebGameSession.open(world_text: str, code_bytes: [u8]) -> Result<WebGameS
     let named = web_named_sounds(run.state.play.named_sounds)
     bank.feed_tick(run.state.tick, sound_scene_from_lens(run.state.play.camera), [], move named, true)
 
-    let params = pe_codec.SortedMap.new<str>()
-    let param_sources = pe_codec.SortedMap.new<str>()
-    // Populate from authoritative `run.state.play.params` (declared under `game.play.params`)
-    for i in 0u64..run.state.play.params.values.len() {
-        if run.state.play.params.values.key_at(i) is .Some(k) && run.state.play.params.values.val_at_view(i) is .Some(v) {
-            let ks = k.to_owned()
-            let _ = params.insert(ks.clone(), param_val_to_json(v.to_owned()))
-            let _ = param_sources.insert(ks, "default")
-        }
-    }
-    // Fallback for legacy top-level `game.params`
-    if params.is_empty() {
-        if (try web_game_value(world_text)) is .Ok(gv) {
-                if gv.get_view("params") is .Some(.Object { keys, values }) {
-                    let n = if keys.len() < values.len() { keys.len() } else { values.len() }
-                    for i in 0u64..n {
-                        let _ = params.insert(keys[i].clone(), std.json.Value.encode(values[i]))
-                        let _ = param_sources.insert(keys[i].clone(), "default")
-                    }
-                }
-        }
-    }
-
     .Ok(WebGameSession {
         linked: move linked
         world_text: world_text.clone()
@@ -552,10 +413,7 @@ pub fn WebGameSession.open(world_text: str, code_bytes: [u8]) -> Result<WebGameS
         level_serial: 0u32
         scene_epoch: 1u32
         next_cmd_seq: 1u64
-        params_json: move params
-        host_params: pe_codec.SortedMap.new<str>()
-        param_sources: move param_sources
-        param_previews: pe_codec.SortedMap.new<str>()
+        param_previews: pe_codec.SortedMap.new<world.ParamValue>()
         wasm_bridge: WebGameWasmBridge.none()
         instrumented: false
         last_out: ""
@@ -706,6 +564,7 @@ pub fn WebGameSession.reset(mut g: WebGameSession, seed_opt: Option<u32>, seat_o
     let linked = linked_for_play(authored, g.script_source, started, mut new_run)?
     g.linked = move linked
     g.run = move new_run
+    g.param_previews.clear()
     g.scene_epoch += 1u32
     g.program_changes.clear()
     g.pending_reload.clear()
@@ -1634,123 +1493,56 @@ fn WebGameSession.reload_program_from(
 
 
 pub fn WebGameSession.params_json_str(mut g: WebGameSession) -> str {
-    let jb = world.JsonBuf.with_capacity(128u64)
-    jb.push_byte(123u8)
-    for i in 0u64..g.params_json.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        if g.params_json.key_at(i) is .Some(k) {
-            let ks = k.to_owned()
-            jb.push_key(ks)
-            if g.param_previews.get_view(ks) is .Some(pv) {
-                jb.push_raw(pv)
-            } else {
-                jb.push_raw(g.params_json.val_at_view(i) ?? "null")
-            }
-        }
-    }
-    jb.push_byte(125u8)
-    let out = jb.into_str()
+    let out = g.run.parameter_info(g.param_previews,false)
     g.last_out = out.clone()
     out
 }
 
 pub fn WebGameSession.describe_params_json(mut g: WebGameSession) -> str {
-    let jb = world.JsonBuf.with_capacity(256u64)
-    jb.push_raw("{\"params\":{")
-    for i in 0u64..g.params_json.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        if g.params_json.key_at(i) is .Some(k) {
-            let ks = k.to_owned()
-            jb.push_key(ks)
-            if g.param_previews.get_view(ks) is .Some(pv) {
-                jb.push_raw("{\"value\":")
-                jb.push_raw(pv)
-                jb.push_raw(",\"source\":\"preview\"}")
-            } else {
-                let src = g.param_sources.get_cloned(ks) ?? "default"
-                jb.push_raw("{\"value\":")
-                jb.push_raw(g.params_json.val_at_view(i) ?? "null")
-                jb.push_raw(",\"source\":")
-                jb.push_str(src)
-                jb.push_byte(125u8)
-            }
-        }
-    }
-    jb.push_raw("}}")
-    let out = jb.into_str()
+    let out = g.run.parameter_info(g.param_previews,true)
     g.last_out = out.clone()
     out
 }
 
-pub fn WebGameSession.set_param(mut g: WebGameSession, name: str, val_json: str) -> Result<u32, str> {
-    let .Some(authored) = g.run.template else { return .Err("web session has no authored project") }
-    let parsed = std.json.Value.parse(val_json) catch { _ => {
-        g.last_err = "invalid parameter JSON"
-        return .Err("invalid parameter JSON")
-    } }
-    let pv = match g.run.state.play.params.host_value(authored,name,parsed) {
-        .Ok(v) => v
-        .Err(why) => { g.last_err = why.clone(); return .Err(why) }
+priv fn WebGameSession.read_host_value(mut g: WebGameSession, text: str) -> Result<std.json.Value,str> {
+    let .Ok(value) = try std.json.Value.parse(text) else {
+        g.last_err = "invalid parameter or trigger JSON"
+        return .Err(g.last_err.clone())
     }
-    g.run.state.play.params.set(name,pv)?
-    let normalized = param_val_to_json(pv)
-    let _ = g.params_json.insert(name.clone(), normalized.clone())
-    let _ = g.host_params.insert(name.clone(), normalized.clone())
-    let _ = g.param_sources.insert(name.clone(), "host")
-    let _ = g.param_previews.remove(name)
-    .Ok(g.run.state.tick)
+    .Ok(move value)
 }
 
-pub fn WebGameSession.set_param_preview(mut g: WebGameSession, name: str, val_json: str) -> Result<(), str> {
-    let .Some(authored) = g.run.template else { return .Err("web session has no authored project") }
-    let parsed = std.json.Value.parse(val_json) catch { _ => {
-        g.last_err = "invalid parameter preview JSON"
-        return .Err("invalid parameter preview JSON")
-    } }
-    let pv = match g.run.state.play.params.host_value(authored,name,parsed) {
+pub fn WebGameSession.set_param(mut g: WebGameSession, name: str, val_json: str) -> Result<u32,str> {
+    let value = g.read_host_value(val_json)?
+    let tick = match g.run.set_param(name,value) {
+        .Ok(t) => t
+        .Err(why) => { g.last_err = why.clone(); return .Err(why) }
+    }
+    let _ = g.param_previews.remove(name)
+    .Ok(tick)
+}
+
+pub fn WebGameSession.set_param_preview(mut g: WebGameSession, name: str, val_json: str) -> Result<(),str> {
+    let raw = g.read_host_value(val_json)?
+    let value = match g.run.state.play.params.checked_value(name,raw,.Host) {
         .Ok(v) => v
         .Err(why) => { g.last_err = why.clone(); return .Err(why) }
     }
-    g.run.state.play.params.set(name,pv)?
-    let normalized = param_val_to_json(pv)
-    let _ = g.param_previews.insert(name.clone(), normalized.clone())
+    let _ = g.param_previews.insert(name.clone(),value)
     .Ok(())
 }
 
 pub fn WebGameSession.clear_param_preview(mut g: WebGameSession, name: str) {
-    if name.is_empty() {
-        g.param_previews.clear()
-        for i in 0u64..g.params_json.len() {
-            if g.params_json.key_at(i) is .Some(k) && g.params_json.val_at_view(i) is .Some(vj) {
-                let ks = k.to_owned()
-                if g.run.state.play.params.specs.get_view(ks) is .Some(sp) {
-                    if (try std.json.Value.parse(vj.to_owned())) is .Ok(v) {
-                        if parse_param_val_for_kind(sp.kind, v) is .Some(pv) {
-                            let _ = g.run.state.play.params.set(ks, pv)
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        let _ = g.param_previews.remove(name)
-        if g.params_json.get_cloned(name) is .Some(vj) {
-            if g.run.state.play.params.specs.get_view(name) is .Some(sp) {
-                if (try std.json.Value.parse(vj)) is .Ok(v) {
-                    if parse_param_val_for_kind(sp.kind, v) is .Some(pv) {
-                        let _ = g.run.state.play.params.set(name, pv)
-                    }
-                }
-            }
-        }
-    }
+    if name.is_empty() { g.param_previews.clear() }
+    else { let _ = g.param_previews.remove(name) }
 }
 
-pub fn WebGameSession.trigger(mut g: WebGameSession, name: str, detail_json: str) -> u32 {
-    let t = g.run.state.tick
-    g.run.events.push(world.SimEvent.new(t, name, detail_json))
-    g.sync_sound_after_step(false)
-    t
+pub fn WebGameSession.trigger(mut g: WebGameSession, name: str, detail_json: str) -> Result<u32,str> {
+    let detail = g.read_host_value(detail_json)?
+    match g.run.trigger(name,detail) {
+        .Ok(tick) => .Ok(tick)
+        .Err(why) => { g.last_err = why.clone(); .Err(why) }
+    }
 }
 
 /// Renders `frames` of 48 kHz stereo PCM directly from the game's live `packages/sound` mixer.

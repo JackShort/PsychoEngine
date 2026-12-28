@@ -5,7 +5,7 @@ test "live parameters: browser previews respect writers, vector bounds, colors a
       "game": {
         "schema":1,"id":"live-test","name":"Live","scene":"main","rules":"game","seed":1,"tickLimit":600,
         "environment":{"waterY":-10},"terrain":{"form":"void","water":"dry"},
-        "play":{"state":{},"controls":{"move":false,"actions":[]},"params":{
+        "play":{"state":{},"controls":{"move":false,"actions":[]},"triggers":{"door":{"writers":["host"]},"hidden":{"writers":["script"]}},"params":{
             "wind":{"type":"vec2","default":[0,0],"min":-1,"max":1},
             "tint":{"type":"color","default":"#00ff00","writers":["host"]},
             "secret":{"type":"bool","default":false,"writers":["script"]}
@@ -18,7 +18,13 @@ test "live parameters: browser previews respect writers, vector bounds, colors a
       }}]}
     }"##
     let .Ok(g) = WebGameSession.open(doc,[]) else { assert false; return }
-    assert g.set_param("wind","[0.75,1]").is_ok()
+    assert g.set_param("wind","[0.75,1]") == .Ok(1u32)
+    assert g.trigger("door",r#"{"key":1}"#) == .Ok(1u32)
+    assert g.trigger("door","null") == .Ok(1u32)
+    assert g.trigger("hidden","{}").is_err()
+    assert g.trigger("absent","null").is_err()
+    assert g.run.state.play.params.get("wind") == .Some(.Vec2 { v: [0.0f32,0.0f32] })
+    assert g.run.inputs.count_at_tick(1u32) == 3u64
     assert g.set_param_preview("wind","[0,-1]").is_ok()
     assert g.set_param_preview("tint","\"#4080ff\"").is_ok()
     let before = g.describe_params_json()
@@ -29,6 +35,12 @@ test "live parameters: browser previews respect writers, vector bounds, colors a
     assert g.set_param_preview("wind","[0,1.1]").is_err()
     assert g.set_param_preview("tint","[0,1,66]").is_err()
     assert before==g.describe_params_json()
+    assert g.run.state.play.params.get("wind") == .Some(.Vec2 { v: [0.0f32,0.0f32] })
+    assert before.contains("\"pending\":[0.75,1")
+    assert g.advance(1u32) == .Ok(1u32)
+    assert g.run.state.play.params.history.get_view("door") is .Some(t) && t.count == 2u32
+    assert !g.describe_params_json().contains("\"pending\"")
+    assert g.params_json_str().contains("\"source\":\"preview\"")
     g.clear_param_preview("")
     let .Some(.Vec2 { v }) = g.run.state.play.params.get("wind") else { assert false; return }
     assert v[0u64]==0.75f32 && v[1u64]==1.0f32
