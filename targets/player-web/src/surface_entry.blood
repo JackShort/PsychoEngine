@@ -1,0 +1,317 @@
+/// Browser text-entry composition and echo lifetime state for `WebInputRules`.
+/// Keeps composition state and commit-scoped echo suppression in the compiled
+/// input path while `web/platform.mjs` remains a thin DOM and timer adapter.
+namespace pe_player_web
+
+struct PendingEcho {
+    token: u64
+    text: str
+}
+
+struct SurfaceEntry {
+    editor: str = ""
+    composing: bool = false
+    next_commit: u64 = 0u64
+    pending_echo: Option<PendingEcho> = .None
+}
+
+priv fn entry_status_json(composing: bool) -> str {
+    if composing { "{\"composing\":true}" } else { "{\"composing\":false}" }
+}
+
+priv fn entry_route_json(composing: bool, kind: str, field_name: str, value: str, node: str, expire: u64 = 0u64) -> str {
+    let jb = world.JsonBuf.with_capacity(value.len + node.len + 96u64)
+    jb.push_raw("{\"composing\":")
+    jb.push_bool(composing)
+    jb.push_raw(",\"route\":{\"type\":")
+    jb.push_str(kind)
+    jb.push_byte(44u8)
+    jb.push_key(field_name)
+    jb.push_str(value)
+    jb.push_raw(",\"node\":")
+    jb.push_str(node)
+    jb.push_byte(125u8)
+    if expire != 0u64 {
+        jb.push_raw(",\"expire\":")
+        jb.push_u64(expire)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn entry_legacy_json(v: std.json.Value) -> str {
+    match page_text(v, "inputType") {
+        "deleteContentBackward" => return "{\"key\":\"Backspace\"}"
+        "deleteContentForward" | "deleteByCut" => return "{\"key\":\"Delete\"}"
+        "insertLineBreak" => return "{\"key\":\"Enter\"}"
+        _ => {}
+    }
+    let data = page_text(v, "text")
+    if data.is_empty() { return "{}" }
+    let out = world.JsonBuf.with_capacity(data.len + 16u64)
+    out.push_raw("{\"text\":")
+    out.push_str(data)
+    out.push_byte(125u8)
+    out.into_str()
+}
+
+fn SurfaceEntry.clear_echo(mut e: SurfaceEntry) {
+    e.pending_echo = .None
+}
+
+fn SurfaceEntry.request(mut e: SurfaceEntry, v: std.json.Value) -> str {
+    match page_text(v, "mode") {
+        "" => return entry_legacy_json(v)
+        "editor" => {
+            let next = page_text(v, "editor")
+            if e.editor != next {
+                e.editor = move next
+                e.composing = false
+                e.pending_echo = .None
+            }
+            return entry_status_json(e.composing)
+        }
+        "blur" => {
+            e.composing = false
+            e.pending_echo = .None
+            return entry_status_json(false)
+        }
+        "compositionstart" => {
+            e.composing = !e.editor.is_empty()
+            e.pending_echo = .None
+            return entry_status_json(e.composing)
+        }
+        "compositionupdate" => {
+            if !e.composing || e.editor.is_empty() { return entry_status_json(false) }
+            let data = page_text(v, "text")
+            return entry_route_json(true, "composition", "text", data, e.editor)
+        }
+        "compositionend" => {
+            if !e.composing || e.editor.is_empty() { return entry_status_json(false) }
+            e.composing = false
+            let data = page_text(v, "text")
+            if data.is_empty() {
+                e.pending_echo = .None
+                return entry_route_json(false, "compositionend", "text", "", e.editor)
+            }
+            e.next_commit += 1u64
+            let token = e.next_commit
+            e.pending_echo = .Some(PendingEcho { token, text: data.clone() })
+            return entry_route_json(false, "compositionend", "text", data, e.editor, token)
+        }
+        "expire" => {
+            if v.get_view("token") is .Some(tv) && tv.as_u64() is .Some(token) && token != 0u64 {
+                if e.pending_echo is .Some(active) && active.token == token {
+                    e.pending_echo = .None
+                }
+            }
+            return entry_status_json(e.composing)
+        }
+        "paste" => {
+            if e.composing || e.editor.is_empty() { return entry_status_json(e.composing) }
+            let data = page_text(v, "text")
+            if data.is_empty() { return entry_status_json(false) }
+            e.pending_echo = .None
+            return entry_route_json(false, "paste", "text", data, e.editor)
+        }
+        "input" => {
+            if surface_flag(v, "isComposing") || e.composing || e.editor.is_empty() {
+                return entry_status_json(e.composing)
+            }
+            match page_text(v, "inputType") {
+                "deleteContentBackward" => {
+                    e.pending_echo = .None
+                    return entry_route_json(false, "key", "key", "Backspace", e.editor)
+                }
+                "deleteContentForward" | "deleteByCut" => {
+                    e.pending_echo = .None
+                    return entry_route_json(false, "key", "key", "Delete", e.editor)
+                }
+                "insertLineBreak" => {
+                    e.pending_echo = .None
+                    return entry_route_json(false, "key", "key", "Enter", e.editor)
+                }
+                _ => {}
+            }
+            let data = page_text(v, "text")
+            if data.is_empty() { return entry_status_json(false) }
+            let matched = match e.pending_echo {
+                .Some(active) => active.text == data
+                .None => false
+            }
+            e.pending_echo = .None
+            if matched { return entry_status_json(false) }
+            return entry_route_json(false, "text", "text", data, e.editor)
+        }
+        _ => return entry_status_json(e.composing)
+    }
+}
+
+priv fn entry_ask(mut r: WebInputRules, payload: str) -> std.json.Value {
+    let .Ok(raw) = r.page(payload) else {
+        assert false
+        return .Null
+    }
+    std.json.Value.parse(raw) catch { _ => { assert false; return .Null } }
+}
+
+test "composition echo expiry only retires its matching commit (ER-256)" {
+    let r = WebInputRules.new()
+    let edits = Vec.new<str>()
+
+    let s0 = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"editor\",\"editor\":\"name\"}")
+    assert !j_bool_or(s0, "composing", true)
+
+    // Commit #1 ("明") before expiry #1 runs.
+    let s1 = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionstart\"}")
+    assert j_bool_or(s1, "composing", false)
+    let c1 = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionend\",\"text\":\"明\"}")
+    let tok1 = match c1.get_view("expire") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    assert tok1 == 1u64
+    if c1.get_view("route") is .Some(rt) { edits.push(rt.encode()) }
+
+    // Commit #2 (same value "明") in the same field before expiry #1 runs.
+    let s2 = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionstart\"}")
+    assert j_bool_or(s2, "composing", false)
+    let c2 = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionend\",\"text\":\"明\"}")
+    let tok2 = match c2.get_view("expire") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    assert tok2 == 2u64
+    if c2.get_view("route") is .Some(rt) { edits.push(rt.encode()) }
+
+    // Deliver Commit #1's stale expiry first, then Commit #2's corresponding echo input event.
+    let e1 = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"expire\",\"token\":${tok1}}")
+    assert !j_bool_or(e1, "composing", true)
+    let dup = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"input\",\"isComposing\":false,\"inputType\":\"insertCompositionText\",\"text\":\"明\"}")
+    assert dup.get_view("route") is .None
+
+    // Deliver Commit #2's expiry; a later ordinary input with the same text submits normally.
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"expire\",\"token\":${tok2}}")
+    assert edits.len() == 2u64
+
+    let later = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"input\",\"isComposing\":false,\"inputType\":\"insertText\",\"text\":\"明\"}")
+    assert later.get_view("route") is .Some(rt) && page_text(rt, "type") == "text" && page_text(rt, "text") == "明" && page_text(rt, "node") == "name"
+}
+
+test "composition echo handles delayed events, field changes, focus loss and ordinary keystrokes (ER-256)" {
+    let r = WebInputRules.new()
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"editor\",\"editor\":\"first\"}")
+
+    // 1) Delayed expiry firing during an active composition must preserve composing=true.
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionstart\"}")
+    let c1 = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionend\",\"text\":\"日\"}")
+    let tok1 = match c1.get_view("expire") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    assert tok1 == 1u64
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionstart\"}")
+    let stale_mid = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"expire\",\"token\":${tok1}}")
+    assert j_bool_or(stale_mid, "composing", false)
+    let upd = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionupdate\",\"text\":\"本\"}")
+    assert upd.get_view("route") is .Some(rt) && page_text(rt, "type") == "composition" && page_text(rt, "text") == "本"
+    let c2 = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionend\",\"text\":\"本\"}")
+    let tok2 = match c2.get_view("expire") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    assert tok2 == 2u64
+
+    // 2) Field change clears pending echo and never suppresses the same text typed in the new field.
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"editor\",\"editor\":\"second\"}")
+    let in_second = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"input\",\"isComposing\":false,\"inputType\":\"insertText\",\"text\":\"本\"}")
+    assert in_second.get_view("route") is .Some(rt) && page_text(rt, "type") == "text" && page_text(rt, "text") == "本" && page_text(rt, "node") == "second"
+    // Delayed expiry from the old field cannot retire a fresh commit in the new field.
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionstart\"}")
+    let c3 = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionend\",\"text\":\"本\"}")
+    let tok3 = match c3.get_view("expire") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    assert tok3 == 3u64
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"expire\",\"token\":${tok2}}")
+    let echo3 = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"input\",\"isComposing\":false,\"inputType\":\"insertFromComposition\",\"text\":\"本\"}")
+    assert echo3.get_view("route") is .None
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"expire\",\"token\":${tok3}}")
+
+    // 3) Focus loss (blur) cancels composition/echo while keeping the focused editor for refocus.
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionstart\"}")
+    let c4 = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionend\",\"text\":\"明\"}")
+    let tok4 = match c4.get_view("expire") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"blur\"}")
+    let stray_end = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionend\",\"text\":\"late\"}")
+    assert stray_end.get_view("route") is .None
+    let after_blur = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"input\",\"isComposing\":false,\"inputType\":\"insertText\",\"text\":\"明\"}")
+    assert after_blur.get_view("route") is .Some(rt) && page_text(rt, "type") == "text" && page_text(rt, "text") == "明" && page_text(rt, "node") == "second"
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"expire\",\"token\":${tok4}}")
+
+    // 4) An ordinary keystroke immediately following composition (before expiry) retires any unconsumed echo.
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionstart\"}")
+    let c5 = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionend\",\"text\":\"a\"}")
+    let tok5 = match c5.get_view("expire") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    // Bare modifier press must not retire the pending echo prematurely, while an ordinary keystroke does.
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"key\",\"code\":\"ShiftLeft\",\"character\":\"Shift\",\"editor\":true,\"editing\":true}")
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"key\",\"code\":\"KeyA\",\"character\":\"a\",\"editor\":true,\"editing\":true}")
+    let typed_a = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"input\",\"isComposing\":false,\"inputType\":\"insertText\",\"text\":\"a\"}")
+    assert typed_a.get_view("route") is .Some(rt) && page_text(rt, "type") == "text" && page_text(rt, "text") == "a" && page_text(rt, "node") == "second"
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"expire\",\"token\":${tok5}}")
+
+    // 5) Delayed input after matching expiry still submits; cancelled empty composition never swallows Backspace.
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionstart\"}")
+    let c6 = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionend\",\"text\":\"x\"}")
+    let tok6 = match c6.get_view("expire") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"expire\",\"token\":${tok6}}")
+    let delayed_x = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"input\",\"isComposing\":false,\"inputType\":\"insertText\",\"text\":\"x\"}")
+    assert delayed_x.get_view("route") is .Some(rt) && page_text(rt, "type") == "text" && page_text(rt, "text") == "x"
+
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionstart\"}")
+    let cancelled = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionend\",\"text\":\"\"}")
+    assert cancelled.get_view("expire") is .None
+    assert cancelled.get_view("route") is .Some(rt) && page_text(rt, "type") == "compositionend" && page_text(rt, "text") == ""
+    let bs = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"input\",\"isComposing\":false,\"inputType\":\"deleteContentBackward\",\"text\":null}")
+    assert bs.get_view("route") is .Some(rt) && page_text(rt, "type") == "key" && page_text(rt, "key") == "Backspace"
+}
+
+test "composition echo retires once and ignores invalid tokens and modifiers (ER-256)" {
+    let r = WebInputRules.new()
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"editor\",\"editor\":\"field\"}")
+
+    // Commit #1 with its own echo BEFORE Commit #2, then Commit #2, then stale expire #1 -> echo #2.
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionstart\"}")
+    let c1 = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionend\",\"text\":\"明\"}")
+    let tok1 = match c1.get_view("expire") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    let echo1 = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"input\",\"isComposing\":false,\"text\":\"明\"}")
+    assert echo1.get_view("route") is .None
+
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionstart\"}")
+    let c2 = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionend\",\"text\":\"明\"}")
+    let tok2 = match c2.get_view("expire") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    assert tok2 == 2u64
+
+    // Invalid tokens, bare modifiers, IME Process key, and stale tok1 must NOT clear commit #2's pending echo.
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"expire\",\"token\":0}")
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"expire\",\"token\":-1}")
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"expire\",\"token\":1.5}")
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"expire\",\"token\":\"2\"}")
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"expire\",\"token\":null}")
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"expire\",\"token\":${tok1}}")
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"key\",\"code\":\"ShiftLeft\",\"character\":\"Shift\",\"editor\":true,\"editing\":true}")
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"key\",\"code\":\"KeyA\",\"character\":\"Process\",\"editor\":true,\"editing\":true}")
+
+    // Matching echo #2 is consumed once.
+    let echo2 = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"input\",\"isComposing\":false,\"text\":\"明\"}")
+    assert echo2.get_view("route") is .None
+    // A second identical input right after echo #2 IS a real edit.
+    let real = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"input\",\"isComposing\":false,\"text\":\"明\"}")
+    assert real.get_view("route") is .Some(rt) && page_text(rt, "type") == "text" && page_text(rt, "text") == "明" && page_text(rt, "node") == "field"
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"expire\",\"token\":${tok2}}")
+
+    // Non-matching virtual keyboard input and paste both retire an unconsumed echo.
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionstart\"}")
+    let c3 = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionend\",\"text\":\"a\"}")
+    let tok3 = match c3.get_view("expire") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    let b = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"input\",\"isComposing\":false,\"text\":\"b\"}")
+    assert b.get_view("route") is .Some(rt) && page_text(rt, "type") == "text" && page_text(rt, "text") == "b"
+    let a = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"input\",\"isComposing\":false,\"text\":\"a\"}")
+    assert a.get_view("route") is .Some(rt) && page_text(rt, "type") == "text" && page_text(rt, "text") == "a"
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"expire\",\"token\":${tok3}}")
+
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionstart\"}")
+    let c4 = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"compositionend\",\"text\":\"p\"}")
+    let tok4 = match c4.get_view("expire") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    let pasted = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"paste\",\"text\":\"p\"}")
+    assert pasted.get_view("route") is .Some(rt) && page_text(rt, "type") == "paste" && page_text(rt, "text") == "p"
+    let typed_p = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"input\",\"isComposing\":false,\"text\":\"p\"}")
+    assert typed_p.get_view("route") is .Some(rt) && page_text(rt, "type") == "text" && page_text(rt, "text") == "p"
+    let _ = entry_ask(mut r, "{\"op\":\"surface\",\"kind\":\"entry\",\"mode\":\"expire\",\"token\":${tok4}}")
+}

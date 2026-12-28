@@ -382,7 +382,7 @@ function sound(gesture=true){
   }
   audio.unlock()
 }
-let composing=false,justCommitted=null,lastEditor=''
+let composing=false,lastEditor=''
 function aria(el,name,value){
   if(value==null||value==='')el.removeAttribute('aria-'+name)
   else if(el.getAttribute('aria-'+name)!==String(value))el.setAttribute('aria-'+name,String(value))
@@ -472,7 +472,7 @@ function accessibility(packet){
   // An open select keeps focus and points at its highlighted option.
   aria(surface,'activedescendant',target&&!packet.editing?mirrorId(target.activeDescendant||target.id):null)
   const editor=packet.editing&&target?target.id:''
-  if(editor!==lastEditor){composing=false;justCommitted=null;entry.value='';lastEditor=editor}
+  if(editor!==lastEditor){entryEvent('editor',{editor});entry.value='';lastEditor=editor}
   if(editor){
     entry.hidden=false
     entry.dir=target.rtl?'rtl':'ltr'
@@ -561,6 +561,14 @@ let launchSeed
 // returns the UI and game actions to dispatch in this same user gesture.
 function intent(kind,fields){
   return JSON.parse(rules.surfaceIntent(JSON.stringify({op:'surface',kind,...fields})))
+}
+function entryEvent(mode,fields){
+  if(!rules){composing=false;return {}}
+  const action=intent('entry',{mode,...fields})
+  composing=!!action.composing
+  if(action.route)route(action.route)
+  if(action.expire)setTimeout(()=>{entryEvent('expire',{token:action.expire})},0)
+  return action
 }
 function command(c,list){
   if(c.kind==='input'){rules.menuInput(c.name,JSON.stringify(c.value??null));return}
@@ -760,28 +768,16 @@ function actions(){
      if(bindingState.listening)binding(intent('capture',{code:e.code,down:false,...keyFlags(e)}))
   })
   entry.addEventListener('input',e=>{
-    if(e.isComposing||composing||!lastEditor)return
-    if(justCommitted!==null&&e.data===justCommitted){justCommitted=null;return}
-    const action=intent('entry',{inputType:e.inputType,text:e.data})
-    if(action.key)route({type:'key',key:action.key,node:lastEditor})
-    if(action.text)route({type:'text',text:action.text,node:lastEditor})
+    entryEvent('input',{isComposing:!!e.isComposing,inputType:e.inputType,text:e.data})
   })
   // A textarea reports a paste without its text, so read the clipboard here.
   entry.addEventListener('paste',e=>{
     e.preventDefault()
-    const text=e.clipboardData?.getData('text/plain')
-    if(text&&lastEditor&&!composing)route({type:'paste',text,node:lastEditor})
+    entryEvent('paste',{text:e.clipboardData?.getData('text/plain')})
   })
-  entry.addEventListener('compositionstart',()=>{composing=!!lastEditor;justCommitted=null})
-  entry.addEventListener('compositionupdate',e=>{
-    if(composing)route({type:'composition',text:e.data,node:lastEditor})
-  })
-  entry.addEventListener('compositionend',e=>{
-    if(!composing)return
-    composing=false;justCommitted=e.data
-    route({type:'compositionend',text:e.data,node:lastEditor})
-    setTimeout(()=>{justCommitted=null},0)
-  })
+  entry.addEventListener('compositionstart',()=>{entryEvent('compositionstart')})
+  entry.addEventListener('compositionupdate',e=>{entryEvent('compositionupdate',{text:e.data})})
+  entry.addEventListener('compositionend',e=>{entryEvent('compositionend',{text:e.data})})
   surface.addEventListener('contextmenu',e=>e.preventDefault())
   surface.addEventListener('wheel',e=>{
     e.preventDefault()
@@ -838,7 +834,7 @@ function actions(){
   }
   for(const name of ['pointerdown','pointermove','pointerup','pointercancel'])surface.addEventListener(name,point)
   addEventListener('blur',()=>{
-    composing=false;justCommitted=null
+    entryEvent('blur')
     if(rules&&deviceState({loss:'blur',capturing:!!(cursor.acquired||cursor.locked||cursor.pending),...cursor.lossPolicy()}).pause)change('paused')
     cursor.release();haptics?.stop();focused=false;bindingState.listening=null;device({kind:'blur',owner:'platform'});resetInput();route({type:'cancel'})})
   addEventListener('focus',()=>{focused=true})

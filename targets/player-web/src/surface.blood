@@ -97,7 +97,13 @@ priv fn WebInputRules.surface_key(mut r: WebInputRules, v: std.json.Value) -> st
     let system = chord || alt
     if surface_flag(v,"listening") { return r.surface_capture(v,true,true,system) }
     let editing = surface_flag(v,"editing")
-    if editing && surface_flag(v,"editor") {
+    let editor = surface_flag(v,"editor")
+    let character = page_text(v,"character")
+    if !surface_flag(v,"isComposing") && !r.entry.composing && (editing || !r.entry.editor.is_empty())
+        && world.Modifiers.code(code) is .None && character != "Process" {
+        r.entry.clear_echo()
+    }
+    if editing && editor {
         if world.editor_key(code, surface_flag(v,"ctrl"), alt, meta) is .Some((key, control)) {
             let out = world.JsonBuf.with_capacity(72u64)
             out.push_raw("{\"prevent\":true,\"editor\":")
@@ -128,7 +134,6 @@ priv fn WebInputRules.surface_key(mut r: WebInputRules, v: std.json.Value) -> st
         if v.get_view("sinceRelease") is .Some(t) && t.as_f64() is .Some(ms) && ms < 150.0 { return result.json() }
     }
     result.arm = !editing
-    let character = page_text(v,"character")
     let printable = surface_character(character)
     if editing && printable { return result.json() }
     result.prevent = code == "Tab" || code == "Space" || code == "Enter" || code == "Backspace" || code.starts_with("Arrow")
@@ -222,21 +227,7 @@ fn WebInputRules.surface_intent(mut r: WebInputRules, v: std.json.Value) -> str 
         "arcade" => return r.arcade.request(v).encode()
         "key" => return r.surface_key(v)
         "capture" => return r.surface_capture(v,surface_flag(v,"down"),false,false)
-        "entry" => {
-            match page_text(v,"inputType") {
-                "deleteContentBackward" => return "{\"key\":\"Backspace\"}"
-                "deleteContentForward" | "deleteByCut" => return "{\"key\":\"Delete\"}"
-                "insertLineBreak" => return "{\"key\":\"Enter\"}"
-                _ => {}
-            }
-            let data = page_text(v,"text")
-            if data.is_empty() { return "{}" }
-            let out = world.JsonBuf.with_capacity(data.len + 16u64)
-            out.push_raw("{\"text\":")
-            out.push_str(data)
-            out.push_byte(125u8)
-            return out.into_str()
-        }
+        "entry" => return r.entry.request(v)
         "button" => {
             let down = surface_flag(v,"down")
             let held = r.surface_modifiers(v)
