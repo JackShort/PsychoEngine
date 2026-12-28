@@ -1,0 +1,340 @@
+/// Semantic display data. Renderers supply viewport size and text metrics and
+/// draw the returned rows, labels, meter and in-world symbols.
+namespace world
+
+priv fn hud_text(v: std.json.Value) -> str {
+    if v is .Null { return "" }
+    if v is .Str { value } { return value.clone() }
+    if v.is_object() { return "[object Object]" }
+    if v is .List { items } {
+        let s = ""
+        for i in 0u64..items.len() {
+            let joint = if i == 0u64 { "" } else { "," }
+            s = "${s}${joint}${hud_text(items[i])}"
+        }
+        return s
+    }
+    if v.as_f64() is .Some(n) && std.f64.trunc(n) == n && std.f64.abs(n) < 9e18 {
+        return "${n.to_i64()}"
+    }
+    v.encode()
+}
+priv fn hud_num(v: std.json.Value) -> Option<f64> {
+    if v is .Bool { value } { return .Some(if value { 1.0 } else { 0.0 }) }
+    if v is .Str { value } {
+        let s = value.trim()
+        if s.is_empty() { return .Some(0.0) }
+        let n = std.num.parse_f64(s) catch { _ => return .None }
+        if !std.f64.is_finite(n) { return .None }
+        return .Some(n)
+    }
+    v.as_f64()
+}
+priv fn hud_number(v: std.json.Value, key: str, default: f64 = 0.0) -> f64 {
+    if v.get_view(key) is .Some(raw) && hud_num(raw) is .Some(n) { return n }
+    default
+}
+priv fn hud_string(v: std.json.Value, key: str, default: str = "") -> str {
+    if v.get_view(key) is .Some(raw) && !(raw is .Null) { return hud_text(raw) }
+    default.clone()
+}
+priv fn hud_color(v: std.json.Value, key: str, default: str) -> str {
+    let c = tracked_string(v,key)
+    if valid_color(c) { move c } else { default.clone() }
+}
+priv fn hud_ink(hex: str) -> str {
+    let b: [u8] = hex
+    let weights = [0.2126f64,0.7152,0.0722]
+    let luma = 0.0f64
+    for i in 0u64..3u64 {
+        let a = (pad_hex_digit(b[1u64+i*2u64]) ?? 0u8).to_f64()
+        let z = (pad_hex_digit(b[2u64+i*2u64]) ?? 0u8).to_f64()
+        let n = (a*16.0+z)/255.0
+        let channel = if n <= 0.04045 { n/12.92 } else { std.f64.pow((n+0.055)/1.055,2.4) }
+        luma += weights[i]*channel
+    }
+    if luma > 0.19 { "#061015" } else { "#ffffff" }
+}
+priv fn hud_clock(seconds: f64) -> str {
+    let n = std.num.max(0.0,std.f64.ceil(seconds)).to_u64()
+    let s = n%60u64
+    let zero = if s < 10u64 { "0" } else { "" }
+    "${n/60u64}:${zero}${s}"
+}
+/// Preserve the exact binary fraction at decimal ties by splitting off its
+/// high bits before multiplying. Five decimal places need at most 17 bits.
+priv fn hud_fixed(value: f64, digits: u64) -> str {
+    let scale = 1u64
+    for i in 0u64..digits { scale *= 10u64 }
+    let positive = std.f64.abs(value)
+    let fractional = positive-std.f64.floor(positive)
+    let product = fractional*scale.to_f64()
+    let split = fractional*134217729.0
+    let high = split-(split-fractional)
+    let error = (high*scale.to_f64()-product)+(fractional-high)*scale.to_f64()
+    let rest = product-std.f64.floor(product)
+    let last = product.to_u64()
+    if rest > 0.5 || (rest == 0.5 && error >= 0.0) { last += 1u64 }
+    let whole = positive.to_u64()+last/scale
+    let sign = if value < 0.0 { "-" } else { "" }
+    if digits == 0u64 { return "${sign}${whole}" }
+    let fraction = "${last%scale}"
+    while fraction.len() < digits { fraction = "0${fraction}" }
+    "${sign}${whole}.${fraction}"
+}
+
+priv fn hud_theme(ui: std.json.Value) -> std.json.Value {
+    let style = tracked_string(ui,"style")
+    let base = "#8af5f0"
+    let scheme = "glass"
+    if style == "bold" { base = "#ffb13a"; scheme = "scoreboard" }
+    else if style == "classic" { base = "#f7d193"; scheme = "classic" }
+    else if style == "noir" { base = "#f59481"; scheme = "minimal" }
+    else { style = "precision" }
+    let hud = tracked_string(ui,"hud")
+    if hud != "glass" && hud != "scoreboard" && hud != "minimal" && hud != "classic" { hud = scheme.clone() }
+    let rtl = tracked_string(ui,"direction") == "rtl"
+    let align = tracked_string(ui,"align")
+    if align != "left" && align != "center" && align != "right" { align = if rtl { "right" } else { "left" } }
+    let accent = hud_color(ui,"accent",base)
+    let secondary = hud_color(ui,"secondary","#ffcf83")
+    let palette = std.json.object()
+    palette.push("style",tv_str(style))
+    palette.push("align",tv_str(align))
+    palette.push("accent",tv_str(accent))
+    palette.push("secondary",tv_str(secondary))
+    palette.push("hud",tv_str(hud))
+    let colors = std.json.object()
+    colors.push("accent",tv_str(accent))
+    colors.push("secondary",tv_str(secondary))
+    colors.push("ink",tv_str(hud_ink(accent)))
+    colors.push("paper",tv_str(hud_color(ui,"text","#f8f8f5")))
+    let out = std.json.object()
+    out.push("palette",palette.finish())
+    out.push("lang",tv_str(hud_string(ui,"lang","en")))
+    out.push("dir",tv_str(if rtl { "rtl" } else { "ltr" }))
+    out.push("colors",colors.finish())
+    out.finish()
+}
+
+priv fn hud_overlay(base: std.json.Value, changes: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if base is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if changes.get_view(keys[i]).is_none() { out.push(keys[i],values[i]) }
+        }
+    }
+    if changes is .Object { keys, values } {
+        for i in 0u64..keys.len() { out.push(keys[i],values[i]) }
+    }
+    out.finish()
+}
+
+struct HudField { id: str, data: std.json.Value, used: bool = false }
+
+priv fn hud_row(id: str, base: std.json.Value, raw: std.json.Value, present: bool,
+    field: str, mut out: Vec<std.json.Value>) {
+    if present && ((raw is .Null) || (raw is .Bool { value: false })) { return }
+    let patch = std.json.object()
+    patch.push("id",tv_str(id))
+    if present && !raw.is_object() { patch.push(field,raw) }
+    let row = hud_overlay(if raw.is_object() { hud_overlay(base,raw) } else { base.clone() },patch.finish())
+    if tracked_flag(row,"hidden") { return }
+    if row.get_view(field) is .Some(v) && !(v is .Null) { out.push(move row) }
+}
+
+priv fn hud_rows(base: std.json.Value, data: std.json.Value, field: str) -> Vec<std.json.Value> {
+    let templates = Vec.new<HudField>()
+    if base is .List { items } {
+        for i in 0u64..items.len() {
+            if !items[i].is_object() { continue }
+            let id = hud_string(items[i],"id","${templates.len()}")
+            templates.push(HudField { id, data: items[i].clone() })
+        }
+    }
+    let values = Vec.new<HudField>()
+    if data is .Object { keys, values: fields } {
+        for i in 0u64..keys.len() { values.push(HudField { id: keys[i].clone(), data: fields[i].clone() }) }
+    } else if data is .List { items } {
+        for i in 0u64..items.len() {
+            let fallback = if i < templates.len() { templates[i].id.clone() } else { "${i}" }
+            let id = hud_string(items[i],"id",fallback)
+            let found = false
+            for j in 0u64..values.len() {
+                if values[j].id == id { values[j].data = items[i].clone(); found = true; break }
+            }
+            if !found { values.push(HudField { id, data: items[i].clone() }) }
+        }
+    }
+    let out = Vec.new<std.json.Value>()
+    for i in 0u64..templates.len() {
+        let found = false
+        for j in 0u64..values.len() {
+            if !values[j].used && values[j].id == templates[i].id {
+                hud_row(templates[i].id,templates[i].data,values[j].data,true,field,mut out)
+                values[j].used = true
+                found = true
+                break
+            }
+        }
+        if !found { hud_row(templates[i].id,templates[i].data,.Null,false,field,mut out) }
+    }
+    for j in 0u64..values.len() {
+        if !values[j].used { hud_row(values[j].id,.Null,values[j].data,true,field,mut out) }
+    }
+    move out
+}
+
+priv fn hud_stat(s: std.json.Value, accent: str) -> std.json.Value {
+    let style = tracked_string(s,"style")
+    if style != "score" && style != "clock" && style != "bar" && style != "text" {
+        style = if hud_number(s,"max") > 0.0 { "bar" } else { "text" }
+    }
+    let slot = tracked_string(s,"slot")
+    if slot != "left" && slot != "right" && slot != "center" && slot != "bottom" {
+        slot = if style == "score" || style == "clock" { "center" } else { "left" }
+    }
+    let raw = tracked_field(s,"value")
+    let value = hud_text(raw)
+    if hud_num(raw) is .Some(number) {
+        if style == "clock" { value = hud_clock(number) }
+        else if hud_num(tracked_field(s,"decimals")) is .Some(digits) {
+            value = hud_fixed(number,std.num.clamp(digits,0.0,5.0).to_u64())
+        }
+    }
+    let label = hud_string(s,"label",if hud_num(tracked_field(s,"id")).is_none() { tracked_string(s,"id") } else { "" })
+    let lo = hud_number(s,"min")
+    let hi = hud_number(s,"max",1.0)
+    let fill = std.num.clamp((hud_number(s,"value")-lo)/std.num.max(0.0001,hi-lo),0.0,1.0)
+    let prefix = hud_string(s,"prefix")
+    let suffix = hud_string(s,"suffix")
+    let patch = std.json.object()
+    patch.push("style",tv_str(style))
+    patch.push("slot",tv_str(slot))
+    patch.push("label",tv_str(label))
+    patch.push("fill",tv_num(fill))
+    patch.push("display",tv_str("${prefix}${value}${suffix}"))
+    let tint = hud_color(s,"color",accent)
+    let segments = std.f64.floor(std.num.clamp(hud_number(s,"segments"),0.0,36.0))
+    let out = std.json.object()
+    out.push("row",hud_overlay(s,patch.finish()))
+    out.push("tint",tv_str(tint))
+    out.push("ink",tv_str(hud_ink(tint)))
+    out.push("segments",tv_num(segments))
+    out.push("tracks",tv_num(std.num.max(1.0,segments)))
+    out.push("segmented",tv_bool(segments>1.0))
+    out.finish()
+}
+
+priv fn hud_meter(v: std.json.Value, accent: str) -> std.json.Value {
+    if !v.is_object() { return .Null }
+    let limit = std.num.max(0.001,hud_number(v,"max",1.0))
+    let fraction = std.num.clamp(hud_number(v,"value")/limit,0.0,1.0)
+    let zone = tracked_field(v,"zone")
+    let lo = std.num.clamp((hud_num(arcade_element(zone,0u64)) ?? 0.0)/limit,0.0,1.0)
+    let hi = std.num.clamp((hud_num(arcade_element(zone,1u64)) ?? 0.0)/limit,lo,1.0)
+    let hit = hi>lo && fraction >= lo && fraction <= hi
+    let label = hud_string(v,"label")
+    let percent = std.f64.floor(fraction*100.0+0.5).to_u64()
+    let suffix = if hit { " · In range" } else { "" }
+    let meter = std.json.object()
+    meter.push("value",tv_num(fraction))
+    meter.push("zone",tv_numbers([lo,hi]))
+    meter.push("hit",tv_bool(hit))
+    meter.push("label",tv_str(label))
+    let out = std.json.object()
+    out.push("meter",meter.finish())
+    out.push("tint",tv_str(hud_color(v,"color",accent)))
+    out.push("fill",tv_num(fraction*100.0))
+    out.push("zone",tv_num(lo*100.0))
+    out.push("span",tv_num((hi-lo)*100.0))
+    out.push("aria",tv_str(if label.is_empty() { "Power" } else { label.clone() }))
+    out.push("percent",std.json.Value.from_u64(percent))
+    out.push("spoken",tv_str("${percent}%${suffix}"))
+    out.finish()
+}
+
+priv fn hud_state(q: std.json.Value) -> std.json.Value {
+    let accent = hud_color(q,"accent","#8af5f0")
+    let raw = hud_rows(tracked_field(q,"baseStats"),tracked_field(q,"stats"),"value")
+    let stats = std.buf.new<std.json.Value>()
+    for i in 0u64..std.num.min(raw.len(),18u64) { stats.push(hud_stat(raw[i],accent)) }
+    let cue = tracked_field(q,"callout")
+    let id = hud_string(cue,"id")
+    let title = if cue.is_object() { hud_string(cue,"title") } else { hud_text(cue) }
+    let body = hud_string(cue,"body")
+    let duration = hud_number(cue,"duration")
+    let callout = std.json.object()
+    callout.push("id",tv_str("${id}/${title}/${body}"))
+    callout.push("title",tv_str(title))
+    callout.push("body",tv_str(body))
+    callout.push("hidden",tv_bool(title.is_empty() && body.is_empty()))
+    callout.push("tint",tv_str(hud_color(cue,"color",accent)))
+    callout.push("duration",tv_num(if duration > 0.0 { std.num.clamp(duration,250.0,60000.0) } else { 0.0 }))
+    let hint = tracked_field(q,"prompt")
+    let prompt = std.json.object()
+    prompt.push("action",tracked_field(hint,"action"))
+    prompt.push("label",tv_str(if hint.is_object() { hud_string(hint,"label") } else { hud_text(hint) }))
+    let flash = tracked_field(q,"flash")
+    let power = if flash.is_object() { hud_number(flash,"strength") } else { hud_num(flash) ?? 0.0 }
+    let peak = if tracked_flag(q,"motion") { 0.08f64 } else { 0.68f64 }
+    let markers = hud_rows(tracked_field(q,"baseMarkers"),tracked_field(q,"markers"),"position")
+    let visible = std.buf.new<std.json.Value>()
+    let landmark = ""
+    let eye = tracker_point(q,"eye")
+    let seen = 0u64
+    for i in 0u64..markers.len() {
+        let .Some(p) = tracker_point(markers[i],"position") else { continue }
+        let label = hud_string(markers[i],"label")
+        if !label.is_empty() {
+            let joint = if landmark.is_empty() { "" } else { ", " }
+            landmark = "${landmark}${joint}${label}"
+        }
+        if tracked_flag(markers[i],"distance") && eye is .Some(origin) {
+            let x = p[0]-origin[0]
+            let y = p[1]-origin[1]
+            let z = p[2]-origin[2]
+            let metres = std.f64.floor(std.f64.sqrt(x*x+y*y+z*z)+0.5).to_u64()
+            let joint = if label.is_empty() { "" } else { "  " }
+            label = "${label}${joint}${metres} m"
+        }
+        let patch = std.json.object()
+        patch.push("label",tv_str(label))
+        visible.push(hud_overlay(markers[i],patch.finish()))
+        seen += 1u64
+        if seen == 96u64 { break }
+    }
+    let hair = tracked_field(q,"crosshair")
+    if hair is .Null { hair = tracked_field(q,"defaultCrosshair") }
+    let out = std.json.object()
+    out.push("stats",std.json.Value.List { items: stats })
+    out.push("meter",hud_meter(tracked_field(q,"meter"),accent))
+    out.push("prompt",prompt.finish())
+    out.push("callout",callout.finish())
+    out.push("markers",std.json.Value.List { items: visible })
+    out.push("landmarks",tv_str(landmark))
+    out.push("strength",tv_num(std.num.clamp(power,0.0,peak)))
+    out.push("flash",tv_str(hud_color(flash,"color",hud_color(q,"secondary","#ffcf83"))))
+    out.push("crosshair",hair)
+    out.finish()
+}
+
+fn arcade_dashboard(q: std.json.Value) -> std.json.Value {
+    match tracked_string(q,"request") {
+        "theme" => return hud_theme(tracked_field(q,"ui"))
+        "clock" => return tv_str(hud_clock(hud_number(q,"seconds")))
+        "rows" => return tv_list(hud_rows(tracked_field(q,"base"),tracked_field(q,"values"),hud_string(q,"field","value")).view_of())
+        "state" => return hud_state(q)
+        "caption" => {
+            let out = std.json.object()
+            out.push("write",tv_bool(tracked_flag(q,"enabled") && !tracked_flag(q,"line")))
+            out.push("duration",tv_num(if tracked_flag(q,"present") { std.num.clamp(hud_number(q,"duration"),600.0,10000.0) } else { 0.0 }))
+            return out.finish()
+        }
+        "project" => return hud_project(q)
+        "resize" => return tv_num(std.num.clamp(hud_number(q,"dpr"),1.0,if tracked_flag(q,"compact") { 1.5 } else { 2.0 }))
+        "font" => return tv_num(std.f64.floor((if hud_number(q,"width") < 650.0 {11.0} else {12.0})*hud_size(q)+0.5))
+        "draw" => return hud_draw(q)
+        _ => return .Null
+    }
+}

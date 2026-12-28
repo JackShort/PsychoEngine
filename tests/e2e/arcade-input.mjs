@@ -60,5 +60,23 @@ assert(Math.abs(peek().lookX-.2)<1e-9)
 poll(0,false,false)
 assert.equal(poll(0,true,false).menu,'activate')
 assert(ask('poll',{active:true,pads:[]}).disconnect)
+const hud=(request,fields)=>ask('dashboard',{request,...fields})
+const theme=hud('theme',{ui:{style:'noir',direction:'rtl'}})
+assert.equal(theme.palette.align,'right')
+assert.equal(theme.colors.accent,'#f59481')
+const view=hud('state',{baseStats:[{id:'count',max:8},{id:'time',style:'clock'}],stats:{time:59.9,count:4},
+  meter:{value:2,max:4,zone:[1,2]},markers:[{position:[0,0,0],label:'A'},{position:[0,0,0],label:'B'}],flash:2,motion:true})
+assert.equal(view.meter.spoken,'50% · In range')
+assert.equal(view.stats[0].row.fill,.5)
+assert.equal(view.stats[1].row.display,'1:00')
+assert.equal(view.strength,.08)
+matrix[15]=1
+const {marks}=hud('draw',{width:1000,height:600,matrix,widths:[20,20],markers:view.markers})
+assert(marks[0].record.rect)
+assert(!marks[1].record.rect)
+for(const [value,decimals]of [[.15,1],[-2.55,1],[2.675,2],[1.125,2],[9.999,2]]){
+  const row=hud('state',{stats:[{value,decimals}]}).stats[0].row
+  assert.equal(row.display,value.toFixed(decimals))
+}
 rules.free()
 console.log('PASS single-seat bindings, analog motion, menu buttons and HUD')
