@@ -10,6 +10,7 @@ use crate::bundle::{Bundle, Res};
 use crate::closing::{self, Closing};
 use crate::display::{self, Display};
 use crate::input::{Pad, RumbleCapability};
+use crate::input_clock::InputClock;
 use crate::journal::Journal;
 use crate::opening::Opening;
 use crate::pacing::{Cadence, Memory, Resolution};
@@ -26,7 +27,7 @@ use std::{
     collections::VecDeque,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use winit::window::{CursorGrabMode, Window};
 use world::elements::Elements;
@@ -546,7 +547,7 @@ pub struct Platform {
     pub output: Output,
     prefs: Value,
     previous: f64,
-    last_tick_time_ms: Option<f64>,
+    input_clock: InputClock,
     cut: bool,
     caption: Value,
     caption_until: f64,
@@ -758,7 +759,7 @@ impl Platform {
             output,
             prefs,
             previous: 0.,
-            last_tick_time_ms: None,
+            input_clock: InputClock::default(),
             cut: true,
             caption: json!(""),
             caption_until: 0.,
@@ -1627,7 +1628,7 @@ impl Platform {
             return;
         }
         if bound {
-            let phase = self.last_tick_time_ms.map(|t0| ((self.now() - t0) / (1000. / 60.)).clamp(0., 0.999));
+            let phase = self.input_clock.at(Instant::now());
             self.input.set_subtick(phase);
             self.input.key_with(code, true, held);
             self.input.set_subtick(None);
@@ -1713,7 +1714,7 @@ impl Platform {
             // Never route the frozen screen position into the UI under it.
             if matches!(kind, "pointerdown" | "pointerup") && self.in_game() {
                 if kind == "pointerdown" {
-                    let phase = self.last_tick_time_ms.map(|t0| ((self.now() - t0) / (1000. / 60.)).clamp(0., 0.999));
+                    let phase = self.input_clock.at(Instant::now());
                     self.input.set_subtick(phase);
                 }
                 self.input.button_with(button, None, kind == "pointerdown", held);
@@ -2056,7 +2057,7 @@ impl Platform {
         if self.ready { self.cadence.wake(active) } else { f64::INFINITY }
     }
     /// One display callback. Draws when the pacing policy says a frame is due.
-    pub fn frame(&mut self, time: f64) -> Res<bool> {
+    pub fn frame(&mut self, time: f64, began: Instant) -> Res<bool> {
         if self.display.update() {
             // Positions from before the change would turn the view.
             self.last_pointer = None;
@@ -2209,6 +2210,7 @@ impl Platform {
         let Some(out) = out else {
             return Ok(false);
         };
+        self.input_clock.presented(began, out.alpha, sent.phase == "playing");
         self.presented_frame(out, sent, time);
         Ok(true)
     }
@@ -2266,11 +2268,6 @@ impl Platform {
                 self.started = true;
                 self.mixer.preload();
             }
-        }
-        if sent.phase == "playing" {
-            self.last_tick_time_ms = Some(time - alpha * (1000. / 60.));
-        } else {
-            self.last_tick_time_ms = None;
         }
         self.frame_metrics = json!({"ms":sent.ms,"time":time});
         let mut presented = json!({"frame":frame,"sequence":self.sequence,"tick":tick,"alpha":alpha});

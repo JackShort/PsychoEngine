@@ -17,6 +17,7 @@ mod frame_time;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod icon;
 mod input;
+mod input_clock;
 mod instance;
 mod journal;
 mod levels;
@@ -779,7 +780,7 @@ impl ApplicationHandler for Host {
                     live.shell.set_pads(pads.read());
                 }
                 let time = begin.duration_since(self.origin).as_secs_f64() * 1000.;
-                let presented = match live.shell.frame(time) {
+                let presented = match live.shell.frame(time, begin) {
                     Ok(presented) => presented,
                     Err(reason) => return self.fail(event_loop, reason),
                 };
