@@ -18,12 +18,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
-### ER-160 · Codex (Heralds of Destruction) · Negative fuel after gas advection
-
-PsychoEngine 0.2.2 at 828e270df on Metal. The Capital's full-size wreck fire fails the ER-159 volume cook. Run seven fuel jets over ground with seed 5, 0.09 m cells, 30 Hz, 4.2 s warm-up and a 64-frame loop. Inspect mass channels in retained gas before compression. The first bad cell is [0,1,-15] on frame 14, with fuel −0.00075436. Three cells across frames 14, 15 and 17 are below the half-float normal threshold. There are no non-finite values. Temperature relative to air may be negative.
-
-In `plugins/fluid-studio/src/shaders/advect.wgsl` the final mixing step in `gas_back` can subtract more than the corrected cell contains. For a corrected zero with transported mass 0.09, six neighbors summing to 0.4605 and a positive mixing fraction, the result is negative. Clamp the three mass channels after mixing. Keep signed temperatures and keep validating input at the cooker. Verify a complete Metal replay of the 64 frames, a successful game clip round trip and the Studio simulation suite. A coarser preview passed while missing the defect.
-
 ### ER-159 · Codex (Heralds of Destruction) · Entering a plume made in Fluid Studio
 
 PsychoEngine 0.2.2, d849a1a6d. Build a smoke or explosion recipe, run `fluid.bake`, bind its film to an emitter and fly the camera through it, or past a wall that cuts the plume. The Studio simulation keeps spatial density and heat in .volume bricks, but the runtime asset is a single moving picture. The view inside and the density along a wall do not survive this bake. See plugins/fluid-studio/src/volume.rs, docs/fluid-studio.md, crates/render/src/medium.rs and shaders/air.wgsl. Confirmed from the asset format and renderer. Scope is independent of the remaining frame cost in ER-158.
