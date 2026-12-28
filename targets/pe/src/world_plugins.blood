@@ -2202,7 +2202,7 @@ priv fn registered_schema_digest(plugin: str) -> str {
         "character-animation" => "69909a74fc6271ae93ca6528a909a2d84c141e0984c9ac4f7ccb6d3aa8c913a7"
         "cloth" => "a85ccad669af67f89ad65b74e3e04f911bd13b8774167e854cc7baa1c1518b28"
         "crowds" => "627dfd96ed877d5580a4ba8d5376a245fdad16519e119dcb5c6eeb1bc3088f85"
-        "destruction" => "ec1cd1e142ba58b39eeb9d160a26729ef01fca92a306c06b4942534102d80efa"
+        "destruction" => "78fbda86cfd411333666412d252ab6d0016daa849c0d48f2bf1aa1148bb6553f"
         "fluids" => "c7b4c596bcdd4ad0ca96e5c15583c10175b0987ea3e17ed0c4dd35d19533d5d2"
         "ocean" => "0258526bb28fa1c7f8d36b3a73f756b8e856fe1dd12f2433714dce461d89d000"
         "vegetation" => "6cbec52df6f38b708e4f137d5a096c407ca4c38e7c30c30fb30026cb3284e07d"
@@ -2252,6 +2252,7 @@ test "registered plugin contracts route to live simulation handlers" {
     let original = 0u64
     let components = 0u64
     let answered = 0u64
+    let extensions = 0u64
     for contract in methods {
         let id = contract.plugin
         let expected = registered_schema_digest(id)
@@ -2259,7 +2260,15 @@ test "registered plugin contracts route to live simulation handlers" {
         assert !contract.methods.is_empty()
         for m in contract.methods {
             let kind = if m.command { "command" } else { "query" }
-            hash.update_str("${m.name}\t${kind}\t${m.about}\t${m.args_json}\t${m.result_json}\n")
+            // Venom also exposes a pause which freezes live debris, plus
+            // its own clock. Exercise them alongside Rust's holdWrecks
+            // without mixing them into the original schema digest.
+            let extended = id == "destruction" && (m.name == "pauseWrecks" || m.name == "wreckClock")
+            if extended { extensions += 1u64 }
+            else {
+                hash.update_str("${m.name}\t${kind}\t${m.about}\t${m.args_json}\t${m.result_json}\n")
+                if !expected.is_empty() { original += 1u64 }
+            }
             assert (try std.json.Value.parse(m.args_json)) is .Ok(_)
             assert (try std.json.Value.parse(m.result_json)) is .Ok(_)
             // Some calls require a particular body or a fully specified argument.
@@ -2274,7 +2283,7 @@ test "registered plugin contracts route to live simulation handlers" {
                     let .Ok(value) = try std.json.Value.parse(payload) else { assert false; return }
                     if !expected.is_empty() {
                         assert !registry_requires_arguments(id, m.name)
-                        answered += 1u64
+                        if !extended { answered += 1u64 }
                     }
                     // Ground and still ocean meet here. A dry point on the
                     // shoreline still has a bank for sound and soil moisture.
@@ -2300,9 +2309,8 @@ test "registered plugin contracts route to live simulation handlers" {
         }
         if !expected.is_empty() {
             std.test.assert_eq("${id} script schema", hash.finish_hex(), expected)
-            original += contract.methods.len()
             components += contract.components.len()
         }
     }
-    assert original == 286u64 && answered == 223u64 && components == 83u64
+    assert original == 287u64 && answered == 224u64 && components == 83u64 && extensions == 2u64
 }
