@@ -605,3 +605,40 @@ test "compact script billboard axes agree with complete edits" {
     }
     assert Billboard.from_json(r#"{"axis":[1,2,3],"anchor":0.2}"#) is .Ok(b) && b.anchor == 0.2f32
 }
+
+test "numeric effect rows preserve the last representation, validate and clone" {
+    let p = ActorPose.new(Presentation.default())
+    let edit = ActorChange.none()
+    edit.light_lumens = .Some(23.5f32)
+    assert p.change(edit) == .Err("missing Light component")
+    let light = LightSpec.default()
+    light.source = .Some(.Sphere { radius: 0.1f32 })
+    light.radius = 1.0f32
+    p.light = .Some(move light)
+    edit.emitter_rate = .Some(100000.0f32)
+    assert p.change(edit) == .Err("missing Emitter component")
+    p.emitter = .Some(ActorEmission { color: "#112233", rate: 2.0f32, size: 1.5f32 })
+    let general = ActorChange.none()
+    general.light_json = .Some(r#"{"lumens":9}"#)
+    general.emitter_json = .Some(r#"{"rate":11}"#)
+    let changes = general.clone_change()
+    changes.take_over(edit.clone_change())
+    assert p.change(changes) is .Ok(_)
+    assert p.light is .Some(l) && l.lumens == 23.5f32 && l.source is .Some(.Sphere { .. })
+    assert p.emitter is .Some(e) && e.rate == 100000.0f32 && e.size == 1.5f32
+    changes.take_over(move general)
+    assert p.change(changes) is .Ok(_)
+    assert p.light is .Some(l) && l.lumens == 9.0f32
+    assert p.emitter is .Some(e) && e.rate == 11.0f32
+    for bad in [-1.0f32, std.f32.NAN, std.f32.INFINITY] {
+        edit.light_lumens = .Some(bad)
+        assert p.change(edit) is .Err(_)
+        assert p.light is .Some(l) && l.lumens == 9.0f32
+    }
+    edit.light_lumens = .None
+    for bad in [-1.0f32, 100001.0f32, std.f32.NAN, std.f32.INFINITY] {
+        edit.emitter_rate = .Some(bad)
+        assert p.change(edit) is .Err(_)
+        assert p.emitter is .Some(e) && e.rate == 11.0f32
+    }
+}

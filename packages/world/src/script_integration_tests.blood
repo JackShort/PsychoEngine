@@ -124,6 +124,7 @@ struct IntUiOut {
 }
 
 struct IntGame {
+    effects: bool = false
     root: pe.World<IntWorldState>
     bot: pe.Cast<IntBotState, IntBotParams>
 }
@@ -226,6 +227,7 @@ impl pe.Game for IntGame {
             let list: Vec<str> = [int_bot_hooks().about("pad_ai")]
             return pe.tell_about(l, list)
         }
+        if l.call.module == 0u32 && g.effects { return g.root.enter(move l, int_effect_hooks()) }
         if l.call.module == 0u32 { return g.root.enter(move l, int_world_hooks()) }
         if l.call.module == 1u32 { return g.bot.enter(move l, int_bot_hooks()) }
         -1i64
@@ -416,4 +418,63 @@ test "compiled script row hints follow partial scenes, reordered bodies and chan
         assert fresh.stirs == kept.stirs
     }
     r.close_compiled()
+}
+
+@derive(std.Json)
+priv struct IntLight { lumens: f32 }
+
+@derive(std.Json)
+priv struct IntRate { rate: f32 }
+
+priv fn int_effect_hooks() -> pe.WorldHooks<IntWorldState> {
+    pe.WorldHooks.of<IntWorldState>(
+        { => IntWorldState {} },
+        { mut _s: IntWorldState, mut f: pe.Frame =>
+            let id = f.ref("hero")
+            if f.tick == 1u32 {
+                f.set_field(id, "light", IntLight { lumens: 0.5f32 })
+                f.set_light_lumens(id, 17.0f32)
+                f.set_emitter_rate("hero", 120.0f32)
+                f.set_billboard_axis(id, [1.0f32, 0.0f32, -1.0f32])
+            } else if f.tick == 2u32 {
+                f.set_emitter_rate(id, 8.0f32)
+                f.set_field(id, "emitter", IntRate { rate: 11.0f32 })
+                f.set_light_lumens("hero", 0.0f32)
+            } else {
+                f.set_light_lumens(id, 91.0f32)
+                f.set_emitter_rate(id, -1.0f32)
+            }
+        }
+    )
+}
+
+test "compiled script numeric effect rows share actor fields, permissions and rollback" {
+    let project = make_int_project()
+    for e in mut project.scene.entities {
+        if e.id == "hero" {
+            e.light = .Some(LightSpec.default())
+            e.emitter = .Some(Emitter { kind: "embers", color: "#aa7411", rate: 16.0f32 })
+        }
+    }
+    let game = make_int_game()
+    game.game.effects = true
+    let run = match Run.start_compiled_with<pe.BuiltIn<IntGame>, CounterTestPlugins>(
+        project, "", move game, CounterTestPlugins { total: 0i64 }, 42u32,
+    ) {
+        .Ok(v) => move v
+        .Err(issues) => { std.test.assert_eq("start", all_reasons(issues), ""); return }
+    }
+    if run.step_compiled_n(1u32) is .Err(why) { std.test.assert_eq("first", why, ""); return }
+    let .Some(hero) = run.state.play.poses.get_view("hero") else { assert false; return }
+    assert hero.light is .Some(l) && l.lumens == 17.0f32
+    assert hero.emitter is .Some(e) && e.rate == 120.0f32 && e.color == "#aa7411"
+    assert hero.billboard is .Some(b) && b.axis == .Some([1.0f32, 0.0f32, -1.0f32])
+    if run.step_compiled_n(1u32) is .Err(why) { std.test.assert_eq("second", why, ""); return }
+    let .Some(other) = run.state.play.poses.get_view("hero") else { assert false; return }
+    assert other.light is .Some(l) && l.lumens == 0.0f32
+    assert other.emitter is .Some(e) && e.rate == 11.0f32 && e.color == "#aa7411"
+    let before = run.digest()
+    assert run.step_compiled_n(1u32) is .Err(_)
+    assert run.state.tick == 2u32
+    assert run.digest() == before
 }
