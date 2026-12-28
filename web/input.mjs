@@ -30,64 +30,26 @@ export function afterRules(receive,failed,connected){
   }
 }
 const clamp=(v,min=-1,max=1)=>Math.min(max,Math.max(min,Number(v)||0))
-const valid=id=>typeof id==='string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/.test(id)
-// Legacy DOM games retain their own defaults. Use the player's shared
-// validator once connected, including aliases, reserved keys and chords.
-const bindingCode=code=>typeof code!=='string'?undefined:player?.bindingCode?player.bindingCode(code):
-  code.split('+').every(valid)&&!/(^|\+)(Escape|Tab|F\d+|CapsLock|NumLock|ContextMenu|Unidentified)$/.test(code)?code:undefined
-const keysOf=v=>(Array.isArray(v)?v:[v]).map(bindingCode).filter(Boolean)
-const bindable=code=>!!bindingCode(code)
-export const bindingSlots=code=>player.bindingSlots(code)
-const unique=values=>[...new Set(values)]
-export const keyName=code=>String(code||'').split('+').map(part=>({
-  ArrowUp:'↑',ArrowDown:'↓',ArrowLeft:'←',ArrowRight:'→',ShiftLeft:'Shift',ShiftRight:'R Shift',Space:'Space',
-  Control:'Ctrl',ControlLeft:'L Ctrl',ControlRight:'R Ctrl',AltLeft:'L Alt',AltRight:'R Alt',MetaLeft:'L Meta',MetaRight:'R Meta',
-  Mouse0:'Left click',Mouse1:'Middle click',Mouse2:'Right click',Mouse3:'Mouse 4',Mouse4:'Mouse 5',
-  Equal:'+',Minus:'−',Period:'.',Comma:',',Slash:'/',Backslash:'\\',BracketLeft:'[',BracketRight:']'
-})[part]||part.replace(/^(Key|Digit)/,'')).join('+')
-// The names of a controller's buttons in the standard layout, by the browser's
-// name for the device. Without one they are those of an unknown maker.
-export const padNames=id=>JSON.parse(player.buttonNames(String(id||''))).buttons
-const pointerName=i=>['Left click','Middle click','Right click'][i]||''
-
-export function bindings(controls={},remap={}){
-  const list=[]
-  const add=(id,sign,label,keys,extra={})=>{
-    if(!valid(id)||list.some(b=>b.id===id&&b.sign===sign))return
-    const ref=id+(sign<0?'-':'+')
-    const base=keysOf(keys)
-    const chosen=Object.hasOwn(remap,ref)&&bindable(remap[ref])?bindingCode(remap[ref]):base[0]
-    list.push({id,ref,sign,label:String(label||id),keys:unique([chosen,...base.slice(1)].filter(Boolean)),...extra})
-  }
-  const pair=(id,neg,pos,labels,axis)=>{
-    add(id,-1,labels[0],neg,{axis})
-    add(id, 1,labels[1],pos,{axis})
-  }
-  if(controls.move!==false){
-    const movement=(k,d)=>controls.look?[k]:[k,'Arrow'+d]
-    pair('moveY',movement('KeyS','Down'),movement('KeyW','Up'),['Back','Forward'],1)
-    pair('moveX',movement('KeyA','Left'),movement('KeyD','Right'),['Left','Right'],0)
-  }
-  if(controls.look){
-    pair('lookX','ArrowLeft','ArrowRight',['Look left','Look right'],2)
-    pair('lookY','ArrowDown','ArrowUp',['Look down','Look up'],3)
-  }
-  const axes=Array.isArray(controls.axes)?controls.axes:[]
-  for(const a of axes.slice(0,6)){
-    if(!a||!valid(a.id))continue
-    for(const [i,sign]of [-1,1].entries()){
-      add(a.id,sign,a.labels?.[i]||((a.label||a.id)+(i?' +':' −')),i?a.positive:a.negative,
-          {button:a.buttons?.[i],touch:a.touch!==false})
+// A page can have more than one input queue. Stateless presentation queries
+// share the module's reader, while device state stays with the supplied queue.
+let reader,moduleOwner
+export function pageRules(kind,mode,fields,rules){
+  if(!rules){
+    if(moduleOwner!==player){
+      reader?.free()
+      reader=new player.InputRules()
+      moduleOwner=player
     }
+    rules=reader
   }
-  const actions=Array.isArray(controls.actions)?controls.actions:[{id:'fire',label:'Fire',mouse:0}]
-  for(const [i,a] of actions.slice(0,16).entries()){
-    if(!a||!valid(a.id)||list.some(b=>b.id===a.id))continue
-    add(a.id,1,a.label,a.key??['Space','KeyE','ShiftLeft','KeyR','KeyF','KeyQ'][i],
-        {button:a.button??[0,2,1,3,4,5][i],mouse:a.mouse,touch:a.touch!==false,action:true})
-  }
-  return list
+  return JSON.parse(rules.surfaceIntent(JSON.stringify({op:'surface',kind,mode,...fields})))
 }
+const bindable=code=>typeof code==='string'&&!!player.bindingCode(code)
+export const bindingSlots=code=>player.bindingSlots(code)
+export const keyName=code=>pageRules('arcade','name',{code})
+export const padNames=id=>JSON.parse(player.buttonNames(String(id||''))).buttons
+const pointerName=button=>pageRules('arcade','pointerName',{button})
+export const bindings=(controls={},remap={})=>pageRules('arcade','bindings',{controls,remap})
 
 export const keyFlags=e=>({shift:e.shiftKey,ctrl:e.ctrlKey,alt:e.altKey,meta:e.metaKey,control:e.ctrlKey})
 // "control" on a pointer has always included Command.
@@ -403,15 +365,7 @@ export class PlayCursor {
 // Tracked device samples and UI feedback cross the bridge as one batch.
 // Filtering, controller bindings, edges and the replay record live together
 // in the compiled player. Nothing is allocated on a page that never enters XR.
-let sensorRules, sensorModule
-export function trackedDevice(mode,fields){
-  if(sensorModule!==player){
-    sensorRules?.free()
-    sensorRules=new player.InputRules()
-    sensorModule=player
-  }
-  return JSON.parse(sensorRules.surfaceIntent(JSON.stringify({op:'surface',kind:'tracked',mode,...fields})))
-}
+export const trackedDevice=(mode,fields)=>pageRules('tracked',mode,fields)
 export const quantizeXrFrame=meta=>meta?trackedDevice('quantize',{meta}):null
 export class XrInput {
   constructor(){this.lastPointer=null}

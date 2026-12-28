@@ -1,0 +1,242 @@
+/// Input accumulation for the original single-seat interface. The player
+/// keeps all movement until the worker acknowledges an advanced tick.
+namespace world
+
+pub struct ArcadeControls {
+    bindings: Vec<std.json.Value> = []
+    walks: bool = false
+    looks: bool = false
+    pad: i64 = -1i64
+    held: Vec<bool> = []
+    blocked: [bool; 2] = [true,true]
+    axes: [f64; 4] = [0.0f64; 4]
+    joy: Option<[f64; 2]> = .None
+    drag: [f64; 2] = [0.0f64; 2]
+    consumed: [f64; 2] = [0.0f64; 2]
+    buttons: u32 = 0u32
+}
+priv fn ArcadeControls.release_pad(mut c: ArcadeControls) {
+    c.pad = -1i64
+    c.axes = [0.0f64; 4]
+    c.held.clear()
+    c.blocked = [true,true]
+}
+
+priv fn arcade_pressed(pad: std.json.Value) -> Vec<bool> {
+    let held = Vec.new<bool>()
+    if pad.get_view("buttons") is .Some(.List { items }) {
+        for i in 0u64..items.len() { held.push(items[i] is .Bool { value: true }) }
+    }
+    move held
+}
+priv fn arcade_down(held: [bool], index: u64) -> bool { index < held.len() && held[index] }
+
+priv fn ArcadeControls.poll(mut c: ArcadeControls, q: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let pads = tracked_field(q,"pads")
+    let first = -1i64
+    let current = -1i64
+    let found = -1i64
+    if pads is .List { items } {
+        for i in 0u64..items.len() {
+            let index = tracked_number(items[i],"index",-1.0).to_i64()
+            if first < 0i64 { first = i.to_i64() }
+            if index == c.pad { current = i.to_i64() }
+            if (found < 0i64 || index == c.pad) && arcade_pressed(items[i]).contains(true) { found = i.to_i64() }
+        }
+    }
+    if current < 0i64 && c.pad >= 0i64 {
+        c.release_pad()
+        out.push("disconnect",tv_bool(true))
+        out.push("pause",tv_bool(tracked_flag(q,"active") && tracked_string(q,"device") == "gamepad"))
+    }
+    if found < 0i64 { found = if current >= 0i64 { current } else { first } }
+    if found < 0i64 { return out.finish() }
+    let pad = arcade_element(pads,found.to_u64())
+    let index = tracked_number(pad,"index",-1.0).to_i64()
+    out.push("index",tv_num(index.to_f64()))
+    let before = std.mem.take(mut c.held)
+    c.held = arcade_pressed(pad)
+    if c.pad != index {
+        c.pad = index
+        c.blocked = [true,true]
+        c.axes = [0.0f64; 4]
+        out.push("changed",tv_bool(true))
+        return out.finish()
+    }
+    let edge = [false; 16]
+    let active = false
+    for i in 0u64..c.held.len() {
+        if c.held[i] && !arcade_down(before.view_of(),i) {
+            if i < 16u64 { edge[i] = true }
+            active = true
+        }
+    }
+    if !tracked_flag(q,"active") {
+        if active { out.push("device",tv_str("gamepad")) }
+        if edge[1] { out.push("menu",tv_str("back")) }
+        else if edge[9] { out.push("menu",tv_str("accept")) }
+        else if edge[0] { out.push("menu",tv_str("activate")) }
+        else if edge[12] || edge[13] { out.push("cycle",tv_num(if edge[12] { -1.0 } else { 1.0 })) }
+        else if edge[14] || edge[15] { out.push("adjust",tv_num(if edge[14] { -1.0 } else { 1.0 })) }
+        return out.finish()
+    }
+    if edge[9] {
+        out.push("device",tv_str("gamepad"))
+        out.push("menu",tv_str("pause"))
+        return out.finish()
+    }
+    let actions = std.buf.new<std.json.Value>()
+    for i in 0u64..c.bindings.len() {
+        let n = tracked_number(c.bindings[i],"button",-1.0)
+        if n < 0.0 || std.f64.trunc(n) != n { continue }
+        let slot = n.to_u64()
+        let down = arcade_down(c.held.view_of(),slot)
+        if down != arcade_down(before.view_of(),slot) {
+            actions.push(tv_list([tv_str("pad:${slot}"),c.bindings[i].clone(),tv_bool(down)]))
+        }
+    }
+    out.push("actions",std.json.Value.List { items: actions })
+    let deadzone = tracked_number(q,"deadzone",0.17)
+    let axes = tracked_field(pad,"axes")
+    c.axes = [0.0f64; 4]
+    for i in 0u64..2u64 {
+        if (i == 0u64 && !c.walks) || (i == 1u64 && !c.looks) { continue }
+        let k = i*2u64
+        let (x,y) = stick_beyond(arcade_element(axes,k).as_f64() ?? 0.0,-(arcade_element(axes,k+1u64).as_f64() ?? 0.0),deadzone)
+        if x == 0.0 && y == 0.0 { c.blocked[i] = false }
+        if c.blocked[i] { continue }
+        c.axes[k] = x
+        c.axes[k+1u64] = y
+        if x != 0.0 || y != 0.0 { active = true }
+    }
+    if active { out.push("device",tv_str("gamepad")) }
+    out.finish()
+}
+
+priv fn ArcadeControls.sample(mut c: ArcadeControls, q: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let dt = std.num.clamp(tracked_number(q,"elapsed"),1.0/60.0,0.2)
+    let gain = tracked_number(q,"sensitivity",1.0)
+    if c.joy is .Some(stick) {
+        out.push("moveX",tv_num(stick[0]))
+        out.push("moveY",tv_num(stick[1]))
+    } else if c.walks && !c.blocked[0] {
+        out.push("moveX",tv_num(c.axes[0]))
+        out.push("moveY",tv_num(c.axes[1]))
+    }
+    for i in 0u64..2u64 { c.consumed[i] = std.num.clamp(c.drag[i]/dt,-1.0,1.0)*dt }
+    if c.looks {
+        out.push("lookX",tv_num(c.axes[2]*gain+c.consumed[0]/dt))
+        let y = c.axes[3]*gain+c.consumed[1]/dt
+        out.push("lookY",tv_num(if tracked_flag(q,"invert") { -y } else { y }))
+    }
+    out.finish()
+}
+
+priv fn ArcadeControls.configure(mut c: ArcadeControls, q: std.json.Value) -> std.json.Value {
+    let controls = tracked_field(q,"controls")
+    c.bindings = arcade_binding_rows(q)
+    c.walks = tracked_flag(controls,"move",true)
+    c.looks = tracked_flag(controls,"look")
+    let touch = std.buf.new<std.json.Value>()
+    for action in [true,false] {
+        for i in 0u64..c.bindings.len() {
+            if tracked_flag(c.bindings[i],"touch") && tracked_flag(c.bindings[i],"action") == action {
+                touch.push(c.bindings[i].clone())
+            }
+        }
+    }
+    let out = std.json.object()
+    out.push("bindings",tv_list(c.bindings.view_of()))
+    out.push("touch",std.json.Value.List { items: touch })
+    out.push("walks",tv_bool(c.walks))
+    out.finish()
+}
+
+pub fn ArcadeControls.request(mut c: ArcadeControls, q: std.json.Value) -> std.json.Value {
+    match tracked_string(q,"mode") {
+        "bindings" => return tv_list(arcade_binding_rows(q).view_of())
+        "name" => return tv_str(arcade_key_name(tracked_string(q,"code")))
+        "pointerName" => return tv_str(arcade_pointer(tracked_number(q,"button",-1.0)))
+        "configure" => return c.configure(q)
+        "remap" => return tv_str(arcade_conflict(c.bindings.view_of(),tracked_string(q,"ref"),tracked_string(q,"code")))
+        "prompt" => return arcade_prompt(q,c.bindings.view_of())
+        "navigate" => {
+            let count = std.num.clamp(tracked_number(q,"count"),0.0,2147483647.0).to_i64()
+            if count == 0i64 { return .Null }
+            let index = std.num.clamp(tracked_number(q,"index",-1.0).to_i64(),-1i64,count-1i64)
+            let delta = std.num.clamp(tracked_number(q,"direction").to_i64(),-1i64,1i64)
+            if tracked_flag(q,"cycle") {
+                return tv_num(if index < 0i64 { 0.0 } else { ((index+delta+count)%count).to_f64() })
+            }
+            return tv_num(std.num.clamp(index+delta,0i64,count-1i64).to_f64())
+        }
+        "rumble" => return tv_bool(tracked_number(q,"seat") == 0.0 && tracked_string(q,"device") == "gamepad")
+        "lockChange" => return tv_bool(tracked_flag(q,"wasLocked") && !tracked_flag(q,"locked") && tracked_flag(q,"active"))
+        "initialDevice" => return tv_str(if tracked_flag(q,"touch") { "touch" } else { "keyboard" })
+        "keyboard" => return tv_bool(tracked_flag(q,"active") && !tracked_flag(q,"editing"))
+        "lock" => return tv_bool(c.looks && tracked_flag(q,"request") && tracked_string(q,"device") != "touch" && !tracked_flag(q,"locked"))
+        "reset" => {
+            c.release_pad()
+            c.joy = .None
+            c.buttons = 0u32
+            c.drag = [0.0f64; 2]
+            c.consumed = [0.0f64; 2]
+        }
+        "disconnect" => {
+            c.release_pad()
+            return tv_bool(tracked_flag(q,"active") && tracked_string(q,"device") == "gamepad")
+        }
+        "poll" => return c.poll(q)
+        "mouse" => {
+            let current = tracked_number(q,"buttons").to_u32()
+            let changes = current ^ c.buttons
+            c.buttons = current
+            let buttons = [1u32,4u32,2u32,8u32,16u32]
+            let changed = std.buf.new<std.json.Value>()
+            for i in 0u64..5u64 {
+                if changes & buttons[i] != 0u32 {
+                    changed.push(tv_list([tv_num(i.to_f64()),tv_bool(current & buttons[i] != 0u32)]))
+                }
+            }
+            return .List { items: changed }
+        }
+        "drag" => {
+            if !c.looks { return tv_bool(false) }
+            let scale = 1.28/std.num.max(360.0,tracked_number(q,"width"))*tracked_number(q,"sensitivity",1.0)
+            c.drag[0] = std.num.clamp(c.drag[0]+tracked_number(q,"x")*scale,-0.22,0.22)
+            c.drag[1] = std.num.clamp(c.drag[1]-tracked_number(q,"y")*scale,-0.22,0.22)
+            return tv_bool(true)
+        }
+        "stick" => {
+            let w = tracked_number(q,"width")
+            let h = tracked_number(q,"height")
+            let (x,y) = stick_beyond((tracked_number(q,"x")-w*0.5)/(0.36*w),-(tracked_number(q,"y")-h*0.5)/(0.36*h),0.08)
+            c.joy = .Some([x,y])
+            return tv_numbers([x*0.31*w,-y*0.31*h])
+        }
+        "center" => c.joy = .None
+        "sample" => return c.sample(q)
+        "commit" => { for i in 0u64..2u64 { c.drag[i] -= c.consumed[i] } }
+        _ => {}
+    }
+    .Null
+}
+
+test "arcade controls gate sticks and consume drag only on commit" {
+    let c = ArcadeControls {}
+    let layout = std.json.Value.parse("{\"mode\":\"configure\",\"controls\":{\"look\":true,\"actions\":[{\"id\":\"jump\",\"key\":\"Ctrl+KeyX\"},{\"id\":\"jump\"}]}}") catch { _ => { assert false; return } }
+    let _ = c.request(layout)
+    assert c.bindings.len() == 9u64
+    assert arcade_conflict(c.bindings.view_of(),"lookX+","ControlLeft+KeyX") == "L Ctrl+X is assigned to jump."
+    let raw = std.json.Value.parse("{\"mode\":\"poll\",\"active\":true,\"pads\":[{\"index\":2,\"axes\":[1,0],\"buttons\":[]}]}") catch { _ => { assert false; return } }
+    assert tracked_flag(c.request(raw),"changed")
+    let _ = c.request(raw)
+    let sample = std.json.Value.parse("{\"mode\":\"sample\",\"elapsed\":0.1}") catch { _ => { assert false; return } }
+    assert c.request(sample).get_view("moveX").is_none()
+    let drag = std.json.Value.parse("{\"mode\":\"drag\",\"x\":300,\"width\":980}") catch { _ => { assert false; return } }
+    let _ = c.request(drag)
+    assert tracked_number(c.request(sample),"lookX") == 1.0
+    assert tracked_number(c.request(sample),"lookX") == 1.0
+}
