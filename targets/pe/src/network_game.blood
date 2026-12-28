@@ -772,3 +772,135 @@ fn NetworkGame.report(
     }
     network_read_track(branch, room, id, op, args, peer, name, client, clock_json, version)
 }
+
+
+/// A live room is pinned to one checked build or one exported multiplayer
+/// presentation. It cannot follow branch changes or a replaced manifest.
+struct NetworkMedia {
+    root: str = ""
+    home: str = ""
+    folder: str = ""
+    installed_package: bool = false
+    viewer: bool = false
+    manifest: str = ""
+    files: std.json.Value = std.json.Value.Null
+}
+
+fn network_package_seal(project: engine.Project, package_path: str) -> Result<str, engine.EngineFault> {
+    if package_path.is_empty() { return .Ok("") }
+    let folder = engine.sanitize_rel_path(package_path)?
+    if !folder.starts_with("dist/") || folder.contains(":") || folder != package_path {
+        return .Err(engine.EngineFault.new("invalid_path", "use dist/<multiplayer>"))
+    }
+    let .Some(text) = project.record("documents/network-export-${pe_codec.sha256_str(folder)}.json") else {
+        return .Err(engine.EngineFault.new("not_found", "no matching multiplayer export"))
+    }
+    let receipt = engine.parse_json_obj(text)?
+    if engine.j_req_str(receipt, "path")? != folder {
+        return .Err(engine.EngineFault.new("build_mismatch", "network presentation path changed"))
+    }
+    engine.j_req_str(receipt, "manifestSha256")
+}
+
+fn NetworkMedia.open(
+    root: str, cfg: pe_network.RoomConfig, package_path: str, package_seal: str, presentation: bool,
+) -> Result<NetworkMedia, engine.EngineFault> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let installed = !package_path.is_empty()
+    let src = if installed {
+        let settings = engine.parse_json_obj(cfg.presentation_check())?
+        network_package_catalog(root, package_path, package_seal, settings)?
+    } else {
+        network_manifest_at(root, ".engine/builds/${cfg.build}", cfg.seal)?
+    }
+    let spec = engine.parse_json_obj(src)?
+    if engine.j_req_str(spec, "build")? != cfg.build {
+        return .Err(engine.EngineFault.new("build_mismatch", "wrong network media build"))
+    }
+    let .Some(files) = spec.get_view("files") else {
+        return .Err(engine.EngineFault.new("invalid_build", "missing multiplayer file catalog"))
+    }
+    for name in ["world.json", "orders.venom", "player.js", "player_bg.wasm", "THIRD-PARTY-NOTICES.txt"] {
+        if files.get_view(name) is .None {
+            return .Err(engine.EngineFault.new("invalid_build", "missing sealed network file ${name}"))
+        }
+    }
+    // Validate all public resources before publishing any invitation. Installed
+    // packages were already checked in network_package_catalog. Immutable
+    // per-request reads detect changes after this initial check.
+    if !installed {
+        for name in ["world.json", "orders.venom", "player.js", "player_bg.wasm", "THIRD-PARTY-NOTICES.txt",
+                     "scripts/game.wasm", "navigation.tiles"] {
+            if files.get_view(name) is .Some(item) {
+                let _ = network_exact(root, ".engine/builds/${cfg.build}/app-${cfg.build}", name, item)?
+            }
+        }
+    }
+    if (presentation || installed) && engine.j_opt_str(spec, "renderer") != .Some("planar") &&
+        (files.get_view("scenery.json") is .None || files.get_view("scenery/foundation.mesh") is .None) {
+        return .Err(engine.EngineFault.new("invalid_build", "sealed renderer assets missing"))
+    }
+    .Ok(NetworkMedia {
+        root: root.clone()
+        home: engine.discover_engine_home(.None)
+        folder: if installed { package_path.clone() } else { ".engine/builds/${cfg.build}/app-${cfg.build}" }
+        installed_package: installed, viewer: installed || presentation
+        manifest: if installed { src.clone() } else { "" }
+        files: files.to_owned()
+    })
+}
+
+priv fn network_media_not_found() -> pe_network.HostReply {
+    pe_network.HostReply.text(404u16, "text/plain", "not found")
+}
+
+fn NetworkMedia.asset(m: NetworkMedia, name: str, active: bool) -> pe_network.HostReply needs { std.sys.Fs } {
+    if m.root.is_empty() { return network_media_not_found() }
+    if m.installed_package && name == "manifest.json" {
+        return pe_network.HostReply.json(200u16, m.manifest)
+    }
+    if !m.installed_package {
+        if name.is_empty() {
+            return pe_network.HostReply.text(200u16, "text/html; charset=utf-8", "<!doctype html><meta charset=\"utf-8\"><title>Local simulation peer</title><link rel=\"license\" href=\"./THIRD-PARTY-NOTICES.txt\"><link rel=\"icon\" href=\"data:,\">")
+        }
+        if name == "network.mjs" || (m.viewer && (name == "network-render.mjs" || name == "pipelines.mjs")) {
+            let .Ok(bytes) = engine.read_project_file(m.home, "web/${name}", 67108864u64) else { return network_media_not_found() }
+            return pe_network.HostReply { status: 200u16, content_type: "text/javascript", body: move bytes }
+        }
+    }
+    let is_media = name.starts_with("media/")
+    let file = if is_media { name[6u64..name.len()].clone() } else if m.installed_package && name.is_empty() { "index.html" } else { name.clone() }
+    let restricted = network_gpu_file(file) || file == "interface.pui"
+    if is_media {
+        if !active || !m.viewer || !restricted || (file == "interface.pui" && !m.installed_package) { return network_media_not_found() }
+    } else {
+        if restricted { return network_media_not_found() }
+        if m.installed_package {
+            if !(network_cooked_file(file) || network_shell_file(file)) { return network_media_not_found() }
+        } else if !(file == "world.json" || file == "orders.venom" || file == "player.js" || file == "player_bg.wasm" ||
+                    file == "scripts/game.wasm" || file == "navigation.tiles" || file == "THIRD-PARTY-NOTICES.txt") {
+            return network_media_not_found()
+        }
+    }
+    let .Some(entry) = m.files.get_view(file) else { return network_media_not_found() }
+    match network_exact(m.root, m.folder, file, entry) {
+        .Ok(bytes) => pe_network.HostReply { status: 200u16, content_type: engine.mime_for_path(file), body: move bytes }
+        .Err(_) => pe_network.HostReply.text(409u16, "text/plain", "")
+    }
+}
+
+fn NetworkMedia.websocket(m: NetworkMedia, rt: pe_network.RoomHostRuntime, req: std.json.Value) -> Vec<u8> needs { std.sys.Fs } {
+    let id = match engine.j_opt_u64(req, "id", 0u64) { .Ok(n) => n.to_u32(), .Err(_) => 0u32 }
+    let key = engine.j_opt_str(req, "invitation") ?? ""
+    let name = engine.j_opt_str(req, "path") ?? "#"
+    let answer = m.asset(name, rt.media_authorized(key))
+    pe_network.encode_binary_media(id, answer.status, answer.content_type, answer.body.view_of())
+}
+
+fn NetworkMedia.http(
+    m: NetworkMedia, rt: pe_network.RoomHostRuntime, req: pe_network.HttpRequest, relative: str,
+) -> pe_network.HostReply needs { std.sys.Fs } {
+    if req.method != "GET" || !relative.starts_with("/") { return network_media_not_found() }
+    let auth = req.header("authorization") ?? ""
+    let key = if auth.starts_with("Bearer ") { auth[7u64..auth.len()] } else { "" }
+    m.asset(relative[1u64..relative.len()], rt.media_authorized(key))
+}

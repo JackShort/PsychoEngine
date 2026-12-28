@@ -2085,6 +2085,22 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
         }
     }
 
+    let media_root = engine.j_opt_str(sv, "mediaRoot") ?? ""
+    let package_path = engine.j_opt_str(sv, "packagePath") ?? ""
+    let package_seal = engine.j_opt_str(sv, "packageSeal") ?? ""
+    let viewer = engine.j_opt_bool(sv, "presentation", false)
+    let rt = build_room_runtime_from_doc(initial_net_id, doc_json_opt, reply_json, listener_key)
+    let media = if is_standby || media_root.is_empty() { NetworkMedia {} } else {
+        match NetworkMedia.open(media_root, rt.room.config, package_path, package_seal, viewer) {
+            .Ok(checked) => move checked
+            .Err(problem) => {
+                let _ = nw_write_atomic("${worker_dir}/ready.json", "{\"ready\":false,\"message\":${std.json.encode(problem.message)}}")
+                return 2u8
+            }
+        }
+    }
+    rt.game_module = media.files.get_view("scripts/game.wasm") is .Some(_)
+
     let (ws_listener_raw, ws_port) = match nw_bind_tcp_raw(bind_str) {
         .Ok(pair) => pair
         .Err(msg) => {
@@ -2157,7 +2173,6 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
         .None => "{\"transport\":\"ws\",\"wsPath\":\"./ws\",\"wsUrl\":\"${live_ws}\",\"push\":true,\"binaryDelta\":true,\"lobby\":${want_lobby},\"network\":\"${initial_net_id}\"}"
     }
 
-    let rt = build_room_runtime_from_doc(initial_net_id, doc_json_opt, reply_json, listener_key)
     let games = Vec.new<NetworkGame>()
     if !is_standby {
         match NetworkGame.open(project, mut rt.room, compile) {
@@ -2368,7 +2383,10 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
                                     ws_conns[ci].close_after_tx = true
                                     nw_consume_prefix(mut ws_conns[ci].rx, consumed)
                                 } else {
-                                    let wire = pe_network.encode_http_response(404u16, "application/json", hdrs.view_of(), b"{\"message\":\"not found\"}")
+                                    let prefix = "/${rt.network_id}/"
+                                    let relative = if path.starts_with(prefix) { path[(prefix.len()-1u64)..path.len()] } else { "" }
+                                    let answer = media.http(rt, req, relative)
+                                    let wire = pe_network.encode_http_response(answer.status, answer.content_type, hdrs.view_of(), answer.body.view_of())
                                     ws_conns[ci].tx.push_bytes(wire.view_of())
                                     ws_conns[ci].close_after_tx = true
                                     nw_consume_prefix(mut ws_conns[ci].rx, consumed)
@@ -2403,6 +2421,9 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
                                             if mtype == "ping" {
                                                 let t_raw = engine.j_field_json(val, "t") ?? "0"
                                                 nw_queue_ws_text(mut ws_conns[ci].tx, "{\"type\":\"pong\",\"t\":${t_raw}}")
+                                            } else if mtype == "media" {
+                                                let data = media.websocket(rt, val)
+                                                nw_queue_ws_binary(mut ws_conns[ci].tx, data.view_of())
                                             } else if mtype == "req" {
                                                 let id_raw = engine.j_field_json(val, "id") ?? "0"
                                                 let inv = engine.j_opt_str(val, "invitation") ?? ""
@@ -2708,6 +2729,17 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
                                 continue
                             }
                         }
+                        if !media_root.is_empty() {
+                            match NetworkMedia.open(media_root, promoted_rt.room.config, package_path, package_seal, viewer) {
+                                .Ok(checked) => media = move checked
+                                .Err(problem) => {
+                                    let _ = nw_write_atomic("${worker_dir}/promotion.json", "{\"ready\":false,\"message\":${std.json.encode(problem.message)}}")
+                                    stop = true
+                                    continue
+                                }
+                            }
+                        }
+                        promoted_rt.game_module = media.files.get_view("scripts/game.wasm") is .Some(_)
                         rt = move promoted_rt
                         is_standby = false
                         reg_paths.push(nw_register_by_net(state_dir, rt.network_id, lst_id, ctrl_port, ws_port, worker_dir))

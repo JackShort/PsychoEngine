@@ -3,7 +3,7 @@
 // datagram continuity, and networked 3D spatial audio wiring.
 //
 // Run:
-//   node tests/e2e/network-projected.mjs [projected] [multiroom] [migration] [spatial] [gameplay] [seats] [defaults] [package]
+//   node tests/e2e/network-projected.mjs [projected] [multiroom] [migration] [spatial] [gameplay] [seats] [defaults] [package] [voting]
 import assert from 'node:assert/strict'
 import {spawn, spawnSync} from 'node:child_process'
 import {createHash, randomUUID} from 'node:crypto'
@@ -19,11 +19,16 @@ const built = ['release', 'debug'].map(kind =>
 const defaultEngine = built.find(file => fs.existsSync(file)) || built[1]
 const engine = path.resolve(process.env.ENGINE_BIN || defaultEngine)
 const key = 'netproj/' + randomUUID()
-const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pe-proj-state-'))
 const only = new Set(process.argv.slice(2))
+if (only.delete('all')) only.clear()
+for (const group of only) {
+  assert.ok(['projected', 'multiroom', 'migration', 'spatial', 'gameplay', 'seats', 'defaults', 'package', 'voting'].includes(group),
+    'unknown network test group ' + group)
+}
 const wanted = name => !only.size || only.has(name)
 
 let seq = 0
+const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pe-proj-state-'))
 const sessions = []
 const tempDirs = [stateDir]
 const servers = []
@@ -346,6 +351,17 @@ async function testMultiRoomPeHost(ctx, sdk) {
   assert.equal(roomsDoc.active, 2)
   assert.deepEqual(roomsDoc.rooms.map(r => r.slug), ['room-1', 'room-2'])
 
+  // Each room serves the exact sealed public files over both transports.
+  const world = fs.readFileSync(path.join(ctx.project, '.engine', 'builds', ctx.build, 'app-' + ctx.build, 'world.json'))
+  for (const room of [r1, r2]) {
+    const response = await fetch(new URL('world.json', room.url))
+    assert.equal(response.status, 200)
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), world)
+    assert.equal((await fetch(new URL('media/interface.pui', room.url))).status, 404)
+    assert.equal((await fetch(new URL('scripts/game.venom', room.url))).status, 404)
+  }
+  assert.equal((await fetch(new URL('/world.json', r1.url))).status, 404)
+
   // Verify room isolation: room-1 accepts r1.joinCode and rejects r2.joinCode!
   const l1 = await sdk.LobbyClient.open(r1.joinCode, {wsUrl: r1.wsUrl})
   const l2 = await sdk.LobbyClient.open(r2.joinCode, {wsUrl: r2.wsUrl})
@@ -358,6 +374,7 @@ async function testMultiRoomPeHost(ctx, sdk) {
   const frames = []
   transport.onbinarypush = bytes => frames.push(sdk.decodeBinaryDelta(bytes, state))
   try {
+    assert.deepEqual(Buffer.from(await transport.asset('world.json')), world)
     const sync = await transport.exchange({op: 'sync', handshake: alice.handshake, binaryDelta: true})
     assert.equal(sync.mode, 'projected')
     assert.ok(sync.entities.some(e => e.id === 'turretBarrel'))
@@ -824,11 +841,35 @@ async function testNetworkPackage(sdk) {
     put('export', options, /different|differs|conflict/)
     fs.writeFileSync(path.join(destination, manifest.gameWasm), configPayload)
     put('join', {client: 'guest', seat: 0, handshake})
-    const host = put('listen', {clients: ['guest'], transport: 'ws', bind: '127.0.0.1:0', ttlSeconds: 120})
+    const host = put('listen', {clients: ['guest'], transport: 'ws', package: folder, bind: '127.0.0.1:0', ttlSeconds: 120})
     const socket = new sdk.WebSocketTransport(host.invitations.guest, {url: host.wsUrl})
     const {default: init, ...bindings} = player
-    const config = {player: bindings, manifest, world: read('world.json').toString(), code: read('orders.venom'),
-      gameWasm: read(manifest.gameWasm)}
+    const base = new URL(host.url)
+    const request = (name, active = false) => fetch(new URL(name, base), {
+      headers: active ? {Authorization: 'Bearer ' + host.invitations.guest} : {},
+      signal: AbortSignal.timeout(5000),
+    })
+    const page = await request('')
+    assert.equal(page.status, 200)
+    assert.equal(sha(new Uint8Array(await page.arrayBuffer())), manifest.files['index.html'].sha256)
+    const served = await request('manifest.json')
+    assert.equal(served.status, 200)
+    assert.equal(sha(new Uint8Array(await served.arrayBuffer())), report.manifestSha256)
+    assert.equal((await request('scripts/game.venom')).status, 404)
+    assert.equal((await request('startup.json')).status, 404)
+    assert.equal((await request('interface.pui')).status, 404)
+    assert.equal((await request('media/interface.pui')).status, 404)
+    const ui = await request('media/interface.pui', true)
+    assert.equal(ui.status, 200)
+    assert.equal(sha(new Uint8Array(await ui.arrayBuffer())), manifest.files['interface.pui'].sha256)
+    assert.equal(sha(await socket.media('interface.pui')), manifest.files['interface.pui'].sha256)
+    const visitor = new sdk.WebSocketTransport(null, {url: host.wsUrl})
+    try {
+      await assert.rejects(() => visitor.media('interface.pui'), /unavailable/)
+    } finally {
+      visitor.close()
+    }
+    const config = {player: bindings, manifest, remoteAssets: true}
     const replica = await sdk.NetworkPeer.connect(socket, handshake, config)
     try {
       assert.equal(replica.tick, 9)
@@ -854,6 +895,14 @@ async function testNetworkPackage(sdk) {
       assert.ok(state.steps >= 15 && state.travel === (state.steps - 9) * 0.5)
       assert.equal(replica.digest, replica.game.digest())
       assert.equal(replica.eventGap, 0)
+      assert.ok(socket.counters.mediaBytes >= read('world.json').length + read('orders.venom').length + read(manifest.gameWasm).length)
+      const uiPath = path.join(destination, 'interface.pui')
+      const original = read('interface.pui')
+      fs.writeFileSync(uiPath, Buffer.concat([original, Buffer.from([0])]))
+      assert.equal((await request('media/interface.pui', true)).status, 409)
+      await assert.rejects(() => socket.media('interface.pui'), /unavailable/)
+      fs.writeFileSync(uiPath, original)
+      assert.equal(sha(await socket.media('interface.pui')), manifest.files['interface.pui'].sha256)
     } finally {
       replica.close()
     }
@@ -861,6 +910,60 @@ async function testNetworkPackage(sdk) {
   } finally {
     put('close', {})
   }
+}
+
+
+async function testVoterAuthority() {
+  console.log('9) Multiplayer skip votes commit once per roster and replay across input formats...')
+  const ops = projectedProjectOps()
+  const play = ops.find(op => op.field === 'play').value
+  play.controls.players = 2
+  play.state = {steps: 0}
+  play.sequences = {post: {version: 1, fps: [60, 1], shots: [
+    {id: 'post', range: [0, 3600], tracks: {eye: [3, 2, 0], target: [0, 1, -4], fov: 40}},
+  ]}}
+  ops.find(op => op.op === 'script.set').source = [
+    '@derive(std.Json)',
+    'pub struct State { pub steps: u32 = 0u32 }',
+    '@derive(std.Json)',
+    'pub struct Options { pub skip: str, pub skipBy: str, pub holdInput: bool }',
+    'pub fn step(mut s: State, mut f: pe.Frame) {',
+    '    s.steps += 1u32',
+    '    if s.steps == 1u32 { f.play_sequence("post", Options { skip: "fire", skipBy: "all", holdInput: true }) }',
+    '}',
+  ].join('\n')
+  const ctx = createProjectedProject('voting', ops)
+  for (const compactInputs of [false, true]) {
+    const {network, handshake} = ctx.write('network.open', {
+      build: ctx.build, mode: 'lockstep', compactInputs, diagnostics: 'all', seed: 193,
+      seats: [{axes: ['fire']}, {axes: [compactInputs ? 'fire' : 'fireP2']}],
+    })
+    const put = (op, args) => ctx.write('network.' + op, {network, ...args})
+    try {
+      put('join', {client: 'right', seat: 1, handshake})
+      put('join', {client: 'left', seat: 0, handshake})
+      assert.equal(put('advance', {ticks: 3, settle: true}).converged, true)
+      put('input', {client: 'left', tick: 4, sequence: 1, input: {fire: 1}})
+      assert.equal(put('advance', {ticks: 2, settle: true}).converged, true)
+      const before = ctx.read('network.recording', {network}).recording
+      const votes = tape => tape.inputs.filter(row => row.id.startsWith('voters-')).map(row => [row.tick, row.input.voters])
+      assert.deepEqual(votes(before), [[2, [0, 1]]])
+      put('disconnect', {client: 'right'})
+      const done = put('advance', {ticks: 2, settle: true})
+      assert.equal(done.tick, 7)
+      const {recording} = ctx.read('network.recording', {network})
+      assert.deepEqual(votes(recording), [[2, [0, 1]], [6, [0]]])
+      const {run} = ctx.write('run.start', {revision: ctx.playRevision, seed: 193, seat: 0})
+      for (const command of recording.inputs) ctx.write('run.input', {run, expectedTick: 0, command})
+      ctx.write('run.step', {run, expectedTick: 0, ticks: 7})
+      const direct = ctx.read('run.recording', {run}).recording
+      assert.equal(direct.digest, recording.digest)
+      assert.equal(direct.integrity, recording.integrity)
+    } finally {
+      put('close', {})
+    }
+  }
+  console.log('   OK: ordered voter roster, disconnect pruning and replay match in flat and compact rooms')
 }
 
 async function main() {
@@ -874,6 +977,7 @@ async function main() {
   if (wanted('seats')) await testSeatAuthority()
   if (wanted('defaults')) await testDefaultOwnership(createProjectedProject('defaults'))
   if (wanted('package')) await testNetworkPackage(sdk)
+  if (wanted('voting')) await testVoterAuthority()
   console.log('ALL PROJECTED NETWORK CHECKS PASSED')
 }
 

@@ -1550,6 +1550,7 @@ pub struct StandbyInfo {
 /// + `PeerInvitation`s + optional `StandbyInfo` to any real `WsHostHandle` (or relay).
 pub struct RoomHostRuntime {
     pub network_id: str
+    pub game_module: bool = false
     pub room: Room
     pub lobby: Lobby
     pub clock: PacerClock
@@ -1949,6 +1950,7 @@ pub fn RoomHostRuntime.handle_request(mut rt: RoomHostRuntime, req: HostRequest,
                     let body = rt.lockstep_reply(pi, after, json_str_field(val, "digest"))
                     rt.invitations[inv_idx].binary_delta = false
                     rt.invitations[inv_idx].synced_tick = rt.room.peers[pi].confirmed_tick
+                    if rt.game_module { return HostReply.json(200u16, append_json_fields(body, "\"gameWasm\":\"scripts/game.wasm\"")) }
                     return HostReply.json(200u16, body)
                 }
                 let want_bin = json_bool_field(val, "binaryDelta").unwrap_or(rt.invitations[inv_idx].binary_delta)
@@ -1983,7 +1985,9 @@ pub fn RoomHostRuntime.handle_request(mut rt: RoomHostRuntime, req: HostRequest,
                     }
                     let own_redacted = rt.room.ownership_for_viewer_json(.Some(seat), team)
                     let extra = "\"network\":${json_str_lit(rt.network_id)},\"ownership\":${own_redacted},\"binaryDelta\":${want_bin},\"hotpatches\":${hp_entries},\"roster\":${rt.roster_json()}"
-                    return HostReply.json(200u16, append_json_fields(pkt.json_body, extra))
+                    let packet = append_json_fields(pkt.json_body, extra)
+                    if rt.game_module { return HostReply.json(200u16, append_json_fields(packet, "\"gameWasm\":\"scripts/game.wasm\"")) }
+                    return HostReply.json(200u16, packet)
                 }
                 // Lockstep baseline sync reply
                 let ents_json = Vec.new<u8>()
@@ -2966,4 +2970,25 @@ priv fn RoomHostRuntime.lockstep_reply(
     }
     out.push(125u8)
     std.text.from_utf8_lossy(out.view_of())
+}
+
+
+/// Dynamic media follows the same active authorization as a command.
+/// Looking up an asset never adopts or reconnects a dormant player.
+pub fn RoomHostRuntime.media_authorized(rt: RoomHostRuntime, key: str) -> bool {
+    if key.is_empty() { return false }
+    for i in 0u64..rt.invitations.len() {
+        let inv = rt.invitations[i]
+        if inv.adopted_digest is .None && ct_eq(key, inv.key) && rt.room.find_peer(inv.client) is .Some(pi) {
+            return rt.room.peers[pi].generation == inv.generation && rt.room.peers[pi].disconnected_until is .None
+        }
+    }
+    for i in 0u64..rt.lobby.spectators.len() {
+        if ct_eq(key, rt.lobby.spectators[i].key) { return true }
+    }
+    false
+}
+
+pub fn RoomConfig.presentation_check(cfg: RoomConfig) -> str {
+    "{\"build\":${json_str_lit(cfg.build)},\"handshake\":${cfg.handshake_json()},\"seats\":${ws_seats_config_json(cfg.seats.view_of())}}"
 }

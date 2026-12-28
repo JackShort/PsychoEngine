@@ -5335,6 +5335,15 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
     jb.push_str(if is_standby { "standby" } else { "primary" })
     jb.push_raw(",\"stateDir\":")
     jb.push_str(state_dir)
+    let package_path = engine.j_opt_str(pv, "package") ?? ""
+    jb.push_raw(",\"mediaRoot\":")
+    jb.push_str(cli_project_root(svc))
+    jb.push_raw(",\"presentation\":")
+    jb.push_bool(engine.j_opt_bool(pv, "presentation", false))
+    jb.push_raw(",\"packagePath\":")
+    jb.push_str(package_path)
+    jb.push_raw(",\"packageSeal\":")
+    jb.push_str(network_package_seal(current, package_path)?)
     jb.push_raw(",\"network\":")
     jb.push_str(net_id)
     jb.push_raw(",\"listener\":")
@@ -5898,6 +5907,7 @@ pub struct HostRoomSlot {
     pub empty_seconds: u32
     pub linger_seconds: u32
     pub rt: pe_network.RoomHostRuntime
+    priv media: NetworkMedia = NetworkMedia {}
     priv games: Vec<NetworkGame> = []
     priv next_tick: u64 = 0u64
     priv interval_ticks: u32 = 3600u32
@@ -5954,7 +5964,9 @@ priv struct HostBuild {
     revision: str
     seal: str
     controls: str
-    folder: str
+    root: str
+    package_path: str
+    package_seal: str
 }
 
 priv fn host_check_slug(slug: str) -> Result<(), engine.EngineFault> {
@@ -5975,7 +5987,7 @@ priv fn dedicated_data(path: str, limit: u64) -> Result<std.json.Value, engine.E
 }
 
 priv fn host_prepare_build(
-    mut svc: engine.EngineService, root: str, selected: Option<str>,
+    mut svc: engine.EngineService, root: str, selected: Option<str>, package_path: str,
 ) -> Result<HostBuild, engine.EngineFault>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
     let id = match selected {
@@ -5998,17 +6010,24 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
         controls = std.json.encode<std.json.Value>(layout)
     }
     let project = svc.store.read_revision(snapshot.revision)?
+    let package_seal = if package_path.is_empty() { "" } else {
+        let head = svc.store.branch_head("main")?
+        let current = svc.store.read_revision(head)?
+        network_package_seal(current, package_path)?
+    }
     .Ok(HostBuild {
         project: move project
         id: id.clone()
         revision: snapshot.revision.clone()
         seal: snapshot.manifest_sha256.clone()
         controls
-        folder: engine.build_place(root, id)
+        root: root.clone()
+        package_path: package_path.clone()
+        package_seal
     })
 }
 
-priv fn host_read_build(root: str, selected: Option<str>) -> Result<HostBuild, engine.EngineFault>
+priv fn host_read_build(root: str, selected: Option<str>, package_path: str) -> Result<HostBuild, engine.EngineFault>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.codecs.CodecsRaw } {
     if root.is_empty() { return .Err(engine.EngineFault.new("invalid_request", "choose the game with --project DIR")) }
     let home = resolve_home_dir()
@@ -6017,7 +6036,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, pe.ffi.sqlite.S
     let db = open_project_database_waiting(root, mut svc, if selected is .Some(_) { 0u64 } else { 20000u64 })?
     let result = if !svc.jobs.hold.ours && selected is .None {
         Result<HostBuild, engine.EngineFault>.Err(engine.EngineFault.new("project_in_use", "the project is busy building"))
-    } else { host_prepare_build(mut svc, root, selected) }
+    } else { host_prepare_build(mut svc, root, selected, package_path) }
     let saved = if selected is .None && svc.jobs.hold.ours {
         db.save_service(svc.store, mut svc.jobs)
     } else { Result<(), engine.EngineFault>.Ok(()) }
@@ -6070,6 +6089,9 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
         slot.join_code = pe_network.validate_join_code(code) catch { err => return .Err(engine.EngineFault.new("invalid_request", err.message)) }
     }
     slot.build_id = game.id.clone()
+    let viewer = engine.j_opt_bool(spec, "presentation", has_flag(args, "--presentation"))
+    slot.media = NetworkMedia.open(game.root, slot.rt.room.config, game.package_path, game.package_seal, viewer)?
+    slot.rt.game_module = slot.media.files.get_view("scripts/game.wasm") is .Some(_)
     slot.rt.lobby = pe_network.Lobby.new(true, .Some(slot.join_code.clone()), max_spec, ready)
     let program = match NetworkGame.open(game.project, mut slot.rt.room,
         |p: world.Project, seed: u32, plugins: PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str> {
@@ -6106,10 +6128,11 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, pe.ffi.sqlite.S
             .Some(chosen) => .Some(chosen)
             .None => extract_flag_value(args, "build")
         }
-        let key = "${root.len()}:${root}/${build ?? ""}"
+        let package_path = engine.j_opt_str(spec, "package") ?? (extract_flag_value(args, "package") ?? "")
+        let key = "${root.len()}:${root}/${build ?? ""}/${package_path}"
         if !keys.contains(key) {
             let _ = keys.insert(key.clone(), games.len())
-            games.push(host_read_build(root, build)?)
+            games.push(host_read_build(root, build, package_path)?)
         }
         let .Some(at) = keys.get_cloned(key) else { return .Err(engine.EngineFault.new("internal", "room build missing")) }
         srv.rooms[i].slug = slug.clone()
@@ -6483,7 +6506,7 @@ priv fn host_rooms_doc_json(srv: HostServer) -> str {
     jb.into_str()
 }
 
-priv fn host_dispatch_ws_text(mut srv: HostServer, ci: u64, text: str, now_sec: u64) -> Option<str> {
+priv fn host_dispatch_ws_text(mut srv: HostServer, ci: u64, text: str, now_sec: u64) -> Option<str> needs { std.sys.Fs } {
     let room_idx = srv.conns[ci].room_idx
     let .Ok(val) = engine.parse_json_obj(text) else {
         return .Some("{\"type\":\"error\",\"message\":\"invalid json\"}")
@@ -6492,6 +6515,13 @@ priv fn host_dispatch_ws_text(mut srv: HostServer, ci: u64, text: str, now_sec: 
     if msg_type == "ping" {
         let t_raw = engine.j_field_json(val, "t") ?? "0"
         return .Some("{\"type\":\"pong\",\"t\":${t_raw}}")
+    }
+    if msg_type == "media" {
+        let r = srv.rooms[room_idx]
+        let data = r.media.websocket(r.rt, val)
+        let frame = pe_network.ws_write_frame(.Binary, data.view_of(), false, [0u8, 0u8, 0u8, 0u8])
+        srv.conns[ci].tx.push_bytes(frame.view_of())
+        return .None
     }
     if msg_type != "req" {
         return .None
@@ -6582,7 +6612,7 @@ pub fn HostServer.trigger_drain(mut srv: HostServer, reason: str) needs { std.sy
 }
 
 /// Runs one non-blocking Poll step (`timeout_ms`). Returns `true` while server should keep running.
-pub fn HostServer.step(mut srv: HostServer, timeout_ms: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+pub fn HostServer.step(mut srv: HostServer, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Clock } {
     let now_ns = std.sys.Clock.now()
     let now_sec = now_ns / 1_000_000_000u64
     if !srv.draining && now_ns >= srv.deadline_ns {
@@ -6701,7 +6731,7 @@ pub fn HostServer.step(mut srv: HostServer, timeout_ms: u64) -> bool needs { std
                             net_bytes_consume_prefix(mut srv.conns[ci].rx, consumed)
                         } else {
                             // Route single-room `/ws` or multi-room `/<slug>/ws` & `/<slug>/transport.json`
-                            let target_room: Option<(u64, str)> = if !srv.multi_room && (path == "/ws" || path == "/transport.json") {
+                            let target_room: Option<(u64, str)> = if !srv.multi_room && path.starts_with("/") {
                                 .Some((0u64, path.clone()))
                             } else {
                                 let found_r: Option<(u64, str)> = .None
@@ -6737,7 +6767,9 @@ pub fn HostServer.step(mut srv: HostServer, timeout_ms: u64) -> bool needs { std
                                         srv.conns[ci].close_after_tx = true
                                         net_bytes_consume_prefix(mut srv.conns[ci].rx, consumed)
                                     } else {
-                                        let wire = pe_network.encode_http_response(404u16, "application/json", hdrs.view_of(), b"{\"message\":\"not found\"}")
+                                        let target = srv.rooms[ri]
+                                        let answer = target.media.http(target.rt, req, rel_sub)
+                                        let wire = pe_network.encode_http_response(answer.status, answer.content_type, hdrs.view_of(), answer.body.view_of())
                                         srv.conns[ci].tx.push_bytes(wire.view_of())
                                         srv.conns[ci].close_after_tx = true
                                         net_bytes_consume_prefix(mut srv.conns[ci].rx, consumed)
