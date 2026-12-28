@@ -5,7 +5,7 @@
 ///
 /// 1:1 Pure-Venom port of `plugins/vfx/src/particles/{emission,effects,gather,mod}.rs`
 /// commits `da1f51ffa`, `99eed3c92`, `79f255ab2`, `d86a73143`, `f776bf8f4`,
-/// `22491afbd`, and `d92fbb4fe`.
+/// `22491afbd`, `d92fbb4fe`, and `555c6bda4`.
 /// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
 namespace pe_vfx
 
@@ -206,30 +206,67 @@ pub struct EmissionBirth {
 pub struct SiteBirths {
     pub taken: Option<u32>
     pub source: BirthSource
+    pub at: f64
     pub clear: bool
     pub life: u32
     pub admitted: u32
     pub dropped: u32
+    pub pending_count: u32
 }
 
 pub fn SiteBirths.default() -> SiteBirths {
     SiteBirths {
         taken: .None
         source: .None
+        at: 0.0
         clear: false
         life: 0u32
         admitted: 0u32
         dropped: 0u32
+        pending_count: 0u32
     }
 }
 
 pub fn SiteBirths.consumed(mut b: SiteBirths, reset: bool) {
-    if reset { b.clear = false }
+    let _ = reset
+    b.pending_count = 0u32
+    b.clear = false
 }
 
 pub fn SiteBirths.end(mut b: SiteBirths, life: u32) {
     b.life = life
     b.clear = true
+    b.pending_count = 0u32
+}
+
+/// 1:1 port of `plugins/vfx/src/particles/emission.rs::Births::caught_up` (`555c6bda4`).
+/// No new births to transfer and no previous transfer to retry. The simulation
+/// still steps its live slots, including ribbons and sparks.
+pub fn SiteBirths.caught_up(
+    mut b: SiteBirths,
+    book: world.EmitterBook,
+    emitter_trails: pe_codec.SortedMap<world.EmitterTrail>,
+    row: EmissionInputRow,
+    at: f64,
+) -> bool {
+    if b.clear || b.life != row.life || b.pending_count != 0u32 {
+        return false
+    }
+    let matched = match row.trail {
+        .None => false
+        .Book { index } => match book.trail(index) {
+            .Some(t) => b.taken == .Some(t.total_births)
+            .None => false
+        }
+        .Map { index } => match emitter_trails.val_at_view(index) {
+            .Some(t) => b.taken == .Some(t.total_births)
+            .None => false
+        }
+    }
+    if !matched { return false }
+    b.source = .Trail
+    b.at = at
+    true
 }
 
 /// 1:1 port of `plugins/vfx/src/particles/emission.rs::Births::from_trail` (`d92fbb4fe`).
@@ -341,10 +378,13 @@ pub fn StatefulEmissionSite.new(move site: EmissionSite) -> StatefulEmissionSite
 /// Packs all immutable per-emitter simulation fields once after primary/trail offsets
 /// are final (`plugins/vfx/src/particles/emission.rs::SimEmitterGpu::configured`, `d92fbb4fe`).
 pub fn sim_emitter_configured(s: StatefulEmissionSite) -> SimEmitterGpu {
-    let c = match s.site.source.simulation {
-        .Some(cfg) => cfg.clone()
-        .None => world.EmitterConfig {}
+    match s.site.source.simulation {
+        .Some(c) => sim_emitter_configured_with(s, c)
+        .None => sim_emitter_configured_with(s, world.EmitterConfig {})
     }
+}
+
+priv fn sim_emitter_configured_with(s: StatefulEmissionSite, c: world.EmitterConfig) -> SimEmitterGpu {
     let kind = emitter_sprite_kind(s.site.source, c) | s.site.sheet
     let flags: u32 = 0u32
     if c.collide_scene is .Some(sc) && sc.enabled {
@@ -590,8 +630,32 @@ pub fn collect_emitter_inputs(
     previous_shares_poses: bool,
     step_recorded: bool = false,
 ) -> Vec<EmissionInputRow> {
-    if order.is_empty() { return Vec.new<EmissionInputRow>() }
     let rows = Vec.with_capacity<EmissionInputRow>(order.len())
+    collect_emitter_inputs_into(
+        state, book, emitter_trails, alpha, sites, stateful, order,
+        reset, previous_shares_poses, mut rows, step_recorded,
+    )
+    rows
+}
+
+/// Buffer-reusing variant of `collect_emitter_inputs` that avoids allocating a fresh
+/// `Vec<EmissionInputRow>` every frame.
+pub fn collect_emitter_inputs_into(
+    state: world.SimState,
+    book: world.EmitterBook,
+    emitter_trails: pe_codec.SortedMap<world.EmitterTrail>,
+    alpha: f32,
+    sites: [EmissionSite],
+    stateful: [StatefulEmissionSite],
+    order: [u64],
+    reset: bool,
+    previous_shares_poses: bool,
+    mut rows: Vec<EmissionInputRow>,
+    step_recorded: bool = false,
+) {
+    rows.clear()
+    if order.is_empty() { return }
+    rows.reserve(order.len())
     for _ in 0u64..order.len() { rows.push(EmissionInputRow.default()) }
     let poses = state.play.poses
     let physics = state.play.physics
@@ -669,7 +733,6 @@ pub fn collect_emitter_inputs(
             }
         }
     }
-    rows
 }
 
 /// Resolves the `EmitterTrail` pointed to by `row.trail`.
@@ -693,43 +756,101 @@ priv fn emission_blend3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [a[0u64] * s + b[0u64] * t, a[1u64] * s + b[1u64] * t, a[2u64] * s + b[2u64] * t]
 }
 
-/// Samples the animated appearance fields of `p` from `old` at `t` in `[0, 1]`,
-/// matching `world::Presentation::sample` bit-for-bit.
-priv fn sample_emission_pose(p: world.ActorPose, old: world.ActorPose, t: f32) -> world.ActorPose {
-    if t >= 1.0f32 || p.visible != old.visible { return p.clone_pose() }
-    let out = p.clone_pose()
-    out.at.translation = emission_blend3(old.at.translation, p.at.translation, t)
-    out.at.scale = emission_blend3(old.at.scale, p.at.scale, t)
-    if old.at.rotation != p.at.rotation {
-        let a = old.at.rotation
-        let b = p.at.rotation
-        let q = pe_math.Quat.from_xyzw(a[0u64], a[1u64], a[2u64], a[3u64])
-            .toward(pe_math.Quat.from_xyzw(b[0u64], b[1u64], b[2u64], b[3u64]), t)
-        out.at.rotation = [q.x, q.y, q.z, q.w]
+/// Applies actor emitter overrides (`rate`, `color`, `scale`) directly from a borrowed
+/// `ActorPose`, avoiding both `ActorPose` cloning and redundant color string allocation.
+priv fn EmissionSite.apply_pose_settings(mut site: EmissionSite, p: world.ActorPose) -> world.BirthScale {
+    if p.emitter is .Some(e) {
+        site.source.rate = e.rate
+        if site.source.color != e.color {
+            site.source.color = e.color.clone()
+        }
+        return world.BirthScale { size: e.size, speed: e.speed }
     }
-    out.tint = emission_blend3(old.tint, p.tint, t)
-    out.emission = old.emission + (p.emission - old.emission) * t
-    out.opacity = old.opacity + (p.opacity - old.opacity) * t
-    out
+    world.BirthScale {}
 }
 
 /// Applies actor emitter overrides (`rate`, `color`, `scale`) from the current tick pose
 /// (`plugins/vfx/src/particles/emission.rs::Site::settings`, `d92fbb4fe`).
 pub fn EmissionSite.settings(mut site: EmissionSite, pose: Option<world.ActorPose>) -> world.BirthScale {
-    let scale = world.BirthScale {}
-    if pose is .Some(p) {
-        if p.emitter is .Some(e) {
-            site.source.rate = e.rate
-            site.source.color = e.color.clone()
-            scale = world.BirthScale { size: e.size, speed: e.speed }
+    match pose {
+        .Some(p) => site.apply_pose_settings(p)
+        .None => world.BirthScale {}
+    }
+}
+
+priv fn EmissionSite.apply_dormant(
+    mut site: EmissionSite,
+    trail: world.EmitterTrail,
+    p: world.ActorPose,
+    disabled: bool,
+    enabled: bool,
+    now: f64,
+) -> bool {
+    if !trail.samples.is_empty() && trail.samples[0u64].births != trail.total_births {
+        return false
+    }
+    let .Some(c) = site.source.simulation else { return false }
+    let w = trail.window(now, c)
+    let _ = site.apply_pose_settings(p)
+    site.enabled = enabled && !disabled && p.visible
+    site.window = w
+    site.trail_samples = trail.samples.len()
+    true
+}
+
+/// 1:1 port of `plugins/vfx/src/particles/emission.rs::Site::dormant` (`555c6bda4`).
+/// An empty world-space span contributes no draw block. Keep the same reporting
+/// and actor overrides as `appearance()`, without converting colours or
+/// interpolating poses that the GPU will never read.
+pub fn EmissionSite.dormant(
+    mut site: EmissionSite,
+    state: world.SimState,
+    book: world.EmitterBook,
+    emitter_trails: pe_codec.SortedMap<world.EmitterTrail>,
+    row: EmissionInputRow,
+    enabled: bool,
+    now: f64,
+) -> bool {
+    if !(row.previous_place is .None) { return false }
+    let .Some(cp) = row.current_place else { return false }
+    let .Some(p) = state.play.poses.val_at_view(cp) else { return false }
+    if !(p.staged is .None) { return false }
+    match row.trail {
+        .None => false
+        .Book { index } => match book.trail(index) {
+            .Some(trail) => site.apply_dormant(trail, p, row.disabled, enabled, now)
+            .None => false
+        }
+        .Map { index } => match emitter_trails.val_at_view(index) {
+            .Some(trail) => site.apply_dormant(trail, p, row.disabled, enabled, now)
+            .None => false
         }
     }
-    scale
+}
+
+/// Checks `dormant()` BEFORE calling `appearance()`, mirroring the analytic emitter
+/// loop in `plugins/vfx/src/particles/emission.rs::Simulation::update` (`555c6bda4`).
+/// Returns `.None` when the empty world-space span was handled without appearance/draw
+/// work, or `.Some((pos, color, opacity, scale))` when full appearance evaluation ran.
+pub fn EmissionSite.active_appearance(
+    mut site: EmissionSite,
+    state: world.SimState,
+    book: world.EmitterBook,
+    emitter_trails: pe_codec.SortedMap<world.EmitterTrail>,
+    alpha: f32,
+    enabled: bool,
+    now: f64,
+    row: EmissionInputRow,
+) -> Option<(pe_math.Vec3, pe_math.Vec3, f32, world.BirthScale)> {
+    if site.dormant(state, book, emitter_trails, row, enabled, now) {
+        return .None
+    }
+    .Some(site.appearance(state, alpha, enabled, row))
 }
 
 /// 1:1 port of `plugins/vfx/src/particles/emission.rs::Site::appearance` (`da1f51ffa`, `d92fbb4fe`).
 /// Computes `(position, linear_color, opacity, birth_scale)` and updates `site.enabled`
-/// plus any direct actor emitter override (`rate`, `color`).
+/// plus any direct actor emitter override (`rate`, `color`), without cloning `ActorPose`.
 pub fn EmissionSite.appearance(
     mut site: EmissionSite,
     state: world.SimState,
@@ -737,61 +858,66 @@ pub fn EmissionSite.appearance(
     enabled: bool,
     row: EmissionInputRow,
 ) -> (pe_math.Vec3, pe_math.Vec3, f32, world.BirthScale) {
-    let pose: Option<world.ActorPose> = match row.current_place {
-        .Some(cp) => match state.play.poses.val_at_view(cp) {
-            .Some(p) => {
-                let prev_view: view world.ActorPose = match row.previous_place {
-                    .Some(pp) => match state.play.poses.before_at(pp) {
-                        .Some(prev) => prev
-                        .None => p
-                    }
+    if row.current_place is .Some(cp) {
+        if state.play.poses.val_at_view(cp) is .Some(p) {
+            let prev_view: view world.ActorPose = match row.previous_place {
+                .Some(pp) => match state.play.poses.before_at(pp) {
+                    .Some(prev) => prev
                     .None => p
                 }
-                // Direct emitters only read these animated fields. The emitter settings
-                // themselves always come from the current tick, even when hidden.
-                // Let sample handle zero scalars too, to preserve the sign of zero.
-                let resting = prev_view.at.translation == p.at.translation
-                    && prev_view.tint == p.tint
-                    && prev_view.emission == p.emission
-                    && prev_view.opacity == p.opacity
-                    && p.emission > 0.0f32
-                    && p.opacity > 0.0f32
-                    && std.f32.is_finite(alpha)
-                if alpha >= 1.0f32 || prev_view.visible != p.visible || resting {
-                    .Some(p.clone_pose())
+                .None => p
+            }
+            // Direct emitters only read these animated fields. The emitter settings
+            // themselves always come from the current tick, even when hidden.
+            // Let blending handle zero scalars too, to preserve the sign of zero.
+            let resting = prev_view.at.translation == p.at.translation
+                && prev_view.tint == p.tint
+                && prev_view.emission == p.emission
+                && prev_view.opacity == p.opacity
+                && p.emission > 0.0f32
+                && p.opacity > 0.0f32
+                && std.f32.is_finite(alpha)
+            let (trans, tint, em, op) = if alpha >= 1.0f32 || prev_view.visible != p.visible || resting {
+                (p.at.translation, p.tint, p.emission, p.opacity)
+            } else {
+                let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+                if t >= 1.0f32 {
+                    (p.at.translation, p.tint, p.emission, p.opacity)
                 } else {
-                    .Some(sample_emission_pose(p, prev_view, pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)))
+                    (
+                        emission_blend3(prev_view.at.translation, p.at.translation, t),
+                        emission_blend3(prev_view.tint, p.tint, t),
+                        prev_view.emission + (p.emission - prev_view.emission) * t,
+                        prev_view.opacity + (p.opacity - prev_view.opacity) * t,
+                    )
                 }
             }
-            .None => .None
+            let scale = site.apply_pose_settings(p)
+            let base_color = pe_math.Vec3.from_array(world.emitter_color(site.source.color))
+            let base_opacity = match site.source.simulation { .Some(c) => c.opacity, .None => 1.0f32 }
+            // Hiding stops the drawing only. The emitter carries on out of sight.
+            site.enabled = enabled && !row.disabled && p.visible
+            let pos = pe_math.Vec3.from_array(trans)
+            let tint_em = pe_math.Vec3.from_array(tint).scale(em)
+            let color = pe_math.vec3(base_color.x * tint_em.x, base_color.y * tint_em.y, base_color.z * tint_em.z)
+            return (pos, color, base_opacity * op, scale)
         }
-        .None => .None
     }
-    let parent: Option<world.ActorPose> = if pose is .None && !site.mount.direct {
-        state.presentation(site.mount.root, alpha)
-    } else {
-        .None
-    }
-    let scale = site.settings(match pose { .Some(p) => .Some(p.clone_pose()), .None => .None })
     let color = pe_math.Vec3.from_array(world.emitter_color(site.source.color))
     let opacity = match site.source.simulation { .Some(c) => c.opacity, .None => 1.0f32 }
     let pos = site.position
     site.enabled = enabled && !row.disabled
-    let is_direct_pose = pose is .Some(_)
-    let effective: Option<world.ActorPose> = if pose is .Some(p) { .Some(move p) } else { move parent }
-    if effective is .Some(ep) {
-        // Hiding stops the drawing only. The emitter carries on out of sight.
-        site.enabled = site.enabled && ep.visible
-        pos = if is_direct_pose {
-            pe_math.Vec3.from_array(ep.at.translation)
-        } else {
-            site.mount.model(ep).w_axis.truncate()
+    if !site.mount.direct {
+        if state.presentation(site.mount.root, alpha) is .Some(ep) {
+            // Hiding stops the drawing only. The emitter carries on out of sight.
+            site.enabled = site.enabled && ep.visible
+            pos = site.mount.model(ep).w_axis.truncate()
+            let tint_em = pe_math.Vec3.from_array(ep.tint).scale(ep.emission)
+            color = pe_math.vec3(color.x * tint_em.x, color.y * tint_em.y, color.z * tint_em.z)
+            opacity = opacity * ep.opacity
         }
-        let tint_em = pe_math.Vec3.from_array(ep.tint).scale(ep.emission)
-        color = pe_math.vec3(color.x * tint_em.x, color.y * tint_em.y, color.z * tint_em.z)
-        opacity = opacity * ep.opacity
     }
-    (pos, color, opacity, scale)
+    (pos, color, opacity, world.BirthScale {})
 }
 
 /// 1:1 port of `plugins/vfx/src/particles/emission.rs::StatefulSite::appearance` (`d92fbb4fe`).
@@ -808,7 +934,7 @@ pub fn StatefulEmissionSite.appearance(
     if !(row.trail is .None) && (row.previous_place is .None) {
         if row.current_place is .Some(cp) {
             if state.play.poses.val_at_view(cp) is .Some(p) && (p.staged is .None) {
-                let scale = s.site.settings(.Some(p.clone_pose()))
+                let scale = s.site.apply_pose_settings(p)
                 s.site.enabled = enabled && !row.disabled && p.visible
                 return (pe_math.Vec3.from_array(p.at.translation), pe_math.Vec3.zero(), 0.0f32, scale)
             }

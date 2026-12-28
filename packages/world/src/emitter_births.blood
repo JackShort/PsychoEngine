@@ -33,6 +33,9 @@ pub struct BirthWindow {
 /// How many of the first `n` births get one of the `slots` that `period` births share.
 @inline
 priv fn admitted_of(n: u32, slots: u32, period: u32) -> u32 {
+    // No thinning. Avoid two integer divisions per endpoint, including
+    // a software 64-bit divide on players without a native one.
+    if slots == period { return n }
     let rest = (n % period).to_u64() * slots.to_u64()
     let p = period.to_u64()
     n / period * slots + ((rest + p - 1u64) / p).to_u32()
@@ -452,10 +455,16 @@ pub fn EmitterTrail.births_at_or_before(t: EmitterTrail, at: f64) -> u32 {
 
 /// The births `first..end` that are alive at `now`.
 pub fn EmitterTrail.live_birth_range(t: EmitterTrail, now: f64, config: EmitterConfig) -> (u32, u32) {
-    if t.samples.len() < 2u64 { return (0u32, 0u32) }
+    let n = t.samples.len()
+    if n < 2u64 { return (0u32, 0u32) }
+    // A spent trail retains an anchor and the latest pose, both at
+    // the same cumulative ordinal. Rate zero alone says nothing about
+    // particles still in flight. Compare the retained span instead.
+    let first = t.samples[0u64].births
+    if first == t.samples[n - 1u64].births { return (first, first) }
     let end = t.births_at_or_before(now)
     let expired = t.births_at_or_before(now - config.lifetime.to_f64())
-    (std.num.min(std.num.max(expired, t.samples[0u64].births), end), end)
+    (std.num.min(std.num.max(expired, first), end), end)
 }
 
 /// The admission at `now`, as `emission.wgsl` reads it.

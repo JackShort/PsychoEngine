@@ -721,3 +721,192 @@ test "gather compacts live sheet sprites before sorting and writes indexed quad 
         }
     }
 }
+
+/// 1:1 port of `origin/main:plugins/vfx/src/particles/emission.rs::tests::empty_analytic_span_preserves_the_hidden_emitters_overrides` (`555c6bda4`).
+test "empty analytic span preserves hidden emitter overrides and skips appearance" {
+    let project = make_emission_test_project()
+    let .Ok(arcade) = world.Arcade.from_project(project) else { assert false; return }
+    let state = world.SimState.new(move arcade, 119u32, 0u32, 0u8)
+
+    let entity = project.scene.entities[0u64].clone()
+    entity.id = "moving"
+    entity.parent = .None
+    let cfg = world.EmitterConfig { space: .World, lifetime: 0.2f32, gpu_sim: false }
+    let emitter = world.Emitter { kind: "motes", color: "#ffffff", rate: 0.0f32, simulation: .Some(cfg.clone()) }
+    let site = EmissionSite.new("moving", move emitter, EmissionMount.new(project, entity), pe_math.Vec3.zero(), 0u32)
+
+    // Analytic sites use the same world overrides when the span has no births.
+    // Retiring the rate alone must not take this path.
+    let pose = world.ActorPose.new(world.Presentation.default())
+    pose.emitter = .Some(world.ActorEmission {
+        color: "#dd8800", rate: 7.0f32, size: 2.0f32, speed: 3.0f32
+    })
+    state.play.poses.set("moving", move pose)
+    state.play.poses.begin_tick()
+    state.play.poses.finish_tick()
+    let .Some(who) = state.play.poses.ref_of("moving") else { assert false; return }
+    let .Some(cp) = state.play.poses.place_of(who) else { assert false; return }
+
+    let q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let mk_tick = |rate: f32| -> world.EmitterTick {
+        world.EmitterTick {
+            position: [1.0f32, 1.0f32, 1.0f32], rotation: q
+            before: [1.0f32, 1.0f32, 1.0f32], before_rotation: q
+            rate, scale: world.BirthScale {}, color: [1.0f32, 1.0f32, 1.0f32], opacity: 1.0f32, visible: true
+        }
+    }
+
+    let idle = world.EmitterTrail {}
+    for tick in 0u32..=2u32 {
+        idle.record(tick, mk_tick(0.0f32), cfg)
+    }
+    let emitter_trails = pe_codec.SortedMap.new<world.EmitterTrail>()
+    let _ = emitter_trails.insert("moving", idle.clone_trail())
+    let empty_book = world.EmitterBook.new(Vec.new<world.EmitterPlace>())
+    let row = EmissionInputRow {
+        current_place: .Some(cp)
+        previous_place: .None
+        disabled: true
+        trail: .Map { index: 0u64 }
+        life: 0u32
+    }
+
+    // Dormant empty span skips appearance() while updating overrides, window, trail_samples, and enabled.
+    site.source.color = "#000000"
+    site.source.rate = 0.0f32
+    assert site.dormant(state, empty_book, emitter_trails, row, true, 0.03)
+    assert site.source.color == "#dd8800"
+    assert site.source.rate == 7.0f32
+    assert site.trail_samples == idle.samples.len()
+    assert site.window == idle.window(0.03, cfg)
+    assert !site.enabled
+
+    // active_appearance() returns .None (skips appearance()) when dormant.
+    site.source.color = "#000000"
+    assert site.active_appearance(state, empty_book, emitter_trails, 0.5f32, true, 0.03, row) is .None
+    assert site.source.color == "#dd8800"
+    assert site.trail_samples == idle.samples.len()
+    assert site.window == idle.window(0.03, cfg)
+    assert !site.enabled
+
+    // Enabled visible dormant site sets site.enabled = true.
+    let enabled_row = EmissionInputRow { disabled: false, ..row }
+    assert site.dormant(state, empty_book, emitter_trails, enabled_row, true, 0.03)
+    assert site.enabled
+
+    // Presence of previous_place disqualifies dormant().
+    let interp_row = EmissionInputRow { previous_place: .Some(cp), ..row }
+    assert !site.dormant(state, empty_book, emitter_trails, interp_row, true, 0.03)
+
+    // Missing trail disqualifies dormant().
+    let no_trail_row = EmissionInputRow { trail: .None, ..row }
+    assert !site.dormant(state, empty_book, emitter_trails, no_trail_row, true, 0.03)
+
+    // Staged sequence pose disqualifies dormant().
+    let _ = state.play.poses.edit(who, |mut p: world.ActorPose| {
+        p.staged = .Some(world.StagedPose { part: "p", asset: "a", inherit: false })
+    })
+    assert !site.dormant(state, empty_book, emitter_trails, row, true, 0.03)
+    let _ = state.play.poses.edit(who, |mut p: world.ActorPose| { p.staged = .None })
+
+    // Empty 0-sample trail is dormant and reports window with 0 active births.
+    let empty_trails = pe_codec.SortedMap.new<world.EmitterTrail>()
+    let _ = empty_trails.insert("moving", world.EmitterTrail {})
+    assert site.dormant(state, empty_book, empty_trails, enabled_row, true, 0.03)
+    assert site.trail_samples == 0u64
+    assert site.window.active == 0u32
+
+    // Retiring rate after emitting leaves particles in flight: must NOT be dormant!
+    idle.record(3u32, mk_tick(60.0f32), cfg)
+    idle.record(4u32, mk_tick(0.0f32), cfg)
+    let _ = emitter_trails.insert("moving", idle.clone_trail())
+    assert !site.dormant(state, empty_book, emitter_trails, enabled_row, true, 0.06)
+    let active_out = site.active_appearance(state, empty_book, emitter_trails, 0.5f32, true, 0.06, enabled_row)
+    let expected_out = site.appearance(state, 0.5f32, true, enabled_row)
+    assert active_out == .Some(expected_out)
+
+    // Once all births expire (spent trail with non-zero cumulative total_births), dormant() triggers again!
+    for tick in 5u32..=40u32 {
+        idle.record(tick, mk_tick(0.0f32), cfg)
+    }
+    assert idle.samples.len() == 2u64 && idle.samples[0u64].births == idle.total_births && idle.total_births > 0u32
+    let _ = emitter_trails.insert("moving", idle.clone_trail())
+    assert site.dormant(state, empty_book, emitter_trails, enabled_row, true, 40.0 / 60.0)
+    assert site.active_appearance(state, empty_book, emitter_trails, 0.5f32, true, 40.0 / 60.0, enabled_row) is .None
+    assert site.window.births == idle.total_births
+    assert site.window.active == 0u32
+    assert site.window.admitted == idle.total_births
+    assert site.trail_samples == 2u64
+
+    // EmitterBook trail source (.Book) behaves identically to .Map for dormant() and collect_emitter_inputs_into().
+    let place = world.EmitterPlace {
+        id: "moving", actor: .None, direct: true, local: pe_math.Mat4.identity()
+        position: [1.0f32, 1.0f32, 1.0f32], rotation: q, rate: 0.0f32, color: [1.0f32, 1.0f32, 1.0f32]
+        config: cfg.clone()
+    }
+    let book_places = Vec.new<world.EmitterPlace>()
+    book_places.push(move place)
+    let live_book = world.EmitterBook.new(move book_places)
+    for tick in 0u32..=2u32 {
+        live_book.record(tick, [world.EmitterMount {}])
+    }
+    let sites_vec = Vec.new<EmissionSite>()
+    sites_vec.push(move site)
+    let order: [u64; 1] = [0u64]
+    let reused_rows = Vec.new<EmissionInputRow>()
+    collect_emitter_inputs_into(
+        state, live_book, emitter_trails, 0.5f32,
+        sites_vec.view_of(), [], order, false, false, mut reused_rows,
+    )
+    let direct_rows = collect_emitter_inputs(
+        state, live_book, emitter_trails, 0.5f32,
+        sites_vec.view_of(), [], order, false, false,
+    )
+    assert reused_rows == direct_rows
+    assert reused_rows[0u64].trail is .Book { .. }
+    assert sites_vec[0u64].dormant(state, live_book, emitter_trails, reused_rows[0u64], true, 0.03)
+    assert sites_vec[0u64].active_appearance(state, live_book, emitter_trails, 0.5f32, true, 0.03, reused_rows[0u64]) is .None
+}
+
+/// 1:1 port of `origin/main:plugins/vfx/src/particles/emission.rs::tests::an_idle_kernel_must_not_skip_a_pending_upload_or_a_new_life` (`555c6bda4`).
+test "an idle kernel must not skip a pending upload or a new life" {
+    let c = world.EmitterConfig { space: .World, gpu_sim: true }
+    let trail = world.EmitterTrail {}
+    let q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let tick1 = world.EmitterTick {
+        position: [1.0f32, 1.0f32, 1.0f32], rotation: q
+        before: [1.0f32, 1.0f32, 1.0f32], before_rotation: q
+        rate: 60.0f32, scale: world.BirthScale {}, color: [1.0f32, 1.0f32, 1.0f32], opacity: 1.0f32, visible: true
+    }
+    trail.record(1u32, tick1, c)
+    let trails = pe_codec.SortedMap.new<world.EmitterTrail>()
+    let _ = trails.insert("k", trail.clone_trail())
+    let empty_book = world.EmitterBook.new(Vec.new<world.EmitterPlace>())
+    let row = EmissionInputRow { trail: .Map { index: 0u64 }, ..EmissionInputRow.default() }
+
+    let b = SiteBirths.default()
+    assert !b.caught_up(empty_book, trails, row, 1.0)
+
+    let fresh = Vec.new<EmissionBirth>()
+    b.from_trail(trail, c, 1.0 / 60.0, 1.0 / 60.0, mut fresh)
+    assert fresh.len() == 1u64
+    b.pending_count = 1u32
+    assert !b.caught_up(empty_book, trails, row, 2.0)
+
+    b.consumed(false)
+    assert b.caught_up(empty_book, trails, row, 3.0)
+    assert b.at == 3.0
+    assert b.source == .Trail
+
+    assert !b.caught_up(empty_book, trails, EmissionInputRow { life: 1u32, ..row }, 4.0)
+    assert !b.caught_up(empty_book, trails, EmissionInputRow.default(), 4.0)
+
+    b.end(1u32)
+    assert !b.caught_up(empty_book, trails, EmissionInputRow { life: 1u32, ..row }, 5.0)
+    b.consumed(false)
+    assert b.caught_up(empty_book, trails, EmissionInputRow { life: 1u32, ..row }, 5.5)
+
+    trail.record(2u32, tick1, c)
+    let _ = trails.insert("k", trail.clone_trail())
+    assert !b.caught_up(empty_book, trails, EmissionInputRow { life: 1u32, ..row }, 6.0)
+}

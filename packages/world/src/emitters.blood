@@ -449,3 +449,63 @@ priv fn read_sheet(mut s: Fields) -> FilmSheet {
     t.fire_color = s.text("fireColor", t.fire_color)
     t
 }
+
+/// Zero-allocation merge cursor for `EmitterPlace.recording_order`
+/// (`crates/world/src/arcade.rs::EmitterSpec::recording_order`, `555c6bda4`).
+///
+/// Stages keep the unmounted sites (`actor is .None`) first, then all mounts
+/// in actor order. Interleave the two sorted runs when pairing with a trail
+/// map so a pool of direct actors and a few static fires need no secondary
+/// index, while never reordering mounts relative to one another. Child IDs
+/// may still be out of sequence and fall back to indexed seeks.
+@derive(Copy, Eq, Show)
+pub struct RecordingOrder {
+    a: u64
+    split: u64
+    b: u64
+    len: u64
+}
+
+pub fn RecordingOrder.new(places: [EmitterPlace]) -> RecordingOrder {
+    let n = places.len()
+    let (lo, hi) = (0u64, n)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if places[mid].actor is .None { lo = mid + 1u64 } else { hi = mid }
+    }
+    RecordingOrder { a: 0u64, split: lo, b: lo, len: n }
+}
+
+pub fn RecordingOrder.next_index(mut o: RecordingOrder, places: [EmitterPlace]) -> Option<u64> {
+    if o.a < o.split && o.b < o.len {
+        if !(pe_codec.cmp_str_bytes(places[o.a].id, places[o.b].id) is .Greater) {
+            let idx = o.a
+            o.a += 1u64
+            return .Some(idx)
+        }
+        let idx = o.b
+        o.b += 1u64
+        return .Some(idx)
+    }
+    if o.b < o.len {
+        let idx = o.b
+        o.b += 1u64
+        return .Some(idx)
+    }
+    if o.a < o.split {
+        let idx = o.a
+        o.a += 1u64
+        return .Some(idx)
+    }
+    .None
+}
+
+/// Indices into `places` matching `EmitterSpec::recording_order` (`555c6bda4`).
+pub fn EmitterPlace.recording_order(places: [EmitterPlace]) -> Vec<u64> {
+    let order = Vec.with_capacity<u64>(places.len())
+    let cursor = RecordingOrder.new(places)
+    while cursor.next_index(places) is .Some(idx) {
+        order.push(idx)
+    }
+    order
+}

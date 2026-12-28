@@ -670,6 +670,9 @@ test "trail pairing keeps mount order distinct from id order and rejects duplica
     mounts.push(EmitterMount { pose: .Some(EmitterPose {}), before: .Some(EmitterPose {}), member: true, enabled: true })
 
     let trails = pe_codec.SortedMap.new<EmitterTrail>()
+    let rec = EmitterPlace.recording_order(places.view_of())
+    assert rec.len() == 3u64
+    assert places[rec[0u64]].id == "a" && places[rec[1u64]].id == "mover" && places[rec[2u64]].id == "z"
     for tick in 1u32..=3u32 {
         assert record_world_trails_ordered(places.view_of(), mounts.view_of(), tick, mut trails) is .Ok(())
     }
@@ -857,4 +860,121 @@ test "particle trail expiration preserves the exact suffix after a jump and a li
         for i in 0u64..compact.samples.len() { assert compact.samples[i] == source.samples[i + first] }
         assert compact.total_births == source.total_births
     }
+}
+
+/// 1:1 port of `origin/main:crates/world/src/particles.rs::tests::spent_trail_preserves_the_ordinal_and_a_new_burst_after_idle` (`555c6bda4`).
+test "spent emitter trail preserves the ordinal and a new burst after idle" {
+    let c = EmitterConfig { space: .World, lifetime: 0.2f32, burst: 8u32, capacity: 3u32 }
+    let trail = EmitterTrail {}
+    // Empty and 1-sample boundary trails return (0, 0).
+    assert trail.live_birth_range(0.0, c) == (0u32, 0u32)
+    trail.record(0u32, EmitterTick {
+        position: [1.0f32; 3], rotation: LEVEL, before: [1.0f32; 3], before_rotation: LEVEL
+        rate: 0.0f32, scale: BirthScale {}, color: [1.0f32; 3], opacity: 1.0f32, visible: true
+    }, c)
+    assert trail.samples.len() == 1u64
+    assert trail.live_birth_range(0.0, c) == (0u32, 0u32)
+
+    let alphas: [f32; 3] = [0.0f32, 0.5f32, 1.0f32]
+    for tick in 0u32..=90u32 {
+        let rate = if tick == 1u32 || tick == 90u32 { 60.0f32 } else { 0.0f32 }
+        if tick > 0u32 {
+            trail.record(tick, EmitterTick {
+                position: [1.0f32; 3], rotation: LEVEL, before: [1.0f32; 3], before_rotation: LEVEL
+                rate, scale: BirthScale {}, color: [1.0f32; 3], opacity: 1.0f32, visible: true
+            }, c)
+        }
+        for ai in 0u64..alphas.len() {
+            let now = trail_seconds(tick, alphas[ai])
+            let end = trail.births_at_or_before(now)
+            let expired = trail.births_at_or_before(now - c.lifetime.to_f64())
+            let first = std.num.min(expired, end)
+            let w = trail.window(now, c)
+            std.test.assert_eq("tick ${tick} alpha ${alphas[ai]}", (w.births, w.requested), (end, end - first))
+            if trail.samples.len() >= 2u64 {
+                let min_b = trail.samples[0u64].births
+                assert trail.live_birth_range(now, c) == (std.num.min(std.num.max(expired, min_b), end), end)
+            }
+            if tick == 2u32 {
+                assert w.active > 0u32
+            }
+            if tick == 89u32 {
+                std.test.assert_eq("spent tick 89", (w.births, w.active, w.admitted), (9u32, 0u32, 9u32))
+                assert trail.samples.len() == 2u64
+                assert trail.samples[0u64].births == 9u32 && trail.samples[1u64].births == 9u32
+                assert trail.live_birth_range(now, c) == (9u32, 9u32)
+                assert trail.live_birth_range(-10.0, c) == (9u32, 9u32)
+                assert trail.live_birth_range(1000.0, c) == (9u32, 9u32)
+            }
+        }
+    }
+    std.test.assert_eq("total births after second burst", trail.total_births, 18u32)
+
+    // Verify admitted_of fast path (slots == period) and full division formula agree across boundaries.
+    std.test.assert_eq("admitted max u32", admitted_of(0xffff_ffffu32, 7u32, 7u32), 0xffff_ffffu32)
+    std.test.assert_eq("admitted zero", admitted_of(0u32, 1u32, 1u32), 0u32)
+    let periods: [u32; 5] = [1u32, 3u32, 7u32, 64u32, 1000u32]
+    let ns: [u32; 7] = [0u32, 1u32, 6u32, 7u32, 8u32, 100000u32, 0xffff_ffffu32]
+    for pi in 0u64..periods.len() {
+        let p = periods[pi]
+        let p64 = p.to_u64()
+        for ni in 0u64..ns.len() {
+            let n = ns[ni]
+            let expected_full = n / p * p + (((n % p).to_u64() * p64 + p64 - 1u64) / p64).to_u32()
+            std.test.assert_eq("slots==period n=${n} p=${p}", admitted_of(n, p, p), expected_full)
+            assert admitted_of(n, p, p) == n
+            if p > 1u32 {
+                let s = p / 2u32
+                let expected_thin = n / p * s + (((n % p).to_u64() * s.to_u64() + p64 - 1u64) / p64).to_u32()
+                std.test.assert_eq("slots<period n=${n} s=${s} p=${p}", admitted_of(n, s, p), expected_thin)
+            }
+        }
+    }
+}
+
+/// Verifies `EmitterPlace.recording_order` and zero-alloc `RecordingOrder` cursor (`555c6bda4`).
+test "emitter recording order merges unmounted and mounted runs without reordering mounts" {
+    let mk = |id: str, actor: Option<str>| -> EmitterPlace {
+        EmitterPlace {
+            id: id.clone(), actor: actor.clone(), direct: true, local: pe_math.Mat4.identity()
+            position: [0.0f32; 3], rotation: LEVEL, rate: 0.0f32, color: [1.0f32; 3]
+            config: EmitterConfig { space: .World }
+        }
+    }
+    // Empty slice.
+    let empty: Vec<EmitterPlace> = []
+    assert EmitterPlace.recording_order(empty.view_of()).is_empty()
+    let empty_cur = RecordingOrder.new(empty.view_of())
+    assert empty_cur.next_index(empty.view_of()) is .None
+
+    // All unmounted.
+    let all_fixed: Vec<EmitterPlace> = [mk("a", .None), mk("m", .None), mk("z", .None)]
+    assert EmitterPlace.recording_order(all_fixed.view_of()) == [0u64, 1u64, 2u64]
+
+    // All mounted.
+    let all_mounted: Vec<EmitterPlace> = [mk("a", .Some("a")), mk("m", .Some("m")), mk("z", .Some("z"))]
+    assert EmitterPlace.recording_order(all_mounted.view_of()) == [0u64, 1u64, 2u64]
+
+    // Equal IDs: unmounted precedes mounted (l.id <= r.id).
+    let tied: Vec<EmitterPlace> = [mk("x", .None), mk("x", .Some("x"))]
+    assert EmitterPlace.recording_order(tied.view_of()) == [0u64, 1u64]
+
+    // Mixed unmounted + mounted with out-of-order child mount IDs: mounts are never reordered
+    // relative to one another, while unmounted sites interleave by bytewise ID.
+    let mixed: Vec<EmitterPlace> = [
+        mk("b", .None)
+        mk("m", .None)
+        mk("z_static", .None)
+        mk("z_child", .Some("actor_a"))
+        mk("a_child", .Some("actor_b"))
+        mk("y_direct", .Some("y_direct"))
+    ]
+    let got = EmitterPlace.recording_order(mixed.view_of())
+    assert got == [0u64, 1u64, 3u64, 4u64, 5u64, 2u64]
+    let cur = RecordingOrder.new(mixed.view_of())
+    let streamed = Vec.new<u64>()
+    while cur.next_index(mixed.view_of()) is .Some(idx) {
+        streamed.push(idx)
+    }
+    assert streamed == got
 }
