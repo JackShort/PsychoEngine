@@ -178,12 +178,6 @@ Investigate skipping constant lanes and extracting contiguous words together. Ke
 
 ## Characters, navigation and physics
 
-### ER-161 · Codex (Heralds of Destruction) · Hold a live collapse during camera inspection
-
-PsychoEngine 0.2.2 at 5b81d0403. In The Capital pause the battle in game.play as an upper floor falls, keep ticking to fly the camera, then compare destruction notices and piece positions without advancing the battle clock. During one Chrome hold at battle frame 167 the count changed from 15 to 16. The native capture was earlier in the same interval. This is a pause bug, with no evidence yet of platform drift. The current main change to rubble cooking is separate.
-
-The Wreck simulation in `plugins/destruction/src/wreck/fall.rs` advances from the pre-physics hook in `sim.rs`. A paused cache controls recorded transforms only. Stopping the entire player freezes the scripted camera too. Add a script control for live fracture, pending strikes, flight, settling and deadlines while retaining camera control and save state. Verify frozen poses, no new notices or elapsed debris lifetime during inspection, then compare resumed playback with an uninterrupted run. Recheck camera crossings on Metal and WebGPU.
-
 ### Smaller character items
 
 - **What is left of the cost of a crowd in the simulation.** Avoidance, perception and followers without avoidance no longer compare everybody with everybody. In ms a tick on a Windows laptop whose speed drifts, 1,000 characters before and now, measured in turns, and 3,000 now. Differences under about a third can be the drift:
