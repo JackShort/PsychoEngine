@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-193. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-194. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,9 +18,9 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
-### ER-192 · Codex (Heralds of Destruction) · Standalone authoring builds require the sound mixer
+### ER-193 · Codex (Heralds of Destruction) · Music refused by the 32-bit mixer
 
-With 0.2.0-venom through 675b3b095 compile the declared transitive package graph for a command using pe-importers, art and world without the desktop or web player. packages/world/src/audio_orders.blood refers to preset at line 129 and audio_mix_u32 at lines 571 and 587–588 from a downstream sound package. Compiling the entire engine conceals these unresolved names. Share the built-in cue identifiers with project validation and use world.mix directly for deterministic random selection. Verify a fresh isolated build of the level author and preset and selection regressions. A full release author now builds against the local patch.
+Rust 0.2.2, shared playback work against 9a2a83edd. On wasm32 open The Capital's two graph sources with a 1 TiB streaming limit (1099511627776). The verified 10,362,435-byte score fails with “limit 0” while the same input works in the Venom player. In the mixer from crates/desktop/src/audio, graphs.rs and mixer.rs narrow 64-bit budgets with as usize, wrapping exact multiples of 4 GiB. Preserve transport limits, saturate address-space ceilings and combined byte allowances, and keep explicit zero as zero. Compare complete 48 kHz mixes at 128 and 512 samples per packet in both exports and retest caps in the shared desktop path.
 
 ### ER-191 · Codex (Heralds of Destruction) · Rubble differs between strict asset cooks
 
