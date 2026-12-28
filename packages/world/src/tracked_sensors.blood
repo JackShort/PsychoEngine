@@ -1,0 +1,280 @@
+/// Reference-space calibration for tracked hands, controllers and in-world panels.
+namespace world
+
+priv const TRACKED_PI: f64 = 3.141592653589793
+
+priv fn tracker_point(v: std.json.Value, key: str) -> Option<[f64; 3]> {
+    let .Some(.List { items }) = v.get_view(key) else { return .None }
+    if items.len() != 3u64 { return .None }
+    let p = [0.0f64; 3]
+    for i in 0u64..3u64 {
+        let .Some(n) = items[i].as_f64() else { return .None }
+        p[i] = n
+    }
+    .Some(p)
+}
+priv fn tracker_vector(v: std.json.Value, key: str) -> [f64; 3] {
+    tracker_point(v,key) ?? [0.0f64; 3]
+}
+priv fn tracker_rotation(v: std.json.Value, key: str) -> Option<[f64; 4]> {
+    let .Some(.List { items }) = v.get_view(key) else { return .None }
+    if items.len() != 4u64 { return .None }
+    let q = [0.0f64; 4]
+    for i in 0u64..4u64 {
+        let .Some(n) = items[i].as_f64() else { return .None }
+        q[i] = n
+    }
+    .Some(q)
+}
+priv fn tracker_quat(v: std.json.Value, key: str) -> [f64; 4] {
+    tracker_rotation(v,key) ?? [0.0,0.0,0.0,1.0]
+}
+priv fn tracker_yaw(q: [f64; 4]) -> f64 {
+    let a = 2.0*(q[0]*q[2]+q[3]*q[1])
+    let b = 1.0-2.0*(q[0]*q[0]+q[1]*q[1])
+    if std.f64.abs(a)+std.f64.abs(b) < 1e-6 { 0.0 } else { std.f64.atan2(a,b) }
+}
+priv fn tracker_heading(angle: f64) -> [f64; 4] {
+    [0.0,std.f64.sin(angle*0.5),0.0,std.f64.cos(angle*0.5)]
+}
+priv fn tracker_multiply(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[3]*b[0]+a[0]*b[3]+a[1]*b[2]-a[2]*b[1],
+        a[3]*b[1]-a[0]*b[2]+a[1]*b[3]+a[2]*b[0],
+        a[3]*b[2]+a[0]*b[1]-a[1]*b[0]+a[2]*b[3],
+        a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2]
+    ]
+}
+priv fn tracker_normalized(q: [f64; 4]) -> [f64; 4] {
+    let n = std.f64.sqrt(q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3])
+    if n > 1e-8 { [q[0]/n,q[1]/n,q[2]/n,q[3]/n] } else { [0.0,0.0,0.0,1.0] }
+}
+priv fn tracker_rotate(q: [f64; 4], p: [f64; 3]) -> [f64; 3] {
+    let u = 2.0*(q[1]*p[2]-q[2]*p[1])
+    let v = 2.0*(q[2]*p[0]-q[0]*p[2])
+    let t = 2.0*(q[0]*p[1]-q[1]*p[0])
+    [
+        p[0]+q[3]*u+(q[1]*t-q[2]*v),
+        p[1]+q[3]*v+(q[2]*u-q[0]*t),
+        p[2]+q[3]*t+(q[0]*v-q[1]*u)
+    ]
+}
+priv fn tracker_pose(p: [f64; 3], q: [f64; 4]) -> std.json.Value {
+    let out = std.json.object()
+    out.push("position",tv_numbers(p))
+    out.push("orientation",tv_numbers(q))
+    out.finish()
+}
+priv fn calibrated(v: std.json.Value, offset: std.json.Value) -> Option<std.json.Value> {
+    let .Some(p) = tracker_point(v,"position") else { return .None }
+    let .Some(q) = tracker_rotation(v,"orientation") else { return .None }
+    if !offset.is_object() { return .Some(tracker_pose(p,q)) }
+    let org = tracker_vector(offset,"origin")
+    let turn = tracker_heading(tracked_number(offset,"yaw"))
+    let at = tracker_rotate(turn,[p[0]-org[0],p[1]-org[1],p[2]-org[2]])
+    .Some(tracker_pose(at,tracker_normalized(tracker_multiply(turn,q))))
+}
+priv fn tracker_hand(v: std.json.Value, offset: std.json.Value, previous: bool) -> Option<std.json.Value> {
+    let .Some(wrist) = calibrated(tracked_field(v,"wrist"),offset) else { return .None }
+    let .Some(thumb) = calibrated(tracked_field(v,"thumbTip"),offset) else { return .None }
+    let .Some(index) = calibrated(tracked_field(v,"indexTip"),offset) else { return .None }
+    let a = tracker_vector(thumb,"position")
+    let b = tracker_vector(index,"position")
+    let x = a[0]-b[0]
+    let y = a[1]-b[1]
+    let z = a[2]-b[2]
+    let d = std.f64.sqrt(x*x+y*y+z*z)
+    let pinch = tracked_round(std.num.clamp(1.0-(d-0.012)/(0.065-0.012),0.0,1.0),1000.0)
+    let pinching = pinch >= (if previous { 0.55 } else { 0.75 })
+    let hand = std.json.object()
+    hand.push("wrist",wrist)
+    hand.push("thumbTip",thumb)
+    hand.push("indexTip",index)
+    hand.push("pinch",tv_num(pinch))
+    hand.push("pinching",tv_bool(pinching))
+    .Some(hand.finish())
+}
+priv fn tracker_pointing(hand: std.json.Value) -> std.json.Value {
+    let tip = tracker_vector(tracked_field(hand,"indexTip"),"position")
+    let wrist = tracked_field(hand,"wrist")
+    let org = tracker_vector(wrist,"position")
+    let x = tip[0]-org[0]
+    let y = tip[1]-org[1]
+    let z = tip[2]-org[2]
+    let yaw = if std.f64.sqrt(x*x+y*y+z*z)>1e-5 { std.f64.atan2(-x,-z) }
+        else { tracker_yaw(tracker_quat(wrist,"orientation")) }
+    tracker_pose(tip,tracker_heading(yaw))
+}
+priv fn tracker_source(c: std.json.Value, offset: std.json.Value) -> std.json.Value {
+    let buttons = 0u32
+    let levels = [0.0f64; 2]
+    if c.get_view("buttons") is .Some(.List { items }) {
+        for i in 0u64..std.num.min(items.len(),24u64) {
+            let pressed = tracked_flag(items[i],"pressed")
+            let v = std.num.clamp(tracked_number(items[i],"value",if pressed { 1.0 } else { 0.0 }),0.0,1.0)
+            if pressed || v >= 0.5 { buttons |= 1u32 << i.to_u32() }
+            if i < 2u64 { levels[i] = tracked_round(v,1000.0) }
+        }
+    }
+    let axes = [0.0f64; 2]
+    if c.get_view("axes") is .Some(.List { items }) && items.len() >= 2u64 {
+        let start = if items.len() >= 4u64 { 2u64 } else { 0u64 }
+        for i in 0u64..2u64 {
+            axes[i] = tracked_round(std.num.clamp(items[start+i].as_f64() ?? 0.0,-1.0,1.0),1000.0)
+        }
+    }
+    let out = std.json.object()
+    let aim = calibrated(tracked_field(c,"aim"),offset)
+    if aim is .Some(pose) { out.push("aim",pose.clone()) }
+    if calibrated(tracked_field(c,"grip"),offset) is .Some(grip) { out.push("grip",grip.clone()) }
+    let select = tracked_flag(c,"select") || buttons & 1u32 != 0u32 || levels[0] >= 0.5
+    let squeeze = tracked_flag(c,"squeezePressed") || buttons & 2u32 != 0u32 || levels[1] >= 0.5
+    if tracker_hand(tracked_field(c,"hand"),offset,tracked_flag(c,"pinching")) is .Some(hand) {
+        if aim.is_none() { out.push("aim",tracker_pointing(hand)) }
+        if tracked_flag(hand,"pinching") { select = true }
+        out.push("hand",hand.clone())
+    }
+    if select { buttons |= 64u32 }
+    if squeeze { buttons |= 128u32 }
+    out.push("trigger",tv_num(levels[0]))
+    out.push("squeeze",tv_num(levels[1]))
+    out.push("thumbstick",tv_numbers(axes))
+    out.push("buttons",std.json.Value.from_u64(buttons.to_u64()))
+    out.push("select",tv_bool(select))
+    out.push("squeezePressed",tv_bool(squeeze))
+    out.push("hasHaptics",tv_bool(tracked_flag(c,"hasHaptics")))
+    out.finish()
+}
+priv fn tracker_sources(q: std.json.Value) -> std.json.Value {
+    let offset = tracked_field(q,"offset")
+    let count = 0u64
+    let left = std.json.Value.Null
+    let right = std.json.Value.Null
+    if q.get_view("sources") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let side = tracked_string(items[i],"side")
+            if side == "left" { left = tracker_source(items[i],offset) }
+            else if side == "right" { right = tracker_source(items[i],offset) }
+            else { continue }
+            count += 1u64
+        }
+    }
+    let out = std.json.object()
+    out.push("left",left)
+    out.push("right",right)
+    out.push("count",std.json.Value.from_u64(count))
+    out.finish()
+}
+
+priv fn tracker_preview(q: std.json.Value) -> std.json.Value {
+    let source = tracked_field(q,"inputs")
+    let out = std.json.object()
+    let any = false
+    for side in ["left","right"] {
+        let h = tracked_field(source,side)
+        let poses = std.json.object()
+        let seen = false
+        for key in ["grip","aim","wrist"] {
+            let v = tracked_field(h,key)
+            if key == "wrist" {
+                let joint = tracked_field(tracked_field(h,"hand"),key)
+                if joint.is_object() { v = move joint }
+            }
+            if calibrated(v,.Null) is .Some(p) {
+                seen = true
+                poses.push(key,p.clone())
+            }
+        }
+        if seen { out.push(side,poses.finish()); any = true }
+    }
+    if !any { return .Null }
+    if q.get_view("actors") is .Some(.List { items }) && items.len() > 0u64 {
+        out.push("actors",tracked_field(q,"actors"))
+    }
+    out.finish()
+}
+
+priv fn tracker_anchor(q: std.json.Value) -> std.json.Value {
+    let cfg = tracked_field(q,"config")
+    let head = tracked_field(q,"head")
+    let w = 1280.0f64
+    let h = 720.0f64
+    if q.get_view("size") is .Some(.List { items }) && items.len() >= 2u64 {
+        if items[0u64].as_f64() is .Some(x) && x != 0.0 { w = x }
+        if items[1u64].as_f64() is .Some(y) && y != 0.0 { h = y }
+    }
+    let width = std.num.clamp(tracked_number(cfg,"width",1.5),0.3,6.0)
+    let height = std.num.clamp(tracked_number(cfg,"height",width*(h/w)),0.2,4.0)
+    let radius = std.num.clamp(tracked_number(cfg,"curvatureRadius",2.0),0.0,100.0)
+    let segments = if radius > 0.0 { std.f64.floor(std.num.clamp(tracked_number(cfg,"segments",8.0),2.0,16.0)+0.5) } else { 1.0 }
+    let distance = std.num.clamp(tracked_number(cfg,"distance",1.5),0.4,8.0)
+    let vertical = std.num.clamp(tracked_number(cfg,"verticalOffset"),-2.0,2.0)
+    let p = tracker_vector(head,"position")
+    let orientation = tracker_heading(tracker_yaw(tracker_quat(head,"orientation")))
+    let f = tracker_rotate(tracker_normalized(orientation),[0.0,0.0,-1.0])
+    let out = std.json.object()
+    out.push("space",tv_str("xr"))
+    out.push("center",tv_numbers([tracked_round(p[0]+f[0]*distance),tracked_round(p[1]+vertical),tracked_round(p[2]+f[2]*distance)]))
+    for i in 0u64..4u64 { orientation[i] = tracked_round(orientation[i]) }
+    out.push("orientation",tv_numbers(orientation))
+    out.push("width",tv_num(tracked_round(width)))
+    out.push("height",tv_num(tracked_round(height)))
+    out.push("curvatureRadius",tv_num(tracked_round(radius)))
+    out.push("segments",tv_num(segments))
+    out.push("depth",tv_str(if tracked_string(cfg,"depth") == "scene" { "scene" } else { "always" }))
+    out.push("twoSided",tv_bool(tracked_flag(cfg,"twoSided",true)))
+    out.finish()
+}
+priv fn tracker_turn(q: std.json.Value) -> f64 {
+    let yaw = tracked_number(q,"yaw")
+    let direction = tracked_number(q,"direction")
+    if direction == 0.0 { return yaw }
+    let step = std.f64.abs(tracked_number(q,"angle"))
+    if step == 0.0 { step = TRACKED_PI/6.0 }
+    step = std.num.clamp(step,0.05,TRACKED_PI)
+    let next = yaw + (if direction < 0.0 { step } else { -step })
+    let full = 2.0*TRACKED_PI
+    next -= std.f64.trunc(next/full)*full
+    if next > TRACKED_PI { next -= full }
+    else if next < -TRACKED_PI { next += full }
+    tracked_round(next)
+}
+
+fn tracker_device(mode: str, q: std.json.Value) -> std.json.Value {
+    match mode {
+        "sources" => return tracker_sources(q)
+        "hand" => return tracker_hand(tracked_field(q,"hand"),tracked_field(q,"offset"),tracked_flag(q,"pinching")) ?? .Null
+        "anchor" => return tracker_anchor(q)
+        "preview" => return tracker_preview(q)
+        "yaw" => return tv_num(tracker_yaw(tracker_quat(q,"q")))
+        "heading" => return tv_numbers(tracker_heading(tracked_number(q,"angle")))
+        "multiply" => return tv_numbers(tracker_multiply(tracker_quat(q,"q"),tracker_quat(q,"r")))
+        "normalize" => return tv_numbers(tracker_normalized(tracker_quat(q,"q")))
+        "rotate" => return tv_numbers(tracker_rotate(tracker_quat(q,"q"),tracker_vector(q,"v")))
+        "forward" => return tv_numbers(tracker_rotate(tracker_normalized(tracker_quat(q,"q")),[0.0,0.0,-1.0]))
+        "pose" => return calibrated(tracked_field(q,"pose"),tracked_field(q,"offset")) ?? .Null
+        "turn" => return tv_num(tracker_turn(q))
+        "floor" => return tv_num(tracked_number(q,"height",if tracked_string(q,"space") == "local-floor" { 1.6 } else { 0.0 }))
+        "recenter" => {
+            let head = tracked_field(q,"head")
+            let org = tracker_vector(head,"position")
+            if tracked_string(q,"space") != "local" { org[1] = 0.0 }
+            let out = std.json.object()
+            out.push("origin",tv_numbers(org))
+            out.push("yawOffset",tv_num(tracked_round(-tracker_yaw(tracker_quat(head,"orientation")))))
+            return out.finish()
+        }
+        _ => return .Null
+    }
+}
+
+test "tracked hands calibrate floor and retain button edges" {
+    let raw = std.json.Value.parse("{\"sources\":[{\"side\":\"left\",\"buttons\":[{\"value\":0.4999},{\"pressed\":true}],\"axes\":[0.2,-0.7,1.3,-0.4]}]}") catch { _ => { assert false; return } }
+    let c = tracked_field(tracker_sources(raw),"left")
+    assert tracked_mask(c) == 194u32
+    assert tracked_stick(c) is .Some(v) && v[0] == 1.0 && v[1] == -0.4
+    let sample = std.json.Value.parse("{\"space\":\"local-floor\",\"head\":{\"position\":[1,1.6,2]},\"direction\":1}") catch { _ => { assert false; return } }
+    let origin = tracker_vector(tracker_device("recenter",sample),"origin")
+    assert origin[0] == 1.0 && origin[1] == 0.0 && origin[2] == 2.0
+    assert tracker_turn(sample) == -0.5236
+}
