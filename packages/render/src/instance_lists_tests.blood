@@ -1919,3 +1919,101 @@ test "settled solid sun rows match full submission for visible and shadow-only p
         }
     }
 }
+
+test "parallel Standard/High/Ultra frames retain CompactProps cache across groups" {
+    let static_count = 520u64
+    let make_lists = || -> InstanceLists {
+        let unit = PieceBounds { lo: pe_math.Vec3.splat(-0.5f32), hi: pe_math.Vec3.splat(0.5f32) }
+        let m0 = DrawModel.of([ModelPiece { first: 0u32, count: 3u32, rest: unit }])
+        let m1 = DrawModel.of([ModelPiece { first: 6u32, count: 6u32, rest: unit }])
+        let actors = Vec.new<SceneActor>()
+        for i in 0u64..static_count {
+            let slot = (i % 2u64).to_u32()
+            let part = ActorPart.new(slot, pe_math.Mat4.identity(), [PiecePaint {}])
+            part.shadow_only = i % 13u64 == 0u64
+            let col = (i % 26u64).to_f32() - 12.5f32
+            let row = (i / 26u64).to_f32() - 9.5f32
+            actors.push(SceneActor {
+                tag: (i + 1u64).to_u32(), parts: [move part]
+                fallback: pe_math.Mat4.from_translation(pe_math.vec3(col * 1.2f32, 0.0f32, row * 1.2f32))
+            })
+        }
+        // Include stateful actors so groups contain both cached props and excluded dynamic roots.
+        for j in 0u32..4u32 {
+            let part = ActorPart.new(0u32, pe_math.Mat4.identity(), [PiecePaint {}])
+            actors.push(SceneActor {
+                tag: (static_count + 1u64).to_u32() + j, state: .Some(j), parts: [move part]
+                fallback: pe_math.Mat4.identity()
+            })
+        }
+        InstanceLists.new([move m0, move m1], move actors)
+    }
+    let eye = pe_math.vec3(0.0f32, 18.0f32, 48.0f32)
+    let clip = pe_math.Mat4.perspective_infinite_reverse_rh(0.9f32, 1.6f32, 0.1f32)
+        .mul_mat4(pe_math.Mat4.look_at_rh(eye, pe_math.Vec3.zero(), pe_math.Vec3.unit_y()))
+    let sun = OrthoFrustum.from_clip(
+        pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.0f32, 0.5f32))
+            .mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.splat(0.02f32)))
+    )
+    let states = [
+        ActorState { translation: pe_math.vec3(1.0f32, 0.5f32, 0.0f32) },
+        ActorState { translation: pe_math.vec3(-1.5f32, 0.5f32, 2.0f32) },
+        ActorState { translation: pe_math.vec3(2.0f32, 0.5f32, -2.0f32) },
+        ActorState { translation: pe_math.vec3(-2.0f32, 0.5f32, -1.0f32) },
+    ]
+    let run_profile = |threads: u64, audit: bool| -> Vec<[u64; 6]> {
+        let lists = make_lists()
+        assert lists.groups.len() == 3u64
+        let styles = Vec.filled<[u32; 6]>(2u64, [0u32; 6])
+        let out: Vec<[u64; 6]> = []
+        std.sync.SimPool.with_threads<()>(threads, || {
+            for frame in 0u32..10u32 {
+                if frame == 4u32 { lists.forget_model(0u64) }
+                if frame == 7u32 { lists.shift(pe_math.vec3(0.5f32, 0.0f32, -0.5f32)) }
+                lists.frame.audit = audit
+                lists.frame.split_limit = SPLIT_BOXES
+                lists.frame.model_bias = 1.0f32
+                lists.frame.sight.look([ListView { eye, clip, px: 720.0f32 }])
+                lists.frame.lamps_known = true
+                let maps = [sun; 5]
+                maps[2u64].calm = true
+                maps[3u64].calm = true
+                lists.frame.sun = .Some(maps)
+                lists.frame.picture = frame + 1u32
+                lists.frame.reset = frame == 0u32
+                lists.prepare(states, [])
+                if !audit {
+                    let cached_rows = 0u64
+                    for g in 0u64..lists.groups.len() {
+                        cached_rows += lists.groups[g].props.rows.len()
+                    }
+                    // Frame 0 records `a.look`; frame 1 settles and populates `CompactProps`; frames 2+ hit the cache.
+                    if frame == 0u32 || frame == 7u32 {
+                        assert cached_rows == 0u64 && lists.fixed_hits == 0u64
+                    } else if frame == 1u32 || frame == 8u32 {
+                        assert cached_rows == static_count && lists.fixed_hits == 0u64
+                    } else if frame == 2u32 || frame == 3u32 || frame == 6u32 || frame == 9u32 {
+                        for g in 0u64..lists.groups.len() { assert !lists.groups[g].props.rows.is_empty() }
+                        assert cached_rows == static_count && lists.fixed_hits == static_count
+                    } else if frame == 4u32 || frame == 5u32 {
+                        assert cached_rows == static_count && lists.fixed_hits == static_count / 2u64
+                    }
+                }
+                let d = lists.digest_seen(mut styles)
+                out.push([d[0u64].sum, d[1u64].sum, d[2u64].sum, d[3u64].sum, d[4u64].sum, d[5u64].sum])
+            }
+        })
+        out
+    }
+    let audit_ref = run_profile(1u64, true)
+    let single = run_profile(1u64, false)
+    let two = run_profile(2u64, false)
+    let four = run_profile(4u64, false)
+    for f in 0u64..10u64 {
+        for k in 0u64..6u64 {
+            assert single[f][k] == audit_ref[f][k]
+            assert two[f][k] == audit_ref[f][k]
+            assert four[f][k] == audit_ref[f][k]
+        }
+    }
+}

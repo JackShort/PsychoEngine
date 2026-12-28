@@ -26,7 +26,7 @@ priv struct PoseLook {
 }
 
 @inline
-priv fn PoseLook.of(p: world.ActorPose) -> PoseLook {
+priv fn PoseLook.of(p: view world.ActorPose) -> PoseLook {
     PoseLook {
         translation: p.at.translation, rotation: p.at.rotation, scale: p.at.scale, tint: p.tint, emission: p.emission, opacity: p.opacity, visible: p.visible
         sections: p.section_mask, sort_offset: p.sort_offset, billboard: p.billboard
@@ -37,25 +37,45 @@ priv fn PoseLook.of(p: world.ActorPose) -> PoseLook {
 }
 
 @inline
-priv fn PoseLook.state(p: PoseLook) -> ActorState {
-    let place = ActorState {
-        translation: pe_math.Vec3.from_array(p.translation), scale: pe_math.Vec3.from_array(p.scale)
-        rotation: pe_math.Quat.from_xyzw(p.rotation[0u64], p.rotation[1u64], p.rotation[2u64], p.rotation[3u64]), visible: p.visible
-    }
+priv fn PoseLook.write_state(p: view PoseLook, mut dst: ActorState) {
+    dst.known = true
+    dst.translation = pe_math.Vec3.from_array(p.translation)
+    dst.scale = pe_math.Vec3.from_array(p.scale)
+    dst.rotation = pe_math.Quat.from_xyzw(p.rotation[0u64], p.rotation[1u64], p.rotation[2u64], p.rotation[3u64])
+    dst.visible = p.visible
+    dst.animated = false
     // Many games keep more actors ready than they show. There is nothing to tell of those but their place.
-    if !p.visible { return place }
-    place.tint = pe_math.Vec3.from_array(p.tint)
-    place.emission = p.emission
-    place.opacity = p.opacity
-    place.sections = p.sections
-    place.sort_offset = p.sort_offset
-    place.billboard = p.billboard
-    place.wear = p.wear
+    if !p.visible {
+        dst.tint = pe_math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
+        dst.emission = 1.0f32
+        dst.opacity = 1.0f32
+        dst.sections = std.u32.MAX
+        dst.sort_offset = 0.0f32
+        dst.billboard = .None
+        dst.wear = ActorWear {}
+        return
+    }
+    dst.tint = pe_math.Vec3.from_array(p.tint)
+    dst.emission = p.emission
+    dst.opacity = p.opacity
+    dst.sections = p.sections
+    dst.sort_offset = p.sort_offset
+    dst.billboard = p.billboard
+    dst.wear = p.wear
+}
+
+@inline
+priv fn PoseLook.state(p: view PoseLook) -> ActorState {
+    let place = ActorState {}
+    p.write_state(mut place)
     place
 }
 
 /// The staged path tracer and raster presenter consume the same pose fields.
-fn ActorState.from_pose(p: world.ActorPose) -> ActorState { PoseLook.of(p).state() }
+fn ActorState.from_pose(p: world.ActorPose) -> ActorState {
+    let look = PoseLook.of(p)
+    look.state()
+}
 
 /// Blending two equal values may still change their last bit, and another one for every `t`. So these stay.
 @inline
@@ -72,25 +92,33 @@ priv fn mixed_share(a: Option<f32>, b: Option<f32>, t: f32) -> Option<f32> {
 }
 
 @inline
-priv fn ActorWear.between(a: ActorWear, b: ActorWear, t: f32) -> ActorWear {
+priv fn ActorWear.between(a: view ActorWear, b: view ActorWear, t: f32) -> ActorWear {
     ActorWear {
         roughness: mixed_share(a.roughness, b.roughness, t), metallic: mixed_share(a.metallic, b.metallic, t), wetness: mixed_share(a.wetness, b.wetness, t)
         wetness_direct: b.wetness_direct, layer_blend: mixed_share(a.layer_blend, b.layer_blend, t), layer_offset: mixed_share(a.layer_offset, b.layer_offset, t)
     }
 }
 
-/// The way from `a` to `b`, both of which show. `t` is below 1.
+/// The way from `a` to `b`, both of which show. `t` is below 1. Writes directly into `dst`, preserving `dst.pieces`.
 @inline
-priv fn PoseLook.between(a: PoseLook, b: PoseLook, t: f32) -> ActorState {
+priv fn PoseLook.write_between(a: view PoseLook, b: view PoseLook, t: f32, mut dst: ActorState) {
     let turned = pe_math.Quat.from_xyzw(b.rotation[0u64], b.rotation[1u64], b.rotation[2u64], b.rotation[3u64])
     if a.rotation != b.rotation {
         turned = pe_math.Quat.from_xyzw(a.rotation[0u64], a.rotation[1u64], a.rotation[2u64], a.rotation[3u64]).toward(turned, t)
     }
-    ActorState {
-        translation: mixed_pose(a.translation, b.translation, t), rotation: turned, scale: mixed_pose(a.scale, b.scale, t), tint: mixed_pose(a.tint, b.tint, t)
-        emission: a.emission + (b.emission - a.emission) * t, opacity: a.opacity + (b.opacity - a.opacity) * t
-        sections: b.sections, sort_offset: a.sort_offset + (b.sort_offset - a.sort_offset) * t, billboard: b.billboard, wear: a.wear.between(b.wear, t)
-    }
+    dst.known = true
+    dst.translation = mixed_pose(a.translation, b.translation, t)
+    dst.rotation = turned
+    dst.scale = mixed_pose(a.scale, b.scale, t)
+    dst.visible = true
+    dst.tint = mixed_pose(a.tint, b.tint, t)
+    dst.emission = a.emission + (b.emission - a.emission) * t
+    dst.opacity = a.opacity + (b.opacity - a.opacity) * t
+    dst.animated = false
+    dst.sections = b.sections
+    dst.sort_offset = a.sort_offset + (b.sort_offset - a.sort_offset) * t
+    dst.billboard = b.billboard
+    dst.wear = a.wear.between(b.wear, t)
 }
 
 @derive(Copy)
@@ -177,12 +205,11 @@ pub fn ActorStates.scatter(mut s: ActorStates, row: u64, p: world.ShownPieces) {
     s.rows[row].pieces = .Some(p.version)
 }
 
-/// Writes a row but for what `scatter` said.
+/// Resets a row to unknown while preserving what `scatter` said.
 @inline
-priv fn ActorStates.write(mut s: ActorStates, row: u64, state: ActorState) {
+priv fn ActorStates.write_unknown(mut s: ActorStates, row: u64) {
     let pieces = s.rows[row].pieces
-    s.rows[row] = state
-    s.rows[row].pieces = pieces
+    s.rows[row] = ActorState { known: false, pieces }
 }
 
 /// Tells that a row was changed from outside.
@@ -230,7 +257,7 @@ priv fn ActorStates.place(mut s: ActorStates, poses: world.Poses) {
 priv fn ActorStates.follow(mut s: ActorStates, k: u64, poses: world.Poses) {
     let place = s.places[k]
     if place == NO_PLACE {
-        if s.rows[k].known { s.write(k, ActorState { known: false }); s.stir(k) }
+        if s.rows[k].known { s.write_unknown(k); s.stir(k) }
         s.moves[k] = false
         return
     }
@@ -243,14 +270,15 @@ priv fn ActorStates.follow(mut s: ActorStates, k: u64, poses: world.Poses) {
     let changed = hidden
     let moves = false
     if poses.saved_before_at(place.to_u64()) is .Some(old) {
-        let from = PoseLook.of(old)
+        let old_v: view world.ActorPose = old
+        let from = PoseLook.of(old_v)
         changed = from != to
         moves = changed && from.visible && to.visible
         if moves { s.moving.push(MovingRow { row: k.to_u32(), from, to }) }
     }
     if changed || s.moves[k] || !s.rows[k].known || s.rows[k].visible != to.visible { s.stir(k) }
     s.moves[k] = moves
-    if !moves { s.write(k, to.state()) }
+    if !moves { to.write_state(mut s.rows[k]) }
 }
 
 /// The world has gone on by a tick. It knows who changed, and nobody else is looked at but those that
@@ -290,10 +318,12 @@ pub fn ActorStates.blend(mut s: ActorStates, t: f32) -> u64 {
     if s.shown == .Some(part) { return 0u64 }
     s.shown = .Some(part)
     for i in 0u64..s.moving.len() {
-        let m: view MovingRow = s.moving[i]
-        let row = m.row.to_u64()
-        let state = if part >= 1.0f32 { m.to.state() } else { m.from.between(m.to, part) }
-        s.write(row, state)
+        let row = s.moving[i].row.to_u64()
+        if part >= 1.0f32 {
+            s.moving[i].to.write_state(mut s.rows[row])
+        } else {
+            s.moving[i].from.write_between(s.moving[i].to, part, mut s.rows[row])
+        }
         s.stir(row)
     }
     s.moving.len()
@@ -350,10 +380,10 @@ fn ActorStates.track(mut s: ActorStates, frame: XrOverrides) {
 /// so hand loss cannot leave a resting or interpolated actor suspended.
 priv fn ActorStates.restore_tracking(mut s: ActorStates) {
     for i in 0u64..s.tracked.len() {
-        let saved = s.tracked[i]
-        s.rows[saved.row].translation = saved.at
-        s.rows[saved.row].rotation = saved.rotation
-        s.stir(saved.row)
+        let row = s.tracked[i].row
+        s.rows[row].translation = s.tracked[i].at
+        s.rows[row].rotation = s.tracked[i].rotation
+        s.stir(row)
     }
     s.tracked.clear()
 }

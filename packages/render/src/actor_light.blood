@@ -243,9 +243,9 @@ struct ActorStand {
 fn SceneActor.stand(a: SceneActor, states: [ActorState]) -> ActorStand {
     let s = ActorStand { state: ActorState { visible: a.visible }, parent: a.fallback, driven: false, absent: false }
     if a.state is .Some(k) {
-        if states[k.to_u64()].known {
-            let own = states[k.to_u64()]
-            s.state = own
+        let own: view ActorState = states[k.to_u64()]
+        if own.known {
+            s.state = states[k.to_u64()]
             s.parent = pe_math.Mat4.from_scale_rotation_translation(own.scale, own.rotation.normalize(), own.translation).mul_mat4(a.relative)
             s.driven = true
         }
@@ -383,12 +383,13 @@ priv fn LitTask.put(
     let count = model.pieces.len()
     let (from, to) = match only { .Some(o) => (o.0.to_u64(), o.0.to_u64() + 1u64), .None => (0u64, count) }
     let look: view ShownPart = shown[actor].parts[k]
-    if s.absent || !part.stands(s.state) || model.base is .None || !look.gi {
+    let st: view ActorState = s.state
+    if s.absent || !part.stands(st) || model.base is .None || !look.gi {
         for i in from..to { t.rows.push(TrayRow { row: own.first + i.to_u32(), boxes: 0u32, planes: 0u32, asks: NEVER_SPLIT, split: false }) }
         return
     }
     let world = s.parent.mul_mat4(part.local)
-    let sections = if s.driven { s.state.sections } else { part.sections }
+    let sections = if s.driven { st.sections } else { part.sections }
     let pose: Option<view world.RigPose> = match own.posed { .Some(n) => posed.pose_of(n.to_u64()), .None => .None }
     let nudged: Option<view Rubble> = if only is .None { l.nudged(number.to_u64(), posed) } else { .None }
     for i in from..to {
@@ -405,7 +406,7 @@ priv fn LitTask.put(
             let covered = l.covers(number.to_u64(), i)
             let room = if l.limit == 0u64 { shapes[m].pieces[i].probe_budget(world, 0u64, l.compact_room) } else { l.limit }
             let where = PieceStand { place: world, world, tag: a.tag, covered, at, room }
-            let made = t.piece(where, shapes[m].pieces[i], model.pieces[i], part.paints[worn], look.gives[worn], s.state, l, own, i, poses[m].shapes[i], pose, posed, marks)
+            let made = t.piece(where, shapes[m].pieces[i], model.pieces[i], part.paints[worn], look.gives[worn], st, l, own, i, poses[m].shapes[i], pose, posed, marks)
             asks = made.0
             split = made.1
         }
@@ -476,7 +477,7 @@ priv fn LitTask.shift(mut t: LitTask, from: u64, by: pe_math.Vec3) {
 /// Makes the boxes of a piece that shows. Returns the room that it asks for and whether it had that. With `marks`
 /// it stands as one box for each joint, as it did before, and only those of the joints that are marked are made.
 priv fn LitTask.piece(
-    mut t: LitTask, stand: PieceStand, shape: BouncePiece, m: ModelPiece, paint: PiecePaint, gives: PieceGives, state: ActorState, l: ActorLight, own: LitPart, i: u64, bent: PoseShape
+    mut t: LitTask, stand: view PieceStand, shape: view BouncePiece, m: view ModelPiece, paint: view PiecePaint, gives: view PieceGives, state: view ActorState, l: view ActorLight, own: LitPart, i: u64, bent: view PoseShape
     pose: Option<view world.RigPose>, posed: PiecePoses, marks: Option<[bool]>,
 ) -> (u32, bool) {
     let none = (NEVER_SPLIT, false)
@@ -491,7 +492,7 @@ priv fn LitTask.piece(
     let moved = false
     if m.posed {
         if own.posed is .Some(n) {
-            let row = posed.row_of(n.to_u64(), i)
+            let row: view PosedPiece = posed.row_view(n.to_u64(), i)
             place = row.place
             solid = BoxSpan { lo: row.bounds.lo, hi: row.bounds.hi }
             moved = true
@@ -537,7 +538,8 @@ priv fn LitTask.piece(
         if marks is .None && offset is .None && own.posed is .Some(n) {
             let prepared = posed.prepared_joints(n.to_u64(), i, joints, world)
             if !prepared.is_empty() {
-                for j in prepared {
+                for ji in 0u64..prepared.len() {
+                    let j: view PreparedJoint = prepared[ji]
                     if j.bounds is .Some(b) {
                         t.leaf(b, j.source.covers * light.coverage, d, shape.rest, .None, false, from)
                     }
@@ -549,7 +551,8 @@ priv fn LitTask.piece(
         let .Some(p) = pose else { return none }
         let start = p.starts[bent.skin ?? 0u64]
         let place = 0u32
-        for j in joints {
+        for ji in 0u64..joints.len() {
+            let j: view SkinBox = joints[ji]
             let joint = p.joints[start + j.joint.to_u64()]
             // One of no size hides what it moves.
             if no_size(joint) { continue }
@@ -565,7 +568,7 @@ priv fn LitTask.piece(
         return (parts.to_u32(), true)
     }
     for k in 0u64..parts {
-        let part = shape.solids[k]
+        let part: view art.SolidBox = shape.solids[k]
         let box = BoxSpan { lo: part.lo, hi: part.hi }
         let as_solid = part.solid()
         let leans = stance
@@ -583,9 +586,10 @@ priv fn ActorLight.fits(l: ActorLight, tasks: [LitTask], count: u64) -> bool {
     for n in 0u64..count {
         let t: view LitTask = tasks[n]
         let plane = 0u64
-        for r in t.rows {
+        for ri in 0u64..t.rows.len() {
+            let r: view TrayRow = t.rows[ri]
             if r.some { continue }
-            let old = l.rows[r.row.to_u64()]
+            let old: view BoxRow = l.rows[r.row.to_u64()]
             if r.boxes != old.boxes || r.planes != old.planes || r.split != old.split { return false }
             for j in 0u64..r.planes.to_u64() {
                 if t.planes[plane + j].index != l.boxes.planes[old.plane.to_u64() + j].index - old.at.to_u64() { return false }
@@ -603,14 +607,17 @@ priv fn ActorLight.write(mut l: ActorLight, tasks: [LitTask], count: u64) {
     for n in 0u64..count {
         let t: view LitTask = tasks[n]
         let (box, plane, place) = (0u64, 0u64, 0u64)
-        for r in t.rows {
-            let old = l.rows[r.row.to_u64()]
-            l.rows[r.row.to_u64()].asks = r.asks
+        for ri in 0u64..t.rows.len() {
+            let r: view TrayRow = t.rows[ri]
+            let row_idx = r.row.to_u64()
+            let old_at = l.rows[row_idx].at.to_u64()
+            let old_plane = l.rows[row_idx].plane.to_u64()
+            l.rows[row_idx].asks = r.asks
             let end = plane + r.planes.to_u64()
-            let tight = old.plane.to_u64()
+            let tight = old_plane
             for j in 0u64..r.boxes.to_u64() {
-                let at = old.at.to_u64() + j
-                if r.some { at = old.at.to_u64() + t.places[place].to_u64(); place += 1u64 }
+                let at = old_at + j
+                if r.some { at = old_at + t.places[place].to_u64(); place += 1u64 }
                 let other = !art.same_row(l.boxes.boxes[at], t.boxes[box + j])
                 if other { l.boxes.boxes[at] = t.boxes[box + j] }
                 if plane < end && t.planes[plane].index == j {
@@ -725,7 +732,8 @@ priv fn ActorLight.tell(mut l: ActorLight, lists: InstanceLists, shown: [ShownAc
         for number in l.firsts[actor].to_u64()..l.firsts[actor + 1u64].to_u64() {
             if l.traces[number].trees.is_empty() && l.traces[number].joints.is_empty() { continue }
             let part: view ActorPart = a.parts[l.parts[number].place.to_u64()]
-            if s.absent || !part.stands(s.state) { l.withdraw(number, a.wanders()); continue }
+            let st: view ActorState = s.state
+            if s.absent || !part.stands(st) { l.withdraw(number, a.wanders()); continue }
             l.parts[number].gone = false
             if !(lists.models[part.model.to_u64()].base is .None) { l.place_rays(number, a, s, part, shown[actor], lists, states, posed) }
         }
@@ -738,7 +746,8 @@ priv fn ActorLight.tell(mut l: ActorLight, lists: InstanceLists, shown: [ShownAc
         l.parts[number.to_u64()].waits = false
         if own.told || own.gone { continue }
         let a = lists.actor(own.actor.to_u64())
-        l.place_rays(number.to_u64(), a, a.stand(states.rows), a.parts[own.place.to_u64()], shown[own.actor.to_u64()], lists, states, posed)
+        let s = a.stand(states.rows)
+        l.place_rays(number.to_u64(), a, s, a.parts[own.place.to_u64()], shown[own.actor.to_u64()], lists, states, posed)
     }
 }
 
@@ -785,9 +794,9 @@ priv fn stands_open(m: pe_math.Mat4) -> bool {
 }
 
 /// Decides which trees stand for a part that shows, and tells the traced scene.
-priv fn ActorLight.place_rays(mut l: ActorLight, number: u64, a: SceneActor, s: ActorStand, part: ActorPart, shown: ShownActor, lists: InstanceLists, states: ActorStates, posed: PiecePoses) {
+priv fn ActorLight.place_rays(mut l: ActorLight, number: u64, a: view SceneActor, s: view ActorStand, part: view ActorPart, shown: view ShownActor, lists: InstanceLists, states: ActorStates, posed: PiecePoses) {
     let own = l.parts[number]
-    let state = s.state
+    let state: view ActorState = s.state
     let broken = part.broken == .Some(true) && !(state.pieces is .None)
     let world = s.parent.mul_mat4(part.local)
     let sections = if s.driven { state.sections } else { part.sections }
@@ -801,7 +810,7 @@ priv fn ActorLight.place_rays(mut l: ActorLight, number: u64, a: SceneActor, s: 
     let settled = whole || l.traces[number].shares(.Still, false, sections, pose)
     let same = true
     for k in 0u64..l.traces[number].trees.len() {
-        let tree = l.traces[number].trees[k]
+        let tree: view TracedTree = l.traces[number].trees[k]
         // Pieces that share a tree are traced while all of them show.
         let active = on && !broken && sections & tree.sections == tree.sections && (match tree.kind {
             .Whole => whole
@@ -821,9 +830,10 @@ priv fn ActorLight.place_rays(mut l: ActorLight, number: u64, a: SceneActor, s: 
             l.parts[number].told = false
         } else {
             l.parts[number].told = true
-            for tree in l.traces[number].trees {
+            for k in 0u64..l.traces[number].trees.len() {
+                let tree: view TracedTree = l.traces[number].trees[k]
                 let place = world
-                if nodes && !tree.kind.shared() { if own.posed is .Some(n) { if lists.models[own.model.to_u64()].pieces[tree.piece.to_u64()].posed { place = posed.row_of(n.to_u64(), tree.piece.to_u64()).place } } }
+                if nodes && !tree.kind.shared() { if own.posed is .Some(n) { if lists.models[own.model.to_u64()].pieces[tree.piece.to_u64()].posed { place = posed.row_view(n.to_u64(), tree.piece.to_u64()).place } } }
                 l.updates.push(TraceUpdate { slot: tree.slot, world: place, tint, emission, active: tree.active })
             }
         }
@@ -834,14 +844,15 @@ priv fn ActorLight.place_rays(mut l: ActorLight, number: u64, a: SceneActor, s: 
     for i in 0u64..std.num.min(l.traces[number].traced.len(), 32u64) { if l.traces[number].traced[i] && sections & (1u32 << i.to_u32()) == 0u32 { apart = false } }
     l.parts[number].apart = apart
     let joints: [pe_math.Mat4] = states.joints[(a.state ?? 0u32).to_u64()]
-    for j in l.traces[number].joints {
+    for ji in 0u64..l.traces[number].joints.len() {
+        let j = l.traces[number].joints[ji]
         let known = apart && j[0u64].to_u64() < joints.len()
         l.updates.push(joint_update(j[1u64], world, if known { joints[j[0u64].to_u64()] } else { pe_math.Mat4.zero() }, tint, emission))
     }
 }
 
 /// Tells the traced scene of the pieces of an actor that moved, which nothing else did.
-priv fn ActorLight.nudge(mut l: ActorLight, actor: u64, lists: InstanceLists, a: SceneActor, s: ActorStand, shown: ShownActor, states: ActorStates, posed: PiecePoses) {
+priv fn ActorLight.nudge(mut l: ActorLight, actor: u64, lists: InstanceLists, a: view SceneActor, s: view ActorStand, shown: view ShownActor, states: ActorStates, posed: PiecePoses) {
     let row = (a.state ?? 0u32).to_u64()
     let joints: [pe_math.Mat4] = states.joints[row]
     for number in l.firsts[actor].to_u64()..l.firsts[actor + 1u64].to_u64() {
@@ -883,7 +894,7 @@ priv fn ActorLight.boxes_around(l: ActorLight, own: LitPart, world: pe_math.Mat4
         let drift: Option<PoseDrift> = .None
         if moves {
             if own.posed is .Some(n) {
-                let row = posed.row_of(n.to_u64(), i)
+                let row: view PosedPiece = posed.row_view(n.to_u64(), i)
                 b = row.bounds
                 drift = row.drift
             }

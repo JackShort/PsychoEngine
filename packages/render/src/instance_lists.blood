@@ -50,7 +50,7 @@ pub struct InstanceLists {
     /// Pieces and draws of each map of the sun.
     pub sun_parts: [u32; 5] = [0u32; 5]
     pub sun_draws: [u32; 5] = [0u32; 5]
-    /// Number of actors served by the compact single-worker prop path in the last `prepare`.
+    /// Number of actors served by the compact prop path in the last `prepare`.
     pub fixed_hits: u64 = 0u64
     priv ranges: Vec<MasterRange>
     priv loose_boxes: Vec<PieceBounds>
@@ -113,7 +113,7 @@ pub fn InstanceLists.new(move models: Vec<DrawModel>, move actors: Vec<SceneActo
 
 pub fn InstanceLists.actor_count(l: InstanceLists) -> u64 {
     let n = 0u64
-    for g in l.groups { n += g.actors.len() }
+    for g in 0u64..l.groups.len() { n += l.groups[g].actors.len() }
     n
 }
 
@@ -228,7 +228,8 @@ priv fn InstanceLists.fill(mut l: InstanceLists, states: [ActorState], posed: [P
     let groups = std.mem.take(mut l.groups)
     let f: view ListFrame = l.frame
     let models: [DrawModel] = l.models
-    let compact_group = f.split_limit == 0u64 || f.model_bias >= 2.0f32
+    // Bounce-light proxy splitting lives separately in `ActorLight`, so every group can keep
+    // its `CompactProps` cache on both single-worker and parallel frames unless auditing.
     if !prepare_parallel() {
         for g in 0u64..groups.len() {
             if f.audit {
@@ -239,10 +240,10 @@ priv fn InstanceLists.fill(mut l: InstanceLists, states: [ActorState], posed: [P
         }
     } else {
         prepare_fill<ActorGroup>(mut groups.slice_mut(0u64, groups.len()), 1u64, |_: u64, mut group: ActorGroup| {
-            if !f.audit && compact_group {
-                group.fill_direct(f, models, states, posed, parts, sections)
-            } else {
+            if f.audit {
                 group.fill(f, models, states, posed, parts, sections)
+            } else {
+                group.fill_direct(f, models, states, posed, parts, sections)
             }
         })
     }
@@ -305,13 +306,14 @@ priv fn InstanceLists.join(mut l: InstanceLists) {
     for g in 0u64..l.groups.len() {
         let own: view ActorLists = l.groups[g].lists
         l.fixed_hits += own.fixed_hits
-        for p in own.placed {
-            let cut = p
+        for i in 0u64..own.placed.len() {
+            let p: view CutPlaced = own.placed[i]
+            let at = l.placed.len()
+            l.placed.push(own.placed[i])
             if p.row is .Some(object) {
-                cut.row = .Some(l.instances.len().to_u32())
-                l.instances.push(group_row(l.groups, object))
+                l.placed[at].row = .Some(l.instances.len().to_u32())
+                push_group_row_growing(mut l.instances, l.groups, object)
             }
-            l.placed.push(cut)
         }
         let (at, boxed) = (l.solid.pending.len(), l.loose_boxes.len().to_u32())
         l.solid.pending.append_copy(own.opaque)
@@ -328,34 +330,42 @@ priv fn InstanceLists.join(mut l: InstanceLists) {
         l.requests.append_copy(own.requests)
         l.finer.append_copy(own.finer)
         l.demand.settle(own.asks)
-        for r in own.ranges { note_range(mut l.ranges, r) }
+        for i in 0u64..own.ranges.len() { note_range(mut l.ranges, own.ranges[i]) }
         l.has_wind = l.has_wind || own.has_wind
         l.sums.add(own.sums)
         l.stats.add(own.stats)
         if l.frame.sun is .Some(maps) {
+            let maps_v: view [OrthoFrustum; 5] = maps
             for k in 0u64..CASCADE_DISTANT {
-                if !maps[k + 2u64].active { continue }
+                let map: view OrthoFrustum = maps_v[k + 2u64]
+                if !map.active { continue }
                 l.casters[k].stills.append_copy(own.stills[k])
                 // A little more than the caster itself, for what an edge rounds.
-                for m in own.sun_moving[k + 2u64] {
-                    l.casters[k].movers.push(maps[k + 2u64].rect(m.reach.truncate(), m.half.add(pe_math.Vec3.splat(0.1f32))))
+                let movers: [ListedPiece] = own.sun_moving[k + 2u64]
+                for i in 0u64..movers.len() {
+                    let m: view ListedPiece = movers[i]
+                    l.casters[k].movers.push(map.rect(m.reach.truncate(), m.half.add(pe_math.Vec3.splat(0.1f32))))
                 }
             }
         }
     }
     let .Some(maps) = l.frame.sun else { return }
+    let maps_v: view [OrthoFrustum; 5] = maps
     for k in 0u64..CASCADE_DISTANT {
-        if !maps[k + 2u64].active { continue }
+        let map: view OrthoFrustum = maps_v[k + 2u64]
+        if !map.active { continue }
         for g in 0u64..l.groups.len() {
-            for c in l.groups[g].lists.cut_casters {
+            let cuts: [CutCaster] = l.groups[g].lists.cut_casters
+            for i in 0u64..cuts.len() {
+                let c: view CutCaster = cuts[i]
                 if c.masks[1u64] & (1u32 << (k.to_u32() + 2u32)) == 0u32 { continue }
-                l.casters[k].movers.push(maps[k + 2u64].rect(c.reach.truncate(), c.half.add(pe_math.Vec3.splat(0.1f32))))
+                l.casters[k].movers.push(map.rect(c.reach.truncate(), c.half.add(pe_math.Vec3.splat(0.1f32))))
             }
         }
     }
 }
 
-fn SunState.add(mut s: SunState, o: SunState) {
+fn SunState.add(mut s: SunState, o: view SunState) {
     for k in 0u64..SUN_CASCADES {
         s.static_hashes[k] = s.static_hashes[k].wrapping_add(o.static_hashes[k])
         s.static_places[k] = s.static_places[k].wrapping_add(o.static_places[k])
@@ -382,18 +392,20 @@ pub struct OtherCasters {
 pub fn InstanceLists.sun_state(l: InstanceLists, others: OtherCasters) -> SunState {
     let s = l.sums
     let .Some(maps) = l.frame.sun else { return s }
-    others.sun_state(s, maps, l.has_wind, l.frame.wind, l.frame.wind_clock)
+    let maps_v: view [OrthoFrustum; 5] = maps
+    others.sun_state(s, maps_v, l.has_wind, l.frame.wind, l.frame.wind_clock)
 }
 
 /// The landscape and its copies cast even when the level has no actor models.
-fn OtherCasters.sun_state(others: OtherCasters, initial: SunState, maps: [OrthoFrustum; 5], moving: bool, strength: f32, clock: f32) -> SunState {
+fn OtherCasters.sun_state(others: view OtherCasters, initial: SunState, maps: view [OrthoFrustum; 5], moving: bool, strength: f32, clock: f32) -> SunState {
     let s = initial
     let wind = strength != 0.0f32 && (others.meshes > 0u32 || others.any || moving)
     let gust = if wind { (std.f32.to_bits(strength).to_u64() << 32u64) | std.f32.to_bits(clock).to_u64() } else { 0u64 }
     let mix = |to: u64, v: u64| -> u64 { to.wrapping_mul(0x100000001b3u64) ^ v }
     for k in 0u64..SUN_CASCADES {
-        s.wind[k] = wind && !maps[k].calm
-        if !maps[k].active { continue }
+        let map: view OrthoFrustum = maps[k]
+        s.wind[k] = wind && !map.calm
+        if !map.active { continue }
         let own: [(u32, u32, u64); 2] = [
             (others.meshes, 1u32, others.meshes.to_u64().wrapping_mul(0x9e37_79b9_7f4a_7c15u64)),
             (others.counts[k], others.counts[k], others.sums[k]),
@@ -416,12 +428,15 @@ fn OtherCasters.sun_state(others: OtherCasters, initial: SunState, maps: [OrthoF
 }
 
 /// Whether a wide map that draws only some of its tiles draws this box.
-fn tile_due(maps: [OrthoFrustum; 5], tiles: [Option<SunTiles>; 2], k: u64, center: pe_math.Vec3, half: pe_math.Vec3) -> bool {
+fn tile_due(maps: view [OrthoFrustum; 5], tiles: view [Option<SunTiles>; 2], k: u64, center: pe_math.Vec3, half: pe_math.Vec3) -> bool {
     if k < 2u64 || k - 2u64 >= CASCADE_DISTANT { return true }
-    match tiles[k - 2u64] {
-        .Some(due) => due.touches(maps[k].rect(center, half.add(pe_math.Vec3.splat(SUN_PAD))))
-        .None => true
+    let slot: view Option<SunTiles> = tiles[k - 2u64]
+    if slot is .Some(due) {
+        let d: view SunTiles = due
+        let map: view OrthoFrustum = maps[k]
+        return d.touches(map.rect(center, half.add(pe_math.Vec3.splat(SUN_PAD))))
     }
+    true
 }
 
 priv fn faces_want(still: [LampDraw], moving: [LampDraw], reach: pe_math.Vec4, half: pe_math.Vec3) -> bool {
@@ -439,6 +454,7 @@ priv fn faces_want(still: [LampDraw], moving: [LampDraw], reach: pe_math.Vec4, h
 /// wide map draws, or `None` for all of it.
 pub fn InstanceLists.commit(mut l: InstanceLists, actions: [CascadeAction; 5], still: [LampDraw], moving: [LampDraw], tiles: [Option<SunTiles>; 2]) {
     let .Some(maps) = l.frame.sun else { return }
+    let maps_v: view [OrthoFrustum; 5] = maps
     l.sun_parts = [0u32; 5]
     l.sun_draws = [0u32; 5]
     let (kept, moved, triangles) = (0u32, 0u32, 0u32)
@@ -448,8 +464,10 @@ pub fn InstanceLists.commit(mut l: InstanceLists, actions: [CascadeAction; 5], s
         l.sun_moving[k].clear()
         if actions[k].draws_static() {
             for g in 0u64..l.groups.len() {
-                for p in l.groups[g].lists.sun_static[k] {
-                    if tile_due(maps, tiles, k, p.reach.truncate(), p.half) { l.sun_static[k].pending.push(p) }
+                let rows: [ListedPiece] = l.groups[g].lists.sun_static[k]
+                for i in 0u64..rows.len() {
+                    let p: view ListedPiece = rows[i]
+                    if tile_due(maps_v, tiles, k, p.reach.truncate(), p.half) { l.sun_static[k].pending.push(rows[i]) }
                 }
             }
             l.sun_parts[k] += l.sun_static[k].pending.len().to_u32()
@@ -469,7 +487,11 @@ pub fn InstanceLists.commit(mut l: InstanceLists, actions: [CascadeAction; 5], s
     }
     l.shadow.clear()
     for g in 0u64..l.groups.len() {
-        for p in l.groups[g].lists.shadow { if faces_want(still, moving, p.reach, p.half) { l.shadow.pending.push(p) } }
+        let rows: [ListedPiece] = l.groups[g].lists.shadow
+        for i in 0u64..rows.len() {
+            let p: view ListedPiece = rows[i]
+            if faces_want(still, moving, p.reach, p.half) { l.shadow.pending.push(rows[i]) }
+        }
     }
     l.shadow.compile_solid(l.groups, mut l.instances)
     // One row and one cut serve every shadow map that a caster is in.
@@ -482,18 +504,18 @@ pub fn InstanceLists.commit(mut l: InstanceLists, actions: [CascadeAction; 5], s
         (a.master * 2u32 + (if a.masked { 1u32 } else { 0u32 })).cmp(b.master * 2u32 + (if b.masked { 1u32 } else { 0u32 }))
     })
     for i in 0u64..l.cut_casters.len() {
-        let c = l.cut_casters[i]
+        let c: view CutCaster = l.cut_casters[i]
         let drawn: [u32; 2] = [c.masks[0u64] & kept, c.masks[1u64] & moved]
         for k in 2u64..2u64 + CASCADE_DISTANT {
             let bit = 1u32 << k.to_u32()
-            if drawn[0u64] & bit != 0u32 && !tile_due(maps, tiles, k, c.reach.truncate(), c.half) { drawn[0u64] ^= bit }
+            if drawn[0u64] & bit != 0u32 && !tile_due(maps_v, tiles, k, c.reach.truncate(), c.half) { drawn[0u64] ^= bit }
         }
         let near = c.lamps && faces_want(still, moving, c.reach, c.half)
         let due = near || drawn[0u64] != 0u32 || drawn[1u64] != 0u32
         l.cut_casts.push(CutCast { job: c.job.to_u64(), drawn: due, matrix: c.place, wind: c.wind })
         if !due { continue }
         let draw = CutDraw { master: c.master, masked: c.masked, job: c.job, row: l.instances.len().to_u32(), reach: c.reach, half: c.half }
-        l.instances.push(group_row(l.groups, c.object))
+        push_group_row_growing(mut l.instances, l.groups, c.object)
         if near { l.lamp_cuts.push(draw) }
         for k in 0u64..SUN_CASCADES {
             for j in 0u64..2u64 {
@@ -506,7 +528,12 @@ pub fn InstanceLists.commit(mut l: InstanceLists, actions: [CascadeAction; 5], s
         }
     }
     let casters = 0u32
-    for g in l.groups { for m in g.lists.masks { if m[0u64] & kept != 0u32 || m[1u64] & moved != 0u32 { casters += 1u32 } } }
+    for g in 0u64..l.groups.len() {
+        let masks: [[u32; 2]] = l.groups[g].lists.masks
+        for i in 0u64..masks.len() {
+            if masks[i][0u64] & kept != 0u32 || masks[i][1u64] & moved != 0u32 { casters += 1u32 }
+        }
+    }
     l.stats.shadow = casters
     l.stats.shadow_triangles = triangles
 }

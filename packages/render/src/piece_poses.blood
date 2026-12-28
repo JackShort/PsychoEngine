@@ -188,7 +188,8 @@ fn PoseShape.bounds(p: PoseShape, place: pe_math.Mat4, joints: [pe_math.Mat4], o
     let shaped = !(p.span is .None)
     if p.skin is .None { return (if shaped { wide(p.rest) } else { p.rest }).moved(place) }
     let all = PieceBounds {}
-    for b in p.bones {
+    for bi in 0u64..p.bones.len() {
+        let b: view (u32, PieceBounds) = p.bones[bi]
         let joint = joints[b.0.to_u64()]
         // A joint of no size hides what follows it.
         if no_size(joint) { continue }
@@ -375,7 +376,7 @@ priv const LOOKED_PER_TASK: u64 = 16u64
 priv const SAMPLED_PER_TASK: u64 = 8u64
 priv const PLACED_PER_TASK: u64 = 32u64
 
-priv fn PoseBeat.pictures(b: PoseBeat, lag: f32, step: f32) -> u32 {
+priv fn PoseBeat.pictures(b: view PoseBeat, lag: f32, step: f32) -> u32 {
     if b.load == 0u32 { return 1u32 }
     1u32 + pe_math.f32_min(lag / (POSE_STRIDE * pe_math.f32_max(b.px, 1.0f32) * step), POSE_LONGEST - 1.0f32).to_u32()
 }
@@ -534,7 +535,7 @@ fn PiecePoses.plan(mut p: PiecePoses, seconds: f32, all: bool) {
     let step = seconds - p.clock
     p.clock = seconds
     let load = 0u32
-    for b in p.beats { load += b.load }
+    for i in 0u64..p.beats.len() { load += p.beats[i].load }
     if all || !(step > 0.0f32 && step < 0.1f32) || load <= p.budget {
         for i in 0u64..p.beats.len() {
             p.beats[i].was = p.beats[i].every
@@ -547,17 +548,20 @@ fn PiecePoses.plan(mut p: PiecePoses, seconds: f32, all: bool) {
     let lag = POSE_LAGS[3u64]
     for limit in POSE_LAGS {
         let work = 0u32
-        for b in p.beats { work += b.load / b.pictures(limit, step) }
+        for i in 0u64..p.beats.len() {
+            let b: view PoseBeat = p.beats[i]
+            work += b.load / b.pictures(limit, step)
+        }
         if work <= p.budget { lag = limit; break }
     }
     for i in 0u64..p.beats.len() {
-        let b = p.beats[i]
-        b.was = b.every
-        b.every = b.pictures(lag, step)
+        let every = p.beats[i].pictures(lag, step)
+        p.beats[i].was = p.beats[i].every
+        p.beats[i].every = every
         // Neighbours in the list are posed in different pictures.
-        b.holds = std.u32.wrapping_add(p.picture, b.actor) % b.every != 0u32 && b.since + 1u32 < b.every
-        b.since = if b.holds { b.since + 1u32 } else { 0u32 }
-        p.beats[i] = b
+        let holds = std.u32.wrapping_add(p.picture, p.beats[i].actor) % every != 0u32 && p.beats[i].since + 1u32 < every
+        p.beats[i].holds = holds
+        p.beats[i].since = if holds { p.beats[i].since + 1u32 } else { 0u32 }
     }
 }
 
@@ -600,7 +604,7 @@ priv fn PiecePoses.sample(mut p: PiecePoses, model: u32, clip: Option<u64>, time
 }
 
 /// Which clip a part shows: the one that its actor plays, or its own.
-priv fn PosedPart.playing(p: PosedPart, r: world.Rig, driven: bool, wish: Option<str>) -> Option<u64> {
+priv fn PosedPart.playing(p: view PosedPart, r: world.Rig, driven: bool, wish: Option<str>) -> Option<u64> {
     if p.direct && !r.clips.is_empty() {
         if wish is .Some(name) { return match r.clip(name) { .Some(n) => .Some(n), .None => p.clip } }
     }
@@ -685,7 +689,7 @@ pub fn PiecePoses.make_resident(
 }
 
 /// Finds out where a part stands and which pose it needs.
-priv fn PosedPart.look(mut part: PosedPart, beat: PoseBeat, r: world.Rig, states: ActorStates, now: world.Poses, seconds: f32, mut shared: Option<pe_math.Mat4>, pivot: Option<pe_math.Mat4>) {
+priv fn PosedPart.look(mut part: PosedPart, beat: view PoseBeat, r: world.Rig, states: ActorStates, now: world.Poses, seconds: f32, mut shared: Option<pe_math.Mat4>, pivot: Option<pe_math.Mat4>) {
     let (driven, shows, broken, parent) = (false, part.visible, false, part.fallback)
     if part.state is .Some(k) {
         let s: view ActorState = states.rows[k.to_u64()]
@@ -904,7 +908,7 @@ priv fn PiecePoses.sample_controllers(mut p: PiecePoses, now: world.Poses, alpha
     })
 }
 
-fn PiecePoses.controller(p: PiecePoses, control: ControlledPose) -> view world.ActorPose from { p } {
+fn PiecePoses.controller(p: PiecePoses, control: view ControlledPose) -> view world.ActorPose from { p } {
     p.controllers[control.root].actor[0u64]
 }
 
@@ -994,21 +998,22 @@ priv fn PlaceTask.put(mut t: PlaceTask, p: PiecePoses, i: u64, poses: [PoseModel
     let m: view PoseModel = poses[part.model.to_u64()]
     let now: view PoseSample = p.samples[(part.sample ?? 0u32).to_u64()]
     let before: view PoseSample = p.samples[(part.before ?? (part.sample ?? 0u32)).to_u64()]
+    t.rows.reserve(m.shapes.len())
     for n in 0u64..m.shapes.len() {
         let s: view PoseShape = m.shapes[n]
-        let row = PosedPiece { place: part.stood, bounds: PieceBounds {}, drift: part.drift, part: i.to_u32() + 1u32 }
-        let (offset, stamp) = s.enter(now.pose, before.pose, part.drift is .None, mut row)
+        let at = t.rows.len()
+        t.rows.push(PosedPiece { place: part.stood, bounds: PieceBounds {}, drift: part.drift, part: i.to_u32() + 1u32 })
+        let (offset, stamp) = s.enter(now.pose, before.pose, part.drift is .None, mut t.rows[at])
         let (start, end) = (0u64, 0u64)
         if s.skin is .Some(skin) {
             start = now.pose.starts[skin]
             end = if skin + 1u64 < now.pose.starts.len() { now.pose.starts[skin + 1u64] } else { now.pose.joints.len() }
-            row.joints = start.to_u32() + 1u32
+            t.rows[at].joints = start.to_u32() + 1u32
             stamp.word(now.stamps[skin])
         }
         // Boxes that only move along are those of the picture that made the pose.
-        row.bounds = if part.drift is .None { s.bounds(row.place, now.pose.joints[start..end], offset) } else { p.pieces[part.first.to_u64() + n].bounds }
-        row.pose = stamp.value
-        t.rows.push(row)
+        t.rows[at].bounds = if part.drift is .None { s.bounds(t.rows[at].place, now.pose.joints[start..end], offset) } else { p.pieces[part.first.to_u64() + n].bounds }
+        t.rows[at].pose = stamp.value
     }
 }
 
@@ -1017,6 +1022,12 @@ pub fn PiecePoses.pose_of(p: PiecePoses, part: u64) -> Option<view world.RigPose
     if p.parts[part].rubble is .Some(k) { return if p.rubbles[k.to_u64()].shows { .Some(p.rubbles[k.to_u64()].pose) } else { .None } }
     let .Some(k) = p.parts[part].sample else { return .None }
     .Some(p.samples[k.to_u64()].pose)
+}
+
+/// A piece of a part as the lists take it (borrowed view, zero 144-byte copy).
+@inline
+fn PiecePoses.row_view(p: PiecePoses, part: u64, piece: u64) -> view PosedPiece from { p } {
+    p.pieces[p.parts[part].first.to_u64() + piece]
 }
 
 /// A piece of a part as the lists take it.
@@ -1085,7 +1096,7 @@ fn PiecePoses.handed(mut p: PiecePoses) { for k in p.news { p.rubbles[k.to_u64()
 
 /// Puts the joints and shapes of a piece that the picture draws into the tables. Returns what comes before
 /// the joints of its part there, and the row of its shapes as `refs[3]` holds it.
-fn PiecePoses.send(mut p: PiecePoses, poses: [PoseModel], ask: PoseAsk) -> (u32, u32) {
+fn PiecePoses.send(mut p: PiecePoses, poses: [PoseModel], ask: view PoseAsk) -> (u32, u32) {
     let i = ask.part.to_u64() - 1u64
     let model = p.parts[i].model.to_u64()
     if p.parts[i].rubble is .Some(k) {
@@ -1108,6 +1119,7 @@ fn PiecePoses.send(mut p: PiecePoses, poses: [PoseModel], ask: PoseAsk) -> (u32,
         } else {
             base = (p.homes + p.joints.len()).to_u32()
             p.palettes.insert((sample, before), base)
+            p.joints.reserve(now.joints.len())
             for k in 0u64..now.joints.len() { p.joints.push(JointRow { current: now.joints[k].to_cols_array(), previous: old.joints[k].to_cols_array() }) }
         }
     }
@@ -1117,7 +1129,7 @@ fn PiecePoses.send(mut p: PiecePoses, poses: [PoseModel], ask: PoseAsk) -> (u32,
 }
 
 /// The rows of the shapes of a piece.
-priv fn PiecePoses.shape_up(mut p: PiecePoses, s: PoseShape, now: world.RigPose, old: world.RigPose, ask: PoseAsk) -> u32 {
+priv fn PiecePoses.shape_up(mut p: PiecePoses, s: PoseShape, now: world.RigPose, old: world.RigPose, ask: view PoseAsk) -> u32 {
     let w = s.weights ?? 0u64
     let wrinkle = s.wrinkle(now.weights[w])
     if ask.detail {
@@ -1129,7 +1141,7 @@ priv fn PiecePoses.shape_up(mut p: PiecePoses, s: PoseShape, now: world.RigPose,
 }
 
 /// `send` for a broken model, whose rows have their place already.
-priv fn PiecePoses.send_rubble(mut p: PiecePoses, mut r: Rubble, k: u32, s: PoseShape, ask: PoseAsk) -> (u32, u32) {
+priv fn PiecePoses.send_rubble(mut p: PiecePoses, mut r: Rubble, k: u32, s: PoseShape, ask: view PoseAsk) -> (u32, u32) {
     if ask.skinned {
         // Nothing is known of how one looked that the last picture did not show.
         if ask.fresh { r.stop() }

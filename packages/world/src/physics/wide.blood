@@ -271,6 +271,7 @@ pub fn WideColorBatch.pack(mut batch: WideColorBatch, bucket: [u32], contacts: [
     }
     let nm = batch.multi.len()
     if nm >= 24u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        batch.multi_slots.reserve(nm)
         let z = pe_math.DVec3.zero()
         for i in 0u64..nm {
             let idx = batch.multi[i]
@@ -283,125 +284,133 @@ pub fn WideColorBatch.pack(mut batch: WideColorBatch, bucket: [u32], contacts: [
         }
     }
     let ns = singles.len()
+    batch.blocks.reserve((ns + 3u64) / 4u64)
     let k: u64 = 0u64
     while k < ns {
-        let blk = WideContactBlock.empty()
         let lanes: u64 = if ns - k < 4u64 { ns - k } else { 4u64 }
-        blk.lane_count = lanes.to_u8()
-        let lmask: [bool; 4] = [false, false, false, false]
-        let nx: [f64; 4] = [0.0; 4]; let ny: [f64; 4] = [0.0; 4]; let nz: [f64; 4] = [0.0; 4]
-        let tx: [f64; 4] = [0.0; 4]; let ty: [f64; 4] = [0.0; 4]; let tz: [f64; 4] = [0.0; 4]
-        let ux: [f64; 4] = [0.0; 4]; let uy: [f64; 4] = [0.0; 4]; let uz: [f64; 4] = [0.0; 4]
-        let lrax: [f64; 4] = [0.0; 4]; let lray: [f64; 4] = [0.0; 4]; let lraz: [f64; 4] = [0.0; 4]
-        let lrbx: [f64; 4] = [0.0; 4]; let lrby: [f64; 4] = [0.0; 4]; let lrbz: [f64; 4] = [0.0; 4]
-        let ra0x: [f64; 4] = [0.0; 4]; let ra0y: [f64; 4] = [0.0; 4]; let ra0z: [f64; 4] = [0.0; 4]
-        let rb0x: [f64; 4] = [0.0; 4]; let rb0y: [f64; 4] = [0.0; 4]; let rb0z: [f64; 4] = [0.0; 4]
-        let bsep: [f64; 4] = [0.0; 4]; let slop: [f64; 4] = [0.0; 4]; let fric: [f64; 4] = [0.0; 4]; let rest: [f64; 4] = [0.0; 4]
-        let brate: [f64; 4] = [0.0; 4]; let mscale: [f64; 4] = [0.0; 4]; let iscale: [f64; 4] = [0.0; 4]; let cspd: [f64; 4] = [0.0; 4]
-        let ivn: [f64; 4] = [0.0; 4]
-        let ranx: [f64; 4] = [0.0; 4]; let rany: [f64; 4] = [0.0; 4]; let ranz: [f64; 4] = [0.0; 4]
-        let rbnx: [f64; 4] = [0.0; 4]; let rbny: [f64; 4] = [0.0; 4]; let rbnz: [f64; 4] = [0.0; 4]
-        let ianx: [f64; 4] = [0.0; 4]; let iany: [f64; 4] = [0.0; 4]; let ianz: [f64; 4] = [0.0; 4]
-        let ibnx: [f64; 4] = [0.0; 4]; let ibny: [f64; 4] = [0.0; 4]; let ibnz: [f64; 4] = [0.0; 4]
-        let nmass: [f64; 4] = [0.0; 4]
-        let ratx: [f64; 4] = [0.0; 4]; let raty: [f64; 4] = [0.0; 4]; let ratz: [f64; 4] = [0.0; 4]
-        let rbtx: [f64; 4] = [0.0; 4]; let rbty: [f64; 4] = [0.0; 4]; let rbtz: [f64; 4] = [0.0; 4]
-        let iatx: [f64; 4] = [0.0; 4]; let iaty: [f64; 4] = [0.0; 4]; let iatz: [f64; 4] = [0.0; 4]
-        let ibtx: [f64; 4] = [0.0; 4]; let ibty: [f64; 4] = [0.0; 4]; let ibtz: [f64; 4] = [0.0; 4]
-        let raux: [f64; 4] = [0.0; 4]; let rauy: [f64; 4] = [0.0; 4]; let rauz: [f64; 4] = [0.0; 4]
-        let rbux: [f64; 4] = [0.0; 4]; let rbuy: [f64; 4] = [0.0; 4]; let rbuz: [f64; 4] = [0.0; 4]
-        let iaux: [f64; 4] = [0.0; 4]; let iauy: [f64; 4] = [0.0; 4]; let iauz: [f64; 4] = [0.0; 4]
-        let ibux: [f64; 4] = [0.0; 4]; let ibuy: [f64; 4] = [0.0; 4]; let ibuz: [f64; 4] = [0.0; 4]
-        let ti0: [f64; 4] = [0.0; 4]; let ti1: [f64; 4] = [0.0; 4]; let ti2: [f64; 4] = [0.0; 4]
-        let nimp: [f64; 4] = [0.0; 4]; let t0: [f64; 4] = [0.0; 4]; let t1: [f64; 4] = [0.0; 4]
-        let tw: [f64; 4] = [0.0; 4]; let r0: [f64; 4] = [0.0; 4]; let r1: [f64; 4] = [0.0; 4]
-        let acc_e: [f64; 4] = [0.0; 4]
-        let bnc: [bool; 4] = [false; 4]; let tch: [bool; 4] = [false; 4]
-        for lane in 0u64..lanes {
-            let idx = singles[k + lane]
-            let iu = idx.to_u64()
-            lmask[lane] = true
-            blk.contact_indices[lane] = idx
-            blk.pair_a[lane] = contacts[iu].pair.a
-            blk.pair_b[lane] = contacts[iu].pair.b
-            nx[lane] = contacts[iu].points[0u64].n.x; ny[lane] = contacts[iu].points[0u64].n.y; nz[lane] = contacts[iu].points[0u64].n.z
-            tx[lane] = contacts[iu].points[0u64].t.x; ty[lane] = contacts[iu].points[0u64].t.y; tz[lane] = contacts[iu].points[0u64].t.z
-            ux[lane] = contacts[iu].points[0u64].u.x; uy[lane] = contacts[iu].points[0u64].u.y; uz[lane] = contacts[iu].points[0u64].u.z
-            lrax[lane] = contacts[iu].points[0u64].local_ra.x; lray[lane] = contacts[iu].points[0u64].local_ra.y; lraz[lane] = contacts[iu].points[0u64].local_ra.z
-            lrbx[lane] = contacts[iu].points[0u64].local_rb.x; lrby[lane] = contacts[iu].points[0u64].local_rb.y; lrbz[lane] = contacts[iu].points[0u64].local_rb.z
-            ra0x[lane] = contacts[iu].points[0u64].ra0.x; ra0y[lane] = contacts[iu].points[0u64].ra0.y; ra0z[lane] = contacts[iu].points[0u64].ra0.z
-            rb0x[lane] = contacts[iu].points[0u64].rb0.x; rb0y[lane] = contacts[iu].points[0u64].rb0.y; rb0z[lane] = contacts[iu].points[0u64].rb0.z
-            bsep[lane] = contacts[iu].points[0u64].base_sep; slop[lane] = contacts[iu].slop; fric[lane] = contacts[iu].friction; rest[lane] = contacts[iu].restitution
-            brate[lane] = contacts[iu].softness.bias_rate; mscale[lane] = contacts[iu].softness.mass_scale
-            iscale[lane] = contacts[iu].softness.impulse_scale; cspd[lane] = contacts[iu].contact_speed; ivn[lane] = contacts[iu].points[0u64].initial_vn
-            ranx[lane] = contacts[iu].points[0u64].ra_n.x; rany[lane] = contacts[iu].points[0u64].ra_n.y; ranz[lane] = contacts[iu].points[0u64].ra_n.z
-            rbnx[lane] = contacts[iu].points[0u64].rb_n.x; rbny[lane] = contacts[iu].points[0u64].rb_n.y; rbnz[lane] = contacts[iu].points[0u64].rb_n.z
-            ianx[lane] = contacts[iu].points[0u64].ia_n.x; iany[lane] = contacts[iu].points[0u64].ia_n.y; ianz[lane] = contacts[iu].points[0u64].ia_n.z
-            ibnx[lane] = contacts[iu].points[0u64].ib_n.x; ibny[lane] = contacts[iu].points[0u64].ib_n.y; ibnz[lane] = contacts[iu].points[0u64].ib_n.z
-            nmass[lane] = contacts[iu].points[0u64].normal_mass
-            ratx[lane] = contacts[iu].points[0u64].ra_t.x; raty[lane] = contacts[iu].points[0u64].ra_t.y; ratz[lane] = contacts[iu].points[0u64].ra_t.z
-            rbtx[lane] = contacts[iu].points[0u64].rb_t.x; rbty[lane] = contacts[iu].points[0u64].rb_t.y; rbtz[lane] = contacts[iu].points[0u64].rb_t.z
-            iatx[lane] = contacts[iu].points[0u64].ia_t.x; iaty[lane] = contacts[iu].points[0u64].ia_t.y; iatz[lane] = contacts[iu].points[0u64].ia_t.z
-            ibtx[lane] = contacts[iu].points[0u64].ib_t.x; ibty[lane] = contacts[iu].points[0u64].ib_t.y; ibtz[lane] = contacts[iu].points[0u64].ib_t.z
-            raux[lane] = contacts[iu].points[0u64].ra_u.x; rauy[lane] = contacts[iu].points[0u64].ra_u.y; rauz[lane] = contacts[iu].points[0u64].ra_u.z
-            rbux[lane] = contacts[iu].points[0u64].rb_u.x; rbuy[lane] = contacts[iu].points[0u64].rb_u.y; rbuz[lane] = contacts[iu].points[0u64].rb_u.z
-            iaux[lane] = contacts[iu].points[0u64].ia_u.x; iauy[lane] = contacts[iu].points[0u64].ia_u.y; iauz[lane] = contacts[iu].points[0u64].ia_u.z
-            ibux[lane] = contacts[iu].points[0u64].ib_u.x; ibuy[lane] = contacts[iu].points[0u64].ib_u.y; ibuz[lane] = contacts[iu].points[0u64].ib_u.z
-            ti0[lane] = contacts[iu].points[0u64].tangent_inv[0u64]; ti1[lane] = contacts[iu].points[0u64].tangent_inv[1u64]; ti2[lane] = contacts[iu].points[0u64].tangent_inv[2u64]
-            nimp[lane] = contacts[iu].points[0u64].normal_impulse; t0[lane] = contacts[iu].points[0u64].tangent_impulse[0u64]; t1[lane] = contacts[iu].points[0u64].tangent_impulse[1u64]
-            tw[lane] = contacts[iu].points[0u64].twist_impulse; r0[lane] = contacts[iu].points[0u64].roll_impulse[0u64]; r1[lane] = contacts[iu].points[0u64].roll_impulse[1u64]
-            acc_e[lane] = contacts[iu].points[0u64].accumulated_event_impulse
-            bnc[lane] = contacts[iu].points[0u64].bounced; tch[lane] = contacts[iu].points[0u64].touched
-        }
-        // Pad inactive lanes' body pair indices to lane 0 so branchless SIMD gather stays in-bounds
-        for lane in lanes..4u64 {
-            blk.pair_a[lane] = blk.pair_a[0u64]
-            blk.pair_b[lane] = blk.pair_b[0u64]
-        }
-        blk.lane_mask = std.simd.boolx4.from_array(lmask)
-        blk.nx = std.simd.f64x4.from_array(nx); blk.ny = std.simd.f64x4.from_array(ny); blk.nz = std.simd.f64x4.from_array(nz)
-        blk.tx = std.simd.f64x4.from_array(tx); blk.ty = std.simd.f64x4.from_array(ty); blk.tz = std.simd.f64x4.from_array(tz)
-        blk.ux = std.simd.f64x4.from_array(ux); blk.uy = std.simd.f64x4.from_array(uy); blk.uz = std.simd.f64x4.from_array(uz)
-        blk.lrax = std.simd.f64x4.from_array(lrax); blk.lray = std.simd.f64x4.from_array(lray); blk.lraz = std.simd.f64x4.from_array(lraz)
-        blk.lrbx = std.simd.f64x4.from_array(lrbx); blk.lrby = std.simd.f64x4.from_array(lrby); blk.lrbz = std.simd.f64x4.from_array(lrbz)
-        blk.ra0x = std.simd.f64x4.from_array(ra0x); blk.ra0y = std.simd.f64x4.from_array(ra0y); blk.ra0z = std.simd.f64x4.from_array(ra0z)
-        blk.rb0x = std.simd.f64x4.from_array(rb0x); blk.rb0y = std.simd.f64x4.from_array(rb0y); blk.rb0z = std.simd.f64x4.from_array(rb0z)
-        blk.base_sep = std.simd.f64x4.from_array(bsep); blk.slop = std.simd.f64x4.from_array(slop)
-        blk.friction = std.simd.f64x4.from_array(fric); blk.restitution = std.simd.f64x4.from_array(rest)
-        blk.bias_rate = std.simd.f64x4.from_array(brate); blk.mass_scale = std.simd.f64x4.from_array(mscale)
-        blk.impulse_scale = std.simd.f64x4.from_array(iscale); blk.contact_speed = std.simd.f64x4.from_array(cspd)
-        blk.initial_vn = std.simd.f64x4.from_array(ivn)
-        blk.ran_x = std.simd.f64x4.from_array(ranx); blk.ran_y = std.simd.f64x4.from_array(rany); blk.ran_z = std.simd.f64x4.from_array(ranz)
-        blk.rbn_x = std.simd.f64x4.from_array(rbnx); blk.rbn_y = std.simd.f64x4.from_array(rbny); blk.rbn_z = std.simd.f64x4.from_array(rbnz)
-        blk.ian_x = std.simd.f64x4.from_array(ianx); blk.ian_y = std.simd.f64x4.from_array(iany); blk.ian_z = std.simd.f64x4.from_array(ianz)
-        blk.ibn_x = std.simd.f64x4.from_array(ibnx); blk.ibn_y = std.simd.f64x4.from_array(ibny); blk.ibn_z = std.simd.f64x4.from_array(ibnz)
-        blk.normal_mass = std.simd.f64x4.from_array(nmass)
-        blk.rat_x = std.simd.f64x4.from_array(ratx); blk.rat_y = std.simd.f64x4.from_array(raty); blk.rat_z = std.simd.f64x4.from_array(ratz)
-        blk.rbt_x = std.simd.f64x4.from_array(rbtx); blk.rbt_y = std.simd.f64x4.from_array(rbty); blk.rbt_z = std.simd.f64x4.from_array(rbtz)
-        blk.iat_x = std.simd.f64x4.from_array(iatx); blk.iat_y = std.simd.f64x4.from_array(iaty); blk.iat_z = std.simd.f64x4.from_array(iatz)
-        blk.ibt_x = std.simd.f64x4.from_array(ibtx); blk.ibt_y = std.simd.f64x4.from_array(ibty); blk.ibt_z = std.simd.f64x4.from_array(ibtz)
-        blk.rau_x = std.simd.f64x4.from_array(raux); blk.rau_y = std.simd.f64x4.from_array(rauy); blk.rau_z = std.simd.f64x4.from_array(rauz)
-        blk.rbu_x = std.simd.f64x4.from_array(rbux); blk.rbu_y = std.simd.f64x4.from_array(rbuy); blk.rbu_z = std.simd.f64x4.from_array(rbuz)
-        blk.iau_x = std.simd.f64x4.from_array(iaux); blk.iau_y = std.simd.f64x4.from_array(iauy); blk.iau_z = std.simd.f64x4.from_array(iauz)
-        blk.ibu_x = std.simd.f64x4.from_array(ibux); blk.ibu_y = std.simd.f64x4.from_array(ibuy); blk.ibu_z = std.simd.f64x4.from_array(ibuz)
-        blk.tinv0 = std.simd.f64x4.from_array(ti0); blk.tinv1 = std.simd.f64x4.from_array(ti1); blk.tinv2 = std.simd.f64x4.from_array(ti2)
-        blk.normal_impulse = std.simd.f64x4.from_array(nimp)
-        blk.tangent_0 = std.simd.f64x4.from_array(t0); blk.tangent_1 = std.simd.f64x4.from_array(t1)
-        blk.twist_impulse = std.simd.f64x4.from_array(tw)
-        blk.roll_0 = std.simd.f64x4.from_array(r0); blk.roll_1 = std.simd.f64x4.from_array(r1)
-        blk.accum_event_impulse = std.simd.f64x4.from_array(acc_e)
-        blk.bounced = std.simd.boolx4.from_array(bnc); blk.touched = std.simd.boolx4.from_array(tch)
-
-        batch.blocks.push(blk)
+        let bi = batch.blocks.len()
+        batch.blocks.push(WideContactBlock.empty())
+        pack_block_4(mut batch.blocks[bi], singles.view_of(), k, lanes, contacts)
         k += lanes
     }
+}
+
+/// Populates a `WideContactBlock` directly in place to avoid copying 2.6 KB through a stack temporary.
+@deterministic
+priv fn pack_block_4(mut blk: WideContactBlock, singles: [u32], k: u64, lanes: u64, contacts: [ContactConstraint]) {
+    blk.lane_count = lanes.to_u8()
+    let lmask: [bool; 4] = [false, false, false, false]
+    let nx: [f64; 4] = [0.0; 4]; let ny: [f64; 4] = [0.0; 4]; let nz: [f64; 4] = [0.0; 4]
+    let tx: [f64; 4] = [0.0; 4]; let ty: [f64; 4] = [0.0; 4]; let tz: [f64; 4] = [0.0; 4]
+    let ux: [f64; 4] = [0.0; 4]; let uy: [f64; 4] = [0.0; 4]; let uz: [f64; 4] = [0.0; 4]
+    let lrax: [f64; 4] = [0.0; 4]; let lray: [f64; 4] = [0.0; 4]; let lraz: [f64; 4] = [0.0; 4]
+    let lrbx: [f64; 4] = [0.0; 4]; let lrby: [f64; 4] = [0.0; 4]; let lrbz: [f64; 4] = [0.0; 4]
+    let ra0x: [f64; 4] = [0.0; 4]; let ra0y: [f64; 4] = [0.0; 4]; let ra0z: [f64; 4] = [0.0; 4]
+    let rb0x: [f64; 4] = [0.0; 4]; let rb0y: [f64; 4] = [0.0; 4]; let rb0z: [f64; 4] = [0.0; 4]
+    let bsep: [f64; 4] = [0.0; 4]; let slop: [f64; 4] = [0.0; 4]; let fric: [f64; 4] = [0.0; 4]; let rest: [f64; 4] = [0.0; 4]
+    let brate: [f64; 4] = [0.0; 4]; let mscale: [f64; 4] = [0.0; 4]; let iscale: [f64; 4] = [0.0; 4]; let cspd: [f64; 4] = [0.0; 4]
+    let ivn: [f64; 4] = [0.0; 4]
+    let ranx: [f64; 4] = [0.0; 4]; let rany: [f64; 4] = [0.0; 4]; let ranz: [f64; 4] = [0.0; 4]
+    let rbnx: [f64; 4] = [0.0; 4]; let rbny: [f64; 4] = [0.0; 4]; let rbnz: [f64; 4] = [0.0; 4]
+    let ianx: [f64; 4] = [0.0; 4]; let iany: [f64; 4] = [0.0; 4]; let ianz: [f64; 4] = [0.0; 4]
+    let ibnx: [f64; 4] = [0.0; 4]; let ibny: [f64; 4] = [0.0; 4]; let ibnz: [f64; 4] = [0.0; 4]
+    let nmass: [f64; 4] = [0.0; 4]
+    let ratx: [f64; 4] = [0.0; 4]; let raty: [f64; 4] = [0.0; 4]; let ratz: [f64; 4] = [0.0; 4]
+    let rbtx: [f64; 4] = [0.0; 4]; let rbty: [f64; 4] = [0.0; 4]; let rbtz: [f64; 4] = [0.0; 4]
+    let iatx: [f64; 4] = [0.0; 4]; let iaty: [f64; 4] = [0.0; 4]; let iatz: [f64; 4] = [0.0; 4]
+    let ibtx: [f64; 4] = [0.0; 4]; let ibty: [f64; 4] = [0.0; 4]; let ibtz: [f64; 4] = [0.0; 4]
+    let raux: [f64; 4] = [0.0; 4]; let rauy: [f64; 4] = [0.0; 4]; let rauz: [f64; 4] = [0.0; 4]
+    let rbux: [f64; 4] = [0.0; 4]; let rbuy: [f64; 4] = [0.0; 4]; let rbuz: [f64; 4] = [0.0; 4]
+    let iaux: [f64; 4] = [0.0; 4]; let iauy: [f64; 4] = [0.0; 4]; let iauz: [f64; 4] = [0.0; 4]
+    let ibux: [f64; 4] = [0.0; 4]; let ibuy: [f64; 4] = [0.0; 4]; let ibuz: [f64; 4] = [0.0; 4]
+    let ti0: [f64; 4] = [0.0; 4]; let ti1: [f64; 4] = [0.0; 4]; let ti2: [f64; 4] = [0.0; 4]
+    let nimp: [f64; 4] = [0.0; 4]; let t0: [f64; 4] = [0.0; 4]; let t1: [f64; 4] = [0.0; 4]
+    let tw: [f64; 4] = [0.0; 4]; let r0: [f64; 4] = [0.0; 4]; let r1: [f64; 4] = [0.0; 4]
+    let acc_e: [f64; 4] = [0.0; 4]
+    let bnc: [bool; 4] = [false; 4]; let tch: [bool; 4] = [false; 4]
+    for lane in 0u64..lanes {
+        let idx = singles[k + lane]
+        let c: view ContactConstraint = contacts[idx.to_u64()]
+        let pt: view ContactPoint = c.points[0u64]
+        lmask[lane] = true
+        blk.contact_indices[lane] = idx
+        blk.pair_a[lane] = c.pair.a
+        blk.pair_b[lane] = c.pair.b
+        nx[lane] = pt.n.x; ny[lane] = pt.n.y; nz[lane] = pt.n.z
+        tx[lane] = pt.t.x; ty[lane] = pt.t.y; tz[lane] = pt.t.z
+        ux[lane] = pt.u.x; uy[lane] = pt.u.y; uz[lane] = pt.u.z
+        lrax[lane] = pt.local_ra.x; lray[lane] = pt.local_ra.y; lraz[lane] = pt.local_ra.z
+        lrbx[lane] = pt.local_rb.x; lrby[lane] = pt.local_rb.y; lrbz[lane] = pt.local_rb.z
+        ra0x[lane] = pt.ra0.x; ra0y[lane] = pt.ra0.y; ra0z[lane] = pt.ra0.z
+        rb0x[lane] = pt.rb0.x; rb0y[lane] = pt.rb0.y; rb0z[lane] = pt.rb0.z
+        bsep[lane] = pt.base_sep; slop[lane] = c.slop; fric[lane] = c.friction; rest[lane] = c.restitution
+        brate[lane] = c.softness.bias_rate; mscale[lane] = c.softness.mass_scale
+        iscale[lane] = c.softness.impulse_scale; cspd[lane] = c.contact_speed; ivn[lane] = pt.initial_vn
+        ranx[lane] = pt.ra_n.x; rany[lane] = pt.ra_n.y; ranz[lane] = pt.ra_n.z
+        rbnx[lane] = pt.rb_n.x; rbny[lane] = pt.rb_n.y; rbnz[lane] = pt.rb_n.z
+        ianx[lane] = pt.ia_n.x; iany[lane] = pt.ia_n.y; ianz[lane] = pt.ia_n.z
+        ibnx[lane] = pt.ib_n.x; ibny[lane] = pt.ib_n.y; ibnz[lane] = pt.ib_n.z
+        nmass[lane] = pt.normal_mass
+        ratx[lane] = pt.ra_t.x; raty[lane] = pt.ra_t.y; ratz[lane] = pt.ra_t.z
+        rbtx[lane] = pt.rb_t.x; rbty[lane] = pt.rb_t.y; rbtz[lane] = pt.rb_t.z
+        iatx[lane] = pt.ia_t.x; iaty[lane] = pt.ia_t.y; iatz[lane] = pt.ia_t.z
+        ibtx[lane] = pt.ib_t.x; ibty[lane] = pt.ib_t.y; ibtz[lane] = pt.ib_t.z
+        raux[lane] = pt.ra_u.x; rauy[lane] = pt.ra_u.y; rauz[lane] = pt.ra_u.z
+        rbux[lane] = pt.rb_u.x; rbuy[lane] = pt.rb_u.y; rbuz[lane] = pt.rb_u.z
+        iaux[lane] = pt.ia_u.x; iauy[lane] = pt.ia_u.y; iauz[lane] = pt.ia_u.z
+        ibux[lane] = pt.ib_u.x; ibuy[lane] = pt.ib_u.y; ibuz[lane] = pt.ib_u.z
+        ti0[lane] = pt.tangent_inv[0u64]; ti1[lane] = pt.tangent_inv[1u64]; ti2[lane] = pt.tangent_inv[2u64]
+        nimp[lane] = pt.normal_impulse; t0[lane] = pt.tangent_impulse[0u64]; t1[lane] = pt.tangent_impulse[1u64]
+        tw[lane] = pt.twist_impulse; r0[lane] = pt.roll_impulse[0u64]; r1[lane] = pt.roll_impulse[1u64]
+        acc_e[lane] = pt.accumulated_event_impulse
+        bnc[lane] = pt.bounced; tch[lane] = pt.touched
+    }
+    // Pad inactive lanes' body pair indices to lane 0 so branchless SIMD gather stays in-bounds
+    for lane in lanes..4u64 {
+        blk.pair_a[lane] = blk.pair_a[0u64]
+        blk.pair_b[lane] = blk.pair_b[0u64]
+    }
+    blk.lane_mask = std.simd.boolx4.from_array(lmask)
+    blk.nx = std.simd.f64x4.from_array(nx); blk.ny = std.simd.f64x4.from_array(ny); blk.nz = std.simd.f64x4.from_array(nz)
+    blk.tx = std.simd.f64x4.from_array(tx); blk.ty = std.simd.f64x4.from_array(ty); blk.tz = std.simd.f64x4.from_array(tz)
+    blk.ux = std.simd.f64x4.from_array(ux); blk.uy = std.simd.f64x4.from_array(uy); blk.uz = std.simd.f64x4.from_array(uz)
+    blk.lrax = std.simd.f64x4.from_array(lrax); blk.lray = std.simd.f64x4.from_array(lray); blk.lraz = std.simd.f64x4.from_array(lraz)
+    blk.lrbx = std.simd.f64x4.from_array(lrbx); blk.lrby = std.simd.f64x4.from_array(lrby); blk.lrbz = std.simd.f64x4.from_array(lrbz)
+    blk.ra0x = std.simd.f64x4.from_array(ra0x); blk.ra0y = std.simd.f64x4.from_array(ra0y); blk.ra0z = std.simd.f64x4.from_array(ra0z)
+    blk.rb0x = std.simd.f64x4.from_array(rb0x); blk.rb0y = std.simd.f64x4.from_array(rb0y); blk.rb0z = std.simd.f64x4.from_array(rb0z)
+    blk.base_sep = std.simd.f64x4.from_array(bsep); blk.slop = std.simd.f64x4.from_array(slop)
+    blk.friction = std.simd.f64x4.from_array(fric); blk.restitution = std.simd.f64x4.from_array(rest)
+    blk.bias_rate = std.simd.f64x4.from_array(brate); blk.mass_scale = std.simd.f64x4.from_array(mscale)
+    blk.impulse_scale = std.simd.f64x4.from_array(iscale); blk.contact_speed = std.simd.f64x4.from_array(cspd)
+    blk.initial_vn = std.simd.f64x4.from_array(ivn)
+    blk.ran_x = std.simd.f64x4.from_array(ranx); blk.ran_y = std.simd.f64x4.from_array(rany); blk.ran_z = std.simd.f64x4.from_array(ranz)
+    blk.rbn_x = std.simd.f64x4.from_array(rbnx); blk.rbn_y = std.simd.f64x4.from_array(rbny); blk.rbn_z = std.simd.f64x4.from_array(rbnz)
+    blk.ian_x = std.simd.f64x4.from_array(ianx); blk.ian_y = std.simd.f64x4.from_array(iany); blk.ian_z = std.simd.f64x4.from_array(ianz)
+    blk.ibn_x = std.simd.f64x4.from_array(ibnx); blk.ibn_y = std.simd.f64x4.from_array(ibny); blk.ibn_z = std.simd.f64x4.from_array(ibnz)
+    blk.normal_mass = std.simd.f64x4.from_array(nmass)
+    blk.rat_x = std.simd.f64x4.from_array(ratx); blk.rat_y = std.simd.f64x4.from_array(raty); blk.rat_z = std.simd.f64x4.from_array(ratz)
+    blk.rbt_x = std.simd.f64x4.from_array(rbtx); blk.rbt_y = std.simd.f64x4.from_array(rbty); blk.rbt_z = std.simd.f64x4.from_array(rbtz)
+    blk.iat_x = std.simd.f64x4.from_array(iatx); blk.iat_y = std.simd.f64x4.from_array(iaty); blk.iat_z = std.simd.f64x4.from_array(iatz)
+    blk.ibt_x = std.simd.f64x4.from_array(ibtx); blk.ibt_y = std.simd.f64x4.from_array(ibty); blk.ibt_z = std.simd.f64x4.from_array(ibtz)
+    blk.rau_x = std.simd.f64x4.from_array(raux); blk.rau_y = std.simd.f64x4.from_array(rauy); blk.rau_z = std.simd.f64x4.from_array(rauz)
+    blk.rbu_x = std.simd.f64x4.from_array(rbux); blk.rbu_y = std.simd.f64x4.from_array(rbuy); blk.rbu_z = std.simd.f64x4.from_array(rbuz)
+    blk.iau_x = std.simd.f64x4.from_array(iaux); blk.iau_y = std.simd.f64x4.from_array(iauy); blk.iau_z = std.simd.f64x4.from_array(iauz)
+    blk.ibu_x = std.simd.f64x4.from_array(ibux); blk.ibu_y = std.simd.f64x4.from_array(ibuy); blk.ibu_z = std.simd.f64x4.from_array(ibuz)
+    blk.tinv0 = std.simd.f64x4.from_array(ti0); blk.tinv1 = std.simd.f64x4.from_array(ti1); blk.tinv2 = std.simd.f64x4.from_array(ti2)
+    blk.normal_impulse = std.simd.f64x4.from_array(nimp)
+    blk.tangent_0 = std.simd.f64x4.from_array(t0); blk.tangent_1 = std.simd.f64x4.from_array(t1)
+    blk.twist_impulse = std.simd.f64x4.from_array(tw)
+    blk.roll_0 = std.simd.f64x4.from_array(r0); blk.roll_1 = std.simd.f64x4.from_array(r1)
+    blk.accum_event_impulse = std.simd.f64x4.from_array(acc_e)
+    blk.bounced = std.simd.boolx4.from_array(bnc); blk.touched = std.simd.boolx4.from_array(tch)
 }
 
 /// Safe scatter of mutated velocities/woken flags from parallel scratch slots back to `moving`.
 @deterministic
 priv fn scatter_block_vels(blocks: [WideContactBlock], mut moving: [SolverBody]) {
     for b in 0u64..blocks.len() {
-        write_block_vels(blocks[b], mut moving)
+        let blk: view WideContactBlock = blocks[b]
+        write_block_vels(blk, mut moving)
     }
 }
 
@@ -933,7 +942,7 @@ priv fn apply_restitution_block_4(mut blk: WideContactBlock, mut moving: [Solver
 
 /// Write back mutated velocities for one block directly into `moving` (zero scratch-scatter overhead on 1T).
 @deterministic @inline(always)
-priv fn write_block_vels(blk: WideContactBlock, mut moving: [SolverBody]) {
+priv fn write_block_vels(blk: view WideContactBlock, mut moving: [SolverBody]) {
     let lanes = blk.lane_count.to_u64()
     let vax = std.simd.f64x4.to_array(blk.out_vax); let vay = std.simd.f64x4.to_array(blk.out_vay); let vaz = std.simd.f64x4.to_array(blk.out_vaz)
     let wax = std.simd.f64x4.to_array(blk.out_wax); let way = std.simd.f64x4.to_array(blk.out_way); let waz = std.simd.f64x4.to_array(blk.out_waz)
@@ -995,7 +1004,8 @@ pub fn WideColorBatch.warm_start(mut batch: WideColorBatch, mut contacts: [Conta
         } else {
             for b in 0u64..nb {
                 warm_start_block_4(mut bsl[b], moving, warm_scale)
-                write_block_vels(bsl[b], mut moving)
+                let blk: view WideContactBlock = bsl[b]
+                write_block_vels(blk, mut moving)
             }
         }
     }
@@ -1032,7 +1042,8 @@ pub fn WideColorBatch.solve(mut batch: WideColorBatch, mut contacts: [ContactCon
         } else {
             for b in 0u64..nb {
                 solve_block_4(mut bsl[b], moving, inv_h, use_bias)
-                write_block_vels(bsl[b], mut moving)
+                let blk: view WideContactBlock = bsl[b]
+                write_block_vels(blk, mut moving)
             }
         }
     }
@@ -1048,17 +1059,18 @@ pub fn WideColorBatch.solve(mut batch: WideColorBatch, mut contacts: [ContactCon
                 }
             })
             for i in 0u64..nms {
-                if batch.multi_slots[i].out_dyn_a {
-                    let pa = batch.multi_slots[i].contact.pair.a.to_u64()
-                    moving[pa].v = batch.multi_slots[i].out_va
-                    moving[pa].w = batch.multi_slots[i].out_wa
-                    moving[pa].woken = batch.multi_slots[i].out_woken_a
+                let slot: view MultiContactSlot = batch.multi_slots[i]
+                if slot.out_dyn_a {
+                    let pa = slot.contact.pair.a.to_u64()
+                    moving[pa].v = slot.out_va
+                    moving[pa].w = slot.out_wa
+                    moving[pa].woken = slot.out_woken_a
                 }
-                if batch.multi_slots[i].out_dyn_b {
-                    let pb = batch.multi_slots[i].contact.pair.b.to_u64()
-                    moving[pb].v = batch.multi_slots[i].out_vb
-                    moving[pb].w = batch.multi_slots[i].out_wb
-                    moving[pb].woken = batch.multi_slots[i].out_woken_b
+                if slot.out_dyn_b {
+                    let pb = slot.contact.pair.b.to_u64()
+                    moving[pb].v = slot.out_vb
+                    moving[pb].w = slot.out_wb
+                    moving[pb].woken = slot.out_woken_b
                 }
             }
         } else {
@@ -1192,36 +1204,37 @@ pub fn WideColorBatch.record_substep_impulse(mut batch: WideColorBatch, mut cont
 @deterministic
 pub fn WideColorBatch.unpack_back(batch: WideColorBatch, mut contacts: [ContactConstraint]) {
     for i in 0u64..batch.multi_slots.len() {
-        let idx = batch.multi_slots[i].contact_index.to_u64()
-        contacts[idx] = batch.multi_slots[i].contact
+        let slot: view MultiContactSlot = batch.multi_slots[i]
+        contacts[slot.contact_index.to_u64()] = slot.contact
     }
     for b in 0u64..batch.blocks.len() {
-        let lanes = batch.blocks[b].lane_count.to_u64()
-        let nimp = std.simd.f64x4.to_array(batch.blocks[b].normal_impulse)
-        let t0 = std.simd.f64x4.to_array(batch.blocks[b].tangent_0)
-        let t1 = std.simd.f64x4.to_array(batch.blocks[b].tangent_1)
-        let tw = std.simd.f64x4.to_array(batch.blocks[b].twist_impulse)
-        let r0 = std.simd.f64x4.to_array(batch.blocks[b].roll_0)
-        let r1 = std.simd.f64x4.to_array(batch.blocks[b].roll_1)
-        let acce = std.simd.f64x4.to_array(batch.blocks[b].accum_event_impulse)
-        let bnc = std.simd.boolx4.to_array(batch.blocks[b].bounced)
-        let tch = std.simd.boolx4.to_array(batch.blocks[b].touched)
-        let ranx = std.simd.f64x4.to_array(batch.blocks[b].ran_x); let rany = std.simd.f64x4.to_array(batch.blocks[b].ran_y); let ranz = std.simd.f64x4.to_array(batch.blocks[b].ran_z)
-        let rbnx = std.simd.f64x4.to_array(batch.blocks[b].rbn_x); let rbny = std.simd.f64x4.to_array(batch.blocks[b].rbn_y); let rbnz = std.simd.f64x4.to_array(batch.blocks[b].rbn_z)
-        let ianx = std.simd.f64x4.to_array(batch.blocks[b].ian_x); let iany = std.simd.f64x4.to_array(batch.blocks[b].ian_y); let ianz = std.simd.f64x4.to_array(batch.blocks[b].ian_z)
-        let ibnx = std.simd.f64x4.to_array(batch.blocks[b].ibn_x); let ibny = std.simd.f64x4.to_array(batch.blocks[b].ibn_y); let ibnz = std.simd.f64x4.to_array(batch.blocks[b].ibn_z)
-        let nmass = std.simd.f64x4.to_array(batch.blocks[b].normal_mass)
-        let ratx = std.simd.f64x4.to_array(batch.blocks[b].rat_x); let raty = std.simd.f64x4.to_array(batch.blocks[b].rat_y); let ratz = std.simd.f64x4.to_array(batch.blocks[b].rat_z)
-        let rbtx = std.simd.f64x4.to_array(batch.blocks[b].rbt_x); let rbty = std.simd.f64x4.to_array(batch.blocks[b].rbt_y); let rbtz = std.simd.f64x4.to_array(batch.blocks[b].rbt_z)
-        let iatx = std.simd.f64x4.to_array(batch.blocks[b].iat_x); let iaty = std.simd.f64x4.to_array(batch.blocks[b].iat_y); let iatz = std.simd.f64x4.to_array(batch.blocks[b].iat_z)
-        let ibtx = std.simd.f64x4.to_array(batch.blocks[b].ibt_x); let ibty = std.simd.f64x4.to_array(batch.blocks[b].ibt_y); let ibtz = std.simd.f64x4.to_array(batch.blocks[b].ibt_z)
-        let raux = std.simd.f64x4.to_array(batch.blocks[b].rau_x); let rauy = std.simd.f64x4.to_array(batch.blocks[b].rau_y); let rauz = std.simd.f64x4.to_array(batch.blocks[b].rau_z)
-        let rbux = std.simd.f64x4.to_array(batch.blocks[b].rbu_x); let rbuy = std.simd.f64x4.to_array(batch.blocks[b].rbu_y); let rbuz = std.simd.f64x4.to_array(batch.blocks[b].rbu_z)
-        let iaux = std.simd.f64x4.to_array(batch.blocks[b].iau_x); let iauy = std.simd.f64x4.to_array(batch.blocks[b].iau_y); let iauz = std.simd.f64x4.to_array(batch.blocks[b].iau_z)
-        let ibux = std.simd.f64x4.to_array(batch.blocks[b].ibu_x); let ibuy = std.simd.f64x4.to_array(batch.blocks[b].ibu_y); let ibuz = std.simd.f64x4.to_array(batch.blocks[b].ibu_z)
-        let ti0 = std.simd.f64x4.to_array(batch.blocks[b].tinv0); let ti1 = std.simd.f64x4.to_array(batch.blocks[b].tinv1); let ti2 = std.simd.f64x4.to_array(batch.blocks[b].tinv2)
+        let blk: view WideContactBlock = batch.blocks[b]
+        let lanes = blk.lane_count.to_u64()
+        let nimp = std.simd.f64x4.to_array(blk.normal_impulse)
+        let t0 = std.simd.f64x4.to_array(blk.tangent_0)
+        let t1 = std.simd.f64x4.to_array(blk.tangent_1)
+        let tw = std.simd.f64x4.to_array(blk.twist_impulse)
+        let r0 = std.simd.f64x4.to_array(blk.roll_0)
+        let r1 = std.simd.f64x4.to_array(blk.roll_1)
+        let acce = std.simd.f64x4.to_array(blk.accum_event_impulse)
+        let bnc = std.simd.boolx4.to_array(blk.bounced)
+        let tch = std.simd.boolx4.to_array(blk.touched)
+        let ranx = std.simd.f64x4.to_array(blk.ran_x); let rany = std.simd.f64x4.to_array(blk.ran_y); let ranz = std.simd.f64x4.to_array(blk.ran_z)
+        let rbnx = std.simd.f64x4.to_array(blk.rbn_x); let rbny = std.simd.f64x4.to_array(blk.rbn_y); let rbnz = std.simd.f64x4.to_array(blk.rbn_z)
+        let ianx = std.simd.f64x4.to_array(blk.ian_x); let iany = std.simd.f64x4.to_array(blk.ian_y); let ianz = std.simd.f64x4.to_array(blk.ian_z)
+        let ibnx = std.simd.f64x4.to_array(blk.ibn_x); let ibny = std.simd.f64x4.to_array(blk.ibn_y); let ibnz = std.simd.f64x4.to_array(blk.ibn_z)
+        let nmass = std.simd.f64x4.to_array(blk.normal_mass)
+        let ratx = std.simd.f64x4.to_array(blk.rat_x); let raty = std.simd.f64x4.to_array(blk.rat_y); let ratz = std.simd.f64x4.to_array(blk.rat_z)
+        let rbtx = std.simd.f64x4.to_array(blk.rbt_x); let rbty = std.simd.f64x4.to_array(blk.rbt_y); let rbtz = std.simd.f64x4.to_array(blk.rbt_z)
+        let iatx = std.simd.f64x4.to_array(blk.iat_x); let iaty = std.simd.f64x4.to_array(blk.iat_y); let iatz = std.simd.f64x4.to_array(blk.iat_z)
+        let ibtx = std.simd.f64x4.to_array(blk.ibt_x); let ibty = std.simd.f64x4.to_array(blk.ibt_y); let ibtz = std.simd.f64x4.to_array(blk.ibt_z)
+        let raux = std.simd.f64x4.to_array(blk.rau_x); let rauy = std.simd.f64x4.to_array(blk.rau_y); let rauz = std.simd.f64x4.to_array(blk.rau_z)
+        let rbux = std.simd.f64x4.to_array(blk.rbu_x); let rbuy = std.simd.f64x4.to_array(blk.rbu_y); let rbuz = std.simd.f64x4.to_array(blk.rbu_z)
+        let iaux = std.simd.f64x4.to_array(blk.iau_x); let iauy = std.simd.f64x4.to_array(blk.iau_y); let iauz = std.simd.f64x4.to_array(blk.iau_z)
+        let ibux = std.simd.f64x4.to_array(blk.ibu_x); let ibuy = std.simd.f64x4.to_array(blk.ibu_y); let ibuz = std.simd.f64x4.to_array(blk.ibu_z)
+        let ti0 = std.simd.f64x4.to_array(blk.tinv0); let ti1 = std.simd.f64x4.to_array(blk.tinv1); let ti2 = std.simd.f64x4.to_array(blk.tinv2)
         for k in 0u64..lanes {
-            let idx = batch.blocks[b].contact_indices[k].to_u64()
+            let idx = blk.contact_indices[k].to_u64()
             contacts[idx].points[0u64].normal_impulse = nimp[k]
             contacts[idx].points[0u64].tangent_impulse = [t0[k], t1[k]]
             contacts[idx].points[0u64].twist_impulse = tw[k]
