@@ -73,7 +73,7 @@ test "LIVE end-to-end compile -> dlopen -> cache-hit -> v1->v2 hot-reload -> ABI
         std.sys.Clock.Live,
         ScriptDlRaw,
     } {
-        let cache_dir = "/tmp/pe-script-e2e-live"
+        let cache_dir = "${temp_dir()}/pe-script-e2e-live"
         let _ = try std.sys.Fs.remove_tree(cache_dir)
         defer { let _ = try std.sys.Fs.remove_tree(cache_dir) }
 
@@ -209,7 +209,7 @@ test "Phase 5.3 HotPatchSession validation, stdout metadata parser, and live com
         std.sys.SystemFs,
         std.sys.SystemProcess,
     } {
-        let root = "/tmp/pe-script-hotpatch-unit"
+        let root = "${temp_dir()}/pe-script-hotpatch-unit"
         let _ = try std.sys.Fs.remove_tree(root)
         defer { let _ = try std.sys.Fs.remove_tree(root) }
         assert (try std.sys.Fs.make_dir_all("${root}/src")).is_ok()
@@ -218,12 +218,23 @@ test "Phase 5.3 HotPatchSession validation, stdout metadata parser, and live com
 
         let opts = HotPatchOptions.default(root, "hp_unit.main", "${root}/db")
         let out_dylib = "${root}/tune_force${host_dylib_ext()}"
-        let compiled = match compile_def_patch(opts, "hp_unit.tune_force", out_dylib) {
-            .Ok(c) => move c
-            .Err(_) => { assert false; return }
+        if std.os.target() is .Windows {
+            // Venom `--emit patch-dylib` currently targets POSIX only (`x86_64-pc-windows-msvc` returns a structured compiler error).
+            match compile_def_patch(opts, "hp_unit.tune_force", out_dylib) {
+                .Err(.CompilerFailed { exit_code, stderr, .. }) => {
+                    assert exit_code != 0i32
+                    assert stderr.contains("patch-dylib")
+                }
+                _ => { assert false; return }
+            }
+        } else {
+            let compiled = match compile_def_patch(opts, "hp_unit.tune_force", out_dylib) {
+                .Ok(c) => move c
+                .Err(_) => { assert false; return }
+            }
+            assert compiled.def_fqn == "hp_unit.tune_force"
+            assert compiled.sig_hash is .Some(_)
+            assert ((try std.sys.Fs.exists(out_dylib)).ok() ?? false)
         }
-        assert compiled.def_fqn == "hp_unit.tune_force"
-        assert compiled.sig_hash is .Some(_)
-        assert ((try std.sys.Fs.exists(out_dylib)).ok() ?? false)
     }
 }

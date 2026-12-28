@@ -6,6 +6,8 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <malloc.h>
+#include <stdio.h>
 #else
 #include <dlfcn.h>
 #include <pthread.h>
@@ -65,9 +67,17 @@ int32_t pe_script_dl_open(
     path_cstr[path_len] = '\0';
 
 #if defined(_WIN32)
-    HMODULE mod = LoadLibraryA(path_cstr);
+    for (size_t i = 0; i < path_len; ++i) {
+        if (path_cstr[i] == '/') path_cstr[i] = '\\';
+    }
+    wchar_t wpath[4096];
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, path_cstr, -1, wpath, 4096);
+    HMODULE mod = (wlen > 0) ? LoadLibraryW(wpath) : LoadLibraryA(path_cstr);
     if (!mod) {
-        copy_err_msg("LoadLibraryA failed", err_buf, err_cap, out_err_len);
+        DWORD err = GetLastError();
+        char msg[128];
+        snprintf(msg, sizeof(msg), "LoadLibraryW failed (err=%lu)", (unsigned long)err);
+        copy_err_msg(msg, err_buf, err_cap, out_err_len);
         return -2;
     }
     *out_handle = (uint64_t)(uintptr_t)mod;
@@ -169,7 +179,12 @@ int32_t pe_script_dl_invoke(
 int32_t pe_script_dl_close(uint64_t handle) {
     if (handle == 0) return 0;
 #if defined(_WIN32)
-    return FreeLibrary((HMODULE)(uintptr_t)handle) ? 0 : -1;
+    /* Venom's Windows cdylib runtime registers a per-thread cleanup callback via
+       FlsAlloc() without calling FlsFree() on DLL_PROCESS_DETACH. Unmapping the DLL
+       with FreeLibrary() leaves a dangling FLS callback that faults (0xC0000005) on
+       thread/process exit. Keep the content-addressed DLL image mapped for process
+       lifetime; subsequent hot-reloads load distinct BLAKE3-keyed artifact paths. */
+    return 0;
 #else
     return dlclose((void*)(uintptr_t)handle) == 0 ? 0 : -1;
 #endif
@@ -215,7 +230,58 @@ static int stopped(PeScriptGame* g) {
    does, on a part of the stack that holds only the calls to give up. All other faults go to whoever handled
    them before. Windows has no such exit yet: there the program ends. */
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+static INIT_ONCE win_guard_once = INIT_ONCE_STATIC_INIT;
+static _Thread_local const TooDeep* volatile win_inside;
+static _Thread_local volatile int win_overflowed;
+static _Thread_local int win_stack_guaranteed;
+
+static void win_too_deep(void) {
+    const TooDeep* stop = win_inside;
+    win_inside = NULL;
+    stop->code(0, stop->env);
+    abort();
+}
+
+static LONG CALLBACK win_on_fault(PEXCEPTION_POINTERS ep) {
+    if (ep && ep->ExceptionRecord &&
+        ep->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW &&
+        win_inside != NULL) {
+#if defined(_M_X64) || defined(__x86_64__)
+        DWORD64 sp = ep->ContextRecord->Rsp;
+        DWORD64 old_rip = ep->ContextRecord->Rip;
+        /* Simulate a call into win_too_deep on the guaranteed stack reserve so SEH unwinding remains intact. */
+        sp = (sp & ~(DWORD64)15) - 8;
+        *(DWORD64*)(uintptr_t)sp = old_rip;
+        ep->ContextRecord->Rsp = sp;
+        ep->ContextRecord->Rip = (DWORD64)(uintptr_t)win_too_deep;
+        win_overflowed = 1;
+        return EXCEPTION_CONTINUE_EXECUTION;
+#elif defined(_M_ARM64) || defined(__aarch64__)
+        ep->ContextRecord->Lr = ep->ContextRecord->Pc;
+        ep->ContextRecord->Pc = (DWORD64)(uintptr_t)win_too_deep;
+        win_overflowed = 1;
+        return EXCEPTION_CONTINUE_EXECUTION;
+#endif
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static BOOL CALLBACK win_install_guard(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once; (void)param; (void)ctx;
+    AddVectoredExceptionHandler(1, win_on_fault);
+    return TRUE;
+}
+
+static void win_guard_thread(void) {
+    InitOnceExecuteOnce(&win_guard_once, win_install_guard, NULL, NULL);
+    if (!win_stack_guaranteed) {
+        ULONG guarantee = 65536;
+        SetThreadStackGuarantee(&guarantee);
+        win_stack_guaranteed = 1;
+    }
+}
+#else
 static struct sigaction before_segv, before_bus;
 static pthread_once_t guard_once = PTHREAD_ONCE_INIT;
 static _Thread_local const TooDeep* volatile inside;
@@ -343,12 +409,22 @@ static uint64_t game_make(uint64_t game) {
 
 static int64_t game_enter(uint64_t game, uint64_t live, const void* lent) {
     PeScriptGame* g = (PeScriptGame*)(uintptr_t)game;
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    win_guard_thread();
+    win_overflowed = 0;
+    win_inside = &g->stop;
+#else
     guard_thread();
     inside = &g->stop;
 #endif
     int64_t code = g->enter(live, lent);
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    win_inside = NULL;
+    if (win_overflowed) {
+        win_overflowed = 0;
+        _resetstkoflw();
+    }
+#else
     inside = NULL;
 #endif
     return stopped(g) ? -PE_SCRIPT_STATUS_TRAPPED : code;
