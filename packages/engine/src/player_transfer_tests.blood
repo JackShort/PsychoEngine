@@ -1,0 +1,86 @@
+namespace engine
+
+priv fn transfer_test_module() -> Vec<u8> {
+    let module = Vec.filled<u8>(1_048_576u64, 0u8)
+    module[1u64] = 97u8
+    module[2u64] = 115u8
+    module[3u64] = 109u8
+    module[4u64] = 1u8
+    module
+}
+
+test "player transfer verifies both caches against the selected module" {
+    provide { std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
+        let root = "/tmp/pe-test-generic-player-transfer"
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let t = PlayerTransfer { home: root.clone(), client: "${root}/target/client", state: "${root}/state" }
+        assert (try std.sys.Fs.make_dir_all(t.client)).is_ok()
+        let path = "${t.state}/transfer-cache/player.bin"
+        let seed = "${t.client}/player.transfer"
+        let raw = transfer_test_module()
+        let digest = pe_codec.sha256(raw.view_of())
+        let prefix = "${WIRE_FORMAT}\n${digest}\n"
+        assert (try std.sys.Fs.write("${t.client}/player_bg.wasm", raw)).is_ok()
+
+        let .Ok(cold) = warm_web_player_transfer(root, t.state) else { assert false; return }
+        assert cold.contains("\"origin\":\"encoder\"")
+        let .Ok((hit, stream)) = t.prepare(raw.view_of(), digest, false) else { assert false; return }
+        assert hit == "controller"
+        assert write_cached_brotli_record(seed, prefix, stream.view_of()) is .Ok(_)
+        let .Ok(warm) = warm_web_player_transfer(root, t.state) else { assert false; return }
+        assert warm.contains("\"origin\":\"installation\"")
+
+        // A valid encoding of different bytes is unusable even if both header
+        // digests look right for this cache key and this compressed payload.
+        let other = transfer_test_module()
+        other[99u64] = 1u8
+        let .Ok(wrong) = wire_brotli_stream("player_bg.wasm", other.view_of()) else { assert false; return }
+        assert write_cached_brotli_record(seed, prefix, wrong.view_of()) is .Ok(_)
+        let .Ok((cached, actual)) = t.prepare(raw.view_of(), digest, false) else { assert false; return }
+        assert cached == "controller"
+        assert std.slice.eq<u8>(actual.view_of(), stream.view_of())
+        assert write_cached_brotli_record(path, "old-wire\n${digest}\n", stream.view_of()) is .Ok(_)
+        let .Ok((fresh, rebuilt)) = t.prepare(raw.view_of(), digest, false) else { assert false; return }
+        assert fresh == "encoder" && std.slice.eq<u8>(rebuilt.view_of(), stream.view_of())
+        assert read_cached_brotli_record(path, raw.view_of(), prefix) is .Some(_)
+        let .Ok(damaged) = try std.sys.Fs.read(path) else { assert false; return }
+        damaged[damaged.len() - 1u64] ^= 1u8
+        assert (try std.sys.Fs.write(path, damaged)).is_ok()
+        assert read_cached_brotli_record(path, raw.view_of(), prefix) is .None
+        let .Ok(encoded) = t.compress("player_bg.wasm", other.view_of(), pe_codec.sha256(other.view_of())) else { assert false; return }
+        assert std.slice.eq<u8>(encoded.view_of(), wrong.view_of())
+        assert read_cached_brotli_record(path, raw.view_of(), prefix) is .None
+    }
+}
+
+test "player transfer skips unrelated inputs and unsafe cache locations" {
+    provide { std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
+        let root = "/tmp/pe-test-generic-player-links"
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let t = PlayerTransfer { home: root.clone(), client: "${root}/target/client", state: "${root}/state" }
+        assert (try std.sys.Fs.make_dir_all(t.client)).is_ok()
+        assert (try std.sys.Fs.make_dir_all(t.state)).is_ok()
+        let raw = transfer_test_module()
+        let digest = pe_codec.sha256(raw.view_of())
+        let prefix = "${WIRE_FORMAT}\n${digest}\n"
+        assert t.compress("scripts/player_bg.wasm", raw.view_of(), digest) is .Ok(_)
+        let short = raw.view_of()[0u64..8u64]
+        assert t.compress("player_bg.wasm", short, pe_codec.sha256(short)) is .Ok(_)
+        assert !(std.sys.Fs.exists("${t.state}/transfer-cache") catch { _ => true })
+        let outside = "${root}/outside"
+        assert (try std.sys.Fs.make_dir_all(outside)).is_ok()
+        let .Ok(body) = wire_brotli_stream("player_bg.wasm", raw.view_of()) else { assert false; return }
+        assert write_cached_brotli_record("${outside}/valid", prefix, body.view_of()) is .Ok(_)
+        if (try std.sys.Fs.symlink("${outside}/valid", "${t.client}/player.transfer")).is_ok() {
+            assert read_cached_brotli_record("${t.client}/player.transfer", raw.view_of(), prefix) is .None
+        }
+        if (try std.sys.Fs.symlink(outside, "${t.state}/transfer-cache")).is_ok() {
+            let .Ok((origin, br)) = t.prepare(raw.view_of(), digest, false) else { assert false; return }
+            assert origin == "encoder" && std.slice.eq<u8>(br.view_of(), body.view_of())
+            assert !(std.sys.Fs.exists("${outside}/player.bin") catch { _ => true })
+            assert t.prepare(raw.view_of(), digest, true) is .Err(_)
+        }
+    }
+}

@@ -220,8 +220,7 @@ needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
         .Ok(v) => move v
         .Err(_) => return .None
     }
-    if decoded.len() != source.len() { return .None }
-    if pe_codec.sha256(decoded.view_of()) != pe_codec.sha256(source) { return .None }
+    if !std.slice.eq<u8>(decoded.view_of(), source) { return .None }
     let out = Vec.with_capacity<u8>(encoded.len())
     out.push_bytes(encoded)
     .Some(move out)
@@ -261,47 +260,15 @@ needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
     let source = std.sys.Fs.read(player_path) catch {
         std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "cannot read '${player_path}'"))
     }
-    if source.len() < 8u64
+    if source.len() != st.len || source.len() < 8u64
         || source[0u64] != 0u8 || source[1u64] != 97u8 || source[2u64] != 115u8 || source[3u64] != 109u8
         || source[4u64] != 1u8 || source[5u64] != 0u8 || source[6u64] != 0u8 || source[7u64] != 0u8
     {
         return .Err(EngineFault.new("invalid_player", "invalid WebAssembly player magic"))
     }
     let digest = pe_codec.sha256(source.view_of())
-    let prefix = "${WIRE_FORMAT}\n${digest}\n"
-    let seed_path = "${engine_home}/${PLAYER_TRANSFER_SEED}"
-    let cache_path = "${state_dir}/transfer-cache/player.bin"
-
-    let origin = "encoder"
-    let stream = Vec.new<u8>()
-    if read_cached_brotli_record(seed_path, source.view_of(), prefix) is .Some(s) {
-        origin = "installation"
-        stream = move s
-    } else {
-        if state_dir.is_empty() { return .Err(EngineFault.new("io_error", "no controller state directory")) }
-        for dir in [state_dir.clone(), "${state_dir}/transfer-cache"] {
-            std.sys.Fs.make_dir_all(dir) catch {
-                _ => return .Err(EngineFault.new("io_error", "cannot create player cache directory '${dir}'"))
-            }
-            let st = std.sys.Fs.lstat(dir) catch {
-                _ => return .Err(EngineFault.new("io_error", "cannot inspect player cache directory '${dir}'"))
-            }
-            if !(st.kind is .Dir) { return .Err(EngineFault.new("io_error", "unsafe player cache directory '${dir}'")) }
-        }
-        if read_cached_brotli_record(cache_path, source.view_of(), prefix) is .Some(s) {
-            origin = "controller"
-            stream = move s
-        } else {
-            let encoded = wire_brotli_stream("player_bg.wasm", source.view_of())?
-            write_cached_brotli_record(cache_path, prefix, encoded.view_of())?
-            let .Some(checked) = read_cached_brotli_record(cache_path, source.view_of(), prefix)
-                else { return .Err(EngineFault.new("io_error", "could not verify the prepared player")) }
-            if pe_codec.sha256(checked.view_of()) != pe_codec.sha256(encoded.view_of()) {
-                return .Err(EngineFault.new("io_error", "the player cache changed during preparation"))
-            }
-            stream = move checked
-        }
-    }
+    let cache = PlayerTransfer { home: engine_home.clone(), client: "${engine_home}/target/client", state: state_dir.clone() }
+    let (origin, stream) = cache.prepare(source.view_of(), digest, true)?
     let stream_sha = pe_codec.sha256(stream.view_of())
     let jb = JsonOut.with_capacity(256u64)
     jb.push_raw("{\"wire\":")

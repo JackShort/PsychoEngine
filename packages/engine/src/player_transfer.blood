@@ -1,0 +1,101 @@
+/// A single verified transfer of the generic browser player can serve many projects.
+namespace engine
+
+/// Where the engine keeps what belongs to the user and to no project, such as the library of assets.
+/// Empty if the system names no folder for that.
+pub fn user_state_folder(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("ENGINE_STATE") is .Some(told) { if !told.is_empty() { return told } }
+    // An installed version stands beside the others in `versions`, and all of them share one state
+    if std.sys.Fs.exists("${home}/distribution.json") catch { _ => false } {
+        if rsplit_once_byte(home.replace("\\", "/"), 47u8) is .Some((versions, _)) && versions.ends_with("/versions") {
+            return "${versions[0u64..versions.len() - 9u64]}/state"
+        }
+    }
+    for name in ["XDG_STATE_HOME", "LOCALAPPDATA", "HOME", "USERPROFILE"] {
+        if std.sys.Env.var(name) is .Some(base) { if !base.is_empty() { return "${base}/.psychoengine/state" } }
+    }
+    ""
+}
+
+struct PlayerTransfer {
+    home: str = ""
+    client: str = ""
+    state: str = ""
+}
+
+priv fn transfer_dir(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch { _ => return false }
+    stat.kind is .Dir
+}
+
+priv fn PlayerTransfer.controller(t: PlayerTransfer, warm: bool) -> Result<str, EngineFault>
+needs { std.sys.Fs } {
+    if t.state.is_empty() { return .Err(EngineFault.new("io_error", "no controller state directory")) }
+    let dir = "${t.state}/transfer-cache"
+    // An explicit warm can provision a new controller. A build may only
+    // populate the cache of a controller which already exists.
+    for path in [t.state.clone(), dir.clone()] {
+        if warm || path != t.state {
+            std.sys.Fs.make_dir_all(path) catch {
+                _ => return .Err(EngineFault.new("io_error", "cannot create player cache directory '${path}'"))
+            }
+        }
+        if !transfer_dir(path) {
+            return .Err(EngineFault.new("io_error", "unsafe player cache directory '${path}'"))
+        }
+    }
+    let file = "${dir}/player.bin"
+    if (try std.sys.Fs.lstat(file)) is .Ok(entry) && !(entry.kind is .File) {
+        return .Err(EngineFault.new("io_error", "unsafe player cache file '${file}'"))
+    }
+    .Ok(file)
+}
+
+/// Installation, controller, then encoder. Both kinds of hit pass the same
+/// wire version, SHA-256, size and full decompressed-byte checks. A build
+/// still works without a writable controller. The explicit warm command
+/// must be able to verify a saved record before reporting success.
+fn PlayerTransfer.prepare(t: PlayerTransfer, source: [u8], digest: str, warm: bool)
+    -> Result<(str, Vec<u8>), EngineFault> needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    let prefix = "${WIRE_FORMAT}\n${digest}\n"
+    if transfer_dir("${t.home}/target") && transfer_dir(t.client) {
+        if read_cached_brotli_record("${t.client}/player.transfer", source, prefix) is .Some(seed) {
+            return .Ok(("installation", move seed))
+        }
+    }
+    let file = match move t.controller(warm) {
+        .Ok(name) => move name
+        .Err(e) => {
+            if warm { return .Err(move e) }
+            ""
+        }
+    }
+    if !file.is_empty() {
+        if read_cached_brotli_record(file, source, prefix) is .Some(hit) {
+            return .Ok(("controller", move hit))
+        }
+    }
+    let stream = wire_brotli_stream("player_bg.wasm", source)?
+    if warm {
+        write_cached_brotli_record(file, prefix, stream.view_of())?
+        let .Some(checked) = read_cached_brotli_record(file, source, prefix)
+            else { return .Err(EngineFault.new("io_error", "could not verify the prepared player")) }
+        if !std.slice.eq<u8>(checked.view_of(), stream.view_of()) {
+            return .Err(EngineFault.new("io_error", "the player cache changed during preparation"))
+        }
+    } else if !file.is_empty() && stream.len() <= source.len() {
+        let _ = write_cached_brotli_record(file, prefix, stream.view_of())
+    }
+    .Ok(("encoder", move stream))
+}
+
+/// Restrict the cross-project cache to the imported generic player. Keep the
+/// ordinary compression policy for scripts, assets and small module fixtures.
+fn PlayerTransfer.compress(t: PlayerTransfer, name: str, source: [u8], digest: str)
+    -> Result<Vec<u8>, EngineFault> needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    if name != "player_bg.wasm" || t.client.is_empty() || source.len() < 1_048_576u64 || source.len() > MAX_DIRECT_BROTLI {
+        return wire_brotli_stream(name, source)
+    }
+    let (_, encoded) = t.prepare(source, digest, false)?
+    .Ok(move encoded)
+}

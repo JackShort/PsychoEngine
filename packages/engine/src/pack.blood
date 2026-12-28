@@ -1530,6 +1530,7 @@ priv fn emit_logical_to_disk(
     startup: bool,
     opts: ExportOptions,
     mut reuse: ReuseState,
+    player: PlayerTransfer,
 ) -> Result<PackedFileEntry, EngineFault> needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
     let raw_len = raw.len()
     let sha = pe_codec.sha256(raw)
@@ -1566,7 +1567,7 @@ priv fn emit_logical_to_disk(
 
     let can_only = !is_disc && is_standalone_brotli(lpath, raw_len)
     if opts.compressed_only && opts.enable_brotli && can_only {
-        let stream = wire_brotli_stream(lpath, raw)?
+        let stream = player.compress(lpath, raw, sha)?
         if stream.len() < raw_len {
             let br_path = "${dpath}.br"
             check_file_size_limit(br_path, stream.len(), opts.max_file_bytes)?
@@ -1619,7 +1620,7 @@ priv fn emit_logical_to_disk(
         .None => false
     }
     if !opts.compressed_only && opts.enable_brotli && can_only && over_limit {
-        let stream = wire_brotli_stream(lpath, raw)?
+        let stream = player.compress(lpath, raw, sha)?
         if stream.len() < raw_len {
             let br_path = "${dpath}.br"
             check_file_size_limit(br_path, stream.len(), opts.max_file_bytes)?
@@ -1657,7 +1658,7 @@ priv fn emit_logical_to_disk(
     let br_sha: Option<str> = .None
     let br_direct = false
     if opts.enable_brotli && startup && raw_len >= 32768u64 && !is_disc {
-        if wire_brotli_stream(lpath, raw) is .Ok(br) {
+        if player.compress(lpath, raw, sha) is .Ok(br) {
             if br.len() < gz_len {
                 check_file_size_limit("${dpath}.br", br.len(), opts.max_file_bytes)?
                 br_direct = is_direct_brotli(lpath, raw_len, gz_len, br.len())
@@ -1856,6 +1857,7 @@ pub fn export_web_project(
     let inputs = pe_codec.SortedMap.new<Vec<u8>>()
     let template = pack_default_template(p)
     let has_player_wasm = false
+    let transfer = PlayerTransfer {}
 
     if req.include_frontend {
         let client_dir = web_client_dir(home.clone())?
@@ -1863,6 +1865,9 @@ pub fn export_web_project(
         let fe = load_web_frontend_from(home.clone(), client_dir, threaded, p, audio.has_graphs, audio.has_continuous_or_spatial)?
         template = fe.template
         has_player_wasm = fe.wasm_bytes > 0u64
+        if has_player_wasm && !opts.originals_only && opts.enable_brotli {
+            transfer = PlayerTransfer { home: home.clone(), client: client_dir.clone(), state: user_state_folder(home) }
+        }
         for i in 0u64..fe.files.len() {
             if fe.files.key_at(i) is .Some(k) && fe.files.val_at_view(i) is .Some(v) {
                 let copy = Vec.with_capacity<u8>(v.len())
@@ -1997,7 +2002,7 @@ pub fn export_web_project(
             let lpath = logical.to_owned()
             let dpath = "${app_dir}/${lpath}"
             let startup = is_startup_bundle_file(lpath, is_planar)
-            let entry = emit_logical_to_disk(req.output_dir, lpath, dpath, data.view_of(), startup, opts, mut reuse)?
+            let entry = emit_logical_to_disk(req.output_dir, lpath, dpath, data.view_of(), startup, opts, mut reuse, transfer)?
             if entry.brotli_only { comp_only_count += 1u64 }
             if startup {
                 initial_bytes += entry.transfer_bytes
