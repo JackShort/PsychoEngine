@@ -127,6 +127,30 @@ test('skipped draws acknowledge only the simulation ticks that consumed input', 
   assert.deepEqual(controls,[{lookX:-.4,lookDX:.5},{lookX:-.4}])
 })
 
+test('linked games commit input on the owning thread when prediction is unavailable',async()=>{
+  const worker=await renderWorker('linked')
+  const controls=[],checks=[]
+  let tick=0,stopped=0
+  worker.setup({
+    advance_profiled:n=>tick+=n,ended:()=>false,tick:()=>tick,
+    game_camera:()=>JSON.stringify({fov:65}),
+    controls:raw=>controls.push([tick+1,JSON.parse(raw)])
+  },()=>false)
+  worker.attach({
+    can_predict(g){checks.push(g.tick());return false},
+    stop(){stopped++},
+    start(){assert.fail('an attached worker cannot predict linked gameplay')},
+    queue_live(){assert.fail('linked controls belong to the owner')},
+    publish_live(){assert.fail('a worker must never publish simulated linked ticks')}
+  })
+  await worker.render({sequence:1,speed:1,elapsed:3/60,width:320,height:180,scale:1,
+    input:{pressed:1},pulse:{lookDX:.5}})
+  assert.deepEqual(checks,[0])
+  assert.equal(stopped,1)
+  assert.deepEqual(controls,[[1,{pressed:1,lookDX:.5}],[2,{pressed:1}]])
+  assert.deepEqual(worker.messages.pop(),{type:'skip',sequence:1,tick:3})
+})
+
 test('threaded mouse samples follow started ticks and preview only pending look', async () => {
   const worker=await renderWorker('pointer')
   const rows=[],draws=[]
@@ -136,6 +160,7 @@ test('threaded mouse samples follow started ticks and preview only pending look'
     return false
   })
   worker.attach({
+    can_predict:g=>g.tick()===tick,
     start(g,depth){until=Math.max(until,tick+depth)},
     stop(){until=tick},
     queue_live(g,raw,after){const at=Math.max(until,after)+1;rows.push([at,JSON.parse(raw)]);return at},
