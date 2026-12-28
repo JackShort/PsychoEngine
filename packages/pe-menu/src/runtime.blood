@@ -5,7 +5,7 @@
 /// Supports all JSX-lowered `__jsx(tag, props, children, loc)` calls, component functions,
 /// fragments (`<>...</>`), arrow functions, optional chaining (`?.`), nullish coalescing (`??`),
 /// spread properties (`...`), `Math.*`, and common Array/String methods.
-namespace pe_player_desktop
+namespace pe_menu
 
 // ---------------------------------------------------------------------------
 // Tokenizer
@@ -67,6 +67,13 @@ priv fn ui_is_ident_start(c: u8) -> bool {
 
 priv fn ui_is_ident_cont(c: u8) -> bool {
     ui_is_ident_start(c) || (c >= 48u8 && c <= 57u8)
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    .None
 }
 
 priv fn js_tokenize(src: str) -> Vec<JsTok> {
@@ -1028,9 +1035,10 @@ priv fn fmt_js_num(v: f64) -> str {
     if std.f64.floor(v) == v && v >= -9007199254740991.0 && v <= 9007199254740991.0 {
         return "${v.to_i64()}"
     }
-    let jb = world.JsonBuf.with_capacity(32u64)
-    jb.push_f64(v)
-    jb.into_str()
+    let text: [u8; 24] = [0u8; 24]
+    let n = 0u64
+    std.json.put_f64(mut text, mut n, v)
+    std.text.from_utf8_lossy(text[0u64..n])
 }
 
 priv fn uival_str(v: UiVal) -> str {
@@ -1849,6 +1857,7 @@ priv fn UiEvalCtx.eval_expr(mut ctx: UiEvalCtx, idx: u64, mut sc: UiScope) -> Ui
 
 pub struct UiScriptRuntime {
     pub script: UiScript
+    pub linked: bool = false
     pub state: std.json.Value
     pub active: bool
     pub error: str = ""
@@ -1876,6 +1885,21 @@ pub fn UiScriptRuntime.none() -> UiScriptRuntime {
 }
 
 pub fn UiScriptRuntime.from_package(pkg: interface.Package) -> UiScriptRuntime {
+    if pkg.config.entry.starts_with("venom:") {
+        let rt = UiScriptRuntime.none()
+        if !pkg.code.is_empty() {
+            rt.error = "A linked Venom menu cannot also contain interface script code"
+        } else if pkg.config.entry != ENTRY {
+            rt.error = "This player was not built with menu ${pkg.config.entry}"
+        } else {
+            rt.active = true
+            rt.linked = true
+            rt.state = pkg.config.initial.clone()
+            rt.local = interface.j_empty_obj()
+            rt.windows = interface.j_empty_obj()
+        }
+        return move rt
+    }
     if pkg.code.is_empty() { return UiScriptRuntime.none() }
     let code = std.text.from_utf8_lossy(pkg.code.view_of())
     let script = UiScript.parse(code)
@@ -1903,6 +1927,9 @@ priv fn UiScriptRuntime.take_game(mut rt: UiScriptRuntime, model: std.json.Value
 
 /// Evaluates `view(u)` and returns `(root_pieces, emitted_commands)`.
 pub fn UiScriptRuntime.eval_view(mut rt: UiScriptRuntime, game_model: std.json.Value) -> (Vec<interface.Piece>, Vec<std.json.Value>) {
+    if rt.linked {
+        return (linked_view(game_model,rt.frame,rt.state),Vec.new<std.json.Value>())
+    }
     let pieces = Vec.new<interface.Piece>()
     let cmds = Vec.new<std.json.Value>()
     if !rt.active { return (move pieces, move cmds) }
@@ -1961,6 +1988,7 @@ pub fn UiScriptRuntime.eval_view(mut rt: UiScriptRuntime, game_model: std.json.V
 
 /// Evaluates `handle(event, state, ui)` and returns all emitted commands.
 pub fn UiScriptRuntime.eval_handle(mut rt: UiScriptRuntime, event: std.json.Value, game_model: std.json.Value) -> Vec<std.json.Value> {
+    if rt.linked { return linked_handle(event,game_model,rt.frame,mut rt.state) }
     if !rt.active || !rt.script.has_handle { return Vec.new<std.json.Value>() }
     let handle_idx: Option<u64> = .None
     for i in 0u64..rt.script.funcs.len() {
@@ -2147,6 +2175,19 @@ priv fn UiEvalCtx.assign_property(mut ctx: UiEvalCtx, target: u64, assigned: UiV
             return
         }
         match ctx.script.exprs[part] {
+            .Ident { name } => {
+                // An event object assembled in a handler is a local variable, and
+                // a computed property (for example detail[key]) can target it.
+                if (head is .Object { .. }) || (head is .Array { .. }) {
+                    let keys = Vec.with_capacity<str>(path.len())
+                    for i in 0u64..path.len() { keys.push(path[path.len()-1u64-i].clone()) }
+                    let parent = ctx.json_value(head)
+                    let value = ctx.json_value(assigned)
+                    let updated = ui_value_at_path(parent,keys.view_of(),value)
+                    sc.set(name.clone(),uival_from_json(updated))
+                }
+                return
+            }
             .Member { obj, prop, .. } => { path.push(prop.clone()); part = obj }
             .Index { obj, idx, .. } => {
                 let index = ctx.eval_expr(idx,mut sc)

@@ -205,17 +205,22 @@ test('a mounted view only runs again for fields it observed, preserving JS enume
         function handle(e,s,u){const g=u.game.state; ${on}}
         function view(u){
           const value = show(u.game.state)
-          return __jsx('text',{id:'line'},[String(++calls),':',String(value)],'line')
+          return __jsx('button',{id:'line',onPress:'sample'},[String(++calls),':',String(value)],'line')
         }
       `))
-      const state = {}
       let last = states[0], calls = 0
       return states.map((value, tick) => {
-        const events = value === 'scroll' ? [{kind:'scroll'}] : []
+        const events = value === 'scroll' ? [press('line')] : []
         if (!events.length) last = value
         const model = {tick, state:structuredClone(last)}
-        const reply = r._uiProg({game:model,events,state,local:{},viewport:{size:[320,180]},timeMs:tick})
-        const count = Number(reply.tree[0].text.split(':')[0])
+        r.interface_frame({model,events,viewport:{size:[320,180]},timeMs:tick})
+        r._flushInterfaceFrame()
+        const reply = JSON.parse(r.interface_feedback())
+        assert.deepEqual(reply.errors, [])
+        assert.deepEqual(reply.input,events.map(()=>true))
+        const line = reply.semantics.find(item=>item.id==='line')
+        assert.ok(line)
+        const count = Number(line.name.split(':')[0])
         const delta = count - calls
         calls = count
         return delta
@@ -249,13 +254,10 @@ test('a skipped JSX view still binds the latest live state and responds to click
   const handle = e.pe_gpu_open(320,180)
   const r = new Renderer(handle,null,null)
   let tick = 0, state = {score:5,other:4}
-  const game = {
-    hud: () => JSON.stringify({tick, outcome:null, ui:{ready:true}, play:{camera:{distance:4}}}),
-    playState: () => JSON.stringify(state),
-  }
   const frame = (events=[], width=320) => {
-    r.interface_frame({viewport:{size:[width,180]}, timeMs:tick,events})
-    r._flushInterfaceFrame(game)
+    const model = {tick, outcome:null, hud:{ready:true},camera:{distance:4},state}
+    r.interface_frame({viewport:{size:[width,180]}, timeMs:tick,events,model})
+    r._flushInterfaceFrame()
     const f = JSON.parse(r.interface_feedback())
     const line = f.semantics.find(b=>b.id==='line')
     assert.ok(line)
@@ -338,4 +340,33 @@ test('save progress is shown once and the opening click cannot cancel a new load
     assert.deepEqual(click(90,[press('stop')]).commands,[])
     assert.deepEqual(click(420,[press('stop')]).commands.map(c=>c.name),['cancelLoad'])
   } finally { e.pe_gpu_close(customHandle) }
+})
+
+test('portable menu stays in WebAssembly and responds to keyboard focus after resizing', () => {
+  const handle = e.pe_gpu_open(320, 180)
+  assert.notEqual(handle, 0n)
+  const r = new Renderer(handle,null,null,{width:320,height:180})
+  try {
+    r.interface_load(first)
+    const run = (width,height,events=[]) => {
+      r.interface_frame({viewport:{size:[width,height],scale:1}, timeMs:30, model:{phase:'menu'},events})
+      r._flushInterfaceFrame()
+      return JSON.parse(r.interface_feedback())
+    }
+    run(320,180)
+    assert.equal(r._uiInfo.program,true)
+    assert.equal('code' in r._uiInfo,false)
+    assert.equal(JSON.parse(r.interface_tree()).focus,'even')
+    r.resize(960,540,1)
+    const key = run(960,540,[{type:'key',key:'Enter'}])
+    assert.deepEqual(key.errors,[])
+    assert.deepEqual(key.input,[true])
+    assert.deepEqual(key.commands.map(c=>c.data.n),[1])
+    const snapshot = JSON.parse(r.interface_snapshot())
+    assert.deepEqual(snapshot.view.size,[960,540])
+    assert.equal(snapshot.state.n,1)
+    assert.equal(JSON.parse(r.interface_tree()).focus,'odd')
+  } finally {
+    e.pe_gpu_close(handle)
+  }
 })

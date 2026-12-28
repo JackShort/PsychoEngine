@@ -303,12 +303,27 @@ priv fn Physics.replace_all(mut w: Physics, move all: Vec<Remains>) -> Result<()
 
 /// The shape of an entity has a new version, and `change` says where it differs from the last one.
 priv fn Physics.remember_change(mut w: Physics, entity: str, move change: Option<Vec<[[f32; 3]; 2]>>) {
-    let version = w.shape_version(entity) + 1u64
-    let _ = w.shape_versions.insert(entity.clone(), version)
-    let known = w.shape_changes.remove(entity) ?? Vec.new<ShapeChange>()
-    if move change is .Some(boxes) {
-        known.push(ShapeChange { version: version, boxes: move boxes })
-        if known.len() > REMEMBERED { let _ = try known.remove(0u64) }
+    let version = if w.shape_versions.index_of(entity) is .Some(at) {
+        w.shape_versions.with_val_mut(at, |mut n: u64| -> u64 { n += 1u64; n })
+    } else {
+        let _ = w.shape_versions.insert(entity.clone(), 1u64)
+        1u64
+    }
+    let .Some(boxes) = move change else {
+        let _ = w.shape_changes.remove(entity)
+        return
+    }
+    let edit = ShapeChange { version, boxes: move boxes }
+    // Preserve the sorted row when appending to a shape's short history.
+    // Erasing and reinserting it would move every subsequent key twice.
+    if w.shape_changes.index_of(entity) is .Some(at) {
+        w.shape_changes.with_val_mut_arg(at, move edit, |mut known: Vec<ShapeChange>, move latest: ShapeChange| -> () {
+            known.push(move latest)
+            if known.len() > REMEMBERED { let _ = try known.remove(0u64) }
+        })
+    } else {
+        let known = Vec.with_capacity<ShapeChange>(REMEMBERED + 1u64)
+        known.push(move edit)
         let _ = w.shape_changes.insert(entity.clone(), move known)
     }
 }

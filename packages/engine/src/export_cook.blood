@@ -311,11 +311,27 @@ priv fn has_camera_entity(p: Project, id: str) -> bool {
     false
 }
 
+/// An entry points only to code already linked by the player builder.
+/// Keep this checked by preflight, native and browser exports alike.
+fn linked_menu(p: Project, uv: std.json.Value) -> Result<bool, EngineFault> {
+    let entry = j_opt_str(uv,"entry") ?? ""
+    if !entry.starts_with("venom:") { return .Ok(false) }
+    if !(j_opt_str(uv,"jsx") ?? "").trim().is_empty() {
+        return .Err(EngineFault.new("validation_failed","A linked Venom menu cannot also contain interface script code"))
+    }
+    if linked_binding(p.game.rules,p.scripts)? is .Some(binding) {
+        let lines = binding.split("\n")
+        if lines.len()>1u64 && lines[1u64] == "// @menu ${entry}" { return .Ok(true) }
+    }
+    .Err(EngineFault.new("invalid_project","Regenerate the rules binding with menu ${entry} before exporting"))
+}
+
 /// Validates a project's portable UI config, presentation settings, CSS, JSX, and asset references
 /// matching `origin/main:crates/engine/src/ui.rs::validate`.
 pub fn validate_project_ui_spec(p: Project) -> Result<(), EngineFault> {
     if p.ui_json == "null" || p.ui_json.trim().is_empty() { return .Ok(()) }
     let uv = parse_json_obj(p.ui_json)?
+    let _ = linked_menu(p,uv)?
     if uv.get_view("version") is .Some(vv) {
         if vv.as_u64() != .Some(1u64) {
             return .Err(EngineFault.new("validation_failed", "ui.version must be 1"))
@@ -408,6 +424,7 @@ priv fn compile_ui_package_core(
     move license_files: Vec<(str, Vec<u8>)>,
     native: bool,
 ) -> Result<CookedUiResult, EngineFault> {
+    let _ = linked_menu(p,uv)?
     let css = j_opt_str(uv, "css") ?? ""
     let jsx = j_opt_str(uv, "jsx") ?? ""
     let js_code = if jsx.trim().is_empty() {

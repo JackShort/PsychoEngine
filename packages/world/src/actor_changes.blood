@@ -227,7 +227,7 @@ priv fn Arcade.apply_actor_motion(mut a: Arcade, tick: u32) -> Result<(), str> {
         if a.start_flight(names[i], tick, mut wishes.changes[i]) is .Err(why) {
             return .Err("actors.${names[i]}: ${why}")
         }
-        if wishes.changes[i].snap { let _ = snapped.insert(names[i].clone()) }
+        if !a.hierarchy.is_empty() && wishes.changes[i].snap { let _ = snapped.insert(names[i].clone()) }
         if a.change_actor(wishes.actors[i], wishes.changes[i]) is .Err(why) {
             return .Err("actors.${names[i]}: ${why}")
         }
@@ -371,21 +371,23 @@ fn Arcade.change_actor(mut a: Arcade, actor: u64, c: ActorChange) -> Result<(), 
         let _ = a.locals.insert(id.clone(), move loc)
     }
 
-    let now: Option<ActorPose> = match a.poses.get_view(id) { .Some(p) => .Some(p.clone_pose()), .None => .None }
-    let .Some(pose) = move now else { return .Err("unknown driver ${id}") }
-    let pose_change = c.clone_change()
+    let .Some(row) = a.poses.driver_place(actor, id) else { return .Err("unknown driver ${id}") }
+    let pose = a.poses.now[row].clone_pose()
     if parented {
+        let pose_change = c.clone_change()
         pose_change.translation = .None
         pose_change.rotation = .None
         pose_change.scale = .None
+        pose.change(pose_change)?
+    } else {
+        pose.change(c)?
     }
-    pose.change(pose_change)?
     if c.materials_json is .Some(mj) {
         apply_actor_materials_json(mut a.runtime, id, mj)?
     }
     let at = pose.at
     let visible = pose.visible
-    a.poses.set(id, move pose)
+    a.poses.replace_at(row, move pose)
 
     // The scripts read places from here
     a.sdk.actors[actor].translation = at.translation
@@ -405,8 +407,8 @@ fn Arcade.change_actor(mut a: Arcade, actor: u64, c: ActorChange) -> Result<(), 
         a.physics.apply(id, .MassProperties { patch })?
     }
     if c.frame is .Some(f) { a.physics.apply(id, .Frame { frame: clone_opt_text(f) })? }
-    let (has_body, place) = a.physics.find_body(id)
-    if !parented && has_body && (!(c.translation is .None) || !(c.rotation is .None)) {
+    if !parented && (c.translation is .Some(_) || c.rotation is .Some(_))
+        && a.physics.find_body_present(id) is .Some(place) {
         if a.physics.entries[place].body.kind is .Kinematic && !c.snap {
             let action = a.physics.lead(id, at.translation, at.rotation)
             a.physics.apply(id, action)?

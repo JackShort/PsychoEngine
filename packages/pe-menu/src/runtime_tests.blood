@@ -1,0 +1,40 @@
+namespace pe_menu
+
+test "a menu event can forward selected fields of its input detail" {
+    let pkg = interface.Package.empty()
+    let code = interface.jsx_transform(r###"
+function handle(e,s,u) {
+    const d=e.detail||{}
+    const ev={type:e.action,viewport:u.viewport.size}
+    for (const k of ["point","button","delta"]) if (d[k]!=null) ev[k]=d[k]
+    send(ev)
+}
+function view(u) {
+    return <screen><button id="go" onPress="jump">GO</button></screen>
+}"###) catch { _ => { assert false; return } }
+    pkg.code = std.bytes.of_str(code)
+    let rt = UiScriptRuntime.from_package(pkg)
+    assert rt.active && !rt.linked
+    rt.frame = std.json.Value.parse(r#"{"viewport":{"size":[640,360]}}"#) catch { _ => { assert false; return } }
+    let event = std.json.Value.parse(r#"{"action":"drag","detail":{"point":[12,24],"button":0,"ignore":1}}"#) catch { _ => { assert false; return } }
+    let cmds = rt.eval_handle(event,interface.j_empty_obj())
+    assert rt.error.is_empty() && cmds.len()==1u64
+    let result = interface.j_get(cmds[0u64],"event")
+    assert interface.j_get_str(result,"type")==.Some("drag")
+    assert interface.j_get(result,"point").encode()=="[12,24]"
+    assert interface.j_get_u64(result,"button")==.Some(0u64)
+    assert interface.j_get(result,"viewport").encode()=="[640,360]"
+    assert !interface.j_has(result,"ignore") && !interface.j_has(result,"delta")
+    let (roots, cmds2) = rt.eval_view(interface.j_empty_obj())
+    assert roots.len()==1u64 && cmds2.is_empty()
+}
+
+test "a missing or mixed Venom menu fails at load" {
+    let pkg = interface.Package.empty()
+    pkg.config.entry = "venom:missing"
+    let first = UiScriptRuntime.from_package(pkg)
+    assert !first.active && first.error.contains("venom:missing")
+    pkg.code = std.bytes.of_str("function view(){return []}")
+    let mixed = UiScriptRuntime.from_package(pkg)
+    assert !mixed.active && mixed.error.contains("cannot also contain")
+}

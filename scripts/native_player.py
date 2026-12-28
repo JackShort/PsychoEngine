@@ -58,6 +58,7 @@ SOURCES = (
     "packages/pe-math",
     "packages/pe-play",
     "packages/pe-linked",
+    "packages/pe-menu",
     "packages/pe-plugin",
     "packages/pe-project",
     "packages/pe-script",
