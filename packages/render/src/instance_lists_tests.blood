@@ -785,6 +785,41 @@ priv fn seen_ball(clip: pe_math.Mat4, ball: pe_math.Vec4) -> pe_math.Vec3 {
     pe_math.vec3(p.x / p.w, p.y / p.w, ball.w * pe_math.f32_min(row(0u64), row(1u64)) / p.w)
 }
 
+test "frosted snapshots keep only unchanged texels" {
+    let patch = GlassArea.Part([0.2f32, 0.4f32, 0.35f32, 0.6f32])
+    let layers: Vec<GlassLayer> = [
+        GlassLayer { area: .Whole, painted: patch, frosted: true },
+        GlassLayer { area: .Whole, frosted: true }
+    ]
+    assert glass_update(layers.view_of(), 0u64) == .Whole
+    assert glass_update(layers.view_of(), 1u64) == patch
+    layers[0u64].area = patch
+    assert glass_update(layers.view_of(), 1u64) == .Whole
+    layers[0u64].area = .Whole
+    layers[0u64].frosted = false
+    assert glass_update(layers.view_of(), 1u64) == .Whole
+    layers[0u64].frosted = true
+    layers[0u64].painted = .Nothing
+    assert glass_update(layers.view_of(), 1u64) == .Whole
+
+    // Every footprint that can touch a changed source texel, including
+    // at a clamp edge and when dimensions are odd, must be redrawn.
+    for n in 1u32..68u32 {
+        for x in 0u32..n {
+            let (bounds, size) = glass_next([x, 0u32, 1u32, 1u32], [n, 1u32])
+            let (lo, width, m) = (bounds[0u64], bounds[2u64], size[0u64])
+            assert lo < m && width > 0u32 && lo + width <= m
+            for i in 0u32..m {
+                let centre = (i.to_f32() + 0.5f32) * n.to_f32() / m.to_f32()
+                if std.f32.abs(centre - (x.to_f32() + 0.5f32)) <= 3.6f32 { assert i >= lo && i < lo + width }
+            }
+        }
+    }
+    let (bounds, size) = glass_next([112u32, 70u32, 4u32, 4u32], [255u32, 145u32])
+    assert size == [127u32, 72u32]
+    assert bounds == [53u32, 32u32, 7u32, 7u32]
+}
+
 test "see-through surfaces change places only where they lie apart" {
     let up = pe_math.Vec3.unit_y()
     let clip = pe_math.Mat4.perspective_infinite_reverse_rh(0.9f32, 1.6f32, 0.1f32).mul_mat4(pe_math.Mat4.look_at_rh(pe_math.vec3(0.0f32, 60.0f32, 40.0f32), pe_math.Vec3.zero(), up))

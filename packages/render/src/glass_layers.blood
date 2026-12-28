@@ -52,6 +52,8 @@ pub struct GlassLayer {
     pub frosted: bool = false
     /// What they read of the copy
     pub area: GlassArea = .Nothing
+    /// Union of the cells touched by the draws, across every eye.
+    painted: GlassArea = .Nothing
 }
 
 priv fn GlassLayer.add(mut l: GlassLayer, draw: u64, at: u32, frosted: bool) {
@@ -113,6 +115,7 @@ pub fn glass_layers(draws: [ListDraw], reach: [pe_math.Vec4], clips: [pe_math.Ma
             }
             for v in 0u64..clips.len() {
                 let c = ball_cells(clips[v], ball, LAYER_GRID)
+                out[layer].painted = out[layer].painted.join(c.outline(LAYER_GRID))
                 for y in c.up[0u64]..c.up[1u64] {
                     for x in c.across[0u64]..c.across[1u64] { taken[v * cells + y * LAYER_GRID[0u64] + x] = layer.to_u32() + 1u32 }
                 }
@@ -124,11 +127,14 @@ pub fn glass_layers(draws: [ListDraw], reach: [pe_math.Vec4], clips: [pe_math.Ma
 
 /// Where a ball can lie in the picture.
 priv fn ball_outline(clip: pe_math.Mat4, ball: pe_math.Vec4) -> GlassArea {
-    let c = ball_cells(clip, ball, OUTLINE_GRID)
+    ball_cells(clip, ball, OUTLINE_GRID).outline(OUTLINE_GRID)
+}
+
+priv fn BallCells.outline(c: BallCells, grid: [u64; 2]) -> GlassArea {
     let (x, y) = (c.across, c.up)
     if x[0u64] >= x[1u64] || y[0u64] >= y[1u64] { return .Nothing }
     // Rows count upwards in clip space and downwards in the picture.
-    let (w, h) = (OUTLINE_GRID[0u64].to_f32(), OUTLINE_GRID[1u64].to_f32())
+    let (w, h) = (grid[0u64].to_f32(), grid[1u64].to_f32())
     .Part([x[0u64].to_f32() / w, 1.0f32 - y[1u64].to_f32() / h, x[1u64].to_f32() / w, 1.0f32 - y[0u64].to_f32() / h])
 }
 
@@ -159,4 +165,35 @@ pub fn ball_cells(clip: pe_math.Mat4, ball: pe_math.Vec4, grid: [u64; 2]) -> Bal
         out[axis] = [first.to_u64(), end.to_u64()]
     }
     BallCells { across: out[0u64], up: out[1u64] }
+}
+
+/// Only the draws in between can change a complete copy made earlier in
+/// this pass. A partial copy or an unknown footprint starts over.
+fn glass_update(layers: [GlassLayer], i: u64) -> GlassArea {
+    let here: view GlassLayer = layers[i]
+    if i > 0u64 && here.frosted && here.area == .Whole {
+        let before: view GlassLayer = layers[i - 1u64]
+        if before.frosted && before.area == .Whole && before.painted is .Part(_) {
+            return before.painted
+        }
+    }
+    here.area
+}
+
+/// Project affected texels through the blur filter. Four source texels on
+/// either side cover the widest 2.6 texel ring with bilinear filtering.
+/// Round outwards for odd sizes and the last levels of the chain.
+fn glass_next(area: [u32; 4], size: [u32; 2]) -> ([u32; 4], [u32; 2]) {
+    let next = [0u32; 2]
+    let bounds = [0u32; 4]
+    for j in 0u64..2u64 {
+        let n = size[j]
+        let m = std.num.max(n / 2u32, 1u32)
+        next[j] = m
+        let first = area[j].saturating_sub(4u32) * m / n
+        let end = std.num.min(area[j] + area[j + 2u64] + 4u32, n)
+        bounds[j] = first
+        bounds[j + 2u64] = (end * m + n - 1u32) / n - first
+    }
+    (bounds, next)
 }
