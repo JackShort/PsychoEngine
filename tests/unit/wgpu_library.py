@@ -1,80 +1,237 @@
-"""scripts/wgpu.sh with a small library in place of wgpu: no path of this computer gets into it."""
+"""Cross-platform Dawn build tests (scripts/dawn_build.py & scripts/wgpu.sh): zero Rust, no local paths."""
+import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+import dawn_apple
+import dawn_build
+import native_libraries
 import release_env
 
-SH, CARGO = shutil.which("sh"), shutil.which("cargo")
-# As wgpu is: a crate below the home folder, with a function that says where it broke.
-CRATE = """#[cfg(not(all(first, second = "two words")))]
-compile_error!("the flags of the caller are missing");
-#[inline(never)]
-pub fn place() -> &'static str { file!() }
-"""
 NAME = "Jörg Doe".encode()
-LIBRARY = "#[unsafe(no_mangle)] pub extern \"C\" fn place() -> *const u8 { distant::place().as_ptr() }\n"
 
 
-@unittest.skipUnless(SH and CARGO, "needs sh and cargo")
-class Library(unittest.TestCase):
+def _make_dummy_dawn_archive(work_dir, target, archive_path):
+    """Compile a tiny valid static library and pack it into a Dawn-layout .tar.gz."""
+    entry = dawn_build.ARTIFACTS[target]
+    name = entry["name"]
+    family = dawn_build.platform_family(target)
+    staging = work_dir / "stage"
+    sdk = staging / name
+    (sdk / "include/webgpu").mkdir(parents=True)
+    (sdk / "include/src/tint").mkdir(parents=True)
+    (sdk / "lib").mkdir(parents=True)
+    (sdk / "include/webgpu/webgpu_cpp.h").write_text("// minimal synthetic header\n", encoding="utf-8")
+
+    stub_src = work_dir / "dawn_stub.cpp"
+    stub_src.write_text('extern "C" int dawn_stub_symbol() { return 42; }\n', encoding="utf-8")
+    lib_path = sdk / entry["dawn_lib"]
+
+    if family == "windows":
+        cl, lib_exe, vc_env = dawn_build.discover_msvc()
+        obj = work_dir / "dawn_stub.obj"
+        subprocess.run(
+            [cl, "/nologo", "/c", "/std:c++20", "/O2", "/MD", "/GR-",
+             "/experimental:deterministic", f"/pathmap:{work_dir}=/stub",
+             f"/Fo{obj.name}", stub_src.name],
+            cwd=work_dir, env=vc_env, check=True, stdout=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            [lib_exe, "/nologo", "/Brepro", f"/OUT:{lib_path}", obj.name],
+            cwd=work_dir, env=vc_env, check=True, stdout=subprocess.DEVNULL,
+        )
+    elif family == "macos":
+        obj = work_dir / "dawn_stub.o"
+        subprocess.run(
+            ["xcrun", "clang++", "-std=c++20", "-arch", entry["arch"],
+             f"-ffile-prefix-map={work_dir}=/stub", "-c", str(stub_src), "-o", str(obj)],
+            check=True,
+        )
+        subprocess.run(
+            ["xcrun", "libtool", "-static", "-no_warning_for_no_symbols", str(obj), "-o", str(lib_path)],
+            check=True, env={**os.environ, "ZERO_AR_DATE": "1"},
+        )
+    else:
+        cxx, ar = dawn_build.discover_linux_toolchain()
+        obj = work_dir / "dawn_stub.o"
+        subprocess.run(
+            [cxx, "-std=c++20", "-fPIC", f"-ffile-prefix-map={work_dir}=/stub",
+             "-c", str(stub_src), "-o", str(obj)],
+            check=True,
+        )
+        subprocess.run(
+            [ar, "rcs", str(lib_path), str(obj)],
+            check=True, env={**os.environ, "ZERO_AR_DATE": "1"},
+        )
+
+    with tarfile.open(archive_path, "w:gz") as box:
+        box.add(sdk, arcname=name)
+    return hashlib.sha256(archive_path.read_bytes()).hexdigest()
+
+
+class DawnBuildMetadata(unittest.TestCase):
+    def test_all_platforms_pinned_with_valid_sha256(self):
+        self.assertEqual(
+            set(dawn_build.ARTIFACTS.keys()),
+            {"macos-arm64", "macos-x64", "linux-x64", "windows-x64"},
+        )
+        for target, entry in dawn_build.ARTIFACTS.items():
+            self.assertIn(dawn_build.REVISION, entry["name"], target)
+            self.assertIn(dawn_build.RELEASE, entry["url"], target)
+            self.assertRegex(entry["sha256"], r"^[0-9a-f]{64}$", target)
+            expected_out = "pe_wgpu.lib" if target.startswith("windows") else "libpe_wgpu.a"
+            self.assertEqual(entry["output"], expected_out, target)
+        # dawn_apple remains a compatible macos-arm64 wrapper.
+        self.assertEqual(dawn_apple.ARTIFACT, dawn_build.ARTIFACTS["macos-arm64"])
+        self.assertEqual(dawn_apple.REVISION, dawn_build.REVISION)
+
+    def test_sources_for_selects_only_target_platform_shim(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td)
+            for name in (
+                "device.cpp", "commands.cpp", "objects.cpp", "pipelines.cpp",
+                "submission.cpp", "timestamps.cpp", "wgsl.cpp",
+                "surface_apple.mm", "surface_win32.cpp", "surface_linux.cpp",
+            ):
+                (src / name).write_text("// stub\n", encoding="utf-8")
+
+            expected_shared = [
+                "commands.cpp", "device.cpp", "objects.cpp", "pipelines.cpp",
+                "submission.cpp", "timestamps.cpp", "wgsl.cpp",
+            ]
+            for target, shim in (
+                ("macos-arm64", "surface_apple.mm"),
+                ("macos-x64", "surface_apple.mm"),
+                ("windows-x64", "surface_win32.cpp"),
+                ("linux-x64", "surface_linux.cpp"),
+            ):
+                picked = [p.name for p in dawn_build.sources_for(target, source=src)]
+                self.assertEqual(picked, [*expected_shared, shim], target)
+
+    def test_platform_headers_verified_and_tamper_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            includes = base / "sdk-include"
+            includes.mkdir()
+            source = base / "src"
+            dst = source / "include/dawn/platform"
+            dst.mkdir(parents=True)
+            for name in dawn_build.PLATFORM_HEADERS:
+                shutil.copyfile(ROOT / "ffi/wgpu/dawn/include/dawn/platform" / name, dst / name)
+            dawn_build.platform_headers(includes, source=source)
+
+            tampered = dst / "DawnPlatform.h"
+            tampered.write_bytes(tampered.read_bytes() + b"\n// tampered\n")
+            with self.assertRaisesRegex(ValueError, "does not match the Dawn platform API"):
+                dawn_build.platform_headers(includes, source=source)
+
+    def test_kit_rejects_mismatched_archive_hash(self):
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "bad.tar.gz"
+            bad.write_bytes(b"not-a-real-dawn-archive")
+            with patch.dict(os.environ, {"PSYCHOENGINE_DAWN_ARCHIVE": str(bad)}):
+                with self.assertRaisesRegex(ValueError, "does not match"):
+                    dawn_build.kit("windows-x64")
+
+    def test_zero_cargo_or_rust_in_wgpu_scripts(self):
+        self.assertFalse((ROOT / "ffi/wgpu/native").exists())
+        self.assertFalse((ROOT / "scripts/wgpu_notices.py").exists())
+        for rel in ("scripts/wgpu.sh", "scripts/dawn_build.py", "scripts/dawn_apple.py"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn("ffi/wgpu/native", text, rel)
+            self.assertIsNone(re.search(r"\bcargo\b", text, re.I), rel)
+            self.assertNotIn("Cargo.toml", text, rel)
+
+
+class DawnBuildLocalPathScrubbing(unittest.TestCase):
     def setUp(self):
+        self.target = native_libraries.here()
+        if self.target not in dawn_build.ARTIFACTS:
+            self.skipTest(f"No Dawn toolchain configured for host {self.target}")
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        # Not resolved: on macOS the path of a temporary folder leads through a link.
-        self.home = Path(temp.name) / os.fsdecode(NAME)
+        self.base = Path(temp.name)
+        self.home = self.base / os.fsdecode(NAME)
         self.root = self.home / "my games" / "engine"
-        self.crate = self.home / "crates" / "distant"
-        library = self.root / "ffi/wgpu/native"
-        for folder, name, more, code in (
-            (self.crate, "distant", "", CRATE),
-            (library, "pe_wgpu", f"[workspace]\n[lib]\ncrate-type=['staticlib']\n[dependencies]\ndistant={{path='{self.crate.as_posix()}'}}\n", LIBRARY),
-        ):
-            (folder / "src").mkdir(parents=True)
-            (folder / "src/lib.rs").write_text(code)
-            (folder / "Cargo.toml").write_text(f"[package]\nname='{name}'\nversion='0.0.0'\nedition='2024'\n{more}", encoding="utf-8")
-        (self.root / "scripts").mkdir()
-        shutil.copy(ROOT / "scripts/wgpu.sh", self.root / "scripts")
-        real = Path.home()
-        # The build turns to the made-up home, cargo stays where it is installed.
-        self.env = {k: v for k, v in os.environ.items() if k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET")}
-        self.env |= dict(HOME=str(self.home), CARGO_NET_OFFLINE="true",
-                         CARGO_HOME=os.environ.get("CARGO_HOME", str(real / ".cargo")), RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(real / ".rustup")))
+        self.source = self.root / "ffi/wgpu/dawn"
+        self.output_dir = self.root / "ffi/wgpu/lib"
+        (self.source / "include/dawn/platform").mkdir(parents=True)
+        for name in dawn_build.PLATFORM_HEADERS:
+            shutil.copyfile(
+                ROOT / "ffi/wgpu/dawn/include/dawn/platform" / name,
+                self.source / "include/dawn/platform" / name,
+            )
+        family = dawn_build.platform_family(self.target)
+        shim = dawn_build.SURFACE_SHIM[family]
+        (self.source / "device.cpp").write_text(
+            '#include "webgpu/webgpu_cpp.h"\n'
+            'extern "C" const char* pe_test_place() { return __FILE__; }\n',
+            encoding="utf-8",
+        )
+        (self.source / shim).write_text(
+            'extern "C" int pe_test_surface() { return 1; }\n',
+            encoding="utf-8",
+        )
+        archive_work = self.base / "archive-build"
+        archive_work.mkdir()
+        self.archive = self.base / "dawn-synthetic.tar.gz"
+        sha = _make_dummy_dawn_archive(archive_work, self.target, self.archive)
+        self.artifact = {**dawn_build.ARTIFACTS[self.target], "sha256": sha}
+
+    def test_compiled_library_scrubs_checkout_and_home_paths(self):
+        env_patch = {
+            "PSYCHOENGINE_DAWN_ARCHIVE": str(self.archive),
+            "HOME": str(self.home),
+        }
         if os.name == "nt":
-            self.env["USERPROFILE"] = str(self.home)
-        subprocess.run([CARGO, "generate-lockfile", "--manifest-path", str(library / "Cargo.toml")], env=self.env, check=True, capture_output=True)
+            env_patch["USERPROFILE"] = str(self.home)
+        with patch.dict(os.environ, env_patch):
+            out = dawn_build.build(
+                self.target,
+                root=self.root,
+                source=self.source,
+                output_dir=self.output_dir,
+                artifact=self.artifact,
+            )
+        self.assertTrue(out.is_file())
+        data = out.read_bytes()
+        self.assertNotIn(NAME, data)
+        self.assertNotIn(NAME.lower(), data.lower())
+        self.assertRegex(data, rb"/psychoengine[/\\]ffi[/\\]wgpu[/\\]dawn[/\\]device\.cpp")
 
-    def build(self, **env):
-        done = subprocess.run([SH, "scripts/wgpu.sh"], cwd=self.root, env=self.env | env, capture_output=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
-        made = [p for name in ("libpe_wgpu.a", "pe_wgpu.lib") if (p := self.root / "ffi/wgpu/lib" / name).exists()]
-        return done.returncode, done.stderr, made[0].read_bytes() if made else None
-
-    def test_the_library_says_user_and_not_who(self):
-        both = "\x1f".join(("--cfg=first", '--cfg=second="two words"'))
-        code, said, made = self.build(CARGO_ENCODED_RUSTFLAGS=both)
-        self.assertEqual(code, 0, said)
-        self.assertNotIn(NAME, made)
-        self.assertRegex(made, rb"/user[/\\]crates[/\\]distant[/\\]src[/\\]lib\.rs")
-
-    def test_flags_that_somebody_has_set_still_count(self):
-        self.assertIn("the flags of the caller are missing", self.build()[1])
-        (self.crate / "src/lib.rs").write_text(CRATE.replace('all(first, second = "two words")', "all(first, second)"))
-        code, said, made = self.build(RUSTFLAGS=" --cfg first  --cfg second ")
-        self.assertEqual(code, 0, said)
-        self.assertNotIn(NAME, made)
-
-    def test_a_library_with_the_home_folder_is_refused(self):
-        for home in {str(self.home), self.home.as_posix()}:
-            (self.crate / "src/lib.rs").write_text(f"pub fn place() -> &'static str {{ r\"{home}/crates\" }}\n", encoding="utf-8")
-            code, said, made = self.build()
-            self.assertEqual((code, made), (1, None), said)
-            self.assertIn("holds a path of this computer", said)
+    def test_library_embedding_home_path_is_refused(self):
+        leaked = self.home.as_posix() + "/leaked_secret"
+        (self.source / "device.cpp").write_text(
+            f'extern "C" const char* pe_test_leak() {{ return "{leaked}"; }}\n',
+            encoding="utf-8",
+        )
+        env_patch = {
+            "PSYCHOENGINE_DAWN_ARCHIVE": str(self.archive),
+            "HOME": str(self.home),
+        }
+        if os.name == "nt":
+            env_patch["USERPROFILE"] = str(self.home)
+        with patch.dict(os.environ, env_patch):
+            with self.assertRaisesRegex(ValueError, "embeds a local machine path"):
+                dawn_build.build(
+                    self.target,
+                    root=self.root,
+                    source=self.source,
+                    output_dir=self.output_dir,
+                    artifact=self.artifact,
+                )
+        expected = self.output_dir / self.artifact["output"]
+        self.assertFalse(expected.exists())
 
 
 class Player(unittest.TestCase):
