@@ -209,7 +209,13 @@ test "preview-worker opens request files and renders real GPU PNGs that change w
                 width: 240u32, height: 135u32, window_size: usual_window_size()
                 window_mode: .Windowed, mistake: .None
             }
-            let summary = run_authoring_vertical_slice(cli)?
+            let summary = match run_authoring_vertical_slice(cli) {
+                .Ok(output) => move output
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("preview failed for ${req_json}: ${err}")
+                    return .Err(err)
+                }
+            }
             let png = std.sys.Fs.read("${wdir}/image.png") catch { _ => return .Err("missing image.png") }
             let resp = std.sys.Fs.read_text("${wdir}/preview_response.json") catch { _ => return .Err("missing response") }
             .Ok((move summary, move png, resp))
@@ -246,7 +252,8 @@ test "preview-worker opens request files and renders real GPU PNGs that change w
         std.sys.Fs.make_dir_all("${fall_proj}/scripts") catch { _ => { assert false; return } }
         let fg_game = std.sys.Fs.read_text("tests/fixtures/first-game/game.json") catch { _ => { assert false; return } }
         std.sys.Fs.write("${fall_proj}/game.json", std.bytes.of_str(fg_game)) catch { _ => { assert false; return } }
-        std.sys.Fs.write("${fall_proj}/scripts/game.venom", std.bytes.of_str("rules")) catch { _ => { assert false; return } }
+        let fg_rules = std.sys.Fs.read("tests/fixtures/first-game/scripts/game.venom") catch { _ => { assert false; return } }
+        std.sys.Fs.write("${fall_proj}/scripts/game.venom", fg_rules) catch { _ => { assert false; return } }
         let fall_scene = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Camera\",\"components\":{\"Transform\":{\"translation\":[0,3,9]},\"Camera\":{\"target\":[0,2,0],\"fov\":50}}},{\"id\":\"crate\",\"name\":\"Crate\",\"components\":{\"Transform\":{\"translation\":[0,4,0]},\"Visual\":{\"kind\":\"box\",\"size\":[1.4,1.4,1.4],\"color\":\"#e04020\",\"roughness\":0.4},\"Body\":{\"kind\":\"dynamic\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.7,0.7,0.7]},\"mass\":1}}},{\"id\":\"floor\",\"name\":\"Floor\",\"components\":{\"Transform\":{\"translation\":[0,0.5,0]},\"Visual\":{\"kind\":\"box\",\"size\":[10,1,10],\"color\":\"#506070\",\"roughness\":0.8},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[5,0.5,5]}}}}]}"
         std.sys.Fs.write("${fall_proj}/scenes/main.scene.json", std.bytes.of_str(fall_scene)) catch { _ => { assert false; return } }
         let .Ok((_, png_fall0, _)) = run_req("{\"op\":\"capture\",\"project\":\"${fall_proj}\",\"tick\":0,\"resolution\":[240,135],\"jitter\":false,\"warmup\":1}") else {
@@ -2000,6 +2007,7 @@ pub fn step(_state: str, input: str) -> Result<str, str> {
         let end_s = std.json.encode<std.json.Value>(end_aud)
         assert end_s.contains("\"errors\":[]")
         assert end_s.contains("\"starts\":5") && end_s.contains("\"dropped\":0")
+        assert end_s.contains("\"stops\":1") && end_s.contains("\"pending\":0")
         assert end_s.contains("\"history\":[]") && end_s.contains("\"active\":[]")
 
         // Verify live `hum` obstruction telemetry at tick 278 (numeric check matching desktop_player.py:580-581).

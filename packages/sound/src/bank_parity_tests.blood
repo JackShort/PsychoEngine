@@ -609,3 +609,33 @@ test "live mixer binds spatial one-shots from a cooked IMA recording without a c
     }
     assert left > 0.001f64 && left > right
 }
+
+test "device graph inspection follows mixed voices and parameter ramps" {
+    let cfg = r#"{"parameters":{"speed":{"default":0.25,"min":0,"max":1,"smoothMs":20}},"graphs":{"wind":{"continuous":true,"bus":"ambient","gain":0.3,"fade":0.01,"nodes":[{"id":"tone","type":"oscillator","hz":{"parameter":"speed","scale":500,"bias":150}}]}}}"#
+    let .Ok(bank) = GraphBank.compile(cfg) else { assert false; return }
+    let mixer = Mixer.new(48000.0f64, 0.0f32)
+    let devices = Vec.new<DeviceBank>()
+    devices.push(DeviceBank.new(move bank))
+    mixer.stream.apply(.Install { ready: move devices })
+    mixer.stream.apply(.Start {
+        graph: "wind", instance: "outside", voice_name: "weather", bus: .Ambient
+        gain: 1.0f32, pitch: 1.0f32, priority: 1u8, range: 20.0f32
+        at: .Some([3.0f64, 1.0f64, 2.0f64]), velocity: [0.0f32; 3]
+        start_sample: 0u64, elapsed: 0u32
+    })
+    mixer.stream.apply(.SetParam { name: "speed", value: 1.0f32, at_sample: 0u64 })
+    assert mixer.stream.active_count() == 0u64
+    assert mixer.stream.parameter_value("speed") == .Some(0.25f32)
+    let frames = Vec.filled<f32>(2048u64, 0.0f32)
+    mixer.render(mut frames, 2u64)
+    assert mixer.stream.device[0u64].error.is_empty()
+    assert mixer.stream.parameter_value("speed") == .Some(1.0f32)
+    assert mixer.stream.parameter_value("missing") is .None
+    let active = mixer.stream.active_voices()
+    assert mixer.stream.active_count() == 1u64 && active.len() == 1u64
+    assert active[0u64].instance == "outside" && active[0u64].voice_name == "weather"
+    assert active[0u64].at == .Some([3.0f64, 1.0f64, 2.0f64])
+    mixer.stream.apply(.Stop { instance: "outside", at_sample: 1024u64 })
+    mixer.render(mut frames, 2u64)
+    assert mixer.stream.active_count() == 0u64 && mixer.stream.active_voices().is_empty()
+}

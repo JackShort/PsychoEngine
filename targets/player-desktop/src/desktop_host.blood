@@ -670,12 +670,22 @@ pub fn build_audio_inspect_json(speaker: SoundOutput, session: PlaySession) -> s
 
     let stream_starts: u64 = 0u64
     let stream_dropped: u64 = 0u64
-    let stream_peak: f64 = 0.0f64
+    let stream_peak = if speaker.here.is_empty() { 0.0f64 } else {
+        speaker.here[0u64].mixer.stream.peak.to_f64()
+    }
     let cont_active = Vec.new<std.json.Value>()
-    if !speaker.here.is_empty() {
+    // The installed bank owns the playing voices and all four acoustic lanes.
+    // Read it at inspection time, outside the sample loop.
+    let bank_state: Option<std.json.Value> = .None
+    if has_cont && !speaker.here.is_empty() && !speaker.here[0u64].mixer.stream.device.is_empty() {
+        let live = speaker.here[0u64].mixer.stream.device[0u64]
+        if (try std.json.Value.parse(live.stream.report_json(live.bank))) is .Ok(report) {
+            bank_state = .Some(move report)
+        }
+    }
+    if !speaker.here.is_empty() && bank_state is .None {
         stream_starts = speaker.here[0u64].mixer.stream.starts
         stream_dropped = speaker.here[0u64].mixer.stream.dropped
-        stream_peak = speaker.here[0u64].mixer.stream.peak.to_f64()
         let live_cont = speaker.here[0u64].mixer.stream.active_voices()
         for ci in 0u64..live_cont.len() {
             let cv = live_cont[ci]
@@ -690,7 +700,7 @@ pub fn build_audio_inspect_json(speaker: SoundOutput, session: PlaySession) -> s
             ]))
             cont_active.push(cvo.finish())
         }
-    } else {
+    } else if speaker.here.is_empty() {
         for ci in 0u64..c.active_spatial_voices.len() {
             let vid = c.active_spatial_voices[ci].0
             let og = 1.0f32
@@ -724,14 +734,20 @@ pub fn build_audio_inspect_json(speaker: SoundOutput, session: PlaySession) -> s
         go.push("history", interface.j_list(Vec.new<std.json.Value>()))
         go.push("active", interface.j_list(Vec.new<std.json.Value>()))
         if has_cont {
-            let st = std.json.object()
-            st.push("starts", interface.j_u64(stream_starts))
-            st.push("dropped", interface.j_u64(stream_dropped))
-            st.push("active", interface.j_list(cont_active))
+            let state = match move bank_state {
+                .Some(report) => move report
+                .None => {
+                    let st = std.json.object()
+                    st.push("starts", interface.j_u64(stream_starts))
+                    st.push("dropped", interface.j_u64(stream_dropped))
+                    st.push("active", interface.j_list(cont_active))
+                    st.finish()
+                }
+            }
             let cont = std.json.object()
             cont.push("ready", interface.j_bool(true))
             cont.push("late", interface.j_u64(0u64))
-            cont.push("state", st.finish())
+            cont.push("state", state)
             go.push("continuous", cont.finish())
         } else {
             go.push("continuous", .Null)
