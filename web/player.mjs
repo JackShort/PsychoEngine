@@ -1829,39 +1829,17 @@ export function createGpuDriver(device, options = {}) {
     return pendingReadbacks.length
   }
 
-  function discardPendingReadbacksFrom(startIndex, minId, maxId) {
-    if (pendingReadbacks.length <= startIndex) return
-    const head = pendingReadbacks.slice(0, startIndex)
-    const tail = pendingReadbacks.slice(startIndex).filter((r) => r.reqId < minId || r.reqId > maxId)
-    pendingReadbacks.length = 0
-    for (const r of head) pendingReadbacks.push(r)
-    for (const r of tail) pendingReadbacks.push(r)
-  }
-
-  function discardPendingReadbacks(exceptId = -1) {
-    if (pendingReadbacks.length === 0) return
-    if (exceptId < 0) { pendingReadbacks.length = 0; return }
-    const keep = pendingReadbacks.filter((r) => r.reqId === exceptId)
-    pendingReadbacks.length = 0
-    for (const r of keep) pendingReadbacks.push(r)
-  }
-
-  function discardPendingReadbacksInRange(minId, maxId) {
-    if (pendingReadbacks.length === 0) return
-    const keep = pendingReadbacks.filter((r) => r.reqId < minId || r.reqId > maxId)
-    pendingReadbacks.length = 0
-    for (const r of keep) pendingReadbacks.push(r)
-  }
-
   const inFlightPainterReadbacks = new Set()
 
-  function pumpPainterReadbacks(onResult) {
+  function pumpPainterReadbacks(onResult, first = Infinity, live = false) {
     if (closed || pendingReadbacks.length === 0) return
-    const keep = []
-    while (pendingReadbacks.length > 0) {
-      const req = pendingReadbacks.shift()
-      if (req.reqId >= 4096 || req.reqId === 28 || req.reqId === 0x55494c59 || req.reqId === HDR_REGION_READBACK_ID) {
-        keep.push(req)
+    let keep = 0
+    for (let i = 0; i < pendingReadbacks.length; ++i) {
+      const req = pendingReadbacks[i]
+      const route = e.pe_gpu_readback_route(req.reqId, i >= first, live)
+      if (route === 2) continue
+      if (route === 1) {
+        pendingReadbacks[keep++] = req
         continue
       }
       if (!req.buffer || typeof req.buffer.mapAsync !== 'function') {
@@ -1881,7 +1859,7 @@ export function createGpuDriver(device, options = {}) {
       })
       inFlightPainterReadbacks.add(p)
     }
-    for (const r of keep) pendingReadbacks.push(r)
+    pendingReadbacks.length = keep
   }
 
   async function waitPainterReadbacks() {
@@ -1935,9 +1913,6 @@ export function createGpuDriver(device, options = {}) {
     takeReadbackById,
     mapReadback,
     pendingReadbackCount,
-    discardPendingReadbacks,
-    discardPendingReadbacksInRange,
-    discardPendingReadbacksFrom,
     pumpPainterReadbacks,
     waitPainterReadbacks,
     getResource: (id) => resources.get(id),
@@ -2162,28 +2137,6 @@ function callOutF32(e, fnName, readPcmName, handle, extraArgs, initialLen = 2048
 // Clustered Geometry Residency, Software Diagnostics & Live Scene WebGPU Pass
 // ---------------------------------------------------------------------------
 
-function wasmBlake3Hex(bytes) {
-  const u8 = bytes instanceof Uint8Array ? bytes : (typeof bytes === 'string' ? getEncoder().encode(bytes) : new Uint8Array(bytes ?? 0))
-  const e = activeWasm?.exports
-  if (e && typeof e.pe_codec_blake3_hex === 'function') {
-    const out = allocBytes(e, 128, 16)
-    try {
-      const n = withU8(e, u8, (ptr, len) => guardWasmCall(() => e.pe_codec_blake3_hex(ptr, len, out.ptr, 128) >>> 0))
-      if (n > 0 && n <= 128) {
-        return decodePlayerText(new Uint8Array(e.memory.buffer, out.ptr, n))
-      }
-    } finally {
-      freeBytes(e, out.ptr, out.cap)
-    }
-  }
-  let h0 = 0x811c9dc5 >>> 0, h1 = 0x9e3779b9 >>> 0
-  for (let i = 0; i < u8.length; i++) {
-    h0 = Math.imul(h0 ^ u8[i], 0x01000193) >>> 0
-    h1 = Math.imul(h1 ^ ((u8[i] + i) & 255), 0x85ebca6b) >>> 0
-  }
-  return (h0.toString(16).padStart(8, '0') + h1.toString(16).padStart(8, '0')).repeat(4)
-}
-
 function unpadRows(raw, rowBytes, tightRow, height) {
   if (!raw || height <= 0 || tightRow <= 0) return new Uint8Array(0)
   if (rowBytes === tightRow && raw.byteLength === tightRow * height) return raw
@@ -2217,13 +2170,6 @@ function callOutU32(e, fnName, handle, extraArgs = [], initialLen = 128) {
   }
 }
 
-const UI_LAYER_READBACK_ID = 0x55494c59
-const HDR_REGION_READBACK_ID = 0x48445252
-const RESOLVED_SAMPLES_ID = 0x53414d50
-const LIVE_PICK_SIGHT_READBACK_ID = 0x5049434b
-const LIVE_PICK_VAL_READBACK_ID = 0x5049434c
-const DIAG_READBACK_MIN_ID = 4096
-const DIAG_READBACK_MAX_ID = 8191
 const AA_MODE_CODES = Object.freeze({ off: 0, fxaa: 1, taa: 2, tsr: 2 })
 
 export class Renderer {
@@ -2470,17 +2416,19 @@ export class Renderer {
   }
 
   _dimensions() {
-    const w = Math.max(1, this._info.width ?? 320)
-    const h = Math.max(1, this._info.height ?? 180)
-    const rw = Math.max(1, this._info.resolveWidth ?? w)
-    const rh = Math.max(1, this._info.resolveHeight ?? h)
-    const sc = Number.isFinite(this._info.scale) ? Math.max(0.1, Math.min(2, this._info.scale)) : 1
-    const iw = Math.max(1, Math.round(rw * sc))
-    const ih = Math.max(1, Math.round(rh * sc))
-    return [iw, ih, rw, rh]
+    if (!this._scenePainter) return this._stockReport().internal
+    return Array.from(gpuLayout(requireWasm().exports, 'pe_gpu_surface_size', [this._handle], 4))
   }
 
-  _pumpPainterReadbacks() {
+  _readbackIds() {
+    if (!this._tickets) {
+      const [cluster, ui, hdr, samples, sight, value] = gpuLayout(requireWasm().exports, 'pe_gpu_readback_ids', [], 6)
+      this._tickets = { cluster, ui, hdr, samples, sight, value }
+    }
+    return this._tickets
+  }
+
+  _pumpPainterReadbacks(first, live) {
     const e = activeWasm?.exports
     if (!e || typeof e.pe_gpu_hear !== 'function' || !this._handle) return
     const generation = this.cellGeneration
@@ -2489,7 +2437,7 @@ export class Renderer {
       // Its ring slots have the same numbers but different GPU buffers.
       if (!this._handle || this.cellGeneration !== generation) return
       this._hearPainterReadback(e, reqId, bytes)
-    })
+    }, first, live)
   }
 
   _hearPainterReadback(e, reqId, bytes) {
@@ -2585,13 +2533,8 @@ export class Renderer {
     this._frameNumber = nextFrame
     this._lastHeader = res.header
 
-    // Live-view modes copy diagnostic targets GPU-to-GPU; drop only unused staging readbacks pushed by THIS draw.
     this._liveView = !!res.live
-    if (this._liveView) {
-      this._driver.discardPendingReadbacksFrom(rbMark, DIAG_READBACK_MIN_ID, DIAG_READBACK_MAX_ID)
-    }
-    this._driver.discardPendingReadbacksFrom(rbMark, UI_LAYER_READBACK_ID, UI_LAYER_READBACK_ID)
-    this._pumpPainterReadbacks()
+    this._pumpPainterReadbacks(rbMark, this._liveView)
 
     this._lastDrawMs = typeof performance !== 'undefined' ? Math.max(0.01, performance.now() - t0) : 0.01
     return res
@@ -2908,7 +2851,7 @@ export class Renderer {
       const { exports: e } = requireWasm()
       await this._driver.waitPainterReadbacks()
       const size = this._filmCommand(op, row, rows)
-      const req = this._driver.takeReadbackById(HDR_REGION_READBACK_ID)
+      const req = this._driver.takeReadbackById(this._readbackIds().hdr)
       try {
         const raw = await this._driver.mapReadback(req)
         if (!raw || raw.byteLength !== size) throw new Error('incomplete film readback')
@@ -2961,8 +2904,8 @@ export class Renderer {
     if (offset && this._detailPacket !== bytes) {
       throw new Error(this._detailPacket ? 'stale or out-of-order detail upload' : 'no matching detail upload in this material set')
     }
-    const budget = 2 * 1024 * 1024
-    const window = data.subarray(offset, offset + budget + (offset ? 0 : 20))
+    const [first, end] = gpuLayout(e, 'pe_gpu_upload_window', [false, data.byteLength, offset], 2)
+    const window = data.subarray(first, end)
     const nextOff = withU8(e, window, (bp, bl) =>
       Number(guardWasmCall(() => e.pe_gpu_material_slice(
         this._handle, slot >>> 0, edge >>> 0, bp, bl, data.byteLength, offset, this._driver.headerPtr(), HEADER_WORDS,
@@ -2979,16 +2922,13 @@ export class Renderer {
   backgroundSlice(bytes, offset = 0) {
     const e = requireWasm().exports
     if (!this._scenePainter || !this._handle) throw new Error('background detail requires a resident Standard panorama')
-    // DMP1 has a four-byte magic, a 32-byte base digest and 4096 x 2048 RGBA pixels.
-    // Keep the decoded packet in JS and transfer at most 64 rows on each visit.
     const data = toU8(bytes)
-    const header = 36, row = 4096 * 4
-    if (data.byteLength !== header + 2048 * row) throw new Error('invalid background transfer length')
     offset >>>= 0
     if (offset && this._backgroundPacket !== bytes) {
       throw new Error(this._backgroundPacket ? 'stale or out-of-order background rows' : 'no pending background upload')
     }
-    const chunk = data.subarray(offset ? header + row * offset : 0, header + row * (offset + 64))
+    const [first, end] = gpuLayout(e, 'pe_gpu_upload_window', [true, data.byteLength, offset], 2)
+    const chunk = data.subarray(first, end)
     const next = withU8(e, chunk, (ptr, len) => Number(guardWasmCall(() => e.pe_gpu_background_slice(
       this._handle, ptr, len, data.byteLength, offset, this._device.limits.maxTextureDimension2D,
       this._driver.headerPtr(), HEADER_WORDS,
@@ -3053,48 +2993,24 @@ export class Renderer {
   }
 
   async clusterSnapshot(start = 0, limit = 4096) {
-    const from = Math.max(0, Number(start) | 0)
-    const lim = Math.max(0, Math.min(8192, Number(limit ?? 4096) | 0))
-    const e = activeWasm?.exports
-    if (this._scenePainter && e && this._handle) {
-      if (typeof e.pe_gpu_cluster_snapshot_prepare === 'function' && typeof e.pe_gpu_cluster_snapshot_decode === 'function') {
-        return this._enqueueReadback(async () => {
-          await this._driver.waitPainterReadbacks()
-          const hdrSlotPtr = this._driver.headerPtr()
-          const totalBytes = BigInt(guardWasmCall(() => e.pe_gpu_cluster_snapshot_prepare(this._handle, hdrSlotPtr, HEADER_WORDS)))
-          this._driver.replaySessionHeader(this._handle)
-          const rbReq = totalBytes > 0n ? this._driver.takeReadbackById(28) : null
-          try {
-            const rawBytes = rbReq ? ((await this._driver.mapReadback(rbReq)) ?? new Uint8Array(0)) : new Uint8Array(0)
-            const raw = withU8(e, rawBytes, (rp, rl) =>
-              callOutString(e, 'pe_gpu_cluster_snapshot_decode', 'pe_gpu_read_out', null, this._handle, [from >>> 0, lim >>> 0, rp, rl], 16384, false)
-            )
-            return raw || JSON.stringify({
-              domains: [], pages: [], clusters: [], count: 0, offset: from, omitted: 0,
-              frame: this._frameNumber, valid: true, errors: [], selected: 0, pageMisses: 0,
-              residentPageBytes: 0, geometryBufferBytes: 0, cutBufferBytes: 0,
-              proxies: { count: 0, digest: wasmBlake3Hex('[]') }, residency: null, conventional: {}, advice: { models: [] },
-            })
-          } finally {
-            if (typeof e.pe_gpu_cluster_snapshot_release === 'function') {
-              try {
-                this._driver.executeSessionFrame(this._handle, (h, ptr, words) => e.pe_gpu_cluster_snapshot_release(h, ptr, words))
-              } catch {}
-            }
-          }
-        })
+    const e = requireWasm().exports
+    const [from, count] = gpuLayout(e, 'pe_gpu_cluster_window', [Number(start), Number(limit ?? 4096)], 2)
+    if (!this._scenePainter) return readStringExport('pe_gpu_stock_clusters', [from, this._frameNumber])
+    return this._enqueueReadback(async () => {
+      const driver = this._driver
+      await driver.waitPainterReadbacks()
+      const size = guardWasmCall(() => e.pe_gpu_cluster_snapshot_prepare(this._handle, driver.headerPtr(), HEADER_WORDS))
+      driver.replaySessionHeader(this._handle)
+      try {
+        const req = size > 0n ? driver.takeReadbackById(this._readbackIds().cluster) : null
+        const bytes = req ? await driver.mapReadback(req) : null
+        const report = withU8(e, bytes ?? new Uint8Array(0), (p, n) =>
+          callOutString(e, 'pe_gpu_cluster_snapshot_decode', 'pe_gpu_read_out', null, this._handle, [from, count, p, n], 16384))
+        if (!report) throw Error('cluster audit unavailable')
+        return report
+      } finally {
+        if (this._handle) driver.executeSessionFrame(this._handle, (h, ptr, words) => e.pe_gpu_cluster_snapshot_release(h, ptr, words))
       }
-      if (typeof e.pe_gpu_cluster_snapshot === 'function') {
-        await this._driver.waitPainterReadbacks()
-        const raw = callOutString(e, 'pe_gpu_cluster_snapshot', 'pe_gpu_read_out', null, this._handle, [from >>> 0, lim >>> 0], 16384, false)
-        if (raw) return raw
-      }
-    }
-    return JSON.stringify({
-      domains: [], pages: [], clusters: [], count: 0, offset: from, omitted: 0,
-      frame: this._frameNumber, valid: true, errors: [], selected: 0, pageMisses: 0,
-      residentPageBytes: 0, geometryBufferBytes: 0, cutBufferBytes: 0,
-      proxies: { count: 0, digest: wasmBlake3Hex('[]') }, residency: null, conventional: {}, advice: { models: [] },
     })
   }
 
@@ -3176,7 +3092,7 @@ export class Renderer {
           byteLen = e.pe_gpu_region(h, mode, view, x, y, width ?? 0xffffffff, height ?? 0xffffffff, ptr, words) >>> 0
           return byteLen
         })
-        const raw = await driver.mapReadback(driver.takeReadbackById(HDR_REGION_READBACK_ID))
+        const raw = await driver.mapReadback(driver.takeReadbackById(this._readbackIds().hdr))
         if (raw?.byteLength !== byteLen) throw new Error('missing GPU readback for HDR region')
         if (mode === 2) {
           return withU8(e, raw, (ptr, len) => gpuLayout(e, 'pe_gpu_object_ids', [ptr, len / 4], len / 12))
@@ -3224,8 +3140,8 @@ export class Renderer {
       this._driver.executeSessionFrame(this._handle, (h, ptr, words) =>
         e.pe_gpu_live_pick_encode(h, gh, nu, nv, ptr, words)
       )
-      const sightReq = this._driver.takeReadbackById(LIVE_PICK_SIGHT_READBACK_ID)
-      const valReq = this._driver.takeReadbackById(LIVE_PICK_VAL_READBACK_ID)
+      const sightReq = this._driver.takeReadbackById(this._readbackIds().sight)
+      const valReq = this._driver.takeReadbackById(this._readbackIds().value)
       const sightBytes = (await this._driver.mapReadback(sightReq)) ?? new Uint8Array(0)
       const valBytes = (await this._driver.mapReadback(valReq)) ?? new Uint8Array(0)
       return withU8(e, sightBytes, (sp, sl) =>
@@ -3359,7 +3275,7 @@ export class Renderer {
         return !!ticket
       }))
       // Claim this request before another draw can consume the queued map.
-      const bytes = await driver.mapReadback(driver.takeReadbackById(RESOLVED_SAMPLES_ID))
+      const bytes = await driver.mapReadback(driver.takeReadbackById(this._readbackIds().samples))
       if (!bytes) throw new Error('missing resolved sample readback')
       const report = withU8(e, bytes, (p, n) => readStringExport('pe_gpu_samples_decode', [ticket, p, n]))
       if (!report) throw new Error('incomplete or non-finite HDR sample')
@@ -3791,7 +3707,7 @@ export class Renderer {
         freeBytes(e, slot.ptr, slot.cap)
       }
     }
-    const raw = await this._driver.flushReadbackById(UI_LAYER_READBACK_ID)
+    const raw = await this._driver.flushReadbackById(this._readbackIds().ui)
     if (!raw || raw.byteLength < pitch * height) throw new Error('no interface layer drawn')
     const out = new Uint8Array(width * height * 4)
     const rowBytes = width * 4
@@ -3829,16 +3745,12 @@ export class Renderer {
   }
 
   viewLayout() {
-    const e = activeWasm?.exports
-    if (this._scenePainter && this._handle && e?.pe_gpu_view_layout) {
-      const layout = callOutString(e, 'pe_gpu_view_layout', 'pe_gpu_read_out', null, this._handle, [], 1024)
-      if (layout) return layout
+    const e = requireWasm().exports
+    if (this._scenePainter) {
+      return callOutString(e, 'pe_gpu_view_layout', 'pe_gpu_read_out', null, this._handle, [], 1024)
     }
-    const display = [this._info.width, this._info.height]
-    return JSON.stringify({
-      split: false, display,
-      views: [{ port: [0, 0, ...display], internal: this._dimensions(), generation: this._frameNumber }],
-    })
+    const { display, internal } = this._stockReport()
+    return readStringExport('pe_gpu_stock_layout', [...display, ...internal, this._frameNumber])
   }
 
   _emptyArt1Foundation() {
