@@ -1117,6 +1117,7 @@ priv struct PwePreparedScene {
     proj_stage: world.Project
     sim_state_opt: Option<world.SimState>
     fluids: Option<pe_fluids.FluidsState> = .None
+    debris: pe_destruction.DebrisFrame = pe_destruction.DebrisFrame {}
     library: world.MaterialLibrary
     raw_texts: PweRawTexts
 }
@@ -2768,6 +2769,7 @@ priv fn pwe_prepare_scene(
     let sim_state_opt: Option<world.SimState> = .None
     let fluids: Option<pe_fluids.FluidsState> = .None
     let pieces = pe_render.PieceSamples {}
+    let debris = pe_destruction.DebrisFrame {}
     lead.close()
     match PweRun.open(proj, seed, req, commands_opt, if has_v1_seqs { 0u32 } else { tick }) {
         .Ok(run) => {
@@ -2856,6 +2858,7 @@ priv fn pwe_prepare_scene(
             }
             fluids = run.fluid_frame()
             pieces = run.fractures(proj_stage, alpha)
+            debris = run.debris_frame()
             if !applied_v1_cutscene {
                 sim_state_opt = .Some(run.state().clone_state())
             }
@@ -2989,6 +2992,7 @@ priv fn pwe_prepare_scene(
         proj_stage: move proj_stage
         sim_state_opt: move sim_state_opt
         fluids: move fluids
+        debris: move debris
         library: move library
         raw_texts: move raw_texts
     })
@@ -3471,21 +3475,27 @@ fn preview_scene_manifest(
     .Ok(art.PackManifest.of_files(move files))
 }
 
-priv fn pwe_draw_with_fluids(
+priv fn pwe_draw_with_effects(
     mut scene: pe_stage.RunningScene, mut k: pe_render.Keeper, a: world.Arcade,
     prep: PwePreparedScene, mut fluids: pe_fluids.FluidsPresentation, mut lead: PweFluidLead,
+    mut debris: pe_destruction.DestructionPresentation,
 ) -> Result<gpu.Fence, str> {
     if prep.fluids is .Some(sim) {
         let before = lead.before(k)
         fluids.prepare(mut k, scene.painter, scene.picture, sim, prep.alpha)?
         lead.include(k, before)
-        let sent = scene.draw_with_stages(mut k, a, prep.alpha, { stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder =>
-            fluids.encode(stage, ctx, mut e)
-        })?
-        fluids.check()?
-        return .Ok(sent)
     }
-    scene.draw(mut k, a, prep.alpha)
+    debris.prepare(mut k, scene.painter, scene.picture, prep.debris.tick, prep.debris.packets.view_of(), prep.alpha, scene.options.binding)?
+    let wet = prep.fluids is .Some(_)
+    if !wet && !debris.active { return scene.draw(mut k, a, prep.alpha) }
+    let sent = scene.draw_with_stages(mut k, a, prep.alpha,
+        { stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+            if wet { fluids.encode(stage, ctx, mut e) }
+            debris.encode(stage, ctx, mut e, mut d)
+        })?
+    if wet { fluids.check()? }
+    debris.check()?
+    .Ok(sent)
 }
 
 priv fn pwe_render_stage_views_once(
@@ -3561,6 +3571,7 @@ priv fn pwe_render_stage_views_once(
     let ctx = b.wgpu_ctx
     let detailed = if prep.fluids is .Some(sim) { sim.has_detail_active } else { false }
     let fluids = lead.start_picture(ctx, mut keeper, detailed)
+    let debris = pe_destruction.DestructionPresentation {}
     defer { if lead.saved.is_empty() { pe.ffi.wgpu.WgpuRaw.clear_resources(ctx) } }
     let shoreline = pe_stock.DesktopPluginSet.static_water(pack.project)
     pack.terrain_in_water(prep.picture.tier.is_compact(), move shoreline)
@@ -3742,12 +3753,12 @@ priv fn pwe_render_stage_views_once(
         }
         let warm = StillWarmup {}
         while warm.more(still.warmup) {
-            let _ = pwe_draw_with_fluids(mut rs, mut keeper, a, prep, mut fluids, mut lead)?
+            let _ = pwe_draw_with_effects(mut rs, mut keeper, a, prep, mut fluids, mut lead, mut debris)?
             let _ = pwe_sent_and_heard(ctx, mut keeper, mut rs)?
             warm.heard(rs.painter.detail_settling())
         }
         rs.options.read = true
-        let _ = pwe_draw_with_fluids(mut rs, mut keeper, a, prep, mut fluids, mut lead)?
+        let _ = pwe_draw_with_effects(mut rs, mut keeper, a, prep, mut fluids, mut lead, mut debris)?
         let report = pwe_sent_and_heard(ctx, mut keeper, mut rs)?
         rs.options.read = false
         let rgba = picture_rows(ctx, size)?

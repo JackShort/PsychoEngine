@@ -1,10 +1,63 @@
 namespace pe_player_desktop
 
-/// Presentation state belongs to the graphics device, independent of cloned
-/// gameplay snapshots. A level transition starts a new solver history.
+/// Device-owned presentation persists across game ticks. The custom player
+/// builder removes each optional plugin block absent from its manifest.
 struct DesktopEffects {
     restart: bool = true
+    active: bool = false
+    // #if pe-fluids
     fluids: pe_fluids.FluidsPresentation = pe_fluids.FluidsPresentation {}
+    wet: bool = false
+    // #endif pe-fluids
+    // #if pe-destruction
+    debris: pe_destruction.DestructionPresentation = pe_destruction.DestructionPresentation {}
+    // #endif pe-destruction
+}
+
+fn DesktopEffects.prepare(
+    mut e: DesktopEffects, mut k: pe_render.Keeper, painter: pe_render.Painter, picture: pe_render.Picture,
+    plugins: Option<view pe_stock.DesktopPluginSet>, alpha: f32, binding: u64,
+) -> Result<(), str> {
+    e.active = false
+    // #if pe-fluids
+    e.wet = false
+    if plugins is .Some(set) && desktop_visible_fluids(set) is .Some(sim) {
+        e.fluids.prepare(mut k, painter, picture, sim, alpha, e.restart)?
+        e.active = true
+        e.wet = true
+    }
+    e.restart = !e.wet
+    // #endif pe-fluids
+    // #if pe-destruction
+    e.debris.active = false
+    if plugins is .Some(set) && desktop_visible_debris(set) is .Some(game) {
+        e.debris.prepare(mut k, painter, picture, game.tick, game.debris_packets.view_of(), alpha, binding)?
+        e.active = true
+    }
+    // #endif pe-destruction
+    .Ok(())
+}
+
+fn DesktopEffects.encode(
+    mut e: DesktopEffects, stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx,
+    mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice,
+) {
+    // #if pe-fluids
+    if e.wet { e.fluids.encode(stage, ctx, mut enc) }
+    // #endif pe-fluids
+    // #if pe-destruction
+    e.debris.encode(stage, ctx, mut enc, mut d)
+    // #endif pe-destruction
+}
+
+fn DesktopEffects.check(e: DesktopEffects) -> Result<(), str> {
+    // #if pe-fluids
+    if e.wet { e.fluids.check()? }
+    // #endif pe-fluids
+    // #if pe-destruction
+    if e.debris.active { e.debris.check()? }
+    // #endif pe-destruction
+    .Ok(())
 }
 
 fn DesktopEffects.draw_stage(
@@ -12,38 +65,31 @@ fn DesktopEffects.draw_stage(
     a: world.Arcade, alpha: f32, camera: world.Lens, chosen: bool, reduced: bool,
     plugins: Option<view pe_stock.DesktopPluginSet>,
 ) -> Result<gpu.Fence, str> {
-    if plugins is .Some(set) && desktop_visible_fluids(set) is .Some(sim) {
-        e.fluids.prepare(mut k, stage.painter, stage.picture, sim, alpha, e.restart)?
-        let sent = stage.draw_with_stages(mut k, a, alpha,
-            { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder =>
-                e.fluids.encode(point, ctx, mut enc)
-            }, .Some(camera), chosen, reduced)?
-        e.fluids.check()?
-        e.restart = false
-        return .Ok(sent)
-    }
-    e.restart = true
-    stage.draw_lens(mut k, a, alpha, .Some(camera), chosen, reduced)
+    e.prepare(mut k, stage.painter, stage.picture, plugins, alpha, stage.options.binding)?
+    if !e.active { return stage.draw_lens(mut k, a, alpha, .Some(camera), chosen, reduced) }
+    let sent = stage.draw_with_stages(mut k, a, alpha,
+        { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+            e.encode(point, ctx, mut enc, mut d)
+        }, .Some(camera), chosen, reduced)?
+    e.check()?
+    .Ok(sent)
 }
 
 fn DesktopEffects.draw_picture(
     mut e: DesktopEffects, mut painter: pe_render.Painter, mut k: pe_render.Keeper,
     picture: pe_render.Picture, onset: pe_render.Onset, alpha: f32, plugins: Option<view pe_stock.DesktopPluginSet>,
 ) -> Result<gpu.Fence, str> {
-    if plugins is .Some(set) && desktop_visible_fluids(set) is .Some(sim) {
-        e.fluids.prepare(mut k, painter, picture, sim, alpha, e.restart)?
-        let sent = painter.next_with_stages(mut k, picture, onset,
-            { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder =>
-                e.fluids.encode(point, ctx, mut enc)
-            })?
-        e.fluids.check()?
-        e.restart = false
-        return .Ok(sent)
-    }
-    e.restart = true
-    painter.next(mut k, picture, onset)
+    e.prepare(mut k, painter, picture, plugins, alpha, 134217728u64)?
+    if !e.active { return painter.next(mut k, picture, onset) }
+    let sent = painter.next_with_stages(mut k, picture, onset,
+        { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+            e.encode(point, ctx, mut enc, mut d)
+        })?
+    e.check()?
+    .Ok(sent)
 }
 
+// #if pe-fluids
 fn desktop_visible_fluids(plugins: pe_stock.DesktopPluginSet) -> Option<view pe_fluids.FluidsState> {
     if !plugins.slots.is_empty() && plugins.slots[0u64].fluids is .Some(sim) {
         if sim.fluids.has_detail_active || sim.fluids.has_coarse_visible {
@@ -52,3 +98,13 @@ fn desktop_visible_fluids(plugins: pe_stock.DesktopPluginSet) -> Option<view pe_
     }
     .None
 }
+// #endif pe-fluids
+
+// #if pe-destruction
+fn desktop_visible_debris(plugins: pe_stock.DesktopPluginSet) -> Option<view pe_destruction.DestructionState> {
+    if !plugins.slots.is_empty() && plugins.slots[0u64].destruction is .Some(sim) {
+        if !sim.game.debris_packets.is_empty() { return .Some(sim.game) }
+    }
+    .None
+}
+// #endif pe-destruction

@@ -37,12 +37,12 @@ def bare(text):
     return "".join(out)
 
 
-def written():
+def written(folders=FOLDERS, namespace="pe_render"):
     parts = ["/// The shaders of the renderer without their comments. `scripts/shader_texts.py` writes this\n"
              "/// file from the `.wgsl` files. Change those, then run it.\n"
-             "namespace pe_render\n"]
+             f"namespace {namespace}\n"]
     names = []
-    for prefix, folder in FOLDERS:
+    for prefix, folder in folders:
         for path in sorted((ROOT / folder).glob("*.wgsl")):
             name = "WGSL_" + prefix + path.stem.replace("-", "_").upper()
             text = bare(path.read_text(encoding="utf-8"))
@@ -56,9 +56,14 @@ def written():
 
 
 if __name__ == "__main__":
-    text = written()
-    if "--check" in sys.argv[1:]:
-        if not OUT.exists() or OUT.read_text(encoding="utf-8") != text:
-            sys.exit(f"{OUT.relative_to(ROOT)} is old: run python3 scripts/shader_texts.py")
-    else:
-        OUT.write_bytes(text.encode("utf-8"))
+    files = [(OUT, written())]
+    for plugin in ("destruction",):
+        folder = ROOT / "plugins" / plugin
+        files.append((folder / "src/shader_files.blood",
+                      written((("", f"plugins/{plugin}/shaders"),), f"pe_{plugin}")))
+    for out, text in files:
+        if "--check" in sys.argv[1:]:
+            if not out.exists() or out.read_text(encoding="utf-8") != text:
+                sys.exit(f"{out.relative_to(ROOT)} is old: run python3 scripts/shader_texts.py")
+        else:
+            out.write_bytes(text.encode("utf-8"))

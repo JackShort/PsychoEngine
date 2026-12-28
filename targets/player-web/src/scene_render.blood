@@ -723,6 +723,7 @@ priv fn WebPresentBlit.rebind_picture(mut b: WebPresentBlit, mut k: pe_render.Ke
 
 /// Complete real-GPU browser scene renderer backed by `pe_stage.RunningScene` + `pe_render.Painter`.
 pub struct WebScenePainter {
+    effects: WebEffects = WebEffects {}
     pub survey: pe_render.SubjectSurvey = pe_render.SubjectSurvey {}
     pub film_shadows: u32 = 0u32
     pub film_max_side: u32 = 0u32
@@ -2019,18 +2020,19 @@ pub fn WebScenePainter.draw_frame(
     )
 
     if offline || primary.active() || focus != 0.0f32 || (probe_override is .Some(_) && probe_override != base_lens.probe_target) { cam_matches_game = false }
+    sp.effects.prepare(mut sp.keeper, sp.running.view_of()[0u64], game.run.plugins, alpha)?
     if settle_ovr {
         let fresh_scene = sp.scene_frames == 0u32 && !sp.settled_any
         let can_use_stage_settle = cam_matches_game && (!clear_gi_ovr || fresh_scene) && (!cut_ovr || !sp.settled_any)
         let rsl = sp.running.view_of_mut()
         if can_use_stage_settle {
             rsl[0u64].ticks = game.run.state.tick
-            let _ = rsl[0u64].settle(mut sp.keeper, game.run.state.play)?
+            sp.effects.camera(mut rsl[0u64], mut sp.keeper, game.run.state.play, alpha, true)?
             sp.running_fresh = true
         } else {
             let is_cut = cut_ovr || fresh_scene
             running_draw_custom_cam(
-                mut rsl[0u64], mut sp.keeper, game.run.state.play, weather,
+                mut sp.effects, mut rsl[0u64], mut sp.keeper, game.run.state.play, weather,
                 eye_ovr ?? base_eye,
                 target_ovr ?? base_target,
                 fov_ovr ?? base_lens.fov,
@@ -2059,7 +2061,7 @@ pub fn WebScenePainter.draw_frame(
     if can_use_stage_draw {
         let rsl = sp.running.view_of_mut()
         rsl[0u64].ticks = game.run.state.tick
-        let _ = rsl[0u64].draw_single(mut sp.keeper, game.run.state.play, alpha)?
+        sp.effects.camera(mut rsl[0u64], mut sp.keeper, game.run.state.play, alpha, false)?
         if !rsl[0u64].painter.scene.is_empty() && !rsl[0u64].painter.scene[0u64].living.is_empty() {
             rsl[0u64].painter.diag_apply_animation_morphs(game.run.state.play.poses, cut_ovr)
         }
@@ -2067,7 +2069,7 @@ pub fn WebScenePainter.draw_frame(
         let is_cut = cut_ovr || sp.scene_frames == 0u32
         let rsl = sp.running.view_of_mut()
         running_draw_custom_cam(
-            mut rsl[0u64], mut sp.keeper, game.run.state.play, weather,
+            mut sp.effects, mut rsl[0u64], mut sp.keeper, game.run.state.play, weather,
             eye_ovr ?? base_eye,
             target_ovr ?? base_target,
             fov_ovr ?? base_lens.fov,
@@ -2111,6 +2113,7 @@ pub fn WebScenePainter.draw_frame(
 }
 
 priv fn running_draw_custom_cam(
+    mut effects: WebEffects,
     mut rs: pe_stage.RunningScene,
     mut keeper: pe_render.Keeper,
     arcade: world.Arcade,
@@ -2135,11 +2138,15 @@ priv fn running_draw_custom_cam(
     rs.picture.lens.roll = roll_rad
     rs.picture.lens.seconds = seconds
     if rs.picture.lens.film is .Some(shot) { shot.apply(mut rs.picture.lens)? }
-    let _ = rs.draw_resolved(
+    let _ = rs.resolve_with_stages(
         mut keeper, arcade, alpha, is_cut,
         pe_render.Onset { cut: is_cut, relight: clear_gi, jitter: want_jitter, read: false, unseen },
         views, display,
+        { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+            effects.encode(point, ctx, mut e, mut d)
+        },
     )?
+    effects.check()?
     if !rs.painter.scene.is_empty() && !rs.painter.scene[0u64].living.is_empty() {
         rs.painter.diag_apply_animation_morphs(arcade.poses, is_cut)
     }

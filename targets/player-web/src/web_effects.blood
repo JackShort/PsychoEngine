@@ -1,0 +1,72 @@
+namespace pe_player_web
+
+/// GPU state belongs to the current scene. The game can advance, seek and
+/// restore independently, without putting GPU resources into its snapshots.
+struct WebEffects {
+    // #if pe-fluids
+    fluids: pe_fluids.FluidsPresentation = pe_fluids.FluidsPresentation {}
+    wet: bool = false
+    // #endif pe-fluids
+    // #if pe-destruction
+    debris: pe_destruction.DestructionPresentation = pe_destruction.DestructionPresentation {}
+    // #endif pe-destruction
+    ready: bool = false
+}
+
+fn WebEffects.prepare(
+    mut fx: WebEffects, mut k: pe_render.Keeper, rs: pe_stage.RunningScene, plugins: WebPluginSet, alpha: f32,
+) -> Result<(), str> {
+    // #if pe-fluids
+    let restart = !fx.wet || !fx.ready
+    fx.wet = false
+    if !plugins.slots.is_empty() && plugins.slots[0u64].fluids is .Some(slot) {
+        let game = slot.view_of()[0u64]
+        if game.fluids.has_detail_active || game.fluids.has_coarse_visible {
+            fx.fluids.prepare(mut k, rs.painter, rs.picture, game.fluids, alpha, restart)?
+            fx.wet = true
+        }
+    }
+    // #endif pe-fluids
+    // #if pe-destruction
+    fx.debris.active = false
+    if !plugins.slots.is_empty() && plugins.slots[0u64].destruction is .Some(slot) {
+        let game = slot.view_of()[0u64]
+        fx.debris.prepare(mut k, rs.painter, rs.picture, game.game.tick, game.game.debris_packets.view_of(), alpha, rs.options.binding)?
+    }
+    // #endif pe-destruction
+    fx.ready = true
+    .Ok(())
+}
+
+fn WebEffects.encode(
+    mut fx: WebEffects, point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx,
+    mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice,
+) {
+    // #if pe-fluids
+    if fx.wet { fx.fluids.encode(point, ctx, mut e) }
+    // #endif pe-fluids
+    // #if pe-destruction
+    fx.debris.encode(point, ctx, mut e, mut d)
+    // #endif pe-destruction
+}
+
+fn WebEffects.check(fx: WebEffects) -> Result<(), str> {
+    // #if pe-fluids
+    if fx.wet { fx.fluids.check()? }
+    // #endif pe-fluids
+    // #if pe-destruction
+    if fx.debris.active { fx.debris.check()? }
+    // #endif pe-destruction
+    .Ok(())
+}
+
+fn WebEffects.camera(
+    mut fx: WebEffects, mut rs: pe_stage.RunningScene, mut k: pe_render.Keeper,
+    a: world.Arcade, alpha: f32, settle: bool,
+) -> Result<(), str> {
+    let _ = rs.draw_single_with_stages(mut k, a, alpha, settle,
+        { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+            fx.encode(point, ctx, mut e, mut d)
+        })?
+    fx.check()
+}

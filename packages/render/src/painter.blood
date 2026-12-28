@@ -420,7 +420,7 @@ priv fn Painter.enter_quality(t: Painter, mut f: FrameBlock, q: ShadingQuality, 
 /// Puts everything that draws `p` on the device's stream and sends it. Its lens has the size that
 /// the painter was made for, and its ground, models and textures are those that it was made with.
 pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gpu.Fence fails { KeepError, ShaderError, MaterialGroupError, pe_gpu_abi.AbiError } {
-    t.draw_with_stages(mut k, p, how, { _stage: pe_plugin.RenderStage, _ctx: PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder => })?
+    t.draw_with_stages(mut k, p, how, { _stage: pe_plugin.RenderStage, _ctx: PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _gpu: pe_gpu_abi.GpuDevice => })?
 }
 
 /// Complete 1:1 `origin/main` render-graph frame draw invoking `on_stage` at every canonical
@@ -431,7 +431,7 @@ pub fn Painter.draw_with_stages(
     mut k: Keeper,
     p: Picture,
     how: Onset,
-    on_stage: |pe_plugin.RenderStage, PainterStageCtx, mut pe_gpu_abi.CommandEncoder| -> (),
+    on_stage: |pe_plugin.RenderStage, PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
 ) -> gpu.Fence fails { KeepError, ShaderError, MaterialGroupError, pe_gpu_abi.AbiError } {
     let prepare_ns = world.profile_clock_ns()
     t.extras.last_stage_mask = 0u32
@@ -621,7 +621,7 @@ pub fn Painter.draw_with_stages(
 
     // Stage 0: PreCompute (plugin compute + storm clouds)
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.PreCompute.ordinal()
-    on_stage(.PreCompute, t.make_stage_ctx(.PreCompute, t.canvas.painted, t.canvas.color, t.drawn, turn), mut e)
+    on_stage(.PreCompute, t.make_stage_ctx(.PreCompute, t.canvas.painted, t.canvas.color, t.drawn, turn), mut e, mut k.dev)
     if !secondary && t.extras.storm.active {
         if t.extras.storm.programs is .Some(sp) {
             let taken_st = std.mem.replace(mut t.extras.storm.storm, Option<Storm>.None)
@@ -635,7 +635,7 @@ pub fn Painter.draw_with_stages(
     }
     // Stage 1: VertexDeform (cloth/hair/morph compute plugins)
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.VertexDeform.ordinal()
-    on_stage(.VertexDeform, t.make_stage_ctx(.VertexDeform, t.canvas.painted, t.canvas.color, t.drawn, turn), mut e)
+    on_stage(.VertexDeform, t.make_stage_ctx(.VertexDeform, t.canvas.painted, t.canvas.color, t.drawn, turn), mut e, mut k.dev)
 
     if !secondary {
         let before_sky = e.stream.compute_dispatches
@@ -678,7 +678,7 @@ pub fn Painter.draw_with_stages(
     }
     // Stage 2: PreShadow
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.PreShadow.ordinal()
-    on_stage(.PreShadow, t.make_stage_ctx(.PreShadow, t.canvas.painted, t.canvas.color, t.drawn, turn), mut e)
+    on_stage(.PreShadow, t.make_stage_ctx(.PreShadow, t.canvas.painted, t.canvas.color, t.drawn, turn), mut e, mut k.dev)
     if !follower { draw_shadows(mut t.light, t.casters, t.scenery, t.crowd, t.scene.view_of(), t.extras.far_field, state.wind, mut e) }
     if !follower { t.journal.shadows(t.light) }
     if !ids {
@@ -715,7 +715,7 @@ pub fn Painter.draw_with_stages(
         if f.has_air() { t.journal.add(.Volume) }
         t.keep_view_air(mut e, f, turn)
     }
-    if ids { t.draw_ids(mut k, mut e)? } else { t.forward_with_stage(mut e, turn, on_stage) }
+    if ids { t.draw_ids(mut k, mut e)? } else { t.forward_with_stage(mut k.dev, mut e, turn, on_stage) }
     t.journal.add(.Forward)
     if !q.offline && !secondary && t.feedback_view is .Some(fb) {
         if t.wear.has_tiles() { t.wear.tiles.encode(mut k, mut e, fb, t.drawn)? }
@@ -773,11 +773,11 @@ pub fn Painter.draw_with_stages(
         }
     }
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.SkyAndAtmosphere.ordinal()
-    on_stage(.SkyAndAtmosphere, t.make_stage_ctx(.SkyAndAtmosphere, comp_img, t.canvas.composed, t.drawn, turn), mut e)
+    on_stage(.SkyAndAtmosphere, t.make_stage_ctx(.SkyAndAtmosphere, comp_img, t.canvas.composed, t.drawn, turn), mut e, mut k.dev)
 
     // Stage 5: Water (e.g. `pe-ocean` surface & underwater over composed linear HDR)
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.Water.ordinal()
-    on_stage(.Water, t.make_stage_ctx(.Water, comp_img, t.canvas.composed, t.drawn, turn), mut e)
+    on_stage(.Water, t.make_stage_ctx(.Water, comp_img, t.canvas.composed, t.drawn, turn), mut e, mut k.dev)
 
     // Stage 6: Translucent (storm rain/snow/lightning drops + translucent plugins)
     if !secondary && t.extras.storm.active {
@@ -792,7 +792,7 @@ pub fn Painter.draw_with_stages(
         }
     }
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.Translucent.ordinal()
-    on_stage(.Translucent, t.make_stage_ctx(.Translucent, comp_img, t.canvas.composed, t.drawn, turn), mut e)
+    on_stage(.Translucent, t.make_stage_ctx(.Translucent, comp_img, t.canvas.composed, t.drawn, turn), mut e, mut k.dev)
 
     if t.target_plan is .Some(plan) && t.atlas is .Some(a) {
         if plan.taa {
@@ -806,7 +806,7 @@ pub fn Painter.draw_with_stages(
 
     // Stage 7: PostLinear + Custom Whole-Picture Screen Programs (`screen_programs.blood`)
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.PostLinear.ordinal()
-    on_stage(.PostLinear, t.make_stage_ctx(.PostLinear, comp_img, t.canvas.composed, t.drawn, turn), mut e)
+    on_stage(.PostLinear, t.make_stage_ctx(.PostLinear, comp_img, t.canvas.composed, t.drawn, turn), mut e, mut k.dev)
     if t.extras.screen.programs is .Some(sp) {
         sp.record(mut e)
         if !sp.over_budget() { for i in 0u64..sp.graph.passes.len() { t.journal.add(.Program(i.to_u32())) } }
@@ -830,7 +830,7 @@ pub fn Painter.draw_with_stages(
     }
     // Stage 8: Overlay (resolved HDR overlays before grading/present)
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.Overlay.ordinal()
-    on_stage(.Overlay, t.make_stage_ctx(.Overlay, t.canvas.picture, t.canvas.history[turn], t.shown, turn), mut e)
+    on_stage(.Overlay, t.make_stage_ctx(.Overlay, t.canvas.picture, t.canvas.history[turn], t.shown, turn), mut e, mut k.dev)
     if q.offline && !how.read {
         // The shutter samples the reconstructed HDR image, without display
         // grading or acquisition of a swapchain image.
@@ -986,9 +986,10 @@ priv fn Painter.draw_late(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
 
 priv fn Painter.forward_with_stage(
     mut t: Painter,
+    mut d: pe_gpu_abi.GpuDevice,
     mut e: pe_gpu_abi.CommandEncoder,
     turn: u64,
-    on_stage: |pe_plugin.RenderStage, PainterStageCtx, mut pe_gpu_abi.CommandEncoder| -> (),
+    on_stage: |pe_plugin.RenderStage, PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
 ) {
     let c = t.canvas
     let formats = t.signals.formats()
@@ -1014,7 +1015,7 @@ priv fn Painter.forward_with_stage(
     e.end_render_pass()
     // Stage 3: Opaque plugin passes rendered into color/motion/depth before glossy/skin/transparent
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.Opaque.ordinal()
-    on_stage(.Opaque, t.make_stage_ctx(.Opaque, c.painted, c.color, t.drawn, turn), mut e)
+    on_stage(.Opaque, t.make_stage_ctx(.Opaque, c.painted, c.color, t.drawn, turn), mut e, mut d)
 }
 
 fn Painter.read(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder) fails { KeepError, pe_gpu_abi.AbiError } {
@@ -1483,7 +1484,7 @@ pub fn Painter.next_with_stages(
     mut k: Keeper,
     p: Picture,
     how: Onset,
-    on_stage: |pe_plugin.RenderStage, PainterStageCtx, mut pe_gpu_abi.CommandEncoder| -> (),
+    on_stage: |pe_plugin.RenderStage, PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
 ) -> Result<gpu.Fence, str> {
     let sent = t.draw_with_stages(mut k, p, how, on_stage) catch {
         KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")

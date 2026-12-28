@@ -85,23 +85,27 @@ fn PlayerFiles.add_runtime_sources(
             body = "namespace ${stock}\n\n${event}\n"
             dest = "events.blood"
             found_entry = true
-        } else if !web && file=="desktop_effects.blood" {
-            // Linked's numbered slots and in_world both follow package name order.
-            // A player without fluids keeps only the ordinary drawing branches.
-            if p.in_world.contains("pe-fluids") {
-                for j in 0u64..p.in_world.len() {
-                    if p.in_world[j] == "pe-fluids" {
-                        body = body.replace("plugins.slots[0u64].fluids", "plugins.slots[0u64].p${j}")
-                        break
+        } else if (!web && file=="desktop_effects.blood") || (web && file=="web_effects.blood") {
+            // The stock browser keeps plugin states boxed. Linked owns each
+            // selected state directly in its heap-allocated slots vector.
+            if web { body = body.replace("let game = slot.view_of()[0u64]", "let game = slot") }
+            // Linked's slots and in_world both follow package name order.
+            for effect in ["fluids", "destruction"] {
+                let package_name = "pe-${effect}"
+                if p.in_world.contains(package_name) {
+                    for j in 0u64..p.in_world.len() {
+                        if p.in_world[j] == package_name {
+                            body = body.replace("plugins.slots[0u64].${effect}", "plugins.slots[0u64].p${j}")
+                            break
+                        }
                     }
-                }
-            } else {
-                body = runtime_span(body, "namespace pe_player_desktop", "fn desktop_visible_fluids(")?
-                body = body.replace(runtime_span(body, "    fluids: pe_fluids.", "\n")?, "")
-                for _ in 0u64..2u64 {
-                    let branch = "    if plugins is .Some(set) && desktop_visible_fluids"
-                    if !body.contains(branch) { break }
-                    body = body.replace(runtime_span(body, branch, "    e.restart = true\n")?, "")
+                } else {
+                    let marker = "// #if ${package_name}"
+                    let end_marker = "// #endif ${package_name}"
+                    while body.contains(marker) {
+                        let section = runtime_span(body, marker, end_marker)?
+                        body = body.replace("${section}${end_marker}", "")
+                    }
                 }
             }
         } else if !web && file=="preview_worker.blood" {

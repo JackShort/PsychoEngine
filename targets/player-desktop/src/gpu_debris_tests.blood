@@ -1,0 +1,71 @@
+namespace pe_player_desktop
+
+/// A single real debris packet, the same held age at different host ticks,
+/// then a moving packet and cleanup. Read the actual shaded back buffer.
+test "native debris uses the compacted draw list and fixed-age wreck clock" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let w = 384u32
+        let h = 216u32
+        let b = NativeGpuBackend.open_headless(w, h, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+        let game = world.Game.default("fragments", "Fragments")
+        let ground = world.Terrain.default()
+        ground.form = .Flat
+        ground.water = .Dry
+        game.terrain = .Some(move ground)
+        game.environment.vegetation = 0.0f32
+        let p = world.Project.new(move game, world.SceneData.new("main"))
+        let (pic, _) = project_picture(p, pe_render.Library.none(), w, h)
+        pic.lens.eye = pe_math.Vec3.new(0.0f32, 1.7f32, 4.0f32)
+        pic.lens.target = pe_math.Vec3.new(0.0f32, 1.25f32, 0.0f32)
+        let (_, limits) = b.level(p)
+        let k = pe_render.Keeper.within(w, h, limits)
+        let air = pe_render.FirstAir.of(p, b.largest_binding(), false)
+        let painter = match gpu_pt_open_and_prime_painter(b.wgpu_ctx, mut k, pic, move air) {
+            .Ok(t) => move t
+            .Err(why) => { std.sys.Stdio.eprintln(why); assert false; return }
+        }
+        let packet = pe_destruction.make_debris_packet("wall", 1u32, 0u32,
+            [0.0f32,1.2f32,0.0f32], [1.0f32,0.1f32,0.02f32,0.0f32],
+            [0.8f32,0.0f32,0.0f32,0.0f32], [0.0f32,1.0f32,0.0f32,2.0f32],
+            [0.32f32,1.0f32,9.81f32,0.2f32], [0.5f32,0.5f32,8.0f32,0.1f32],
+            0.0f32,32u32,32u32,0u32,[0.0f32,0.0f32,0.0f32],false,1.0f32)
+        let debris = pe_destruction.DestructionPresentation {}
+        let frames = Vec.new<Vec<u8>>()
+        for i in 0u32..5u32 {
+            let packets = Vec.new<pe_destruction.DebrisPacket>()
+            let held = i == 1u32 || i == 2u32
+            packet.rows[0u64][3u64] = if held { 65548.0f32 } else { 0.0f32 }
+            if i > 0u32 && i < 4u32 { packets.push(packet) }
+            let tick = if i == 2u32 { 511u32 } else { 30u32 }
+            let alpha = if i == 1u32 { 0.25f32 } else { 1.0f32 }
+            if debris.prepare(mut k, painter, pic, tick, packets.view_of(), alpha, b.largest_binding()) is .Err(why) {
+                std.sys.Stdio.eprintln(why)
+                assert false
+                return
+            }
+            let sent = painter.next_with_stages(mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true },
+                { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                    debris.encode(point, ctx, mut e, mut d)
+                })
+            if sent is .Err(why) { std.sys.Stdio.eprintln(why); assert false; return }
+            if debris.check() is .Err(why) { std.sys.Stdio.eprintln(why); assert false; return }
+            if send_and_wait(b.wgpu_ctx, mut k) is .Err(why) { std.sys.Stdio.eprintln(why); assert false; return }
+            let .Ok(rgba) = picture_rows(b.wgpu_ctx, [w,h]) else { assert false; return }
+            frames.push(move rgba)
+        }
+        let changes: [u64; 4] = [0u64,0u64,0u64,0u64]
+        for i in 0u64..4u64 {
+            for j in 0u64..frames[i].len() {
+                let a = frames[i][j].to_i32()
+                let b = frames[i+1u64][j].to_i32()
+                if a > b + 16i32 || b > a + 16i32 { changes[i] += 1u64 }
+            }
+        }
+        assert changes[0u64] > 500u64
+        assert changes[1u64] < changes[0u64] / 10u64
+        assert changes[2u64] > 500u64 && changes[3u64] > 500u64
+    }
+}

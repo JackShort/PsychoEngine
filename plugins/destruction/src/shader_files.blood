@@ -1,0 +1,481 @@
+/// The shaders of the renderer without their comments. `scripts/shader_texts.py` writes this
+/// file from the `.wgsl` files. Change those, then run it.
+namespace pe_destruction
+
+pub const WGSL_FRAGMENTDRAW: str = r#"
+
+
+
+
+@group(1) @binding(0) var<storage, read> emitters: array<vec4f>;
+@group(1) @binding(1) var<storage, read> pieces: array<vec4f>;
+
+@group(1) @binding(2) var<storage, read> alive: array<u32>;
+
+struct Chip {
+    @builtin(position) clip: vec4f,
+    @location(0) world_pos: vec3f,
+    @location(1) prior: vec3f,
+    @location(2) @interpolate(flat) normal: vec3f,
+    @location(3) @interpolate(flat) tint: vec4f,
+    @location(4) @interpolate(flat) finish: vec4f,
+    @location(5) local: vec3f,
+}
+
+@vertex fn vs_main(
+    @builtin(instance_index) instance: u32,
+    @builtin(vertex_index) vertex: u32,
+) -> Chip {
+    let index = alive[16u + instance];
+    let o = index * 5u;
+    let data = pieces[o];
+    if (data.w <= 0.0) {
+        return Chip(
+            vec4f(2.0, 2.0, 2.0, 1.0),
+            vec3f(0.0),
+            vec3f(0.0),
+            vec3f(0.0, 1.0, 0.0),
+            vec4f(0.0),
+            vec4f(0.0),
+            vec3f(0.0),
+        );
+    }
+    let previous = pieces[o + 1u];
+    let r = pieces[o + 2u];
+    let old = pieces[o + 3u];
+    let look = pieces[o + 4u];
+    let source = 8u * (index / 32u);
+    let palette = emitters[source + 1u];
+    let finish = emitters[source + 7u];
+    let dims = shard_scale(look.z, look.x);
+    let notch = fract(look.x * 47.23);
+    let tooth = fract(look.x * 27.47);
+    let warp = look.x - 0.88;
+
+    var corners = array<vec3f, 8>(
+        vec3f(-0.87, -0.56, -0.33 - 0.55 * tooth),
+        vec3f(0.94 + warp, -0.56, -0.52),
+        vec3f(0.22 + 0.59 * tooth, -0.56, 0.36 + 0.52 * notch),
+        vec3f(-0.56 + warp, -0.37, 0.91),
+        vec3f(-0.31 - 0.47 * notch, 0.43, -0.57 + warp),
+        vec3f(0.82, 0.81 + warp, -0.20 - 0.26 * tooth),
+        vec3f(0.32 + warp, 0.48, 0.30 + 0.31 * notch),
+        vec3f(-0.60 - 0.22 * notch, 0.73, 0.55 - warp),
+    );
+
+
+    var faces = array<vec3u, 12>(
+        vec3u(0u, 1u, 2u), vec3u(3u, 0u, 2u), vec3u(5u, 4u, 6u), vec3u(7u, 6u, 4u),
+        vec3u(4u, 1u, 0u), vec3u(1u, 4u, 5u), vec3u(2u, 1u, 5u), vec3u(6u, 2u, 5u),
+        vec3u(2u, 6u, 3u), vec3u(3u, 6u, 7u), vec3u(0u, 3u, 7u), vec3u(4u, 0u, 7u),
+    );
+
+    let face = faces[vertex];
+    let c0 = corners[face.x];
+    let c1 = corners[face.y];
+    let c2 = corners[face.z];
+    let n = normalize(cross((c1 - c0) * dims, (c2 - c0) * dims));
+    let local = c0;
+    let world_pos = data.xyz + shard_rotate(r, local * dims * data.w);
+    let prior = previous.xyz + shard_rotate(old, local * dims * previous.w);
+    let tint = vec4f(palette.xyz * look.x, look.y);
+    return Chip(f.clip * vec4f(world_pos, 1.0), world_pos, prior, shard_rotate(r, n), tint, finish, local);
+}
+
+struct ChipMaterial {
+    n: vec3f,
+    v: vec3f,
+    f0: vec3f,
+    diffuse: vec3f,
+    transmission: vec3f,
+    a2: f32,
+    k: f32,
+    mask: f32,
+}
+
+fn chip_light(surface: ChipMaterial, wi: vec3f, nl: f32) -> vec3f {
+    let halfv = surface.v + wi;
+    let h = halfv * inverseSqrt(max(1.0e-10, dot(halfv, halfv)));
+    let nh = clamp(dot(surface.n, h), 0.0, 1.0);
+    let vh = clamp(dot(surface.v, h), 0.0, 1.0);
+    let fres = surface.f0 + (1.0 - surface.f0) * pow(1.0 - vh, 5.0);
+    let d = nh * nh * (surface.a2 - 1.0) + 1.0;
+    let visibility = surface.mask / (nl * (1.0 - surface.k) + surface.k);
+    let spec = fres * min(5.0, 0.3183099 * visibility * surface.a2 / (d * d));
+    let diffuse = surface.diffuse * (1.0 - fres) * 0.3183099;
+    let back = max(0.0, dot(-surface.n, wi));
+    return (diffuse + spec) * nl + surface.transmission * back;
+}
+
+@fragment fn fs_main(v: Chip) -> DebrisSurface {
+    if (v.tint.w < 1.0) {
+        let dither = fract(52.982 * fract(dot(v.clip.xy, vec2f(0.06711, 0.005837))));
+        if (dither >= v.tint.w) {
+            discard;
+        }
+    }
+    let day = smoothstep(-0.12, 0.18, f.sun.y);
+    let physical = any(f.direct > vec4f(0.0));
+    let sun = select(vec3f(1.0, 0.954, 0.865) * f.sun.w * day, f.direct.xyz, physical);
+    let ambient = select(vec3f(0.52, 0.63, 0.77) * (0.14 + 0.68 * day), vec3f(f.direct.w), physical);
+    let view = normalize(f.eye.xyz - v.world_pos);
+    let n = normalize(v.normal);
+    let nl = max(0.0, dot(n, f.sun.xyz));
+    let nv = clamp(dot(n, view), 0.001, 1.0);
+    let rough = clamp(v.finish.x + 0.09 * f.weather.z, 0.19, 1.0);
+    let m = v.finish.y;
+    let grain = sin(dot(v.local, vec3f(18.0, 9.0, 4.0))) * cos(dot(v.local, vec3f(-5.0, 12.0, 25.0)));
+    let albedo = clamp(v.tint.rgb * (1.0 + v.finish.w * grain), vec3f(0.0), vec3f(1.0));
+    let f0 = mix(vec3f(0.04), albedo, m);
+    let k = (rough + 1.0) * (rough + 1.0) * 0.125;
+    let a2 = rough * rough * rough * rough;
+    let mask = 0.25 / (nv * (1.0 - k) + k);
+    let diffuse = albedo * (1.0 - m);
+    let material = ChipMaterial(n, view, f0, diffuse, diffuse * (0.16 * v.finish.z), a2, k, mask);
+
+    let incident = reflect(-view, n);
+    let sky = environment_lobe(incident, rough);
+    let fill = mix(ambient * 0.22, max(sky, ambient * 0.48), smoothstep(-0.28, 0.27, incident.y));
+    let fresnel = f0 + (max(vec3f(1.0 - rough), f0) - f0) * pow(1.0 - nv, 5.0);
+    var color = fill * fresnel + diffuse * (1.0 - fresnel) * ambient * (0.38 + 0.23 * n.y);
+
+    let exposed = umbra(v.world_pos, n, true, v.clip.xy) * cloud_shadow(v.world_pos);
+    color += chip_light(material, f.sun.xyz, nl) * sun * exposed;
+
+    if (f.counts.z > 0u) {
+        let list = lamp_list(v.world_pos);
+        for (var j = 0u; j < list.count; j++) {
+            let lamp = local_light(lamp_at(list, j), v.world_pos, n, n);
+            if (lamp.cosine > 0.0) {
+                color += lamp.radiance * chip_light(material, lamp.wi, lamp.cosine);
+            }
+        }
+    }
+
+    let dist = distance(f.eye.xyz, v.world_pos);
+    let tr = aerial_transmittance(f.eye.xyz, v.world_pos, dist);
+    let final_rgb = clamp(mix(ambient, color, tr), vec3f(0.0), vec3f(65000.0));
+    let delta = uv_for(f.clip * vec4f(v.world_pos, 1.0)) - uv_for(f.previous * vec4f(v.prior, 1.0));
+    return DebrisSurface(vec4f(final_rgb, dist), vec4f(delta, 0.43, 0.0));
+}
+"#
+
+pub const WGSL_FRAGMENTPOSE: str = r#"
+
+
+
+
+struct DestructionUniform {
+
+    ids: vec4u,
+
+    clock: vec4f,
+}
+
+@group(1) @binding(0) var<uniform> dest: DestructionUniform;
+@group(1) @binding(1) var<storage, read> emitters: array<vec4f>;
+@group(1) @binding(2) var<storage, read_write> pieces: array<vec4f>;
+
+
+
+struct Alive {
+    chips: array<atomic<u32>, 5>,
+    shades: array<atomic<u32>, 5>,
+    spare: array<u32, 6>,
+    list: array<u32>,
+}
+@group(1) @binding(3) var<storage, read_write> alive: Alive;
+
+
+fn chip_in_view(centre: vec3f, reach: f32) -> bool {
+    let at = f.clip * vec4f(centre, 1.0);
+    let x = vec3f(f.clip[0].x, f.clip[1].x, f.clip[2].x);
+    let y = vec3f(f.clip[0].y, f.clip[1].y, f.clip[2].y);
+    let w = vec3f(f.clip[0].w, f.clip[1].w, f.clip[2].w);
+    return abs(at.x) <= at.w + reach * (length(x) + length(w))
+        && abs(at.y) <= at.w + reach * (length(y) + length(w));
+}
+
+fn chip_random(x: u32) -> f32 {
+    var bits = x + 0x9e3779b9u;
+    bits = (bits ^ (bits >> 16u)) * 0x85ebca6bu;
+    bits = (bits ^ (bits >> 13u)) * 0xc2b2ae35u;
+    return f32((bits ^ (bits >> 16u)) >> 8u) * (1.0 / 16777216.0);
+}
+
+struct Flight {
+    centre: vec3f,
+    angle: f32,
+    landed: f32,
+    stopped: f32,
+    repose: f32,
+}
+
+fn chip_flight(
+    t: f32,
+    base: vec3f,
+    v: vec3f,
+    spin: f32,
+    physics: vec4f,
+    cleanup: vec4f,
+    floor_y: f32,
+    wind: vec2f,
+) -> Flight {
+    let g = max(0.01, physics.z);
+    let ground = max(0.0, base.y - floor_y);
+    let speed = sqrt(max(0.00001, v.y * v.y + 2.0 * g * ground));
+    let first = max(0.0, (speed + v.y) / g);
+    let elapsed = max(0.0, t - first);
+    let air = min(t, first);
+    let impact = v.xz + wind * air;
+    let drag = max(0.001, cleanup.x);
+
+
+    var y = max(0.0, ground + air * (v.y - 0.5 * g * air));
+    var left = elapsed;
+    var rebound = speed * physics.w;
+    var moving = first;
+    for (var bounce = 0u; bounce < 3u; bounce++) {
+        let duration = 2.0 * rebound / g;
+        if (left > 0.0 && left < duration) {
+            y = left * (rebound - 0.5 * g * left);
+        }
+        moving += duration;
+        left = max(0.0, left - duration);
+        rebound *= physics.w;
+    }
+
+    let settle = max(0.02, cleanup.y);
+    let drift_time = min(elapsed, moving - first + settle);
+    let friction = (1.0 - exp(-drift_time * drag)) / drag;
+    let xz = base.xz + v.xz * air + 0.5 * wind * air * air + impact * friction;
+    let spin_t = min(t, moving);
+    return Flight(
+        vec3f(xz.x, y + floor_y, xz.y),
+        spin * spin_t,
+        select(0.0, 1.0, t >= first),
+        select(0.0, 1.0, t >= moving + settle),
+        smoothstep(moving, moving + settle, t),
+    );
+}
+
+
+fn chip_orientation(flight: Flight, axis: vec3f, phase: f32, yaw: f32) -> vec4f {
+    let half_angle = 0.5 * (phase + flight.angle);
+    let air = vec4f(sin(half_angle) * axis, cos(half_angle));
+    let rest = vec4f(0.0, sin(yaw), 0.0, cos(yaw));
+    let target_q = select(rest, -rest, dot(air, rest) < 0.0);
+    return normalize(mix(air, target_q, flight.repose));
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn cs_main(
+    @builtin(workgroup_id) group: vec3u,
+    @builtin(local_invocation_index) lane: u32,
+) {
+    if (group.x >= dest.ids.y) {
+        return;
+    }
+    let k = 8u * group.x;
+    let origin = emitters[k];
+    let palette = emitters[k + 1u];
+    let launch = emitters[k + 2u];
+    let physics = emitters[k + 3u];
+    let cleanup = emitters[k + 4u];
+    let quota = emitters[k + 5u];
+    let effect = emitters[k + 6u];
+    let seed = (u32(quota.y) | (u32(effect.w) << 24u)) + lane * 1447u;
+
+
+    let held = origin.w >= 65536.0;
+    let elapsed = f32((dest.ids.x - u32(origin.w)) & 65535u) + dest.clock.w - 1.0;
+    let age = select(elapsed, origin.w - 65536.0, held) / 60.0;
+    let previous_age = select(max(0.0, age - 1.0 / 60.0), age, held);
+    let lifetime = cleanup.z * (0.77 + 0.23 * chip_random(seed + 26u));
+    let distance_m = distance(origin.xyz, f.eye.xyz);
+    let pixels = 0.5 * f.screen.y * physics.x
+        * length(vec3f(f.clip[0].y, f.clip[1].y, f.clip[2].y))
+        / max(0.05, distance_m);
+    let preview = min(f.screen.x, f.screen.y) < 185.0;
+    let compact = (f.settings.x != 0u) || (dest.ids.z != 0u);
+    let ratio = select(1.0, 0.5, compact) * clamp(pixels / 1.6, 0.0, 1.0);
+    let cap = select(u32(ceil(quota.w * ratio)), 0u, preview || pixels < 0.17);
+    let o = 5u * (32u * group.x + lane);
+    let enabled = lane < cap && quota.z > 0.0 && age >= 0.0 && age < lifetime;
+
+    if (enabled) {
+        let jitter = vec3f(
+            chip_random(seed + 11u),
+            chip_random(seed + 7u),
+            chip_random(seed + 2u),
+        ) * 2.0 - 1.0;
+        let axis = normalize(jitter.yzx + vec3f(0.0011, 0.022, 0.033));
+        let phase = 6.283185 * chip_random(seed + 6u);
+        let amplitude = physics.x * (0.54 + 0.65 * chip_random(seed + 5u));
+        let velocity = launch.xyz + jitter * launch.w;
+        let floor_y = quota.x + 0.34 * amplitude;
+        let wind = select(effect.yz, vec2f(f.weather.x * effect.y, 0.0), effect.z < -8000.0);
+        let rate = physics.y * (0.6 + chip_random(seed + 23u));
+        let a = chip_flight(age, origin.xyz, velocity, rate, physics, cleanup, floor_y, wind);
+        let b = chip_flight(previous_age, origin.xyz, velocity, rate, physics, cleanup, floor_y, wind);
+        let reentry = effect.x < 0.0 && a.landed > 0.0;
+        let fade = smoothstep(0.74 * lifetime, lifetime, age);
+        let sink = select(0.0, fade * amplitude * 2.2, cleanup.w > 1.5);
+        let radius = select(amplitude, amplitude * (1.0 - fade), abs(cleanup.w - 1.0) < 0.5);
+        let coverage = select(1.0, 1.0 - fade, cleanup.w < 0.5);
+        let previous_fade = smoothstep(0.74 * lifetime, lifetime, previous_age);
+        let previous_radius = select(amplitude, amplitude * (1.0 - previous_fade), abs(cleanup.w - 1.0) < 0.5);
+        let previous_sink = select(0.0, previous_fade * amplitude * 2.2, cleanup.w > 1.5);
+        let foot = shard_dimensions(palette.w).y * 0.56;
+        let rise = foot * radius - 0.34 * amplitude;
+        let prev_rise = foot * previous_radius - 0.34 * amplitude;
+        let yaw = chip_random(seed + 9u) * 3.14159265;
+
+        pieces[o] = vec4f(a.centre + vec3f(0.0, a.repose * rise - sink, 0.0), radius);
+        pieces[o + 1u] = vec4f(b.centre + vec3f(0.0, b.repose * prev_rise - previous_sink, 0.0), previous_radius);
+        pieces[o + 2u] = chip_orientation(a, axis, phase, yaw);
+        pieces[o + 3u] = chip_orientation(b, axis, phase, yaw);
+        pieces[o + 4u] = vec4f(0.66 + 0.52 * chip_random(seed + 13u), coverage, palette.w, a.stopped);
+
+        if (reentry) {
+            pieces[o] = vec4f(0.0);
+            pieces[o + 1u] = vec4f(0.0);
+            pieces[o + 4u] = vec4f(0.0);
+            return;
+        }
+
+
+        let height = pieces[o].y - quota.x;
+        let away = select(0.0, 6.0 * max(height, 0.0), height <= 3.5);
+        if (radius > 0.0 && coverage > 0.0 && chip_in_view(pieces[o].xyz, 2.4 * radius + away)) {
+            let place = atomicAdd(&alive.chips[1], 1u);
+            atomicAdd(&alive.shades[1], 1u);
+            alive.list[place] = 32u * group.x + lane;
+        }
+    }
+}
+"#
+
+pub const WGSL_FRAGMENTSHADE: str = r#"
+
+
+
+@group(1) @binding(0) var<storage, read> emitters: array<vec4f>;
+@group(1) @binding(1) var<storage, read> pieces: array<vec4f>;
+@group(1) @binding(2) var sceneZ: texture_depth_2d;
+
+@group(1) @binding(3) var<storage, read> alive: array<u32>;
+
+struct Shade {
+    @builtin(position) clip: vec4f,
+    @location(0) local: vec2f,
+    @location(1) @interpolate(flat) values: vec3f,
+}
+
+@vertex fn vs_main(
+    @builtin(instance_index) instance: u32,
+    @builtin(vertex_index) vertex: u32,
+) -> Shade {
+    let index = alive[16u + instance];
+    let o = index * 5u;
+    let p = pieces[o];
+    let effect = pieces[o + 4u];
+    let floor_y = emitters[8u * (index / 32u) + 5u].x;
+    let height = p.y - floor_y;
+    if (p.w <= 0.0 || height < -0.5 * p.w || height > 3.5 || effect.y <= 0.0) {
+        return Shade(vec4f(2.0, 2.0, 2.0, 1.0), vec2f(0.0), vec3f(0.0));
+    }
+    let plane = vec2f(f32((0x32u >> vertex) & 1u), f32((0x2cu >> vertex) & 1u)) * 2.0 - 1.0;
+    let elevation = max(f.sun.y, 0.18);
+    let shade = max(height, 0.0);
+    let dims = shard_scale(effect.z, effect.x) * p.w;
+    let footprint = max(dims.x, dims.z);
+    let q = pieces[o + 2u];
+    let slope = f.sun.xz / elevation;
+    let x = shard_rotate(q, vec3f(dims.x, 0.0, 0.0));
+    let y = shard_rotate(q, vec3f(0.0, dims.y, 0.0));
+    let z = shard_rotate(q, vec3f(0.0, 0.0, dims.z));
+    let row_x = vec3f(x.x, y.x, z.x) - slope.x * vec3f(x.y, y.y, z.y);
+    let row_z = vec3f(x.z, y.z, z.z) - slope.y * vec3f(x.y, y.y, z.y);
+
+
+    let a = dot(row_x, row_x);
+    let b = dot(row_z, row_z);
+    let c = dot(row_x, row_z);
+    let blur = 0.012 * shade + 0.002;
+    let diagonal = blur * blur;
+    let area = sqrt(max(0.0, (a + diagonal) * (b + diagonal) - c * c));
+    let origin = p.xz - slope * shade;
+    let u = mat2x2f(a + diagonal + area, c, c, b + diagonal + area);
+    let size = 1.17 * inverseSqrt(max(1.0e-12, a + b + 2.0 * (diagonal + area)));
+    let pos = origin + (u * plane) * size;
+    let contrast = sqrt(max(0.0, a * b - c * c)) / max(area, 1.0e-7);
+    let opacity = 0.55 * smoothstep(-0.08, 0.22, f.sun.y) * effect.y * contrast;
+    return Shade(
+        f.clip * vec4f(pos.x, floor_y + 0.002, pos.y, 1.0),
+        plane,
+        vec3f(floor_y, opacity, 0.013 + footprint * 0.3),
+    );
+}
+
+@fragment fn fs_main(s: Shade) -> DebrisSurface {
+    let depth = textureLoad(sceneZ, vec2i(s.clip.xy), 0);
+    let inv_screen = 1.0 / max(f.screen.xy, vec2f(1.0));
+    let uv = s.clip.xy * inv_screen;
+    if (depth <= 0.0) {
+        discard;
+    }
+    let world_p = point(uv, depth);
+    let delta = abs(world_p.y - s.values.x);
+    let ground = 1.0 - smoothstep(0.004, s.values.z, delta);
+
+
+    let exposed = umbra(world_p, vec3f(0.0, 1.0, 0.0), true, s.clip.xy) * cloud_shadow(world_p);
+    let sun = max(f.direct.g, select(f.sun.w, 0.0, any(f.direct > vec4f(0.0))));
+    let fraction = clamp(sun / (sun + max(0.1, f.direct.w)), 0.0, 1.0);
+    let alpha = s.values.y * ground * (1.0 - smoothstep(0.07, 1.0, dot(s.local, s.local))) * exposed * fraction;
+    if (alpha <= 0.005) {
+        discard;
+    }
+    return DebrisSurface(vec4f(0.009, 0.012, 0.018, alpha), vec4f(0.0));
+}
+"#
+
+pub const WGSL_SHAPES: str = r#"
+
+
+struct DebrisSurface {
+    @location(0) color: vec4f,
+    @location(1) motion: vec4f,
+}
+
+fn shard_dimensions(index: f32) -> vec3f {
+    var profile = array<vec3f, 6>(
+        vec3f(0.95, 0.62, 0.80),
+        vec3f(1.40, 0.13, 0.68),
+        vec3f(1.83, 0.26, 0.27),
+        vec3f(0.69, 0.61, 0.61),
+        vec3f(1.30, 0.12, 1.10),
+        vec3f(1.00, 1.30, 0.66),
+    );
+    return profile[min(5u, u32(max(0.0, index)))];
+}
+
+fn shard_rotate(q: vec4f, v: vec3f) -> vec3f {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+fn shard_scale(style: f32, variation: f32) -> vec3f {
+    let r = fract(vec2f(variation * 33.2, variation * 71.8));
+    return shard_dimensions(style) * vec3f(0.71 + 0.41 * r.x, 1.0, 0.61 + 0.55 * r.y);
+}
+"#
+
+/// Every shader above with its file.
+pub const WGSL_FILES: [(str, str); 4] = [
+    ("plugins/destruction/shaders/fragmentDraw.wgsl", WGSL_FRAGMENTDRAW),
+    ("plugins/destruction/shaders/fragmentPose.wgsl", WGSL_FRAGMENTPOSE),
+    ("plugins/destruction/shaders/fragmentShade.wgsl", WGSL_FRAGMENTSHADE),
+    ("plugins/destruction/shaders/shapes.wgsl", WGSL_SHAPES),
+]

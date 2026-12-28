@@ -193,32 +193,41 @@ pub fn RunningScene.draw_lens(
     mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32, lens: Option<world.Lens>,
     chosen: bool = false, reduced_motion: bool = false,
 ) -> Result<gpu.Fence, str> {
-    s.drawn(mut k, a, alpha, false, !chosen, lens, { _stage: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder => }, reduced_motion, chosen)
+    s.drawn(mut k, a, alpha, false, !chosen, lens, { _stage: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _gpu: pe_gpu_abi.GpuDevice => }, reduced_motion, chosen)
 }
 
 /// Draw the same interpolated game frame with render plugins attached to the
 /// command encoder, preserving seats, shared views, lights and post-processing.
 pub fn RunningScene.draw_with_stages(
     mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32,
-    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder| -> (),
+    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
     lens: Option<world.Lens> = .None, chosen: bool = false, reduced_motion: bool = false,
 ) -> Result<gpu.Fence, str> {
     s.drawn(mut k, a, alpha, false, !chosen, lens, on_stage, reduced_motion, chosen)
 }
 
+/// Render a host-owned camera or warm its lighting, retaining plugin stages
+/// even when the host supplies its own stereo views.
+pub fn RunningScene.draw_single_with_stages(
+    mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32, settle: bool,
+    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+) -> Result<gpu.Fence, str> {
+    s.drawn(mut k, a, if settle { 1.0f32 } else { alpha }, settle, false, .None, on_stage)
+}
+
 /// For hosts that supply their own display cameras, including a single
 /// editor viewport inspecting a game that normally uses a split display.
 pub fn RunningScene.draw_single(mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32) -> Result<gpu.Fence, str> {
-    s.drawn(mut k, a, alpha, false, false, .None, { _stage: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder => })
+    s.drawn(mut k, a, alpha, false, false, .None, { _stage: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _gpu: pe_gpu_abi.GpuDevice => })
 }
 
 /// Lets light bounce as in a picture that nobody sees, for one that waits until it has come to rest. The
 /// next picture begins like the first one. `Painter.light_settling` says whether more of this would help.
 pub fn RunningScene.settle(mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade) -> Result<gpu.Fence, str> {
-    s.drawn(mut k, a, 1.0f32, true, false, .None, { _stage: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder => })
+    s.drawn(mut k, a, 1.0f32, true, false, .None, { _stage: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _gpu: pe_gpu_abi.GpuDevice => })
 }
 
-priv fn RunningScene.drawn(mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32, unseen: bool, seats: bool, lens: Option<world.Lens>, on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder| -> (), reduced_motion: bool = false, chosen: bool = false) -> Result<gpu.Fence, str> {
+priv fn RunningScene.drawn(mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32, unseen: bool, seats: bool, lens: Option<world.Lens>, on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (), reduced_motion: bool = false, chosen: bool = false) -> Result<gpu.Fence, str> {
     let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
     let seen = lens ?? a.camera.interpolated(a.previous_camera, t)
     let whole = std.u32.saturating_sub(s.ticks, 1u32)
@@ -278,7 +287,7 @@ pub fn RunningScene.draw_resolved(
     mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, t: f32,
     cut: bool, how: pe_render.Onset, views: [pe_render.SeatLens], display: [u32; 2],
 ) -> Result<gpu.Fence, str> {
-    s.resolve_with_stages(mut k, a, t, cut, how, views, display, { _stage: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder => })
+    s.resolve_with_stages(mut k, a, t, cut, how, views, display, { _stage: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _gpu: pe_gpu_abi.GpuDevice => })
 }
 
 /// Install the complete next set, including an empty set when the control
@@ -303,10 +312,10 @@ priv fn layered_picture(a: world.Arcade, layers: std.json.Value, t: f32) -> Resu
     .Ok(move sample)
 }
 
-priv fn RunningScene.resolve_with_stages(
+pub fn RunningScene.resolve_with_stages(
     mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, t: f32,
     cut: bool, how: pe_render.Onset, views: [pe_render.SeatLens], display: [u32; 2],
-    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder| -> (),
+    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
 ) -> Result<gpu.Fence, str> {
     // A preview is consumed once. A later capture or a failed device frame
     // cannot compound its turn on the next camera.
@@ -339,7 +348,7 @@ priv fn RunningScene.draw_presented(
     mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, t: f32,
     cut: bool, how: pe_render.Onset, views: [pe_render.SeatLens], display: [u32; 2],
     pivot: Option<pe_math.Mat4>, hands: pe_render.XrOverrides,
-    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder| -> (),
+    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
 ) -> Result<gpu.Fence, str> {
     let seconds = s.picture.lens.seconds
     s.painter.sample_materials(a.runtime, t)

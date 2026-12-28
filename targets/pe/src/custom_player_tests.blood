@@ -91,6 +91,31 @@ test "custom desktop retains the fluid solver only in a player linked against fl
     }
 }
 
+test "custom desktop retains debris passes only in a player linked against destruction" {
+    provide { std.sys.SystemFs } {
+        let tmp = "target/pe-test-debris-drawing"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let game = "${tmp}/game"
+        assert (try std.sys.Fs.make_dir_all(game)).is_ok()
+        for destruction in [false,true] {
+            let configs = if destruction { r#"{"cloth":{},"destruction":{}}"# } else { r#"{"cloth":{}}"# }
+            let project = "{\"id\":\"yard\",\"name\":\"Yard\",\"pluginConfigs\":${configs}}"
+            assert (try std.sys.Fs.write("${game}/game.json", std.bytes.of_str(project))).is_ok()
+            let out = if destruction { "${tmp}/with" } else { "${tmp}/without" }
+            let .Ok(_) = execute_custom_build(player_request(out, game)) else { assert false; return }
+            let src = player_text(out, "program/src/desktop_effects.blood")
+            assert src.contains("stage.draw_lens(")
+            assert src.contains("painter.next(")
+            assert src.contains("pe_destruction.") == destruction
+            assert src.contains("e.debris.prepare(") == destruction
+            assert src.contains("plugins.slots[0u64].p1") == destruction
+            assert !src.contains("pe_stock.")
+            assert !src.contains("plugins.slots[0u64].destruction")
+        }
+    }
+}
+
 test "a player holds the plugin of a game and all that it needs" {
     provide { std.sys.SystemFs } {
         let tmp = "target/pe-test-custom-player"

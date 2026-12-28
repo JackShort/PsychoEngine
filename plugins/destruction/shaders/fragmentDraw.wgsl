@@ -5,6 +5,8 @@
 
 @group(1) @binding(0) var<storage, read> emitters: array<vec4f>;
 @group(1) @binding(1) var<storage, read> pieces: array<vec4f>;
+// The arguments of the draws, then the chips to draw.
+@group(1) @binding(2) var<storage, read> alive: array<u32>;
 
 struct Chip {
     @builtin(position) clip: vec4f,
@@ -17,9 +19,10 @@ struct Chip {
 }
 
 @vertex fn vs_main(
-    @builtin(instance_index) index: u32,
+    @builtin(instance_index) instance: u32,
     @builtin(vertex_index) vertex: u32,
 ) -> Chip {
+    let index = alive[16u + instance];
     let o = index * 5u;
     let data = pieces[o];
     if (data.w <= 0.0) {
@@ -55,19 +58,20 @@ struct Chip {
         vec3f(0.32 + warp, 0.48, 0.30 + 0.31 * notch),
         vec3f(-0.60 - 0.22 * notch, 0.73, 0.55 - warp),
     );
+    // Each face owns the vertex it starts with, which gives it its normal, and
+    // borrows the other two (see CHIP_INDICES).
     var faces = array<vec3u, 12>(
-        vec3u(0u, 1u, 2u), vec3u(0u, 2u, 3u), vec3u(4u, 6u, 5u), vec3u(4u, 7u, 6u),
-        vec3u(0u, 4u, 1u), vec3u(1u, 4u, 5u), vec3u(1u, 5u, 2u), vec3u(2u, 5u, 6u),
-        vec3u(2u, 6u, 3u), vec3u(3u, 6u, 7u), vec3u(3u, 7u, 0u), vec3u(0u, 7u, 4u),
+        vec3u(0u, 1u, 2u), vec3u(3u, 0u, 2u), vec3u(5u, 4u, 6u), vec3u(7u, 6u, 4u),
+        vec3u(4u, 1u, 0u), vec3u(1u, 4u, 5u), vec3u(2u, 1u, 5u), vec3u(6u, 2u, 5u),
+        vec3u(2u, 6u, 3u), vec3u(3u, 6u, 7u), vec3u(0u, 3u, 7u), vec3u(4u, 0u, 7u),
     );
 
-    let face = faces[vertex / 3u];
+    let face = faces[vertex];
     let c0 = corners[face.x];
     let c1 = corners[face.y];
     let c2 = corners[face.z];
     let n = normalize(cross((c1 - c0) * dims, (c2 - c0) * dims));
-    let corner_idx = select(select(face.x, face.y, (vertex % 3u) == 1u), face.z, (vertex % 3u) == 2u);
-    let local = corners[corner_idx];
+    let local = c0;
     let world_pos = data.xyz + shard_rotate(r, local * dims * data.w);
     let prior = previous.xyz + shard_rotate(old, local * dims * previous.w);
     let tint = vec4f(palette.xyz * look.x, look.y);

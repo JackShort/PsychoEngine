@@ -5,6 +5,8 @@
 @group(1) @binding(0) var<storage, read> emitters: array<vec4f>;
 @group(1) @binding(1) var<storage, read> pieces: array<vec4f>;
 @group(1) @binding(2) var sceneZ: texture_depth_2d;
+// The arguments of the draws, then the chips to draw.
+@group(1) @binding(3) var<storage, read> alive: array<u32>;
 
 struct Shade {
     @builtin(position) clip: vec4f,
@@ -13,9 +15,10 @@ struct Shade {
 }
 
 @vertex fn vs_main(
-    @builtin(instance_index) index: u32,
+    @builtin(instance_index) instance: u32,
     @builtin(vertex_index) vertex: u32,
 ) -> Shade {
+    let index = alive[16u + instance];
     let o = index * 5u;
     let p = pieces[o];
     let effect = pieces[o + 4u];

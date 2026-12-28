@@ -1,0 +1,69 @@
+namespace pe_destruction
+
+/// The preview worker keeps the visible records, rather than retaining the
+/// physics assembly or its collision meshes after sampling the requested tick.
+pub struct DebrisFrame {
+    pub tick: u32 = 0u32
+    pub packets: Vec<DebrisPacket> = []
+}
+
+pub fn DebrisFrame.sample(game: DestructionState) -> DebrisFrame {
+    let frame = DebrisFrame { tick: game.tick }
+    for packet in game.debris_packets { frame.packets.push(packet) }
+    move frame
+}
+
+/// Device state persists between frames. No pipeline or buffer is made for a
+/// scene until simulation has actually emitted at least one debris packet.
+pub struct DestructionPresentation {
+    instances: Vec<DestructionRenderInst> = []
+    fault: Option<str> = .None
+    pub active: bool = false
+}
+
+pub fn DestructionPresentation.prepare(
+    mut p: DestructionPresentation, mut k: pe_render.Keeper, painter: pe_render.Painter,
+    picture: pe_render.Picture, tick: u32, packets: [DebrisPacket], alpha: f32, binding: u64,
+) -> Result<(), str> {
+    p.active = false
+    p.fault = .None
+    if packets.is_empty() { return .Ok(()) }
+    let fresh = p.instances.is_empty()
+    if fresh {
+        // Largest binding already includes the adapter's buffer-size limit.
+        let limit = debris_packet_limit(binding, binding, 65535u32)
+        let inst = DestructionRenderInst.new_with_frame_layout(mut k.dev, painter.plugin_frame_layout(), limit) catch {
+            why => return .Err("create debris: ${why}")
+        }
+        p.instances.push(move inst)
+    }
+    let frame = painter.frame_view(picture, fresh)
+    frame.tick = tick
+    frame.alpha = alpha
+    p.instances[0u64].extent = painter.drawn
+    p.instances[0u64].prepare_packets(mut k.dev, packets, tick, frame) catch {
+        why => return .Err("prepare debris: ${why}")
+    }
+    p.active = true
+    .Ok(())
+}
+
+pub fn DestructionPresentation.encode(
+    mut p: DestructionPresentation, stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx,
+    mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice,
+) {
+    if !p.active || p.fault is .Some(_) { return }
+    if stage != .PreCompute && stage != .Opaque { return }
+    p.instances[0u64].encode_with_frame(stage, ctx, mut e, mut d) catch {
+        why => { p.fault = .Some("draw debris: ${why}") }
+    }
+}
+
+pub fn DestructionPresentation.check(p: DestructionPresentation) -> Result<(), str> {
+    if p.fault is .Some(why) { return .Err(why.clone()) }
+    .Ok(())
+}
+
+pub fn DestructionPresentation.report(p: DestructionPresentation) -> Option<std.json.Value> {
+    if p.active { .Some(p.instances[0u64].report_json()) } else { .None }
+}
