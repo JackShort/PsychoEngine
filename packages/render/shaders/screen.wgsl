@@ -605,6 +605,9 @@ fn sample_ssgi_bilateral(uv:vec2f,d:f32)->vec4f{
 // `seen` is the share of the pixel that no transparent surface hides. All
 // three belong to the opaque surface and stop at what is in front of it.
 fn compose_solid(c_in:vec3f,opaque_a:f32,uv:vec2f,ipx:vec2i,p:vec3f,ray:vec3f,d:f32,z:f32,px_pos:vec2f,occ_limit:f32,seen:f32)->vec3f{
+   // Reflections, contact shadows and SSGI have all faded at this range.
+   // Distant surfaces keep their forward lighting, clouds and aerial perspective.
+   if d>=max(72.,occ_limit){return c_in;}
    var c=c_in;
    let ind=unpack_indirect_gbuf(load_indirect_gbuf(ipx));
    var spec_delta=vec3f(0.);
@@ -679,6 +682,9 @@ fn shafts(uv:vec2f)->vec3f{
 // Depth-aware bilateral upsample of the half-resolution volumetric cloud buffer.
 // Hard-rejects sky vs solid silhouette mismatches to eliminate silhouette haloing.
 fn sample_clouds_bilateral(uv:vec2f,solid:bool,d:f32)->vec4f{
+   // Check the full-resolution depth before the bilateral gather. A thin
+   // foreground surface may have no representative in the half-size image.
+   if solid&&below_clouds(d){return vec4f(0.,0.,0.,1.);}
    let full_log_d=select(20.,log2(1.+d),solid);
    let cdim=textureDimensions(cloud_color);
    let cmax=vec2i(cdim)-vec2i(1);
@@ -713,12 +719,6 @@ fn sample_clouds_bilateral(uv:vec2f,solid:bool,d:f32)->vec4f{
       wsum+=bw;
    }
    if wsum>1e-4{return sum/wsum;}
-   if solid{
-      // Foreground thin geometry strictly below the cloud base cannot have clouds in front.
-      let alt_eye=planet_altitude(f.eye.xyz);
-      let h0=f.cloud_shell.y-f.aerial.z;
-      if alt_eye<h0&&d<(h0-alt_eye){return vec4f(0.,0.,0.,1.);}
-   }
    return best_c;
 }
 // Legacy @group(0)-only opaque composition used by standalone `compose` callers
