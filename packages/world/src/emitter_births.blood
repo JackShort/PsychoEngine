@@ -134,6 +134,19 @@ pub struct EmitterTrail {
     pub held: bool = false
 }
 
+/// Trail interpolation and binary searches rely on the order of the samples.
+fn EmitterTrail.fits(t: EmitterTrail, tick: u32) -> bool {
+    if t.samples.len() > MAX_TRAIL_SAMPLES || t.last_tick > tick || t.peak_tick > tick { return false }
+    if !(t.last_rate >= 0.0f32 && t.last_rate <= EMITTER_MAX_RATE && t.carry >= 0.0f32 && t.carry <= 1.0f32) { return false }
+    let (before, count) = (0u32, 0u32)
+    for sample in t.samples {
+        if sample.tick < before || sample.births < count { return false }
+        before = sample.tick
+        count = sample.births
+    }
+    before <= tick && count <= t.total_births
+}
+
 /// Reuse the destination when a picture starts following its own copy of
 /// the trail. Preserve three samples for the next tick's compression tests.
 /// A discontinuity needs the ordinary record path, including its reset.
@@ -539,6 +552,27 @@ pub struct RateLog {
 /// A pulse of exactly n births must not lose one to rounding.
 @inline
 priv fn whole_births(births: f64) -> u32 { std.f64.floor(births + 0.000000001).to_u32() }
+
+/// The first interval can wait for the emitter's start in a later tick.
+fn RateLog.fits(log: RateLog, tick: u32) -> bool {
+    if log.steps.is_empty() || log.steps.len() + log.bursts() > MAX_RATE_STEPS + 2u64 || log.peak > tick { return false }
+    let most = EMITTER_MAX_RATE.to_f64() / TICKS * 2.0
+    for i in 0u64..log.steps.len() {
+        let s = log.steps[i]
+        if !(s.births >= 0.0 && s.births <= 4294967295.0 && s.rate >= 0.0 && s.rate <= most) { return false }
+        let all = whole_births(s.births)
+        if all < s.burst { return false }
+        if i == 0u64 {
+            if all - s.burst < log.base { return false }
+        } else {
+            let last = log.steps[i - 1u64]
+            if !(last.since < s.since && s.since <= tick.to_f64() && last.births <= s.births - s.burst.to_f64() + 0.000001) {
+                return false
+            }
+        }
+    }
+    true
+}
 
 /// An emitter that ran at `rate` until `tick`, with the same birth times and numbers as
 /// `EmitterConfig.window`. The clock given to that runs one tick ahead of the trails'.

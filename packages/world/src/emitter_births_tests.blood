@@ -374,6 +374,55 @@ test "a trail is bounded, breaks at a jump and fades out without new births" {
     }
 }
 
+test "local rate expiration keeps the last anchor and its birth number" {
+    let long = EmitterConfig { burst: 3u32, lifetime: 6.0f32, capacity: 4096u32 }
+    let short = EmitterConfig { lifetime: 1.0f32, ..long.clone() }
+    let history = RateLog.steady(0.0f32, 1u32, long)
+    for tick in 1u32..221u32 {
+        history.record(tick, if tick % 2u32 == 0u32 { 120.0f32 } else { 0.0f32 }, BirthScale {}, long)
+    }
+    let compact = history.clone()
+    history.record(221u32, 0.0f32, BirthScale {}, long)
+    compact.record(221u32, 0.0f32, BirthScale {}, short)
+    let start = 0u64
+    while start < history.steps.len() && history.steps[start].since != 159.0 { start += 1u64 }
+    assert start < history.steps.len() && history.steps[start].burst == 3u32
+    history.steps[start].burst = 0u32
+    assert compact.base == whole_births(history.steps[start].births)
+    assert compact.steps.len() == history.steps.len() - start
+    for i in 0u64..compact.steps.len() { assert compact.steps[i] == history.steps[start + i] }
+    assert compact.fits(221u32)
+    assert !compact.fits(219u32)
+    let step = compact.steps[1u64]
+    compact.steps[1u64].since = compact.steps[0u64].since
+    assert !compact.fits(221u32)
+    compact.steps[1u64] = step
+    compact.steps[0u64].burst = 1u32
+    assert !compact.fits(221u32)
+}
+
+test "particle history outside the restored tick is rejected without replacing the run" {
+    let trail = EmitterTrail {}
+    let c = EmitterConfig { space: .World }
+    for tick in 1u32..5u32 { trail.record(tick, moved(tick.to_f32(), (tick - 1u32).to_f32(), 120.0f32), c) }
+    assert trail.fits(4u32) && !trail.fits(3u32)
+    trail.samples[0u64].births = trail.total_births + 1u32
+    assert !trail.fits(4u32)
+    let arcade = Arcade.bare(Physics.default(), Terrain.default(), -10.0f32, SdkStore.new("main"))
+    let .Ok(run) = Run.new(SimState.new(move arcade, 1u32, 600u32, 0u8), StillModule.new(), "emission") else {
+        assert false
+        return
+    }
+    let snap = run.save_snapshot()
+    let before = run.digest()
+    let book = EmitterBook.new(Vec.new<EmitterPlace>())
+    let mounts: Vec<EmitterMount> = []
+    book.record(1u32, mounts)
+    snap.state.play.history = .Some(EmitterHistory { book: move book })
+    assert run.restore_snapshot(snap) == .Err("the births of particles do not fit the state")
+    assert run.state.play.history is .None && run.digest() == before
+}
+
 test "a log of rates counts every pulse and stays bounded" {
     // Five births every 40 ticks, from idle.
     let c = EmitterConfig { lifetime: 0.5f32, capacity: 64u32 }
