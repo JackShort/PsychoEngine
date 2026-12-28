@@ -10,6 +10,33 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 
 
+# Expected pixel budgets for the same unlit, translucent surface. Keep both
+# forms of the constructors and the loop controls so an overcorrection in
+# one place cannot compensate for undercounting in another.
+COST_PROBES = {
+    "if-init": (23, "if p.uv.x < 0.5 { var t = 0.0; o.opacity = t; }"),
+    "if-dynamic": (26, "if p.uv.x < 0.5 { var t = p.uv.y; o.opacity = t; }"),
+    "block-init": (18, "{ var t = 0.0; o.opacity = t; }"),
+    "loop-init": (40, "for (var i = 0u; i < 3u; i++) { var t = 0.0; o.opacity = t; }"),
+    "loop-zero": (40, "for (var i = 0u; i < 3u; i++) { var t: f32; o.opacity = t; }"),
+    "loop-guard": (55, "for (var i = 0u; i < 3u; i++) { if p.uv.x>0.1 { var t = 0.0; o.opacity = t; } }"),
+    "m22-scalars": (24, "let m = mat2x2f(1.,2.,3.,4.); o.opacity = (m*p.uv).x;"),
+    "m22-columns": (24, "let m = mat2x2f(vec2f(1.,2.),vec2f(3.,4.)); o.opacity = (m*p.uv).x;"),
+    "m22-dynamic": (26, "let m = mat2x2f(p.uv.x,2.,3.,4.); o.opacity = (m*p.uv).x;"),
+    "m32-scalars": (25, "let m = mat3x2f(1.,2.,3.,4.,5.,6.); o.opacity = (m*p.position).x;"),
+    "fbm": (2534, "let d = oe_fbm2(p.uv, 4u); o.opacity = d;"),
+    "normal-const": (27, "let d = normalize(vec2f(1.,2.)); o.opacity = dot(d,p.uv);"),
+    "normal-runtime": (35, "let d = normalize(p.uv); o.opacity = dot(d,p.uv);"),
+    "vector-sum": (27, "let d = vec2f(1.,2.)+vec2f(2.,3.); o.opacity = dot(d,p.uv);"),
+    "scalar-sum": (17, "let d = sin(0.1f)+0.2f; o.opacity = d;"),
+    "mix": (25, "let d = mix(1.,2.,0.25f); o.opacity = d;"),
+    "mix-nested": (27, "let d = mix(1.,2.,0.25f) + 1.0; o.opacity = d;"),
+    "mix-branch": (32, "if true || (mix(1.,2.,0.3f) > 0.2) { o.opacity = 0.0; }"),
+    "mix-vectors": (28, "let d = mix(vec2f(1.),vec2f(2.),0.25f); o.opacity = d.x;"),
+    "smoothstep": (25, "let d = smoothstep(0.,1.,0.6f); o.opacity = d;"),
+}
+
+
 def shader_cases():
     def surface(body):
         return {"material": {"surface": "var o = oe_surface(p);\nvar a = 0.0;\n" + body + "\no.base = vec3f(a);\nreturn o;"}}
@@ -60,7 +87,44 @@ return o;""" }}
         "material": {"functions": ["stripes"], "surface": "var o = oe_surface(p); o.base = vec3f(stripes(p.uv)); return o;"},
         "functions": {"stripes": {"params": [{"name": "at", "type": "vec2f"}], "returns": "f32", "body": "return fract(at.x);"}},
     }
+    # Specialize through the native WGSL host. A short-circuit condition
+    # includes a conditional RHS, two result stores and a load. Only runtime
+    # || with a nonconstant LHS adds the cost of a logical negation.
+    for turns in (0, 1, 17):
+        for name, condition in (
+            ("and", "(p.uv.x < f32(i)) && (p.uv.y < 0.5)"),
+            ("or", "(p.uv.x < f32(i)) || (p.uv.y < 0.5)"),
+            ("nested", "(p.uv.x < f32(i)) || ((p.uv.y < 0.5) && (stripes(p.uv) > 0.2))"),
+            ("literal", "true || (stripes(p.uv) > 0.2)"),
+            ("folded", "false && (sin(0.1) > 0.2)"),
+        ):
+            material = {"unlit": True, "blend": "translucent", "surface": f"""var o = oe_surface(p);
+for (var i = 0u; i < {turns}u; i++) {{
+    if {condition} {{ oe_bend_scene(vec2f(1.0)); }}
+}}
+return o;"""}
+            args = {"material": material}
+            if "stripes" in condition:
+                material["functions"] = ["stripes"]
+                args["functions"] = {"stripes": {
+                    "params": [{"name": "at", "type": "vec2f"}], "returns": "f32",
+                    "body": "var x = at.x; x += at.y; return fract(x);",
+                }}
+            yield f"logical-{name}-{turns}", True, args
+    for binding in ("let", "var", "const"):
+        yield f"logical-{binding}", True, {"material": {
+            "unlit": True, "blend": "translucent",
+            "surface": f"""var o = oe_surface(p);
+{binding} b = !(true || false);
+o.opacity = select(0.0, 1.0, b);
+return o;""",
+        }}
     yield "function", True, function("return f32(n);")
+    for name, (_, body) in COST_PROBES.items():
+        yield f"cost-{name}", True, {"material": {
+            "unlit": True, "blend": "translucent",
+            "surface": f"var o = oe_surface(p); {body} return o;",
+        }}
     yield "fn-var", True, function("var v = vec3f(0.0);\n  v[n % 3u] = 1.0;\nreturn v.x;")
     yield "fn-loop", True, function("var v = vec3f(0.0);\nfor (var i = 0u; i < 3u; i++) { v[i] = 1.; }\nreturn v.x;")
     yield "readonly", False, function("let v = vec3f(0.0);\nv[n % 3u] = 1.0;\nreturn v.x;")
@@ -123,6 +187,16 @@ def main():
     assert reports["base"]["shaderFingerprint"] == "9874aad825538a0e1ad7e70ae58d10dc72e4808fc3a502d9df541cb9f6b515ec"
     assert reports["fn-var"]["warnings"][0]["rule"] == "shader.lost_store"
     assert "warnings" not in reports["fn-loop"]
+    for name, per_turn in (("and", 23), ("or", 24), ("nested", 50), ("literal", 35), ("folded", 13)):
+        for turns in (0, 1, 17):
+            row = reports[f"logical-{name}-{turns}"]
+            assert row["operationsPerPixel"] == 16 + turns * per_turn, (name, turns, row)
+            assert "warnings" not in row, (name, turns, row)
+    for binding, cost in (("let", 24), ("var", 26), ("const", 17)):
+        assert reports[f"logical-{binding}"]["operationsPerPixel"] == cost
+    for name, (expected, _) in COST_PROBES.items():
+        cost = reports[f"cost-{name}"]["operationsPerPixel"]
+        assert cost == expected, (name, expected, cost)
     print(f"PASS {len(reports)} linked shader checks, costs {few}/{more}/{most}")
 
 

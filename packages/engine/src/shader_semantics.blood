@@ -87,6 +87,7 @@ priv struct TintBinding {
     id: u64
     expr: u64
     writable: bool
+    constant: bool
 }
 
 /// IDs refer to declarations, so an inner block may shadow a parameter or
@@ -97,6 +98,10 @@ priv struct TintFunction {
     locals: Vec<std.json.Value> = []
     expressions: Vec<std.json.Value> = []
     writes: Vec<std.json.Value> = []
+    pending: u64 = 0u64
+    const_scope: bool = false
+    skipped: bool = false
+    inside_loop: bool = false
 }
 
 priv fn TintFunction.add(mut f: TintFunction, move expr: std.json.Value) -> u64 {
@@ -106,7 +111,7 @@ priv fn TintFunction.add(mut f: TintFunction, move expr: std.json.Value) -> u64 
 }
 
 priv fn TintFunction.bind(mut f: TintFunction, decl: std.json.Value, expr: u64, writable: bool) {
-    f.symbols.push(TintBinding { id: ir_field(decl,"id"), expr, writable })
+    f.symbols.push(TintBinding { id: ir_field(decl,"id"), expr, writable, constant: j_opt_str(decl,"kind") == .Some("const") })
 }
 
 priv fn TintFunction.resolve(f: TintFunction, id: u64) -> Option<TintBinding> {
@@ -134,7 +139,12 @@ priv fn tint_binary(op: str, left: u64, right: u64) -> std.json.Value {
     ir_key("Binary",move info)
 }
 
-priv fn tint_emit(mut out: Vec<std.json.Value>, start: u64, end: u64) {
+// Each expression belongs to exactly one Emit, even when a nested call or
+// short-circuit branch interrupts a larger expression in the same arena.
+priv fn TintFunction.flush(mut f: TintFunction, mut out: Vec<std.json.Value>) {
+    let start = f.pending
+    let end = f.expressions.len()
+    f.pending = end
     if start == end { return }
     let info = ir_num("start",start)
     add_member(mut info,"end",std.json.Value.from_u64(end))
@@ -186,6 +196,70 @@ priv fn tint_literal(n: i64) -> std.json.Value {
 }
 
 
+// These math intrinsics are not folded by the reference frontend's
+// constant evaluator (Naga 31.0.1). An enclosing operator must retain
+// their runtime dependence too.
+priv fn tint_runtime_math(name: str) -> bool {
+    match name {
+        "modf" | "frexp" | "ldexp" | "mix" | "smoothstep" | "transpose" | "determinant" | "quantizeToF16" |
+        "pack4x8snorm" | "pack4x8unorm" | "pack2x16snorm" | "pack2x16unorm" | "pack2x16float" |
+        "pack4xI8" | "pack4xU8" | "pack4xI8Clamp" | "pack4xU8Clamp" |
+        "unpack4x8snorm" | "unpack4x8unorm" | "unpack2x16snorm" | "unpack2x16unorm" |
+        "unpack2x16float" | "unpack4xI8" | "unpack4xU8" => true
+        _ => false
+    }
+}
+
+// Tint can resolve the value of an entire expression with a short-circuit
+// operand, even when the syntax belongs to a runtime block. The reference
+// frontend still lowers the RHS and its calls into a conditional block. Keep
+// enclosing operators too, e.g. !(true || helper()). A const declaration
+// really does evaluate only the selected operands.
+priv fn TintFunction.constant_tree(f: TintFunction, e: std.json.Value, depth: u64, infer: bool) -> bool {
+    if depth > 256u64 { return false }
+    if e.get_view("op") is .Some(op) && (op.as_str() == .Some("&&") || op.as_str() == .Some("||")) { return false }
+
+    if j_opt_str(e,"target") == .Some("builtin") && tint_runtime_math(j_opt_str(e,"name") ?? "") { return false }
+    // Tint omits ConstantValue on a skipped RHS. Retain constant folding
+    // for arithmetic made solely of constants. Runtime identifiers, user
+    // calls, derivatives and resource operations must still be audited.
+    if infer {
+        match j_opt_str(e,"kind") ?? "" {
+            "literal" => return true
+            "identifier" => {
+                let .Some(binding) = f.resolve(ir_field(e,"id")) else { return false }
+                return binding.constant
+            }
+            "unary" | "binary" | "member" | "swizzle" | "index" => {}
+            "call" => {
+                match j_opt_str(e,"target") ?? "" {
+                    "conversion" | "constructor" => {}
+                    "builtin" => match tint_builtin(j_opt_str(e,"name") ?? "") {
+                        "Math" | "Select" | "Relational" | "As" => {}
+                        _ => return false
+                    }
+                    _ => return false
+                }
+            }
+            _ => return false
+        }
+    }
+    for key in ["left","right","expr","base","index"] {
+        if e.get_view(key) is .Some(child) && !f.constant_tree(child,depth+1u64,infer) { return false }
+    }
+    if e.get_view("args") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if !f.constant_tree(items[i],depth+1u64,infer) { return false }
+        }
+    }
+    true
+}
+
+priv fn TintFunction.foldable(f: TintFunction, e: std.json.Value, depth: u64) -> bool {
+    if ir_field(e,"constant") == 1u64 { return f.const_scope || f.constant_tree(e,depth,false) }
+    f.skipped && f.constant_tree(e,depth,true)
+}
+
 // An expression arena number always identifies a single computation. Emit
 // charges the enclosing block once. A call additionally charges its callee
 // through a statement in that same block. A read of a local is a Load, while
@@ -196,9 +270,12 @@ priv fn TintFunction.expr(
 ) -> Result<u64, EngineFault> {
     if depth > 256u64 { return .Err(ir_invalid("expression nesting limit")) }
     let kind = j_req_str(e,"kind")?
-    // Scalar results fold completely. The validator retains vector
-    // constructors as a Compose/Splat expression, even for constant inputs.
-    if !address && ir_field(e,"constant") == 1u64 && !(kind == "call" && j_opt_str(e,"target") == .Some("constructor")) {
+    // Folded vectors still appear as a composition of their scalar results.
+    // Constructors are handled below to retain matrix column structure.
+    if !address && f.foldable(e,depth) && !(kind == "call" && j_opt_str(e,"target") == .Some("constructor")) {
+        if kind != "identifier" && types.at_view(ir_field(e,"type")) is .Some(t) && j_opt_str(t,"kind") == .Some("vector") {
+            return .Ok(f.add(text_value("Compose")))
+        }
         if e.get_view("integer") is .Some(n) && n.as_i64() is .Some(i) {
             return .Ok(f.add(tint_literal(i)))
         }
@@ -223,10 +300,42 @@ priv fn TintFunction.expr(
             let .Some(a) = e.get_view("left") else { return .Err(ir_invalid("left operand")) }
             let .Some(b) = e.get_view("right") else { return .Err(ir_invalid("right operand")) }
             let left = f.expr(a,types,calls,mut out,false,depth+1u64)?
-            let right = f.expr(b,types,calls,mut out,false,depth+1u64)?
             let op = j_req_str(e,"op")?
-            if tint_broadcast(op,types,a,b) { let _ = f.add(text_value("Splat")) }
-            f.add(tint_binary(op,left,right))
+            if op == "&&" || op == "||" {
+                // lhs && rhs  -> if lhs  { tmp = rhs } else { tmp = false }
+                // lhs || rhs  -> if !lhs { tmp = rhs } else { tmp = true }
+                // Negation of a constant is itself free. A synthetic local
+                // has no source assignment to report as a discarded write.
+                let disjunction = op == "||"
+                let condition = left
+                if disjunction {
+                    if f.foldable(a,depth+1u64) { condition = f.add(text_value("Literal")) }
+                    else {
+                        let negate = ir_num("expr",left)
+                        add_member(mut negate,"op",text_value("LogicalNot"))
+                        condition = f.add(ir_key("Unary",move negate))
+                    }
+                }
+                let fallback = f.add(ir_key("Literal",ir_key("Bool",std.json.Value.Bool { value: disjunction })))
+                let ptr = f.add(ir_num("LocalVariable",f.locals.len()))
+                f.locals.push(ir_num("ty",ir_field(e,"type")))
+                f.flush(mut out)
+                let yes = Vec.new<std.json.Value>()
+                let no = Vec.new<std.json.Value>()
+                let skipped = f.skipped
+                f.skipped = skipped || ir_field(e,"constant") == 1u64
+                let right = f.expr(b,types,calls,mut yes,false,depth+1u64)?
+                f.skipped = skipped
+                f.flush(mut yes)
+                tint_store(mut yes,ptr,right)
+                tint_store(mut no,ptr,fallback)
+                out.push(tint_branch(condition,move yes,move no))
+                f.add(ir_key("Load",ir_num("pointer",ptr)))
+            } else {
+                let right = f.expr(b,types,calls,mut out,false,depth+1u64)?
+                if tint_broadcast(op,types,a,b) { let _ = f.add(text_value("Splat")) }
+                f.add(tint_binary(op,left,right))
+            }
         }
         "unary" => {
             let .Some(arg) = e.get_view("expr") else { return .Err(ir_invalid("unary operand")) }
@@ -272,6 +381,7 @@ priv fn TintFunction.expr(
             match target {
                 "user" => {
                     let .Some(which) = calls.get_view(name) else { return .Err(ir_invalid("unknown function ${name}")) }
+                    f.flush(mut out)
                     out.push(ir_key("Call",ir_num("function",which)))
                     f.add(text_value("CallResult"))
                 }
@@ -282,7 +392,18 @@ priv fn TintFunction.expr(
                     }
                     f.add(ir_key("As",move info))
                 }
-                "constructor" => f.add(text_value(if args.len() == 0u64 { "ZeroValue" } else { "Compose" }))
+                "constructor" => {
+                    // A matrix constructed from scalars first composes each
+                    // column vector. Explicit columns already carry that cost.
+                    if types.at_view(ir_field(e,"type")) is .Some(t) && j_opt_str(t,"kind") == .Some("matrix") {
+                        let width = ir_field(t,"width")
+                        let rows = ir_field(t,"rows")
+                        if width <= 4u64 && rows <= 4u64 && args.len() == width * rows {
+                            for _ in 0u64..width { let _ = f.add(text_value("Compose")) }
+                        }
+                    }
+                    f.add(text_value(if args.len() == 0u64 { "ZeroValue" } else { "Compose" }))
+                }
                 "builtin" => f.add(text_value(tint_builtin(name)))
                 _ => return .Err(ir_invalid("unknown call target"))
             }
@@ -295,12 +416,16 @@ priv fn TintFunction.expr(
     .Ok(index)
 }
 
-priv fn TintFunction.store(
-    mut f: TintFunction, stmt: std.json.Value, mut out: Vec<std.json.Value>, pointer: u64, value: u64,
-) {
+priv fn tint_store(mut out: Vec<std.json.Value>, pointer: u64, value: u64) {
     let row = ir_num("pointer",pointer)
     add_member(mut row,"value",std.json.Value.from_u64(value))
     out.push(ir_key("Store",move row))
+}
+
+priv fn TintFunction.store(
+    mut f: TintFunction, stmt: std.json.Value, mut out: Vec<std.json.Value>, pointer: u64, value: u64,
+) {
+    tint_store(mut out,pointer,value)
     let span = Vec.with_capacity<std.json.Value>(3u64)
     span.push(std.json.Value.from_u64(pointer))
     span.push(std.json.Value.from_u64(ir_field(stmt,"start")))
@@ -310,24 +435,30 @@ priv fn TintFunction.store(
 
 priv fn TintFunction.variable(
     mut f: TintFunction, stmt: std.json.Value, types: std.json.Value, calls: pe_codec.SortedMap<u64>,
-    mut out: Vec<std.json.Value>, depth: u64,
+    mut out: Vec<std.json.Value>,
 ) -> Result<(),EngineFault> {
     let .Some(decl) = stmt.get_view("var") else { return .Err(ir_invalid("missing declaration")) }
-    let start = f.expressions.len()
+    f.pending = f.expressions.len()
     let value: Option<u64> = .None
     let folded = false
     if decl.get_view("init") is .Some(init) {
+        f.const_scope = j_opt_str(decl,"kind") == .Some("const")
         value = .Some(f.expr(init,types,calls,mut out,false,0u64)?)
-        folded = ir_field(init,"constant") == 1u64 || j_opt_str(init,"kind") == .Some("literal")
+        folded = f.foldable(init,0u64) || j_opt_str(init,"kind") == .Some("literal")
+        f.const_scope = false
     }
-    tint_emit(mut out,start,f.expressions.len())
+    f.flush(mut out)
     if j_req_str(decl,"kind")? == "var" {
         let pointer = f.add(ir_num("LocalVariable",f.locals.len()))
         let local = ir_num("ty",ir_field(decl,"type"))
         if value is .Some(index) {
-            // A nested declaration is executed on each entry into its block.
-            if folded && depth == 0u64 { add_member(mut local,"init",std.json.Value.from_u64(index)) }
+            // A constant initializer may be hoisted across an ordinary
+            // conditional. Each loop iteration must still initialize locals.
+            if folded && !f.inside_loop { add_member(mut local,"init",std.json.Value.from_u64(index)) }
             else { f.store(stmt,mut out,pointer,index) }
+        } else if f.inside_loop {
+            let zero = f.add(ir_num("ZeroValue",ir_field(decl,"type")))
+            tint_store(mut out,pointer,zero)
         }
         f.locals.push(move local)
         f.bind(decl,pointer,true)
@@ -342,13 +473,13 @@ priv fn TintFunction.assign(
     mut f: TintFunction, stmt: std.json.Value, types: std.json.Value, calls: pe_codec.SortedMap<u64>,
     mut out: Vec<std.json.Value>,
 ) -> Result<(),EngineFault> {
-    let start = f.expressions.len()
+    f.pending = f.expressions.len()
     let .Some(lhs) = stmt.get_view("left") else { return .Err(ir_invalid("assignment without a target")) }
     let op = j_req_str(stmt,"op")?
     if j_opt_str(lhs,"kind") == .Some("phony") {
         let .Some(rhs) = stmt.get_view("right") else { return .Err(ir_invalid("missing value")) }
         let _ = f.expr(rhs,types,calls,mut out,false,0u64)?
-        tint_emit(mut out,start,f.expressions.len())
+        f.flush(mut out)
         return .Ok(())
     }
     let ptr = f.expr(lhs,types,calls,mut out,true,0u64)?
@@ -363,7 +494,7 @@ priv fn TintFunction.assign(
         }
         next = f.add(tint_binary(op,read,next))
     }
-    tint_emit(mut out,start,f.expressions.len())
+    f.flush(mut out)
     f.store(stmt,mut out,ptr,next)
     .Ok(())
 }
@@ -402,10 +533,10 @@ priv fn TintFunction.condition(
     mut f: TintFunction, stmt: std.json.Value, types: std.json.Value, calls: pe_codec.SortedMap<u64>,
     mut out: Vec<std.json.Value>,
 ) -> Result<u64,EngineFault> {
-    let start = f.expressions.len()
+    f.pending = f.expressions.len()
     let .Some(cond) = stmt.get_view("cond") else { return .Err(ir_invalid("missing condition")) }
     let h = f.expr(cond,types,calls,mut out,false,0u64)?
-    tint_emit(mut out,start,f.expressions.len())
+    f.flush(mut out)
     .Ok(h)
 }
 
@@ -416,14 +547,14 @@ priv fn TintFunction.statement(
     if depth > 64u64 { return .Err(ir_invalid("statement nesting limit")) }
     let kind = j_req_str(stmt,"kind")?
     match kind {
-        "decl" => f.variable(stmt,types,calls,mut out,depth)?
+        "decl" => f.variable(stmt,types,calls,mut out)?
         "assign" | "increment" => f.assign(stmt,types,calls,mut out)?
         "call" | "return" => {
-            let start = f.expressions.len()
+            f.pending = f.expressions.len()
             if stmt.get_view("expr") is .Some(e) {
                 let _ = f.expr(e,types,calls,mut out,false,0u64)?
             }
-            tint_emit(mut out,start,f.expressions.len())
+            f.flush(mut out)
             if kind == "return" { out.push(text_value("Return")) }
         }
         "if" => {
@@ -441,6 +572,8 @@ priv fn TintFunction.statement(
         }
         "for" | "while" | "loop" => {
             if stmt.get_view("init") is .Some(init) { f.statement(init,types,calls,mut out,depth)? }
+            let nested = f.inside_loop
+            f.inside_loop = true
             let body = Vec.new<std.json.Value>()
             if stmt.get_view("cond") is .Some(_) {
                 let h = f.condition(stmt,types,calls,mut body)?
@@ -460,6 +593,7 @@ priv fn TintFunction.statement(
                 }
             }
             add_member(mut turn,"continuing",list_value(move cont))
+            f.inside_loop = nested
             out.push(ir_key("Loop",move turn))
         }
         "switch" => {
