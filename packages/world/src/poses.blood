@@ -249,6 +249,17 @@ pub fn Poses.place_of(p: Poses, who: ActorId) -> Option<u64> {
     .Some(p.places[i].to_u64())
 }
 
+/// Most SDK slots have the same number in the pose table. A hand-built
+/// world can use another order, so check its name before trusting the hint.
+fn Poses.driver_place(p: Poses, hint: u64, id: str) -> Option<u64> {
+    if hint < p.places.len() && p.places[hint] != NOWHERE {
+        let place = p.places[hint].to_u64()
+        if p.key_at(place) is .Some(key) && key == id { return .Some(place) }
+    }
+    let .Some(who) = p.ref_of(id) else { return .None }
+    p.place_of(who)
+}
+
 pub fn Poses.contains(p: Poses, id: str) -> bool { p.ref_of(id) is .Some(_) }
 
 pub fn Poses.get_view(p: Poses, id: str) -> Option<view ActorPose> {
@@ -346,11 +357,14 @@ priv fn Poses.keep(mut p: Poses, place: u64) {
         p.mark(place, WRITTEN)
     }
     if p.old_rows[place] != NOWHERE { return }
-    let pose = p.now[place].clone_pose()
+    p.remember(place, p.now[place].clone_pose())
+    p.copies += 1u64
+}
+
+priv fn Poses.remember(mut p: Poses, place: u64, move pose: ActorPose) {
     pose.seconds = p.clocks[place]
     p.old_rows[place] = p.old.len().to_u32()
     p.old.push(KeptPose { place: place.to_u32(), pose: move pose })
-    p.copies += 1u64
 }
 
 /// Remembers what the tick began with, where `old` alone will not say it.
@@ -450,12 +464,24 @@ pub fn Poses.touch(mut p: Poses, who: ActorId) -> bool {
     true
 }
 
+/// A complete replacement supplies its own validated pose. Move the old
+/// one directly to the interpolation and undo log on the first write.
+fn Poses.replace_at(mut p: Poses, place: u64, move pose: ActorPose) {
+    if !p.moved_on || p.old_rows[place] != NOWHERE {
+        p.keep(place)
+        p.now[place] = move pose
+        return
+    }
+    p.mark(place, WRITTEN)
+    let previous = std.mem.replace(mut p.now[place], move pose)
+    p.remember(place, move previous)
+}
+
 /// The whole pose of an actor. One that is new gets the next number.
 pub fn Poses.set(mut p: Poses, id: str, move pose: ActorPose) {
     if p.ref_of(id) is .Some(who) {
         let place = p.places[who.index.to_u64()].to_u64()
-        p.keep(place)
-        p.now[place] = move pose
+        p.replace_at(place, move pose)
         return
     }
     let index: u64 = match p.id_of(id) { .Some(known) => known.index.to_u64(), .None => p.places.len() }

@@ -89,30 +89,43 @@ priv struct HalfEdgeRec {
     pub opp_vertex: u16
 }
 
+/// The builder emits half-edges by (triangle, edge). A stable pass on k1,
+/// then k0 preserves that tie break, including non-manifold edges. Canonical
+/// corner numbers form a dense range, so both passes take linear time.
 @deterministic
-priv fn half_edge_less(a: HalfEdgeRec, b: HalfEdgeRec) -> bool {
-    if a.k0 != b.k0 { return a.k0 < b.k0 }
-    if a.k1 != b.k1 { return a.k1 < b.k1 }
-    if a.tri != b.tri { return a.tri < b.tri }
-    a.edge < b.edge
-}
-
-@deterministic
-priv fn sort_half_edges(mut xs: Vec<HalfEdgeRec>) {
+priv fn sort_half_edges(mut xs: Vec<HalfEdgeRec>, corners: u64) {
     let n = xs.len()
     if n <= 1u64 { return }
-    let gap: u64 = n / 2u64
-    while gap > 0u64 {
-        for i in gap..n {
-            let tmp = xs[i]
-            let j = i
-            while j >= gap && half_edge_less(tmp, xs[j - gap]) {
-                xs[j] = xs[j - gap]
-                j -= gap
-            }
-            xs[j] = tmp
-        }
-        gap /= 2u64
+    let slots = Vec.with_capacity<u32>(corners)
+    for _ in 0u64..corners { slots.push(0u32) }
+    let scratch = Vec.with_capacity<HalfEdgeRec>(n)
+    for i in 0u64..n {
+        slots[xs[i].k1.to_u64()] += 1u32
+        scratch.push(xs[i])
+    }
+    let next = 0u32
+    for i in 0u64..corners {
+        let count = slots[i]
+        slots[i] = next
+        next += count
+    }
+    for i in 0u64..n {
+        let key = xs[i].k1.to_u64()
+        scratch[slots[key].to_u64()] = xs[i]
+        slots[key] += 1u32
+    }
+    for i in 0u64..corners { slots[i] = 0u32 }
+    for i in 0u64..n { slots[scratch[i].k0.to_u64()] += 1u32 }
+    next = 0u32
+    for i in 0u64..corners {
+        let count = slots[i]
+        slots[i] = next
+        next += count
+    }
+    for i in 0u64..n {
+        let key = scratch[i].k0.to_u64()
+        xs[slots[key].to_u64()] = scratch[i]
+        slots[key] += 1u32
     }
 }
 
@@ -251,7 +264,7 @@ pub fn MeshTree.build(vertices: [[f32; 3]], triangles: [[u16; 3]]) -> MeshTree {
             })
         }
     }
-    sort_half_edges(mut half_edges)
+    sort_half_edges(mut half_edges, num_canon)
 
     let tri_edges = Vec.with_capacity<[MeshEdgeData; 3]>(nt)
     let bnd = MeshEdgeData.boundary()
@@ -957,4 +970,31 @@ pub fn MeshTreeCache.intern(mut cache: MeshTreeCache, body_in: Body) -> Result<S
         }
         _ => .Ok(SharedMeshBody { body: move b, tree_id: .None, tree: .None })
     }
+}
+
+test "canonical half edges retain triangle and edge order within each shared pair" {
+    let edges = Vec.new<HalfEdgeRec>()
+    sort_half_edges(mut edges, 0u64)
+    for tri in 0u32..53u32 {
+        for edge in 0u8..3u8 {
+            // Repeated pairs include distinct sides of the same triangle,
+            // as when vertices share a canonical corner.
+            let lo = (tri * 7u32 + (edge.to_u32() >> 1u32)) % 5u32
+            let hi = 5u32 + ((tri * 3u32 + 4u32) % 7u32)
+            edges.push(HalfEdgeRec { k0: lo, k1: hi, tri, edge, opp_vertex: (tri * 3u32 + edge.to_u32()).to_u16() })
+        }
+    }
+    let expected = edges.clone()
+    sort_half_edges(mut edges, 12u64)
+    let at = 0u64
+    for lo in 0u32..5u32 {
+        for hi in 5u32..12u32 {
+            for i in 0u64..expected.len() {
+                if expected[i].k0 != lo || expected[i].k1 != hi { continue }
+                assert edges[at] == expected[i]
+                at += 1u64
+            }
+        }
+    }
+    assert at == edges.len()
 }
