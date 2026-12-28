@@ -95,6 +95,15 @@ These are means of the two process medians in milliseconds and final Wasm linear
 
 Dense motion exposed a memory regression against Rust despite faster tick times. The previous frame was still using a full actor pose for each moving actor in all 16 retained checkpoints. Packing those poses too (player `9fbe8ca96836d8f0`) reduced dense serial and worker memory to 31.19 and 39.31 MiB with identical replay checks. The dense medians in that repeat were 2.007 ms for Rust, 0.971 ms for serial Venom and 1.231 ms for the worker. Linear memory includes retained allocator capacity. The table cannot distinguish live state from allocator slack or predict the frame rate of a linked game.
 
+### Continuous controls and saves
+
+`city-inputs.mjs` compares the tick, ledger, receipt, digest, complete saved input list, replay and branching on a single driver. A new command arrives on every tick. The last four commands arrive out of order and twice each, testing both idempotence and ordering. The replay check uses 1,000 inputs. The optional benchmark uses 12,000 per process in both execution orders and records control plus tick timing separately from three saves per interval.
+
+```sh
+node tests/e2e/city-inputs.mjs "$RUST_WEB"/app-* "$VENOM_WEB"/app-* \
+  --bench target/city-inputs.json
+```
+
 ## Linked game setup
 
 Rows 1–3 and 13–16 have a working path for a game compiled with its player. Set `PE_LINK_GAME` to the absolute path of a manifest containing `game`, `rules`, `package`, `namespace` and a `packages` map from package names to relative paths. Generate the project’s rules file with `python3 scripts/link_game.py --script "$PE_LINK_GAME" > "$PROJECT/scripts/$RULES.venom"` from the engine checkout, where `PROJECT` is the game directory and `RULES` is the manifest’s rules name. Build the desktop and web players with the same manifest. A change to a linked package requires regenerating the binding and rebuilding both players.

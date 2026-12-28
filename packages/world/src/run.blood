@@ -92,51 +92,66 @@ pub fn Command.clone_cmd(c: Command) -> Command {
     }
 }
 
-/// Input command tape indexed by tick (`crates/world/src/run/tape.rs`).
+/// A chronological tape. Equal ticks keep arrival order. A live run
+/// usually appends to the end. The key index names ticks, so inserting
+/// an earlier order never invalidates the positions of other requests.
 pub struct Tape {
     pub commands: Vec<Command>
+    keys: std.Map<str, u32> = std.Map.new<str, u32>()
 }
 
-pub fn Tape.new() -> Tape {
-    Tape { commands: Vec.new<Command>() }
-}
+pub fn Tape.new() -> Tape { Tape { commands: Vec.new<Command>() } }
 
 pub fn Tape.clone_tape(t: Tape) -> Tape {
-    let out = Vec.with_capacity<Command>(t.commands.len())
-    for i in 0u64..t.commands.len() { out.push(t.commands[i].clone_cmd()) }
-    Tape { commands: move out }
+    Tape { commands: t.commands.clone(), keys: t.keys.clone() }
+}
+
+/// First command after tick, including the fast path for live controls.
+fn Tape.after(t: Tape, tick: u32) -> u64 {
+    let hi = t.commands.len()
+    if hi == 0u64 || t.commands[hi - 1u64].tick <= tick { return hi }
+    let lo = 0u64
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if t.commands[mid].tick <= tick { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn Tape.span(t: Tape, tick: u32) -> (u64, u64) {
+    let end = t.after(tick)
+    let start = end
+    // At most 128 commands are admitted on any one tick.
+    while start > 0u64 && t.commands[start - 1u64].tick == tick { start -= 1u64 }
+    (start, end)
 }
 
 pub fn Tape.push(mut t: Tape, move cmd: Command) {
-    t.commands.push(move cmd)
+    let at = t.after(cmd.tick)
+    let _ = t.keys.insert(cmd.id.clone(), cmd.tick)
+    if at == t.commands.len() {
+        t.commands.push(move cmd)
+    } else {
+        t.commands.insert(at, move cmd) catch { _ => { assert false } }
+    }
 }
 
 pub fn Tape.cut(mut t: Tape, tick: u32) {
-    let kept = Vec.with_capacity<Command>(t.commands.len())
-    for i in 0u64..t.commands.len() {
-        if t.commands[i].tick <= tick {
-            kept.push(t.commands[i].clone_cmd())
-        }
-    }
-    t.commands = move kept
+    let n = t.after(tick)
+    for i in n..t.commands.len() { let _ = t.keys.remove(t.commands[i].id) }
+    t.commands.truncate(n)
 }
 
 pub fn Tape.at_tick(t: Tape, tick: u32) -> Vec<Command> {
-    let out = Vec.new<Command>()
-    for i in 0u64..t.commands.len() {
-        if t.commands[i].tick == tick {
-            out.push(t.commands[i].clone_cmd())
-        }
-    }
-    out
+    let (start, end) = t.span(tick)
+    let out = Vec.with_capacity<Command>(end - start)
+    for i in start..end { out.push(t.commands[i].clone_cmd()) }
+    move out
 }
 
 pub fn Tape.count_at_tick(t: Tape, tick: u32) -> u64 {
-    let n = 0u64
-    for i in 0u64..t.commands.len() {
-        if t.commands[i].tick == tick { n += 1u64 }
-    }
-    n
+    let (start, end) = t.span(tick)
+    end - start
 }
 
 /// Snapshot checkpoint used by `seek`, `save_snapshot`, and `restore_snapshot`.
@@ -895,27 +910,25 @@ pub fn Run.enqueue<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move cmd: 
         let _ = read_input(cmd.input_json)?
     }
     if !valid_id(cmd.id) { return .Err("invalid_input_id") }
-    // Idempotent duplicate request ID check (matching `origin/main`)
-    for i in 0u64..r.inputs.commands.len() {
-        if r.inputs.commands[i].id == cmd.id {
-            let existing_tick = r.inputs.commands[i].tick
-            let check = cmd.clone_cmd()
-            if check.tick == 0u32 { check.tick = existing_tick }
-            if same_command(r.inputs.commands[i], check) {
+    if r.inputs.keys.lookup(cmd.id) is .Some(existing_tick) {
+        if cmd.tick == 0u32 { cmd.tick = existing_tick }
+        let (start, end) = r.inputs.span(existing_tick)
+        for i in start..end {
+            if r.inputs.commands[i].id == cmd.id && same_command(r.inputs.commands[i], cmd) {
                 return .Ok(existing_tick)
             }
-            return .Err("request_key_mismatch")
         }
+        return .Err("request_key_mismatch")
     }
     if !(r.state.result is .None) { return .Err("match_finished") }
     let t = if cmd.tick == 0u32 { r.state.tick + 1u32 } else { cmd.tick }
     if t <= r.state.tick || t > r.state.limit { return .Err("invalid_input_tick") }
-    if r.inputs.commands.len() >= r.input_capacity() { return .Err("input_capacity") }
-    let on_tick: u64 = 0u64
-    for i in 0u64..r.inputs.commands.len() {
-        if r.inputs.commands[i].tick == t { on_tick += 1u64 }
-    }
-    if on_tick + 1u64 > 128u64 { return .Err("too_many_orders") }
+    // Only retained inputs count on a branch. Delay the cut until all
+    // checks have passed, so invalid requests leave the old run usable.
+    let branching = r.state.tick < r.horizon
+    let retained = if branching { r.inputs.after(r.state.tick) } else { r.inputs.commands.len() }
+    if retained >= r.input_capacity() { return .Err("input_capacity") }
+    if !branching && r.inputs.count_at_tick(t) >= 128u64 { return .Err("too_many_orders") }
     r.forget_future()
     cmd.tick = t
     r.inputs.push(move cmd)

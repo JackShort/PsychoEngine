@@ -166,6 +166,12 @@ def main():
         if workers.returncode:
             raise RuntimeError(workers.stderr or workers.stdout)
         report["worker"] = json.loads(workers.stdout)
+        inputs = subprocess.run(["node", Path(__file__).with_name("city-inputs.mjs"),
+                                 *(next(path.glob("app-*")) for path in roots.values())],
+                                cwd=ROOT, text=True, capture_output=True, timeout=120)
+        if inputs.returncode:
+            raise RuntimeError(inputs.stderr or inputs.stdout)
+        report["inputs"] = json.loads(inputs.stdout)
     errors = []
     for clock in dict.fromkeys(args.clock or ["tick", "omitted"]):
         result = measure(roots, out, clock, args)
