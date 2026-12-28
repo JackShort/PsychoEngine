@@ -1,0 +1,122 @@
+/// Offline shader reflection goes through the same static library as the native CLI.
+namespace pe.ffi.wgpu
+
+priv fn reflect_source(source: str, expected_status: u32) -> str needs { WgslRaw, std.test.Asserts } {
+    let small = Vec.filled<u8>(8u64, 0u8)
+    let status = 99u32
+    let needed = WgslRaw.specialize(source, mut small.items.slice_mut(0u64, 8u64), mut status)
+    assert status == expected_status
+    assert needed > 8u64 && needed < 4194304u64
+    let out = Vec.filled<u8>(needed, 0u8)
+    status = 99u32
+    assert WgslRaw.specialize(source, mut out.items.slice_mut(0u64, needed), mut status) == needed
+    assert status == expected_status
+    assert std.slice.eq<u8>(small.view_of(), out.view_of()[0u64..8u64])
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "Tint reflects original WGSL declarations, constant bounds and UTF-8 assignment locations" {
+    if std.os.target_os() != 1u8 { return }
+    provide { WgslRaw } {
+        let source = r#"const K = 2 * 4;
+struct S { slots: array<vec3f,K> }
+var<private> item:S;
+fn surface(n:u32)->f32 {
+    // 雨
+    item.slots[n] /* ; */ = vec3f(other(n));
+    switch n { case 1, 3: { return 0.0; } default: {} }
+    return item.slots[n].x;
+}
+fn other(i:u32)->f32 { return 1.0 / f32(i); }"#
+        let data = reflect_source(source, 0u32)
+        let root = std.json.Value.parse(data) catch { _ => { assert false; return } }
+        assert root.get_view("kind") is .Some(.Str { value }) && value == "tint"
+        let .Some(constants) = root.get_view("constants") else { assert false; return }
+        let .Some(k) = constants.at_view(0u64) else { assert false; return }
+        assert k.get_view("integer") is .Some(n) && n.as_u64() == .Some(8u64)
+        let .Some(fs) = root.get_view("functions") else { assert false; return }
+        assert fs.at_view(0u64) is .Some(f) && f.get_view("name") is .Some(.Str { value }) && value == "other"
+        let .Some(surface) = fs.at_view(1u64) else { assert false; return }
+        let .Some(body) = surface.get_view("body") else { assert false; return }
+        let .Some(write) = body.at_view(0u64) else { assert false; return }
+        let .Some(first) = write.get_view("start") else { assert false; return }
+        let .Some(last) = write.get_view("end") else { assert false; return }
+        let start = first.as_u64() ?? 0u64
+        let end = last.as_u64() ?? 0u64
+        assert source[start..end] == "item.slots[n] /* ; */ = vec3f(other(n))"
+        let .Some(choice) = body.at_view(1u64) else { assert false; return }
+        let .Some(cases) = choice.get_view("cases") else { assert false; return }
+        let .Some(otherwise) = cases.at_view(1u64) else { assert false; return }
+        assert otherwise.get_view("selectors") is .Some(choices) && choices.at_view(0u64) is .Some(.Null)
+    }
+}
+
+test "Tint checks invalid source and pipeline overrides without a GPU" {
+    if std.os.target_os() != 1u8 { return }
+    provide { WgslRaw } {
+        assert reflect_source("fn bad(){ var v:u32=1.0; }", 1u32).contains("wgsl:1:")
+        assert reflect_source("override n:u32; @compute @workgroup_size(n) fn go(){}", 3u32).contains("override")
+        let source = "override n:u32=8u; @compute @workgroup_size(n) fn go(){}"
+        let report = reflect_source(source, 0u32)
+        assert report.contains("\"stage\":\"compute\"")
+        assert report.contains("\"kind\":\"override\"")
+    }
+}
+
+test "Tint retains the engine material library around fragment and vertex code" {
+    if std.os.target_os() != 1u8 { return }
+    let masters = pe_codec.SortedMap.new<str>()
+    let _ = masters.insert("glaze", r#"{
+        "surface":"var o = oe_surface(p); o.base = oe_noise33(p.position); return o;",
+        "vertex":"var o = oe_vertex(v); o.offset = oe_noise33(v.position); return o;"
+    }"#)
+    let issues = Vec.new<world.Issue>()
+    let lib = world.MaterialLibrary.from_texts(pe_codec.SortedMap.new<str>(), masters, pe_codec.SortedMap.new<str>(), mut issues)
+    assert issues.is_empty()
+    let probes = lib.shader_probes("glaze") catch { _ => { assert false; return } }
+    assert probes.len() == 2u64
+    provide { WgslRaw } {
+        for probe in probes {
+            let data = reflect_source(probe.source, 0u32)
+            let root = std.json.Value.parse(data) catch { _ => { assert false; return } }
+            let .Some(fs) = root.get_view("functions") else { assert false; return }
+            let stage = if probe.vertex { "vertex" } else { "fragment" }
+            let entry = false
+            let unused = false
+            for i in 0u64..fs.len() {
+                let .Some(f) = fs.at_view(i) else { assert false; return }
+                let .Some(.Str { value: name }) = f.get_view("name") else { assert false; return }
+                if name == probe.entry {
+                    entry = f.get_view("stage") is .Some(.Str { value }) && value == stage
+                }
+                if name == "oe_fbm33" { unused = true }
+            }
+            assert entry && unused
+            assert root.get_view("overrides") is .Some(items) && items.len() == 1u64
+        }
+    }
+}
+
+test "Tint distinguishes implicit loads from references and folded floating point values" {
+    if std.os.target_os() != 1u8 { return }
+    provide { WgslRaw } {
+        let source = "fn f() -> f32 { var x = 1.0; x = x + 2.0 * 0.25; return x; }"
+        let data = reflect_source(source, 0u32)
+        let root = std.json.Value.parse(data) catch { _ => { assert false; return } }
+        let .Some(fs) = root.get_view("functions") else { assert false; return }
+        let .Some(f) = fs.at_view(0u64) else { assert false; return }
+        let .Some(body) = f.get_view("body") else { assert false; return }
+        let .Some(write) = body.at_view(1u64) else { assert false; return }
+        let .Some(dst) = write.get_view("left") else { assert false; return }
+        let .Some(src) = write.get_view("right") else { assert false; return }
+        let .Some(read) = src.get_view("left") else { assert false; return }
+        let .Some(half) = src.get_view("right") else { assert false; return }
+        assert dst.get_view("reference") is .Some(n) && n.as_u64() == .Some(1u64)
+        assert dst.get_view("load") is .None
+        assert read.get_view("load") is .Some(n) && n.as_u64() == .Some(1u64)
+        assert read.get_view("reference") is .None
+        assert half.get_view("constant") is .Some(n) && n.as_u64() == .Some(1u64)
+        assert half.get_view("integer") is .None
+        assert src.get_view("constant") is .None
+    }
+}

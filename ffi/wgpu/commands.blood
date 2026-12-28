@@ -1,0 +1,568 @@
+/// The driver sees typed operations, never the PE command stream. Bounds checks
+/// on words, payload ranges and variable-length arrays all run in Venom.
+namespace pe.ffi.wgpu
+
+priv enum PacketError { Truncated, Unknown, Forbidden }
+
+@inline
+priv fn take_words(words: [u32], mut pos: u64, n: u64) -> [u32] fails { PacketError } {
+    if n > words.len() - pos { fail PacketError.Truncated }
+    let from = pos
+    pos += n
+    words[from..pos]
+}
+
+@inline
+priv fn data_range(data: [u8], offset: u32, count: u32) -> [u8] fails { PacketError } {
+    let start = offset.to_u64()
+    let end = start + count.to_u64()
+    if end > data.len() { fail PacketError.Truncated }
+    data[start..end]
+}
+
+@inline
+priv fn real_value(bits: u32) -> f32 { std.f32.from_bits(bits) }
+
+@inline
+priv fn wide_value(lo: u32, hi: u32) -> u64 {
+    (hi.to_u64() << 32u64) | lo.to_u64()
+}
+
+priv fn constants(h: u64, stage: u32, w: [u32], mut pos: u64, bytes: [u8]) needs { WgpuRaw } fails { PacketError } {
+    let count = take_words(w, mut pos, 1u64)?[0u64]
+    for _ in 0u32..count {
+        let a = take_words(w, mut pos, 4u64)?
+        let key = data_range(bytes, a[0], a[1])?
+        let _ = WgpuRaw.dawn_constant(h, stage, key, std.f64.from_bits(wide_value(a[2], a[3])))
+    }
+}
+
+priv fn render_pipeline(h: u64, wide: bool, w: [u32], bytes: [u8]) -> i32 needs { WgpuRaw } fails { PacketError } {
+    let pos = 0u64
+    if !wide {
+        let a = take_words(w, mut pos, 14u64)?
+        let vs = data_range(bytes, a[3], a[4])?
+        let fs = data_range(bytes, a[5], a[6])?
+        let stride = a[9]
+        let flags = a[11]
+        if stride > 0u32 {
+            let _ = WgpuRaw.dawn_vertex_layout(h, stride, 0u32)
+            let _ = WgpuRaw.dawn_attribute(h, 16u32, 0u32, 0u32)
+            if stride >= 24u32 { let _ = WgpuRaw.dawn_attribute(h, 16u32, 12u32, 1u32) }
+            if stride >= 32u32 { let _ = WgpuRaw.dawn_attribute(h, 15u32, 24u32, 2u32) }
+        }
+        if a[8] != 255u32 {
+            let _ = WgpuRaw.dawn_depth(h, a[8], flags & 1u32, (flags >> 1u32) & 7u32, 0xffffffffu32, 0xffffffffu32, 0u32, 0.0f32, 0.0f32)
+        }
+        let _ = WgpuRaw.dawn_color_target(h, a[7], 15u32, flags & 32u32, 4u32, 5u32, 0u32, 1u32, 5u32, 0u32)
+        return WgpuRaw.dawn_render_pipeline(h, a[0], a[1], b"", a[2], vs, a[2], fs, 0u32, 0u32, a[10], 0u32, a[12], 0xffffffffu32, 0u32)
+    }
+    let v = take_words(w, mut pos, 7u64)?
+    let label = data_range(bytes, v[2], v[3])?
+    let vs = data_range(bytes, v[5], v[6])?
+    constants(h, 0u32, w, mut pos, bytes)?
+    let f = take_words(w, mut pos, 3u64)?
+    let fs = data_range(bytes, f[1], f[2])?
+    constants(h, 1u32, w, mut pos, bytes)?
+    let raster = take_words(w, mut pos, 5u64)?
+    if raster[4] != 255u32 {
+        let z = take_words(w, mut pos, 15u64)?
+        let _ = WgpuRaw.dawn_depth(h, raster[4], z[0], z[1], z[10], z[11], z[12], real_value(z[13]), real_value(z[14]))
+        let _ = WgpuRaw.dawn_stencil(h, 0u32, z[2], z[3], z[4], z[5])
+        let _ = WgpuRaw.dawn_stencil(h, 1u32, z[6], z[7], z[8], z[9])
+    }
+    let ms = take_words(w, mut pos, 4u64)?
+    for _ in 0u32..ms[3] {
+        let d = take_words(w, mut pos, 3u64)?
+        let _ = WgpuRaw.dawn_vertex_layout(h, d[0], d[1])
+        for _ in 0u32..d[2] {
+            let a = take_words(w, mut pos, 3u64)?
+            let _ = WgpuRaw.dawn_attribute(h, a[0], a[1], a[2])
+        }
+    }
+    let targets = take_words(w, mut pos, 1u64)?[0]
+    for _ in 0u32..targets {
+        let format = take_words(w, mut pos, 1u64)?[0]
+        if format == 255u32 {
+            let _ = WgpuRaw.dawn_color_target(h, format, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+            continue
+        }
+        let mask = take_words(w, mut pos, 2u64)?
+        if mask[1] == 1u32 {
+            let a = take_words(w, mut pos, 6u64)?
+            let _ = WgpuRaw.dawn_color_target(h, format, mask[0], 1u32, a[0], a[1], a[2], a[3], a[4], a[5])
+        } else {
+            let _ = WgpuRaw.dawn_color_target(h, format, mask[0], 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        }
+    }
+    WgpuRaw.dawn_render_pipeline(h, v[0], v[1], label, v[4], vs, f[0], fs, raster[0], raster[1], raster[2], raster[3], ms[0], ms[1], ms[2])
+}
+
+priv fn resource(h: u64, op: u32, w: [u32], bytes: [u8]) -> i32 needs { WgpuRaw } fails { PacketError } {
+    let pos = 0u64
+    if op == pe_gpu_abi.OP_CREATE_BUFFER {
+        let a = take_words(w, mut pos, 5u64)?
+        return WgpuRaw.dawn_buffer(h, a[0], a[1], a[2], data_range(bytes, a[3], a[4])?)
+    }
+    if op == pe_gpu_abi.OP_CREATE_TEXTURE {
+        let a = take_words(w, mut pos, 8u64)?
+        return WgpuRaw.dawn_texture(h, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], 1u32, b"")
+    }
+    if op == pe_gpu_abi.OP_WIDE_TEXTURE {
+        let a = take_words(w, mut pos, 11u64)?
+        return WgpuRaw.dawn_texture(h, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], data_range(bytes, a[9], a[10])?)
+    }
+    if op == pe_gpu_abi.OP_CREATE_TEXTURE_VIEW {
+        let a = take_words(w, mut pos, 6u64)?
+        return WgpuRaw.dawn_view(h, a[0], a[1], a[2], a[5], 0u32, a[3], std.num.max(1u32, a[4]), 0u32, 0u32, 0u32)
+    }
+    if op == pe_gpu_abi.OP_WIDE_VIEW {
+        let a = take_words(w, mut pos, 10u64)?
+        return WgpuRaw.dawn_view(h, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9])
+    }
+    if op == pe_gpu_abi.OP_CREATE_SAMPLER {
+        let a = take_words(w, mut pos, 5u64)?
+        return WgpuRaw.dawn_sampler(h, a[0], a[1], a[1], a[1], a[2], a[3], a[3], 0.0f32, 32.0f32, a[4], 1u32)
+    }
+    if op == pe_gpu_abi.OP_WIDE_SAMPLER {
+        let a = take_words(w, mut pos, 12u64)?
+        return WgpuRaw.dawn_sampler(h, a[0], a[1], a[2], a[3], a[4], a[5], a[6], real_value(a[7]), real_value(a[8]), a[9], a[10])
+    }
+    if op == pe_gpu_abi.OP_CREATE_SHADER_MODULE {
+        let a = take_words(w, mut pos, 5u64)?
+        return WgpuRaw.dawn_module(h, a[0], data_range(bytes, a[1], a[2])?, data_range(bytes, a[3], a[4])?)
+    }
+    if op == pe_gpu_abi.OP_CREATE_BIND_GROUP_LAYOUT || op == pe_gpu_abi.OP_WIDE_LAYOUT {
+        let header = take_words(w, mut pos, 2u64)?
+        for _ in 0u32..header[1] {
+            if op == pe_gpu_abi.OP_WIDE_LAYOUT {
+                let a = take_words(w, mut pos, 6u64)?
+                let _ = WgpuRaw.dawn_layout_entry(h, a[0], a[1], a[2], a[3], a[4], a[5])
+            } else {
+                let a = take_words(w, mut pos, 4u64)?
+                let kind = if a[2] == 3u32 { 5u32 } else if a[2] == 4u32 { 4u32 }
+                    else if a[3] == 1u32 { 2u32 } else if a[3] == 2u32 || a[2] != 1u32 { 3u32 } else { 1u32 }
+                let _ = WgpuRaw.dawn_layout_entry(h, a[0], a[1], kind, 0u32, 0u32, 0u32)
+            }
+        }
+        return WgpuRaw.dawn_layout(h, header[0])
+    }
+    if op == pe_gpu_abi.OP_CREATE_PIPELINE_LAYOUT {
+        let a = take_words(w, mut pos, 2u64)?
+        return WgpuRaw.dawn_pipeline_layout(h, a[0], take_words(w, mut pos, a[1].to_u64())?)
+    }
+    if op == pe_gpu_abi.OP_CREATE_BIND_GROUP {
+        let a = take_words(w, mut pos, 5u64)?
+        for _ in 0u32..a[4] {
+            let b = take_words(w, mut pos, 5u64)?
+            let _ = WgpuRaw.dawn_group_entry(h, b[0], b[1], b[2], b[3], b[4])
+        }
+        return WgpuRaw.dawn_group(h, a[0], a[1], a[2], a[3])
+    }
+    if op == pe_gpu_abi.OP_CREATE_RENDER_PIPELINE || op == pe_gpu_abi.OP_WIDE_RENDER_PIPELINE {
+        return render_pipeline(h, op == pe_gpu_abi.OP_WIDE_RENDER_PIPELINE, w, bytes)?
+    }
+    if op == pe_gpu_abi.OP_CREATE_COMPUTE_PIPELINE || op == pe_gpu_abi.OP_WIDE_COMPUTE_PIPELINE {
+        let a = take_words(w, mut pos, 5u64)?
+        let entry = data_range(bytes, a[3], a[4])?
+        if op == pe_gpu_abi.OP_WIDE_COMPUTE_PIPELINE {
+            constants(h, 0u32, w, mut pos, bytes)?
+            let b = take_words(w, mut pos, 2u64)?
+            return WgpuRaw.dawn_compute_pipeline(h, a[0], a[1], a[2], entry, data_range(bytes, b[0], b[1])?)
+        }
+        let _ = take_words(w, mut pos, 1u64)?
+        return WgpuRaw.dawn_compute_pipeline(h, a[0], a[1], a[2], entry, b"")
+    }
+    if op == pe_gpu_abi.OP_CREATE_QUERY_SET {
+        let a = take_words(w, mut pos, 3u64)?
+        return WgpuRaw.dawn_queries(h, a[0], a[1], a[2])
+    }
+    fail PacketError.Unknown
+}
+
+/// An unavailable display must not cancel a frame's offscreen work, uploads,
+/// resource retirements, or readbacks. Only the window attachment is absent.
+priv fn targets_window(op: u32, w: [u32]) -> bool fails { PacketError } {
+    let pos = 0u64
+    if op == pe_gpu_abi.OP_BEGIN_RENDER_PASS {
+        let body = take_words(w, mut pos, 11u64)?
+        return body[0] == 0u32
+    }
+    if op == pe_gpu_abi.OP_WIDE_RENDER_PASS {
+        let head = take_words(w, mut pos, 3u64)?
+        let window = false
+        for _ in 0u32..head[2] {
+            let attachment = take_words(w, mut pos, 8u64)?
+            if attachment[0] == 0u32 { window = true }
+        }
+        let _ = take_words(w, mut pos, 11u64)?
+        return window
+    }
+    false
+}
+
+priv fn run_stream(h: u64, cmds: [u32], payload: [u8], recording: bool, mut report: PeWgpuExecReport) needs { WgpuRaw } fails { PacketError } {
+    let counts = if recording { PassCounts {} } else { pass_counts(h) }
+    let pending = false
+    let missed = false
+    let skip_display = false
+    let cursor = 0u64
+    while cursor < cmds.len() {
+        let header = cmds[cursor]
+        let op = header & 0xffffu32
+        let count = (header >> 16u32).to_u64()
+        if count == 0u64 || count > cmds.len() - cursor { fail PacketError.Truncated }
+        let w = cmds[cursor + 1u64..cursor + count]
+        cursor += count
+        report.packets_decoded += 1u32
+        if skip_display {
+            if op == pe_gpu_abi.OP_END_PASS { skip_display = false }
+            continue
+        }
+        if op == pe_gpu_abi.OP_SCENE_READY {
+            if recording || !w.is_empty() { fail PacketError.Forbidden }
+            let waiting = WgpuRaw.dawn_pending_window(h)
+            if waiting < 0i32 { fail PacketError.Forbidden }
+            if waiting == 1i32 {
+                // Keep the timestamp set open across both submissions. Submit
+                // the scene before asking Metal for the next drawable.
+                if WgpuRaw.dawn_submit_scene(h) == 1i32 { report.submits += 1u32 }
+                missed = WgpuRaw.dawn_acquire(h) != IMAGE_READY
+                if missed {
+                    let _ = WgpuRaw.dawn_drop_timestamps(h)
+                    counts = PassCounts {}
+                }
+            }
+            continue
+        }
+        if missed && targets_window(op, w)? {
+            skip_display = true
+            continue
+        }
+        // Compile independent Metal pipelines together. Bind groups with
+        // inferred layouts and pass commands wait for only the required id.
+        if pending && w.len() >= 2u64 && (op == pe_gpu_abi.OP_SET_PIPELINE ||
+            (op == pe_gpu_abi.OP_CREATE_BIND_GROUP && w.len() >= 3u64 && w[2] != 0u32)) {
+            let _ = WgpuRaw.dawn_ready_pipeline(h, w[1])
+        }
+        let command = (op >= 17u32 && op <= 34u32) || (op >= 44u32 && op <= 53u32)
+        if command {
+            invoke(h, op, w, payload, mut counts, mut report)?
+            continue
+        }
+        if recording { fail PacketError.Forbidden }
+        let makes = (op >= 1u32 && op <= 11u32) || (op >= 40u32 && op <= 43u32) || op == 60u32 || op == 61u32
+        if makes {
+            if resource(h, op, w, payload)? == 0i32 {
+                if op == pe_gpu_abi.OP_CREATE_RENDER_PIPELINE || op == pe_gpu_abi.OP_WIDE_RENDER_PIPELINE ||
+                    op == pe_gpu_abi.OP_CREATE_COMPUTE_PIPELINE || op == pe_gpu_abi.OP_WIDE_COMPUTE_PIPELINE {
+                    pending = true
+                } else {
+                    report.resources_created += 1u32
+                    if op == 5u32 { report.shader_modules_ok += 1u32 }
+                }
+            }
+        } else {
+            queue(h, op, w, payload, mut report)?
+            if op == pe_gpu_abi.OP_SUBMIT || op == pe_gpu_abi.OP_SUBMIT_HIDDEN || op == pe_gpu_abi.OP_SUBMIT_LISTS {
+                counts = pass_counts(h)
+            }
+        }
+    }
+    if skip_display { fail PacketError.Truncated }
+    if pending {
+        let renders = 0u32
+        let computes = 0u32
+        let _ = WgpuRaw.dawn_pipeline_batch(h, mut renders, mut computes)
+        report.resources_created += renders + computes
+        report.render_pipelines_ok += renders
+        report.compute_pipelines_ok += computes
+    }
+}
+
+pub fn execute_stream(ctx: u64, cmds: [u32], payload: [u8], mut out: PeWgpuExecReport) -> i32 needs { WgpuRaw } {
+    if std.os.target_os() != 1u8 { return WgpuRaw.platform_execute_stream(ctx, cmds, payload, mut out) }
+    out = PeWgpuExecReport.zero()
+    let h = WgpuRaw.dawn_begin(ctx, 0u32)
+    if h == 0u64 { return -1i32 }
+    let result = try run_stream(h, cmds, payload, false, mut out)
+    let valid = if result is .Ok(_) { 1u32 } else { 0u32 }
+    let _ = WgpuRaw.dawn_finish(h, valid, mut out.validation_errors)
+    if valid == 1u32 { 0i32 } else { -2i32 }
+}
+
+pub fn record_stream(ctx: u64, cmds: [u32], payload: [u8], mut out: PeWgpuExecReport) -> u64 needs { WgpuRaw } {
+    if std.os.target_os() != 1u8 { return WgpuRaw.platform_record_stream(ctx, cmds, payload, mut out) }
+    out = PeWgpuExecReport.zero()
+    let h = WgpuRaw.dawn_begin(ctx, 1u32)
+    if h == 0u64 { return 0u64 }
+    let result = try run_stream(h, cmds, payload, true, mut out)
+    let valid = if result is .Ok(_) { 1u32 } else { 0u32 }
+    WgpuRaw.dawn_finish(h, valid, mut out.validation_errors)
+}
+
+priv fn queue(h: u64, op: u32, w: [u32], bytes: [u8], mut report: PeWgpuExecReport) needs { WgpuRaw } fails { PacketError } {
+    let pos = 0u64
+    if op == pe_gpu_abi.OP_DESTROY_RESOURCE {
+        let a = take_words(w, mut pos, 2u64)?
+        let _ = WgpuRaw.dawn_release(h, a[1])
+        report.resources_destroyed += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_CONFIGURE_SURFACE {
+        let a = take_words(w, mut pos, 4u64)?
+        let _ = WgpuRaw.dawn_configure(h, a[0], a[1], a[2], a[3])
+        return
+    }
+    if op == pe_gpu_abi.OP_WRITE_BUFFER {
+        let a = take_words(w, mut pos, 4u64)?
+        let _ = WgpuRaw.dawn_write_buffer(h, a[0], a[1], data_range(bytes, a[2], a[3])?)
+        report.buffer_writes += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_WRITE_TEXTURE {
+        let a = take_words(w, mut pos, 9u64)?
+        let _ = WgpuRaw.dawn_write_texture(h, a[0], a[1], a[2], a[3], 0u32, a[4], a[5], 1u32, a[6], a[5], 0u32, data_range(bytes, a[7], a[8])?)
+        report.texture_writes += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_WIDE_WRITE_TEXTURE {
+        let a = take_words(w, mut pos, 13u64)?
+        let _ = WgpuRaw.dawn_write_texture(h, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], data_range(bytes, a[11], a[12])?)
+        report.texture_writes += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_SUBMIT || op == pe_gpu_abi.OP_SUBMIT_HIDDEN || op == pe_gpu_abi.OP_SUBMIT_LISTS {
+        if op == pe_gpu_abi.OP_SUBMIT { let _ = take_words(w, mut pos, 1u64)? }
+        if op == pe_gpu_abi.OP_SUBMIT_LISTS {
+            let n = take_words(w, mut pos, 1u64)?
+            for _ in 0u32..n[0] {
+                let a = take_words(w, mut pos, 2u64)?
+                let _ = WgpuRaw.dawn_append(h, wide_value(a[0], a[1]))
+            }
+        }
+        let completed = 0u32
+        let displayed = 0u32
+        let present = if op == pe_gpu_abi.OP_SUBMIT { 1u32 } else { 0u32 }
+        if WgpuRaw.dawn_submit(h, present, mut completed, mut displayed) == 1i32 {
+            report.submits += 1u32
+        }
+        report.readbacks_completed += completed
+        report.surfaces_presented += displayed
+        return
+    }
+    if op == pe_gpu_abi.OP_ERROR_SCOPE {
+        let _ = take_words(w, mut pos, 2u64)?
+        return
+    }
+    if op == pe_gpu_abi.OP_MAP_ASYNC || op == pe_gpu_abi.OP_READ_LATER {
+        let a = take_words(w, mut pos, 4u64)?
+        let later = if op == pe_gpu_abi.OP_READ_LATER { 1u32 } else { 0u32 }
+        let _ = WgpuRaw.dawn_read(h, a[0], a[1], a[2], a[3], later)
+        return
+    }
+    fail PacketError.Unknown
+}
+
+priv fn invoke(h: u64, op: u32, w: [u32], bytes: [u8], mut counts: PassCounts, mut report: PeWgpuExecReport) needs { WgpuRaw } fails { PacketError } {
+    let pos = 0u64
+    if op == pe_gpu_abi.OP_BEGIN_RENDER_PASS {
+        let a = take_words(w, mut pos, 11u64)?
+        let _ = WgpuRaw.dawn_color(h, a[0], 0u32, a[1], 1u32, real_value(a[2]), real_value(a[3]), real_value(a[4]), real_value(a[5]))
+        let load = if a[7] != 0u32 { 2u32 } else { 1u32 }
+        let label = data_range(bytes, a[9], a[10])?
+        profile_pass(h, label, mut counts)
+        let _ = WgpuRaw.dawn_begin_render(h, label, a[6], load, 1u32, real_value(a[8]), 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        report.render_passes += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_WIDE_RENDER_PASS {
+        let a = take_words(w, mut pos, 3u64)?
+        for _ in 0u32..a[2] {
+            let b = take_words(w, mut pos, 8u64)?
+            let _ = WgpuRaw.dawn_color(h, b[0], b[1], b[2], b[3], real_value(b[4]), real_value(b[5]), real_value(b[6]), real_value(b[7]))
+        }
+        let d = take_words(w, mut pos, 11u64)?
+        let label = data_range(bytes, a[0], a[1])?
+        if d[7] == 0u32 { profile_pass(h, label, mut counts) }
+        let _ = WgpuRaw.dawn_begin_render(h, label, d[0], d[1], d[2], real_value(d[3]), d[4], d[5], d[6], d[7], d[8], d[9], d[10])
+        report.render_passes += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_BEGIN_COMPUTE_PASS {
+        let a = take_words(w, mut pos, 2u64)?
+        let label = data_range(bytes, a[0], a[1])?
+        profile_pass(h, label, mut counts)
+        let _ = WgpuRaw.dawn_begin_compute(h, label, 0u32, 0u32, 0u32)
+        report.compute_passes += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_WIDE_COMPUTE_PASS {
+        let a = take_words(w, mut pos, 5u64)?
+        let label = data_range(bytes, a[0], a[1])?
+        if a[2] == 0u32 { profile_pass(h, label, mut counts) }
+        let _ = WgpuRaw.dawn_begin_compute(h, label, a[2], a[3], a[4])
+        report.compute_passes += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_COPY_TEXTURE_TO_BUFFER {
+        let a = take_words(w, mut pos, 8u64)?
+        let _ = WgpuRaw.dawn_transfer(h, 0u32, a[0], a[1], 0u32, 0u32, 0u32, a[6], a[7], 1u32, 0u32, a[2], a[3], a[4], a[5])
+        return
+    }
+    if op == pe_gpu_abi.OP_IMAGE_TO_BUFFER {
+        let a = take_words(w, mut pos, 13u64)?
+        let _ = WgpuRaw.dawn_transfer(h, 0u32, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12])
+        return
+    }
+    if op == pe_gpu_abi.OP_BUFFER_TO_IMAGE {
+        let a = take_words(w, mut pos, 13u64)?
+        let _ = WgpuRaw.dawn_transfer(h, 1u32, a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[0], a[1], a[2], a[3])
+        return
+    }
+    if op == pe_gpu_abi.OP_COPY_TEXTURE_TO_TEXTURE {
+        let a = take_words(w, mut pos, 8u64)?
+        let _ = WgpuRaw.dawn_copy_image(h, a[0], a[1], a[4], a[5], 0u32, a[2], a[3], a[4], a[5], 0u32, a[6], a[7], 1u32)
+        return
+    }
+    if op == pe_gpu_abi.OP_IMAGE_TO_IMAGE {
+        let a = take_words(w, mut pos, 13u64)?
+        let _ = WgpuRaw.dawn_copy_image(h, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12])
+        return
+    }
+    if op == pe_gpu_abi.OP_SET_BIND_GROUP {
+        let a = take_words(w, mut pos, 4u64)?
+        let _ = WgpuRaw.dawn_use_group(h, a[0], a[1], a[2], take_words(w, mut pos, a[3].to_u64())?)
+        return
+    }
+    if op == pe_gpu_abi.OP_MULTI_DRAW_INDIRECT {
+        let a = take_words(w, mut pos, 4u64)?
+        let stride = if a[0] == 0u32 { 16u32 } else { 20u32 }
+        if a[3] > 1048576u32 || a[3] > (4294967295u32 - a[2]) / stride { fail PacketError.Forbidden }
+        for i in 0u32..a[3] {
+            let _ = WgpuRaw.dawn_draw_indirect(h, a[0], a[1], a[2] + stride * i)
+        }
+        report.draw_calls += a[3]
+        return
+    }
+    if op == pe_gpu_abi.OP_END_PASS {
+        let a = take_words(w, mut pos, 1u64)?
+        let _ = WgpuRaw.dawn_end_pass(h, a[0])
+        return
+    }
+    if op == pe_gpu_abi.OP_COPY_BUFFER_TO_BUFFER {
+        let a = take_words(w, mut pos, 5u64)?
+        let _ = WgpuRaw.dawn_copy_buffer(h, a[0], a[1], a[2], a[3], a[4])
+        return
+    }
+    if op == pe_gpu_abi.OP_CLEAR_BUFFER {
+        let a = take_words(w, mut pos, 3u64)?
+        let _ = WgpuRaw.dawn_clear(h, a[0], a[1], a[2])
+        return
+    }
+    if op == pe_gpu_abi.OP_RESOLVE_QUERY_SET {
+        let a = take_words(w, mut pos, 5u64)?
+        let _ = WgpuRaw.dawn_resolve(h, a[0], a[1], a[2], a[3], a[4])
+        return
+    }
+    if op == pe_gpu_abi.OP_SET_PIPELINE {
+        let a = take_words(w, mut pos, 2u64)?
+        let _ = WgpuRaw.dawn_use_pipeline(h, a[0], a[1])
+        return
+    }
+    if op == pe_gpu_abi.OP_SET_VERTEX_BUFFER {
+        let a = take_words(w, mut pos, 4u64)?
+        let _ = WgpuRaw.dawn_vertex(h, a[0], a[1], a[2], a[3])
+        return
+    }
+    if op == pe_gpu_abi.OP_SET_INDEX_BUFFER {
+        let a = take_words(w, mut pos, 4u64)?
+        let _ = WgpuRaw.dawn_index(h, a[0], a[1], a[2], a[3])
+        return
+    }
+    if op == pe_gpu_abi.OP_SET_VIEWPORT {
+        let a = take_words(w, mut pos, 6u64)?
+        let _ = WgpuRaw.dawn_viewport(h, real_value(a[0]), real_value(a[1]), real_value(a[2]), real_value(a[3]), real_value(a[4]), real_value(a[5]))
+        return
+    }
+    if op == pe_gpu_abi.OP_SET_SCISSOR_RECT {
+        let a = take_words(w, mut pos, 4u64)?
+        let _ = WgpuRaw.dawn_scissor(h, a[0], a[1], a[2], a[3])
+        return
+    }
+    if op == pe_gpu_abi.OP_DRAW {
+        let a = take_words(w, mut pos, 4u64)?
+        let _ = WgpuRaw.dawn_draw(h, a[0], a[1], a[2], a[3])
+        report.draw_calls += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_DRAW_INDEXED {
+        let a = take_words(w, mut pos, 5u64)?
+        let _ = WgpuRaw.dawn_draw_indexed(h, a[0], a[1], a[2], a[3], a[4])
+        report.draw_calls += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_DRAW_INDIRECT {
+        let a = take_words(w, mut pos, 3u64)?
+        let _ = WgpuRaw.dawn_draw_indirect(h, a[0], a[1], a[2])
+        report.draw_calls += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_DISPATCH_WORKGROUPS {
+        let a = take_words(w, mut pos, 3u64)?
+        let _ = WgpuRaw.dawn_dispatch(h, a[0], a[1], a[2])
+        report.compute_dispatches += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_DISPATCH_INDIRECT {
+        let a = take_words(w, mut pos, 2u64)?
+        let _ = WgpuRaw.dawn_dispatch_indirect(h, a[0], a[1])
+        report.compute_dispatches += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_SET_BLEND_CONSTANT {
+        let a = take_words(w, mut pos, 4u64)?
+        let _ = WgpuRaw.dawn_blend(h, real_value(a[0]), real_value(a[1]), real_value(a[2]), real_value(a[3]))
+        return
+    }
+    if op == pe_gpu_abi.OP_SET_STENCIL_REFERENCE {
+        let a = take_words(w, mut pos, 1u64)?
+        let _ = WgpuRaw.dawn_stencil_ref(h, a[0])
+        return
+    }
+    if op == pe_gpu_abi.OP_OCCLUSION_QUERY {
+        let a = take_words(w, mut pos, 2u64)?
+        let _ = WgpuRaw.dawn_occlusion(h, a[0], a[1])
+        return
+    }
+    fail PacketError.Unknown
+}
+
+/// Metal reports loss directly. Keep the same textual diagnostic for logs
+/// delivered by the other native WebGPU backends.
+pub fn msg_is_device_lost(msg: [u8]) -> u32 needs { WgpuRaw } {
+    if std.os.target_os() != 1u8 { return WgpuRaw.platform_msg_is_device_lost(msg) }
+    let lower = std.bytes.Bytes.with_capacity(msg.len())
+    for c in msg {
+        lower.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    let text = lower.into_str_lossy()
+    if text.contains("device is lost") || text.contains("device lost") || text.contains("devicelost") { 1u32 } else { 0u32 }
+}
+
+/// WebGPU copies align texture rows to 256 bytes. Preserve the public ABI
+/// error codes for empty images, overflow and a buffer smaller than one row.
+pub fn plan_row_copy(width: u32, height: u32, bpp: u32, limit: u64, mut out: PeWgpuRowCopyLayout) -> i32 needs { WgpuRaw } {
+    if std.os.target_os() != 1u8 { return WgpuRaw.platform_plan_row_copy(width, height, bpp, limit, mut out) }
+    let tight = width.to_u64() * bpp.to_u64()
+    let row = ((tight + 255u64) / 256u64) * 256u64
+    let h = height.to_u64()
+    if tight == 0u64 || h == 0u64 || row > std.u32.MAX.to_u64() { return -1i32 }
+    let rows = if limit == 0u64 { h } else { std.num.min(h, limit / row) }
+    if rows == 0u64 { return -2i32 }
+    out.bytes_per_row = row.to_u32()
+    out.tight_row_bytes = tight.to_u32()
+    out.rows_per_stripe = rows.to_u32()
+    out.stripe_count = ((h + rows - 1u64) / rows).to_u32()
+    0i32
+}

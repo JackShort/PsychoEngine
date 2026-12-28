@@ -3,7 +3,7 @@
 /// `plugins/fluid-studio/src/shaders/*.wgsl` directly on hardware GPU via `pe.ffi.wgpu.WgpuRaw`
 /// + `pe_gpu_abi.CommandStream`.
 ///
-/// Exact 1:1 port of `origin/main:plugins/fluid-studio/src/{gpu/device.rs,gpu/multigrid.rs,
+/// Native implementation of `origin/main:plugins/fluid-studio/src/{gpu/device.rs,gpu/multigrid.rs,
 /// gpu/solver.rs,gpu/draw.rs,worker.rs}`.
 ///
 /// NEVER referenced from shipping `targets/player-desktop/src/main.blood` — only invoked from
@@ -26,7 +26,7 @@ priv const FLUID_OP_SUBMIT_HEADLESS: u32 = 63u32
 /// Groups of cells in one command submission piece before flushing (`device.rs::PIECE`).
 priv const FLUID_PIECE_GROUPS: u64 = 24_000u64
 /// Storage buffers required by `draw.wgsl` + `fine.wgsl` + `model.wgsl` (`device.rs::BUFFERS`).
-priv const FLUID_MIN_STORAGE_BUFFERS: u32 = 13u32
+priv const FLUID_MIN_STORAGE_BUFFERS: u32 = 10u32
 /// Max workgroups along X per dispatch (`device.rs::ROW`).
 priv const FLUID_ROW: u32 = 32_768u32
 /// Max cells crossed per CFL substep (`solver.rs::CROSS`).
@@ -223,6 +223,13 @@ priv struct FluidKernel {
     layout_id: u32
     pipe_layout_id: u32
     pipeline_id: u32
+    skip_neighbors: bool
+}
+
+// Matter does not sample adjacent bricks. The common WGSL declares the table
+// at binding 1 for other passes. Omit it from both the layout and the group.
+priv fn fluid_slot(skip_neighbors: bool, index: u64) -> u32 {
+    if skip_neighbors && index > 0u64 { index.to_u32() + 1u32 } else { index.to_u32() }
 }
 
 pub struct FluidGpu {
@@ -424,7 +431,7 @@ priv fn FluidGpu.push_text(mut g: FluidGpu, text: str) {
 priv fn FluidGpu.flush_stream(mut g: FluidGpu) needs { pe.ffi.wgpu.WgpuRaw } {
     if g.stream.cmds.is_empty() { return }
     let rep = pe.ffi.wgpu.PeWgpuExecReport.zero()
-    let rc = pe.ffi.wgpu.WgpuRaw.execute_stream(g.ctx, g.stream.cmds.view_of(), g.stream.payload.view_of(), mut rep)
+    let rc = pe.ffi.wgpu.execute_stream(g.ctx, g.stream.cmds.view_of(), g.stream.payload.view_of(), mut rep)
     g.total_validation_errors += rep.validation_errors
     g.total_dispatches += rep.compute_dispatches
     g.total_submits += rep.submits
@@ -551,6 +558,7 @@ needs { pe.ffi.wgpu.WgpuRaw } {
     g.end_op(at_m, pe_gpu_abi.OP_CREATE_SHADER_MODULE)
 
     let bgl_id = g.alloc_id(pe_gpu_abi.RES_BIND_GROUP_LAYOUT)
+    let skip_neighbors = entry == "matter"
     let ub: [u8] = uses
     let at_l = g.begin_op()
     g.stream.push_word(bgl_id)
@@ -564,7 +572,7 @@ needs { pe.ffi.wgpu.WgpuRaw } {
         } else { // 'w'
             pe_gpu_abi.BIND_STORAGE
         }
-        g.stream.push_word(i.to_u32())
+        g.stream.push_word(fluid_slot(skip_neighbors, i))
         g.stream.push_word(pe_gpu_abi.STAGE_COMPUTE)
         g.stream.push_word(kind)
         g.stream.push_word(0u32)
@@ -597,7 +605,7 @@ needs { pe.ffi.wgpu.WgpuRaw } {
         let why = fluid_ctx_last_error(g.ctx)
         g.fault = "the shader ${name} does not compile: ${why}"
     }
-    FluidKernel { module_id: mod_id, layout_id: bgl_id, pipe_layout_id: pl_id, pipeline_id: pipe_id }
+    FluidKernel { module_id: mod_id, layout_id: bgl_id, pipe_layout_id: pl_id, pipeline_id: pipe_id, skip_neighbors }
 }
 
 /// Records a compute dispatch, splitting submissions automatically when `work_groups > FLUID_PIECE_GROUPS`.
@@ -618,7 +626,7 @@ needs { pe.ffi.wgpu.WgpuRaw } {
     g.stream.push_word(0u32)
     g.stream.push_word(buffers.len().to_u32())
     for i in 0u64..buffers.len() {
-        g.stream.push_word(i.to_u32())
+        g.stream.push_word(fluid_slot(kernel.skip_neighbors, i))
         g.stream.push_word(pe_gpu_abi.RES_BUFFER)
         g.stream.push_word(buffers[i].id)
         g.stream.push_word(0u32)
@@ -1275,7 +1283,7 @@ priv fn GpuSimKernels.new(mut gpu: FluidGpu) -> GpuSimKernels needs { pe.ffi.wgp
     GpuSimKernels {
         fresh: k(mut gpu, "fresh", "fresh", "urrrwww")
         kinds: k(mut gpu, "kinds", "kinds_of", "urrrwrr")
-        matter: k(mut gpu, "matter", "matter", "urrrrwwwrrrr")
+        matter: k(mut gpu, "matter", "matter", "urrrwwwrrrr")
         whirl: k(mut gpu, "whirl", "whirl_of", "urrrrw")
         forces: k(mut gpu, "forces", "forces_of", "urrrrrrwrr")
         push: k(mut gpu, "push", "push", "urrrrwrrr")
@@ -2197,8 +2205,8 @@ needs { pe.ffi.wgpu.WgpuRaw } {
     let b_kinds: [FluidBuf; 7] = [set_buf, s.b.links, s.b.places, s.b.active, s.b.kinds, things_buf, s.fields]
     gpu.dispatch_bricks(s.kernels.kinds, b_kinds, count)
     s.grid.kinds(mut gpu, fine)
-    let b_matter: [FluidBuf; 12] = [
-        set_buf, s.b.links, s.b.places, s.b.active,
+    let b_matter: [FluidBuf; 11] = [
+        set_buf, s.b.places, s.b.active,
         s.b.kinds, s.b.gas[0u64], s.b.flow[0u64], s.b.swell, things_buf, s.noise, forces_buf, s.fields,
     ]
     gpu.dispatch_bricks(s.kernels.matter, b_matter, count)
@@ -2717,15 +2725,12 @@ priv struct GpuPaintScene {
     table: FluidBuf
     most: FluidBuf
     gas: FluidBuf
-    motion: FluidBuf
+    draw_items: FluidBuf
     shade: FluidBuf
     around: FluidBuf
     bent: FluidBuf
     body: FluidBuf
     bumps: FluidBuf
-    lamps: FluidBuf
-    things: FluidBuf
-    fields: FluidBuf
     view: GpuPaintView
     tops: [f32; 10]
     heat: f32
@@ -2735,15 +2740,12 @@ priv fn GpuPaintScene.destroy(sc: GpuPaintScene, mut gpu: FluidGpu) {
     gpu.destroy_buffer(sc.table)
     gpu.destroy_buffer(sc.most)
     gpu.destroy_buffer(sc.gas)
-    gpu.destroy_buffer(sc.motion)
+    gpu.destroy_buffer(sc.draw_items)
     gpu.destroy_buffer(sc.shade)
     gpu.destroy_buffer(sc.around)
     gpu.destroy_buffer(sc.bent)
     gpu.destroy_buffer(sc.body)
     gpu.destroy_buffer(sc.bumps)
-    gpu.destroy_buffer(sc.lamps)
-    gpu.destroy_buffer(sc.things)
-    gpu.destroy_buffer(sc.fields)
 }
 
 priv struct GpuFluidPainter {
@@ -2772,7 +2774,7 @@ needs { pe.ffi.wgpu.WgpuRaw } {
         soften: k(mut gpu, "soften", "soften", "urrrrrwrw")
         bend_k: k(mut gpu, "bend", "bend", "urrrrrwrw")
         sharp: k(mut gpu, "sharp", "sharp", "urrrrrw")
-        draw_k: k(mut gpu, "draw", "draw", "urrrrrrrrrwrrr")
+        draw_k: k(mut gpu, "draw", "draw", "urrrrrrrwrr")
         bumps_cpu: Vec.new<f32>()
         bodies: pe_fluid_studio.black_body_table()
     }
@@ -3033,19 +3035,35 @@ priv fn GpuFluidPainter.scene(
     let things_b = pack_gpu_things(things_v.view_of())
     let fields_b = fluid_pack_u32x4s(fields_v.view_of())
 
+    // A vec4u header gives four offsets in 16-byte rows. The data retains its
+    // original layout, including pairs of half4 motion samples per row.
+    let things_at = 16u64 + lamps_b.len()
+    let fields_at = things_at + things_b.len()
+    let motion_at = fields_at + fields_b.len()
+    let total = motion_at + mot_b.len()
+    if total > gpu.limits.max_storage_buffer_binding_size { return .Err("The drawing tables exceed the device's storage buffer size") }
+    let offsets = Vec.with_capacity<u8>(16u64)
+    fluid_push_u32_le(mut offsets, 1u32)
+    fluid_push_u32_le(mut offsets, (things_at / 16u64).to_u32())
+    fluid_push_u32_le(mut offsets, (fields_at / 16u64).to_u32())
+    fluid_push_u32_le(mut offsets, (motion_at / 16u64).to_u32())
+    let draw_items = gpu.buffer("lamps, colliders, fields, motion", total)
+    gpu.write_buffer(draw_items, 0u64, offsets.view_of())
+    gpu.write_buffer(draw_items, 16u64, lamps_b.view_of())
+    gpu.write_buffer(draw_items, things_at, things_b.view_of())
+    if !fields_b.is_empty() { gpu.write_buffer(draw_items, fields_at, fields_b.view_of()) }
+    gpu.write_buffer(draw_items, motion_at, mot_b.view_of())
+
     let sc = GpuPaintScene {
         table: gpu.filled_bytes("table", tbl_b.view_of())
         most: gpu.filled_bytes("most", most_b.view_of())
         gas: gpu.filled_bytes("gas", gas_b.view_of())
-        motion: gpu.filled_bytes("motion", mot_b.view_of())
+        draw_items
         shade: gpu.buffer("shade", bricks * pe_fluid_studio.BRICK_CELLS * 4u64)
         around: gpu.buffer("around", bricks * 64u64 * 16u64)
         bent: gpu.buffer("bent", if has_detail { bricks * 64u64 * 48u64 } else { 16u64 })
         body: gpu.filled_bytes("black bodies", body_b.view_of())
         bumps: bumps_buf
-        lamps: gpu.filled_bytes("lamps", lamps_b.view_of())
-        things: gpu.filled_bytes("things", things_b.view_of())
-        fields: gpu.filled_bytes("fields", fields_b.view_of())
         view
         tops: [
             1.0e-6f32,
@@ -3126,8 +3144,8 @@ priv fn GpuFluidPainter.scene(
             pe_fluid_studio.shade_fire_lamps(doc, v, mut fires, p.bodies.view_of())
         }
         let cal_b = pack_gpu_lamps(fires.view_of())
-        gpu.destroy_buffer(sc.lamps)
-        sc.lamps = gpu.filled_bytes("lamps", cal_b.view_of())
+        if cal_b.len() != lamps_b.len() { return .Err("The number of fire lamps changed during calibration") }
+        gpu.write_buffer(sc.draw_items, 16u64, cal_b.view_of())
         gpu.finish()?
     }
     .Ok(move sc)
@@ -3260,9 +3278,9 @@ priv fn GpuFluidPainter.numbers(
             view.frame = [width, row, sample, samples]
             let set_b = pack_gpu_paint_view(view)
             let set_buf = gpu.uniform_bytes(set_b.view_of())
-            let db: [FluidBuf; 14] = [
-                set_buf, sc.table, sc.most, sc.gas, sc.motion, sc.shade, sc.around,
-                sc.body, sc.lamps, sc.things, image_buf, sc.bent, sc.bumps, sc.fields,
+            let db: [FluidBuf; 11] = [
+                set_buf, sc.table, sc.most, sc.gas, sc.draw_items, sc.shade, sc.around,
+                sc.body, image_buf, sc.bent, sc.bumps,
             ]
             gpu.dispatch(p.draw_k, db, gx, fluid_div_ceil_u32(rows_now, 8u32), 1u32)
             gpu.submit_work()

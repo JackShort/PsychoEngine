@@ -98,6 +98,7 @@ pub struct GpuPassSpan {
     pub from_tick: u64
     pub to_tick: u64
     pub part: u64
+    pub label_index: u64 = 0u64
 }
 
 /// Non-overlapping share of a measured frame. Negative offsets are work done in advance.
@@ -147,6 +148,11 @@ pub fn split_gpu_parts(
     passes_in: [GpuPassSpan],
     ms_per_tick: f32,
 ) -> GpuPartsRow {
+    let empty = Vec.new<str>()
+    split_named_parts(frame, start_tick, end_tick, passes_in, ms_per_tick, empty)
+}
+
+fn split_named_parts(frame: u32, start_tick: u64, end_tick: u64, passes_in: [GpuPassSpan], ms_per_tick: f32, names: Vec<str>) -> GpuPartsRow {
     let passes = Vec.with_capacity<GpuPassSpan>(passes_in.len())
     for i in 0u64..passes_in.len() { passes.push(passes_in[i]) }
     // Deterministic insertion sort by (from_tick, to_tick, part)
@@ -181,19 +187,22 @@ pub fn split_gpu_parts(
 
     for k in 0u64..n {
         let p = passes[k]
-        if p.part >= GPU_PART_COUNT { continue }
+        if p.part >= GPU_PART_COUNT && p.label_index >= names.len() { continue }
+        if !names.is_empty() && (p.to_tick <= start_tick || p.from_tick >= end_tick) { continue }
         let from_t = clamp_u64(p.from_tick, start_tick, end_clamped)
         let to_t = if p.to_tick < end_tick { p.to_tick } else { end_tick }
         unnamed_ticks += sat_sub_u64(from_t, done)
         let eff_start = if from_t > done { from_t } else { done }
         let dt_ticks = sat_sub_u64(to_t, eff_start)
         ordered.push(GpuTimedPart {
-            name: GPU_PART_NAMES[p.part].clone()
+            name: if p.label_index < names.len() { names[p.label_index].clone() } else { GPU_PART_NAMES[p.part].clone() }
             at_ms: sat_sub_u64(eff_start, start_tick).to_f32() * ms_per_tick
             ms: dt_ticks.to_f32() * ms_per_tick
         })
-        has_part[p.part] = true
-        parts_ms[p.part] = parts_ms[p.part] + dt_ticks.to_f32() * ms_per_tick
+        if p.part < GPU_PART_COUNT {
+            has_part[p.part] = true
+            parts_ms[p.part] = parts_ms[p.part] + dt_ticks.to_f32() * ms_per_tick
+        }
         if to_t > done { done = to_t }
     }
     unnamed_ticks += sat_sub_u64(end_tick, done)

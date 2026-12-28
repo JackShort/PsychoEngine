@@ -1,9 +1,11 @@
 #!/bin/sh
-# Build the graphics library behind `pe.ffi.wgpu` (ffi/wgpu/native -> ffi/wgpu/lib).
-# It is wgpu with a small C interface, and the one part of the engine that needs Rust.
+# Build the graphics library behind pe.ffi.wgpu for the current desktop host.
 set -eu
 cd "$(dirname "$0")/.."
 root=$(pwd)
+if [ "$(uname -s)" = Darwin ]; then
+  exec python3 -B scripts/dawn_apple.py
+fi
 # GUI applications may run without the user's shell startup files. Prefer
 # their existing PATH, then rustup's proxy and explicitly selected toolchain.
 if ! command -v cargo >/dev/null 2>&1; then
