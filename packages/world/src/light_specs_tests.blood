@@ -65,3 +65,40 @@ test "a light that flickers in another way is another light" {
         assert Rearranged.between(old.project, read_light_of(other, "").project) is .None
     }
 }
+
+priv fn edit_lamp(mut p: ActorPose, json: str) -> Result<(), str> {
+    let c = ActorChange.none()
+    c.light_json = .Some(json.clone())
+    p.change(c)
+}
+
+test "driven light edits preserve inherited shape and reject bad flicker without changing the lamp" {
+    let p = ActorPose.new(Presentation.default())
+    assert edit_lamp(mut p, "{}") is .Err(_)
+    let initial = LightSpec.default()
+    initial.shadow = .Some(.Map)
+    initial.profile = .Some(ProfileSpec { asset: "profile", roll: 2.0f32 })
+    p.light = .Some(initial.in_game())
+    assert p.light is .Some(l) && l.shadow is .None && l.profile is .None
+    let before = p.clone_pose()
+    assert edit_lamp(mut p, r#"{"flicker":{"amount":1,"rate":0.1}}"#) is .Ok(_)
+    assert !p.looks_like(before)
+    assert p.light is .Some(l) && l.flicker == .Some(FlickerSpec { amount: 1.0f32, rate: 0.1f32 })
+    assert edit_lamp(mut p, r#"{"lumens":3654321,"scattering":4,"source":{"kind":"rect","width":1,"height":2}}"#) is .Ok(_)
+    let unsteady = p.clone_pose()
+    for bad in [
+        r#"{"flicker":{"amount":1.1,"rate":7}}"#, r#"{"flicker":{"amount":0,"rate":0.05}}"#,
+        r#"{"flicker":{"amount":0,"rate":61}}"#, r#"{"flicker":{"amount":1,"rate":4,"sway":11}}"#,
+        r#"{"flicker":{"amount":1}}"#, r#"{"flicker":{"rate":1}}"#, r#"{"flicker":false}"#,
+        r#"{"flicker":{"amount":1,"rate":2,"unknown":1}}"#, r#"{"radius":0.1}"#,
+        r#"{"source":{"kind":"rect","height":0.01}}"#, r#"{"spot":{"inner":10,"outer":30}}"#,
+        r#"{"point":true,"spot":{"inner":15,"outer":25}}"#, r#"{"scattering":4.01}"#, r#"{"extra":0}"#
+    ] {
+        assert edit_lamp(mut p, bad) is .Err(_)
+        assert p.looks_like(unsteady)
+    }
+    assert edit_lamp(mut p, r#"{"flicker":null,"source":null,"spot":{"inner":10,"outer":30}}"#) is .Ok(_)
+    assert p.light is .Some(l) && l.flicker is .None && l.source is .None && l.spot is .Some(_)
+    assert edit_lamp(mut p, r#"{"scattering":null,"point":true,"lumens":0,"radius":0.01}"#) is .Ok(_)
+    assert p.light is .Some(l) && l.scattering == .Some(4.0f32) && l.spot is .None && l.lumens == 0.0f32
+}

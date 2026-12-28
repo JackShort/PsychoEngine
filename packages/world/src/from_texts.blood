@@ -944,18 +944,10 @@ pub fn LightSpec.from_payload(v: std.json.Value) -> Result<LightSpec, str> {
     .Ok(move light)
 }
 
-priv fn read_light(move f: Fields, mut issues: Vec<Issue>) -> LightSpec {
-    f.needs(["color", "lumens", "radius"])
-    let l = LightSpec.default()
-    l.color = f.color_text("color", l.color)
-    l.lumens = f.within("lumens", l.lumens, 0.0f32, 3.4028235e38f32)
-    l.radius = f.number("radius", l.radius)
-    if !(l.radius > 0.0f32) { f.issue("radius", "needs a distance above 0") }
-    l.scattering = f.maybe_within("scattering", 0.0f32, 4.0f32)
-    if f.has("shadow") {
-        let modes: [LightShadowMode; 3] = [.Proxy, .Map, .None]
-        l.shadow = .Some(modes[f.choice("shadow", ["proxy", "map", "none"], 0u64)])
-    }
+/// Authored lights and runtime changes share shape and modulation rules.
+/// Omitting source or flicker preserves it. An explicit null clears it.
+fn LightSpec.read_effects(mut l: LightSpec, mut f: Fields) {
+    let has_source = f.has("source")
     if f.object("spot") is .Some(s) {
         s.needs(["inner", "outer"])
         let spot = SpotSpec {
@@ -970,6 +962,7 @@ priv fn read_light(move f: Fields, mut issues: Vec<Issue>) -> LightSpec {
         l.spot = .Some(spot)
         s.end([], mut f.found)
     }
+    if has_source { l.source = .None }
     if f.object("source") is .Some(s) {
         s.needs(["kind"])
         let kind = s.choice("kind", ["sphere", "rect", "tube"], 0u64)
@@ -993,6 +986,20 @@ priv fn read_light(move f: Fields, mut issues: Vec<Issue>) -> LightSpec {
         s.end([], mut f.found)
         if reach >= l.radius { f.issue("radius", "needs to reach past the light's source") }
     }
+    if !has_source && l.source is .Some(old) {
+        // A change to radius or cone must remain valid with an inherited source.
+        let reach = match old {
+            .Point => 0.0f32
+            .Sphere { radius } => radius
+            .Rect { width, height } => 0.5f32 * std.f32.hypot(width, height)
+            .Tube { length, radius } => 0.5f32 * length + radius
+        }
+        if l.spot is .Some(_) && (old is .Rect { .. } || old is .Tube { .. }) {
+            f.issue("source", "a rectangle or tube cannot also be a spot")
+        }
+        if reach >= l.radius { f.issue("radius", "needs to reach past the light's source") }
+    }
+    if f.has("flicker") { l.flicker = .None }
     if f.object("flicker") is .Some(s) {
         s.needs(["amount", "rate"])
         l.flicker = .Some(FlickerSpec {
@@ -1002,6 +1009,21 @@ priv fn read_light(move f: Fields, mut issues: Vec<Issue>) -> LightSpec {
         })
         s.end([], mut f.found)
     }
+}
+
+priv fn read_light(move f: Fields, mut issues: Vec<Issue>) -> LightSpec {
+    f.needs(["color", "lumens", "radius"])
+    let l = LightSpec.default()
+    l.color = f.color_text("color", l.color)
+    l.lumens = f.within("lumens", l.lumens, 0.0f32, 3.4028235e38f32)
+    l.radius = f.number("radius", l.radius)
+    if !(l.radius > 0.0f32) { f.issue("radius", "needs a distance above 0") }
+    l.scattering = f.maybe_within("scattering", 0.0f32, 4.0f32)
+    if f.has("shadow") {
+        let modes: [LightShadowMode; 3] = [.Proxy, .Map, .None]
+        l.shadow = .Some(modes[f.choice("shadow", ["proxy", "map", "none"], 0u64)])
+    }
+    l.read_effects(mut f)
     if f.object("profile") is .Some(s) {
         s.needs(["asset"])
         l.profile = .Some(ProfileSpec { asset: s.text("asset", ""), roll: s.within("roll", 0.0f32, -360.0f32, 360.0f32) })

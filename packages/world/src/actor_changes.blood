@@ -468,42 +468,27 @@ priv fn apply_light_edit_json(mut p: ActorPose, json_text: str) -> Result<(), st
     let .Some(l0) = p.light else { return .Err("missing Light component") }
     let l = l0.clone_light()
     let v = std.json.Value.parse(json_text) catch { std.json.Bad { .. } => return .Err("invalid light edit JSON") }
-    if !v.is_object() { return .Err("light edit must be an object") }
-    if v.get_view("color") is .Some(cv) {
-        let s = cv.as_str() ?? ""
-        if !valid_color(s) { return .Err("light color must be #RRGGBB") }
+    let issues = Vec.new<Issue>()
+    let .Some(f) = Fields.of(move v, "light", mut issues) else { return .Err("light edit must be an object") }
+    if f.maybe_text("color") is .Some(s) {
+        if !valid_color(s) { f.issue("color", "light color must be #RRGGBB") }
         l.color = move s
     }
-    if v.get_view("lumens") is .Some(lv) {
-        let x = (lv.as_f64() ?? -1.0).to_f32()
-        if !(x >= 0.0f32 && x <= 1000000.0f32) { return .Err("light lumens out of range") }
+    if f.maybe_number("lumens") is .Some(x) {
+        if x < 0.0f32 { f.issue("lumens", "light lumens out of range") }
         l.lumens = x
     }
-    if v.get_view("radius") is .Some(rv) {
-        let x = (rv.as_f64() ?? -1.0).to_f32()
-        if !(x >= 0.05f32 && x <= 10000.0f32) { return .Err("light radius out of range") }
+    if f.maybe_number("radius") is .Some(x) {
+        if x <= 0.0f32 { f.issue("radius", "light radius out of range") }
         l.radius = x
     }
-    if v.get_view("scattering") is .Some(sv) {
-        if sv is .Null { l.scattering = .None }
-        else {
-            let x = (sv.as_f64() ?? -1.0).to_f32()
-            if !(x >= 0.0f32 && x <= 16.0f32) { return .Err("light scattering out of range") }
-            l.scattering = .Some(x)
-        }
-    }
-    if v.get_view("spot") is .Some(spv) {
-        if spv is .Null { l.spot = .None }
-        else if spv.is_object() {
-            let cur = l.spot ?? SpotSpec { direction: [0.0f32, -1.0f32, 0.0f32], inner: 15.0f32, outer: 35.0f32 }
-            if spv.get_view("direction") is .Some(.List { items }) && items.len() == 3u64 {
-                cur.direction = [(items[0u64].as_f64() ?? 0.0).to_f32(), (items[1u64].as_f64() ?? -1.0).to_f32(), (items[2u64].as_f64() ?? 0.0).to_f32()]
-            }
-            if spv.get_view("inner") is .Some(x) { cur.inner = (x.as_f64() ?? cur.inner.to_f64()).to_f32() }
-            if spv.get_view("outer") is .Some(x) { cur.outer = (x.as_f64() ?? cur.outer.to_f64()).to_f32() }
-            l.spot = .Some(cur)
-        }
-    }
+    if f.maybe_within("scattering", 0.0f32, 4.0f32) is .Some(x) { l.scattering = .Some(x) }
+    let point = f.flag("point", false)
+    if point { l.spot = .None }
+    l.read_effects(mut f)
+    f.end([], mut issues)
+    if point && l.spot is .Some(_) { return .Err("a light cannot be both point and spot") }
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
     p.light = .Some(move l)
     .Ok(())
 }

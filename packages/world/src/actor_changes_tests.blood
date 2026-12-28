@@ -272,6 +272,11 @@ pub fn step(state: str, input: str) -> Result<str, str> {
 
     // Invalid billboard payloads must be rejected deterministically.
     for bad in [
+        "{\"axis\":[0,0,0]}",
+        "{\"axis\":[0,1]}",
+        "{\"axis\":[2,1,3],\"roll\":0.2}",
+        "{\"axis\":[1e-8,0,0]}",
+        "{\"axis\":[1e30,0,0]}",
         "{\"clearance\":-1}",
         "{\"roll\":101}",
         "{\"sortClearance\":99999}",
@@ -473,4 +478,53 @@ test "runtime decals expire across snapshots without changing previous ticks" {
         }
     }
     std.test.assert_eq("checked all middle", mi, 480u64)
+}
+
+test "an axial billboard and an unsteady light survive a different change and seek, then clear explicitly" {
+    let script = r#"
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let inp = std.json.Cursor.new(input)
+    let tick = inp.i64_or("tick", 0)
+    if tick == 1 {
+        return .Ok("{\"actors\":{\"flare\":{\"translation\":[2,3,4],\"light\":{\"flicker\":{\"amount\":0.375,\"rate\":7,\"sway\":0.125}},\"billboard\":{\"axis\":[0,2,1],\"anchor\":0.2,\"clearance\":2,\"sortCenter\":0.5,\"sortClearance\":3}}}}")
+    }
+    if tick == 2 {
+        return .Ok("{\"actors\":{\"flare\":{\"scale\":[2,2,2],\"light\":{\"lumens\":999}}}}")
+    }
+    return .Ok("{\"actors\":{\"flare\":{\"light\":{\"flicker\":null},\"billboard\":null}}}")
+}
+"#
+    let texts = ProjectTexts.new(CHANGES_GAME)
+    let _ = texts.scenes.insert("main", r##"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"camera","components":{"Camera":{"target":[0,1,0],"fov":50},"Transform":{"translation":[0,3,9]}}},
+        {"id":"flare","name":"flare","components":{"Driver":{},"Light":{"color":"#ffffff","radius":5,"lumens":800}}}
+    ]}"##)
+    let _ = texts.scripts.insert("game", script.clone())
+    let r = read_project(texts)
+    let .Ok(run) = Run.start(r.project, script, VenomScriptModule.for_script(script, "game"), 1u32) else { assert false; return }
+    assert run.step_n(2u32) is .Ok(_)
+    let at_two = run.digest()
+    let .Some(pose) = run.state.presentation("flare", 0.5f32) else { assert false; return }
+    assert pose.at.translation == [2.0f32, 3.0f32, 4.0f32] && pose.at.scale == [1.5f32; 3]
+    let .Some(bb) = pose.billboard else { assert false; return }
+    assert bb.axis == .Some([0.0f32, 2.0f32, 1.0f32]) && bb.sort_clearance == .Some(3.0f32)
+    let .Some(light) = pose.light else { assert false; return }
+    assert light.flicker == .Some(FlickerSpec { amount: 0.375f32, rate: 7.0f32, sway: 0.125f32 })
+    let jb = JsonBuf.with_capacity(512u64)
+    push_actor_pose_json(mut jb, pose, pose.seconds)
+    let record = std.json.Value.parse(jb.into_str()) catch { _ => { assert false; return } }
+    let .Some(b) = record.get_view("billboard") else { assert false; return }
+    let .Some(l) = record.get_view("light") else { assert false; return }
+    assert Billboard.from_value(b.to_owned()) == .Ok(bb)
+    let .Ok(restored) = LightSpec.from_payload(l) else { assert false; return }
+    assert restored.flicker == light.flicker
+    assert run.step() is .Ok(_)
+    let at_three = run.digest()
+    let .Some(clear) = run.state.presentation("flare", 1.0f32) else { assert false; return }
+    assert clear.billboard is .None && clear.light is .Some(lamp) && lamp.flicker is .None && lamp.lumens == 999.0f32
+    assert run.seek(0u32) is .Ok(_)
+    assert run.seek(2u32) == .Ok(at_two)
+    let .Some(replayed) = run.state.presentation("flare", 0.5f32) else { assert false; return }
+    assert replayed.billboard == .Some(bb) && replayed.light is .Some(lamp) && lamp.flicker == light.flicker
+    assert run.seek(3u32) == .Ok(at_three)
 }

@@ -56,7 +56,21 @@ pub fn BillboardFacing.from_view(v: ListView) -> BillboardFacing {
 /// Applies billboard orientation, clearance lift, perspective scale compensation, and sort
 /// compensation to an `ActorState` in place.
 pub fn BillboardFacing.place_state(f: BillboardFacing, mut state: ActorState, b: world.Billboard) {
-    let rotation = f.rotation.mul_quat(pe_math.Quat.from_rotation_z(b.roll))
+    let rotation = if b.axis is .Some(axis) {
+        let y = normalize_or(pe_math.Vec3.from_array(axis), pe_math.Vec3.unit_y())
+        let side = y.cross(f.back)
+        let x = if side.length_squared() > 1e-10f32 {
+            side.normalize()
+        } else {
+            // Looking down the barrel, take the camera right vector in
+            // the cross section. A world-space axis would fail on an orbit.
+            let right = f.rotation.mul_vec3(pe_math.Vec3.unit_x())
+            try_normalize(right.sub(y.scale(right.dot(y)))) ?? any_orthonormal_vector(y)
+        }
+        pe_math.Quat.from_rotation_axes(x, y, x.cross(y))
+    } else {
+        f.rotation.mul_quat(pe_math.Quat.from_rotation_z(b.roll))
+    }
     let scale = state.scale
     let point = state.translation
     let to_eye = f.eye.sub(point)
@@ -64,7 +78,8 @@ pub fn BillboardFacing.place_state(f: BillboardFacing, mut state: ActorState, b:
     let towards = if f.perspective { normalize_or(to_eye, f.back) } else { f.back }
     // Keep the ground clearance constant when the viewing angle changes.
     // When looking along the horizon, cap the lift. Never cross the eye.
-    let lift = |d: f32| -> f32 { pe_math.f32_min(d / pe_math.f32_max(std.f32.abs(towards.y), 0.3f32), 0.45f32 * distance) }
+    let divisor = if b.axis is .Some(_) { 1.0f32 } else { pe_math.f32_max(std.f32.abs(towards.y), 0.3f32) }
+    let lift = |d: f32| -> f32 { pe_math.f32_min(d / divisor, 0.45f32 * distance) }
     let pull = lift(b.clearance)
     point = point.add(towards.scale(pull))
     if f.perspective && distance > 0.0f32 {
@@ -169,4 +184,32 @@ test "billboard handles orthographic and coincident eyes" {
     let p2 = test_card(v, v.eye)
     assert p2.scale == pe_math.Vec3.splat(20.0f32)
     assert p2.translation.is_finite() && std.f32.is_finite(p2.sort_offset)
+}
+
+test "axial billboard retains barrel, footprint and sorting depth through a camera orbit" {
+    let p = pe_math.Vec3.zero()
+    let axis = pe_math.vec3(2.0f32, 1.0f32, 0.0f32)
+    let y = axis.normalize()
+    for eye in [axis.scale(20.0f32), axis.scale(-20.0f32), pe_math.vec3(11.0f32, 2.0f32, -8.0f32), pe_math.vec3(-1.0f32, 0.0f32, 0.0f32)] {
+        let clip = test_perspective_rh(1.0f32, 1.5f32, 0.1f32, 1000.0f32)
+            .mul_mat4(pe_math.Mat4.look_at_rh(eye, p, pe_math.Vec3.unit_y()))
+        let v = ListView { eye, clip, px: 100.0f32, compact: false }
+        let a = ActorState { translation: p, scale: pe_math.vec3(4.0f32, 6.0f32, 4.0f32), sort_offset: 2.0f32 }
+        let b = world.Billboard { axis: .Some(axis.to_array()), anchor: 0.25f32,
+            clearance: 2.0f32, sort_clearance: .Some(1.0f32), sort_center: 0.5f32 }
+        BillboardFacing.from_view(v).place_state(mut a, b)
+        let q = a.rotation
+        assert std.f32.abs(q.length_squared() - 1.0f32) < 1e-5f32 && q.mul_vec3(pe_math.Vec3.unit_y()).dot(y) > 0.99999f32
+        assert q.mul_vec3(pe_math.Vec3.unit_z()).dot(eye.normalize()) > -1e-5f32
+        let at = |t: f32| -> pe_math.Vec3 { a.translation.add(y.scale(a.scale.y * t)) }
+        let dist = eye.length()
+        let cap = 0.45f32 * dist
+        assert std.f32.abs(at(b.anchor).distance(eye) - (dist - pe_math.f32_min(cap, 2.0f32))) < 1e-4f32
+        assert std.f32.abs(a.sort_offset + at(b.sort_center).distance(eye) - (2.0f32 + dist - pe_math.f32_min(cap, 1.0f32))) < 1e-4f32
+        for t in [0.25f32, 0.35f32] {
+            let screen = test_project_point3(clip, at(t))
+            let expected = test_project_point3(clip, p.add(y.scale(6.0f32 * (t - 0.25f32))))
+            assert pe_math.vec2(screen.x - expected.x, screen.y - expected.y).length() < 1e-4f32
+        }
+    }
 }
