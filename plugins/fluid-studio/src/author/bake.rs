@@ -733,6 +733,15 @@ fn strip(film: &Film, planes: &[Plane], baked: &Baked, doc: &Doc) -> Result<imag
     Ok(sheet(&played.into_iter().chain(drawn).collect::<Vec<_>>(), columns))
 }
 
+/// Credits belong to the saved asset, even when a later bake reused the
+/// cached film with a different author or license.
+fn film_description(asset: &Asset) -> Value {
+    let mut about = asset.settings["film"].clone();
+    about["author"] = json!(asset.author);
+    about["license"] = json!(asset.license);
+    about
+}
+
 /// The film as a picture for other programs, with its description beside it.
 pub fn export(db: &Db, s: &Session, a: &Value) -> Result<Value> {
     const OP: &str = "fluid.export";
@@ -752,7 +761,7 @@ pub fn export(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         return Err(explain(Fault::new("bad_path", "`path` names a picture beneath dist.").fix(format!("path: \"dist/{id}.png\""))));
     };
     let (mut sheet, motion) = largest(&assets::bytes(&db.root, asset)?)?;
-    let mut about = asset.settings["film"].clone();
+    let mut about = film_description(asset);
     let played = about["emitter"]["simulation"]["sheet"].clone();
     let number = |key: &str| played[key].as_f64().unwrap_or_default() as f32;
     let fire = Fire { strength: number("fire"), color: played.opt("fireColor").and_then(film::bytes).unwrap_or(Fire::NONE.color) };
@@ -831,11 +840,16 @@ mod tests {
             a["author"] = json!("J. Peña & Co.");
             let wish = Wish::new(&p, &a)?;
             let source = wish.credit.source("smoke", None);
-            let settings = if format == "surface" { json!({"slot":1}) } else { json!({}) };
+            let settings = if format == "surface" { json!({"slot":1,"film":{"fluid":"smoke"}}) } else { json!({}) };
             let out = surfaces::stage_authored(root, &mut p, &wish.asset, &source, format, b"test", &settings, &dry)?;
             let saved = &p.assets[&wish.asset];
             assert_eq!(saved.license, a["license"]);
             assert_eq!(saved.author, a["author"]);
+            if format == "surface" {
+                let about = film_description(saved);
+                assert_eq!(about, json!({"fluid":"smoke","author":saved.author,"license":saved.license}));
+                assert_eq!(saved.settings["film"], json!({"fluid":"smoke"}));
+            }
             assert_eq!(out["asset"]["settings"]["provenance"], source);
             assert_eq!(source["license"], a["license"]);
             assert_eq!(source["seller"], a["author"]);
