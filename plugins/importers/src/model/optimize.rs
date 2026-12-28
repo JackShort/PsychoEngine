@@ -308,6 +308,65 @@ pub(super) fn plan_chunks(
     Some(chunks)
 }
 
+/// A seam can have opposing faces *and* one unmatched edge. The normal
+/// border classifier only sees the opposing pair. Pin every copy of the
+/// endpoints of the remaining directed edges, including at paint splits.
+pub(super) fn boundary_locks(vertices: &[ModelVertex], indices: &[u32]) -> Vec<bool> {
+    let mut first = HashMap::with_capacity(vertices.len());
+    let roots: Vec<_> = vertices.iter().enumerate().map(|(i, v)| {
+        let key = v.pos.map(|x| (x + 0.).to_bits());
+        *first.entry(key).or_insert(i)
+    }).collect();
+    let mut balance = HashMap::with_capacity(indices.len() / 2);
+    for tri in indices.chunks_exact(3) {
+        let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| roots[i as usize]);
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            if u != v {
+                *balance.entry((u.min(v), u.max(v))).or_insert(0) += if u < v { 1 } else { -1 };
+            }
+        }
+    }
+    let mut locked = vec![false; vertices.len()];
+    for ((a, b), count) in balance {
+        if count != 0 {
+            locked[a] = true;
+            locked[b] = true;
+        }
+    }
+    for (i, root) in roots.into_iter().enumerate() {
+        locked[i] = locked[root];
+    }
+    locked
+}
+
+/// Lock relief shared across spatial partitions. On a flat sheet a
+/// straight cut can lose redundant vertices without exposing its neighbor.
+/// Reuse the extraction table and leave it empty for the first chunk.
+pub(super) fn shared_relief(
+    vertices: &[ModelVertex],
+    chunks: &[Vec<u32>],
+    scratch: &mut [u32],
+) -> bool {
+    let mut shared = false;
+    let mut varying = [false; 3];
+    'scan: for (chunk, ids) in chunks.iter().enumerate() {
+        for &id in ids {
+            let i = id as usize;
+            let owner = scratch[i];
+            shared |= owner != u32::MAX && owner != chunk as u32;
+            scratch[i] = chunk as u32;
+            for (axis, differs) in varying.iter_mut().enumerate() {
+                *differs |= vertices[i].pos[axis] != vertices[0].pos[axis];
+            }
+            if shared && varying == [true; 3] {
+                break 'scan;
+            }
+        }
+    }
+    scratch.fill(u32::MAX);
+    shared && varying == [true; 3]
+}
+
 /// Optimize each chunk's triangle order for vertex cache & overdraw, then pack
 /// all chunks into one shared vertex buffer in chunk-ordered fetch layout.
 /// Vertices shared across chunk boundaries are stored once (zero duplication).
@@ -512,6 +571,17 @@ pub(super) fn allocate_coarse_budgets(chunk_tris: &[usize], total_budget: usize)
 mod tests {
     use super::*;
     use art::Vec2;
+
+    #[test]
+    fn boundary_locks_balance_overlaps_and_duplicate_seam_vertices() {
+        let vertices = [Vec3::ZERO, Vec3::X, Vec3::Z, Vec3::new(-0., 0., 0.), Vec3::Y]
+            .map(|p| ModelVertex::new(p, Vec3::Y, Vec2::ZERO));
+        // A two-sided face is balanced even with a split vertex at the origin.
+        let ids = [0, 1, 2, 3, 2, 1, 3, 1, 2];
+        assert_eq!(boundary_locks(&vertices, &ids[..6]), [false; 5]);
+        // A third face leaves a directed rim despite each edge having a mate.
+        assert_eq!(boundary_locks(&vertices, &ids), [true, true, true, true, false]);
+    }
 
     fn grid_piece(nx: usize, nz: usize, size_x: f32, size_z: f32, unindexed: bool) -> RawPiece {
         let mut piece = RawPiece::default();

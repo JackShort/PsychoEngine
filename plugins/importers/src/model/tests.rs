@@ -1701,29 +1701,55 @@ fn preserve_shells_is_optional_validated_and_reported() {
     assert!(regular.report.get("coarsePolicy").is_none());
 }
 
+fn terrain_boundary(
+    stream: &art::visual::Stream,
+    first: u32,
+    count: u32,
+) -> std::collections::BTreeSet<[[u32; 3]; 2]> {
+    let mut edges = std::collections::BTreeSet::new();
+    for tri in stream.indices[first as usize..(first + count) as usize].chunks_exact(3) {
+        for i in 0..3 {
+            let mut edge = [tri[i], tri[(i + 1) % 3]]
+                .map(|j| stream.vertices[j as usize].pos.map(f32::to_bits));
+            edge.sort_unstable();
+            if !edges.insert(edge) {
+                edges.remove(&edge);
+            }
+        }
+    }
+    edges
+}
+
+#[test]
+fn multi_level_chunks_preserve_each_cut_across_coarse_and_intermediate_lods() {
+    let raw = terrain_tile(80, 160.);
+    let mut settings = json!({
+        "triangles": 12800, "coarseTriangles": 400, "threshold": 90,
+        "levels": [{"triangles": 5200, "below": 200}], "pivot": "source"
+    });
+    let made = convert("tile.glb", &raw, &settings).unwrap();
+    let pack = &made.imported;
+    let fine = &pack.model.detail.as_ref().unwrap().ranges;
+    let mid = &pack.model.steps[0].ranges;
+    assert!(fine.len() > 1);
+    let middle: usize = mid.iter().map(|r| r[1] as usize).sum();
+    assert!(pack.stream.indices.len() < middle && middle < 12800 * 3);
+    for (i, part) in pack.model.pieces.iter().enumerate() {
+        let outline = terrain_boundary(&pack.detail, fine[i][0], fine[i][1]);
+        assert!(!outline.is_empty());
+        assert_eq!(terrain_boundary(&pack.stream, part.first, part.count), outline, "coarse {i}");
+        assert_eq!(terrain_boundary(&pack.detail, mid[i][0], mid[i][1]), outline, "middle {i}");
+    }
+    // Explicitly free borders still permit the aggressive independent reduction.
+    settings["lockBorders"] = json!(false);
+    let free = convert("tile.glb", &raw, &settings).unwrap();
+    assert!(free.imported.stream.indices.len() < pack.stream.indices.len());
+}
+
 #[test]
 fn locked_terrain_preserves_boundaries_after_spatial_chunking() {
     // An entire strip of a larger terrain tile can be visible at its coarse LOD.
     // Check both sides of internal seams, even when the adjacent chunk is detailed.
-    fn boundary(
-        stream: &art::visual::Stream,
-        first: u32,
-        count: u32,
-    ) -> std::collections::BTreeSet<[[u32; 3]; 2]> {
-        let mut edges = std::collections::BTreeSet::new();
-        for tri in stream.indices[first as usize..(first + count) as usize].chunks_exact(3) {
-            for i in 0..3 {
-                let mut edge = [tri[i], tri[(i + 1) % 3]]
-                    .map(|j| stream.vertices[j as usize].pos.map(f32::to_bits));
-                edge.sort_unstable();
-                if !edges.insert(edge) {
-                    edges.remove(&edge);
-                }
-            }
-        }
-        edges
-    }
-
     let raw = terrain_tile(80, 160.);
     let locked = convert(
         "tile.glb",
@@ -1741,8 +1767,8 @@ fn locked_terrain_preserves_boundaries_after_spatial_chunking() {
     assert_eq!(ranges.len(), pack.model.pieces.len());
     assert!(pack.stream.indices.len() < pack.detail.indices.len());
     for (i, (part, &[first, count])) in pack.model.pieces.iter().zip(ranges).enumerate() {
-        let fine = boundary(&pack.detail, first, count);
-        let lite = boundary(&pack.stream, part.first, part.count);
+        let fine = terrain_boundary(&pack.detail, first, count);
+        let lite = terrain_boundary(&pack.stream, part.first, part.count);
         assert!(!fine.is_empty());
         assert_eq!(fine.symmetric_difference(&lite).count(), 0, "chunk {i}");
     }

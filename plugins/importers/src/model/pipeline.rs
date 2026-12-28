@@ -715,6 +715,10 @@ impl Source {
         let mut high = Vec::new();
         let mut deferred = false;
         let mut fibres = None::<flow::Summary>;
+        // A spatial cut through one connected surface is a real boundary
+        // for each independent reduction. Remember it for intermediate LODs.
+        let auto_lock = !levels.is_empty() && settings["lockBorders"].is_null();
+        let mut locked_cuts = BTreeSet::new();
         let mut chunked_batches = 0usize;
         let mut total_chunks = 0usize;
         let mut max_chunk_span = 0.0f32;
@@ -788,6 +792,14 @@ impl Source {
                         batch.coarse_budget.min(fine_tris),
                     );
                     let mut scratch = vec![u32::MAX; packed_verts.len()];
+                    let mut chunk_policy = coarse_policy;
+                    if auto_lock
+                        && optimize::shared_relief(&packed_verts, &fine_chunks, &mut scratch)
+                    {
+                        let first = pack.model.pieces.len();
+                        locked_cuts.extend(first..first + fine_chunks.len());
+                        chunk_policy.lock_borders = true;
+                    }
                     let mut coarse_pieces = Vec::with_capacity(fine_chunks.len());
                     for (chunk_ids, &chunk_budget) in fine_chunks.iter().zip(&budgets) {
                         if let Some(mut chunk_lite) = ready.next() {
@@ -809,7 +821,7 @@ impl Source {
                             &chunk_fine,
                             chunk_budget,
                             true,
-                            coarse_policy,
+                            chunk_policy,
                             &mut coarse_achieved_error,
                         )?;
                         // A tighter bound on these smaller chunks can retain
@@ -877,7 +889,9 @@ impl Source {
             let mut error = 0f32;
             let before = pack.detail.indices.len();
             let mut ranges = Vec::with_capacity(high.len());
-            for ((piece, &[first, count]), &budget) in pack.model.pieces.iter_mut().zip(&high).zip(&budgets) {
+            for (slot, ((piece, &[first, count]), &budget)) in
+                pack.model.pieces.iter_mut().zip(&high).zip(&budgets).enumerate()
+            {
                 let look = RawPiece {
                     vertices: Vec::new(),
                     targets: Vec::new(),
@@ -890,7 +904,9 @@ impl Source {
                 };
                 let ids = pack.detail.indices[first as usize..(first + count) as usize].to_vec();
                 let fine = optimize::extract_chunk_piece(&pack.detail.vertices, &ids, &look, &mut scratch);
-                let mut low = reduce_with(&fine, budget, true, coarse_policy, &mut error)?;
+                let mut policy = coarse_policy;
+                policy.lock_borders |= locked_cuts.contains(&slot);
+                let mut low = reduce_with(&fine, budget, true, policy, &mut error)?;
                 optimize::weld(&mut low);
                 optimize::reorder(&mut low)?;
                 let info = append(&mut pack.detail, low)?;
@@ -1330,7 +1346,13 @@ fn simplify_piece_with(
             }
         }
         let strict_shape = policy.lock_borders || policy.max_error.is_some();
-        let mut options = if policy.lock_borders {
+        // Pin the geometric outline without pinning every interior paint
+        // seam. Pruning and the loose-shell fallbacks can erase whole strips.
+        let rigid_chain = policy.chain && piece.skin.is_none() && piece.targets.is_empty()
+            && !has_wind && piece.material.texture.is_none() && piece.material.emissive_map.is_none();
+        let mut options = if policy.lock_borders && rigid_chain {
+            S::Permissive | S::LockBorder
+        } else if policy.lock_borders {
             S::Regularize | S::LockBorder
         } else if policy.chain && piece.skin.is_none() {
             // Even triangles would cost a painted sheet its lines, and nothing bends it.
@@ -1342,7 +1364,11 @@ fn simplify_piece_with(
             options |= S::Prune;
         }
         let target_error = policy.max_error.unwrap_or(1.);
-        let locks = vec![false; v.len()];
+        let locks = if policy.lock_borders && rigid_chain {
+            optimize::boundary_locks(v, &piece.indices)
+        } else {
+            vec![false; v.len()]
+        };
         let simplify = |flags, err_out: Option<&mut f32>| {
             meshopt::simplify_with_attributes_and_locks(
                 &piece.indices,
