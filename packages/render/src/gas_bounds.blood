@@ -4,10 +4,13 @@ namespace pe_render
 struct GasBounds {
     lo: [u32; 3]
     hi: [u32; 3]
+    // For xy, yz and zx, the minimum and maximum sum and difference.
+    diagonal: [[i32; 4]; 3]
 }
 
 fn GasBounds.active(voxels: [u8], edge: u32) -> GasBounds {
-    let b = GasBounds { lo: [edge; 3], hi: [0u32; 3] }
+    let n = 2i32 * edge.to_i32()
+    let b = GasBounds { lo: [edge; 3], hi: [0u32; 3], diagonal: [[n,-n,n,-n];3] }
     for index in 0u64..(voxels.len() / 4u64) {
         let j = index * 4u64
         // Sky attenuation by itself does not scatter or emit.
@@ -16,6 +19,14 @@ fn GasBounds.active(voxels: [u8], edge: u32) -> GasBounds {
         let coord = [k % edge, k / edge % edge, k / edge / edge]
         for axis in 0u64..3u64 {
             let v = coord[axis]
+            let a = v.to_i32()
+            let other = coord[(axis + 1u64) % 3u64].to_i32()
+            let d = b.diagonal[axis]
+            if a + other < d[0u64] { d[0u64] = a + other }
+            if a + other > d[1u64] { d[1u64] = a + other }
+            if a - other < d[2u64] { d[2u64] = a - other }
+            if a - other > d[3u64] { d[3u64] = a - other }
+            b.diagonal[axis] = d
             let low = v
             let high = v + 1u32
             if low < b.lo[axis] { b.lo[axis] = low }
@@ -29,6 +40,7 @@ fn GasBounds.active(voxels: [u8], edge: u32) -> GasBounds {
 struct GasWindow {
     lo: [f32; 3]
     hi: [f32; 3]
+    diagonal: [[f32; 4]; 3]
 }
 
 /// Filtering extends half a texel beyond each occupied face. gas.wgsl
@@ -36,7 +48,9 @@ struct GasWindow {
 /// eddies. Pad by two before projecting, even across a moving crop edge.
 fn GasBounds.mapped(b: GasBounds, crop: [f32; 4], edge: u32) -> GasWindow {
     let n = edge.to_f32()
-    if b.hi[0u64] == 0u32 { return GasWindow { lo: [n; 3], hi: [0.0f32; 3] } }
+    if b.hi[0u64] == 0u32 {
+        return GasWindow { lo: [n; 3], hi: [0.0f32; 3], diagonal: [[2.0f32,0.0f32,1.0f32,-1.0f32];3] }
+    }
     let lo = [0.0f32; 3]
     let hi = [n; 3]
     for i in 0u64..3u64 {
@@ -49,7 +63,35 @@ fn GasBounds.mapped(b: GasBounds, crop: [f32; 4], edge: u32) -> GasWindow {
             hi[i] = pe_math.f32_min(n, origin + (b.hi[i].to_f32() + 2.0f32)*crop[3u64])
         }
     }
-    GasWindow { lo, hi }
+    let step = crop[3u64] / n
+    let diagonal = [[0.0f32,2.0f32,-1.0f32,1.0f32];3]
+    for i in 0u64..3u64 {
+        let j = (i + 1u64) % 3u64
+        if b.lo[i] == 0u32 || b.lo[j] == 0u32 || b.hi[i] == edge || b.hi[j] == edge { continue }
+        // Each cell centre is half a voxel above its index. Preserve
+        // filtering and motion on both axes with 2 * (0.5 + 2) cells.
+        let sum = crop[i] + crop[j] + step
+        let diff = crop[i] - crop[j]
+        let d = b.diagonal[i]
+        diagonal[i] = [
+            sum + (d[0u64] - 5i32).to_f32()*step, sum + (d[1u64] + 5i32).to_f32()*step,
+            diff + (d[2u64] - 5i32).to_f32()*step, diff + (d[3u64] + 5i32).to_f32()*step,
+        ]
+    }
+    GasWindow { lo, hi, diagonal }
+}
+
+fn GasWindow.planes(a: GasWindow, b: GasWindow) -> [[f32;4];3] {
+    let planes = a.diagonal
+    for i in 0u64..3u64 {
+        let u = a.diagonal[i]
+        let v = b.diagonal[i]
+        planes[i] = [
+            pe_math.f32_min(u[0u64],v[0u64]),pe_math.f32_max(u[1u64],v[1u64]),
+            pe_math.f32_min(u[2u64],v[2u64]),pe_math.f32_max(u[3u64],v[3u64]),
+        ]
+    }
+    planes
 }
 
 fn GasWindow.pair(a: GasWindow, b: GasWindow) -> Option<(pe_math.Vec3, pe_math.Vec3)> {
