@@ -300,6 +300,8 @@ fn records(q: &Value) -> Value {
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by(|&a, &b| number(&items[b]["date"]).total_cmp(&number(&items[a]["date"])));
     let foreign = array(&q["foreign"]);
+    let mut earlier: Vec<usize> = (0..foreign.len()).collect();
+    earlier.sort_by(|&a, &b| number(&foreign[b]["date"]).total_cmp(&number(&foreign[a]["date"])));
     let can_resume = |row: &Value| {
         !matches!(text(&row["slot"]), "last" | "imported")
             && row["ended"] != true
@@ -310,7 +312,7 @@ fn records(q: &Value) -> Value {
     for (index, item, other) in order
         .iter()
         .map(|&i| (i, &items[i], false))
-        .chain(foreign.iter().enumerate().map(|(i, v)| (i, v, true)))
+        .chain(earlier.into_iter().map(|i| (i, &foreign[i], true)))
     {
         let slot = text(&item["slot"]);
         if found.is_null() && can_resume(item) {
@@ -362,6 +364,49 @@ fn status(q: &Value) -> Value {
     json!({"jump":sync,"update":update,"sound":!sync&&active,"haptics":playing&&q["hidden"]!=true,"result":ended,
         "autosave":playing&&!ended&&number(&q["tick"])-number(&q["last"])>=1800.})
 }
+// Ignore unrelated replies and retire an input edge only when its own
+// simulation step committed. Late frames still finish their host work.
+fn receipt(q: &Value) -> Value {
+    if q["sequence"] != q["expected"] {
+        return Value::Null;
+    }
+    let current = q["run"] == q["owner"] && q["busy"] != true;
+    let playing = q["phase"] == "playing";
+    let commit = current
+        && playing
+        && q["input"] == true
+        && number(&q["elapsed"]) > 0.
+        && number(&q["tick"]) > number(&q["last"]);
+    json!({"current":current,"release":commit&&q["neutral"]==true,"commit":commit&&q["neutral"]!=true,
+           "trace":commit&&(q["changed"]==true||q["held"]==true),"first":current&&q["phase"]=="loading",
+           "draw":current&&(playing||q["phase"]=="replay")})
+}
+fn controller(q: &Value) -> Value {
+    let command = text(&q["menu"]);
+    let cycle = number(&q["cycle"]);
+    let adjust = number(&q["adjust"]);
+    let action = if command == "activate" {
+        if q["interactive"] == true {
+            "click"
+        } else {
+            "accept"
+        }
+    } else if !command.is_empty() {
+        command
+    } else if cycle != 0. {
+        "cycle"
+    } else if adjust == 0. {
+        ""
+    } else if q["range"] == true {
+        if adjust < 0. { "lower" } else { "raise" }
+    } else if q["select"] == true {
+        "select"
+    } else {
+        "cycle"
+    };
+    json!({"action":action,"direction":if cycle!=0.{cycle}else{adjust}})
+}
+
 pub(super) fn request(q: &Value) -> Value {
     match text(&q["request"]) {
         "boot" => boot(q),
@@ -376,6 +421,20 @@ pub(super) fn request(q: &Value) -> Value {
         "records" => records(q),
         "foreign" => foreign(q),
         "status" => status(q),
+        "receipt" => receipt(q),
+        "controller" => controller(q),
+        "seeked" => json!(if q["id"] != q["pending"] {
+            ""
+        } else if q["desired"] != q["tick"] {
+            "again"
+        } else {
+            "play"
+        }),
+        "return" => json!(if q["phase"] == "paused" {
+            "paused"
+        } else {
+            "menu"
+        }),
         "record" => json!(
             q["simulation"] == q["expected"]
                 && q["ticks"]

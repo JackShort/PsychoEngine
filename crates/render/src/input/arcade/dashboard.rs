@@ -445,9 +445,28 @@ fn draw(q: &Value) -> Value {
     };
     json!({"marks":marks,"reticle":center,"background":if q["contrast"]==true{"#02080d"}else{"rgba(2,8,13,.77)"}})
 }
+// Unit paths and styling travel once with the display. Marker batches
+// only carry projected positions, colours and the selected brush.
+fn brushes() -> Value {
+    json!({
+       "paths":{
+         "arrow":{"points":[[1.,0.],[-1.,0.75],[-0.45,0.],[-1.,-0.75]],"closed":true,"turn":true,"fill":true},
+         "bracket":{"points":[[-0.4,-1.],[-1.,-1.],[-1.,-0.4]],"copies":4,"center":true},
+         "cross":{"points":[[0.4,0.],[1.,0.]],"copies":4},
+         "dot":{"arc":0.32,"fill":true},
+         "ring":{"arc":1.,"center":true},
+         "diamond":{"points":[[0.,-1.],[-1.,0.],[0.,1.],[1.,0.]],"closed":true}
+       },
+       "normal":{"outline":3.8,"stroke":1.55},
+       "focus":{"outline":4.6,"stroke":2.4},
+       "shadow":"rgba(2,8,13,.76)","center":1.5,"corner":3.,"padding":10.,"ink":"#fff"
+    })
+}
+
 pub(super) fn request(q: &Value) -> Value {
     match text(&q["request"]) {
         "theme" => theme(&q["ui"]),
+        "brushes" => brushes(),
         "clock" => json!(clock(finite(&q["seconds"]))),
         "rows" => Value::Array(rows(
             &q["base"],
