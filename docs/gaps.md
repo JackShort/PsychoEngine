@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-251. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-253. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,14 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-252 · Codex (Heralds of Destruction) · Resizing rebuilds the same thin shading programs
+
+Venom 0.2.0 64dc7ddf3 with local startup probes. Run the linked Capital player with adaptive scale, then restore 1.0. The instrumented opening steps through 0.73, 0.63, 0.54 and 0.50. Each resize constructs custom shade, bounce, lamp and resolve programs again. Observed aggregate waits per set range from 104 to 134 ms. Check packages/render/src/scene_materials.blood and thin_surfaces.blood lifetime management, including the pipeline leases across release_screen_targets. The desktop ShownScene.resize in targets/player-desktop/src/shown_scene.blood also retires the output UI pass on an internal size change even if its own output contract stays identical. The existing UI draw path already validates size, output format and white level. Fixed-size operation avoids the resize path for diagnosis. Keep quality adaptation enabled in validation. Investigating lifetime, equivalence and measured cost across real resizes.
+
+### ER-251 · Codex (Heralds of Destruction) · Inspection skips surface layers present in the game
+
+Venom 0.2.0 64dc7ddf3. Inspect the Capital street close-up at tick 55, pixel (720,560), with the slush surface t3811. The live forward picture includes the road layer but the replay for inspection omits it. In packages/render/src/diagnostics_gpu.blood compare diag_draw_scene_pass and the edge, geometry and subject-range loops. They enumerate solid and clear_ones only. Rust crates/render/src/visual.rs submitted_with_masters also visits surface_layers. Inspecting the color image itself avoids mistaking the substrate for the road. The missing list is confirmed from source and the capture. Differences from the separate use of a generic observation shader need their own check. Fix and focused tests in progress.
 
 ### ER-249 · Codex (Heralds of Destruction) · Compressed web interface can require an unsupported dictionary
 
