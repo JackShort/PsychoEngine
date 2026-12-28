@@ -1,0 +1,46 @@
+namespace pe_importers
+
+test "model_filter uses one triangle footprint for a wide reduction" {
+    let source = Vec.filled<u8>(8u64 * 8u64 * 4u64, 0u8)
+    // A corner only contributes 5/28 on each axis. Repeated 2x box
+    // reductions would count all sixteen texels equally and give 16.
+    source[0u64] = 255u8
+    let small = mo_resize_rgba(source.view_of(), 8u32, 8u32, 2u32, 2u32)
+    assert small[0u64] == 8u8
+    assert small[4u64] == 0u8 && small[8u64] == 0u8 && small[12u64] == 0u8
+}
+
+test "model_filter scales normal XY and occlusion without editing the shared image" {
+    let image = DecodedModelImage { width: 1u32, height: 1u32, rgba: [64u8, 255u8, 42u8, 200u8] }
+    let .Some(normal) = mo_prepare_map(.Some(image), 512u32, CutoutUsage {}, 0.5f32, 1.0f32) else { assert false; return }
+    let .Some(occlusion) = mo_prepare_map(.Some(image), 512u32, CutoutUsage {}, 1.0f32, 0.5f32) else { assert false; return }
+    assert normal.rgba[0u64] == 96u8 && normal.rgba[1u64] == 192u8
+    assert normal.rgba[2u64] == 42u8 && normal.rgba[3u64] == 200u8
+    assert occlusion.rgba[0u64] == 160u8 && occlusion.rgba[1u64] == 255u8
+    assert image.rgba[0u64] == 64u8 && image.rgba[1u64] == 255u8
+}
+
+test "model_filter carries the card border only across a narrow unused strip" {
+    let image = DecodedModelImage { width: 64u32, height: 64u32, rgba: Vec.filled<u8>(64u64 * 64u64 * 4u64, 0u8) }
+    for y in 24u64..40u64 {
+        for x in 24u64..40u64 {
+            let i = (64u64 * y + x) * 4u64
+            image.rgba[i] = x.to_u8()
+            image.rgba[i + 3u64] = 255u8
+        }
+    }
+    let a = pe_math.Vec2.new(0.375f32, 0.375f32)
+    let b = pe_math.Vec2.new(0.625f32, 0.375f32)
+    let c = pe_math.Vec2.new(0.625f32, 0.625f32)
+    let d = pe_math.Vec2.new(0.375f32, 0.625f32)
+    let usage = CutoutUsage {}
+    usage.triangles.push([a, b, c])
+    usage.triangles.push([a, c, d])
+    usage.carry(mut image)
+    let row = 32u64 * 64u64
+    assert image.rgba[(row + 22u64) * 4u64] == 24u8
+    assert image.rgba[(row + 40u64) * 4u64] == 39u8
+    assert image.rgba[(row + 41u64) * 4u64 + 3u64] == 255u8
+    assert image.rgba[(row + 42u64) * 4u64 + 3u64] == 0u8
+    assert image.rgba[(row + 21u64) * 4u64] == 0u8
+}

@@ -1,0 +1,136 @@
+/// Thin alpha-cut cards end at the mesh boundary. Pull nearby unused
+/// texels from the sampled region so a smaller mip keeps the painted edge.
+namespace pe_importers
+
+struct CutoutUsage {
+    triangles: Vec<[pe_math.Vec2; 3]> = []
+}
+
+fn CutoutUsage.for_image(scene: ImportedScene, image: u32) -> CutoutUsage {
+    let usage = CutoutUsage {}
+    for i in 0u64..scene.meshes.len() {
+        let mesh = scene.meshes[i]
+        let .Some(index) = mesh.material_index else { continue }
+        if index.to_u64() >= scene.materials.len() { continue }
+        let .Some(tex) = scene.materials[index.to_u64()].base_color_tex else { continue }
+        if tex.image_index != image { continue }
+        let transform = tex.transform ?? UvTransform.identity()
+        let channel = transform.tex_coord ?? tex.tex_coord
+        if channel > 1u32 || mesh.indices.len() % 3u64 != 0u64 { return CutoutUsage {} }
+        let uv = if channel == 1u32 { mesh.uv1.view_of() } else { mesh.uv0.view_of() }
+        if uv.len() == 0u64 { return CutoutUsage {} }
+        for j in 0u64..(mesh.indices.len() / 3u64) {
+            let corners = [pe_math.Vec2.splat(0.0f32); 3]
+            for k in 0u64..3u64 {
+                let at = mesh.indices[j * 3u64 + k].to_u64()
+                if at >= uv.len() { return CutoutUsage {} }
+                let p = transform.apply(pe_math.Vec2.from_array(uv[at]))
+                if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) { return CutoutUsage {} }
+                corners[k] = p
+            }
+            usage.triangles.push(corners)
+        }
+    }
+    move usage
+}
+
+@inline
+priv fn uv_side(a: pe_math.Vec2, b: pe_math.Vec2, p: pe_math.Vec2) -> f32 {
+    let d = b.sub(a)
+    let v = p.sub(a)
+    d.x * v.y - d.y * v.x
+}
+
+@inline
+priv fn uv_edge_near(a: pe_math.Vec2, b: pe_math.Vec2, p: pe_math.Vec2) -> bool {
+    let d = b.sub(a)
+    let t = if d.length_squared() > 0.0f32 {
+        pe_math.f32_clamp(p.sub(a).dot(d) / d.length_squared(), 0.0f32, 1.0f32)
+    } else { 0.0f32 }
+    a.add(d.scale(t)).sub(p).length() <= 0.01f32
+}
+
+priv fn uv_inside(t: [pe_math.Vec2; 3], p: pe_math.Vec2) -> bool {
+    let a = t[0u64]; let b = t[1u64]; let c = t[2u64]
+    let ab = uv_side(a, b, p); let bc = uv_side(b, c, p); let ca = uv_side(c, a, p)
+    if ((ab >= 0.0f32 && bc >= 0.0f32 && ca >= 0.0f32) ||
+        (ab <= 0.0f32 && bc <= 0.0f32 && ca <= 0.0f32)) && uv_side(a, b, c) != 0.0f32 {
+        return true
+    }
+    uv_edge_near(a, b, p) || uv_edge_near(b, c, p) || uv_edge_near(c, a, p)
+}
+
+@inline
+priv fn uv_apart(a: u64, b: u64, width: u64) -> u64 {
+    let dx = (a % width).to_i64() - (b % width).to_i64()
+    let dy = (a / width).to_i64() - (b / width).to_i64()
+    (dx * dx + dy * dy).to_u64()
+}
+
+/// Skip repeating, missing and nearly full coverage. A texel initially
+/// points to itself if painted. Two passes find the nearest painted texel
+/// for the rest, resolving ties by source index.
+fn CutoutUsage.carry(usage: CutoutUsage, mut img: DecodedModelImage) {
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    let missing = 0xffffffffu32
+    if w < 8u64 || h < 8u64 || w * h >= missing.to_u64() || usage.triangles.is_empty() { return }
+    let from = Vec.filled<u32>(w * h, missing)
+    let size = pe_math.Vec2.new(w.to_f32(), h.to_f32())
+    let count = 0u64
+    for i in 0u64..usage.triangles.len() {
+        let t = usage.triangles[i]
+        let left = 1.0e12f32; let right = -1.0e12f32
+        let top = 1.0e12f32; let bottom = -1.0e12f32
+        for k in 0u64..3u64 {
+            let p = t[k].mul(size)
+            if std.f32.abs(p.x) > 1.0e10f32 || std.f32.abs(p.y) > 1.0e10f32 { return }
+            left = pe_math.f32_min(left, std.f32.floor(p.x - 1.0f32))
+            top = pe_math.f32_min(top, std.f32.floor(p.y - 1.0f32))
+            right = pe_math.f32_max(right, std.f32.ceil(p.x + 1.0f32))
+            bottom = pe_math.f32_max(bottom, std.f32.ceil(p.y + 1.0f32))
+            t[k] = p
+        }
+        if right - left >= size.x || bottom - top >= size.y { return }
+        for y in top.to_i64()..bottom.to_i64() {
+            let row = (((y % h.to_i64()) + h.to_i64()) % h.to_i64()).to_u64() * w
+            for x in left.to_i64()..right.to_i64() {
+                let at = row + (((x % w.to_i64()) + w.to_i64()) % w.to_i64()).to_u64()
+                if from[at] != missing { continue }
+                let p = pe_math.Vec2.new(x.to_f32() + 0.5f32, y.to_f32() + 0.5f32)
+                if uv_inside(t, p) {
+                    from[at] = at.to_u32()
+                    count += 1u64
+                }
+            }
+        }
+    }
+    if count == 0u64 || count.to_f32() >= 0.9f32 * from.len().to_f32() { return }
+    for pass in 0u64..2u64 {
+        let step = if pass == 0u64 { -1i64 } else { 1i64 }
+        let dx = [step, 0i64, step, -step]
+        let dy = [0i64, step, step, step]
+        for j in 0u64..from.len() {
+            let i = if pass == 0u64 { j } else { from.len() - 1u64 - j }
+            if from[i] == i.to_u32() { continue }
+            let best = from[i]
+            let distance = if best == missing { w * w + h * h } else { uv_apart(i, best.to_u64(), w) }
+            for k in 0u64..4u64 {
+                let x = (i % w).to_i64() + dx[k]
+                let y = (i / w).to_i64() + dy[k]
+                if x < 0i64 || y < 0i64 || x >= w.to_i64() || y >= h.to_i64() { continue }
+                let source = from[y.to_u64() * w + x.to_u64()]
+                if source == missing { continue }
+                let d = uv_apart(i, source.to_u64(), w)
+                if d < distance || (d == distance && source < best) { best = source; distance = d }
+            }
+            from[i] = best
+        }
+    }
+    let reach = std.num.max(2u64, std.num.max(w, h) / 32u64)
+    for i in 0u64..from.len() {
+        let source = from[i].to_u64()
+        if source == i || source == missing.to_u64() || uv_apart(i, source, w) > reach * reach { continue }
+        for c in 0u64..4u64 { img.rgba[i * 4u64 + c] = img.rgba[source * 4u64 + c] }
+    }
+}
