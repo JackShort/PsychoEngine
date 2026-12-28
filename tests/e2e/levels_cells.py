@@ -14,16 +14,17 @@ from engine_fixture import fixture
 FILES = Path(__file__).resolve().parents[1] / "fixtures"
 
 
-def author(p, streaming):
+def author(p, streaming, typed=False):
+    script = "levels_cells.typed.venom" if typed else "levels_cells.game.venom"
     result = p.call("script.run", source=(FILES / "levels_cells.venom").read_text(),
-                    input={"gameplay": (FILES / "levels_cells.game.venom").read_text(),
+                    input={"gameplay": (FILES / script).read_text(),
                            "streaming": streaming}, requestKey="cells")["result"]
     assert result["table"] and bool(result["segment"]) == streaming, result
     return result["revision"]
 
 
-def exercise(p, streaming):
-    rev = author(p, streaming)
+def exercise(p, streaming, typed=False):
+    rev = author(p, streaming, typed)
     call = p.call
     run = call("run.start", revision=rev, seat=0, requestKey="start")["run"]
     tick = 0
@@ -64,7 +65,7 @@ def exercise(p, streaming):
     tick = 58
     for t in (64, 105, 160, 200):
         assert advance(t, "replay") == evidence[t], t
-    report = {"streaming": streaming, "revision": rev, "tick": tick, "digest": final["digest"]}
+    report = {"typed": typed, "streaming": streaming, "revision": rev, "tick": tick, "digest": final["digest"]}
     if p.client:
         p.export(rev)
         report["ledger"] = p.compare(run)
@@ -72,6 +73,7 @@ def exercise(p, streaming):
 
 
 if __name__ == "__main__":
-    for terrain in (False, True):
-        with fixture("level-cells") as (p, _):
-            exercise(p, terrain)
+    for compiled in (False, True):
+        for terrain in (False, True):
+            with fixture("level-cells") as (p, _):
+                exercise(p, terrain, compiled)

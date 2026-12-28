@@ -263,3 +263,97 @@ pub fn step(_state: str, input: str) -> Result<str, str> {
     assert r.step_n(2u32) == .Ok(3u32)
     assert r.digest() == end_hash
 }
+
+@derive(std.Json)
+priv struct CrossingCarry {
+    entities: Vec<str>
+    camera: bool = true
+    rebase: bool = true
+}
+@derive(std.Json)
+priv struct CrossingRequest { to: str, carry: CrossingCarry }
+
+priv struct CrossingState {
+    tick: u32 = 0u32
+    room: str = ""
+}
+
+priv fn crossing_start() -> CrossingState { CrossingState {} }
+
+priv fn crossing_step(mut s: CrossingState, mut f: pe.Frame) {
+    s.tick += 1u32
+    let .Some(level) = f.level<std.json.Value>() else { f.blame("no level"); return }
+    let .Some(.Str { value }) = level.get_view("id") else { f.blame("no room"); return }
+    s.room = value.clone()
+    if f.tick == 1u32 {
+        f.level_to(CrossingRequest { to: "hall", carry: CrossingCarry { entities: ["hero"] } })
+    }
+    if f.tick == 3u32 {
+        if s.room != (if f.input("fire") > 0.0f32 { "dock" } else { "hall" }) { f.blame("level change not visible to the guest") }
+        if f.input("explode") > 0.0f32 { f.blame("rollback in the new level") }
+    }
+}
+priv fn crossing_report(s: CrossingState) -> str { "{\"tick\":${s.tick},\"room\":\"${s.room}\"}" }
+
+priv struct CrossingGame { root: pe.World<CrossingState> }
+impl pe.Game for CrossingGame {
+    fn enter(mut g: CrossingGame, move l: pe.Lent) -> i64 {
+        g.root.enter_recorded(move l, crossing_start, crossing_step, crossing_report)
+    }
+}
+impl GameFork for CrossingGame {
+    fn fork_game(g: CrossingGame) -> CrossingGame { g.clone() }
+}
+
+priv fn crossing_guest(p: Project) -> Result<CompiledProgramModule<pe.BuiltIn<CrossingGame>>, str> {
+    let game = pe.BuiltIn.new<CrossingGame>(CrossingGame { root: pe.World.new<CrossingState>() })
+    CompiledProgramModule.start<pe.BuiltIn<CrossingGame>>(p, move game, [], 42u32)
+}
+
+priv fn run_crossing(cancel: bool, fail_on_entry: bool) -> Result<(), str> {
+    let p = activity_fixture("", false)
+    let run = Run.start(p, "", VenomScriptModule.for_script("", "game"), 42u32)?
+    run.simulation = p.program_identity()
+    let game = crossing_guest(p)?
+    if cancel { let _ = run.input(Command.input("stop", 3u32, 0u8, "{\"fire\":1}"))? }
+    if fail_on_entry { let _ = run.input(Command.input("break", 3u32, 0u8, "{\"explode\":1}"))? }
+    run.step_recorded(mut game)?
+    run.step_recorded(mut game)?
+    if fail_on_entry {
+        let accepted = run.digest()
+        let saved = game.saved_world_state()?
+        let before = run.state.play.level_view_json()
+        for _ in 0u32..2u32 {
+            let .Err(why) = run.step_recorded(mut game) else { return .Err("entry failure was accepted") }
+            if !why.contains("rollback in the new level") { return .Err(move why) }
+            if run.digest() != accepted || run.state.tick != 2u32 || game.saved_world_state()? != saved ||
+                run.state.play.level_view_json() != before { return .Err("entry failure changed the checkpoint") }
+        }
+        return .Ok(())
+    }
+    run.step_recorded(mut game)?
+    let .Some(level) = run.state.play.runtime.levels else { return .Err("no level after entry") }
+    if level.loader.pending is .Some(_) { return .Err("no arrival") }
+    if cancel {
+        if level.active_level != "dock" || run.count_events("level.cancelled") != 1u64 { return .Err("missed cancellation") }
+    } else {
+        if level.active_level != "hall" || !level.cells.continuous_camera || run.count_events("level.loaded") != 1u64 {
+            return .Err("missed entry")
+        }
+    }
+    for _ in 0u32..7u32 { run.step_recorded(mut game)? }
+    let replay = run.replay_text(run.recording_text())?
+    let second = crossing_guest(p)?
+    if replay.advance_recorded(mut second, 2u32)? || !replay.advance_recorded(mut second, 8u32)? { return .Err("incomplete replay") }
+    let restored = replay.finish()?
+    if run.digest() != restored.digest() || game.saved_world_state()? != second.saved_world_state()? { return .Err("crossing replay disagreed") }
+    .Ok(())
+}
+
+test "cell clocks, cancellation and full rollback on a linked guest level transition survive replay" {
+    for cancel in [false, true] {
+        for error in [false, true] {
+            if run_crossing(cancel, error) is .Err(why) { std.test.assert_eq("linked crossing", why, "") }
+        }
+    }
+}

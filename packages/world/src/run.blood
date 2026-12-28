@@ -465,6 +465,45 @@ fn level_target_exists(project: Project, lv: LevelRuntime, target: str) -> bool 
     false
 }
 
+/// Shared level transaction for directly linked and dynamically loaded
+/// guests. A level can change before code reads its first actor or camera.
+/// Until the complete tick succeeds we must retain the outgoing world.
+pub struct GuestLevel<P> {
+    prior: Option<(SimState, WalkGround, P)>
+}
+
+pub fn Run.begin_guest_level<M: GameplayModule, P: PluginSet>(
+    mut r: Run<M, P>,
+) -> Result<GuestLevel<P>, str> {
+    if r.state.result is .Some(_) { return .Err("match_finished") }
+    r.hand_progress()
+    r.hand_voters()?
+    let next = r.state.tick + 1u32
+    match r.prepare_due_level_transition(next) {
+        .Ok(prior) => .Ok(GuestLevel<P> { prior: move prior })
+        .Err(why) => {
+            r.paused_error = .Some(why.clone())
+            .Err(move why)
+        }
+    }
+}
+
+pub fn Run.finish_guest_level<M: GameplayModule, P: PluginSet>(
+    mut r: Run<M, P>, move level: GuestLevel<P>, move result: Result<(), str>,
+) -> Result<(), str> {
+    if move level.prior is .Some((previous, walk, plugins)) {
+        if result is .Err(why) {
+            r.state = move previous
+            r.walk = move walk
+            r.go_back_to(plugins)
+            r.paused_error = .Some(why.clone())
+        } else {
+            r.retire_state(move previous)
+        }
+    }
+    move result
+}
+
 /// Polls pending level transitions before `next_tick` (`origin/main:crates/world/src/run/levels.rs::step_level`).
 /// When a transition activates on `next_tick`, returns a rollback checkpoint `(SimState, WalkGround, P)`
 /// so a failing tick leaves the prior level completely intact.

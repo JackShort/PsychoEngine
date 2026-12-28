@@ -1,0 +1,66 @@
+// The same crossing using a compiled pe.Frame guest. Read every reward
+// and identity from the world, including the clocks of unloaded entities.
+@derive(std.Json)
+pub struct State {
+    pub reward: u32 = 0u32
+    pub triggered: u32 = 0u32
+    pub offscreen: str = ""
+    pub transferred: f32 = 0.0f32
+    pub atEntry: u32 = 0u32
+    pub priorTick: u32 = 0u32
+}
+
+@derive(std.Json)
+struct Camera { eye: [f32; 3], target: [f32; 3], fov: f32 = 52.0f32 }
+@derive(std.Json)
+struct Hud { room: str, cart: str, hero: u32 }
+@derive(std.Json)
+struct Distant { tide: str }
+
+fn number(obj: std.json.Value, key: str) -> u32 {
+    let .Some(v) = obj.get_view(key) else { return 0u32 }
+    (v.as_u64() ?? 0u64).to_u32()
+}
+fn text(obj: std.json.Value, key: str) -> str {
+    let .Some(v) = obj.get_view(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let .Some(level) = f.level<std.json.Value>() else { f.blame("No active level"); return }
+    let .Some(refs) = level.get_view("refs") else { f.blame("No level references"); return }
+    let .Some(cart) = refs.get_view("cart") else { f.blame("No cart"); return }
+    let .Some(hero) = refs.get_view("hero") else { f.blame("No hero"); return }
+    let .Some(handle) = hero.get_view("handle") else { f.blame("No hero handle"); return }
+    let .Some(distant) = level.get_view("distant") else { f.blame("No distant clocks"); return }
+    let room = text(level, "id")
+    let previous = f.pose("hero").translation[0u64]
+    let x = if f.tick <= 90u32 { previous + 0.0625f32 } else { previous }
+    if f.tick == 58u32 {
+        let .Some(delivery) = distant.get_view("delivery") else { f.blame("No delivery"); return }
+        s.reward = number(delivery, "value")
+        s.triggered = number(delivery, "completedAt")
+        s.offscreen = text(cart, "status")
+        f.sound("chime", pe.Plain {})
+    }
+    if room == "ridge" && number(level, "entered") == f.tick {
+        let .Some(power) = distant.get_view("power") else { f.blame("No power"); return }
+        let .Some(cell) = level.get_view("cell") else { f.blame("No cell"); return }
+        s.transferred = previous
+        s.atEntry = number(power, "value")
+        s.priorTick = number(cell, "tick")
+    }
+    f.set_translation("hero", [x, 0.9f32, 0.0f32])
+    f.camera(Camera { eye: [x, 4.2f32, 10.0f32], target: [x, 1.55f32, 0.0f32] })
+    f.ui(Hud { room: room, cart: text(cart, "status"), hero: number(handle, "generation") })
+    if f.tick == 60u32 && s.reward == 19u32 {
+        let change = std.json.Value.parse(r#"{"to":"ridge","carry":{"entities":["hero"],"camera":true,"rebase":true,"state":["reward","triggered","offscreen"]}}"#) catch { _ => return }
+        f.level_to(change)
+    }
+    if f.tick == 94u32 { f.distant(Distant { tide: "pause" }) }
+    if f.tick == 105u32 { f.distant(Distant { tide: "resume" }) }
+    if f.tick == 156u32 {
+        let change = std.json.Value.parse(r#"{"to":"kiln","carry":{"entities":["hero"],"state":["reward","offscreen","triggered","transferred","atEntry","priorTick"]},"place":{"hero":{"translation":[0.375,0.9,0]}}}"#) catch { _ => return }
+        f.level_to(change)
+    }
+}
