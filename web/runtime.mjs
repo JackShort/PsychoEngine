@@ -1001,7 +1001,7 @@ function streamUnseen(request){
   const delay=GpuPolicy.materials(true,ready,total,failed,0,NaN)
   if(delay>0)unseen=setTimeout(()=>self.onmessage({data:request}),delay)
 }
-function state(all=false,listener) {
+function sampleState(all=false,listener) {
   lastHud = g.tick()
   const hud = JSON.parse(g.hud(false))
   const events = JSON.parse(g.events(all ? 0 : eventsIndex))
@@ -1012,7 +1012,10 @@ function state(all=false,listener) {
   // Occlusion for the sounds now playing, measured beside the simulation.
   if(all)occlusion?.jump()
   const acoustics = occlusion?.measure(g,(listener||hud.play?.camera)?.eye,events)
-  send('state',{hud,events,all,receipts:receipts.slice(-16),...(listener&&{listener}),...(acoustics&&{acoustics})})
+  return {hud,events,all,receipts:receipts.slice(-16),...(listener&&{listener}),...(acoustics&&{acoustics})}
+}
+function state(all=false,listener) {
+  send('state',sampleState(all,listener))
 }
 async function stepLevels(data,steps){
   const baseKey=data.input!==undefined?JSON.stringify(data.input):null
@@ -1087,6 +1090,8 @@ async function render(data) {
   const worker=ticks?.can_predict(g)?ticks:null
   const plan=frameClock.begin(data,g.tick(),g.ended(),hold,levels,timeline,source.game.play,worker,tickRuntime?.pe_cpu_async?.())
   const {rate,steps,predict,pipeline}=plan
+  const batch=ticks&&renderer._scenePainter?frameClock.overlap(g):0
+  let inputTick=0
   if(plan.cancelHold)hold=null
   if(!predict)ticks?.stop()
   const advance=n=>predict?ticks.advance(g,n):g.advance_profiled(n)
@@ -1109,15 +1114,20 @@ async function render(data) {
       if(remaining&&!g.ended()){
         if(plan.controls){
           const key=JSON.stringify(data.input)
-          if(key!==controlKey){g.controls(key);controlKey=key}
+          if(key!==controlKey){
+            const recorded=g.controls(key)
+            if(batch)inputTick=recorded
+            controlKey=key
+          }
         }
-        if(plan.deferred)ticks.advance_live(g,remaining)
-        else advance(remaining)
+        if(!batch){
+          if(plan.deferred)ticks.advance_live(g,remaining)
+          else advance(remaining)
+        }
       }
     }
   }
   const depth=frameClock.commit(g.tick(),g.ended(),level)
-  let inputTick=0
   if(depth){
     if(pipeline)inputTick=scheduleLive(data)
     else ticks.start(g,depth)
@@ -1162,7 +1172,21 @@ async function render(data) {
     }
   }
   // Surface acquisition can fail after input has already advanced the game.
-  if (!renderer.draw(g,JSON.stringify(opts))) { send('skip',{sequence:data.sequence,tick:g.tick(),...(inputTick&&{inputTick})}); return }
+  // HUD, sound queries, collision and UI all see the submitted tick. No
+  // callback can inspect the game during the synchronous worker handoff.
+  const pictureTick=g.tick()
+  const updateState=mustRefresh || (pictureTick!==lastHud && (Math.abs(lastHud-pictureTick)>=(source.game.play?1:3) || g.ended() || !rate))
+  // Keep HUD and listener records with the same presentation. Posting a
+  // separate state message here exposes the new state during the previous draw.
+  const pictureState=batch&&updateState?sampleState(false,cameraArm?.resolved):undefined
+  const submittedFrame=renderer.draw(g,JSON.stringify(opts),batch?ticks:null,frameClock)
+  // The game has returned to the owner. A drawn picture can predate the
+  // completed batch, and a skipped surface can follow synchronous steps.
+  inputTick=frameClock.inputTick(g.tick(),inputTick)
+  if (!submittedFrame) {
+    send('skip',{sequence:data.sequence,tick:pictureTick,...(pictureState&&{pictureState}),...(inputTick&&{inputTick})})
+    return
+  }
   if(hold){
     stream()
     hold.draws++
@@ -1172,7 +1196,7 @@ async function render(data) {
     if(hold.until===-1){restored={found:!!found,draws:hold.draws,ms:Math.round(ms)};hold=null}
     send('skip',{sequence:data.sequence,tick:g.tick(),...(inputTick&&{inputTick})});return
   }
-  shownTick=g.tick()
+  shownTick=pictureTick
   // The page copies the eyes into the headset layer. Chromium 147 crashes
   // uploading a WebGPU canvas bitmap to WebGL, so the eyes pass through a 2D
   // canvas. The page's own canvas keeps the frame as a mirror.
@@ -1181,7 +1205,7 @@ async function render(data) {
     cellFeed.tick(renderer,g)
     if(cellFeed.frame%240===1)send('level',{phase:'cells',...cellFeed.report()})
   }
-  if(cameraArm){cameraArm.tick=g.tick();cameraArm.frame=renderer.frame_number()}
+  if(cameraArm){cameraArm.tick=pictureTick;cameraArm.frame=renderer.frame_number()}
   const submitted=now()
   // Before opening controls are usable, only opted-in startup maps may load.
   // A completed upload affects the next draw. Sample before and after dispatch
@@ -1190,7 +1214,7 @@ async function render(data) {
   const detail=!data.deferDetail&&settled()
   if(!data.deferDetail)stream(data.earlyOnly)
   const streamed=now()
-  if (mustRefresh || (g.tick()!==lastHud && (Math.abs(lastHud-g.tick())>=(source.game.play?1:3) || g.ended() || !rate))) state(!!timeline&&g.tick()<lastHud,cameraArm?.resolved)
+  if(!batch&&updateState)state(!!timeline&&pictureTick<lastHud,cameraArm?.resolved)
   const refreshed=mustRefresh
   mustRefresh = false
   const matrix = renderer.matrix()
@@ -1206,7 +1230,7 @@ async function render(data) {
      const budgets = typeof g.budgetTelemetry === 'function' ? JSON.parse(g.budgetTelemetry()) : undefined
      send('statistics',{gpu,cpu,level:levels?source.game.scene:null,inheritedMaterials:snapshot.inheritedMaterials,renderer:snapshot.mode==='planar'?'planar':'spatial',plane:snapshot.plane,interface:snapshot.interface,bytes:snapshot.memoryEstimate,memoryBudgetMiB:snapshot.tier?.gpuBudgetMiB,memoryPools:snapshot.memoryPools,scalableTargetBytes:snapshot.scalableTargetBytes,gi:snapshot.lighting.bytes,lights:snapshot.localLights,...(snapshot.omittedLights&&{omittedLights:snapshot.omittedLights}),pluginLights:snapshot.pluginLights,grade:snapshot.grade,optics:snapshot.optics,localShadows:snapshot.localShadows,localLightShadowModes:snapshot.localLightShadowModes,sunCascadeRefresh:snapshot.sunCascadeRefresh,sunShadows:snapshot.shading?.sunShadows,...(snapshot.sunShadowAttribution&&{sunShadowAttribution:snapshot.sunShadowAttribution}),opaqueTriangles:snapshot.opaqueTriangles,overdraw:snapshot.overdraw,timing:snapshot.timing,probes:snapshot.lighting,
         internal:snapshot.internal,upscaling:snapshot.shading?.upscaling,shading:snapshot.shading,jitter:snapshot.jitter,sky:snapshot.sky,terrainLayers:snapshot.terrainLayers,effects:snapshot.effects,programs:snapshot.graphics,atmosphere:snapshot.atmosphere,slots:snapshot.materials,visibility:snapshot.geometry,
-        profile:snapshot.profile,device:snapshot.device,frame:snapshot.frame,tick:g.tick(),output:snapshot.output,
+        profile:snapshot.profile,device:snapshot.device,frame:snapshot.frame,tick:pictureTick,output:snapshot.output,
         ...(budgets&&{budgets}),
         ...(snapshot.virtualTexture?.enabled&&{virtualTexture:{...snapshot.virtualTexture,layers:undefined,transfer:virtualPages.report(),...(restored&&{restored})}})},[gpu.buffer,cpu.buffer])
   }
@@ -1214,7 +1238,7 @@ async function render(data) {
   const failedDetail=failedDetails.size?[...failedDetails.values()]:[]
   const settledNow=detail&&settled()
   completeLater()
-  send('frame',{matrix,frame:renderer.frame_number(),...(inputTick&&{inputTick}),alpha,interface:feedback?JSON.parse(feedback):null,tick:g.tick(),simulation:drawn-before,encode:submitted-drawn,stream:streamed-submitted,
+  send('frame',{matrix,...(pictureState&&{pictureState}),frame:renderer.frame_number(),...(inputTick&&{inputTick}),alpha,interface:feedback?JSON.parse(feedback):null,tick:pictureTick,simulation:drawn-before,encode:submitted-drawn,stream:streamed-submitted,
       ...(data.earlyOnly&&{earlyMaterials:earlyMaterials()}),
       ...(cameraArm&&{cameraArm}),...((views.length||image)&&{views:JSON.parse(renderer.viewLayout()).views.map(v=>v.port)}),...(image&&{stereo:image}),
       breakdown,worker:now()-before,memory:decoders.reduce((sum,d)=>sum+d.bytes,wasm.memory.buffer.byteLength),

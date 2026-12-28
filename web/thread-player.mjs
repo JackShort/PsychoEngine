@@ -72,7 +72,7 @@ const PE_TICK_READ = 8
 const PE_TICK_WRITE = 9
 const PE_TICK_COUNT = 10
 const PE_SLOT = i => 40 + (i & 3) * 6
-const PE_FREE = 0, PE_QUEUED = 1, PE_READY = 2, PE_CANCEL = 3, PE_LAST = 4
+const PE_FREE = 0, PE_QUEUED = 1, PE_READY = 2, PE_CANCEL = 3, PE_LAST = 4, PE_BATCH = 5
 
 function pe_store_handle(a, i, key) {
   a[i] = Number(key & 0xffffffffn)
@@ -91,6 +91,7 @@ export function pe_cpu_async() {
 // the worker to release it locally, including when the owner stops mid-tick.
 export function pe_cpu_run() {
   const e = requireWasm().exports
+  bindProfileClock(e)
   const cpu = pe_control(e)
   if (Atomics.compareExchange(cpu, PE_TICK_READY, 0, 1) !== 0) {
     throw new Error('Only one simulation worker may own this player')
@@ -108,6 +109,16 @@ export function pe_cpu_run() {
       const state = Atomics.load(cpu, slot)
       const job = pe_load_handle(cpu, slot + 1)
       const row = pe_load_handle(cpu, slot + 3)
+      if (state === PE_BATCH) {
+        try {
+          Atomics.add(cpu, PE_TICK_COUNT, e.pe_batch_run(job))
+        } finally {
+          Atomics.store(cpu, slot, PE_READY)
+          Atomics.add(cpu, PE_TICK_READ, 1)
+          Atomics.notify(cpu, slot)
+        }
+        continue
+      }
       if (state === PE_QUEUED) {
         if (!e.pe_tick_calculate(job, row)) throw new Error('Expired simulation mailbox')
         Atomics.add(cpu, PE_TICK_COUNT, 1)
@@ -136,6 +147,46 @@ export class PendingTick {
     this.game = null
     this.tick = 0
     this.blocked = null
+  }
+
+  // Dispatch a single-owner batch only after the submitted picture has
+  // released every reference to the game. Return ownership before yielding
+  // to another callback, including if WebGPU submission fails.
+  batch(owner, clock, game) {
+    const e = this.e, cpu = this.cpu
+    pe_retire_handle(owner)
+    game?._configureProfile(true)
+    const mail = e.pe_batch_open(owner, clock._handle)
+    if (!mail) {
+      game?._configureProfile(false)
+      throw new Error('Cannot transfer the active game to the simulation worker')
+    }
+    const slot = PE_SLOT(Atomics.load(cpu, PE_TICK_WRITE))
+    const worker = pe_cpu_async() && Atomics.load(cpu, slot) === PE_FREE
+    if (worker) {
+      pe_store_handle(cpu, slot + 1, mail)
+      Atomics.store(cpu, slot, PE_BATCH)
+      Atomics.add(cpu, PE_TICK_WRITE, 1)
+      Atomics.add(cpu, PE_TICK_PULSE, 1)
+      Atomics.notify(cpu, PE_TICK_PULSE)
+    } else e.pe_batch_run(mail)
+    return () => {
+      if (worker) {
+        while (Atomics.load(cpu, slot) === PE_BATCH) {
+          const status = Atomics.wait(cpu, slot, PE_BATCH, 1000)
+          if (status === 'timed-out' && !pe_cpu_async() &&
+              Atomics.compareExchange(cpu, slot, PE_BATCH, PE_READY) === PE_BATCH) {
+            Atomics.add(cpu, PE_TICK_READ, 1)
+            e.pe_batch_run(mail)
+          }
+        }
+        Atomics.store(cpu, slot, PE_FREE)
+      }
+      const ok = e.pe_batch_close(mail)
+      game?._configureProfile(false)
+      if (!ok) throw new Error(readSessionError(e, 'pe_game_last_error', owner, 'Simulation worker failed'))
+      pe_retire_handle(owner)
+    }
   }
 
   can_predict(g) {
@@ -368,14 +419,15 @@ export function pe_discard_run() {
   })
 }
 
-function pe_retire(g) {
-  if (!g._handle) return
+function pe_retire(g) { pe_retire_handle(g._handle) }
+function pe_retire_handle(owner) {
+  if (!owner) return
   const e = requireWasm().exports
   const cpu = pe_control(e)
   for (;;) {
     const ready = Atomics.load(cpu, PE_DISCARD.ready)
     const slot = pe_queue_slot(PE_DISCARD, Atomics.load(cpu, PE_DISCARD.write))
-    const batch = e.pe_discard_take(g._handle, ready, Atomics.load(cpu, slot) === PE_FREE)
+    const batch = e.pe_discard_take(owner, ready, Atomics.load(cpu, slot) === PE_FREE)
     if (!batch) return
     pe_offer(cpu, PE_DISCARD, slot, batch)
   }

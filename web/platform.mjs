@@ -981,11 +981,11 @@ function receive({data:d}){
       if(!frame||d.sequence!==frame.sequence)break
       const arrival=now()
       tick=d.tick
-      if(tick>frame.tick&&frame.phase==='playing'){
+      if(d.inputTick&&frame.phase==='playing'){
         const signature=JSON.stringify(frame.values)
         if(frame.values?.xr===null)xrClearPending=false
         if(frame.pulse||signature!==sentControls){
-          sample(actionTrace,{tick:d.inputTick??frame.tick+1,frame:d.frame,levels:frame.values,pulse:frame.pulse},64)
+          sample(actionTrace,{tick:d.inputTick,frame:d.frame,levels:frame.values,pulse:frame.pulse},64)
           sentControls=frame.pulse?'':signature
         }
         rules.commit()

@@ -123,7 +123,7 @@ test('skipped draws acknowledge only the simulation ticks that consumed input', 
   assert.deepEqual(worker.messages.pop(),{type:'skip',sequence:2,tick:0})
   assert.deepEqual(controls,[])
   await frame(3,3/60)
-  assert.deepEqual(worker.messages.pop(),{type:'skip',sequence:3,tick:3})
+  assert.deepEqual(worker.messages.pop(),{type:'skip',sequence:3,tick:3,inputTick:1})
   assert.deepEqual(controls,[{lookX:-.4,lookDX:.5},{lookX:-.4}])
 })
 
@@ -148,7 +148,7 @@ test('linked games commit input on the owning thread when prediction is unavaila
   assert.deepEqual(checks,[0])
   assert.equal(stopped,1)
   assert.deepEqual(controls,[[1,{pressed:1,lookDX:.5}],[2,{pressed:1}]])
-  assert.deepEqual(worker.messages.pop(),{type:'skip',sequence:1,tick:3})
+  assert.deepEqual(worker.messages.pop(),{type:'skip',sequence:1,tick:3,inputTick:1})
 })
 
 test('threaded mouse samples follow started ticks and preview only pending look', async () => {

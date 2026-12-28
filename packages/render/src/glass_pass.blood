@@ -153,12 +153,11 @@ priv fn SceneCopy.leave(c: SceneCopy, mut k: Keeper) {
 
 /// Takes what a layer reads of the picture. Rough glass reads a blurred one, and each level of that is a
 /// small pass.
-priv fn SceneCopy.take(c: SceneCopy, mut e: pe_gpu_abi.CommandEncoder, blur: [pe_gpu_abi.RenderPipeline; 2], picture: pe_gpu_abi.Image, layer: GlassLayer) {
-    let .Some(area) = layer.area.texels(c.size) else { return }
+priv fn SceneCopy.take(c: SceneCopy, mut e: pe_gpu_abi.CommandEncoder, blur: [pe_gpu_abi.RenderPipeline; 2], picture: pe_gpu_abi.Image, frosted: bool, changed: GlassArea) {
+    let .Some(area) = changed.texels(c.size) else { return }
     let origin = [area[0u64], area[1u64], 0u32]
     e.copy_image(.Image { image: picture.id, mip: 0u32, origin }, .Image { image: c.image.id, mip: 0u32, origin }, [area[2u64], area[3u64], 1u32])
-    if !layer.frosted { return }
-    for i in 0u64..c.sources.len() { cover(mut e, "refraction scene level", if i == 0u64 { blur[0u64] } else { blur[1u64] }, [c.sources[i]], c.each[i + 1u64]) }
+    if frosted { glass_levels(mut e, blur, c.each.view_of(), c.sources.view_of(), c.size, area) }
 }
 
 /// Draws layer by layer. With glass in view each layer but the first has a pass of its own and takes the
@@ -176,7 +175,7 @@ fn GlassPass.record(mut g: GlassPass, mut e: pe_gpu_abi.CommandEncoder, m: Scene
     let copies = m.refracts()
     let passes = if copies { layers.len() } else { 1u64 }
     for n in 0u64..passes {
-        if copies { if g.copy is .Some(c) { if g.blur is .Some(blur) { c.take(mut e, blur, canvas.painted, layers[n]) } } }
+        if copies { if g.copy is .Some(c) { if g.blur is .Some(blur) { c.take(mut e, blur, canvas.painted, layers[n].frosted, glass_update(layers.view_of(), n)) } } }
         e.begin_wide_pass("transparent over the finished opaque scene", [
             pe_gpu_abi.PassColor { view: canvas.color.id, load: pe_gpu_abi.LOAD_KEEP }
             pe_gpu_abi.PassColor { view: canvas.motion.id, load: pe_gpu_abi.LOAD_KEEP }
@@ -229,5 +228,32 @@ priv fn SceneModels.draw_clear(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder,
             bound = .Some(own)
         }
         e.draw_indexed(d.count, run.to - run.from, d.first, 0i32, run.from)
+    }
+}
+
+/// After an earlier full snapshot, preserve the parts of each blur level
+/// that cannot see any changed texels. Start clearing again as soon as the
+/// filter footprint reaches every side.
+fn glass_levels(
+    mut e: pe_gpu_abi.CommandEncoder, blur: [pe_gpu_abi.RenderPipeline; 2], each: [pe_gpu_abi.ImageView],
+    sources: [pe_gpu_abi.BindGroup], base: [u32; 2], changed: [u32; 4]
+) {
+    let (size, area) = (base, changed)
+    for i in 0u64..sources.len() {
+        let (bounds, next) = glass_next(area, size)
+        size = next
+        area = bounds
+        let partial = area[2u64] < size[0u64] || area[3u64] < size[1u64]
+        let load = if partial { pe_gpu_abi.LOAD_KEEP } else { pe_gpu_abi.LOAD_CLEAR }
+        e.begin_wide_pass("refraction scene level", [pe_gpu_abi.PassColor { view: each[i + 1u64].id, load }], .None, pe_gpu_abi.PassExtra {})
+        if partial {
+            if gpu.DeviceBox.new(area[0u64], area[1u64], area[0u64] + area[2u64], area[1u64] + area[3u64]) is .Some(rect) {
+                e.set_scissor_rect(rect)
+            }
+        }
+        e.set_render_pipeline(if i == 0u64 { blur[0u64] } else { blur[1u64] })
+        e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, sources[i], [])
+        e.draw(3u32, 1u32, 0u32, 0u32)
+        e.end_render_pass()
     }
 }

@@ -1,0 +1,42 @@
+/// A live batch contains the complete authoritative session. Allocate its
+/// mailbox before detaching the session, and restore the same handle before
+/// allowing another browser callback, input, readback, save or level edit.
+namespace pe_player_web
+
+struct WebTickBatch {
+    owner: u64
+    first: u32
+    count: u32
+    game: Vec<std.Box<WebGameSession>>
+    started: bool = false
+    finished: bool = false
+    accepted: bool = false
+}
+
+fn WebGameSession.batchable(g: WebGameSession) -> bool {
+    !g.linked.is_empty() && !g.wasm_bridge.attached && g.run.state.result is .None &&
+        g.run.state.play.runtime.levels is .None && g.run.interventions.is_empty() &&
+        g.run.applied_programs == g.run.program_epochs.len() && !g.run.profile.enabled
+}
+
+@export("pe_batch_run")
+pub fn pe_batch_run(mail: u64) -> u32 {
+    let .Some(batch) = std.hot.try_box_take<WebTickBatch>(mail) else { return 0 }
+    defer { std.hot.box_put<WebTickBatch>(mail, move batch) }
+    if batch.started || batch.game.is_empty() { return 0 }
+    batch.started = true
+    let gl = batch.game[0].view_of_mut()
+    batch.accepted = gl[0].advance(batch.count) is .Ok(_)
+    batch.finished = true
+    gl[0].run.state.tick - batch.first
+}
+
+/// Return even a failed batch. The caller can inspect last_err and inspect
+/// or save the accepted prefix without ever repeating its sound or events.
+@export("pe_batch_close")
+pub fn pe_batch_close(mail: u64) -> bool {
+    let .Some(batch) = std.hot.try_box_into_inner<WebTickBatch>(mail) else { return false }
+    let gb = batch.game.pop() catch { _ => return false }
+    std.hot.box_put<std.Box<WebGameSession>>(batch.owner, move gb)
+    batch.finished && batch.accepted
+}

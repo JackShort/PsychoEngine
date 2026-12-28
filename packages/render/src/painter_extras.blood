@@ -1123,12 +1123,11 @@ priv fn PainterSceneCopy.leave(c: PainterSceneCopy, mut k: Keeper) {
     k.release(.Rest, c.image)
 }
 
-priv fn PainterSceneCopy.take(c: PainterSceneCopy, mut e: pe_gpu_abi.CommandEncoder, blur: [pe_gpu_abi.RenderPipeline; 2], picture: pe_gpu_abi.Image, layer: GlassLayer) {
-    let .Some(area) = layer.area.texels(c.size) else { return }
+priv fn PainterSceneCopy.take(c: PainterSceneCopy, mut e: pe_gpu_abi.CommandEncoder, blur: [pe_gpu_abi.RenderPipeline; 2], picture: pe_gpu_abi.Image, frosted: bool, changed: GlassArea) {
+    let .Some(area) = changed.texels(c.size) else { return }
     let origin = [area[0u64], area[1u64], 0u32]
     e.copy_image(.Image { image: picture.id, mip: 0u32, origin }, .Image { image: c.image.id, mip: 0u32, origin }, [area[2u64], area[3u64], 1u32])
-    if !layer.frosted { return }
-    for i in 0u64..c.sources.len() { cover(mut e, "refraction scene level", if i == 0u64 { blur[0u64] } else { blur[1u64] }, [c.sources[i]], c.each[i + 1u64]) }
+    if frosted { glass_levels(mut e, blur, c.each.view_of(), c.sources.view_of(), c.size, area) }
 }
 
 /// Rebuilds `w.shown` bind groups without overlapping borrows on `w`.
@@ -1256,7 +1255,7 @@ fn PainterClear.record(mut g: PainterClear, mut e: pe_gpu_abi.CommandEncoder, m:
     g.last_refracted = copies
     let passes = if copies { layers.len() } else { 1u64 }
     for n in 0u64..passes {
-        if copies { if g.copy is .Some(c) { if g.blur is .Some(blur) { c.take(mut e, blur, canvas.painted, layers[n]) } } }
+        if copies { if g.copy is .Some(c) { if g.blur is .Some(blur) { c.take(mut e, blur, canvas.painted, layers[n].frosted, glass_update(layers.view_of(), n)) } } }
         e.begin_wide_pass("transparent over the finished opaque scene", [
             pe_gpu_abi.PassColor { view: canvas.color.id, load: pe_gpu_abi.LOAD_KEEP }
             pe_gpu_abi.PassColor { view: canvas.motion.id, load: pe_gpu_abi.LOAD_KEEP }

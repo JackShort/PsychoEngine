@@ -85,3 +85,28 @@ test "Worker snapshots have one owner and a bounded fallback" {
     pe_tick_close(job)
     assert pe_game_close(gh)
 }
+
+test "An authoritative batch transfers one owner through completion or cancellation" {
+    let text: [u8] = WORKER_WORLD
+    let owner = pe_game_open(text, [])
+    assert owner != 0u64
+    let .Some(session) = std.hot.try_box_take<std.Box<WebGameSession>>(owner) else { assert false; return }
+    let pending = WebTickBatch { owner, first: 0u32, count: 4u32, game: [move session] }
+    let .Ok(mail) = std.hot.try_box_new_shared<WebTickBatch>(move pending) else { assert false; return }
+    assert pe_batch_run(mail) == 4u32
+    assert pe_batch_run(mail) == 0u32
+    assert pe_batch_close(mail)
+    assert !pe_batch_close(mail)
+    assert pe_game_tick(owner) == 4u32
+    let .Some(returned) = std.hot.try_box_take<std.Box<WebGameSession>>(owner) else { assert false; return }
+    let .Some(history) = returned.view_of()[0].run.state.play.history else { assert false; return }
+    let .Some(tail) = history.book.find("tail") else { assert false; return }
+    assert history.book.game_trail(tail).last_tick == 4u32
+    let waiting = WebTickBatch { owner, first: 4u32, count: 6u32, game: [move returned] }
+    let .Ok(unused) = std.hot.try_box_new_shared<WebTickBatch>(move waiting) else { assert false; return }
+    assert !pe_batch_close(unused)
+    assert pe_batch_run(unused) == 0u32
+    assert pe_game_tick(owner) == 4u32
+    assert pe_game_advance(owner, 1u32) == 5i64
+    assert pe_game_close(owner)
+}

@@ -1642,6 +1642,43 @@ pub fn WebScenePainter.draw_frame(
     alpha_in: f32,
     opts_json: str,
 ) -> Result<pe_gpu_abi.FrameHeader, str> {
+    match sp.prepare_picture(game, mut ui, alpha_in, opts_json)? {
+        .Finished(header) => .Ok(move header)
+        .Ready(view) => sp.finish_picture(game.run.state.play, mut ui, move view)
+    }
+}
+
+enum WebPreparedView {
+    Finished(pe_gpu_abi.FrameHeader)
+    Ready(WebPictureView)
+}
+
+struct WebPictureView {
+    tick: u32
+    eye: pe_math.Vec3
+    target: pe_math.Vec3
+    fov: f32
+    roll: f32
+    seconds: f32
+    alpha: f32
+    weather: world.Weather
+    standard: bool
+    cut: bool
+    clear_gi: bool
+    jitter: bool
+    offline: bool
+    views: DisplayViews
+    display: [u32; 2]
+    live: WebLiveViewConfig
+}
+
+fn WebScenePainter.prepare_picture(
+    mut sp: WebScenePainter,
+    game: WebGameSession,
+    mut ui: WebUiSession,
+    alpha_in: f32,
+    opts_json: str,
+) -> Result<WebPreparedView, str> {
     sp.begin_stream()
 
     let alpha = pe_math.f32_clamp(alpha_in, 0.0f32, 1.0f32)
@@ -2014,7 +2051,7 @@ pub fn WebScenePainter.draw_frame(
                 rsl[0u64].picture.lens.seconds = camera_seconds
                 rsl[0u64].picture.now.weather.x = weather.wind
                 rsl[0u64].advance_film(mut sp.keeper,game.run.state.play,path,film_keep)?
-                return .Ok(sp.keeper.dev.finish_frame())
+                return .Ok(.Finished(sp.keeper.dev.finish_frame()))
             }
             rsl[0u64].from_lead(mut sp.keeper,game.run.state.play,path,false)?
         }
@@ -2070,7 +2107,7 @@ pub fn WebScenePainter.draw_frame(
             sp.running_fresh = true
         }
         sp.settled_any = true
-        return .Ok(sp.keeper.dev.finish_frame())
+        return .Ok(.Finished(sp.keeper.dev.finish_frame()))
     }
 
     views.place(sp.running.view_of()[0u64].picture.lens, eye_ovr ?? base_eye, target_ovr ?? base_target)?
@@ -2090,38 +2127,62 @@ pub fn WebScenePainter.draw_frame(
         rsl[0u64].painter.ui_needs_depth = ui.loaded && ui.spatial()
     }
     let can_use_stage_draw = views.cameras.is_empty() && cam_matches_game && !clear_gi_ovr && (!cut_ovr || sp.running_fresh)
-    if can_use_stage_draw {
+    .Ok(.Ready(WebPictureView {
+        tick: game.run.state.tick, eye: eye_ovr ?? base_eye, target: target_ovr ?? base_target
+        fov: fov_ovr ?? base_lens.fov, roll: roll_ovr ?? base_lens.roll
+        seconds: camera_seconds, alpha, weather, standard: can_use_stage_draw
+        cut: cut_ovr, clear_gi: clear_gi_ovr, jitter: want_jitter, offline
+        views: move views, display, live: move live_cfg
+    }))
+}
+
+/// All plugin services, camera cuts and scene decisions have already been
+/// sampled. Encoding below consumes only this view and its displayed world.
+fn WebScenePainter.finish_picture(
+    mut sp: WebScenePainter, play: world.Arcade, mut ui: WebUiSession, move view: WebPictureView,
+) -> Result<pe_gpu_abi.FrameHeader, str> {
+    if view.standard {
         let rsl = sp.running.view_of_mut()
-        rsl[0u64].ticks = game.run.state.tick
-        sp.effects.camera(mut rsl[0u64], mut sp.keeper, game.run.state.play, alpha, false, camera_seconds)?
+        rsl[0u64].ticks = view.tick
+        sp.effects.camera(mut rsl[0u64], mut sp.keeper, play, view.alpha, false, view.seconds)?
         if !rsl[0u64].painter.scene.is_empty() && !rsl[0u64].painter.scene[0u64].living.is_empty() {
-            rsl[0u64].painter.diag_apply_animation_morphs(game.run.state.play.poses, cut_ovr)
+            rsl[0u64].painter.diag_apply_animation_morphs(play.poses, view.cut)
         }
     } else {
-        let is_cut = cut_ovr || sp.scene_frames == 0u32
+        let is_cut = view.cut || sp.scene_frames == 0u32
         let rsl = sp.running.view_of_mut()
         running_draw_custom_cam(
-            mut sp.effects, mut rsl[0u64], mut sp.keeper, game.run.state.play, weather,
-            eye_ovr ?? base_eye,
-            target_ovr ?? base_target,
-            fov_ovr ?? base_lens.fov,
-            roll_ovr ?? base_lens.roll,
-            camera_seconds,
-            alpha, is_cut, clear_gi_ovr, want_jitter, false, views.cameras.view_of(), display,
+            mut sp.effects, mut rsl[0u64], mut sp.keeper, play, view.weather,
+            view.eye,
+            view.target,
+            view.fov,
+            view.roll,
+            view.seconds,
+            view.alpha, is_cut, view.clear_gi, view.jitter, false, view.views.cameras.view_of(), view.display,
         )?
     }
 
+    sp.present_picture(mut ui, move view, .Some(play.physics))
+}
+
+/// Live inspectors may require the actual committed physics tree. The
+/// threaded path resolves diagnostics while still attached to the game.
+fn WebScenePainter.present_picture(
+    mut sp: WebScenePainter, mut ui: WebUiSession, move view: WebPictureView,
+    physics: Option<view world.Physics>,
+) -> Result<pe_gpu_abi.FrameHeader, str> {
     sp.running_fresh = false
     sp.settled_any = false
     sp.scene_frames += 1u32
     sp.frames_drawn += 1u32
-    if offline { return .Ok(sp.keeper.dev.finish_frame()) }
+    if view.offline { return .Ok(sp.keeper.dev.finish_frame()) }
 
     // 4. Present to swapchain `view = 0` OR run REAL 20-mode GPU `liveView` inspector!
     // When `sp.has_surface` is true, `Painter.use_swapchain_present` already rendered `Finish`'s
     // `"present"` pass directly onto swapchain `view = 0` (preserving HDR > 1.0 on `Rgba16Float`).
-    if live_cfg.active {
-        let is_presented = live_cfg.mode.is_empty() || live_cfg.mode == "presented"
+    if view.live.active {
+        let .Some(bodies) = physics else { return .Err("inspection needs a committed physics view") }
+        let is_presented = view.live.mode.is_empty() || view.live.mode == "presented"
         if is_presented && !sp.has_surface {
             sp.encode_present_blit()?
         }
@@ -2129,8 +2190,8 @@ pub fn WebScenePainter.draw_frame(
         encode_web_live_view(
             mut sp.live, mut sp.keeper, rsv[0u64].painter,
             rsv[0u64].picture.scenery.mesh.indices.view_of(),
-            game.run.state.play.physics,
-            live_cfg,
+            bodies,
+            view.live,
             sp.is_srgb_surface,
             sp.has_surface,
         )?
@@ -2142,6 +2203,20 @@ pub fn WebScenePainter.draw_frame(
     sp.encode_ui_composite(mut ui, sp.has_surface)?
 
     .Ok(sp.keeper.dev.finish_frame())
+}
+
+fn apply_live_lens(
+    mut rs: pe_stage.RunningScene, arcade: world.Arcade, weather: world.Weather,
+    eye: pe_math.Vec3, target: pe_math.Vec3, fov: f32, roll_rad: f32, seconds: f32,
+) -> Result<(), str> {
+    rs.resolve_weather(weather, arcade.water_y, eye.sub(pe_render.scene_origin(arcade).truncate()), seconds)
+    rs.picture.lens.eye = eye
+    rs.picture.lens.target = target
+    rs.picture.lens.fov = fov
+    rs.picture.lens.roll = roll_rad
+    rs.picture.lens.seconds = seconds
+    if rs.picture.lens.film is .Some(shot) { shot.apply(mut rs.picture.lens)? }
+    .Ok(())
 }
 
 priv fn running_draw_custom_cam(
@@ -2163,13 +2238,7 @@ priv fn running_draw_custom_cam(
     views: [pe_render.SeatLens],
     display: [u32; 2],
 ) -> Result<(), str> {
-    rs.resolve_weather(weather, arcade.water_y, eye.sub(pe_render.scene_origin(arcade).truncate()), seconds)
-    rs.picture.lens.eye = eye
-    rs.picture.lens.target = target
-    rs.picture.lens.fov = fov
-    rs.picture.lens.roll = roll_rad
-    rs.picture.lens.seconds = seconds
-    if rs.picture.lens.film is .Some(shot) { shot.apply(mut rs.picture.lens)? }
+    apply_live_lens(mut rs, arcade, weather, eye, target, fov, roll_rad, seconds)?
     let _ = rs.resolve_with_stages(
         mut keeper, arcade, alpha, is_cut,
         pe_render.Onset { cut: is_cut, relight: clear_gi, jitter: want_jitter, read: false, unseen },

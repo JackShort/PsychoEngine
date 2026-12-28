@@ -2417,7 +2417,7 @@ export class Renderer {
    * Supports BOTH direct `draw(dtSec = 1/60)` and host `draw(game, optionsJson)`.
    * 100% real Wasm `pe_render.Painter` + `WebPresentBlit` + `WebLiveInspector` — zero JS shortcuts.
    */
-  draw(arg0 = 1 / 60, arg1) {
+  draw(arg0 = 1 / 60, arg1, worker, clock) {
     const { exports: e } = requireWasm()
     let dtSec = 1 / 60
     let gameHandle = this._gameHandle
@@ -2493,6 +2493,26 @@ export class Renderer {
         e.pe_gpu_draw_plane(h, gameHandle, this._info.hasSurface ? 1 : 0, ptr, words),
         frameOpts,
       )
+    } else if (worker) {
+      let join
+      try {
+        res = this._driver.executeSessionFrame(this._handle, (h, ptr, words) =>
+          withU8(e, optsText, (p,n) => {
+            const picture = e.pe_gpu_stage_picture(h, gameHandle, 1, p, n)
+            if (!picture) return 0
+            try {
+              join = worker.batch(gameHandle, clock, this._game)
+            } catch (error) {
+              // Consume the sample and restore painter state on a rejected handoff.
+              e.pe_gpu_draw_picture(h, picture, ptr, words)
+              throw error
+            }
+            return e.pe_gpu_draw_picture(h, picture, ptr, words)
+          }), frameOpts)
+      } finally {
+        join?.()
+      }
+      this._scenePainter = true
     } else if (gameHandle && typeof e.pe_gpu_draw_scene === 'function') {
       res = this._driver.executeSessionFrame(this._handle, (h, ptr, words) =>
         withU8(e, optsText, (oPtr, oLen) => e.pe_gpu_draw_scene(h, gameHandle, 1, oPtr, oLen, ptr, words)),
@@ -5150,6 +5170,9 @@ export class FrameClock {
     if (!guardWasmCall(() => e[name](this._handle, ...args, slot.ptr, 9))) throw Error(name + ' failed')
     return new Float64Array(e.memory.buffer, slot.ptr, 9)
   }
+  overlap(game) {
+    return this._exports.pe_frame_overlap(this._handle, game._handle)
+  }
   begin(data, tick, ended, hold, levels, timeline, play, workers, asynchronous) {
     const [rate, steps, seconds, predict, pipeline, deferred, controls, pulse, cancelHold] =
       this._read('pe_frame_begin', tick, Number(data.elapsed) || 0, Number(data.speed) || 0,
@@ -5160,6 +5183,9 @@ export class FrameClock {
   }
   commit(tick, ended, level) {
     return this._read('pe_frame_commit', tick, !!ended, level?.advanced, !!level?.resetCarry)[0]
+  }
+  inputTick(accepted, recorded) {
+    return this._exports.pe_frame_input_tick(this._handle, accepted, recorded) >>> 0
   }
   release(first) {
     const [release, count] = this._read('pe_frame_release', first)
