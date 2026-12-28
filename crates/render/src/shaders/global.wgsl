@@ -271,6 +271,242 @@ fn below_clouds(d: f32) -> bool {
     let bottom = min(f.cloud_shell.y, f.cloud_shell.w) - f.aerial.z;
     return d < bottom - planet_altitude(f.eye.xyz);
 }
+// Cancellation-free ray intersection with a planetary shell at altitude `alt`
+// above sea level (`f.aerial.z`), matching `cloud_intersect_sphere` in clouds.wgsl.
+fn cloud_sphere_hits(eye:vec3f,d:vec3f,alt:f32)->vec2f{
+    let r=max(f.cloud_shell.x,20000.);
+    let h_eye=eye.y-f.aerial.z;
+    let o=vec3f(eye.x,r+h_eye,eye.z);
+    let b=dot(o,d);
+    let c=dot(eye.xz,eye.xz)+(h_eye-alt)*(2.*r+h_eye+alt);
+    let disc=b*b-c;
+    if disc<=0.{return vec2f(-1.,-1.);}
+    let s=sqrt(disc);
+    if b>=0.{return vec2f(-b-s,-c/max(b+s,1e-5));}
+    return vec2f(c/max(-b+s,1e-5),-b+s);
+}
+// Effective normalized top fraction of the cumulus layer for `f.cloud_shape.y`
+// (cloud_type) and `f.cloud_shape.w` (anvil), matching `cloud_height_profile`.
+fn cloud_top_fraction()->f32{
+    let ctype=sat(f.cloud_shape.y);
+    let t0=sat(ctype*2.);
+    let t1=sat(ctype*2.-1.);
+    var top=mix(mix(.375,.625,t0),.89,t1);
+    if f.cloud_shape.w>.01&&ctype>.5{
+        top=max(top,mix(top,.98,sat(f.cloud_shape.w)*smoothstep(.5,.92,ctype)));
+    }
+    return clamp(top,.20,1.);
+}
+// Closed-form antiderivative and value of a C^1 smoothstep density envelope on
+// u in [0, 1] (rising over [0, a], plateau on [a, 1 - b], falling over [1 - b, 1]).
+fn cloud_profile_cdf(u_in:f32,a:f32,b:f32)->f32{
+    let u=sat(u_in);
+    if u<=a{
+        let x=u/max(a,1e-5);
+        return a*x*x*x*(1.-.5*x);
+    }
+    let top=1.-b;
+    let base_area=.5*a;
+    if u<=top{return base_area+(u-a);}
+    let v=(u-top)/max(b,1e-5);
+    return base_area+(top-a)+b*(v-v*v*v*(1.-.5*v));
+}
+fn cloud_profile_weight(u:f32,a:f32,b:f32)->f32{
+    if u<=0.||u>=1.{return 0.;}
+    return smoothstep(0.,a,u)*(1.-smoothstep(1.-b,1.,u));
+}
+fn cloud_mono_path(eye:vec3f,ray:vec3f,ta:f32,tb:f32,h0:f32,inv_span:f32,a:f32,b:f32)->f32{
+    let len=tb-ta;
+    if len<=1e-4{return 0.;}
+    let ua=sat((planet_altitude(eye+ray*ta)-h0)*inv_span);
+    let ub=sat((planet_altitude(eye+ray*tb)-h0)*inv_span);
+    let du=abs(ub-ua);
+    let w=select(cloud_profile_weight(.5*(ua+ub),a,b),abs(cloud_profile_cdf(ub,a,b)-cloud_profile_cdf(ua,a,b))/max(du,1e-5),du>.001);
+    return len*w;
+}
+// Strictly monotonic, C^2-smooth vertical-profile-weighted path length along
+// [ta, tb] inside [h0, h0 + span], splitting at the planetary tangent point.
+fn cloud_weighted_span(eye:vec3f,ray:vec3f,ta:f32,tb:f32,h0:f32,inv_span:f32,a:f32,b:f32,t_min:f32)->f32{
+    if tb<=ta+1e-4{return 0.;}
+    if ta<t_min&&t_min<tb{
+        return cloud_mono_path(eye,ray,ta,t_min,h0,inv_span,a,b)+cloud_mono_path(eye,ray,t_min,tb,h0,inv_span,a,b);
+    }
+    return cloud_mono_path(eye,ray,ta,tb,h0,inv_span,a,b);
+}
+// Profile-weighted optical path through the active cumulus shell along [near_t, t_limit].
+fn cloud_cumulus_path(eye:vec3f,ray:vec3f,near_t:f32,t_limit:f32)->f32{
+    if f.cloud_shape.x<=.0001||f.cloud_shape.z<=.0001||f.cloud_shell.z<=0.||t_limit<=near_t{return 0.;}
+    let h0=f.cloud_shell.y-f.aerial.z;
+    let thick=max(f.cloud_shell.z,100.);
+    let top_f=cloud_top_fraction();
+    let span=max(thick*top_f,20.);
+    let h1=h0+span;
+    let alt_eye=planet_altitude(eye);
+    let s0=cloud_sphere_hits(eye,ray,h0);
+    let s1=cloud_sphere_hits(eye,ray,h1);
+    var t0=0.;var t1=0.;var t2=0.;var t3=0.;
+    if alt_eye<h0{
+        if s0.y>0.&&s1.y>s0.y{
+            t0=max(near_t,s0.y);t1=min(t_limit,s1.y);
+        }
+    }else if alt_eye<=h1{
+        if s0.x>0.{
+            t0=near_t;t1=min(t_limit,s0.x);
+            if s0.y>s0.x&&s0.y<t_limit&&s1.y>s0.y{
+                t2=max(near_t,s0.y);t3=min(t_limit,s1.y);
+            }
+        }else if s1.y>near_t{
+            t0=near_t;t1=min(t_limit,s1.y);
+        }
+    }else{
+        if s1.y>0.&&s1.x<t_limit{
+            if s0.x>0.&&s0.x>s1.x{
+                t0=max(near_t,s1.x);t1=min(t_limit,s0.x);
+                if s0.y>s0.x&&s0.y<t_limit&&s1.y>s0.y{
+                    t2=max(near_t,s0.y);t3=min(t_limit,s1.y);
+                }
+            }else{
+                t0=max(near_t,max(0.,s1.x));t1=min(t_limit,s1.y);
+            }
+        }
+    }
+    if t1<=t0+1e-4&&t3<=t2+1e-4{return 0.;}
+    let r=max(f.cloud_shell.x,20000.);
+    let o=vec3f(eye.x,r+(eye.y-f.aerial.z),eye.z);
+    let t_min=-dot(o,ray);
+    let ctype=sat(f.cloud_shape.y);
+    let base_soft=clamp(mix(.05,.11,ctype)/top_f,.05,.35);
+    let top_soft=clamp(mix(.10,.22,1.-ctype*.5)/top_f,.10,.45);
+    let inv_span=1./span;
+    return cloud_weighted_span(eye,ray,t0,t1,h0,inv_span,base_soft,top_soft,t_min)
+          +cloud_weighted_span(eye,ray,t2,t3,h0,inv_span,base_soft,top_soft,t_min);
+}
+// Ray intersection distance with the upper cirrus shell inside (near_t, t_limit),
+// or -1 when cirrus is inactive or missed.
+fn cloud_cirrus_hit(eye:vec3f,ray:vec3f,near_t:f32,t_limit:f32)->f32{
+    if f.cloud_detail.w<=.0001{return -1.;}
+    let h_c=f.cloud_shell.w-f.aerial.z;
+    let sc=cloud_sphere_hits(eye,ray,h_c);
+    let t_c=select(sc.x,sc.y,planet_altitude(eye)<h_c);
+    if t_c<=near_t||t_c>=t_limit{return -1.;}
+    return t_c;
+}
+// Partition a screen-space raymarched cloud sample `(cl.rgb, cl.a)` (integrated
+// over `[near_t, scene_d]`) to the foreground segment `[near_t, effect_d]` in
+// front of a transparent surface/effect at distance `effect_d`.
+fn cloud_layer_to(cl:vec4f,log_cloud_d:f32,eye:vec3f,ray:vec3f,near_t:f32,scene_d:f32,solid:bool,effect_d:f32)->vec4f{
+    let tr=sat(cl.a);
+    if tr>=.9999&&all(cl.rgb<=vec3f(1e-5)){return vec4f(0.,0.,0.,1.);}
+    if solid&&effect_d>=scene_d*.999{return cl;}
+    var eff_limit=scene_d;
+    if !solid{
+        let r=max(f.cloud_shell.x,20000.);
+        let alt_eye=planet_altitude(eye);
+        eff_limit=max(95000.,sqrt(max(0.,alt_eye)*(2.*r+max(0.,alt_eye)))+f.cloud_shell.z*6.);
+        let hit_g=cloud_sphere_hits(eye,ray,-250.);
+        if alt_eye>-250.&&hit_g.x>0.{eff_limit=min(eff_limit,hit_g.x);}
+    }
+    var frac=0.;
+    if f.cloud_shell.z<=0.{
+        if log_cloud_d>.05{
+            let cd=exp2(clamp(log_cloud_d,0.,20.))-1.;
+            frac=smoothstep(cd*.5,cd*1.5,effect_d);
+        }
+    }else{
+        let w_total=cloud_cumulus_path(eye,ray,near_t,eff_limit);
+        let w_eff=cloud_cumulus_path(eye,ray,near_t,min(effect_d,eff_limit));
+        let t_c=cloud_cirrus_hit(eye,ray,near_t,eff_limit);
+        var w_opt=w_total;
+        if w_total>1e-3&&log_cloud_d>.05{
+            let avg_d=exp2(clamp(log_cloud_d,0.,20.))-1.;
+            let w_mean=cloud_cumulus_path(eye,ray,near_t,min(avg_d,eff_limit));
+            if w_mean>1e-3{
+                let tau=-log(max(tr,1e-4));
+                let ratio=select(2.+tau*(1./3.),tau*(1.-tr)/max(1.-(1.+tau)*tr,1e-4),tau>.05);
+                w_opt=clamp(w_mean*ratio,1e-3,w_total);
+            }else if t_c>0.{
+                w_opt=0.;
+            }
+            if t_c>0.&&avg_d>t_c-clamp(t_c*.02,20.,250.)&&cloud_cumulus_path(eye,ray,near_t,min(t_c,eff_limit))>=w_total*.999{
+                w_opt=0.;
+            }
+        }
+        var w_cir_tot=0.;
+        var w_cir_eff=0.;
+        if t_c>0.{
+            let band=clamp(t_c*.02,20.,250.);
+            w_cir_tot=80.*f.cloud_detail.w;
+            w_cir_eff=w_cir_tot*smoothstep(t_c-band,t_c+band,effect_d);
+        }
+        let denom=w_opt+w_cir_tot;
+        if denom>1e-4{
+            frac=sat((min(w_eff,w_opt)+w_cir_eff)/denom);
+        }
+    }
+    if frac<=1e-5{return vec4f(0.,0.,0.,1.);}
+    if frac>=.9999{return cl;}
+    let tau=-log(max(tr,1e-4));
+    let tr_v=exp(-tau*frac);
+    let op=1.-tr;
+    let rad_scale=select(frac,(1.-tr_v)/op,op>1e-4);
+    return vec4f(cl.rgb*rad_scale,tr_v);
+}
+// Analytic camera-to-effect cloud transmittance along `origin -> target_p`
+// (distance `d`) using only the Frame uniform. Shares the curved-planet shell
+// geometry and vertical density profile with `cloud_layer_to` so gas plumes
+// and particles before, inside and beyond cloud decks extinguish smoothly.
+fn cloud_transmittance(origin:vec3f,target_p:vec3f,d:f32)->f32{
+    if f.cloud_ctrl.x==0u||d<=1e-4{return 1.;}
+    let has_cumulus=f.cloud_shape.x>.0001&&f.cloud_shape.z>.0001&&f.cloud_shell.z>0.;
+    let has_cirrus=f.cloud_detail.w>.0001;
+    if !has_cumulus&&!has_cirrus{return 1.;}
+    let h0=f.cloud_shell.y-f.aerial.z;
+    let h_c=f.cloud_shell.w-f.aerial.z;
+    let lowest=select(h_c,select(h0,min(h0,h_c),has_cirrus),has_cumulus);
+    let alt_eye=planet_altitude(origin);
+    let alt_p=planet_altitude(target_p);
+    if alt_eye<=lowest&&alt_p<=lowest{return 1.;}
+    let ray=(target_p-origin)/d;
+    var tau=0.;
+    if has_cumulus{
+        let w_path=cloud_cumulus_path(origin,ray,0.,d);
+        if w_path>1e-4{
+            let cov=sat(f.cloud_shape.x);
+            let ramp=smoothstep(0.,.06,cov);
+            let boost=smoothstep(.82,1.,cov)*.45;
+            let thr_k=mix(.82,.55,sat(f.cloud_detail.y));
+            let erode_k=1.-.42*sat(f.cloud_detail.x)*mix(.24,.52,sat(f.cloud_detail.y));
+            let w0=sat(.55*1.15-(1.-cov)*1.05+boost)*ramp;
+            let w1=sat(.76*1.15-(1.-cov)*1.05+boost)*ramp;
+            let t0=(1.-w0)*thr_k;
+            let t1=(1.-w1)*thr_k;
+            let d0=sat((.32-t0)/max(1.-t0,1e-5))*w0;
+            let d1=sat((.46-t1)/max(1.-t1,1e-5))*w1;
+            let sigma=(.55*d0+.45*d1)*erode_k*.96*f.cloud_shape.z*.016;
+            tau+=w_path*sigma;
+        }
+    }
+    if has_cirrus{
+        let t_c=cloud_cirrus_hit(origin,ray,0.,1e7);
+        if t_c>0.{
+            let band=clamp(t_c*.02,20.,250.);
+            let cir_frac=smoothstep(t_c-band,t_c+band,d);
+            if cir_frac>1e-4{
+                let c_cov=sat(f.cloud_detail.w);
+                let thr=mix(.84,.22,c_cov);
+                let dens=smoothstep(thr,min(.99,thr+.36),.56)*c_cov;
+                let r=max(f.cloud_shell.x,20000.);
+                let p_c=origin+ray*t_c;
+                let up_p=normalize(vec3f(p_c.x,r+(p_c.y-f.aerial.z),p_c.z));
+                let cos_v=max(abs(dot(up_p,ray)),.14);
+                let od=(dens*.42/cos_v)*exp(-t_c*.0000065);
+                tau+=od*cir_frac;
+            }
+        }
+    }
+    if tau<=1e-6{return 1.;}
+    return exp(-min(tau,32.));
+}
 // Smoke and other see-through pieces that only cast shadows. The map holds how much light their
 // layers take, and that times their depth and its square: see haze_shadow.rs.
 fn haze_shadow(p:vec3f)->f32{

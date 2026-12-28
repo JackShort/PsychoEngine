@@ -79,6 +79,9 @@ pub(crate) struct Pipelines {
     stand_horizon: RenderPipeline,
     /// The shadows of distant models.
     cast: RenderPipeline,
+    /// Impostor sheet baker precompiled with streamed ground so the first distant
+    /// stand-in bake incurs zero mid-flight pipeline compilation.
+    baker: Option<stands::Baker>,
     /// Of the attachments they draw into.
     formats: &'static [TextureFormat],
 }
@@ -488,6 +491,7 @@ impl Pipelines {
             stand: make("stand", &stand),
             stand_horizon: make("stand_horizon", &stand),
             cast: stands::casts::pipeline(d),
+            baker: (!lamps).then(|| stands::Baker::new(d)),
             formats,
         }
     }

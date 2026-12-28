@@ -9,11 +9,17 @@
 use super::*;
 use crate::clouds::CloudPipelines;
 
-/// Whether an environment opens with volumetric clouds, or could ever have them.
+/// Whether an environment opens with volumetric clouds, explicitly declares a
+/// cloud layer (`atmosphere.clouds` without `enabled: false`), or could ever have them.
 pub(super) fn cloudy(project:&world::Project,ever:bool)->bool{
     let env=&project.game.environment;
+    let authored_clouds=env
+        .atmosphere
+        .as_ref()
+        .and_then(|a|a.clouds)
+        .is_some_and(|c|c.enabled!=Some(false));
     let mut weather=world::climate::Weather::from(env);
-    if ever{weather.clouds=1.;weather.cloud_density=Some(1.);}
+    if ever||authored_clouds{weather.clouds=1.;weather.cloud_density=Some(1.);}
     world::climate::ResolvedClouds::resolve(env,&weather).active
 }
 
@@ -40,8 +46,27 @@ pub(super) fn possible(project:&world::Project,opening:Kinds,switching:bool,coat
     kinds
 }
 
-/// The kind to compile next: one that a level waits for, if there is one.
-fn next(left:Kinds,first:Kinds)->Option<Kind>{left.shared(first).iter().next().or(left.iter().next())}
+/// Transparent fade kinds that the current scene can draw mid-flight on any actor fade.
+fn fade_kinds()->Kinds{
+    Kinds::one(Kind::Sheer).union(Kinds::one(Kind::Blend)).union(Kinds::one(Kind::ViewmodelBlend))
+}
+
+/// The kind to compile next: one that an incoming level or urgent frame waits for first,
+/// then actor-fade transparent kinds, then any remaining leftover kind.
+fn next(left:Kinds,first:Kinds)->Option<Kind>{
+    left.shared(first)
+        .iter()
+        .next()
+        .or_else(||left.shared(fade_kinds()).iter().next())
+        .or_else(||left.iter().next())
+}
+
+/// Bounded background worker count that accelerates prewarming without oversubscribing
+/// the live game loop or saturating Metal/D3D12 shader compiler queues.
+#[cfg(not(target_arch="wasm32"))]
+fn later_worker_count(cores:usize,kind_count:usize)->usize{
+    (cores/4).clamp(1,3).min(kind_count.max(1))
+}
 
 enum Made{Surface(RenderPipeline),Clouds(CloudPipelines),LitGround(far_field::Pipelines),Cloth(Option<Arc<dyn crate::gpu_sim::SimPrograms>>)}
 fn make(d:&Device,module:&w::ShaderModule,kind:Kind,signals:&opaque::Demand,forward:ForwardFeatures)->Made{
@@ -51,52 +76,216 @@ fn make(d:&Device,module:&w::ShaderModule,kind:Kind,signals:&opaque::Demand,forw
     Made::Surface(kind_pipeline(d,module,kind,signals,forward))
 }
 
-/// One thread that compiles the kinds left over, one after another.
+#[cfg(not(target_arch="wasm32"))]
+fn make_behind(d:&Device,module:&w::ShaderModule,kind:Kind,signals:&opaque::Demand,forward:ForwardFeatures,halt:&Arc<std::sync::atomic::AtomicBool>)->Option<Made>{
+    let build=||make(d,module,kind,signals,forward);
+    if matches!(kind,Kind::Clouds|Kind::LitGround|Kind::Cloth){
+        let (made,failure)=crate::ray_query::caught(d,||crate::pipeline_batch::together_behind(d,halt,false,build));
+        made.filter(|_|failure.is_none())
+    }else{
+        let (made,failure)=crate::ray_query::caught(d,build);
+        failure.is_none().then_some(made)
+    }
+}
+
+#[cfg(not(target_arch="wasm32"))]
+struct LaterQueue{
+    /// Kinds not yet started by any worker or claimed directly by the render thread.
+    pending:Kinds,
+    /// Kinds currently compiling on background worker threads.
+    in_flight:Kinds,
+    /// Kinds prioritized ahead of normal background work (next level or urgent frame).
+    first:Kinds,
+    /// True while the render thread waits on an in-flight kind; idle workers wait
+    /// rather than competing for driver compiler bandwidth.
+    urgent_wait:bool,
+    stop:bool,
+}
+
+/// Bounded worker pool that compiles leftover kinds in parallel behind the running game,
+/// supporting non-blocking work stealing and priority preemption when a frame hits a kind early.
 #[cfg(not(target_arch="wasm32"))]
 pub(super) struct Later{
     module:w::ShaderModule,
-    ready:std::sync::mpsc::Receiver<(Kind,Made)>,
+    ready:std::sync::mpsc::Receiver<(Kind,Option<Made>)>,
+    /// Completed kinds received while an urgent call waited for a different kind.
+    stashed:Vec<(Kind,Made)>,
     stop:Arc<std::sync::atomic::AtomicBool>,
-    /// The kinds that the next level opens with.
-    first:Arc<std::sync::atomic::AtomicU16>,
-    /// What it was asked for, with the kinds of the threads before it.
+    state:Arc<(std::sync::Mutex<LaterQueue>,std::sync::Condvar)>,
+    /// What it was asked for, with the kinds of the pools before it.
     asked:Kinds,
-    thread:Option<std::thread::JoinHandle<()>>,
+    threads:Vec<std::thread::JoinHandle<()>>,
 }
 #[cfg(not(target_arch="wasm32"))]
 impl Later{
     pub(super) fn start(d:&Device,p:&Programs,kinds:Kinds,first:Kinds)->Option<Self>{
+        let kind_count=kinds.iter().count();
+        if kind_count==0{return None}
+        let cores=std::thread::available_parallelism().map_or(4,|n|n.get());
+        let workers=later_worker_count(cores,kind_count);
         let (send,ready)=std::sync::mpsc::channel();
         let stop=Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let first=Arc::new(std::sync::atomic::AtomicU16::new(first.bits()));
-        let (d,module,forward,signals,halt,ahead)=(d.clone(),p.lighting.clone(),p.forward,p.signals,stop.clone(),first.clone());
-        // Shader translation recurses deeply in unoptimized builds.
-        let thread=std::thread::Builder::new().name("later pipelines".into()).stack_size(16<<20).spawn(move||{
-            let mut left=kinds;
-            while let Some(kind)=next(left,Kinds::from_bits(ahead.load(std::sync::atomic::Ordering::Relaxed))){
-                left=left.without(Kinds::one(kind));
-                if halt.load(std::sync::atomic::Ordering::Relaxed){return}
-                // One that fails is created again by the frame that needs it.
-                if let (made,None)=crate::ray_query::caught(&d,||make(&d,&module,kind,&signals,forward))
-                    &&send.send((kind,made)).is_err(){return}
+        let state=Arc::new((
+            std::sync::Mutex::new(LaterQueue{
+                pending:kinds,
+                in_flight:Kinds::default(),
+                first,
+                urgent_wait:false,
+                stop:false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let mut threads=Vec::with_capacity(workers);
+        for index in 0..workers{
+            let (d,module,forward,signals,halt,queue,send)=(
+                d.clone(),
+                p.lighting.clone(),
+                p.forward,
+                p.signals,
+                stop.clone(),
+                state.clone(),
+                send.clone(),
+            );
+            // Shader translation recurses deeply in unoptimized builds.
+            let name=if workers==1{"later pipelines".to_owned()}else{format!("later pipelines {index}")};
+            if let Ok(thread)=std::thread::Builder::new().name(name).stack_size(16<<20).spawn(move||{
+                loop{
+                    let kind={
+                        let mut q=queue.0.lock().unwrap();
+                        loop{
+                            if q.stop||halt.load(std::sync::atomic::Ordering::Relaxed){return}
+                            if q.urgent_wait&&q.pending.shared(q.first).is_empty(){
+                                q=queue.1.wait(q).unwrap();
+                                continue;
+                            }
+                            let Some(kind)=next(q.pending,q.first) else{return};
+                            q.pending=q.pending.without(Kinds::one(kind));
+                            q.in_flight=q.in_flight.union(Kinds::one(kind));
+                            break kind;
+                        }
+                    };
+                    // One that fails reports `None` so an urgent waiter never deadlocks
+                    // and the frame recreates it on its own error scope.
+                    let made=make_behind(&d,&module,kind,&signals,forward,&halt);
+                    {
+                        let mut q=queue.0.lock().unwrap();
+                        q.in_flight=q.in_flight.without(Kinds::one(kind));
+                    }
+                    if send.send((kind,made)).is_err(){return}
+                }
+            }){
+                threads.push(thread);
             }
-        }).ok()?;
-        Some(Self{module:p.lighting.clone(),ready,stop,first,asked:kinds,thread:Some(thread)})
+        }
+        if threads.is_empty(){return None}
+        Some(Self{module:p.lighting.clone(),ready,stashed:Vec::new(),stop,state,asked:kinds,threads})
     }
-    fn done(&self)->bool{self.thread.as_ref().is_none_or(|t|t.is_finished())}
+    fn signal_stop(&self){
+        self.stop.store(true,std::sync::atomic::Ordering::Relaxed);
+        let mut q=self.state.0.lock().unwrap();
+        q.stop=true;
+        self.state.1.notify_all();
+    }
+    fn set_first(&self,first:Kinds){
+        let mut q=self.state.0.lock().unwrap();
+        q.first=first;
+        self.state.1.notify_all();
+    }
+    fn done(&self)->bool{self.threads.iter().all(|t|t.is_finished())}
+    /// Take any finished results matching `wanted`, stashing non-matching completed kinds
+    /// for the next `compile_later` step so zero background work is ever discarded.
+    fn drain_matching(&mut self,wanted:Kinds)->Vec<(Kind,Made)>{
+        let mut matched=Vec::new();
+        let mut kept=Vec::new();
+        for (kind,made) in self.stashed.drain(..){
+            if wanted.has(kind){matched.push((kind,made));}else{kept.push((kind,made));}
+        }
+        for (kind,made) in self.ready.try_iter(){
+            if let Some(made)=made{
+                if wanted.has(kind){matched.push((kind,made));}else{kept.push((kind,made));}
+            }
+        }
+        self.stashed=kept;
+        matched
+    }
+    /// Drain every completed kind (both stashed and newly arrived on the channel).
+    fn drain_all(&mut self)->Vec<(Kind,Made)>{
+        let mut out=std::mem::take(&mut self.stashed);
+        for (kind,made) in self.ready.try_iter(){
+            if let Some(made)=made{out.push((kind,made));}
+        }
+        out
+    }
+    /// Steal any `wanted` kind still waiting in `pending` so the caller can compile it
+    /// immediately without head-of-line blocking behind unrelated slow in-flight kinds,
+    /// and wait ONLY for kinds in `wanted` that are already in-flight on a worker.
+    fn collect_urgent(&mut self,wanted:Kinds,restore_first:Kinds)->Vec<(Kind,Made)>{
+        let mut out=self.drain_matching(wanted);
+        let mut remaining=wanted;
+        for &(kind,_) in &out{remaining=remaining.without(Kinds::one(kind));}
+        if remaining.is_empty(){return out}
+        let mut wait_for={
+            let mut q=self.state.0.lock().unwrap();
+            let steal=q.pending.shared(remaining);
+            q.pending=q.pending.without(steal);
+            let active=q.in_flight.shared(remaining);
+            if !active.is_empty(){
+                q.urgent_wait=true;
+                q.first=active;
+            }
+            active
+        };
+        while !wait_for.is_empty(){
+            let Ok((kind,made))=self.ready.recv() else{break};
+            wait_for=wait_for.without(Kinds::one(kind));
+            if let Some(made)=made{
+                if remaining.has(kind){
+                    remaining=remaining.without(Kinds::one(kind));
+                    out.push((kind,made));
+                }else{
+                    self.stashed.push((kind,made));
+                }
+            }
+        }
+        {
+            let mut q=self.state.0.lock().unwrap();
+            q.urgent_wait=false;
+            q.first=restore_first;
+            self.state.1.notify_all();
+        }
+        out
+    }
     /// A driver that is inside one pipeline for as long as `work` takes.
     #[cfg(test)]
     pub(super) fn slow(p:&Programs,work:impl FnOnce()+Send+'static)->Self{
         let (_,ready)=std::sync::mpsc::channel();
-        Self{module:p.lighting.clone(),ready,stop:Default::default(),first:Default::default(),asked:Kinds::ALL,thread:Some(std::thread::spawn(work))}
+        let state=Arc::new((
+            std::sync::Mutex::new(LaterQueue{
+                pending:Kinds::default(),
+                in_flight:Kinds::default(),
+                first:Kinds::default(),
+                urgent_wait:false,
+                stop:false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        Self{
+            module:p.lighting.clone(),
+            ready,
+            stashed:Vec::new(),
+            stop:Default::default(),
+            state,
+            asked:Kinds::ALL,
+            threads:vec![std::thread::spawn(work)],
+        }
     }
 }
 #[cfg(not(target_arch="wasm32"))]
 impl Drop for Later{
     /// A driver must not be left compiling while the process ends.
     fn drop(&mut self){
-        self.stop.store(true,std::sync::atomic::Ordering::Relaxed);
-        if let Some(thread)=self.thread.take(){let _=thread.join();}
+        self.signal_stop();
+        for thread in self.threads.drain(..){let _=thread.join();}
     }
 }
 
@@ -221,7 +410,7 @@ impl Renderer{
     #[cfg(not(target_arch="wasm32"))]
     pub fn leave(&mut self)->Leftover{
         let (later,behind)=(self.later.take(),self.behind.take());
-        if let Some(later)=&later{later.stop.store(true,std::sync::atomic::Ordering::Relaxed);}
+        if let Some(later)=&later{later.signal_stop();}
         if let Some(behind)=&behind{behind.stop();}
         Leftover{_later:later,_behind:behind,_device:self.device.clone()}
     }
@@ -336,7 +525,7 @@ impl Renderer{
         }
         if self.kinds_first(){return Ok(false)}
         let Some(group)=self.wider() else{return Ok(false)};
-        if let Some(later)=&self.later{later.stop.store(true,std::sync::atomic::Ordering::Relaxed);}
+        if let Some(later)=&self.later{later.signal_stop();}
         self.behind=Behind::start(&self.device,group,awaited);
         if self.behind.is_none(){self.widen_now()?}
         Ok(self.behind.is_some())
@@ -409,7 +598,7 @@ impl Renderer{
         self.possible.add(Kind::Coat,kinds.has(Kind::Coat));
         self.first=kinds.shared(self.missing());
         #[cfg(not(target_arch="wasm32"))]
-        if let Some(later)=&self.later{later.first.store(self.first.bits(),std::sync::atomic::Ordering::Relaxed);}
+        if let Some(later)=&self.later{later.set_first(self.first);}
         let group=if self.ahead.without(self.known()).firm().any(){1<<GROUP}else{0};
         u32::from(self.first.bits())|group
     }
@@ -433,6 +622,16 @@ impl Renderer{
         #[cfg(target_arch="wasm32")]
         true
     }
+    /// Whether a kind is already compiled and held on `self.program`.
+    #[cfg(not(target_arch="wasm32"))]
+    fn is_kind_held(&self,kind:Kind)->bool{
+        match kind{
+            Kind::Clouds=>self.program.clouds.ready(),
+            Kind::LitGround=>self.program.lit_ground.as_ref().is_some_and(|g|g.fit(self.program.signals.formats())),
+            Kind::Cloth=>self.sim_programs().is_some(),
+            _=>self.program.held().has(kind),
+        }
+    }
     /// Create the kinds this frame draws with and the game opened without.
     pub(super) fn admit_kinds(&mut self,drawn:Kinds)->JsResult<()>{
         let missing=|p:&Programs|{
@@ -441,31 +640,40 @@ impl Renderer{
             held.add(Kind::Sheer,held.has(Kind::Blend));
             drawn.without(held)
         };
-        if missing(&self.program).is_empty(){return Ok(())}
+        let initial=missing(&self.program);
+        if initial.is_empty(){return Ok(())}
         #[cfg(not(target_arch="wasm32"))]
-        if let Some(later)=self.later.take_if(|l|l.module==self.program.lighting){
-            // Wait for the thread to finish them, if it can, before all it has left.
-            later.first.store(missing(&self.program).bits(),std::sync::atomic::Ordering::Relaxed);
-            while !missing(&self.program).is_empty()&&let Ok((kind,made))=later.ready.recv(){self.store(kind,made);}
-            later.first.store(self.first.bits(),std::sync::atomic::Ordering::Relaxed);
+        if let Some(mut later)=self.later.take_if(|l|l.module==self.program.lighting){
+            let delivered=later.collect_urgent(initial,self.first);
             self.later=Some(later);
+            for (kind,made) in delivered{self.store(kind,made);}
         }
         let wanted=missing(&self.program);
-        let (d,p)=(&self.device,&self.program);
-        let build=||Kind::ALL.map(|kind|wanted.has(kind).then(||kind_pipeline(d,&p.lighting,kind,&p.signals,p.forward)));
-        #[cfg(not(target_arch="wasm32"))]
-        let made=self.compile_now(d,build)?;
-        #[cfg(target_arch="wasm32")]
-        let made=build();
-        for (kind,made) in Kind::ALL.into_iter().zip(made){
-            if let Some(made)=made{self.store(kind,Made::Surface(made));}
+        if !wanted.is_empty(){
+            let (d,p)=(&self.device,&self.program);
+            let build=||Kind::ALL.map(|kind|wanted.has(kind).then(||kind_pipeline(d,&p.lighting,kind,&p.signals,p.forward)));
+            #[cfg(not(target_arch="wasm32"))]
+            let made=self.compile_now(d,build)?;
+            #[cfg(target_arch="wasm32")]
+            let made=build();
+            for (kind,made) in Kind::ALL.into_iter().zip(made){
+                if let Some(made)=made{self.store(kind,Made::Surface(made));}
+            }
         }
         self.rebind_kinds();
         Ok(())
     }
     /// The same for clouds, which a change of weather can bring.
+    /// Drains or joins an in-flight `Later` worker for `Kind::Clouds` before compiling
+    /// so we never duplicate an 8-pipeline cloud compile.
     #[cfg(not(target_arch="wasm32"))]
     pub(super) fn admit_clouds(&mut self)->JsResult<()>{
+        if self.program.clouds.ready(){return Ok(())}
+        if let Some(mut later)=self.later.take_if(|l|l.module==self.program.lighting){
+            let delivered=later.collect_urgent(Kinds::one(Kind::Clouds),self.first);
+            self.later=Some(later);
+            for (kind,made) in delivered{self.store(kind,made);}
+        }
         if self.program.clouds.ready(){return Ok(())}
         let made=self.compile_now(&self.device,||CloudPipelines::new(&self.device))?;
         self.program.clouds.set(made);
@@ -475,6 +683,13 @@ impl Renderer{
     /// until they are ready.
     pub(super) fn admit_ground(&mut self)->JsResult<()>{
         if self.live()||!self.missing().has(Kind::LitGround){return Ok(())}
+        #[cfg(not(target_arch="wasm32"))]
+        if let Some(mut later)=self.later.take_if(|l|l.module==self.program.lighting){
+            let delivered=later.collect_urgent(Kinds::one(Kind::LitGround),self.first);
+            self.later=Some(later);
+            for (kind,made) in delivered{self.store(kind,made);}
+        }
+        if !self.missing().has(Kind::LitGround){return Ok(())}
         let formats=self.program.signals.formats();
         #[cfg(not(target_arch="wasm32"))]
         let made=self.compile_now(&self.device,||far_field::Pipelines::new(&self.device,formats,true))?;
@@ -497,38 +712,43 @@ impl Renderer{
         let software=self.device_info["softwareFallback"]==true;
         Err(err(crate::backend::gave_out(d.adapter_info().backend,software,reason)))
     }
-    /// Take what the thread has finished, and start it once the game runs.
+    /// Take what the background pool has finished, and start it once the game runs.
     /// `awaited` says that the game stands still until it can ask for tiles.
     #[cfg(not(target_arch="wasm32"))]
     pub(super) fn compile_later(&mut self,awaited:bool)->JsResult<()>{
         if self.film.is_some()||self.frames<3||self.widen_later(awaited)?{return Ok(())}
-        // Rebuilt surface pipelines come from another module. The thread for
-        // the old one ends with the pipeline it is in, and frames go on until then.
+        // Rebuilt surface pipelines come from another module. The pool for
+        // the old one ends with the pipelines it is in, and frames go on until then.
         if let Some(old)=self.later.as_ref().filter(|l|l.module!=self.program.lighting){
-            old.stop.store(true,std::sync::atomic::Ordering::Relaxed);
+            old.signal_stop();
             if !old.done(){return Ok(())}
             self.later=None;
         }
-        match &self.later{
+        match &mut self.later{
             None=>{
                 let missing=self.missing();
                 if !missing.is_empty(){self.later=Later::start(&self.device,&self.program,missing,self.first);}
             }
             Some(later)=>{
-                let made:Vec<_>=later.ready.try_iter().collect();
+                let made=later.drain_all();
                 if made.is_empty(){
                     // Something new, such as the first lamp over streamed ground.
-                    let (asked,more)=(later.asked,self.missing().without(later.asked));
-                    if later.done()&&!more.is_empty(){
+                    let (asked,done)=(later.asked,later.done());
+                    let more=self.missing().without(asked);
+                    if done&&!more.is_empty(){
                         self.later=Later::start(&self.device,&self.program,more,self.first);
                         if let Some(later)=&mut self.later{later.asked=asked.union(more);}
                     }
                     return Ok(())
                 }
+                let mut stored=false;
                 for (kind,made) in made{
-                    if !self.program.held().has(kind){self.store(kind,made);}
+                    if !self.is_kind_held(kind){
+                        self.store(kind,made);
+                        stored=true;
+                    }
                 }
-                self.rebind_kinds();
+                if stored{self.rebind_kinds();}
             }
         }
         Ok(())
@@ -580,5 +800,129 @@ impl Renderer{
         let made=make(&self.device,&p.lighting,kind,&p.signals,p.forward);
         self.store(kind,made);
         self.rebind_kinds();
+    }
+}
+
+#[cfg(test)]
+mod er238_tests {
+    use super::*;
+
+    #[test]
+    fn later_priority_prefers_urgent_then_fade_kinds_before_background_subsystems() {
+        let all = Kinds::one(Kind::Deep)
+            .union(Kinds::one(Kind::Living))
+            .union(Kinds::one(Kind::Sheer))
+            .union(Kinds::one(Kind::Blend))
+            .union(Kinds::one(Kind::Clouds))
+            .union(Kinds::one(Kind::LitGround));
+
+        // Explicit urgent/next-level kind always wins first.
+        assert_eq!(next(all, Kinds::one(Kind::Clouds)), Some(Kind::Clouds));
+
+        // Without urgent override, actor-fade transparent kinds precede Deep/Living/Clouds/LitGround.
+        assert_eq!(next(all, Kinds::default()), Some(Kind::Sheer));
+        let no_sheer = all.without(Kinds::one(Kind::Sheer));
+        assert_eq!(next(no_sheer, Kinds::default()), Some(Kind::Blend));
+        let no_fades = no_sheer.without(Kinds::one(Kind::Blend));
+        assert_eq!(next(no_fades, Kinds::default()), Some(Kind::Deep));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn later_worker_count_is_bounded_and_never_oversubscribes() {
+        assert_eq!(later_worker_count(1, 8), 1);
+        assert_eq!(later_worker_count(4, 8), 1);
+        assert_eq!(later_worker_count(8, 8), 2);
+        assert_eq!(later_worker_count(14, 8), 3);
+        assert_eq!(later_worker_count(64, 8), 3);
+        assert_eq!(later_worker_count(14, 1), 1);
+        assert_eq!(later_worker_count(14, 2), 2);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn collect_urgent_steals_pending_kind_without_head_of_line_blocking_behind_slow_worker() {
+        let Some((d, _)) = crate::test_card::device() else { return };
+        let module = crate::pipeline_batch::module(&d, "empty-later-test", "const X: u32 = 0u;".into());
+        let (send, ready) = std::sync::mpsc::channel::<(Kind, Option<Made>)>();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let state = Arc::new((
+            std::sync::Mutex::new(LaterQueue {
+                pending: Kinds::one(Kind::Resolve),
+                in_flight: Kinds::one(Kind::Clouds),
+                first: Kinds::default(),
+                urgent_wait: false,
+                stop: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let worker_state = state.clone();
+        let worker = std::thread::spawn(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+            {
+                let mut q = worker_state.0.lock().unwrap();
+                q.in_flight = q.in_flight.without(Kinds::one(Kind::Clouds));
+            }
+            let _ = send.send((Kind::Clouds, None));
+        });
+        entered_rx.recv().unwrap();
+
+        let mut later = Later {
+            module,
+            ready,
+            stashed: Vec::new(),
+            stop: Default::default(),
+            state,
+            asked: Kinds::one(Kind::Clouds).union(Kinds::one(Kind::Resolve)),
+            threads: vec![worker],
+        };
+
+        // Requesting Resolve while Clouds is blocked in-flight steals Resolve immediately
+        // without waiting on the slow Clouds worker!
+        let start = std::time::Instant::now();
+        let delivered = later.collect_urgent(Kinds::one(Kind::Resolve), Kinds::default());
+        assert!(delivered.is_empty());
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(250),
+            "collect_urgent blocked on unrelated slow in-flight kind"
+        );
+        {
+            let q = later.state.0.lock().unwrap();
+            assert!(!q.pending.has(Kind::Resolve), "Resolve must be stolen from pending");
+            assert!(q.in_flight.has(Kind::Clouds), "Clouds should still be in-flight");
+            assert!(!q.urgent_wait, "urgent_wait must be cleared after collect_urgent");
+        }
+        let _ = release_tx.send(());
+        drop(later);
+    }
+
+    #[test]
+    fn cloudy_prewarms_authored_cloud_decks_without_widening_clear_or_disabled_skies() {
+        let mut project = world::fixtures::example();
+        project.game.environment.sky = None;
+        project.game.environment.clouds = 0.0;
+        project.game.environment.atmosphere = None;
+        assert!(!cloudy(&project, false));
+        assert!(cloudy(&project, true));
+
+        // Explicitly authored `atmosphere.clouds` prewarms at startup even if initial coverage is 0.
+        project.game.environment.atmosphere = Some(world::climate::Atmosphere {
+            clouds: Some(world::climate::Clouds::default()),
+            ..Default::default()
+        });
+        assert!(cloudy(&project, false));
+
+        // Explicitly disabled cloud deck stays dormant for both opening and background prewarm.
+        project.game.environment.atmosphere = Some(world::climate::Atmosphere {
+            clouds: Some(world::climate::Clouds {
+                enabled: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(!cloudy(&project, false));
+        assert!(!cloudy(&project, true));
     }
 }

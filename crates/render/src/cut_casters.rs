@@ -106,6 +106,46 @@ impl Casters {
     pub(super) fn unbind(&mut self) {
         *self.bindings.get_mut() = None;
     }
+    fn build_bindings(
+        &self,
+        cuts: &Cuts,
+        d: &Device,
+        uniform: &Buffer,
+        indices: &Buffer,
+        joints: Option<&Buffer>,
+    ) -> ([BindGroup; 8], Option<Poses>) {
+        let p = &cuts.pipelines;
+        let front = self.front * 4;
+        let poses = cuts
+            .skinned_gpu
+            .as_ref()
+            .zip(joints)
+            .map(|(s, joints)| s.bind(d, joints, [&cuts.nodes, &self.status, &cuts.floors]));
+        let groups = [
+            group(d, &p.foresee, &[buf(0, uniform), buf(2, &self.placements), buf(3, &cuts.addresses), buf(11, &cuts.floors), buf(12, &self.grants)]),
+            self.sieve.bind(d, &p.sift, uniform, [&cuts.nodes, &cuts.blocks, &self.placements, &self.status, &self.grants, &cuts.floors]),
+            group(d, &p.casters, &[buf(0, uniform), buf(1, &cuts.nodes), buf(2, &self.placements), buf(3, &cuts.addresses), buf(4, &self.status), buf(12, &self.grants), buf(14, &cuts.status)]),
+            group(d, &p.judge, &[buf(1, &cuts.nodes), buf(4, &self.status)]),
+            group(d, &p.rank, &[buf(0, uniform), buf(1, &cuts.nodes), buf(2, &self.placements), buf(3, &cuts.addresses), buf(4, &self.status), buf(9, &self.feedback), buf(11, &cuts.floors), buf(12, &self.grants)]),
+            group(d, &p.allocate, &[buf(2, &self.placements), behind(7, &self.compacted, front), buf(8, &self.commands), buf(9, &self.feedback), buf(11, &cuts.floors), buf(12, &self.grants), buf(18, self.sieve.copies())]),
+            group(d, &p.levels, &[buf(6, indices), behind(7, &self.compacted, front), buf(12, &self.grants)]),
+            group(
+                d,
+                &p.compact,
+                &[
+                    buf(1, &cuts.nodes),
+                    buf(3, &cuts.addresses),
+                    buf(4, &self.status),
+                    buf(6, indices),
+                    behind(7, &self.compacted, front),
+                    buf(9, &self.feedback),
+                    buf(12, &self.grants),
+                    buf(13, &cuts.sw_queue),
+                ],
+            ),
+        ];
+        (groups, poses)
+    }
 }
 
 /// What the camera's cut depends on.
@@ -200,8 +240,30 @@ impl Cuts {
         c.walk.plan(c.upload.iter().zip(&self.elements).map(|(p, e)| ([p.span[0], p.span[1]], p.control[1] != 0, e.posed())), places);
         c.walk.write(q, &c.status, places);
     }
+    /// Preallocate shadow-caster cut buffers and cached bind groups ahead of the
+    /// first shadow-casting frame so `encode_casters` does zero lazy GPU setup.
+    /// (All 12 `refinement.wgsl` compute pipelines, including `assess_casters`,
+    /// are already compiled eagerly in `Cuts::new`.)
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn prewarm_casters(&mut self, d: &Device, q: &Queue, uniform: &Buffer, indices: &Buffer, joints: Option<&Buffer>) {
+        if self.casters.as_ref().is_none_or(|c| !c.fits(self)) {
+            let valve = self.casters.take().map(|c| c.valve).unwrap_or_default();
+            let made = Casters { valve, ..Casters::new(d, self) };
+            self.kept.carry(d, q, &self.compacted, &made.compacted);
+            self.casters = Some(made);
+            self.bytes = self.weigh();
+        }
+        if let Some(c) = &self.casters {
+            let mut cached = c.bindings.borrow_mut();
+            cached.get_or_insert_with(|| c.build_bindings(self, d, uniform, indices, joints));
+        }
+    }
     pub fn has_casters(&self) -> bool {
         self.casters.is_some()
+    }
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn has_caster_bindings(&self) -> bool {
+        self.casters.as_ref().is_some_and(|c| c.bindings.borrow().is_some())
     }
     /// Whether this frame draws a cascade from the cut.
     pub fn casts(&self) -> bool {
@@ -220,35 +282,9 @@ impl Cuts {
             return;
         }
         let p = &self.pipelines;
-        let front = c.front * 4;
         let mut cached = c.bindings.borrow_mut();
-        let ([foresee, sift, assess, judge, rank, allocate, levels, compact], poses) = cached.get_or_insert_with(|| {
-            let poses = self.skinned_gpu.as_ref().zip(joints).map(|(s, joints)| s.bind(d, joints, [&self.nodes, &c.status, &self.floors]));
-            let groups = [
-                group(d, &p.foresee, &[buf(0, uniform), buf(2, &c.placements), buf(3, &self.addresses), buf(11, &self.floors), buf(12, &c.grants)]),
-                c.sieve.bind(d, &p.sift, uniform, [&self.nodes, &self.blocks, &c.placements, &c.status, &c.grants, &self.floors]),
-                group(d, &p.casters, &[buf(0, uniform), buf(1, &self.nodes), buf(2, &c.placements), buf(3, &self.addresses), buf(4, &c.status), buf(12, &c.grants), buf(14, &self.status)]),
-                group(d, &p.judge, &[buf(1, &self.nodes), buf(4, &c.status)]),
-                group(d, &p.rank, &[buf(0, uniform), buf(1, &self.nodes), buf(2, &c.placements), buf(3, &self.addresses), buf(4, &c.status), buf(9, &c.feedback), buf(11, &self.floors), buf(12, &c.grants)]),
-                group(d, &p.allocate, &[buf(2, &c.placements), behind(7, &c.compacted, front), buf(8, &c.commands), buf(9, &c.feedback), buf(11, &self.floors), buf(12, &c.grants), buf(18, c.sieve.copies())]),
-                group(d, &p.levels, &[buf(6, indices), behind(7, &c.compacted, front), buf(12, &c.grants)]),
-                group(
-                    d,
-                    &p.compact,
-                    &[
-                        buf(1, &self.nodes),
-                        buf(3, &self.addresses),
-                        buf(4, &c.status),
-                        buf(6, indices),
-                        behind(7, &c.compacted, front),
-                        buf(9, &c.feedback),
-                        buf(12, &c.grants),
-                        buf(13, &self.sw_queue),
-                    ],
-                ),
-            ];
-            (groups, poses)
-        });
+        let ([foresee, sift, assess, judge, rank, allocate, levels, compact], poses) =
+            cached.get_or_insert_with(|| c.build_bindings(self, d, uniform, indices, joints));
         e.clear_buffer(&c.feedback, 0, None);
         c.sieve.clear(e, &c.status, self.places());
         let mut pass = e.begin_compute_pass(&w::ComputePassDescriptor { label: Some("cut casters"), timestamp_writes: time });
@@ -370,5 +406,46 @@ mod tests {
         }
         assert_eq!(camera.scale, 1.);
         assert!((2.2..3.).contains(&casters.scale), "{}", casters.scale);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn prewarm_casters_populates_buffers_and_bindings_idempotently() {
+        let Some((d, q)) = crate::test_card::device() else { return };
+        let group = art::refinement::Group {
+            slot: 0,
+            piece: 0,
+            roots: 1,
+            pixels: 1.,
+            nodes: vec![art::refinement::Node {
+                min: [-1.; 3],
+                max: [1.; 3],
+                error: 1.,
+                geometry: [1, 0, 3],
+                children: [0, 0],
+            }],
+            ..Default::default()
+        };
+        let mut jobs = Jobs::default();
+        jobs.add(0, 1);
+        let mut cuts = Cuts::new(&d, &[group], &jobs, &[], true, 1024, true)
+            .unwrap()
+            .unwrap();
+        let uniform = empty(&d, "test uniform", B::UNIFORM | B::COPY_DST, std::mem::size_of::<crate::lighting::Frame>());
+        let indices = empty(&d, "test indices", B::STORAGE | B::COPY_DST, 64);
+
+        assert!(!cuts.has_casters());
+        assert!(!cuts.has_caster_bindings());
+
+        cuts.prewarm_casters(&d, &q, &uniform, &indices, None);
+        assert!(cuts.has_casters());
+        assert!(cuts.has_caster_bindings());
+        let bytes_first = cuts.bytes;
+
+        // Second prewarm is a no-op and preserves allocated buffers & cached bindings.
+        cuts.prewarm_casters(&d, &q, &uniform, &indices, None);
+        assert!(cuts.has_casters());
+        assert!(cuts.has_caster_bindings());
+        assert_eq!(cuts.bytes, bytes_first);
     }
 }

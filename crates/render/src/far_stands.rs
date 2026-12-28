@@ -78,7 +78,7 @@ struct Picture {
     maps: u64,
     bind: w::BindGroup,
 }
-struct Baker {
+pub(super) struct Baker {
     paint: RenderPipeline,
     halve: RenderPipeline,
     halve_weight: RenderPipeline,
@@ -254,11 +254,15 @@ impl Shape {
 }
 
 impl Baker {
-    fn new(d: &Device) -> Self {
-        let module = d.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("far pictures"),
-            source: w::ShaderSource::Wgsl(crate::gpu::shader_source::far_bake().into()),
-        });
+    pub(super) fn new(d: &Device) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        return crate::pipeline_batch::together(d, || Self::make(d));
+        #[cfg(target_arch = "wasm32")]
+        Self::make(d)
+    }
+
+    fn make(d: &Device) -> Self {
+        let module = crate::gpu::module(d, "far pictures", crate::gpu::shader_source::far_bake());
         let group = |entries: &[w::BindGroupLayoutEntry]| d.create_bind_group_layout(&w::BindGroupLayoutDescriptor { label: Some("far pictures"), entries });
         let vertices = w::BindGroupLayoutEntry {
             binding: 60,
@@ -269,25 +273,28 @@ impl Baker {
         let look = group(&[uniform_entry(0, false), uniform_entry(1, true), texture_entry(2, w::TextureViewDimension::D2Array), sampler_entry(3), vertices]);
         let finer = group(&[texture_entry(0, w::TextureViewDimension::D2)]);
         let plain = TextureFormat::Rgba8Unorm;
-        let make = |vs: &str, fs: &str, group: &w::BindGroupLayout, targets: &[TextureFormat], deep: bool| {
+        let make = |vs: &'static str, fs: &'static str, group: &w::BindGroupLayout, formats: &[TextureFormat], deep: bool| {
             let layout = d.create_pipeline_layout(&w::PipelineLayoutDescriptor { label: Some(fs), bind_group_layouts: &[Some(group)], immediate_size: 0 });
-            let targets = targets.iter().map(|&format| Some(w::ColorTargetState { format, blend: None, write_mask: w::ColorWrites::ALL })).collect::<Vec<_>>();
-            d.create_render_pipeline(&w::RenderPipelineDescriptor {
-                label: Some(fs),
-                layout: Some(&layout),
-                vertex: w::VertexState { module: &module, entry_point: Some(vs), compilation_options: Default::default(), buffers: &[] },
-                primitive: w::PrimitiveState { cull_mode: None, ..Default::default() },
-                depth_stencil: deep.then(|| w::DepthStencilState {
-                    format: TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(w::CompareFunction::Greater),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                fragment: Some(w::FragmentState { module: &module, entry_point: Some(fs), compilation_options: Default::default(), targets: &targets }),
-                multiview_mask: None,
-                cache: None,
+            let targets = formats.iter().map(|&format| Some(w::ColorTargetState { format, blend: None, write_mask: w::ColorWrites::ALL })).collect::<Vec<_>>();
+            let recipe = format!("far_bake:{vs}:{fs}:{formats:?}:{deep}");
+            crate::gpu::render(d, &module, recipe, move |d, module| {
+                d.create_render_pipeline(&w::RenderPipelineDescriptor {
+                    label: Some(fs),
+                    layout: Some(&layout),
+                    vertex: w::VertexState { module, entry_point: Some(vs), compilation_options: Default::default(), buffers: &[] },
+                    primitive: w::PrimitiveState { cull_mode: None, ..Default::default() },
+                    depth_stencil: deep.then(|| w::DepthStencilState {
+                        format: TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(w::CompareFunction::Greater),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: Default::default(),
+                    fragment: Some(w::FragmentState { module, entry_point: Some(fs), compilation_options: Default::default(), targets: &targets }),
+                    multiview_mask: None,
+                    cache: None,
+                })
             })
         };
         let sampler = |mode| {
@@ -830,7 +837,12 @@ impl Renderer {
             for p in &mut shape.pieces {
                 p.first = p.texture.and_then(|t| self.steady.materials.base(t)).map_or(0., |v| v[1]);
             }
-            let baker = own.baker.get_or_insert_with(|| Baker::new(&self.device));
+            let baker = self
+                .program
+                .ground
+                .as_ref()
+                .and_then(|g| g.baker.as_ref())
+                .unwrap_or_else(|| own.baker.get_or_insert_with(|| Baker::new(&self.device)));
             let bind = baker.bake(&self.device, &self.queue, visuals, &self.steady.materials.maps[0], shape, edge);
             stale |= own.copies.contains_key(&look);
             shape.picture = Some(Picture { edge, maps, bind });
@@ -920,5 +932,28 @@ impl Renderer {
                 Some((own.held.get(&c)?.clone(), own.known[&c].stands[k].tree))
             })
             .collect()
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod er238_baker_tests {
+    use super::*;
+
+    #[test]
+    fn streamed_far_field_pipelines_precompile_distinct_baker_pipelines_without_duplicating_lit() {
+        let Some((d, _)) = crate::test_card::device() else { return };
+        static FORMATS: [TextureFormat; 2] = [HDR, HDR];
+        let plain = super::Pipelines::new(&d, &FORMATS, false);
+        let lit = super::Pipelines::new(&d, &FORMATS, true);
+
+        let baker = plain
+            .baker
+            .as_ref()
+            .expect("streamed ground Pipelines::new(..., false) must precompile far stand Baker");
+        assert!(lit.baker.is_none(), "lit ground variant must not duplicate Baker pipelines");
+        assert_ne!(baker.paint, baker.halve);
+        assert_ne!(baker.halve, baker.halve_weight);
+        assert_ne!(baker.halve, baker.halve_color);
+        assert_ne!(baker.halve_weight, baker.halve_color);
     }
 }

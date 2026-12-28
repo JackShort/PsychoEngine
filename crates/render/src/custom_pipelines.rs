@@ -275,6 +275,7 @@ pub(super) struct MasterSpec {
     pub master_id: u32,
     pub blend: BlendMode,
     pub max_displacement_m: f32,
+    pub in_viewmodel: bool,
     pub compiled: CompiledMasterShader,
     pub need: MasterNeed,
 }
@@ -303,6 +304,10 @@ struct VisualContext {
 }
 
 impl VisualUses {
+    fn has_clip(v: &world::Visual) -> bool {
+        v.clip.is_some() || v.parts.iter().any(Self::has_clip)
+    }
+
     fn visit(&mut self, v: &world::Visual, mut ctx: VisualContext, project: &world::Project) {
         ctx.held |= v.viewmodel;
         ctx.shade |= v.shadow_only;
@@ -362,7 +367,13 @@ impl CustomProjectPlan {
         let mut uses = VisualUses::default();
         for entity in &project.scene.entities {
             if let Some(v) = &entity.components.visual {
-                let ctx = VisualContext { driven: entity.components.driver.is_some(), opacity: 1., ..Default::default() };
+                let driven = entity.components.driver.is_some();
+                let ctx = VisualContext {
+                    driven,
+                    animated: driven && VisualUses::has_clip(v),
+                    opacity: 1.,
+                    ..Default::default()
+                };
                 uses.visit(v, ctx, project);
             }
         }
@@ -463,6 +474,7 @@ impl CustomProjectPlan {
                 master_id,
                 blend: mat.blend,
                 max_displacement_m: mat.max_displacement_m.unwrap_or(0.0).max(0.0),
+                in_viewmodel: in_vm,
                 compiled,
                 need,
             });
@@ -1299,6 +1311,7 @@ pub(super) struct ActiveMaster {
     pub master_id: u32,
     pub blend: BlendMode,
     pub max_displacement_m: f32,
+    pub in_viewmodel: bool,
     pub cache_hit: bool,
     pub compiled: CompiledMasterShader,
     pub programs: MasterPrograms,
@@ -1413,9 +1426,9 @@ impl CustomPipelineCache {
         for spec in &mut plan.masters {
             let need = &mut spec.need.gbuf;
             need.noted &= env.notes;
-            // Pieces with holes and the pictures of other cameras still take the ordinary way.
-            // Anything else that does asks for it once it is drawn.
-            if need.noted && !need.coverage_0 && !env.rtt {
+            // Pieces with holes, held viewmodels and the pictures of other cameras
+            // still take the ordinary way. Anything else that does asks for it once it is drawn.
+            if need.noted && !need.coverage_0 && !env.rtt && !spec.in_viewmodel {
                 need.gbuf_model = false;
             }
         }
@@ -1668,6 +1681,7 @@ impl CustomPipelineCache {
                     master_id: spec.master_id,
                     blend: spec.blend,
                     max_displacement_m: spec.max_displacement_m,
+                    in_viewmodel: spec.in_viewmodel,
                     cache_hit,
                     compiled: spec.compiled,
                     programs,
@@ -1859,6 +1873,7 @@ impl CustomPipelineCache {
                     master_id: m.master_id,
                     blend: m.blend,
                     max_displacement_m: m.max_displacement_m,
+                    in_viewmodel: m.in_viewmodel,
                     compiled: m.compiled.clone(),
                     need: m.programs.current_need(),
                 })
@@ -2225,5 +2240,79 @@ mod actor_fade_tests {
         assert!(faded[1].need.forward.blend && !faded[1].need.forward.blend_unlit);
         project.scene.entities[0].components.visual.as_mut().unwrap().shadow_only = true;
         assert!(check(&project)[0].need.forward.is_empty());
+    }
+
+    #[test]
+    fn child_clip_prewarms_sibling_part_fades_and_viewmodel_keeps_gbuf_model_with_notes() {
+        let mut project = world::fixtures::example();
+        project.materials.clear();
+        project.material_instances.clear();
+        for name in ["cape", "rifle"] {
+            project.materials.insert(
+                name.into(),
+                world::materials::MaterialAsset {
+                    surface: Some("return oe_surface(p);".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut actor = project.scene.entities[0].clone();
+        actor.components.driver = Some(Default::default());
+        actor.components.visual = Some(world::Visual {
+            material: Some("cape".into()),
+            parts: vec![world::Visual {
+                clip: Some("run".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut held = project.scene.entities[0].clone();
+        held.id = "held_rifle".into();
+        held.components.driver = None;
+        held.components.visual = Some(world::Visual {
+            viewmodel: true,
+            material: Some("rifle".into()),
+            ..Default::default()
+        });
+        project.scene.entities = vec![actor, held];
+
+        let plan = CustomProjectPlan::from_project(&project).unwrap();
+        let cape = plan.masters.iter().find(|m| m.id == "cape").unwrap();
+        assert!(
+            cape.need.forward.blend,
+            "parent/sibling part of a driven actor with a child clip must prewarm fade blend"
+        );
+        let rifle = plan.masters.iter().find(|m| m.id == "rifle").unwrap();
+        assert!(rifle.in_viewmodel && rifle.need.gbuf.gbuf_model);
+
+        // Even with notes enabled, viewmodel masters cannot use noted draws and must keep gbuf_model.
+        let cache = CustomPipelineCache {
+            env: ForwardEnvKey::new(
+                opaque::Demand::default(),
+                ForwardFeatures::default(),
+                false,
+                false,
+                false,
+                [0; 32],
+            )
+            .with_notes(true),
+            gbuf_lru: HashMap::new(),
+            forward_lru: HashMap::new(),
+            use_clock: 0,
+            active: BTreeMap::new(),
+            generation: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+            total_compile_ms: 0.0,
+            last_reconcile_wall_ms: 0.0,
+        };
+        let prep = cache.prepare_reconcile(None, cache.env, plan);
+        let prep_cape = prep.plan.masters.iter().find(|m| m.id == "cape").unwrap();
+        let prep_rifle = prep.plan.masters.iter().find(|m| m.id == "rifle").unwrap();
+        assert!(!prep_cape.need.gbuf.gbuf_model && prep_cape.need.gbuf.noted);
+        assert!(
+            prep_rifle.need.gbuf.gbuf_model,
+            "viewmodel master must retain gbuf_model when env.notes is true"
+        );
     }
 }
