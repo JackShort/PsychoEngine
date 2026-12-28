@@ -1,0 +1,113 @@
+namespace pe_importers
+
+priv fn panel_fixture() -> std.json.Value {
+    imp_json_parse(r##"{"kind":"drape","width":0.45,"hem":0.71,"length":0.82,"segments":[12,10],"depth":0.015,"wrap":0.021,"trail":0.114,"fabric":"silk","color":"#89323d","trim":{"color":"#ebbc74","width":0.022},"motion":{"name":"flow","seconds":1.6,"samples":12,"wind":[0,0,-1.8],"gust":[4,0,-1]},"supports":[{"a":[0,-0.23,0.128],"b":[0,-0.52,0.127],"radius":0.172}]}"##)
+}
+
+test "drape preserves the panel fingerprint, pinned collar and continuous cubic loop on both levels" {
+    let d = Drape.read(panel_fixture())?
+    let source = SourceGeometry { rows: [] }
+    let (mf, info, digest) = d.build(mut source, .None)?
+    let quality = input_field(info, "quality")
+    assert mo_json_u64(quality, "contactProjections", 0u64) > 0u64
+    assert mo_json_f32(quality, "peakPinError", 1.0f32) < 1e-6f32
+    assert mo_json_f32(quality, "peakDisplacement", 0.0f32) > 0.015f32
+    assert mo_json_f32(quality, "peakSupportPenetration", 1.0f32) < 0.01f32
+    let settings = imp_json_parse(r#"{"coarseTriangles":76,"threshold":125}"#)
+    let timing = std.json.Value.Null
+    let (bytes, cooked_id, _, _) = prepare_source_model(mut mf, settings, mut timing, .None, move source, "derived", [])?
+    let model = art.ModelFile.read(bytes.view_of())?
+    let rig = model.model.rig
+    let tracks = world.RigTracks { exact: model.stream.keys.clone(), packed: model.stream.packed.clone() }
+    assert rig.clips.len() == 1u64 && rig.clips[0u64].name == "flow"
+    let seconds = rig.clips[0u64].length
+    let sample = |t: f32| -> world.RigPose { rig.pose(tracks, .Some(0u64), t, false) }
+    let start = sample(0.0f32)
+    let end = sample(seconds)
+    let step = 0.0001f32
+    let earlier = sample(seconds - step)
+    let later = sample(step)
+    for k in 0u64..12u64 {
+        assert start.weights[0u64][k] == end.weights[0u64][k]
+        let second = earlier.weights[0u64][k] - 2.0f32 * start.weights[0u64][k] + later.weights[0u64][k]
+        assert std.f32.abs(second) / step < 0.025f32
+    }
+    for i in 0u64..65u64 {
+        let pose = sample(i.to_f32() * seconds / 64.0f32)
+        let sum = 0.0f32
+        let active = 0u64
+        assert pose.weights[0u64].len() == 12u64
+        for w in pose.weights[0u64] {
+            assert w >= -1e-6f32 && w <= 1.0f32
+            sum += w
+            if w > 1e-6f32 { active += 1u64 }
+        }
+        assert std.f32.abs(sum - 1.0f32) < 1e-5f32 && active <= 4u64
+    }
+    assert model.model.detail is .Some(_)
+    for fine in [false, true] {
+        let stream = if fine { model.detail } else { model.stream }
+        let part = model.model.pieces[0u64]
+        assert mo_piece_target_count(part, fine) == 12u64
+        let peak = 0.0f32
+        let pins = 0u64
+        for id in stream.indices {
+            let v = stream.vertices[id.to_u64()]
+            let (p, n) = mo_piece_deformed(part, rig, stream, fine, id, end)
+            let distance = p.distance(pe_math.Vec3.from_array(v.pos))
+            if v.uv[1u64] == 0.0f32 { assert distance < 1e-6f32; pins += 1u64 }
+            peak = pe_math.f32_max(peak, distance)
+            assert n.is_finite()
+        }
+        assert pins > 0u64 && peak > 0.01f32
+    }
+    std.test.assert_eq("panel fingerprint", digest, "1daf3a21216790b6695862b558157ae86dcdfacc9c68c930a2f8aa35cd4843a6")
+    std.test.assert_eq("panel stream", cooked_id, "a7b1f74c612a7732dc6f100eac94b8bd21c40a12641e2639a196f865641903eb")
+}
+
+test "drape keeps a long panel on two supports while restraining axial stretch" {
+    let d = Drape.read(imp_json_parse(r#"{"kind":"drape","width":0.364,"hem":0.798,"length":1.082,"segments":[26,18],"depth":0.026,"pleats":4.12,"wrap":0.023,"trail":0.218,"fabric":"silk","motion":{"samples":20,"wind":[0.31,0.33,-3.26],"gust":[4.42,0.63,-2.93]},"supports":[{"a":[0,-0.246,0.12],"b":[0,-0.58,0.09],"radius":0.162},{"a":[0,-0.648,0.104],"b":[0,-0.85,0.166],"radius":0.208}]}"#))?
+    let solved = d.solve()?
+    let q = solved.quality
+    assert mo_json_u64(q, "pinned", 0u64) == 27u64
+    assert mo_json_u64(q, "solvedPhaseChecks", 0u64) == 80u64
+    assert mo_json_f32(q, "peakSupportPenetration", 1.0f32) < 1e-6f32
+    assert mo_json_f32(q, "peakStretch", 1.0f32) < 0.05f32
+    assert mo_json_f32(q, "peakCompression", 1.0f32) < 0.05f32
+    assert mo_json_f32(q, "peakDisplacement", 0.0f32) > 0.2f32
+}
+
+test "drape fixed wool uses one fabric texture at three levels without animation storage" {
+    let d = Drape.read(imp_json_parse(r#"{"kind":"drape","fabric":"wool","segments":[8,5]}"#))?
+    let source = SourceGeometry { rows: [] }
+    let (mf, info, digest) = d.build(mut source, .None)?
+    assert mo_json_u64(info, "samples", 99u64) == 0u64
+    assert mf.model.rig.clips.is_empty() && mf.stream.keys.is_empty()
+    assert mf.model.pieces[0u64].morph is .None
+    let .Some(shading) = mf.model.pieces[0u64].material.shading else { assert false; return }
+    assert shading.family == .Fabric
+    for edge in art.EDGES {
+        let maps = measure_maps(mf, edge)?
+        assert maps.len() == 1u64
+        for i in 0u64..(edge.to_u64() * edge.to_u64()) { assert maps[0u64].response[i * 4u64 + 3u64] == 0u8 }
+    }
+    let timing = std.json.Value.Null
+    let (_, cooked_id, _, _) = prepare_source_model(mut mf, imp_json_parse("{}"), mut timing, .None, move source, "derived", [])?
+    std.test.assert_eq("fixed fingerprint", digest, "330c2ef553b10e109738ac002f66d2b720a422466751d038c87ac8075a4e4d9e")
+    std.test.assert_eq("fixed stream", cooked_id, "fb37c2e1c1363bfc724176e028d03eb6dc7a842b0fe5ddf719e89d84f36a3196")
+}
+
+test "drape rejects invalid panels and excessive simulation work before texture baking" {
+    for bad in [
+        r#"{"segments":[4,0]}"#, r#"{"segments":[4,6],"pleats":3}"#, r#"{"depth":0.173}"#,
+        r#"{"motion":{"samples":65}}"#, r#"{"trim":{"color":"gold","width":0.02}}"#,
+        r#"{"motion":{"gust":[0,0,0],"friction":5}}"#, r#"{"fabric":"felt"}"#,
+    ] { assert (try Drape.read(imp_json_parse(bad))).is_err() }
+    for bad in [
+        r#"{"motion":{"seconds":8},"segments":[48,32]}"#,
+        r#"{"supports":[{"a":[0,0,0],"b":[0,0,0],"radius":0.14}]}"#,
+    ] {
+        let panel = Drape.read(imp_json_parse(bad))?
+        assert (try panel.solve()).is_err()
+    }
+}

@@ -68,6 +68,9 @@ def run(engine, out):
         assert fine["texelsPerMetre"] > 140 and fine == uv["coarse"]
         charts = inspect(name, "charts")
         assert len(charts) == 6 and all(row["triangles"] == 2 and row["chartCoverage"] > .999 for row in charts)
+        # Public model documents carry the complete float used to pin the source.
+        assert charts[0]["min"] == [0.010742247104644775] * 2
+        assert charts[0]["max"] == [0.3212890028953552] * 2
         seams = inspect(name, "seams")
         assert len(seams) == 12 and all(row["kind"] == "split" for row in seams)
         assert not previous or packed["digest"] == previous
@@ -81,6 +84,8 @@ def run(engine, out):
                     triangles=120, coarseTriangles=22)
     painted = edit("paint", "painted", geometry=geometry, settings=settings, **fixture)
     prep = painted["report"]["preparation"]
+    assert "rigging" not in painted["report"]
+    assert prep["rigging"]["bones"][0]["radius"] == 0.15333333611488342
     uv = prep["uv"]
     assert uv["baking"]["outputLayers"] == 1 and uv["baking"]["subpixelCharts"] == 0
     assert uv["charts"] == 12 and uv["padding"] == 4 and uv["coverage"] > .5

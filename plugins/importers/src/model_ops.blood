@@ -38,18 +38,9 @@ priv fn mo_f32_clean(v: f32) -> f32 {
     if v == 0.0f32 { 0.0f32 } else { v }
 }
 
-priv fn mo_f32_json(v: f32) -> std.json.Value {
-    let s = pe_codec.fmt_f32_shortest(mo_f32_clean(v))
-    std.json.Value.parse(s) catch { _ => .Null }
-}
+priv fn mo_f32_json(v: f32) -> std.json.Value { report_f32(v) }
 
-priv fn mo_vec3_json(v: [f32; 3]) -> std.json.Value {
-    let items = Vec.with_capacity<std.json.Value>(3u64)
-    items.push(mo_f32_json(v[0u64]))
-    items.push(mo_f32_json(v[1u64]))
-    items.push(mo_f32_json(v[2u64]))
-    j_list(move items)
-}
+priv fn mo_vec3_json(v: [f32; 3]) -> std.json.Value { report_vector(v) }
 
 priv fn mo_json_f32(v: std.json.Value, key: str, def: f32) -> f32 {
     if v.get_view(key) is .Some(x) {
@@ -118,6 +109,12 @@ pub struct MoJson {
 
 pub fn MoJson.with_capacity(cap: u64) -> MoJson {
     MoJson { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+/// Mesh pages and pose inspections are serialized from JSON values. Match
+/// the promoted components when counting each row against the page budget.
+fn MoJson.values(cap: u64) -> MoJson {
+    MoJson { buf: std.bytes.Bytes.with_capacity(cap), promoted: true }
 }
 
 pub fn MoJson.len(j: MoJson) -> u64 { j.buf.len() }
@@ -1385,7 +1382,7 @@ pub struct MoRowPage {
 }
 
 pub fn MoRowPage.new(initial_bytes: u64) -> MoRowPage {
-    let b = MoJson.with_capacity(1024u64)
+    let b = MoJson.values(1024u64)
     b.byte(91u8) // '['
     MoRowPage { buf: move b, count: 0u64, bytes: initial_bytes }
 }
@@ -1517,7 +1514,7 @@ pub fn query_model_mesh_json(
                     vcnt += 1u64
                 }
             }
-            let rj = MoJson.with_capacity(256u64)
+            let rj = MoJson.values(256u64)
             rj.raw("{\"index\":"); rj.u64_val(i)
             rj.raw(",\"node\":"); rj.opt_u64_val(p.node)
             rj.raw(",\"skin\":"); rj.opt_u64_val(p.skin)
@@ -1538,7 +1535,7 @@ pub fn query_model_mesh_json(
             let node = rig.nodes[i]
             let local = match node.matrix { .Some(m) => m, .None => mo_bone_trs_matrix(node.rest) }
             let world_m = xf.mul_mat4(pose.nodes[i])
-            let rj = MoJson.with_capacity(384u64)
+            let rj = MoJson.values(384u64)
             rj.raw("{\"index\":"); rj.u64_val(i)
             rj.raw(",\"poseKey\":"); rj.u64_val(i)
             rj.raw(",\"key\":"); rj.str_val("#${i}")
@@ -1559,7 +1556,7 @@ pub fn query_model_mesh_json(
             let s = rig.skins[skin]
             let node = s.joints[joint]
             let pal = xf.mul_mat4(pose.joints[i])
-            let rj = MoJson.with_capacity(384u64)
+            let rj = MoJson.values(384u64)
             rj.raw("{\"index\":"); rj.u64_val(i)
             rj.raw(",\"skin\":"); rj.u64_val(skin)
             rj.raw(",\"joint\":"); rj.u64_val(joint)
@@ -1583,7 +1580,7 @@ pub fn query_model_mesh_json(
             for t in start..stop {
                 let target = mrow.targets[t]
                 let sc = mo_piece_target_scale(part, detail, t)?
-                let rj = MoJson.with_capacity(128u64)
+                let rj = MoJson.values(128u64)
                 rj.raw("{\"index\":"); rj.u64_val(t)
                 rj.raw(",\"node\":"); rj.opt_u64_val(part.node)
                 rj.raw(",\"name\":"); rj.str_val(target.name)
@@ -1613,7 +1610,7 @@ pub fn query_model_mesh_json(
                 let l0 = addr.by_stream[s0.to_u64()]
                 let l1 = addr.by_stream[s1.to_u64()]
                 let l2 = addr.by_stream[s2.to_u64()]
-                let rj = MoJson.with_capacity(96u64)
+                let rj = MoJson.values(96u64)
                 rj.raw("{\"index\":"); rj.u64_val(i)
                 rj.raw(",\"indices\":"); rj.u32_3([l0, l1, l2])
                 rj.raw(",\"streamIndices\":"); rj.u32_3([s0, s1, s2])
@@ -1642,7 +1639,7 @@ pub fn query_model_mesh_json(
                     v.normal[2u64].to_f32() / 127.0f32,
                 )
                 let unit_n = mo_vec3_normalize_or(raw_n, pe_math.Vec3.unit_y())
-                let rj = MoJson.with_capacity(384u64)
+                let rj = MoJson.values(384u64)
                 rj.raw("{\"index\":"); rj.u64_val(i)
                 rj.raw(",\"streamIndex\":"); rj.u64_val(s_idx.to_u64())
                 rj.raw(",\"position\":"); rj.f32_slice(v.pos)
@@ -1697,7 +1694,7 @@ pub fn query_model_mesh_json(
                     fail pe_plugin.refused("invalid_data", "non-finite morph displacement", "{}")
                 }
                 let dir = delta.direction()
-                let rj = MoJson.with_capacity(192u64)
+                let rj = MoJson.values(192u64)
                 rj.raw("{\"index\":"); rj.u64_val(i)
                 rj.raw(",\"target\":"); rj.u64_val(target)
                 rj.raw(",\"vertex\":"); rj.u64_val(vertex)
@@ -1716,7 +1713,7 @@ pub fn query_model_mesh_json(
 
     let end = start + row_count
     let truncated = end < total
-    let out = MoJson.with_capacity(rows_json.len() + 1024u64)
+    let out = MoJson.values(rows_json.len() + 1024u64)
     out.raw("{\"version\":"); out.u64_val(MODEL_MESH_VERSION)
     out.raw(",\"revision\":"); out.str_val(revision)
     out.raw(",\"asset\":"); out.str_val(asset_id)
@@ -1954,7 +1951,7 @@ pub fn query_model_inspect_pose_json(
         total = m_total
         row_count = m_cnt
     } else {
-        let rows_buf = MoJson.with_capacity(1024u64)
+        let rows_buf = MoJson.values(1024u64)
         rows_buf.byte(91u8) // '['
         let page_bytes: u64 = 0u64
 
@@ -1977,7 +1974,7 @@ pub fn query_model_inspect_pose_json(
             for i in start..stop {
                 let n = rig.nodes[i]
                 let world_m = xf.mul_mat4(pose.nodes[i])
-                let rj = MoJson.with_capacity(384u64)
+                let rj = MoJson.values(384u64)
                 rj.raw("{\"index\":"); rj.u64_val(i)
                 rj.raw(",\"name\":"); rj.str_val(n.name)
                 rj.raw(",\"key\":"); rj.str_val("#${i}")
@@ -2014,7 +2011,7 @@ pub fn query_model_inspect_pose_json(
                 let target = rig.morphs[ri].targets[ti]
                 let w = if ri < pose.weights.len() && ti < pose.weights[ri].len() { pose.weights[ri][ti] } else { target.weight }
                 let nname = if node < rig.nodes.len() { rig.nodes[node].name } else { "#${node}" }
-                let rj = MoJson.with_capacity(192u64)
+                let rj = MoJson.values(192u64)
                 rj.raw("{\"node\":"); rj.u64_val(node)
                 rj.raw(",\"name\":"); rj.str_val(nname)
                 rj.raw(",\"index\":"); rj.u64_val(ti)
@@ -2063,7 +2060,7 @@ pub fn query_model_inspect_pose_json(
                 let s = rig.skins[skin]
                 let node = s.joints[joint]
                 let matrix = xf.mul_mat4(pose.nodes[node])
-                let rj = MoJson.with_capacity(512u64)
+                let rj = MoJson.values(512u64)
                 rj.raw("{\"skin\":"); rj.u64_val(skin)
                 rj.raw(",\"joint\":"); rj.u64_val(joint)
                 rj.raw(",\"node\":"); rj.u64_val(node)
@@ -2096,7 +2093,7 @@ pub fn query_model_inspect_pose_json(
                         }
                     }
                 }
-                let rj = MoJson.with_capacity(192u64)
+                let rj = MoJson.values(192u64)
                 rj.raw("{\"index\":"); rj.u64_val(i)
                 rj.raw(",\"name\":"); rj.str_val(cl.name)
                 rj.raw(",\"seconds\":"); rj.f32_val(cl.length)
@@ -2115,7 +2112,7 @@ pub fn query_model_inspect_pose_json(
             for i in start..stop {
                 let p = model.pieces[i]
                 let (_hf, hc) = mo_piece_range(model, has_det, i)
-                let rj = MoJson.with_capacity(256u64)
+                let rj = MoJson.values(256u64)
                 rj.raw("{\"index\":"); rj.u64_val(i)
                 rj.raw(",\"node\":"); rj.opt_u64_val(p.node)
                 rj.raw(",\"skin\":"); rj.opt_u64_val(p.skin)
@@ -2152,7 +2149,7 @@ pub fn query_model_inspect_pose_json(
                     pe_piece_deformed(piece, rig, mf.stream, false, vid, pose)
                 }
                 let world_p = pe_model_point(xf, piece, pose, v, point)
-                let rj = MoJson.with_capacity(256u64)
+                let rj = MoJson.values(256u64)
                 rj.raw("{\"index\":"); rj.u64_val(vid.to_u64())
                 rj.raw(",\"piece\":"); rj.u64_val(part_idx)
                 rj.raw(",\"uv\":"); rj.f32_slice(v.uv)
@@ -2205,7 +2202,7 @@ pub fn query_model_inspect_pose_json(
                 let nrm = p1.sub(p0).cross(p2.sub(p0))
                 let area = nrm.length() * 0.5f32
                 let unit_n = nrm.normalize_or_zero()
-                let rj = MoJson.with_capacity(256u64)
+                let rj = MoJson.values(256u64)
                 rj.raw("{\"index\":"); rj.u64_val(i)
                 rj.raw(",\"piece\":"); rj.u64_val(part_idx)
                 rj.raw(",\"vertices\":"); rj.u32_3([id0, id1, id2])
@@ -2230,7 +2227,7 @@ pub fn query_model_inspect_pose_json(
             if start > total { fail pe_plugin.refused("invalid_request", "invalid model cursor", "{}") }
             let stop = if start + limit < total { start + limit } else { total }
             for i in start..stop {
-                let rj = MoJson.with_capacity(128u64)
+                let rj = MoJson.values(128u64)
                 rj.raw("{\"index\":"); rj.u64_val(i)
                 rj.raw(",\"digest\":"); rj.str_val(pe_codec.digest(mf.maps[i].view_of()))
                 rj.raw(",\"variants\":[")
@@ -2266,7 +2263,7 @@ pub fn query_model_inspect_pose_json(
     ]
     let lod_used = if detail { "fine" } else { "coarse" }
 
-    let out = MoJson.with_capacity(rows_json_str.len() + 1024u64)
+    let out = MoJson.values(rows_json_str.len() + 1024u64)
     out.raw("{\"asset\":"); out.str_val(asset_id)
     out.raw(",\"revision\":"); out.str_val(revision)
     out.raw(",\"digest\":"); out.str_val(digest)
@@ -3512,7 +3509,9 @@ fn prepare_source_model(
     let final_matrix = mo_correction(mf.model)
     let (final_lo, final_hi) = mo_rest_bounds_under(mf, final_matrix)?
 
-    let baseline = model_baseline(mf)?
+    let edited = move incoming
+    if !edited.rows.is_empty() { edited.refresh(mf)? }
+    let baseline = model_baseline(mf, edited.rows.view_of())?
 
     // 7. Markers + rootMotion extraction/stripping
     let motion = build_motion_tracks(mut mf, settings, final_matrix)?
@@ -3530,8 +3529,6 @@ fn prepare_source_model(
     }
     let source_nodes = mf.model.rig.nodes.len()
     let source_pieces = mf.model.pieces.len()
-    let edited = move incoming
-    if !edited.rows.is_empty() { edited.refresh(mf)? }
     let topology: Option<std.json.Value> = .None
     if settings.get_view("topology") is .Some(request) {
         if edited.rows.is_empty() { edited = SourceGeometry.capture(mf)? }

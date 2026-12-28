@@ -203,12 +203,57 @@ priv fn draw_measured(
     }
 }
 
+/// Measure the authored control cage before packing its deltas to i16. The
+/// compressed stream is the result under test, never the reference against
+/// which we assess the error of its own animated vertices.
+priv fn authored_points(
+    mf: art.ModelFile, source: [RawPrimitive], pose: world.RigPose, mut lo: pe_math.Vec3, mut hi: pe_math.Vec3,
+) -> Vec<pe_math.Vec3> fails { pe_plugin.PluginError } {
+    if source.len() != mf.model.pieces.len() {
+        fail pe_plugin.refused("invalid_data", "invalid prepared model pieces", "{}")
+    }
+    let xf = mo_correction(mf.model)
+    let out = Vec.with_capacity<pe_math.Vec3>(mf.stream.vertices.len())
+    for i in 0u64..source.len() {
+        let part = mf.model.pieces[i]
+        let row: Option<u64> = match part.node {
+            .Some(node) => mo_find_morph_row(mf.model.rig, node)
+            .None => .None
+        }
+        for j in 0u64..source[i].vertices.len() {
+            let v = source[i].vertices[j]
+            let local = pe_math.Vec3.from_array(v.pos)
+            if row is .Some(k) && k < pose.weights.len() {
+                let count = lod_cap(source[i].targets.len(), pose.weights[k].len())
+                for t in 0u64..count {
+                    if j >= source[i].targets[t].deltas.len() {
+                        fail pe_plugin.refused("invalid_data", "invalid source morph target", "{}")
+                    }
+                    let displacement = pe_math.Vec3.from_array(source[i].targets[t].deltas[j].position)
+                    local = local.add(displacement.scale(pose.weights[k][t]))
+                }
+            }
+            let p = mo_model_point(xf, part, pose, v, local)
+            lo = lo.min(p)
+            hi = hi.max(p)
+            out.push(p)
+        }
+    }
+    move out
+}
+
 fn capture_measurement(
-    mf: art.ModelFile, maps: [art.MaterialTile], move clip: Option<str>, time: f32,
+    mf: art.ModelFile, maps: [art.MaterialTile], move clip: Option<str>, time: f32, source: [RawPrimitive],
 ) -> ModelReference fails { pe_plugin.PluginError } {
     let sample = eval_model_pose(mf, clip, time, false, .None, "fine")?
     let lo = pe_math.Vec3.from_array(sample.bounds_min)
     let hi = pe_math.Vec3.from_array(sample.bounds_max)
+    let points: Vec<pe_math.Vec3> = []
+    if source.len() > 0u64 {
+        lo = pe_math.Vec3.splat(3.4028234e38f32)
+        hi = lo.neg()
+        points = authored_points(mf, source, sample.pose, mut lo, mut hi)?
+    }
     if !lo.is_finite() || !hi.is_finite() { fail pe_plugin.refused("invalid_data", "invalid prepared model bounds", "{}") }
     let centre = lo.add(hi).scale(0.5f32)
     let radius = hi.sub(lo).length() * 0.5f32
@@ -217,7 +262,25 @@ fn capture_measurement(
         pe_math.Vec3.new(-1.0f32, 0.7f32, -1.0f32)] {
         views.push(ModelProjectionView.new(ModelProjection.new(centre, radius, axis)))
     }
-    draw_measured(mf, maps, true, sample.pose, mut views)
+    if source.len() == 0u64 {
+        draw_measured(mf, maps, true, sample.pose, mut views)
+    } else {
+        let base = 0u64
+        for i in 0u64..source.len() {
+            let part = source[i]
+            for j in 0u64..(part.indices.len() / 3u64) {
+                let vertices = [art.ModelVertex.zeroed(); 3]
+                let p = [pe_math.Vec3.zero(); 3]
+                for k in 0u64..3u64 {
+                    let id = part.indices[j * 3u64 + k].to_u64()
+                    vertices[k] = part.vertices[id]
+                    p[k] = points[base + id]
+                }
+                for k in 0u64..views.len() { views[k].triangle(p, vertices, mf.model.pieces[i].material, maps) }
+            }
+            base += part.vertices.len()
+        }
+    }
     ModelReference { views: move views, clip: move clip, seconds: time }
 }
 
@@ -279,13 +342,13 @@ struct ModelBaseline {
     animation: Option<ModelReference>
 }
 
-fn model_baseline(mf: art.ModelFile) -> ModelBaseline fails { pe_plugin.PluginError } {
+fn model_baseline(mf: art.ModelFile, source: [RawPrimitive] = []) -> ModelBaseline fails { pe_plugin.PluginError } {
     let maps = measure_maps(mf)?
-    let rest = capture_measurement(mf, maps.view_of(), .None, 0.0f32)?
+    let rest = capture_measurement(mf, maps.view_of(), .None, 0.0f32, source)?
     let animation: Option<ModelReference> = .None
     for clip in mf.model.rig.clips {
         if clip.length > 0.0f32 {
-            animation = .Some(capture_measurement(mf, maps.view_of(), .Some(clip.name.clone()), clip.length * 0.5f32)?)
+            animation = .Some(capture_measurement(mf, maps.view_of(), .Some(clip.name.clone()), clip.length * 0.5f32, source)?)
             break
         }
     }

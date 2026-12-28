@@ -23,6 +23,8 @@ fn prepare_model(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> std.json
     let source = mo_json_opt_str(args, "source")?
     let inherited = std.json.Value.Null
     let addresses = Vec.new<bool>()
+    let raw = SourceGeometry { rows: [] }
+    let drape: Option<std.json.Value> = .None
     let model = if source is .Some(name) && args.get_view("geometry") is .None {
         inputs.include(mut ctx, name)?
         let loaded = load_project_model(mut ctx, name)?
@@ -36,14 +38,27 @@ fn prepare_model(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> std.json
         if ctx.project_backed && (author is .None || license is .None) {
             fail pe_plugin.refused("invalid_request", "inline geometry requires author and license", "{}")
         }
-        let (visual, digest) = inline_model(ctx, geom.to_owned(), mut addresses)?
+        let (visual, digest) = if mo_json_str(geom, "kind", "") == "drape" {
+            if geom.get_view("motion") is .Some(m) && !m.is_null() && recipe.get_view("rig") is .Some(_) {
+                fail pe_plugin.refused("invalid_request", "an animated drape keeps its panel node. Use a socket to attach it to a rig", "{}")
+            }
+            let layer: Option<PreparedSurface> = .None
+            if mo_json_opt_str(recipe, "surface")? is .Some(name) { layer = .Some(prepared_surface(mut ctx, mut inputs, name)?) }
+            let spec = Drape.read(geom.to_owned())?
+            let (panel, info, digest) = spec.build(mut raw, move layer)?
+            drape = .Some(move info)
+            addresses.push(false)
+            (move panel, move digest)
+        } else {
+            inline_model(ctx, geom.to_owned(), mut addresses)?
+        }
         inputs.inline_source(digest, author ?? "Author", license ?? "Custom",
             mo_json_bool(args, "distribute", false))
         move visual
     } else {
         fail pe_plugin.refused("invalid_request", "provide either source asset ID or inline geometry with author, license and distribute", "{}")
     }
-    if mo_json_opt_str(recipe, "surface")? is .Some(surface) {
+    if drape is .None && mo_json_opt_str(recipe, "surface")? is .Some(surface) {
         let layer = prepared_surface(mut ctx, mut inputs, surface)?
         apply_prepared_surface(mut model, move layer)?
     }
@@ -61,7 +76,17 @@ fn prepare_model(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> std.json
     if ctx.project_backed && recipe.get_view("rig") is .Some(rig) && rig.get_view("weightCopies") is .Some(copies) {
         check_inline_addresses(copies.to_owned(), addresses.view_of(), source is .Some(_))?
     }
-    let (bytes, _, report, motion) = prepare_model_file(mut model, recipe, mut inherited, donor)?
+    let (bytes, _, report, motion) = prepare_source_model(mut model, recipe, mut inherited, donor, move raw, "derived", [])?
+    // Only standalone callers had the legacy top-level rig alias. Project
+    // receipts and the pinned source contain the preparation entry once.
+    if ctx.project_backed && report.get_view("rigging") is .Some(_) {
+        let (trimmed, _) = imp_json_obj_remove(report, "rigging")
+        report = move trimmed
+    }
+    if drape is .Some(info) {
+        let prep = imp_json_obj_set(input_field(report, "preparation"), "drape", info)
+        report = imp_json_obj_set(report, "preparation", prep)
+    }
     let metadata = std.json.object()
     metadata.push("recipe", recipe)
     metadata.push("importer", j_u64(2u64))

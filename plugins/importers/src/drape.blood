@@ -1,0 +1,129 @@
+/// Emit regular model vertices, shape deltas and cubic weight channels.
+/// Playback requires no simulation plugin or special renderer path.
+namespace pe_importers
+
+priv fn panel_normals(points: [pe_math.Vec3], cols: u64, rows: u64) -> Vec<pe_math.Vec3> {
+    let w = cols + 1u64
+    let normals = Vec.with_capacity<pe_math.Vec3>(points.len())
+    for i in 0u64..points.len() {
+        let x = i % w
+        let y = i / w
+        let left = if x == 0u64 { i } else { i - 1u64 }
+        let right = if x == cols { i } else { i + 1u64 }
+        let up = if y == 0u64 { i } else { i - w }
+        let down = if y == rows { i } else { i + w }
+        let dx = points[right].sub(points[left])
+        let dy = points[down].sub(points[up])
+        normals.push(art.vec3_normalize_or(dx.cross(dy), pe_math.Vec3.unit_z().neg()))
+    }
+    move normals
+}
+
+priv fn panel_target(i: u64) -> str {
+    if i < 10u64 { "fold-0${i}" } else { "fold-${i}" }
+}
+
+/// Uniform periodic cubic B-spline. Duplicate the first sample at the end
+/// with the same derivative on both sides of the loop in weights/second.
+priv fn panel_clip(mut mf: art.ModelFile, cycle: PanelMotion) {
+    let n = cycle.samples
+    let dt = cycle.seconds / n.to_f32()
+    let targets = Vec.with_capacity<world.MorphTarget>(n)
+    for i in 0u64..n {
+        targets.push(world.MorphTarget { name: panel_target(i), weight: 0.0f32, wrinkle: [0.0f32; 4] })
+    }
+    mf.model.rig.nodes.push(world.RigNode { name: "panel", parent: .None, rest: world.BoneTrs.identity(), matrix: .None })
+    mf.model.rig.morphs.push(world.MorphRow { node: 0u64, targets: move targets })
+    let channels: Vec<world.RigChannel> = []
+    for group in 0u64..((n + 3u64) / 4u64) {
+        let first = mf.stream.keys.len()
+        let start = group * 4u64
+        for i in 0u64..(n + 1u64) {
+            let time = if i == n { cycle.seconds } else { dt * i.to_f32() }
+            let a = (i + n - 1u64) % n
+            let b = i % n
+            let c = (i + 1u64) % n
+            let value = [0.0f32; 4]
+            let slope = [0.0f32; 4]
+            for k in 0u64..4u64 {
+                let target = start + k
+                if target == a {
+                    value[k] = 1.0f32 / 6.0f32
+                    slope[k] = -0.5f32 / dt
+                } else if target == b {
+                    value[k] = 2.0f32 / 3.0f32
+                } else if target == c {
+                    value[k] = 1.0f32 / 6.0f32
+                    slope[k] = 0.5f32 / dt
+                }
+            }
+            mf.stream.keys.push(world.RigKey { time, value: slope })
+            mf.stream.keys.push(world.RigKey { time, value })
+            mf.stream.keys.push(world.RigKey { time, value: slope })
+        }
+        channels.push(world.RigChannel {
+            node: 0u64, path: .Weights { first: start.to_u32() }, curve: .Cubic, first, count: n + 1u64,
+        })
+    }
+    mf.model.rig.clips.push(world.RigClip { name: cycle.name.clone(), length: cycle.seconds, channels: move channels })
+}
+
+fn Drape.build(
+    spec: Drape, mut source: SourceGeometry, move surface: Option<PreparedSurface>,
+) -> (art.ModelFile, std.json.Value, str) fails { pe_plugin.PluginError } {
+    let solved = spec.solve()?
+    let w = spec.cols + 1u64
+    let normals = panel_normals(solved.base.view_of(), spec.cols, spec.rows)
+    let panel = RawPrimitive {
+        vertices: Vec.with_capacity<art.ModelVertex>(solved.base.len()),
+        indices: Vec.with_capacity<u32>(spec.cols * spec.rows * 6u64),
+        targets: Vec.with_capacity<MorphTargetData>(solved.phases.len()),
+    }
+    for i in 0u64..solved.base.len() {
+        let x = i % w
+        let y = i / w
+        let uv = pe_math.Vec2.new(x.to_f32() / spec.cols.to_f32(), y.to_f32() / spec.rows.to_f32())
+        panel.vertices.push(art.ModelVertex.new(solved.base[i], normals[i], uv))
+        if x == 0u64 || y == 0u64 { continue }
+        let k = i.to_u32()
+        let s = w.to_u32()
+        let indices = if (x + y) % 2u64 == 0u64 {
+            [k - s - 1u32, k - s, k, k - s - 1u32, k, k - 1u32]
+        } else {
+            [k - s - 1u32, k - s, k - 1u32, k - s, k, k - 1u32]
+        }
+        for id in indices { panel.indices.push(id) }
+    }
+    let mf = art.ModelFile { model: art.Model.none(), stream: art.VisualStream.new(), detail: art.VisualStream.new(), maps: [] }
+    let node: Option<u64> = .None
+    if spec.motion is .Some(cycle) {
+        node = .Some(0u64)
+        for index in 0u64..solved.phases.len() {
+            let phase = solved.phases[index]
+            let n = panel_normals(phase.view_of(), spec.cols, spec.rows)
+            let deltas = Vec.with_capacity<MorphDeltaRaw>(phase.len())
+            for i in 0u64..phase.len() {
+                deltas.push(MorphDeltaRaw {
+                    position: phase[i].sub(solved.base[i]).to_array(),
+                    normal: n[i].sub(normals[i]).to_array(),
+                })
+            }
+            panel.targets.push(MorphTargetData { name: panel_target(index), rest_weight: 0.0f32, deltas: move deltas })
+        }
+        panel_clip(mut mf, cycle)
+    }
+    source.add_original(mut mf.model, mut mf.stream, move panel, art.Finish {}, .None, node, .None, .None, .None) catch {
+        e => fail pe_plugin.refused("invalid_request", e.message(), "{}")
+    }
+    if move surface is .Some(layer) { apply_prepared_surface(mut mf, move layer)? }
+    spec.finish(mut mf)?
+    let info = std.json.object()
+    let normalized = spec.report()
+    let digest = pe_codec.digest_str(std.json.encode(normalized))
+    info.push("panel", normalized)
+    info.push("quality", solved.quality)
+    info.push("samples", j_u64(solved.phases.len()))
+    info.push("vertices", j_u64(solved.base.len()))
+    info.push("sourceMorphBytes", j_u64(solved.base.len() * solved.phases.len() * 12u64))
+    (move mf, info.finish(), move digest)
+}

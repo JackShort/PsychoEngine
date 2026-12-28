@@ -1,0 +1,189 @@
+/// Strict, normalized panel descriptions. The complete specification,
+/// including defaults, is the credited inline input of a cooked drape.
+namespace pe_importers
+
+struct PanelTrim {
+    color: str
+    width: f32
+}
+
+struct PanelMotion {
+    name: str
+    seconds: f32
+    samples: u64
+    wind: pe_math.Vec3
+    gust: pe_math.Vec3
+    gravity: f32
+}
+
+@derive(Copy)
+struct PanelSupport {
+    a: pe_math.Vec3
+    b: pe_math.Vec3
+    radius: f32
+}
+
+struct Drape {
+    shape: pe_math.PleatedPanel
+    cols: u64
+    rows: u64
+    color: str
+    fabric: str
+    trim: Option<PanelTrim>
+    motion: Option<PanelMotion>
+    supports: Vec<PanelSupport>
+}
+
+priv fn panel_text(value: std.json.Value, key: str, fallback: str) -> str fails { pe_plugin.PluginError } {
+    let .Some(v) = value.get_view(key) else { return fallback.clone() }
+    if v.as_str() is .Some(s) { return s.clone() }
+    fail pe_plugin.refused("invalid_request", "drape.${key} must be a string", "{}")
+}
+
+priv fn panel_vector(value: std.json.Value, key: str, fallback: Option<pe_math.Vec3>) -> pe_math.Vec3 fails { pe_plugin.PluginError } {
+    let .Some(v) = value.get_view(key) else {
+        if fallback is .Some(d) { return d }
+        fail pe_plugin.refused("invalid_request", "missing field ${key}", "{}")
+    }
+    if v is .List { items } && items.len() == 3u64 {
+        let a = [0.0f32; 3]
+        for i in 0u64..3u64 {
+            let .Some(x) = items[i].as_f64() else { fail pe_plugin.refused("invalid_request", "${key} expects three numbers", "{}") }
+            a[i] = x.to_f32()
+        }
+        return pe_math.Vec3.from_array(a)
+    }
+    fail pe_plugin.refused("invalid_request", "${key} expects three numbers", "{}")
+}
+
+priv fn panel_axis(v: pe_math.Vec3) -> f32 {
+    let a = v.abs()
+    pe_math.f32_max(a.x, pe_math.f32_max(a.y, a.z))
+}
+
+fn PanelMotion.read(value: std.json.Value) -> PanelMotion fails { pe_plugin.PluginError } {
+    prepare_fields(value, ["name", "seconds", "samples", "wind", "gust", "gravity"], "drape.motion")?
+    let m = PanelMotion {
+        name: panel_text(value, "name", "flutter")?
+        seconds: prepare_scalar(value, "seconds", 2.4f32)?
+        samples: prepare_count(value, "samples", 16u64)?
+        wind: panel_vector(value, "wind", .Some(pe_math.Vec3.new(0.0f32, 0.0f32, -2.6f32)))?
+        gust: panel_vector(value, "gust", .Some(pe_math.Vec3.new(2.2f32, 0.32f32, -2.5f32)))?
+        gravity: prepare_scalar(value, "gravity", 9.81f32)?
+    }
+    if !world.valid_id(m.name) { fail pe_plugin.refused("invalid_request", "invalid motion name", "{}") }
+    if m.seconds < 0.5f32 || m.seconds > 8.0f32 || m.samples < 4u64 || m.samples > 32u64 ||
+        m.gravity < 0.0f32 || m.gravity > 39.24f32 || panel_axis(m.wind) > 32.0f32 || panel_axis(m.gust) > 32.0f32 {
+        fail pe_plugin.refused("invalid_request", "motion accepts 0.5..8 seconds, 4..32 samples, gravity 0..39.24 and accelerations within 32 m/s² per axis", "{}")
+    }
+    move m
+}
+
+fn Drape.read(v: std.json.Value) -> Drape fails { pe_plugin.PluginError } {
+    prepare_fields(v, ["kind", "width", "hem", "length", "wrap", "trail", "depth", "pleats",
+        "segments", "color", "fabric", "trim", "motion", "supports"], "drape")?
+    if panel_text(v, "kind", "drape")? != "drape" {
+        fail pe_plugin.refused("invalid_request", "expected a drape", "{}")
+    }
+    let shape = pe_math.PleatedPanel {
+        width: prepare_scalar(v, "width", 0.48f32)?
+        hem: prepare_scalar(v, "hem", 0.76f32)?
+        length: prepare_scalar(v, "length", 0.94f32)?
+        wrap: prepare_scalar(v, "wrap", 0.035f32)?
+        trail: prepare_scalar(v, "trail", 0.24f32)?
+        depth: prepare_scalar(v, "depth", 0.025f32)?
+        pleats: prepare_scalar(v, "pleats", 3.5f32)?
+    }
+    let cols = 24u64
+    let rows = 16u64
+    if v.get_view("segments") is .Some(s) {
+        if s is .List { items } && items.len() == 2u64 {
+            cols = items[0u64].as_u64() ?? 0u64
+            rows = items[1u64].as_u64() ?? 0u64
+        } else { cols = 0u64 }
+    }
+    if cols < 4u64 || cols > 48u64 || rows < 4u64 || rows > 32u64 {
+        fail pe_plugin.refused("invalid_request", "drape.segments needs 4..48 columns and 4..32 rows", "{}")
+    }
+    let fabric = panel_text(v, "fabric", "linen")?
+    if fabric != "silk" && fabric != "linen" && fabric != "wool" && fabric != "leather" {
+        fail pe_plugin.refused("invalid_request", "choose silk, linen, wool or leather", "{}")
+    }
+    let color = panel_text(v, "color", "#ffffff")?
+    if !world.valid_color(color) { fail pe_plugin.refused("invalid_request", "invalid drape color. Use #RRGGBB", "{}") }
+    let smallest = pe_math.f32_min(shape.width, pe_math.f32_min(shape.hem, shape.length))
+    if smallest < 0.04f32 || shape.width > 10.0f32 || shape.hem > 10.0f32 || shape.length > 10.0f32 ||
+        shape.trail < 0.0f32 || shape.trail > shape.length || shape.wrap < 0.0f32 || shape.wrap > shape.width * 0.48f32 ||
+        shape.depth < 0.0f32 || shape.depth > smallest * 0.2f32 || shape.pleats < 0.0f32 || shape.pleats > cols.to_f32() * 0.5f32 {
+        fail pe_plugin.refused("invalid_request", "invalid panel. Use 0.04..10 metres for width, hem and length. Trail cannot exceed length, wrap <= 48% of width, depth <= 20% of smallest dimension and pleats <= columns / 2", "{}")
+    }
+    let trim: Option<PanelTrim> = .None
+    if v.get_view("trim") is .Some(t) && !t.is_null() {
+        prepare_fields(t, ["color", "width"], "drape.trim")?
+        let width = prepare_scalar(t, "width", 0.0f32)?
+        let thread = panel_text(t, "color", "")?
+        if !world.valid_color(thread) || width < 0.001f32 || width > smallest * 0.23f32 {
+            fail pe_plugin.refused("invalid_request", "trim needs a #RRGGBB color and width between 1 mm and 23% of the smallest dimension", "{}")
+        }
+        trim = .Some(PanelTrim { color: move thread, width })
+    }
+    let supports: Vec<PanelSupport> = []
+    if v.get_view("supports") is .Some(list) {
+        let .List { items } = list else { fail pe_plugin.refused("invalid_request", "supports must be a list", "{}") }
+        if items.len() > 8u64 { fail pe_plugin.refused("invalid_request", "at most eight capsule supports per panel", "{}") }
+        for i in 0u64..items.len() {
+            prepare_fields(items[i], ["a", "b", "radius"], "support")?
+            let a = panel_vector(items[i], "a", .None)?
+            let b = panel_vector(items[i], "b", .None)?
+            let radius = prepare_scalar(items[i], "radius", 0.0f32)?
+            if panel_axis(a) > 25.0f32 || panel_axis(b) > 25.0f32 || radius < 0.001f32 || radius > 10.0f32 {
+                fail pe_plugin.refused("invalid_request", "invalid support. Endpoints must be within 25 m, radius 0.001..10 m", "{}")
+            }
+            supports.push(PanelSupport { a, b, radius })
+        }
+    }
+    let motion: Option<PanelMotion> = .None
+    if v.get_view("motion") is .Some(x) && !x.is_null() { motion = .Some(PanelMotion.read(x.to_owned())?) }
+    Drape { shape, cols, rows, color: move color, fabric: move fabric, trim: move trim, motion: move motion, supports: move supports }
+}
+
+fn Drape.report(d: Drape) -> std.json.Value {
+    let row = std.json.object()
+    row.push("kind", j_str("drape"))
+    row.push("width", report_f32(d.shape.width))
+    row.push("hem", report_f32(d.shape.hem))
+    row.push("length", report_f32(d.shape.length))
+    row.push("wrap", report_f32(d.shape.wrap))
+    row.push("trail", report_f32(d.shape.trail))
+    row.push("depth", report_f32(d.shape.depth))
+    row.push("pleats", report_f32(d.shape.pleats))
+    row.push("segments", j_list([j_u64(d.cols), j_u64(d.rows)]))
+    row.push("color", j_str(d.color))
+    row.push("fabric", j_str(d.fabric))
+    if d.trim is .Some(t) {
+        let trim = std.json.object()
+        trim.push("color", j_str(t.color))
+        trim.push("width", report_f32(t.width))
+        row.push("trim", trim.finish())
+    } else { row.push("trim", std.json.Value.Null) }
+    if d.motion is .Some(m) {
+        let motion = std.json.object()
+        motion.push("name", j_str(m.name))
+        motion.push("seconds", report_f32(m.seconds))
+        motion.push("samples", j_u64(m.samples))
+        motion.push("wind", report_vector(m.wind.to_array()))
+        motion.push("gust", report_vector(m.gust.to_array()))
+        motion.push("gravity", report_f32(m.gravity))
+        row.push("motion", motion.finish())
+    } else { row.push("motion", std.json.Value.Null) }
+    let supports: Vec<std.json.Value> = []
+    for s in d.supports {
+        let entry = std.json.object()
+        entry.push("a", report_vector(s.a.to_array()))
+        entry.push("b", report_vector(s.b.to_array()))
+        entry.push("radius", report_f32(s.radius))
+        supports.push(entry.finish())
+    }
+    row.push("supports", j_list(move supports))
+    row.finish()
+}

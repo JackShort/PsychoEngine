@@ -1,0 +1,131 @@
+/// Bake deterministic weave and optional stitched facing at each material
+/// resolution. Stitch spacing and trim widths are measured on the garment.
+namespace pe_importers
+
+priv fn textile_color(color: str) -> [f32; 3] {
+    let rgb = art.to_rgb(color)
+    [((rgb >> 16u32) & 255u32).to_f32(), ((rgb >> 8u32) & 255u32).to_f32(), (rgb & 255u32).to_f32()]
+}
+
+@inline
+priv fn textile_byte(x: f32) -> u8 {
+    pe_math.f32_clamp(std.f32.round(x), 0.0f32, 255.0f32).to_u8()
+}
+
+@inline
+priv fn textile_line(edge: f32, seam: f32, offset: f32, half: f32) -> f32 {
+    1.0f32 - world.terrain_smooth(half - seam * 0.5f32, half + seam * 0.5f32, std.f32.abs(edge - offset))
+}
+
+priv fn textile_level(
+    spec: Drape, layers: [art.MaterialTile], slot: Option<u32>, n: u32, rough: f32, pile: f32,
+) -> Vec<u8> fails { pe_plugin.PluginError } {
+    let size = n.to_u64()
+    let count = size * size
+    let base = textile_color(spec.color)
+    let rgb = Vec.with_capacity<u8>(count * 4u64)
+    let orm = Vec.with_capacity<u8>(count * 4u64)
+    let dye = [0.0f32; 3]
+    let width = 0.0f32
+    if spec.trim is .Some(t) {
+        dye = textile_color(t.color)
+        width = t.width
+    }
+    let shape = spec.shape
+    let sequence = pe_math.Dice.new(98751u32)
+    let seam = pe_math.f32_max(shape.width, pe_math.f32_max(shape.hem, shape.length)) / n.to_f32()
+    let detail = std.f32.sqrt(n.to_f32() / 512.0f32)
+    let tau = 6.283185307179586f32
+    for j in 0u64..size {
+        let v = (j.to_f32() + 0.5f32) / n.to_f32()
+        let span = shape.width + (shape.hem - shape.width) * v * (1.27f32 - 0.27f32 * v)
+        let weft = if j % 4u64 < 2u64 { -1.0f32 } else { 1.0f32 }
+        for i in 0u64..size {
+            let u = (i.to_f32() + 0.5f32) / n.to_f32()
+            let albedo = [255u8; 4]
+            let response = [128u8, 128u8, 255u8, 255u8]
+            if slot is .Some(index) {
+                let filter = MapFilter.new(size, u, v)
+                albedo = filter.texel(layers[index.to_u64()].color.view_of())
+                response = filter.texel(layers[index.to_u64()].response.view_of())
+            }
+            let grain = sequence.f(-1.0f32, 1.0f32) * detail
+            let warp = if i % 4u64 < 2u64 { -1.0f32 } else { 1.0f32 }
+            let bump = [response[0u64].to_f32(), response[1u64].to_f32()]
+            let r = response[2u64].to_f32()
+            let metal = response[3u64].to_f32()
+            let shade = 1.0f32
+            if slot is .None {
+                let relief = pile * detail * 10.0f32
+                bump[0u64] += relief * (weft * warp + 0.93f32 * grain)
+                bump[1u64] += relief * (-weft * warp + sequence.f(-1.0f32, 1.0f32))
+                shade = 0.975f32 + 0.061f32 * grain + 0.024f32 * weft * warp * detail
+                r = 255.0f32 * rough + 10.0f32 * grain
+                metal = 0.0f32
+            }
+            let color = [0.0f32; 3]
+            for k in 0u64..3u64 { color[k] = base[k] * albedo[k].to_f32() * (shade / 255.0f32) }
+            if width > 0.0f32 {
+                let x = span * pe_math.f32_min(u, 1.0f32 - u)
+                let y = (1.0f32 - v) * shape.length
+                let edge = pe_math.f32_min(x, y)
+                let pitch = if x < y { v * shape.length } else { u * span }
+                let band = textile_line(edge, seam, width * 0.34f32, width * 0.24f32)
+                let welt = textile_line(edge, seam, width * 0.81f32, width * 0.049f32)
+                let stitch = textile_line(edge, seam, width * 0.30f32, width * 0.052f32)
+                    * (0.5f32 + 0.5f32 * std.f32.cos(pitch * tau / 0.014f32)) * detail
+                let w = pe_math.f32_max(band, welt)
+                let ridge = if edge < width { std.f32.sin(edge * tau / width) * w } else { 0.0f32 }
+                let thread = 0.88f32 + 0.07f32 * grain + 0.21f32 * stitch + 0.07f32 * ridge
+                for k in 0u64..3u64 { color[k] += (dye[k] * thread - color[k]) * w }
+                let normal = if x < y { 0u64 } else { 1u64 }
+                bump[normal] += ridge * 21.0f32 * if normal == 0u64 && u < 0.5f32 { -1.0f32 } else { 1.0f32 }
+                r += w * (135.0f32 - r - 39.0f32 * stitch)
+                metal += w * (44.0f32 - metal)
+            }
+            for channel in color { rgb.push(textile_byte(channel)) }
+            rgb.push(255u8)
+            orm.push(textile_byte(bump[0u64]))
+            orm.push(textile_byte(bump[1u64]))
+            orm.push(textile_byte(r))
+            orm.push(textile_byte(metal))
+        }
+    }
+    art.encode_mat1_from_rgba(0u32, n, art.MAT_FLAG_MODEL | art.MAT_FLAG_FABRIC, rgb.view_of(), orm.view_of()) catch {
+        e => fail pe_plugin.refused("invalid_data", "cannot encode drape material: ${e}", "{}")
+    }
+}
+
+fn Drape.finish(spec: Drape, mut mf: art.ModelFile) fails { pe_plugin.PluginError } {
+    let (rough, sheen, pile) = if spec.fabric == "silk" { (0.37f32, 0.94f32, 0.24f32) }
+        else if spec.fabric == "linen" { (0.73f32, 0.63f32, 0.63f32) }
+        else if spec.fabric == "wool" { (0.88f32, 0.95f32, 0.94f32) }
+        else { (0.54f32, 0.18f32, 0.32f32) }
+    let slot = mf.model.pieces[0u64].material.texture
+    mf.model.pieces[0u64].material.shading = .Some(world.Shading { family: .Fabric, weight: sheen, roughness: pile })
+    mf.model.pieces[0u64].material.roughness = 1.0f32
+    if slot is .Some(index) {
+        if spec.trim is .None {
+            mf.model.pieces[0u64].material.color = art.linear(art.to_rgb(spec.color)).extend(1.0f32).to_array()
+            return
+        }
+        let spans = art.parse_material_stream(mf.maps[index.to_u64()].view_of()) catch {
+            _ => fail pe_plugin.refused("invalid_data", "invalid drape material", "{}")
+        }
+        for span in spans {
+            if span.flags & art.MAT_FLAG_ALPHA != 0u32 { fail pe_plugin.refused("invalid_request", "facing requires opaque cloth", "{}") }
+        }
+    }
+    let bytes: Vec<u8> = []
+    for n in art.EDGES {
+        let maps = measure_maps(mf, n)?
+        let layer = textile_level(spec, maps.view_of(), slot, n, rough, pile)?
+        for byte in layer { bytes.push(byte) }
+    }
+    mf.maps = [move bytes]
+    let maps = measure_maps(mf, 64u32)?
+    mf.model.pieces[0u64].material.color = [1.0f32; 4]
+    mf.model.pieces[0u64].material.texture = .Some(0u32)
+    mf.model.pieces[0u64].material.average = art.mean_color_weighted(maps[0u64].color.view_of(), true)
+    mf.model.pieces[0u64].material.metallic = 1.0f32
+}

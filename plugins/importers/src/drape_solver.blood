@@ -1,0 +1,340 @@
+/// The offline cloth solver samples three fixed-rate cycles in socket-local
+/// metres. Warp, shear and bend links retain their XPBD multipliers for one
+/// substep. Only the last cycle becomes controls of the exported weight track.
+namespace pe_importers
+
+const PANEL_SWEEPS: u64 = 6u64
+const PANEL_FINISH: u64 = 32u64
+
+@derive(Copy)
+struct PanelLink {
+    a: u64
+    b: u64
+    length: f32
+    axial: bool
+    alpha: f32
+    lambda: f32 = 0.0f32
+}
+
+@inline
+fn PanelLink.solve(mut link: PanelLink, mut points: Vec<pe_math.Vec3>, pins: u64) {
+    let delta = points[link.b].sub(points[link.a])
+    let d = delta.length()
+    if d < 1e-9f32 { return }
+    let free = link.a >= pins
+    let correction = (link.length - d - link.alpha * link.lambda) / (link.alpha + if free { 2.0f32 } else { 1.0f32 })
+    link.lambda += correction
+    let pull = delta.scale(correction / d)
+    if free { points[link.a] = points[link.a].sub(pull) }
+    points[link.b] = points[link.b].add(pull)
+}
+
+@derive(Copy)
+struct PanelCapsule {
+    origin: pe_math.Vec3
+    axis: pe_math.Vec3
+    factor: pe_math.Vec3
+    radius: f32
+}
+
+@inline
+fn PanelCapsule.offset(c: PanelCapsule, p: pe_math.Vec3) -> pe_math.Vec3 {
+    let delta = p.sub(c.origin)
+    delta.sub(c.axis.scale(pe_math.f32_clamp(delta.dot(c.factor), 0.0f32, 1.0f32)))
+}
+
+@inline
+fn PanelCapsule.pad(c: PanelCapsule, mut p: pe_math.Vec3, margin: f32) -> bool {
+    let radius = c.radius + margin
+    let d = c.offset(p)
+    if d.length_squared() >= radius * radius { return false }
+    p = p.add(art.vec3_normalize_or(d, pe_math.Vec3.unit_z().neg()).scale(radius).sub(d))
+    true
+}
+
+struct PanelNet {
+    base: Vec<pe_math.Vec3>
+    links: Vec<PanelLink>
+    bounds: Vec<PanelCapsule>
+    pins: u64
+    contacts: u64 = 0u64
+}
+
+fn PanelNet.link(mut net: PanelNet, a: u64, b: u64, type_id: u64, compliance: [f32; 3]) {
+    let length = net.base[b].distance(net.base[a])
+    net.links.push(PanelLink { a, b, length, axial: type_id == 0u64, alpha: compliance[type_id] })
+}
+
+fn PanelNet.new(d: Drape, dt: f32) -> PanelNet fails { pe_plugin.PluginError } {
+    let w = d.cols + 1u64
+    let count = w * (d.rows + 1u64)
+    let net = PanelNet {
+        base: Vec.with_capacity<pe_math.Vec3>(count), links: Vec.with_capacity<PanelLink>(6u64 * count),
+        bounds: [], pins: w,
+    }
+    let (bias, bend) = if d.fabric == "silk" { (0.00014f32, 0.008f32) }
+        else if d.fabric == "linen" { (0.00007f32, 0.003f32) }
+        else if d.fabric == "wool" { (0.00012f32, 0.0014f32) }
+        else { (0.00003f32, 0.00037f32) }
+    let compliance = [0.000001f32 / (dt * dt), bias / (dt * dt), bend / (dt * dt)]
+    for y in 0u64..(d.rows + 1u64) {
+        for x in 0u64..w {
+            let i = net.base.len()
+            net.base.push(d.shape.point(x.to_f32() / d.cols.to_f32(), y.to_f32() / d.rows.to_f32()))
+            if y == 0u64 { continue }
+            net.link(i - w, i, 0u64, compliance)
+            if x > 0u64 {
+                net.link(i - 1u64, i, 0u64, compliance)
+                net.link(i - w - 1u64, i, 1u64, compliance)
+            }
+            if x < d.cols { net.link(i - w + 1u64, i, 1u64, compliance) }
+            if x >= 2u64 { net.link(i - 2u64, i, 2u64, compliance) }
+            if y >= 2u64 { net.link(i - 2u64 * w, i, 2u64, compliance) }
+        }
+    }
+    for support in d.supports {
+        let axis = support.b.sub(support.a)
+        let c = PanelCapsule {
+            origin: support.a, axis, radius: support.radius,
+            factor: axis.div(pe_math.Vec3.splat(pe_math.f32_max(axis.length_squared(), 1e-12f32))),
+        }
+        for i in 0u64..w {
+            if c.offset(net.base[i]).length() < c.radius - 1e-6f32 {
+                fail pe_plugin.refused("invalid_request", "fixed top edge intersects a support. Move the capsule or collar", "{}")
+            }
+        }
+        net.bounds.push(c)
+    }
+    move net
+}
+
+/// Alternate traversal order when projecting axial and diagonal constraints.
+/// This bounds residual stretch before convex cubic interpolation.
+fn PanelNet.straighten(net: PanelNet, mut p: Vec<pe_math.Vec3>) {
+    for pass in 0u64..PANEL_FINISH {
+        for i in 0u64..net.links.len() {
+            let index = if pass % 2u64 == 0u64 { i } else { net.links.len() - 1u64 - i }
+            let link = net.links[index]
+            let distance = link.b - link.a
+            let shear = distance == net.pins - 1u64 || distance == net.pins + 1u64
+            if !link.axial && !shear { continue }
+            let d = p[link.b].sub(p[link.a])
+            let length = d.length()
+            if length < 1e-8f32 { continue }
+            let limit = if link.axial { 0.004f32 } else { 0.092f32 }
+            let desired = pe_math.f32_clamp(length, (1.0f32 - limit) * link.length, (1.0f32 + limit) * link.length)
+            let free = link.a >= net.pins
+            let correction = d.scale((length - desired) / length * if free { 0.63f32 } else { 1.0f32 })
+            if free { p[link.a] = p[link.a].add(correction) }
+            p[link.b] = p[link.b].sub(correction)
+        }
+        for c in net.bounds {
+            let margin = pe_math.f32_min(0.002f32, c.radius * 0.03f32)
+            for i in net.pins..p.len() { let _ = c.pad(mut p[i], margin) }
+        }
+    }
+}
+
+priv fn panel_relax(
+    mut p: Vec<pe_math.Vec3>, pins: u64, mut links: Vec<PanelLink>, bounds: [PanelCapsule],
+) -> u64 {
+    for i in 0u64..links.len() { links[i].lambda = 0.0f32 }
+    let contacts = 0u64
+    let count = links.len()
+    for _ in 0u64..(PANEL_SWEEPS / 2u64) {
+        for i in 0u64..count { links[i].solve(mut p, pins) }
+        for i in 0u64..count { links[count - i - 1u64].solve(mut p, pins) }
+        for c in bounds {
+            for i in pins..p.len() { if c.pad(mut p[i], 0.0f32) { contacts += 1u64 } }
+        }
+    }
+    contacts
+}
+
+@derive(Copy)
+struct PanelMode {
+    anchors: [f32; 3]
+    axes: [f32; 4]
+}
+
+priv fn panel_modes(net: PanelNet, d: Drape) -> Vec<PanelMode> {
+    let modes = Vec.with_capacity<PanelMode>(net.base.len())
+    for i in 0u64..net.base.len() {
+        let u = (i % net.pins).to_f32() / d.cols.to_f32()
+        let v = (i / net.pins).to_f32() / d.rows.to_f32()
+        let a = u * 0.87f32 - v * 1.49f32
+        let b = u * 4.13f32 + v * 2.81f32
+        let anchors = [0.0f32; 3]
+        let ids = [0u64, i % net.pins, net.pins - 1u64]
+        for k in 0u64..3u64 { anchors[k] = net.base[ids[k]].distance(net.base[i]) * 1.003f32 }
+        modes.push(PanelMode { anchors, axes: [std.f32.sin(a), std.f32.cos(a), std.f32.sin(b), std.f32.cos(b)] })
+    }
+    move modes
+}
+
+fn PanelNet.capture(
+    mut net: PanelNet, d: Drape, motion: PanelMotion, steps: u64, dt: f32,
+) -> Vec<Vec<pe_math.Vec3>> fails { pe_plugin.PluginError } {
+    let cycle = steps * motion.samples
+    let total = cycle * 3u64
+    let work = (total * PANEL_SWEEPS + motion.samples * PANEL_FINISH)
+        * (net.links.len() + net.bounds.len() * net.base.len() / 2u64)
+    if work > 55_000_000u64 {
+        fail pe_plugin.refused("invalid_request", "reduce panel segments, motion duration or supports to stay below 55 million solver operations", "{}")
+    }
+    let (damping, recovery) = if d.fabric == "silk" { (4.3f32, 9.0f32) }
+        else if d.fabric == "linen" { (4.8f32, 12.0f32) }
+        else if d.fabric == "wool" { (5.3f32, 18.0f32) }
+        else { (6.2f32, 35.0f32) }
+    let drag = std.f32.exp(-damping * dt)
+    let gravity = pe_math.Vec3.unit_y().neg().scale(motion.gravity)
+    let modes = panel_modes(net, d)
+    let p = net.base.clone()
+    let prev = p.clone()
+    let phases = Vec.with_capacity<Vec<pe_math.Vec3>>(motion.samples)
+    let pins = net.pins
+    for tick in 0u64..total {
+        let phase = 6.283185307179586f32 * ((tick % cycle).to_f32() / cycle.to_f32())
+        let s = std.f32.sin(phase)
+        let c = std.f32.cos(phase)
+        let h = std.f32.sin(phase * 2.0f32)
+        let k = std.f32.cos(phase * 2.0f32)
+        if tick >= total - cycle && tick % steps == 0u64 {
+            let captured = p.clone()
+            net.straighten(mut captured)
+            phases.push(move captured)
+        }
+        for i in pins..p.len() {
+            let axis = modes[i].axes
+            let wave = 0.78f32 * (s * axis[1u64] + c * axis[0u64]) + 0.37f32 * (h * axis[3u64] + k * axis[2u64])
+            let force = gravity.add(motion.wind).add(motion.gust.scale(wave)).add(net.base[i].sub(p[i]).scale(recovery))
+            let old = p[i]
+            p[i] = old.add(old.sub(prev[i]).scale(drag).add(force.scale(dt * dt)))
+            prev[i] = old
+        }
+        for i in pins..p.len() {
+            let ids = [0u64, i % pins, pins - 1u64]
+            for j in 0u64..3u64 {
+                let pin = net.base[ids[j]]
+                let max_len = modes[i].anchors[j]
+                let offset = p[i].sub(pin)
+                let d2 = offset.length_squared()
+                if d2 > max_len * max_len {
+                    offset = offset.div(pe_math.Vec3.splat(std.f32.sqrt(d2))).scale(max_len)
+                }
+                p[i] = pin.add(offset)
+            }
+        }
+        for i in pins..p.len() {
+            if i % pins == 0u64 { continue }
+            let fix = p[i - 1u64].sub(p[i]).sub(net.base[i - 1u64]).add(net.base[i]).scale(0.183f32)
+            p[i] = p[i].add(fix)
+            p[i - 1u64] = p[i - 1u64].sub(fix)
+        }
+        net.contacts += panel_relax(mut p, pins, mut net.links, net.bounds.view_of())
+    }
+    move phases
+}
+
+struct DrapeQuality {
+    pin_error: f32 = 0.0f32
+    stretch: f32 = 0.0f32
+    compression: f32 = 0.0f32
+    gap: f32 = 0.0f32
+    displacement: f32 = 0.0f32
+}
+
+fn DrapeQuality.sample(mut q: DrapeQuality, net: PanelNet, points: [pe_math.Vec3]) fails { pe_plugin.PluginError } {
+    for i in 0u64..points.len() {
+        let p = points[i]
+        if !p.is_finite() || panel_axis(p) >= 64.0f32 {
+            fail pe_plugin.refused("invalid_request", "unbounded drape. Reduce motion or panel size", "{}")
+        }
+        let distance = p.distance(net.base[i])
+        if i < net.pins { q.pin_error = pe_math.f32_max(q.pin_error, distance) }
+        q.displacement = pe_math.f32_max(q.displacement, distance)
+        for c in net.bounds { q.gap = pe_math.f32_max(q.gap, c.radius - c.offset(p).length()) }
+    }
+    for link in net.links {
+        if !link.axial { continue }
+        let ratio = points[link.a].distance(points[link.b]) / link.length
+        q.stretch = pe_math.f32_max(q.stretch, ratio - 1.0f32)
+        q.compression = pe_math.f32_max(q.compression, 1.0f32 - ratio)
+    }
+}
+
+/// Measure the cyclic spline at quarter intervals. Collision-free control
+/// positions alone would miss penetration between adjacent phases.
+fn DrapeQuality.evaluate(mut q: DrapeQuality, net: PanelNet, phases: [Vec<pe_math.Vec3>]) fails { pe_plugin.PluginError } {
+    let n = phases.len()
+    let points = net.base.clone()
+    for i in 0u64..n {
+        let a = (i + n - 1u64) % n
+        let c = (i + 1u64) % n
+        let d = (i + 2u64) % n
+        for sub in 0u64..4u64 {
+            let t = sub.to_f32() * 0.25f32
+            let u = 1.0f32 - t
+            let k0 = u * u * u / 6.0f32
+            let k1 = (4.0f32 - 6.0f32 * t * t + 3.0f32 * t * t * t) / 6.0f32
+            let k2 = (4.0f32 - 6.0f32 * u * u + 3.0f32 * u * u * u) / 6.0f32
+            let k3 = t * t * t / 6.0f32
+            for j in 0u64..points.len() {
+                points[j] = phases[a][j].scale(k0).add(phases[i][j].scale(k1)).add(phases[c][j].scale(k2)).add(phases[d][j].scale(k3))
+            }
+            q.sample(net, points.view_of())?
+        }
+    }
+}
+
+struct SolvedPanel {
+    base: Vec<pe_math.Vec3>
+    phases: Vec<Vec<pe_math.Vec3>>
+    quality: std.json.Value
+}
+
+fn Drape.solve(d: Drape) -> SolvedPanel fails { pe_plugin.PluginError } {
+    let steps = 0u64
+    let dt = 1.0f32 / 90.0f32
+    if d.motion is .Some(m) {
+        steps = std.f32.ceil(90.0f32 * m.seconds / m.samples.to_f32()).to_u64()
+        dt = m.seconds / (m.samples * steps).to_f32()
+    }
+    let net = PanelNet.new(d, dt)?
+    if !net.bounds.is_empty() {
+        for _ in 0u64..8u64 {
+            net.contacts += panel_relax(mut net.base, net.pins, mut net.links, net.bounds.view_of())
+        }
+    }
+    let q = DrapeQuality {}
+    q.sample(net, net.base.view_of())?
+    if q.gap >= 0.0001f32 || q.stretch >= 0.35f32 {
+        fail pe_plugin.refused("invalid_request", "panel cannot settle on the supplied supports. Move a support or reduce its radius", "{}")
+    }
+    let phases: Vec<Vec<pe_math.Vec3>> = []
+    if d.motion is .Some(m) {
+        phases = net.capture(d, m, steps, dt)?
+        q.evaluate(net, phases.view_of())?
+        if q.stretch >= 0.2f32 {
+            let tenths = std.f32.round((q.stretch * 100.0f32) * 10.0f32).to_u64()
+            let whole = tenths / 10u64
+            let decimal = tenths % 10u64
+            fail pe_plugin.refused("invalid_request", "drape stretches by ${whole}.${decimal}%. Reduce acceleration, supports or segment count", "{}")
+        }
+    }
+    let row = std.json.object()
+    row.push("secondsPerStep", report_f32(if steps == 0u64 { 0.0f32 } else { dt }))
+    row.push("steps", j_u64(steps * phases.len() * 3u64))
+    row.push("distanceConstraints", j_u64(net.links.len()))
+    row.push("constraintSweeps", j_u64(PANEL_SWEEPS))
+    row.push("controlSweeps", j_u64(PANEL_FINISH))
+    row.push("pinned", j_u64(net.pins))
+    row.push("contactProjections", j_u64(net.contacts))
+    row.push("solvedPhaseChecks", j_u64(4u64 * phases.len()))
+    row.push("peakStretch", report_f32(q.stretch))
+    row.push("peakCompression", report_f32(q.compression))
+    row.push("peakPinError", report_f32(q.pin_error))
+    row.push("peakSupportPenetration", report_f32(q.gap))
+    row.push("peakDisplacement", report_f32(q.displacement))
+    SolvedPanel { base: move net.base, phases: move phases, quality: row.finish() }
+}
