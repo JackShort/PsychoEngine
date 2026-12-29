@@ -2737,6 +2737,7 @@ pub struct UiScriptRuntime {
     pub view_frame: std.json.Value = std.json.Value.Null
     globals: Option<UiScope> = .None
     transient_game: Option<std.json.Value> = .None
+    transient_pending: bool = false
     frozen_game: bool = false
     frozen_state: bool = false
 }
@@ -2744,6 +2745,7 @@ pub struct UiScriptRuntime {
 pub fn UiScriptRuntime.invalidate(mut rt: UiScriptRuntime) {
     rt.settled = false
     rt.transient_game = .None
+    rt.transient_pending = false
     rt.frozen_game = false
     rt.frozen_state = false
 }
@@ -2837,7 +2839,8 @@ pub fn UiScriptRuntime.eval_view_with<H: DynamicMenuHost>(
     let cmds = Vec.new<std.json.Value>()
     if !rt.active { return (move pieces, move cmds) }
     let .Some(idx) = rt.script.view_idx else { return (move pieces, move cmds) }
-    let temporary = rt.transient_game is .Some(_)
+    let temporary = rt.transient_pending || (rt.transient_game is .Some(_))
+    rt.transient_pending = false
     let game_mut = std.mem.replace(mut rt.transient_game, Option<std.json.Value>.None)
     let state_in = std.mem.replace(mut rt.state, std.json.Value.Null)
     let local_in = if rt.local.is_object() { std.mem.replace(mut rt.local, std.json.Value.Null) } else { interface.j_empty_obj() }
@@ -2933,7 +2936,8 @@ pub fn UiScriptRuntime.eval_handle_with<H: DynamicMenuHost>(
     }
     if !rt.active || !rt.script.has_handle { return Vec.new<std.json.Value>() }
     let .Some(idx) = rt.script.handle_idx else { return Vec.new<std.json.Value>() }
-    let temporary = rt.transient_game is .Some(_)
+    let temporary = rt.transient_pending || (rt.transient_game is .Some(_))
+    rt.transient_pending = false
     let game_mut = std.mem.replace(mut rt.transient_game, Option<std.json.Value>.None)
     let ctx = UiEvalCtx {
         state: rt.state.clone()
@@ -2973,9 +2977,8 @@ pub fn UiScriptRuntime.eval_handle_with<H: DynamicMenuHost>(
     if changed {
         if ctx.game_mut is .Some(gm) {
             rt.transient_game = .Some(move gm)
-        } else if temporary || ctx.game_dirty || ctx.frozen_game || ctx.frozen_state {
-            rt.transient_game = .Some(game_model.clone())
         }
+        rt.transient_pending = true
         rt.frozen_game = ctx.frozen_game
         rt.frozen_state = ctx.frozen_state
         rt.settled = false
