@@ -1,0 +1,433 @@
+/// Comprehensive Verification Suite for Wave W10-G4: Ray-Traced Reflections & Refractions
+/// on Water & Translucency (`rt_translucency.blood`).
+///
+/// Covers:
+/// 1. `@pod @gpu_layout(std430)` struct lockstep (`<= 96 B < 104 B`) against parsed WGSL structs
+///    + all browser/Metal WGSL lints (`find_wgsl_hidden_builtins`, `find_wgsl_unclear_operators`,
+///    `find_wgsl_lost_stores`, balanced delimiters, entry points).
+/// 2. Exact Dielectric Fresnel & Grazing Angle Physics on Water (`theta ~ 5 deg` -> `F ~ 0.02`
+///    underwater seabed refraction; `theta ~ 82-83 deg` -> `F > 0.45` red pillar / sky mirror).
+/// 3. Beer-Lambert Depth Absorption (`exp(-sigma_a * path_len)`): deeper underwater seabed
+///    attenuates red faster than green/blue (realistic ocean color shift) + caustics.
+/// 4. Thick Refractive Glass (`IOR = 1.52`) + Real 3D Prism Total Internal Reflection past
+///    critical angle `arcsin(1/1.52) = 41.14 deg` + 3-wavelength Cauchy RGB Chromatic Dispersion.
+/// 5. Virtual-Parallax Spatiotemporal Denoiser: reduces rough-water reflection variance across
+///    4 frames while preserving crisp 1-pixel mirror edges and exact virtual parallax motion.
+/// 6. Full `RtTranslucencyStage` `pe-gpu-abi` pipeline lifecycle (shared & owned GI-1.0
+///    `RadianceCache`, both compute passes dispatched, command validation, `0` leaked GPU leases).
+namespace pe_render
+
+priv fn rt_test_delims_balanced(text: str) -> bool {
+    let (p, b, s) = (0i32, 0i32, 0i32)
+    for i in 0u64..text.len {
+        let c = text.byte(i)
+        if c == 40u8 { p += 1i32 } else if c == 41u8 { p -= 1i32 }
+        else if c == 123u8 { b += 1i32 } else if c == 125u8 { b -= 1i32 }
+        else if c == 91u8 { s += 1i32 } else if c == 93u8 { s -= 1i32 }
+        if p < 0i32 || b < 0i32 || s < 0i32 { return false }
+    }
+    p == 0i32 && b == 0i32 && s == 0i32
+}
+
+priv fn rt_test_luma(v: pe_math.Vec3) -> f32 {
+    v.x * 0.2126f32 + v.y * 0.7152f32 + v.z * 0.0722f32
+}
+
+priv fn rt_test_variance(vals: [f32]) -> f32 {
+    if vals.is_empty() { return 0.0f32 }
+    let mean = 0.0f32
+    for v in vals { mean += v }
+    mean /= vals.len().to_f32()
+    let acc = 0.0f32
+    for v in vals {
+        let d = v - mean
+        acc += d * d
+    }
+    acc / vals.len().to_f32()
+}
+
+test "rt_translucency: @pod @gpu_layout(std430) struct lockstep (<104B) and WGSL shader lints" {
+    // 1. All GPU structs stay strictly <= 96 B (< 104 B large_copy_struct perf guard).
+    assert std.GpuLayout.gpu_size<RtTranslucencyParamsGpu>() == 96u64
+    assert std.GpuLayout.gpu_size<RtTranslucencyCameraGpu>() == 96u64
+    assert std.GpuLayout.gpu_size<RtTranslucencyReprojGpu>() == 96u64
+    assert std.GpuLayout.gpu_size<RtTranslucencySurfaceGpu>() == 96u64
+    assert std.GpuLayout.gpu_size<RtTranslucencyHitGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<RtTranslucencyHistoryGpu>() == 64u64
+
+    let trace_wgsl = rt_translucency_trace_wgsl()
+    let denoise_wgsl = rt_translucency_denoise_wgsl()
+
+    // 2. Exact byte-size lockstep against WGSL structs parsed directly from shader source.
+    let trace_checks: [(str, u64); 4] = [
+        ("RtTranslucencyParams", 96u64),
+        ("RtTranslucencyCamera", 96u64),
+        ("RtTranslucencySurface", 96u64),
+        ("RtTranslucencyHit", 64u64),
+    ]
+    for (name, want) in trace_checks {
+        let .Some(lay) = wgsl_struct_layout(trace_wgsl, name) else { assert false; return }
+        assert lay.size == want
+    }
+    let denoise_checks: [(str, u64); 2] = [
+        ("RtTranslucencyReproj", 96u64),
+        ("RtTranslucencyHistory", 64u64),
+    ]
+    for (name, want) in denoise_checks {
+        let .Some(lay) = wgsl_struct_layout(denoise_wgsl, name) else { assert false; return }
+        assert lay.size == want
+    }
+
+    // 3. Entry points, balanced delimiters, and ZERO hidden-builtin / unclear-op / lost-store lints!
+    assert trace_wgsl.contains("fn rt_water_translucency_trace(")
+    assert denoise_wgsl.contains("fn rt_translucency_denoise(")
+    assert rt_test_delims_balanced(trace_wgsl)
+    assert find_wgsl_hidden_builtins(trace_wgsl).is_empty()
+    assert find_wgsl_unclear_operators(trace_wgsl).is_empty()
+    assert find_wgsl_lost_stores(trace_wgsl).is_empty()
+    assert rt_test_delims_balanced(denoise_wgsl)
+    assert find_wgsl_hidden_builtins(denoise_wgsl).is_empty()
+    assert find_wgsl_unclear_operators(denoise_wgsl).is_empty()
+    assert find_wgsl_lost_stores(denoise_wgsl).is_empty()
+}
+
+test "rt_translucency: Fresnel grazing angle physics on water (near-normal ~5 deg vs grazing ~82-83 deg)" {
+    let mesh = rt_translucency_build_test_scene()
+    let cfg = RtTranslucencyConfig.default_for(4u32, 1u32)
+    cfg.enable_caustics = true
+    let water_sigma = pe_math.vec3(0.45f32, 0.12f32, 0.05f32)
+    let up = pe_math.Vec3.unit_y()
+
+    // Analytic check: n1=1.0 -> n2=1.333 at 5 deg vs 82/83 deg.
+    let cos5 = std.f32.cos(5.0f32 * (3.14159265f32 / 180.0f32))
+    let cos82 = std.f32.cos(82.0f32 * (3.14159265f32 / 180.0f32))
+    let cos83 = std.f32.cos(83.0f32 * (3.14159265f32 / 180.0f32))
+    let fr5 = rt_fresnel_dielectric_cpu(cos5, 1.0f32, RT_WATER_IOR)
+    let fr82 = rt_fresnel_dielectric_cpu(cos82, 1.0f32, RT_WATER_IOR)
+    let fr83 = rt_fresnel_dielectric_cpu(cos83, 1.0f32, RT_WATER_IOR)
+    assert !fr5.tir && std.f32.abs(fr5.f_exact - 0.0204f32) < 0.002f32
+    assert !fr82.tir && fr82.f_schlick > 0.45f32 && fr82.f_exact > 0.42f32
+    assert !fr83.tir && fr83.f_exact > 0.45f32 && fr83.f_exact < 0.52f32
+
+    // Scene trace A: Near-normal incidence (`theta = 5 deg`) looking down onto water at (0, 0, 0)
+    // above shallow yellow seabed (y = -1.0).
+    let (sn5, cs5) = pe_math.libm_sin_cos_f32(5.0f32 * (3.14159265f32 / 180.0f32))
+    let cam_normal = pe_math.vec3(0.0f32, 2.0f32 * cs5, 2.0f32 * sn5)
+    let surf_normal = RtTranslucencySurfaceGpu.water(
+        pe_math.Vec3.zero(), cam_normal, up, up, 0.005f32, RT_WATER_IOR, water_sigma, false, 1u32,
+    )
+    let hit_normal = rt_trace_surface_cpu(mesh.rows.view_of(), 0u32, mesh.tree, surf_normal, cam_normal, 0.0f32, cfg, 0u32, 0u32, 0u32)
+    let hn_refl = std.simd.f32x4.to_array(hit_normal.refl_rad_dist)
+    let hn_refr = std.simd.f32x4.to_array(hit_normal.refr_rad_path)
+    let hn_out = std.simd.f32x4.to_array(hit_normal.combined_fresnel)
+    let hn_flags = std.simd.u32x4.to_array(hit_normal.flags_diag)
+    assert (hn_flags[0u64] & RT_HIT_VALID) != 0u32
+    assert (hn_flags[0u64] & RT_HIT_REFR_SCENE) != 0u32
+    assert (hn_flags[0u64] & RT_HIT_TIR) == 0u32
+    // Fresnel F ~ 0.02 at 5 deg -> dominated by underwater yellow seabed refraction!
+    assert std.f32.abs(hn_out[3u64] - 0.0204f32) < 0.003f32
+    assert std.f32.abs(hn_refr[3u64] - 1.0f32) < 0.05f32
+    assert hn_refr[0u64] > 0.7f32 && hn_refr[1u64] > 0.9f32 && hn_refr[1u64] > hn_refr[2u64] * 2.0f32
+    // Energy conservation check: L_out == F * L_refl + (1 - F) * L_refr
+    for c in 0u64..3u64 {
+        let want = hn_out[3u64] * hn_refl[c] + (1.0f32 - hn_out[3u64]) * hn_refr[c]
+        assert std.f32.abs(hn_out[c] - want) < 1.0e-4f32
+    }
+
+    // Scene trace B: Grazing incidence (`theta = 83 deg`, ~82 deg) looking across water at (0, 0, 0)
+    // toward the Red Pillar at z = -9.0 (height 8 m, catches reflected ray at y ~ 1.1 m!).
+    let (sn83, cs83) = pe_math.libm_sin_cos_f32(83.0f32 * (3.14159265f32 / 180.0f32))
+    let cam_grazing = pe_math.vec3(0.0f32, 3.0f32 * cs83, 3.0f32 * sn83)
+    let surf_grazing = RtTranslucencySurfaceGpu.water(
+        pe_math.Vec3.zero(), cam_grazing, up, up, 0.005f32, RT_WATER_IOR, water_sigma, false, 1u32,
+    )
+    let hit_grazing = rt_trace_surface_cpu(mesh.rows.view_of(), 0u32, mesh.tree, surf_grazing, cam_grazing, 0.0f32, cfg, 1u32, 0u32, 0u32)
+    let hg_refl = std.simd.f32x4.to_array(hit_grazing.refl_rad_dist)
+    let hg_out = std.simd.f32x4.to_array(hit_grazing.combined_fresnel)
+    let hg_flags = std.simd.u32x4.to_array(hit_grazing.flags_diag)
+    assert (hg_flags[0u64] & RT_HIT_REFL_SCENE) != 0u32
+    assert hg_out[3u64] > 0.45f32
+    // Reflection hits the bright Red Pillar at distance ~9.07 m -> strongly red-dominated reflection!
+    assert std.f32.abs(hg_refl[3u64] - 9.07f32) < 0.25f32
+    assert hg_refl[0u64] > 2.0f32 && hg_refl[0u64] > hg_refl[1u64] * 10.0f32 && hg_refl[0u64] > hg_refl[2u64] * 10.0f32
+    // Combined grazing radiance is red-dominated compared to near-normal yellow-green underwater view!
+    assert hg_out[0u64] > hg_out[1u64] && hg_out[0u64] > hn_out[0u64]
+}
+
+test "rt_translucency: Beer-Lambert depth absorption shifts deeper water from warm yellow to blue-green" {
+    let mesh = rt_translucency_build_test_scene()
+    let cfg = RtTranslucencyConfig.default_for(2u32, 1u32)
+    cfg.enable_caustics = false // isolate pure Beer-Lambert spectral attenuation
+    let sigma = pe_math.vec3(0.45f32, 0.12f32, 0.05f32)
+    let up = pe_math.Vec3.unit_y()
+
+    // Shallow yellow seabed at x=0, y=-1.0 (path ~ 1.0 m)
+    let cam_sh = pe_math.vec3(0.0f32, 2.5f32, 0.1f32)
+    let surf_sh = RtTranslucencySurfaceGpu.water(pe_math.vec3(0.0f32, 0.0f32, 0.0f32), cam_sh, up, up, 0.005f32, RT_WATER_IOR, sigma, false, 1u32)
+    let hit_sh = rt_trace_surface_cpu(mesh.rows.view_of(), 0u32, mesh.tree, surf_sh, cam_sh, 0.0f32, cfg, 0u32, 0u32, 0u32)
+
+    // Deep yellow seabed at x=8.0, y=-6.0 (path ~ 6.0 m)
+    let cam_dp = pe_math.vec3(8.0f32, 2.5f32, 0.1f32)
+    let surf_dp = RtTranslucencySurfaceGpu.water(pe_math.vec3(8.0f32, 0.0f32, 0.0f32), cam_dp, up, up, 0.005f32, RT_WATER_IOR, sigma, false, 1u32)
+    let hit_dp = rt_trace_surface_cpu(mesh.rows.view_of(), 0u32, mesh.tree, surf_dp, cam_dp, 0.0f32, cfg, 1u32, 0u32, 0u32)
+
+    let sh_r = std.simd.f32x4.to_array(hit_sh.refr_rad_path)
+    let dp_r = std.simd.f32x4.to_array(hit_dp.refr_rad_path)
+    assert sh_r[3u64] > 0.9f32 && sh_r[3u64] < 1.15f32
+    assert dp_r[3u64] > 5.8f32 && dp_r[3u64] < 6.25f32
+
+    // Per-channel retention ratios (deep / shallow) must match exp(-sigma_c * (d_deep - d_shallow))!
+    let ratio_r = dp_r[0u64] / sh_r[0u64]
+    let ratio_g = dp_r[1u64] / sh_r[1u64]
+    let ratio_b = dp_r[2u64] / sh_r[2u64]
+    let delta_d = dp_r[3u64] - sh_r[3u64]
+    let exp_beer = rt_beer_lambert_cpu(sigma, delta_d)
+    assert std.f32.abs(ratio_r - exp_beer.x) < 0.01f32
+    assert std.f32.abs(ratio_g - exp_beer.y) < 0.01f32
+    assert std.f32.abs(ratio_b - exp_beer.z) < 0.01f32
+    // Red attenuates dramatically faster than green and blue!
+    assert ratio_r < 0.15f32 && ratio_g > 0.45f32 && ratio_b > 0.70f32
+    assert ratio_b > ratio_g && ratio_g > ratio_r * 4.0f32
+}
+
+test "rt_translucency: thick glass prism (IOR=1.52) Cauchy chromatic dispersion and Total Internal Reflection" {
+    let mesh = rt_translucency_build_test_scene()
+    let cfg = RtTranslucencyConfig.default_for(4u32, 1u32)
+    cfg.max_bounces = 3u32
+    cfg.delta_ior = 0.04f32
+    let glass_sigma = pe_math.vec3(0.02f32, 0.01f32, 0.01f32)
+    let white = pe_math.Vec3.one()
+
+    // 1. Analytic critical angle check for glass (IOR = 1.52 -> theta_c = arcsin(1/1.52) = 41.139 deg).
+    let fr_below = rt_fresnel_dielectric_cpu(std.f32.cos(38.0f32 * (3.14159265f32 / 180.0f32)), RT_GLASS_IOR, 1.0f32)
+    let fr_above = rt_fresnel_dielectric_cpu(std.f32.cos(43.0f32 * (3.14159265f32 / 180.0f32)), RT_GLASS_IOR, 1.0f32)
+    assert !fr_below.tir && fr_below.f_exact < 0.25f32
+    assert fr_above.tir && fr_above.f_exact == 1.0f32
+
+    // 2. Steep-angle 45° incidence on 10° thick glass wedge prism (`z = -4.5`):
+    //    Compare dispersion OFF (monochromatic green band) vs dispersion ON (distinct R/G/B bands!).
+    let p_disp = pe_math.vec3(0.0f32, 3.0f32, -4.5f32)
+    let cam_disp = pe_math.vec3(-2.0f32, 3.0f32, -2.5f32) // inc = normalize(+0.7071, 0, -0.7071) -> 45° steep incidence!
+    let n_front = pe_math.vec3(0.0f32, 0.0f32, 1.0f32)
+
+    let surf_mono = RtTranslucencySurfaceGpu.thick_glass(
+        p_disp, cam_disp, n_front, n_front, 0.005f32, RT_GLASS_IOR, 0.8f32, glass_sigma, white, false, 0.04f32, 3u32, 2u32,
+    )
+    let surf_disp = RtTranslucencySurfaceGpu.thick_glass(
+        p_disp, cam_disp, n_front, n_front, 0.005f32, RT_GLASS_IOR, 0.8f32, glass_sigma, white, true, 0.04f32, 3u32, 2u32,
+    )
+    let hit_mono = rt_trace_surface_cpu(mesh.rows.view_of(), 0u32, mesh.tree, surf_mono, cam_disp, 0.0f32, cfg, 0u32, 0u32, 0u32)
+    let hit_disp = rt_trace_surface_cpu(mesh.rows.view_of(), 0u32, mesh.tree, surf_disp, cam_disp, 0.0f32, cfg, 1u32, 0u32, 0u32)
+
+    let hm_r = std.simd.f32x4.to_array(hit_mono.refr_rad_path)
+    let hd_r = std.simd.f32x4.to_array(hit_disp.refr_rad_path)
+    let hd_fl = std.simd.u32x4.to_array(hit_disp.flags_diag)
+    assert (hd_fl[0u64] & RT_HIT_DISPERSED) != 0u32
+    assert (hd_fl[0u64] & RT_HIT_REFR_SCENE) != 0u32
+    assert (hd_fl[0u64] & RT_HIT_TIR) == 0u32
+    // Monochromatic (IOR=1.52) hits ONLY the green band (G >> R, B);
+    // Dispersive (n_R=1.48, n_G=1.52, n_B=1.56) hits ALL THREE spectral bands distinctly!
+    assert hm_r[1u64] > 2.5f32 && hm_r[0u64] < 0.4f32 && hm_r[2u64] < 0.4f32
+    assert hd_r[0u64] > 2.5f32 && hd_r[1u64] > 2.5f32 && hd_r[2u64] > 2.5f32
+    assert hd_r[0u64] > hm_r[0u64] * 5.0f32 && hd_r[2u64] > hm_r[2u64] * 5.0f32
+
+    // 3. Real 3D Total Internal Reflection inside the 45°-45°-90° right-angle glass prism (`z = 4.5`):
+    //    Ray enters front face straight along (0, 0, -1), hits 45° hypotenuse (> 41.14° critical angle!),
+    //    undergoes 100% TIR to (-1, 0, 0), exits side face at x = -1.0, and hits the bright GREEN pillar!
+    let p_tir = pe_math.vec3(0.0f32, 3.0f32, 4.5f32)
+    let cam_tir = pe_math.vec3(0.0f32, 3.0f32, 7.0f32)
+    let surf_tir = RtTranslucencySurfaceGpu.thick_glass(
+        p_tir, cam_tir, n_front, n_front, 0.005f32, RT_GLASS_IOR, 1.0f32, glass_sigma, white, false, 0.0f32, 3u32, 3u32,
+    )
+    let hit_tir = rt_trace_surface_cpu(mesh.rows.view_of(), 0u32, mesh.tree, surf_tir, cam_tir, 0.0f32, cfg, 2u32, 0u32, 0u32)
+    let ht_r = std.simd.f32x4.to_array(hit_tir.refr_rad_path)
+    let ht_fl = std.simd.u32x4.to_array(hit_tir.flags_diag)
+    assert (ht_fl[0u64] & RT_HIT_TIR) != 0u32
+    assert (ht_fl[0u64] & RT_HIT_REFR_SCENE) != 0u32
+    assert ht_fl[1u64] >= 2u32 // at least 2 internal segments (entry -> TIR bounce -> side exit!)
+    assert std.f32.abs(ht_r[3u64] - 2.0f32) < 0.05f32 // 1.0 m to hypotenuse + 1.0 m to side exit
+    // Redirected 90° ray hits the bright Green Pillar -> strongly green!
+    assert ht_r[1u64] > 2.0f32 && ht_r[1u64] > ht_r[0u64] * 8.0f32 && ht_r[1u64] > ht_r[2u64] * 8.0f32
+
+    // 4. Thin glass pane (`RT_SURF_THIN_GLASS`) looking straight at Red Pillar at y = 1.0:
+    //    exact normal-incidence Fresnel F0 = ((1.52-1)/(1.52+1))^2 = 0.04258 and red transmission!
+    let surf_thin = RtTranslucencySurfaceGpu.thin_glass(
+        pe_math.vec3(0.0f32, 1.0f32, -2.0f32), pe_math.vec3(0.0f32, 1.0f32, 2.0f32),
+        n_front, 0.005f32, RT_GLASS_IOR, 0.02f32, pe_math.vec3(0.05f32, 0.02f32, 0.01f32), white, 4u32,
+    )
+    let hit_thin = rt_trace_surface_cpu(mesh.rows.view_of(), 0u32, mesh.tree, surf_thin, pe_math.vec3(0.0f32, 1.0f32, 2.0f32), 0.0f32, cfg, 3u32, 0u32, 0u32)
+    let hth_r = std.simd.f32x4.to_array(hit_thin.refr_rad_path)
+    let hth_o = std.simd.f32x4.to_array(hit_thin.combined_fresnel)
+    assert std.f32.abs(hth_o[3u64] - 0.04258f32) < 0.002f32
+    assert hth_r[0u64] > 2.0f32 && hth_r[0u64] > hth_r[1u64] * 10.0f32
+}
+
+test "rt_translucency: virtual-parallax spatiotemporal denoiser cuts rough-water variance across 4 frames while preserving crisp mirror edges" {
+    let mesh = rt_translucency_build_test_scene()
+    let (w, h) = (16u32, 16u32)
+    let cfg = RtTranslucencyConfig.default_for(w, h)
+    cfg.enable_caustics = false
+    let water_sigma = pe_math.vec3(0.45f32, 0.12f32, 0.05f32)
+    let up = pe_math.Vec3.unit_y()
+
+    // Camera looking at grazing angle across water toward Red Pillar + bright blue sky!
+    let lens = Lens {
+        eye: pe_math.vec3(0.0f32, 1.35f32, 6.5f32)
+        target: pe_math.vec3(0.0f32, 0.0f32, -2.5f32)
+        near: 0.1f32, far: 200.0f32, width: w, height: h, fov: 48.0f32
+    }
+    let sight = lens.sight()
+    let inv_clip = sight.inverse
+
+    // Build 16x16 water surface grid:
+    // - Left half (x < 8): choppy rough water (`roughness = 0.28`, material_id = 1) with stochastic GGX VNDF noise!
+    // - Right half (x >= 8): mirror-smooth water (`roughness = 0.005`, material_id = 2) straddling the crisp
+    //   1-pixel boundary between the Red Pillar (x < 2.2) and bright azure Sky (x > 2.2)!
+    let surfaces = Vec.with_capacity<RtTranslucencySurfaceGpu>((w * h).to_u64())
+    for py in 0u32..h {
+        let v = (py.to_f32() + 0.5f32) / h.to_f32()
+        let ndc_y = 1.0f32 - 2.0f32 * v
+        for px in 0u32..w {
+            let u = (px.to_f32() + 0.5f32) / w.to_f32()
+            let ndc_x = 2.0f32 * u - 1.0f32
+            let far_p = inv_clip.mul_vec4(pe_math.vec4(ndc_x, ndc_y, 0.0f32, 1.0f32))
+            let near_p = inv_clip.mul_vec4(pe_math.vec4(ndc_x, ndc_y, 1.0f32, 1.0f32))
+            let wp_far = pe_math.vec3(far_p.x / far_p.w, far_p.y / far_p.w, far_p.z / far_p.w)
+            let wp_near = pe_math.vec3(near_p.x / near_p.w, near_p.y / near_p.w, near_p.z / near_p.w)
+            let ray = wp_far.sub(wp_near).normalize_or_zero()
+            let t_plane = -lens.eye.y / pe_math.f32_min(ray.y, -0.02f32)
+            let hit_w = lens.eye.add(ray.scale(pe_math.f32_clamp(t_plane, 1.0f32, 40.0f32)))
+            let p_surf = pe_math.vec3(hit_w.x, 0.0f32, hit_w.z)
+            let is_rough = px < 8u32
+            surfaces.push(RtTranslucencySurfaceGpu.water(
+                p_surf, lens.eye, up, up,
+                if is_rough { 0.28f32 } else { 0.005f32 },
+                RT_WATER_IOR, water_sigma, false,
+                if is_rough { 1u32 } else { 2u32 },
+            ))
+        }
+    }
+
+    // Run 4 consecutive frames (Pass 1 trace + Pass 2 virtual-parallax spatiotemporal denoise).
+    let hist_prev = Vec.filled<RtTranslucencyHistoryGpu>((w * h).to_u64(), RtTranslucencyHistoryGpu.zero())
+    let raw_var_f0 = 0.0f32
+    let den_var_f3 = 0.0f32
+    let raw_edge_max = 0.0f32
+    let den_edge_max = 0.0f32
+
+    for f in 0u32..4u32 {
+        let hits = Vec.with_capacity<RtTranslucencyHitGpu>((w * h).to_u64())
+        for py in 0u32..h {
+            for px in 0u32..w {
+                let idx = (py * w + px).to_u64()
+                hits.push(rt_trace_surface_cpu(mesh.rows.view_of(), 0u32, mesh.tree, surfaces[idx], lens.eye, 0.0f32, cfg, px, py, f))
+            }
+        }
+        let (next_hist, _) = rt_denoise_frame_cpu(
+            surfaces.view_of(), hits.view_of(), hist_prev.view_of(),
+            lens.eye, sight.clip, cfg, f, f == 0u32, 1u32,
+        )
+
+        if f == 0u32 {
+            // Measure raw single-frame rough-water reflection variance in interior left-half pixels.
+            let raw_lumas = Vec.new<f32>()
+            for py in 4u32..12u32 {
+                for px in 1u32..7u32 {
+                    let hr = std.simd.f32x4.to_array(hits[(py * w + px).to_u64()].refl_rad_dist)
+                    raw_lumas.push(rt_test_luma(pe_math.vec3(hr[0u64], hr[1u64], hr[2u64])))
+                }
+            }
+            raw_var_f0 = rt_test_variance(raw_lumas.view_of())
+        }
+        if f == 3u32 {
+            let den_lumas = Vec.new<f32>()
+            for py in 4u32..12u32 {
+                for px in 1u32..7u32 {
+                    let dr = std.simd.f32x4.to_array(next_hist[(py * w + px).to_u64()].refl_rad_dist)
+                    den_lumas.push(rt_test_luma(pe_math.vec3(dr[0u64], dr[1u64], dr[2u64])))
+                }
+            }
+            den_var_f3 = rt_test_variance(den_lumas.view_of())
+
+            // Measure crisp 1-pixel mirror edge preservation on the right half (x in 8..15).
+            for py in 4u32..12u32 {
+                for px in 8u32..15u32 {
+                    let i0 = (py * w + px).to_u64()
+                    let i1 = (py * w + px + 1u32).to_u64()
+                    let r0 = std.simd.f32x4.to_array(hits[i0].refl_rad_dist)
+                    let r1 = std.simd.f32x4.to_array(hits[i1].refl_rad_dist)
+                    let d0 = std.simd.f32x4.to_array(next_hist[i0].refl_rad_dist)
+                    let d1 = std.simd.f32x4.to_array(next_hist[i1].refl_rad_dist)
+                    let raw_diff = std.f32.abs(r0[0u64] - r1[0u64]) + std.f32.abs(r0[2u64] - r1[2u64])
+                    let den_diff = std.f32.abs(d0[0u64] - d1[0u64]) + std.f32.abs(d0[2u64] - d1[2u64])
+                    if raw_diff > raw_edge_max { raw_edge_max = raw_diff }
+                    if den_diff > den_edge_max { den_edge_max = den_diff }
+                }
+            }
+        }
+        hist_prev = move next_hist
+    }
+
+    assert raw_var_f0 > 0.01f32
+    assert den_var_f3 < raw_var_f0 * 0.40f32 // >60% rough-water reflection variance reduction across 4 frames!
+    assert raw_edge_max > 0.5f32
+    assert den_edge_max >= raw_edge_max * 0.98f32 // crisp mirror edge preserved with ZERO smear!
+
+    // Also verify virtual reflection parallax shifts differently from naive surface motion when camera moves!
+    let prev_lens = lens
+    prev_lens.eye = lens.eye.add(pe_math.vec3(-0.35f32, 0.0f32, 0.0f32))
+    let p_mid = pe_math.vec3(0.0f32, 0.0f32, -2.5f32)
+    let .Some(uv_surf) = rt_virtual_reflection_uv_cpu(prev_lens.sight().clip, lens.eye, p_mid, 0.0f32) else { assert false; return }
+    let .Some(uv_virt) = rt_virtual_reflection_uv_cpu(prev_lens.sight().clip, lens.eye, p_mid, 9.0f32) else { assert false; return }
+    assert std.f32.abs(uv_virt.x - uv_surf.x) > 0.008f32
+}
+
+test "rt_translucency: RtTranslucencyStage pe-gpu-abi lifecycle, shared RadianceCache, and 0 leaked GPU leases" {
+    let k = Keeper.new(64u32, 64u32, 256u64 << 20u64)
+    assert k.dev.leases.live_count() == 0u64
+
+    let mesh = rt_translucency_build_test_scene()
+    let cfg = RtTranslucencyConfig.default_for(16u32, 16u32)
+
+    // 1. Owned RadianceCache stage: upload BVH + surfaces, run 4 frames (8 compute dispatches), then tear down cleanly!
+    let stage = RtTranslucencyStage.new(mut k, cfg, mesh.rows.len() + 16u64, .None)?
+    assert stage.rc_owned && stage.bytes() > 0u64
+    stage.upload_scene_rows(mut k.dev, mesh.rows.view_of(), 0u32, mesh.tree)?
+    let surfs = Vec.filled<RtTranslucencySurfaceGpu>(256u64, RtTranslucencySurfaceGpu.empty())
+    stage.upload_surfaces(mut k.dev, surfs.view_of())?
+
+    let lens = Lens { eye: pe_math.vec3(0.0f32, 2.0f32, 5.0f32), target: pe_math.Vec3.zero(), near: 0.1f32, far: 100.0f32, width: 16u32, height: 16u32 }
+    let cam = RtTranslucencyCameraGpu.from_lens(lens, 0.0f32, cfg.sun_dir)
+    let reproj = RtTranslucencyReprojGpu.from_prev_lens(lens, cfg)
+
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    for f in 0u32..4u32 {
+        stage.record_frame(mut k.dev, mut enc, cam, reproj, f == 0u32, 1u32)?
+    }
+    assert stage.frame_index == 4u32
+    assert enc.stream.compute_dispatches == 8u32 // 4 frames x (Pass 1 trace + Pass 2 denoise)
+    let f0 = k.submit(enc)?
+    assert k.dev.complete_fence(f0)
+    assert pe_gpu_abi.validate_command_words(k.dev.stream.cmds.view_of()) is .Some(_)
+
+    stage.leave(mut k)
+    let f1 = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f1)
+    assert k.dev.leases.live_count() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
+    assert k.total() == 0u64
+
+    // 2. Shared external GI-1.0 RadianceCache stage: zero duplicate RC allocation & 0 leaked leases!
+    let rc = RadianceCache.new(mut k, RadianceCacheConfig.compact())?
+    let rc_bytes_only = k.total()
+    let stage_sh = RtTranslucencyStage.new(mut k, cfg, mesh.rows.len() + 16u64, .Some(rc.buffer))?
+    assert !stage_sh.rc_owned
+    assert k.total() == rc_bytes_only + stage_sh.bytes()
+    stage_sh.leave(mut k)
+    rc.leave(mut k)
+    let f2 = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f2)
+    assert k.dev.leases.live_count() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
+    assert k.total() == 0u64
+}
