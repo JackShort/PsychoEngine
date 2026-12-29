@@ -59,6 +59,12 @@ SURFACE_SHIM = {
     "windows": "surface_win32.cpp",
 }
 
+RT_SHIM = {
+    "macos": "rt_apple.mm",
+    "linux": "rt_linux.cpp",
+    "windows": "rt_win32.cpp",
+}
+
 SOURCE = ROOT / "ffi/wgpu/dawn"
 OUTPUT_DIR = ROOT / "ffi/wgpu/lib"
 
@@ -78,15 +84,18 @@ def platform_family(target):
 
 def sources_for(target, source=SOURCE):
     family = platform_family(target)
-    if family not in SURFACE_SHIM:
+    if family not in SURFACE_SHIM or family not in RT_SHIM:
         raise ValueError(f"Unsupported WebGPU target platform: {target}")
-    shared = sorted(p for p in source.glob("*.cpp") if not p.name.startswith("surface_"))
+    shared = sorted(p for p in source.glob("*.cpp") if not p.name.startswith(("surface_", "rt_")))
     if not shared:
         raise ValueError(f"No shared Dawn C++ sources found in {source}")
     shim = source / SURFACE_SHIM[family]
     if not shim.is_file():
         raise ValueError(f"Missing platform surface shim: {shim}")
-    return [*shared, shim]
+    rt_shim = source / RT_SHIM[family]
+    if not rt_shim.is_file():
+        raise ValueError(f"Missing platform RT shim: {rt_shim}")
+    return [*shared, shim, rt_shim]
 
 
 def platform_headers(includes, source=SOURCE):

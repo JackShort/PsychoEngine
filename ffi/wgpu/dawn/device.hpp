@@ -130,6 +130,57 @@ struct BlasPartDesc {
     U opaque = 1;
 };
 
+struct RtTriangle {
+    float v0[3]{};
+    float v1[3]{};
+    float v2[3]{};
+    U partIndex = 0;
+    U primitiveIndex = 0;
+    U opaque = 1;
+};
+
+struct RtBvhNode {
+    float minX = 0.f, minY = 0.f, minZ = 0.f;
+    U leftFirst = 0;
+    float maxX = 0.f, maxY = 0.f, maxZ = 0.f;
+    U triCount = 0;
+};
+
+struct RtPartData {
+    const uint8_t *vertexBytes = nullptr;
+    size_t vertexByteSize = 0;
+    U vertexFormat = 16u;
+    U vertexStride = 12u;
+    U vertexCount = 0;
+    const uint32_t *indices = nullptr;
+    U indexCount = 0;
+    U opaque = 1u;
+};
+
+struct RtRayInput {
+    float ox, oy, oz, tmin;
+    float dx, dy, dz, tmax;
+    U mask;
+    U flags;
+    U pad0, pad1;
+};
+static_assert(sizeof(RtRayInput) == 48);
+
+struct RtRayHit {
+    float t;
+    float u;
+    float v;
+    U hit;
+    U instanceIndex;
+    U instanceCustom;
+    U primitiveIndex;
+    U geometryIndex;
+    U frontFacing;
+    U backend;
+    U pad0, pad1;
+};
+static_assert(sizeof(RtRayHit) == 48);
+
 struct BlasResource {
     U id = 0;
     U flags = 0;
@@ -138,6 +189,15 @@ struct BlasResource {
     U buildCount = 0;
     U refitCount = 0;
     bool built = false;
+    std::shared_ptr<void> nativeRt;
+    Q nativeHandle = 0;
+    U hwrtBackend = 0;
+    U triangleCount = 0;
+    bool hwrtActive = false;
+    float aabbMin[3]{0.f, 0.f, 0.f};
+    float aabbMax[3]{0.f, 0.f, 0.f};
+    std::vector<RtTriangle> triangles;
+    std::vector<RtBvhNode> bvhNodes;
 };
 
 struct TlasSlot {
@@ -158,6 +218,13 @@ struct TlasResource {
     bool built = false;
     std::vector<TlasSlot> slots;
     Buffer tlasBuffer;
+    std::shared_ptr<void> nativeRt;
+    Q nativeHandle = 0;
+    U hwrtBackend = 0;
+    U totalTriangles = 0;
+    bool hwrtActive = false;
+    float aabbMin[3]{0.f, 0.f, 0.f};
+    float aabbMax[3]{0.f, 0.f, 0.f};
 };
 
 using Resource = std::variant<std::monostate, Buffer, Texture, TextureView, Sampler, ShaderModule,
@@ -214,6 +281,8 @@ struct Context {
     Sampler upscaleLinearSampler;
     ComputePipeline rtBlasAabbPipe;
     ComputePipeline rtTlasFoldPipe;
+    ComputePipeline rtCopyBufPipe;
+    std::shared_ptr<void> nativeRt;
     U nextFrame = 0;
     bool detailed = false;
     Q nextList = 1;
@@ -393,6 +462,20 @@ bool createNativeUpscaler(Context &c, UpscalerResource &u, std::string &error);
 int dispatchNativeUpscaler(Job &j, UpscalerResource &u, const Texture &colorTex, const Texture &depthTex,
                            const Texture &motionTex, const Texture &exposureTex, const Texture &outputTex,
                            float jitterX, float jitterY, bool reset, float sharpness);
+struct RtCapabilities {
+    U supported = 0;
+    U backend = 0; // 1=Metal HWRT, 2=D3D12 DXR 1.1, 3=Vulkan KHR
+    U maxInstances = 0;
+    U supportsRefit = 0;
+};
+RtCapabilities queryHardwareRt(Context &c);
+bool buildNativeBlas(Context &c, BlasResource &blas, const std::vector<RtPartData> &parts, bool refit,
+                     std::string &error);
+bool buildNativeTlas(Context &c, TlasResource &tlas, U used,
+                     const std::vector<std::shared_ptr<BlasResource>> &uniqueBlas,
+                     const std::vector<U> &slotBlasIdx, bool refit, std::string &error);
+bool traceHardwareRays(Context &c, const TlasResource &tlas, const RtRayInput *rays, RtRayHit *hits,
+                       U rayCount, std::string &error);
 } // namespace platform
 
 std::shared_ptr<Context> find(Q id);
