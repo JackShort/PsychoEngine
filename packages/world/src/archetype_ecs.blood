@@ -2149,3 +2149,195 @@ pub fn ArchetypeWorld.digest_hex(w: ArchetypeWorld) -> str {
     let snap = w.snapshot_bytes()
     pe_codec.digest(snap.view_of())
 }
+
+// ============================================================================
+// Standard Runtime Component IDs, Default Parallel Schedule, Shift & Streaming Digest
+// ============================================================================
+
+/// Standard built-in SoA component IDs registered by `ArchetypeWorld.new_standard()` /
+/// `Arcade.enable_archetype_ecs()`.
+pub const ECS_COMP_POSITION: u32 = 0u32
+pub const ECS_COMP_VELOCITY: u32 = 1u32
+pub const ECS_COMP_ACCEL: u32 = 2u32
+pub const ECS_COMP_HEALTH: u32 = 3u32
+pub const ECS_COMP_BOUNDS: u32 = 4u32
+pub const ECS_COMP_STATIC_TAG: u32 = 5u32
+
+/// Canonical mask for moving entities (`Position + Velocity + Bounds`).
+@deterministic
+pub fn ecs_mask_mover() -> ComponentMask {
+    ComponentMask.empty().with(ECS_COMP_POSITION).with(ECS_COMP_VELOCITY).with(ECS_COMP_BOUNDS)
+}
+
+/// Canonical mask for full dynamic Mass-Entity actors (`Position + Velocity + Accel + Health + Bounds`).
+@deterministic
+pub fn ecs_mask_dynamic() -> ComponentMask {
+    ComponentMask.empty()
+        .with(ECS_COMP_POSITION)
+        .with(ECS_COMP_VELOCITY)
+        .with(ECS_COMP_ACCEL)
+        .with(ECS_COMP_HEALTH)
+        .with(ECS_COMP_BOUNDS)
+}
+
+/// Creates an `ArchetypeWorld` pre-registered with the 6 standard SoA components
+/// (`Position`, `Velocity`, `Accel`, `Health`, `Bounds`, `Static`).
+pub fn ArchetypeWorld.new_standard() -> ArchetypeWorld {
+    let w = ArchetypeWorld.new()
+    let _ = try w.register_vec4_component("Position")
+    let _ = try w.register_vec4_component("Velocity")
+    let _ = try w.register_vec4_component("Accel")
+    let _ = try w.register_vec4_component("Health")
+    let _ = try w.register_vec4_component("Bounds")
+    let _ = try w.register_component("Static", 0u32, 1u32)
+    move w
+}
+
+/// Builds and compiles the default 3-wave static-disjoint deterministic `SystemSchedule`
+/// matching `ArchetypeWorld.new_standard()` (`1T == 2T == 4T` bit-exact via `SimPool`).
+pub fn SystemSchedule.default_standard() -> SystemSchedule {
+    let sched = SystemSchedule.new()
+    // Wave 0 (parallel disjoint): IntegrateAccelClamp + RegenHealth
+    let _ = sched.add_system(
+        ComponentMask.single(ECS_COMP_ACCEL),
+        ComponentMask.single(ECS_COMP_VELOCITY),
+        ArchetypeFilter.new(
+            ComponentMask.empty().with(ECS_COMP_VELOCITY).with(ECS_COMP_ACCEL),
+            ComponentMask.single(ECS_COMP_STATIC_TAG),
+        ),
+        .IntegrateAccelClamp {
+            vel_comp: ECS_COMP_VELOCITY
+            accel_comp: ECS_COMP_ACCEL
+            max_speed: 64.0f32
+        },
+        ECS_DEFAULT_CHUNK_ROWS,
+    )
+    let _ = sched.add_system(
+        ComponentMask.empty(),
+        ComponentMask.single(ECS_COMP_HEALTH),
+        ArchetypeFilter.new(ComponentMask.single(ECS_COMP_HEALTH), ComponentMask.empty()),
+        .RegenHealth { health_comp: ECS_COMP_HEALTH },
+        ECS_DEFAULT_CHUNK_ROWS,
+    )
+    // Wave 1: Integrate Position += Velocity * dt (excluding Static entities)
+    let _ = sched.add_system(
+        ComponentMask.single(ECS_COMP_VELOCITY),
+        ComponentMask.single(ECS_COMP_POSITION),
+        ArchetypeFilter.new(
+            ComponentMask.empty().with(ECS_COMP_POSITION).with(ECS_COMP_VELOCITY),
+            ComponentMask.single(ECS_COMP_STATIC_TAG),
+        ),
+        .IntegrateVec4 {
+            dst_comp: ECS_COMP_POSITION
+            src_comp: ECS_COMP_VELOCITY
+            scale: 1.0f32
+        },
+        ECS_DEFAULT_CHUNK_ROWS,
+    )
+    // Wave 2: Sync Bounds center from Position
+    let _ = sched.add_system(
+        ComponentMask.single(ECS_COMP_POSITION),
+        ComponentMask.single(ECS_COMP_BOUNDS),
+        ArchetypeFilter.new(
+            ComponentMask.empty().with(ECS_COMP_POSITION).with(ECS_COMP_BOUNDS),
+            ComponentMask.empty(),
+        ),
+        .SyncBoundsFromPos { bounds_comp: ECS_COMP_BOUNDS, pos_comp: ECS_COMP_POSITION },
+        ECS_DEFAULT_CHUNK_ROWS,
+    )
+    let _ = sched.compile() catch { _ => sched.proof }
+    move sched
+}
+
+/// Shifts all world-space `"Position"`, `"Bounds"`, and `"Transform"` SoA columns by `offset`
+/// during floating-origin rebase (zero heap allocations, `@deterministic`).
+@deterministic
+pub fn ArchetypeWorld.shift_origin(mut w: ArchetypeWorld, offset: [f32; 3]) {
+    let dx = offset[0u64]
+    let dy = offset[1u64]
+    let dz = offset[2u64]
+    if dx == 0.0f32 && dy == 0.0f32 && dz == 0.0f32 { return }
+    let h_pos = ecs_fnv1a_64("Position")
+    let h_bnd = ecs_fnv1a_64("Bounds")
+    let h_xf = ecs_fnv1a_64("Transform")
+    for ai in 0u64..w.archetypes.len() {
+        let nrows = w.archetypes[ai].len()
+        if nrows == 0u64 { continue }
+        for ci in 0u64..w.archetypes[ai].columns.len() {
+            let cid = w.archetypes[ai].columns[ci].component_id.to_u64()
+            if cid >= w.registry.len() { continue }
+            let desc = w.registry[cid]
+            if (desc.name_hash == h_pos || desc.name_hash == h_bnd) && desc.kind is .Vec4F32 {
+                let sl = w.archetypes[ai].columns[ci].vec4s.items.slice_mut(0u64, nrows)
+                for r in 0u64..nrows {
+                    let v = sl[r]
+                    sl[r] = EcsVec4 { x: v.x + dx, y: v.y + dy, z: v.z + dz, w: v.w }
+                }
+            } else if desc.name_hash == h_xf && desc.stride_bytes == 32u32 && desc.kind is .RawBytes {
+                let sl = w.archetypes[ai].columns[ci].bytes.items.slice_mut(0u64, nrows * 32u64)
+                for r in 0u64..nrows {
+                    let base = r * 32u64
+                    let px = std.f32.from_bits(read_u32_le_ecs(sl, base)) + dx
+                    let py = std.f32.from_bits(read_u32_le_ecs(sl, base + 4u64)) + dy
+                    let pz = std.f32.from_bits(read_u32_le_ecs(sl, base + 8u64)) + dz
+                    write_u32_le_ecs(mut sl, base, px.to_bits())
+                    write_u32_le_ecs(mut sl, base + 4u64, py.to_bits())
+                    write_u32_le_ecs(mut sl, base + 8u64, pz.to_bits())
+                }
+            }
+        }
+    }
+}
+
+/// Zero-buffer-allocation streaming BLAKE3 hex digest feeding the exact canonical `PEEC` v1 byte
+/// stream (`digest_blake3_streaming() == digest_hex()` bit-for-bit without allocating megabytes!).
+pub fn ArchetypeWorld.digest_blake3_streaming(w: ArchetypeWorld) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update(ECS_SNAPSHOT_MAGIC)
+    h.update_u32_le(ECS_SNAPSHOT_VERSION)
+    h.update_u64_le(w.tick)
+    h.update_u64_le(w.alive_count)
+    h.update_u32_le(w.registry.len().to_u32())
+    for i in 0u64..w.registry.len() {
+        let d = w.registry[i]
+        h.update_u32_le(d.id)
+        h.update_u32_le(d.stride_bytes)
+        h.update_u32_le(d.align_bytes)
+        let kt: [u8; 1] = [col_kind_tag(d.kind)]
+        h.update(kt)
+        h.update_u64_le(d.name_hash)
+    }
+    h.update_u32_le(w.entity_locs.len().to_u32())
+    for i in 0u64..w.entity_locs.len() {
+        let loc = w.entity_locs[i]
+        h.update_u32_le(loc.archetype)
+        h.update_u32_le(loc.row)
+        h.update_u32_le(loc.generation)
+        h.update_u32_le(loc.alive)
+    }
+    h.update_u32_le(w.free_slots.len().to_u32())
+    for i in 0u64..w.free_slots.len() {
+        h.update_u32_le(w.free_slots[i])
+    }
+    h.update_u32_le(w.archetypes.len().to_u32())
+    for ai in 0u64..w.archetypes.len() {
+        h.update_u32_le(w.archetypes[ai].id)
+        h.update_u64_le(w.archetypes[ai].mask.lo)
+        h.update_u64_le(w.archetypes[ai].mask.hi)
+        h.update_u64_le(w.archetypes[ai].entities.len())
+        let ent_bytes = std.pod.vec_as_bytes<EcsEntity>(w.archetypes[ai].entities)
+        h.update(ent_bytes)
+        h.update_u32_le(w.archetypes[ai].columns.len().to_u32())
+        for ci in 0u64..w.archetypes[ai].columns.len() {
+            h.update_u32_le(w.archetypes[ai].columns[ci].component_id)
+            h.update_u32_le(w.archetypes[ai].columns[ci].stride_bytes)
+            let ckt: [u8; 1] = [col_kind_tag(w.archetypes[ai].columns[ci].kind)]
+            h.update(ckt)
+            h.update_u64_le(w.archetypes[ai].columns[ci].len)
+            let raw = w.archetypes[ai].columns[ci].as_bytes()
+            h.update_u64_le(raw.len())
+            h.update(raw)
+        }
+    }
+    h.finish_hex()
+}

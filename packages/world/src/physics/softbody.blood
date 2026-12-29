@@ -1264,6 +1264,49 @@ priv fn solve_colored_tets(
     }
 }
 
+/// Resolves vertex vs general non-flat `world.Terrain` surface heightfield with Coulomb friction.
+@deterministic
+priv fn resolve_vertex_terrain(
+    mut pos: [pe_math.DVec3],
+    prev_pos: [pe_math.DVec3],
+    inv_mass: [f64],
+    terrain: Terrain,
+    friction: f64,
+    mut contact_hit: [bool],
+    mut contact_normal: [pe_math.DVec3],
+) {
+    let nv = pos.len()
+    for i in 0u64..nv {
+        if inv_mass[i] <= 0.0 { continue }
+        let p = pos[i]
+        let .Some(gy) = terrain.ground(p.x.to_f32(), p.z.to_f32()) else { continue }
+        let h = gy.to_f64()
+        if p.y < h {
+            let depth = h - p.y
+            let nv3 = terrain.normal(p.x.to_f32(), p.z.to_f32())
+            let n = pe_math.DVec3 { x: nv3.x.to_f64(), y: nv3.y.to_f64(), z: nv3.z.to_f64() }.normalize_or_zero()
+            let n_use = if n.length_squared() > 0.5 { n } else { pe_math.DVec3.unit_y() }
+            p.y = h
+            if friction > 0.0 && depth > 0.0 {
+                let dx = p.sub(prev_pos[i])
+                let dx_t = dx.sub(n_use.scale(dx.dot(n_use)))
+                let t_len = dx_t.length()
+                if t_len > 1.0e-12 {
+                    let max_fric = friction * depth
+                    if t_len <= max_fric {
+                        p = p.sub(dx_t)
+                    } else {
+                        p = p.sub(dx_t.scale(max_fric / t_len))
+                    }
+                }
+            }
+            pos[i] = p
+            contact_hit[i] = true
+            contact_normal[i] = n_use
+        }
+    }
+}
+
 /// Steps the softbody (and any coupled standalone `SoftRigidBody` tethers) by `dt` seconds.
 @deterministic
 pub fn SoftBody.step_coupled(
@@ -1272,6 +1315,20 @@ pub fn SoftBody.step_coupled(
     dt: f64,
     cfg: SoftStepConfig,
     colliders: [SoftCollider],
+) {
+    sb.step_coupled_world(mut rigids, dt, cfg, colliders, .None)
+}
+
+/// Steps the softbody with optional general `world.Terrain` heightfield collision in addition
+/// to analytic `SoftCollider`s and two-way rigid-body tethers.
+@deterministic
+pub fn SoftBody.step_coupled_world(
+    mut sb: SoftBody,
+    mut rigids: [SoftRigidBody],
+    dt: f64,
+    cfg: SoftStepConfig,
+    colliders: [SoftCollider],
+    terrain_opt: Option<Terrain>,
 ) {
     if dt <= 0.0 { return }
     let substeps = if cfg.substeps < 1u32 { 1u32 } else { cfg.substeps }
@@ -1374,6 +1431,17 @@ pub fn SoftBody.step_coupled(
                 mut sb.contact_hit.slice_mut(0u64, nv),
                 mut sb.contact_normal.slice_mut(0u64, nv),
             )
+            if terrain_opt is .Some(terr) {
+                resolve_vertex_terrain(
+                    mut sb.pos.slice_mut(0u64, nv),
+                    sb.prev_pos.view_of(),
+                    sb.inv_mass.view_of(),
+                    terr,
+                    sb.material.friction,
+                    mut sb.contact_hit.slice_mut(0u64, nv),
+                    mut sb.contact_normal.slice_mut(0u64, nv),
+                )
+            }
         }
 
         // 5. Derive vertex velocities, apply optional contact restitution & Rayleigh mass damping
@@ -1420,7 +1488,7 @@ pub fn SoftBody.step(
     colliders: [SoftCollider],
 ) {
     let empty_rigids = Vec.new<SoftRigidBody>()
-    sb.step_coupled(mut empty_rigids.slice_mut(0u64, 0u64), dt, cfg, colliders)
+    sb.step_coupled_world(mut empty_rigids.slice_mut(0u64, 0u64), dt, cfg, colliders, .None)
 }
 
 /// Steps the softbody with two-way impulse feedback against live `world.Physics` rigid bodies!
@@ -1434,9 +1502,23 @@ pub fn SoftBody.step_with_physics(
     cfg: SoftStepConfig,
     colliders: [SoftCollider],
 ) -> Result<(), str> {
+    sb.step_with_physics_world(mut physics, dt, cfg, colliders, .None)
+}
+
+/// Steps the softbody with two-way rigid-body tether feedback AND optional `world.Terrain` ground.
+@deterministic
+pub fn SoftBody.step_with_physics_world(
+    mut sb: SoftBody,
+    mut physics: Physics,
+    dt: f64,
+    cfg: SoftStepConfig,
+    colliders: [SoftCollider],
+    terrain_opt: Option<Terrain>,
+) -> Result<(), str> {
     let nteth = sb.tethers.len()
     if nteth == 0u64 {
-        sb.step(dt, cfg, colliders)
+        let empty_rigids = Vec.new<SoftRigidBody>()
+        sb.step_coupled_world(mut empty_rigids.slice_mut(0u64, 0u64), dt, cfg, colliders, terrain_opt)
         return .Ok(())
     }
 
@@ -1508,7 +1590,7 @@ pub fn SoftBody.step_with_physics(
     }
 
     let nr = rigids.len()
-    sb.step_coupled(mut rigids.slice_mut(0u64, nr), dt, cfg, colliders)
+    sb.step_coupled_world(mut rigids.slice_mut(0u64, nr), dt, cfg, colliders, terrain_opt)
 
     // Deliver exact reaction linear & angular impulses back into `world.Physics`
     for ri in 0u64..nr {
@@ -1663,4 +1745,886 @@ pub fn SoftBody.digest_u64(sb: SoftBody) -> u64 {
         h = fnv_mix_f64(h, v.z)
     }
     h
+}
+
+/// Shifts all world-space coordinates (`pos`, `prev_pos`, `rest_pos`, and fixed `pins[i].target`)
+/// cleanly during floating-origin rebase. Local rigid tether offsets remain frame-invariant.
+@deterministic
+pub fn SoftBody.shift_origin(mut sb: SoftBody, offset: pe_math.DVec3) {
+    for i in 0u64..sb.pos.len() {
+        sb.pos[i] = sb.pos[i].add(offset)
+        sb.prev_pos[i] = sb.prev_pos[i].add(offset)
+        sb.rest_pos[i] = sb.rest_pos[i].add(offset)
+    }
+    for pi in 0u64..sb.pins.len() {
+        sb.pins[pi].target = sb.pins[pi].target.add(offset)
+    }
+}
+
+/// Mass-weighted centroid of dynamic vertices, falling back to mean vertex position when all
+/// vertices are pinned (`inv_mass == 0`).
+@deterministic
+pub fn SoftBody.centroid(sb: SoftBody) -> pe_math.DVec3 {
+    let m_sum = 0.0
+    let p_sum = pe_math.DVec3.zero()
+    for i in 0u64..sb.pos.len() {
+        if sb.inv_mass[i] > 0.0 {
+            let m = 1.0 / sb.inv_mass[i]
+            m_sum += m
+            p_sum = p_sum.add(sb.pos[i].scale(m))
+        }
+    }
+    if m_sum > 0.0 { return p_sum.scale(1.0 / m_sum) }
+    let nv = sb.pos.len()
+    if nv == 0u64 { return pe_math.DVec3.zero() }
+    let mean = pe_math.DVec3.zero()
+    for i in 0u64..nv { mean = mean.add(sb.pos[i]) }
+    mean.scale(1.0 / nv.to_f64())
+}
+
+/// Current-to-rest volume ratio (`total_volume / rest_volume`), returning `1.0` when rest volume is 0.
+@deterministic
+pub fn SoftBody.volume_ratio(sb: SoftBody) -> f64 {
+    if sb.rest_total_vol <= 1.0e-15 { return 1.0 }
+    sb.total_volume() / sb.rest_total_vol
+}
+
+/// Applies a uniform linear impulse (N*s) distributed proportionally to vertex mass across all
+/// dynamic vertices (`dv = impulse / total_mass`).
+@deterministic
+pub fn SoftBody.apply_impulse(mut sb: SoftBody, impulse: pe_math.DVec3) {
+    let total_m = sb.total_mass()
+    if total_m <= 1.0e-15 { return }
+    let dv = impulse.scale(1.0 / total_m)
+    for i in 0u64..sb.vel.len() {
+        if sb.inv_mass[i] > 0.0 {
+            sb.vel[i] = sb.vel[i].add(dv)
+        }
+    }
+}
+
+/// Applies a linear impulse (N*s) to a single dynamic vertex (`dv = impulse * inv_mass[vertex]`).
+@deterministic
+pub fn SoftBody.apply_vertex_impulse(mut sb: SoftBody, vertex: u32, impulse: pe_math.DVec3) {
+    let vi = vertex.to_u64()
+    if vi >= sb.vel.len() { return }
+    let w = sb.inv_mass[vi]
+    if w > 0.0 {
+        sb.vel[vi] = sb.vel[vi].add(impulse.scale(w))
+    }
+}
+
+// ============================================================================
+// Scene Component Schema (`SoftBodySpec`) & CoW World Container (`SoftBodyWorld`)
+// ============================================================================
+
+pub const SOFTBODY_SNAPSHOT_MAGIC: [u8; 4] = [80u8, 69u8, 83u8, 66u8] // b"PESB"
+pub const SOFTBODY_SNAPSHOT_VERSION: u32 = 1u32
+
+/// Optional `"SoftBody"` component authored on an entity in `scene.json` (`Entity.soft_body`).
+/// Non-`Copy` so Venom passes it by reference; defaults to `.None` on `Entity` so legacy scenes
+/// pay zero cost and retain 100% bit-exact JSON & digests.
+@derive(Eq, Show)
+pub struct SoftBodySpec {
+    pub preset: str = "rubber"
+    pub grid: Option<[u32; 3]> = .None
+    pub size: Option<[f32; 3]> = .None
+    pub youngs_modulus: Option<f64> = .None
+    pub poisson_ratio: Option<f64> = .None
+    pub damping: Option<f64> = .None
+    pub stiffness_damping: Option<f64> = .None
+    pub friction: Option<f64> = .None
+    pub density: Option<f64> = .None
+    pub substeps: u32 = 8u32
+    pub iterations: u32 = 2u32
+    pub restitution: f64 = 0.0
+    pub pinned_vertices: Vec<u32> = []
+    pub rigid_anchor_entity: Option<str> = .None
+    pub tether_vertices: Vec<u32> = []
+    pub tether_local_anchor: Option<[f32; 3]> = .None
+    pub tether_compliance: f64 = 0.0
+}
+
+pub fn SoftBodySpec.default() -> SoftBodySpec { SoftBodySpec {} }
+
+priv fn sb_parse_f64(mut f: Fields, name: str, lo: f64, hi: f64) -> Option<f64> {
+    let .Some(v) = f.maybe(name) else { return .None }
+    if v is .Number { value } {
+        if (try std.num.parse_f64(value.text)) is .Ok(x) {
+            if std.f64.is_finite(x) && x >= lo && x <= hi {
+                return .Some(x)
+            }
+        }
+    }
+    f.issue(name, "needs a number from ${lo} to ${hi}")
+    .None
+}
+
+/// Reads and validates a `"SoftBody"` entity component object from `scene.json`.
+fn read_softbody_spec(move f: Fields, mut issues: Vec<Issue>) -> SoftBodySpec {
+    let spec = SoftBodySpec.default()
+    let presets = ["rubber", "flesh", "stiffRubber", "stiff_rubber", "cube", "beam", "capsule"]
+    spec.preset = presets[f.choice("preset", presets, 0u64)].clone()
+    if f.maybe("grid") is .Some(gv) {
+        if gv is .List { items } && items.len() == 3u64 {
+            let g: [u32; 3] = [1u32, 1u32, 1u32]
+            let ok = true
+            for i in 0u64..3u64 {
+                match i64_of(items[i]) {
+                    .Some(n) if n >= 1i64 && n <= 32i64 => { g[i] = n.to_u32() }
+                    _ => { ok = false }
+                }
+            }
+            if ok { spec.grid = .Some(g) } else { f.issue("grid", "needs 3 whole numbers from 1 to 32") }
+        } else {
+            f.issue("grid", "needs 3 whole numbers from 1 to 32")
+        }
+    }
+    if f.has("size") {
+        let sz = f.triple("size", [1.0f32, 1.0f32, 1.0f32])
+        if sz[0u64] > 0.001f32 && sz[0u64] <= 256.0f32
+            && sz[1u64] > 0.001f32 && sz[1u64] <= 256.0f32
+            && sz[2u64] > 0.001f32 && sz[2u64] <= 256.0f32
+        {
+            spec.size = .Some(sz)
+        } else {
+            f.issue("size", "needs 3 numbers from 0.001 to 256")
+        }
+    }
+    spec.youngs_modulus = sb_parse_f64(mut f, "youngsModulus", 1.0, 1.0e11)
+    spec.poisson_ratio = sb_parse_f64(mut f, "poissonRatio", 0.0, 0.4995)
+    spec.damping = sb_parse_f64(mut f, "damping", 0.0, 100.0)
+    spec.stiffness_damping = sb_parse_f64(mut f, "stiffnessDamping", 0.0, 10.0)
+    spec.friction = sb_parse_f64(mut f, "friction", 0.0, 4.0)
+    spec.density = sb_parse_f64(mut f, "density", 1.0, 1.0e6)
+    spec.substeps = f.whole("substeps", 8i64, 1i64, 64i64).to_u32()
+    spec.iterations = f.whole("iterations", 2i64, 1i64, 16i64).to_u32()
+    if sb_parse_f64(mut f, "restitution", 0.0, 1.0) is .Some(r) { spec.restitution = r }
+    let pinned_raw = f.counts("pinnedVertices")
+    for i in 0u64..pinned_raw.len() { spec.pinned_vertices.push(pinned_raw[i].to_u32()) }
+    spec.rigid_anchor_entity = f.maybe_text("rigidAnchorEntity")
+    if spec.rigid_anchor_entity is .Some(aid) {
+        if !valid_id(aid) { f.issue("rigidAnchorEntity", "needs a valid entity ID") }
+    }
+    let tether_raw = f.counts("tetherVertices")
+    for i in 0u64..tether_raw.len() { spec.tether_vertices.push(tether_raw[i].to_u32()) }
+    if f.has("tetherLocalAnchor") {
+        let la = f.triple("tetherLocalAnchor", [0.0f32, 0.0f32, 0.0f32])
+        if bounded3(la, 1024.0f32) { spec.tether_local_anchor = .Some(la) }
+        else { f.issue("tetherLocalAnchor", "needs 3 finite numbers within 1024 m") }
+    }
+    if sb_parse_f64(mut f, "tetherCompliance", 0.0, 1.0e6) is .Some(tc) { spec.tether_compliance = tc }
+    f.end([], mut issues)
+    move spec
+}
+
+pub fn SoftBodySpec.from_json(move v: std.json.Value, path: str, mut issues: Vec<Issue>) -> Option<SoftBodySpec> {
+    let before = issues.len()
+    let .Some(f) = Fields.of(move v, path, mut issues) else { return .None }
+    let spec = read_softbody_spec(move f, mut issues)
+    if issues.len() > before { .None } else { .Some(move spec) }
+}
+
+/// Live per-entity softbody simulation entry stored inside `SoftBodyWorld` behind `std.Cow`.
+pub struct SoftBodyEntry {
+    pub id: str
+    pub body: std.Cow<SoftBody>
+    pub substeps: u32
+    pub iterations: u32
+    pub restitution: f64
+    pub sleep_speed: f64
+}
+
+/// Copy-on-write registry of live Neo-Hookean XPBD softbodies on `world.Physics`.
+/// Entries are maintained in strict lexicographical UTF-8 byte order by `id`.
+pub struct SoftBodyWorld {
+    pub entries: Vec<std.Cow<SoftBodyEntry>>
+}
+
+pub fn SoftBodyWorld.empty() -> SoftBodyWorld {
+    SoftBodyWorld { entries: Vec.new<std.Cow<SoftBodyEntry>>() }
+}
+
+pub fn SoftBodyWorld.len(w: SoftBodyWorld) -> u64 { w.entries.len() }
+
+pub fn SoftBodyWorld.is_empty(w: SoftBodyWorld) -> bool { w.entries.is_empty() }
+
+/// Binary search `entries` by `id` in strict UTF-8 byte order.
+pub fn SoftBodyWorld.find(w: SoftBodyWorld, id: str) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = w.entries.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        match pe_codec.cmp_str_bytes(w.entries[mid].view().id, id) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => { return (true, mid) }
+        }
+    }
+    (false, lo)
+}
+
+/// Inserts or replaces a `SoftBodyEntry` preserving canonical sorted ID order.
+pub fn SoftBodyWorld.insert(mut w: SoftBodyWorld, move entry: SoftBodyEntry) -> Result<(), str> {
+    if !valid_id(entry.id) { return .Err("Invalid softbody ID \"${entry.id}\"") }
+    let (found, idx) = w.find(entry.id)
+    if found {
+        w.entries[idx] = std.Cow.new(move entry)
+        return .Ok(())
+    }
+    let j = w.entries.len()
+    w.entries.push(std.Cow.new(move entry))
+    while j > idx {
+        w.entries.swap(j - 1u64, j)
+        j -= 1u64
+    }
+    .Ok(())
+}
+
+/// Removes a softbody by `id`, returning `true` if present.
+pub fn SoftBodyWorld.remove(mut w: SoftBodyWorld, id: str) -> bool {
+    let (found, idx) = w.find(id)
+    if !found { return false }
+    let n = w.entries.len()
+    let i = idx
+    while i + 1u64 < n {
+        w.entries.swap(i, i + 1u64)
+        i += 1u64
+    }
+    w.entries.truncate(n - 1u64)
+    true
+}
+
+/// Instantiates a live `SoftBodyEntry` from an authored `SoftBodySpec` and world pose `wp`,
+/// attaching any requested `pinnedVertices` and two-way `rigidAnchorEntity` tethers against `phys`.
+@deterministic
+pub fn SoftBodySpec.instantiate(
+    spec: SoftBodySpec,
+    id: str,
+    wp: Presentation,
+    phys: Physics,
+) -> Result<SoftBodyEntry, str> {
+    if !valid_id(id) { return .Err("Invalid softbody entity ID \"${id}\"") }
+    let base_mat = if spec.preset == "flesh" || spec.preset == "beam" || spec.preset == "capsule" {
+        SoftMaterial.flesh()
+    } else if spec.preset == "stiffRubber" || spec.preset == "stiff_rubber" {
+        SoftMaterial.stiff_rubber()
+    } else {
+        SoftMaterial.rubber()
+    }
+    let mat = SoftMaterial.new(
+        spec.youngs_modulus ?? base_mat.youngs_modulus,
+        spec.poisson_ratio ?? base_mat.poissons_ratio,
+        spec.density ?? base_mat.density,
+        spec.damping ?? base_mat.damping_mass,
+        spec.stiffness_damping ?? base_mat.damping_stiffness,
+        spec.friction ?? base_mat.friction,
+    )
+
+    let sc = pe_math.DVec3 {
+        x: pe_math.f64_max(wp.scale[0u64].to_f64(), 0.001)
+        y: pe_math.f64_max(wp.scale[1u64].to_f64(), 0.001)
+        z: pe_math.f64_max(wp.scale[2u64].to_f64(), 0.001)
+    }
+
+    let mesh = if spec.preset == "capsule" && spec.grid is .None {
+        let raw_sz = spec.size ?? [0.5f32, 1.2f32, 0.5f32]
+        let sx = raw_sz[0u64].to_f64() * sc.x
+        let sy = raw_sz[1u64].to_f64() * sc.y
+        let sz = raw_sz[2u64].to_f64() * sc.z
+        let r = 0.5 * pe_math.f64_min(sx, sz)
+        let hh = pe_math.f64_max(0.5 * sy - r, 0.0)
+        SoftMesh.capsule(r, hh, 8u32, 3u32, 2u32, pe_math.DVec3.zero())
+    } else if spec.preset == "beam" && spec.grid is .None {
+        let raw_sz = spec.size ?? [1.2f32, 0.3f32, 0.3f32]
+        let ext = pe_math.DVec3 {
+            x: raw_sz[0u64].to_f64() * sc.x
+            y: raw_sz[1u64].to_f64() * sc.y
+            z: raw_sz[2u64].to_f64() * sc.z
+        }
+        let orig = pe_math.DVec3 { x: -0.5 * ext.x, y: -0.5 * ext.y, z: -0.5 * ext.z }
+        SoftMesh.beam(6u32, 2u32, 2u32, ext.x, ext.y, ext.z, orig)
+    } else {
+        let g = spec.grid ?? [3u32, 3u32, 3u32]
+        let raw_sz = spec.size ?? [1.0f32, 1.0f32, 1.0f32]
+        let ext = pe_math.DVec3 {
+            x: raw_sz[0u64].to_f64() * sc.x
+            y: raw_sz[1u64].to_f64() * sc.y
+            z: raw_sz[2u64].to_f64() * sc.z
+        }
+        let orig = pe_math.DVec3 { x: -0.5 * ext.x, y: -0.5 * ext.y, z: -0.5 * ext.z }
+        SoftMesh.box_grid(g[0u64], g[1u64], g[2u64], ext, orig)
+    }
+
+    // Transform rest vertices into world space from entity's authored pose
+    let q = quat_d(wp.rotation)
+    let t = vec3_d(wp.translation)
+    for vi in 0u64..mesh.vertices.len() {
+        mesh.vertices[vi] = t.add(q.mul_vec3(mesh.vertices[vi]))
+    }
+
+    let body = SoftBody.from_mesh(mesh, mat)
+    let nv = body.vertex_count()
+    let pinned_any = false
+    for pi in 0u64..spec.pinned_vertices.len() {
+        let vidx = spec.pinned_vertices[pi]
+        if vidx.to_u64() < nv {
+            body.add_pin(vidx, body.rest_pos[vidx.to_u64()], 0.0)
+            pinned_any = true
+        }
+    }
+    if pinned_any {
+        body.rebuild_colors()
+    }
+
+    if spec.rigid_anchor_entity is .Some(anchor_id) {
+        let anchor_pose: Option<(pe_math.DVec3, pe_math.DQuat)> = match phys.body_ref(anchor_id) {
+            .Some(bref) => match phys.body_at(bref) {
+                .Some(be) => {
+                    let rq = quat_d(be.pose.rotation)
+                    let rcom = vec3_d(be.pose.translation).add(rq.mul_vec3(vec3_d(be.body.view().center_of_mass)))
+                    .Some((rcom, rq))
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+
+        if !spec.tether_vertices.is_empty() {
+            for ti in 0u64..spec.tether_vertices.len() {
+                let tv = spec.tether_vertices[ti]
+                if tv.to_u64() >= nv { continue }
+                let local_a = match spec.tether_local_anchor {
+                    .Some(la) => vec3_d(la)
+                    .None => match anchor_pose {
+                        .Some((rcom, rq)) => rq.conjugate().mul_vec3(body.pos[tv.to_u64()].sub(rcom))
+                        .None => pe_math.DVec3.zero()
+                    }
+                }
+                body.add_tether(tv, 0u32, anchor_id, local_a, spec.tether_compliance)
+            }
+        } else if nv > 0u64 {
+            // Auto-select the dynamic vertex closest to the anchor point (canonical lowest-index tie-break)
+            let ref_pt = match anchor_pose {
+                .Some((rcom, rq)) => match spec.tether_local_anchor {
+                    .Some(la) => rcom.add(rq.mul_vec3(vec3_d(la)))
+                    .None => rcom
+                }
+                .None => t
+            }
+            let best_v: u64 = 0u64
+            let best_d2: f64 = 1.0e300
+            let found_dyn = false
+            for vi in 0u64..nv {
+                if body.inv_mass[vi] <= 0.0 { continue }
+                let d2 = body.pos[vi].sub(ref_pt).length_squared()
+                if !found_dyn || d2 < best_d2 {
+                    best_d2 = d2
+                    best_v = vi
+                    found_dyn = true
+                }
+            }
+            if found_dyn {
+                let local_a = match spec.tether_local_anchor {
+                    .Some(la) => vec3_d(la)
+                    .None => match anchor_pose {
+                        .Some((rcom, rq)) => rq.conjugate().mul_vec3(body.pos[best_v].sub(rcom))
+                        .None => pe_math.DVec3.zero()
+                    }
+                }
+                body.add_tether(best_v.to_u32(), 0u32, anchor_id, local_a, spec.tether_compliance)
+            }
+        }
+    }
+
+    .Ok(SoftBodyEntry {
+        id: id.clone()
+        body: std.Cow.new(move body)
+        substeps: spec.substeps
+        iterations: spec.iterations
+        restitution: spec.restitution
+        sleep_speed: 0.0
+    })
+}
+
+// ============================================================================
+// Canonical Binary Snapshot / Restore (`PESB` v1) for `SoftBodyWorld`
+// ============================================================================
+
+priv fn sb_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn sb_push_u64(mut out: Vec<u8>, v: u64) {
+    sb_push_u32(mut out, (v & 0xffff_ffffu64).to_u32())
+    sb_push_u32(mut out, ((v >> 32u64) & 0xffff_ffffu64).to_u32())
+}
+
+priv fn sb_push_f64(mut out: Vec<u8>, x: f64) {
+    let bits = if x == 0.0 { 0u64 } else { std.f64.to_bits(x) }
+    sb_push_u64(mut out, bits)
+}
+
+priv fn sb_push_dvec3(mut out: Vec<u8>, v: pe_math.DVec3) {
+    sb_push_f64(mut out, v.x)
+    sb_push_f64(mut out, v.y)
+    sb_push_f64(mut out, v.z)
+}
+
+priv fn sb_push_str(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    sb_push_u32(mut out, bs.len().to_u32())
+    out.push_bytes(bs)
+}
+
+priv fn sb_take(mut pos: u64, len: u64, n: u64) -> Result<u64, str> {
+    if n > len || pos > len - n { return .Err("truncated PESB softbody snapshot") }
+    let start = pos
+    pos = pos + n
+    .Ok(start)
+}
+
+priv fn sb_read_u32(b: [u8], mut pos: u64) -> Result<u32, str> {
+    let o = sb_take(mut pos, b.len(), 4u64)?
+    .Ok(b[o].to_u32() | (b[o + 1u64].to_u32() << 8u32) | (b[o + 2u64].to_u32() << 16u32) | (b[o + 3u64].to_u32() << 24u32))
+}
+
+priv fn sb_read_u64(b: [u8], mut pos: u64) -> Result<u64, str> {
+    let lo = sb_read_u32(b, mut pos)?.to_u64()
+    let hi = sb_read_u32(b, mut pos)?.to_u64()
+    .Ok(lo | (hi << 32u64))
+}
+
+priv fn sb_read_f64(b: [u8], mut pos: u64) -> Result<f64, str> {
+    let bits = sb_read_u64(b, mut pos)?
+    let v = std.f64.from_bits(bits)
+    if !std.f64.is_finite(v) { return .Err("non-finite f64 in PESB softbody snapshot") }
+    .Ok(v)
+}
+
+priv fn sb_read_dvec3(b: [u8], mut pos: u64) -> Result<pe_math.DVec3, str> {
+    let x = sb_read_f64(b, mut pos)?
+    let y = sb_read_f64(b, mut pos)?
+    let z = sb_read_f64(b, mut pos)?
+    .Ok(pe_math.DVec3 { x, y, z })
+}
+
+priv fn sb_read_str(b: [u8], mut pos: u64) -> Result<str, str> {
+    let n = sb_read_u32(b, mut pos)?.to_u64()
+    let o = sb_take(mut pos, b.len(), n)?
+    .Ok(std.text.from_utf8_lossy(b[o..o + n]))
+}
+
+/// Serializes all live softbodies in canonical `PESB` v1 binary format (100% lossless f64 state).
+pub fn SoftBodyWorld.snapshot_bytes(w: SoftBodyWorld) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(256u64 + w.entries.len() * 1024u64)
+    for i in 0u64..4u64 { out.push(SOFTBODY_SNAPSHOT_MAGIC[i]) }
+    sb_push_u32(mut out, SOFTBODY_SNAPSHOT_VERSION)
+    sb_push_u32(mut out, w.entries.len().to_u32())
+    for i in 0u64..w.entries.len() {
+        let e = w.entries[i].view()
+        let body = e.body.view()
+        sb_push_str(mut out, e.id)
+        sb_push_u32(mut out, e.substeps)
+        sb_push_u32(mut out, e.iterations)
+        sb_push_f64(mut out, e.restitution)
+        sb_push_f64(mut out, e.sleep_speed)
+        // Material
+        sb_push_f64(mut out, body.material.youngs_modulus)
+        sb_push_f64(mut out, body.material.poissons_ratio)
+        sb_push_f64(mut out, body.material.density)
+        sb_push_f64(mut out, body.material.damping_mass)
+        sb_push_f64(mut out, body.material.damping_stiffness)
+        sb_push_f64(mut out, body.material.friction)
+        // Vertices (rest_pos, pos, prev_pos, vel, inv_mass)
+        let nv = body.pos.len()
+        sb_push_u32(mut out, nv.to_u32())
+        for vi in 0u64..nv {
+            sb_push_dvec3(mut out, body.rest_pos[vi])
+            sb_push_dvec3(mut out, body.pos[vi])
+            sb_push_dvec3(mut out, body.prev_pos[vi])
+            sb_push_dvec3(mut out, body.vel[vi])
+            sb_push_f64(mut out, body.inv_mass[vi])
+        }
+        // Tetrahedra
+        let nt = body.tets_orig.len()
+        sb_push_u32(mut out, nt.to_u32())
+        for ti in 0u64..nt {
+            let tv = body.tets_orig[ti]
+            sb_push_u32(mut out, tv[0u64])
+            sb_push_u32(mut out, tv[1u64])
+            sb_push_u32(mut out, tv[2u64])
+            sb_push_u32(mut out, tv[3u64])
+        }
+        // Pins
+        sb_push_u32(mut out, body.pins.len().to_u32())
+        for pi in 0u64..body.pins.len() {
+            let pin = body.pins[pi]
+            sb_push_u32(mut out, pin.vertex)
+            sb_push_dvec3(mut out, pin.target)
+            sb_push_f64(mut out, pin.compliance)
+        }
+        // Tethers
+        sb_push_u32(mut out, body.tethers.len().to_u32())
+        for ti in 0u64..body.tethers.len() {
+            let teth = body.tethers[ti]
+            sb_push_u32(mut out, teth.vertex)
+            sb_push_u32(mut out, teth.rigid_index)
+            sb_push_str(mut out, teth.body_id)
+            sb_push_dvec3(mut out, teth.local_anchor)
+            sb_push_f64(mut out, teth.compliance)
+        }
+    }
+    out
+}
+
+/// Restores a `SoftBodyWorld` from canonical `PESB` v1 binary snapshot bytes.
+pub fn SoftBodyWorld.restore_bytes(data: [u8]) -> Result<SoftBodyWorld, str> {
+    let pos: u64 = 0u64
+    let ms = sb_take(mut pos, data.len(), 4u64)?
+    if data[ms] != SOFTBODY_SNAPSHOT_MAGIC[0u64]
+        || data[ms + 1u64] != SOFTBODY_SNAPSHOT_MAGIC[1u64]
+        || data[ms + 2u64] != SOFTBODY_SNAPSHOT_MAGIC[2u64]
+        || data[ms + 3u64] != SOFTBODY_SNAPSHOT_MAGIC[3u64]
+    {
+        return .Err("invalid PESB softbody snapshot magic")
+    }
+    let ver = sb_read_u32(data, mut pos)?
+    if ver != SOFTBODY_SNAPSHOT_VERSION {
+        return .Err("unsupported PESB softbody snapshot version ${ver}")
+    }
+    let count = sb_read_u32(data, mut pos)?.to_u64()
+    let world = SoftBodyWorld.empty()
+    for _ in 0u64..count {
+        let id = sb_read_str(data, mut pos)?
+        let substeps = sb_read_u32(data, mut pos)?
+        let iterations = sb_read_u32(data, mut pos)?
+        let restitution = sb_read_f64(data, mut pos)?
+        let sleep_speed = sb_read_f64(data, mut pos)?
+        let mat = SoftMaterial.new(
+            sb_read_f64(data, mut pos)?,
+            sb_read_f64(data, mut pos)?,
+            sb_read_f64(data, mut pos)?,
+            sb_read_f64(data, mut pos)?,
+            sb_read_f64(data, mut pos)?,
+            sb_read_f64(data, mut pos)?,
+        )
+        let nv = sb_read_u32(data, mut pos)?.to_u64()
+        let rest_verts = Vec.with_capacity<pe_math.DVec3>(nv)
+        let cur_pos = Vec.with_capacity<pe_math.DVec3>(nv)
+        let cur_prev = Vec.with_capacity<pe_math.DVec3>(nv)
+        let cur_vel = Vec.with_capacity<pe_math.DVec3>(nv)
+        let cur_inv_m = Vec.with_capacity<f64>(nv)
+        for _ in 0u64..nv {
+            rest_verts.push(sb_read_dvec3(data, mut pos)?)
+            cur_pos.push(sb_read_dvec3(data, mut pos)?)
+            cur_prev.push(sb_read_dvec3(data, mut pos)?)
+            cur_vel.push(sb_read_dvec3(data, mut pos)?)
+            cur_inv_m.push(sb_read_f64(data, mut pos)?)
+        }
+        let nt = sb_read_u32(data, mut pos)?.to_u64()
+        let tets = Vec.with_capacity<[u32; 4]>(nt)
+        for _ in 0u64..nt {
+            let a = sb_read_u32(data, mut pos)?
+            let b = sb_read_u32(data, mut pos)?
+            let c = sb_read_u32(data, mut pos)?
+            let d = sb_read_u32(data, mut pos)?
+            tets.push([a, b, c, d])
+        }
+        let mesh = SoftMesh { vertices: move rest_verts, tets: move tets }
+        let body = SoftBody.from_mesh(mesh, mat)
+        let mut_inv_changed = false
+        for vi in 0u64..nv {
+            body.pos[vi] = cur_pos[vi]
+            body.prev_pos[vi] = cur_prev[vi]
+            body.vel[vi] = cur_vel[vi]
+            if body.inv_mass[vi] != cur_inv_m[vi] {
+                body.inv_mass[vi] = cur_inv_m[vi]
+                mut_inv_changed = true
+            }
+        }
+        if mut_inv_changed { body.rebuild_colors() }
+        let npins = sb_read_u32(data, mut pos)?.to_u64()
+        for _ in 0u64..npins {
+            let pv = sb_read_u32(data, mut pos)?
+            let pt = sb_read_dvec3(data, mut pos)?
+            let pc = sb_read_f64(data, mut pos)?
+            body.pins.push(SoftPin { vertex: pv, target: pt, compliance: pc })
+        }
+        let nteth = sb_read_u32(data, mut pos)?.to_u64()
+        for _ in 0u64..nteth {
+            let tv = sb_read_u32(data, mut pos)?
+            let ri = sb_read_u32(data, mut pos)?
+            let bid = sb_read_str(data, mut pos)?
+            let la = sb_read_dvec3(data, mut pos)?
+            let tc = sb_read_f64(data, mut pos)?
+            body.tethers.push(SoftBodyTether {
+                vertex: tv, rigid_index: ri, body_id: move bid, local_anchor: la,
+                compliance: tc, lambda: pe_math.DVec3.zero(), last_impulse: pe_math.DVec3.zero(),
+            })
+        }
+        world.insert(SoftBodyEntry {
+            id: move id
+            body: std.Cow.new(move body)
+            substeps, iterations, restitution, sleep_speed
+        })?
+    }
+    if pos != data.len() { return .Err("trailing bytes in PESB softbody snapshot") }
+    .Ok(move world)
+}
+
+/// Emits `"softBodies":"<base64>"` into `Physics.append_snapshot_json` ONLY when non-empty.
+@cold
+fn append_softbodies_snapshot_json(w: SoftBodyWorld, mut jb: JsonBuf) {
+    let raw = w.snapshot_bytes()
+    jb.push_raw(",\"softBodies\":")
+    jb.push_str(pe_codec.base64_encode(raw.view_of()))
+}
+
+// ============================================================================
+// Live `world.Physics` SoftBody Integration & Stepping
+// ============================================================================
+
+/// Number of active softbodies in `w` (`0` when `w.softbodies` is `.None`).
+pub fn Physics.softbody_count(w: Physics) -> u64 {
+    match w.softbodies {
+        .Some(sbw) => sbw.view().entries.len()
+        .None => 0u64
+    }
+}
+
+/// Canonical sorted list of live softbody entity IDs.
+pub fn Physics.softbody_ids(w: Physics) -> Vec<str> {
+    let out = Vec.new<str>()
+    let .Some(sbw) = w.softbodies else { return out }
+    let world = sbw.view()
+    for i in 0u64..world.entries.len() {
+        out.push(world.entries[i].view().id.clone())
+    }
+    out
+}
+
+/// Zero-copy borrowed view of softbody `id`, or `.None` if absent.
+pub fn Physics.softbody_view(w: Physics, id: str) -> Option<view SoftBody> {
+    let .Some(sbw) = w.softbodies else { return .None }
+    let world: view SoftBodyWorld = sbw.view()
+    let (found, idx) = world.find(id)
+    if !found { return .None }
+    let entry: view SoftBodyEntry = world.entries[idx].view()
+    .Some(entry.body.view())
+}
+
+/// Returns current world-space vertex positions (`[f32; 3]`) of softbody `id` for renderers/games.
+pub fn Physics.softbody_vertices(w: Physics, id: str) -> Option<Vec<[f32; 3]>> {
+    let .Some(body) = w.softbody_view(id) else { return .None }
+    let nv = body.pos.len()
+    let out = Vec.with_capacity<[f32; 3]>(nv)
+    for i in 0u64..nv {
+        out.push(arr_f32(body.pos[i]))
+    }
+    .Some(move out)
+}
+
+/// Returns tetrahedral topology (`[u32; 4]` vertex indices) of softbody `id`.
+pub fn Physics.softbody_tets(w: Physics, id: str) -> Option<Vec<[u32; 4]>> {
+    let .Some(body) = w.softbody_view(id) else { return .None }
+    .Some(body.tets_orig.clone())
+}
+
+/// Returns the live mass-weighted centroid (`[f32; 3]`) of softbody `id`.
+pub fn Physics.softbody_centroid(w: Physics, id: str) -> Option<[f32; 3]> {
+    let .Some(body) = w.softbody_view(id) else { return .None }
+    .Some(arr_f32(body.centroid()))
+}
+
+/// Returns the live volume conservation ratio (`total_volume / rest_volume`) of softbody `id`.
+pub fn Physics.softbody_volume_ratio(w: Physics, id: str) -> Option<f64> {
+    let .Some(body) = w.softbody_view(id) else { return .None }
+    .Some(body.volume_ratio())
+}
+
+/// Returns the count of currently degenerate or inverted tetrahedra on softbody `id`.
+pub fn Physics.softbody_inverted_tets(w: Physics, id: str) -> Option<u64> {
+    let .Some(body) = w.softbody_view(id) else { return .None }
+    .Some(body.inverted_tet_count())
+}
+
+/// Inserts a live `SoftBodyEntry` into `w.softbodies` (allocating the CoW container lazily).
+pub fn Physics.insert_softbody_entry(mut w: Physics, move entry: SoftBodyEntry) -> Result<(), str> {
+    if w.softbodies is .None {
+        let fresh = SoftBodyWorld.empty()
+        fresh.insert(move entry)?
+        w.softbodies = .Some(std.Cow.new(move fresh))
+        return .Ok(())
+    }
+    let .Some(sbw) = w.softbodies.take() else { return .Ok(()) }
+    let own = sbw.edit()
+    let res = own[0u64].insert(move entry)
+    w.softbodies = .Some(move sbw)
+    res
+}
+
+/// Convenience helper to insert a `SoftBody` under `id` with configurable substeps/iterations.
+pub fn Physics.insert_softbody(
+    mut w: Physics,
+    id: str,
+    move body: SoftBody,
+    substeps: u32 = 8u32,
+    iterations: u32 = 2u32,
+) -> Result<(), str> {
+    w.insert_softbody_entry(SoftBodyEntry {
+        id: id.clone()
+        body: std.Cow.new(move body)
+        substeps: if substeps < 1u32 { 1u32 } else { substeps }
+        iterations: if iterations < 1u32 { 1u32 } else { iterations }
+        restitution: 0.0
+        sleep_speed: 0.0
+    })
+}
+
+/// Removes softbody `id`, resetting `w.softbodies` back to `.None` when the last softbody leaves.
+pub fn Physics.remove_softbody(mut w: Physics, id: str) -> bool {
+    let .Some(sbw) = w.softbodies.take() else { return false }
+    if !sbw.view().find(id).0 {
+        w.softbodies = .Some(move sbw)
+        return false
+    }
+    let own = sbw.edit()
+    let removed = own[0u64].remove(id)
+    if !own[0u64].is_empty() {
+        w.softbodies = .Some(move sbw)
+    }
+    removed
+}
+
+/// Applies a uniform linear impulse (N*s) to softbody `id` via copy-on-write edit of ONLY that entry.
+pub fn Physics.apply_softbody_impulse(mut w: Physics, id: str, impulse: [f32; 3]) -> Result<(), str> {
+    if !bounded3(impulse, MAX_FORCE) { return .Err("Invalid softbody impulse") }
+    let .Some(sbw) = w.softbodies.take() else { return .Err("Unknown softbody ${id}") }
+    let (found, idx) = sbw.view().find(id)
+    if !found {
+        w.softbodies = .Some(move sbw)
+        return .Err("Unknown softbody ${id}")
+    }
+    let own_world = sbw.edit()
+    let own_entry = own_world[0u64].entries[idx].edit()
+    let own_body = own_entry[0u64].body.edit()
+    own_body[0u64].apply_impulse(vec3_d(impulse))
+    w.softbodies = .Some(move sbw)
+    .Ok(())
+}
+
+/// Applies a linear impulse (N*s) to a single vertex of softbody `id`.
+pub fn Physics.apply_softbody_vertex_impulse(mut w: Physics, id: str, vertex: u32, impulse: [f32; 3]) -> Result<(), str> {
+    if !bounded3(impulse, MAX_FORCE) { return .Err("Invalid softbody impulse") }
+    let .Some(sbw) = w.softbodies.take() else { return .Err("Unknown softbody ${id}") }
+    let (found, idx) = sbw.view().find(id)
+    if !found {
+        w.softbodies = .Some(move sbw)
+        return .Err("Unknown softbody ${id}")
+    }
+    let own_world = sbw.edit()
+    let own_entry = own_world[0u64].entries[idx].edit()
+    let own_body = own_entry[0u64].body.edit()
+    own_body[0u64].apply_vertex_impulse(vertex, vec3_d(impulse))
+    w.softbodies = .Some(move sbw)
+    .Ok(())
+}
+
+/// Checks whether `body_id` is a tether target on `body`.
+priv fn softbody_tethers_body(body: SoftBody, body_id: str) -> bool {
+    for ti in 0u64..body.tethers.len() {
+        if body.tethers[ti].body_id == body_id { return true }
+    }
+    false
+}
+
+/// Checks whether quaternion `q` is identity (or 180-deg sign flip) so static box is axis-aligned.
+@inline @deterministic
+priv fn quat_is_axis_aligned(q: [f32; 4]) -> bool {
+    std.f32.abs(q[0u64]) < 1.0e-5f32
+        && std.f32.abs(q[1u64]) < 1.0e-5f32
+        && std.f32.abs(q[2u64]) < 1.0e-5f32
+}
+
+/// Steps all live softbodies deterministically with terrain/static collisions and two-way
+/// rigid-body tether coupling against `w` (called from `Physics.step` ONLY when `w.softbodies`
+/// is `.Some(_)`).
+@deterministic
+fn Physics.step_softbodies(mut w: Physics, terrain: Terrain) -> Result<(), str> {
+    let .Some(sbw) = w.softbodies.take() else { return .Ok(()) }
+    if sbw.view().entries.is_empty() {
+        w.softbodies = .Some(move sbw)
+        return .Ok(())
+    }
+
+    let dt = w.step_rate.to_f64() / HZ.to_f64()
+    let grav = vec3_d(w.config.effective_gravity())
+    let flat_plane = terrain.is_flat_plane()
+    let terrain_opt: Option<Terrain> = if !flat_plane && terrain.form != .Void {
+        .Some(terrain.clone())
+    } else {
+        .None
+    }
+
+    let own_world = sbw.edit()
+    let n = own_world[0u64].entries.len()
+    let err_out: Option<str> = .None
+
+    for i in 0u64..n {
+        // Collect analytic static colliders (terrain plane + non-tethered static spheres & axis-aligned boxes)
+        let colliders = Vec.new<SoftCollider>()
+        if flat_plane {
+            colliders.push(SoftCollider.Plane {
+                normal: pe_math.DVec3.unit_y()
+                offset: terrain.elevation.to_f64()
+            })
+        }
+        let cur_body_view: view SoftBody = own_world[0u64].entries[i].view().body.view()
+        for bi in 0u64..w.entries.len() {
+            let be = w.entries[bi].view()
+            let rb = be.body.view()
+            if !(rb.kind is .Static) || rb.sensor || !be.pose.enabled { continue }
+            if softbody_tethers_body(cur_body_view, be.id) { continue }
+            match rb.shape {
+                .Sphere { radius } => {
+                    colliders.push(SoftCollider.Sphere {
+                        center: vec3_d(be.pose.translation)
+                        radius: radius.to_f64()
+                    })
+                }
+                .Box { half_extents } => {
+                    if quat_is_axis_aligned(be.pose.rotation) {
+                        let c = vec3_d(be.pose.translation)
+                        let h = vec3_d(half_extents)
+                        colliders.push(SoftCollider.Aabb { min: c.sub(h), max: c.add(h) })
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let own_entry = own_world[0u64].entries[i].edit()
+        let cfg = SoftStepConfig {
+            gravity: grav
+            substeps: own_entry[0u64].substeps
+            iterations: own_entry[0u64].iterations
+            restitution: own_entry[0u64].restitution
+            sleep_speed: own_entry[0u64].sleep_speed
+        }
+        let own_body = own_entry[0u64].body.edit()
+        if own_body[0u64].step_with_physics_world(mut w, dt, cfg, colliders.view_of(), terrain_opt) is .Err(why) {
+            err_out = .Some(move why)
+            break
+        }
+    }
+
+    w.softbodies = .Some(move sbw)
+    match move err_out {
+        .Some(why) => .Err(move why)
+        .None => .Ok(())
+    }
 }
