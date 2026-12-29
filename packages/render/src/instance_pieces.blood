@@ -1440,10 +1440,12 @@ priv fn ActorLists.choose(mut l: ActorLists, f: ListFrame, who: PieceOwner, mut 
     if projection.finer is .Some(page) { l.finer.push(page) }
     let sections = if driven { state.sections } else { part.sections }
     let rigged = model.rigged && !broken
-    // An undriven prop can have one node per material with no animation.
-    // Keep its node transforms and let its depth join the stationary casters.
-    // Wind, morphs, simulation and moving materials are still tested per piece.
-    let dynamic = rigged && (!model.fixed_nodes || who.driven || part.held || state.animated || model.fitting || model.tying)
+    // Modeler gives a rigid prop a node per authored piece. A driver may
+    // move it, but a node alone does not deform it. Use the rigid driver's
+    // history below and retain the actual node matrices, including edits
+    // independent of the root. Per-map wind and deformation still apply.
+    let rigid = !rigged || (model.fixed_nodes && !part.held && !state.animated && !model.fitting && !model.tying)
+    let dynamic = !rigid
     // A live node edit can move a piece without moving its root. Compare actual
     // placements before camera visibility resets the motion vectors.
     if rigged && !dynamic && !f.reset {
@@ -1453,7 +1455,7 @@ priv fn ActorLists.choose(mut l: ActorLists, f: ListFrame, who: PieceOwner, mut 
     }
     // What moves, fades or changes its detail is drawn over the kept depth for a while, so that it does
     // not make that worthless in every picture. One that lies still keeps its place in it.
-    if !rigged && who.driven && sun != 0u32 {
+    if rigid && who.driven && sun != 0u32 {
         let (place, stamp) = (part.place_stamp, part.stamp)
         if !(part.stamped && part.high == was_high && part.step == was_step) {
             let h = ShadowFold {}
@@ -1469,9 +1471,10 @@ priv fn ActorLists.choose(mut l: ActorLists, f: ListFrame, who: PieceOwner, mut 
             stamp = std.num.max(h.value, 1u64)
         }
         part.stamped = true
+        let changed = part.stamp != 0u64 && (dynamic || part.stamp != stamp)
         part.dynamic_left = if f.reset {
             0u8
-        } else if part.stamp != 0u64 && part.stamp != stamp {
+        } else if changed {
             16u8
         } else if part.dynamic_left > 0u8 {
             part.dynamic_left - 1u8
@@ -1480,15 +1483,15 @@ priv fn ActorLists.choose(mut l: ActorLists, f: ListFrame, who: PieceOwner, mut 
         }
         if part.dynamic_left == 0u8 {
             part.dynamic_reason = 0u32
-        } else if part.stamp != stamp {
+        } else if changed {
             part.dynamic_reason = 0u32
-            if part.place_stamp != 0u64 && part.place_stamp != place { part.dynamic_reason |= SHADOW_REASON_MOVED }
+            if dynamic || (part.place_stamp != 0u64 && part.place_stamp != place) { part.dynamic_reason |= SHADOW_REASON_MOVED }
             if part.high != was_high || part.step != was_step { part.dynamic_reason |= SHADOW_REASON_LOD }
             if part.dynamic_reason == 0u32 { part.dynamic_reason = 1024u32 }
         }
         part.stamp = stamp
         part.place_stamp = place
-        dynamic = part.dynamic_left > 0u8
+        dynamic = dynamic || part.dynamic_left > 0u8
     }
     // Hair shows strands once it is wide enough on the screen, and cards below that. The limit to leave
     // is lower than the one to enter, and the change takes a few pictures.
@@ -2567,7 +2570,10 @@ priv fn ActorLists.cast_piece(mut l: ActorLists, f: ListFrame, who: PieceOwner, 
                 if sent.hits.sun & (1u32 << k.to_u32()) == 0u32 { continue }
                 let map: view OrthoFrustum = maps[k]
                 let sways = wind_moving && !map.calm
-                let dynamic = moves || sways || map.misses(now.moved)
+                // A driver entering a held map with no tracked static
+                // drivers must be drawn until its next complete gather.
+                let tracked = who.driven && now.rigged
+                let dynamic = moves || sways || map.misses(now.moved) || (tracked && map.gather == .Movers)
                 if map.gather == .Movers && !dynamic { continue }
                 if wind_moving && !sways {
                     if still == 0u64 { still = f.bent_stamp(made.stamp, reach, bent, false, made.bulges) }
@@ -2598,7 +2604,7 @@ priv fn ActorLists.cast_piece(mut l: ActorLists, f: ListFrame, who: PieceOwner, 
                         if bends { reasons |= SHADOW_REASON_SKINNED }
                         if sent.simulated { reasons |= SHADOW_REASON_SIM }
                         if model.rigged && !model.pieces[i].skinned { reasons |= SHADOW_REASON_MOVED }
-                        if !now.rigged && now.dynamic { reasons |= info.dynamic_reason }
+                        if (!now.rigged || model.fixed_nodes) && now.dynamic { reasons |= info.dynamic_reason }
                         if sent.morph != 0u32 { reasons |= SHADOW_REASON_MORPH }
                         if sways { reasons |= SHADOW_REASON_WIND }
                         if bent && f.bends_moving { reasons |= SHADOW_REASON_BEND }
@@ -2623,6 +2629,7 @@ priv fn ActorLists.cast_piece(mut l: ActorLists, f: ListFrame, who: PieceOwner, 
                     masks[1u64] |= 1u32 << k.to_u32()
                     continue
                 }
+                if tracked { l.sums.tracked_static[k] = true }
                 if !cut { l.sun_static[k].push(cascade_item) }
                 if place == 0u64 { place = spread_word(f.bent_stamp(made.place, reach, bent, false, made.bulges) ^ own) }
                 l.still_cast(k, map, mixed, place, who.part, center, half)
