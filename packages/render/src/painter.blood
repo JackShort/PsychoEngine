@@ -989,7 +989,9 @@ fn Painter.draw_deformed(
         t.look_out(mut k)?
     }
     if moves {
+        t.sync_living_skin_mode(mut k)
         t.scene[0u64].send(mut k, t.light, state)?
+        t.sync_living_skin_mode(mut k)
         let fwd_reads = t.signals.filter_forward_reads(t.reads.view_of())
         t.scene[0u64].bind(mut k, t.signals, t.module, t.surfaces.absent, t.frame, t.solid.0, t.casters, t.light, fwd_reads.view_of())?
         t.scene[0u64].dress(mut k, t.light, MaterialSurroundings { ids, signals: t.signals, module: t.module, absent: t.surfaces.absent, size: t.drawn, depth: t.canvas.depth, reads: t.reads.clone() })?
@@ -1374,17 +1376,21 @@ fn Painter.draw_deformed(
     }
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.Overlay.ordinal()
     on_stage(.Overlay, t.make_stage_ctx(.Overlay, image, overlay_view, t.shown, turn), mut e, mut k.dev)
+    if !secondary && !ids {
+        t.record_video_overlay(mut k, mut e, overlay_view, t.shown[0u64], t.shown[1u64])?
+    }
     // SpineSlot.DisplayEncode: W10-G6 HDR10 PQ Rec.2020 / EDR / HLG + SDR Present
     if display {
         t.record_w10_hdr10_display(mut k, mut e, overlay_view)?
     } else {
         t.extras.spine.record_skipped(.DisplayEncode, "hdr10_display", "offline", "toggle", "hdr10_display", toggles.hdr10_display)
     }
-    if aloft {
+    let hdr10_presented_direct = display && t.present_to_swapchain && t.finish.hdr10_direct && t.extras.w10.last_hdr10_used
+    if aloft && !hdr10_presented_direct {
         t.aloft[0u64].present(mut e, t.layers[0u64], t.canvas.shown.id, turn)
         t.journal.add(.PresentAloft)
         t.extras.spine.record_executed(.DisplayEncode, "sdr_present_aloft", "default", "present", true, 0i64, 0u32, 1u32)
-    } else if display {
+    } else if display && !hdr10_presented_direct {
         t.journal.add(.Present)
         let target_view = if t.present_to_swapchain {
             pe_gpu_abi.ImageView { id: 0u32, lease: t.canvas.shown.lease }
@@ -1397,6 +1403,8 @@ fn Painter.draw_deformed(
             t.finish.transfer(mut e, target_view, resolved, .None, false)
         }
         t.extras.spine.record_executed(.DisplayEncode, "sdr_present", "default", "present", true, 0i64, 0u32, 1u32)
+    } else if hdr10_presented_direct {
+        t.journal.add(.Present)
     }
     t.keep_view(mut k, mut e, turn, laid)?
     if how.read { t.read(mut k, mut e)? }
@@ -1538,6 +1546,9 @@ priv fn Painter.forward_with_stage(
     turn: u64,
     on_stage: |pe_plugin.RenderStage, PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
 ) {
+    if t.record_w10_vis_deferred_stage_b(mut d, mut e, turn, on_stage) {
+        return
+    }
     let c = t.canvas
     let formats = t.signals.formats()
     let into: Vec<pe_gpu_abi.PassColor> = [pe_gpu_abi.PassColor { view: c.color.id }, pe_gpu_abi.PassColor { view: c.motion.id }]
@@ -2625,9 +2636,10 @@ pub fn Painter.give_back(mut t: Painter, mut k: Keeper) {
     if t.given_back { return }
     t.given_back = true
 
-    // 1. Optional W9-B1 & W10/W12 realism stages (VSM, MegaLights, LiveUpscaler, W10-G1..G7, W12 compose/fog)
+    // 1. Optional W9-B1 & W10/W12 realism stages (VSM, MegaLights, LiveUpscaler, W10-G1..G7, W12 compose/fog, Video)
     t.release_w12_compose(mut k)
     t.release_mega_fog(mut k)
+    t.release_video_registry(mut k)
     t.extras.w10.give_back(mut k)
     if std.mem.replace(mut t.vsm, Option<VsmLiveStage>.None) is .Some(vsm_stage) {
         vsm_stage.give_back(mut k)

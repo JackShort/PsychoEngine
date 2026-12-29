@@ -1160,6 +1160,7 @@ pub struct MaterialBinnedVisResolve {
     pub cfg_scratch: Vec<VisBinConfigGpu>
     pub buffer_bytes: u64
     pub live: Option<VisBinLiveState> = .None
+    pub deferred: Option<VisDeferredState> = .None
 }
 
 pub fn MaterialBinnedVisResolve.create(
@@ -1498,6 +1499,15 @@ pub fn MaterialBinnedVisResolve.upload_instance_materials(
     mut device: pe_gpu_abi.GpuDevice,
     inst_mat_slots: [u32],
 ) fails { pe_gpu_abi.AbiError } {
+    if pipe.deferred is .Some(df) {
+        let n = std.num.min(inst_mat_slots.len(), df.inst_map_cap.to_u64())
+        if n > 0u64 {
+            let pod_words = Vec.with_capacity<VisBinWordGpu>(n)
+            for i in 0u64..n { pod_words.push(VisBinWordGpu { word: inst_mat_slots[i] }) }
+            let raw = std.pod.vec_as_bytes<VisBinWordGpu>(pod_words)
+            device.queue_write_buffer(df.inst_mat_map_buf, 0u32, raw)?
+        }
+    }
     if pipe.live is .Some(st) {
         let n = std.num.min(inst_mat_slots.len(), st.inst_map_cap.to_u64())
         if n > 0u64 {
@@ -1783,6 +1793,9 @@ pub fn MaterialBinnedVisResolve.encode_readbacks(
 
 /// Retires EVERY GPU lease owned by `MaterialBinnedVisResolve` (`0` leaked leases after fence completion).
 pub fn MaterialBinnedVisResolve.retire(pipe: MaterialBinnedVisResolve, mut device: pe_gpu_abi.GpuDevice) {
+    if pipe.deferred is .Some(df) {
+        vis_deferred_retire(df, mut device)
+    }
     if pipe.live is .Some(st) {
         for i in 0u64..7u64 { let _ = device.retire_resource(st.resolve_live_pipes[i].lease) }
         let _ = device.retire_resource(st.composite_pipe.lease)
@@ -2040,4 +2053,1734 @@ pub fn VisBinSyntheticScene.five_materials(width: u32, height: u32) -> VisBinSyn
         width: w, height: h, cfg, mat_table: move table
         vis_payload: move vis_payload, vis_mat_slot: move vis_mat_slot, surfaces: move surfaces
     }
+}
+
+// ===========================================================================
+// W12B: Full-Fidelity 2-Stage Deferred Material-Binned VisBuffer + Split
+//       Full Lighting (`deferred_light.wgsl` + 7-Bin Substrate G-Buffer Resolve)
+// ===========================================================================
+
+/// Links `WGSL_DEFERRED_LIGHT` with `global`/`world`/`light`/`area`/`trace`, active `Signals`
+/// output attachments (`sceneNormal`, `scatter`, `glossyNote`, `indirect`), `VsmLiveStage`
+/// (`vsm_forward_bound`), and compile-time `Signals.specialize_linked` stripping.
+pub fn deferred_link_wgsl(signals: Signals, vsm_forward_bound: bool) -> str fails { ShaderError } {
+    let text = WGSL_DEFERRED_LIGHT.clone()
+    let fields = std.bytes.Bytes.new()
+    let at = 2u32
+    if signals.normals { fields.push_str("@location(${at}) sceneNormal: vec4f,"); at += 1u32 }
+    if signals.ids { fields.push_str("@location(${at}) objectTag: u32,"); at += 1u32 }
+    if signals.material_ids { fields.push_str("@location(${at}) materialId: u32,"); at += 1u32 }
+    if signals.feedback { fields.push_str("@location(${at}) tileRequest: u32,"); at += 1u32 }
+    if signals.scatter { fields.push_str("@location(${at}) scatter: vec4f,"); at += 1u32 }
+    let glossy_held: str = ""
+    let glossy_dither: str = ""
+    let refl_glossy_skip: str = "let glossy_skip = false;"
+    if signals.glossy {
+        if signals.notes_apart() { fields.push_str("@location(${at}) glossyNote: i32,"); at += 1u32 }
+        glossy_held = "if (f.occlusion_range.w > 0.0) && (spec_rough >= f.occlusion_range.w * (1.25 + 0.5 * note_noise(floor(q.pos.xy * 0.5)))) && (spec_rough < f.mesh_reach.z) && !has_coat && (max(split.x, max(split.y, split.z)) > MESH_SHARE.x) { glossy_note = note_surface(n, spec_rough); }"
+        refl_glossy_skip = "let glossy_skip = (f.occlusion_range.w > 0.0) && (spec_rough >= f.occlusion_range.w * (1.25 + 0.5 * note_noise(floor(pos_xy * 0.5)))) && (spec_rough < f.mesh_reach.z) && !has_coat && (max(split.x, max(split.y, split.z)) > MESH_SHARE.x);"
+        let dither = "let u_gn = note_noise(q.pos.xy); ambient_spec = note_light(ambient_spec, u_gn); spec_weight = note_weight(spec_weight, -u_gn);"
+        glossy_dither = match signals.kept() ?? .Apart {
+            .NoteInSkin => "if (glossy_note != 0u) { ${dither} scatter = note_in_light(glossy_note); }"
+            .LightInSkin => "if (glossy_note != 0u) { scatter = specular_in_light(Specular(ambient_spec * through, note_weight(spec_weight * through, note_noise(q.pos.xy)))); }"
+            .Apart => "if (glossy_note != 0u) { ${dither} }"
+        }
+        text = join_text([WGSL_SURFACE_NOTE, text])
+    }
+    if signals.indirect { fields.push_str("@location(${at}) indirect: vec4u,") }
+    text = put_code(text, "/*OE_DF_SIGNAL_FIELDS*/", fields.into_str_lossy(), 1u64)?
+    text = put_code(text, "/*OE_DF_NORMAL_OUT*/", if signals.normals { "o.sceneNormal = vec4f(0.5 + 0.5 * n, 1.0);" } else { "" }, 1u64)?
+    text = put_code(text, "/*OE_DF_SCATTER_OUT*/", if signals.scatter { "o.scatter = scatter;" } else { "" }, 1u64)?
+    text = put_code(text, "/*OE_DF_GLOSSY_HELD*/", glossy_held, 1u64)?
+    text = put_code(text, "/*OE_DF_REFL_GLOSSY_SKIP*/", refl_glossy_skip, 1u64)?
+    text = put_code(text, "/*OE_DF_GLOSSY_DITHER*/", glossy_dither, 1u64)?
+    text = put_code(text, "/*OE_DF_GLOSSY_OUT*/", if signals.notes_apart() { "o.glossyNote = bitcast<i32>(glossy_note);" } else { "" }, 1u64)?
+    text = put_code(text, "/*OE_DF_INDIRECT_OUT*/", if signals.indirect { "o.indirect = indirect_packed;" } else { "" }, 1u64)?
+    let linked = linked_text(text, TextOptions { lighting: true })?
+    specialize_forward_vsm(signals.specialize_linked(linked), vsm_forward_bound)
+}
+
+/// Fullscreen Reverse-Z merge shader copying closer SW-rasterized `ModelVisibility` pixels into
+/// `(vis_hw_gbuf0, vis_hw_gbuf1, canvas.depth)` when SW virtual geometry clusters are active.
+pub fn vis_sw_merge_wgsl() -> str {
+    """
+@group(0) @binding(0) var sw_gbuf0: texture_2d<u32>;
+@group(0) @binding(1) var sw_gbuf1: texture_2d<u32>;
+
+struct SwMergeVert {
+    @builtin(position) pos: vec4<f32>,
+}
+
+struct SwMergeOut {
+    @location(0) gbuf0: vec4<u32>,
+    @location(1) gbuf1: vec4<u32>,
+    @builtin(frag_depth) depth: f32,
+}
+
+@vertex
+fn vis_sw_merge_vs(@builtin(vertex_index) vi: u32) -> SwMergeVert {
+    let x = select(-1.0, 3.0, vi == 1u);
+    let y = select(-1.0, 3.0, vi == 2u);
+    return SwMergeVert(vec4<f32>(x, y, 0.0, 1.0));
+}
+
+@fragment
+fn vis_sw_merge_fs(in: SwMergeVert) -> SwMergeOut {
+    let dims = textureDimensions(sw_gbuf0);
+    let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), vec2<i32>(i32(dims.x) - 1, i32(dims.y) - 1));
+    let g0 = textureLoad(sw_gbuf0, px, 0);
+    if (g0.x == 0u) { discard; }
+    let g1 = textureLoad(sw_gbuf1, px, 0);
+    return SwMergeOut(g0, g1, bitcast<f32>(g0.x));
+}
+"""
+}
+
+/// Deferred G-Buffer VisBuffer pixel classifier (`vis_bin_count_gbuf` + `vis_bin_scatter_gbuf`).
+/// Reads `vis_gbuf0` (`vis_hw_models` + merged `ModelVisibility`) and compacts visible model pixels
+/// into per-`SubstrateBinClass` worklists WITHOUT disturbing scenery pixels in the G-Buffer.
+pub fn vis_bin_classify_gbuf_wgsl(subgroups: bool) -> str {
+    let sg_head = if subgroups { "enable subgroups;\n" } else { "" }
+    let count_body = if subgroups {
+        """
+    let is_elect = subgroupElect();
+    for (var b: u32 = 0u; b < 7u; b = b + 1u) {
+        let match_val = select(0u, 1u, valid && (bin == b));
+        let wave_cnt = subgroupAdd(match_val);
+        if (is_elect && (wave_cnt > 0u)) {
+            atomicAdd(&wg_counts[b], wave_cnt);
+        }
+    }
+"""
+    } else {
+        """
+    if (valid) {
+        atomicAdd(&wg_counts[bin], 1u);
+    }
+"""
+    }
+    let scatter_body = if subgroups {
+        """
+    let is_elect = subgroupElect();
+    var my_local: u32 = 0u;
+    for (var b: u32 = 0u; b < 7u; b = b + 1u) {
+        let match_val = select(0u, 1u, valid && (bin == b));
+        let wave_cnt = subgroupAdd(match_val);
+        let lane_off = subgroupExclusiveAdd(match_val);
+        var wave_base: u32 = 0u;
+        if (is_elect && (wave_cnt > 0u)) {
+            wave_base = atomicAdd(&wg_counts[b], wave_cnt);
+        }
+        let bcast_base = subgroupBroadcastFirst(wave_base);
+        if (valid && (bin == b)) {
+            my_local = bcast_base + lane_off;
+        }
+    }
+    local_slot = my_local;
+"""
+    } else {
+        """
+    if (valid) {
+        local_slot = atomicAdd(&wg_counts[bin], 1u);
+    }
+"""
+    }
+    """
+${sg_head}struct VisBinConfig {
+    dims: vec4<u32>,
+    light_dir_intensity: vec4<f32>,
+    light_color_amb: vec4<f32>,
+    cam_pos_flags: vec4<f32>,
+}
+
+struct VisBinPackedItem {
+    xy_packed: u32,
+    mat_inst: u32,
+}
+
+struct SubstrateSlab {
+    a: vec4<f32>,
+    b: vec4<f32>,
+    c: vec4<f32>,
+    info: vec4<u32>,
+}
+
+struct SubstrateMaterial {
+    header: vec4<u32>,
+    inst_ops: array<vec4<u32>, 16>,
+    inst_params: array<vec4<f32>, 16>,
+    slabs: array<SubstrateSlab, 8>,
+}
+
+@group(0) @binding(0) var<uniform> cfg: VisBinConfig;
+@group(0) @binding(1) var vis_gbuf0: texture_2d<u32>;
+@group(0) @binding(2) var vis_gbuf1: texture_2d<u32>;
+@group(0) @binding(3) var<storage, read> materials: array<SubstrateMaterial>;
+@group(0) @binding(4) var<storage, read> inst_mat_map: array<u32>;
+@group(0) @binding(5) var<storage, read_write> bin_state: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read_write> worklist: array<VisBinPackedItem>;
+
+var<workgroup> wg_counts: array<atomic<u32>, 7>;
+var<workgroup> wg_global_base: array<u32, 7>;
+
+fn df_lookup_mat_slot(inst: u32) -> u32 {
+    let map_len = arrayLength(&inst_mat_map);
+    let mat_count = max(cfg.dims.w, 1u);
+    var mslot = inst % mat_count;
+    if (inst < map_len) {
+        let mapped = inst_mat_map[inst];
+        if (mapped != 0xffffffffu) {
+            mslot = min(mapped, mat_count - 1u);
+        }
+    }
+    return mslot;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn vis_bin_count_gbuf(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+) {
+    if (lidx < 7u) { atomicStore(&wg_counts[lidx], 0u); }
+    workgroupBarrier();
+
+    let w = cfg.dims.x;
+    let h = cfg.dims.y;
+    var valid = false;
+    var bin: u32 = 0u;
+
+    if ((gid.x < w) && (gid.y < h)) {
+        let g0 = textureLoad(vis_gbuf0, vec2<i32>(i32(gid.x), i32(gid.y)), 0);
+        if (g0.x != 0u) {
+            let inst = g0.y & 0x7fffffu;
+            let mslot = df_lookup_mat_slot(inst);
+            bin = min(materials[mslot].header.x, 6u);
+            valid = true;
+        }
+    }
+${count_body}
+    workgroupBarrier();
+    if (lidx < 7u) {
+        let c = atomicLoad(&wg_counts[lidx]);
+        if (c > 0u) {
+            atomicAdd(&bin_state[lidx], c);
+        }
+    }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn vis_bin_scatter_gbuf(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+) {
+    if (lidx < 7u) {
+        atomicStore(&wg_counts[lidx], 0u);
+        wg_global_base[lidx] = 0u;
+    }
+    workgroupBarrier();
+
+    let w = cfg.dims.x;
+    let h = cfg.dims.y;
+    var valid = false;
+    var bin: u32 = 0u;
+    var mslot: u32 = 0u;
+    var inst: u32 = 0u;
+    var local_slot: u32 = 0u;
+
+    if ((gid.x < w) && (gid.y < h)) {
+        let g0 = textureLoad(vis_gbuf0, vec2<i32>(i32(gid.x), i32(gid.y)), 0);
+        if (g0.x != 0u) {
+            inst = g0.y & 0x7fffffu;
+            mslot = df_lookup_mat_slot(inst);
+            bin = min(materials[mslot].header.x, 6u);
+            valid = true;
+        }
+    }
+${scatter_body}
+    workgroupBarrier();
+    if (lidx < 7u) {
+        let c = atomicLoad(&wg_counts[lidx]);
+        if (c > 0u) {
+            wg_global_base[lidx] = atomicAdd(&bin_state[16u + lidx], c);
+        }
+    }
+    workgroupBarrier();
+
+    if (valid) {
+        let base_off = atomicLoad(&bin_state[8u + bin]);
+        let dst = base_off + wg_global_base[bin] + local_slot;
+        if (dst < arrayLength(&worklist)) {
+            let xy = (gid.x & 0xffffu) | ((gid.y & 0xffffu) << 16u);
+            let mi = (mslot & 0xffffu) | ((inst & 0xffffu) << 16u);
+            worklist[dst] = VisBinPackedItem(xy, mi);
+        }
+    }
+}
+"""
+}
+
+/// Stage A Material-Binned G-Buffer Resolve Shader (`vis_gbuf_resolve_live_wgsl`):
+/// Evaluates ONLY material decoding (model textures / hardware `binding_array` bindless textures,
+/// normal maps, Substrate DAG slabs, coat / thin-film / emissive parameters, wetness, snow) and
+/// writes directly into the 4 compact Deferred G-Buffer textures (`gbuf_albedo_metal`,
+/// `gbuf_normal_rough`, `gbuf_emissive_ao`, `gbuf_extra`) with ZERO lighting/shadow/lamp VGPRs!
+pub fn vis_gbuf_resolve_live_wgsl(bindless_slots: u32) -> str fails { ShaderError } {
+    let bl_decl = if bindless_slots > 0u32 {
+        """
+@group(2) @binding(0) var bindless_textures: binding_array<texture_2d<f32>, ${bindless_slots}>;
+@group(2) @binding(${bindless_slots}) var bindless_sampler: sampler;
+fn df_sample_bindless(slot: u32, uv: vec2<f32>) -> vec3<f32> {
+    if (slot == 0xffffffffu) { return vec3<f32>(1.0); }
+    let idx = min(slot, ${bindless_slots - 1u32}u);
+    return rgb(textureSampleLevel(bindless_textures[idx], bindless_sampler, uv, 0.0).rgb);
+}
+"""
+    } else {
+        """
+fn df_sample_bindless(slot: u32, uv: vec2<f32>) -> vec3<f32> {
+    let _u = slot;
+    let _v = uv;
+    return vec3<f32>(1.0);
+}
+"""
+    }
+    let body = """
+const DF_GBUF_VALID: u32       = 1u;
+const DF_GBUF_ALLOW_LIGHT: u32 = 2u;
+const DF_GBUF_GROUND_SPEC: u32 = 4u;
+const DF_GBUF_HAS_COAT: u32    = 8u;
+const DF_GBUF_HAS_IRID: u32    = 16u;
+const DF_GBUF_UNLIT: u32       = 32u;
+const DF_GBUF_NO_FOG: u32      = 64u;
+const DF_GBUF_MODEL_SLOT: u32  = 128u;
+const DF_MATERIAL_COUNT: u32   = 2016u;
+const DF_SLAB_FLAG: u32        = 0x80000000u;
+const DF_SLAB_IRID_FLAG: u32   = 0x80000000u;
+const DF_SHADE_VERTEX_TANGENTS: u32 = 8388608u;
+
+struct DfLayerTable { layer: array<vec4f, DF_MATERIAL_COUNT> }
+struct DfModelInstance {
+    mx: vec4f, my: vec4f, mz: vec4f,
+    lx: vec4f, ly: vec4f, lz: vec4f,
+    tint: vec4f,
+    glow: vec4f,
+    response: vec4f,
+    refs: vec4u,
+    uv_xform: vec4f,
+    custom_mat: vec4u,
+}
+
+@group(0) @binding(9)  var df_tile_sampler: sampler;
+@group(0) @binding(10) var df_materials_rgb: texture_2d_array<f32>;
+@group(0) @binding(11) var df_materials_orm: texture_2d_array<f32>;
+@group(0) @binding(12) var<uniform> df_surfaces: DfLayerTable;
+@group(0) @binding(15) var<storage, read> df_model_instances: array<DfModelInstance>;
+@group(0) @binding(26) var<storage, read> df_model_deltas: array<u32>;
+
+struct VisBinConfig {
+    dims: vec4<u32>,
+    light_dir_intensity: vec4<f32>,
+    light_color_amb: vec4<f32>,
+    cam_pos_flags: vec4<f32>,
+}
+
+struct VisBinPackedItem {
+    xy_packed: u32,
+    mat_inst: u32,
+}
+
+struct SubstrateSlab {
+    a: vec4<f32>,
+    b: vec4<f32>,
+    c: vec4<f32>,
+    info: vec4<u32>,
+}
+
+struct SubstrateMaterial {
+    header: vec4<u32>,
+    inst_ops: array<vec4<u32>, 16>,
+    inst_params: array<vec4<f32>, 16>,
+    slabs: array<SubstrateSlab, 8>,
+}
+
+@group(1) @binding(0)  var<uniform> cfg: VisBinConfig;
+@group(1) @binding(1)  var vis_gbuf0: texture_2d<u32>;
+@group(1) @binding(2)  var vis_gbuf1: texture_2d<u32>;
+@group(1) @binding(3)  var<storage, read> materials: array<SubstrateMaterial>;
+@group(1) @binding(4)  var<storage, read> inst_mat_map: array<u32>;
+@group(1) @binding(5)  var<storage, read_write> bin_state: array<atomic<u32>>;
+@group(1) @binding(6)  var<storage, read_write> worklist: array<VisBinPackedItem>;
+@group(1) @binding(7)  var gbuf_albedo_metal_out: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(8)  var gbuf_normal_rough_out: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(9)  var gbuf_emissive_ao_out: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(10) var gbuf_extra_out: texture_storage_2d<rgba16uint, write>;
+${bl_decl}
+struct DfDecodedModel {
+    p: vec3f,
+    V: vec3f,
+    n: vec3f,
+    gn: vec3f,
+    base: vec3f,
+    rough: f32,
+    metal: f32,
+    ao: f32,
+    wetness: f32,
+    emission: vec3f,
+    flags: u32,
+    slab: vec4u,
+    refs_z: u32,
+    uv: vec2f,
+}
+
+fn df_slab_for_res(refs_w: u32) -> vec4u {
+    let row = refs_w >> 8u;
+    if (row == 0u) { return vec4u(0u); }
+    let head = (row - 1u) * 4u;
+    if ((head + 2u) >= arrayLength(&df_model_deltas)) { return vec4u(0u); }
+    let tag = df_model_deltas[head + 2u];
+    if ((tag & DF_SLAB_FLAG) == 0u) { return vec4u(0u); }
+    let s = ((tag & 0x7fffffffu) - 1u) * 4u;
+    if ((s + 3u) >= arrayLength(&df_model_deltas)) { return vec4u(0u); }
+    return vec4u(df_model_deltas[s], df_model_deltas[s + 1u], df_model_deltas[s + 2u], df_model_deltas[s + 3u]);
+}
+
+fn df_pack_rgb5(c: vec3f) -> u32 {
+    let s = sqrt(clamp(c, vec3f(0.0), vec3f(1.0)));
+    let q = vec3u(round(s * 31.0));
+    return (q.x & 31u) | ((q.y & 31u) << 5u) | ((q.z & 31u) << 10u);
+}
+
+fn df_decode_model_pixel(px: u32, py: u32, mslot: u32) -> DfDecodedModel {
+    let coord = vec2<i32>(i32(px), i32(py));
+    let g0 = textureLoad(vis_gbuf0, coord, 0);
+    let g1 = textureLoad(vis_gbuf1, coord, 0);
+    let z = bitcast<f32>(g0.x);
+    let inst = g0.y & 0x7fffffu;
+    let span = exp2((f32((g0.y >> 23u) & 255u) - 128.0) / 12.0);
+    let uv = vec2f(bitcast<f32>(g0.z), bitcast<f32>(g0.w));
+    let gn = vis_oct_decode(unpack2x16snorm(g1.x));
+    let vcol = unpack4x8unorm(g1.z);
+    let tangent = select(vec4f(0.0), unpack4x8snorm(g1.w), (g0.y & 0x80000000u) != 0u);
+
+    let dim_f = vec2f(f32(max(cfg.dims.x, 1u)), f32(max(cfg.dims.y, 1u)));
+    let scr_uv = (vec2f(f32(px), f32(py)) + vec2f(0.5)) / dim_f;
+    let axial = camera_axial(z);
+    let ray = camera_ray(scr_uv);
+    let dir = ray * axial;
+    let p = f.eye.xyz + dir;
+    let V = -dir / max(0.001, length(dir));
+
+    let instance = df_model_instances[min(inst, arrayLength(&df_model_instances) - 1u)];
+    let slab = df_slab_for_res(instance.refs.w);
+    let vertex_blend_r = ((slab.z & DF_SLAB_FLAG) != 0u) && ((slab.z & 7u) == 4u);
+    let v_rgb = select(rgb(vcol.rgb), vec3f(1.0), vertex_blend_r);
+    var base = instance.tint.rgb * v_rgb;
+
+    let mat_flags = instance.refs.y >> 20u;
+    let rough_ov = (mat_flags & 256u) != 0u;
+    let metal_ov = (mat_flags & 512u) != 0u;
+    let wet_direct = (mat_flags & 1024u) != 0u;
+    let rough_base = 1.0 - f32(u32(round((1.0 - sat(instance.response.x)) * 255.0))) / 255.0;
+    let live_glow = instance.response.y > 1.5;
+    let metal_base = sat(instance.response.y - select(0.0, 2.0, live_glow));
+    var rough = rough_base;
+    var metal = metal_base;
+    let wetness_scale = 1.0 - f32(instance.refs.x >> 24u) / 255.0;
+    var wetness = select(f.storm.z * wetness_scale, wetness_scale, wet_direct);
+    var n = gn;
+    var organic = ((instance.refs.z >> 8u) & 7u) == 6u;
+
+    let primary_slot = (instance.refs.z & 255u) | (((instance.custom_mat.z >> 16u) & 15u) << 8u);
+    let glow_slot = (instance.refs.w & 255u) | (((instance.custom_mat.z >> 20u) & 15u) << 8u);
+
+    // Optional hardware bindless texture modulation from compiled Substrate slab 0
+    let bl_slot = materials[mslot].slabs[0u].info.z;
+    if (bl_slot != 0xffffffffu) {
+        base *= df_sample_bindless(bl_slot, uv);
+    }
+
+    if ((primary_slot < DF_MATERIAL_COUNT) && (df_surfaces.layer[primary_slot].x > 0.0)) {
+        let config = df_surfaces.layer[primary_slot];
+        let lod = max(config.y, log2(max(0.001, span * config.w)) - 0.36);
+        let tex = textureSampleLevel(df_materials_rgb, df_tile_sampler, uv, i32(primary_slot), lod);
+        let nrm = textureSampleLevel(df_materials_orm, df_tile_sampler, uv, i32(primary_slot), lod);
+        base *= rgb(tex.rgb);
+        rough = select(rough * nrm.z, rough_base, rough_ov);
+        metal = select(metal * nrm.w, metal_base, metal_ov);
+        let delta = max(vec2f(-1.0), (nrm.xy * 255.0 - 128.0) / 127.0);
+        if ((abs(tangent.w) > 0.5) && ((f.shading.x & DF_SHADE_VERTEX_TANGENTS) != 0u)) {
+            let along = tangent.xyz - gn * dot(gn, tangent.xyz);
+            if (dot(along, along) > 1e-12) {
+                let t_axis = normalize(along);
+                let b_axis = cross(gn, t_axis) * sign(tangent.w);
+                n = normalize(gn * sqrt(max(0.035, 1.0 - dot(delta, delta))) + t_axis * delta.x + b_axis * delta.y);
+            }
+        } else {
+            let inv_res = vec2f(1.0) / dim_f;
+            let rx = camera_ray(scr_uv + vec2f(inv_res.x, 0.0));
+            let ry = camera_ray(scr_uv + vec2f(0.0, inv_res.y));
+            let dc = dot(ray, gn);
+            let drx = dot(rx, gn);
+            let dry = dot(ry, gn);
+            let dx = select((rx - ray) * axial, rx * (axial * dc / drx) - ray * axial, (abs(drx) > 1e-4) && (abs(dc) > 1e-4));
+            let dy = select((ry - ray) * axial, ry * (axial * dc / dry) - ray * axial, (abs(dry) > 1e-4) && (abs(dc) > 1e-4));
+            let a = cross(dy, gn);
+            let b = cross(gn, dx);
+            let t_v = a * span;
+            let b_v = b * span;
+            let inv = inverseSqrt(max(1e-15, max(dot(t_v, t_v), dot(b_v, b_v))));
+            n = normalize(gn * sqrt(max(0.035, 1.0 - dot(delta, delta))) + (b_v * delta.y - t_v * delta.x) * inv);
+        }
+        if ((u32(config.z) & 2u) != 0u) {
+            organic = true;
+            n = normalize(mix(gn, n, 0.58) + vec3f(0.0, 0.0001, 0.0));
+            n = select(n, -n, dot(n, V) < 0.0);
+            metal = 0.0;
+            rough = max(0.51, rough);
+        }
+    }
+
+    if (f.storm.w > 0.0001) {
+        let grain = anchored_noise(p.xz * 4.2 + p.y * 0.92, f.origin.xz * 4.2 + f.origin.y * 0.92);
+        let cling = smoothstep(0.039, 0.78, n.y + (grain - 0.5) * 0.43);
+        let coverage = smoothstep(0.0, 0.73, cling * 1.18 + f.storm.w - 1.03) * smoothstep(0.0, 0.21, f.storm.w);
+        base = mix(base, vec3f(0.66, 0.75, 0.81) * (0.89 + 0.19 * grain), coverage);
+        n = normalize(mix(n, vec3f(0.0, 1.0, 0.0), coverage * 0.41));
+        rough = mix(rough, 0.84, coverage);
+        metal *= 1.0 - coverage;
+        wetness *= 1.0 - coverage;
+    }
+
+    base *= 1.0 - 0.19 * wetness;
+    rough = mix(rough, max(0.118, rough * 0.384), wetness);
+
+    var emission = instance.glow.rgb;
+    if ((glow_slot < DF_MATERIAL_COUNT) && (df_surfaces.layer[glow_slot].x > 0.0)) {
+        let gcfg = df_surfaces.layer[glow_slot];
+        let glod = max(gcfg.y, log2(max(0.001, span * gcfg.w)) - 0.36);
+        let gtex = textureSampleLevel(df_materials_rgb, df_tile_sampler, uv, i32(glow_slot), glod);
+        emission *= rgb(gtex.rgb);
+    }
+
+    var flags = DF_GBUF_VALID | DF_GBUF_MODEL_SLOT;
+    if ((instance.refs.x & 0x00ffffffu) != 1001u) { flags |= DF_GBUF_ALLOW_LIGHT; }
+    if (organic) { flags |= DF_GBUF_GROUND_SPEC; }
+    if ((instance.custom_mat.z & 128u) != 0u) { flags |= DF_GBUF_NO_FOG; }
+
+    return DfDecodedModel(p, V, n, gn, base, clamp(rough, 0.04, 1.0), sat(metal), 1.0, sat(wetness), emission, flags, slab, instance.refs.z, uv);
+}
+
+fn df_store_gbuf(
+    px: u32, py: u32,
+    base: vec3f, metal: f32,
+    n: vec3f, gn: vec3f, spec_rough: f32, coat_w: f32,
+    emission: vec3f, ao: f32,
+    flags: u32, wetness: f32, coat_ri: u32, extra_w: u32,
+) {
+    let coord = vec2<i32>(i32(px), i32(py));
+    let wet_u8 = u32(round(sat(wetness) * 255.0));
+    textureStore(gbuf_albedo_metal_out, coord, vec4f(base, metal));
+    textureStore(gbuf_normal_rough_out, coord, vec4f(oct_encode(n), spec_rough, coat_w));
+    textureStore(gbuf_emissive_ao_out, coord, vec4f(emission, ao));
+    textureStore(gbuf_extra_out, coord, vec4u(pack_oct2x8(gn), (flags & 255u) | (wet_u8 << 8u), coat_ri, extra_w));
+}
+
+fn df_extract_coat(d: DfDecodedModel, mslot: u32) -> vec4u {
+    // Returns (has_coat_u, coat_w_u8, coat_ri, coat_tint_w)
+    if ((d.slab.x & 255u) > 0u) {
+        let cw_u8 = d.slab.x & 255u;
+        let cr_u8 = (d.slab.x >> 8u) & 255u;
+        let cior_u8 = (d.slab.x >> 16u) & 255u;
+        let ct_rgb5 = (d.slab.y >> 16u) & 0x7fffu;
+        return vec4u(1u, cw_u8, cr_u8 | (cior_u8 << 8u), ct_rgb5 | 0x8000u);
+    }
+    let fam = (d.refs_z >> 8u) & 7u;
+    if (fam == 1u) {
+        let cw_u8 = u32(round((f32((d.refs_z >> 11u) & 127u) / 127.0) * 255.0));
+        let cr_u8 = u32(round((f32((d.refs_z >> 18u) & 127u) / 127.0) * 255.0));
+        let cior_u8 = u32(round((f32(d.refs_z >> 25u) / 127.0) * 255.0));
+        return vec4u(1u, cw_u8, cr_u8 | (cior_u8 << 8u), 0u);
+    }
+    let scnt = min(materials[mslot].header.z, 8u);
+    for (var s = 0u; s < scnt; s++) {
+        let sl = materials[mslot].slabs[s];
+        if (sl.info.x == 1u) {
+            let cw_u8 = u32(round(sat(sl.b.z) * 255.0));
+            let cr_u8 = u32(round(sat(sl.a.w) * 255.0));
+            let cior_u8 = u32(round(sat((sl.b.x - 1.0) / 1.5) * 255.0));
+            let ct_rgb5 = df_pack_rgb5(sl.a.xyz);
+            return vec4u(1u, cw_u8, cr_u8 | (cior_u8 << 8u), ct_rgb5 | 0x8000u);
+        }
+    }
+    return vec4u(0u);
+}
+
+fn df_extract_irid(d: DfDecodedModel, mslot: u32) -> vec2u {
+    // Returns (has_irid_u, packed_irid_w)
+    if (((d.slab.y & DF_SLAB_IRID_FLAG) != 0u) && ((d.slab.z & DF_SLAB_FLAG) == 0u)) {
+        let f_u = u32(round((f32(d.slab.z & 255u) / 255.0) * 15.0));
+        let ior_u = u32(round((f32((d.slab.z >> 8u) & 255u) / 255.0) * 15.0));
+        let th_u = u32(round((f32((d.slab.z >> 16u) & 4095u) / 4095.0) * 255.0));
+        if (f_u > 0u) { return vec2u(1u, (f_u & 15u) | ((ior_u & 15u) << 4u) | ((th_u & 255u) << 8u)); }
+    }
+    let scnt = min(materials[mslot].header.z, 8u);
+    for (var s = 0u; s < scnt; s++) {
+        let sl = materials[mslot].slabs[s];
+        if (sl.info.x == 4u) {
+            let f_u = u32(round(sat(sl.c.y) * 15.0));
+            let ior_u = u32(round(sat((sl.b.w - 1.0) / 1.5) * 15.0));
+            let th_u = u32(round(sat(sl.c.x / 1200.0) * 255.0));
+            if (f_u > 0u) { return vec2u(1u, (f_u & 15u) | ((ior_u & 15u) << 4u) | ((th_u & 255u) << 8u)); }
+        }
+    }
+    return vec2u(0u);
+}
+
+// Bin 0: SimpleOpaque (zero clearcoat, zero iridescence, zero SSS, ultra-low VGPRs!)
+@compute @workgroup_size(64, 1, 1)
+fn vis_gbuf_resolve_simple_opaque(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[0u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[8u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let d = df_decode_model_pixel(px, py, mslot);
+    df_store_gbuf(px, py, d.base, d.metal, d.n, d.gn, d.rough, 0.0, d.emission, d.ao, d.flags, d.wetness, 0u, 0u);
+}
+
+// Bin 1: AnisoCoat (decodes clearcoat slab into G-Buffer)
+@compute @workgroup_size(64, 1, 1)
+fn vis_gbuf_resolve_aniso_coat(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[1u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[9u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let d = df_decode_model_pixel(px, py, mslot);
+    let coat = df_extract_coat(d, mslot);
+    var flags = d.flags;
+    var coat_w = 0.0;
+    if (coat.x != 0u) {
+        flags |= DF_GBUF_HAS_COAT;
+        coat_w = f32(coat.y) * (1.0 / 255.0);
+    }
+    df_store_gbuf(px, py, d.base, d.metal, d.n, d.gn, d.rough, coat_w, d.emission, d.ao, flags, d.wetness, coat.z, coat.w);
+}
+
+// Bin 2: Subsurface
+@compute @workgroup_size(64, 1, 1)
+fn vis_gbuf_resolve_subsurface(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[2u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[10u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let d = df_decode_model_pixel(px, py, mslot);
+    df_store_gbuf(px, py, d.base, d.metal, d.n, d.gn, d.rough, 0.0, d.emission, d.ao, d.flags | DF_GBUF_GROUND_SPEC, d.wetness, 0u, 0u);
+}
+
+// Bin 3: ThinFilmFuzz
+@compute @workgroup_size(64, 1, 1)
+fn vis_gbuf_resolve_thin_film_fuzz(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[3u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[11u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let d = df_decode_model_pixel(px, py, mslot);
+    let irid = df_extract_irid(d, mslot);
+    var flags = d.flags;
+    if (irid.x != 0u) { flags |= DF_GBUF_HAS_IRID; }
+    df_store_gbuf(px, py, d.base, d.metal, d.n, d.gn, d.rough, 0.0, d.emission, d.ao, flags, d.wetness, 0u, irid.y);
+}
+
+// Bin 4: MultiLayerComplex (supports both ClearCoat + ThinFilm simultaneously!)
+@compute @workgroup_size(64, 1, 1)
+fn vis_gbuf_resolve_multi_layer_complex(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[4u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[12u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let d = df_decode_model_pixel(px, py, mslot);
+    let coat = df_extract_coat(d, mslot);
+    let irid = df_extract_irid(d, mslot);
+    var flags = d.flags;
+    var coat_w = 0.0;
+    var extra_w = coat.w;
+    if (coat.x != 0u) {
+        flags |= DF_GBUF_HAS_COAT;
+        coat_w = f32(coat.y) * (1.0 / 255.0);
+    }
+    if (irid.x != 0u) {
+        flags |= DF_GBUF_HAS_IRID;
+        extra_w = irid.y;
+    }
+    df_store_gbuf(px, py, d.base, d.metal, d.n, d.gn, d.rough, coat_w, d.emission, d.ao, flags, d.wetness, coat.z, extra_w);
+}
+
+// Bin 5: HairEye
+@compute @workgroup_size(64, 1, 1)
+fn vis_gbuf_resolve_hair_eye(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[5u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[13u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let d = df_decode_model_pixel(px, py, mslot);
+    df_store_gbuf(px, py, d.base, d.metal, d.n, d.gn, d.rough, 0.0, d.emission, d.ao, d.flags, d.wetness, 0u, 0u);
+}
+
+// Bin 6: EmissiveOnly (marks pixel unlit so Stage B skips all shadow/lamp/DDGI evaluation!)
+@compute @workgroup_size(64, 1, 1)
+fn vis_gbuf_resolve_emissive_only(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[6u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[14u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let d = df_decode_model_pixel(px, py, mslot);
+    let em = select(d.emission, max(materials[mslot].slabs[0u].a.xyz, d.base), all(d.emission <= vec3f(0.0)));
+    df_store_gbuf(px, py, d.base, 0.0, d.n, d.gn, 1.0, 0.0, em, 1.0, d.flags | DF_GBUF_UNLIT, 0.0, 0u, 0u);
+}
+"""
+    linked_text(body, TextOptions { lighting: false })?
+}
+
+/// Live GPU handles passed into `MaterialBinnedVisResolve.prepare_deferred` (non-Copy to avoid `large_copy_struct`).
+pub struct VisDeferredInputs {
+    pub frame: pe_gpu_abi.Buffer
+    pub joints: pe_gpu_abi.Buffer
+    pub instances: pe_gpu_abi.Buffer
+    pub deltas: pe_gpu_abi.Buffer
+    pub vertices: pe_gpu_abi.Buffer
+    pub depth_view: pe_gpu_abi.ImageView
+    pub sw_gbuf0: Option<pe_gpu_abi.ImageView> = .None
+    pub sw_gbuf1: Option<pe_gpu_abi.ImageView> = .None
+    pub reads: Vec<pe_gpu_abi.BindGroupEntry>
+}
+
+/// Complete Stage A (HW VisBuffer + Scenery G-Buffer + 7-Bin Substrate Material G-Buffer Resolve)
+/// + Stage B (Split Full Deferred Lighting: Sun CSM/VSM -> Clustered Lamps -> GI/IBL/Composite)
+/// GPU state owned by `MaterialBinnedVisResolve`. All leases retire cleanly in `vis_deferred_retire`.
+pub struct VisDeferredState {
+    pub signals: Signals
+    pub vsm_forward_bound: bool
+    pub bindless_slots: u32
+    pub inst_map_cap: u32
+
+    // Stage A + B intermediate textures (compact 32 B/px G-Buffer + 32 B/px HW VisBuffer + 12 B/px split light)
+    pub vis_hw_gbuf0_img: pe_gpu_abi.Image
+    pub vis_hw_gbuf0_view: pe_gpu_abi.ImageView
+    pub vis_hw_gbuf1_img: pe_gpu_abi.Image
+    pub vis_hw_gbuf1_view: pe_gpu_abi.ImageView
+    pub gbuf_albedo_img: pe_gpu_abi.Image
+    pub gbuf_albedo_view: pe_gpu_abi.ImageView
+    pub gbuf_normal_img: pe_gpu_abi.Image
+    pub gbuf_normal_view: pe_gpu_abi.ImageView
+    pub gbuf_emissive_img: pe_gpu_abi.Image
+    pub gbuf_emissive_view: pe_gpu_abi.ImageView
+    pub gbuf_extra_img: pe_gpu_abi.Image
+    pub gbuf_extra_view: pe_gpu_abi.ImageView
+    pub sun_vis_img: pe_gpu_abi.Image
+    pub sun_vis_view: pe_gpu_abi.ImageView
+    pub lamp_rad_img: pe_gpu_abi.Image
+    pub lamp_rad_view: pe_gpu_abi.ImageView
+    pub zero_lamp_img: pe_gpu_abi.Image
+    pub zero_lamp_view: pe_gpu_abi.ImageView
+    pub refl_img: pe_gpu_abi.Image
+    pub refl_view: pe_gpu_abi.ImageView
+    pub coat_refl_img: pe_gpu_abi.Image
+    pub coat_refl_view: pe_gpu_abi.ImageView
+
+    // Compact 8-byte worklist + bin counters + instance->material map
+    pub bin_state_buf: pe_gpu_abi.Buffer
+    pub inst_mat_map_buf: pe_gpu_abi.Buffer
+    pub packed_worklist_buf: pe_gpu_abi.Buffer
+
+    // Shader modules
+    pub deferred_mod: pe_gpu_abi.ShaderModule
+    pub classify_gbuf_mod: pe_gpu_abi.ShaderModule
+    pub prefix_mod: pe_gpu_abi.ShaderModule
+    pub resolve_gbuf_mod: pe_gpu_abi.ShaderModule
+    pub sw_merge_mod: pe_gpu_abi.ShaderModule
+
+    // Explicit layouts for Stage A bin classify & resolve
+    pub classify_bgl: pe_gpu_abi.BindGroupLayout
+    pub classify_pl: pe_gpu_abi.PipelineLayout
+    pub resolve_bin_bgl: pe_gpu_abi.BindGroupLayout
+    pub resolve_engine_bgl: pe_gpu_abi.BindGroupLayout
+    pub bindless_bgl: Option<pe_gpu_abi.BindGroupLayout>
+    pub bindless_bg: Option<pe_gpu_abi.BindGroup>
+    pub resolve_pl: pe_gpu_abi.PipelineLayout
+
+    // Stage A pipelines
+    pub vis_hw_models_pipe: pe_gpu_abi.RenderPipeline
+    pub sw_merge_pipe: pe_gpu_abi.RenderPipeline
+    pub scenery_gbuf_pipe: pe_gpu_abi.RenderPipeline
+    pub count_pipe: pe_gpu_abi.ComputePipeline
+    pub prefix_pipe: pe_gpu_abi.ComputePipeline
+    pub scatter_pipe: pe_gpu_abi.ComputePipeline
+    pub resolve_gbuf_pipes: [pe_gpu_abi.ComputePipeline; 7]
+
+    // Stage B split deferred lighting pipelines
+    pub sun_csm_vsm_pipe: pe_gpu_abi.ComputePipeline
+    pub lamps_mapped_pipe: Option<pe_gpu_abi.RenderPipeline>
+    pub lamps_ris_pipe: Option<pe_gpu_abi.RenderPipeline>
+    pub refl_pipe: pe_gpu_abi.ComputePipeline
+    pub gi_ibl_pipe: pe_gpu_abi.RenderPipeline
+
+    // Persistent & lazily-cached bind groups (0 allocations on steady-state frames!)
+    pub classify_bg: pe_gpu_abi.BindGroup
+    pub prefix_bg: pe_gpu_abi.BindGroup
+    pub resolve_bin_bg: pe_gpu_abi.BindGroup
+    pub resolve_engine_bg: Option<pe_gpu_abi.BindGroup>
+    pub resolve_engine_key: u64
+    pub vis_hw_models_bg: Option<pe_gpu_abi.BindGroup>
+    pub vis_hw_models_key: [u32; 5]
+    pub sw_merge_bg: Option<pe_gpu_abi.BindGroup>
+    pub sw_merge_key: [u32; 2]
+    pub scenery_gbuf_bg: Option<pe_gpu_abi.BindGroup>
+    pub scenery_gbuf_key: u64
+    pub sun_g0_bg: Option<pe_gpu_abi.BindGroup>
+    pub sun_g0_key: u64
+    pub sun_g1_bg: Option<pe_gpu_abi.BindGroup>
+    pub sun_g1_depth_id: u32
+    pub lamps_mapped_g0_bg: Option<pe_gpu_abi.BindGroup>
+    pub lamps_mapped_g0_key: u64
+    pub lamps_mapped_g1_bg: Option<pe_gpu_abi.BindGroup>
+    pub lamps_mapped_g1_depth_id: u32
+    pub lamps_ris_g0_bg: Option<pe_gpu_abi.BindGroup>
+    pub lamps_ris_g0_key: u64
+    pub lamps_ris_g1_bg: Option<pe_gpu_abi.BindGroup>
+    pub lamps_ris_g1_depth_id: u32
+    pub refl_g0_bg: Option<pe_gpu_abi.BindGroup>
+    pub refl_g0_key: u64
+    pub refl_g1_bg: Option<pe_gpu_abi.BindGroup>
+    pub refl_g1_depth_id: u32
+    pub gi_g0_bg: Option<pe_gpu_abi.BindGroup>
+    pub gi_g0_key: u64
+    pub gi_g1_bg_lit: Option<pe_gpu_abi.BindGroup>
+    pub gi_g1_bg_nolamp: Option<pe_gpu_abi.BindGroup>
+    pub gi_g1_depth_id: u32
+    pub deferred_bytes: u64
+}
+
+priv fn df_pick_entries(reads: [pe_gpu_abi.BindGroupEntry], wanted: [u32]) -> Vec<pe_gpu_abi.BindGroupEntry> {
+    let out = Vec.with_capacity<pe_gpu_abi.BindGroupEntry>(wanted.len())
+    for i in 0u64..wanted.len() {
+        let w = wanted[i]
+        for j in 0u64..reads.len() {
+            if reads[j].binding == w {
+                out.push(reads[j])
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn df_entries_digest(entries: [pe_gpu_abi.BindGroupEntry]) -> u64 {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        h = (h ^ e.binding.to_u64() ^ (e.res_id.to_u64() << 8u64) ^ (e.res_kind.to_u64() << 40u64)).wrapping_mul(0x0000_0100_0000_01b3u64)
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// Creates a Full-Fidelity 2-Stage Deferred Material-Binned VisBuffer + Split Lighting pipeline
+/// (`vis_hw_models` + `scenery_gbuf` + 7-bin Substrate G-Buffer Resolve + `deferred_sun_csm_vsm`
+/// + `deferred_lamps` + `deferred_gi_ibl`) at full `(width, height)` resolution (including 2560x1440 / 4K!).
+pub fn MaterialBinnedVisResolve.create_deferred(
+    mut device: pe_gpu_abi.GpuDevice,
+    width: u32,
+    height: u32,
+    max_materials: u32,
+    signals: Signals,
+    vsm_forward_bound: bool,
+    requested_bindless_slots: u32 = 0u32,
+) -> MaterialBinnedVisResolve fails { ShaderError, pe_gpu_abi.AbiError } {
+    let w = if width > 0u32 { width } else { 1u32 }
+    let h = if height > 0u32 { height } else { 1u32 }
+    let mats = if max_materials > 0u32 { max_materials } else { 1u32 }
+    let pixels = w.to_u64() * h.to_u64()
+    let subgroups = device.has_subgroups()
+    let bindless_slots: u32 = if requested_bindless_slots > 0u32 && device.has_bindless_textures() {
+        let cap_hw = if device.max_bindless_textures > 4u32 { device.max_bindless_textures - 2u32 } else { 0u32 }
+        std.num.min(requested_bindless_slots, cap_hw)
+    } else {
+        0u32
+    }
+
+    // Minimal 1x1 legacy placeholders so 1440p deferred allocates ZERO unused synthetic VRAM.
+    let base = MaterialBinnedVisResolve.create_with_subgroups(mut device, 1u32, 1u32, mats, false)?
+    let inst_map_cap = 4096u32
+    let bin_state_bytes = 24u64 * 4u64
+    let inst_map_bytes = inst_map_cap.to_u64() * 4u64
+    let packed_wl_bytes = pixels * std.Pod.pod_size<VisBinPackedItemGpu>()
+
+    let bin_state_buf = device.create_buffer("vis_df_bin_state", gpu.BufferDesc {
+        size: bin_state_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+    })?
+    let inst_mat_map_buf = device.create_buffer("vis_df_inst_mat_map", gpu.BufferDesc {
+        size: inst_map_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let init_map = Vec.filled<VisBinWordGpu>(inst_map_cap.to_u64(), VisBinWordGpu { word: 0xffff_ffffu32 })
+    device.queue_write_buffer(inst_mat_map_buf, 0u32, std.pod.vec_as_bytes<VisBinWordGpu>(init_map))?
+    let packed_worklist_buf = device.create_buffer("vis_df_worklist", gpu.BufferDesc {
+        size: packed_wl_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+
+    let gbuf_usage = gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED | gpu.TEX_STORAGE
+    let vis_hw_gbuf0_img = device.create_image("vis_df_hw_gbuf0", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_RGBA32UINT, usage: gbuf_usage
+    })?
+    let vis_hw_gbuf0_view = device.create_image_view(vis_hw_gbuf0_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let vis_hw_gbuf1_img = device.create_image("vis_df_hw_gbuf1", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_RGBA32UINT, usage: gbuf_usage
+    })?
+    let vis_hw_gbuf1_view = device.create_image_view(vis_hw_gbuf1_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+
+    let gbuf_albedo_img = device.create_image("vis_df_gbuf_albedo", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gbuf_usage
+    })?
+    let gbuf_albedo_view = device.create_image_view(gbuf_albedo_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let gbuf_normal_img = device.create_image("vis_df_gbuf_normal", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gbuf_usage
+    })?
+    let gbuf_normal_view = device.create_image_view(gbuf_normal_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let gbuf_emissive_img = device.create_image("vis_df_gbuf_emissive", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gbuf_usage
+    })?
+    let gbuf_emissive_view = device.create_image_view(gbuf_emissive_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let gbuf_extra_img = device.create_image("vis_df_gbuf_extra", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_RGBA16UINT, usage: gbuf_usage
+    })?
+    let gbuf_extra_view = device.create_image_view(gbuf_extra_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+
+    let sun_vis_img = device.create_image("vis_df_sun_vis", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_R32FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_STORAGE
+    })?
+    let sun_vis_view = device.create_image_view(sun_vis_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let lamp_rad_img = device.create_image("vis_df_lamp_rad", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+    })?
+    let lamp_rad_view = device.create_image_view(lamp_rad_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let refl_img = device.create_image("vis_df_refl", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_STORAGE
+    })?
+    let refl_view = device.create_image_view(refl_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let coat_refl_img = device.create_image("vis_df_coat_refl", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_STORAGE
+    })?
+    let coat_refl_view = device.create_image_view(coat_refl_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let zero_lamp_img = device.create_image("vis_df_zero_lamp", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+    })?
+    let zero_lamp_view = device.create_image_view(zero_lamp_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let zero_px: [u8; 8] = [0u8; 8]
+    device.write_image(zero_lamp_img, 0u32, [0u32, 0u32, 0u32], [1u32, 1u32, 1u32], 8u32, 1u32, zero_px)?
+
+    let deferred_src = deferred_link_wgsl(signals, vsm_forward_bound)?
+    let deferred_mod = device.create_shader_module("deferred_light", deferred_src)?
+    let classify_gbuf_mod = device.create_shader_module("vis_bin_classify_gbuf", vis_bin_classify_gbuf_wgsl(subgroups))?
+    let prefix_mod = device.create_shader_module("vis_df_prefix", vis_bin_build_prefix_indirect_wgsl())?
+    let resolve_gbuf_mod = device.create_shader_module("vis_gbuf_resolve", vis_gbuf_resolve_live_wgsl(bindless_slots)?)?
+    let sw_merge_mod = device.create_shader_module("vis_sw_merge", vis_sw_merge_wgsl())?
+
+    let classify_bgl = device.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.texture(1u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.SAMPLE_UINT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(2u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.SAMPLE_UINT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.buffer(3u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(4u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(5u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_STORAGE),
+        pe_gpu_abi.Slot.buffer(6u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_STORAGE),
+    ])?
+    let classify_pl = device.create_pipeline_layout([classify_bgl])?
+
+    let resolve_engine_bgl = device.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.sampler(9u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.SAMPLER_FILTERING),
+        pe_gpu_abi.Slot.texture(10u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D_ARRAY),
+        pe_gpu_abi.Slot.texture(11u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D_ARRAY),
+        pe_gpu_abi.Slot.buffer(12u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.buffer(15u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(26u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+    ])?
+    let resolve_bin_bgl = device.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.texture(1u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.SAMPLE_UINT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(2u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.SAMPLE_UINT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.buffer(3u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(4u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(5u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_STORAGE),
+        pe_gpu_abi.Slot.buffer(6u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_STORAGE),
+        pe_gpu_abi.Slot.storage_texture(7u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.STORE_WRITE, pe_gpu_abi.VIEW_2D, pe_gpu_abi.FMT_RGBA16FLOAT),
+        pe_gpu_abi.Slot.storage_texture(8u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.STORE_WRITE, pe_gpu_abi.VIEW_2D, pe_gpu_abi.FMT_RGBA16FLOAT),
+        pe_gpu_abi.Slot.storage_texture(9u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.STORE_WRITE, pe_gpu_abi.VIEW_2D, pe_gpu_abi.FMT_RGBA16FLOAT),
+        pe_gpu_abi.Slot.storage_texture(10u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.STORE_WRITE, pe_gpu_abi.VIEW_2D, pe_gpu_abi.FMT_RGBA16UINT),
+    ])?
+    let bindless_bgl: Option<pe_gpu_abi.BindGroupLayout> = if bindless_slots > 0u32 {
+        .Some(device.create_layout([
+            pe_gpu_abi.Slot.texture_array(0u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D, bindless_slots),
+            pe_gpu_abi.Slot.sampler(bindless_slots, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.SAMPLER_FILTERING),
+        ])?)
+    } else {
+        .None
+    }
+    let resolve_pl = match bindless_bgl {
+        .Some(bbgl) => device.create_pipeline_layout([resolve_engine_bgl, resolve_bin_bgl, bbgl])?
+        .None => device.create_pipeline_layout([resolve_engine_bgl, resolve_bin_bgl])?
+    }
+
+    let vis_hw_models_pipe = device.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "vis_hw_models"
+        vertex: deferred_mod
+        vertex_entry: "deferred_vis_models_vs"
+        fragment: .Some(deferred_mod)
+        fragment_entry: "deferred_vis_models_fs"
+        buffers: crowd_layout()
+        targets: [
+            pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA32UINT },
+            pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA32UINT },
+        ]
+        depth: .Some(pe_gpu_abi.DepthState { format: pe_gpu_abi.FMT_DEPTH32FLOAT, write: false, compare: pe_gpu_abi.CMP_EQUAL })
+        topology: pe_gpu_abi.TRIANGLES
+        cull: pe_gpu_abi.CULL_NONE
+    })?
+
+    let sw_merge_pipe = device.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "vis_sw_merge"
+        vertex: sw_merge_mod
+        vertex_entry: "vis_sw_merge_vs"
+        fragment: .Some(sw_merge_mod)
+        fragment_entry: "vis_sw_merge_fs"
+        targets: [
+            pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA32UINT },
+            pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA32UINT },
+        ]
+        depth: .Some(pe_gpu_abi.DepthState { format: pe_gpu_abi.FMT_DEPTH32FLOAT, write: true, compare: pe_gpu_abi.CMP_GREATER })
+        topology: pe_gpu_abi.TRIANGLES
+        cull: pe_gpu_abi.CULL_NONE
+    })?
+
+    let scenery_gbuf_pipe = device.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "scenery_gbuf"
+        vertex: deferred_mod
+        vertex_entry: "deferred_scenery_vs"
+        fragment: .Some(deferred_mod)
+        fragment_entry: "deferred_scenery_fs"
+        buffers: scenery_layout()
+        targets: [
+            pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT },
+            pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT },
+            pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT },
+            pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16UINT },
+        ]
+        depth: .Some(pe_gpu_abi.DepthState { format: pe_gpu_abi.FMT_DEPTH32FLOAT, write: false, compare: pe_gpu_abi.CMP_EQUAL })
+        topology: pe_gpu_abi.TRIANGLES
+        cull: pe_gpu_abi.CULL_NONE
+    })?
+
+    let count_pipe = device.create_compute_pipeline(classify_pl.id, classify_gbuf_mod, "vis_bin_count_gbuf", false)?
+    let scatter_pipe = device.create_compute_pipeline(classify_pl.id, classify_gbuf_mod, "vis_bin_scatter_gbuf", false)?
+    let prefix_pipe = device.create_compute_pipeline(0u32, prefix_mod, "vis_bin_build_prefix_indirect", false)?
+
+    let rp0 = device.create_compute_pipeline(resolve_pl.id, resolve_gbuf_mod, "vis_gbuf_resolve_simple_opaque", false)?
+    let rp1 = device.create_compute_pipeline(resolve_pl.id, resolve_gbuf_mod, "vis_gbuf_resolve_aniso_coat", false)?
+    let rp2 = device.create_compute_pipeline(resolve_pl.id, resolve_gbuf_mod, "vis_gbuf_resolve_subsurface", false)?
+    let rp3 = device.create_compute_pipeline(resolve_pl.id, resolve_gbuf_mod, "vis_gbuf_resolve_thin_film_fuzz", false)?
+    let rp4 = device.create_compute_pipeline(resolve_pl.id, resolve_gbuf_mod, "vis_gbuf_resolve_multi_layer_complex", false)?
+    let rp5 = device.create_compute_pipeline(resolve_pl.id, resolve_gbuf_mod, "vis_gbuf_resolve_hair_eye", false)?
+    let rp6 = device.create_compute_pipeline(resolve_pl.id, resolve_gbuf_mod, "vis_gbuf_resolve_emissive_only", false)?
+
+    let sun_csm_vsm_pipe = device.create_compute_pipeline(0u32, deferred_mod, "deferred_sun_csm_vsm", false)?
+    let lamps_mapped_pipe: Option<pe_gpu_abi.RenderPipeline> = if !signals.strip_lamps {
+        .Some(device.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "deferred_lamps_mapped"
+            vertex: deferred_mod
+            vertex_entry: "fullscreen"
+            fragment: .Some(deferred_mod)
+            fragment_entry: "deferred_lamps_mapped"
+            targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT }]
+            depth: .None
+            topology: pe_gpu_abi.TRIANGLES
+            cull: pe_gpu_abi.CULL_NONE
+        })?)
+    } else {
+        .None
+    }
+    let lamps_ris_pipe: Option<pe_gpu_abi.RenderPipeline> = if !signals.strip_lamps {
+        let sum = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE }
+        .Some(device.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "deferred_lamps_ris"
+            vertex: deferred_mod
+            vertex_entry: "fullscreen"
+            fragment: .Some(deferred_mod)
+            fragment_entry: "deferred_lamps_ris"
+            targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT, blend: .Some(pe_gpu_abi.Blend { color: sum, alpha: sum }) }]
+            depth: .None
+            topology: pe_gpu_abi.TRIANGLES
+            cull: pe_gpu_abi.CULL_NONE
+        })?)
+    } else {
+        .None
+    }
+    let refl_pipe = device.create_compute_pipeline(0u32, deferred_mod, "deferred_reflections", false)?
+
+    let sig_fmts = signals.formats()
+    let gi_targets = Vec.with_capacity<pe_gpu_abi.Target>(sig_fmts.len())
+    for i in 0u64..sig_fmts.len() {
+        gi_targets.push(pe_gpu_abi.Target { format: sig_fmts[i] })
+    }
+    let gi_ibl_pipe = device.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "deferred_gi_ibl"
+        vertex: deferred_mod
+        vertex_entry: "fullscreen"
+        fragment: .Some(deferred_mod)
+        fragment_entry: "deferred_gi_ibl"
+        targets: move gi_targets
+        depth: .None
+        topology: pe_gpu_abi.TRIANGLES
+        cull: pe_gpu_abi.CULL_NONE
+    })?
+
+    let classify_bg = device.create_bind_group(classify_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        whole(0u32, base.cfg_buf), view(1u32, vis_hw_gbuf0_view), view(2u32, vis_hw_gbuf1_view),
+        whole(3u32, base.materials_buf), whole(4u32, inst_mat_map_buf),
+        whole(5u32, bin_state_buf), whole(6u32, packed_worklist_buf),
+    ])?
+    let prefix_bg = device.create_bind_group(prefix_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, bin_state_buf), whole(1u32, base.indirect_args_buf),
+    ])?
+    let resolve_bin_bg = device.create_bind_group(resolve_bin_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 1u32, [
+        whole(0u32, base.cfg_buf), view(1u32, vis_hw_gbuf0_view), view(2u32, vis_hw_gbuf1_view),
+        whole(3u32, base.materials_buf), whole(4u32, inst_mat_map_buf),
+        whole(5u32, bin_state_buf), whole(6u32, packed_worklist_buf),
+        view(7u32, gbuf_albedo_view), view(8u32, gbuf_normal_view),
+        view(9u32, gbuf_emissive_view), view(10u32, gbuf_extra_view),
+    ])?
+
+    let deferred_bytes = bin_state_bytes + inst_map_bytes + packed_wl_bytes + pixels * 92u64
+    base.width = w
+    base.height = h
+    base.subgroups_enabled = subgroups
+    base.bindless_enabled = bindless_slots > 0u32
+    base.bindless_slots = bindless_slots
+    base.buffer_bytes = base.buffer_bytes + deferred_bytes
+    base.deferred = .Some(VisDeferredState {
+        signals, vsm_forward_bound, bindless_slots, inst_map_cap
+        vis_hw_gbuf0_img, vis_hw_gbuf0_view, vis_hw_gbuf1_img, vis_hw_gbuf1_view
+        gbuf_albedo_img, gbuf_albedo_view, gbuf_normal_img, gbuf_normal_view
+        gbuf_emissive_img, gbuf_emissive_view, gbuf_extra_img, gbuf_extra_view
+        sun_vis_img, sun_vis_view, lamp_rad_img, lamp_rad_view, zero_lamp_img, zero_lamp_view
+        refl_img, refl_view, coat_refl_img, coat_refl_view
+        bin_state_buf, inst_mat_map_buf, packed_worklist_buf
+        deferred_mod, classify_gbuf_mod, prefix_mod, resolve_gbuf_mod, sw_merge_mod
+        classify_bgl, classify_pl, resolve_bin_bgl, resolve_engine_bgl
+        bindless_bgl, bindless_bg: .None, resolve_pl
+        vis_hw_models_pipe, sw_merge_pipe, scenery_gbuf_pipe
+        count_pipe, prefix_pipe, scatter_pipe
+        resolve_gbuf_pipes: [rp0, rp1, rp2, rp3, rp4, rp5, rp6]
+        sun_csm_vsm_pipe, lamps_mapped_pipe, lamps_ris_pipe, refl_pipe, gi_ibl_pipe
+        classify_bg, prefix_bg, resolve_bin_bg
+        resolve_engine_bg: .None, resolve_engine_key: 0u64
+        vis_hw_models_bg: .None, vis_hw_models_key: [0u32; 5]
+        sw_merge_bg: .None, sw_merge_key: [0u32; 2]
+        scenery_gbuf_bg: .None, scenery_gbuf_key: 0u64
+        sun_g0_bg: .None, sun_g0_key: 0u64, sun_g1_bg: .None, sun_g1_depth_id: 0u32
+        lamps_mapped_g0_bg: .None, lamps_mapped_g0_key: 0u64, lamps_mapped_g1_bg: .None, lamps_mapped_g1_depth_id: 0u32
+        lamps_ris_g0_bg: .None, lamps_ris_g0_key: 0u64, lamps_ris_g1_bg: .None, lamps_ris_g1_depth_id: 0u32
+        refl_g0_bg: .None, refl_g0_key: 0u64, refl_g1_bg: .None, refl_g1_depth_id: 0u32
+        gi_g0_bg: .None, gi_g0_key: 0u64
+        gi_g1_bg_lit: .None, gi_g1_bg_nolamp: .None, gi_g1_depth_id: 0u32
+        deferred_bytes
+    })
+    move base
+}
+
+/// Checks whether a cached deferred `MaterialBinnedVisResolve` matches active dimensions, `Signals`, and VSM mode.
+pub fn MaterialBinnedVisResolve.is_deferred_compatible(
+    pipe: view MaterialBinnedVisResolve,
+    width: u32,
+    height: u32,
+    signals: Signals,
+    vsm_forward_bound: bool,
+) -> bool {
+    let .Some(df) = pipe.deferred else { return false }
+    pipe.width == width && pipe.height == height && df.signals == signals && df.vsm_forward_bound == vsm_forward_bound
+}
+
+/// Returns `(vis_hw_gbuf0_view, vis_hw_gbuf1_view)` when deferred mode is active.
+pub fn MaterialBinnedVisResolve.deferred_vis_views(
+    pipe: view MaterialBinnedVisResolve,
+) -> Option<(pe_gpu_abi.ImageView, pe_gpu_abi.ImageView)> {
+    let .Some(df) = pipe.deferred else { return .None }
+    .Some((df.vis_hw_gbuf0_view, df.vis_hw_gbuf1_view))
+}
+
+/// Binds a live hardware `binding_array<texture_2d<f32>, N>` table onto deferred Stage A resolve.
+pub fn MaterialBinnedVisResolve.set_deferred_bindless_textures(
+    mut pipe: MaterialBinnedVisResolve,
+    mut device: pe_gpu_abi.GpuDevice,
+    texture_views: [u32],
+    sampler_id: u32,
+) -> bool fails { pe_gpu_abi.AbiError } {
+    if !pipe.bindless_enabled || texture_views.is_empty() { return false }
+    if std.mem.replace(mut pipe.deferred, Option<VisDeferredState>.None) is .Some(df_in) {
+        let df = move df_in
+        if df.bindless_bgl is .Some(bbgl) {
+            let n = df.bindless_slots.to_u64()
+            let padded = Vec.with_capacity<u32>(n)
+            for i in 0u64..n {
+                padded.push(if i < texture_views.len() { texture_views[i] } else { texture_views[0u64] })
+            }
+            if df.bindless_bg is .Some(old_bg) { let _ = device.retire_resource(old_bg.lease) }
+            let made_res = try device.create_bindless_group(pe_gpu_abi.BindlessTableDesc {
+                layout_id: bbgl.id
+                owner_kind: pe_gpu_abi.BG_LAYOUT_EXPLICIT
+                group_index: 2u32
+                base_binding: 0u32
+                array_count: df.bindless_slots
+                sampler_binding: df.bindless_slots
+                sampler_id
+            }, padded.view_of())
+            match made_res {
+                .Ok(bg) => {
+                    df.bindless_bg = .Some(bg)
+                    pipe.deferred = .Some(move df)
+                    return true
+                }
+                .Err(err) => {
+                    pipe.deferred = .Some(move df)
+                    fail err
+                }
+            }
+        }
+        pipe.deferred = .Some(move df)
+    }
+    false
+}
+
+/// Uploads compiled Substrate material table + instance->material map and refreshes cached bind groups
+/// for all Stage A & Stage B passes (0 allocations on steady-state frames!).
+pub fn MaterialBinnedVisResolve.prepare_deferred(
+    mut pipe: MaterialBinnedVisResolve,
+    mut device: pe_gpu_abi.GpuDevice,
+    inputs: view VisDeferredInputs,
+    materials: view SubstrateMaterialTable,
+    inst_mat_slots: [u32],
+    upload_materials: bool,
+) fails { pe_gpu_abi.AbiError } {
+    let mat_cnt = std.num.min(
+        if materials.active_count > 0u32 { materials.active_count } else { materials.materials.len().to_u32() },
+        pipe.max_materials,
+    )
+    let cfg = VisBinConfigGpu.make(
+        pipe.width, pipe.height, std.num.max(mat_cnt, 1u32),
+        pe_math.Vec3.unit_y(), pe_math.Vec3.one(), 1.0f32, 0.1f32, pe_math.Vec3.zero(),
+    )
+    pipe.cfg_scratch[0u64] = cfg
+    device.queue_write_buffer(pipe.cfg_buf, 0u32, std.pod.vec_as_bytes<VisBinConfigGpu>(pipe.cfg_scratch))?
+    if upload_materials {
+        let mat_bytes = materials.bytes()
+        let send_bytes = std.num.min(mat_bytes.len(), pipe.materials_buf.size)
+        if send_bytes > 0u64 {
+            device.queue_write_buffer(pipe.materials_buf, 0u32, mat_bytes[0u64..send_bytes])?
+        }
+    }
+
+    let taken = std.mem.replace(mut pipe.deferred, Option<VisDeferredState>.None)
+    let .Some(df_in) = taken else { return }
+    let df = move df_in
+    let err_out: Option<pe_gpu_abi.AbiError> = .None
+
+    let prep_res: Result<(), pe_gpu_abi.AbiError> = try {
+        if upload_materials && !inst_mat_slots.is_empty() {
+            let n = std.num.min(inst_mat_slots.len(), df.inst_map_cap.to_u64())
+            let pod_words = Vec.with_capacity<VisBinWordGpu>(n)
+            for i in 0u64..n { pod_words.push(VisBinWordGpu { word: inst_mat_slots[i] }) }
+            device.queue_write_buffer(df.inst_mat_map_buf, 0u32, std.pod.vec_as_bytes<VisBinWordGpu>(pod_words))?
+        }
+
+        // 1. Stage A resolve engine @group(0)
+        let re_entries = df_pick_entries(inputs.reads.view_of(), [0u32, 9u32, 10u32, 11u32, 12u32])
+        re_entries.push(whole(15u32, inputs.instances))
+        re_entries.push(whole(26u32, inputs.deltas))
+        let re_key = df_entries_digest(re_entries.view_of())
+        if df.resolve_engine_bg is .None || df.resolve_engine_key != re_key {
+            if df.resolve_engine_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
+            df.resolve_engine_bg = .Some(device.create_bind_group(df.resolve_engine_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, re_entries.view_of())?)
+            df.resolve_engine_key = re_key
+        }
+
+        // 2. Stage A HW model VisBuffer @group(0)
+        let vm_key: [u32; 5] = [inputs.frame.id, inputs.joints.id, inputs.instances.id, inputs.deltas.id, inputs.vertices.id]
+        if df.vis_hw_models_bg is .None || df.vis_hw_models_key != vm_key {
+            if df.vis_hw_models_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
+            df.vis_hw_models_bg = .Some(device.create_bind_group(df.vis_hw_models_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+                whole(0u32, inputs.frame), whole(14u32, inputs.joints), whole(15u32, inputs.instances),
+                whole(26u32, inputs.deltas), whole(60u32, inputs.vertices),
+            ])?)
+            df.vis_hw_models_key = vm_key
+        }
+
+        // 3. Optional SW ModelVisibility merge @group(0)
+        if inputs.sw_gbuf0 is .Some(sw0) && inputs.sw_gbuf1 is .Some(sw1) {
+            let sw_key: [u32; 2] = [sw0.id, sw1.id]
+            if df.sw_merge_bg is .None || df.sw_merge_key != sw_key {
+                if df.sw_merge_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
+                df.sw_merge_bg = .Some(device.create_bind_group(df.sw_merge_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+                    view(0u32, sw0), view(1u32, sw1),
+                ])?)
+                df.sw_merge_key = sw_key
+            }
+        }
+
+        // 4. Stage A Scenery G-Buffer @group(0)
+        let sc_entries = df_pick_entries(inputs.reads.view_of(), [0u32, 8u32, 9u32, 10u32, 11u32, 12u32])
+        let sc_key = df_entries_digest(sc_entries.view_of())
+        if df.scenery_gbuf_bg is .None || df.scenery_gbuf_key != sc_key {
+            if df.scenery_gbuf_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
+            df.scenery_gbuf_bg = .Some(device.create_bind_group(df.scenery_gbuf_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, sc_entries.view_of())?)
+            df.scenery_gbuf_key = sc_key
+        }
+
+        // 5. Stage B1 Sun CSM/VSM @group(0) & @group(1)
+        let sun_entries = if df.vsm_forward_bound {
+            df_pick_entries(inputs.reads.view_of(), [0u32, 3u32, 37u32, 39u32, 64u32, 65u32, 66u32, 67u32, 68u32])
+        } else {
+            df_pick_entries(inputs.reads.view_of(), [0u32, 3u32, 37u32, 39u32])
+        }
+        let sun_key = df_entries_digest(sun_entries.view_of())
+        if df.sun_g0_bg is .None || df.sun_g0_key != sun_key {
+            if df.sun_g0_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
+            df.sun_g0_bg = .Some(device.create_bind_group(df.sun_csm_vsm_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, sun_entries.view_of())?)
+            df.sun_g0_key = sun_key
+        }
+        if df.sun_g1_bg is .None || df.sun_g1_depth_id != inputs.depth_view.id {
+            if df.sun_g1_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
+            df.sun_g1_bg = .Some(device.create_bind_group(df.sun_csm_vsm_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 1u32, [
+                view(0u32, inputs.depth_view), view(2u32, df.gbuf_normal_view),
+                view(4u32, df.gbuf_extra_view), view(5u32, df.sun_vis_view),
+            ])?)
+            df.sun_g1_depth_id = inputs.depth_view.id
+        }
+
+        // 6. Stage B2a Mapped Shadow-Atlas Lamps (zero BVH / zero RIS) & Stage B2b RIS Proxy Lamps (zero PCSS / zero lamp_book)
+        if df.lamps_mapped_pipe is .Some(lmp) {
+            let lm_entries = df_pick_entries(inputs.reads.view_of(), [0u32, 28u32, 29u32, 33u32, 34u32, 44u32, 45u32, 46u32])
+            let lm_key = df_entries_digest(lm_entries.view_of())
+            if df.lamps_mapped_g0_bg is .None || df.lamps_mapped_g0_key != lm_key {
+                if df.lamps_mapped_g0_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
+                df.lamps_mapped_g0_bg = .Some(device.create_bind_group(lmp.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, lm_entries.view_of())?)
+                df.lamps_mapped_g0_key = lm_key
+            }
+            if df.lamps_mapped_g1_bg is .None || df.lamps_mapped_g1_depth_id != inputs.depth_view.id {
+                if df.lamps_mapped_g1_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
+                df.lamps_mapped_g1_bg = .Some(device.create_bind_group(lmp.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 1u32, [
+                    view(0u32, inputs.depth_view), view(1u32, df.gbuf_albedo_view),
+                    view(2u32, df.gbuf_normal_view), view(4u32, df.gbuf_extra_view),
+                ])?)
+                df.lamps_mapped_g1_depth_id = inputs.depth_view.id
+            }
+        }
+        if df.lamps_ris_pipe is .Some(lrp) {
+            let lr_entries = if df.signals.strip_traces {
+                df_pick_entries(inputs.reads.view_of(), [0u32, 23u32, 28u32, 29u32, 45u32, 46u32, 47u32])
+            } else {
+                df_pick_entries(inputs.reads.view_of(), [0u32, 13u32, 23u32, 28u32, 29u32, 45u32, 46u32, 47u32])
+            }
+            let lr_key = df_entries_digest(lr_entries.view_of())
+            if df.lamps_ris_g0_bg is .None || df.lamps_ris_g0_key != lr_key {
+                if df.lamps_ris_g0_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
+                df.lamps_ris_g0_bg = .Some(device.create_bind_group(lrp.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, lr_entries.view_of())?)
+                df.lamps_ris_g0_key = lr_key
+            }
+            if df.lamps_ris_g1_bg is .None || df.lamps_ris_g1_depth_id != inputs.depth_view.id {
+                if df.lamps_ris_g1_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
+                df.lamps_ris_g1_bg = .Some(device.create_bind_group(lrp.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 1u32, [
+                    view(0u32, inputs.depth_view), view(1u32, df.gbuf_albedo_view),
+                    view(2u32, df.gbuf_normal_view), view(3u32, df.gbuf_emissive_view),
+                    view(4u32, df.gbuf_extra_view), view(6u32, df.sun_vis_view),
+                ])?)
+                df.lamps_ris_g1_depth_id = inputs.depth_view.id
+            }
+        }
+
+        // 6b. Stage B2b Split Traced & Local-Box Reflections @group(0) & @group(1)
+        let refl_entries = if df.signals.strip_traces {
+            df_pick_entries(inputs.reads.view_of(), [0u32, 3u32, 6u32, 13u32, 22u32, 23u32, 32u32, 37u32, 39u32, 47u32])
+        } else {
+            df_pick_entries(inputs.reads.view_of(), [0u32, 3u32, 6u32, 13u32, 22u32, 23u32, 29u32, 32u32, 37u32, 39u32, 47u32])
+        }
+        let refl_key = df_entries_digest(refl_entries.view_of())
+        if df.refl_g0_bg is .None || df.refl_g0_key != refl_key {
+            if df.refl_g0_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
+            df.refl_g0_bg = .Some(device.create_bind_group(df.refl_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, refl_entries.view_of())?)
+            df.refl_g0_key = refl_key
+        }
+        if df.refl_g1_bg is .None || df.refl_g1_depth_id != inputs.depth_view.id {
+            if df.refl_g1_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
+            df.refl_g1_bg = .Some(device.create_bind_group(df.refl_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 1u32, [
+                view(0u32, inputs.depth_view), view(1u32, df.gbuf_albedo_view),
+                view(2u32, df.gbuf_normal_view), view(4u32, df.gbuf_extra_view),
+                view(10u32, df.refl_view), view(11u32, df.coat_refl_view),
+            ])?)
+            df.refl_g1_depth_id = inputs.depth_view.id
+        }
+
+        // 7. Stage B3 Lean 5-Binding Full-Fidelity GI + IBL + Clearcoat + Fog @group(0) & @group(1)
+        let gi_entries = df_pick_entries(inputs.reads.view_of(), [0u32, 6u32, 22u32, 23u32, 47u32])
+        let gi_key = df_entries_digest(gi_entries.view_of())
+        if df.gi_g0_bg is .None || df.gi_g0_key != gi_key {
+            if df.gi_g0_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
+            df.gi_g0_bg = .Some(device.create_bind_group(df.gi_ibl_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, gi_entries.view_of())?)
+            df.gi_g0_key = gi_key
+        }
+        if df.gi_g1_bg_lit is .None || df.gi_g1_depth_id != inputs.depth_view.id {
+            if df.gi_g1_bg_lit is .Some(old) { let _ = device.retire_resource(old.lease) }
+            if df.gi_g1_bg_nolamp is .Some(old) { let _ = device.retire_resource(old.lease) }
+            df.gi_g1_bg_lit = .Some(device.create_bind_group(df.gi_ibl_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 1u32, [
+                view(0u32, inputs.depth_view), view(1u32, df.gbuf_albedo_view),
+                view(2u32, df.gbuf_normal_view), view(3u32, df.gbuf_emissive_view),
+                view(4u32, df.gbuf_extra_view), view(6u32, df.sun_vis_view),
+                view(8u32, df.lamp_rad_view), view(9u32, df.vis_hw_gbuf1_view),
+                view(12u32, df.refl_view), view(13u32, df.coat_refl_view),
+            ])?)
+            df.gi_g1_bg_nolamp = .Some(device.create_bind_group(df.gi_ibl_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 1u32, [
+                view(0u32, inputs.depth_view), view(1u32, df.gbuf_albedo_view),
+                view(2u32, df.gbuf_normal_view), view(3u32, df.gbuf_emissive_view),
+                view(4u32, df.gbuf_extra_view), view(6u32, df.sun_vis_view),
+                view(8u32, df.zero_lamp_view), view(9u32, df.vis_hw_gbuf1_view),
+                view(12u32, df.refl_view), view(13u32, df.coat_refl_view),
+            ])?)
+            df.gi_g1_depth_id = inputs.depth_view.id
+        }
+    }
+    if prep_res is .Err(e) { err_out = .Some(e) }
+    pipe.deferred = .Some(move df)
+    if err_out is .Some(e) { fail e }
+}
+
+/// Active geometry inputs for Stage A of the Deferred Material-Binned VisBuffer pass.
+@derive(Copy, Eq)
+pub struct VisDeferredStageAFlags {
+    pub has_hw_models: bool = false
+    pub has_scenery: bool = false
+    pub has_sw_vis: bool = false
+}
+
+/// Encodes Stage A of the Full-Fidelity Deferred Material-Binned VisBuffer pipeline:
+///   1. `"vis_hw_models"`: HW opaque model VisBuffer raster (`CMP_EQUAL`, 0% overdraw)
+///   2. `"vis_sw_merge"`: optional Reverse-Z merge of SW-rasterized `ModelVisibility` clusters
+///   3. `"scenery_gbuf"`: clears & fills unified 32 B/px G-Buffer for terrain/scenery (`CMP_EQUAL`)
+///   4. `"vis_classify_count"` -> `"vis_classify_prefix"` -> `"vis_classify_scatter"` ->
+///      7 specialized indirect `"vis_gbuf_resolve_*"` dispatches writing model pixels to G-Buffer!
+pub fn MaterialBinnedVisResolve.encode_deferred_stage_a(
+    pipe: view MaterialBinnedVisResolve,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    depth_view: pe_gpu_abi.ImageView,
+    flags: VisDeferredStageAFlags,
+    draw_models: |mut pe_gpu_abi.CommandEncoder, pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup| -> (),
+    draw_scenery: |mut pe_gpu_abi.CommandEncoder, pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup| -> (),
+) {
+    let .Some(df) = pipe.deferred else { return }
+    if pipe.bindless_enabled && df.bindless_bg is .None { return }
+    let no_dyn: [u32; 0] = []
+    let gx = (pipe.width + 7u32) / 8u32
+    let gy = (pipe.height + 7u32) / 8u32
+
+    // 1. HW Model VisBuffer Raster (clears vis_hw_gbuf0/1 to 0 in tile memory!)
+    enc.begin_wide_pass(
+        "vis_hw_models",
+        [
+            pe_gpu_abi.PassColor { view: df.vis_hw_gbuf0_view.id, load: pe_gpu_abi.LOAD_CLEAR },
+            pe_gpu_abi.PassColor { view: df.vis_hw_gbuf1_view.id, load: pe_gpu_abi.LOAD_CLEAR },
+        ],
+        .Some(pe_gpu_abi.PassDepth { view: depth_view.id, load: pe_gpu_abi.LOAD_KEEP, store: pe_gpu_abi.STORE_KEEP }),
+        pe_gpu_abi.PassExtra {},
+    )
+    if flags.has_hw_models {
+        if df.vis_hw_models_bg is .Some(vm_bg) {
+            draw_models(mut enc, df.vis_hw_models_pipe, vm_bg)
+        }
+    }
+    enc.end_render_pass()
+
+    // 1b. Optional Reverse-Z merge of SW-rasterized `ModelVisibility` clusters
+    if flags.has_sw_vis {
+        if df.sw_merge_bg is .Some(sw_bg) {
+            enc.begin_wide_pass(
+                "vis_sw_merge",
+                [
+                    pe_gpu_abi.PassColor { view: df.vis_hw_gbuf0_view.id, load: pe_gpu_abi.LOAD_KEEP },
+                    pe_gpu_abi.PassColor { view: df.vis_hw_gbuf1_view.id, load: pe_gpu_abi.LOAD_KEEP },
+                ],
+                .Some(pe_gpu_abi.PassDepth { view: depth_view.id, load: pe_gpu_abi.LOAD_KEEP, store: pe_gpu_abi.STORE_KEEP }),
+                pe_gpu_abi.PassExtra {},
+            )
+            enc.set_render_pipeline(df.sw_merge_pipe)
+            enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, sw_bg, no_dyn)
+            enc.draw(3u32, 1u32, 0u32, 0u32)
+            enc.end_render_pass()
+        }
+    }
+
+    // 2. Scenery G-Buffer (clears all 4 G-Buffer targets in tile memory & shades scenery with CMP_EQUAL)
+    enc.begin_wide_pass(
+        "scenery_gbuf",
+        [
+            pe_gpu_abi.PassColor { view: df.gbuf_albedo_view.id, load: pe_gpu_abi.LOAD_CLEAR },
+            pe_gpu_abi.PassColor { view: df.gbuf_normal_view.id, load: pe_gpu_abi.LOAD_CLEAR },
+            pe_gpu_abi.PassColor { view: df.gbuf_emissive_view.id, load: pe_gpu_abi.LOAD_CLEAR },
+            pe_gpu_abi.PassColor { view: df.gbuf_extra_view.id, load: pe_gpu_abi.LOAD_CLEAR },
+        ],
+        .Some(pe_gpu_abi.PassDepth { view: depth_view.id, load: pe_gpu_abi.LOAD_KEEP, store: pe_gpu_abi.STORE_KEEP }),
+        pe_gpu_abi.PassExtra {},
+    )
+    if flags.has_scenery {
+        if df.scenery_gbuf_bg is .Some(sc_bg) {
+            draw_scenery(mut enc, df.scenery_gbuf_pipe, sc_bg)
+        }
+    }
+    enc.end_render_pass()
+
+    // 3. Material-Binned VisBuffer Classify -> Prefix -> Scatter -> 7 Specialized G-Buffer Resolves
+    if flags.has_hw_models || flags.has_sw_vis {
+        enc.clear_buffer(df.bin_state_buf, 0u32, 96u32)
+        enc.clear_buffer(pipe.indirect_args_buf, 0u32, SUBSTRATE_BIN_SLOTS * 16u32)
+
+        enc.begin_compute_pass("vis_classify_count")
+        enc.set_compute_pipeline(df.count_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, df.classify_bg, no_dyn)
+        enc.dispatch_workgroups(gx, gy, 1u32)
+        enc.end_compute_pass()
+
+        enc.begin_compute_pass("vis_classify_prefix")
+        enc.set_compute_pipeline(df.prefix_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, df.prefix_bg, no_dyn)
+        enc.dispatch_workgroups(1u32, 1u32, 1u32)
+        enc.end_compute_pass()
+
+        enc.begin_compute_pass("vis_classify_scatter")
+        enc.set_compute_pipeline(df.scatter_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, df.classify_bg, no_dyn)
+        enc.dispatch_workgroups(gx, gy, 1u32)
+        enc.end_compute_pass()
+
+        if df.resolve_engine_bg is .Some(eng_bg) {
+            let names: [str; 7] = [
+                "vis_gbuf_resolve_simple_opaque",
+                "vis_gbuf_resolve_aniso_coat",
+                "vis_gbuf_resolve_subsurface",
+                "vis_gbuf_resolve_thin_film_fuzz",
+                "vis_gbuf_resolve_multi_layer_complex",
+                "vis_gbuf_resolve_hair_eye",
+                "vis_gbuf_resolve_emissive_only",
+            ]
+            for b in 0u32..SUBSTRATE_BIN_COUNT {
+                enc.begin_compute_pass(names[b.to_u64()])
+                enc.set_compute_pipeline(df.resolve_gbuf_pipes[b.to_u64()])
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, eng_bg, no_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, df.resolve_bin_bg, no_dyn)
+                if df.bindless_bg is .Some(bbg) {
+                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 2u32, bbg, no_dyn)
+                }
+                enc.dispatch_indirect(pipe.indirect_args_buf, b * 16u32)
+                enc.end_compute_pass()
+            }
+        }
+    }
+}
+
+/// Encodes Stage B of the Full-Fidelity Split Deferred Lighting pipeline:
+///   1. `"deferred_sun_csm_vsm"`: CSM PCSS / VSM sun shadow visibility -> `sun_vis`
+///   2. `"deferred_lamps"`: full clustered lamps (RIS, LTC area, PCSS, BVH) -> `lamp_rad`
+///      (skipped cleanly when `run_lamps == false`, e.g. MegaLights active or 0 lamps!)
+///   3. `"deferred_gi_ibl"`: DDGI + IBL + Sun BRDF + Clearcoat + Reflections + Fog + Signals
+///      into `color_targets`, followed immediately in the same render pass by `draw_after_gi`
+///      (custom programmable surfaces, far-field, and sky!).
+pub fn MaterialBinnedVisResolve.encode_deferred_stage_b(
+    pipe: view MaterialBinnedVisResolve,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    depth_view: pe_gpu_abi.ImageView,
+    color_targets: [pe_gpu_abi.PassColor],
+    run_lamps: bool,
+    draw_after_gi: |mut pe_gpu_abi.CommandEncoder| -> (),
+) {
+    let .Some(df) = pipe.deferred else { return }
+    let no_dyn: [u32; 0] = []
+    let gx = (pipe.width + 7u32) / 8u32
+    let gy = (pipe.height + 7u32) / 8u32
+
+    // Pass B1: Sun CSM / VSM Shadow Visibility
+    if df.sun_g0_bg is .Some(s0) && df.sun_g1_bg is .Some(s1) {
+        enc.begin_compute_pass("deferred_sun_csm_vsm")
+        enc.set_compute_pipeline(df.sun_csm_vsm_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s0, no_dyn)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, s1, no_dyn)
+        enc.dispatch_workgroups(gx, gy, 1u32)
+        enc.end_compute_pass()
+    }
+
+    // Pass B2a/B2b: Split Full-Fidelity Clustered Lamps (skipped when MegaLights ON or 0 lamps)
+    let did_lamps = false
+    if run_lamps {
+        if df.lamps_mapped_pipe is .Some(lmp) && df.lamps_mapped_g0_bg is .Some(m0) && df.lamps_mapped_g1_bg is .Some(m1) {
+            enc.begin_wide_pass(
+                "deferred_lamps_mapped",
+                [pe_gpu_abi.PassColor { view: df.lamp_rad_view.id, load: pe_gpu_abi.LOAD_CLEAR }],
+                .None,
+                pe_gpu_abi.PassExtra {},
+            )
+            enc.set_render_pipeline(lmp)
+            enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, m0, no_dyn)
+            enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, m1, no_dyn)
+            enc.draw(3u32, 1u32, 0u32, 0u32)
+            enc.end_render_pass()
+            did_lamps = true
+        }
+        if did_lamps {
+            if df.lamps_ris_pipe is .Some(lrp) && df.lamps_ris_g0_bg is .Some(r0) && df.lamps_ris_g1_bg is .Some(r1) {
+                enc.begin_wide_pass(
+                    "deferred_lamps_ris",
+                    [pe_gpu_abi.PassColor { view: df.lamp_rad_view.id, load: pe_gpu_abi.LOAD_KEEP }],
+                    .None,
+                    pe_gpu_abi.PassExtra {},
+                )
+                enc.set_render_pipeline(lrp)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, r0, no_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, r1, no_dyn)
+                enc.draw(3u32, 1u32, 0u32, 0u32)
+                enc.end_render_pass()
+            }
+        }
+    }
+
+    // Pass B2b: Split Traced & Local-Box Reflections (80%+ rough/sky early-out)
+    if df.refl_g0_bg is .Some(r0) && df.refl_g1_bg is .Some(r1) {
+        enc.begin_compute_pass("deferred_reflections")
+        enc.set_compute_pipeline(df.refl_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, r0, no_dyn)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, r1, no_dyn)
+        enc.dispatch_workgroups(gx, gy, 1u32)
+        enc.end_compute_pass()
+    }
+
+    // Pass B3a: Lean 5-Binding GI + IBL + Clearcoat + Aerial Fog (reads depth as texture, no depth attachment!)
+    let gi_g1_opt = if did_lamps { df.gi_g1_bg_lit } else { df.gi_g1_bg_nolamp }
+    enc.begin_wide_pass(
+        "deferred_gi_ibl",
+        color_targets,
+        .None,
+        pe_gpu_abi.PassExtra {},
+    )
+    if df.gi_g0_bg is .Some(g0) && gi_g1_opt is .Some(g1) {
+        enc.set_render_pipeline(df.gi_ibl_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, g0, no_dyn)
+        enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, g1, no_dyn)
+        enc.draw(3u32, 1u32, 0u32, 0u32)
+    }
+    enc.end_render_pass()
+
+    // Pass B3b: Custom Programmable Materials + Far-Field + Sky (with depth attachment, LOAD_KEEP)
+    let keep_targets = Vec.with_capacity<pe_gpu_abi.PassColor>(color_targets.len())
+    for i in 0u64..color_targets.len() {
+        let ct = color_targets[i]
+        keep_targets.push(pe_gpu_abi.PassColor {
+            view: ct.view
+            resolve: ct.resolve
+            load: pe_gpu_abi.LOAD_KEEP
+            store: ct.store
+            clear: ct.clear
+        })
+    }
+    enc.begin_wide_pass(
+        "deferred_sky_and_custom",
+        keep_targets.view_of(),
+        .Some(pe_gpu_abi.PassDepth { view: depth_view.id, load: pe_gpu_abi.LOAD_KEEP, store: pe_gpu_abi.STORE_KEEP }),
+        pe_gpu_abi.PassExtra {},
+    )
+    draw_after_gi(mut enc)
+    enc.end_render_pass()
+}
+
+priv fn vis_deferred_retire(df: VisDeferredState, mut device: pe_gpu_abi.GpuDevice) {
+    if df.gi_g1_bg_nolamp is .Some(b) { let _ = device.retire_resource(b.lease) }
+    if df.gi_g1_bg_lit is .Some(b) { let _ = device.retire_resource(b.lease) }
+    if df.gi_g0_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
+    if df.refl_g1_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
+    if df.refl_g0_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
+    if df.lamps_ris_g1_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
+    if df.lamps_ris_g0_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
+    if df.lamps_mapped_g1_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
+    if df.lamps_mapped_g0_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
+    if df.sun_g1_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
+    if df.sun_g0_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
+    if df.scenery_gbuf_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
+    if df.sw_merge_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
+    if df.vis_hw_models_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
+    if df.resolve_engine_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
+    if df.bindless_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
+    let _ = device.retire_resource(df.resolve_bin_bg.lease)
+    let _ = device.retire_resource(df.prefix_bg.lease)
+    let _ = device.retire_resource(df.classify_bg.lease)
+    let _ = device.retire_resource(df.gi_ibl_pipe.lease)
+    let _ = device.retire_resource(df.refl_pipe.lease)
+    if df.lamps_ris_pipe is .Some(p) { let _ = device.retire_resource(p.lease) }
+    if df.lamps_mapped_pipe is .Some(p) { let _ = device.retire_resource(p.lease) }
+    let _ = device.retire_resource(df.sun_csm_vsm_pipe.lease)
+    for i in 0u64..7u64 { let _ = device.retire_resource(df.resolve_gbuf_pipes[i].lease) }
+    let _ = device.retire_resource(df.scatter_pipe.lease)
+    let _ = device.retire_resource(df.prefix_pipe.lease)
+    let _ = device.retire_resource(df.count_pipe.lease)
+    let _ = device.retire_resource(df.scenery_gbuf_pipe.lease)
+    let _ = device.retire_resource(df.sw_merge_pipe.lease)
+    let _ = device.retire_resource(df.vis_hw_models_pipe.lease)
+    let _ = device.retire_resource(df.resolve_pl.lease)
+    if df.bindless_bgl is .Some(b) { let _ = device.retire_resource(b.lease) }
+    let _ = device.retire_resource(df.resolve_engine_bgl.lease)
+    let _ = device.retire_resource(df.resolve_bin_bgl.lease)
+    let _ = device.retire_resource(df.classify_pl.lease)
+    let _ = device.retire_resource(df.classify_bgl.lease)
+    let _ = device.retire_resource(df.sw_merge_mod.lease)
+    let _ = device.retire_resource(df.resolve_gbuf_mod.lease)
+    let _ = device.retire_resource(df.prefix_mod.lease)
+    let _ = device.retire_resource(df.classify_gbuf_mod.lease)
+    let _ = device.retire_resource(df.deferred_mod.lease)
+    let _ = device.retire_resource(df.packed_worklist_buf.lease)
+    let _ = device.retire_resource(df.inst_mat_map_buf.lease)
+    let _ = device.retire_resource(df.bin_state_buf.lease)
+    let _ = device.retire_resource(df.zero_lamp_view.lease)
+    let _ = device.retire_resource(df.zero_lamp_img.lease)
+    let _ = device.retire_resource(df.coat_refl_view.lease)
+    let _ = device.retire_resource(df.coat_refl_img.lease)
+    let _ = device.retire_resource(df.refl_view.lease)
+    let _ = device.retire_resource(df.refl_img.lease)
+    let _ = device.retire_resource(df.lamp_rad_view.lease)
+    let _ = device.retire_resource(df.lamp_rad_img.lease)
+    let _ = device.retire_resource(df.sun_vis_view.lease)
+    let _ = device.retire_resource(df.sun_vis_img.lease)
+    let _ = device.retire_resource(df.gbuf_extra_view.lease)
+    let _ = device.retire_resource(df.gbuf_extra_img.lease)
+    let _ = device.retire_resource(df.gbuf_emissive_view.lease)
+    let _ = device.retire_resource(df.gbuf_emissive_img.lease)
+    let _ = device.retire_resource(df.gbuf_normal_view.lease)
+    let _ = device.retire_resource(df.gbuf_normal_img.lease)
+    let _ = device.retire_resource(df.gbuf_albedo_view.lease)
+    let _ = device.retire_resource(df.gbuf_albedo_img.lease)
+    let _ = device.retire_resource(df.vis_hw_gbuf1_view.lease)
+    let _ = device.retire_resource(df.vis_hw_gbuf1_img.lease)
+    let _ = device.retire_resource(df.vis_hw_gbuf0_view.lease)
+    let _ = device.retire_resource(df.vis_hw_gbuf0_img.lease)
 }

@@ -151,3 +151,43 @@ test "forward_perf: opaque draw lists sort front-to-back and batch identical mes
     let (cs, ce) = batch.program_range(.Coat)
     assert ce - cs == 1u64 && batch.draws[cs].first_index == 300u32
 }
+
+test "w12b_deferred: deferred_light.wgsl links cleanly across CSM/VSM/Signals/strip variants with split low-VGPR passes" {
+    // 1. All 5 Stage A/B entry points exist in WGSL_DEFERRED_LIGHT.
+    assert text_has(WGSL_DEFERRED_LIGHT, "fn deferred_vis_models_vs(")
+    assert text_has(WGSL_DEFERRED_LIGHT, "fn deferred_vis_models_fs(")
+    assert text_has(WGSL_DEFERRED_LIGHT, "fn deferred_scenery_vs(")
+    assert text_has(WGSL_DEFERRED_LIGHT, "fn deferred_scenery_fs(")
+    assert text_has(WGSL_DEFERRED_LIGHT, "fn deferred_sun_csm_vsm(")
+    assert text_has(WGSL_DEFERRED_LIGHT, "fn deferred_lamps_mapped(")
+    assert text_has(WGSL_DEFERRED_LIGHT, "fn deferred_lamps_ris(")
+    assert text_has(WGSL_DEFERRED_LIGHT, "fn deferred_reflections(")
+    assert text_has(WGSL_DEFERRED_LIGHT, "fn deferred_gi_ibl(")
+
+    // 2. Full Signals (normals + scatter + glossy + indirect) links cleanly with CSM & VSM.
+    let full_sigs = Signals { normals: true, scatter: true, glossy: true, indirect: true }
+    let csm_src = deferred_link_wgsl(full_sigs, false)?
+    assert text_has(csm_src, "fn deferred_sun_csm_vsm(")
+    assert text_has(csm_src, "fn deferred_lamps_mapped(")
+    assert text_has(csm_src, "fn deferred_lamps_ris(")
+    assert text_has(csm_src, "fn deferred_reflections(")
+    assert text_has(csm_src, "fn deferred_gi_ibl(")
+    assert text_has(csm_src, "o.sceneNormal =")
+    assert text_has(csm_src, "o.indirect =")
+
+    let vsm_src = deferred_link_wgsl(full_sigs, true)?
+    assert text_has(vsm_src, "vsm_fwd_sample_sun")
+
+    // 3. Stripped-lamps / stripped-traces specialization works cleanly too.
+    let stripped = Signals { indirect: true, glossy: true, strip_lamps: true, strip_traces: true, strip_soft_shadows: true }
+    let stripped_src = deferred_link_wgsl(stripped, false)?
+    assert text_has(stripped_src, "return sun_four(i,uv,z);")
+
+    // 4. Stage A G-Buffer resolve shader links cleanly both with and without bindless slots.
+    let gbuf_portable = vis_gbuf_resolve_live_wgsl(0u32)?
+    assert text_has(gbuf_portable, "fn vis_gbuf_resolve_simple_opaque(")
+    assert text_has(gbuf_portable, "fn vis_gbuf_resolve_aniso_coat(")
+    assert text_has(gbuf_portable, "fn vis_gbuf_resolve_thin_film_fuzz(")
+    let gbuf_bindless = vis_gbuf_resolve_live_wgsl(48u32)?
+    assert text_has(gbuf_bindless, "binding_array<texture_2d<f32>, 48>")
+}
