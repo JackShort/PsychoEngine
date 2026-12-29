@@ -1018,17 +1018,8 @@ pub fn ActorPose.apply_animation_json(mut p: ActorPose, json_text: str) -> Resul
         }
         a.ik = move next_ik
     }
-    if v.get_view("morphs") is .Some(.List { items }) {
-        let next_morphs = Vec.with_capacity<MorphControl>(items.len())
-        for i in 0u64..items.len() {
-            let item = items[i]
-            let node = if item.get_view("node") is .Some(x) { x.as_str() ?? "" } else { "" }
-            let target = if item.get_view("target") is .Some(x) { x.as_str() ?? "" } else { "" }
-            let weight = if item.get_view("weight") is .Some(x) { (x.as_f64() ?? 0.0).to_f32() } else { 0.0f32 }
-            let mix = if item.get_view("mix") is .Some(x) { (x.as_f64() ?? 1.0).to_f32() } else { 1.0f32 }
-            next_morphs.push(MorphControl { node: move node, target: move target, weight, mix })
-        }
-        a.morphs = move next_morphs
+    if v.get_view("morphs") is .Some(rows) && !rows.is_null() {
+        a.morphs = read_morph_controls(rows)?
     }
     if v.get_view("constraints") is .Some(.List { items }) {
         let next_c = Vec.with_capacity<RigConstraint>(items.len())
@@ -1062,6 +1053,53 @@ pub fn ActorPose.apply_animation_json(mut p: ActorPose, json_text: str) -> Resul
     }
     p.set_animation(.Some(move a))
     .Ok(())
+}
+
+priv fn read_morph_controls(rows: std.json.Value) -> Result<Vec<MorphControl>, str> {
+    let .List { items } = rows else { return .Err("animation.morphs must be an array") }
+    if items.len() > VISUAL_MAX_MORPH_CONTROLS { return .Err("too many morph controls") }
+    let out = Vec.with_capacity<MorphControl>(items.len())
+    for i in 0u64..items.len() {
+        let .Object { keys, .. } = items[i] else { return .Err("animation.morphs[${i}] must be an object") }
+        for k in 0u64..keys.len() {
+            let key = keys[k]
+            if key != "node" && key != "target" && key != "weight" && key != "mix" {
+                return .Err("unknown animation.morphs[${i}] field ${key}")
+            }
+        }
+        let .Some(.Str { value: node }) = items[i].get_view("node") else { return .Err("morph ${i} needs a node") }
+        let .Some(.Str { value: target }) = items[i].get_view("target") else { return .Err("morph ${i} needs a target") }
+        if node.trim().is_empty() || target.trim().is_empty() || node.len() > VISUAL_MAX_CLIP_NAME || target.len() > VISUAL_MAX_CLIP_NAME {
+            return .Err("morph ${i} node and target names must be 1..${VISUAL_MAX_CLIP_NAME} bytes")
+        }
+        let .Some(w) = items[i].get_view("weight") else { return .Err("morph ${i} needs a weight") }
+        let .Some(weight) = f32_of(w) else { return .Err("morph ${i} needs a finite weight") }
+        if std.f32.abs(weight) > VISUAL_MORPH_LIMIT { return .Err("morph ${i} weight must be in -32..32") }
+        let mix = 1.0f32
+        if items[i].get_view("mix") is .Some(m) {
+            let .Some(t) = f32_of(m) else { return .Err("morph ${i} needs a finite mix") }
+            if t < 0.0f32 || t > 1.0f32 { return .Err("morph ${i} mix must be in 0..1") }
+            mix = t
+        }
+        out.push(MorphControl { node: node.clone(), target: target.clone(), weight: no_minus(weight), mix: no_minus(mix) })
+    }
+    // Validate pairs without reordering controls. A wildcard can be followed
+    // by a local correction to one node on the same target.
+    if out.len() > 1u64 {
+        let order = [i for i in 0u64..out.len()]
+        order.sort_by(|a: u64, b: u64| -> Ordering {
+            let by_node = pe_codec.cmp_str_bytes(out[a].node, out[b].node)
+            if by_node is .Equal { pe_codec.cmp_str_bytes(out[a].target, out[b].target) } else { by_node }
+        })
+        for i in 1u64..order.len() {
+            let a = order[i - 1u64]
+            let b = order[i]
+            if out[a].node == out[b].node && out[a].target == out[b].target {
+                return .Err("morphs need unique node and target pairs")
+            }
+        }
+    }
+    .Ok(move out)
 }
 
 priv fn parse_vec3_val(v: std.json.Value) -> Option<[f32; 3]> {

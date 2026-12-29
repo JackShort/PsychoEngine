@@ -90,7 +90,29 @@ priv fn rig_layer(r: Rig, tracks: RigTracks, mut dst: RigPose, layer: ClipLayer,
     stats.layers += 1u64
 }
 
+/// Mesh parts often share target ordering. Check the last matching slot
+/// first, falling back to a name search when a part has a different layout.
+@budget(max_heap_allocs: 0)
+priv fn rig_named_weight(r: Rig, mut dst: RigPose, target: str, weight: f32, mix: f32) -> bool {
+    let hit = false
+    let slot = 0u64
+    for i in 0u64..r.morphs.len() {
+        let targets = r.morphs[i].targets.view_of()
+        if slot >= targets.len() || targets[slot].name != target {
+            slot = 0u64
+            while slot < targets.len() && targets[slot].name != target { slot += 1u64 }
+            if slot == targets.len() { continue }
+        }
+        let base = dst.weights[i][slot]
+        let value = if mix == 1.0f32 { weight } else { base + (weight - base) * mix }
+        dst.weights[i][slot] = pe_math.f32_clamp(value, -VISUAL_MORPH_LIMIT, VISUAL_MORPH_LIMIT)
+        hit = true
+    }
+    hit
+}
+
 priv fn rig_morph(r: Rig, mut dst: RigPose, m: MorphControl) -> bool {
+    if m.node == "*" { return rig_named_weight(r, mut dst, m.target, m.weight, m.mix) }
     let .Some(node) = r.node(m.node) else { return false }
     for i in 0u64..r.morphs.len() {
         if r.morphs[i].node != node { continue }
@@ -171,15 +193,11 @@ priv fn apply_animation_clips(mut out: RigPose, r: Rig, tracks: RigTracks, a: An
         if rig_morph(r, mut out, m) { stats.morphs += 1u64 } else { stats.unresolved += 1u64 }
     }
     for weight in a.expressions {
-        let hits = 0u64
-        for i in 0u64..r.morphs.len() {
-            for j in 0u64..r.morphs[i].targets.len() {
-                if r.morphs[i].targets[j].name != weight.name { continue }
-                out.weights[i][j] = pe_math.f32_clamp(weight.value, -VISUAL_MORPH_LIMIT, VISUAL_MORPH_LIMIT)
-                hits += 1u64
-            }
+        if rig_named_weight(r, mut out, weight.name, weight.value, 1.0f32) {
+            stats.expressions += 1u64
+        } else {
+            stats.unresolved += 1u64
         }
-        if hits == 0u64 { stats.unresolved += 1u64 } else { stats.expressions += 1u64 }
     }
 }
 
