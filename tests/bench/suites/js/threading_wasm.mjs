@@ -116,7 +116,11 @@ async function measureWorkload(actors, emitters, batches) {
       const t0 = performance.now()
       assert.equal(pending.start(game, 4), true)
       if (cpu) {
-        await until(() => Atomics.load(cpu, 10) >= targetDone, 'threaded batch ' + b)
+        const deadline = performance.now() + 30000
+        while (Atomics.load(cpu, 10) < targetDone) {
+          if (performance.now() > deadline) throw new Error('timed out waiting for threaded batch ' + b)
+          await new Promise(r => setImmediate(r))
+        }
         const tPub = performance.now()
         for (let k = 0; k < 4; k++) {
           pending.advance_live(game, 1)
