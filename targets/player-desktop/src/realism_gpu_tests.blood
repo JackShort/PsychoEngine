@@ -1,0 +1,575 @@
+/// Real Apple Silicon Metal GPU verification tests for Wave W9-R1:
+/// 1. `dev.set_features(b.features)` activates hardware Subgroups (`FEAT_SUBGROUPS = 128`),
+///    Bindless textures (`FEAT_BINDLESS_TEXTURES = 512`), and MetalFX Spatial/Temporal in
+///    `player-desktop` (`NativeGpuBackend.open_keeper`, `ShownScene.open`), AND subgroup compute
+///    stages (`behind`, `cut`, `cut_clumps`, `scene_air`, `scene_order`, `visbuffer`) compile &
+///    execute cleanly on real Metal with 0 validation errors.
+/// 2. `pe_render.Finish` (`developed.blood`) executes ACES 2.0, AgX, AgX Punchy, Physical Lens
+///    Optics (CA + radial distortion), and 32^3 3D Color Grading LUT (`present_lut`) on real
+///    Metal GPU with 0 validation errors and visibly distinct pixel output vs legacy Film curve!
+/// 3. `pe_render.LiveUpscaler` (`upscaler_live.blood`) executes real Apple Silicon MetalFX
+///    Spatial (`provider == 1`) & MetalFX Temporal (`provider == 2`) 640x360 -> 1280x720 on
+///    real Metal with crisp readback pixels, 0 NaN/Inf, and 0 validation errors!
+namespace pe_player_desktop
+
+priv fn w9_take_readback(ctx: u64, req_id: u32, byte_len: u64) -> Result<Vec<u8>, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let out = Vec.filled<u8>(byte_len, 0u8)
+    let got = -3i64
+    for _ in 0..5000 {
+        got = pe.ffi.wgpu.WgpuRaw.take_readback(ctx, req_id, mut out.items.slice_mut(0u64, byte_len))
+        if got != -3i64 { break }
+        let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32)
+    }
+    if got != byte_len.to_i64() {
+        return .Err("readback ${req_id} failed: got=${got} expected=${byte_len}")
+    }
+    .Ok(move out)
+}
+
+priv fn w9_submit_and_exec(ctx: u64, mut k: pe_render.Keeper, enc: pe_gpu_abi.CommandEncoder) -> Result<pe.ffi.wgpu.PeWgpuExecReport, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let _ = k.dev.queue_submit(enc) catch { _ => return .Err("queue_submit failed") }
+    let (status, rep) = send_stream(ctx, mut k)
+    if status != 0i32 || rep.validation_errors != 0u32 {
+        return .Err("status=${status} validation_errors=${rep.validation_errors} last=${last_words(ctx)}")
+    }
+    .Ok(rep)
+}
+
+priv fn w9_mean_abs_diff(a: [u8], b: [u8]) -> f32 {
+    if a.len() == 0u64 || a.len() != b.len() { return 0.0f32 }
+    let sum = 0u64
+    let n = a.len() / 4u64
+    for i in 0u64..n {
+        for c in 0u64..3u64 {
+            let av = a[i * 4u64 + c].to_i32()
+            let bv = b[i * 4u64 + c].to_i32()
+            let d = if av >= bv { av - bv } else { bv - av }
+            sum += d.to_u64()
+        }
+    }
+    sum.to_f32() / (n.to_f32() * 3.0f32)
+}
+
+priv fn w9_make_frame_block(w: u32, h: u32, g: world.Grade) -> pe_render.FrameBlock {
+    let lens = pe_render.Lens {
+        eye: pe_math.Vec3.new(0.0f32, 2.0f32, 5.0f32)
+        target: pe_math.Vec3.zero()
+        near: 0.1f32
+        far: 500.0f32
+        width: w
+        height: h
+    }
+    let sky = pe_render.SkyLight {
+        sun: pe_math.Vec4.new(0.0f32, 0.8f32, 0.6f32, 1.0f32)
+        direct: pe_math.Vec4.new(1.0f32, 0.95f32, 0.9f32, 1.0f32)
+        solar: pe_math.Vec4.new(1.0f32, 0.95f32, 0.9f32, 1.0f32)
+        lunar: pe_math.Vec4.zero()
+        aerial: pe_math.Vec4.zero()
+        ambient_gain: 1.0f32
+        exposure_gain: 1.0f32
+        ambient: pe_math.Vec3.new(0.2f32, 0.25f32, 0.3f32)
+        diffuse: [pe_math.Vec4.zero(); 9]
+        table: Vec.new<u8>()
+        table_size: [1u32, 1u32]
+    }
+    let now = pe_render.Conditions {
+        exposure: 1.0f32
+        graded: true
+        display: g.compile().params
+        weather: pe_math.Vec4.zero()
+        fog: 0.0f32
+        land: pe_math.Vec4.new(0.2f32, 0.3f32, 0.1f32, 0.0f32)
+        trail: pe_math.Vec4.new(0.4f32, 0.3f32, 0.2f32, 0.0f32)
+        lake: pe_math.Vec4.new(0.1f32, 0.2f32, 0.3f32, 0.0f32)
+        lens_optics: pe_render.lens_optics_from_world(g.lens_optics)
+        color_lut: g.color_lut
+    }
+    pe_render.still_frame(lens, sky, now)
+}
+
+test "W9-R1 Metal GPU: NativeGpuBackend.open_keeper activates Subgroups & Bindless and all 6 subgroup stages compile cleanly" {
+    provide {
+        pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc
+    } {
+        let w = 128u32
+        let h = 128u32
+        let b = NativeGpuBackend.open_headless(w, h, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+
+        // Verify hardware Metal adapter granted Subgroups, Bindless, and MetalFX features
+        assert (b.features & pe_gpu_abi.FEAT_SUBGROUPS) != 0u32
+        assert (b.features & pe_gpu_abi.FEAT_BINDLESS_TEXTURES) != 0u32
+        assert (b.features & pe_gpu_abi.FEAT_UPSCALE_SPATIAL) != 0u32
+        assert b.max_bindless_textures >= 16u32
+
+        // NativeGpuBackend.open_keeper propagates hardware features live onto Keeper.dev!
+        let k = b.open_keeper(w, h, pe_render.PoolLimits.shared(128u64 << 20u64))
+        assert k.dev.has_subgroups()
+        assert k.dev.has_bindless_textures()
+        assert k.dev.has_upscale_spatial()
+        assert k.dev.max_bindless_textures == b.max_bindless_textures
+
+        let frame_buf = k.buffer(.Rest, "sg_frame", pe_render.GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+
+        // 1. `behind` subgroup visibility path
+        let _behind = pe_render.Behind.new(mut k) catch { _ => { assert false; return } }
+
+        // 2. `scene_order` subgroup visibility/compaction path
+        let _order = pe_render.SceneOrderStages.create(mut k.dev, frame_buf)?
+
+        // 3. `cut_clumps` subgroup clump compaction path
+        let _clumps = pe_render.CutClumps.new(mut k, 2u64, [0u32, 0u32]) catch { _ => { assert false; return } }
+
+        // 4. `cut` subgroup cluster refinement path (all 12 compute pipelines)
+        let ref_text = pe_render.linked_text(pe_render.WGSL_REFINEMENT, pe_render.TextOptions { subgroups: k.dev.has_subgroups() }) catch { _ => { assert false; return } }
+        let ref_mod = k.dev.create_shader_module("cut_sg_test", ref_text)?
+        for entry in ["foresee", "sift", "assess", "assess_casters", "judge", "rank_cut", "allocate", "rank_again", "allocate_again", "copy_levels", "pack_cut", "test_depth"] {
+            let _p = k.dev.create_compute_pipeline(0u32, ref_mod, entry, false)?
+        }
+
+        // 5. `visbuffer` subgroup rasterizer + prefix-scan compute pipelines (`enable subgroups;` active!)
+        let vis_wgsl = pe_render.vis_raster_shader_wgsl_for(k.dev.has_subgroups()) catch { _ => { assert false; return } }
+        assert vis_wgsl.contains("enable subgroups;")
+        let vis_mod = k.dev.create_shader_module("vis_sg_test", vis_wgsl)?
+        for entry in ["vis_raster_depth", "vis_raster_payload", "vis_raster_depth_cached", "vis_raster_payload_cached", "vis_raster_foliage_voxels", "vis_raster_foliage_voxels_payload", "vis_unpack", "vis_unpack_displaced", "vis_unpack_voxels"] {
+            let _vp = k.dev.create_compute_pipeline(0u32, vis_mod, entry, false)?
+        }
+
+        // Execute all pipeline compilations on real Metal GPU with 0 validation errors!
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        let rep = match w9_submit_and_exec(b.wgpu_ctx, mut k, enc) {
+            .Ok(r) => r
+            .Err(why) => { std.test.assert_eq("subgroup stages Metal compile: ${why}", why, ""); return }
+        }
+        assert rep.validation_errors == 0u32
+
+        // 6. `scene_air` + full live `ShownScene.open` verifies `ShownScene.has_subgroups()` & `has_bindless_textures()`
+        let project = world.Project.new(world.Game.default("w9", "W9"), world.SceneData.new("main"))
+        let (picture, _) = project_picture(project, pe_render.Library.none(), w, h)
+        let (_, limits) = b.level(project)
+        let k_scene = b.open_keeper(w, h, limits)
+        let scene = match ShownScene.open(mut k_scene, move picture) {
+            .Ok(s) => move s
+            .Err(why) => { std.test.assert_eq("ShownScene.open", why, ""); return }
+        }
+        assert scene.has_subgroups()
+        assert scene.has_bindless_textures()
+        let enc_scene = pe_gpu_abi.CommandEncoder.new()
+        let rep_scene = match w9_submit_and_exec(b.wgpu_ctx, mut k_scene, enc_scene) {
+            .Ok(r) => r
+            .Err(why) => { std.test.assert_eq("ShownScene Metal compile", why, ""); return }
+        }
+        assert rep_scene.validation_errors == 0u32
+    }
+}
+
+priv fn w9_run_finish_mode(
+    ctx: u64,
+    mut k: pe_render.Keeper,
+    mut finish: pe_render.Finish,
+    frame_buf: pe_gpu_abi.Buffer,
+    shown_img: pe_gpu_abi.Image,
+    shown_v: pe_gpu_abi.ImageView,
+    rb: pe_gpu_abi.Buffer,
+    w: u32,
+    h: u32,
+    req_id: u32,
+    g: world.Grade,
+) -> Result<Vec<u8>, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    finish.set_color_lut(mut k, g.color_lut) catch { _ => return .Err("set_color_lut failed") }
+    let fb = w9_make_frame_block(w, h, g)
+    k.dev.queue_write_buffer(frame_buf, 0u32, fb.bytes.view_of()) catch { _ => return .Err("write frame failed") }
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    finish.record(mut k, mut enc, fb, 0u64, shown_v) catch { _ => return .Err("Finish.record failed") }
+    let rb_bytes = (w * h * 4u32).to_u64()
+    enc.copy_image(
+        .Image { image: shown_img.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+        .Texels { buffer: rb.id, offset: 0u32, row_bytes: w * 4u32, rows: h },
+        [w, h, 1u32],
+    )
+    enc.read_later(req_id, rb, 0u32, rb_bytes.to_u32())
+    let _ = w9_submit_and_exec(ctx, mut k, enc)?
+    w9_take_readback(ctx, req_id, rb_bytes)
+}
+
+test "W9-R1 Metal GPU: developed.blood renders ACES 2.0, AgX, AgX Punchy, Lens Optics, and 32^3 3D LUT distinctly with 0 validation errors" {
+    provide {
+        pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc
+    } {
+        // Width 64 => 64 * 4 = 256 bytes/row (exact WebGPU 256B copy alignment)
+        let w = 64u32
+        let h = 64u32
+        let b = NativeGpuBackend.open_headless(w, h, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+
+        let k = b.open_keeper(w, h, pe_render.PoolLimits.shared(128u64 << 20u64))
+        let screen_wgsl = pe_render.linked_text(pe_render.screen_text(), pe_render.TextOptions {}) catch { _ => { assert false; return } }
+        let screen = k.dev.create_shader_module("screen", screen_wgsl)?
+
+        let frame_buf = k.buffer(.Rest, "frame", pe_render.GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+        let exposure_buf = k.buffer(.Rest, "exposure", 272u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
+        let exp_bytes = Vec.filled<u8>(272u64, 0u8)
+        let one_bits = std.f32.to_bits(1.0f32)
+        let key_bits = std.f32.to_bits(0.18f32)
+        for i in 0u64..4u64 {
+            exp_bytes[256u64 + i] = ((one_bits >> (i * 8u64).to_u32()) & 255u32).to_u8()
+            exp_bytes[260u64 + i] = ((key_bits >> (i * 8u64).to_u32()) & 255u32).to_u8()
+        }
+        k.dev.queue_write_buffer(exposure_buf, 0u32, exp_bytes.view_of())?
+
+        let hdr_fmt = pe_gpu_abi.FMT_RGBA16FLOAT
+        let drawn_usage = gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+        let (_, motion_v) = k.seen(.Rest, "motion", pe_gpu_abi.ImageDesc { width: w, height: h, format: pe_gpu_abi.FMT_RG16FLOAT, usage: drawn_usage }, pe_gpu_abi.VIEW_2D)?
+        let (_, pic0_v) = k.seen(.Rest, "pic0", pe_gpu_abi.ImageDesc { width: w, height: h, format: hdr_fmt, usage: drawn_usage }, pe_gpu_abi.VIEW_2D)?
+        let (_, pic1_v) = k.seen(.Rest, "pic1", pe_gpu_abi.ImageDesc { width: w, height: h, format: hdr_fmt, usage: drawn_usage }, pe_gpu_abi.VIEW_2D)?
+        let (_, blank_v) = k.seen(.Rest, "blank", pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: hdr_fmt, usage: drawn_usage }, pe_gpu_abi.VIEW_2D)?
+        let (shown_img, shown_v) = k.seen(.Rest, "shown", pe_gpu_abi.ImageDesc {
+            width: w, height: h, format: pe_gpu_abi.FMT_RGBA8UNORM,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC | gpu.TEX_SAMPLED,
+        }, pe_gpu_abi.VIEW_2D)?
+        let smooth = k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide {
+            mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR,
+        })?
+
+        // Generate a rich high-dynamic-range test pattern (bright saturated orange/blue/neon + mid-gray + sharp edges)
+        let hdr_gen_wgsl = """
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4f(uv * 2.0 - vec2f(1.0), 0.5, 1.0);
+}
+@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+    let u = p.x / 64.0;
+    let v = p.y / 64.0;
+    if v < 0.35 {
+        // High-intensity saturated fire-orange (R=12, G=2.5, B=0.1) to differentiate ACES vs ACES2 vs AgX
+        let stripe = select(0.2, 1.0, ((u32(p.x) / 8u) & 1u) == 0u);
+        return vec4f(12.0 * stripe, 2.5 * stripe, 0.1 * stripe, 1.0);
+    } else if v < 0.70 {
+        // Intense royal blue + mid-tone ramp
+        return vec4f(0.18 + 0.6 * u, 0.22 + 0.4 * u, 0.25 + 6.0 * u, 1.0);
+    } else {
+        // Dark shadows + sharp white vertical bar near right corner (tests CA, distortion & teal shadows LUT)
+        let bar = select(0.0, 4.0, p.x > 48.0 && p.x < 56.0);
+        return vec4f(0.06 + bar, 0.06 + bar, 0.06 + bar, 1.0);
+    }
+}
+"""
+        let hdr_mod = k.dev.create_shader_module("hdr_pattern", hdr_gen_wgsl)?
+        let hdr_pipe = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "hdr_pattern", vertex: hdr_mod, vertex_entry: "vs",
+            fragment: .Some(hdr_mod), fragment_entry: "fs",
+            targets: [pe_gpu_abi.Target { format: hdr_fmt }],
+        })?
+
+        let finish = pe_render.Finish.new(mut k, screen, pe_render.FinishInputs {
+            frame: frame_buf, exposure: exposure_buf, motion: motion_v,
+            pictures: [pic0_v, pic1_v], blank: blank_v, between: smooth, size: [w, h],
+        }) catch { _ => { assert false; return } }
+
+        let rb_bytes = (w * h * 4u32).to_u64()
+        let rb = k.buffer(.Rest, "present_rb", rb_bytes, gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)?
+
+        // Paint HDR source into pic0 once
+        let init_enc = pe_gpu_abi.CommandEncoder.new()
+        init_enc.begin_wide_pass("paint hdr test pattern", [pe_gpu_abi.PassColor { view: pic0_v.id }], .None, pe_gpu_abi.PassExtra {})
+        init_enc.set_render_pipeline(hdr_pipe)
+        init_enc.draw(3u32, 1u32, 0u32, 0u32)
+        init_enc.end_render_pass()
+        if w9_submit_and_exec(b.wgpu_ctx, mut k, init_enc) is .Err(why) {
+            std.test.assert_eq("init hdr pattern: ${why}", why, ""); return
+        }
+
+        // Mode 0: Legacy Film (curve 0, no LUT -> present_lut must NOT be compiled!)
+        let g_film = world.Grade.default()
+        g_film.bloom = 0.0f32
+        let px_film = match w9_run_finish_mode(b.wgpu_ctx, mut k, mut finish, frame_buf, shown_img, shown_v, rb, w, h, 9501u32, g_film) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("film", why, ""); return }
+        }
+        assert !finish.has_lut_pipeline() && !finish.uses_lut()
+
+        // Mode 1: ACES 2.0 (curve 3)
+        let g_aces2 = world.Grade.default()
+        g_aces2.bloom = 0.0f32
+        g_aces2.curve = .Aces2
+        let px_aces2 = match w9_run_finish_mode(b.wgpu_ctx, mut k, mut finish, frame_buf, shown_img, shown_v, rb, w, h, 9502u32, g_aces2) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("aces2", why, ""); return }
+        }
+        assert !finish.has_lut_pipeline()
+
+        // Mode 2: AgX Standard (curve 4)
+        let g_agx = world.Grade.default()
+        g_agx.bloom = 0.0f32
+        g_agx.curve = .Agx
+        let px_agx = match w9_run_finish_mode(b.wgpu_ctx, mut k, mut finish, frame_buf, shown_img, shown_v, rb, w, h, 9503u32, g_agx) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("agx", why, ""); return }
+        }
+
+        // Mode 3: AgX Punchy (curve 5)
+        let g_punchy = world.Grade.default()
+        g_punchy.bloom = 0.0f32
+        g_punchy.curve = .AgxPunchy
+        let px_punchy = match w9_run_finish_mode(b.wgpu_ctx, mut k, mut finish, frame_buf, shown_img, shown_v, rb, w, h, 9504u32, g_punchy) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("agxPunchy", why, ""); return }
+        }
+
+        // Mode 4: Physical Lens Optics (Chromatic Aberration + Radial Distortion on ACES 2.0, still no LUT)
+        let g_optics = world.Grade.default()
+        g_optics.bloom = 0.0f32
+        g_optics.curve = .Aces2
+        g_optics.lens_optics = .Some(world.LensOptics {
+            chromatic_aberration: 0.035f32
+            lens_distortion: -0.25f32
+            bloom_streak: 0.4f32
+            lut_strength: 0.0f32
+        })
+        let px_optics = match w9_run_finish_mode(b.wgpu_ctx, mut k, mut finish, frame_buf, shown_img, shown_v, rb, w, h, 9505u32, g_optics) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("lensOptics", why, ""); return }
+        }
+        assert !finish.has_lut_pipeline()
+
+        // Mode 5: 32^3 3D Color Grading LUT (`present_lut`, teal shadows + warm highlights, lut_strength = 1.0)
+        let g_lut = world.Grade.default()
+        g_lut.bloom = 0.0f32
+        g_lut.curve = .Aces2
+        g_lut.lens_optics = .Some(world.LensOptics { lut_strength: 1.0f32 })
+        g_lut.color_lut = .Some(world.ColorLutConfig { contrast: 1.25f32, warmth: 0.55f32, teal_shadows: 0.8f32, saturation: 1.2f32 })
+        let px_lut = match w9_run_finish_mode(b.wgpu_ctx, mut k, mut finish, frame_buf, shown_img, shown_v, rb, w, h, 9506u32, g_lut) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("colorLut", why, ""); return }
+        }
+        assert finish.has_lut_pipeline() && finish.uses_lut()
+
+        // Verify every single realism mode produces visibly distinct real-GPU output!
+        assert w9_mean_abs_diff(px_film.view_of(), px_aces2.view_of()) > 5.0f32
+        assert w9_mean_abs_diff(px_film.view_of(), px_agx.view_of()) > 5.0f32
+        assert w9_mean_abs_diff(px_film.view_of(), px_punchy.view_of()) > 5.0f32
+        assert w9_mean_abs_diff(px_aces2.view_of(), px_agx.view_of()) > 3.0f32
+        assert w9_mean_abs_diff(px_agx.view_of(), px_punchy.view_of()) > 3.0f32
+        assert w9_mean_abs_diff(px_aces2.view_of(), px_optics.view_of()) > 4.0f32
+        assert w9_mean_abs_diff(px_aces2.view_of(), px_lut.view_of()) > 5.0f32
+
+        // Specifically verify 3D LUT teal shadows shift dark corner pixel (8, 56) cooler (B > R) vs neutral ACES2!
+        let shadow_idx = ((56u32 * w + 8u32) * 4u32).to_u64()
+        let b_minus_r_base = px_aces2[shadow_idx + 2u64].to_i32() - px_aces2[shadow_idx + 0u64].to_i32()
+        let b_minus_r_lut = px_lut[shadow_idx + 2u64].to_i32() - px_lut[shadow_idx + 0u64].to_i32()
+        assert b_minus_r_lut > b_minus_r_base + 4i32
+    }
+}
+
+test "W9-R1 Metal GPU: LiveUpscaler runs real Apple MetalFX Spatial & Temporal 640x360->1280x720 with 0 validation errors" {
+    provide {
+        pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc
+    } {
+        let (in_w, in_h) = (640u32, 360u32)
+        let (out_w, out_h) = (1280u32, 720u32)
+        let b = NativeGpuBackend.open_headless(out_w, out_h, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+
+        let k = b.open_keeper(out_w, out_h, pe_render.PoolLimits.shared(256u64 << 20u64))
+        assert k.dev.has_upscale_spatial()
+        assert k.dev.has_upscale_temporal()
+
+        // 1. LiveUpscaler in .Metalfx (Spatial) mode: BGRA8 640x360 -> 1280x720
+        let (in_sp, _) = k.seen(.Rest, "sp_in", pe_gpu_abi.ImageDesc {
+            width: in_w, height: in_h, format: pe_gpu_abi.FMT_BGRA8UNORM,
+            usage: gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST | gpu.TEX_SAMPLED,
+        }, pe_gpu_abi.VIEW_2D) catch { _ => { assert false; return } }
+        let (out_sp, _) = k.seen(.Rest, "sp_out", pe_gpu_abi.ImageDesc {
+            width: out_w, height: out_h, format: pe_gpu_abi.FMT_BGRA8UNORM,
+            usage: gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST | gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED,
+        }, pe_gpu_abi.VIEW_2D) catch { _ => { assert false; return } }
+
+        let src_px = Vec.filled<u8>((in_w * in_h * 4u32).to_u64(), 0u8)
+        for y in 0u32..in_h {
+            let gv = ((y * 255u32) / in_h).to_u8()
+            for x in 0u32..in_w {
+                let idx = ((y * in_w + x) * 4u32).to_u64()
+                let hi = (((x / 16u32) + (y / 16u32)) & 1u32) == 0u32
+                src_px[idx + 0u64] = if hi { 225u8 } else { 25u8 }
+                src_px[idx + 1u64] = gv
+                src_px[idx + 2u64] = ((x * 255u32) / in_w).to_u8()
+                src_px[idx + 3u64] = 255u8
+            }
+        }
+        k.dev.write_image(in_sp, 0u32, [0u32, 0u32, 0u32], [in_w, in_h, 1u32], in_w * 4u32, in_h, src_px.view_of())?
+
+        let up = pe_render.LiveUpscaler.new(.Metalfx)
+        assert up.configure_keeper(
+            mut k, .Metalfx, [in_w, in_h], [out_w, out_h],
+            pe_gpu_abi.FMT_BGRA8UNORM, pe_gpu_abi.FMT_NONE, pe_gpu_abi.FMT_NONE, pe_gpu_abi.UPSCALE_MODE_PERCEPTUAL,
+        )?
+        assert up.is_active() && up.active_kind == .MetalFxSpatial
+        let sp_id = match up.handle { .Some(h) => h.id, .None => 0u32 }
+        assert sp_id != 0u32
+
+        let rb_bytes = (out_w * out_h * 4u32).to_u64()
+        let rb = k.buffer(.Rest, "sp_rb", rb_bytes, gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)?
+
+        let enc_sp = pe_gpu_abi.CommandEncoder.new()
+        assert up.dispatch(mut enc_sp, pe_render.LiveUpscalerInputs {
+            color_tex: in_sp.id, output_tex: out_sp.id, sharpness: 0.5f32,
+        })
+        enc_sp.copy_image(
+            .Image { image: out_sp.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+            .Texels { buffer: rb.id, offset: 0u32, row_bytes: out_w * 4u32, rows: out_h },
+            [out_w, out_h, 1u32],
+        )
+        enc_sp.read_later(9601u32, rb, 0u32, rb_bytes.to_u32())
+        if w9_submit_and_exec(b.wgpu_ctx, mut k, enc_sp) is .Err(why) {
+            std.test.assert_eq("LiveUpscaler MetalFX Spatial", why, ""); return
+        }
+
+        let sp_provider = 0u32
+        let sp_gpu_ns = 0u64
+        let sp_dispatches = 0u32
+        assert pe.ffi.wgpu.WgpuRaw.dawn_upscaler_stats(b.wgpu_ctx, sp_id, mut sp_provider, mut sp_gpu_ns, mut sp_dispatches) == 0i32
+        assert sp_provider == 1u32 // Real Apple Silicon MTLFXSpatialScaler!
+        assert sp_dispatches == 1u32
+
+        let out_px = match w9_take_readback(b.wgpu_ctx, 9601u32, rb_bytes) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("Spatial readback", why, ""); return }
+        }
+        let p_hi = ((16u32 * out_w + 16u32) * 4u32).to_u64()
+        let p_lo = ((16u32 * out_w + 48u32) * 4u32).to_u64()
+        assert out_px[p_hi] > 180u8 && out_px[p_lo] < 70u8
+
+        // 2. LiveUpscaler in .MetalfxTemporal mode: HDR RGBA16Float + Depth32Float + RG16Float motion
+        let hdr_fmt = pe_gpu_abi.FMT_RGBA16FLOAT
+        let (hdr_col, hdr_col_v) = k.seen(.Rest, "t_col", pe_gpu_abi.ImageDesc {
+            width: in_w, height: in_h, format: hdr_fmt,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC | gpu.TEX_SAMPLED,
+        }, pe_gpu_abi.VIEW_2D) catch { _ => { assert false; return } }
+        let (hdr_dep, hdr_dep_v) = k.seen(.Rest, "t_dep", pe_gpu_abi.ImageDesc {
+            width: in_w, height: in_h, format: pe_gpu_abi.FMT_DEPTH32FLOAT,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED,
+        }, pe_gpu_abi.VIEW_2D) catch { _ => { assert false; return } }
+        let (hdr_mot, hdr_mot_v) = k.seen(.Rest, "t_mot", pe_gpu_abi.ImageDesc {
+            width: in_w, height: in_h, format: pe_gpu_abi.FMT_RG16FLOAT,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC | gpu.TEX_SAMPLED,
+        }, pe_gpu_abi.VIEW_2D) catch { _ => { assert false; return } }
+        let (hdr_out, hdr_out_v) = k.seen(.Rest, "t_out", pe_gpu_abi.ImageDesc {
+            width: out_w, height: out_h, format: hdr_fmt,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_DST | gpu.TEX_COPY_SRC | gpu.TEX_SAMPLED,
+        }, pe_gpu_abi.VIEW_2D) catch { _ => { assert false; return } }
+
+        let gen_wgsl = """
+struct FOut { @location(0) col: vec4f, @location(1) mot: vec4f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4f(uv * 2.0 - vec2f(1.0), 0.5, 1.0);
+}
+@fragment fn fs(@builtin(position) p: vec4f) -> FOut {
+    let chk = select(0.15, 1.8, (((u32(p.x) / 16u) + (u32(p.y) / 16u)) & 1u) == 0u);
+    return FOut(vec4f(0.1 + 1.4 * (p.x / 640.0), 0.1 + 1.4 * (p.y / 360.0), chk, 1.0), vec4f(0.0, 0.0, 0.0, 0.0));
+}
+"""
+        let gen_mod = k.dev.create_shader_module("t_gen", gen_wgsl)?
+        let gen_pipe = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "t_gen", vertex: gen_mod, vertex_entry: "vs",
+            fragment: .Some(gen_mod), fragment_entry: "fs",
+            targets: [pe_gpu_abi.Target { format: hdr_fmt }, pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RG16FLOAT }],
+            depth: .Some(pe_gpu_abi.DepthState { compare: pe_gpu_abi.CMP_ALWAYS }),
+        })?
+
+        let probe_wgsl = """
+@group(0) @binding(0) var img: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(1) fn probe() {
+    let dim = textureDimensions(img);
+    var bad = 0u;
+    for (var y = 0u; y < dim.y; y = y + 16u) {
+        for (var x = 0u; x < dim.x; x = x + 16u) {
+            let c = textureLoad(img, vec2i(i32(x), i32(y)), 0);
+            if (!(c.r >= -1e6 && c.r <= 1e6 && c.g >= -1e6 && c.g <= 1e6 && c.b >= -1e6 && c.b <= 1e6)) { bad = bad + 1u; }
+        }
+    }
+    let hi = textureLoad(img, vec2i(16, 16), 0);
+    let lo = textureLoad(img, vec2i(48, 16), 0);
+    out[0] = bad;
+    out[1] = bitcast<u32>(hi.b);
+    out[2] = bitcast<u32>(lo.b);
+    out[3] = dim.x;
+}
+"""
+        let probe_mod = k.dev.create_shader_module("t_probe", probe_wgsl)?
+        let probe_pipe = k.dev.create_compute_pipeline(0u32, probe_mod, "probe", false)?
+        let probe_buf = k.buffer(.Rest, "t_probe_buf", 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+        let probe_rb = k.buffer(.Rest, "t_probe_rb", 16u64, gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)?
+        let probe_bg = k.dev.create_bind_group(probe_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: hdr_out_v.id, offset: 0u32, size: 0u32 },
+            pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: probe_buf.id, offset: 0u32, size: 16u32 },
+        ])?
+
+        assert up.configure_keeper(
+            mut k, .MetalfxTemporal, [in_w, in_h], [out_w, out_h],
+            hdr_fmt, pe_gpu_abi.FMT_DEPTH32FLOAT, pe_gpu_abi.FMT_RG16FLOAT, pe_gpu_abi.UPSCALE_MODE_HDR,
+        )?
+        assert up.is_active() && up.active_kind == .MetalFxTemporal
+        let tp_id = match up.handle { .Some(h) => h.id, .None => 0u32 }
+        assert tp_id != 0u32
+
+        let enc_tp = pe_gpu_abi.CommandEncoder.new()
+        enc_tp.begin_wide_pass(
+            "gen hdr inputs",
+            [pe_gpu_abi.PassColor { view: hdr_col_v.id }, pe_gpu_abi.PassColor { view: hdr_mot_v.id }],
+            .Some(pe_gpu_abi.PassDepth { view: hdr_dep_v.id, clear: 0.5f32 }),
+            pe_gpu_abi.PassExtra {},
+        )
+        enc_tp.set_render_pipeline(gen_pipe)
+        enc_tp.draw(3u32, 1u32, 0u32, 0u32)
+        enc_tp.end_render_pass()
+
+        for frame_i in 0u32..2u32 {
+            let jit = pe_render.halton_jitter_px(frame_i, 0.5f32)
+            assert up.dispatch(mut enc_tp, pe_render.LiveUpscalerInputs {
+                color_tex: hdr_col.id, depth_tex: hdr_dep.id, motion_tex: hdr_mot.id, output_tex: hdr_out.id,
+                jitter: jit, reset: frame_i == 0u32, sharpness: 0.5f32,
+            })
+        }
+        enc_tp.begin_compute_pass("probe hdr temporal")
+        enc_tp.set_compute_pipeline(probe_pipe)
+        enc_tp.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, probe_bg, [])
+        enc_tp.dispatch_workgroups(1u32, 1u32, 1u32)
+        enc_tp.end_compute_pass()
+        enc_tp.copy_buffer_to_buffer(probe_buf, 0u32, probe_rb, 0u32, 16u32)
+        enc_tp.read_later(9602u32, probe_rb, 0u32, 16u32)
+        if w9_submit_and_exec(b.wgpu_ctx, mut k, enc_tp) is .Err(why) {
+            std.test.assert_eq("LiveUpscaler MetalFX Temporal", why, ""); return
+        }
+
+        let tp_provider = 0u32
+        let tp_gpu_ns = 0u64
+        let tp_dispatches = 0u32
+        assert pe.ffi.wgpu.WgpuRaw.dawn_upscaler_stats(b.wgpu_ctx, tp_id, mut tp_provider, mut tp_gpu_ns, mut tp_dispatches) == 0i32
+        assert tp_provider == 2u32 // Real Apple Silicon MTLFXTemporalScaler!
+        assert tp_dispatches == 2u32
+
+        let probe_raw = match w9_take_readback(b.wgpu_ctx, 9602u32, 16u64) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("Temporal probe readback", why, ""); return }
+        }
+        let rd_u32 = |off: u64| probe_raw[off].to_u32() | (probe_raw[off + 1u64].to_u32() << 8u32) | (probe_raw[off + 2u64].to_u32() << 16u32) | (probe_raw[off + 3u64].to_u32() << 24u32)
+        let bad = rd_u32(0u64)
+        let hi_b = std.f32.from_bits(rd_u32(4u64))
+        let lo_b = std.f32.from_bits(rd_u32(8u64))
+        let dim_x = rd_u32(12u64)
+        assert bad == 0u32 && dim_x == out_w
+        assert hi_b > 1.2f32 && lo_b < 0.5f32 && hi_b > lo_b + 0.8f32
+
+        // 3. Switching back to .Tsr retires the MetalFX handle cleanly
+        assert !up.configure_keeper(mut k, .Tsr, [in_w, in_h], [out_w, out_h])?
+        assert !up.is_active()
+    }
+}

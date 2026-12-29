@@ -21,6 +21,90 @@ pub enum GradeCurve {
     Film
     Neutral
     Linear
+    Aces2
+    Agx
+    AgxPunchy
+}
+
+@deterministic
+pub fn GradeCurve.name(c: GradeCurve) -> str {
+    match c {
+        .Film => "film"
+        .Neutral => "neutral"
+        .Linear => "linear"
+        .Aces2 => "aces2"
+        .Agx => "agx"
+        .AgxPunchy => "agxPunchy"
+    }
+}
+
+@deterministic
+pub fn GradeCurve.code(c: GradeCurve) -> f32 {
+    match c {
+        .Film => 0.0f32
+        .Neutral => 1.0f32
+        .Linear => 2.0f32
+        .Aces2 => 3.0f32
+        .Agx => 4.0f32
+        .AgxPunchy => 5.0f32
+    }
+}
+
+/// Optional physical lens optics & 3D LUT blend weight (all zero by default so existing
+/// scenes stay 100% bit-identical).
+@derive(Copy, Eq, Show)
+pub struct LensOptics {
+    pub chromatic_aberration: f32 = 0.0f32
+    pub lens_distortion: f32 = 0.0f32
+    pub bloom_streak: f32 = 0.0f32
+    pub lut_strength: f32 = 0.0f32
+}
+
+pub fn LensOptics.default() -> LensOptics { LensOptics {} }
+
+@deterministic
+pub fn LensOptics.is_active(o: LensOptics) -> bool {
+    o.chromatic_aberration > 0.0f32 || o.lens_distortion != 0.0f32 || o.bloom_streak > 0.0f32 || o.lut_strength > 0.0f32
+}
+
+@deterministic
+pub fn LensOptics.validate(o: LensOptics) -> Result<(), str> {
+    if !(o.chromatic_aberration >= 0.0f32 && o.chromatic_aberration <= 0.04f32)
+        || !(o.lens_distortion >= -0.4f32 && o.lens_distortion <= 0.4f32)
+        || !(o.bloom_streak >= 0.0f32 && o.bloom_streak <= 1.0f32)
+        || !(o.lut_strength >= 0.0f32 && o.lut_strength <= 1.0f32)
+    {
+        return .Err("lensOptics parameters out of range")
+    }
+    .Ok(())
+}
+
+/// Optional 32^3 3D color grading LUT look parameters (`build_graded_lut_32`).
+@derive(Copy, Eq, Show)
+pub struct ColorLutConfig {
+    pub contrast: f32 = 1.0f32
+    pub warmth: f32 = 0.0f32
+    pub teal_shadows: f32 = 0.0f32
+    pub saturation: f32 = 1.0f32
+}
+
+pub fn ColorLutConfig.default() -> ColorLutConfig { ColorLutConfig {} }
+
+@deterministic
+pub fn ColorLutConfig.is_identity(c: ColorLutConfig) -> bool {
+    c.contrast == 1.0f32 && c.warmth == 0.0f32 && c.teal_shadows == 0.0f32 && c.saturation == 1.0f32
+}
+
+@deterministic
+pub fn ColorLutConfig.validate(c: ColorLutConfig) -> Result<(), str> {
+    if !(c.contrast >= 0.0f32 && c.contrast <= 3.0f32)
+        || !(c.warmth >= -2.0f32 && c.warmth <= 2.0f32)
+        || !(c.teal_shadows >= -2.0f32 && c.teal_shadows <= 2.0f32)
+        || !(c.saturation >= 0.0f32 && c.saturation <= 3.0f32)
+    {
+        return .Err("colorLut parameters out of range")
+    }
+    .Ok(())
 }
 
 @derive(Copy, Eq, Show)
@@ -75,6 +159,8 @@ pub struct Grade {
     pub grain: f32
     pub auto_exposure: Option<AutoExposure>
     pub motion_blur: Option<MotionBlurConfig>
+    pub lens_optics: Option<LensOptics> = .None
+    pub color_lut: Option<ColorLutConfig> = .None
 }
 
 /// Match the grading and physical-lens interpolation used by the display sampler.
@@ -105,6 +191,26 @@ pub fn Grade.blend(a: Grade, b: Grade, t: f32) -> Grade {
             max_radius_px: camera_mix(left.max_radius_px, right.max_radius_px, t)
         })
     }
+    let lens_opt: Option<LensOptics> = if a.lens_optics is .Some(_) || b.lens_optics is .Some(_) {
+        let left = a.lens_optics ?? LensOptics.default()
+        let right = b.lens_optics ?? LensOptics.default()
+        .Some(LensOptics {
+            chromatic_aberration: camera_mix(left.chromatic_aberration, right.chromatic_aberration, t)
+            lens_distortion: camera_mix(left.lens_distortion, right.lens_distortion, t)
+            bloom_streak: camera_mix(left.bloom_streak, right.bloom_streak, t)
+            lut_strength: camera_mix(left.lut_strength, right.lut_strength, t)
+        })
+    } else { .None }
+    let lut_opt: Option<ColorLutConfig> = if a.color_lut is .Some(_) || b.color_lut is .Some(_) {
+        let left = a.color_lut ?? ColorLutConfig.default()
+        let right = b.color_lut ?? ColorLutConfig.default()
+        .Some(ColorLutConfig {
+            contrast: camera_mix(left.contrast, right.contrast, t)
+            warmth: camera_mix(left.warmth, right.warmth, t)
+            teal_shadows: camera_mix(left.teal_shadows, right.teal_shadows, t)
+            saturation: camera_mix(left.saturation, right.saturation, t)
+        })
+    } else { .None }
     Grade {
         curve: a.curve
         stops: camera_mix(a.stops, b.stops, t)
@@ -121,6 +227,8 @@ pub fn Grade.blend(a: Grade, b: Grade, t: f32) -> Grade {
         grain: camera_mix(a.grain, b.grain, t)
         auto_exposure: exposure
         motion_blur: blur
+        lens_optics: lens_opt
+        color_lut: lut_opt
     }
 }
 
@@ -152,6 +260,8 @@ pub fn Grade.default() -> Grade {
         grain: 1.0f32
         auto_exposure: .None
         motion_blur: .None
+        lens_optics: .None
+        color_lut: .None
     }
 }
 
@@ -213,7 +323,7 @@ pub fn Grade.streaks(g: Grade, optics: Option<CameraOptics>) -> pe_math.Vec4 {
 @deterministic
 pub fn Grade.compile(g: Grade) -> GradeTransform {
     let film = g.curve == .Film
-    let code: f32 = match g.curve { .Film => 0.0f32, .Neutral => 1.0f32, .Linear => 2.0f32 }
+    let code: f32 = g.curve.code()
     let mul = std.f32.pow(2.0f32, g.stops) * (if film { 0.87f32 } else { 1.0f32 })
     let sat = g.saturation * (if film { 1.018f32 } else { 1.0f32 })
     let ae_flag: f32 = if g.auto_exposure is .Some(_) { 1.0f32 } else { 0.0f32 }
@@ -244,6 +354,89 @@ pub fn GradeTransform.with_headroom(gt0: GradeTransform, headroom: f32) -> Grade
             pe_math.Vec4.new(p4.x, p4.y, p4.z, hr),
         ]
     }
+}
+
+priv fn grade_aces2_fwd(x: f32) -> f32 {
+    let p = std.f32.pow(pe_math.f32_max(x, 0.0f32), 0.42f32)
+    7.472f32 * p / (6.472f32 + p)
+}
+
+priv fn grade_aces2_inv(y: f32) -> f32 {
+    let yc = pe_math.f32_clamp(y, 0.0f32, 7.472f32 * 0.9999f32)
+    let p = 6.472f32 * yc / pe_math.f32_max(7.472f32 - yc, 1.0e-5f32)
+    std.f32.pow(p, 1.0f32 / 0.42f32)
+}
+
+priv fn grade_aces2(raw: pe_math.Vec3, peak: f32) -> pe_math.Vec3 {
+    let pk = pe_math.f32_max(peak, 1.0f32)
+    let r = pe_math.f32_max(raw.x, 0.0f32)
+    let g = pe_math.f32_max(raw.y, 0.0f32)
+    let b = pe_math.f32_max(raw.z, 0.0f32)
+    let la = grade_aces2_fwd(0.3103371f32 * r + 0.6174493f32 * g + 0.0722136f32 * b)
+    let ma = grade_aces2_fwd(0.1512899f32 * r + 0.7647279f32 * g + 0.0839823f32 * b)
+    let sa = grade_aces2_fwd(0.0257851f32 * r + 0.1362905f32 * g + 0.8379245f32 * b)
+    let ach = 0.6557377f32 * la + 0.3278689f32 * ma + 0.0163934f32 * sa
+    let opp_a = la - 1.0909091f32 * ma + 0.0909091f32 * sa
+    let opp_b = 0.1111111f32 * la + 0.1111111f32 * ma - 0.2222222f32 * sa
+    if ach <= 1.0e-6f32 { return pe_math.Vec3.zero() }
+    let y_scene = grade_aces2_inv(ach)
+    let t1 = 0.04f32
+    let m2 = 0.5f32 * (pk + std.f32.sqrt(pk * (pk + 4.0f32 * t1)))
+    let s2 = 0.18f32 * (std.f32.pow(m2 / 0.213646f32, 1.0f32 / 1.15f32) - 1.0f32)
+    let f_val = m2 * std.f32.pow(y_scene / pe_math.f32_max(y_scene + s2, 1.0e-6f32), 1.15f32)
+    let y_ts = (f_val * f_val) / (f_val + t1)
+    let a_ts = grade_aces2_fwd(y_ts)
+    let j_ratio = a_ts / pe_math.f32_max(ach, 1.0e-6f32)
+    let m_chroma = std.f32.sqrt(opp_a * opp_a + opp_b * opp_b)
+    let hi_t = pe_math.f32_clamp(y_ts / pk, 0.0f32, 1.0f32)
+    let hi_desat = 1.0f32 - 0.85f32 * std.f32.pow(hi_t, 2.4f32)
+    let m_comp = 1.0f32 / (1.0f32 + 0.12f32 * m_chroma * (1.0f32 + 2.0f32 * hi_t))
+    let ab_scale = j_ratio * hi_desat * m_comp
+    let oa = opp_a * ab_scale
+    let ob = opp_b * ab_scale
+    let l_out = grade_aces2_inv(pe_math.f32_max(a_ts + 0.3214540f32 * oa + 0.2052744f32 * ob, 0.0f32))
+    let m_out = grade_aces2_inv(pe_math.f32_max(a_ts - 0.6350677f32 * oa - 0.1860299f32 * ob, 0.0f32))
+    let s_out = grade_aces2_inv(pe_math.f32_max(a_ts - 0.1568068f32 * oa - 4.4903778f32 * ob, 0.0f32))
+    let or_raw = 5.3137690f32 * l_out - 4.2853236f32 * m_out - 0.0284454f32 * s_out
+    let og_raw = -1.0520842f32 * l_out + 2.1798976f32 * m_out - 0.1278134f32 * s_out
+    let ob_raw = 0.0076059f32 * l_out - 0.2226954f32 * m_out + 1.2150895f32 * s_out
+    let mn = pe_math.f32_min(or_raw, pe_math.f32_min(og_raw, ob_raw))
+    let mx = pe_math.f32_max(or_raw, pe_math.f32_max(og_raw, ob_raw))
+    let t_scale = 1.0f32
+    if mn < 0.0f32 && y_ts > 0.0f32 { t_scale = pe_math.f32_min(t_scale, y_ts / pe_math.f32_max(y_ts - mn, 1.0e-6f32)) }
+    if mx > pk && y_ts < pk { t_scale = pe_math.f32_min(t_scale, (pk - y_ts) / pe_math.f32_max(mx - y_ts, 1.0e-6f32)) }
+    pe_math.Vec3.new(
+        pe_math.f32_clamp(y_ts + (or_raw - y_ts) * t_scale, 0.0f32, pk),
+        pe_math.f32_clamp(y_ts + (og_raw - y_ts) * t_scale, 0.0f32, pk),
+        pe_math.f32_clamp(y_ts + (ob_raw - y_ts) * t_scale, 0.0f32, pk),
+    )
+}
+
+priv fn grade_agx(raw: pe_math.Vec3, punchy: bool) -> pe_math.Vec3 {
+    let r = pe_math.f32_max(raw.x, 0.0f32)
+    let g = pe_math.f32_max(raw.y, 0.0f32)
+    let b = pe_math.f32_max(raw.z, 0.0f32)
+    let ir = 0.84247906f32 * r + 0.07843360f32 * g + 0.07922375f32 * b
+    let ig = 0.04232824f32 * r + 0.87846864f32 * g + 0.07916613f32 * b
+    let ib = 0.04237565f32 * r + 0.07843360f32 * g + 0.87914297f32 * b
+    let c1 = |v: f32| -> f32 {
+        let x = pe_math.f32_clamp((std.f32.log2(pe_math.f32_max(v, 1.0e-10f32)) + 12.47393f32) * (1.0f32 / 16.5f32), 0.0f32, 1.0f32)
+        let x2 = x * x
+        let x4 = x2 * x2
+        pe_math.f32_clamp(15.5f32 * x4 * x2 - 40.14f32 * x4 * x + 31.96f32 * x4 - 6.868f32 * x2 * x + 0.4298f32 * x2 + 0.1191f32 * x - 0.00232f32, 0.0f32, 1.0f32)
+    }
+    let (cr, cg, cb) = (c1(ir), c1(ig), c1(ib))
+    if punchy {
+        let (pr, pg, pb) = (std.f32.pow(cr, 1.35f32), std.f32.pow(cg, 1.35f32), std.f32.pow(cb, 1.35f32))
+        let l = 0.2126f32 * pr + 0.7152f32 * pg + 0.0722f32 * pb
+        cr = pe_math.f32_max(0.0f32, l + 1.4f32 * (pr - l))
+        cg = pe_math.f32_max(0.0f32, l + 1.4f32 * (pg - l))
+        cb = pe_math.f32_max(0.0f32, l + 1.4f32 * (pb - l))
+    }
+    let or_ = pe_math.f32_clamp(1.19687901f32 * cr - 0.09802088f32 * cg - 0.09902974f32 * cb, 0.0f32, 1.0f32)
+    let og_ = pe_math.f32_clamp(-0.05289685f32 * cr + 1.15190313f32 * cg - 0.09896118f32 * cb, 0.0f32, 1.0f32)
+    let ob_ = pe_math.f32_clamp(-0.05297164f32 * cr - 0.09804345f32 * cg + 1.15107367f32 * cb, 0.0f32, 1.0f32)
+    pe_math.Vec3.new(std.f32.pow(or_, 2.2f32), std.f32.pow(og_, 2.2f32), std.f32.pow(ob_, 2.2f32))
 }
 
 /// Exact reference HDR display transform matching `crates/world/src/grading.rs::Transform::apply`.
@@ -297,6 +490,19 @@ pub fn GradeTransform.apply(gt: GradeTransform, hdr: pe_math.Vec3, exposure: f32
             )
         } else {
             raw
+        }
+    } else if balance.w == 3.0f32 {
+        grade_aces2(raw, peak_out)
+    } else if balance.w == 4.0f32 || balance.w == 5.0f32 {
+        let sdr = grade_agx(raw, balance.w == 5.0f32)
+        if hdr_out {
+            pe_math.Vec3.new(
+                sdr.x + (fin.w - 1.0f32) * grade_film_highlight(raw.x, fin.w),
+                sdr.y + (fin.w - 1.0f32) * grade_film_highlight(raw.y, fin.w),
+                sdr.z + (fin.w - 1.0f32) * grade_film_highlight(raw.z, fin.w),
+            )
+        } else {
+            sdr
         }
     } else {
         raw

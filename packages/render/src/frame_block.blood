@@ -129,6 +129,37 @@ pub struct Conditions {
     pub land: pe_math.Vec4
     pub trail: pe_math.Vec4
     pub lake: pe_math.Vec4
+    /// Opt-in physical lens optics & 3D LUT blend weight packed into `f.air_reach.z` (0 when disabled).
+    pub lens_optics: LensOpticsParams = LensOpticsParams.zero()
+    /// Opt-in 32^3 3D color grading LUT look (`pe_color_lut_32`). None by default.
+    pub color_lut: Option<world.ColorLutConfig> = .None
+}
+
+/// Converts optional `world.LensOptics` schema config into render `LensOpticsParams` (zero when `.None`).
+@deterministic
+pub fn lens_optics_from_world(opt: Option<world.LensOptics>) -> LensOpticsParams {
+    match opt {
+        .Some(o) => LensOpticsParams {
+            chromatic_aberration: o.chromatic_aberration
+            lens_distortion: o.lens_distortion
+            bloom_streak: o.bloom_streak
+            lut_strength: o.lut_strength
+        }
+        .None => LensOpticsParams.zero()
+    }
+}
+
+/// Maps `world.GradeCurve` (`0..5`) cleanly onto render `GradingCurve`.
+@deterministic
+pub fn grade_curve_to_render(c: world.GradeCurve) -> GradingCurve {
+    match c {
+        .Film => .Aces
+        .Neutral => .Neutral
+        .Linear => .Linear
+        .Aces2 => .Aces2
+        .Agx => .Agx
+        .AgxPunchy => .AgxPunchy
+    }
 }
 
 /// The matrices of a lens.
@@ -232,6 +263,7 @@ fn frame_of(lens: Lens, s: Sight, sky: SkyLight, now: Conditions) -> FrameBlock 
     f.row(OFF_FRAME_ZENITH, sky.ambient.extend(1.0f32))
     for i in 0u64..9u64 { f.row(OFF_FRAME_SKY_DIFFUSE + i * 16u64, sky.diffuse[i]) }
     for i in 0u64..5u64 { f.row(OFF_FRAME_DISPLAY + i * 16u64, now.display[i]) }
+    f.float(OFF_FRAME_AIR_REACH + 8u64, now.lens_optics.pack_air_reach_z())
     f.row(OFF_FRAME_SOLAR, sky.solar)
     f.row(OFF_FRAME_LUNAR, sky.lunar)
     f.row(OFF_FRAME_DIRECT, sky.direct)
@@ -309,7 +341,7 @@ fn next_frame(lens: Lens, sky: SkyLight, now: Conditions, of: Onward, last: Fram
     let offline = lens.film is .Some(_)
     f.row(OFF_FRAME_AUX, pe_math.Vec4.new(if offline { -1.0f32 } else { lens.focus }, if offline || depth_moved { 1.0f32 } else { 0.0f32 }, before.y, before.z))
     let air = last.row_at(OFF_FRAME_AIR_REACH)
-    f.row(OFF_FRAME_AIR_REACH, pe_math.Vec4.new(0.0f32, air.x, 0.0f32, 0.0f32))
+    f.row(OFF_FRAME_AIR_REACH, pe_math.Vec4.new(0.0f32, air.x, now.lens_optics.pack_air_reach_z(), 0.0f32))
     if of.fresh { return f }
     f.row(OFF_FRAME_PREV_EYE, old.truncate().extend(frame_word_at(last, OFF_FRAME_AIR_COUNTS + 8u64).to_f32()))
     f.row(OFF_FRAME_VIEW, lens.target.extend(old.w))

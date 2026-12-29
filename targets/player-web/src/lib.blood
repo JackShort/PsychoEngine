@@ -684,6 +684,10 @@ pub fn pe_gpu_open_scene(
             let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(h) else { return 0u64 }
             {
                 let sl = sb.view_of_mut()
+                let sp_feats = spb.view_of()[0u64].keeper.dev.features
+                let sp_bl = spb.view_of()[0u64].keeper.dev.max_bindless_textures
+                sl[0u64].device.set_features(sp_feats)
+                sl[0u64].device.set_max_bindless_textures(sp_bl)
                 sl[0u64].attached_game = game_handle
                 sl[0u64].scene_painter = .Some(move spb)
             }
@@ -763,6 +767,32 @@ pub fn pe_gpu_attach_game(gpu_handle: u64, game_handle: u64) -> u32 {
     defer { std.hot.box_put<std.Box<WebPlayerSession>>(gpu_handle, move sb) }
     let sl = sb.view_of_mut()
     sl[0u64].attached_game = game_handle
+    1u32
+}
+
+@export("pe_gpu_set_features")
+pub fn pe_gpu_set_features(handle: u64, features: u32, max_bindless: u32) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    sl[0u64].device.set_features(features)
+    if max_bindless > 0u32 { sl[0u64].device.set_max_bindless_textures(max_bindless) }
+    if sl[0u64].scene_painter.take() is .Some(spb) {
+        {
+            let sp = spb.view_of_mut()
+            sp[0u64].keeper.dev.set_features(features)
+            if max_bindless > 0u32 { sp[0u64].keeper.dev.set_max_bindless_textures(max_bindless) }
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+    }
+    if sl[0u64].plane.take() is .Some(pb) {
+        {
+            let pl = pb.view_of_mut()
+            pl[0u64].keeper.dev.set_features(features)
+            if max_bindless > 0u32 { pl[0u64].keeper.dev.set_max_bindless_textures(max_bindless) }
+        }
+        sl[0u64].plane = .Some(move pb)
+    }
     1u32
 }
 
@@ -2716,58 +2746,8 @@ pub fn pe_game_budget_telemetry(handle: u64, mut out: [u8]) -> u32 {
     write_str_out(gl[0u64].budget_telemetry_json(), mut out)
 }
 
-priv fn web_mix_f32(a: f32, b: f32, t: f32) -> f32 {
-    a * (1.0f32 - t) + b * t
-}
-
 priv fn web_blend_grade(a: world.Grade, b: world.Grade, t: f32) -> world.Grade {
-    if a == b || t <= 0.0f32 { return a }
-    if a.curve != b.curve || t >= 1.0f32 { return b }
-    let ae: Option<world.AutoExposure> = match (a.auto_exposure, b.auto_exposure) {
-        (.Some(x), .Some(y)) => .Some(world.AutoExposure {
-            key: web_mix_f32(x.key, y.key, t)
-            min_exposure: web_mix_f32(x.min_exposure, y.min_exposure, t)
-            max_exposure: web_mix_f32(x.max_exposure, y.max_exposure, t)
-            speed: web_mix_f32(x.speed, y.speed, t)
-        })
-        (x, y) => if t < 0.5f32 { x } else { y }
-    }
-    let mb: Option<world.MotionBlurConfig> = match (a.motion_blur, b.motion_blur) {
-        (.Some(x), .Some(y)) => .Some(world.MotionBlurConfig {
-            shutter_angle: web_mix_f32(x.shutter_angle, y.shutter_angle, t)
-            max_radius_px: web_mix_f32(x.max_radius_px, y.max_radius_px, t)
-        })
-        (x, y) => if t < 0.5f32 { x } else { y }
-    }
-    world.Grade {
-        curve: a.curve
-        stops: web_mix_f32(a.stops, b.stops, t)
-        white_balance: [
-            web_mix_f32(a.white_balance[0u64], b.white_balance[0u64], t),
-            web_mix_f32(a.white_balance[1u64], b.white_balance[1u64], t),
-            web_mix_f32(a.white_balance[2u64], b.white_balance[2u64], t),
-        ]
-        contrast: web_mix_f32(a.contrast, b.contrast, t)
-        saturation: web_mix_f32(a.saturation, b.saturation, t)
-        lift: [
-            web_mix_f32(a.lift[0u64], b.lift[0u64], t),
-            web_mix_f32(a.lift[1u64], b.lift[1u64], t),
-            web_mix_f32(a.lift[2u64], b.lift[2u64], t),
-        ]
-        gain: [
-            web_mix_f32(a.gain[0u64], b.gain[0u64], t),
-            web_mix_f32(a.gain[1u64], b.gain[1u64], t),
-            web_mix_f32(a.gain[2u64], b.gain[2u64], t),
-        ]
-        gamma: web_mix_f32(a.gamma, b.gamma, t)
-        vignette: web_mix_f32(a.vignette, b.vignette, t)
-        bloom: web_mix_f32(a.bloom, b.bloom, t)
-        bloom_threshold: web_mix_f32(a.bloom_threshold, b.bloom_threshold, t)
-        sharpen: web_mix_f32(a.sharpen, b.sharpen, t)
-        grain: web_mix_f32(a.grain, b.grain, t)
-        auto_exposure: ae
-        motion_blur: mb
-    }
+    world.Grade.blend(a, b, t)
 }
 
 priv fn web_blend_optics(a: world.CameraOptics, b: world.CameraOptics, t: f32) -> world.CameraOptics {

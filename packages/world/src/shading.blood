@@ -109,6 +109,30 @@ pub fn SheenSlab.default() -> SheenSlab { SheenSlab {} }
 @deterministic
 pub fn SheenSlab.valid(s: SheenSlab) -> bool { share(s.weight) && share(s.roughness) && shares(s.color) }
 
+/// Belcour & Barla (2017) thin-film iridescence (`KHR_materials_iridescence`).
+@derive(Copy, Eq, Show)
+pub struct IridescenceSlab {
+    pub factor: f32 = 0.0f32
+    pub ior: f32 = 1.3f32
+    pub thickness_nm: f32 = 400.0f32
+}
+
+pub fn IridescenceSlab.default() -> IridescenceSlab { IridescenceSlab {} }
+
+@deterministic
+pub fn IridescenceSlab.valid(ir: IridescenceSlab) -> bool {
+    share(ir.factor) && ir.ior >= 1.0f32 && ir.ior <= 2.5f32 && ir.thickness_nm >= 0.0f32 && ir.thickness_nm <= 1200.0f32
+}
+
+pub fn IridescenceSlab.read(move f: Fields, mut issues: Vec<Issue>) -> IridescenceSlab {
+    let ir = IridescenceSlab.default()
+    ir.factor = f.within("factor", ir.factor, 0.0f32, 1.0f32)
+    ir.ior = f.within("ior", ir.ior, 1.0f32, 2.5f32)
+    ir.thickness_nm = f.within("thicknessNm", ir.thickness_nm, 0.0f32, 1200.0f32)
+    f.end([], mut issues)
+    ir
+}
+
 /// What decides where the second layer of a material lies.
 @derive(Copy, Eq, Show)
 pub enum BlendMaskMode {
@@ -157,6 +181,7 @@ pub struct Shading {
     pub skin_specular: Option<f32> = .None
     pub coat: Option<CoatSlab> = .None
     pub sheen: Option<SheenSlab> = .None
+    pub iridescence: Option<IridescenceSlab> = .None
     pub blend_mask: Option<BlendMask> = .None
     /// How far noise moves the surface out and in, in metres
     pub displacement_scale: Option<f32> = .None
@@ -184,6 +209,7 @@ pub fn Shading.valid(s: Shading) -> bool {
         && (s.family == .Standard || !(s.conductor ?? false))
         && (match s.coat { .Some(c) => c.valid(), .None => true })
         && (match s.sheen { .Some(x) => x.valid(), .None => true })
+        && (match s.iridescence { .Some(ir) => ir.valid(), .None => true })
         && (match s.blend_mask { .Some(m) => m.valid(), .None => true })
         && in_range(s.displacement_scale, 0.0f32, MAX_DISPLACEMENT_M)
         && in_range(s.displacement_frequency, 0.5f32, 32.0f32)
@@ -201,7 +227,8 @@ pub fn Shading.coated(s: Shading) -> bool {
 pub fn Shading.has_slab(s: Shading) -> bool {
     let coat = match s.coat { .Some(c) => c.weight > 0.0f32, .None => false }
     let sheen = match s.sheen { .Some(x) => x.weight > 0.0f32, .None => false }
-    coat || sheen || !(s.blend_mask is .None) || (s.displacement_scale ?? 0.0f32) > 0.0f32
+    let irid = match s.iridescence { .Some(ir) => ir.factor > 0.0f32 && s.blend_mask is .None, .None => false }
+    coat || sheen || irid || !(s.blend_mask is .None) || (s.displacement_scale ?? 0.0f32) > 0.0f32
 }
 
 priv fn steps(x: f32, most: f32) -> u32 { std.f32.round(held(x) * most).to_u32() }
@@ -248,15 +275,24 @@ pub fn Shading.pack_slab(s: Shading) -> [u32; 4] {
         color = rgb5(x.color)
     }
     let mask = 0u32
+    let irid_bit = 0u32
     if s.blend_mask is .Some(m) {
         let mode = match m.mode { .Scalar => 0u32, .Height => 1u32, .Slope => 2u32, .HeightSlope => 3u32, .VertexR => 4u32, .Noise => 5u32 }
         mask = mode | (steps(m.contrast, 127.0f32) << 3u32) | (steps((m.slope_bias + 1.0f32) * 0.5f32, 127.0f32) << 10u32)
             | (steps(m.slope_sharpness, 127.0f32) << 17u32) | (steps((m.height_bias + 1.0f32) * 0.5f32, 127.0f32) << 24u32) | 0x80000000u32
+    } else if s.iridescence is .Some(ir) && ir.factor > 0.0f32 {
+        let fq = steps(ir.factor, 255.0f32) & 255u32
+        if fq > 0u32 {
+            let ior_q = steps((ir.ior - 1.0f32) / 1.5f32, 255.0f32) & 255u32
+            let th_q = steps(ir.thickness_nm / 1200.0f32, 4095.0f32) & 4095u32
+            irid_bit = 0x80000000u32
+            mask = fq | (ior_q << 8u32) | (th_q << 16u32)
+        }
     }
     let moves = s.displacement_scale ?? 0.0f32
     let far = if moves > 0.0f32 { least(steps(moves / MAX_DISPLACEMENT_M, 2047.0f32), 1u32) } else { 0u32 }
     let often = std.f32.round(pe_math.f32_clamp(s.displacement_frequency ?? DEFAULT_DISPLACEMENT_FREQUENCY, 0.5f32, 32.0f32) * 2.0f32).to_u32() - 1u32
-    [coat, sheen | (tint << 16u32), mask, far | (often << 11u32) | (color << 17u32)]
+    [coat, sheen | (tint << 16u32) | irid_bit, mask, far | (often << 11u32) | (color << 17u32)]
 }
 
 /// How much light passes glass, seen at a slant.
@@ -320,6 +356,9 @@ pub fn Shading.read(move f: Fields, mut issues: Vec<Issue>) -> Shading {
         s.sheen = .Some(x)
         g.end([], mut f.found)
     }
+    if f.object("iridescence") is .Some(g) {
+        s.iridescence = .Some(IridescenceSlab.read(move g, mut f.found))
+    }
     if f.object("blendMask") is .Some(g) {
         let modes: [BlendMaskMode; 6] = [.Scalar, .Height, .Slope, .HeightSlope, .VertexR, .Noise]
         let m = BlendMask { mode: modes[g.choice("mode", ["scalar", "height", "slope", "heightSlope", "vertexR", "noise"], 0u64)] }
@@ -363,6 +402,13 @@ pub fn Shading.to_json(s: Shading) -> str {
         p.number("roughness", c.roughness)
         p.numbers("color", c.color)
         o.raw("sheen", p.done())
+    }
+    if s.iridescence is .Some(ir) {
+        let p = Written.new()
+        p.number("factor", ir.factor)
+        p.number("ior", ir.ior)
+        p.number("thicknessNm", ir.thickness_nm)
+        o.raw("iridescence", p.done())
     }
     if s.blend_mask is .Some(m) {
         let p = Written.new()

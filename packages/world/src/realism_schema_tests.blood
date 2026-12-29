@@ -1,0 +1,198 @@
+/// Unit tests for W9-R1 photorealism schema knobs in `world`:
+/// - `GradeCurve` (`.Film`, `.Neutral`, `.Linear`, `.Aces2`, `.Agx`, `.AgxPunchy`)
+/// - `LensOptics` (`lensOptics`) & `ColorLutConfig` (`colorLut`) on `Grade` & `Environment`
+/// - `Environment` rendering knobs (`shadowMode`, `megaLights`, `skyModel`, `upscaler`)
+/// - `KHR_materials_iridescence` (`iridescence`) on `Shading`, top-level `Visual`, `MasterMaterial`,
+///   and `MaterialInstance`
+/// - 100% backward-compatible defaults when unset!
+namespace world
+
+priv fn read_realism_project(
+    env_json: str,
+    entities_json: str = "",
+    materials_json: Option<(str, str)> = .None,
+    instance_json: Option<(str, str)> = .None,
+) -> Reading {
+    let texts = ProjectTexts.new("{\"schema\":1,\"id\":\"realism\",\"name\":\"Realism\",\"scene\":\"main\",\"seed\":7,\"tickLimit\":600,\"rules\":\"game\",\"environment\":${env_json},\"terrain\":{\"form\":\"flat\"}}")
+    let _ = texts.scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[${entities_json}]}")
+    let _ = texts.scripts.insert("game", "")
+    if materials_json is .Some((name, body)) {
+        let _ = texts.materials.insert(name.clone(), body.clone())
+    }
+    if instance_json is .Some((name, body)) {
+        let _ = texts.material_instances.insert(name.clone(), body.clone())
+    }
+    read_project(texts)
+}
+
+test "W9-R1: game.json defaults stay 100% backward-compatible when realism knobs are unset" {
+    let r = read_realism_project("{}")
+    assert r.issues.is_empty()
+    let env = r.project.game.environment
+    assert env.shadow_mode == .Csm
+    assert !env.mega_lights
+    assert env.sky_model == .Legacy
+    assert env.upscaler == .Tsr
+    assert env.lens_optics is .None
+    assert env.color_lut is .None
+    assert env.grade is .None
+
+    // Default Grade keeps exact legacy Film defaults
+    let g = Grade.default()
+    assert g.curve == .Film && g.curve.code() == 0.0f32 && g.curve.name() == "film"
+    assert g.lens_optics is .None && g.color_lut is .None
+    let compiled = g.compile()
+    assert compiled.params[0u64].w == 0.0f32
+    assert compiled.params[0u64].x > 0.86f32 && compiled.params[0u64].x < 0.88f32
+
+    // Default LensOptics and ColorLutConfig are inactive / identity
+    assert !LensOptics.default().is_active()
+    assert ColorLutConfig.default().is_identity()
+}
+
+test "W9-R1: game.json parses all 6 grade curves, lensOptics, colorLut, and environment realism modes" {
+    // 1. All 6 GradeCurve names parse cleanly and map to codes 0..5
+    let curves: [(str, GradeCurve, f32); 6] = [
+        ("film", .Film, 0.0f32),
+        ("neutral", .Neutral, 1.0f32),
+        ("linear", .Linear, 2.0f32),
+        ("aces2", .Aces2, 3.0f32),
+        ("agx", .Agx, 4.0f32),
+        ("agxPunchy", .AgxPunchy, 5.0f32),
+    ]
+    for (name, expected, code) in curves {
+        let r = read_realism_project("{\"grade\":{\"curve\":\"${name}\"}}")
+        assert r.issues.is_empty()
+        let .Some(g) = r.project.game.environment.grade else { assert false; return }
+        assert g.curve == expected
+        assert g.curve.name() == name
+        assert g.curve.code() == code
+        let gt = g.compile()
+        assert gt.params[0u64].w == code
+        // CPU reference GradeTransform.apply stays finite and non-negative; tonemapped curves compress HDR to <= ~1.05
+        let mapped = gt.apply(pe_math.Vec3.new(8.0f32, 2.0f32, 0.5f32), 1.0f32, 0.0f32)
+        assert mapped.x.is_finite() && mapped.y.is_finite() && mapped.z.is_finite()
+        assert mapped.x >= 0.0f32 && mapped.y >= 0.0f32 && mapped.z >= 0.0f32
+        if expected != .Linear {
+            assert mapped.x <= 1.05f32 && mapped.y <= 1.05f32 && mapped.z <= 1.05f32
+        } else {
+            assert mapped.x > 5.0f32
+        }
+    }
+
+    // 2. Full environment with shadowMode, megaLights, skyModel, upscaler, lensOptics, colorLut
+    let full_env = "{\"shadowMode\":\"vsm\",\"megaLights\":true,\"skyModel\":\"hillaire\",\"upscaler\":\"metalfxTemporal\",\"lensOptics\":{\"chromaticAberration\":0.012,\"lensDistortion\":-0.08,\"bloomStreak\":0.35,\"lutStrength\":0.5},\"colorLut\":{\"contrast\":1.12,\"warmth\":0.25,\"tealShadows\":0.3,\"saturation\":1.05},\"grade\":{\"curve\":\"agxPunchy\",\"lensOptics\":{\"chromaticAberration\":0.02,\"lensDistortion\":0.1,\"bloomStreak\":0.6,\"lutStrength\":0.85},\"colorLut\":{\"contrast\":1.2,\"warmth\":0.4,\"tealShadows\":0.5,\"saturation\":1.1}}}"
+    let r = read_realism_project(full_env)
+    assert r.issues.is_empty()
+    let env = r.project.game.environment
+    assert env.shadow_mode == .Vsm && env.shadow_mode.name() == "vsm"
+    assert env.mega_lights
+    assert env.sky_model == .Hillaire && env.sky_model.name() == "hillaire"
+    assert env.upscaler == .MetalfxTemporal && env.upscaler.name() == "metalfxTemporal"
+    assert env.lens_optics is .Some(elo) && elo.is_active()
+        && std.f32.abs(elo.chromatic_aberration - 0.012f32) < 1e-5f32
+        && std.f32.abs(elo.lens_distortion - (-0.08f32)) < 1e-5f32
+        && std.f32.abs(elo.bloom_streak - 0.35f32) < 1e-5f32
+        && std.f32.abs(elo.lut_strength - 0.5f32) < 1e-5f32
+    assert env.color_lut is .Some(elut) && !elut.is_identity()
+        && std.f32.abs(elut.contrast - 1.12f32) < 1e-5f32
+        && std.f32.abs(elut.warmth - 0.25f32) < 1e-5f32
+        && std.f32.abs(elut.teal_shadows - 0.3f32) < 1e-5f32
+        && std.f32.abs(elut.saturation - 1.05f32) < 1e-5f32
+    let .Some(g) = env.grade else { assert false; return }
+    assert g.curve == .AgxPunchy
+    assert g.lens_optics is .Some(glo) && std.f32.abs(glo.lut_strength - 0.85f32) < 1e-5f32
+    assert g.color_lut is .Some(glut) && std.f32.abs(glut.teal_shadows - 0.5f32) < 1e-5f32
+
+    // Environment.clone_env preserves every new field
+    let cloned = env.clone_env()
+    assert cloned.shadow_mode == env.shadow_mode && cloned.mega_lights == env.mega_lights
+    assert cloned.sky_model == env.sky_model && cloned.upscaler == env.upscaler
+    assert cloned.lens_optics == env.lens_optics && cloned.color_lut == env.color_lut
+
+    // Also check "metalfx" and "csm" / "legacy" / "tsr" explicit values
+    let r2 = read_realism_project("{\"shadowMode\":\"csm\",\"megaLights\":false,\"skyModel\":\"legacy\",\"upscaler\":\"metalfx\"}")
+    assert r2.issues.is_empty()
+    assert r2.project.game.environment.upscaler == .Metalfx
+    assert r2.project.game.environment.shadow_mode == .Csm
+    assert r2.project.game.environment.sky_model == .Legacy
+
+    // Grade.blend interpolates lens_optics & color_lut cleanly when curves match
+    let ga = Grade.default()
+    ga.curve = g.curve
+    let gb = g
+    let mid = Grade.blend(ga, gb, 0.5f32)
+    assert mid.lens_optics is .Some(mlo) && std.f32.abs(mlo.lut_strength - 0.425f32) < 1e-4f32
+    assert mid.color_lut is .Some(mlut) && std.f32.abs(mlut.contrast - 1.1f32) < 1e-4f32
+}
+
+test "W9-R1: invalid realism config values report clear schema issues" {
+    let r = read_realism_project(
+        "{\"shadowMode\":\"ray\",\"megaLights\":\"yes\",\"skyModel\":\"flat\",\"upscaler\":\"dlss\",\"lensOptics\":{\"chromaticAberration\":0.5,\"lensDistortion\":1.2,\"bloomStreak\":-1,\"lutStrength\":2},\"colorLut\":{\"contrast\":5,\"warmth\":-3,\"tealShadows\":3,\"saturation\":4}}",
+    )
+    assert r.issues.len() >= 10u64
+    let joined = ""
+    for iss in r.issues { joined = "${joined}${iss.path}: ${iss.message}\n" }
+    assert joined.contains("game.environment.shadowMode")
+    assert joined.contains("game.environment.megaLights")
+    assert joined.contains("game.environment.skyModel")
+    assert joined.contains("game.environment.upscaler")
+    assert joined.contains("game.environment.lensOptics.chromaticAberration")
+    assert joined.contains("game.environment.lensOptics.lensDistortion")
+    assert joined.contains("game.environment.lensOptics.bloomStreak")
+    assert joined.contains("game.environment.lensOptics.lutStrength")
+    assert joined.contains("game.environment.colorLut.contrast")
+    assert joined.contains("game.environment.colorLut.warmth")
+    assert joined.contains("game.environment.colorLut.tealShadows")
+    assert joined.contains("game.environment.colorLut.saturation")
+}
+
+test "W9-R1: KHR_materials_iridescence parses in scene.json Visual, shading, MasterMaterial, and MaterialInstance" {
+    // 1. Both shading.iridescence and top-level Visual.iridescence parse cleanly
+    let e1 = "{\"id\":\"soap\",\"name\":\"Soap\",\"components\":{\"Visual\":{\"kind\":\"sphere\",\"shading\":{\"family\":\"standard\",\"iridescence\":{\"factor\":0.9,\"ior\":1.35,\"thicknessNm\":420}}}}}"
+    let e2 = "{\"id\":\"beetle\",\"name\":\"Beetle\",\"components\":{\"Visual\":{\"kind\":\"box\",\"iridescence\":{\"factor\":0.75,\"ior\":1.6,\"thicknessNm\":520}}}}"
+    let e3 = "{\"id\":\"plain\",\"name\":\"Plain\",\"components\":{\"Visual\":{\"kind\":\"box\"}}}"
+    let r = read_realism_project("{}", "${e1},${e2},${e3}")
+    assert r.issues.is_empty()
+
+    let .Some(v1) = r.project.scene.entities[0u64].visual else { assert false; return }
+    let .Some(s1) = v1.shading else { assert false; return }
+    assert s1.iridescence is .Some(ir1)
+        && std.f32.abs(ir1.factor - 0.9f32) < 1e-5f32
+        && std.f32.abs(ir1.ior - 1.35f32) < 1e-5f32
+        && std.f32.abs(ir1.thickness_nm - 420.0f32) < 1e-4f32
+    assert s1.has_slab()
+    let slab1 = s1.pack_slab()
+    assert (slab1[1u64] & 0x80000000u32) == 0x80000000u32
+    assert (slab1[2u64] & 0x80000000u32) == 0u32 // SLAB_FLAG remains clear
+    assert slab1[2u64] != 0u32
+
+    let .Some(v2) = r.project.scene.entities[1u64].visual else { assert false; return }
+    let .Some(s2) = v2.shading else { assert false; return }
+    assert s2.iridescence is .Some(ir2) && std.f32.abs(ir2.factor - 0.75f32) < 1e-5f32 && std.f32.abs(ir2.thickness_nm - 520.0f32) < 1e-4f32
+
+    // Plain visual has no shading/iridescence (100% backward-compatible)
+    let .Some(v3) = r.project.scene.entities[2u64].visual else { assert false; return }
+    assert v3.shading is .None
+    assert !Shading.default().has_slab()
+    assert Shading.default().pack_slab() == [0u32, 0u32, 0u32, 0u32]
+
+    // 2. MasterMaterial and MaterialInstance inheritance for iridescence
+    let rm = read_realism_project(
+        "{}",
+        "{\"id\":\"car\",\"name\":\"Car\",\"components\":{\"Visual\":{\"kind\":\"box\",\"material\":\"pearl_blue\"}}}",
+        .Some(("pearl", "{\"color\":\"#3050a0\",\"roughness\":0.25,\"iridescence\":{\"factor\":0.6,\"ior\":1.4,\"thicknessNm\":380}}")),
+        .Some(("pearl_blue", "{\"parent\":\"pearl\",\"iridescence\":{\"factor\":1.0,\"ior\":1.55,\"thicknessNm\":480}}")),
+    )
+    assert rm.issues.is_empty()
+    let .Some(resolved) = rm.library.resolve("pearl_blue") else { assert false; return }
+    let .Some(rs) = resolved.shading else { assert false; return }
+    assert rs.iridescence is .Some(rir)
+        && std.f32.abs(rir.factor - 1.0f32) < 1e-5f32
+        && std.f32.abs(rir.ior - 1.55f32) < 1e-5f32
+        && std.f32.abs(rir.thickness_nm - 480.0f32) < 1e-4f32
+
+    let .Some(resolved_parent) = rm.library.resolve("pearl") else { assert false; return }
+    let .Some(rps) = resolved_parent.shading else { assert false; return }
+    assert rps.iridescence is .Some(rpir) && std.f32.abs(rpir.factor - 0.6f32) < 1e-5f32
+}

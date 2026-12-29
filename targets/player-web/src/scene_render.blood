@@ -55,6 +55,9 @@ pub fn parse_web_grade_value(v: std.json.Value) -> Result<world.Grade, str> {
             if s == "film" { g.curve = .Film }
             else if s == "neutral" { g.curve = .Neutral }
             else if s == "linear" { g.curve = .Linear }
+            else if s == "aces2" { g.curve = .Aces2 }
+            else if s == "agx" { g.curve = .Agx }
+            else if s == "agxPunchy" { g.curve = .AgxPunchy }
             else { return .Err("unknown grade curve ${s}") }
         }
     }
@@ -84,6 +87,24 @@ pub fn parse_web_grade_value(v: std.json.Value) -> Result<world.Grade, str> {
         if mv.get_view("shutterAngle") is .Some(x) { if x.as_f64() is .Some(n) { mb.shutter_angle = n.to_f32() } }
         if mv.get_view("maxRadiusPx") is .Some(x) { if x.as_f64() is .Some(n) { mb.max_radius_px = n.to_f32() } }
         g.motion_blur = .Some(mb)
+    }
+    if v.get_view("lensOptics") is .Some(lv) && lv.is_object() {
+        let lo = world.LensOptics.default()
+        if lv.get_view("chromaticAberration") is .Some(x) { if x.as_f64() is .Some(n) { lo.chromatic_aberration = n.to_f32() } }
+        if lv.get_view("lensDistortion") is .Some(x) { if x.as_f64() is .Some(n) { lo.lens_distortion = n.to_f32() } }
+        if lv.get_view("bloomStreak") is .Some(x) { if x.as_f64() is .Some(n) { lo.bloom_streak = n.to_f32() } }
+        if lv.get_view("lutStrength") is .Some(x) { if x.as_f64() is .Some(n) { lo.lut_strength = n.to_f32() } }
+        lo.validate()?
+        g.lens_optics = .Some(lo)
+    }
+    if v.get_view("colorLut") is .Some(cv) && cv.is_object() {
+        let cl = world.ColorLutConfig.default()
+        if cv.get_view("contrast") is .Some(x) { if x.as_f64() is .Some(n) { cl.contrast = n.to_f32() } }
+        if cv.get_view("warmth") is .Some(x) { if x.as_f64() is .Some(n) { cl.warmth = n.to_f32() } }
+        if cv.get_view("tealShadows") is .Some(x) { if x.as_f64() is .Some(n) { cl.teal_shadows = n.to_f32() } }
+        if cv.get_view("saturation") is .Some(x) { if x.as_f64() is .Some(n) { cl.saturation = n.to_f32() } }
+        cl.validate()?
+        g.color_lut = .Some(cl)
     }
     .Ok(g)
 }
@@ -126,7 +147,7 @@ pub fn parse_web_optics_value(v: std.json.Value) -> Result<world.CameraOptics, s
 }
 
 pub fn write_web_grade_json(mut jw: std.json.Writer, g: world.Grade) {
-    let curve_s = match g.curve { .Film => "film", .Neutral => "neutral", .Linear => "linear" }
+    let curve_s = g.curve.name()
     jw.begin_object()
     jw.field_str("curve", curve_s)
     jw.field_f64("stops", g.stops.to_f64())
@@ -155,6 +176,24 @@ pub fn write_web_grade_json(mut jw: std.json.Writer, g: world.Grade) {
         jw.begin_object()
         jw.field_f64("shutterAngle", mb.shutter_angle.to_f64())
         jw.field_f64("maxRadiusPx", mb.max_radius_px.to_f64())
+        jw.end_object()
+    }
+    if g.lens_optics is .Some(lo) {
+        jw.key("lensOptics")
+        jw.begin_object()
+        jw.field_f64("chromaticAberration", lo.chromatic_aberration.to_f64())
+        jw.field_f64("lensDistortion", lo.lens_distortion.to_f64())
+        jw.field_f64("bloomStreak", lo.bloom_streak.to_f64())
+        jw.field_f64("lutStrength", lo.lut_strength.to_f64())
+        jw.end_object()
+    }
+    if g.color_lut is .Some(cl) {
+        jw.key("colorLut")
+        jw.begin_object()
+        jw.field_f64("contrast", cl.contrast.to_f64())
+        jw.field_f64("warmth", cl.warmth.to_f64())
+        jw.field_f64("tealShadows", cl.teal_shadows.to_f64())
+        jw.field_f64("saturation", cl.saturation.to_f64())
         jw.end_object()
     }
     jw.end_object()
@@ -1220,6 +1259,8 @@ priv struct ParsedOpenOpts {
     surface_format_pascal: str
     output_headroom: f32
     output_headroom_source: str
+    gpu_features: u32 = 0u32
+    max_bindless_textures: u32 = 16u32
 }
 
 @inline(never)
@@ -1240,6 +1281,8 @@ priv fn parse_web_scene_open_opts(
     let display_range = "unknown"
     let preferred_format = "bgra8unorm"
     let half_floats = false
+    let gpu_features: u32 = 0u32
+    let max_bindless_textures: u32 = 16u32
     let aa_name = "tsr"
     let extended_surface = true
     let headroom_opt: Option<f32> = .None
@@ -1279,6 +1322,25 @@ priv fn parse_web_scene_open_opts(
                 if v.as_bool() is .Some(b) { extended_surface = b }
             }
             if root.get_view("shaderF16") is .Some(.Bool { value }) { half_floats = value }
+            if root.get_view("features") is .Some(fv) {
+                if fv.as_u64() is .Some(mask) {
+                    gpu_features |= mask.to_u32()
+                } else if fv is .List { items } {
+                    for fi in 0u64..items.len() {
+                        if items[fi].as_str() is .Some(fname) {
+                            if fname == "subgroups" { gpu_features |= pe_gpu_abi.FEAT_SUBGROUPS }
+                            else if fname == "multi-draw-indirect" { gpu_features |= pe_gpu_abi.FEAT_MULTI_DRAW_INDIRECT }
+                            else if fname == "bindless-textures" { gpu_features |= pe_gpu_abi.FEAT_BINDLESS_TEXTURES }
+                        }
+                    }
+                }
+            }
+            if root.get_view("subgroups") is .Some(.Bool { value: true }) { gpu_features |= pe_gpu_abi.FEAT_SUBGROUPS }
+            if root.get_view("multiDrawIndirect") is .Some(.Bool { value: true }) { gpu_features |= pe_gpu_abi.FEAT_MULTI_DRAW_INDIRECT }
+            if root.get_view("bindlessTextures") is .Some(.Bool { value: true }) { gpu_features |= pe_gpu_abi.FEAT_BINDLESS_TEXTURES }
+            if root.get_view("maxBindlessTextures") is .Some(mv) {
+                if mv.as_u64() is .Some(n) && n > 0u64 { max_bindless_textures = n.to_u32() }
+            }
             if root.get_view("preferredFormat") is .Some(v) { if v.as_str() is .Some(s) { preferred_format = s.clone() } }
             if root.get_view("antiAliasing") is .Some(v) { if v.as_str() is .Some(s) { aa_name = s.clone() } }
             if root.get_view("scale") is .Some(v) {
@@ -1307,6 +1369,7 @@ priv fn parse_web_scene_open_opts(
         iw: drawn[0], ih: drawn[1], rw: shown[0], rh: shown[1], scale, tier, smooth, format, binding_limit, half_floats
         output_requested, output_mode, output_hdr, output_reason, display_range
         preferred_format: eff_fmt, surface_format_pascal, output_headroom, output_headroom_source
+        gpu_features, max_bindless_textures
     })
 }
 
@@ -1317,9 +1380,14 @@ priv fn open_keeper_boxed(
     tier: pe_render.QualityTier,
     project: world.Project,
     options_json: str,
+    gpu_features: u32,
+    max_bindless_textures: u32,
 ) -> (std.Box<pe_render.Keeper>, pe_render.RenderBudgets) {
     let (limits, resolved_budgets) = make_web_pool_limits(tier, project, options_json)
-    (std.Box.new(pe_render.Keeper.within(rw, rh, limits)), resolved_budgets)
+    let keeper = pe_render.Keeper.within(rw, rh, limits)
+    keeper.dev.set_features(gpu_features)
+    keeper.dev.set_max_bindless_textures(max_bindless_textures)
+    (std.Box.new(move keeper), resolved_budgets)
 }
 
 @inline(never)
@@ -1476,7 +1544,7 @@ pub fn WebScenePainter.open_boxed(
         proxies_count, proxies_digest, conventional_json,
     ) = prepare_web_scene_pack_meta(game, scenery_json, foundation_bytes, coarse_bytes, sky_bytes, opts.format, move given)?
 
-    let (keeper_box, resolved_budgets) = open_keeper_boxed(opts.rw, opts.rh, opts.tier, authored, options_json)
+    let (keeper_box, resolved_budgets) = open_keeper_boxed(opts.rw, opts.rh, opts.tier, authored, options_json, opts.gpu_features, opts.max_bindless_textures)
     let running = {
         let kl = keeper_box.view_of_mut()
         open_running_scene_boxed(mut kl[0u64], move pack_box, game, pe_stage.SceneOptions {
@@ -2265,6 +2333,10 @@ fn WebScenePainter.prepare_picture(
         rsl[0u64].picture.now.adapts = adapts
         rsl[0u64].picture.now.streaks = streaks
         rsl[0u64].picture.now.optics = compiled_optics
+        let eff_lens_opt = match effective_grade.lens_optics { .Some(lo) => Option<world.LensOptics>.Some(lo), .None => authored.game.environment.lens_optics }
+        let eff_lut_opt = match effective_grade.color_lut { .Some(cl) => Option<world.ColorLutConfig>.Some(cl), .None => authored.game.environment.color_lut }
+        rsl[0u64].picture.now.lens_optics = pe_render.lens_optics_from_world(eff_lens_opt)
+        rsl[0u64].picture.now.color_lut = eff_lut_opt
         rsl[0u64].options.jitter = want_jitter
         rsl[0u64].options.effects = debug_ovr == 0u32 && (effects_ovr ?? true)
     }
@@ -4124,4 +4196,37 @@ pub fn WebScenePainter.report_json(mut sp: WebScenePainter, ui: WebUiSession, bo
 
     let out = jw.finish()
     out
+}
+
+test "W9-R1 web: open options propagate Subgroups & Bindless to Keeper and grade JSON round-trips ACES2/AgX/LensOptics/ColorLut" {
+    let opts = match parse_web_scene_open_opts(
+        320u32, 180u32, 320u32, 180u32, false, 0u32, 0u64,
+        "{\"subgroups\":true,\"bindlessTextures\":true,\"maxBindlessTextures\":64}",
+    ) {
+        .Ok(o) => move o
+        .Err(_) => { assert false; return }
+    }
+    assert (opts.gpu_features & pe_gpu_abi.FEAT_SUBGROUPS) != 0u32
+    assert (opts.gpu_features & pe_gpu_abi.FEAT_BINDLESS_TEXTURES) != 0u32
+    assert opts.max_bindless_textures == 64u32
+
+    let project = world.Project.new(world.Game.default("w9w", "W9W"), world.SceneData.new("main"))
+    let (kb, _) = open_keeper_boxed(opts.rw, opts.rh, opts.tier, project, "", opts.gpu_features, opts.max_bindless_textures)
+    assert kb.view_of()[0u64].dev.has_subgroups()
+    assert kb.view_of()[0u64].dev.has_bindless_textures()
+    assert kb.view_of()[0u64].dev.max_bindless_textures == 64u32
+
+    let grade_json = "{\"curve\":\"agxPunchy\",\"lensOptics\":{\"chromaticAberration\":0.015,\"lensDistortion\":-0.1,\"bloomStreak\":0.4,\"lutStrength\":0.75},\"colorLut\":{\"contrast\":1.15,\"warmth\":0.3,\"tealShadows\":0.4,\"saturation\":1.05}}"
+    let val = std.json.Value.parse(grade_json) catch { _ => { assert false; return } }
+    let parsed = match parse_web_grade_value(val) {
+        .Ok(g) => g
+        .Err(_) => { assert false; return }
+    }
+    assert parsed.curve == .AgxPunchy
+    assert parsed.lens_optics is .Some(lo) && std.f32.abs(lo.lut_strength - 0.75f32) < 1e-5f32
+    assert parsed.color_lut is .Some(cl) && std.f32.abs(cl.teal_shadows - 0.4f32) < 1e-5f32
+    let jw = std.json.Writer.new()
+    write_web_grade_json(mut jw, parsed)
+    let emitted = jw.finish()
+    assert emitted.contains("\"agxPunchy\"") && emitted.contains("\"lensOptics\"") && emitted.contains("\"colorLut\"")
 }
