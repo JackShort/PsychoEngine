@@ -60,6 +60,10 @@ out_bin="$ROOT/target/release/engine$exe"
 tmp_bin="$ROOT/target/release/engine.new$exe"
 rm -f "$tmp_bin"
 
+# The engine and the native player each carry the digest of the player's sources, so the engine
+# can refuse a player that would draw with other shaders and rules than its own.
+player_sources=$(python3 -B "$ROOT/scripts/player_sources.py")
+
 echo "==> [build] Building Pure-Venom CLI (targets/pe -> target/release/engine$exe, --release --fp-strict --lto thin)..."
 (
   cd "$ROOT"
@@ -71,6 +75,7 @@ echo "==> [build] Building Pure-Venom CLI (targets/pe -> target/release/engine$e
     -o "$tmp_bin"
 )
 
+python3 -B "$ROOT/scripts/player_sources.py" mark "$tmp_bin" "$player_sources"
 python3 -B "$ROOT/scripts/release_env.py" host "$tmp_bin"
 mv -f "$tmp_bin" "$out_bin"
 chmod 755 "$out_bin"
@@ -89,3 +94,13 @@ doc = json.loads(sys.argv[1])
 if not doc.get("ready"):
     sys.exit("pe doctor reported ready=false: " + json.dumps(doc))
 ' "$doctor_json"
+
+for player in "$ROOT/target/native/psychoengine-player$exe" "$ROOT/target/native/authoring/psychoengine-player$exe"; do
+  case "$(python3 -B "$ROOT/scripts/player_sources.py" compare "$player")" in
+    other|none)
+      echo "==> [build] The native player is outdated: ${player#"$ROOT"/} was built from other sources than this engine."
+      echo "            Native previews are refused until you run ./scripts/native.sh"
+      break
+      ;;
+  esac
+done

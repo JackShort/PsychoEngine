@@ -78,11 +78,14 @@ priv fn fluid_cancelled() -> (str, str) {
 
 fn fluid_hear(
     mut child: std.sys.IoChild, hidden: world.Hidden, silence: u64, watch: |str| -> bool,
-) -> Result<(pe_fluid_studio.SimRun, Vec<f32>), (str, str)> {
+    player: str = "", own_sources: str = "",
+) -> Result<(pe_fluid_studio.SimRun, Vec<f32>), (str, str)> needs { std.sys.Env, std.sys.Fs } {
     let error = engine.LogTail.new()
     let buf = std.bytes.Bytes.with_capacity(16384u64)
     let pending = std.bytes.Bytes.with_capacity(4096u64)
     let last = "{\"state\":\"starting\"}"
+    // The worker names its sources before anything else.
+    let known = own_sources.is_empty()
     let heard = std.perf.now_ns()
     let sent = heard
     if !watch(last) { return .Err(fluid_cancelled()) }
@@ -114,6 +117,13 @@ fn fluid_hear(
             let line = std.text.from_utf8_lossy(pending.view_of()).trim()
             pending.clear()
             heard = now
+            if !known && line.starts_with("{") {
+                if engine.other_player(player, .Some(engine.said_player_sources(line) ?? ""), own_sources) is .Some(fault) {
+                    return .Err((fault.code, fault.message))
+                }
+                known = true
+                continue
+            }
             if pe_fluid_studio.decode_worker_word_done(line) is .Some(pair) { return .Ok(move pair) }
             if pe_fluid_studio.decode_worker_word_failed(line) is .Some(reason) {
                 let code = if reason.starts_with("the memory is full") { "memory_full" }
@@ -129,7 +139,9 @@ fn fluid_hear(
         }
         if closed {
             let note = engine.quote_child(mut child, mut error, hidden)
-            return .Err(("simulation_failed", "the fluid tool ended early.${note}"))
+            let fault = engine.EngineFault.new("simulation_failed", "the fluid tool ended early.${note}")
+            let why = engine.failed_player(player, if known { .Some(own_sources.clone()) } else { .None }, fault, own_sources)
+            return .Err((why.code, why.message))
         }
         if now - sent >= FLUID_GPU_POLL_NS {
             if !watch(last) { return .Err(fluid_cancelled()) }
@@ -200,7 +212,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
 
     // The displayed lighting is absent from the simulation key. A kept film
     // additionally depends on the camera, frame selection, lighting, detail
-    // and authoring player that produced the raw images.
+    // and authoring player that produced the raw images. The sources of the
+    // engine keep a film of an outdated player from standing in for a new one.
     let film_path = ""
     if film is .Some(plan) {
         if order.shots.is_empty() { return .Err(("bad_order", "no film shots")) }
@@ -210,7 +223,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         }
         if has_proj && file_sha256(player_bin) is .Ok(player) {
             let look = pe_fluid_studio.film_cache_key(order.doc, plan, wish)
-            let hash = pe_codec.digest_str("${player}${look}")
+            let hash = pe_codec.digest_str("${player}${world.player_sources()}${look}")
             film_path = "${run_dir}/${hash[0u64..16u64]}.film"
             if read_fluid_film(film_path) is .Some(bytes) {
                 if !watch("{\"say\":\"packing\"}") { return .Err(fluid_cancelled()) }
@@ -248,7 +261,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         _ => return .Err(("gpu_host_unavailable", "failed spawning fluid GPU worker `${player_bin}`"))
     }
     child.close_stdin()
-    let answer = fluid_hear(mut child, engine.worker_hidden(), FLUID_GPU_SILENCE_NS, watch)
+    let answer = fluid_hear(mut child, engine.worker_hidden(), FLUID_GPU_SILENCE_NS, watch, player_bin, world.player_sources())
     // The worker only says "done" after it has closed all rendered files.
     // Always reap the child, including after a lost caller.
     child.abort()

@@ -1,0 +1,184 @@
+/// A player is used when it names the sources of this engine, and refused with a reason otherwise.
+/// The players here are small scripts, and the engine's own digest is given to the calls, because a
+/// test program carries no mark.
+namespace engine
+
+priv fn digest_of(c: str) -> str { std.text.repeat(c, 64u64) }
+
+priv fn fault_text(f: Option<EngineFault>) -> str { match f { .Some(f) => "${f.code}: ${f.message}", .None => "none" } }
+
+priv fn player_folder_for(name: str) -> str needs { std.sys.Fs, std.sys.Process, std.test.Asserts } {
+    let root = "/tmp/pe-player-sources-${name}-${std.sys.Process.pid()}"
+    let _ = try std.sys.Fs.remove_tree(root)
+    assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+    root
+}
+
+/// A program that runs these lines. `$1` to `$9` are what the engine gave it.
+priv fn script_player(root: str, name: str, lines: str) -> str needs { std.sys.Fs, std.sys.Process, std.test.Asserts } {
+    let path = "${root}/${name}"
+    assert (try std.sys.Fs.write(path, std.bytes.of_str("#!/bin/sh\n${lines}\n"))).is_ok()
+    let chmod = std.sys.command("/bin/chmod")
+    std.sys.arg(mut chmod, "+x")
+    std.sys.arg(mut chmod, path)
+    assert (try std.sys.Process.run_status(chmod)).is_ok()
+    path
+}
+
+priv fn says_sources(sources: str) -> str { "printf '%s\\n' '{\"ready\":true,\"sources\":\"${sources}\"}'" }
+
+const ANSWERS: str = "printf '%s\\n' '{\"ok\":true,\"digest\":\"d\"}' > \"$$2/preview_response.json\""
+
+priv fn put_program(path: str, said: str) needs { std.sys.Fs, std.test.Asserts } {
+    assert (try std.sys.Fs.write(path, std.bytes.of_str("program ${world.PLAYER_SOURCES_PREFIX}${said} end"))).is_ok()
+}
+
+priv fn date_file(path: str, year: str) needs { std.sys.Process, std.test.Asserts } {
+    let touch = std.sys.command("/usr/bin/touch")
+    for word in ["-t", "${year}01010000", path.clone()] { std.sys.arg(mut touch, word) }
+    assert (try std.sys.Process.run_status(touch)).is_ok()
+}
+
+priv fn worker_result(player: str, root: str, own: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match run_authoring_preview_worker(player, "${root}/work", 32u32, 32u32, .None, "{\"op\":\"capture\"}", 20_000_000_000u64, false, own) {
+        .Ok((.Some(v), _)) => "picture ${j_opt_str(v, "digest") ?? ""}"
+        .Ok((.None, _)) => "no worker"
+        .Err(f) => "${f.code}: ${f.message}"
+    }
+}
+
+test "the ready line names the sources, and other output is not taken for it" {
+    let own = digest_of("a")
+    assert said_player_sources(player_ready_line(own)) == .Some(own.clone())
+    assert said_player_sources("driver noise\n{\"steps\":1}\n${player_ready_line(own)}preview-worker: PASS\n") == .Some(own.clone())
+    assert said_player_sources("{\"ready\":true}\n") == .Some("")
+    assert said_player_sources("") is .None
+    assert said_player_sources("the player is \"ready\"\n{\"ready\":false,\"sources\":\"${own}\"}\n") is .None
+}
+
+test "a player from these sources is used and any other one is refused" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let own = digest_of("a")
+        assert other_player("/x/player", .Some(own.clone()), own) is .None
+        for said in [digest_of("b"), ""] {
+            let told = fault_text(other_player("/x/player", .Some(said.clone()), own))
+            assert told.starts_with("outdated_player: The native player '/x/player' was built from other sources than this engine.")
+            assert told.contains("./scripts/build.sh") && told.contains("./scripts/native.sh")
+        }
+        assert other_player("/x/player", .None, own) is .Some(_)
+        // An engine that nobody marked can't tell
+        assert other_player("/x/player", .Some(digest_of("b")), "") is .None
+        assert other_player("/x/player", .Some(digest_of("b"))) is .None
+    }
+}
+
+test "a cold preview worker is used only with the sources of this engine" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = player_folder_for("cold")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let own = digest_of("a")
+        let ours = script_player(root, "ours", "${says_sources(own)}\n${ANSWERS}")
+        std.test.assert_eq("ours", worker_result(ours, root, own), "picture d")
+        // It drew without an error, and its picture is still not used
+        let other = script_player(root, "other", "${says_sources(digest_of("b"))}\n${ANSWERS}")
+        assert worker_result(other, root, own).starts_with("outdated_player: The native player '${root}/other' was built from other sources")
+        let before_marks = script_player(root, "before", ANSWERS)
+        assert worker_result(before_marks, root, own).starts_with("outdated_player: ")
+        assert worker_result(before_marks, root, "") == "picture d"
+        // The shipping player ends without an answer. It is asked for a screenshot next
+        let shipping = script_player(root, "shipping", "exit 0")
+        assert worker_result(shipping, root, own) == "no worker"
+        // What the warm host says for a worker that it gave no work
+        let refused = script_player(root, "refused", says_sources(""))
+        assert worker_result(refused, root, own).starts_with("outdated_player: ")
+    }
+}
+
+test "a failure of an outdated player names the build before the failure" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = player_folder_for("failed")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let own = digest_of("a")
+        let fails = "echo 'the shader does not compile' >&2\nexit 3"
+        let told = worker_result(script_player(root, "other", "${says_sources(digest_of("b"))}\n${fails}"), root, own)
+        assert told.starts_with("outdated_player: ") && told.contains("the shader does not compile")
+        let ours = worker_result(script_player(root, "ours", "${says_sources(own)}\n${fails}"), root, own)
+        assert ours.starts_with("preview_failed: ") && ours.contains("the shader does not compile")
+        // One that stopped before it said anything is looked up in its file
+        let silent = script_player(root, "silent", "# ${world.PLAYER_SOURCES_PREFIX}${own}\n${fails}")
+        assert worker_result(silent, root, own).starts_with("preview_failed: ")
+        let unknown = script_player(root, "unknown", fails)
+        assert worker_result(unknown, root, own).starts_with("outdated_player: ")
+    }
+}
+
+test "a screenshot of an outdated player is refused" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = player_folder_for("screenshot")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let own = digest_of("a")
+        let png = std.bytes.Bytes.with_capacity(64u64)
+        for b in [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8,
+            0u8, 0u8, 0u8, 32u8, 0u8, 0u8, 0u8, 32u8, 8u8, 6u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] { png.push_byte(b) }
+        assert (try std.sys.Fs.write("${root}/drawn", png.into_vec())).is_ok()
+        let draws = "cp \"${root}/drawn\" \"$$4\""
+        for (name, line, code) in [
+            ("ours", says_sources(own), ""),
+            ("other", says_sources(digest_of("b")), OUTDATED_PLAYER),
+            ("before", ":", OUTDATED_PLAYER),
+        ] {
+            let player = script_player(root, name, "${line}\n${draws}")
+            let got = capture_project_screenshot(player, root, "${root}/out.png", 32u32, 32u32, .None, 20_000_000_000u64, own)
+            std.test.assert_eq(name, match got { .Ok(_) => "", .Err(f) => f.code }, code)
+        }
+    }
+}
+
+test "the advice names the program that has to be built again" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = player_folder_for("advice")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let own = digest_of("a")
+        let engine_file = "${root}/target/release/engine"
+        let player = "${root}/target/native/psychoengine-player"
+        for folder in ["target/release", "target/native", "scripts"] { assert (try std.sys.Fs.make_dir_all("${root}/${folder}")).is_ok() }
+        put_program(engine_file, own)
+        put_program(player, digest_of("b"))
+        put_program("${root}/scripts/native.sh", "")
+        date_file(player, "2020")
+        date_file(engine_file, "2021")
+        assert outdated_player_advice(engine_file, player, own, "./scripts/native.sh", "")
+            .ends_with("The player is the older one. Build it again with ./scripts/native.sh")
+        assert outdated_player_advice(engine_file, player, own, "./scripts/native.sh", "PSYCHOENGINE_PLAYER_BIN")
+            .ends_with("PSYCHOENGINE_PLAYER_BIN names this player. Build both from the same sources. For the engine run ./scripts/build.sh. For the player run ./scripts/native.sh")
+        date_file(player, "2022")
+        assert outdated_player_advice(engine_file, player, own, "./scripts/native.sh", "")
+            .ends_with("The engine is the older one. Build it again with ./scripts/build.sh")
+        // The engine on disk is a newer one than the engine that runs
+        put_program(engine_file, digest_of("b"))
+        assert outdated_player_advice(engine_file, player, own, "./scripts/native.sh", "")
+            .ends_with("This engine was built again after it started. Stop it and start it again")
+        // A release holds no build scripts
+        put_program(engine_file, own)
+        assert (try std.sys.Fs.remove("${root}/scripts/native.sh")).is_ok()
+        assert outdated_player_advice(engine_file, player, own, "./scripts/native.sh", "")
+            .ends_with("Install PsychoEngine again, so that both come from one release")
+    }
+}
+
+test "a player is packed with a game only when its file carries the sources of this engine" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let own = digest_of("a")
+        let program = std.bytes.of_str("text ${world.PLAYER_SOURCES_PREFIX}${own} more")
+        assert packed_player("/x/player", program.view_of(), NATIVE_BUILD, own) is .None
+        let told = fault_text(packed_player("/x/player", program.view_of(), "./scripts/native.sh --target windows-x64", digest_of("b")))
+        assert told.starts_with("outdated_player: ") && told.contains("./scripts/native.sh --target windows-x64")
+        let unmarked = std.bytes.of_str("text ${world.PLAYER_SOURCES_PREFIX}${digest_of("0")} more")
+        assert packed_player("/x/player", unmarked.view_of(), NATIVE_BUILD, own) is .Some(_)
+        assert packed_player("/x/player", unmarked.view_of(), NATIVE_BUILD, "") is .None
+    }
+}

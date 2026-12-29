@@ -1593,7 +1593,13 @@ pub fn WarmPreviewPipePool.send_request(
         }
         let (ready_res, _) = follow_pipe_slot(mut slot, start_pat)
         match ready_res {
-            .Ok(_) => pool.slots.push(move slot)
+            .Ok((line, _)) => {
+                if other_player(player_bin, said_player_sources(line)) is .Some(fault) {
+                    dismiss_pipe_slot(move slot)
+                    return .Err(fault)
+                }
+                pool.slots.push(move slot)
+            }
             .Err(rf) => {
                 let note = stopped_pipe_note(mut slot)
                 dismiss_pipe_slot(move slot)
@@ -1759,6 +1765,7 @@ pub fn execute_preview_capture(
 /// Runs `player_bin --project <project_dir> --screenshot <out_png_path> --width <W> --height <H>`
 /// to render a real PNG of the project's scene on the GPU, validating the PNG magic header and
 /// `IHDR` dimensions and collecting any missing-feature diagnostics emitted on stderr.
+/// A player that was built from other sources than this engine is refused.
 pub fn capture_project_screenshot(
     player_bin: str,
     project_dir: str,
@@ -1767,6 +1774,7 @@ pub fn capture_project_screenshot(
     height: u32,
     graphics_memory_mib: Option<u32>,
     timeout_ns: u64,
+    own_sources: str = world.player_sources(),
 ) -> Result<(Vec<u8>, Vec<str>), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if !is_regular_file(player_bin) {
         return .Err(EngineFault.new("missing_player", MISSING_NATIVE_PLAYER_MSG))
@@ -1810,15 +1818,21 @@ pub fn capture_project_screenshot(
         if ln.len() > 0u64 { diags.push(ln) }
     }
 
+    let said = said_player_sources(out.stdout)
     match out.status {
         std.sys.Exit.Code { code } => {
             if code != 0u8 {
                 let raw_msg = quote_worker(out.stderr,.Some(out.status),worker_hidden()).trim()
-                return .Err(EngineFault.new("preview_failed", explain_preview_error("${PREVIEW_FAILED_PREFIX}${raw_msg}", .Native)))
+                let fault = EngineFault.new("preview_failed", explain_preview_error("${PREVIEW_FAILED_PREFIX}${raw_msg}", .Native))
+                return .Err(failed_player(player_bin, said, fault, own_sources))
             }
         }
-        _ => return .Err(EngineFault.new("preview_worker_stopped", "Preview worker terminated abnormally while rendering project.${quote_worker(out.stderr,.Some(out.status),worker_hidden())}"))
+        _ => {
+            let fault = EngineFault.new("preview_worker_stopped", "Preview worker terminated abnormally while rendering project.${quote_worker(out.stderr,.Some(out.status),worker_hidden())}")
+            return .Err(failed_player(player_bin, said, fault, own_sources))
+        }
     }
+    if other_player(player_bin, said, own_sources) is .Some(fault) { return .Err(fault) }
 
     let png_bytes = std.sys.Fs.read(out_png_path) catch {
         std.sys.IoError { .. } => {
@@ -1987,7 +2001,8 @@ fn write_manifest_bundle_to_disk(
 /// An unresolved shipping hint can use its sibling authoring build. A
 /// player already selected by local_preview_player must run as chosen.
 /// Returns `.Ok(.None)` if the binary exited 0 without writing `preview_response.json` (shipping player).
-priv fn run_authoring_preview_worker(
+/// A player that was built from other sources than this engine is refused.
+fn run_authoring_preview_worker(
     player_bin: str,
     work_base: str,
     width: u32,
@@ -1996,6 +2011,7 @@ priv fn run_authoring_preview_worker(
     req_json: str,
     timeout_ns: u64,
     shipping_hint: bool = false,
+    own_sources: str = world.player_sources(),
 ) -> Result<(Option<std.json.Value>, Vec<str>), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let eff_bin = if shipping_hint && path_looks_like_shipping_player(player_bin) {
         discover_authoring_player_bin(".", player_bin) ?? player_bin.clone()
@@ -2019,6 +2035,7 @@ priv fn run_authoring_preview_worker(
     let attempt_bin = eff_bin.clone()
     let retried_auth = false
     let diags = Vec.new<str>()
+    let said: Option<str> = .None
     loop {
         let cmd = preview_command(attempt_bin)
         std.sys.arg(mut cmd, "--preview-worker")
@@ -2043,6 +2060,7 @@ priv fn run_authoring_preview_worker(
             }
         }
 
+        said = said_player_sources(out.stdout)
         diags.clear()
         let err_lines = out.stderr.split("\n")
         for i in 0u64..err_lines.len() {
@@ -2062,17 +2080,27 @@ priv fn run_authoring_preview_worker(
                         }
                     }
                     let raw_msg = quote_worker(out.stderr,.Some(out.status),worker_hidden()).trim()
-                    return .Err(EngineFault.new("preview_failed", explain_preview_error("${PREVIEW_FAILED_PREFIX}${raw_msg}", .Native)))
+                    let fault = EngineFault.new("preview_failed", explain_preview_error("${PREVIEW_FAILED_PREFIX}${raw_msg}", .Native))
+                    return .Err(failed_player(attempt_bin, said, fault, own_sources))
                 }
                 break
             }
-            _ => return .Err(EngineFault.new("preview_worker_stopped", "Preview worker terminated abnormally.${quote_worker(out.stderr,.Some(out.status),worker_hidden())}"))
+            _ => {
+                let fault = EngineFault.new("preview_worker_stopped", "Preview worker terminated abnormally.${quote_worker(out.stderr,.Some(out.status),worker_hidden())}")
+                return .Err(failed_player(attempt_bin, said, fault, own_sources))
+            }
         }
     }
 
+    // The shipping player has no preview worker and says nothing here. It is asked for a
+    // screenshot next and names its sources there.
+    if said is .Some(_) {
+        if other_player(attempt_bin, said, own_sources) is .Some(fault) { return .Err(fault) }
+    }
     let resp_raw = std.sys.Fs.read_text(resp_path) catch {
         _ => return .Ok((.None, move diags))
     }
+    if other_player(attempt_bin, said, own_sources) is .Some(fault) { return .Err(fault) }
     let rv = parse_json_obj(resp_raw)?
     let is_ok = j_opt_bool(rv, "ok", true)
     if !is_ok || (j_opt_str(rv, "error") is .Some(_)) {

@@ -338,14 +338,14 @@ priv fn CustomBuildPlan.limit(plan: CustomBuildPlan) -> str {
 
 /// Writes the custom build workspace and answers with its receipt (`custom-build.json`).
 pub fn execute_custom_build(req: CustomBuildRequest) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
-    let plan = write_custom_build(req)?
+    let plan = write_custom_build(req, "")?
     .Ok(plan.to_json(req.output_dir, false))
 }
 
 /// Writes the custom build workspace and compiles it when `req.compile` is true.
 pub fn run_custom_build(req: CustomBuildRequest) -> Result<str, engine.EngineFault>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let plan = write_custom_build(req)?
+    let plan = write_custom_build(req, custom_player_sources(req.engine_root))?
     if req.compile {
         let done = compile_custom_target(req.target, req.output_dir, req.release, plan.max_rel_len)?
         plan.artifact_path = .Some(done.artifact)
@@ -366,7 +366,21 @@ priv fn write_receipt(output: str, receipt: str) -> Result<(), engine.EngineFaul
     .Ok(())
 }
 
-priv fn write_custom_build(req: CustomBuildRequest) -> Result<CustomBuildPlan, engine.EngineFault> needs { std.sys.Fs } {
+/// The digest of the sources a custom program is built from, as `scripts/player_sources.py` writes it
+/// into the programs of a checkout. A release has no scripts, and its sources are those of this engine.
+/// "" leaves the program without a mark, and then the engine refuses it by name.
+priv fn custom_player_sources(engine_root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let script = "${normalize_path(engine_root)}/scripts/player_sources.py"
+    if !(std.sys.Fs.exists(script) catch { _ => false }) { return world.player_sources() }
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "-B")
+    std.sys.arg(mut cmd, script)
+    let done = std.sys.Process.run_status(cmd) catch { _ => return "" }
+    let said = done.stdout.trim()
+    if (done.status is .Code { code: 0u8 }) && world.is_player_sources(said) { said } else { "" }
+}
+
+priv fn write_custom_build(req: CustomBuildRequest, sources: str) -> Result<CustomBuildPlan, engine.EngineFault> needs { std.sys.Fs } {
     if req.output_dir.trim().len() == 0u64 {
         return .Err(engine.EngineFault.new("invalid_request", "--output <DIR> is required"))
     }
@@ -401,6 +415,7 @@ priv fn write_custom_build(req: CustomBuildRequest) -> Result<CustomBuildPlan, e
         .Pe => PlayerFiles.gather_pe(req.engine_root, plan.enabled, req.third_party.view_of(), req.output_dir)?
     }
 
+    if !sources.is_empty() { workspace.mark_sources(sources) }
     workspace.write_to(req.output_dir, req.engine_root, req.third_party.view_of(), req.force)?
     plan.describe_workspace(workspace, req.release)
     write_receipt(req.output_dir, plan.to_json(req.output_dir, false))?

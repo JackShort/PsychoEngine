@@ -26,6 +26,7 @@ import sys
 sys.dont_write_bytecode = True
 import release_env
 import link_game
+import player_sources
 import shader_compiler
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,7 +54,8 @@ def target_triple(target, here=None):
         return "x86_64-pc-windows-msvc"
     return TARGETS[target]
 
-# Venom source roots compiled into `targets/player-desktop`.
+
+# Venom source roots a linked game is staged from.
 SOURCES = (
     "workspace.blood",
     "pkg",
@@ -114,29 +116,10 @@ def sha(data):
 
 
 def source_digest(root=ROOT):
-    """SHA-256 over the path and digest of each Venom source file the player is compiled from."""
-    names = []
-    for entry in SOURCES:
-        path = root / entry
-        if path.is_file():
-            names.append(entry)
-            continue
-        if not path.is_dir():
-            continue
-        for at, dirs, files in os.walk(path):
-            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("tests", "target", "lib")]
-            names += [
-                (Path(at) / f).relative_to(root).as_posix()
-                for f in files
-                if not f.startswith(".")
-            ]
-    state = hashlib.sha256()
+    """The digest the player is marked with, together with the game that is linked into it."""
+    sources = player_sources.digest(root)
     link = link_game.configured()
-    if link:
-        state.update(("linked:" + link.digest + "\n").encode())
-    for name in sorted(set(names), key=str.encode):
-        state.update((name + "\0" + sha((root / name).read_bytes()) + "\n").encode())
-    return state.hexdigest()
+    return sha(f"linked:{link.digest}\n{sources}\n".encode()) if link else sources
 
 
 def version(root=ROOT):
@@ -246,6 +229,8 @@ def native(binary, jobs=None, entry=ENTRY):
         # The compiler drops the names of functions unless asked. crash_symbols.py and samples of
         # a running player read them from the copy kept below, and the player itself is stripped.
         cmd.append("--symbols")
+    # A linked game is built from a staged copy. The mark names the checkout it was copied from.
+    sources = player_sources.digest(ROOT)
     print(f"==> [native] Building Venom player-desktop ({entry} --release --fp-strict)...", file=sys.stderr)
     with link_game.native_workspace(ROOT, SOURCES) as workspace:
         if link:
@@ -255,6 +240,7 @@ def native(binary, jobs=None, entry=ENTRY):
     require(built.is_file(), f"Venom build did not produce {built}")
     if link and entry == ENTRY:
         link.verify_player(built)
+    player_sources.mark(built, sources, ROOT)
 
     if built.suffix == ".exe":
         release_env.windows_stack(built)

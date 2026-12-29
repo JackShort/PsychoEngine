@@ -1,0 +1,141 @@
+/// The hosts of players that stay: each asks once what a player was built from, and gives an outdated
+/// one no work. Scripts stand in for the players, and the engine's digest is given to each host.
+namespace pe
+
+priv fn digest_of(c: str) -> str { std.text.repeat(c, 64u64) }
+
+/// Runs these lines when it is started. `line` is the interpreter.
+priv fn stand_in_program(path: str, line: str, lines: str) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } {
+    assert (try std.sys.Fs.write(path, std.bytes.of_str("${line}\n${lines}\n"))).is_ok()
+    let chmod = std.sys.command("/bin/chmod")
+    std.sys.arg(mut chmod, "+x")
+    std.sys.arg(mut chmod, path)
+    assert (try std.sys.Process.run_status(chmod)).is_ok()
+}
+
+/// A listening worker that answers each request with how many it has had, and notes them beside itself.
+priv fn listening_worker(path: str, sources: Option<str>) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } {
+    let names = match sources {
+        .Some(s) => "open(os.path.join(d,'sources'),'w').write('${s}\\n')"
+        .None => ""
+    }
+    stand_in_program(path, "#!/usr/bin/env python3", std.text.join([
+        "import json,os,socket,sys",
+        "d=sys.argv[sys.argv.index('--preview-worker')+1]",
+        "s=socket.create_server(('127.0.0.1',0)); s.settimeout(20)",
+        names.clone(),
+        "open(os.path.join(d,'port.new'),'w').write(str(s.getsockname()[1])+'\\n')",
+        "os.rename(os.path.join(d,'port.new'),os.path.join(d,'port'))",
+        "n=0",
+        "while True:",
+        "    c,_=s.accept(); f=c.makefile('rw')",
+        "    line=f.readline()",
+        "    if not line: continue",
+        "    if json.loads(line).get('close'): break",
+        "    n+=1; open(__file__+'.work','a').write('1')",
+        "    f.write(json.dumps({'ok':True,'had':n})+'\\n'); f.flush(); c.close()",
+    ], "\n"))
+}
+
+priv fn warm_result(player: str, root: str, own: str) -> str
+needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let work = "${root}/work"
+    let _ = try std.sys.Fs.make_dir_all(work)
+    let _ = try std.sys.Fs.remove("${work}/preview_response.json")
+    let _ = try std.sys.Fs.write("${work}/preview_request.json", std.bytes.of_str("{\"op\":\"capture\",\"session\":\"s1\"}"))
+    let cmd = std.sys.command(player)
+    for word in ["--preview-worker", work.clone(), "--headless"] { std.sys.arg(mut cmd, word.clone()) }
+    std.sys.timeout(mut cmd, 20_000_000_000u64)
+    match try_warm_preview_worker_cmd(root, cmd, own) {
+        .Ok(.Some(out)) => {
+            let reply = std.sys.Fs.read_text("${work}/preview_response.json") catch { _ => "no work done" }
+            "${engine.said_player_sources(out.stdout) ?? "nothing said"} ${reply.trim()}"
+        }
+        .Ok(.None) => "no warm worker"
+        .Err(_) => "failed"
+    }
+}
+
+test "a warm preview worker gets work only with the sources of this engine" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live } {
+        let root = "/tmp/pe-warm-sources-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(root)
+        assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let own = digest_of("a")
+        let player = "${root}/player"
+        listening_worker(player, .Some(own.clone()))
+        std.test.assert_eq("first", warm_result(player, root, own), "${own} {\"ok\": true, \"had\": 1}")
+        std.test.assert_eq("same worker", warm_result(player, root, own), "${own} {\"ok\": true, \"had\": 2}")
+        assert std.sys.Fs.exists(pwh_meta_path(root, "s1")) catch { _ => false }
+        // The engine is built again and the player is not: the worker that runs is no longer asked
+        std.test.assert_eq("newer engine", warm_result(player, root, digest_of("b")), "${own} no work done")
+        assert !(std.sys.Fs.exists(pwh_meta_path(root, "s1")) catch { _ => true })
+        // A worker from before the marks names nothing
+        let _ = try std.sys.Fs.remove("${player}.work")
+        listening_worker(player, .None)
+        std.test.assert_eq("no mark", warm_result(player, root, own), " no work done")
+        assert !(std.sys.Fs.exists("${player}.work") catch { _ => true })
+    }
+}
+
+priv fn fluid_result(root: str, lines: str, own: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } {
+    let tool = "${root}/tool"
+    stand_in_program(tool, "#!/bin/sh", lines)
+    let child = std.sys.spawn_io(std.sys.command(tool), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
+    }) catch { _ => return "not started" }
+    let heard = fluid_hear(mut child, engine.worker_hidden(), 10_000_000_000u64, |_| { true }, tool, own)
+    child.abort()
+    match heard { .Ok(_) => "done", .Err((code, why)) => "${code}: ${why}" }
+}
+
+test "the fluid tool is heard only with the sources of this engine" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = "/tmp/pe-fluid-sources-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(root)
+        assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let own = digest_of("a")
+        let failed = "printf '%s\\n' '${pe_fluid_studio.encode_worker_word_failed("no gas")}'"
+        let says = |s: str| -> str { "printf '%s\\n' '{\"ready\":true,\"sources\":\"${s}\"}'\n" }
+        std.test.assert_eq("ours", fluid_result(root, "echo 'driver words'\n${says(own)}${failed}", own), "simulation_failed: no gas")
+        assert fluid_result(root, "${says(digest_of("b"))}${failed}", own).starts_with("outdated_player: ")
+        assert fluid_result(root, failed, own).starts_with("outdated_player: ")
+        std.test.assert_eq("no mark here", fluid_result(root, failed, ""), "simulation_failed: no gas")
+    }
+}
+
+test "a live player with other sources gets no game, and the caller hears why" {
+    provide { std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw } {
+        let own = digest_of("a")
+        for (name, more, taken) in [
+            ("ours", ",\"sources\":\"${own}\"", true),
+            ("others", ",\"sources\":\"${digest_of("b")}\"", false),
+            ("unmarked", "", false),
+        ] {
+            let .Some(r) = waiting_room() else { assert false; return }
+            let .Some(a) = visitor(mut r, .Unix, 101u64) else { assert false; return }
+            r.opts.live_player = .Some(stand_in(name))
+            let h = LiveHost.new(mut r.svc, r.opts)
+            h.own_sources = own.clone()
+            asks_game(r, mut a, "runtime.open", ",\"build\":\"0123456789abcdef0123\",\"requestKey\":\"a\"")
+            assert attend(mut r, mut a, false) == 0u64
+            h.turn(mut r.svc, mut r.poller, std.perf.now_ns())
+            assert h.players.len() == 1u64
+            let raw = call_as_player(h.port, "{\"token\":\"${h.players[0u64].token}\"${more}}")
+            if taken {
+                assert heard_by_player(mut h, mut r, raw).starts_with("{\"id\":\"start\",\"op\":\"start\"")
+            } else {
+                let told = answered(mut h, mut r, mut a)
+                assert told.contains("\"code\":\"outdated_player\"") && told.contains("was built from other sources than this engine")
+                assert h.players.is_empty()
+            }
+            raw_fd_close_quiet(raw)
+            leave(mut r, mut a)
+            close_games(move h, mut r, name)
+        }
+    }
+}

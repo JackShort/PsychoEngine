@@ -42,7 +42,10 @@ async function start(t){
   socket.on('error',()=>{})
   const lines=createInterface({input:socket})[Symbol.asyncIterator]()
   const next=async()=>JSON.parse((await within(lines.next(),20_000,'an answer')).value)
-  assert.deepEqual(await next(),{token})
+  // The service takes no player that was built from other sources than its engine
+  const call=await next()
+  assert.equal(call.token,token)
+  assert.match(call.sources,/^[0-9a-f]{64}$/)
   let count=0
   const ask=async(op,more={})=>{
     const id=String(++count)

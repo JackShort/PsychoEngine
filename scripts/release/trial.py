@@ -11,6 +11,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "scripts/release"))
+import player_sources
 import release_env
 from product import require
 
@@ -92,12 +93,14 @@ def run(out, version="0.1.0-rc.1", db_dir=None):
     db.mkdir(parents=True, exist_ok=True)
     out_bin = out / "target/release" / ("engine.exe" if os.name == "nt" else "engine")
     out_bin.parent.mkdir(parents=True, exist_ok=True)
+    sources = player_sources.digest(out)
     subprocess.run(
         [venom, "build", "pe.main", "--release", "--fp-strict", "--db", str(db), "-o", str(out_bin)],
         check=True,
         env=env,
         cwd=out,
     )
+    player_sources.mark(out_bin, sources, out)
     subprocess.run(
         [sys.executable, "-B", str(out / "scripts/release_env.py"), "host", str(out_bin)],
         check=True,

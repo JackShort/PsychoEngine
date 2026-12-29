@@ -91,6 +91,7 @@ pe play.actors '{"session":"...","run":"run_1","near":[0,1,0],"radius":5}'
 | --- | --- |
 | `project_not_playable` | The project has parts that cannot be played yet. The message names them |
 | `no_live_player` | There is no player, or no service that could hold a game |
+| `outdated_player` | The player was built from other sources than the engine. The message says [which one to build again](native-player.md#a-player-from-other-sources) |
 | `live_start_failed` | The player could not start, or ended before the game ran. With its exit code and last words |
 | `live_start_timeout` | The game did not run after 120 seconds. Its player was stopped |
 | `live_no_answer` | No answer for 30 seconds. The player still runs, so it can be asked again |

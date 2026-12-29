@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TASKS_DIR = ROOT / "tasks"
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
+import player_sources
 import release_env
 
 
@@ -101,6 +102,7 @@ def resolve_engine_bin(explicit: str | None) -> Path:
     db_dir.mkdir(parents=True, exist_ok=True)
     tmp_bin = cand.with_name(cand.name + ".new")
     tmp_bin.unlink(missing_ok=True)
+    sources = player_sources.digest(ROOT)
     proc = subprocess.run(
         [venom, "build", "pe.main", "--release", "--fp-strict", "--db", str(db_dir), "-o", str(tmp_bin)],
         cwd=ROOT,
@@ -108,6 +110,7 @@ def resolve_engine_bin(explicit: str | None) -> Path:
     )
     if proc.returncode != 0 or not tmp_bin.is_file():
         raise SystemExit("Failed to build Pure-Venom `engine` binary.")
+    player_sources.mark(tmp_bin, sources, ROOT)
     release_env.host(tmp_bin)
     os.replace(tmp_bin, cand)
     cand.chmod(0o755)

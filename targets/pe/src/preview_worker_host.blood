@@ -4,6 +4,8 @@
 /// (`127.0.0.1:<ephemeral_port>`) to a long-lived detached
 /// `psychoengine-player --preview-worker <dir> --listen` daemon per `(project, session)`,
 /// keeping Dawn/Metal, compiled WGSL pipelines, and `RunningScene` hot across CLI calls.
+/// A worker names its sources once, beside its port. One that was built from other sources than this
+/// engine gets no work, and the caller turns the line it said into a fault.
 namespace pe
 
 /// Startup timeout while waiting for a freshly spawned `--listen` worker to publish `<dir>/port`.
@@ -11,6 +13,13 @@ priv const PWH_STARTUP_TIMEOUT_NS: u64 = 10_000_000_000u64
 
 /// Maximum reply JSON line accepted from the local preview worker socket (32 MiB).
 priv const PWH_MAX_REPLY_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+
+/// A fresh worker, or what an outdated one named as its sources.
+priv enum PwhSpawned {
+    Ready { raw: i32, channel: str }
+    Outdated { said: str }
+    Failed
+}
 
 priv enum PwhRecvOutcome {
     Line { text: str }
@@ -45,15 +54,16 @@ priv fn pwh_meta_dir(project_root: str) -> str {
     "${project_root}/.engine/preview-workers"
 }
 
-priv fn pwh_meta_path(project_root: str, sid: str) -> str {
+fn pwh_meta_path(project_root: str, sid: str) -> str {
     "${pwh_meta_dir(project_root)}/${pwh_sanitize_id(sid)}.json"
 }
 
-priv fn pwh_player_fingerprint(player_bin: str, gmem_opt: Option<str>) -> str needs { std.sys.Fs } {
+/// Names the engine too, so that an engine that was built again asks its worker anew.
+priv fn pwh_player_fingerprint(player_bin: str, gmem_opt: Option<str>, own_sources: str) -> str needs { std.sys.Fs } {
     let gtag = match gmem_opt { .Some(g) => g.clone(), .None => "default" }
     match try std.sys.Fs.stat(player_bin) {
-        .Ok(st) => "${player_bin}:${st.len}:${st.modified.ns}:${gtag}"
-        .Err(_) => "${player_bin}:0:0:${gtag}"
+        .Ok(st) => "${player_bin}:${st.len}:${st.modified.ns}:${gtag}:${own_sources}"
+        .Err(_) => "${player_bin}:0:0:${gtag}:${own_sources}"
     }
 }
 
@@ -228,7 +238,8 @@ priv fn pwh_spawn_warm_worker(
     meta_dir: str,
     meta_path: str,
     fp: str,
-) -> Option<(i32, str)>
+    own_sources: str,
+) -> PwhSpawned
 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
     let pid = std.sys.Process.pid()
     let ts = std.perf.now_ns()
@@ -239,7 +250,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
     let _ = try std.sys.Fs.make_dir_all(meta_dir)
     let _ = try std.sys.Fs.remove_tree(sock_dir)
     if (try std.sys.Fs.create_dir_mode(sock_dir, 448u32)).is_err() {
-        return .None
+        return .Failed
     }
 
     let scmd = std.sys.command(player_bin)
@@ -266,7 +277,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
     let child = std.sys.spawn_io(scmd, sopts) catch {
         _ => {
             let _ = try std.sys.Fs.remove_tree(sock_dir)
-            return .None
+            return .Failed
         }
     }
 
@@ -288,14 +299,23 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
         if exited is .Some(_) {
             child.abort()
             let _ = try std.sys.Fs.remove_tree(sock_dir)
-            return .None
+            return .Failed
         }
         if std.perf.now_ns() >= deadline_ns {
             child.abort()
             let _ = try std.sys.Fs.remove_tree(sock_dir)
-            return .None
+            return .Failed
         }
         std.sys.Clock.sleep(std.time.millis(2i64))
+    }
+
+    let said = (std.sys.Fs.read_text("${sock_dir}/sources") catch { _ => "" }).trim()
+    if !own_sources.is_empty() && said != own_sources {
+        let cfd = std.os.from_raw(connected_raw)
+        std.sys.Net.close_quiet(move cfd)
+        child.abort()
+        let _ = try std.sys.Fs.remove_tree(sock_dir)
+        return .Outdated { said }
     }
 
     match move child.detach() {
@@ -306,7 +326,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
             let cfd = std.os.from_raw(connected_raw)
             std.sys.Net.close_quiet(move cfd)
             let _ = try std.sys.Fs.remove_tree(sock_dir)
-            return .None
+            return .Failed
         }
     }
 
@@ -321,10 +341,21 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
     jb.push_str(fp)
     jb.push_byte(125u8)
     let _ = try std.sys.Fs.write_atomic(meta_path, std.bytes.of_str(jb.into_str()).view_of())
-    .Some((connected_raw, "run-${cid}"))
+    .Ready { raw: connected_raw, channel: "run-${cid}" }
 }
 
-priv fn try_warm_preview_worker_cmd(project_root: str, cmd: std.sys.Command) -> Result<Option<std.sys.Output>, std.sys.IoError>
+/// What a cold worker with these sources would have written and ended with.
+priv fn pwh_answered(sources: str) -> std.sys.Output {
+    std.sys.Output {
+        status: std.sys.Exit.Code { code: 0u8 }
+        stdout: engine.player_ready_line(sources)
+        stderr: ""
+    }
+}
+
+fn try_warm_preview_worker_cmd(
+    project_root: str, cmd: std.sys.Command, own_sources: str = world.player_sources(),
+) -> Result<Option<std.sys.Output>, std.sys.IoError>
 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
     if project_root.is_empty() { return .Ok(.None) }
     if cmd.args.len() < 2u64 || cmd.args[0u64] != "--preview-worker" { return .Ok(.None) }
@@ -362,25 +393,20 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
     if sid.is_empty() { return .Ok(.None) }
 
     let timeout_ns = if cmd.timeout_ns > 0u64 { cmd.timeout_ns } else { 120_000_000_000u64 }
-    let fp = pwh_player_fingerprint(player_bin, gmem_opt)
+    let fp = pwh_player_fingerprint(player_bin, gmem_opt, own_sources)
     let meta_dir = pwh_meta_dir(project_root)
     let meta_path = pwh_meta_path(project_root, sid)
     let watch_dir = "${project_root}/.engine"
 
     // Try up to 2 attempts: attempt 0 may reuse a warm worker; if it closed idle on race, attempt 1 spawns fresh.
     for attempt in 0u32..2u32 {
-        let (fd_raw, ch, reused) = if attempt == 0u32 {
-            match pwh_try_connect_existing(meta_path, fp) {
-                .Some((f, c)) => (f, c, true)
-                .None => match pwh_spawn_warm_worker(player_bin, width_str, height_str, gmem_opt, meta_dir, meta_path, fp) {
-                    .Some((f, c)) => (f, c, false)
-                    .None => return .Ok(.None)
-                }
-            }
-        } else {
-            match pwh_spawn_warm_worker(player_bin, width_str, height_str, gmem_opt, meta_dir, meta_path, fp) {
-                .Some((f, c)) => (f, c, false)
-                .None => return .Ok(.None)
+        let existing: Option<(i32, str)> = if attempt == 0u32 { pwh_try_connect_existing(meta_path, fp) } else { .None }
+        let (fd_raw, ch, reused) = match existing {
+            .Some((f, c)) => (f, c, true)
+            .None => match pwh_spawn_warm_worker(player_bin, width_str, height_str, gmem_opt, meta_dir, meta_path, fp, own_sources) {
+                .Ready { raw, channel } => (raw, channel, false)
+                .Outdated { said } => return .Ok(.Some(pwh_answered(said)))
+                .Failed => return .Ok(.None)
             }
         }
 
@@ -401,11 +427,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
                 if (try std.sys.Fs.write_atomic(resp_path, std.bytes.of_str("${text}\n").view_of())).is_err() {
                     return .Ok(.None)
                 }
-                return .Ok(.Some(std.sys.Output {
-                    status: std.sys.Exit.Code { code: 0u8 }
-                    stdout: ""
-                    stderr: ""
-                }))
+                return .Ok(.Some(pwh_answered(own_sources)))
             }
             .EofEmpty => {
                 let _ = try std.sys.Fs.remove(meta_path)

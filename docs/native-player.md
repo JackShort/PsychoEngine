@@ -12,7 +12,7 @@ Build the desktop player once for the platform you are on. The first build compi
 ./scripts/with-env ./scripts/native.sh
 ```
 
-This writes `target/native/psychoengine-player`, with `NATIVE-THIRD-PARTY-NOTICES.txt` and a receipt beside it. It also writes the authoring player, `target/native/authoring/psychoengine-player`, which draws the engine's previews and [path-traced pictures](path-tracer.md) and simulates [smoke and fire](fluid-studio.md). That one never ships: `export.native` refuses it. Add `--game-only` to skip that second build. `scripts/build.sh` does not call this script, so the web toolchain is unaffected. A Mac can also build the player for Windows. See [Export for Windows from a Mac](#export-for-windows-from-a-mac).
+This writes `target/native/psychoengine-player`, with `NATIVE-THIRD-PARTY-NOTICES.txt` and a receipt beside it. It also writes the authoring player, `target/native/authoring/psychoengine-player`, which draws the engine's previews and [path-traced pictures](path-tracer.md) and simulates [smoke and fire](fluid-studio.md). That one never ships: `export.native` refuses it. Add `--game-only` to skip that second build. `scripts/build.sh` does not call this script, so the web toolchain is unaffected. After a change to a shader or a rule, run both: [the engine refuses a player from other sources](#a-player-from-other-sources). A Mac can also build the player for Windows. See [Export for Windows from a Mac](#export-for-windows-from-a-mac).
 
 A game with a Rust plugin of its own needs a player that links it. `pe build --custom PROJECT --target desktop --add-plugin crate=path --release --compile --output DIR` makes one (see [PLUGINS.md](../PLUGINS.md#players-with-only-the-plugins-a-game-uses)).
 
@@ -86,7 +86,17 @@ The export refuses a player, and gives the command that builds a good one, unles
 
 The export refuses a player that can't run the scripts this engine compiles, because the game wouldn't start. That happens when only one of the two was rebuilt after the script engine changed. `build.create` refuses such a web player too.
 
-In a checkout, `warnings` also says when the player's source has changed since it was built. The export still works. Build the player again before you ship, or the game may run older engine code than the build was tested with.
+### A player from other sources
+
+The engine and the native player are two programs with two build scripts, and they must agree on every shader, rule and format. So each build writes a digest of the player's sources into the program: of its own package and all that it links, with edits that are not committed. The player says its digest once, when it starts, and the engine compares it with its own. Nothing is asked again for a picture.
+
+A player with another digest, or none, is not used for previews, films, light bakes, fluids, running games or routes, and it is not exported. The request fails with `outdated_player`. The message names the player, says which of the two programs is the older one and gives the command that builds it: `./scripts/native.sh` for the player, `./scripts/build.sh` for the engine. An engine that was built again while it ran has to be started again.
+
+- A build of unchanged sources has the same digest, on every computer. Tests, documents and code that only the engine uses are not part of it.
+- `scripts/build.sh` says at its end when the native player no longer matches.
+- `PSYCHOENGINE_PLAYER_BIN` and `ENGINE_NATIVE_PLAYER` name a player but don't excuse it. `pe build --custom` marks the players it makes, too.
+- A player with a linked game (`PE_LINK_GAME`) has the digest of the checkout it was built from. The game itself is checked by its own digest.
+- An engine compiled without the build scripts carries no digest and takes every player.
 
 ### What is different on Windows
 

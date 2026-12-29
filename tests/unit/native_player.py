@@ -32,7 +32,12 @@ class NativePlayer(unittest.TestCase):
     def sources(self):
         for name, text in [
             ("workspace.blood", 'Workspace { members: ["packages/*", "targets/*"] }\n'),
+            ("packages/engine/package.blood", 'Package { name: "engine", deps: [Dep { name: "render" }] }\n'),
             ("packages/engine/src/lib.blood", 'pub const ENGINE_VERSION: str = "1.2.3"\n'),
+            ("targets/player-desktop/package.blood",
+             'Package { name: "player-desktop", deps: [Dep { name: "render", caps: [] }, Dep { name: "pe-cloth" }] }\n'),
+            ("packages/render/package.blood", 'Package { name: "render", deps: [] }\n'),
+            ("plugins/cloth/package.blood", 'Package { name: "pe-cloth", deps: [] }\n'),
             ("targets/player-desktop/src/main.blood", "pub fn main() -> u8 { 0u8 }\n"),
             ("packages/render/shaders/a.wgsl", "@compute fn main() {}\n"),
             ("packages/render/tests/t.blood", "test \"ignored\" {}\n"),
@@ -97,7 +102,7 @@ pub fn report(_data: Level, s: State) -> str { std.json.encode(s.n) }
         linked = ROOT / "tests/fixtures/linked-menu/binding.json"
         self.sources()
         for package in ("pe-linked", "pe-menu"):
-            self.write(f"packages/{package}/package.blood", 'Package { deps: [] }')
+            self.write(f"packages/{package}/package.blood", 'Package { name: "%s", deps: [] }' % package)
             self.write(f"packages/{package}/src/lib.blood", "")
         db = self.root / "live-stock-db"
         env = {"VENOM_BIN": sys.executable, "BLOOD_STD_STORE": str(self.root),
@@ -130,10 +135,38 @@ pub fn report(_data: Level, s: State) -> str { std.json.encode(s.n) }
         self.write("packages/render/tests/t.blood", "changed")
         self.write("packages/render/.hidden", "changed")
         self.write("docs/page.md", "changed")
+        # The player does not link the engine, so an edit there leaves it current.
+        self.write("packages/engine/src/lib.blood", "changed")
         self.assertEqual(player.source_digest(self.root), initial)
         # Editing any compiled Venom source or shader changes the digest.
         self.write("packages/render/shaders/a.wgsl", "changed")
         self.assertNotEqual(player.source_digest(self.root), initial)
+
+    def test_both_players_are_marked_with_their_sources(self):
+        self.sources()
+        sources = player.player_sources.digest(self.root)
+        env = {"VENOM_BIN": sys.executable, "BLOOD_STD_STORE": str(self.root), "VENOM_DB": str(self.root / "db")}
+        during = []
+
+        def run(command, **_):
+            if "-o" in command:
+                for change in during:
+                    change()
+                Path(command[command.index("-o") + 1]).write_bytes(b"image " + player.player_sources.EMPTY)
+
+        with mock.patch.dict(os.environ, {"PE_LINK_GAME": ""}), mock.patch.object(player, "ROOT", self.root), \
+                mock.patch.object(player.release_env, "tool_environment", return_value=env), \
+                mock.patch.object(player.sys, "platform", "linux"), \
+                mock.patch.object(player.subprocess, "run", side_effect=run):
+            for entry in (player.ENTRY, player.AUTHORING_ENTRY):
+                out = self.root / "player"
+                player.native(out, entry=entry)
+                self.assertEqual(player.player_sources.read(out), sources)
+            # An edit while the compiler runs leaves the player before it in place.
+            during.append(lambda: self.write("packages/render/shaders/a.wgsl", "edited"))
+            with self.assertRaisesRegex(ValueError, "changed during"):
+                player.native(out)
+            self.assertEqual(player.player_sources.read(out), sources)
 
     def test_version_reads_engine_lib_blood_and_env_override(self):
         self.sources()

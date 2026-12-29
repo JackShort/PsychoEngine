@@ -24,6 +24,7 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
+import player_sources
 import release_env
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -230,7 +231,7 @@ def plan(args):
     }
 
 
-def deliver(p, replace):
+def deliver(p, replace, sources=None):
     src = Path(p["artifact"])
     require(src.is_file(), f"Missing build artifact: {src}")
     binary_info(src, p["target"])
@@ -239,6 +240,8 @@ def deliver(p, replace):
     with tempfile.TemporaryDirectory(dir=output.parent) as stage:
         ready = Path(stage) / output.name
         shutil.copy2(src, ready)
+        if sources:
+            player_sources.mark(ready, sources, ROOT)
         if p["target"] == "macos-arm64":
             release_env.host(ready)
         elif p["target"] == "wasm32":
@@ -284,10 +287,13 @@ def build(args):
             wgpu_script = ROOT / "scripts/wgpu.sh"
             if wgpu_script.is_file():
                 subprocess.run([posix_sh(), str(wgpu_script)], cwd=ROOT, env=env, stdout=sys.stderr, check=True)
+        # The web player is loaded by the engine's own pages and needs no mark.
+        marked = p["package"] != "web" and not args.check
+        sources = player_sources.digest(ROOT) if marked else None
         subprocess.run(p["command"], cwd=ROOT, env=env, stdout=sys.stderr, check=True)
         if args.check:
             return p
-        deliver(p, args.replace)
+        deliver(p, args.replace, sources)
     return p
 
 
