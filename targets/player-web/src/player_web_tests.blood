@@ -486,6 +486,50 @@ priv fn make_test_wav_16(rate: u32, channels: u64, frames: u64, hz: f64) -> Vec<
     out
 }
 
+/// A house in `parts` pieces, each with corners and faces of its own
+priv fn wreck_house(parts: u64) -> pe_destruction.WreckDef {
+    let pieces = Vec.with_capacity<pe_destruction.WreckPart>(parts)
+    let touch = Vec.with_capacity<Vec<u32>>(parts)
+    for i in 0u64..parts {
+        pieces.push(pe_destruction.WreckPart {
+            center: [i.to_f32(), 0.0f32, 0.0f32], half: [0.5f32, 0.5f32, 0.5f32], volume: 1.0f32, foot: false, low: false
+            material: 0u16, color: [1.0f32, 1.0f32, 1.0f32], cluster: [i.to_u32()]
+            points: [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32]], triangles: [[0u16, 1u16, 2u16]]
+        })
+        touch.push([0u32])
+    }
+    pe_destruction.WreckDef {
+        table: pe_destruction.WreckTable {
+            parts: move pieces, joins: [], mounds: [], matter: pe_destruction.Matter.preset("concrete"), materials: [], levels: 0u8
+            rubble: 0.0f32, touch: move touch, share: [], mass: [], typical_mass: 1.0f32, pitch: 1.0f32, floor: 0.0f32
+            radius: 1.0f32, center: [0.0f32, 0.0f32, 0.0f32], load: [], place: .None
+        }
+        traits: pe_destruction.BreakableComponent.default(), body: .None, seed: 1u32
+    }
+}
+
+test "a tick's copy of the plugins leaves the tables of the wrecks where they are" {
+    let costs = Vec.new<u64>()
+    for parts in [1u64, 500u64] {
+        let state = pe_destruction.SimState { game: pe_destruction.DestructionState.default(), shown: pe_codec.SortedMap.new<u64>() }
+        state.game.models.defs.insert("house", wreck_house(parts))
+        let slots = WebPluginSlots.empty()
+        slots.destruction = .Some(std.Box.new(move state))
+        let set = WebPluginSet.new()
+        set.slots.push(move slots)
+        let before = std.perf.heap_allocs()
+        let step = world.PluginSet.copy_without_tables(set)
+        costs.push(std.perf.heap_allocs() - before)
+        world.PluginSet.move_tables(mut step, mut set)
+        let moved: u64 = match step.slots[0u64].destruction {
+            .Some(own) => match own.view_of()[0u64].game.models.defs.get_view("house") { .Some(def) => def.table.parts.len(), .None => 0u64 }
+            .None => 0u64
+        }
+        assert moved == parts
+    }
+    assert costs[0u64] == costs[1u64]
+}
+
 test "all 14 pure-runtime WorldPlugins co-execute in WebPluginSet with topological order, PluginServices, seek, replay, and shift" {
     let full_world = """
     {
