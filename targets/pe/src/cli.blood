@@ -1874,8 +1874,12 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std
         }
     }
     let head_rev = svc.store.branch_head(sess.branch)?
-    if args.get_view("build") is .Some(v) && (v.as_str() ?? "").is_empty() {
-        return .Err(live_bad("expected a sealed build id"))
+    if args.get_view("build") is .Some(v) {
+        if (v.as_str() ?? "").is_empty() { return .Err(live_bad("expected a sealed build id")) }
+        if args.get_view("revision") is .Some(_) { return .Err(live_bad("Name a build or a revision, not both")) }
+    }
+    if args.get_view("seed") is .Some(_) {
+        return .Err(live_bad("A game in the browser starts with the seed of its project. Leave out 'seed'"))
     }
     let build_id = match engine.j_opt_str(args, "build") {
         .Some(b) if !b.is_empty() => b
@@ -2611,10 +2615,12 @@ fn host_live_operation(svc: engine.EngineService, op: str) -> bool {
         || ((op == "models.preflight" || op == "models.swap" || op == "ui.reload") && svc.plugins.commands.contains(op))
 }
 
-/// Revision-only games belong to the desktop service. Build IDs and browser
-/// attachments belong to the real WebGPU host. Decide before dispatch so a
-/// rejected sealed request cannot open an unrelated game as a fallback.
-fn daemon_browser_operation(svc: engine.EngineService, op: str, payload: str) -> bool {
+/// A game that runs a revision belongs to the desktop player of a service
+/// (`live_host.blood`). Build IDs and browser attachments belong to the real
+/// WebGPU host, and so does what only a page can show. Every way in asks here
+/// before dispatch, so a rejected sealed request cannot open an unrelated game
+/// as a fallback, and the same request never opens another kind of game.
+fn browser_game_operation(svc: engine.EngineService, op: str, payload: str) -> bool {
     if svc.folder is .None || !host_live_operation(svc, op) { return false }
     if op == "models.preflight" || op == "models.swap" || op == "ui.reload" || op == "runtime.list" { return true }
     let .Ok(args) = engine.parse_json_obj(payload) else { return true }
@@ -2675,6 +2681,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std
         }
     }
 
+    if !browser_game_operation(svc, op_name, eff_args) { return .None }
     match execute_host_runtime_op(mut svc, home, op_name, eff_args) {
         .Ok(val) => .Some(mcp_stdio_tool_reply_with_thumbs(svc, id_json, val, false))
         .Err(f) => .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
@@ -2701,7 +2708,7 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env
         } else if cop == "runtime.draft" && s.folder is .Some(_) {
             refresh_named_builds_for_draft("runtime.draft ${cargs}", home, mut s)
             s.run(cop, cargs)
-        } else if host_live_operation(s, cop) && s.folder is .Some(_) {
+        } else if browser_game_operation(s, cop, cargs) {
             execute_host_runtime_op(mut s, home, cop, cargs)
         } else if cop == "kit.generate" {
             s.kit_generate(cargs)
@@ -2751,7 +2758,7 @@ priv fn dispatch_program(
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> Result<str, engine.EngineFault>
 needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
-    if host_live_operation(svc, op) {
+    if browser_game_operation(svc, op, payload) {
         execute_host_runtime_op(mut svc, home, op, payload)
     } else if op == "script.run" {
         execute_host_script(mut svc, bundle, home, payload, run_compiled_op)
@@ -2788,7 +2795,7 @@ fn handle_program_tools(
 ) -> Option<str> needs { engine.Errands } {
     mcp.handle_raw_hosted<StockPluginBundle>(mut svc, .Some(bundle), message,
         |mut s: engine.EngineService, op: str, payload: str, active: Option<str>| -> Option<Result<str,engine.EngineFault>> {
-            if !program_request(op) && !authoring_workspace_op(s, op) && !daemon_browser_operation(s, op, payload) { return .None }
+            if !program_request(op) && !authoring_workspace_op(s, op) && !browser_game_operation(s, op, payload) { return .None }
             .Some(program(mut s, op, inject_session_into_json(payload, active)))
         })
 }
@@ -5238,7 +5245,7 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
     } else if op == "runtime.draft" && direct_db is .Some(_) {
         refresh_named_builds_for_draft("runtime.draft ${payload_json}", home, mut svc)
         svc.run(op, payload_json)
-    } else if host_live_operation(svc, op) && direct_db is .Some(_) {
+    } else if browser_game_operation(svc, op, payload_json) && direct_db is .Some(_) {
         execute_host_runtime_op_unlocked(direct_proj_dir, mut svc, mut direct_db, home, op, payload_json)
     } else if op == "render.capture" {
         host_execute_render_capture(mut svc, home, payload_json)

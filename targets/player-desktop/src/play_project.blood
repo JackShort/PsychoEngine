@@ -1350,7 +1350,7 @@ priv fn PlayerUi.handle_menu_id(mut ui: PlayerUi, id: str, mut settings: PlayerS
 // ---------------------------------------------------------------------------
 
 /// Returns `true` when `proj`'s rules script is a typed `pe.Frame` game script compiled via
-/// `pe_script.compile_game` (leaving legacy `step(state: str, input: str)` scripts on `ProjectScriptModule`).
+/// `pe_script.compile_game` (leaving legacy `step(state: str, input: str)` scripts on `world.VenomScriptModule`).
 pub fn desktop_project_uses_compiled_pe_frame(proj: world.Project) -> bool {
     let sdk = if proj.game.play is .Some(play) { play.sdk_json ?? "{}" } else { "{}" }
     pe_script.scripts_need_frame(proj.game.rules, proj.scripts, sdk)
@@ -1396,8 +1396,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     }
 }
 
-/// Live compiled native `pe.Frame` `GameLibrary` bridge attached to `PlaySession` (falls back to
-/// `ProjectScriptModule` ONLY for legacy `step(state: str, input: str)` scripts).
+/// Live compiled native `pe.Frame` `GameLibrary` bridge beside a run. A legacy
+/// `step(state: str, input: str)` script has none and runs in `world.VenomScriptModule`.
 pub struct DesktopCompiledBridge {
     pub simulation: str
     pub module: world.CompiledProgramModule<DesktopProgram>
@@ -1931,34 +1931,31 @@ pub fn PlaySession.open(
 /// `pe.Frame` scripts, `enter_recorded`, or discovered packages (returning `.Ok(true)` if attached, `.Ok(false)` for legacy scripts).
 pub fn PlaySession.attach_compiled_game(mut s: PlaySession) -> Result<bool, str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
-    let .Some(r) = s.run else { return .Ok(false) }
-    let .Some(proj) = r.template() else { return .Ok(false) }
     let dev_path = desktop_dev_game_path(s.dev_game)
     let sealed = s.live_current.sealed
-    let dev_link = desktop_uses_dev_game(s.root, proj, dev_path, sealed)?
-    if !desktop_project_uses_compiled_pe_frame(proj) && (dev_link is .None) { return .Ok(false) }
-    let cb = DesktopCompiledBridge.open(proj, r.state.seed, r.plugins, r.state.play, dev_path, s.root, sealed)?
-    let sim = cb.simulation.clone()
-    if cb.module.recording_only() {
-        let .Some(opening) = s.run.take() else { cb.close(); return .Ok(false) }
-        opening.simulation = sim.clone()
-        let published = pe_linked.publish_opening(mut opening,cb.module)
-        s.run = .Some(move opening)
-        if published is .Err(why) { cb.close(); return .Err(why) }
+    let .Some(run) = s.run.take() else { return .Ok(false) }
+    let opened: Result<Vec<DesktopCompiledBridge>,str> = match run.template() {
+        .Some(proj) => open_desktop_guest(mut run,proj,dev_path,s.root,sealed)
+        .None => .Ok(Vec.new<DesktopCompiledBridge>())
     }
-    if dev_link is .Some(link) {
+    let dev_link: Result<Option<pe_script.DevLink>,str> = match run.template() {
+        .Some(proj) => desktop_uses_dev_game(s.root,proj,dev_path,sealed)
+        .None => .Ok(.None)
+    }
+    s.run = .Some(move run)
+    let guests = opened?
+    if guests.is_empty() { return .Ok(false) }
+    close_desktop_guests(mut s.compiled)
+    s.compiled = move guests
+    if dev_link? is .Some(link) {
         s.dev_game_digest = link.game_digest.clone()
         if !link.menu_digest.is_empty() {
             s.dev_menu_digest = link.menu_digest.clone()
         }
         s.dev_failed_digest = ""
+        let sim = s.compiled[0u64].simulation.clone()
         adopt_live_edition(mut s, sim)
     }
-    if !s.compiled.is_empty() {
-        s.compiled[0u64].close()
-        s.compiled.clear()
-    }
-    s.compiled.push(move cb)
     .Ok(true)
 }
 

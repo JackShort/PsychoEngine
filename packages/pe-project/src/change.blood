@@ -13,21 +13,18 @@ pub struct SceneChange {
     /// The objects that differ, that are new or that are gone.
     pub changed: Vec<str>
     pub environment_changed: bool
-    /// Nothing differs that a game could show.
+    /// The scripts differ, or how the game uses them.
+    pub program_changed: bool
+    /// Nothing but the scripts differs that a game could show.
     pub is_empty: bool
 }
 
-/// Compares a new state with the project that runs.
+/// Compares a new state with the project that runs. What a plugin says against it comes with the swap
+/// itself, or with a start of the new state.
 pub fn SceneChange.between(running: world.Project, next: world.Reading, mode: world.PoseMode) -> SceneChange {
     let a = running.game
     let b = next.project.game
-    let stops = unplayable(next)
-    if stops.is_empty() {
-        match world.check_plugins(world.NoPlugins {}, next) {
-            .Ok(_) => {}
-            .Err(more) => { stops = move more }
-        }
-    }
+    let stops = game_stops(next)
     if b.play is .None { stops.push(world.Issue { path: "game.play", message: "a running game cannot do without it" }) }
     let sees = match next.project.opening_lens() { .Some(lens) => lens.is_valid(), .None => false }
     if !sees {
@@ -53,7 +50,12 @@ pub fn SceneChange.between(running: world.Project, next: world.Reading, mode: wo
         for part in world.parts_kept_by_run(running, next.project) { kept.push(world.Issue { path: part.path.clone(), message: part.message.clone() }) }
     }
 
-    let same = match world.Rearranged.between(running, next.project) { .Some(r) => r.changed.is_empty(), .None => false }
+    let program_changed = !same_program(running, next.project)
+    // The scripts are a step of their own, so they are left out of what the scene has to say.
+    let same = match world.Rearranged.between(running, if program_changed { with_scripts_of(next.project, running) } else { next.project.clone_project() }) {
+        .Some(r) => r.changed.is_empty()
+        .None => false
+    }
     SceneChange {
         mode
         needs_restart: playable && !stops.is_empty()
@@ -61,8 +63,33 @@ pub fn SceneChange.between(running: world.Project, next: world.Reading, mode: wo
         kept: move kept
         changed: world.changed_entities(running, next.project)
         environment_changed: !a.environment.same(b.environment)
+        program_changed
         is_empty: same
     }
+}
+
+/// Whether two states of a project run the same scripts in the same way.
+pub fn same_program(a: world.Project, b: world.Project) -> bool {
+    if a.game.rules != b.game.rules || a.scripts.len() != b.scripts.len() { return false }
+    for i in 0u64..a.scripts.len() {
+        let .Some(name) = a.scripts.key_at(i) else { return false }
+        let (.Some(old), .Some(new)) = (a.scripts.get_view(name), b.scripts.get_view(name)) else { return false }
+        if old != new { return false }
+    }
+    sdk_text(a) == sdk_text(b)
+}
+
+/// The SDK contract that the scripts of a project were compiled for, or "" without one.
+priv fn sdk_text(p: world.Project) -> str {
+    let .Some(play) = p.game.play else { return "" }
+    match play.sdk_json { .Some(text) => text.clone(), .None => "" }
+}
+
+priv fn with_scripts_of(p: world.Project, other: world.Project) -> world.Project {
+    let out = p.clone_project()
+    out.game.rules = other.game.rules.clone()
+    out.scripts = other.scripts.clone_map()
+    out
 }
 
 /// What becomes of the places that the game itself has changed, by the names of `main`.
@@ -73,9 +100,10 @@ pub fn pose_mode_named(name: str) -> Option<world.PoseMode> {
     .None
 }
 
-/// The change as the one step that it is, in the words of `main`. An empty list if nothing differs.
+/// The steps of the change, in the words of `main`: the scene, then the scripts. An empty list if
+/// nothing differs.
 pub fn SceneChange.steps_json(c: SceneChange) -> str {
-    if c.is_empty { return "[]" }
+    if c.is_empty { return if c.program_changed { "[{\"kind\":\"programSwap\"}]" } else { "[]" } }
     let jb = world.JsonBuf.with_capacity(256u64)
     jb.push_raw("[{\"kind\":\"sceneSwap\",\"changedEntities\":[")
     for i in 0u64..c.changed.len() {
@@ -86,7 +114,7 @@ pub fn SceneChange.steps_json(c: SceneChange) -> str {
     jb.push_bool(c.environment_changed)
     jb.push_raw(",\"poseMode\":")
     jb.push_str(match c.mode { .Preserve => "preserve", .Authored => "authored", .BakeSettled => "bakeSettled" })
-    jb.push_raw("}]")
+    jb.push_raw(if c.program_changed { "},{\"kind\":\"programSwap\"}]" } else { "}]" })
     jb.into_str()
 }
 

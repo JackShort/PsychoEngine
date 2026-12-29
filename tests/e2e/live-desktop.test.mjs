@@ -18,11 +18,13 @@ const engine=process.env.PE_ENGINE||engineFile(ROOT)
 const player=process.env.PSYCHOENGINE_PLAYER_BIN||path.join(ROOT,'target/native',process.platform==='win32'?'psychoengine-player.exe':'psychoengine-player')
 
 /** A service on a copy of the first game, with one session. `ask` gives the result or throws the error. */
-async function serve(t,change=text=>text){
+async function serve(t,change=text=>text,game=text=>text){
   const folder=await fs.mkdtemp(path.join(os.tmpdir(),'pe-live-'))
   await fs.cp(path.join(ROOT,'tests/fixtures/first-game'),folder,{recursive:true})
   const script=path.join(folder,'scripts/game.venom')
   await fs.writeFile(script,change(await fs.readFile(script,'utf8')))
+  const facts=path.join(folder,'game.json')
+  await fs.writeFile(facts,game(await fs.readFile(facts,'utf8')))
   const child=spawn(engine,['serve',folder,'--project',folder,'--http','0'],{cwd:ROOT,windowsHide:true,stdio:['ignore','pipe','pipe'],env:{...process.env,PSYCHOENGINE_PLAYER_BIN:player}})
   let err=''
   child.stderr.setEncoding('utf8').on('data',v=>{err+=v})
@@ -41,7 +43,7 @@ async function serve(t,change=text=>text){
     if(error)throw Object.assign(Error(error.message),{code:error.code})
     return result
   }
-  session=(await ask('session.open')).session
+  session=(await ask('session.open',{project:folder,branch:'main',requestKey:'open'})).session
   const open=async(key,controls=false)=>{
     const game=await ask('runtime.open',{controls,requestKey:key})
     const {attachment}=await ask('runtime.attach',{instance:game.instance,access:controls?'control':'read',requestKey:'watch '+key})
@@ -70,7 +72,7 @@ test('a running game has the states of run.step, and two of them run apart',{tim
     assert.equal(instance,[one,two][i].instance)
     assert.ok(stamp.tick>0&&stamp.tick<game.limit,`tick ${stamp.tick}`)
     const {run}=await ask('run.start',{requestKey:'run '+i})
-    await ask('run.step',{run,ticks:stamp.tick,requestKey:'step '+i})
+    await ask('run.step',{run,expectedTick:0,ticks:stamp.tick,requestKey:'step '+i})
     assert.equal(game.digest,(await ask('run.inspect',{run})).digest,`at tick ${stamp.tick}`)
   }
   assert.equal((await ask('runtime.close',{instance:one.instance,requestKey:'close'})).closed,true)
@@ -96,7 +98,7 @@ test('a running game takes another revision and goes back',{timeout:180_000},asy
   assert.equal(after.game.state,'running');assert.ok(after.stamp.tick>=done.tick);assert.ok(lives(pid))
   // It does not stand where the old revision has it at this tick
   const {run}=await ask('run.start',{revision,requestKey:'run'})
-  await ask('run.step',{run,ticks:after.stamp.tick,requestKey:'step'})
+  await ask('run.step',{run,expectedTick:0,ticks:after.stamp.tick,requestKey:'step'})
   assert.notEqual(after.game.digest,(await ask('run.inspect',{run})).digest)
 
   // The same request again changes nothing, and the old revision runs no more
@@ -106,6 +108,45 @@ test('a running game takes another revision and goes back',{timeout:180_000},asy
   assert.equal((await ask('runtime.apply',{...done.rollback,requestKey:'back'})).revision,revision)
   assert.equal((await look()).game.state,'running')
 })
+
+// Each script sets the same number in every tick, so a run of its revision has the same state at that tick
+const plain=n=>`@deterministic\npub fn step(_state: str, _input: str) -> Result<str, str> {\n    .Ok("{\\"state\\":{\\"n\\":${n}}}")\n}\n`
+const compiled=n=>`@derive(std.Json)\npub struct State { pub n: i64 = 0i64 }\npub fn step(mut s: State, mut _f: pe.Frame) { s.n = ${n}i64 }\n`
+const typed=text=>{const game=JSON.parse(text);game.play.sdk={version:1};return JSON.stringify(game)}
+for(const [kind,source,game] of [['a script',plain,text=>text],['a compiled script',compiled,typed]]){
+  test(`a running game takes ${kind} between two ticks and goes back`,{timeout:300_000},async t=>{
+    const {ask,open}=await serve(t,()=>source(1),game)
+    const {attachment,revision,pid,look}=await open('one',true)
+    let count=0
+    const plays=async(revision,seen)=>{
+      const {run}=await ask('run.start',{revision,requestKey:'run '+ ++count})
+      await ask('run.step',{run,expectedTick:0,ticks:seen.stamp.tick,requestKey:'step '+count})
+      return seen.game.digest===(await ask('run.inspect',{run})).digest
+    }
+    const later=async tick=>{let seen;await until(async()=>(seen=await look()).stamp.tick>tick,'the next tick');return seen}
+    const first=await later(0)
+    assert.ok(await plays(revision,first))
+    const write=(base,source,requestKey)=>ask('scene.patch',{base,ops:[{op:'script.set',id:'game',source}],requestKey})
+    const next=await write(revision,source(7),'next'),broken=await write(next.revision,'fn nothing() {}\n','broken')
+
+    const plan=await ask('runtime.preflight',{fromRevision:revision,revision:next.revision})
+    assert.equal(plan.compatible,true);assert.deepEqual(plan.steps,[{kind:'programSwap'}])
+    const done=await ask('runtime.apply',{attachment,revision:next.revision,fromRevision:revision,requestKey:'apply'})
+    assert.deepEqual(done.steps,plan.steps)
+    const after=await later(done.tick)
+    assert.equal(after.game.state,'running');assert.ok(lives(pid))
+    assert.ok(await plays(next.revision,after));assert.ok(!await plays(revision,after))
+
+    // A script that cannot run is refused before the game takes it, and the game goes on
+    assert.equal((await ask('runtime.preflight',{fromRevision:next.revision,revision:broken.revision})).compatible,false)
+    await assert.rejects(ask('runtime.apply',{attachment,revision:broken.revision,requestKey:'broken'}))
+    assert.equal((await later(after.stamp.tick)).game.state,'running')
+
+    assert.equal((await ask('runtime.apply',{...done.rollback,requestKey:'back'})).revision,revision)
+    const back=await later((await look()).stamp.tick)
+    assert.ok(await plays(revision,back))
+  })
+}
 
 test('a project that cannot be played says why',{timeout:120_000},async t=>{
   const {ask}=await serve(t,text=>text.replace('.Ok(','.Err('))

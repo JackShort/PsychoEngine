@@ -82,6 +82,14 @@ pe play.actors '{"session":"...","run":"run_1","near":[0,1,0],"radius":5}'
 
 `runtime.open` runs a revision of the project in a player of its own, without a window, and answers when it runs. Then `runtime.attach` and `runtime.query` tell its tick, state and digest while it goes on, and `runtime.close` ends it. The service needs the [desktop player](native-player.md) in `target/native`, or its path in `PSYCHOENGINE_PLAYER_BIN`.
 
+```sh
+pe --socket /tmp/pe/engine.sock runtime.open '{"session":"ID","controls":true,"requestKey":"play"}'
+```
+
+- **It plays what the player with a window plays:** the `.venom` scripts of the project, also those for `pe.Frame` that are compiled first, and the plugins that come with the engine. What `run.start` refuses is refused here with the same words. A revision holds no `.blood` files, so a game made of those, or one that starts with `enter_recorded`, plays in the window of `pe play` only.
+- **No build, no browser.** `revision` picks another revision than the newest of the session, and `seed` another start. With `build`, `profile`, `visible: true` or `editable: true` the game runs [in a browser](live.md) instead. `width`, `height` and `idleMs` only count there.
+- **It has no picture.** Commands that look into a page, such as `runtime.input`, `runtime.capture` or `parts` of `runtime.query`, are refused with `invalid_request`.
+
 - **Nobody else waits.** The service answers other requests while a game starts or thinks. Only in a batch a game cannot be asked.
 - **Four games** run at once at most, for all projects together.
 - **A game never outlives its service.** Each player holds a connection to it and ends when that does. It also ends after 30 minutes in which nobody asked it anything.
@@ -106,11 +114,12 @@ A start that failed is not kept, so the same request with the same `requestKey` 
 Open a game with `controls: true` and attach to it with `access: "control"`. `runtime.apply` then sends it another revision, without a build. The game takes all of it between two ticks, or nothing, and goes on.
 
 ```sh
-pe runtime.preflight '{"session":"...","fromRevision":"...","revision":"..."}'
-pe runtime.apply '{"session":"...","attachment":"...","revision":"...","fromRevision":"...","requestKey":"raise-crate"}'
+pe --socket /tmp/pe/engine.sock runtime.preflight '{"session":"...","fromRevision":"...","revision":"..."}'
+pe --socket /tmp/pe/engine.sock runtime.apply '{"session":"...","attachment":"...","revision":"...","fromRevision":"...","requestKey":"raise-crate"}'
 ```
 
 - `runtime.preflight` tells the same without a game: what would change, what speaks against it, and what only counts from the next start.
+- `steps` has a `sceneSwap` for what stands in the scene and a `programSwap` for other scripts. A new script goes on with the state that the old one left.
 - What the revision moved jumps to its new place and stands still there. Everything else goes on where the game has it.
 - `poseMode: "authored"` takes all places from the project. `"bakeSettled"` leaves everything where it came to rest, and `bakedOps` holds the operations for `scene.patch` that write that down.
 - `kept` names what differs and has no effect yet: the seed, the length of the game, the state it starts with, the camera of the scene, and whether an object that is there already is seen.

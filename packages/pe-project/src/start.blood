@@ -299,6 +299,116 @@ pub fn playable_issues(r: world.Reading) -> Vec<world.Issue> {
     stops
 }
 
+/// Everything that keeps a project from being played as a game: `playable_issues`, and a script that
+/// fails in every tick. `run.start`, a running game and a change of one ask here, so all of them give
+/// the same reasons. What the plugins say comes with the start.
+pub fn game_stops(r: world.Reading) -> Vec<world.Issue> {
+    let stops = playable_issues(r)
+    let rules = r.project.game.rules
+    if stops.is_empty() && r.project.scripts.get_view(rules) is .Some(script) {
+        if !script.is_empty() && !keeps_its_state(script) && always_refuses(script) {
+            stops.push(world.Issue {
+                path: "scripts/${rules}"
+                message: "this version can only play a script that gives its state back as it is"
+            })
+        }
+    }
+    stops
+}
+
+priv fn always_refuses(script: str) -> bool {
+    let body = step_body(script).trim()
+    if body.is_empty() { return false }
+    let always_err = body.starts_with(".Err(") || (script.contains("Result<") && !body.contains(".Ok("))
+    if always_err { return true }
+    world.has_json_entry(script) && (body.contains("{\"result\":{}") || body.contains("{\\\"result\\\":{}"))
+}
+
+priv fn step_body(src: str) -> str {
+    let lines = src.split("\n")
+    let cleaned = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0u64..lines.len() {
+        cleaned.push_str(without_line_comment(lines[i]))
+        cleaned.push_byte(10u8)
+    }
+    let text = cleaned.into_str_lossy()
+    let b: [u8] = text
+    let n = b.len()
+    let idx: Option<u64> = match bytes_of_text_at(b, "pub fn step(", 0u64) {
+        .Some(p) => .Some(p)
+        .None => bytes_of_text_at(b, "pub fn run(", 0u64)
+    }
+    let .Some(start) = idx else { return "" }
+    let brace = start
+    while brace < n && b[brace] != 123u8 { brace += 1u64 }
+    if brace >= n { return "" }
+    let .Some(end) = closing_brace(b, brace) else { return "" }
+    std.text.from_utf8_lossy(b[(brace + 1u64)..end])
+}
+
+priv fn without_line_comment(line: str) -> str {
+    let b: [u8] = line
+    let in_str = false
+    let esc = false
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 47u8 && i + 1u64 < b.len() && b[i + 1u64] == 47u8 {
+                return std.text.from_utf8_lossy(b[0u64..i])
+            }
+        }
+        i += 1u64
+    }
+    line.clone()
+}
+
+priv fn bytes_of_text_at(hay: [u8], needle: str, from: u64) -> Option<u64> {
+    let nb: [u8] = needle
+    let nlen = nb.len()
+    if nlen == 0u64 { return .Some(from) }
+    if hay.len() < nlen || from > hay.len() - nlen { return .None }
+    let limit = hay.len() - nlen + 1u64
+    for i in from..limit {
+        let ok = true
+        for j in 0u64..nlen {
+            if hay[i + j] != nb[j] { ok = false; break }
+        }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn closing_brace(b: [u8], open_idx: u64) -> Option<u64> {
+    let depth: u64 = 0u64
+    let in_str = false
+    let esc = false
+    let i = open_idx
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 123u8 { depth += 1u64 }
+            else if c == 125u8 {
+                if depth == 0u64 { return .None }
+                depth -= 1u64
+                if depth == 0u64 { return .Some(i) }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
 /// Whether a `.venom` script defines a valid `pub fn step(...)` or `pub fn run(...)` entrypoint
 /// (either `pe-play` `pub fn step(mut s: State, mut f: pe.Frame)` or lone `Result<str, str>`).
 pub fn is_venom_script(script: str) -> bool {

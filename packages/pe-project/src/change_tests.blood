@@ -52,6 +52,29 @@ test "a change says what differs and what only counts from the next start" {
     }
 }
 
+test "other scripts are a step of their own, after the scene" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("tests/fixtures/first-game/scripts/game.venom") catch { _ => "" }
+        let scripted = change_with("scripts/game.venom", text, "${text}\n// Another version\n", .Preserve)
+        assert scripted.program_changed && scripted.is_empty && scripted.stops.is_empty() && scripted.kept.is_empty()
+        assert scripted.steps_json() == "[{\"kind\":\"programSwap\"}]"
+
+        let running = first_game_with("", "", "").project
+        let next = first_game_with("scenes/main.scene.json", "            4,", "            7,")
+        let _ = next.project.scripts.insert("extra", "pub fn two() -> u32 { 2u32 }\n")
+        let both = SceneChange.between(running, next, .Preserve)
+        assert both.program_changed && !both.is_empty
+        assert both.steps_json() == "[{\"kind\":\"sceneSwap\",\"changedEntities\":[\"crate\"],\"environmentChanged\":false,\"poseMode\":\"preserve\"},{\"kind\":\"programSwap\"}]"
+    }
+}
+
+test "what a plugin says comes with the swap, so a change with plugins is not refused ahead of it" {
+    provide { std.sys.SystemFs } {
+        let c = change_with("game.json", "\"rules\": \"game\"", "\"rules\": \"game\", \"pluginConfigs\": {\"herd\": {}}", .Preserve)
+        assert c.stops.is_empty()
+    }
+}
+
 test "what an object has in the running game stays, unless its places are taken from the project" {
     provide { std.sys.SystemFs } {
         for (from, to, path) in [
@@ -74,7 +97,6 @@ test "a change that a running game cannot take says why, and whether a new start
             ("scenes/main.scene.json", "\"fov\": 50", "\"fov\": 170", "scenes/main", false),
             ("scripts/game.venom", "{\\\"state\\\":", "{\\\"result\\\":{},\\\"state\\\":", "scripts/game", false),
             ("game.json", "\"tickLimit\": 600", "\"tickLimit\": 0", "game.tickLimit", false),
-            ("game.json", "\"rules\": \"game\"", "\"rules\": \"game\", \"pluginConfigs\": {\"herd\": {}}", "game.pluginConfigs.herd", false),
         ] {
             let c = change_with(file, from, to, .Preserve)
             let named = false

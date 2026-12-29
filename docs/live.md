@@ -1,6 +1,15 @@
 # Inspect a running game
 
-`runtime.open` starts a development browser on a sealed build. The host connects a private, local inspector to that game’s page and its actual worker. It verifies the original scripts and appends inspection hooks in memory for that browser only. The simulation and renderer use the same Wasm module as the static export. `runtime.list` discovers still-running instances in the project owned by the current actor. Use `runtime.attach` to join one. Opening another instance or playing a route starts a different world.
+`runtime.open` runs a game for development in one of two places:
+
+| Request | Where it runs |
+| --- | --- |
+| With `build`, or with `visible: true`, `editable: true` or a `profile` | In a development browser, on a sealed build. Without `build` the revision is built first. This page describes it |
+| Without any of these | In the [desktop player](daemon.md#running-games) of the service, on a revision, with no window and no build |
+
+`runtime.list` shows the games of both. The other commands go to the game that they name.
+
+With a build, `runtime.open` starts a development browser on it. The host connects a private, local inspector to that game’s page and its actual worker. It verifies the original scripts and appends inspection hooks in memory for that browser only. The simulation and renderer use the same Wasm module as the static export. `runtime.list` discovers still-running instances in the project owned by the current actor. Use `runtime.attach` to join one. Opening another instance or playing a route starts a different world.
 
 `runtime.open` also reads every file of the build and compares it with its digest, while the browser starts. It fails if one is damaged. After that, `runtime.preflight` and `runtime.apply` read only the files whose digest differs from the build that runs. Of the others they check that they are there in full length, and the page compares each one that it loads. For a build that no open game was started or changed with, they read everything.
 

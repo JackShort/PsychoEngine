@@ -311,6 +311,62 @@ test "only a game that was opened for it can be changed" {
     }
 }
 
+test "what only a page can do is refused by name, never left out" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid) = service_playing(changed_game("", "", ""))
+        let (_, watch) = open_to_change(mut svc, sid)
+        for (wish, value) in [("build", "\"0123456789abcdef0123\""), ("profile", "\"high\""), ("width", "640"), ("height", "360"), ("idleMs", "60000")] {
+            let told = ask_service(mut svc, "runtime.open", sid, ",\"${wish}\":${value},\"requestKey\":\"${wish}\"")
+            assert told.starts_with("invalid_request\n") && told.contains("'${wish}' only counts for a game in the browser")
+        }
+        for (op, more) in [
+            ("runtime.apply", ",\"build\":\"0123456789abcdef0123\",\"requestKey\":\"b\""),
+            ("runtime.apply", ",\"keepCollider\":true,\"requestKey\":\"c\""),
+            ("runtime.input", ",\"controls\":{\"throw\":true},\"requestKey\":\"d\""),
+            ("runtime.selection", ",\"requestKey\":\"e\""),
+        ] {
+            let told = ask_service(mut svc, op, sid, ",\"attachment\":\"${watch}\"${more}")
+            assert told.starts_with("invalid_request\n") && !told.contains("\"ok\":true")
+        }
+        assert svc.live.games.games.len() == 1u64 && svc.live.games.games[0u64].outbox.len() == 1u64
+        assert ask_service(mut svc, "runtime.preflight", sid, "").starts_with("missing_argument\n")
+    }
+}
+
+test "runtime.open asks for no build, and the schema of a client says so" {
+    provide { std.sys.SystemFs } {
+        let (svc, _) = service_playing(changed_game("", "", ""))
+        for (op, args) in [
+            ("runtime.open", "{\"requestKey\":\"a\",\"session\":\"s\"}"),
+            ("runtime.open", "{\"controls\":true,\"revision\":\"r\",\"seed\":3,\"requestKey\":\"a\",\"session\":\"s\"}"),
+            ("runtime.preflight", "{\"fromRevision\":\"a\",\"revision\":\"b\",\"session\":\"s\"}"),
+            ("runtime.apply", "{\"attachment\":\"w\",\"fromRevision\":\"a\",\"revision\":\"b\",\"requestKey\":\"a\",\"session\":\"s\"}"),
+        ] {
+            match svc.plugins.prepare_arguments(op, args) {
+                .Ok(_) => {}
+                .Err(f) => std.test.assert_eq(op, f.message, "")
+            }
+        }
+    }
+}
+
+test "runtime.preflight takes the project of a real game, with its script" {
+    provide { std.sys.SystemFs } {
+        let .Ok(files) = pe_project.ProjectFiles.read("tests/fixtures/bell-yard") else { assert false; return }
+        let .Ok(p) = Project.of_files(files) else { assert false; return }
+        let (svc, sid) = service_playing(p)
+        let from = match svc.store.branch_head("main") { .Ok(r) => r, .Err(_) => "" }
+        let text = std.sys.Fs.read_text("tests/fixtures/bell-yard/scripts/game.venom") catch { _ => "" }
+        let next = JsonOut.with_capacity(text.len() + 64u64)
+        next.push_str(text.replace("charge += 1u64", "charge += 5u64"))
+        let written = ask_service(mut svc, "scene.patch", sid, ",\"base\":\"${from}\",\"ops\":[{\"op\":\"script.set\",\"id\":\"game\",\"source\":${next.into_str()}}],\"requestKey\":\"quick\"")
+        let to = part_of(written, "revision")
+        std.test.assert_eq("written", if to.is_empty() { written } else { "" }, "")
+        let told = ask_service(mut svc, "runtime.preflight", sid, ",\"fromRevision\":\"${from}\",\"revision\":\"${to}\"")
+        assert told.contains("\"compatible\":true,\"restartRequired\":false,\"steps\":[{\"kind\":\"programSwap\"}],\"issues\":[]")
+    }
+}
+
 test "runtime.preflight tells what a change would do, without a game" {
     provide { std.sys.SystemFs } {
         let (svc, sid) = service_playing(changed_game("", "", ""))

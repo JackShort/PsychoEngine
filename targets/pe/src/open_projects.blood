@@ -67,7 +67,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std
 
 /// Whether something goes on in it without any request.
 priv fn OpenProject.is_at_work(p: OpenProject) -> bool {
-    p.svc.live.games.count_running() > 0u64 || !p.games.sessions.is_empty() || p.net.len() > 0u64 || p.jobs.has_work(p.svc.jobs)
+    p.svc.live.games.count_running() > 0u64 || p.net.len() > 0u64 || p.jobs.has_work(p.svc.jobs)
 }
 
 /// Whether nobody has used it for so long that it can close. With `at_once` that is no time at all, but
@@ -351,11 +351,10 @@ priv fn enqueue_host_background_job(
 /// Attempts to handle one framed daemon envelope or HTTP `POST /api/rpc` request directly on `OpenProject` for:
 /// 1. Background jobs (`background: true` on `scene.bake`, `fluid.bake`, `render.capture`, etc.)
 ///    over both `daemon.cli` and direct RPC envelopes (`enqueue_host_background_job`),
-/// 2. Extended Row #21 `runtime.*` live editing operations (`LiveHost.handle_op`),
-/// 3. `asset.import` via `ImportersAssetCooker` (`import_model_asset_host`), and
-/// 4. All 22 compiled plugins via full `AuthorCtx` host loop + kept materialization +
+/// 2. `asset.import` via `ImportersAssetCooker` (`import_model_asset_host`), and
+/// 3. All 22 compiled plugins via full `AuthorCtx` host loop + kept materialization +
 ///    Cinema FFmpeg delivery handoff + live `NetworkListenerHost` (`execute_plugin_with_network_host`).
-/// Also intercepts `daemon.cli` forwarded commands whose inner op requires `LiveHost` or `NetworkListenerHost`.
+/// Also intercepts `daemon.cli` forwarded commands whose inner op requires `NetworkListenerHost`.
 /// For HTTP `POST /api/rpc`, enforces `engine.refuse_web_request` (token + Host/Origin web guard) FIRST.
 priv fn OpenProject.try_answer_host_envelope(
     mut p: OpenProject,
@@ -412,7 +411,7 @@ priv fn OpenProject.try_answer_host_envelope(
         .Ok(pl) => move pl
         .Err(_) => return .None
     }
-    if daemon_browser_operation(p.svc, op_name, args_json) { return .None }
+    if browser_game_operation(p.svc, op_name, args_json) { return .None }
 
     let reply = ""
     if op_name == engine.DAEMON_CLI_OP {
@@ -424,7 +423,7 @@ priv fn OpenProject.try_answer_host_envelope(
         let cli_op = argv[0u64]
         if program_request(cli_op) { return .None }
         let cli_is_bg_op = cli_op != "build.create" && engine.JobKind.of_operation(cli_op) is .Some(_)
-        let wants_host = cli_op.starts_with("runtime.") || p.svc.plugins.commands.contains(cli_op) || cli_is_bg_op
+        let wants_host = p.svc.plugins.commands.contains(cli_op) || cli_is_bg_op
         if !wants_host { return .None }
         let cli_raw = match build_direct_args_json_checked(cli_op, argv.view_of()) {
             .Ok(pl) => pl
@@ -434,7 +433,7 @@ priv fn OpenProject.try_answer_host_envelope(
             .Ok(pl) => pl
             .Err(_) => return .None
         }
-        if daemon_browser_operation(p.svc, cli_op, cli_payload) { return .None }
+        if browser_game_operation(p.svc, cli_op, cli_payload) { return .None }
         let is_bg_req = false
         if cli_is_bg_op {
             if engine.parse_json_obj(cli_payload) is .Ok(av) {
@@ -445,9 +444,6 @@ priv fn OpenProject.try_answer_host_envelope(
             .Some(run_service_fluid(mut c, mut p.svc, bundle, cli_op, cli_payload))
         } else if is_bg_req {
             .Some(enqueue_host_background_job(mut p, cli_op, cli_payload))
-        } else if p.games.should_handle_op(p.svc, cli_op, cli_payload) {
-            read_named_builds(cli_payload, mut p.svc)
-            .Some(p.games.handle_op(mut p.svc, cli_op, cli_payload))
         } else if p.svc.plugins.commands.contains(cli_op) {
             read_named_builds(cli_payload, mut p.svc)
             .Some(execute_plugin_with_network_host(mut p.svc, mut p.net, bundle, cli_op, cli_payload))
@@ -479,9 +475,6 @@ priv fn OpenProject.try_answer_host_envelope(
             .Some(run_service_fluid(mut c, mut p.svc, bundle, op_name, args_json))
         } else if is_bg_req {
             .Some(enqueue_host_background_job(mut p, op_name, args_json))
-        } else if p.games.should_handle_op(p.svc, op_name, args_json) {
-            read_named_builds(trimmed, mut p.svc)
-            .Some(p.games.handle_op(mut p.svc, op_name, args_json))
         } else if op_name == "asset.import" {
             read_named_builds(trimmed, mut p.svc)
             .Some(import_model_asset_host(mut p.svc, args_json))

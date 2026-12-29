@@ -458,7 +458,7 @@ test "play_runtime: ShownScene live RunningScene interpolation and real UI overl
 // ---------------------------------------------------------------------------
 
 test "play_runtime: LiveSession executes real bell-yard .venom script with live input injection" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
         let session = LiveSession.new()
         let files_json = json_files_for_fixture("bell-yard", .None, .None)
         let started = session.answer("{\"id\":\"1\",\"op\":\"start\",\"revision\":\"r0\",\"files\":${files_json}}")
@@ -480,7 +480,7 @@ test "play_runtime: LiveSession executes real bell-yard .venom script with live 
 }
 
 test "play_runtime: LiveSession world query, live params, O(N) look/visibility swap, and rewind over edit" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
         let root = fixture_root("first-game")
         let raw_scene = std.sys.Fs.read_text("${root}/scenes/main.scene.json") catch { _ => "" }
         assert raw_scene.contains("\"crate\"")
@@ -643,5 +643,87 @@ test "desktop UI blocks pointer actions without an interactive accessibility ele
                 assert recorded.tick_of("primary") == level
             }
         }
+    }
+}
+
+/// The texts of a project folder as `start` and `change` take them.
+priv fn json_files_of(root: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let jb = world.JsonBuf.with_capacity(8192u64)
+    let mark = 123u8
+    for name in ["game.json", "scenes/main.scene.json", "scripts/game.venom"] {
+        let text = std.sys.Fs.read_text("${root}/${name}") catch { _ => "" }
+        assert !text.is_empty()
+        jb.push_byte(mark)
+        mark = 44u8
+        jb.push_key(name)
+        jb.push_str(text)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+test "play_runtime: LiveSession takes other scripts between two ticks, or leaves the game as it is" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
+        let script = std.sys.Fs.read_text("${fixture_root("bell-yard")}/scripts/game.venom") catch { _ => "" }
+        let quick = script.replace("charge += 1u64", "charge += 5u64")
+        assert quick != script
+        let session = LiveSession.new()
+        assert session.answer("{\"id\":\"1\",\"op\":\"start\",\"revision\":\"r0\",\"files\":${json_files_for_fixture("bell-yard", .None, .None)}}").contains("\"ok\":true")
+        assert session.answer("{\"id\":\"2\",\"op\":\"input\",\"controls\":{\"throw\":true}}").contains("\"ok\":true")
+        assert session.answer("{\"id\":\"3\",\"op\":\"step\",\"ticks\":10,\"parts\":[\"state\"]}").contains("\"charge\":10")
+        let before = session.digest()
+
+        let told = session.answer("{\"id\":\"4\",\"op\":\"change\",\"from\":\"r0\",\"to\":\"r1\",\"files\":${json_files_for_fixture("bell-yard", .Some(quick.clone()), .None)}}")
+        assert told.contains("\"ok\":true") && told.contains("\"unchanged\":false") && told.contains("\"steps\":[{\"kind\":\"programSwap\"}]")
+        std.test.assert_eq("a new script changes no state by itself", session.digest(), before)
+        assert session.answer("{\"id\":\"5\",\"op\":\"step\",\"ticks\":2,\"parts\":[\"state\"]}").contains("\"charge\":20")
+        let after = session.digest()
+
+        // A script without an entry cannot run, so nothing of the revision counts
+        let no = session.answer("{\"id\":\"6\",\"op\":\"change\",\"from\":\"r1\",\"to\":\"r2\",\"files\":${json_files_for_fixture("bell-yard", .Some("fn nothing() {}\n"), .None)}}")
+        assert no.contains("\"code\":\"incompatible_live_update\"") && no.contains("\"path\":\"scripts/game\"")
+        std.test.assert_eq("refused", session.digest(), after)
+        assert session.answer("{\"id\":\"7\",\"op\":\"look\"}").contains("\"revision\":\"r1\"")
+
+        // Each script plays its own ticks again. The change belongs to the tick that it came after
+        assert session.answer("{\"id\":\"8\",\"op\":\"seek\",\"tick\":9}").contains("\"revision\":\"r0\"")
+        assert session.answer("{\"id\":\"9\",\"op\":\"seek\",\"tick\":10}").contains("\"revision\":\"r1\"")
+        std.test.assert_eq("at the change", session.digest(), before)
+        assert session.answer("{\"id\":\"10\",\"op\":\"seek\",\"tick\":12}").contains("\"revision\":\"r1\"")
+        std.test.assert_eq("after the change", session.digest(), after)
+        session.close()
+    }
+}
+
+test "play_runtime: LiveSession plays a compiled script, changes it and goes back" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
+        let tmp = "${test_temp_dir()}/pe-test-live-session-typed"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        assert typed_live_fixture("${tmp}/a", "1i64") && typed_live_fixture("${tmp}/b", "7i64")
+        assert typed_live_fixture("${tmp}/bad", "invalid.no_such_function()")
+        let session = LiveSession.new()
+        defer { session.close() }
+        let started = session.answer("{\"id\":\"1\",\"op\":\"start\",\"revision\":\"a\",\"files\":${json_files_of("${tmp}/a")}}")
+        if !started.contains("\"ok\":true") { std.test.assert_eq("start", started, ""); return }
+        assert session.guests.len() == 1u64
+        let one = session.answer("{\"id\":\"2\",\"op\":\"step\",\"ticks\":3,\"parts\":[\"state\"]}")
+        assert one.contains("\"n\":3")
+        let before = session.digest()
+
+        let no = session.answer("{\"id\":\"3\",\"op\":\"change\",\"from\":\"a\",\"to\":\"bad\",\"files\":${json_files_of("${tmp}/bad")}}")
+        assert no.contains("\"ok\":false")
+        std.test.assert_eq("refused", session.digest(), before)
+
+        let told = session.answer("{\"id\":\"4\",\"op\":\"change\",\"from\":\"a\",\"to\":\"b\",\"files\":${json_files_of("${tmp}/b")}}")
+        assert told.contains("\"ok\":true") && told.contains("\"kind\":\"programSwap\"")
+        assert session.answer("{\"id\":\"5\",\"op\":\"step\",\"ticks\":1,\"parts\":[\"state\"]}").contains("\"n\":10")
+        let after = session.digest()
+
+        assert session.answer("{\"id\":\"6\",\"op\":\"seek\",\"tick\":3}").contains("\"ok\":true")
+        std.test.assert_eq("before the change", session.digest(), before)
+        assert session.answer("{\"id\":\"7\",\"op\":\"seek\",\"tick\":4}").contains("\"ok\":true")
+        std.test.assert_eq("after the change", session.digest(), after)
+        assert session.guests.len() == 1u64
     }
 }

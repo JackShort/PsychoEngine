@@ -134,19 +134,19 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
 /// Compiles and loads the new cdylib, starts a fresh run at tick 0 with fresh `Level`, and
 /// deterministically replays recorded inputs `0..target_tick` BEFORE touching live state.
 priv fn stage_dev_game_reload(
-    session: PlaySession,
+    live: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
     proj: world.Project,
-    root: str,
-    sealed: bool,
     source: str,
     link: pe_script.DevLink,
+    dev_game: Option<str>,
+    root: str,
+    sealed: bool,
 ) -> Result<(world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>, DesktopCompiledBridge), str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
-    let .Some(live) = session.run else { return .Err("No live game to reload") }
     let target_tick = live.state.tick
     let seed = live.state.seed
     let seat = live.state.player
-    let lib = desktop_library(proj, session.dev_game, root, sealed)?
+    let lib = desktop_library(proj, dev_game, root, sealed)?
     let next_mod = world.VenomScriptModule.for_script(source, proj.game.rules)
     next_mod.load_behaviors(proj, source)
     let fresh = match move world.Run.start_with(proj.clone_project(), source, move next_mod, pe_stock.DesktopPluginSet.new(), seed) {
@@ -192,40 +192,71 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     .Ok((move fresh, move cb))
 }
 
+/// Opens the compiled script of a run that has just been started, or the packages found for it in the
+/// project's folder `root`. A run of a stored revision has no folder, so only `PE_DEV_GAME` names some.
+/// A script that `world.VenomScriptModule` runs itself needs none, and gives an empty list.
+fn open_desktop_guest(
+    mut run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>, proj: world.Project,
+    dev_game: Option<str> = .None, root: str = "", sealed: bool = false,
+) -> Result<Vec<DesktopCompiledBridge>,str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let guests = Vec.new<DesktopCompiledBridge>()
+    if !desktop_project_uses_compiled_pe_frame(proj) && desktop_uses_dev_game(root, proj, dev_game, sealed)? is .None {
+        return .Ok(move guests)
+    }
+    let cb = DesktopCompiledBridge.open(proj, run.state.seed, run.plugins, run.state.play, dev_game, root, sealed)?
+    run.simulation = cb.simulation.clone()
+    if cb.module.recording_only() && pe_linked.publish_opening(mut run,cb.module) is .Err(why) {
+        cb.close()
+        return .Err(why)
+    }
+    guests.push(move cb)
+    .Ok(move guests)
+}
+
+/// One tick of a run, with its compiled script if it has one.
+fn step_desktop_run(
+    mut run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>, mut guests: Vec<DesktopCompiledBridge>,
+) -> Result<(),str> {
+    if guests.is_empty() { return run.step() }
+    step_desktop_compiled_tick(mut run,mut guests[0u64])
+}
+
 /// A reload takes ownership of the old program. Work on an independently
 /// opened worker instance of the live v1 image at the exact current save so in-place
 /// edits on disk never re-read overwritten v1 files and a failed reload leaves live intact.
 priv fn stage_native_reload(
-    live: PlaySession,
+    old_run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    guest: DesktopCompiledBridge,
     mut staged: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
     next: world.Project,
+    dev_link: Option<pe_script.DevLink>,
+    dev_game: Option<str>,
     root: str,
     sealed: bool,
-    dev_link: Option<pe_script.DevLink>,
 ) -> Result<DesktopCompiledBridge,str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
     let seed = staged.state.seed
-    let fresh = DesktopCompiledBridge.open(next,seed,staged.plugins,staged.state.play,live.dev_game,root,sealed)?
+    let fresh = DesktopCompiledBridge.open(next,seed,staged.plugins,staged.state.play,dev_game,root,sealed)?
     // The restart action must reset to this build's defaults, even if a
     // migration changes the state schema of the running session.
     let initial = fresh.initial_save.clone()
     fresh.close()
-    let .Some(old_run) = live.run else { return .Err("No live game to reload") }
     let .Some(old) = old_run.template() else { return .Err("No prior game source to reload") }
-    let old_prog = live.compiled[0u64].module.run.program.worker_program()?
+    let old_prog = guest.module.run.program.worker_program()?
     let old_methods = world.plugin_script_methods<pe_stock.DesktopPluginSet>(old_run.plugins)
     let copy_mod = world.CompiledProgramModule.start<DesktopProgram>(old, move old_prog, move old_methods, seed)?
     let copy = DesktopCompiledBridge {
-        simulation: live.compiled[0u64].simulation.clone()
+        simulation: guest.simulation.clone()
         module: move copy_mod
         initial_save: initial.clone()
-        last_save: live.compiled[0u64].last_save.clone()
+        last_save: guest.last_save.clone()
     }
-    if copy.module.restore_state_json(live.compiled[0u64].last_save) is .Err(e) {
+    if copy.module.restore_state_json(guest.last_save) is .Err(e) {
         copy.close()
         return .Err(e.message())
     }
-    let lib = match desktop_library(next, live.dev_game, root, sealed) {
+    let lib = match desktop_library(next, dev_game, root, sealed) {
         .Ok(program) => move program
         .Err(why) => { copy.close(); return .Err(why) }
     }
@@ -242,33 +273,49 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     .Ok(move copy)
 }
 
-priv fn stage_live_program(
-    session: PlaySession,
-    mut staged: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
-    target: LoadedLiveTarget,
-) -> Result<(Vec<DesktopCompiledBridge>, bool), str>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
-    let proj = target.reading.project
+/// Refuses a change that the running game cannot take between two ticks.
+priv fn same_script_runtime(guests: [DesktopCompiledBridge], compiled: bool) -> Result<(),str> {
     // Statically linked `PE_LINK_GAME` programs are baked into the player binary and cannot hot-reload.
-    if !session.compiled.is_empty() && session.compiled[0].module.run.program.is_built_in() {
+    if !guests.is_empty() && guests[0].module.run.program.is_built_in() {
         return .Err("restart_required: linked program changes require a rebuilt player")
     }
-    let dev_link = desktop_uses_dev_game(target.snap.path, proj, session.dev_game, target.snap.sealed)?
-    let compiled = desktop_project_uses_compiled_pe_frame(proj) || (dev_link is .Some(_))
     // Legacy JSON callbacks and pe.Frame have different owner, timer and
     // delivery queues. An ordinary state JSON cannot represent that change.
-    if compiled != !session.compiled.is_empty() {
+    if compiled != !guests.is_empty() {
         return .Err("restart_required: incompatible game script runtimes")
     }
-    let source = session_load_script_source(target.snap.path,target.snap.build,proj)
+    .Ok(())
+}
+
+/// Whether the state of a game is no text that another program could read. New code then plays the
+/// recorded inputs again from the start.
+priv fn takes_code_by_replay(guests: [DesktopCompiledBridge], dev_link: Option<pe_script.DevLink>) -> bool {
+    if !guests.is_empty() && guests[0].module.recording_only() { return true }
+    match dev_link { .Some(link) => link.state_mode == .Recorded, .None => false }
+}
+
+/// Puts the scripts of `proj` into `staged`, a copy of `live` that nobody plays yet.
+/// `source` is its rules script. `live` and its guests stay as they are.
+priv fn stage_live_program(
+    live: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    guests: [DesktopCompiledBridge],
+    mut staged: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    proj: world.Project,
+    source: str,
+    dev_link: Option<pe_script.DevLink>,
+    dev_game: Option<str> = .None,
+    root: str = "",
+    sealed: bool = false,
+) -> Result<Vec<DesktopCompiledBridge>,str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let compiled = desktop_project_uses_compiled_pe_frame(proj) || (dev_link is .Some(_))
+    same_script_runtime(guests, compiled)?
+    // `stage_dev_game_reload` does that for a player that watches the project's folder.
+    if takes_code_by_replay(guests, dev_link) {
+        return .Err("restart_required: a game with a private state takes new code only from its start")
+    }
     if source.trim().is_empty() && !proj.game.rules.is_empty() && (dev_link is .None) {
         return .Err("Missing rules script '${proj.game.rules}'")
-    }
-    let was_recorded = !session.compiled.is_empty() && session.compiled[0u64].module.recording_only()
-    if dev_link is .Some(link) && (link.state_mode == .Recorded || was_recorded) {
-        let (replayed, cb) = stage_dev_game_reload(session, proj, target.snap.path, target.snap.sealed, source, link)?
-        staged = move replayed
-        return .Ok(([move cb], true))
     }
     let next = world.VenomScriptModule.for_script(source,proj.game.rules)
     next.load_behaviors(proj,source)
@@ -280,7 +327,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
         world.gameplay_identity(proj.simulation_identity(), next)
     }
     if compiled {
-        let cb = stage_native_reload(session,mut staged,proj,target.snap.path,target.snap.sealed,dev_link)?
+        let cb = stage_native_reload(live,guests[0],mut staged,proj,dev_link,dev_game,root,sealed)?
         match cb.module.saved_world_state() {
             .Ok(ws) => state = move ws
             .Err(why) => { cb.close(); return .Err(why) }
@@ -312,7 +359,38 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     let sb: [u8] = source
     staged.script_code = Vec.new<u8>()
     staged.script_code.push_bytes(sb)
-    .Ok((move native, false))
+    .Ok(move native)
+}
+
+/// A copy of a running world, at the same tick, to try a change on.
+fn stage_desktop_run(
+    live: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+) -> Result<world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,str> {
+    let staged = live.fork_empty()?
+    staged.state = live.state.clone_state()
+    staged.plugins = world.PluginSet.duplicate(live.plugins)
+    staged.module = live.module.clone_module()
+    .Ok(move staged)
+}
+
+/// Takes a staged world over between two ticks. The inputs, the horizon and
+/// the history of the running one stay.
+fn adopt_desktop_run(
+    mut live: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    move staged: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    program: bool,
+) {
+    live.state = move staged.state
+    live.plugins = move staged.plugins
+    live.walk = move staged.walk
+    live.module = move staged.module
+    live.template = move staged.template
+    live.cache.clear()
+    if program {
+        live.script_code = move staged.script_code
+        live.simulation = move staged.simulation
+        live.paused_error = .None
+    }
 }
 
 /// Stage a scene and program against independent world/plugin state. A
@@ -334,10 +412,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     let candidate: Option<world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>> = .None
     if scene || program {
         let .Some(live) = session.run else { return .Err("No active game run to swap") }
-        let staged = live.fork_empty()?
-        staged.state = live.state.clone_state()
-        staged.plugins = world.PluginSet.duplicate(live.plugins)
-        staged.module = live.module.clone_module()
+        let staged = stage_desktop_run(live)?
         if scene {
             match staged.swap_scene(target.reading.project,mode) {
                 .Ok(ops) => baked = move ops
@@ -345,11 +420,32 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
             }
         }
         if program {
-            match stage_live_program(session,mut staged,target) {
-                .Ok((cb, did_rebuild)) => {
-                    native = move cb
-                    rebuilt_run = did_rebuild
+            let proj = target.reading.project
+            let source = session_load_script_source(target.snap.path,target.snap.build,proj)
+            let root = target.snap.path
+            let sealed = target.snap.sealed
+            let dev_link = match desktop_uses_dev_game(root,proj,session.dev_game,sealed) {
+                .Ok(found) => move found
+                .Err(why) => return .Err("Live program swap failed: ${why}")
+            }
+            let guests = session.compiled.view_of()
+            let replays = takes_code_by_replay(guests,dev_link)
+            let swapped: Result<Vec<DesktopCompiledBridge>,str> = match dev_link {
+                .Some(link) if replays => {
+                    if same_script_runtime(guests,true) is .Err(why) { return .Err("Live program swap failed: ${why}") }
+                    match stage_dev_game_reload(live,proj,source,link,session.dev_game,root,sealed) {
+                        .Ok((replayed,cb)) => {
+                            staged = move replayed
+                            rebuilt_run = true
+                            .Ok([move cb])
+                        }
+                        .Err(why) => .Err(move why)
+                    }
                 }
+                _ => stage_live_program(live,guests,mut staged,proj,source,dev_link,session.dev_game,root,sealed)
+            }
+            match move swapped {
+                .Ok(cb) => native = move cb
                 .Err(why) => return .Err("Live program swap failed: ${why}")
             }
         }
@@ -386,34 +482,22 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     }
 
     if move candidate is .Some(staged) && session.run.take() is .Some(live) {
-        if program && rebuilt_run {
+        if rebuilt_run {
+            // The replay has the inputs of the running game already
             staged.paused_error = .None
+            session.log.told = staged.events.len()
+            live = move staged
+        } else {
+            adopt_desktop_run(mut live,move staged,program)
+        }
+        if program {
             session.fault = ""
             session.leave_opening()
             session.archive_guest()
             session.compiled = move native
-            session.log.told = staged.events.len()
-            session.ticks.forget(mut session.compiled)
-            session.run = .Some(move staged)
-        } else {
-            live.state = move staged.state
-            live.plugins = move staged.plugins
-            live.walk = move staged.walk
-            live.module = move staged.module
-            live.template = move staged.template
-            live.cache.clear()
-            if program {
-                live.script_code = move staged.script_code
-                live.simulation = move staged.simulation
-                live.paused_error = .None
-                session.fault = ""
-                session.leave_opening()
-                session.archive_guest()
-                session.compiled = move native
-            }
-            session.ticks.forget(mut session.compiled)
-            session.run = .Some(move live)
         }
+        session.ticks.forget(mut session.compiled)
+        session.run = .Some(move live)
     }
     if graphics { session.live_scene = move picture }
     if graphics || ui {

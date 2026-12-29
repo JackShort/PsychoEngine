@@ -22,21 +22,13 @@ pub fn PlayedProject.of_playable(p: Project) -> PlayedProject {
 /// `game.play.audio` graphs, stock `pluginConfigs`, and real Pure-Venom rules/behavior scripts)
 /// while still refusing genuinely broken, entryless, always-failing, or non-Venom scripts.
 pub fn PlayedProject.start(p: PlayedProject, seed: Option<u32>) -> Result<world.Run<world.StillModule, world.NoPlugins>, Vec<world.Issue>> {
-    let stops = pe_project.playable_issues(p.reading)
+    let stops = pe_project.game_stops(p.reading)
+    if !stops.is_empty() { return .Err(move stops) }
     let rules_id = p.reading.project.game.rules.clone()
     let script = match p.reading.project.scripts.get_view(rules_id) {
         .Some(text) => text.to_owned()
         .None => ""
     }
-    if stops.is_empty() && !script.is_empty() && !pe_project.keeps_its_state(script) {
-        if rules_script_must_refuse(script) {
-            stops.push(world.Issue {
-                path: "scripts/${rules_id}"
-                message: "this version can only play a script that gives its state back as it is"
-            })
-        }
-    }
-    if !stops.is_empty() { return .Err(move stops) }
     let from = match seed { .Some(s) => s, .None => p.reading.project.game.seed }
     let ground = match p.reading.project.ground_for_level("") {
         .Ok(terrain) => move terrain
@@ -69,59 +61,6 @@ pub fn PlayedProject.start(p: PlayedProject, seed: Option<u32>) -> Result<world.
     .Ok(move run)
 }
 
-
-priv fn rules_script_must_refuse(script: str) -> bool {
-    let body = extract_rules_step_body(script).trim()
-    if body.is_empty() { return false }
-    let always_err = body.starts_with(".Err(") || (script.contains("Result<") && !body.contains(".Ok("))
-    if always_err { return true }
-    is_lone_script(script) && (body.contains("{\"result\":{}") || body.contains("{\\\"result\\\":{}"))
-}
-
-priv fn extract_rules_step_body(src: str) -> str {
-    let lines = src.split("\n")
-    let cleaned = std.bytes.Bytes.with_capacity(src.len())
-    for i in 0u64..lines.len() {
-        cleaned.push_str(strip_venom_line_comment(lines[i]))
-        cleaned.push_byte(10u8)
-    }
-    let text = cleaned.into_str_lossy()
-    let b: [u8] = text
-    let n = b.len()
-    let idx: Option<u64> = match find_bytes_substr(b, "pub fn step(", 0u64) {
-        .Some(p) => .Some(p)
-        .None => find_bytes_substr(b, "pub fn run(", 0u64)
-    }
-    let .Some(start) = idx else { return "" }
-    let brace = start
-    while brace < n && b[brace] != 123u8 { brace += 1u64 }
-    if brace >= n { return "" }
-    let .Some(end) = matching_brace_delim(b, brace) else { return "" }
-    std.text.from_utf8_lossy(b[(brace + 1u64)..end])
-}
-
-priv fn strip_venom_line_comment(line: str) -> str {
-    let b: [u8] = line
-    let in_str = false
-    let esc = false
-    let i: u64 = 0u64
-    while i < b.len() {
-        let c = b[i]
-        if in_str {
-            if esc { esc = false }
-            else if c == 92u8 { esc = true }
-            else if c == 34u8 { in_str = false }
-        } else {
-            if c == 34u8 { in_str = true }
-            else if c == 47u8 && i + 1u64 < b.len() && b[i + 1u64] == 47u8 {
-                return std.text.from_utf8_lossy(b[0u64..i])
-            }
-        }
-        i += 1u64
-    }
-    line.clone()
-}
-
 fn find_bytes_substr(hay: [u8], needle: str, from: u64) -> Option<u64> {
     let nb: [u8] = needle
     let nlen = nb.len()
@@ -134,31 +73,6 @@ fn find_bytes_substr(hay: [u8], needle: str, from: u64) -> Option<u64> {
             if hay[i + j] != nb[j] { ok = false; break }
         }
         if ok { return .Some(i) }
-    }
-    .None
-}
-
-priv fn matching_brace_delim(b: [u8], open_idx: u64) -> Option<u64> {
-    let depth: u64 = 0u64
-    let in_str = false
-    let esc = false
-    let i = open_idx
-    while i < b.len() {
-        let c = b[i]
-        if in_str {
-            if esc { esc = false }
-            else if c == 92u8 { esc = true }
-            else if c == 34u8 { in_str = false }
-        } else {
-            if c == 34u8 { in_str = true }
-            else if c == 123u8 { depth += 1u64 }
-            else if c == 125u8 {
-                if depth == 0u64 { return .None }
-                depth -= 1u64
-                if depth == 0u64 { return .Some(i) }
-            }
-        }
-        i += 1u64
     }
     .None
 }

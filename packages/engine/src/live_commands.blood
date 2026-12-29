@@ -2,7 +2,8 @@
 /// `apply`, `detach` and `close`. They answer in the shape of `main`, with less in it.
 ///
 /// `main` changes a game from one build to another. Here a player takes the texts of a revision, so
-/// `revision` and `fromRevision` stand for `build` and `fromBuild`, and nothing is built.
+/// `revision` and `fromRevision` stand for `build` and `fromBuild`, and nothing is built. A game that
+/// runs a build is one in the browser, and those never come here (`browser_game_operation`).
 ///
 /// Their request keys are kept with the games and not in the database. A game ends with its service,
 /// so an answer from before would tell of one that is gone.
@@ -35,6 +36,11 @@ priv fn EngineService.open_game(mut svc: EngineService, args: std.json.Value, ar
     for wish in ["editable", "visible"] {
         if j_opt_bool(args, wish, false) {
             return .Err(EngineFault.new("invalid_request", "this version shows no window of a running game. Leave out '${wish}'"))
+        }
+    }
+    for wish in ["build", "profile", "width", "height", "idleMs"] {
+        if told_arg(args, wish) {
+            return .Err(EngineFault.new("invalid_request", "'${wish}' only counts for a game in the browser. Leave it out, or name a build of this project"))
         }
     }
     let now = std.perf.now_ns()
@@ -71,6 +77,11 @@ priv fn EngineService.open_game(mut svc: EngineService, args: std.json.Value, ar
     let at = svc.live.games.add_game(seed_of_ids, sid, revision, j_opt_bool(args, "controls", false), key, request, move message, now)
     let id = svc.live.games.games[at].id.clone()
     .Err(svc.live.games.wait_for(id, true, now))
+}
+
+/// Whether the request gives this argument a value.
+priv fn told_arg(args: std.json.Value, name: str) -> bool {
+    args.get_view(name) is .Some(given) && !(given is .Null)
 }
 
 /// `"files":{...}` of a revision, as a player takes them.
@@ -153,8 +164,10 @@ priv fn EngineService.query_game(mut svc: EngineService, args: std.json.Value, s
 /// Compares two revisions as a player does and starts the new one for a moment. No game is asked, so
 /// none is held up.
 priv fn EngineService.plan_change(svc: EngineService, args: std.json.Value, revision: str) -> Result<str, EngineFault> {
-    let from = j_req_str(args, "fromRevision")?
-    let mode = pose_mode_in(args)?
+    let .Some(from) = j_opt_str(args, "fromRevision") else {
+        return .Err(EngineFault.new("missing_argument", "runtime.preflight needs fromRevision and revision for a game in the desktop player, or fromBuild and build for one in the browser"))
+    }
+    let mode = desktop_change_in(args)?
     let runs = svc.played_at(from)?
     let next = svc.played_at(revision)?
     let change = pe_project.SceneChange.between(runs.reading.project, next.reading, mode)
@@ -162,7 +175,7 @@ priv fn EngineService.plan_change(svc: EngineService, args: std.json.Value, revi
     for i in 0u64..change.stops.len() {
         stops.push(world.Issue { path: change.stops[i].path.clone(), message: change.stops[i].message.clone() })
     }
-    if stops.is_empty() && !change.is_empty {
+    if stops.is_empty() && (!change.is_empty || change.program_changed) {
         match move next.start(.None) {
             .Ok(_) => {}
             .Err(more) => { stops = move more }
@@ -187,7 +200,17 @@ priv fn EngineService.plan_change(svc: EngineService, args: std.json.Value, revi
     .Ok(jb.into_str())
 }
 
-priv fn pose_mode_in(args: std.json.Value) -> Result<world.PoseMode, EngineFault> {
+/// The pose mode of a change. Refuses what only a game in the browser can do.
+priv fn desktop_change_in(args: std.json.Value) -> Result<world.PoseMode, EngineFault> {
+    if told_arg(args, "build") || told_arg(args, "fromBuild") {
+        return .Err(EngineFault.new("invalid_request", "A game in the desktop player runs a revision and no build. Name revision and fromRevision"))
+    }
+    if j_opt_bool(args, "preview", false) || told_arg(args, "params") || told_arg(args, "clearPreview") {
+        return .Err(EngineFault.new("invalid_request", "this version changes no parameters of a running game. Leave out 'params', 'preview' and 'clearPreview'"))
+    }
+    if j_opt_bool(args, "keepCollider", false) {
+        return .Err(EngineFault.new("invalid_request", "'keepCollider' only counts for a game in the browser. Leave it out"))
+    }
     let name = j_opt_str(args, "poseMode") ?? ""
     match pe_project.pose_mode_named(name) {
         .Some(mode) => .Ok(mode)
@@ -200,10 +223,7 @@ priv fn pose_mode_in(args: std.json.Value) -> Result<world.PoseMode, EngineFault
 priv fn EngineService.change_game(mut svc: EngineService, args: std.json.Value, args_json: str, sid: str, revision: str) -> Result<str, EngineFault> {
     let key = extract_request_key(args)?
     let request = request_hash(args_json)
-    let _ = pose_mode_in(args)?
-    if j_opt_bool(args, "preview", false) || (args.get_view("params") is .Some(_)) {
-        return .Err(EngineFault.new("invalid_request", "this version changes no parameters of a running game. Leave out 'params' and 'preview'"))
-    }
+    let _ = desktop_change_in(args)?
     let place = svc.live.games.place_of_attachment(args, sid)?
     let watch = svc.live.games.attachments[place].id.clone()
     let game = svc.live.games.attachments[place].game.clone()
