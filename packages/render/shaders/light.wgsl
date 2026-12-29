@@ -6,6 +6,8 @@
 // The near and far cascades as layers 0 and 1 (sun_pair.rs). Plugins read
 // them as oe_shadow_a and oe_shadow_b, which native passes leave unbound.
 @group(0) @binding(39) var sun_pair:texture_depth_2d_array;
+const SHADE_MEGA_LIGHTS:u32=1u<<28u;
+/*OE_VSM_BINDINGS*/
 struct Probe {
    // Exact FP32 world position in .xyz; .w bit-packs:
    // bit 0 = valid, bits 1..10 = probe_enclosed, bits 11..19 = the frame it was
@@ -57,8 +59,9 @@ struct Incident{
 // plain shadow comparison, for probe updates. A rectangle or tube returns
 // the direction and radiance that reproduce its irradiance.
 fn lamp_sample_at(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32,floor_irrad:f32)->Incident{
-    let light=lights[index];
     var result:Incident;
+    if ((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&((mode&24u)==0u){return result;}
+    let light=lights[index];
     if light.color_watts.w<=0.{return result;}
     let d=light.pos_radius.xyz-p;let dd=dot(d,d);
     let r2=sq(light.pos_radius.w);
@@ -140,6 +143,7 @@ fn ris_pair(px:vec2f,frame:u32,salt:u32)->vec2f{
 // loop while keeping exact area/profile shading in `lamp_sample_at` for the
 // selected reservoirs (100% unbiased).
 fn lamp_unshadowed_weight(index:u32,p:vec3f,n:vec3f)->f32{
+    if (f.shading.x&SHADE_MEGA_LIGHTS)!=0u{return 0.;}
     let light=lights[index];
     if light.color_watts.w<=0.{return 0.;}
     let d=light.pos_radius.xyz-p;let dd=dot(d,d);
@@ -364,6 +368,7 @@ fn umbra(p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{return umbra_on(p,n,n,wide,px)
 // The same for a surface whose normal `n` holds a relief that its own plane,
 // with the normal `plane`, does not have.
 fn umbra_on(p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f)->f32{
+   /*OE_VSM_UMBRA*/
    let count=f.cascade.x;
    var lit=0.;var share=1.;
    var i=SUN_DETAIL;var edge=1.;

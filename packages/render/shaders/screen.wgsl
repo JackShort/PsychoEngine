@@ -40,6 +40,12 @@ struct SSRProbe { pos:vec4u, sh0:vec4u, sh1:vec4u, vis:vec4u }
 // What the transparent pass drew over the opaque scene: its mean distance
 // times the share of the pixel it hides, and that share.
 @group(1) @binding(2) var veil_map:texture_2d<f32>;
+// W12-WIRE-1 opt-in live MegaLights direct radiance + ReSTIR GI/PT indirect radiance
+// textures and compose control uniform (`compose_lit_w12` ONLY — `compose_lit` keeps
+// its exact 3-entry `@group(1)` layout for `target_pass.blood` and all existing callers).
+@group(1) @binding(3) var w12_megalights_tex:texture_2d<f32>;
+@group(1) @binding(4) var w12_restir_gi_tex:texture_2d<f32>;
+@group(1) @binding(5) var<uniform> w12_compose_u:vec4f;
 var<workgroup> hist_local:array<atomic<u32>,64>;
 var<workgroup> hist_bins:array<u32,64>;
 var<workgroup> tile_vel:array<vec4f,256>;
@@ -841,6 +847,70 @@ fn compose_atmosphere(c_in:vec3f,uv:vec2f,ray:vec3f,d:f32,solid:bool,px_pos:vec2
       c=compose_solid(c,opaque.a,uv,ipx,p,ray,d,z,v.pos.xy,112.,1.-sat(veil.y));
    }
    return compose_atmosphere(c,uv,ray,d,solid,v.pos.xy,veil);
+}
+// W12-WIRE-1 Live Lighting & GI Composite entry point: consumes MegaLights resolved surface
+// radiance (`w12_megalights_tex`), ReSTIR GI/PT resolved indirect bounce (`w12_restir_gi_tex`),
+// and MegaLights volumetric froxel scattering (`integrated_medium` via `w12_compose_u.z > 0.5`).
+fn air_before_w12(c:vec3f,uv:vec2f,ray:vec3f,d:f32,px_pos:vec2f,force_medium:bool)->vec3f{
+   if f.air_counts.w!=0u||force_medium{return resolve_medium(c,uv,d);}
+   if f.air_counts.x>0u{return integrate_air(c,ray,d,px_pos);}
+   return c;
+}
+fn compose_atmosphere_w12(c_in:vec3f,uv:vec2f,ray:vec3f,d:f32,solid:bool,px_pos:vec2f,veil:vec2f,force_medium:bool)->vec4f{
+   var c=c_in;
+   let hidden=sat(veil.y);
+   let veil_d=select(d,min(d,veil.x/veil.y),hidden>.002);
+   if f.storm.y>0. && !solid {
+      c+=vec3f(.41,.69,1.31)*f.storm.y*(1.-hidden);
+   }
+   if f.cloud_ctrl.x!=0u{
+      let cl_s=sample_clouds_bilateral(uv,solid,d);
+      let cl=cl_s.color;
+      let bg_c=c*cl.a+cl.rgb;
+      if hidden>.002{
+         let cl_v=cloud_layer_to(cl,cl_s.log_depth,f.eye.xyz,ray,near_along(ray),d,solid,veil_d);
+         c=mix(bg_c,c*cl_v.a+cl_v.rgb,hidden);
+      }else{
+         c=bg_c;
+      }
+   }
+   let shaft_mu=dot(ray,f.sun.xyz);
+   if shaft_mu>.42{c+=shafts(uv)*smoothstep(.42,.65,shaft_mu);}
+   let lit=c;
+   c=air_before_w12(lit,uv,ray,d,px_pos,force_medium);
+   if hidden>.002{c=mix(c,air_before_w12(lit,uv,ray,veil_d,px_pos,force_medium),hidden);}
+   return vec4f(max(vec3f(0.),c),d);
+}
+@fragment fn compose_lit_w12(v:Quad)->@location(0) vec4f{
+   let uv=v.uv;
+   let ipx=vec2i(v.pos.xy);
+   let z=textureLoad(depth_map,ipx,0);
+   let direction=camera_ray(uv)*camera_axial(z);
+   let p=f.eye.xyz+direction;
+   let d=max(.001,length(direction));
+   let ray=direction/d;
+   let opaque=textureLoad(image,ipx,0);
+   var c=max(opaque.rgb,vec3f(0.));
+   if f.settings.z!=0u{return vec4f(c,d);}
+   let veil=textureLoad(veil_map,ipx,0).xy;
+   let seen=1.-sat(veil.y);
+   let solid=z>0.;
+   if solid{
+      c=compose_solid(c,opaque.a,uv,ipx,p,ray,d,z,v.pos.xy,112.,seen);
+      if w12_compose_u.x>0.{
+         let ml=max(textureSampleLevel(w12_megalights_tex,interpolate_color,uv,0.).rgb,vec3f(0.));
+         c+=ml*(w12_compose_u.x*seen);
+      }
+      if w12_compose_u.y>0.{
+         let gi=max(textureSampleLevel(w12_restir_gi_tex,interpolate_color,uv,0.).rgb,vec3f(0.));
+         let ind=unpack_indirect_gbuf(load_indirect_gbuf(ipx));
+         if ind.valid&&w12_compose_u.w>.5{
+            c=max(vec3f(0.),c-ind.gi_fwd*ind.diffuse_tint*(w12_compose_u.w*seen));
+         }
+         c+=gi*(w12_compose_u.y*seen);
+      }
+   }
+   return compose_atmosphere_w12(c,uv,ray,d,solid,v.pos.xy,veil,w12_compose_u.z>.5);
 }
 fn rgb_to_ycocg(c:vec3f)->vec3f{
     return vec3f(.25*c.r+.5*c.g+.25*c.b, .5*c.r-.5*c.b, -.25*c.r+.5*c.g-.25*c.b);

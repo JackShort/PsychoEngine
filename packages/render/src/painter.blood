@@ -40,11 +40,18 @@ pub struct PainterOptions {
 
 /// Applies opt-in realism modes from `world.Environment` onto `PainterOptions`.
 pub fn PainterOptions.with_environment(o: PainterOptions, env: world.Environment) -> PainterOptions {
+    let base_t = o.toggles
+    let next_t = RenderToggles {
+        vsm: env.shadow_mode == .Vsm || base_t.vsm
+        mega_lights: env.mega_lights || base_t.mega_lights
+        ..base_t
+    }
     PainterOptions {
         sky_model: env.sky_model
         shadow_mode: env.shadow_mode
         mega_lights: env.mega_lights
         upscaler: env.upscaler
+        toggles: next_t
         ..o
     }
 }
@@ -190,12 +197,26 @@ pub struct Painter {
     shadow_mode: world.ShadowMode = .Csm
     vsm_config_override: Option<VsmQualityConfig> = .None
     vsm: Option<VsmLiveStage> = .None
+    vsm_forward_bound: bool = false
     last_vsm_used: bool = false
     /// W9-B1 opt-in MegaLights ReSTIR DI/GRIS (`UE6-T2-H`) — `.None` by default (0 extra GPU bytes).
     mega_lights_enabled: bool = false
     mega_lights: Option<MegaLightsLiveStage> = .None
     last_mega_lights_used: bool = false
+    last_mega_fog_used: bool = false
     prev_lens: Option<Lens> = .None
+    /// W12-WIRE-1 opt-in live MegaLights + ReSTIR GI/PT compose & froxel fog integration (0 bytes when dormant).
+    w12_compose_pipe: Option<pe_gpu_abi.RenderPipeline> = .None
+    w12_compose_g0: Option<[pe_gpu_abi.BindGroup; 2]> = .None
+    w12_compose_g1: Option<pe_gpu_abi.BindGroup> = .None
+    w12_compose_u: Option<pe_gpu_abi.Buffer> = .None
+    w12_compose_bound_ids: [u32; 5] = [0u32; 5]
+    mega_fog_pipe: Option<pe_gpu_abi.ComputePipeline> = .None
+    mega_fog_g0: Option<[pe_gpu_abi.BindGroup; 2]> = .None
+    mega_fog_g1: Option<pe_gpu_abi.BindGroup> = .None
+    mega_fog_dims_buf: Option<pe_gpu_abi.Buffer> = .None
+    mega_fog_params_buf: Option<pe_gpu_abi.Buffer> = .None
+    mega_fog_bound_buf_id: u32 = 0u32
     /// W9-B1 opt-in live Apple MetalFX / native upscaler (`UE6-T2-I`) — inactive by default (0 extra GPU bytes).
     upscaler_mode: world.UpscalerMode = .Tsr
     upscaler: LiveUpscaler = LiveUpscaler.new(.Tsr)
@@ -501,9 +522,21 @@ pub fn Painter.over(
     let noise = grain(mut k)?
     let exposure = k.buffer(.Rest, "exposure", 272u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
 
+    let eff_shadow_mode: world.ShadowMode = if options.shadow_mode == .Vsm || options.toggles.vsm { .Vsm } else { .Csm }
+    let eff_mega_lights = options.mega_lights || options.toggles.mega_lights
+    let init_vsm: Option<VsmLiveStage> = if eff_shadow_mode == .Vsm {
+        .Some(VsmLiveStage.create(mut k, p.tier, canvas.depth)?)
+    } else {
+        .None
+    }
+    let vsm_forward_bound = init_vsm is .Some(_)
+
     let of = ForwardText { detail: wear.has_finer(), tiles: signals.feedback, pictures: !p.targets.is_empty() }
     let lighting = if graph is .Some(_) { lit_host(of, signals, graph)? } else { signals.link(forward_text(of)?)? }
-    let linked = signals.specialize_linked(linked_text(lighting, TextOptions { lighting: true })?)
+    let linked = specialize_forward_vsm(
+        signals.specialize_linked(linked_text(lighting, TextOptions { lighting: true })?),
+        vsm_forward_bound,
+    )
     let module = k.dev.create_shader_module("visual and forward", linked)?
     let screen = k.dev.create_shader_module("image formation", post_process_shader_wgsl(options.half_floats)?)?
     let reads: Vec<pe_gpu_abi.BindGroupEntry> = [
@@ -517,6 +550,13 @@ pub fn Painter.over(
     if atlas is .Some(a) { a.entries(mut reads) }
     wear.entries(signals.feedback, mut reads)
     if probes is .Some(b) { reads.push(whole(63u32,b)) }
+    if init_vsm is .Some(vs) {
+        reads.push(whole(64u32, vs.params_buf()))
+        reads.push(whole(65u32, vs.clipmaps_buf()))
+        reads.push(whole(66u32, vs.page_table_view()))
+        reads.push(view(67u32, vs.physical_pool_view()))
+        reads.push(sampler(68u32, vs.shadow_sampler()))
+    }
     let worn = worn_of(reads.view_of())
     let opening_absent = opening_forward_absent(p, options)
     if !options.toggles.lamps { opening_absent |= FWD_ABSENT_LAMPS | FWD_ABSENT_LAMP_SHAPES | FWD_ABSENT_LOCAL_DEPTH }
@@ -626,8 +666,10 @@ pub fn Painter.over(
         present_to_swapchain: false, surface_white: 0.0f32, last_shown_turn: 0u64, hdr_reader_pipe: .None, hdr_read_leases: []
         opening_resources: move opening_resources
         sky_model: options.sky_model
-        shadow_mode: options.shadow_mode
-        mega_lights_enabled: options.mega_lights
+        shadow_mode: eff_shadow_mode
+        vsm: move init_vsm
+        vsm_forward_bound
+        mega_lights_enabled: eff_mega_lights
         upscaler_mode: options.upscaler
         upscaler: LiveUpscaler.new(options.upscaler)
     }
@@ -746,11 +788,21 @@ fn Painter.draw_deformed(
     if !secondary {
         t.last_vsm_used = false
         t.last_mega_lights_used = false
+        t.last_mega_fog_used = false
         t.last_upscaler_used = false
+        let want_vsm_fwd = t.shadow_mode == .Vsm && !ids && !how.unseen
+        if want_vsm_fwd != t.vsm_forward_bound {
+            t.sync_vsm_forward_bindings(mut k, p.tier, want_vsm_fwd)?
+        }
     }
     t.follow_textures(mut k)?
     let glossy = !secondary && !(t.glossy is .None) && q.occlusion_range[3u64] > 0.0f32 && p.debug == 0u32
     t.enter_quality(mut f, q, glossy)
+    if !secondary && !ids && !how.unseen && toggles.lamps && t.mega_lights_enabled {
+        // Gate legacy forward clustered direct lamps & legacy fog lamps (`SHADE_MEGA_LIGHTS = 1 << 28`)
+        // so MegaLights is the sole direct-lamp shade path (zero double-shading; DDGI probes stay lit).
+        f.word(OFF_FRAME_SHADING, frame_word_at(f, OFF_FRAME_SHADING) | (1u32 << 28u32))
+    }
     if !p.tier.lens_effects() { p.tier.without_lens(mut f) }
     let ask = sun_ask(p, q, t.count, fresh)
     ask.offline = q.offline
@@ -1029,7 +1081,8 @@ fn Painter.draw_deformed(
     // Stage 2: PreShadow
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.PreShadow.ordinal()
     on_stage(.PreShadow, t.make_stage_ctx(.PreShadow, t.canvas.painted, t.canvas.color, t.drawn, turn), mut e, mut k.dev)
-    if !follower { draw_shadows(mut t.light, t.casters, t.scenery, t.crowd, t.scene.view_of(), t.extras.far_field, state.wind, mut e) }
+    let skip_csm_sun = !secondary && !ids && !how.unseen && t.shadow_mode == .Vsm
+    if !follower { draw_shadows(mut t.light, t.casters, t.scenery, t.crowd, t.scene.view_of(), t.extras.far_field, state.wind, mut e, skip_csm_sun) }
     if !follower { t.journal.shadows(t.light) }
     if !follower && !secondary && !ids && !how.unseen && t.shadow_mode == .Vsm {
         let vsm_leases = k.dev.leases.live_count().to_i64()
@@ -1077,9 +1130,6 @@ fn Painter.draw_deformed(
         t.lit = t.lit.saturating_add(1u32)
         return k.submit(e)?
     }
-    if !secondary && !ids {
-        t.record_w10_restir_gi_pt(mut k, mut e, p, fresh)?
-    }
     if moves && !ids { t.scene[0u64].light_surfaces(mut e, t.canvas.depth) }
     if !secondary {
         if toggles.fog {
@@ -1097,10 +1147,15 @@ fn Painter.draw_deformed(
     if !secondary && !ids && !how.unseen && toggles.lamps && t.mega_lights_enabled {
         let ml_leases = k.dev.leases.live_count().to_i64()
         let ml_disp = e.stream.compute_dispatches
-        t.record_mega_lights_stage(mut k, mut e, p, lamp_rows.view_of(), fresh)?
+        t.record_mega_lights_stage(mut k, mut e, p, f, turn, lamp_rows.view_of(), fresh)?
         t.extras.spine.record_executed(.DirectLight, "megalights_restir_di", "game.json", "mega_lights", true, k.dev.leases.live_count().to_i64() - ml_leases, std.u32.saturating_sub(e.stream.compute_dispatches, ml_disp), 0u32)
     } else if !secondary {
         t.extras.spine.record_skipped(.DirectLight, "megalights_restir_di", if !t.mega_lights_enabled { "toggle_off" } else if !toggles.lamps { "lamps_off" } else { "gated" }, "game.json", "mega_lights", t.mega_lights_enabled && toggles.lamps)
+    }
+    // W12-WIRE-1: Run ReSTIR GI/PT right AFTER forward shading so live `canvas.depth`,
+    // world normals, and `indirect_gbuf` (true unlit surface albedo) are fully populated!
+    if !secondary && !ids {
+        t.record_w10_restir_gi_pt(mut k, mut e, p, fresh)?
     }
     if !q.offline && !secondary && t.feedback_view is .Some(fb) {
         if t.wear.has_tiles() { t.wear.tiles.encode(mut k, mut e, fb, t.drawn)? }
@@ -1161,13 +1216,31 @@ fn Painter.draw_deformed(
         let reads = GasReads.of(t)
         t.gas[0u64].prepare(mut k, p, reads, apart)?
     }
+    let use_w12_compose = !secondary && !ids && (t.last_mega_lights_used || t.extras.w10.last_restir_used)
+    if use_w12_compose {
+        t.prepare_w12_compose(mut k, toggles.ddgi)?
+    }
     let (compose, joined, joined_more) = t.compose
     t.journal.add(.Compose)
     e.begin_wide_pass("contact, atmosphere, water and particles", [pe_gpu_abi.PassColor { view: t.canvas.composed.id }], .None, pe_gpu_abi.PassExtra {})
-    e.set_render_pipeline(compose)
-    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, joined[turn], [])
-    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, joined_more, [])
-    e.draw(3u32, 1u32, 0u32, 0u32)
+    if use_w12_compose {
+        if t.w12_compose_pipe is .Some(w12_pipe) && t.w12_compose_g0 is .Some(w12_g0) && t.w12_compose_g1 is .Some(w12_g1) {
+            e.set_render_pipeline(w12_pipe)
+            e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, w12_g0[turn], [])
+            e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, w12_g1, [])
+            e.draw(3u32, 1u32, 0u32, 0u32)
+        } else {
+            e.set_render_pipeline(compose)
+            e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, joined[turn], [])
+            e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, joined_more, [])
+            e.draw(3u32, 1u32, 0u32, 0u32)
+        }
+    } else {
+        e.set_render_pipeline(compose)
+        e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, joined[turn], [])
+        e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, joined_more, [])
+        e.draw(3u32, 1u32, 0u32, 0u32)
+    }
     if !secondary { t.record_path_picture_overlay(mut e) }
     if !apart && !t.gas.is_empty() { t.gas[0u64].draw(mut e) }
     if !apart && flies && t.particles[0u64].card.any() { t.particles[0u64].draw_within(mut e) }
@@ -1351,16 +1424,18 @@ priv fn look_around_with_lamps(mut k: Keeper, mut light: Light, mut f: FrameBloc
 /// Whether bounced light would still change with another unseen picture after the last one.
 pub fn Painter.light_settling(t: Painter) -> bool { t.light.bounced.grids.settling() }
 
-priv fn draw_shadows(mut light: Light, casters: ShadowCast, scenery: Scenery, crowd: Crowd, scene: [SceneModels], far: FarField, wind: [bool; 5], mut e: pe_gpu_abi.CommandEncoder) {
-    light.sun.record(mut e, { mut e: pe_gpu_abi.CommandEncoder, c: u64, which: SunDraw =>
-        let of = if c == 1u64 { 1u64 } else { 0u64 }
-        // Wind turns the ground into something that moves.
-        let sways = wind[c]
-        if which == .All || (which == .Moving) == sways { casters.draw_ground(mut e, of, casters.sun[c], scenery, .Some(c)) }
-        if which != .Moving { casters.draw_crowd(mut e, of, casters.sun[c], crowd) }
-        if !scene.is_empty() { scene[0u64].cast_sun(mut e, casters, c, which) }
-        far.cast_sun(mut e, c, which)
-    })
+priv fn draw_shadows(mut light: Light, casters: ShadowCast, scenery: Scenery, crowd: Crowd, scene: [SceneModels], far: FarField, wind: [bool; 5], mut e: pe_gpu_abi.CommandEncoder, skip_sun: bool = false) {
+    if !skip_sun {
+        light.sun.record(mut e, { mut e: pe_gpu_abi.CommandEncoder, c: u64, which: SunDraw =>
+            let of = if c == 1u64 { 1u64 } else { 0u64 }
+            // Wind turns the ground into something that moves.
+            let sways = wind[c]
+            if which == .All || (which == .Moving) == sways { casters.draw_ground(mut e, of, casters.sun[c], scenery, .Some(c)) }
+            if which != .Moving { casters.draw_crowd(mut e, of, casters.sun[c], crowd) }
+            if !scene.is_empty() { scene[0u64].cast_sun(mut e, casters, c, which) }
+            far.cast_sun(mut e, c, which)
+        })
+    }
     light.lamps.shadows.record(mut e, { mut e: pe_gpu_abi.CommandEncoder, face: LampDraw, which: SunDraw =>
         if which != .Moving {
             casters.draw_ground(mut e, 0u64, casters.lamps[face.slot], scenery)
@@ -1395,6 +1470,7 @@ priv fn Painter.look_out(mut t: Painter, mut k: Keeper) fails { KeepError, Shade
     t.bounce = t.light.bounced.card.group(mut k.dev, o.seen_in(t.bounce_reads.view_of()).view_of())?
     t.sky.1 = drawing(mut k.dev, t.sky.0, 0u32, [whole(0u32, t.frame), view(22u32, o.background), sampler(23u32, t.samplers.tile)])?
     t.compose.1 = composing(mut k.dev, t.compose.0, t.compose_reads.view_of(), o)?
+    t.invalidate_w12_compose_g0(mut k)
     if t.glossy is .Some(both) {
         let (programs, made) = both
         t.glossy = .Some((programs, made.lit_by(mut k, programs, o.seen_in(t.glossy_reads.view_of()).view_of())?))
@@ -1617,6 +1693,8 @@ pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2],
         if std.mem.replace(mut t.mega_lights, Option<MegaLightsLiveStage>.None) is .Some(old_ml) {
             old_ml.give_back(mut k)
         }
+        t.release_mega_fog(mut k)
+        t.release_w12_compose(mut k)
     }
     t.upscaler.retire_keeper(mut k)
     if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(old_um) {
@@ -1968,10 +2046,43 @@ priv fn Painter.collect_vsm_casters(t: Painter, p: Picture) -> Vec<VsmCasterBox>
     vsm_casters_from_boxes(statics.view_of(), p.extra_boxes.view_of())
 }
 
-/// Lazily initializes and encodes the 16k² Virtual Shadow Map live stage (`VsmLiveStage`).
+/// Synchronizes `t.reads` bindings 64..68 and `t.module` forward VSM sampling specialization
+/// whenever `shadow_mode == .Vsm` activates or deactivates.
+fn Painter.sync_vsm_forward_bindings(mut t: Painter, mut k: Keeper, tier: QualityTier, enable: bool) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    if t.vsm_forward_bound == enable { return }
+    // Strip any prior VSM bindings (64..68) from `t.reads`.
+    let kept = Vec.with_capacity<pe_gpu_abi.BindGroupEntry>(t.reads.len())
+    for i in 0u64..t.reads.len() {
+        let b = t.reads[i].binding
+        if b < 64u32 || b > 68u32 { kept.push(t.reads[i]) }
+    }
+    t.reads = move kept
+    if enable {
+        if t.vsm is .None {
+            let made = match t.vsm_config_override {
+                .Some(cfg) => VsmLiveStage.create_with_config(mut k, cfg, t.canvas.depth)?
+                .None => VsmLiveStage.create(mut k, tier, t.canvas.depth)?
+            }
+            t.vsm = .Some(move made)
+        }
+        if t.vsm is .Some(vs) {
+            t.reads.push(whole(64u32, vs.params_buf()))
+            t.reads.push(whole(65u32, vs.clipmaps_buf()))
+            t.reads.push(whole(66u32, vs.page_table_view()))
+            t.reads.push(view(67u32, vs.physical_pool_view()))
+            t.reads.push(sampler(68u32, vs.shadow_sampler()))
+        }
+    }
+    t.vsm_forward_bound = enable
+    t.rebuild_forward_module(mut k)?
+}
+
+/// Lazily initializes and encodes the 16k² Virtual Shadow Map live stage (`VsmLiveStage`)
+/// with REAL scene caster geometry via `encode_passes_with_draw`.
 priv fn Painter.record_vsm_stage(
     mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture, lamp_rows: [art.RadianceLight],
 ) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    t.ensure_real_scene_cache(p)
     if t.vsm is .None {
         let made = match t.vsm_config_override {
             .Some(cfg) => VsmLiveStage.create_with_config(mut k, cfg, t.canvas.depth)?
@@ -1979,17 +2090,42 @@ priv fn Painter.record_vsm_stage(
         }
         t.vsm = .Some(move made)
     }
+    if !t.vsm_forward_bound {
+        t.sync_vsm_forward_bindings(mut k, p.tier, true)?
+    }
     let taken = std.mem.replace(mut t.vsm, Option<VsmLiveStage>.None)
     let .Some(stage_in) = taken else { return }
     let stage = move stage_in
     let casters = t.collect_vsm_casters(p)
     let vsm_lens = Lens { width: t.drawn[0u64], height: t.drawn[1u64], ..p.lens }
-    let res: Result<(), pe_gpu_abi.AbiError> = try {
-        let _ = stage.prepare_frame(mut k, vsm_lens, p.sky.sun.truncate(), casters.view_of(), lamp_rows)?
-        stage.encode_passes(mut k, mut e, t.canvas.depth, casters.view_of())?
+    let vsm_verts: view Vec<[f32; 3]> = t.extras.w10.vsm_caster_verts
+    let res: Result<(), KeepError> = .Ok(())
+    let abi_err: Option<pe_gpu_abi.AbiError> = .None
+    stage.upload_scene_triangles(mut k, vsm_verts.view_of()) catch {
+        KeepError.Full { label, wanted, left } => { res = .Err(KeepError.Full { label, wanted, left }) }
+        KeepError.Format { label, format } => { res = .Err(KeepError.Format { label, format }) }
+        err => { abi_err = .Some(err) }
+    }
+    if res is .Ok(()) && abi_err is .None {
+        let _ = stage.prepare_frame(mut k, vsm_lens, p.sky.sun.truncate(), casters.view_of(), lamp_rows) catch {
+            err => { abi_err = .Some(err); VsmLiveStats {} }
+        }
+    }
+    if res is .Ok(()) && abi_err is .None {
+        let tri_h = stage.tri_draw_handle()
+        if tri_h.tri_vert_count >= 3u32 {
+            let draw_r = try stage.encode_passes_with_draw(mut k, mut e, t.canvas.depth, casters.view_of(), |mut enc: pe_gpu_abi.CommandEncoder, pd: VsmPageDrawEntry| {
+                tri_h.draw_page(mut enc, pd.draw_index)
+            })
+            if draw_r is .Err(err) { abi_err = .Some(err) }
+        } else {
+            let draw_r = try stage.encode_passes(mut k, mut e, t.canvas.depth, casters.view_of())
+            if draw_r is .Err(err) { abi_err = .Some(err) }
+        }
     }
     t.vsm = .Some(move stage)
-    if res is .Err(err) { fail err }
+    if res is .Err(kerr) { fail kerr }
+    if abi_err is .Some(aerr) { fail aerr }
     t.last_vsm_used = true
     t.extras.last_passes.push("vsm")
 }
@@ -2018,10 +2154,13 @@ priv fn Painter.collect_megalights_occluders(t: Painter, p: Picture) -> Vec<Rest
     move out
 }
 
-/// Lazily initializes and encodes the MegaLights ReSTIR DI/GRIS live stage (`MegaLightsLiveStage`).
+/// Lazily initializes and encodes the MegaLights ReSTIR DI/GRIS live stage (`MegaLightsLiveStage`)
+/// with TRUE surface albedo (`indirect_gbuf`), emissive mesh + particle lights, real scene triangle
+/// BVH shadow occlusion, and froxel volumetric integration into `air.grid.seen` (`air.wgsl`).
 priv fn Painter.record_mega_lights_stage(
-    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture, lamp_rows: [art.RadianceLight], fresh: bool,
+    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture, f: FrameBlock, turn: u64, lamp_rows: [art.RadianceLight], fresh: bool,
 ) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    t.ensure_real_scene_cache(p)
     let recreate = match t.mega_lights {
         .Some(ml) => ml.gpu.width != t.drawn[0u64] || ml.gpu.height != t.drawn[1u64]
         .None => true
@@ -2030,26 +2169,207 @@ priv fn Painter.record_mega_lights_stage(
         if std.mem.replace(mut t.mega_lights, Option<MegaLightsLiveStage>.None) is .Some(old_ml) {
             old_ml.give_back(mut k)
         }
+        t.release_mega_fog(mut k)
         t.mega_lights = .Some(MegaLightsLiveStage.create(mut k, t.drawn[0u64], t.drawn[1u64])?)
     }
+    let extra_lights = t.collect_megalights_extra_lights()
     let taken = std.mem.replace(mut t.mega_lights, Option<MegaLightsLiveStage>.None)
     let .Some(stage_in) = taken else { return }
     let stage = move stage_in
     let normal_view = if t.signals.normals && !t.canvas.more.is_empty() { t.canvas.more[0u64] } else { t.blank.flat }
     stage.normal_mode = if t.signals.normals && !t.canvas.more.is_empty() { 2u32 } else { 0u32 }
     stage.use_albedo = true
+    stage.svgf_realtime = t.extras.toggles.svgf_realtime
     let cur_lens = Lens { width: t.drawn[0u64], height: t.drawn[1u64], ..p.lens }
     let prev_cam = t.prev_lens ?? cur_lens
-    let occ = t.collect_megalights_occluders(p)
-    let res: Result<(), pe_gpu_abi.AbiError> = try {
-        let _ = stage.update_lamps(mut k, lamp_rows, t.count)?
-        stage.update_occluders(mut k, occ.view_of())?
-        stage.encode_passes(mut k, mut e, t.canvas.depth, normal_view, t.canvas.color, cur_lens, prev_cam, fresh, true)?
+    let run_vol = t.extras.toggles.fog
+    let indirect_gbuf_view = t.beside[0u64]
+    let k_err: Option<KeepError> = .None
+    let a_err: Option<pe_gpu_abi.AbiError> = .None
+    let _ = stage.update_lamps_and_extras(mut k, lamp_rows, extra_lights.view_of(), t.count) catch {
+        err => { a_err = .Some(err); false }
     }
+    if a_err is .None {
+        if t.extras.w10.scene_bvh is .Some(bvh) && !bvh.tris.is_empty() {
+            stage.update_scene_bvh(mut k, bvh) catch {
+                KeepError.Full { label, wanted, left } => { k_err = .Some(KeepError.Full { label, wanted, left }) }
+                KeepError.Format { label, format } => { k_err = .Some(KeepError.Format { label, format }) }
+                err => { a_err = .Some(err) }
+            }
+        } else {
+            let occ = t.collect_megalights_occluders(p)
+            stage.update_occluders(mut k, occ.view_of()) catch {
+                err => { a_err = .Some(err) }
+            }
+        }
+    }
+    if k_err is .None && a_err is .None {
+        stage.encode_passes_indirect(mut k, mut e, t.canvas.depth, normal_view, indirect_gbuf_view, cur_lens, prev_cam, fresh, run_vol) catch {
+            err => { a_err = .Some(err) }
+        }
+    }
+    let froxel_buf = stage.froxel_scatter_buf()
+    let froxel_dims: [u32; 3] = [stage.gpu.froxel_x, stage.gpu.froxel_y, stage.gpu.froxel_z]
+    let froxel_cfg = stage.config
+    let vol_ran = stage.last_stats.volumetric_ran
     t.mega_lights = .Some(move stage)
-    if res is .Err(err) { fail err }
+    if k_err is .Some(err) { fail err }
+    if a_err is .Some(err) { fail err }
+    if run_vol && vol_ran {
+        t.record_mega_lights_fog_integrate(mut k, mut e, p, f, turn, froxel_buf, froxel_dims, froxel_cfg)?
+    }
     t.last_mega_lights_used = true
     t.extras.last_passes.push("megalights")
+}
+
+/// Integrates MegaLights volumetric froxel scattering (`froxel_scatter_buf`) into `air.grid.seen`
+/// (`air.wgsl::integrate_medium_megalights`) so MegaLights visibly illuminates volumetric fog!
+priv fn Painter.record_mega_lights_fog_integrate(
+    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder,
+    p: Picture, f: FrameBlock, turn: u64,
+    froxel_buf: pe_gpu_abi.Buffer, froxel_dims: [u32; 3], cfg: RestirDiConfig,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    if t.mega_fog_pipe is .None {
+        t.mega_fog_pipe = .Some(k.dev.create_compute_pipeline(0u32, t.screen, "integrate_medium_megalights", false)?)
+    }
+    if t.mega_fog_dims_buf is .None {
+        t.mega_fog_dims_buf = .Some(k.buffer(.Rest, "megalights fog dims", 16u64, gpu.BUF_UNIFORM)?)
+    }
+    if t.mega_fog_params_buf is .None {
+        t.mega_fog_params_buf = .Some(k.buffer(.Rest, "megalights fog params", 16u64, gpu.BUF_UNIFORM)?)
+    }
+    let .Some(pipe) = t.mega_fog_pipe else { return }
+    let .Some(dims_buf) = t.mega_fog_dims_buf else { return }
+    let .Some(params_buf) = t.mega_fog_params_buf else { return }
+    if t.mega_fog_g0 is .None {
+        let g0 = k.dev.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, t.frame), view(30u32, t.air.grid.seen), view(32u32, t.air.grid.scatter[0u64]),
+        ])?
+        let g1 = k.dev.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, t.frame), view(30u32, t.air.grid.seen), view(32u32, t.air.grid.scatter[1u64]),
+        ])?
+        t.mega_fog_g0 = .Some([g0, g1])
+    }
+    if t.mega_fog_g1 is .None || t.mega_fog_bound_buf_id != froxel_buf.id {
+        if std.mem.replace(mut t.mega_fog_g1, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_g1) {
+            k.let_go([old_g1.lease])
+        }
+        t.mega_fog_g1 = .Some(k.dev.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 1u32, [
+            whole(1u32, froxel_buf), whole(2u32, dims_buf), whole(3u32, params_buf),
+        ])?)
+        t.mega_fog_bound_buf_id = froxel_buf.id
+    }
+    let has_base = if f.has_air() { 1u32 } else { 0u32 }
+    let d_bytes = Vec.with_capacity<u8>(16u64)
+    push_word(mut d_bytes, froxel_dims[0u64])
+    push_word(mut d_bytes, froxel_dims[1u64])
+    push_word(mut d_bytes, froxel_dims[2u64])
+    push_word(mut d_bytes, has_base)
+    let fog_sigma = pe_math.f32_max(p.now.fog * 0.08f32, if f.has_air() { 0.015f32 } else { 0.0f32 })
+    let gain = if fog_sigma > 1.0e-5f32 { 2.5f32 } else { 0.0f32 }
+    let p_bytes = Vec.with_capacity<u8>(16u64)
+    push_word(mut p_bytes, std.f32.to_bits(cfg.froxel_near_m))
+    push_word(mut p_bytes, std.f32.to_bits(cfg.froxel_far_m))
+    push_word(mut p_bytes, std.f32.to_bits(fog_sigma))
+    push_word(mut p_bytes, std.f32.to_bits(gain))
+    k.dev.queue_write_buffer(dims_buf, 0u32, d_bytes.view_of())?
+    k.dev.queue_write_buffer(params_buf, 0u32, p_bytes.view_of())?
+    if t.mega_fog_g0 is .Some(g0s) && t.mega_fog_g1 is .Some(g1) && gain > 0.0f32 {
+        let gx = (t.air.grid.size[0u64] + 7u32) / 8u32
+        let gy = (t.air.grid.size[1u64] + 7u32) / 8u32
+        e.begin_wide_compute("megalights_froxel_integrate", .None)
+        e.set_compute_pipeline(pipe)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g0s[turn], [])
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, g1, [])
+        e.dispatch_workgroups(gx, gy, 1u32)
+        e.end_compute_pass()
+        t.last_mega_fog_used = true
+    }
+}
+
+/// Lazily builds/updates `compose_lit_w12` pipeline & bind groups to composite MegaLights surface
+/// radiance + ReSTIR GI/PT indirect bounce + MegaLights volumetric fog into `canvas.composed`.
+priv fn Painter.prepare_w12_compose(mut t: Painter, mut k: Keeper, ddgi_on: bool) fails { KeepError, pe_gpu_abi.AbiError } {
+    if t.w12_compose_pipe is .None {
+        t.w12_compose_pipe = .Some(covering(mut k.dev, t.screen, "compose_lit_w12", HDR)?)
+    }
+    if t.w12_compose_u is .None {
+        t.w12_compose_u = .Some(k.buffer(.Rest, "w12 compose params", 16u64, gpu.BUF_UNIFORM)?)
+    }
+    let .Some(pipe) = t.w12_compose_pipe else { return }
+    let .Some(ubuf) = t.w12_compose_u else { return }
+    if t.w12_compose_g0 is .None {
+        t.w12_compose_g0 = .Some(composing(mut k.dev, pipe, t.compose_reads.view_of(), t.outlook)?)
+    }
+    let mega_view = match t.mega_lights {
+        .Some(ml) => ml.resolved_radiance_view()
+        .None => t.blank.flat
+    }
+    let restir_view = match t.extras.w10.restir_bridge {
+        .Some(br) => br.resolved_view
+        .None => t.blank.flat
+    }
+    let cur_ids: [u32; 5] = [t.beside[0u64].id, t.beside[1u64].id, t.veil.id, mega_view.id, restir_view.id]
+    if t.w12_compose_g1 is .None || t.w12_compose_bound_ids != cur_ids {
+        if std.mem.replace(mut t.w12_compose_g1, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_g1) {
+            k.let_go([old_g1.lease])
+        }
+        t.w12_compose_g1 = .Some(drawing(mut k.dev, pipe, 1u32, [
+            view(0u32, t.beside[0u64]), view(1u32, t.beside[1u64]), view(2u32, t.veil),
+            view(3u32, mega_view), view(4u32, restir_view), whole(5u32, ubuf),
+        ])?)
+        t.w12_compose_bound_ids = cur_ids
+    }
+    let ml_gain = if t.last_mega_lights_used { 1.0f32 } else { 0.0f32 }
+    let gi_gain = if t.extras.w10.last_restir_used { 1.0f32 } else { 0.0f32 }
+    let fog_force = if t.last_mega_fog_used { 1.0f32 } else { 0.0f32 }
+    let ddgi_sub = if t.extras.w10.last_restir_used && ddgi_on { 0.5f32 } else { 0.0f32 }
+    let u_bytes = Vec.with_capacity<u8>(16u64)
+    push_word(mut u_bytes, std.f32.to_bits(ml_gain))
+    push_word(mut u_bytes, std.f32.to_bits(gi_gain))
+    push_word(mut u_bytes, std.f32.to_bits(fog_force))
+    push_word(mut u_bytes, std.f32.to_bits(ddgi_sub))
+    k.dev.queue_write_buffer(ubuf, 0u32, u_bytes.view_of())?
+}
+
+fn Painter.invalidate_w12_compose_g0(mut t: Painter, mut k: Keeper) {
+    if std.mem.replace(mut t.w12_compose_g0, Option<[pe_gpu_abi.BindGroup; 2]>.None) is .Some(gs) {
+        k.let_go([gs[0u64].lease, gs[1u64].lease])
+    }
+}
+
+fn Painter.release_w12_compose(mut t: Painter, mut k: Keeper) {
+    t.invalidate_w12_compose_g0(mut k)
+    if std.mem.replace(mut t.w12_compose_g1, Option<pe_gpu_abi.BindGroup>.None) is .Some(g1) {
+        k.let_go([g1.lease])
+    }
+    if std.mem.replace(mut t.w12_compose_pipe, Option<pe_gpu_abi.RenderPipeline>.None) is .Some(p) {
+        k.let_go([p.lease])
+    }
+    if std.mem.replace(mut t.w12_compose_u, Option<pe_gpu_abi.Buffer>.None) is .Some(b) {
+        k.release_buffer(.Rest, b)
+    }
+    t.w12_compose_bound_ids = [0u32; 5]
+}
+
+fn Painter.release_mega_fog(mut t: Painter, mut k: Keeper) {
+    if std.mem.replace(mut t.mega_fog_g0, Option<[pe_gpu_abi.BindGroup; 2]>.None) is .Some(gs) {
+        k.let_go([gs[0u64].lease, gs[1u64].lease])
+    }
+    if std.mem.replace(mut t.mega_fog_g1, Option<pe_gpu_abi.BindGroup>.None) is .Some(g1) {
+        k.let_go([g1.lease])
+    }
+    if std.mem.replace(mut t.mega_fog_pipe, Option<pe_gpu_abi.ComputePipeline>.None) is .Some(p) {
+        k.let_go([p.lease])
+    }
+    if std.mem.replace(mut t.mega_fog_dims_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(b) {
+        k.release_buffer(.Rest, b)
+    }
+    if std.mem.replace(mut t.mega_fog_params_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(b) {
+        k.release_buffer(.Rest, b)
+    }
+    t.mega_fog_bound_buf_id = 0u32
+    t.last_mega_fog_used = false
 }
 
 /// Configures and dispatches `LiveUpscaler` (Apple MetalFX Spatial or Temporal) outside active
@@ -2144,11 +2464,15 @@ pub fn Painter.set_atmosphere_optics(mut t: Painter, optics: world.AtmosphereOpt
 }
 
 /// Switches shadow mapping between `.Csm` (default) and `.Vsm` (16k² Virtual Shadow Maps).
-/// Switching back to `.Csm` releases all VSM GPU resources immediately (0 retained bytes).
+/// Switching back to `.Csm` unbinds VSM from the forward shader and releases all VSM GPU resources immediately (0 retained bytes).
 pub fn Painter.set_shadow_mode(mut t: Painter, mut k: Keeper, mode: world.ShadowMode) {
     if t.shadow_mode == mode { return }
     t.shadow_mode = mode
+    t.extras.toggles.vsm = mode == .Vsm
     if mode != .Vsm {
+        if t.vsm_forward_bound {
+            let _: Option<()> = try t.sync_vsm_forward_bindings(mut k, QualityTier.Standard, false)
+        }
         if std.mem.replace(mut t.vsm, Option<VsmLiveStage>.None) is .Some(old_vsm) {
             old_vsm.give_back(mut k)
         }
@@ -2160,6 +2484,9 @@ pub fn Painter.set_shadow_mode(mut t: Painter, mut k: Keeper, mode: world.Shadow
 pub fn Painter.set_vsm_config(mut t: Painter, mut k: Keeper, cfg: Option<VsmQualityConfig>) {
     if t.vsm_config_override == cfg { return }
     t.vsm_config_override = cfg
+    if t.vsm_forward_bound {
+        let _: Option<()> = try t.sync_vsm_forward_bindings(mut k, QualityTier.Standard, false)
+    }
     if std.mem.replace(mut t.vsm, Option<VsmLiveStage>.None) is .Some(old_vsm) {
         old_vsm.give_back(mut k)
     }
@@ -2171,7 +2498,10 @@ pub fn Painter.set_vsm_config(mut t: Painter, mut k: Keeper, cfg: Option<VsmQual
 pub fn Painter.set_mega_lights(mut t: Painter, mut k: Keeper, enabled: bool) {
     if t.mega_lights_enabled == enabled { return }
     t.mega_lights_enabled = enabled
+    t.extras.toggles.mega_lights = enabled
     if !enabled {
+        t.release_mega_fog(mut k)
+        if !t.extras.toggles.restir_gi_pt { t.release_w12_compose(mut k) }
         if std.mem.replace(mut t.mega_lights, Option<MegaLightsLiveStage>.None) is .Some(old_ml) {
             old_ml.give_back(mut k)
         }
@@ -2279,7 +2609,9 @@ pub fn Painter.give_back(mut t: Painter, mut k: Keeper) {
     if t.given_back { return }
     t.given_back = true
 
-    // 1. Optional W9-B1 & W10 realism stages (VSM, MegaLights, LiveUpscaler, W10-G1..G7)
+    // 1. Optional W9-B1 & W10/W12 realism stages (VSM, MegaLights, LiveUpscaler, W10-G1..G7, W12 compose/fog)
+    t.release_w12_compose(mut k)
+    t.release_mega_fog(mut k)
     t.extras.w10.give_back(mut k)
     if std.mem.replace(mut t.vsm, Option<VsmLiveStage>.None) is .Some(vsm_stage) {
         vsm_stage.give_back(mut k)
@@ -2291,8 +2623,10 @@ pub fn Painter.give_back(mut t: Painter, mut k: Keeper) {
     if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(um) {
         um.give_back(mut k)
     }
+    t.vsm_forward_bound = false
     t.last_vsm_used = false
     t.last_mega_lights_used = false
+    t.last_mega_fog_used = false
     t.last_upscaler_used = false
 
     // 2. Finish 32^3 3D Color LUT & lens/bloom targets

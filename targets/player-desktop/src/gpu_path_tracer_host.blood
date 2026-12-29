@@ -170,8 +170,144 @@ fn gpu_pt_is_cancelled(cancel_path: Option<str>) -> bool needs { std.sys.Fs } {
     false
 }
 
+/// Persistent cross-frame Temporal SVGF history carried across `gpu_path_trace_view` calls
+/// (so consecutive frames accumulate history `frame 1 -> 2 -> 3 -> 4` with `force_reset = false`
+/// instead of resetting SVGF every call).
+pub struct GpuSvgfHostHistory {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub scene_epoch: u64 = 0u64
+    pub frame_index: u32 = 0u32
+    pub prev_view_proj: pe_math.Mat4 = pe_math.Mat4.identity()
+    pub prev_eye: pe_math.Vec3 = pe_math.Vec3.zero()
+    pub hist_bytes: Vec<u8> = []
+}
+
+pub fn GpuSvgfHostHistory.empty() -> GpuSvgfHostHistory { GpuSvgfHostHistory {} }
+
+pub fn GpuSvgfHostHistory.reset(mut h: GpuSvgfHostHistory) {
+    h.width = 0u32
+    h.height = 0u32
+    h.scene_epoch = 0u64
+    h.frame_index = 0u32
+    h.hist_bytes.clear()
+}
+
+/// Persistent warm GPU interactive path-tracing + Temporal SVGF session kept resident in VRAM
+/// across `path.start` -> `path.step` -> `path.show` commands in `preview_worker_session.blood`.
+pub struct GpuInteractivePathSession {
+    pub ctx: u64
+    pub keeper: pe_render.Keeper
+    pub painter: pe_render.Painter
+    pub kernels: pe_render.GpuPathTraceKernels
+    pub scene: pe_render.GpuPathScene
+    pub session: pe_render.GpuPathTraceSession
+    pub pt: pe_render.GpuPathTracer
+    pub req: pe_render.PathTraceRequest
+    pub width: u32
+    pub height: u32
+    pub samples: u32
+    pub wanted: u32
+    pub total_dispatches: u32
+    pub denoised: bool
+    pub scene_epoch: u64
+    pub triangles: u32
+}
+
+pub fn GpuInteractivePathSession.start(
+    backend: NativeGpuBackend,
+    picture: pe_render.Picture,
+    proj: world.Project,
+    limits_in: pe_render.PoolLimits,
+    move air_in: pe_render.FirstAir,
+    move req_in: pe_render.PathTraceRequest,
+) -> Result<GpuInteractivePathSession, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    if !backend.has_wgpu_native || backend.wgpu_ctx == 0u64 {
+        return .Err("hardware GPU (Metal/Vulkan/DX12) is required for GPU path.start")
+    }
+    let ctx = backend.wgpu_ctx
+    let width = picture.lens.width
+    let height = picture.lens.height
+    let req = move req_in
+    req.core.temporal_denoise = true
+    let block_bytes = width.to_u64() * height.to_u64() * 16u64
+    let needed_mem = block_bytes * (req.blocks() + 10u64) + 128u64 * 1024u64 * 1024u64
+    let limits = gpu_pt_pool_limits(limits_in, needed_mem)
+    let keeper = pe_render.Keeper.within(width, height, limits)
+    let graph = pe_render.gpu_pt_compile_screen_graph(proj)
+    let painter = gpu_pt_open_and_prime_painter(ctx, mut keeper, picture, move air_in, .None)?
+    let kernels = pe_render.GpuPathTraceKernels.create(painter, mut keeper, pe_render.gpu_pt_clone_screen_graph(graph), .None, [], picture.models, false)?
+    let cap = pe_render.gpu_pt_encode_capture(painter, mut keeper, kernels, picture, proj, graph, false, [])?
+    let r_cap = send_and_wait(ctx, mut keeper)?
+    let pts_raw = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_CAPTURE_READBACK, cap.points_bytes)?
+    let gpu_scene = pe_render.gpu_pt_finish_capture(painter, mut keeper, cap, pts_raw.view_of(), kernels.params, false)?
+    let session = pe_render.GpuPathTraceSession.create(painter, mut keeper, kernels, gpu_scene, req, width, height, .None)?
+    let pt = pe_render.GpuPathTracer.default_interactive()
+    let scene_epoch = std.num.max(gpu_scene.total_tris.to_u64(), 1u64)
+    let _ = pt.apply_camera_lens(mut painter.last, picture.lens, scene_epoch)
+    let wanted = std.num.max(req.core.samples, 1u32)
+    let triangles = gpu_scene.total_tris
+    .Ok(GpuInteractivePathSession {
+        ctx, keeper: move keeper, painter: move painter, kernels: move kernels, scene: move gpu_scene
+        session: move session, pt: move pt, req: move req
+        width, height, samples: 0u32, wanted, total_dispatches: r_cap.compute_dispatches
+        denoised: false, scene_epoch, triangles
+    })
+}
+
+pub fn GpuInteractivePathSession.step(mut g: GpuInteractivePathSession, count: u32) -> Result<(), str>
+needs { pe.ffi.wgpu.WgpuRaw } {
+    let spp = std.num.max(count, 1u32)
+    let is_first = g.samples == 0u32
+    g.session.encode_interactive_svgf_frame(
+        mut g.keeper, mut g.pt, g.kernels, g.scene, g.painter.last, g.scene_epoch, spp, is_first,
+    )?
+    let r = send_and_wait(g.ctx, mut g.keeper)?
+    g.total_dispatches += r.compute_dispatches
+    g.samples += spp
+    if g.pt.svgf is .Some(st) {
+        g.session.clean_out = .Some(st.out_buf)
+        g.session.clean_show_g0 = .Some(st.show_bg)
+    }
+    g.denoised = true
+    .Ok(())
+}
+
+pub fn GpuInteractivePathSession.to_rgba8(mut g: GpuInteractivePathSession) -> Result<Vec<u8>, str>
+needs { pe.ffi.wgpu.WgpuRaw } {
+    let eff_samples = std.num.max(g.samples, 1u32)
+    g.session.encode_display_finish(mut g.painter, mut g.keeper, g.kernels, eff_samples, g.denoised)?
+    let _ = send_and_wait(g.ctx, mut g.keeper)?
+    picture_rows(g.ctx, [g.width, g.height])
+}
+
+pub fn GpuInteractivePathSession.status_json(g: GpuInteractivePathSession) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("backend", "gpu_svgf")
+    w.field_u64("width", g.width.to_u64())
+    w.field_u64("height", g.height.to_u64())
+    w.field_u64("samples", g.samples.to_u64())
+    w.field_u64("targetSamples", g.wanted.to_u64())
+    w.field_u64("svgfFrames", g.pt.frame_counter.to_u64())
+    w.field_bool("denoised", g.denoised)
+    w.field_bool("done", g.samples >= g.wanted)
+    w.field_u64("triangles", g.triangles.to_u64())
+    w.field_u64("computeDispatches", g.total_dispatches.to_u64())
+    w.end_object()
+    w.finish()
+}
+
+pub fn GpuInteractivePathSession.close(mut g: GpuInteractivePathSession) needs { pe.ffi.wgpu.WgpuRaw } {
+    g.pt.release(mut g.keeper)
+    g.painter.give_back(mut g.keeper)
+    let _ = send_and_wait(g.ctx, mut g.keeper)
+    pe.ffi.wgpu.WgpuRaw.clear_resources(g.ctx)
+}
+
 /// Runs the COMPLETE real GPU path tracer (`path_capture.wgsl` -> `path_trace.wgsl` ->
-/// `path_noise` -> `path_clean.wgsl` -> `path_show.wgsl` + `Finish` -> optional `pt_view`)
+/// `path_noise` -> `path_clean.wgsl` / Temporal SVGF -> `path_show.wgsl` + `Finish` -> optional `pt_view`)
 /// on `backend.wgpu_ctx` (Metal / Vulkan / DX12) with ZERO CPU fallback!
 pub fn gpu_path_trace_scene(
     mut backend: NativeGpuBackend,
@@ -186,7 +322,27 @@ pub fn gpu_path_trace_scene(
 ) -> Result<GpuPathTraceOutput, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     let loaded = TraceStream {}
     let lead = PweFluidLead {}
-    gpu_path_trace_view(mut backend, mut lead, picture, proj, materials, limits_in, move air_in, req_in, extra_passes, cancel_path, .None, .None, mut loaded)
+    let hist = GpuSvgfHostHistory.empty()
+    gpu_path_trace_view(mut backend, mut lead, mut hist, picture, proj, materials, limits_in, move air_in, req_in, extra_passes, cancel_path, .None, .None, mut loaded)
+}
+
+/// Runs `gpu_path_trace_scene` while persisting multi-frame Temporal SVGF history across calls
+/// via `svgf_hist` (`force_reset = false` on matching resolution & scene epoch!).
+pub fn gpu_path_trace_scene_persistent(
+    mut backend: NativeGpuBackend,
+    mut svgf_hist: GpuSvgfHostHistory,
+    picture: pe_render.Picture,
+    proj: world.Project,
+    materials: Option<world.MaterialLibrary>,
+    limits_in: pe_render.PoolLimits,
+    move air_in: pe_render.FirstAir,
+    req_in: pe_render.PathTraceRequest,
+    extra_passes: [str],
+    cancel_path: Option<str>,
+) -> Result<GpuPathTraceOutput, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let loaded = TraceStream {}
+    let lead = PweFluidLead {}
+    gpu_path_trace_view(mut backend, mut lead, mut svgf_hist, picture, proj, materials, limits_in, move air_in, req_in, extra_passes, cancel_path, .None, .None, mut loaded)
 }
 
 /// The film job hands its renderer a private progress file. Publish only
@@ -218,6 +374,7 @@ priv struct TraceStream {
 priv fn gpu_path_trace_view(
     mut backend: NativeGpuBackend,
     mut lead: PweFluidLead,
+    mut svgf_hist: GpuSvgfHostHistory,
     picture: pe_render.Picture,
     proj: world.Project,
     materials: Option<world.MaterialLibrary>,
@@ -504,8 +661,10 @@ priv fn gpu_path_trace_view(
     }
 
     // 7. Run REAL GPU denoiser:
-    //    - Temporal SVGF (`GpuPathTracer`: `pt_temporal_accumulate` -> `pt_filter_moments` ->
-    //      4-level variance-guided `pt_atrous_wavelet`) whenever `req.core.temporal_denoise == true`!
+    //    - Persistent Multi-Frame Temporal SVGF (`GpuPathTracer`: `pt_temporal_accumulate` ->
+    //      `pt_filter_moments` -> 4-level variance-guided `pt_atrous_wavelet`) whenever
+    //      `req.core.temporal_denoise == true`! Restores & persists SVGF temporal history across
+    //      frames via `svgf_hist` (`force_reset = false` on matching resolution + scene epoch!).
     //    - Legacy 2-pass spatial NLM (`path_clean.wgsl`: `clean_ready` + `clean_picture`) when
     //      `req.core.temporal_denoise == false && req.core.denoise == true && samples >= 2`.
     let denoised = false
@@ -515,13 +674,48 @@ priv fn gpu_path_trace_view(
         let t_dn0 = std.perf.now_ns()
         let pt = pe_render.GpuPathTracer.default_interactive()
         let aov_base: u32 = if req.core.denoise { 3u32 } else { 1u32 }
-        pt.encode_svgf_frame(mut keeper, kernels, session.sums_buf, aov_base, samples, width, height, 1u64, true)?
+        let scene_epoch = (gpu_scene.total_tris.to_u64() << 32u64) | gpu_scene.node_count.to_u64()
+        let can_resume = svgf_hist.width == width
+            && svgf_hist.height == height
+            && svgf_hist.scene_epoch == scene_epoch
+            && svgf_hist.frame_index > 0u32
+            && !svgf_hist.hist_bytes.is_empty()
+        let restored = if can_resume {
+            pt.restore_history_bytes(
+                mut keeper, kernels, session.sums_buf, width, height, scene_epoch,
+                svgf_hist.frame_index, svgf_hist.prev_view_proj, svgf_hist.prev_eye,
+                svgf_hist.hist_bytes.view_of(),
+            )?
+        } else {
+            false
+        }
+        let sight = picture.lens.sight()
+        let _ = pt.apply_camera_reprojection(
+            mut painter.last, sight.clip, picture.lens.eye, [0.0f32, 0.0f32], scene_epoch, width, height,
+        )
+        if restored { pt.pending_reset = false }
+        let _ = session.update_camera_frame(mut keeper, gpu_scene, painter.last)
+        pt.encode_svgf_frame(mut keeper, kernels, session.sums_buf, aov_base, samples, width, height, scene_epoch, !restored)?
         let r_sv = send_and_wait(ctx, mut keeper)?
         total_val_errs += r_sv.validation_errors
         total_dispatches += r_sv.compute_dispatches
         if pt.svgf is .Some(st) {
             session.clean_out = .Some(st.out_buf)
             session.clean_show_g0 = .Some(st.show_bg)
+        }
+        // Persist latest SVGF temporal history into `svgf_hist` for subsequent frames!
+        if pt.encode_readback_history(mut keeper) is .Ok(hb_len) {
+            let r_hb = send_and_wait(ctx, mut keeper)?
+            total_val_errs += r_hb.validation_errors
+            if gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_SVGF_HIST_READBACK, hb_len) is .Ok(hraw) {
+                svgf_hist.width = width
+                svgf_hist.height = height
+                svgf_hist.scene_epoch = scene_epoch
+                svgf_hist.frame_index = pt.frame_counter
+                svgf_hist.prev_view_proj = sight.clip
+                svgf_hist.prev_eye = picture.lens.eye
+                svgf_hist.hist_bytes = move hraw
+            }
         }
         svgf_pt = .Some(move pt)
         denoise_ms = pe_math.f64_max((std.perf.now_ns() - t_dn0).to_f64() / 1_000_000.0, 0.05)
@@ -650,7 +844,7 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc
             .None => pe_render.FirstAir.none()
         }
         let res = gpu_path_trace_view(
-            mut s.backend, mut s.fluid_lead, picture, proj, materials, limits_in,
+            mut s.backend, mut s.fluid_lead, mut s.svgf_history, picture, proj, materials, limits_in,
             move air_cur, req_in, extra_passes, cancel_path, stream_root, state, mut loaded, progress, still, fluids, film_data, alpha,
         )
         let losses_now = pe.ffi.wgpu.WgpuRaw.broken_off_total()
