@@ -3011,6 +3011,50 @@ fn gpu_translucent_surface_takes_the_air_before_itself() {
     }
 }
 
+/// Fog lies over a see-through card, and `noFog` leaves the card as it is without fog. The wall
+/// below it stays in the fog. Without a sun the air is dark and only dims them, by about a hundredth.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_a_material_can_stay_out_of_the_fog() {
+    let draw = |unlit: bool, no_fog: bool, fog: f32| {
+        let card = |blend, no_fog| MaterialAsset {
+            blend,
+            no_fog,
+            two_sided: true,
+            unlit,
+            surface: Some("var o = oe_surface(p); o.base = vec3f(0.0); o.emission = vec3f(0.5); return o;".into()),
+            ..Default::default()
+        };
+        let mats = BTreeMap::from([
+            ("smoke".to_string(), card(BlendMode::Translucent, no_fog)),
+            ("wall".to_string(), card(BlendMode::Opaque, false)),
+        ]);
+        let quads = [("smoke", [-1., 0., 0., 1.], 0., "smoke"), ("wall", [-1., -1., 0., 0.], 0., "wall")];
+        let (p, manifest_text, base, code) = headless_quad_fixture(mats, BTreeMap::new(), &quads);
+        // Sunlight in the air before the card is no fog over it.
+        let mut p = serde_json::to_value(&p).unwrap();
+        p["game"]["environment"]["sunStrength"] = json!(0);
+        let game = crate::Game::new(&p.to_string(), &code).unwrap();
+        let level = crate::Level { base, coarse: None };
+        let mut r = crate::Renderer::open_headless(&game, &manifest_text, false, 128, 128, 1.0, false, None, None, None, level).unwrap();
+        let camera = json!({"eye":[0,0,4],"target":[0,0,0],"fov":50,"fog":fog});
+        for _ in 0..16 {
+            assert!(r.draw(&game, &camera.to_string()).unwrap());
+        }
+        [40, 72].map(|y| {
+            let lit = crate::render::native::wait(Some(&r.device), r.resolved_pixels(40, y, 16, 16)).unwrap();
+            lit.iter().sum::<f32>() / lit.len() as f32
+        })
+    };
+    for unlit in [true, false] {
+        let [clear, veiled, kept] = [draw(unlit, false, 0.), draw(unlit, false, 1.), draw(unlit, true, 1.)];
+        println!("unlit {unlit}: without fog {clear:?}, in fog {veiled:?}, left out {kept:?}");
+        assert!(veiled[0] / clear[0] < 0.994 && veiled[1] / clear[1] < 0.994, "no fog to stay out of");
+        assert!((kept[0] / clear[0] - 1.).abs() < 0.001, "the fog lies over the card");
+        assert!((kept[1] / veiled[1] - 1.).abs() < 0.001, "the wall left the fog too");
+    }
+}
+
 /// `oe_bend_scene` shifts the opaque scene seen through a clear surface, by metres at that surface.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

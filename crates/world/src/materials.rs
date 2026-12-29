@@ -397,6 +397,10 @@ pub struct MaterialAsset {
     /// the pixel is lit once.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub on_surface: bool,
+    /// A see-through surface that the fog of the air leaves as it is, such as
+    /// a wall of smoke that has to stay dark behind a bright haze.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_fog: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shading: Option<crate::shading::Shading>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -435,6 +439,9 @@ impl MaterialAsset {
     /// Coatings use the underlying surface's lighting and shading. Check the
     /// same rule for a standalone preview as for a material in a project.
     pub fn validate_surface_layer(&self, label: &str) -> Result<()> {
+        if self.no_fog && (self.blend != BlendMode::Translucent || self.on_surface) {
+            return Err(format!("{label}: noFog needs blend \"translucent\" and no onSurface, since only see-through surfaces are drawn over the fog"));
+        }
         if !self.on_surface {
             return Ok(());
         }
@@ -1163,6 +1170,15 @@ pub fn validate_structure(project: &Project) -> Result<()> {
                 ));
             }
         }
+        if mat.no_fog
+            && let Some((name, _)) = project.material_instances.iter().find(|(_, inst)| {
+                inst.parent == *id && inst.blend.is_some_and(|b| b != BlendMode::Translucent)
+            })
+        {
+            return Err(format!(
+                "materialInstances.{name}: its parent {id:?} is left out of the fog (noFog), so blend cannot change"
+            ));
+        }
         if mat.params.len() > MAX_PARAMS_PER_MATERIAL {
             return Err(format!(
                 "{label}: at most {MAX_PARAMS_PER_MATERIAL} parameters (got {})",
@@ -1334,6 +1350,37 @@ mod tests {
         assert!(!text.contains("onSurface"), "{text}");
         let back: MaterialAsset = serde_json::from_str(r#"{"blend":"translucent","onSurface":true}"#).unwrap();
         assert!(back.on_surface);
+    }
+
+    #[test]
+    fn only_see_through_materials_stay_out_of_the_fog() {
+        let check = |change: fn(&mut MaterialAsset), blend: Option<BlendMode>| {
+            let mut p = crate::fixtures::example();
+            let mut m = MaterialAsset {
+                blend: BlendMode::Translucent,
+                unlit: true,
+                no_fog: true,
+                surface: Some("var o = oe_surface(p); o.opacity = 0.5; return o;".into()),
+                ..Default::default()
+            };
+            change(&mut m);
+            p.materials.insert("smoke".into(), m);
+            p.material_instances.insert("smoke_dark".into(), MaterialInstance { parent: "smoke".into(), blend, ..Default::default() });
+            validate_structure(&p)
+        };
+        assert_eq!(check(|_| {}, None), Ok(()));
+        assert_eq!(check(|m| m.unlit = false, Some(BlendMode::Translucent)), Ok(()));
+        for e in [
+            check(|m| m.blend = BlendMode::Opaque, None),
+            check(|m| m.blend = BlendMode::Masked, None),
+            check(|m| (m.unlit, m.on_surface) = (false, true), None),
+            check(|_| {}, Some(BlendMode::Opaque)),
+        ] {
+            assert!(e.as_ref().is_err_and(|e| e.contains("noFog")), "{e:?}");
+        }
+        assert!(!serde_json::to_string(&MaterialAsset::default()).unwrap().contains("noFog"));
+        let back: MaterialAsset = serde_json::from_str(r#"{"blend":"translucent","noFog":true}"#).unwrap();
+        assert!(back.no_fog);
     }
 
     use crate::run::PoseMode;

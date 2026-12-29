@@ -43,6 +43,7 @@ const FIRST_SLOT: u32 = FALLBACK_ZERO_SLOT + ZERO_ROWS;
 /// - bit 4 (`16`): `has_vertex` (World Position Offset vertex shader hook)
 /// - bit 5 (`32`): [`ON_SURFACE`]
 /// - bit 6 (`64`): [`scene_flags`], which the caller adds
+/// - bit 7 (`128`): [`NO_FOG`]
 pub(crate) fn material_flags(resolved: &ResolvedMaterial<'_>) -> u32 {
     let mut flags = 0u32;
     if resolved.two_sided {
@@ -63,6 +64,9 @@ pub(crate) fn material_flags(resolved: &ResolvedMaterial<'_>) -> u32 {
     if resolved.master.on_surface {
         flags |= ON_SURFACE;
     }
+    if resolved.master.no_fog {
+        flags |= NO_FOG;
+    }
     flags
 }
 
@@ -70,6 +74,8 @@ pub(crate) fn material_flags(resolved: &ResolvedMaterial<'_>) -> u32 {
 pub(crate) const UNLIT: u32 = 4;
 /// The layer lies on opaque surfaces and is blended into them before they are lit.
 pub(crate) const ON_SURFACE: u32 = 32;
+/// The air between the eye and the surface does not tint it. `main.wgsl` has the same bit.
+pub(crate) const NO_FOG: u32 = 128;
 
 /// The surface shifts what lies behind it, so the picture is copied right before it draws.
 pub(crate) const BENDS_SCENE: u32 = 64;
