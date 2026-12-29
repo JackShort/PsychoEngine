@@ -438,7 +438,10 @@ priv fn BouncedLight.wake(mut t: BouncedLight, f: FrameBlock, terrain: world.Ter
         let i = if at < head { k } else if at >= old - tail { (at + now - old).to_u32() } else { return .None }
         if holds_sorted(steps, i) || !holds_sorted(moved, i) { .Some(i) } else { .None }
     })
-    for i in stopped { moves.boxes.push(box_span(raw[i.to_u64()])) }
+    // A short move already woke both ends. When its box finally rests,
+    // keep that history while taking one last look. Restarting it as a
+    // new arrival gives a handful of rays too much weight on a still floor.
+    for i in stopped { moves.passing.push(box_span(raw[i.to_u64()])) }
     if !changed {
         if replaced.len() > BOX_CROWD { t.grids.wake_all(SAMPLES_CHANGED) } else {
             let sun = f.read_row(OFF_FRAME_SUN).truncate()
@@ -502,4 +505,36 @@ priv fn BouncedLight.wake_by_lamps(mut t: BouncedLight, lamps: [art.RadianceLigh
     }
     // The others keep the light they last woke probes with, so a slow change adds up.
     t.seen_lamps = [match t.matched.was[i] { .Some(k) => t.seen_lamps[k], .None => lamps[i] } for i in 0u64..lamps.len()]
+}
+
+/// The eight-frame stop timer is a quiet interval. No fresh occluder
+/// has appeared, so probes should keep the history of the short move.
+test "stopping a nearby proxy keeps its moving probe history" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let cells = k.buffer(.Rest, "test", (FLOOR_WORDS_OFFSET.to_u64() + RELIEF_WORDS) * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC) catch { _ => { assert false; return } }
+    let terrain = world.Terrain.default()
+    let ground = ReliefGround { water_y: -10.0f32, painted: false }
+    let light = BouncedLight.new(mut k, cells, terrain, ground, [], [], .High, 256u32, []) catch { _ => { assert false; return } }
+    let frame = FrameBlock.new()
+    let focus = pe_math.vec3(-3.05f32, 1.0f32, 9.86f32)
+    light.grids.follow(focus)
+    let id = light.grids.offset(1u64) + light.grids.levels[1].slot(grid_cell(-3i32, 1i32, 8i32))
+    let rows = [art.RowRange { from: 0u64, to: 1u64 }]
+    for tick in 0u32..15u32 {
+        let shift = if tick == 0u32 { 0.0f32 } else if tick < 14u32 { 0.05f32 } else { 1.79f32 }
+        let offset = pe_math.vec3(shift, 0.0f32, 0.0f32)
+        let proxy = art.BoxProxy.bounds(pe_math.vec3(-3.14f32, 0.97f32, 9.59f32).add(offset),
+            pe_math.vec3(-2.73f32, 1.49f32, 9.91f32).add(offset), pe_math.Vec3.one(), 1u32, 0.0f32)
+        let boxes = [proxy]
+        light.chosen.follow(boxes, focus, 1000u64)
+        let _ = light.wake(frame, terrain, [], boxes, rows, false, false, tick == 0u32)
+        light.chosen.keep()
+        if tick == 0u32 {
+            for i in 0u64..light.grids.samples.len() { light.grids.samples[i] = 60u8 }
+        }
+        let held = light.grids.levels[1].held(light.grids.samples[id])
+        if tick == 1u32 || tick == 1u32 + GOING_STOP.to_u32() { assert held == SAMPLES_BESIDE }
+        if tick == 14u32 { assert held == SAMPLES_NEAR }
+        light.grids.schedule(tick, 12u32, false, [])
+    }
 }
