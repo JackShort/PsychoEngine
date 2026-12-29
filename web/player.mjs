@@ -2131,7 +2131,7 @@ export function createGpuDriver(device, options = {}) {
     },
     onTimingSample: (sample) => {
       if (closed || !sample.raw || sample.generation !== timingGeneration) return
-      const labels = JSON.stringify({ labels: sample.records, prior: sample.prior, custom: sample.custom })
+      const labels = JSON.stringify({ labels: sample.records, prior: sample.prior, custom: sample.custom, slot: sample.slotIndex })
       withU8(e, sample.raw, p => withU8(e, labels, (q, n) =>
         e.pe_gpu_timing_submit(meter, sample.frame, p, sample.raw.length, q, n,
           sample.spans && sample.traceGeneration === traceGeneration)))
@@ -3221,7 +3221,7 @@ function createGpuWorkerDriver(host, sessionId, openInfo) {
     onTiming(msg) {
       tsBusyMask &= ~(1 << msg.slotIndex)
       if (closed || !msg.raw || msg.generation !== timingGeneration) return
-      const labels = JSON.stringify({ labels: msg.records, prior: msg.prior, custom: msg.custom })
+      const labels = JSON.stringify({ labels: msg.records, prior: msg.prior, custom: msg.custom, slot: msg.slotIndex })
       withU8(e, msg.raw, p => withU8(e, labels, (q, n) =>
         e.pe_gpu_timing_submit(meter, msg.frame, p, msg.raw.length, q, n,
           msg.spans && msg.traceGeneration === traceGeneration)))

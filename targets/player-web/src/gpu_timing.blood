@@ -40,6 +40,7 @@ struct GpuTiming {
     last_frame: u32
     last_end: u64
     closing: [u32; 3] = [0u32; 3]
+    stamps: Vec<u64> = []
 }
 
 fn GpuTiming.new() -> GpuTiming {
@@ -193,13 +194,36 @@ fn GpuTiming.recent(t: GpuTiming, index: u64) -> Option<GpuPassTime> {
     if ms > 0.0 { .Some(GpuPassTime { frame: r[0].to_u32(), ms }) } else { .None }
 }
 
+// An omitted or rejected pass can leave an earlier tick in the query set.
+// Labels and pair offsets vary as passes and carried end stamps change.
+// Remember absolute query indices in each set, including the carried stamps.
+priv fn GpuTiming.fresh_stamp(mut t: GpuTiming, bank: Option<u64>, index: u64, tick: u64) -> bool {
+    if tick == 0u64 { return false }
+    let .Some(base) = bank else { return true }
+    let at = base + index
+    if t.stamps[at] == tick { return false }
+    t.stamps[at] = tick
+    true
+}
+
 fn GpuTiming.admit(mut t: GpuTiming, frame: u32, raw: [u64], metadata: str, trace: bool) -> bool {
     let info = std.json.Value.parse(metadata) catch { _ => return false }
     let .Some(.List { items }) = info.get_view("labels") else { return false }
     let prior = if info.get_view("prior") is .Some(value) { value.as_u64() ?? 3u64 } else { 0u64 }
     if prior > 2u64 || items.len() * 2u64 + prior != raw.len() || raw.len() > GPU_MAX_QUERIES.to_u64() { return false }
+    let bank: Option<u64> = .None
+    if info.get_view("slot") is .Some(field) {
+        let .Some(slot) = field.as_u64() else { return false }
+        if slot >= GPU_QUERY_SLOTS.to_u64() { return false }
+        if t.stamps.is_empty() {
+            t.stamps = Vec.filled<u64>(GPU_QUERY_SLOTS.to_u64() * GPU_MAX_QUERIES.to_u64(), 0u64)
+        }
+        bank = .Some(slot * GPU_MAX_QUERIES.to_u64())
+    }
     let closed = 0u64
-    for i in 0u64..prior { closed = std.num.max(closed, raw[i]) }
+    for i in 0u64..prior {
+        if t.fresh_stamp(bank, i, raw[i]) { closed = std.num.max(closed, raw[i]) }
+    }
     let start = 0xffff_ffff_ffff_ffffu64
     let end = 0u64
     let row = [std.f32.NAN; 12]
@@ -211,9 +235,13 @@ fn GpuTiming.admit(mut t: GpuTiming, frame: u32, raw: [u64], metadata: str, trac
     let depth = 0u64
     let depth_end = 0u64
     for i in 0u64..items.len() {
-        let a = raw[prior + i * 2u64]
-        let b = raw[prior + i * 2u64 + 1u64]
-        if a == 0u64 || b < a { continue }
+        let at = prior + i * 2u64
+        let a = raw[at]
+        let b = raw[at + 1u64]
+        // Visit both queries even when one is absent or stale.
+        let begun = t.fresh_stamp(bank, at, a)
+        let ended = t.fresh_stamp(bank, at + 1u64, b)
+        if !begun || !ended || b < a { continue }
         start = std.num.min(start, a)
         end = std.num.max(end, b)
         let ms = (b - a).to_f64() * 1.0e-6
@@ -300,6 +328,8 @@ pub fn pe_gpu_timing_reset(handle: u64, traces_only: bool) -> bool {
     if traces_only { t[0].spans.clear() } else {
         let fresh = GpuTiming.new()
         std.mem.swap(mut fresh.programs, mut t[0].programs)
+        // Resetting the report leaves the browser's query sets alive.
+        std.mem.swap(mut fresh.stamps, mut t[0].stamps)
         t[0] = move fresh
     }
     true
