@@ -1,0 +1,528 @@
+/// W11-1 Real Apple M2 Max Metal GPU + VideoToolbox IOSurface Zero-Copy Verification Suite:
+///   1. Real macOS hardware H.264 `.mp4` decode via AVFoundation / VideoToolbox directly into
+///      `IOSurfaceRef` -> Dawn Metal `SharedTextureMemoryIOSurface` (ZERO CPU pixel copy!),
+///      driven by deterministic `world.CutscenePlaybackState` ticks, presented through
+///      `pe_render.VideoSurfaceRegistry` (`WGSL_VIDEO_SURFACE`) with pillarbox aspect framing
+///      onto a live Metal render target, verified by pixel readback across forward ticks AND
+///      deterministic backward seek!
+///   2. Deterministic in-memory `PEV0` cutscene tick stepping + multi-seat skip-voting cut-to-end
+///      (`skipBy = "all"` across 2 seats) + simultaneous `Fullscreen`, `UiPanel`, and
+///      `WorldSurface` texture routing + `0` Metal validation errors + `0` leaked GPU leases!
+namespace pe.ffi.wgpu
+
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
+priv struct PeWgpuVideoInfo {
+    pub width: u32
+    pub height: u32
+    pub fps_num: u32
+    pub fps_den: u32
+    pub duration_ns: u64
+    pub current_pts_ns: u64
+    pub backend: u32
+    pub flags: u32
+    pub frames_decoded: u32
+    pub zero_copy_frames: u32
+    pub target_tex_id: u32
+    pub pixel_format: u32
+    pub reserved: u64
+}
+
+priv fn PeWgpuVideoInfo.zero() -> PeWgpuVideoInfo {
+    PeWgpuVideoInfo {
+        width: 0u32, height: 0u32, fps_num: 0u32, fps_den: 0u32,
+        duration_ns: 0u64, current_pts_ns: 0u64,
+        backend: 0u32, flags: 0u32, frames_decoded: 0u32, zero_copy_frames: 0u32,
+        target_tex_id: 0u32, pixel_format: 0u32, reserved: 0u64,
+    }
+}
+
+@derive(abi.C)
+priv shareable extern service VideoRaw {
+    fn open(ctx_id: u64, path: [u8], target_tex_id: u32, flags: u32) -> u64 = "pe_wgpu_video_open"
+    fn open_mem(ctx_id: u64, data: [u8], target_tex_id: u32, flags: u32) -> u64 = "pe_wgpu_video_open_mem"
+    fn seek_time(video_id: u64, pts_ns: u64) -> i32 = "pe_wgpu_video_seek_time"
+    fn decode_frame(
+        video_id: u64,
+        target_pts_ns: u64,
+        mut out_pts_ns: u64,
+        mut out_w: u32,
+        mut out_h: u32,
+        mut out_eof: u32,
+    ) -> i32 = "pe_wgpu_video_decode_frame"
+    fn decode_tick(
+        video_id: u64,
+        tick: u32,
+        tick_rate_hz: u32,
+        mut out_pts_ns: u64,
+        mut out_w: u32,
+        mut out_h: u32,
+        mut out_eof: u32,
+    ) -> i32 = "pe_wgpu_video_decode_tick"
+    fn info(video_id: u64, mut out_info: PeWgpuVideoInfo) -> i32 = "pe_wgpu_video_info"
+    fn close(video_id: u64) -> i32 = "pe_wgpu_video_close"
+    fn write_test_mp4(path: [u8], width: u32, height: u32, frame_count: u32, fps: u32) -> i32 = "pe_wgpu_video_write_test_mp4"
+}
+
+priv fn vid_exec_and_check(ctx: u64, mut k: pe_render.Keeper) needs { WgpuRaw, std.test.Asserts } {
+    let report = PeWgpuExecReport.zero()
+    let status = execute_stream(ctx, k.dev.stream.cmds.view_of(), k.dev.stream.payload.view_of(), mut report)
+    if status != 0i32 || report.validation_errors != 0u32 {
+        let why = Vec.filled<u8>(2000u64, 0u8)
+        let n = WgpuRaw.context_last_error(ctx, mut why.items.slice_mut(0u64, 2000u64))
+        let msg = why.to_str_range(0u64, std.num.min(n, 2000u64)) ?? "?"
+        std.test.assert_eq("Metal GPU video error (status=${status}, errs=${report.validation_errors}): ${msg}", msg, "")
+    }
+    assert status == 0i32 && report.validation_errors == 0u32
+    k.dev.begin_frame()
+}
+
+priv fn vid_take_bytes(ctx: u64, req_id: u32, byte_len: u64) -> Vec<u8> needs { WgpuRaw, std.test.Asserts } {
+    let out = Vec.filled<u8>(byte_len, 0u8)
+    let got = -3i64
+    for _ in 0..10000 {
+        got = WgpuRaw.take_readback(ctx, req_id, mut out.items.slice_mut(0u64, byte_len))
+        if got != -3i64 { break }
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32)
+    }
+    assert got == byte_len.to_i64()
+    out
+}
+
+priv fn vid_present_and_read_rgba(
+    ctx: u64,
+    mut k: pe_render.Keeper,
+    mut reg: pe_render.VideoSurfaceRegistry,
+    track_id: str,
+    dst_tex: pe_gpu_abi.Image,
+    dst_view: pe_gpu_abi.ImageView,
+    rb_buf: pe_gpu_abi.Buffer,
+    req_id: u32,
+    dst_w: u32,
+    dst_h: u32,
+    row_bytes: u32,
+    letterbox: bool,
+    mut fences: Vec<gpu.Fence>,
+) -> Vec<u8> needs { WgpuRaw, std.test.Asserts } fails { pe_gpu_abi.AbiError } {
+    let total_bytes = row_bytes.to_u64() * dst_h.to_u64()
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    assert reg.encode_present(mut k, mut enc, track_id, pe_render.VideoPresentOptions {
+        dst_view_id: dst_view.id
+        dst_width: dst_w
+        dst_height: dst_h
+        dst_format: pe_gpu_abi.FMT_RGBA8UNORM
+        clear_target: true
+        letterbox
+    })?
+    enc.copy_image(
+        .Image { image: dst_tex.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+        .Texels { buffer: rb_buf.id, offset: 0u32, row_bytes, rows: dst_h },
+        [dst_w, dst_h, 1u32],
+    )
+    enc.read_later(req_id, rb_buf, 0u32, total_bytes.to_u32())
+    fences.push(k.submit(enc)?)
+    vid_exec_and_check(ctx, mut k)
+    vid_take_bytes(ctx, req_id, total_bytes)
+}
+
+priv fn vid_pixel_rgba(buf: [u8], row_bytes: u32, x: u32, y: u32) -> [u8; 4] {
+    let off = y.to_u64() * row_bytes.to_u64() + x.to_u64() * 4u64
+    [buf[off], buf[off + 1u64], buf[off + 2u64], buf[off + 3u64]]
+}
+
+test "W11-1 Metal GPU: Real Apple Silicon VideoToolbox H.264 MP4 -> IOSurface Zero-Copy -> Dawn Metal WGSL blit" {
+    assert std.mem.size_of<PeWgpuVideoInfo>() == 64u64
+    provide { WgpuRaw, VideoRaw, std.sys.SystemEnv, std.sys.SystemFs } {
+        let no_path: [u8; 0] = []
+        let ctx = WgpuRaw.context_create(
+            BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+            0u32, 0u64, 0u64, 0u32, 0u32, MEMORY_HINT_PERFORMANCE,
+        )
+        if ctx == 0u64 { assert false; return }
+        defer { WgpuRaw.context_destroy(ctx) }
+
+        let info = PeWgpuAdapterInfo {
+            backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+            features: 0u32, name_len: 0u32, name: [0u8; 96],
+        }
+        assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
+        // This test specifically verifies real Apple Silicon Metal + VideoToolbox hardware decode.
+        if info.backend != BACKEND_METAL { return }
+
+        // 1. Synthesize a real 6-frame 64x64 30fps H.264 .mp4 via macOS AVAssetWriter
+        let tmp_dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let mp4_path = "${tmp_dir}/pe_w11_1_videotoolbox_test.mp4"
+        let mp4_bytes: [u8] = mp4_path
+        let wrc = VideoRaw.write_test_mp4(mp4_bytes, 64u32, 64u32, 6u32, 30u32)
+        std.test.assert_eq("AVAssetWriter H.264 MP4 creation", wrc, 0i32)
+        defer { let _ = std.sys.Fs.remove(mp4_path) catch { _ => () } }
+
+        // 2. Create VideoSurfaceRegistry + 64x64 BGRA8 video target + 128x64 RGBA8 pillarbox output
+        let k = pe_render.Keeper.new(128u32, 64u32, 64u64 << 20u64)
+        let reg = pe_render.VideoSurfaceRegistry.create(mut k, pe_gpu_abi.FMT_RGBA8UNORM)?
+        let target_tex_id = reg.register_surface(
+            mut k,
+            "vt_h264",
+            .Fullscreen { letterbox: true },
+            64u32,
+            64u32,
+            pe_gpu_abi.FMT_BGRA8UNORM,
+        )?
+        let (dst_tex, dst_view) = k.seen(
+            .Rest,
+            "vt_present_dst",
+            pe_gpu_abi.ImageDesc {
+                width: 128u32, height: 64u32, format: pe_gpu_abi.FMT_RGBA8UNORM,
+                usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC,
+            },
+            pe_gpu_abi.VIEW_2D,
+        )?
+        // 128 * 4 = 512 bytes/row (already 256-byte aligned!)
+        let row_bytes = 512u32
+        let rb_buf = k.buffer(.Rest, "vt_readback", 512u64 * 64u64, gpu.BUF_MAP_READ)?
+        let fences = Vec.new<gpu.Fence>()
+        fences.push(k.submit(pe_gpu_abi.CommandEncoder.new())?)
+        vid_exec_and_check(ctx, mut k)
+
+        // 3. Open the real H.264 .mp4 on Apple Silicon VideoToolbox
+        let vid = VideoRaw.open(ctx, mp4_bytes, target_tex_id, 0u32)
+        assert vid != 0u64
+        defer { let _ = VideoRaw.close(vid) }
+
+        let vinfo = PeWgpuVideoInfo.zero()
+        assert VideoRaw.info(vid, mut vinfo) == 0i32
+        std.test.assert_eq("Apple VideoToolbox backend", vinfo.backend, 2u32)
+        std.test.assert_eq("MP4 width", vinfo.width, 64u32)
+        std.test.assert_eq("MP4 height", vinfo.height, 64u32)
+        // Bit 2 (4) = zero_copy_capable (SharedTextureMemoryIOSurface)
+        assert (vinfo.flags & 4u32) != 0u32
+
+        // 4. Drive deterministic 60Hz cutscene ticks -> 30fps H.264 frames (tick 0=Red, 2=Green, 4=Blue)
+        let pb = world.CutscenePlaybackState.start(world.CutsceneVideoTrack {
+            track_id: "vt_h264"
+            asset_path: mp4_path.clone()
+            target: .Fullscreen { letterbox: true }
+            start_tick: 0u32
+            duration_ticks: 12u32
+            fps_num: 30u32
+            fps_den: 1u32
+            width: 64u32
+            height: 64u32
+        }, 0u32, 60u32)
+
+        let out_pts = 0u64
+        let out_w = 0u32
+        let out_h = 0u32
+        let out_eof = 0u32
+
+        // Tick 0 -> Frame 0 (Red)
+        assert VideoRaw.decode_frame(vid, pb.target_pts_ns(0u32), mut out_pts, mut out_w, mut out_h, mut out_eof) == 0i32
+        let px0 = vid_present_and_read_rgba(ctx, mut k, mut reg, "vt_h264", dst_tex, dst_view, rb_buf, 2001u32, 128u32, 64u32, row_bytes, true, mut fences)?
+        let bar_l = vid_pixel_rgba(px0.view_of(), row_bytes, 4u32, 32u32)
+        let bar_r = vid_pixel_rgba(px0.view_of(), row_bytes, 123u32, 32u32)
+        let c0 = vid_pixel_rgba(px0.view_of(), row_bytes, 64u32, 32u32)
+        // Pillarbox bars are pure black (0, 0, 0, 255)
+        assert bar_l[0u64] == 0u8 && bar_l[1u64] == 0u8 && bar_l[2u64] == 0u8 && bar_l[3u64] == 255u8
+        assert bar_r[0u64] == 0u8 && bar_r[1u64] == 0u8 && bar_r[2u64] == 0u8 && bar_r[3u64] == 255u8
+        // Frame 0 center pixel is strongly RED
+        assert c0[0u64] > 170u8 && c0[1u64] < 75u8 && c0[2u64] < 75u8
+
+        // Tick 2 (33.33ms) -> Frame 1 (Green)
+        assert VideoRaw.decode_frame(vid, pb.target_pts_ns(2u32), mut out_pts, mut out_w, mut out_h, mut out_eof) == 0i32
+        let px1 = vid_present_and_read_rgba(ctx, mut k, mut reg, "vt_h264", dst_tex, dst_view, rb_buf, 2002u32, 128u32, 64u32, row_bytes, true, mut fences)?
+        let c1 = vid_pixel_rgba(px1.view_of(), row_bytes, 64u32, 32u32)
+        assert c1[1u64] > 170u8 && c1[0u64] < 75u8 && c1[2u64] < 75u8
+
+        // Tick 4 (66.67ms) -> Frame 2 (Blue)
+        assert VideoRaw.decode_frame(vid, pb.target_pts_ns(4u32), mut out_pts, mut out_w, mut out_h, mut out_eof) == 0i32
+        let px2 = vid_present_and_read_rgba(ctx, mut k, mut reg, "vt_h264", dst_tex, dst_view, rb_buf, 2003u32, 128u32, 64u32, row_bytes, true, mut fences)?
+        let c2 = vid_pixel_rgba(px2.view_of(), row_bytes, 64u32, 32u32)
+        assert c2[2u64] > 170u8 && c2[0u64] < 75u8 && c2[1u64] < 75u8
+
+        // Deterministic backward seek to 0ns -> returns to Frame 0 (Red)!
+        assert VideoRaw.seek_time(vid, 0u64) == 0i32
+        assert VideoRaw.decode_frame(vid, 0u64, mut out_pts, mut out_w, mut out_h, mut out_eof) == 0i32
+        let px_back = vid_present_and_read_rgba(ctx, mut k, mut reg, "vt_h264", dst_tex, dst_view, rb_buf, 2004u32, 128u32, 64u32, row_bytes, true, mut fences)?
+        let c_back = vid_pixel_rgba(px_back.view_of(), row_bytes, 64u32, 32u32)
+        assert c_back[0u64] > 170u8 && c_back[1u64] < 75u8 && c_back[2u64] < 75u8
+
+        // Verify REAL zero-copy IOSurface imports occurred on EVERY decoded frame!
+        assert VideoRaw.info(vid, mut vinfo) == 0i32
+        assert vinfo.frames_decoded >= 4u32
+        assert vinfo.zero_copy_frames == vinfo.frames_decoded
+
+        // Full zero-leak teardown!
+        reg.give_back(mut k)
+        k.let_go([dst_view.lease])
+        k.release(.Rest, dst_tex)
+        k.release_buffer(.Rest, rb_buf)
+        fences.push(k.submit(pe_gpu_abi.CommandEncoder.new())?)
+        vid_exec_and_check(ctx, mut k)
+        assert WgpuRaw.context_poll_timeout(ctx, 0u64, 10000u32) == 0i32
+        for fi in 0u64..fences.len() {
+            assert k.dev.complete_fence(fences[fi])
+        }
+        if !k.dev.stream.cmds.is_empty() {
+            vid_exec_and_check(ctx, mut k)
+        }
+        assert k.dev.leases.live_count() == 0u64
+        assert k.dev.leases.retired_count() == 0u64
+    }
+}
+
+test "W11-1 Metal GPU: Deterministic PEV0 cutscene tick stepping, skip-voting cut-to-end, UI/World routing, 0 leaks" {
+    provide { WgpuRaw, VideoRaw } {
+        let no_path: [u8; 0] = []
+        let ctx = WgpuRaw.context_create(
+            BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+            0u32, 0u64, 0u64, 0u32, 0u32, MEMORY_HINT_PERFORMANCE,
+        )
+        if ctx == 0u64 { assert false; return }
+        defer { WgpuRaw.context_destroy(ctx) }
+
+        // 4-frame 60fps deterministic PEV0 clip: Red -> Green -> Blue -> White
+        let pev0 = world.pev0_encode_solid_clip(64u32, 64u32, 60u32, 1u32, [
+            [240u8, 20u8, 20u8, 255u8],
+            [20u8, 240u8, 20u8, 255u8],
+            [20u8, 20u8, 240u8, 255u8],
+            [250u8, 250u8, 250u8, 255u8],
+        ])
+
+        let k = pe_render.Keeper.new(64u32, 64u32, 32u64 << 20u64)
+        let reg = pe_render.VideoSurfaceRegistry.create(mut k, pe_gpu_abi.FMT_RGBA8UNORM)?
+        let fs_tex = reg.register_surface(mut k, "cut_fs", .Fullscreen { letterbox: false }, 64u32, 64u32, pe_gpu_abi.FMT_RGBA8UNORM)?
+        let _ui_tex = reg.register_surface(mut k, "cut_ui", .UiPanel { widget_id: "hud_comms" }, 32u32, 32u32, pe_gpu_abi.FMT_RGBA8UNORM)?
+        let _world_tex = reg.register_surface(mut k, "cut_world", .WorldSurface { entity_id: "tv_monitor", material_slot: 1u32 }, 32u32, 32u32, pe_gpu_abi.FMT_RGBA8UNORM)?
+        assert reg.ui_panel_view("hud_comms") is .Some(_)
+        assert reg.world_material_override("tv_monitor", 1u32) is .Some(_)
+
+        let (dst_tex, dst_view) = k.seen(
+            .Rest,
+            "pev0_present_dst",
+            pe_gpu_abi.ImageDesc {
+                width: 64u32, height: 64u32, format: pe_gpu_abi.FMT_RGBA8UNORM,
+                usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC,
+            },
+            pe_gpu_abi.VIEW_2D,
+        )?
+        // 64 * 4 = 256 bytes/row (exact WebGPU 256-byte row alignment!)
+        let row_bytes = 256u32
+        let rb_buf = k.buffer(.Rest, "pev0_readback", 256u64 * 64u64, gpu.BUF_MAP_READ)?
+        let fences = Vec.new<gpu.Fence>()
+        fences.push(k.submit(pe_gpu_abi.CommandEncoder.new())?)
+        vid_exec_and_check(ctx, mut k)
+
+        let vid = VideoRaw.open_mem(ctx, pev0.view_of(), fs_tex, 0u32)
+        assert vid != 0u64
+        defer { let _ = VideoRaw.close(vid) }
+
+        let vinfo = PeWgpuVideoInfo.zero()
+        assert VideoRaw.info(vid, mut vinfo) == 0i32
+        std.test.assert_eq("PEV0 backend", vinfo.backend, 1u32)
+        std.test.assert_eq("PEV0 width", vinfo.width, 64u32)
+        std.test.assert_eq("PEV0 height", vinfo.height, 64u32)
+
+        // Deterministic cutscene playback with skipBy="all" across 2 seats
+        let pb = world.CutscenePlaybackState.start(world.CutsceneVideoTrack {
+            track_id: "cut_fs"
+            asset_path: "mem://pev0"
+            target: .Fullscreen { letterbox: false }
+            start_tick: 10u32
+            duration_ticks: 4u32
+            fps_num: 60u32
+            fps_den: 1u32
+            width: 64u32
+            height: 64u32
+        }, 10u32, 60u32)
+        pb.with_skip_by("all")
+
+        let out_pts = 0u64
+        let out_w = 0u32
+        let out_h = 0u32
+        let out_eof = 0u32
+
+        // Tick 10 (elapsed 0) -> exact Red (240, 20, 20, 255)
+        assert VideoRaw.decode_frame(vid, pb.target_pts_ns(10u32), mut out_pts, mut out_w, mut out_h, mut out_eof) == 0i32
+        assert out_eof == 0u32
+        let p0 = vid_present_and_read_rgba(ctx, mut k, mut reg, "cut_fs", dst_tex, dst_view, rb_buf, 3001u32, 64u32, 64u32, row_bytes, false, mut fences)?
+        let c0 = vid_pixel_rgba(p0.view_of(), row_bytes, 32u32, 32u32)
+        std.test.assert_eq("tick 10 R", c0[0u64], 240u8)
+        std.test.assert_eq("tick 10 G", c0[1u64], 20u8)
+        std.test.assert_eq("tick 10 B", c0[2u64], 20u8)
+
+        // Seat 0 votes skip (1 of 2 -> NOT skipped yet!) -> Tick 11 -> exact Green (20, 240, 20, 255)
+        assert !pb.vote_skip(0u32, 2u32, 11u32)
+        assert pb.skipped_at_tick is .None
+        assert VideoRaw.decode_frame(vid, pb.target_pts_ns(11u32), mut out_pts, mut out_w, mut out_h, mut out_eof) == 0i32
+        assert out_eof == 0u32
+        let p1 = vid_present_and_read_rgba(ctx, mut k, mut reg, "cut_fs", dst_tex, dst_view, rb_buf, 3002u32, 64u32, 64u32, row_bytes, false, mut fences)?
+        let c1 = vid_pixel_rgba(p1.view_of(), row_bytes, 32u32, 32u32)
+        std.test.assert_eq("tick 11 R", c1[0u64], 20u8)
+        std.test.assert_eq("tick 11 G", c1[1u64], 240u8)
+        std.test.assert_eq("tick 11 B", c1[2u64], 20u8)
+
+        // Seat 1 votes skip (2 of 2 -> SKIPPED!) -> target_pts_ns jumps immediately to end -> exact White (250, 250, 250, 255) + EOF!
+        assert pb.vote_skip(1u32, 2u32, 12u32)
+        assert pb.skipped_at_tick == .Some(12u32)
+        assert VideoRaw.decode_frame(vid, pb.target_pts_ns(12u32), mut out_pts, mut out_w, mut out_h, mut out_eof) == 0i32
+        std.test.assert_eq("skip cut-to-end EOF", out_eof, 1u32)
+        let p_end = vid_present_and_read_rgba(ctx, mut k, mut reg, "cut_fs", dst_tex, dst_view, rb_buf, 3003u32, 64u32, 64u32, row_bytes, false, mut fences)?
+        let c_end = vid_pixel_rgba(p_end.view_of(), row_bytes, 32u32, 32u32)
+        std.test.assert_eq("skip end R", c_end[0u64], 250u8)
+        std.test.assert_eq("skip end G", c_end[1u64], 250u8)
+        std.test.assert_eq("skip end B", c_end[2u64], 250u8)
+
+        // Clean teardown -> 0 Metal validation errors & 0 leaked GPU leases!
+        reg.give_back(mut k)
+        k.let_go([dst_view.lease])
+        k.release(.Rest, dst_tex)
+        k.release_buffer(.Rest, rb_buf)
+        fences.push(k.submit(pe_gpu_abi.CommandEncoder.new())?)
+        vid_exec_and_check(ctx, mut k)
+        assert WgpuRaw.context_poll_timeout(ctx, 0u64, 10000u32) == 0i32
+        for fi in 0u64..fences.len() {
+            assert k.dev.complete_fence(fences[fi])
+        }
+        if !k.dev.stream.cmds.is_empty() {
+            vid_exec_and_check(ctx, mut k)
+        }
+        assert k.dev.leases.live_count() == 0u64
+        assert k.dev.leases.retired_count() == 0u64
+    }
+}
+
+test "W11-1 Metal GPU: In-memory H.264 MP4 -> IOSurface GPU BGRA->RGBA blit + decode_tick + UiPanel & HDR-PQ" {
+    provide { WgpuRaw, VideoRaw, std.sys.SystemEnv, std.sys.SystemFs } {
+        let no_path: [u8; 0] = []
+        let ctx = WgpuRaw.context_create(
+            BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+            0u32, 0u64, 0u64, 0u32, 0u32, MEMORY_HINT_PERFORMANCE,
+        )
+        if ctx == 0u64 { assert false; return }
+        defer { WgpuRaw.context_destroy(ctx) }
+
+        let info = PeWgpuAdapterInfo {
+            backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+            features: 0u32, name_len: 0u32, name: [0u8; 96],
+        }
+        assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
+        if info.backend != BACKEND_METAL { return }
+
+        // Generate a real H.264 MP4, read its raw bytes into memory, and open via open_mem!
+        let tmp_dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let mp4_path = "${tmp_dir}/pe_w11_1_videotoolbox_mem_test.mp4"
+        let mp4_path_bytes: [u8] = mp4_path
+        std.test.assert_eq("AVAssetWriter mem MP4", VideoRaw.write_test_mp4(mp4_path_bytes, 64u32, 64u32, 4u32, 30u32), 0i32)
+        defer { let _ = std.sys.Fs.remove(mp4_path) catch { _ => () } }
+        let mp4_blob = std.sys.Fs.read(mp4_path)?
+        assert mp4_blob.len() > 256u64
+
+        // Target surface is RGBA8Unorm (different from native BGRA IOSurface -> exercises GPU zero-copy blit!)
+        let k = pe_render.Keeper.new(64u32, 64u32, 32u64 << 20u64)
+        let reg = pe_render.VideoSurfaceRegistry.create(mut k, pe_gpu_abi.FMT_RGBA8UNORM)?
+        let ui_tex_id = reg.register_surface(
+            mut k,
+            "mem_ui_h264",
+            .UiPanel { widget_id: "pip_video" },
+            64u32,
+            64u32,
+            pe_gpu_abi.FMT_RGBA8UNORM,
+        )?
+        let (dst_tex, dst_view) = k.seen(
+            .Rest,
+            "mem_ui_dst",
+            pe_gpu_abi.ImageDesc {
+                width: 64u32, height: 64u32, format: pe_gpu_abi.FMT_RGBA8UNORM,
+                usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC,
+            },
+            pe_gpu_abi.VIEW_2D,
+        )?
+        let (hdr_tex, hdr_view) = k.seen(
+            .Rest,
+            "mem_hdr_dst",
+            pe_gpu_abi.ImageDesc {
+                width: 64u32, height: 64u32, format: pe_gpu_abi.FMT_RGBA16FLOAT,
+                usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC,
+            },
+            pe_gpu_abi.VIEW_2D,
+        )?
+        let row_bytes = 256u32
+        let rb_buf = k.buffer(.Rest, "mem_ui_rb", 256u64 * 64u64, gpu.BUF_MAP_READ)?
+        let fences = Vec.new<gpu.Fence>()
+        fences.push(k.submit(pe_gpu_abi.CommandEncoder.new())?)
+        vid_exec_and_check(ctx, mut k)
+
+        let vid = VideoRaw.open_mem(ctx, mp4_blob.view_of(), ui_tex_id, 0u32)
+        assert vid != 0u64
+        defer { let _ = VideoRaw.close(vid) }
+
+        let out_pts = 0u64
+        let out_w = 0u32
+        let out_h = 0u32
+        let out_eof = 0u32
+
+        // Tick 2 @ 60Hz -> 33.33ms -> Frame 1 (Green) via decode_tick!
+        assert VideoRaw.decode_tick(vid, 2u32, 60u32, mut out_pts, mut out_w, mut out_h, mut out_eof) == 0i32
+        // Present into bottom-right UI sub-rect [0.5, 0.5, 0.5, 0.5] + also run HDR-PQ ST.2084 pass!
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        assert reg.encode_present(mut k, mut enc, "mem_ui_h264", pe_render.VideoPresentOptions {
+            dst_view_id: dst_view.id
+            dst_width: 64u32
+            dst_height: 64u32
+            dst_format: pe_gpu_abi.FMT_RGBA8UNORM
+            clear_target: true
+            letterbox: false
+            use_custom_rect: true
+            discard_outside: true
+            custom_rect: [0.5f32, 0.5f32, 0.5f32, 0.5f32]
+            opacity: 1.0f32
+        })?
+        assert reg.encode_present(mut k, mut enc, "mem_ui_h264", pe_render.VideoPresentOptions {
+            dst_view_id: hdr_view.id
+            dst_width: 64u32
+            dst_height: 64u32
+            dst_format: pe_gpu_abi.FMT_RGBA16FLOAT
+            clear_target: true
+            letterbox: false
+            pq_max_nits: 1000.0f32
+            transfer_mode: pe_render.VIDEO_TRANSFER_PQ_TO_LINEAR
+        })?
+        enc.copy_image(
+            .Image { image: dst_tex.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+            .Texels { buffer: rb_buf.id, offset: 0u32, row_bytes, rows: 64u32 },
+            [64u32, 64u32, 1u32],
+        )
+        enc.read_later(4001u32, rb_buf, 0u32, row_bytes * 64u32)
+        fences.push(k.submit(enc)?)
+        vid_exec_and_check(ctx, mut k)
+
+        let px = vid_take_bytes(ctx, 4001u32, 256u64 * 64u64)
+        // Top-left (10, 10) outside UI sub-rect stays clear black (0, 0, 0, 255)
+        let outside = vid_pixel_rgba(px.view_of(), row_bytes, 10u32, 10u32)
+        assert outside[0u64] == 0u8 && outside[1u64] == 0u8 && outside[2u64] == 0u8
+        // Bottom-right (48, 48) inside UI sub-rect shows Frame 1 GREEN via zero-copy BGRA->RGBA blit!
+        let inside = vid_pixel_rgba(px.view_of(), row_bytes, 48u32, 48u32)
+        assert inside[1u64] > 170u8 && inside[0u64] < 75u8 && inside[2u64] < 75u8
+
+        let vinfo = PeWgpuVideoInfo.zero()
+        assert VideoRaw.info(vid, mut vinfo) == 0i32
+        std.test.assert_eq("mem H264 backend", vinfo.backend, 2u32)
+        assert vinfo.zero_copy_frames >= 1u32
+
+        reg.give_back(mut k)
+        k.let_go([dst_view.lease, hdr_view.lease])
+        k.release(.Rest, dst_tex)
+        k.release(.Rest, hdr_tex)
+        k.release_buffer(.Rest, rb_buf)
+        fences.push(k.submit(pe_gpu_abi.CommandEncoder.new())?)
+        vid_exec_and_check(ctx, mut k)
+        assert WgpuRaw.context_poll_timeout(ctx, 0u64, 10000u32) == 0i32
+        for fi in 0u64..fences.len() {
+            assert k.dev.complete_fence(fences[fi])
+        }
+        if !k.dev.stream.cmds.is_empty() {
+            vid_exec_and_check(ctx, mut k)
+        }
+        assert k.dev.leases.live_count() == 0u64
+        assert k.dev.leases.retired_count() == 0u64
+    }
+}

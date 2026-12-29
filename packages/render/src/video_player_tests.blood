@@ -1,0 +1,139 @@
+/// Unit tests for `VideoSurfaceRegistry` & `WGSL_VIDEO_SURFACE` (`video_player.blood`):
+///   - Struct size & std140 layout guarantees (`< 104 B`)
+///   - Deterministic aspect-preserving letterbox / pillarbox math
+///   - All 3 presentation routing modes (`Fullscreen`, `UiPanel`, `WorldSurface` material override)
+///   - Multi-format pipeline caching (RGBA8, BGRA8, HDR RGBA16Float + UI alpha blend)
+///   - Strict `0` leaked GPU leases after `unregister_surface` & `give_back`
+namespace pe_render
+
+test "video_player: std140 layout sizes and deterministic letterbox/pillarbox aspect math" {
+    assert std.mem.size_of<VideoSurfaceParamsGpu>() == 64u64
+    assert std.mem.size_of<VideoPresentOptions>() < 104u64
+
+    // Exact match (16:9 -> 16:9): full [0, 0, 1, 1]
+    let eq = compute_video_letterbox_rect(1920u32, 1080u32, 1280u32, 720u32)
+    assert std.f32.abs(eq[0u64]) < 1.0e-5f32 && std.f32.abs(eq[1u64]) < 1.0e-5f32
+    assert std.f32.abs(eq[2u64] - 1.0f32) < 1.0e-5f32 && std.f32.abs(eq[3u64] - 1.0f32) < 1.0e-5f32
+
+    // Pillarbox (1:1 video on 2:1 ultrawide target): centered x=[0.25, 0.75], full height
+    let pb = compute_video_letterbox_rect(64u32, 64u32, 128u32, 64u32)
+    assert std.f32.abs(pb[0u64] - 0.25f32) < 1.0e-5f32
+    assert std.f32.abs(pb[1u64]) < 1.0e-5f32
+    assert std.f32.abs(pb[2u64] - 0.5f32) < 1.0e-5f32
+    assert std.f32.abs(pb[3u64] - 1.0f32) < 1.0e-5f32
+
+    // Letterbox (2:1 cinema video on 1:1 square target): centered y=[0.25, 0.75], full width
+    let lb = compute_video_letterbox_rect(128u32, 64u32, 64u32, 64u32)
+    assert std.f32.abs(lb[0u64]) < 1.0e-5f32
+    assert std.f32.abs(lb[1u64] - 0.25f32) < 1.0e-5f32
+    assert std.f32.abs(lb[2u64] - 1.0f32) < 1.0e-5f32
+    assert std.f32.abs(lb[3u64] - 0.5f32) < 1.0e-5f32
+}
+
+test "video_player: Fullscreen, UiPanel, and WorldSurface routing + multi-format present + 0 leaked leases" {
+    let k = Keeper.new(1280u32, 720u32, 64u64 << 20u64)
+    assert k.dev.leases.live_count() == 0u64
+
+    let reg = VideoSurfaceRegistry.create(mut k, pe_gpu_abi.FMT_RGBA8UNORM)?
+    let fs_tex = reg.register_surface(
+        mut k,
+        "intro",
+        .Fullscreen { letterbox: true },
+        320u32,
+        180u32,
+        pe_gpu_abi.FMT_BGRA8UNORM,
+    )?
+    let ui_tex = reg.register_surface(
+        mut k,
+        "comms",
+        .UiPanel { widget_id: "hud_comms" },
+        128u32,
+        128u32,
+        pe_gpu_abi.FMT_RGBA8UNORM,
+    )?
+    let world_tex = reg.register_surface(
+        mut k,
+        "billboard",
+        .WorldSurface { entity_id: "jumboscreen_01", material_slot: 2u32 },
+        256u32,
+        128u32,
+        pe_gpu_abi.FMT_RGBA8UNORM,
+    )?
+    assert fs_tex != 0u32 && ui_tex != 0u32 && world_tex != 0u32
+    assert reg.texture_id_of("intro") == .Some(fs_tex)
+    assert reg.ui_panel_view("hud_comms") == reg.view_id_of("comms")
+    assert reg.ui_panel_view("unknown_widget") is .None
+    assert reg.world_material_override("jumboscreen_01", 2u32) == reg.view_id_of("billboard")
+    assert reg.world_material_override("jumboscreen_01", 0u32) is .None
+
+    // Create destination render targets (SDR RGBA8 + HDR RGBA16Float)
+    let (dst_sdr, dst_sdr_view) = k.seen(
+        .Rest,
+        "video_dst_sdr",
+        pe_gpu_abi.ImageDesc {
+            width: 320u32, height: 180u32, format: pe_gpu_abi.FMT_RGBA8UNORM,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC,
+        },
+        pe_gpu_abi.VIEW_2D,
+    )?
+    let (dst_hdr, dst_hdr_view) = k.seen(
+        .Rest,
+        "video_dst_hdr",
+        pe_gpu_abi.ImageDesc {
+            width: 320u32, height: 180u32, format: pe_gpu_abi.FMT_RGBA16FLOAT,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC,
+        },
+        pe_gpu_abi.VIEW_2D,
+    )?
+
+    // Encode Fullscreen SDR blit, UI overlay alpha-blended sub-rect, and HDR-PQ blit
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    assert reg.encode_present(mut k, mut enc, "intro", VideoPresentOptions {
+        dst_view_id: dst_sdr_view.id
+        dst_width: 320u32
+        dst_height: 180u32
+        dst_format: pe_gpu_abi.FMT_RGBA8UNORM
+        clear_target: true
+        letterbox: true
+    })?
+    assert reg.encode_present(mut k, mut enc, "comms", VideoPresentOptions {
+        dst_view_id: dst_sdr_view.id
+        dst_width: 320u32
+        dst_height: 180u32
+        dst_format: pe_gpu_abi.FMT_RGBA8UNORM
+        clear_target: false
+        letterbox: false
+        use_custom_rect: true
+        discard_outside: true
+        custom_rect: [0.70f32, 0.05f32, 0.25f32, 0.25f32]
+        opacity: 0.9f32
+    })?
+    assert reg.encode_present(mut k, mut enc, "billboard", VideoPresentOptions {
+        dst_view_id: dst_hdr_view.id
+        dst_width: 320u32
+        dst_height: 180u32
+        dst_format: pe_gpu_abi.FMT_RGBA16FLOAT
+        clear_target: true
+        letterbox: false
+        pq_max_nits: 1000.0f32
+        transfer_mode: VIDEO_TRANSFER_PQ_TO_LINEAR
+    })?
+    let f1 = k.submit(enc)?
+
+    // Replace an existing surface and unregister another, then retire the entire registry -> 0 leaks!
+    let _ = reg.register_surface(mut k, "comms", .UiPanel { widget_id: "hud_comms" }, 64u32, 64u32)?
+    assert reg.unregister_surface(mut k, "billboard")
+    assert reg.world_material_override("jumboscreen_01", 2u32) is .None
+
+    reg.give_back(mut k)
+    k.let_go([dst_sdr_view.lease, dst_hdr_view.lease])
+    k.release(.Rest, dst_sdr)
+    k.release(.Rest, dst_hdr)
+    let f2 = k.submit(pe_gpu_abi.CommandEncoder.new())?
+
+    assert pe_gpu_abi.validate_command_words(k.dev.stream.cmds.view_of()) == .Some(k.dev.stream.cmd_count)
+    assert k.dev.complete_fence(f1)
+    assert k.dev.complete_fence(f2)
+    assert k.dev.leases.live_count() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
+}
