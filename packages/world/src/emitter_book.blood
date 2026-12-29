@@ -274,6 +274,16 @@ priv struct BirthLine {
     /// How often the actor was destroyed. Particles do not outlive it.
     life: u32
     gone: bool
+    /// Compact incremental trail delta from the most recent `record` call.
+    last_delta: TrailDelta = TrailDelta {}
+}
+
+priv fn BirthLine.clone_line(l: BirthLine) -> BirthLine {
+    BirthLine {
+        trail: l.trail.clone_trail(), shown: l.shown.clone_trail()
+        rates: l.rates.clone(), logged: l.logged, parted: l.parted
+        life: l.life, gone: l.gone, last_delta: l.last_delta
+    }
 }
 
 /// The births of all emitters of a running game. All but `game_trail` is there for the picture alone:
@@ -285,6 +295,9 @@ pub struct EmitterBook {
     priv lines: Vec<BirthLine>
     /// The last tick recorded, `.None` for a state that was just decoded
     priv seen: Option<u32>
+    priv prev_seen: Option<u32> = .None
+    priv delta_tick: Option<u32> = .None
+    priv epoch: u64 = 0u64
 }
 
 pub fn EmitterBook.new(move places: Vec<EmitterPlace>) -> EmitterBook {
@@ -305,6 +318,7 @@ pub fn EmitterBook.change(mut b: EmitterBook, move places: Vec<EmitterPlace>) {
         if b.find(fresh.places[i].id) is .Some(at) { std.mem.swap(mut fresh.lines[i], mut b.lines[at]) }
     }
     fresh.seen = b.seen
+    fresh.epoch = b.epoch + 1u64
     b = move fresh
 }
 
@@ -352,6 +366,8 @@ pub fn EmitterBook.find_next(b: EmitterBook, id: str, mut cursor: u64) -> Option
 
 /// The origin of a streamed world has moved, and all places in it by `by`.
 pub fn EmitterBook.move_by(mut b: EmitterBook, by: [f32; 3]) {
+    b.epoch += 1u64
+    b.delta_tick = .None
     for line in mut b.lines {
         for s in mut line.trail.samples { for c in 0u64..3u64 { s.position[c] += by[c] } }
         for s in mut line.shown.samples { for c in 0u64..3u64 { s.position[c] += by[c] } }
@@ -361,6 +377,7 @@ pub fn EmitterBook.move_by(mut b: EmitterBook, by: [f32; 3]) {
 /// Records one tick. `mounts` holds one entry for each of `places`.
 pub fn EmitterBook.record(mut b: EmitterBook, tick: u32, mounts: [EmitterMount]) {
     assert mounts.len() == b.places.len()
+    b.prev_seen = b.seen
     let n = b.places.len()
     if n > 0u64 {
         let (places, seen): (view Vec<EmitterPlace>, Option<u32>) = (b.places, b.seen)
@@ -377,9 +394,11 @@ pub fn EmitterBook.record(mut b: EmitterBook, tick: u32, mounts: [EmitterMount])
         })
     }
     b.seen = .Some(tick)
+    b.delta_tick = .Some(tick)
 }
 
 priv fn BirthLine.follow_trail(mut l: BirthLine, p: EmitterPlace, tick: u32, mount: EmitterMount) {
+    let was_parted = l.parted
     let now = p.tick(mount, l.trail)
     // The game's trail stops while its actor is hidden. A hidden emitter keeps emitting, and a
     // destroyed one takes its particles along, so the picture follows a copy from the first tick
@@ -396,8 +415,12 @@ priv fn BirthLine.follow_trail(mut l: BirthLine, p: EmitterPlace, tick: u32, mou
         l.shown.refill_for_record(l.trail, tick, p.config)
         l.gone = false
     }
-    l.trail.record(tick, now, p.config)
-    if !l.parted { return }
+    let delta = l.trail.record_delta(tick, now, p.config)
+    if !l.parted {
+        l.last_delta = if !was_parted { delta } else { TrailDelta {} }
+        return
+    }
+    l.last_delta = TrailDelta {}
     if mount.member {
         l.shown.record(tick, EmitterTick { visible: true, ..now }, p.config)
         l.gone = false
@@ -420,7 +443,10 @@ priv fn BirthLine.follow_rate(mut l: BirthLine, p: EmitterPlace, seen: Option<u3
         l.logged = false
     }
     if !l.logged {
-        if mount.member && rate == p.rate && scale.is_authored() && c.burst == 0u32 { return }
+        if mount.member && rate == p.rate && scale.is_authored() && c.burst == 0u32 {
+            l.last_delta = TrailDelta { kind: TRAIL_DELTA_NOOP }
+            return
+        }
         // An actor waiting in its pool has not started. An emitter that enters later starts a pulse.
         // A decoded state does not say when the pulse began, and its burst is over.
         let before = if !mount.member && tick == 0u32 { 0.0f32 }
@@ -432,6 +458,7 @@ priv fn BirthLine.follow_rate(mut l: BirthLine, p: EmitterPlace, seen: Option<u3
         l.life = 0u32
         l.gone = tick == 0u32 && !mount.member
     }
+    l.last_delta = TrailDelta {}
     if mount.member {
         l.rates.record(tick, rate, scale, c)
         l.gone = false
@@ -675,19 +702,69 @@ fn EmitterHistory.fits(h: EmitterHistory, tick: u32) -> bool {
     true
 }
 
+/// Incremental per-tick emitter delta computed on the detached simulation
+/// worker (in parallel with idle draw helpers) and applied in place at publish
+/// time with zero per-tick `EmitterHistory` cloning.
+priv struct EmitterStep {
+    tick: u32
+    prev_seen: Option<u32>
+    epoch: u64
+    count: u64
+    deltas: Vec<TrailDelta>
+    fallbacks: Vec<(u64, BirthLine)>
+}
+
+fn EmitterHistory.capture_step(h: EmitterHistory, tick: u32, prev_epoch: u64) -> Option<EmitterStep> {
+    if h.book.epoch != prev_epoch || h.book.delta_tick != .Some(tick) { return .None }
+    let n = h.book.lines.len()
+    let deltas = Vec.with_capacity<TrailDelta>(n)
+    let fallbacks = Vec.new<(u64, BirthLine)>()
+    for i in 0u64..n {
+        let d = h.book.lines[i].last_delta
+        deltas.push(d)
+        if d.kind == TRAIL_DELTA_FALLBACK {
+            fallbacks.push((i, h.book.lines[i].clone_line()))
+        }
+    }
+    .Some(EmitterStep {
+        tick, prev_seen: h.book.prev_seen, epoch: prev_epoch, count: n
+        deltas: move deltas, fallbacks: move fallbacks
+    })
+}
+
+fn EmitterHistory.fits_step(h: EmitterHistory, step: EmitterStep) -> bool {
+    h.book.epoch == step.epoch && h.book.lines.len() == step.count && h.book.places.len() == step.count
+        && h.book.seen == step.prev_seen
+}
+
+fn EmitterHistory.apply_step(mut h: EmitterHistory, move step: EmitterStep) -> bool {
+    if !h.fits_step(step) { return false }
+    let n = step.count
+    for i in 0u64..n {
+        let d = step.deltas[i]
+        if d.kind != TRAIL_DELTA_FALLBACK {
+            if !h.book.lines[i].trail.apply_delta(d) { return false }
+        }
+    }
+    for item in move step.fallbacks {
+        let (idx, line) = move item
+        h.book.lines[idx] = move line
+    }
+    h.book.prev_seen = h.book.seen
+    h.book.seen = .Some(step.tick)
+    h.book.delta_tick = .Some(step.tick)
+    true
+}
+
 pub fn EmitterHistory.clone_history(h: EmitterHistory) -> EmitterHistory {
     let lines = Vec.with_capacity<BirthLine>(h.book.lines.len())
     for line in h.book.lines {
-        lines.push(BirthLine {
-            trail: line.trail.clone_trail(), shown: line.shown.clone_trail()
-            rates: line.rates.clone(), logged: line.logged, parted: line.parted
-            life: line.life, gone: line.gone
-        })
+        lines.push(line.clone_line())
     }
     EmitterHistory {
         book: EmitterBook {
             places: h.book.places.clone(), by_name: h.book.by_name.clone()
-            lines: move lines, seen: h.book.seen
+            lines: move lines, seen: h.book.seen, epoch: h.book.epoch
         }
         slots: h.slots.clone()
     }

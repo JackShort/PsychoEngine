@@ -42,8 +42,17 @@ export function pe_thread_stack(role) {
   return {role, stack: base + size, tls}
 }
 
+let peControlBuf = null
+let peControlPtr = 0
+let peControlView = null
 function pe_control(e) {
-  return new Int32Array(e.memory.buffer, e.pe_thread_control(), 192)
+  const buf = e.memory.buffer
+  const ptr = e.pe_thread_control()
+  if (peControlView && peControlBuf === buf && peControlPtr === ptr) return peControlView
+  peControlBuf = buf
+  peControlPtr = ptr
+  peControlView = new Int32Array(buf, ptr, 192)
+  return peControlView
 }
 
 export function pe_prepare_stopped() {
@@ -55,10 +64,32 @@ export function pe_prepare_run() {
   const cpu = pe_control(e)
   Atomics.add(cpu, 1, 1)
   try {
+    let warmUntil = 0
     for (;;) {
+      if (Atomics.load(cpu, 2)) return
+      if (e.pe_prepare_help()) {
+        warmUntil = performance.now() + 0.5
+        continue
+      }
+      if (warmUntil > 0) {
+        let spins = 0
+        while (spins < 512) {
+          if (Atomics.load(cpu, 2)) return
+          if ((Atomics.load(cpu, 16) | Atomics.load(cpu, 32)) & 1) break
+          spins++
+        }
+        if ((Atomics.load(cpu, 16) | Atomics.load(cpu, 32)) & 1) continue
+        if (performance.now() < warmUntil) continue
+        warmUntil = 0
+      }
       const pulse = Atomics.load(cpu, 0)
       if (Atomics.load(cpu, 2)) return
-      if (!e.pe_prepare_help()) Atomics.wait(cpu, 0, pulse)
+      if (e.pe_prepare_help()) {
+        warmUntil = performance.now() + 0.5
+        continue
+      }
+      Atomics.wait(cpu, 0, pulse)
+      warmUntil = performance.now() + 0.5
     }
   } finally {
     e.pe_prepare_stopped()
@@ -224,7 +255,9 @@ export class PendingTick {
     }
     const rows = this.outstanding
     const cpu = this.cpu
-    while (rows.length < Math.min(4, Math.max(1, count | 0))) {
+    const limit = Math.min(4, Math.max(1, count | 0))
+    let pushed = 0
+    while (rows.length < limit) {
       const write = Atomics.load(cpu, PE_TICK_WRITE)
       const slot = PE_SLOT(write)
       if (Atomics.load(cpu, slot) !== PE_FREE) break
@@ -237,6 +270,13 @@ export class PendingTick {
       pe_store_handle(cpu, slot + 3, row)
       Atomics.store(cpu, slot, PE_QUEUED)
       Atomics.add(cpu, PE_TICK_WRITE, 1)
+      pushed++
+      if (pushed === 1) {
+        Atomics.add(cpu, PE_TICK_PULSE, 1)
+        Atomics.notify(cpu, PE_TICK_PULSE)
+      }
+    }
+    if (pushed > 1) {
       Atomics.add(cpu, PE_TICK_PULSE, 1)
       Atomics.notify(cpu, PE_TICK_PULSE)
     }

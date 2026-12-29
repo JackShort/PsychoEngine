@@ -16,7 +16,7 @@ priv struct AheadCommit<M, P> {
     motion_tables: bool
     level_tables: bool = false
     body_tables: bool = false
-    defer_history: bool = false
+    emitter_step: Option<EmitterStep> = .None
     probe_fixed_gen: u64 = 0u64
     probe_fixed_rows: u64 = 0u64
     pose_tables: bool = false
@@ -52,11 +52,12 @@ priv struct ParkedTables {
     pose_marks: Vec<u8> = []
     pose_bodies: Vec<BodyRef> = []
     pose_body_places: Vec<u32> = []
+    history: Option<EmitterHistory> = .None
 }
 
 priv fn Arcade.park_immutable(
     mut a: Arcade, level_tables: bool, body_tables: bool, park_probe: bool,
-    pose_tables: bool, park_pose_bodies: bool,
+    pose_tables: bool, park_pose_bodies: bool, park_history: bool,
 ) -> ParkedTables {
     let parked = ParkedTables {}
     if level_tables {
@@ -88,6 +89,9 @@ priv fn Arcade.park_immutable(
         parked.pose_bodies = std.mem.take(mut a.poses.bodies)
         parked.pose_body_places = std.mem.take(mut a.poses.body_places)
     }
+    if park_history {
+        parked.history = std.mem.take(mut a.history)
+    }
     move parked
 }
 
@@ -113,6 +117,7 @@ priv fn Arcade.restore_immutable(mut a: Arcade, move parked: ParkedTables) {
     if !parked.pose_marks.is_empty() { a.poses.marks = move parked.pose_marks }
     if !parked.pose_bodies.is_empty() { a.poses.bodies = move parked.pose_bodies }
     if !parked.pose_body_places.is_empty() { a.poses.body_places = move parked.pose_body_places }
+    if move parked.history is .Some(h) { a.history = .Some(move h) }
 }
 
 priv fn Arcade.swap_level_tables(mut dst: Arcade, mut src: Arcade) {
@@ -155,9 +160,10 @@ pub struct Ahead<M, P> {
     stopped: bool
     // Each generation begins with a complete material table.
     material_base: bool = false
-    /// Emitter history is updated in place on the owner at publication rather
-    /// than deep-cloned across every worker tick.
-    defer_history: bool = false
+    /// Emitter history presence and epoch at the start of the previous tick,
+    /// enabling parallel worker computation with O(emitters) delta handoff.
+    has_history: bool = false
+    history_epoch: u64 = 0u64
     body_revision: u64
     probe_fixed_gen: u64 = 0u64
     pose_bodies_len: u64 = 0u64
@@ -251,11 +257,12 @@ pub fn Run.begin_ahead<M: GameplayModule + std.Storable, P: PluginSet + std.Stor
 pub fn Run.detached_ahead<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(mut r: Run<M, P>) -> Option<Ahead<M, P>> {
     if r.state.tick >= r.state.limit || r.more_than_steps() { return .None }
     r.hand_progress()
-    // Keep emitter trail history solely on the live run; worker steps never
-    // read `Arcade.history` and publication advances it in place from `poses`.
-    let saved_history = std.mem.take(mut r.state.play.history)
+    let has_history = r.state.play.history is .Some(_)
+    let history_epoch = match r.state.play.history {
+        .Some(h) => h.book.epoch
+        .None => 0u64
+    }
     let shadow_state = r.state.clone_state()
-    r.state.play.history = move saved_history
     let ahead = Ahead {
         until: r.state.tick
         revision: r.inputs.revision
@@ -266,7 +273,8 @@ pub fn Run.detached_ahead<M: GameplayModule + std.Storable, P: PluginSet + std.S
         head: 0u64
         open: true
         stopped: false
-        defer_history: true
+        has_history
+        history_epoch
         body_revision: r.state.play.physics.body_revision
         probe_fixed_gen: r.state.play.physics.probe_fixed.generation
         pose_bodies_len: r.state.play.poses.bodies.len()
@@ -456,7 +464,19 @@ priv fn Ahead.finished<M: GameplayModule, P: PluginSet>(
                 ahead.shadow_state.play.runtime.material_step()
             } else { .None }
             ahead.material_base = logged
-            let defer_history = ahead.defer_history && ahead.shadow_state.play.history is .None
+            let cur_has_history = ahead.shadow_state.play.history is .Some(_)
+            let cur_history_epoch = match ahead.shadow_state.play.history {
+                .Some(h) => h.book.epoch
+                .None => 0u64
+            }
+            let emitter_step: Option<EmitterStep> = if tracked && ahead.has_history && cur_has_history {
+                match ahead.shadow_state.play.history {
+                    .Some(h) => h.capture_step(ahead.shadow_state.tick, ahead.history_epoch)
+                    .None => .None
+                }
+            } else { .None }
+            ahead.has_history = cur_has_history
+            ahead.history_epoch = cur_history_epoch
             let level_tables = motion_tables && ahead.shadow_state.play.runtime.levels is .None
             let body_tables = bodies
             let cur_probe_gen = ahead.shadow_state.play.physics.probe_fixed.generation
@@ -481,6 +501,7 @@ priv fn Ahead.finished<M: GameplayModule, P: PluginSet>(
             }
             let parked = ahead.shadow_state.play.park_immutable(
                 level_tables, body_tables, probe_fixed_gen != 0u64, pose_tables, pose_bodies_len != 0u64,
+                emitter_step is .Some(_),
             )
             let state = ahead.shadow_state.checkpoint_copy(actors is .Some(_), false, reuse)
             ahead.shadow_state.play.restore_immutable(move parked)
@@ -492,7 +513,7 @@ priv fn Ahead.finished<M: GameplayModule, P: PluginSet>(
                 motion_tables
                 level_tables
                 body_tables
-                defer_history
+                emitter_step: move emitter_step
                 probe_fixed_gen
                 probe_fixed_rows
                 pose_tables
@@ -585,6 +606,13 @@ priv fn Run.accept_prepared<M: GameplayModule, P: PluginSet + std.Storable>(
     if r.state.play.physics.body_revision != commit.previous_bodies { return false }
     if !commit.state.play.physics.meshes_fit(r.state.play.physics) { return false }
     if commit.level_tables && !(r.state.play.runtime.levels is .None) { return false }
+    if commit.emitter_step is .Some(estep) {
+        let fits = match r.state.play.history {
+            .Some(h) => h.fits_step(estep)
+            .None => false
+        }
+        if !fits { return false }
+    }
     if commit.probe_fixed_gen != 0u64 && (
         r.state.play.physics.probe_fixed.generation != commit.probe_fixed_gen ||
         r.state.play.physics.probe_fixed.rows.len() != commit.probe_fixed_rows
@@ -635,11 +663,11 @@ priv fn Run.accept_prepared<M: GameplayModule, P: PluginSet + std.Storable>(
     }
     r.paused_error = .None
     commit.state.play.physics.receive_meshes(mut r.state.play.physics)
-    if commit.defer_history {
-        // `commit.state.play.poses` is now complete (`now`, `old`, `rows`, `names`, `off`).
-        // Advance the live emitter trail history in place with zero per-tick history cloning.
-        std.mem.swap(mut r.state.play.history, mut commit.state.play.history)
-        commit.state.play.record_emitters(tick)
+    if move commit.emitter_step is .Some(estep) {
+        if std.mem.take(mut r.state.play.history) is .Some(h) {
+            let _ = h.apply_step(move estep)
+            commit.state.play.history = .Some(move h)
+        }
     }
     let old_state = std.mem.replace(mut r.state, move commit.state)
     r.retire_state(move old_state)

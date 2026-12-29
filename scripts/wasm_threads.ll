@@ -685,9 +685,16 @@ publish:
   %was = atomicrmw and ptr %base, i32 -2 acq_rel
   br label %join
 join:
+  %spins = phi i32 [0, %publish], [%next_spins, %spin], [0, %wait]
   %remaining = load atomic i32, ptr %base acquire, align 4
   %released = icmp eq i32 %remaining, 0
-  br i1 %released, label %joined, label %wait
+  br i1 %released, label %joined, label %check_spin
+check_spin:
+  %keep_spinning = icmp ult i32 %spins, 256
+  br i1 %keep_spinning, label %spin, label %wait
+spin:
+  %next_spins = add i32 %spins, 1
+  br label %join
 wait:
   %slept = call i32 @llvm.wasm.memory.atomic.wait32(ptr %base, i32 %remaining, i64 -1)
   br label %join
