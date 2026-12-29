@@ -55,42 +55,126 @@ priv fn SpatialGrid.find_cell(g: SpatialGrid, cx: i32, cy: i32, cz: i32) -> Opti
     .None
 }
 
-priv fn SpatialGrid.insert_into_cell(mut g: SpatialGrid, cx: i32, cy: i32, cz: i32, net_id: u32) {
-    let lo: u64 = 0u64
-    let hi: u64 = g.cells.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
-        let c = g.cells[mid]
-        let cmp = cell_key_cmp(c.cx, c.cy, c.cz, cx, cy, cz)
-        if cmp == 0i32 {
-            g.cells[mid].ids.push(net_id)
-            return
-        }
-        if cmp < 0i32 { lo = mid + 1u64 } else { hi = mid }
-    }
-    let ids = Vec.with_capacity<u32>(4u64)
-    ids.push(net_id)
-    g.cells.push(GridCellEntry { cx, cy, cz, ids: move ids })
-    let pos = g.cells.len() - 1u64
-    while pos > lo {
-        g.cells.swap(pos - 1u64, pos)
-        pos -= 1u64
+@derive(Copy, Eq, Show)
+priv struct CellItem {
+    cx: i32
+    cy: i32
+    cz: i32
+    net_id: u32
+}
+
+@deterministic
+priv fn cell_item_lt(a: CellItem, b: CellItem) -> bool {
+    let c = cell_key_cmp(a.cx, a.cy, a.cz, b.cx, b.cy, b.cz)
+    if c != 0i32 { return c < 0i32 }
+    a.net_id < b.net_id
+}
+
+@deterministic
+priv fn sift_down_cell_items(mut xs: Vec<CellItem>, root_in: u64, end: u64) {
+    let root = root_in
+    while root * 2u64 + 1u64 < end {
+        let child = root * 2u64 + 1u64
+        let swap_idx = root
+        if cell_item_lt(xs[swap_idx], xs[child]) { swap_idx = child }
+        if child + 1u64 < end && cell_item_lt(xs[swap_idx], xs[child + 1u64]) { swap_idx = child + 1u64 }
+        if swap_idx == root { return }
+        xs.swap(root, swap_idx)
+        root = swap_idx
     }
 }
 
-/// Builds a deterministic spatial hash grid from `TickSlab` in `O(entities)`.
+@deterministic
+priv fn sort_cell_items(mut xs: Vec<CellItem>) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    let i = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        sift_down_cell_items(mut xs, i, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        xs.swap(0u64, end)
+        sift_down_cell_items(mut xs, 0u64, end)
+    }
+}
+
+@deterministic
+priv fn sift_down_u32(mut xs: Vec<u32>, root_in: u64, end: u64) {
+    let root = root_in
+    while root * 2u64 + 1u64 < end {
+        let child = root * 2u64 + 1u64
+        let swap_idx = root
+        if xs[swap_idx] < xs[child] { swap_idx = child }
+        if child + 1u64 < end && xs[swap_idx] < xs[child + 1u64] { swap_idx = child + 1u64 }
+        if swap_idx == root { return }
+        xs.swap(root, swap_idx)
+        root = swap_idx
+    }
+}
+
+@deterministic
+priv fn sort_and_dedup_u32_vec(mut xs: Vec<u32>) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    let i = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        sift_down_u32(mut xs, i, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        xs.swap(0u64, end)
+        sift_down_u32(mut xs, 0u64, end)
+    }
+    let w: u64 = 1u64
+    for r in 1u64..n {
+        if xs[r] != xs[w - 1u64] {
+            if w != r { xs[w] = xs[r] }
+            w += 1u64
+        }
+    }
+    xs.truncate(w)
+}
+
+/// Builds a deterministic spatial hash grid from `TickSlab` in `O(N log N)` (zero O(C^2) cell shifts).
 pub fn SpatialGrid.build(slab: TickSlab, cell_size_in: f32) -> SpatialGrid {
     let cell_size = pe_math.f32_max(cell_size_in, 1.0f32)
-    let g = SpatialGrid { cell_size, cells: Vec.new<GridCellEntry>() }
-    for i in 0u64..slab.current.len() {
+    let n = slab.current.len()
+    if n == 0u64 {
+        return SpatialGrid { cell_size, cells: Vec.new<GridCellEntry>() }
+    }
+    let items = Vec.with_capacity<CellItem>(n)
+    for i in 0u64..n {
         let ent = slab.current[i]
         let p = ent.world_pos()
-        let cx = floor_cell_i32(p[0u64] / cell_size)
-        let cy = floor_cell_i32(p[1u64] / cell_size)
-        let cz = floor_cell_i32(p[2u64] / cell_size)
-        g.insert_into_cell(cx, cy, cz, ent.net_id)
+        items.push(CellItem {
+            cx: floor_cell_i32(p[0u64] / cell_size)
+            cy: floor_cell_i32(p[1u64] / cell_size)
+            cz: floor_cell_i32(p[2u64] / cell_size)
+            net_id: ent.net_id
+        })
     }
-    g
+    sort_cell_items(mut items)
+    let cells = Vec.with_capacity<GridCellEntry>(n)
+    let idx: u64 = 0u64
+    while idx < n {
+        let cx = items[idx].cx
+        let cy = items[idx].cy
+        let cz = items[idx].cz
+        let end = idx + 1u64
+        while end < n && items[end].cx == cx && items[end].cy == cy && items[end].cz == cz {
+            end += 1u64
+        }
+        let ids = Vec.with_capacity<u32>(end - idx)
+        for k in idx..end { ids.push(items[k].net_id) }
+        cells.push(GridCellEntry { cx, cy, cz, ids: move ids })
+        idx = end
+    }
+    SpatialGrid { cell_size, cells: move cells }
 }
 
 priv fn sorted_u32_insert(mut xs: Vec<u32>, v: u32) {
@@ -120,6 +204,17 @@ priv fn sorted_u32_contains(xs: [u32], v: u32) -> bool {
     false
 }
 
+priv fn sorted_u32_index(xs: [u32], v: u32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] == v { return .Some(mid) }
+        if xs[mid] < v { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
 /// Returns sorted unique `net_id`s within `radius` metres of `center` (exact match to `relevancy.rs`).
 @deterministic
 pub fn SpatialGrid.query_radius(g: SpatialGrid, slab: TickSlab, center: [f32; 3], radius: f32) -> Vec<u32> {
@@ -145,9 +240,10 @@ pub fn SpatialGrid.query_radius(g: SpatialGrid, slab: TickSlab, center: [f32; 3]
             let dy = p[1u64] - center[1u64]
             let dz = p[2u64] - center[2u64]
             if (dx * dx + dy * dy + dz * dz) <= r_sq {
-                sorted_u32_insert(mut out, ent.net_id)
+                out.push(ent.net_id)
             }
         }
+        sort_and_dedup_u32_vec(mut out)
         return out
     }
 
@@ -167,7 +263,7 @@ pub fn SpatialGrid.query_radius(g: SpatialGrid, slab: TickSlab, center: [f32; 3]
                             let dy = p[1u64] - center[1u64]
                             let dz = p[2u64] - center[2u64]
                             if (dx * dx + dy * dy + dz * dz) <= r_sq {
-                                sorted_u32_insert(mut out, nid)
+                                out.push(nid)
                             }
                         }
                     }
@@ -178,6 +274,7 @@ pub fn SpatialGrid.query_radius(g: SpatialGrid, slab: TickSlab, center: [f32; 3]
         }
         cx += 1i32
     }
+    sort_and_dedup_u32_vec(mut out)
     out
 }
 
@@ -350,6 +447,7 @@ pub struct ViewerContext {
     pub team: Option<str>
     pub anchor_pos: [f32; 3]
     pub anchor_fwd: [f32; 3]
+    pub anchor_id: Option<str> = .None
     pub radius_override: Option<f32>
     pub explicit_ids: Vec<str>
     pub ack: u32
@@ -372,6 +470,7 @@ pub fn ViewerContext.for_seat(
         team: match team { .Some(t) => .Some(t.clone()), .None => .None }
         anchor_pos
         anchor_fwd
+        anchor_id: .None
         radius_override: .None
         explicit_ids: Vec.new<str>()
         ack: 0u32
@@ -379,6 +478,154 @@ pub fn ViewerContext.for_seat(
         ack_tick: .None
         next_seq: 1u32
     }
+}
+
+// ============================================================================
+// 2b. Physics LOS Occlusion Raycast Culling (`relevancy.rs:224-264, 511-520`)
+// ============================================================================
+
+@deterministic
+priv fn ray_aabb_local(o: pe_math.Vec3, d: pe_math.Vec3, hx: f32, hy: f32, hz: f32, max_d: f32) -> Option<f32> {
+    let tmin: f32 = 0.0f32
+    let tmax: f32 = max_d
+    let oa: [f32; 3] = [o.x, o.y, o.z]
+    let da: [f32; 3] = [d.x, d.y, d.z]
+    let ha: [f32; 3] = [hx, hy, hz]
+    for i in 0u64..3u64 {
+        let di = da[i]
+        let oi = oa[i]
+        let hi = ha[i]
+        if std.f32.abs(di) < 1.0e-7f32 {
+            if oi < -hi || oi > hi { return .None }
+        } else {
+            let inv = 1.0f32 / di
+            let t1 = (-hi - oi) * inv
+            let t2 = (hi - oi) * inv
+            let lo = pe_math.f32_min(t1, t2)
+            let up = pe_math.f32_max(t1, t2)
+            tmin = pe_math.f32_max(tmin, lo)
+            tmax = pe_math.f32_min(tmax, up)
+            if tmin > tmax { return .None }
+        }
+    }
+    .Some(tmin)
+}
+
+@deterministic
+priv fn ray_sphere_local(o: pe_math.Vec3, d: pe_math.Vec3, r: f32, max_d: f32) -> Option<f32> {
+    let c = o.dot(o) - r * r
+    if c <= 0.0f32 { return .Some(0.0f32) }
+    let b = o.dot(d)
+    if b > 0.0f32 { return .None }
+    let disc = b * b - c
+    if disc < 0.0f32 { return .None }
+    let t = -b - std.f32.sqrt(disc)
+    if t >= 0.0f32 && t <= max_d { .Some(t) } else { .None }
+}
+
+@deterministic
+priv fn ray_cylinder_side_local(o: pe_math.Vec3, d: pe_math.Vec3, r: f32, hh: f32, max_d: f32) -> Option<f32> {
+    let a = d.x * d.x + d.z * d.z
+    let c = o.x * o.x + o.z * o.z - r * r
+    if c <= 0.0f32 && std.f32.abs(o.y) <= hh { return .Some(0.0f32) }
+    if a < 1.0e-12f32 { return .None }
+    let b = o.x * d.x + o.z * d.z
+    let disc = b * b - a * c
+    if disc < 0.0f32 { return .None }
+    let t = (-b - std.f32.sqrt(disc)) / a
+    if t >= 0.0f32 && t <= max_d {
+        let y = o.y + d.y * t
+        if std.f32.abs(y) <= hh { return .Some(t) }
+    }
+    .None
+}
+
+@deterministic
+priv fn ray_occlusion_shape(o: pe_math.Vec3, d: pe_math.Vec3, shape: OcclusionShape, max_d: f32) -> Option<f32> {
+    match shape {
+        .Box { hx, hy, hz } => ray_aabb_local(o, d, hx, hy, hz, max_d)
+        .Sphere { radius } => ray_sphere_local(o, d, radius, max_d)
+        .Capsule { radius, half_height } => {
+            let best: f32 = max_d + 1.0f32
+            if ray_cylinder_side_local(o, d, radius, half_height, max_d) is .Some(t) { best = pe_math.f32_min(best, t) }
+            let o_top = pe_math.Vec3 { x: o.x, y: o.y - half_height, z: o.z }
+            if ray_sphere_local(o_top, d, radius, max_d) is .Some(t) { best = pe_math.f32_min(best, t) }
+            let o_bot = pe_math.Vec3 { x: o.x, y: o.y + half_height, z: o.z }
+            if ray_sphere_local(o_bot, d, radius, max_d) is .Some(t) { best = pe_math.f32_min(best, t) }
+            if best <= max_d { .Some(best) } else { .None }
+        }
+        .Cylinder { radius, half_height } => {
+            let best: f32 = max_d + 1.0f32
+            if ray_cylinder_side_local(o, d, radius, half_height, max_d) is .Some(t) { best = pe_math.f32_min(best, t) }
+            if std.f32.abs(d.y) > 1.0e-7f32 {
+                let caps: [f32; 2] = [-half_height, half_height]
+                for ci in 0u64..2u64 {
+                    let t = (caps[ci] - o.y) / d.y
+                    if t >= 0.0f32 && t <= max_d {
+                        let px = o.x + d.x * t
+                        let pz = o.z + d.z * t
+                        if px * px + pz * pz <= radius * radius {
+                            best = pe_math.f32_min(best, t)
+                        }
+                    }
+                }
+            }
+            if best <= max_d { .Some(best) } else { .None }
+        }
+    }
+}
+
+/// Exact port of Rust `plugins/network/src/relevancy.rs::is_occluded` (`lines 224-264`).
+/// Returns `true` when any solid physics collider or terrain blocks the eye-to-target
+/// line of sight at least 0.25 m before reaching `target_id`.
+@deterministic
+pub fn is_occluded(
+    rules: NetworkRules,
+    slab: TickSlab,
+    observer: [f32; 3],
+    target: [f32; 3],
+    eye_height: f32,
+    observer_id: Option<str>,
+    target_id: str,
+) -> bool {
+    if rules.occluders.is_empty() { return false }
+    let o = pe_math.Vec3 { x: observer[0u64], y: observer[1u64] + eye_height, z: observer[2u64] }
+    let t = pe_math.Vec3 { x: target[0u64], y: target[1u64] + eye_height, z: target[2u64] }
+    let diff = t.sub(o)
+    let dist = diff.length()
+    if dist < 0.3f32 { return false }
+    let dir = diff.scale(1.0f32 / dist)
+
+    // Terrain plane check (when terrain is present and not Void).
+    if rules.terrain_elevation is .Some(elev) {
+        if std.f32.abs(dir.y) > 1.0e-7f32 {
+            let th = (elev - o.y) / dir.y
+            if th >= 0.0f32 && th + 0.25f32 < dist { return true }
+        }
+    }
+
+    for i in 0u64..rules.occluders.len() {
+        let ob = rules.occluders[i]
+        if !ob.enabled || ob.id == target_id { continue }
+        if observer_id is .Some(oid) && ob.id == oid { continue }
+        let pos = ob.default_pos
+        let rot = ob.default_rot
+        if slab.table.get_id(ob.id) is .Some(nid) {
+            if slab.get_view(nid) is .Some(qent) {
+                pos = qent.world_pos()
+                rot = unpack_quat_smallest_three(qent.rot)
+            }
+        }
+        let inv_q = pe_math.Quat.from_array(rot).normalize_or_identity().conjugate()
+        let lo = inv_q.mul_vec3(o.sub(pe_math.Vec3.from_array(pos)))
+        let ld = inv_q.mul_vec3(dir)
+        if ray_occlusion_shape(lo, ld, ob.shape, dist) is .Some(hit_d) {
+            if hit_d + 0.25f32 < dist {
+                return true
+            }
+        }
+    }
+    false
 }
 
 pub struct ProjectedPacket {
@@ -548,27 +795,50 @@ pub fn project_for_seat_with_state(
         }
     }
 
-    // 2. Spatial relevancy + owned entity guarantee + explicit IDs.
+    // 2. Spatial relevancy + owned entity guarantee + explicit IDs + optional LOS occlusion.
+    let anchor_id_eff: Option<str> = match viewer.anchor_id {
+        .Some(aid) => .Some(aid.clone())
+        .None => match viewer.seat {
+            .Some(si) => if si < cfg.seats.len() && !cfg.seats[si].entities.is_empty() {
+                .Some(cfg.seats[si].entities[0u64].clone())
+            } else { .None }
+            .None => .None
+        }
+    }
     let spatial_hits = grid.query_radius(slab, viewer.anchor_pos, radius)
-    let relevant = Vec.new<u32>()
+    let relevant = Vec.with_capacity<u32>(allowed_ids.len())
     for i in 0u64..allowed_ids.len() {
         let nid = allowed_ids[i]
         let owner = allowed_owners[i]
         let is_owned = viewer.seat is .Some(vs) && owner == .Some(vs)
         if !is_owned {
+            let .Some(ent) = slab.get_view(nid) else { continue }
             if !viewer.explicit_ids.is_empty() {
-                let name = slab.table.get_name(nid).unwrap_or("")
                 let listed = for ei in 0u64..viewer.explicit_ids.len() {
-                    if viewer.explicit_ids[ei] == name { break true }
+                    if viewer.explicit_ids[ei] == ent.id { break true }
                 } else { false }
                 if !listed { continue }
             }
             if !sorted_u32_contains(spatial_hits.view_of(), nid) {
                 continue
             }
+            if rel.occlusion
+                && is_occluded(
+                    rules,
+                    slab,
+                    viewer.anchor_pos,
+                    ent.world_pos(),
+                    rel.occlusion_eye_height,
+                    anchor_id_eff,
+                    ent.id,
+                )
+            {
+                continue
+            }
         }
-        sorted_u32_insert(mut relevant, nid)
+        relevant.push(nid)
     }
+    sort_and_dedup_u32_vec(mut relevant)
 
     // 3. Enforce parent-before-child integrity (promote visible ancestors, prune forbidden children).
     let promoted = Vec.new<u32>()
@@ -596,12 +866,13 @@ pub fn project_for_seat_with_state(
     let clean_relevant = Vec.with_capacity<u32>(relevant.len() + promoted.len())
     for i in 0u64..relevant.len() {
         if !sorted_u32_contains(forbidden.view_of(), relevant[i]) {
-            sorted_u32_insert(mut clean_relevant, relevant[i])
+            clean_relevant.push(relevant[i])
         }
     }
     for i in 0u64..promoted.len() {
-        sorted_u32_insert(mut clean_relevant, promoted[i])
+        clean_relevant.push(promoted[i])
     }
+    sort_and_dedup_u32_vec(mut clean_relevant)
 
     // 4. Removals ordered child-before-parent (depth descending, net_id ascending).
     let removed_net_ids = Vec.new<u32>()
@@ -655,11 +926,8 @@ pub fn project_for_seat_with_state(
             continue
         }
 
-        // Lookup owner & team in allowed arrays
-        let a_idx: u64 = 0u64
-        for ai in 0u64..allowed_ids.len() {
-            if allowed_ids[ai] == nid { a_idx = ai; break }
-        }
+        // Binary-search owner & team in sorted allowed_ids (O(log N) instead of O(N)).
+        let a_idx = sorted_u32_index(allowed_ids.view_of(), nid) ?? 0u64
         let owner = allowed_owners[a_idx]
         let target_team: Option<str> = match allowed_teams[a_idx] { .Some(t) => .Some(t.clone()), .None => .None }
         let filtered_comps = filter_components(rules, ent, owner, target_team, viewer)
@@ -745,17 +1013,22 @@ pub fn project_for_seat_with_state(
         let nid = candidates[c_idx].net_id
         if sorted_u32_contains(selected_set.view_of(), nid) { continue }
 
-        // Gather entity + unsent candidate ancestors.
+        // Gather entity + unsent candidate ancestors via O(log N) binary search in `candidates`.
         let bundle = Vec.new<u64>()
         let cur = nid
         let steps: u64 = 0u64
         while cur != 0u32 && steps <= slab.current.len() {
             if !sorted_u32_contains(selected_set.view_of(), cur) {
-                for ci2 in 0u64..candidates.len() {
-                    if candidates[ci2].net_id == cur {
-                        bundle.push(ci2)
+                let lo_c: u64 = 0u64
+                let hi_c: u64 = candidates.len()
+                while lo_c < hi_c {
+                    let mid_c = lo_c + (hi_c - lo_c) / 2u64
+                    let cid = candidates[mid_c].net_id
+                    if cid == cur {
+                        bundle.push(mid_c)
                         break
                     }
+                    if cid < cur { lo_c = mid_c + 1u64 } else { hi_c = mid_c }
                 }
             }
             cur = match slab.get_view(cur) { .Some(pe) => pe.parent_net_id, .None => 0u32 }
@@ -826,8 +1099,18 @@ pub fn project_for_seat_with_state(
                 names.push(WireNameBinding { net_id: ent.parent_net_id, name: move pname })
             }
         }
-        for ci2 in 0u64..candidates.len() {
-            if candidates[ci2].net_id == nid {
+        // Binary-search `nid` in sorted `candidates` (O(log N) instead of O(N)).
+        let lo_c: u64 = 0u64
+        let hi_c: u64 = candidates.len()
+        let found_c: Option<u64> = .None
+        while lo_c < hi_c {
+            let mid_c = lo_c + (hi_c - lo_c) / 2u64
+            let cid = candidates[mid_c].net_id
+            if cid == nid { found_c = .Some(mid_c); break }
+            if cid < nid { lo_c = mid_c + 1u64 } else { hi_c = mid_c }
+        }
+        if found_c is .Some(ci2) {
+            {
                 let d = candidates[ci2].delta
                 let fc = candidates[ci2].components
                 if !selected_ids.is_empty() {
@@ -886,7 +1169,6 @@ pub fn project_for_seat_with_state(
                 seat_state.remove_starvation(nid)
                 seat_state.total_delivered += 1u64
                 selected_ids.push(ent.id.clone())
-                break
             }
         }
     }

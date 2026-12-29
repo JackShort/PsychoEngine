@@ -162,10 +162,57 @@ pub fn BinaryEntityDelta.from_quantized(
     })
 }
 
+@deterministic
+@inline
+priv fn uvarint_len(v_in: u64) -> u64 {
+    let v = v_in
+    let n: u64 = 1u64
+    while v >= 0x80u64 {
+        v = v >> 7u64
+        n += 1u64
+    }
+    n
+}
+
+@deterministic
+@inline
+priv fn ivarint_len(v: i32) -> u64 {
+    uvarint_len(zigzag_encode(v).to_u64())
+}
+
+@deterministic
 pub fn BinaryEntityDelta.estimated_bytes(d: BinaryEntityDelta) -> u64 {
-    let buf = Vec.with_capacity<u8>(32u64)
-    encode_entity(mut buf, d)
-    buf.len()
+    let n = uvarint_len(d.net_id.to_u64()) + uvarint_len(d.field_mask.to_u64())
+    if (d.field_mask & BIT_POS) != 0u16 {
+        n += ivarint_len(d.pos[0u64]) + ivarint_len(d.pos[1u64]) + ivarint_len(d.pos[2u64])
+    }
+    if (d.field_mask & BIT_ROT) != 0u16 {
+        n += 4u64
+    }
+    if (d.field_mask & BIT_SCALE) != 0u16 {
+        n += ivarint_len(d.scale[0u64]) + ivarint_len(d.scale[1u64]) + ivarint_len(d.scale[2u64])
+    }
+    if (d.field_mask & BIT_VIS) != 0u16 {
+        n += 1u64
+    }
+    if (d.field_mask & BIT_ANIM) != 0u16 {
+        let cb: [u8] = d.clip
+        n += uvarint_len(cb.len()) + cb.len() + uvarint_len(d.seconds_ms.to_u64())
+    }
+    if (d.field_mask & BIT_STYLE) != 0u16 {
+        n += 4u64 + uvarint_len(d.emission.to_u64())
+    }
+    if (d.field_mask & BIT_PARENT) != 0u16 {
+        n += uvarint_len(d.parent_net_id.to_u64())
+    }
+    if (d.field_mask & BIT_COMPONENTS) != 0u16 {
+        let clen: u64 = match d.components_json {
+            .Some(raw) => raw.len()
+            .None => 2u64
+        }
+        n += uvarint_len(clen) + clen
+    }
+    n
 }
 
 @derive(Eq, Show)

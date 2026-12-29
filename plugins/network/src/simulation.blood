@@ -477,8 +477,11 @@ pub struct Authority {
     pub processed_tick: pe_codec.SortedMap<u32>
     /// Ring buffer of historical authoritative `SimWorld` snapshots for lag-comp rewind (`<= lag_ticks + 1`).
     rewind_ring: Vec<SimWorld>
+    rewind_head: u64 = 0u64
     pub rewind_cap: u64
 }
+
+pub fn Authority.pending_count(a: Authority) -> u64 { a.scheduled.len() }
 
 pub fn Authority.new(move world: SimWorld, lag_ticks: u32) -> Authority {
     let base = world.tick
@@ -494,6 +497,7 @@ pub fn Authority.new(move world: SimWorld, lag_ticks: u32) -> Authority {
         processed: pe_codec.SortedMap.new<u32>()
         processed_tick: pe_codec.SortedMap.new<u32>()
         rewind_ring: move ring
+        rewind_head: 0u64
         rewind_cap: cap
     }
 }
@@ -668,16 +672,15 @@ fn Authority.advance_game<G: RoomGame>(mut a: Authority, cfg: RoomConfig, mut tr
     }
     a.authority_steps += 1u64
 
-    // Record rewind history snapshot.
-    if a.rewind_ring.len() >= a.rewind_cap && !a.rewind_ring.is_empty() {
-        let ri: u64 = 0u64
-        while ri + 1u64 < a.rewind_ring.len() {
-            a.rewind_ring.swap(ri, ri + 1u64)
-            ri += 1u64
+    // Record rewind history snapshot in O(1) using circular ring overwrite.
+    if a.rewind_cap > 0u64 {
+        if a.rewind_ring.len() < a.rewind_cap {
+            a.rewind_ring.push(a.world.duplicate())
+        } else {
+            a.rewind_ring[a.rewind_head] = a.world.duplicate()
+            a.rewind_head = (a.rewind_head + 1u64) % a.rewind_cap
         }
-        a.rewind_ring.truncate(a.rewind_ring.len() - 1u64)
     }
-    a.rewind_ring.push(a.world.duplicate())
 
     let ev_ids = Vec.new<str>()
     for ei in ev_start..a.world.events.len() {
@@ -721,12 +724,20 @@ pub fn Trace.new() -> Trace {
 pub fn Trace.note(mut t: Trace, tick: u32, kind: str, client: str, detail: str) {
     t.cursor += 1u64
     if t.entries.len() >= 8192u64 {
-        let i: u64 = 0u64
-        while i + 1u64 < t.entries.len() {
-            t.entries.swap(i, i + 1u64)
-            i += 1u64
+        // Amortized O(1) batch trim instead of per-call O(8192) front-shift swaps.
+        let keep_from: u64 = 1024u64
+        let trimmed = Vec.with_capacity<TraceEntry>(8192u64)
+        for i in keep_from..t.entries.len() {
+            let e = t.entries[i]
+            trimmed.push(TraceEntry {
+                cursor: e.cursor
+                tick: e.tick
+                kind: e.kind.clone()
+                client: e.client.clone()
+                detail: e.detail.clone()
+            })
         }
-        t.entries.truncate(t.entries.len() - 1u64)
+        t.entries = move trimmed
     }
     t.entries.push(TraceEntry {
         cursor: t.cursor
@@ -746,41 +757,69 @@ pub struct DiagnosticFault {
     pub amount: f32
 }
 
-/// Bounded ring buffer storing unacknowledged client inputs for prediction & rollback replay.
+/// Bounded O(1) ring buffer storing unacknowledged client inputs for prediction & rollback replay.
 pub struct InputRingBuffer {
     pub capacity: u64
     priv items: Vec<Proposal>
+    priv head: u64 = 0u64
+    priv count: u64 = 0u64
 }
 
 pub fn InputRingBuffer.new(capacity: u64) -> InputRingBuffer {
-    InputRingBuffer { capacity, items: Vec.with_capacity<Proposal>(capacity) }
+    InputRingBuffer { capacity, items: Vec.with_capacity<Proposal>(capacity), head: 0u64, count: 0u64 }
 }
 
-pub fn InputRingBuffer.len(b: InputRingBuffer) -> u64 { b.items.len() }
+pub fn InputRingBuffer.len(b: InputRingBuffer) -> u64 { b.count }
 
 pub fn InputRingBuffer.push(mut b: InputRingBuffer, move p: Proposal) {
-    if b.items.len() >= b.capacity && !b.items.is_empty() {
-        let i: u64 = 0u64
-        while i + 1u64 < b.items.len() {
-            b.items.swap(i, i + 1u64)
-            i += 1u64
-        }
-        b.items.truncate(b.items.len() - 1u64)
+    if b.capacity == 0u64 { return }
+    if b.items.len() < b.capacity {
+        b.items.push(move p)
+        b.count += 1u64
+    } else if b.count < b.capacity {
+        let slot = (b.head + b.count) % b.capacity
+        b.items[slot] = move p
+        b.count += 1u64
+    } else {
+        b.items[b.head] = move p
+        b.head = (b.head + 1u64) % b.capacity
     }
-    b.items.push(move p)
 }
 
 pub fn InputRingBuffer.prune_acked(mut b: InputRingBuffer, ack_seq: u32) {
-    let kept = Vec.with_capacity<Proposal>(b.items.len())
-    for i in 0u64..b.items.len() {
-        if b.items[i].sequence > ack_seq {
-            kept.push(b.items[i].duplicate())
+    while b.count > 0u64 && b.items[b.head].sequence <= ack_seq {
+        b.head = (b.head + 1u64) % b.items.len()
+        b.count -= 1u64
+    }
+    if b.count == 0u64 {
+        b.head = 0u64
+        return
+    }
+    // Check if any out-of-order acked item remains after the front.
+    let has_stale = false
+    let n = b.items.len()
+    for i in 0u64..b.count {
+        if b.items[(b.head + i) % n].sequence <= ack_seq {
+            has_stale = true
+            break
         }
     }
+    if !has_stale { return }
+    let kept = Vec.with_capacity<Proposal>(b.capacity)
+    for i in 0u64..b.count {
+        let slot = (b.head + i) % n
+        if b.items[slot].sequence > ack_seq {
+            kept.push(b.items[slot].duplicate())
+        }
+    }
+    b.count = kept.len()
     b.items = move kept
+    b.head = 0u64
 }
 
-pub fn InputRingBuffer.at(b: InputRingBuffer, idx: u64) -> view Proposal { b.items[idx] }
+pub fn InputRingBuffer.at(b: InputRingBuffer, idx: u64) -> view Proposal {
+    b.items[(b.head + idx) % b.items.len()]
+}
 
 @derive(Copy, Eq, Show)
 pub struct PredictionErrors {

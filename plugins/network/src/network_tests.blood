@@ -2186,3 +2186,118 @@ test "network_listener_restarts_keep_the_game_and_rotate_secrets" {
     assert promoted.find_invitation(first) is .Some(0u64)
     assert promoted.find_invitation(first) is .Some(0u64)
 }
+
+test "w7_f4_network_los_occlusion_numeric_replica_salt_envelope_and_rings" {
+    // 1. [SECURITY] LOS physics raycast occlusion culling behind a solid static wall
+    let game_json = r#"{"seed":42,"terrain":{"form":"flat","elevation":0,"water":"dry"}}"#
+    let scene_json = r#"{"entities":[{"id":"p0","components":{"Transform":{"translation":[-8,1,0]},"Driver":{"visibility":"all"}}},{"id":"p1","components":{"Transform":{"translation":[8,1,0]},"Driver":{"visibility":"all"}}},{"id":"p0Secret","components":{"Transform":{"translation":[-8,1,0]},"Driver":{"visibility":"owner"}}},{"id":"p1Secret","components":{"Transform":{"translation":[8,1,0]},"Driver":{"visibility":"owner"}}},{"id":"vault","components":{"Transform":{"translation":[0,1,0]},"Driver":{"visibility":"serverOnly"}}},{"id":"farActor","components":{"Transform":{"translation":[200,1,0]},"Driver":{"visibility":"all"}}},{"id":"wall","components":{"Transform":{"translation":[0,2,0]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.5,3,7]}}}},{"id":"ball","components":{"Transform":{"translation":[-4,1,2]},"Body":{"kind":"dynamic","shape":{"type":"sphere","radius":0.5},"mass":1}}}]}"#
+    let open_args = r#"{"mode":"projected","seed":42,"diagnostics":"off","snapshotTicks":1,"relevancy":{"cellSize":16,"radius":40,"dormancyTicks":3,"byteBudget":4096,"occlusion":true,"occlusionEyeHeight":1.5},"seats":[{"axes":["moveX"],"entities":["p0","p0Secret"],"team":"blue"},{"axes":["moveY"],"entities":["p1","p1Secret"],"team":"red"}]}"#
+    let open_val = std.json.Value.parse(open_args) catch { _ => { assert false; return } }
+    let cfg = RoomConfig.open_args(open_val, "b1", 42u32, "projected", .None) catch { _ => { assert false; return } }
+    let (rules, world) = cfg.projection(.Some(game_json), .Some(scene_json), open_val)?
+    assert cfg.relevancy.occlusion && rules.occluders.len() >= 2u64
+    let slab = TickSlab.new()
+    let srcs = world.to_slab_sources()
+    slab.capture(0u32, srcs.view_of())
+    let grid = SpatialGrid.build(slab, cfg.relevancy.cell_size)
+    let viewer = ViewerContext.for_seat("alice", 0u64, .Some("blue"), [-8.0f32, 1.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32])
+    viewer.anchor_id = .Some("p0")
+    let st = SeatProjectionState.new()
+    let proj = project_for_seat_with_state(cfg, rules, slab, grid, viewer, mut st, 0u32, true, false, Vec.new<BinaryEvent>(), "{}", .None)
+    let has_p0 = false; let has_p0_sec = false; let has_wall = false; let has_ball = false
+    let has_p1 = false; let has_p1_sec = false; let has_vault = false; let has_far = false
+    for i in 0u64..proj.binary.entities.len() {
+        let nid = proj.binary.entities[i].net_id
+        let nm = slab.table.get_name(nid) ?? ""
+        if nm == "p0" { has_p0 = true }
+        if nm == "p0Secret" { has_p0_sec = true }
+        if nm == "wall" { has_wall = true }
+        if nm == "ball" { has_ball = true }
+        if nm == "p1" { has_p1 = true }
+        if nm == "p1Secret" { has_p1_sec = true }
+        if nm == "vault" { has_vault = true }
+        if nm == "farActor" { has_far = true }
+    }
+    assert has_p0 && has_p0_sec && has_wall && has_ball
+    assert !has_p1 && !has_p1_sec && !has_vault && !has_far
+
+    // Turning occlusion off makes p1 visible again (within radius 40)
+    let cfg_no_occ = RoomConfig.open_args(open_val, "b1", 42u32, "projected", .None) catch { _ => { assert false; return } }
+    cfg_no_occ.relevancy.occlusion = false
+    let st2 = SeatProjectionState.new()
+    let proj_no_occ = project_for_seat_with_state(cfg_no_occ, rules, slab, grid, viewer, mut st2, 0u32, true, false, Vec.new<BinaryEvent>(), "{}", .None)
+    let sees_p1_no_occ = for i in 0u64..proj_no_occ.binary.entities.len() {
+        if (slab.table.get_name(proj_no_occ.binary.entities[i].net_id) ?? "") == "p1" { break true }
+    } else { false }
+    assert sees_p1_no_occ
+
+    // 2. Replica.decode emits `changed` in strict numeric u32 net_id order (1..12, NOT 1,10,11,12,2..)
+    let d_pkt = BinaryDeltaFrame {
+        flags: FLAG_BASELINE | FLAG_PROJECTED | FLAG_ACK_SEQ
+        from_tick: 0u32, to_tick: 1u32, server_tick: 1u32, ack: 1u32, next_seq: 2u32
+        seat: 0u8, generation: 1u32, digest: ""
+        names: Vec.new<WireNameBinding>(), entities: Vec.new<BinaryEntityDelta>(), removed: Vec.new<u32>()
+        state_json: .None, events: Vec.new<BinaryEvent>(), clock_json: .None, commits: Vec.new<WireCommit>()
+        ack_seq: .Some(1u32), ack_tick: .Some(1u32)
+    }
+    for id in 1u32..=12u32 {
+        d_pkt.names.push(WireNameBinding { net_id: id, name: "actor_${id}" })
+        let ed = BinaryEntityDelta {
+            net_id: id, field_mask: BIT_POS
+            pos: [id.to_i32() * 1000i32, 0i32, -id.to_i32() * 500i32]
+            rot: 0u32, scale: [1000i32, 1000i32, 1000i32], visible: true, clip: ""
+            seconds_ms: 0u32, tint: [0u8; 3], emission: 0u16, opacity: 255u8, parent_net_id: 0u32
+            components_json: .None
+        }
+        // Also verify zero-alloc `estimated_bytes` matches actual `encode_entity` length!
+        let enc_e = Vec.new<u8>()
+        encode_entity(mut enc_e, ed)
+        assert ed.estimated_bytes() == enc_e.len()
+        d_pkt.entities.push(move ed)
+    }
+    let raw_b1 = encode_delta(d_pkt)
+    let rep = Replica.new()
+    let decoded_json = rep.decode(raw_b1.view_of())?
+    let dec_v = std.json.Value.parse(decoded_json) catch { _ => { assert false; return } }
+    let .Some(.List { items: ch }) = dec_v.get_view("changed") else { assert false; return }
+    assert ch.len() == 12u64
+    for i in 0u64..12u64 {
+        let .List { items: pair } = ch[i] else { assert false; return }
+        assert pair[0u64].as_u64() == .Some(i + 1u64)
+    }
+
+    // 3. Seeded channel impairment salt matches Rust `world::fingerprint(&(seed, client, direction))`
+    let h_salt = pe_codec.Blake3Hasher.new()
+    h_salt.update_str("[77,\"c0\",\"input\"]")
+    let expected_dig = h_salt.finish_bytes()
+    let expected_salt = u32_from_be_bytes_at(expected_dig, 0u64)
+    assert compute_channel_salt(77u32, "c0", "input") == expected_salt
+
+    // 4. `network.advance` Rust-parity response envelope & `network.query` `"invalid_request"` code
+    let ap = NetworkAuthorPlugin {}
+    let store = TestAuthorStore.new(provide { std.sys.Random.Live } { listener_random()? })
+    let r_open = must_author_cmd(mut store, ap, "network.open", "{\"build\":\"b1\",\"mode\":\"lockstep\",\"seed\":7,\"seats\":[{\"axes\":[\"moveX\"],\"entities\":[\"p0\"]}]}")
+    let ov = std.json.Value.parse(r_open) catch { _ => { assert false; return } }
+    let net_id = json_str_field(ov, "network").unwrap_or("")
+    let r_adv = must_author_cmd(mut store, ap, "network.advance", "{\"network\":${json_str_lit(net_id)},\"ticks\":5}")
+    assert r_adv.contains("\"server\":") && r_adv.contains("\"ownership\":") && r_adv.contains("\"wireTick\":")
+        && r_adv.contains("\"handshake\":") && r_adv.contains("\"snapshotTicks\":") && r_adv.contains("\"maxPrediction\":")
+    match run_author_cmd(mut store, ap, "network.query", "{\"network\":${json_str_lit(net_id)}}") {
+        .Err(.Refused { code, .. }) => assert code == "invalid_request"
+        _ => assert false
+    }
+    match run_author_cmd(mut store, ap, "network.query", "{\"network\":${json_str_lit(net_id)},\"tick\":0,\"query\":{\"type\":\"ray\",\"origin\":[0,1,0],\"direction\":[1,0,0],\"distance\":5}}") {
+        .Ok(_) => {}
+        _ => assert false
+    }
+
+    // 5. InputRingBuffer O(1) circular wrap-around preserves exact newest `capacity` items
+    let rb = InputRingBuffer.new(4u64)
+    for k in 1u32..=10u32 {
+        rb.push(Proposal.new(k, 0u64, k, pe_codec.SortedMap.new<i16>()))
+    }
+    assert rb.len() == 4u64
+    for i in 0u64..4u64 {
+        assert rb.at(i).tick == (7u64 + i).to_u32()
+    }
+}

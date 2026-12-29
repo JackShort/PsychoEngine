@@ -2514,18 +2514,43 @@ pub struct ExpandedPrefabNode {
 pub struct InstanceRecord {
     pub prefab: str
     pub node_ids: pe_codec.SortedMap<str>
+    pub original: Option<std.json.Value> = .None
+    pub originals: pe_codec.SortedMap<std.json.Value> = pe_codec.SortedMap.new<std.json.Value>()
+    pub overrides: pe_codec.SortedMap<std.json.Value> = pe_codec.SortedMap.new<std.json.Value>()
 }
 
 pub fn InstanceRecord.to_scene_json(r: InstanceRecord) -> std.json.Value {
-    let o = JObj.new()
-    o.put("prefab", jstr(r.prefab))
-    let ns = JObj.new()
-    let nk = r.node_ids.keys_cloned()
-    for i in 0u64..nk.len() {
-        if r.node_ids.get_cloned(nk[i]) is .Some(eid) { ns.put(nk[i], jstr(eid)) }
+    let o = JObj.with_capacity(5u64)
+    o.push_unique("prefab", jstr(r.prefab))
+    let ns = JObj.with_capacity(r.node_ids.len())
+    for i in 0u64..r.node_ids.len() {
+        if r.node_ids.key_at(i) is .Some(nk) && r.node_ids.val_at_view(i) is .Some(eid) {
+            ns.push_unique(nk.to_owned(), jstr(eid.to_owned()))
+        }
     }
-    o.put("nodes", ns.build())
-    o.put("original", jobj_empty())
+    o.push_unique("nodes", ns.build())
+    match r.original {
+        .Some(orig) => o.push_unique("original", jclone(orig))
+        .None => o.push_unique("original", jobj_empty())
+    }
+    if !r.originals.is_empty() {
+        let os = JObj.with_capacity(r.originals.len())
+        for i in 0u64..r.originals.len() {
+            if r.originals.key_at(i) is .Some(ok) && r.originals.val_at_view(i) is .Some(ov) {
+                os.push_unique(ok.to_owned(), jclone(ov))
+            }
+        }
+        o.push_unique("originals", os.build())
+    }
+    if !r.overrides.is_empty() {
+        let ovs = JObj.with_capacity(r.overrides.len())
+        for i in 0u64..r.overrides.len() {
+            if r.overrides.key_at(i) is .Some(ok) && r.overrides.val_at_view(i) is .Some(ov) {
+                ovs.push_unique(ok.to_owned(), jclone(ov))
+            }
+        }
+        o.push_unique("overrides", ovs.build())
+    }
     o.build()
 }
 
@@ -2540,7 +2565,22 @@ pub fn InstanceRecord.from_scene_json(v: std.json.Value) -> InstanceRecord fails
             }
         }
     }
-    InstanceRecord { prefab: move prefab, node_ids: move node_ids }
+    let original = jget(v, "original")
+    let originals = pe_codec.SortedMap.new<std.json.Value>()
+    if jget(v, "originals") is .Some(.Object { keys, values }) {
+        let n = min_u64(keys.len(), values.len())
+        for i in 0u64..n {
+            let _ = originals.insert(keys[i].clone(), jclone(values[i]))
+        }
+    }
+    let overrides = pe_codec.SortedMap.new<std.json.Value>()
+    if jget(v, "overrides") is .Some(.Object { keys, values }) {
+        let n = min_u64(keys.len(), values.len())
+        for i in 0u64..n {
+            let _ = overrides.insert(keys[i].clone(), jclone(values[i]))
+        }
+    }
+    InstanceRecord { prefab: move prefab, node_ids: move node_ids, original: move original, originals: move originals, overrides: move overrides }
 }
 
 @derive(Eq)
@@ -2640,18 +2680,43 @@ pub fn PcgProject.clone_project(p: PcgProject) -> PcgProject {
             let _ = trees.insert(tkeys[i].clone(), tr.clone_tree())
         }
     }
-    let insts = pe_codec.SortedMap.new<InstanceRecord>()
-    let ikeys = p.instances.keys_cloned()
-    for i in 0u64..ikeys.len() {
-        if p.instances.get_view(ikeys[i]) is .Some(ir) {
-            let nids = pe_codec.SortedMap.new<str>()
-            let nk = ir.node_ids.keys_cloned()
-            for j in 0u64..nk.len() {
-                if ir.node_ids.get_cloned(nk[j]) is .Some(eid) { let _ = nids.insert(nk[j].clone(), move eid) }
+    let ikeys = Vec.with_capacity<str>(p.instances.len())
+    let ivals = Vec.with_capacity<InstanceRecord>(p.instances.len())
+    for i in 0u64..p.instances.len() {
+        if p.instances.key_at(i) is .Some(ik) && p.instances.val_at_view(i) is .Some(ir) {
+            let nks = Vec.with_capacity<str>(ir.node_ids.len())
+            let nvs = Vec.with_capacity<str>(ir.node_ids.len())
+            for j in 0u64..ir.node_ids.len() {
+                if ir.node_ids.key_at(j) is .Some(nk) && ir.node_ids.val_at_view(j) is .Some(eid) {
+                    nks.push(nk.to_owned()); nvs.push(eid.to_owned())
+                }
             }
-            let _ = insts.insert(ikeys[i].clone(), InstanceRecord { prefab: ir.prefab.clone(), node_ids: move nids })
+            let oks = Vec.with_capacity<str>(ir.originals.len())
+            let ovs = Vec.with_capacity<std.json.Value>(ir.originals.len())
+            for j in 0u64..ir.originals.len() {
+                if ir.originals.key_at(j) is .Some(ok) && ir.originals.val_at_view(j) is .Some(ov) {
+                    oks.push(ok.to_owned()); ovs.push(jclone(ov))
+                }
+            }
+            let vks = Vec.with_capacity<str>(ir.overrides.len())
+            let vvs = Vec.with_capacity<std.json.Value>(ir.overrides.len())
+            for j in 0u64..ir.overrides.len() {
+                if ir.overrides.key_at(j) is .Some(vk) && ir.overrides.val_at_view(j) is .Some(vv) {
+                    vks.push(vk.to_owned()); vvs.push(jclone(vv))
+                }
+            }
+            let orig_c: Option<std.json.Value> = match ir.original { .Some(v) => .Some(jclone(v)), .None => .None }
+            ikeys.push(ik.to_owned())
+            ivals.push(InstanceRecord {
+                prefab: ir.prefab.clone(),
+                node_ids: pe_codec.SortedMap.from_sorted(move nks, move nvs),
+                original: move orig_c,
+                originals: pe_codec.SortedMap.from_sorted(move oks, move ovs),
+                overrides: pe_codec.SortedMap.from_sorted(move vks, move vvs),
+            })
         }
     }
+    let insts = pe_codec.SortedMap.from_sorted(move ikeys, move ivals)
     let recs = pe_codec.SortedMap.new<std.json.Value>()
     let rkeys = p.recipes.keys_cloned()
     for i in 0u64..rkeys.len() {

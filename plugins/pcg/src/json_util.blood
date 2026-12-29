@@ -536,6 +536,17 @@ pub fn JObj.new() -> JObj {
     JObj { keys: Vec.new<str>(), values: Vec.new<std.json.Value>() }
 }
 
+pub fn JObj.with_capacity(cap: u64) -> JObj {
+    JObj { keys: Vec.with_capacity<str>(cap), values: Vec.with_capacity<std.json.Value>(cap) }
+}
+
+/// Appends `(key, val)` in O(1) without scanning existing keys (for callers whose keys are already unique).
+@inline
+pub fn JObj.push_unique(mut o: JObj, move key: str, move val: std.json.Value) {
+    o.keys.push(move key)
+    o.values.push(move val)
+}
+
 pub fn JObj.put(mut o: JObj, key: str, move val: std.json.Value) {
     for i in 0u64..o.keys.len() {
         if o.keys[i] == key {
@@ -581,19 +592,156 @@ pub fn parse_json_str(s: str) -> std.json.Value fails { PcgError } {
     }
 }
 
-pub fn jencode_canonical(v: std.json.Value) -> str {
-    let raw = std.json.encode<std.json.Value>(v)
-    pe_codec.canonicalize_json(raw) catch {
-        std.json.Bad { .. } => raw
+priv fn sift_down_str_idx(mut order: Vec<u64>, keys: [str], start: u64, end: u64) {
+    let root = start
+    while root * 2u64 + 1u64 < end {
+        let child = root * 2u64 + 1u64
+        let swap_idx = root
+        if pe_codec.cmp_str_bytes(keys[order[swap_idx]], keys[order[child]]) is .Less {
+            swap_idx = child
+        }
+        if child + 1u64 < end && pe_codec.cmp_str_bytes(keys[order[swap_idx]], keys[order[child + 1u64]]) is .Less {
+            swap_idx = child + 1u64
+        }
+        if swap_idx == root { return }
+        order.swap(root, swap_idx)
+        root = swap_idx
     }
 }
 
+priv fn sort_key_indices(mut order: Vec<u64>, keys: [str]) {
+    let n = order.len()
+    if n <= 1u64 { return }
+    if n <= 16u64 {
+        let i: u64 = 1u64
+        while i < n {
+            let j = i
+            while j > 0u64 && pe_codec.cmp_str_bytes(keys[order[j - 1u64]], keys[order[j]]) is .Greater {
+                order.swap(j - 1u64, j)
+                j -= 1u64
+            }
+            i += 1u64
+        }
+        return
+    }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_str_idx(mut order, keys, start, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        order.swap(0u64, end)
+        sift_down_str_idx(mut order, keys, 0u64, end)
+    }
+}
+
+priv fn push_json_canonical(mut out: std.bytes.Bytes, v: std.json.Value) {
+    let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    match v {
+        .Null => out.push_str("null")
+        .Bool { value } => out.push_str(if value { "true" } else { "false" })
+        .Number { value } => out.push_str(value.text)
+        .Str { value } => std.json.push_str_with(mut out, value, opt)
+        .List { items } => {
+            out.push_byte(91u8)
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                push_json_canonical(mut out, items[i])
+            }
+            out.push_byte(93u8)
+        }
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            out.push_byte(123u8)
+            if n == 0u64 {
+                out.push_byte(125u8)
+                return
+            }
+            let already_sorted = true
+            for i in 1u64..n {
+                if !(pe_codec.cmp_str_bytes(keys[i - 1u64], keys[i]) is .Less) {
+                    already_sorted = false
+                    break
+                }
+            }
+            if already_sorted {
+                for i in 0u64..n {
+                    if i > 0u64 { out.push_byte(44u8) }
+                    std.json.push_str_with(mut out, keys[i], opt)
+                    out.push_byte(58u8)
+                    push_json_canonical(mut out, values[i])
+                }
+            } else {
+                let order = Vec.with_capacity<u64>(n)
+                for i in 0u64..n { order.push(i) }
+                sort_key_indices(mut order, keys.slice(0u64, n))
+                for k in 0u64..n {
+                    if k > 0u64 { out.push_byte(44u8) }
+                    let idx = order[k]
+                    std.json.push_str_with(mut out, keys[idx], opt)
+                    out.push_byte(58u8)
+                    push_json_canonical(mut out, values[idx])
+                }
+            }
+            out.push_byte(125u8)
+        }
+    }
+}
+
+pub fn jencode_canonical(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    push_json_canonical(mut out, v)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 pub fn jfingerprint(v: std.json.Value) -> str {
-    pe_codec.digest_str(jencode_canonical(v))
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    push_json_canonical(mut out, v)
+    pe_codec.digest(out.view_of())
 }
 
 pub fn jeq(a: std.json.Value, b: std.json.Value) -> bool {
-    jencode_canonical(a) == jencode_canonical(b)
+    match (a, b) {
+        (.Null, .Null) => true
+        (.Bool { value: av }, .Bool { value: bv }) => av == bv
+        (.Number { value: av }, .Number { value: bv }) => av.text == bv.text
+        (.Str { value: av }, .Str { value: bv }) => av == bv
+        (.List { items: ai }, .List { items: bi }) => {
+            if ai.len() != bi.len() { return false }
+            for i in 0u64..ai.len() {
+                if !jeq(ai[i], bi[i]) { return false }
+            }
+            true
+        }
+        (.Object { keys: ak, values: av }, .Object { keys: bk, values: bv }) => {
+            let na = min_u64(ak.len(), av.len())
+            let nb = min_u64(bk.len(), bv.len())
+            if na != nb { return false }
+            if na == 0u64 { return true }
+            let fast_same = true
+            for i in 0u64..na {
+                if ak[i] != bk[i] { fast_same = false; break }
+            }
+            if fast_same {
+                for i in 0u64..na {
+                    if !jeq(av[i], bv[i]) { return false }
+                }
+                return true
+            }
+            let oa = Vec.with_capacity<u64>(na)
+            let ob = Vec.with_capacity<u64>(nb)
+            for i in 0u64..na { oa.push(i); ob.push(i) }
+            sort_key_indices(mut oa, ak.slice(0u64, na))
+            sort_key_indices(mut ob, bk.slice(0u64, nb))
+            for i in 0u64..na {
+                if ak[oa[i]] != bk[ob[i]] || !jeq(av[oa[i]], bv[ob[i]]) { return false }
+            }
+            true
+        }
+        _ => false
+    }
 }
 
 pub fn jget(obj: std.json.Value, key: str) -> Option<std.json.Value> {

@@ -784,18 +784,61 @@ priv fn instance_entity(template: Components, slot: Placement, eid: str, tags: [
     Entity { id: eid.clone(), name: eid.clone(), parent: .None, tags: move tcopy, components: move c }
 }
 
-priv fn originals_map(v: std.json.Value) -> pe_codec.SortedMap<std.json.Value> {
-    let m = pe_codec.SortedMap.new<std.json.Value>()
-    if jget(v, "originals") is .Some(ov) {
-        match ov {
-            .Object { keys, values } => {
-                let n = min_u64(keys.len(), values.len())
-                for i in 0u64..n { let _ = m.insert(keys[i].clone(), jclone(values[i])) }
-            }
-            _ => {}
+priv fn build_sorted_index_map(move keys_in: Vec<str>, move vals_in: Vec<u64>) -> pe_codec.SortedMap<u64> {
+    let n = keys_in.len()
+    let sorted = true
+    for i in 1u64..n {
+        if !(pe_codec.cmp_str_bytes(keys_in[i - 1u64], keys_in[i]) is .Less) { sorted = false; break }
+    }
+    if sorted {
+        return pe_codec.SortedMap.from_sorted(move keys_in, move vals_in)
+    }
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { order.push(i) }
+    sort_key_indices(mut order, keys_in.view_of())
+    let ks = Vec.with_capacity<str>(n)
+    let vs = Vec.with_capacity<u64>(n)
+    for k in 0u64..n {
+        let idx = order[k]
+        if !ks.is_empty() && ks[ks.len() - 1u64] == keys_in[idx] {
+            vs[vs.len() - 1u64] = vals_in[idx]
+        } else {
+            ks.push(keys_in[idx].clone())
+            vs.push(vals_in[idx])
         }
     }
-    m
+    pe_codec.SortedMap.from_sorted(move ks, move vs)
+}
+
+priv fn originals_map(v: std.json.Value) -> pe_codec.SortedMap<std.json.Value> {
+    if jget(v, "originals") is .Some(.Object { keys, values }) {
+        let n = min_u64(keys.len(), values.len())
+        if n == 0u64 { return pe_codec.SortedMap.new<std.json.Value>() }
+        let sorted = true
+        for i in 1u64..n {
+            if !(pe_codec.cmp_str_bytes(keys[i - 1u64], keys[i]) is .Less) { sorted = false; break }
+        }
+        let ks = Vec.with_capacity<str>(n)
+        let vs = Vec.with_capacity<std.json.Value>(n)
+        if sorted {
+            for i in 0u64..n { ks.push(keys[i].clone()); vs.push(jclone(values[i])) }
+            return pe_codec.SortedMap.from_sorted(move ks, move vs)
+        }
+        let order = Vec.with_capacity<u64>(n)
+        for i in 0u64..n { order.push(i) }
+        sort_key_indices(mut order, keys.slice(0u64, n))
+        for k in 0u64..n {
+            let idx = order[k]
+            if !ks.is_empty() && ks[ks.len() - 1u64] == keys[idx] {
+                vs[vs.len() - 1u64] = jclone(values[idx])
+            } else {
+                ks.push(keys[idx].clone())
+                vs.push(jclone(values[idx]))
+            }
+        }
+        return pe_codec.SortedMap.from_sorted(move ks, move vs)
+    }
+    pe_codec.SortedMap.new<std.json.Value>()
 }
 
 pub struct SyncBatch {
@@ -819,72 +862,91 @@ pub fn instances_sync(mut p: PcgProject, args: std.json.Value, move batch: SyncB
         }
         .None => pe_codec.SortedMap.new<std.json.Value>()
     }
-    let next = pe_codec.SortedMap.new<std.json.Value>()
+    let prior_used = Vec.with_capacity<bool>(prior.len())
+    for _ in 0u64..prior.len() { prior_used.push(false) }
+
+    let next_keys = Vec.with_capacity<str>(batch.outputs.len() + prior.len())
+    let next_vals = Vec.with_capacity<std.json.Value>(batch.outputs.len() + prior.len())
     let orphans = Vec.new<str>()
     let suppressed = Vec.new<str>()
     let overrides = Vec.new<str>()
     let changed: u64 = 0u64
-    let pending = Vec.new<Entity>()
+    let pending = Vec.with_capacity<Entity>(batch.outputs.len())
     let restore = jget_flag(args, "restoreRemoved")
 
-    let lookup = pe_codec.SortedMap.new<u64>()
-    for i in 0u64..p.entities.len() { let _ = lookup.insert(p.entities[i].id.clone(), i) }
+    let lk_keys = Vec.with_capacity<str>(p.entities.len())
+    let lk_vals = Vec.with_capacity<u64>(p.entities.len())
+    for i in 0u64..p.entities.len() { lk_keys.push(p.entities[i].id.clone()); lk_vals.push(i) }
+    let lookup = build_sorted_index_map(move lk_keys, move lk_vals)
 
     for oi in 0u64..batch.outputs.len() {
         let output = batch.outputs[oi].clone_entity()
         let stable = output.id.clone()
         let sig = entity_baseline(output)
-        let orig_opt = prior.remove(stable)
+        let orig_idx_opt: Option<u64> = match prior.index_of(stable) {
+            .Some(pi) => if !prior_used[pi] { prior_used[pi] = true; .Some(pi) } else { .None }
+            .None => .None
+        }
         if lookup.get_cloned(stable) is .Some(eidx) {
-            let .Some(old_orig) = orig_opt else {
+            let .Some(pi) = orig_idx_opt else {
+                fail pcg_err("An unrelated entity uses a generated slot ID")
+            }
+            let .Some(old_orig_v) = prior.val_at_view(pi) else {
                 fail pcg_err("An unrelated entity uses a generated slot ID")
             }
             let cur = p.entities[eidx].clone_entity()
             let local = Vec.new<str>()
-            let merged_j = three_way_merge(old_orig, entity_baseline(cur), cur.to_json(), output.to_json(), "", mut local)
+            let merged_j = three_way_merge(jclone(old_orig_v), entity_baseline(cur), cur.to_json(), output.to_json(), "", mut local)
             if !local.is_empty() { overrides.push(stable.clone()) }
             let val = Entity.from_json(merged_j)?
             if !(val == cur) {
                 changed += 1u64
                 p.entities[eidx] = move val
             }
-        } else if (orig_opt is .None) || restore {
+        } else if (orig_idx_opt is .None) || restore {
             pending.push(move output)
             changed += 1u64
         } else {
             suppressed.push(stable.clone())
         }
-        let _ = next.insert(move stable, move sig)
+        next_keys.push(move stable)
+        next_vals.push(move sig)
     }
 
-    let remove_set = pe_codec.SortedMap.new<bool>()
-    let pkeys = prior.keys_cloned()
-    for pi in 0u64..pkeys.len() {
-        let stable = pkeys[pi]
-        let .Some(orig) = prior.remove(stable) else { continue }
+    let remove_set = std.Set.new<str>()
+    for pi in 0u64..prior.len() {
+        if prior_used[pi] { continue }
+        let .Some(stable_v) = prior.key_at(pi) else { continue }
+        let .Some(orig_v) = prior.val_at_view(pi) else { continue }
+        let stable = stable_v.to_owned()
         if lookup.get_cloned(stable) is .Some(eidx) {
-            if jeq(entity_baseline(p.entities[eidx]), orig) {
-                let _ = remove_set.insert(stable.clone(), true)
+            if jeq(entity_baseline(p.entities[eidx]), orig_v) {
+                let _ = remove_set.insert(move stable)
                 continue
             }
             orphans.push(stable.clone())
         } else {
             suppressed.push(stable.clone())
         }
-        let _ = next.insert(stable.clone(), move orig)
+        next_keys.push(move stable)
+        next_vals.push(jclone(orig_v))
     }
     changed += remove_set.len()
     if p.entities.len() + pending.len() > p.budgets.entities + remove_set.len() {
         fail pcg_err("Entity capacity exceeded (limit ${p.budgets.entities}; raise game.budgets.world.entities)")
     }
-    let kept = Vec.with_capacity<Entity>(p.entities.len() + pending.len())
-    for i in 0u64..p.entities.len() {
-        if !remove_set.contains(p.entities[i].id) {
-            kept.push(p.entities[i].clone_entity())
+    if remove_set.is_empty() {
+        for i in 0u64..pending.len() { p.entities.push(pending[i].clone_entity()) }
+    } else {
+        let kept = Vec.with_capacity<Entity>(p.entities.len() + pending.len())
+        for i in 0u64..p.entities.len() {
+            if !remove_set.contains(p.entities[i].id) {
+                kept.push(p.entities[i].clone_entity())
+            }
         }
+        for i in 0u64..pending.len() { kept.push(pending[i].clone_entity()) }
+        p.entities = move kept
     }
-    for i in 0u64..pending.len() { kept.push(pending[i].clone_entity()) }
-    p.entities = move kept
 
     let bc: u64 = 0u64
     for i in 0u64..p.entities.len() { if p.entities[i].components.body is .Some(_) { bc += 1u64 } }
@@ -892,39 +954,45 @@ pub fn instances_sync(mut p: PcgProject, args: std.json.Value, move batch: SyncB
         fail pcg_err("Body capacity exceeded (limit ${p.budgets.bodies}; raise game.budgets.world.bodies)")
     }
 
-    let st_o = JObj.new()
+    let st_o = JObj.with_capacity(3u64)
     let orph_j = compact_ids_json(orphans.view_of())
     let supp_j = compact_ids_json(suppressed.view_of())
     let ov_j = compact_ids_json(overrides.view_of())
-    st_o.put("orphans", jclone(orph_j))
-    st_o.put("suppressed", jclone(supp_j))
-    st_o.put("overrides", jclone(ov_j))
+    st_o.push_unique("orphans", jclone(orph_j))
+    st_o.push_unique("suppressed", jclone(supp_j))
+    st_o.push_unique("overrides", jclone(ov_j))
     let status = st_o.build()
 
-    let orig_obj = JObj.new()
-    let nk = next.keys_cloned()
-    for i in 0u64..nk.len() {
-        if next.get_view(nk[i]) is .Some(v) { orig_obj.put(nk[i], jclone(v)) }
+    // Sort `next_keys`/`next_vals` in O(M log M) and build `orig_obj` in O(M) with deduplication.
+    let nn = next_keys.len()
+    let order = Vec.with_capacity<u64>(nn)
+    for i in 0u64..nn { order.push(i) }
+    sort_key_indices(mut order, next_keys.view_of())
+    let orig_obj = JObj.with_capacity(nn)
+    for idx_i in 0u64..nn {
+        let idx = order[idx_i]
+        if idx_i + 1u64 < nn && next_keys[idx] == next_keys[order[idx_i + 1u64]] { continue }
+        orig_obj.push_unique(next_keys[idx].clone(), jclone(next_vals[idx]))
     }
 
-    let rec = JObj.new()
-    rec.put("kind", jstr(batch.kind))
-    rec.put("version", ju64(1u64))
-    rec.put("spec", jclone(batch.spec))
-    rec.put("info", jclone(batch.info))
-    rec.put("status", move status)
-    rec.put("bounds", jvec4(batch.bounds))
-    rec.put("originals", orig_obj.build())
+    let rec = JObj.with_capacity(7u64)
+    rec.push_unique("kind", jstr(batch.kind))
+    rec.push_unique("version", ju64(1u64))
+    rec.push_unique("spec", jclone(batch.spec))
+    rec.push_unique("info", jclone(batch.info))
+    rec.push_unique("status", move status)
+    rec.push_unique("bounds", jvec4(batch.bounds))
+    rec.push_unique("originals", orig_obj.build())
     let _ = p.recipes.insert(move k, rec.build())
 
-    let out = JObj.new()
-    out.put("id", jstr(name))
-    out.put("changed", ju64(changed))
-    out.put("info", move batch.info)
-    out.put("bounds", jvec4(batch.bounds))
-    out.put("orphans", move orph_j)
-    out.put("suppressed", move supp_j)
-    out.put("overrides", move ov_j)
+    let out = JObj.with_capacity(7u64)
+    out.push_unique("id", jstr(name))
+    out.push_unique("changed", ju64(changed))
+    out.push_unique("info", move batch.info)
+    out.push_unique("bounds", jvec4(batch.bounds))
+    out.push_unique("orphans", move orph_j)
+    out.push_unique("suppressed", move supp_j)
+    out.push_unique("overrides", move ov_j)
     out.build()
 }
 
@@ -2373,8 +2441,8 @@ priv fn apply_pcg_override(mut ent: Entity, patch: std.json.Value) fails { PcgEr
 }
 
 priv fn detach_orphaned_children(mut p: PcgProject, before_world: pe_codec.SortedMap<pe_math.Mat4>) {
-    let live = pe_codec.SortedMap.new<bool>()
-    for i in 0u64..p.entities.len() { let _ = live.insert(p.entities[i].id.clone(), true) }
+    let live = std.Set.with_capacity<str>(p.entities.len())
+    for i in 0u64..p.entities.len() { let _ = live.insert(p.entities[i].id.clone()) }
     for i in 0u64..p.entities.len() {
         let orphan_p = match p.entities[i].parent {
             .Some(pid) => !live.contains(pid)
@@ -2389,6 +2457,15 @@ priv fn detach_orphaned_children(mut p: PcgProject, before_world: pe_codec.Sorte
             p.entities[i].parent = .None
         }
     }
+}
+
+priv fn prefab_node_original_json(node: ExpandedPrefabNode) -> std.json.Value {
+    let o = JObj.with_capacity(4u64)
+    o.push_unique("name", jstr(node.name))
+    if node.parent is .Some(pp) { o.push_unique("parent", jstr(pp)) }
+    o.push_unique("tags", jstr_list(node.tags.view_of()))
+    o.push_unique("components", node.components.to_json())
+    o.build()
 }
 
 pub fn pcg_generate(mut p: PcgProject, args: std.json.Value) -> std.json.Value fails { PcgError } {
@@ -2410,21 +2487,28 @@ pub fn pcg_generate(mut p: PcgProject, args: std.json.Value) -> std.json.Value f
     let graph = PcgGraph.from_json(spec)?
 
     let prior = originals_map(old_val)
-    let clean = p.clone_project()
-    if !prior.is_empty() {
-        let kept = Vec.new<Entity>()
+    let eval = if prior.is_empty() {
+        let space = AuthoredSpace.new(p)?
+        graph.evaluate(p, .Some(space))?
+    } else {
+        let clean = p.clone_project()
+        let kept = Vec.with_capacity<Entity>(clean.entities.len())
         for i in 0u64..clean.entities.len() {
             if !prior.contains(clean.entities[i].id) { kept.push(clean.entities[i].clone_entity()) }
         }
         clean.entities = move kept
+        let space = AuthoredSpace.new(clean)?
+        graph.evaluate(clean, .Some(space))?
     }
-    let space = AuthoredSpace.new(clean)?
-    let eval = graph.evaluate(clean, .Some(space))?
 
     let multi_sink = eval.sink_count > 1u64
-    let outputs = Vec.new<Entity>()
-    let new_bindings = pe_codec.SortedMap.new<InstanceRecord>()
+    let outputs = Vec.with_capacity<Entity>(eval.spawns.len())
+    let new_bind_keys = Vec.with_capacity<str>(eval.spawns.len())
+    let new_bind_vals = Vec.with_capacity<InstanceRecord>(eval.spawns.len())
     let spawned_roots: u64 = 0u64
+
+    // Cache expanded prefab trees per prefab name (avoids re-expanding 1000x for the same prefab!)
+    let exp_cache = pe_codec.SortedMap.new<Vec<ExpandedPrefabNode>>()
 
     for si in 0u64..eval.spawns.len() {
         let sp = eval.spawns[si]
@@ -2436,25 +2520,35 @@ pub fn pcg_generate(mut p: PcgProject, args: std.json.Value) -> std.json.Value f
             let fp = pe_codec.digest_str("$name|${sp.node_id}|${sp.slot}")
             "${name[0u64..keep]}--p_${fp[0u64..18u64]}"
         }
-        let expanded = p.expand_prefab(sp.prefab)?
+        if !exp_cache.contains(sp.prefab) {
+            let ex = p.expand_prefab(sp.prefab)?
+            let _ = exp_cache.insert(sp.prefab.clone(), move ex)
+        }
+        let .Some(expanded) = exp_cache.get_view(sp.prefab) else {
+            fail pcg_err("Unknown prefab ${sp.prefab}")
+        }
         if expanded.len() > 1u64 && sp.transform.scale != [1.0f32, 1.0f32, 1.0f32] {
             fail pcg_err("PCG spawnPrefab ${sp.node_id}: nested prefab ${sp.prefab} with children requires unit scale [1,1,1]")
         }
-        let valid_paths = pe_codec.SortedMap.new<bool>()
-        for ei in 0u64..expanded.len() { let _ = valid_paths.insert(expanded[ei].path.clone(), true) }
         let norm_ovs = pe_codec.SortedMap.new<std.json.Value>()
-        let ok = sp.overrides.keys_cloned()
-        for oi in 0u64..ok.len() {
-            let ovk = ok[oi]
-            let target = if ovk.is_empty() || (ovk == "root" && !valid_paths.contains("root")) { "" } else { ovk.clone() }
-            if !valid_paths.contains(target) {
-                fail pcg_err("PCG spawnPrefab ${sp.node_id}: unknown prefab node $target in ${sp.prefab}")
-            }
-            if sp.overrides.get_view(ovk) is .Some(ov) {
-                let _ = norm_ovs.insert(move target, jclone(ov))
+        if !sp.overrides.is_empty() {
+            let valid_paths = pe_codec.SortedMap.new<bool>()
+            for ei in 0u64..expanded.len() { let _ = valid_paths.insert(expanded[ei].path.clone(), true) }
+            for oi in 0u64..sp.overrides.len() {
+                let .Some(ovk) = sp.overrides.key_at(oi) else { continue }
+                let target = if ovk.is_empty() || (ovk == "root" && !valid_paths.contains("root")) { "" } else { ovk.to_owned() }
+                if !valid_paths.contains(target) {
+                    fail pcg_err("PCG spawnPrefab ${sp.node_id}: unknown prefab node $target in ${sp.prefab}")
+                }
+                if sp.overrides.val_at_view(oi) is .Some(ov) {
+                    let _ = norm_ovs.insert(move target, jclone(ov))
+                }
             }
         }
-        let node_ids = pe_codec.SortedMap.new<str>()
+        let node_ids = pe_codec.SortedMap.with_capacity<str>(expanded.len())
+        let originals = pe_codec.SortedMap.with_capacity<std.json.Value>(expanded.len())
+        let stored_ovs = pe_codec.SortedMap.new<std.json.Value>()
+        let root_original: Option<std.json.Value> = .None
         for ni in 0u64..expanded.len() {
             let node = expanded[ni]
             let eid = pcg_node_entity_id(root_id, node.path)?
@@ -2464,9 +2558,10 @@ pub fn pcg_generate(mut p: PcgProject, args: std.json.Value) -> std.json.Value f
                 .Some(move peid)
             }
             let comps = node.components.clone_components()
-            let tags = Vec.with_capacity<str>(node.tags.len())
+            let tags = Vec.with_capacity<str>(node.tags.len() + sp.tags.len() + 1u64)
             for ti in 0u64..node.tags.len() { tags.push(node.tags[ti].clone()) }
             if node.path.is_empty() {
+                root_original = .Some(node.components.to_json())
                 let tr = sp.transform
                 let pos = tr.translation
                 if p.terrain.form != .Void { pos[1u64] = pos[1u64] - p.terrain.height(pos[0u64], pos[2u64]) }
@@ -2496,23 +2591,33 @@ pub fn pcg_generate(mut p: PcgProject, args: std.json.Value) -> std.json.Value f
             let ent = Entity { id: eid.clone(), name: node.name.clone(), parent: move par, tags: move tags, components: move comps }
             if norm_ovs.get_view(node.path) is .Some(ov) {
                 apply_pcg_override(mut ent, ov)?
+                let _ = stored_ovs.insert(node.path.clone(), jclone(ov))
             }
             let _ = node_ids.insert(node.path.clone(), move eid)
+            let _ = originals.insert(node.path.clone(), prefab_node_original_json(node))
             outputs.push(move ent)
         }
-        let _ = new_bindings.insert(move root_id, InstanceRecord { prefab: sp.prefab.clone(), node_ids: move node_ids })
+        new_bind_keys.push(move root_id)
+        new_bind_vals.push(InstanceRecord {
+            prefab: sp.prefab.clone(),
+            node_ids: move node_ids,
+            original: move root_original,
+            originals: move originals,
+            overrides: move stored_ovs,
+        })
         spawned_roots += 1u64
     }
 
-    let stats_o = JObj.new()
-    let sk = eval.stats.keys_cloned()
-    for i in 0u64..sk.len() {
-        if eval.stats.get_view(sk[i]) is .Some(ns) { stats_o.put(sk[i], ns.to_json()) }
+    let stats_o = JObj.with_capacity(eval.stats.len())
+    for i in 0u64..eval.stats.len() {
+        if eval.stats.key_at(i) is .Some(sk) && eval.stats.val_at_view(i) is .Some(ns) {
+            stats_o.push_unique(sk.to_owned(), ns.to_json())
+        }
     }
-    let info_o = JObj.new()
-    info_o.put("instances", ju64(spawned_roots))
-    info_o.put("entities", ju64(outputs.len()))
-    info_o.put("nodes", stats_o.build())
+    let info_o = JObj.with_capacity(3u64)
+    info_o.push_unique("instances", ju64(spawned_roots))
+    info_o.push_unique("entities", ju64(outputs.len()))
+    info_o.push_unique("nodes", stats_o.build())
 
     let before_world = pe_codec.SortedMap.new<pe_math.Mat4>()
     for i in 0u64..p.entities.len() {
@@ -2525,21 +2630,64 @@ pub fn pcg_generate(mut p: PcgProject, args: std.json.Value) -> std.json.Value f
     })?
     detach_orphaned_children(mut p, before_world)
 
-    let live = pe_codec.SortedMap.new<bool>()
-    for i in 0u64..p.entities.len() { let _ = live.insert(p.entities[i].id.clone(), true) }
-    let nbk = new_bindings.keys_cloned()
-    for i in 0u64..nbk.len() {
-        let rid = nbk[i]
-        if live.contains(rid) && !p.instances.contains(rid) {
-            if new_bindings.remove(rid) is .Some(b) {
-                let _ = p.instances.insert(rid.clone(), move b)
+    // O(M log M) instance binding update & live-entity prune (replaces O(M^2) SortedMap remove/insert shifts)
+    let live = std.Set.with_capacity<str>(p.entities.len())
+    for i in 0u64..p.entities.len() { let _ = live.insert(p.entities[i].id.clone()) }
+
+    let (old_ik, old_iv) = p.instances.into_parts()
+    let old_slots = Vec.with_capacity<Option<InstanceRecord>>(old_iv.len())
+    for v in move old_iv { old_slots.push(.Some(move v)) }
+    let existing_live = std.Set.with_capacity<str>(old_ik.len())
+    let merged_keys = Vec.with_capacity<str>(old_ik.len() + new_bind_keys.len())
+    let merged_vals = Vec.with_capacity<InstanceRecord>(old_ik.len() + new_bind_keys.len())
+    for i in 0u64..old_ik.len() {
+        let k_old = old_ik[i]
+        if live.contains(k_old) {
+            if old_slots[i].take() is .Some(v_old) {
+                let _ = existing_live.insert(k_old.clone())
+                merged_keys.push(k_old.clone())
+                merged_vals.push(move v_old)
             }
         }
     }
-    let ik = p.instances.keys_cloned()
-    for i in 0u64..ik.len() {
-        if !live.contains(ik[i]) { let _ = p.instances.remove(ik[i]) }
+    let new_slots = Vec.with_capacity<Option<InstanceRecord>>(new_bind_vals.len())
+    for v in move new_bind_vals { new_slots.push(.Some(move v)) }
+    for i in 0u64..new_bind_keys.len() {
+        let rid = new_bind_keys[i]
+        if live.contains(rid) && !existing_live.contains(rid) {
+            if new_slots[i].take() is .Some(b) {
+                let _ = existing_live.insert(rid.clone())
+                let (nks_old, nvs_old) = b.node_ids.into_parts()
+                let nks = Vec.with_capacity<str>(nks_old.len())
+                let nvs = Vec.with_capacity<str>(nvs_old.len())
+                for ni in 0u64..nks_old.len() {
+                    if live.contains(nvs_old[ni]) {
+                        nks.push(nks_old[ni].clone())
+                        nvs.push(nvs_old[ni].clone())
+                    }
+                }
+                b.node_ids = pe_codec.SortedMap.from_sorted(move nks, move nvs)
+                merged_keys.push(rid.clone())
+                merged_vals.push(move b)
+            }
+        }
     }
+    let mn = merged_keys.len()
+    let order = Vec.with_capacity<u64>(mn)
+    for i in 0u64..mn { order.push(i) }
+    sort_key_indices(mut order, merged_keys.view_of())
+    let slot_opt = Vec.with_capacity<Option<InstanceRecord>>(mn)
+    for v in move merged_vals { slot_opt.push(.Some(move v)) }
+    let final_k = Vec.with_capacity<str>(mn)
+    let final_v = Vec.with_capacity<InstanceRecord>(mn)
+    for i in 0u64..mn {
+        let idx = order[i]
+        if slot_opt[idx].take() is .Some(rec) {
+            final_k.push(merged_keys[idx].clone())
+            final_v.push(move rec)
+        }
+    }
+    p.instances = pe_codec.SortedMap.from_sorted(move final_k, move final_v)
     report
 }
 
@@ -2552,12 +2700,23 @@ pub fn pcg_remove(mut p: PcgProject, name: str) -> std.json.Value fails { PcgErr
     }
     let report = instances_remove(mut p, name)?
     detach_orphaned_children(mut p, before_world)
-    let live = pe_codec.SortedMap.new<bool>()
-    for i in 0u64..p.entities.len() { let _ = live.insert(p.entities[i].id.clone(), true) }
-    let ik = p.instances.keys_cloned()
-    for i in 0u64..ik.len() {
-        if !live.contains(ik[i]) { let _ = p.instances.remove(ik[i]) }
+    let live = std.Set.with_capacity<str>(p.entities.len())
+    for i in 0u64..p.entities.len() { let _ = live.insert(p.entities[i].id.clone()) }
+    let (old_ik, old_iv) = p.instances.into_parts()
+    let old_slots = Vec.with_capacity<Option<InstanceRecord>>(old_iv.len())
+    for v in move old_iv { old_slots.push(.Some(move v)) }
+    let kept_k = Vec.with_capacity<str>(old_ik.len())
+    let kept_v = Vec.with_capacity<InstanceRecord>(old_ik.len())
+    for i in 0u64..old_ik.len() {
+        let ik = old_ik[i]
+        if live.contains(ik) {
+            if old_slots[i].take() is .Some(iv) {
+                kept_k.push(ik.clone())
+                kept_v.push(move iv)
+            }
+        }
     }
+    p.instances = pe_codec.SortedMap.from_sorted(move kept_k, move kept_v)
     report
 }
 

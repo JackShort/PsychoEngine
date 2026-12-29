@@ -339,7 +339,247 @@ priv fn Scatter.surface_mask_filter(s: Scatter) -> SurfaceMaskFilter {
     }
 }
 
-priv fn cell_key(i: i32, j: i32) -> str { "${i}:${j}" }
+@overflow(wrap)
+@deterministic
+@inline
+priv fn pack_cell_key(i: i32, j: i32) -> u64 {
+    ((i.to_u32().to_u64()) << 32u64) | (j.to_u32().to_u64())
+}
+
+@overflow(wrap)
+@deterministic
+@inline
+priv fn hash_cell_key(k: u64) -> u64 {
+    let x = (k ^ (k >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    x ^ (x >> 27u64)
+}
+
+@deterministic
+priv fn spatial_table_cap(expected: u64) -> u64 {
+    let cap: u64 = 64u64
+    let target = expected * 2u64
+    while cap < target && cap < (1u64 << 22u64) { cap = cap << 1u64 }
+    cap
+}
+
+/// Open-addressed intrusive-list 2D spatial hash grid keyed by packed `(i32, i32)`.
+/// Zero string allocations, zero inner `Vec` allocations, O(1) amortized insert & lookup.
+pub struct SpatialHash2 {
+    keys: Vec<u64>
+    heads: Vec<u32>
+    mask: u64
+    used: u64
+    pts: Vec<pe_math.DVec2>
+    next: Vec<u32>
+}
+
+@deterministic
+pub fn SpatialHash2.with_capacity(expected: u64) -> SpatialHash2 {
+    let cap = spatial_table_cap(expected)
+    let keys = Vec.with_capacity<u64>(cap)
+    let heads = Vec.with_capacity<u32>(cap)
+    for _ in 0u64..cap {
+        keys.push(0u64)
+        heads.push(0u32)
+    }
+    SpatialHash2 {
+        keys: move keys
+        heads: move heads
+        mask: cap - 1u64
+        used: 0u64
+        pts: Vec.with_capacity<pe_math.DVec2>(expected)
+        next: Vec.with_capacity<u32>(expected)
+    }
+}
+
+@deterministic
+priv fn SpatialHash2.grow(mut h: SpatialHash2) {
+    let new_cap = h.keys.len() * 2u64
+    let new_mask = new_cap - 1u64
+    let new_keys = Vec.with_capacity<u64>(new_cap)
+    let new_heads = Vec.with_capacity<u32>(new_cap)
+    for _ in 0u64..new_cap {
+        new_keys.push(0u64)
+        new_heads.push(0u32)
+    }
+    for i in 0u64..h.keys.len() {
+        let head = h.heads[i]
+        if head != 0u32 {
+            let k = h.keys[i]
+            let slot = hash_cell_key(k) & new_mask
+            while new_heads[slot] != 0u32 {
+                slot = (slot + 1u64) & new_mask
+            }
+            new_keys[slot] = k
+            new_heads[slot] = head
+        }
+    }
+    h.keys = move new_keys
+    h.heads = move new_heads
+    h.mask = new_mask
+}
+
+@deterministic
+pub fn SpatialHash2.insert(mut h: SpatialHash2, ci: i32, cj: i32, pt: pe_math.DVec2) {
+    if (h.used + 1u64) * 2u64 >= h.keys.len() {
+        h.grow()
+    }
+    let k = pack_cell_key(ci, cj)
+    let slot = hash_cell_key(k) & h.mask
+    while h.heads[slot] != 0u32 && h.keys[slot] != k {
+        slot = (slot + 1u64) & h.mask
+    }
+    let old_head = h.heads[slot]
+    if old_head == 0u32 {
+        h.keys[slot] = k
+        h.used += 1u64
+    }
+    h.pts.push(pt)
+    h.next.push(old_head)
+    h.heads[slot] = h.pts.len().to_u32()
+}
+
+@deterministic
+pub fn SpatialHash2.has_close(h: SpatialHash2, ci: i32, cj: i32, pt: pe_math.DVec2, sp2: f64) -> bool {
+    if h.pts.is_empty() { return false }
+    let mask = h.mask
+    for da in -1i32..=1i32 {
+        let ni = ci + da
+        for db in -1i32..=1i32 {
+            let k = pack_cell_key(ni, cj + db)
+            let slot = hash_cell_key(k) & mask
+            while h.heads[slot] != 0u32 {
+                if h.keys[slot] == k {
+                    let cur = h.heads[slot]
+                    while cur != 0u32 {
+                        let idx = (cur - 1u32).to_u64()
+                        if dvec2_dist_sq(h.pts[idx], pt) < sp2 { return true }
+                        cur = h.next[idx]
+                    }
+                    break
+                }
+                slot = (slot + 1u64) & mask
+            }
+        }
+    }
+    false
+}
+
+/// Open-addressed intrusive-list 3D-point spatial hash grid keyed by packed XZ `(i32, i32)`.
+pub struct SpatialHash3 {
+    keys: Vec<u64>
+    heads: Vec<u32>
+    mask: u64
+    used: u64
+    pts: Vec<pe_math.DVec3>
+    next: Vec<u32>
+}
+
+@deterministic
+pub fn SpatialHash3.with_capacity(expected: u64) -> SpatialHash3 {
+    let cap = spatial_table_cap(expected)
+    let keys = Vec.with_capacity<u64>(cap)
+    let heads = Vec.with_capacity<u32>(cap)
+    for _ in 0u64..cap {
+        keys.push(0u64)
+        heads.push(0u32)
+    }
+    SpatialHash3 {
+        keys: move keys
+        heads: move heads
+        mask: cap - 1u64
+        used: 0u64
+        pts: Vec.with_capacity<pe_math.DVec3>(expected)
+        next: Vec.with_capacity<u32>(expected)
+    }
+}
+
+@deterministic
+priv fn SpatialHash3.grow(mut h: SpatialHash3) {
+    let new_cap = h.keys.len() * 2u64
+    let new_mask = new_cap - 1u64
+    let new_keys = Vec.with_capacity<u64>(new_cap)
+    let new_heads = Vec.with_capacity<u32>(new_cap)
+    for _ in 0u64..new_cap {
+        new_keys.push(0u64)
+        new_heads.push(0u32)
+    }
+    for i in 0u64..h.keys.len() {
+        let head = h.heads[i]
+        if head != 0u32 {
+            let k = h.keys[i]
+            let slot = hash_cell_key(k) & new_mask
+            while new_heads[slot] != 0u32 {
+                slot = (slot + 1u64) & new_mask
+            }
+            new_keys[slot] = k
+            new_heads[slot] = head
+        }
+    }
+    h.keys = move new_keys
+    h.heads = move new_heads
+    h.mask = new_mask
+}
+
+@deterministic
+pub fn SpatialHash3.insert(mut h: SpatialHash3, ci: i32, cj: i32, pt: pe_math.DVec3) {
+    if (h.used + 1u64) * 2u64 >= h.keys.len() {
+        h.grow()
+    }
+    let k = pack_cell_key(ci, cj)
+    let slot = hash_cell_key(k) & h.mask
+    while h.heads[slot] != 0u32 && h.keys[slot] != k {
+        slot = (slot + 1u64) & h.mask
+    }
+    let old_head = h.heads[slot]
+    if old_head == 0u32 {
+        h.keys[slot] = k
+        h.used += 1u64
+    }
+    h.pts.push(pt)
+    h.next.push(old_head)
+    h.heads[slot] = h.pts.len().to_u32()
+}
+
+@deterministic
+pub fn SpatialHash3.has_close(
+    h: SpatialHash3,
+    ci: i32,
+    cj: i32,
+    pt: pe_math.DVec3,
+    sp2: f64,
+    spacing_3d: bool,
+) -> bool {
+    if h.pts.is_empty() { return false }
+    let mask = h.mask
+    let pt2 = pe_math.DVec2.new(pt.x, pt.z)
+    for da in -1i32..=1i32 {
+        let ni = ci + da
+        for db in -1i32..=1i32 {
+            let k = pack_cell_key(ni, cj + db)
+            let slot = hash_cell_key(k) & mask
+            while h.heads[slot] != 0u32 {
+                if h.keys[slot] == k {
+                    let cur = h.heads[slot]
+                    while cur != 0u32 {
+                        let idx = (cur - 1u32).to_u64()
+                        let p = h.pts[idx]
+                        let d2 = if spacing_3d {
+                            dvec3_dist_sq(p, pt)
+                        } else {
+                            dvec2_dist_sq(pe_math.DVec2.new(p.x, p.z), pt2)
+                        }
+                        if d2 < sp2 { return true }
+                        cur = h.next[idx]
+                    }
+                    break
+                }
+                slot = (slot + 1u64) & mask
+            }
+        }
+    }
+    false
+}
 
 priv fn ordered_f32_pair(r: [f32; 2], lo: f32, hi: f32) -> bool {
     std.f32.is_finite(r[0u64]) && std.f32.is_finite(r[1u64]) && lo <= r[0u64] && r[0u64] <= r[1u64] && r[1u64] <= hi
@@ -445,7 +685,7 @@ priv fn Scatter.build_inner(
     let spacing = s.spacing.to_f64()
 
     if !(mesh_mode is .None) {
-        let cells3 = pe_codec.SortedMap.new<Vec<pe_math.DVec3>>()
+        let cells3 = SpatialHash3.with_capacity(if spacing > 0.0 { min_u64(s.count, 8192u64) } else { 16u64 })
         let spacing_3d = !s.surface_mode.is_top()
         for idx in 0u64..s.count {
             std.fuel.charge(1u64)
@@ -504,25 +744,7 @@ priv fn Scatter.build_inner(
                     }
                     let pt3 = pe_math.DVec3.new(x.to_f64(), height.to_f64(), z.to_f64())
                     if spacing > 0.0 {
-                        let sp2 = spacing * spacing
-                        let close = false
-                        for da in -1i32..=1i32 {
-                            for db in -1i32..=1i32 {
-                                if cells3.get_view(cell_key(ci + da, cj + db)) is .Some(v) {
-                                    for k in 0u64..v.len() {
-                                        let d2 = if spacing_3d {
-                                            dvec3_dist_sq(v[k], pt3)
-                                        } else {
-                                            dvec2_dist_sq(pe_math.DVec2.new(v[k].x, v[k].z), pt2)
-                                        }
-                                        if d2 < sp2 { close = true; break }
-                                    }
-                                }
-                                if close { break }
-                            }
-                            if close { break }
-                        }
-                        if close {
+                        if cells3.has_close(ci, cj, pt3, spacing * spacing, spacing_3d) {
                             if first_rej == 0u8 { first_rej = 9u8 }
                             continue
                         }
@@ -567,10 +789,7 @@ priv fn Scatter.build_inner(
                 let norm = valid_norm[pick]
                 let pt3 = valid_pt3[pick]
                 if spacing > 0.0 {
-                    let ck = cell_key(ci, cj)
-                    let vec_c = cells3.remove(ck) ?? Vec.new<pe_math.DVec3>()
-                    vec_c.push(pt3)
-                    let _ = cells3.insert(move ck, move vec_c)
+                    cells3.insert(ci, cj, pt3)
                 }
                 let up = if s.align_normal { dquat_from_rotation_arc(pe_math.DVec3.unit_y(), norm) } else { pe_math.DQuat.identity() }
                 let q = up.mul_quat(spin(pe_math.DVec3.unit_y(), yaw)).normalize()
@@ -585,7 +804,7 @@ priv fn Scatter.build_inner(
     }
 
     // Legacy heightfield path
-    let cells = pe_codec.SortedMap.new<Vec<pe_math.DVec2>>()
+    let cells = SpatialHash2.with_capacity(if spacing > 0.0 { min_u64(s.count, 8192u64) } else { 16u64 })
     let floor_y: Option<f64> = match s.max_slope_degrees {
         .Some(v) => .Some(dvec2_from_angle(f64_to_rad(v.to_f64())).x)
         .None => .None
@@ -614,20 +833,9 @@ priv fn Scatter.build_inner(
             if spacing > 0.0 {
                 ci = std.f64.floor(pt2.x / spacing).to_i32()
                 cj = std.f64.floor(pt2.y / spacing).to_i32()
-                let sp2 = spacing * spacing
-                let close = false
-                for da in -1i32..=1i32 {
-                    for db in -1i32..=1i32 {
-                        if cells.get_view(cell_key(ci + da, cj + db)) is .Some(v) {
-                            for k in 0u64..v.len() {
-                                if dvec2_dist_sq(v[k], pt2) < sp2 { close = true; break }
-                            }
-                        }
-                        if close { break }
-                    }
-                    if close { break }
+                if cells.has_close(ci, cj, pt2, spacing * spacing) {
+                    result.rejected.spacing += 1u32; continue
                 }
-                if close { result.rejected.spacing += 1u32; continue }
             }
             let height = if t.form == .Void { 0.0f32 } else { t.height(x, z) }
             if s.height_range is .Some(hr) && (height < hr[0u64] || height > hr[1u64]) {
@@ -665,10 +873,7 @@ priv fn Scatter.build_inner(
                 }
             }
             if spacing > 0.0 {
-                let ck = cell_key(ci, cj)
-                let vec_c = cells.remove(ck) ?? Vec.new<pe_math.DVec2>()
-                vec_c.push(pt2)
-                let _ = cells.insert(move ck, move vec_c)
+                cells.insert(ci, cj, pt2)
             }
             let up = if s.align_normal { dquat_from_rotation_arc(pe_math.DVec3.unit_y(), normal) } else { pe_math.DQuat.identity() }
             let q = up.mul_quat(spin(pe_math.DVec3.unit_y(), yaw)).normalize()

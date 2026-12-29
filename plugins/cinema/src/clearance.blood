@@ -445,16 +445,37 @@ priv fn face_axis_sum(f: [pe_math.Vec3; 3], axis: u64) -> f32 {
 }
 
 @deterministic
-priv fn sort_faces_range(mut faces: Vec<[pe_math.Vec3; 3]>, start: u64, count: u64, axis: u64) {
-    if count <= 1u64 { return }
-    let i: u64 = 1u64
-    while i < count {
-        let j = i
-        while j > 0u64 && f32_total_cmp(face_axis_sum(faces[start + j - 1u64], axis), face_axis_sum(faces[start + j], axis)) is .Greater {
-            faces.swap(start + j - 1u64, start + j)
-            j -= 1u64
+priv fn sift_down_face(mut faces: Vec<[pe_math.Vec3; 3]>, start: u64, root_in: u64, end: u64, axis: u64) {
+    let root = root_in
+    while root * 2u64 + 1u64 < end {
+        let child = root * 2u64 + 1u64
+        let swap_idx = root
+        if f32_total_cmp(face_axis_sum(faces[start + swap_idx], axis), face_axis_sum(faces[start + child], axis)) is .Less {
+            swap_idx = child
         }
-        i += 1u64
+        if child + 1u64 < end && f32_total_cmp(face_axis_sum(faces[start + swap_idx], axis), face_axis_sum(faces[start + child + 1u64], axis)) is .Less {
+            swap_idx = child + 1u64
+        }
+        if swap_idx == root { return }
+        faces.swap(start + root, start + swap_idx)
+        root = swap_idx
+    }
+}
+
+@deterministic
+priv fn sort_faces_range(mut faces: Vec<[pe_math.Vec3; 3]>, start: u64, count: u64, axis: u64) {
+    // Deterministic O(N log N) heapsort (zero stack recursion, no worst-case O(N^2))
+    if count <= 1u64 { return }
+    let i = count / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        sift_down_face(mut faces, start, i, count, axis)
+    }
+    let end = count
+    while end > 1u64 {
+        end -= 1u64
+        faces.swap(start, start + end)
+        sift_down_face(mut faces, start, 0u64, end, axis)
     }
 }
 
@@ -827,15 +848,96 @@ pub struct StaticBox {
     pub bounds: Box3
 }
 
+/// Dynamic/moving obstacle bound to a `Driver` or `Body` controller entity
+/// matching Rust `plugins/cinema/src/clearance.rs::{Track, Moving}`.
+pub struct MovingTrack {
+    pub id: str
+    pub controller: str
+    pub relative: DMat4
+    pub bounds: Box3
+}
+
+@deterministic
+priv fn entity_controller(scene: CinemaScene, entity_idx: u64) -> Option<(str, DMat4)> {
+    let cur_idx = entity_idx
+    let rel = DMat4.identity()
+    let steps: u64 = 0u64
+    let max_steps = scene.entities.len() + 1u64
+    while steps < max_steps {
+        let cur = scene.entities[cur_idx]
+        if cur.has_driver || cur.has_body {
+            return .Some((cur.id.clone(), rel))
+        }
+        let tr = DMat4.from_scale_rotation_translation(
+            pe_math.Vec3.from_array(cur.scale).as_dvec3(),
+            pe_math.Quat.from_array(cur.rotation).as_dquat().normalize(),
+            pe_math.Vec3.from_array(cur.translation).as_dvec3(),
+        )
+        rel = tr.mul_mat4(rel)
+        if cur.parent is .Some(pid) {
+            if scene.find_entity_index(pid) is .Some(pidx) {
+                cur_idx = pidx
+                steps += 1u64
+                continue
+            }
+        }
+        break
+    }
+    .None
+}
+
+@deterministic
+priv fn moving_track_extent_at(mt: MovingTrack, take: Take, tick: u32) -> Option<[f32; 6]> {
+    let .Some(pose) = take.row_pose(tick.to_u64(), mt.controller) else { return .None }
+    let ctrl_mat = DMat4.from_scale_rotation_translation(pose.scale, pose.q.normalize(), pose.at)
+    let world_pose = Pose.from_dmat4(ctrl_mat.mul_mat4(mt.relative))
+    let b = mt.bounds.transform_pose(world_pose)
+    .Some([
+        b.lo.x.to_f32(), b.lo.y.to_f32(), b.lo.z.to_f32(),
+        b.hi.x.to_f32(), b.hi.y.to_f32(), b.hi.z.to_f32(),
+    ])
+}
+
+/// Samples a moving obstacle's world AABB at `(c, shot, frame)` matching Rust `clearance.rs::Track::sample`.
+@deterministic
+priv fn MovingTrack.sample(mt: MovingTrack, take: Take, c: CameraSample, shot: Shot, frame: f64) -> Option<Box3> {
+    let left = std.f64.floor(c.raw).to_u32()
+    let right = std.f64.ceil(c.raw).to_u32()
+    let frac = f64_fract_pos(c.raw)
+    let joined = take.continuous(left, right)
+    let to_opt = moving_track_extent_at(mt, take, right)
+    let from_opt = if joined { moving_track_extent_at(mt, take, left) } else { to_opt }
+    let .Some(from_ext) = from_opt else { return .None }
+    let lo = pe_math.Vec3.new(from_ext[0u64], from_ext[1u64], from_ext[2u64]).as_dvec3()
+    let hi = pe_math.Vec3.new(from_ext[3u64], from_ext[4u64], from_ext[5u64]).as_dvec3()
+    if to_opt is .Some(to_ext) {
+        let to_lo = pe_math.Vec3.new(to_ext[0u64], to_ext[1u64], to_ext[2u64]).as_dvec3()
+        let to_hi = pe_math.Vec3.new(to_ext[3u64], to_ext[4u64], to_ext[5u64]).as_dvec3()
+        lo = lo.lerp(to_lo, frac)
+        hi = hi.lerp(to_hi, frac)
+    }
+    if shot.actors.get_view(mt.id) is .Some(layer) {
+        if layer.tracks.get_view("opacity") is .Some(ot) {
+            if ot.value(frame).x <= 0.0 { return .None }
+        }
+        if layer.tracks.get_view("translation") is .Some(tt) {
+            let offset = tt.value(frame).truncate().add(mt.bounds.center()).sub(lo.add(hi).scale(0.5))
+            lo = lo.add(offset)
+            hi = hi.add(offset)
+        }
+    }
+    .Some(Box3 { lo, hi })
+}
+
 /// Extracts static world-space bounding boxes from a real `CinemaScene` matching `clearance.rs::Scene::new`.
 pub fn static_boxes_from_scene(scene: CinemaScene) -> Vec<StaticBox> {
     let out = Vec.new<StaticBox>()
     for i in 0u64..scene.entities.len() {
         let e = scene.entities[i]
         if e.body_sensor || e.collider_sensor || e.is_water_prop { continue }
-        if scene.has_play && (e.has_driver || e.has_body) {
-            // Dynamic actor controlled by a Driver or dynamic Body is handled separately unless static
-            if e.has_driver { continue }
+        if scene.has_play && entity_controller(scene, i) is .Some(_) {
+            // Dynamic/driven entity is tracked as a moving obstacle.
+            continue
         }
         if e.local_bounds is .Some(lb) {
             let mat = scene.entity_world_matrix(i)
@@ -849,19 +951,47 @@ pub fn static_boxes_from_scene(scene: CinemaScene) -> Vec<StaticBox> {
     out
 }
 
-/// Static + optional triangle mesh clearance scene matching `plugins/cinema/src/clearance.rs::Scene`.
+/// Extracts moving obstacle tracks (`Driver`/`Body` actors) matching `clearance.rs::Moving::new`.
+pub fn moving_tracks_from_scene(scene: CinemaScene) -> Vec<MovingTrack> {
+    let out = Vec.new<MovingTrack>()
+    if !scene.has_play { return out }
+    for i in 0u64..scene.entities.len() {
+        let e = scene.entities[i]
+        if e.body_sensor || e.has_prop { continue }
+        if e.local_bounds is .Some(lb) {
+            if entity_controller(scene, i) is .Some((ctrl, rel)) {
+                out.push(MovingTrack {
+                    id: e.id.clone()
+                    controller: move ctrl
+                    relative: rel
+                    bounds: lb
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Static + moving + optional triangle mesh clearance scene matching `plugins/cinema/src/clearance.rs::Scene`.
 pub struct ClearanceScene {
     pub boxes: Vec<StaticBox>
+    pub moving: Vec<MovingTrack>
     pub survey: Option<MeshSurvey>
     pub source: str
 }
 
 pub fn ClearanceScene.from_scene(scene: CinemaScene, enabled: bool) -> ClearanceScene {
     if !enabled {
-        return ClearanceScene { boxes: Vec.new<StaticBox>(), survey: .None, source: "disabled" }
+        return ClearanceScene {
+            boxes: Vec.new<StaticBox>()
+            moving: Vec.new<MovingTrack>()
+            survey: .None
+            source: "disabled"
+        }
     }
     ClearanceScene {
         boxes: static_boxes_from_scene(scene)
+        moving: moving_tracks_from_scene(scene)
         survey: .None
         source: "scene components"
     }
@@ -879,14 +1009,15 @@ priv fn clearance_time_json(frame: u32, has_prev: bool, t: f64, fps: [u32; 2]) -
 pub fn ClearanceScene.measure(
     cs: ClearanceScene,
     d: Director,
+    shot: Shot,
     frame: u32,
     prev: Option<CameraSample>,
     c: CameraSample,
     radius: f64,
 ) -> std.json.Value {
     let has_prev = prev is .Some(_)
-    let start_eye = match prev { .Some(p) => p.eye, .None => c.eye }
-    let start_target = match prev { .Some(p) => p.target, .None => c.target }
+    let start_cam_eye = match prev { .Some(p) => p.eye, .None => c.eye }
+    let start_cam_target = match prev { .Some(p) => p.target, .None => c.target }
     let floor = d.scene.terrain
     let best = art.Sweep.empty()
     let hit: f64 = 1.1
@@ -896,7 +1027,7 @@ pub fn ClearanceScene.measure(
     let near_hits = pe_codec.SortedMap.new<u8>()
 
     if floor.has_ground() {
-        let s = terrain_sweep(start_eye, c.eye, radius, floor.under_facing(start_eye.as_vec3(), start_target.as_vec3()), floor)
+        let s = terrain_sweep(start_cam_eye, c.eye, radius, floor.under_facing(start_cam_eye.as_vec3(), start_cam_target.as_vec3()), floor)
         if s.clearance < best.clearance {
             best = s
             nearest = .Some("@terrain")
@@ -911,7 +1042,7 @@ pub fn ClearanceScene.measure(
     }
     for i in 0u64..cs.boxes.len() {
         let sb = cs.boxes[i]
-        let s = sweep_box(start_eye, c.eye, sb.bounds, sb.bounds, radius)
+        let s = sweep_box(start_cam_eye, c.eye, sb.bounds, sb.bounds, radius)
         if s.clearance < best.clearance {
             best = s
             nearest = .Some(sb.id.clone())
@@ -924,10 +1055,37 @@ pub fn ClearanceScene.measure(
             let _ = near_hits.insert(sb.id.clone(), 1u8)
         }
     }
+    let moving_count: u64 = 0u64
+    let prev_frame_u32 = if frame > 0u32 { frame - 1u32 } else { 0u32 }
+    let start_frame_f = (if prev_frame_u32 > shot.range[0u64] { prev_frame_u32 } else { shot.range[0u64] }).to_f64()
+    for mi in 0u64..cs.moving.len() {
+        let mt = cs.moving[mi]
+        if cs.survey is .Some(sv) {
+            if sv.covers(mt.id) { continue }
+        }
+        let .Some(end_b) = mt.sample(d.take, c, shot, frame.to_f64()) else { continue }
+        let start_b = match prev {
+            .Some(p) => match mt.sample(d.take, p, shot, start_frame_f) { .Some(sb) => sb, .None => end_b }
+            .None => match mt.sample(d.take, c, shot, start_frame_f) { .Some(sb) => sb, .None => end_b }
+        }
+        moving_count += 1u64
+        let s = sweep_box(start_cam_eye, c.eye, start_b, end_b, radius)
+        if s.clearance < best.clearance {
+            best = s
+            nearest = .Some(mt.id.clone())
+        }
+        if s.contact < hit {
+            hit = s.contact
+            obstacle = .Some(mt.id.clone())
+        }
+        if near.intersects_box(end_b) {
+            let _ = near_hits.insert(mt.id.clone(), 1u8)
+        }
+    }
     if cs.survey is .Some(survey) {
         for pi in 0u64..survey.placements.len() {
             let pl = survey.placements[pi]
-            let (s, pen) = survey.trees[pl.tree].measure(pl.world, start_eye, c.eye, near, radius)
+            let (s, pen) = survey.trees[pl.tree].measure(pl.world, start_cam_eye, c.eye, near, radius)
             if s.clearance < best.clearance {
                 best = s
                 nearest = .Some(pl.id.clone())
@@ -951,7 +1109,7 @@ pub fn ClearanceScene.measure(
     o.put("radiusMeters", jf64(radius))
     o.put("geometry", jstr(cs.source))
     o.put("staticBounds", ju64(cs.boxes.len()))
-    o.put("movingBounds", ju64(0u64))
+    o.put("movingBounds", ju64(moving_count))
     o.put("fromFrame", ju32(if has_prev { frame - 1u32 } else { frame }))
     o.put("minimumMeters", jf64(best.clearance))
     o.put("nearest", match nearest { .Some(n) => jstr(n), .None => jnull() })
@@ -965,6 +1123,7 @@ pub fn ClearanceScene.measure(
 
 priv fn clearance_trace_sight(
     cs: ClearanceScene,
+    moving_boxes: [StaticBox],
     floor: CinemaTerrain,
     start: pe_math.DVec3,
     at: pe_math.DVec3,
@@ -988,6 +1147,17 @@ priv fn clearance_trace_sight(
                 if v < fraction - 1e-6 {
                     fraction = v
                     blocker = .Some(sb.id.clone())
+                }
+            }
+        }
+    }
+    for i in 0u64..moving_boxes.len() {
+        let mb = moving_boxes[i]
+        if mb.id != ignore {
+            if ray_box(start, at, mb.bounds) is .Some(v) {
+                if v < fraction - 1e-6 {
+                    fraction = v
+                    blocker = .Some(mb.id.clone())
                 }
             }
         }
@@ -1026,6 +1196,8 @@ priv fn clearance_trace_sight(
 pub fn ClearanceScene.sight(
     cs: ClearanceScene,
     d: Director,
+    shot: Shot,
+    frame: u32,
     c: CameraSample,
     at: pe_math.DVec3,
     ignore: str,
@@ -1036,8 +1208,18 @@ pub fn ClearanceScene.sight(
         o.put("status", jstr("unavailable"))
         return (o.build(), .None)
     }
+    let moving_boxes = Vec.with_capacity<StaticBox>(cs.moving.len())
+    for mi in 0u64..cs.moving.len() {
+        let mt = cs.moving[mi]
+        if cs.survey is .Some(sv) {
+            if sv.covers(mt.id) { continue }
+        }
+        if mt.sample(d.take, c, shot, frame.to_f64()) is .Some(mb) {
+            moving_boxes.push(StaticBox { id: mt.id.clone(), bounds: mb })
+        }
+    }
     let floor = d.scene.terrain
-    let physical = clearance_trace_sight(cs, floor, c.eye, at, 0.0, len, ignore)
+    let physical = clearance_trace_sight(cs, moving_boxes.view_of(), floor, c.eye, at, 0.0, len, ignore)
     if !c.planes.enabled {
         return (move physical, .None)
     }
@@ -1058,7 +1240,7 @@ pub fn ClearanceScene.sight(
         o.put("firstHitMeters", jnull())
         o.build()
     } else {
-        clearance_trace_sight(cs, floor, c.eye.lerp(at, u), at, skip, len, ignore)
+        clearance_trace_sight(cs, moving_boxes.view_of(), floor, c.eye.lerp(at, u), at, skip, len, ignore)
     }
     jset(mut visible, "startMeters", jf64(skip))
     (move visible, .Some(move physical))

@@ -486,6 +486,36 @@ priv struct HydratedProject {
     pub initial_entities: pe_codec.SortedMap<Entity>
     pub raw_prefabs: pe_codec.SortedMap<std.json.Value>
     pub raw_instances: pe_codec.SortedMap<std.json.Value>
+    pub skip_entities_instances: bool = false
+}
+
+priv fn sorted_map_from_pairs<V: std.Storable>(move keys_in: Vec<str>, move vals_in: Vec<V>) -> pe_codec.SortedMap<V> {
+    let n = keys_in.len()
+    if n == 0u64 { return pe_codec.SortedMap.new<V>() }
+    let sorted = true
+    for i in 1u64..n {
+        if !(pe_codec.cmp_str_bytes(keys_in[i - 1u64], keys_in[i]) is .Less) { sorted = false; break }
+    }
+    if sorted {
+        return pe_codec.SortedMap.from_sorted(move keys_in, move vals_in)
+    }
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { order.push(i) }
+    sort_key_indices(mut order, keys_in.view_of())
+    let slots = Vec.with_capacity<Option<V>>(n)
+    for v in move vals_in { slots.push(.Some(move v)) }
+    let ks = Vec.with_capacity<str>(n)
+    let vs = Vec.with_capacity<V>(n)
+    for i in 0u64..n {
+        let idx = order[i]
+        // Last key wins on duplicate keys
+        if i + 1u64 < n && keys_in[idx] == keys_in[order[i + 1u64]] { continue }
+        if slots[idx].take() is .Some(val) {
+            ks.push(keys_in[idx].clone())
+            vs.push(move val)
+        }
+    }
+    pe_codec.SortedMap.from_sorted(move ks, move vs)
 }
 
 priv fn hydrate_project_from_records(
@@ -494,6 +524,7 @@ priv fn hydrate_project_from_records(
     scene_val: std.json.Value,
     asset_records: pe_codec.SortedMap<std.json.Value>,
     model_blobs: pe_codec.SortedMap<Vec<u8>>,
+    skip_entities_instances: bool = false,
 ) -> HydratedProject fails { pe_plugin.PluginError } {
     let p = PcgProject.blank()
 
@@ -521,61 +552,82 @@ priv fn hydrate_project_from_records(
     }
     if jget(game_val, "pluginConfigs") is .Some(.Object { keys, values }) {
         let n = min_u64(keys.len(), values.len())
-        for i in 0u64..n {
-            let _ = p.plugin_configs.insert(keys[i].clone(), jclone(values[i]))
-        }
+        let cks = Vec.with_capacity<str>(n)
+        let cvs = Vec.with_capacity<std.json.Value>(n)
+        for i in 0u64..n { cks.push(keys[i].clone()); cvs.push(jclone(values[i])) }
+        p.plugin_configs = sorted_map_from_pairs(move cks, move cvs)
     }
     p.sync_ocean_water()
 
-    // 3. Hydrate `scenes/<scene>.scene.json` (`entities`, `prefabs`, `instances`, `recipes`)
+    // 3. Hydrate `scenes/<scene>.scene.json` (`entities`, `prefabs`, `instances`, `recipes`) in O(M log M)
     let raw_entities = pe_codec.SortedMap.new<std.json.Value>()
     let initial_entities = pe_codec.SortedMap.new<Entity>()
-    if jget(scene_val, "entities") is .Some(.List { items }) {
-        for i in 0u64..items.len() {
-            let ev = items[i]
-            if (try Entity.from_json(ev)) is .Ok(ent) {
-                let _ = raw_entities.insert(ent.id.clone(), jclone(ev))
-                let _ = initial_entities.insert(ent.id.clone(), ent.clone_entity())
-                p.entities.push(move ent)
+    if !skip_entities_instances {
+        if jget(scene_val, "entities") is .Some(.List { items }) {
+            let re_ks = Vec.with_capacity<str>(items.len())
+            let re_vs = Vec.with_capacity<std.json.Value>(items.len())
+            let ie_ks = Vec.with_capacity<str>(items.len())
+            let ie_vs = Vec.with_capacity<Entity>(items.len())
+            for i in 0u64..items.len() {
+                let ev = items[i]
+                if (try Entity.from_json(ev)) is .Ok(ent) {
+                    re_ks.push(ent.id.clone()); re_vs.push(jclone(ev))
+                    ie_ks.push(ent.id.clone()); ie_vs.push(ent.clone_entity())
+                    p.entities.push(move ent)
+                }
             }
+            raw_entities = sorted_map_from_pairs(move re_ks, move re_vs)
+            initial_entities = sorted_map_from_pairs(move ie_ks, move ie_vs)
         }
     }
 
     let raw_prefabs = pe_codec.SortedMap.new<std.json.Value>()
     if jget(scene_val, "prefabs") is .Some(.Object { keys, values }) {
         let n = min_u64(keys.len(), values.len())
+        let rp_ks = Vec.with_capacity<str>(n); let rp_vs = Vec.with_capacity<std.json.Value>(n)
+        let pf_ks = Vec.with_capacity<str>(n); let pf_vs = Vec.with_capacity<Components>(n)
+        let pt_ks = Vec.with_capacity<str>(n); let pt_vs = Vec.with_capacity<PrefabTree>(n)
         for i in 0u64..n {
             let k = keys[i]
             let pv = values[i]
-            let _ = raw_prefabs.insert(k.clone(), jclone(pv))
+            rp_ks.push(k.clone()); rp_vs.push(jclone(pv))
             if (try PrefabTree.from_scene_json(pv)) is .Ok(.Some(tree)) {
                 let root_c = match tree.components { .Some(c) => c.clone_components(), .None => Components.default() }
-                let _ = p.prefabs.insert(k.clone(), move root_c)
-                let _ = p.prefab_trees.insert(k.clone(), move tree)
+                pf_ks.push(k.clone()); pf_vs.push(move root_c)
+                pt_ks.push(k.clone()); pt_vs.push(move tree)
             } else if (try Components.from_json(pv)) is .Ok(comps) {
-                let _ = p.prefabs.insert(k.clone(), move comps)
+                pf_ks.push(k.clone()); pf_vs.push(move comps)
             }
         }
+        raw_prefabs = sorted_map_from_pairs(move rp_ks, move rp_vs)
+        p.prefabs = sorted_map_from_pairs(move pf_ks, move pf_vs)
+        p.prefab_trees = sorted_map_from_pairs(move pt_ks, move pt_vs)
     }
 
     let raw_instances = pe_codec.SortedMap.new<std.json.Value>()
-    if jget(scene_val, "instances") is .Some(.Object { keys, values }) {
-        let n = min_u64(keys.len(), values.len())
-        for i in 0u64..n {
-            let k = keys[i]
-            let iv = values[i]
-            let _ = raw_instances.insert(k.clone(), jclone(iv))
-            if (try InstanceRecord.from_scene_json(iv)) is .Ok(rec) {
-                let _ = p.instances.insert(k.clone(), move rec)
+    if !skip_entities_instances {
+        if jget(scene_val, "instances") is .Some(.Object { keys, values }) {
+            let n = min_u64(keys.len(), values.len())
+            let ri_ks = Vec.with_capacity<str>(n); let ri_vs = Vec.with_capacity<std.json.Value>(n)
+            let pi_ks = Vec.with_capacity<str>(n); let pi_vs = Vec.with_capacity<InstanceRecord>(n)
+            for i in 0u64..n {
+                let k = keys[i]
+                let iv = values[i]
+                ri_ks.push(k.clone()); ri_vs.push(jclone(iv))
+                if (try InstanceRecord.from_scene_json(iv)) is .Ok(rec) {
+                    pi_ks.push(k.clone()); pi_vs.push(move rec)
+                }
             }
+            raw_instances = sorted_map_from_pairs(move ri_ks, move ri_vs)
+            p.instances = sorted_map_from_pairs(move pi_ks, move pi_vs)
         }
     }
 
     if jget(scene_val, "recipes") is .Some(.Object { keys, values }) {
         let n = min_u64(keys.len(), values.len())
-        for i in 0u64..n {
-            let _ = p.recipes.insert(keys[i].clone(), jclone(values[i]))
-        }
+        let rks = Vec.with_capacity<str>(n); let rvs = Vec.with_capacity<std.json.Value>(n)
+        for i in 0u64..n { rks.push(keys[i].clone()); rvs.push(jclone(values[i])) }
+        p.recipes = sorted_map_from_pairs(move rks, move rvs)
     }
 
     // 4. Hydrate referenced project assets & decoded `VMD1` model meshes
@@ -608,6 +660,7 @@ priv fn hydrate_project_from_records(
         initial_entities: move initial_entities
         raw_prefabs: move raw_prefabs
         raw_instances: move raw_instances
+        skip_entities_instances
     }
 }
 
@@ -633,79 +686,77 @@ priv fn merge_entity_with_raw(ent: Entity, raw_opt: Option<std.json.Value>) -> s
 priv fn serialize_updated_scene(h: HydratedProject) -> std.json.Value {
     let next_scene = jclone(h.scene_val)
 
-    // 1. Entities: preserve untouched entity JSON verbatim; serialize modified/new entities cleanly
-    let ent_vals = Vec.with_capacity<std.json.Value>(h.project.entities.len())
-    for i in 0u64..h.project.entities.len() {
-        let e = h.project.entities[i]
-        let untouched = match h.initial_entities.get_view(e.id) {
-            .Some(orig) => orig == e
-            .None => false
-        }
-        if untouched {
-            if h.raw_entities.get_view(e.id) is .Some(rv) {
-                ent_vals.push(jclone(rv))
-                continue
+    // 1. Entities: skip completely when command cannot modify entities; otherwise preserve untouched verbatim
+    if !h.skip_entities_instances {
+        let ent_vals = Vec.with_capacity<std.json.Value>(h.project.entities.len())
+        for i in 0u64..h.project.entities.len() {
+            let e = h.project.entities[i]
+            let untouched = match h.initial_entities.get_view(e.id) {
+                .Some(orig) => orig == e
+                .None => false
             }
+            if untouched {
+                if h.raw_entities.get_view(e.id) is .Some(rv) {
+                    ent_vals.push(jclone(rv))
+                    continue
+                }
+            }
+            let raw_opt: Option<std.json.Value> = match h.raw_entities.get_view(e.id) {
+                .Some(rv) => .Some(jclone(rv))
+                .None => .None
+            }
+            ent_vals.push(merge_entity_with_raw(e, raw_opt))
         }
-        let raw_opt: Option<std.json.Value> = match h.raw_entities.get_view(e.id) {
-            .Some(rv) => .Some(jclone(rv))
-            .None => .None
-        }
-        ent_vals.push(merge_entity_with_raw(e, raw_opt))
+        next_scene = jset(next_scene, "entities", jlist(move ent_vals))
     }
-    next_scene = jset(next_scene, "entities", jlist(move ent_vals))
 
     // 2. Prefabs: write `PrefabTree` entries as `{ "tree": ... }`, flat prefabs as component objects
-    let pref_obj = JObj.new()
-    let tkeys = h.project.prefab_trees.keys_cloned()
-    for i in 0u64..tkeys.len() {
-        let pk = tkeys[i]
-        if h.project.prefab_trees.get_view(pk) is .Some(tr) {
-            pref_obj.put(pk, tr.to_scene_json())
+    let pref_obj = JObj.with_capacity(h.project.prefabs.len() + h.project.prefab_trees.len())
+    for i in 0u64..h.project.prefab_trees.len() {
+        if h.project.prefab_trees.key_at(i) is .Some(pk) && h.project.prefab_trees.val_at_view(i) is .Some(tr) {
+            pref_obj.push_unique(pk.to_owned(), tr.to_scene_json())
         }
     }
-    let pkeys = h.project.prefabs.keys_cloned()
-    for i in 0u64..pkeys.len() {
-        let pk = pkeys[i]
+    for i in 0u64..h.project.prefabs.len() {
+        let .Some(pk) = h.project.prefabs.key_at(i) else { continue }
         if h.project.prefab_trees.contains(pk) { continue }
         if h.raw_prefabs.get_view(pk) is .Some(rv) {
-            pref_obj.put(pk, jclone(rv))
-        } else if h.project.prefabs.get_view(pk) is .Some(comps) {
-            pref_obj.put(pk, comps.to_json())
+            pref_obj.push_unique(pk.to_owned(), jclone(rv))
+        } else if h.project.prefabs.val_at_view(i) is .Some(comps) {
+            pref_obj.push_unique(pk.to_owned(), comps.to_json())
         }
     }
     let pref_built = pref_obj.build()
-    if !pkeys.is_empty() || !tkeys.is_empty() || jget(next_scene, "prefabs") is .Some(_) {
+    if !h.project.prefabs.is_empty() || !h.project.prefab_trees.is_empty() || jget(next_scene, "prefabs") is .Some(_) {
         next_scene = jset(next_scene, "prefabs", move pref_built)
     }
 
-    // 3. Instances
-    let inst_obj = JObj.new()
-    let ikeys = h.project.instances.keys_cloned()
-    for i in 0u64..ikeys.len() {
-        let ik = ikeys[i]
-        if h.raw_instances.get_view(ik) is .Some(rv) {
-            inst_obj.put(ik, jclone(rv))
-        } else if h.project.instances.get_view(ik) is .Some(ir) {
-            inst_obj.put(ik, ir.to_scene_json())
+    // 3. Instances (O(M) push_unique over sorted keys; skipped verbatim when untouched)
+    if !h.skip_entities_instances {
+        let inst_obj = JObj.with_capacity(h.project.instances.len())
+        for i in 0u64..h.project.instances.len() {
+            let .Some(ik) = h.project.instances.key_at(i) else { continue }
+            if h.raw_instances.get_view(ik) is .Some(rv) {
+                inst_obj.push_unique(ik.to_owned(), jclone(rv))
+            } else if h.project.instances.val_at_view(i) is .Some(ir) {
+                inst_obj.push_unique(ik.to_owned(), ir.to_scene_json())
+            }
+        }
+        let inst_built = inst_obj.build()
+        if !h.project.instances.is_empty() || jget(next_scene, "instances") is .Some(_) {
+            next_scene = jset(next_scene, "instances", move inst_built)
         }
     }
-    let inst_built = inst_obj.build()
-    if !ikeys.is_empty() || jget(next_scene, "instances") is .Some(_) {
-        next_scene = jset(next_scene, "instances", move inst_built)
-    }
 
-    // 4. Recipes
-    let rec_obj = JObj.new()
-    let rkeys = h.project.recipes.keys_cloned()
-    for i in 0u64..rkeys.len() {
-        let rk = rkeys[i]
-        if h.project.recipes.get_view(rk) is .Some(rv) {
-            rec_obj.put(rk, jclone(rv))
+    // 4. Recipes (O(R) push_unique over sorted keys)
+    let rec_obj = JObj.with_capacity(h.project.recipes.len())
+    for i in 0u64..h.project.recipes.len() {
+        if h.project.recipes.key_at(i) is .Some(rk) && h.project.recipes.val_at_view(i) is .Some(rv) {
+            rec_obj.push_unique(rk.to_owned(), jclone(rv))
         }
     }
     let rec_built = rec_obj.build()
-    if !rkeys.is_empty() || jget(next_scene, "recipes") is .Some(_) {
+    if !h.project.recipes.is_empty() || jget(next_scene, "recipes") is .Some(_) {
         next_scene = jset(next_scene, "recipes", move rec_built)
     }
 
@@ -827,7 +878,12 @@ pub impl pe_plugin.AuthorPlugin for PcgAuthorPlugin {
             }
         }
 
-        let hydrated = hydrate_project_from_records(game_val, scene_name, scene_val, asset_records, model_blobs)?
+        let skip_ent_inst = (cmd == "geometry.interior" && (match jget(args, "instantiate") { .Some(iv) => iv is .Null, .None => true }))
+            || cmd == "geometry.polygon"
+            || cmd == "geometry.sweep"
+            || cmd == "geometry.curve"
+            || cmd == "geometry.mesh"
+        let hydrated = hydrate_project_from_records(game_val, scene_name, scene_val, asset_records, model_blobs, skip_ent_inst)?
 
         if editing {
             let old_terrain = hydrated.project.terrain.to_json()

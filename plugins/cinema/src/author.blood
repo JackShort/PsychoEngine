@@ -836,21 +836,24 @@ priv fn encode_take_rows_compact(scene: CinemaScene, seq: Sequence, take: Take) 
         }
         let actors_o = JObj.new()
         let any_actor = false
-        for pi in 0u64..row.poses.len() {
-            if row.poses.key_at(pi) is .Some(pk) && row.poses.val_at_view(pi) is .Some(pv) {
-                let p_cur = Pose { at: pv.at, q: pv.q, scale: pv.scale }
-                let diff = match prev_poses.get_view(pk) {
-                    .Some(pp) => !pose_same(Pose { at: pp.at, q: pp.q, scale: pp.scale }, p_cur)
-                    .None => true
-                }
-                if diff {
-                    let ao = JObj.new()
-                    ao.put("translation", jvec3_f64(p_cur.at.to_array()))
-                    ao.put("rotation", jvec4_f64(p_cur.q.to_array()))
-                    ao.put("scale", jvec3_f64(p_cur.scale.to_array()))
-                    actors_o.put(pk.to_owned(), ao.build())
-                    let _ = prev_poses.insert(pk.to_owned(), p_cur)
-                    any_actor = true
+        let use_static_row = take.static_only_poses && row.poses.is_empty() && t > 0u64
+        if !use_static_row {
+            for pi in 0u64..row.poses.len() {
+                if row.poses.key_at(pi) is .Some(pk) && row.poses.val_at_view(pi) is .Some(pv) {
+                    let p_cur = Pose { at: pv.at, q: pv.q, scale: pv.scale }
+                    let diff = match prev_poses.get_view(pk) {
+                        .Some(pp) => !pose_same(Pose { at: pp.at, q: pp.q, scale: pp.scale }, p_cur)
+                        .None => true
+                    }
+                    if diff {
+                        let ao = JObj.new()
+                        ao.put("translation", jvec3_f64(p_cur.at.to_array()))
+                        ao.put("rotation", jvec4_f64(p_cur.q.to_array()))
+                        ao.put("scale", jvec3_f64(p_cur.scale.to_array()))
+                        actors_o.put(pk.to_owned(), ao.build())
+                        let _ = prev_poses.insert(pk.to_owned(), p_cur)
+                        any_actor = true
+                    }
                 }
             }
         }
@@ -1074,7 +1077,7 @@ priv fn build_cinema_gpu_batch_request(
     revision: str,
     scene: CinemaScene,
     plan: PlanRecord,
-    d: Director,
+    mut d: Director,
     render_args: std.json.Value,
     frames_to_render: [u32],
     frame_samples: [std.json.Value],
@@ -1115,7 +1118,8 @@ priv fn build_cinema_gpu_batch_request(
             let actors_o = JObj.new()
             let vtick = vcam.tick.to_u64()
             if vtick < d.take.rows.len() {
-                let pm = d.take.rows[vtick].poses
+                let pm_idx = if d.take.static_only_poses && d.take.rows[vtick].poses.is_empty() { 0u64 } else { vtick }
+                let pm = d.take.rows[pm_idx].poses
                 for pki in 0u64..pm.len() {
                     if pm.key_at(pki) is .Some(pk) && pm.val_at_view(pki) is .Some(pv) {
                         let ao = JObj.new()
@@ -1174,7 +1178,7 @@ priv fn build_cinema_gpu_batch_request(
             planes_o.put("interface", move layer)
         }
         fi_o.put("planes", planes_o.build())
-        let history = leads.frame(d,frame,frame_plane_cmds[idx]) catch { e => fail to_plugin_err(e) }
+        let history = leads.frame(mut d,frame,frame_plane_cmds[idx]) catch { e => fail to_plugin_err(e) }
         fi_o.put("leads", move history)
         fi_o.put("sample", jclone(frame_samples[idx]))
         frame_items.push(fi_o.build())
@@ -1265,7 +1269,7 @@ priv fn execute_render_in_ctx(
         width: plan.settings.width
         height: plan.settings.height
     }
-    let inspector = Inspector.new(d, plan.settings.review) catch { e => fail to_plugin_err(e) }
+    let inspector = Inspector.new(mut d, plan.settings.review) catch { e => fail to_plugin_err(e) }
     let summary_acc = InspectionSummary.new()
     let cfg = plan.settings
     let planes = cfg.planes()
@@ -1424,7 +1428,7 @@ priv fn execute_render_in_ctx(
         }
         if can_reuse_frame { continue }
 
-        let sample = inspector.sample(d, frame) catch { e => fail to_plugin_err(e) }
+        let sample = inspector.sample(mut d, frame) catch { e => fail to_plugin_err(e) }
         let pmap = pe_codec.SortedMap.new<std.json.Value>()
         for pi in 0u64..planes.len() {
             let pname = planes[pi]
@@ -1449,7 +1453,7 @@ priv fn execute_render_in_ctx(
 
     if !frames_to_render.is_empty() {
         let batch_req_json = build_cinema_gpu_batch_request(
-            ctx.revision, scene, plan, d, render_args,
+            ctx.revision, scene, plan, mut d, render_args,
             frames_to_render.view_of(), frame_samples.view_of(), frame_plane_cmds.view_of(),
             planes.view_of(), iface_mode, contact_set,
         )?
@@ -2075,7 +2079,7 @@ priv fn channel_family(name: str) -> str {
     "beauty"
 }
 
-priv fn diff_frame_key(d: Director, p: PlanRecord, frame: u32, kind: str) -> str fails { CinemaError } {
+priv fn diff_frame_key(mut d: Director, p: PlanRecord, frame: u32, kind: str) -> str fails { CinemaError } {
     if kind == "masks" {
         let vs = p.sequence.views(frame)
         let arr = Vec.with_capacity<std.json.Value>(vs.len())
@@ -2287,8 +2291,16 @@ impl pe_plugin.AuthorPlugin for CinemaAuthorPlugin {
             let (scene, _) = load_project_scene(mut ctx, .None)?
             let (seq, _) = load_seq_from_args(mut ctx, args)?
             seq.validate(scene) catch { e => fail to_plugin_err(e) }
-            let width = jread_u32(args, "width", 1280u32, cmd) catch { e => fail to_plugin_err(e) }
-            let height = jread_u32(args, "height", 720u32, cmd) catch { e => fail to_plugin_err(e) }
+            let asp = match seq.aspect { .Some(a) => a, .None => [16u32, 9u32] }
+            let fw = 1920u32 / asp[0u64]
+            let fh = 1080u32 / asp[1u64]
+            let factor_raw = if fw < fh { fw } else { fh }
+            let factor = if factor_raw < 1u32 { 1u32 } else { factor_raw }
+            let width = jread_u32(args, "width", asp[0u64] * factor, cmd) catch { e => fail to_plugin_err(e) }
+            let height = jread_u32(args, "height", asp[1u64] * factor, cmd) catch { e => fail to_plugin_err(e) }
+            if width < 1u32 || width > 16384u32 || height < 1u32 || height > 16384u32 {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "viewport must be 1–16384 pixels on each axis" }
+            }
             let _ = viewport_json(seq, width, height) catch { e => fail to_plugin_err(e) }
             let take = load_take_from_args(mut ctx, scene.clone_scene(), seq.clone_seq(), args)?
             let d = Director { scene: scene.clone_scene(), seq: seq.clone_seq(), take: move take, width, height }
@@ -2318,8 +2330,16 @@ impl pe_plugin.AuthorPlugin for CinemaAuthorPlugin {
             let (scene, _) = load_project_scene(mut ctx, .None)?
             let (seq, _) = load_seq_from_args(mut ctx, args)?
             seq.validate(scene) catch { e => fail to_plugin_err(e) }
-            let width = jread_u32(args, "width", 1280u32, cmd) catch { e => fail to_plugin_err(e) }
-            let height = jread_u32(args, "height", 720u32, cmd) catch { e => fail to_plugin_err(e) }
+            let asp = match seq.aspect { .Some(a) => a, .None => [16u32, 9u32] }
+            let fw = 1920u32 / asp[0u64]
+            let fh = 1080u32 / asp[1u64]
+            let factor_raw = if fw < fh { fw } else { fh }
+            let factor = if factor_raw < 1u32 { 1u32 } else { factor_raw }
+            let width = jread_u32(args, "width", asp[0u64] * factor, cmd) catch { e => fail to_plugin_err(e) }
+            let height = jread_u32(args, "height", asp[1u64] * factor, cmd) catch { e => fail to_plugin_err(e) }
+            if width < 1u32 || width > 16384u32 || height < 1u32 || height > 16384u32 {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "viewport must be 1–16384 pixels on each axis" }
+            }
             let vp = viewport_json(seq, width, height) catch { e => fail to_plugin_err(e) }
             let review = ReviewConfig.from_args(args) catch { e => fail to_plugin_err(e) }
             let (range, frames) = if !jhas(args, "frame") && !jhas(args, "frames") && !jhas(args, "shot") && !jhas(args, "range") && !jhas(args, "stride") {
@@ -2331,11 +2351,11 @@ impl pe_plugin.AuthorPlugin for CinemaAuthorPlugin {
             }
             let take = load_take_from_args(mut ctx, scene.clone_scene(), seq.clone_seq(), args)?
             let d = Director { scene: scene.clone_scene(), seq: seq.clone_seq(), take: move take, width, height }
-            let inspector = Inspector.new(d, review) catch { e => fail to_plugin_err(e) }
+            let inspector = Inspector.new(mut d, review) catch { e => fail to_plugin_err(e) }
             let summary = InspectionSummary.new()
             let rows = Vec.with_capacity<std.json.Value>(frames.len())
             for i in 0u64..frames.len() {
-                let row = inspector.sample(d, frames[i]) catch { e => fail to_plugin_err(e) }
+                let row = inspector.sample(mut d, frames[i]) catch { e => fail to_plugin_err(e) }
                 summary.accept(frames[i], row, review)
                 rows.push(move row)
             }
@@ -2834,8 +2854,8 @@ impl pe_plugin.AuthorPlugin for CinemaAuthorPlugin {
                     } else if cache.get_view(kind) is .Some(v) {
                         v != 0u8
                     } else {
-                        let kl = diff_frame_key(dl, left, frame, kind) catch { e => fail to_plugin_err(e) }
-                        let kr = diff_frame_key(dr, right, frame, kind) catch { e => fail to_plugin_err(e) }
+                        let kl = diff_frame_key(mut dl, left, frame, kind) catch { e => fail to_plugin_err(e) }
+                        let kr = diff_frame_key(mut dr, right, frame, kind) catch { e => fail to_plugin_err(e) }
                         let diff_b = kl != kr
                         let _ = cache.insert(kind, if diff_b { 1u8 } else { 0u8 })
                         diff_b

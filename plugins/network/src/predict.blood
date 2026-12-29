@@ -40,12 +40,39 @@ priv fn pred_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 priv fn pred_scale(a: [f64; 3], factor: f64) -> [f64; 3] {
     [a[0u64] * factor, a[1u64] * factor, a[2u64] * factor]
 }
+priv fn pred_clamp_axis(x: f64) -> f64 {
+    if x < -1.0 { -1.0 } else if x > 1.0 { 1.0 } else { x }
+}
+priv fn pred_push_xyz(mut out: str, a: [f64; 3]) {
+    out.push("[")
+    std.text.push_f64_shortest(mut out, a[0u64])
+    out.push(",")
+    std.text.push_f64_shortest(mut out, a[1u64])
+    out.push(",")
+    std.text.push_f64_shortest(mut out, a[2u64])
+    out.push("]")
+}
+priv fn pred_push_quat(mut out: str, a: [f64; 4]) {
+    out.push("[")
+    std.text.push_f64_shortest(mut out, a[0u64])
+    out.push(",")
+    std.text.push_f64_shortest(mut out, a[1u64])
+    out.push(",")
+    std.text.push_f64_shortest(mut out, a[2u64])
+    out.push(",")
+    std.text.push_f64_shortest(mut out, a[3u64])
+    out.push("]")
+}
 priv fn pred_json(x: f64) -> str { pe_codec.fmt_f64_shortest(x) }
 fn pred_xyz(a: [f64; 3]) -> str {
-    "[${pred_json(a[0u64])},${pred_json(a[1u64])},${pred_json(a[2u64])}]"
+    let out = ""
+    pred_push_xyz(mut out, a)
+    out
 }
 fn pred_quat(a: [f64; 4]) -> str {
-    "[${pred_json(a[0u64])},${pred_json(a[1u64])},${pred_json(a[2u64])},${pred_json(a[3u64])}]"
+    let out = ""
+    pred_push_quat(mut out, a)
+    out
 }
 
 struct PredictedPose {
@@ -55,11 +82,27 @@ struct PredictedPose {
     grounded: Option<bool> = .None
 }
 fn PredictedPose.read(v: std.json.Value) -> PredictedPose {
-    let pose = PredictedPose { at: pred_vec(v, "at"), vel: pred_vec(v, "vel") }
-    if v.get_view("rotation") is .Some(.List { items }) && items.len() == 4u64 {
-        for i in 0u64..4u64 { pose.rotation[i] = items[i].as_f64() ?? pose.rotation[i] }
+    let pose = PredictedPose {}
+    if v is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if k == "at" {
+                if values[i] is .List { items } && items.len() == 3u64 {
+                    pose.at = [items[0u64].as_f64() ?? 0.0, items[1u64].as_f64() ?? 0.0, items[2u64].as_f64() ?? 0.0]
+                }
+            } else if k == "vel" {
+                if values[i] is .List { items } && items.len() == 3u64 {
+                    pose.vel = [items[0u64].as_f64() ?? 0.0, items[1u64].as_f64() ?? 0.0, items[2u64].as_f64() ?? 0.0]
+                }
+            } else if k == "rotation" {
+                if values[i] is .List { items } && items.len() == 4u64 {
+                    for j in 0u64..4u64 { pose.rotation[j] = items[j].as_f64() ?? pose.rotation[j] }
+                }
+            } else if k == "grounded" {
+                if values[i] is .Bool { value } { pose.grounded = .Some(value) }
+            }
+        }
     }
-    if v.get_view("grounded") is .Some(.Bool { value }) { pose.grounded = .Some(value) }
     pose
 }
 priv fn PredictedPose.authority(v: std.json.Value) -> PredictedPose {
@@ -67,8 +110,15 @@ priv fn PredictedPose.authority(v: std.json.Value) -> PredictedPose {
     PredictedPose {}
 }
 priv fn PredictedPose.json(p: PredictedPose) -> str {
-    let contact = match p.grounded { .Some(b) => ",\"grounded\":${b}", .None => "" }
-    "{\"at\":${pred_xyz(p.at)},\"rotation\":${pred_quat(p.rotation)},\"vel\":${pred_xyz(p.vel)}${contact}}"
+    let out = "{\"at\":"
+    pred_push_xyz(mut out, p.at)
+    out.push(",\"rotation\":")
+    pred_push_quat(mut out, p.rotation)
+    out.push(",\"vel\":")
+    pred_push_xyz(mut out, p.vel)
+    if p.grounded is .Some(b) { out.push(",\"grounded\":${b}") }
+    out.push("}")
+    out
 }
 priv fn PredictedPose.contact(mut p: PredictedPose, v: std.json.Value) -> bool {
     let .Some(.List { items }) = v.get_view("translation") else { return false }
@@ -97,22 +147,94 @@ struct PredictedMove {
     jump: bool = false
     predicted: PredictedPose
 }
-priv fn PredictedMove.read(v: std.json.Value, pose: PredictedPose, step: f64) -> PredictedMove {
-    let m = PredictedMove {
-        seq: pred_id(v, "seq"), tick: pred_id(v, "tick"), dt: pred_pos(v, "dt", step)
-        input: pred_raw(v, "input", "{}"), predicted: pose.clone()
+priv fn PredictedMove.read(v: std.json.Value, pose: PredictedPose, step: f64, need_raw_input: bool) -> PredictedMove {
+    let seq: u64 = 0u64
+    let tick: u64 = 0u64
+    let dt: f64 = step
+    let raw_in: str = ""
+    let has_mx = false
+    let mx: f64 = 0.0
+    let has_x = false
+    let fx: f64 = 0.0
+    let has_mz = false
+    let mz: f64 = 0.0
+    let has_z = false
+    let fz: f64 = 0.0
+    let has_my = false
+    let my: f64 = 0.0
+    let has_sprint = false
+    let sprint_v: f64 = 0.0
+    let has_boost = false
+    let boost_v: f64 = 0.0
+    let jump = false
+    let input_present = false
+
+    if v is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if k == "seq" {
+                let n = values[i].as_f64() ?? 0.0
+                if n > 0.0 && n <= 9007199254740991.0 && std.f64.floor(n) == n { seq = n.to_u64() }
+            } else if k == "tick" {
+                let n = values[i].as_f64() ?? 0.0
+                if n > 0.0 && n <= 9007199254740991.0 && std.f64.floor(n) == n { tick = n.to_u64() }
+            } else if k == "dt" {
+                let n = values[i].as_f64() ?? step
+                if n > 0.0 { dt = n }
+            } else if k == "input" {
+                input_present = true
+                if need_raw_input {
+                    raw_in = canonical_json_value(values[i])
+                }
+                if values[i] is .Object { keys: ik, values: iv } {
+                    for j in 0u64..ik.len() {
+                        let ikey = ik[j]
+                        let iv_num = iv[j].as_f64()
+                        if ikey == "moveX" { if iv_num is .Some(n) { mx = n; has_mx = true } }
+                        else if ikey == "x" { if iv_num is .Some(n) { fx = n; has_x = true } }
+                        else if ikey == "moveZ" { if iv_num is .Some(n) { mz = n; has_mz = true } }
+                        else if ikey == "z" { if iv_num is .Some(n) { fz = n; has_z = true } }
+                        else if ikey == "moveY" { if iv_num is .Some(n) { my = n; has_my = true } }
+                        else if ikey == "sprint" { if iv_num is .Some(n) { sprint_v = n; has_sprint = true } }
+                        else if ikey == "boost" { if iv_num is .Some(n) { boost_v = n; has_boost = true } }
+                        else if ikey == "jump" { if iv_num is .Some(n) { jump = n > 0.0 } }
+                    }
+                }
+            }
+        }
     }
-    if v.get_view("input") is .Some(input) {
-        let sprint = 1.0 + 0.5 * pred_axis(input, "sprint", pred_num(input, "boost", 0.0)).max(0.0)
-        m.x = pred_axis(input, "moveX", pred_num(input, "x", 0.0)) * sprint
-        m.z = pred_axis(input, "moveZ", pred_num(input, "z", pred_num(input, "moveY", 0.0))) * sprint
-        m.jump = pred_num(input, "jump", 0.0) > 0.0
+    if need_raw_input && !input_present { raw_in = "{}" }
+    let sp_raw = if has_sprint { sprint_v } else if has_boost { boost_v } else { 0.0 }
+    let sprint = 1.0 + 0.5 * pred_clamp_axis(sp_raw).max(0.0)
+    let ax_raw = if has_mx { mx } else if has_x { fx } else { 0.0 }
+    let az_raw = if has_mz { mz } else if has_z { fz } else if has_my { my } else { 0.0 }
+    PredictedMove {
+        seq, tick, dt
+        input: move raw_in
+        x: pred_clamp_axis(ax_raw) * sprint
+        z: pred_clamp_axis(az_raw) * sprint
+        jump
+        predicted: pose.clone()
     }
-    m
 }
 priv fn PredictedMove.json(m: PredictedMove, include: bool) -> str {
-    let saved = if include { ",\"predictedPose\":${m.predicted.json()}" } else { "" }
-    "{\"seq\":${m.seq},\"tick\":${m.tick},\"dt\":${pred_json(m.dt)},\"input\":${m.input}${saved}}"
+    let raw_in = if !m.input.is_empty() {
+        m.input.clone()
+    } else {
+        let s = "{\"moveX\":"
+        std.text.push_f64_shortest(mut s, m.x)
+        s.push(",\"moveZ\":")
+        std.text.push_f64_shortest(mut s, m.z)
+        if m.jump { s.push(",\"jump\":1") }
+        s.push("}")
+        s
+    }
+    let out = "{\"seq\":${m.seq},\"tick\":${m.tick},\"dt\":"
+    std.text.push_f64_shortest(mut out, m.dt)
+    out.push(",\"input\":${raw_in}")
+    if include { out.push(",\"predictedPose\":${m.predicted.json()}") }
+    out.push("}")
+    out
 }
 
 struct PredictionRules {
@@ -163,23 +285,25 @@ priv fn PredictionRules.read(o: std.json.Value) -> PredictionRules {
     r
 }
 
-priv fn PredictionRules.velocity(r: PredictionRules, pose: PredictedPose, m: PredictedMove, cast: bool) -> PredictedPose {
+priv fn PredictionRules.velocity_step(r: PredictionRules, pose: PredictedPose, mx: f64, mz: f64, mjump: bool, mdt: f64, cast: bool) -> PredictedPose {
     let p = pose.clone()
-    p.vel[0u64] = m.x * r.speed
-    p.vel[2u64] = m.z * r.strafe
+    p.vel[0u64] = mx * r.speed
+    p.vel[2u64] = mz * r.strafe
     let grounded = pose.grounded ?? (pose.at[1u64] <= r.floor + 0.0001)
-    if m.jump && grounded && p.vel[1u64] <= 0.0 {
+    if mjump && grounded && p.vel[1u64] <= 0.0 {
         p.vel[1u64] = r.jump
         if cast { return p }
     }
-    if !grounded || p.vel[1u64] > 0.0 { p.vel[1u64] += r.gravity * m.dt }
+    if !grounded || p.vel[1u64] > 0.0 { p.vel[1u64] += r.gravity * mdt }
     else if cast { p.vel[1u64] = p.vel[1u64].min(-0.05) }
     p
 }
 
-priv fn PredictionRules.flat(r: PredictionRules, pose: PredictedPose, m: PredictedMove) -> PredictedPose {
-    let p = r.velocity(pose, m, false)
-    for i in 0u64..3u64 { p.at[i] += p.vel[i] * m.dt }
+priv fn PredictionRules.flat_step(r: PredictionRules, pose: PredictedPose, mx: f64, mz: f64, mjump: bool, mdt: f64) -> PredictedPose {
+    let p = r.velocity_step(pose, mx, mz, mjump, mdt, false)
+    p.at[0u64] += p.vel[0u64] * mdt
+    p.at[1u64] += p.vel[1u64] * mdt
+    p.at[2u64] += p.vel[2u64] * mdt
     let grounded = p.at[1u64] <= r.floor
     p.grounded = .Some(grounded)
     if grounded {
@@ -195,6 +319,7 @@ enum ReplayPhase { Ready, Record, Probe, Replay }
 pub struct ReplicaPredictor {
     rules: PredictionRules
     pending: Vec<PredictedMove>
+    pending_head: u64 = 0u64
     current: PredictedPose = PredictedPose {}
     offset: [f64; 3] = [0.0, 0.0, 0.0]
     initialized: bool = false
@@ -212,15 +337,44 @@ pub struct ReplicaPredictor {
 }
 
 pub fn ReplicaPredictor.new(options: std.json.Value) -> ReplicaPredictor {
-    ReplicaPredictor { rules: PredictionRules.read(options), pending: Vec.new<PredictedMove>() }
+    ReplicaPredictor { rules: PredictionRules.read(options), pending: Vec.new<PredictedMove>(), pending_head: 0u64 }
+}
+priv fn ReplicaPredictor.pending_len(p: ReplicaPredictor) -> u64 {
+    p.pending.len() - p.pending_head
+}
+priv fn ReplicaPredictor.compact_pending(mut p: ReplicaPredictor) {
+    if p.pending_head == 0u64 { return }
+    if p.pending_head >= p.pending.len() {
+        p.pending.clear()
+        p.pending_head = 0u64
+        return
+    }
+    if p.pending_head >= 64u64 && p.pending_head * 2u64 >= p.pending.len() {
+        let remain = p.pending.len() - p.pending_head
+        let next = Vec.with_capacity<PredictedMove>(remain + 16u64)
+        for i in p.pending_head..p.pending.len() { next.push(p.pending[i].clone()) }
+        p.pending = move next
+        p.pending_head = 0u64
+    }
 }
 priv fn ReplicaPredictor.visual_at(p: ReplicaPredictor) -> [f64; 3] {
-    let out = p.current.at
-    for i in 0u64..3u64 { out[i] += p.offset[i] }
-    out
+    [
+        p.current.at[0u64] + p.offset[0u64],
+        p.current.at[1u64] + p.offset[1u64],
+        p.current.at[2u64] + p.offset[2u64],
+    ]
+}
+priv fn ReplicaPredictor.push_visual(p: ReplicaPredictor, mut out: str) {
+    out.push("{\"at\":")
+    pred_push_xyz(mut out, p.visual_at())
+    out.push(",\"rotation\":")
+    pred_push_quat(mut out, p.current.rotation)
+    out.push("}")
 }
 priv fn ReplicaPredictor.visual(p: ReplicaPredictor) -> str {
-    "{\"at\":${pred_xyz(p.visual_at())},\"rotation\":${pred_quat(p.current.rotation)}}"
+    let out = ""
+    p.push_visual(mut out)
+    out
 }
 priv fn ReplicaPredictor.residual(p: ReplicaPredictor, from: [f64; 3]) -> [f64; 3] {
     let v = pred_sub(from, p.current.at)
@@ -230,23 +384,29 @@ priv fn ReplicaPredictor.reset(mut p: ReplicaPredictor, pose: PredictedPose, ack
     let was = p.visual_at()
     p.current = pose.clone()
     p.last_ack = ack
-    let i = 0u64
-    while i < p.pending.len() {
-        if p.pending[i].seq <= ack { let _ = p.pending.remove(i) catch { _ => break } }
-        else { i += 1u64 }
+    let kept = Vec.with_capacity<PredictedMove>(p.pending_len())
+    for i in p.pending_head..p.pending.len() {
+        if p.pending[i].seq > ack { kept.push(p.pending[i].clone()) }
     }
+    p.pending = move kept
+    p.pending_head = 0u64
     p.offset = if p.initialized && preserve { p.residual(was) } else { [0.0, 0.0, 0.0] }
     p.initialized = true
 }
 priv fn pred_four(n: f64) -> str { pred_json(std.f64.round(n * 10000.0) / 10000.0) }
 priv fn ReplicaPredictor.telemetry(p: ReplicaPredictor) -> str {
-    let out = "{\"pendingInputs\":${p.pending.len()},\"lastAckSeq\":${p.last_ack},\"reconciliations\":${p.reconciled}"
+    let out = "{\"pendingInputs\":${p.pending_len()},\"lastAckSeq\":${p.last_ack},\"reconciliations\":${p.reconciled}"
     out.push(",\"mispredictions\":${p.corrections},\"collisionSteps\":${p.casts},\"collisionEnabled\":${p.rules.collider}")
     out.push(",\"maxErrorM\":${pred_four(p.maximum)},\"smoothingOffsetM\":${pred_four(pred_len(p.offset))}}")
     out
 }
 priv fn ReplicaPredictor.summary(p: ReplicaPredictor, changed: bool, corrected: bool, err: f64) -> str {
-    "{\"reconciled\":${changed},\"mispredicted\":${corrected},\"errorM\":${pred_json(err)},\"visual\":${p.visual()}}"
+    let out = "{\"reconciled\":${changed},\"mispredicted\":${corrected},\"errorM\":"
+    std.text.push_f64_shortest(mut out, err)
+    out.push(",\"visual\":")
+    p.push_visual(mut out)
+    out.push("}")
+    out
 }
 
 priv fn ReplicaPredictor.decide(mut p: ReplicaPredictor) -> Option<str> {
@@ -254,12 +414,12 @@ priv fn ReplicaPredictor.decide(mut p: ReplicaPredictor) -> Option<str> {
     if p.error > p.rules.epsilon {
         p.corrections += 1u64
         p.phase = .Replay
-        p.cursor = 0u64
+        p.cursor = p.pending_head
         p.working = p.authority.clone()
         return .None
     }
     p.phase = .Ready
-    if p.pending.is_empty() { p.current = p.authority.clone() }
+    if p.pending_len() == 0u64 { p.current = p.authority.clone() }
     .Some(p.summary(true, false, p.error))
 }
 
@@ -273,18 +433,20 @@ priv fn ReplicaPredictor.reconcile(mut p: ReplicaPredictor, pose: PredictedPose,
     p.previous = p.visual_at()
     let found = false
     let comparison = p.current.at
-    while !p.pending.is_empty() && p.pending[0u64].seq <= ack {
-        let e = p.pending.remove(0u64) catch { _ => break }
-        if e.seq == ack {
+    while p.pending_head < p.pending.len() && p.pending[p.pending_head].seq <= ack {
+        let s = p.pending[p.pending_head].seq
+        if s == ack {
             found = true
-            comparison = e.predicted.at
+            comparison = p.pending[p.pending_head].predicted.at
         }
+        p.pending_head += 1u64
     }
+    p.compact_pending()
     p.last_ack = ack
     p.authority = pose.clone()
     p.working = pose.clone()
-    p.cursor = 0u64
-    if found || p.pending.is_empty() {
+    p.cursor = p.pending_head
+    if found || p.pending_len() == 0u64 {
         p.error = pred_len(pred_sub(pose.at, comparison))
         if p.decide() is .Some(done) { return done }
     } else { p.phase = .Probe }
@@ -297,7 +459,7 @@ priv fn PredictionRules.request(r: PredictionRules, pose: PredictedPose, m: Pred
         let cfg = "{${r.config}${entity}}"
         return "{\"step\":{\"pose\":${pose.json()},\"input\":${m.input},\"dt\":${pred_json(m.dt)},\"config\":${cfg}}}"
     }
-    let v = r.velocity(pose, m, true)
+    let v = r.velocity_step(pose, m.x, m.z, m.jump, m.dt, true)
     let displacement = pred_xyz(pred_scale(v.vel, m.dt))
     "{\"cast\":{\"translation\":${pred_xyz(pose.at)},\"rotation\":${pred_quat(pose.rotation)},\"displacement\":${displacement}${r.geometry}${entity}}}"
 }
@@ -305,7 +467,7 @@ priv fn PredictionRules.request(r: PredictionRules, pose: PredictedPose, m: Pred
 priv fn ReplicaPredictor.advance(mut p: ReplicaPredictor, resumed: bool, answer: std.json.Value) -> str {
     let reply = resumed
     loop {
-        if p.cursor == p.pending.len() {
+        if p.cursor >= p.pending.len() {
             if p.phase == .Probe {
                 p.error = pred_len(pred_sub(p.working.at, p.current.at))
                 if p.decide() is .Some(done) { return done }
@@ -316,23 +478,30 @@ priv fn ReplicaPredictor.advance(mut p: ReplicaPredictor, resumed: bool, answer:
             p.offset = p.residual(p.previous)
             return p.summary(true, true, p.error)
         }
-        let m = p.pending[p.cursor]
+        let mx = p.pending[p.cursor].x
+        let mz = p.pending[p.cursor].z
+        let mjump = p.pending[p.cursor].jump
+        let mdt = p.pending[p.cursor].dt
         if reply {
             reply = false
             if p.rules.custom {
                 p.working = PredictedPose.read(answer)
             } else {
-                let next = p.rules.velocity(p.working, m, true)
-                p.working = if next.contact(answer) { move next } else { p.rules.flat(p.working, m) }
+                let next = p.rules.velocity_step(p.working, mx, mz, mjump, mdt, true)
+                p.working = if next.contact(answer) { move next } else { p.rules.flat_step(p.working, mx, mz, mjump, mdt) }
             }
         } else if p.rules.custom || p.rules.collider {
             if !p.rules.custom { p.casts += 1u64 }
+            let m = p.pending[p.cursor]
             return p.rules.request(p.working, m)
-        } else { p.working = p.rules.flat(p.working, m) }
+        } else { p.working = p.rules.flat_step(p.working, mx, mz, mjump, mdt) }
         if p.phase != .Probe { p.pending[p.cursor].predicted = p.working.clone() }
         if p.phase == .Record {
             p.current = p.working.clone()
-            while p.pending.len() > p.rules.max { let _ = p.pending.remove(0u64) catch { _ => break } }
+            if p.pending_len() > p.rules.max {
+                p.pending_head = p.pending.len() - p.rules.max
+                p.compact_pending()
+            }
             p.phase = .Ready
             return p.visual()
         }
@@ -346,26 +515,19 @@ pub fn ReplicaPredictor.command(mut p: ReplicaPredictor, op: str, v: std.json.Va
         return .Ok(p.advance(true, v))
     }
     if p.phase != .Ready { return .Err("Finish the pending prediction probe first") }
-    let ack = pred_id(v, "ack")
-    if op == "reset" {
-        p.reset(PredictedPose.authority(v), ack, pred_bool(v, "preserve", false))
-        return .Ok(p.visual())
-    }
     if op == "predict" {
-        let entry = PredictedMove.read(v, p.current, p.rules.step)
+        let entry = PredictedMove.read(v, p.current, p.rules.step, p.rules.custom)
         p.initialized = true
-        p.cursor = p.pending.len()
-        for i in 0u64..p.pending.len() {
-            if p.pending[i].seq == entry.seq { p.cursor = i; break }
+        let found_at = p.pending.len()
+        for i in p.pending_head..p.pending.len() {
+            if p.pending[i].seq == entry.seq { found_at = i; break }
         }
-        if p.cursor < p.pending.len() { p.pending[p.cursor] = move entry }
+        p.cursor = found_at
+        if found_at < p.pending.len() { p.pending[found_at] = move entry }
         else { p.pending.push(move entry) }
         p.working = p.current.clone()
         p.phase = .Record
         return .Ok(p.advance(false, .Null))
-    }
-    if op == "reconcile" {
-        return .Ok(p.reconcile(PredictedPose.authority(v), ack, pred_bool(v, "force", false)))
     }
     if op == "smooth" {
         let dt = pred_num(v, "dt", p.rules.step)
@@ -375,6 +537,14 @@ pub fn ReplicaPredictor.command(mut p: ReplicaPredictor, op: str, v: std.json.Va
         }
         return .Ok(p.visual())
     }
+    let ack = pred_id(v, "ack")
+    if op == "reconcile" {
+        return .Ok(p.reconcile(PredictedPose.authority(v), ack, pred_bool(v, "force", false)))
+    }
+    if op == "reset" {
+        p.reset(PredictedPose.authority(v), ack, pred_bool(v, "preserve", false))
+        return .Ok(p.visual())
+    }
     if op == "visual" { return .Ok(p.visual()) }
     if op == "pose" { return .Ok(p.current.json()) }
     if op == "offset" { return .Ok(pred_xyz(p.offset)) }
@@ -382,7 +552,7 @@ pub fn ReplicaPredictor.command(mut p: ReplicaPredictor, op: str, v: std.json.Va
     if op == "pending" || op == "since" {
         let first = pred_id(v, "seq")
         let out = "["
-        for i in 0u64..p.pending.len() {
+        for i in p.pending_head..p.pending.len() {
             if p.pending[i].seq < first { continue }
             if out.len() > 1u64 { out.push(",") }
             out.push(p.pending[i].json(op == "pending"))
@@ -406,13 +576,13 @@ test "prediction retains unacknowledged inputs across a bounded correction" {
         let v = std.json.Value.parse("{\"seq\":${seq},\"input\":{\"moveX\":1}}") catch { _ => { assert false; return } }
         assert p.command("predict", v) is .Ok(_)
     }
-    assert p.pending.len() == 2u64
+    assert p.pending_len() == 2u64
     let _ = p.reconcile(PredictedPose {}, 2u64, false)
     assert p.corrections == 1u64
     assert (p.current.at[0u64] - 0.1).abs() < 1.0e-10
     assert (p.visual_at()[0u64] - 0.3).abs() < 1.0e-10
     let _ = p.reconcile(PredictedPose { at: [100.0, 0.0, 0.0] }, 1u64, false)
-    assert p.pending.len() == 1u64
+    assert p.pending_len() == 1u64
     assert p.last_ack == 2u64
     assert p.corrections == 1u64
 }

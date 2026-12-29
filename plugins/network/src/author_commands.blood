@@ -1030,6 +1030,7 @@ pub fn execute_network_author_command(
         if ticks > 3600u32 { fail pe_plugin.refused("invalid_ticks", "advance at most 3600 ticks per request", "{}") }
         let settle = arg_opt_bool(args, "settle").unwrap_or(false)
         let start = doc.room.tick()
+        let wire_before = doc.room.wire_clock
         if ctx.project_backed {
             let result = ctx.script("network.game", room_doc_to_json(doc), "{\"ticks\":${ticks},\"settle\":${settle}}")?
             doc = room_doc_from_json(result)?
@@ -1037,10 +1038,20 @@ pub fn execute_network_author_command(
             let _ = doc.room.advance(ticks, settle) catch { e => fail net_err_to_plugin(e) }
         }
         let advanced = doc.room.tick() - start
+        let drain_ticks = if settle && doc.room.wire_clock >= wire_before + advanced {
+            doc.room.wire_clock - (wire_before + advanced)
+        } else { 0u32 }
         doc.version += 1u64
         ctx.lean = true
         ctx.write(room_record_path(net_id), room_doc_to_json(doc))
-        return "{\"network\":${json_str_lit(net_id)},\"tick\":${doc.room.tick()},\"confirmedTick\":${doc.room.confirmed_tick()},\"advanced\":${advanced},\"converged\":${doc.room.is_converged()},\"mode\":${json_str_lit(doc.room.config.mode.as_str())},\"diagnostics\":${json_str_lit(doc.room.config.diagnostics.as_str())},\"simSteps\":{\"authority\":${doc.room.server.authority_steps},\"replicas\":${total_replica_steps(doc.room)}},\"clients\":${clients_summary_json(doc.room)},\"version\":${doc.version}}"
+        let srv = doc.room.server
+        let slab = doc.room.slab
+        let srv_j = "{\"digest\":${json_str_lit(srv.world.digest())},\"tick\":${doc.room.tick()},\"inputs\":${srv.commits.len()},\"events\":${srv.world.events.len()},\"pending\":${srv.pending_count()},\"ended\":${srv.world.ended}}"
+        let slab_j = "{\"tick\":${slab.tick},\"entities\":${slab.current.len()},\"lastTickDirty\":${slab.last_tick_dirty},\"slabBytes\":${slab.bytes.len()},\"totalQuantizations\":${slab.total_quantizations}}"
+        let hp_f = if !doc.room.hotpatches.scheduled.is_empty() || !doc.room.hotpatches.applied.is_empty() {
+            ",\"hotpatches\":${doc.room.hotpatches.summary_json()}"
+        } else { "" }
+        return "{\"network\":${json_str_lit(net_id)},\"tick\":${doc.room.tick()},\"confirmedTick\":${doc.room.confirmed_tick()},\"advanced\":${advanced},\"drainTicks\":${drain_ticks},\"converged\":${doc.room.is_converged()},\"mode\":${json_str_lit(doc.room.config.mode.as_str())},\"diagnostics\":${json_str_lit(doc.room.config.diagnostics.as_str())},\"compactInputs\":${doc.room.config.compact_inputs},\"simSteps\":{\"authority\":${doc.room.server.authority_steps},\"replicas\":${total_replica_steps(doc.room)}},\"slab\":${slab_j},\"server\":${srv_j},\"ownership\":${doc.room.ownership_json()},\"wireTick\":${doc.room.wire_clock},\"snapshotTicks\":${doc.room.config.snapshot_ticks},\"maxPrediction\":${doc.room.config.max_prediction},\"diagnostic\":${doc.room.interventions > 0u32},\"closed\":${doc.room.closed},\"handshake\":${doc.room.config.handshake_json()},\"clients\":${clients_summary_json(doc.room)}${hp_f},\"version\":${doc.version}}"
     }
 
     if cmd == "network.link" {
@@ -1249,7 +1260,6 @@ pub fn execute_network_author_command(
     if cmd == "network.compare" {
         let client_f = arg_opt_str(args, "client")
         let auth_dig = doc.room.server.world.digest()
-        let hs = doc.room.config.handshake_json()
         let mismatches: u64 = doc.room.trace.mismatches
         let first_j: str = "null"
         let min_conf: u32 = doc.room.tick()
@@ -1270,11 +1280,11 @@ pub fn execute_network_author_command(
     if cmd == "network.query" {
         let sample_tick = arg_opt_u64(args, "tick").unwrap_or(doc.room.tick().to_u64()).to_u32()
         let .Some(qv) = arg_opt_val(args, "query") else {
-            fail pe_plugin.refused("missing_query", "network.query requires a `query` object", "{}")
+            fail pe_plugin.refused("invalid_request", "network.query requires a `query` object", "{}")
         }
         let age = if doc.room.tick() >= sample_tick { doc.room.tick() - sample_tick } else { 0u32 }
         if age > doc.room.config.lag_ticks {
-            fail pe_plugin.refused("outside_lag_window", "query tick outside lag compensation window", "{}")
+            fail pe_plugin.refused("invalid_request", "query tick outside lag compensation window", "{}")
         }
         let center: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
         if arg_opt_val(qv, "center") is .Some(.List { items }) && items.len() == 3u64 {
@@ -1676,6 +1686,16 @@ pub fn RoomConfig.projection(mut cfg: RoomConfig, game_text: Option<str>, scene_
     let world = SimWorld.new(cfg.seed, MAX_TICKS)
     if game_text is .Some(game_raw) {
         if (try std.json.Value.parse(game_raw)) is .Ok(gv) {
+            if arg_opt_val(gv, "terrain") is .Some(tv) {
+                let form = arg_opt_str(tv, "form").unwrap_or("flat")
+                if form == "void" {
+                    rules.terrain_elevation = .None
+                } else {
+                    rules.terrain_elevation = .Some(arg_opt_f64(tv, "elevation").unwrap_or(0.0).to_f32())
+                }
+            } else {
+                rules.terrain_elevation = .Some(0.0f32)
+            }
             if arg_opt_val(gv, "play") is .Some(pv) {
                 if arg_opt_val(pv, "state") is .Some(stv) && !(stv is .Null) {
                     world.play_state_json = canonical_json_value(stv)
@@ -1749,6 +1769,51 @@ pub fn RoomConfig.projection(mut cfg: RoomConfig, game_text: Option<str>, scene_
                                 comps.insert("data", canonical_json_value(datav))
                             }
                         }
+                        if arg_opt_val(cv, "Body") is .Some(bv) {
+                            let is_sensor = arg_opt_bool(bv, "sensor").unwrap_or(false)
+                            let is_enabled = arg_opt_bool(bv, "enabled").unwrap_or(true)
+                            if !is_sensor && is_enabled {
+                                let sh_v_opt = arg_opt_val(bv, "shape")
+                                let shape: OcclusionShape = match sh_v_opt {
+                                    .Some(sh) => {
+                                        let sty = arg_opt_str(sh, "type").unwrap_or("box")
+                                        if sty == "sphere" {
+                                            OcclusionShape.Sphere { radius: arg_opt_f64(sh, "radius").unwrap_or(0.5).to_f32() }
+                                        } else if sty == "capsule" {
+                                            OcclusionShape.Capsule {
+                                                radius: arg_opt_f64(sh, "radius").unwrap_or(0.35).to_f32()
+                                                half_height: arg_opt_f64(sh, "halfHeight").unwrap_or(0.5).to_f32()
+                                            }
+                                        } else if sty == "cylinder" {
+                                            OcclusionShape.Cylinder {
+                                                radius: arg_opt_f64(sh, "radius").unwrap_or(0.5).to_f32()
+                                                half_height: arg_opt_f64(sh, "halfHeight").unwrap_or(0.5).to_f32()
+                                            }
+                                        } else {
+                                            let he = match arg_opt_val(sh, "halfExtents") {
+                                                .Some(hev) => parse_f32_3(hev, [0.5f32, 0.5f32, 0.5f32])
+                                                .None => [0.5f32, 0.5f32, 0.5f32]
+                                            }
+                                            OcclusionShape.Box { hx: he[0u64], hy: he[1u64], hz: he[2u64] }
+                                        }
+                                    }
+                                    .None => OcclusionShape.Box { hx: 0.5f32, hy: 0.5f32, hz: 0.5f32 }
+                                }
+                                let oc_pos = tr
+                                if parent_id is .None {
+                                    if rules.terrain_elevation is .Some(elev) {
+                                        oc_pos[1u64] = oc_pos[1u64] + elev
+                                    }
+                                }
+                                rules.occluders.push(OcclusionBody {
+                                    id: eid.clone()
+                                    shape
+                                    default_pos: oc_pos
+                                    default_rot: rot
+                                    enabled: true
+                                })
+                            }
+                        }
                     }
                     let owner: Option<u64> = .None
                     for si in 0u64..cfg.seats.len() {
@@ -1816,7 +1881,7 @@ pub fn RoomConfig.open_args(
     let compact = validate_seats_with_mode(seats.view_of(), mode, explicit_compact) catch { e => fail net_err_to_plugin(e) }
 
     let cfg = RoomConfig.default_with_seats(move seats, seed)
-    cfg.build = build.clone()
+    cfg.build = move build
     cfg.mode = mode
     cfg.compact_inputs = compact
     if mode == .Projected { cfg.checkpoint_journal = true; cfg.retain_recording = false }

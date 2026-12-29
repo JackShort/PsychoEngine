@@ -186,12 +186,81 @@ priv fn ReplicaBody.json(b: ReplicaBody, mirror: bool, label: str, parent: str) 
     out
 }
 
+priv struct ReplicaNameEntry {
+    net_id: u32
+    name: str
+}
+
+priv fn find_name_slot(xs: [ReplicaNameEntry], id: u32) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let k = xs[mid].net_id
+        if k == id { return (true, mid) }
+        if k < id { lo = mid + 1u64 } else { hi = mid }
+    }
+    (false, lo)
+}
+
+priv fn upsert_name_slot(mut xs: Vec<ReplicaNameEntry>, id: u32, move name: str) {
+    let (found, idx) = find_name_slot(xs.view_of(), id)
+    if found {
+        xs[idx].name = move name
+        return
+    }
+    let pos = xs.len()
+    xs.push(ReplicaNameEntry { net_id: id, name: move name })
+    while pos > idx {
+        xs.swap(pos - 1u64, pos)
+        pos -= 1u64
+    }
+}
+
+priv fn find_body_slot(xs: [ReplicaBody], id: u32) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let k = xs[mid].entity.net_id
+        if k == id { return (true, mid) }
+        if k < id { lo = mid + 1u64 } else { hi = mid }
+    }
+    (false, lo)
+}
+
+priv fn upsert_body_slot(mut xs: Vec<ReplicaBody>, move body: ReplicaBody) {
+    let id = body.entity.net_id
+    let (found, idx) = find_body_slot(xs.view_of(), id)
+    if found {
+        xs[idx] = move body
+        return
+    }
+    let pos = xs.len()
+    xs.push(move body)
+    while pos > idx {
+        xs.swap(pos - 1u64, pos)
+        pos -= 1u64
+    }
+}
+
+priv fn remove_body_slot(mut xs: Vec<ReplicaBody>, id: u32) {
+    let (found, idx) = find_body_slot(xs.view_of(), id)
+    if !found { return }
+    let i = idx
+    while i + 1u64 < xs.len() {
+        xs.swap(i, i + 1u64)
+        i += 1u64
+    }
+    xs.truncate(xs.len() - 1u64)
+}
+
 pub struct Replica {
-    names: pe_codec.SortedMap<str>
-    bodies: pe_codec.SortedMap<ReplicaBody>
+    names: Vec<ReplicaNameEntry>
+    bodies: Vec<ReplicaBody>
 }
 pub fn Replica.new() -> Replica {
-    Replica { names: pe_codec.SortedMap.new<str>(), bodies: pe_codec.SortedMap.new<ReplicaBody>() }
+    Replica { names: Vec.new<ReplicaNameEntry>(), bodies: Vec.new<ReplicaBody>() }
 }
 pub fn Replica.seeded(names: str, bodies: str) -> Replica fails { NetworkError } {
     let r = Replica.new()
@@ -207,9 +276,9 @@ pub fn Replica.seeded(names: str, bodies: str) -> Replica fails { NetworkError }
             let id = n.to_u32()
             if source == 0u64 {
                 let .Str { value } = row[1u64] else { fail net_err("Invalid replica name") }
-                let _ = r.names.insert("${id}", value.clone())
+                upsert_name_slot(mut r.names, id, value.clone())
             } else {
-                let _ = r.bodies.insert("${id}", ReplicaBody.read(id, row[1u64])?)
+                upsert_body_slot(mut r.bodies, ReplicaBody.read(id, row[1u64])?)
             }
         }
     }
@@ -271,10 +340,12 @@ priv fn replica_frame(f: BinaryDeltaFrame, baseline: bool) -> str fails { Networ
     }
     out
 }
-priv fn Replica.name(r: Replica, added: pe_codec.SortedMap<str>, id: u32) -> Option<str> {
-    let key = "${id}"
-    if added.get_cloned(key) is .Some(label) { return .Some(move label) }
-    r.names.get_cloned(key)
+priv fn Replica.name(r: Replica, added: [ReplicaNameEntry], id: u32) -> Option<str> {
+    let (af, ai) = find_name_slot(added, id)
+    if af { return .Some(added[ai].name.clone()) }
+    let (rf, ri) = find_name_slot(r.names.view_of(), id)
+    if rf { return .Some(r.names[ri].name.clone()) }
+    .None
 }
 
 pub fn Replica.decode(mut r: Replica, bytes: [u8]) -> str fails { NetworkError } {
@@ -284,12 +355,12 @@ pub fn Replica.decode(mut r: Replica, bytes: [u8]) -> str fails { NetworkError }
     let f = decode_delta(bytes)?
     let baseline = (f.flags & FLAG_BASELINE) != 0u8
     let frame = replica_frame(f, baseline)?
-    let added = pe_codec.SortedMap.new<str>()
-    let changed = pe_codec.SortedMap.new<ReplicaBody>()
+    let added = Vec.with_capacity<ReplicaNameEntry>(f.names.len())
+    let changed = Vec.with_capacity<ReplicaBody>(f.entities.len())
     let names = "["
     for i in 0u64..f.names.len() {
         let n = f.names[i]
-        let _ = added.insert("${n.net_id}", n.name.clone())
+        upsert_name_slot(mut added, n.net_id, n.name.clone())
         if i > 0u64 { names.push(",") }
         names.push("[${n.net_id},${json_str_lit(n.name)}]")
     }
@@ -297,18 +368,27 @@ pub fn Replica.decode(mut r: Replica, bytes: [u8]) -> str fails { NetworkError }
     frame.push(",\"entities\":[")
     for i in 0u64..f.entities.len() {
         let d = f.entities[i]
-        let key = "${d.net_id}"
-        let body = if changed.get_cloned(key) is .Some(last) { move last }
-                   else if !baseline && r.bodies.get_cloned(key) is .Some(last) { move last }
-                   else { ReplicaBody.new(d.net_id) }
+        let (cf, ci) = find_body_slot(changed.view_of(), d.net_id)
+        let body = if cf {
+            ReplicaBody { entity: changed[ci].entity.duplicate(), rotation: changed[ci].rotation }
+        } else if !baseline {
+            let (bf, bi) = find_body_slot(r.bodies.view_of(), d.net_id)
+            if bf {
+                ReplicaBody { entity: r.bodies[bi].entity.duplicate(), rotation: r.bodies[bi].rotation }
+            } else {
+                ReplicaBody.new(d.net_id)
+            }
+        } else {
+            ReplicaBody.new(d.net_id)
+        }
         apply_entity_delta(mut body.entity, d)?
         if (d.field_mask & BIT_ROT) != 0u16 { body.rotation = unpack_quat_smallest_three(body.entity.rot) }
-        let label = r.name(added, d.net_id) ?? "#${key}"
+        let label = r.name(added.view_of(), d.net_id) ?? "#${d.net_id}"
         let parent = "null"
-        if body.entity.parent_net_id != 0u32 && r.name(added, body.entity.parent_net_id) is .Some(name) { parent = json_str_lit(name) }
+        if body.entity.parent_net_id != 0u32 && r.name(added.view_of(), body.entity.parent_net_id) is .Some(name) { parent = json_str_lit(name) }
         if i > 0u64 { frame.push(",") }
         frame.push(body.json(false, label, parent))
-        let _ = changed.insert(move key, move body)
+        upsert_body_slot(mut changed, move body)
     }
     frame.push("],\"removed\":[")
     let removed = "["
@@ -317,7 +397,7 @@ pub fn Replica.decode(mut r: Replica, bytes: [u8]) -> str fails { NetworkError }
         let id = f.removed[i]
         if i > 0u64 { removed.push(",") }
         removed.push("${id}")
-        if r.name(added, id) is .Some(name) {
+        if r.name(added.view_of(), id) is .Some(name) {
             if !first { frame.push(",") }
             first = false
             frame.push(json_str_lit(name))
@@ -326,20 +406,20 @@ pub fn Replica.decode(mut r: Replica, bytes: [u8]) -> str fails { NetworkError }
     frame.push("]}")
     removed.push("]")
     let mirrors = "["
-    if baseline { r.bodies = pe_codec.SortedMap.new<ReplicaBody>() }
+    if baseline { r.bodies.clear() }
     for i in 0u64..f.names.len() {
         let n = f.names[i]
-        let _ = r.names.insert("${n.net_id}", n.name.clone())
+        upsert_name_slot(mut r.names, n.net_id, n.name.clone())
     }
+    // Emit `changed` in strict numeric `u32` `net_id` order matching Rust `BTreeMap<u32, Mirror>`.
     for i in 0u64..changed.len() {
-        if changed.key_at(i) is .Some(k) && changed.val_at_view(i) is .Some(body) {
-            if i > 0u64 { mirrors.push(",") }
-            let raw = body.json(true, "", "")
-            mirrors.push("[${k},${raw}]")
-            let _ = r.bodies.insert("${body.entity.net_id}", ReplicaBody { entity: body.entity.duplicate(), rotation: body.rotation })
-        }
+        if i > 0u64 { mirrors.push(",") }
+        let nid = changed[i].entity.net_id
+        let raw = changed[i].json(true, "", "")
+        mirrors.push("[${nid},${raw}]")
+        upsert_body_slot(mut r.bodies, ReplicaBody { entity: changed[i].entity.duplicate(), rotation: changed[i].rotation })
     }
     mirrors.push("]")
-    for i in 0u64..f.removed.len() { let _ = r.bodies.remove("${f.removed[i]}") }
+    for i in 0u64..f.removed.len() { remove_body_slot(mut r.bodies, f.removed[i]) }
     "{\"frame\":${frame},\"names\":${names},\"changed\":${mirrors},\"removed\":${removed}}"
 }

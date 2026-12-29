@@ -715,6 +715,34 @@ pub fn ShardTopology.ghost_target_indices(t: ShardTopology, owner_shard_id: str,
     out
 }
 
+/// Physics collider shape persisted on `NetworkRules` for LOS occlusion raycasting.
+@derive(Copy, Eq, Show)
+pub enum OcclusionShape {
+    Box { hx: f32, hy: f32, hz: f32 }
+    Sphere { radius: f32 }
+    Capsule { radius: f32, half_height: f32 }
+    Cylinder { radius: f32, half_height: f32 }
+}
+
+/// Solid physics collider descriptor for projected LOS occlusion culling (`relevancy.rs:224-264`).
+pub struct OcclusionBody {
+    pub id: str
+    pub shape: OcclusionShape
+    pub default_pos: [f32; 3]
+    pub default_rot: [f32; 4]
+    pub enabled: bool
+}
+
+pub fn OcclusionBody.duplicate(b: OcclusionBody) -> OcclusionBody {
+    OcclusionBody {
+        id: b.id.clone()
+        shape: b.shape
+        default_pos: b.default_pos
+        default_rot: b.default_rot
+        enabled: b.enabled
+    }
+}
+
 /// Declarative per-entity/component/state visibility & hierarchy rules (`game.play.network`).
 pub struct NetworkRules {
     pub entity_visibility: pe_codec.SortedMap<Visibility>
@@ -724,6 +752,8 @@ pub struct NetworkRules {
     pub state_teams: pe_codec.SortedMap<str>
     pub entity_teams: pe_codec.SortedMap<str>
     pub parents: pe_codec.SortedMap<str>
+    pub occluders: Vec<OcclusionBody> = Vec.new<OcclusionBody>()
+    pub terrain_elevation: Option<f32> = .None
 }
 
 pub fn NetworkRules.new() -> NetworkRules {
@@ -735,6 +765,8 @@ pub fn NetworkRules.new() -> NetworkRules {
         state_teams: pe_codec.SortedMap.new<str>()
         entity_teams: pe_codec.SortedMap.new<str>()
         parents: pe_codec.SortedMap.new<str>()
+        occluders: Vec.new<OcclusionBody>()
+        terrain_elevation: .None
     }
 }
 
@@ -803,6 +835,10 @@ pub fn NetworkRules.duplicate(r: NetworkRules) -> NetworkRules {
             let _ = out.parents.insert(k.to_owned(), v.to_owned())
         }
     }
+    for i in 0u64..r.occluders.len() {
+        out.occluders.push(r.occluders[i].duplicate())
+    }
+    out.terrain_elevation = r.terrain_elevation
     out
 }
 
@@ -857,6 +893,30 @@ pub fn NetworkRules.to_json(r: NetworkRules) -> str {
     push_str_map_json(mut out, r.entity_teams)
     push_bytes(mut out, b",\"parents\":")
     push_str_map_json(mut out, r.parents)
+    if !r.occluders.is_empty() {
+        push_bytes(mut out, b",\"occluders\":[")
+        for i in 0u64..r.occluders.len() {
+            if i > 0u64 { out.push(44u8) }
+            let ob = r.occluders[i]
+            let sh_s: str = match ob.shape {
+                .Box { hx, hy, hz } => "\"type\":\"box\",\"hx\":${pe_codec.fmt_f32_shortest(hx)},\"hy\":${pe_codec.fmt_f32_shortest(hy)},\"hz\":${pe_codec.fmt_f32_shortest(hz)}"
+                .Sphere { radius } => "\"type\":\"sphere\",\"radius\":${pe_codec.fmt_f32_shortest(radius)}"
+                .Capsule { radius, half_height } => "\"type\":\"capsule\",\"radius\":${pe_codec.fmt_f32_shortest(radius)},\"halfHeight\":${pe_codec.fmt_f32_shortest(half_height)}"
+                .Cylinder { radius, half_height } => "\"type\":\"cylinder\",\"radius\":${pe_codec.fmt_f32_shortest(radius)},\"halfHeight\":${pe_codec.fmt_f32_shortest(half_height)}"
+            }
+            let pos_s = "[${pe_codec.fmt_f32_shortest(ob.default_pos[0u64])},${pe_codec.fmt_f32_shortest(ob.default_pos[1u64])},${pe_codec.fmt_f32_shortest(ob.default_pos[2u64])}]"
+            let rot_s = "[${pe_codec.fmt_f32_shortest(ob.default_rot[0u64])},${pe_codec.fmt_f32_shortest(ob.default_rot[1u64])},${pe_codec.fmt_f32_shortest(ob.default_rot[2u64])},${pe_codec.fmt_f32_shortest(ob.default_rot[3u64])}]"
+            let row = "{\"id\":${json_str_lit(ob.id)},${sh_s},\"pos\":${pos_s},\"rot\":${rot_s},\"enabled\":${ob.enabled}}"
+            let rb: [u8] = row
+            push_bytes(mut out, rb)
+        }
+        out.push(93u8)
+    }
+    if r.terrain_elevation is .Some(elev) {
+        let es = ",\"terrainElevation\":${pe_codec.fmt_f32_shortest(elev)}"
+        let eb: [u8] = es
+        push_bytes(mut out, eb)
+    }
     out.push(125u8)
     std.text.from_utf8_lossy(out.view_of())
 }
@@ -922,6 +982,43 @@ pub fn NetworkRules.merge_from_json(mut r: NetworkRules, v: std.json.Value) {
             if val is .Object { keys: pk, values: pv } {
                 for j in 0u64..pk.len() {
                     if pv[j] is .Str { value } { let _ = r.parents.insert(pk[j].clone(), value.clone()) }
+                }
+            }
+        } else if k == "terrainElevation" {
+            if val.as_f64() is .Some(ev) { r.terrain_elevation = .Some(ev.to_f32()) }
+        } else if k == "occluders" {
+            if val is .List { items } {
+                for j in 0u64..items.len() {
+                    let item = items[j]
+                    let oid: str = match item.get_view("id") { .Some(.Str { value }) => value.clone(), _ => continue }
+                    let ty: str = match item.get_view("type") { .Some(.Str { value }) => value.clone(), _ => "box" }
+                    let enabled: bool = match item.get_view("enabled") { .Some(.Bool { value }) => value, _ => true }
+                    let pos: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                    if item.get_view("pos") is .Some(.List { items: ps }) && ps.len() == 3u64 {
+                        for a in 0u64..3u64 { pos[a] = (ps[a].as_f64() ?? 0.0).to_f32() }
+                    }
+                    let rot: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                    if item.get_view("rot") is .Some(.List { items: rs }) && rs.len() == 4u64 {
+                        for a in 0u64..4u64 { rot[a] = (rs[a].as_f64() ?? 0.0).to_f32() }
+                    }
+                    let shape: OcclusionShape = if ty == "sphere" {
+                        let rad = match item.get_view("radius") { .Some(v) => (v.as_f64() ?? 0.5).to_f32(), .None => 0.5f32 }
+                        OcclusionShape.Sphere { radius: rad }
+                    } else if ty == "capsule" {
+                        let rad = match item.get_view("radius") { .Some(v) => (v.as_f64() ?? 0.35).to_f32(), .None => 0.35f32 }
+                        let hh = match item.get_view("halfHeight") { .Some(v) => (v.as_f64() ?? 0.5).to_f32(), .None => 0.5f32 }
+                        OcclusionShape.Capsule { radius: rad, half_height: hh }
+                    } else if ty == "cylinder" {
+                        let rad = match item.get_view("radius") { .Some(v) => (v.as_f64() ?? 0.5).to_f32(), .None => 0.5f32 }
+                        let hh = match item.get_view("halfHeight") { .Some(v) => (v.as_f64() ?? 0.5).to_f32(), .None => 0.5f32 }
+                        OcclusionShape.Cylinder { radius: rad, half_height: hh }
+                    } else {
+                        let hx = match item.get_view("hx") { .Some(v) => (v.as_f64() ?? 0.5).to_f32(), .None => 0.5f32 }
+                        let hy = match item.get_view("hy") { .Some(v) => (v.as_f64() ?? 0.5).to_f32(), .None => 0.5f32 }
+                        let hz = match item.get_view("hz") { .Some(v) => (v.as_f64() ?? 0.5).to_f32(), .None => 0.5f32 }
+                        OcclusionShape.Box { hx, hy, hz }
+                    }
+                    r.occluders.push(OcclusionBody { id: move oid, shape, default_pos: pos, default_rot: rot, enabled })
                 }
             }
         }

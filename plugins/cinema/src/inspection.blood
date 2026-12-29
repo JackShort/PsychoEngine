@@ -195,7 +195,7 @@ pub struct Inspector {
     pub viewport: std.json.Value
 }
 
-pub fn Inspector.new(d: Director, review: ReviewConfig) -> Inspector fails { CinemaError } {
+pub fn Inspector.new(mut d: Director, review: ReviewConfig) -> Inspector fails { CinemaError } {
     let distance = pe_codec.SortedMap.new<Vec<f64>>()
     for si in 0u64..d.seq.shots.len() {
         let s = d.seq.shots[si]
@@ -229,7 +229,7 @@ pub fn Inspector.new(d: Director, review: ReviewConfig) -> Inspector fails { Cin
 
 priv fn Inspector.trajectory(
     ins: Inspector,
-    d: Director,
+    mut d: Director,
     s: Shot,
     frame: u32,
     c: CameraSample,
@@ -364,7 +364,7 @@ priv fn Inspector.subject(
     jset(mut item, "depthMeters", jf64(center.z))
     jset(mut item, "focusErrorMeters", jf64(center.z - c.focus))
     if ins.review.has("clearance") {
-        let (line, physical) = ins.clearance.sight(d, c, at, shape.entity)
+        let (line, physical) = ins.clearance.sight(d, s, frame, c, at, shape.entity)
         jset(mut item, "sightLine", move line)
         if physical is .Some(ph) {
             jset(mut item, "physicalSightLine", move ph)
@@ -473,8 +473,8 @@ priv fn Inspector.subject(
     item
 }
 
-pub fn Inspector.sample(ins: Inspector, d: Director, frame: u32) -> std.json.Value fails { CinemaError } {
-    let result = d.describe(frame)?
+pub fn Inspector.sample(ins: Inspector, mut d: Director, frame: u32) -> std.json.Value fails { CinemaError } {
+    if frame >= d.seq.end() { fail cin_err("frame outside sequence") }
     let p = d.seq.fps[0u64]
     let q = d.seq.fps[1u64]
     let time_o = JObj.new()
@@ -485,32 +485,26 @@ pub fn Inspector.sample(ins: Inspector, d: Director, frame: u32) -> std.json.Val
     time_o.put("seconds", jf64(frame.to_f64() * q.to_f64() / p.to_f64()))
     time_o.put("centerSeconds", jf64((frame.to_f64() + 0.5) * q.to_f64() / p.to_f64()))
     time_o.put("timecode", jstr(timecode(frame, d.seq.fps)))
-    jset(mut result, "time", time_o.build())
-    jset(mut result, "viewport", jclone(ins.viewport))
 
-    let old_views = match jget(result, "views") {
-        .Some(.List { items }) => move items
-        _ => Vec.new<std.json.Value>().items
-    }
     let vs = d.seq.views(frame)
     let new_views = Vec.with_capacity<std.json.Value>(vs.len())
     for i in 0u64..vs.len() {
         let shot = d.seq.shots[vs[i].shot_index]
-        let view = if i < old_views.len() { jclone(old_views[i]) } else { jobj_empty() }
         let camera = d.camera(shot, frame.to_f64())?
+        let view = d.describe_view(shot, vs[i].weight, frame, camera)
         let last: Option<CameraSample> = if frame > shot.range[0u64] && d.same_level(shot, camera.tick, frame.to_f64() - 1.0) {
             .Some(d.camera(shot, (frame - 1u32).to_f64())?)
         } else {
             .None
         }
-        jset(mut view, "trajectory", ins.trajectory(d, shot, frame, camera, last)?)
+        jset(mut view, "trajectory", ins.trajectory(mut d, shot, frame, camera, last)?)
         let safe: [f64; 4] = match shot.framing {
             .Some(f) => f.safe
             .None => match ins.review.safe { .Some(rs) => rs, .None => default_safe() }
         }
         jset(mut view, "safe", jvec4_f64(safe))
         if ins.review.has("clearance") {
-            jset(mut view, "clearance", ins.clearance.measure(d, frame, last, camera, ins.review.radius))
+            jset(mut view, "clearance", ins.clearance.measure(d, shot, frame, last, camera, ins.review.radius))
         }
         let ids = ins.review.ids(shot)
         let subjects = Vec.with_capacity<std.json.Value>(ids.len())
@@ -561,8 +555,15 @@ pub fn Inspector.sample(ins: Inspector, d: Director, frame: u32) -> std.json.Val
         jset(mut view, "subjects", jlist(move subjects))
         new_views.push(move view)
     }
-    jset(mut result, "views", jlist(move new_views))
-    result
+    let out = JObj.new()
+    out.put("frame", ju32(frame))
+    out.put("views", jlist(move new_views))
+    out.put("fps", ju32_pair(p, q))
+    out.put("samples", ju64_pair(d.seq.sample(frame), d.seq.sample(frame + 1u32)))
+    out.put("take", jstr(d.take.integrity))
+    out.put("time", time_o.build())
+    out.put("viewport", jclone(ins.viewport))
+    out.build()
 }
 
 priv fn jread_opt_vec2_f64(obj: std.json.Value, key: str) -> Option<[f64; 2]> {
@@ -886,6 +887,24 @@ pub fn InspectionSummary.accept(mut sm: InspectionSummary, frame: u32, row: std.
     }
 }
 
+priv fn viol_key_gt(a: (u32, str, str, str, str, u32), b: (u32, str, str, str, str, u32)) -> bool {
+    if a.0 != b.0 { return a.0 > b.0 }
+    match pe_codec.cmp_str_bytes(a.1, b.1) { .Greater => return true, .Less => return false, .Equal => {} }
+    match pe_codec.cmp_str_bytes(a.2, b.2) { .Greater => return true, .Less => return false, .Equal => {} }
+    match pe_codec.cmp_str_bytes(a.3, b.3) { .Greater => return true, .Less => return false, .Equal => {} }
+    match pe_codec.cmp_str_bytes(a.4, b.4) { .Greater => return true, .Less => return false, .Equal => {} }
+    a.5 > b.5
+}
+
+priv fn obst_key_gt(a: (u32, str, str, u32, str, u32), b: (u32, str, str, u32, str, u32)) -> bool {
+    if a.0 != b.0 { return a.0 > b.0 }
+    match pe_codec.cmp_str_bytes(a.1, b.1) { .Greater => return true, .Less => return false, .Equal => {} }
+    match pe_codec.cmp_str_bytes(a.2, b.2) { .Greater => return true, .Less => return false, .Equal => {} }
+    if a.3 != b.3 { return a.3 > b.3 }
+    match pe_codec.cmp_str_bytes(a.4, b.4) { .Greater => return true, .Less => return false, .Equal => {} }
+    a.5 > b.5
+}
+
 pub fn InspectionSummary.finish(
     mut sm: InspectionSummary,
     seq: Sequence,
@@ -905,7 +924,7 @@ pub fn InspectionSummary.finish(
     if review.has("depthOfField") { measures.put("depthOfField", sm.defocus.info(hz, "px")) }
 
     let viols = Vec.new<std.json.Value>()
-    let viol_frames = Vec.new<u32>()
+    let viol_keys = Vec.new<(u32, str, str, str, str, u32)>()
     for i in 0u64..sm.violations.len() {
         let ve = sm.violations[i]
         let fcopy = Vec.with_capacity<u32>(ve.frames.len())
@@ -923,24 +942,25 @@ pub fn InspectionSummary.finish(
             vo.put("range", ju32_pair(a, b))
             vo.put("seconds", jf64((b - a).to_f64() / hz))
             viols.push(vo.build())
-            viol_frames.push(a)
+            viol_keys.push((a, ve.shot.clone(), ve.subject.clone(), ve.constraint.clone(), ve.detail.clone(), b))
         }
     }
-    // Insertion sort violations by frame
+    // Sort violations by `(frame, shot, subject, constraint, detail, end_frame)` matching
+    // Rust `BTreeMap<(shot, subject, constraint, detail), Vec<u32>>` + stable `sort_by_key(frame)`.
     let vn = viols.len()
     let vi: u64 = 1u64
     while vi < vn {
         let j = vi
-        while j > 0u64 && viol_frames[j - 1u64] > viol_frames[j] {
+        while j > 0u64 && viol_key_gt(viol_keys[j - 1u64], viol_keys[j]) {
             viols.swap(j - 1u64, j)
-            viol_frames.swap(j - 1u64, j)
+            viol_keys.swap(j - 1u64, j)
             j -= 1u64
         }
         vi += 1u64
     }
 
     let obsts = Vec.new<std.json.Value>()
-    let obst_frames = Vec.new<u32>()
+    let obst_keys = Vec.new<(u32, str, str, u32, str, u32)>()
     for i in 0u64..sm.occluders.len() {
         let oe = sm.occluders[i]
         let fcopy = Vec.with_capacity<u32>(oe.frames.len())
@@ -957,16 +977,16 @@ pub fn InspectionSummary.finish(
             oo.put("range", ju32_pair(a, b))
             oo.put("seconds", jf64((b - a).to_f64() / hz))
             obsts.push(oo.build())
-            obst_frames.push(a)
+            obst_keys.push((a, oe.shot.clone(), oe.subject.clone(), oe.tag, oe.occluder.clone(), b))
         }
     }
     let on = obsts.len()
     let oi: u64 = 1u64
     while oi < on {
         let j = oi
-        while j > 0u64 && obst_frames[j - 1u64] > obst_frames[j] {
+        while j > 0u64 && obst_key_gt(obst_keys[j - 1u64], obst_keys[j]) {
             obsts.swap(j - 1u64, j)
-            obst_frames.swap(j - 1u64, j)
+            obst_keys.swap(j - 1u64, j)
             j -= 1u64
         }
         oi += 1u64

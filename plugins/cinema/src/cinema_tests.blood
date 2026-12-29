@@ -1957,14 +1957,15 @@ test "clearance_scene_measure_near_plane_and_clip_plane_sight_lines" {
 
     // Physical sight line is blocked by `wall` at z=3 (distance 2.75m),
     // while visible clipped sight line starts at near=3.5m (past wall!) and is CLEAR!
-    let (vis_sight, phys_opt) = cs.sight(d, cam, pe_math.DVec3 { x: 0.0, y: 1.5, z: 0.0 }, "hero")
+    let shot0 = d.seq.shots[0u64]
+    let (vis_sight, phys_opt) = cs.sight(d, shot0, 0u32, cam, pe_math.DVec3 { x: 0.0, y: 1.5, z: 0.0 }, "hero")
     assert jread_str(vis_sight, "status", "", "vs")? == "clear"
     assert jread_f64(vis_sight, "startMeters", 0.0, "vs")? > 3.4
     let .Some(phys) = phys_opt else { assert false; return }
     assert jread_str(phys, "status", "", "ps")? == "blocked"
     assert jread_str(phys, "blocker", "", "ps")? == "wall"
 
-    let meas = cs.measure(d, 0u32, .None, cam, 0.2)
+    let meas = cs.measure(d, shot0, 0u32, .None, cam, 0.2)
     assert !jread_bool(meas, "collision", true, "m")?
     assert jread_f64(meas, "minimumMeters", 99.0, "m")? < 2.0
 }
@@ -1984,8 +1985,8 @@ test "dof_inspect_multi_subject_harmonic_suggestion_and_sound_schedule_retime" {
     let take = Take.from_scene(scene.clone_scene(), seq.clone_seq(), seq.take_end(), 1u32)?
     let d = Director { scene, seq, take: move take, width: 1280u32, height: 720u32 }
     let review = ReviewConfig.from_args(parse_json_str("{\"subjects\":[\"near_sub\",\"far_sub\"],\"measures\":[\"composition\",\"depthOfField\"],\"focusTolerancePx\":1.5}")?)?
-    let ins = Inspector.new(d, review)?
-    let row = ins.sample(d, 0u32)?
+    let ins = Inspector.new(mut d, review)?
+    let row = ins.sample(mut d, 0u32)?
     let v0 = match jget(row, "views") { .Some(.List { items }) => jclone(items[0u64]), _ => { assert false; return } }
     let dof = jget(v0, "depthOfField").unwrap_or(jobj_empty())
     let anchors = jget(dof, "anchors").unwrap_or(jobj_empty())
@@ -2503,8 +2504,8 @@ pub fn step(state: str, input: str) -> Result<str, str> {
     let reg = pe_plugin.CommandRegistry.new()
     pe_plugin.AuthorPlugin.register_commands(plugin, mut reg) catch { _ => { assert false; return } }
     let host = TestCinemaHost.new()
-    let _ = host.records.insert("game.json", game_j)
-    let _ = host.records.insert("scenes/main.scene.json", scene_j)
+    let _ = host.records.insert("game.json", game_j.clone())
+    let _ = host.records.insert("scenes/main.scene.json", scene_j.clone())
     let _ = host.records.insert("scripts/game.venom", cutscene_script)
     let _ = host.records.insert("assets/tube.asset.json", asset_j)
 
@@ -2553,4 +2554,120 @@ test "subtitles survive Cinema import, edits, cloning and export" {
     seq.subtitles[0u64].end = 19u32
     assert (try seq.validate(scene)).is_err()
     assert (try again.validate(scene)).is_ok()
+}
+
+test "w7_f4_cinema_gamma2_lights_moving_clearance_stabilize_cache_and_default_viewport" {
+    // 1. filmLights[].linearRgb uses gamma-2.0 (x * x) matching Rust `art::linear`, emitted in f64
+    let lin = hex_color_to_linear_rgb("#ffaa66")
+    let exp_g = (170.0f32 / 255.0f32) * (170.0f32 / 255.0f32)
+    let exp_b = (102.0f32 / 255.0f32) * (102.0f32 / 255.0f32)
+    assert std.f32.abs(lin.x - 1.0f32) < 1e-6f32
+    assert std.f32.abs(lin.y - exp_g) < 1e-6f32
+    assert std.f32.abs(lin.z - exp_b) < 1e-6f32
+
+    // 2. Moving-actor clearance (`movingBounds > 0`) & moving-obstacle sight-line occlusion (`hero` blocking `villain`)
+    let host = TestCinemaHost.new()
+    let game_j = r#"{"name":"w7f4","scene":"main","seed":1,"environment":{"terrain":{"form":"flat","elevation":0,"water":"dry"}},"play":{}}"#
+    let scene_j = r##"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,2,8]},"Camera":{"target":[0,1,0],"fov":50}}},{"id":"hero","name":"hero","components":{"Transform":{"translation":[0,1,2]},"Visual":{"kind":"box","size":[1.2,2.2,1.2],"color":"#2fa84f"},"Driver":{}}},{"id":"villain","name":"villain","components":{"Transform":{"translation":[0,1,-3]},"Visual":{"kind":"box","size":[1.0,2.0,1.0],"color":"#aa3344"},"Driver":{}}}]}"##
+    let _ = host.records.insert("game.json", game_j.clone())
+    let _ = host.records.insert("scenes/main.scene.json", scene_j.clone())
+    let seq_j = r##"{"version":1,"fps":[24,1],"shots":[{"id":"chase","range":[0,24],"follow":"hero","lookAt":"villain","framing":{"subjects":["hero","villain"],"safe":[0.1,0.1,0.9,0.9]},"tracks":{"eye":[0,0.4,5.5],"focalMm":50},"lights":{"key":{"color":"#ffaa66","follow":"hero","tracks":{"position":[2,3.5,2],"lumens":600,"radius":12}}},"actors":{"hero":{"tracks":{"translation":{"interpolation":"linear","keys":[{"frame":0,"value":[0,1,2]},{"frame":24,"value":[0,1,2]}]}}}}}]}"##
+
+    let plugin = CinemaAuthorPlugin {}
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut reg) catch { _ => { assert false; return } }
+
+    // Default viewport when width/height omitted MUST be 1920x1080 (matching Rust 16:9 aspect)
+    let sample_str = host.call(
+        plugin,
+        reg,
+        "sequence.sample",
+        "{\"sequence\":${seq_j},\"frames\":[0,12],\"measures\":[\"trajectory\",\"clearance\",\"obstruction\"]}",
+    ) catch { _ => { assert false; return } }
+    let sample_res = parse_json_str(sample_str)?
+    let .Some(vp) = jget(sample_res, "viewport") else { assert false; return }
+    assert jread_u32(vp, "width", 0u32, "vp")? == 1920u32 && jread_u32(vp, "height", 0u32, "vp")? == 1080u32
+    let .Some(.List { items: rows }) = jget(sample_res, "rows") else { assert false; return }
+    assert rows.len() == 2u64
+    let .Some(.List { items: views }) = jget(rows[0u64], "views") else { assert false; return }
+    let v0 = views[0u64]
+    // Check filmLights gamma-2.0 linearRgb in camera.lighting output
+    let .Some(cam) = jget(v0, "camera") else { assert false; return }
+    let .Some(lighting) = jget(cam, "lighting") else { assert false; return }
+    let .Some(.List { items: fls }) = jget(lighting, "filmLights") else { assert false; return }
+    assert fls.len() == 1u64
+    let fl_rgb = jread_vec3_f64(fls[0u64], "linearRgb", [0.0, 0.0, 0.0], "fl")?
+    assert std.f64.abs(fl_rgb[0u64] - 1.0) < 1e-6
+    assert std.f64.abs(fl_rgb[1u64] - exp_g.to_f64()) < 1e-6
+    assert std.f64.abs(fl_rgb[2u64] - exp_b.to_f64()) < 1e-6
+    // Check movingBounds > 0 (hero + villain are Driver actors)
+    let .Some(cl) = jget(v0, "clearance") else { assert false; return }
+    let moving_b = jread_u32(cl, "movingBounds", 0u32, "cl")?
+    assert moving_b >= 2u32
+    // Check villain's sight-line is blocked by moving actor `hero`
+    let .Some(.List { items: subs }) = jget(v0, "subjects") else { assert false; return }
+    let villain_blocked_by_hero = for si in 0u64..subs.len() {
+        if jread_str(subs[si], "id", "", "sub")? == "villain" {
+            if jget(subs[si], "sightLine") is .Some(sl) {
+                let st = jread_str(sl, "status", "", "sl")?
+                let blk = jread_str(sl, "blocker", "", "sl")?
+                break (st == "blocked" && blk == "hero")
+            }
+        }
+    } else { false }
+    assert villain_blocked_by_hero
+
+    // Default viewport width/height in sequence.validate when omitted -> succeeds with 1920x1080
+    let val_str = host.call(
+        plugin,
+        reg,
+        "sequence.validate",
+        "{\"sequence\":${seq_j}}",
+    ) catch { e => fail CinemaError { message: "validate failed: ${e}" } }
+    let val_res = parse_json_str(val_str)?
+    assert jread_bool(val_res, "valid", false, "val")?
+
+    // 3. StabilizeCache O(N) sequential + dampingFrames=4 parity vs fresh uncached Director
+    let orbit_j = r#"{"version":1,"fps":[24,1],"shots":[{"id":"orbit","range":[0,180],"stabilization":{"version":1,"mode":"transport"},"framing":{"subjects":["hero","villain"],"safe":[0.12,0.12,0.88,0.88],"dampingFrames":4},"tracks":{"eye":{"interpolation":"cubic","keys":[{"frame":0,"value":[0,9.5,3.5]},{"frame":90,"value":[0.5,9.0,-3.5]},{"frame":180,"value":[5,4.5,-7]}]},"target":{"interpolation":"linear","keys":[{"frame":0,"value":[2,1.2,0]},{"frame":180,"value":[-1.5,1.6,-1.5]}]},"roll":{"interpolation":"linear","keys":[{"frame":0,"value":0.0},{"frame":180,"value":0.15}]}}}]}"#
+    let orbit_seq = Sequence.from_json(parse_json_str(orbit_j)?)?
+    let scene = CinemaScene.from_project_json(parse_json_str(game_j)?, parse_json_str(scene_j)?)?
+    let take_a = Take.from_scene(scene, orbit_seq, 600u32, 1u32)?
+    let shot_orbit = orbit_seq.shots[0u64].clone_shot()
+    let dir_cached = Director {
+        scene: scene.clone_scene()
+        seq: orbit_seq.clone_seq()
+        take: move take_a
+        width: 1920u32
+        height: 1080u32
+    }
+    let probes: [u32; 5] = [0u32, 45u32, 90u32, 135u32, 179u32]
+    let cached_eyes = Vec.new<pe_math.DVec3>()
+    let cached_ups = Vec.new<pe_math.DVec3>()
+    // Warm sequentially across all 180 frames
+    for f in 0u32..180u32 {
+        let cam_f = dir_cached.camera(shot_orbit, f.to_f64())?
+        for pi in 0u64..5u64 {
+            if f == probes[pi] {
+                cached_eyes.push(cam_f.eye)
+                let up_v = match cam_f.steady { .Some(st) => st.up, .None => pe_math.DVec3.unit_y() }
+                cached_ups.push(up_v)
+            }
+        }
+    }
+    assert dir_cached.horizons.marks.len() == 1u64
+    // Compare each probe against a fresh cold Director
+    for pi in 0u64..5u64 {
+        let take_b = Take.from_scene(scene, orbit_seq, 600u32, 1u32)?
+        let dir_cold = Director {
+            scene: scene.clone_scene()
+            seq: orbit_seq.clone_seq()
+            take: move take_b
+            width: 1920u32
+            height: 1080u32
+        }
+        let cam_c = dir_cold.camera(shot_orbit, probes[pi].to_f64())?
+        let up_c = match cam_c.steady { .Some(st) => st.up, .None => pe_math.DVec3.unit_y() }
+        assert cam_c.eye.sub(cached_eyes[pi]).length() < 1e-12
+        assert up_c.sub(cached_ups[pi]).length() < 1e-12
+    }
 }

@@ -543,7 +543,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                             fail pcg_err("PCG sample $id: spacing must be 0–1024 m")
                         }
                         if use_mesh && conform_terrain {
-                            let cells3 = pe_codec.SortedMap.new<Vec<pe_math.DVec3>>()
+                            let cells3 = SpatialHash3.with_capacity(if sp > 0.0 { min_u64(n, 8192u64) } else { 16u64 })
                             let spacing_3d = !surface_mode.is_top()
                             for idx in 0u64..n {
                                 std.fuel.charge(1u64)
@@ -569,21 +569,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                                         let h = col[allowed[hi]]
                                         let pt3 = pe_math.DVec3.new(x.to_f64(), h.point[1u64].to_f64(), z.to_f64())
                                         if sp > 0.0 {
-                                            let sp2 = sp * sp
-                                            let close = false
-                                            for da in -1i32..=1i32 {
-                                                for db in -1i32..=1i32 {
-                                                    if cells3.get_view(cell_key(cx + da, cz + db)) is .Some(v) {
-                                                        for k in 0u64..v.len() {
-                                                            let d2 = if spacing_3d { dvec3_dist_sq(v[k], pt3) } else { dvec2_dist_sq(pe_math.DVec2.new(v[k].x, v[k].z), pt2) }
-                                                            if d2 < sp2 { close = true; break }
-                                                        }
-                                                    }
-                                                    if close { break }
-                                                }
-                                                if close { break }
-                                            }
-                                            if close { continue }
+                                            if cells3.has_close(cx, cz, pt3, sp * sp, spacing_3d) { continue }
                                         }
                                         vh_idx.push(allowed[hi])
                                         vh_pt3.push(pt3)
@@ -593,10 +579,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                                     let hit = col[vh_idx[pick]]
                                     let pt3 = vh_pt3[pick]
                                     if sp > 0.0 {
-                                        let ck = cell_key(cx, cz)
-                                        let vc = cells3.remove(ck) ?? Vec.new<pe_math.DVec3>()
-                                        vc.push(pt3)
-                                        let _ = cells3.insert(move ck, move vc)
+                                        cells3.insert(cx, cz, pt3)
                                     }
                                     let rot = if align_normal { align_y_to_normal(hit.normal) } else { UNIT_QUAT_F32 }
                                     let tcopy = Vec.with_capacity<str>(tags.len())
@@ -610,7 +593,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                                 }
                             }
                         } else {
-                            let cells = pe_codec.SortedMap.new<Vec<pe_math.DVec2>>()
+                            let cells = SpatialHash2.with_capacity(if sp > 0.0 { min_u64(n, 8192u64) } else { 16u64 })
                             for idx in 0u64..n {
                                 std.fuel.charge(1u64)
                                 let stream = root_rng.fork(idx.to_u32())
@@ -628,22 +611,8 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                                     if sp > 0.0 {
                                         let cx = std.f64.floor(pt2.x / sp).to_i32()
                                         let cz = std.f64.floor(pt2.y / sp).to_i32()
-                                        let sp2 = sp * sp
-                                        let close = false
-                                        for da in -1i32..=1i32 {
-                                            for db in -1i32..=1i32 {
-                                                if cells.get_view(cell_key(cx + da, cz + db)) is .Some(v) {
-                                                    for k in 0u64..v.len() { if dvec2_dist_sq(v[k], pt2) < sp2 { close = true; break } }
-                                                }
-                                                if close { break }
-                                            }
-                                            if close { break }
-                                        }
-                                        if close { continue }
-                                        let ck = cell_key(cx, cz)
-                                        let vc = cells.remove(ck) ?? Vec.new<pe_math.DVec2>()
-                                        vc.push(pt2)
-                                        let _ = cells.insert(move ck, move vc)
+                                        if cells.has_close(cx, cz, pt2, sp * sp) { continue }
+                                        cells.insert(cx, cz, pt2)
                                     }
                                     let y = if conform_terrain && terrain.form != .Void { terrain.height(x, z) } else { 0.0f32 }
                                     let rot = if align_normal && terrain.form != .Void {
@@ -685,15 +654,14 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                 if input is .Some(s) { srcs.push(s.clone()) }
                 for i in 0u64..inputs.len() { srcs.push(inputs[i].clone()) }
                 if srcs.is_empty() { fail pcg_err("PCG filter $id: provide input or inputs") }
-                let incoming = Vec.new<PcgPoint>()
+                let in_count: u64 = 0u64
                 for si in 0u64..srcs.len() {
                     let src_name = srcs[si]
                     let .Some(list) = streams.get_view(src_name) else {
                         fail pcg_err("PCG filter $id: unknown input node $src_name")
                     }
-                    for k in 0u64..list.len() { incoming.push(list[k].clone_point()) }
+                    in_count += list.len()
                 }
-                let in_count = incoming.len()
                 if max_slope_degrees is .Some(d) && (!std.f32.is_finite(d) || d < 0.0f32 || d > 90.0f32) {
                     fail pcg_err("PCG filter $id: maxSlopeDegrees must be 0–90")
                 }
@@ -736,23 +704,26 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                 let seed = pcg_node_seed(g.seed, id, 0u32)
                 let rng = RandomStream.new(RandomState.new(seed, id, 0u32))?
                 let sp = (spacing ?? 0.0f32).to_f64()
-                let cells = pe_codec.SortedMap.new<Vec<pe_math.DVec2>>()
-                let cells3 = pe_codec.SortedMap.new<Vec<pe_math.DVec3>>()
+                let cell_cap = if sp > 0.0 { min_u64(in_count, 8192u64) } else { 16u64 }
+                let cells = SpatialHash2.with_capacity(if !use_mesh { cell_cap } else { 16u64 })
+                let cells3 = SpatialHash3.with_capacity(if use_mesh { cell_cap } else { 16u64 })
                 let rejected = pe_codec.SortedMap.new<u64>()
                 let out = Vec.new<PcgPoint>()
                 let skip_paths = mask_filter.skips_roads()
 
-                for pi in 0u64..incoming.len() {
+                for si in 0u64..srcs.len() {
+                  let .Some(src_list) = streams.get_view(srcs[si]) else { continue }
+                  for pi in 0u64..src_list.len() {
                     std.fuel.charge(1u64)
-                    let pt = incoming[pi].clone_point()
-                    let x = pt.transform.translation[0u64]
-                    let y = pt.transform.translation[1u64]
-                    let z = pt.transform.translation[2u64]
+                    let pt_view = src_list[pi]
+                    let x = pt_view.transform.translation[0u64]
+                    let y = pt_view.transform.translation[1u64]
+                    let z = pt_view.transform.translation[2u64]
                     let pt2 = pe_math.DVec2.new(x.to_f64(), z.to_f64())
                     if !require_tags.is_empty() {
                         let ok = false
                         for ti in 0u64..require_tags.len() {
-                            if str_vec_contains(pt.tags.view_of(), require_tags[ti]) { ok = true; break }
+                            if str_vec_contains(pt_view.tags.view_of(), require_tags[ti]) { ok = true; break }
                         }
                         if !ok { bump_rej(mut rejected, "tags"); continue }
                     }
@@ -778,12 +749,12 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                     }
 
                     if use_mesh {
-                        let cached_valid = match pt.surface {
+                        let cached_valid = match pt_view.surface {
                             .Some(s) => std.f32.abs(s.point[0u64] - x) <= 1.0e-3f32 && std.f32.abs(s.point[2u64] - z) <= 1.0e-3f32
                             .None => false
                         }
                         let resolved: Option<TerrainSurfaceSample> = if cached_valid && surface_mode is .None {
-                            match pt.surface { .Some(s) => .Some(s.clone_sample()), .None => .None }
+                            match pt_view.surface { .Some(s) => .Some(s.clone_sample()), .None => .None }
                         } else {
                             let col = sample_mesh_terrain_column(project.mesh_terrain, x, z)
                             if col.is_empty() {
@@ -792,7 +763,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                                 let allowed = select_surface_hit_indices(col.view_of(), mode)
                                 if allowed.is_empty() {
                                     .None
-                                } else if pt.surface is .Some(_) {
+                                } else if pt_view.surface is .Some(_) {
                                     match nearest_col_idx(col.view_of(), y) {
                                         .Some(idx) => {
                                             let ok = false
@@ -807,7 +778,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                                         .None => .None
                                     }
                                 }
-                            } else if pt.surface is .Some(_) {
+                            } else if pt_view.surface is .Some(_) {
                                 match nearest_col_idx(col.view_of(), y) {
                                     .Some(idx) => .Some(col[idx].clone_sample())
                                     .None => .None
@@ -830,7 +801,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                                 bump_rej(mut rejected, "water"); continue
                             }
                         }
-                        let eff_mode = surface_mode ?? pt.surface_mode
+                        let eff_mode = surface_mode ?? pt_view.surface_mode
                         if max_slope_degrees is .Some(_) || min_slope_degrees is .Some(_) {
                             let sdeg = effective_slope_deg(sample, eff_mode)
                             if (max_slope_degrees is .Some(mx) && sdeg > mx + 1.0e-4f32)
@@ -852,30 +823,19 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                             }
                         }
                         if density is .Some(d) {
-                            let s = rng.fork(pt.slot)
+                            let s = rng.fork(pt_view.slot)
                             if s.unit()?.to_f32() > d { bump_rej(mut rejected, "density"); continue }
                         }
                         if sp > 0.0 {
                             let pt3 = pe_math.DVec3.new(x.to_f64(), y.to_f64(), z.to_f64())
                             let cx = std.f64.floor(pt2.x / sp).to_i32()
                             let cz = std.f64.floor(pt2.y / sp).to_i32()
-                            let sp2 = sp * sp
-                            let close = false
-                            for da in -1i32..=1i32 {
-                                for db in -1i32..=1i32 {
-                                    if cells3.get_view(cell_key(cx + da, cz + db)) is .Some(v) {
-                                        for k in 0u64..v.len() { if dvec3_dist_sq(v[k], pt3) < sp2 { close = true; break } }
-                                    }
-                                    if close { break }
-                                }
-                                if close { break }
+                            if cells3.has_close(cx, cz, pt3, sp * sp, true) {
+                                bump_rej(mut rejected, "spacing"); continue
                             }
-                            if close { bump_rej(mut rejected, "spacing"); continue }
-                            let ck = cell_key(cx, cz)
-                            let vc = cells3.remove(ck) ?? Vec.new<pe_math.DVec3>()
-                            vc.push(pt3)
-                            let _ = cells3.insert(move ck, move vc)
+                            cells3.insert(cx, cz, pt3)
                         }
+                        let pt = pt_view.clone_point()
                         pt.surface = .Some(move sample)
                         if surface_mode is .Some(m) { pt.surface_mode = m }
                         out.push(move pt)
@@ -910,30 +870,19 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                         }
                     }
                     if density is .Some(d) {
-                        let s = rng.fork(pt.slot)
+                        let s = rng.fork(pt_view.slot)
                         if s.unit()?.to_f32() > d { bump_rej(mut rejected, "density"); continue }
                     }
                     if sp > 0.0 {
                         let cx = std.f64.floor(pt2.x / sp).to_i32()
                         let cz = std.f64.floor(pt2.y / sp).to_i32()
-                        let sp2 = sp * sp
-                        let close = false
-                        for da in -1i32..=1i32 {
-                            for db in -1i32..=1i32 {
-                                if cells.get_view(cell_key(cx + da, cz + db)) is .Some(v) {
-                                    for k in 0u64..v.len() { if dvec2_dist_sq(v[k], pt2) < sp2 { close = true; break } }
-                                }
-                                if close { break }
-                            }
-                            if close { break }
+                        if cells.has_close(cx, cz, pt2, sp * sp) {
+                            bump_rej(mut rejected, "spacing"); continue
                         }
-                        if close { bump_rej(mut rejected, "spacing"); continue }
-                        let ck = cell_key(cx, cz)
-                        let vc = cells.remove(ck) ?? Vec.new<pe_math.DVec2>()
-                        vc.push(pt2)
-                        let _ = cells.insert(move ck, move vc)
+                        cells.insert(cx, cz, pt2)
                     }
-                    out.push(move pt)
+                    out.push(pt_view.clone_point())
+                  }
                 }
                 let _ = stats.insert(id.clone(), PcgNodeStats { input: in_count, output: out.len(), rejected: move rejected })
                 let _ = streams.insert(id.clone(), move out)
@@ -943,9 +892,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                 let .Some(src_list) = streams.get_view(input) else {
                     fail pcg_err("PCG transform $id: unknown input node $input")
                 }
-                let incoming = Vec.with_capacity<PcgPoint>(src_list.len())
-                for k in 0u64..src_list.len() { incoming.push(src_list[k].clone_point()) }
-                let in_count = incoming.len()
+                let in_count = src_list.len()
                 for k in 0u64..3u64 {
                     if !std.f32.is_finite(offset[k]) || std.f32.abs(offset[k]) > 1024.0f32
                         || !std.f32.is_finite(jitter_translation[k]) || std.f32.abs(jitter_translation[k]) > 1024.0f32
@@ -963,7 +910,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                 let out = Vec.with_capacity<PcgPoint>(in_count)
                 for pi in 0u64..in_count {
                     std.fuel.charge(1u64)
-                    let pt = incoming[pi].clone_point()
+                    let pt = src_list[pi].clone_point()
                     let s = rng.fork(pt.slot)
                     let jx = if jitter_translation[0u64] > 0.0f32 { (s.unit()? * 2.0 - 1.0) * jitter_translation[0u64].to_f64() } else { 0.0 }
                     let jy = if jitter_translation[1u64] > 0.0f32 { (s.unit()? * 2.0 - 1.0) * jitter_translation[1u64].to_f64() } else { 0.0 }

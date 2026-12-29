@@ -360,26 +360,145 @@ pub fn Mesh.smooth_seam(mut m: Mesh, a: u64, b: u64) {
 }
 
 @deterministic
+priv fn flush_hash_buf(mut h: pe_codec.Blake3Hasher, mut buf: std.bytes.Bytes) {
+    if !buf.is_empty() {
+        h.update(buf.view_of())
+        buf.clear()
+    }
+}
+
+/// Formats `f32` matching Rust `serde_json` (`zmij`, `FIXED_DEC_EXP = -6..=12`,
+/// always emitting `.0` on finite integer floats and fixed decimal for `e-5`/`e-6`).
+@deterministic
+priv fn push_serde_f32(mut buf: std.bytes.Bytes, x: f32) {
+    if !std.f32.is_finite(x) {
+        buf.push_str("null")
+        return
+    }
+    let s = pe_codec.fmt_f32_shortest(x)
+    let b: [u8] = s
+    let n = b.len()
+    let has_dot = false
+    let exp_pos: i64 = -1i64
+    for i in 0u64..n {
+        let c = b[i]
+        if c == 46u8 { has_dot = true }
+        else if c == 101u8 || c == 69u8 { exp_pos = i.to_i64(); break }
+    }
+    if exp_pos < 0i64 {
+        buf.push_bytes(b)
+        if !has_dot {
+            buf.push_byte(46u8)
+            buf.push_byte(48u8)
+        }
+        return
+    }
+    let eidx = exp_pos.to_u64()
+    // Parse signed exponent
+    let neg_exp = false
+    let p = eidx + 1u64
+    if p < n && b[p] == 45u8 { neg_exp = true; p += 1u64 }
+    else if p < n && b[p] == 43u8 { p += 1u64 }
+    let exp_mag: i32 = 0i32
+    while p < n {
+        exp_mag = exp_mag * 10i32 + (b[p] - 48u8).to_i32()
+        p += 1u64
+    }
+    let exp_val = if neg_exp { -exp_mag } else { exp_mag }
+    if exp_val >= -6i32 && exp_val <= -1i32 {
+        let start: u64 = if n > 0u64 && b[0u64] == 45u8 {
+            buf.push_byte(45u8)
+            1u64
+        } else {
+            0u64
+        }
+        buf.push_byte(48u8)
+        buf.push_byte(46u8)
+        let zeros = (-exp_val - 1i32).to_u64()
+        for _ in 0u64..zeros { buf.push_byte(48u8) }
+        for i in start..eidx {
+            if b[i] != 46u8 { buf.push_byte(b[i]) }
+        }
+        return
+    }
+    if exp_val >= 0i32 && exp_val <= 12i32 {
+        let start: u64 = if n > 0u64 && b[0u64] == 45u8 {
+            buf.push_byte(45u8)
+            1u64
+        } else {
+            0u64
+        }
+        let digits = Vec.with_capacity<u8>(eidx - start)
+        for i in start..eidx {
+            if b[i] != 46u8 { digits.push(b[i]) }
+        }
+        let int_digits = (exp_val + 1i32).to_u64()
+        if int_digits >= digits.len() {
+            for i in 0u64..digits.len() { buf.push_byte(digits[i]) }
+            for _ in digits.len()..int_digits { buf.push_byte(48u8) }
+            buf.push_byte(46u8)
+            buf.push_byte(48u8)
+        } else {
+            for i in 0u64..int_digits { buf.push_byte(digits[i]) }
+            buf.push_byte(46u8)
+            for i in int_digits..digits.len() { buf.push_byte(digits[i]) }
+        }
+        return
+    }
+    // Scientific notation matching `zmij`: mantissa + 'e' + ('+' | '-') + digits without leading zeros
+    for i in 0u64..eidx { buf.push_byte(b[i]) }
+    buf.push_byte(101u8)
+    buf.push_byte(if neg_exp { 45u8 } else { 43u8 })
+    buf.push_u64(exp_mag.to_u64())
+}
+
+/// BLAKE3 digest of Rust `serde_json::to_vec(&mesh)` (`world::fingerprint(mesh)` in `recipes.rs:48`),
+/// streaming exact declaration-order JSON (`positions`, `indices`, `normals`, `uv`) directly into BLAKE3.
+@deterministic
 pub fn Mesh.digest(m: Mesh) -> str {
     let h = pe_codec.Blake3Hasher.new()
-    h.update_u64_le(m.positions.len())
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    buf.push_str("{\"positions\":[")
     for i in 0u64..m.positions.len() {
-        h.update_f32_le(canonical_f32(m.positions[i][0u64]))
-        h.update_f32_le(canonical_f32(m.positions[i][1u64]))
-        h.update_f32_le(canonical_f32(m.positions[i][2u64]))
+        if i > 0u64 { buf.push_byte(44u8) }
+        buf.push_byte(91u8)
+        push_serde_f32(mut buf, m.positions[i][0u64])
+        buf.push_byte(44u8)
+        push_serde_f32(mut buf, m.positions[i][1u64])
+        buf.push_byte(44u8)
+        push_serde_f32(mut buf, m.positions[i][2u64])
+        buf.push_byte(93u8)
+        if buf.len() >= 3800u64 { flush_hash_buf(mut h, mut buf) }
     }
-    h.update_u64_le(m.indices.len())
-    for i in 0u64..m.indices.len() { h.update_u32_le(m.indices[i]) }
-    h.update_u64_le(m.normals.len())
+    buf.push_str("],\"indices\":[")
+    for i in 0u64..m.indices.len() {
+        if i > 0u64 { buf.push_byte(44u8) }
+        buf.push_u64(m.indices[i].to_u64())
+        if buf.len() >= 3800u64 { flush_hash_buf(mut h, mut buf) }
+    }
+    buf.push_str("],\"normals\":[")
     for i in 0u64..m.normals.len() {
-        h.update_f32_le(canonical_f32(m.normals[i][0u64]))
-        h.update_f32_le(canonical_f32(m.normals[i][1u64]))
-        h.update_f32_le(canonical_f32(m.normals[i][2u64]))
+        if i > 0u64 { buf.push_byte(44u8) }
+        buf.push_byte(91u8)
+        push_serde_f32(mut buf, m.normals[i][0u64])
+        buf.push_byte(44u8)
+        push_serde_f32(mut buf, m.normals[i][1u64])
+        buf.push_byte(44u8)
+        push_serde_f32(mut buf, m.normals[i][2u64])
+        buf.push_byte(93u8)
+        if buf.len() >= 3800u64 { flush_hash_buf(mut h, mut buf) }
     }
-    h.update_u64_le(m.uv.len())
+    buf.push_str("],\"uv\":[")
     for i in 0u64..m.uv.len() {
-        h.update_f32_le(canonical_f32(m.uv[i][0u64]))
-        h.update_f32_le(canonical_f32(m.uv[i][1u64]))
+        if i > 0u64 { buf.push_byte(44u8) }
+        buf.push_byte(91u8)
+        push_serde_f32(mut buf, m.uv[i][0u64])
+        buf.push_byte(44u8)
+        push_serde_f32(mut buf, m.uv[i][1u64])
+        buf.push_byte(93u8)
+        if buf.len() >= 3800u64 { flush_hash_buf(mut h, mut buf) }
     }
+    buf.push_str("]}")
+    flush_hash_buf(mut h, mut buf)
     h.finish_hex()
 }

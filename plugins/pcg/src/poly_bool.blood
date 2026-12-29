@@ -182,27 +182,131 @@ priv struct DirEdge {
     pub used: bool
 }
 
-priv struct VertexTable {
-    pub pts: Vec<[f64; 2]>
+priv const VT_CELL_SIZE: f64 = 1.0e-5
+
+@overflow(wrap)
+@deterministic
+@inline
+priv fn pack_vt_cell(gx: i64, gy: i64) -> u64 {
+    let a = gx.to_u64() * 0x9e3779b97f4a7c15u64
+    let b = gy.to_u64() * 0xbf58476d1ce4e5b9u64
+    let h = a ^ (b ^ (b >> 30u64))
+    (h ^ (h >> 27u64)) * 0x94d049bb133111ebu64
 }
 
-priv fn VertexTable.new() -> VertexTable {
-    VertexTable { pts: Vec.new<[f64; 2]>() }
+priv struct VertexTable {
+    pub pts: Vec<[f64; 2]>
+    keys_x: Vec<i64>
+    keys_y: Vec<i64>
+    heads: Vec<u32>
+    next: Vec<u32>
+    mask: u64
+    used: u64
+}
+
+@deterministic
+priv fn VertexTable.with_capacity(expected: u64) -> VertexTable {
+    let cap: u64 = 64u64
+    let target = expected * 2u64
+    while cap < target && cap < (1u64 << 22u64) { cap = cap << 1u64 }
+    let keys_x = Vec.with_capacity<i64>(cap)
+    let keys_y = Vec.with_capacity<i64>(cap)
+    let heads = Vec.with_capacity<u32>(cap)
+    for _ in 0u64..cap {
+        keys_x.push(0i64)
+        keys_y.push(0i64)
+        heads.push(0u32)
+    }
+    VertexTable {
+        pts: Vec.with_capacity<[f64; 2]>(expected)
+        keys_x: move keys_x
+        keys_y: move keys_y
+        heads: move heads
+        next: Vec.with_capacity<u32>(expected)
+        mask: cap - 1u64
+        used: 0u64
+    }
+}
+
+@deterministic
+priv fn VertexTable.grow(mut vt: VertexTable) {
+    let new_cap = vt.heads.len() * 2u64
+    let new_mask = new_cap - 1u64
+    let nkx = Vec.with_capacity<i64>(new_cap)
+    let nky = Vec.with_capacity<i64>(new_cap)
+    let nheads = Vec.with_capacity<u32>(new_cap)
+    for _ in 0u64..new_cap {
+        nkx.push(0i64)
+        nky.push(0i64)
+        nheads.push(0u32)
+    }
+    for i in 0u64..vt.heads.len() {
+        let head = vt.heads[i]
+        if head != 0u32 {
+            let gx = vt.keys_x[i]
+            let gy = vt.keys_y[i]
+            let slot = pack_vt_cell(gx, gy) & new_mask
+            while nheads[slot] != 0u32 { slot = (slot + 1u64) & new_mask }
+            nkx[slot] = gx
+            nky[slot] = gy
+            nheads[slot] = head
+        }
+    }
+    vt.keys_x = move nkx
+    vt.keys_y = move nky
+    vt.heads = move nheads
+    vt.mask = new_mask
 }
 
 @deterministic
 priv fn VertexTable.intern(mut vt: VertexTable, p: [f64; 2]) -> u32 {
     let px = canonical_f64(p[0u64])
     let py = canonical_f64(p[1u64])
-    for i in 0u64..vt.pts.len() {
-        let dx = vt.pts[i][0u64] - px
-        let dy = vt.pts[i][1u64] - py
-        if dx * dx + dy * dy <= SNAP_EPS_SQ {
-            return i.to_u32()
+    let gx = std.f64.floor(px / VT_CELL_SIZE).to_i64()
+    let gy = std.f64.floor(py / VT_CELL_SIZE).to_i64()
+    let mask = vt.mask
+    let best_idx: u32 = 0xffff_ffffu32
+    for dx in -1i64..=1i64 {
+        let nx = gx + dx
+        for dy in -1i64..=1i64 {
+            let ny = gy + dy
+            let slot = pack_vt_cell(nx, ny) & mask
+            while vt.heads[slot] != 0u32 {
+                if vt.keys_x[slot] == nx && vt.keys_y[slot] == ny {
+                    let cur = vt.heads[slot]
+                    while cur != 0u32 {
+                        let idx = (cur - 1u32).to_u64()
+                        let ex = vt.pts[idx][0u64] - px
+                        let ey = vt.pts[idx][1u64] - py
+                        if ex * ex + ey * ey <= SNAP_EPS_SQ && (cur - 1u32) < best_idx {
+                            best_idx = cur - 1u32
+                        }
+                        cur = vt.next[idx]
+                    }
+                    break
+                }
+                slot = (slot + 1u64) & mask
+            }
         }
+    }
+    if best_idx != 0xffff_ffffu32 { return best_idx }
+    if (vt.used + 1u64) * 2u64 >= vt.heads.len() {
+        vt.grow()
     }
     let idx = vt.pts.len().to_u32()
     vt.pts.push([px, py])
+    let slot = pack_vt_cell(gx, gy) & vt.mask
+    while vt.heads[slot] != 0u32 && (vt.keys_x[slot] != gx || vt.keys_y[slot] != gy) {
+        slot = (slot + 1u64) & vt.mask
+    }
+    let old_head = vt.heads[slot]
+    if old_head == 0u32 {
+        vt.keys_x[slot] = gx
+        vt.keys_y[slot] = gy
+        vt.used += 1u64
+    }
+    vt.next.push(old_head)
+    vt.heads[slot] = idx + 1u32
     idx
 }
 
@@ -311,32 +415,67 @@ priv struct ElemEdge {
     pub is_cut: bool
 }
 
-/// Evaluates exact `(W_left, W_right)` NonZero winding numbers of elementary edge `u -> v`
-/// against all segments of `owner` (`0 = subject`, `1 = clip`) using an exact transverse
-/// ray (horizontal `+X` when steep, 90°-rotated `+Y` when flat) — zero epsilon drift!
+@derive(Copy, Eq, Show)
+priv struct SegInfo {
+    pub ax: f64
+    pub ay: f64
+    pub bx: f64
+    pub by: f64
+    pub min_x: f64
+    pub max_x: f64
+    pub min_y: f64
+    pub max_y: f64
+}
+
 @deterministic
-priv fn edge_side_windings(
+priv fn build_seg_infos(segs: [RawSeg], owner: u8) -> Vec<SegInfo> {
+    let out = Vec.new<SegInfo>()
+    for i in 0u64..segs.len() {
+        let s = segs[i]
+        if s.owner != owner { continue }
+        out.push(SegInfo {
+            ax: s.ax, ay: s.ay, bx: s.bx, by: s.by,
+            min_x: pe_math.f64_min(s.ax, s.bx),
+            max_x: pe_math.f64_max(s.ax, s.bx),
+            min_y: pe_math.f64_min(s.ay, s.by),
+            max_y: pe_math.f64_max(s.ay, s.by),
+        })
+    }
+    out
+}
+
+/// Evaluates exact `(W_left, W_right)` NonZero winding numbers of elementary edge `u -> v`
+/// against precomputed `SegInfo` slices using an exact transverse ray + O(1) AABB rejection.
+@deterministic
+priv fn edge_side_windings_fast(
     ux_in: f64, uy_in: f64,
     vx_in: f64, vy_in: f64,
-    segs: [RawSeg],
-    owner: u8,
+    segs: [SegInfo],
 ) -> (i32, i32) {
+    if segs.is_empty() { return (0i32, 0i32) }
     let rotate = std.f64.abs(vx_in - ux_in) > std.f64.abs(vy_in - uy_in)
+    let mx_in = (ux_in + vx_in) * 0.5
+    let my_in = (uy_in + vy_in) * 0.5
     let ux = if rotate { uy_in } else { ux_in }
     let uy = if rotate { -ux_in } else { uy_in }
     let vx = if rotate { vy_in } else { vx_in }
     let vy = if rotate { -vx_in } else { vy_in }
-    let mx = (ux + vx) * 0.5
-    let my = (uy + vy) * 0.5
+    let mx = if rotate { my_in } else { mx_in }
+    let my = if rotate { -mx_in } else { my_in }
     let edx = vx - ux
     let edy = vy - uy
+    let tol = SNAP_EPS * 16.0
 
     let w_other: i32 = 0i32
     let delta_l: i32 = 0i32
 
     for i in 0u64..segs.len() {
         let s = segs[i]
-        if s.owner != owner { continue }
+        if rotate {
+            if mx_in < s.min_x - tol || mx_in > s.max_x + tol || s.max_y < my_in - tol { continue }
+        } else {
+            if my_in < s.min_y - tol || my_in > s.max_y + tol || s.max_x < mx_in - tol { continue }
+        }
         let ax = if rotate { s.ay } else { s.ax }
         let ay = if rotate { -s.ax } else { s.ay }
         let bx = if rotate { s.by } else { s.bx }
@@ -344,18 +483,21 @@ priv fn edge_side_windings(
 
         let sdx = bx - ax
         let sdy = by - ay
-        let slen2 = sdx * sdx + sdy * sdy
-        if slen2 > SNAP_EPS_SQ {
-            let t = ((mx - ax) * sdx + (my - ay) * sdy) / slen2
-            if t >= -1.0e-7 && t <= 1.0 + 1.0e-7 {
-                let px = ax + sdx * t
-                let py = ay + sdy * t
-                let ex = mx - px
-                let ey = my - py
-                if ex * ex + ey * ey <= SNAP_EPS_SQ * 100.0 {
-                    let dot = sdx * edx + sdy * edy
-                    if dot > 0.0 { delta_l += 1i32 } else if dot < 0.0 { delta_l -= 1i32 }
-                    continue
+        let maybe_col = if rotate { my_in >= s.min_y - tol } else { mx_in >= s.min_x - tol }
+        if maybe_col {
+            let slen2 = sdx * sdx + sdy * sdy
+            if slen2 > SNAP_EPS_SQ {
+                let t = ((mx - ax) * sdx + (my - ay) * sdy) / slen2
+                if t >= -1.0e-7 && t <= 1.0 + 1.0e-7 {
+                    let px = ax + sdx * t
+                    let py = ay + sdy * t
+                    let ex = mx - px
+                    let ey = my - py
+                    if ex * ex + ey * ey <= SNAP_EPS_SQ * 100.0 {
+                        let dot = sdx * edx + sdy * edy
+                        if dot > 0.0 { delta_l += 1i32 } else if dot < 0.0 { delta_l -= 1i32 }
+                        continue
+                    }
                 }
             }
         }
@@ -540,7 +682,16 @@ priv fn trace_and_nest_shapes(vt: VertexTable, mut edges: Vec<DirEdge>) -> Vec<S
     }
 
     let shapes = Vec.with_capacity<Shape2>(outers.len())
+    let outer_aabbs = Vec.with_capacity<[f64; 4]>(outers.len())
     for i in 0u64..outers.len() {
+        let pts = outers[i].pts.view_of()
+        let x0 = pts[0u64][0u64]; let x1 = x0
+        let y0 = pts[0u64][1u64]; let y1 = y0
+        for k in 1u64..pts.len() {
+            x0 = pe_math.f64_min(x0, pts[k][0u64]); x1 = pe_math.f64_max(x1, pts[k][0u64])
+            y0 = pe_math.f64_min(y0, pts[k][1u64]); y1 = pe_math.f64_max(y1, pts[k][1u64])
+        }
+        outer_aabbs.push([x0, x1, y0, y1])
         shapes.push(Shape2.from_outer(outers[i].clone_ring()))
     }
     for hi in 0u64..holes.len() {
@@ -549,7 +700,12 @@ priv fn trace_and_nest_shapes(vt: VertexTable, mut edges: Vec<DirEdge>) -> Vec<S
         let best_outer: i64 = -1i64
         let best_area = 1.0e300
         for oi in 0u64..outers.len() {
-            if outer_areas[oi] < best_area && ring2_contains(outers[oi].pts.view_of(), probe) {
+            let bb = outer_aabbs[oi]
+            if outer_areas[oi] < best_area
+                && probe[0u64] >= bb[0u64] - SNAP_EPS && probe[0u64] <= bb[1u64] + SNAP_EPS
+                && probe[1u64] >= bb[2u64] - SNAP_EPS && probe[1u64] <= bb[3u64] + SNAP_EPS
+                && ring2_contains(outers[oi].pts.view_of(), probe)
+            {
                 best_area = outer_areas[oi]
                 best_outer = oi.to_i64()
             }
@@ -557,7 +713,12 @@ priv fn trace_and_nest_shapes(vt: VertexTable, mut edges: Vec<DirEdge>) -> Vec<S
         if best_outer < 0i64 {
             let mid: [f64; 2] = [(h[0u64][0u64] + h[1u64][0u64]) * 0.5, (h[0u64][1u64] + h[1u64][1u64]) * 0.5]
             for oi in 0u64..outers.len() {
-                if outer_areas[oi] < best_area && ring2_contains(outers[oi].pts.view_of(), mid) {
+                let bb = outer_aabbs[oi]
+                if outer_areas[oi] < best_area
+                    && mid[0u64] >= bb[0u64] - SNAP_EPS && mid[0u64] <= bb[1u64] + SNAP_EPS
+                    && mid[1u64] >= bb[2u64] - SNAP_EPS && mid[1u64] <= bb[3u64] + SNAP_EPS
+                    && ring2_contains(outers[oi].pts.view_of(), mid)
+                {
                     best_area = outer_areas[oi]
                     best_outer = oi.to_i64()
                 }
@@ -571,25 +732,95 @@ priv fn trace_and_nest_shapes(vt: VertexTable, mut edges: Vec<DirEdge>) -> Vec<S
 }
 
 @deterministic
+priv fn sift_down_seg_minx(mut order: Vec<u64>, min_xs: [f64], start: u64, end: u64) {
+    let root = start
+    while root * 2u64 + 1u64 < end {
+        let child = root * 2u64 + 1u64
+        let sw = root
+        if min_xs[order[sw]] < min_xs[order[child]] { sw = child }
+        if child + 1u64 < end && min_xs[order[sw]] < min_xs[order[child + 1u64]] { sw = child + 1u64 }
+        if sw == root { return }
+        order.swap(root, sw)
+        root = sw
+    }
+}
+
+@overflow(wrap)
+@deterministic
+@inline
+priv fn hash_edge_key(k: u64) -> u64 {
+    let x = (k ^ (k >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    x ^ (x >> 27u64)
+}
+
+@deterministic
 priv fn build_elementary_edges(raw_segs: [RawSeg]) -> (VertexTable, Vec<ElemEdge>) {
     let n = raw_segs.len()
     let splits = Vec.with_capacity<Vec<f64>>(n)
-    for _ in 0u64..n { splits.push(Vec.new<f64>()) }
+    let min_xs = Vec.with_capacity<f64>(n)
+    let max_xs = Vec.with_capacity<f64>(n)
+    let min_ys = Vec.with_capacity<f64>(n)
+    let max_ys = Vec.with_capacity<f64>(n)
+    let order = Vec.with_capacity<u64>(n)
     for i in 0u64..n {
-        for j in (i + 1u64)..n {
-            let t1 = Vec.new<f64>()
-            let t2 = Vec.new<f64>()
-            intersect_pair(raw_segs[i], raw_segs[j], mut t1, mut t2)
-            for k in 0u64..t1.len() { splits[i].push(t1[k]) }
-            for k in 0u64..t2.len() { splits[j].push(t2[k]) }
+        let s = raw_segs[i]
+        splits.push(Vec.new<f64>())
+        min_xs.push(pe_math.f64_min(s.ax, s.bx))
+        max_xs.push(pe_math.f64_max(s.ax, s.bx))
+        min_ys.push(pe_math.f64_min(s.ay, s.by))
+        max_ys.push(pe_math.f64_max(s.ay, s.by))
+        order.push(i)
+    }
+    if n > 1u64 {
+        let st = n / 2u64
+        while st > 0u64 {
+            st -= 1u64
+            sift_down_seg_minx(mut order, min_xs.view_of(), st, n)
+        }
+        let en = n
+        while en > 1u64 {
+            en -= 1u64
+            order.swap(0u64, en)
+            sift_down_seg_minx(mut order, min_xs.view_of(), 0u64, en)
         }
     }
 
-    let vt = VertexTable.new()
-    let elem = Vec.new<ElemEdge>()
+    let eps8 = SNAP_EPS * 8.0
+    let t1 = Vec.new<f64>()
+    let t2 = Vec.new<f64>()
+    for ii in 0u64..n {
+        let si = order[ii]
+        let max_xi = max_xs[si] + eps8
+        let min_yi = min_ys[si] - eps8
+        let max_yi = max_ys[si] + eps8
+        let seg_i = raw_segs[si]
+        for jj in (ii + 1u64)..n {
+            let sj = order[jj]
+            if min_xs[sj] > max_xi { break }
+            if max_ys[sj] < min_yi || min_ys[sj] > max_yi { continue }
+            t1.clear()
+            t2.clear()
+            intersect_pair(seg_i, raw_segs[sj], mut t1, mut t2)
+            for k in 0u64..t1.len() { splits[si].push(t1[k]) }
+            for k in 0u64..t2.len() { splits[sj].push(t2[k]) }
+        }
+    }
+
+    let vt = VertexTable.with_capacity(max_u64(n * 2u64, 32u64))
+    let elem = Vec.with_capacity<ElemEdge>(n * 2u64)
+    let ecap: u64 = 64u64
+    let etgt = max_u64(n * 4u64, 64u64)
+    while ecap < etgt && ecap < (1u64 << 22u64) { ecap = ecap << 1u64 }
+    let ekeys = Vec.with_capacity<u64>(ecap)
+    let evals = Vec.with_capacity<u32>(ecap) // 1-based index into `elem` (0 = empty)
+    for _ in 0u64..ecap { ekeys.push(0u64); evals.push(0u32) }
+    let emask = ecap - 1u64
+    let eused: u64 = 0u64
+
+    let ts = Vec.new<f64>()
     for i in 0u64..n {
         let s = raw_segs[i]
-        let ts = Vec.with_capacity<f64>(splits[i].len() + 2u64)
+        ts.clear()
         ts.push(0.0)
         for k in 0u64..splits[i].len() { ts.push(splits[i][k]) }
         ts.push(1.0)
@@ -599,25 +830,50 @@ priv fn build_elementary_edges(raw_segs: [RawSeg]) -> (VertexTable, Vec<ElemEdge
         let is_cut = s.owner == 2u8
         for k in 0u64..(ts.len() - 1u64) {
             let t0 = ts[k]
-            let t1 = ts[k + 1u64]
-            if t1 - t0 <= 1.0e-11 { continue }
+            let t1_v = ts[k + 1u64]
+            if t1_v - t0 <= 1.0e-11 { continue }
             let p0: [f64; 2] = [s.ax + dx * t0, s.ay + dy * t0]
-            let p1: [f64; 2] = [s.ax + dx * t1, s.ay + dy * t1]
+            let p1: [f64; 2] = [s.ax + dx * t1_v, s.ay + dy * t1_v]
             let u = vt.intern(p0)
             let v = vt.intern(p1)
             if u == v { continue }
             let lo = if u < v { u } else { v }
             let hi = if u < v { v } else { u }
+            let key = (lo.to_u64() << 32u64) | hi.to_u64()
+            if (eused + 1u64) * 2u64 >= ekeys.len() {
+                let ncap = ekeys.len() * 2u64
+                let nmask = ncap - 1u64
+                let nk = Vec.with_capacity<u64>(ncap)
+                let nv = Vec.with_capacity<u32>(ncap)
+                for _ in 0u64..ncap { nk.push(0u64); nv.push(0u32) }
+                for oi in 0u64..ekeys.len() {
+                    let ev = evals[oi]
+                    if ev != 0u32 {
+                        let ok = ekeys[oi]
+                        let sl = hash_edge_key(ok) & nmask
+                        while nv[sl] != 0u32 { sl = (sl + 1u64) & nmask }
+                        nk[sl] = ok; nv[sl] = ev
+                    }
+                }
+                ekeys = move nk
+                evals = move nv
+                emask = nmask
+            }
+            let slot = hash_edge_key(key) & emask
             let found = false
-            for ei in 0u64..elem.len() {
-                if elem[ei].u == lo && elem[ei].v == hi {
-                    if is_cut { elem[ei].is_cut = true }
+            while evals[slot] != 0u32 {
+                if ekeys[slot] == key {
+                    if is_cut { elem[(evals[slot] - 1u32).to_u64()].is_cut = true }
                     found = true
                     break
                 }
+                slot = (slot + 1u64) & emask
             }
             if !found {
                 elem.push(ElemEdge { u: lo, v: hi, is_cut })
+                ekeys[slot] = key
+                evals[slot] = elem.len().to_u32()
+                eused += 1u64
             }
         }
     }
@@ -634,13 +890,15 @@ pub fn poly_overlay(subject: [Shape2], clip: [Shape2], op: BoolOp) -> Vec<Shape2
     if raw.is_empty() { return Vec.new<Shape2>() }
 
     let (vt, elem) = build_elementary_edges(raw.view_of())
+    let subj_segs = build_seg_infos(raw.view_of(), 0u8)
+    let clip_segs = build_seg_infos(raw.view_of(), 1u8)
     let kept = Vec.with_capacity<DirEdge>(elem.len())
     for i in 0u64..elem.len() {
         let e = elem[i]
         let pu = vt.pts[e.u.to_u64()]
         let pv = vt.pts[e.v.to_u64()]
-        let (ws_l, ws_r) = edge_side_windings(pu[0u64], pu[1u64], pv[0u64], pv[1u64], raw.view_of(), 0u8)
-        let (wc_l, wc_r) = edge_side_windings(pu[0u64], pu[1u64], pv[0u64], pv[1u64], raw.view_of(), 1u8)
+        let (ws_l, ws_r) = edge_side_windings_fast(pu[0u64], pu[1u64], pv[0u64], pv[1u64], subj_segs.view_of())
+        let (wc_l, wc_r) = edge_side_windings_fast(pu[0u64], pu[1u64], pv[0u64], pv[1u64], clip_segs.view_of())
         let res_l = eval_bool_op(op, ws_l != 0i32, wc_l != 0i32)
         let res_r = eval_bool_op(op, ws_r != 0i32, wc_r != 0i32)
         if res_l && !res_r {
@@ -671,12 +929,13 @@ pub fn poly_split(subject: [Shape2], cut_path: [[f64; 2]]) -> Vec<Shape2> {
     if raw.is_empty() { return Vec.new<Shape2>() }
 
     let (vt, elem) = build_elementary_edges(raw.view_of())
+    let subj_segs = build_seg_infos(raw.view_of(), 0u8)
     let kept = Vec.with_capacity<DirEdge>(elem.len() * 2u64)
     for i in 0u64..elem.len() {
         let e = elem[i]
         let pu = vt.pts[e.u.to_u64()]
         let pv = vt.pts[e.v.to_u64()]
-        let (ws_l, ws_r) = edge_side_windings(pu[0u64], pu[1u64], pv[0u64], pv[1u64], raw.view_of(), 0u8)
+        let (ws_l, ws_r) = edge_side_windings_fast(pu[0u64], pu[1u64], pv[0u64], pv[1u64], subj_segs.view_of())
         let in_l = ws_l != 0i32
         let in_r = ws_r != 0i32
         if in_l && !in_r {
@@ -844,6 +1103,15 @@ priv fn build_join_cap(
             make_convex_shape(tri.view_of())
         }
         .Round => {
+            // Exact `i_overlay::LineJoin::Round(0.15)` discretization (`builder_join.rs:197-225`):
+            // if dot > cos(0.15) emit bevel (1 segment); else n = floor(acos(dot) / 0.15).
+            let fixed_ratio = 0.15
+            let limit_dot = std.f64.cos(fixed_ratio)
+            if dot > limit_dot {
+                let tri = Vec.with_capacity<[f64; 2]>(3u64)
+                tri.push(v); tri.push(p0); tri.push(p1)
+                return make_convex_shape(tri.view_of())
+            }
             let a0 = std.f64.atan2(n0[1u64], n0[0u64])
             let a1 = std.f64.atan2(n1[1u64], n1[0u64])
             let sweep = a1 - a0
@@ -852,8 +1120,7 @@ priv fn build_join_cap(
             } else {
                 while sweep >= 0.0 { sweep -= pe_math.TAU_F64 }
             }
-            let abs_sweep = std.f64.abs(sweep)
-            let steps = max_u64(2u64, std.f64.ceil(abs_sweep / 0.15).to_u64())
+            let steps = max_u64(1u64, std.f64.floor(std.f64.acos(dot) / fixed_ratio).to_u64())
             let fan = Vec.with_capacity<[f64; 2]>(steps + 2u64)
             fan.push(v)
             for k in 0u64..=steps {
@@ -866,6 +1133,83 @@ priv fn build_join_cap(
     }
 }
 
+/// Fast O(N) exact outward offset for a single strictly convex CCW ring without holes
+/// (zero self-intersections, identical vertices & `LineJoin::Round(0.15)` discretization to `i_overlay`).
+@deterministic
+priv fn try_convex_expand_offset(ring: [[f64; 2]], d: f64, join: OffsetJoin) -> Option<Vec<Shape2>> {
+    let n = ring.len()
+    if n < 3u64 || ring2_signed_area(ring) <= 1.0e-10 { return .None }
+    let normals = Vec.with_capacity<[f64; 2]>(n)
+    for i in 0u64..n {
+        let a = ring[i]
+        let b = ring[(i + 1u64) % n]
+        let dx = b[0u64] - a[0u64]
+        let dy = b[1u64] - a[1u64]
+        let len = std.f64.sqrt(dx * dx + dy * dy)
+        if len <= SNAP_EPS { return .None }
+        normals.push([dy / len, -dx / len])
+    }
+    for i in 0u64..n {
+        let n0 = normals[(i + n - 1u64) % n]
+        let n1 = normals[i]
+        let cross = n0[0u64] * n1[1u64] - n0[1u64] * n1[0u64]
+        if cross < -1.0e-10 { return .None }
+    }
+    let out_pts = Vec.with_capacity<[f64; 2]>(n * 3u64)
+    let fixed_ratio = 0.15
+    let limit_dot = std.f64.cos(fixed_ratio)
+    for i in 0u64..n {
+        let v = ring[i]
+        let n0 = normals[(i + n - 1u64) % n]
+        let n1 = normals[i]
+        let p0: [f64; 2] = [v[0u64] + n0[0u64] * d, v[1u64] + n0[1u64] * d]
+        let p1: [f64; 2] = [v[0u64] + n1[0u64] * d, v[1u64] + n1[1u64] * d]
+        let cross = n0[0u64] * n1[1u64] - n0[1u64] * n1[0u64]
+        let dot = pe_math.f64_clamp(n0[0u64] * n1[0u64] + n0[1u64] * n1[1u64], -1.0, 1.0)
+        out_pts.push(p0)
+        if cross > 1.0e-10 {
+            match join {
+                .Bevel => {}
+                .Miter => {
+                    let cos_half = std.f64.sqrt(pe_math.f64_max(0.0, (1.0 + dot) * 0.5))
+                    if cos_half > 0.12467 {
+                        let bx = n0[0u64] + n1[0u64]
+                        let by = n0[1u64] + n1[1u64]
+                        let blen = std.f64.sqrt(bx * bx + by * by)
+                        if blen > 1.0e-12 {
+                            let scale = d / (cos_half * blen)
+                            out_pts.push([v[0u64] + bx * scale, v[1u64] + by * scale])
+                        }
+                    }
+                }
+                .Round => {
+                    if dot <= limit_dot {
+                        let steps = max_u64(1u64, std.f64.floor(std.f64.acos(dot) / fixed_ratio).to_u64())
+                        if steps > 1u64 {
+                            let a0 = std.f64.atan2(n0[1u64], n0[0u64])
+                            let a1 = std.f64.atan2(n1[1u64], n1[0u64])
+                            let sweep = a1 - a0
+                            while sweep <= 0.0 { sweep += pe_math.TAU_F64 }
+                            for k in 1u64..steps {
+                                let ang = a0 + sweep * (k.to_f64() / steps.to_f64())
+                                let (s, c) = std.f64.sin_cos(ang)
+                                out_pts.push([v[0u64] + c * d, v[1u64] + s * d])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out_pts.push(p1)
+    }
+    let clean = simplify_ring(out_pts.view_of())
+    if clean.len() < 3u64 { return .None }
+    ring2_orient_pts(mut clean, false)
+    let shapes = Vec.with_capacity<Shape2>(1u64)
+    shapes.push(Shape2.from_outer(Ring2 { pts: move clean }))
+    .Some(move shapes)
+}
+
 /// Offsets `subject` shapes by signed `distance` (`> 0` expands outward / shrinks holes,
 /// `< 0` shrinks inward / expands holes) with `Miter`, `Bevel`, or `Round` joins.
 /// Returns empty vector when the polygon collapses completely.
@@ -874,6 +1218,11 @@ pub fn poly_offset(subject: [Shape2], distance: f64, join: OffsetJoin) -> Vec<Sh
     let d = std.f64.abs(distance)
     if d <= 1.0e-12 || subject.is_empty() { return Vec.new<Shape2>() }
     let expand = distance > 0.0
+    if expand && subject.len() == 1u64 && subject[0u64].rings.len() == 1u64 {
+        if try_convex_expand_offset(subject[0u64].rings[0u64].pts.view_of(), d, join) is .Some(res) {
+            return res
+        }
+    }
     let sign = if expand { 1.0 } else { -1.0 }
     let pieces = Vec.new<Shape2>()
     for si in 0u64..subject.len() {
