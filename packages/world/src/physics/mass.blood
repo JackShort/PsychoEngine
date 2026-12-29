@@ -118,11 +118,27 @@ fn BodyEntry.change_mass(mut e: BodyEntry, edit: MassProperties, plane: Option<P
     if same { return .Ok(false) }
 
     let (moments, principal) = next.mass_frame(e.built)
+    let (velocity, angular_velocity, torque) = e.motion_for_mass(next, moments, principal, edit.keep, plane)?
+    e.body = move next
+    e.moments = moments
+    e.principal = principal
+    e.pose.velocity = velocity
+    e.pose.angular_velocity = angular_velocity
+    e.torque = torque
+    e.rebase_scaled_mass()
+    .Ok(true)
+}
+
+/// Validate the new motion without writing the body. A resize and an explicit mass edit
+/// share the same velocity policy and preserve where pending forces were applied.
+fn BodyEntry.motion_for_mass(
+    e: BodyEntry, next: Body, moments: pe_math.DVec3, principal: Option<[f32; 4]>, keep: MassKeep, plane: Option<Plane>,
+) -> Result<([f32; 3], [f32; 3], [f32; 3]), str> {
     let q = quat_d(e.pose.rotation)
     let shift = q.mul_vec3(vec3_d(next.center_of_mass).sub(vec3_d(e.body.center_of_mass)))
     let v = vec3_d(e.pose.velocity)
     let spin = vec3_d(e.pose.angular_velocity)
-    match edit.keep {
+    match keep {
         .Velocity => { v = v.add(spin.cross(shift)) }
         .Momentum => {
             let p = v.scale(e.body.mass.to_f64())
@@ -151,12 +167,5 @@ fn BodyEntry.change_mass(mut e: BodyEntry, edit: MassProperties, plane: Option<P
         ax.angular(angular_velocity)?
         ax.angular(torque)?
     }
-
-    e.body = move next
-    e.moments = moments
-    e.principal = principal
-    e.pose.velocity = velocity
-    e.pose.angular_velocity = angular_velocity
-    e.torque = torque
-    .Ok(true)
+    .Ok((velocity, angular_velocity, torque))
 }

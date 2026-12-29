@@ -194,6 +194,10 @@ priv fn Body.copy_definition(b: Body, pending_mesh: bool, pending_hull: bool = f
     } else {
         b.shape.clone_shape()
     }
+    b.with_shape(move shape, pending_mesh, pending_hull)
+}
+
+fn Body.with_shape(b: Body, move shape: Shape, pending_mesh: bool = false, pending_hull: bool = false) -> Body {
     Body {
         kind: b.kind
         shape: move shape
@@ -846,6 +850,8 @@ pub enum BodyAction {
     /// What is left out stays.
     CollisionFilter { layer: Option<u32>, mask: Option<u32>, group: Option<u32> }
     MassProperties { patch: MassProperties }
+    /// Absolute positive XYZ factors about the authored shape's local origin.
+    BodyScale { scale: [f32; 3] }
     Enabled { enabled: bool }
     Wake
 }
@@ -877,6 +883,8 @@ pub struct BodyEntry {
     pub prev_pose: Option<([f32; 3], [f32; 4])>
     /// Set only on the private worker for `Built.Hulls` forwarding on fracture ticks.
     hull_predecessor: Option<u64> = .None
+    /// The original geometry is needed only after a runtime scale change.
+    scale_basis: Option<std.Box<ScaleBasis>> = .None
 }
 
 @derive(Copy)
@@ -2269,6 +2277,7 @@ priv fn append_physics_bodies_snapshot(w: Physics, mut jb: JsonBuf) {
         jb.push_key(e.id)
         jb.push_raw("{\"body\":")
         push_body_json(mut jb, e.body)
+        if e.scale_basis is .Some(saved) { saved.view().push_basis(mut jb) }
         jb.push_raw(",\"pose\":")
         push_pose_json(mut jb, e.pose)
         jb.push_raw(",\"force\":")
@@ -2645,6 +2654,7 @@ fn Physics.copy_entries_for_step(
             owner: match e.owner { .Some(owner) => .Some(owner.clone()), .None => .None }
             cell_owner: e.cell_owner.clone()
             prev_pose: e.prev_pose
+            scale_basis: e.scale_basis.clone()
         })
     }
     move entries

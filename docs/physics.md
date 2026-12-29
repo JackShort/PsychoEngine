@@ -134,6 +134,7 @@ For precise ordering, supply an `actions` array. The host applies explicit trans
 | `wheel` | Suspension request below | Apply one wheel’s forces to a solid dynamic chassis |
 | `enabled` | Boolean | Disable or re-enable the body. Disabling clears pending drives and forces. |
 | `collisionFilter` | `{"layer":2,"mask":7,"group":4}` (all optional) | Update collision layer (nonzero), mask, and/or non-colliding group at runtime. |
+| `bodyScale` | Three positive numbers | Set absolute XYZ factors for a 3D collision shape about its local origin. |
 | `wake` | Omit `value` | Clear the sleep timer |
 
 `play.actors` exposes the authoritative position, rotation, velocities, `enabled`, `sleeping`, `grounded` and `support`. Static bodies participate in contacts and queries but default to exclusion from the gameplay input map. Set `Driver.receive` to true to read one every tick.
@@ -141,6 +142,16 @@ For precise ordering, supply an `actions` array. The host applies explicit trans
 `play.inspect.contacts` and the next script frame’s `contacts` contain one observation per pair touched during the tick. Each carries `a`, `b`, `phase`, `sensor`, `point`, `normal`, `penetration` and `impulse`, plus optional rich impact metadata omitted when zero or absent: `tangentImpulse` (cumulative tangential friction impulse magnitude in N·s), `closingSpeed` (pre-solve closing speed along the normal in m/s), `tangentSpeed` (pre-solve tangential slip speed in m/s), `partA`/`partB` (zero-based compound part indices), and `surfaceA`/`surfaceB` (resolved physical surface identifiers on each body or `@terrain`). Body IDs are sorted. Ground is always `b = "@terrain"`. The normal points from B toward A. The point lies midway between the deepest contact witnesses. Impulse sums normal response across the tick.
 
 `begin` means newly touched, `stay` means also touched during the preceding tick, and `end` means the first tick with no touch. A fast sensor traversal can therefore begin and end on consecutive ticks. `run.events` records `contact.begin`, `contact.end`, `trigger.begin` and `trigger.end`. Static pairs are skipped. Resting contacts have a 0.25 mm tolerance. The solver suppresses bounce below a closing speed of 0.5 m/s.
+
+### Resize a 3D body in Venom
+
+Use `{"type":"bodyScale","value":[1,1,1.5]}` in `actions` to stretch a body along local Z. Repeating the value leaves it unchanged. Sending `[1,1,1]` restores its authored dimensions. Each factor must be between 0.0001 and 1,000, and all normal shape and mass limits still apply. Invalid edits fail the tick.
+
+For matching visuals, send `f.set_scale(id, scale)` and the body action in the same tick on a root whose model and collision share the same pivot and unit starting scale. A model with another starting scale needs that scale multiplied component by component by the body's factors. Joint anchors remain in local metres. A primary grip at the origin stays fixed. Update any offset anchor that should move with the geometry.
+
+Boxes, convex hulls and meshes support independent factors. Spheres and capsules require uniform scaling. Cylinders and cones allow a different length factor when their axis follows X, Y or Z and both transverse factors agree. Each part of a compound must support the requested stretch. The shape changes instantaneously and CCD uses that new shape for subsequent motion.
+
+A dynamic body keeps its density, origin velocity and spin. The engine scales its local center of mass and recomputes automatic inertia or transforms an explicit inertia tensor, including rotated principal axes. A later `massProperties` action sets new mass data at the current size. Apply it after `bodyScale` in the array when both change at once.
 
 ### Slow or hold rigid bodies in Venom
 

@@ -37,7 +37,7 @@ pub fn Physics.piece_owner(w: Physics, id: str) -> Option<str> {
     match w.entries[at].owner { .Some(owner) => .Some(owner.clone()), .None => .None }
 }
 
-/// 0 until `replace_own` or `return_own` changes the entity's shape, then one more each time.
+/// 0 until the entity's shape changes by replacement, restoration or scaling, then one more each time.
 pub fn Physics.shape_version(w: Physics, id: str) -> u64 {
     w.shape_versions.get_cloned(id) ?? 0u64
 }
@@ -373,12 +373,30 @@ priv fn Physics.leave(mut w: Physics, gone: [bool]) {
     w.after_body_edits(layout.view_of())
 }
 
+/// A resize changes contact features but keeps the body, its reference frame and the
+/// previous pair history. The solver needs the history to distinguish stay from end.
+fn Physics.resized(mut w: Physics, at: u64) {
+    let id = w.entries[at].id.clone()
+    let marked = w.no_marks()
+    marked[at] = true
+    w.let_go(marked.view_of(), true)
+    for j in 0u64..w.config.joints.len() {
+        if w.config.joints[j].a != id && w.config.joints[j].b != id { continue }
+        if j < w.joint_impulses.len() {
+            w.joint_impulses[j] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        }
+        w.wake_joint(j)
+    }
+    w.remember_change(id, .None)
+}
+
 /// Drops every contact and every result of the last tick that names a marked body.
 /// Leaves `events` and `contact_impulses` untouched without allocation when no entry references a gone body
 /// (`crates/world/src/physics/rest.rs::retain`).
-priv fn Physics.let_go(mut w: Physics, gone: [bool]) {
+priv fn Physics.let_go(mut w: Physics, gone: [bool], resize: bool = false) {
     let drop_ev = false
-    for i in 0u64..w.events.len() {
+    let count = if resize { 0u64 } else { w.events.len() }
+    for i in 0u64..count {
         if w.is_marked(gone, w.events[i].a) || w.is_marked(gone, w.events[i].b) {
             drop_ev = true
             break
@@ -435,7 +453,7 @@ priv fn Physics.let_go(mut w: Physics, gone: [bool]) {
             w.entries[i].pose.grounded = false
         }
         let rode = false
-        if w.entries[i].pose.frame is .Some(id) { rode = w.is_marked(gone, id) }
+        if !resize && w.entries[i].pose.frame is .Some(id) { rode = w.is_marked(gone, id) }
         if rode { w.entries[i].pose.frame = .None }
         let released = stood || rode
         let next: Option<Movement> = .None

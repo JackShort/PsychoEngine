@@ -1,0 +1,274 @@
+/// Runtime scaling is an explicit edit of a three-dimensional physics body. A visual
+/// transform alone never changes collision. The local origin and all body IDs stay put.
+namespace world
+
+const BODY_UNIT_SCALE: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+
+/// Keep the original coordinates. Alternating between large and small sizes must not
+/// accumulate rounding error. A mass edit made at another size sets a new density there.
+@derive(Eq)
+struct ScaleBasis {
+    shape: Shape
+    scale: [f32; 3]
+    mass: ScaleMass
+}
+
+@derive(Copy, Eq)
+struct ScaleMass {
+    at: [f32; 3]
+    value: f32
+    center: [f32; 3]
+    inertia: Option<[f32; 3]>
+    orientation: Option<[f32; 4]>
+}
+
+fn ScaleMass.of(b: Body, at: [f32; 3]) -> ScaleMass {
+    ScaleMass { at, value: b.mass, center: b.center_of_mass, inertia: b.inertia, orientation: b.inertia_orientation }
+}
+
+fn BodyEntry.rebase_scaled_mass(mut e: BodyEntry) {
+    let .Some(boxed) = e.scale_basis.take() else { return }
+    let owned = move boxed
+    let basis = owned.view_of_mut()
+    let scale = basis[0u64].scale
+    if scale == BODY_UNIT_SCALE { return }
+    basis[0u64].mass = ScaleMass.of(e.body, scale)
+    e.scale_basis = .Some(move owned)
+}
+
+@deterministic
+@budget(max_heap_allocs: 0)
+fn valid_body_scale(s: [f32; 3]) -> bool {
+    for k in 0u64..3u64 { if !physics_within(s[k], 0.0001f32, 1000.0f32) { return false } }
+    true
+}
+
+@deterministic
+@budget(max_heap_allocs: 0)
+priv fn scaled_point(p: [f32; 3], s: [f32; 3]) -> [f32; 3] {
+    zero3([p[0u64] * s[0u64], p[1u64] * s[1u64], p[2u64] * s[2u64]])
+}
+
+/// The circular sections and their normal must stay perpendicular and circular.
+priv fn axial_factors(axis: [f32; 3], s: [f32; 3]) -> Result<(f32, f32), str> {
+    let (x, y, z) = (s[0u64], s[1u64], s[2u64])
+    if x == y && y == z { return .Ok((x, x)) }
+    if axis[1u64] == 0.0f32 && axis[2u64] == 0.0f32 && y == z { return .Ok((y, x)) }
+    if axis[0u64] == 0.0f32 && axis[2u64] == 0.0f32 && x == z { return .Ok((x, y)) }
+    if axis[0u64] == 0.0f32 && axis[1u64] == 0.0f32 && x == y { return .Ok((x, z)) }
+    .Err("bodyScale would shear a cylinder or cone or make its cross section elliptical")
+}
+
+fn Shape.stretched(shape: Shape, s: [f32; 3]) -> Result<Shape, str> {
+    let uniform = s[0u64] == s[1u64] && s[1u64] == s[2u64]
+    match shape {
+        .Sphere { radius } => {
+            if !uniform { return .Err("bodyScale requires uniform factors for a sphere") }
+            .Ok(.Sphere { radius: radius * s[0u64] })
+        }
+        .Box { half_extents } => .Ok(.Box { half_extents: scaled_point(half_extents, s) })
+        .Capsule { radius, half_height } => {
+            if !uniform { return .Err("bodyScale requires uniform factors for a capsule") }
+            .Ok(.Capsule { radius: radius * s[0u64], half_height: half_height * s[0u64] })
+        }
+        .Cylinder { radius, half_height, center, axis } | .Cone { radius, half_height, center, axis } => {
+            let (width, length) = axial_factors(axis, s)?
+            let middle = scaled_point(center, s)
+            if shape is .Cylinder { .. } {
+                .Ok(.Cylinder { radius: radius * width, half_height: half_height * length, center: middle, axis })
+            } else {
+                .Ok(.Cone { radius: radius * width, half_height: half_height * length, center: middle, axis })
+            }
+        }
+        .Convex { vertices, triangles } | .Mesh { vertices, triangles } => {
+            let points = Vec.with_capacity<[f32; 3]>(vertices.len())
+            for i in 0u64..vertices.len() { points.push(scaled_point(vertices[i], s)) }
+            if shape is .Convex { .. } {
+                .Ok(.Convex { vertices: move points, triangles: triangles.clone() })
+            } else {
+                .Ok(.Mesh { vertices: move points, triangles: triangles.clone() })
+            }
+        }
+        .Compound { parts } => {
+            let out = Vec.with_capacity<Shape>(parts.len())
+            for i in 0u64..parts.len() { out.push(parts[i].stretched(s)?) }
+            .Ok(.Compound { parts: move out })
+        }
+    }
+}
+
+/// In a principal frame the integrated second moment C is tr(I)/2 times the
+/// identity minus the inertia I. Stretch in the body frame, C' = det(S) S C S^T,
+/// then recover I' = tr(C') identity - C' and its principal frame.
+@deterministic
+priv fn stretch_inertia(
+    moments: [f32; 3], orientation: Option<[f32; 4]>, s: pe_math.DVec3, volume: f64,
+) -> ([f32; 3], Option<[f32; 4]>) {
+    let i = vec3_d(moments)
+    if s.x == s.y && s.y == s.z { return (arr_f32(i.scale(volume * s.x * s.x)), orientation) }
+    let half = (i.x + i.y + i.z) * 0.5
+    let c = pe_math.DVec3.new(half - i.x, half - i.y, half - i.z).scale(volume)
+    let q = turned_axes(orientation, pe_math.DQuat.identity())
+    let x = turn_tensor(q, c, pe_math.DVec3.unit_x()).mul(s).scale(s.x)
+    let y = turn_tensor(q, c, pe_math.DVec3.unit_y()).mul(s).scale(s.y)
+    let z = turn_tensor(q, c, pe_math.DVec3.unit_z()).mul(s).scale(s.z)
+    let (values, axes) = principal_axes(pe_math.DMat3.from_cols(
+        pe_math.DVec3.new(y.y + z.z, -x.y, -x.z),
+        pe_math.DVec3.new(-x.y, x.x + z.z, -y.z),
+        pe_math.DVec3.new(-x.z, -y.z, x.x + y.y),
+    ))
+    (arr_f32(values), axes)
+}
+
+@deterministic
+fn ScaleMass.apply_to(source: ScaleMass, mut b: Body, scale: [f32; 3]) {
+    b.mass = source.value
+    b.center_of_mass = source.center
+    b.inertia = source.inertia
+    b.inertia_orientation = source.orientation
+    if !(b.kind is .Dynamic) || source.at == scale { return }
+    let before = vec3_d(source.at)
+    let after = vec3_d(scale)
+    let s = pe_math.DVec3.new(after.x / before.x, after.y / before.y, after.z / before.z)
+    let volume = s.x * s.y * s.z
+    b.mass = (source.value.to_f64() * volume).to_f32()
+    b.center_of_mass = zero3(arr_f32(vec3_d(source.center).mul(s)))
+    if source.inertia is .Some(i) {
+        let (values, axes) = stretch_inertia(i, source.orientation, s, volume)
+        b.inertia = .Some(values)
+        b.inertia_orientation = axes
+    }
+}
+
+priv fn BodyEntry.resized_body(e: BodyEntry, scale: [f32; 3]) -> Result<Body, str> {
+    let (shape, mass) = if e.scale_basis is .Some(saved) {
+        let basis = saved.view()
+        (basis.shape.stretched(scale)?, basis.mass)
+    } else {
+        (e.body.shape.stretched(scale)?, ScaleMass.of(e.body, BODY_UNIT_SCALE))
+    }
+    let next = e.body.with_shape(move shape)
+    mass.apply_to(mut next, scale)
+    .Ok(move next)
+}
+
+priv fn BodyEntry.save_scale(mut e: BodyEntry, move old: Body, scale: [f32; 3]) {
+    if e.scale_basis.take() is .Some(boxed) {
+        let owned = move boxed
+        let basis = owned.view_of_mut()
+        if scale == BODY_UNIT_SCALE && basis[0u64].mass.at == BODY_UNIT_SCALE { return }
+        basis[0u64].scale = scale
+        e.scale_basis = .Some(move owned)
+    } else {
+        let mass = ScaleMass.of(old, BODY_UNIT_SCALE)
+        e.scale_basis = .Some(std.Box.new(ScaleBasis { shape: move old.shape, scale, mass }))
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn BodyEntry.body_scale(e: BodyEntry) -> [f32; 3] {
+    if e.scale_basis is .Some(saved) { saved.view().scale } else { BODY_UNIT_SCALE }
+}
+
+pub fn Physics.body_scale(w: Physics, id: str) -> Option<[f32; 3]> {
+    let (found, i) = w.find_body(id)
+    if found { .Some(w.entries[i].body_scale()) } else { .None }
+}
+
+/// All validation precedes the first write, including the new motion at the centre
+/// of mass. The caller touches the changed body to wake it and invalidate spatial data.
+fn Physics.resize_body(mut w: Physics, idx: u64, scale: [f32; 3]) -> Result<bool, str> {
+    if !valid_body_scale(scale) { return .Err("bodyScale requires three factors between 0.0001 and 1000") }
+    if scale == w.entries[idx].body_scale() { return .Ok(false) }
+    let next = w.entries[idx].resized_body(scale)?
+    let built = next.shape.build()?
+    next.check_around()?
+    next.check_solids(built)?
+    if next.shape is .Mesh { .. } {
+        if next.separate_sections { let _ = next.solid_runs()? }
+        built = Built.of_body(next)
+    }
+    let (moments, principal) = next.mass_frame(built)
+    let (velocity, spin, torque) = w.entries[idx].motion_for_mass(next, moments, principal, .Velocity, w.config.plane)?
+    w.editing_bodies()
+    let old = std.mem.replace(mut w.entries[idx].body, move next)
+    w.entries[idx].save_scale(move old, scale)
+    w.entries[idx].built = move built
+    w.entries[idx].hull_predecessor = .None
+    w.entries[idx].moments = moments
+    w.entries[idx].principal = principal
+    w.entries[idx].pose.velocity = velocity
+    w.entries[idx].pose.angular_velocity = spin
+    w.entries[idx].torque = torque
+    w.entries[idx].pose.grounded = false
+    w.entries[idx].pose.support = .None
+    w.entries[idx].pose.movement = .None
+    w.entries[idx].pose.wheels.clear()
+    w.resized(idx)
+    .Ok(true)
+}
+
+/// Add checkpoint data only for bodies with a scale history. Earlier snapshots
+/// therefore keep their original bytes and resume at an implicit unit scale.
+fn ScaleBasis.push_basis(source: ScaleBasis, mut jb: JsonBuf) {
+    jb.push_raw(",\"bodyScale\":{\"scale\":")
+    jb.push_f32_3(source.scale)
+    jb.push_raw(",\"shape\":")
+    push_shape_json(mut jb, source.shape)
+    jb.push_raw(",\"massAt\":")
+    jb.push_f32_3(source.mass.at)
+    jb.push_raw(",\"mass\":")
+    jb.push_f32(source.mass.value)
+    jb.push_raw(",\"centerOfMass\":")
+    jb.push_f32_3(source.mass.center)
+    if source.mass.inertia is .Some(i) {
+        jb.push_raw(",\"inertia\":")
+        jb.push_f32_3(i)
+    }
+    if source.mass.orientation is .Some(q) {
+        jb.push_raw(",\"inertiaOrientation\":")
+        jb.push_f32_4(q)
+    }
+    jb.push_byte(125u8)
+}
+
+/// Refuse checkpoints that would substitute another shape or mass on the next edit.
+fn read_scale_basis(move f: Fields, body: Body, mut issues: Vec<Issue>) -> Option<std.Box<ScaleBasis>> {
+    let before = issues.len()
+    f.needs(["scale", "shape", "massAt", "mass", "centerOfMass"])
+    let scale = f.triple("scale", BODY_UNIT_SCALE)
+    let mass = ScaleMass {
+        at: f.triple("massAt", BODY_UNIT_SCALE)
+        value: f.number("mass", 0.0f32)
+        center: zero3(f.triple("centerOfMass", [0.0f32, 0.0f32, 0.0f32]))
+        inertia: f.maybe_triple("inertia")
+        orientation: f.maybe_quad("inertiaOrientation")
+    }
+    if !valid_body_scale(scale) { f.issue("scale", "invalid scaling factors") }
+    if !valid_body_scale(mass.at) { f.issue("massAt", "invalid mass reference factors") }
+    let shape:Option<Shape> = match f.take("shape") {
+        .Some(v) => Shape.from_json(move v, "${f.path}.shape", mut f.found)
+        .None => .None
+    }
+    let sample = Body.default()
+    sample.kind = body.kind
+    mass.apply_to(mut sample, mass.at)
+    if sample.check_around() is .Err(why) { f.issue("mass", why) }
+    if f.found.is_empty() && shape is .Some(original) {
+        match original.stretched(scale) {
+            .Ok(current) => {
+                if current != body.shape { f.issue("shape", "scaled shape does not match body") }
+            }
+            .Err(why) => f.issue("scale", why)
+        }
+        mass.apply_to(mut sample, scale)
+        if sample.mass != body.mass || sample.center_of_mass != body.center_of_mass ||
+            sample.inertia != body.inertia || sample.inertia_orientation != body.inertia_orientation {
+            f.issue("mass", "scaled mass properties do not match body")
+        }
+    }
+    f.end([], mut issues)
+    if issues.len() > before { return .None }
+    let .Some(source) = move shape else { return .None }
+    .Some(std.Box.new(ScaleBasis { shape: move source, scale, mass }))
+}
