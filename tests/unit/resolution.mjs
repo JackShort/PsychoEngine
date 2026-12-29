@@ -462,8 +462,8 @@ test('worker boot and live surface use the compiled grid before any resize',()=>
 test('the exported player assigns worker lanes from the reported core count',()=>{
   const policy=new StreamPolicy()
   try{
-    assert.deepEqual([0,1,2,3,4,6,8,10,64].map(n=>policy.e.pe_worker_plan(n)),
-      [0,0,1,1,15,23,31,39,39])
+    assert.deepEqual([0,1,2,3,4,6,8,10,12,14,64].map(n=>policy.e.pe_worker_plan(n)),
+      [0,0,1,1,15,23,31,39,47,55,55])
   }finally{policy.free?.()}
 })
 

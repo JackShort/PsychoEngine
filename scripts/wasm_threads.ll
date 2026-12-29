@@ -655,7 +655,7 @@ publish:
   store ptr %base, ptr @pe_owned
   store atomic i32 1, ptr %base release, align 4
   %pulse = atomicrmw add ptr @pe_cpu, i32 1 release
-  %woke = call i32 @llvm.wasm.memory.atomic.notify(ptr @pe_cpu, i32 4)
+  %woke = call i32 @llvm.wasm.memory.atomic.notify(ptr @pe_cpu, i32 16)
   call void @pe_drain(ptr %base, i1 false)
   call void @pe_finish(ptr %base)
   store ptr null, ptr @pe_owned
@@ -749,7 +749,7 @@ publish:
   store ptr %base, ptr @pe_side_owned
   store atomic i32 1, ptr %base release, align 4
   %pulse = atomicrmw add ptr @pe_cpu, i32 1 release
-  %woke = call i32 @llvm.wasm.memory.atomic.notify(ptr @pe_cpu, i32 4)
+  %woke = call i32 @llvm.wasm.memory.atomic.notify(ptr @pe_cpu, i32 16)
   ret i8 0
 }
 
