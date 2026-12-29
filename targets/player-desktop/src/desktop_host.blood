@@ -1213,11 +1213,10 @@ pub fn step_desktop_script(
     mode_keeper: WindowModeKeeper,
     backend: NativeGpuBackend,
     keeper: pe_render.Keeper,
-    pool_report: pe_render.PainterPoolReport,
+    scene: ShownScene,
     mut pools: DesktopPoolControl,
-    presented_views: [[u32; 4]],
-    presentation_stage: [pe_stage.RunningScene],
-    gfx_extra: DesktopGraphicsExtra,
+    gpu_rows: [f32],
+    page_resizing: bool,
     mut devices: DeviceInput,
     mut speaker: SoundOutput,
     mut hold: MouseHold,
@@ -1252,12 +1251,14 @@ pub fn step_desktop_script(
             return .Err("Script step ${script.next} timed out at tick ${session.tick()} in ${session.mode}")
         }
         let step = script.steps[script.next]
-        let semantics = session.ui.accessibility_semantics()
         let wait_val: std.json.Value = match step.get_view("wait") { .Some(w) => w.to_owned(), .None => std.json.Value.Null }
         if wait_val.get_view("streamed") is .Some(.Bool { value: true }) {
-            script.streamed = if gfx_extra.streaming { 0u64 } else { script.streamed + 1u64 }
+            script.streamed = if scene.streaming { 0u64 } else { script.streamed + 1u64 }
             if script.streamed < 16u64 { return .Ok(true) }
         }
+        // A list of the whole interface is much work for a step that may wait for many pictures.
+        let looks = wait_val.get_view("node") is .Some(_)
+        let semantics: Vec<std.json.Value> = if looks { session.ui.accessibility_semantics() } else { [] }
         if !script_wait_ready(
             wait_val,
             script.frames,
@@ -1272,6 +1273,7 @@ pub fn step_desktop_script(
             return .Ok(true)
         }
 
+        if !looks { semantics = session.ui.accessibility_semantics() }
         script.next += 1u64
         script.since_ns = now_ns
         let next_within: u64 = if script.next < script.steps.len() {
@@ -1466,7 +1468,7 @@ pub fn step_desktop_script(
         }
         if interface.j_get_str(step, "inspect") is .Some(rel) {
             let path = script.resolve_path(rel)
-            let state_val = build_inspect_json(session, window, mode_keeper, backend, keeper, pool_report, pools, presented_views, presentation_stage, gfx_extra, devices, hold, speaker, true, screen, watched_now, times, pictures)
+            let state_val = build_inspect_json(session, window, mode_keeper, backend, keeper, scene.pool_report(keeper), pools, scene.presented_views.view_of(), scene.stage.view_of(), scene.graphics_extra(keeper, gpu_rows, page_resizing), devices, hold, speaker, true, screen, watched_now, times, pictures)
             let encoded = std.json.encode<std.json.Value>(state_val)
             std.sys.Fs.write(path, std.bytes.of_str(encoded)) catch {
                 std.sys.IoError { kind, .. } => return .Err("${path}: ${kind.message()}")
