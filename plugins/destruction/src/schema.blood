@@ -170,6 +170,7 @@ pub struct BreakableComponentMeta {
     pub propagation: f32
     pub cluster_strength: f32
     pub fracture_on_release: bool
+    pub runtime_slice: bool
     pub remove_after_ticks: u32
 }
 
@@ -1230,6 +1231,7 @@ pub struct BreakableComponent {
     pub propagation: f32
     pub cluster_strength: f32
     pub fracture_on_release: bool
+    pub runtime_slice: bool
     pub remove_after_ticks: u32
     pub cluster_group: Option<str>
 }
@@ -1249,6 +1251,7 @@ pub fn BreakableComponent.default() -> BreakableComponent {
         propagation: 0.0f32
         cluster_strength: 1.0f32
         fracture_on_release: false
+        runtime_slice: false
         remove_after_ticks: 0u32
         cluster_group: .None
     }
@@ -1336,6 +1339,9 @@ pub fn BreakableComponent.from_json(v: std.json.Value) -> BreakableComponent fai
                 } else if k == "fractureOnRelease" {
                     let .Some(b) = val.as_bool() else { fail destr_err("Breakable.fractureOnRelease must be bool") }
                     out.fracture_on_release = b
+                } else if k == "runtimeSlice" {
+                    let .Some(b) = val.as_bool() else { fail destr_err("Breakable.runtimeSlice must be bool") }
+                    out.runtime_slice = b
                 } else if k == "removeAfterTicks" {
                     let .Some(u) = j_as_u32_exact(val) else { fail destr_err("Breakable.removeAfterTicks must be integer") }
                     out.remove_after_ticks = u
@@ -1379,6 +1385,8 @@ pub fn AssemblySpec.validate(a: AssemblySpec) fails { DestructionError } {
     if a.debris is .Some(d) { d.validate()? }
 }
 
+pub const DEFAULT_MAX_DEBRIS: u32 = 2048u32
+
 pub struct DestructionConfig {
     pub enabled: bool
     pub max_debris_packets: u32
@@ -1391,6 +1399,18 @@ pub struct DestructionConfig {
     pub materials: pe_codec.SortedMap<MaterialOverride>
     pub assemblies: std.Cow<Vec<AssemblySpec>>
     pub loose_bodies: u32
+    /// Opt-in 32,768-chunk WebGPU colliding rigid debris simulation (`debris_sim_32k.wgsl`).
+    /// Default `false` so existing scenes and Rust parity digests remain 100% bit-exact.
+    pub gpu_debris_32k: bool
+    /// Maximum rigid debris chunk budget (`0..=32768`, default `2048`; defaults to `32768`
+    /// when `gpuDebris32k: true` is authored without an explicit `maxDebris`).
+    pub max_debris: u32
+    /// Opt-in `< 1 ms` runtime impact-plane fracture slicing on breakable impacts (`default: false`).
+    pub runtime_slice: bool
+    /// Bounded secondary-fracture recursion depth for runtime slicing (`1..=8`, default `3`).
+    pub runtime_slice_max_depth: u8
+    /// Bounded child pieces per runtime impact slice (`2..=8`, default `8`).
+    pub runtime_slice_max_pieces: u32
 }
 
 pub fn DestructionConfig.default() -> DestructionConfig {
@@ -1406,6 +1426,37 @@ pub fn DestructionConfig.default() -> DestructionConfig {
         materials: pe_codec.SortedMap.new<MaterialOverride>()
         assemblies: std.Cow.new(Vec.new<AssemblySpec>())
         loose_bodies: DEFAULT_LOOSE_BODIES
+        gpu_debris_32k: false
+        max_debris: DEFAULT_MAX_DEBRIS
+        runtime_slice: false
+        runtime_slice_max_depth: RUNTIME_SLICE_DEFAULT_DEPTH
+        runtime_slice_max_pieces: RUNTIME_SLICE_MAX_PIECES
+    }
+}
+
+/// Effective GPU 32k colliding debris chunk capacity (`0` when disabled).
+pub fn DestructionConfig.effective_gpu_debris_capacity(c: DestructionConfig) -> u32 {
+    if !c.gpu_debris_32k || c.max_debris == 0u32 { return 0u32 }
+    if c.max_debris > GPU_DEBRIS_MAX_CHUNKS { GPU_DEBRIS_MAX_CHUNKS } else { c.max_debris }
+}
+
+/// Deterministic runtime impact-plane slicer limits derived from config.
+pub fn DestructionConfig.slice_limits(c: DestructionConfig) -> RuntimeFractureLimits {
+    let mp = if c.runtime_slice_max_pieces < RUNTIME_SLICE_MIN_PIECES {
+        RUNTIME_SLICE_MIN_PIECES
+    } else if c.runtime_slice_max_pieces > RUNTIME_SLICE_MAX_PIECES {
+        RUNTIME_SLICE_MAX_PIECES
+    } else {
+        c.runtime_slice_max_pieces
+    }
+    let md = if c.runtime_slice_max_depth == 0u8 { 1u8 } else if c.runtime_slice_max_depth > 8u8 { 8u8 } else { c.runtime_slice_max_depth }
+    RuntimeFractureLimits {
+        max_pieces: mp
+        max_depth: md
+        min_piece_volume: 1.0e-4f32
+        min_impulse: 1.0f32
+        cut_material_id: 1u32
+        cut_uv_scale: 1.0f32
     }
 }
 
@@ -1433,6 +1484,15 @@ pub fn DestructionConfig.validate(c: DestructionConfig) fails { DestructionError
     }
     if c.loose_bodies > 4096u32 {
         fail destr_err("destruction.looseBodies must be within [0, 4096]")
+    }
+    if c.max_debris > GPU_DEBRIS_MAX_CHUNKS {
+        fail destr_err("destruction.maxDebris must be within [0, 32768]")
+    }
+    if c.runtime_slice_max_depth == 0u8 || c.runtime_slice_max_depth > 8u8 {
+        fail destr_err("destruction.runtimeSliceMaxDepth must be within [1, 8]")
+    }
+    if c.runtime_slice_max_pieces < RUNTIME_SLICE_MIN_PIECES || c.runtime_slice_max_pieces > RUNTIME_SLICE_MAX_PIECES {
+        fail destr_err("destruction.runtimeSliceMaxPieces must be within [2, 8]")
     }
     let seen = pe_codec.SortedMap.new<bool>()
     for i in 0u64..c.assemblies.view().len() {
@@ -1471,6 +1531,21 @@ pub fn DestructionConfig.to_json(c: DestructionConfig) -> std.json.Value {
     if c.loose_bodies != DEFAULT_LOOSE_BODIES {
         o.put("looseBodies", ju32(c.loose_bodies))
     }
+    if c.gpu_debris_32k {
+        o.put("gpuDebris32k", jbool(true))
+    }
+    if c.max_debris != DEFAULT_MAX_DEBRIS {
+        o.put("maxDebris", ju32(c.max_debris))
+    }
+    if c.runtime_slice {
+        o.put("runtimeSlice", jbool(true))
+    }
+    if c.runtime_slice_max_depth != RUNTIME_SLICE_DEFAULT_DEPTH {
+        o.put("runtimeSliceMaxDepth", ju32(c.runtime_slice_max_depth.to_u32()))
+    }
+    if c.runtime_slice_max_pieces != RUNTIME_SLICE_MAX_PIECES {
+        o.put("runtimeSliceMaxPieces", ju32(c.runtime_slice_max_pieces))
+    }
     o.build()
 }
 
@@ -1490,6 +1565,7 @@ pub fn DestructionConfig.read(v: std.json.Value) -> DestructionConfig fails { De
         }
         .Object { keys, values } => {
             let out = DestructionConfig.default()
+            let saw_max_debris = false
             let n = if keys.len() < values.len() { keys.len() } else { values.len() }
             for i in 0u64..n {
                 let k = keys[i]
@@ -1521,6 +1597,23 @@ pub fn DestructionConfig.read(v: std.json.Value) -> DestructionConfig fails { De
                 } else if k == "looseBodies" {
                     let .Some(u) = j_as_u32_exact(val) else { fail destr_err("looseBodies must be integer") }
                     out.loose_bodies = u
+                } else if k == "gpuDebris32k" {
+                    let .Some(b) = val.as_bool() else { fail destr_err("gpuDebris32k must be bool") }
+                    out.gpu_debris_32k = b
+                } else if k == "maxDebris" {
+                    let .Some(u) = j_as_u32_exact(val) else { fail destr_err("maxDebris must be integer") }
+                    out.max_debris = u
+                    saw_max_debris = true
+                } else if k == "runtimeSlice" {
+                    let .Some(b) = val.as_bool() else { fail destr_err("runtimeSlice must be bool") }
+                    out.runtime_slice = b
+                } else if k == "runtimeSliceMaxDepth" {
+                    let .Some(u) = j_as_u32_exact(val) else { fail destr_err("runtimeSliceMaxDepth must be integer") }
+                    if u > 255u32 { fail destr_err("destruction.runtimeSliceMaxDepth must be within [1, 8]") }
+                    out.runtime_slice_max_depth = u.to_u8()
+                } else if k == "runtimeSliceMaxPieces" {
+                    let .Some(u) = j_as_u32_exact(val) else { fail destr_err("runtimeSliceMaxPieces must be integer") }
+                    out.runtime_slice_max_pieces = u
                 } else if k == "materials" {
                     match val {
                         .Object { keys: mk, values: mv } => {
@@ -1540,6 +1633,9 @@ pub fn DestructionConfig.read(v: std.json.Value) -> DestructionConfig fails { De
                 } else {
                     fail destr_err("unknown field `$k`")
                 }
+            }
+            if out.gpu_debris_32k && !saw_max_debris {
+                out.max_debris = GPU_DEBRIS_MAX_CHUNKS
             }
             out
         }
