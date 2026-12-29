@@ -34,6 +34,7 @@ pub struct GlossyInputs {
 /// The programs. What they are made of does not hang on the size of the picture.
 pub struct GlossyPrograms {
     trace: pe_gpu_abi.ComputePipeline
+    rc_resolve: pe_gpu_abi.ComputePipeline
     share: pe_gpu_abi.ComputePipeline
     settle: pe_gpu_abi.ComputePipeline
     apply: pe_gpu_abi.RenderPipeline
@@ -44,6 +45,7 @@ pub fn GlossyPrograms.new(mut d: pe_gpu_abi.GpuDevice, kept: Kept) -> GlossyProg
     let sum = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE }
     GlossyPrograms {
         trace: d.create_compute_pipeline(0u32, module, "glossy_trace", false)?
+        rc_resolve: d.create_compute_pipeline(0u32, module, "glossy_rc_resolve", false)?
         share: d.create_compute_pipeline(0u32, module, "glossy_filter", false)?
         settle: d.create_compute_pipeline(0u32, module, "glossy_settle", false)?
         // It adds to the colour and leaves the share of light from all around alone.
@@ -58,6 +60,11 @@ pub struct Glossy {
     size: [u32; 2]
     images: [pe_gpu_abi.Image; 5]
     views: [pe_gpu_abi.ImageView; 5]
+    /// GI-1.0 world-space spatial-hash radiance cache bound at `@group(1) @binding(11)`
+    pub rc_buf: pe_gpu_abi.Buffer
+    rc_owned: bool
+    rc_cells: u32
+    rc_resolve: [pe_gpu_abi.BindGroup; 2]
     /// What hits are lit with, and the frame
     scene: pe_gpu_abi.BindGroup
     trace: pe_gpu_abi.BindGroup
@@ -76,6 +83,9 @@ pub fn Glossy.new(mut k: Keeper, p: GlossyPrograms, width: u32, height: u32, of:
     // What this picture and the last one put on the surfaces
     let (a_img, a) = k.seen(.Rest, "glossy reflections A", half, pe_gpu_abi.VIEW_2D)?
     let (b_img, b) = k.seen(.Rest, "glossy reflections B", half, pe_gpu_abi.VIEW_2D)?
+    let rc_cfg = RadianceCacheConfig.standard()
+    let rc_buf = rc_alloc_buffer(mut k, "glossy radiance cache", rc_cfg)?
+    let rc_cells = rc_cfg.cell_count()
     let settled = [a, b]
     let (cs, rs) = (pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO)
     let turns = Vec.new<pe_gpu_abi.BindGroup>()
@@ -90,9 +100,15 @@ pub fn Glossy.new(mut k: Keeper, p: GlossyPrograms, width: u32, height: u32, of:
         size
         images: [hits_img, rays_img, shared_img, a_img, b_img]
         views: [hits, rays, shared, a, b]
+        rc_buf, rc_owned: true, rc_cells
+        rc_resolve: [
+            k.dev.create_bind_group(p.rc_resolve.id, cs, 0u32, [whole(0u32, of.frame)])?
+            k.dev.create_bind_group(p.rc_resolve.id, cs, 1u32, [whole(BIND_GLOSSY_RADIANCE_CACHE, rc_buf)])?
+        ]
         scene: k.dev.create_bind_group(p.trace.id, cs, 0u32, scene)?
         trace: k.dev.create_bind_group(p.trace.id, cs, 1u32, [
             view(0u32, of.depth), view(1u32, of.color), view(2u32, of.notes), view(3u32, hits), view(4u32, rays), view(7u32, of.separated),
+            whole(BIND_GLOSSY_RADIANCE_CACHE, rc_buf),
         ])?
         share: [
             k.dev.create_bind_group(p.share.id, cs, 0u32, [whole(0u32, of.frame)])?
@@ -103,11 +119,26 @@ pub fn Glossy.new(mut k: Keeper, p: GlossyPrograms, width: u32, height: u32, of:
     }
 }
 
-/// Releases all half-resolution glossy reflection targets, views, and bind groups.
+/// Rebinds glossy trace to share an external world-space `RadianceCache` buffer (e.g. from `BouncedLight`).
+pub fn Glossy.with_radiance_cache(g: Glossy, mut k: Keeper, p: GlossyPrograms, of: GlossyInputs, shared_rc: pe_gpu_abi.Buffer, cells: u32) -> Glossy fails { pe_gpu_abi.AbiError } {
+    if g.rc_owned { k.release_buffer(.Rest, g.rc_buf) }
+    k.let_go([g.trace.lease, g.rc_resolve[1u64].lease])
+    let cs = pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO
+    let next_trace = k.dev.create_bind_group(p.trace.id, cs, 1u32, [
+        view(0u32, of.depth), view(1u32, of.color), view(2u32, of.notes), view(3u32, g.views[0u64]), view(4u32, g.views[1u64]), view(7u32, of.separated),
+        whole(BIND_GLOSSY_RADIANCE_CACHE, shared_rc),
+    ])?
+    let next_rc1 = k.dev.create_bind_group(p.rc_resolve.id, cs, 1u32, [whole(BIND_GLOSSY_RADIANCE_CACHE, shared_rc)])?
+    Glossy { rc_buf: shared_rc, rc_owned: false, rc_cells: cells, rc_resolve: [g.rc_resolve[0u64], next_rc1], trace: next_trace, ..g }
+}
+
+/// Releases all half-resolution glossy reflection targets, views, radiance cache, and bind groups.
 pub fn Glossy.leave(g: Glossy, mut k: Keeper) {
     for i in 0u64..5u64 { k.release(.Rest, g.images[i]) }
+    if g.rc_owned { k.release_buffer(.Rest, g.rc_buf) }
     k.let_go([
         g.views[0u64].lease, g.views[1u64].lease, g.views[2u64].lease, g.views[3u64].lease, g.views[4u64].lease,
+        g.rc_resolve[0u64].lease, g.rc_resolve[1u64].lease,
         g.scene.lease, g.trace.lease, g.share[0u64].lease, g.share[1u64].lease,
         g.settle[0u64].lease, g.settle[1u64].lease, g.settle[2u64].lease,
         g.apply[0u64].lease, g.apply[1u64].lease, g.apply[2u64].lease,
@@ -129,8 +160,18 @@ pub fn Glossy.bytes(g: Glossy) -> u64 {
 pub fn Glossy.record(g: Glossy, mut e: pe_gpu_abi.CommandEncoder, p: GlossyPrograms, turn: u64, color: pe_gpu_abi.ImageView) {
     let (x, y) = ((g.size[0u64] + 7u32) / 8u32, (g.size[1u64] + 7u32) / 8u32)
     e.begin_compute_pass("glossy reflections")
-    let steps = [(p.trace, g.scene, g.trace), (p.share, g.share[0u64], g.share[1u64]), (p.settle, g.settle[0u64], g.settle[1u64 + turn])]
-    for i in 0u64..3u64 {
+    e.set_compute_pipeline(p.trace)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g.scene, [])
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, g.trace, [])
+    e.dispatch_workgroups(x, y, 1u32)
+    if g.rc_owned && g.rc_cells > 0u32 {
+        e.set_compute_pipeline(p.rc_resolve)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g.rc_resolve[0u64], [])
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, g.rc_resolve[1u64], [])
+        e.dispatch_workgroups((g.rc_cells + 63u32) / 64u32, 1u32, 1u32)
+    }
+    let steps = [(p.share, g.share[0u64], g.share[1u64]), (p.settle, g.settle[0u64], g.settle[1u64 + turn])]
+    for i in 0u64..2u64 {
         let (program, first, second) = steps[i]
         e.set_compute_pipeline(program)
         e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, first, [])

@@ -1,0 +1,561 @@
+/// World-Space Spatial-Hash Radiance Cache (AMD GI-1.0, Boisse et al. 2023).
+///
+/// 100% WebGPU-portable (`atomic<u32>` fixed-point Q10 RGB + count accumulation, zero 64-bit
+/// atomics, 16-way set-associative open-addressed buckets, camera-distance power-of-two adaptive
+/// LOD, 50-bin octahedral normal quantization for zero thin-wall leakage, adaptive temporal EMA
+/// with fast dynamic lighting convergence, and deterministic TTL + per-bucket LRU eviction).
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean, `@deterministic`).
+namespace pe_render
+
+/// Group-0 binding slot for the world-space radiance cache in `probes.wgsl` and `radiance_cache.wgsl`.
+pub const BIND_RADIANCE_CACHE: u32 = 56u32
+/// Group-1 binding slot for the world-space radiance cache in `glossy.wgsl`.
+pub const BIND_GLOSSY_RADIANCE_CACHE: u32 = 11u32
+
+pub const RC_BUCKET_WAYS: u32 = 16u32
+pub const RC_MAX_LOD: u32 = 10u32
+pub const RC_FIXED_SCALE: f32 = 1024.0f32
+pub const RC_MAX_RADIANCE: f32 = 64.0f32
+pub const RC_MAX_ACCUM_SAMPLES: u32 = 32768u32
+pub const RC_HEADER_WORDS: u64 = 12u64
+pub const RC_CELL_WORDS: u64 = 10u64
+pub const RC_HEADER_BYTES: u64 = 48u64
+pub const RC_CELL_BYTES: u64 = 40u64
+
+pub const RC_COMPACT_BUCKETS: u32 = 1024u32   // 16,384 cells = 655 KiB
+pub const RC_DEFAULT_BUCKETS: u32 = 4096u32   // 65,536 cells = 2.50 MiB
+pub const RC_HIGH_BUCKETS: u32 = 8192u32      // 131,072 cells = 5.00 MiB
+
+pub const RC_FLAG_ENABLED: u32 = 1u32
+pub const RC_FLAG_FAST_DYNAMIC: u32 = 2u32
+pub const RC_FLAG_TRACK_STATS: u32 = 4u32
+pub const RC_DEFAULT_FLAGS: u32 = 3u32
+
+/// Runtime configuration of a GI-1.0 world-space spatial-hash radiance cache.
+@derive(Copy, Eq, Show)
+pub struct RadianceCacheConfig {
+    /// Number of 16-way associative buckets (must be a power of 2 >= 1).
+    pub buckets: u32 = RC_DEFAULT_BUCKETS
+    /// Minimum voxel edge length in metres near the camera (quantized to powers of 2 by distance).
+    pub min_cell: f32 = 0.125f32
+    /// Camera-distance LOD scale: `cell_size(d) = max(min_cell, d * lod_scale)` rounded up to power of 2.
+    pub lod_scale: f32 = 0.025f32
+    /// Base exponential moving average blend weight for steady lighting.
+    pub ema_alpha: f32 = 0.25f32
+    /// Number of unused frames before TTL LRU eviction clears a cell.
+    pub evict_frames: u32 = 30u32
+    /// Bitmask of `RC_FLAG_*`.
+    pub flags: u32 = RC_DEFAULT_FLAGS
+}
+
+pub fn RadianceCacheConfig.standard() -> RadianceCacheConfig { RadianceCacheConfig {} }
+
+pub fn RadianceCacheConfig.compact() -> RadianceCacheConfig {
+    RadianceCacheConfig { buckets: RC_COMPACT_BUCKETS, min_cell: 0.25f32, lod_scale: 0.035f32, ema_alpha: 0.30f32, evict_frames: 24u32, flags: RC_FLAG_ENABLED | RC_FLAG_FAST_DYNAMIC }
+}
+
+pub fn RadianceCacheConfig.high() -> RadianceCacheConfig {
+    RadianceCacheConfig { buckets: RC_HIGH_BUCKETS, min_cell: 0.0625f32, lod_scale: 0.02f32, ema_alpha: 0.25f32, evict_frames: 45u32, flags: RC_FLAG_ENABLED | RC_FLAG_FAST_DYNAMIC }
+}
+
+pub fn RadianceCacheConfig.for_tier(compact: bool) -> RadianceCacheConfig {
+    if compact { RadianceCacheConfig.compact() } else { RadianceCacheConfig.standard() }
+}
+
+/// Rounds `n` down to a valid power-of-two bucket count >= 1.
+@inline @deterministic
+pub fn rc_sanitize_buckets(n: u32) -> u32 {
+    if n <= 1u32 { return 1u32 }
+    let p = 1u32
+    while p <= (n >> 1u32) && p < (1u32 << 20u32) { p = p << 1u32 }
+    p
+}
+
+pub fn RadianceCacheConfig.sanitized_buckets(c: RadianceCacheConfig) -> u32 { rc_sanitize_buckets(c.buckets) }
+
+pub fn RadianceCacheConfig.table_mask(c: RadianceCacheConfig) -> u32 {
+    let b = c.sanitized_buckets()
+    if b > 0u32 { b - 1u32 } else { 0u32 }
+}
+
+pub fn RadianceCacheConfig.cell_count(c: RadianceCacheConfig) -> u32 { c.sanitized_buckets() * RC_BUCKET_WAYS }
+
+pub fn RadianceCacheConfig.buffer_bytes(c: RadianceCacheConfig) -> u64 {
+    RC_HEADER_BYTES + c.cell_count().to_u64() * RC_CELL_BYTES
+}
+
+/// Exact 48-byte GPU buffer header (`RadianceCacheBuf` prefix in `radiance_cache.wgsl`).
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct RadianceCacheHeader {
+    pub table_mask: u32
+    pub min_cell_bits: u32
+    pub lod_scale_bits: u32
+    pub ema_alpha_bits: u32
+    pub frame: u32
+    pub evict_frames: u32
+    pub flags: u32
+    pub stat_active: u32
+    pub stat_evicted: u32
+    pub stat_hits: u32
+    pub stat_misses: u32
+    pub stat_inserts: u32
+}
+
+pub fn RadianceCacheConfig.header(c: RadianceCacheConfig, frame: u32) -> RadianceCacheHeader {
+    RadianceCacheHeader {
+        table_mask: c.table_mask()
+        min_cell_bits: std.f32.to_bits(pe_math.f32_max(c.min_cell, 1e-4f32))
+        lod_scale_bits: std.f32.to_bits(pe_math.f32_max(c.lod_scale, 0.0f32))
+        ema_alpha_bits: std.f32.to_bits(pe_math.f32_clamp(c.ema_alpha, 0.05f32, 1.0f32))
+        frame: std.num.max(frame, 1u32)
+        evict_frames: std.num.max(c.evict_frames, 1u32)
+        flags: c.flags
+        stat_active: 0u32
+        stat_evicted: 0u32
+        stat_hits: 0u32
+        stat_misses: 0u32
+        stat_inserts: 0u32
+    }
+}
+
+pub fn RadianceCacheConfig.header_bytes(c: RadianceCacheConfig, frame: u32) -> Vec<u8> {
+    let h = c.header(frame)
+    let out = Vec.with_capacity<u8>(RC_HEADER_BYTES)
+    for w in [
+        h.table_mask, h.min_cell_bits, h.lod_scale_bits, h.ema_alpha_bits,
+        h.frame, h.evict_frames, h.flags, h.stat_active,
+        h.stat_evicted, h.stat_hits, h.stat_misses, h.stat_inserts,
+    ] {
+        push_word(mut out, w)
+    }
+    out
+}
+
+/// 48-byte batch inject/query item matching `RcBatchOp` in `radiance_cache.wgsl`.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct RcBatchOpGpu {
+    pub pos_x: f32
+    pub pos_y: f32
+    pub pos_z: f32
+    pub cam_x: f32
+    pub norm_x: f32
+    pub norm_y: f32
+    pub norm_z: f32
+    pub cam_y: f32
+    pub rad_r: f32
+    pub rad_g: f32
+    pub rad_b: f32
+    pub cam_z: f32
+}
+
+pub fn RcBatchOpGpu.new(pos: pe_math.Vec3, norm: pe_math.Vec3, cam: pe_math.Vec3, rad: pe_math.Vec3) -> RcBatchOpGpu {
+    RcBatchOpGpu {
+        pos_x: pos.x, pos_y: pos.y, pos_z: pos.z, cam_x: cam.x
+        norm_x: norm.x, norm_y: norm.y, norm_z: norm.z, cam_y: cam.y
+        rad_r: rad.x, rad_g: rad.y, rad_b: rad.z, cam_z: cam.z
+    }
+}
+
+/// Live telemetry read back from the radiance cache header.
+@derive(Copy, Eq, Show)
+pub struct RadianceCacheStats {
+    pub active: u32
+    pub evicted: u32
+    pub hits: u32
+    pub misses: u32
+    pub inserts: u32
+    pub capacity: u32
+}
+
+pub fn rc_stats_from_words(words: [u32], capacity: u32) -> RadianceCacheStats {
+    if words.len() < 12u64 {
+        return RadianceCacheStats { active: 0u32, evicted: 0u32, hits: 0u32, misses: 0u32, inserts: 0u32, capacity }
+    }
+    RadianceCacheStats {
+        active: words[7u64], evicted: words[8u64], hits: words[9u64], misses: words[10u64], inserts: words[11u64], capacity
+    }
+}
+
+/// Allocates and initializes a GPU `RadianceCacheBuf` with its 48-byte header written.
+pub fn rc_alloc_buffer(mut k: Keeper, label: str, cfg: RadianceCacheConfig) -> pe_gpu_abi.Buffer fails { KeepError, pe_gpu_abi.AbiError } {
+    let bytes = cfg.buffer_bytes()
+    let buf = k.buffer(.Rest, label, bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
+    let hdr = cfg.header_bytes(1u32)
+    k.dev.queue_write_buffer(buf, 0u32, hdr.view_of())?
+    buf
+}
+
+/// Allocates and initializes an untracked device `RadianceCacheBuf` (used by `ProbePipelines`).
+pub fn rc_alloc_device_buffer(mut d: pe_gpu_abi.GpuDevice, label: str, cfg: RadianceCacheConfig) -> pe_gpu_abi.Buffer fails { pe_gpu_abi.AbiError } {
+    let buf = d.create_buffer(label, gpu.BufferDesc {
+        size: cfg.buffer_bytes()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)
+    })?
+    let hdr = cfg.header_bytes(1u32)
+    d.queue_write_buffer(buf, 0u32, hdr.view_of())?
+    buf
+}
+
+/// Standalone GPU World-Space Spatial-Hash Radiance Cache manager.
+pub struct RadianceCache {
+    pub config: RadianceCacheConfig
+    pub buffer: pe_gpu_abi.Buffer
+    pub frame: u32
+    module: pe_gpu_abi.ShaderModule
+    clear_pipe: pe_gpu_abi.ComputePipeline
+    resolve_pipe: pe_gpu_abi.ComputePipeline
+    clear_group: pe_gpu_abi.BindGroup
+    resolve_group: pe_gpu_abi.BindGroup
+}
+
+pub fn RadianceCache.new(mut k: Keeper, config: RadianceCacheConfig) -> RadianceCache fails { KeepError, pe_gpu_abi.AbiError } {
+    let buffer = rc_alloc_buffer(mut k, "radiance cache", config)?
+    let module = k.dev.create_shader_module("radiance cache", WGSL_RADIANCE_CACHE)?
+    let clear_pipe = k.dev.create_compute_pipeline(0u32, module, "rc_clear", false)?
+    let resolve_pipe = k.dev.create_compute_pipeline(0u32, module, "rc_resolve_and_evict", false)?
+    let clear_group = k.dev.create_bind_group(clear_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [whole(BIND_RADIANCE_CACHE, buffer)])?
+    let resolve_group = k.dev.create_bind_group(resolve_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [whole(BIND_RADIANCE_CACHE, buffer)])?
+    RadianceCache { config, buffer, frame: 1u32, module, clear_pipe, resolve_pipe, clear_group, resolve_group }
+}
+
+pub fn RadianceCache.bind_entry(rc: RadianceCache, binding: u32) -> pe_gpu_abi.BindGroupEntry {
+    whole(binding, rc.buffer)
+}
+
+pub fn RadianceCache.bytes(rc: RadianceCache) -> u64 { rc.buffer.size }
+
+/// Advances the monotonic frame counter and refreshes the 36-byte mutable header prefix
+/// (zeroing `stat_active` and `stat_evicted` race-free before `record_resolve`).
+pub fn RadianceCache.begin_frame(mut rc: RadianceCache, mut d: pe_gpu_abi.GpuDevice, frame: u32) fails { pe_gpu_abi.AbiError } {
+    rc.frame = std.num.max(frame, 1u32)
+    let hdr = rc.config.header_bytes(rc.frame)
+    // Write words 0..9 (36 bytes): preserves cumulative hit/miss/insert counters while resetting active & evicted.
+    d.queue_write_buffer(rc.buffer, 0u32, hdr.view_of()[0u64..36u64])?
+}
+
+/// Records a full GPU hash-table clear pass (`rc_clear`).
+pub fn RadianceCache.record_clear(rc: RadianceCache, mut e: pe_gpu_abi.CommandEncoder) {
+    let groups = (rc.config.cell_count() + 63u32) / 64u32
+    run_over(mut e, "radiance cache clear", rc.clear_pipe, rc.clear_group, groups, 1u32)
+}
+
+/// Records the per-frame temporal EMA resolve & TTL + per-bucket LRU eviction pass (`rc_resolve_and_evict`).
+pub fn RadianceCache.record_resolve(rc: RadianceCache, mut e: pe_gpu_abi.CommandEncoder) {
+    let groups = (rc.config.cell_count() + 63u32) / 64u32
+    run_over(mut e, "radiance cache resolve & LRU", rc.resolve_pipe, rc.resolve_group, groups, 1u32)
+}
+
+/// Releases all GPU resources owned by `RadianceCache`.
+pub fn RadianceCache.leave(rc: RadianceCache, mut k: Keeper) {
+    k.release_buffer(.Rest, rc.buffer)
+    k.let_go([rc.clear_group.lease, rc.resolve_group.lease, rc.clear_pipe.lease, rc.resolve_pipe.lease, rc.module.lease])
+}
+
+// ---------------------------------------------------------------------------
+// Bit-Exact CPU Reference Model (1:1 Parity with `radiance_cache.wgsl`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct RcKeyCpu {
+    pub bucket_hash: u32
+    pub key_lo: u32
+    pub key_hi: u32
+    pub normal_id: u32
+    pub lod: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct RcQueryCpu {
+    pub rgb: pe_math.Vec3
+    pub history: f32
+    pub valid: bool
+    pub slot: u32
+}
+
+@inline @deterministic @overflow(wrap)
+pub fn rc_mix32_cpu(v_in: u32) -> u32 {
+    let x = v_in
+    x = x ^ (x >> 16u32)
+    x = x * 0x7feb352du32
+    x = x ^ (x >> 15u32)
+    x = x * 0x846ca68bu32
+    x = x ^ (x >> 16u32)
+    x
+}
+
+/// Bit-exact CPU match for `radiance_cache.wgsl::rc_quantize_normal`.
+@deterministic
+pub fn rc_quantize_normal_cpu(n_in: pe_math.Vec3) -> u32 {
+    let len2 = n_in.dot(n_in)
+    if len2 < 1e-12f32 { return 49u32 }
+    let n = n_in.scale(1.0f32 / std.f32.sqrt(len2))
+    if n.z < -0.96f32 { return 49u32 }
+    let inv_l1 = 1.0f32 / pe_math.f32_max(std.f32.abs(n.x) + std.f32.abs(n.y) + std.f32.abs(n.z), 1e-12f32)
+    let px = n.x * inv_l1
+    let py = n.y * inv_l1
+    if n.z < 0.0f32 {
+        let sx = if px >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let sy = if py >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let fx = (1.0f32 - std.f32.abs(py)) * sx
+        let fy = (1.0f32 - std.f32.abs(px)) * sy
+        px = fx
+        py = fy
+    }
+    let rx = std.f32.round(px * 3.0f32).to_i32() + 3i32
+    let ry = std.f32.round(py * 3.0f32).to_i32() + 3i32
+    let qx = if rx < 0i32 { 0i32 } else if rx > 6i32 { 6i32 } else { rx }
+    let qy = if ry < 0i32 { 0i32 } else if ry > 6i32 { 6i32 } else { ry }
+    (qy * 7i32 + qx).to_u32()
+}
+
+/// Bit-exact CPU match for `radiance_cache.wgsl::rc_compute_lod`.
+@deterministic
+pub fn rc_compute_lod_cpu(p: pe_math.Vec3, cam: pe_math.Vec3, min_cell: f32, lod_scale: f32) -> u32 {
+    let d = p.sub(cam).length()
+    let safe_min = pe_math.f32_max(min_cell, 1e-4f32)
+    let raw = pe_math.f32_max(safe_min, d * pe_math.f32_max(lod_scale, 0.0f32))
+    let ratio = pe_math.f32_max(1.0f32, raw / safe_min)
+    let lv = pe_math.f32_max(0.0f32, std.f32.ceil(std.f32.log2(ratio))).to_u32()
+    std.num.min(lv, RC_MAX_LOD)
+}
+
+/// Exact power-of-two adaptive cell size in metres.
+@inline @deterministic
+pub fn rc_cell_size_cpu(min_cell: f32, lod: u32) -> f32 {
+    pe_math.f32_max(min_cell, 1e-4f32) * std.f32.exp2(std.num.min(lod, RC_MAX_LOD).to_f32())
+}
+
+/// Bit-exact CPU match for `radiance_cache.wgsl::rc_make_key`.
+@deterministic @overflow(wrap)
+pub fn rc_make_key_cpu(p: pe_math.Vec3, n: pe_math.Vec3, cam: pe_math.Vec3, min_cell: f32, lod_scale: f32) -> RcKeyCpu {
+    let lod = rc_compute_lod_cpu(p, cam, min_cell, lod_scale)
+    let sz = rc_cell_size_cpu(min_cell, lod)
+    let cx = std.f32.floor(p.x / sz).to_i32()
+    let cy = std.f32.floor(p.y / sz).to_i32()
+    let cz = std.f32.floor(p.z / sz).to_i32()
+    let nid = rc_quantize_normal_cpu(n)
+    let ux = cx.to_u32()
+    let uy = cy.to_u32()
+    let uz = cz.to_u32()
+    let nl = (nid & 63u32) | ((lod & 15u32) << 6u32)
+    let s0 = rc_mix32_cpu(ux ^ 0x9e3779b9u32)
+    let s1 = rc_mix32_cpu(uy ^ 0x85ebca6bu32)
+    let s2 = rc_mix32_cpu(uz ^ 0xc2b2ae35u32)
+    let s3 = rc_mix32_cpu(nl ^ 0x27d4eb2fu32)
+    let b_hash = rc_mix32_cpu(((s0 * 0x9e3779b1u32) ^ (s1 * 0x85ebca77u32)) ^ ((s2 * 0xc2b2ae3du32) ^ s3))
+    let raw_lo = rc_mix32_cpu(((ux * 0x27d4eb2du32) ^ (uy * 0x165667b1u32)) ^ ((uz * 0x9e3779b9u32) ^ (s3 * 0x85ebca6bu32)))
+    let key_lo = if raw_lo == 0u32 { 0xa5a55a5au32 } else { raw_lo }
+    let raw_hi = rc_mix32_cpu((((uz * 0x85ebca6bu32) ^ (ux * 0xc2b2ae35u32)) ^ ((uy * 0x27d4eb2fu32) ^ (nl * 0x165667b1u32))) ^ 0x517cc1b7u32)
+    let key_hi = if raw_hi == 0u32 { 0x5a5aa5a5u32 } else { raw_hi }
+    RcKeyCpu { bucket_hash: b_hash, key_lo, key_hi, normal_id: nid, lod }
+}
+
+@inline @deterministic
+priv fn rc_sanitize_scalar(v: f32) -> f32 {
+    if std.f32.is_finite(v) && v >= 0.0f32 && v <= 1e6f32 {
+        pe_math.f32_clamp(v, 0.0f32, RC_MAX_RADIANCE)
+    } else {
+        0.0f32
+    }
+}
+
+@inline @deterministic
+priv fn rc_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = pe_math.f32_clamp((x - e0) / pe_math.f32_max(e1 - e0, 1e-6f32), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+@derive(Copy, Eq, Show)
+pub struct RcCellCpu {
+    pub key_lo: u32 = 0u32
+    pub key_hi: u32 = 0u32
+    pub accum_r: u32 = 0u32
+    pub accum_g: u32 = 0u32
+    pub accum_b: u32 = 0u32
+    pub accum_n: u32 = 0u32
+    pub rad_r: f32 = 0.0f32
+    pub rad_g: f32 = 0.0f32
+    pub rad_b: f32 = 0.0f32
+    pub history: f32 = 0.0f32
+    pub last_frame: u32 = 0u32
+    pub meta: u32 = 0u32
+}
+
+/// Deterministic CPU reference of the GI-1.0 spatial-hash radiance cache.
+pub struct RadianceCacheCpu {
+    pub config: RadianceCacheConfig
+    pub table_mask: u32
+    pub frame: u32
+    pub cells: Vec<RcCellCpu>
+    pub stat_active: u32 = 0u32
+    pub stat_evicted: u32 = 0u32
+    pub stat_hits: u32 = 0u32
+    pub stat_misses: u32 = 0u32
+    pub stat_inserts: u32 = 0u32
+}
+
+pub fn RadianceCacheCpu.new(config: RadianceCacheConfig) -> RadianceCacheCpu {
+    let n = config.cell_count().to_u64()
+    RadianceCacheCpu {
+        config
+        table_mask: config.table_mask()
+        frame: 1u32
+        cells: Vec.filled<RcCellCpu>(n, RcCellCpu {})
+    }
+}
+
+pub fn RadianceCacheCpu.accumulate(mut rc: RadianceCacheCpu, p: pe_math.Vec3, n: pe_math.Vec3, cam: pe_math.Vec3, rad: pe_math.Vec3) -> bool {
+    if (rc.config.flags & RC_FLAG_ENABLED) == 0u32 { return false }
+    let sr = rc_sanitize_scalar(rad.x)
+    let sg = rc_sanitize_scalar(rad.y)
+    let sb = rc_sanitize_scalar(rad.z)
+    let key = rc_make_key_cpu(p, n, cam, rc.config.min_cell, rc.config.lod_scale)
+    let base = ((key.bucket_hash & rc.table_mask) * RC_BUCKET_WAYS).to_u64()
+    let frame_now = std.num.max(rc.frame, 1u32)
+    let first_empty = RC_BUCKET_WAYS.to_u64()
+    for w in 0u64..RC_BUCKET_WAYS.to_u64() {
+        let slot = base + w
+        let lo = rc.cells[slot].key_lo
+        if lo == key.key_lo && rc.cells[slot].key_hi == key.key_hi {
+            if rc.cells[slot].accum_n < RC_MAX_ACCUM_SAMPLES {
+                rc.cells[slot].accum_r += std.f32.round(sr * RC_FIXED_SCALE).to_u32()
+                rc.cells[slot].accum_g += std.f32.round(sg * RC_FIXED_SCALE).to_u32()
+                rc.cells[slot].accum_b += std.f32.round(sb * RC_FIXED_SCALE).to_u32()
+                rc.cells[slot].accum_n += 1u32
+            }
+            if frame_now > rc.cells[slot].last_frame { rc.cells[slot].last_frame = frame_now }
+            return true
+        } else if lo == 0u32 && first_empty == RC_BUCKET_WAYS.to_u64() {
+            first_empty = w
+        }
+    }
+    if first_empty < RC_BUCKET_WAYS.to_u64() {
+        let slot = base + first_empty
+        rc.cells[slot].key_lo = key.key_lo
+        rc.cells[slot].key_hi = key.key_hi
+        rc.cells[slot].meta = (key.lod & 15u32) | ((key.normal_id & 63u32) << 4u32)
+        rc.cells[slot].accum_r = std.f32.round(sr * RC_FIXED_SCALE).to_u32()
+        rc.cells[slot].accum_g = std.f32.round(sg * RC_FIXED_SCALE).to_u32()
+        rc.cells[slot].accum_b = std.f32.round(sb * RC_FIXED_SCALE).to_u32()
+        rc.cells[slot].accum_n = 1u32
+        rc.cells[slot].last_frame = frame_now
+        rc.stat_inserts += 1u32
+        return true
+    }
+    false
+}
+
+pub fn RadianceCacheCpu.query(mut rc: RadianceCacheCpu, p: pe_math.Vec3, n: pe_math.Vec3, cam: pe_math.Vec3) -> RcQueryCpu {
+    if (rc.config.flags & RC_FLAG_ENABLED) == 0u32 {
+        return RcQueryCpu { rgb: pe_math.Vec3.zero(), history: 0.0f32, valid: false, slot: 0u32 }
+    }
+    let key = rc_make_key_cpu(p, n, cam, rc.config.min_cell, rc.config.lod_scale)
+    let base = ((key.bucket_hash & rc.table_mask) * RC_BUCKET_WAYS).to_u64()
+    let frame_now = std.num.max(rc.frame, 1u32)
+    for w in 0u64..RC_BUCKET_WAYS.to_u64() {
+        let slot = base + w
+        if rc.cells[slot].key_lo == key.key_lo && rc.cells[slot].key_hi == key.key_hi {
+            if frame_now > rc.cells[slot].last_frame { rc.cells[slot].last_frame = frame_now }
+            if rc.cells[slot].history > 0.0f32 {
+                rc.stat_hits += 1u32
+                return RcQueryCpu {
+                    rgb: pe_math.Vec3.new(rc.cells[slot].rad_r, rc.cells[slot].rad_g, rc.cells[slot].rad_b)
+                    history: rc.cells[slot].history, valid: true, slot: slot.to_u32()
+                }
+            }
+            if rc.cells[slot].accum_n > 0u32 {
+                let inv = 1.0f32 / (rc.cells[slot].accum_n.to_f32() * RC_FIXED_SCALE)
+                rc.stat_hits += 1u32
+                return RcQueryCpu {
+                    rgb: pe_math.Vec3.new(
+                        pe_math.f32_clamp(rc.cells[slot].accum_r.to_f32() * inv, 0.0f32, RC_MAX_RADIANCE),
+                        pe_math.f32_clamp(rc.cells[slot].accum_g.to_f32() * inv, 0.0f32, RC_MAX_RADIANCE),
+                        pe_math.f32_clamp(rc.cells[slot].accum_b.to_f32() * inv, 0.0f32, RC_MAX_RADIANCE),
+                    )
+                    history: 0.5f32, valid: true, slot: slot.to_u32()
+                }
+            }
+        }
+    }
+    rc.stat_misses += 1u32
+    RcQueryCpu { rgb: pe_math.Vec3.zero(), history: 0.0f32, valid: false, slot: 0u32 }
+}
+
+pub fn RadianceCacheCpu.resolve_and_evict(mut rc: RadianceCacheCpu) {
+    let frame_now = std.num.max(rc.frame, 1u32)
+    let max_age = std.num.max(rc.config.evict_frames, 1u32)
+    let base_alpha = pe_math.f32_clamp(rc.config.ema_alpha, 0.05f32, 1.0f32)
+    let fast_dyn = (rc.config.flags & RC_FLAG_FAST_DYNAMIC) != 0u32
+    rc.stat_active = 0u32
+    rc.stat_evicted = 0u32
+    let buckets = rc.config.sanitized_buckets().to_u64()
+    for b in 0u64..buckets {
+        let base = b * RC_BUCKET_WAYS.to_u64()
+        let occ_sum = 0u32
+        let lru_way = RC_BUCKET_WAYS.to_u64()
+        let lru_frame = 0xffff_ffffu32
+        let lru_key = 0xffff_ffffu32
+        for w in 0u64..RC_BUCKET_WAYS.to_u64() {
+            let slot = base + w
+            let lo_key = rc.cells[slot].key_lo
+            if lo_key == 0u32 { continue }
+            if rc.cells[slot].accum_n > 0u32 {
+                let inv = 1.0f32 / (rc.cells[slot].accum_n.to_f32() * RC_FIXED_SCALE)
+                let fresh = pe_math.Vec3.new(
+                    pe_math.f32_clamp(rc.cells[slot].accum_r.to_f32() * inv, 0.0f32, RC_MAX_RADIANCE),
+                    pe_math.f32_clamp(rc.cells[slot].accum_g.to_f32() * inv, 0.0f32, RC_MAX_RADIANCE),
+                    pe_math.f32_clamp(rc.cells[slot].accum_b.to_f32() * inv, 0.0f32, RC_MAX_RADIANCE),
+                )
+                let prev = pe_math.Vec3.new(rc.cells[slot].rad_r, rc.cells[slot].rad_g, rc.cells[slot].rad_b)
+                let prev_h = rc.cells[slot].history
+                let next_h = pe_math.f32_min(prev_h + 1.0f32, 64.0f32)
+                let alpha = pe_math.f32_max(base_alpha, 1.0f32 / next_h)
+                if fast_dyn && prev_h > 0.5f32 {
+                    let l_p = prev.x * 0.2126f32 + prev.y * 0.7152f32 + prev.z * 0.0722f32
+                    let l_f = fresh.x * 0.2126f32 + fresh.y * 0.7152f32 + fresh.z * 0.0722f32
+                    let rel_l = std.f32.abs(l_f - l_p) / pe_math.f32_max(pe_math.f32_max(l_p, l_f), 0.05f32)
+                    let rel_c = fresh.sub(prev).length() / pe_math.f32_max(pe_math.f32_max(prev.length(), fresh.length()), 0.05f32)
+                    let change = pe_math.f32_max(rel_l, rel_c)
+                    if change > 0.05f32 {
+                        let boost = 0.45f32 + 0.40f32 * rc_smoothstep(0.05f32, 0.55f32, change)
+                        alpha = pe_math.f32_max(alpha, pe_math.f32_clamp(boost, base_alpha, 0.85f32))
+                    }
+                }
+                let blended = if prev_h > 0.5f32 { prev.scale(1.0f32 - alpha).add(fresh.scale(alpha)) } else { fresh }
+                rc.cells[slot].rad_r = blended.x
+                rc.cells[slot].rad_g = blended.y
+                rc.cells[slot].rad_b = blended.z
+                rc.cells[slot].history = next_h
+                rc.cells[slot].accum_r = 0u32
+                rc.cells[slot].accum_g = 0u32
+                rc.cells[slot].accum_b = 0u32
+                rc.cells[slot].accum_n = 0u32
+                if frame_now > rc.cells[slot].last_frame { rc.cells[slot].last_frame = frame_now }
+            }
+            let lf = rc.cells[slot].last_frame
+            let age = if frame_now >= lf { frame_now - lf } else { 0u32 }
+            if age > max_age {
+                rc.cells[slot] = RcCellCpu {}
+                rc.stat_evicted += 1u32
+            } else {
+                occ_sum += 1u32
+                if lf < lru_frame || (lf == lru_frame && lo_key < lru_key) {
+                    lru_frame = lf
+                    lru_key = lo_key
+                    lru_way = w
+                }
+            }
+        }
+        if occ_sum >= 15u32 && lru_way < RC_BUCKET_WAYS.to_u64() {
+            rc.cells[base + lru_way] = RcCellCpu {}
+            occ_sum -= 1u32
+            rc.stat_evicted += 1u32
+        }
+        rc.stat_active += occ_sum
+    }
+}

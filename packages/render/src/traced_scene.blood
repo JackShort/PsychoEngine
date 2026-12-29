@@ -23,6 +23,8 @@ pub struct TracedScene {
     /// Rows on the card, and room for them
     pub rows: u64
     pub capacity: u64
+    /// Triangles carrying per-vertex smooth normals, vertex albedo, or 2x2 micro-card rich hit shading
+    pub rich_triangles: u64 = 0u64
     /// How each placed model is traced, and where that was last told
     parts: Vec<TracedPart>
     told: Vec<Placed>
@@ -198,3 +200,146 @@ priv fn same_glow(a: Look, b: Look) -> bool {
 
 /// The volume of the unit cube at a place.
 priv fn determinant_of(m: pe_math.Mat4) -> f32 { m.x_axis.truncate().dot(m.y_axis.truncate().cross(m.z_axis.truncate())) }
+
+/// Cooks per-triangle 48-byte `art.RichHitRow` shading attributes (smooth barycentric vertex
+/// normals, per-vertex linear albedo, HDR emissive RGB, and optional 2x2 UV-baked micro-card
+/// texture modulation) for all triangles of a `PrimitiveMesh`.
+pub fn cook_primitive_rich_rows(
+    mesh: art.PrimitiveMesh,
+    emissive_rgb: pe_math.Vec3,
+    tex_rgba: [u8],
+    tex_w: u32,
+    tex_h: u32,
+) -> Vec<art.RichHitRow> {
+    let tri_count = mesh.indices.len() / 3u64
+    let out = Vec.with_capacity<art.RichHitRow>(tri_count)
+    let has_tex = tex_w > 0u32 && tex_h > 0u32 && tex_rgba.len() >= tex_w.to_u64() * tex_h.to_u64() * 4u64
+    let has_emit = emissive_rgb.max_element() > 1e-6f32
+    let base_flags = art.RICH_HIT_FLAG_SMOOTH_NORMALS
+        | art.RICH_HIT_FLAG_VERTEX_ALBEDO
+        | (if has_tex { art.RICH_HIT_FLAG_MICRO_CARD } else { 0u32 })
+        | (if has_emit { art.RICH_HIT_FLAG_EMISSIVE_RGB } else { 0u32 })
+    let white: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    for ti in 0u64..tri_count {
+        let i0 = mesh.indices[ti * 3u64].to_u64()
+        let i1 = mesh.indices[ti * 3u64 + 1u64].to_u64()
+        let i2 = mesh.indices[ti * 3u64 + 2u64].to_u64()
+        let v0 = mesh.vertices[i0]
+        let v1 = mesh.vertices[i1]
+        let v2 = mesh.vertices[i2]
+        let n0 = pe_math.vec3(v0.normal[0u64].to_f32(), v0.normal[1u64].to_f32(), v0.normal[2u64].to_f32()).normalize_or_zero()
+        let n1 = pe_math.vec3(v1.normal[0u64].to_f32(), v1.normal[1u64].to_f32(), v1.normal[2u64].to_f32()).normalize_or_zero()
+        let n2 = pe_math.vec3(v2.normal[0u64].to_f32(), v2.normal[1u64].to_f32(), v2.normal[2u64].to_f32()).normalize_or_zero()
+        let c0 = art.ray_vertex_color(v0.color)
+        let c1 = art.ray_vertex_color(v1.color)
+        let c2 = art.ray_vertex_color(v2.color)
+        let e0 = v0.color[3u64].to_f32() * (1.0f32 / 255.0f32)
+        let e1 = v1.color[3u64].to_f32() * (1.0f32 / 255.0f32)
+        let e2 = v2.color[3u64].to_f32() * (1.0f32 / 255.0f32)
+        let card = if has_tex {
+            art.bake_micro_card_2x2(tex_rgba, tex_w, tex_h, v0.uv, v1.uv, v2.uv)
+        } else {
+            [white, white, white, white]
+        }
+        out.push(art.pack_rich_hit_row(
+            n0, n1, n2, c0, c1, c2, e0, e1, e2, emissive_rgb,
+            card[0u64], card[1u64], card[2u64], card[3u64], base_flags,
+        ))
+    }
+    out
+}
+
+/// Attaches per-triangle `RichHitRow` shading rows (one per BVH leaf triangle in exact leaf
+/// order) onto the tail of a `TraceMesh` row buffer at buffer offset `base`, stamping each
+/// leaf node's unused `last[0]` (`reflectance.x`) with `bitcast<f32>(rich_row_index)`.
+///
+/// Zero extra storage buffers required; leaves without rich rows keep `last[0] == 0.0` for
+/// 100% bit-exact legacy fallback in `trace_walk.wgsl`.
+pub fn attach_rich_hit_rows_to_mesh(mut m: TraceMesh, base: u32, shape_index: u64, leaf_ordered_rich: [art.RichHitRow]) -> u64 {
+    if shape_index >= m.shapes.len() || leaf_ordered_rich.is_empty() { return 0u64 }
+    let shape = m.shapes[shape_index]
+    let tree_cap = m.tree_capacity.to_u64()
+    let model_first = shape.first.to_u64() - tree_cap
+    let model_end = shape.end.to_u64() - tree_cap
+    let rich_cursor = 0u64
+    let appended = 0u64
+    let j = model_first
+    while j < model_end {
+        let count = m.model_rows[j].hi[3u64].to_u64()
+        if count > 0u64 {
+            if rich_cursor + count > leaf_ordered_rich.len() { break }
+            let rich_row_idx = base + m.tree_capacity + m.model_rows.len().to_u32()
+            let packed_idx = std.f32.from_bits(rich_row_idx)
+            m.model_rows[j].last[0u64] = packed_idx
+            if tree_cap + j < m.rows.len() { m.rows[tree_cap + j].last[0u64] = packed_idx }
+            for k in 0u64..count {
+                let rr = art.rich_row_to_ray_row(leaf_ordered_rich[rich_cursor + k])
+                m.model_rows.push(rr)
+                if !m.rows.is_empty() { m.rows.push(rr) }
+            }
+            rich_cursor += count
+            appended += count
+        }
+        j += 1u64 + count
+    }
+    appended
+}
+
+/// Reorders source-triangle `RichHitRow`s into the exact BVH leaf order of `m.shapes[shape_index]`
+/// by matching triangle geometry `(v0, e1, e2)` bits.
+pub fn reorder_rich_rows_for_mesh(
+    m: TraceMesh,
+    shape_index: u64,
+    src_tris: [art.RayTriangle],
+    src_rich: [art.RichHitRow],
+) -> Vec<art.RichHitRow> {
+    if shape_index >= m.shapes.len() || src_tris.len() != src_rich.len() || src_tris.is_empty() {
+        return []
+    }
+    let last: std.Map<TriangleBits, u32> = std.Map.with_capacity<TriangleBits, u32>(src_tris.len())
+    let before = Vec.with_capacity<u32>(src_tris.len())
+    for i in 0u64..src_tris.len() {
+        let key = bits_of_row(src_tris[i].row())
+        let at = last.ensure(key, 0xffff_ffffu32)
+        let tails = last.values_view_mut()
+        before.push(tails[at])
+        tails[at] = i.to_u32()
+    }
+    let shape = m.shapes[shape_index]
+    let tree_cap = m.tree_capacity.to_u64()
+    let model_first = shape.first.to_u64() - tree_cap
+    let model_end = shape.end.to_u64() - tree_cap
+    let out = Vec.with_capacity<art.RichHitRow>(src_tris.len())
+    let j = model_first
+    while j < model_end {
+        let count = m.model_rows[j].hi[3u64].to_u64()
+        for k in j + 1u64..j + 1u64 + count {
+            let found = art.RichHitRow.zero()
+            if last.index_of_opt(bits_of_row(m.model_rows[k])) is .Some(at) {
+                let tails = last.values_view_mut()
+                let idx = tails[at]
+                if idx != 0xffff_ffffu32 {
+                    tails[at] = before[idx.to_u64()]
+                    found = src_rich[idx.to_u64()]
+                }
+            }
+            out.push(found)
+        }
+        j += 1u64 + count
+    }
+    out
+}
+
+/// Attaches per-triangle rich hit shading rows onto `TracedScene` for `shape_index`.
+pub fn TracedScene.attach_rich_rows(mut t: TracedScene, shape_index: u64, leaf_ordered_rich: [art.RichHitRow]) -> u64 {
+    let added = attach_rich_hit_rows_to_mesh(mut t.mesh, BOX_ROWS.to_u32(), shape_index, leaf_ordered_rich)
+    if added > 0u64 {
+        t.rich_triangles += added
+        if !t.mesh.rows.is_empty() {
+            t.rows = t.mesh.rows.len()
+            t.capacity = std.num.max(t.capacity, t.rows)
+        }
+        t.dirty = true
+    }
+    added
+}

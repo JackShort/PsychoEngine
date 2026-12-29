@@ -9,7 +9,7 @@
 @group(0) @binding(58) var traced_scene:acceleration_structure;
 @group(0) @binding(59) var<storage,read> traced_rows:array<OESceneNode>;
 fn mesh_trace(o:vec3f,d:vec3f,tmin:f32,tmax:f32,limit:u32,shadow:bool)->MeshHit{
-    var h=MeshHit(tmax,vec3f(0.,1.,0.),vec3f(0.),0.,true);
+    var h=MeshHit(tmax,vec3f(0.,1.,0.),vec3f(0.),0.,true,vec3f(0.));
     if f.mesh.y==0u{return h;}
     var q:ray_query;
     // A shadow ray weighs each candidate, as the walk does, to pass through
@@ -37,8 +37,16 @@ fn mesh_trace(o:vec3f,d:vec3f,tmin:f32,tmax:f32,limit:u32,shadow:bool)->MeshHit{
     let facing=dot(m*vec4f(d,0.),local)<0.;
     h.n=select(-unit,unit,facing);
     h.front=facing||t.hi.w>=1.;
-    let tint=traced_rows[hit.instance_index].lo;
+    let inst_row=traced_rows[hit.instance_index];
+    let tint=inst_row.lo;
     h.albedo=vec3f(fract(t.lo.w),fract(t.hi.w),t.reflectance.w)*tint.xyz;
     h.emission=floor(t.lo.w)/16.+tint.w;
+    let rich_base=bitcast<u32>(inst_row.hi.x);
+    if rich_base!=0u{
+        let m0=vec3f(m[0].x,m[1].x,m[2].x);
+        let m1=vec3f(m[0].y,m[1].y,m[2].y);
+        let m2=vec3f(m[0].z,m[1].z,m[2].z);
+        h=apply_rich_hit(h,traced_rows[rich_base+hit.primitive_index],hit.barycentrics.x,hit.barycentrics.y,facing,m0,m1,m2,tint.xyz);
+    }
     return h;
 }

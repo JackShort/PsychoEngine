@@ -2,9 +2,267 @@
 @group(0) @binding(7) var<storage,read_write> next_field:array<Probe>;
 @group(0) @binding(10) var<storage,read_write> updates:array<u32>;
 @group(0) @binding(32) var local_radiance:texture_storage_2d_array<rgba16float,write>;
+// GI-1.0 World-Space Spatial-Hash Radiance Cache (1 storage buffer at @binding(56):
+// probes web = 7/8 storage, probes+rays native = 8/8 storage, 100% WebGPU-portable).
+const PRC_WAYS:u32=16u;
+const PRC_MAX_LOD:u32=10u;
+const PRC_FIXED_SCALE:f32=1024.;
+const PRC_MAX_RAD:f32=64.;
+const PRC_MAX_SAMPLES:u32=32768u;
+struct ProbeRcCell{
+    key_lo:atomic<u32>,
+    key_hi:atomic<u32>,
+    accum_r:atomic<u32>,
+    accum_g:atomic<u32>,
+    accum_b:atomic<u32>,
+    accum_n:atomic<u32>,
+    rad_rg:u32,
+    rad_bh:u32,
+    last_frame:atomic<u32>,
+    cell_info:atomic<u32>,
+}
+struct ProbeRcBuf{
+    table_mask:u32,
+    min_cell_bits:u32,
+    lod_scale_bits:u32,
+    ema_alpha_bits:u32,
+    frame:u32,
+    evict_frames:u32,
+    flags:u32,
+    stat_active:atomic<u32>,
+    stat_evicted:atomic<u32>,
+    stat_hits:atomic<u32>,
+    stat_misses:atomic<u32>,
+    stat_inserts:atomic<u32>,
+    cells:array<ProbeRcCell>,
+}
+@group(0) @binding(56) var<storage,read_write> rc_buf:ProbeRcBuf;
+struct ProbeRcKey{bucket_hash:u32,key_lo:u32,key_hi:u32,normal_id:u32,lod:u32}
+struct ProbeRcQuery{rgb:vec3f,history:f32,valid:bool}
+fn prc_mix32(v_in:u32)->u32{
+    var x=v_in;
+    x=x^(x>>16u);
+    x=x*0x7feb352du;
+    x=x^(x>>15u);
+    x=x*0x846ca68bu;
+    x=x^(x>>16u);
+    return x;
+}
+fn prc_quantize_normal(n_in:vec3f)->u32{
+    let len2=dot(n_in,n_in);
+    if len2<1e-12{return 49u;}
+    let n=n_in*inverseSqrt(len2);
+    if n.z<-.96{return 49u;}
+    let inv_l1=1./max(abs(n.x)+abs(n.y)+abs(n.z),1e-12);
+    var p=n.xy*inv_l1;
+    if n.z<0.{
+        let sx=select(-1.,1.,p.x>=0.);
+        let sy=select(-1.,1.,p.y>=0.);
+        p=vec2f((1.-abs(p.y))*sx,(1.-abs(p.x))*sy);
+    }
+    let q=clamp(vec2i(round(p*3.))+vec2i(3,3),vec2i(0,0),vec2i(6,6));
+    return u32((q.y*7)+q.x);
+}
+fn prc_make_key(p:vec3f,n:vec3f,cam:vec3f,min_cell:f32,lod_scale:f32)->ProbeRcKey{
+    let dist_cam=length(p-cam);
+    let safe_min=max(min_cell,1e-4);
+    let raw=max(safe_min,dist_cam*max(lod_scale,0.));
+    let lod=min(u32(max(0.,ceil(log2(max(1.,raw/safe_min))))),PRC_MAX_LOD);
+    let sz=safe_min*exp2(f32(lod));
+    let c=vec3i(floor(p/sz));
+    let nid=prc_quantize_normal(n);
+    let ux=bitcast<u32>(c.x);
+    let uy=bitcast<u32>(c.y);
+    let uz=bitcast<u32>(c.z);
+    let nl=(nid&63u)|((lod&15u)<<6u);
+    let s0=prc_mix32(ux^0x9e3779b9u);
+    let s1=prc_mix32(uy^0x85ebca6bu);
+    let s2=prc_mix32(uz^0xc2b2ae35u);
+    let s3=prc_mix32(nl^0x27d4eb2fu);
+    let b_hash=prc_mix32(((s0*0x9e3779b1u)^(s1*0x85ebca77u))^((s2*0xc2b2ae3du)^s3));
+    let raw_lo=prc_mix32(((ux*0x27d4eb2du)^(uy*0x165667b1u))^((uz*0x9e3779b9u)^(s3*0x85ebca6bu)));
+    let key_lo=select(raw_lo,0xa5a55a5au,raw_lo==0u);
+    let raw_hi=prc_mix32((((uz*0x85ebca6bu)^(ux*0xc2b2ae35u))^((uy*0x27d4eb2fu)^(nl*0x165667b1u)))^0x517cc1b7u);
+    let key_hi=select(raw_hi,0x5a5aa5a5u,raw_hi==0u);
+    return ProbeRcKey(b_hash,key_lo,key_hi,nid,lod);
+}
+fn prc_query(p:vec3f,n:vec3f,cam:vec3f)->ProbeRcQuery{
+    if ((rc_buf.flags&1u)==0u)||(rc_buf.table_mask==0u){return ProbeRcQuery(vec3f(0.),0.,false);}
+    let key=prc_make_key(p,n,cam,bitcast<f32>(rc_buf.min_cell_bits),bitcast<f32>(rc_buf.lod_scale_bits));
+    let base=(key.bucket_hash&rc_buf.table_mask)*PRC_WAYS;
+    let frame_now=max(rc_buf.frame,f.counts.w+1u);
+    for(var w:u32=0u;w<PRC_WAYS;w=w+1u){
+        let slot=base+w;
+        if atomicLoad(&rc_buf.cells[slot].key_lo)==key.key_lo{
+            if atomicLoad(&rc_buf.cells[slot].key_hi)==key.key_hi{
+                atomicMax(&rc_buf.cells[slot].last_frame,frame_now);
+                let rg=unpack2x16float(rc_buf.cells[slot].rad_rg);
+                let bh=unpack2x16float(rc_buf.cells[slot].rad_bh);
+                if bh.y>0.{
+                    return ProbeRcQuery(max(vec3f(rg.x,rg.y,bh.x),vec3f(0.)),bh.y,true);
+                }
+                let an=atomicLoad(&rc_buf.cells[slot].accum_n);
+                if an>0u{
+                    let inv=1./(f32(an)*PRC_FIXED_SCALE);
+                    let fresh=vec3f(f32(atomicLoad(&rc_buf.cells[slot].accum_r)),f32(atomicLoad(&rc_buf.cells[slot].accum_g)),f32(atomicLoad(&rc_buf.cells[slot].accum_b)))*inv;
+                    return ProbeRcQuery(clamp(fresh,vec3f(0.),vec3f(PRC_MAX_RAD)),.5,true);
+                }
+            }
+        }
+    }
+    return ProbeRcQuery(vec3f(0.),0.,false);
+}
+fn prc_accum_slot(slot:u32,rad_clean:vec3f,frame_now:u32){
+    if atomicLoad(&rc_buf.cells[slot].accum_n)<PRC_MAX_SAMPLES{
+        atomicAdd(&rc_buf.cells[slot].accum_r,u32(round(rad_clean.x*PRC_FIXED_SCALE)));
+        atomicAdd(&rc_buf.cells[slot].accum_g,u32(round(rad_clean.y*PRC_FIXED_SCALE)));
+        atomicAdd(&rc_buf.cells[slot].accum_b,u32(round(rad_clean.z*PRC_FIXED_SCALE)));
+        atomicAdd(&rc_buf.cells[slot].accum_n,1u);
+    }
+    atomicMax(&rc_buf.cells[slot].last_frame,frame_now);
+}
+fn prc_accumulate(p:vec3f,n:vec3f,cam:vec3f,rad:vec3f){
+    if ((rc_buf.flags&1u)==0u)||(rc_buf.table_mask==0u){return;}
+    let sr=select(0.,clamp(rad.x,0.,PRC_MAX_RAD),(rad.x>=0.)&&(rad.x<=1e6));
+    let sg=select(0.,clamp(rad.y,0.,PRC_MAX_RAD),(rad.y>=0.)&&(rad.y<=1e6));
+    let sb=select(0.,clamp(rad.z,0.,PRC_MAX_RAD),(rad.z>=0.)&&(rad.z<=1e6));
+    let clean=vec3f(sr,sg,sb);
+    let key=prc_make_key(p,n,cam,bitcast<f32>(rc_buf.min_cell_bits),bitcast<f32>(rc_buf.lod_scale_bits));
+    let base=(key.bucket_hash&rc_buf.table_mask)*PRC_WAYS;
+    let frame_now=max(rc_buf.frame,f.counts.w+1u);
+    var first_empty:u32=PRC_WAYS;
+    for(var w:u32=0u;w<PRC_WAYS;w=w+1u){
+        let slot=base+w;
+        let lo=atomicLoad(&rc_buf.cells[slot].key_lo);
+        if lo==key.key_lo{
+            let hi=atomicLoad(&rc_buf.cells[slot].key_hi);
+            if hi==key.key_hi{prc_accum_slot(slot,clean,frame_now);return;}
+            if hi==0u{
+                let ch=atomicCompareExchangeWeak(&rc_buf.cells[slot].key_hi,0u,key.key_hi);
+                if ch.exchanged||(ch.old_value==key.key_hi){prc_accum_slot(slot,clean,frame_now);return;}
+            }
+        }else if (lo==0u)&&(first_empty==PRC_WAYS){
+            first_empty=w;
+        }
+    }
+    for(var w:u32=first_empty;w<PRC_WAYS;w=w+1u){
+        let slot=base+w;
+        let claim=atomicCompareExchangeWeak(&rc_buf.cells[slot].key_lo,0u,key.key_lo);
+        if claim.exchanged{
+            atomicStore(&rc_buf.cells[slot].key_hi,key.key_hi);
+            atomicStore(&rc_buf.cells[slot].cell_info,(key.lod&15u)|((key.normal_id&63u)<<4u));
+            prc_accum_slot(slot,clean,frame_now);
+            return;
+        }
+        if claim.old_value==key.key_lo{
+            let ch=atomicCompareExchangeWeak(&rc_buf.cells[slot].key_hi,0u,key.key_hi);
+            if ch.exchanged||(ch.old_value==key.key_hi){prc_accum_slot(slot,clean,frame_now);return;}
+        }
+    }
+}
+fn prc_clear_cell(slot:u32){
+    atomicStore(&rc_buf.cells[slot].key_lo,0u);
+    atomicStore(&rc_buf.cells[slot].key_hi,0u);
+    atomicStore(&rc_buf.cells[slot].accum_r,0u);
+    atomicStore(&rc_buf.cells[slot].accum_g,0u);
+    atomicStore(&rc_buf.cells[slot].accum_b,0u);
+    atomicStore(&rc_buf.cells[slot].accum_n,0u);
+    rc_buf.cells[slot].rad_rg=0u;
+    rc_buf.cells[slot].rad_bh=0u;
+    atomicStore(&rc_buf.cells[slot].last_frame,0u);
+    atomicStore(&rc_buf.cells[slot].cell_info,0u);
+}
+var<workgroup> prc_wg_occ:array<u32,64>;
+var<workgroup> prc_wg_lf:array<u32,64>;
+var<workgroup> prc_wg_key:array<u32,64>;
+@compute @workgroup_size(64) fn resolve_radiance_cache(
+    @builtin(global_invocation_id) gid:vec3u,
+    @builtin(local_invocation_index) local_idx:u32,
+){
+    let total=(rc_buf.table_mask+1u)*PRC_WAYS;
+    let slot=gid.x;
+    let frame_now=max(rc_buf.frame,f.counts.w+1u);
+    let max_age=max(rc_buf.evict_frames,1u);
+    let base_alpha=clamp(bitcast<f32>(rc_buf.ema_alpha_bits),.05,1.);
+    let do_clear=(f.settings.y!=0u)||(f.trace.w!=0u);
+    let fast_dyn=(rc_buf.flags&2u)!=0u;
+    var occ:u32=0u;
+    var lf_val:u32=0xffffffffu;
+    var key_val:u32=0xffffffffu;
+    if (slot<total)&&(rc_buf.table_mask!=0u){
+        if do_clear{
+            prc_clear_cell(slot);
+        }else{
+            let lo=atomicLoad(&rc_buf.cells[slot].key_lo);
+            if lo!=0u{
+                let n_samples=atomicLoad(&rc_buf.cells[slot].accum_n);
+                if n_samples>0u{
+                    let inv=1./(f32(n_samples)*PRC_FIXED_SCALE);
+                    let fresh=clamp(vec3f(f32(atomicLoad(&rc_buf.cells[slot].accum_r)),f32(atomicLoad(&rc_buf.cells[slot].accum_g)),f32(atomicLoad(&rc_buf.cells[slot].accum_b)))*inv,vec3f(0.),vec3f(PRC_MAX_RAD));
+                    let prev_rg=unpack2x16float(rc_buf.cells[slot].rad_rg);
+                    let prev_bh=unpack2x16float(rc_buf.cells[slot].rad_bh);
+                    let prev=max(vec3f(prev_rg.x,prev_rg.y,prev_bh.x),vec3f(0.));
+                    let prev_h=max(prev_bh.y,0.);
+                    let next_h=min(prev_h+1.,64.);
+                    var alpha=max(base_alpha,1./next_h);
+                    if fast_dyn&&(prev_h>.5){
+                        let l_p=luma(prev);
+                        let l_f=luma(fresh);
+                        let rel_l=abs(l_f-l_p)/max(max(l_p,l_f),.05);
+                        let rel_c=length(fresh-prev)/max(max(length(prev),length(fresh)),.05);
+                        let change=max(rel_l,rel_c);
+                        if change>.05{
+                            alpha=max(alpha,clamp(.45+(.40*smoothstep(.05,.55,change)),base_alpha,.85));
+                        }
+                    }
+                    let blended=select(fresh,mix(prev,fresh,alpha),prev_h>.5);
+                    rc_buf.cells[slot].rad_rg=pack2x16float(blended.xy);
+                    rc_buf.cells[slot].rad_bh=pack2x16float(vec2f(blended.z,next_h));
+                    atomicStore(&rc_buf.cells[slot].accum_r,0u);
+                    atomicStore(&rc_buf.cells[slot].accum_g,0u);
+                    atomicStore(&rc_buf.cells[slot].accum_b,0u);
+                    atomicStore(&rc_buf.cells[slot].accum_n,0u);
+                    atomicMax(&rc_buf.cells[slot].last_frame,frame_now);
+                }
+                let lf=atomicLoad(&rc_buf.cells[slot].last_frame);
+                let age=select(0u,frame_now-lf,frame_now>=lf);
+                if age>max_age{
+                    prc_clear_cell(slot);
+                }else{
+                    occ=1u;
+                    lf_val=lf;
+                    key_val=lo;
+                }
+            }
+        }
+    }
+    prc_wg_occ[local_idx]=occ;
+    prc_wg_lf[local_idx]=lf_val;
+    prc_wg_key[local_idx]=key_val;
+    workgroupBarrier();
+    if ((local_idx&15u)==0u)&&(slot<total)&&(rc_buf.table_mask!=0u)&&!do_clear{
+        var occ_sum:u32=0u;
+        var lru_way:u32=PRC_WAYS;
+        var lru_frame:u32=0xffffffffu;
+        var lru_key:u32=0xffffffffu;
+        for(var w:u32=0u;w<PRC_WAYS;w=w+1u){
+            let lane=local_idx+w;
+            let o=prc_wg_occ[lane];
+            occ_sum=occ_sum+o;
+            if o!=0u{
+                let lf_w=prc_wg_lf[lane];
+                let k_w=prc_wg_key[lane];
+                if (lf_w<lru_frame)||((lf_w==lru_frame)&&(k_w<lru_key)){lru_frame=lf_w;lru_key=k_w;lru_way=w;}
+            }
+        }
+        if (occ_sum>=15u)&&(lru_way<PRC_WAYS){
+            prc_clear_cell(slot+lru_way);
+        }
+    }
+}
 // `inside` marks a ray that met the back of a closed traced surface and
 // `mesh` any traced triangle hit.
-struct Hit{d:f32,n:vec3f,albedo:vec3f,emission:f32,inside:bool,mesh:bool,leafy:bool}
+struct Hit{d:f32,n:vec3f,albedo:vec3f,emission:f32,inside:bool,mesh:bool,leafy:bool,emissive_rgb:vec3f}
 // The box around a part of a rigged model has a negative red. Its whole number
 // stands for the model (BoxProxy::envelope). That around leaves has a negative green.
 fn box_model(node:OESceneNode)->f32{return max(0.,floor(-node.reflectance.x));}
@@ -20,7 +278,7 @@ fn box_ground(node:OESceneNode)->bool{return select(node.hi.w>1.&&fract(node.hi.
 // a valley meets the far hill rather than the sky.
 // `model` is the rigged model whose box holds the origin, or zero.
 fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
-    var h=Hit(range,vec3f(0.,1.,0.),vec3f(0.),0.,false,false,false);
+    var h=Hit(range,vec3f(0.,1.,0.),vec3f(0.),0.,false,false,false,vec3f(0.));
     // Traced models replace the boxes that stand for them, which keep
     // a negative emission.
     let traced=mesh_enabled(MESH_PROBES);
@@ -72,7 +330,7 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
         // Ground may be a mesh too, so traced surfaces count as far as the ground.
         let end=select(h.d,far,h.d>=range);
         let m=mesh_trace(o,d,.009,end,f.mesh.w,false);
-        if m.t<end{h=Hit(max(.001,m.t),m.n,m.albedo,m.emission,!m.front,true,false);far=h.d;}
+        if m.t<end{h=Hit(max(.001,m.t),m.n,m.albedo,m.emission,!m.front,true,false,m.emissive_rgb);far=h.d;}
     }
     // No object lies in range: the ground beyond, or nothing.
     h.d=max(h.d,far);
@@ -297,13 +555,25 @@ fn ray_color(o:vec3f,d:vec3f,h:Hit,max_dist:f32)->vec3f{
     if f.settings.w!=1u&&f.counts.w>0u{
         // A mesh hit can lie a wall's width from probes on the far side, so
         // it reads the visibility-weighted field rather than the nearest probe.
-        var field=vec3f(0.);
-        if h.mesh{field=indirect(p+h.n*.05,h.n);}else{field=bounce(p,h.n);}
+        var ddgi_field=vec3f(0.);
+        if h.mesh{ddgi_field=indirect(p+h.n*.05,h.n);}else{ddgi_field=bounce(p,h.n);}
         // The sky and the ground shine on both sides, too.
-        if h.leafy{field=(field*.64+bounce(p,-h.n)*.36)*vec3f(1.52,1.56,1.43);}
-        incident+=min(vec3f(3.1),field);
+        if h.leafy{ddgi_field=(ddgi_field*.64+bounce(p,-h.n)*.36)*vec3f(1.52,1.56,1.43);}
+        incident+=min(vec3f(3.1),ddgi_field);
     }
-    return min(vec3f(16.),incident*min(h.albedo,vec3f(.88))+h.albedo*h.emission);
+    let fresh=min(vec3f(16.),incident*min(h.albedo,vec3f(.88))+h.albedo*h.emission+h.emissive_rgb);
+    if !h.leafy{
+        let cached=prc_query(p,h.n,f.eye.xyz);
+        prc_accumulate(p,h.n,f.eye.xyz,fresh);
+        if cached.valid&&(cached.history>=1.5){
+            let l_f=luma(fresh);
+            let l_c=luma(cached.rgb);
+            let rel=abs(l_f-l_c)/max(max(l_f,l_c),.05);
+            let w_cache=select(.35*(1.-smoothstep(.25,.75,rel)),0.,f.trace.w!=0u);
+            return mix(fresh,cached.rgb,w_cache);
+        }
+    }
+    return fresh;
 }
 // The ray of one texel of a local reflection. Every texel is independent.
 // `update_probes` traces it like a probe's: the previous diffuse field, current

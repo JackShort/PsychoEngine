@@ -251,6 +251,35 @@ pub fn lay_out_rays(mesh: TraceMesh, slots: u32) -> RayLayout {
     RayLayout { rows, corners, firsts }
 }
 
+/// Same as `lay_out_rays` with optional per-model `RichHitRow` shading rows packed behind the
+/// triangle rows and referenced via `traced_rows[instance_index].hi.x` (`trace_native.wgsl`).
+/// Keeps `lay_out_rays` 100% bit-exact when no rich hit shading table is attached.
+pub fn lay_out_rays_rich(mesh: TraceMesh, slots: u32, model_rich: [Vec<art.RichHitRow>]) -> RayLayout {
+    let base_layout = lay_out_rays(mesh, slots)
+    let rich_firsts = Vec.filled<u32>(mesh.shapes.len(), 0u32)
+    for s in 0u64..mesh.shapes.len() {
+        let expected_tris = (base_layout.firsts[s + 1u64] - base_layout.firsts[s]).to_u64()
+        if s < model_rich.len() && model_rich[s].len() == expected_tris && expected_tris > 0u64 {
+            rich_firsts[s] = base_layout.rows.len().to_u32()
+            for k in 0u64..expected_tris {
+                base_layout.rows.push(art.rich_row_to_ray_row(model_rich[s][k]))
+            }
+        }
+    }
+    // Stamp each active placement row's unused `hi[0]` with its model's rich-row base index.
+    let inst_idx = 0u64
+    for p in mesh.placed {
+        if !p.active { continue }
+        if inst_idx >= slots.to_u64() { break }
+        let m_idx = p.model.to_u64()
+        if m_idx < rich_firsts.len() && rich_firsts[m_idx] != 0u32 {
+            base_layout.rows[inst_idx].hi[0u64] = std.f32.from_bits(rich_firsts[m_idx])
+        }
+        inst_idx += 1u64
+    }
+    base_layout
+}
+
 /// What a build reads and the structures do not keep.
 priv struct StagedRays { corners: Option<pe_gpu_abi.Buffer>, rows: pe_gpu_abi.Buffer }
 
@@ -303,6 +332,51 @@ pub fn RayScene.new(mut k: Keeper, rows: u64, most: u32, mesh: TraceMesh) -> Ray
         bytes: buffer.size, reason: .None, failed: .None, fail_on_purpose: false
     }
     s.install(mut k, mesh)
+    s
+}
+
+/// Like `RayScene.new`, additionally packing optional per-model `RichHitRow` shading payloads
+/// behind triangle rows in `s.rows` for textured/smooth-normal hardware ray-query hits.
+pub fn RayScene.new_rich(mut k: Keeper, rows: u64, most: u32, mesh: TraceMesh, model_rich: [Vec<art.RichHitRow>]) -> RayScene fails { KeepError, pe_gpu_abi.AbiError } {
+    let extra = 0u64
+    for i in 0u64..model_rich.len() { extra += model_rich[i].len() }
+    let slots = ray_slots(rows, most)
+    let size = (slots.to_u64() + std.num.max(rows, 1u64) + extra) * art.RAY_ROW_BYTES
+    let buffer = k.buffer(.Geometry, "traced triangles rich", size, gpu.BUF_STORAGE)?
+    let tlas = k.dev.create_tlas(pe_gpu_abi.TREE_FAST_TRACE, slots)?
+    let s = RayScene {
+        tlas, slots, rows: buffer, blas: [], firsts: [], replaced: [], fits: false, staged: .None, waits: false, moved: false
+        places: [], passing: [], model_builds: 0u64, tree_builds: 0u64, models: 0u64, instances: 0u64, triangles: 0u64
+        bytes: buffer.size, reason: .None, failed: .None, fail_on_purpose: false
+    }
+    let of = lay_out_rays_rich(mesh, s.slots, model_rich)
+    let triangles = of.corners.len()
+    let n = of.rows.len()
+    s.fits = mesh.placed.len() <= s.slots.to_u64() && n * art.RAY_ROW_BYTES <= s.rows.size && n < 1u64 << 24u64
+    if s.fits {
+        for i in 0u64..mesh.shapes.len() {
+            let vertices = (of.firsts[i + 1u64] - of.firsts[i]) * 3u32
+            let part: [pe_gpu_abi.TreePart; 1] = [pe_gpu_abi.TreePart { vertex_format: pe_gpu_abi.ATTR_FLOAT32X3, vertices, indices: 0u32, opaque: true }]
+            s.blas.push(k.dev.create_blas(pe_gpu_abi.TREE_FAST_TRACE, part)?)
+        }
+        let staged_rows = k.filled(.Geometry, "traced triangles rich staged", gpu.BUF_COPY_SRC, std.pod.vec_as_bytes<art.RayRow>(of.rows))?
+        s.staged = .Some(StagedRays { corners: .None, rows: staged_rows })
+        if triangles > 0u64 {
+            let corners = k.filled(.Geometry, "traced vertices rich", gpu.BUF_BLAS_INPUT, std.pod.vec_as_bytes<RayCorners>(of.corners))?
+            s.staged = .Some(StagedRays { corners: .Some(corners), rows: staged_rows })
+        }
+    }
+    s.firsts = of.firsts
+    s.pack(mesh)
+    // Preserve stamped rich-row base indices in `s.passing`
+    for i in 0u64..s.passing.len() {
+        if i < of.rows.len() { s.passing[i].hi[0u64] = of.rows[i].hi[0u64] }
+    }
+    s.models = s.blas.len()
+    s.triangles = if s.fits { triangles } else { 0u64 }
+    s.waits = true
+    s.moved = false
+    s.passing_mirror.invalidate()
     s
 }
 

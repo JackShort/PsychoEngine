@@ -14,6 +14,262 @@
 @group(1) @binding(8) var velocity:texture_2d<f32>;
 @group(1) @binding(9) var earlier:texture_2d<f32>;
 @group(1) @binding(10) var smooth_filter:sampler;
+// GI-1.0 World-Space Spatial-Hash Radiance Cache for off-screen glossy multi-bounce
+// (5/8 storage buffers in glossy_trace, 0 in glossy_filter/settle/apply, 100% portable).
+const GRC_WAYS:u32=16u;
+const GRC_MAX_LOD:u32=10u;
+const GRC_FIXED_SCALE:f32=1024.;
+const GRC_MAX_RAD:f32=64.;
+const GRC_MAX_SAMPLES:u32=32768u;
+struct GlossyRcCell{
+    key_lo:atomic<u32>,
+    key_hi:atomic<u32>,
+    accum_r:atomic<u32>,
+    accum_g:atomic<u32>,
+    accum_b:atomic<u32>,
+    accum_n:atomic<u32>,
+    rad_rg:u32,
+    rad_bh:u32,
+    last_frame:atomic<u32>,
+    cell_info:atomic<u32>,
+}
+struct GlossyRcBuf{
+    table_mask:u32,
+    min_cell_bits:u32,
+    lod_scale_bits:u32,
+    ema_alpha_bits:u32,
+    frame:u32,
+    evict_frames:u32,
+    flags:u32,
+    stat_active:atomic<u32>,
+    stat_evicted:atomic<u32>,
+    stat_hits:atomic<u32>,
+    stat_misses:atomic<u32>,
+    stat_inserts:atomic<u32>,
+    cells:array<GlossyRcCell>,
+}
+@group(1) @binding(11) var<storage,read_write> glossy_rc:GlossyRcBuf;
+struct GlossyRcKey{bucket_hash:u32,key_lo:u32,key_hi:u32,normal_id:u32,lod:u32}
+struct GlossyRcQuery{rgb:vec3f,history:f32,valid:bool}
+fn grc_mix32(v_in:u32)->u32{
+    var x=v_in;
+    x=x^(x>>16u);
+    x=x*0x7feb352du;
+    x=x^(x>>15u);
+    x=x*0x846ca68bu;
+    x=x^(x>>16u);
+    return x;
+}
+fn grc_quantize_normal(n_in:vec3f)->u32{
+    let len2=dot(n_in,n_in);
+    if len2<1e-12{return 49u;}
+    let n=n_in*inverseSqrt(len2);
+    if n.z<-.96{return 49u;}
+    let inv_l1=1./max(abs(n.x)+abs(n.y)+abs(n.z),1e-12);
+    var p=n.xy*inv_l1;
+    if n.z<0.{
+        let sx=select(-1.,1.,p.x>=0.);
+        let sy=select(-1.,1.,p.y>=0.);
+        p=vec2f((1.-abs(p.y))*sx,(1.-abs(p.x))*sy);
+    }
+    let q=clamp(vec2i(round(p*3.))+vec2i(3,3),vec2i(0,0),vec2i(6,6));
+    return u32((q.y*7)+q.x);
+}
+fn grc_make_key(p:vec3f,n:vec3f,cam:vec3f,min_cell:f32,lod_scale:f32)->GlossyRcKey{
+    let dist_cam=length(p-cam);
+    let safe_min=max(min_cell,1e-4);
+    let raw=max(safe_min,dist_cam*max(lod_scale,0.));
+    let lod=min(u32(max(0.,ceil(log2(max(1.,raw/safe_min))))),GRC_MAX_LOD);
+    let sz=safe_min*exp2(f32(lod));
+    let c=vec3i(floor(p/sz));
+    let nid=grc_quantize_normal(n);
+    let ux=bitcast<u32>(c.x);
+    let uy=bitcast<u32>(c.y);
+    let uz=bitcast<u32>(c.z);
+    let nl=(nid&63u)|((lod&15u)<<6u);
+    let s0=grc_mix32(ux^0x9e3779b9u);
+    let s1=grc_mix32(uy^0x85ebca6bu);
+    let s2=grc_mix32(uz^0xc2b2ae35u);
+    let s3=grc_mix32(nl^0x27d4eb2fu);
+    let b_hash=grc_mix32(((s0*0x9e3779b1u)^(s1*0x85ebca77u))^((s2*0xc2b2ae3du)^s3));
+    let raw_lo=grc_mix32(((ux*0x27d4eb2du)^(uy*0x165667b1u))^((uz*0x9e3779b9u)^(s3*0x85ebca6bu)));
+    let key_lo=select(raw_lo,0xa5a55a5au,raw_lo==0u);
+    let raw_hi=grc_mix32((((uz*0x85ebca6bu)^(ux*0xc2b2ae35u))^((uy*0x27d4eb2fu)^(nl*0x165667b1u)))^0x517cc1b7u);
+    let key_hi=select(raw_hi,0x5a5aa5a5u,raw_hi==0u);
+    return GlossyRcKey(b_hash,key_lo,key_hi,nid,lod);
+}
+fn grc_query(p:vec3f,n:vec3f,cam:vec3f)->GlossyRcQuery{
+    if ((glossy_rc.flags&1u)==0u)||(glossy_rc.table_mask==0u){return GlossyRcQuery(vec3f(0.),0.,false);}
+    let key=grc_make_key(p,n,cam,bitcast<f32>(glossy_rc.min_cell_bits),bitcast<f32>(glossy_rc.lod_scale_bits));
+    let base=(key.bucket_hash&glossy_rc.table_mask)*GRC_WAYS;
+    let frame_now=max(glossy_rc.frame,f.counts.w+1u);
+    for(var w:u32=0u;w<GRC_WAYS;w=w+1u){
+        let slot=base+w;
+        if atomicLoad(&glossy_rc.cells[slot].key_lo)==key.key_lo{
+            if atomicLoad(&glossy_rc.cells[slot].key_hi)==key.key_hi{
+                atomicMax(&glossy_rc.cells[slot].last_frame,frame_now);
+                let rg=unpack2x16float(glossy_rc.cells[slot].rad_rg);
+                let bh=unpack2x16float(glossy_rc.cells[slot].rad_bh);
+                if bh.y>0.{return GlossyRcQuery(max(vec3f(rg.x,rg.y,bh.x),vec3f(0.)),bh.y,true);}
+                let an=atomicLoad(&glossy_rc.cells[slot].accum_n);
+                if an>0u{
+                    let inv=1./(f32(an)*GRC_FIXED_SCALE);
+                    let fresh=vec3f(f32(atomicLoad(&glossy_rc.cells[slot].accum_r)),f32(atomicLoad(&glossy_rc.cells[slot].accum_g)),f32(atomicLoad(&glossy_rc.cells[slot].accum_b)))*inv;
+                    return GlossyRcQuery(clamp(fresh,vec3f(0.),vec3f(GRC_MAX_RAD)),.5,true);
+                }
+            }
+        }
+    }
+    return GlossyRcQuery(vec3f(0.),0.,false);
+}
+fn grc_accum_slot(slot:u32,rad_clean:vec3f,frame_now:u32){
+    if atomicLoad(&glossy_rc.cells[slot].accum_n)<GRC_MAX_SAMPLES{
+        atomicAdd(&glossy_rc.cells[slot].accum_r,u32(round(rad_clean.x*GRC_FIXED_SCALE)));
+        atomicAdd(&glossy_rc.cells[slot].accum_g,u32(round(rad_clean.y*GRC_FIXED_SCALE)));
+        atomicAdd(&glossy_rc.cells[slot].accum_b,u32(round(rad_clean.z*GRC_FIXED_SCALE)));
+        atomicAdd(&glossy_rc.cells[slot].accum_n,1u);
+    }
+    atomicMax(&glossy_rc.cells[slot].last_frame,frame_now);
+}
+fn grc_accumulate(p:vec3f,n:vec3f,cam:vec3f,rad:vec3f){
+    if ((glossy_rc.flags&1u)==0u)||(glossy_rc.table_mask==0u){return;}
+    let sr=select(0.,clamp(rad.x,0.,GRC_MAX_RAD),(rad.x>=0.)&&(rad.x<=1e6));
+    let sg=select(0.,clamp(rad.y,0.,GRC_MAX_RAD),(rad.y>=0.)&&(rad.y<=1e6));
+    let sb=select(0.,clamp(rad.z,0.,GRC_MAX_RAD),(rad.z>=0.)&&(rad.z<=1e6));
+    let clean=vec3f(sr,sg,sb);
+    let key=grc_make_key(p,n,cam,bitcast<f32>(glossy_rc.min_cell_bits),bitcast<f32>(glossy_rc.lod_scale_bits));
+    let base=(key.bucket_hash&glossy_rc.table_mask)*GRC_WAYS;
+    let frame_now=max(glossy_rc.frame,f.counts.w+1u);
+    var first_empty:u32=GRC_WAYS;
+    for(var w:u32=0u;w<GRC_WAYS;w=w+1u){
+        let slot=base+w;
+        let lo=atomicLoad(&glossy_rc.cells[slot].key_lo);
+        if lo==key.key_lo{
+            let hi=atomicLoad(&glossy_rc.cells[slot].key_hi);
+            if hi==key.key_hi{grc_accum_slot(slot,clean,frame_now);return;}
+            if hi==0u{
+                let ch=atomicCompareExchangeWeak(&glossy_rc.cells[slot].key_hi,0u,key.key_hi);
+                if ch.exchanged||(ch.old_value==key.key_hi){grc_accum_slot(slot,clean,frame_now);return;}
+            }
+        }else if (lo==0u)&&(first_empty==GRC_WAYS){
+            first_empty=w;
+        }
+    }
+    for(var w:u32=first_empty;w<GRC_WAYS;w=w+1u){
+        let slot=base+w;
+        let claim=atomicCompareExchangeWeak(&glossy_rc.cells[slot].key_lo,0u,key.key_lo);
+        if claim.exchanged{
+            atomicStore(&glossy_rc.cells[slot].key_hi,key.key_hi);
+            atomicStore(&glossy_rc.cells[slot].cell_info,(key.lod&15u)|((key.normal_id&63u)<<4u));
+            grc_accum_slot(slot,clean,frame_now);
+            return;
+        }
+        if claim.old_value==key.key_lo{
+            let ch=atomicCompareExchangeWeak(&glossy_rc.cells[slot].key_hi,0u,key.key_hi);
+            if ch.exchanged||(ch.old_value==key.key_hi){grc_accum_slot(slot,clean,frame_now);return;}
+        }
+    }
+}
+fn grc_clear_cell(slot:u32){
+    atomicStore(&glossy_rc.cells[slot].key_lo,0u);
+    atomicStore(&glossy_rc.cells[slot].key_hi,0u);
+    atomicStore(&glossy_rc.cells[slot].accum_r,0u);
+    atomicStore(&glossy_rc.cells[slot].accum_g,0u);
+    atomicStore(&glossy_rc.cells[slot].accum_b,0u);
+    atomicStore(&glossy_rc.cells[slot].accum_n,0u);
+    glossy_rc.cells[slot].rad_rg=0u;
+    glossy_rc.cells[slot].rad_bh=0u;
+    atomicStore(&glossy_rc.cells[slot].last_frame,0u);
+    atomicStore(&glossy_rc.cells[slot].cell_info,0u);
+}
+var<workgroup> grc_wg_occ:array<u32,64>;
+var<workgroup> grc_wg_lf:array<u32,64>;
+var<workgroup> grc_wg_key:array<u32,64>;
+@compute @workgroup_size(64) fn glossy_rc_resolve(
+    @builtin(global_invocation_id) gid:vec3u,
+    @builtin(local_invocation_index) local_idx:u32,
+){
+    let total=(glossy_rc.table_mask+1u)*GRC_WAYS;
+    let slot=gid.x;
+    let frame_now=max(glossy_rc.frame,f.counts.w+1u);
+    let max_age=max(glossy_rc.evict_frames,1u);
+    let base_alpha=clamp(bitcast<f32>(glossy_rc.ema_alpha_bits),.05,1.);
+    let do_clear=(f.settings.y!=0u)||(f.trace.w!=0u);
+    let fast_dyn=(glossy_rc.flags&2u)!=0u;
+    var occ:u32=0u;
+    var lf_val:u32=0xffffffffu;
+    var key_val:u32=0xffffffffu;
+    if (slot<total)&&(glossy_rc.table_mask!=0u){
+        if do_clear{
+            grc_clear_cell(slot);
+        }else{
+            let lo=atomicLoad(&glossy_rc.cells[slot].key_lo);
+            if lo!=0u{
+                let n_samples=atomicLoad(&glossy_rc.cells[slot].accum_n);
+                if n_samples>0u{
+                    let inv=1./(f32(n_samples)*GRC_FIXED_SCALE);
+                    let fresh=clamp(vec3f(f32(atomicLoad(&glossy_rc.cells[slot].accum_r)),f32(atomicLoad(&glossy_rc.cells[slot].accum_g)),f32(atomicLoad(&glossy_rc.cells[slot].accum_b)))*inv,vec3f(0.),vec3f(GRC_MAX_RAD));
+                    let prev_rg=unpack2x16float(glossy_rc.cells[slot].rad_rg);
+                    let prev_bh=unpack2x16float(glossy_rc.cells[slot].rad_bh);
+                    let prev=max(vec3f(prev_rg.x,prev_rg.y,prev_bh.x),vec3f(0.));
+                    let prev_h=max(prev_bh.y,0.);
+                    let next_h=min(prev_h+1.,64.);
+                    var alpha=max(base_alpha,1./next_h);
+                    if fast_dyn&&(prev_h>.5){
+                        let l_p=luma(prev);
+                        let l_f=luma(fresh);
+                        let rel_l=abs(l_f-l_p)/max(max(l_p,l_f),.05);
+                        let rel_c=length(fresh-prev)/max(max(length(prev),length(fresh)),.05);
+                        let change=max(rel_l,rel_c);
+                        if change>.05{
+                            alpha=max(alpha,clamp(.45+(.40*smoothstep(.05,.55,change)),base_alpha,.85));
+                        }
+                    }
+                    let blended=select(fresh,mix(prev,fresh,alpha),prev_h>.5);
+                    glossy_rc.cells[slot].rad_rg=pack2x16float(blended.xy);
+                    glossy_rc.cells[slot].rad_bh=pack2x16float(vec2f(blended.z,next_h));
+                    atomicStore(&glossy_rc.cells[slot].accum_r,0u);
+                    atomicStore(&glossy_rc.cells[slot].accum_g,0u);
+                    atomicStore(&glossy_rc.cells[slot].accum_b,0u);
+                    atomicStore(&glossy_rc.cells[slot].accum_n,0u);
+                    atomicMax(&glossy_rc.cells[slot].last_frame,frame_now);
+                }
+                let lf=atomicLoad(&glossy_rc.cells[slot].last_frame);
+                let age=select(0u,frame_now-lf,frame_now>=lf);
+                if age>max_age{
+                    grc_clear_cell(slot);
+                }else{
+                    occ=1u;
+                    lf_val=lf;
+                    key_val=lo;
+                }
+            }
+        }
+    }
+    grc_wg_occ[local_idx]=occ;
+    grc_wg_lf[local_idx]=lf_val;
+    grc_wg_key[local_idx]=key_val;
+    workgroupBarrier();
+    if ((local_idx&15u)==0u)&&(slot<total)&&(glossy_rc.table_mask!=0u)&&!do_clear{
+        var occ_sum:u32=0u;
+        var lru_way:u32=GRC_WAYS;
+        var lru_frame:u32=0xffffffffu;
+        var lru_key:u32=0xffffffffu;
+        for(var w:u32=0u;w<GRC_WAYS;w=w+1u){
+            let lane=local_idx+w;
+            let o=grc_wg_occ[lane];
+            occ_sum=occ_sum+o;
+            if o!=0u{
+                let lf_w=grc_wg_lf[lane];
+                let k_w=grc_wg_key[lane];
+                if (lf_w<lru_frame)||((lf_w==lru_frame)&&(k_w<lru_key)){lru_frame=lf_w;lru_key=k_w;lru_way=w;}
+            }
+        }
+        if (occ_sum>=15u)&&(lru_way<GRC_WAYS){
+            grc_clear_cell(slot+lru_way);
+        }
+    }
+}
 
 // Roughness from which the pass's share starts to give way to the probes.
 // It is gone where forward rays end too, f.mesh_reach.z.
@@ -165,12 +421,25 @@ fn glossy_trace(@builtin(global_invocation_id) id:vec3u){
     let reach=f.mesh_reach.x;
     if screen.sure<.95&&mesh_enabled(MESH_REFLECTIONS){
         let left=1.-screen.sure;
-        let met=mirrored(p+ground*.03,way,reach);
-        rgb+=met.rgb*left;
-        cover+=met.share*left;
-        if screen.sure<.5{t=min(met.t,reach);}
+        let mh=mirrored_hit(p+ground*.03,way,reach);
+        var met_rgb=vec3f(0.);
+        if mh.front&&(mh.share>0.){
+            let cached=grc_query(mh.p,mh.n,f.eye.xyz);
+            let refresh=(((f.counts.w+(u32(half.x)*7u)+(u32(half.y)*13u))&3u)==0u);
+            if cached.valid&&!refresh{
+                met_rgb=max(cached.rgb,mh.emissive_rgb)*mh.share;
+            }else{
+                let fresh=mesh_radiance_rich(mh.p,mh.n,mh.albedo,mh.emission,mh.emissive_rgb);
+                grc_accumulate(mh.p,mh.n,f.eye.xyz,fresh);
+                let out_rad=select(fresh,mix(cached.rgb,fresh,.5),cached.valid);
+                met_rgb=out_rad*mh.share;
+            }
+        }
+        rgb+=met_rgb*left;
+        cover+=mh.share*left;
+        if screen.sure<.5{t=min(mh.t,reach);}
         // Box probes have a picture of what lies past that.
-        let past=left*(1.-met.share)*(1.-boxes_cover(p));
+        let past=left*(1.-mh.share)*(1.-boxes_cover(p));
         if past>0.{
             let held=specular_at(px);
             rgb+=open_light(way,0.,held.light/max(held.weight,vec3f(.004)))*past;

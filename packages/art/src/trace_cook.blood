@@ -334,6 +334,325 @@ pub fn cook_coarse_boxes(proxies: [BoxProxy]) -> CoarseBoxTree {
 }
 
 // ---------------------------------------------------------------------------
+// Per-Triangle Rich Hit Shading, Smooth Barycentric Normals & 2x2 Micro-Cards
+// ---------------------------------------------------------------------------
+// Packs per-vertex albedo/emissive weights, 3x 32-bit octahedral smooth normals,
+// full HDR RGB9E5 emissive color, and a 2x2 UV-baked micro-card into one exact
+// 48-byte `RichHitRow` matching `OESceneNode` / `RayRow` (bit-exact with
+// `trace_walk.wgsl::apply_rich_hit` and `trace_native.wgsl::apply_rich_hit`).
+
+pub const RICH_HIT_FLAG_SMOOTH_NORMALS: u32 = 1u32
+pub const RICH_HIT_FLAG_VERTEX_ALBEDO: u32  = 2u32
+pub const RICH_HIT_FLAG_MICRO_CARD: u32     = 4u32
+pub const RICH_HIT_FLAG_EMISSIVE_RGB: u32   = 8u32
+pub const RICH_HIT_ROW_BYTES: u64           = 48u64
+
+/// Compact 48-byte per-triangle rich hit shading payload (12 x u32 = 1 `OESceneNode` row).
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct RichHitRow {
+    pub words: [u32; 12]
+}
+
+pub fn RichHitRow.zero() -> RichHitRow {
+    RichHitRow { words: [0u32; 12] }
+}
+
+/// Evaluated rich surface hit (smooth normal, textured/interpolated albedo, HDR emissive).
+@derive(Copy, Eq, Show)
+pub struct RichHitSample {
+    pub normal: pe_math.Vec3
+    pub albedo: pe_math.Vec3
+    pub emissive_rgb: pe_math.Vec3
+    pub emission: f32
+}
+
+/// Pack linear RGB [0, 1] (sqrt perceptual) + weight [0, 1] into 32-bit UNORM4x8.
+@inline @deterministic
+pub fn pack_rich_rgb_e(rgb: pe_math.Vec3, emit_w: f32) -> u32 {
+    let r = art_round_nonneg_f32(std.f32.sqrt(art_clamp_f32(rgb.x, 0.0f32, 1.0f32)) * 255.0f32).to_u32()
+    let g = art_round_nonneg_f32(std.f32.sqrt(art_clamp_f32(rgb.y, 0.0f32, 1.0f32)) * 255.0f32).to_u32()
+    let b = art_round_nonneg_f32(std.f32.sqrt(art_clamp_f32(rgb.z, 0.0f32, 1.0f32)) * 255.0f32).to_u32()
+    let a = art_round_nonneg_f32(art_clamp_f32(emit_w, 0.0f32, 1.0f32) * 255.0f32).to_u32()
+    (r & 255u32) | ((g & 255u32) << 8u32) | ((b & 255u32) << 16u32) | ((a & 255u32) << 24u32)
+}
+
+/// Unpack UNORM4x8 perceptual-sqrt RGB + emissive weight (exact WGSL `unpack_rich_rgb_e` parity).
+@inline @deterministic
+pub fn unpack_rich_rgb_e(w: u32) -> (pe_math.Vec3, f32) {
+    let r = (w & 255u32).to_f32() * (1.0f32 / 255.0f32)
+    let g = ((w >> 8u32) & 255u32).to_f32() * (1.0f32 / 255.0f32)
+    let b = ((w >> 16u32) & 255u32).to_f32() * (1.0f32 / 255.0f32)
+    let a = ((w >> 24u32) & 255u32).to_f32() * (1.0f32 / 255.0f32)
+    (pe_math.Vec3.new(r * r, g * g, b * b), a)
+}
+
+/// Pack unit normal into 32-bit octahedral SNORM2x16 (exact WGSL `pack2x16snorm(oct_encode(n))` parity).
+@inline @deterministic
+pub fn pack_rich_oct32(n_in: pe_math.Vec3) -> u32 {
+    let len2 = n_in.dot(n_in)
+    let n = if len2 > 1e-12f32 { n_in.scale(1.0f32 / std.f32.sqrt(len2)) } else { pe_math.Vec3.unit_y() }
+    let inv_l1 = 1.0f32 / pe_math.f32_max(std.f32.abs(n.x) + std.f32.abs(n.y) + std.f32.abs(n.z), 1e-12f32)
+    let px = n.x * inv_l1
+    let py = n.y * inv_l1
+    if n.z < 0.0f32 {
+        let sx = if px >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let sy = if py >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let fx = (1.0f32 - std.f32.abs(py)) * sx
+        let fy = (1.0f32 - std.f32.abs(px)) * sy
+        px = fx
+        py = fy
+    }
+    let qx = clamp_i32(art_round_f32(art_clamp_f32(px, -1.0f32, 1.0f32) * 32767.0f32).to_i32(), -32767i32, 32767i32)
+    let qy = clamp_i32(art_round_f32(art_clamp_f32(py, -1.0f32, 1.0f32) * 32767.0f32).to_i32(), -32767i32, 32767i32)
+    (qx.to_u32() & 0xffffu32) | ((qy.to_u32() & 0xffffu32) << 16u32)
+}
+
+/// Unpack 32-bit octahedral SNORM2x16 normal (exact WGSL `vis_oct_decode(unpack2x16snorm(w))` parity).
+@inline @deterministic
+pub fn unpack_rich_oct32(w: u32) -> pe_math.Vec3 {
+    let lx = ((w & 0xffffu32) << 16u32).to_i32() >> 16i32
+    let ly = (w & 0xffff_0000u32).to_i32() >> 16i32
+    let ex = art_clamp_f32(lx.to_f32() * (1.0f32 / 32767.0f32), -1.0f32, 1.0f32)
+    let ey = art_clamp_f32(ly.to_f32() * (1.0f32 / 32767.0f32), -1.0f32, 1.0f32)
+    let vz = 1.0f32 - std.f32.abs(ex) - std.f32.abs(ey)
+    let vx = ex
+    let vy = ey
+    if vz < 0.0f32 {
+        let sx = if vx >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let sy = if vy >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let fx = (1.0f32 - std.f32.abs(vy)) * sx
+        let fy = (1.0f32 - std.f32.abs(vx)) * sy
+        vx = fx
+        vy = fy
+    }
+    let v = pe_math.Vec3.new(vx, vy, vz)
+    let l2 = v.dot(v)
+    if l2 > 1e-20f32 { v.scale(1.0f32 / std.f32.sqrt(l2)) } else { pe_math.Vec3.unit_y() }
+}
+
+/// Pack HDR linear RGB into shared-exponent RGB9E5 (exact match for `global.wgsl::pack_rgb9e5`).
+@deterministic
+pub fn pack_rich_rgb9e5(rgb: pe_math.Vec3) -> u32 {
+    let r = art_clamp_f32(rgb.x, 0.0f32, 65408.0f32)
+    let g = art_clamp_f32(rgb.y, 0.0f32, 65408.0f32)
+    let b = art_clamp_f32(rgb.z, 0.0f32, 65408.0f32)
+    let max_c = pe_math.f32_max(r, pe_math.f32_max(g, b))
+    if max_c < 1e-7f32 { return 0u32 }
+    let exp_shared = clamp_i32(std.f32.floor(std.f32.log2(max_c)).to_i32() + 16i32, 0i32, 31i32)
+    let denom = std.f32.exp2((exp_shared - 24i32).to_f32())
+    if art_round_nonneg_f32(max_c / denom) >= 512.0f32 && exp_shared < 31i32 {
+        exp_shared += 1i32
+        denom *= 2.0f32
+    }
+    let rq = min_u32(art_round_nonneg_f32(r / denom).to_u32(), 511u32)
+    let gq = min_u32(art_round_nonneg_f32(g / denom).to_u32(), 511u32)
+    let bq = min_u32(art_round_nonneg_f32(b / denom).to_u32(), 511u32)
+    rq | (gq << 9u32) | (bq << 18u32) | (exp_shared.to_u32() << 27u32)
+}
+
+/// Unpack RGB9E5 HDR linear RGB (exact match for `global.wgsl::unpack_rgb9e5`).
+@inline @deterministic
+pub fn unpack_rich_rgb9e5(packed: u32) -> pe_math.Vec3 {
+    let exp_shared = (packed >> 27u32).to_i32()
+    let scale = std.f32.exp2((exp_shared - 24i32).to_f32())
+    pe_math.Vec3.new(
+        (packed & 511u32).to_f32() * scale,
+        ((packed >> 9u32) & 511u32).to_f32() * scale,
+        ((packed >> 18u32) & 511u32).to_f32() * scale,
+    )
+}
+
+/// Pack per-triangle smooth normals, vertex albedos/emissive weights, HDR emissive RGB,
+/// and 2x2 micro-card texels into one 48-byte `RichHitRow`.
+@deterministic
+pub fn pack_rich_hit_row(
+    n0: pe_math.Vec3,
+    n1: pe_math.Vec3,
+    n2: pe_math.Vec3,
+    c0: pe_math.Vec3,
+    c1: pe_math.Vec3,
+    c2: pe_math.Vec3,
+    e0: f32,
+    e1: f32,
+    e2: f32,
+    emissive_rgb: pe_math.Vec3,
+    micro_q00: [f32; 4],
+    micro_q10: [f32; 4],
+    micro_q01: [f32; 4],
+    micro_q11: [f32; 4],
+    flags: u32,
+) -> RichHitRow {
+    RichHitRow {
+        words: [
+            pack_rich_rgb_e(c0, e0),
+            pack_rich_rgb_e(c1, e1),
+            pack_rich_rgb_e(c2, e2),
+            flags & 0xffffu32,
+            pack_rich_oct32(n0),
+            pack_rich_oct32(n1),
+            pack_rich_oct32(n2),
+            pack_rich_rgb9e5(emissive_rgb),
+            pack_rich_rgb_e(pe_math.Vec3.new(micro_q00[0u64], micro_q00[1u64], micro_q00[2u64]), micro_q00[3u64]),
+            pack_rich_rgb_e(pe_math.Vec3.new(micro_q10[0u64], micro_q10[1u64], micro_q10[2u64]), micro_q10[3u64]),
+            pack_rich_rgb_e(pe_math.Vec3.new(micro_q01[0u64], micro_q01[1u64], micro_q01[2u64]), micro_q01[3u64]),
+            pack_rich_rgb_e(pe_math.Vec3.new(micro_q11[0u64], micro_q11[1u64], micro_q11[2u64]), micro_q11[3u64]),
+        ]
+    }
+}
+
+/// Convert a 48-byte `RichHitRow` bit-exact into a 48-byte `RayRow` (`OESceneNode`) for GPU upload.
+@inline @deterministic
+pub fn rich_row_to_ray_row(r: RichHitRow) -> RayRow {
+    RayRow {
+        lo: [
+            std.f32.from_bits(r.words[0u64]),
+            std.f32.from_bits(r.words[1u64]),
+            std.f32.from_bits(r.words[2u64]),
+            std.f32.from_bits(r.words[3u64]),
+        ]
+        hi: [
+            std.f32.from_bits(r.words[4u64]),
+            std.f32.from_bits(r.words[5u64]),
+            std.f32.from_bits(r.words[6u64]),
+            std.f32.from_bits(r.words[7u64]),
+        ]
+        last: [
+            std.f32.from_bits(r.words[8u64]),
+            std.f32.from_bits(r.words[9u64]),
+            std.f32.from_bits(r.words[10u64]),
+            std.f32.from_bits(r.words[11u64]),
+        ]
+    }
+}
+
+@deterministic
+priv fn sample_rgba8_bilinear(rgba: [u8], w: u32, h: u32, u: f32, v: f32) -> [f32; 4] {
+    if w == 0u32 || h == 0u32 || rgba.len() < w.to_u64() * h.to_u64() * 4u64 {
+        return [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    }
+    let fu = std.f32.rem_euclid(u, 1.0f32) * w.to_f32() - 0.5f32
+    let fv = std.f32.rem_euclid(v, 1.0f32) * h.to_f32() - 0.5f32
+    let x0 = std.f32.floor(fu).to_i32()
+    let y0 = std.f32.floor(fv).to_i32()
+    let fx = fu - x0.to_f32()
+    let fy = fv - y0.to_f32()
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    let sx0 = ((x0 % wi + wi) % wi).to_u64()
+    let sx1 = (((x0 + 1i32) % wi + wi) % wi).to_u64()
+    let sy0 = ((y0 % hi + hi) % hi).to_u64()
+    let sy1 = (((y0 + 1i32) % hi + hi) % hi).to_u64()
+    let wu = w.to_u64()
+    let fetch = |x: u64, y: u64| -> [f32; 4] {
+        let base = (y * wu + x) * 4u64
+        let r = rgba[base].to_f32() * (1.0f32 / 255.0f32)
+        let g = rgba[base + 1u64].to_f32() * (1.0f32 / 255.0f32)
+        let b = rgba[base + 2u64].to_f32() * (1.0f32 / 255.0f32)
+        let a = rgba[base + 3u64].to_f32() * (1.0f32 / 255.0f32)
+        [r * r, g * g, b * b, a]
+    }
+    let c00 = fetch(sx0, sy0)
+    let c10 = fetch(sx1, sy0)
+    let c01 = fetch(sx0, sy1)
+    let c11 = fetch(sx1, sy1)
+    let out: [f32; 4] = [0.0f32; 4]
+    for k in 0u64..4u64 {
+        let top = c00[k] * (1.0f32 - fx) + c10[k] * fx
+        let bot = c01[k] * (1.0f32 - fx) + c11[k] * fx
+        out[k] = top * (1.0f32 - fy) + bot * fy
+    }
+    out
+}
+
+/// Bakes a 2x2 barycentric micro-card `(q00, q10, q01, q11)` from an RGBA8 texture
+/// across a triangle's UV domain so traced rays recover sub-triangle texture detail.
+@deterministic
+pub fn bake_micro_card_2x2(
+    tex_rgba: [u8],
+    tex_w: u32,
+    tex_h: u32,
+    uv0: [f32; 2],
+    uv1: [f32; 2],
+    uv2: [f32; 2],
+) -> [[f32; 4]; 4] {
+    let at_bary = |bu: f32, bv: f32| -> [f32; 4] {
+        let bw = pe_math.f32_max(0.0f32, 1.0f32 - bu - bv)
+        let u = uv0[0u64] * bw + uv1[0u64] * bu + uv2[0u64] * bv
+        let v = uv0[1u64] * bw + uv1[1u64] * bu + uv2[1u64] * bv
+        sample_rgba8_bilinear(tex_rgba, tex_w, tex_h, u, v)
+    }
+    // Sample near v0 (0,0), v1 (1,0), v2 (0,1), and edge midpoint (0.5, 0.5)
+    [
+        at_bary(0.0f32, 0.0f32),
+        at_bary(1.0f32, 0.0f32),
+        at_bary(0.0f32, 1.0f32),
+        at_bary(0.5f32, 0.5f32),
+    ]
+}
+
+/// CPU parity evaluator matching `trace_walk.wgsl::apply_rich_hit` & `trace_native.wgsl::apply_rich_hit`.
+@deterministic
+pub fn eval_rich_hit_cpu(
+    row: RichHitRow,
+    bary_u: f32,
+    bary_v: f32,
+    geo_normal: pe_math.Vec3,
+    base_albedo: pe_math.Vec3,
+    base_emission: f32,
+    tint: pe_math.Vec3,
+) -> RichHitSample {
+    let flags = row.words[3u64] & 0xffffu32
+    let bw = pe_math.f32_max(0.0f32, 1.0f32 - bary_u - bary_v)
+    let out_n = geo_normal
+    if (flags & RICH_HIT_FLAG_SMOOTH_NORMALS) != 0u32 {
+        let n0 = unpack_rich_oct32(row.words[4u64])
+        let n1 = unpack_rich_oct32(row.words[5u64])
+        let n2 = unpack_rich_oct32(row.words[6u64])
+        let ln = n0.scale(bw).add(n1.scale(bary_u)).add(n2.scale(bary_v))
+        let l2 = ln.dot(ln)
+        if l2 > 1e-12f32 {
+            out_n = ln.scale(1.0f32 / std.f32.sqrt(l2))
+        }
+    }
+    let out_albedo = base_albedo
+    let vert_emit_w = 1.0f32
+    if (flags & RICH_HIT_FLAG_VERTEX_ALBEDO) != 0u32 {
+        let (c0, e0) = unpack_rich_rgb_e(row.words[0u64])
+        let (c1, e1) = unpack_rich_rgb_e(row.words[1u64])
+        let (c2, e2) = unpack_rich_rgb_e(row.words[2u64])
+        out_albedo = c0.scale(bw).add(c1.scale(bary_u)).add(c2.scale(bary_v)).mul(tint)
+        vert_emit_w = e0 * bw + e1 * bary_u + e2 * bary_v
+    }
+    if (flags & RICH_HIT_FLAG_MICRO_CARD) != 0u32 {
+        let (q00, a00) = unpack_rich_rgb_e(row.words[8u64])
+        let (q10, a10) = unpack_rich_rgb_e(row.words[9u64])
+        let (q01, a01) = unpack_rich_rgb_e(row.words[10u64])
+        let (q11, a11) = unpack_rich_rgb_e(row.words[11u64])
+        let s = art_clamp_f32(bary_u, 0.0f32, 1.0f32)
+        let t_coord = art_clamp_f32(bary_v, 0.0f32, 1.0f32)
+        let top_c = q00.scale(1.0f32 - s).add(q10.scale(s))
+        let bot_c = q01.scale(1.0f32 - s).add(q11.scale(s))
+        let card_c = top_c.scale(1.0f32 - t_coord).add(bot_c.scale(t_coord))
+        let top_a = a00 * (1.0f32 - s) + a10 * s
+        let bot_a = a01 * (1.0f32 - s) + a11 * s
+        let card_a = top_a * (1.0f32 - t_coord) + bot_a * t_coord
+        if (flags & RICH_HIT_FLAG_VERTEX_ALBEDO) != 0u32 {
+            out_albedo = out_albedo.mul(card_c)
+        } else {
+            out_albedo = card_c.mul(tint)
+        }
+        vert_emit_w *= card_a
+    }
+    let out_emissive = pe_math.Vec3.zero()
+    if (flags & RICH_HIT_FLAG_EMISSIVE_RGB) != 0u32 {
+        out_emissive = unpack_rich_rgb9e5(row.words[7u64]).scale(vert_emit_w)
+    }
+    RichHitSample { normal: out_n, albedo: out_albedo, emissive_rgb: out_emissive, emission: base_emission }
+}
+
+// ---------------------------------------------------------------------------
 // Cloth Mesh Cooking (`crates/art/src/cloth.rs`)
 // ---------------------------------------------------------------------------
 

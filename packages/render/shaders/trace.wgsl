@@ -116,35 +116,46 @@ fn passes(o:vec3f,d:vec3f,range:f32)->bool{
     return true;
 }
 // Light leaving a traced surface: sun with the probe update's single
-// shadow comparison, lamps, the diffuse field and emission.
-fn mesh_radiance(p:vec3f,n:vec3f,albedo:vec3f,emission:f32)->vec3f{
+// shadow comparison, lamps, the diffuse field, scalar emission and rich HDR emissive RGB.
+fn mesh_radiance_rich(p:vec3f,n:vec3f,albedo:vec3f,emission:f32,emissive_rgb:vec3f)->vec3f{
     let ndl=sat(dot(f.sun.xyz,n));
     var sun=vec3f(0.);
     if ndl>0.{sun=sunlight()*ndl*umbra(p,n,false,vec2f(0.))*cloud_shadow(p);}
     var incident=(sun+lamps(p,n))*.31831;
     if f.settings.w!=3u{incident+=min(vec3f(3.1),indirect(p+n*.05,n));}
-    return min(vec3f(16.),incident*min(albedo,vec3f(.88))+albedo*emission);
+    return min(vec3f(16.),incident*min(albedo,vec3f(.88))+albedo*emission+emissive_rgb);
+}
+fn mesh_radiance(p:vec3f,n:vec3f,albedo:vec3f,emission:f32)->vec3f{
+    return mesh_radiance_rich(p,n,albedo,emission,vec3f(0.));
 }
 // Reflection rays meet the ground up to this many metres away, as those of the
 // probes do.
 const MIRRORED_GROUND=400.;
+// Raw geometry hit of a reflection ray (before shading), so callers such as glossy.wgsl
+// can query the world-space spatial-hash radiance cache before evaluating full direct+DDGI.
+struct MirroredHit{t:f32,share:f32,p:vec3f,n:vec3f,albedo:vec3f,emission:f32,emissive_rgb:vec3f,front:bool}
+fn mirrored_hit(o:vec3f,d:vec3f,reach:f32)->MirroredHit{
+    let soil=ground_hit(o,d,MIRRORED_GROUND);
+    let near=min(reach,soil.t);
+    let hit=mesh_trace(o,d,.002,near,u32(f.mesh_reach.w),false);
+    if hit.t>=near{
+        let sh=1.-smoothstep(.75*MIRRORED_GROUND,MIRRORED_GROUND,soil.t);
+        return MirroredHit(soil.t,sh,o+d*soil.t,soil.n,soil.albedo,0.,vec3f(0.),true);
+    }
+    let sh=1.-smoothstep(.75*reach,reach,hit.t);
+    return MirroredHit(hit.t,sh,o+d*hit.t,hit.n,hit.albedo,hit.emission,hit.emissive_rgb,hit.front);
+}
 // What a reflection ray meets first: a model within `reach`, or the ground.
 // `share` is what counts of it, and the rest of the ray goes on.
 struct Mirrored{t:f32,share:f32,rgb:vec3f}
 fn mirrored(o:vec3f,d:vec3f,reach:f32)->Mirrored{
-    let soil=ground_hit(o,d,MIRRORED_GROUND);
-    let near=min(reach,soil.t);
-    let hit=mesh_trace(o,d,.002,near,u32(f.mesh_reach.w),false);
-    var m=Mirrored(hit.t,1.-smoothstep(.75*reach,reach,hit.t),vec3f(0.));
-    var n=hit.n;var albedo=hit.albedo;var emission=hit.emission;
-    if hit.t>=near{
-        m.t=soil.t;m.share=1.-smoothstep(.75*MIRRORED_GROUND,MIRRORED_GROUND,soil.t);
-        n=soil.n;albedo=soil.albedo;emission=0.;
-    }else if !hit.front{
+    let mh=mirrored_hit(o,d,reach);
+    var m=Mirrored(mh.t,mh.share,vec3f(0.));
+    if !mh.front{
         // The back of a closed surface faces its own inside, which is dark.
         return m;
     }
-    if m.share>0.{m.rgb=mesh_radiance(o+d*m.t,n,albedo,emission)*m.share;}
+    if m.share>0.{m.rgb=mesh_radiance_rich(mh.p,mh.n,mh.albedo,mh.emission,mh.emissive_rgb)*m.share;}
     return m;
 }
 // Past both lies the sky. Plants and far hills stand in no ray's way, so the

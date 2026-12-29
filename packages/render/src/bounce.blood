@@ -27,6 +27,11 @@ pub struct Bounce {
     volumes_out: pe_gpu_abi.ImageView
     /// The tree prefix only. Plane records beyond it are never husk candidates.
     trace_nodes: u64 = BOX_ROWS
+    /// GI-1.0 world-space spatial-hash radiance cache buffer & per-frame EMA/LRU resolve pass
+    pub radiance_cache: pe_gpu_abi.Buffer
+    pub rc_cells: u32
+    rc_resolve: pe_gpu_abi.ComputePipeline
+    rc_resolve_group: Option<pe_gpu_abi.BindGroup> = .None
     classifier: Option<pe_gpu_abi.ComputePipeline> = .None
     classifier_group: Option<pe_gpu_abi.BindGroup> = .None
     update: pe_gpu_abi.ComputePipeline
@@ -43,6 +48,9 @@ pub fn Bounce.new(mut k: Keeper, count: u32, side: u32, layers: u32, traced: [u8
     let next = k.buffer(.Rest, "updated irradiance", size, kept | gpu.BUF_COPY_SRC)?
     let rows = k.buffer(.Rest, "occluder hierarchy and traced geometry", BOX_ROWS * 48u64 + traced.len(), kept)?
     if traced.len() > 0u64 { k.dev.queue_write_buffer(rows, (BOX_ROWS * 48u64).to_u32(), traced)? }
+    let rc_cfg = if count <= 2048u32 { RadianceCacheConfig.compact() } else { RadianceCacheConfig.standard() }
+    let radiance_cache = rc_alloc_buffer(mut k, "probe radiance cache", rc_cfg)?
+    let rc_cells = rc_cfg.cell_count()
     let (image, volumes) = k.seen(.Rest, "local radiance", pe_gpu_abi.ImageDesc {
         width: side, height: side, layers: layers, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_STORAGE
     }, pe_gpu_abi.VIEW_CUBE_ARRAY)?
@@ -50,9 +58,11 @@ pub fn Bounce.new(mut k: Keeper, count: u32, side: u32, layers: u32, traced: [u8
     let carry_code = k.dev.create_shader_module("moved origin", WGSL_PROBE_CARRY)?
     let carry = k.dev.create_compute_pipeline(0u32, carry_code, "carry_probes", false)?
     let code = k.dev.create_shader_module("probe traversal", linked_text(WGSL_PROBES, TextOptions { lighting: true })?)?
+    let rc_resolve = k.dev.create_compute_pipeline(0u32, code, "resolve_radiance_cache", false)?
     let extra = if traced.len() > 0u64 { BOX_ROWS } else { 0u64 }
     Bounce {
         probes, next, count, rows, volumes, carry, moved, volume_image: image
+        radiance_cache, rc_cells, rc_resolve
         classifier: if extra > 0u64 { .Some(k.dev.create_compute_pipeline(0u32, code, "classify_probe_boxes", false)?) } else { .None }
         list: k.buffer(.Rest, "probes to update", (count.to_u64() + extra) * 4u64, kept)?
         volumes_out: k.dev.create_image_view(image, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
@@ -64,10 +74,15 @@ pub fn Bounce.new(mut k: Keeper, count: u32, side: u32, layers: u32, traced: [u8
 /// `scene` holds what the rays are lit with: the frame, lamps and shadow maps.
 pub fn Bounce.group(mut b: Bounce, mut d: pe_gpu_abi.GpuDevice, scene: [pe_gpu_abi.BindGroupEntry]) -> pe_gpu_abi.BindGroup fails { pe_gpu_abi.AbiError } {
     // The frame and box buffers stay in place across changes to the lighting bindings.
-    if b.classifier_group is .None && b.classifier is .Some(classifier) {
+    if (b.classifier_group is .None && b.classifier is .Some(_)) || b.rc_resolve_group is .None {
         for entry in scene {
             if entry.binding == 0u32 {
-                b.classifier_group = .Some(d.create_bind_group(classifier.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [entry, whole(10u32, b.list), whole(13u32, b.rows)])?)
+                if b.classifier_group is .None && b.classifier is .Some(classifier) {
+                    b.classifier_group = .Some(d.create_bind_group(classifier.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [entry, whole(10u32, b.list), whole(13u32, b.rows)])?)
+                }
+                if b.rc_resolve_group is .None {
+                    b.rc_resolve_group = .Some(d.create_bind_group(b.rc_resolve.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [entry, whole(BIND_RADIANCE_CACHE, b.radiance_cache)])?)
+                }
                 break
             }
         }
@@ -78,6 +93,7 @@ pub fn Bounce.group(mut b: Bounce, mut d: pe_gpu_abi.GpuDevice, scene: [pe_gpu_a
     entries.push(whole(10u32, b.list))
     entries.push(whole(13u32, b.rows))
     entries.push(view(32u32, b.volumes_out))
+    entries.push(whole(BIND_RADIANCE_CACHE, b.radiance_cache))
     d.create_bind_group(b.update.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries.view_of())?
 }
 
@@ -103,5 +119,8 @@ pub fn Bounce.record(b: Bounce, mut e: pe_gpu_abi.CommandEncoder, group: pe_gpu_
         run_over(mut e, "probe box interiors", classifier, reads, (b.trace_nodes.to_u32() + 63u32) / 64u32, 1u32)
     }
     run_over(mut e, "multi-bounce DDGI", b.update, group, (probes * PROBE_LANES + texels + 63u32) / 64u32, 1u32)
+    if (probes > 0u32 || texels > 0u32) && b.rc_resolve_group is .Some(rc_grp) {
+        run_over(mut e, "radiance cache resolve", b.rc_resolve, rc_grp, (b.rc_cells + 63u32) / 64u32, 1u32)
+    }
     if probes > 0u32 { e.copy_buffer_to_buffer(b.next, 0u32, b.probes, 0u32, b.count * PROBE_BYTES.to_u32()) }
 }

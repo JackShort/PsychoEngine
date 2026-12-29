@@ -1,0 +1,685 @@
+/// Real Apple Metal GPU verification tests for UE6-T2-D:
+/// 1. GI-1.0 World-Space Spatial-Hash Radiance Cache:
+///    - Strict 0.0 thin-wall cross-leakage across 2 cm opposing faces (+X/-X and +Y/-Y in same voxel)
+///    - 1-4 frame dynamic lighting convergence (steady -> 10x lamp ON -> lamp OFF)
+///    - 55,000-cell + 50,000-cell stress, TTL + per-bucket LRU eviction, NaN/Inf immunity, determinism, and GPU timing
+/// 2. Per-triangle rich hit shading (`trace_walk.wgsl` + `RichHitRow` packed in `nodes` tail):
+///    - Smooth barycentric normal interpolation, 2x2 micro-card red/cyan texture recovery on ONE triangle, HDR emissive RGB
+/// 3. Live end-to-end `Painter` / `RunningScene` Metal GPU pass execution:
+///    - Real `update_probes` + `resolve_radiance_cache` + `glossy_trace` + `glossy_rc_resolve` + `glossy_filter/settle/apply`
+///    - Zero WebGPU validation errors, finite HDR output, lit reflections & bounce, and real GPU frame timings.
+namespace pe_player_desktop
+
+priv const RC_GPU_READBACK_BASE: u32 = 97_100u32
+
+priv const RICH_HIT_GPU_TEST_WGSL: str = """
+struct RichTestRay { o: vec3f, tmin: f32, d: vec3f, tmax: f32 }
+struct RichTestHit {
+    t: f32, alb_r: f32, alb_g: f32, alb_b: f32,
+    nx: f32, ny: f32, nz: f32, front: f32,
+    er: f32, eg: f32, eb: f32, em: f32,
+}
+@group(0) @binding(60) var<storage, read> rich_rays: array<RichTestRay>;
+@group(0) @binding(61) var<storage, read_write> rich_hits: array<RichTestHit>;
+
+@compute @workgroup_size(64)
+fn trace_rich_test(@builtin(global_invocation_id) at: vec3u) {
+    if (at.x >= arrayLength(&rich_rays)) { return; }
+    let r = rich_rays[at.x];
+    let h = mesh_trace(r.o, r.d, r.tmin, r.tmax, f.mesh.w, false);
+    rich_hits[at.x] = RichTestHit(
+        h.t, h.albedo.x, h.albedo.y, h.albedo.z,
+        h.n.x, h.n.y, h.n.z, select(0.0, 1.0, h.front),
+        h.emissive_rgb.x, h.emissive_rgb.y, h.emissive_rgb.z, h.emission,
+    );
+}
+"""
+
+priv fn rc_gpu_whole(binding: u32, buf: pe_gpu_abi.Buffer) -> pe_gpu_abi.BindGroupEntry {
+    pe_gpu_abi.BindGroupEntry {
+        binding
+        res_kind: pe_gpu_abi.RES_BUFFER
+        res_id: buf.id
+        offset: 0u32
+        size: 0u32
+    }
+}
+
+priv fn rc_gpu_take_readback(ctx: u64, request_id: u32, size: u64) -> Result<Vec<u8>, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let bytes = Vec.filled<u8>(size, 0u8)
+    let got = -3i64
+    let tries = 0u32
+    while got == -3i64 && tries < 4000u32 {
+        got = pe.ffi.wgpu.WgpuRaw.take_readback(ctx, request_id, mut bytes.items.slice_mut(0u64, size))
+        if got == -3i64 {
+            let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32)
+            tries += 1u32
+        }
+    }
+    if got != size.to_i64() {
+        return .Err("radiance cache GPU readback ${request_id} failed (expected ${size} B, got ${got}): ${last_words(ctx)}")
+    }
+    .Ok(move bytes)
+}
+
+priv fn rc_gpu_u32_at(bytes: [u8], word_idx: u64) -> u32 {
+    let i = word_idx * 4u64
+    bytes[i].to_u32()
+        | (bytes[i + 1u64].to_u32() << 8u32)
+        | (bytes[i + 2u64].to_u32() << 16u32)
+        | (bytes[i + 3u64].to_u32() << 24u32)
+}
+
+priv fn rc_gpu_f32_at(bytes: [u8], word_idx: u64) -> f32 {
+    std.f32.from_bits(rc_gpu_u32_at(bytes, word_idx))
+}
+
+priv fn rc_gpu_dispatch_batch(
+    ctx: u64,
+    mut k: pe_render.Keeper,
+    mut rc: pe_render.RadianceCache,
+    inject_pipe: pe_gpu_abi.ComputePipeline,
+    query_pipe: pe_gpu_abi.ComputePipeline,
+    ops: [pe_render.RcBatchOpGpu],
+    frame: u32,
+    do_inject: bool,
+    do_resolve: bool,
+    do_query: bool,
+    req_out: u32,
+    req_hdr: u32,
+) -> Result<(Vec<u8>, Vec<u8>, f64), str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let n = ops.len()
+    let ops_bytes = std.pod.slice_to_bytes<pe_render.RcBatchOpGpu>(ops)
+    let out_bytes = std.num.max(n, 1u64) * 16u64
+    let ops_buf = k.dev.create_buffer("rc_ops", gpu.BufferDesc {
+        size: std.num.max(ops_bytes.len(), 48u64)
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    }) catch { _ => return .Err("failed to create rc_ops buffer") }
+    let out_buf = k.dev.create_buffer("rc_out", gpu.BufferDesc {
+        size: out_bytes
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)
+    }) catch { _ => return .Err("failed to create rc_out buffer") }
+    let out_read = k.dev.create_buffer("rc_out_read", gpu.BufferDesc {
+        size: out_bytes
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+    }) catch { _ => return .Err("failed to create rc_out_read buffer") }
+    let hdr_read = k.dev.create_buffer("rc_hdr_read", gpu.BufferDesc {
+        size: pe_render.RC_HEADER_BYTES
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+    }) catch { _ => return .Err("failed to create rc_hdr_read buffer") }
+    defer {
+        k.let_go([ops_buf.lease, out_buf.lease, out_read.lease, hdr_read.lease])
+    }
+    k.dev.queue_write_buffer(ops_buf, 0u32, ops_bytes.view_of()) catch { _ => return .Err("failed to upload rc_ops") }
+    rc.begin_frame(mut k.dev, frame) catch { _ => return .Err("failed to begin radiance cache frame") }
+    let inj_g0 = k.dev.create_bind_group(inject_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [rc.bind_entry(pe_render.BIND_RADIANCE_CACHE)]) catch { _ => return .Err("inj_g0 failed") }
+    let inj_g1 = k.dev.create_bind_group(inject_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 1u32, [rc_gpu_whole(0u32, ops_buf), rc_gpu_whole(1u32, out_buf)]) catch { _ => return .Err("inj_g1 failed") }
+    let qry_g0 = k.dev.create_bind_group(query_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [rc.bind_entry(pe_render.BIND_RADIANCE_CACHE)]) catch { _ => return .Err("qry_g0 failed") }
+    let qry_g1 = k.dev.create_bind_group(query_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 1u32, [rc_gpu_whole(0u32, ops_buf), rc_gpu_whole(1u32, out_buf)]) catch { _ => return .Err("qry_g1 failed") }
+    defer {
+        k.let_go([inj_g0.lease, inj_g1.lease, qry_g0.lease, qry_g1.lease])
+    }
+    let none: [u32; 0] = []
+    let groups = ((n.to_u32()) + 63u32) / 64u32
+    let e = pe_gpu_abi.CommandEncoder.new()
+    if do_inject && groups > 0u32 {
+        e.begin_compute_pass("rc_batch_inject")
+        e.set_compute_pipeline(inject_pipe)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inj_g0, none)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, inj_g1, none)
+        e.dispatch_workgroups(groups, 1u32, 1u32)
+        e.end_compute_pass()
+    }
+    if do_resolve {
+        rc.record_resolve(mut e)
+    }
+    if do_query && groups > 0u32 {
+        e.begin_compute_pass("rc_batch_query")
+        e.set_compute_pipeline(query_pipe)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, qry_g0, none)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, qry_g1, none)
+        e.dispatch_workgroups(groups, 1u32, 1u32)
+        e.end_compute_pass()
+    }
+    e.copy_buffer_to_buffer(out_buf, 0u32, out_read, 0u32, out_bytes.to_u32())
+    e.read_later(req_out, out_read, 0u32, out_bytes.to_u32())
+    e.copy_buffer_to_buffer(rc.buffer, 0u32, hdr_read, 0u32, pe_render.RC_HEADER_BYTES.to_u32())
+    e.read_later(req_hdr, hdr_read, 0u32, pe_render.RC_HEADER_BYTES.to_u32())
+
+    let t0 = std.perf.now_ns()
+    let _ = k.submit(e) catch { _ => return .Err("failed to submit radiance cache commands") }
+    let _ = send_and_wait(ctx, mut k)?
+    let out_raw = rc_gpu_take_readback(ctx, req_out, out_bytes)?
+    let hdr_raw = rc_gpu_take_readback(ctx, req_hdr, pe_render.RC_HEADER_BYTES)?
+    let elapsed_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0f64
+    let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(ctx, 0u64, 5000u32)
+    hear_from_card(ctx, mut k)
+    .Ok((move out_raw, move hdr_raw, elapsed_ms))
+}
+
+test "gpu_radiance_cache_probe_bounce_thin_wall_zero_leak_and_dynamic_convergence" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let b = NativeGpuBackend.open_headless(64u32, 64u32, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+        let k = pe_render.Keeper.new(64u32, 64u32, 1u64 << 28u64)
+        let cfg = pe_render.RadianceCacheConfig.standard()
+        cfg.flags = pe_render.RC_FLAG_ENABLED | pe_render.RC_FLAG_FAST_DYNAMIC | pe_render.RC_FLAG_TRACK_STATS
+        let rc = pe_render.RadianceCache.new(mut k, cfg) catch { _ => { assert false; return } }
+        let mod_rc = k.dev.create_shader_module("rc_batch_test", pe_render.WGSL_RADIANCE_CACHE) catch { _ => { assert false; return } }
+        let inject_pipe = k.dev.create_compute_pipeline(0u32, mod_rc, "rc_batch_inject", false) catch { _ => { assert false; return } }
+        let query_pipe = k.dev.create_compute_pipeline(0u32, mod_rc, "rc_batch_query", false) catch { _ => { assert false; return } }
+        defer {
+            rc.leave(mut k)
+            k.let_go([inject_pipe.lease, query_pipe.lease, mod_rc.lease])
+        }
+
+        // Clear table on Metal GPU
+        let ce = pe_gpu_abi.CommandEncoder.new()
+        rc.record_clear(mut ce)
+        let _ = k.submit(ce)?
+        assert send_and_wait(b.wgpu_ctx, mut k) is .Ok(_)
+
+        // 1. Strict 0.0 thin-wall cross-leakage across 2 cm opposing faces in the SAME 0.125 m voxel!
+        let cam = pe_math.vec3(0.0f32, 1.5f32, 0.0f32)
+        let wall_ops = [
+            pe_render.RcBatchOpGpu.new(pe_math.vec3(1.04f32, 1.50f32, 0.50f32), pe_math.vec3(1.0f32, 0.0f32, 0.0f32), cam, pe_math.vec3(12.0f32, 0.25f32, 0.10f32)),
+            pe_render.RcBatchOpGpu.new(pe_math.vec3(1.02f32, 1.50f32, 0.50f32), pe_math.vec3(-1.0f32, 0.0f32, 0.0f32), cam, pe_math.vec3(0.0f32, 0.0f32, 0.0f32)),
+            pe_render.RcBatchOpGpu.new(pe_math.vec3(0.50f32, 0.04f32, 0.50f32), pe_math.vec3(0.0f32, 1.0f32, 0.0f32), cam, pe_math.vec3(0.20f32, 8.0f32, 0.40f32)),
+            pe_render.RcBatchOpGpu.new(pe_math.vec3(0.50f32, 0.02f32, 0.50f32), pe_math.vec3(0.0f32, -1.0f32, 0.0f32), cam, pe_math.vec3(0.0f32, 0.0f32, 0.0f32)),
+        ]
+        let (out1, hdr1, ms1) = match move rc_gpu_dispatch_batch(
+            b.wgpu_ctx, mut k, mut rc, inject_pipe, query_pipe, wall_ops,
+            1u32, true, true, true, RC_GPU_READBACK_BASE, RC_GPU_READBACK_BASE + 1u32,
+        ) {
+            .Ok(v) => move v
+            .Err(why) => { std.sys.Stdio.eprintln(why); assert false; return }
+        }
+        let fx_r = rc_gpu_f32_at(out1.view_of(), 0u64)
+        let fx_g = rc_gpu_f32_at(out1.view_of(), 1u64)
+        let fx_b = rc_gpu_f32_at(out1.view_of(), 2u64)
+        let fx_v = rc_gpu_f32_at(out1.view_of(), 3u64)
+        let bx_r = rc_gpu_f32_at(out1.view_of(), 4u64)
+        let bx_g = rc_gpu_f32_at(out1.view_of(), 5u64)
+        let bx_b = rc_gpu_f32_at(out1.view_of(), 6u64)
+        let fy_g = rc_gpu_f32_at(out1.view_of(), 9u64)
+        let by_r = rc_gpu_f32_at(out1.view_of(), 12u64)
+        let by_g = rc_gpu_f32_at(out1.view_of(), 13u64)
+        let by_b = rc_gpu_f32_at(out1.view_of(), 14u64)
+        let active_wall = rc_gpu_u32_at(hdr1.view_of(), 7u64)
+        assert fx_v > 0.0f32 && fx_r > 11.8f32 && fx_g > 0.20f32 && fx_g < 0.30f32 && fx_b > 0.07f32 && fx_b < 0.13f32
+        assert bx_r == 0.0f32 && bx_g == 0.0f32 && bx_b == 0.0f32
+        assert fy_g > 7.8f32
+        assert by_r == 0.0f32 && by_g == 0.0f32 && by_b == 0.0f32
+        assert active_wall == 4u32
+
+        // Query unlit orthogonal side (+Z) inside the exact same 0.125 m voxel -> strict cache miss
+        let miss_ops = [
+            pe_render.RcBatchOpGpu.new(pe_math.vec3(1.03f32, 1.50f32, 0.50f32), pe_math.vec3(0.0f32, 0.0f32, 1.0f32), cam, pe_math.Vec3.zero()),
+        ]
+        let (miss_out, _, _) = match move rc_gpu_dispatch_batch(
+            b.wgpu_ctx, mut k, mut rc, inject_pipe, query_pipe, miss_ops,
+            2u32, false, false, true, RC_GPU_READBACK_BASE + 2u32, RC_GPU_READBACK_BASE + 3u32,
+        ) {
+            .Ok(v) => move v
+            .Err(why) => { std.sys.Stdio.eprintln(why); assert false; return }
+        }
+        assert rc_gpu_f32_at(miss_out.view_of(), 3u64) == 0.0f32
+        assert rc_gpu_f32_at(miss_out.view_of(), 0u64) == 0.0f32
+
+        // 2. Fast 1-4 frame dynamic lighting convergence on real Metal GPU
+        let p_dyn = pe_math.vec3(2.10f32, 1.20f32, 0.80f32)
+        let n_dyn = pe_math.vec3(0.0f32, 1.0f32, 0.0f32)
+        let req = RC_GPU_READBACK_BASE + 10u32
+        let steady_r = 0.0f32
+        for f_idx in 3u32..9u32 {
+            let op = [pe_render.RcBatchOpGpu.new(p_dyn, n_dyn, cam, pe_math.vec3(1.0f32, 1.0f32, 1.0f32))]
+            let (out_d, _, _) = match move rc_gpu_dispatch_batch(
+                b.wgpu_ctx, mut k, mut rc, inject_pipe, query_pipe, op,
+                f_idx, true, true, true, req, req + 1u32,
+            ) {
+                .Ok(v) => move v
+                .Err(why) => { std.sys.Stdio.eprintln(why); assert false; return }
+            }
+            steady_r = rc_gpu_f32_at(out_d.view_of(), 0u64)
+            req += 2u32
+        }
+        assert std.f32.abs(steady_r - 1.0f32) < 0.02f32
+
+        // Flip dynamic lamp ON -> (10.0, 4.0, 1.0) for 4 frames
+        let jump1_r = 0.0f32
+        let jump4_r = 0.0f32
+        let jump4_g = 0.0f32
+        for step in 0u32..4u32 {
+            let op = [pe_render.RcBatchOpGpu.new(p_dyn, n_dyn, cam, pe_math.vec3(10.0f32, 4.0f32, 1.0f32))]
+            let (out_d, _, _) = match move rc_gpu_dispatch_batch(
+                b.wgpu_ctx, mut k, mut rc, inject_pipe, query_pipe, op,
+                9u32 + step, true, true, true, req, req + 1u32,
+            ) {
+                .Ok(v) => move v
+                .Err(why) => { std.sys.Stdio.eprintln(why); assert false; return }
+            }
+            let r_val = rc_gpu_f32_at(out_d.view_of(), 0u64)
+            let g_val = rc_gpu_f32_at(out_d.view_of(), 1u64)
+            if step == 0u32 { jump1_r = r_val }
+            if step == 3u32 { jump4_r = r_val; jump4_g = g_val }
+            req += 2u32
+        }
+        assert jump1_r > 7.5f32
+        assert std.f32.abs(jump4_r - 10.0f32) < 0.35f32 && std.f32.abs(jump4_g - 4.0f32) < 0.20f32
+
+        // Flip dynamic lamp OFF -> (0.0, 0.0, 0.0) for 4 frames
+        let off4_r = 99.0f32
+        let off4_g = 99.0f32
+        for step in 0u32..4u32 {
+            let op = [pe_render.RcBatchOpGpu.new(p_dyn, n_dyn, cam, pe_math.Vec3.zero())]
+            let (out_d, _, _) = match move rc_gpu_dispatch_batch(
+                b.wgpu_ctx, mut k, mut rc, inject_pipe, query_pipe, op,
+                13u32 + step, true, true, true, req, req + 1u32,
+            ) {
+                .Ok(v) => move v
+                .Err(why) => { std.sys.Stdio.eprintln(why); assert false; return }
+            }
+            if step == 3u32 {
+                off4_r = rc_gpu_f32_at(out_d.view_of(), 0u64)
+                off4_g = rc_gpu_f32_at(out_d.view_of(), 1u64)
+            }
+            req += 2u32
+        }
+        assert off4_r < 0.08f32 && off4_g < 0.05f32
+        std.sys.Stdio.eprintln("GI-1.0 Metal GPU thin-wall & dynamic: +X=${fx_r} -X=${bx_r} (0.0 leak), jump1=${jump1_r}, jump4=(${jump4_r},${jump4_g}), off4=${off4_r}, dispatch=${ms1}ms")
+    }
+}
+
+test "gpu_radiance_cache_ddgi_lru_eviction_50k_stress_and_determinism" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let b = NativeGpuBackend.open_headless(64u32, 64u32, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+        let k = pe_render.Keeper.new(64u32, 64u32, 1u64 << 28u64)
+        // Standard 65,536-cell table (4,096 16-way buckets) stressed with 55,000 insertions across 5 waves
+        // with TTL=3 + slot-order-independent (last_frame, key_lo) LRU eviction & NaN/Inf adversarial inputs!
+        let cfg = pe_render.RadianceCacheConfig.standard()
+        cfg.evict_frames = 3u32
+        cfg.flags = pe_render.RC_FLAG_ENABLED | pe_render.RC_FLAG_FAST_DYNAMIC | pe_render.RC_FLAG_TRACK_STATS
+        let rc = pe_render.RadianceCache.new(mut k, cfg) catch { _ => { assert false; return } }
+        // Compact 16,384-cell table (1,024 16-way buckets) oversubscribed 3.3x by 55,000 insertions
+        let cfg_small = pe_render.RadianceCacheConfig.compact()
+        cfg_small.evict_frames = 3u32
+        cfg_small.flags = pe_render.RC_FLAG_ENABLED | pe_render.RC_FLAG_FAST_DYNAMIC | pe_render.RC_FLAG_TRACK_STATS
+        let rc_small = pe_render.RadianceCache.new(mut k, cfg_small) catch { _ => { assert false; return } }
+        let mod_rc = k.dev.create_shader_module("rc_stress_test", pe_render.WGSL_RADIANCE_CACHE) catch { _ => { assert false; return } }
+        let inject_pipe = k.dev.create_compute_pipeline(0u32, mod_rc, "rc_batch_inject", false) catch { _ => { assert false; return } }
+        let query_pipe = k.dev.create_compute_pipeline(0u32, mod_rc, "rc_batch_query", false) catch { _ => { assert false; return } }
+        defer {
+            rc.leave(mut k)
+            rc_small.leave(mut k)
+            k.let_go([inject_pipe.lease, query_pipe.lease, mod_rc.lease])
+        }
+
+        let nan_v = std.f32.from_bits(0x7fc0_0000u32)
+        let inf_v = std.f32.from_bits(0x7f80_0000u32)
+        let cam = pe_math.Vec3.zero()
+        let run_55k = |mut target: pe_render.RadianceCache, req_base: u32| -> Result<(u32, u32, u64, f64), str> {
+            let ce = pe_gpu_abi.CommandEncoder.new()
+            target.record_clear(mut ce)
+            let _ = k.submit(ce) catch { _ => return .Err("clear submit failed") }
+            let _ = send_and_wait(b.wgpu_ctx, mut k)?
+            let total_evicted = 0u32
+            let last_active = 0u32
+            let total_ms = 0.0f64
+            let digest = 0xcbf2_9ce4_8422_2325u64
+            let per_frame = 11_000u64
+            for wave in 0u32..5u32 {
+                let ops = Vec.with_capacity<pe_render.RcBatchOpGpu>(per_frame)
+                for i in 0u64..per_frame {
+                    let g = wave.to_u64() * per_frame + i
+                    let gx = (g % 97u64).to_f32() * 0.30f32
+                    let gy = ((g / 97u64) % 41u64).to_f32() * 0.30f32
+                    let gz = (g / (97u64 * 41u64)).to_f32() * 0.30f32
+                    let n = match g % 6u64 {
+                        0u64 => pe_math.vec3(1.0f32, 0.0f32, 0.0f32)
+                        1u64 => pe_math.vec3(-1.0f32, 0.0f32, 0.0f32)
+                        2u64 => pe_math.vec3(0.0f32, 1.0f32, 0.0f32)
+                        3u64 => pe_math.vec3(0.0f32, -1.0f32, 0.0f32)
+                        4u64 => pe_math.vec3(0.0f32, 0.0f32, 1.0f32)
+                        _ => pe_math.vec3(0.0f32, 0.0f32, -1.0f32)
+                    }
+                    let rad = if g % 509u64 == 0u64 {
+                        pe_math.vec3(nan_v, inf_v, -5.0f32)
+                    } else {
+                        pe_math.vec3(
+                            ((g * 17u64) % 100u64).to_f32() * 0.08f32,
+                            ((g * 31u64) % 100u64).to_f32() * 0.06f32,
+                            ((g * 47u64) % 100u64).to_f32() * 0.05f32,
+                        )
+                    }
+                    ops.push(pe_render.RcBatchOpGpu.new(pe_math.vec3(gx, gy, gz), n, cam, rad))
+                }
+                let frame_no = 1u32 + wave * 2u32
+                let (out_raw, hdr_raw, ms) = rc_gpu_dispatch_batch(
+                    b.wgpu_ctx, mut k, mut target, inject_pipe, query_pipe, ops.view_of(),
+                    frame_no, true, true, true, req_base + wave * 2u32, req_base + wave * 2u32 + 1u32,
+                )?
+                total_ms += ms
+                last_active = rc_gpu_u32_at(hdr_raw.view_of(), 7u64)
+                total_evicted += rc_gpu_u32_at(hdr_raw.view_of(), 8u64)
+                // Validate zero NaN/Inf/negative on every single queried cell across all 55,000 ops
+                for w in 0u64..(per_frame * 4u64) {
+                    let bits = rc_gpu_u32_at(out_raw.view_of(), w)
+                    let fv = std.f32.from_bits(bits)
+                    if !std.f32.is_finite(fv) || fv < 0.0f32 || fv > pe_render.RC_MAX_RADIANCE + 1.0f32 {
+                        return .Err("non-finite or out-of-range GPU radiance cache output: ${fv}")
+                    }
+                    digest = (digest ^ bits.to_u64()).wrapping_mul(0x100_0000_01b3u64)
+                }
+            }
+            .Ok((last_active, total_evicted, digest, total_ms))
+        }
+
+        // 1. Standard 65,536-cell table: 55,000 insertions, TTL+LRU eviction, zero NaN/Inf, BIT-EXACT GPU determinism!
+        let (act1, ev1, dig1, ms1) = match run_55k(mut rc, RC_GPU_READBACK_BASE + 100u32) {
+            .Ok(v) => v
+            .Err(why) => { std.sys.Stdio.eprintln(why); assert false; return }
+        }
+        let (act2, ev2, dig2, ms2) = match run_55k(mut rc, RC_GPU_READBACK_BASE + 140u32) {
+            .Ok(v) => v
+            .Err(why) => { std.sys.Stdio.eprintln(why); assert false; return }
+        }
+        assert act1 > 10_000u32 && act1 <= cfg.cell_count()
+        assert ev1 > 5_000u32
+        assert act1 == act2 && ev1 == ev2 && dig1 == dig2
+
+        // 2. Oversubscribed 16,384-cell compact table: 55,000 insertions (>3.3x oversubscribed), heavy LRU eviction, zero NaN/Inf!
+        let (act_s, ev_s, _, ms_s) = match run_55k(mut rc_small, RC_GPU_READBACK_BASE + 200u32) {
+            .Ok(v) => v
+            .Err(why) => { std.sys.Stdio.eprintln(why); assert false; return }
+        }
+        assert act_s > 0u32 && act_s <= cfg_small.cell_count() && ev_s > 2_000u32
+        std.sys.Stdio.eprintln("GI-1.0 Metal GPU 55k stress & LRU: std active=${act1}/${cfg.cell_count()} ev=${ev1} dig=${dig1} (${ms1}ms/${ms2}ms), compact active=${act_s}/${cfg_small.cell_count()} ev=${ev_s} (${ms_s}ms)")
+    }
+}
+
+priv struct RcTestRoom {
+    model: art.Model
+    base: art.Geometry
+}
+
+priv fn rc_room_box_faces(mut room: RcTestRoom, move finish: art.Finish, boxes: [[f32; 6]]) {
+    if boxes.is_empty() { return }
+    let first = room.base.visuals.indices.len().to_u32()
+    let lo = [1.0e30f32; 3]
+    let hi = [-1.0e30f32; 3]
+    for b in boxes {
+        for axis in 0u64..3u64 {
+            for f in 0u64..2u64 {
+                let side = if f == 0u64 { -1.0f32 } else { 1.0f32 }
+                let n = [0.0f32; 3]
+                n[axis] = side
+                let v = room.base.visuals.vertices.len().to_u32()
+                for corner in 0u64..4u64 {
+                    let a = if corner == 1u64 || corner == 2u64 { 1.0f32 } else { -1.0f32 }
+                    let u = if corner < 2u64 { -1.0f32 } else { 1.0f32 }
+                    let x = n
+                    x[(axis + 1u64) % 3u64] = side * a
+                    x[(axis + 2u64) % 3u64] = u
+                    for i in 0u64..3u64 {
+                        x[i] = b[i] + x[i] * b[3u64 + i]
+                        lo[i] = std.num.min(lo[i], x[i])
+                        hi[i] = std.num.max(hi[i], x[i])
+                    }
+                    room.base.visuals.vertices.push(art.ModelVertex.new(
+                        pe_math.Vec3.from_array(x),
+                        pe_math.Vec3.from_array(n),
+                        pe_math.Vec2.new(a * 0.5f32 + 0.5f32, u * 0.5f32 + 0.5f32),
+                    ))
+                }
+                for offset in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] {
+                    room.base.visuals.indices.push(v + offset)
+                }
+            }
+        }
+    }
+    room.model.pieces.push(art.Piece {
+        first, count: room.base.visuals.indices.len().to_u32() - first, min: lo, max: hi, material: move finish
+    })
+}
+
+priv fn rc_room_paint(c: [f32; 3], emit: [f32; 3]) -> art.Finish {
+    art.Finish { color: [c[0u64], c[1u64], c[2u64], 1.0f32], roughness: 0.9f32, glow: emit }
+}
+
+test "gpu_trace_rich_hit_textured_smooth_normal_and_glossy_bounce_metal" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        // Part A: Real Apple Metal GPU `trace_walk.wgsl::mesh_trace` + `apply_rich_hit`
+        let b = NativeGpuBackend.open_headless(64u32, 64u32, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+
+        // Build a single triangle on z=0 with tilted curved normals, UV [0.25..0.75],
+        // 2x2 red/cyan checkerboard texture, and HDR cyan emissive sign.
+        let n_left = pe_math.vec3(-0.5f32, 0.0f32, 0.8660254f32).normalize()
+        let n_right = pe_math.vec3(0.5f32, 0.0f32, 0.8660254f32).normalize()
+        let verts = Vec.new<art.ModelVertex>()
+        verts.push(art.ModelVertex.new(pe_math.vec3(-1.0f32, -1.0f32, 0.0f32), n_left, pe_math.Vec2.new(0.25f32, 0.25f32)))
+        verts.push(art.ModelVertex.new(pe_math.vec3(1.0f32, -1.0f32, 0.0f32), n_right, pe_math.Vec2.new(0.75f32, 0.25f32)))
+        verts.push(art.ModelVertex.new(pe_math.vec3(-1.0f32, 1.0f32, 0.0f32), n_left, pe_math.Vec2.new(0.25f32, 0.75f32)))
+        let pm = art.PrimitiveMesh { source: "rich_panel", vertices: move verts, indices: [0u32, 1u32, 2u32] }
+
+        let tex: [u8; 16] = [
+            255u8, 20u8, 20u8, 255u8,   20u8, 240u8, 255u8, 255u8,
+            255u8, 20u8, 20u8, 255u8,   20u8, 240u8, 255u8, 255u8,
+        ]
+        let src_rich = pe_render.cook_primitive_rich_rows(pm, pe_math.vec3(0.5f32, 3.0f32, 6.0f32), tex, 2u32, 2u32)
+        assert src_rich.len() == 1u64
+        let models = pe_render.Models.none()
+        models.meshes.push(move pm)
+        models.placed.push(pe_render.Placed {
+            mesh: 0u32, tag: 2001u32, look: pe_render.Look {}, place: pe_math.Mat4.identity()
+        })
+        let ts = pe_render.TracedScene.new(art.Geometry.new(), models)
+        let added = ts.attach_rich_rows(0u64, src_rich.view_of())
+        assert added == 1u64
+
+        let linked = pe_render.linked_text(RICH_HIT_GPU_TEST_WGSL, pe_render.TextOptions { lighting: true }) catch { _ => { assert false; return } }
+        let k = pe_render.Keeper.new(64u32, 64u32, 1u64 << 28u64)
+        let mod_tr = k.dev.create_shader_module("rich_hit_gpu", linked) catch { _ => { assert false; return } }
+        let pipe_tr = k.dev.create_compute_pipeline(0u32, mod_tr, "trace_rich_test", false) catch { _ => { assert false; return } }
+
+        let base_row = pe_render.BOX_ROWS.to_u32()
+        let node_rows = Vec.filled<art.RayRow>(base_row.to_u64(), art.RayRow.zero())
+        node_rows.append_copy(ts.mesh.rows)
+        let node_bytes = std.pod.vec_as_bytes<art.RayRow>(node_rows)
+        let nodes_buf = k.dev.create_buffer("rich_nodes", gpu.BufferDesc {
+            size: node_bytes.len()
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+        k.dev.queue_write_buffer(nodes_buf, 0u32, node_bytes)?
+
+        let block = pe_render.FrameBlock.new()
+        let .Some(frame_l) = pe_render.wgsl_struct_layout(pe_render.WGSL_GLOBAL, "Frame") else { assert false; return }
+        let .Some(mesh_off) = frame_l.offset("mesh") else { assert false; return }
+        block.words(mesh_off, [base_row, ts.mesh.tree, 7u32, 256u32])
+        let frame_buf = k.dev.create_buffer("rich_frame", gpu.BufferDesc {
+            size: block.bytes.len()
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+        k.dev.queue_write_buffer(frame_buf, 0u32, block.bytes.view_of())?
+
+        // Two rays hitting the SAME triangle: ray 0 near left red corner (-0.85, -0.85, 0), ray 1 near right cyan corner (+0.75, -0.85, 0)
+        let rays_f: [f32; 16] = [
+            -0.85f32, -0.85f32, 2.0f32, 0.001f32,   0.0f32, 0.0f32, -1.0f32, 10.0f32,
+             0.75f32, -0.85f32, 2.0f32, 0.001f32,   0.0f32, 0.0f32, -1.0f32, 10.0f32,
+        ]
+        let ray_bytes = Vec.with_capacity<u8>(64u64)
+        for v in rays_f { ray_bytes.push_u32_le(std.f32.to_bits(v)) }
+        let rays_buf = k.dev.create_buffer("rich_rays", gpu.BufferDesc {
+            size: 64u64
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+        k.dev.queue_write_buffer(rays_buf, 0u32, ray_bytes.view_of())?
+
+        let hits_size = 96u64
+        let hits_buf = k.dev.create_buffer("rich_hits", gpu.BufferDesc {
+            size: hits_size
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)
+        }) catch { _ => { assert false; return } }
+        let hits_read = k.dev.create_buffer("rich_hits_read", gpu.BufferDesc {
+            size: hits_size
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+
+        let bg0 = k.dev.create_bind_group(pipe_tr.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            rc_gpu_whole(0u32, frame_buf), rc_gpu_whole(13u32, nodes_buf),
+            rc_gpu_whole(60u32, rays_buf), rc_gpu_whole(61u32, hits_buf),
+        ]) catch { _ => { assert false; return } }
+        defer {
+            k.let_go([bg0.lease, hits_read.lease, hits_buf.lease, rays_buf.lease, frame_buf.lease, nodes_buf.lease, pipe_tr.lease, mod_tr.lease])
+        }
+
+        let none: [u32; 0] = []
+        let e = pe_gpu_abi.CommandEncoder.new()
+        e.begin_compute_pass("trace_rich_test")
+        e.set_compute_pipeline(pipe_tr)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg0, none)
+        e.dispatch_workgroups(1u32, 1u32, 1u32)
+        e.end_compute_pass()
+        e.copy_buffer_to_buffer(hits_buf, 0u32, hits_read, 0u32, hits_size.to_u32())
+        e.read_later(RC_GPU_READBACK_BASE + 300u32, hits_read, 0u32, hits_size.to_u32())
+        let _ = k.submit(e)?
+        assert send_and_wait(b.wgpu_ctx, mut k) is .Ok(_)
+        let hit_raw = match move rc_gpu_take_readback(b.wgpu_ctx, RC_GPU_READBACK_BASE + 300u32, hits_size) {
+            .Ok(v) => move v
+            .Err(why) => { std.sys.Stdio.eprintln(why); assert false; return }
+        }
+        // Left hit (words 0..11) vs Right hit (words 12..23) on the SAME triangle!
+        let l_t = rc_gpu_f32_at(hit_raw.view_of(), 0u64)
+        let l_r = rc_gpu_f32_at(hit_raw.view_of(), 1u64)
+        let l_b = rc_gpu_f32_at(hit_raw.view_of(), 3u64)
+        let l_nx = rc_gpu_f32_at(hit_raw.view_of(), 4u64)
+        let l_eb = rc_gpu_f32_at(hit_raw.view_of(), 10u64)
+        let r_t = rc_gpu_f32_at(hit_raw.view_of(), 12u64)
+        let r_r = rc_gpu_f32_at(hit_raw.view_of(), 13u64)
+        let r_b = rc_gpu_f32_at(hit_raw.view_of(), 15u64)
+        let r_nx = rc_gpu_f32_at(hit_raw.view_of(), 16u64)
+        let r_eb = rc_gpu_f32_at(hit_raw.view_of(), 22u64)
+        assert std.f32.abs(l_t - 2.0f32) < 0.01f32 && std.f32.abs(r_t - 2.0f32) < 0.01f32
+        // Micro-card texture recovers distinct red (left) vs cyan (right) on ONE triangle
+        assert l_r > 0.70f32 && l_r > l_b * 3.0f32
+        assert r_b > 0.70f32 && r_b > r_r * 3.0f32
+        // Smooth interpolated normal curves left vs right across the flat triangle
+        assert l_nx < -0.30f32 && r_nx > 0.25f32
+        // HDR cyan emissive preserved on GPU
+        assert l_eb > 5.0f32 && r_eb > 5.0f32
+
+        // Part B: Full live Metal GPU `Painter` scene exercising `update_probes` + `resolve_radiance_cache`
+        // + `glossy_trace` + `glossy_rc_resolve` + `glossy_filter/settle/apply` with glossy mirror floor & emissive walls!
+        let w = 320u32
+        let h = 180u32
+        let gpu2 = NativeGpuBackend.open_headless(w, h, .None)
+        defer { gpu2.close() }
+        assert gpu2.has_wgpu_native && gpu2.wgpu_ctx != 0u64
+        let _ = gpu2.measure_gpu(true)
+        let game = world.Game.default("rc_glossy_room", "RC Glossy Room")
+        let terrain = world.Terrain.default()
+        terrain.form = .Flat
+        terrain.water = .Dry
+        game.terrain = .Some(move terrain)
+        game.environment.vegetation = 0.0f32
+        let proj = world.Project.new(move game, world.SceneData.new("main"))
+        let cam_e = world.Entity.new("camera", "Camera")
+        cam_e.transform.translation = [0.0f32, 2.2f32, 4.5f32]
+        cam_e.camera = .Some(world.CameraSpec { target: [0.0f32, 1.3f32, 0.0f32], fov: 50.0f32, near_meters: .None, far_meters: .None })
+        proj.scene.entities.push(move cam_e)
+        let room_e = world.Entity.new("room", "Room")
+        let vis = world.VisualSpec.default()
+        vis.kind = "model"
+        vis.asset = .Some("room")
+        room_e.visual = .Some(move vis)
+        proj.scene.entities.push(move room_e)
+        let _ = proj.assets.insert("room", world.Asset {
+            format: "model", source: "room.glb", digest: "rc1", bytes: 0u64
+            license: "fixture", author: "", distribute: true, settings: "", surface: .None
+        })
+        let gs = match world.Arcade.at_rest(proj) {
+            .Ok(v) => v
+            .Err(why) => { std.sys.Stdio.eprintln(why); assert false; return }
+        }
+        let (_, limits) = gpu2.level(proj)
+        let room = RcTestRoom { model: art.Model.none(), base: art.Geometry.new() }
+        // Glossy reflective metallic floor + bright crimson back wall + glowing cyan beacon
+        let mirror_floor = art.Finish { color: [0.85f32, 0.85f32, 0.90f32, 1.0f32], roughness: 0.08f32, metallic: 0.92f32 }
+        rc_room_box_faces(mut room, move mirror_floor, [[0.0f32, 0.95f32, 0.0f32, 5.0f32, 0.05f32, 5.0f32]])
+        rc_room_box_faces(mut room, rc_room_paint([0.85f32, 0.12f32, 0.08f32], [2.5f32, 0.25f32, 0.10f32]), [[0.0f32, 2.8f32, -3.5f32, 5.0f32, 1.8f32, 0.05f32]])
+        rc_room_box_faces(mut room, rc_room_paint([0.10f32, 0.85f32, 0.95f32], [0.20f32, 3.5f32, 5.0f32]), [[3.0f32, 2.2f32, -1.0f32, 0.05f32, 1.2f32, 2.5f32]])
+        let RcTestRoom { model, base } = move room
+        model.source = "room"
+        let cat = art.Catalogue.new()
+        cat.models.push(move model)
+        cat.slots.push(0u32)
+        cat.labels.push((2000u32, "camera"))
+        cat.labels.push((2001u32, "room"))
+        let pack = pe_stage.ScenePack {
+            project: move proj, issues: [], library: world.MaterialLibrary {}, catalogue: move cat,
+            base: move base, textures: pe_render.Textures.none(), sky: art.SkyPackage {}, prefix: "", native: true
+        }
+        let k2 = pe_render.Keeper.within(w, h, limits)
+        let scene = match pe_stage.RunningScene.open(mut k2, move pack, gs, pe_stage.SceneOptions {
+            drawn: [w, h], shown: [w, h], binding: gpu2.largest_binding()
+        }) {
+            .Ok(s) => move s
+            .Err(why) => { std.sys.Stdio.eprintln(why); assert false; return }
+        }
+        for fi in 0u64..8u64 {
+            let lens = world.Lens.opening([0.0f32, 2.2f32, 4.5f32], [0.0f32, 1.3f32, 0.0f32], 50.0f32)
+            lens.cut = fi == 0u64
+            let _ = match scene.draw_lens(mut k2, gs, 1.0f32, .Some(move lens), true) {
+                .Ok(v) => v
+                .Err(why) => { std.sys.Stdio.eprintln(why); assert false; return }
+            }
+            let rep = match send_and_wait(gpu2.wgpu_ctx, mut k2) {
+                .Ok(r) => r
+                .Err(why) => { std.sys.Stdio.eprintln(why); assert false; return }
+            }
+            assert rep.validation_errors == 0u32
+        }
+        let hdr_bytes = match scene.painter.encode_hdr_region_readback(mut k2, true, 0u32, 0u32, w, h) {
+            .Ok(n) => n
+            .Err(why) => { std.sys.Stdio.eprintln(why); assert false; return }
+        }
+        assert send_and_wait(gpu2.wgpu_ctx, mut k2) is .Ok(_)
+        let hdr_raw = match move rc_gpu_take_readback(gpu2.wgpu_ctx, pe_render.HDR_REGION_READBACK_ID, hdr_bytes.to_u64()) {
+            .Ok(v) => move v
+            .Err(why) => { std.sys.Stdio.eprintln(why); assert false; return }
+        }
+        scene.painter.release_hdr_region_readback(mut k2)
+        let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(gpu2.wgpu_ctx, 0u64, 5000u32)
+        hear_from_card(gpu2.wgpu_ctx, mut k2)
+        let gpu_ms = 0.0f32
+        let timing_samples = 0u32
+        for row in gpu2.drain_gpu_timings() {
+            if row.total_ms > 0.0f32 { gpu_ms += row.total_ms; timing_samples += 1u32 }
+        }
+        let avg_gpu_ms = if timing_samples > 0u32 { gpu_ms / timing_samples.to_f32() } else { 0.0f32 }
+
+        let lit_pixels = 0u64
+        let max_r = 0.0f32
+        let max_b = 0.0f32
+        let idx = 0u64
+        while idx + 12u64 <= hdr_raw.len() {
+            let pr = rc_gpu_f32_at(hdr_raw.view_of(), idx / 4u64)
+            let pg = rc_gpu_f32_at(hdr_raw.view_of(), idx / 4u64 + 1u64)
+            let pb = rc_gpu_f32_at(hdr_raw.view_of(), idx / 4u64 + 2u64)
+            assert std.f32.is_finite(pr) && std.f32.is_finite(pg) && std.f32.is_finite(pb)
+            if pr + pg + pb > 0.05f32 { lit_pixels += 1u64 }
+            if pr > max_r { max_r = pr }
+            if pb > max_b { max_b = pb }
+            idx += 12u64
+        }
+        assert lit_pixels > 5000u64 && max_r > 0.5f32 && max_b > 0.5f32
+        std.sys.Stdio.eprintln("GI-1.0 Metal GPU rich-hit & live glossy+bounce: left=(r=${l_r},nx=${l_nx}), right=(b=${r_b},nx=${r_nx}), hdr_eb=${l_eb}, lit_px=${lit_pixels}, avg_gpu=${avg_gpu_ms}ms")
+    }
+}

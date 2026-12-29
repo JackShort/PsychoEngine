@@ -1,0 +1,267 @@
+/// Unit & parity tests for UE6-T2-D: Lumen-Class GI-1.0 World-Space Spatial-Hash Radiance Cache
+/// and Per-Triangle Smooth/Textured Rich Hit Shading.
+namespace pe_render
+
+test "GI-1.0 radiance cache: zero thin-wall leakage across 2 cm opposing faces" {
+    let cfg = RadianceCacheConfig {
+        buckets: 512u32
+        min_cell: 0.125f32
+        lod_scale: 0.025f32
+        ema_alpha: 0.25f32
+        evict_frames: 30u32
+        flags: RC_FLAG_ENABLED | RC_FLAG_FAST_DYNAMIC | RC_FLAG_TRACK_STATS
+    }
+    let rc = RadianceCacheCpu.new(cfg)
+    let cam = pe_math.vec3(0.0f32, 1.5f32, 3.0f32)
+    // Two opposing faces of a 2 cm thin wall inside the EXACT same 12.5 cm spatial voxel
+    let p_lit = pe_math.vec3(1.04f32, 1.52f32, 0.03f32)
+    let p_dark = pe_math.vec3(1.02f32, 1.52f32, 0.03f32)
+    let n_lit = pe_math.vec3(1.0f32, 0.0f32, 0.0f32)
+    let n_dark = pe_math.vec3(-1.0f32, 0.0f32, 0.0f32)
+
+    let k_lit = rc_make_key_cpu(p_lit, n_lit, cam, cfg.min_cell, cfg.lod_scale)
+    let k_dark = rc_make_key_cpu(p_dark, n_dark, cam, cfg.min_cell, cfg.lod_scale)
+    assert k_lit.lod == k_dark.lod
+    assert k_lit.normal_id != k_dark.normal_id
+    assert k_lit.key_lo != k_dark.key_lo || k_lit.key_hi != k_dark.key_hi
+
+    // Check antipodal separation across all 6 cardinal axes and 8 octant diagonals
+    let dirs: [pe_math.Vec3; 14] = [
+        pe_math.vec3(1.0f32, 0.0f32, 0.0f32),
+        pe_math.vec3(0.0f32, 1.0f32, 0.0f32),
+        pe_math.vec3(0.0f32, 0.0f32, 1.0f32),
+        pe_math.vec3(1.0f32, 1.0f32, 0.0f32),
+        pe_math.vec3(1.0f32, -1.0f32, 0.0f32),
+        pe_math.vec3(0.0f32, 1.0f32, 1.0f32),
+        pe_math.vec3(1.0f32, 1.0f32, 1.0f32),
+        pe_math.vec3(-1.0f32, 1.0f32, 1.0f32),
+        pe_math.vec3(1.0f32, -1.0f32, 1.0f32),
+        pe_math.vec3(1.0f32, 1.0f32, -1.0f32),
+        pe_math.vec3(0.2f32, 0.9f32, -0.3f32),
+        pe_math.vec3(-0.7f32, 0.1f32, 0.7f32),
+        pe_math.vec3(0.01f32, 0.01f32, 0.999f32),
+        pe_math.vec3(0.01f32, -0.01f32, -0.999f32),
+    ]
+    for d in dirs {
+        let a = rc_quantize_normal_cpu(d)
+        let b = rc_quantize_normal_cpu(d.neg())
+        assert a < 50u32 && b < 50u32 && a != b
+    }
+
+    // Inject bright red on +X face and dark shadow on -X face over 4 frames
+    for fr in 1u32..5u32 {
+        rc.frame = fr
+        assert rc.accumulate(p_lit, n_lit, cam, pe_math.vec3(12.0f32, 0.25f32, 0.10f32))
+        assert rc.accumulate(p_dark, n_dark, cam, pe_math.vec3(0.0f32, 0.0f32, 0.0f32))
+        rc.resolve_and_evict()
+    }
+    let q_lit = rc.query(p_lit, n_lit, cam)
+    let q_dark = rc.query(p_dark, n_dark, cam)
+    assert q_lit.valid && q_dark.valid
+    assert q_lit.rgb.x > 11.9f32 && q_lit.rgb.y < 0.3f32
+    // Strictly 0.0 cross-leakage on the dark side of the 2 cm wall
+    assert q_dark.rgb.x == 0.0f32 && q_dark.rgb.y == 0.0f32 && q_dark.rgb.z == 0.0f32
+}
+
+test "GI-1.0 radiance cache: power-of-two camera-distance LOD and 1-4 frame dynamic convergence" {
+    let min_cell = 0.125f32
+    let lod_scale = 0.025f32
+    let cam = pe_math.Vec3.zero()
+    let prev_sz = 0.0f32
+    for dist in [0.5f32, 2.0f32, 5.0f32, 10.0f32, 25.0f32, 60.0f32, 200.0f32] {
+        let p = pe_math.vec3(dist, 0.0f32, 0.0f32)
+        let lod = rc_compute_lod_cpu(p, cam, min_cell, lod_scale)
+        let sz = rc_cell_size_cpu(min_cell, lod)
+        assert lod <= RC_MAX_LOD
+        assert sz >= prev_sz
+        let ratio = sz / min_cell
+        let expected = std.f32.exp2(lod.to_f32())
+        assert std.f32.abs(ratio - expected) < 1e-5f32
+        prev_sz = sz
+    }
+
+    // Dynamic lighting flip: settle steady at 1.0, then switch to 10.0 -> converges within 1-4 frames
+    let rc = RadianceCacheCpu.new(RadianceCacheConfig { buckets: 128u32, ema_alpha: 0.20f32, ..RadianceCacheConfig.standard() })
+    let p = pe_math.vec3(2.0f32, 1.0f32, 0.0f32)
+    let n = pe_math.vec3(0.0f32, 1.0f32, 0.0f32)
+    for fr in 1u32..9u32 {
+        rc.frame = fr
+        assert rc.accumulate(p, n, cam, pe_math.vec3(1.0f32, 1.0f32, 1.0f32))
+        rc.resolve_and_evict()
+    }
+    let steady = rc.query(p, n, cam)
+    assert steady.valid && std.f32.abs(steady.rgb.x - 1.0f32) < 0.01f32
+
+    // Flip bright warm lamp ON: (10.0, 4.0, 1.0)
+    let target = pe_math.vec3(10.0f32, 4.0f32, 1.0f32)
+    rc.frame = 9u32
+    assert rc.accumulate(p, n, cam, target)
+    rc.resolve_and_evict()
+    let f1 = rc.query(p, n, cam)
+    // Frame 1 jumps >75% of the way immediately via fast dynamic EMA
+    assert f1.valid && f1.rgb.x > 7.5f32
+
+    for fr in 10u32..13u32 {
+        rc.frame = fr
+        assert rc.accumulate(p, n, cam, target)
+        rc.resolve_and_evict()
+    }
+    let f4 = rc.query(p, n, cam)
+    // Within 4 frames >96% converged (<0.35 residual on 10.0)
+    assert f4.valid && std.f32.abs(f4.rgb.x - 10.0f32) < 0.35f32 && std.f32.abs(f4.rgb.y - 4.0f32) < 0.20f32
+
+    // Flip lamp OFF to 0.0: converges to dark within 4 frames
+    for fr in 13u32..17u32 {
+        rc.frame = fr
+        assert rc.accumulate(p, n, cam, pe_math.Vec3.zero())
+        rc.resolve_and_evict()
+    }
+    let dark = rc.query(p, n, cam)
+    assert dark.valid && dark.rgb.x < 0.08f32 && dark.rgb.y < 0.05f32
+}
+
+test "GI-1.0 radiance cache: 50,000+ cell stress, LRU eviction, NaN/Inf immunity, and determinism" {
+    // 1. High-volume 55,000 cell insertion into 65,536-cell standard table (deterministic parity)
+    let run_stress = |buckets: u32, total_cells: u32, frames: u32| -> (u32, u32, u64) {
+        let rc = RadianceCacheCpu.new(RadianceCacheConfig {
+            buckets
+            min_cell: 0.125f32
+            lod_scale: 0.0f32
+            ema_alpha: 0.25f32
+            evict_frames: 6u32
+            flags: RC_FLAG_ENABLED | RC_FLAG_FAST_DYNAMIC | RC_FLAG_TRACK_STATS
+        })
+        let cam = pe_math.Vec3.zero()
+        let per_frame = total_cells / frames
+        let evicted_total = 0u32
+        for fr in 0u32..frames {
+            rc.frame = fr + 1u32
+            for i in 0u32..per_frame {
+                let id = fr * per_frame + i
+                let gx = (id % 64u32).to_f32() * 0.125f32 + 0.05f32
+                let gy = ((id / 64u32) % 32u32).to_f32() * 0.125f32 + 0.05f32
+                let gz = (id / 2048u32).to_f32() * 0.125f32 + 0.05f32
+                let norm = if (id & 1u32) == 0u32 { pe_math.vec3(0.0f32, 1.0f32, 0.0f32) } else { pe_math.vec3(0.0f32, -1.0f32, 0.0f32) }
+                // Periodically inject NaN / Inf / negative values to prove sanitization
+                let rad = if (id % 997u32) == 0u32 {
+                    pe_math.vec3(std.f32.NAN, std.f32.INFINITY, -5.0f32)
+                } else {
+                    pe_math.vec3(((id % 17u32).to_f32() + 1.0f32) * 0.25f32, 0.5f32, 1.25f32)
+                }
+                let _ = rc.accumulate(pe_math.vec3(gx, gy, gz), norm, cam, rad)
+            }
+            rc.resolve_and_evict()
+            evicted_total += rc.stat_evicted
+        }
+        // Verify zero NaN/Inf/negative across the entire hash table and compute deterministic digest
+        let h = 0xcbf2_9ce4_8422_2325u64
+        for c in rc.cells {
+            assert std.f32.is_finite(c.rad_r) && c.rad_r >= 0.0f32 && c.rad_r <= RC_MAX_RADIANCE
+            assert std.f32.is_finite(c.rad_g) && c.rad_g >= 0.0f32 && c.rad_g <= RC_MAX_RADIANCE
+            assert std.f32.is_finite(c.rad_b) && c.rad_b >= 0.0f32 && c.rad_b <= RC_MAX_RADIANCE
+            assert std.f32.is_finite(c.history) && c.history >= 0.0f32
+            h = (h ^ c.key_lo.to_u64()).wrapping_mul(0x100_0000_01b3u64)
+            h = (h ^ std.f32.to_bits(c.rad_r).to_u64()).wrapping_mul(0x100_0000_01b3u64)
+        }
+        (rc.stat_active, evicted_total, h)
+    }
+
+    // 55,000 insertions into 4096-bucket (65,536-slot) table across 10 frames (TTL=6 -> evicts frames 1..3!)
+    let (active_a, ev_a, digest_a) = run_stress(4096u32, 55_000u32, 10u32)
+    let (active_b, ev_b, digest_b) = run_stress(4096u32, 55_000u32, 10u32)
+    assert active_a == active_b && ev_a == ev_b && digest_a == digest_b
+    assert active_a > 30_000u32 && active_a <= 65_536u32
+    assert ev_a > 10_000u32
+
+    // Oversubscribed 50,000 insertions into small 256-bucket (4,096-slot) table -> heavy per-bucket LRU eviction
+    let (active_s, ev_s, _) = run_stress(256u32, 50_000u32, 25u32)
+    assert active_s <= 4096u32 && ev_s > 5_000u32
+}
+
+test "Rich hit shading: per-vertex smooth normals, 2x2 micro-card texture, HDR emissive & BVH row wiring" {
+    // 2x2 RGBA8 texture: left half bright red, right half bright cyan
+    let tex: [u8; 16] = [
+        255u8, 20u8, 20u8, 255u8,   20u8, 240u8, 255u8, 255u8,
+        255u8, 20u8, 20u8, 255u8,   20u8, 240u8, 255u8, 255u8,
+    ]
+    let card = art.bake_micro_card_2x2(tex, 2u32, 2u32, [0.25f32, 0.25f32], [0.75f32, 0.25f32], [0.25f32, 0.75f32])
+    let n0 = pe_math.vec3(-0.5f32, 0.8660254f32, 0.0f32).normalize()
+    let n1 = pe_math.vec3(0.5f32, 0.8660254f32, 0.0f32).normalize()
+    let n2 = pe_math.vec3(0.0f32, 0.8660254f32, 0.5f32).normalize()
+    let flags = art.RICH_HIT_FLAG_SMOOTH_NORMALS | art.RICH_HIT_FLAG_VERTEX_ALBEDO | art.RICH_HIT_FLAG_MICRO_CARD | art.RICH_HIT_FLAG_EMISSIVE_RGB
+    let row = art.pack_rich_hit_row(
+        n0, n1, n2,
+        pe_math.vec3(1.0f32, 1.0f32, 1.0f32),
+        pe_math.vec3(1.0f32, 1.0f32, 1.0f32),
+        pe_math.vec3(1.0f32, 1.0f32, 1.0f32),
+        0.0f32, 1.0f32, 0.0f32,
+        pe_math.vec3(0.0f32, 4.0f32, 12.0f32),
+        card[0u64], card[1u64], card[2u64], card[3u64], flags,
+    )
+    let flat_n = pe_math.vec3(0.0f32, 1.0f32, 0.0f32)
+    let h_left = art.eval_rich_hit_cpu(row, 0.05f32, 0.05f32, flat_n, pe_math.vec3(0.5f32, 0.5f32, 0.5f32), 0.0f32, pe_math.Vec3.one())
+    let h_right = art.eval_rich_hit_cpu(row, 0.90f32, 0.05f32, flat_n, pe_math.vec3(0.5f32, 0.5f32, 0.5f32), 0.0f32, pe_math.Vec3.one())
+    // Smooth normal tilts left near v0 and right near v1
+    assert h_left.normal.x < -0.35f32 && h_right.normal.x > 0.35f32
+    assert std.f32.abs(h_left.normal.length() - 1.0f32) < 0.002f32
+    // Textured micro-card recovers red on left half and cyan on right half of the SAME triangle
+    assert h_left.albedo.x > 0.75f32 && h_left.albedo.z < 0.15f32
+    assert h_right.albedo.z > 0.75f32 && h_right.albedo.x < 0.20f32
+    // Per-vertex emissive weight turns HDR cyan sign ON near v1 and OFF near v0
+    assert h_right.emissive_rgb.z > 9.0f32 && h_right.emissive_rgb.y > 3.0f32
+    assert h_left.emissive_rgb.z < 1.0f32
+
+    // Verify TracedScene + RayLayout rich row attachment keeps zero extra bindings
+    let mesh = art.build_primitive(art.VisualSpec.new("box", [1.0f32, 1.0f32, 1.0f32]))?
+    let rich_rows = cook_primitive_rich_rows(mesh, pe_math.vec3(0.0f32, 2.0f32, 6.0f32), tex, 2u32, 2u32)
+    assert rich_rows.len() == mesh.indices.len() / 3u64
+    let models = Models.none()
+    models.meshes.push(move mesh)
+    models.placed.push(Placed { mesh: 0u32, tag: 2001u32, look: Look {}, place: pe_math.Mat4.identity() })
+    let ts = TracedScene.new(art.Geometry.new(), models)
+    let before_rows = ts.rows
+    let added = ts.attach_rich_rows(0u64, rich_rows.view_of())
+    assert added == rich_rows.len() && ts.rich_triangles == added && ts.rows == before_rows + added
+    let ray_rich = lay_out_rays_rich(ts.mesh, 4u32, [rich_rows])
+    assert ray_rich.rows.len() == 4u64 + added * 2u64
+    assert std.f32.to_bits(ray_rich.rows[0u64].hi[0u64]) == 4u32 + added.to_u32()
+}
+
+test "GI-1.0 radiance cache: GPU lifecycle, WGSL lints, struct layout lockstep & Keeper zero-leak" {
+    // 1. Struct byte sizes lockstep against WGSL
+    assert std.mem.size_of<RadianceCacheHeader>() == RC_HEADER_BYTES
+    assert std.mem.size_of<RcBatchOpGpu>() == 48u64
+    assert std.mem.size_of<art.RichHitRow>() == art.RICH_HIT_ROW_BYTES
+    let rc_op_layout = wgsl_struct_layout(WGSL_RADIANCE_CACHE, "RcBatchOp")
+    assert rc_op_layout is .Some(_)
+    if rc_op_layout is .Some(st) { assert st.size == 48u64 }
+
+    // 2. WGSL browser lints on standalone radiance_cache.wgsl, probes.wgsl, glossy.wgsl, and trace*
+    assert find_wgsl_hidden_builtins(WGSL_RADIANCE_CACHE).is_empty()
+    assert find_wgsl_unclear_operators(WGSL_RADIANCE_CACHE).is_empty()
+    assert find_wgsl_lost_stores(WGSL_RADIANCE_CACHE).is_empty()
+    let probes_linked = linked_text(WGSL_PROBES, TextOptions { lighting: true })?
+    assert find_wgsl_hidden_builtins(probes_linked).is_empty()
+    assert find_wgsl_unclear_operators(probes_linked).is_empty()
+    assert find_wgsl_lost_stores(probes_linked).is_empty()
+    let glossy_linked = linked_text(glossy_text(.Apart)?, TextOptions { lighting: true })?
+    assert find_wgsl_hidden_builtins(glossy_linked).is_empty()
+    assert find_wgsl_unclear_operators(glossy_linked).is_empty()
+    assert find_wgsl_lost_stores(glossy_linked).is_empty()
+
+    // 3. RadianceCache GPU allocation, dispatch, and clean zero-leak teardown
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let rc = RadianceCache.new(mut k, RadianceCacheConfig.compact())?
+    assert k.total() == RadianceCacheConfig.compact().buffer_bytes()
+    rc.begin_frame(mut k.dev, 2u32)?
+    let e = pe_gpu_abi.CommandEncoder.new()
+    rc.record_clear(mut e)
+    rc.record_resolve(mut e)
+    assert e.stream.compute_dispatches == 2u32
+    let fence = k.submit(e)?
+    assert k.dev.complete_fence(fence)
+    rc.leave(mut k)
+    let fence2 = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(fence2)
+    assert k.total() == 0u64 && k.dev.leases.live_count() == 0u64
+}

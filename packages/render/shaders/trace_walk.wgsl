@@ -6,10 +6,81 @@
 // reflections, 4 lamp shadows), visit limit per probe ray. The walk sits
 // with the native light sources, whose lamp visibility uses it; trace.wgsl
 // lights what it finds.
-struct MeshHit{t:f32,n:vec3f,albedo:vec3f,emission:f32,front:bool}
+struct MeshHit{t:f32,n:vec3f,albedo:vec3f,emission:f32,front:bool,emissive_rgb:vec3f}
 const MESH_PROBES=1u;
 const MESH_REFLECTIONS=2u;
 const MESH_LAMPS=4u;
+const RICH_FLAG_SMOOTH_NORMALS:u32=1u;
+const RICH_FLAG_VERTEX_ALBEDO:u32=2u;
+const RICH_FLAG_MICRO_CARD:u32=4u;
+const RICH_FLAG_EMISSIVE_RGB:u32=8u;
+fn unpack_rich_rgb_e(w:u32)->vec4f{
+    let c=unpack4x8unorm(w);
+    return vec4f(c.xyz*c.xyz,c.w);
+}
+fn unpack_rich_oct32(w:u32)->vec3f{
+    return vis_oct_decode(unpack2x16snorm(w));
+}
+fn apply_rich_hit(
+    h_in:MeshHit,
+    rich:OESceneNode,
+    u:f32,
+    v:f32,
+    facing:bool,
+    m0:vec3f,
+    m1:vec3f,
+    m2:vec3f,
+    tint:vec3f,
+)->MeshHit{
+    var h=h_in;
+    let flags=bitcast<u32>(rich.lo.w)&0xffffu;
+    let bw=max(0.,1.-u-v);
+    if (flags&RICH_FLAG_SMOOTH_NORMALS)!=0u{
+        let n0=unpack_rich_oct32(bitcast<u32>(rich.hi.x));
+        let n1=unpack_rich_oct32(bitcast<u32>(rich.hi.y));
+        let n2=unpack_rich_oct32(bitcast<u32>(rich.hi.z));
+        let ln=n0*bw+n1*u+n2*v;
+        if dot(ln,ln)>1e-12{
+            let wn=m0*ln.x+m1*ln.y+m2*ln.z;
+            let wn2=dot(wn,wn);
+            if wn2>1e-20{
+                let smooth_n=wn*inverseSqrt(wn2);
+                h.n=select(-smooth_n,smooth_n,facing);
+            }
+        }
+    }
+    var vert_emit_w=1.;
+    if (flags&RICH_FLAG_VERTEX_ALBEDO)!=0u{
+        let c0=unpack_rich_rgb_e(bitcast<u32>(rich.lo.x));
+        let c1=unpack_rich_rgb_e(bitcast<u32>(rich.lo.y));
+        let c2=unpack_rich_rgb_e(bitcast<u32>(rich.lo.z));
+        let interp=c0*bw+c1*u+c2*v;
+        h.albedo=interp.xyz*tint;
+        vert_emit_w=interp.w;
+    }
+    if (flags&RICH_FLAG_MICRO_CARD)!=0u{
+        let q00=unpack_rich_rgb_e(bitcast<u32>(rich.reflectance.x));
+        let q10=unpack_rich_rgb_e(bitcast<u32>(rich.reflectance.y));
+        let q01=unpack_rich_rgb_e(bitcast<u32>(rich.reflectance.z));
+        let q11=unpack_rich_rgb_e(bitcast<u32>(rich.reflectance.w));
+        let s_coord=sat(u);
+        let t_coord=sat(v);
+        let top=mix(q00,q10,s_coord);
+        let bot=mix(q01,q11,s_coord);
+        let card=mix(top,bot,t_coord);
+        if (flags&RICH_FLAG_VERTEX_ALBEDO)!=0u{
+            h.albedo=h.albedo*card.xyz;
+        }else{
+            h.albedo=card.xyz*tint;
+        }
+        vert_emit_w=vert_emit_w*card.w;
+    }
+    if (flags&RICH_FLAG_EMISSIVE_RGB)!=0u{
+        let hdr_e=unpack_rgb9e5(bitcast<u32>(rich.hi.w));
+        h.emissive_rgb=hdr_e*vert_emit_w;
+    }
+    return h;
+}
 fn mesh_enabled(use_bit:u32)->bool{return oe_has(oe_traced)&&f.mesh.y>0u&&(f.mesh.z&use_bit)!=0u;}
 fn mesh_inverse(d:vec3f)->vec3f{return 1./select(vec3f(1e-12),d,abs(d)>vec3f(1e-12));}
 fn mesh_slab(r:OESceneNode,o:vec3f,inv:vec3f)->vec2f{
@@ -23,11 +94,19 @@ fn mesh_slab(r:OESceneNode,o:vec3f,inv:vec3f)->vec2f{
 // outside and passes through the back of a closed one, which is the inside
 // of a solid around its origin.
 fn mesh_trace(o:vec3f,d:vec3f,tmin:f32,tmax:f32,limit:u32,shadow:bool)->MeshHit{
-    var h=MeshHit(tmax,vec3f(0.,1.,0.),vec3f(0.),0.,true);
+    var h=MeshHit(tmax,vec3f(0.,1.,0.),vec3f(0.),0.,true,vec3f(0.));
     let inv=mesh_inverse(d);
     var i=f.mesh.x;
     let end=f.mesh.x+f.mesh.y;
     var visits=0u;
+    var best_rich:u32=0u;
+    var best_u:f32=0.;
+    var best_v:f32=0.;
+    var best_facing:bool=true;
+    var best_m0:vec3f=vec3f(1.,0.,0.);
+    var best_m1:vec3f=vec3f(0.,1.,0.);
+    var best_m2:vec3f=vec3f(0.,0.,1.);
+    var best_tint:vec3f=vec3f(1.);
     loop{
         if i>=end||visits>=limit{break;}
         visits++;
@@ -51,6 +130,7 @@ fn mesh_trace(o:vec3f,d:vec3f,tmin:f32,tmax:f32,limit:u32,shadow:bool)->MeshHit{
             if q.x>h.t||q.y<max(q.x,tmin){j=u32(n.lo.w);continue;}
             let count=u32(n.hi.w);
             if count==0u{j++;continue;}
+            let leaf_rich=bitcast<u32>(n.reflectance.x);
             for(var k=1u;k<=count;k++){
                 let t=nodes[j+k];
                 let e1=t.hi.xyz;let e2=t.reflectance.xyz;
@@ -80,10 +160,22 @@ fn mesh_trace(o:vec3f,d:vec3f,tmin:f32,tmax:f32,limit:u32,shadow:bool)->MeshHit{
                 h.front=front;
                 h.albedo=vec3f(fract(t.lo.w),fract(t.hi.w),t.reflectance.w)*info.lo.xyz;
                 h.emission=floor(t.lo.w)/16.+info.lo.w;
+                h.emissive_rgb=vec3f(0.);
+                best_rich=select(0u,leaf_rich+k-1u,leaf_rich!=0u);
+                best_u=u;
+                best_v=v;
+                best_facing=det>0.;
+                best_m0=m.lo.xyz;
+                best_m1=m.hi.xyz;
+                best_m2=m.reflectance.xyz;
+                best_tint=info.lo.xyz;
             }
             j=u32(n.lo.w);
         }
         i=u32(node.lo.w);
+    }
+    if best_rich!=0u{
+        h=apply_rich_hit(h,nodes[best_rich],best_u,best_v,best_facing,best_m0,best_m1,best_m2,best_tint);
     }
     return h;
 }
