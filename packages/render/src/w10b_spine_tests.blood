@@ -1,0 +1,283 @@
+/// Wave W10B-SPINE Unit & Integration Tests:
+///   1. 10-slot `SpineSlot` ordering, names, round-trip parsing, and `LiveFrameSpine` audit JSON
+///   2. Compact `RenderToggles` (`< 64 B`, `Copy`), `dissect_cases()` 8 canonical ablations,
+///      `dissect_cases_from()`, and `from_environment()`
+///   3. Aggressive compile-time `Signals` WGSL permutation specialization (`strip_lamps`,
+///      `strip_traces`, `strip_soft_shadows`): default bit-exact identity, function body stripping,
+///      and `BG_LAYOUT_RENDER_AUTO` binding filtering (`omits_binding` / `filter_forward_reads`)
+///   4. Live `Painter` + `LiveFrameSpine` with all 7 Wave W10 GPU stages (`W10-G1..G7`) dormant
+///      (0 VRAM / 0 extra GPU leases) vs ALL 7 active simultaneously (`hwrt_tlas`, `vis_binned`,
+///      `hair_groom`, `rt_translucency`, `restir_gi_pt`, `hdr10_display`, `cross_vendor_upscale`)
+///      + resize + dynamic toggle-off + `Painter.leave` (0 leaked GPU leases!)
+///   5. `RenderToggles` pass gating (`lamps`, `traces`, `soft_shadows`, `ddgi`, `clouds`, `fog`)
+///      and `format_gpu_dissect_json` structured output across all 8 canonical dissection cases.
+namespace pe_render
+
+priv fn w10b_test_picture(width: u32, height: u32, with_lamps: bool) -> Picture fails { art.ArtError } {
+    let box_mesh = art.build_primitive(art.VisualSpec.new("box", [1.5f32, 1.5f32, 1.5f32]))?
+    let models = Models.none()
+    models.meshes.push(move box_mesh)
+    models.placed.push(Placed {
+        mesh: 0u32, tag: 3001u32
+        look: Look { color: pe_math.vec3(0.65f32, 0.62f32, 0.58f32), roughness: 0.35f32 }
+        place: pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.75f32, 0.0f32))
+    })
+    let lamps: Vec<Lamp> = if with_lamps {
+        [
+            Lamp {
+                id: "spine_key"
+                light: art.RadianceLight {
+                    pos_radius: [-2.5f32, 3.0f32, 2.0f32, 16.0f32]
+                    color_watts: [1.0f32, 0.85f32, 0.65f32, 220.0f32]
+                    direction: [0.0f32, -1.0f32, 0.0f32, 0.0f32]
+                    cone: [-1.0f32, -1.0f32, 0.0f32, 0.0f32]
+                }
+                shadow: .Proxy
+            },
+        ]
+    } else {
+        []
+    }
+    let none = pe_math.Vec4.zero()
+    let gray = pe_math.vec4(0.32f32, 0.34f32, 0.30f32, 0.0f32)
+    Picture {
+        lens: Lens {
+            eye: pe_math.vec3(0.0f32, 2.2f32, 6.0f32)
+            target: pe_math.vec3(0.0f32, 0.8f32, 0.0f32)
+            near: 0.1f32, far: 300.0f32, width, height
+        }
+        scenery: art.Geometry.new()
+        models: move models
+        textures: Textures.none()
+        lamps: move lamps
+        still: [art.BoxProxy {
+            min: [-1.0f32, 0.0f32, -1.0f32, 0.0f32], max: [1.0f32, 1.5f32, 1.0f32, 0.0f32]
+            albedo: [0.65f32, 0.62f32, 0.58f32, 1.0f32]
+        }]
+        absent: FWD_ABSENT_ALL
+        sky: SkyLight {
+            sun: pe_math.vec4(0.32f32, 0.86f32, 0.39f32, 3.2f32)
+            direct: pe_math.vec4(1.0f32, 0.95f32, 0.88f32, 1.0f32)
+            solar: pe_math.vec4(0.32f32, 0.86f32, 0.39f32, 1.0f32)
+            lunar: none, aerial: none
+            ambient_gain: 1.0f32, ambient: pe_math.vec3(0.3f32, 0.35f32, 0.45f32)
+            diffuse: [none; 9]
+            table: Vec.filled<u8>(8u64 * 4u64 * 8u64, 0u8), table_size: [8u32, 4u32]
+        }
+        now: Conditions {
+            exposure: 1.0f32
+            display: [none; 5]
+            weather: pe_math.vec4(0.0f32, 0.25f32, 0.0f32, -10.0f32)
+            fog: 0.15f32
+            land: gray, trail: gray, lake: gray
+        }
+        tier: .Standard, traces: true
+    }
+}
+
+test "w10b_spine_slots_and_render_toggles_dissect_cases" {
+    // 1. Compact RenderToggles & PainterOptions fit well below guard limits.
+    assert std.mem.size_of<RenderToggles>() < 64u64
+    assert std.mem.size_of<PainterOptions>() < 104u64
+
+    // 2. All 10 SpineSlots have unique sequential ordinals and round-trip names.
+    let slots = SpineSlot.all()
+    assert slots.len() == 10u64
+    for i in 0u64..10u64 {
+        assert slots[i].ordinal() == i.to_u32()
+        assert SpineSlot.from_name(slots[i].name()) == .Some(slots[i])
+    }
+    assert SpineSlot.from_name("unknown_slot") is .None
+
+    // 3. Canonical 8-case ablation suite matches UE5 ProfileGPU/ShowFlags dissection set.
+    let cases = RenderToggles.dissect_cases()
+    assert cases.len() == 8u64
+    assert cases[0u64].0 == "full" && cases[0u64].1 == RenderToggles.default()
+    assert cases[1u64].0 == "no_lamps" && !cases[1u64].1.lamps && cases[1u64].1.traces
+    assert cases[2u64].0 == "no_traces" && !cases[2u64].1.traces && cases[2u64].1.lamps
+    assert cases[3u64].0 == "no_soft_shadows" && !cases[3u64].1.soft_shadows
+    assert cases[4u64].0 == "no_ddgi" && !cases[4u64].1.ddgi
+    assert cases[5u64].0 == "no_clouds" && !cases[5u64].1.clouds
+    assert cases[6u64].0 == "no_fog" && !cases[6u64].1.fog
+    assert cases[7u64].0 == "base_only"
+        && !cases[7u64].1.lamps && !cases[7u64].1.traces && !cases[7u64].1.soft_shadows
+        && !cases[7u64].1.ddgi && !cases[7u64].1.clouds && !cases[7u64].1.fog
+
+    // 4. dissect_cases_from preserves extra W10/serialization toggles cleanly.
+    let base_w10 = RenderToggles { hwrt_tlas: true, serialize_passes: true }
+    let derived = RenderToggles.dissect_cases_from(base_w10)
+    assert derived.len() == 8u64
+    assert derived[1u64].1.hwrt_tlas && derived[1u64].1.serialize_passes && !derived[1u64].1.lamps
+
+    // 5. RenderToggles.default() has zero W10 stages enabled; all_w10_enabled() activates all 7.
+    assert !RenderToggles.default().has_any_w10_stage()
+    assert RenderToggles.all_w10_enabled().has_any_w10_stage()
+    assert RenderToggles.default().to_json().contains("\"lamps\":true")
+}
+
+test "w10b_spine_signals_wgsl_specialization_strips_and_preserves_default_identity" {
+    let base_src = forward_text(ForwardText {})?
+    let def_sig = Signals {}
+    assert !def_sig.is_specialized()
+    let def_linked = linked_text(def_sig.link(base_src)?, TextOptions { lighting: true })?
+    // Default (all strip_* = false) is 100% bit-exact identity!
+    assert def_sig.specialize_linked(def_linked) == def_linked
+
+    // 1. strip_lamps = true strips local lamp loops and omits bindings {33, 34, 44, 45, 46} only.
+    let no_lamps_sig = def_sig.with_toggles(RenderToggles { lamps: false })
+    assert no_lamps_sig.strip_lamps && !no_lamps_sig.strip_traces && !no_lamps_sig.strip_soft_shadows
+    assert no_lamps_sig.omits_binding(33u32) && no_lamps_sig.omits_binding(34u32)
+    assert no_lamps_sig.omits_binding(44u32) && no_lamps_sig.omits_binding(45u32) && no_lamps_sig.omits_binding(46u32)
+    assert !no_lamps_sig.omits_binding(13u32) && !no_lamps_sig.omits_binding(28u32) && !no_lamps_sig.omits_binding(29u32)
+    let stripped_lamps = no_lamps_sig.specialize_linked(def_linked)
+    assert stripped_lamps.len < def_linked.len
+    assert place(stripped_lamps, "fn lamp_light_plain(") is .Some(_)
+    assert place(stripped_lamps, "{var lit:Reflections;return lit;}") is .Some(_)
+    assert place(stripped_lamps, "{var lit:CoatLamps;return lit;}") is .Some(_)
+    assert place(stripped_lamps, "{var lit:Tress;return lit;}") is .Some(_)
+    assert place(stripped_lamps, "{var empty:Incident;return empty;}") is .Some(_)
+
+    // 2. strip_traces = true replaces trace_walk functions and omits binding {13}.
+    let no_traces_sig = def_sig.with_toggles(RenderToggles { traces: false })
+    assert no_traces_sig.strip_traces && no_traces_sig.omits_binding(13u32) && !no_traces_sig.omits_binding(33u32)
+    let stripped_traces = no_traces_sig.specialize_linked(def_linked)
+    assert stripped_traces.len < def_linked.len
+    assert place(stripped_traces, "fn traced_proxy_visibility(") is .Some(_)
+    assert place(stripped_traces, "fn mesh_enabled(use_bit:u32)->bool{return false;}") is .Some(_)
+
+    // 3. strip_soft_shadows = true replaces PCSS sun_soft & lamp_soft with lean PCF paths.
+    let no_soft_sig = def_sig.with_toggles(RenderToggles { soft_shadows: false })
+    assert no_soft_sig.strip_soft_shadows && !no_soft_sig.omits_binding(33u32) && !no_soft_sig.omits_binding(13u32)
+    let stripped_soft = no_soft_sig.specialize_linked(def_linked)
+    assert stripped_soft.len < def_linked.len
+    assert place(stripped_soft, "{return sun_four(i,uv,z);}") is .Some(_)
+    assert place(stripped_soft, "lamp_pcf(view,view.rect.xy+(ndc*vec2f(.5,-.5)+.5)*view.rect.zw,lamp_clip_depth(view,d))") is .Some(_)
+}
+
+test "w10b_spine_painter_all_seven_w10_stages_dormant_vs_active_and_zero_leaks" {
+    // Part A: Default Painter allocates ZERO Wave W10 GPU resources and leaves 0 leaked leases.
+    let k0 = Keeper.new(64u32, 32u32, 512u64 << 20u64)
+    let pic0 = w10b_test_picture(64u32, 32u32, true)?
+    let p0 = Painter.new(mut k0, pic0, PainterOptions {})?
+    assert !p0.has_w10_resources()
+    let f0 = p0.draw(mut k0, pic0, Onset { cut: true, jitter: false })?
+    assert k0.dev.complete_fence(f0)
+    assert !p0.has_w10_resources()
+    assert !p0.uses_hwrt_tlas() && !p0.uses_vis_binned() && !p0.uses_hair_groom()
+    assert !p0.uses_rt_translucency() && !p0.uses_restir_gi_pt() && !p0.uses_hdr10_display()
+    assert !p0.uses_cross_vendor_upscale()
+    assert p0.spine_slot_executed(.DirectLight)
+    assert p0.spine_slot_executed(.IndirectGI)
+    assert p0.spine_slot_executed(.PostToneMap)
+    assert p0.spine_slot_executed(.Upscale)
+    assert p0.spine_slot_executed(.DisplayEncode)
+    assert !p0.spine_slot_executed(.PreCompute)
+    assert !p0.spine_slot_executed(.VisResolve)
+    assert !p0.spine_slot_executed(.Hair)
+    p0.leave(mut k0)
+    let f0d = k0.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k0.dev.complete_fence(f0d) && k0.dev.leases.live_count() == 0u64
+
+    // Part B: ALL 7 Wave W10 GPU stages activated simultaneously across all 10 SpineSlots!
+    let k1 = Keeper.new(128u32, 64u32, 1u64 << 30u64)
+    k1.dev.set_features(
+        pe_gpu_abi.FEAT_SUBGROUPS
+            | pe_gpu_abi.FEAT_BINDLESS_TEXTURES
+            | pe_gpu_abi.FEAT_MULTI_DRAW_INDIRECT
+            | pe_gpu_abi.FEAT_UPSCALE_SPATIAL
+            | pe_gpu_abi.FEAT_UPSCALE_TEMPORAL
+            | pe_gpu_abi.FEAT_UPSCALE_FSR3,
+    )
+    let pic1 = w10b_test_picture(64u32, 32u32, true)?
+    let all_w10 = RenderToggles.all_w10_enabled()
+    all_w10.serialize_passes = true
+    let p1 = Painter.new(mut k1, pic1, PainterOptions { shown: .Some([128u32, 64u32]), toggles: all_w10 })?
+    let f1 = p1.draw(mut k1, pic1, Onset { cut: true, jitter: true })?
+    assert k1.dev.complete_fence(f1)
+
+    // Every single W10 stage (W10-G1..G7) ran and every single one of the 10 SpineSlots executed!
+    assert p1.has_w10_resources()
+    assert p1.uses_hwrt_tlas()
+    assert p1.uses_vis_binned()
+    assert p1.uses_hair_groom()
+    assert p1.uses_rt_translucency()
+    assert p1.uses_restir_gi_pt()
+    assert p1.uses_hdr10_display()
+    assert p1.uses_cross_vendor_upscale()
+    for sl in SpineSlot.all() {
+        assert p1.spine_slot_executed(sl)
+    }
+    let spine_json = p1.frame_spine_json()
+    assert spine_json.contains("\"hwrt_tlas\"")
+    assert spine_json.contains("\"vis_material_bin\"")
+    assert spine_json.contains("\"hair_groom_sim_dsm\"")
+    assert spine_json.contains("\"hair_groom_resolve\"")
+    assert spine_json.contains("\"rt_translucency\"")
+    assert spine_json.contains("\"restir_gi_pt\"")
+    assert spine_json.contains("\"cross_vendor_upscale\"")
+    assert spine_json.contains("\"hdr10_display\"")
+
+    // Steady frame 2 + ReSTIR PT switch + resize + toggle-off cleanly releases all 7 W10 stages!
+    p1.set_restir_pt_mode(mut k1, true)
+    let f2 = p1.draw(mut k1, pic1, Onset { cut: false, jitter: true })?
+    assert k1.dev.complete_fence(f2)
+    assert p1.uses_restir_gi_pt()
+
+    pic1.lens.width = 80u32
+    pic1.lens.height = 40u32
+    p1.resize_targets(mut k1, [80u32, 40u32], [160u32, 80u32])?
+    let f3 = p1.draw(mut k1, pic1, Onset { cut: true, jitter: true })?
+    assert k1.dev.complete_fence(f3)
+    assert p1.uses_hwrt_tlas() && p1.uses_vis_binned() && p1.uses_hair_groom()
+    assert p1.uses_rt_translucency() && p1.uses_restir_gi_pt() && p1.uses_hdr10_display() && p1.uses_cross_vendor_upscale()
+
+    // Dynamically disable all 7 W10 stages AND specialize out lamps/traces/soft shadows!
+    let bare = RenderToggles { lamps: false, traces: false, soft_shadows: false, ddgi: false, clouds: false, fog: false }
+    p1.set_render_toggles(mut k1, bare)?
+    assert !p1.has_w10_resources()
+    assert p1.signals.strip_lamps && p1.signals.strip_traces && p1.signals.strip_soft_shadows
+    let f4 = p1.draw(mut k1, pic1, Onset { cut: true, jitter: false })?
+    assert k1.dev.complete_fence(f4)
+    assert !p1.spine_slot_executed(.PreCompute) && !p1.spine_slot_executed(.VisResolve) && !p1.spine_slot_executed(.Hair)
+    assert !p1.spine_slot_executed(.IndirectGI) && !p1.spine_slot_executed(.Reflections)
+    assert pe_gpu_abi.validate_command_words(k1.dev.stream.cmds.view_of()) is .Some(_)
+
+    // Teardown via Painter.leave -> 0 leaked GPU leases!
+    p1.leave(mut k1)
+    let f_done = k1.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k1.dev.complete_fence(f_done)
+    assert k1.dev.leases.live_count() == 0u64
+    assert k1.dev.leases.retired_count() == 0u64
+}
+
+test "w10b_spine_format_gpu_dissect_json_covers_all_eight_cases" {
+    let cases = RenderToggles.dissect_cases()
+    let samples = Vec.with_capacity<GpuDissectSample>(cases.len())
+    for i in 0u64..cases.len() {
+        let (name, tog) = cases[i]
+        let ms = 10.0f64 - i.to_f64() * 0.8f64
+        let sp = LiveFrameSpine.new(tog)
+        sp.begin_frame(1u32, tog)
+        sp.record_executed(.DirectLight, "forward_direct", "default", "lamps", tog.lamps, 0i64, 0u32, 4u32)
+        samples.push(GpuDissectSample {
+            case_name: name.clone()
+            toggles: tog
+            ms
+            forward_ms: ms * 0.6f64
+            dispatches: 12u64
+            draw_calls: 4u64
+            leaked_leases: 0u64
+            spine_json: sp.to_json()
+        })
+    }
+    let json = format_gpu_dissect_json([2560u32, 1440u32], 4u32, "dissect", RenderToggles.default(), samples.view_of())
+    assert json.contains("\"operation\":\"profile.gpu\"")
+    assert json.contains("\"mode\":\"dissect\"")
+    assert json.contains("\"case\":\"full\"")
+    assert json.contains("\"case\":\"no_lamps\"")
+    assert json.contains("\"case\":\"base_only\"")
+    assert json.contains("\"stripLamps\":true")
+    assert json.contains("\"deltaMs\"")
+    assert json.contains("\"preCompute\"")
+    assert json.contains("\"displayEncode\"")
+}

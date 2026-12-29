@@ -59,6 +59,7 @@ fn linked_command(host: EnginePluginHost, def: pe_plugin.CommandDef) -> CommandS
 
 fn command_catalog(host: EnginePluginHost) -> Vec<CommandSpec> {
     let rows = all_core_commands()
+    rows.push(profile_gpu_command_spec())
     let names = host.commands_names()
     for name in names {
         if host.commands.get_view(name) is .Some(def) { rows.push(linked_command(host, def)) }
@@ -284,3 +285,242 @@ declare function studio(): {
     compare(left:PreviewResult,right:PreviewResult):Promise<{verdict:string,conditionsMatch:boolean,difference:{changed:number}}>}
 }
 "###
+
+// ---------------------------------------------------------------------------
+// W10B-SPINE: Built-in `pe profile.gpu --dissect` Catalog Spec & Runner
+// ---------------------------------------------------------------------------
+
+/// Command catalog specification for `profile.gpu` (`ShowFlags` / `ProfileGPU` analog).
+pub fn profile_gpu_command_spec() -> CommandSpec {
+    CommandSpec {
+        name: "profile.gpu"
+        domain: "profile"
+        grant: .None
+        effect: "test"
+        signature: "dissect?:boolean lamps?:boolean traces?:boolean softShadows?:boolean ddgi?:boolean clouds?:boolean fog?:boolean serializePasses?:boolean visBinned?:boolean hwrtTlas?:boolean hairGroom?:boolean rtTranslucency?:boolean restirGiPt?:boolean hdr10Display?:boolean crossVendorUpscale?:boolean width?:integer height?:integer frames?:integer"
+        summary: "Dissect live 10-slot FrameGraph GPU passes across RenderToggles ablations (full, no_lamps, no_traces, no_soft_shadows, no_ddgi, no_clouds, no_fog, base_only) with per-ablation delta ms, compile-time WGSL specialization flags, and spine breakdowns."
+        needs_session: false
+        result: "operation mode extent:array framesPerCase:integer baselineMs:number ablations:array"
+    }
+}
+
+/// Returns the catalog JSON description for `profile.gpu` (`pe describe profile.gpu`).
+pub fn profile_gpu_describe_json(host: EnginePluginHost) -> str {
+    catalog_description(host, profile_gpu_command_spec(), host.catalog_digest())
+}
+
+/// Options controlling `pe profile.gpu [--dissect]` execution (`< 64 B`, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct ProfileGpuOptions {
+    pub dissect: bool = false
+    pub width: u32 = 128u32
+    pub height: u32 = 64u32
+    pub frames: u32 = 2u32
+    pub toggles: pe_render.RenderToggles = pe_render.RenderToggles {}
+}
+
+priv fn profile_gpu_point_lamp(id: str, pos: pe_math.Vec3, rgb: [f32; 3], watts: f32, radius: f32) -> pe_render.Lamp {
+    pe_render.Lamp {
+        id: id.clone()
+        light: art.RadianceLight {
+            pos_radius: [pos.x, pos.y, pos.z, radius]
+            color_watts: [rgb[0u64], rgb[1u64], rgb[2u64], watts]
+            direction: [0.0f32, -1.0f32, 0.0f32, 0.0f32]
+            cone: [-1.0f32, -1.0f32, 0.0f32, 0.0f32]
+        }
+        shadow: .Proxy
+    }
+}
+
+priv fn profile_gpu_test_picture(width: u32, height: u32) -> Result<pe_render.Picture, EngineFault> {
+    let box_mesh = art.build_primitive(art.VisualSpec.new("box", [1.5f32, 1.5f32, 1.5f32])) catch {
+        e => return .Err(EngineFault.new("render_error", "profile.gpu box mesh failed: ${e}"))
+    }
+    let sphere_mesh = art.build_primitive(art.VisualSpec.new("sphere", [1.2f32, 1.2f32, 1.2f32])) catch {
+        e => return .Err(EngineFault.new("render_error", "profile.gpu sphere mesh failed: ${e}"))
+    }
+    let models = pe_render.Models.none()
+    models.meshes.push(move box_mesh)
+    models.meshes.push(move sphere_mesh)
+    models.placed.push(pe_render.Placed {
+        mesh: 0u32, tag: 1u32
+        look: pe_render.Look { color: pe_math.vec3(0.65f32, 0.62f32, 0.58f32), roughness: 0.42f32 }
+        place: pe_math.Mat4.from_translation(pe_math.vec3(-1.2f32, 0.75f32, 0.0f32))
+    })
+    models.placed.push(pe_render.Placed {
+        mesh: 1u32, tag: 2u32
+        look: pe_render.Look { color: pe_math.vec3(0.75f32, 0.78f32, 0.85f32), roughness: 0.18f32, metallic: 0.85f32 }
+        place: pe_math.Mat4.from_translation(pe_math.vec3(1.4f32, 0.6f32, -0.4f32))
+    })
+    let lamps: Vec<pe_render.Lamp> = [
+        profile_gpu_point_lamp("key", pe_math.vec3(-3.0f32, 3.2f32, 2.0f32), [1.0f32, 0.86f32, 0.70f32], 240.0f32, 18.0f32),
+        profile_gpu_point_lamp("rim", pe_math.vec3(3.2f32, 2.6f32, -1.8f32), [0.45f32, 0.72f32, 1.0f32], 180.0f32, 18.0f32),
+    ]
+    let still: Vec<art.BoxProxy> = [
+        art.BoxProxy {
+            min: [-2.0f32, 0.0f32, -0.8f32, 0.0f32], max: [-0.4f32, 1.5f32, 0.8f32, 0.0f32]
+            albedo: [0.65f32, 0.62f32, 0.58f32, 1.0f32]
+        },
+    ]
+    let none = pe_math.Vec4.zero()
+    let gray = pe_math.vec4(0.32f32, 0.34f32, 0.30f32, 0.0f32)
+    .Ok(pe_render.Picture {
+        lens: pe_render.Lens {
+            eye: pe_math.vec3(0.0f32, 2.2f32, 6.0f32)
+            target: pe_math.vec3(0.0f32, 0.8f32, 0.0f32)
+            near: 0.1f32, far: 300.0f32, width, height
+        }
+        scenery: art.Geometry.new()
+        models: move models
+        textures: pe_render.Textures.none()
+        lamps: move lamps
+        still: move still
+        absent: pe_render.FWD_ABSENT_ALL
+        sky: pe_render.SkyLight {
+            sun: pe_math.vec4(0.32f32, 0.86f32, 0.39f32, 3.2f32)
+            direct: pe_math.vec4(1.0f32, 0.95f32, 0.88f32, 1.0f32)
+            solar: pe_math.vec4(0.32f32, 0.86f32, 0.39f32, 1.0f32)
+            lunar: none, aerial: none
+            ambient_gain: 1.0f32, ambient: pe_math.vec3(0.3f32, 0.35f32, 0.45f32)
+            diffuse: [none; 9]
+            table: Vec.filled<u8>(8u64 * 4u64 * 8u64, 0u8), table_size: [8u32, 4u32]
+        }
+        now: pe_render.Conditions {
+            exposure: 1.0f32
+            display: [none; 5]
+            weather: pe_math.vec4(0.0f32, 0.35f32, 0.0f32, -10.0f32)
+            fog: 0.18f32
+            land: gray, trail: gray, lake: gray
+        }
+        tier: .Standard, traces: true
+    })
+}
+
+/// Runs `profile.gpu` across the canonical `RenderToggles.dissect_cases_from(...)` suite (when
+/// `opts.dissect == true`) or a single toggle configuration, invoking `on_submit(mut dev)` after
+/// each frame so callers with live Metal/Vulkan/D3D12 backends can supply real GPU hardware timing
+/// while pure-Venom callers fall back cleanly to wall-clock encoder timing.
+pub fn run_profile_gpu_json_with(
+    opts: ProfileGpuOptions,
+    on_submit: |mut pe_gpu_abi.GpuDevice| -> f64,
+) -> Result<str, EngineFault> {
+    let w = std.num.clamp(opts.width, 16u32, 3840u32)
+    let h = std.num.clamp(opts.height, 16u32, 2160u32)
+    let frames = std.num.clamp(opts.frames, 1u32, 32u32)
+    let cases: Vec<(str, pe_render.RenderToggles)> = if opts.dissect {
+        pe_render.RenderToggles.dissect_cases_from(opts.toggles)
+    } else {
+        [("custom", opts.toggles)]
+    }
+    let samples = Vec.with_capacity<pe_render.GpuDissectSample>(cases.len())
+    for ci in 0u64..cases.len() {
+        let (case_name, toggles) = cases[ci]
+        let pic = profile_gpu_test_picture(w, h)?
+        let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+        let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions { toggles }) {
+            .Ok(p) => move p
+            .Err(err) => return .Err(EngineFault.new("render_error", "profile.gpu open (${case_name}): ${err}"))
+        }
+        let total_ms = 0.0f64
+        let total_fwd_ms = 0.0f64
+        let last_dispatches = 0u64
+        let last_draws = 0u64
+        let spine_json = "{}"
+        // Warmup frame 0 (cold cache / pipeline init) + measured frames
+        let total_runs = frames + 1u32
+        for fi in 0u32..total_runs {
+            let d0 = k.dev.stream.compute_dispatches
+            let r0 = k.dev.stream.draw_calls
+            let t0 = world.profile_clock_ns()
+            let fence = match painter.next(mut k, pic, pe_render.Onset { cut: fi == 0u32, jitter: false }) {
+                .Ok(f) => f
+                .Err(err) => {
+                    painter.leave(mut k)
+                    return .Err(EngineFault.new("render_error", "profile.gpu draw (${case_name}): ${err}"))
+                }
+            }
+            let gpu_ms = on_submit(mut k.dev)
+            let _ = k.dev.complete_fence(fence)
+            let wall_ms = (world.profile_clock_ns() - t0).to_f64() / 1.0e6f64
+            let frame_ms = if gpu_ms > 0.0f64 { gpu_ms } else { wall_ms }
+            let disp = std.u32.saturating_sub(k.dev.stream.compute_dispatches, d0).to_u64()
+            let draws = std.u32.saturating_sub(k.dev.stream.draw_calls, r0).to_u64()
+            if fi > 0u32 {
+                total_ms += frame_ms
+                total_fwd_ms += frame_ms
+                last_dispatches = disp
+                last_draws = draws
+            }
+            if fi + 1u32 == total_runs {
+                spine_json = painter.frame_spine_json()
+            }
+        }
+        painter.leave(mut k)
+        let f_done = k.submit(pe_gpu_abi.CommandEncoder.new()) catch {
+            e => return .Err(EngineFault.new("render_error", "profile.gpu teardown (${case_name}): ${e}"))
+        }
+        let _ = on_submit(mut k.dev)
+        let _ = k.dev.complete_fence(f_done)
+        let leaked = k.dev.leases.live_count()
+        let avg_ms = total_ms / frames.to_f64()
+        let avg_fwd_ms = total_fwd_ms / frames.to_f64()
+        samples.push(pe_render.GpuDissectSample {
+            case_name: case_name.clone()
+            toggles
+            ms: avg_ms
+            forward_ms: avg_fwd_ms
+            dispatches: last_dispatches
+            draw_calls: last_draws
+            leaked_leases: leaked
+            spine_json: move spine_json
+        })
+    }
+    let mode = if opts.dissect { "dissect" } else { "single" }
+    .Ok(pe_render.format_gpu_dissect_json([w, h], frames, mode, opts.toggles, samples.view_of()))
+}
+
+/// Pure-Venom `profile.gpu` entry point called directly by `pe profile.gpu [--dissect]`.
+pub fn run_profile_gpu_json(opts: ProfileGpuOptions) -> Result<str, EngineFault> {
+    run_profile_gpu_json_with(opts, |mut _dev: pe_gpu_abi.GpuDevice| -> f64 { 0.0f64 })
+}
+
+test "w10b_spine_profile_gpu_catalog_and_dissect_report" {
+    assert all_core_commands().len() == 194u64
+    let host = EnginePluginHost.new()
+    let cat = command_catalog(host)
+    let found = false
+    for i in 0u64..cat.len() {
+        if cat[i].name == "profile.gpu" { found = true; break }
+    }
+    assert found
+    let desc = profile_gpu_describe_json(host)
+    assert desc.contains("\"name\":\"profile.gpu\"") && desc.contains("\"dissect\"")
+
+    let dissect_json = match run_profile_gpu_json(ProfileGpuOptions { dissect: true, width: 64u32, height: 32u32, frames: 1u32 }) {
+        .Ok(j) => j
+        .Err(f) => { assert false; f.message }
+    }
+    assert dissect_json.contains("\"operation\":\"profile.gpu\"")
+    assert dissect_json.contains("\"mode\":\"dissect\"")
+    assert dissect_json.contains("\"case\":\"full\"")
+    assert dissect_json.contains("\"case\":\"no_lamps\"")
+    assert dissect_json.contains("\"case\":\"no_traces\"")
+    assert dissect_json.contains("\"case\":\"no_soft_shadows\"")
+    assert dissect_json.contains("\"case\":\"no_ddgi\"")
+    assert dissect_json.contains("\"case\":\"no_clouds\"")
+    assert dissect_json.contains("\"case\":\"no_fog\"")
+    assert dissect_json.contains("\"case\":\"base_only\"")
+    assert dissect_json.contains("\"leakedLeases\":0")
+    assert !dissect_json.contains("\"leakedLeases\":1")
+
+    let w10_json = match run_profile_gpu_json(ProfileGpuOptions {
+        dissect: false, width: 64u32, height: 32u32, frames: 1u32
+        toggles: pe_render.RenderToggles.all_w10_enabled()
+    }) {
+        .Ok(j) => j
+        .Err(f) => { assert false; f.message }
+    }
+    assert w10_json.contains("\"hwrt_tlas\"") && w10_json.contains("\"vis_material_bin\"")
+    assert w10_json.contains("\"hair_groom_resolve\"") && w10_json.contains("\"hdr10_display\"")
+    assert w10_json.contains("\"leakedLeases\":0")
+}

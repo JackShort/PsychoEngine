@@ -21589,7 +21589,7 @@ var<private> hair_tint:vec3f;
 
 
 
-fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f32,radius:f32,spot:bool,known:f32)->f32{
+fn lamp_soft(index:u32,v_idx:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f32,radius:f32,spot:bool,known:f32)->f32{
     let m=view.clip;
     let row0=vec3f(m[0].x,m[1].x,m[2].x);
     let row1=vec3f(m[0].y,m[1].y,m[2].y);
@@ -21600,83 +21600,108 @@ fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f3
     let sy=row1/max(1e-12,dot(row1,row1));
     let side=f32(textureDimensions(local_depth).x);
     let unit=2./view.lens.x;
+    let half_unit=.5*unit;
+    let free_base=1.5*unit;
+    let inv_tan=1./view.lens.w;
     let depth=view.lens.z/(view.lens.z-view.lens.y);
     let inverse=1./d;
+    let half_inv=.5*inverse;
+    let two_inv=2.*inverse;
 
-    let facing=dot(q-origin,n);
+    let to_q=q-origin;
+    let facing=dot(to_q,n);
     let plane=select(vec3f(0.,0.,inverse),vec3f(dot(sx,n),dot(sy,n),dot(axis,n))/facing,abs(facing)>1e-5);
+    let plane_ndc=dot(plane,vec3f(ndc,1.));
 
     let cone=.8*view.lens.w/max(radius,1e-4);
 
 
 
     let hair=known>0.;
-    let reach=clamp(max(2.*radius,select(0.,HAIR_SPREAD,hair))*inverse/view.lens.w,1.5*unit,max(16.*unit,.25));
+    let pen_m=max(2.*radius,select(0.,HAIR_SPREAD,hair));
+    let reach=clamp(pen_m*inverse*inv_tan,free_base,max(16.*unit,.25));
+
+
+    let along=select(0.,length(to_q)*inverse,hair);
 
 
     let middle=(ndc*vec2f(.5,-.5)+.5)*view.rect.z+view.rect.xy;
-    let whole=all(abs(ndc)<=vec2f(1.-.5*unit-reach));
+    let whole=all(abs(ndc)<=vec2f(1.-half_unit-reach));
     let stride=vec2f(.5,-.5)*view.rect.z;
 
     var beside=vec2u(0u);
-    if !spot{
+    if !spot&&!whole{
         let x=normalize(sx);let y=normalize(sy);
         if abs(ndc.x)+reach>1.{beside.x=lamp_beside(index,axis,x*sign(ndc.x),y);}
         if abs(ndc.y)+reach>1.{beside.y=lamp_beside(index,axis,y*sign(ndc.y),x);}
     }
+
     let s=f.clip*vec4f(q,1.);
     let px=(s.xy/max(s.w,1e-6)*vec2f(.5,-.5)+.5)*f.screen.xy;
     let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
     let spin=TAU*fract(52.9829189*fract(dot(px,vec2f(.06711056,.00583715)))+phase);
 
-    let seen=soft_share(max(2.*radius,select(0.,HAIR_SPREAD,hair)),q);
-    let search=soft_taps(u32(f32(select(max(f.cascade.y,8u),4u,hair))*clamp(reach/(16.*unit),1.,2.)),seen);
+    let seen=clamp(pen_m*f.lens.x*.25/max(s.w,1e-3),0.,1.);
+    let inv_16_unit=1./(16.*unit);
+    let search=soft_taps(u32(f32(select(max(f.cascade.y,8u),4u,hair))*clamp(reach*inv_16_unit,1.,2.)),seen);
     let start=vec2f(cos(spin),sin(spin));
-    let per_depth=1./depth;
     let per_near=1./view.lens.y;
+    let neg_scale=-per_near/depth;
     var near=0.;var found=0.;var covered=0.;
     var aside=0.;var passed=0.;
-    var turn=start;var per=1./f32(search);var spread=reach;
+    var turn=start;
+    let step_r=reach/f32(search);
+    var far=.5*step_r;
 
-
-    for(var k=0u;k<search+4u;k++){
-        let close=k>=search;
-        if k==search{
-            if found+passed>0.{break;}
-            if all(abs(ndc)<=vec2f(1.-2.*unit)){
-
-
-                let a=vec4f(.5303301,-.6773166,.1036742,.8537137);
-                let b=vec4f(0.,.6204775,-1.1813136,1.1135184);
-                let x=(a*start.x-b*start.y)*unit;
-                let y=(b*start.x+a*start.y)*unit;
-                let u=vec4i((middle.x+x*stride.x)*side);
-                let v=vec4i((middle.y+y*stride.y)*side);
-                let z=vec4f(textureLoad(local_depth,vec2i(u.x,v.x),0,0),textureLoad(local_depth,vec2i(u.y,v.y),0,0),
-                    textureLoad(local_depth,vec2i(u.z,v.z),0,0),textureLoad(local_depth,vec2i(u.w,v.w),0,0));
-                let blockers=(1.-z*per_depth)*per_near;
-                let surface=dot(plane,vec3f(ndc,1.))+plane.x*x+plane.y*y;
-                let hit=select(vec4f(0.),vec4f(1.),blockers>clamp(surface,vec4f(inverse),vec4f(2.*inverse)));
-                near=dot(hit,blockers);found=dot(hit,vec4f(1.));
-                break;
-            }
-
-            turn=start;per=.25;spread=1.5*unit;
-        }
-
-
-        let far=(f32(select(k,k-search,close))+.5)*per*spread;
+    for(var k=0u;k<search;k++){
         let o=turn*far;
         turn=golden_turn(turn);
-        let c=ndc+o;
         var tap=vec3f(middle+o*stride,1.);
-        if !whole{tap=lamp_tap(view.rect.xyz,.5*unit,beside,c);}
-        let blocker=(1.-textureLoad(local_depth,vec2i(tap.xy*side),0,0)*per_depth)*per_near*tap.z;
-        if blocker>clamp(dot(plane,vec3f(c,1.)),.5*inverse,2.*inverse){
-            if !close{covered+=1.;}
-            let inside=max(0.,far-1.5*unit)*cone;
+        if !whole{tap=lamp_tap(view.rect.xyz,half_unit,beside,ndc+o);}
+        let blocker=fma(textureLoad(local_depth,vec2i(tap.xy*side),0,0),neg_scale,per_near)*tap.z;
+        if blocker>clamp(plane_ndc+dot(plane.xy,o),half_inv,two_inv){
+            covered+=1.;
+            let inside=max(0.,far-free_base)*cone;
             if blocker>inverse+inside{near+=blocker;found+=1.;}
             else if blocker>inverse+.5*inside{aside+=blocker;passed+=1.;}
+        }
+        far+=step_r;
+    }
+
+
+    if found+passed==0.{
+        if all(abs(ndc)<=vec2f(1.-2.*unit)){
+
+
+            let a=vec4f(.5303301,-.6773166,.1036742,.8537137);
+            let b=vec4f(0.,.6204775,-1.1813136,1.1135184);
+            let x=(a*start.x-b*start.y)*unit;
+            let y=(b*start.x+a*start.y)*unit;
+            let u=vec4i((middle.x+x*stride.x)*side);
+            let v=vec4i((middle.y+y*stride.y)*side);
+            let z=vec4f(textureLoad(local_depth,vec2i(u.x,v.x),0,0),textureLoad(local_depth,vec2i(u.y,v.y),0,0),
+                textureLoad(local_depth,vec2i(u.z,v.z),0,0),textureLoad(local_depth,vec2i(u.w,v.w),0,0));
+            let blockers=fma(z,vec4f(neg_scale),vec4f(per_near));
+            let surface=plane_ndc+plane.x*x+plane.y*y;
+            let hit=select(vec4f(0.),vec4f(1.),blockers>clamp(surface,vec4f(inverse),vec4f(two_inv)));
+            near=dot(hit,blockers);found=dot(hit,vec4f(1.));
+        }else{
+
+            turn=start;
+            let close_step=.25*free_base;
+            var cfar=.5*close_step;
+            for(var k=0u;k<4u;k++){
+                let o=turn*cfar;
+                turn=golden_turn(turn);
+                let tap=lamp_tap(view.rect.xyz,half_unit,beside,ndc+o);
+                let blocker=fma(textureLoad(local_depth,vec2i(tap.xy*side),0,0),neg_scale,per_near)*tap.z;
+                if blocker>clamp(plane_ndc+dot(plane.xy,o),half_inv,two_inv){
+                    let inside=max(0.,cfar-free_base)*cone;
+                    if blocker>inverse+inside{near+=blocker;found+=1.;}
+                    else if blocker>inverse+.5*inside{aside+=blocker;passed+=1.;}
+                }
+                cfar+=close_step;
+            }
         }
     }
     if found==0.{
@@ -21691,48 +21716,58 @@ fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f3
     }
 
     let width=radius*max(0.,d*near/found-1.);
-    var disk=clamp(width*inverse/view.lens.w,unit,reach);
-    var taps=soft_taps(u32(f32(max(f.cascade.z,12u))*clamp(disk/(16.*unit),1.,2.)),seen);
-    var free=1.5*unit;
-    var least=.5*inverse;var most=2.*inverse;
-    var along=0.;
+    var disk=clamp(width*inverse*inv_tan,unit,reach);
+    var taps=soft_taps(u32(f32(max(f.cascade.z,12u))*clamp(disk*inv_16_unit,1.,2.)),seen);
+    let depth_near=-depth*view.lens.y;
+    var free=free_base;
+    var least=half_inv;var most=two_inv;
     var through=vec3f(0.);
     if hair{
 
 
-        free=max(HAIR_SPREAD*inverse/view.lens.w,1.5*unit);
+        free=max(HAIR_SPREAD*inverse*inv_tan,free_base);
 
         if disk<=free{taps=8u;}
         disk=max(disk,free);
         least=1./(d+2.*HAIR_SPREAD);most=1./max(.5*d,d-2.*HAIR_SPREAD);
-        along=length(q-origin)*inverse;
     }
     let expanded=hair&&disk>reach;
     var lit=0.;
-    turn=start;per=1./f32(taps);
+    turn=start;
+    let per=1./f32(taps);
     for(var k=0u;k<taps;k++){
-        let o=turn*(disk_reach(k,per)*disk);
+        let r_k=disk_reach(k,per)*disk;
+        let o=turn*r_k;
         turn=golden_turn(turn);
-        let c=ndc+o;
-        var tap=vec3f(middle+o*stride,1.);
+        var tap_xy=middle+o*stride;
+        var tap_z=1.;
+        var inv_tap_z=1.;
 
 
-        let border=expanded&&any(abs(c)>vec2f(1.-.5*unit));
+        let border=expanded&&any(abs(ndc+o)>vec2f(1.-half_unit));
         if !whole||border{
+            let c=ndc+o;
             var faces=beside;
             if border&&!spot&&any(abs(c)>vec2f(1.)){
+                let cm=lamp_entry_at(v_idx).clip;
+                let csx=normalize(vec3f(cm[0].x,cm[1].x,cm[2].x));
+                let csy=normalize(vec3f(cm[0].y,cm[1].y,cm[2].y));
+                let caxis=vec3f(cm[0].w,cm[1].w,cm[2].w);
                 let x=abs(c.x)>=abs(c.y);
-                let out=normalize(select(sy,sx,x))*sign(select(c.y,c.x,x));
-                faces=vec2u(lamp_beside(index,axis,out,normalize(select(sx,sy,x))));
+                let out=select(csy,csx,x)*sign(select(c.y,c.x,x));
+                faces=vec2u(lamp_beside(index,caxis,out,select(csx,csy,x)));
             }
-            tap=lamp_tap(view.rect.xyz,.5*unit,faces,c);
+            let tap=lamp_tap(view.rect.xyz,half_unit,faces,c);
+            tap_xy=tap.xy;
+            tap_z=tap.z;
+            inv_tap_z=1./tap.z;
         }
-        let edge=max(clamp(dot(plane,vec3f(c,1.)),least,most),inverse+max(0.,length(o)-free)*cone);
+        let edge=max(clamp(plane_ndc+dot(plane.xy,o),least,most),inverse+max(0.,r_k-free)*cone);
         if hair{
-            let first=1./((1.-textureLoad(local_depth,vec2i(tap.xy*side),0,0)*per_depth)*per_near*tap.z);
+            let first=1./(fma(textureLoad(local_depth,vec2i(tap_xy*side),0,0),neg_scale,per_near)*tap_z);
             through+=exp(-hair_stop*max(0.,(1./edge-first)*along));
         }
-        if known<1.{lit+=textureSampleCompareLevel(local_depth,local_filter,tap.xy,0,depth*(1.-view.lens.y*edge/tap.z));}
+        if known<1.{lit+=textureSampleCompareLevel(local_depth,local_filter,tap_xy,0,fma(edge*inv_tap_z,depth_near,depth));}
     }
     if hair{
 
@@ -21811,7 +21846,7 @@ fn lamp_unshaded(index:u32,light:OESceneLamp,p:vec3f,n:vec3f,soft:bool,allow_mes
             if pos.w>0.&&pos.z>=0.&&pos.z<=pos.w&&all(abs(ndc)<=vec2f(select(1.1,1.,spot))){
                 let radius=lamp_source_radius(light);
                 if known>0.||(soft&&radius>0.&&(f.shading.x&LOCAL_SOFT_BIT)!=0u&&!oe_compact()&&dot(n,n)>.5){
-                    return lamp_soft(index,view,q,n,origin,ndc,pos.w,radius,spot,known);
+                    return lamp_soft(index,v-1u,view,q,n,origin,ndc,pos.w,radius,spot,known);
                 }
                 return lamp_pcf(view,view.rect.xy+(ndc*vec2f(.5,-.5)+.5)*view.rect.zw,pos.z/pos.w);
             }
