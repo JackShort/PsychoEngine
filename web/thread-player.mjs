@@ -64,32 +64,10 @@ export function pe_prepare_run() {
   const cpu = pe_control(e)
   Atomics.add(cpu, 1, 1)
   try {
-    let warmUntil = 0
     for (;;) {
-      if (Atomics.load(cpu, 2)) return
-      if (e.pe_prepare_help()) {
-        warmUntil = performance.now() + 0.5
-        continue
-      }
-      if (warmUntil > 0) {
-        let spins = 0
-        while (spins < 512) {
-          if (Atomics.load(cpu, 2)) return
-          if ((Atomics.load(cpu, 16) | Atomics.load(cpu, 32)) & 1) break
-          spins++
-        }
-        if ((Atomics.load(cpu, 16) | Atomics.load(cpu, 32)) & 1) continue
-        if (performance.now() < warmUntil) continue
-        warmUntil = 0
-      }
       const pulse = Atomics.load(cpu, 0)
       if (Atomics.load(cpu, 2)) return
-      if (e.pe_prepare_help()) {
-        warmUntil = performance.now() + 0.5
-        continue
-      }
-      Atomics.wait(cpu, 0, pulse)
-      warmUntil = performance.now() + 0.5
+      if (!e.pe_prepare_help()) Atomics.wait(cpu, 0, pulse)
     }
   } finally {
     e.pe_prepare_stopped()
