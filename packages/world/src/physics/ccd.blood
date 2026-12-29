@@ -295,6 +295,7 @@ priv fn cast_moving_convex(
     let spin_a = motion_angular_bound(sa, ba, pa_idx, a)
     let spin_b = if tri is .Some(_) { 0.0 } else { motion_angular_bound(sb, bb, pb_idx, b) }
     let fraction = 0.0
+    let allowance = 0.0
     let rotating_solid = (spin_a > 0.0 || spin_b > 0.0)
         && (piece_is_faceted(ba, pa_idx) || (tri is .None && piece_is_faceted(bb, pb_idx)))
         && !shape_is_curved(sa) && !shape_is_curved(sb)
@@ -308,17 +309,22 @@ priv fn cast_moving_convex(
                 piece_separation(sa, ba, pa_idx, pat, qat, sb, bb, pb_idx, pbt, qbt)
             }
         }
-        if c.gap <= CAST_EPS {
+        // After a grazing impact the free rotation of an asymmetric body
+        // can leave a small positive gap even though the constant-spin
+        // cast ended at contact. A recast of the same solved piece with
+        // sub-slop normal travel is still a continuous contact. Sweep to
+        // the solver's penetration tolerance in this case, so rotation
+        // into a deeper hit on the same piece still stops the island.
+        if iter == 0u64 && solved && c.gap > CAST_EPS && c.gap <= PHYS_SLOP {
+            allowance = PHYS_SLOP
+        }
+        let remaining = c.gap + allowance
+        if remaining <= CAST_EPS {
             if (tri is .Some(_)) && fraction > 0.0 && c.n.dot(relative) > 0.0 {
                 c.n = c.n.neg()
             }
             return .Some(CastHit { fraction, contact: c, feature: Feature.none() })
         }
-        // A rotating contact resolved on the cast tolerance can drift a
-        // few nanometres outside it. Do not repeatedly stop the island at
-        // the same contact when the residual normal travel is within slop.
-        // A different piece or a fresh closing impulse still gets its cast.
-        if solved && iter == 0u64 && c.gap <= 2.0 * CAST_EPS { return .None }
         let approach = -c.n.dot(relative)
             + motion_projected(sa, ba, pa_idx, a, spin_a, c.n)
             + if tri is .Some(_) { 0.0 } else { motion_projected(sb, bb, pb_idx, b, spin_b, c.n) }
@@ -329,7 +335,7 @@ priv fn cast_moving_convex(
             approach = pe_math.f64_min(approach, motion_orbit(sb, bb, pb_idx, b, sa, ba, pa_idx, a, fraction, .None))
         }
         if approach < PHYS_EPS { return .None }
-        let step = c.gap / approach
+        let step = remaining / approach
         if rotating_solid && iter >= 2u64 && step < 1.0 - fraction {
             step = solid_advance(sa, ba, pa_idx, a, sb, bb, pb_idx, b, fraction, c, step, spin_a, spin_b)
         }
