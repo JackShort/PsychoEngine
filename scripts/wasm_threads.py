@@ -59,6 +59,90 @@ def lock_runtime(ir):
         raise ValueError("realloc calls the shared heap recursively")
     ir = ir[:start] + body + ir[end:]
 
+    # Atomize the 3 adjacent-block PREV_USED (bit 1) updates so lock-free
+    # `load atomic i32 monotonic` in @pe_read_bin_tag is race-free under #11388's 8B header.
+    ir = checked_once(
+        ir,
+        """set_hdr:
+  %np = inttoptr i32 %end to ptr
+  %nt = load i32, ptr %np, align 4
+  %clr = and i32 %nt, -3
+  %set = or i32 %nt, 2
+  %is_used = icmp eq i32 %free_blk, 0
+  %nt2 = select i1 %is_used, i32 %set, i32 %clr
+  store i32 %nt2, ptr %np, align 4
+  ret void""",
+        """set_hdr:
+  %np = inttoptr i32 %end to ptr
+  %is_used = icmp eq i32 %free_blk, 0
+  br i1 %is_used, label %set_pu, label %clr_pu
+set_pu:
+  %pu_old0 = atomicrmw or ptr %np, i32 2 monotonic, align 4
+  ret void
+clr_pu:
+  %pu_old1 = atomicrmw and ptr %np, i32 -3 monotonic, align 4
+  ret void""",
+    )
+    ir = checked_once(
+        ir,
+        """mark:
+  %ep = inttoptr i32 %end to ptr
+  %et = load i32, ptr %ep, align 4
+  %et2 = and i32 %et, -3
+  store i32 %et2, ptr %ep, align 4
+  ret void""",
+        """mark:
+  %ep = inttoptr i32 %end to ptr
+  %et_old = atomicrmw and ptr %ep, i32 -3 monotonic, align 4
+  ret void""",
+    )
+    ir = checked_once(
+        ir,
+        """  %fend = add i32 %fhead, %fsz
+  %fep = inttoptr i32 %fend to ptr
+  %fet = load i32, ptr %fep, align 4
+  %fet2 = or i32 %fet, 2
+  store i32 %fet2, ptr %fep, align 4
+  ret ptr %fnp""",
+        """  %fend = add i32 %fhead, %fsz
+  %fep = inttoptr i32 %fend to ptr
+  %fet_old = atomicrmw or ptr %fep, i32 2 monotonic, align 4
+  ret ptr %fnp""",
+    )
+    # In threaded builds, another thread can bump and recycle a block into @pe_bins
+    # between an unlocked @__blood_wasm_bump load and @__blood_wasm_alloc; always zero.
+    ir = checked_once(
+        ir,
+        """alloc:
+  %n32 = trunc i64 %tot to i32
+  %old_top = load i32, ptr @__blood_wasm_bump, align 4
+  %p = call ptr @__blood_wasm_alloc(i32 %n32, i32 16)
+  %null = icmp eq ptr %p, null
+  br i1 %null, label %oom, label %zero
+zero:
+  %ua = ptrtoint ptr %p to i32
+  %has_dirty = icmp ult i32 %ua, %old_top
+  %span = sub i32 %old_top, %ua
+  %dlen0 = select i1 %has_dirty, i32 %span, i32 0
+  %zlen = call i32 @llvm.umin.i32(i32 %dlen0, i32 %n32)
+  %nz = icmp ne i32 %zlen, 0
+  br i1 %nz, label %fill, label %done
+fill:
+  call void @llvm.memset.p0.i32(ptr nonnull align 16 %p, i8 0, i32 %zlen, i1 false)
+  br label %done""",
+        """alloc:
+  %n32 = trunc i64 %tot to i32
+  %p = call ptr @__blood_wasm_alloc(i32 %n32, i32 16)
+  %null = icmp eq ptr %p, null
+  br i1 %null, label %oom, label %zero
+zero:
+  %nz = icmp ne i32 %n32, 0
+  br i1 %nz, label %fill, label %done
+fill:
+  call void @llvm.memset.p0.i32(ptr nonnull align 16 %p, i8 0, i32 %n32, i1 false)
+  br label %done""",
+    )
+
     memcmp_hdr = "define hidden i32 @memcmp(ptr nocapture readonly %a, ptr nocapture readonly %b, i32 %n) readonly #0 {"
     if ir.count(memcmp_hdr) != 1:
         raise ValueError(f"unexpected Venom WebAssembly ABI for {memcmp_hdr}")

@@ -3,28 +3,28 @@
 ; (<= 8 KiB, align <= 16) with cache-line-aligned per-size-class bins using
 ; non-blocking trylocks (atomicrmw xchg acquire / store release).
 ;
-; Hot small size classes (k = 0..127, payloads 16 B .. 2048 B) are 4-way sharded
-; by (@pe_lane & 3) in shard-major order (slot = (shard << 7) | k, slots 0..511)
-; so peer shards for the same size class sit 8 KiB apart — zero false sharing on
-; both 64-byte x86 and 128-byte ARM64/Apple Silicon cache lines — while misses
-; steal non-blockingly from peer shards (supporting cross-thread producer/consumer
-; flows such as sim -> render -> discard with zero TLS leaks). Medium classes
-; (k = 128..511, payloads 2064 B .. 8192 B) use slots 512..895 (1 shard each).
+; Hot small size classes (k = 0..127, block sizes 16..2048 B, usable 8..2040 B)
+; are 4-way sharded by (@pe_lane & 3) in shard-major order (slot = (shard << 7) | k,
+; slots 0..511) so peer shards for the same size class sit 8 KiB apart — zero false
+; sharing on both 64-byte x86 and 128-byte ARM64/Apple Silicon cache lines — while
+; misses steal non-blockingly from peer shards (supporting cross-thread
+; producer/consumer flows such as sim -> render -> discard with zero TLS leaks).
+; Medium classes (k = 128..512, block sizes 2064..8208 B, usable 2056..8200 B)
+; use slots 512..896 (1 shard each).
 ;
-; Total cached physical bytes across all 896 bins are bounded strictly below
+; Total cached physical bytes across all 897 bins are bounded strictly below
 ; 16 MiB:
 ;   512 hot slots (16..2048 B)    * 16,384 B (16 KiB) = 8.00 MiB (64 KiB / class)
-;   384 medium slots (2064..8192) * 16,416 B (~16 KiB)= 6.01 MiB
-;   Worst-case total                                  = 14.01 MiB < 16 MiB.
+;   385 medium slots (2064..8208) * 16,416 B (~16 KiB)= 6.03 MiB
+;   Worst-case total                                  = 14.03 MiB < 16 MiB.
 ;
-; Header layout at %hdr = %p - 16 (shared with Venom's wasm32 runtime):
-;   [%hdr +  0] = btag (ab_sz | flags) or 4 (shifted) -- owned by @pe_heap_gate
-;   [%hdr +  4] = bin tag (1..512 => usable = tag << 4; 0 if unbinned/shifted)
-;   [%hdr +  8] = checksum (tag ^ 0x5045424E if binned; 0 otherwise)
-;   [%hdr + 12] = live magic (1110589772 when live; 0 when cached in bin or freed)
+; Header layout at %hdr = %p - 8 (shared with Venom's #11388 8B-header wasm32 runtime):
+;   [%hdr + 0] = btag (sz | flags: bit0=USED, bit1=PREV_USED, bits2..3=0)
+;                (neighbor PREV_USED updates are atomized by wasm_threads.py)
+;   [%hdr + 4] = live magic (1110589772 when live; 0 when cached in bin or freed)
 %PeBin = type { i32, ptr, i32, [52 x i8] }
 @pe_heap_gate = private global i32 0, align 128
-@pe_bins = private global [896 x %PeBin] zeroinitializer, align 128
+@pe_bins = private global [897 x %PeBin] zeroinitializer, align 128
 @pe_cpu = private global [192 x i32] zeroinitializer, align 128
 @pe_lane = private thread_local global i32 0, align 4
 @pe_inside = private thread_local global i32 0, align 4
@@ -84,54 +84,21 @@ done:
   ret void
 }
 
-; Must only be called while holding @pe_heap_gate so [%hdr + 0] cannot race
-; with adjacent-block PREV_USED updates in @__blood_wasm_mark_next.
-define private void @pe_tag_block(ptr %p) nounwind {
-entry:
-  %null = icmp eq ptr %p, null
-  br i1 %null, label %done, label %inspect
-inspect:
-  %hdr = getelementptr i8, ptr %p, i32 -16
-  %htag = load i32, ptr %hdr, align 4
-  %shifted = icmp eq i32 %htag, 4
-  br i1 %shifted, label %unbinned, label %check_sz
-check_sz:
-  %sz = and i32 %htag, -16
-  %usable = sub i32 %sz, 16
-  %ge16 = icmp uge i32 %usable, 16
-  %le8k = icmp ule i32 %usable, 8192
-  %ok = and i1 %ge16, %le8k
-  br i1 %ok, label %binned, label %unbinned
-binned:
-  %tag = lshr i32 %usable, 4
-  %chk = xor i32 %tag, 1346716238
-  %p4 = getelementptr i8, ptr %hdr, i32 4
-  %p8 = getelementptr i8, ptr %hdr, i32 8
-  store i32 %tag, ptr %p4, align 4
-  store i32 %chk, ptr %p8, align 4
-  ret void
-unbinned:
-  %u4 = getelementptr i8, ptr %hdr, i32 4
-  %u8 = getelementptr i8, ptr %hdr, i32 8
-  store i32 0, ptr %u4, align 4
-  store i32 0, ptr %u8, align 4
-  ret void
-done:
-  ret void
-}
-
-; Lock-free validation of a live binned heap pointer. Never reads [%hdr + 0]
-; and never accesses out-of-bounds linear memory for any arbitrary pointer value.
+; Lock-free validation of a live binned heap pointer under the 8-byte header
+; layout (%hdr = %p - 8). Neighbor PREV_USED updates on [%hdr + 0] are atomized
+; by wasm_threads.py, so `load atomic i32 monotonic` is race-free; size bits
+; and USED/flag bits are immutable while live. Returns tag = sz >> 4 (1..513)
+; for binned blocks (usable = (tag << 4) - 8), or 0 otherwise.
 define private i32 @pe_read_bin_tag(ptr %p) nounwind {
 entry:
   %ua = ptrtoint ptr %p to i32
   %mis = and i32 %ua, 15
   %unaligned = icmp ne i32 %mis, 0
-  %lt32 = icmp ult i32 %ua, 32
-  %bad0 = or i1 %unaligned, %lt32
+  %lt16 = icmp ult i32 %ua, 16
+  %bad0 = or i1 %unaligned, %lt16
   br i1 %bad0, label %none, label %chk_bounds
 chk_bounds:
-  %hdr = sub i32 %ua, 16
+  %hdr = sub i32 %ua, 8
   %hb = ptrtoint ptr @__heap_base to i32
   %before_heap = icmp ult i32 %hdr, %hb
   %pages = call i32 @llvm.wasm.memory.size.i32(i32 0)
@@ -141,21 +108,20 @@ chk_bounds:
   br i1 %bad1, label %none, label %chk_hdr
 chk_hdr:
   %hp = inttoptr i32 %hdr to ptr
-  %mp = getelementptr i8, ptr %hp, i32 12
+  %mp = getelementptr i8, ptr %hp, i32 4
   %mag = load i32, ptr %mp, align 4
   %ok_mag = icmp eq i32 %mag, 1110589772
   br i1 %ok_mag, label %chk_tag, label %none
 chk_tag:
-  %p4 = getelementptr i8, ptr %hp, i32 4
-  %p8 = getelementptr i8, ptr %hp, i32 8
-  %tag = load i32, ptr %p4, align 4
-  %chk = load i32, ptr %p8, align 4
-  %exp = xor i32 %tag, 1346716238
-  %ok_chk = icmp eq i32 %chk, %exp
+  %btag = load atomic i32, ptr %hp monotonic, align 4
+  %fl = and i32 %btag, 13
+  %ok_fl = icmp eq i32 %fl, 1
+  %sz = and i32 %btag, -16
+  %tag = lshr i32 %sz, 4
   %nz = icmp ne i32 %tag, 0
-  %le512 = icmp ule i32 %tag, 512
-  %ok0 = and i1 %ok_chk, %nz
-  %ok1 = and i1 %ok0, %le512
+  %le513 = icmp ule i32 %tag, 513
+  %ok0 = and i1 %ok_fl, %nz
+  %ok1 = and i1 %ok0, %le513
   br i1 %ok1, label %good, label %none
 good:
   ret i32 %tag
@@ -165,7 +131,7 @@ none:
 
 define private ptr @pe_slot_take(i32 %slot, i32 %blk_sz) nounwind alwaysinline {
 entry:
-  %bin = getelementptr inbounds [896 x %PeBin], ptr @pe_bins, i32 0, i32 %slot
+  %bin = getelementptr inbounds [897 x %PeBin], ptr @pe_bins, i32 0, i32 %slot
   %was = atomicrmw xchg ptr %bin, i32 1 acquire, align 4
   %busy = icmp ne i32 %was, 0
   br i1 %busy, label %miss, label %locked
@@ -194,7 +160,7 @@ miss:
 
 define private i1 @pe_slot_put(i32 %slot, i32 %blk_sz, i32 %limit, ptr %p) nounwind alwaysinline {
 entry:
-  %bin = getelementptr inbounds [896 x %PeBin], ptr @pe_bins, i32 0, i32 %slot
+  %bin = getelementptr inbounds [897 x %PeBin], ptr @pe_bins, i32 0, i32 %slot
   %was = atomicrmw xchg ptr %bin, i32 1 acquire, align 4
   %busy = icmp ne i32 %was, 0
   br i1 %busy, label %fallback, label %locked
@@ -225,7 +191,6 @@ define private ptr @pe_alloc_slow(i32 %size, i32 %align) nounwind cold noinline 
 entry:
   call void @pe_acquire()
   %res = call ptr @pe_unlocked___blood_wasm_alloc(i32 %size, i32 %align)
-  call void @pe_tag_block(ptr %res)
   call void @pe_unlock()
   ret ptr %res
 }
@@ -242,7 +207,6 @@ define private ptr @pe_realloc_slow(ptr %p, i32 %bytes) nounwind cold noinline {
 entry:
   call void @pe_acquire()
   %res = call ptr @pe_unlocked_realloc(ptr %p, i32 %bytes)
-  call void @pe_tag_block(ptr %res)
   call void @pe_unlock()
   ret ptr %res
 }
@@ -281,8 +245,8 @@ entry:
 
 define private ptr @pe_bin_take(i32 %k) nounwind {
 entry:
-  %k16 = shl nuw i32 %k, 4
-  %blk_sz = add nuw i32 %k16, 32
+  %k1 = add nuw i32 %k, 1
+  %blk_sz = shl nuw i32 %k1, 4
   %hot = icmp ult i32 %k, 128
   br i1 %hot, label %hot_home, label %med
 hot_home:
@@ -306,8 +270,8 @@ med:
 
 define private i1 @pe_bin_put(i32 %k, ptr %p) nounwind {
 entry:
-  %k16 = shl nuw i32 %k, 4
-  %blk_sz = add nuw i32 %k16, 32
+  %k1 = add nuw i32 %k, 1
+  %blk_sz = shl nuw i32 %k1, 4
   %hot = icmp ult i32 %k, 128
   br i1 %hot, label %hot_home, label %med
 hot_home:
@@ -335,15 +299,16 @@ entry:
   %al_and = and i32 %align, %al_m1
   %al_p2 = icmp eq i32 %al_and, 0
   %al_le16 = icmp ule i32 %align, 16
-  %sz_le8k = icmp ule i32 %size, 8192
+  %sz_le8k = icmp ule i32 %size, 8200
   %ok0 = and i1 %al_nz, %al_p2
   %ok1 = and i1 %al_le16, %sz_le8k
   %fast = and i1 %ok0, %ok1
   br i1 %fast, label %try_bin, label %slow
 try_bin:
   %req = call i32 @llvm.umax.i32(i32 %size, i32 1)
-  %km1 = sub nuw i32 %req, 1
-  %k = lshr i32 %km1, 4
+  %p23 = add nuw i32 %req, 23
+  %tag = lshr i32 %p23, 4
+  %k = sub nuw i32 %tag, 1
   %hit = call ptr @pe_bin_take(i32 %k)
   %got = icmp ne ptr %hit, null
   br i1 %got, label %done, label %slow
@@ -384,23 +349,24 @@ fresh:
   %fp = tail call ptr @pe_alloc(i32 %bytes, i32 16)
   ret ptr %fp
 chk_fast:
-  %le8k = icmp ule i32 %bytes, 8192
+  %le8k = icmp ule i32 %bytes, 8200
   br i1 %le8k, label %chk_tag, label %slow
 chk_tag:
   %tag = call i32 @pe_read_bin_tag(ptr %p)
   %binned = icmp ne i32 %tag, 0
   br i1 %binned, label %fast_realloc, label %slow
 fast_realloc:
-  %old_use = shl nuw i32 %tag, 4
+  %sz = shl nuw i32 %tag, 4
+  %old_use = sub nuw i32 %sz, 8
   %bz = icmp eq i32 %bytes, 0
   br i1 %bz, label %move_blk, label %chk_fit
 chk_fit:
   %le = icmp ule i32 %bytes, %old_use
   br i1 %le, label %chk_shrink, label %move_blk
 chk_shrink:
-  %sp15 = add nuw i32 %bytes, 15
-  %spay = and i32 %sp15, -16
-  %srem = sub i32 %old_use, %spay
+  %sp23 = add nuw i32 %bytes, 23
+  %sneed = and i32 %sp23, -16
+  %srem = sub i32 %sz, %sneed
   %keep = icmp ult i32 %srem, 32
   br i1 %keep, label %in_place, label %shrink_move
 in_place:
