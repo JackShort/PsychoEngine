@@ -79,6 +79,8 @@ A game without `game.play.sdk` sets the same view as `game.play.actorView`. The 
 
 ## Execution contract
 
+For compiled Venom games, [`pe.Frame.physics_time_scale`](physics.md#slow-or-hold-rigid-bodies-in-venom) slows or holds rigid bodies for one tick while camera and input stay responsive.
+
 - The world entry is `step(f)`. Read `f.tick`, `dt`, `input`, `pressed`, `released`, `uiEvents`, `weather`, `state` and, when the player has stored some, [`progress`](progress.md). Analog actions use normalized values. A returned object can include `actors`, `ui`, `camera`, `views`, `weather`, `sounds`, `rumble`, `events`, `progress`, [`sequence`](cutscenes.md) and `finish`. See [controllers and rumble](multi-view.md#rumble) and [split screen](multi-view.md#split-screen). Start with [scene.psy](../examples/programs/lib/scene.psy) for authoring helpers.
 - `subtick` tells the world script and behaviors when in the tick an action began, from 0 to 1, as in `c.subtick?.fire`. It is only there in a tick where the platform measured one. Pass it on as `filter.subtick` of a scene query to test against bodies where they stood at that moment.
 - Entity callbacks include `onSpawn`, `onStart`, `onEnable`, `onDisable`, `onDestroy`, `onTick`, `onBatch`, `onMessage`, `onTimer`, `onContact`, `onTrigger`, `onMarker`, [`onSequence`](cutscenes.md), `onDecide` and `onDecideBatch`. Decision cadence can differ from ordinary updates. Contacts come from committed physics. Each context exposes private `state`, `params`, `me` and the tick's inputs.

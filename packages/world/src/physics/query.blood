@@ -76,6 +76,7 @@ struct Asked {
     left_out: [u64; 2]
     /// Whether led bodies stand where this tick takes them
     led: bool
+    led_rate: f32 = 1.0f32
     keep: CastKeep
     plane: Option<Plane>
 }
@@ -130,14 +131,14 @@ fn Asked.probe(a: Asked, plane: Option<Plane>) -> QueryProbe {
 priv fn Asked.meets_indexed(a: Asked, e: BodyEntry, place: u64, indexed: bool) -> Option<Found> {
     if !e.pose.enabled || place == a.left_out[0u64] || place == a.left_out[1u64] { return .None }
     if (e.body.layer & a.mask) == 0u32 || (e.body.mask & a.layer) == 0u32 || (e.body.sensor && !a.sensors) { return .None }
+    let (at, facing) = e.stand(a.led, a.led_rate)
     if !indexed || a.led || (e.body.kind is .Kinematic) {
-        let (at, facing) = e.stand(a.led)
         if !a.space.intersects(shape_bounds_in(e.body.shape, e.built, at, facing, a.plane)) { return .None }
     }
     let cast = if a.length == 0.0 {
-        e.overlap_in(a.shape, a.built, a.p, a.q, a.led, a.keep, a.plane)
+        overlap_shape_at_in(a.shape, a.built, a.p, a.q, e.body.shape, e.built, at, facing, a.keep, a.plane)
     } else {
-        e.cast_in(a.shape, a.built, a.p, a.q, a.travel, a.led, a.keep, false, a.plane)
+        cast_shape_at_in(a.shape, a.built, a.p, a.q, a.travel, e.body.shape, e.built, at, facing, a.keep, false, a.plane)
     }
     match cast { .Some(c) => .Some(Found.new(place, c, a.length)), .None => .None }
 }
@@ -680,7 +681,7 @@ pub fn Physics.query_index(w: Physics) -> QueryIndex {
                 probe_kept: true, probe_generation: w.probe_fixed.generation, changed: .None, probe_remap: move remap
                 fixed: QueryBvh.empty()
                 resting: if w.resting_bvh_valid { QueryBvh.empty() } else { build_resting_query_bvh(bodies, pl) }
-                rest: build_moving_query_bvh(bodies, pl)
+                rest: build_moving_query_bvh(bodies, pl, w.step_rate)
                 bodies: w.entries.len()
                 plane: pl
             }
@@ -691,7 +692,7 @@ pub fn Physics.query_index(w: Physics) -> QueryIndex {
         probe_kept: false, probe_generation: 0u64, changed: .None, probe_remap: Vec.new<u32>()
         fixed: if w.fixed_bvh_valid { QueryBvh.empty() } else { build_fixed_query_bvh(bodies, pl) }
         resting: if w.resting_bvh_valid { QueryBvh.empty() } else { build_resting_query_bvh(bodies, pl) }
-        rest: build_moving_query_bvh(bodies, pl)
+        rest: build_moving_query_bvh(bodies, pl, w.step_rate)
         bodies: w.entries.len()
         plane: pl
     }

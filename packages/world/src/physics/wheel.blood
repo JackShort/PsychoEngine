@@ -152,10 +152,9 @@ fn WheelPlan.contacts_for(plan: WheelPlan, gi: u32) -> Option<u64> {
 }
 
 @deterministic
-priv fn wheel_entry_velocity(e: BodyEntry, p: pe_math.DVec3) -> pe_math.DVec3 {
+priv fn wheel_entry_velocity(e: BodyEntry, p: pe_math.DVec3, hz: f64) -> pe_math.DVec3 {
     let (v, w) = match e.target {
         .Some((t, r)) => {
-            let hz = HZ.to_f64()
             (
                 vec3_d(t).sub(vec3_d(e.pose.translation)).scale(hz),
                 rotation_delta(quat_d(e.pose.rotation), quat_d(r)).scale(hz),
@@ -246,8 +245,9 @@ priv fn Physics.wheel_contacts_at(
             let point = vec3_d(h.point)
             let n = vec3_d(h.normal).normalize()
             let (has_surf, surf_idx) = w.find_body(h.id)
-            let surf_v = if has_surf { wheel_entry_velocity(w.entries[surf_idx], point) } else { pe_math.DVec3.zero() }
-            let relative = wheel_entry_velocity(entry, point).sub(surf_v)
+            let hz = HZ.to_f64() / w.step_rate.to_f64()
+            let surf_v = if has_surf { wheel_entry_velocity(w.entries[surf_idx], point, hz) } else { pe_math.DVec3.zero() }
+            let relative = wheel_entry_velocity(entry, point, hz).sub(surf_v)
             let direction = q.mul_vec3(vec3_d(wheel.forward))
             let forward = direction.sub(n.scale(direction.dot(n))).normalize()
             let lateral = forward.cross(n)
@@ -264,10 +264,10 @@ priv fn Physics.wheel_contacts_at(
             let grip = normal * std.f64.sqrt(material.to_f64() * wheel.friction.to_f64())
             let inv_fwd = wheel_inverse_mass(entry, point, forward)
                 + if has_surf { wheel_inverse_mass(w.entries[surf_idx], point, forward) } else { 0.0 }
-            let res_fwd = -relative.dot(forward) * HZ.to_f64() / (inv_fwd * nw_f)
+            let res_fwd = -relative.dot(forward) * hz / (inv_fwd * nw_f)
             let inv_lat = wheel_inverse_mass(entry, point, lateral)
                 + if has_surf { wheel_inverse_mass(w.entries[surf_idx], point, lateral) } else { 0.0 }
-            let res_lat = -relative.dot(lateral) * HZ.to_f64() / (inv_lat * nw_f)
+            let res_lat = -relative.dot(lateral) * hz / (inv_lat * nw_f)
             let brake = wheel.brake.to_f64()
             let drive = wheel.drive.to_f64() + pe_math.f64_clamp(res_fwd, -brake, brake)
             let tyre = forward.scale(drive).add(lateral.scale(res_lat))

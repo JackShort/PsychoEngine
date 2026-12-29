@@ -118,13 +118,14 @@ The place of a part of another actor is seen from that one, as in `main`. `fligh
 
 **`OP_SPAWN`** (`target`): the actor is again as the project says in all that shows (place, visible, colour, opacity, light, emitter, clip, section mask, materials) and in the mass of its body. Its body stands still at the new place and `previous` is the same as `poses`, so nothing is drawn on the way. The `OP_SET` rows after it come on top. Actors below a pooled one have `OP_SPAWN` rows of their own. `main` does this in `commit.rs::spawn` with `poses.insert(base)`.
 
-**`OP_PUT`**: `field` is the area and `data` JSON as in the answer of `step` of `main`.
+**`OP_PUT`** carries the output area in `field`. Physics time scale uses a numeric row. The other areas carry JSON in `data`.
 
 | Area | To |
 | --- | --- |
 | `PUT_CAMERA` | `Lens.from_json(text)`, then `wish_camera`. It takes `eye`, `target`, `fov`, `roll`, `cut` and `focus`. What else `main` has (`up`, `nearMeters`, `viewmodelFov` …) is an error, since nothing draws it yet |
 | `PUT_UI` | `ui_json`. `main` refuses the tick here with `ui must be an object` and, with limits, `ui must be an object up to 32 KiB` (times `vm_scale()`) |
 | `PUT_PROGRESS` | `wish_progress(text)` |
+| `PUT_PHYSICS_TIME_SCALE` | `at[0]` supplies the [fraction of a tick to integrate](physics.md#slow-or-hold-rigid-bodies-in-venom) |
 | the others | not there yet, see 5 |
 
 **`OP_JOINT`**: `key` is the name, `data` the change, or `null` to remove it. A joint that is not there yet is added. **`OP_SOUND`**: `data` as in `main`, options merged. **`OP_NPC`**: `key` is `write`, `forget`, `share`, `decisions`, `claims`, `releases` or `sounds`. **`OP_SEQUENCE`**: the order. **`OP_FINISH`**: `{"win":true,"reason":"…"}`.

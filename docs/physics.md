@@ -142,6 +142,12 @@ For precise ordering, supply an `actions` array. The host applies explicit trans
 
 `begin` means newly touched, `stay` means also touched during the preceding tick, and `end` means the first tick with no touch. A fast sensor traversal can therefore begin and end on consecutive ticks. `run.events` records `contact.begin`, `contact.end`, `trigger.begin` and `trigger.end`. Static pairs are skipped. Resting contacts have a 0.25 mm tolerance. The solver suppresses bounce below a closing speed of 0.5 m/s.
 
+### Slow or hold rigid bodies in Venom
+
+In the world step, call `f.physics_time_scale(0.32f32)` for 32% speed or `f.physics_time_scale(0.0f32)` to hold the solver while moving the camera. A positive rate must be between `0.01f32` and `1.0f32`. The last call applies for this tick only. Omitting the call restores full speed.
+
+Input, `f.dt`, timers, audio and animation clocks stay at their usual rates. Advance your own movement and AI with `f.dt * rate`. Leave velocities in metres per second. A hold preserves velocity and suppresses repeated contact callbacks. Scripted edits still apply, so skip movement and force commands while held.
+
 ## Queries and movement
 
 For repeated native queries against one snapshot, build a borrowed `Physics::query_index()` once. It caches enabled body bounds in a tree and shares the same narrow phase, filtering and result order as `Physics::query`. Terrain sampling, placement and perception can reuse this path.

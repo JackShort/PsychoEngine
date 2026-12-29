@@ -18,7 +18,7 @@ fn script_fault(why: str) -> ScriptFault { ScriptFault { why: why.clone() } }
 ///   together. See [[script_field_kind]] for where the value is. With `ROW_NULL` it goes back to the project's.
 ///   The place, turn and size of an actor that belongs to another one are seen from that one.
 /// - `OP_DESTROY`: `target` left the world. The rows that hide it came before.
-/// - `OP_PUT`: the value of an area such as `PUT_CAMERA`, in `field`, as JSON in `data`. One row for an area.
+/// - `OP_PUT`: `field` names the area. `PUT_PHYSICS_TIME_SCALE` uses `at[0]`, other areas use JSON in `data`.
 /// - `OP_JOINT`: the change of the joint `key`, or `null` to remove it. One row for a joint.
 /// - `OP_EVENT`: `key` is the kind and `data` the detail. `OP_SOUND`: `data` is the sound.
 /// - `OP_NPC`: `key` is `write`, `forget`, `share`, `decisions`, `claims`, `releases` or `sounds`.
@@ -135,6 +135,7 @@ pub struct ScriptCommit {
     others: Vec<pe.CommandRow>
     joints: pe_codec.SortedMap<u32>
     puts: Vec<str>
+    physics_time_scale: Option<f32> = .None
     finished: bool
     /// Components came or went.
     changed: bool
@@ -176,6 +177,7 @@ priv fn ScriptCommit.clear(mut c: ScriptCommit, tick: u32) {
     c.gone.clear()
     c.born.clear()
     c.others.clear()
+    c.physics_time_scale = .None
     if c.joints.len() > 0u64 { c.joints = pe_codec.SortedMap.new<u32>() }
     for i in 0u64..c.puts.len() { if c.puts[i].len() > 0u64 { c.puts[i] = "" } }
     c.finished = false
@@ -484,7 +486,7 @@ fn ScriptCommit.apply<W: ScriptWorld>(mut c: ScriptCommit, plan: ScriptPlan, mut
         for i in o.rows.from.to_u64()..o.rows.to.to_u64() {
             let r = input.rows[i]
             if r.flags & pe.ROW_DIRECT == 0u32 { continue }
-            match try c.answer(plan, store, input, r) {
+            match try c.answer(plan, store, input, o.owner, r) {
                 .Ok(_) => {}
                 .Err(e) => { return .Some(Refused { owner: o.owner, call: 0u32, why: "${plan.owner_name(o.owner)}: ${e.why}" }) }
             }
@@ -532,9 +534,21 @@ fn ScriptCommit.apply<W: ScriptWorld>(mut c: ScriptCommit, plan: ScriptPlan, mut
 }
 
 /// A part of the world script's own answer.
-priv fn ScriptCommit.answer(mut c: ScriptCommit, plan: ScriptPlan, store: ScriptStore, input: CommitInput, r: pe.CommandRow) fails { ScriptFault } {
+priv fn ScriptCommit.answer(mut c: ScriptCommit, plan: ScriptPlan, store: ScriptStore, input: CommitInput, owner: u32, r: pe.CommandRow) fails { ScriptFault } {
     if r.op == pe.OP_PUT {
         if r.field >= pe.PUT_COUNT { fail script_fault("unknown output ${r.field}") }
+        if r.field == pe.PUT_PHYSICS_TIME_SCALE {
+            if owner != OWNER_WORLD || input.reload || r.flags != pe.ROW_DIRECT || r.data.from != r.data.to {
+                fail script_fault("physicsTimeScale requires a numeric world step output")
+            }
+            plan.carries("physicsTimeScale")?
+            let rate = r.at[0]
+            if rate != 0.0f32 && !valid_physics_rate(rate) {
+                fail script_fault("physicsTimeScale must be zero or in 0.01..1")
+            }
+            c.physics_time_scale = .Some(rate)
+            return
+        }
         let text = input.text(r.data)
         if text != "null" { plan.carries(pe.put_name(r.field))? }
         // Null is the same as no answer.
@@ -1100,6 +1114,12 @@ fn ScriptCommit.finish(mut c: ScriptCommit, plan: ScriptPlan) -> ScriptChanges {
         row.op = pe.OP_PUT
         row.flags = pe.ROW_JSON
         row.data = c.keep(c.puts[i])
+        rows.push(row)
+    }
+    if c.physics_time_scale is .Some(rate) {
+        let row = set_row(pe.Id.none(), pe.PUT_PHYSICS_TIME_SCALE)
+        row.op = pe.OP_PUT
+        row.at[0] = rate
         rows.push(row)
     }
     for r in c.others { if r.op != 0u32 { rows.push(r) } }

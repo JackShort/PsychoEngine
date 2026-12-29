@@ -21,7 +21,7 @@ priv fn Body.check_push(b: Body, v: [f32; 3]) -> Result<(), str> {
 }
 
 /// `turn` counts for a target only.
-fn BodyEntry.check_change(e: BodyEntry, change: BodyChange, v: [f32; 3], turn: [f32; 4], plane: Option<Plane>) -> Result<(), str> {
+fn BodyEntry.check_change(e: BodyEntry, change: BodyChange, v: [f32; 3], turn: [f32; 4], plane: Option<Plane>, rate: f32) -> Result<(), str> {
     if e.cell_owner is .Some(owner) { return .Err("immutable cell collision owned by ${owner}") }
     let still = [0.0f32, 0.0f32, 0.0f32]
     if plane is .Some(axis) {
@@ -42,18 +42,22 @@ fn BodyEntry.check_change(e: BodyEntry, change: BodyChange, v: [f32; 3], turn: [
             let delta = vec3_d(v).sub(vec3_d(e.pose.translation))
             let way = match plane { .Some(axis) => axis.project(delta), .None => delta }
             let arc = rotation_delta(quat_d(e.pose.rotation), quat_d(turn))
-            e.body.check_motion(arr_f32(way.scale(HZ.to_f64())), arr_f32(arc.scale(HZ.to_f64())))
+            let hz = HZ.to_f64() / rate.to_f64()
+            e.body.check_motion(arr_f32(way.scale(hz)), arr_f32(arc.scale(hz)))
         }
     }
 }
 
 /// Notes where a body is to walk in the next tick, or refuses it. `Physics.touch` has to follow.
-fn BodyEntry.walk(mut e: BodyEntry, request: CharacterMove) -> Result<(), str> {
+fn BodyEntry.walk(mut e: BodyEntry, request: CharacterMove, rate: f32) -> Result<(), str> {
     if !(e.body.kind is .Kinematic) || e.body.sensor { return .Err("Character movement needs a solid kinematic body") }
     if e.body.shape is .Mesh { .. } {
         return .Err("Character movement cannot sweep a mesh. Use a primitive, convex, compound, cylinder or cone shape")
     }
     request.validate()?
+    if rate < 1.0f32 && !bounded3(request.displacement, MAX_SPEED * rate / HZ.to_f32()) {
+        return .Err("Character movement exceeds the speed limit for this step")
+    }
     let way = request
     way.displacement = zero3(request.displacement)
     way.step_height = zero_f32(request.step_height)
@@ -133,7 +137,7 @@ priv fn BodyEntry.lever(e: BodyEntry, point: [f32; 3], plane: Option<Plane>) -> 
 /// `Physics.touch` has to follow.
 fn Physics.change(mut w: Physics, idx: u64, change: BodyChange, v: [f32; 3], turn: [f32; 4]) -> Result<(), str> {
     let pl = w.config.plane
-    w.entries[idx].check_change(change, v, turn, pl)?
+    w.entries[idx].check_change(change, v, turn, pl, w.step_rate)?
     w.entries[idx].make_change(change, v, turn, pl)
     .Ok(())
 }
@@ -166,7 +170,9 @@ pub fn Physics.lead(w: Physics, id: str, translation: [f32; 3], rotation: [f32; 
         .Some(p) => {
             let delta = vec3_d(translation).sub(vec3_d(p.translation))
             let way = match w.config.plane { .Some(axis) => axis.project(delta), .None => delta }
-            !bounded3(arr_f32(way.scale(HZ.to_f64())), MAX_SPEED)
+            let hz = HZ.to_f64() / w.step_rate.to_f64()
+            !bounded3(arr_f32(way.scale(hz)), MAX_SPEED) || (w.step_rate < 1.0f32 &&
+                !bounded3(arr_f32(rotation_delta(quat_d(p.rotation), quat_d(rotation)).scale(hz)), MAX_SPIN))
         }
         .None => false
     }
@@ -232,7 +238,7 @@ pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), 
             w.entries[idx].target = .None
             w.entries[idx].controller = .None
         }
-        .MoveAndSlide { request } => { w.entries[idx].walk(request)? }
+        .MoveAndSlide { request } => { w.entries[idx].walk(request, w.step_rate)? }
         .Wheel { wheel } => {
             if !(w.entries[idx].body.kind is .Dynamic) { return .Err("Forces and impulses require a dynamic body") }
             if w.entries[idx].body.sensor || w.entries[idx].wheels.len() >= MAX_WHEELS {

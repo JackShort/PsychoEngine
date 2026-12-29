@@ -2469,6 +2469,32 @@ priv fn held_pair(w: Physics, a: str, b: str) -> bool {
         (w.held_pieces.contains(b) && still_for_hold(w, a))
 }
 
+/// Limit very short substeps, whose inverse is used by the constraint solver.
+fn valid_physics_rate(rate: f32) -> bool {
+    std.f32.is_finite(rate) && rate >= 0.01f32 && rate <= 1.0f32
+}
+
+/// Impulses are integrated forces. Reusing them unchanged after shortening
+/// a tick would amplify a resting joint's apparent break force.
+priv fn Physics.prepare_impulses(mut w: Physics) {
+    if w.step_rate == w.impulse_rate { return }
+    let ratio = w.step_rate.to_f64() / w.impulse_rate.to_f64()
+    for i in 0u64..w.joint_impulses.len() {
+        for j in 0u64..6u64 {
+            w.joint_impulses[i][j] = (w.joint_impulses[i][j].to_f64() * ratio).to_f32()
+        }
+    }
+    for i in 0u64..w.contact_impulses.len() {
+        for j in 0u64..w.contact_impulses[i].points.len() {
+            let p = w.contact_impulses[i].points[j]
+            p.normal_impulse = (p.normal_impulse.to_f64() * ratio).to_f32()
+            p.tangent_impulse = arr_f32(vec3_d(p.tangent_impulse).scale(ratio))
+            w.contact_impulses[i].points[j] = p
+        }
+    }
+    w.impulse_rate = w.step_rate
+}
+
 priv fn step_in<W: pe_plugin.WaterField>(
     mut w: Physics,
     terrain: Terrain,
@@ -2476,6 +2502,7 @@ priv fn step_in<W: pe_plugin.WaterField>(
     water_tick: Option<u32>,
     field: W,
 ) -> Result<(), str> {
+    w.prepare_impulses()
     if w.held_pieces.is_empty() {
         return solve_step(mut w, terrain, water_y, water_tick, field)
     }
@@ -2618,8 +2645,8 @@ struct TickRules {
 }
 
 @deterministic
-priv fn TickRules.new(config: PhysicsConfig, water_y: f32, water_tick: Option<u32>) -> TickRules {
-    let tick_dt: f64 = 1.0 / HZ.to_f64()
+priv fn TickRules.new(config: PhysicsConfig, water_y: f32, water_tick: Option<u32>, rate: f32) -> TickRules {
+    let tick_dt = rate.to_f64() / HZ.to_f64()
     let substeps = config.substeps.to_u64()
     let bias_iters_raw = (config.iterations.to_u64() + substeps - 1u64) / substeps
     let spec_cfg = if config.plane is .Some(_) { 0.0 } else { config.speculative_distance.to_f64() }
@@ -3756,7 +3783,8 @@ priv fn step_subset<W: pe_plugin.WaterField>(
     }
     let end = list.len()
 
-    let rules = TickRules.new(w.config, water_y, water_tick)
+    let rules = TickRules.new(w.config, water_y, water_tick, w.step_rate)
+    let hz = 1.0 / rules.tick_dt
 
     // 2. Stage `Rigid` bodies (+ trailing `@terrain` ground body at index `end`)
     let bodies = Vec.with_capacity<Rigid>(end + 1u64)
@@ -3781,10 +3809,10 @@ priv fn step_subset<W: pe_plugin.WaterField>(
         let p = vec3_d(e.pose.translation)
         let q = quat_d(e.pose.rotation)
         let (v, av) = if m_slot != NONE_U32 {
-            (vec3_d(mover_results[m_slot.to_u64()].translation).sub(p).scale(HZ.to_f64()), pe_math.DVec3.zero())
+            (vec3_d(mover_results[m_slot.to_u64()].translation).sub(p).scale(hz), pe_math.DVec3.zero())
         } else {
             match e.target {
-                .Some((dest, orient)) => (vec3_d(dest).sub(p).scale(HZ.to_f64()), rotation_delta(q, quat_d(orient)).scale(HZ.to_f64()))
+                .Some((dest, orient)) => (vec3_d(dest).sub(p).scale(hz), rotation_delta(q, quat_d(orient)).scale(hz))
                 .None => {
                     let pv = vec3_d(e.pose.velocity)
                     if physics_leaves(p, pv) {

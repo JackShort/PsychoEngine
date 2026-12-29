@@ -2708,11 +2708,21 @@ fn Arcade.step_post_scripts<P: PluginSet>(
     a.runtime.sound_rt.step_clock(tick, seed, audio_held, mut events, mut a.effects, a.sound_sources, mut a.named_sounds)?
     a.runtime.haptic_events(tick, mut events)
     if !keep_haptics { a.runtime.rumble.clear() }
-    let physics_locked = a.runtime.frozen("physics")
+    // Read before apply_actor_motion consumes this tick's wishes. A hold
+    // leaves input, the camera, script timers and presentation clocks live.
+    let rate = a.wishes.physics_time_scale
+    let physics_locked = rate == 0.0f32 || a.runtime.frozen("physics")
     let animation_locked = a.runtime.frozen("animation")
-    if physics_locked && !a.runtime.frozen("scripts") { a.physics.callbacks_consumed = !a.physics.events.is_empty() }
+    if physics_locked && !a.runtime.frozen("scripts") {
+        a.physics.callbacks_consumed = !a.physics.events.is_empty() || !a.physics.broken_joints.is_empty()
+    }
     let at = PluginTick.at(tick, seed, a.water_y)
     at.weather = a.weather
+    let physics_at = at
+    if !physics_locked {
+        a.physics.step_rate = rate
+        physics_at.dt = rate / HZ.to_f32()
+    }
     a.carry_out_plugin_calls(mut plugins, at)?
     a.commit_people(mut plugins, at)?
 
@@ -2742,7 +2752,7 @@ fn Arcade.step_post_scripts<P: PluginSet>(
 
     a.metrics.cut("cpu.actorChanges")
     if !physics_locked {
-        PluginSet.run(mut plugins, .PrePhysics, at, a.terrain, mut a.physics, mut a.poses)?
+        PluginSet.run(mut plugins, .PrePhysics, physics_at, a.terrain, mut a.physics, mut a.poses)?
         a.telemetry.bodies_at_edge.clear()
         a.metrics.stamp(3u64)
         a.physics.step_locked(plugins, a.terrain, a.water_y, tick, a.runtime.locks)?
@@ -2791,7 +2801,8 @@ fn Arcade.step_post_scripts<P: PluginSet>(
     if !animation_locked { a.timelines.locomote_unlocked(a.terrain, a.physics, mut a.poses, tick, a.runtime.locks)? }
     a.metrics.cut("cpu.locomotion")
     if !animation_locked { PluginSet.run(mut plugins, .Animation, at, a.terrain, mut a.physics, mut a.poses)? }
-    if !physics_locked { PluginSet.run(mut plugins, .PostPhysics, at, a.terrain, mut a.physics, mut a.poses)? }
+    if !physics_locked { PluginSet.run(mut plugins, .PostPhysics, physics_at, a.terrain, mut a.physics, mut a.poses)? }
+    a.physics.step_rate = 1.0f32
     a.advance_cells(tick, mut events)?
     a.runtime.note_cuts(tick, a.camera.cut)
     a.effects.end_tick()

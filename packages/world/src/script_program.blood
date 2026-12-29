@@ -10,7 +10,7 @@
 /// - Full `ScriptWorld` bridge (`component`, `scene`, `cast`, `plugin_query`, `plugin_rows`,
 ///   `plugin_command`, `request`, `sequence_fault`) over `Arcade` + `Physics` + `ScriptPluginBridge`
 /// - Atomic `ScriptChanges` application (`log` before `OP_EVENT`, `OP_SPAWN` with `poses.begin_life`,
-///   coalesced per-actor `OP_SET` -> single `wish_actor`, `OP_DESTROY`, all 19 `OP_PUT` areas with
+///   coalesced per-actor `OP_SET` -> single `wish_actor`, `OP_DESTROY`, `OP_PUT` areas with
 ///   `Lens.from_json` and scaled UI cap, `OP_JOINT` via `Physics.apply_joint_edit`, `OP_EVENT`,
 ///   `OP_SOUND`, `OP_NPC` via `plan.owner_actor`, `OP_SEQUENCE`, `OP_FINISH`)
 /// - Bit-exact `save_snapshot`/`restore_snapshot`, `seek`, `fork`, `reset`, `reload`, and `digest()`
@@ -414,7 +414,7 @@ fn Arcade.read_script_frame<S>(
         }
     }
     // 11. VALUE_JOINT_BREAKS
-    if !a.physics.broken_joints.is_empty() {
+    if !a.physics.callbacks_consumed && !a.physics.broken_joints.is_empty() {
         seen.values.push(SeenValue { area: pe.VALUE_JOINT_BREAKS, key: "", data: joint_breaks_json(a.physics.broken_joints.view_of()) })
     }
     // 12. VALUE_SOUND_CURSORS (one row per named cursor, key = instance name)
@@ -724,7 +724,7 @@ priv fn Arcade.command_actor(a: Arcade, row: u64, id: str) -> Option<u64> {
 /// - `OP_SPAWN` resets actor pose/life (`poses.begin_life`) & body/visual state
 /// - Consecutive `OP_SET` rows for the same actor are coalesced into a single `ActorChange` + one `wish_actor` call
 /// - `OP_DESTROY` hides & disables actor
-/// - All 19 `OP_PUT` areas (`PUT_CAMERA` via `Lens.from_json`, `PUT_UI` with scaled 32 KiB limit, etc.)
+/// - `OP_PUT` areas (`PUT_CAMERA` via `Lens.from_json`, `PUT_UI` with scaled 32 KiB limit, etc.)
 /// - `OP_JOINT` via `Physics.apply_joint_edit` (create, tune, break limits, or `null` removal)
 /// - `OP_EVENT`, `OP_SOUND` (via `arcade_enqueue_sound_order`), `OP_NPC` (via `plan.owner_actor`), `OP_SEQUENCE`, `OP_FINISH`.
 pub fn Arcade.apply_script_changes_full(
@@ -810,6 +810,11 @@ pub fn Arcade.apply_script_changes_full(
             continue
         }
         if r.op == pe.OP_PUT {
+            if r.field == pe.PUT_PHYSICS_TIME_SCALE {
+                a.wishes.physics_time_scale = r.at[0]
+                ri += 1u64
+                continue
+            }
             let text = changes.text(r.data)
             let area = r.field
             if area == pe.PUT_CAMERA {
