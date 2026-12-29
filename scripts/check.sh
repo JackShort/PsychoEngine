@@ -3,7 +3,8 @@
 #
 # Usage:
 #   ./scripts/check.sh              # Tier 1: fast Venom check, lint, release tests, privacy (default)
-#   ./scripts/check.sh --fast       # Tier 1: venom check --all-errors, venom lint, venom test --release, privacy
+#   ./scripts/check.sh --fast       # Tier 1: venom check --all-errors, venom lint + perf guards, venom test --release, privacy
+#   ./scripts/check.sh --perf-guards # Static perf & structural CI guards (lint ratchets, Box copy trap, plugin copy, PluginSet parity)
 #   ./scripts/check.sh --verify     # Tier 2: pe-verify (4,560+ PBT, 5,378 BFS, 8 mutants) + pe-examples + pe-kits
 #   ./scripts/check.sh --faults     # Mutation-testing guard: verify all 8/8 fail-first verify.breaks gates
 #   ./scripts/check.sh --strict-lint # Full Venom lint gate across {packages,plugins,ffi,targets}
@@ -46,25 +47,9 @@ run_fast() {
   echo "==> [fast] venom check --all-errors (packages, plugins, ffi, targets)"
   (cd "$ROOT" && "$VENOM_BIN" check --all-errors --db "$VENOM_DB" packages/ plugins/ ffi/ targets/)
 
-  echo "==> [fast] venom lint correctness gate (0 errors workspace-wide; 0 findings on shipping targets & verify)"
+  echo "==> [fast] venom lint correctness & static perf/structural guards (reusing single workspace lint pass)"
   (cd "$ROOT" && "$VENOM_BIN" lint --db "$VENOM_DB" targets/ packages/pe-verify packages/pe-examples packages/pe-kits)
-  python3 -B - "$ROOT" "$VENOM_BIN" "$VENOM_DB" <<'EOF'
-import json, subprocess, sys
-ws_dir, venom_bin, db_dir = sys.argv[1:4]
-proc = subprocess.run(
-    [venom_bin, "lint", "--db", db_dir, "--format=json", "packages/", "plugins/", "ffi/", "targets/"],
-    cwd=ws_dir, capture_output=True, text=True,
-)
-data = json.loads(proc.stdout)
-errors = [f for f in data.get("findings", []) if f.get("severity") == "error"]
-warnings = data.get("warnings", 0)
-advice = data.get("advice", 0)
-print(f"ok: venom lint workspace summary (errors={len(errors)}, warnings={warnings}, advice={advice}; run --strict-lint for full report)")
-if errors:
-    for e in errors[:20]:
-        print("ERROR:", e, file=sys.stderr)
-    sys.exit(1)
-EOF
+  python3 -B "$ROOT/scripts/check-perf-guards.py" --root "$ROOT" --venom-bin "$VENOM_BIN" --db "$VENOM_DB"
 
   # The check and the tests also read the files of tests, so only this finds a program that needs one.
   echo "==> [fast] venom build --release (pe, player-desktop)"
@@ -93,6 +78,17 @@ run_strict_lint() {
   require_venom
   echo "==> [strict-lint] venom lint across all {packages,plugins,ffi,targets}"
   (cd "$ROOT" && "$VENOM_BIN" lint --db "$VENOM_DB" packages/ plugins/ ffi/ targets/)
+}
+
+run_perf_guards() {
+  require_venom
+  echo "==> [perf-guards] static perf & structural CI guards"
+  if [ "$#" -gt 1 ]; then
+    shift
+    python3 -B "$ROOT/scripts/check-perf-guards.py" --root "$ROOT" --venom-bin "$VENOM_BIN" --db "$VENOM_DB" "$@"
+  else
+    python3 -B "$ROOT/scripts/check-perf-guards.py" --root "$ROOT" --venom-bin "$VENOM_BIN" --db "$VENOM_DB"
+  fi
 }
 
 run_faults() {
@@ -286,6 +282,7 @@ run_tasks() {
 
 case "$mode" in
   --fast) run_fast ;;
+  --perf-guards) run_perf_guards "$@" ;;
   --verify) run_verify ;;
   --faults) run_faults "$@" ;;
   --tasks) run_tasks ;;
@@ -293,10 +290,10 @@ case "$mode" in
   --gpu) run_gpu ;;
   --strict-lint) run_strict_lint ;;
   -h|--help)
-    sed -n '2,12p' "$0"
+    sed -n '2,13p' "$0"
     ;;
   *)
-    echo "Unknown mode: $mode (use --fast, --verify, --faults, --tasks, --headless, --gpu, or --strict-lint)" >&2
+    echo "Unknown mode: $mode (use --fast, --perf-guards, --verify, --faults, --tasks, --headless, --gpu, or --strict-lint)" >&2
     exit 2
     ;;
 esac

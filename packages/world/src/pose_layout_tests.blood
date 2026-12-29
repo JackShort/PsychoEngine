@@ -1,0 +1,32 @@
+/// Permanent inline struct-layout size ratchets for hot `world` types.
+/// Guards against silent per-entity or per-tick stack/array footprint bloat
+/// (e.g., `ActorPose` regressing back above its 184 B post-boxing budget, or
+/// hot transform / physics / simulation containers silently gaining large inline fields).
+namespace world
+
+test "hot world struct layout budgets stay compact" {
+    // 1. ActorPose (W5-4 shrunk 1,328 B -> 184 B by boxing cold optional sub-structs).
+    //    Each boxed cold optional must stay a single 8 B pointer.
+    let actor_pose_bytes = std.mem.size_of<ActorPose>()
+    assert actor_pose_bytes <= 184u64
+    std.test.assert_eq("Option<Box<LightSpec>> size", std.mem.size_of<Option<std.Box<LightSpec>>>(), 8u64)
+    std.test.assert_eq("Option<Box<ActorEmission>> size", std.mem.size_of<Option<std.Box<ActorEmission>>>(), 8u64)
+    std.test.assert_eq("Option<Box<Animation>> size", std.mem.size_of<Option<std.Box<Animation>>>(), 8u64)
+    std.test.assert_eq("Option<Box<StagedPose>> size", std.mem.size_of<Option<std.Box<StagedPose>>>(), 8u64)
+    std.test.assert_eq("Option<Box<Billboard>> size", std.mem.size_of<Option<std.Box<Billboard>>>(), 8u64)
+
+    // 2. Core per-entity / per-body transform & pose structs stay lean.
+    std.test.assert_eq("Transform size", std.mem.size_of<Transform>(), 40u64)
+    std.test.assert_eq("Presentation size", std.mem.size_of<Presentation>(), 40u64)
+    assert std.mem.size_of<WorldTransform>() <= 64u64
+    assert std.mem.size_of<Pose>() <= 256u64
+
+    // 3. Hot physics body & simulation container inline sizes stay bounded
+    //    (measured baseline: Body=344 B, Poses=656 B, Physics=1,832 B,
+    //     Arcade=12,616 B, SimState=12,704 B).
+    assert std.mem.size_of<Body>() <= 384u64
+    assert std.mem.size_of<Poses>() <= 768u64
+    assert std.mem.size_of<Physics>() <= 2048u64
+    assert std.mem.size_of<Arcade>() <= 13312u64
+    assert std.mem.size_of<SimState>() <= 13312u64
+}
