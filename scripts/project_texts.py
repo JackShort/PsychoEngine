@@ -39,4 +39,5 @@ if __name__ == "__main__":
         if not OUT.exists() or OUT.read_text(encoding="utf-8") != text:
             sys.exit("packages/engine/src/new_project_files.blood is not what examples/programs gives. Run: python3 scripts/project_texts.py")
     else:
-        OUT.write_text(text, encoding="utf-8", newline="\n")
+        with OUT.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)

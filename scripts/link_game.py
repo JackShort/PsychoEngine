@@ -126,7 +126,8 @@ pub fn report(s: {ns}.State) -> str {{ {ns}.report(s) }}
         state = "Session" if self.level else f"{ns}.State"
         if self.level:
             self.install_level(link)
-        (link / "src/source.blood").write_text(f'''/// Generated from the build-time project manifest.
+        with (link / "src/source.blood").open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(f'''/// Generated from the build-time project manifest.
 namespace pe_linked
 
 priv const GAME: str = "{self.game}"
@@ -141,7 +142,7 @@ impl pe.Game for Source {{
         s.root.enter_recorded(move l, start, step, report)
     }}
 }}
-''', encoding="utf-8", newline="\n")
+''')
 
     def install_level(self, root):
         ns = self.namespace
