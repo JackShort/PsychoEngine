@@ -241,14 +241,18 @@ priv fn texture_summary_json(model: kernel.Model, doc: recipe.Doc, grade: str, c
     let why = if f.wanted > cap {
         let more = if f.wanted > 2048u32 { "ultra" } else if f.wanted > 1024u32 { "high" } else { "standard" }
         "${if asked { "The recipe asks for" } else { "This model has detail for" }} ${f.wanted}. Quality `$grade` stops at $cap, `$more` does not."
+    } else if f.size() < f.wanted {
+        "A quick look at some parts. A full build is sharper."
     } else if asked {
         "The recipe asks for it."
+    } else if f.wanted < 512u32 {
+        "Every face repeats an image of its own."
     } else {
-        "Enough for the area and finest detail, at ${kernel.fixed(f.texel * 1000.0, 2)} mm a texel."
+        let alt = if f.wanted < cap { f.wanted * 2u32 } else { f.wanted / 2u32 }
+        "Enough for the area and the finest decal, at ${kernel.fixed(f.texel * 1000.0, 2)} mm a texel. finish({ atlas: $alt }) asks for another size."
     }
     let o = Fields.new()
     o.put("size", f.size())
-    o.put("wanted", f.wanted)
     o.put("why", why)
     if f.advice() is .Some(a) { o.put("advice", a) }
     .Some(o.text())
@@ -263,8 +267,6 @@ priv fn brief_report_json(rep: kernel.check.Report) -> str {
     for i in 0u64..shown { findings_json.push(std.json.encode(rep.findings[i].to_json())) }
     o.raw("findings", "[${std.text.join(findings_json, ",")}]")
     if rep.findings.len() > 12u64 { o.put("more", rep.findings.len() - 12u64) }
-    o.put("size", rep.size)
-    o.put("triangles", rep.triangles)
     o.text()
 }
 
@@ -481,8 +483,8 @@ fn cached_build(
         compare_reference(mut ctx,id,model,quality,r,style,false,mut out,mut previews,mut thumbs)?
     }
 
-    // 13. Build changes diff against `before_record` (or first-build added list).
-    let changes_json = match before_record {
+    // 13. Build changes diff against `before_record` (omitted on first build, matching Rust `build.rs:386`).
+    let changes_opt: Option<str> = match before_record {
         .Some(old) => {
             if !only_parts.is_empty() {
                 // For `only` partial dry-run, never report omitted parts as removed!
@@ -490,19 +492,12 @@ fn cached_build(
                 sub_old.materials = record.materials.clone()
                 sub_old.clips = record.clips.clone()
                 sub_old.parts = [p.clone() for p in old.parts if only_parts.contains(p.name)]
-                compare_records(sub_old, record)
+                .Some(compare_records(sub_old, record))
             } else {
-                compare_records(old, record)
+                .Some(compare_records(old, record))
             }
         }
-        .None => {
-            let cf = Fields.new()
-            cf.put("added", [p.name.clone() for p in record.parts])
-            cf.put("removed", Vec.new<str>())
-            cf.raw("changed", "{}")
-            cf.put("unchanged", 0u64)
-            cf.text()
-        }
+        .None => .None
     }
 
     mark("the engine's copy and its levels")
@@ -517,10 +512,12 @@ fn cached_build(
     if texture_summary_json(model, doc, quality_name, quality.texture) is .Some(tex_json) {
         out.raw("texture", tex_json)
     }
-    out.raw("changes", changes_json)
+    if changes_opt is .Some(cj) { out.raw("changes", cj) }
     if !shots.is_empty() { out.put("views", [s.label.clone() for s in shots]) }
-    out.put("previews", previews)
-    out.raw("thumbnails", "[${std.text.join(thumbs, ",")}]")
+    if !previews.is_empty() || !thumbs.is_empty() {
+        out.put("previews", previews)
+        out.raw("thumbnails", "[${std.text.join(thumbs, ",")}]")
+    }
 
     if !record.clips.is_empty() { out.put("clips", record.clips) }
     if before_record is .None && !own_doc.params.is_empty() {
@@ -548,8 +545,7 @@ fn cached_build(
         for note in cooked.notices {notices.push(note.clone())}
         let byte_len = cooked.bytes.len()
         out.put("bytes", byte_len)
-        out.put("vmdDigest", cooked.digest)
-        out.put("levels", cooked.levels)
+        if !cooked.levels.is_empty() { out.put("levels", cooked.levels) }
 
         // Check whether model record & VMD1 bytes are unchanged (so `EngineService.save_edit` emits `unchanged: true`!).
         let same_as_before = match before_loaded {
@@ -644,11 +640,10 @@ fn cached_build(
         } else {
             out.put("dryRun", true)
         }
-        out.raw("placed", placed_json)
+        if args.get_view("place") is .Some(_) { out.raw("placed", placed_json) }
     } else {
         out.put("only", only_parts)
         out.put("dryRun", true)
-        out.raw("placed", "{}")
     }
 
     if !notices.is_empty() { out.put("notices", notices) }

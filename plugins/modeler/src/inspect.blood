@@ -6,11 +6,15 @@ pub const INSPECT_WHATS: [str; 10] = [
     "parts", "part", "surfaces", "distance", "section", "walls", "recipe", "compare", "place", "pictures",
 ]
 
-priv fn inspect_recipe_fields(rec: Record, doc_opt: Option<recipe.Doc>, history: Map<str, str>, mut out: Fields) {
-    out.put("source", rec.source)
+priv fn inspect_recipe_fields(
+    rec: Record,
+    doc_opt: Option<recipe.Doc>,
+    part_opt: Option<str>,
+    mut out: Fields,
+) fails { pe_plugin.PluginError } {
     out.put("quality", rec.quality)
-    library_versions(rec.libraries,true,mut out)
-    // Emit declared params with current effective values (matching origin/main `old["params"]["width"]["value"]`)!
+    library_versions(rec.libraries, true, mut out)
+    // Emit declared params with current effective values (matching origin/main `inspect.rs::recipe`).
     let pf = Fields.new()
     if doc_opt is .Some(doc) {
         for i in 0u64..doc.params.len() {
@@ -19,7 +23,6 @@ priv fn inspect_recipe_fields(rec: Record, doc_opt: Option<recipe.Doc>, history:
             let eff_val = match rec.params.get_cloned(k) { .Some(v) => v, .None => dp.value.clone() }
             let ef = Fields.new()
             ef.raw("value", std.json.encode(eff_val))
-            ef.raw("default", std.json.encode(dp.value))
             if dp.min is .Some(lo) { ef.put("min", lo) }
             if dp.max is .Some(hi) { ef.put("max", hi) }
             if !dp.about.is_empty() { ef.put("about", dp.about) }
@@ -35,15 +38,39 @@ priv fn inspect_recipe_fields(rec: Record, doc_opt: Option<recipe.Doc>, history:
         }
     }
     out.raw("params", pf.text())
-    if !rec.kept.is_empty() {
-        let kf = Fields.new()
-        for i in 0u64..rec.kept.len() {
-            kf.put(rec.kept.keys_view()[i], rec.kept.values_view()[i].from())
-        }
-        out.raw("restored", kf.text())
+    let kf = Fields.new()
+    for i in 0u64..rec.kept.len() {
+        kf.put(rec.kept.keys_view()[i], rec.kept.values_view()[i].from())
     }
-    let hkeys = [history.keys_view()[i].clone() for i in 0u64..history.len()]
-    out.put("history", hkeys)
+    out.raw("restored", kf.text())
+    if !rec.kept.is_empty() {
+        out.put("note", "What `restored` lists does not follow the recipe. It is stored as it was at the revision named. Write it into the recipe to edit it there.")
+    }
+    let src_out = rec.source.clone()
+    if part_opt is .Some(pname) {
+        let known = if doc_opt is .Some(doc) {
+            [p.name.clone() for p in doc.parts]
+        } else {
+            [p.name.clone() for p in rec.parts]
+        }
+        if !known.contains(pname) {
+            fail explained(unknown("part", pname, known))
+        }
+        if doc_opt is .Some(doc) && lines_of(doc, pname) is .Some(ls) {
+            let first = ls[0u64].to_u64()
+            let last = ls[1u64].to_u64()
+            let all_lines = rec.source.split("\n")
+            let picked = Vec.new<str>()
+            let start_i = if first > 0u64 { first - 1u64 } else { 0u64 }
+            let stop_i = std.num.min(last, all_lines.len())
+            for li in start_i..stop_i {
+                picked.push(all_lines[li].clone())
+            }
+            src_out = std.text.join(picked, "\n")
+            out.put("lines", ls)
+        }
+    }
+    out.put("source", src_out)
 }
 
 /// Execute `model.inspect` for all 10 `what` modes!
@@ -103,14 +130,14 @@ fn cached_inspect_model(
         return out.text()
     }
 
-    // For `recipe` without pictures, run the recipe script to populate declared param metadata (min/max/default/value).
+    // For `recipe` without pictures, run the recipe script to populate declared param metadata.
     if what == "recipe" && !pictured {
         let doc_opt: Option<recipe.Doc> = match (try stored_recipe(mut ctx,rec.source,std.json.encode(rec.params),rec.libraries)) {
             .Ok(rep) => rep.document
             .Err(.Waiting) => fail pe_plugin.PluginError.Waiting
             .Err(_) => .None
         }
-        inspect_recipe_fields(rec, doc_opt, loaded.history, mut out)
+        inspect_recipe_fields(rec, doc_opt, text_arg(args, "part"), mut out)?
         return out.text()
     }
 
@@ -132,7 +159,7 @@ fn cached_inspect_model(
     if what == "parts" {
         inspect_parts_rows(rec,rev,args,mut out)?
     } else if what == "recipe" {
-        inspect_recipe_fields(rec, .Some(rebuilt.own), loaded.history, mut out)
+        inspect_recipe_fields(rec, .Some(rebuilt.own), text_arg(args, "part"), mut out)?
     } else if what == "part" {
         let .Some(pname) = text_arg(args, "part") else { fail pe_plugin.refused("invalid_request", "what: \"part\" needs `part`.", "{}") }
         let .Some(pi) = rec.find(pname) else {
@@ -140,25 +167,37 @@ fn cached_inspect_model(
         }
         let pr = rec.parts[pi]
         let rep = kernel.check.check(model, rebuilt.doc)
-        let pf = Fields.new()
-        pf.put("name", pr.name)
-        if pr.parent is .Some(up) { pf.put("parent", up) }
-        pf.put("origin", pr.origin)
-        pf.put("min", pr.min)
-        pf.put("max", pr.max)
-        pf.put("size", [tidy(x) for x in pr.size()])
-        pf.put("center", [tidy(x) for x in pr.center()])
-        pf.put("volume", tidy(pr.volume))
-        pf.put("area", tidy(pr.area))
-        pf.put("triangles", pr.triangles)
-        if pr.mass is .Some(m) { pf.put("mass", tidy(m)) }
-        if pr.density is .Some(d) { pf.put("density", d) }
-        if !pr.materials.is_empty() { pf.put("materials", pr.materials) }
-        inspect_part_details(mut pf,pr,model,pi,rep)
-        if lines_of(rebuilt.own, pname) is .Some(ls) { pf.put("lines", ls) }
-        if rec.kept.get_cloned(pname) is .Some(k) { pf.put("restored", k.revision) }
+        // Exact Rust `inspect.rs::part` merge: serialize `PartRow`, remove `digest/shape/fits/materials/min/max`,
+        // extend with `report.parts[pi]`, then apply `area` and computed detail fields without duplicate keys.
+        let merged = std.BTreeMap.new<str, str>()
+        if (try std.json.Value.parse(std.json.encode(pr))) is .Ok(.Object { keys, values }) {
+            for ki in 0u64..keys.len() {
+                let k = keys[ki]
+                if k == "digest" || k == "shape" || k == "fits" || k == "materials" || k == "min" || k == "max" { continue }
+                merged.insert(k.clone(), values[ki].encode())
+            }
+        }
+        if pi < rep.parts.len() && rep.parts[pi].to_json() is .Object { keys, values } {
+            for ki in 0u64..keys.len() {
+                merged.insert(keys[ki].clone(), values[ki].encode())
+            }
+        }
+        merged.insert("area", std.json.encode(tidy(pr.area)))
+        let det = Fields.new()
+        inspect_part_details(mut det, pr, model, pi, rep)
+        if lines_of(rebuilt.own, pname) is .Some(ls) { det.put("lines", ls) }
+        if rec.kept.get_cloned(pname) is .Some(k) { det.put("restored", k.revision) }
         let about: Vec<str> = [std.json.encode(f.to_json()) for f in rep.findings if f.parts.contains(pname)]
-        if !about.is_empty() { pf.raw("findings", "[${std.text.join(about, ",")}]") }
+        if !about.is_empty() { det.raw("findings", "[${std.text.join(about, ",")}]") }
+        if (try std.json.Value.parse(det.text())) is .Ok(.Object { keys, values }) {
+            for ki in 0u64..keys.len() {
+                merged.insert(keys[ki].clone(), values[ki].encode())
+            }
+        }
+        let pf = Fields.new()
+        for (mk, mv) in move merged.entries_cloned() {
+            pf.raw(mk, mv)
+        }
         out.raw("part", pf.text())
     } else if what == "surfaces" {
         let .Some(pname) = text_arg(args, "part") else { fail pe_plugin.refused("invalid_request", "what: \"surfaces\" needs `part`.", "{}") }
@@ -206,7 +245,7 @@ fn cached_inspect_model(
         }
         inspect_edges(solid,shift,mut rows)
         let _=model_page(rows,rev,p.digest,args,mut out)?
-        out.put("use","Edges can select a bevel by the names of the two surfaces they lie between. See guide model edges.")
+        out.put("use","Edges: bevel(shape, {edges: {between: [\"a\", \"b\"]}, …}). See guide model edges.")
         out.put("part", pname)
     } else if what == "distance" {
         let .Some(a_name) = text_arg(args, "part") else { fail pe_plugin.refused("invalid_request", "distance needs `part` and `to`.", "{}") }
@@ -249,7 +288,6 @@ fn cached_inspect_model(
             rows.push(cf.text())
         }
         out.raw("cut", "[${std.text.join(rows, ",")}]")
-        out.raw("rows", "[${std.text.join(rows, ",")}]")
     } else if what == "walls" {
         if args.get_view("at") is .Some(v) {
             let .Some(pname) = text_arg(args, "part") else { fail pe_plugin.refused("invalid_request", "walls with `at` needs `part`.", "{}") }
@@ -308,6 +346,8 @@ fn cached_inspect_model(
             let (_, ppath, tjson) = keep_preview_picture(mut ctx, sheet, id)
             previews.push(ppath)
             thumbs.push(tjson)
+        } else if args.get_view("views") is .Some(_) || args.get_view("poses") is .Some(_) {
+            out.put("views", Vec.new<str>())
         }
         if args.get_view("reference") is .Some(r) {
             compare_reference(mut ctx,id,model,quality,r,style,true,mut out,mut previews,mut thumbs)?

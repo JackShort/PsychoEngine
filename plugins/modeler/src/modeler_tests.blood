@@ -166,6 +166,13 @@ fn ModelerLab.write_record(mut lab: ModelerLab, path: str, text: str) {
     lab.revisions.insert(lab.head.clone(), move cur)
 }
 
+fn ModelerLab.asset_digest(lab: ModelerLab, id: str) -> str {
+    let .Some(cur) = lab.revisions.get_cloned(lab.head) else { return "" }
+    let .Some(txt) = cur.get_cloned("assets/${id}.asset.json") else { return "" }
+    let .Ok(val) = try std.json.Value.parse(txt) else { return "" }
+    j_str(val, "digest")
+}
+
 fn ModelerLab.call_raw(mut lab: ModelerLab, op: str, args_json: str) -> Result<str, pe_plugin.PluginError> {
     let args = std.json.Value.parse(args_json) catch { _ => std.json.object().finish() }
     let target_rev = text_arg(args, "revision") ?? lab.head.clone()
@@ -310,7 +317,7 @@ test "a_recipe_becomes_a_model_with_history_and_pictures" {
     let rev1 = j_str(first, "revision")
     assert !rev1.is_empty()
     assert j_u64(first, "bytes") > 0u64
-    let vmd_dig = j_str(first, "vmdDigest")
+    let vmd_dig = lab.asset_digest("cupboard")
     assert vmd_dig.len() == 64u64
 
     // Verify thumbnail & preview PNG exist and decode as real PNGs!
@@ -572,7 +579,7 @@ test "model_inspect_all_modes_and_layer_mask" {
 
     // `walls`
     let walls = lab.call_json("model.inspect", "{\"id\":\"crate\",\"what\":\"walls\"}")
-    let w_rows = match walls.get_view("rows") { .Some(.List { items }) => items.len(), _ => 0u64 }
+    let w_rows = match walls.get_view("walls") { .Some(.List { items }) => items.len(), _ => 0u64 }
     assert w_rows == 2u64
 
     // `place`
@@ -633,7 +640,7 @@ test "model_export_glb_validates_and_enforces_budget" {
     let _ = lab.call_json("model.build", "{\"id\":\"cupboard\",\"source\":\"CUPBOARD_V1\",\"views\":[]}")
 
     let exp = lab.call_json("model.export", "{\"id\":\"cupboard\"}")
-    assert j_str(exp, "format") == "glb"
+    assert exp.get_view("format") is .None
     assert j_u64(exp, "bytes") > 64u64
     let issues_len = match exp.get_view("issues") { .Some(.List { items }) => items.len(), _ => 99u64 }
     assert issues_len == 0u64
@@ -684,7 +691,7 @@ test "model_mesh_levels_compare_and_bake" {
     // 3. Create slightly smaller low-poly cube and compare high vs low via `model.compare`!
     let _ = lab.call_json("model.mesh", cube_mesh_args_json("cube_lo", 0.48, "[]"))
     let cmp = lab.call_json("model.compare", "{\"high\":\"cube_hi\",\"low\":\"cube_lo\"}")
-    assert j_f64(j_obj(cmp, "surface"), "mean") > 0.0
+    assert j_f64(j_obj(cmp, "surface"), "chamfer") > 0.0
     assert !j_str(cmp, "verdict").is_empty()
     let cmp_prev = match cmp.get_view("previews") { .Some(.List { items }) => if items[0u64] is .Str { value } { value.clone() } else { "" }, _ => "" }
     assert blob_bytes_for_preview_path(lab, cmp_prev) is .Some(_)
@@ -695,7 +702,7 @@ test "model_mesh_levels_compare_and_bake" {
 
     // 4. Bake high onto low via `model.bake` and verify rays hit + MAT1 inside cooked VMD1!
     let bk = lab.call_json("model.bake", "{\"id\":\"cube_baked\",\"high\":\"cube_hi\",\"low\":\"cube_lo\",\"size\":64}")
-    assert j_u64(j_obj(bk, "rays"), "hit") > 0u64
+    assert j_f64(j_obj(bk, "rays"), "missed") < 1.0
     let bk_dig = j_str(bk, "digest")
     let .Some(bk_bytes) = lab.blobs.get_cloned("${bk_dig}.model") else { assert false; return }
     let .Ok(bk_mf) = (try art.ModelFile.read(bk_bytes.view_of())) else { assert false; return }
@@ -975,7 +982,7 @@ test "portable GLB carries sockets, clips and progressively reduced LOD meshes" 
         assert j_u64(level,"vertices")>0 && j_u64(level,"bytes")==44*j_u64(level,"vertices")+12*j_u64(level,"triangles")
         assert j_u64(level,"goodTo")>0 && j_str(level,"way")=="reduced"
     }
-    let .Some(native)=lab.blobs.get_cloned("${j_str(built,"vmdDigest")}.model") else {assert false;return}
+    let .Some(native)=lab.blobs.get_cloned("${lab.asset_digest("cupboard")}.model") else {assert false;return}
     let mf=art.ModelFile.read(native) catch {_=>{assert false;return}}
     assert mf.model.steps.len()==1 && mf.model.detail is .Some(_)
     assert mesh_set_from_model_file(mf,0).triangle_count()==400
@@ -1079,7 +1086,7 @@ test "model_mesh_levels_compare_projection_and_rights" {
     let _=lab.call_json("model.mesh",cube_mesh_args_json("blank",0.48,"[]").replace("0.7,0.3,0.2","0.1,0.3,0.9"))
     let transfer=lab.call_json("model.bake",r#"{"id":"tile","high":{"id":"cast","revision":"rev1"},"low":"blank","size":64,"views":[],"files":["height","curvature","normal"],"distribute":true}"#)
     assert j_str(j_obj(transfer,"maps"),"uv")=="new"
-    assert j_u64(j_obj(transfer,"rays"),"hit")>1000
+    assert j_f64(j_obj(transfer,"maps"),"filled")>0.1
     assert j_f64(j_obj(transfer,"rays"),"missed")==0.0
     let files=j_obj(transfer,"files")
     for name in ["height","curvature","normal"] {
@@ -1097,7 +1104,7 @@ test "model_mesh_levels_compare_projection_and_rights" {
     assert j_str(saved,"license").contains("Private") && j_str(saved,"author").contains("Carver")
     assert saved.get_view("distribute") is .Some(.Bool{value:false})
     let direct=lab.call_json("model.bake",r#"{"id":"painted","high":"cast","low":"blank","to":"vertices","views":[]}"#)
-    assert direct.get_view("maps") is .None && j_u64(j_obj(direct,"rays"),"hit")>=72
+    assert direct.get_view("maps") is .None && j_f64(j_obj(direct,"rays"),"missed")==0.0
     let .Some(bytes)=lab.blobs.get_cloned("${j_str(direct,"digest")}.model") else {assert false;return}
     let file=art.ModelFile.read(bytes) catch {_=>{assert false;return}}
     let result=mesh_set_from_model_file(file,0,true)
@@ -1190,7 +1197,8 @@ test "model_mapped_level_retains_inventory_and_removes_obsolete_atlases" {
 test "a_recipe_becomes_a_small_unpaged_model_when_no_level_is_requested" {
     let lab=ModelerLab.new()
     let first=lab.call_json("model.build",r#"{"id":"small","source":"CUPBOARD_V1","views":[]}"#)
-    let .Some(bytes)=lab.blobs.get_cloned("${j_str(first,"vmdDigest")}.model") else {assert false;return}
+    let _ = first
+    let .Some(bytes)=lab.blobs.get_cloned("${lab.asset_digest("small")}.model") else {assert false;return}
     let file=art.ModelFile.read(bytes) catch {_=>{assert false;return}}
     assert !file.stream.vertices.is_empty() && file.detail.vertices.is_empty()
     assert file.model.detail is .None && file.model.steps.is_empty()
@@ -1223,7 +1231,8 @@ test "model_wrapped_level_simplifies_to_closed_geometry_with_private_maps" {
 test "model_coats_have_complete_cards_shared_pictures_and_far_levels" {
     let lab=ModelerLab.new()
     let made=lab.call_json("model.build",r#"{"id":"brush","source":"COAT_LEVELS","views":[]}"#)
-    let .Some(bytes)=lab.blobs.get_cloned("${j_str(made,"vmdDigest")}.model") else {assert false;return}
+    let _ = made
+    let .Some(bytes)=lab.blobs.get_cloned("${lab.asset_digest("brush")}.model") else {assert false;return}
     let file=art.ModelFile.read(bytes) catch {_=>{assert false;return}}
     let hi=mesh_set_from_model_file(file,0,true)
     assert hi.triangle_count()==1512 && hi.pieces.len()==2
@@ -1247,7 +1256,8 @@ test "model_coats_have_complete_cards_shared_pictures_and_far_levels" {
 test "model_coats_and_glass_carry_shading_to_vmd_and_glb" {
     let lab=ModelerLab.new()
     let made=lab.call_json("model.build",r#"{"id":"finishes","source":"COAT_SHADING","views":[]}"#)
-    let .Some(bytes)=lab.blobs.get_cloned("${j_str(made,"vmdDigest")}.model") else {assert false;return}
+    let _ = made
+    let .Some(bytes)=lab.blobs.get_cloned("${lab.asset_digest("finishes")}.model") else {assert false;return}
     let file=art.ModelFile.read(bytes) catch {_=>{assert false;return}}
     let all=file.model.pieces
     assert all.len()==3
@@ -1287,7 +1297,7 @@ test "shared material slots keep neutral native factors and resolve current inst
     assert j_str(j_obj(built, "shared"), "hull") == "worn"
     assert j_obj(built, "logs").encode() == "[\"coat\"]"
     assert j_obj(built, "painted").encode().contains("triangles more")
-    let digest = j_str(built, "vmdDigest")
+    let digest = lab.asset_digest("tank")
     let bytes = lab.blobs.get_cloned("${digest}.model") ?? []
     let .Ok(file) = try art.ModelFile.read(bytes.view_of()) else { assert false; return }
     let seen = false
@@ -1304,7 +1314,7 @@ test "shared material slots keep neutral native factors and resolve current inst
     let after = lab.call_json("model.inspect", r#"{"id":"tank","views":["front"]}"#)
     assert j_obj(before, "previews").encode() != j_obj(after, "previews").encode()
     let again = lab.call_json("model.build", args)
-    assert j_str(again, "vmdDigest") == digest
+    assert lab.asset_digest("tank") == digest
     assert j_str(j_obj(again, "ms"), "reused").contains("1 of 1 colliders")
     let project = lab.revisions.get_cloned(lab.head) ?? Map.new<str, str>()
     let _ = project.remove("material-instances/worn.json")
@@ -1312,4 +1322,63 @@ test "shared material slots keep neutral native factors and resolve current inst
     let missing = lab.call_json("model.build", args)
     assert !j_bool(j_obj(missing,"report"), "ok")
     assert missing.encode().contains("shared_material_missing")
+}
+
+test "W7-D3 modeler parity: multi-material GLB open=0 & coarsest material, build/inspect/levels/compare/bake schemas" {
+    let lab = ModelerLab.new()
+    // 1. PARITY-M4: first build with views:[] omits changes/previews/thumbnails/placed/vmdDigest, brief report, texture without wanted
+    let built = lab.call_json("model.build", r#"{"id":"crate","source":"LAYERED_STEEL","views":[]}"#)
+    assert built.get_view("changes") is .None
+    assert built.get_view("previews") is .None
+    assert built.get_view("thumbnails") is .None
+    assert built.get_view("placed") is .None
+    assert built.get_view("vmdDigest") is .None
+    let rep = j_obj(built, "report")
+    assert rep.get_view("size") is .None && rep.get_view("triangles") is .None
+    if built.get_view("texture") is .Some(tv) { assert tv.get_view("wanted") is .None }
+
+    // 2. PARITY-M3: inspect part/recipe/walls/section/surfaces exact Rust schemas
+    let ipart = lab.call_json("model.inspect", r#"{"id":"crate","what":"part","part":"block"}"#)
+    let pv = j_obj(ipart, "part")
+    assert pv.get_view("min") is .None && pv.get_view("max") is .None && pv.get_view("digest") is .None && pv.get_view("shape") is .None
+    assert pv.get_view("massCenter") is .Some(_) && pv.get_view("area") is .Some(_) && pv.get_view("materials") is .Some(_)
+    let irec = lab.call_json("model.inspect", r#"{"id":"crate","what":"recipe"}"#)
+    assert irec.get_view("history") is .None && irec.get_view("restored") is .Some(_)
+    let iwalls = lab.call_json("model.inspect", r#"{"id":"crate","what":"walls"}"#)
+    assert iwalls.get_view("walls") is .Some(_) && iwalls.get_view("rows") is .None
+    let isec = lab.call_json("model.inspect", r#"{"id":"crate","what":"section","section":{"axis":"y","at":0.25},"views":[]}"#)
+    assert isec.get_view("cut") is .Some(_) && isec.get_view("rows") is .None
+    let isurf = lab.call_json("model.inspect", r#"{"id":"crate","what":"surfaces","part":"block"}"#)
+    assert j_str(isurf, "use") == "Edges: bevel(shape, {edges: {between: [\"a\", \"b\"]}, …}). See guide model edges."
+
+    // 3. PARITY-M2: GLB export omits extra `format`, merges multi-material primitives of one part (open==0), reports material name in coarsest
+    let exp = lab.call_json("model.export", r#"{"id":"crate","path":"dist/crate.glb"}"#)
+    assert exp.get_view("format") is .None
+    let contents = j_obj(exp, "contents")
+    let mesh_f = j_obj(contents, "mesh")
+    assert j_u64(mesh_f, "open") == 0u64 && mesh_f.get_view("worst") is .None
+    if contents.get_view("texels") is .Some(tx) {
+        let cmat = j_str(tx, "coarsest")
+        assert cmat != "block" && cmat != "cap"
+    }
+
+    // 4. PARITY-M5: `model.levels` on recipe refuses with exact message & fix; `model.mesh` omits empty levels/notices
+    match lab.call_raw("model.levels", r#"{"id":"crate","levels":[100]}"#) {
+        .Err(.Refused { code, message, details }) => {
+            assert code == "levels_in_recipe"
+            assert message == "`crate` is built from a recipe, which would lose the levels at its next build."
+            assert details.contains("finish({ levels: [100] })")
+        }
+        _ => assert false
+    }
+    let raw_mesh = lab.call_json("model.mesh", cube_mesh_args_json("cube_clean", 0.5, "[]"))
+    assert raw_mesh.get_view("levels") is .Some(_) && raw_mesh.get_view("notices") is .None
+    let raw_no_lvl = lab.call_json("model.mesh", cube_mesh_args_json("cube_auto", 0.5, "[]").replace("\"levels\":[],", ""))
+    assert raw_no_lvl.get_view("levels") is .None && raw_no_lvl.get_view("notices") is .None
+
+    // 5. PARITY-M6: `model.compare` omits surface.{mean,max,worstAt}
+    let cmp = lab.call_json("model.compare", r#"{"high":"crate","low":"cube_clean","views":[],"samples":1000}"#)
+    let surf = j_obj(cmp, "surface")
+    assert surf.get_view("mean") is .None && surf.get_view("max") is .None && surf.get_view("worstAt") is .None
+    assert surf.get_view("chamfer") is .Some(_) && surf.get_view("hausdorff") is .Some(_)
 }

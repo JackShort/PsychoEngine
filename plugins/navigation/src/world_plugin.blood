@@ -368,13 +368,13 @@ impl world.PluginServices for SimState {
 
     fn without_tables(s: SimState) -> Option<SimState> {
         .Some(SimState {
-            nav: s.nav.clone_state()
-            walk_config: match s.walk_config { .Some(wc) => .Some(wc.clone_config()), .None => .None }
+            nav: s.nav.clone_without_tables()
+            walk_config: .None
             keeper: .None
             agents: s.agents.clone()
             goals: clone_goals(s.goals)
-            blocker_refs: s.blocker_refs.clone()
-            world_terrain: match s.world_terrain { .Some(t) => .Some(t.clone_terrain()), .None => .None }
+            blocker_refs: Vec.new<Option<world.BodyRef>>()
+            world_terrain: .None
             profile_name: s.profile_name.clone()
             water_y: s.water_y
             baked_live: s.baked_live
@@ -382,9 +382,21 @@ impl world.PluginServices for SimState {
     }
 
     fn take_tables(mut s: SimState, mut from: SimState) {
-        // Tick staging borrows the active mesh. A checkpoint already owns the
-        // mesh at its own tick, including partial repairs and their revision.
+        // Tick staging borrows immutable static tables and the active mesh in O(1)
+        // with zero per-tick allocations; checkpoints retain their own full copies.
         if s.keeper is .None { std.mem.swap(mut s.keeper, mut from.keeper) }
+        if s.nav.grid is .None { std.mem.swap(mut s.nav.grid, mut from.nav.grid) }
+        if s.nav.solids.is_empty() && !from.nav.solids.is_empty() {
+            std.mem.swap(mut s.nav.solids, mut from.nav.solids)
+        }
+        if s.nav.blocker_ids.is_empty() && !from.nav.blocker_ids.is_empty() {
+            std.mem.swap(mut s.nav.blocker_ids, mut from.nav.blocker_ids)
+        }
+        if s.walk_config is .None { std.mem.swap(mut s.walk_config, mut from.walk_config) }
+        if s.world_terrain is .None { std.mem.swap(mut s.world_terrain, mut from.world_terrain) }
+        if s.blocker_refs.is_empty() && !from.blocker_refs.is_empty() {
+            std.mem.swap(mut s.blocker_refs, mut from.blocker_refs)
+        }
     }
 }
 
@@ -634,13 +646,13 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         let args = parse_json_args(args_json)?
         if method == "walkable" {
             let pt = json_req_vec3(args, "point")?
-            let ok = state.nav.is_walkable_world(pe_math.Vec3.from_array(pt), .Some(terrain.clone_terrain()))
+            let ok = state.nav.is_walkable_on(pe_math.Vec3.from_array(pt), terrain)
             return "{\"walkable\":${if ok { "true" } else { "false" }}}"
         }
         if method == "floor" {
             let from = json_req_vec3(args, "from")?
             let to = json_req_vec3(args, "to")?
-            let fy = state.nav.floor_world(pe_math.Vec3.from_array(from), pe_math.Vec3.from_array(to), .Some(terrain.clone_terrain()))
+            let fy = state.nav.floor_on(pe_math.Vec3.from_array(from), pe_math.Vec3.from_array(to), terrain)
             return match fy {
                 .Some(y) => "{\"floor\":${pe_codec.fmt_f32_shortest(pe_walk.canon_f32(y))}}"
                 .None => "{\"floor\":null}"
@@ -661,6 +673,11 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             }
             let .Some(ag) = state.agents.followers.get_view(actor) else { return "null" }
             return "{\"actor\":\"${actor}\",\"status\":\"${ag.track.status}\",\"invalidations\":${ag.track.invalidations},\"expansions\":${ag.track.expansions}}"
+        }
+        if method == "live_query" {
+            return live_navigation_query_state(
+                state, args, at.tick, at.water_y, terrain, physics, pe_walk.LevelFrame.empty(), "", "",
+            )?
         }
         let .Some(k) = state.keeper else {
             fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.${method} requires a baked play.navigation mesh" }
@@ -685,6 +702,9 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         if method == "inspect" {
             return nav_inspect_response_json(mesh, terrain, physics, args, "live", "", at.tick, state.profile_name)?
         }
+        if method == "prove" {
+            return nav_prove_response_json(mesh, terrain, at.water_y, physics, args, "live", "", at.tick, state.profile_name)?
+        }
         if method == "regions" {
             let prof = json_opt_str_field(args, "profile") ?? state.profile_name.clone()
             let actor = json_opt_str_field(args, "actor")
@@ -693,8 +713,10 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             } else { .None }
             let offset = json_opt_u64_field(args, "offset")? ?? 0u64
             let limit = json_opt_u64_field(args, "limit")? ?? 64u64
-            let reg = mesh.regions(terrain, physics, prof, actor, from, offset, limit) catch { e => fail nav_refused(e) }
-            return nav_regions_to_json(reg, "live", "", at.tick)
+            let rep = mesh.regions(terrain, physics, prof, actor, from, offset, limit) catch { e => fail nav_refused(e) }
+            let end_off = offset + rep.rows.len()
+            let next_off: Option<u64> = if end_off < rep.total { .Some(end_off) } else { .None }
+            return nav_regions_to_json(rep, "live", "", at.tick, actor, from, offset, next_off, .None)
         }
         fail pe_plugin.PluginError.UnknownMethod { plugin: pe_walk.NAV_PLUGIN_ID, method: method.clone() }
     }
@@ -737,4 +759,105 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         }
         fail pe_plugin.PluginError.UnknownMethod { plugin: pe_walk.NAV_PLUGIN_ID, method: method.clone() }
     }
+}
+
+/// Injects optional extra JSON object fields (like `"run":"..."`) right before the closing `}`.
+priv fn nav_json_inject_fields(base: str, extra: str) -> str {
+    if extra.is_empty() { return base.clone() }
+    let raw: [u8] = base
+    if raw.len() < 2u64 || raw[raw.len() - 1u64] != 125u8 { return base.clone() }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + extra.len() + 2u64)
+    out.push_bytes(raw[0u64..(raw.len() - 1u64)])
+    out.push_str(extra)
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Evaluates a live `navigation.query` payload (`{query:{type,...}, run?, revision?, level?, build?}`
+/// or bare `{type,...}`) against the committed `SimState`, live `world.Terrain`, and `world.Physics`,
+/// matching Rust `origin/main:plugins/navigation/src/author.rs::live` (lines 204-251 & 442-458).
+pub fn live_navigation_query_state(
+    state: SimState,
+    args: std.json.Value,
+    tick: u32,
+    water_y: f32,
+    terrain: world.Terrain,
+    physics: world.Physics,
+    frame: pe_walk.LevelFrame,
+    default_revision: str,
+    default_level: str,
+) -> str fails { pe_plugin.PluginError } {
+    let query_v: std.json.Value = match args.get_view("query") {
+        .Some(qv) => qv.to_owned()
+        .None => args.clone()
+    }
+    let .Some(qtype) = json_opt_str_field(query_v, "type") else {
+        fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.query.query requires type" }
+    }
+    let op = if qtype == "inspect" { "navigation.inspect" }
+        else if qtype == "route" { "navigation.route" }
+        else if qtype == "routeCheck" { "navigation.check" }
+        else if qtype == "prove" { "navigation.prove" }
+        else { fail pe_plugin.PluginError.InvalidCommand { reason: "navigation query type must be inspect, route, routeCheck or prove" } }
+
+    let rev = json_opt_str_field(args, "revision") ?? default_revision.clone()
+    let lvl = json_opt_str_field(args, "level") ?? match frame.level {
+        .Some(fl) => fl.clone()
+        .None => default_level.clone()
+    }
+    let run_id_opt = json_opt_str_field(args, "run")
+    let build_opt = json_opt_str_field(args, "build")
+    let tail = std.bytes.Bytes.with_capacity(96u64)
+    if run_id_opt is .Some(rid) {
+        tail.push_str(",\"run\":${std.json.Value.encode(std.json.Value.Str { value: rid })}")
+    }
+    if build_opt is .Some(bld) {
+        tail.push_str(",\"build\":${std.json.Value.encode(std.json.Value.Str { value: bld })}")
+    }
+    let tail_s = std.text.from_utf8_lossy(tail.view_of())
+
+    let .Some(k) = state.keeper else {
+        if op == "navigation.inspect" {
+            let rev_j = std.json.Value.encode(std.json.Value.Str { value: rev })
+            let lvl_j = if lvl.is_empty() { "null" } else { std.json.Value.encode(std.json.Value.Str { value: lvl }) }
+            return nav_json_inject_fields("{\"revision\":${rev_j},\"level\":${lvl_j},\"tick\":${tick},\"configured\":false}", tail_s)
+        }
+        fail pe_plugin.PluginError.ValidationFailed { reason: "no navigation mesh on this level" }
+    }
+    let mesh = k.mesh()
+    let body = if op == "navigation.inspect" {
+        let is_summary = match query_v.get_view("table") { .Some(.Str { .. }) => false, _ => true }
+        let live_extra = if is_summary {
+            let rt_s = fmt_agents_summary_json(state.agents)
+            let fol_s = match json_opt_str_field(query_v, "actor") {
+                .Some(aid) => fmt_follower_details_json(state.agents, mesh, aid)
+                .None => "null"
+            }
+            ",\"runtime\":${rt_s},\"follower\":${fol_s}"
+        } else { "" }
+        nav_inspect_response_json(mesh, terrain, physics, query_v, rev, lvl, tick, state.profile_name, frame, live_extra)?
+    } else if op == "navigation.route" {
+        nav_route_response_json(mesh, terrain, physics, query_v, rev, lvl, tick, state.profile_name, frame)?
+    } else if op == "navigation.check" {
+        nav_check_response_json(mesh, terrain, physics, query_v, rev, lvl, tick)?
+    } else {
+        nav_prove_response_json(mesh, terrain, water_y, physics, query_v, rev, lvl, tick, state.profile_name)?
+    }
+    nav_json_inject_fields(body, tail_s)
+}
+
+/// Public entry point for live `navigation.query` dispatch from `packages/engine/src/run_reads.blood`.
+pub fn live_navigation_query(
+    state: SimState,
+    args_json: str,
+    tick: u32,
+    water_y: f32,
+    terrain: world.Terrain,
+    physics: world.Physics,
+    frame: pe_walk.LevelFrame,
+    revision: str,
+    level: str,
+) -> str fails { pe_plugin.PluginError } {
+    let args = parse_json_args(args_json)?
+    live_navigation_query_state(state, args, tick, water_y, terrain, physics, frame, revision, level)?
 }

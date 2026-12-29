@@ -521,3 +521,102 @@ test "walkability_grid_from_mesh_matches_mesh_overlay_live_obstacles" {
     assert world.PluginServices.walkable(run.plugins, pe_math.Vec3.new(2.0f32, 0.0f32, 0.0f32)) == .Some(false)
     assert world.PluginServices.walkable(run.plugins, pe_math.Vec3.new(0.0f32, 0.0f32, 1.0f32)) == .Some(false)
 }
+
+test "W7-D3 parity regressions: without_tables/take_tables, Cylinder/Cone AABB, level configure, all 6 tables, route/check/prove/path, live_query" {
+    // 1. Rotated Cylinder & Cone exact analytical world-axis AABB
+    let cyl_x = NavSolid.from_world_shape(
+        "cyl",
+        world.Shape.Cylinder { radius: 0.5f32, half_height: 2.0f32, center: [0.0f32, 0.0f32, 0.0f32], axis: [1.0f32, 0.0f32, 0.0f32] },
+        [1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32], true,
+    )
+    assert std.f32.abs(cyl_x.half_extents[0u64] - 2.0f32) < 0.001f32
+    assert std.f32.abs(cyl_x.half_extents[1u64] - 0.5f32) < 0.001f32
+    assert std.f32.abs(cyl_x.half_extents[2u64] - 0.5f32) < 0.001f32
+    let cone_z = NavSolid.from_world_shape(
+        "cone",
+        world.Shape.Cone { radius: 0.5f32, half_height: 1.5f32, center: [0.0f32, 0.0f32, 0.0f32], axis: [0.0f32, 0.0f32, 1.0f32] },
+        [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32], true,
+    )
+    assert std.f32.abs(cone_z.half_extents[2u64] - 1.5f32) < 0.001f32
+    assert std.f32.abs(cone_z.half_extents[0u64] - 0.5f32) < 0.001f32
+
+    // 2. O(1) without_tables strips heavy tables & take_tables restores them
+    let game = r#"{"schema":1,"id":"w7nav","name":"W7Nav","scene":"main","seed":9,"tickLimit":600,"rules":"game","environment":{"waterY":-2},"terrain":{"form":"flat"},"play":{"state":{},"controls":{},"navigation":{"bounds":[-6,-4,6,4],"cell":0.5,"blockers":["gate"]}}}"#
+    let scene = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"cam","components":{"Transform":{"translation":[0,6,10]},"Camera":{"target":[0,0,0],"fov":50}}},
+        {"id":"walker","name":"walker","components":{"Transform":{"translation":[-3,0.9,0]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}},
+        {"id":"gate","name":"gate","components":{"Transform":{"translation":[0,1,0]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.4,1.0,0.4]}}}}
+    ]}"#
+    let scene_with_col = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"cam","components":{"Transform":{"translation":[0,6,10]},"Camera":{"target":[0,0,0],"fov":50}}},
+        {"id":"walker","name":"walker","components":{"Transform":{"translation":[-3,0.9,0]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}},
+        {"id":"gate","name":"gate","components":{"Transform":{"translation":[0,1,0]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.4,1.0,0.4]}}}},
+        {"id":"pillar","name":"pillar","components":{"Transform":{"translation":[2.0,1.0,1.5]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.5,1.0,0.5]}}}},
+        {"id":"post","name":"post","components":{"Transform":{"translation":[0,0,0]},"collider":{"radius":0.6,"sensor":false}}}
+    ]}"#
+    let project = mk_world_project(game, scene)
+    let .Ok(run) = world.Run.start_with(project, "", world.StillModule.new(), OneNav.new(), 9u32) else { assert false; return }
+    let .Some(st) = run.plugins.nav.take() else { assert false; return }
+    assert st.keeper is .Some(_) && st.nav.grid is .Some(_) && st.world_terrain is .Some(_) && st.walk_config is .Some(_)
+    let .Some(stripped) = world.PluginServices.without_tables(st) else { assert false; return }
+    assert stripped.keeper is .None && stripped.nav.grid is .None && stripped.world_terrain is .None
+        && stripped.walk_config is .None && stripped.nav.solids.is_empty() && stripped.nav.blocker_ids.is_empty()
+    world.PluginServices.take_tables(mut stripped, mut st)
+    assert stripped.keeper is .Some(_) && stripped.nav.grid is .Some(_) && stripped.world_terrain is .Some(_)
+        && stripped.walk_config is .Some(_)
+
+    // 3. Live `live_navigation_query` (inspect runtime+follower, route, routeCheck, prove)
+    let p = run.state.play
+    let .Ok(live_ins) = try live_navigation_query(
+        stripped, r#"{"run":"run_1","revision":"r_live","query":{"type":"inspect","actor":"walker"}}"#,
+        0u32, -2.0f32, p.terrain, p.physics, pe_walk.LevelFrame.empty(), "r_live", "",
+    ) else { assert false; return }
+    assert live_ins.contains("\"run\":\"run_1\"") && live_ins.contains("\"runtime\":{")
+        && live_ins.contains("\"follower\":null") && live_ins.contains("\"level\":null")
+    let .Ok(live_rt) = try live_navigation_query(
+        stripped, r#"{"run":"run_1","revision":"r_live","query":{"type":"route","actor":"walker","to":[3,0,0]}}"#,
+        0u32, -2.0f32, p.terrain, p.physics, pe_walk.LevelFrame.empty(), "r_live", "",
+    ) else { assert false; return }
+    assert live_rt.contains("\"status\":\"ready\"") && live_rt.contains("\"actor\":\"walker\"")
+        && live_rt.contains("\"via\":[]") && live_rt.contains("\"units\":\"m\"")
+        && live_rt.contains("\"controllerVerified\":false") && !live_rt.contains("\"funnel\"")
+        && !live_rt.contains("\"polygons\":")
+
+    // 4. Authoring host: level configure/clear, inspect all 6 tables + exits, check meshChanged, prove, path
+    let lvl_game = r#"{"schema":1,"id":"lvls","name":"Lvls","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{"waterY":-2},"terrain":{"form":"flat"},"play":{"state":{},"controls":{},"navigation":{"bounds":[-6,-4,6,4],"cell":0.5,"blockers":["gate"]},"levels":{"initial":"main","cells":{"size":16},"scenes":{"main":{"cell":[0,0,0]},"east":{"cell":[1,0,0]}}}}}"#
+    let host = MockAuthorHost.new(lvl_game, scene_with_col)
+    let _ = host.records.insert("scenes/east.scene.json", scene_with_col.clone())
+
+    // Level configure/clear (no extra `revision`, rejects unknown level)
+    let .Ok(cfg_e) = host.call("navigation.configure", r#"{"level":"east","value":{"bounds":[-4,-4,4,4],"cell":0.5}}"#) else { assert false; return }
+    assert cfg_e.contains("\"level\":\"east\"") && cfg_e.contains("\"configured\":true") && !cfg_e.contains("\"revision\"")
+    assert host.call("navigation.configure", r#"{"level":"bogus","value":{"bounds":[-4,-4,4,4],"cell":0.5}}"#) is .Err(_)
+    let .Ok(clr_e) = host.call("navigation.clear", r#"{"level":"east"}"#) else { assert false; return }
+    assert clr_e.contains("\"level\":\"east\"") && clr_e.contains("\"configured\":false")
+
+    // Inspect summary has `exits`, cells/portals/blockers/regions match Rust schemas
+    let .Ok(ins_sum) = host.call("navigation.inspect", r#"{}"#) else { assert false; return }
+    assert ins_sum.contains("\"exits\":{\"east\":\"east\"}")
+    let .Ok(ins_cells) = host.call("navigation.inspect", r#"{"table":"cells","limit":4}"#) else { assert false; return }
+    assert ins_cells.contains("\"polygon\":") && ins_cells.contains("\"foot\":") && ins_cells.contains("\"edges\":[") && ins_cells.contains("\"sides\":")
+    let .Ok(ins_port) = host.call("navigation.inspect", r#"{"table":"portals","limit":4}"#) else { assert false; return }
+    assert ins_port.contains("\"polygons\":") && ins_port.contains("\"spans\":") && ins_port.contains("\"points\":")
+    let .Ok(ins_blk) = host.call("navigation.inspect", r#"{"table":"blockers","actor":"walker"}"#) else { assert false; return }
+    assert ins_blk.contains("\"id\":\"gate\"") && ins_blk.contains("\"translation\":") && ins_blk.contains("\"velocity\":")
+    let .Ok(ins_reg) = host.call("navigation.inspect", r#"{"table":"regions","actor":"walker"}"#) else { assert false; return }
+    assert ins_reg.contains("\"bounds\":[") && ins_reg.contains("\"unreachableCells\":") && ins_reg.contains("\"unreachableRegions\":") && ins_reg.contains("\"offset\":0")
+
+    // `navigation.check` meshChanged minimal 6-field short-circuit
+    let .Ok(chk_mc) = host.call("navigation.check", r#"{"ticket":{"meshRevision":"wrong_rev","navigationRevision":"wrong_rev","profile":"walk","cells":[0],"links":{},"to":[1,0,0]}}"#) else { assert false; return }
+    assert chk_mc.contains("\"reason\":\"meshChanged\"") && chk_mc.contains("\"valid\":false") && !chk_mc.contains("\"fromIndex\"")
+
+    // `navigation.prove` has links, navigationRevision, trace[].index/link, full agent
+    let .Ok(prv) = host.call("navigation.prove", r#"{"actor":"walker","goal":{"to":[-1.5,0,0],"speed":3},"ticks":90}"#) else { assert false; return }
+    assert prv.contains("\"arrived\":true") && prv.contains("\"links\":[]") && prv.contains("\"navigationRevision\":")
+        && prv.contains("\"index\":") && prv.contains("\"phase\":") && prv.contains("\"totalExpansions\":")
+
+    // `navigation.path` uses `collider` obstacle + default radius 0.42 + units + simulation + rejects outside map
+    let .Ok(pth) = host.call("navigation.path", r#"{"from":[-3,0],"to":[3,0]}"#) else { assert false; return }
+    assert pth.contains("\"reachable\":true") && pth.contains("\"radius\":0.42") && pth.contains("\"units\":\"m\"") && pth.contains("\"simulation\":")
+    assert host.call("navigation.path", r#"{"from":[0,0],"to":[200,0]}"#) is .Err(_)
+}

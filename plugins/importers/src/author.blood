@@ -715,8 +715,101 @@ priv struct PlannedModelReplace {
     compatible: bool
     report_val: std.json.Value
     target_digest: str
-    donor: LoadedProjectModel
+    out_bytes: Vec<u8>
+    out_digest: str
+    out_author: str
+    out_license: str
+    out_distribute: bool
     next_settings: std.json.Value
+}
+
+priv fn imp_visual_uses_asset(v: std.json.Value, key: str) -> bool {
+    if v.is_object() {
+        if mo_json_str(v, "asset", "") == key { return true }
+        if v.get_view("parts") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                if imp_visual_uses_asset(items[i], key) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Scans the active scene for entity users of `key`, ancestor collider IDs, and legacy `Prop` references.
+priv fn imp_scan_scene_asset_users(
+    mut ctx: pe_plugin.AuthorCtx,
+    key: str,
+) -> (Vec<str>, Vec<str>, bool) fails { pe_plugin.PluginError } {
+    let users = pe_codec.SortedMap.new<bool>()
+    let colliders = pe_codec.SortedMap.new<bool>()
+    let has_legacy_prop = false
+    let .Some(game_txt) = ctx.record("game.json")? else { return (Vec.new<str>(), Vec.new<str>(), false) }
+    let gv = std.json.Value.parse(game_txt) catch { _ => return (Vec.new<str>(), Vec.new<str>(), false) }
+    let scene_name = mo_json_str(gv, "scene", "main")
+    let .Some(scene_txt) = ctx.record("scenes/${scene_name}.scene.json")? else { return (Vec.new<str>(), Vec.new<str>(), false) }
+    let sv = std.json.Value.parse(scene_txt) catch { _ => return (Vec.new<str>(), Vec.new<str>(), false) }
+    let .Some(.List { items }) = sv.get_view("entities") else { return (Vec.new<str>(), Vec.new<str>(), false) }
+
+    // Index entities by id for parent-chain traversal
+    let by_id = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..items.len() {
+        let eid = mo_json_str(items[i], "id", "")
+        if !eid.is_empty() { let _ = by_id.insert(eid, i) }
+    }
+    for i in 0u64..items.len() {
+        let e = items[i]
+        let eid = mo_json_str(e, "id", "")
+        let .Some(comp) = e.get_view("components") else { continue }
+        let uses_vis = if comp.get_view("Visual") is .Some(vis) {
+            imp_visual_uses_asset(vis.to_owned(), key)
+        } else if comp.get_view("visual") is .Some(vis) {
+            imp_visual_uses_asset(vis.to_owned(), key)
+        } else { false }
+        let uses_prop = if comp.get_view("Prop") is .Some(pr) {
+            mo_json_str(pr.to_owned(), "asset", "") == key
+        } else if comp.get_view("prop") is .Some(pr) {
+            mo_json_str(pr.to_owned(), "asset", "") == key
+        } else { false }
+        if uses_prop {
+            has_legacy_prop = true
+            if !eid.is_empty() { let _ = users.insert(eid.clone(), true) }
+        }
+        if uses_vis {
+            if !eid.is_empty() { let _ = users.insert(eid.clone(), true) }
+            let cur_idx = i
+            for _step in 0u64..=items.len() {
+                let anc = items[cur_idx]
+                let anc_id = mo_json_str(anc, "id", "")
+                if anc.get_view("components") is .Some(acomp) {
+                    let has_col = (acomp.get_view("Body") is .Some(bv) && !bv.is_null())
+                        || (acomp.get_view("body") is .Some(bv) && !bv.is_null())
+                        || (acomp.get_view("Collider") is .Some(cv) && !cv.is_null())
+                        || (acomp.get_view("collider") is .Some(cv) && !cv.is_null())
+                    if has_col {
+                        if !anc_id.is_empty() { let _ = colliders.insert(anc_id, true) }
+                        break
+                    }
+                }
+                let par = mo_json_str(anc, "parent", "")
+                if par.is_empty() { break }
+                match by_id.get_view(par) {
+                    .Some(pi) => { cur_idx = pi }
+                    .None => break
+                }
+            }
+        }
+    }
+    (users.keys_cloned(), colliders.keys_cloned(), has_legacy_prop)
+}
+
+priv fn imp_replace_invalidates_json() -> std.json.Value {
+    let ks: [str; 7] = [
+        "visuals", "materials", "motionVectors", "shadows",
+        "depthHistory", "temporalAA", "indirectLighting",
+    ]
+    let out = Vec.with_capacity<std.json.Value>(7u64)
+    for i in 0u64..7u64 { out.push(j_str(ks[i])) }
+    j_list(move out)
 }
 
 priv fn plan_model_replacement(
@@ -729,21 +822,26 @@ priv fn plan_model_replacement(
         fail pe_plugin.refused("invalid_request", "choose a different replacement asset", "{}")
     }
     let mode = mo_json_str(args, "mode", "all")
+    if mode != "all" && mode != "mesh" && mode != "materials" && mode != "textures" && mode != "animations" {
+        fail pe_plugin.refused("invalid_request", "choose all, mesh, materials, textures or animations", "{}")
+    }
     let rebind = mo_json_bool(args, "rebind", false)
+    let keep_collider = mo_json_bool(args, "keepCollider", false)
     let target = load_project_model(mut ctx, id)?
     let donor = load_project_model(mut ctx, repl)?
     // A legacy GLB or glTF will be published as a newly cooked model.
     donor.digest = pe_codec.digest(donor.raw_bytes.view_of())
 
-    let base_json = check_model_compatibility(ctx.revision, id, target.model_file, repl, donor.model_file, mode)
-    let base_v = std.json.Value.parse(base_json) catch { _ => std.json.object().finish() }
-    let issues = Vec.new<std.json.Value>()
-    if base_v.get_view("issues") is .Some(.List { items }) {
-        for i in 0u64..items.len() { issues.push(items[i].clone()) }
-    }
-    let models_val = match base_v.get_view("models") {
-        .Some(mv) => mv.to_owned()
-        .None => j_list(Vec.new<std.json.Value>())
+    let (users_list, colliders_list, has_legacy_prop) = imp_scan_scene_asset_users(mut ctx, id)?
+    let (issues, warnings, models_list) = plan_model_compat_review(
+        id, target.model_file, repl, donor.model_file, mode, colliders_list.view_of(), keep_collider,
+    )?
+    if has_legacy_prop {
+        let io = std.json.object()
+        io.push("id", j_str(id))
+        io.push("code", j_str("legacy_prop"))
+        io.push("message", j_str("Only Visual references support live mesh replacement. Convert this Prop to Visual before rebuilding"))
+        issues.push(io.finish())
     }
 
     let target_settings = imp_json_parse(target.settings_json)
@@ -751,19 +849,56 @@ priv fn plan_model_replacement(
     if mo_has_motion_basis_mismatch(mode, target.model_file, target_settings, donor.model_file, donor_settings) {
         let io = std.json.object()
         io.push("id", j_str(id))
-        io.push("severity", j_str("error"))
         io.push("code", j_str("incompatible_motion_basis"))
         io.push("message", j_str("Motion data uses a different fitted coordinate frame. Prepare matching dimensions and orientation, or replace the whole model."))
         issues.push(io.finish())
     }
+
+    // Apply real partial replacement when `mode != "all"` and structural checks passed!
+    let out_bytes = donor.raw_bytes.clone()
+    let out_digest = donor.digest.clone()
     let next_settings = donor_settings.clone()
-    if mode == "mesh" {
-        if target_settings.get_view("motion") is .Some(tm) && !tm.is_null() {
-            next_settings = imp_json_obj_set(next_settings, "motion", tm.to_owned())
+    let out_author = donor.author.clone()
+    let out_license = donor.license.clone()
+    let out_distribute = donor.distribute
+
+    let bind_mf = if mode != "all" && issues.is_empty() {
+        let (mbytes, mdig, mmf, msettings) = apply_model_partial_replace(
+            mode, move target.model_file, target_settings.clone(), move donor.model_file, donor_settings.clone(), repl,
+        )?
+        out_bytes = move mbytes
+        out_digest = move mdig
+        next_settings = move msettings
+        out_distribute = target.distribute && donor.distribute
+        move mmf
+    } else {
+        if mode == "mesh" {
+            if target_settings.get_view("motion") is .Some(tm) && !tm.is_null() {
+                next_settings = imp_json_obj_set(next_settings, "motion", tm.to_owned())
+            }
         }
+        move donor.model_file
     }
+
+    if target_settings.get_view("character") is .Some(cv) && !cv.is_null()
+        && !(next_settings.get_view("character") is .Some(ncv) && !ncv.is_null())
+    {
+        let cw = std.json.object()
+        cw.push("id", j_str(id))
+        cw.push("code", j_str("character_recipe_removed"))
+        cw.push("message", j_str("The result is a standalone model. To retain character assembly, sockets, fit and cast discovery as editable metadata, assemble the requested variant and use all mode."))
+        warnings.push(cw.finish())
+    }
+    if !out_distribute {
+        let pw = std.json.object()
+        pw.push("id", j_str(id))
+        pw.push("code", j_str("private_source"))
+        pw.push("message", j_str("The replacement can be staged locally. Its inputs lack a distribution grant."))
+        warnings.push(pw.finish())
+    }
+
     let binding_opt: Option<std.json.Value> = .None
-    match try imp_settle_replace_binding(id, target_settings, donor.digest, donor_settings, donor.model_file, rebind) {
+    match try imp_settle_replace_binding(id, target_settings, out_digest, next_settings, bind_mf, rebind) {
         .Ok((ns, bopt)) => {
             next_settings = ns
             binding_opt = bopt
@@ -776,7 +911,6 @@ priv fn plan_model_replacement(
             }
             let io = std.json.object()
             io.push("id", j_str(id))
-            io.push("severity", j_str("error"))
             io.push("code", j_str("pose_binding"))
             io.push("message", j_str(emsg))
             issues.push(io.finish())
@@ -784,21 +918,23 @@ priv fn plan_model_replacement(
     }
 
     let preview_rec = imp_build_asset_record_val(
-        donor.digest,
-        donor.raw_bytes.len(),
-        donor.author,
-        donor.license,
-        donor.distribute,
+        out_digest,
+        out_bytes.len(),
+        out_author,
+        out_license,
+        out_distribute,
         next_settings.clone(),
     )
     if imp_check_preview_hit_regions(mut ctx, id, encode_json_val(preview_rec))? is .Some(why) {
         let io = std.json.object()
         io.push("id", j_str(id))
-        io.push("severity", j_str("error"))
         io.push("code", j_str("hit_regions"))
         io.push("message", j_str(why))
         issues.push(io.finish())
     }
+
+    let users_vals = Vec.with_capacity<std.json.Value>(users_list.len())
+    for ui in 0u64..users_list.len() { users_vals.push(j_str(users_list[ui])) }
 
     let compatible = issues.is_empty()
     let rep = std.json.object()
@@ -808,16 +944,20 @@ priv fn plan_model_replacement(
     rep.push("mode", j_str(mode))
     rep.push("compatible", j_bool(compatible))
     rep.push("issues", j_list(move issues))
-    rep.push("warnings", j_list(Vec.new<std.json.Value>()))
-    rep.push("models", models_val)
+    rep.push("warnings", j_list(move warnings))
+    rep.push("models", j_list(move models_list))
+    rep.push("invalidates", imp_replace_invalidates_json())
+    rep.push("users", j_list(move users_vals))
     rep.push("digest", j_str(target.digest))
-    rep.push("nextDigest", j_str(donor.digest))
-    rep.push("distribute", j_bool(donor.distribute))
-    rep.push("license", j_str(donor.license))
-    rep.push("bytes", j_u64(donor.raw_bytes.len()))
+    rep.push("nextDigest", j_str(out_digest))
+    rep.push("distribute", j_bool(out_distribute))
+    rep.push("license", j_str(out_license))
+    rep.push("bytes", j_u64(out_bytes.len()))
     if binding_opt is .Some(brow) {
         rep.push("binding", brow)
     }
+    rep.push("preservedSources", std.json.object().finish())
+    rep.push("staleInactiveInputs", j_list(Vec.new<std.json.Value>()))
     PlannedModelReplace {
         id
         repl
@@ -825,7 +965,11 @@ priv fn plan_model_replacement(
         compatible
         report_val: rep.finish()
         target_digest: target.digest
-        donor: move donor
+        out_bytes: move out_bytes
+        out_digest
+        out_author
+        out_license
+        out_distribute
         next_settings
     }
 }
@@ -1448,23 +1592,25 @@ impl pe_plugin.AuthorPlugin for ImportersAuthorPlugin {
                     encode_json_val(planned.report_val),
                 )
             }
-            let blen = planned.donor.raw_bytes.len()
-            let digest = ctx.keep("model", move planned.donor.raw_bytes)
-            let asset_rec = write_project_model_record(
-                mut ctx,
-                planned.id,
-                digest,
-                blen,
-                planned.donor.author,
-                planned.donor.license,
-                planned.donor.distribute,
-                planned.next_settings,
-            )
+            let dry_run = mo_json_bool(args, "dryRun", false)
+            if !dry_run {
+                let blen = planned.out_bytes.len()
+                let digest = ctx.keep("model", move planned.out_bytes)
+                let _ = write_project_model_record(
+                    mut ctx,
+                    planned.id,
+                    digest,
+                    blen,
+                    planned.out_author,
+                    planned.out_license,
+                    planned.out_distribute,
+                    planned.next_settings,
+                )
+            }
             let rb = std.json.object()
             rb.push("operation", j_str("revision.revert"))
             rb.push("previousDigest", j_str(planned.target_digest))
-            let details = imp_json_obj_set(planned.report_val, "asset", asset_rec)
-            details = imp_json_obj_set(details, "rollback", rb.finish())
+            let details = imp_json_obj_set(planned.report_val, "rollback", rb.finish())
             return encode_json_val(details)
         }
         if cmd == "models.refinement" {
@@ -1499,8 +1645,8 @@ impl pe_plugin.AuthorPlugin for ImportersAuthorPlugin {
         if cmd == "fab.policy" {
             ctx.require_grant(.Read, cmd)?
             let accepted = false
-            let agreement = "fab-free-noncommercial-v1"
-            let prompt = "Accept Fab license terms before acquiring files."
+            let agreement = "https://www.fab.com/eula"
+            let prompt = "I have read and agree to the [Fab End User License Agreement](https://www.fab.com/eula)."
             if ctx.file("fab/policy.json")? is .Some(txt) {
                 if (try std.json.Value.parse(txt)) is .Ok(pv) {
                     accepted = mo_json_bool(pv, "accepted", false)
@@ -1508,19 +1654,112 @@ impl pe_plugin.AuthorPlugin for ImportersAuthorPlugin {
                     prompt = mo_json_str(pv, "prompt", prompt)
                 }
             }
+            let eligible = Vec.with_capacity<std.json.Value>(3u64)
+            eligible.push(j_str("free Professional with no paid tiers"))
+            eligible.push(j_str("CC BY"))
+            eligible.push(j_str("CC0"))
+            let excluded = Vec.with_capacity<std.json.Value>(4u64)
+            excluded.push(j_str("paid"))
+            excluded.push(j_str("mixed"))
+            excluded.push(j_str("legacy"))
+            excluded.push(j_str("mature"))
+            let supported = Vec.with_capacity<std.json.Value>(5u64)
+            supported.push(j_str("texture-set"))
+            supported.push(j_str("gltf"))
+            supported.push(j_str("glb"))
+            supported.push(j_str("fbx"))
+            supported.push(j_str("additional-files"))
             let o = std.json.object()
+            o.push("api", j_str("https://www.fab.com/llms.txt"))
             o.push("agreement", j_str(agreement))
             o.push("accepted", j_bool(accepted))
             o.push("prompt", j_str(prompt))
+            o.push("scope", j_str("per actor and project"))
+            o.push("mode", j_str("anonymous"))
+            o.push("maxBytes", j_u64(4u64 * 1024u64 * 1024u64 * 1024u64))
+            o.push("freeOnly", j_bool(true))
+            o.push("eligible", j_list(move eligible))
+            o.push("excluded", j_list(move excluded))
+            o.push("supported", j_list(move supported))
             return encode_json_val(o.finish())
         }
         if cmd == "fab.credits" {
             ctx.require_grant(.Read, cmd)?
+            let groups = pe_codec.SortedMap.new<std.json.Value>()
+            let group_assets = pe_codec.SortedMap.new<Vec<std.json.Value>>()
+            let rec_keys = ctx.asset_records.keys_cloned()
+            for ri in 0u64..rec_keys.len() {
+                let aid = rec_keys[ri]
+                let .Some(atxt) = ctx.asset_records.get_view(aid) else { continue }
+                let .Ok(av) = try std.json.Value.parse(atxt.to_owned()) else { continue }
+                let afmt = mo_json_str(av, "format", "model")
+                let adig = mo_json_str(av, "digest", "")
+                let alic = mo_json_str(av, "license", "")
+                let .Some(set_v) = av.get_view("settings") else { continue }
+                // Collect origins[] + provenance (matching Rust `provenance.rs::origins`)
+                let origin_pairs = Vec.new<(std.json.Value, str)>()
+                if set_v.get_view("origins") is .Some(.List { items }) {
+                    for oi in 0u64..items.len() {
+                        if items[oi].get_view("provenance") is .Some(pv) && pv.is_object() {
+                            let olic = mo_json_str(items[oi], "license", alic.clone())
+                            origin_pairs.push((pv.to_owned(), olic))
+                        }
+                    }
+                }
+                if set_v.get_view("provenance") is .Some(pv) && pv.is_object() {
+                    origin_pairs.push((pv.to_owned(), alic.clone()))
+                }
+                let seen_od = pe_codec.SortedMap.new<bool>()
+                for pi in 0u64..origin_pairs.len() {
+                    let orig = origin_pairs[pi].0
+                    let olic = origin_pairs[pi].1
+                    if mo_json_str(orig, "provider", "") != "Fab" { continue }
+                    let uid = mo_json_str(orig, "uid", "")
+                    if uid.is_empty() { continue }
+                    let sdig = mo_json_str(orig, "digest", "")
+                    let dk = "${uid}\u{0000}${sdig}"
+                    if seen_od.get_view(dk) is .Some(_) { continue }
+                    let _ = seen_od.insert(dk, true)
+                    if groups.get_view(uid) is .None {
+                        let go = std.json.object()
+                        go.push("uid", j_str(uid))
+                        go.push("title", match orig.get_view("title") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+                        go.push("seller", match orig.get_view("seller") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+                        go.push("url", match orig.get_view("url") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+                        go.push("license", j_str(olic))
+                        go.push("licenseUrl", match orig.get_view("licenseUrl") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+                        go.push("free", match orig.get_view("free") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+                        go.push("aiGenerated", match orig.get_view("isAiGenerated") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+                        let _ = groups.insert(uid.clone(), go.finish())
+                        let _ = group_assets.insert(uid.clone(), Vec.new<std.json.Value>())
+                    }
+                    let ae = std.json.object()
+                    ae.push("id", j_str(aid))
+                    ae.push("format", j_str(afmt))
+                    ae.push("source", match orig.get_view("digest") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+                    ae.push("sha256", match orig.get_view("sha256") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+                    ae.push("cooked", j_str(adig))
+                    if group_assets.remove(uid) is .Some(ga) {
+                        ga.push(ae.finish())
+                        let _ = group_assets.insert(uid.clone(), move ga)
+                    }
+                }
+            }
             let listings = Vec.new<std.json.Value>()
-            if ctx.record("fab/credits.json")? is .Some(txt) {
-                if (try std.json.Value.parse(txt)) is .Ok(cv) {
-                    if cv is .List { items } {
-                        for i in 0u64..items.len() { listings.push(items[i].clone()) }
+            let gkeys = groups.keys_cloned()
+            for gi in 0u64..gkeys.len() {
+                let gk = gkeys[gi]
+                if groups.remove(gk) is .Some(gv) {
+                    let ga = group_assets.remove(gk) ?? Vec.new<std.json.Value>()
+                    listings.push(imp_json_obj_set(gv, "assets", j_list(move ga)))
+                }
+            }
+            if listings.is_empty() {
+                if ctx.record("fab/credits.json")? is .Some(txt) {
+                    if (try std.json.Value.parse(txt)) is .Ok(cv) {
+                        if cv is .List { items } {
+                            for i in 0u64..items.len() { listings.push(items[i].clone()) }
+                        }
                     }
                 }
             }
@@ -1531,18 +1770,56 @@ impl pe_plugin.AuthorPlugin for ImportersAuthorPlugin {
         }
         if cmd == "fab.sources" {
             ctx.require_grant(.Read, cmd)?
-            let rows = Vec.new<std.json.Value>()
+            let q_lower = std.text.lower(mo_json_str(args, "search", ""))
+            let all_rows = Vec.new<std.json.Value>()
             if ctx.file("fab/sources.json")? is .Some(txt) {
                 if (try std.json.Value.parse(txt)) is .Ok(sv) {
                     if sv is .List { items } {
-                        for i in 0u64..items.len() { rows.push(items[i].clone()) }
+                        for i in 0u64..items.len() {
+                            if q_lower.is_empty() || std.text.lower(encode_json_val(items[i])).contains(q_lower) {
+                                all_rows.push(items[i].clone())
+                            }
+                        }
                     }
                 }
             }
-            let n = rows.len()
+            all_rows.sort_by(|a: std.json.Value, b: std.json.Value| -> Ordering {
+                pe_codec.cmp_str_bytes(mo_json_str(a, "digest", ""), mo_json_str(b, "digest", ""))
+            })
+            let anchor_str = encode_json_val(j_list(all_rows.clone()))
+            let anchor_b: [u8] = anchor_str
+            let bind = pe_codec.digest(anchor_b)
+            let start: u64 = 0u64
+            if mo_json_opt_str(args, "cursor")? is .Some(cur) {
+                let parts = cur.split(":")
+                if parts.len() != 2u64 {
+                    fail pe_plugin.refused("invalid_request", "invalid cursor", "{}")
+                }
+                if parts[0u64] != bind {
+                    fail pe_plugin.refused("cursor_expired", "Fab source inventory changed", "{\"current\":\"${bind}\"}")
+                }
+                start = std.num.parse_u64(parts[1u64]) catch { _ => fail pe_plugin.refused("invalid_request", "invalid cursor", "{}") }
+                if start > all_rows.len() {
+                    fail pe_plugin.refused("invalid_request", "invalid cursor", "{}")
+                }
+            }
+            let raw_lim = mo_json_opt_i64(args, "limit")? ?? 25i64
+            let lim: u64 = if raw_lim < 1i64 { 1u64 } else if raw_lim > 250i64 { 250u64 } else { raw_lim.to_u64() }
+            let total = all_rows.len()
+            let end = if start + lim < total { start + lim } else { total }
+            let page_rows = Vec.with_capacity<std.json.Value>(end - start)
+            for i in start..end { page_rows.push(all_rows[i].clone()) }
+            let truncated = end < total
             let o = std.json.object()
-            o.push("rows", j_list(move rows))
-            o.push("total", j_u64(n))
+            o.push("rows", j_list(move page_rows))
+            o.push("total", j_u64(total))
+            o.push("source", j_str(bind))
+            o.push("truncated", j_bool(truncated))
+            if truncated {
+                o.push("cursor", j_str("${bind}:${end}"))
+            } else {
+                o.push("cursor", std.json.Value.Null)
+            }
             return encode_json_val(o.finish())
         }
         if cmd == "fab.contents" {

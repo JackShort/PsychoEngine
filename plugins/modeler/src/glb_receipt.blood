@@ -74,57 +74,105 @@ priv fn glb_coverage(mut report:GlbInspection,uv:[[f32;2];3],area:f64,side:u64,n
     }
 }
 
-priv fn glb_inspect_piece(mut report:GlbInspection,p:MeshPiece,mat:pe_math.Mat4,edge:u64,bytes:u64) {
-    let points=Vec.with_capacity<DVec3>(p.positions.len())
-    let unique=Map.new<(u32,u32,u32),u32>()
-    let ids=Vec.new<u32>()
-    for x in p.positions {
-        let v=mat.transform_point3(pe_math.Vec3.from_array(motion_xyz(x)))
-        let pos=DVec3.new(v.x.to_f64(),v.y.to_f64(),v.z.to_f64())
-        points.push(pos)
-        report.lo=kernel.min3(report.lo,pos)
-        report.hi=kernel.max3(report.hi,pos)
-        let bits=|f:f32|->u32{if f==0.0f32 {0u32} else {f.to_bits()}}
-        let key=(bits(v.x),bits(v.y),bits(v.z))
-        if unique.get_cloned(key) is .Some(old) {ids.push(old)} else {
-            let index=unique.len().to_u32()
-            unique.insert(key,index)
-            ids.push(index)
+/// Inspects all primitives belonging to one node/mesh together so multi-material solids
+/// share one welded vertex & edge table (matching Rust `kernel/parcel/receipt.rs::edges`).
+priv fn glb_inspect_group(
+    mut report: GlbInspection,
+    group_name: str,
+    indices: [u64],
+    set: MeshSet,
+    rest: [pe_math.Mat4],
+    geometry: [u64],
+    edge: u64,
+) {
+    let unique = Map.new<(u32, u32, u32), u32>()
+    let edges = Map.new<(u32, u32), u64>()
+    let faces = Map.new<(u32, u32, u32), bool>()
+    let faults = [0u64; 4]
+    let total_tris = 0u64
+    let total_verts = 0u64
+    let total_bytes = 0u64
+
+    for idx_i in 0u64..indices.len() {
+        let j = indices[idx_i]
+        let p = set.pieces[j]
+        let mat = if p.node is .Some(ni) && ni < rest.len() && p.skin is .None {
+            rest[ni]
+        } else {
+            pe_math.Mat4.identity()
+        }
+        total_tris += p.triangles.len()
+        total_verts += p.positions.len()
+        total_bytes += geometry[j]
+
+        let points = Vec.with_capacity<DVec3>(p.positions.len())
+        let ids = Vec.with_capacity<u32>(p.positions.len())
+        for x in p.positions {
+            let v = mat.transform_point3(pe_math.Vec3.from_array(motion_xyz(x)))
+            let pos = DVec3.new(v.x.to_f64(), v.y.to_f64(), v.z.to_f64())
+            points.push(pos)
+            report.lo = kernel.min3(report.lo, pos)
+            report.hi = kernel.max3(report.hi, pos)
+            let bits = |f: f32| -> u32 { if f == 0.0f32 { 0u32 } else { f.to_bits() } }
+            let key = (bits(v.x), bits(v.y), bits(v.z))
+            if unique.get_cloned(key) is .Some(old) {
+                ids.push(old)
+            } else {
+                let index = unique.len().to_u32()
+                unique.insert(key, index)
+                ids.push(index)
+            }
+        }
+        for tri in p.triangles {
+            let i0 = tri[0].to_u64()
+            let i1 = tri[1].to_u64()
+            let i2 = tri[2].to_u64()
+            let pa = points[i0]
+            let pb = points[i1]
+            let pc = points[i2]
+            let ab = pb - pa
+            let bc = pc - pb
+            let ca = pa - pc
+            let long_sq = kernel.max(ab.length_squared(), kernel.max(bc.length_squared(), ca.length_squared()))
+            let cr_len = ab.cross(pc - pa).length()
+            let area = cr_len * 0.5
+            // Exact Rust `receipt.rs::flat` check (`NARROW = 1e-6`).
+            if !(cr_len > long_sq * 1.0e-6) { faults[0] += 1 }
+            let a = ids[i0]
+            let b = ids[i1]
+            let c = ids[i2]
+            let face = if a <= b && a <= c { (a, b, c) } else if b <= c { (b, c, a) } else { (c, a, b) }
+            if faces.contains(face) { faults[3] += 1 } else { faces.insert(face, true) }
+            for pair in [(a, b), (b, c), (c, a)] {
+                if pair.0 == pair.1 { continue }
+                let key = (std.num.min(pair.0, pair.1), std.num.max(pair.0, pair.1))
+                let count = edges.get_cloned(key) ?? 0u64
+                edges.insert(key, count + 1)
+            }
+            if p.uvs.len() == points.len() {
+                glb_coverage(mut report, [p.uvs[i0], p.uvs[i1], p.uvs[i2]], area, edge, p.material_name)
+            }
         }
     }
-    let edges=Map.new<(u32,u32),u64>()
-    let faces=Map.new<(u32,u32,u32),bool>()
-    let faults=[0u64;4]
-    for tri in p.triangles {
-        let i=tri[0].to_u64()
-        let j=tri[1].to_u64()
-        let k=tri[2].to_u64()
-        let area=(points[j]-points[i]).cross(points[k]-points[i]).length()*0.5
-        if area<=1.0e-16 {faults[0]+=1}
-        let a=ids[i]
-        let b=ids[j]
-        let c=ids[k]
-        let face=if a<=b && a<=c {(a,b,c)} else if b<=c {(b,c,a)} else {(c,a,b)}
-        if faces.contains(face) {faults[3]+=1} else {faces.insert(face,true)}
-        for pair in [(a,b),(b,c),(c,a)] {
-            if pair.0==pair.1 {continue}
-            let key=(std.num.min(pair.0,pair.1),std.num.max(pair.0,pair.1))
-            let count=edges.get_cloned(key) ?? 0u64
-            edges.insert(key,count+1)
-        }
-        if p.uvs.len()==points.len() {
-            glb_coverage(mut report,[p.uvs[i],p.uvs[j],p.uvs[k]],area,edge,p.material_name)
-        }
+    for n in edges.values_view() {
+        if n == 1 { faults[1] += 1 } else if n > 2 { faults[2] += 1 }
     }
-    for n in edges.values_view() {if n==1 {faults[1]+=1} else if n>2 {faults[2]+=1}}
-    report.flat+=faults[0]
-    report.open+=faults[1]
-    report.crowded+=faults[2]
-    report.doubled+=faults[3]
+    report.flat += faults[0]
+    report.open += faults[1]
+    report.crowded += faults[2]
+    report.doubled += faults[3]
     for k in 0..4 {
-        if faults[k]>report.worst[k] {report.worst[k]=faults[k];report.names[k]=p.name.clone()}
+        if faults[k] > report.worst[k] {
+            report.worst[k] = faults[k]
+            report.names[k] = group_name.clone()
+        }
     }
-    report.parts.push(GlbCost{name:p.name.clone(),triangles:p.triangles.len(),vertices:p.positions.len(),bytes})
+    report.parts.push(GlbCost {
+        name: group_name.clone(),
+        triangles: total_tris,
+        vertices: total_verts,
+        bytes: total_bytes,
+    })
 }
 
 priv fn glb_contents(set:MeshSet,lower:[MeshSet],src:GlbArchive,file:GlbFile,bones:u64)->(str,Vec<GlbCost>) {
@@ -140,12 +188,38 @@ priv fn glb_contents(set:MeshSet,lower:[MeshSet],src:GlbArchive,file:GlbFile,bon
         for i in r.2..r.3 {bytes+=file.sizes[i]}
         if r.0==0 {geometry[r.1]+=bytes} else {levels_size[r.0-1]+=bytes}
     }
+    // Group primitives belonging to the same node/part so shared seams across
+    // materials on one watertight solid are welded together (0 false open edges!).
+    let group_keys = Vec.new<str>()
+    let group_names = Vec.new<str>()
+    let group_lists = Vec.new<Vec<u64>>()
+    let group_index = Map.new<str, u64>()
     for j in 0..set.pieces.len() {
-        let p=set.pieces[j]
-        let transform=if p.node is .Some(i) && i<rest.len() && p.skin is .None {rest[i]} else {pe_math.Mat4.identity()}
-        let bytes=geometry[j]
-        glb_inspect_piece(mut report,p,transform,edge,bytes)
+        let p = set.pieces[j]
+        let gkey = match p.node {
+            .Some(ni) => "n:${ni}"
+            .None => "p:${p.name}"
+        }
+        match group_index.get_cloned(gkey) {
+            .Some(gi) => group_lists[gi].push(j)
+            .None => {
+                let gi = group_keys.len()
+                group_index.insert(gkey.clone(), gi)
+                group_keys.push(gkey)
+                group_names.push(p.name.clone())
+                group_lists.push([j])
+            }
+        }
     }
+    for gi in 0u64..group_lists.len() {
+        glb_inspect_group(mut report, group_names[gi], group_lists[gi].view_of(), set, rest.view_of(), geometry.view_of(), edge)
+    }
+    report.parts.sort_by(|a: GlbCost, b: GlbCost| -> Ordering {
+        match Ord.cmp(b.triangles, a.triangles) {
+            .Equal => std.text.cmp(a.name, b.name)
+            ord => ord
+        }
+    })
     let receipt=Fields.new()
     receipt.put("triangles",set.triangle_count())
     receipt.put("vertices",total_vertices)
@@ -201,11 +275,19 @@ priv fn glb_contents(set:MeshSet,lower:[MeshSet],src:GlbArchive,file:GlbFile,bon
         texels.put("least",glb_weighted(report.dense,0.05,.None))
         texels.put("middle",glb_weighted(report.dense,0.5,.None))
         texels.put("most",glb_weighted(report.dense,0.95,.None))
+        let seen_mats = Vec.new<str>()
+        for p in set.pieces {
+            if !seen_mats.contains(p.material_name) {
+                let has_dense = false
+                for dv in report.dense { if dv.2 == p.material_name { has_dense = true; break } }
+                if has_dense { seen_mats.push(p.material_name.clone()) }
+            }
+        }
         let lowest=1.0e30
         let coarsest=""
-        for p in set.pieces {
-            let d=glb_weighted(report.dense,0.5,.Some(p.material_name.clone()))
-            if d<lowest {coarsest=p.name.clone();lowest=d}
+        for mname in seen_mats {
+            let d=glb_weighted(report.dense,0.5,.Some(mname.clone()))
+            if d<lowest {coarsest=mname.clone();lowest=d}
         }
         texels.put("coarsest",coarsest)
         receipt.raw("texels",texels.text())

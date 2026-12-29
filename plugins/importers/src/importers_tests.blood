@@ -1247,3 +1247,91 @@ test "verified local model admits larger conversion sources without changing cal
     assert strict.max_file_bytes == 32u64 * 1024u64 * 1024u64
     assert strict.memory_budget == 32u64 * 1024u64 * 1024u64
 }
+
+test "W7-D3 importers parity: USD default 0.01 scale & default material, models.inspect schema, partial replace, fab policy/credits/sources" {
+    // 1. PARITY-I5: USDA with default metersPerUnit (0.01 cm) and no material binding
+    let usda = "#usda 1.0\ndef Mesh \"Quad\" {\n    int[] faceVertexCounts = [4]\n    int[] faceVertexIndices = [0, 1, 2, 3]\n    point3f[] points = [(-0.5, 0, -0.5), (0.5, 0, -0.5), (0.5, 0, 0.5), (-0.5, 0, 0.5)]\n}\n"
+    let usda_b: [u8] = usda
+    let cooked_usd = import_model_asset("quad.usda", usda_b, "{}")?
+    let usd_rep = std.json.Value.parse(cooked_usd.report_json)?
+    let .Some(.List { items: umin }) = usd_rep.get_view("min") else { assert false; return }
+    let .Some(.List { items: umax }) = usd_rep.get_view("max") else { assert false; return }
+    assert approx_f32((umin[0u64].as_f64() ?? 0.0).to_f32(), -0.005f32, 1.0e-5f32)
+    assert approx_f32((umax[0u64].as_f64() ?? 0.0).to_f32(), 0.005f32, 1.0e-5f32)
+    assert cooked_usd.report_json.contains("\"materials\":[\"default\"]")
+    assert cooked_usd.report_json.contains("Set subdivisionScheme to none or subdivide before export.")
+
+    // 2. PARITY-I1: `models.inspect` emits preparation & summary.vertexColors, omits summary.lod / nodes[].worldPosition / clips[].length
+    let settings_with_prep = std.json.Value.parse(r#"{"report":{"preparation":{"normalized":true},"vertexColors":{"pieces":1}}}"#)?
+    let ins_nodes = query_model_inspect_pose_json(
+        "r_1", "models.inspect", "quad", cooked_usd.digest, settings_with_prep, cooked_usd.model_file,
+        std.json.Value.parse(r#"{"table":"nodes"}"#)?,
+    )?
+    assert ins_nodes.contains("\"preparation\":{\"normalized\":true}")
+    assert ins_nodes.contains("\"vertexColors\":{\"pieces\":1}")
+    assert !ins_nodes.contains("\"worldPosition\"")
+    let ins_v = std.json.Value.parse(ins_nodes)?
+    let .Some(sum_v) = ins_v.get_view("summary") else { assert false; return }
+    assert sum_v.get_view("lod") is .None
+
+    // 3. PARITY-I2: `models.compatibility` & `models.replace` (partial mode="materials" merges material while preserving target geometry)
+    let obj_a = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
+    let obj_b = "v 0 0 0\nv 3 0 0\nv 0 3 0\nf 1 2 3\n"
+    let obj_a_b: [u8] = obj_a
+    let obj_b_b: [u8] = obj_b
+    let ca = import_model_asset("a.obj", obj_a_b, "{}")?
+    let cb = import_model_asset("b.obj", obj_b_b, "{}")?
+    // Give donor B a distinct red color so partial materials replace changes material while keeping A's [0..1] geometry!
+    cb.model_file.model.pieces[0u64].material.color = [0.9f32, 0.1f32, 0.1f32, 1.0f32]
+    let cb_red_bytes = cb.model_file.write()
+    let cb_red_dig = pe_codec.digest(cb_red_bytes.view_of())
+
+    let records = pe_codec.SortedMap.new<str>()
+    let _ = records.insert("assets/ma.asset.json", "{\"digest\":\"${ca.digest}\",\"format\":\"model\",\"source\":\"assets/data/${ca.digest}.model\",\"author\":\"me\",\"license\":\"CC0\",\"distribute\":true,\"bytes\":${ca.vmd1_bytes.len()},\"settings\":{\"report\":${ca.report_json}}}")
+    let _ = records.insert("assets/mb.asset.json", "{\"digest\":\"${cb_red_dig}\",\"format\":\"model\",\"source\":\"assets/data/${cb_red_dig}.model\",\"author\":\"me\",\"license\":\"CC0\",\"distribute\":false,\"bytes\":${cb_red_bytes.len()},\"settings\":{\"report\":${cb.report_json}}}")
+    let blobs = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = blobs.insert(ca.digest.clone(), move ca.vmd1_bytes)
+    let _ = blobs.insert(cb_red_dig.clone(), move cb_red_bytes)
+
+    let .Ok((cmp_all, _)) = run_importers_with_store(mut records, blobs, "models.compatibility", r#"{"id":"ma","replacement":"mb","mode":"all"}"#) else { assert false; return }
+    assert cmp_all.contains("\"invalidates\":[\"visuals\"")
+    assert cmp_all.contains("\"users\":[]")
+    assert cmp_all.contains("\"preservedSources\":{}")
+    assert cmp_all.contains("\"staleInactiveInputs\":[]")
+    assert cmp_all.contains("\"private_source\"")
+    assert cmp_all.contains("\"fitTolerance\":") && cmp_all.contains("\"maxExtentChange\":")
+
+    // Invalid mode rejected
+    assert run_importers_with_store(mut records, blobs, "models.compatibility", r#"{"id":"ma","replacement":"mb","mode":"bogus"}"#) is .Err(_)
+
+    // Partial materials replace produces merged model (target A's 1m bounds + donor B's red color) and omits extra `asset`
+    let .Ok((rep_mat, rep_ctx)) = run_importers_with_store(mut records, blobs, "models.replace", r#"{"id":"ma","replacement":"mb","mode":"materials"}"#) else { assert false; return }
+    assert rep_mat.contains("\"rollback\":") && !rep_mat.contains("\"asset\":")
+    assert rep_ctx.kept.len() == 1u64
+    let merged_mf = art.ModelFile.read(rep_ctx.kept[0u64].bytes.view_of())?
+    assert approx_f32(merged_mf.model.pieces[0u64].material.color[0u64], 0.9f32, 0.01f32)
+    let merged_ev = eval_model_pose(merged_mf, .None, 0.0f32, false, .None, "fine")?
+    assert approx_f32(merged_ev.bounds_max[0u64], 1.0f32, 0.01f32) // kept A's geometry, not B's 3m!
+
+    // 4. PARITY-I3: `fab.policy`, `fab.credits` (from asset_records provenance), `fab.sources` (search + pagination)
+    let ap = ImportersAuthorPlugin {}
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut reg)?
+    let pctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r_5")
+    let _ = pctx.asset_records.insert("hero", r#"{"format":"model","digest":"abc123","license":"CC BY","settings":{"provenance":{"provider":"Fab","uid":"11111111-1111-1111-1111-111111111111","title":"Hero","seller":"Maker","url":"https://www.fab.com/listings/1","licenseUrl":"https://creativecommons.org/licenses/by/4.0/","free":true,"isAiGenerated":false,"digest":"srcdig","sha256":"shahex"}}}"#)
+    let pol_res = try pe_plugin.dispatch_author_command(ap, reg, mut pctx, "fab.policy", "{}")
+    if pol_res is .Err(.Waiting) {
+        let .Some(ask) = pctx.take_open() else { assert false; return }
+        pctx.answer(move ask, .Nothing)
+        pol_res = try pe_plugin.dispatch_author_command(ap, reg, mut pctx, "fab.policy", "{}")
+    }
+    let .Ok(pol_json) = pol_res else { assert false; return }
+    assert pol_json.contains("\"agreement\":\"https://www.fab.com/eula\"")
+        && pol_json.contains("\"api\":\"https://www.fab.com/llms.txt\"")
+        && pol_json.contains("\"freeOnly\":true")
+        && pol_json.contains("\"maxBytes\":4294967296")
+        && pol_json.contains("\"scope\":\"per actor and project\"")
+    let cred_json = pe_plugin.dispatch_author_command(ap, reg, mut pctx, "fab.credits", "{}")?
+    assert cred_json.contains("\"uid\":\"11111111-1111-1111-1111-111111111111\"")
+        && cred_json.contains("\"cooked\":\"abc123\"")
+}
