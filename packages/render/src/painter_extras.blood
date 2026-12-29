@@ -778,28 +778,29 @@ fn Painter.prepare_frame_lamps(
     ([p.lamps[i].light for i in 0u64..p.lamps.len()], lamp_features(p.lamps.view_of()))
 }
 
-/// Assign and prepare lamps against the atlas bound for this display.
-/// Takes disjoint lamp/extras borrows so `Painter.draw_deformed` can pass `keys` and `movers`
-/// slices directly without per-frame Vec cloning.
-fn commit_frame_lamps_split(
-    mut lamps: LampLight,
-    mut extra_lamps: PainterLamps,
-    sways: bool,
-    mut k: Keeper,
-    mut f: FrameBlock,
-    p: Picture,
-    q: ShadingQuality,
-    skip: bool,
-    rows: [art.RadianceLight],
-    still: [LampCaster],
-    moving: [LampCaster],
-) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+/// What `LampPlan.plan` has to know of a picture beside its lamps.
+@derive(Copy)
+struct LampAsk {
+    camera: LampCamera
+    frame: LampFrame
+    /// Whether the maps need lists of models
+    casters: bool
+}
+
+fn LampPlan.plan_for(mut p: LampPlan, ask: LampAsk, rows: [art.RadianceLight], still: [LampCaster], moving: [LampCaster]) {
+    if ask.casters { p.plan(rows, ask.camera, still, moving, ask.frame) } else { p.plan(rows, ask.camera, [], [], ask.frame) }
+}
+
+/// Assigns the lamps of this display to their cells. `LampPlan.plan_for` comes next, then `finish_frame_lamps`.
+fn begin_frame_lamps(
+    mut lamps: LampLight, extra_lamps: PainterLamps, sways: bool, casters: bool, mut k: Keeper, mut f: FrameBlock,
+    p: Picture, q: ShadingQuality, skip: bool, rows: [art.RadianceLight],
+) -> LampAsk fails { pe_gpu_abi.AbiError } {
     let compact = q.compact
     let clusters_on = q.has(SHADE_LIGHT_CLUSTERS)
     lamps.layout = ClusterLayout.for_view(compact, clusters_on, q.extended_light_grid)
     lamps.assign(mut k, rows, p.lens.target)?
     lamps.enter(mut f)
-    let traces = q.has(SHADE_MESH_TRACING)
     let view = LampShadowView.of(f)
     if q.offline && view.first { lamps.shadows.plan.clear() }
     let overridden = if extra_lamps.sources is .Some(s) { s.overridden } else { false }
@@ -807,8 +808,14 @@ fn commit_frame_lamps_split(
         wind: sways && p.now.weather.x != 0.0f32, hold: !q.offline, maps: view.maps,
         overrides: overridden || !p.extra_boxes.is_empty(), skip
     }
-    lamps.shadows.plan.plan(rows, lamp_camera(p.lens, p.lens.sight()), still, moving, frame)
-    if !q.offline && traces { lamps.lists.budget_mesh_lamps(mut lamps.shadows.plan.modes, rows, CLUSTER_MAX_MESH_LAMPS) }
+    LampAsk { camera: lamp_camera(p.lens, p.lens.sight()), frame, casters }
+}
+
+/// Brings what the plan decided to the card.
+fn finish_frame_lamps(
+    mut lamps: LampLight, mut extra_lamps: PainterLamps, mut k: Keeper, mut f: FrameBlock, q: ShadingQuality, rows: [art.RadianceLight],
+) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    if !q.offline && q.has(SHADE_MESH_TRACING) { lamps.lists.budget_mesh_lamps(mut lamps.shadows.plan.modes, rows, CLUSTER_MAX_MESH_LAMPS) }
     lamps.shadows.prepare(mut k, mut f, lamps.cells)?
     if extra_lamps.reach_place is .Some(place) {
         let taken = std.mem.replace(mut extra_lamps.sources, Option<SceneLamps>.None)

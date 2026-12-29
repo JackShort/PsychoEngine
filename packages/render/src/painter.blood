@@ -698,20 +698,17 @@ fn Painter.draw_deformed(
     }
     let instances_ns = world.profile_clock_ns()
     t.restore_view(mut k, mut e, turn, fresh)?
+    let lamp_ask: Option<LampAsk> = .None
     if !secondary {
-        t.air.enter(mut k, mut e, mut f, p, q, mut t.scene, t.light.lamps.cells, t.wear.links.view_of(), t.samplers.smooth, cloud_turn, fresh)?
-        t.apply_extra_decals(mut k, mut f, p, q)?
+        t.air.enter(mut k, mut e, mut f, p, q, t.samplers.smooth, cloud_turn, fresh)?
         if follower {
             // These eyes use the primary's tiles. A new plan here would
             // change the book without recording any of its shadow draws.
             t.light.lamps.enter(mut f)
-        } else if moves && gather_lamps {
-            let sways = !t.scenery.casts.is_empty() || !t.scenery.props.is_empty() || (q.offline && t.scene[0u64].lists.has_wind)
-            commit_frame_lamps_split(mut t.light.lamps, mut t.extras.lamps, sways, mut k, mut f, p, q, ask.skip, lamp_rows.view_of(), t.scene[0u64].lists.keys.view_of(), t.scene[0u64].lists.movers.view_of())?
         } else {
             // Static scenery and parked maps need no per-model caster lists.
             let sways = !t.scenery.casts.is_empty() || !t.scenery.props.is_empty() || (q.offline && moves && t.scene[0u64].lists.has_wind)
-            commit_frame_lamps_split(mut t.light.lamps, mut t.extras.lamps, sways, mut k, mut f, p, q, ask.skip, lamp_rows.view_of(), [], [])?
+            lamp_ask = .Some(begin_frame_lamps(mut t.light.lamps, t.extras.lamps, sways, moves && gather_lamps, mut k, mut f, p, q, ask.skip, lamp_rows.view_of())?)
         }
     }
     t.light.bounced.grids.hurry = how.unseen && !t.preparing_targets
@@ -728,14 +725,30 @@ fn Painter.draw_deformed(
     }
     let relit = t.lit == 0u32 || p.bounce != t.last.read_word(OFF_FRAME_SETTINGS + 12u64) || light_jumped(f, t.last)
     let traces_on = q.has(SHADE_MESH_TRACING)
-    if !t.common_light.is_empty() {
-        f.share_illumination(t.common_light[0u64])
-    } else if follower {
-        f.share_illumination(t.seats.screens[0u64].previous)
-    } else if moves && !t.scene[0u64].living.is_empty() {
-        t.scene[0u64].look_around(mut k, mut t.light, mut f, p, relit, traces_on)?
+    let bearers: Vec<DecalBearer> = if secondary { [] } else { p.air.project_bearers(mut t.scene) }
+    let repainted = false
+    if !secondary && !follower && moves && !t.scene[0u64].living.is_empty() {
+        repainted = t.scene[0u64].look_around_beside(mut t.air.decals, mut k, mut t.light, mut f, p, q, bearers, lamp_ask, lamp_rows.view_of(), relit, traces_on)?
     } else {
-        look_around_with_lamps(mut k, mut t.light, mut f, p, lamp_rows.view_of(), relit, traces_on)?
+        if !secondary { repainted = t.air.decals.follow(p, q, bearers) }
+        if lamp_ask is .Some(asked) {
+            if moves { t.light.lamps.shadows.plan.plan_for(asked, lamp_rows.view_of(), t.scene[0u64].lists.keys.view_of(), t.scene[0u64].lists.movers.view_of()) }
+            else { t.light.lamps.shadows.plan.plan_for(asked, lamp_rows.view_of(), [], []) }
+        }
+        if !t.common_light.is_empty() {
+            f.share_illumination(t.common_light[0u64])
+        } else if follower {
+            f.share_illumination(t.seats.screens[0u64].previous)
+        } else if moves && !t.scene[0u64].living.is_empty() {
+            t.scene[0u64].look_around(mut k, mut t.light, mut f, p, relit, traces_on)?
+        } else {
+            look_around_with_lamps(mut k, mut t.light, mut f, p, lamp_rows.view_of(), relit, traces_on)?
+        }
+    }
+    if !secondary {
+        t.air.decals.commit(mut k, mut f, repainted, t.light.lamps.cells, t.wear.links.view_of())?
+        t.apply_extra_decals(mut k, mut f, p, q)?
+        if lamp_ask is .Some(_) { finish_frame_lamps(mut t.light.lamps, mut t.extras.lamps, mut k, mut f, q, lamp_rows.view_of())? }
     }
     // Lamps of a kind that was not there before need their code, and so do banks of fog.
     let absent = p.lacking() & ~lamp_feats

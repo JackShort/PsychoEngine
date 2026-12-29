@@ -300,6 +300,53 @@ fn SceneModels.look_around(mut m: SceneModels, mut k: Keeper, mut light: Light, 
     m.living[0u64].look_around(m.lists, mut k, mut light, mut f, p, fresh, traces)?
 }
 
+/// Decals or the maps of lamps, on the way to a worker and back.
+priv enum LightShare {
+    /// And whether they changed
+    Decals(GroundDecals, bool)
+    Lamps(LampPlan)
+    /// Taken out
+    Away
+}
+
+/// `look_around` for actors that live, with the decals and the maps of the lamps worked out beside it:
+/// neither looks at the light that comes back. Returns whether the decals changed.
+fn SceneModels.look_around_beside(
+    mut m: SceneModels, mut decals: GroundDecals, mut k: Keeper, mut light: Light, mut f: FrameBlock, p: Picture, q: ShadingQuality,
+    bearers: [DecalBearer], ask: Option<LampAsk>, lamps: [art.RadianceLight], fresh: bool, traces: bool,
+) -> bool fails { pe_gpu_abi.AbiError } {
+    let living = std.mem.take(mut m.living)
+    let lists: view InstanceLists = m.lists
+    let shares = Vec.with_capacity<LightShare>(2u64)
+    shares.push(.Decals(std.mem.replace(mut decals, GroundDecals.new(true)), false))
+    if ask is .Some(_) {
+        let blank = LampPlan.new([], light.lamps.shadows.plan.budget, 0u64)
+        shares.push(.Lamps(std.mem.replace(mut light.lamps.shadows.plan, move blank)))
+    }
+    let n = shares.len()
+    let looked = pe_codec.PreparePool.alongside<LightShare, Result<(), pe_gpu_abi.AbiError>>(mut shares.slice_mut(0u64, n), |_: u64, mut one: [LightShare]| {
+        one[0u64] = match move std.mem.replace(mut one[0u64], LightShare.Away) {
+            .Decals(own, _) => { let changed = own.follow(p, q, bearers); LightShare.Decals(move own, changed) }
+            .Lamps(plan) => {
+                if ask is .Some(asked) { plan.plan_for(asked, lamps, lists.keys.view_of(), lists.movers.view_of()) }
+                LightShare.Lamps(move plan)
+            }
+            .Away => LightShare.Away
+        }
+    }, || try living[0u64].look_around(lists, mut k, mut light, mut f, p, fresh, traces))
+    m.living = move living
+    let repainted = false
+    for one in move shares {
+        match move one {
+            .Decals(own, changed) => { decals = move own; repainted = changed }
+            .Lamps(plan) => light.lamps.shadows.plan = move plan
+            .Away => {}
+        }
+    }
+    looked?
+    repainted
+}
+
 /// Adds the casters that the maps draw, and brings the rows of all pieces to the card. Only pictures that
 /// follow each other can leave out what stands behind others.
 fn SceneModels.send(mut m: SceneModels, mut k: Keeper, light: Light, state: SunState) fails { KeepError, pe_gpu_abi.AbiError } {
