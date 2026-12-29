@@ -1,0 +1,243 @@
+/// Comprehensive unit, sample-accurate zero-jitter, COLA unity reconstruction,
+/// independent pitch-shift & time-stretch, stereo cloud determinism, and zero-alloc
+/// tests for Quartz Metronome & Hann-Windowed Granular Synth (`granular.blood`).
+namespace sound
+
+priv fn make_sine_source(freq_hz: f64, frames: u64, sample_rate: f64) -> GranularSource {
+    let data = Vec.with_capacity<f32>(frames)
+    for i in 0u64..frames {
+        let ph = pe_math.TAU_F64 * freq_hz * i.to_f64() / sample_rate
+        data.push(pe_math.libm_sin_cos(ph).0.to_f32())
+    }
+    GranularSource.from_mono(data.view_of(), sample_rate)
+}
+
+/// Estimates dominant frequency in Hz via positive-going zero-crossing interval average.
+priv fn estimate_freq_hz(pcm: [f32], start: u64, end: u64, sample_rate: f64) -> f64 {
+    let crossings = 0u64
+    let first_x: f64 = -1.0f64
+    let last_x: f64 = -1.0f64
+    for i in (start + 1u64)..end {
+        let a = pcm[i - 1u64]
+        let b = pcm[i]
+        if a <= 0.0f32 && b > 0.0f32 {
+            let frac = (-a / (b - a)).to_f64()
+            let x = (i - 1u64).to_f64() + frac
+            if first_x < 0.0 { first_x = x }
+            last_x = x
+            crossings += 1u64
+        }
+    }
+    if crossings < 2u64 || last_x <= first_x { return 0.0 }
+    ((crossings - 1u64).to_f64() * sample_rate) / (last_x - first_x)
+}
+
+test "quartz_clock_sample_accurate_sub_block_zero_128_boundary_jitter" {
+    // 127.0 BPM at 48,000 Hz => 22,677.165354... samples/beat (irrational/non-multiple of 128!)
+    // Verify that advancing in 128-sample blocks, 37-sample blocks, and 1-sample blocks
+    // produces IDENTICAL exact `abs_sample` timestamps and sub-block offsets (zero jitter!).
+    let total_samples = 96_000u64 // 2.0 seconds (~4.23 beats)
+    let run_clock = |block_sz: u64| -> Vec<QuartzEvent> {
+        let clk = QuartzClock.new(127.0, 4u32, 4u32, 48000.0)
+        // Schedule quantized triggers on Eighth, TripletEighth, and Bar boundaries
+        let _ = clk.schedule_quantized(101u32, .Eighth, 0.5, 1u32, 0.9f32, 1.0f32)
+        let _ = clk.schedule_quantized(102u32, .TripletEighth, 1.0, 2u32, 0.8f32, 1.5f32)
+        let _ = clk.schedule_quantized(103u32, .Bar, 0.0, 3u32, 1.0f32, 2.0f32)
+        clk.schedule_at_beat(104u32, 2.375, 4u32, 0.75f32, 1.25f32)
+
+        let all = Vec.new<QuartzEvent>()
+        let at = 0u64
+        while at < total_samples {
+            let step = if total_samples - at < block_sz { total_samples - at } else { block_sz }
+            let evs = Vec.new<QuartzEvent>()
+            clk.advance_block(step, mut evs)
+            for i in 0u64..evs.len() {
+                assert evs[i].block_offset < step
+                assert evs[i].abs_sample == at + evs[i].block_offset
+                all.push(evs[i])
+            }
+            at += step
+        }
+        move all
+    }
+
+    let ev_128 = run_clock(128u64)
+    let ev_37 = run_clock(37u64)
+    let ev_1 = run_clock(1u64)
+
+    assert ev_128.len() > 16u64
+    assert ev_128.len() == ev_37.len()
+    assert ev_128.len() == ev_1.len()
+
+    let found_104 = false
+    let spb = 48000.0 * 60.0 / 127.0
+    let want_104_exact = 2.375 * spb // 53,858.2677... (NOT aligned to 128!)
+    let want_104_sample = std.f64.floor(want_104_exact).to_u64()
+    assert (want_104_sample % 128u64) != 0u64 // Confirm truly mid-block!
+
+    for i in 0u64..ev_128.len() {
+        assert ev_128[i].kind == ev_37[i].kind
+        assert ev_128[i].kind == ev_1[i].kind
+        assert ev_128[i].trigger_id == ev_37[i].trigger_id
+        assert ev_128[i].trigger_id == ev_1[i].trigger_id
+        assert ev_128[i].abs_sample == ev_37[i].abs_sample
+        assert ev_128[i].abs_sample == ev_1[i].abs_sample
+        assert std.f64.abs(ev_128[i].frac_sample - ev_37[i].frac_sample) < 1.0e-5
+        if ev_128[i].trigger_id == 104u32 {
+            assert ev_128[i].abs_sample == want_104_sample
+            let exact_got = ev_128[i].abs_sample.to_f64() + ev_128[i].frac_sample
+            assert std.f64.abs(exact_got - want_104_exact) < 1.0e-4
+            found_104 = true
+        }
+    }
+    assert found_104
+}
+
+test "quartz_granular_node_block_size_invariance_and_zero_alloc" {
+    // Rendering QuartzGranularNode in 128-sample blocks vs 53-sample blocks vs 1-sample blocks
+    // MUST produce bit-exact identical stereo PCM (sub-block sample-accurate triggering!).
+    let src = make_sine_source(330.0, 24000u64, 48000.0)
+    let p = GranularParams.default()
+    p.grain_duration_s = 0.045f32
+    p.pan_spread = 0.6f32
+    p.pitch_jitter_semitones = 0.5f32
+
+    let render_with_block = |blk: u64| -> Vec<f32> {
+        let node = QuartzGranularNode.new(131.0, 4u32, 2u32, 32u64, 48000.0, 42u32, p, true)
+        node.clock.schedule_at_beat(7u32, 0.37, 0u32, 0.9f32, 1.5f32)
+        node.clock.schedule_at_beat(8u32, 0.83, 0u32, 0.8f32, 0.75f32)
+        let total = 24000u64
+        let out_l = Vec.filled<f32>(total, 0.0f32)
+        let out_r = Vec.filled<f32>(total, 0.0f32)
+        let at = 0u64
+        while at < total {
+            let step = if total - at < blk { total - at } else { blk }
+            let _ = node.render_block(src, mut out_l.items.slice_mut(at, at + step), mut out_r.items.slice_mut(at, at + step))
+            at += step
+        }
+        let flat = Vec.with_capacity<f32>(total * 2u64)
+        for i in 0u64..total { flat.push(out_l[i]); flat.push(out_r[i]) }
+        move flat
+    }
+
+    let pcm_128 = render_with_block(128u64)
+    let pcm_53 = render_with_block(53u64)
+    let pcm_1 = render_with_block(1u64)
+    let energy = 0.0f32
+    for i in 0u64..pcm_128.len() {
+        energy += pcm_128[i] * pcm_128[i]
+        assert std.f32.abs(pcm_128[i] - pcm_53[i]) < 1.0e-5f32
+        assert std.f32.abs(pcm_128[i] - pcm_1[i]) < 1.0e-5f32
+    }
+    assert energy > 10.0f32
+
+    // Zero heap allocations inside `GranularSynth.render_block` and `QuartzGranularNode.render_block`!
+    let synth = GranularSynth.new(32u64, 48000.0, 99u32, GranularParams.default())
+    let lbuf = Vec.filled<f32>(128u64, 0.0f32)
+    let rbuf = Vec.filled<f32>(128u64, 0.0f32)
+    synth.render_block(src, mut lbuf.view_of_mut(), mut rbuf.view_of_mut()) // warm-up
+    let alloc_before = std.perf.heap_allocs()
+    for _ in 0u64..16u64 {
+        synth.render_block(src, mut lbuf.view_of_mut(), mut rbuf.view_of_mut())
+    }
+    assert std.perf.heap_allocs() - alloc_before == 0u64
+}
+
+test "granular_synth_hann_cola_unity_pitch_shift_and_time_stretch" {
+    // 1. Hann COLA Unity Reconstruction: 50% overlap (density = 2 / dur) & 75% overlap (density = 4 / dur)
+    //    with pitch_ratio == 1.0, time_stretch == 1.0, zero jitter reconstructs a 440 Hz sine wave cleanly!
+    let src = make_sine_source(440.0, 48000u64, 48000.0)
+    for overlap in [2.0f32, 4.0f32] {
+        let p = GranularParams.default()
+        p.grain_duration_s = 0.050f32 // 2400 samples (exact integer!)
+        p.density_hz = overlap / p.grain_duration_s
+        let g = GranularSynth.new(32u64, 48000.0, 7u32, p)
+        let n = 12000u64
+        let out_l = Vec.filled<f32>(n, 0.0f32)
+        let out_r = Vec.filled<f32>(n, 0.0f32)
+        g.render_block(src, mut out_l.view_of_mut(), mut out_r.view_of_mut())
+
+        // After first grain finishes ramping up (sample >= 2400), COLA Hann sum equals 1.0!
+        let max_err = 0.0f32
+        for i in 3000u64..10000u64 {
+            let err = std.f32.abs(out_l[i] - src.data[i])
+            if err > max_err { max_err = err }
+            assert std.f32.abs(out_l[i] - out_r[i]) < 1.0e-6f32
+        }
+        assert max_err < 0.01f32
+    }
+
+    // 2. Independent Pitch-Shift: pitch_ratio = 2.0 (+12 semitones) shifts 440 Hz -> 880 Hz
+    //    while time_stretch stays 1.0 (and also works at time_stretch = 0.0 frozen cloud!)
+    let p_up = GranularParams.default()
+    p_up.grain_duration_s = 0.060f32
+    p_up.density_hz = 4.0f32 / p_up.grain_duration_s
+    p_up.pitch_ratio = semitones_to_ratio(12.0f32)
+    p_up.time_stretch = 0.0f32 // Frozen playhead!
+    let g_up = GranularSynth.new(32u64, 48000.0, 11u32, p_up)
+    let n2 = 16000u64
+    let ul = Vec.filled<f32>(n2, 0.0f32)
+    let ur = Vec.filled<f32>(n2, 0.0f32)
+    g_up.render_block(src, mut ul.view_of_mut(), mut ur.view_of_mut())
+    let f_shifted = estimate_freq_hz(ul.view_of(), 4000u64, 14000u64, 48000.0)
+    assert std.f64.abs(f_shifted - 880.0) < 20.0
+    assert std.f64.abs(g_up.playhead) < 1.0e-6 // Playhead stayed completely frozen!
+
+    // 3. Independent Time-Stretch: 0.5x stretch doubles envelope duration without shifting 440 Hz pitch!
+    // Use 80 ms grains (2x overlap => 40 ms hop) so periodic OLA phase-jump sideband stays tiny (~5 Hz).
+    let ramp = Vec.with_capacity<f32>(24000u64)
+    for i in 0u64..24000u64 {
+        let env = i.to_f32() / 24000.0f32
+        let s = pe_math.libm_sin_cos(pe_math.TAU_F64 * 440.0 * i.to_f64() / 48000.0).0.to_f32()
+        ramp.push(s * env)
+    }
+    let ramp_src = GranularSource.from_mono(ramp.view_of(), 48000.0)
+    let p_st = GranularParams.default()
+    p_st.grain_duration_s = 0.080f32
+    p_st.density_hz = 2.0f32 / p_st.grain_duration_s
+    p_st.pitch_ratio = 1.0f32
+    p_st.time_stretch = 0.5f32
+    p_st.loop_source = false
+    let g_st = GranularSynth.new(32u64, 48000.0, 19u32, p_st)
+    let sl = Vec.filled<f32>(32000u64, 0.0f32)
+    let sr = Vec.filled<f32>(32000u64, 0.0f32)
+    g_st.render_block(ramp_src, mut sl.view_of_mut(), mut sr.view_of_mut())
+    let f_stretched = estimate_freq_hz(sl.view_of(), 10000u64, 24000u64, 48000.0)
+    // Pitch remains right around 440 Hz (NOT 220 Hz as naive 0.5x resampling would yield!)
+    assert std.f64.abs(f_stretched - 440.0) < 12.0
+    // At sample 32,000 with time_stretch = 0.5, playhead is at 16,000 (not 24,000!)
+    assert std.f64.abs(g_st.playhead - 16000.0) < 1.0
+    // Verify amplitude envelope rises smoothly across stretched duration
+    let rms_early = 0.0f32
+    let rms_late = 0.0f32
+    for i in 6000u64..10000u64 { rms_early += sl[i] * sl[i] }
+    for i in 24000u64..28000u64 { rms_late += sl[i] * sl[i] }
+    assert rms_late > rms_early * 4.0f32
+
+    // 4. Deterministic Stereo Panning & Jitter Cloud: pan_spread creates L/R width and is bit-exact across runs
+    let p_cl = GranularParams.default()
+    p_cl.grain_duration_s = 0.040f32
+    p_cl.density_hz = 80.0f32
+    p_cl.pos_jitter_s = 0.05f32
+    p_cl.pitch_jitter_semitones = 2.0f32
+    p_cl.duration_jitter = 0.25f32
+    p_cl.timing_jitter = 0.3f32
+    p_cl.pan_spread = 0.9f32
+
+    let g_a = GranularSynth.new(32u64, 48000.0, 777u32, p_cl)
+    let g_b = GranularSynth.new(32u64, 48000.0, 777u32, p_cl)
+    let al = Vec.filled<f32>(8192u64, 0.0f32)
+    let ar = Vec.filled<f32>(8192u64, 0.0f32)
+    let bl = Vec.filled<f32>(8192u64, 0.0f32)
+    let br = Vec.filled<f32>(8192u64, 0.0f32)
+    g_a.render_block(src, mut al.view_of_mut(), mut ar.view_of_mut())
+    g_b.render_block(src, mut bl.view_of_mut(), mut br.view_of_mut())
+
+    let lr_diff = 0.0f32
+    for i in 0u64..8192u64 {
+        assert std.f32.to_bits(al[i]) == std.f32.to_bits(bl[i])
+        assert std.f32.to_bits(ar[i]) == std.f32.to_bits(br[i])
+        lr_diff += std.f32.abs(al[i] - ar[i])
+    }
+    assert lr_diff > 50.0f32 // Strong deterministic stereo spread!
+}

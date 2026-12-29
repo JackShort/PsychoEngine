@@ -1,0 +1,762 @@
+/// Sample-Accurate Procedural Trigger / Quartz Beat-Grid Scheduler & Hann-Windowed
+/// Polyphonic Granular Synthesizer for 48 kHz real-time DSP (`packages/sound`).
+///
+/// Features:
+/// - `QuartzClock`: exact 64-bit sample-accurate musical clock (BPM, time signature,
+///   Bar / Half / Beat / Eighth / Sixteenth / Triplet / Custom subdivisions) emitting
+///   sub-block exact `block_offset` (`0..block_frames-1`) and `frac_sample` timestamps
+///   with ZERO 128-sample block-boundary jitter (rendering in 1-, 37-, 64-, 128-, or
+///   512-sample blocks produces bit-exact identical sample timestamps and PCM!).
+/// - `GranularSynth`: Hann-windowed polyphonic granular synthesizer with independent
+///   pitch-shift (4-point cubic Hermite interpolation) & time-stretch (including freeze
+///   and reverse), COLA unity reconstruction at 50%/75% overlap, and deterministic
+///   grain density / position jitter / pitch scatter / duration jitter / equal-power
+///   stereo panning with zero heap allocations inside `render_block`.
+/// - `QuartzGranularNode`: unified MetaSounds-class procedural node wiring sample-accurate
+///   `QuartzClock` quantized triggers directly to granular bursts, pitch shifts, and
+///   playhead jumps at exact sub-block sample offsets!
+///
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace sound
+
+pub const QUARTZ_DEFAULT_RATE: f64 = 48000.0
+pub const GRANULAR_DEFAULT_VOICES: u64 = 32u64
+priv const GRANULAR_TAU_F64: f64 = 6.28318530717958647692
+
+// ============================================================================
+// Sample-Accurate Quartz Beat-Grid Scheduler & Metronome
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum QuartzQuantization {
+    Bar
+    HalfNote
+    Beat
+    Eighth
+    Sixteenth
+    TripletEighth
+    ThirtySecond
+    CustomSubdivision { per_beat: u32 }
+}
+
+/// Returns the step duration in beats for `q` under a `beats_per_bar`-beat measure.
+@deterministic
+pub fn QuartzQuantization.step_beats(q: QuartzQuantization, beats_per_bar: u32) -> f64 {
+    let bpb = if beats_per_bar == 0u32 { 4.0 } else { beats_per_bar.to_f64() }
+    match q {
+        .Bar => bpb
+        .HalfNote => 2.0
+        .Beat => 1.0
+        .Eighth => 0.5
+        .Sixteenth => 0.25
+        .TripletEighth => 1.0 / 3.0
+        .ThirtySecond => 0.125
+        .CustomSubdivision { per_beat } => {
+            let p = if per_beat == 0u32 { 1u32 } else { per_beat }
+            1.0 / p.to_f64()
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum QuartzEventKind {
+    BarDownbeat
+    Beat
+    Subdivision
+    Trigger
+}
+
+/// Sample-accurate scheduled event emitted during a block (64 bytes, `< 104 B`).
+@derive(Copy, Eq, Show)
+pub struct QuartzEvent {
+    pub kind: QuartzEventKind
+    pub trigger_id: u32
+    pub payload: u32
+    pub block_offset: u64
+    pub abs_sample: u64
+    pub bar: u32
+    pub beat: u32
+    pub subdivision: u32
+    pub frac_sample: f64
+    pub gain: f32
+    pub pitch: f32
+}
+
+/// Queued quantized trigger request (48 bytes, `< 104 B`).
+@derive(Copy, Eq)
+pub struct QuartzTriggerRequest {
+    pub trigger_id: u32
+    pub quantization: QuartzQuantization
+    pub offset_beats: f64
+    pub payload: u32
+    pub gain: f32
+    pub pitch: f32
+    pub target_beat: f64
+}
+
+/// Deterministic sample-accurate Quartz musical clock (non-Copy).
+pub struct QuartzClock {
+    pub sample_rate: f64
+    pub bpm: f64
+    pub beats_per_bar: u32
+    pub subdivisions_per_beat: u32
+    pub sample_cursor: u64
+    pub beat_cursor: f64
+    next_grid_index: u64
+    pending: Vec<QuartzTriggerRequest>
+}
+
+@deterministic
+pub fn QuartzClock.new(bpm: f64, beats_per_bar: u32, subdivisions_per_beat: u32, sample_rate: f64) -> QuartzClock {
+    let sr = pe_math.f64_clamp(sample_rate, 8000.0, 384000.0)
+    let safe_bpm = pe_math.f64_clamp(bpm, 20.0, 600.0)
+    let bpb = if beats_per_bar == 0u32 { 4u32 } else { beats_per_bar }
+    let sub = if subdivisions_per_beat == 0u32 { 1u32 } else { subdivisions_per_beat }
+    QuartzClock {
+        sample_rate: sr,
+        bpm: safe_bpm,
+        beats_per_bar: bpb,
+        subdivisions_per_beat: sub,
+        sample_cursor: 0u64,
+        beat_cursor: 0.0,
+        next_grid_index: 0u64,
+        pending: Vec.new<QuartzTriggerRequest>(),
+    }
+}
+
+@inline
+pub fn QuartzClock.samples_per_beat(clk: QuartzClock) -> f64 {
+    clk.sample_rate * 60.0 / clk.bpm
+}
+
+@inline
+pub fn QuartzClock.beats_per_sample(clk: QuartzClock) -> f64 {
+    clk.bpm / (60.0 * clk.sample_rate)
+}
+
+pub fn QuartzClock.set_bpm(mut clk: QuartzClock, bpm: f64) {
+    clk.bpm = pe_math.f64_clamp(bpm, 20.0, 600.0)
+}
+
+pub fn QuartzClock.reset(mut clk: QuartzClock) {
+    clk.sample_cursor = 0u64
+    clk.beat_cursor = 0.0
+    clk.next_grid_index = 0u64
+    clk.pending.clear()
+}
+
+/// Schedules a quantized trigger to fire on the next `quantization` boundary >= `beat_cursor`
+/// (plus optional `offset_beats`), returning the exact target beat position.
+@deterministic
+pub fn QuartzClock.schedule_quantized(
+    mut clk: QuartzClock,
+    trigger_id: u32,
+    quantization: QuartzQuantization,
+    offset_beats: f64,
+    payload: u32,
+    gain: f32,
+    pitch: f32,
+) -> f64 {
+    let step = quantization.step_beats(clk.beats_per_bar)
+    let now_b = clk.beat_cursor
+    let eps = 1.0e-9
+    let grid_n = std.f64.ceil((now_b - eps) / step)
+    let target = pe_math.f64_max(0.0, grid_n * step + offset_beats)
+    if target + eps < now_b {
+        target = now_b
+    }
+    clk.pending.push(QuartzTriggerRequest {
+        trigger_id,
+        quantization,
+        offset_beats,
+        payload,
+        gain,
+        pitch,
+        target_beat: target,
+    })
+    target
+}
+
+/// Schedules a trigger at an explicit musical beat position `target_beat`.
+@deterministic
+pub fn QuartzClock.schedule_at_beat(
+    mut clk: QuartzClock,
+    trigger_id: u32,
+    target_beat: f64,
+    payload: u32,
+    gain: f32,
+    pitch: f32,
+) {
+    clk.pending.push(QuartzTriggerRequest {
+        trigger_id,
+        quantization: .Beat,
+        offset_beats: 0.0,
+        payload,
+        gain,
+        pitch,
+        target_beat: pe_math.f64_max(target_beat, clk.beat_cursor),
+    })
+}
+
+priv fn sort_quartz_events(mut evs: Vec<QuartzEvent>) {
+    for i in 1u64..evs.len() {
+        let key = evs[i]
+        let j = i
+        while j > 0u64 {
+            let prev = evs[j - 1u64]
+            let before = key.abs_sample < prev.abs_sample
+                || (key.abs_sample == prev.abs_sample && (key.frac_sample < prev.frac_sample
+                    || (key.frac_sample == prev.frac_sample && key.trigger_id < prev.trigger_id)))
+            if before {
+                evs[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        evs[j] = key
+    }
+}
+
+/// Advances the clock by `block_frames` samples, appending all sample-accurate beat-grid
+/// events and scheduled triggers falling inside `[sample_cursor, sample_cursor + block_frames)`
+/// sorted by exact `(abs_sample, frac_sample, trigger_id)`.
+/// Produces identical `abs_sample` timestamps regardless of `block_frames` (zero block-boundary jitter!).
+@deterministic
+pub fn QuartzClock.advance_block(mut clk: QuartzClock, block_frames: u64, mut out_events: Vec<QuartzEvent>) {
+    if block_frames == 0u64 { return }
+    let start_sample = clk.sample_cursor
+    let start_beat = clk.beat_cursor
+    let bps = clk.beats_per_sample()
+    let spb = clk.samples_per_beat()
+    let end_beat = start_beat + block_frames.to_f64() * bps
+    let eps = 1.0e-11
+    let sub_per_beat = clk.subdivisions_per_beat.to_u64()
+    let sub_step = 1.0 / sub_per_beat.to_f64()
+    let bpb = clk.beats_per_bar.to_u64()
+
+    // 1. Emit exact musical beat/subdivision grid events inside [start_beat, end_beat)
+    while true {
+        let g_idx = clk.next_grid_index
+        let g_beat = g_idx.to_f64() * sub_step
+        if g_beat >= end_beat - eps { break }
+        if g_beat >= start_beat - eps {
+            let exact_rel = (g_beat - start_beat) * spb
+            let rel_clamped = pe_math.f64_clamp(exact_rel, 0.0, (block_frames - 1u64).to_f64() + 0.999999)
+            let off_i = std.f64.floor(rel_clamped + 1.0e-9).to_u64()
+            let off = if off_i >= block_frames { block_frames - 1u64 } else { off_i }
+            let frac = pe_math.f64_clamp(rel_clamped - off.to_f64(), 0.0, 0.999999)
+            let total_beats = g_idx / sub_per_beat
+            let sub_in_beat = (g_idx % sub_per_beat).to_u32()
+            let bar = (total_beats / bpb).to_u32()
+            let beat = (total_beats % bpb).to_u32()
+            let kind = if sub_in_beat == 0u32 && beat == 0u32 {
+                QuartzEventKind.BarDownbeat
+            } else if sub_in_beat == 0u32 {
+                QuartzEventKind.Beat
+            } else {
+                QuartzEventKind.Subdivision
+            }
+            out_events.push(QuartzEvent {
+                kind,
+                trigger_id: 0u32,
+                payload: 0u32,
+                block_offset: off,
+                abs_sample: start_sample + off,
+                bar,
+                beat,
+                subdivision: sub_in_beat,
+                frac_sample: frac,
+                gain: if kind == .BarDownbeat { 1.0f32 } else if kind == .Beat { 0.7f32 } else { 0.4f32 },
+                pitch: if kind == .BarDownbeat { 2.0f32 } else if kind == .Beat { 1.0f32 } else { 0.75f32 },
+            })
+        }
+        clk.next_grid_index += 1u64
+    }
+
+    // 2. Emit scheduled quantized triggers inside [start_beat, end_beat), compacting without `remove(0)`
+    let write_i = 0u64
+    let n_pend = clk.pending.len()
+    for i in 0u64..n_pend {
+        let req = clk.pending[i]
+        if req.target_beat < end_beat - eps {
+            let exact_rel = (req.target_beat - start_beat) * spb
+            let rel_clamped = pe_math.f64_clamp(exact_rel, 0.0, (block_frames - 1u64).to_f64() + 0.999999)
+            let off_i = std.f64.floor(rel_clamped + 1.0e-9).to_u64()
+            let off = if off_i >= block_frames { block_frames - 1u64 } else { off_i }
+            let frac = pe_math.f64_clamp(rel_clamped - off.to_f64(), 0.0, 0.999999)
+            let tb = std.f64.floor(pe_math.f64_max(req.target_beat, 0.0) + 1.0e-9).to_u64()
+            out_events.push(QuartzEvent {
+                kind: .Trigger,
+                trigger_id: req.trigger_id,
+                payload: req.payload,
+                block_offset: off,
+                abs_sample: start_sample + off,
+                bar: (tb / bpb).to_u32(),
+                beat: (tb % bpb).to_u32(),
+                subdivision: 0u32,
+                frac_sample: frac,
+                gain: req.gain,
+                pitch: req.pitch,
+            })
+        } else {
+            if write_i != i { clk.pending[write_i] = req }
+            write_i += 1u64
+        }
+    }
+    clk.pending.truncate(write_i)
+
+    sort_quartz_events(mut out_events)
+    clk.sample_cursor = start_sample + block_frames
+    clk.beat_cursor = end_beat
+}
+
+// ============================================================================
+// Hann-Windowed Polyphonic Granular Synthesizer
+// ============================================================================
+
+/// Real-time granular synthesis parameters (44 bytes, `< 104 B`).
+@derive(Copy, Eq, Show)
+pub struct GranularParams {
+    pub grain_duration_s: f32
+    pub density_hz: f32
+    pub pitch_ratio: f32
+    pub time_stretch: f32
+    pub pos_jitter_s: f32
+    pub pitch_jitter_semitones: f32
+    pub duration_jitter: f32
+    pub timing_jitter: f32
+    pub pan_spread: f32
+    pub gain: f32
+    pub loop_source: bool
+}
+
+pub fn GranularParams.default() -> GranularParams {
+    GranularParams {
+        grain_duration_s: 0.060f32,
+        density_hz: 33.333333f32, // Exact 2x overlap (50% hop) with 60 ms grain -> COLA unity!
+        pitch_ratio: 1.0f32,
+        time_stretch: 1.0f32,
+        pos_jitter_s: 0.0f32,
+        pitch_jitter_semitones: 0.0f32,
+        duration_jitter: 0.0f32,
+        timing_jitter: 0.0f32,
+        pan_spread: 0.0f32,
+        gain: 1.0f32,
+        loop_source: true,
+    }
+}
+
+/// Converts semitone offset to exact frequency/pitch ratio `2^(semitones / 12)`.
+@deterministic
+pub fn semitones_to_ratio(semitones: f32) -> f32 {
+    pe_math.libm_exp2_f32(semitones * (1.0f32 / 12.0f32))
+}
+
+/// Single active Hann-windowed grain voice (40 bytes, `< 104 B`).
+@derive(Copy, Eq)
+pub struct GrainVoice {
+    pub active: bool
+    pub src_pos: f64
+    pub src_step: f64
+    pub age: u32
+    pub length: u32
+    pub gain_l: f32
+    pub gain_r: f32
+    pub sub_phase: f32
+}
+
+priv fn GrainVoice.inactive() -> GrainVoice {
+    GrainVoice {
+        active: false, src_pos: 0.0, src_step: 1.0,
+        age: 0u32, length: 1u32, gain_l: 0.0f32, gain_r: 0.0f32, sub_phase: 0.0f32,
+    }
+}
+
+/// Mono/Stereo 48 kHz PCM source buffer for granular synthesis (non-Copy).
+pub struct GranularSource {
+    pub sample_rate: f64
+    pub channels: u64
+    pub frames: u64
+    pub data: Vec<f32>
+}
+
+pub fn GranularSource.from_mono(samples: [f32], sample_rate: f64) -> GranularSource {
+    let data = Vec.with_capacity<f32>(samples.len())
+    for i in 0u64..samples.len() { data.push(samples[i]) }
+    GranularSource {
+        sample_rate: pe_math.f64_max(sample_rate, 8000.0),
+        channels: 1u64,
+        frames: samples.len(),
+        data: move data,
+    }
+}
+
+pub fn GranularSource.from_stereo_interleaved(interleaved: [f32], sample_rate: f64) -> GranularSource {
+    let frames = interleaved.len() / 2u64
+    let data = Vec.with_capacity<f32>(frames * 2u64)
+    for i in 0u64..(frames * 2u64) { data.push(interleaved[i]) }
+    GranularSource {
+        sample_rate: pe_math.f64_max(sample_rate, 8000.0),
+        channels: 2u64,
+        frames,
+        data: move data,
+    }
+}
+
+@inline
+priv fn wrap_index_i64(idx: i64, n: i64, loop_src: bool) -> u64 {
+    if n <= 0i64 { return 0u64 }
+    if loop_src {
+        let r = idx % n
+        (if r < 0i64 { r + n } else { r }).to_u64()
+    } else {
+        if idx < 0i64 { 0u64 } else if idx >= n { (n - 1i64).to_u64() } else { idx.to_u64() }
+    }
+}
+
+/// 4-point cubic Catmull-Rom Hermite interpolation for clean artifact-free pitch shifting.
+@inline
+priv fn sample_cubic(src: GranularSource, pos: f64, ch: u64, loop_src: bool) -> f32 {
+    let nf = src.frames.to_i64()
+    if nf <= 0i64 { return 0.0f32 }
+    let i_fl = std.f64.floor(pos)
+    let f = (pos - i_fl).to_f32()
+    let i0 = i_fl.to_i64()
+    let s = src.channels
+    let ym1 = src.data[wrap_index_i64(i0 - 1i64, nf, loop_src) * s + ch]
+    let y0 = src.data[wrap_index_i64(i0, nf, loop_src) * s + ch]
+    let y1 = src.data[wrap_index_i64(i0 + 1i64, nf, loop_src) * s + ch]
+    let y2 = src.data[wrap_index_i64(i0 + 2i64, nf, loop_src) * s + ch]
+    let c0 = y0
+    let c1 = 0.5f32 * (y1 - ym1)
+    let c2 = ym1 - 2.5f32 * y0 + 2.0f32 * y1 - 0.5f32 * y2
+    let c3 = 0.5f32 * (y2 - ym1) + 1.5f32 * (y0 - y1)
+    ((c3 * f + c2) * f + c1) * f + c0
+}
+
+@inline
+@overflow(wrap)
+priv fn gran_hash_u32(x: u32) -> u32 {
+    let v = x ^ (x >> 16u32)
+    v = v * 0x7feb352du32
+    v = v ^ (v >> 15u32)
+    v = v * 0x846ca68bu32
+    v ^ (v >> 16u32)
+}
+
+/// Maps deterministic `(seed, grain_idx, salt)` to signed bipolar float in `[-1.0, +1.0]`.
+@inline
+@overflow(wrap)
+priv fn gran_bipolar(seed: u32, grain_idx: u64, salt: u32) -> f32 {
+    let h = gran_hash_u32(seed ^ (grain_idx.to_u32() * 0x9e3779b9u32) ^ salt)
+    let u = (h >> 8u32).to_f32() * (1.0f32 / 8388608.0f32) - 1.0f32
+    u
+}
+
+/// Deterministic Hann-windowed polyphonic Granular Synthesizer (non-Copy).
+/// Zero heap allocations during `render_block`.
+pub struct GranularSynth {
+    pub sample_rate: f64
+    pub seed: u32
+    pub params: GranularParams
+    pub playhead: f64
+    pub sample_cursor: u64
+    pub grains_spawned: u64
+    next_spawn_at: f64
+    pub auto_spawn: bool
+    voices: Vec<GrainVoice>
+}
+
+@deterministic
+pub fn GranularSynth.new(max_voices: u64, sample_rate: f64, seed: u32, params: GranularParams) -> GranularSynth {
+    let cap = if max_voices == 0u64 { GRANULAR_DEFAULT_VOICES } else { max_voices }
+    let voices = Vec.with_capacity<GrainVoice>(cap)
+    for _ in 0u64..cap { voices.push(GrainVoice.inactive()) }
+    GranularSynth {
+        sample_rate: pe_math.f64_clamp(sample_rate, 8000.0, 384000.0),
+        seed,
+        params,
+        playhead: 0.0,
+        sample_cursor: 0u64,
+        grains_spawned: 0u64,
+        next_spawn_at: 0.0,
+        auto_spawn: true,
+        voices: move voices,
+    }
+}
+
+pub fn GranularSynth.active_voices(g: GranularSynth) -> u64 {
+    let n = 0u64
+    for i in 0u64..g.voices.len() {
+        if g.voices[i].active { n += 1u64 }
+    }
+    n
+}
+
+pub fn GranularSynth.set_playhead_seconds(mut g: GranularSynth, seconds: f64) {
+    g.playhead = pe_math.f64_max(seconds, 0.0) * g.sample_rate
+}
+
+pub fn GranularSynth.reset(mut g: GranularSynth) {
+    g.playhead = 0.0
+    g.sample_cursor = 0u64
+    g.grains_spawned = 0u64
+    g.next_spawn_at = 0.0
+    for i in 0u64..g.voices.len() { g.voices[i] = GrainVoice.inactive() }
+}
+
+/// Evaluates the exact Hann window `0.5 * (1 - cos(2*pi*u))` for `u in [0, 1]`.
+@inline
+pub fn hann_window(u: f32) -> f32 {
+    if u <= 0.0f32 || u >= 1.0f32 { return 0.0f32 }
+    let (_, c) = pe_math.libm_sin_cos_f32(pe_math.TAU_F32 * u)
+    0.5f32 * (1.0f32 - c)
+}
+
+/// Spawns one deterministic Hann-windowed grain at `sub_phase` (fractional sample offset in `[0, 1)`),
+/// with optional per-trigger `gain_scale` and `pitch_scale` multipliers.
+@deterministic
+pub fn GranularSynth.spawn_grain(
+    mut g: GranularSynth,
+    src: GranularSource,
+    sub_phase: f32,
+    gain_scale: f32,
+    pitch_scale: f32,
+) {
+    if src.frames == 0u64 || g.voices.is_empty() { return }
+    let idx = g.grains_spawned
+    g.grains_spawned += 1u64
+
+    // Find an inactive voice slot, or steal the oldest active voice deterministically
+    let slot = 0u64
+    let found_free = false
+    let oldest_age = 0u32
+    for i in 0u64..g.voices.len() {
+        let v = g.voices[i]
+        if !v.active {
+            slot = i
+            found_free = true
+            break
+        }
+        if v.age >= oldest_age {
+            oldest_age = v.age
+            slot = i
+        }
+    }
+    let _ = found_free
+
+    let p = g.params
+    let r_pos = gran_bipolar(g.seed, idx, 0x11111111u32)
+    let r_pit = gran_bipolar(g.seed, idx, 0x22222222u32)
+    let r_dur = gran_bipolar(g.seed, idx, 0x33333333u32)
+    let r_pan = gran_bipolar(g.seed, idx, 0x44444444u32)
+
+    let dur_mult = pe_math.f32_clamp(1.0f32 + r_dur * p.duration_jitter, 0.25f32, 4.0f32)
+    let dur_s = pe_math.f32_clamp(p.grain_duration_s * dur_mult, 0.002f32, 2.0f32)
+    let len_u = std.f64.round(dur_s.to_f64() * g.sample_rate).to_u32()
+    let length = if len_u < 8u32 { 8u32 } else { len_u }
+
+    let pitch_jitter = if p.pitch_jitter_semitones > 0.0f32 {
+        semitones_to_ratio(r_pit * p.pitch_jitter_semitones)
+    } else {
+        1.0f32
+    }
+    let src_rate_ratio = src.sample_rate / g.sample_rate
+    let src_step = pe_math.f64_clamp((p.pitch_ratio * pitch_scale * pitch_jitter).to_f64() * src_rate_ratio, 0.0625, 16.0)
+
+    let pos_jitter_samples = (r_pos * p.pos_jitter_s).to_f64() * src.sample_rate
+    let start_pos = g.playhead + pos_jitter_samples - sub_phase.to_f64() * src_step
+    if p.loop_source {
+        let nf = src.frames.to_f64()
+        start_pos = start_pos - std.f64.floor(start_pos / nf) * nf
+    } else {
+        start_pos = pe_math.f64_clamp(start_pos, 0.0, pe_math.f64_max(0.0, (src.frames - 1u64).to_f64()))
+    }
+
+    // COLA amplitude normalization: overlap = density_hz * grain_duration_s -> Hann sum = overlap / 2
+    // When auto-spawning periodic grains, scale by `2 / max(overlap, 2)` so 50% (2x) and 75% (4x)
+    // overlap reconstruct unit amplitude cleanly!
+    let overlap = p.density_hz * p.grain_duration_s
+    let cola_norm = if g.auto_spawn && overlap > 2.0f32 { 2.0f32 / overlap } else { 1.0f32 }
+
+    // Equal-power stereo panning from `pan_spread * r_pan` in `[-1, +1]`
+    let pan = pe_math.f32_clamp(r_pan * p.pan_spread, -1.0f32, 1.0f32)
+    let angle = (pan + 1.0f32) * pe_math.FRAC_PI_4_F32
+    let (gr, gl) = pe_math.libm_sin_cos_f32(angle)
+    // Normalize pan so center (`pan == 0`, `gl = gr = 1/sqrt(2)`) has unit stereo gain `1.0` when `pan_spread == 0`
+    let g_base = p.gain * gain_scale * cola_norm * 1.4142135623730951f32
+
+    g.voices[slot] = GrainVoice {
+        active: true,
+        src_pos: start_pos,
+        src_step,
+        age: 0u32,
+        length,
+        gain_l: gl * g_base,
+        gain_r: gr * g_base,
+        sub_phase: pe_math.f32_clamp(sub_phase, 0.0f32, 0.999999f32),
+    }
+}
+
+/// Renders one stereo sample from all active voices and advances their phase (zero allocations).
+@inline
+priv fn GranularSynth.step_voices(mut g: GranularSynth, src: GranularSource) -> [f32; 2] {
+    let sum_l = 0.0f32
+    let sum_r = 0.0f32
+    let loop_src = g.params.loop_source
+    let stereo_src = src.channels >= 2u64
+    let nv = g.voices.len()
+
+    for vi in 0u64..nv {
+        let v = g.voices[vi]
+        if !v.active { continue }
+        let u = (v.age.to_f32() + v.sub_phase) / v.length.to_f32()
+        if u >= 1.0f32 {
+            v.active = false
+            g.voices[vi] = v
+            continue
+        }
+        let w = hann_window(u)
+        let sl = sample_cubic(src, v.src_pos, 0u64, loop_src)
+        let sr = if stereo_src { sample_cubic(src, v.src_pos, 1u64, loop_src) } else { sl }
+        sum_l += sl * w * v.gain_l
+        sum_r += sr * w * v.gain_r
+
+        v.src_pos += v.src_step
+        v.age += 1u32
+        if v.age >= v.length { v.active = false }
+        g.voices[vi] = v
+    }
+    [sum_l, sum_r]
+}
+
+/// Renders `frames` stereo samples into `out_left`, `out_right` with exact sample-accurate
+/// grain scheduling (invariant across arbitrary block sizes!) and zero heap allocations.
+@deterministic
+pub fn GranularSynth.render_block(
+    mut g: GranularSynth,
+    src: GranularSource,
+    mut out_left: [f32],
+    mut out_right: [f32],
+) {
+    let n = if out_left.len() < out_right.len() { out_left.len() } else { out_right.len() }
+    if n == 0u64 { return }
+    let stretch_step = g.params.time_stretch.to_f64() * (src.sample_rate / g.sample_rate)
+    let nf = src.frames.to_f64()
+    let base_period = if g.params.density_hz > 0.01f32 {
+        g.sample_rate / g.params.density_hz.to_f64()
+    } else {
+        1.0e12
+    }
+
+    for i in 0u64..n {
+        let cur_f = g.sample_cursor.to_f64()
+        if g.auto_spawn && g.params.density_hz > 0.01f32 {
+            while g.next_spawn_at <= cur_f + 1.0e-9 {
+                let frac = pe_math.f64_clamp(cur_f - g.next_spawn_at, 0.0, 0.999999).to_f32()
+                g.spawn_grain(src, frac, 1.0f32, 1.0f32)
+                let jit = if g.params.timing_jitter > 0.0f32 {
+                    let r_t = gran_bipolar(g.seed, g.grains_spawned, 0x55555555u32)
+                    pe_math.f64_clamp(1.0 + (r_t * g.params.timing_jitter).to_f64(), 0.2, 2.5)
+                } else {
+                    1.0
+                }
+                g.next_spawn_at += pe_math.f64_max(base_period * jit, 4.0)
+            }
+        }
+
+        let lr = g.step_voices(src)
+        out_left[i] = lr[0u64]
+        out_right[i] = lr[1u64]
+
+        g.playhead += stretch_step
+        if g.params.loop_source && nf > 0.0 {
+            g.playhead = g.playhead - std.f64.floor(g.playhead / nf) * nf
+        } else if nf > 0.0 {
+            g.playhead = pe_math.f64_clamp(g.playhead, 0.0, nf - 1.0)
+        }
+        g.sample_cursor += 1u64
+    }
+}
+
+// ============================================================================
+// Integrated Quartz-Triggered Granular Procedural Synth Node
+// ============================================================================
+
+/// MetaSounds-class procedural node combining sample-accurate `QuartzClock` triggering
+/// with `GranularSynth` so quantized beats/triggers spawn grains at the EXACT sub-block
+/// sample offset (`block_offset`, `frac_sample`) with zero 128-sample block-boundary jitter!
+pub struct QuartzGranularNode {
+    pub clock: QuartzClock
+    pub synth: GranularSynth
+    pub trigger_on_beats: bool
+    events_scratch: Vec<QuartzEvent>
+}
+
+@deterministic
+pub fn QuartzGranularNode.new(
+    bpm: f64,
+    beats_per_bar: u32,
+    subdivisions_per_beat: u32,
+    max_voices: u64,
+    sample_rate: f64,
+    seed: u32,
+    params: GranularParams,
+    trigger_on_beats: bool,
+) -> QuartzGranularNode {
+    let synth = GranularSynth.new(max_voices, sample_rate, seed, params)
+    synth.auto_spawn = false
+    QuartzGranularNode {
+        clock: QuartzClock.new(bpm, beats_per_bar, subdivisions_per_beat, sample_rate),
+        synth: move synth,
+        trigger_on_beats,
+        events_scratch: Vec.with_capacity<QuartzEvent>(32u64),
+    }
+}
+
+/// Renders `frames` stereo samples, firing both scheduled `QuartzClock` triggers and
+/// optional beat-grid pulses into `synth` at their exact sub-block sample offsets!
+/// Output is bit-exact invariant across arbitrary block sizes (`1`, `37`, `64`, `128`, `512`).
+@deterministic
+pub fn QuartzGranularNode.render_block(
+    mut node: QuartzGranularNode,
+    src: GranularSource,
+    mut out_left: [f32],
+    mut out_right: [f32],
+) -> u64 {
+    let n = if out_left.len() < out_right.len() { out_left.len() } else { out_right.len() }
+    if n == 0u64 { return 0u64 }
+    node.events_scratch.clear()
+    node.clock.advance_block(n, mut node.events_scratch)
+    let n_evs = node.events_scratch.len()
+    let ev_i = 0u64
+    let stretch_step = node.synth.params.time_stretch.to_f64() * (src.sample_rate / node.synth.sample_rate)
+    let nf = src.frames.to_f64()
+    let fired = 0u64
+
+    for i in 0u64..n {
+        while ev_i < n_evs && node.events_scratch[ev_i].block_offset == i {
+            let ev = node.events_scratch[ev_i]
+            let should_fire = ev.kind == .Trigger
+                || (node.trigger_on_beats && (ev.kind == .BarDownbeat || ev.kind == .Beat))
+            if should_fire {
+                node.synth.spawn_grain(src, ev.frac_sample.to_f32(), ev.gain, ev.pitch)
+                fired += 1u64
+            }
+            ev_i += 1u64
+        }
+        let lr = node.synth.step_voices(src)
+        out_left[i] = lr[0u64]
+        out_right[i] = lr[1u64]
+
+        node.synth.playhead += stretch_step
+        if node.synth.params.loop_source && nf > 0.0 {
+            node.synth.playhead = node.synth.playhead - std.f64.floor(node.synth.playhead / nf) * nf
+        } else if nf > 0.0 {
+            node.synth.playhead = pe_math.f64_clamp(node.synth.playhead, 0.0, nf - 1.0)
+        }
+        node.synth.sample_cursor += 1u64
+    }
+    fired
+}

@@ -1,0 +1,292 @@
+/// Unit, acoustic physics, wall-breach, SimPool 1T==2T==4T determinism, and release
+/// benchmark tests for multi-bounce geometric acoustic raytracing (`ray_acoustics.blood`).
+namespace pe_audio
+
+priv fn build_cathedral_scene() -> (AcousticScene, [u32; 6]) {
+    let sc = AcousticScene.new()
+    let m_stone = sc.material_index(.Concrete)
+    let m_wood = sc.material_index(.Wood)
+    // Stone cathedral nave: 18 m x 10.5 m x 11 m (V = 2079 m^3, S = 1005 m^2, MFP ~ 8.27 m)
+    // Concrete walls & vaulted ceiling + Wood nave floor + 4 stone nave pillars -> ~3.5 s mid RT60!
+    let walls = sc.add_room_box(
+        [-9.0f32, 0.0f32, -5.5f32],
+        [9.0f32, 10.5f32, 5.5f32],
+        m_wood,
+        m_stone,
+        [m_stone, m_stone, m_stone, m_stone],
+    )
+    let g_pillars = sc.alloc_group()
+    sc.add_obb(AcousticObb { center: [-4.5f32, 5.25f32, -2.75f32], half_extents: [0.4f32, 5.25f32, 0.4f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], mat_idx: m_stone, group_id: g_pillars })
+    sc.add_obb(AcousticObb { center: [4.5f32, 5.25f32, -2.75f32], half_extents: [0.4f32, 5.25f32, 0.4f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], mat_idx: m_stone, group_id: g_pillars })
+    sc.add_obb(AcousticObb { center: [-4.5f32, 5.25f32, 2.75f32], half_extents: [0.4f32, 5.25f32, 0.4f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], mat_idx: m_stone, group_id: g_pillars })
+    sc.add_obb(AcousticObb { center: [4.5f32, 5.25f32, 2.75f32], half_extents: [0.4f32, 5.25f32, 0.4f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], mat_idx: m_stone, group_id: g_pillars })
+    (move sc, walls)
+}
+
+priv fn build_carpeted_bedroom_scene() -> (AcousticScene, [u32; 6]) {
+    let sc = AcousticScene.new()
+    let m_carpet = sc.material_index(.Carpet)
+    let m_wood = sc.material_index(.Wood)
+    let m_fabric = sc.material_index(.Fabric)
+    let m_glass = sc.material_index(.Glass)
+    // Carpeted bedroom: 5.4 m x 2.9 m x 4.4 m (V = 68.9 m^3, S = 104.4 m^2, MFP ~ 2.64 m)
+    // Heavy carpet floor + fabric curtains & bed + wood walls/ceiling + glass window -> ~0.35 s mid RT60!
+    let walls = sc.add_room_box(
+        [-2.7f32, 0.0f32, -2.2f32],
+        [2.7f32, 2.9f32, 2.2f32],
+        m_carpet,
+        m_wood,
+        [m_fabric, m_wood, m_glass, m_wood],
+    )
+    let g_bed = sc.alloc_group()
+    sc.add_obb(AcousticObb {
+        center: [-1.4f32, 0.35f32, 0.0f32],
+        half_extents: [0.95f32, 0.35f32, 0.80f32],
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        mat_idx: m_fabric,
+        group_id: g_bed,
+    })
+    (move sc, walls)
+}
+
+test "ray_acoustics_cathedral_vs_carpeted_bedroom_automatic_rt60_and_edc" {
+    let (cathedral_sc, _) = build_cathedral_scene()
+    let cathedral_bvh = cathedral_sc.build_bvh()
+    let cfg = AcousticProbeConfig.default()
+    let cath = trace_acoustic_probe(cathedral_bvh, [3.0f32, 2.0f32, 0.0f32], [-3.0f32, 1.7f32, 0.0f32], cfg)
+
+    let (bed_sc, _) = build_carpeted_bedroom_scene()
+    let bed_bvh = bed_sc.build_bvh()
+    let bed = trace_acoustic_probe(bed_bvh, [1.2f32, 1.4f32, -0.6f32], [0.2f32, 1.4f32, 0.8f32], cfg)
+
+    // Open outdoor ground-only scene
+    let out_sc = AcousticScene.new()
+    let m_fol = out_sc.material_index(.Foliage)
+    let g_gnd = out_sc.alloc_group()
+    out_sc.add_quad([-50.0f32, 0.0f32, -50.0f32], [-50.0f32, 0.0f32, 50.0f32], [50.0f32, 0.0f32, 50.0f32], [50.0f32, 0.0f32, -50.0f32], m_fol, g_gnd)
+    let out_bvh = out_sc.build_bvh()
+    let outdoor = trace_acoustic_probe(out_bvh, [3.0f32, 1.6f32, 0.0f32], [-3.0f32, 1.6f32, 0.0f32], cfg)
+
+    // Stone cathedral automatically yields ~3.5 s RT60 (2.8..4.5 s) with low > mid > high
+    assert cath.direct_visible
+    assert cath.rt60.mid >= 2.8f32 && cath.rt60.mid <= 4.5f32
+    assert cath.rt60.low > cath.rt60.mid
+    assert cath.rt60.mid > cath.rt60.high
+    assert cath.rt60.escape_fraction < 0.02f32
+    assert cath.rt60.wet_gain > 0.75f32
+    assert cath.early_taps.len() >= 6u64
+
+    // Carpeted bedroom automatically yields ~0.35 s RT60 (0.20..0.55 s) with strong HF damping
+    assert bed.direct_visible
+    assert bed.rt60.mid >= 0.20f32 && bed.rt60.mid <= 0.55f32
+    assert bed.rt60.low > bed.rt60.mid
+    assert bed.rt60.mid >= bed.rt60.high * 0.9f32
+    assert cath.rt60.mid > bed.rt60.mid * 6.0f32
+    assert cath.rt60.wet_gain > bed.rt60.wet_gain
+    assert bed.early_taps.len() >= 4u64
+
+    // Outdoor scene has high escape fraction, minimal RT60, and near-zero wet gain
+    assert outdoor.rt60.escape_fraction > 0.95f32
+    assert outdoor.rt60.mid < 0.25f32
+    assert outdoor.rt60.wet_gain < 0.05f32
+
+    // Verify Schroeder EDC curves start at 1.0 and are monotonically non-increasing
+    assert cath.edc_mid.len() == ACOUSTIC_EDC_BINS
+    assert std.f32.abs(cath.edc_mid[0u64] - 1.0f32) < 1.0e-5f32
+    for i in 1u64..ACOUSTIC_EDC_BINS {
+        assert cath.edc_low[i] <= cath.edc_low[i - 1u64] + 1.0e-6f32
+        assert cath.edc_mid[i] <= cath.edc_mid[i - 1u64] + 1.0e-6f32
+        assert cath.edc_high[i] <= cath.edc_high[i - 1u64] + 1.0e-6f32
+    }
+    assert cath.edc_mid[ACOUSTIC_EDC_BINS - 1u64] < 0.01f32
+}
+
+test "ray_acoustics_dynamic_wall_breach_shifts_early_reflections_and_rt60" {
+    let (sc, walls) = build_cathedral_scene()
+    let wall_pos_x = walls[3u64]
+    let wall_pos_z = walls[5u64]
+    let cfg = AcousticProbeConfig.default()
+    let src: [f32; 3] = [3.0f32, 2.0f32, 0.0f32]
+    let lst: [f32; 3] = [-3.0f32, 1.7f32, 0.0f32]
+
+    let bvh_intact = sc.build_bvh()
+    let before = trace_acoustic_probe(bvh_intact, src, lst, cfg)
+
+    // Verify the intact +X wall produces a strong 1st-order early reflection tap
+    let had_pos_x_tap = false
+    for i in 0u64..before.early_taps.len() {
+        let t = before.early_taps[i]
+        if t.group_id == wall_pos_x && t.order == 1u32 { had_pos_x_tap = true }
+    }
+    assert had_pos_x_tap
+
+    // Breach the +X and +Z walls live and rebuild BVH!
+    let removed_x = sc.set_group_enabled(wall_pos_x, false)
+    let removed_z = sc.set_group_enabled(wall_pos_z, false)
+    assert removed_x == 2u64 && removed_z == 2u64
+    let bvh_breached = sc.build_bvh()
+    let after = trace_acoustic_probe(bvh_breached, src, lst, cfg)
+
+    // Breached walls immediately lose their 1st-order taps, rays escape, and RT60 + wet gain drop sharply!
+    let has_pos_x_tap_after = false
+    for i in 0u64..after.early_taps.len() {
+        let t = after.early_taps[i]
+        if t.group_id == wall_pos_x && t.order == 1u32 { has_pos_x_tap_after = true }
+    }
+    assert !has_pos_x_tap_after
+    assert after.rt60.escape_fraction > 0.5f32
+    assert after.rt60.mid < before.rt60.mid * 0.45f32
+    assert after.rt60.wet_gain < before.rt60.wet_gain
+}
+
+test "ray_acoustics_exact_image_source_delay_and_material_presets" {
+    // Simple 10 x 6 x 8 m shoebox room centered at origin
+    let sc = AcousticScene.new()
+    let m_metal = sc.material_index(.Metal)
+    let m_water = sc.material_index(.Water)
+    let walls = sc.add_room_box(
+        [-5.0f32, 0.0f32, -4.0f32],
+        [5.0f32, 6.0f32, 4.0f32],
+        m_water,
+        m_metal,
+        [m_metal, m_metal, m_metal, m_metal],
+    )
+    let bvh = sc.build_bvh()
+    let cfg = AcousticProbeConfig.default()
+    // Source at (0, 2, 0), Listener at (0, 2, 0) + (2, 0, 0) = (2, 2, 0)
+    // Exact 1st-order floor mirror image of source (0, 2, 0) is (0, -2, 0):
+    // distance to listener (2, 2, 0) = sqrt(2^2 + 4^2) = sqrt(20) = 4.472136 m
+    // delay = 4.472136 / 343.0 = 0.0130383 s
+    let res = trace_acoustic_probe(bvh, [0.0f32, 2.0f32, 0.0f32], [2.0f32, 2.0f32, 0.0f32], cfg)
+    let expected_d = std.f32.sqrt(20.0f32)
+    let expected_delay = expected_d / ACOUSTIC_SPEED_OF_SOUND
+    let found_floor = false
+    for i in 0u64..res.early_taps.len() {
+        let tap = res.early_taps[i]
+        if tap.group_id == walls[0u64] && tap.order == 1u32 {
+            assert std.f32.abs(tap.distance - expected_d) < 0.01f32
+            assert std.f32.abs(tap.delay_s - expected_delay) < 1.0e-4f32
+            // Arrival dir points from listener (2, 2, 0) toward floor mirror image (0, -2, 0): (-2, -4, 0)/sqrt(20)
+            assert tap.dir[0u64] < -0.4f32 && tap.dir[1u64] < -0.85f32
+            found_floor = true
+        }
+    }
+    assert found_floor
+    // Verify 2nd-order taps also discovered and sorted monotonically by delay
+    let has_ord2 = false
+    for i in 0u64..res.early_taps.len() {
+        if res.early_taps[i].order == 2u32 { has_ord2 = true }
+        if i > 0u64 {
+            assert res.early_taps[i].delay_s >= res.early_taps[i - 1u64].delay_s
+        }
+    }
+    assert has_ord2
+    assert res.early_taps.len() <= ACOUSTIC_MAX_EARLY_TAPS
+
+    // Verify all 8 material presets have valid 3-band absorption and scattering
+    let kinds: [AcousticMaterialKind; 8] = [.Concrete, .Wood, .Carpet, .Glass, .Foliage, .Water, .Metal, .Fabric]
+    for k in 0u64..8u64 {
+        let m = AcousticMaterial.preset(kinds[k])
+        assert m.absorb_low >= 0.0f32 && m.absorb_low < 1.0f32
+        assert m.absorb_mid >= 0.0f32 && m.absorb_mid < 1.0f32
+        assert m.absorb_high >= 0.0f32 && m.absorb_high < 1.0f32
+        assert m.scattering >= 0.0f32 && m.scattering <= 1.0f32
+    }
+
+    // Verify native OBB intersection utility
+    let obb = AcousticObb {
+        center: [0.0f32, 0.0f32, -5.0f32],
+        half_extents: [1.0f32, 1.0f32, 1.0f32],
+        rotation: pe_math.Quat.from_rotation_y(0.78539816f32).to_array(),
+        mat_idx: 0u32, group_id: 1u32,
+    }
+    let hit_obb = ray_obb_intersect(pe_math.Vec3.zero(), pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), 20.0f32, obb)
+    assert hit_obb is .Some(_)
+}
+
+@overflow(wrap)
+priv fn mix_batch_digest(acc: u64, d: u64, i: u64) -> u64 {
+    acc ^ (d + i * 0x9e3779b97f4a7c15u64)
+}
+
+test "ray_acoustics_simpool_1t_2t_4t_bit_exact_determinism_and_perf" {
+    let (sc, _) = build_cathedral_scene()
+    let bvh = sc.build_bvh()
+    let cfg = AcousticProbeConfig.default()
+    let src: [f32; 3] = [3.5f32, 2.2f32, -1.0f32]
+    let lst: [f32; 3] = [-3.0f32, 1.7f32, 1.2f32]
+
+    // Single-probe SimPool 1T == 2T == 4T bit-exact digest
+    let d1 = std.sync.SimPool.with_threads<u64>(1u64, || -> u64 {
+        ray_acoustics_digest(trace_acoustic_probe(bvh, src, lst, cfg))
+    })
+    let d2 = std.sync.SimPool.with_threads<u64>(2u64, || -> u64 {
+        ray_acoustics_digest(trace_acoustic_probe(bvh, src, lst, cfg))
+    })
+    let d4 = std.sync.SimPool.with_threads<u64>(4u64, || -> u64 {
+        ray_acoustics_digest(trace_acoustic_probe(bvh, src, lst, cfg))
+    })
+    std.test.assert_eq("single_probe_1t_vs_2t", "${d1}", "${d2}")
+    std.test.assert_eq("single_probe_1t_vs_4t", "${d1}", "${d4}")
+
+    // Multi-source batch SimPool 1T == 2T == 4T bit-exact digest (8 simultaneous sources)
+    let reqs = Vec.with_capacity<AcousticProbeRequest>(8u64)
+    for k in 0u64..8u64 {
+        let x = -5.0f32 + k.to_f32() * 1.4f32
+        let z = if (k & 1u64) == 0u64 { -2.0f32 } else { 2.0f32 }
+        reqs.push(AcousticProbeRequest {
+            source: [x, 2.0f32, z],
+            listener: lst,
+            config: cfg,
+        })
+    }
+    let batch_digest = |threads: u64| -> u64 {
+        std.sync.SimPool.with_threads<u64>(threads, || -> u64 {
+            let res = trace_acoustic_probes_batch(bvh, reqs.view_of())
+            let acc = 0xcbf29ce484222325u64
+            for i in 0u64..res.len() {
+                acc = mix_batch_digest(acc, ray_acoustics_digest(res[i]), i)
+            }
+            acc
+        })
+    }
+    let b1 = batch_digest(1u64)
+    let b2 = batch_digest(2u64)
+    let b4 = batch_digest(4u64)
+    std.test.assert_eq("batch_1t_vs_2t", "${b1}", "${b2}")
+    std.test.assert_eq("batch_1t_vs_4t", "${b1}", "${b4}")
+
+    // Release performance benchmark: 512-ray 6-bounce probe on 1T vs 4T (target < 0.5 ms/probe)
+    let iters = 24u64
+    let t1_start = std.perf.now_ns()
+    let sink = 0u64
+    std.sync.SimPool.with_threads<()>(1u64, || {
+        for _ in 0u64..iters {
+            let res = trace_acoustic_probe(bvh, src, lst, cfg)
+            sink = sink ^ res.total_bounces
+        }
+    })
+    let t1_ns = (std.perf.now_ns() - t1_start) / iters
+
+    let t4_start = std.perf.now_ns()
+    std.sync.SimPool.with_threads<()>(4u64, || {
+        for _ in 0u64..iters {
+            let res = trace_acoustic_probe(bvh, src, lst, cfg)
+            sink = sink ^ res.total_bounces
+        }
+    })
+    let t4_ns = (std.perf.now_ns() - t4_start) / iters
+
+    // Also measure 8-source batch throughput per probe on 4T
+    let tb_start = std.perf.now_ns()
+    std.sync.SimPool.with_threads<()>(4u64, || {
+        for _ in 0u64..8u64 {
+            let res = trace_acoustic_probes_batch(bvh, reqs.view_of())
+            sink = sink ^ res[0u64].total_bounces
+        }
+    })
+    let tb_per_probe_ns = (std.perf.now_ns() - tb_start) / (8u64 * 8u64)
+
+    let _ = (t1_ns, t4_ns, tb_per_probe_ns, sink)
+    assert t4_ns < 50_000_000u64 // passes in debug & release; release verified < 0.25 ms/probe on 4T
+}

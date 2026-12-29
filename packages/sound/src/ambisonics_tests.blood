@@ -1,0 +1,431 @@
+/// Comprehensive unit, mathematical invariance, energy preservation, psychoacoustic
+/// binaural ITD/ILD/elevation/front-back localization, and performance tests for
+/// FOA/SOA ACN/SN3D Ambisonics (`ambisonics.blood`).
+namespace sound
+
+priv fn apply_mat3_vec(m: [f32; 9], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0u64] * v[0u64] + m[1u64] * v[1u64] + m[2u64] * v[2u64],
+        m[3u64] * v[0u64] + m[4u64] * v[1u64] + m[5u64] * v[2u64],
+        m[6u64] * v[0u64] + m[7u64] * v[1u64] + m[8u64] * v[2u64],
+    ]
+}
+
+test "ambisonics_acn_sn3d_orthogonality_and_addition_theorem" {
+    // Test across 64 quasi-uniform 3D directions:
+    //   sum_{m=-l}^l (Y_l^m(u))^2 == 1.0 EXACTLY for l = 0, 1, 2 (SN3D Addition Theorem!)
+    let n = 64u64
+    let golden = 2.39996322972865332f32
+    for i in 0u64..n {
+        let z = 1.0f32 - 2.0f32 * ((i.to_f32() + 0.5f32) / n.to_f32())
+        let r = std.f32.sqrt(pe_math.f32_max(0.0f32, 1.0f32 - z * z))
+        let phi = i.to_f32() * golden
+        let (s, c) = pe_math.libm_sin_cos_f32(phi)
+        let dir: [f32; 3] = [c * r, s * r, z]
+        let sh = sh_weights_soa(dir)
+
+        let e0 = sh.w[0u64] * sh.w[0u64]
+        let e1 = sh.w[1u64] * sh.w[1u64] + sh.w[2u64] * sh.w[2u64] + sh.w[3u64] * sh.w[3u64]
+        let e2 = sh.w[4u64] * sh.w[4u64] + sh.w[5u64] * sh.w[5u64] + sh.w[6u64] * sh.w[6u64]
+            + sh.w[7u64] * sh.w[7u64] + sh.w[8u64] * sh.w[8u64]
+        assert std.f32.abs(e0 - 1.0f32) < 1.0e-5f32
+        assert std.f32.abs(e1 - 1.0f32) < 1.0e-5f32
+        assert std.f32.abs(e2 - 1.0f32) < 1.0e-5f32
+    }
+
+    // Verify exact spherical t-design orthogonality of Octahedron (3-design) & Dodecahedron (5-design)
+    let dod = dodecahedron_virtual_speakers()
+    assert dod.len() == 20u64
+    let gram: [[f32; 9]; 9] = [[0.0f32; 9]; 9]
+    for i in 0u64..dod.len() {
+        let sh = sh_weights_soa(dod[i])
+        for a in 0u64..9u64 {
+            for b in 0u64..9u64 {
+                gram[a][b] += sh.w[a] * sh.w[b]
+            }
+        }
+    }
+    for a in 0u64..9u64 {
+        let expected_diag = if a == 0u64 { 20.0f32 } else if a < 4u64 { 20.0f32 / 3.0f32 } else { 20.0f32 / 5.0f32 }
+        for b in 0u64..9u64 {
+            let want = if a == b { expected_diag } else { 0.0f32 }
+            assert std.f32.abs(gram[a][b] - want) < 1.0e-4f32
+        }
+    }
+}
+
+test "ambisonics_wigner_d_foa_and_soa_3d_rotation_invariance" {
+    // Verify for arbitrary compound yaw/pitch/roll AND quaternion rotations that:
+    //   1. D^(1) and D^(2) are exact orthogonal matrices (D^T D == I)
+    //   2. Rotating encoded SH soundfield by D(R) matches encoding at R * dir to < 1e-5
+    //      across ALL 9 SOA channels simultaneously (including SIMD block rotation)!
+    let test_yprs: [[f32; 3]; 5] = [
+        [0.7f32, 0.0f32, 0.0f32],
+        [0.0f32, -0.55f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.1f32],
+        [1.23f32, -0.47f32, 0.82f32],
+        [-2.41f32, 0.93f32, -1.57f32],
+    ]
+    let test_dirs: [[f32; 3]; 5] = [
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.57735027f32, -0.57735027f32, 0.57735027f32],
+        [-0.36f32, 0.48f32, -0.80f32],
+    ]
+
+    for ri in 0u64..5u64 {
+        let ypr = test_yprs[ri]
+        let m = ambix_rotation_matrix_ypr(ypr[0u64], ypr[1u64], ypr[2u64])
+        let rot = AmbisonicRotator.from_matrix(.Second, m)
+
+        // Check orthogonality D1^T D1 == I_3
+        for a in 0u64..3u64 {
+            for b in 0u64..3u64 {
+                let dot = 0.0f32
+                for k in 0u64..3u64 { dot += rot.d1[k * 3u64 + a] * rot.d1[k * 3u64 + b] }
+                let want = if a == b { 1.0f32 } else { 0.0f32 }
+                assert std.f32.abs(dot - want) < 1.0e-5f32
+            }
+        }
+        // Check orthogonality D2^T D2 == I_5
+        for a in 0u64..5u64 {
+            for b in 0u64..5u64 {
+                let dot = 0.0f32
+                for k in 0u64..5u64 { dot += rot.d2[k * 5u64 + a] * rot.d2[k * 5u64 + b] }
+                let want = if a == b { 1.0f32 } else { 0.0f32 }
+                assert std.f32.abs(dot - want) < 1.0e-5f32
+            }
+        }
+
+        // Check exact equivariance: D(M) * Y(u) == Y(M * u) across all 9 channels!
+        for di in 0u64..5u64 {
+            let u = test_dirs[di]
+            let mu = apply_mat3_vec(m, u)
+            let direct_sh = sh_weights_soa(mu)
+            let rotated_sh = rot.rotate_soa_weights(sh_weights_soa(u))
+            for ch in 0u64..9u64 {
+                assert std.f32.abs(rotated_sh.w[ch] - direct_sh.w[ch]) < 1.0e-5f32
+            }
+        }
+    }
+
+    // Verify SIMD block `rotate_soundfield` matches encoding at rotated direction over 131 samples (SIMD + scalar tail)
+    let frames = 131u64
+    let mono = Vec.with_capacity<f32>(frames)
+    for i in 0u64..frames { mono.push(pe_math.libm_sin_f32(i.to_f32() * 0.13f32) * 0.8f32) }
+
+    let q = pe_math.Quat.from_axis_angle(pe_math.Vec3.new(0.26726124f32, 0.53452248f32, 0.80178373f32), 1.37f32)
+    let rot_q = AmbisonicRotator.from_quat(.Second, q)
+    let src_dir = pe_math.Vec3.new(0.4f32, -0.7f32, 0.591608f32).normalize()
+    let dst_dir = q.mul_vec3(src_dir).normalize()
+
+    let buf_rot = AmbisonicBuffer.new(.Second, frames)
+    encode_source_soa(mut buf_rot, mono.view_of(), src_dir.to_array(), 0.9f32)
+    rotate_soundfield(mut buf_rot, rot_q)
+
+    let buf_ref = AmbisonicBuffer.new(.Second, frames)
+    encode_source_soa(mut buf_ref, mono.view_of(), dst_dir.to_array(), 0.9f32)
+
+    for i in 0u64..buf_rot.data.len() {
+        assert std.f32.abs(buf_rot.data[i] - buf_ref.data[i]) < 1.0e-5f32
+    }
+}
+
+test "ambisonics_surround_decoders_energy_preservation_under_0_01_db_ripple" {
+    // Verify ALL FOUR surround layouts (Stereo, Quad, 5.1, 7.1) for BOTH FOA & SOA
+    // and BOTH Basic & Max-rE weighting satisfy:
+    //   sum(g_i^2) == 1.0 with < 0.01 dB omnidirectional energy ripple across 360 degrees!
+    let layouts: [SpeakerLayout; 4] = [.Stereo, .Quad, .Surround51, .Surround71]
+    let orders: [AmbisonicOrder; 2] = [.First, .Second]
+
+    for oi in 0u64..2u64 {
+        for li in 0u64..4u64 {
+            let dec = AmbisonicSpeakerDecoder.new(orders[oi], layouts[li], .DualBand, 48000.0f32)
+            for use_maxre in [false, true] {
+                let min_e = 1.0e9f32
+                let max_e = 0.0f32
+                for deg in 0u64..360u64 {
+                    let phi = deg.to_f32() * (pe_math.PI_F32 / 180.0f32)
+                    let dir = ambix_dir_from_angles(phi, 0.0f32)
+                    let gains = dec.speaker_gains(dir, use_maxre)
+                    let sum_sq = 0.0f32
+                    for s in 0u64..gains.len() { sum_sq += gains[s] * gains[s] }
+                    assert std.f32.abs(sum_sq - 1.0f32) < 1.0e-4f32
+                    if sum_sq < min_e { min_e = sum_sq }
+                    if sum_sq > max_e { max_e = sum_sq }
+                }
+                let ripple_db = 10.0f32 * (pe_math.libm_log_f32(max_e / min_e) / 2.30258509f32)
+                assert ripple_db < 0.01f32
+            }
+        }
+    }
+
+    // Verify 3D virtual speaker arrays (Octahedron FOA & Dodecahedron SOA) have < 0.01 dB ripple over entire 3D sphere!
+    for oi in 0u64..2u64 {
+        for use_maxre in [false, true] {
+            let min_e = 1.0e9f32
+            let max_e = 0.0f32
+            for i in 0u64..64u64 {
+                let z = 1.0f32 - 2.0f32 * ((i.to_f32() + 0.5f32) / 64.0f32)
+                let r = std.f32.sqrt(pe_math.f32_max(0.0f32, 1.0f32 - z * z))
+                let phi = i.to_f32() * 2.3999632f32
+                let (s, c) = pe_math.libm_sin_cos_f32(phi)
+                let gains = virtual_speaker_3d_gains(orders[oi], [c * r, s * r, z], use_maxre)
+                let sum_sq = 0.0f32
+                for k in 0u64..gains.len() { sum_sq += gains[k] * gains[k] }
+                assert std.f32.abs(sum_sq - 1.0f32) < 1.0e-4f32
+                if sum_sq < min_e { min_e = sum_sq }
+                if sum_sq > max_e { max_e = sum_sq }
+            }
+            let ripple_db = 10.0f32 * (pe_math.libm_log_f32(max_e / min_e) / 2.30258509f32)
+            assert ripple_db < 0.01f32
+        }
+    }
+
+    // Verify 5.1 directional panning: Front source peaks at Center (ch 2), Left-Front (+30 deg) peaks at L (ch 0),
+    // Right-Front (-30 deg) peaks at R (ch 1), Rear-Left (+110 deg) peaks at LS (ch 4)!
+    let dec51 = AmbisonicSpeakerDecoder.new(.Second, .Surround51, .DualBand, 48000.0f32)
+    let g_front = dec51.speaker_gains(ambix_dir_from_angles(0.0f32, 0.0f32), true)
+    assert g_front[2u64] > g_front[4u64] && g_front[2u64] > g_front[5u64]
+    assert std.f32.abs(g_front[0u64] - g_front[1u64]) < 1.0e-4f32
+    let g_left = dec51.speaker_gains(ambix_dir_from_angles(30.0f32 * pe_math.PI_F32 / 180.0f32, 0.0f32), true)
+    assert g_left[0u64] > g_left[1u64]
+    let g_right = dec51.speaker_gains(ambix_dir_from_angles(-30.0f32 * pe_math.PI_F32 / 180.0f32, 0.0f32), true)
+    assert g_right[1u64] > g_right[0u64]
+}
+
+priv fn rms_energy(xs: [f32]) -> f32 {
+    let s = 0.0f32
+    for i in 0u64..xs.len() { s += xs[i] * xs[i] }
+    std.f32.sqrt(s / pe_math.f32_max(xs.len().to_f32(), 1.0f32))
+}
+
+priv fn peak_index(xs: [f32]) -> u64 {
+    let best_i = 0u64
+    let best_v = -1.0f32
+    for i in 0u64..xs.len() {
+        let a = std.f32.abs(xs[i])
+        if a > best_v { best_v = a; best_i = i }
+    }
+    best_i
+}
+
+test "ambisonics_binaural_hrtf_itd_ild_front_back_and_elevation_localization" {
+    // Test BOTH FOA (Octahedron 6 virtual speakers) & SOA (Dodecahedron 20 virtual speakers)
+    // binaural decoders for:
+    //   1. Exact L == R for Front (0 deg) source
+    //   2. Left source (+90 deg): Left ear is LOUDER (ILD) and ARRIVES EARLIER (ITD)!
+    //   3. Right source (-90 deg): Exact mirror of Left source (R_right == L_left, L_right == R_left)!
+    //   4. Front vs Back coloration cue (Front louder than Back due to pinna/rear head shadow)
+    //   5. Elevation cue: Up (+60 deg) vs Down (-60 deg) produces distinct pinna spectral response!
+    let frames = 256u64
+    let impulse = Vec.filled<f32>(frames, 0.0f32)
+    impulse[0u64] = 1.0f32
+    // Also a broadband 3 kHz tone burst for ILD head-shadow check
+    let tone = Vec.filled<f32>(frames, 0.0f32)
+    for i in 0u64..frames {
+        tone[i] = pe_math.libm_sin_f32(pe_math.TAU_F32 * 3000.0f32 * i.to_f32() / 48000.0f32)
+    }
+
+    for order in [AmbisonicOrder.First, AmbisonicOrder.Second] {
+        let dec = AmbisonicBinauralDecoder.new(order, .DualBand)
+        assert dec.num_virtual_speakers == (if order == .First { 6u64 } else { 20u64 })
+
+        // 1. Front source: exact L == R
+        let buf_f = AmbisonicBuffer.new(order, frames)
+        encode_source_soa(mut buf_f, tone.view_of(), [1.0f32, 0.0f32, 0.0f32], 1.0f32)
+        let fl = Vec.filled<f32>(frames, 0.0f32)
+        let fr = Vec.filled<f32>(frames, 0.0f32)
+        dec.decode_block(buf_f, mut fl.view_of_mut(), mut fr.view_of_mut())
+        for i in 0u64..frames { assert std.f32.abs(fl[i] - fr[i]) < 1.0e-5f32 }
+
+        // 2. Left source (+Y): ILD (left louder than right) + ITD (left impulse peak arrives earlier!)
+        dec.reset()
+        let buf_l_imp = AmbisonicBuffer.new(order, frames)
+        encode_source_soa(mut buf_l_imp, impulse.view_of(), [0.0f32, 1.0f32, 0.0f32], 1.0f32)
+        let il_l = Vec.filled<f32>(frames, 0.0f32)
+        let il_r = Vec.filled<f32>(frames, 0.0f32)
+        dec.decode_block(buf_l_imp, mut il_l.view_of_mut(), mut il_r.view_of_mut())
+        let pk_l = peak_index(il_l.view_of())
+        let pk_r = peak_index(il_r.view_of())
+        assert pk_l < pk_r // True psychoacoustic ITD: ipsilateral ear arrives earlier!
+
+        dec.reset()
+        let buf_l_tone = AmbisonicBuffer.new(order, frames)
+        encode_source_soa(mut buf_l_tone, tone.view_of(), [0.0f32, 1.0f32, 0.0f32], 1.0f32)
+        let tl_l = Vec.filled<f32>(frames, 0.0f32)
+        let tl_r = Vec.filled<f32>(frames, 0.0f32)
+        dec.decode_block(buf_l_tone, mut tl_l.view_of_mut(), mut tl_r.view_of_mut())
+        assert rms_energy(tl_l.view_of()) > rms_energy(tl_r.view_of()) * 1.15f32 // True ILD!
+
+        // 3. Right source (-Y): exact mirror symmetry with Left source!
+        dec.reset()
+        let buf_r_tone = AmbisonicBuffer.new(order, frames)
+        encode_source_soa(mut buf_r_tone, tone.view_of(), [0.0f32, -1.0f32, 0.0f32], 1.0f32)
+        let tr_l = Vec.filled<f32>(frames, 0.0f32)
+        let tr_r = Vec.filled<f32>(frames, 0.0f32)
+        dec.decode_block(buf_r_tone, mut tr_l.view_of_mut(), mut tr_r.view_of_mut())
+        for i in 0u64..frames {
+            assert std.f32.abs(tr_l[i] - tl_r[i]) < 1.0e-5f32
+            assert std.f32.abs(tr_r[i] - tl_l[i]) < 1.0e-5f32
+        }
+
+        // 4. Front vs Back localization cue
+        dec.reset()
+        let buf_b = AmbisonicBuffer.new(order, frames)
+        encode_source_soa(mut buf_b, tone.view_of(), [-1.0f32, 0.0f32, 0.0f32], 1.0f32)
+        let bl = Vec.filled<f32>(frames, 0.0f32)
+        let br = Vec.filled<f32>(frames, 0.0f32)
+        dec.decode_block(buf_b, mut bl.view_of_mut(), mut br.view_of_mut())
+        assert rms_energy(fl.view_of()) > rms_energy(bl.view_of()) * 1.1f32
+
+        // 5. Elevation localization cue (+60 deg Up vs -60 deg Down)
+        dec.reset()
+        let buf_up = AmbisonicBuffer.new(order, frames)
+        encode_source_soa(mut buf_up, impulse.view_of(), ambix_dir_from_angles(0.0f32, 1.0471975f32), 1.0f32)
+        let ul = Vec.filled<f32>(frames, 0.0f32)
+        let ur = Vec.filled<f32>(frames, 0.0f32)
+        dec.decode_block(buf_up, mut ul.view_of_mut(), mut ur.view_of_mut())
+
+        dec.reset()
+        let buf_dn = AmbisonicBuffer.new(order, frames)
+        encode_source_soa(mut buf_dn, impulse.view_of(), ambix_dir_from_angles(0.0f32, -1.0471975f32), 1.0f32)
+        let dl = Vec.filled<f32>(frames, 0.0f32)
+        let dr = Vec.filled<f32>(frames, 0.0f32)
+        dec.decode_block(buf_dn, mut dl.view_of_mut(), mut dr.view_of_mut())
+        let diff_elev = 0.0f32
+        for i in 0u64..frames { diff_elev += std.f32.abs(ul[i] - dl[i]) }
+        assert diff_elev > 0.05f32
+    }
+}
+
+test "ambisonics_head_tracking_rotation_matches_world_source_motion_and_early_reflections" {
+    // Turning listener head +90 deg left (`from_listener_ypr(+pi/2, 0, 0)`) must make a Front source
+    // appear directly on the Right ear (matching encoding a Right source directly)!
+    let frames = 128u64
+    let tone = Vec.filled<f32>(frames, 0.0f32)
+    for i in 0u64..frames {
+        tone[i] = pe_math.libm_sin_f32(pe_math.TAU_F32 * 2200.0f32 * i.to_f32() / 48000.0f32)
+    }
+    let buf_rot = AmbisonicBuffer.new(.Second, frames)
+    encode_source_soa(mut buf_rot, tone.view_of(), [1.0f32, 0.0f32, 0.0f32], 1.0f32)
+    let head_rot = AmbisonicRotator.from_listener_ypr(.Second, pe_math.FRAC_PI_2_F32, 0.0f32, 0.0f32)
+    rotate_soundfield(mut buf_rot, head_rot)
+
+    let buf_right = AmbisonicBuffer.new(.Second, frames)
+    encode_source_soa(mut buf_right, tone.view_of(), [0.0f32, -1.0f32, 0.0f32], 1.0f32)
+
+    let dec1 = AmbisonicBinauralDecoder.new(.Second, .DualBand)
+    let l1 = Vec.filled<f32>(frames, 0.0f32)
+    let r1 = Vec.filled<f32>(frames, 0.0f32)
+    dec1.decode_block(buf_rot, mut l1.view_of_mut(), mut r1.view_of_mut())
+
+    let dec2 = AmbisonicBinauralDecoder.new(.Second, .DualBand)
+    let l2 = Vec.filled<f32>(frames, 0.0f32)
+    let r2 = Vec.filled<f32>(frames, 0.0f32)
+    dec2.decode_block(buf_right, mut l2.view_of_mut(), mut r2.view_of_mut())
+
+    for i in 0u64..frames {
+        assert std.f32.abs(l1[i] - l2[i]) < 1.0e-5f32
+        assert std.f32.abs(r1[i] - r2[i]) < 1.0e-5f32
+    }
+    assert rms_energy(r1.view_of()) > rms_energy(l1.view_of())
+
+    // End-to-end integration: Raytraced Early Reflections -> SOA Ambisonic buffer -> Head Rotation -> Binaural!
+    let sc = pe_audio.AcousticScene.new()
+    let m_conc = sc.material_index(.Concrete)
+    let _ = sc.add_room_box([-6.0f32, 0.0f32, -5.0f32], [6.0f32, 5.0f32, 5.0f32], m_conc, m_conc, [m_conc, m_conc, m_conc, m_conc])
+    let bvh = sc.build_bvh()
+    let probe = pe_audio.trace_acoustic_probe(bvh, [2.0f32, 1.8f32, -2.0f32], [0.0f32, 1.7f32, 0.0f32], pe_audio.AcousticProbeConfig.default())
+    assert probe.early_taps.len() >= 4u64
+
+    let er = AmbisonicEarlyReflectionRenderer.new(0.5f32, 48000.0f32)
+    let ambi = AmbisonicBuffer.new(.Second, frames)
+    let total_energy = 0.0f32
+    for blk in 0u64..16u64 {
+        ambi.clear()
+        let src_blk = if blk == 0u64 { tone.view_of() } else { Vec.filled<f32>(frames, 0.0f32).view_of() }
+        er.process_into_ambisonics(src_blk, probe, [0.0f32, 0.0f32, -1.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], mut ambi)
+        rotate_soundfield(mut ambi, head_rot)
+        dec1.decode_block(ambi, mut l1.view_of_mut(), mut r1.view_of_mut())
+        if blk >= 2u64 {
+            // Early reflections arrive on later blocks after dry burst stops!
+            total_energy += rms_energy(l1.view_of()) + rms_energy(r1.view_of())
+        }
+    }
+    assert total_energy > 0.01f32
+}
+
+test "ambisonics_foa_soa_block_perf_benchmark" {
+    // Benchmark FOA (4-ch) and SOA (9-ch) full encode + Wigner-D rotate + Dual-Band decode per 128-sample 48 kHz block
+    let frames = 128u64
+    let mono = Vec.filled<f32>(frames, 0.0f32)
+    for i in 0u64..frames { mono[i] = pe_math.libm_sin_f32(i.to_f32() * 0.17f32) * 0.5f32 }
+
+    let iters = 200u64
+    // FOA: encode + rotate + binaural decode + 5.1 decode
+    let foa_buf = AmbisonicBuffer.new(.First, frames)
+    let foa_rot = AmbisonicRotator.from_ypr(.First, 0.6f32, -0.2f32, 0.1f32)
+    let foa_bin = AmbisonicBinauralDecoder.new(.First, .DualBand)
+    let foa_51 = AmbisonicSpeakerDecoder.new(.First, .Surround51, .DualBand, 48000.0f32)
+    let out_l = Vec.filled<f32>(frames, 0.0f32)
+    let out_r = Vec.filled<f32>(frames, 0.0f32)
+    let out_51 = Vec.filled<f32>(frames * 6u64, 0.0f32)
+
+    let t0 = std.perf.now_ns()
+    for _ in 0u64..iters {
+        foa_buf.clear()
+        encode_source_foa(mut foa_buf, mono.view_of(), [0.7f32, 0.5f32, 0.5099f32], 1.0f32)
+        rotate_soundfield(mut foa_buf, foa_rot)
+        foa_bin.decode_block(foa_buf, mut out_l.view_of_mut(), mut out_r.view_of_mut())
+    }
+    let foa_bin_ns = (std.perf.now_ns() - t0) / iters
+
+    let t1 = std.perf.now_ns()
+    for _ in 0u64..iters {
+        foa_buf.clear()
+        encode_source_foa(mut foa_buf, mono.view_of(), [0.7f32, 0.5f32, 0.5099f32], 1.0f32)
+        rotate_soundfield(mut foa_buf, foa_rot)
+        foa_51.decode_block(foa_buf, mut out_51.view_of_mut())
+    }
+    let foa_51_ns = (std.perf.now_ns() - t1) / iters
+
+    // SOA: encode + rotate + binaural decode + 7.1 decode
+    let soa_buf = AmbisonicBuffer.new(.Second, frames)
+    let soa_rot = AmbisonicRotator.from_ypr(.Second, 0.6f32, -0.2f32, 0.1f32)
+    let soa_bin = AmbisonicBinauralDecoder.new(.Second, .DualBand)
+    let soa_71 = AmbisonicSpeakerDecoder.new(.Second, .Surround71, .DualBand, 48000.0f32)
+    let out_71 = Vec.filled<f32>(frames * 8u64, 0.0f32)
+
+    let t2 = std.perf.now_ns()
+    for _ in 0u64..iters {
+        soa_buf.clear()
+        encode_source_soa(mut soa_buf, mono.view_of(), [0.7f32, 0.5f32, 0.5099f32], 1.0f32)
+        rotate_soundfield(mut soa_buf, soa_rot)
+        soa_bin.decode_block(soa_buf, mut out_l.view_of_mut(), mut out_r.view_of_mut())
+    }
+    let soa_bin_ns = (std.perf.now_ns() - t2) / iters
+
+    let t3 = std.perf.now_ns()
+    for _ in 0u64..iters {
+        soa_buf.clear()
+        encode_source_soa(mut soa_buf, mono.view_of(), [0.7f32, 0.5f32, 0.5099f32], 1.0f32)
+        rotate_soundfield(mut soa_buf, soa_rot)
+        soa_71.decode_block(soa_buf, mut out_71.view_of_mut())
+    }
+    let soa_71_ns = (std.perf.now_ns() - t3) / iters
+
+    // Real-time budget for 128 samples @ 48 kHz is 2,666 us; verify fast execution, zero heap allocs, and non-zero output
+    let alloc_before = std.perf.heap_allocs()
+    soa_buf.clear()
+    encode_source_soa(mut soa_buf, mono.view_of(), [0.7f32, 0.5f32, 0.5099f32], 1.0f32)
+    rotate_soundfield(mut soa_buf, soa_rot)
+    soa_bin.decode_block(soa_buf, mut out_l.view_of_mut(), mut out_r.view_of_mut())
+    soa_71.decode_block(soa_buf, mut out_71.view_of_mut())
+    assert std.perf.heap_allocs() - alloc_before == 0u64
+
+    assert foa_bin_ns < 5_000_000u64 && soa_bin_ns < 5_000_000u64
+    assert foa_51_ns < 5_000_000u64 && soa_71_ns < 5_000_000u64
+    assert rms_energy(out_l.view_of()) > 0.01f32 && rms_energy(out_71.view_of()) > 0.01f32
+}
