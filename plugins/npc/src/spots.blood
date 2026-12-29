@@ -833,6 +833,106 @@ pub fn SpotsQuery.from_json_str(text: str) -> SpotsQuery fails { NpcError } {
     SpotsQuery.from_json(parse_json_str(text)?)?
 }
 
+/// Returns the canonical generator kind name for an EQS 2.0 `SpotsQuery`.
+@deterministic
+pub fn Generator.kind_name(g: Generator) -> str {
+    match g {
+        .NavRing { .. } => "navRing"
+        .NavGrid { .. } => "navGrid"
+        .Spots { .. } => "spots"
+        .Actors { .. } => "actors"
+        .Donut { .. } => "donut"
+        .Cone { .. } => "cone"
+        .PathingGrid { .. } => "pathingGrid"
+    }
+}
+
+/// Returns the canonical criterion kind name for an EQS 2.0 `Criterion`.
+@deterministic
+pub fn Criterion.kind_name(c: Criterion) -> str {
+    match c {
+        .Reachable { .. } => "reachable"
+        .PathCost { .. } => "pathCost"
+        .CoverFrom { .. } => "coverFrom"
+        .LineOfSight { .. } => "lineOfSight"
+        .Exposure { .. } => "exposure"
+        .Distance { .. } => "distance"
+        .Facing { .. } => "facing"
+        .Spacing { .. } => "spacing"
+        .Density { .. } => "density"
+        .LineOfSightCone { .. } => "lineOfSightCone"
+        .CoverQuality { .. } => "coverQuality"
+        .FlankAngle { .. } => "flankAngle"
+        .PathCostNormalized { .. } => "pathCostNormalized"
+    }
+}
+
+/// Canonical inspection summary JSON for a validated EQS 2.0 `SpotsQuery` template.
+pub fn SpotsQuery.describe_json(q: SpotsQuery, id: str, raw_json: str) -> str {
+    let ckinds = Vec.with_capacity<str>(q.criteria.len())
+    for i in 0u64..q.criteria.len() { ckinds.push(q.criteria[i].kind_name()) }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"criteriaCount\":"); out.push_u64(q.criteria.len())
+    out.push_str(",\"criteriaKinds\":"); push_json_str_vec(mut out, ckinds.view_of())
+    out.push_str(",\"digest\":"); push_json_str(mut out, pe_codec.digest_str(raw_json))
+    out.push_str(",\"eyeHeight\":"); push_json_f32(mut out, q.eye_height)
+    out.push_str(",\"generator\":"); push_json_str(mut out, q.from.kind_name())
+    out.push_str(",\"id\":"); push_json_str(mut out, id)
+    out.push_str(",\"includeRejected\":"); out.push_str(if q.include_rejected { "true" } else { "false" })
+    out.push_str(",\"limit\":"); out.push_u64(q.limit)
+    out.push_str(",\"maxCandidates\":"); out.push_u64(q.max_candidates)
+    out.push_str(",\"navBudget\":"); out.push_u64(q.nav_budget)
+    out.push_str(",\"navProfile\":"); push_json_str(mut out, q.nav_profile)
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Merges a JSON object of runtime overrides onto a named EQS 2.0 `SpotsQuery` template
+/// (when `"template": "<id>"` is provided) and validates the resulting `SpotsQuery`.
+pub fn resolve_spots_query_with_templates(
+    v: std.json.Value,
+    templates_json: pe_codec.SortedMap<str>,
+) -> SpotsQuery fails { NpcError } {
+    if json_get_field(v, "template") is .Some(.Str { value: tname }) {
+        let .Some(raw_tpl) = templates_json.get_view(tname) else {
+            fail npc_err("unknown EQS template '${tname}' in play.npc.eqsTemplates")
+        }
+        let tpl_val = parse_json_str(raw_tpl.to_owned())?
+        let .Object { keys: tk, values: tv } = tpl_val else {
+            fail npc_err("EQS template '${tname}' must be a JSON object")
+        }
+        let .Object { keys: ok, values: ov } = v else {
+            fail npc_err("spots query expects object")
+        }
+        let mk = Vec.with_capacity<str>(tk.len() + ok.len())
+        let mv = Vec.with_capacity<std.json.Value>(tk.len() + ok.len())
+        for i in 0u64..tk.len() {
+            let k = tk[i]
+            let overridden = false
+            for j in 0u64..ok.len() {
+                if ok[j] == k { overridden = true; break }
+            }
+            if !overridden {
+                mk.push(k.clone())
+                mv.push(tv[i].clone())
+            }
+        }
+        for j in 0u64..ok.len() {
+            let k = ok[j]
+            if k == "template" { continue }
+            mk.push(k.clone())
+            mv.push(ov[j].clone())
+        }
+        let merged = std.json.Value.Object { keys: move mk.items, values: move mv.items }
+        let q = SpotsQuery.from_json(merged)?
+        q.validate()?
+        return q
+    }
+    let q = SpotsQuery.from_json(v)?
+    q.validate()?
+    q
+}
+
 @derive(Eq, Show)
 pub struct CriterionScore {
     pub name: str

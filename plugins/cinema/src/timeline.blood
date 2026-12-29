@@ -840,15 +840,17 @@ pub fn Shot.validate(s: Shot, seq: Sequence, scene: CinemaScene, recording: bool
         }
     }
     if s.framing is .Some(fit) { fit.check()? }
+    if s.rig is .Some(r) { r.validate(s.range)? }
     let bs = s.binds()
     for i in 0u64..bs.len() {
         if !pe_plugin.valid_id(bs[i]) { fail cin_err("invalid binding ${bs[i]}") }
     }
-    if recording && s.camera is .None && !s.tracks.contains("eye") {
-        fail cin_err("provide an eye track or camera")
+    let has_rig = s.rig is .Some(_)
+    if recording && s.camera is .None && !has_rig && !s.tracks.contains("eye") {
+        fail cin_err("provide an eye track, rig or camera")
     }
-    if recording && s.camera is .None && s.look_at is .None && !s.tracks.contains("target") && !s.tracks.contains("rotation") {
-        fail cin_err("provide a target, lookAt binding, rotation or camera")
+    if recording && s.camera is .None && !has_rig && s.look_at is .None && !s.tracks.contains("target") && !s.tracks.contains("rotation") {
+        fail cin_err("provide a target, lookAt binding, rotation, rig or camera")
     }
     if s.tracks.contains("rotation") && (s.tracks.contains("target") || s.look_at is .Some(_)) {
         fail cin_err("rotation and look-at would both control orientation")
@@ -1242,7 +1244,7 @@ pub fn Shot.from_json(v: std.json.Value) -> Shot fails { CinemaError } {
     check_unknown_fields(v, [
         "id", "range", "camera", "grade", "follow", "lookAt", "focusOn", "focusFrom",
         "dampingFrames", "stabilization", "local", "startTick", "speed", "muteEvents",
-        "dissolve", "tracks", "actors", "lights", "params", "framing",
+        "dissolve", "tracks", "actors", "lights", "params", "framing", "rig",
     ], "shot")?
     let id = jread_req_str(v, "id", "shot")?
     if !jhas(v, "range") { fail cin_err("shot missing range") }
@@ -1258,6 +1260,10 @@ pub fn Shot.from_json(v: std.json.Value) -> Shot fails { CinemaError } {
     let framing: Option<FramingFit> = match jget(v, "framing") {
         .None | .Some(.Null) => .None
         .Some(fv) => .Some(FramingFit.from_json(fv)?)
+    }
+    let rig: Option<ShotRigSpec> = match jget(v, "rig") {
+        .None | .Some(.Null) => .None
+        .Some(rv) => .Some(ShotRigSpec.from_json(rv)?)
     }
     let tracks = match jget(v, "tracks") {
         .Some(tv) => parse_track_map(tv, "shot.tracks")?
@@ -1308,7 +1314,7 @@ pub fn Shot.from_json(v: std.json.Value) -> Shot fails { CinemaError } {
         speed: jread_f64(v, "speed", 1.0, "shot")?
         mute_events: jread_bool(v, "muteEvents", false, "shot")?
         dissolve: jread_u32(v, "dissolve", 0u32, "shot")?
-        tracks: move tracks, actors: move actors, lights: move lights, params: move params, framing
+        tracks: move tracks, actors: move actors, lights: move lights, params: move params, framing, rig
     }
 }
 
@@ -1500,6 +1506,7 @@ pub fn Sequence.to_json(seq: Sequence) -> std.json.Value {
             so.put("actors", ao.build())
         }
         if s.framing is .Some(fr) { so.put("framing", fr.to_json()) }
+        if s.rig is .Some(rg) { so.put("rig", rg.to_json()) }
         sh.push(so.build())
     }
     o.put("shots", jlist(move sh))

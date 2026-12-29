@@ -84,6 +84,34 @@ pub struct NpcPluginConfigMeta {
     pub probe_every: u32
 }
 
+/// Canonical `@component` metadata anchor for Hierarchical StateTree (`UE6-T3-B`, < 32 B).
+@derive(Copy, Eq, Show, std.Component)
+pub struct NpcStateTreeMeta {
+    pub enabled: bool
+    pub max_depth: u32
+    pub max_nodes: u32
+    pub trace_transitions: bool
+}
+
+/// Canonical `@component` & `@world_coord` metadata anchor for SmartObject (`UE6-T3-B`, < 64 B).
+@derive(Copy, Eq, Show, std.Component, std.WorldCoord)
+pub struct NpcSmartObjectMeta {
+    pub position: std.WorldPos
+    pub enabled: bool
+    pub slot_count: u32
+    pub default_lease_ticks: u32
+}
+
+/// Canonical `@component` metadata anchor for EQS 2.0 template queries (`UE6-T3-B`, < 32 B).
+@derive(Copy, Eq, Show, std.Component)
+pub struct NpcEqsTemplateMeta {
+    pub limit: u32
+    pub max_candidates: u32
+    pub nav_budget: u32
+    pub eye_height: f32
+    pub include_rejected: bool
+}
+
 // ============================================================================
 // Core NPC Schema DTOs (`crates/world/src/npc.rs`)
 // ============================================================================
@@ -184,6 +212,7 @@ pub struct Agent {
     pub team: Option<str>
     pub phase: Option<u32>
     pub policy: Option<str>
+    pub state_tree: Option<str> = .None
 }
 
 pub fn Agent.new(profile: str) -> Agent {
@@ -193,18 +222,21 @@ pub fn Agent.new(profile: str) -> Agent {
         team: .None
         phase: .None
         policy: .None
+        state_tree: .None
     }
 }
 
 pub fn Agent.clone_agent(a: Agent) -> Agent {
     let tm: Option<str> = match a.team { .Some(s) => .Some(s.clone()), .None => .None }
     let pl: Option<str> = match a.policy { .Some(s) => .Some(s.clone()), .None => .None }
+    let st: Option<str> = match a.state_tree { .Some(s) => .Some(s.clone()), .None => .None }
     Agent {
         profile: a.profile.clone()
         targets: clone_str_vec(a.targets.view_of())
         team: move tm
         phase: a.phase
         policy: move pl
+        state_tree: move st
     }
 }
 
@@ -215,6 +247,7 @@ pub fn Agent.from_json(v: std.json.Value) -> Agent fails { NpcError } {
     let team: Option<str> = .None
     let phase: Option<u32> = .None
     let policy: Option<str> = .None
+    let state_tree: Option<str> = .None
     for i in 0u64..keys.len() {
         let k = keys[i]
         let val = values[i]
@@ -226,10 +259,12 @@ pub fn Agent.from_json(v: std.json.Value) -> Agent fails { NpcError } {
             match val { .Null => { phase = .None }, _ => { phase = .Some(json_as_u32(val, k)?) } }
         } else if k == "policy" {
             match val { .Null => { policy = .None }, _ => { policy = .Some(json_as_str(val, k)?) } }
+        } else if k == "stateTree" {
+            match val { .Null => { state_tree = .None }, _ => { state_tree = .Some(json_as_str(val, k)?) } }
         } else { fail npc_err("unknown npc agent field '${k}'") }
     }
     let .Some(profile) = prof_opt else { fail npc_err("npc agent missing profile") }
-    Agent { profile, targets: move targets, team: move team, phase, policy: move policy }
+    Agent { profile, targets: move targets, team: move team, phase, policy: move policy, state_tree: move state_tree }
 }
 
 @derive(Copy, Eq, Show)
@@ -433,7 +468,7 @@ pub fn FactSpec.from_json(v: std.json.Value) -> FactSpec fails { NpcError } {
     FactSpec { kind, ttl, share }
 }
 
-/// Complete `play.npc` configuration (`crates/world/src/npc.rs::Config`).
+/// Complete `play.npc` configuration (`crates/world/src/npc.rs::Config` + UE6-T3-B extensions).
 pub struct NpcConfig {
     pub profiles: pe_codec.SortedMap<Profile>
     pub agents: pe_codec.SortedMap<Agent>
@@ -445,6 +480,11 @@ pub struct NpcConfig {
     pub trace_depth: u64
     pub policies: pe_codec.SortedMap<Policy>
     pub spots: pe_codec.SortedMap<SpotSpec>
+    pub state_trees: pe_codec.SortedMap<StateTree>
+    pub state_trees_json: pe_codec.SortedMap<str>
+    pub smart_objects: pe_codec.SortedMap<SmartObjectDef>
+    pub smart_objects_json: pe_codec.SortedMap<str>
+    pub eqs_templates_json: pe_codec.SortedMap<str>
 }
 
 pub fn NpcConfig.default() -> NpcConfig {
@@ -459,6 +499,11 @@ pub fn NpcConfig.default() -> NpcConfig {
         trace_depth: 4u64
         policies: pe_codec.SortedMap.new<Policy>()
         spots: pe_codec.SortedMap.new<SpotSpec>()
+        state_trees: pe_codec.SortedMap.new<StateTree>()
+        state_trees_json: pe_codec.SortedMap.new<str>()
+        smart_objects: pe_codec.SortedMap.new<SmartObjectDef>()
+        smart_objects_json: pe_codec.SortedMap.new<str>()
+        eqs_templates_json: pe_codec.SortedMap.new<str>()
     }
 }
 
@@ -507,10 +552,43 @@ pub fn NpcConfig.clone_config(c: NpcConfig) -> NpcConfig {
             let _ = spots.insert(k.to_owned(), v.clone_spec())
         }
     }
+    let state_trees = pe_codec.SortedMap.with_capacity<StateTree>(c.state_trees.len())
+    for i in 0u64..c.state_trees.len() {
+        if c.state_trees.key_at(i) is .Some(k) && c.state_trees.val_at_view(i) is .Some(v) {
+            let _ = state_trees.insert(k.to_owned(), v.clone_tree())
+        }
+    }
+    let state_trees_json = pe_codec.SortedMap.with_capacity<str>(c.state_trees_json.len())
+    for i in 0u64..c.state_trees_json.len() {
+        if c.state_trees_json.key_at(i) is .Some(k) && c.state_trees_json.val_at_view(i) is .Some(v) {
+            let _ = state_trees_json.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    let smart_objects = pe_codec.SortedMap.with_capacity<SmartObjectDef>(c.smart_objects.len())
+    for i in 0u64..c.smart_objects.len() {
+        if c.smart_objects.key_at(i) is .Some(k) && c.smart_objects.val_at_view(i) is .Some(v) {
+            let _ = smart_objects.insert(k.to_owned(), v.clone_obj())
+        }
+    }
+    let smart_objects_json = pe_codec.SortedMap.with_capacity<str>(c.smart_objects_json.len())
+    for i in 0u64..c.smart_objects_json.len() {
+        if c.smart_objects_json.key_at(i) is .Some(k) && c.smart_objects_json.val_at_view(i) is .Some(v) {
+            let _ = smart_objects_json.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    let eqs_templates_json = pe_codec.SortedMap.with_capacity<str>(c.eqs_templates_json.len())
+    for i in 0u64..c.eqs_templates_json.len() {
+        if c.eqs_templates_json.key_at(i) is .Some(k) && c.eqs_templates_json.val_at_view(i) is .Some(v) {
+            let _ = eqs_templates_json.insert(k.to_owned(), v.to_owned())
+        }
+    }
     NpcConfig {
         profiles: move profiles, agents: move agents, targets: move targets, facts: move facts,
         ambient: c.ambient, lights: move lights, sun: c.sun, trace_depth: c.trace_depth,
         policies: move policies, spots: move spots,
+        state_trees: move state_trees, state_trees_json: move state_trees_json,
+        smart_objects: move smart_objects, smart_objects_json: move smart_objects_json,
+        eqs_templates_json: move eqs_templates_json,
     }
 }
 
@@ -547,6 +625,33 @@ pub fn NpcConfig.from_json(v: std.json.Value) -> NpcConfig fails { NpcError } {
         } else if k == "spots" {
             let .Object { keys: sk, values: sv } = val else { fail npc_err("npc.spots expects object") }
             for j in 0u64..sk.len() { let _ = cfg.spots.insert(sk[j].clone(), SpotSpec.from_json(sv[j])?) }
+        } else if k == "stateTrees" {
+            let .Object { keys: stk, values: stv } = val else { fail npc_err("npc.stateTrees expects object") }
+            for j in 0u64..stk.len() {
+                let tid = stk[j].clone()
+                let tree = StateTree.from_json(stv[j])?
+                if (json_get_field(stv[j], "id") is .None) && (json_get_field(stv[j], "name") is .None) {
+                    tree.id = tid.clone()
+                }
+                let _ = cfg.state_trees.insert(tid.clone(), move tree)
+                let _ = cfg.state_trees_json.insert(tid, std.json.Value.encode(stv[j]))
+            }
+        } else if k == "smartObjects" {
+            let .Object { keys: sok, values: sov } = val else { fail npc_err("npc.smartObjects expects object") }
+            for j in 0u64..sok.len() {
+                let oid = sok[j].clone()
+                let so = SmartObjectDef.from_json_with_default_id(sov[j], .Some(oid.clone()))?
+                let _ = cfg.smart_objects.insert(oid.clone(), move so)
+                let _ = cfg.smart_objects_json.insert(oid, std.json.Value.encode(sov[j]))
+            }
+        } else if k == "eqsTemplates" {
+            let .Object { keys: ek, values: ev } = val else { fail npc_err("npc.eqsTemplates expects object") }
+            for j in 0u64..ek.len() {
+                let qid = ek[j].clone()
+                let sq = SpotsQuery.from_json(ev[j])?
+                sq.validate()?
+                let _ = cfg.eqs_templates_json.insert(qid, std.json.Value.encode(ev[j]))
+            }
         } else {
             fail npc_err("unknown play.npc field '${k}'")
         }
@@ -560,7 +665,10 @@ pub fn NpcConfig.from_json(v: std.json.Value) -> NpcConfig fails { NpcError } {
 
 @deterministic
 pub fn validate_config(config: NpcConfig) fails { NpcError } {
-    let needs_profile = !config.agents.is_empty() || (config.policies.is_empty() && config.spots.is_empty())
+    let needs_profile = !config.agents.is_empty()
+        || (config.policies.is_empty() && config.spots.is_empty()
+            && config.state_trees.is_empty() && config.smart_objects.is_empty()
+            && config.eqs_templates_json.is_empty())
     if (needs_profile && config.profiles.is_empty()) || !f32_in_range(config.ambient, 0.0f32, 100000.0f32) {
         fail npc_err("NPC config requires at least one profile when agents are present and ambient exposure 0–100000")
     }
@@ -578,6 +686,12 @@ pub fn validate_config(config: NpcConfig) fails { NpcError } {
     for i in 0u64..pok.len() { if !valid_npc_name(pok[i]) { fail npc_err("Invalid NPC identifier") } }
     let sk = config.spots.keys_view()
     for i in 0u64..sk.len() { if !valid_npc_name(sk[i]) { fail npc_err("Invalid NPC identifier") } }
+    let stk = config.state_trees.keys_view()
+    for i in 0u64..stk.len() { if !valid_npc_name(stk[i]) { fail npc_err("Invalid NPC identifier") } }
+    let sok = config.smart_objects.keys_view()
+    for i in 0u64..sok.len() { if !valid_npc_name(sok[i]) { fail npc_err("Invalid NPC identifier") } }
+    let ek = config.eqs_templates_json.keys_view()
+    for i in 0u64..ek.len() { if !valid_npc_name(ek[i]) { fail npc_err("Invalid NPC identifier") } }
 
     for i in 0u64..config.policies.len() {
         if config.policies.key_at(i) is .Some(k) && config.policies.val_at_view(i) is .Some(pol) {
@@ -587,6 +701,16 @@ pub fn validate_config(config: NpcConfig) fails { NpcError } {
     for i in 0u64..config.spots.len() {
         if config.spots.key_at(i) is .Some(k) && config.spots.val_at_view(i) is .Some(sp) {
             sp.validate(k.to_owned())?
+        }
+    }
+    for i in 0u64..config.eqs_templates_json.len() {
+        if config.eqs_templates_json.key_at(i) is .Some(k) && config.eqs_templates_json.val_at_view(i) is .Some(raw) {
+            let sq = SpotsQuery.from_json_str(raw.to_owned()) catch {
+                NpcError { message } => fail npc_err("npc.eqsTemplates.${k}: ${message}")
+            }
+            sq.validate() catch {
+                NpcError { message } => fail npc_err("npc.eqsTemplates.${k}: ${message}")
+            }
         }
     }
     for i in 0u64..config.profiles.len() {
@@ -623,6 +747,11 @@ pub fn validate_config(config: NpcConfig) fails { NpcError } {
             if a.policy is .Some(pol) {
                 if !config.policies.contains(pol) {
                     fail npc_err("npc.agents.${k}: unknown policy ${pol}")
+                }
+            }
+            if a.state_tree is .Some(st) {
+                if !config.state_trees.contains(st) {
+                    fail npc_err("npc.agents.${k}: unknown stateTree ${st}")
                 }
             }
         }
@@ -769,6 +898,38 @@ pub fn validate_project_entities(
                 }
             }
         }
+        if e.state_tree_json is .Some(raw_st) {
+            if (e.parent is .Some(_)) || !actors.contains(e.id) {
+                fail npc_err("StateTree.${e.id}: requires a Driver or Body on a scene root")
+            }
+            let stv = parse_json_str(raw_st)?
+            if json_get_field(stv, "root") is .Some(_) {
+                let _ = StateTree.from_json(stv) catch {
+                    NpcError { message } => fail npc_err("StateTree.${e.id}: ${message}")
+                }
+            } else if json_get_field(stv, "tree") is .Some(tv) {
+                let tid = json_as_str(tv, "tree")?
+                let .Some(cfg) = config else {
+                    fail npc_err("StateTree.${e.id}: unknown stateTree ${tid} in play.npc.stateTrees")
+                }
+                if !cfg.state_trees.contains(tid) {
+                    fail npc_err("StateTree.${e.id}: unknown stateTree ${tid} in play.npc.stateTrees")
+                }
+            } else {
+                fail npc_err("StateTree.${e.id}: supply either tree name or inline root stateTree")
+            }
+        }
+        if e.smart_object_json is .Some(raw_so) {
+            let sov = parse_json_str(raw_so)?
+            let so = SmartObjectDef.from_json_with_default_id(sov, .Some(e.id.clone())) catch {
+                NpcError { message } => fail npc_err("SmartObject.${e.id}: ${message}")
+            }
+            if config is .Some(cfg) {
+                if cfg.smart_objects.contains(so.id) {
+                    fail npc_err("SmartObject.${e.id}: duplicate smartObject ID ${so.id}")
+                }
+            }
+        }
     }
 }
 
@@ -889,7 +1050,11 @@ pub fn NpcPlan.compile(
     weather: NpcWeather,
 ) -> Option<NpcPlan> {
     let has_entity_npc = for i in 0u64..entities.len() {
-        if (entities[i].policy_json is .Some(_)) || (entities[i].spot_json is .Some(_)) {
+        if (entities[i].policy_json is .Some(_))
+            || (entities[i].spot_json is .Some(_))
+            || (entities[i].state_tree_json is .Some(_))
+            || (entities[i].smart_object_json is .Some(_))
+        {
             break true
         }
     } else { false }
@@ -946,6 +1111,7 @@ pub fn NpcPlan.compile(
             if (ag.team is .None) && (binding.team is .Some(tm)) { ag.team = .Some(tm.clone()) }
             if (ag.phase is .None) && (binding.phase is .Some(ph)) { ag.phase = .Some(ph) }
             if (ag.policy is .None) && (binding.policy is .Some(pl)) { ag.policy = .Some(pl.clone()) }
+            if (ag.state_tree is .None) && (binding.state_tree is .Some(st)) { ag.state_tree = .Some(st.clone()) }
             let _ = config.agents.insert(e.id.clone(), move ag)
         } else {
             let prof_name = match binding.profile {
@@ -963,6 +1129,7 @@ pub fn NpcPlan.compile(
                 team: match binding.team { .Some(s) => .Some(s.clone()), .None => .None }
                 phase: binding.phase
                 policy: match binding.policy { .Some(s) => .Some(s.clone()), .None => .None }
+                state_tree: match binding.state_tree { .Some(s) => .Some(s.clone()), .None => .None }
             })
         }
         if resolved is .Some((pol_name, pol)) {

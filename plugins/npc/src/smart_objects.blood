@@ -437,6 +437,11 @@ pub fn SmartObjectDef.clone_obj(o: SmartObjectDef) -> SmartObjectDef {
 }
 
 pub fn SmartObjectDef.from_json(v: std.json.Value) -> SmartObjectDef fails { NpcError } {
+    SmartObjectDef.from_json_with_default_id(v, .None)?
+}
+
+/// Parses a `SmartObjectDef`, optionally defaulting `id` from the enclosing map key or entity ID.
+pub fn SmartObjectDef.from_json_with_default_id(v: std.json.Value, default_id: Option<str>) -> SmartObjectDef fails { NpcError } {
     let .Object { keys, values } = v else { fail npc_err("smartObject expects object") }
     let id_opt: Option<str> = .None
     let o = SmartObjectDef.new("so", [0.0f32, 0.0f32, 0.0f32])
@@ -458,7 +463,13 @@ pub fn SmartObjectDef.from_json(v: std.json.Value) -> SmartObjectDef fails { Npc
         }
         else { fail npc_err("unknown smartObject field '${k}'") }
     }
-    let .Some(id) = id_opt else { fail npc_err("smartObject missing id") }
+    let id = match id_opt {
+        .Some(s) => s
+        .None => match default_id {
+            .Some(d) => d.clone()
+            .None => fail npc_err("smartObject missing id")
+        }
+    }
     if !valid_npc_name(id) { fail npc_err("invalid smartObject id '${id}'") }
     if !coordinate_valid(o.position) { fail npc_err("smartObject '${id}' position outside ±100 km") }
     // Ensure unique slot IDs within object
@@ -471,6 +482,61 @@ pub fn SmartObjectDef.from_json(v: std.json.Value) -> SmartObjectDef fails { Npc
     }
     o.id = id
     o
+}
+
+/// Canonical BLAKE3 fingerprint of a `SmartObjectDef` for authoring inspection & change detection.
+@deterministic
+pub fn SmartObjectDef.fingerprint(o: SmartObjectDef) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("npc.smartObject.v1:")
+    h.update_str(o.id)
+    for a in 0u64..3u64 { h.update_u32_le(std.f32.to_bits(canon_f32(o.position[a]))) }
+    for a in 0u64..4u64 { h.update_u32_le(std.f32.to_bits(canon_f32(o.rotation[a]))) }
+    h.update_u32_le(if o.enabled { 1u32 } else { 0u32 })
+    h.update_u64_le(o.tags.len())
+    for i in 0u64..o.tags.len() { h.update_str(o.tags[i]) }
+    h.update_u64_le(o.slots.len())
+    for i in 0u64..o.slots.len() {
+        let sl = o.slots[i]
+        h.update_str(sl.id)
+        h.update_str(sl.role)
+        h.update_u32_le(sl.capacity)
+        h.update_u32_le(sl.default_lease_ticks)
+        h.update_u32_le(sl.cooldown_ticks)
+        h.update_str(sl.anim.clip)
+    }
+    h.finish_hex()
+}
+
+/// Canonical authoring inspection summary JSON for a `SmartObjectDef`.
+pub fn SmartObjectDef.describe_json(o: SmartObjectDef, source: str = "config") -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"digest\":"); push_json_str(mut out, o.fingerprint())
+    out.push_str(",\"enabled\":"); out.push_str(if o.enabled { "true" } else { "false" })
+    out.push_str(",\"id\":"); push_json_str(mut out, o.id)
+    out.push_str(",\"position\":"); push_json_vec3(mut out, o.position)
+    out.push_str(",\"slotCount\":"); out.push_u64(o.slots.len())
+    out.push_str(",\"slots\":[")
+    for i in 0u64..o.slots.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let sl = o.slots[i]
+        out.push_str("{\"allowPreempt\":"); out.push_str(if sl.allow_preempt { "true" } else { "false" })
+        out.push_str(",\"animClip\":"); push_json_str(mut out, sl.anim.clip)
+        out.push_str(",\"capacity\":"); out.push_u64(sl.capacity.to_u64())
+        out.push_str(",\"cooldownTicks\":"); out.push_u64(sl.cooldown_ticks.to_u64())
+        out.push_str(",\"defaultLeaseTicks\":"); out.push_u64(sl.default_lease_ticks.to_u64())
+        out.push_str(",\"enabled\":"); out.push_str(if sl.enabled { "true" } else { "false" })
+        out.push_str(",\"id\":"); push_json_str(mut out, sl.id)
+        out.push_str(",\"ikTargets\":"); out.push_u64(sl.anim.ik_targets.len())
+        out.push_str(",\"minPriority\":"); out.push_i64(sl.min_priority.to_i64())
+        out.push_str(",\"role\":"); push_json_str(mut out, sl.role)
+        out.push_str(",\"tags\":"); push_json_str_vec(mut out, sl.tags.view_of())
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"source\":"); push_json_str(mut out, source)
+    out.push_str(",\"tags\":"); push_json_str_vec(mut out, o.tags.view_of())
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 // ============================================================================
@@ -1471,6 +1537,25 @@ pub fn smart_release_slot(
     state.leases = pe_codec.SortedMap.from_sorted<Vec<SmartLease>>(move keep_k, move keep_v)
     if released > 0u32 { state.serial += 1u32 }
     SmartReleaseResult { released, exit_trajectories: move exits, released_keys: move rel_keys }
+}
+
+/// Read-only CoW guard checking whether any lease or cooldown expires at `tick`.
+/// Prevents calling `state.smart_state.edit()` on ticks where nothing changes (`docs/shared-state.md`).
+@deterministic
+pub fn smart_has_expiring(s: SmartObjectState, tick: u32) -> bool {
+    for i in 0u64..s.leases.len() {
+        if s.leases.val_at_view(i) is .Some(holders) {
+            for j in 0u64..holders.len() {
+                if holders[j].expires_at <= tick { return true }
+            }
+        }
+    }
+    for i in 0u64..s.cooldown_until.len() {
+        if s.cooldown_until.val_at_view(i) is .Some(until) {
+            if until <= tick { return true }
+        }
+    }
+    false
 }
 
 /// Deterministic sweep expiring all leases with `expires_at <= tick` and pruning elapsed cooldowns.

@@ -703,6 +703,8 @@ pub struct PlanSettings {
     pub backend: str
     /// The level of graphics, or nothing for the one of the project
     pub profile: str
+    /// Optional compiled `MovieRenderGraph` JSON spec (`renderGraph`).
+    pub render_graph_json: Option<str> = .None
 }
 
 pub fn PlanSettings.has(s: PlanSettings, name: str) -> bool {
@@ -872,10 +874,26 @@ pub fn PlanSettings.from_args(a: std.json.Value, seq: Sequence, preview: bool) -
     let width = jread_u32(a, "width", def_w, "settings")?
     let height = jread_u32(a, "height", def_h, "settings")?
     let path_trace_json = film_trace_args(a)?
-    let moments = if path_trace_json is .Some(_) { if seq.shutter == 0.0 { 1u32 } else { 8u32 } } else { def_t }
+    let mrg_opt: Option<MovieRenderGraph> = match jget(a, "renderGraph") {
+        .None | .Some(.Null) => .None
+        .Some(rgv) => .Some(MovieRenderGraph.from_spec_json(rgv)?)
+    }
+    let mrg_sched_opt: Option<MrgSchedule> = match mrg_opt {
+        .Some(g) => .Some(g.compile_schedule()?)
+        .None => .None
+    }
+    let render_graph_json: Option<str> = match mrg_opt {
+        .Some(g) => .Some(jencode_canonical(g.to_json()))
+        .None => .None
+    }
+    let mrg_has_aov = match mrg_opt { .Some(g) => g.has_aov_export(), .None => false }
+    let def_t_eff = match mrg_sched_opt { .Some(ms) => ms.temporal_samples, .None => def_t }
+    let def_s_eff = match mrg_sched_opt { .Some(ms) => ms.spatial_samples, .None => def_s }
+    let def_warm_eff = match mrg_sched_opt { .Some(ms) => ms.warmup_frames, .None => def_warm }
+    let moments = if path_trace_json is .Some(_) { if seq.shutter == 0.0 { 1u32 } else { 8u32 } } else { def_t_eff }
     let temporal = jread_u32(a, "temporal", moments, "settings")?
-    let spatial = jread_u32(a, "spatial", def_s, "settings")?
-    let warmup = jread_u32(a, "warmup", def_warm, "settings")?
+    let spatial = jread_u32(a, "spatial", def_s_eff, "settings")?
+    let warmup = jread_u32(a, "warmup", def_warm_eff, "settings")?
     let rays = jread_u32(a, "rays", def_rays, "settings")?
     let shadows = jread_u32(a, "shadows", def_sh, "settings")?
     let tile_size = jread_u32(a, "tileSize", 128u32, "settings")?
@@ -913,14 +931,27 @@ pub fn PlanSettings.from_args(a: std.json.Value, seq: Sequence, preview: bool) -
         .None => {
             let d = Vec.new<str>()
             if preview { d.push("png") }
-            else if preset == "master" { d.push("png"); d.push("exr"); d.push("wav") }
+            else if preset == "master" || mrg_has_aov { d.push("png"); d.push("exr"); d.push("wav") }
             else { d.push("png"); d.push("wav") }
             d
         }
     }
     let passes = match jread_str_vec(a, "passes", "settings")? {
         .Some(xs) => move xs
-        .None => Vec.new<str>()
+        .None => {
+            let mp = Vec.new<str>()
+            if mrg_sched_opt is .Some(ms) {
+                let mseen = pe_codec.SortedMap.new<u8>()
+                for ai in 0u64..ms.active_aovs.len() {
+                    let pn = ms.active_aovs[ai].cinema_pass_name()
+                    if pn != "beauty" && !mseen.contains(pn) {
+                        let _ = mseen.insert(pn.clone(), 1u8)
+                        mp.push(pn)
+                    }
+                }
+            }
+            mp
+        }
     }
     let seen = pe_codec.SortedMap.new<u8>()
     let has_png = false
@@ -1039,7 +1070,7 @@ pub fn PlanSettings.from_args(a: std.json.Value, seq: Sequence, preview: bool) -
         passes: move passes, stems: move stems,
         motion_pairs: .Some(1u8), own_times: .Some(1u8), sampling_seed, preview,
         sheet: move sheet, review: move review,
-        path_trace_json, interface_json, mix_through, backend, profile
+        path_trace_json, interface_json, mix_through, backend, profile, render_graph_json
     }
 }
 
@@ -1075,10 +1106,10 @@ pub fn direct_compile_sequence(a: std.json.Value, still: bool, size: [u32; 2]) -
     let list = Vec.new<std.json.Value>()
     let has_shots = jhas(a, "shots")
     if has_shots {
-        let forbidden: [str; 8] = ["camera", "tick", "duration", "aperture", "focus", "stabilization", "nearMeters", "farMeters"]
-        for fi in 0u64..8u64 {
+        let forbidden: [str; 9] = ["camera", "tick", "duration", "aperture", "focus", "stabilization", "nearMeters", "farMeters", "rig"]
+        for fi in 0u64..9u64 {
             if jhas(a, forbidden[fi]) {
-                fail cin_err("put camera, tick, duration, aperture, focus, stabilization and clip planes inside each shot")
+                fail cin_err("put camera, rig, tick, duration, aperture, focus, stabilization and clip planes inside each shot")
             }
         }
         if jget(a, "shots") is .Some(.List { items }) {
@@ -1100,7 +1131,7 @@ pub fn direct_compile_sequence(a: std.json.Value, still: bool, size: [u32; 2]) -
         let v = list[index]
         if has_shots {
             check_unknown_fields(v, [
-                "id", "camera", "tick", "duration", "focus", "aperture", "tracks", "dissolve",
+                "id", "camera", "rig", "tick", "duration", "focus", "aperture", "tracks", "dissolve",
                 "stabilization", "nearMeters", "farMeters", "dampingFrames", "follow", "lookAt", "local", "lights",
             ], "direct.shot")?
         }
@@ -1136,8 +1167,14 @@ pub fn direct_compile_sequence(a: std.json.Value, still: bool, size: [u32; 2]) -
             }
             .None => jobj_empty()
         }
+        let has_rig = match jget(v, "rig") {
+            .Some(rv) => !rv.is_null()
+            .None => false
+        }
         match jget(v, "camera") {
-            .None | .Some(.Null) => shot.put("camera", jstr("camera"))
+            .None | .Some(.Null) => {
+                if !has_rig { shot.put("camera", jstr("camera")) }
+            }
             .Some(.Str { value }) => shot.put("camera", jstr(if value == "$$game" { "game" } else { value }))
             .Some(lens) => {
                 check_unknown_fields(lens, ["eye", "target", "fov", "roll", "nearMeters", "farMeters"], "direct.lens")?
@@ -1168,8 +1205,8 @@ pub fn direct_compile_sequence(a: std.json.Value, still: bool, size: [u32; 2]) -
                 _ => fail cin_err("use a subject ID or metres for focus")
             }
         }
-        let pass_keys: [str; 6] = ["stabilization", "dampingFrames", "follow", "lookAt", "local", "lights"]
-        for ki in 0u64..6u64 {
+        let pass_keys: [str; 7] = ["stabilization", "dampingFrames", "follow", "lookAt", "local", "lights", "rig"]
+        for ki in 0u64..7u64 {
             if jget(v, pass_keys[ki]) is .Some(pv) { shot.put(pass_keys[ki], move pv) }
         }
         shot.put("tracks", move tracks)
@@ -1764,6 +1801,9 @@ pub fn PlanSettings.to_json(s: PlanSettings) -> std.json.Value {
     if s.mix_through is .Some(m) { o.put("mixThrough", ju32(m)) }
     if !s.backend.is_empty() && s.backend != "auto" { o.put("backend", jstr(s.backend)) }
     if !s.profile.is_empty() { o.put("profile", jstr(s.profile)) }
+    if s.render_graph_json is .Some(rg) {
+        o.put("renderGraph", parse_json_str(rg) catch { _ => jnull() })
+    }
     o.build()
 }
 
@@ -1825,12 +1865,16 @@ pub fn PlanSettings.from_saved_json(v: std.json.Value) -> PlanSettings fails { C
     let mix_through: Option<u32> = if jhas(v, "mixThrough") { .Some(jread_u32(v, "mixThrough", 0u32, "plan.settings")?) } else { .None }
     let backend = jread_str(v, "backend", "auto", "plan.settings")?
     let profile = jread_str(v, "profile", "", "plan.settings")?
+    let render_graph_json: Option<str> = match jget(v, "renderGraph") {
+        .Some(rg) => if rg.is_null() { .None } else { .Some(jencode_canonical(rg)) }
+        .None => .None
+    }
     PlanSettings {
         preset, width, height, temporal, spatial, warmup, rays, shadows, tile_size,
         range, frames: move frames, selection: move selection, outputs: move outputs,
         passes: move passes, stems: move stems, motion_pairs, own_times, sampling_seed,
         preview, sheet: move sheet, review: move review, path_trace_json, interface_json, mix_through,
-        backend, profile
+        backend, profile, render_graph_json
     }
 }
 
@@ -2059,6 +2103,17 @@ pub fn PlanRecord.summary(p: PlanRecord) -> std.json.Value {
         let pto = JObj.new()
         pto.put("settings", parse_json_str(ptj) catch { _ => jnull() })
         o.put("pathTrace", pto.build())
+    }
+    if p.settings.render_graph_json is .Some(rgj) {
+        if (try parse_json_str(rgj)) is .Ok(rgv) {
+            if (try MovieRenderGraph.from_json(rgv)) is .Ok(mrg) {
+                let first_shot = if !p.sequence.shots.is_empty() { p.sequence.shots[0u64].id.clone() } else { "shot1" }
+                let mseed = match p.settings.sampling_seed { .Some(sv) => sv, .None => 0u32 }
+                if (try mrg.summary_json(first_shot, p.settings.range[0u64], p.settings.range[1u64], p.sequence.fps, mseed)) is .Ok(msum) {
+                    o.put("renderGraph", move msum)
+                }
+            }
+        }
     }
     o.build()
 }

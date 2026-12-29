@@ -427,3 +427,202 @@ test "bench_mrg_120_frame_multi_pass_plan_latency" {
     // ~25.9 us per 120-frame 7-pass 960-subframe MRG plan in --release
     assert us_per_plan > 0.0 && us_per_plan < 5_000.0
 }
+
+// ============================================================================
+// 9. E2E MovieRenderGraph Wiring (`film.plan` / `film.direct` / `film.render` / `film.schedule`)
+// ============================================================================
+
+test "e2e_mrg_film_plan_direct_render_schedule_and_parity" {
+    let plugin = CinemaAuthorPlugin {}
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut reg) catch { _ => { assert false; return } }
+    std.test.assert_eq("cinema command count stays 21", reg.len(), 21u64)
+
+    let sreg = pe_plugin.SchemaRegistry.new()
+    pe_plugin.AuthorPlugin.register_schemas(plugin, mut sreg) catch { _ => { assert false; return } }
+    std.test.assert_eq("cinema schema count stays 5", sreg.len(), 5u64)
+
+    let host = TestCinemaHost.with_sample_project()
+    let seq_tl = "{\"version\":1,\"title\":\"MRG Parity\",\"fps\":[24,1],\"aspect\":[16,9],\"shots\":[{\"id\":\"s1\",\"range\":[0,4],\"camera\":\"camera\"}]}"
+    let _ = host.call(plugin, reg, "sequence.create", "{\"sequence\":\"mrg_seq\",\"timeline\":${seq_tl}}") catch { _ => { assert false; return } }
+
+    // 1. Default non-MRG plan stays 100% bit-exact (graph=="film-v1", no renderGraph key, deterministic ID)
+    let base_a = parse_json_str(host.call(plugin, reg, "film.plan", "{\"sequence\":\"mrg_seq\",\"preset\":\"review\",\"width\":128,\"height\":72,\"temporal\":1,\"spatial\":1,\"outputs\":[\"png\"]}") catch { _ => { assert false; return } })?
+    let base_b = parse_json_str(host.call(plugin, reg, "film.plan", "{\"sequence\":\"mrg_seq\",\"preset\":\"review\",\"width\":128,\"height\":72,\"temporal\":1,\"spatial\":1,\"outputs\":[\"png\"]}") catch { _ => { assert false; return } })?
+    assert jread_str(base_a, "id", "", "ba")? == jread_str(base_b, "id", "", "bb")?
+    assert jread_str(base_a, "graph", "", "ba")? == "film-v1"
+    assert !jhas(base_a, "renderGraph")
+
+    // 2. MRG film.plan with declarative multi-pass AOVs, warmup, temporal/spatial AA, burn-in, and EXR+MP4 outputs
+    let mrg_spec = "{\"name\":\"cinema_master\",\"warmupFrames\":4,\"temporalSamples\":3,\"spatialSamples\":2,\"shutterAngleDeg\":180,\"shutterMode\":\"centered\",\"shutterProfile\":\"trapezoid\",\"aovs\":[\"beauty\",\"depth\",\"normal\",\"motion\",\"albedo\",\"cryptomatte_object_id\"],\"burnIn\":{\"enabled\":true,\"template\":\"{shot} | {tc} | F{frame} | {res} | {lens}\"},\"outputs\":[\"exr\",\"mp4\"],\"codec\":\"h264\",\"bitrateKbps\":40000}"
+    let mrg_plan_r = parse_json_str(host.call(plugin, reg, "film.plan", "{\"sequence\":\"mrg_seq\",\"width\":128,\"height\":72,\"samplingSeed\":42,\"renderGraph\":${mrg_spec}}") catch { _ => { assert false; return } })?
+    let mrg_plan_id = jread_str(mrg_plan_r, "id", "", "mp")?
+    assert mrg_plan_id != jread_str(base_a, "id", "", "ba")?
+    assert jread_u32(mrg_plan_r, "temporal", 0u32, "mp")? == 3u32
+    assert jread_u32(mrg_plan_r, "spatial", 0u32, "mp")? == 2u32
+    assert jread_u32(mrg_plan_r, "warmup", 0u32, "mp")? == 4u32
+    let passes_v = jread_str_vec(mrg_plan_r, "passes", "mp")?.unwrap_or(Vec.new<str>())
+    assert passes_v.len() == 5u64
+    let outs_v = jread_str_vec(mrg_plan_r, "outputs", "mp")?.unwrap_or(Vec.new<str>())
+    let has_exr = false
+    for i in 0u64..outs_v.len() { if outs_v[i] == "exr" { has_exr = true } }
+    assert has_exr
+    let .Some(rg_sum) = jget(mrg_plan_r, "renderGraph") else { assert false; return }
+    assert jread_str(rg_sum, "name", "", "rg")? == "cinema_master"
+    assert jread_u64(rg_sum, "totalSubframes", 0u64, "rg")? == 24u64
+    assert jread_str(rg_sum, "shutterProfile", "", "rg")? == "trapezoid"
+
+    // 3. MRG film.schedule reflects 3x2 = 6 Halton subframes with trapezoid weights summing to 1.0
+    let sched_r = parse_json_str(host.call(plugin, reg, "film.schedule", "{\"plan\":\"${mrg_plan_id}\",\"frame\":1,\"channel\":\"beauty\"}") catch { _ => { assert false; return } })?
+    assert jread_u64(sched_r, "total", 0u64, "sc")? == 6u64
+    assert rig_approx(jread_f64(sched_r, "weightSum", 0.0, "sc")?, 1.0, 1e-9)
+    assert jhas(sched_r, "renderGraph")
+    let .Some(.List { items: srows }) = jget(sched_r, "rows") else { assert false; return }
+    assert srows.len() == 6u64
+    assert jhas(srows[0u64], "temporalIndex") && jhas(srows[0u64], "spatialIndex") && jhas(srows[0u64], "subframeTime")
+
+    // 4. MRG film.render executes deterministically through GPU batch + MrgQueue checkpointing + burn-ins
+    let rend_r = parse_json_str(host.call(plugin, reg, "film.render", "{\"plan\":\"${mrg_plan_id}\",\"requestKey\":\"rk_mrg_1\"}") catch { _ => { assert false; return } })?
+    assert jread_str(rend_r, "state", "", "rr")? == "succeeded"
+    let .Some(rr_rg) = jget(rend_r, "renderGraph") else { assert false; return }
+    let ckpt_dig = jread_str(rr_rg, "checkpointDigest", "", "rr_rg")?
+    assert ckpt_dig.len() == 64u64
+    assert jread_u32(rr_rg, "completedFrames", 0u32, "rr_rg")? == 4u32
+    assert jread_u64(rr_rg, "completedSubframes", 0u64, "rr_rg")? == 24u64
+    let .Some(burns) = jget(rr_rg, "burnIns") else { assert false; return }
+    let b0 = jread_str(burns, "0", "", "b0")?
+    assert b0.contains("s1") && b0.contains("00:00:00:00") && b0.contains("128x72")
+
+    // 5. film.direct accepts renderGraph (preset string AND declarative object) for estimate & render,
+    //    auto-selects mp4 format & exr output, and rejects cyclic MRG DAGs!
+    let dir_est = parse_json_str(host.call(plugin, reg, "film.direct", "{\"requestKey\":\"d_est\",\"action\":\"estimate\",\"camera\":\"camera\",\"duration\":0.25,\"fps\":24,\"resolution\":[128,72],\"renderGraph\":${mrg_spec}}") catch { _ => { assert false; return } })?
+    assert jhas(dir_est, "renderGraph")
+    let dir_ren = parse_json_str(host.call(plugin, reg, "film.direct", "{\"requestKey\":\"d_ren\",\"action\":\"render\",\"camera\":\"camera\",\"duration\":0.125,\"fps\":24,\"resolution\":[128,72],\"renderGraph\":\"cinema\"}") catch { _ => { assert false; return } })?
+    assert jread_str(dir_ren, "state", "", "dr")? == "succeeded"
+    assert jread_str(dir_ren, "format", "", "dr")? == "mp4"
+    assert jhas(dir_ren, "renderGraph")
+
+    let cyc_mrg = "{\"name\":\"bad_cyc\",\"nodes\":[{\"id\":\"a\",\"kind\":\"Warmup\",\"warmupFrames\":1},{\"id\":\"b\",\"kind\":\"ColorGrade\"}],\"edges\":[{\"from\":\"a\",\"to\":\"b\"},{\"from\":\"b\",\"to\":\"a\"}]}"
+    assert (try host.call(plugin, reg, "film.plan", "{\"sequence\":\"mrg_seq\",\"width\":128,\"height\":72,\"renderGraph\":${cyc_mrg}}")).is_err()
+
+    // 6. GPU refusal remains 100% honest even when MRG is configured!
+    host.disable_gpu_worker = true
+    match try host.call(plugin, reg, "film.render", "{\"plan\":\"${mrg_plan_id}\",\"requestKey\":\"rk_mrg_nogpu\"}") {
+        .Err(pe_plugin.PluginError.Refused { code, .. }) => assert code == "gpu_renderer_unavailable"
+        _ => assert false
+    }
+}
+
+// ============================================================================
+// 10. E2E Declarative Shot CameraRig (`DollyRail` + `CraneRig` + `FocusPuller` + `TraumaShake`)
+// ============================================================================
+
+test "e2e_declarative_shot_camera_rig_director_direct_sim_and_shift_origin" {
+    let plugin = CinemaAuthorPlugin {}
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut reg) catch { _ => { assert false; return } }
+
+    let host = TestCinemaHost.with_sample_project()
+    let rig_json = "{\"kind\":\"dollyCrane\",\"name\":\"hero_crane_dolly\",\"seed\":77,\"lookTarget\":[0,1.6,0],\"rail\":{\"mode\":\"catmullRom\",\"speedCurve\":\"smootherStep\",\"autoBankFactor\":0.4,\"waypoints\":[{\"position\":[-8,0.5,10]},{\"position\":[0,1.0,8],\"bankRad\":0.05},{\"position\":[8,1.5,10]}]},\"crane\":{\"pivotOffset\":[0,1.2,0],\"armLengthM\":3.0,\"boomYawDeg\":-15,\"endBoomYawDeg\":15,\"boomPitchDeg\":10,\"endBoomPitchDeg\":25,\"stabilizeHead\":true},\"focusPuller\":{\"enabled\":true,\"initialFocusM\":3.0,\"targetDistanceM\":11.0,\"stiffnessOmega\":14.0,\"dampingRatio\":1.0,\"focalMm\":50.0,\"fStop\":2.0,\"breathingStrength\":0.08,\"applyBreathingToFov\":true},\"trauma\":{\"preset\":\"explosion\",\"seed\":77,\"impulses\":[{\"frame\":5,\"amount\":0.85}]}}"
+
+    // 1. Author shot purely with `rig` (no `camera`, no `tracks.eye`, no `tracks.target`!)
+    let tl = "{\"version\":1,\"title\":\"Rig Demo\",\"fps\":[24,1],\"aspect\":[16,9],\"shots\":[{\"id\":\"dolly1\",\"range\":[0,24],\"rig\":${rig_json}}]}"
+    let _ = host.call(plugin, reg, "sequence.create", "{\"sequence\":\"rig_seq\",\"timeline\":${tl}}") catch { _ => { assert false; return } }
+    let val_r = parse_json_str(host.call(plugin, reg, "sequence.validate", "{\"sequence\":\"rig_seq\"}") catch { _ => { assert false; return } })?
+    assert jread_bool(val_r, "valid", false, "vr")?
+
+    // 2. Sample frames 0, 5 (impulse), 12, 23 via `sequence.sample` and verify motion, focus pull, breathing & trauma
+    let smp_r = parse_json_str(host.call(plugin, reg, "sequence.sample", "{\"sequence\":\"rig_seq\",\"frames\":[0,5,12,23]}") catch { _ => { assert false; return } })?
+    let .Some(.List { items: rows }) = jget(smp_r, "rows") else { assert false; return }
+    std.test.assert_eq("4 sampled frames", rows.len(), 4u64)
+
+    let cam_of = |row: std.json.Value| -> std.json.Value {
+        match jget(row, "views") {
+            .Some(.List { items }) if items.len() > 0u64 => jget(items[0u64], "camera").unwrap_or(jobj_empty())
+            _ => jobj_empty()
+        }
+    }
+    let c0 = cam_of(rows[0u64])
+    let c5 = cam_of(rows[1u64])
+    let c12 = cam_of(rows[2u64])
+    let c23 = cam_of(rows[3u64])
+
+    let e0 = jread_vec3_f64(c0, "eye", [0.0, 0.0, 0.0], "e0")?
+    let e23 = jread_vec3_f64(c23, "eye", [0.0, 0.0, 0.0], "e23")?
+    assert e23[0u64] > e0[0u64] + 10.0 // Dolly rail + crane swept across +X!
+    assert e23[1u64] > e0[1u64] + 0.5  // Rail climb + crane boom elevation!
+
+    // FocusPuller smoothly converges from initialFocusM=3.0 toward targetDistanceM=11.0
+    let f0 = jread_f64(c0, "focusMeters", 0.0, "f0")?
+    let f12 = jread_f64(c12, "focusMeters", 0.0, "f12")?
+    let f23 = jread_f64(c23, "focusMeters", 0.0, "f23")?
+    assert f0 < 4.5 && f12 > f0 + 3.0 && f23 > 9.5 && f23 <= 11.5
+
+    // Trauma impulse fires at frame 5 and decays cleanly by frame 23
+    let r0 = jget(c0, "rig").unwrap_or(jobj_empty())
+    let r5 = jget(c5, "rig").unwrap_or(jobj_empty())
+    let r23 = jget(c23, "rig").unwrap_or(jobj_empty())
+    assert jread_str(r0, "kind", "", "r0")? == "dollyCrane"
+    assert rig_approx(jread_f64(r0, "trauma", -1.0, "r0")?, 0.0, 1e-9)
+    assert jread_f64(r5, "trauma", 0.0, "r5")? > 0.7
+    assert jread_f64(r23, "trauma", 1.0, "r23")? < jread_f64(r5, "trauma", 0.0, "r5")?
+    assert jread_f64(r23, "railDistanceM", 0.0, "r23")? > jread_f64(r0, "railDistanceM", 0.0, "r0")? + 10.0
+
+    // 3. Round-trip `Sequence.to_json()` -> `Sequence.from_json()` preserves shot rig bit-for-bit!
+    let seq_parsed = Sequence.from_json(parse_json_str(tl)?)?
+    let seq_rt = Sequence.from_json(seq_parsed.to_json())?
+    let scene = CinemaScene.blank()
+    let take1 = Take.from_scene(scene.clone_scene(), seq_parsed.clone_seq(), seq_parsed.take_end(), 1u32)?
+    let take2 = Take.from_scene(scene.clone_scene(), seq_rt.clone_seq(), seq_rt.take_end(), 1u32)?
+    let d1 = Director { scene: scene.clone_scene(), seq: seq_parsed.clone_seq(), take: move take1, width: 1280u32, height: 720u32 }
+    let d2 = Director { scene: scene.clone_scene(), seq: seq_rt.clone_seq(), take: move take2, width: 1280u32, height: 720u32 }
+    let s1 = d1.camera(d1.seq.shots[0u64], 11.5)?
+    let s2 = d2.camera(d2.seq.shots[0u64], 11.5)?
+    assert std.f64.to_bits(s1.eye.x) == std.f64.to_bits(s2.eye.x)
+    assert std.f64.to_bits(s1.eye.y) == std.f64.to_bits(s2.eye.y)
+    assert std.f64.to_bits(s1.eye.z) == std.f64.to_bits(s2.eye.z)
+    assert std.f64.to_bits(s1.focus) == std.f64.to_bits(s2.focus)
+    assert std.f64.to_bits(s1.focal) == std.f64.to_bits(s2.focal)
+
+    // 4. Short-form `film.direct` accepts `rig` directly without needing `camera`!
+    let d_rig = parse_json_str(host.call(plugin, reg, "film.direct", "{\"requestKey\":\"rk_rig_dir\",\"action\":\"render\",\"duration\":0.5,\"fps\":24,\"resolution\":[128,72],\"rig\":${rig_json}}") catch { _ => { assert false; return } })?
+    assert jread_str(d_rig, "state", "", "drig")? == "succeeded"
+
+    // 5. Floating-origin `CinemaSimState.shift_origin` shifts rig pose & `@world_coord` `rail_waypoints` cleanly!
+    let sim = CinemaSimState.dormant(1u32)
+    sim.scene = scene.clone_scene()
+    sim.load_sequence(seq_parsed.clone_seq(), false)?
+    std.test.assert_eq("rail_waypoints synced into CinemaWorldAnchor", sim.anchor.rail_waypoints.len(), 3u64)
+    let before = sim.seek_frame(12.0)?
+    let delta = pe_math.Vec3.new(500.0f32, 25.0f32, -300.0f32)
+    sim.shift_origin(delta)
+    let after = sim.seek_frame(12.0)?
+    assert rig_approx(after.eye.x - before.eye.x, 500.0, 1e-6)
+    assert rig_approx(after.eye.y - before.eye.y, 25.0, 1e-6)
+    assert rig_approx(after.eye.z - before.eye.z, -300.0, 1e-6)
+    assert rig_approx(after.target.x - before.target.x, 500.0, 1e-6)
+    assert rig_approx(after.focus, before.focus, 1e-9)
+    assert rig_approx(after.focal, before.focal, 1e-9)
+    assert rig_approx(after.roll, before.roll, 1e-9)
+
+    // 6. SimPool 1T == 4T bit-exact determinism across Director.camera with Shot.rig!
+    let run_rig_frames = |threads: u64| -> str {
+        std.sync.SimPool.with_threads<str>(threads, || {
+            let h = pe_codec.Blake3Hasher.new()
+            let tk = Take.from_scene(scene.clone_scene(), seq_parsed.clone_seq(), seq_parsed.take_end(), 1u32) catch { _ => return "" }
+            let dd = Director { scene: scene.clone_scene(), seq: seq_parsed.clone_seq(), take: move tk, width: 1280u32, height: 720u32 }
+            for fi in 0u32..16u32 {
+                let c = dd.camera(dd.seq.shots[0u64], fi.to_f64()) catch { _ => return "" }
+                h.update_u64_le(std.f64.to_bits(c.eye.x))
+                h.update_u64_le(std.f64.to_bits(c.eye.y))
+                h.update_u64_le(std.f64.to_bits(c.eye.z))
+                h.update_u64_le(std.f64.to_bits(c.focus))
+                h.update_u64_le(std.f64.to_bits(c.roll))
+            }
+            h.finish_hex()
+        })
+    }
+    let h1 = run_rig_frames(1u64)
+    let h4 = run_rig_frames(4u64)
+    assert !h1.is_empty() && h1 == h4
+}

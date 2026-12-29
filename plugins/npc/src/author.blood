@@ -27,36 +27,36 @@ pub fn npc_command_defs() -> Vec<pe_plugin.CommandDef> {
         domain: "npc"
         grant: .Some(.Stage)
         effect: .Edit
-        signature: "base id value:object"
+        signature: "base id value:object kind?"
         result: "revision details:object"
-        summary: "Create or replace a named play.npc.policies entry: a declarative state/utility policy with entry, modes (minTicks, timeout, cooldown, priority, interrupt, interruptible, utility score terms) and ordered transitions (from, to, when, onTimeout, interrupt). Evaluated deterministically on decideEvery ticks with automatic npc::Trace emission. See docs/npc.md."
+        summary: "Create or replace a named play.npc entry. Default kind='policy' writes play.npc.policies; kind='stateTree' writes Hierarchical StateTree (play.npc.stateTrees); kind='smartObject' writes spatial SmartObject (play.npc.smartObjects); kind='eqsTemplate' writes EQS 2.0 query template (play.npc.eqsTemplates). See docs/npc.md."
     })
     out.push(pe_plugin.CommandDef {
         name: "npc.policy.remove"
         domain: "npc"
         grant: .Some(.Stage)
         effect: .Edit
-        signature: "base id"
+        signature: "base id kind?"
         result: "revision details:object"
-        summary: "Remove one named NPC policy from play.npc.policies."
+        summary: "Remove one named NPC entry from play.npc.{policies|stateTrees|smartObjects|eqsTemplates} selected by optional kind (default 'policy')."
     })
     out.push(pe_plugin.CommandDef {
         name: "npc.policy.inspect"
         domain: "npc"
         grant: .Some(.Read)
         effect: .Read
-        signature: "revision? id? value?:object"
-        result: "revision policies:array verdict"
-        summary: "Inspect stored play.npc.policies and entity inline Policy components, or validate an inline value without storing it. Reports modes, transitions, bound agents and any undeclared fact keys."
+        signature: "revision? id? kind? value?:object dryRun?:any query?:object"
+        result: "revision policies?:array stateTrees?:array smartObjects?:array eqsTemplates?:array verdict"
+        summary: "Inspect stored play.npc.{policies,stateTrees,smartObjects,eqsTemplates} and entity components, validate inline values, dry-run Hierarchical StateTrees (dryRun), or run spatial SmartObject queries (query). Default kind='policy'; pass kind='stateTree'|'smartObject'|'eqsTemplate'|'all'."
     })
     out.push(pe_plugin.CommandDef {
         name: "npc.spots"
         domain: "npc"
         grant: .Some(.Read)
         effect: .Read
-        signature: "revision? run? level? query:object"
-        result: "revision tick:integer type candidates:array evaluated:integer passed:integer returned:integer"
-        summary: "Run a deterministic scored spatial query (type: spots) against an authored revision or a committed simulation run. Supports navRing, navGrid, spots and actors generators with reachable, pathCost, coverFrom, lineOfSight, exposure, distance, facing/dot and spacing criteria. See docs/npc.md and docs/scene-queries.md."
+        signature: "revision? run? level? mode? template? query?:object smartQuery?:object"
+        result: "revision tick:integer type candidates?:array matches?:array evaluated?:integer passed?:integer returned?:integer"
+        summary: "Run a deterministic EQS 2.0 scored spatial query (navRing, navGrid, donut, cone, pathingGrid, spots, actors; coverQuality, flankAngle, lineOfSightCone, density, reachable, pathCost, coverFrom, lineOfSight, exposure, distance, facing, spacing), optionally resolving a named play.npc.eqsTemplates entry via template, or query spatial SmartObjects with mode='smartObjects'."
     })
     out
 }
@@ -134,11 +134,133 @@ pub fn describe_policy_json(
 }
 
 /// Applies `npc.policy.set` or `npc.policy.remove` directly to an `NpcConfig` (`author.rs::edit`).
+/// Optional `kind`: `"policy"` (default), `"stateTree"`, `"smartObject"`, or `"eqsTemplate"`.
 pub fn edit_npc_policy(mut cfg: NpcConfig, op: str, args_json: str) -> str fails { NpcError } {
     let args = parse_json_str(args_json)?
+    let kind = match json_get_field(args, "kind") {
+        .Some(.Str { value }) => value.clone()
+        .Some(.Null) | .None => "policy"
+        _ => fail npc_err("${op}: kind must be policy, stateTree, smartObject or eqsTemplate")
+    }
     let .Some(id_v) = json_get_field(args, "id") else { fail npc_err("${op} requires id") }
     let name = json_as_str(id_v, "id")?
-    if !valid_npc_name(name) { fail npc_err("invalid NPC policy id '${name}'") }
+    if !valid_npc_name(name) { fail npc_err("invalid NPC ${kind} id '${name}'") }
+
+    if kind == "stateTree" {
+        if op == "npc.policy.set" {
+            let .Some(val) = json_get_field(args, "value") else {
+                fail npc_err("a StateTree value is an object with root (and optional id, evaluators, subtrees)")
+            }
+            let tree = StateTree.from_json(val)?
+            if (json_get_field(val, "id") is .None) && (json_get_field(val, "name") is .None) {
+                tree.id = name.clone()
+            }
+            let desc = tree.describe_json()
+            let prev_digest: Option<str> = match cfg.state_trees.insert(name.clone(), move tree) {
+                .Some(old) => .Some(old.fingerprint())
+                .None => .None
+            }
+            let _ = cfg.state_trees_json.insert(name.clone(), std.json.Value.encode(val))
+            let out = std.bytes.Bytes.with_capacity(256u64)
+            out.push_str("{\"op\":\"npc.policy.set\",\"kind\":\"stateTree\",\"id\":"); push_json_str(mut out, name)
+            out.push_str(",\"stateTrees\":"); out.push_u64(cfg.state_trees.len())
+            out.push_str(",\"stateTree\":"); out.push_str(desc)
+            out.push_str(",\"previous\":")
+            match prev_digest { .Some(d) => push_json_str(mut out, d), .None => out.push_str("null") }
+            out.push_byte(125u8)
+            return std.text.from_utf8_lossy(out.view_of())
+        }
+        if op == "npc.policy.remove" {
+            let .Some(prev) = cfg.state_trees.remove(name) else {
+                fail npc_err("missing NPC stateTree ${name}")
+            }
+            let _ = cfg.state_trees_json.remove(name)
+            let prev_d = prev.fingerprint()
+            let out = std.bytes.Bytes.with_capacity(128u64)
+            out.push_str("{\"op\":\"npc.policy.remove\",\"kind\":\"stateTree\",\"id\":"); push_json_str(mut out, name)
+            out.push_str(",\"stateTrees\":"); out.push_u64(cfg.state_trees.len())
+            out.push_str(",\"previous\":"); push_json_str(mut out, prev_d)
+            out.push_byte(125u8)
+            return std.text.from_utf8_lossy(out.view_of())
+        }
+        fail npc_err("unknown NPC edit ${op}")
+    }
+    if kind == "smartObject" {
+        if op == "npc.policy.set" {
+            let .Some(val) = json_get_field(args, "value") else {
+                fail npc_err("a SmartObject value is an object with position and slots")
+            }
+            let obj = SmartObjectDef.from_json_with_default_id(val, .Some(name.clone()))?
+            let desc = obj.describe_json("config")
+            let prev_digest: Option<str> = match cfg.smart_objects.insert(name.clone(), move obj) {
+                .Some(old) => .Some(old.fingerprint())
+                .None => .None
+            }
+            let _ = cfg.smart_objects_json.insert(name.clone(), std.json.Value.encode(val))
+            let out = std.bytes.Bytes.with_capacity(256u64)
+            out.push_str("{\"op\":\"npc.policy.set\",\"kind\":\"smartObject\",\"id\":"); push_json_str(mut out, name)
+            out.push_str(",\"smartObjects\":"); out.push_u64(cfg.smart_objects.len())
+            out.push_str(",\"smartObject\":"); out.push_str(desc)
+            out.push_str(",\"previous\":")
+            match prev_digest { .Some(d) => push_json_str(mut out, d), .None => out.push_str("null") }
+            out.push_byte(125u8)
+            return std.text.from_utf8_lossy(out.view_of())
+        }
+        if op == "npc.policy.remove" {
+            let .Some(prev) = cfg.smart_objects.remove(name) else {
+                fail npc_err("missing NPC smartObject ${name}")
+            }
+            let _ = cfg.smart_objects_json.remove(name)
+            let prev_d = prev.fingerprint()
+            let out = std.bytes.Bytes.with_capacity(128u64)
+            out.push_str("{\"op\":\"npc.policy.remove\",\"kind\":\"smartObject\",\"id\":"); push_json_str(mut out, name)
+            out.push_str(",\"smartObjects\":"); out.push_u64(cfg.smart_objects.len())
+            out.push_str(",\"previous\":"); push_json_str(mut out, prev_d)
+            out.push_byte(125u8)
+            return std.text.from_utf8_lossy(out.view_of())
+        }
+        fail npc_err("unknown NPC edit ${op}")
+    }
+    if kind == "eqsTemplate" {
+        if op == "npc.policy.set" {
+            let .Some(val) = json_get_field(args, "value") else {
+                fail npc_err("an EQS template value is a SpotsQuery object with from and criteria")
+            }
+            let sq = SpotsQuery.from_json(val)?
+            sq.validate()?
+            let enc = std.json.Value.encode(val)
+            let desc = sq.describe_json(name, enc)
+            let prev_digest: Option<str> = match cfg.eqs_templates_json.insert(name.clone(), move enc) {
+                .Some(old) => .Some(pe_codec.digest_str(old))
+                .None => .None
+            }
+            let out = std.bytes.Bytes.with_capacity(256u64)
+            out.push_str("{\"op\":\"npc.policy.set\",\"kind\":\"eqsTemplate\",\"id\":"); push_json_str(mut out, name)
+            out.push_str(",\"eqsTemplates\":"); out.push_u64(cfg.eqs_templates_json.len())
+            out.push_str(",\"eqsTemplate\":"); out.push_str(desc)
+            out.push_str(",\"previous\":")
+            match prev_digest { .Some(d) => push_json_str(mut out, d), .None => out.push_str("null") }
+            out.push_byte(125u8)
+            return std.text.from_utf8_lossy(out.view_of())
+        }
+        if op == "npc.policy.remove" {
+            let .Some(prev) = cfg.eqs_templates_json.remove(name) else {
+                fail npc_err("missing NPC eqsTemplate ${name}")
+            }
+            let prev_d = pe_codec.digest_str(prev)
+            let out = std.bytes.Bytes.with_capacity(128u64)
+            out.push_str("{\"op\":\"npc.policy.remove\",\"kind\":\"eqsTemplate\",\"id\":"); push_json_str(mut out, name)
+            out.push_str(",\"eqsTemplates\":"); out.push_u64(cfg.eqs_templates_json.len())
+            out.push_str(",\"previous\":"); push_json_str(mut out, prev_d)
+            out.push_byte(125u8)
+            return std.text.from_utf8_lossy(out.view_of())
+        }
+        fail npc_err("unknown NPC edit ${op}")
+    }
+    if kind != "policy" {
+        fail npc_err("${op}: unknown kind '${kind}'; expected policy, stateTree, smartObject or eqsTemplate")
+    }
+
     let declared = cfg.facts.keys_cloned()
     let empty_agents = Vec.new<str>()
     if op == "npc.policy.set" {
@@ -176,9 +298,328 @@ pub fn edit_npc_policy(mut cfg: NpcConfig, op: str, args_json: str) -> str fails
     fail npc_err("unknown NPC edit ${op}")
 }
 
-/// Inspects stored policies or validates an inline preview `value` (`author.rs::policy_inspect`).
+/// Runs a deterministic dry-run simulation of a `StateTree` for `npc.policy.inspect { kind:"stateTree", dryRun:... }`.
+priv fn dry_run_state_tree_json(tree: StateTree, dry_val: std.json.Value) -> str fails { NpcError } {
+    let ticks: u32 = 3u32
+    let agent_id: str = "dry_run_agent"
+    let actor_tags = Vec.new<str>()
+    let obs = Observation.default()
+    let inst = StateTreeInstance.new(tree.id)
+    let sched_events = Vec.new<(u32, str)>()
+    if dry_val is .Object { .. } {
+        if json_get_field(dry_val, "ticks") is .Some(tv) {
+            ticks = json_as_u32(tv, "dryRun.ticks")?
+            if ticks < 1u32 || ticks > 256u32 { fail npc_err("dryRun.ticks must be 1..=256") }
+        }
+        if json_get_field(dry_val, "agent") is .Some(av) { agent_id = json_as_str(av, "dryRun.agent")? }
+        if json_get_field(dry_val, "actorTags") is .Some(tv) { actor_tags = json_as_str_vec(tv, "dryRun.actorTags")? }
+        if json_get_field(dry_val, "hasVisible") is .Some(.Bool { value: true }) {
+            obs.visible.push(Visible {
+                id: "target", generation: 1u32, position: [0.0f32, 0.0f32, -5.0f32],
+                sample: [0.0f32, 0.0f32, -5.0f32], distance: 5.0f32, angle: 0.0f32, exposure: 1.0f32,
+            })
+        }
+        if json_get_field(dry_val, "blackboard") is .Some(.Object { keys: bk, values: bv }) {
+            for bi in 0u64..bk.len() {
+                match bv[bi] {
+                    .Bool { value } => inst.blackboard.set_bool(bk[bi], value)
+                    .Str { value } => inst.blackboard.set_str(bk[bi], value)
+                    .Number { .. } => inst.blackboard.set_num(bk[bi], json_as_f64(bv[bi], bk[bi])?)
+                    _ => {}
+                }
+            }
+        }
+        if json_get_field(dry_val, "events") is .Some(.List { items }) {
+            for ei in 0u64..items.len() {
+                match items[ei] {
+                    .Str { value } => sched_events.push((1u32, value.clone()))
+                    .Object { .. } => {
+                        let et = match json_get_field(items[ei], "tick") { .Some(v) => json_as_u32(v, "events.tick")?, .None => 1u32 }
+                        let ev = match json_get_field(items[ei], "event") { .Some(v) => json_as_str(v, "events.event")?, .None => fail npc_err("dryRun.events item missing event") }
+                        sched_events.push((et, ev))
+                    }
+                    _ => fail npc_err("dryRun.events expects string or {tick,event}")
+                }
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"agent\":"); push_json_str(mut out, agent_id)
+    out.push_str(",\"steps\":[")
+    for t in 0u32..ticks {
+        for ei in 0u64..sched_events.len() {
+            if sched_events[ei].0 == t { inst.post_event(sched_events[ei].1) }
+        }
+        let step = tree.tick_agent(agent_id, obs, actor_tags.view_of(), mut inst, t, false)
+        if t > 0u32 { out.push_byte(44u8) }
+        out.push_str("{\"changed\":"); out.push_str(if step.changed { "true" } else { "false" })
+        out.push_str(",\"intents\":[")
+        for ii in 0u64..step.intents.len() {
+            if ii > 0u64 { out.push_byte(44u8) }
+            out.push_str("{\"action\":"); push_json_str(mut out, step.intents[ii].action)
+            out.push_str(",\"phase\":"); push_json_str(mut out, step.intents[ii].phase.name())
+            out.push_str(",\"state\":"); push_json_str(mut out, step.intents[ii].state_id)
+            out.push_byte(125u8)
+        }
+        out.push_str("],\"leaf\":"); push_json_str(mut out, step.current_leaf)
+        out.push_str(",\"previousLeaf\":"); push_json_str(mut out, step.previous_leaf)
+        out.push_str(",\"reason\":"); push_json_str(mut out, step.reason)
+        out.push_str(",\"tick\":"); out.push_u64(t.to_u64())
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"final\":"); out.push_str(inst.to_json_str(tree))
+    out.push_str(",\"ticks\":"); out.push_u64(ticks.to_u64())
+    out.push_str(",\"tree\":"); push_json_str(mut out, tree.id)
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn build_authored_smart_catalog(cfg: NpcConfig, entities: [NpcEntity], terrain: NpcTerrain) -> SmartObjectCatalog fails { NpcError } {
+    let cat = SmartObjectCatalog.empty()
+    for i in 0u64..cfg.smart_objects.len() {
+        if cfg.smart_objects.val_at_view(i) is .Some(so) {
+            cat.register_deferred(so.clone_obj())?
+        }
+    }
+    for i in 0u64..entities.len() {
+        let e = entities[i]
+        if e.smart_object_json is .Some(raw_so) {
+            let sov = parse_json_str(raw_so)?
+            let so = SmartObjectDef.from_json_with_default_id(sov, .Some(e.id.clone()))?
+            let wp = compute_authored_world_pose(entities, i, terrain)
+            let ep = vector_d3(wp.translation)
+            let er = dquat_from_f32_norm(wp.rotation)
+            let lr = dquat_from_f32_norm(so.rotation)
+            so.position = position_f3(ep.add(er.mul_vec3(vector_d3(so.position))))
+            let wr = er.mul_quat(lr)
+            so.rotation = [zero_f32(wr.x.to_f32()), zero_f32(wr.y.to_f32()), zero_f32(wr.z.to_f32()), zero_f32(wr.w.to_f32())]
+            cat.register_deferred(move so)?
+        }
+    }
+    if !cat.objects.is_empty() { cat.rebuild_grid() }
+    cat
+}
+
+priv fn run_smart_object_query_json(cat: SmartObjectCatalog, qv: std.json.Value) -> str fails { NpcError } {
+    let limit: u64 = match json_get_field(qv, "limit") {
+        .Some(lv) => json_as_u64(lv, "limit")?
+        .None => 8u64
+    }
+    let q = SmartSlotQuery.from_json(qv)?
+    let st = SmartObjectState.empty()
+    let matches = smart_find_slots(cat, st, q, 0u32, limit)
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"best\":")
+    if !matches.is_empty() { push_json_smart_match(mut out, matches[0u64]) } else { out.push_str("null") }
+    out.push_str(",\"count\":"); out.push_u64(matches.len())
+    out.push_str(",\"matches\":[")
+    for i in 0u64..matches.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_smart_match(mut out, matches[i])
+    }
+    out.push_str("],\"objects\":"); out.push_u64(cat.objects.len())
+    out.push_str(",\"slots\":"); out.push_u64(cat.total_slots())
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Inspects stored policies or validates an inline preview `value` (`author.rs::policy_inspect`),
+/// extended with optional `kind`: `"policy"` (default) | `"stateTree"` | `"smartObject"` | `"eqsTemplate"` | `"all"`.
 pub fn inspect_npc_policies(cfg: NpcConfig, entities: [NpcEntity], rev: str, args_json: str) -> str fails { NpcError } {
     let args = parse_json_str(if args_json.trim().is_empty() { "{}" } else { args_json })?
+    let kind = match json_get_field(args, "kind") {
+        .Some(.Str { value }) => value.clone()
+        .Some(.Null) | .None => "policy"
+        _ => fail npc_err("npc.policy.inspect: kind must be policy, stateTree, smartObject, eqsTemplate or all")
+    }
+    let named: Option<str> = match json_get_field(args, "id") {
+        .Some(.Str { value }) => .Some(value.clone())
+        _ => .None
+    }
+
+    if kind == "stateTree" {
+        let rows = Vec.new<str>()
+        let is_preview = false
+        let dry_runs = Vec.new<str>()
+        let want_dry = json_get_field(args, "dryRun")
+        let do_dry = match want_dry {
+            .Some(.Bool { value: false }) | .Some(.Null) | .None => false
+            .Some(_) => true
+        }
+        let dry_arg = match want_dry { .Some(v) => v, .None => std.json.Value.Bool { value: false } }
+        if json_get_field(args, "value") is .Some(val) {
+            is_preview = true
+            let tr = StateTree.from_json(val)?
+            if named is .Some(n) { tr.id = n.clone() }
+            rows.push(tr.describe_json())
+            if do_dry { dry_runs.push(dry_run_state_tree_json(tr, dry_arg)?) }
+        } else {
+            if named is .Some(want) {
+                if !cfg.state_trees.contains(want) { fail npc_err("unknown NPC stateTree ${want}") }
+            }
+            for i in 0u64..cfg.state_trees.len() {
+                if cfg.state_trees.key_at(i) is .Some(k_v) && cfg.state_trees.val_at_view(i) is .Some(tr) {
+                    let k = k_v.to_owned()
+                    let wanted = match named { .Some(w) => w == k, .None => true }
+                    if wanted {
+                        rows.push(tr.describe_json())
+                        if do_dry { dry_runs.push(dry_run_state_tree_json(tr, dry_arg)?) }
+                    }
+                }
+            }
+            if named is .None {
+                for i in 0u64..entities.len() {
+                    if entities[i].state_tree_json is .Some(raw_st) {
+                        let stv = parse_json_str(raw_st)?
+                        if json_get_field(stv, "root") is .Some(_) {
+                            let tr = StateTree.from_json(stv)?
+                            tr.id = "entity:${entities[i].id}"
+                            rows.push(tr.describe_json())
+                            if do_dry { dry_runs.push(dry_run_state_tree_json(tr, dry_arg)?) }
+                        }
+                    }
+                }
+            }
+        }
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"kind\":\"stateTree\"")
+        if do_dry {
+            out.push_str(",\"dryRun\":[")
+            for i in 0u64..dry_runs.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                out.push_str(dry_runs[i])
+            }
+            out.push_byte(93u8)
+        }
+        out.push_str(",\"preview\":"); out.push_str(if is_preview { "true" } else { "false" })
+        out.push_str(",\"revision\":"); push_json_str(mut out, rev)
+        out.push_str(",\"stateTrees\":[")
+        for i in 0u64..rows.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            out.push_str(rows[i])
+        }
+        out.push_str("],\"verdict\":\"ok\"}")
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+
+    if kind == "smartObject" {
+        let rows = Vec.new<str>()
+        let is_preview = false
+        let cat = SmartObjectCatalog.empty()
+        if json_get_field(args, "value") is .Some(val) {
+            is_preview = true
+            let key = match named { .Some(n) => n.clone(), .None => "preview" }
+            let so = SmartObjectDef.from_json_with_default_id(val, .Some(key))?
+            rows.push(so.describe_json("preview"))
+            cat.register(move so)?
+        } else {
+            if named is .Some(want) {
+                let found_ent = false
+                for i in 0u64..entities.len() {
+                    if entities[i].id == want && (entities[i].smart_object_json is .Some(_)) { found_ent = true; break }
+                }
+                if !cfg.smart_objects.contains(want) && !found_ent {
+                    fail npc_err("unknown NPC smartObject ${want}")
+                }
+            }
+            cat = build_authored_smart_catalog(cfg, entities, NpcTerrain.flat())?
+            for i in 0u64..cfg.smart_objects.len() {
+                if cfg.smart_objects.key_at(i) is .Some(k_v) && cfg.smart_objects.val_at_view(i) is .Some(so) {
+                    let k = k_v.to_owned()
+                    let wanted = match named { .Some(w) => w == k, .None => true }
+                    if wanted { rows.push(so.describe_json("config")) }
+                }
+            }
+            for i in 0u64..entities.len() {
+                if entities[i].smart_object_json is .Some(raw_so) {
+                    let sov = parse_json_str(raw_so)?
+                    let so = SmartObjectDef.from_json_with_default_id(sov, .Some(entities[i].id.clone()))?
+                    let wanted = match named { .Some(w) => w == so.id || w == entities[i].id, .None => true }
+                    if wanted { rows.push(so.describe_json("entity:${entities[i].id}")) }
+                }
+            }
+        }
+        let query_res_opt: Option<str> = match json_get_field(args, "query") {
+            .Some(qv) if !(qv is .Null) => .Some(run_smart_object_query_json(cat, qv)?)
+            _ => .None
+        }
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"kind\":\"smartObject\",\"preview\":"); out.push_str(if is_preview { "true" } else { "false" })
+        if query_res_opt is .Some(qr) { out.push_str(",\"queryResult\":"); out.push_str(qr) }
+        out.push_str(",\"revision\":"); push_json_str(mut out, rev)
+        out.push_str(",\"smartObjects\":[")
+        for i in 0u64..rows.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            out.push_str(rows[i])
+        }
+        out.push_str("],\"verdict\":\"ok\"}")
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+
+    if kind == "eqsTemplate" {
+        let rows = Vec.new<str>()
+        let is_preview = false
+        if json_get_field(args, "value") is .Some(val) {
+            is_preview = true
+            let sq = SpotsQuery.from_json(val)?
+            sq.validate()?
+            let key = match named { .Some(n) => n.clone(), .None => "preview" }
+            rows.push(sq.describe_json(key, std.json.Value.encode(val)))
+        } else {
+            if named is .Some(want) {
+                if !cfg.eqs_templates_json.contains(want) { fail npc_err("unknown NPC eqsTemplate ${want}") }
+            }
+            for i in 0u64..cfg.eqs_templates_json.len() {
+                if cfg.eqs_templates_json.key_at(i) is .Some(k_v) && cfg.eqs_templates_json.val_at_view(i) is .Some(raw) {
+                    let k = k_v.to_owned()
+                    let wanted = match named { .Some(w) => w == k, .None => true }
+                    if wanted {
+                        let sq = SpotsQuery.from_json_str(raw.to_owned())?
+                        sq.validate()?
+                        rows.push(sq.describe_json(k, raw.to_owned()))
+                    }
+                }
+            }
+        }
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"eqsTemplates\":[")
+        for i in 0u64..rows.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            out.push_str(rows[i])
+        }
+        out.push_str("],\"kind\":\"eqsTemplate\",\"preview\":"); out.push_str(if is_preview { "true" } else { "false" })
+        out.push_str(",\"revision\":"); push_json_str(mut out, rev)
+        out.push_str(",\"verdict\":\"ok\"}")
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+
+    if kind == "all" {
+        let p_json = inspect_npc_policies(cfg, entities, rev, "{\"kind\":\"policy\"}")?
+        let st_json = inspect_npc_policies(cfg, entities, rev, "{\"kind\":\"stateTree\"}")?
+        let so_json = inspect_npc_policies(cfg, entities, rev, "{\"kind\":\"smartObject\"}")?
+        let eq_json = inspect_npc_policies(cfg, entities, rev, "{\"kind\":\"eqsTemplate\"}")?
+        let pv = parse_json_str(p_json)?; let stv = parse_json_str(st_json)?
+        let sov = parse_json_str(so_json)?; let eqv = parse_json_str(eq_json)?
+        let out = std.bytes.Bytes.with_capacity(1024u64)
+        out.push_str("{\"eqsTemplates\":")
+        out.push_str(match json_get_field(eqv, "eqsTemplates") { .Some(x) => std.json.Value.encode(x), .None => "[]" })
+        out.push_str(",\"kind\":\"all\",\"policies\":")
+        out.push_str(match json_get_field(pv, "policies") { .Some(x) => std.json.Value.encode(x), .None => "[]" })
+        out.push_str(",\"revision\":"); push_json_str(mut out, rev)
+        out.push_str(",\"smartObjects\":")
+        out.push_str(match json_get_field(sov, "smartObjects") { .Some(x) => std.json.Value.encode(x), .None => "[]" })
+        out.push_str(",\"stateTrees\":")
+        out.push_str(match json_get_field(stv, "stateTrees") { .Some(x) => std.json.Value.encode(x), .None => "[]" })
+        let verd = match json_get_field(pv, "verdict") { .Some(.Str { value }) => value, _ => "ok" }
+        out.push_str(",\"verdict\":"); push_json_str(mut out, verd)
+        out.push_byte(125u8)
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+
+    if kind != "policy" {
+        fail npc_err("npc.policy.inspect: unknown kind '${kind}'; expected policy, stateTree, smartObject, eqsTemplate or all")
+    }
+
     let declared = cfg.facts.keys_cloned()
     let bindings = pe_codec.SortedMap.new<Vec<str>>()
     for i in 0u64..cfg.agents.len() {
@@ -200,10 +641,6 @@ pub fn inspect_npc_policies(cfg: NpcConfig, entities: [NpcEntity], rev: str, arg
                 let _ = bindings.insert(pname.clone(), move list)
             }
         }
-    }
-    let named: Option<str> = match json_get_field(args, "id") {
-        .Some(.Str { value }) => .Some(value.clone())
-        _ => .None
     }
     let rows = Vec.new<str>()
     let any_missing = false
@@ -376,6 +813,12 @@ priv fn parse_scene_entities(scene_text: str) -> Vec<NpcEntity> {
             if json_get_field(comps, "Spot") is .Some(sv) {
                 ent.spot_json = .Some(std.json.Value.encode(sv))
             }
+            if json_get_field(comps, "StateTree") is .Some(stv) {
+                ent.state_tree_json = .Some(std.json.Value.encode(stv))
+            }
+            if json_get_field(comps, "SmartObject") is .Some(sov) {
+                ent.smart_object_json = .Some(std.json.Value.encode(sov))
+            }
             if json_get_field(comps, "PluginData") is .Some(pd) {
                 ent.has_plugin_data = true
                 if ent.policy_json is .None {
@@ -386,6 +829,16 @@ priv fn parse_scene_entities(scene_text: str) -> Vec<NpcEntity> {
                 if ent.spot_json is .None {
                     if json_get_field(pd, "npc.Spot") is .Some(sv) {
                         ent.spot_json = .Some(std.json.Value.encode(sv))
+                    }
+                }
+                if ent.state_tree_json is .None {
+                    if json_get_field(pd, "npc.StateTree") is .Some(stv) {
+                        ent.state_tree_json = .Some(std.json.Value.encode(stv))
+                    }
+                }
+                if ent.smart_object_json is .None {
+                    if json_get_field(pd, "npc.SmartObject") is .Some(sov) {
+                        ent.smart_object_json = .Some(std.json.Value.encode(sov))
                     }
                 }
             }
@@ -549,21 +1002,54 @@ priv fn build_authored_world_for_spots(
     .Some((move phys, move keeper_opt))
 }
 
-/// Serializes an `NpcConfig`'s stored policies back into `ctx.plugin_configs["npc.policies"]` JSON.
+/// Loads stored NPC policies, StateTrees, SmartObjects, and EQS templates from `ctx.plugin_configs`.
 priv fn load_ctx_policies(ctx: pe_plugin.AuthorCtx) -> NpcConfig {
     let cfg = NpcConfig.default()
     if ctx.plugin_configs.get_view("npc.policies") is .Some(raw) {
-        let val = parse_json_str(raw.to_owned()) catch { NpcError { .. } => return cfg }
-        if val is .Object { keys, values } {
+        if (try parse_json_str(raw.to_owned())) is .Ok(.Object { keys, values }) {
             for i in 0u64..keys.len() {
-                let pol = Policy.from_json(values[i]) catch { NpcError { .. } => continue }
-                let _ = cfg.policies.insert(keys[i].clone(), move pol)
+                if (try Policy.from_json(values[i])) is .Ok(pol) {
+                    let _ = cfg.policies.insert(keys[i].clone(), move pol)
+                }
+            }
+        }
+    }
+    if ctx.plugin_configs.get_view("npc.stateTrees") is .Some(raw) {
+        if (try parse_json_str(raw.to_owned())) is .Ok(.Object { keys, values }) {
+            for i in 0u64..keys.len() {
+                if (try StateTree.from_json(values[i])) is .Ok(tr) {
+                    if (json_get_field(values[i], "id") is .None) && (json_get_field(values[i], "name") is .None) {
+                        tr.id = keys[i].clone()
+                    }
+                    let _ = cfg.state_trees.insert(keys[i].clone(), move tr)
+                    let _ = cfg.state_trees_json.insert(keys[i].clone(), std.json.Value.encode(values[i]))
+                }
+            }
+        }
+    }
+    if ctx.plugin_configs.get_view("npc.smartObjects") is .Some(raw) {
+        if (try parse_json_str(raw.to_owned())) is .Ok(.Object { keys, values }) {
+            for i in 0u64..keys.len() {
+                if (try SmartObjectDef.from_json_with_default_id(values[i], .Some(keys[i].clone()))) is .Ok(so) {
+                    let _ = cfg.smart_objects.insert(keys[i].clone(), move so)
+                    let _ = cfg.smart_objects_json.insert(keys[i].clone(), std.json.Value.encode(values[i]))
+                }
+            }
+        }
+    }
+    if ctx.plugin_configs.get_view("npc.eqsTemplates") is .Some(raw) {
+        if (try parse_json_str(raw.to_owned())) is .Ok(.Object { keys, values }) {
+            for i in 0u64..keys.len() {
+                if (try SpotsQuery.from_json(values[i])) is .Ok(sq) {
+                    if (try sq.validate()) is .Ok(_) {
+                        let _ = cfg.eqs_templates_json.insert(keys[i].clone(), std.json.Value.encode(values[i]))
+                    }
+                }
             }
         }
     }
     if ctx.plugin_configs.get_view("npc.facts") is .Some(raw_f) {
-        let val = parse_json_str(raw_f.to_owned()) catch { NpcError { .. } => return cfg }
-        if val is .List { items } {
+        if (try parse_json_str(raw_f.to_owned())) is .Ok(.List { items }) {
             for i in 0u64..items.len() {
                 if items[i] is .Str { value: fk } {
                     let _ = cfg.facts.insert(fk.clone(), FactSpec.new(.Boolean, .None, .Private))
@@ -572,6 +1058,35 @@ priv fn load_ctx_policies(ctx: pe_plugin.AuthorCtx) -> NpcConfig {
         }
     }
     cfg
+}
+
+priv fn encode_raw_json_map(m: pe_codec.SortedMap<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(123u8)
+    for i in 0u64..m.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(raw) {
+            push_json_str(mut out, k.to_owned())
+            out.push_byte(58u8)
+            out.push_str(raw.to_owned())
+        }
+    }
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn build_raw_json_map_value(m: pe_codec.SortedMap<str>) -> std.json.Value {
+    let keys = Vec.with_capacity<str>(m.len())
+    let values = Vec.with_capacity<std.json.Value>(m.len())
+    for i in 0u64..m.len() {
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(raw) {
+            if (try parse_json_str(raw.to_owned())) is .Ok(pv) {
+                keys.push(k.to_owned())
+                values.push(move pv)
+            }
+        }
+    }
+    std.json.Value.Object { keys: move keys.items, values: move values.items }
 }
 
 priv fn save_ctx_policies(mut ctx: pe_plugin.AuthorCtx, cfg: NpcConfig) {
@@ -587,6 +1102,30 @@ priv fn save_ctx_policies(mut ctx: pe_plugin.AuthorCtx, cfg: NpcConfig) {
     }
     out.push_byte(125u8)
     let _ = ctx.plugin_configs.insert("npc.policies", std.text.from_utf8_lossy(out.view_of()))
+    if !cfg.state_trees_json.is_empty() || ctx.plugin_configs.contains("npc.stateTrees") {
+        let _ = ctx.plugin_configs.insert("npc.stateTrees", encode_raw_json_map(cfg.state_trees_json))
+    }
+    if !cfg.smart_objects_json.is_empty() || ctx.plugin_configs.contains("npc.smartObjects") {
+        let _ = ctx.plugin_configs.insert("npc.smartObjects", encode_raw_json_map(cfg.smart_objects_json))
+    }
+    if !cfg.eqs_templates_json.is_empty() || ctx.plugin_configs.contains("npc.eqsTemplates") {
+        let _ = ctx.plugin_configs.insert("npc.eqsTemplates", encode_raw_json_map(cfg.eqs_templates_json))
+    }
+}
+
+priv fn npc_config_schema_json() -> str {
+    let base = std.Component.component_schema_json<NpcPluginConfigMeta>()
+    let st = std.Component.component_schema_json<NpcStateTreeMeta>()
+    let so = std.Component.component_schema_json<NpcSmartObjectMeta>()
+    let eq = std.Component.component_schema_json<NpcEqsTemplateMeta>()
+    if (try parse_json_str(base)) is .Ok(bv) {
+        let props = match json_get_field(bv, "properties") { .Some(p) => p, .None => json_empty_obj() }
+        if (try parse_json_str(st)) is .Ok(stv) { props = json_obj_set(props, "stateTrees", move stv) }
+        if (try parse_json_str(so)) is .Ok(sov) { props = json_obj_set(props, "smartObjects", move sov) }
+        if (try parse_json_str(eq)) is .Ok(eqv) { props = json_obj_set(props, "eqsTemplates", move eqv) }
+        return std.json.Value.encode(json_obj_set(bv, "properties", move props))
+    }
+    base
 }
 
 priv fn build_policies_json_value(cfg: NpcConfig) -> std.json.Value {
@@ -642,8 +1181,8 @@ impl pe_plugin.AuthorPlugin for NpcAuthorPlugin {
         reg.register(pe_plugin.SchemaDef {
             name: "npc.Config"
             plugin: pe_plugin.PluginId.from_str_unchecked(pid.raw)
-            summary: "NPC SimPlugin runtime configuration (enabled, probeEvery)."
-            schema_json: std.Component.component_schema_json<NpcPluginConfigMeta>()
+            summary: "NPC SimPlugin runtime & authoring configuration (enabled, probeEvery, stateTrees, smartObjects, eqsTemplates)."
+            schema_json: npc_config_schema_json()
         })?
     }
 
@@ -673,8 +1212,22 @@ impl pe_plugin.AuthorPlugin for NpcAuthorPlugin {
                 let details = edit_npc_policy(mut cfg, cmd, args_json) catch {
                     NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
                 }
-                let pols_v = build_policies_json_value(cfg)
-                let npc_val2 = json_obj_set(npc_val, "policies", move pols_v)
+                let npc_val2 = npc_val
+                let args_parsed = parse_json_str(args_json) catch { _ => json_empty_obj() }
+                let edit_kind = match json_get_field(args_parsed, "kind") {
+                    .Some(.Str { value }) => value.clone()
+                    _ => "policy"
+                }
+                if edit_kind == "stateTree" {
+                    npc_val2 = json_obj_set(npc_val2, "stateTrees", build_raw_json_map_value(cfg.state_trees_json))
+                } else if edit_kind == "smartObject" {
+                    npc_val2 = json_obj_set(npc_val2, "smartObjects", build_raw_json_map_value(cfg.smart_objects_json))
+                } else if edit_kind == "eqsTemplate" {
+                    npc_val2 = json_obj_set(npc_val2, "eqsTemplates", build_raw_json_map_value(cfg.eqs_templates_json))
+                } else {
+                    let pols_v = build_policies_json_value(cfg)
+                    npc_val2 = json_obj_set(npc_val2, "policies", move pols_v)
+                }
                 let play_val2 = json_obj_set(play_val, "npc", move npc_val2)
                 let game_val2 = json_obj_set(game_val, "play", move play_val2)
                 ctx.write("game.json", std.json.Value.encode(game_val2))
@@ -746,15 +1299,15 @@ impl pe_plugin.AuthorPlugin for NpcAuthorPlugin {
                     }
                 }
             }
-            let .Some(qval) = json_get_field(parsed, "query") else {
-                fail pe_plugin.PluginError.InvalidCommand { reason: "npc.spots requires a query object" }
-            }
-            let query = SpotsQuery.from_json(qval) catch {
-                NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            let mode_str = match json_get_field(parsed, "mode") {
+                .Some(.Str { value }) => value.clone()
+                _ => "spots"
             }
             let game_text_opt = ctx.record("game.json")?
             let scene = NpcScene.new("author")
             let plan_opt: Option<NpcPlan> = .None
+            let cfg_for_spots = load_ctx_policies(ctx)
+            let entities_for_spots = Vec.new<NpcEntity>()
             let resolved_scene = "main"
             let world_terrain = world.Terrain.flat(0.0f32)
             let world_phys_opt: Option<world.Physics> = .None
@@ -816,7 +1369,50 @@ impl pe_plugin.AuthorPlugin for NpcAuthorPlugin {
                 let cfg_opt = extract_game_npc_config(game_val) catch {
                     NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
                 }
+                if cfg_opt is .Some(c) { cfg_for_spots = c.clone_config() }
                 plan_opt = NpcPlan.compile(world_id, cfg_opt, entities.view_of(), .None, scene.weather)
+                entities_for_spots = move entities
+            }
+            if mode_str == "smartObjects" || (json_get_field(parsed, "smartQuery") is .Some(_)) {
+                let sqv = match json_get_field(parsed, "smartQuery") {
+                    .Some(v) => v
+                    .None => match json_get_field(parsed, "query") { .Some(v) => v, .None => json_empty_obj() }
+                }
+                let cat = build_authored_smart_catalog(cfg_for_spots, entities_for_spots.view_of(), scene.terrain) catch {
+                    NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                let sres = run_smart_object_query_json(cat, sqv) catch {
+                    NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                let src = if is_live { "live" } else { "authored" }
+                let extra_part = match run_opt {
+                    .Some(rid) => ",\"run\":${std.json.Value.encode(std.json.Value.Str { value: rid })}"
+                    .None => ",\"level\":${std.json.Value.encode(std.json.Value.Str { value: resolved_scene })}"
+                }
+                let sslice: [u8] = sres
+                let sbody = if sslice.len() >= 2u64 {
+                    std.text.from_utf8_lossy(sslice[1u64..(sslice.len() - 1u64)])
+                } else { "" }
+                return "{\"revision\":\"${ctx.revision}\",\"source\":\"${src}\"${extra_part},\"tick\":0,\"type\":\"smartObjects\",${sbody}}"
+            }
+            let raw_qval: std.json.Value = match json_get_field(parsed, "query") {
+                .Some(qv) => qv
+                .None => {
+                    if json_get_field(parsed, "template") is .Some(_) {
+                        json_empty_obj()
+                    } else {
+                        fail pe_plugin.PluginError.InvalidCommand { reason: "npc.spots requires a query object" }
+                    }
+                }
+            }
+            let eff_qval = if (json_get_field(raw_qval, "template") is .None) {
+                match json_get_field(parsed, "template") {
+                    .Some(tv) if !(tv is .Null) => json_obj_set(raw_qval, "template", tv)
+                    _ => move raw_qval
+                }
+            } else { move raw_qval }
+            let query = resolve_spots_query_with_templates(eff_qval, cfg_for_spots.eqs_templates_json) catch {
+                NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
             }
             let report = if world_phys_opt is .Some(wphys) {
                 let walk_view: Option<world.WalkView> = match world_keeper_opt {
