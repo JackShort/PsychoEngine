@@ -1267,17 +1267,17 @@ def render_scorecard(report: Dict[str, Any], probes: List[Dict[str, Any]]) -> st
 
 
 def _default_venom_home() -> Path:
-    if (REPO_ROOT / "target/release/engine").is_file():
+    if program_file(REPO_ROOT / "target/release/engine").is_file():
         return REPO_ROOT
     fallback = Path("/Users/aster/Documents/PsychoEngine")
-    if (fallback / "target/release/engine").is_file():
+    if program_file(fallback / "target/release/engine").is_file():
         return fallback
     return REPO_ROOT
 
 
 def _default_rust_home() -> Path:
     bench = Path("/tmp/pe-rust-bench")
-    if (bench / "target/release/engine").is_file():
+    if program_file(bench / "target/release/engine").is_file():
         return bench
     return DEFAULT_RUST_HOME
 
@@ -1293,7 +1293,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--rust-engine", type=Path)
     parser.add_argument("--rust-authoring-player", type=Path)
     parser.add_argument("--venom-home", type=Path, default=v_home_default)
-    parser.add_argument("--venom-engine", type=Path, default=v_home_default / "target/release/engine")
+    parser.add_argument("--venom-engine", type=Path, default=None)
     parser.add_argument("--venom-authoring-player", type=Path)
     parser.add_argument("--plugins", default="all", help="comma-separated subset of destruction,terrain,light-baker or 'all'")
     parser.add_argument("--only", choices=["both", "venom", "rust"], default="both")
