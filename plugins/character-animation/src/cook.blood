@@ -517,7 +517,16 @@ pub fn cook_preset_json(name: str) -> str fails { AnimError } {
     if name == "attention" {
         return "{\"version\":1,\"kind\":\"attention\",\"id\":\"watch\",\"part\":\"Visual\",\"actors\":[\"lead\",\"peer\",\"extra\"],\"cadences\":[1,2,5],\"profiles\":{\"body\":{\"joint\":\"neck\",\"tip\":\"head\",\"options\":{\"point\":[2,1.6,4],\"limits\":[0.52,0.29],\"response\":[12,2.7],\"noise\":0.016,\"weight\":0.85}}},\"plan\":{\"owner\":\"lead\",\"point\":[1,1.6,4],\"keep\":[\"lead\"],\"slots\":2,\"changes\":1,\"interval\":12,\"fade\":8,\"margin\":1.25}}"
     }
-    fail anim_err("preset: choose guide, limb, dialogue, cycles or attention")
+    if name == "chooser" {
+        return "{\"version\":1,\"kind\":\"chooser\",\"id\":\"locomotionChooser\",\"table\":{\"name\":\"locomotionChooser\",\"columns\":[{\"name\":\"stance\",\"kind\":\"enum\",\"values\":[\"stand\",\"crouch\",\"prone\"]},{\"name\":\"speed\",\"kind\":\"range\"},{\"name\":\"inAir\",\"kind\":\"bool\"}],\"rows\":[{\"priority\":10,\"result\":\"jump\",\"cells\":[\"any\",\"any\",true]},{\"priority\":5,\"result\":\"sprint\",\"cells\":[\"stand\",[4.0,12.0],false]},{\"priority\":1,\"result\":\"walk\",\"cells\":[\"stand\",[0.1,4.0],false]},{\"priority\":0,\"fallback\":true,\"result\":\"idle\",\"cells\":[\"any\",\"any\",\"any\"]}]}}"
+    }
+    if name == "retarget" {
+        return "{\"version\":1,\"kind\":\"retarget\",\"id\":\"bipedScale\",\"retargeter\":{\"autoAlignRestPose\":true,\"enablePelvisDrop\":true,\"src\":{\"names\":[\"hips\",\"spine\",\"head\",\"thighL\",\"shinL\",\"footL\"],\"parents\":[-1,0,1,0,3,4],\"restLocalPos\":[[0,0.9,0],[0,0.35,0],[0,0.35,0],[0.12,-0.05,0],[0,-0.42,0],[0,-0.43,0]],\"rootIndex\":0,\"floorY\":0},\"dst\":{\"names\":[\"hips\",\"spine\",\"head\",\"thighL\",\"shinL\",\"footL\"],\"parents\":[-1,0,1,0,3,4],\"restLocalPos\":[[0,1.35,0],[0,0.52,0],[0,0.52,0],[0.18,-0.075,0],[0,-0.63,0],[0,-0.645,0]],\"rootIndex\":0,\"floorY\":0},\"chains\":[{\"name\":\"Spine\",\"kind\":\"spine\",\"srcBones\":[1,2],\"dstBones\":[1,2],\"ikBlend\":0},{\"name\":\"LegL\",\"kind\":\"leg\",\"srcBones\":[3,4,5],\"dstBones\":[3,4,5],\"ikBlend\":1,\"pinToFloor\":true}]}}"
+    }
+    if name == "facs" {
+        return "{\"version\":1,\"kind\":\"facs\",\"id\":\"heroFace\",\"enabled\":true,\"smoothing\":1.0,\"blinkMerge\":true,\"lipSyncMerge\":true,\"emotion\":{\"joy\":0.35,\"surprise\":0.1},\"weights\":{\"browInnerUp\":0.25}}"
+    }
+    fail anim_err("preset: choose guide, limb, dialogue, cycles, attention, chooser, retarget or facs")
 }
 
 // ============================================================================
@@ -1198,8 +1207,13 @@ priv fn cook_motion(
     files: pe_codec.SortedMap<str>,
     editing: bool,
 ) -> CookReply fails { AnimError } {
-    let m_allowed: [str; 12] = ["id", "version", "kind", "features", "contacts", "clips", "fallback", "required", "rows", "asset", "digest", "contactBounds"]
+    let m_allowed: [str; 13] = ["id", "version", "kind", "features", "contacts", "clips", "fallback", "required", "rows", "asset", "digest", "contactBounds", "poseSearchMode"]
     cook_keys_allowed(v, "motion", m_allowed)?
+    let has_explicit_psm = json_has(v, "poseSearchMode")
+    let pose_search_mode: PoseSearchMode = match json_get(v, "poseSearchMode") {
+        .Some(pv) => PoseSearchMode.from_str(cook_name(pv, "poseSearchMode")?)?
+        .None => PoseSearchMode.Auto
+    }
     let .Some(fv) = json_get(v, "features") else { fail anim_err("features: required") }
     let features = cook_unique_names(fv, "features", 1u64, MAX_LIBRARY_POINTS)?
     let contacts = match json_get(v, "contacts") {
@@ -1588,7 +1602,68 @@ priv fn cook_motion(
     let ci_bytes = if bounded { 4u64 * page_count } else { 0u64 }
     let comp_bytes = page_bytes * page_count + 4u64 * (17u64 * page_count + 7u64) + ci_bytes
     let ci_rep = if bounded { ",\"contactIndexBytes\":${ci_bytes}" } else { "" }
-    let report = "{${base_report}${sample_inputs_extra},\"analysis\":${analysis_json},\"pages\":${page_count},\"samples\":${total_samples},\"componentBytes\":${comp_bytes}${ci_rep}}"
+
+    let kd_rep = ""
+    let kd_product_opt: Option<CookProduct> = .None
+    if has_explicit_psm || total_samples > POSE_SEARCH_LINEAR_THRESHOLD {
+        kd_rep = ",\"poseSearchMode\":${json_esc(pose_search_mode.as_str())}"
+        if (compile || probe.is_some()) && should_use_kdtree(pose_search_mode, total_samples) {
+            let lib_comp_val = LibraryComponent {
+                count: page_count.to_u32()
+                points: features.len().to_u32()
+                tags: {
+                    let tv = Vec.with_capacity<[f32; 4]>(tags.len())
+                    for i in 0u64..tags.len() { tv.push([tags[i][0u64].to_f32(), tags[i][1u64].to_f32(), tags[i][2u64].to_f32(), tags[i][3u64].to_f32()]) }
+                    tv
+                }
+                format: {
+                    let fv = Vec.with_capacity<[f32; 4]>(format.len())
+                    for i in 0u64..format.len() { fv.push([format[i][0u64].to_f32(), format[i][1u64].to_f32(), format[i][2u64].to_f32(), format[i][3u64].to_f32()]) }
+                    fv
+                }
+                centroid: {
+                    let cv = Vec.with_capacity<[f32; 4]>(centroid.len())
+                    for i in 0u64..centroid.len() { cv.push([centroid[i][0u64].to_f32(), centroid[i][1u64].to_f32(), centroid[i][2u64].to_f32(), centroid[i][3u64].to_f32()]) }
+                    cv
+                }
+                span: {
+                    let sv = Vec.with_capacity<[f32; 4]>(span.len())
+                    for i in 0u64..span.len() { sv.push([span[i][0u64].to_f32(), span[i][1u64].to_f32(), span[i][2u64].to_f32(), span[i][3u64].to_f32()]) }
+                    sv
+                }
+                pages: clone_vec_opt_str(page_names.view_of())
+                normalization: [0.35f32, 1.5f32, 0.9f32, 1.0f32]
+                fallback: fallback.to_u32()
+            }
+            let pages_map = pe_codec.SortedMap.new<MotionPageComponent>()
+            for pi in 0u64..page_entities.len() {
+                if page_names[pi] is .Some(pid) {
+                    if (try std.json.Value.parse(page_entities[pi])) is .Ok(pev) {
+                        if pev.get_view("components") is .Some(cv) {
+                            if cv.get_view("MotionPage") is .Some(mpv) {
+                                if (try MotionPageComponent.from_json_value(mpv.to_owned())) is .Ok(mp) {
+                                    let _ = pages_map.insert(pid.clone(), move mp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let built_kd = build_library_kd_index(lib_comp_val, pages_map)
+            let kd_frames = built_kd.total_frames
+            let kd_nodes = built_kd.tree.nodes.len()
+            let kd_var = built_kd.tree.pca.explained_variance_ratio
+            kd_rep = "${kd_rep},\"kdTreeFrames\":${kd_frames},\"kdTreeNodes\":${kd_nodes},\"pcaExplainedVariance\":${json_fmt_f32(kd_var)}"
+            if compile {
+                kd_product_opt = .Some(CookProduct {
+                    id: "kdtree"
+                    mime: COOK_JSON_MIME
+                    data: "{\"id\":${json_esc(label)},\"mode\":${json_esc(pose_search_mode.as_str())},\"frames\":${kd_frames},\"nodes\":${kd_nodes},\"pcaDim\":${POSE_PCA_DIM},\"featureDim\":${POSE_FEATURE_DIM},\"explainedVariance\":${json_fmt_f32(kd_var)}}"
+                })
+            }
+        }
+    }
+    let report = "{${base_report}${sample_inputs_extra},\"analysis\":${analysis_json},\"pages\":${page_count},\"samples\":${total_samples},\"componentBytes\":${comp_bytes}${ci_rep}${kd_rep}}"
 
     let products = Vec.new<CookProduct>()
     if compile || probe.is_some() {
@@ -1634,8 +1709,118 @@ priv fn cook_motion(
         } else {
             eb.push_byte(93u8)
             products.push(CookProduct { id: "entities", mime: COOK_JSON_MIME, data: std.text.from_utf8_lossy(eb.view_of()) })
+            if kd_product_opt is .Some(kp) {
+                products.push(move kp)
+            }
         }
     }
+    CookReply { report_json: move report, products: move products }
+}
+
+// ============================================================================
+// 5. UE6-T3-E Document Cookers (`chooser`, `retarget`, `facs`)
+// ============================================================================
+
+priv fn cook_chooser(v: std.json.Value, label: str, compile: bool, probe: Option<std.json.Value>) -> CookReply fails { AnimError } {
+    let allowed: [str; 4] = ["id", "version", "kind", "table"]
+    cook_keys_allowed(v, "chooser", allowed)?
+    let .Some(tv) = json_get(v, "table") else { fail anim_err("chooser.table: required") }
+    let tbl_json = cook_canonical_json(tv)?
+    let tbl = ChooserTable.from_json(tbl_json)?
+    let products = Vec.new<CookProduct>()
+    if compile {
+        products.push(CookProduct {
+            id: "entities"
+            mime: COOK_JSON_MIME
+            data: "[{\"id\":${json_esc(label)},\"name\":${json_esc(label)},\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"PluginData\":{\"character-animation.Chooser\":${tbl_json}}}}]"
+        })
+    }
+    if probe is .Some(pargs) {
+        let eval_res = tbl.evaluate(ChooserContext.new())
+        let rname = tbl.result_name(eval_res)
+        let _ = pargs
+        products.push(CookProduct {
+            id: "case"
+            mime: COOK_JSON_MIME
+            data: "{\"table\":${json_esc(label)},\"defaultResult\":${json_fmt_opt_str(rname)},\"matched\":${if eval_res.matched { "true" } else { "false" }},\"usedFallback\":${if eval_res.used_fallback { "true" } else { "false" }},\"calls\":[{\"tick\":1,\"method\":\"registerChooser\",\"args\":{\"id\":${json_esc(label)},\"table\":${tbl_json}}},{\"tick\":1,\"method\":\"evaluateChooser\",\"args\":{\"table\":${json_esc(label)},\"values\":{}}}]}"
+        })
+    }
+    let report = "{\"tableName\":${json_esc(tbl.name)},\"columns\":${tbl.col_kinds.len()},\"rows\":${tbl.rows.len()},\"tags\":${tbl.tag_names.len()}}"
+    CookReply { report_json: move report, products: move products }
+}
+
+priv fn cook_retarget(v: std.json.Value, label: str, compile: bool, probe: Option<std.json.Value>) -> CookReply fails { AnimError } {
+    let allowed: [str; 4] = ["id", "version", "kind", "retargeter"]
+    cook_keys_allowed(v, "retarget", allowed)?
+    let .Some(rv) = json_get(v, "retargeter") else { fail anim_err("retarget.retargeter: required") }
+    let ret = retarget_parse_def(rv)?
+    let ret_json = cook_canonical_json(rv)?
+    let products = Vec.new<CookProduct>()
+    if compile {
+        products.push(CookProduct {
+            id: "entities"
+            mime: COOK_JSON_MIME
+            data: "[{\"id\":${json_esc(label)},\"name\":${json_esc(label)},\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"PluginData\":{\"character-animation.Retargeter\":${ret_json}}}}]"
+        })
+    }
+    if probe is .Some(_) {
+        let rest_pose = RetargetPose.from_rest(ret.src)
+        let solved = ret.retarget(rest_pose, Vec.new<RetargetPinOverride>().view_of())
+        products.push(CookProduct {
+            id: "case"
+            mime: COOK_JSON_MIME
+            data: "{\"retargeter\":${json_esc(label)},\"dstBones\":${solved.global_pos.len()},\"heightScale\":${json_fmt_f32(ret.height_scale)},\"strideScale\":${json_fmt_f32(ret.stride_scale)},\"calls\":[{\"tick\":1,\"method\":\"registerRetargeter\",\"args\":{\"id\":${json_esc(label)},\"retargeter\":${ret_json}}},{\"tick\":1,\"method\":\"retarget\",\"args\":{\"retargeter\":${json_esc(label)}}}]}"
+        })
+    }
+    let report = "{\"srcBones\":${ret.src.parents.len()},\"dstBones\":${ret.dst.parents.len()},\"chains\":${ret.chains.len()},\"heightScale\":${json_fmt_f32(ret.height_scale)},\"strideScale\":${json_fmt_f32(ret.stride_scale)}}"
+    CookReply { report_json: move report, products: move products }
+}
+
+priv fn cook_facs(v: std.json.Value, label: str, compile: bool, probe: Option<std.json.Value>) -> CookReply fails { AnimError } {
+    let allowed: [str; 9] = ["id", "version", "kind", "enabled", "smoothing", "blinkMerge", "lipSyncMerge", "emotion", "weights"]
+    cook_keys_allowed(v, "facs", allowed)?
+    // Strip common document envelope keys before parsing FacsActorConfig
+    let clean_k = std.buf.new<str>()
+    let clean_v = std.buf.new<std.json.Value>()
+    if v is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if k != "id" && k != "version" && k != "kind" {
+                clean_k.push(k.clone())
+                clean_v.push(values[i].clone())
+            }
+        }
+    }
+    let clean_obj = std.json.Value.Object { keys: move clean_k, values: move clean_v }
+    let def_facs = FacsActorConfig.default()
+    let cfg = facs_parse_actor_config(clean_obj, move def_facs)?
+    let cfg_json = cook_canonical_json(clean_obj)?
+    let products = Vec.new<CookProduct>()
+    if compile {
+        products.push(CookProduct {
+            id: "entities"
+            mime: COOK_JSON_MIME
+            data: "[{\"id\":${json_esc(label)},\"name\":${json_esc(label)},\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"PluginData\":{\"character-animation.Facs\":${cfg_json}}}}]"
+        })
+    }
+    if probe is .Some(_) {
+        let rig = FacsRig.default_metahuman()
+        let _ = rig.drive_speech_and_emotion(0.0f32, [ZERO_V4; 8], cfg.emotion)
+        for oi in 0u64..cfg.overrides.len() {
+            rig.set_target(cfg.overrides[oi].channel.to_u64(), cfg.overrides[oi].weight)
+        }
+        rig.snap_to_targets()
+        let active_n = 0u64
+        for ch in 0u64..FACS_CHANNEL_COUNT {
+            if rig.final_weights[ch] > 1.0e-4f32 { active_n += 1u64 }
+        }
+        products.push(CookProduct {
+            id: "case"
+            mime: COOK_JSON_MIME
+            data: "{\"actor\":${json_esc(label)},\"channels\":52,\"activeChannels\":${active_n},\"calls\":[{\"tick\":1,\"method\":\"facs\",\"args\":{\"actor\":${json_esc(label)},\"enabled\":${if cfg.enabled { "true" } else { "false" }},\"smoothing\":${json_fmt_f32(cfg.smoothing)},\"snap\":true}},{\"tick\":2,\"method\":\"facsState\",\"args\":{\"actor\":${json_esc(label)}}}]}"
+        })
+    }
+    let report = "{\"channels\":52,\"enabled\":${if cfg.enabled { "true" } else { "false" }},\"smoothing\":${json_fmt_f32(cfg.smoothing)},\"blinkMerge\":${if cfg.blink_merge { "true" } else { "false" }},\"lipSyncMerge\":${if cfg.lip_sync_merge { "true" } else { "false" }},\"overrides\":${cfg.overrides.len()}}"
     CookReply { report_json: move report, products: move products }
 }
 
@@ -1898,8 +2083,14 @@ pub fn cook_handle(
         cook_motion(src, label, do_compile, probe_opt, files, editing)?
     } else if kind == "attention" {
         cook_attention(src, do_compile, probe_opt)?
+    } else if kind == "chooser" {
+        cook_chooser(src, label, do_compile, probe_opt)?
+    } else if kind == "retarget" {
+        cook_retarget(src, label, do_compile, probe_opt)?
+    } else if kind == "facs" {
+        cook_facs(src, label, do_compile, probe_opt)?
     } else {
-        fail anim_err("kind: choose rig, speech, motion or attention")
+        fail anim_err("kind: choose rig, speech, motion, attention, chooser, retarget or facs")
     }
 
     let out_products = Vec.with_capacity<CookProduct>(reply.products.len() + 1u64)

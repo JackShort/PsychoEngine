@@ -1,0 +1,837 @@
+/// End-to-end live simulation, `WorldPlugin`, CoW rollback, snapshot/restore,
+/// `shift_frame`, `SimPool` 1T==4T, and authoring/cooker integration tests for W9-P3:
+/// 1. 100k PCA KD-Tree Motion Matching (legacy <=2048 linear parity, explicit `poseSearchMode: "kdtree"`,
+///    automatic >2,048-frame switch, standalone 100k DB registration & queries, `SimPool` 1T==4T).
+/// 2. 0-Alloc Chooser Tables (`registerChooser`, `bindChooser`, `autoApplyMover`, `evaluateChooser`,
+///    strictly 0 heap allocs per `SimState.evaluate_chooser`).
+/// 3. Universal Cross-Proportion IK Retargeter (`registerRetargeter`, `bindRetarget`,
+///    `applyToPoseCache` -> `world.PluginServices.joint` (`PoseProvider`), pins, `shift_frame`).
+/// 4. 52-Channel ARKit/MetaHuman FACS Facial Rig (`facs: true`, Performer & Dialogue lip-sync/blink
+///    merge, critically-damped smoothing, pair/triple correctives, `writePresentation` -> `world.Poses`).
+/// 5. Dual-Quaternion Skinning (`skinningMode: "dualQuat"`, 180° twist 100% volume preservation vs LBS
+///    collapse, `SimPool` >= 4 actors 1T==4T, `shift_frame`, `skinning`/`skinVertices` queries).
+/// 6. CoW shared-state scaling proof (`docs/shared-state.md`: O(1) allocs on `.clone()` across 200 actors +
+///    100k KD-Tree), legacy `PEAN` v1 byte-exact trailer omission, and `SimPlugin.carry`.
+/// 7. Authoring & Cooker integration (`animation.configure`/`config` UE6 fields, `chooser`/`retarget`/`facs`
+///    and `motion`+`kdtree` cookers, `PluginData` world load & validation).
+namespace pe_animation
+
+priv fn w9_parse_json(raw: str) -> std.json.Value {
+    std.json.Value.parse(raw) catch { std.json.Bad { .. } => { assert false; std.json.Value.Null } }
+}
+
+priv fn w9_make_world_project(plugin_configs_json: str, entities_extra: str) -> world.Project {
+    let flat = "{\"form\":\"flat\",\"elevation\":0.0}"
+    let game_json = "{\"schema\":1,\"id\":\"w9-anim\",\"name\":\"W9 Anim Test\",\"scene\":\"main\",\"seed\":1978,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{\"waterY\":-10},\"terrain\":${flat},\"play\":{\"state\":{},\"controls\":{\"move\":false}},\"pluginConfigs\":${plugin_configs_json}}"
+    let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,3,9]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}}${entities_extra}]}"
+    let texts = world.ProjectTexts.new(game_json)
+    let _ = texts.scenes.insert("main", scene_json)
+    let _ = texts.scripts.insert("game", "")
+    let r = world.read_project(texts)
+    assert r.issues.is_empty()
+    r.project.clone_project()
+}
+
+priv fn w9_build_cycles_entities_json() -> str {
+    let c_src = cook_preset_json("cycles") catch { AnimError { .. } => { assert false; return "" } }
+    let comp = cook_handle("compile", "{\"source\":${c_src}}", pe_codec.SortedMap.new<str>()) catch { AnimError { .. } => { assert false; return "" } }
+    let .Some(ents_raw) = comp.find_product("entities") else { assert false; return "" }
+    let .List { items } = w9_parse_json(ents_raw) else { assert false; return "" }
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    for i in 0u64..items.len() {
+        let ent = items[i]
+        let .Some(.Str { value: eid }) = json_get(ent, "id") else { continue }
+        let .Some(.Object { keys: ck, values: cv }) = json_get(ent, "components") else { continue }
+        let pd = std.bytes.Bytes.with_capacity(512u64)
+        pd.push_byte(123u8)
+        for j in 0u64..ck.len() {
+            if j > 0u64 { pd.push_byte(44u8) }
+            pd.push_str("\"character-animation.${ck[j]}\":${std.json.encode<std.json.Value>(cv[j])}")
+        }
+        pd.push_byte(125u8)
+        b.push_str(",{\"id\":${json_esc(eid)},\"name\":${json_esc(eid)},\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"PluginData\":${std.text.from_utf8_lossy(pd.view_of())}}}")
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Builds a synthetic `n_pages * 16`-frame paged `Library` directly in `AnimationState`
+/// (used to verify automatic `> 2,048`-frame KD-Tree switching with zero JSON overhead).
+priv fn w9_attach_large_library(mut st: AnimationState, lib_id: str, n_pages: u64) {
+    let points = 2u64
+    let stride = sample_stride(points)
+    let lib = LibraryComponent.default()
+    lib.count = n_pages.to_u32()
+    lib.points = points.to_u32()
+    lib.fallback = 1u32
+    lib.tags = Vec.with_capacity<[f32; 4]>(n_pages)
+    lib.format = Vec.with_capacity<[f32; 4]>(n_pages)
+    lib.centroid = Vec.with_capacity<[f32; 4]>(n_pages)
+    lib.span = Vec.with_capacity<[f32; 4]>(n_pages)
+    lib.pages = Vec.with_capacity<Option<str>>(n_pages)
+
+    let half_pages = n_pages / 2u64
+    for j in 0u64..n_pages {
+        let is_run = j >= half_pages
+        let clip_id: f32 = if is_run { 2.0f32 } else { 1.0f32 }
+        let action_id: f32 = if is_run { 2.0f32 } else { 1.0f32 }
+        let clip_local_page = if is_run { j - half_pages } else { j }
+        let clip_frames = (if is_run { n_pages - half_pages } else { half_pages }) * 16u64
+        let speed: f32 = if is_run { 3.5f32 + (clip_local_page % 8u64).to_f32() * 0.1f32 } else { 0.8f32 + (clip_local_page % 8u64).to_f32() * 0.05f32 }
+        let pid = "${lib_id}_p${j}"
+        let samples = Vec.filled<[f32; 4]>(16u64 * stride, ZERO_V4)
+        let period = clip_frames.to_f32() / 30.0f32
+        for local in 0u64..16u64 {
+            let fidx = clip_local_page * 16u64 + local
+            let t = fidx.to_f32() / 30.0f32
+            let ph = (fidx % 32u64).to_f32() / 32.0f32 * TAU_F32
+            let base = local * stride
+            samples[base + 0u64] = [t, period, if (fidx % 2u64) == 0u64 { 1.0f32 } else { 2.0f32 }, 0.0f32]
+            samples[base + 1u64] = [0.0f32, speed, 0.0f32, 1.0f32]
+            samples[base + 2u64] = [0.0f32, speed * 0.2f32, 0.0f32, speed * 0.4f32]
+            samples[base + 3u64] = [0.0f32, speed * 0.7f32, 1.0f32, 0.0f32]
+            samples[base + 4u64] = [-0.14f32, 0.08f32 * pe_math.f32_max(pe_math.libm_sin_f32(ph), 0.0f32), 0.20f32 * pe_math.libm_cos_f32(ph), 0.0f32]
+            samples[base + 5u64] = [0.14f32, 0.08f32 * pe_math.f32_max(-pe_math.libm_sin_f32(ph), 0.0f32), -0.20f32 * pe_math.libm_cos_f32(ph), 0.0f32]
+        }
+        let _ = st.motion_pages.insert(pid.clone(), MotionPageComponent { samples: move samples })
+        lib.tags.push([clip_id, 1.0f32, action_id, (4096u32 | 3u32).to_f32()])
+        lib.format.push([16.0f32, (clip_local_page * 16u64).to_f32(), 30.0f32, clip_frames.to_f32()])
+        lib.centroid.push([0.0f32, speed, 0.0f32, 1.0f32])
+        lib.span.push([0.0f32, 0.0f32, 1.0f32, 1.0f32])
+        lib.pages.push(.Some(move pid))
+    }
+    let _ = st.libraries.insert(lib_id.clone(), move lib)
+}
+
+priv fn w9_build_100k_kdtree() -> PoseKdTree {
+    let n: u64 = 100_000u64
+    let builder = PoseDatabaseBuilder.with_capacity(n, default_pose_feature_weights())
+    for i in 0u64..n {
+        let clip_id = (i / 1000u64).to_u32() + 1u32
+        let fic = (i % 1000u64).to_u32()
+        let speed = 0.5f32 + (clip_id % 10u32).to_f32() * 0.45f32
+        let ang = (clip_id.to_f32() * 0.37f32) + (fic.to_f32() * 0.013f32)
+        let (sa, ca) = (pe_math.libm_sin_f32(ang), pe_math.libm_cos_f32(ang))
+        let ph = (fic % 48u32).to_f32() / 48.0f32 * TAU_F32
+        let feat = pack_pose_feature(PoseSampleInput {
+            traj_pos_20: [sa * speed * 0.2f32, ca * speed * 0.2f32]
+            traj_dir_20: [sa, ca]
+            traj_pos_40: [sa * speed * 0.4f32, ca * speed * 0.4f32]
+            traj_dir_40: [sa, ca]
+            traj_pos_60: [sa * speed * 0.6f32, ca * speed * 0.6f32]
+            traj_dir_60: [sa, ca]
+            left_foot_pos: [-0.14f32, 0.06f32 * pe_math.f32_max(pe_math.libm_sin_f32(ph), 0.0f32), 0.18f32 * pe_math.libm_cos_f32(ph)]
+            right_foot_pos: [0.14f32, 0.06f32 * pe_math.f32_max(-pe_math.libm_sin_f32(ph), 0.0f32), -0.18f32 * pe_math.libm_cos_f32(ph)]
+            left_foot_vel: [0.0f32, speed * pe_math.libm_cos_f32(ph)]
+            right_foot_vel: [0.0f32, -speed * pe_math.libm_cos_f32(ph)]
+            hip_vel: [sa * speed, ca * speed]
+        })
+        builder.add_frame(clip_id, fic, 3u32, feat)
+    }
+    PoseKdTree.build(builder)
+}
+
+// ============================================================================
+// TEST 1: KD-Tree Live Simulation Wiring (<=2048 Parity, Explicit, Auto >2048, 100k DB)
+// ============================================================================
+
+test "W9-P3: KD-Tree live SimState wiring (legacy <=2048 parity, explicit kdtree, auto >2048, 100k DB & 1T==4T)" {
+    let cycles_ents = w9_build_cycles_entities_json()
+    let mover_ent = ",{\"id\":\"hero\",\"name\":\"hero\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"PluginData\":{\"character-animation.Mover\":{\"library\":\"steps\",\"input\":[[0,0,0,1],[0,0,0,0],[0,0,0,0],[0,0,0,0],[2,1,0.18,0],[0,0,0,0]]},\"character-animation.MotionDetails\":{}}}}"
+
+    // 1A. Legacy <=2048 frames in default Auto mode: NO KD-Tree built, NO AUE6 snapshot trailer!
+    let proj_auto = w9_make_world_project("{\"character-animation\":{\"enabled\":true}}", "${cycles_ents}${mover_ent}")
+    let terrain_a = proj_auto.game.terrain_or_default()
+    let .Ok(run_auto) = world.Run.start_with(proj_auto, "", world.StillModule.new(), AnimWithObserver.new(), 1978u32) else { assert false; return }
+    assert run_auto.step_n(3u32) is .Ok(_)
+    if run_auto.plugins.anim is .Some(st_auto) {
+        assert st_auto.anim.kd_trees.is_empty()
+        assert !has_ue6_state(st_auto.anim)
+        let q_auto = world.PluginSet.query(
+            run_auto.plugins, PLUGIN_ID, "match", "{\"actor\":\"hero\"}",
+            world.PluginTick.at(3u32, 1978u32, -10.0f32), terrain_a, run_auto.state.play.physics, run_auto.state.play.poses,
+        )
+        assert q_auto is .Ok(raw) && !raw.contains("\"searchBackend\":\"kdtree\"")
+    } else { assert false }
+
+    // 1B. Explicit `poseSearchMode: "kdtree"` on cooked `cycles`: builds KD-Tree, runs live, triggers inertializer on clip switch!
+    let proj_kd = w9_make_world_project("{\"character-animation\":{\"enabled\":true,\"poseSearchMode\":\"kdtree\"}}", "${cycles_ents}${mover_ent}")
+    let terrain_k = proj_kd.game.terrain_or_default()
+    let .Ok(run_kd) = world.Run.start_with(proj_kd, "", world.StillModule.new(), AnimWithObserver.new(), 1978u32) else { assert false; return }
+    assert run_kd.step_n(2u32) is .Ok(_)
+    if run_kd.plugins.anim is .Some(st_k0) {
+        assert st_k0.anim.kd_trees.contains("steps")
+        assert st_k0.anim.kd_last_results.contains("hero")
+        // Verify initial idle clip (clip 1 = "wait")
+        if st_k0.anim.movers.get_view("hero") is .Some(m0) {
+            assert m0.state[0u64][0u64] == 1.0f32
+        } else { assert false }
+    } else { assert false }
+
+    // Switch intent to walk velocity -> KD-Tree switches to clip 2 ("walk") & triggers PoseInertializer!
+    let tk2 = world.PluginTick.at(2u32, 1978u32, -10.0f32)
+    let cmd_int = world.PluginSet.command(
+        mut run_kd.plugins, PLUGIN_ID, "intent",
+        "{\"actor\":\"hero\",\"input\":[[0,1.25,0,1],[0,0.25,0,0.5],[0,0.875,0,0],[0,2,0,0],[2,1,0.18,0],[0,0,0,0]]}",
+        tk2, terrain_k, mut run_kd.state.play.physics, mut run_kd.state.play.poses,
+    )
+    assert cmd_int is .Ok(r) && r.contains("\"accepted\":true")
+    assert run_kd.step_n(2u32) is .Ok(_)
+
+    let q_match = world.PluginSet.query(
+        run_kd.plugins, PLUGIN_ID, "match", "{\"actor\":\"hero\"}",
+        world.PluginTick.at(4u32, 1978u32, -10.0f32), terrain_k, run_kd.state.play.physics, run_kd.state.play.poses,
+    )
+    assert q_match is .Ok(raw) && raw.contains("\"searchBackend\":\"kdtree\"") && raw.contains("\"found\":true")
+
+    let q_state = world.PluginSet.query(
+        run_kd.plugins, PLUGIN_ID, "poseSearchState", "{\"actor\":\"hero\",\"database\":\"steps\"}",
+        world.PluginTick.at(4u32, 1978u32, -10.0f32), terrain_k, run_kd.state.play.physics, run_kd.state.play.poses,
+    )
+    assert q_state is .Ok(raw) && raw.contains("\"poseSearchMode\":\"kdtree\"") && raw.contains("\"hasResult\":true")
+
+    if run_kd.plugins.anim is .Some(st_k1) {
+        if st_k1.anim.movers.get_view("hero") is .Some(m1) {
+            assert m1.state[0u64][0u64] == 2.0f32
+        } else { assert false }
+        assert st_k1.anim.kd_inertializers.contains("hero")
+    } else { assert false }
+
+    // 1C. Automatic >2,048-frame Library switch in default Auto mode + SimPool 1T == 4T + snapshot/restore!
+    let st_1t = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => { assert false; return } }
+    w9_attach_large_library(mut st_1t, "bigLib", 160u64) // 160 * 16 = 2,560 frames > 2,048!
+    for mi in 0u64..4u64 {
+        let mid = "runner_${mi}"
+        let mv = MoverComponent.default()
+        mv.library = .Some("bigLib")
+        let spd = if (mi % 2u64) == 0u64 { 3.6f32 } else { 0.85f32 }
+        mv.input = [[0.0f32, spd, 0.0f32, 1.0f32], ZERO_V4, ZERO_V4, ZERO_V4, [2.0f32, 1.0f32, 0.18f32, 0.0f32], ZERO_V4]
+        let _ = st_1t.movers.insert(mid.clone(), move mv)
+        let _ = st_1t.motion_details.insert(move mid, MotionDetailsComponent.default())
+    }
+    let st_4t = st_1t.clone()
+    let empty_phys = AnimPhysics.new()
+    let empty_poses = pe_codec.SortedMap.new<AnimPresentation>()
+
+    let ok_1t = std.sync.SimPool.with_threads<bool>(1u64, || -> bool {
+        let p = empty_phys.clone()
+        for t in 1u32..=4u32 {
+            if (try st_1t.pre_physics_world(t, DT_60HZ, 1978u32, mut p, empty_poses)).is_err() { return false }
+        }
+        true
+    })
+    let ok_4t = std.sync.SimPool.with_threads<bool>(4u64, || -> bool {
+        let p = empty_phys.clone()
+        for t in 1u32..=4u32 {
+            if (try st_4t.pre_physics_world(t, DT_60HZ, 1978u32, mut p, empty_poses)).is_err() { return false }
+        }
+        true
+    })
+    assert ok_1t && ok_4t
+    // Auto mode automatically indexed the 2,560-frame library!
+    assert st_1t.kd_trees.contains("bigLib")
+    assert st_1t.kd_last_results.len() == 4u64
+    for mi in 0u64..4u64 {
+        let .Some(kr) = st_1t.kd_last_results.get_view("runner_${mi}") else { assert false; return }
+        assert kr.nodes_visited > 0u32 && kr.leaves_visited > 0u32 && kr.leaves_visited < 160u32
+        let .Some(mv) = st_1t.movers.get_view("runner_${mi}") else { assert false; return }
+        let expected_clip = if (mi % 2u64) == 0u64 { 2.0f32 } else { 1.0f32 }
+        assert mv.state[0u64][0u64] == expected_clip
+    }
+    let snap_1t = pe_plugin.PluginState.snapshot(st_1t)
+    let snap_4t = pe_plugin.PluginState.snapshot(st_4t)
+    assert snap_1t == snap_4t
+
+    // Snapshot/restore rebuilds derived KD-Tree deterministically and keeps future ticks bit-exact!
+    let restored = AnimationState.default()
+    assert (try pe_plugin.PluginState.restore(mut restored, snap_1t.view_of())).is_ok()
+    assert restored.kd_trees.contains("bigLib")
+    let p_a = empty_phys.clone(); let p_b = empty_phys.clone()
+    assert (try st_1t.pre_physics_world(5u32, DT_60HZ, 1978u32, mut p_a, empty_poses)).is_ok()
+    assert (try restored.pre_physics_world(5u32, DT_60HZ, 1978u32, mut p_b, empty_poses)).is_ok()
+    assert pe_plugin.PluginState.snapshot(st_1t) == pe_plugin.PluginState.snapshot(restored)
+
+    // 1D. Live 100k-frame standalone PoseKdTree in SimState + poseSearch query + CoW rollback!
+    let sim_100k = SimState { anim: AnimationState.default() }
+    let tree_100k = w9_build_100k_kdtree()
+    assert tree_100k.frame_count == 100_000u64
+    sim_100k.register_pose_kdtree("loco100k", move tree_100k)
+    let q_feat = pack_pose_feature(PoseSampleInput {
+        traj_pos_20: [0.0f32, 0.5f32], traj_dir_20: [0.0f32, 1.0f32],
+        traj_pos_40: [0.0f32, 1.0f32], traj_dir_40: [0.0f32, 1.0f32],
+        traj_pos_60: [0.0f32, 1.5f32], traj_dir_60: [0.0f32, 1.0f32],
+        left_foot_pos: [-0.14f32, 0.0f32, 0.18f32], right_foot_pos: [0.14f32, 0.0f32, -0.18f32],
+        left_foot_vel: [0.0f32, 2.5f32], right_foot_vel: [0.0f32, -2.5f32], hip_vel: [0.0f32, 2.5f32],
+    })
+    let res_100k = sim_100k.query_pose_kdtree("loco100k", PosePerformerQuery.new(q_feat, 0u32, 0u32, POSE_INVALID_FRAME))
+    assert res_100k.frame_index != POSE_INVALID_FRAME && res_100k.nodes_visited > 0u32 && res_100k.leaves_visited < 256u32
+
+    // Also test JSON `registerPoseDb` + `poseSearch` + snapshot/restore on a compact standalone DB
+    let sim_db = AnimationState.default()
+    let reg_resp = sim_db.script_command(
+        "registerPoseDb",
+        "{\"id\":\"miniDb\",\"frames\":[{\"clipId\":1,\"frameInClip\":0,\"features\":[0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0]},{\"clipId\":2,\"frameInClip\":5,\"features\":[0,0.4,0,1,0,0.8,0,1,0,1.2,0,1,-0.1,0,0.2,0.1,0,-0.2,0,2,0,-2,0,2]}]}",
+        0u32, empty_phys, empty_poses,
+    ) catch { AnimError { .. } => { assert false; return } }
+    assert reg_resp.contains("\"accepted\":true") && reg_resp.contains("\"frames\":2")
+    let snap_db = pe_plugin.PluginState.snapshot(sim_db)
+    let rest_db = AnimationState.default()
+    assert (try pe_plugin.PluginState.restore(mut rest_db, snap_db.view_of())).is_ok()
+    let q_db = rest_db.script_query(
+        "poseSearch",
+        "{\"database\":\"miniDb\",\"features\":[0,0.4,0,1,0,0.8,0,1,0,1.2,0,1,-0.1,0,0.2,0.1,0,-0.2,0,2,0,-2,0,2]}",
+        1u32, empty_phys, empty_poses,
+    ) catch { AnimError { .. } => { assert false; return } }
+    assert q_db.contains("\"found\":true") && q_db.contains("\"clipId\":2") && q_db.contains("\"frameInClip\":5")
+}
+
+// ============================================================================
+// TEST 2: Chooser Tables Live WorldPlugin Wiring (0-Alloc, autoApplyMover, Rollback)
+// ============================================================================
+
+test "W9-P3: Chooser Tables live SimState wiring (autoApplyMover, 0-alloc evaluate_chooser, CoW rollback & snapshot)" {
+    let cycles_ents = w9_build_cycles_entities_json()
+    let mover_ent = ",{\"id\":\"hero\",\"name\":\"hero\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"PluginData\":{\"character-animation.Mover\":{\"library\":\"steps\",\"input\":[[0,0.5,0,1],[0,0,0,0],[0,0,0,0],[0,1,0,0],[2,1,0.18,0],[0,0,0,0]]},\"character-animation.MotionDetails\":{}}}}"
+    let proj = w9_make_world_project("{\"character-animation\":{\"enabled\":true}}", "${cycles_ents}${mover_ent}")
+    let terrain = proj.game.terrain_or_default()
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), AnimWithObserver.new(), 1978u32) else { assert false; return }
+
+    let t0 = world.PluginTick.at(0u32, 1978u32, -10.0f32)
+    let tbl_json = "{\"name\":\"loco\",\"columns\":[{\"name\":\"stance\",\"kind\":\"enum\",\"values\":[\"stand\",\"crouch\"]},{\"name\":\"speed\",\"kind\":\"range\"},{\"name\":\"inAir\",\"kind\":\"bool\"}],\"rows\":[{\"priority\":10,\"result\":\"walk\",\"resultId\":2,\"cells\":[\"stand\",[0.4,5.0],false]},{\"priority\":1,\"fallback\":true,\"result\":\"wait\",\"resultId\":1,\"cells\":[\"any\",\"any\",\"any\"]}]}"
+    let r_reg = world.PluginSet.command(
+        mut run.plugins, PLUGIN_ID, "registerChooser", "{\"id\":\"loco\",\"table\":${tbl_json}}",
+        t0, terrain, mut run.state.play.physics, mut run.state.play.poses,
+    )
+    assert r_reg is .Ok(raw) && raw.contains("\"accepted\":true") && raw.contains("\"rows\":2")
+
+    // Bind chooser to hero with autoApplyMover=true -> speed=1.5 selects resultId=2 ("walk")!
+    let r_bind = world.PluginSet.command(
+        mut run.plugins, PLUGIN_ID, "bindChooser",
+        "{\"actor\":\"hero\",\"table\":\"loco\",\"autoApplyMover\":true,\"values\":{\"stance\":\"stand\",\"speed\":1.5,\"inAir\":false}}",
+        t0, terrain, mut run.state.play.physics, mut run.state.play.poses,
+    )
+    assert r_bind is .Ok(raw) && raw.contains("\"accepted\":true") && raw.contains("\"result\":\"walk\"") && raw.contains("\"resultId\":2")
+
+    assert run.step_n(2u32) is .Ok(_)
+    // Mover automatically received action=2 from chooser and matched clip 2 ("walk")!
+    if run.plugins.anim is .Some(st) {
+        if st.anim.movers.get_view("hero") is .Some(mv) {
+            assert mv.input[3u64][1u64] == 2.0f32
+            assert mv.state[0u64][0u64] == 2.0f32
+        } else { assert false }
+
+        // Prove STRICTLY ZERO heap allocations on `SimState.evaluate_chooser`!
+        let ctx = ChooserContext.new()
+        ctx.set_enum(0u64, 0u32)
+        ctx.set_num(1u64, 2.2f32)
+        ctx.set_bool(2u64, false)
+        let _warm = st.evaluate_chooser("loco", ctx)
+        let alloc_before = std.perf.heap_allocs()
+        let hits = 0u64
+        for _ in 0u64..500u64 {
+            let r = st.evaluate_chooser("loco", ctx)
+            if r.matched && r.result_id == 2u32 { hits += 1u64 }
+        }
+        let alloc_after = std.perf.heap_allocs()
+        assert hits == 500u64
+        assert alloc_after == alloc_before
+
+        // CoW copy + mutate/rollback + snapshot/restore roundtrip
+        let snap_orig = pe_plugin.PluginState.snapshot(st)
+        let copy = st.clone()
+        let empty_phys = AnimPhysics.new()
+        let empty_poses = pe_codec.SortedMap.new<AnimPresentation>()
+        let r_rebind = copy.anim.script_command(
+            "bindChooser", "{\"actor\":\"hero\",\"table\":\"loco\",\"autoApplyMover\":true,\"values\":{\"stance\":\"crouch\",\"speed\":0.0,\"inAir\":false}}",
+            2u32, empty_phys, empty_poses,
+        ) catch { AnimError { .. } => { assert false; return } }
+        assert r_rebind.contains("\"usedFallback\":true") && r_rebind.contains("\"resultId\":1")
+        // Original untouched!
+        assert pe_plugin.PluginState.snapshot(st) == snap_orig
+
+        // Snapshot/restore preserves chooser table & actor binding identically!
+        let restored = SimState { anim: AnimationState.default() }
+        assert (try pe_plugin.PluginState.restore(mut restored, snap_orig.view_of())).is_ok()
+        let r_rest = restored.evaluate_chooser("loco", ctx)
+        assert r_rest.matched && r_rest.result_id == 2u32
+        assert pe_plugin.PluginState.snapshot(restored) == snap_orig
+    } else { assert false }
+
+    // Script query `evaluateChooser` with override values hits fallback
+    let q_fb = world.PluginSet.query(
+        run.plugins, PLUGIN_ID, "evaluateChooser",
+        "{\"table\":\"loco\",\"values\":{\"stance\":\"crouch\",\"speed\":0.0,\"inAir\":true}}",
+        world.PluginTick.at(2u32, 1978u32, -10.0f32), terrain, run.state.play.physics, run.state.play.poses,
+    )
+    assert q_fb is .Ok(raw) && raw.contains("\"usedFallback\":true") && raw.contains("\"result\":\"wait\"")
+}
+
+// ============================================================================
+// TEST 3: Universal IK Retargeter Live WorldPlugin Wiring + PoseProvider + shift_frame
+// ============================================================================
+
+test "W9-P3: Universal IK Retargeter live WorldPlugin wiring (2x T->A pose, PoseProvider, shift_frame, rollback, snapshot)" {
+    let proj = w9_make_world_project(
+        "{\"character-animation\":{\"enabled\":true,\"publishPoses\":true}}",
+        ",{\"id\":\"giant\",\"name\":\"giant\",\"components\":{\"Transform\":{\"translation\":[1,0,2]},\"Visual\":{\"kind\":\"box\",\"size\":[1,3.6,1]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.5,1.8,0.5]}}}}",
+    )
+    let terrain = proj.game.terrain_or_default()
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), AnimWithObserver.new(), 1978u32) else { assert false; return }
+
+    // Register a 1.0x T-pose -> 2.0x A-pose (45-deg arm droop) retargeter via command!
+    let ret_def = "{\"id\":\"t_to_giant_a\",\"autoAlignRestPose\":true,\"enablePelvisDrop\":true,\"src\":{\"names\":[\"Pelvis\",\"Spine\",\"L_Hip\",\"L_Knee\",\"L_Ankle\",\"R_Shoulder\",\"R_Elbow\",\"R_Hand\"],\"parents\":[-1,0,0,2,3,1,5,6],\"restLocalPos\":[[0,0.94,0],[0,0.46,0],[-0.11,0,0],[0,-0.44,0],[0,-0.42,0],[0.18,0,0],[0.30,0,0],[0.28,0,0]],\"rootIndex\":0,\"floorY\":0},\"dst\":{\"names\":[\"Pelvis\",\"Spine\",\"L_Hip\",\"L_Knee\",\"L_Ankle\",\"R_Shoulder\",\"R_Elbow\",\"R_Hand\"],\"parents\":[-1,0,0,2,3,1,5,6],\"restLocalPos\":[[0,1.88,0],[0,0.92,0],[-0.22,0,0],[0,-0.88,0],[0,-0.84,0],[0.36,0,0],[0.424264,-0.424264,0],[0.395980,-0.395980,0]],\"rootIndex\":0,\"floorY\":0},\"chains\":[{\"name\":\"Spine\",\"kind\":\"spine\",\"srcBones\":[1],\"dstBones\":[1],\"ikBlend\":0},{\"name\":\"LeftLeg\",\"kind\":\"leg\",\"srcBones\":[2,3,4],\"dstBones\":[2,3,4],\"ikBlend\":1,\"pinToFloor\":true},{\"name\":\"RightArm\",\"kind\":\"arm\",\"srcBones\":[5,6,7],\"dstBones\":[5,6,7],\"ikBlend\":1}]}"
+    let t0 = world.PluginTick.at(0u32, 1978u32, -10.0f32)
+    let r_reg = world.PluginSet.command(
+        mut run.plugins, PLUGIN_ID, "registerRetargeter", ret_def,
+        t0, terrain, mut run.state.play.physics, mut run.state.play.poses,
+    )
+    assert r_reg is .Ok(raw) && raw.contains("\"accepted\":true") && raw.contains("\"heightScale\":2")
+
+    let r_bind = world.PluginSet.command(
+        mut run.plugins, PLUGIN_ID, "bindRetarget",
+        "{\"actor\":\"giant\",\"retargeter\":\"t_to_giant_a\",\"applyToPoseCache\":true,\"pins\":[{\"chainIndex\":1,\"worldPos\":[-0.22,0.16,0.0],\"weight\":1.0}]}",
+        t0, terrain, mut run.state.play.physics, mut run.state.play.poses,
+    )
+    assert r_bind is .Ok(raw) && raw.contains("\"accepted\":true")
+
+    assert run.step_n(2u32) is .Ok(_)
+
+    // 1. Live `PoseProvider` (`world.PluginServices.joint`) serves the 2x retargeted world matrices (translated by giant root [1,0,2])!
+    if run.plugins.anim is .Some(st) {
+        let .Some(m_pelvis) = world.PluginServices.joint(st, "giant", 0u32) else { assert false; return }
+        let .Some(m_shldr) = world.PluginServices.joint(st, "giant", 5u32) else { assert false; return }
+        let .Some(m_hand) = world.PluginServices.joint(st, "giant", 7u32) else { assert false; return }
+        assert std.f32.abs(m_pelvis.w_axis.x - 1.0f32) < 1.0e-3f32
+        assert std.f32.abs(m_pelvis.w_axis.y - 1.88f32) < 0.05f32
+        assert std.f32.abs(m_pelvis.w_axis.z - 2.0f32) < 1.0e-3f32
+        // T-pose -> A-pose auto-alignment lifted giant's right arm to horizontal (+X)!
+        let arm_dir = normalized3([m_hand.w_axis.x - m_shldr.w_axis.x, m_hand.w_axis.y - m_shldr.w_axis.y, m_hand.w_axis.z - m_shldr.w_axis.z], UP)
+        assert arm_dir[0u64] > 0.99f32 && std.f32.abs(arm_dir[1u64]) < 0.05f32
+
+        // 2. CoW rollback + `shift_frame` invariance on retarget outputs & pins!
+        let snap_orig = pe_plugin.PluginState.snapshot(st)
+        let shifted = st.clone()
+        let delta: [f32; 3] = [1000.0f32, -50.0f32, 2500.0f32]
+        shifted.anim.shift(delta)
+        // Original untouched!
+        assert pe_plugin.PluginState.snapshot(st) == snap_orig
+        // Shifted pose_cache, retarget_outputs, and retarget_bindings.pins all shifted by exact delta!
+        let .Some(m_shifted) = world.PluginServices.joint(shifted, "giant", 0u32) else { assert false; return }
+        assert std.f32.abs(m_shifted.w_axis.x - (m_pelvis.w_axis.x + delta[0u64])) < 1.0e-2f32
+        assert std.f32.abs(m_shifted.w_axis.y - (m_pelvis.w_axis.y + delta[1u64])) < 1.0e-2f32
+        assert std.f32.abs(m_shifted.w_axis.z - (m_pelvis.w_axis.z + delta[2u64])) < 1.0e-2f32
+        if shifted.anim.retarget_bindings.get_view("giant") is .Some(gb) {
+            assert std.f32.abs(gb.pins[0u64].world_pos[0u64] - (-0.22f32 + delta[0u64])) < 1.0e-2f32
+        } else { assert false }
+
+        // 3. Snapshot/restore roundtrip preserves retargeter, bindings, pins & live output!
+        let restored = SimState { anim: AnimationState.default() }
+        assert (try pe_plugin.PluginState.restore(mut restored, snap_orig.view_of())).is_ok()
+        assert pe_plugin.PluginState.snapshot(restored) == snap_orig
+        assert restored.anim.retargeters.contains("t_to_giant_a")
+        assert restored.anim.retarget_outputs.contains("giant")
+    } else { assert false }
+
+    let q_ret = world.PluginSet.query(
+        run.plugins, PLUGIN_ID, "retarget", "{\"actor\":\"giant\"}",
+        world.PluginTick.at(2u32, 1978u32, -10.0f32), terrain, run.state.play.physics, run.state.play.poses,
+    )
+    assert q_ret is .Ok(raw) && raw.contains("\"found\":true") && raw.contains("\"boneCount\":8")
+}
+
+// ============================================================================
+// TEST 4: 52-Channel FACS Live WorldPlugin Wiring + Presentation + Rollback
+// ============================================================================
+
+test "W9-P3: 52-Channel FACS live WorldPlugin wiring (lip-sync/blink merge, smoothing, correctives, world.Poses, snapshot)" {
+    let sp_src = cook_preset_json("dialogue") catch { AnimError { .. } => { assert false; return } }
+    let sp_comp = cook_handle("compile", "{\"source\":${sp_src}}", pe_codec.SortedMap.new<str>()) catch { AnimError { .. } => { assert false; return } }
+    let .Some(sp_ents_raw) = sp_comp.find_product("entities") else { assert false; return }
+    let .List { items: sp_items } = w9_parse_json(sp_ents_raw) else { assert false; return }
+    let sb = std.bytes.Bytes.with_capacity(2048u64)
+    for i in 0u64..sp_items.len() {
+        let ent = sp_items[i]
+        let .Some(.Str { value: eid }) = json_get(ent, "id") else { continue }
+        let .Some(.Object { keys: ck, values: cv }) = json_get(ent, "components") else { continue }
+        let pd = std.bytes.Bytes.with_capacity(512u64)
+        pd.push_byte(123u8)
+        for j in 0u64..ck.len() {
+            if j > 0u64 { pd.push_byte(44u8) }
+            pd.push_str("\"character-animation.${ck[j]}\":${std.json.encode<std.json.Value>(cv[j])}")
+        }
+        pd.push_byte(125u8)
+        sb.push_str(",{\"id\":${json_esc(eid)},\"name\":${json_esc(eid)},\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"PluginData\":${std.text.from_utf8_lossy(pd.view_of())}}}")
+    }
+    let sp_ents = std.text.from_utf8_lossy(sb.view_of())
+    let actors_json = ",{\"id\":\"singer\",\"name\":\"singer\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.5,1.8,0.5]},\"PluginData\":{\"character-animation.Performer\":{\"mood\":[0.9,0.2,0,0],\"blink\":0.85,\"autoBlink\":false,\"speech\":[[0,0.9,1,1],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]],\"speechTick\":1,\"speechRate\":1}}}},{\"id\":\"speaker\",\"name\":\"speaker\",\"components\":{\"Transform\":{\"translation\":[2,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.5,1.8,0.5]},\"PluginData\":{\"character-animation.Dialogue\":{\"line\":\"hello\",\"requested\":2,\"allowed\":7,\"mood\":[0.7,0,0,0],\"blink\":0.4,\"autoBlink\":false}}}}"
+
+    let proj = w9_make_world_project(
+        "{\"character-animation\":{\"enabled\":true,\"publishPoses\":true,\"writePresentation\":true,\"facs\":{\"enabled\":true,\"smoothing\":1.0,\"blinkMerge\":true,\"lipSyncMerge\":true}}}",
+        "${sp_ents}${actors_json}",
+    )
+    let terrain = proj.game.terrain_or_default()
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), AnimWithObserver.new(), 1978u32) else { assert false; return }
+
+    // Step 20 ticks (0.33s) -> hits AA viseme in both Performer `singer` and Dialogue `speaker`!
+    assert run.step_n(20u32) is .Ok(_)
+
+    // 1. Verify 52-channel FACS weights, blink merge, lip-sync merge, and jaw+smile corrective!
+    if run.plugins.anim is .Some(st) {
+        let .Some(w_singer) = st.actor_facs_weights("singer") else { assert false; return }
+        let .Some(w_speaker) = st.actor_facs_weights("speaker") else { assert false; return }
+        assert w_singer[FACS_JAW_OPEN] > 0.3f32
+        assert w_singer[FACS_MOUTH_SMILE_LEFT] > 0.2f32
+        assert w_singer[FACS_EYE_BLINK_LEFT] > 0.6f32 && w_singer[FACS_EYE_BLINK_RIGHT] > 0.6f32
+        assert w_speaker[FACS_JAW_OPEN] > 0.25f32
+        assert w_speaker[FACS_EYE_BLINK_LEFT] > 0.25f32
+
+        // Pair corrective #0 (jawOpen * mouthSmileLeft) fired!
+        if st.anim.facs_rigs.get_view("singer") is .Some(rc) {
+            assert rc.view().corrective_weights[0u64] > 0.05f32
+        } else { assert false }
+
+        // 2. Verify `writePresentation: true` projected FACS AUs onto real `world.Poses` expressions & morphs!
+        if run.state.play.poses.get_view("singer") is .Some(ap) && ap.animation is .Some(ab) {
+            let av = ab.view()
+            assert av.expressions.len() >= 5u64
+            assert av.morphs.len() >= 5u64
+            let has_jaw = for ei in 0u64..av.expressions.len() {
+                if av.expressions[ei].name == "jawOpen" && av.expressions[ei].value > 0.3f32 { break true }
+            } else { false }
+            assert has_jaw
+        } else { assert false }
+    } else { assert false }
+
+    // 3. `facs` command with named AU overrides + `facsState` query + smoothing progression!
+    let t20 = world.PluginTick.at(20u32, 1978u32, -10.0f32)
+    let r_cmd = world.PluginSet.command(
+        mut run.plugins, PLUGIN_ID, "facs",
+        "{\"actor\":\"singer\",\"smoothing\":1.2,\"weights\":{\"browInnerUp\":0.95,\"cheekPuff\":0.75}}",
+        t20, terrain, mut run.state.play.physics, mut run.state.play.poses,
+    )
+    assert r_cmd is .Ok(raw) && raw.contains("\"accepted\":true") && raw.contains("\"overrides\":2")
+
+    assert run.step_n(12u32) is .Ok(_)
+    let q_facs = world.PluginSet.query(
+        run.plugins, PLUGIN_ID, "facsState", "{\"actor\":\"singer\"}",
+        world.PluginTick.at(32u32, 1978u32, -10.0f32), terrain, run.state.play.physics, run.state.play.poses,
+    )
+    assert q_facs is .Ok(raw) && raw.contains("\"found\":true") && raw.contains("\"channels\":52") && raw.contains("\"browInnerUp\"") && raw.contains("\"cheekPuff\"")
+
+    // 4. CoW rollback & snapshot/restore bit-exactness across future ticks!
+    if run.plugins.anim is .Some(st_now) {
+        let snap = pe_plugin.PluginState.snapshot(st_now)
+        let copy = st_now.clone()
+        let empty_phys = AnimPhysics.new()
+        let empty_poses = pe_codec.SortedMap.new<AnimPresentation>()
+        assert (try copy.anim.script_command("facs", "{\"actor\":\"singer\",\"snap\":true,\"weights\":{\"tongueOut\":1.0}}", 32u32, empty_phys, empty_poses)).is_ok()
+        // Original snapshot bit-exact!
+        assert pe_plugin.PluginState.snapshot(st_now) == snap
+
+        let restored = SimState { anim: AnimationState.default() }
+        assert (try pe_plugin.PluginState.restore(mut restored, snap.view_of())).is_ok()
+        assert pe_plugin.PluginState.snapshot(restored) == snap
+        let st_a = st_now.clone()
+        let p_a = empty_phys.clone(); let p_b = empty_phys.clone()
+        assert (try st_a.anim.pre_physics_world(33u32, DT_60HZ, 1978u32, mut p_a, empty_poses)).is_ok()
+        assert (try restored.anim.pre_physics_world(33u32, DT_60HZ, 1978u32, mut p_b, empty_poses)).is_ok()
+        assert pe_plugin.PluginState.snapshot(st_a) == pe_plugin.PluginState.snapshot(restored)
+    } else { assert false }
+}
+
+// ============================================================================
+// TEST 5: Dual-Quaternion Skinning Live WorldPlugin Wiring (180-deg Twist, 1T==4T, shift_frame)
+// ============================================================================
+
+test "W9-P3: Dual-Quaternion Skinning live WorldPlugin wiring (180-deg twist volume, SimPool 1T==4T, shift_frame, snapshot)" {
+    // 2-bone arm rig where bone 1 is twisted 180 deg around +X (q = [1, 0, 0, 0])!
+    let rig_j = "{\"joints\":2,\"count\":0,\"spine\":0,\"bind\":[[0,0,0,0],[1,0,0,1]],\"frame\":[[0,0,0,1],[1,0,0,0]],\"limits\":[[0,0,-1,0.6],[0,0,-1,0.6]],\"axis\":[[1,0,0,0.02],[1,0,0,0.02]],\"mirror\":[0,1]}"
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str(",{\"id\":\"twistRig\",\"name\":\"twistRig\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"PluginData\":{\"character-animation.Rig\":${rig_j}}}}")
+    for i in 0u64..4u64 {
+        b.push_str(",{\"id\":\"actor_${i}\",\"name\":\"actor_${i}\",\"components\":{\"Transform\":{\"translation\":[${i.to_f32() * 2.0f32},0,0]},\"PluginData\":{\"character-animation.Posture\":{\"rig\":\"twistRig\",\"plantMask\":0}}}}")
+    }
+    let ents = std.text.from_utf8_lossy(b.view_of())
+    let proj_1t = w9_make_world_project("{\"character-animation\":{\"enabled\":true,\"publishPoses\":true,\"skinningMode\":\"dualQuat\"}}", ents)
+    let proj_4t = w9_make_world_project("{\"character-animation\":{\"enabled\":true,\"publishPoses\":true,\"skinningMode\":\"dualQuat\"}}", ents)
+    let terrain = proj_1t.game.terrain_or_default()
+
+    let .Ok(run_1t) = world.Run.start_with(proj_1t, "", world.StillModule.new(), AnimWithObserver.new(), 1978u32) else { assert false; return }
+    let .Ok(run_4t) = world.Run.start_with(proj_4t, "", world.StillModule.new(), AnimWithObserver.new(), 1978u32) else { assert false; return }
+
+    let ok_1 = std.sync.SimPool.with_threads<bool>(1u64, || -> bool { run_1t.step_n(2u32) is .Ok(_) })
+    let ok_4 = std.sync.SimPool.with_threads<bool>(4u64, || -> bool { run_4t.step_n(2u32) is .Ok(_) })
+    assert ok_1 && ok_4
+
+    if run_1t.plugins.anim is .Some(s1) && run_4t.plugins.anim is .Some(s4) {
+        // 1T == 4T bit-exact DQ palettes across all 4 actors!
+        assert pe_plugin.PluginState.snapshot(s1) == pe_plugin.PluginState.snapshot(s4)
+        assert s1.anim.dq_palettes.len() == 4u64
+
+        // Vertex at elbow seam (50% bone 0, 50% bone 1 twisted 180 deg around +X)
+        let ring_v = SkinVertexIn {
+            pos: [0.5f32, 0.25f32, 0.0f32]
+            normal: [0.0f32, 1.0f32, 0.0f32]
+            joints: [0u16, 1u16, 0u16, 0u16]
+            weights: [0.5f32, 0.5f32, 0.0f32, 0.0f32]
+        }
+        let skinned_dq = s1.skin_actor_vertices("actor_0", [ring_v])
+        assert skinned_dq.len() == 1u64
+        let r_dq = hypot_f32(skinned_dq[0u64].pos[1u64], skinned_dq[0u64].pos[2u64])
+        // Exact 100% radius & volume preservation at 180 deg twist (r == 0.25)!
+        assert std.f32.abs(r_dq - 0.25f32) < 1.0e-4f32
+
+        // Query `skinning` reports dualQuat + 64 GPU bytes (2 joints * 32B)
+        let q_sk = world.PluginSet.query(
+            run_1t.plugins, PLUGIN_ID, "skinning", "{\"actor\":\"actor_0\"}",
+            world.PluginTick.at(2u32, 1978u32, -10.0f32), terrain, run_1t.state.play.physics, run_1t.state.play.poses,
+        )
+        assert q_sk is .Ok(raw) && raw.contains("\"skinningMode\":\"dualQuat\"") && raw.contains("\"gpuBytes\":64")
+
+        // Switch actor_0 to LBS via `skinningMode` command -> classic 180 deg candy-wrapper collapse!
+        let r_lbs_cmd = world.PluginSet.command(
+            mut run_1t.plugins, PLUGIN_ID, "skinningMode", "{\"actor\":\"actor_0\",\"mode\":\"lbs\"}",
+            world.PluginTick.at(2u32, 1978u32, -10.0f32), terrain, mut run_1t.state.play.physics, mut run_1t.state.play.poses,
+        )
+        assert r_lbs_cmd is .Ok(raw) && raw.contains("\"accepted\":true") && raw.contains("\"mode\":\"lbs\"")
+        if run_1t.plugins.anim is .Some(s1_lbs) {
+            let skinned_lbs = s1_lbs.skin_actor_vertices("actor_0", [ring_v])
+            let r_lbs = hypot_f32(skinned_lbs[0u64].pos[1u64], skinned_lbs[0u64].pos[2u64])
+            assert r_lbs < 1.0e-4f32 // complete LBS collapse at 180 deg!
+        } else { assert false }
+
+        // `shift_frame` invariance on DQ palettes + CoW rollback + snapshot/restore
+        let snap_orig = pe_plugin.PluginState.snapshot(s4)
+        let .Some(dq_before) = s4.actor_dq_joint("actor_1", 0u32) else { assert false; return }
+        let shifted = s4.clone()
+        let delta: [f32; 3] = [500.0f32, 25.0f32, -300.0f32]
+        shifted.anim.shift(delta)
+        assert pe_plugin.PluginState.snapshot(s4) == snap_orig
+        let .Some(dq_after) = shifted.actor_dq_joint("actor_1", 0u32) else { assert false; return }
+        let t_before = dq_before.translation()
+        let t_after = dq_after.translation()
+        assert std.f32.abs(t_after[0u64] - (t_before[0u64] + delta[0u64])) < 1.0e-2f32
+        assert std.f32.abs(t_after[1u64] - (t_before[1u64] + delta[1u64])) < 1.0e-2f32
+        assert std.f32.abs(t_after[2u64] - (t_before[2u64] + delta[2u64])) < 1.0e-2f32
+
+        let restored = SimState { anim: AnimationState.default() }
+        assert (try pe_plugin.PluginState.restore(mut restored, snap_orig.view_of())).is_ok()
+        assert pe_plugin.PluginState.snapshot(restored) == snap_orig
+    } else { assert false }
+}
+
+// ============================================================================
+// TEST 6: CoW Shared-State Scaling Proof, PEAN v1 Legacy Parity & SimPlugin.carry
+// ============================================================================
+
+priv fn w9_build_cow_ue6_state(n_actors: u64, with_100k_tree: bool) -> SimState {
+    let st = SimState { anim: AnimationState.default() }
+    st.anim.config.facs.enabled = true
+    st.anim.config.skinning_mode = .DualQuat
+    if with_100k_tree {
+        st.register_pose_kdtree("big100k", move w9_build_100k_kdtree())
+    }
+    let ch_json = "{\"name\":\"c\",\"columns\":[{\"name\":\"flag\",\"kind\":\"bool\"}],\"rows\":[{\"priority\":1,\"result\":\"ok\",\"resultId\":1,\"cells\":[true]}]}"
+    for i in 0u64..n_actors {
+        let id = "a_${i}"
+        let tbl = ChooserTable.from_json(ch_json) catch { AnimError { .. } => { assert false; return st } }
+        st.register_chooser(id.clone(), move tbl)
+        st.set_facs_config(id.clone(), FacsActorConfig.default())
+        let _ = st.anim.facs_rigs.insert(id.clone(), std.Cow.new(FacsRig.default_metahuman()))
+        let pal = ActorDqPalette {
+            tick: 1u32, previous_tick: 0u32, mode: .DualQuat, dq_blend: 1.0f32,
+            current: [DualQuat.identity(), DualQuat.identity()],
+            previous: [DualQuat.identity(), DualQuat.identity()],
+        }
+        let _ = st.anim.dq_palettes.insert(move id, std.Cow.new(move pal))
+    }
+    st
+}
+
+test "W9-P3: CoW Shared-State Scaling Proof (docs/shared-state.md), Legacy PEAN v1 Trailer Safety & SimPlugin.carry" {
+    // 1. O(1) CoW `.clone()` proof: cloning 200 UE6 actors + 100k-frame KD-Tree takes the EXACT same
+    //    heap allocations as cloning 4 actors!
+    let small = w9_build_cow_ue6_state(4u64, false)
+    let large = w9_build_cow_ue6_state(200u64, true)
+    let _warm_s = small.clone()
+    let _warm_l = large.clone()
+
+    let b0 = std.perf.heap_allocs()
+    let cs = small.clone()
+    let alloc_small = std.perf.heap_allocs() - b0
+
+    let b1 = std.perf.heap_allocs()
+    let cl = large.clone()
+    let alloc_large = std.perf.heap_allocs() - b1
+    assert alloc_small == alloc_large
+    assert cs.anim.facs_rigs.len() == 4u64 && cl.anim.facs_rigs.len() == 200u64
+
+    // Mutating ONE actor on the clone leaves original untouched!
+    let orig_snap_s = pe_plugin.PluginState.snapshot(small)
+    let empty_phys = AnimPhysics.new()
+    let empty_poses = pe_codec.SortedMap.new<AnimPresentation>()
+    assert (try cs.anim.script_command("facs", "{\"actor\":\"a_0\",\"snap\":true,\"weights\":{\"jawOpen\":0.88}}", 5u32, empty_phys, empty_poses)).is_ok()
+    assert pe_plugin.PluginState.snapshot(small) == orig_snap_s
+    if small.actor_facs_weights("a_0") is .Some(wo) && cs.actor_facs_weights("a_0") is .Some(wc) {
+        assert wo[FACS_JAW_OPEN] == 0.0f32 && wc[FACS_JAW_OPEN] > 0.8f32
+    } else { assert false }
+
+    // 2. Legacy PEAN v1 safety: non-AUE6 trailing byte rejected; restoring legacy snapshot clears prior UE6 tables!
+    let legacy = AnimationState.default()
+    let legacy_snap = pe_plugin.PluginState.snapshot(legacy)
+    let corrupted = legacy_snap.clone()
+    corrupted.push(0x42u8)
+    let target = AnimationState.default()
+    let bad_res = try pe_plugin.PluginState.restore(mut target, corrupted.view_of())
+    assert bad_res is .Err(_)
+
+    // Restoring legacy snapshot onto a UE6-populated state clears all 13 UE6 tables cleanly!
+    let ue6_dirty = small.anim.clone()
+    assert has_ue6_state(ue6_dirty)
+    assert (try pe_plugin.PluginState.restore(mut ue6_dirty, legacy_snap.view_of())).is_ok()
+    assert !has_ue6_state(ue6_dirty)
+    assert ue6_dirty.choosers.is_empty() && ue6_dirty.facs_rigs.is_empty() && ue6_dirty.dq_palettes.is_empty()
+
+    // 3. `SimPlugin.carry` carries UE6 actor state cleanly across level transitions!
+    let next_lvl = AnimationState.default()
+    let carry_info = pe_plugin.CarryInfo {
+        from_level: "lvl1", to_level: "lvl2", carried_entities: ["a_0", "a_2"],
+    }
+    assert (try pe_plugin.SimPlugin.carry(AnimationSimPlugin {}, cs.anim, mut next_lvl, carry_info)).is_ok()
+    assert next_lvl.choosers.len() == 2u64
+    assert next_lvl.facs_rigs.len() == 2u64
+    assert next_lvl.dq_palettes.len() == 2u64
+    if next_lvl.actor_facs_weights("a_0") is .Some(w_carried) {
+        assert w_carried[FACS_JAW_OPEN] > 0.8f32
+    } else { assert false }
+}
+
+// ============================================================================
+// TEST 7: Authoring & Cooker UE6 Integration + PluginData World Load
+// ============================================================================
+
+priv fn w9_run_author_cmd(
+    ap: AnimationAuthorPlugin,
+    mut ctx: pe_plugin.AuthorCtx,
+    cmd: str,
+    args_json: str,
+    mut records: pe_codec.SortedMap<str>,
+) -> str fails { pe_plugin.PluginError } {
+    for _ in 0u64..16u64 {
+        let res = try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, cmd, args_json)
+        match res {
+            .Ok(out) => {
+                for ci in 0u64..ctx.changed.len() {
+                    let ch = ctx.changed[ci]
+                    match ch.text {
+                        .Some(txt) => { let _ = records.insert(ch.path.clone(), txt.clone()) }
+                        .None => { let _ = records.remove(ch.path) }
+                    }
+                }
+                return out.clone()
+            }
+            .Err(.Waiting) => {
+                let .Some(ask) = ctx.take_open() else {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "Waiting without open Ask" }
+                }
+                match ask {
+                    .Record { path } => {
+                        let ans: pe_plugin.Answer = match records.get_view(path) {
+                            .Some(txt) => .Text { text: txt.to_owned() }
+                            .None => .Nothing
+                        }
+                        ctx.answer(move ask, move ans)
+                    }
+                    _ => ctx.answer(move ask, .Nothing)
+                }
+            }
+            .Err(e) => fail e
+        }
+    }
+    fail pe_plugin.PluginError.ValidationFailed { reason: "too many AuthorCtx ask rounds" }
+}
+
+test "W9-P3: Authoring & Cooker UE6 Integration (animation.configure UE6, chooser/retarget/facs/kdtree cookers & PluginData load)" {
+    let ap = AnimationAuthorPlugin {}
+
+    // 1. `animation.configure` + `animation.config` with UE6 fields persists and roundtrips!
+    let records = pe_codec.SortedMap.new<str>()
+    let _ = records.insert("game.json", "{\"schema\":1,\"id\":\"g\",\"title\":\"G\",\"scene\":\"main\",\"pluginConfigs\":{}}")
+    let ctx_w = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read).with(.Stage), "rev-1")
+    let conf_out = w9_run_author_cmd(
+        ap, mut ctx_w, "animation.configure",
+        "{\"value\":{\"enabled\":true,\"publishPoses\":true,\"poseSearchMode\":\"kdtree\",\"skinningMode\":\"dualQuat\",\"facs\":{\"enabled\":true,\"smoothing\":1.5,\"blinkMerge\":true,\"lipSyncMerge\":false}}}",
+        mut records,
+    ) catch { _ => { assert false; return } }
+    assert conf_out.contains("\"poseSearchMode\":\"kdtree\"")
+    assert conf_out.contains("\"skinningMode\":\"dualQuat\"")
+    assert conf_out.contains("\"smoothing\":1.5")
+
+    let ctx_r = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rev-2")
+    let cfg_read = w9_run_author_cmd(ap, mut ctx_r, "animation.config", "{}", mut records) catch { _ => { assert false; return } }
+    assert cfg_read.contains("\"poseSearchMode\":\"kdtree\"")
+    assert cfg_read.contains("\"skinningMode\":\"dualQuat\"")
+    assert cfg_read.contains("\"lipSyncMerge\":false")
+
+    // 2. Cooker presets: `chooser`, `retarget`, `facs` create / validate / compile / probe!
+    let empty_f = pe_codec.SortedMap.new<str>()
+    for pname in ["chooser", "retarget", "facs"] {
+        let cr = cook_handle("create", "{\"preset\":${json_esc(pname)}}", empty_f) catch { AnimError { .. } => { assert false; return } }
+        let .Some(src_doc) = cr.find_product("source") else { assert false; return }
+        let val = cook_handle("validate", "{\"source\":${src_doc}}", empty_f) catch { AnimError { .. } => { assert false; return } }
+        assert !val.report_json.is_empty()
+        let cmp = cook_handle("compile", "{\"source\":${src_doc}}", empty_f) catch { AnimError { .. } => { assert false; return } }
+        assert cmp.find_product("entities").is_some()
+        let prb = cook_handle("probe", "{\"source\":${src_doc}}", empty_f) catch { AnimError { .. } => { assert false; return } }
+        assert prb.find_product("case").is_some()
+    }
+
+    // 3. Motion cooker with `poseSearchMode: "kdtree"` builds PCA KD-Tree & emits `kdtree` product!
+    let cyc_kd = cook_handle("create", "{\"preset\":\"cycles\",\"patch\":{\"poseSearchMode\":\"kdtree\"}}", empty_f) catch { AnimError { .. } => { assert false; return } }
+    let .Some(cyc_kd_src) = cyc_kd.find_product("source") else { assert false; return }
+    let cyc_cmp = cook_handle("compile", "{\"source\":${cyc_kd_src}}", empty_f) catch { AnimError { .. } => { assert false; return } }
+    assert cyc_cmp.report_json.contains("\"poseSearchMode\":\"kdtree\"")
+    assert cyc_cmp.report_json.contains("\"kdTreeFrames\":32")
+    assert cyc_cmp.report_json.contains("\"kdTreeNodes\":")
+    assert cyc_cmp.find_product("kdtree").is_some()
+
+    // 4. End-to-end world.Project PluginData load & validation for Facs, Skinning, Chooser, Retargeter, Retarget!
+    let ch_src = cook_preset_json("chooser") catch { AnimError { .. } => { assert false; return } }
+    let ch_cmp = cook_handle("compile", "{\"source\":${ch_src}}", empty_f) catch { AnimError { .. } => { assert false; return } }
+    let .Some(ch_ents_j) = ch_cmp.find_product("entities") else { assert false; return }
+    let .List { items: ch_items } = w9_parse_json(ch_ents_j) else { assert false; return }
+    let ch_ent = std.json.encode<std.json.Value>(ch_items[0u64])
+
+    let rt_src = cook_preset_json("retarget") catch { AnimError { .. } => { assert false; return } }
+    let rt_cmp = cook_handle("compile", "{\"source\":${rt_src}}", empty_f) catch { AnimError { .. } => { assert false; return } }
+    let .Some(rt_ents_j) = rt_cmp.find_product("entities") else { assert false; return }
+    let .List { items: rt_items } = w9_parse_json(rt_ents_j) else { assert false; return }
+    let rt_ent = std.json.encode<std.json.Value>(rt_items[0u64])
+
+    let fc_src = cook_preset_json("facs") catch { AnimError { .. } => { assert false; return } }
+    let fc_cmp = cook_handle("compile", "{\"source\":${fc_src}}", empty_f) catch { AnimError { .. } => { assert false; return } }
+    let .Some(fc_ents_j) = fc_cmp.find_product("entities") else { assert false; return }
+    let .List { items: fc_items } = w9_parse_json(fc_ents_j) else { assert false; return }
+    let fc_ent = std.json.encode<std.json.Value>(fc_items[0u64])
+
+    let hero_ent = "{\"id\":\"hero\",\"name\":\"hero\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"PluginData\":{\"character-animation.Skinning\":{\"mode\":\"dualQuat\",\"dqBlend\":1.0},\"character-animation.Chooser\":{\"table\":\"locomotionChooser\",\"values\":{\"stance\":\"stand\",\"speed\":6.0,\"inAir\":false}},\"character-animation.Retarget\":{\"retargeter\":\"bipedScale\",\"applyToPoseCache\":true}}}}"
+    let proj_ue6 = w9_make_world_project(
+        "{\"character-animation\":{\"enabled\":true,\"publishPoses\":true}}",
+        ",${ch_ent},${rt_ent},${fc_ent},${hero_ent}",
+    )
+    let issues = validate_world_anim_project(proj_ue6)
+    assert issues.is_empty()
+    let .Ok(run_ue6) = world.Run.start_with(proj_ue6, "", world.StillModule.new(), AnimWithObserver.new(), 1978u32) else { assert false; return }
+    assert run_ue6.step_n(10u32) is .Ok(_)
+    if run_ue6.plugins.anim is .Some(st) {
+        assert st.anim.choosers.contains("locomotionChooser")
+        if st.anim.chooser_states.get_view("hero") is .Some(cs) {
+            assert cs.last_result.matched && cs.last_result.row_index == 1u32 // sprint!
+        } else { assert false }
+        assert st.anim.retargeters.contains("bipedScale")
+        assert st.anim.retarget_outputs.contains("hero")
+        assert st.anim.dq_palettes.contains("hero")
+        if st.actor_facs_weights("heroFace") is .Some(wf) {
+            assert wf[FACS_BROW_INNER_UP] > 0.05f32
+        } else { assert false }
+    } else { assert false }
+}

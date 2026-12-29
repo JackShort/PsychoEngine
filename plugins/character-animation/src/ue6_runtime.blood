@@ -1,0 +1,2456 @@
+/// Live UE6-T3-E runtime integration for `pe-animation` (`plugins/character-animation`):
+///
+/// 1. 100k PCA + Balanced KD-Tree Motion Matching (`LibraryKdIndex`, auto fast path > 2,048 frames
+///    or explicit `poseSearchMode: "kdtree"`, standalone 100k DB registration & queries).
+/// 2. 0-Alloc Declarative Chooser Tables (`ChooserTable` registry, live per-tick 0-alloc evaluation,
+///    optional automatic `Mover` action routing, `registerChooser`/`bindChooser`/`evaluateChooser`).
+/// 3. Universal Cross-Proportion IK Retargeter (`IkRetargeter` registry, live per-tick retargeting
+///    with optional `pose_cache` / `PoseProvider` write-back, `shift_frame` support,
+///    `registerRetargeter`/`bindRetarget`/`retarget`).
+/// 4. 52-Channel ARKit/MetaHuman FACS Facial Rig (`FacsRig` live per-tick critically-damped
+///    smoothing, auto-blink/manual-blink merge, Performer/Dialogue lip-sync merge, pair/triple
+///    correctives, optional `world.Poses` morph/expression write-back, `facs`/`facsState`).
+/// 5. Exact Kavan et al. (2007) Dual-Quaternion Skinning (`DualQuat` `SimPool`-parallel live
+///    skinning palette publishing, `shift_frame` invariance, `skinningMode`/`skinning`/`skinVertices`).
+/// 6. Tagged `AUE6` v1 binary snapshot trailer preserving 100% byte-exact legacy `PEAN` v1 parity!
+///
+/// All runtime tables are CoW-clean (`pe_codec.SortedMap` + `std.Cow`), `@deterministic`,
+/// zero `std.Unsafe`, zero FFI, Wasm32-clean (`caps: []`).
+namespace pe_animation
+
+// ============================================================================
+// 1. PCA KD-Tree Mode Predicate & Feature Extraction / Index Building
+// ============================================================================
+
+/// Returns true when the PCA + Balanced KD-Tree fast path should run for a motion database.
+/// Legacy `<= 2,048`-frame libraries in `Auto` mode remain on the exact linear Rust-parity path.
+@deterministic
+@inline
+pub fn should_use_kdtree(mode: PoseSearchMode, total_frames: u64) -> bool {
+    match mode {
+        .Linear => false
+        .KdTree => total_frames > 0u64
+        .Auto => total_frames > POSE_SEARCH_LINEAR_THRESHOLD
+    }
+}
+
+@deterministic
+pub fn library_total_frames(lib: LibraryComponent) -> u64 {
+    let n_pages = lib.count.to_u64()
+    let total = 0u64
+    let lim = if n_pages < lib.format.len() { n_pages } else { lib.format.len() }
+    for j in 0u64..lim {
+        let cnt = lib.format[j][0u64]
+        if cnt > 0.0f32 { total += cnt.to_u64() }
+    }
+    total
+}
+
+@deterministic
+@overflow(wrap)
+priv fn mix_u64_fp(h: u64, v: u64) -> u64 {
+    let x = h ^ v
+    x * 0x100000001b3u64
+}
+
+/// Fast deterministic fingerprint over a `Library` + its referenced `MotionPage`s so `writeComponent`
+/// edits invalidate and rebuild the cached `std.Cow<LibraryKdIndex>` cleanly without per-tick cost.
+@deterministic
+@overflow(wrap)
+pub fn library_fingerprint(
+    lib: LibraryComponent,
+    pages: pe_codec.SortedMap<MotionPageComponent>,
+) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    h = mix_u64_fp(h, lib.count.to_u64())
+    h = mix_u64_fp(h, lib.points.to_u64())
+    h = mix_u64_fp(h, lib.fallback.to_u64())
+    for k in 0u64..4u64 {
+        h = mix_u64_fp(h, std.f32.to_bits(canon_f32(lib.normalization[k])).to_u64())
+    }
+    let n_pages = lib.count.to_u64()
+    let lim = if n_pages < lib.pages.len() { n_pages } else { lib.pages.len() }
+    for j in 0u64..lim {
+        if j < lib.format.len() {
+            h = mix_u64_fp(h, std.f32.to_bits(canon_f32(lib.format[j][0u64])).to_u64())
+            h = mix_u64_fp(h, std.f32.to_bits(canon_f32(lib.format[j][1u64])).to_u64())
+        }
+        if j < lib.tags.len() {
+            h = mix_u64_fp(h, std.f32.to_bits(canon_f32(lib.tags[j][0u64])).to_u64())
+            h = mix_u64_fp(h, std.f32.to_bits(canon_f32(lib.tags[j][3u64])).to_u64())
+        }
+        if lib.pages[j] is .Some(pid) && !pid.is_empty() {
+            h = mix_u64_fp(h, fnv1a_32(pid).to_u64())
+            if pages.get_view(pid) is .Some(page) {
+                let slen = page.samples.len()
+                h = mix_u64_fp(h, slen)
+                if slen > 0u64 {
+                    h = mix_u64_fp(h, std.f32.to_bits(canon_f32(page.samples[0u64][0u64])).to_u64())
+                    h = mix_u64_fp(h, std.f32.to_bits(canon_f32(page.samples[slen - 1u64][0u64])).to_u64())
+                }
+            }
+        }
+    }
+    h
+}
+
+@deterministic
+priv fn ue6_matcher_vel(s_tail: [[f32; 4]], i: u64, vel_base: u64) -> [f32; 3] {
+    let k = (i % 2u64) * 2u64
+    let r_idx = vel_base + i / 2u64
+    let vrow = if r_idx < s_tail.len() { s_tail[r_idx] } else { ZERO_V4 }
+    let vy = if i < s_tail.len() { s_tail[i][3u64] } else { 0.0f32 }
+    [vrow[k], vy, vrow[k + 1u64]]
+}
+
+/// Packs one `MotionPage` sample slice (`stride` vec4s) into the canonical 24D `PoseKdTree` feature vector.
+@deterministic
+pub fn pack_library_sample_24d(s: [[f32; 4]], points: u64) -> [f32; 24] {
+    if s.len() < 4u64 { return [0.0f32; 24] }
+    let vel_base = vel_block_offset(points)
+    let dir = normalized2([s[1u64][2u64], s[1u64][3u64]], [0.0f32, 1.0f32])
+    let s_tail = s[4u64..s.len()]
+    let lf_pos = if points >= 1u64 && s.len() > 4u64 { xyz(s[4u64]) } else { ZERO_V3 }
+    let rf_pos = if points >= 2u64 && s.len() > 5u64 { xyz(s[5u64]) } else { ZERO_V3 }
+    let lf_v3 = if points >= 1u64 { ue6_matcher_vel(s_tail, 0u64, vel_base) } else { ZERO_V3 }
+    let rf_v3 = if points >= 2u64 { ue6_matcher_vel(s_tail, 1u64, vel_base) } else { ZERO_V3 }
+    pack_pose_feature(PoseSampleInput {
+        traj_pos_20: [s[2u64][0u64], s[2u64][1u64]]
+        traj_dir_20: dir
+        traj_pos_40: [s[2u64][2u64], s[2u64][3u64]]
+        traj_dir_40: dir
+        traj_pos_60: [s[3u64][0u64], s[3u64][1u64]]
+        traj_dir_60: dir
+        left_foot_pos: lf_pos
+        right_foot_pos: rf_pos
+        left_foot_vel: [lf_v3[0u64], lf_v3[2u64]]
+        right_foot_vel: [rf_v3[0u64], rf_v3[2u64]]
+        hip_vel: [s[1u64][0u64], s[1u64][1u64]]
+    })
+}
+
+/// Packs a `Mover` intent request + optional landmark history into the canonical 24D query vector.
+@deterministic
+pub fn pack_mover_query_24d(
+    req: [[f32; 4]; 6],
+    points: u64,
+    has_history: bool,
+    history: [[f32; 4]],
+) -> [f32; 24] {
+    let dir = normalized2([req[0u64][2u64], req[0u64][3u64]], [0.0f32, 1.0f32])
+    let vel_base = vel_block_offset(points)
+    let lf_pos = if has_history && points >= 1u64 && history.len() >= 1u64 { xyz(history[0u64]) } else { ZERO_V3 }
+    let rf_pos = if has_history && points >= 2u64 && history.len() >= 2u64 { xyz(history[1u64]) } else { ZERO_V3 }
+    let lf_v3 = if has_history && points >= 1u64 { ue6_matcher_vel(history, 0u64, vel_base) } else { ZERO_V3 }
+    let rf_v3 = if has_history && points >= 2u64 { ue6_matcher_vel(history, 1u64, vel_base) } else { ZERO_V3 }
+    pack_pose_feature(PoseSampleInput {
+        traj_pos_20: [req[1u64][0u64], req[1u64][1u64]]
+        traj_dir_20: dir
+        traj_pos_40: [req[1u64][2u64], req[1u64][3u64]]
+        traj_dir_40: dir
+        traj_pos_60: [req[2u64][0u64], req[2u64][1u64]]
+        traj_dir_60: dir
+        left_foot_pos: lf_pos
+        right_foot_pos: rf_pos
+        left_foot_vel: [lf_v3[0u64], lf_v3[2u64]]
+        right_foot_vel: [rf_v3[0u64], rf_v3[2u64]]
+        hip_vel: [req[0u64][0u64], req[0u64][1u64]]
+    })
+}
+
+/// Builds a `LibraryKdIndex` (24D -> 8D PCA + balanced KD-Tree) for a paged `Library` + `MotionPage`s.
+@deterministic
+pub fn build_library_kd_index(
+    lib: LibraryComponent,
+    pages: pe_codec.SortedMap<MotionPageComponent>,
+) -> LibraryKdIndex {
+    let n_pages = lib.count.to_u64()
+    let points = lib.points.to_u64()
+    let stride = sample_stride(points)
+    let est_frames = library_total_frames(lib)
+    let builder = PoseDatabaseBuilder.with_capacity(est_frames, default_pose_feature_weights())
+    let refs = Vec.with_capacity<KdFrameRef>(est_frames)
+
+    let lim = if n_pages < lib.pages.len() { n_pages } else { lib.pages.len() }
+    for j in 0u64..lim {
+        if j >= lib.format.len() || j >= lib.tags.len() { break }
+        let fmt = lib.format[j]
+        let tag = lib.tags[j]
+        let local_n = fmt[0u64].to_u64()
+        let base_idx = fmt[1u64].to_u64()
+        let clip_id = tag[0u64].to_u32()
+        let style_id = tag[1u64].to_u32()
+        let action_id = tag[2u64].to_u32()
+        let .Some(pid) = lib.pages[j] else { continue }
+        if pid.is_empty() { continue }
+        let .Some(page) = pages.get_view(pid) else { continue }
+        for local in 0u64..local_n {
+            let start = local * stride
+            if start + stride > page.samples.len() { break }
+            let s = page.samples.view_of()[start..start + stride]
+            let mask = s[0u64][2u64].to_u32()
+            let seg = s[3u64][2u64].to_u32()
+            let global_idx = (base_idx + local).to_u32()
+            let feat = pack_library_sample_24d(s, points)
+            builder.add_frame(clip_id, global_idx, mask, feat)
+            refs.push(KdFrameRef {
+                page_idx: j.to_u32()
+                local_idx: local.to_u32()
+                global_idx
+                clip_id
+                style_id
+                action_id
+                mask
+                segment: seg
+            })
+        }
+    }
+
+    let fp = library_fingerprint(lib, pages)
+    let count = refs.len()
+    let tree = PoseKdTree.build(builder)
+    LibraryKdIndex {
+        is_derived: true
+        source_fingerprint: fp
+        total_frames: count
+        tree: move tree
+        frame_refs: move refs
+    }
+}
+
+/// Packs one legacy `MotionBank` sample (8 vec4s) into the canonical 24D `PoseKdTree` feature vector.
+@deterministic
+pub fn pack_bank_sample_24d(s: [[f32; 4]; 8]) -> [f32; 24] {
+    let dir = normalized2([s[2u64][2u64], s[2u64][3u64]], [0.0f32, 1.0f32])
+    let ref_speed = s[4u64][3u64]
+    pack_pose_feature(PoseSampleInput {
+        traj_pos_20: [s[1u64][0u64], s[1u64][1u64]]
+        traj_dir_20: dir
+        traj_pos_40: [s[1u64][2u64], s[1u64][3u64]]
+        traj_dir_40: dir
+        traj_pos_60: [s[2u64][0u64], s[2u64][1u64]]
+        traj_dir_60: dir
+        left_foot_pos: xyz(s[3u64])
+        right_foot_pos: xyz(s[4u64])
+        left_foot_vel: [s[5u64][0u64], s[5u64][1u64]]
+        right_foot_vel: [s[5u64][2u64], s[5u64][3u64]]
+        hip_vel: [dir[0u64] * ref_speed, dir[1u64] * ref_speed]
+    })
+}
+
+@deterministic
+@overflow(wrap)
+pub fn bank_fingerprint(bank: MotionBankComponent) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    h = mix_u64_fp(h, bank.count.to_u64())
+    h = mix_u64_fp(h, bank.first.len())
+    h = mix_u64_fp(h, bank.middle.len())
+    h = mix_u64_fp(h, bank.last.len())
+    if !bank.first.is_empty() {
+        h = mix_u64_fp(h, std.f32.to_bits(canon_f32(bank.first[0u64][0u64])).to_u64())
+        h = mix_u64_fp(h, std.f32.to_bits(canon_f32(bank.first[bank.first.len() - 1u64][0u64])).to_u64())
+    }
+    h
+}
+
+@deterministic
+pub fn build_bank_kd_index(bank: MotionBankComponent) -> Option<LibraryKdIndex> {
+    let .Some(samples) = extract_bank(bank) else { return .None }
+    let n = samples.len()
+    let builder = PoseDatabaseBuilder.with_capacity(n, default_pose_feature_weights())
+    let refs = Vec.with_capacity<KdFrameRef>(n)
+    for i in 0u64..n {
+        let s = samples[i]
+        let clip_id = s[0u64][0u64].to_u32() + 1u32
+        let mask = s[0u64][3u64].to_u32()
+        builder.add_frame(clip_id, i.to_u32(), mask, pack_bank_sample_24d(s))
+        refs.push(KdFrameRef {
+            page_idx: 0u32
+            local_idx: i.to_u32()
+            global_idx: i.to_u32()
+            clip_id
+            style_id: 0u32
+            action_id: 0u32
+            mask
+            segment: 0u32
+        })
+    }
+    let fp = bank_fingerprint(bank)
+    let tree = PoseKdTree.build(builder)
+    .Some(LibraryKdIndex {
+        is_derived: true
+        source_fingerprint: fp
+        total_frames: n
+        tree: move tree
+        frame_refs: move refs
+    })
+}
+
+/// CoW-clean lazy sync for derived `Library` KD-Tree indices.
+/// Does ZERO writes and ZERO allocations on steady-state ticks (or when linear mode is active).
+@deterministic
+pub fn sync_library_kd_trees(
+    mode: PoseSearchMode,
+    libraries: pe_codec.SortedMap<LibraryComponent>,
+    pages: pe_codec.SortedMap<MotionPageComponent>,
+    mut kd_trees: pe_codec.SortedMap<std.Cow<LibraryKdIndex>>,
+) {
+    if libraries.is_empty() { return }
+    for i in 0u64..libraries.len() {
+        let .Some(lib_id_v) = libraries.key_at(i) else { continue }
+        let lib = libraries.val(i)
+        let total = library_total_frames(lib)
+        if !should_use_kdtree(mode, total) { continue }
+        let fp = library_fingerprint(lib, pages)
+        let up_to_date = match kd_trees.get_view(lib_id_v) {
+            .Some(cow) => cow.view().is_derived && cow.view().source_fingerprint == fp && cow.view().total_frames == total
+            .None => false
+        }
+        if up_to_date { continue }
+        let idx_built = build_library_kd_index(lib, pages)
+        let _ = kd_trees.insert(lib_id_v.to_owned(), std.Cow.new(move idx_built))
+    }
+}
+
+/// CoW-clean lazy sync for derived `MotionBank` KD-Tree indices (keyed as `"@bank:<id>"`).
+@deterministic
+pub fn sync_bank_kd_trees(
+    mode: PoseSearchMode,
+    banks: pe_codec.SortedMap<MotionBankComponent>,
+    mut kd_trees: pe_codec.SortedMap<std.Cow<LibraryKdIndex>>,
+) {
+    if banks.is_empty() { return }
+    for i in 0u64..banks.len() {
+        let .Some(bank_id_v) = banks.key_at(i) else { continue }
+        let bank = banks.val(i)
+        let total = bank.count.to_u64()
+        if !should_use_kdtree(mode, total) { continue }
+        let key = "@bank:${bank_id_v}"
+        let fp = bank_fingerprint(bank)
+        let up_to_date = match kd_trees.get_view(key) {
+            .Some(cow) => cow.view().is_derived && cow.view().source_fingerprint == fp && cow.view().total_frames == total
+            .None => false
+        }
+        if up_to_date { continue }
+        if build_bank_kd_index(bank) is .Some(idx_built) {
+            let _ = kd_trees.insert(move key, std.Cow.new(move idx_built))
+        }
+    }
+}
+
+/// Wraps a standalone `PoseKdTree` (e.g. a 100k-frame locomotion database) into a `LibraryKdIndex`.
+pub fn make_standalone_kd_index(move tree: PoseKdTree) -> LibraryKdIndex {
+    let total = tree.frame_count
+    LibraryKdIndex {
+        is_derived: false
+        source_fingerprint: 0u64
+        total_frames: total
+        tree: move tree
+        frame_refs: Vec.new<KdFrameRef>()
+    }
+}
+
+/// Look up the `PoseSearchConfig` for a given library/database ID (falling back to fast PCA default).
+@deterministic
+pub fn resolve_kd_search_config(
+    kd_configs: pe_codec.SortedMap<PoseSearchConfig>,
+    db_id: str,
+) -> PoseSearchConfig {
+    if kd_configs.get_view(db_id) is .Some(cfg) {
+        return PoseSearchConfig {
+            same_clip_bonus: cfg.same_clip_bonus
+            exact_full_dim: cfg.exact_full_dim
+            min_blend_jump_frames: cfg.min_blend_jump_frames
+            blend_duration: cfg.blend_duration
+            max_leaves: cfg.max_leaves
+        }
+    }
+    PoseSearchConfig.fast_pca(0.15f32)
+}
+
+// ============================================================================
+// 2. Live 0-Alloc Chooser Table Runtime + Commands / Queries
+// ============================================================================
+
+/// Evaluates all bound actor choosers in `PrePhysics` with ZERO heap allocations when steady.
+/// Optionally forwards matched `result_id` to `Mover.input[3][1]` (action filter) when `auto_apply_mover`.
+@deterministic
+pub fn chooser_update_all(
+    tick: u32,
+    choosers: pe_codec.SortedMap<std.Cow<ChooserTable>>,
+    mut chooser_states: pe_codec.SortedMap<ActorChooserState>,
+    mut movers: pe_codec.SortedMap<MoverComponent>,
+) {
+    let n = chooser_states.len()
+    if n == 0u64 { return }
+    for ki in 0u64..n {
+        let st = chooser_states.val(ki)
+        let .Some(tbl_cow) = choosers.get_view(st.table) else { continue }
+        let res = tbl_cow.view().evaluate(st.ctx)
+        let changed = res != st.last_result || st.last_tick != tick
+        let auto_apply = st.auto_apply_mover
+        if changed {
+            chooser_states.with_val_mut(ki, |mut cs: ActorChooserState| {
+                cs.last_result = res
+                cs.last_tick = tick
+            })
+        }
+        if auto_apply && res.matched {
+            if chooser_states.key_at(ki) is .Some(actor_id) {
+                if movers.index_of(actor_id) is .Some(midx) {
+                    let target_action = res.result_id.to_f32()
+                    if movers.val(midx).input[3u64][1u64] != target_action {
+                        movers.with_val_mut(midx, |mut m: MoverComponent| {
+                            m.input[3u64][1u64] = target_action
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Parses a JSON object `{ colName: value, ... }` into a stack-resident `ChooserContext`.
+pub fn chooser_parse_context(
+    table: ChooserTable,
+    vals_obj: std.json.Value,
+) -> ChooserContext fails { AnimError } {
+    let .Object { keys, values } = vals_obj else {
+        fail anim_err("chooser values must be a JSON object")
+    }
+    let ctx = ChooserContext.new()
+    for i in 0u64..keys.len() {
+        let col_name = keys[i]
+        let val = values[i]
+        let .Some(col_idx) = table.resolve_col(col_name) else {
+            fail anim_err("ChooserTable '${table.name}': unknown column '${col_name}'")
+        }
+        let kind = table.col_kinds[col_idx]
+        match kind {
+            .Enum => {
+                match val {
+                    .Str { value } => {
+                        let .Some(ev) = table.resolve_enum(col_idx, value) else {
+                            fail anim_err("ChooserTable '${table.name}': unknown enum '${value}' for column '${col_name}'")
+                        }
+                        ctx.set_enum(col_idx, ev)
+                    }
+                    _ => ctx.set_enum(col_idx, json_parse_u32(val, col_name)?)
+                }
+            }
+            .Bool => {
+                ctx.set_bool(col_idx, json_parse_bool(val, col_name)?)
+            }
+            .Range => {
+                ctx.set_num(col_idx, json_parse_f32(val, col_name)?)
+            }
+            .Tags => {
+                match val {
+                    .List { items } => {
+                        let mask = 0u64
+                        for ti in 0u64..items.len() {
+                            let tn = json_parse_str(items[ti], col_name)?
+                            mask = mask | table.resolve_tag(tn)
+                        }
+                        ctx.set_tags(col_idx, mask)
+                    }
+                    _ => ctx.set_tags(col_idx, json_parse_u64(val, col_name)?)
+                }
+            }
+        }
+    }
+    ctx
+}
+
+pub fn chooser_format_result_json(found: bool, table: Option<view ChooserTable>, res: ChooserResult) -> str {
+    let rname: Option<str> = if found {
+        match table {
+            .Some(t) => t.result_name(res)
+            .None => .None
+        }
+    } else { .None }
+    "{\"found\":${if found { "true" } else { "false" }},\"matched\":${if res.matched { "true" } else { "false" }},\"usedFallback\":${if res.used_fallback { "true" } else { "false" }},\"rowIndex\":${res.row_index},\"resultId\":${res.result_id},\"result\":${json_fmt_opt_str(rname)},\"priority\":${res.priority},\"rowsEvaluated\":${res.rows_evaluated}}"
+}
+
+pub fn chooser_handle_command(
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+    mut choosers: pe_codec.SortedMap<std.Cow<ChooserTable>>,
+    mut chooser_states: pe_codec.SortedMap<ActorChooserState>,
+) -> str fails { AnimError } {
+    if method == "registerChooser" {
+        let table_val = match json_get(args, "table") {
+            .Some(tv) => tv
+            .None => args.clone()
+        }
+        let table_json = std.json.encode<std.json.Value>(table_val)
+        let table = ChooserTable.from_json(table_json)?
+        let id = match json_get_some(args, "id") {
+            .Some(v) => json_parse_str(v, "registerChooser.id")?
+            .None => table.name.clone()
+        }
+        if id.is_empty() { fail anim_err("registerChooser: id must be non-empty") }
+        let ncols = table.col_kinds.len()
+        let nrows = table.rows.len()
+        let _ = choosers.insert(id.clone(), std.Cow.new(move table))
+        return "{\"accepted\":true,\"id\":${json_esc(id)},\"columns\":${ncols},\"rows\":${nrows}}"
+    }
+    if method == "bindChooser" {
+        let .Some(av) = json_get_some(args, "actor") else { fail anim_err("bindChooser requires actor") }
+        let actor = json_parse_str(av, "bindChooser.actor")?
+        let .Some(tv) = json_get_some(args, "table") else { fail anim_err("bindChooser requires table") }
+        let table_id = json_parse_str(tv, "bindChooser.table")?
+        let .Some(tbl_cow) = choosers.get_view(table_id) else {
+            return "{\"accepted\":false,\"reason\":\"unknown chooser table\"}"
+        }
+        let auto_apply = match json_get_some(args, "autoApplyMover") {
+            .Some(v) => json_parse_bool(v, "bindChooser.autoApplyMover")?
+            .None => false
+        }
+        let ctx = match json_get_some(args, "values") {
+            .Some(vv) => chooser_parse_context(tbl_cow.view(), vv)?
+            .None => ChooserContext.new()
+        }
+        let res = tbl_cow.view().evaluate(ctx)
+        let rname = tbl_cow.view().result_name(res)
+        let _ = chooser_states.insert(actor, ActorChooserState {
+            table: table_id
+            ctx
+            auto_apply_mover: auto_apply
+            last_result: res
+            last_tick: tick
+        })
+        return "{\"accepted\":true,\"matched\":${if res.matched { "true" } else { "false" }},\"usedFallback\":${if res.used_fallback { "true" } else { "false" }},\"resultId\":${res.result_id},\"result\":${json_fmt_opt_str(rname)},\"rowIndex\":${res.row_index}}"
+    }
+    fail anim_err("unknown chooser command ${method}")
+}
+
+pub fn chooser_query(
+    args: std.json.Value,
+    choosers: pe_codec.SortedMap<std.Cow<ChooserTable>>,
+    chooser_states: pe_codec.SortedMap<ActorChooserState>,
+) -> str fails { AnimError } {
+    let actor_opt: Option<str> = match json_get_some(args, "actor") {
+        .Some(v) => .Some(json_parse_str(v, "evaluateChooser.actor")?)
+        .None => .None
+    }
+    let table_id = match json_get_some(args, "table") {
+        .Some(v) => json_parse_str(v, "evaluateChooser.table")?
+        .None => match actor_opt {
+            .Some(aid) => match chooser_states.get_view(aid) {
+                .Some(cs) => cs.table.clone()
+                .None => ""
+            }
+            .None => ""
+        }
+    }
+    let .Some(tbl_cow) = choosers.get_view(table_id) else {
+        return chooser_format_result_json(false, .None, ChooserResult.none(0u32))
+    }
+    let tbl = tbl_cow.view()
+    let ctx = match json_get_some(args, "values") {
+        .Some(vv) => chooser_parse_context(tbl, vv)?
+        .None => match actor_opt {
+            .Some(aid) => match chooser_states.get_view(aid) {
+                .Some(cs) => cs.ctx
+                .None => ChooserContext.new()
+            }
+            .None => ChooserContext.new()
+        }
+    }
+    let res = tbl.evaluate(ctx)
+    chooser_format_result_json(true, .Some(tbl), res)
+}
+
+// ============================================================================
+// 3. Universal Cross-Proportion IK Retargeter Runtime + Commands / Queries
+// ============================================================================
+
+pub fn retarget_parse_skeleton(v: std.json.Value, label: str) -> RetargetSkeleton fails { AnimError } {
+    let .Object { .. } = v else { fail anim_err("${label}: expected object") }
+    let .Some(nv) = json_get_some(v, "names") else { fail anim_err("${label}.names: required") }
+    let .List { items: n_items } = nv else { fail anim_err("${label}.names: expected array") }
+    let n = n_items.len()
+    if n == 0u64 || n > MAX_RIG_JOINTS { fail anim_err("${label}.names: expected 1..${MAX_RIG_JOINTS} bones") }
+    let names = Vec.with_capacity<str>(n)
+    for i in 0u64..n { names.push(json_parse_str(n_items[i], "${label}.names")?) }
+
+    let .Some(pv) = json_get_some(v, "parents") else { fail anim_err("${label}.parents: required") }
+    let .List { items: p_items } = pv else { fail anim_err("${label}.parents: expected array") }
+    if p_items.len() != n { fail anim_err("${label}.parents: length mismatch") }
+    let parents = Vec.with_capacity<i32>(n)
+    for i in 0u64..n {
+        let pf = json_parse_f64(p_items[i], "${label}.parents")?
+        if std.f64.floor(pf) != pf || pf < -1.0 || pf >= n.to_f64() {
+            fail anim_err("${label}.parents[${i}]: out of range")
+        }
+        parents.push(pf.to_i64().to_i32())
+    }
+
+    let .Some(lpv) = json_get_some(v, "restLocalPos") else { fail anim_err("${label}.restLocalPos: required") }
+    let .List { items: lp_items } = lpv else { fail anim_err("${label}.restLocalPos: expected array") }
+    if lp_items.len() != n { fail anim_err("${label}.restLocalPos: length mismatch") }
+    let lpos = Vec.with_capacity<[f32; 3]>(n)
+    for i in 0u64..n { lpos.push(json_parse_v3(lp_items[i], "${label}.restLocalPos")?) }
+
+    let lrot = Vec.with_capacity<[f32; 4]>(n)
+    if json_get_some(v, "restLocalRot") is .Some(lrv) {
+        let .List { items: lr_items } = lrv else { fail anim_err("${label}.restLocalRot: expected array") }
+        if lr_items.len() != n { fail anim_err("${label}.restLocalRot: length mismatch") }
+        for i in 0u64..n { lrot.push(qnorm(json_parse_v4(lr_items[i], "${label}.restLocalRot")?)) }
+    } else {
+        for _ in 0u64..n { lrot.push(IDENTITY) }
+    }
+
+    let root_index = match json_get_some(v, "rootIndex") {
+        .Some(rv) => json_parse_u32(rv, "${label}.rootIndex")?
+        .None => 0u32
+    }
+    if root_index.to_u64() >= n { fail anim_err("${label}.rootIndex out of range") }
+    let floor_y = match json_get_some(v, "floorY") {
+        .Some(fv) => json_parse_f32(fv, "${label}.floorY")?
+        .None => 0.0f32
+    }
+    RetargetSkeleton.new(move names, move parents, move lpos, move lrot, root_index, floor_y)
+}
+
+pub fn retarget_parse_chain(v: std.json.Value, label: str, n_src: u64, n_dst: u64) -> RetargetChain fails { AnimError } {
+    let .Object { .. } = v else { fail anim_err("${label}: expected object") }
+    let name = match json_get_some(v, "name") {
+        .Some(nv) => json_parse_str(nv, "${label}.name")?
+        .None => "Chain"
+    }
+    let kind_s = match json_get_some(v, "kind") {
+        .Some(kv) => json_parse_str(kv, "${label}.kind")?
+        .None => "generic"
+    }
+    let kind: RetargetChainKind = if kind_s == "spine" || kind_s == "Spine" { .Spine }
+        else if kind_s == "arm" || kind_s == "Arm" { .Arm }
+        else if kind_s == "leg" || kind_s == "Leg" { .Leg }
+        else if kind_s == "generic" || kind_s == "Generic" { .Generic }
+        else { fail anim_err("${label}.kind: unknown '${kind_s}'") }
+
+    let .Some(sbv) = json_get_some(v, "srcBones") else { fail anim_err("${label}.srcBones: required") }
+    let src_bones = json_parse_vec_u32(sbv, "${label}.srcBones")?
+    for i in 0u64..src_bones.len() {
+        if src_bones[i].to_u64() >= n_src { fail anim_err("${label}.srcBones[${i}] out of range") }
+    }
+    let .Some(dbv) = json_get_some(v, "dstBones") else { fail anim_err("${label}.dstBones: required") }
+    let dst_bones = json_parse_vec_u32(dbv, "${label}.dstBones")?
+    for i in 0u64..dst_bones.len() {
+        if dst_bones[i].to_u64() >= n_dst { fail anim_err("${label}.dstBones[${i}] out of range") }
+    }
+
+    let ik_blend = match json_get_some(v, "ikBlend") {
+        .Some(iv) => saturate(json_parse_f32(iv, "${label}.ikBlend")?)
+        .None => if kind is .Leg || kind is .Arm { 1.0f32 } else { 0.0f32 }
+    }
+    let pin_to_floor = match json_get_some(v, "pinToFloor") {
+        .Some(pv) => json_parse_bool(pv, "${label}.pinToFloor")?
+        .None => kind is .Leg
+    }
+    let floor_contact_tol = match json_get_some(v, "floorContactTol") {
+        .Some(fv) => pe_math.f32_max(json_parse_f32(fv, "${label}.floorContactTol")?, 0.0f32)
+        .None => 0.02f32
+    }
+    let pole_hint = match json_get_some(v, "poleHint") {
+        .Some(phv) => json_parse_v3(phv, "${label}.poleHint")?
+        .None => if kind is .Arm { [0.0f32, 0.0f32, -1.0f32] } else { [0.0f32, 0.0f32, 1.0f32] }
+    }
+    let stride_scale_override = match json_get_some(v, "strideScaleOverride") {
+        .Some(sv) => pe_math.f32_max(json_parse_f32(sv, "${label}.strideScaleOverride")?, 0.0f32)
+        .None => 0.0f32
+    }
+    RetargetChain {
+        name, kind, src_bones: move src_bones, dst_bones: move dst_bones,
+        ik_blend, pin_to_floor, floor_contact_tol, pole_hint, stride_scale_override,
+    }
+}
+
+pub fn retarget_parse_pins(v: std.json.Value, label: str) -> Vec<RetargetPinOverride> fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${label}: expected array") }
+    let out = Vec.with_capacity<RetargetPinOverride>(items.len())
+    for i in 0u64..items.len() {
+        let pv = items[i]
+        let ci = match json_get_some(pv, "chainIndex") {
+            .Some(x) => json_parse_u32(x, "${label}.chainIndex")?
+            .None => fail anim_err("${label}[${i}].chainIndex: required")
+        }
+        let wp = match json_get_some(pv, "worldPos") {
+            .Some(x) => json_parse_v3(x, "${label}.worldPos")?
+            .None => fail anim_err("${label}[${i}].worldPos: required")
+        }
+        let wr = match json_get_some(pv, "worldRot") {
+            .Some(x) => qnorm(json_parse_v4(x, "${label}.worldRot")?)
+            .None => IDENTITY
+        }
+        let weight = match json_get_some(pv, "weight") {
+            .Some(x) => saturate(json_parse_f32(x, "${label}.weight")?)
+            .None => 1.0f32
+        }
+        let pin_rot = match json_get_some(pv, "pinRot") {
+            .Some(x) => json_parse_bool(x, "${label}.pinRot")?
+            .None => false
+        }
+        out.push(RetargetPinOverride { chain_index: ci, world_pos: wp, world_rot: wr, weight, pin_rot })
+    }
+    out
+}
+
+pub fn retarget_parse_def(v: std.json.Value) -> IkRetargeter fails { AnimError } {
+    let .Some(sv) = json_get_some(v, "src") else { fail anim_err("retargeter.src: required") }
+    let .Some(dv) = json_get_some(v, "dst") else { fail anim_err("retargeter.dst: required") }
+    let src = retarget_parse_skeleton(sv, "retargeter.src")?
+    let dst = retarget_parse_skeleton(dv, "retargeter.dst")?
+    let n_src = src.parents.len()
+    let n_dst = dst.parents.len()
+    let chains = Vec.new<RetargetChain>()
+    if json_get_some(v, "chains") is .Some(cv) {
+        let .List { items } = cv else { fail anim_err("retargeter.chains: expected array") }
+        for i in 0u64..items.len() {
+            chains.push(retarget_parse_chain(items[i], "retargeter.chains[${i}]", n_src, n_dst)?)
+        }
+    }
+    let auto_align = match json_get_some(v, "autoAlignRestPose") {
+        .Some(av) => json_parse_bool(av, "retargeter.autoAlignRestPose")?
+        .None => true
+    }
+    let pelvis_drop = match json_get_some(v, "enablePelvisDrop") {
+        .Some(pv) => json_parse_bool(pv, "retargeter.enablePelvisDrop")?
+        .None => true
+    }
+    let ret = IkRetargeter.new(move src, move dst, move chains, auto_align)
+    ret.enable_pelvis_drop = pelvis_drop
+    ret
+}
+
+pub fn retarget_format_pose_json(
+    ret_id: str,
+    height_scale: f32,
+    stride_scale: f32,
+    pose: RetargetPose,
+) -> str {
+    let gp = std.bytes.Bytes.with_capacity(pose.global_pos.len() * 28u64 + 2u64)
+    gp.push_byte(91u8)
+    for i in 0u64..pose.global_pos.len() {
+        if i > 0u64 { gp.push_byte(44u8) }
+        gp.push_str(json_fmt_v3(pose.global_pos[i]))
+    }
+    gp.push_byte(93u8)
+
+    let lp = std.bytes.Bytes.with_capacity(pose.local_pos.len() * 28u64 + 2u64)
+    lp.push_byte(91u8)
+    for i in 0u64..pose.local_pos.len() {
+        if i > 0u64 { lp.push_byte(44u8) }
+        lp.push_str(json_fmt_v3(pose.local_pos[i]))
+    }
+    lp.push_byte(93u8)
+
+    "{\"found\":true,\"retargeter\":${json_esc(ret_id)},\"heightScale\":${json_fmt_f32(height_scale)},\"strideScale\":${json_fmt_f32(stride_scale)},\"boneCount\":${pose.global_pos.len()},\"globalPos\":${std.text.from_utf8_lossy(gp.view_of())},\"globalRot\":${json_fmt_v4_slice(pose.global_rot.view_of())},\"localPos\":${std.text.from_utf8_lossy(lp.view_of())},\"localRot\":${json_fmt_v4_slice(pose.local_rot.view_of())}}"
+}
+
+/// Evaluates all live actor retarget bindings during `Animation`, publishing solved `RetargetPose`s
+/// into `retarget_outputs` and optionally projecting world matrices into `pose_cache` (`PoseProvider`).
+@deterministic
+pub fn retarget_update_all_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    tick: u32,
+    retargeters: pe_codec.SortedMap<std.Cow<IkRetargeter>>,
+    bindings: pe_codec.SortedMap<RetargetActorBinding>,
+    postures: pe_codec.SortedMap<PostureComponent>,
+    physics: P,
+    poses: S,
+    mut pose_cache: pe_codec.SortedMap<ActorJointCache>,
+    mut retarget_outputs: pe_codec.SortedMap<std.Cow<RetargetPose>>,
+) {
+    let n = bindings.len()
+    if n == 0u64 { return }
+    for ki in 0u64..n {
+        let .Some(actor_id_v) = bindings.key_at(ki) else { continue }
+        let actor_id = actor_id_v.to_owned()
+        let b = bindings.val(ki)
+        let .Some(ret_cow) = retargeters.get_view(b.retargeter) else { continue }
+        let ret = ret_cow.view()
+        let n_src = ret.src.parents.len()
+
+        // Build source pose from live source actor Posture (if present), else source rest pose
+        let src_pose = match b.source_actor {
+            .Some(src_id) => match postures.get_view(src_id) {
+                .Some(sp) => {
+                    let gpos = Vec.with_capacity<[f32; 3]>(n_src)
+                    let grot = Vec.with_capacity<[f32; 4]>(n_src)
+                    for j in 0u64..n_src {
+                        let p = if j < sp.achieved.len() { xyz(sp.achieved[j]) } else { ret.src.rest_global_pos[j] }
+                        let q = if j < sp.orientation.len() { qnorm(sp.orientation[j]) } else { ret.src.rest_global_rot[j] }
+                        gpos.push(p)
+                        grot.push(q)
+                    }
+                    let lpos = Vec.with_capacity<[f32; 3]>(n_src)
+                    let lrot = Vec.with_capacity<[f32; 4]>(n_src)
+                    for j in 0u64..n_src {
+                        let par = ret.src.parents[j]
+                        if par < 0i32 || par.to_u64() >= j {
+                            lpos.push(gpos[j])
+                            lrot.push(grot[j])
+                        } else {
+                            let pu = par.to_u64()
+                            lpos.push(rot3(qinv(grot[pu]), sub3(gpos[j], gpos[pu])))
+                            lrot.push(qnorm(qmul(qinv(grot[pu]), grot[j])))
+                        }
+                    }
+                    RetargetPose { local_pos: move lpos, local_rot: move lrot, global_pos: move gpos, global_rot: move grot }
+                }
+                .None => RetargetPose.from_rest(ret.src)
+            }
+            .None => RetargetPose.from_rest(ret.src)
+        }
+
+        let solved = ret.retarget(src_pose, b.pins.view_of())
+        if b.apply_to_pose_cache {
+            let root = match actor_pose_api<T, P, S>(actor_id, physics, poses) {
+                .Some(ap) => ap
+                .None => ActorPose.identity()
+            }
+            let nb = solved.global_pos.len()
+            let mats = Vec.with_capacity<pe_math.Mat4>(nb)
+            for j in 0u64..nb {
+                mats.push(root.joint_world_matrix(solved.global_pos[j], solved.global_rot[j]))
+            }
+            if pose_cache.index_of(actor_id) is .Some(cidx) {
+                pose_cache.with_val_mut_arg(cidx, move mats, |mut cache: ActorJointCache, move m: Vec<pe_math.Mat4>| {
+                    cache.publish(tick, move m)
+                })
+            } else {
+                let cache = ActorJointCache.default()
+                cache.publish(tick, move mats)
+                let _ = pose_cache.insert(actor_id.clone(), move cache)
+            }
+        }
+        let _ = retarget_outputs.insert(move actor_id, std.Cow.new(move solved))
+    }
+}
+
+pub fn retarget_handle_command(
+    method: str,
+    args: std.json.Value,
+    mut retargeters: pe_codec.SortedMap<std.Cow<IkRetargeter>>,
+    mut bindings: pe_codec.SortedMap<RetargetActorBinding>,
+) -> str fails { AnimError } {
+    if method == "registerRetargeter" {
+        let .Some(idv) = json_get_some(args, "id") else { fail anim_err("registerRetargeter requires id") }
+        let id = json_parse_str(idv, "registerRetargeter.id")?
+        if id.is_empty() { fail anim_err("registerRetargeter.id must be non-empty") }
+        let def_v = match json_get_some(args, "retargeter") {
+            .Some(rv) => rv
+            .None => args.clone()
+        }
+        let ret = retarget_parse_def(def_v)?
+        let hs = ret.height_scale
+        let ss = ret.stride_scale
+        let nc = ret.chains.len()
+        let _ = retargeters.insert(id.clone(), std.Cow.new(move ret))
+        return "{\"accepted\":true,\"id\":${json_esc(id)},\"heightScale\":${json_fmt_f32(hs)},\"strideScale\":${json_fmt_f32(ss)},\"chains\":${nc}}"
+    }
+    if method == "bindRetarget" {
+        let .Some(av) = json_get_some(args, "actor") else { fail anim_err("bindRetarget requires actor") }
+        let actor = json_parse_str(av, "bindRetarget.actor")?
+        let .Some(rv) = json_get_some(args, "retargeter") else { fail anim_err("bindRetarget requires retargeter") }
+        let ret_id = json_parse_str(rv, "bindRetarget.retargeter")?
+        if !retargeters.contains(ret_id) {
+            return "{\"accepted\":false,\"reason\":\"unknown retargeter\"}"
+        }
+        let src_actor: Option<str> = match json_get_some(args, "sourceActor") {
+            .Some(sv) => .Some(json_parse_str(sv, "bindRetarget.sourceActor")?)
+            .None => .None
+        }
+        let apply_cache = match json_get_some(args, "applyToPoseCache") {
+            .Some(bv) => json_parse_bool(bv, "bindRetarget.applyToPoseCache")?
+            .None => true
+        }
+        let pins = match json_get_some(args, "pins") {
+            .Some(pv) => retarget_parse_pins(pv, "bindRetarget.pins")?
+            .None => Vec.new<RetargetPinOverride>()
+        }
+        let _ = bindings.insert(actor, RetargetActorBinding {
+            retargeter: ret_id
+            source_actor: move src_actor
+            apply_to_pose_cache: apply_cache
+            pins: move pins
+        })
+        return "{\"accepted\":true}"
+    }
+    fail anim_err("unknown retarget command ${method}")
+}
+
+pub fn retarget_query(
+    args: std.json.Value,
+    retargeters: pe_codec.SortedMap<std.Cow<IkRetargeter>>,
+    bindings: pe_codec.SortedMap<RetargetActorBinding>,
+    outputs: pe_codec.SortedMap<std.Cow<RetargetPose>>,
+) -> str fails { AnimError } {
+    let actor_opt: Option<str> = match json_get_some(args, "actor") {
+        .Some(v) => .Some(json_parse_str(v, "retarget.actor")?)
+        .None => .None
+    }
+    let has_explicit_src = json_get_some(args, "sourceLocalPos").is_some()
+        || json_get_some(args, "sourceLocalRot").is_some()
+        || json_get_some(args, "pins").is_some()
+    if actor_opt is .Some(aid) && !has_explicit_src {
+        if outputs.get_view(aid) is .Some(out_cow) {
+            let ret_id = match bindings.get_view(aid) {
+                .Some(b) => b.retargeter.clone()
+                .None => ""
+            }
+            let (hs, ss) = match retargeters.get_view(ret_id) {
+                .Some(rc) => (rc.view().height_scale, rc.view().stride_scale)
+                .None => (1.0f32, 1.0f32)
+            }
+            return retarget_format_pose_json(ret_id, hs, ss, out_cow.view())
+        }
+    }
+
+    let ret_id = match json_get_some(args, "retargeter") {
+        .Some(v) => json_parse_str(v, "retarget.retargeter")?
+        .None => match actor_opt {
+            .Some(aid) => match bindings.get_view(aid) {
+                .Some(b) => b.retargeter.clone()
+                .None => ""
+            }
+            .None => ""
+        }
+    }
+    let .Some(ret_cow) = retargeters.get_view(ret_id) else {
+        return "{\"found\":false,\"boneCount\":0,\"globalPos\":[],\"globalRot\":[],\"localPos\":[],\"localRot\":[]}"
+    }
+    let ret = ret_cow.view()
+    let n_src = ret.src.parents.len()
+    let lpos = Vec.with_capacity<[f32; 3]>(n_src)
+    if json_get_some(args, "sourceLocalPos") is .Some(lpv) {
+        let .List { items } = lpv else { fail anim_err("retarget.sourceLocalPos: expected array") }
+        if items.len() != n_src { fail anim_err("retarget.sourceLocalPos: expected ${n_src} bones") }
+        for i in 0u64..n_src { lpos.push(json_parse_v3(items[i], "retarget.sourceLocalPos")?) }
+    } else {
+        for i in 0u64..n_src { lpos.push(ret.src.rest_local_pos[i]) }
+    }
+    let lrot = Vec.with_capacity<[f32; 4]>(n_src)
+    if json_get_some(args, "sourceLocalRot") is .Some(lrv) {
+        let .List { items } = lrv else { fail anim_err("retarget.sourceLocalRot: expected array") }
+        if items.len() != n_src { fail anim_err("retarget.sourceLocalRot: expected ${n_src} bones") }
+        for i in 0u64..n_src { lrot.push(qnorm(json_parse_v4(items[i], "retarget.sourceLocalRot")?)) }
+    } else {
+        for i in 0u64..n_src { lrot.push(ret.src.rest_local_rot[i]) }
+    }
+    let pins = match json_get_some(args, "pins") {
+        .Some(pv) => retarget_parse_pins(pv, "retarget.pins")?
+        .None => Vec.new<RetargetPinOverride>()
+    }
+    let src_pose = RetargetPose.from_local(ret.src, move lpos, move lrot)
+    let solved = ret.retarget(src_pose, pins.view_of())
+    retarget_format_pose_json(ret_id, ret.height_scale, ret.stride_scale, solved)
+}
+
+// ============================================================================
+// 4. 52-Channel ARKit/MetaHuman FACS Live Runtime + Commands / Queries
+// ============================================================================
+
+@deterministic
+priv fn facs_scaled_omegas(smoothing: f32) -> [f32; 52] {
+    let s = pe_math.f32_clamp(smoothing, 0.1f32, 4.0f32)
+    let w: [f32; 52] = [18.0f32 * s; 52]
+    for i in 0u64..14u64 { w[i] = 28.0f32 * s }
+    for i in 14u64..41u64 { w[i] = 22.0f32 * s }
+    for i in 41u64..51u64 { w[i] = 12.0f32 * s }
+    w[51u64] = 24.0f32 * s
+    w
+}
+
+@deterministic
+priv fn facs_merge_mood_and_eyes(
+    base: FacsEmotion,
+    mood: [f32; 4],
+    eyes: [f32; 4],
+    blink_merge: bool,
+) -> FacsEmotion {
+    let out = base
+    let warmth = mood[0u64]
+    let brow = mood[1u64]
+    let narrowing = mood[2u64]
+    out.joy = pe_math.f32_max(out.joy, saturate(warmth))
+    out.sadness = pe_math.f32_max(out.sadness, saturate(-warmth))
+    out.anger = pe_math.f32_max(out.anger, pe_math.f32_max(saturate(-brow), saturate(narrowing * 0.7f32)))
+    out.surprise = pe_math.f32_max(out.surprise, saturate(brow))
+    if out.gaze_x == 0.0f32 && out.gaze_y == 0.0f32 {
+        out.gaze_x = pe_math.f32_clamp(eyes[2u64], -1.0f32, 1.0f32)
+        out.gaze_y = pe_math.f32_clamp(eyes[3u64], -1.0f32, 1.0f32)
+    }
+    if blink_merge {
+        out.blink_left = pe_math.f32_max(out.blink_left, saturate(eyes[0u64]))
+        out.blink_right = pe_math.f32_max(out.blink_right, saturate(eyes[1u64]))
+    }
+    out
+}
+
+@deterministic
+priv fn facs_merge_dialogue_mouth(mut rig: FacsRig, mouth: [f32; 4]) {
+    let jaw = saturate(mouth[0u64])
+    let round = saturate(mouth[1u64])
+    let spread = saturate(mouth[2u64])
+    let seal = saturate(mouth[3u64])
+    let open_scale = 1.0f32 - seal
+
+    rig.target[FACS_JAW_OPEN] = saturate(rig.target[FACS_JAW_OPEN] * open_scale + jaw * 0.90f32 * open_scale)
+    rig.target[FACS_MOUTH_LOWER_DOWN_LEFT] = saturate(rig.target[FACS_MOUTH_LOWER_DOWN_LEFT] + jaw * 0.45f32 * open_scale)
+    rig.target[FACS_MOUTH_LOWER_DOWN_RIGHT] = saturate(rig.target[FACS_MOUTH_LOWER_DOWN_RIGHT] + jaw * 0.45f32 * open_scale)
+    rig.target[FACS_MOUTH_FUNNEL] = saturate(rig.target[FACS_MOUTH_FUNNEL] * open_scale + round * 0.85f32 * open_scale)
+    rig.target[FACS_MOUTH_PUCKER] = saturate(rig.target[FACS_MOUTH_PUCKER] + round * 0.65f32 * open_scale)
+    rig.target[FACS_MOUTH_STRETCH_LEFT] = saturate(rig.target[FACS_MOUTH_STRETCH_LEFT] + spread * 0.72f32)
+    rig.target[FACS_MOUTH_STRETCH_RIGHT] = saturate(rig.target[FACS_MOUTH_STRETCH_RIGHT] + spread * 0.72f32)
+    rig.target[FACS_MOUTH_SMILE_LEFT] = saturate(rig.target[FACS_MOUTH_SMILE_LEFT] + spread * 0.35f32)
+    rig.target[FACS_MOUTH_SMILE_RIGHT] = saturate(rig.target[FACS_MOUTH_SMILE_RIGHT] + spread * 0.35f32)
+    if seal > 0.0f32 {
+        rig.target[FACS_MOUTH_CLOSE] = pe_math.f32_max(rig.target[FACS_MOUTH_CLOSE], seal)
+        rig.target[FACS_MOUTH_PRESS_LEFT] = saturate(rig.target[FACS_MOUTH_PRESS_LEFT] + seal * 0.78f32)
+        rig.target[FACS_MOUTH_PRESS_RIGHT] = saturate(rig.target[FACS_MOUTH_PRESS_RIGHT] + seal * 0.78f32)
+        rig.target[FACS_MOUTH_ROLL_LOWER] = saturate(rig.target[FACS_MOUTH_ROLL_LOWER] + seal * 0.32f32)
+        rig.target[FACS_MOUTH_ROLL_UPPER] = saturate(rig.target[FACS_MOUTH_ROLL_UPPER] + seal * 0.28f32)
+    }
+}
+
+@deterministic
+priv fn facs_step_one_actor(
+    actor_id: str,
+    tick: u32,
+    dt: f32,
+    cfg: FacsActorConfig,
+    performers: pe_codec.SortedMap<PerformerComponent>,
+    legacy_tracks: pe_codec.SortedMap<PerformerTrack>,
+    dialogues: pe_codec.SortedMap<DialogueComponent>,
+    mut rig: FacsRig,
+) {
+    let emo = cfg.emotion
+    let has_dialogue = dialogues.get_view(actor_id).is_some()
+    let has_performer = performers.get_view(actor_id).is_some()
+
+    if dialogues.get_view(actor_id) is .Some(dlg) {
+        emo = facs_merge_mood_and_eyes(emo, dlg.mood, dlg.eyes, cfg.blink_merge)
+        if cfg.blink_merge {
+            emo.blink_left = pe_math.f32_max(emo.blink_left, saturate(dlg.blink))
+            emo.blink_right = pe_math.f32_max(emo.blink_right, saturate(dlg.blink))
+        }
+    } else if performers.get_view(actor_id) is .Some(perf) {
+        let eyes = match legacy_tracks.get_view(actor_id) {
+            .Some(tr) => tr.face.eyes
+            .None => perf.eyes
+        }
+        emo = facs_merge_mood_and_eyes(emo, perf.mood, eyes, cfg.blink_merge)
+        if cfg.blink_merge {
+            emo.blink_left = pe_math.f32_max(emo.blink_left, saturate(perf.blink))
+            emo.blink_right = pe_math.f32_max(emo.blink_right, saturate(perf.blink))
+        }
+    }
+
+    if cfg.lip_sync_merge && has_performer && !has_dialogue {
+        if performers.get_view(actor_id) is .Some(perf) {
+            let seconds = if tick >= perf.speech_tick {
+                sat_sub_u32(tick, perf.speech_tick).to_f32() * dt * perf.speech_rate
+            } else {
+                -1.0f32
+            }
+            let _ = rig.drive_speech_and_emotion(seconds, perf.speech, emo)
+        }
+    } else {
+        let _ = rig.drive_speech_and_emotion(0.0f32, [ZERO_V4; 8], emo)
+        if cfg.lip_sync_merge {
+            if dialogues.get_view(actor_id) is .Some(dlg) {
+                facs_merge_dialogue_mouth(mut rig, dlg.mouth)
+            }
+        }
+    }
+
+    for oi in 0u64..cfg.overrides.len() {
+        let ov = cfg.overrides[oi]
+        rig.set_target(ov.channel.to_u64(), ov.weight)
+    }
+
+    rig.omega = facs_scaled_omegas(cfg.smoothing)
+    rig.step(dt)
+}
+
+/// Evaluates all active 52-channel FACS facial rigs in `PrePhysics` (CoW-clean, zero-cost when off).
+@deterministic
+pub fn facs_update_all(
+    tick: u32,
+    dt: f32,
+    global_cfg: FacsGlobalConfig,
+    facs_configs: pe_codec.SortedMap<FacsActorConfig>,
+    performers: pe_codec.SortedMap<PerformerComponent>,
+    legacy_tracks: pe_codec.SortedMap<PerformerTrack>,
+    dialogues: pe_codec.SortedMap<DialogueComponent>,
+    mut facs_rigs: pe_codec.SortedMap<std.Cow<FacsRig>>,
+) {
+    if !global_cfg.enabled && facs_configs.is_empty() { return }
+
+    // Collect deterministic sorted actor list (explicit facs_configs + auto performers/dialogues when global enabled)
+    let actors = Vec.new<str>()
+    for i in 0u64..facs_configs.len() {
+        if facs_configs.key_at(i) is .Some(k) && facs_configs.val(i).enabled {
+            actors.push(k.to_owned())
+        }
+    }
+    if global_cfg.enabled {
+        for i in 0u64..performers.len() {
+            if performers.key_at(i) is .Some(k) {
+                if !facs_configs.contains(k) {
+                    actors.push(k.to_owned())
+                }
+            }
+        }
+        for i in 0u64..dialogues.len() {
+            if dialogues.key_at(i) is .Some(k) {
+                if !facs_configs.contains(k) && !performers.contains(k) {
+                    actors.push(k.to_owned())
+                }
+            }
+        }
+    }
+    if actors.is_empty() { return }
+    pe_codec.sort_strings(mut actors)
+
+    for ai in 0u64..actors.len() {
+        let actor_id = actors[ai]
+        let cfg = match facs_configs.get_view(actor_id) {
+            .Some(fc) => FacsActorConfig {
+                enabled: fc.enabled, smoothing: fc.smoothing, blink_merge: fc.blink_merge,
+                lip_sync_merge: fc.lip_sync_merge, emotion: fc.emotion,
+                overrides: fc.overrides.clone(),
+            }
+            .None => FacsActorConfig.from_global(global_cfg)
+        }
+        if !cfg.enabled { continue }
+        if facs_rigs.index_of(actor_id) is .Some(ridx) {
+            facs_rigs.with_val_mut(ridx, |mut cow: std.Cow<FacsRig>| {
+                let own = cow.edit()
+                facs_step_one_actor(actor_id, tick, dt, cfg, performers, legacy_tracks, dialogues, mut own[0u64])
+            })
+        } else {
+            let rig = FacsRig.default_metahuman()
+            facs_step_one_actor(actor_id, tick, dt, cfg, performers, legacy_tracks, dialogues, mut rig)
+            let _ = facs_rigs.insert(actor_id.clone(), std.Cow.new(move rig))
+        }
+    }
+}
+
+/// Projects non-zero 52-channel FACS weights onto `world.Poses` `anim.expressions` and `anim.morphs`
+/// when `writePresentation: true`. Zero-cost no-op when `facs_rigs` is empty!
+@deterministic
+pub fn facs_sync_presentation_world(
+    facs_rigs: pe_codec.SortedMap<std.Cow<FacsRig>>,
+    mut poses: world.Poses,
+) {
+    if facs_rigs.is_empty() { return }
+    for ki in 0u64..facs_rigs.len() {
+        let .Some(actor_id) = facs_rigs.key_at(ki) else { continue }
+        let .Some(who) = poses.ref_of(actor_id) else { continue }
+        let rig = facs_rigs.val(ki).view()
+        let final_w = rig.final_weights
+        let _ = poses.edit(who, { mut pose: world.ActorPose =>
+            let anim = match pose.animation {
+                .Some(existing) => existing.get()
+                .None => world.Animation {}
+            }
+            anim.expressions.clear()
+            anim.morphs.clear()
+            for ch in 0u64..FACS_CHANNEL_COUNT {
+                let w = final_w[ch]
+                if w > 1.0e-4f32 {
+                    let name = FACS_CHANNEL_NAMES[ch]
+                    anim.expressions.push(world.NamedWeight { name: name.clone(), value: w })
+                    anim.morphs.push(world.MorphControl { node: "head", target: name.clone(), weight: w, mix: 1.0f32 })
+                }
+            }
+            anim.expressions.sort_by(|a: world.NamedWeight, b: world.NamedWeight| -> Ordering {
+                pe_codec.cmp_str_bytes(a.name, b.name)
+            })
+            pose.set_animation(.Some(move anim))
+        })
+    }
+}
+
+pub fn facs_parse_actor_config(v: std.json.Value, move base: FacsActorConfig) -> FacsActorConfig fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("Facs: expected object") }
+    let cfg = move base
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "actor" || k == "snap" { continue }
+        else if k == "enabled" { cfg.enabled = json_parse_bool(val, "Facs.enabled")? }
+        else if k == "smoothing" { cfg.smoothing = json_parse_f32(val, "Facs.smoothing")? }
+        else if k == "blinkMerge" { cfg.blink_merge = json_parse_bool(val, "Facs.blinkMerge")? }
+        else if k == "lipSyncMerge" { cfg.lip_sync_merge = json_parse_bool(val, "Facs.lipSyncMerge")? }
+        else if k == "emotion" {
+            let .Object { keys: ek, values: ev } = val else { fail anim_err("Facs.emotion: expected object") }
+            for ei in 0u64..ek.len() {
+                let ekey = ek[ei]
+                let eval = ev[ei]
+                if ekey == "joy" { cfg.emotion.joy = json_parse_f32(eval, "Facs.emotion.joy")? }
+                else if ekey == "sadness" { cfg.emotion.sadness = json_parse_f32(eval, "Facs.emotion.sadness")? }
+                else if ekey == "anger" { cfg.emotion.anger = json_parse_f32(eval, "Facs.emotion.anger")? }
+                else if ekey == "surprise" { cfg.emotion.surprise = json_parse_f32(eval, "Facs.emotion.surprise")? }
+                else if ekey == "fear" { cfg.emotion.fear = json_parse_f32(eval, "Facs.emotion.fear")? }
+                else if ekey == "disgust" { cfg.emotion.disgust = json_parse_f32(eval, "Facs.emotion.disgust")? }
+                else if ekey == "gazeX" { cfg.emotion.gaze_x = json_parse_f32(eval, "Facs.emotion.gazeX")? }
+                else if ekey == "gazeY" { cfg.emotion.gaze_y = json_parse_f32(eval, "Facs.emotion.gazeY")? }
+                else if ekey == "blinkLeft" { cfg.emotion.blink_left = json_parse_f32(eval, "Facs.emotion.blinkLeft")? }
+                else if ekey == "blinkRight" { cfg.emotion.blink_right = json_parse_f32(eval, "Facs.emotion.blinkRight")? }
+                else { fail anim_err("Facs.emotion: unknown field '${ekey}'") }
+            }
+        } else if k == "weights" {
+            match val {
+                .List { items } => {
+                    if items.len() != FACS_CHANNEL_COUNT {
+                        fail anim_err("Facs.weights array must have exactly 52 entries")
+                    }
+                    cfg.overrides.clear()
+                    for ch in 0u64..FACS_CHANNEL_COUNT {
+                        let w = json_parse_f32(items[ch], "Facs.weights")?
+                        if w != 0.0f32 {
+                            cfg.overrides.push(FacsChannelOverride { channel: ch.to_u16(), pad: 0u16, weight: w })
+                        }
+                    }
+                }
+                .Object { keys: wk, values: wv } => {
+                    cfg.overrides.clear()
+                    for wi in 0u64..wk.len() {
+                        let .Some(ch) = facs_channel_index(wk[wi]) else {
+                            fail anim_err("Facs.weights: unknown ARKit AU '${wk[wi]}'")
+                        }
+                        let w = json_parse_f32(wv[wi], wk[wi])?
+                        cfg.overrides.push(FacsChannelOverride { channel: ch.to_u16(), pad: 0u16, weight: w })
+                    }
+                }
+                _ => fail anim_err("Facs.weights: expected 52-float array or named AU object")
+            }
+        } else {
+            fail anim_err("Facs: unknown field '${k}'")
+        }
+    }
+    cfg.validate()?
+    move cfg
+}
+
+pub fn facs_handle_command(
+    args: std.json.Value,
+    global_cfg: FacsGlobalConfig,
+    mut facs_configs: pe_codec.SortedMap<FacsActorConfig>,
+    mut facs_rigs: pe_codec.SortedMap<std.Cow<FacsRig>>,
+) -> (FacsGlobalConfig, str) fails { AnimError } {
+    if json_get_some(args, "actor") is .Some(av) {
+        let actor = json_parse_str(av, "facs.actor")?
+        let base = match facs_configs.get_view(actor) {
+            .Some(existing) => FacsActorConfig {
+                enabled: existing.enabled, smoothing: existing.smoothing,
+                blink_merge: existing.blink_merge, lip_sync_merge: existing.lip_sync_merge,
+                emotion: existing.emotion, overrides: existing.overrides.clone(),
+            }
+            .None => FacsActorConfig.default()
+        }
+        let cfg = facs_parse_actor_config(args, move base)?
+        let snap_now = match json_get_some(args, "snap") {
+            .Some(sv) => json_parse_bool(sv, "facs.snap")?
+            .None => false
+        }
+        if snap_now && cfg.enabled {
+            let omegas = facs_scaled_omegas(cfg.smoothing)
+            let emo = cfg.emotion
+            if facs_rigs.index_of(actor) is .Some(ridx) {
+                facs_rigs.with_val_mut(ridx, |mut cow: std.Cow<FacsRig>| {
+                    let own = cow.edit()
+                    let _ = own[0u64].drive_speech_and_emotion(0.0f32, [ZERO_V4; 8], emo)
+                    for oi in 0u64..cfg.overrides.len() {
+                        own[0u64].set_target(cfg.overrides[oi].channel.to_u64(), cfg.overrides[oi].weight)
+                    }
+                    own[0u64].omega = omegas
+                    own[0u64].snap_to_targets()
+                })
+            } else {
+                let rig = FacsRig.default_metahuman()
+                let _ = rig.drive_speech_and_emotion(0.0f32, [ZERO_V4; 8], emo)
+                for oi in 0u64..cfg.overrides.len() {
+                    rig.set_target(cfg.overrides[oi].channel.to_u64(), cfg.overrides[oi].weight)
+                }
+                rig.omega = omegas
+                rig.snap_to_targets()
+                let _ = facs_rigs.insert(actor.clone(), std.Cow.new(move rig))
+            }
+        }
+        let en = cfg.enabled
+        let ov_cnt = cfg.overrides.len()
+        let _ = facs_configs.insert(actor.clone(), move cfg)
+        return (global_cfg, "{\"accepted\":true,\"actor\":${json_esc(actor)},\"enabled\":${if en { "true" } else { "false" }},\"overrides\":${ov_cnt}}")
+    }
+    let next_g = FacsGlobalConfig.from_json_value(args)?
+    (next_g, "{\"accepted\":true,\"enabled\":${if next_g.enabled { "true" } else { "false" }},\"smoothing\":${json_fmt_f32(next_g.smoothing)},\"blinkMerge\":${if next_g.blink_merge { "true" } else { "false" }},\"lipSyncMerge\":${if next_g.lip_sync_merge { "true" } else { "false" }}}")
+}
+
+pub fn facs_query(
+    args: std.json.Value,
+    facs_rigs: pe_codec.SortedMap<std.Cow<FacsRig>>,
+) -> str fails { AnimError } {
+    let actor = match json_get_some(args, "actor") {
+        .Some(v) => json_parse_str(v, "facsState.actor")?
+        .None => ""
+    }
+    let .Some(rig_cow) = facs_rigs.get_view(actor) else {
+        return "{\"found\":false,\"channels\":52,\"weights\":[],\"filtered\":[],\"correctives\":[],\"active\":{}}"
+    }
+    let rig = rig_cow.view()
+    let wb = std.bytes.Bytes.with_capacity(512u64)
+    wb.push_byte(91u8)
+    for i in 0u64..FACS_CHANNEL_COUNT {
+        if i > 0u64 { wb.push_byte(44u8) }
+        wb.push_str(json_fmt_f32(rig.final_weights[i]))
+    }
+    wb.push_byte(93u8)
+
+    let fb = std.bytes.Bytes.with_capacity(512u64)
+    fb.push_byte(91u8)
+    for i in 0u64..FACS_CHANNEL_COUNT {
+        if i > 0u64 { fb.push_byte(44u8) }
+        fb.push_str(json_fmt_f32(rig.filtered[i]))
+    }
+    fb.push_byte(93u8)
+
+    let ab = std.bytes.Bytes.with_capacity(256u64)
+    ab.push_byte(123u8)
+    let first = true
+    for i in 0u64..FACS_CHANNEL_COUNT {
+        if rig.final_weights[i] > 1.0e-4f32 {
+            if !first { ab.push_byte(44u8) }
+            first = false
+            ab.push_str("${json_esc(FACS_CHANNEL_NAMES[i])}:${json_fmt_f32(rig.final_weights[i])}")
+        }
+    }
+    ab.push_byte(125u8)
+
+    "{\"found\":true,\"channels\":52,\"weights\":${std.text.from_utf8_lossy(wb.view_of())},\"filtered\":${std.text.from_utf8_lossy(fb.view_of())},\"correctives\":${json_fmt_f32_slice(rig.corrective_weights.view_of())},\"active\":${std.text.from_utf8_lossy(ab.view_of())}}"
+}
+
+// ============================================================================
+// 5. Dual-Quaternion Skinning Live Runtime (`skinningMode: "lbs" | "dualQuat"`)
+// ============================================================================
+
+@deterministic
+pub fn effective_skinning_config(
+    global_mode: SkinningMode,
+    actor_id: str,
+    overrides: pe_codec.SortedMap<ActorSkinningConfig>,
+) -> ActorSkinningConfig {
+    if overrides.get_view(actor_id) is .Some(ov) {
+        return ActorSkinningConfig { mode: ov.mode, dq_blend: ov.dq_blend }
+    }
+    ActorSkinningConfig.for_mode(global_mode)
+}
+
+/// Evaluates Kavan et al. (2007) `DualQuat` skinning palettes live per tick for all actors using
+/// `skinningMode == "dualQuat"` (or per-actor override), using `SimPool` when >= 4 actors (`1T == 4T` bit-exact).
+/// Zero-cost no-op when `global_mode is .Lbs` and `skinning_configs` is empty!
+@deterministic
+pub fn dq_publish_all(
+    tick: u32,
+    global_mode: SkinningMode,
+    skinning_configs: pe_codec.SortedMap<ActorSkinningConfig>,
+    pose_cache: pe_codec.SortedMap<ActorJointCache>,
+    mut dq_palettes: pe_codec.SortedMap<std.Cow<ActorDqPalette>>,
+) {
+    if global_mode is .Lbs && skinning_configs.is_empty() { return }
+    let n_cache = pose_cache.len()
+    if n_cache == 0u64 { return }
+
+    let active_indices = Vec.new<u64>()
+    let active_cfgs = Vec.new<ActorSkinningConfig>()
+    for i in 0u64..n_cache {
+        let .Some(aid) = pose_cache.key_at(i) else { continue }
+        let cfg = effective_skinning_config(global_mode, aid, skinning_configs)
+        if cfg.mode is .DualQuat || cfg.dq_blend > 0.0f32 {
+            active_indices.push(i)
+            active_cfgs.push(cfg)
+        }
+    }
+    let m = active_indices.len()
+    if m == 0u64 { return }
+
+    let built = Vec.with_capacity<Vec<DualQuat>>(m)
+    for _ in 0u64..m { built.push(Vec.new<DualQuat>()) }
+    let empty_inv = Vec.new<pe_math.Mat4>()
+
+    if m >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<Vec<DualQuat>>(mut built.items.slice_mut(0u64, m), 1u64, |idx, mut slice| {
+            let ci = active_indices[idx]
+            if pose_cache.val_at_view(ci) is .Some(cache) {
+                slice[0u64] = build_dq_skinning_palette(cache.current.view_of(), empty_inv.view_of())
+            }
+        })
+    } else {
+        for idx in 0u64..m {
+            let ci = active_indices[idx]
+            if pose_cache.val_at_view(ci) is .Some(cache) {
+                built[idx] = build_dq_skinning_palette(cache.current.view_of(), empty_inv.view_of())
+            }
+        }
+    }
+
+    for idx in 0u64..m {
+        let ci = active_indices[idx]
+        let .Some(aid) = pose_cache.key_at(ci) else { continue }
+        let cfg = active_cfgs[idx]
+        let dqs = std.mem.take(mut built[idx])
+        if dq_palettes.index_of(aid) is .Some(pidx) {
+            dq_palettes.with_val_mut_arg(pidx, move dqs, |mut cow: std.Cow<ActorDqPalette>, move next_dqs: Vec<DualQuat>| {
+                let own = cow.edit()
+                if own[0u64].tick != tick && !own[0u64].current.is_empty() {
+                    own[0u64].previous = std.mem.take(mut own[0u64].current)
+                    own[0u64].previous_tick = own[0u64].tick
+                } else if own[0u64].previous.is_empty() {
+                    let prev = Vec.with_capacity<DualQuat>(next_dqs.len())
+                    for j in 0u64..next_dqs.len() { prev.push(next_dqs[j]) }
+                    own[0u64].previous = move prev
+                    own[0u64].previous_tick = sat_sub_u32(tick, 1u32)
+                }
+                own[0u64].current = move next_dqs
+                own[0u64].tick = tick
+                own[0u64].mode = cfg.mode
+                own[0u64].dq_blend = cfg.dq_blend
+            })
+        } else {
+            let prev = Vec.with_capacity<DualQuat>(dqs.len())
+            for j in 0u64..dqs.len() { prev.push(dqs[j]) }
+            let pal = ActorDqPalette {
+                tick
+                previous_tick: sat_sub_u32(tick, 1u32)
+                mode: cfg.mode
+                dq_blend: cfg.dq_blend
+                current: move dqs
+                previous: move prev
+            }
+            let _ = dq_palettes.insert(aid.to_owned(), std.Cow.new(move pal))
+        }
+    }
+}
+
+/// Shifts all world-space `DualQuat` palettes, retarget pins, and retarget outputs on floating-origin rebase.
+@deterministic
+pub fn ue6_shift_frame(
+    mut dq_palettes: pe_codec.SortedMap<std.Cow<ActorDqPalette>>,
+    mut retarget_bindings: pe_codec.SortedMap<RetargetActorBinding>,
+    mut retarget_outputs: pe_codec.SortedMap<std.Cow<RetargetPose>>,
+    delta: [f32; 3],
+) {
+    for i in 0u64..dq_palettes.len() {
+        dq_palettes.with_val_mut(i, |mut cow: std.Cow<ActorDqPalette>| {
+            let own = cow.edit()
+            for j in 0u64..own[0u64].current.len() {
+                let dq = own[0u64].current[j]
+                own[0u64].current[j] = DualQuat.from_rot_trans(dq.real, add3(dq.translation(), delta))
+            }
+            for j in 0u64..own[0u64].previous.len() {
+                let dq = own[0u64].previous[j]
+                own[0u64].previous[j] = DualQuat.from_rot_trans(dq.real, add3(dq.translation(), delta))
+            }
+        })
+    }
+    for i in 0u64..retarget_bindings.len() {
+        if !retarget_bindings.val(i).pins.is_empty() {
+            retarget_bindings.with_val_mut(i, |mut b: RetargetActorBinding| {
+                for pi in 0u64..b.pins.len() {
+                    b.pins[pi].world_pos = add3(b.pins[pi].world_pos, delta)
+                }
+            })
+        }
+    }
+    for i in 0u64..retarget_outputs.len() {
+        retarget_outputs.with_val_mut(i, |mut cow: std.Cow<RetargetPose>| {
+            let own = cow.edit()
+            for j in 0u64..own[0u64].global_pos.len() {
+                own[0u64].global_pos[j] = add3(own[0u64].global_pos[j], delta)
+            }
+            if !own[0u64].local_pos.is_empty() {
+                own[0u64].local_pos[0u64] = add3(own[0u64].local_pos[0u64], delta)
+            }
+        })
+    }
+}
+
+pub fn dq_handle_command(
+    args: std.json.Value,
+    tick: u32,
+    global_mode: SkinningMode,
+    mut skinning_configs: pe_codec.SortedMap<ActorSkinningConfig>,
+    pose_cache: pe_codec.SortedMap<ActorJointCache>,
+    mut dq_palettes: pe_codec.SortedMap<std.Cow<ActorDqPalette>>,
+) -> (SkinningMode, str) fails { AnimError } {
+    let .Some(mv) = json_get_some(args, "mode") else { fail anim_err("skinningMode requires mode ('lbs' | 'dualQuat')") }
+    let mode = SkinningMode.from_str(json_parse_str(mv, "skinningMode.mode")?)?
+    let dq_blend = match json_get_some(args, "dqBlend") {
+        .Some(bv) => {
+            let b = json_parse_f32(bv, "skinningMode.dqBlend")?
+            check_f32_range(b, 0.0f32, 1.0f32, "skinningMode.dqBlend")?
+            b
+        }
+        .None => match mode { .Lbs => 0.0f32, .DualQuat => 1.0f32 }
+    }
+    if json_get_some(args, "actor") is .Some(av) {
+        let actor = json_parse_str(av, "skinningMode.actor")?
+        let _ = skinning_configs.insert(actor.clone(), ActorSkinningConfig { mode, dq_blend })
+        if mode is .Lbs && dq_blend == 0.0f32 {
+            let _ = dq_palettes.remove(actor)
+        } else {
+            dq_publish_all(tick, global_mode, skinning_configs, pose_cache, mut dq_palettes)
+        }
+        return (global_mode, "{\"accepted\":true,\"actor\":${json_esc(actor)},\"mode\":${json_esc(mode.as_str())},\"dqBlend\":${json_fmt_f32(dq_blend)}}")
+    }
+    let next_mode = mode
+    if next_mode is .DualQuat {
+        dq_publish_all(tick, next_mode, skinning_configs, pose_cache, mut dq_palettes)
+    }
+    (next_mode, "{\"accepted\":true,\"mode\":${json_esc(next_mode.as_str())},\"dqBlend\":${json_fmt_f32(dq_blend)}}")
+}
+
+pub fn dq_query_skinning(
+    args: std.json.Value,
+    global_mode: SkinningMode,
+    skinning_configs: pe_codec.SortedMap<ActorSkinningConfig>,
+    pose_cache: pe_codec.SortedMap<ActorJointCache>,
+    dq_palettes: pe_codec.SortedMap<std.Cow<ActorDqPalette>>,
+) -> str fails { AnimError } {
+    let actor = match json_get_some(args, "actor") {
+        .Some(v) => json_parse_str(v, "skinning.actor")?
+        .None => ""
+    }
+    let cfg = effective_skinning_config(global_mode, actor, skinning_configs)
+    if dq_palettes.get_view(actor) is .Some(pal_cow) {
+        let pal = pal_cow.view()
+        let n = pal.current.len()
+        if json_get_some(args, "joint") is .Some(jv) {
+            let j = json_parse_u32(jv, "skinning.joint")?.to_u64()
+            if j < n {
+                let dq = pal.current[j]
+                return "{\"found\":true,\"skinningMode\":${json_esc(pal.mode.as_str())},\"dqBlend\":${json_fmt_f32(pal.dq_blend)},\"tick\":${pal.tick},\"jointCount\":${n},\"gpuBytes\":${n * 32u64},\"joint\":${j},\"real\":${json_fmt_v4(dq.real)},\"dual\":${json_fmt_v4(dq.dual)},\"translation\":${json_fmt_v3(dq.translation())}}"
+            }
+            return "{\"found\":false,\"skinningMode\":${json_esc(pal.mode.as_str())},\"dqBlend\":${json_fmt_f32(pal.dq_blend)},\"tick\":${pal.tick},\"jointCount\":${n},\"gpuBytes\":${n * 32u64}}"
+        }
+        let qb = std.bytes.Bytes.with_capacity(n * 80u64 + 2u64)
+        qb.push_byte(91u8)
+        for i in 0u64..n {
+            if i > 0u64 { qb.push_byte(44u8) }
+            let dq = pal.current[i]
+            qb.push_str("{\"real\":${json_fmt_v4(dq.real)},\"dual\":${json_fmt_v4(dq.dual)},\"translation\":${json_fmt_v3(dq.translation())}}")
+        }
+        qb.push_byte(93u8)
+        return "{\"found\":true,\"skinningMode\":${json_esc(pal.mode.as_str())},\"dqBlend\":${json_fmt_f32(pal.dq_blend)},\"tick\":${pal.tick},\"jointCount\":${n},\"gpuBytes\":${n * 32u64},\"dualQuats\":${std.text.from_utf8_lossy(qb.view_of())}}"
+    }
+    let jc = match pose_cache.get_view(actor) { .Some(c) => c.current.len(), .None => 0u64 }
+    let tick_v = match pose_cache.get_view(actor) { .Some(c) => c.tick, .None => 0u32 }
+    "{\"found\":${if jc > 0u64 { "true" } else { "false" }},\"skinningMode\":${json_esc(cfg.mode.as_str())},\"dqBlend\":${json_fmt_f32(cfg.dq_blend)},\"tick\":${tick_v},\"jointCount\":${jc},\"gpuBytes\":${jc * 64u64},\"dualQuats\":[]}"
+}
+
+pub fn dq_query_skin_vertices(
+    args: std.json.Value,
+    global_mode: SkinningMode,
+    skinning_configs: pe_codec.SortedMap<ActorSkinningConfig>,
+    pose_cache: pe_codec.SortedMap<ActorJointCache>,
+    dq_palettes: pe_codec.SortedMap<std.Cow<ActorDqPalette>>,
+) -> str fails { AnimError } {
+    let .Some(av) = json_get_some(args, "actor") else { fail anim_err("skinVertices requires actor") }
+    let actor = json_parse_str(av, "skinVertices.actor")?
+    let .Some(vv) = json_get_some(args, "vertices") else { fail anim_err("skinVertices requires vertices array") }
+    let .List { items } = vv else { fail anim_err("skinVertices.vertices must be array") }
+    let verts = Vec.with_capacity<SkinVertexIn>(items.len())
+    for i in 0u64..items.len() {
+        let vi = items[i]
+        let pos = match json_get_some(vi, "pos") { .Some(x) => json_parse_v3(x, "vertex.pos")?, .None => ZERO_V3 }
+        let normal = match json_get_some(vi, "normal") { .Some(x) => json_parse_v3(x, "vertex.normal")?, .None => UP }
+        let j4 = match json_get_some(vi, "joints") { .Some(x) => json_parse_u32_4(x, "vertex.joints")?, .None => [0u32; 4] }
+        let w4 = match json_get_some(vi, "weights") { .Some(x) => json_parse_v4(x, "vertex.weights")?, .None => [1.0f32, 0.0f32, 0.0f32, 0.0f32] }
+        verts.push(SkinVertexIn {
+            pos, normal,
+            joints: [j4[0u64].to_u16(), j4[1u64].to_u16(), j4[2u64].to_u16(), j4[3u64].to_u16()],
+            weights: w4,
+        })
+    }
+    let cfg = effective_skinning_config(global_mode, actor, skinning_configs)
+    let blend = match json_get_some(args, "dqBlend") {
+        .Some(bv) => saturate(json_parse_f32(bv, "skinVertices.dqBlend")?)
+        .None => cfg.dq_blend
+    }
+    let lbs_mats: Vec<pe_math.Mat4> = match pose_cache.get_view(actor) {
+        .Some(c) => c.current.clone()
+        .None => Vec.new<pe_math.Mat4>()
+    }
+    let dq_mats: Vec<DualQuat> = match dq_palettes.get_view(actor) {
+        .Some(pc) => pc.view().current.clone()
+        .None => {
+            let empty_inv = Vec.new<pe_math.Mat4>()
+            build_dq_skinning_palette(lbs_mats.view_of(), empty_inv.view_of())
+        }
+    }
+    let out = skin_vertices_dq(verts.view_of(), dq_mats.view_of(), lbs_mats.view_of(), blend)
+    let ob = std.bytes.Bytes.with_capacity(out.len() * 64u64 + 2u64)
+    ob.push_byte(91u8)
+    for i in 0u64..out.len() {
+        if i > 0u64 { ob.push_byte(44u8) }
+        ob.push_str("{\"pos\":${json_fmt_v3(out[i].pos)},\"normal\":${json_fmt_v3(out[i].normal)}}")
+    }
+    ob.push_byte(93u8)
+    "{\"found\":${if !lbs_mats.is_empty() || !dq_mats.is_empty() { "true" } else { "false" }},\"skinningMode\":${json_esc(cfg.mode.as_str())},\"dqBlend\":${json_fmt_f32(blend)},\"vertices\":${std.text.from_utf8_lossy(ob.view_of())}}"
+}
+
+// ============================================================================
+// 6. Pose Search KD-Tree Commands & Queries
+// ============================================================================
+
+pub fn kdtree_handle_command(
+    method: str,
+    args: std.json.Value,
+    pose_search_mode: PoseSearchMode,
+    mut kd_trees: pe_codec.SortedMap<std.Cow<LibraryKdIndex>>,
+    mut kd_configs: pe_codec.SortedMap<PoseSearchConfig>,
+) -> (PoseSearchMode, str) fails { AnimError } {
+    if method == "poseSearchConfig" {
+        let next_mode = pose_search_mode
+        if json_get_some(args, "mode") is .Some(mv) {
+            next_mode = PoseSearchMode.from_str(json_parse_str(mv, "poseSearchConfig.mode")?)?
+        }
+        let db_id = match json_get_some(args, "database") {
+            .Some(dv) => json_parse_str(dv, "poseSearchConfig.database")?
+            .None => ""
+        }
+        if !db_id.is_empty() {
+            let cfg = resolve_kd_search_config(kd_configs, db_id)
+            if json_get_some(args, "sameClipBonus") is .Some(v) {
+                cfg.same_clip_bonus = pe_math.f32_max(json_parse_f32(v, "sameClipBonus")?, 0.0f32)
+            }
+            if json_get_some(args, "exactFullDim") is .Some(v) {
+                cfg.exact_full_dim = json_parse_bool(v, "exactFullDim")?
+            }
+            if json_get_some(args, "minBlendJumpFrames") is .Some(v) {
+                cfg.min_blend_jump_frames = json_parse_u32(v, "minBlendJumpFrames")?
+            }
+            if json_get_some(args, "blendDuration") is .Some(v) {
+                cfg.blend_duration = pe_math.f32_clamp(json_parse_f32(v, "blendDuration")?, 0.016f32, 2.0f32)
+            }
+            if json_get_some(args, "maxLeaves") is .Some(v) {
+                cfg.max_leaves = json_parse_u32(v, "maxLeaves")?
+            }
+            let _ = kd_configs.insert(db_id.clone(), cfg)
+        }
+        return (next_mode, "{\"accepted\":true,\"poseSearchMode\":${json_esc(next_mode.as_str())}}")
+    }
+    if method == "registerPoseDb" {
+        let .Some(idv) = json_get_some(args, "id") else { fail anim_err("registerPoseDb requires id") }
+        let id = json_parse_str(idv, "registerPoseDb.id")?
+        let .Some(fv) = json_get_some(args, "frames") else { fail anim_err("registerPoseDb requires frames array") }
+        let .List { items } = fv else { fail anim_err("registerPoseDb.frames: expected array") }
+        let weights = default_pose_feature_weights()
+        if json_get_some(args, "weights") is .Some(wv) {
+            let .List { items: wi } = wv else { fail anim_err("registerPoseDb.weights: expected 24 floats") }
+            if wi.len() != POSE_FEATURE_DIM { fail anim_err("registerPoseDb.weights: expected 24 floats") }
+            for d in 0u64..POSE_FEATURE_DIM { weights[d] = json_parse_f32(wi[d], "registerPoseDb.weights")? }
+        }
+        let builder = PoseDatabaseBuilder.with_capacity(items.len(), weights)
+        for i in 0u64..items.len() {
+            let fr = items[i]
+            let cid = match json_get_some(fr, "clipId") { .Some(x) => json_parse_u32(x, "frame.clipId")?, .None => 1u32 }
+            let fic = match json_get_some(fr, "frameInClip") { .Some(x) => json_parse_u32(x, "frame.frameInClip")?, .None => i.to_u32() }
+            let flags = match json_get_some(fr, "flags") { .Some(x) => json_parse_u32(x, "frame.flags")?, .None => 0u32 }
+            let .Some(feat_v) = json_get_some(fr, "features") else { fail anim_err("registerPoseDb.frames[${i}].features required") }
+            let .List { items: fi } = feat_v else { fail anim_err("registerPoseDb.frames[${i}].features: expected 24 floats") }
+            if fi.len() != POSE_FEATURE_DIM { fail anim_err("registerPoseDb.frames[${i}].features: expected 24 floats") }
+            let arr: [f32; 24] = [0.0f32; 24]
+            for d in 0u64..POSE_FEATURE_DIM { arr[d] = json_parse_f32(fi[d], "frame.features")? }
+            builder.add_frame(cid, fic, flags, arr)
+        }
+        let tree = PoseKdTree.build(builder)
+        let fc = tree.frame_count
+        let nc = tree.nodes.len()
+        let evr = tree.pca.explained_variance_ratio
+        let _ = kd_trees.insert(id.clone(), std.Cow.new(make_standalone_kd_index(move tree)))
+        return (pose_search_mode, "{\"accepted\":true,\"id\":${json_esc(id)},\"frames\":${fc},\"nodes\":${nc},\"explainedVariance\":${json_fmt_f32(evr)}}")
+    }
+    fail anim_err("unknown poseSearch command ${method}")
+}
+
+pub fn kdtree_query(
+    method: str,
+    args: std.json.Value,
+    pose_search_mode: PoseSearchMode,
+    kd_trees: pe_codec.SortedMap<std.Cow<LibraryKdIndex>>,
+    kd_configs: pe_codec.SortedMap<PoseSearchConfig>,
+    kd_last_results: pe_codec.SortedMap<PoseSearchResult>,
+) -> str fails { AnimError } {
+    if method == "poseSearchState" {
+        let actor = match json_get_some(args, "actor") { .Some(v) => json_parse_str(v, "poseSearchState.actor")?, .None => "" }
+        let db = match json_get_some(args, "database") { .Some(v) => json_parse_str(v, "poseSearchState.database")?, .None => "" }
+        let has_res = !actor.is_empty() && kd_last_results.get_view(actor).is_some()
+        let res = match kd_last_results.get_view(actor) {
+            .Some(r) => PoseSearchResult {
+                frame_index: r.frame_index, clip_id: r.clip_id, frame_in_clip: r.frame_in_clip,
+                cost: r.cost, pca_dist_sq: r.pca_dist_sq, nodes_visited: r.nodes_visited,
+                leaves_visited: r.leaves_visited, trigger_inertialize: r.trigger_inertialize,
+                blend_duration: r.blend_duration,
+            }
+            .None => PoseSearchResult.empty()
+        }
+        let (db_frames, db_nodes, db_var) = match kd_trees.get_view(db) {
+            .Some(c) => (c.view().total_frames, c.view().tree.nodes.len(), c.view().tree.pca.explained_variance_ratio)
+            .None => (0u64, 0u64, 0.0f32)
+        }
+        return "{\"poseSearchMode\":${json_esc(pose_search_mode.as_str())},\"linearThreshold\":${POSE_SEARCH_LINEAR_THRESHOLD},\"indexedDatabases\":${kd_trees.len()},\"dbFrames\":${db_frames},\"dbNodes\":${db_nodes},\"explainedVariance\":${json_fmt_f32(db_var)},\"hasResult\":${if has_res { "true" } else { "false" }},\"frameIndex\":${res.frame_index},\"clipId\":${res.clip_id},\"frameInClip\":${res.frame_in_clip},\"cost\":${json_fmt_f32(if has_res { res.cost } else { 0.0f32 })},\"nodesVisited\":${res.nodes_visited},\"leavesVisited\":${res.leaves_visited},\"triggerInertialize\":${if res.trigger_inertialize { "true" } else { "false" }}}"
+    }
+    if method == "poseSearch" {
+        let .Some(dv) = json_get_some(args, "database") else { fail anim_err("poseSearch requires database") }
+        let db = json_parse_str(dv, "poseSearch.database")?
+        let .Some(idx_cow) = kd_trees.get_view(db) else {
+            return "{\"found\":false,\"frameIndex\":4294967295,\"clipId\":0,\"frameInClip\":0,\"cost\":0,\"nodesVisited\":0,\"leavesVisited\":0,\"triggerInertialize\":false,\"blendDuration\":0}"
+        }
+        let .Some(fv) = json_get_some(args, "features") else { fail anim_err("poseSearch requires 24-float features array") }
+        let .List { items: fi } = fv else { fail anim_err("poseSearch.features: expected array of 24 floats") }
+        if fi.len() != POSE_FEATURE_DIM { fail anim_err("poseSearch.features: expected 24 floats") }
+        let feat: [f32; 24] = [0.0f32; 24]
+        for d in 0u64..POSE_FEATURE_DIM { feat[d] = json_parse_f32(fi[d], "poseSearch.features")? }
+        let cur_clip = match json_get_some(args, "currentClipId") { .Some(v) => json_parse_u32(v, "currentClipId")?, .None => 0u32 }
+        let cur_fic = match json_get_some(args, "currentFrameInClip") { .Some(v) => json_parse_u32(v, "currentFrameInClip")?, .None => 0u32 }
+        let cur_idx = match json_get_some(args, "currentFrameIndex") { .Some(v) => json_parse_u32(v, "currentFrameIndex")?, .None => POSE_INVALID_FRAME }
+        let cfg = resolve_kd_search_config(kd_configs, db)
+        if json_get_some(args, "sameClipBonus") is .Some(v) {
+            cfg.same_clip_bonus = pe_math.f32_max(json_parse_f32(v, "sameClipBonus")?, 0.0f32)
+        }
+        if json_get_some(args, "exactFullDim") is .Some(v) {
+            cfg.exact_full_dim = json_parse_bool(v, "exactFullDim")?
+        }
+        let q = PosePerformerQuery.new(feat, cur_clip, cur_fic, cur_idx)
+        let r = idx_cow.view().tree.query(q, cfg)
+        let found = r.frame_index != POSE_INVALID_FRAME
+        return "{\"found\":${if found { "true" } else { "false" }},\"frameIndex\":${r.frame_index},\"clipId\":${r.clip_id},\"frameInClip\":${r.frame_in_clip},\"cost\":${json_fmt_f32(if found { r.cost } else { 0.0f32 })},\"pcaDistSq\":${json_fmt_f32(if found { r.pca_dist_sq } else { 0.0f32 })},\"nodesVisited\":${r.nodes_visited},\"leavesVisited\":${r.leaves_visited},\"triggerInertialize\":${if r.trigger_inertialize { "true" } else { "false" }},\"blendDuration\":${json_fmt_f32(r.blend_duration)}}"
+    }
+    fail anim_err("unknown poseSearch query ${method}")
+}
+
+// ============================================================================
+// 7. Tagged `AUE6` v1 Binary Snapshot Codec (100% Legacy `PEAN` v1 Compatible!)
+// ============================================================================
+
+priv fn w_i32(mut w: BinWriter, v: i32) {
+    let biased = (v.to_i64() + 2147483648i64).to_u64()
+    w.u32(biased.to_u32())
+}
+
+priv fn r_i32(mut r: BinReader, data: [u8]) -> i32 fails { AnimError } {
+    let raw = r.u32(data)?.to_u64().to_i64() - 2147483648i64
+    raw.to_i32()
+}
+
+priv fn w_f32_8(mut w: BinWriter, a: [f32; 8]) {
+    for i in 0u64..8u64 { w.f32(a[i]) }
+}
+
+priv fn r_f32_8(mut r: BinReader, data: [u8]) -> [f32; 8] fails { AnimError } {
+    let out: [f32; 8] = [0.0f32; 8]
+    for i in 0u64..8u64 { out[i] = r.f32(data)? }
+    out
+}
+
+priv fn w_f32_24(mut w: BinWriter, a: [f32; 24]) {
+    for i in 0u64..24u64 { w.f32(a[i]) }
+}
+
+priv fn r_f32_24(mut r: BinReader, data: [u8]) -> [f32; 24] fails { AnimError } {
+    let out: [f32; 24] = [0.0f32; 24]
+    for i in 0u64..24u64 { out[i] = r.f32(data)? }
+    out
+}
+
+priv fn w_f32_52(mut w: BinWriter, a: [f32; 52]) {
+    for i in 0u64..52u64 { w.f32(a[i]) }
+}
+
+priv fn r_f32_52(mut r: BinReader, data: [u8]) -> [f32; 52] fails { AnimError } {
+    let out: [f32; 52] = [0.0f32; 52]
+    for i in 0u64..52u64 { out[i] = r.f32(data)? }
+    out
+}
+
+priv fn encode_pose_kdtree(t: PoseKdTree, mut w: BinWriter) {
+    w.u64(t.frame_count)
+    w_f32_24(mut w, t.pca.mean)
+    w_f32_24(mut w, t.pca.inv_scale)
+    w.vec_f32(t.pca.basis.view_of())
+    w_f32_8(mut w, t.pca.eigenvalues)
+    w.f32(t.pca.total_variance)
+    w.f32(t.pca.explained_variance_ratio)
+
+    w.u32(t.nodes.len().to_u32())
+    for i in 0u64..t.nodes.len() {
+        let nd = t.nodes[i]
+        w.f32(nd.split_val); w.u32(nd.axis); w.u32(nd.left_or_start)
+        w.u32(nd.right_or_count); w.u32(nd.clip_lo); w.u32(nd.clip_hi)
+    }
+    w.u32(t.node_min.len().to_u32())
+    for i in 0u64..t.node_min.len() { w_f32_8(mut w, t.node_min[i]) }
+    w.u32(t.node_max.len().to_u32())
+    for i in 0u64..t.node_max.len() { w_f32_8(mut w, t.node_max[i]) }
+    w.u32(t.sorted_pca.len().to_u32())
+    for i in 0u64..t.sorted_pca.len() { w_f32_8(mut w, t.sorted_pca[i]) }
+    w.u32(t.sorted_norm.len().to_u32())
+    for i in 0u64..t.sorted_norm.len() { w_f32_8(mut w, t.sorted_norm[i]) }
+    w.u32(t.sorted_meta.len().to_u32())
+    for i in 0u64..t.sorted_meta.len() {
+        let m = t.sorted_meta[i]
+        w.u32(m.orig_index); w.u32(m.clip_id); w.u32(m.frame_in_clip); w.u32(m.flags)
+    }
+    w.vec_u32(t.orig_to_sorted.view_of())
+}
+
+priv fn decode_pose_kdtree(mut r: BinReader, data: [u8]) -> PoseKdTree fails { AnimError } {
+    let frame_count = r.u64(data)?
+    let mean = r_f32_24(mut r, data)?
+    let inv_scale = r_f32_24(mut r, data)?
+    let basis = r.vec_f32(data)?
+    let eigenvalues = r_f32_8(mut r, data)?
+    let total_variance = r.f32(data)?
+    let explained_variance_ratio = r.f32(data)?
+
+    let nn = r.seq_len(data, 24u64)?
+    let nodes = Vec.with_capacity<KdNode>(nn)
+    for _ in 0u64..nn {
+        nodes.push(KdNode {
+            split_val: r.f32(data)?, axis: r.u32(data)?, left_or_start: r.u32(data)?,
+            right_or_count: r.u32(data)?, clip_lo: r.u32(data)?, clip_hi: r.u32(data)?,
+        })
+    }
+    let nmin = r.seq_len(data, 32u64)?
+    let node_min = Vec.with_capacity<[f32; 8]>(nmin)
+    for _ in 0u64..nmin { node_min.push(r_f32_8(mut r, data)?) }
+    let nmax = r.seq_len(data, 32u64)?
+    let node_max = Vec.with_capacity<[f32; 8]>(nmax)
+    for _ in 0u64..nmax { node_max.push(r_f32_8(mut r, data)?) }
+    let npca = r.seq_len(data, 32u64)?
+    let sorted_pca = Vec.with_capacity<[f32; 8]>(npca)
+    for _ in 0u64..npca { sorted_pca.push(r_f32_8(mut r, data)?) }
+    let nnorm = r.seq_len(data, 32u64)?
+    let sorted_norm = Vec.with_capacity<[f32; 8]>(nnorm)
+    for _ in 0u64..nnorm { sorted_norm.push(r_f32_8(mut r, data)?) }
+    let nmeta = r.seq_len(data, 16u64)?
+    let sorted_meta = Vec.with_capacity<PoseFrameMeta>(nmeta)
+    for _ in 0u64..nmeta {
+        sorted_meta.push(PoseFrameMeta {
+            orig_index: r.u32(data)?, clip_id: r.u32(data)?,
+            frame_in_clip: r.u32(data)?, flags: r.u32(data)?,
+        })
+    }
+    let orig_to_sorted = r.vec_u32(data)?
+    PoseKdTree {
+        frame_count,
+        pca: PosePcaBasis { mean, inv_scale, basis: move basis, eigenvalues, total_variance, explained_variance_ratio },
+        nodes: move nodes, node_min: move node_min, node_max: move node_max,
+        sorted_pca: move sorted_pca, sorted_norm: move sorted_norm,
+        sorted_meta: move sorted_meta, orig_to_sorted: move orig_to_sorted,
+    }
+}
+
+priv fn encode_chooser_table(t: ChooserTable, mut w: BinWriter) {
+    w.str(t.name)
+    w.u32(t.col_names.len().to_u32())
+    for i in 0u64..t.col_names.len() { w.str(t.col_names[i]) }
+    w.u32(t.col_kinds.len().to_u32())
+    for i in 0u64..t.col_kinds.len() {
+        let k: u8 = match t.col_kinds[i] { .Enum => 0u8, .Bool => 1u8, .Range => 2u8, .Tags => 3u8 }
+        w.u8(k)
+    }
+    w.u32(t.tag_names.len().to_u32())
+    for i in 0u64..t.tag_names.len() { w.str(t.tag_names[i]) }
+    w.u32(t.enum_tables.len().to_u32())
+    for i in 0u64..t.enum_tables.len() {
+        let et = t.enum_tables[i].view_of()
+        w.u32(et.len().to_u32())
+        for j in 0u64..et.len() { w.str(et[j]) }
+    }
+    w.u32(t.result_names.len().to_u32())
+    for i in 0u64..t.result_names.len() { w.str(t.result_names[i]) }
+    w.u32(t.rows.len().to_u32())
+    for i in 0u64..t.rows.len() {
+        let rm = t.rows[i]
+        w.u32(rm.result_id); w_i32(mut w, rm.priority); w.f32(rm.weight)
+        w.bool(rm.is_fallback); w.bool(rm.enabled)
+    }
+    w.u32(t.cells.len().to_u32())
+    for i in 0u64..t.cells.len() {
+        let c = t.cells[i]
+        let op: u8 = match c.op {
+            .Any => 0u8, .EqU32 => 1u8, .BoolEq => 2u8, .RangeIncl => 3u8,
+            .RangeExcl => 4u8, .TagsAll => 5u8, .TagsAny => 6u8, .TagsNone => 7u8,
+        }
+        w.u8(op); w.u32(c.u32_val); w.f32(c.f32_min); w.f32(c.f32_max); w.u64(c.tag_mask)
+    }
+}
+
+priv fn decode_chooser_table(mut r: BinReader, data: [u8]) -> ChooserTable fails { AnimError } {
+    let name = r.string(data, MAX_STRING_LEN)?
+    let ncn = r.seq_len(data, 4u64)?
+    let col_names = Vec.with_capacity<str>(ncn)
+    for _ in 0u64..ncn { col_names.push(r.string(data, MAX_STRING_LEN)?) }
+    let nck = r.seq_len(data, 1u64)?
+    let col_kinds = Vec.with_capacity<ChooserColKind>(nck)
+    for _ in 0u64..nck {
+        let kb = r.u8(data)?
+        let k: ChooserColKind = if kb == 0u8 { .Enum } else if kb == 1u8 { .Bool } else if kb == 2u8 { .Range } else if kb == 3u8 { .Tags } else {
+            fail anim_err("invalid ChooserColKind in snapshot")
+        }
+        col_kinds.push(k)
+    }
+    let ntn = r.seq_len(data, 4u64)?
+    let tag_names = Vec.with_capacity<str>(ntn)
+    for _ in 0u64..ntn { tag_names.push(r.string(data, MAX_STRING_LEN)?) }
+    let net = r.seq_len(data, 4u64)?
+    let enum_tables = Vec.with_capacity<Vec<str>>(net)
+    for _ in 0u64..net {
+        let ne = r.seq_len(data, 4u64)?
+        let ev = Vec.with_capacity<str>(ne)
+        for _ in 0u64..ne { ev.push(r.string(data, MAX_STRING_LEN)?) }
+        enum_tables.push(move ev)
+    }
+    let nrn = r.seq_len(data, 4u64)?
+    let result_names = Vec.with_capacity<str>(nrn)
+    for _ in 0u64..nrn { result_names.push(r.string(data, MAX_STRING_LEN)?) }
+    let nr = r.seq_len(data, 14u64)?
+    let rows = Vec.with_capacity<ChooserRowMeta>(nr)
+    for _ in 0u64..nr {
+        rows.push(ChooserRowMeta {
+            result_id: r.u32(data)?, priority: r_i32(mut r, data)?, weight: r.f32(data)?,
+            is_fallback: r.bool(data)?, enabled: r.bool(data)?,
+        })
+    }
+    let nc = r.seq_len(data, 21u64)?
+    let cells = Vec.with_capacity<ChooserCell>(nc)
+    for _ in 0u64..nc {
+        let ob = r.u8(data)?
+        let op: ChooserOp = if ob == 0u8 { .Any } else if ob == 1u8 { .EqU32 } else if ob == 2u8 { .BoolEq }
+            else if ob == 3u8 { .RangeIncl } else if ob == 4u8 { .RangeExcl } else if ob == 5u8 { .TagsAll }
+            else if ob == 6u8 { .TagsAny } else if ob == 7u8 { .TagsNone }
+            else { fail anim_err("invalid ChooserOp in snapshot") }
+        cells.push(ChooserCell {
+            op, u32_val: r.u32(data)?, f32_min: r.f32(data)?, f32_max: r.f32(data)?, tag_mask: r.u64(data)?,
+        })
+    }
+    ChooserTable {
+        name: move name, col_names: move col_names, col_kinds: move col_kinds,
+        tag_names: move tag_names, enum_tables: move enum_tables,
+        result_names: move result_names, rows: move rows, cells: move cells,
+    }
+}
+
+priv fn encode_retarget_skeleton(sk: RetargetSkeleton, mut w: BinWriter) {
+    w.u32(sk.names.len().to_u32())
+    for i in 0u64..sk.names.len() { w.str(sk.names[i]) }
+    w.u32(sk.parents.len().to_u32())
+    for i in 0u64..sk.parents.len() { w_i32(mut w, sk.parents[i]) }
+    w.vec_v3(sk.rest_local_pos.view_of())
+    w.vec_v4(sk.rest_local_rot.view_of())
+    w.u32(sk.root_index)
+    w.f32(sk.floor_y)
+}
+
+priv fn decode_retarget_skeleton(mut r: BinReader, data: [u8]) -> RetargetSkeleton fails { AnimError } {
+    let nn = r.seq_len(data, 4u64)?
+    let names = Vec.with_capacity<str>(nn)
+    for _ in 0u64..nn { names.push(r.string(data, MAX_STRING_LEN)?) }
+    let np = r.seq_len(data, 4u64)?
+    let parents = Vec.with_capacity<i32>(np)
+    for _ in 0u64..np { parents.push(r_i32(mut r, data)?) }
+    let lpos = r.vec_v3(data)?
+    let lrot = r.vec_v4(data)?
+    let root_index = r.u32(data)?
+    let floor_y = r.f32(data)?
+    RetargetSkeleton.new(move names, move parents, move lpos, move lrot, root_index, floor_y)
+}
+
+priv fn encode_retargeter(ret: IkRetargeter, mut w: BinWriter) {
+    encode_retarget_skeleton(ret.src, mut w)
+    encode_retarget_skeleton(ret.dst, mut w)
+    w.u32(ret.chains.len().to_u32())
+    for i in 0u64..ret.chains.len() {
+        let ch = ret.chains[i]
+        w.str(ch.name)
+        let kb: u8 = match ch.kind { .Spine => 0u8, .Arm => 1u8, .Leg => 2u8, .Generic => 3u8 }
+        w.u8(kb)
+        w.vec_u32(ch.src_bones.view_of())
+        w.vec_u32(ch.dst_bones.view_of())
+        w.f32(ch.ik_blend); w.bool(ch.pin_to_floor); w.f32(ch.floor_contact_tol)
+        w.v3(ch.pole_hint); w.f32(ch.stride_scale_override)
+    }
+    w.bool(ret.auto_align_rest_pose)
+    w.bool(ret.enable_pelvis_drop)
+}
+
+priv fn decode_retargeter(mut r: BinReader, data: [u8]) -> IkRetargeter fails { AnimError } {
+    let src = decode_retarget_skeleton(mut r, data)?
+    let dst = decode_retarget_skeleton(mut r, data)?
+    let nc = r.seq_len(data, 16u64)?
+    let chains = Vec.with_capacity<RetargetChain>(nc)
+    for _ in 0u64..nc {
+        let name = r.string(data, MAX_STRING_LEN)?
+        let kb = r.u8(data)?
+        let kind: RetargetChainKind = if kb == 0u8 { .Spine } else if kb == 1u8 { .Arm } else if kb == 2u8 { .Leg } else if kb == 3u8 { .Generic } else {
+            fail anim_err("invalid RetargetChainKind in snapshot")
+        }
+        let src_bones = r.vec_u32(data)?
+        let dst_bones = r.vec_u32(data)?
+        let ik_blend = r.f32(data)?
+        let pin_to_floor = r.bool(data)?
+        let floor_contact_tol = r.f32(data)?
+        let pole_hint = r.v3(data)?
+        let stride_scale_override = r.f32(data)?
+        chains.push(RetargetChain {
+            name: move name, kind, src_bones: move src_bones, dst_bones: move dst_bones,
+            ik_blend, pin_to_floor, floor_contact_tol, pole_hint, stride_scale_override,
+        })
+    }
+    let auto_align = r.bool(data)?
+    let pelvis_drop = r.bool(data)?
+    let ret = IkRetargeter.new(move src, move dst, move chains, auto_align)
+    ret.enable_pelvis_drop = pelvis_drop
+    ret
+}
+
+priv fn encode_facs_rig(rig: FacsRig, mut w: BinWriter) {
+    w_f32_52(mut w, rig.target)
+    w_f32_52(mut w, rig.filtered)
+    w_f32_52(mut w, rig.velocity)
+    w_f32_52(mut w, rig.omega)
+    w_f32_52(mut w, rig.final_weights)
+    w.u32(rig.correctives.len().to_u32())
+    for i in 0u64..rig.correctives.len() {
+        let c = rig.correctives[i]
+        w.u32(c.au_a.to_u32()); w.u32(c.au_b.to_u32()); w.u32(c.au_c.to_u32())
+        w.u32(c.target_slot.to_u32()); w.f32(c.gain)
+        w.u32(c.suppress_au.to_u32()); w.f32(c.suppress_gain)
+    }
+    w.vec_f32(rig.corrective_weights.view_of())
+}
+
+priv fn decode_facs_rig(mut r: BinReader, data: [u8]) -> FacsRig fails { AnimError } {
+    let target = r_f32_52(mut r, data)?
+    let filtered = r_f32_52(mut r, data)?
+    let velocity = r_f32_52(mut r, data)?
+    let omega = r_f32_52(mut r, data)?
+    let final_weights = r_f32_52(mut r, data)?
+    let nc = r.seq_len(data, 28u64)?
+    let correctives = Vec.with_capacity<FacsCorrective>(nc)
+    for _ in 0u64..nc {
+        correctives.push(FacsCorrective {
+            au_a: r.u32(data)?.to_u16(),
+            au_b: r.u32(data)?.to_u16(),
+            au_c: r.u32(data)?.to_u16(),
+            target_slot: r.u32(data)?.to_u16(),
+            gain: r.f32(data)?,
+            suppress_au: r.u32(data)?.to_u16(),
+            pad: 0u16,
+            suppress_gain: r.f32(data)?,
+        })
+    }
+    let corrective_weights = r.vec_f32(data)?
+    FacsRig {
+        target, filtered, velocity, omega, final_weights,
+        correctives: move correctives, corrective_weights: move corrective_weights,
+    }
+}
+
+priv fn encode_dq_palette(p: ActorDqPalette, mut w: BinWriter) {
+    w.u32(p.tick); w.u32(p.previous_tick)
+    w.u8(match p.mode { .Lbs => 0u8, .DualQuat => 1u8 })
+    w.f32(p.dq_blend)
+    w.u32(p.current.len().to_u32())
+    for i in 0u64..p.current.len() { w.v4(p.current[i].real); w.v4(p.current[i].dual) }
+    w.u32(p.previous.len().to_u32())
+    for i in 0u64..p.previous.len() { w.v4(p.previous[i].real); w.v4(p.previous[i].dual) }
+}
+
+priv fn decode_dq_palette(mut r: BinReader, data: [u8]) -> ActorDqPalette fails { AnimError } {
+    let tick = r.u32(data)?
+    let previous_tick = r.u32(data)?
+    let mb = r.u8(data)?
+    let mode: SkinningMode = if mb == 0u8 { .Lbs } else if mb == 1u8 { .DualQuat } else {
+        fail anim_err("invalid SkinningMode in snapshot")
+    }
+    let dq_blend = r.f32(data)?
+    let nc = r.seq_len(data, 32u64)?
+    let current = Vec.with_capacity<DualQuat>(nc)
+    for _ in 0u64..nc { current.push(DualQuat { real: r.v4(data)?, dual: r.v4(data)? }) }
+    let np = r.seq_len(data, 32u64)?
+    let previous = Vec.with_capacity<DualQuat>(np)
+    for _ in 0u64..np { previous.push(DualQuat { real: r.v4(data)?, dual: r.v4(data)? }) }
+    ActorDqPalette { tick, previous_tick, mode, dq_blend, current: move current, previous: move previous }
+}
+
+/// Returns true iff `AnimationState` holds any non-empty UE6 runtime state that requires the `AUE6` trailer.
+/// Returns false for all legacy scenes so `PEAN` v1 snapshots stay 100% byte-for-byte identical to Rust!
+@deterministic
+pub fn has_ue6_state(s: AnimationState) -> bool {
+    let has_standalone_kd = for i in 0u64..s.kd_trees.len() {
+        if !s.kd_trees.val(i).view().is_derived { break true }
+    } else { false }
+    has_standalone_kd
+        || !s.kd_configs.is_empty()
+        || !s.kd_inertializers.is_empty()
+        || !s.kd_last_results.is_empty()
+        || !s.choosers.is_empty()
+        || !s.chooser_states.is_empty()
+        || !s.retargeters.is_empty()
+        || !s.retarget_bindings.is_empty()
+        || !s.retarget_outputs.is_empty()
+        || !s.facs_configs.is_empty()
+        || !s.facs_rigs.is_empty()
+        || !s.skinning_configs.is_empty()
+        || !s.dq_palettes.is_empty()
+}
+
+pub fn encode_ue6_trailer(s: AnimationState, mut w: BinWriter) {
+    w.u32(UE6_TRAILER_MAGIC)
+    w.u32(UE6_TRAILER_VERSION)
+
+    // 1. Standalone KD-Trees (derived library trees are rebuilt deterministically from libraries/pages on restore!)
+    let n_standalone: u32 = 0u32
+    for i in 0u64..s.kd_trees.len() {
+        if !s.kd_trees.val(i).view().is_derived { n_standalone += 1u32 }
+    }
+    w.u32(n_standalone)
+    for i in 0u64..s.kd_trees.len() {
+        if s.kd_trees.key_at(i) is .Some(k) {
+            let idx = s.kd_trees.val(i).view()
+            if !idx.is_derived {
+                w.str(k)
+                encode_pose_kdtree(idx.tree, mut w)
+            }
+        }
+    }
+
+    // 2. KD-Tree search configs
+    w.u32(s.kd_configs.len().to_u32())
+    for i in 0u64..s.kd_configs.len() {
+        if s.kd_configs.key_at(i) is .Some(k) && s.kd_configs.val_at_view(i) is .Some(c) {
+            w.str(k)
+            w.f32(c.same_clip_bonus); w.bool(c.exact_full_dim); w.u32(c.min_blend_jump_frames)
+            w.f32(c.blend_duration); w.u32(c.max_leaves)
+        }
+    }
+
+    // 3. KD-Tree inertializers
+    w.u32(s.kd_inertializers.len().to_u32())
+    for i in 0u64..s.kd_inertializers.len() {
+        if s.kd_inertializers.key_at(i) is .Some(k) {
+            let inh = s.kd_inertializers.val(i).view()
+            w.str(k)
+            w.u32(inh.bones.len().to_u32())
+            for bi in 0u64..inh.bones.len() {
+                let b = inh.bones[bi]
+                w.v3(b.pos_offset); w.v3(b.vel_offset); w.f32(b.elapsed); w.f32(b.duration)
+            }
+        }
+    }
+
+    // 4. KD-Tree last results
+    w.u32(s.kd_last_results.len().to_u32())
+    for i in 0u64..s.kd_last_results.len() {
+        if s.kd_last_results.key_at(i) is .Some(k) && s.kd_last_results.val_at_view(i) is .Some(res) {
+            w.str(k)
+            w.u32(res.frame_index); w.u32(res.clip_id); w.u32(res.frame_in_clip)
+            w.f32(res.cost); w.f32(res.pca_dist_sq); w.u32(res.nodes_visited); w.u32(res.leaves_visited)
+            w.bool(res.trigger_inertialize); w.f32(res.blend_duration)
+        }
+    }
+
+    // 5. Choosers & actor chooser states
+    w.u32(s.choosers.len().to_u32())
+    for i in 0u64..s.choosers.len() {
+        if s.choosers.key_at(i) is .Some(k) {
+            w.str(k)
+            encode_chooser_table(s.choosers.val(i).view(), mut w)
+        }
+    }
+    w.u32(s.chooser_states.len().to_u32())
+    for i in 0u64..s.chooser_states.len() {
+        if s.chooser_states.key_at(i) is .Some(k) && s.chooser_states.val_at_view(i) is .Some(cs) {
+            w.str(k); w.str(cs.table)
+            for c in 0u64..16u64 { w.u32(cs.ctx.enum_vals[c]) }
+            for c in 0u64..16u64 { w.bool(cs.ctx.bool_vals[c]) }
+            for c in 0u64..16u64 { w.f32(cs.ctx.num_vals[c]) }
+            for c in 0u64..16u64 { w.u64(cs.ctx.tag_vals[c]) }
+            w.bool(cs.auto_apply_mover)
+            w.bool(cs.last_result.matched); w.bool(cs.last_result.used_fallback)
+            w.u32(cs.last_result.row_index); w.u32(cs.last_result.result_id)
+            w_i32(mut w, cs.last_result.priority); w.u32(cs.last_result.rows_evaluated)
+            w.u32(cs.last_tick)
+        }
+    }
+
+    // 6. Retargeters, bindings & outputs
+    w.u32(s.retargeters.len().to_u32())
+    for i in 0u64..s.retargeters.len() {
+        if s.retargeters.key_at(i) is .Some(k) {
+            w.str(k)
+            encode_retargeter(s.retargeters.val(i).view(), mut w)
+        }
+    }
+    w.u32(s.retarget_bindings.len().to_u32())
+    for i in 0u64..s.retarget_bindings.len() {
+        if s.retarget_bindings.key_at(i) is .Some(k) && s.retarget_bindings.val_at_view(i) is .Some(b) {
+            w.str(k); w.str(b.retargeter); w.opt_str(b.source_actor); w.bool(b.apply_to_pose_cache)
+            w.u32(b.pins.len().to_u32())
+            for pi in 0u64..b.pins.len() {
+                let p = b.pins[pi]
+                w.u32(p.chain_index); w.v3(p.world_pos); w.v4(p.world_rot); w.f32(p.weight); w.bool(p.pin_rot)
+            }
+        }
+    }
+    w.u32(s.retarget_outputs.len().to_u32())
+    for i in 0u64..s.retarget_outputs.len() {
+        if s.retarget_outputs.key_at(i) is .Some(k) {
+            let rp = s.retarget_outputs.val(i).view()
+            w.str(k)
+            w.vec_v3(rp.local_pos.view_of()); w.vec_v4(rp.local_rot.view_of())
+            w.vec_v3(rp.global_pos.view_of()); w.vec_v4(rp.global_rot.view_of())
+        }
+    }
+
+    // 7. FACS configs & rigs
+    w.u32(s.facs_configs.len().to_u32())
+    for i in 0u64..s.facs_configs.len() {
+        if s.facs_configs.key_at(i) is .Some(k) && s.facs_configs.val_at_view(i) is .Some(fc) {
+            w.str(k); w.bool(fc.enabled); w.f32(fc.smoothing); w.bool(fc.blink_merge); w.bool(fc.lip_sync_merge)
+            let e = fc.emotion
+            w.f32(e.joy); w.f32(e.sadness); w.f32(e.anger); w.f32(e.surprise); w.f32(e.fear); w.f32(e.disgust)
+            w.f32(e.gaze_x); w.f32(e.gaze_y); w.f32(e.blink_left); w.f32(e.blink_right)
+            w.u32(fc.overrides.len().to_u32())
+            for oi in 0u64..fc.overrides.len() {
+                w.u32(fc.overrides[oi].channel.to_u32()); w.f32(fc.overrides[oi].weight)
+            }
+        }
+    }
+    w.u32(s.facs_rigs.len().to_u32())
+    for i in 0u64..s.facs_rigs.len() {
+        if s.facs_rigs.key_at(i) is .Some(k) {
+            w.str(k)
+            encode_facs_rig(s.facs_rigs.val(i).view(), mut w)
+        }
+    }
+
+    // 8. Skinning overrides & DQ palettes
+    w.u32(s.skinning_configs.len().to_u32())
+    for i in 0u64..s.skinning_configs.len() {
+        if s.skinning_configs.key_at(i) is .Some(k) && s.skinning_configs.val_at_view(i) is .Some(sc) {
+            w.str(k)
+            w.u8(match sc.mode { .Lbs => 0u8, .DualQuat => 1u8 })
+            w.f32(sc.dq_blend)
+        }
+    }
+    w.u32(s.dq_palettes.len().to_u32())
+    for i in 0u64..s.dq_palettes.len() {
+        if s.dq_palettes.key_at(i) is .Some(k) {
+            w.str(k)
+            encode_dq_palette(s.dq_palettes.val(i).view(), mut w)
+        }
+    }
+}
+
+pub fn decode_ue6_trailer(mut s: AnimationState, mut r: BinReader, bytes: [u8]) fails { AnimError } {
+    let magic = r.u32(bytes)?
+    if magic != UE6_TRAILER_MAGIC { fail anim_err("trailing bytes in pe-animation snapshot") }
+    let ver = r.u32(bytes)?
+    if ver != UE6_TRAILER_VERSION { fail anim_err("unsupported pe-animation UE6 trailer version ${ver}") }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let kd_trees = pe_codec.SortedMap.with_capacity<std.Cow<LibraryKdIndex>>(n)
+    for _ in 0u64..n {
+        let k = r.string(bytes, MAX_STRING_LEN)?
+        let tree = decode_pose_kdtree(mut r, bytes)?
+        let _ = kd_trees.insert(move k, std.Cow.new(make_standalone_kd_index(move tree)))
+    }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let kd_configs = pe_codec.SortedMap.with_capacity<PoseSearchConfig>(n)
+    for _ in 0u64..n {
+        let k = r.string(bytes, MAX_STRING_LEN)?
+        let c = PoseSearchConfig {
+            same_clip_bonus: r.f32(bytes)?, exact_full_dim: r.bool(bytes)?,
+            min_blend_jump_frames: r.u32(bytes)?, blend_duration: r.f32(bytes)?, max_leaves: r.u32(bytes)?,
+        }
+        let _ = kd_configs.insert(move k, c)
+    }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let kd_inertializers = pe_codec.SortedMap.with_capacity<std.Cow<PoseInertializer>>(n)
+    for _ in 0u64..n {
+        let k = r.string(bytes, MAX_STRING_LEN)?
+        let nb = r.seq_len(bytes, 32u64)?
+        let bones = Vec.with_capacity<PoseInertializeBone>(nb)
+        for _ in 0u64..nb {
+            bones.push(PoseInertializeBone {
+                pos_offset: r.v3(bytes)?, vel_offset: r.v3(bytes)?, elapsed: r.f32(bytes)?, duration: r.f32(bytes)?,
+            })
+        }
+        let _ = kd_inertializers.insert(move k, std.Cow.new(PoseInertializer { bones: move bones }))
+    }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let kd_last_results = pe_codec.SortedMap.with_capacity<PoseSearchResult>(n)
+    for _ in 0u64..n {
+        let k = r.string(bytes, MAX_STRING_LEN)?
+        let res = PoseSearchResult {
+            frame_index: r.u32(bytes)?, clip_id: r.u32(bytes)?, frame_in_clip: r.u32(bytes)?,
+            cost: r.f32(bytes)?, pca_dist_sq: r.f32(bytes)?, nodes_visited: r.u32(bytes)?,
+            leaves_visited: r.u32(bytes)?, trigger_inertialize: r.bool(bytes)?, blend_duration: r.f32(bytes)?,
+        }
+        let _ = kd_last_results.insert(move k, res)
+    }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let choosers = pe_codec.SortedMap.with_capacity<std.Cow<ChooserTable>>(n)
+    for _ in 0u64..n {
+        let k = r.string(bytes, MAX_STRING_LEN)?
+        let t = decode_chooser_table(mut r, bytes)?
+        let _ = choosers.insert(move k, std.Cow.new(move t))
+    }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let chooser_states = pe_codec.SortedMap.with_capacity<ActorChooserState>(n)
+    for _ in 0u64..n {
+        let k = r.string(bytes, MAX_STRING_LEN)?
+        let table = r.string(bytes, MAX_STRING_LEN)?
+        let ctx = ChooserContext.new()
+        for c in 0u64..16u64 { ctx.enum_vals[c] = r.u32(bytes)? }
+        for c in 0u64..16u64 { ctx.bool_vals[c] = r.bool(bytes)? }
+        for c in 0u64..16u64 { ctx.num_vals[c] = r.f32(bytes)? }
+        for c in 0u64..16u64 { ctx.tag_vals[c] = r.u64(bytes)? }
+        let auto_apply_mover = r.bool(bytes)?
+        let last_result = ChooserResult {
+            matched: r.bool(bytes)?, used_fallback: r.bool(bytes)?,
+            row_index: r.u32(bytes)?, result_id: r.u32(bytes)?,
+            priority: r_i32(mut r, bytes)?, rows_evaluated: r.u32(bytes)?,
+        }
+        let last_tick = r.u32(bytes)?
+        let _ = chooser_states.insert(move k, ActorChooserState {
+            table: move table, ctx, auto_apply_mover, last_result, last_tick,
+        })
+    }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let retargeters = pe_codec.SortedMap.with_capacity<std.Cow<IkRetargeter>>(n)
+    for _ in 0u64..n {
+        let k = r.string(bytes, MAX_STRING_LEN)?
+        let ret = decode_retargeter(mut r, bytes)?
+        let _ = retargeters.insert(move k, std.Cow.new(move ret))
+    }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let retarget_bindings = pe_codec.SortedMap.with_capacity<RetargetActorBinding>(n)
+    for _ in 0u64..n {
+        let k = r.string(bytes, MAX_STRING_LEN)?
+        let retargeter = r.string(bytes, MAX_STRING_LEN)?
+        let source_actor = r.opt_str(bytes)?
+        let apply_to_pose_cache = r.bool(bytes)?
+        let np = r.seq_len(bytes, 37u64)?
+        let pins = Vec.with_capacity<RetargetPinOverride>(np)
+        for _ in 0u64..np {
+            pins.push(RetargetPinOverride {
+                chain_index: r.u32(bytes)?, world_pos: r.v3(bytes)?, world_rot: r.v4(bytes)?,
+                weight: r.f32(bytes)?, pin_rot: r.bool(bytes)?,
+            })
+        }
+        let _ = retarget_bindings.insert(move k, RetargetActorBinding {
+            retargeter: move retargeter, source_actor: move source_actor,
+            apply_to_pose_cache, pins: move pins,
+        })
+    }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let retarget_outputs = pe_codec.SortedMap.with_capacity<std.Cow<RetargetPose>>(n)
+    for _ in 0u64..n {
+        let k = r.string(bytes, MAX_STRING_LEN)?
+        let rp = RetargetPose {
+            local_pos: r.vec_v3(bytes)?, local_rot: r.vec_v4(bytes)?,
+            global_pos: r.vec_v3(bytes)?, global_rot: r.vec_v4(bytes)?,
+        }
+        let _ = retarget_outputs.insert(move k, std.Cow.new(move rp))
+    }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let facs_configs = pe_codec.SortedMap.with_capacity<FacsActorConfig>(n)
+    for _ in 0u64..n {
+        let k = r.string(bytes, MAX_STRING_LEN)?
+        let enabled = r.bool(bytes)?
+        let smoothing = r.f32(bytes)?
+        let blink_merge = r.bool(bytes)?
+        let lip_sync_merge = r.bool(bytes)?
+        let emotion = FacsEmotion {
+            joy: r.f32(bytes)?, sadness: r.f32(bytes)?, anger: r.f32(bytes)?,
+            surprise: r.f32(bytes)?, fear: r.f32(bytes)?, disgust: r.f32(bytes)?,
+            gaze_x: r.f32(bytes)?, gaze_y: r.f32(bytes)?,
+            blink_left: r.f32(bytes)?, blink_right: r.f32(bytes)?,
+        }
+        let no = r.seq_len(bytes, 8u64)?
+        let overrides = Vec.with_capacity<FacsChannelOverride>(no)
+        for _ in 0u64..no {
+            overrides.push(FacsChannelOverride {
+                channel: r.u32(bytes)?.to_u16(), pad: 0u16, weight: r.f32(bytes)?,
+            })
+        }
+        let _ = facs_configs.insert(move k, FacsActorConfig {
+            enabled, smoothing, blink_merge, lip_sync_merge, emotion, overrides: move overrides,
+        })
+    }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let facs_rigs = pe_codec.SortedMap.with_capacity<std.Cow<FacsRig>>(n)
+    for _ in 0u64..n {
+        let k = r.string(bytes, MAX_STRING_LEN)?
+        let rig = decode_facs_rig(mut r, bytes)?
+        let _ = facs_rigs.insert(move k, std.Cow.new(move rig))
+    }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let skinning_configs = pe_codec.SortedMap.with_capacity<ActorSkinningConfig>(n)
+    for _ in 0u64..n {
+        let k = r.string(bytes, MAX_STRING_LEN)?
+        let mb = r.u8(bytes)?
+        let mode: SkinningMode = if mb == 0u8 { .Lbs } else if mb == 1u8 { .DualQuat } else {
+            fail anim_err("invalid SkinningMode in snapshot")
+        }
+        let dq_blend = r.f32(bytes)?
+        let _ = skinning_configs.insert(move k, ActorSkinningConfig { mode, dq_blend })
+    }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let dq_palettes = pe_codec.SortedMap.with_capacity<std.Cow<ActorDqPalette>>(n)
+    for _ in 0u64..n {
+        let k = r.string(bytes, MAX_STRING_LEN)?
+        let pal = decode_dq_palette(mut r, bytes)?
+        let _ = dq_palettes.insert(move k, std.Cow.new(move pal))
+    }
+
+    if r.remaining(bytes) != 0u64 {
+        fail anim_err("trailing bytes in pe-animation snapshot")
+    }
+
+    s.kd_trees = move kd_trees
+    s.kd_configs = move kd_configs
+    s.kd_inertializers = move kd_inertializers
+    s.kd_last_results = move kd_last_results
+    s.choosers = move choosers
+    s.chooser_states = move chooser_states
+    s.retargeters = move retargeters
+    s.retarget_bindings = move retarget_bindings
+    s.retarget_outputs = move retarget_outputs
+    s.facs_configs = move facs_configs
+    s.facs_rigs = move facs_rigs
+    s.skinning_configs = move skinning_configs
+    s.dq_palettes = move dq_palettes
+}

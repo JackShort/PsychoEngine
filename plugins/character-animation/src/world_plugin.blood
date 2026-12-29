@@ -17,6 +17,61 @@ pub struct SimState {
     pub anim: AnimationState
 }
 
+pub fn SimState.register_pose_kdtree(mut s: SimState, id: str, move tree: PoseKdTree) {
+    s.anim.register_pose_kdtree(id, move tree)
+}
+
+@deterministic
+pub fn SimState.query_pose_kdtree(s: SimState, db_id: str, q: PosePerformerQuery) -> PoseSearchResult {
+    s.anim.query_pose_kdtree(db_id, q)
+}
+
+pub fn SimState.register_chooser(mut s: SimState, id: str, move table: ChooserTable) {
+    s.anim.register_chooser(id, move table)
+}
+
+@deterministic
+pub fn SimState.evaluate_chooser(s: SimState, table_id: str, ctx: ChooserContext) -> ChooserResult {
+    s.anim.evaluate_chooser(table_id, ctx)
+}
+
+pub fn SimState.register_retargeter(mut s: SimState, id: str, move ret: IkRetargeter) {
+    s.anim.register_retargeter(id, move ret)
+}
+
+@deterministic
+pub fn SimState.retarget_pose(
+    s: SimState,
+    ret_id: str,
+    src_pose: RetargetPose,
+    pins: [RetargetPinOverride],
+) -> Option<RetargetPose> {
+    s.anim.retarget_pose(ret_id, src_pose, pins)
+}
+
+pub fn SimState.set_facs_config(mut s: SimState, actor: str, move cfg: FacsActorConfig) {
+    s.anim.set_facs_config(actor, move cfg)
+}
+
+@deterministic
+pub fn SimState.actor_facs_weights(s: SimState, actor: str) -> Option<[f32; 52]> {
+    s.anim.actor_facs_weights(actor)
+}
+
+pub fn SimState.set_skinning_mode(mut s: SimState, actor: str, mode: SkinningMode, dq_blend: f32) {
+    s.anim.set_skinning_mode(actor, mode, dq_blend)
+}
+
+@deterministic
+pub fn SimState.actor_dq_joint(s: SimState, actor: str, joint: u32) -> Option<DualQuat> {
+    s.anim.actor_dq_joint(actor, joint)
+}
+
+@deterministic
+pub fn SimState.skin_actor_vertices(s: SimState, actor: str, verts: [SkinVertexIn]) -> Vec<SkinVertexOut> {
+    s.anim.skin_actor_vertices(actor, verts)
+}
+
 @derive(Copy)
 pub struct Sim<O> {}
 
@@ -324,6 +379,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         }
         if state.anim.config.write_presentation {
             bindings_sync_presentation_world(state.anim.rigs, state.anim.postures, state.anim.dialogues, mut poses)
+            facs_sync_presentation_world(state.anim.facs_rigs, mut poses)
         }
     }
 
@@ -357,8 +413,11 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         if state.anim.pose_cache.is_empty() && !state.anim.postures.is_empty() {
             state.anim.seed_bind_poses_api<world.Terrain, world.Physics, world.Poses>(physics, poses)
         } else {
+            dq_publish_all(state.anim.tick, state.anim.config.skinning_mode, state.anim.skinning_configs, state.anim.pose_cache, mut state.anim.dq_palettes)
             state.anim.sync_anchor()
         }
+        sync_library_kd_trees(state.anim.config.pose_search_mode, state.anim.libraries, state.anim.motion_pages, mut state.anim.kd_trees)
+        sync_bank_kd_trees(state.anim.config.pose_search_mode, state.anim.motion_banks, mut state.anim.kd_trees)
     }
 
     fn query(

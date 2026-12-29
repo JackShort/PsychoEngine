@@ -1127,6 +1127,39 @@ pub fn validate_world_anim_project(project: world.Project) -> Vec<world.Issue> {
         validate_entity_comp_issue(eid, "PoseInput", try { if read_world_anim_component_checked(e, ext_anim, "PoseInput")? is .Some(v) { let c = PoseInputComponent.from_json_value(v)?; c.validate()? } }, mut issues)
         validate_entity_comp_issue(eid, "Attachments", try { if read_world_anim_component_checked(e, ext_anim, "Attachments")? is .Some(v) { let c = AttachmentsComponent.from_json_value(v)?; c.validate()? } }, mut issues)
         validate_entity_comp_issue(eid, "Adaptation", try { if read_world_anim_component_checked(e, ext_anim, "Adaptation")? is .Some(v) { let c = AdaptationComponent.from_json_value(v)?; c.validate()? } }, mut issues)
+        // Optional UE6-T3-E entity components (Facs, Skinning, Chooser, Retargeter, Retarget)
+        validate_entity_comp_issue(eid, "Facs", try { if read_world_anim_component_checked(e, ext_anim, "Facs")? is .Some(v) { let def = FacsActorConfig.default(); let _ = facs_parse_actor_config(v, move def)? } }, mut issues)
+        validate_entity_comp_issue(eid, "Skinning", try {
+            if read_world_anim_component_checked(e, ext_anim, "Skinning")? is .Some(v) {
+                let mode: SkinningMode = match json_get_some(v, "mode") {
+                    .Some(mv) => SkinningMode.from_str(json_parse_str(mv, "Skinning.mode")?)?
+                    .None => SkinningMode.Lbs
+                }
+                if json_get_some(v, "dqBlend") is .Some(bv) {
+                    check_f32_range(json_parse_f32(bv, "Skinning.dqBlend")?, 0.0f32, 1.0f32, "Skinning.dqBlend")?
+                }
+                let _ = mode
+            }
+        }, mut issues)
+        validate_entity_comp_issue(eid, "Chooser", try {
+            if read_world_anim_component_checked(e, ext_anim, "Chooser")? is .Some(v) {
+                if json_get_some(v, "columns").is_some() {
+                    let _ = ChooserTable.from_json(std.json.encode<std.json.Value>(v))?
+                }
+            }
+        }, mut issues)
+        validate_entity_comp_issue(eid, "Retargeter", try {
+            if read_world_anim_component_checked(e, ext_anim, "Retargeter")? is .Some(v) {
+                let _ = retarget_parse_def(v)?
+            }
+        }, mut issues)
+        validate_entity_comp_issue(eid, "Retarget", try {
+            if read_world_anim_component_checked(e, ext_anim, "Retarget")? is .Some(v) {
+                let .Some(rv) = json_get_some(v, "retargeter") else { fail anim_err("Retarget.retargeter: required") }
+                let _ = json_parse_str(rv, "Retarget.retargeter")?
+                if json_get_some(v, "pins") is .Some(pv) { let _ = retarget_parse_pins(pv, "Retarget.pins")? }
+            }
+        }, mut issues)
     }
     issues
 }
@@ -1175,8 +1208,87 @@ pub fn AnimationState.from_world_project(
         if (read_world_anim_component_checked(e, ext_anim, "PoseInput") catch { err => fail wrap_comp_err(eid, "PoseInput", err) }) is .Some(v) { let c = (PoseInputComponent.from_json_value(v) catch { err => fail wrap_comp_err(eid, "PoseInput", err) }); (c.validate() catch { err => fail wrap_comp_err(eid, "PoseInput", err) }); let _ = state.pose_inputs.insert(eid.clone(), move c) }
         if (read_world_anim_component_checked(e, ext_anim, "Attachments") catch { err => fail wrap_comp_err(eid, "Attachments", err) }) is .Some(v) { let c = (AttachmentsComponent.from_json_value(v) catch { err => fail wrap_comp_err(eid, "Attachments", err) }); (c.validate() catch { err => fail wrap_comp_err(eid, "Attachments", err) }); let _ = state.attachments.insert(eid.clone(), move c) }
         if (read_world_anim_component_checked(e, ext_anim, "Adaptation") catch { err => fail wrap_comp_err(eid, "Adaptation", err) }) is .Some(v) { let c = (AdaptationComponent.from_json_value(v) catch { err => fail wrap_comp_err(eid, "Adaptation", err) }); (c.validate() catch { err => fail wrap_comp_err(eid, "Adaptation", err) }); let _ = state.adaptations.insert(eid.clone(), move c) }
+        // Optional UE6-T3-E entity components (zero-cost no-op on legacy scenes)
+        if (read_world_anim_component_checked(e, ext_anim, "Facs") catch { err => fail wrap_comp_err(eid, "Facs", err) }) is .Some(v) {
+            let def = FacsActorConfig.default()
+            let fc = (facs_parse_actor_config(v, move def) catch { err => fail wrap_comp_err(eid, "Facs", err) })
+            let _ = state.facs_configs.insert(eid.clone(), move fc)
+        }
+        if (read_world_anim_component_checked(e, ext_anim, "Skinning") catch { err => fail wrap_comp_err(eid, "Skinning", err) }) is .Some(v) {
+            let mode: SkinningMode = match json_get_some(v, "mode") {
+                .Some(mv) => (SkinningMode.from_str(json_parse_str(mv, "Skinning.mode") catch { err => fail wrap_comp_err(eid, "Skinning", err) }) catch { err => fail wrap_comp_err(eid, "Skinning", err) })
+                .None => SkinningMode.Lbs
+            }
+            let dq_blend = match json_get_some(v, "dqBlend") {
+                .Some(bv) => {
+                    let b = (json_parse_f32(bv, "Skinning.dqBlend") catch { err => fail wrap_comp_err(eid, "Skinning", err) })
+                    (check_f32_range(b, 0.0f32, 1.0f32, "Skinning.dqBlend") catch { err => fail wrap_comp_err(eid, "Skinning", err) })
+                    b
+                }
+                .None => match mode { .Lbs => 0.0f32, .DualQuat => 1.0f32 }
+            }
+            let _ = state.skinning_configs.insert(eid.clone(), ActorSkinningConfig { mode, dq_blend })
+        }
+        if (read_world_anim_component_checked(e, ext_anim, "Chooser") catch { err => fail wrap_comp_err(eid, "Chooser", err) }) is .Some(v) {
+            if json_get_some(v, "columns").is_some() {
+                let tbl = (ChooserTable.from_json(std.json.encode<std.json.Value>(v)) catch { err => fail wrap_comp_err(eid, "Chooser", err) })
+                let _ = state.choosers.insert(eid.clone(), std.Cow.new(move tbl))
+            }
+        }
+        if (read_world_anim_component_checked(e, ext_anim, "Retargeter") catch { err => fail wrap_comp_err(eid, "Retargeter", err) }) is .Some(v) {
+            let ret = (retarget_parse_def(v) catch { err => fail wrap_comp_err(eid, "Retargeter", err) })
+            let _ = state.retargeters.insert(eid.clone(), std.Cow.new(move ret))
+        }
+        if (read_world_anim_component_checked(e, ext_anim, "Retarget") catch { err => fail wrap_comp_err(eid, "Retarget", err) }) is .Some(v) {
+            let .Some(rv) = json_get_some(v, "retargeter") else { fail wrap_comp_err(eid, "Retarget", anim_err("retargeter required")) }
+            let ret_id = (json_parse_str(rv, "Retarget.retargeter") catch { err => fail wrap_comp_err(eid, "Retarget", err) })
+            let src_actor: Option<str> = match json_get_some(v, "sourceActor") {
+                .Some(sv) => .Some(json_parse_str(sv, "Retarget.sourceActor") catch { err => fail wrap_comp_err(eid, "Retarget", err) })
+                .None => .None
+            }
+            let apply_cache = match json_get_some(v, "applyToPoseCache") {
+                .Some(bv) => (json_parse_bool(bv, "Retarget.applyToPoseCache") catch { err => fail wrap_comp_err(eid, "Retarget", err) })
+                .None => true
+            }
+            let pins = match json_get_some(v, "pins") {
+                .Some(pv) => (retarget_parse_pins(pv, "Retarget.pins") catch { err => fail wrap_comp_err(eid, "Retarget", err) })
+                .None => Vec.new<RetargetPinOverride>()
+            }
+            let _ = state.retarget_bindings.insert(eid.clone(), RetargetActorBinding {
+                retargeter: ret_id, source_actor: move src_actor, apply_to_pose_cache: apply_cache, pins: move pins,
+            })
+        }
+    }
+
+    // Second pass for entity Chooser bindings referencing registered chooser tables
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        let ext_anim = read_entity_anim_ext(e)
+        if e.plugin_data.is_empty() && ext_anim.is_none() { continue }
+        let eid = e.id.clone()
+        if (read_world_anim_component_checked(e, ext_anim, "Chooser") catch { err => fail wrap_comp_err(eid, "Chooser", err) }) is .Some(v) {
+            if json_get_some(v, "table") is .Some(tv) {
+                let table_id = (json_parse_str(tv, "Chooser.table") catch { err => fail wrap_comp_err(eid, "Chooser", err) })
+                if state.choosers.get_view(table_id) is .Some(tbl_cow) {
+                    let auto_apply = match json_get_some(v, "autoApplyMover") {
+                        .Some(av) => (json_parse_bool(av, "Chooser.autoApplyMover") catch { err => fail wrap_comp_err(eid, "Chooser", err) })
+                        .None => false
+                    }
+                    let ctx = match json_get_some(v, "values") {
+                        .Some(vv) => (chooser_parse_context(tbl_cow.view(), vv) catch { err => fail wrap_comp_err(eid, "Chooser", err) })
+                        .None => ChooserContext.new()
+                    }
+                    let res = tbl_cow.view().evaluate(ctx)
+                    let _ = state.chooser_states.insert(eid.clone(), ActorChooserState {
+                        table: table_id, ctx, auto_apply_mover: auto_apply, last_result: res, last_tick: 0u32,
+                    })
+                }
+            }
+        }
     }
 
     state.seed_bind_poses(authored_poses)
+    sync_library_kd_trees(state.config.pose_search_mode, state.libraries, state.motion_pages, mut state.kd_trees)
+    sync_bank_kd_trees(state.config.pose_search_mode, state.motion_banks, mut state.kd_trees)
     state
 }

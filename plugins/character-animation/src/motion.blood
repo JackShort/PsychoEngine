@@ -426,6 +426,157 @@ pub fn Motion.update(mut m: Motion, tick: u32, dt: f32, bank: [[[f32; 4]; 8]], i
     }
 }
 
+/// PCA + Balanced KD-Tree fast path for `MotionBank` (used when `bank.len() > 2048` or `poseSearchMode == "kdtree"`).
+@deterministic
+@overflow(wrap)
+pub fn Motion.update_with_kd(
+    mut m: Motion,
+    tick: u32,
+    dt: f32,
+    bank: [[[f32; 4]; 8]],
+    intent: MotionIntent,
+    kd_idx: LibraryKdIndex,
+    kd_cfg: PoseSearchConfig,
+) -> Option<PoseSearchResult> {
+    let speed = sqrt_f32(len_sq2(intent.velocity))
+    let first = m.period <= 0.0f32
+        || m.index.to_u64() >= bank.len()
+        || bank[m.index.to_u64()][0u64][0u64] != m.clip.to_f32()
+        || bank[m.index.to_u64()][0u64][2u64] != m.period
+    let index = m.index.to_u64()
+    let current: [[f32; 4]; 8] = [ZERO_V4; 8]
+    if !first {
+        m.seconds = (m.seconds + dt * m.rate) % m.period
+        let (ni, ns) = sample_pose(bank, index, m.seconds)
+        index = ni
+        current = ns
+    }
+    m.transition = 0u32
+    m.searched = 0u32
+    let out_res: Option<PoseSearchResult> = .None
+    let grounded_u = if intent.supported { 1u32 } else { 0u32 }
+    if first
+        || (tick - m.last_search) >= intent.interval
+        || std.f32.abs(speed - m.last_speed) > 0.26f32
+        || intent.hold != m.last_hold
+        || grounded_u != m.last_grounded
+        || std.f32.abs(intent.style - m.last_style) > 0.15f32
+        || len_sq2(sub2(intent.facing, m.last_facing)) > 0.04f32
+        || len_sq2(sub2(intent.path[2u64], m.last_lead)) > 0.04f32
+    {
+        let q_feat = pack_pose_feature(PoseSampleInput {
+            traj_pos_20: intent.path[0u64]
+            traj_dir_20: intent.facing
+            traj_pos_40: intent.path[1u64]
+            traj_dir_40: intent.facing
+            traj_pos_60: intent.path[2u64]
+            traj_dir_60: intent.facing
+            left_foot_pos: if !first { xyz(current[3u64]) } else { ZERO_V3 }
+            right_foot_pos: if !first { xyz(current[4u64]) } else { ZERO_V3 }
+            left_foot_vel: if !first { [current[5u64][0u64], current[5u64][1u64]] } else { ZERO_V2 }
+            right_foot_vel: if !first { [current[5u64][2u64], current[5u64][3u64]] } else { ZERO_V2 }
+            hip_vel: intent.velocity
+        })
+        let cur_clip = if first { 0u32 } else { m.clip + 1u32 }
+        let cur_orig = if first { POSE_INVALID_FRAME } else { index.to_u32() }
+        let kd_res = kd_idx.tree.query(PosePerformerQuery.new(q_feat, cur_clip, m.index, cur_orig), kd_cfg)
+        out_res = .Some(kd_res)
+
+        let cost = if first {
+            [F32_MAX, 0.0f32, 0.0f32, 0.0f32]
+        } else {
+            motion_score(current, speed, intent, current, true, m.rate, true, F32_MAX)
+        }
+        let best_found = false
+        let best_idx: u64 = 0u64
+        let eval_count: u32 = 0u32
+
+        if kd_res.frame_index != POSE_INVALID_FRAME && kd_res.frame_index.to_u64() < bank.len() {
+            let oi = kd_res.frame_index.to_u64()
+            let c0 = motion_score(bank[oi], speed, intent, current, !first, m.rate, false, sum4(cost))
+            eval_count += 1u32
+            if sum4(c0) + 1.0e-6f32 < sum4(cost) {
+                best_found = true
+                best_idx = oi
+                cost = c0
+            }
+            if oi < kd_idx.tree.orig_to_sorted.len() {
+                let spos = kd_idx.tree.orig_to_sorted[oi].to_u64()
+                let total_s = kd_idx.tree.sorted_meta.len()
+                let lo = if spos > 8u64 { spos - 8u64 } else { 0u64 }
+                let hi = if spos + 9u64 < total_s { spos + 9u64 } else { total_s }
+                for si in lo..hi {
+                    let cand = kd_idx.tree.sorted_meta[si].orig_index.to_u64()
+                    if cand == oi || cand >= bank.len() { continue }
+                    let c = motion_score(bank[cand], speed, intent, current, !first, m.rate, false, sum4(cost))
+                    eval_count += 1u32
+                    if sum4(c) + 1.0e-6f32 < sum4(cost) {
+                        best_found = true
+                        best_idx = cand
+                        cost = c
+                    }
+                }
+            }
+        }
+        if best_found {
+            index = best_idx
+            current = bank[best_idx]
+            m.seconds = current[0u64][1u64]
+            m.period = current[0u64][2u64]
+            m.clip = current[0u64][0u64].to_u32()
+            m.transition = 1u32
+            if !first { m.switches = m.switches + 1u32 }
+        }
+        m.costs = cost
+        m.last_search = tick
+        m.last_speed = speed
+        m.last_hold = intent.hold
+        m.last_grounded = grounded_u
+        m.last_style = intent.style
+        m.last_facing = intent.facing
+        m.last_lead = intent.path[2u64]
+        m.searched = eval_count
+    }
+    m.index = index.to_u32()
+    m.contacts = if intent.supported { current[0u64][3u64].to_u32() } else { 0u32 }
+    m.rate = motion_rate(current, speed)
+    let upcoming = if m.transition > 0u32 && !first {
+        let (_, ns) = sample_pose(bank, index, (m.seconds + dt * m.rate) % m.period)
+        ns
+    } else {
+        current
+    }
+    let phase = m.seconds / pe_math.f32_max(m.period, 1.0e-4f32)
+    let pace = saturate(speed * 0.37f32)
+    let breath = wave((tick % 246u32).to_f32() / 246.0f32)
+    let anticipatory = 0.23f32 * intent.facing[0u64] + 0.048f32 * intent.path[2u64][0u64]
+    let goal: [f32; 3] = [
+        pe_math.f32_clamp(anticipatory, -0.32f32, 0.32f32) + wave(phase) * pace * 0.036f32,
+        1.0f32,
+        0.049f32 * pe_math.f32_clamp(intent.velocity[1u64], -3.5f32, 3.5f32) + 0.013f32 * breath,
+    ]
+    m.torso = if first { goal } else { lerp3(m.torso, goal, 0.18f32) }
+    m.inertia = ZERO_V4
+    for i in 0u64..2u64 {
+        let swing = if i == 0u64 { 1.0f32 } else { -1.0f32 }
+        let off: [f32; 3] = [
+            swing * 0.019f32 * pace,
+            0.008f32 * breath + 0.044f32 * pace,
+            0.045f32 * pace * wave(phase) * swing,
+        ]
+        let base = add3(xyz(current[6u64 + i]), off)
+        let entry = add3(xyz(upcoming[6u64 + i]), off)
+        let hand = m.hands[i]
+        let (gap, actual) = hand.update(base, intent.reach[i], pace, m.transition > 0u32, first, entry, dt)
+        m.hands[i] = hand
+        if m.transition > 0u32 && !first {
+            m.inertia[2u64 * i] = gap
+            m.inertia[2u64 * i + 1u64] = actual
+        }
+    }
+    out_res
+}
+
 @derive(Eq)
 pub struct PerformerTrack {
     pub tick: u32
@@ -461,15 +612,18 @@ pub fn PerformerTrack.to_inspect_json(t: PerformerTrack, available: bool) -> str
 }
 
 @deterministic
-priv fn step_single_performer(
+priv fn step_single_performer_ex(
     id: str,
     tick: u32,
     dt: f32,
     seed: u32,
+    pose_search_mode: PoseSearchMode,
     banks: pe_codec.SortedMap<MotionBankComponent>,
+    kd_trees: pe_codec.SortedMap<std.Cow<LibraryKdIndex>>,
+    kd_configs: pe_codec.SortedMap<PoseSearchConfig>,
     mut perf: PerformerComponent,
     mut track: PerformerTrack,
-) {
+) -> Option<PoseSearchResult> {
     let extracted: Option<Vec<[[f32; 4]; 8]>> = match perf.bank {
         .Some(bank_id) => match banks.get_view(bank_id) {
             .Some(b) => extract_bank(b)
@@ -485,6 +639,7 @@ priv fn step_single_performer(
     }
     let fresh = track.tick == 0u32 || !same_bank
     if fresh || !usable { track.motion = Motion.default() }
+    let kd_out: Option<PoseSearchResult> = .None
     if extracted is .Some(samples) {
         let path: [[f32; 2]; 3] = if perf.manual_path {
             perf.path
@@ -502,7 +657,20 @@ priv fn step_single_performer(
             interval: if perf.interval < 1u32 { 1u32 } else { perf.interval },
             reach: [perf.reach_l, perf.reach_r],
         }
-        track.motion.update(tick, dt, samples.view_of(), intent)
+        let used_kd = false
+        if should_use_kdtree(pose_search_mode, samples.len()) {
+            if perf.bank is .Some(bank_id) {
+                let kd_key = "@bank:${bank_id}"
+                if kd_trees.get_view(kd_key) is .Some(kd_cow) {
+                    let kd_cfg = resolve_kd_search_config(kd_configs, bank_id)
+                    kd_out = track.motion.update_with_kd(tick, dt, samples.view_of(), intent, kd_cow.view(), kd_cfg)
+                    used_kd = true
+                }
+            }
+        }
+        if !used_kd {
+            track.motion.update(tick, dt, samples.view_of(), intent)
+        }
     }
     let seconds = sat_sub_u32(tick, perf.speech_tick).to_f32() * dt * perf.speech_rate
     let (mouth, _, valid_speech) = speech_articulate(seconds, perf.speech)
@@ -544,22 +712,28 @@ priv fn step_single_performer(
     perf.expression = track.face.expression
     perf.eyes = track.face.eyes
     perf.inertia = m.inertia
+    kd_out
 }
 
 priv struct PerformerWorkItem {
     id: str
     perf: PerformerComponent
     track: PerformerTrack
+    kd_result: Option<PoseSearchResult>
 }
 
-/// Advance all `Performer` actors during `PrePhysics`. Uses `std.sync.SimPool.par_chunks_mut`
-/// when 4+ performers exist for bit-exact multi-core evaluation (1T == 4T).
+/// Advance all `Performer` actors during `PrePhysics`. Uses KD-Tree fast path when enabled/large
+/// and `std.sync.SimPool.par_chunks_mut` when 4+ performers exist (`1T == 4T` bit-exact).
 @deterministic
-pub fn motion_update_performers(
+pub fn motion_update_performers_ex(
     tick: u32,
     dt: f32,
     seed: u32,
+    pose_search_mode: PoseSearchMode,
     banks: pe_codec.SortedMap<MotionBankComponent>,
+    kd_trees: pe_codec.SortedMap<std.Cow<LibraryKdIndex>>,
+    kd_configs: pe_codec.SortedMap<PoseSearchConfig>,
+    mut kd_last_results: pe_codec.SortedMap<PoseSearchResult>,
     mut performers: pe_codec.SortedMap<PerformerComponent>,
     mut tracks: pe_codec.SortedMap<PerformerTrack>,
 ) {
@@ -604,18 +778,24 @@ pub fn motion_update_performers(
             } else {
                 PerformerTrack.default()
             }
-            items.push(PerformerWorkItem { id: move id, perf: move perf, track: move track })
+            items.push(PerformerWorkItem { id: move id, perf: move perf, track: move track, kd_result: .None })
         }
         let item_count = items.len()
         std.sync.SimPool.par_chunks_mut<PerformerWorkItem>(mut items.items.slice_mut(0u64, item_count), 1u64, |_idx, mut slice| {
             let item_id = slice[0u64].id.clone()
-            step_single_performer(item_id, tick, dt, seed, banks, mut slice[0u64].perf, mut slice[0u64].track)
+            slice[0u64].kd_result = step_single_performer_ex(
+                item_id, tick, dt, seed, pose_search_mode, banks, kd_trees, kd_configs,
+                mut slice[0u64].perf, mut slice[0u64].track,
+            )
         })
         for i in 0u64..item_count {
             let perf_out = PerformerComponent.default()
             std.mem.swap(mut items[i].perf, mut perf_out)
             let track_out = PerformerTrack.default()
             std.mem.swap(mut items[i].track, mut track_out)
+            if items[i].kd_result is .Some(kr) && kr.frame_index != POSE_INVALID_FRAME {
+                let _ = kd_last_results.insert(items[i].id.clone(), kr)
+            }
             performers.with_val_mut_arg(i, move perf_out, |mut p: PerformerComponent, move v: PerformerComponent| {
                 p = move v
             })
@@ -632,11 +812,35 @@ pub fn motion_update_performers(
             let .Some(id_v) = performers.key_at(i) else { continue }
             let id = id_v.to_owned()
             let .Some(tidx) = tracks.index_of(id) else { continue }
-            performers.with_val_mut(i, |mut perf: PerformerComponent| {
-                tracks.with_val_mut(tidx, |mut track: PerformerTrack| {
-                    step_single_performer(id, tick, dt, seed, banks, mut perf, mut track)
+            let kr_opt = performers.with_val_mut(i, |mut perf: PerformerComponent| -> Option<PoseSearchResult> {
+                tracks.with_val_mut(tidx, |mut track: PerformerTrack| -> Option<PoseSearchResult> {
+                    step_single_performer_ex(
+                        id, tick, dt, seed, pose_search_mode, banks, kd_trees, kd_configs,
+                        mut perf, mut track,
+                    )
                 })
             })
+            if kr_opt is .Some(kr) && kr.frame_index != POSE_INVALID_FRAME {
+                let _ = kd_last_results.insert(move id, kr)
+            }
         }
     }
+}
+
+/// Legacy linear-only wrapper for `motion_update_performers_ex`.
+@deterministic
+pub fn motion_update_performers(
+    tick: u32,
+    dt: f32,
+    seed: u32,
+    banks: pe_codec.SortedMap<MotionBankComponent>,
+    mut performers: pe_codec.SortedMap<PerformerComponent>,
+    mut tracks: pe_codec.SortedMap<PerformerTrack>,
+) {
+    let empty_kd = pe_codec.SortedMap.new<std.Cow<LibraryKdIndex>>()
+    let empty_cfg = pe_codec.SortedMap.new<PoseSearchConfig>()
+    let empty_res = pe_codec.SortedMap.new<PoseSearchResult>()
+    motion_update_performers_ex(
+        tick, dt, seed, .Linear, banks, empty_kd, empty_cfg, mut empty_res, mut performers, mut tracks,
+    )
 }
