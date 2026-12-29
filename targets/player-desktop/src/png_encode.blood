@@ -1,4 +1,5 @@
-/// Pure-Venom spec-compliant RGBA8 PNG encoder (CRC-32, Adler-32, zlib stored DEFLATE blocks).
+/// Pure-Venom spec-compliant compressed RGBA8 PNG encoder (Sub/Paeth scanline filtering,
+/// fast zlib DEFLATE level 1 via `std.compress.deflate`, and hardware-fast `std.hash.crc32`).
 /// Produces bit-exact, universally readable `.png` screenshots with zero external dependencies.
 namespace pe_player_desktop
 
@@ -10,52 +11,31 @@ priv fn png_push_u32_be(mut out: Vec<u8>, v: u32) {
     out.push((v & 0xffu32).to_u8())
 }
 
-@overflow(wrap)
-priv fn png_crc32(tag: [u8; 4], data: [u8]) -> u32 {
-    let crc: u32 = 0xffff_ffffu32
-    for i in 0u64..4u64 {
-        crc = crc ^ tag[i].to_u32()
-        for _b in 0u32..8u32 {
-            if (crc & 1u32) != 0u32 {
-                crc = (crc >> 1u32) ^ 0xedb8_8320u32
-            } else {
-                crc = crc >> 1u32
-            }
-        }
-    }
-    for i in 0u64..data.len() {
-        crc = crc ^ data[i].to_u32()
-        for _b in 0u32..8u32 {
-            if (crc & 1u32) != 0u32 {
-                crc = (crc >> 1u32) ^ 0xedb8_8320u32
-            } else {
-                crc = crc >> 1u32
-            }
-        }
-    }
-    crc ^ 0xffff_ffffu32
-}
-
 priv fn png_push_chunk(mut out: Vec<u8>, tag: [u8; 4], data: [u8]) {
     png_push_u32_be(mut out, data.len().to_u32())
-    for i in 0u64..4u64 { out.push(tag[i]) }
-    for i in 0u64..data.len() { out.push(data[i]) }
-    let crc = png_crc32(tag, data)
+    let crc_start = out.len()
+    out.push_bytes(tag)
+    if !data.is_empty() {
+        out.push_bytes(data)
+    }
+    let crc = std.hash.crc32(out.view_of()[crc_start..out.len()])
     png_push_u32_be(mut out, crc)
 }
 
-@overflow(wrap)
-priv fn png_adler32(data: [u8]) -> u32 {
-    let s1: u32 = 1u32
-    let s2: u32 = 0u32
-    for i in 0u64..data.len() {
-        s1 = (s1 + data[i].to_u32()) % 65521u32
-        s2 = (s2 + s1) % 65521u32
-    }
-    (s2 << 16u32) | s1
+@inline
+priv fn png_paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ia = a.to_i32()
+    let ib = b.to_i32()
+    let ic = c.to_i32()
+    let p = ia + ib - ic
+    let pa = if p >= ia { p - ia } else { ia - p }
+    let pb = if p >= ib { p - ib } else { ib - p }
+    let pc = if p >= ic { p - ic } else { ic - p }
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
 }
 
-/// Encodes tight row-major RGBA8 pixels (`width * height * 4` bytes) into a valid PNG byte buffer.
+/// Encodes tight row-major RGBA8 pixels (`width * height * 4` bytes) into a valid compressed PNG.
+@overflow(wrap)
 pub fn encode_rgba8_png(width: u32, height: u32, rgba: [u8]) -> Result<Vec<u8>, str> {
     let w64 = width.to_u64()
     let h64 = height.to_u64()
@@ -64,49 +44,42 @@ pub fn encode_rgba8_png(width: u32, height: u32, rgba: [u8]) -> Result<Vec<u8>, 
         return .Err("encode_rgba8_png: invalid dimensions or undersized RGBA buffer")
     }
 
-    // Build filtered scanlines (filter type 0 = None per row)
+    // Build filtered scanlines: row 0 uses Sub (filter 1); rows 1..H use Paeth (filter 4)
+    // for strong lossless compression across smooth skies, walls, and shaded 3D surfaces.
     let row_bytes = w64 * 4u64
     let raw_len = h64 * (1u64 + row_bytes)
     let raw = Vec.with_capacity<u8>(raw_len)
-    for y in 0u64..h64 {
-        raw.push(0u8)
+
+    // Row 0: Filter 1 (Sub, bpp = 4)
+    raw.push(1u8)
+    for x in 0u64..4u64 {
+        raw.push(rgba[x])
+    }
+    for x in 4u64..row_bytes {
+        raw.push(rgba[x] - rgba[x - 4u64])
+    }
+
+    // Rows 1..h64: Filter 4 (Paeth, bpp = 4)
+    for y in 1u64..h64 {
+        raw.push(4u8)
         let base = y * row_bytes
-        for x in 0u64..row_bytes {
-            raw.push(rgba[base + x])
+        let prev = base - row_bytes
+        // First pixel (a = 0, c = 0): Paeth(0, b, 0) == b
+        for x in 0u64..4u64 {
+            raw.push(rgba[base + x] - rgba[prev + x])
+        }
+        for x in 4u64..row_bytes {
+            let pred = png_paeth(rgba[base + x - 4u64], rgba[prev + x], rgba[prev + x - 4u64])
+            raw.push(rgba[base + x] - pred)
         }
     }
 
-    // Build zlib stream with uncompressed DEFLATE stored blocks (max 65535 bytes per block)
-    let max_blk: u64 = 65535u64
-    let num_blks = (raw_len + max_blk - 1u64) / max_blk
-    let zlib = Vec.with_capacity<u8>(2u64 + raw_len + num_blks * 5u64 + 4u64)
-    zlib.push(0x78u8) // CMF: DEFLATE, 32K window
-    zlib.push(0x01u8) // FLG: no dict, check bits (0x7801 % 31 == 0)
-
-    let pos: u64 = 0u64
-    while pos < raw_len {
-        let rem = raw_len - pos
-        let chunk = if rem > max_blk { max_blk } else { rem }
-        let is_final: u8 = if pos + chunk >= raw_len { 1u8 } else { 0u8 }
-        zlib.push(is_final) // BFINAL | BTYPE=00 (stored)
-        let len16 = chunk.to_u16()
-        let nlen16 = len16 ^ 0xffffu16
-        zlib.push((len16 & 0xffu16).to_u8())
-        zlib.push(((len16 >> 8u16) & 0xffu16).to_u8())
-        zlib.push((nlen16 & 0xffu16).to_u8())
-        zlib.push(((nlen16 >> 8u16) & 0xffu16).to_u8())
-        for i in 0u64..chunk {
-            zlib.push(raw[pos + i])
-        }
-        pos += chunk
-    }
-    let adler = png_adler32(raw.view_of())
-    png_push_u32_be(mut zlib, adler)
+    let zlib = std.compress.deflate.deflate_zlib_level(raw.view_of(), 1u8)
 
     // Assemble PNG container: signature + IHDR + IDAT + IEND
     let png = Vec.with_capacity<u8>(64u64 + zlib.len())
     let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
-    for i in 0u64..8u64 { png.push(sig[i]) }
+    png.push_bytes(sig)
 
     let ihdr = Vec.with_capacity<u8>(13u64)
     png_push_u32_be(mut ihdr, width)
@@ -122,4 +95,33 @@ pub fn encode_rgba8_png(width: u32, height: u32, rgba: [u8]) -> Result<Vec<u8>, 
     png_push_chunk(mut png, [73u8, 69u8, 78u8, 68u8], empty)          // "IEND"
 
     .Ok(move png)
+}
+
+test "encode_rgba8_png compresses losslessly with exact Paeth roundtrip parity" {
+    let w = 64u32
+    let h = 48u32
+    let rgba = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let r = ((x * 4u32 + y * 3u32) & 255u32).to_u8()
+            let g = ((x * 2u32 + y * 5u32 + ((x ^ y) & 15u32)) & 255u32).to_u8()
+            let b = ((255u32 - y * 4u32) & 255u32).to_u8()
+            let a = if (x + y) % 17u32 == 0u32 { 200u8 } else { 255u8 }
+            rgba.push(r)
+            rgba.push(g)
+            rgba.push(b)
+            rgba.push(a)
+        }
+    }
+    let png = match encode_rgba8_png(w, h, rgba.view_of()) {
+        .Ok(b) => move b
+        .Err(_) => { assert false; return }
+    }
+    assert png.len() < rgba.len() / 2u64
+    let decoded = try { art.png_decode_rgba(png.view_of())? } catch { _ => { assert false; return } }
+    assert decoded.width == w && decoded.height == h
+    assert decoded.rgba.len() == rgba.len()
+    for i in 0u64..rgba.len() {
+        assert decoded.rgba[i] == rgba[i]
+    }
 }
