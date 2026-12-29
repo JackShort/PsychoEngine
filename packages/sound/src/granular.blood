@@ -311,6 +311,15 @@ pub fn QuartzClock.advance_block(mut clk: QuartzClock, block_frames: u64, mut ou
     clk.beat_cursor = end_beat
 }
 
+/// Advances the clock by exactly 1 sample into pre-allocated `out_events` (zero heap allocations).
+/// Returns the number of events firing on this sample.
+@deterministic
+pub fn QuartzClock.advance_sample(mut clk: QuartzClock, mut out_events: Vec<QuartzEvent>) -> u64 {
+    out_events.clear()
+    clk.advance_block(1u64, mut out_events)
+    out_events.len()
+}
+
 // ============================================================================
 // Hann-Windowed Polyphonic Granular Synthesizer
 // ============================================================================
@@ -402,6 +411,50 @@ pub fn GranularSource.from_stereo_interleaved(interleaved: [f32], sample_rate: f
         frames,
         data: move data,
     }
+}
+
+/// Builds a `GranularSource` from a bound `Clip` (PCM mono/stereo or compressed stream decoded once at voice creation).
+pub fn GranularSource.from_clip(c: Clip) -> GranularSource {
+    if c.stream is .Some(info) {
+        let cap = 48000u64 * 60u64
+        let frames = if c.frames < cap { c.frames } else { cap }
+        let head = StreamPlayhead.new(0u64, info)
+        let data = Vec.with_capacity<f32>(frames * 2u64)
+        for f in 0u64..frames {
+            let lr = head.at(info, f)
+            data.push(lr[0u64])
+            data.push(lr[1u64])
+        }
+        return GranularSource {
+            sample_rate: pe_math.f64_max(c.rate, 8000.0),
+            channels: 2u64,
+            frames,
+            data: move data,
+        }
+    }
+    if c.channels <= 1u64 {
+        return GranularSource.from_mono(c.data.view_of(), c.rate)
+    }
+    GranularSource.from_stereo_interleaved(c.data.view_of(), c.rate)
+}
+
+/// Generates a deterministic harmonic-rich mono source buffer for self-contained procedural granular graphs.
+@deterministic
+pub fn GranularSource.default_tone(hz: f32, duration_s: f32, sample_rate: f64) -> GranularSource {
+    let sr = pe_math.f64_clamp(sample_rate, 8000.0, 384000.0)
+    let f_hz = pe_math.f32_clamp(hz, 20.0f32, 8000.0f32).to_f64()
+    let dur = pe_math.f32_clamp(duration_s, 0.05f32, 8.0f32).to_f64()
+    let frames = std.f64.round(sr * dur).to_u64()
+    let data = Vec.with_capacity<f32>(frames)
+    for i in 0u64..frames {
+        let t = i.to_f64() / sr
+        let ph = (GRANULAR_TAU_F64 * f_hz * t).to_f32()
+        let (s1, _) = pe_math.libm_sin_cos_f32(ph)
+        let (s2, _) = pe_math.libm_sin_cos_f32(2.0f32 * ph)
+        let (s3, _) = pe_math.libm_sin_cos_f32(3.0f32 * ph)
+        data.push(0.70f32 * s1 + 0.20f32 * s2 + 0.10f32 * s3)
+    }
+    GranularSource { sample_rate: sr, channels: 1u64, frames, data: move data }
 }
 
 @inline
@@ -680,6 +733,43 @@ pub fn GranularSynth.render_block(
     }
 }
 
+/// Renders exactly 1 stereo sample from `GranularSynth` with zero heap allocations
+/// (bit-exact identical to `render_block` across arbitrary block sizes!).
+@inline(always)
+@deterministic
+pub fn GranularSynth.render_sample(mut g: GranularSynth, src: GranularSource) -> [f32; 2] {
+    let stretch_step = g.params.time_stretch.to_f64() * (src.sample_rate / g.sample_rate)
+    let nf = src.frames.to_f64()
+    let base_period = if g.params.density_hz > 0.01f32 {
+        g.sample_rate / g.params.density_hz.to_f64()
+    } else {
+        1.0e12
+    }
+    let cur_f = g.sample_cursor.to_f64()
+    if g.auto_spawn && g.params.density_hz > 0.01f32 {
+        while g.next_spawn_at <= cur_f + 1.0e-9 {
+            let frac = pe_math.f64_clamp(cur_f - g.next_spawn_at, 0.0, 0.999999).to_f32()
+            g.spawn_grain(src, frac, 1.0f32, 1.0f32)
+            let jit = if g.params.timing_jitter > 0.0f32 {
+                let r_t = gran_bipolar(g.seed, g.grains_spawned, 0x55555555u32)
+                pe_math.f64_clamp(1.0 + (r_t * g.params.timing_jitter).to_f64(), 0.2, 2.5)
+            } else {
+                1.0
+            }
+            g.next_spawn_at += pe_math.f64_max(base_period * jit, 4.0)
+        }
+    }
+    let lr = g.step_voices(src)
+    g.playhead += stretch_step
+    if g.params.loop_source && nf > 0.0 {
+        g.playhead = g.playhead - std.f64.floor(g.playhead / nf) * nf
+    } else if nf > 0.0 {
+        g.playhead = pe_math.f64_clamp(g.playhead, 0.0, nf - 1.0)
+    }
+    g.sample_cursor += 1u64
+    lr
+}
+
 // ============================================================================
 // Integrated Quartz-Triggered Granular Procedural Synth Node
 // ============================================================================
@@ -759,4 +849,33 @@ pub fn QuartzGranularNode.render_block(
         node.synth.sample_cursor += 1u64
     }
     fired
+}
+
+/// Renders exactly 1 stereo sample from `QuartzGranularNode` with zero heap allocations
+/// and exact sub-sample trigger phase (`bit-exact` with `render_block`!).
+@inline(always)
+@deterministic
+pub fn QuartzGranularNode.render_sample(mut node: QuartzGranularNode, src: GranularSource) -> [f32; 2] {
+    node.events_scratch.clear()
+    node.clock.advance_block(1u64, mut node.events_scratch)
+    let n_evs = node.events_scratch.len()
+    for ev_i in 0u64..n_evs {
+        let ev = node.events_scratch[ev_i]
+        let should_fire = ev.kind == .Trigger
+            || (node.trigger_on_beats && (ev.kind == .BarDownbeat || ev.kind == .Beat))
+        if should_fire {
+            node.synth.spawn_grain(src, ev.frac_sample.to_f32(), ev.gain, ev.pitch)
+        }
+    }
+    let lr = node.synth.step_voices(src)
+    let stretch_step = node.synth.params.time_stretch.to_f64() * (src.sample_rate / node.synth.sample_rate)
+    let nf = src.frames.to_f64()
+    node.synth.playhead += stretch_step
+    if node.synth.params.loop_source && nf > 0.0 {
+        node.synth.playhead = node.synth.playhead - std.f64.floor(node.synth.playhead / nf) * nf
+    } else if nf > 0.0 {
+        node.synth.playhead = pe_math.f64_clamp(node.synth.playhead, 0.0, nf - 1.0)
+    }
+    node.synth.sample_cursor += 1u64
+    lr
 }

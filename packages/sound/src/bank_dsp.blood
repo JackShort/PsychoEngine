@@ -77,15 +77,58 @@ pub fn BankSinTable.sin(t: BankSinTable, turns: f32) -> f32 {
 pub enum BankPanning {
     Binaural
     Pan
+    AmbisonicsFoa
+    AmbisonicsSoa
+}
+
+@inline
+pub fn BankPanning.is_ambisonics(p: BankPanning) -> bool {
+    p == .AmbisonicsFoa || p == .AmbisonicsSoa
+}
+
+@inline
+pub fn BankPanning.ambisonic_order(p: BankPanning) -> Option<AmbisonicOrder> {
+    match p {
+        .AmbisonicsFoa => .Some(.First)
+        .AmbisonicsSoa => .Some(.Second)
+        _ => .None
+    }
+}
+
+@inline
+pub fn BankPanning.spatial_mode(p: BankPanning) -> SpatialMode {
+    match p {
+        .Binaural => .Binaural
+        .Pan => .Stereo
+        .AmbisonicsFoa => .AmbisonicsFoa
+        .AmbisonicsSoa => .AmbisonicsSoa
+    }
+}
+
+@inline
+pub fn BankPanning.from_spatial_mode(m: SpatialMode) -> BankPanning {
+    match m {
+        .AmbisonicsFoa => .AmbisonicsFoa
+        .AmbisonicsSoa => .AmbisonicsSoa
+        .Stereo => .Pan
+        _ => .Binaural
+    }
 }
 
 pub fn BankPanning.as_str(p: BankPanning) -> str {
-    match p { .Binaural => "binaural", .Pan => "pan" }
+    match p {
+        .Binaural => "binaural"
+        .Pan => "pan"
+        .AmbisonicsFoa => "ambisonicsFoa"
+        .AmbisonicsSoa => "ambisonicsSoa"
+    }
 }
 
 pub fn BankPanning.parse(s: str) -> Result<BankPanning, str> {
     if s == "binaural" { return .Ok(.Binaural) }
-    if s == "pan" { return .Ok(.Pan) }
+    if s == "pan" || s == "stereo" { return .Ok(.Pan) }
+    if s == "ambisonicsFoa" || s == "ambisonics_foa" || s == "foa" { return .Ok(.AmbisonicsFoa) }
+    if s == "ambisonicsSoa" || s == "ambisonics_soa" || s == "soa" { return .Ok(.AmbisonicsSoa) }
     .Err("unknown panning mode ${s}")
 }
 
@@ -185,7 +228,11 @@ pub fn BankEmitter.parse(v: std.json.Value) -> Result<BankEmitter, str> {
     let e = BankEmitter.default()
     if v is .Null { return .Ok(e) }
     if !(v is .Object { .. }) { return .Err("spatial must be an object") }
-    if sound_text(v, "panning") is .Some(p) { e.panning = .Some(BankPanning.parse(p)?) }
+    if sound_text(v, "panning") is .Some(p) {
+        e.panning = .Some(BankPanning.parse(p)?)
+    } else if sound_text(v, "spatialMode") is .Some(sm) {
+        e.panning = .Some(BankPanning.parse(sm)?)
+    }
     let dv = sound_part(v, "distance")
     if !(dv is .Null) { e.distance = .Some(BankDistance.parse(dv)?) }
     if sound_number(v, "air") is .Some(x) { e.air = .Some(x.to_f32()) }
@@ -2129,7 +2176,13 @@ priv fn parse_bank_routing(
         }
         let sp = sound_part(gm, "spatial")
         if sp is .Object { .. } {
-            let panning = match sound_text(sp, "panning") { .Some(s) => BankPanning.parse(s)?, .None => BankPanning.Binaural }
+            let panning = match sound_text(sp, "panning") {
+                .Some(s) => BankPanning.parse(s)?
+                .None => match sound_text(sp, "spatialMode") {
+                    .Some(sm) => BankPanning.parse(sm)?
+                    .None => BankPanning.Binaural
+                }
+            }
             let head_radius = (sound_number(sp, "headRadius") ?? 0.0875f64).to_f32()
             let speed_of_sound = (sound_number(sp, "speedOfSound") ?? 343.0f64).to_f32()
             let dv = sound_part(sp, "distance")

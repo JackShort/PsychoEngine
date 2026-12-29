@@ -1294,12 +1294,64 @@ pub fn EnvironmentCouplingConfig.to_json(e: EnvironmentCouplingConfig) -> std.js
     o.build()
 }
 
+@derive(Copy, Eq, Show)
+pub struct RayAcousticsConfig {
+    pub enabled: bool
+    pub rays: u32
+    pub bounces: u32
+    pub update_interval_ticks: u32
+}
+
+pub fn RayAcousticsConfig.default() -> RayAcousticsConfig {
+    RayAcousticsConfig {
+        enabled: false,
+        rays: 256u32,
+        bounces: 4u32,
+        update_interval_ticks: 6u32,
+    }
+}
+
+pub fn RayAcousticsConfig.validate(r: RayAcousticsConfig) fails { AudioError } {
+    if r.rays < 16u32 || r.rays > 4096u32 {
+        fail audio_err("audio.rayAcoustics.rays must be within 16..=4096")
+    }
+    if r.bounces < 1u32 || r.bounces > 8u32 {
+        fail audio_err("audio.rayAcoustics.bounces must be within 1..=8")
+    }
+    if r.update_interval_ticks < 1u32 || r.update_interval_ticks > 600u32 {
+        fail audio_err("audio.rayAcoustics.updateIntervalTicks must be within 1..=600")
+    }
+}
+
+pub fn RayAcousticsConfig.parse(v: std.json.Value) -> RayAcousticsConfig fails { AudioError } {
+    jdeny_unknown(v, ["enabled", "rays", "bounces", "updateIntervalTicks"], "audio.rayAcoustics")?
+    let d = RayAcousticsConfig.default()
+    let out = RayAcousticsConfig {
+        enabled: jopt_bool_field(v, "enabled", d.enabled, "audio.rayAcoustics")?,
+        rays: jopt_u32_field(v, "rays", d.rays, "audio.rayAcoustics")?,
+        bounces: jopt_u32_field(v, "bounces", d.bounces, "audio.rayAcoustics")?,
+        update_interval_ticks: jopt_u32_field(v, "updateIntervalTicks", d.update_interval_ticks, "audio.rayAcoustics")?,
+    }
+    out.validate()?
+    out
+}
+
+pub fn RayAcousticsConfig.to_json(r: RayAcousticsConfig) -> std.json.Value {
+    let o = JObj.new()
+    o.put("enabled", jbool(r.enabled))
+    o.put("rays", ju32(r.rays))
+    o.put("bounces", ju32(r.bounces))
+    o.put("updateIntervalTicks", ju32(r.update_interval_ticks))
+    o.build()
+}
+
 pub struct AudioPluginConfig {
     pub enabled: bool
     pub revision: Option<str>
     pub mix: MixRules
     pub music: Option<MusicConfig>
     pub acoustics: Option<AcousticsConfig>
+    pub ray_acoustics: Option<RayAcousticsConfig> = .None
     pub zones: Vec<AcousticZoneConfig>
     pub soundscapes: Vec<SoundscapeConfig>
     pub graphs: pe_codec.SortedMap<std.json.Value>
@@ -1312,7 +1364,7 @@ pub struct AudioPluginConfig {
 pub fn AudioPluginConfig.default() -> AudioPluginConfig {
     AudioPluginConfig {
         enabled: true, revision: .None, mix: MixRules.default(),
-        music: .None, acoustics: .None,
+        music: .None, acoustics: .None, ray_acoustics: .None,
         zones: Vec.new<AcousticZoneConfig>(), soundscapes: Vec.new<SoundscapeConfig>(),
         graphs: pe_codec.SortedMap.new<std.json.Value>(),
         parameters: pe_codec.SortedMap.new<std.json.Value>(),
@@ -1349,6 +1401,7 @@ pub fn AudioPluginConfig.clone_cfg(c: AudioPluginConfig) -> AudioPluginConfig {
         mix: c.mix,
         music: match c.music { .Some(m) => .Some(m.clone_m()), .None => .None },
         acoustics: match c.acoustics { .Some(a) => .Some(a.clone_a()), .None => .None },
+        ray_acoustics: c.ray_acoustics,
         zones: move zones, soundscapes: move scs, graphs: move graphs,
         parameters: move params, cues: move cues, presets: move presets,
         environment: c.environment,
@@ -1363,7 +1416,7 @@ pub fn AudioPluginConfig.from_value(v: std.json.Value) -> AudioPluginConfig fail
     }
     jdeny_unknown(
         v,
-        ["enabled", "revision", "mix", "music", "acoustics", "zones", "soundscapes", "graphs", "parameters", "cues", "presets", "environment"],
+        ["enabled", "revision", "mix", "music", "acoustics", "rayAcoustics", "zones", "soundscapes", "graphs", "parameters", "cues", "presets", "environment"],
         "audio plugin config",
     )?
     let out = AudioPluginConfig.default()
@@ -1375,6 +1428,7 @@ pub fn AudioPluginConfig.from_value(v: std.json.Value) -> AudioPluginConfig fail
     if jget(v, "mix") is .Some(mv) && !mv.is_null() { out.mix = MixRules.parse(mv)? }
     if jget(v, "music") is .Some(mv) && !mv.is_null() { out.music = .Some(MusicConfig.parse(mv)?) }
     if jget(v, "acoustics") is .Some(av) && !av.is_null() { out.acoustics = .Some(AcousticsConfig.parse(av)?) }
+    if jget(v, "rayAcoustics") is .Some(rav) && !rav.is_null() { out.ray_acoustics = .Some(RayAcousticsConfig.parse(rav)?) }
     if jget(v, "zones") is .Some(zv) && !zv.is_null() {
         match zv {
             .List { items } => { for i in 0u64..items.len() { out.zones.push(AcousticZoneConfig.parse(items[i])?) } }
@@ -1434,6 +1488,7 @@ pub fn AudioPluginConfig.to_json(c: AudioPluginConfig) -> std.json.Value {
     o.put("mix", c.mix.to_json())
     if c.music is .Some(m) { o.put("music", m.to_json()) }
     if c.acoustics is .Some(a) { o.put("acoustics", a.to_json()) }
+    if c.ray_acoustics is .Some(ra) { o.put("rayAcoustics", ra.to_json()) }
     if !c.zones.is_empty() {
         let zs = Vec.with_capacity<std.json.Value>(c.zones.len())
         for i in 0u64..c.zones.len() { zs.push(c.zones[i].to_json()) }
@@ -2127,6 +2182,7 @@ pub fn AudioPluginConfig.validate(c: AudioPluginConfig) fails { AudioError } {
     c.mix.validate()?
     if c.music is .Some(m) { m.validate()? }
     if c.acoustics is .Some(a) { a.validate()? }
+    if c.ray_acoustics is .Some(ra) { ra.validate()? }
     if c.zones.len() > MAX_ZONES { fail audio_err("audio.zones supports at most ${MAX_ZONES} entries") }
     let zone_ids = pe_codec.SortedMap.new<bool>()
     for i in 0u64..c.zones.len() {

@@ -429,3 +429,171 @@ test "ambisonics_foa_soa_block_perf_benchmark" {
     assert foa_51_ns < 5_000_000u64 && soa_71_ns < 5_000_000u64
     assert rms_energy(out_l.view_of()) > 0.01f32 && rms_energy(out_71.view_of()) > 0.01f32
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn ambi_mixer_render_zero_alloc(mut m: Mixer, mut out: [f32], times: u64) {
+    for _ in 0u64..times { m.render(mut out, 2u64) }
+}
+
+priv fn stereo_lr_rms(pcm: [f32]) -> (f32, f32) {
+    let frames = pcm.len() / 2u64
+    if frames == 0u64 { return (0.0f32, 0.0f32) }
+    let sl = 0.0f64
+    let sr = 0.0f64
+    for i in 0u64..frames {
+        let l = pcm[2u64 * i].to_f64()
+        let r = pcm[2u64 * i + 1u64].to_f64()
+        sl += l * l
+        sr += r * r
+    }
+    (std.f64.sqrt(sl / frames.to_f64()).to_f32(), std.f64.sqrt(sr / frames.to_f64()).to_f32())
+}
+
+test "AmbisonicsBus FOA and SOA in Mixer: Wigner-D rotation, zero-alloc budget, and block-size parity" {
+    let modes: [SpatialMode; 2] = [.AmbisonicsFoa, .AmbisonicsSoa]
+    let digests = Vec.new<str>()
+    for mi in 0u64..2u64 {
+        let mode = modes[mi]
+
+        // 1. Source strictly to listener's LEFT in world space (-X) with default listener facing -Z -> Left > Right!
+        let m_left = Mixer.new(48000.0f64, 0.0f32)
+        m_left.exact = true
+        m_left.turn(.Master, 0u64, Turn.Set { level: 1.0f32 })
+        m_left.set_spatial_mode(mode)
+        let v1 = Voice.at_direction(1u64, .Effects, [-1.0f32, 0.0f32, 0.0f32], 20000.0f32)
+        let s1 = Source.new(Origin.Tone { wave: .Sine }, 0u64)
+        s1.hz = [1200.0f32, 1200.0f32]
+        s1.level = 0.5f32
+        v1.sources.push(move s1)
+        m_left.start(move v1)
+        m_left.turn(Knob.Gain { voice: 1u64 }, 0u64, Turn.Set { level: 1.0f32 })
+
+        let out_l = Vec.filled<f32>(2u64 * 1024u64, 0.0f32)
+        // Verify ZERO heap allocations & zero buffer copies in live render!
+        ambi_mixer_render_zero_alloc(mut m_left, mut out_l.items.slice_mut(0u64, 2u64 * 1024u64), 1u64)
+        let (rms_l, rms_r) = stereo_lr_rms(out_l.view_of())
+        assert rms_l > 0.05f32 && rms_l > rms_r * 1.15f32
+        let d_full = pcm_digest(out_l.view_of())
+        digests.push(d_full.clone())
+
+        // 2. Block-size invariance (`1` / `37` / `128` frames -> bit-exact same digest!)
+        let m_chunk = Mixer.new(48000.0f64, 0.0f32)
+        m_chunk.exact = true
+        m_chunk.turn(.Master, 0u64, Turn.Set { level: 1.0f32 })
+        m_chunk.set_spatial_mode(mode)
+        let vc = Voice.at_direction(1u64, .Effects, [-1.0f32, 0.0f32, 0.0f32], 20000.0f32)
+        let sc = Source.new(Origin.Tone { wave: .Sine }, 0u64)
+        sc.hz = [1200.0f32, 1200.0f32]
+        sc.level = 0.5f32
+        vc.sources.push(move sc)
+        m_chunk.start(move vc)
+        m_chunk.turn(Knob.Gain { voice: 1u64 }, 0u64, Turn.Set { level: 1.0f32 })
+        let out_c = Vec.filled<f32>(2u64 * 1024u64, 0.0f32)
+        let pos = 0u64
+        let steps: [u64; 4] = [1u64, 37u64, 128u64, 73u64]
+        let si = 0u64
+        while pos < 1024u64 {
+            let take = std.num.min(1024u64 - pos, steps[si % 4u64])
+            m_chunk.render(mut out_c.items.slice_mut(pos * 2u64, (pos + take) * 2u64), 2u64)
+            pos += take
+            si += 1u64
+        }
+        std.test.assert_eq("ambisonics mixer block-size parity", pcm_digest(out_c.view_of()), d_full)
+
+        // 3. Rotate listener 180 deg via Wigner-D (looking +Z, right = -X) -> world -X is now on RIGHT!
+        let m_rot = Mixer.new(48000.0f64, 0.0f32)
+        m_rot.exact = true
+        m_rot.turn(.Master, 0u64, Turn.Set { level: 1.0f32 })
+        m_rot.set_spatial_mode(mode)
+        m_rot.set_listener_frame([0.0f32, 0.0f32, 1.0f32], [-1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32])
+        let v2 = Voice.at_direction(1u64, .Effects, [-1.0f32, 0.0f32, 0.0f32], 20000.0f32)
+        let s2 = Source.new(Origin.Tone { wave: .Sine }, 0u64)
+        s2.hz = [1200.0f32, 1200.0f32]
+        s2.level = 0.5f32
+        v2.sources.push(move s2)
+        m_rot.start(move v2)
+        m_rot.turn(Knob.Gain { voice: 1u64 }, 0u64, Turn.Set { level: 1.0f32 })
+        let out_r = Vec.filled<f32>(2u64 * 1024u64, 0.0f32)
+        m_rot.render(mut out_r.items.slice_mut(0u64, 2u64 * 1024u64), 2u64)
+        let (rr_l, rr_r) = stereo_lr_rms(out_r.view_of())
+        assert rr_r > 0.05f32 && rr_r > rr_l * 1.15f32
+        // Exact L/R mirror symmetry under 180-degree listener yaw
+        assert std.f32.abs(rms_l - rr_r) < 1.0e-3f32
+        assert std.f32.abs(rms_r - rr_l) < 1.0e-3f32
+    }
+    // FOA and SOA use distinct spherical-harmonic order & virtual speaker arrays
+    assert digests[0u64] != digests[1u64]
+}
+
+test "Ambisonics FOA and SOA in BankStream and bank_mix_render with Wigner-D rotation and chunk parity" {
+    // 0. Verify sample-accurate `rotate_and_decode_sample` matches block `rotate_and_decode_binaural` BIT-EXACTLY!
+    for order in [AmbisonicOrder.First, AmbisonicOrder.Second] {
+        let bus_blk = AmbisonicsBus.new(order, 128u64)
+        let bus_smp = AmbisonicsBus.new(order, 128u64)
+        let fwd: [f32; 3] = [0.6f32, 0.0f32, -0.8f32]
+        let rgt: [f32; 3] = [0.8f32, 0.0f32, 0.6f32]
+        let up: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+        bus_blk.set_listener_basis(fwd, rgt, up)
+        bus_smp.set_listener_basis(fwd, rgt, up)
+        let wdir: [f32; 3] = [-0.7f32, 0.2f32, -0.6855655f32]
+        let mono = Vec.with_capacity<f32>(128u64)
+        for i in 0u64..128u64 {
+            mono.push(pe_math.libm_sin_f32(pe_math.TAU_F32 * 3000.0f32 * i.to_f32() / 48000.0f32))
+        }
+        bus_blk.encode_block_world(mono.view_of(), wdir, 0.75f32)
+        let blk_l = Vec.filled<f32>(128u64, 0.0f32)
+        let blk_r = Vec.filled<f32>(128u64, 0.0f32)
+        bus_blk.rotate_and_decode_binaural(128u64, mut blk_l.view_of_mut(), mut blk_r.view_of_mut())
+        for i in 0u64..128u64 {
+            bus_smp.accum_sample_world(mono[i], wdir, 0.75f32, order)
+            let lr = bus_smp.rotate_and_decode_sample()
+            assert std.f32.abs(lr[0u64] - blk_l[i]) < 1.0e-5f32
+            assert std.f32.abs(lr[1u64] - blk_r[i]) < 1.0e-5f32
+        }
+    }
+
+    let mode_names: [str; 2] = ["ambisonicsFoa", "ambisonicsSoa"]
+    let mix_digests = Vec.new<str>()
+    for mi in 0u64..2u64 {
+        let mname = mode_names[mi]
+        // 3 kHz tone is in the head-shadow ILD band (above FOA/SOA spatial crossover)
+        let cfg = "{\"graphs\":{\"tone\":{\"continuous\":true,\"gain\":0.8,\"fade\":0,\"nodes\":[{\"id\":\"o\",\"type\":\"oscillator\",\"wave\":\"sine\",\"hz\":3000}],\"output\":\"o\"},\"shot\":{\"duration\":0.05,\"gain\":0.8,\"fade\":0,\"nodes\":[{\"id\":\"o\",\"type\":\"oscillator\",\"wave\":\"sine\",\"hz\":3000}],\"output\":\"o\"}},\"graphMix\":{\"spatial\":{\"panning\":\"${mname}\",\"air\":0,\"doppler\":0}}}"
+        let .Ok(bank1) = GraphBank.compile(cfg) else { assert false; return }
+        let .Ok(bank2) = GraphBank.compile(cfg) else { assert false; return }
+
+        // 1. BankStream chunk-size parity (512-frame single block == 17/63/128/304-frame chunks)
+        let s1 = BankStream.new(bank1)
+        assert s1.spatial_mode == (if mi == 0u64 { SpatialMode.AmbisonicsFoa } else { SpatialMode.AmbisonicsSoa })
+        let evs = "[{\"sample\":0,\"listener\":{\"eye\":[0,0,0],\"target\":[0,0,-1],\"cut\":true}},{\"sample\":0,\"cue\":\"tone\",\"instance\":\"t0\",\"at\":[-3,0,0]}]"
+        assert s1.schedule_json(mut bank1, evs) is .Ok(_)
+        let .Ok(p1) = s1.render(bank1, 512u64, false) else { assert false; return }
+        let (l1, r1) = stereo_lr_rms(p1.view_of())
+        assert l1 > 0.02f32 && l1 > r1 * 1.15f32
+
+        let s2 = BankStream.new(bank2)
+        assert s2.schedule_json(mut bank2, evs) is .Ok(_)
+        let p2 = Vec.with_capacity<f32>(1024u64)
+        let sizes: [u64; 4] = [17u64, 63u64, 128u64, 304u64]
+        for k in 0u64..4u64 {
+            let .Ok(chunk) = s2.render(bank2, sizes[k], false) else { assert false; return }
+            for j in 0u64..chunk.len() { p2.push(chunk[j]) }
+        }
+        std.test.assert_eq("BankStream ambisonics chunk parity", pcm_digest(p2.view_of()), pcm_digest(p1.view_of()))
+
+        // 2. Live 180-degree listener rotation in bank_mix_render flips Left -> Right!
+        let .Ok(bank_m) = GraphBank.compile(cfg) else { assert false; return }
+        let req_l = "{\"samples\":1024,\"listeners\":[{\"sample\":0,\"eye\":[0,0,0],\"target\":[0,0,-1],\"cut\":true}],\"events\":[{\"sample\":0,\"cue\":\"shot\",\"at\":[-3,0,0]}]}"
+        let .Ok(res_l) = bank_mix_render(mut bank_m, req_l) else { assert false; return }
+        assert res_l.report_json.contains("\"${mname}\"")
+        let (ml_l, ml_r) = stereo_lr_rms(res_l.pcm.view_of())
+        assert ml_l > 0.02f32 && ml_l > ml_r * 1.15f32
+        mix_digests.push(res_l.digest.clone())
+
+        let .Ok(bank_r) = GraphBank.compile(cfg) else { assert false; return }
+        let req_r = "{\"samples\":1024,\"listeners\":[{\"sample\":0,\"eye\":[0,0,0],\"target\":[0,0,1],\"cut\":true}],\"events\":[{\"sample\":0,\"cue\":\"shot\",\"at\":[-3,0,0]}]}"
+        let .Ok(res_r) = bank_mix_render(mut bank_r, req_r) else { assert false; return }
+        let (mr_l, mr_r) = stereo_lr_rms(res_r.pcm.view_of())
+        assert mr_r > 0.02f32 && mr_r > mr_l * 1.15f32
+    }
+    assert mix_digests[0u64] != mix_digests[1u64]
+}

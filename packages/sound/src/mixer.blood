@@ -70,6 +70,13 @@ pub struct Mixer {
     ended: Vec<u64>
     /// Voices that came after their time.
     pub late: u64
+    /// Opt-in spatialization mode (`.Legacy` by default for 100% bit-exact stereo parity).
+    pub spatial_mode: SpatialMode = .Legacy
+    /// Pre-allocated per-bus FOA/SOA Ambisonics buses (empty unless `spatial_mode` is Ambisonics).
+    ambi_buses: Vec<AmbisonicsBus>
+    listener_forward: [f32; 3]
+    listener_right: [f32; 3]
+    listener_up: [f32; 3]
 }
 
 /// Samples of the left and the right side
@@ -89,6 +96,31 @@ fn Mixer.clear_output(mut m: Mixer) {
     m.limiter = Limiter.new(m.rate.to_f32())
     if !m.room.is_empty() { m.room[0u64].clear_history() }
     for i in 0u64..m.zones.len() { m.zones[i].clear_history() }
+    for i in 0u64..m.ambi_buses.len() { m.ambi_buses[i].reset() }
+}
+
+/// Switches opt-in spatialization mode (`.Legacy`, `.Stereo`, `.Binaural`, `.AmbisonicsFoa`,
+/// or `.AmbisonicsSoa`), pre-allocating per-bus `AmbisonicsBus` buffers outside the audio render loop.
+pub fn Mixer.set_spatial_mode(mut m: Mixer, mode: SpatialMode) {
+    m.spatial_mode = mode
+    m.ambi_buses.clear()
+    if mode.ambisonic_order() is .Some(order) {
+        for _ in 0u64..BUSES {
+            let bus = AmbisonicsBus.new(order, PART)
+            bus.set_listener_basis(m.listener_forward, m.listener_right, m.listener_up)
+            m.ambi_buses.push(move bus)
+        }
+    }
+}
+
+/// Updates the 3D listener head basis (`forward`, `right`, `up`) for Wigner-D Ambisonics rotation.
+pub fn Mixer.set_listener_frame(mut m: Mixer, forward: [f32; 3], right: [f32; 3], up: [f32; 3]) {
+    m.listener_forward = forward
+    m.listener_right = right
+    m.listener_up = up
+    for i in 0u64..m.ambi_buses.len() {
+        m.ambi_buses[i].set_listener_basis(forward, right, up)
+    }
 }
 
 priv fn Mixer.ensure_room(mut m: Mixer) {
@@ -117,6 +149,8 @@ pub fn Mixer.new(rate: f64, reverb: f32) -> Mixer {
         lanes: Sides.new(BUSES * PART), placed: Sides.new(BUSES * PART), stream: ContinuousStream.new(), adpcm_streams: Vec.new<StreamInfo>()
         to_room: Sides.new(PART), to_zone: Sides.new(PART), mix: Sides.new(PART), own: Sides.new(PART)
         peak: 0.0f32, loudest: 0.0f32, ended: Vec.new<u64>(), late: 0u64
+        spatial_mode: .Legacy, ambi_buses: Vec.new<AmbisonicsBus>()
+        listener_forward: [0.0f32, 0.0f32, -1.0f32], listener_right: [1.0f32, 0.0f32, 0.0f32], listener_up: [0.0f32, 1.0f32, 0.0f32]
     }
 }
 
@@ -134,6 +168,8 @@ pub fn Mixer.dormant(rate: f64) -> Mixer {
         lanes: Sides.new(0u64), placed: Sides.new(0u64), stream: ContinuousStream.new(), adpcm_streams: Vec.new<StreamInfo>()
         to_room: Sides.new(0u64), to_zone: Sides.new(0u64), mix: Sides.new(0u64), own: Sides.new(0u64)
         peak: 0.0f32, loudest: 0.0f32, ended: Vec.new<u64>(), late: 0u64
+        spatial_mode: .Legacy, ambi_buses: Vec.new<AmbisonicsBus>()
+        listener_forward: [0.0f32, 0.0f32, -1.0f32], listener_right: [1.0f32, 0.0f32, 0.0f32], listener_up: [0.0f32, 1.0f32, 0.0f32]
     }
 }
 
@@ -260,13 +296,38 @@ priv fn Mixer.play_voices(mut m: Mixer) {
     m.ensure_room()
     m.lanes.clear()
     m.placed.clear()
+    let use_ambi = m.spatial_mode.is_ambisonics() && m.ambi_buses.len() == BUSES
+    if use_ambi {
+        for b in 0u64..BUSES { m.ambi_buses[b].clear() }
+    }
     for v in 0u64..m.voices.len() {
-        let at = PART * m.voices[v].bus.index()
-        m.voices[v].play(
-            m.clips.view_of(), m.adpcm_streams.view_of(), m.noise.view_of(), m.rate, m.frame,
-            mut m.own.left.items.slice_mut(0u64, PART), mut m.own.right.items.slice_mut(0u64, PART),
-            mut m.lanes.left.items.slice_mut(at, at + PART), mut m.lanes.right.items.slice_mut(at, at + PART),
-        )
+        let b_idx = m.voices[v].bus.index()
+        if use_ambi && m.voices[v].placed {
+            m.voices[v].play_ambisonics(
+                m.clips.view_of(), m.adpcm_streams.view_of(), m.noise.view_of(), m.rate, m.frame,
+                mut m.own.left.items.slice_mut(0u64, PART), mut m.own.right.items.slice_mut(0u64, PART),
+                mut m.ambi_buses[b_idx],
+            )
+        } else {
+            let at = PART * b_idx
+            m.voices[v].play(
+                m.clips.view_of(), m.adpcm_streams.view_of(), m.noise.view_of(), m.rate, m.frame,
+                mut m.own.left.items.slice_mut(0u64, PART), mut m.own.right.items.slice_mut(0u64, PART),
+                mut m.lanes.left.items.slice_mut(at, at + PART), mut m.lanes.right.items.slice_mut(at, at + PART),
+            )
+        }
+    }
+    if use_ambi {
+        for b in 0u64..BUSES {
+            if m.ambi_buses[b].active {
+                let at = PART * b
+                m.ambi_buses[b].rotate_and_decode_binaural_add(
+                    PART,
+                    mut m.placed.left.items.slice_mut(at, at + PART),
+                    mut m.placed.right.items.slice_mut(at, at + PART),
+                )
+            }
+        }
     }
     if !m.stream.is_empty() {
         m.stream.render_part(

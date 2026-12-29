@@ -271,6 +271,8 @@ pub struct AudioState {
     // Compiler-checked `@world_coord` floating-origin anchor
     pub anchor: AudioWorldAnchor
 
+    // Opt-in multi-bounce geometric ray-acoustics auto-RT60 probe state (CoW-clean O(1) clone)
+    pub ray_acoustics: Option<std.Cow<RayAcousticsProbeState>> = .None
 }
 
 pub fn AudioState.default() -> AudioState {
@@ -297,6 +299,7 @@ pub fn AudioState.default() -> AudioState {
         compiled_rooms: pe_codec.SortedMap.new<CompiledRoom>(),
         ir_presets: std.Cow.new(Vec.new<str>()), has_algo: true,
         anchor: AudioWorldAnchor.zero(),
+        ray_acoustics: .None,
     }
 }
 
@@ -513,6 +516,7 @@ pub fn AudioState.from_project(proj: AudioProject, move config: AudioPluginConfi
         compiled_rooms: pe_codec.SortedMap.new<CompiledRoom>(),
         ir_presets: std.Cow.new(Vec.new<str>()), has_algo: true,
         anchor: AudioWorldAnchor.zero(),
+        ray_acoustics: .None,
     }
     state.rebuild_derived()
     state.sync_anchor()
@@ -648,6 +652,21 @@ pub fn AudioState.shift(mut s: AudioState, delta: [f32; 3]) {
                 gain, pitch,
             }
         }
+    }
+
+    if s.ray_acoustics is .Some(ra) {
+        let shifted = ra.view().clone_state()
+        shifted.source_at = [
+            shifted.source_at[0u64] + delta[0u64],
+            shifted.source_at[1u64] + delta[1u64],
+            shifted.source_at[2u64] + delta[2u64],
+        ]
+        shifted.listener_at = [
+            shifted.listener_at[0u64] + delta[0u64],
+            shifted.listener_at[1u64] + delta[1u64],
+            shifted.listener_at[2u64] + delta[2u64],
+        ]
+        s.ray_acoustics = .Some(std.Cow.new(move shifted))
     }
 }
 
@@ -855,6 +874,130 @@ priv struct EmitterStepWorldPack {
     req: EmitterStepRequest
 }
 
+priv fn AudioState.ray_acoustics_due(s: AudioState, tick: u32, rc: RayAcousticsConfig, forced: bool) -> bool {
+    if forced { return true }
+    match s.ray_acoustics {
+        .None => true
+        .Some(prev) => {
+            let last = prev.view().last_probe_tick
+            if tick < last { true } else { (tick - last) >= rc.update_interval_ticks }
+        }
+    }
+}
+
+priv fn AudioState.ray_acoustics_probe_source(s: AudioState) -> (str, [f32; 3]) {
+    let lx = s.listener.at[0u64]
+    let ly = s.listener.at[1u64]
+    let lz = s.listener.at[2u64]
+    let best_id = "@listener"
+    let best_at = s.listener.at
+    let best_d2 = 1.0e30f32
+    let found_active = false
+    for i in 0u64..s.emitters.len() {
+        if s.emitters.key_at(i) is .Some(id) && s.emitters.val_at_view(i) is .Some(em) {
+            let dx = em.at[0u64] - lx
+            let dy = em.at[1u64] - ly
+            let dz = em.at[2u64] - lz
+            let d2 = dx * dx + dy * dy + dz * dz
+            let active = em.enabled || em.playing || em.initial_enabled
+            if (!found_active && active) || (active == found_active && d2 < best_d2) {
+                found_active = active
+                best_d2 = d2
+                best_id = id.to_owned()
+                best_at = em.at
+            }
+        }
+    }
+    (move best_id, best_at)
+}
+
+@deterministic
+priv fn AudioState.apply_ray_acoustics_result(
+    mut s: AudioState,
+    tick: u32,
+    geom_hash: u64,
+    active_triangles: u64,
+    source_id: str,
+    source_at: [f32; 3],
+    move res: RayAcousticsResult,
+    mut bus: CommandBus,
+) {
+    let next_count = match s.ray_acoustics {
+        .Some(prev) => sat_add_u64(prev.view().probe_count, 1u64)
+        .None => 1u64
+    }
+    let st = RayAcousticsProbeState.from_result(
+        tick, next_count, geom_hash, active_triangles,
+        source_id, source_at, s.listener.at, move res,
+    )
+    let rt = st.rt60
+    let dry_gain = pe_math.f32_clamp(1.0f32 - 0.5f32 * rt.wet_gain, 0.25f32, 1.0f32)
+    let tap_count = st.early_taps.len().to_f32()
+    let emit_ray_param = |mut st_p: pe_codec.SortedMap<f32>, mut cb: CommandBus, k: str, val: f32| {
+        let changed = match st_p.get_view(k) {
+            .Some(prev) => std.f32.abs(prev - val) > 1.0e-5f32
+            .None => true
+        }
+        if changed {
+            let _ = st_p.insert(k.clone(), val)
+            cb.emit_param(k, val, 0u32)
+        }
+    }
+    let params = pe_codec.SortedMap.new<f32>()
+    std.mem.swap(mut params, mut s.parameters)
+    emit_ray_param(mut params, mut bus, "ray_rt60_low", rt.low)
+    emit_ray_param(mut params, mut bus, "ray_rt60_mid", rt.mid)
+    emit_ray_param(mut params, mut bus, "ray_rt60_high", rt.high)
+    emit_ray_param(mut params, mut bus, "ray_wet_gain", rt.wet_gain)
+    emit_ray_param(mut params, mut bus, "ray_dry_gain", dry_gain)
+    emit_ray_param(mut params, mut bus, "ray_early_to_late", rt.early_to_late_ratio)
+    emit_ray_param(mut params, mut bus, "ray_escape_fraction", rt.escape_fraction)
+    emit_ray_param(mut params, mut bus, "ray_early_taps", tap_count)
+    std.mem.swap(mut params, mut s.parameters)
+    s.ray_acoustics = .Some(std.Cow.new(move st))
+}
+
+@deterministic
+priv fn AudioState.step_ray_acoustics_scene(
+    mut s: AudioState,
+    tick: u32,
+    scene: AudioScene,
+    forced: bool,
+    mut bus: CommandBus,
+) {
+    let .Some(rc) = s.config.view().ray_acoustics else { return }
+    if !rc.enabled { return }
+    if !s.ray_acoustics_due(tick, rc, forced) { return }
+    let ac = s.acoustics_settings()
+    let (src_id, src_at) = s.ray_acoustics_probe_source()
+    let tracer = AcousticRayTracer.from_audio_scene(rc, scene, s.barriers, s.listener.at, ac.mask, ac.terrain)
+    let res = tracer.probe(src_at, s.listener.at, s.world_seed, ac.speed_mps)
+    s.tick_queries = sat_add_u32(s.tick_queries, res.rays_traced)
+    s.total_queries = sat_add_u64(s.total_queries, res.rays_traced.to_u64())
+    s.apply_ray_acoustics_result(tick, tracer.geom_hash, tracer.active_triangles, src_id, src_at, move res, mut bus)
+}
+
+@deterministic
+priv fn AudioState.step_ray_acoustics_world(
+    mut s: AudioState,
+    tick: u32,
+    terrain: world.Terrain,
+    physics: world.Physics,
+    forced: bool,
+    mut bus: CommandBus,
+) {
+    let .Some(rc) = s.config.view().ray_acoustics else { return }
+    if !rc.enabled { return }
+    if !s.ray_acoustics_due(tick, rc, forced) { return }
+    let ac = s.acoustics_settings()
+    let (src_id, src_at) = s.ray_acoustics_probe_source()
+    let tracer = AcousticRayTracer.from_world_physics(rc, terrain, physics, s.barriers, s.listener.at, ac.mask, ac.terrain)
+    let res = tracer.probe(src_at, s.listener.at, s.world_seed, ac.speed_mps)
+    s.tick_queries = sat_add_u32(s.tick_queries, res.rays_traced)
+    s.total_queries = sat_add_u64(s.total_queries, res.rays_traced.to_u64())
+    s.apply_ray_acoustics_result(tick, tracer.geom_hash, tracer.active_triangles, src_id, src_at, move res, mut bus)
+}
+
 @deterministic
 pub fn AudioState.execute_step(
     mut s: AudioState,
@@ -925,6 +1068,7 @@ pub fn AudioState.execute_step(
         std.mem.swap(mut emitters, mut s.emitters)
         if first_err is .Some(e) { fail e }
     }
+    s.step_ray_acoustics_scene(tick, scene, room_or_portal_changed, mut bus)
 }
 
 /// Zero-clone borrowed-world `execute_step` casting rays directly against `world.Terrain` + `world.Physics`
@@ -1004,6 +1148,7 @@ pub fn AudioState.execute_step_world(
         std.mem.swap(mut emitters, mut s.emitters)
         if first_err is .Some(e) { fail e }
     }
+    s.step_ray_acoustics_world(tick, terrain, physics, room_or_portal_changed, mut bus)
 }
 
 pub fn AudioState.commit_bus(mut s: AudioState, move bus: CommandBus) {
@@ -1104,6 +1249,9 @@ pub fn AudioState.status_json(s: AudioState) -> std.json.Value {
     o.put("totalQueries", ju64(s.total_queries))
     o.put("commands", ju64(s.last_commands.len()))
     o.put("totalCommands", ju64(s.total_commands))
+    if s.ray_acoustics is .Some(ra) {
+        o.put("rayAcoustics", ra.view().to_json())
+    }
     o.build()
 }
 
@@ -1243,7 +1391,15 @@ pub fn AudioState.script_query(s: AudioState, method: str, args: std.json.Value,
             s.acoustics_settings(), s.barriers, s.portals, s.portal_open, s.routes,
             s.compiled_rooms, s.ir_presets.view().len(), scene, pq.pt, pq.room, .None, pq.radius, pq.range, pq.reference, 1.0f32, pq.listener,
         )
-        return facts.to_json()
+        let out = facts.to_json()
+        if s.config.view().ray_acoustics is .Some(rc) && rc.enabled {
+            let ac = s.acoustics_settings()
+            let tracer = AcousticRayTracer.from_audio_scene(rc, scene, s.barriers, pq.listener.at, ac.mask, ac.terrain)
+            let res = tracer.probe(pq.pt, pq.listener.at, s.world_seed, ac.speed_mps)
+            let st = RayAcousticsProbeState.from_result(tick, 1u64, tracer.geom_hash, tracer.active_triangles, "@probe", pq.pt, pq.listener.at, move res)
+            jset(mut out, "rayAcoustics", st.to_json())
+        }
+        return move out
     }
     fail audio_err("unknown audio query audio.${method}")
 }
@@ -1266,7 +1422,15 @@ pub fn AudioState.script_query_world(
             s.compiled_rooms, s.ir_presets.view().len(), terrain, physics, mut probe_idx,
             pq.pt, pq.room, .None, pq.radius, pq.range, pq.reference, 1.0f32, pq.listener,
         )
-        return facts.to_json()
+        let out = facts.to_json()
+        if s.config.view().ray_acoustics is .Some(rc) && rc.enabled {
+            let ac = s.acoustics_settings()
+            let tracer = AcousticRayTracer.from_world_physics(rc, terrain, physics, s.barriers, pq.listener.at, ac.mask, ac.terrain)
+            let res = tracer.probe(pq.pt, pq.listener.at, s.world_seed, ac.speed_mps)
+            let st = RayAcousticsProbeState.from_result(tick, 1u64, tracer.geom_hash, tracer.active_triangles, "@probe", pq.pt, pq.listener.at, move res)
+            jset(mut out, "rayAcoustics", st.to_json())
+        }
+        return move out
     }
     fail audio_err("unknown audio query audio.${method}")
 }
@@ -1386,6 +1550,12 @@ priv fn AudioState.script_command_no_scene(mut s: AudioState, method: str, args:
         if jget(args, "environmentEnabled") is .Some(ev) && jas_bool(ev) is .Some(en) {
             let own = s.config.edit()
             own[0u64].environment.enabled = en
+        }
+        if jget(args, "rayAcoustics") is .Some(rav) && !rav.is_null() {
+            let rc = RayAcousticsConfig.parse(rav)?
+            let own = s.config.edit()
+            own[0u64].ray_acoustics = .Some(rc)
+            if !rc.enabled { s.ray_acoustics = .None }
         }
         return .Some(accepted_json())
     }
@@ -1889,6 +2059,46 @@ impl pe_plugin.PluginState for AudioState {
         let cmds_l = Vec.with_capacity<std.json.Value>(s.last_commands.len())
         for i in 0u64..s.last_commands.len() { cmds_l.push(s.last_commands[i].to_json()) }
         w.push_json_blob(jlist(move cmds_l))
+
+        // Optional ray-acoustics probe state extension ("RAYA" = 82, 65, 89, 65).
+        // Omitted completely when `.None` so legacy PEAU v1 snapshots remain 100% byte-identical!
+        if s.ray_acoustics is .Some(ra_cow) {
+            let ra = ra_cow.view()
+            w.push_u8(82u8); w.push_u8(65u8); w.push_u8(89u8); w.push_u8(65u8)
+            w.push_u32_le(ra.last_probe_tick)
+            w.push_u64_le(ra.probe_count)
+            w.push_u64_le(ra.geom_hash)
+            w.push_u64_le(ra.active_triangles)
+            w.push_str(ra.source_id)
+            w.push_f32x3_le(ra.source_at)
+            w.push_f32x3_le(ra.listener_at)
+            w.push_bool(ra.direct_visible)
+            w.push_f32_le(ra.direct_distance)
+            w.push_f32_le(ra.direct_delay_s)
+            w.push_f32x3_le(ra.direct_dir)
+            w.push_f32x3_le(ra.direct_gain)
+            w.push_f32_le(ra.rt60.low)
+            w.push_f32_le(ra.rt60.mid)
+            w.push_f32_le(ra.rt60.high)
+            w.push_f32_le(ra.rt60.early_to_late_ratio)
+            w.push_f32_le(ra.rt60.wet_gain)
+            w.push_f32_le(ra.rt60.mean_free_path)
+            w.push_f32_le(ra.rt60.escape_fraction)
+            w.push_u32_le(ra.rays_traced)
+            w.push_u64_le(ra.total_bounces)
+            w.push_u32_le(ra.early_taps.len().to_u32())
+            for ti in 0u64..ra.early_taps.len() {
+                let t = ra.early_taps[ti]
+                w.push_f32_le(t.delay_s)
+                w.push_f32_le(t.distance)
+                w.push_f32x3_le(t.dir)
+                w.push_f32_le(t.gain_low)
+                w.push_f32_le(t.gain_mid)
+                w.push_f32_le(t.gain_high)
+                w.push_u32_le(t.order)
+                w.push_u32_le(t.group_id)
+            }
+        }
         move w.data
     }
 
@@ -2145,6 +2355,63 @@ priv fn AudioState.restore_inner(mut s: AudioState, bytes: [u8]) fails { AudioEr
         }
         _ => fail audio_err("pe-audio snapshot last_commands blob must be JSON array")
     }
+
+    let ray_acoustics: Option<std.Cow<RayAcousticsProbeState>> = .None
+    if r.pos < bytes.len() {
+        if r.pos + 4u64 > bytes.len()
+            || bytes[r.pos] != 82u8
+            || bytes[r.pos + 1u64] != 65u8
+            || bytes[r.pos + 2u64] != 89u8
+            || bytes[r.pos + 3u64] != 65u8
+        {
+            fail audio_err("trailing bytes in pe-audio snapshot")
+        }
+        r.pos += 4u64
+        let last_probe_tick = r.u32_le(bytes)?
+        let probe_count = r.u64_le(bytes)?
+        let geom_hash = r.u64_le(bytes)?
+        let active_triangles = r.u64_le(bytes)?
+        let source_id = r.string(bytes, 128u64)?
+        let source_at = r.f32x3_le(bytes)?
+        let listener_at = r.f32x3_le(bytes)?
+        let direct_visible = r.bool(bytes)?
+        let direct_distance = r.f32_le(bytes)?
+        let direct_delay_s = r.f32_le(bytes)?
+        let direct_dir = r.f32x3_le(bytes)?
+        let direct_gain = r.f32x3_le(bytes)?
+        let rt60 = Rt60Estimate {
+            low: r.f32_le(bytes)?,
+            mid: r.f32_le(bytes)?,
+            high: r.f32_le(bytes)?,
+            early_to_late_ratio: r.f32_le(bytes)?,
+            wet_gain: r.f32_le(bytes)?,
+            mean_free_path: r.f32_le(bytes)?,
+            escape_fraction: r.f32_le(bytes)?,
+        }
+        let rays_traced = r.u32_le(bytes)?
+        let total_bounces = r.u64_le(bytes)?
+        let tap_len = r.u32_le(bytes)?.to_u64()
+        if tap_len > 256u64 { fail audio_err("ray acoustics early taps exceed limit") }
+        let early_taps = Vec.with_capacity<EarlyReflectionTap>(tap_len)
+        for _ in 0u64..tap_len {
+            early_taps.push(EarlyReflectionTap {
+                delay_s: r.f32_le(bytes)?,
+                distance: r.f32_le(bytes)?,
+                dir: r.f32x3_le(bytes)?,
+                gain_low: r.f32_le(bytes)?,
+                gain_mid: r.f32_le(bytes)?,
+                gain_high: r.f32_le(bytes)?,
+                order: r.u32_le(bytes)?,
+                group_id: r.u32_le(bytes)?,
+            })
+        }
+        ray_acoustics = .Some(std.Cow.new(RayAcousticsProbeState {
+            last_probe_tick, probe_count, geom_hash, active_triangles,
+            source_id: move source_id, source_at, listener_at,
+            direct_visible, direct_distance, direct_delay_s, direct_dir, direct_gain,
+            rt60, early_taps: move early_taps, rays_traced, total_bounces,
+        }))
+    }
     if r.pos != bytes.len() { fail audio_err("trailing bytes in pe-audio snapshot") }
 
     s = AudioState {
@@ -2159,6 +2426,7 @@ priv fn AudioState.restore_inner(mut s: AudioState, bytes: [u8]) fails { AudioEr
         compiled_rooms: pe_codec.SortedMap.new<CompiledRoom>(),
         ir_presets: std.Cow.new(Vec.new<str>()), has_algo: true,
         anchor: AudioWorldAnchor.zero(),
+        ray_acoustics: move ray_acoustics,
     }
     s.rebuild_derived()
     s.sync_anchor()

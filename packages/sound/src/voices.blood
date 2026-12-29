@@ -138,6 +138,7 @@ pub struct Voice {
     pub placed: bool
     pub pan: Param
     pub cutoff: Param
+    pub world_dir: Option<[f32; 3]> = .None
     filter: pe_audio.Biquad
     pub sources: Vec<Source>
 }
@@ -146,7 +147,7 @@ pub struct Voice {
 pub fn Voice.new(id: u64, bus: Bus) -> Voice {
     Voice {
         id, bus, gain: Param.new(0.0f32), placed: false, pan: Param.new(0.0f32), cutoff: Param.new(20000.0f32)
-        filter: silent_filter(), sources: Vec.new<Source>()
+        world_dir: .None, filter: silent_filter(), sources: Vec.new<Source>()
     }
 }
 
@@ -155,6 +156,16 @@ pub fn Voice.at_place(id: u64, bus: Bus, pan: f32, cutoff: f32) -> Voice {
     let v = Voice.new(id, bus)
     v.placed = true
     v.pan = Param.new(pan)
+    v.cutoff = Param.new(cutoff)
+    v
+}
+
+/// A 3D-placed voice with an explicit world-space direction vector (`-Z` front, `+X` right, `+Y` up)
+/// for FOA/SOA Ambisonics spatialization (with optional lowpass `cutoff`).
+pub fn Voice.at_direction(id: u64, bus: Bus, world_dir: [f32; 3], cutoff: f32) -> Voice {
+    let v = Voice.new(id, bus)
+    v.placed = true
+    v.world_dir = .Some(world_dir)
     v.cutoff = Param.new(cutoff)
     v
 }
@@ -324,5 +335,56 @@ fn Voice.play(mut v: Voice, clips: [Clip], adpcm: [StreamInfo], noise: [f32], ra
         }
         left[i] = left[i] + l
         right[i] = right[i] + r
+    }
+}
+
+/// Encodes one placed voice into an `AmbisonicsBus` block in world-space AmbiX coordinates
+/// (zero heap allocations, using `v.world_dir` when set or mapping `v.pan` onto the horizontal arc).
+fn Voice.play_ambisonics(
+    mut v: Voice,
+    clips: [Clip],
+    adpcm: [StreamInfo],
+    noise: [f32],
+    rate: f64,
+    start: u64,
+    mut own_left: [f32],
+    mut own_right: [f32],
+    mut ambi: AmbisonicsBus,
+) {
+    let count = own_left.len()
+    for i in 0u64..count {
+        own_left[i] = 0.0f32
+        own_right[i] = 0.0f32
+    }
+    for k in 0u64..v.sources.len() {
+        v.sources[k].play(clips, adpcm, noise, rate, start, mut own_left, mut own_right)
+    }
+    let kept = 0u64
+    for k in 0u64..v.sources.len() {
+        if !v.sources[k].done {
+            if kept != k { v.sources.swap(kept, k) }
+            kept += 1u64
+        }
+    }
+    v.sources.truncate(kept)
+    let hz = rate.to_f32()
+    for i in 0u64..count {
+        let frame = start + i
+        let gain = v.gain.tick(frame, hz)
+        let l = own_left[i] * gain
+        let r = own_right[i] * gain
+        let cutoff = v.cutoff.tick(frame, hz)
+        if i % 16u64 == 0u64 { tune_low(mut v.filter, cutoff, hz) }
+        let dull = v.filter.tick([l.to_f64(), r.to_f64()])
+        let mono = (dull[0u64].to_f32() + dull[1u64].to_f32()) * 0.5f32
+        let dir: [f32; 3] = match v.world_dir {
+            .Some(d) => d
+            .None => {
+                let p = pe_math.f32_clamp(v.pan.tick(frame, hz), -1.0f32, 1.0f32)
+                let (s, c) = pe_math.libm_sin_cos_f32(p * pe_math.FRAC_PI_2_F32)
+                [s, 0.0f32, -c]
+            }
+        }
+        ambi.encode_sample_at_world(i, mono, dir, 1.0f32)
     }
 }

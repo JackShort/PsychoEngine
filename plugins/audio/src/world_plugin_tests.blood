@@ -418,3 +418,103 @@ test "audio_world_plugin_parity_start_false_step_listener_env_water_gating_and_a
     assert match s1.audio.config.view().acoustics { .Some(a) => std.f32.abs(a.speed_mps - 410.0f32) < 1.0e-4f32, .None => false }
     assert pe_plugin.PluginState.snapshot(s1) == snap1
 }
+
+test "audio_world_plugin_ray_acoustics_live_rt60_wall_breach_cow_and_snapshot" {
+    // 6 real static world.Physics concrete walls enclosing [-4..4, 0..4, -4..4]
+    let room_walls = ",{\"id\":\"floor\",\"name\":\"floor\",\"components\":{\"Transform\":{\"translation\":[0,-0.25,0]},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[4.5,0.25,4.5]}}}},{\"id\":\"ceiling\",\"name\":\"ceiling\",\"components\":{\"Transform\":{\"translation\":[0,4.25,0]},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[4.5,0.25,4.5]}}}},{\"id\":\"wall_nx\",\"name\":\"wall_nx\",\"components\":{\"Transform\":{\"translation\":[-4.25,2.0,0]},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.25,2.25,4.5]}}}},{\"id\":\"wall_px\",\"name\":\"wall_px\",\"components\":{\"Transform\":{\"translation\":[4.25,2.0,0]},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.25,2.25,4.5]}}}},{\"id\":\"wall_nz\",\"name\":\"wall_nz\",\"components\":{\"Transform\":{\"translation\":[0,2.0,-4.25]},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[4.5,2.25,0.25]}}}},{\"id\":\"wall_pz\",\"name\":\"wall_pz\",\"components\":{\"Transform\":{\"translation\":[0,2.0,4.25]},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[4.5,2.25,0.25]}}}}"
+    let cfg = "{\"audio\":{\"revision\":\"ra1\",\"rayAcoustics\":{\"enabled\":true,\"rays\":256,\"bounces\":5,\"updateIntervalTicks\":2},\"acoustics\":{\"terrain\":false,\"emitters\":{\"bell\":{\"voice\":\"bell_voice\",\"at\":[2.0,1.5,0.0],\"room\":\"\",\"enabled\":true,\"radius\":0.2,\"range\":40,\"reference\":1,\"gain\":1}}}}}"
+    let proj = make_audio_world_project(cfg, room_walls)
+    let terrain = proj.game.terrain_or_default()
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), AudioWithEnv.new([0.0f32; 3], 0.0f32, .None), 42u32) else { assert false; return }
+    assert run.plugins.audio is .Some(_)
+
+    let t0 = world.PluginTick.at(0u32, 42u32, -10.0f32)
+    let _ = world.PluginSet.command(mut run.plugins, "audio", "setListener", "{\"at\":[-1.5,1.5,0.0]}", t0, terrain, mut run.state.play.physics, mut run.state.play.poses)
+
+    // Step 1: initial tick probes enclosed room automatically!
+    assert run.step() is .Ok(_)
+    let .Some(st1) = run.plugins.audio.clone() else { assert false; return }
+    let .Some(ra1_cow) = st1.audio.ray_acoustics else { assert false; return }
+    let ra1 = ra1_cow.view()
+    assert ra1.probe_count == 1u64
+    assert ra1.rays_traced == 256u32
+    assert ra1.active_triangles >= 72u64
+    assert ra1.direct_visible
+    assert !ra1.early_taps.is_empty()
+    let rt60_closed = ra1.rt60.mid
+    let wet_closed = ra1.rt60.wet_gain
+    let esc_closed = ra1.rt60.escape_fraction
+    assert rt60_closed > 0.35f32
+    assert wet_closed > 0.20f32
+    assert esc_closed < 0.15f32
+
+    // Live RT60 & wet/dry parameters updated in AudioState and status/probe queries
+    assert st1.audio.parameters.get_view("ray_rt60_mid") is .Some(_)
+    assert st1.audio.parameters.get_view("ray_wet_gain") is .Some(_)
+    let t1 = world.PluginTick.at(run.state.tick, 42u32, -10.0f32)
+    let .Ok(status_txt) = world.PluginSet.query(run.plugins, "audio", "status", "{}", t1, terrain, run.state.play.physics, run.state.play.poses) else { assert false; return }
+    assert status_txt.contains("\"rayAcoustics\"")
+    let .Ok(probe_txt) = world.PluginSet.query(run.plugins, "audio", "probe", "{\"point\":[2,1.5,0]}", t1, terrain, run.state.play.physics, run.state.play.poses) else { assert false; return }
+    assert probe_txt.contains("\"rayAcoustics\"")
+
+    // CoW clone + snapshot/restore roundtrip preserves live rayAcoustics probe state bit-exactly
+    let cow_copy = st1.clone()
+    let snap_bytes = pe_plugin.PluginState.snapshot(st1)
+    assert pe_plugin.PluginState.snapshot(cow_copy) == snap_bytes
+    let restored = SimState { audio: AudioState.default() }
+    assert (try pe_plugin.PluginState.restore(mut restored, snap_bytes.view_of())).is_ok()
+    assert pe_plugin.PluginState.snapshot(restored) == snap_bytes
+    let .Some(ra_rest) = restored.audio.ray_acoustics else { assert false; return }
+    assert ra_rest.view().probe_count == ra1.probe_count
+    assert ra_rest.view().rt60.mid == rt60_closed
+    assert ra_rest.view().rt60.wet_gain == wet_closed
+    assert ra_rest.view().early_taps.len() == ra1.early_taps.len()
+
+    // Floating-origin shift_frame preserves relative source-listener distance on ray_acoustics state
+    let shifted = st1.clone()
+    let plugin: Sim<AudioWithEnv> = Sim {}
+    assert (try world.WorldPlugin.shift_frame(plugin, mut shifted, [100.0f32, 0.0f32, -50.0f32])).is_ok()
+    let .Some(ra_sh) = shifted.audio.ray_acoustics else { assert false; return }
+    assert std.f32.abs(ra_sh.view().source_at[0u64] - (ra1.source_at[0u64] + 100.0f32)) < 1.0e-3f32
+    assert std.f32.abs(ra_sh.view().listener_at[2u64] - (ra1.listener_at[2u64] - 50.0f32)) < 1.0e-3f32
+
+    // Throttling check: next tick (delta == 1 < updateIntervalTicks == 2) does NOT re-trace
+    assert run.step() is .Ok(_)
+    if run.plugins.audio is .Some(st2) && st2.audio.ray_acoustics is .Some(ra2) {
+        assert ra2.view().probe_count == 1u64
+    } else { assert false; return }
+
+    // Breach 4 walls + ceiling live in world.Physics, then step to trigger dynamic auto-RT60 update!
+    assert run.state.play.physics.remove_many(["ceiling", "wall_nx", "wall_px", "wall_nz", "wall_pz"]) is .Ok(_)
+    assert run.step() is .Ok(_)
+    let .Some(st3) = run.plugins.audio else { assert false; return }
+    let .Some(ra3_cow) = st3.audio.ray_acoustics else { assert false; return }
+    let ra3 = ra3_cow.view()
+    assert ra3.probe_count == 2u64
+    assert ra3.active_triangles < ra1.active_triangles
+    assert ra3.rt60.mid < rt60_closed * 0.5f32
+    assert ra3.rt60.wet_gain < wet_closed * 0.5f32
+    assert ra3.rt60.escape_fraction > 0.60f32
+
+    // Original CoW snapshot taken before the breach remains completely untouched!
+    let .Some(ra_cow_after) = cow_copy.audio.ray_acoustics else { assert false; return }
+    assert ra_cow_after.view().rt60.mid == rt60_closed
+    assert ra_cow_after.view().probe_count == 1u64
+}
+
+test "audio_ray_acoustics_disabled_preserves_legacy_json_and_peau_v1_snapshot" {
+    let def_cfg = AudioPluginConfig.default()
+    let def_json = jencode_canonical(def_cfg.to_json())
+    assert !def_json.contains("rayAcoustics")
+
+    let st = AudioState.from_project(AudioProject.blank(), move def_cfg, 7u32) catch { _ => { assert false; return } }
+    assert st.ray_acoustics is .None
+    assert !jencode_canonical(st.status_json()).contains("rayAcoustics")
+
+    let snap = pe_plugin.PluginState.snapshot(st)
+    let corrupt = Vec.with_capacity<u8>(snap.len() + 1u64)
+    for i in 0u64..snap.len() { corrupt.push(snap[i]) }
+    corrupt.push(0xffu8)
+    let dst = AudioState.default()
+    assert (try pe_plugin.PluginState.restore(mut dst, corrupt.view_of())).is_err()
+}

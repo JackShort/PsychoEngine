@@ -1992,3 +1992,442 @@ pub fn ray_acoustics_digest(r: RayAcousticsResult) -> u64 {
     }
     h
 }
+
+// ============================================================================
+// Live World-Geometry Extraction, AcousticRayTracer & Persistent Probe State
+// ============================================================================
+
+/// Maps an authored `BarrierMaterial` (`loss_db`, `cutoff_hz`) onto a physical 3-band
+/// `AcousticMaterial` so live world barriers modulate absorption, high-frequency damping,
+/// and direct-path transmission consistently with geometric raytracing.
+@deterministic
+pub fn barrier_material_to_acoustic(mat: BarrierMaterial) -> AcousticMaterial {
+    let trans = pe_math.f32_clamp(pe_math.libm_pow_f32(10.0f32, -mat.loss_db * 0.1f32), 0.002f32, 0.95f32)
+    let damp_hi = pe_math.f32_clamp(1.0f32 - (mat.cutoff_hz - 200.0f32) / 16000.0f32, 0.0f32, 1.0f32)
+    let absorb_low = pe_math.f32_clamp(0.05f32 + 0.18f32 * damp_hi, 0.03f32, 0.85f32)
+    let absorb_mid = pe_math.f32_clamp(0.07f32 + 0.38f32 * damp_hi, 0.04f32, 0.90f32)
+    let absorb_high = pe_math.f32_clamp(0.09f32 + 0.62f32 * damp_hi, 0.05f32, 0.95f32)
+    let scattering = pe_math.f32_clamp(0.15f32 + 0.55f32 * damp_hi, 0.05f32, 0.90f32)
+    AcousticMaterial.custom(absorb_low, absorb_mid, absorb_high, scattering, trans)
+}
+
+@inline
+@overflow(wrap)
+priv fn ray_geom_mix_u32(acc: u64, v: u32) -> u64 {
+    let a = (acc ^ (v & 0xffu32).to_u64()) * 0x100000001b3u64
+    a = (a ^ ((v >> 8u32) & 0xffu32).to_u64()) * 0x100000001b3u64
+    a = (a ^ ((v >> 16u32) & 0xffu32).to_u64()) * 0x100000001b3u64
+    (a ^ ((v >> 24u32) & 0xffu32).to_u64()) * 0x100000001b3u64
+}
+
+@inline
+@overflow(wrap)
+priv fn ray_geom_mix_f32(acc: u64, x: f32) -> u64 {
+    ray_geom_mix_u32(acc, std.f32.to_bits(if x == 0.0f32 { 0.0f32 } else { x }))
+}
+
+priv fn add_octahedron_sphere(mut sc: AcousticScene, center: [f32; 3], radius: f32, mat_idx: u32, group_id: u32) {
+    let r = pe_math.f32_max(radius, 0.02f32)
+    let cx = center[0u64]; let cy = center[1u64]; let cz = center[2u64]
+    let px = [cx + r, cy, cz]; let nx = [cx - r, cy, cz]
+    let py = [cx, cy + r, cz]; let ny = [cx, cy - r, cz]
+    let pz = [cx, cy, cz + r]; let nz = [cx, cy, cz - r]
+    sc.add_triangle(py, pz, px, mat_idx, group_id)
+    sc.add_triangle(py, px, nz, mat_idx, group_id)
+    sc.add_triangle(py, nz, nx, mat_idx, group_id)
+    sc.add_triangle(py, nx, pz, mat_idx, group_id)
+    sc.add_triangle(ny, px, pz, mat_idx, group_id)
+    sc.add_triangle(ny, nz, px, mat_idx, group_id)
+    sc.add_triangle(ny, nx, nz, mat_idx, group_id)
+    sc.add_triangle(ny, pz, nx, mat_idx, group_id)
+}
+
+@overflow(wrap)
+priv fn add_world_shape_to_scene(
+    mut sc: AcousticScene,
+    shape: world.Shape,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+    mat_idx: u32,
+    group_id: u32,
+    hash_in: u64,
+) -> u64 {
+    let h = hash_in
+    let t = pe_math.Vec3.from_array(translation)
+    let q = pe_math.Quat.from_array(rotation).normalize_or_identity()
+    match shape {
+        .Box { half_extents } => {
+            sc.add_obb(AcousticObb { center: translation, half_extents, rotation, mat_idx, group_id })
+            h = ray_geom_mix_u32(h, 1u32)
+            for k in 0u64..3u64 { h = ray_geom_mix_f32(h, half_extents[k]) }
+        }
+        .Sphere { radius } => {
+            add_octahedron_sphere(mut sc, translation, radius, mat_idx, group_id)
+            h = ray_geom_mix_u32(h, 2u32)
+            h = ray_geom_mix_f32(h, radius)
+        }
+        .Capsule { radius, half_height } => {
+            let he: [f32; 3] = [radius, half_height + radius, radius]
+            sc.add_obb(AcousticObb { center: translation, half_extents: he, rotation, mat_idx, group_id })
+            h = ray_geom_mix_u32(h, 3u32)
+            h = ray_geom_mix_f32(h, radius)
+            h = ray_geom_mix_f32(h, half_height)
+        }
+        .Cylinder { radius, half_height, center, .. } => {
+            let c_world = t.add(q.mul_vec3(pe_math.Vec3.from_array(center))).to_array()
+            let he: [f32; 3] = [radius, half_height, radius]
+            sc.add_obb(AcousticObb { center: c_world, half_extents: he, rotation, mat_idx, group_id })
+            h = ray_geom_mix_u32(h, 4u32)
+            h = ray_geom_mix_f32(h, radius)
+            h = ray_geom_mix_f32(h, half_height)
+        }
+        .Cone { radius, half_height, center, .. } => {
+            let c_world = t.add(q.mul_vec3(pe_math.Vec3.from_array(center))).to_array()
+            let he: [f32; 3] = [radius, half_height, radius]
+            sc.add_obb(AcousticObb { center: c_world, half_extents: he, rotation, mat_idx, group_id })
+            h = ray_geom_mix_u32(h, 5u32)
+            h = ray_geom_mix_f32(h, radius)
+            h = ray_geom_mix_f32(h, half_height)
+        }
+        .Mesh { vertices, triangles } => {
+            let nv = vertices.len()
+            h = ray_geom_mix_u32(h, 6u32)
+            h = ray_geom_mix_u32(h, triangles.len().to_u32())
+            for ti in 0u64..triangles.len() {
+                let tri = triangles[ti]
+                let i0 = tri[0u64].to_u64()
+                let i1 = tri[1u64].to_u64()
+                let i2 = tri[2u64].to_u64()
+                if i0 < nv && i1 < nv && i2 < nv {
+                    let v0 = t.add(q.mul_vec3(pe_math.Vec3.from_array(vertices[i0]))).to_array()
+                    let v1 = t.add(q.mul_vec3(pe_math.Vec3.from_array(vertices[i1]))).to_array()
+                    let v2 = t.add(q.mul_vec3(pe_math.Vec3.from_array(vertices[i2]))).to_array()
+                    sc.add_triangle(v0, v1, v2, mat_idx, group_id)
+                }
+            }
+        }
+        .Convex { vertices, triangles } => {
+            let nv = vertices.len()
+            h = ray_geom_mix_u32(h, 7u32)
+            h = ray_geom_mix_u32(h, triangles.len().to_u32())
+            for ti in 0u64..triangles.len() {
+                let tri = triangles[ti]
+                let i0 = tri[0u64].to_u64()
+                let i1 = tri[1u64].to_u64()
+                let i2 = tri[2u64].to_u64()
+                if i0 < nv && i1 < nv && i2 < nv {
+                    let v0 = t.add(q.mul_vec3(pe_math.Vec3.from_array(vertices[i0]))).to_array()
+                    let v1 = t.add(q.mul_vec3(pe_math.Vec3.from_array(vertices[i1]))).to_array()
+                    let v2 = t.add(q.mul_vec3(pe_math.Vec3.from_array(vertices[i2]))).to_array()
+                    sc.add_triangle(v0, v1, v2, mat_idx, group_id)
+                }
+            }
+        }
+        .Compound { parts } => {
+            h = ray_geom_mix_u32(h, 8u32)
+            for pi in 0u64..parts.len() {
+                h = add_world_shape_to_scene(mut sc, parts[pi], translation, rotation, mat_idx, group_id, h)
+            }
+        }
+    }
+    h
+}
+
+/// Extracts an `AcousticScene` and deterministic geometry hash directly from live
+/// `world.Physics` + `world.Terrain` (respecting `enabled`, `sensor`, collision `mask`,
+/// authored `barriers`, and dynamic wall breaches / transforms!).
+@deterministic
+@overflow(wrap)
+pub fn AcousticScene.from_world_physics(
+    terrain: world.Terrain,
+    physics: world.Physics,
+    barriers: pe_codec.SortedMap<BarrierMaterial>,
+    listener_at: [f32; 3],
+    mask: u32,
+    hit_terrain: bool,
+) -> (AcousticScene, u64) {
+    let sc = AcousticScene.new()
+    let concrete_idx = sc.material_index(.Concrete)
+    let h = 0xcbf29ce484222325u64
+    let active_bodies = 0u32
+
+    for i in 0u64..physics.entries.len() {
+        let e = physics.entries[i].view()
+        let b = e.body.view()
+        if !b.enabled || b.sensor || ((b.layer & mask) == 0u32) { continue }
+        active_bodies += 1u32
+        let mat_idx = match barriers.get_view(e.id) {
+            .Some(bm) => sc.add_material(barrier_material_to_acoustic(bm))
+            .None => concrete_idx
+        }
+        let g = sc.alloc_group()
+        for k in 0u64..3u64 { h = ray_geom_mix_f32(h, e.pose.translation[k]) }
+        for k in 0u64..4u64 { h = ray_geom_mix_f32(h, e.pose.rotation[k]) }
+        h = add_world_shape_to_scene(mut sc, b.shape, e.pose.translation, e.pose.rotation, mat_idx, g, h)
+    }
+    h = ray_geom_mix_u32(h, active_bodies)
+
+    if hit_terrain && terrain.is_flat_plane() {
+        let g = sc.alloc_group()
+        let t_mat = match barriers.get_view("@terrain") {
+            .Some(bm) => sc.add_material(barrier_material_to_acoustic(bm))
+            .None => concrete_idx
+        }
+        let y = terrain.elevation
+        let lx = listener_at[0u64]
+        let lz = listener_at[2u64]
+        let half = 120.0f32
+        sc.add_quad(
+            [lx - half, y, lz - half],
+            [lx - half, y, lz + half],
+            [lx + half, y, lz + half],
+            [lx + half, y, lz - half],
+            t_mat,
+            g,
+        )
+        h = ray_geom_mix_f32(h, y)
+    }
+    (move sc, h)
+}
+
+/// Extracts an `AcousticScene` and deterministic geometry hash from a standalone `AudioScene`
+/// (with authored barrier materials and optional flat ground plane).
+@deterministic
+@overflow(wrap)
+pub fn AcousticScene.from_audio_scene_full(
+    src: AudioScene,
+    barriers: pe_codec.SortedMap<BarrierMaterial>,
+    listener_at: [f32; 3],
+    mask: u32,
+    hit_terrain: bool,
+) -> (AcousticScene, u64) {
+    if src.world_physics is .Some(wp) {
+        let wt = match src.world_terrain { .Some(t) => t, .None => world.Terrain.flat(0.0f32) }
+        return AcousticScene.from_world_physics(wt, wp, barriers, listener_at, mask, hit_terrain)
+    }
+    let sc = AcousticScene.new()
+    let concrete_idx = sc.material_index(.Concrete)
+    let h = 0xcbf29ce484222325u64
+    let active_cols = 0u32
+    for i in 0u64..src.colliders.len() {
+        let c = src.colliders[i]
+        if c.sensor || ((c.layer & mask) == 0u32) { continue }
+        active_cols += 1u32
+        let mat_idx = match barriers.get_view(c.id) {
+            .Some(bm) => sc.add_material(barrier_material_to_acoustic(bm))
+            .None => concrete_idx
+        }
+        let g = sc.alloc_group()
+        for k in 0u64..3u64 { h = ray_geom_mix_f32(h, c.center[k]) }
+        match c.shape {
+            .Box { half_extents } => {
+                sc.add_box(c.center, half_extents, mat_idx, g)
+                h = ray_geom_mix_u32(h, 1u32)
+                for k in 0u64..3u64 { h = ray_geom_mix_f32(h, half_extents[k]) }
+            }
+            .Sphere { radius } => {
+                add_octahedron_sphere(mut sc, c.center, radius, mat_idx, g)
+                h = ray_geom_mix_u32(h, 2u32)
+                h = ray_geom_mix_f32(h, radius)
+            }
+        }
+    }
+    h = ray_geom_mix_u32(h, active_cols)
+    if hit_terrain && src.weather.terrain_flat {
+        let g = sc.alloc_group()
+        let t_mat = match barriers.get_view("@terrain") {
+            .Some(bm) => sc.add_material(barrier_material_to_acoustic(bm))
+            .None => concrete_idx
+        }
+        let y = src.weather.terrain_elevation
+        let lx = listener_at[0u64]
+        let lz = listener_at[2u64]
+        let half = 120.0f32
+        sc.add_quad(
+            [lx - half, y, lz - half],
+            [lx - half, y, lz + half],
+            [lx + half, y, lz + half],
+            [lx + half, y, lz - half],
+            t_mat,
+            g,
+        )
+        h = ray_geom_mix_f32(h, y)
+    }
+    (move sc, h)
+}
+
+/// High-level dynamic geometric acoustic raytracer wrapping a freshly built `AcousticBvh`
+/// and `RayAcousticsConfig` for live simulation auto-RT60 & early-reflection probing.
+pub struct AcousticRayTracer {
+    pub config: RayAcousticsConfig
+    pub bvh: AcousticBvh
+    pub geom_hash: u64
+    pub active_triangles: u64
+}
+
+@deterministic
+pub fn AcousticRayTracer.from_world_physics(
+    config: RayAcousticsConfig,
+    terrain: world.Terrain,
+    physics: world.Physics,
+    barriers: pe_codec.SortedMap<BarrierMaterial>,
+    listener_at: [f32; 3],
+    mask: u32,
+    hit_terrain: bool,
+) -> AcousticRayTracer {
+    let (sc, geom_hash) = AcousticScene.from_world_physics(terrain, physics, barriers, listener_at, mask, hit_terrain)
+    let active_triangles = sc.active_triangle_count()
+    let bvh = sc.build_bvh()
+    AcousticRayTracer { config, bvh: move bvh, geom_hash, active_triangles }
+}
+
+@deterministic
+pub fn AcousticRayTracer.from_audio_scene(
+    config: RayAcousticsConfig,
+    src: AudioScene,
+    barriers: pe_codec.SortedMap<BarrierMaterial>,
+    listener_at: [f32; 3],
+    mask: u32,
+    hit_terrain: bool,
+) -> AcousticRayTracer {
+    let (sc, geom_hash) = AcousticScene.from_audio_scene_full(src, barriers, listener_at, mask, hit_terrain)
+    let active_triangles = sc.active_triangle_count()
+    let bvh = sc.build_bvh()
+    AcousticRayTracer { config, bvh: move bvh, geom_hash, active_triangles }
+}
+
+@deterministic
+pub fn AcousticRayTracer.probe(
+    tracer: AcousticRayTracer,
+    source_at: [f32; 3],
+    listener_at: [f32; 3],
+    seed: u32,
+    speed_of_sound: f32,
+) -> RayAcousticsResult {
+    let cfg = AcousticProbeConfig.default()
+    cfg.ray_count = tracer.config.rays
+    cfg.max_bounces = tracer.config.bounces
+    cfg.seed = seed
+    cfg.speed_of_sound = pe_math.f32_max(speed_of_sound, 50.0f32)
+    trace_acoustic_probe(tracer.bvh, source_at, listener_at, cfg)
+}
+
+/// CoW-friendly persistent ray-acoustics probe state stored inside `AudioState`
+/// (`Option<std.Cow<RayAcousticsProbeState>>`) so `SimState.clone()` stays O(1)
+/// with zero per-tick deep copies and snapshots persist live auto-RT60 + early taps cleanly.
+pub struct RayAcousticsProbeState {
+    pub last_probe_tick: u32
+    pub probe_count: u64
+    pub geom_hash: u64
+    pub active_triangles: u64
+    pub source_id: str
+    pub source_at: [f32; 3]
+    pub listener_at: [f32; 3]
+    pub direct_visible: bool
+    pub direct_distance: f32
+    pub direct_delay_s: f32
+    pub direct_dir: [f32; 3]
+    pub direct_gain: [f32; 3]
+    pub rt60: Rt60Estimate
+    pub early_taps: Vec<EarlyReflectionTap>
+    pub rays_traced: u32
+    pub total_bounces: u64
+}
+
+pub fn RayAcousticsProbeState.from_result(
+    tick: u32,
+    probe_count: u64,
+    geom_hash: u64,
+    active_triangles: u64,
+    source_id: str,
+    source_at: [f32; 3],
+    listener_at: [f32; 3],
+    move res: RayAcousticsResult,
+) -> RayAcousticsProbeState {
+    RayAcousticsProbeState {
+        last_probe_tick: tick,
+        probe_count,
+        geom_hash,
+        active_triangles,
+        source_id: source_id.clone(),
+        source_at,
+        listener_at,
+        direct_visible: res.direct_visible,
+        direct_distance: res.direct_distance,
+        direct_delay_s: res.direct_delay_s,
+        direct_dir: res.direct_dir,
+        direct_gain: res.direct_gain,
+        rt60: res.rt60,
+        early_taps: move res.early_taps,
+        rays_traced: res.rays_traced,
+        total_bounces: res.total_bounces,
+    }
+}
+
+pub fn RayAcousticsProbeState.clone_state(st: RayAcousticsProbeState) -> RayAcousticsProbeState {
+    let taps = Vec.with_capacity<EarlyReflectionTap>(st.early_taps.len())
+    for i in 0u64..st.early_taps.len() { taps.push(st.early_taps[i]) }
+    RayAcousticsProbeState {
+        last_probe_tick: st.last_probe_tick,
+        probe_count: st.probe_count,
+        geom_hash: st.geom_hash,
+        active_triangles: st.active_triangles,
+        source_id: st.source_id.clone(),
+        source_at: st.source_at,
+        listener_at: st.listener_at,
+        direct_visible: st.direct_visible,
+        direct_distance: st.direct_distance,
+        direct_delay_s: st.direct_delay_s,
+        direct_dir: st.direct_dir,
+        direct_gain: st.direct_gain,
+        rt60: st.rt60,
+        early_taps: move taps,
+        rays_traced: st.rays_traced,
+        total_bounces: st.total_bounces,
+    }
+}
+
+pub fn RayAcousticsProbeState.to_json(st: RayAcousticsProbeState) -> std.json.Value {
+    let r = JObj.new()
+    r.put("low", jf32(st.rt60.low))
+    r.put("mid", jf32(st.rt60.mid))
+    r.put("high", jf32(st.rt60.high))
+    r.put("earlyToLateRatio", jf32(st.rt60.early_to_late_ratio))
+    r.put("wetGain", jf32(st.rt60.wet_gain))
+    r.put("meanFreePath", jf32(st.rt60.mean_free_path))
+    r.put("escapeFraction", jf32(st.rt60.escape_fraction))
+
+    let taps = Vec.with_capacity<std.json.Value>(st.early_taps.len())
+    for i in 0u64..st.early_taps.len() {
+        let t = st.early_taps[i]
+        let to = JObj.new()
+        to.put("delayS", jf32(t.delay_s))
+        to.put("distance", jf32(t.distance))
+        to.put("dir", jvec3(t.dir))
+        to.put("gainLow", jf32(t.gain_low))
+        to.put("gainMid", jf32(t.gain_mid))
+        to.put("gainHigh", jf32(t.gain_high))
+        to.put("order", ju32(t.order))
+        to.put("groupId", ju32(t.group_id))
+        taps.push(to.build())
+    }
+
+    let o = JObj.new()
+    o.put("lastProbeTick", ju32(st.last_probe_tick))
+    o.put("probeCount", ju64(st.probe_count))
+    o.put("geomHash", ju64(st.geom_hash))
+    o.put("activeTriangles", ju64(st.active_triangles))
+    o.put("sourceId", jstr(st.source_id))
+    o.put("sourceAt", jvec3(st.source_at))
+    o.put("listenerAt", jvec3(st.listener_at))
+    o.put("directVisible", jbool(st.direct_visible))
+    o.put("directDistance", jf32(st.direct_distance))
+    o.put("directDelayS", jf32(st.direct_delay_s))
+    o.put("directDir", jvec3(st.direct_dir))
+    o.put("directGain", jvec3(st.direct_gain))
+    o.put("rt60", r.build())
+    o.put("earlyTaps", jlist(move taps))
+    o.put("raysTraced", ju32(st.rays_traced))
+    o.put("totalBounces", ju64(st.total_bounces))
+    o.build()
+}
