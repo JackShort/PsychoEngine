@@ -34,6 +34,7 @@ import json
 import math
 import struct
 import sys
+import tempfile
 import time
 import zlib
 from pathlib import Path
@@ -44,6 +45,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(BENCH_DIR))
 
 from common import (  # noqa: E402
+    DEFAULT_RUST_HOME,
     BenchContext,
     EngineClient,
     EngineConfig,
@@ -53,6 +55,7 @@ from common import (  # noqa: E402
     discover_node,
     execute_subsystem,
     make_default_engines,
+    program_file,
     render_markdown,
     safe_tempdir,
     sha256_json,
@@ -991,9 +994,12 @@ def render_plugin_scorecard(report: Dict[str, Any]) -> str:
 
 
 def _default_venom_home() -> Path:
-    if (REPO_ROOT / "target" / "release" / "engine").is_file():
+    if program_file(REPO_ROOT / "target" / "release" / "engine").is_file():
         return REPO_ROOT
-    return Path("/Users/aster/Documents/PsychoEngine")
+    fallback = Path("/Users/aster/Documents/PsychoEngine")
+    if program_file(fallback / "target" / "release" / "engine").is_file():
+        return fallback
+    return REPO_ROOT
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -1001,7 +1007,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Rust (origin/main) vs Venom (origin/venom) differential parity & perf audit for importers, modeler, and navigation plugins."
     )
-    parser.add_argument("--rust-home", type=Path, default=Path("/tmp/pe-rust-bench"), help="Rust baseline home directory")
+    parser.add_argument("--rust-home", type=Path, default=DEFAULT_RUST_HOME, help="Rust baseline home directory")
     parser.add_argument("--rust-engine", type=Path, default=None, help="Explicit Rust engine binary path")
     parser.add_argument("--venom-home", type=Path, default=v_default, help="Venom home directory")
     parser.add_argument("--venom-engine", type=Path, default=None, help="Explicit Venom engine binary path")
@@ -1009,7 +1015,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--quick", action="store_true", help="Reduced workload sizes")
     parser.add_argument("--only", type=str, default=None, help="Comma-separated filter (plugin or workload key)")
     parser.add_argument("--dry-run", action="store_true", help="Check prerequisites without running workloads")
-    parser.add_argument("--out", type=Path, default=Path("/tmp/bench-plugins-d3"), help="Output directory")
+    parser.add_argument("--out", type=Path, default=Path(tempfile.gettempdir()) / "bench-plugins-d3", help="Output directory")
     args = parser.parse_args(argv)
 
     engines = make_default_engines(
