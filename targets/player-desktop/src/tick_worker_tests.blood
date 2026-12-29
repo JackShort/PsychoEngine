@@ -181,3 +181,43 @@ test "desktop tick edits see accepted controls and do not run an early tick twic
         s.close_compiled_bridge()
     }
 }
+
+test "desktop tick pending queue preserves FIFO order across drains and compaction" {
+    let q = PendingQueue {}
+    assert q.is_empty() && q.len() == 0u64 && q.pop_front() is .None
+
+    // Interleave pushes and pops past the 32-item compaction watermark while
+    // keeping a live backlog so compaction shifts remaining items in FIFO order.
+    let next_push = 1u32
+    let next_pop = 1u32
+    for _ in 0u32..10u32 {
+        q.push(PendingInput { tick: next_push, stamp: next_push.to_u64() * 10u64 })
+        next_push += 1u32
+    }
+    for _ in 0u32..80u32 {
+        assert q.front().tick == next_pop
+        assert q.back().tick == next_push - 1u32
+        let .Some(got) = q.pop_front() else { assert false; return }
+        assert got.tick == next_pop && got.stamp == next_pop.to_u64() * 10u64
+        next_pop += 1u32
+        q.push(PendingInput { tick: next_push, stamp: next_push.to_u64() * 10u64 })
+        next_push += 1u32
+        assert q.len() == 10u64
+    }
+    // Compaction keeps the backing buffer bounded instead of growing linearly forever.
+    assert q.items.len() < 64u64
+    // Drain the tail to empty and verify full reset.
+    while !q.is_empty() {
+        let .Some(got) = q.pop_front() else { assert false; return }
+        assert got.tick == next_pop && got.stamp == next_pop.to_u64() * 10u64
+        next_pop += 1u32
+    }
+    assert next_pop == next_push && q.head == 0u64 && q.items.is_empty()
+
+    // Clear resets head and items cleanly.
+    q.push(PendingInput { tick: 5u32, stamp: 50u64 })
+    q.push(PendingInput { tick: 6u32, stamp: 60u64 })
+    let _ = q.pop_front()
+    q.clear()
+    assert q.is_empty() && q.len() == 0u64 && q.head == 0u64 && q.items.is_empty()
+}

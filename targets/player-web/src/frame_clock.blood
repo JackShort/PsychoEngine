@@ -67,6 +67,7 @@ priv fn WebFrameInput.plan(r: WebFrameInput, mut carry: f64) -> WebFramePlan {
     }
 }
 
+@derive(Copy)
 priv struct WebLookDelta {
     tick: u32
     delta: [f64; 2]
@@ -84,6 +85,7 @@ priv struct WebFrameClock {
     committed: [f64; 2]
     pending: [f64; 2]
     queued: Vec<WebLookDelta>
+    queued_head: u64 = 0u64
     // The primary camera, local split views and render targets each have
     // independent histories. A single camera cut is fresh once per tick.
     cuts: [Option<u32>; 3]
@@ -206,6 +208,7 @@ priv fn WebFrameClock.look(mut c: WebFrameClock, input_tick: u32, delta: [f64; 2
     if c.menu || c.plan.rate == 0.0 || c.ended || c.timeline {
         c.committed = [0.0, 0.0]
         c.queued.clear()
+        c.queued_head = 0u64
         return
     }
     let advanced = if c.tick > c.before { c.tick - c.before } else { 0u32 }
@@ -213,15 +216,24 @@ priv fn WebFrameClock.look(mut c: WebFrameClock, input_tick: u32, delta: [f64; 2
     if input_tick != 0u32 && (delta[0] != 0.0 || delta[1] != 0.0) {
         c.queued.push(WebLookDelta { tick: input_tick, delta })
     }
-    while !c.queued.is_empty() && c.queued[0u64].tick <= c.tick {
-        if c.queued[0u64].tick == c.tick { c.committed = c.queued[0u64].delta }
-        let _ = c.queued.remove(0u64) catch { _ => break }
+    while c.queued_head < c.queued.len() && c.queued[c.queued_head].tick <= c.tick {
+        if c.queued[c.queued_head].tick == c.tick { c.committed = c.queued[c.queued_head].delta }
+        c.queued_head += 1u64
+    }
+    if c.queued_head == c.queued.len() {
+        c.queued.clear()
+        c.queued_head = 0u64
+    } else if c.queued_head >= 32u64 && c.queued_head * 2u64 >= c.queued.len() {
+        let keep = c.queued.len() - c.queued_head
+        for i in 0u64..keep { c.queued[i] = c.queued[c.queued_head + i] }
+        c.queued.truncate(keep)
+        c.queued_head = 0u64
     }
     if !c.plan.pipeline && advanced == 1u32 { c.committed = delta }
     if advanced == 0u32 { c.pending = delta }
-    for q in c.queued {
-        c.pending[0] += q.delta[0]
-        c.pending[1] += q.delta[1]
+    for i in c.queued_head..c.queued.len() {
+        c.pending[0] += c.queued[i].delta[0]
+        c.pending[1] += c.queued[i].delta[1]
     }
 }
 
@@ -558,4 +570,57 @@ test "A fresh look pulse follows completed worker ticks without losing its previ
         if steps == 1u32 { assert preview == .Some([0.4, -0.4]) }
         if steps == 2u32 { assert preview is .None }
     }
+}
+
+test "WebFrameClock.look drains queued deltas in FIFO order across compaction and reset" {
+    let c = WebFrameClock.new()
+    c.plan.rate = 1.0
+    c.plan.pipeline = true
+    c.before = 0u32
+    c.tick = 0u32
+
+    // Enqueue a pipeline of 60 future look pulses (ticks 1..=60), advancing
+    // one tick at a time behind a 10-tick lookahead so the head advances past
+    // the 32-item compaction watermark while future ticks stay pending.
+    for t in 1u32..=10u32 {
+        c.look(t, [t.to_f64(), -(t.to_f64())])
+    }
+    c.look(0u32, [0.0, 0.0])
+    assert c.queued.len() == 10u64 && c.queued_head == 0u64
+    // Sum of 1..=10 == 55.
+    assert c.pending == [55.0, -55.0]
+
+    for cur in 1u32..=50u32 {
+        c.before = cur - 1u32
+        c.tick = cur
+        let future = cur + 10u32
+        c.look(future, [future.to_f64(), -(future.to_f64())])
+        // Exact FIFO match: committed equals the delta queued for `cur`.
+        assert c.committed == [cur.to_f64(), -(cur.to_f64())]
+        // Pending equals the sum of (cur+1)..=(cur+10).
+        let want = (10u32 * (2u32 * cur + 11u32) / 2u32).to_f64()
+        assert c.pending == [want, -want]
+    }
+    // Backing vec was compacted rather than growing unboundedly.
+    assert c.queued.len() < 64u64
+    // Advancing past all remaining queued ticks drains to empty and resets head.
+    c.before = 50u32
+    c.tick = 60u32
+    c.look(0u32, [0.0, 0.0])
+    assert c.committed == [60.0, -60.0]
+    assert c.pending == [0.0, 0.0]
+    assert c.queued.is_empty() && c.queued_head == 0u64
+
+    // Menu clears queued state and resets head cleanly.
+    c.tick = 60u32
+    c.before = 60u32
+    c.look(61u32, [1.5, -2.5])
+    c.look(62u32, [3.0, 4.0])
+    c.before = 60u32
+    c.tick = 61u32
+    c.look(0u32, [0.0, 0.0])
+    assert c.queued_head == 1u64
+    c.menu = true
+    c.look(63u32, [9.0, 9.0])
+    assert c.committed == [0.0, 0.0] && c.pending == [0.0, 0.0] && c.queued.is_empty() && c.queued_head == 0u64
 }
