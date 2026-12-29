@@ -455,6 +455,8 @@ U cardKind(wgpu::AdapterType type, const Adapter &adapter);
 int queryCardMemory(const Context &c, CardMemory *out);
 int dx12RemovedReason(const Context &c, U *outHr);
 int dx12RemoveDevice(const Context &c);
+int querySurfaceHdr(const Context &c, SurfaceHdr *out);
+int configureSurface(Context &c, const SurfaceCfg &cfg, std::string &error);
 std::filesystem::path cacheDirectory();
 bool atomicRename(const std::filesystem::path &from, const std::filesystem::path &to);
 U queryUpscalerFeatures(const Context &c);
@@ -477,6 +479,9 @@ bool buildNativeTlas(Context &c, TlasResource &tlas, U used,
 bool traceHardwareRays(Context &c, const TlasResource &tlas, const RtRayInput *rays, RtRayHit *hits,
                        U rayCount, std::string &error);
 } // namespace platform
+namespace upscaler_vendors {
+U queryVendorFeatures(const Context &c);
+} // namespace upscaler_vendors
 
 std::shared_ptr<Context> find(Q id);
 extern thread_local std::unique_ptr<Job> current;

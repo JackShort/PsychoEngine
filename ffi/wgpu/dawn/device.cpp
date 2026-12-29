@@ -574,6 +574,7 @@ void createContextBody(void *raw) {
     c->queue = c->device.GetQueue();
     const U upscalerFeats = platform::queryUpscalerFeatures(*c);
     c->info.features |= upscalerFeats ? upscalerFeats : 1024u; // portable Lanczos+RCAS spatial fallback
+    c->info.features |= upscaler_vendors::queryVendorFeatures(*c);
     auto id = nextId.fetch_add(1);
     Lock g(registry);
     devices.emplace(id, std::move(c));
@@ -681,6 +682,8 @@ int Context::configure(const SurfaceCfg &config) {
             cfg.alphaMode = CompositeAlphaMode::Auto;
         surface.Configure(&cfg);
         configured = true;
+        std::string hdrErr;
+        platform::configureSurface(*this, config, hdrErr);
     }
     format = selected;
     return configured ? 0 : fail("unable to configure screen");
@@ -762,6 +765,7 @@ PE_WGPU_EXPORT void pe_wgpu_context_destroy(Q id) {
     c->upscaleLinearSampler = nullptr;
     c->rtBlasAabbPipe = nullptr;
     c->rtTlasFoldPipe = nullptr;
+    c->nativeRt.reset();
     c->metalUpscalerQueue.reset();
     c->clockResult = nullptr;
     c->clock = nullptr;
@@ -846,6 +850,12 @@ PE_WGPU_EXPORT int pe_wgpu_context_surface_info(Q id, U, SurfaceHdr *out) {
                         : m == PresentMode::Immediate ? 2
                         : m == PresentMode::Mailbox   ? 4
                                                       : 8;
+    }
+    const U savedPresent = out->present;
+    SurfaceHdr nativeHdr{};
+    if (platform::querySurfaceHdr(*c, &nativeHdr) == 0) {
+        *out = nativeHdr;
+        out->present |= savedPresent;
     }
     return 0;
 }
