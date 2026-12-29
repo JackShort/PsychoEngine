@@ -60,12 +60,13 @@ out_bin="$ROOT/target/release/engine$exe"
 tmp_bin="$ROOT/target/release/engine.new$exe"
 rm -f "$tmp_bin"
 
-echo "==> [build] Building Pure-Venom CLI (targets/pe -> target/release/engine$exe, --release --fp-strict)..."
+echo "==> [build] Building Pure-Venom CLI (targets/pe -> target/release/engine$exe, --release --fp-strict --lto thin)..."
 (
   cd "$ROOT"
   "$VENOM_BIN" build pe.main \
     --release \
     --fp-strict \
+    --lto thin \
     --db "$DB_DIR" \
     -o "$tmp_bin"
 )
