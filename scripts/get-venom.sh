@@ -1,6 +1,7 @@
 #!/bin/sh
 # scripts/get-venom.sh: install the Venom named in scripts/venom.pin into ~/.blood/toolchains.
 # scripts/with-env and `pe` use it from then on. Other installed versions stay as they are.
+# A folder of that name with another compiler stays too: the script says so and fails.
 #
 #   scripts/get-venom.sh                          # fetches the sources from GitHub
 #   VENOM_SRC=~/Documents/venom scripts/get-venom.sh   # reads them from a checkout that has the commit
@@ -22,6 +23,10 @@ name=$(field name) pin=$(field library) want=$(field compiler)
 [ -n "$name" ] && [ -n "$pin" ] && [ -n "$want" ] || die 'scripts/venom.pin is incomplete'
 out=$HOME/.blood/toolchains/$name
 if [ -x "$out/venom$exe" ] && [ -d "$out/std-store" ]; then
+  # The name alone says nothing about what somebody put there.
+  has=$(tr -d '\r\n' < "$out/compiler" 2>/dev/null || true)
+  [ "$has" = "$want" ] || die "$out is another Venom: its compiler is ${has:-not named}, and scripts/venom.pin wants $want.
+Rename or delete that folder, then run scripts/get-venom.sh again to install the right one."
   echo "ok: $out is there already"
   exit 0
 fi
