@@ -1013,7 +1013,46 @@ priv fn pwe_texts_in(folder: str, ending: str) -> pe_codec.SortedMap<str> needs 
     out
 }
 
+// The current worker owns at most one successful in-memory cook. Each render
+// still gets a fresh manifest, its own readers, and the newly replayed game.
+pub struct PweSceneCook {
+    key: str
+    files: pe_codec.SortedMap<Vec<u8>>
+}
+
+priv fn pwe_cook_text(mut h: pe_codec.Blake3Hasher, text: str) {
+    h.update_u64_le(text.len())
+    h.update_str(text)
+}
+
+priv fn pwe_cook_table(mut h: pe_codec.Blake3Hasher, table: pe_codec.SortedMap<str>) {
+    h.update_u64_le(table.len())
+    let keys = table.keys_view()
+    let values = table.vals_view()
+    for i in 0u64..keys.len() {
+        pwe_cook_text(mut h, keys[i])
+        pwe_cook_text(mut h, values[i])
+    }
+}
+
+// Capture the exact inputs to the project reader, including the records
+// pinning the source bytes. Project paths and caller-provided revision tags
+// alone cannot identify an unsealed authoring scene.
+priv fn pwe_cook_source(texts: world.ProjectTexts) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    pwe_cook_text(mut h, texts.game)
+    pwe_cook_table(mut h, texts.scenes)
+    pwe_cook_table(mut h, texts.scripts)
+    pwe_cook_table(mut h, texts.assets)
+    pwe_cook_table(mut h, texts.material_functions)
+    pwe_cook_table(mut h, texts.materials)
+    pwe_cook_table(mut h, texts.material_instances)
+    pwe_cook_text(mut h, texts.ui)
+    h.finish_hex()
+}
+
 priv struct PweRawTexts {
+    cook_key: str
     game: str
     scene: str
     materials: pe_codec.SortedMap<str>
@@ -1036,17 +1075,19 @@ priv fn pwe_read_project_with_texts(root: str) -> (world.Reading, PweRawTexts) n
         if pwe_j_str(gv, "scene") is .Some(sn) && !sn.is_empty() { scene_name = sn }
     }
     let scene_txt = scenes.get_cloned(scene_name) ?? ""
-    let raw = PweRawTexts {
-        game: game.clone()
-        scene: scene_txt
-        materials: materials.clone_map()
-        instances: material_instances.clone_map()
-        functions: material_functions.clone_map()
-        assets: assets.clone_map()
-    }
-    let reading = world.read_project_playable(world.ProjectTexts {
+    let texts = world.ProjectTexts {
         game, scenes, scripts, assets, material_functions, materials, material_instances, ui
-    })
+    }
+    let raw = PweRawTexts {
+        cook_key: pwe_cook_source(texts)
+        game: texts.game.clone()
+        scene: scene_txt
+        materials: texts.materials.clone_map()
+        instances: texts.material_instances.clone_map()
+        functions: texts.material_functions.clone_map()
+        assets: texts.assets.clone_map()
+    }
+    let reading = world.read_project_playable(texts)
     (move reading, move raw)
 }
 
@@ -1818,9 +1859,9 @@ priv fn pwe_try_load_holding_bake(
     .Some((move kept, move uv_bytes))
 }
 
-priv fn pwe_apply_environment(mut proj: world.Project, cam_opt: Option<std.json.Value>) {
-    let .Some(co) = cam_opt else { return }
-    if !(co is .Object { .. }) { return }
+priv fn pwe_apply_environment(mut proj: world.Project, cam_opt: Option<std.json.Value>) -> bool {
+    let .Some(co) = cam_opt else { return false }
+    if !(co is .Object { .. }) { return false }
     let ov_sun = pwe_j_vec3_opt(co, "sun")
     let ov_str = pwe_j_f32(co, "strength", pwe_j_f32(co, "sunStrength", -1.0f32))
     let ov_exp = pwe_j_f32(co, "exposure", -1.0f32)
@@ -1830,6 +1871,7 @@ priv fn pwe_apply_environment(mut proj: world.Project, cam_opt: Option<std.json.
     if ov_str >= 0.0f32 { proj.game.environment.sun_strength = ov_str }
     if ov_exp > 0.0f32 { proj.game.environment.exposure = ov_exp }
     if ov_fog >= 0.0f32 { proj.game.environment.fog = ov_fog }
+    ov_sun is .Some(_) || ov_str >= 0.0f32 || ov_exp > 0.0f32 || ov_fog >= 0.0f32
 }
 
 priv fn pwe_project_camera(proj: world.Project) -> pe_render.OpeningCamera {
@@ -2789,6 +2831,10 @@ priv fn pwe_prepare_scene(
     let v1_seqs_opt = pwe_find_v1_sequences(raw_texts.game)
     let has_v1_seqs = !(v1_seqs_opt is .None)
 
+    // The replay drives the dynamic arcade separately. Only share cooked
+    // files while proj_stage itself still comes from the project texts.
+    if has_v1_seqs { raw_texts.cook_key = "" }
+    if proj.game.play is .Some(play) && play.levels is .Some(_) { raw_texts.cook_key = "" }
     let digest = ""
     let script_debug = PwDebugDraw.empty()
     let camera: Option<pe_render.OpeningCamera> = .None
@@ -2842,6 +2888,7 @@ priv fn pwe_prepare_scene(
                         radius: cue.radius
                         ..world.LightSpec.default()
                     })
+                    raw_texts.cook_key = ""
                     proj_stage.scene.entities.push(move le)
                 }
             }
@@ -2942,8 +2989,8 @@ priv fn pwe_prepare_scene(
     }
     let base_camera = camera
     camera = pwe_camera_override(proj, eff_cam, camera)?
-    pwe_apply_environment(mut proj, eff_cam)
-    pwe_apply_environment(mut proj_stage, eff_cam)
+    let _ = pwe_apply_environment(mut proj, eff_cam)
+    if pwe_apply_environment(mut proj_stage, eff_cam) { raw_texts.cook_key = "" }
 
     // A traced sample owns this copy of the game. Apply the layer to both
     // pose tables before the vertices and lamps are gathered, never to the run.
@@ -3518,7 +3565,21 @@ fn preview_scene_manifest(
     root: str, proj: world.Project, stream_root: Option<str>, library: world.MaterialLibrary = world.MaterialLibrary {},
     candidate: Option<str> = .None,
 ) -> Result<art.PackManifest, str> needs { std.sys.Fs } {
-    if stream_root is .Some(folder) { return stream_pack_manifest(folder) }
+    let unused: Option<PweSceneCook> = .None
+    pwe_cook_manifest(root, proj, stream_root, library, candidate, "", mut unused)
+}
+
+priv fn pwe_cook_manifest(
+    root: str, proj: world.Project, stream_root: Option<str>, library: world.MaterialLibrary,
+    candidate: Option<str>, source_key: str, mut held: Option<PweSceneCook>,
+) -> Result<art.PackManifest, str> needs { std.sys.Fs } {
+    if stream_root is .Some(folder) {
+        held = .None
+        return stream_pack_manifest(folder)
+    }
+    let reusable = !source_key.is_empty() && candidate is .None
+    let input = pe_codec.Blake3Hasher.new()
+    input.update_str(source_key)
     let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
     for name in art.scene_assets(proj) {
         if proj.assets.get_view(name) is .Some(a) {
@@ -3526,15 +3587,39 @@ fn preview_scene_manifest(
                 let bytes = std.sys.Fs.read(file) catch { _ => return .Err("cannot read candidate lighting") }
                 let _ = sources.insert(name.clone(), .Ok(move bytes))
             } else {
-                let _ = sources.insert(name.clone(), asset_bytes(root, a))
+                // Recheck bytes and pins on every request, even for a hit.
+                // An exchange record pins the original, so include its
+                // derived model in the identity as well.
+                let data = asset_bytes(root, a)
+                if data is .Ok(bytes) {
+                    if reusable && pe_plugin.model_exchange_format(a.format) {
+                        input.update_u64_le(bytes.len())
+                        input.update(bytes.view_of())
+                    }
+                } else { reusable = false }
+                let _ = sources.insert(name.clone(), move data)
             }
         }
     }
+    let key = if reusable { input.finish_hex() } else { "" }
+    if reusable && held is .Some(ready) && ready.key == key {
+        return .Ok(art.PackManifest.of_files(ready.files.clone_map()))
+    }
+    held = .None
     let patch = art.scene_cell_patch(proj)
     let art.CookedScene { files, faults, .. } = art.cook_player_scene(proj, sources, pe_stock.DesktopPluginSet.static_water(proj), patch, .None, library) catch {
         why => return .Err("scene cook failed: ${why}")
     }
     if !faults.is_empty() { return .Err("scene cook failed at ${faults[0u64].path}: ${faults[0u64].message}") }
+    if reusable {
+        // The immutable map shares its file buffers via copy-on-write. Cap
+        // retention separately from the cook and draw budgets.
+        let size = 0u64
+        for file in files.vals_view() { size = size.saturating_add(file.len()) }
+        if size <= 1073741824u64 {
+            held = .Some(PweSceneCook { key, files: files.clone_map() })
+        }
+    }
     .Ok(art.PackManifest.of_files(move files))
 }
 
@@ -3576,6 +3661,7 @@ priv fn pwe_render_stage_views_once(
     passes: [str],
     warm_key: Option<str>,
     mut warm_out: Vec<PweWarmStage>,
+    mut held: Option<PweSceneCook>,
 ) -> Result<PweStageRenderOut, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     if !b.has_wgpu_native || b.wgpu_ctx == 0u64 { return .Err("there is no graphics card to draw with") }
     if views.is_empty() { return .Err("capture requires at least one view") }
@@ -3605,12 +3691,13 @@ priv fn pwe_render_stage_views_once(
     let lib = world.MaterialLibrary.from_texts(prep.raw_texts.functions, prep.raw_texts.materials, prep.raw_texts.instances, mut lib_issues)
     let manifest = match prep.scenery_root {
         .Some(root) => {
+            held = .None
             let raw = std.sys.Fs.read("${root}/manifest.json") catch { _ => return .Err("Could not open the scene manifest") }
             let m = art.PackManifest.read(root, raw.view_of()) catch { e => return .Err("Invalid scene manifest: ${e}") }
             if !m.has("scenery.json") || !m.has("world.json") { return .Err("Missing scene catalogue or world data") }
             move m
         }
-        .None => preview_scene_manifest(prep.project_root, proj, prep.stream_root, lib, candidate_path)?
+        .None => pwe_cook_manifest(prep.project_root, proj, prep.stream_root, lib, candidate_path, prep.raw_texts.cook_key, mut held)?
     }
     let read = world.Reading { project: proj.clone_project(), issues: Vec.new<world.Issue>(), library: move lib }
     let pack = pe_stage.ScenePack.of(move read, manifest, "", b.texture_format())?
@@ -3980,7 +4067,7 @@ priv fn pwe_render_stage_views_with_retry(
             s.backend = NativeGpuBackend.open_headless(prep.picture.lens.width, prep.picture.lens.height, pretend)
         }
         let warm_slot = Vec.new<PweWarmStage>()
-        let res = pwe_render_stage_views_once(mut s.backend, mut s.fluid_lead, prep, views, still, passes, warm_key.clone(), mut warm_slot)
+        let res = pwe_render_stage_views_once(mut s.backend, mut s.fluid_lead, prep, views, still, passes, warm_key.clone(), mut warm_slot, mut s.held_cook)
         let losses_now = pe.ffi.wgpu.WgpuRaw.broken_off_total()
         if wr.completed_whole(losses_now, false) {
             if !warm_slot.is_empty() {
@@ -6155,7 +6242,8 @@ fn bake_game_views(
     }
     let lead = PweFluidLead {}
     let unused_warm = Vec.new<PweWarmStage>()
-    let rendered = pwe_render_stage_views_once(mut card, mut lead, prepared, views.view_of(), StillOptions {}, [], .None, mut unused_warm)?
+    let unused_cook: Option<PweSceneCook> = .None
+    let rendered = pwe_render_stage_views_once(mut card, mut lead, prepared, views.view_of(), StillOptions {}, [], .None, mut unused_warm, mut unused_cook)?
     while !unused_warm.is_empty() {
         if (try unused_warm.pop()) is .Ok(st) { st.release(card.wgpu_ctx) } else { break }
     }
