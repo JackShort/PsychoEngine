@@ -497,6 +497,8 @@ pub struct PlayerUi {
     pub quad_count: u64
     /// Shared menu runtime for compiled Venom and portable packages.
     pub script_rt: pe_menu.UiScriptRuntime
+    /// Portable UI ownership observed at the last device handoff.
+    device_mode: world.UiInput = world.UiInput {}
     /// Authored presentation settings from `interface.pui` `config.presentation`.
     pub presentation: std.json.Value
 }
@@ -552,7 +554,28 @@ pub fn PlayerUi.new(project: world.Project) -> PlayerUi {
     }
 }
 
-pub fn PlayerUi.is_menu_open(ui: PlayerUi) -> bool { ui.menu != "none" }
+pub fn PlayerUi.is_menu_open(ui: PlayerUi) -> bool {
+    ui.menu != "none" || (ui.script_rt.active &&
+        (ui.device_mode.modal || ui.device_mode.editing || ui.rebinding is .Some(_)))
+}
+
+fn PlayerUi.input_mode(ui: PlayerUi) -> world.UiInput {
+    world.UiInput { modal: ui.surface.tree.modal is .Some(_), editing: !ui.focused_editable().is_empty() }
+}
+
+/// A modal or text editor takes the devices without pausing the simulation.
+/// Release capture as soon as its tree is committed, before the next event.
+fn PlayerUi.sync_input(
+    mut ui: PlayerUi, mut devices: DeviceInput, mut hold: MouseHold, window: u64,
+) needs { pe.ffi.sdl3.Sdl3Raw } {
+    let mode = if ui.script_rt.active { ui.input_mode() } else { world.UiInput {} }
+    if mode.entered_modal(ui.device_mode) { devices.stop_rumble() }
+    if mode.reset_needed(ui.device_mode) {
+        devices.let_go()
+        let _ = hold.sync(window, false)
+    }
+    ui.device_mode = mode
+}
 
 pub fn PlayerUi.open_pause(mut ui: PlayerUi) {
     ui.menu = "pause"
@@ -760,7 +783,7 @@ fn PlayerUi.reply_to_input(
     let cmds = ui.finish_event(game_model, result)
     // Never swallow a release for a press that reached gameplay.
     if interface.j_get_str(ev, "type") != .Some("pointerdown") { return (false, move cmds) }
-    let mode = world.UiInput { modal: ui.surface.tree.modal is .Some(_), editing: !ui.focused_editable().is_empty() }
+    let mode = ui.input_mode()
     let device = interface.j_get_str(ev, "device") ?? ""
     let blocked = mode.button(true, true, "pointerdown", device, consumed) is .None
     (blocked, move cmds)
@@ -1796,6 +1819,10 @@ pub fn PlaySession.is_running(s: PlaySession) -> bool {
 
 pub fn PlaySession.is_playing(s: PlaySession) -> bool {
     s.opening.is_empty() && s.is_running() && !s.paused && (s.mode == "playing" || s.mode == "replay")
+}
+
+fn PlaySession.game_input(s: PlaySession) -> bool {
+    s.is_playing() && !s.ui.is_menu_open()
 }
 
 pub fn PlaySession.tick(s: PlaySession) -> u32 {
@@ -3816,7 +3843,7 @@ needs {
             }
             if session.ui.script_rt.active && session.ui.listen_key(mut devices,ev) {continue}
             if session.ui.script_rt.active && is_leave_key(ev) && session.escape_capture(window.id,mut devices,mut hold,now) { continue }
-            let game_owns = session.is_playing() && session.mode!="replay" && devices.is_bound(ev)
+            let game_owns = session.game_input() && session.mode!="replay" && devices.is_bound(ev)
             if !game_owns && window.takes(ev, now) { continue }
             if session.ui.script_rt.active {
                 let model_now = build_ui_game_model(mut session,closing,window,mode_keeper,devices,hold)
@@ -3833,15 +3860,17 @@ needs {
                         if end_opt is .Some(d) {
                             let packet = script_event("pointerup", event_flags(ev), .Some(d))
                             let cmds = session.route_ui(packet, model_now)
+                            session.ui.sync_input(mut devices, mut hold, window.id)
                             for ci in 0u64..cmds.len() {
                                 dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut shown.pools, now)
                             }
                             continue
                         }
-                    } else if ev.kind == pe.ffi.sdl3.EV_MOUSE_MOTION && hold.locked && session.is_playing() {
+                    } else if ev.kind == pe.ffi.sdl3.EV_MOUSE_MOTION && hold.locked && session.game_input() {
                         if hold.drag_by(ev.dx * k, ev.dy * k) is .Some(d) {
                             let packet = script_event("pointermove", d.mods, .Some(d))
                             let cmds = session.route_ui(packet, model_now)
+                            session.ui.sync_input(mut devices, mut hold, window.id)
                             for ci in 0u64..cmds.len() {
                                 dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut shown.pools, now)
                             }
@@ -3853,6 +3882,7 @@ needs {
                 let (consumed,ui_ev) = session.ui.script_input(ev,window.seen,game_owns,hold.locked)
                 if ui_ev is .Some(ue) {
                     let (blocked, cmds) = session.route_ui_input(ue, model_now)
+                    session.ui.sync_input(mut devices, mut hold, window.id)
                     if blocked { consumed = true }
                     for ci in 0u64..cmds.len() {
                         dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut shown.pools, now)
@@ -3874,7 +3904,7 @@ needs {
                 if apply_ui_actions(ui_acts.view_of(), mut session, mut devices, mut speaker, now) { running = false }
                 if ui_took { continue }
             }
-            devices.hear(ev, window.seen, session.is_playing(), hold.locked)
+            devices.hear(ev, window.seen, session.game_input(), hold.locked)
         }
 
         if closing.due(now) || !running { break }
@@ -3903,6 +3933,7 @@ needs {
             act_ev.push("node", interface.j_str(pid))
             let model_now = build_ui_game_model(mut session,closing,window,mode_keeper,devices,hold)
             let cmds = session.route_ui(act_ev.finish(), model_now)
+            session.ui.sync_input(mut devices, mut hold, window.id)
             for ci in 0u64..cmds.len() {
                 dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut shown.pools, now)
             }
@@ -3954,11 +3985,12 @@ needs {
         }
         speaker.tend(now)
         session.ui.sync_ime(window.id)
+        session.ui.sync_input(mut devices, mut hold, window.id)
 
         // 7. Gamepad polling (skipped in favor of script-owned pads when --script is active).
         let script_owns_pads = match script_opt { .Some(sc) => sc.pads_overridden, .None => false }
         if !scripted {
-            let news = devices.read_pads(!session.is_playing())
+            let news = devices.read_pads(!session.game_input())
             if news.lost {
                 if session.ui.script_rt.active {
                     if session.mode == "playing" {
@@ -3978,6 +4010,7 @@ needs {
                     let model = build_ui_game_model(mut session,closing,window,mode_keeper,devices,hold)
                     let event = interface.j_obj_kv([("type",interface.j_str("gamepad")),("key",interface.j_str(key)),("source",interface.j_str("device"))])
                     let cmds = session.route_ui(event,model)
+                    session.ui.sync_input(mut devices, mut hold, window.id)
                     for cmd in cmds {
                         dispatch_desktop_command(cmd,mut session,mut closing,mut window,mut devices,mut speaker,mut hold,mut shown.pools,now)
                     }
@@ -3997,7 +4030,7 @@ needs {
                 if devices.focused && any_pad_held(sc.scripted_pads.view_of()) {
                     screen.used(now, true)
                 }
-                let news = devices.take_pads(sc.scripted_pads.view_of(), !session.is_playing())
+                let news = devices.take_pads(sc.scripted_pads.view_of(), !session.game_input())
                 if news.lost && session.mode == "playing" {
                     devices.menu.clear()
                     session.mode = "paused"
@@ -4022,7 +4055,7 @@ needs {
             } else { let _ = session.pause(mut devices) }
         }
         let win_hidden_eff = match script_opt { .Some(sc) => sc.hidden, .None => window.is_hidden() }
-        let has_mouse = session.is_playing() && devices.focused && !win_hidden_eff && window.modes.pending() is .None
+        let has_mouse = session.game_input() && devices.focused && !win_hidden_eff && window.modes.pending() is .None
         if hold.sync(window.id, has_mouse) is .Some(why) { std.sys.Stdio.eprintln("player-desktop: ${why}") }
         if !session.ui.script_rt.active && session.paused != pause_told {
             pause_told = session.paused
@@ -4139,6 +4172,7 @@ needs {
             }
             match updated {
                 .Ok(view_cmds) => {
+                    session.ui.sync_input(mut devices, mut hold, window.id)
                     for ci in 0u64..view_cmds.len() {
                         dispatch_desktop_command(view_cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut shown.pools, now)
                     }

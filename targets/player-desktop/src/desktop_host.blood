@@ -390,7 +390,7 @@ pub fn dispatch_desktop_command(
         if drag is .Err(why) {
             session.ui.notice = why.clone()
         } else if drag is .Ok(.Some((button,cancel))) {
-            if session.is_playing() {
+            if session.game_input() {
                 let _ = hold.apply_mode(window.id, hold.drag(button,cancel))
             }
         } else if parsed is .Some(m) {
@@ -1284,7 +1284,7 @@ pub fn step_desktop_script(
                 continue
             }
             devices.using_pad = false
-            if session.is_playing() && devices.input.is_bound(code,mods) {
+            if session.game_input() && devices.input.is_bound(code,mods) {
                 if !repeated { devices.key_press(code,mods,now_ns) }
             } else {
                 let key = script_event("key",mods)
@@ -1294,6 +1294,7 @@ pub fn step_desktop_script(
                     key = interface.j_set(key,"text",interface.j_str(text))
                 }
                 let cmds = session.route_ui(key,game_model)
+                session.ui.sync_input(mut devices, mut hold, window.id)
                 for ci in 0u64..cmds.len() {
                     dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut pools, now_ns)
                 }
@@ -1305,9 +1306,10 @@ pub fn step_desktop_script(
             screen.used(now_ns,false)
             if p.kind=="pointerdown" && p.device=="mouse" && session.ui.script_rt.active
                 && session.ui.listen_button(mut devices,p.button,mods) { continue }
-            let playing = session.is_playing()
+            let playing = session.game_input()
             if script.pointer(p,mut devices,mut hold,playing,mods,now_ns) is .Some(event) {
                 let (blocked,cmds) = session.route_ui_input(event,game_model)
+                session.ui.sync_input(mut devices, mut hold, window.id)
                 if !blocked && playing { devices.accept_pointer(p,mods,now_ns) }
                 for ci in 0u64..cmds.len() {
                     dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut pools, now_ns)
@@ -1335,7 +1337,7 @@ pub fn step_desktop_script(
             if devices.focused && any_pad_held(list.view_of()) {
                 screen.used(now_ns, true)
             }
-            let news = devices.take_pads(list.view_of(), !session.is_playing())
+            let news = devices.take_pads(list.view_of(), !session.game_input())
             if news.lost && session.mode == "playing" {
                 devices.menu.clear()
                 session.mode = "paused"
@@ -1350,6 +1352,7 @@ pub fn step_desktop_script(
                 for key in news.keys {
                     let event = interface.j_obj_kv([("type",interface.j_str("gamepad")),("key",interface.j_str(key)),("source",interface.j_str("device"))])
                     let cmds = session.route_ui(event,game_model)
+                    session.ui.sync_input(mut devices, mut hold, window.id)
                     for cmd in cmds {
                         dispatch_desktop_command(cmd,mut session,mut closing,mut window,mut devices,mut speaker,mut hold,mut pools,now_ns)
                     }
