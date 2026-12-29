@@ -17,6 +17,15 @@ import tempfile
 ROOT = Path(__file__).resolve().parent
 
 
+def become(program, args):
+    """Run `program` in place of this one."""
+    if os.name == "nt":
+        # An exec on Windows ends this process at once, and the compiler would go on
+        # before the program has written anything.
+        raise SystemExit(subprocess.call([program, *args]))
+    os.execvp(program, [program, *args])
+
+
 def checked_once(text, old, new):
     if text.count(old) != 1:
         raise ValueError(f"unexpected Venom WebAssembly ABI for {old}")
@@ -67,7 +76,7 @@ def lock_runtime(ir):
     threads_ll = ROOT / "threads.ll"
     if not threads_ll.is_file():
         threads_ll = ROOT / "wasm_threads.ll"
-    return ir + "\n" + threads_ll.read_text()
+    return ir + "\n" + threads_ll.read_text(encoding="utf-8")
 
 
 def scoped_batches(ir):
@@ -161,13 +170,22 @@ declare hidden {kind} @{decl}({args})
 def compile_clang(args):
     cc = os.environ["PE_THREAD_CC"]
     if "-c" not in args or "--" not in args or not args[-1].endswith(".ll"):
-        os.execvp(cc, [cc, *args])
+        become(cc, args)
     source = Path(args[-1])
     opts = ["-matomics", "-mbulk-memory", "-mmutable-globals", *args]
-    original = source.read_text()
+    original = source.read_text(encoding="utf-8")
     updated = lower(original)
     if updated == original:
-        os.execvp(cc, [cc, *opts])
+        become(cc, opts)
+    if os.name == "nt":
+        # A temporary file that is open here cannot be read there by every program.
+        number, name = tempfile.mkstemp(suffix=".ll", dir=source.parent)
+        try:
+            with open(number, "wb") as f:
+                f.write(updated.encode())
+            return subprocess.call([cc, *opts[:-1], name])
+        finally:
+            os.unlink(name)
     with tempfile.NamedTemporaryFile(suffix=".ll", dir=source.parent) as f:
         f.write(updated.encode())
         f.flush()
@@ -177,14 +195,14 @@ def compile_clang(args):
 def link(args):
     ld = os.environ["PE_THREAD_LD"]
     if "--no-entry" not in args:
-        os.execvp(ld, [ld, *args])
+        become(ld, args)
     args = [a + ",+atomics" if a.startswith("--mllvm=-mattr=") else a for a in args]
-    os.execvp(ld, [ld, *args, "--shared-memory", "--max-memory=4294967296",
-                   "--import-memory", "--export=__stack_pointer",
-                   "--export=pe_thread_control", "--export=pe_thread_lane",
-                   "--export=pe_prepare_help", "--export=pe_prepare_stopped",
-                   "--export=__wasm_init_tls", "--export=__tls_base",
-                   "--export=__tls_size", "--export=__tls_align"])
+    become(ld, [*args, "--shared-memory", "--max-memory=4294967296",
+                "--import-memory", "--export=__stack_pointer",
+                "--export=pe_thread_control", "--export=pe_thread_lane",
+                "--export=pe_prepare_help", "--export=pe_prepare_stopped",
+                "--export=__wasm_init_tls", "--export=__tls_base",
+                "--export=__tls_size", "--export=__tls_align"])
 
 
 if __name__ == "__main__":

@@ -329,9 +329,10 @@ function buildFixture(tmpDir, optArgs, outName) {
   }
   const outPath = path.join(tmpDir, outName)
   execFileSync(
-    path.join(ROOT, 'scripts/with-env'),
+    // Windows starts no scripts by themselves.
+    'sh',
     [
-      'sh', '-c',
+      path.join(ROOT, 'scripts/with-env'), 'sh', '-c',
       `exec python3 -B "$1" --custom-threads "$2" "$VENOM_BIN" build a5c2test ` +
       `--emit cdylib --target wasm32-unknown-unknown ${optArgs} --fp-strict --db "$2" -o "$3"`,
       '--',

@@ -8,14 +8,27 @@ import tempfile
 
 import release_env
 
+if os.name == "nt":
+    import windows_build
+    from windows_build import temporary_directory
+else:
+    temporary_directory = tempfile.TemporaryDirectory
+
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def run(command, cwd):
+    if os.name != "nt":
+        subprocess.run(command, check=True, cwd=cwd, stdin=subprocess.DEVNULL)
+    elif code := windows_build.run(command, cwd):
+        raise subprocess.CalledProcessError(code, command)
 
 
 def build(root, compiler, destination):
     # Never inherit linked-game sources, the player's shared memory import
     # or its atomics flags. This module also runs before player startup.
-    with tempfile.TemporaryDirectory(prefix="pe-transfer-") as tmp:
+    with temporary_directory(prefix="pe-transfer-") as tmp:
         stage = Path(tmp)
         (stage / "workspace.blood").write_text(
             'Workspace { members: ["pkg/*","packages/*","targets/*"] }\n')
@@ -23,10 +36,9 @@ def build(root, compiler, destination):
             shutil.copytree(root / path, stage / path)
         shutil.copytree(root / "tools/transfer", stage / "targets/transfer")
         wasm = stage / "transfer.wasm"
-        subprocess.run([compiler, "build", "transfer", "--emit", "cdylib", "--target",
-                        "wasm32-unknown-unknown", "--opt", "3", "--lto", "thin",
-                        "--fp-strict", "--db", str(stage / "db"), "-o", str(wasm)],
-                       check=True, cwd=stage, stdin=subprocess.DEVNULL)
+        run([compiler, "build", "transfer", "--emit", "cdylib", "--target",
+             "wasm32-unknown-unknown", "--opt", "3", "--lto", "thin",
+             "--fp-strict", "--db", str(stage / "db"), "-o", str(wasm)], stage)
         release_env.verify(wasm)
         release_env.for_game(wasm)
         if wasm.stat().st_size > 1_048_576:

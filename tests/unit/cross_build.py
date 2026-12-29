@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import struct
 import subprocess
 import time
@@ -314,7 +315,6 @@ def inspect_binary(name, path):
 
 
 
-@unittest.skipUnless(os.name == "posix", "the Wasm build runs from a POSIX shell")
 class WasmCheckout(unittest.TestCase):
     """A shared compiler database uses the earliest checkout that still exists."""
 
@@ -360,16 +360,25 @@ def build_reader(root, compiler, destination):
     assert destination.name == "transfer.wasm"
     destination.write_text("reader-" + sys.argv[1])
 transfer.build = build_reader
-signal.signal(signal.SIGTERM, wasm_stage.interrupt)
+signal.signal(getattr(signal, "SIGBREAK", signal.SIGTERM), wasm_stage.interrupt)
 project = Path.cwd()
 with wasm_stage.build(project, project / "db", project / sys.argv[1], False,
                       [sys.executable, str(project / "compiler.py"), sys.argv[1]]) as f:
     assert f.read().decode() == sys.argv[1]
 """
         child = subprocess.Popen([sys.executable, "-B", "-c", command, name], cwd=self.base,
-                                 env={**os.environ, "PYTHONPATH": str(Path(wasm_stage.__file__).parent)})
+                                 env={**os.environ, "PYTHONPATH": str(Path(wasm_stage.__file__).parent)},
+                                 creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         self.addCleanup(self.stop, child)
         return child
+
+    @staticmethod
+    def interrupt(child):
+        # Windows ends a program without a word on terminate(). Ctrl+Break is what it can answer.
+        if os.name == "nt":
+            child.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            child.terminate()
 
     @staticmethod
     def stop(child):
@@ -401,6 +410,10 @@ with wasm_stage.build(project, project / "db", project / sys.argv[1], False,
             raise InterruptedError
 
         env = {"PE_LINK_GAME": "fixture", "BLOOD_CC": "clang", "BLOOD_WASM_LD": "wasm-ld"}
+        if os.name == "nt":
+            launcher = mock.patch("windows_build.adapter", lambda folder, name, clang: folder / (name + ".exe"))
+            launcher.start()
+            self.addCleanup(launcher.stop)
         with mock.patch.dict(os.environ, env), mock.patch("link_game.configured"), \
                 mock.patch("transfer.build"), \
                 mock.patch.object(wasm_stage, "run", compiler), self.assertRaises(InterruptedError):
@@ -433,12 +446,29 @@ with wasm_stage.build(project, project / "db", project / sys.argv[1], False,
         decoder.write_text("previous reader")
         first = self.launch("first")
         stage = self.running_stage()
-        first.terminate()
+        self.interrupt(first)
         self.assertNotEqual(first.wait(timeout=15), 0)
         self.assertFalse(stage.exists())
         self.assertEqual(previous.read_text(), "previous")
         self.assertEqual(decoder.read_text(), "previous reader")
         self.assertEqual(self.launch("second").wait(timeout=15), 0)
+
+    @unittest.skipUnless(os.name == "nt", "Unix lets a build clean up when it is asked to end")
+    def test_killed_build_takes_its_compiler_along_and_leaves_no_old_sources(self):
+        first = self.launch("first")
+        stage = self.running_stage()
+        first.kill()
+        first.wait(timeout=15)
+        # A compiler that lived on would see this file and write the player.
+        (self.base / "db/proceed").touch()
+        time.sleep(.5)
+        self.assertTrue(stage.is_dir())
+        self.assertFalse(list(self.base.glob(".player-web.*/player_bg.wasm")))
+        self.assertFalse((self.base / "first/player_bg.wasm").exists())
+        self.assertEqual(self.launch("second").wait(timeout=15), 0)
+        self.assertFalse(stage.exists())
+        self.assertFalse(list(self.base.glob(".player-web.*")))
+        self.assertEqual((self.base / "second/player_bg.wasm").read_text(), "second")
 
 
 if __name__ == "__main__":

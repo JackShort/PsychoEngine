@@ -8,6 +8,12 @@ import subprocess
 import sys
 import tempfile
 
+if os.name == "nt":
+    import windows_build
+    from windows_build import temporary_directory
+else:
+    temporary_directory = tempfile.TemporaryDirectory
+
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ("pe-math pe-codec pe-gpu-abi pe-play pe-linked pe-menu pe-plugin pe-walk test-plugin unwrap "
@@ -25,10 +31,10 @@ def prepare(root, stage):
         shutil.copytree(root / path, stage / path, symlinks=True)
 
 
-def run(command, cwd):
+def wait(command, cwd):
     child = subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL, start_new_session=True)
     try:
-        code = child.wait()
+        return child.wait()
     except BaseException:
         if child.poll() is None:
             os.killpg(child.pid, signal.SIGTERM)
@@ -38,6 +44,10 @@ def run(command, cwd):
                 os.killpg(child.pid, signal.SIGKILL)
                 child.wait()
         raise
+
+
+def run(command, cwd):
+    code = windows_build.run(command, cwd) if os.name == "nt" else wait(command, cwd)
     if code:
         raise SystemExit(code if code > 0 else 128 - code)
 
@@ -48,7 +58,9 @@ def configure_threads(root, stage, database):
     # only the platform support or its compiler ABI guard has changed.
     import hashlib
     version = hashlib.sha256()
-    for suffix, name in ((".py", "clang"), (".py", "ld.py"), (".ll", "threads.ll")):
+    # The compiler starts only real programs on Windows. There clang.exe runs clang.py.
+    windows = os.name == "nt"
+    for suffix, name in ((".py", "clang.py" if windows else "clang"), (".py", "ld.py"), (".ll", "threads.ll")):
         source = root / "scripts" / ("wasm_threads" + suffix)
         version.update(source.read_bytes())
         dest = stage / name
@@ -60,15 +72,22 @@ def configure_threads(root, stage, database):
     ld = os.environ.get("BLOOD_WASM_LD") or shutil.which("wasm-ld")
     if not cc or not ld:
         raise SystemExit("WebAssembly threads require clang and wasm-ld")
+    if windows:
+        wrappers = [windows_build.adapter(stage, name, cc) for name in ("clang", "ld")]
+    else:
+        wrappers = [stage / "clang", stage / "ld.py"]
     os.environ.update(
-        BLOOD_CC=str(stage / "clang"), BLOOD_WASM_LD=str(stage / "ld.py"),
+        BLOOD_CC=str(wrappers[0]), BLOOD_WASM_LD=str(wrappers[1]),
         PE_THREAD_CC=cc, PE_THREAD_LD=ld,
         BLOOD_CACHE_DIR=str(database / ("atomic-" + version.hexdigest()[:16])),
     )
 
 
 def build(root, database, output, threaded, compiler):
-    import fcntl
+    if os.name == "nt":
+        windows_build.job()
+    else:
+        import fcntl
     database = database.resolve()
     output = output.resolve()
     database.mkdir(parents=True, exist_ok=True)
@@ -80,9 +99,14 @@ def build(root, database, output, threaded, compiler):
     with ExitStack() as resources:
         for path in sorted(locks):
             lock = resources.enter_context(path.open("a+b"))
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        stage = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="pe-player-web-stage.")))
-        pending = Path(resources.enter_context(tempfile.TemporaryDirectory(dir=output.parent, prefix=".player-web.")))
+            if os.name == "nt":
+                windows_build.lock(lock)
+            else:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+        stage = Path(resources.enter_context(temporary_directory(prefix="pe-player-web-stage.")))
+        pending = Path(resources.enter_context(temporary_directory(dir=output.parent, prefix=".player-web.")))
+        if os.name == "nt":
+            windows_build.forget_killed_build(database / ".player-web.stage", [stage, pending])
         prepare(root, stage)
         # The object cache must live outside the staged checkout. The
         # compiler database, unlike the cache, records its input checkout.
@@ -121,6 +145,9 @@ def build(root, database, output, threaded, compiler):
         run([sys.executable, "-B", root / "scripts/release_env.py", "game", wasm], root)
         if link:
             link.verify_player(wasm)
+        if os.name == "nt":
+            windows_build.publish([decoder, wasm, adapter], output)
+            return windows_build.private_copy(output / wasm.name)
         os.replace(decoder, output / decoder.name)
         os.replace(wasm, output / wasm.name)
         os.replace(adapter, output / adapter.name)
@@ -134,13 +161,15 @@ def interrupt(number, _frame):
 
 
 if __name__ == "__main__":
-    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    # Windows has no hangup. Ctrl+Break is what one program can send another there.
+    hangup = signal.SIGBREAK if os.name == "nt" else signal.SIGHUP
+    for sig in (signal.SIGTERM, hangup, signal.SIGINT):
         signal.signal(sig, interrupt)
     if sys.argv[1] == "--custom-threads":
         # Custom players have a generated dependency set. Reuse the exact
         # atomics-enabled toolchain without replacing their workspace.
         db = Path(sys.argv[2]).resolve()
-        with tempfile.TemporaryDirectory(prefix="pe-custom-web-threads.") as stage:
+        with temporary_directory(prefix="pe-custom-web-threads.") as stage:
             # The CLI can keep its database below the generated workspace,
             # while Venom requires its separate object cache outside it.
             cache = Path(stage) if db.is_relative_to(Path.cwd()) else db
@@ -149,5 +178,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
     out = Path(sys.argv[2])
     with build(ROOT, Path(sys.argv[1]), out, sys.argv[3] == "1", sys.argv[5:]) as player:
+        if os.name == "nt":
+            windows_build.become("node", "-", str(out / "player_bg.wasm"), sys.argv[4], player)
         os.set_inheritable(player.fileno(), True)
         os.execlp("node", "node", "-", str(out / "player_bg.wasm"), sys.argv[4], str(player.fileno()))
