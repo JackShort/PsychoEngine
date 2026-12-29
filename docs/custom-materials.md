@@ -113,6 +113,7 @@ return { revision: patched.revision, opsPerPixel: check.operationsPerPixel, layo
 | `blend` | `"opaque" \| "masked" \| "translucent"` | `"opaque"` | Pipeline routing and alpha-cutout mode. |
 | `cutoff` | `f32` in `[0, 1]` | `0.5` (`masked`), `0.0` (else) | Alpha test threshold used in coverage and shadow cutout passes. |
 | `twoSided` | `bool` | `false` | Flips shading normals on back faces. Back faces draw with either value, except those of a surface that [bends the scene](#bending-the-scene): they draw only with `true`. |
+| `noFog` | `bool` | `false` | The fog of the air leaves the surface as it is. For dark smoke, a painted sky or a sign that has to read from far away. Mist and smoke volumes in front of it still show. Needs `blend: "translucent"` without `onSurface`, also in its instances. |
 | `unlit` | `bool` | `false` | True unlit short-circuit (`CGBUF_UNLIT` / `custom_unlit`): routes `o.base` into additive emission, skips snow, projected decals, wetness darkening, and all sun/lamp/DDGI/IBL/coat/sheen lighting (zero dielectric Fresnel leak), outputting pure emission + aerial fog. |
 | `shading` | `Shading` object | none | Optional surface family (`standard`, `clearcoat`, `glass`, `skin`, `hair`, `fabric`, `foliage`, `eye`) and composable `coat`/`sheen`/`blendMask` slabs. |
 | `baseSurface` | `"surface"` asset ID | none | Optional imported `"surface"` asset sampled as incoming `p.base`, `p.normal`, `p.roughness`, `p.metallic`, `p.opacity`. |

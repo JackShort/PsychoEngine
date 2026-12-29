@@ -23,8 +23,13 @@ priv fn wave(x0: f32, y0: f32, size: f32, n: u32, z: f32) -> art.PrimitiveMesh {
     mesh
 }
 
-/// Materials by their ID, each with the fields that come beside its surface. `no_fog` is for the light.
-fn some_materials(no_fog: bool = false) -> world.MaterialLibrary needs { std.test.Asserts } {
+/// Materials by their ID, each with the fields that come beside its surface.
+fn some_materials() -> world.MaterialLibrary needs { std.test.Asserts } {
+    some_materials_with(false, true)
+}
+
+/// Same materials with `noFog` and `unlit` chosen for the translucent `"light"` card.
+priv fn some_materials_with(no_fog: bool, unlit: bool) -> world.MaterialLibrary needs { std.test.Asserts } {
     let masters = pe_codec.SortedMap.new<str>()
     for (id, more, body) in [
         ("plain", "", "o.base = vec3f(0.6, 0.2, 0.1);")
@@ -34,7 +39,7 @@ fn some_materials(no_fog: bool = false) -> world.MaterialLibrary needs { std.tes
         ("holes", "\"blend\": \"masked\", \"mask\": \"return select(0.0, 1.0, fract(p.uv.x * 4.0) < 0.5);\",", "o.base = vec3f(0.1, 0.5, 0.2);")
         ("lift", "\"maxDisplacementMeters\": 0.5, \"vertex\": \"var o = oe_vertex(v); o.offset = vec3f(0.0, 0.0, 0.3); return o;\",", "o.base = vec3f(0.1, 0.2, 0.7);")
         ("skin", "\"shading\": {\"family\": \"skin\"},", "o.base = vec3f(0.7, 0.4, 0.3);")
-        ("light", "\"unlit\": true, \"noFog\": ${no_fog}, \"blend\": \"translucent\",", "o.base = vec3f(0.0, 0.9, 0.0); o.opacity = 0.75;")
+        ("light", "\"unlit\": ${unlit}, \"noFog\": ${no_fog}, \"blend\": \"translucent\",", if unlit { "o.base = vec3f(0.0, 0.9, 0.0); o.opacity = 0.75;" } else { "o.base = vec3f(0.0); o.emission = vec3f(0.0, 0.9, 0.0); o.opacity = 0.75;" })
         ("snow", "\"onSurface\": true, \"blend\": \"translucent\",", "o.base = vec3f(0.9); o.opacity = 1.0;")
     ] { let _ = masters.insert(id.clone(), "{\"twoSided\": true, ${more} \"surface\": \"var o = oe_surface(p); ${body} return o;\"}") }
     let issues: Vec<world.Issue> = []
@@ -121,16 +126,18 @@ test "a material that stays out of the fog looks as it does without any" {
     provide { WgpuRaw } {
         let ctx = { let .Some(c) = Card.open(64u32) else { return }; c.ctx }
         defer { WgpuRaw.context_destroy(ctx) }
-        let (clear, _) = worn_picture(ctx, some_materials(), true)
-        let (veiled, _) = worn_picture(ctx, some_materials(), true, 0.2f32)
-        let (kept, _) = worn_picture(ctx, some_materials(true), true, 0.2f32)
-        let at = |of: Vec<u32>, x: u32, y: u32, shift: u32| -> i32 { (of[(y * WORN_EDGE + x).to_u64()] >> shift & 255u32).to_i32() }
-        let light = [at(p, 147u32, 100u32, 8u32) for p in [clear.clone(), veiled.clone(), kept.clone()]]
-        let lift = [at(p, 105u32, 45u32, 16u32) for p in [clear.clone(), veiled.clone(), kept.clone()]]
-        let _ = dbg("light ${light[0]} ${light[1]} ${light[2]}, lift ${lift[0]} ${lift[1]} ${lift[2]}")
-        // The gray fog dims the green light and the blue piece, and lets go of the light alone. What
-        // lies behind the light shines through a little.
-        assert light[1] < light[0] - 12i32 && std.i32.abs(light[2] - light[0]) < 6i32
-        assert lift[1] < lift[0] - 12i32 && std.i32.abs(lift[2] - lift[1]) < 2i32
+        for unlit in [true, false] {
+            let (clear, _) = worn_picture(ctx, some_materials_with(false, unlit), true)
+            let (veiled, _) = worn_picture(ctx, some_materials_with(false, unlit), true, 0.2f32)
+            let (kept, _) = worn_picture(ctx, some_materials_with(true, unlit), true, 0.2f32)
+            let at = |of: Vec<u32>, x: u32, y: u32, shift: u32| -> i32 { (of[(y * WORN_EDGE + x).to_u64()] >> shift & 255u32).to_i32() }
+            let light = [at(p, 147u32, 100u32, 8u32) for p in [clear.clone(), veiled.clone(), kept.clone()]]
+            let lift = [at(p, 105u32, 45u32, 16u32) for p in [clear.clone(), veiled.clone(), kept.clone()]]
+            let _ = dbg("unlit ${unlit}: light ${light[0]} ${light[1]} ${light[2]}, lift ${lift[0]} ${lift[1]} ${lift[2]}")
+            // The gray fog dims the green light and the blue piece, and lets go of the light alone. What
+            // lies behind the light shines through a little.
+            assert light[1] < light[0] - 12i32 && std.i32.abs(light[2] - light[0]) < 6i32
+            assert lift[1] < lift[0] - 12i32 && std.i32.abs(lift[2] - lift[1]) < 2i32
+        }
     }
 }
