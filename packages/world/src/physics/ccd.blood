@@ -318,12 +318,7 @@ priv fn cast_moving_convex(
         // few nanometres outside it. Do not repeatedly stop the island at
         // the same contact when the residual normal travel is within slop.
         // A different piece or a fresh closing impulse still gets its cast.
-        if solved && iter == 0u64 && c.gap <= 2.0 * CAST_EPS {
-            let ca = a.p.add(a.q.mul_vec3(a.center))
-            let cb = b.p.add(b.q.mul_vec3(b.center))
-            let slip = relative.add(a.spin.cross(c.p.sub(ca))).sub(b.spin.cross(c.p.sub(cb)))
-            if std.f64.abs(c.n.dot(slip)) <= PHYS_SLOP { return .None }
-        }
+        if solved && iter == 0u64 && c.gap <= 2.0 * CAST_EPS { return .None }
         let approach = -c.n.dot(relative)
             + motion_projected(sa, ba, pa_idx, a, spin_a, c.n)
             + if tri is .Some(_) { 0.0 } else { motion_projected(sb, bb, pb_idx, b, spin_b, c.n) }
@@ -1381,7 +1376,15 @@ priv fn advance_island(
                     let solved: Option<Feature> = .None
                     for j in last_solve..local_obs.len() {
                         if local_obs[j].pair == pair && !local_obs[j].sensor {
-                            solved = .Some(local_obs[j].feature)
+                            // Use the actual manifold point. A separation
+                            // query outside CAST_EPS may only have an axis
+                            // and a gap, with a placeholder point at zero.
+                            let witness = local_obs[j].contact
+                            let va = a.v.add(a.w.cross(witness.p.sub(a.p)))
+                            let vb = b.v.add(b.w.cross(witness.p.sub(b.p)))
+                            if std.f64.abs(va.sub(vb).dot(witness.n)) * left <= PHYS_SLOP {
+                                solved = .Some(local_obs[j].feature)
+                            }
                             break
                         }
                     }
