@@ -7,7 +7,7 @@
 /// `pin`/`unpin`/`rollback`/`skill`, and direct `engine` & plugin command invocation.
 namespace pe
 
-pub const CLI_HELP: str = "PsychoEngine · pure-Venom agent-first game engine CLI & MCP host\n\n  pe --version                         Report Venom engine, API, schema & plugin summary\n  pe doctor                            Verify Venom toolchain, plugins, checkout freshness & skill\n  pe plugins list [--plugins=IDS]      List active compiled plugins, commands & schemas\n  pe mcp [--self-test] [--plugins=IDS] Run JSON-RPC 2.0 MCP server over stdio (or live self-test)\n  pe run <script.venom> [--project DIR] [--input JSON]\n                                       Compile & run confined .venom script (+ execute authoring calls)\n  pe verify --echo                     Run all 4 deterministic G12 EchoGame routes\n  pe verify [--hosted] <dir>           Verify a packed web bundle manifest & sidecars\n  pe pack [project] --output <dir>     Pack deterministic BLAKE3-deduped web bundle (+ optional --zip)\n  pe build --custom --target <web|desktop|pe> --output <dir> [--plugins=IDS]\n                                       Emit minimal plugin-pruned Venom target manifest\n  pe fork <init|status|verify|pin|rollback|remap> --path <dir>\n                                       Manage project-local engine fork snapshots & pins\n  pe serve [dir] [--socket <path>] [--http <port>|--port 4178] [--project <dir>] [--root <dir>]\n                                       Run resident Unix-socket daemon & local HTTP/1.1 preview server\n                                       It opens every project that `session.open` names, with --root only those in <dir>\n                                       Its first line holds the token for commands over HTTP\n  pe host [--project DIR] [--rooms N] [--mode projected|lockstep] [--bind ADDR]\n                                       Run live dedicated WebSocket/HTTP single- or multi-room game host\n  pe relay [--bind ADDR] [--token SECRET] [--max-rooms N]\n                                       Run zero-trust WebSocket room relay server\n  pe mesh <coordinator|shard|proxy>    Run Layer 2 multi-server mesh coordinator, shard, or proxy\n  pe proxy [--bind ADDR] [--coordinator ADDR]\n                                       Alias for `pe mesh proxy` edge replication proxy\n  pe install <version> | update | versions | pin <ver> | unpin | rollback\n                                       Manage installed PsychoEngine releases & project version pins\n  pe cache warm                        Verify or prepare the shared WebAssembly transfer\n  pe browser [status|verify|install]   Inspect or verify managed browser runtime cache\n  pe --socket <path> <cmd>             Forward CLI/MCP/status/shutdown command to live resident daemon\n  pe api                               Export full built-in + plugin command & component schemas\n  pe guide [topic]                     Return authoring workflow guide\n  pe guide model --text                Print the text of a guide instead of JSON\n  pe search <query>                    Search built-in and plugin commands\n  pe describe <name>                   Inspect JSON schema for a command or patch op\n\nGlobal flags: --socket <path>, --session <id>, --pretty, --json, --plugins=<id1,id2,...>, --actor NAME, --grants read,stage,...\n"
+pub const CLI_HELP: str = "PsychoEngine · pure-Venom agent-first game engine CLI & MCP host\n\n  pe --version                         Report Venom engine, API, schema & plugin summary\n  pe doctor                            Verify Venom toolchain, plugins, checkout freshness & skill\n  pe plugins list [--plugins=IDS]      List active compiled plugins, commands & schemas\n  pe mcp [--self-test] [--plugins=IDS] Run JSON-RPC 2.0 MCP server over stdio (or live self-test)\n  pe run <script.venom> [--project DIR] [--input JSON]\n                                       Compile & run confined .venom script (+ execute authoring calls)\n  pe verify --echo                     Run all 4 deterministic G12 EchoGame routes\n  pe verify [--hosted] <dir>           Verify a packed web bundle manifest & sidecars\n  pe pack [project] --output <dir>     Pack deterministic BLAKE3-deduped web bundle (+ optional --zip)\n  pe build --custom --target <web|desktop|pe> --output <dir> [--plugins=IDS]\n                                       Emit minimal plugin-pruned Venom target manifest\n  pe fork <init|status|verify|pin|rollback|remap> --path <dir>\n                                       Manage project-local engine fork snapshots & pins\n  pe serve [dir] [--socket <path>] [--http <port>|--port 4178] [--project <dir>] [--root <dir>]\n                                       Run resident Unix-socket daemon & local HTTP/1.1 preview server\n                                       It opens every project that `session.open` names, with --root only those in <dir>\n                                       Its first line holds the token for commands over HTTP\n  pe daemon --socket <path> [--root <dir>]\n                                       The same service without HTTP, for commands with this --socket\n  pe host [--project DIR] [--rooms N] [--mode projected|lockstep] [--bind ADDR]\n                                       Run live dedicated WebSocket/HTTP single- or multi-room game host\n  pe relay [--bind ADDR] [--token SECRET] [--max-rooms N]\n                                       Run zero-trust WebSocket room relay server\n  pe mesh <coordinator|shard|proxy>    Run Layer 2 multi-server mesh coordinator, shard, or proxy\n  pe proxy [--bind ADDR] [--coordinator ADDR]\n                                       Alias for `pe mesh proxy` edge replication proxy\n  pe install <version> | update | versions | pin <ver> | unpin | rollback\n                                       Manage installed PsychoEngine releases & project version pins\n  pe cache warm                        Verify or prepare the shared WebAssembly transfer\n  pe browser [status|verify|install]   Inspect or verify managed browser runtime cache\n  pe --socket <path> <cmd>             Forward CLI/MCP/status/shutdown command to live resident daemon\n  pe api                               Export full built-in + plugin command & component schemas\n  pe guide [topic]                     Return authoring workflow guide\n  pe guide model --text                Print the text of a guide instead of JSON\n  pe search <query>                    Search built-in and plugin commands\n  pe describe <name>                   Inspect JSON schema for a command or patch op\n\nGlobal flags: --socket <path>, --session <id>, --pretty, --json, --plugins=<id1,id2,...>, --actor NAME, --grants read,stage,...\n"
 
 // ---------------------------------------------------------------------------
 // Hex64 Formatter & G12 EchoGame Verification Suite (`pe verify --echo`)
@@ -4231,6 +4231,8 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
     }
 
     let op = args[0u64]
+    // `pe daemon` is a service that is asked over its socket only
+    let serves = op == "serve" || op == "daemon"
 
     // Started by a service, whose ENGINE_SOCKET must not send this back to it
     if op == "__job" {
@@ -4253,8 +4255,8 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
 
     // If `--socket <path>` (or ENGINE_SOCKET for non-serve commands) is supplied, forward live!
     let target_socket: Option<str> = match socket_opt {
-        .Some(s) => .Some(s)
-        .None => if op != "serve" && op != "__resident" && op != "__stay" && !(op == "verify" && !has_flag(args.view_of(), "--echo")) {
+        .Some(s) => .Some(s.clone())
+        .None => if !serves && op != "__resident" && op != "__stay" && !(op == "verify" && !has_flag(args.view_of(), "--echo")) {
             match std.sys.Env.var("ENGINE_SOCKET") {
                 .Some(s) => if s.len() > 0u64 { .Some(s) } else { .None }
                 .None => .None
@@ -4264,7 +4266,7 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
         }
     }
     if target_socket is .Some(sp) {
-        if op != "serve" && op != "__resident" {
+        if !serves && op != "__resident" {
             let actor_fwd = match lead_actor {
                 .Some(a) => a.clone()
                 .None => match extract_flag_value(args.view_of(), "actor") { .Some(a) => a, .None => "local" }
@@ -4909,11 +4911,25 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
     }
 
     // 11. serve [dir] [--socket <path>] [--http <port> | --port <port>] [--project <dir>] [--once] [--self-test]
-    if op == "serve" {
+    //     daemon --socket <path> takes the same words
+    if serves {
         if has_flag(args.view_of(), "--help") || has_flag(args.view_of(), "-h") {
             return CliOutcome { exit_code: 0u8, output_json: .None, output_text: .Some(CLI_HELP), pretty: false }
         }
-        let sock_opt = extract_flag_value(args.view_of(), "socket")
+        let sock_opt: Option<str> = match extract_flag_value(args.view_of(), "socket") {
+            .Some(s) => .Some(s)
+            .None => match socket_opt { .Some(s) => .Some(s.clone()), .None => .None }
+        }
+        if op == "daemon" && sock_opt is .None {
+            match std.sys.Env.var("ENGINE_SOCKET") {
+                .Some(s) => { if !s.is_empty() { sock_opt = .Some(s) } }
+                .None => {}
+            }
+            if sock_opt is .None {
+                let fault = engine.EngineFault.new("missing_argument", "pe daemon needs --socket with the full path of its socket, or the name of its pipe on Windows. pe serve answers over HTTP without one")
+                return CliOutcome { exit_code: 1u8, output_json: .Some(fault.to_envelope_json(op)), output_text: .None, pretty }
+            }
+        }
         let http_flag = extract_flag_value(args.view_of(), "http")
         let port_flag = extract_flag_value(args.view_of(), "port")
         let proj_opt = extract_flag_value(args.view_of(), "project")
@@ -4956,7 +4972,7 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
                 self_test: true
             }) {
                 .Ok(j) => CliOutcome { exit_code: 0u8, output_json: .Some(j), output_text: .None, pretty }
-                .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("serve")), output_text: .None, pretty }
+                .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
             }
         }
 
@@ -4983,7 +4999,7 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
             job_worker: own_worker()
         }, move svc, bundle, reg_summary) {
             .Ok(rep) => CliOutcome { exit_code: 0u8, output_json: .Some(rep.to_json()), output_text: .None, pretty }
-            .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("serve")), output_text: .None, pretty }
+            .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
         }
     }
 
