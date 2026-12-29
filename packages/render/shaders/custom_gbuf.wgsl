@@ -169,10 +169,12 @@ fn morph_point(v:ModelVertex,refs:u32,index:u32)->vec3f{
     let count=model_deltas[head+1u];
     for(var i=0u;i<count;i++){
         let base=head+(i+1u)*4u;
+        // The row can be active solely for the preceding pose.
+        let weight=bitcast<f32>(model_deltas[base+2u]);
+        if weight==0.{continue;}
         let first=morph_address(model_deltas[base],vertex);
         if first==0u {continue;}
         let scale=bitcast<f32>(model_deltas[base+1u]);
-        let weight=bitcast<f32>(model_deltas[base+2u]);
         let xy=unpack2x16snorm(model_deltas[first]);
         let zx=unpack2x16snorm(model_deltas[first+1u]);
         let delta=vec3f(xy,zx.x)*scale;
@@ -389,6 +391,7 @@ fn model_foliage(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,flags:u32,old:boo
     if count==0u||norm_w<=0.||(flags&32768u)!=0u{return p;}
     let fam=(refs_z>>8u)&7u;
     if (fam!=0u&&fam!=6u)||((refs_z>>18u)&127u)==0u{return p;}
+    if count>=4u&&outside_pressure(p){return p;}
     let first=select(0u,64u,old);
     return foliage_press(p,norm_w,first,count);
 }
@@ -435,16 +438,20 @@ fn model_fields(o:ptr<function,Varying>,instance:ModelInstance){
     return visual_point(inst,corner);
 }
 fn visual_point(inst:u32,corner:u32)->Varying{
-    let v=model_vertex(corner);
-    let index=model_vertex_number(corner);
     let instance=model_instances[inst];
+    let v=model_decode(corner,true,true,true,(instance.refs.y&JOINT_MASK)!=0u);
+    let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
     var o:Varying;
     let m=deform(v,instance,false);
     let old=deform(v,instance,true);
     let shape=morph_vertex(v,instance.refs.w,index);
     let slab=slab_for(instance.refs.w);
-    let disp_n=transform_normal(m,v.norm.xyz);
-    let old_disp_n=transform_normal(old,v.norm.xyz);
+    var disp_n:vec3f;
+    var old_disp_n:vec3f;
+    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{
+        disp_n=transform_normal(m,v.norm.xyz);
+        old_disp_n=transform_normal(old,v.norm.xyz);
+    }
     let rest_p=(m*vec4f(shape.point,1.)).xyz+slab_displacement(shape.point,disp_n,slab);
     let rest_old=(old*vec4f(shape.previous,1.)).xyz+slab_displacement(shape.previous,old_disp_n,slab);
     o.p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
@@ -458,9 +465,11 @@ fn visual_point(inst:u32,corner:u32)->Varying{
     let tangent=v.tangent;
     let mirrored=dot(m[0].xyz,cross(m[1].xyz,m[2].xyz))<0.;
     o.tangent=vec4f((m*vec4f(tangent.xyz,0.)).xyz,select(tangent.w,-tangent.w,mirrored));
-    o.flow=(m*vec4f(fibre_flow(v.norm),0.)).xyz;
-    if coating(instance.refs.z).family==3u{
+    let family=(instance.refs.z>>8u)&7u;
+    if family==3u{
         o.flow=vec3f(skin_depth(v.norm.w)*length(m[0].xyz),f32(shape.wrinkle&65535u),f32(shape.wrinkle>>16u));
+    }else if family==4u||instance.glow.w<0.||instance.custom_mat.x!=0u{
+        o.flow=(m*vec4f(fibre_flow(v.norm),0.)).xyz;
     }
     /*OE_STREAM_VISUAL*/
     o.uv=v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw;
@@ -492,11 +501,11 @@ struct DepthPoint{
 }
 @vertex fn visual_depth(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->DepthPoint{
     let instance=model_instances[inst];
-    let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,false);
-    let index=model_vertex_number(corner);
+    let slab=slab_for(instance.refs.w);
+    let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,false,slab.w);
+    let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
     let m=deform(v,instance,false);
     let point=morph_point(v,instance.refs.w,index);
-    let slab=slab_for(instance.refs.w);
     var disp_n:vec3f;
     if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,v.norm.xyz);}
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
@@ -516,8 +525,9 @@ struct ModelShadow {
     @location(4) p:vec3f,
 }
 fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
-    let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,true);
-    let index=model_vertex_number(corner);
+    let slab=slab_for(instance.refs.w);
+    let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,true,slab.w);
+    let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
     let m=deform(v,instance,false);
     let mask=instance.glow.w>0.&&instance.response.w<.5;
     let point=morph_point(v,instance.refs.w,index);
@@ -529,7 +539,6 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     // channel separately so the same test happens per shadow texel.
     let solid=tint_alpha>=.9999&&instance.response.w<.5&&instance.glow.w==0.;
     let separate=mask||solid;
-    let slab=slab_for(instance.refs.w);
     var disp_n:vec3f;
     if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,v.norm.xyz);}
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);

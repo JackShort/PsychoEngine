@@ -18,9 +18,9 @@ pub struct ModelGeometry {
 priv struct ModelGroups {
     solid: pe_gpu_abi.BindGroup
     pierced: pe_gpu_abi.BindGroup
-    /// Of each map of the sun, and of each draw slot of the lamps
-    sun: Vec<pe_gpu_abi.BindGroup>
-    lamps: Vec<pe_gpu_abi.BindGroup>
+    /// Per sun map or lamp draw slot, depth alone then tested coverage.
+    sun: Vec<[pe_gpu_abi.BindGroup; 2]>
+    lamps: Vec<[pe_gpu_abi.BindGroup; 2]>
 }
 
 /// One of the programs that light solid pieces, made when the first piece needs it.
@@ -211,8 +211,8 @@ fn Placed.box_of(p: Placed, mesh: art.PrimitiveMesh) -> PieceBounds {
 fn SceneModels.unbind(mut m: SceneModels, mut k: Keeper) {
     for i in 0u64..m.groups.len() {
         k.let_go([m.groups[i].solid.lease, m.groups[i].pierced.lease])
-        for g in m.groups[i].sun { k.let_go([g.lease]) }
-        for g in m.groups[i].lamps { k.let_go([g.lease]) }
+        for pair in m.groups[i].sun { k.let_go([pair[0u64].lease, pair[1u64].lease]) }
+        for pair in m.groups[i].lamps { k.let_go([pair[0u64].lease, pair[1u64].lease]) }
     }
     m.groups.clear()
     for i in 0u64..m.lit.len() {
@@ -423,10 +423,10 @@ fn SceneModels.bind(mut m: SceneModels, mut k: Keeper, signals: Signals, module:
         let made = ModelGroups { solid: drawing(mut k.dev, solid, 0u32, bare.view_of())?, pierced: drawing(mut k.dev, m.pierced, 0u32, pierced_entries.view_of())?, sun: [], lamps: [] }
         for c in 0u64..SUN_CASCADES {
             let seen = if c < 2u64 { frame } else { light.sun.uniforms[c - 2u64] }
-            made.sun.push(drawing(mut k.dev, casters.models[if c == 1u64 { 1u64 } else { 0u64 }], 0u32, m.covered(seen, surface).view_of())?)
+            made.sun.push(m.caster_groups(mut k.dev, casters, if c == 1u64 { 1u64 } else { 0u64 }, seen, surface)?)
         }
         for i in 0u64..light.lamps.shadows.poses.len() {
-            made.lamps.push(drawing(mut k.dev, casters.models[0u64], 0u32, m.covered(light.lamps.shadows.poses[i], surface).view_of())?)
+            made.lamps.push(m.caster_groups(mut k.dev, casters, 0u64, light.lamps.shadows.poses[i], surface)?)
         }
         m.groups.push(move made)
     }
@@ -454,6 +454,19 @@ fn SceneModels.bind(mut m: SceneModels, mut k: Keeper, signals: Signals, module:
             m.lit[known].group = .Some(drawing(mut k.dev, m.lit[known].pipeline, 0u32, all.view_of())?)
         }
     }
+}
+
+/// The vertex-only pipeline reads the current light frame and geometry.
+/// Only casters testing coverage need the material texture bindings.
+priv fn SceneModels.caster_groups(m: SceneModels, mut d: pe_gpu_abi.GpuDevice, casters: ShadowCast, of: u64,
+    frame: pe_gpu_abi.Buffer, surface: [pe_gpu_abi.BindGroupEntry],
+) -> [pe_gpu_abi.BindGroup; 2] fails { pe_gpu_abi.AbiError } {
+    let bare: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, frame)]
+    m.entries(mut bare)
+    [
+        drawing(mut d, casters.solid[of], 0u32, bare.view_of())?
+        drawing(mut d, casters.models[of], 0u32, m.covered(frame, surface).view_of())?
+    ]
 }
 
 /// What a pass reads that draws depth and leaves holes open.
@@ -547,14 +560,18 @@ fn SceneModels.draw_lit(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder) {
 
 /// Casters of one map of the sun.
 fn SceneModels.cast_sun(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, casters: ShadowCast, c: u64, which: SunDraw) {
-    let pipeline = casters.models[if c == 1u64 { 1u64 } else { 0u64 }]
-    let group = m.groups[0u64].sun[c]
+    let of = if c == 1u64 { 1u64 } else { 0u64 }
+    let pipeline = casters.models[of]
+    let groups = m.groups[0u64].sun[c]
     for moving in 0u64..2u64 {
         if which == (if moving == 1u64 { SunDraw.Still } else { SunDraw.Moving }) { continue }
         let b: view PieceBatch = if moving == 1u64 { m.lists.sun_moving[c] } else { m.lists.sun_static[c] }
-        m.draw(mut e, pipeline, group, b, [0u64, b.builtin_end])
+        // PieceBatch sorts built-in casters by coverage before depth.
+        let split = b.span_of(0u64, false)[1u64]
+        m.draw(mut e, casters.solid[of], groups[0u64], b, [0u64, split])
+        m.draw(mut e, pipeline, groups[1u64], b, [split, b.builtin_end])
         m.cast_own(mut e, b, c)
-        m.cast_cuts(mut e, m.lists.sun_cuts[c * 2u64 + moving], (pipeline, group), c, .None)
+        m.cast_cuts(mut e, m.lists.sun_cuts[c * 2u64 + moving], (pipeline, groups[1u64]), c, .None)
     }
 }
 
@@ -568,9 +585,11 @@ priv fn shadow_beside(b: PieceBatch, row: u32, volume: view LampVolume, moving: 
 
 /// Casters near one face of a lamp, either those that move or the others.
 fn SceneModels.cast_lamp(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, casters: ShadowCast, face: LampDraw, moving: bool) {
-    let (pipeline, group) = (casters.models[0u64], m.groups[0u64].lamps[face.slot])
-    if m.lists.shadow.builtin_end > 0u64 { m.open(mut e, pipeline, group) }
+    let groups = m.groups[0u64].lamps[face.slot]
+    let split = m.lists.shadow.span_of(0u64, false)[1u64]
+    if split != 0u64 { m.open(mut e, casters.solid[0u64], groups[0u64]) }
     for i in 0u64..m.lists.shadow.builtin_end {
+        if i == split { m.open(mut e, casters.models[0u64], groups[1u64]) }
         let d = m.lists.shadow.draws[i]
         let at = d.from
         while at < d.to {
@@ -581,5 +600,5 @@ fn SceneModels.cast_lamp(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, caste
         }
     }
     m.cast_own_near(mut e, face, moving)
-    m.cast_cuts(mut e, m.lists.lamp_cuts, (pipeline, group), 0u64, .Some((face, moving)))
+    m.cast_cuts(mut e, m.lists.lamp_cuts, (casters.models[0u64], groups[1u64]), 0u64, .Some((face, moving)))
 }

@@ -114,7 +114,7 @@ struct Frame {
     pass_params:array<vec4f,64>,     // per-tick runtime game.gpu.passes[].params
     rtt:vec4u,           // x: 0 display / r+1 during RTT pass r, y: populated layer mask, z/w: hidden entity tags
     cluster_y:vec4f,     // 3D froxel light cluster Y origins (xyz) and height slice count (w)
-    bend:vec4u,          // foliage bend volumes: rows in use now and last frame, then motion bits and squared stir reach about the first base
+    bend:vec4u,          // rows now and last frame. Moving: pressure^2, stir^2. Still: 0, pressure^2. Centred at the first base.
     bends:array<FoliageBend,128>, // 64 for this frame, then 64 for the last one
     dims2:vec4u,                 // wide probe grid: dimensions, cell count
     grid_shift:array<vec4u,3>,   // per level: slot of cell 0, now in the low half and in the frame before in the high half
@@ -127,6 +127,14 @@ struct Frame {
     air_reach:vec4f,     // where the grid of the air begins, now and in the frame before, in metres from the eye. It ends at air_counts.z
 }
 @group(0) @binding(0) var<uniform> f: Frame;
+// A sequential press can only move a point after the first contact.
+// Before that first hit the swayed position lies in at least one reach
+// sphere. Reject only outside the bound enclosing both complete lists.
+fn outside_pressure(p:vec3f)->bool{
+    let bound=bitcast<f32>(select(f.bend.w,f.bend.z,f.bend.z!=0u));
+    let d=p-f.bends[select(64u,0u,f.bend.x>0u)].base.xyz;
+    return bound>0.&&dot(d,d)>bound;
+}
 // A Compact renderer always sets settings.x to one. Its fragment pipelines
 // can discard the other branch at compile time. Shared pipelines keep the
 // dynamic check, including all code compiled without overrides.
@@ -861,6 +869,12 @@ fn model_bytes(least:u32,widths:u32,data:u32,at:u32)->vec4u{
 fn nibbles(widths:u32)->u32{return (widths&15u)+((widths>>4u)&15u)+((widths>>8u)&15u)+((widths>>12u)&15u);}
 // The number of a vertex within its scene, which blend shapes count by.
 fn model_vertex_number(index:u32)->u32{return model_words[(index>>10u)*64u]+(index&1023u);}
+// Only morph/stream descriptors and user vertex programs consume the
+// original number. Baked light requests its own number in visual_lit.
+fn model_effect_index(corner:u32,refs:vec4u,flags:u32)->u32{
+  if (refs.w>>8u)==0u&&(flags&16u)==0u{return 0u;}
+  return model_vertex_number(corner);
+}
 // Read neighboring skin channels together. Four joint IDs can exceed
 // a word, so retain the individual reads for wide palettes. Skipping
 // zero-width groups also avoids a read past a record's last bit.
@@ -954,11 +968,13 @@ fn model_decode(index:u32,uv_color:bool,normal:bool,tangent:bool,skinned:bool)->
 fn model_vertex(index:u32)->ModelVertex{
   return model_decode(index,true,true,true,true);
 }
-// A streamed or morphed piece may carry a slab. Wind and foliage use
-// normal.w. Custom vertex hooks also see the original UV, color and normal.
+// A morph descriptor alone needs no normal. Wind reads normal.w only for
+// the two plant families. Custom hooks also see UV, color and normal.
 // Shadow cutouts can always read the UV and vertex alpha.
-fn projected_vertex(index:u32,refs:vec4u,flags:u32,shadow:bool)->ModelVertex{
+fn projected_vertex(index:u32,refs:vec4u,flags:u32,shadow:bool,slab_w:u32)->ModelVertex{
   let hook=(flags&16u)!=0u;
-  let normal=hook||(refs.w>>8u)!=0u||((refs.z>>18u)&127u)!=0u;
+  let family=(refs.z>>8u)&7u;
+  let plant=(family==0u||family==6u)&&((refs.z>>18u)&127u)!=0u;
+  let normal=hook||(slab_w&2047u)!=0u||plant;
   return model_decode(index,shadow||hook,normal,false,(refs.y&0x000fffffu)!=0u);
 }
