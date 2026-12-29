@@ -1,0 +1,518 @@
+/// Persistent detached warm preview-worker host for CLI, script, and daemon capture calls.
+/// Intercepts `std.sys.Process.run_status` for `--preview-worker` commands via a scoped
+/// shareable `std.sys.Process` layer and routes them over authenticated loopback TCP
+/// (`127.0.0.1:<ephemeral_port>`) to a long-lived detached
+/// `psychoengine-player --preview-worker <dir> --listen` daemon per `(project, session)`,
+/// keeping Dawn/Metal, compiled WGSL pipelines, and `RunningScene` hot across CLI calls.
+namespace pe
+
+/// Startup timeout while waiting for a freshly spawned `--listen` worker to publish `<dir>/port`.
+priv const PWH_STARTUP_TIMEOUT_NS: u64 = 10_000_000_000u64
+
+/// Maximum reply JSON line accepted from the local preview worker socket (32 MiB).
+priv const PWH_MAX_REPLY_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+
+priv enum PwhRecvOutcome {
+    Line { text: str }
+    EofEmpty
+    TimedOut
+    Failed
+}
+
+priv fn pwh_project_root(svc: engine.EngineService) -> str {
+    match svc.folder {
+        .Some(f) => f.root.clone()
+        .None => ""
+    }
+}
+
+priv fn pwh_sanitize_id(raw: str) -> str {
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 45u8 || c == 95u8
+        out.push_byte(if ok { c } else { 95u8 })
+    }
+    let s = out.into_str_lossy()
+    if s.is_empty() { "default" } else { s }
+}
+
+priv fn pwh_meta_dir(project_root: str) -> str {
+    "${project_root}/.engine/preview-workers"
+}
+
+priv fn pwh_meta_path(project_root: str, sid: str) -> str {
+    "${pwh_meta_dir(project_root)}/${pwh_sanitize_id(sid)}.json"
+}
+
+priv fn pwh_player_fingerprint(player_bin: str, gmem_opt: Option<str>) -> str needs { std.sys.Fs } {
+    let gtag = match gmem_opt { .Some(g) => g.clone(), .None => "default" }
+    match try std.sys.Fs.stat(player_bin) {
+        .Ok(st) => "${player_bin}:${st.len}:${st.modified.ns}:${gtag}"
+        .Err(_) => "${player_bin}:0:0:${gtag}"
+    }
+}
+
+priv fn pwh_connect_loopback(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    if port == 0u16 { return .None }
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+    match try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 })) {
+        .Ok(fd) => .Some(move fd)
+        .Err(_) => .None
+    }
+}
+
+priv fn pwh_send_close(port: u16, channel: str) needs { std.sys.Net } {
+    if port == 0u16 { return }
+    if pwh_connect_loopback(port) is .Some(fd) {
+        let jb = engine.JsonOut.with_capacity(96u64)
+        jb.push_raw("{\"close\":true,\"detach\":true,\"channel\":")
+        jb.push_str(channel)
+        jb.push_raw("}\n")
+        let _ = try std.sys.Net.send(fd, jb.into_str())
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn pwh_parse_port_str(s: str) -> Option<u16> {
+    let t = s.trim()
+    let b: [u8] = t
+    if b.is_empty() || b.len() > 5u64 { return .None }
+    let acc = 0u64
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+    }
+    if acc == 0u64 || acc > 65535u64 { return .None }
+    .Some(acc.to_u16())
+}
+
+/// Closes and cleans up the detached warm preview worker associated with `args_json`'s session (if any).
+pub fn host_close_session_preview_worker(svc: engine.EngineService, args_json: str)
+needs { std.sys.Fs, std.sys.Net } {
+    let root = pwh_project_root(svc)
+    if root.is_empty() { return }
+    let sid = match engine.parse_json_obj(args_json) {
+        .Ok(v) => engine.j_opt_str(v, "session") ?? ""
+        .Err(_) => ""
+    }
+    if sid.is_empty() { return }
+    let mpath = pwh_meta_path(root, sid)
+    let raw = std.sys.Fs.read_text(mpath) catch { _ => return }
+    let _ = try std.sys.Fs.remove(mpath)
+    if engine.parse_json_obj(raw) is .Ok(mv) {
+        let port = match mv.get_view("port") {
+            .Some(pv) => match pv.as_f64() { .Some(f) if f >= 1.0 && f <= 65535.0 => f.to_u16(), _ => 0u16 }
+            .None => 0u16
+        }
+        let ch = engine.j_opt_str(mv, "channel") ?? ""
+        pwh_send_close(port, ch)
+    }
+}
+
+priv fn pwh_inject_fields(req_json: str, channel: str, watch_dir: str) -> str {
+    let trimmed = req_json.trim()
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") {
+        return trimmed
+    }
+    let tb: [u8] = trimmed
+    let inner = std.text.from_utf8_lossy(tb[1u64..(tb.len() - 1u64)]).trim()
+    let jb = engine.JsonOut.with_capacity(trimmed.len() + channel.len() + watch_dir.len() + 64u64)
+    jb.push_raw("{\"channel\":")
+    jb.push_str(channel)
+    jb.push_raw(",\"watchDir\":")
+    jb.push_str(watch_dir)
+    jb.push_raw(",\"fastReport\":true")
+    if inner.len() > 0u64 {
+        jb.push_byte(44u8)
+        jb.push_raw(inner)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn pwh_send_all(fd_raw: i32, data: [u8], deadline_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    let off = 0u64
+    while off < tx.len() {
+        let fd = std.os.from_raw(fd_raw)
+        let res = try std.sys.Net.send_from(fd, tx, off)
+        let _ = std.os.into_raw(move fd)
+        match res {
+            .Ok(n) if n > 0u64 => off += n
+            .Ok(_) => return false
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {
+                if std.perf.now_ns() >= deadline_ns { return false }
+                std.sys.Clock.sleep(std.time.millis(1i64))
+            }
+            .Err(_) => return false
+        }
+    }
+    true
+}
+
+priv fn pwh_recv_line(fd_raw: i32, deadline_ns: u64) -> PwhRecvOutcome needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(16384u64)
+    loop {
+        let bv = buf.view_of()
+        for i in 0u64..bv.len() {
+            if bv[i] == 10u8 {
+                return .Line { text: std.text.from_utf8_lossy(bv[0u64..i]).trim() }
+            }
+        }
+        chunk.clear()
+        let fd = std.os.from_raw(fd_raw)
+        let rres = try std.sys.Net.recv_upto(fd, mut chunk, 16384u64)
+        let _ = std.os.into_raw(move fd)
+        match rres {
+            .Ok(n) => {
+                if n == 0u64 {
+                    if buf.len() == 0u64 { return .EofEmpty }
+                    return .Line { text: std.text.from_utf8_lossy(buf.view_of()).trim() }
+                }
+                if buf.len() + n > PWH_MAX_REPLY_BYTES { return .Failed }
+                buf.push_bytes(chunk.view_of())
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {
+                if std.perf.now_ns() >= deadline_ns { return .TimedOut }
+                std.sys.Clock.sleep(std.time.millis(1i64))
+            }
+            .Err(_) => return .Failed
+        }
+    }
+}
+
+priv fn pwh_try_connect_existing(meta_path: str, expected_fp: str) -> Option<(i32, str)>
+needs { std.sys.Fs, std.sys.Net } {
+    let raw = std.sys.Fs.read_text(meta_path) catch { _ => return .None }
+    let .Ok(mv) = engine.parse_json_obj(raw) else {
+        let _ = try std.sys.Fs.remove(meta_path)
+        return .None
+    }
+    let port = match mv.get_view("port") {
+        .Some(pv) => match pv.as_f64() { .Some(f) if f >= 1.0 && f <= 65535.0 => f.to_u16(), _ => 0u16 }
+        .None => 0u16
+    }
+    let ch = engine.j_opt_str(mv, "channel") ?? ""
+    let fp = engine.j_opt_str(mv, "fingerprint") ?? ""
+    if port == 0u16 || ch.is_empty() {
+        let _ = try std.sys.Fs.remove(meta_path)
+        return .None
+    }
+    if fp != expected_fp {
+        pwh_send_close(port, ch)
+        let _ = try std.sys.Fs.remove(meta_path)
+        return .None
+    }
+    match pwh_connect_loopback(port) {
+        .Some(fd) => .Some((std.os.into_raw(move fd), ch))
+        .None => {
+            let _ = try std.sys.Fs.remove(meta_path)
+            .None
+        }
+    }
+}
+
+priv fn pwh_spawn_warm_worker(
+    player_bin: str,
+    width: str,
+    height: str,
+    gmem_opt: Option<str>,
+    meta_dir: str,
+    meta_path: str,
+    fp: str,
+) -> Option<(i32, str)>
+needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let pid = std.sys.Process.pid()
+    let ts = std.perf.now_ns()
+    let dig = pe_codec.digest("${pid}:${ts}:${meta_path}")
+    let cid = "pe-pw-${pid}-${dig[0u64..16u64]}"
+    let sock_dir = "${meta_dir}/run-${cid}"
+    let port_path = "${sock_dir}/port"
+    let _ = try std.sys.Fs.make_dir_all(meta_dir)
+    let _ = try std.sys.Fs.remove_tree(sock_dir)
+    if (try std.sys.Fs.create_dir_mode(sock_dir, 448u32)).is_err() {
+        return .None
+    }
+
+    let scmd = std.sys.command(player_bin)
+    std.sys.arg(mut scmd, "--preview-worker")
+    std.sys.arg(mut scmd, sock_dir)
+    std.sys.arg(mut scmd, "--listen")
+    std.sys.arg(mut scmd, "--headless")
+    std.sys.arg(mut scmd, "--width")
+    std.sys.arg(mut scmd, width)
+    std.sys.arg(mut scmd, "--height")
+    std.sys.arg(mut scmd, height)
+    if gmem_opt is .Some(mb) {
+        std.sys.arg(mut scmd, "--graphics-memory")
+        std.sys.arg(mut scmd, mb)
+    }
+    let sopts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(scmd, sopts) catch {
+        _ => {
+            let _ = try std.sys.Fs.remove_tree(sock_dir)
+            return .None
+        }
+    }
+
+    let deadline_ns = std.perf.now_ns() + PWH_STARTUP_TIMEOUT_NS
+    let connected_raw = -1i32
+    let bound_port = 0u16
+    loop {
+        let ptxt_opt: Option<str> = try std.sys.Fs.read_text(port_path)
+        if ptxt_opt is .Some(ptxt) {
+            if pwh_parse_port_str(ptxt) is .Some(p) {
+                if pwh_connect_loopback(p) is .Some(fd) {
+                    bound_port = p
+                    connected_raw = std.os.into_raw(move fd)
+                    break
+                }
+            }
+        }
+        let exited = child.try_wait() catch { _ => .Some(std.sys.Exit.Unknown) }
+        if exited is .Some(_) {
+            child.abort()
+            let _ = try std.sys.Fs.remove_tree(sock_dir)
+            return .None
+        }
+        if std.perf.now_ns() >= deadline_ns {
+            child.abort()
+            let _ = try std.sys.Fs.remove_tree(sock_dir)
+            return .None
+        }
+        std.sys.Clock.sleep(std.time.millis(2i64))
+    }
+
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(de) => {
+            let std.sys.IoDetachError { child: back, error: _ } = move de
+            back.abort()
+            let cfd = std.os.from_raw(connected_raw)
+            std.sys.Net.close_quiet(move cfd)
+            let _ = try std.sys.Fs.remove_tree(sock_dir)
+            return .None
+        }
+    }
+
+    let jb = engine.JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"channel\":")
+    jb.push_str("run-${cid}")
+    jb.push_raw(",\"dir\":")
+    jb.push_str(sock_dir)
+    jb.push_raw(",\"port\":")
+    jb.push_u64(bound_port.to_u64())
+    jb.push_raw(",\"fingerprint\":")
+    jb.push_str(fp)
+    jb.push_byte(125u8)
+    let _ = try std.sys.Fs.write_atomic(meta_path, std.bytes.of_str(jb.into_str()).view_of())
+    .Some((connected_raw, "run-${cid}"))
+}
+
+priv fn try_warm_preview_worker_cmd(project_root: str, cmd: std.sys.Command) -> Result<Option<std.sys.Output>, std.sys.IoError>
+needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    if project_root.is_empty() { return .Ok(.None) }
+    if cmd.args.len() < 2u64 || cmd.args[0u64] != "--preview-worker" { return .Ok(.None) }
+    for i in 0u64..cmd.args.len() {
+        if cmd.args[i] == "--listen" { return .Ok(.None) }
+    }
+
+    let player_bin = cmd.program
+    let work_base = cmd.args[1u64]
+    let width_str = "960"
+    let height_str = "540"
+    let gmem_opt: Option<str> = .None
+    let ai = 2u64
+    while ai < cmd.args.len() {
+        let a = cmd.args[ai]
+        if a == "--width" && ai + 1u64 < cmd.args.len() {
+            width_str = cmd.args[ai + 1u64].clone()
+            ai += 2u64
+        } else if a == "--height" && ai + 1u64 < cmd.args.len() {
+            height_str = cmd.args[ai + 1u64].clone()
+            ai += 2u64
+        } else if a == "--graphics-memory" && ai + 1u64 < cmd.args.len() {
+            gmem_opt = .Some(cmd.args[ai + 1u64].clone())
+            ai += 2u64
+        } else {
+            ai += 1u64
+        }
+    }
+
+    let req_path = "${work_base}/preview_request.json"
+    let resp_path = "${work_base}/preview_response.json"
+    let req_raw = std.sys.Fs.read_text(req_path) catch { _ => return .Ok(.None) }
+    let .Ok(req_val) = engine.parse_json_obj(req_raw) else { return .Ok(.None) }
+    let sid = engine.j_opt_str(req_val, "session") ?? ""
+    if sid.is_empty() { return .Ok(.None) }
+
+    let timeout_ns = if cmd.timeout_ns > 0u64 { cmd.timeout_ns } else { 120_000_000_000u64 }
+    let fp = pwh_player_fingerprint(player_bin, gmem_opt)
+    let meta_dir = pwh_meta_dir(project_root)
+    let meta_path = pwh_meta_path(project_root, sid)
+    let watch_dir = "${project_root}/.engine"
+
+    // Try up to 2 attempts: attempt 0 may reuse a warm worker; if it closed idle on race, attempt 1 spawns fresh.
+    for attempt in 0u32..2u32 {
+        let (fd_raw, ch, reused) = if attempt == 0u32 {
+            match pwh_try_connect_existing(meta_path, fp) {
+                .Some((f, c)) => (f, c, true)
+                .None => match pwh_spawn_warm_worker(player_bin, width_str, height_str, gmem_opt, meta_dir, meta_path, fp) {
+                    .Some((f, c)) => (f, c, false)
+                    .None => return .Ok(.None)
+                }
+            }
+        } else {
+            match pwh_spawn_warm_worker(player_bin, width_str, height_str, gmem_opt, meta_dir, meta_path, fp) {
+                .Some((f, c)) => (f, c, false)
+                .None => return .Ok(.None)
+            }
+        }
+
+        let sfd = std.os.from_raw(fd_raw)
+        let _ = try std.sys.Net.set_nonblocking(sfd, true)
+        let _ = std.os.into_raw(move sfd)
+
+        let deadline_ns = std.perf.now_ns() + timeout_ns
+        let wire = "${pwh_inject_fields(req_raw, ch, watch_dir)}\n"
+        let sent_ok = pwh_send_all(fd_raw, std.bytes.of_str(wire).view_of(), deadline_ns)
+        let outcome = if sent_ok { pwh_recv_line(fd_raw, deadline_ns) } else { PwhRecvOutcome.EofEmpty }
+
+        let close_fd = std.os.from_raw(fd_raw)
+        std.sys.Net.close_quiet(move close_fd)
+
+        match move outcome {
+            .Line { text } => {
+                if (try std.sys.Fs.write_atomic(resp_path, std.bytes.of_str("${text}\n").view_of())).is_err() {
+                    return .Ok(.None)
+                }
+                return .Ok(.Some(std.sys.Output {
+                    status: std.sys.Exit.Code { code: 0u8 }
+                    stdout: ""
+                    stderr: ""
+                }))
+            }
+            .EofEmpty => {
+                let _ = try std.sys.Fs.remove(meta_path)
+                if reused && attempt == 0u32 { continue }
+                return .Ok(.None)
+            }
+            .TimedOut => {
+                let _ = try std.sys.Fs.remove(meta_path)
+                return .Err(std.sys.io(std.sys.IoKind.TimedOut, player_bin))
+            }
+            .Failed => {
+                let _ = try std.sys.Fs.remove(meta_path)
+                if reused && attempt == 0u32 { continue }
+                return .Ok(.None)
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+priv layer WarmPreviewProcess(project_root: str): std.sys.Process
+needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        match try_warm_preview_worker_cmd(project_root, cmd) {
+            .Ok(.Some(out)) => move out
+            .Ok(.None) => std.sys.Process.run_status(cmd)?
+            .Err(err) => fail err
+        }
+    }
+    ..
+}
+
+priv fn pwh_enabled(svc: engine.EngineService) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("PE_DISABLE_WARM_PREVIEW") == .Some("1") { return .None }
+    let root = pwh_project_root(svc)
+    if root.is_empty() { return .None }
+    .Some(root)
+}
+
+/// Avoids costly per-file `F_FULLFSYNC` on ephemeral preview scratch, response, and cached
+/// preview/evidence files while preserving atomic rename semantics (and keeping durable
+/// `history.db` SQLite WAL commits and all project source files on synced writes).
+priv layer FastPreviewFs(root: str): std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } {
+        if path.starts_with("${root}/.engine/work/")
+            || path.starts_with("${root}/.engine/previews/")
+            || path.starts_with("${root}/.engine/evidence/")
+            || path.starts_with("${root}/.engine/preview-workers/") {
+            std.sys.Fs.write_atomic(path, bytes.view_of())?
+            return
+        }
+        std.sys.Fs.write(path, bytes)?
+    }
+    ..
+}
+
+/// Executes `render.capture` using the session's persistent detached warm preview worker.
+pub fn host_execute_render_capture(
+    mut svc: engine.EngineService,
+    home: str,
+    args_json: str,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let .Some(root) = pwh_enabled(svc) else { return engine.execute_render_capture(mut svc, home, args_json) }
+    provide { FastPreviewFs(root.clone()), WarmPreviewProcess(root) } {
+        engine.execute_render_capture(mut svc, home, args_json)
+    }
+}
+
+/// Executes `view.diagnose` using the session's persistent detached warm preview worker.
+pub fn host_execute_view_diagnose(
+    mut svc: engine.EngineService,
+    home: str,
+    args_json: str,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let .Some(root) = pwh_enabled(svc) else { return engine.execute_view_diagnose(mut svc, home, args_json) }
+    provide { FastPreviewFs(root.clone()), WarmPreviewProcess(root) } {
+        engine.execute_view_diagnose(mut svc, home, args_json)
+    }
+}
+
+/// Executes `render.sweep` using the session's persistent detached warm preview worker.
+pub fn host_execute_render_sweep(
+    mut svc: engine.EngineService,
+    home: str,
+    args_json: str,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let .Some(root) = pwh_enabled(svc) else { return engine.execute_render_sweep(mut svc, home, args_json) }
+    provide { FastPreviewFs(root.clone()), WarmPreviewProcess(root) } {
+        engine.execute_render_sweep(mut svc, home, args_json)
+    }
+}
+
+test "preview_worker_host sanitizes ids, parses loopback ports, and injects auth+fastReport fields" {
+    assert pwh_sanitize_id("s_abc-123") == "s_abc-123"
+    assert pwh_sanitize_id("../bad/id:1") == "___bad_id_1"
+    assert pwh_sanitize_id("") == "default"
+    assert pwh_parse_port_str("51234\n") == .Some(51234u16)
+    assert pwh_parse_port_str("0") is .None
+    assert pwh_parse_port_str("70000") is .None
+    assert pwh_parse_port_str("abc") is .None
+    let injected = pwh_inject_fields("{\"session\":\"s1\",\"width\":960}", "run-ch1", "/tmp/proj/.engine")
+    let parsed = std.json.Value.parse(injected) catch { _ => std.json.Value.Null }
+    assert engine.j_opt_str(parsed, "channel") == .Some("run-ch1")
+    assert engine.j_opt_str(parsed, "watchDir") == .Some("/tmp/proj/.engine")
+    assert (parsed.get_view("fastReport") ?? std.json.Value.Null).as_bool() == .Some(true)
+    assert engine.j_opt_str(parsed, "session") == .Some("s1")
+}
