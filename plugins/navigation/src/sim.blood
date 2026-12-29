@@ -25,19 +25,6 @@ pub struct WalkabilityGrid {
     pub heights_mm: Vec<i32>
 }
 
-pub fn WalkabilityGrid.clone_grid(g: WalkabilityGrid) -> WalkabilityGrid {
-    let cells = Vec.with_capacity<u8>(g.cells.len())
-    for i in 0u64..g.cells.len() { cells.push(g.cells[i]) }
-    let offs = Vec.with_capacity<u32>(g.height_offsets.len())
-    for i in 0u64..g.height_offsets.len() { offs.push(g.height_offsets[i]) }
-    let mm = Vec.with_capacity<i32>(g.heights_mm.len())
-    for i in 0u64..g.heights_mm.len() { mm.push(g.heights_mm[i]) }
-    WalkabilityGrid {
-        width: g.width, height: g.height, bounds: g.bounds, spacing: g.spacing,
-        cells: move cells, has_heights: g.has_heights, height_offsets: move offs, heights_mm: move mm,
-    }
-}
-
 @deterministic
 pub fn WalkabilityGrid.from_mesh<G: pe_walk.Ground, X, B: pe_walk.WalkBodies + pe_walk.WalkQuestions<G, X>>(mesh: pe_walk.NavMesh, terrain: G, physics: B, profile: str) -> WalkabilityGrid fails { pe_walk.NavError } {
     let preview = pe_walk.Preview {
@@ -377,6 +364,10 @@ pub fn NavSolid.contains_foot(s: NavSolid, point: pe_math.Vec3, agent_radius: f3
 // Runtime State (`NavPluginState`: `PluginState` + `NavProvider`)
 // ============================================================================
 
+priv fn shared_grid(move grid: Option<WalkabilityGrid>) -> Option<std.Cow<WalkabilityGrid>> {
+    match move grid { .Some(g) => .Some(std.Cow.new(move g)), .None => .None }
+}
+
 /// Activation inputs for zero-cost dormancy check (`NavigationPlugin::is_active`).
 @derive(Copy, Eq, Show)
 pub struct NavActivation {
@@ -405,11 +396,12 @@ pub struct NavPluginState {
     pub agent_radius: f32
     pub agent_height: f32
     pub mesh_revision: Option<str>
-    pub grid: Option<WalkabilityGrid>
-    pub solids: Vec<NavSolid>
-    pub blocker_ids: Vec<str>
+    /// What a level brings stays as it is for many ticks. The copies of a state share it.
+    pub grid: Option<std.Cow<WalkabilityGrid>>
+    pub solids: std.Cow<Vec<NavSolid>>
+    pub blocker_ids: std.Cow<Vec<str>>
     pub live_blockers: Vec<NavSolid>
-    pub terrain: pe_walk.NavTerrain
+    pub terrain: std.Cow<pe_walk.NavTerrain>
     pub frame: [f32; 3]
     /// Compiler-checked `@world_coord` floating-origin coordinate anchor.
     pub anchor: pe_walk.NavWorldAnchor
@@ -422,53 +414,9 @@ pub fn NavPluginState.default() -> NavPluginState {
         wade_depth: 0.35f32, height_tolerance: pe_walk.DEFAULT_HEIGHT_TOLERANCE,
         agent_radius: pe_walk.DEFAULT_AGENT_RADIUS, agent_height: pe_walk.DEFAULT_AGENT_HEIGHT,
         mesh_revision: .None, grid: .None,
-        solids: Vec.new<NavSolid>(), blocker_ids: Vec.new<str>(), live_blockers: Vec.new<NavSolid>(),
-        terrain: pe_walk.NavTerrain.default(), frame: [0.0f32, 0.0f32, 0.0f32],
+        solids: std.Cow.new(Vec.new<NavSolid>()), blocker_ids: std.Cow.new(Vec.new<str>()), live_blockers: Vec.new<NavSolid>(),
+        terrain: std.Cow.new(pe_walk.NavTerrain.default()), frame: [0.0f32, 0.0f32, 0.0f32],
         anchor: pe_walk.NavWorldAnchor.zero(),
-    }
-}
-
-pub fn NavPluginState.clone_state(s: NavPluginState) -> NavPluginState {
-    let solids = Vec.with_capacity<NavSolid>(s.solids.len())
-    for i in 0u64..s.solids.len() { solids.push(s.solids[i].clone_solid()) }
-    let bids = Vec.with_capacity<str>(s.blocker_ids.len())
-    for i in 0u64..s.blocker_ids.len() { bids.push(s.blocker_ids[i].clone()) }
-    let lbs = Vec.with_capacity<NavSolid>(s.live_blockers.len())
-    for i in 0u64..s.live_blockers.len() { lbs.push(s.live_blockers[i].clone_solid()) }
-    let anchor_lbs = Vec.with_capacity<std.WorldPos>(s.anchor.live_blocker_centers.len())
-    for i in 0u64..s.anchor.live_blocker_centers.len() { anchor_lbs.push(s.anchor.live_blocker_centers[i]) }
-    let anchor_ft = Vec.with_capacity<std.WorldPos>(s.anchor.follower_targets.len())
-    for i in 0u64..s.anchor.follower_targets.len() { anchor_ft.push(s.anchor.follower_targets[i]) }
-    NavPluginState {
-        tick: s.tick, seed: s.seed, config: s.config.clone_cfg(), bounds: s.bounds,
-        water_y: s.water_y, max_slope_cos: s.max_slope_cos, wade_depth: s.wade_depth,
-        height_tolerance: s.height_tolerance, agent_radius: s.agent_radius, agent_height: s.agent_height,
-        mesh_revision: match s.mesh_revision { .Some(r) => .Some(r.clone()), .None => .None },
-        grid: match s.grid { .Some(g) => .Some(g.clone_grid()), .None => .None },
-        solids: move solids, blocker_ids: move bids, live_blockers: move lbs,
-        terrain: s.terrain.clone_terrain(), frame: s.frame,
-        anchor: pe_walk.NavWorldAnchor { frame: s.anchor.frame, live_blocker_centers: move anchor_lbs, follower_targets: move anchor_ft },
-    }
-}
-
-/// Lightweight per-tick clone omitting immutable static tables (`grid`, `solids`, `blocker_ids`)
-/// so tick staging and rollback swap them in O(1) without cloning megabytes of height/cell arrays.
-pub fn NavPluginState.clone_without_tables(s: NavPluginState) -> NavPluginState {
-    let lbs = Vec.with_capacity<NavSolid>(s.live_blockers.len())
-    for i in 0u64..s.live_blockers.len() { lbs.push(s.live_blockers[i].clone_solid()) }
-    let anchor_lbs = Vec.with_capacity<std.WorldPos>(s.anchor.live_blocker_centers.len())
-    for i in 0u64..s.anchor.live_blocker_centers.len() { anchor_lbs.push(s.anchor.live_blocker_centers[i]) }
-    let anchor_ft = Vec.with_capacity<std.WorldPos>(s.anchor.follower_targets.len())
-    for i in 0u64..s.anchor.follower_targets.len() { anchor_ft.push(s.anchor.follower_targets[i]) }
-    NavPluginState {
-        tick: s.tick, seed: s.seed, config: s.config.clone_cfg(), bounds: s.bounds,
-        water_y: s.water_y, max_slope_cos: s.max_slope_cos, wade_depth: s.wade_depth,
-        height_tolerance: s.height_tolerance, agent_radius: s.agent_radius, agent_height: s.agent_height,
-        mesh_revision: match s.mesh_revision { .Some(r) => .Some(r.clone()), .None => .None },
-        grid: .None,
-        solids: Vec.new<NavSolid>(), blocker_ids: Vec.new<str>(), live_blockers: move lbs,
-        terrain: s.terrain.clone_terrain(), frame: s.frame,
-        anchor: pe_walk.NavWorldAnchor { frame: s.anchor.frame, live_blocker_centers: move anchor_lbs, follower_targets: move anchor_ft },
     }
 }
 
@@ -561,9 +509,9 @@ pub fn NavPluginState.from_scene(
         height_tolerance: pe_walk.canon_f32(config.height_tolerance),
         agent_radius: pe_walk.canon_f32(agent_radius),
         agent_height: pe_walk.canon_f32(agent_height),
-        mesh_revision: move mesh_revision, grid: move grid,
-        solids: move solids, blocker_ids: move blocker_ids, live_blockers: move live_blockers,
-        terrain: terrain.clone_terrain(), frame: [0.0f32, 0.0f32, 0.0f32],
+        mesh_revision: move mesh_revision, grid: shared_grid(move grid),
+        solids: std.Cow.new(move solids), blocker_ids: std.Cow.new(move blocker_ids), live_blockers: move live_blockers,
+        terrain: std.Cow.new(terrain.clone_terrain()), frame: [0.0f32, 0.0f32, 0.0f32],
         anchor: pe_walk.NavWorldAnchor.zero(),
     }
     st.sync_anchor()
@@ -572,10 +520,10 @@ pub fn NavPluginState.from_scene(
 
 @deterministic
 pub fn NavPluginState.sync_live_blockers(mut s: NavPluginState, physics: pe_walk.NavPhysics) {
-    if s.blocker_ids.is_empty() { return }
+    if s.blocker_ids.view().is_empty() { return }
     s.live_blockers.clear()
-    for i in 0u64..s.blocker_ids.len() {
-        let bid = s.blocker_ids[i]
+    for i in 0u64..s.blocker_ids.view().len() {
+        let bid = s.blocker_ids.view()[i]
         if physics.body_view(bid) is .Some(e) {
             s.live_blockers.push(NavSolid.from_shape(bid.clone(), e.body.shape, e.pose.translation, e.pose.rotation, e.pose.enabled))
         }
@@ -587,17 +535,17 @@ pub fn NavPluginState.sync_live_blockers(mut s: NavPluginState, physics: pe_walk
 /// (zero full body copying per tick).
 @deterministic
 pub fn NavPluginState.sync_world_blockers(mut s: NavPluginState, physics: world.Physics, refs: [Option<world.BodyRef>]) {
-    if s.blocker_ids.is_empty() { return }
+    if s.blocker_ids.view().is_empty() { return }
     s.live_blockers.clear()
-    for i in 0u64..s.blocker_ids.len() {
-        let bid = s.blocker_ids[i]
+    for i in 0u64..s.blocker_ids.view().len() {
+        let bid = s.blocker_ids.view()[i]
         let found: Option<world.BodyRef> = if i < refs.len() && refs[i] is .Some(r) {
             .Some(r)
         } else {
             physics.body_ref(bid)
         }
         if found is .Some(bref) && physics.body_at(bref) is .Some(e) {
-            s.live_blockers.push(NavSolid.from_world_shape(bid.clone(), e.body.shape, e.pose.translation, e.pose.rotation, e.pose.enabled))
+            s.live_blockers.push(NavSolid.from_world_shape(bid.clone(), e.body.view().shape, e.pose.translation, e.pose.rotation, e.pose.enabled))
         }
     }
     s.sync_anchor()
@@ -635,10 +583,10 @@ pub fn NavPluginState.is_walkable_world(n: NavPluginState, point: pe_math.Vec3, 
         return false
     }
     if n.grid is .Some(g) {
-        return g.is_walkable(local, n.height_tolerance)
+        return g.view().is_walkable(local, n.height_tolerance)
     }
-    for i in 0u64..n.solids.len() {
-        if n.solids[i].contains_foot(local, n.agent_radius, n.agent_height) { return false }
+    for i in 0u64..n.solids.view().len() {
+        if n.solids.view()[i].contains_foot(local, n.agent_radius, n.agent_height) { return false }
     }
     if wt is .Some(terrain) {
         if terrain.form is .Void { return false }
@@ -659,7 +607,7 @@ pub fn NavPluginState.is_walkable_world(n: NavPluginState, point: pe_math.Vec3, 
 pub fn NavPluginState.floor_world(n: NavPluginState, from: pe_math.Vec3, to: pe_math.Vec3, wt: Option<world.Terrain>) -> Option<f32> {
     let frame = pe_math.Vec3.from_array(n.frame)
     let y = match n.grid {
-        .Some(g) => match g.follow(from.sub(frame), to.sub(frame), n.height_tolerance) {
+        .Some(g) => match g.view().follow(from.sub(frame), to.sub(frame), n.height_tolerance) {
             .Some(fy) => {
                 let wy = fy + frame.y
                 if std.f32.abs(wy - to.y) > n.height_tolerance { wy } else { to.y }
@@ -688,11 +636,12 @@ pub fn NavPluginState.is_walkable_on(n: NavPluginState, point: pe_math.Vec3, ter
     if local.x < n.bounds[0u64] || local.x > n.bounds[2u64] || local.z < n.bounds[1u64] || local.z > n.bounds[3u64] {
         return false
     }
-    if n.grid is .Some(g) {
-        return g.is_walkable(local, n.height_tolerance)
+    if n.grid is .Some(shared) {
+        let g: view std.Cow<WalkabilityGrid> = shared
+        return g.view().is_walkable(local, n.height_tolerance)
     }
-    for i in 0u64..n.solids.len() {
-        if n.solids[i].contains_foot(local, n.agent_radius, n.agent_height) { return false }
+    for i in 0u64..n.solids.view().len() {
+        if n.solids.view()[i].contains_foot(local, n.agent_radius, n.agent_height) { return false }
     }
     if terrain.form is .Void { return false }
     if terrain.hole(local.x, local.z) { return false }
@@ -710,7 +659,7 @@ pub fn NavPluginState.is_walkable_on(n: NavPluginState, point: pe_math.Vec3, ter
 pub fn NavPluginState.floor_on(n: NavPluginState, from: pe_math.Vec3, to: pe_math.Vec3, terrain: world.Terrain) -> Option<f32> {
     let frame = pe_math.Vec3.from_array(n.frame)
     let y = match n.grid {
-        .Some(g) => match g.follow(from.sub(frame), to.sub(frame), n.height_tolerance) {
+        .Some(g) => match g.view().follow(from.sub(frame), to.sub(frame), n.height_tolerance) {
             .Some(fy) => {
                 let wy = fy + frame.y
                 if std.f32.abs(wy - to.y) > n.height_tolerance { wy } else { to.y }
@@ -788,7 +737,7 @@ pub fn NavPluginState.from_world_scene(
         for i in 0u64..blocker_ids.len() {
             let bid = blocker_ids[i]
             if physics.body_ref(bid) is .Some(bref) && physics.body_at(bref) is .Some(e) {
-                live_blockers.push(NavSolid.from_world_shape(bid.clone(), e.body.shape, e.pose.translation, e.pose.rotation, e.pose.enabled))
+                live_blockers.push(NavSolid.from_world_shape(bid.clone(), e.body.view().shape, e.pose.translation, e.pose.rotation, e.pose.enabled))
             }
         }
         out_mesh = .Some(move mesh)
@@ -796,8 +745,8 @@ pub fn NavPluginState.from_world_scene(
         for i in 0u64..physics.ref_count() {
             let .Some(bref) = physics.ref_at(i) else { continue }
             let .Some(e) = physics.body_at(bref) else { continue }
-            if (e.body.kind is .Static) && !e.body.sensor && e.pose.enabled {
-                solids.push(NavSolid.from_world_shape("body:${e.id}", e.body.shape, e.pose.translation, e.pose.rotation, true))
+            if (e.body.view().kind is .Static) && !e.body.view().sensor && e.pose.enabled {
+                solids.push(NavSolid.from_world_shape("body:${e.id}", e.body.view().shape, e.pose.translation, e.pose.rotation, true))
             }
         }
         solids.sort_by(|a: NavSolid, b: NavSolid| -> Ordering { pe_codec.cmp_str_bytes(a.id, b.id) })
@@ -810,9 +759,9 @@ pub fn NavPluginState.from_world_scene(
         height_tolerance: pe_walk.canon_f32(config.height_tolerance),
         agent_radius: pe_walk.canon_f32(agent_radius),
         agent_height: pe_walk.canon_f32(agent_height),
-        mesh_revision: move mesh_revision, grid: move grid,
-        solids: move solids, blocker_ids: move blocker_ids, live_blockers: move live_blockers,
-        terrain: world_terrain_to_nav(terrain), frame: [0.0f32, 0.0f32, 0.0f32],
+        mesh_revision: move mesh_revision, grid: shared_grid(move grid),
+        solids: std.Cow.new(move solids), blocker_ids: std.Cow.new(move blocker_ids), live_blockers: move live_blockers,
+        terrain: std.Cow.new(world_terrain_to_nav(terrain)), frame: [0.0f32, 0.0f32, 0.0f32],
         anchor: pe_walk.NavWorldAnchor.zero(),
     }
     st.sync_anchor()
@@ -831,17 +780,17 @@ impl pe_plugin.NavProvider for NavPluginState {
             return false
         }
         if n.grid is .Some(g) {
-            return g.is_walkable(local, n.height_tolerance)
+            return g.view().is_walkable(local, n.height_tolerance)
         }
-        for i in 0u64..n.solids.len() {
-            if n.solids[i].contains_foot(local, n.agent_radius, n.agent_height) { return false }
+        for i in 0u64..n.solids.view().len() {
+            if n.solids.view()[i].contains_foot(local, n.agent_radius, n.agent_height) { return false }
         }
-        if n.terrain.form is .Void { return false }
-        if n.terrain.hole(local.x, local.z) || !n.terrain.walkable(local.x, local.z) { return false }
-        let floor_y = n.terrain.height(local.x, local.z)
+        if n.terrain.view().form is .Void { return false }
+        if n.terrain.view().hole(local.x, local.z) || !n.terrain.view().walkable(local.x, local.z) { return false }
+        let floor_y = n.terrain.view().height(local.x, local.z)
         if std.f32.abs(local.y - floor_y) > n.height_tolerance { return false }
-        if n.terrain.normal(local.x, local.z).y + 1.0e-4f32 < n.max_slope_cos { return false }
-        if n.terrain.water_at(local.x, local.z) && n.water_y - floor_y > n.wade_depth + 1.0e-4f32 {
+        if n.terrain.view().normal(local.x, local.z).y + 1.0e-4f32 < n.max_slope_cos { return false }
+        if n.terrain.view().water_at(local.x, local.z) && n.water_y - floor_y > n.wade_depth + 1.0e-4f32 {
             return false
         }
         true
@@ -850,7 +799,7 @@ impl pe_plugin.NavProvider for NavPluginState {
     fn floor(n: NavPluginState, from: pe_math.Vec3, to: pe_math.Vec3) -> Option<f32> {
         let frame = pe_math.Vec3.from_array(n.frame)
         let y = match n.grid {
-            .Some(g) => match g.follow(from.sub(frame), to.sub(frame), n.height_tolerance) {
+            .Some(g) => match g.view().follow(from.sub(frame), to.sub(frame), n.height_tolerance) {
                 .Some(fy) => {
                     let wy = fy + frame.y
                     if std.f32.abs(wy - to.y) > n.height_tolerance { wy } else { to.y }
@@ -990,7 +939,8 @@ impl pe_plugin.PluginState for NavPluginState {
 
         // Optional WalkabilityGrid
         match s.grid {
-            .Some(g) => {
+            .Some(shared) => {
+                let g: view WalkabilityGrid = shared.view()
                 b.push_byte(1u8)
                 b.push_u32_le(g.width)
                 b.push_u32_le(g.height)
@@ -1008,17 +958,17 @@ impl pe_plugin.PluginState for NavPluginState {
         }
 
         // Static solids
-        b.push_u32_le(s.solids.len().to_u32())
-        for i in 0u64..s.solids.len() { bin_push_solid(mut b, s.solids[i]) }
+        b.push_u32_le(s.solids.view().len().to_u32())
+        for i in 0u64..s.solids.view().len() { bin_push_solid(mut b, s.solids.view()[i]) }
 
         // Blocker IDs & live blockers
-        b.push_u32_le(s.blocker_ids.len().to_u32())
-        for i in 0u64..s.blocker_ids.len() { bin_push_str(mut b, s.blocker_ids[i]) }
+        b.push_u32_le(s.blocker_ids.view().len().to_u32())
+        for i in 0u64..s.blocker_ids.view().len() { bin_push_str(mut b, s.blocker_ids.view()[i]) }
         b.push_u32_le(s.live_blockers.len().to_u32())
         for i in 0u64..s.live_blockers.len() { bin_push_solid(mut b, s.live_blockers[i]) }
 
         // Terrain JSON bytes
-        bin_push_str(mut b, s.terrain.to_json_str())
+        bin_push_str(mut b, s.terrain.view().to_json_str())
 
         // Non-zero floating-origin frame
         if s.frame[0u64] != 0.0f32 || s.frame[1u64] != 0.0f32 || s.frame[2u64] != 0.0f32 {
@@ -1125,8 +1075,8 @@ impl pe_plugin.PluginState for NavPluginState {
         s = NavPluginState {
             tick, seed, config: move config, bounds, water_y, max_slope_cos, wade_depth,
             height_tolerance, agent_radius, agent_height, mesh_revision: move mesh_revision,
-            grid: move grid, solids: move solids, blocker_ids: move blocker_ids,
-            live_blockers: move live_blockers, terrain: move terrain, frame,
+            grid: shared_grid(move grid), solids: std.Cow.new(move solids), blocker_ids: std.Cow.new(move blocker_ids),
+            live_blockers: move live_blockers, terrain: std.Cow.new(move terrain), frame,
             anchor: pe_walk.NavWorldAnchor.zero(),
         }
         s.sync_anchor()

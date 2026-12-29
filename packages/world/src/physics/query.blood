@@ -61,7 +61,7 @@ pub enum PhysicsQuery {
 /// A question after its checks: which solid goes from where along which way, and who counts.
 struct Asked {
     shape: Shape
-    built: Built
+    built: std.Cow<Built>
     p: pe_math.DVec3
     q: pe_math.DQuat
     travel: pe_math.DVec3
@@ -85,9 +85,9 @@ struct Asked {
 const GROUND_PLACE: u64 = 18446744073709551615u64
 const NO_PLACE: u64 = 18446744073709551614u64
 
-fn Asked.new_in(shape: Shape, move built: Built, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3, plane: Option<Plane>) -> Asked {
+fn Asked.new_in(shape: Shape, move built: std.Cow<Built>, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3, plane: Option<Plane>) -> Asked {
     let none = pe_math.DVec3.zero()
-    let space = shape_swept_bounds_in(shape, built, p, q, travel, none, none, plane).grow(CAST_EPS)
+    let space = shape_swept_bounds_in(shape, built.view(), p, q, travel, none, none, plane).grow(CAST_EPS)
     Asked {
         shape: shape.clone_shape(), built: move built, p: p, q: q, travel: travel
         length: travel.length()
@@ -100,7 +100,7 @@ fn Asked.new_in(shape: Shape, move built: Built, p: pe_math.DVec3, q: pe_math.DQ
     }
 }
 
-fn Asked.new(shape: Shape, move built: Built, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3) -> Asked {
+fn Asked.new(shape: Shape, move built: std.Cow<Built>, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3) -> Asked {
     Asked.new_in(shape, move built, p, q, travel, .None)
 }
 
@@ -130,15 +130,15 @@ fn Asked.probe(a: Asked, plane: Option<Plane>) -> QueryProbe {
 /// already tested exact current bounds for all non-kinematic bodies.
 priv fn Asked.meets_indexed(a: Asked, e: BodyEntry, place: u64, indexed: bool) -> Option<Found> {
     if !e.pose.enabled || place == a.left_out[0u64] || place == a.left_out[1u64] { return .None }
-    if (e.body.layer & a.mask) == 0u32 || (e.body.mask & a.layer) == 0u32 || (e.body.sensor && !a.sensors) { return .None }
+    if (e.body.view().layer & a.mask) == 0u32 || (e.body.view().mask & a.layer) == 0u32 || (e.body.view().sensor && !a.sensors) { return .None }
     let (at, facing) = e.stand(a.led, a.led_rate)
-    if !indexed || a.led || (e.body.kind is .Kinematic) {
-        if !a.space.intersects(shape_bounds_in(e.body.shape, e.built, at, facing, a.plane)) { return .None }
+    if !indexed || a.led || (e.body.view().kind is .Kinematic) {
+        if !a.space.intersects(shape_bounds_in(e.body.view().shape, e.built.view(), at, facing, a.plane)) { return .None }
     }
     let cast = if a.length == 0.0 {
-        overlap_shape_at_in(a.shape, a.built, a.p, a.q, e.body.shape, e.built, at, facing, a.keep, a.plane)
+        overlap_shape_at_in(a.shape, a.built.view(), a.p, a.q, e.body.view().shape, e.built.view(), at, facing, a.keep, a.plane)
     } else {
-        cast_shape_at_in(a.shape, a.built, a.p, a.q, a.travel, e.body.shape, e.built, at, facing, a.keep, false, a.plane)
+        cast_shape_at_in(a.shape, a.built.view(), a.p, a.q, a.travel, e.body.view().shape, e.built.view(), at, facing, a.keep, false, a.plane)
     }
     match cast { .Some(c) => .Some(Found.new(place, c, a.length)), .None => .None }
 }
@@ -146,16 +146,16 @@ priv fn Asked.meets_indexed(a: Asked, e: BodyEntry, place: u64, indexed: bool) -
 /// Whether the solid meets a body, without saying where.
 priv fn Asked.touches_indexed(a: Asked, e: BodyEntry, place: u64, indexed: bool) -> bool {
     if !e.pose.enabled || place == a.left_out[0u64] || place == a.left_out[1u64] { return false }
-    if (e.body.layer & a.mask) == 0u32 || (e.body.mask & a.layer) == 0u32 || (e.body.sensor && !a.sensors) { return false }
-    if !indexed || (e.body.kind is .Kinematic) {
+    if (e.body.view().layer & a.mask) == 0u32 || (e.body.view().mask & a.layer) == 0u32 || (e.body.view().sensor && !a.sensors) { return false }
+    if !indexed || (e.body.view().kind is .Kinematic) {
         if !a.space.intersects(e.bounds_in(a.plane)) { return false }
     }
-    e.cast_in(a.shape, a.built, a.p, a.q, a.travel, false, .Any, true, a.plane) is .Some(_)
+    e.cast_in(a.shape, a.built.view(), a.p, a.q, a.travel, false, .Any, true, a.plane) is .Some(_)
 }
 
 fn Asked.meets_ground(a: Asked, w: Physics, terrain: Terrain) -> Option<Found> {
     if !(a.plane is .None) || !a.ground || a.layer == 0u32 || (a.mask & w.config.terrain_layer) == 0u32 { return .None }
-    match surface_cast_linear(a.shape, a.built, a.p, a.q, a.travel, terrain, a.keep) {
+    match surface_cast_linear(a.shape, a.built.view(), a.p, a.q, a.travel, terrain, a.keep) {
         .Some(c) => .Some(Found.new(GROUND_PLACE, c, a.length))
         .None => .None
     }
@@ -173,7 +173,7 @@ priv fn ask(shape: Shape, move built: Built, translation: [f32; 3], rotation: [f
         pl.rotation(rotation)?
         pl.linear(arr_f32(travel))?
     }
-    .Ok(Asked.new_in(shape, move built, vec3_d(translation), quat_d(rotation), travel, plane))
+    .Ok(Asked.new_in(shape, std.Cow.new(move built), vec3_d(translation), quat_d(rotation), travel, plane))
 }
 
 fn ask_ray_in(origin: [f32; 3], direction: [f32; 3], distance: f32, plane: Option<Plane>) -> Result<Asked, str> {
@@ -240,21 +240,21 @@ fn Found.new(place: u64, cast: CastHit, length: f64) -> Found {
 }
 
 /// The nearer one comes first, then the deeper one, then the name.
-fn Found.before(a: Found, b: Found, entries: [BodyEntry]) -> bool {
+fn Found.before(a: Found, b: Found, entries: [std.Cow<BodyEntry>]) -> bool {
     if a.distance != b.distance { return a.distance < b.distance }
     if a.depth != b.depth { return a.depth > b.depth }
     // Bodies stand in the order of their names, the ground does not
     if a.place != GROUND_PLACE && b.place != GROUND_PLACE { return a.place < b.place }
     if a.place == b.place { return false }
-    if a.place == GROUND_PLACE { return pe_codec.cmp_str_bytes(GROUND_ID, entries[b.place].id) is .Less }
-    pe_codec.cmp_str_bytes(entries[a.place].id, GROUND_ID) is .Less
+    if a.place == GROUND_PLACE { return pe_codec.cmp_str_bytes(GROUND_ID, entries[b.place].view().id) is .Less }
+    pe_codec.cmp_str_bytes(entries[a.place].view().id, GROUND_ID) is .Less
 }
 
 /// The normal as a `Hit` tells it.
 fn Found.normal(f: Found) -> pe_math.DVec3 { vec3_d(arr_f32(f.cast.contact.n)) }
 
 fn Found.hit_at(
-    f: Found, entries: [BodyEntry], terrain: Terrain, ground: Option<str>,
+    f: Found, entries: [std.Cow<BodyEntry>], terrain: Terrain, ground: Option<str>,
     body_p: pe_math.DVec3, body_q: pe_math.DQuat,
 ) -> Hit {
     let c = f.cast
@@ -282,25 +282,25 @@ fn Found.hit_at(
         hit.surface = resolve_terrain_surface(terrain, ground, on_b, c.contact.n)
         return hit
     }
-    let e = entries[f.place]
+    let e = entries[f.place].view()
     hit.id = e.id.clone()
-    hit.sensor = e.body.sensor
-    hit.surface = e.body.resolve_surface(tri, pt)
+    hit.sensor = e.body.view().sensor
+    hit.surface = e.body.view().resolve_surface(tri, pt)
     if tri is .Some(t) {
         let tu = t.to_u64()
-        if tu < e.body.triangle_sections.len() {
-            hit.section = .Some(e.body.triangle_sections[tu].to_u32())
+        if tu < e.body.view().triangle_sections.len() {
+            hit.section = .Some(e.body.view().triangle_sections[tu].to_u32())
         }
-        hit.uv = e.body.interpolate_uv(body_p, body_q, t, on_b)
+        hit.uv = e.body.view().interpolate_uv(body_p, body_q, t, on_b)
     }
     hit
 }
 
-fn Found.hit(f: Found, entries: [BodyEntry], terrain: Terrain, ground: Option<str>) -> Hit {
+fn Found.hit(f: Found, entries: [std.Cow<BodyEntry>], terrain: Terrain, ground: Option<str>) -> Hit {
     let (bp, bq) = if f.place == GROUND_PLACE {
         (pe_math.DVec3.zero(), pe_math.DQuat.identity())
     } else {
-        (vec3_d(entries[f.place].pose.translation), quat_d(entries[f.place].pose.rotation))
+        (vec3_d(entries[f.place].view().pose.translation), quat_d(entries[f.place].view().pose.rotation))
     }
     f.hit_at(entries, terrain, ground, bp, bq)
 }
@@ -449,18 +449,19 @@ pub struct ProbeFixedRow {
     pub layer: u32
     pub mask: u32
     pub group: u32
-    pub body_hash: [u64; 2]
+    /// The definition itself: a wall that nobody rebuilt since still shares it.
+    pub body: std.Cow<Body>
     pub translation: [f32; 3]
     pub rotation: [f32; 4]
 }
 
 priv fn ProbeFixedRow.matches(row: ProbeFixedRow, w: Physics, e: BodyEntry) -> bool {
     if row.translation != e.pose.translation || row.rotation != e.pose.rotation { return false }
-    if row.layer != e.body.layer || row.mask != e.body.mask || row.group != e.body.group { return false }
-    let cur_ref = BodyRef { index: e.index, generation: w.indices.generations[e.index.to_u64()] }
+    if row.layer != e.body.view().layer || row.mask != e.body.view().mask || row.group != e.body.view().group { return false }
+    let cur_ref = BodyRef { index: e.index, generation: w.indices.view().generations[e.index.to_u64()] }
     let cur_ver = w.shape_version(e.id)
     if row.body_ref == cur_ref && row.shape_version == cur_ver { return true }
-    row.body_hash == hash_body(e.body)
+    row.body.shares(e.body) || row.body == e.body
 }
 
 /// Cached static-body BVH retained across sparse edits for acoustic and occlusion probes
@@ -482,31 +483,6 @@ pub fn ProbeFixed.empty() -> ProbeFixed {
     }
 }
 
-pub fn ProbeFixed.clone_probe_fixed(pf: ProbeFixed) -> ProbeFixed {
-    if pf.generation == 0u64 { return ProbeFixed.empty() }
-    let rows = Vec.with_capacity<ProbeFixedRow>(pf.rows.len())
-    for i in 0u64..pf.rows.len() {
-        let r = pf.rows[i]
-        rows.push(ProbeFixedRow {
-            id: r.id.clone()
-            body_ref: r.body_ref
-            shape_version: r.shape_version
-            layer: r.layer
-            mask: r.mask
-            group: r.group
-            body_hash: r.body_hash
-            translation: r.translation
-            rotation: r.rotation
-        })
-    }
-    ProbeFixed {
-        generation: pf.generation
-        plane: pf.plane
-        rows: move rows
-        bvh: pf.bvh.clone_bvh()
-    }
-}
-
 /// Returns `.Some(remap)` when `pf` matches `w`'s current enabled static bodies exactly
 /// (`crates/world/src/physics/query_index.rs::Fixed::holds`), enabling zero-rebuild reuse across
 /// cloned snapshots while detaching cleanly on any edit (`99e355b26`).
@@ -516,8 +492,8 @@ priv fn ProbeFixed.exact_remap(pf: ProbeFixed, w: Physics) -> Option<Vec<u32>> {
     let remap = Vec.with_capacity<u32>(old_len)
     let oi = 0u64
     for i in 0u64..w.entries.len() {
-        let e = w.entries[i]
-        if !e.pose.enabled || !(e.body.kind is .Static) { continue }
+        let e = w.entries[i].view()
+        if !e.pose.enabled || !(e.body.view().kind is .Static) { continue }
         if oi >= old_len || pf.rows[oi].id != e.id || !pf.rows[oi].matches(w, e) {
             return .None
         }
@@ -536,9 +512,9 @@ pub fn ProbeFixed.holds(pf: ProbeFixed, w: Physics) -> bool {
 /// Adopts a warmed `ProbeFixed` snapshot built by another listener/frame when `w` has not yet
 /// built its own tree (`crates/world/src/physics/query_index.rs::FixedCache`, ER-113 `99e355b26`).
 /// Every reader still validates the tree against its own snapshot; a rebuild detaches only `w`.
-pub fn Physics.adopt_probe_fixed(mut w: Physics, warmed: ProbeFixed) {
-    if w.probe_fixed.generation == 0u64 && warmed.generation > 0u64 {
-        w.probe_fixed = warmed.clone_probe_fixed()
+pub fn Physics.adopt_probe_fixed(mut w: Physics, warmed: std.Cow<ProbeFixed>) {
+    if w.probe_fixed.view().generation == 0u64 && warmed.view().generation > 0u64 {
+        w.probe_fixed = warmed.clone()
     }
 }
 
@@ -557,9 +533,9 @@ priv fn ProbeFixed.for_probes(pf: ProbeFixed, w: Physics) -> Option<QueryIndex> 
     let changed = Vec.new<str>()
     let gone = 0u64
     for i in 0u64..w.entries.len() {
-        let e = w.entries[i]
+        let e = w.entries[i].view()
         if !e.pose.enabled { continue }
-        if e.body.kind is .Static {
+        if e.body.view().kind is .Static {
             let same = false
             while oi < old_len {
                 match pe_codec.cmp_str_bytes(pf.rows[oi].id, e.id) {
@@ -614,7 +590,7 @@ pub struct QueryIndex {
     /// Whether the world's own trees hold, which it keeps from tick to tick.
     fixed_kept: bool
     resting_kept: bool
-    /// Whether tree 0 walks `w.probe_fixed.bvh` translated through `probe_remap`.
+    /// Whether tree 0 walks `w.probe_fixed.view().bvh` translated through `probe_remap`.
     probe_kept: bool
     /// Generation of `w.probe_fixed` this index references (`0` when not a probe index).
     pub probe_generation: u64
@@ -651,8 +627,8 @@ fn Physics.scene_index(w: Physics, mask: u32) -> QueryIndex {
     x.trees = true
     let items = Vec.with_capacity<QueryBvhItem>(w.entries.len())
     for i in 0u64..w.entries.len() {
-        let e = w.entries[i]
-        if !e.pose.enabled || (e.body.layer & mask) == 0u32 { continue }
+        let e = w.entries[i].view()
+        if !e.pose.enabled || (e.body.view().layer & mask) == 0u32 { continue }
         items.push(QueryBvhItem { bounds: e.bounds_in(w.config.plane), entry_idx: i.to_u32() })
     }
     if !items.is_empty() {
@@ -674,11 +650,11 @@ fn QueryIndex.partition_scene(mut x: QueryIndex) {
 pub fn Physics.query_index(w: Physics) -> QueryIndex {
     let bodies = w.entries.view_of()
     let pl = w.config.plane
-    if !w.fixed_bvh_valid && w.probe_fixed.generation > 0u64 {
-        if w.probe_fixed.exact_remap(w) is .Some(remap) {
+    if !w.fixed_bvh_valid && w.probe_fixed.view().generation > 0u64 {
+        if w.probe_fixed.view().exact_remap(w) is .Some(remap) {
             return QueryIndex {
                 trees: true, fixed_kept: false, resting_kept: w.resting_bvh_valid
-                probe_kept: true, probe_generation: w.probe_fixed.generation, changed: .None, probe_remap: move remap
+                probe_kept: true, probe_generation: w.probe_fixed.view().generation, changed: .None, probe_remap: move remap
                 fixed: QueryBvh.empty()
                 resting: if w.resting_bvh_valid { QueryBvh.empty() } else { build_resting_query_bvh(bodies, pl) }
                 rest: build_moving_query_bvh(bodies, pl, w.step_rate)
@@ -702,31 +678,31 @@ pub fn Physics.query_index(w: Physics) -> QueryIndex {
 /// replacements with the mobile bodies instead of rebuilding the town
 /// (`crates/world/src/physics/query_index.rs::Physics::probe_index`).
 pub fn Physics.probe_index(mut w: Physics) -> QueryIndex {
-    if w.probe_fixed.for_probes(w) is .Some(idx) {
+    if w.probe_fixed.view().for_probes(w) is .Some(idx) {
         return move idx
     }
     let pl = w.config.plane
-    let gen = w.probe_fixed.generation + 1u64
+    let gen = w.probe_fixed.view().generation + 1u64
     let rows = Vec.new<ProbeFixedRow>()
     let fixed_items = Vec.new<QueryBvhItem>()
     let remap = Vec.new<u32>()
     let moving = Vec.new<QueryBvhItem>()
     for i in 0u64..w.entries.len() {
-        let e = w.entries[i]
+        let e = w.entries[i].view()
         if !e.pose.enabled { continue }
         let b = e.bounds_in(pl)
-        if e.body.kind is .Static {
+        if e.body.view().kind is .Static {
             let row_idx = rows.len().to_u32()
             fixed_items.push(QueryBvhItem { bounds: b, entry_idx: row_idx })
             remap.push(i.to_u32())
             rows.push(ProbeFixedRow {
                 id: e.id.clone()
-                body_ref: BodyRef { index: e.index, generation: w.indices.generations[e.index.to_u64()] }
+                body_ref: BodyRef { index: e.index, generation: w.indices.view().generations[e.index.to_u64()] }
                 shape_version: w.shape_version(e.id)
-                layer: e.body.layer
-                mask: e.body.mask
-                group: e.body.group
-                body_hash: hash_body(e.body)
+                layer: e.body.view().layer
+                mask: e.body.view().mask
+                group: e.body.view().group
+                body: e.body.clone()
                 translation: e.pose.translation
                 rotation: e.pose.rotation
             })
@@ -734,12 +710,12 @@ pub fn Physics.probe_index(mut w: Physics) -> QueryIndex {
             moving.push(QueryBvhItem { bounds: b, entry_idx: i.to_u32() })
         }
     }
-    w.probe_fixed = ProbeFixed {
+    w.probe_fixed = std.Cow.new(ProbeFixed {
         generation: gen
         plane: pl
         rows: move rows
         bvh: QueryBvh.build(move fixed_items)
-    }
+    })
     QueryIndex {
         trees: true
         fixed_kept: false
@@ -787,8 +763,8 @@ fn Physics.query_index_of(w: Physics, places: [u32], fixed: bool) -> QueryIndex 
     }
     let items = Vec.with_capacity<QueryBvhItem>(places.len())
     for place in places {
-        let e = w.entries[place.to_u64()]
-        if !e.pose.enabled || (fixed && (e.body.kind is .Static) && (e.target is .None)) { continue }
+        let e = w.entries[place.to_u64()].view()
+        if !e.pose.enabled || (fixed && (e.body.view().kind is .Static) && (e.target is .None)) { continue }
         items.push(QueryBvhItem { bounds: e.bounds_in(pl), entry_idx: place })
     }
     x.rest = QueryBvh.build(move items)
@@ -799,16 +775,16 @@ priv fn Physics.tree_of(w: Physics, no_static: bool, include: |BodyEntry| -> boo
     let pl = w.config.plane
     let items = Vec.new<QueryBvhItem>()
     for i in 0u64..w.entries.len() {
-        if !w.entries[i].pose.enabled { continue }
-        if no_static && (w.entries[i].body.kind is .Static) && (w.entries[i].target is .None) { continue }
-        if !include(w.entries[i]) { continue }
-        items.push(QueryBvhItem { bounds: w.entries[i].bounds_in(pl), entry_idx: i.to_u32() })
+        if !w.entries[i].view().pose.enabled { continue }
+        if no_static && (w.entries[i].view().body.view().kind is .Static) && (w.entries[i].view().target is .None) { continue }
+        if !include(w.entries[i].view()) { continue }
+        items.push(QueryBvhItem { bounds: w.entries[i].view().bounds_in(pl), entry_idx: i.to_u32() })
     }
     QueryBvh.build(move items)
 }
 
 fn BodyEntry.bounds_in(e: BodyEntry, plane: Option<Plane>) -> Bounds {
-    shape_bounds_in(e.body.shape, e.built, vec3_d(e.pose.translation), quat_d(e.pose.rotation), plane)
+    shape_bounds_in(e.body.view().shape, e.built.view(), vec3_d(e.pose.translation), quat_d(e.pose.rotation), plane)
 }
 
 fn BodyEntry.bounds(e: BodyEntry) -> Bounds {
@@ -821,7 +797,7 @@ fn QueryIndex.check(x: QueryIndex, w: Physics) -> Result<(), str> {
         && x.plane == w.config.plane
         && (!x.fixed_kept || w.fixed_bvh_valid)
         && (!x.resting_kept || w.resting_bvh_valid)
-        && (!x.probe_kept || w.probe_fixed.generation == x.probe_generation)
+        && (!x.probe_kept || w.probe_fixed.view().generation == x.probe_generation)
     if same { .Ok(()) } else { .Err("The world changed after its index for queries was made") }
 }
 
@@ -845,7 +821,7 @@ priv fn QueryIndex.next_near_probe(x: QueryIndex, w: Physics, probe: QueryProbe,
         if n.tree == 0u64 && x.probe_kept {
             // A probe's fixed tree may predate removal, disablement, a change to mobile,
             // or replacement under the same ID. Unchanged rows map straight to live indices.
-            while w.probe_fixed.bvh.next_near_probe(probe, mut n.walk) is .Some(row_idx) {
+            while w.probe_fixed.view().bvh.next_near_probe(probe, mut n.walk) is .Some(row_idx) {
                 let live = x.probe_remap[row_idx]
                 if live != NO_PROBE_ENTRY { return .Some(live.to_u64()) }
             }
@@ -854,9 +830,9 @@ priv fn QueryIndex.next_near_probe(x: QueryIndex, w: Physics, probe: QueryProbe,
             continue
         }
         let next = if n.tree == 0u64 {
-            if x.fixed_kept { w.fixed_bvh.next_near_probe(probe, mut n.walk) } else { x.fixed.next_near_probe(probe, mut n.walk) }
+            if x.fixed_kept { w.fixed_bvh.view().next_near_probe(probe, mut n.walk) } else { x.fixed.next_near_probe(probe, mut n.walk) }
         } else if n.tree == 1u64 {
-            if x.resting_kept { w.resting_bvh.next_near_probe(probe, mut n.walk) } else { x.resting.next_near_probe(probe, mut n.walk) }
+            if x.resting_kept { w.resting_bvh.view().next_near_probe(probe, mut n.walk) } else { x.resting.next_near_probe(probe, mut n.walk) }
         } else {
             x.rest.next_near_probe(probe, mut n.walk)
         }
@@ -885,7 +861,7 @@ fn QueryIndex.find(x: QueryIndex, w: Physics, terrain: Terrain, a: Asked) -> Vec
     let near = Near.new()
     let probe = a.probe(x.plane)
     while x.next_near_probe(w, probe, mut near) is .Some(i) {
-        if a.meets_indexed(w.entries[i], i, x.trees) is .Some(f) { out.push(f) }
+        if a.meets_indexed(w.entries[i].view(), i, x.trees) is .Some(f) { out.push(f) }
     }
     if a.meets_ground(w, terrain) is .Some(f) { out.push(f) }
     let entries = w.entries.view_of()
@@ -906,7 +882,7 @@ fn QueryIndex.first_body(x: QueryIndex, w: Physics, a: Asked, other: Option<Foun
     let near = Near.new()
     let probe = a.probe(x.plane)
     while x.next_near_probe(w, probe, mut near) is .Some(i) {
-        if a.meets_indexed(w.entries[i], i, x.trees) is .Some(f) {
+        if a.meets_indexed(w.entries[i].view(), i, x.trees) is .Some(f) {
             let sooner = match best { .Some(old) => f.before(old, w.entries.view_of()), .None => true }
             if sooner { best = .Some(f) }
         }
@@ -968,9 +944,9 @@ priv fn append_region_hits(a: Asked, filter: QueryFilter, regions: [ActorRegions
             let rbuilt = Built.of(reg.shape)
             if !a.space.intersects(shape_bounds_in(reg.shape, rbuilt, rp, rq, a.plane)) { continue }
             let cast = if a.length == 0.0 {
-                overlap_shape_at_in(a.shape, a.built, a.p, a.q, reg.shape, rbuilt, rp, rq, a.keep, a.plane)
+                overlap_shape_at_in(a.shape, a.built.view(), a.p, a.q, reg.shape, rbuilt, rp, rq, a.keep, a.plane)
             } else {
-                cast_shape_at_in(a.shape, a.built, a.p, a.q, a.travel, reg.shape, rbuilt, rp, rq, a.keep, false, a.plane)
+                cast_shape_at_in(a.shape, a.built.view(), a.p, a.q, a.travel, reg.shape, rbuilt, rp, rq, a.keep, false, a.plane)
             }
             if cast is .Some(c) {
                 let on_b = c.contact.on_b()
@@ -1035,9 +1011,9 @@ priv fn QueryIndex.query_core(
     }
     if use_subtick {
         for i in 0u64..entries.len() {
-            let e = entries[i]
+            let e = entries[i].view()
             if !e.pose.enabled || i == a.left_out[0u64] || i == a.left_out[1u64] { continue }
-            if (e.body.layer & a.mask) == 0u32 || (e.body.mask & a.layer) == 0u32 || (e.body.sensor && !a.sensors) { continue }
+            if (e.body.view().layer & a.mask) == 0u32 || (e.body.view().mask & a.layer) == 0u32 || (e.body.view().sensor && !a.sensors) { continue }
             if regions_active {
                 if hit_regions is .Some(rs) {
                     if body_replaced_by_regions(e.id, w, rs) { continue }
@@ -1049,11 +1025,11 @@ priv fn QueryIndex.query_core(
                 e.prev_pose
             }
             let (bp, bq) = e.stand_interpolated(alpha, prev)
-            if !a.space.intersects(shape_bounds_in(e.body.shape, e.built, bp, bq, a.plane)) { continue }
+            if !a.space.intersects(shape_bounds_in(e.body.view().shape, e.built.view(), bp, bq, a.plane)) { continue }
             let cast = if a.length == 0.0 {
-                overlap_shape_at_in(a.shape, a.built, a.p, a.q, e.body.shape, e.built, bp, bq, a.keep, a.plane)
+                overlap_shape_at_in(a.shape, a.built.view(), a.p, a.q, e.body.view().shape, e.built.view(), bp, bq, a.keep, a.plane)
             } else {
-                cast_shape_at_in(a.shape, a.built, a.p, a.q, a.travel, e.body.shape, e.built, bp, bq, a.keep, false, a.plane)
+                cast_shape_at_in(a.shape, a.built.view(), a.p, a.q, a.travel, e.body.view().shape, e.built.view(), bp, bq, a.keep, false, a.plane)
             }
             if cast is .Some(c) {
                 hits.push(Found.new(i, c, a.length).hit_at(entries, terrain, w.config.terrain_surface, bp, bq))
@@ -1063,7 +1039,7 @@ priv fn QueryIndex.query_core(
         let near = Near.new()
         let probe = a.probe(x.plane)
         while x.next_near_probe(w, probe, mut near) is .Some(i) {
-            let e = entries[i]
+            let e = entries[i].view()
             if regions_active {
                 if hit_regions is .Some(rs) {
                     if body_replaced_by_regions(e.id, w, rs) { continue }
@@ -1142,7 +1118,7 @@ pub fn QueryIndex.ray(
     out.clear()
     if limit == 0u32 || !(x.check(w) is .Ok(_)) { return }
     let .Ok(a) = ask_ray_in(origin, direction, distance, w.config.plane) else { return }
-    if ignore is .Some(body) { a.left_out[0u64] = w.indices.place_of(body) ?? NO_PLACE }
+    if ignore is .Some(body) { a.left_out[0u64] = w.indices.view().place_of(body) ?? NO_PLACE }
     let most = limit.to_u64()
     if most > FEW {
         let found = x.find(w, terrain, a)
@@ -1159,7 +1135,7 @@ pub fn QueryIndex.ray(
     let near = Near.new()
     let probe = a.probe(x.plane)
     while x.next_near_probe(w, probe, mut near) is .Some(i) {
-        let .Some(f) = a.meets_indexed(w.entries[i], i, x.trees) else { continue }
+        let .Some(f) = a.meets_indexed(w.entries[i].view(), i, x.trees) else { continue }
         let at = count
         while at > 0u64 && f.before(few[at - 1u64], w.entries.view_of()) { at -= 1u64 }
         if at >= most { continue }
@@ -1177,7 +1153,7 @@ pub fn QueryIndex.ray(
 priv fn Physics.push_ref(w: Physics, place: u64, mut out: Vec<BodyRef>) {
     if place == GROUND_PLACE {
         out.push(BodyRef.ground())
-    } else if w.ref_at(w.entries[place].index.to_u64()) is .Some(body) {
+    } else if w.ref_at(w.entries[place].view().index.to_u64()) is .Some(body) {
         out.push(body)
     }
 }
@@ -1191,12 +1167,12 @@ pub fn QueryIndex.touches(x: QueryIndex, w: Physics, shape: Shape, at: [f32; 3],
     shape.validate()?
     check_transform(at, IDENTITY_QUAT)?
     if !bounded3(displacement, MAX_POSITION) { return .Err("Invalid sweep displacement") }
-    let a = Asked.new(shape, .None, vec3_d(at), pe_math.DQuat.identity(), vec3_d(displacement))
+    let a = Asked.new(shape, std.Cow.new(Built.None), vec3_d(at), pe_math.DQuat.identity(), vec3_d(displacement))
     let near = Near.new()
     while x.next_near(w, a.space, mut near) is .Some(i) {
-        let e = w.entries[i]
-        if !e.pose.enabled || !filter.admits(e.id, e.body) || !a.space.intersects(e.bounds()) { continue }
-        if e.cast(a.shape, a.built, a.p, a.q, a.travel, false, .Any, true) is .Some(_) { return .Ok(true) }
+        let e = w.entries[i].view()
+        if !e.pose.enabled || !filter.admits(e.id, e.body.view()) || !a.space.intersects(e.bounds()) { continue }
+        if e.cast(a.shape, a.built.view(), a.p, a.q, a.travel, false, .Any, true) is .Some(_) { return .Ok(true) }
     }
     .Ok(false)
 }
@@ -1206,7 +1182,7 @@ fn QueryIndex.meets_any(x: QueryIndex, w: Physics, a: Asked) -> bool {
     let near = Near.new()
     let probe = a.probe(x.plane)
     while x.next_near_probe(w, probe, mut near) is .Some(i) {
-        if a.touches_indexed(w.entries[i], i, x.trees) { return true }
+        if a.touches_indexed(w.entries[i].view(), i, x.trees) { return true }
     }
     false
 }
@@ -1232,8 +1208,8 @@ pub fn QueryIndex.vertical_faces(x: QueryIndex, w: Physics, px: f32, pz: f32, fi
         if b.is_empty() { (1.0e308f64, -1.0e308f64) } else { (b.nodes[0u64].bounds.min.y, b.nodes[0u64].bounds.max.y) }
     }
     let spans: [(f64, f64); 3] = [
-        if x.probe_kept { reach(w.probe_fixed.bvh) } else if x.fixed_kept { reach(w.fixed_bvh) } else { reach(x.fixed) },
-        if x.resting_kept { reach(w.resting_bvh) } else { reach(x.resting) },
+        if x.probe_kept { reach(w.probe_fixed.view().bvh) } else if x.fixed_kept { reach(w.fixed_bvh.view()) } else { reach(x.fixed) },
+        if x.resting_kept { reach(w.resting_bvh.view()) } else { reach(x.resting) },
         reach(x.rest),
     ]
     for k in 0u64..3u64 {
@@ -1251,7 +1227,7 @@ pub fn QueryIndex.vertical_faces(x: QueryIndex, w: Physics, px: f32, pz: f32, fi
     while x.next_near(w, line, mut walk) is .Some(i) { near.push(i) }
     near.sort_by(|m: u64, n: u64| -> Ordering { if m < n { .Less } else if m > n { .Greater } else { .Equal } })
     for i in move near {
-        if filter.admits(w.entries[i].id, w.entries[i].body) { w.entries[i].faces_on(line, i, mut out) }
+        if filter.admits(w.entries[i].view().id, w.entries[i].view().body.view()) { w.entries[i].view().faces_on(line, i, mut out) }
     }
     .Ok(move out)
 }
@@ -1289,12 +1265,12 @@ priv fn FloorFace.sample(f: FloorFace, at: pe_math.DVec3) -> Option<(pe_math.DVe
 priv fn BodyEntry.faces_on(e: BodyEntry, line: Bounds, entry: u64, mut out: Vec<VerticalFace>) {
     let p = vec3_d(e.pose.translation)
     let q = quat_d(e.pose.rotation)
-    if e.built is .Hulls { set } {
+    if e.built.view() is .Hulls { set } {
         if set.parts { set.tops_on(p, q, line, entry, mut out) }
         return
     }
-    let .Mesh { vertices, triangles } = e.body.shape else { return }
-    let .Tree { tree } = e.built else { return }
+    let .Mesh { vertices, triangles } = e.body.view().shape else { return }
+    let .Tree { tree } = e.built.view() else { return }
     let into = q.conjugate()
     let found = Vec.new<u64>()
     tree.collect_overlapping(line.transform(into, into.mul_vec3(p).neg()).grow(CAST_EPS), mut found)
@@ -1344,8 +1320,8 @@ priv fn BodyEntry.mesh_columns(
     lines: [[f32; 2]],
     visit: |u64, [f32; 3], [f32; 3]| -> (),
 ) {
-    let .Mesh { vertices, triangles } = e.body.shape else { return }
-    let .Tree { tree } = e.built else { return }
+    let .Mesh { vertices, triangles } = e.body.view().shape else { return }
+    let .Tree { tree } = e.built.view() else { return }
     let p = vec3_d(e.pose.translation)
     let q = quat_d(e.pose.rotation)
     let inv = q.conjugate()
@@ -1468,14 +1444,14 @@ pub fn Physics.nearby(w: Physics) -> Nearby {
     let nowhere = Bounds.point(pe_math.DVec3.new(0.0, 0.0, 0.0))
     let items = Vec.with_capacity<(Bounds, u64)>(w.entries.len())
     for i in 0u64..w.entries.len() {
-        if w.entries[i].pose.enabled { items.push((nowhere, i)) }
+        if w.entries[i].view().pose.enabled { items.push((nowhere, i)) }
     }
     // The bounds of a solid with corners look at each of them.
     let n = items.len()
     pe_codec.PreparePool.par_chunks_mut<(Bounds, u64)>(mut items.slice_mut(0u64, n), 256u64, |_: u64, mut part: [(Bounds, u64)]| {
         for k in 0u64..part.len() {
             let i = part[k].1
-            part[k] = (w.entries[i].bounds_in(pl), i)
+            part[k] = (w.entries[i].view().bounds_in(pl), i)
         }
     })
     Nearby { items: move items }
@@ -1494,9 +1470,9 @@ pub fn Nearby.within(
     for i in 0u64..n.items.len() {
         let (b, idx) = n.items[i]
         if !b.intersects(box_b) { continue }
-        let e = w.entries[idx]
-        if e.pose.enabled && filter.admits(e.id, e.body) {
-            visit(e.id, e.body, e.pose)
+        let e = w.entries[idx].view()
+        if e.pose.enabled && filter.admits(e.id, e.body.view()) {
+            visit(e.id, e.body.view(), e.pose)
         }
     }
 }
@@ -1511,10 +1487,10 @@ pub fn Nearby.faces_below(
     visit: |u64, [f32; 3], [f32; 3]| -> (),
 ) {
     let .Some(idx) = w.find_body_present(id) else { return }
-    let e = w.entries[idx]
+    let e = w.entries[idx].view()
     if !e.pose.enabled { return }
     let all = e.bounds_in(w.config.plane)
-    let many = lines.len() >= 8u64 && (e.body.shape is .Mesh { .. })
+    let many = lines.len() >= 8u64 && (e.body.view().shape is .Mesh { .. })
     if many {
         e.mesh_columns(idx, all, lines, visit)
     } else {

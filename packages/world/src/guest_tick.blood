@@ -11,21 +11,20 @@ pub struct GuestTick {
     due: Option<(Lens, Vec<(str, StagedPose)>)>
 }
 
-pub fn SimState.begin_guest_tick(mut state: SimState, commands: [Command], stage_poses: bool = true) -> Result<GuestTick, str> {
+pub fn SimState.begin_guest_tick(mut state: SimState, commands: [Command]) -> Result<GuestTick, str> {
     if state.result is .Some(_) { return .Err("match_finished") }
     let tick = state.tick + 1u32
     let events = Vec.new<SimEvent>()
     let receipts = Vec.new<Receipt>()
-    if stage_poses { state.play.poses.stage() }
     let due = state.play.step_pre_scripts_compiled(tick, state.player, commands, mut events, mut receipts)?
     state.play.metrics.stamp(1u64)
     .Ok(GuestTick { tick, commands: commands.len().to_u32(), events: move events, receipts: move receipts, due: move due })
 }
 
 pub fn SimState.begin_linked_guest_tick<P: PluginSet>(
-    mut state: SimState, mut plugins: P, commands: [Command], stage_poses: bool = true,
+    mut state: SimState, mut plugins: P, commands: [Command],
 ) -> Result<GuestTick, str> {
-    let frame = state.begin_guest_tick(commands, stage_poses)?
+    let frame = state.begin_guest_tick(commands)?
     state.play.sense_people(mut plugins, frame.tick, state.seed)?
     .Ok(move frame)
 }
@@ -36,16 +35,7 @@ pub fn SimState.finish_guest_tick<P: PluginSet>(
     let GuestTick { tick, commands, events, receipts, due } = move frame
     state.play.metrics.stamp(2u64)
     state.play.step_post_scripts(mut plugins, tick, state.seed, move due, true, mut events)?
-    state.play.sdk.finish_actor_edits()
-    state.play.poses.finish_tick()
-    state.play.physics.finish_bodies()
-    state.play.record_emitters(tick)
-    let progress = state.play.progress.take_returned()
-    state.tick = tick
-    state.orders += commands
-    if state.tick >= state.limit {
-        state.result = .Some(MatchEnd { winner: .None, reason: "tick_limit", tick, active: [1u64] })
-    }
+    let progress = state.finish_tick(tick, commands, .None, .None, .None)
     .Ok(SimStep { events: move events, receipts: move receipts, progress: move progress })
 }
 
@@ -59,41 +49,8 @@ pub fn Run.publish_guest_tick<M: GameplayModule, P: PluginSet + std.Storable>(mu
     r.cross_program()
 }
 
-/// Keep the previous frame for rollback. Changes to persistent actor slots
-/// already retain their old values for interpolation, so the transaction can
-/// use those same entries as an undo log.
-pub fn Arcade.before_recorded(mut a: Arcade, lend_actors: bool = false, lend_bodies: bool = false) -> Arcade {
-    a.runtime.new_actor_materials.clear()
-    let slots = std.mem.replace(mut a.runtime.actor_materials, pe_codec.SortedMap.new<ActorMaterialSlots>())
-    let previous = std.mem.replace(mut a.runtime.previous_actor_materials, pe_codec.SortedMap.new<ActorMaterialSlots>())
-    let saved = a.tick_checkpoint(false, lend_actors, lend_bodies)
-    a.physics.staging_bodies = !saved.physics.motion_rows.is_empty()
-    if lend_actors { a.sdk.begin_actor_edits() }
-    a.runtime.actor_materials = move slots
-    saved.runtime.previous_actor_materials = move previous
-    move saved
-}
-
-/// Reverse a rejected guest tick before exposing the restored game.
-pub fn Arcade.abort_recorded(mut a: Arcade, move saved: Arcade) {
-    if saved.runtime.levels is .None { std.mem.swap(mut saved.plant_bends, mut a.plant_bends) }
-    if a.sdk.undo.active { a.swap_motion_tables(mut saved) }
-    a.sdk.give_back_actors(mut saved.sdk)
-    saved.physics.restore_bodies(mut a.physics)
-    a.poses.roll_back()
-    std.mem.swap(mut saved.poses, mut a.poses)
-    std.mem.swap(mut saved.sound_sources, mut a.sound_sources)
-    let previous = a.runtime.previous_actor_materials
-    for i in 0u64..previous.len() {
-        let _ = a.runtime.actor_materials.insert(previous.keys_view()[i].clone(), previous.val(i).clone_slots())
-    }
-    for id in a.runtime.new_actor_materials { let _ = a.runtime.actor_materials.remove(id) }
-    std.mem.swap(mut saved.runtime.actor_materials, mut a.runtime.actor_materials)
-    a = move saved
-}
-
 /// Native and browser players use this same tick for built-in games. The
-/// engine stages plugins and poses while the program owns its typed state.
+/// run keeps a copy to go back to while the program owns its typed state.
 /// A report is published only after all game commands have been accepted.
 pub fn Run.step_recorded<M: GameplayModule, P: PluginSet + std.Storable, S: pe.Program + ProgramFork>(
     mut run: Run<M, P>, mut module: CompiledProgramModule<S>,
@@ -108,21 +65,20 @@ priv fn Run.step_recorded_inner<M: GameplayModule, P: PluginSet + std.Storable, 
 ) -> Result<(), str> {
     let next = run.state.tick + 1u32
     let commands = run.inputs.at_tick(next)
-    let rollback = run.state.play.before_recorded(PluginSet.tracks_actor_writes(run.plugins), PluginSet.tracks_body_writes(run.plugins))
-    run.state.play.metrics = run.profile.begin()
+    let kept = run.state.play.before_tick()
+    let kept_plugins = PluginSet.duplicate(run.plugins)
     let old_state = run.module.snapshot_state_json()
-    let staged = PluginSet.copy_without_tables(run.plugins)
-    PluginSet.move_tables(mut staged, mut run.plugins)
-    PluginSet.swap_walk(mut staged, mut run.walk)
+    run.state.play.metrics = run.profile.begin()
+    PluginSet.swap_walk(mut run.plugins, mut run.walk)
     let finish: Option<MatchEnd> = .None
     let ran = false
-    let stepped: Result<SimStep, str> = match run.state.begin_linked_guest_tick(mut staged, commands.view_of()) {
+    let stepped: Result<SimStep, str> = match run.state.begin_linked_guest_tick(mut run.plugins, commands.view_of()) {
         .Err(why) => .Err(move why)
         .Ok(frame) => {
             let result: Result<(), str> = .Ok(())
             if !run.state.play.runtime.frozen("scripts") {
                 result = module.step_with_plugins<S, P>(
-                    mut run.state.play, mut staged, next, run.state.player, run.state.seed, mut frame.events, mut finish)
+                    mut run.state.play, mut run.plugins, next, run.state.player, run.state.seed, mut frame.events, mut finish)
                 if result is .Ok(_) {
                     ran = true
                     match module.saved_world_state() {
@@ -135,22 +91,21 @@ priv fn Run.step_recorded_inner<M: GameplayModule, P: PluginSet + std.Storable, 
             }
             match move result {
                 .Err(why) => .Err(move why)
-                .Ok(_) => run.state.finish_guest_tick(mut staged, move frame)
+                .Ok(_) => run.state.finish_guest_tick(mut run.plugins, move frame)
             }
         }
     }
-    PluginSet.swap_walk(mut staged, mut run.walk)
+    PluginSet.swap_walk(mut run.plugins, mut run.walk)
     match move stepped {
         .Err(why) => {
             if ran { module.rollback_compiled_program() }
             let _ = run.module.restore_state_json(old_state)
-            run.state.play.abort_recorded(move rollback)
-            PluginSet.move_tables(mut run.plugins, mut staged)
+            run.state.play = move kept
+            run.plugins = move kept_plugins
             .Err(move why)
         }
         .Ok(step) => {
-            let old_plugins = std.mem.replace(mut run.plugins, move staged)
-            run.retire_plugins(move old_plugins)
+            run.retire_plugins(move kept_plugins)
             if ran { module.commit_compiled_program() }
             module.seen_committed = ran
             if finish is .Some(ended) { run.state.result = .Some(move ended) }
@@ -167,16 +122,9 @@ pub fn SimState.step_linked_shadow<M: GameplayModule, P: PluginSet + std.Storabl
     commands: [Command], mut module: CompiledProgramModule<S>,
     mut updates: Vec<WorkerCheckpoint<T>>, capture: |mut S| -> T from {},
 ) -> Result<SimStep, str> {
-    if PluginSet.tracks_actor_writes(plugins) {
-        state.play.sdk.begin_shadow_edits()
-        state.play.poses.begin_linked_step()
-        state.play.physics.begin_mesh_step(PluginSet.tracks_mesh_trees(plugins))
-        PluginSet.begin_shadow_tables(mut plugins)
-        walk.begin_ground_step(PluginSet.retains_fixed_walk(plugins))
-    }
     let names = module.worker_names()
     PluginSet.swap_walk(mut plugins, mut walk)
-    let frame = state.begin_linked_guest_tick(mut plugins, commands, false)?
+    let frame = state.begin_linked_guest_tick(mut plugins, commands)?
     let end: Option<MatchEnd> = .None
     let ran = !state.play.runtime.frozen("scripts")
     if ran {

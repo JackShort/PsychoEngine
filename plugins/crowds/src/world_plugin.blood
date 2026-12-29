@@ -31,32 +31,11 @@ pub fn WorldCrowdsCache.empty() -> WorldCrowdsCache {
     }
 }
 
-pub fn WorldCrowdsCache.clone_cache(c: WorldCrowdsCache) -> WorldCrowdsCache {
-    WorldCrowdsCache {
-        member_bodies: c.member_bodies.clone()
-        member_poses: c.member_poses.clone()
-        obstacle_bodies: c.obstacle_bodies.clone()
-        point_owners: c.point_owners.clone()
-    }
-}
-
-/// Immutable baked walk-surface profiles, `ZoneGraph`, 50k LOD / ORCA workspaces, and
-/// immutable `CrowdsState` static tables (`config`, `ids`, `obstacles`, `member_entity_ids`)
-/// held out of per-tick copies via O(1) `without_tables` / `take_tables` handoff.
+/// The baked walking surfaces. The copies of a state share them.
 pub struct CrowdsWorldTables {
     pub surfaces: Vec<WalkSurfaceProfileView>
     pub nav_json: Option<str>
     pub water_y: f32
-    pub zone_graph: ZoneGraph
-    pub lod_world: CrowdLodWorld
-    pub orca_params: OrcaParams
-    pub orca_enabled: bool
-    pub has_static: bool = false
-    pub static_config: CrowdsConfig = CrowdsConfig.default()
-    pub static_config_json: str = ""
-    pub static_ids: Vec<u32> = Vec.new<u32>()
-    pub static_obstacles: Vec<ObstacleReg> = Vec.new<ObstacleReg>()
-    pub member_entity_ids: Vec<str> = Vec.new<str>()
 }
 
 pub fn CrowdsWorldTables.empty() -> CrowdsWorldTables {
@@ -64,110 +43,19 @@ pub fn CrowdsWorldTables.empty() -> CrowdsWorldTables {
         surfaces: Vec.new<WalkSurfaceProfileView>()
         nav_json: .None
         water_y: -1000.0f32
-        zone_graph: ZoneGraph.empty()
-        lod_world: CrowdLodWorld.empty()
-        orca_params: OrcaParams.default()
-        orca_enabled: false
-    }
-}
-
-priv fn capture_static_tables(st: CrowdsState, mut tables: CrowdsWorldTables) {
-    tables.has_static = true
-    tables.static_config = st.config.duplicate()
-    tables.static_config_json = st.config.to_serde_json_str()
-    let ids = Vec.with_capacity<u32>(st.ids.len()); ids.append_copy(st.ids)
-    tables.static_ids = move ids
-    let obs = Vec.with_capacity<ObstacleReg>(st.obstacles.len())
-    for i in 0u64..st.obstacles.len() { obs.push(st.obstacles[i].duplicate()) }
-    tables.static_obstacles = move obs
-    let eids = Vec.with_capacity<str>(st.members.len())
-    for i in 0u64..st.members.len() { eids.push(st.members[i].entity_id.clone()) }
-    tables.member_entity_ids = move eids
-}
-
-pub fn CrowdsWorldTables.clone_tables(t: CrowdsWorldTables) -> CrowdsWorldTables {
-    let ss = Vec.with_capacity<WalkSurfaceProfileView>(t.surfaces.len())
-    for i in 0u64..t.surfaces.len() {
-        let p = t.surfaces[i]
-        let cells = Vec.with_capacity<WalkSurfaceCellView>(p.cells.len())
-        for ci in 0u64..p.cells.len() {
-            let c = p.cells[ci]
-            let edges = Vec.with_capacity<WalkSurfaceEdgeView>(c.edges.len())
-            for ei in 0u64..c.edges.len() {
-                let e = c.edges[ei]
-                edges.push(WalkSurfaceEdgeView {
-                    to: e.to, cost_mm: e.cost_mm, diagonal: e.diagonal, link: e.link,
-                })
-            }
-            cells.push(WalkSurfaceCellView {
-                foot: c.foot
-                support: match c.support { .Some(s) => .Some(s.clone()), .None => .None }
-                removed: c.removed, blocked: c.blocked, edges: move edges,
-            })
-        }
-        let links = Vec.with_capacity<WalkSurfaceLinkView>(p.links.len())
-        for li in 0u64..p.links.len() {
-            let lk = p.links[li]
-            links.push(WalkSurfaceLinkView {
-                id: lk.id.clone(), width: lk.width, kind: lk.kind.clone(), open: lk.open,
-                blocker_body: match lk.blocker_body { .Some(s) => .Some(s.clone()), .None => .None },
-            })
-        }
-        ss.push(WalkSurfaceProfileView {
-            name: p.name.clone(), radius: p.radius, padding: p.padding, height: p.height,
-            terrain: p.terrain, has_wade_depth: p.has_wade_depth, is_walk_medium: p.is_walk_medium,
-            mesh_revision_hex: p.mesh_revision_hex.clone(), nav_revision_hex: p.nav_revision_hex.clone(),
-            cells: move cells, links: move links,
-        })
-    }
-    let sids = Vec.with_capacity<u32>(t.static_ids.len()); sids.append_copy(t.static_ids)
-    let sobs = Vec.with_capacity<ObstacleReg>(t.static_obstacles.len())
-    for i in 0u64..t.static_obstacles.len() { sobs.push(t.static_obstacles[i].duplicate()) }
-    let meids = Vec.with_capacity<str>(t.member_entity_ids.len())
-    for i in 0u64..t.member_entity_ids.len() { meids.push(t.member_entity_ids[i].clone()) }
-    CrowdsWorldTables {
-        surfaces: move ss
-        nav_json: match t.nav_json { .Some(s) => .Some(s.clone()), .None => .None }
-        water_y: t.water_y
-        zone_graph: t.zone_graph.clone_graph()
-        lod_world: t.lod_world.clone_world()
-        orca_params: t.orca_params
-        orca_enabled: t.orca_enabled
-        has_static: t.has_static
-        static_config: if t.has_static { t.static_config.duplicate() } else { CrowdsConfig.default() }
-        static_config_json: t.static_config_json.clone()
-        static_ids: move sids
-        static_obstacles: move sobs
-        member_entity_ids: move meids
-    }
-}
-
-priv fn SimState.ensure_hydrated(mut s: SimState, need_entity_ids: bool) {
-    if s.crowds.tables_omitted && s.tables.has_static {
-        s.crowds.config = s.tables.static_config.duplicate()
-        let ids = Vec.with_capacity<u32>(s.tables.static_ids.len())
-        ids.append_copy(s.tables.static_ids)
-        s.crowds.ids = move ids
-        let obs = Vec.with_capacity<ObstacleReg>(s.tables.static_obstacles.len())
-        for i in 0u64..s.tables.static_obstacles.len() { obs.push(s.tables.static_obstacles[i].duplicate()) }
-        s.crowds.obstacles = move obs
-        s.crowds.tables_omitted = false
-    }
-    if need_entity_ids && s.crowds.entity_ids_omitted && s.tables.has_static {
-        let n = u64_min(s.crowds.members.len(), s.tables.member_entity_ids.len())
-        for i in 0u64..n {
-            s.crowds.members[i].entity_id = s.tables.member_entity_ids[i].clone()
-        }
-        s.crowds.entity_ids_omitted = false
     }
 }
 
 pub struct SimState {
     pub crowds: CrowdsState
-    pub cache: WorldCrowdsCache
-    pub tables: CrowdsWorldTables
-    pub cache_omitted: bool = false
-    pub cache_dirty: bool = false
+    pub cache: std.Cow<WorldCrowdsCache>
+    pub tables: std.Cow<CrowdsWorldTables>
+    /// The lanes and where they meet. Only a command and a merge write them.
+    pub zones: std.Cow<ZoneGraph>
+    /// The large crowd that walks on the lanes
+    pub lod_world: std.Cow<CrowdLodWorld>
+    pub orca_params: OrcaParams
+    pub orca_enabled: bool
 }
 
 @derive(Copy)
@@ -266,7 +154,7 @@ pub fn walk_surfaces_from_nav_mesh(mesh: pe_walk.NavMesh) -> Vec<WalkSurfaceProf
         let name = name_v.to_owned()
         let cells = Vec.with_capacity<WalkSurfaceCellView>(layer.spans.len())
         for ci in 0u64..layer.spans.len() {
-            let sp = layer.spans[ci]
+            let sp = layer.spans.at(ci)
             let edges = Vec.with_capacity<WalkSurfaceEdgeView>(sp.edges.len())
             for ei in 0u64..sp.edges.len() {
                 let e = sp.edges[ei]
@@ -396,7 +284,6 @@ pub fn world_steer_step<O: world.PluginServices>(
     mut physics: world.Physics,
 ) {
     state.tick = at.tick
-    state.grid_dirty = true
     let seconds = at.tick.to_f32() * at.dt
 
     state.grid.scale = 1.0f32
@@ -413,30 +300,28 @@ pub fn world_steer_step<O: world.PluginServices>(
         }
     }
 
-    let obs_only: bool = if !state.has_observer && !state.ids.is_empty() {
+    let obs_only: bool = if !state.has_observer && !state.ids.view().is_empty() {
         false
     } else {
         let all_obs: bool = true
-        for idx in 0u64..state.ids.len() {
-            if state.members[state.ids[idx].to_u64()].owner != 2u32 { all_obs = false; break }
+        for idx in 0u64..state.ids.view().len() {
+            if state.members[state.ids.view()[idx].to_u64()].owner != 2u32 { all_obs = false; break }
         }
         all_obs
     }
     state.grid.observers_only = obs_only
 
-    if state.grid.dyn_mass.len() < state.members.len() {
-        while state.grid.dyn_mass.len() < state.members.len() { state.grid.dyn_mass.push(0.0f32) }
-    }
+    // The mass of each member's dynamic body, below zero for a kinematic one and zero for none that moves
+    let dyn_mass = Vec.filled<f32>(state.members.len(), 0.0f32)
 
     let retired_any: bool = false
     if !state.grid.observers_only {
-        let ri = state.ids.len()
+        let ri = state.ids.view().len()
         while ri > 0u64 {
             ri -= 1u64
-            let i = state.ids[ri].to_u64()
-            if state.members[i].enabled == 0u32 { state.grid.dyn_mass[i] = 0.0f32; continue }
+            let i = state.ids.view()[ri].to_u64()
+            if state.members[i].enabled == 0u32 { continue }
             if state.members[i].owner == 2u32 {
-                state.grid.dyn_mass[i] = 0.0f32
                 let m = state.members[i]
                 state.grid.agents[i] = AgentSnap {
                     pos: m.pos, vel: m.velocity, radius: m.radius, half: m.half
@@ -444,11 +329,10 @@ pub fn world_steer_step<O: world.PluginServices>(
                 }
                 continue
             }
-            let bref_opt = if i < cache.member_bodies.len() { cache.member_bodies[i] } else { physics.body_ref(state.members[i].entity_id) }
-            let .Some(bref) = bref_opt else { state.grid.dyn_mass[i] = 0.0f32; continue }
-            let .Some(entry) = physics.body_at(bref) else { state.grid.dyn_mass[i] = 0.0f32; continue }
+            let bref_opt = if i < cache.member_bodies.len() { cache.member_bodies[i] } else { physics.body_ref(state.names.view()[i]) }
+            let .Some(bref) = bref_opt else { continue }
+            let .Some(entry) = physics.body_at(bref) else { continue }
             if !entry.pose.enabled {
-                state.grid.dyn_mass[i] = 0.0f32
                 state.members[i].enabled = 0u32
                 state.members[i].request = ZERO
                 state.members[i].accepted = ZERO
@@ -461,12 +345,12 @@ pub fn world_steer_step<O: world.PluginServices>(
             let gi = state.members[i].group.to_u64()
             state.members[i].pos = entry.pose.translation
             state.members[i].old = entry.pose.translation
-            let is_dyn = entry.body.kind is .Dynamic
-            state.grid.dyn_mass[i] = if entry.body.sensor {
+            let is_dyn = entry.body.view().kind is .Dynamic
+            dyn_mass[i] = if entry.body.view().sensor {
                 0.0f32
             } else if is_dyn {
-                entry.body.mass
-            } else if entry.body.kind is .Kinematic {
+                entry.body.view().mass
+            } else if entry.body.view().kind is .Kinematic {
                 -1.0f32
             } else {
                 0.0f32
@@ -495,13 +379,13 @@ pub fn world_steer_step<O: world.PluginServices>(
 
     // Zero-copy active obstacle reads via cached `BodyRef`.
     state.grid.walls.clear()
-    for oi in 0u64..state.obstacles.len() {
-        let obs = state.obstacles[oi]
+    for oi in 0u64..state.obstacles.view().len() {
+        let obs = state.obstacles.view()[oi]
         let bref_opt = if oi < cache.obstacle_bodies.len() { cache.obstacle_bodies[oi] } else { physics.body_ref(obs.entity_id) }
         let .Some(bref) = bref_opt else { continue }
         let .Some(entry) = physics.body_at(bref) else { continue }
         if !entry.pose.enabled { continue }
-        let (shape_kind, dims) = wall_shape_of_world(entry.body.shape)
+        let (shape_kind, dims) = wall_shape_of_world(entry.body.view().shape)
         if shape_kind == 0u8 { continue }
         state.grid.walls.push(WallSnap {
             actor_key: obs.actor_key
@@ -520,7 +404,7 @@ pub fn world_steer_step<O: world.PluginServices>(
         service_step_world(mut state, physics, cache.point_owners.view_of())
     }
     if state.planner.n != 0u32 || !state.planner.fields.is_empty() {
-        state.planner.advance(state.tick, state.members.view_of(), state.ids.view_of())
+        state.planner.advance(state.tick, state.members.view_of(), state.ids.view().view_of())
     }
 
     if state.grid.observers_only {
@@ -530,13 +414,13 @@ pub fn world_steer_step<O: world.PluginServices>(
     let has_nav = world.PluginServices.walkable(others, pe_math.Vec3.zero()) is .Some(_)
     let has_water = world.PluginServices.has_water(others)
 
-    let impulse_rows = Vec.with_capacity<world.BodyRow>(state.ids.len())
-    let walk_rows = if state.has_kinematic { Vec.with_capacity<world.WalkRow>(state.ids.len()) } else { Vec.new<world.WalkRow>() }
+    let impulse_rows = Vec.with_capacity<world.BodyRow>(state.ids.view().len())
+    let walk_rows = if state.has_kinematic { Vec.with_capacity<world.WalkRow>(state.ids.view().len()) } else { Vec.new<world.WalkRow>() }
 
     let can_fast_batch = state.tick > 1u32
         && state.points.len() <= 1u64
-        && !(state.config.avoidance.nav_coupling && has_nav)
-        && !(state.config.avoidance.water_coupling && has_water)
+        && !(state.config.view().avoidance.nav_coupling && has_nav)
+        && !(state.config.view().avoidance.water_coupling && has_water)
     if can_fast_batch {
         for gi in 1u64..state.groups.len() {
             if state.groups[gi].field != 0u32 || state.groups[gi].gate.id != 0u32 {
@@ -548,8 +432,8 @@ pub fn world_steer_step<O: world.PluginServices>(
 
     if can_fast_batch {
         steer_seek_fast_batch(mut state)
-        for j in 0u64..state.ids.len() {
-            let id = state.ids[j].to_u64()
+        for j in 0u64..state.ids.view().len() {
+            let id = state.ids.view()[j].to_u64()
             if state.members[id].enabled == 0u32
                 || state.members[id].group == 0u32
                 || state.members[id].owner == 2u32
@@ -565,9 +449,9 @@ pub fn world_steer_step<O: world.PluginServices>(
                 }
             }
             if state.members[id].owner != 0u32 { continue }
-            let dm = state.grid.dyn_mass[id]
+            let dm = dyn_mass[id]
             if dm == 0.0f32 { continue }
-            let bref_opt = if id < cache.member_bodies.len() { cache.member_bodies[id] } else { physics.body_ref(state.members[id].entity_id) }
+            let bref_opt = if id < cache.member_bodies.len() { cache.member_bodies[id] } else { physics.body_ref(state.names.view()[id]) }
             let .Some(bref) = bref_opt else { continue }
             let bkind = state.members[id].body_kind
             let req = state.members[id].request
@@ -598,8 +482,8 @@ pub fn world_steer_step<O: world.PluginServices>(
             }
         }
     } else {
-        for j in 0u64..state.ids.len() {
-            let id = state.ids[j].to_u64()
+        for j in 0u64..state.ids.view().len() {
+            let id = state.ids.view()[j].to_u64()
             if state.members[id].enabled == 0u32
                 || state.members[id].group == 0u32
                 || state.members[id].owner == 2u32
@@ -613,9 +497,9 @@ pub fn world_steer_step<O: world.PluginServices>(
             )
 
             if state.members[id].owner != 0u32 { continue }
-            let dm = state.grid.dyn_mass[id]
+            let dm = dyn_mass[id]
             if dm == 0.0f32 { continue }
-            let bref_opt = if id < cache.member_bodies.len() { cache.member_bodies[id] } else { physics.body_ref(state.members[id].entity_id) }
+            let bref_opt = if id < cache.member_bodies.len() { cache.member_bodies[id] } else { physics.body_ref(state.names.view()[id]) }
             let .Some(bref) = bref_opt else { continue }
             let gi = state.members[id].group.to_u64()
             let bkind = state.members[id].body_kind
@@ -676,10 +560,10 @@ pub fn world_steer_commit(
 
     // 1. Collect real kinematic `MovementReport` directly from `world.Physics` (`body_at`).
     if state.has_kinematic {
-        for idx in 0u64..state.ids.len() {
-            let id = state.ids[idx].to_u64()
+        for idx in 0u64..state.ids.view().len() {
+            let id = state.ids.view()[idx].to_u64()
             if state.members[id].enabled == 0u32 || state.members[id].body_kind != 2u32 { continue }
-            let bref_opt = if id < cache.member_bodies.len() { cache.member_bodies[id] } else { physics.body_ref(state.members[id].entity_id) }
+            let bref_opt = if id < cache.member_bodies.len() { cache.member_bodies[id] } else { physics.body_ref(state.names.view()[id]) }
             let .Some(bref) = bref_opt else { continue }
             let .Some(entry) = physics.body_at(bref) else { continue }
             let report = ContactReport.default()
@@ -741,8 +625,8 @@ pub fn world_steer_commit(
     }
     if !state.grid.planar && any_ground {
         let tallest_g: f32 = 0.0f32
-        for idx in 0u64..state.ids.len() {
-            let m = state.members[state.ids[idx].to_u64()]
+        for idx in 0u64..state.ids.view().len() {
+            let m = state.members[state.ids.view()[idx].to_u64()]
             if m.enabled != 0u32 { tallest_g = pe_math.f32_max(tallest_g, m.half) }
         }
         y_scale = pe_math.f32_max(y_scale, 2.0f32 * tallest_g)
@@ -751,13 +635,13 @@ pub fn world_steer_commit(
     let low_top: f32 = F32_MAX
     let high_base: f32 = F32_MIN
     let tallest: f32 = 0.0f32
-    state.grid.due_buf.clear()
+    let due = Vec.with_capacity<u32>(state.ids.view().len())
     let any_style: bool = false
     for gi in 0u64..state.groups.len() {
         if state.groups[gi].style != 0u32 { any_style = true; break }
     }
-    let vis_ids = if any_style { Vec.with_capacity<u32>(state.ids.len()) } else { Vec.new<u32>() }
-    let member_count = state.ids.len()
+    let vis_ids = if any_style { Vec.with_capacity<u32>(state.ids.view().len()) } else { Vec.new<u32>() }
+    let member_count = state.ids.view().len()
     let inv_dt = 1.0f32 / DT
     let grid_scale = state.grid.scale
     let grid_planar = state.grid.planar
@@ -765,7 +649,7 @@ pub fn world_steer_commit(
     let ph_len = state.grid.pos_half.len()
 
     for idx in 0u64..member_count {
-        let id = state.ids[idx]
+        let id = state.ids.view()[idx]
         let i = id.to_u64()
         if state.members[i].enabled == 0u32 { continue }
         let gi = state.members[i].group.to_u64()
@@ -775,7 +659,7 @@ pub fn world_steer_commit(
         let owner = state.members[i].owner
         let pos = state.members[i].pos
         if owner == 2u32 {
-            let pref_opt = if i < cache.member_poses.len() { cache.member_poses[i] } else { poses.ref_of(state.members[i].entity_id) }
+            let pref_opt = if i < cache.member_poses.len() { cache.member_poses[i] } else { poses.ref_of(state.names.view()[i]) }
             if pref_opt is .Some(aid) {
                 if poses.at(aid) is .Some(ap) {
                     state.members[i].old = pos
@@ -785,7 +669,7 @@ pub fn world_steer_commit(
                 }
             }
         } else {
-            let bref_opt = if i < cache.member_bodies.len() { cache.member_bodies[i] } else { physics.body_ref(state.members[i].entity_id) }
+            let bref_opt = if i < cache.member_bodies.len() { cache.member_bodies[i] } else { physics.body_ref(state.names.view()[i]) }
             if bref_opt is .Some(bref) {
                 if physics.body_at(bref) is .Some(entry) {
                     pos = entry.pose.translation
@@ -842,7 +726,7 @@ pub fn world_steer_commit(
             state.members[i].phase = phase
         }
         if owner == 2u32 && state.members[i].age > 0u32 { continue }
-        if state.members[i].group != 0u32 { state.grid.due_buf.push(id) }
+        if state.members[i].group != 0u32 { due.push(id) }
 
         let motion = if owner == 1u32 { state.members[i].request } else { vel }
         state.members[i].motion_out = canon_row(row(motion, state.members[i].status.to_f32()))
@@ -853,8 +737,8 @@ pub fn world_steer_commit(
     // Stacked multi-floor band isolation for large planar populations (>30 members).
     let any_bridge: bool = false
     if low_top < high_base && !(high_base - low_top > 2.0f32 * tallest) {
-        for idx in 0u64..state.ids.len() {
-            let i = state.ids[idx].to_u64()
+        for idx in 0u64..state.ids.view().len() {
+            let i = state.ids.view()[idx].to_u64()
             let a = state.grid.agents[i]
             if state.members[i].enabled != 0u32 && a.pos[1u64] - a.half <= low_top && a.pos[1u64] + a.half >= high_base {
                 any_bridge = true
@@ -867,8 +751,8 @@ pub fn world_steer_commit(
         let span = pe_math.f32_max(2.0f32 * tallest, 1.0e-6f32)
         state.grid.clear_bins()
         let bands: u64 = 0u64
-        for idx in 0u64..state.ids.len() {
-            let id = state.ids[idx]
+        for idx in 0u64..state.ids.view().len() {
+            let id = state.ids.view()[idx]
             let i = id.to_u64()
             if state.members[i].enabled == 0u32 { continue }
             let cy = floor_i32(state.grid.agents[i].pos[1u64] / span)
@@ -881,19 +765,18 @@ pub fn world_steer_commit(
         state.grid.planar = (bands & ((bands << 1u64) | (bands >> 63u64))) == 0u64
     }
 
-    refresh_neighbours_fast(mut state)
+    refresh_neighbours_fast(mut state, due.view_of())
 
     if vis_ids.is_empty() {
-        state.gpu_figures.clear()
-        state.gpu_figures.push([0.0f32, state.tick.to_f32(), 0.0f32, 0.0f32])
+        let none = Vec.with_capacity<[f32; 4]>(1u64)
+        none.push([0.0f32, state.tick.to_f32(), 0.0f32, 0.0f32])
+        state.gpu_figures.set(move none)
     } else {
-        state.gpu_figures = pack_figures_simpool(vis_ids.view_of(), state.members.view_of(), state.groups.view_of(), state.tick)
+        state.gpu_figures.set(pack_figures_simpool(vis_ids.view_of(), state.members.view_of(), state.groups.view_of(), state.tick))
     }
     if state.district.n != 0u32 || state.district.ambient != 0u32 || state.district.had_gpu_data {
         state.rebuild_gpu_district()
     }
-    state.gpu_omitted = false
-    state.grid_dirty = false
     state.gpu_generation = state.gpu_generation + 1u64
 }
 
@@ -904,7 +787,7 @@ priv fn focused_crowd_physics(physics: world.Physics, entity_id: Option<str>) ->
     let .Some(id) = entity_id else { return w }
     let .Some(bref) = physics.body_ref(id) else { return w }
     let .Some(entry) = physics.body_at(bref) else { return w }
-    let desc = world_body_to_crowd(entry.body)
+    let desc = world_body_to_crowd(entry.body.view())
     desc.enabled = entry.pose.enabled
     w.insert_body(id, desc, entry.pose.translation, entry.pose.rotation)
     w
@@ -1219,51 +1102,61 @@ pub fn crowds_world_methods() -> Vec<world.PluginMethod> {
 
 impl pe_plugin.PluginState for SimState {
     fn snapshot(s: SimState) -> Vec<u8> {
-        if s.tables.has_static {
-            let cfg = if s.crowds.tables_omitted { s.tables.static_config } else { s.crowds.config }
-            let ids = if s.crowds.tables_omitted { s.tables.static_ids.view_of() } else { s.crowds.ids.view_of() }
-            let obs = if s.crowds.tables_omitted { s.tables.static_obstacles.view_of() } else { s.crowds.obstacles.view_of() }
-            return crowds_snapshot_bytes_ext(
-                s.crowds, cfg, s.tables.static_config_json, ids, obs, s.tables.member_entity_ids.view_of(), false,
-            )
-        }
-        pe_plugin.PluginState.snapshot(s.crowds)
+        s.with_lanes(crowds_snapshot_compact(s.crowds))
     }
 
     fn restore(mut s: SimState, bytes: [u8]) fails { pe_plugin.PluginError } {
-        pe_plugin.PluginState.restore(mut s.crowds, bytes)?
-        capture_static_tables(s.crowds, mut s.tables)
-        s.cache = WorldCrowdsCache.empty()
-        s.cache_omitted = true
-        s.cache_dirty = false
+        let end = lanes_start(bytes)
+        // Nothing changes unless both parts are good.
+        let lanes = SavedLanes.read(bytes[end..bytes.len()]) catch {
+            CrowdsError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+        }
+        pe_plugin.PluginState.restore(mut s.crowds, bytes[0u64..end])?
+        let SavedLanes { zones, lod, params, enabled } = move lanes
+        s.zones = std.Cow.new(move zones)
+        s.lod_world = std.Cow.new(move lod)
+        s.orca_params = params
+        s.orca_enabled = enabled
+        s.cache = std.Cow.new(WorldCrowdsCache.empty())
     }
 }
 
-impl world.PluginServices for SimState {
-    fn without_tables(s: SimState) -> Option<SimState> {
-        .Some(SimState {
-            crowds: s.crowds.copy_for_step_world()
-            cache: WorldCrowdsCache.empty()
-            tables: CrowdsWorldTables.empty()
-            cache_omitted: true
-            cache_dirty: false
-        })
-    }
+impl world.PluginServices for SimState {}
 
-    fn take_tables(mut s: SimState, mut from: SimState) {
-        std.mem.swap(mut s.tables, mut from.tables)
-        s.crowds.receive_tables(mut from.crowds)
-        if s.cache_omitted && !from.cache_omitted {
-            if !from.cache_dirty {
-                std.mem.swap(mut s.cache, mut from.cache)
-                s.cache_omitted = false
-                from.cache_omitted = true
-            } else {
-                s.cache = WorldCrowdsCache.empty()
-                s.cache_omitted = true
-            }
-        }
+priv fn SimState.needs_surfaces(s: SimState) -> bool {
+    let known: view CrowdsWorldTables = s.tables.view()
+    known.surfaces.is_empty() && known.nav_json is .Some(_)
+}
+
+priv fn SimState.bake_surfaces(mut s: SimState, terrain: world.Terrain, physics: world.Physics) {
+    let known: view CrowdsWorldTables = s.tables.view()
+    let baked = bake_crowd_surfaces(known.nav_json, terrain, known.water_y, physics)
+    let own = s.tables.edit()
+    own[0u64].surfaces = move baked
+}
+
+/// One step of the crowd on the lanes. The lanes are written only where they changed or crowds merge.
+fn SimState.step_lanes(mut s: SimState, dt: f32) {
+    if s.lod_world.view().agents.is_empty() { return }
+    if s.zones.view().flat_dirty {
+        let zones = s.zones.edit()
+        zones[0u64].ensure_flat_lut()
     }
+    let lod = s.lod_world.edit()
+    lod[0u64].begin_step(s.zones.view())
+    if !s.zones.view().merges.is_empty() {
+        let zones = s.zones.edit()
+        lod[0u64].arbitrate_merges(mut zones[0u64])
+    }
+    lod[0u64].finish_step(s.zones.view(), dt)
+    // The list the step wrote to is work space. A copy of the state must not carry it.
+    lod[0u64].scratch_next = Vec.new<LodAgent>()
+}
+
+/// The commands that write the lanes, the crowd on them or how it keeps apart
+priv fn is_lane_command(method: str) -> bool {
+    method == "zoneLane" || method == "zoneCorridor" || method == "zoneMerge" || method == "orcaConfig"
+        || method == "crowdLodSpawn" || method == "crowdLodFocus"
 }
 
 priv fn crowds_refused(e: CrowdsError) -> pe_plugin.PluginError {
@@ -1278,7 +1171,7 @@ priv fn rebuild_crowds_cache(state: CrowdsState, physics: world.Physics, poses: 
     let mb = Vec.with_capacity<Option<world.BodyRef>>(state.members.len())
     let mp = Vec.with_capacity<Option<world.ActorId>>(state.members.len())
     for i in 0u64..state.members.len() {
-        let eid = state.members[i].entity_id
+        let eid = state.names.view()[i]
         if eid.is_empty() {
             mb.push(.None)
             mp.push(.None)
@@ -1287,9 +1180,9 @@ priv fn rebuild_crowds_cache(state: CrowdsState, physics: world.Physics, poses: 
             mp.push(poses.ref_of(eid))
         }
     }
-    let ob = Vec.with_capacity<Option<world.BodyRef>>(state.obstacles.len())
-    for oi in 0u64..state.obstacles.len() {
-        ob.push(physics.body_ref(state.obstacles[oi].entity_id))
+    let ob = Vec.with_capacity<Option<world.BodyRef>>(state.obstacles.view().len())
+    for oi in 0u64..state.obstacles.view().len() {
+        ob.push(physics.body_ref(state.obstacles.view()[oi].entity_id))
     }
     let po = Vec.with_capacity<Option<world.BodyRef>>(state.points.len())
     for pi in 0u64..state.points.len() {
@@ -1356,32 +1249,27 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         }
         let lod_world = CrowdLodWorld.empty()
         lod_world.orca_params = orca_params
-        let tables = CrowdsWorldTables {
-            surfaces: Vec.new<WalkSurfaceProfileView>()
-            nav_json: move nav_json
-            water_y: project.game.environment.water_y
-            zone_graph: move zg
-            lod_world: move lod_world
-            orca_params
-            orca_enabled
-        }
-        capture_static_tables(st, mut tables)
         SimState {
             crowds: move st
-            cache: WorldCrowdsCache.empty()
-            tables: move tables
+            cache: std.Cow.new(WorldCrowdsCache.empty())
+            tables: std.Cow.new(CrowdsWorldTables {
+                surfaces: Vec.new<WalkSurfaceProfileView>()
+                nav_json: move nav_json
+                water_y: project.game.environment.water_y
+            })
+            zones: std.Cow.new(move zg)
+            lod_world: std.Cow.new(move lod_world)
+            orca_params
+            orca_enabled
         }
     }
 
     fn refresh(
         _p: Sim<O>, mut state: SimState, terrain: world.Terrain, physics: world.Physics, poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
-        state.ensure_hydrated(true)
-        state.cache = rebuild_crowds_cache(state.crowds, physics, poses)
-        state.cache_omitted = false
-        state.cache_dirty = false
-        if state.tables.surfaces.is_empty() && state.tables.nav_json is .Some(_) {
-            state.tables.surfaces = bake_crowd_surfaces(state.tables.nav_json, terrain, state.tables.water_y, physics)
+        state.cache = std.Cow.new(rebuild_crowds_cache(state.crowds, physics, poses))
+        if state.needs_surfaces() {
+            state.bake_surfaces(terrain, physics)
         }
         steer_rebuild_derived(mut state.crowds)
     }
@@ -1390,51 +1278,28 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         _p: Sim<O>, mut state: SimState, at: world.PluginTick, terrain: world.Terrain, others: O,
         mut physics: world.Physics, mut poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
-        if state.crowds.tables_omitted { state.ensure_hydrated(false) }
-        if !state.crowds.config.active { return }
-        if state.crowds.grid_omitted {
-            steer_rebuild_grid_only(mut state.crowds)
-            state.crowds.grid_omitted = false
+        if !state.crowds.config.view().active { return }
+        world_steer_step(mut state.crowds, state.cache.view(), at, terrain, others, mut physics)
+        if state.orca_enabled {
+            steer_refine_requests_orca_simpool(mut state.crowds, state.orca_params)
         }
-        if state.cache_omitted {
-            state.ensure_hydrated(true)
-            state.cache = rebuild_crowds_cache(state.crowds, physics, poses)
-            state.cache_omitted = false
-            state.cache_dirty = false
-        }
-        world_steer_step(mut state.crowds, state.cache, at, terrain, others, mut physics)
-        if state.tables.orca_enabled {
-            steer_refine_requests_orca_simpool(mut state.crowds, state.tables.orca_params)
-        }
-        if !state.tables.lod_world.agents.is_empty() {
-            state.tables.lod_world.step(mut state.tables.zone_graph, at.dt)
-        }
+        state.step_lanes(at.dt)
     }
 
     fn post_physics(
         _p: Sim<O>, mut state: SimState, at: world.PluginTick, _terrain: world.Terrain, _others: O,
         mut physics: world.Physics, mut poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
-        if state.crowds.tables_omitted { state.ensure_hydrated(false) }
-        if !state.crowds.config.active { return }
-        if state.crowds.grid_omitted {
-            steer_rebuild_grid_only(mut state.crowds)
-            state.crowds.grid_omitted = false
-        }
-        if state.cache_omitted {
-            state.ensure_hydrated(true)
-            state.cache = rebuild_crowds_cache(state.crowds, physics, poses)
-            state.cache_omitted = false
-            state.cache_dirty = false
-        }
-        world_steer_commit(mut state.crowds, state.cache, physics, poses, at.tick)
+        if !state.crowds.config.view().active { return }
+        world_steer_commit(mut state.crowds, state.cache.view(), physics, poses, at.tick)
     }
 
     fn shift_frame(_p: Sim<O>, mut state: SimState, delta: [f32; 3]) fails { pe_plugin.PluginError } {
-        if state.crowds.tables_omitted { state.ensure_hydrated(false) }
         state.crowds.shift(delta)
-        state.tables.zone_graph.shift(delta)
-        state.tables.lod_world.shift(delta)
+        let zones = state.zones.edit()
+        zones[0u64].shift(delta)
+        let lod = state.lod_world.edit()
+        lod[0u64].shift(delta)
     }
 
     fn query(
@@ -1445,29 +1310,12 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             e => fail crowds_bad_cmd(e)
         }
         if method == "__live_query" {
-            if state.crowds.tables_omitted && state.tables.has_static {
-                let c = state.crowds.clone_state()
-                c.config = state.tables.static_config.duplicate()
-                let ids = Vec.with_capacity<u32>(state.tables.static_ids.len()); ids.append_copy(state.tables.static_ids)
-                c.ids = move ids
-                c.tables_omitted = false
-                return jencode_sorted(c.query_live_json(args, at.tick))
-            }
             return jencode_sorted(state.crowds.query_live_json(args, at.tick))
         }
-        let zq = crowds_try_zone_orca_query(state.tables.zone_graph, state.tables.lod_world, method, args) catch {
+        let zq = crowds_try_zone_orca_query(state.zones.view(), state.lod_world.view(), method, args) catch {
             e => fail crowds_bad_cmd(e)
         }
         if zq is .Some(zv) { return jencode_sorted(zv) }
-        if state.crowds.tables_omitted && state.tables.has_static {
-            let c = state.crowds.clone_state()
-            c.config = state.tables.static_config.duplicate()
-            let ids = Vec.with_capacity<u32>(state.tables.static_ids.len()); ids.append_copy(state.tables.static_ids)
-            c.ids = move ids
-            c.tables_omitted = false
-            let val = c.execute_query(method, args) catch { e => fail crowds_bad_cmd(e) }
-            return jencode_sorted(val)
-        }
         let val = state.crowds.execute_query(method, args) catch { e => fail crowds_bad_cmd(e) }
         jencode_sorted(val)
     }
@@ -1476,25 +1324,19 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         _p: Sim<O>, mut state: SimState, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
         _others: O, mut physics: world.Physics, mut poses: world.Poses,
     ) -> str fails { pe_plugin.PluginError } {
-        let need_eids = method == "replace" || method == "interactionPoint"
-        if state.crowds.tables_omitted || (need_eids && state.crowds.entity_ids_omitted) {
-            state.ensure_hydrated(need_eids)
-        }
         let args = parse_json_str(if args_json.trim().is_empty() { "{}" } else { args_json }) catch {
             e => fail crowds_bad_cmd(e)
         }
-        let zc = crowds_try_zone_orca_command(
-            mut state.tables.zone_graph,
-            mut state.tables.lod_world,
-            mut state.tables.orca_params,
-            mut state.tables.orca_enabled,
-            method,
-            args,
-            at.tick,
-        ) catch { e => fail crowds_bad_cmd(e) }
-        if zc is .Some(zv) { return jencode_sorted(zv) }
-        if method == "surface" && state.tables.surfaces.is_empty() && state.tables.nav_json is .Some(_) {
-            state.tables.surfaces = bake_crowd_surfaces(state.tables.nav_json, terrain, state.tables.water_y, physics)
+        if is_lane_command(method) {
+            let zones = state.zones.edit()
+            let lod = state.lod_world.edit()
+            let done = crowds_try_zone_orca_command(
+                mut zones[0u64], mut lod[0u64], mut state.orca_params, mut state.orca_enabled, method, args, at.tick,
+            ) catch { e => fail crowds_bad_cmd(e) }
+            if done is .Some(answer) { return jencode_sorted(answer) }
+        }
+        if method == "surface" && state.needs_surfaces() {
+            state.bake_surfaces(terrain, physics)
         }
         // Zero-copy focused physics bridge only for commands that inspect one entity body!
         let focus_entity: Option<str> = if method == "interactionPoint" {
@@ -1503,7 +1345,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             match jget(args, "id") {
                 .Some(v) => match j_as_f64(v) {
                     .Some(f) => if f >= 1.0 && f.to_u64() < state.crowds.members.len() {
-                        .Some(state.crowds.members[f.to_u64()].entity_id.clone())
+                        .Some(state.crowds.names.view()[f.to_u64()].clone())
                     } else { .None }
                     _ => .None
                 }
@@ -1512,12 +1354,10 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         } else { .None }
         let focused = focused_crowd_physics(physics, focus_entity)
         let res = state.crowds.execute_command(
-            method, args, at.tick, focused, state.tables.surfaces.view_of(),
+            method, args, at.tick, focused, state.tables.view().surfaces.view_of(),
         ) catch { e => fail crowds_bad_cmd(e) }
         if method == "interactionPoint" || method == "replace" {
-            state.cache = rebuild_crowds_cache(state.crowds, physics, poses)
-            state.cache_omitted = false
-            state.cache_dirty = false
+            state.cache = std.Cow.new(rebuild_crowds_cache(state.crowds, physics, poses))
         }
         jencode_sorted(res)
     }

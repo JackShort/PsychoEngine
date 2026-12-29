@@ -1,0 +1,56 @@
+/// What the players at each seat hold, for games in which every seat sends controls of its own.
+namespace world
+
+pub struct SeatRow {
+    pub seat: u32
+    /// Thousandths by the name of the axis. An axis at zero has no entry.
+    pub axes: pe_codec.SortedMap<i64>
+}
+
+/// One row for each seat that takes part, in the order of the seats. Copies share the rows until
+/// one of them is changed, so the state before a tick costs nothing.
+pub struct SeatAxes {
+    rows: std.Cow<Vec<SeatRow>>
+}
+
+pub fn SeatAxes.new() -> SeatAxes { SeatAxes { rows: std.Cow.new(Vec.new<SeatRow>()) } }
+
+pub fn SeatAxes.len(s: SeatAxes) -> u64 { s.rows.view().len() }
+
+pub fn SeatAxes.is_empty(s: SeatAxes) -> bool { s.rows.view().is_empty() }
+
+pub fn SeatAxes.at(s: SeatAxes, i: u64) -> view SeatRow from { s } {
+    let rows: view Vec<SeatRow> = s.rows.view()
+    rows[i]
+}
+
+/// The place of the first row that isn't before `seat`
+priv fn SeatAxes.place(s: SeatAxes, seat: u32) -> u64 {
+    let rows: view Vec<SeatRow> = s.rows.view()
+    // Records come in order, so the next one belongs at the end.
+    if rows.is_empty() || rows[rows.len() - 1u64].seat < seat { return rows.len() }
+    let low = 0u64
+    let high = rows.len()
+    while low < high {
+        let middle = (low + high) / 2u64
+        if rows[middle].seat < seat { low = middle + 1u64 } else { high = middle }
+    }
+    low
+}
+
+pub fn SeatAxes.get(s: SeatAxes, seat: u32) -> Option<view pe_codec.SortedMap<i64>> from { s } {
+    let i = s.place(seat)
+    let rows: view Vec<SeatRow> = s.rows.view()
+    if i < rows.len() && rows[i].seat == seat { .Some(rows[i].axes) } else { .None }
+}
+
+pub fn SeatAxes.set(mut s: SeatAxes, seat: u32, move axes: pe_codec.SortedMap<i64>) {
+    let i = s.place(seat)
+    let own = s.rows.edit()
+    if i < own[0u64].len() && own[0u64][i].seat == seat { own[0u64][i].axes = move axes; return }
+    let row = SeatRow { seat, axes: move axes }
+    if i == own[0u64].len() { own[0u64].push(move row) } else { let _ = try own[0u64].insert(i, move row) }
+}
+
+/// Whether both still have the very same rows
+pub fn SeatAxes.shares(a: SeatAxes, b: SeatAxes) -> bool { a.rows.shares(b.rows) }

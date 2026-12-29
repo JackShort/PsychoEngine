@@ -58,13 +58,13 @@ test "rust_parity_entity_key_and_bitsets" {
     assert a.has(0u64) && a.has(39u64) && !a.has(40u64)
     let b = PartSet.one(64u64, 39u64)
     b.mark(45u64, true)
-    let inter = a.duplicate()
+    let inter = a.clone()
     inter.keep(b)
     assert inter.count() == 1u32 && inter.has(39u64)
-    let uni = a.duplicate()
+    let uni = a.clone()
     uni.add(b)
     assert uni.count() == 41u32 && uni.has(45u64)
-    let diff = uni.duplicate()
+    let diff = uni.clone()
     diff.remove(a)
     assert diff.count() == 1u32 && diff.has(45u64)
 
@@ -260,8 +260,8 @@ test "rust_parity_graph_solve_island_split_and_damage_handoff" {
     d.now.push(.Some("h0")); d.now.push(.Some("h1")); d.now.push(.Some("h2")); d.now.push(.Some("h3"))
     d.next = Vec.new<Option<str>>()
     d.next.push(.Some("h0")); d.next.push(.Some("h1")); d.next.push(.Some("h2")); d.next.push(.Some("h3"))
-    d.pins = c.original.duplicate()
-    d.goal_pins = c.original.duplicate()
+    d.pins = c.original.clone()
+    d.goal_pins = c.original.clone()
     d.supported = PartSet.first_n(4u64)
     d.next_supported = PartSet.first_n(4u64)
     d.fit(sz)
@@ -338,8 +338,8 @@ test "rust_parity_debris_publish_and_48khz_landings_forecast" {
     let rep = debris_command(mut drt, "cue", cue_args, 10u32)
     assert rep.code == 0u32 && rep.count == 1u32
 
-    let cols = pe_codec.SortedMap.new<CollectionRuntime>()
-    let _ = cols.insert("wall", move drt)
+    let cols = pe_codec.SortedMap.new<std.Cow<CollectionRuntime>>()
+    let _ = cols.insert("wall", std.Cow.new(move drt))
     let .Ok(pkts) = publish_debris(mut cols, [], 10u32, 64u64, 64u32, 0.0f32, WindSampleOverride.none(), false) else { assert false; return }
     assert pkts.len() == 1u64
     // Exact Rust `f51dca77f` packet header rows
@@ -353,7 +353,7 @@ test "rust_parity_debris_publish_and_48khz_landings_forecast" {
     assert approx_f32(pkts[0u64].rows[6u64][3u64], 240.0f32, 1.0e-6f32)
 
     let land_args = parse_json_str("{\"target\":\"wall\",\"sequence\":1,\"wind\":0.25}")?
-    let land = query_landings_json(cols.get_view("wall"), land_args)
+    let land = query_landings_json(.Some(cols.val(0u64).view()), land_args)
     assert (jget(land, "available") ?? jbool(false)).as_bool() == .Some(true)
     assert (jget(land, "source") ?? ju32(0u32)).as_f64() == .Some(4033703641.0f64)
     assert (jget(land, "admitted") ?? ju32(0u32)).as_f64() == .Some(8.0f64)
@@ -416,7 +416,7 @@ test "rust_parity_v1_empty_snapshot_blake3_and_v2_v3_roundtrips" {
     let wide2 = DestructionState.default()
     pe_plugin.PluginState.restore(mut wide2, wsnap.view_of())?
     assert pe_plugin.PluginState.digest(wide2) == wdig
-    assert wide2.collections.get_view("tower") is .Some(c2) && c2.collection.count == 40u32
+    assert assembly_in(wide2.collections, "tower") is .Some(c2) && c2.collection.count == 40u32
 
     // Full V3 (assembly + breakable wreck + debris) snapshot/restore round-trip
     let full = build_demo_destruction_state()
@@ -478,8 +478,8 @@ test "rust_parity_wreck_hull_strike_collapse_unions_and_cache" {
     tr.reserve = 2.5f32
     tr.collapse = 0.2f32
     st.wrecks.register_def(mut st.models, "col", WreckDef {
-        table: tbl.duplicate()
-        traits: tr.duplicate()
+        table: tbl.clone()
+        traits: tr.clone()
         body: .None
         seed: entity_key("col")
     })
@@ -526,8 +526,8 @@ test "rust_parity_wreck_hull_strike_collapse_unions_and_cache" {
 
     // Multi-entity Cluster Union (`union` / `unweld`)
     st.wrecks.register_def(mut st.models, "col_b", WreckDef {
-        table: tbl.duplicate()
-        traits: tr.duplicate()
+        table: tbl.clone()
+        traits: tr.clone()
         body: .None
         seed: entity_key("col_b")
     })
@@ -551,7 +551,7 @@ test "floating_origin_world_coord_shift_invariance_and_dormancy" {
     pe_plugin.SimPlugin.pre_physics(sim, mut dormant, ctx1)?
     pe_plugin.SimPlugin.post_physics(sim, mut dormant, ctx1)?
     assert dormant.is_dormant()
-    assert dormant.debris_packets.is_empty()
+    assert dormant.debris_packets.view().is_empty()
 
     // Active state: shift(+delta) then shift(-delta) restores exact world anchor & snapshot digest!
     let st = build_demo_destruction_state()
@@ -564,9 +564,9 @@ test "floating_origin_world_coord_shift_invariance_and_dormancy" {
     st.physics.step(1.0f32 / 60.0f32)
     pe_plugin.SimPlugin.post_physics(sim, mut st, tctx)?
 
-    let before_pkt0 = st.debris_packets[0u64].rows[0u64]
-    let before_floor = st.debris_packets[0u64].rows[5u64][0u64]
-    let before_wreck_pt = st.wrecks.log.rows[0u64].point
+    let before_pkt0 = st.debris_packets.view()[0u64].rows[0u64]
+    let before_floor = st.debris_packets.view()[0u64].rows[5u64][0u64]
+    let before_wreck_pt = st.wrecks.log.rows.view()[0u64].point
     let before_cond = st.script_query("condition", parse_json_str("{\"target\":\"pillar\"}")?)?
     let delta = pe_math.Vec3.new(256.0f32, -16.0f32, -512.0f32)
     pe_plugin.SimPlugin.shift_frame(sim, mut st, delta)?
@@ -574,9 +574,9 @@ test "floating_origin_world_coord_shift_invariance_and_dormancy" {
     assert approx_f32(st.world_anchor.frame.x.to_f32(), 256.0f32, 1.0e-4f32)
     assert approx_f32(st.world_anchor.frame.y.to_f32(), -16.0f32, 1.0e-4f32)
     assert approx_f32(st.world_anchor.frame.z.to_f32(), -512.0f32, 1.0e-4f32)
-    assert approx_f32(st.debris_packets[0u64].rows[0u64][0u64], before_pkt0[0u64] + 256.0f32, 1.0e-4f32)
-    assert approx_f32(st.debris_packets[0u64].rows[5u64][0u64], before_floor - 16.0f32, 1.0e-4f32)
-    assert approx_v3_f32(st.wrecks.log.rows[0u64].point, before_wreck_pt[0u64] + 256.0f32, before_wreck_pt[1u64] - 16.0f32, before_wreck_pt[2u64] - 512.0f32, 1.0e-4f32)
+    assert approx_f32(st.debris_packets.view()[0u64].rows[0u64][0u64], before_pkt0[0u64] + 256.0f32, 1.0e-4f32)
+    assert approx_f32(st.debris_packets.view()[0u64].rows[5u64][0u64], before_floor - 16.0f32, 1.0e-4f32)
+    assert approx_v3_f32(st.wrecks.log.rows.view()[0u64].point, before_wreck_pt[0u64] + 256.0f32, before_wreck_pt[1u64] - 16.0f32, before_wreck_pt[2u64] - 512.0f32, 1.0e-4f32)
 
     // Shift back by -delta restores `@world_coord` anchor, debris origin/floor, wreck log point, and condition!
     let neg_delta = pe_math.Vec3.new(-256.0f32, 16.0f32, 512.0f32)
@@ -584,8 +584,8 @@ test "floating_origin_world_coord_shift_invariance_and_dormancy" {
     assert approx_f32(st.world_anchor.frame.x.to_f32(), 0.0f32, 1.0e-6f32)
     assert approx_f32(st.world_anchor.frame.y.to_f32(), 0.0f32, 1.0e-6f32)
     assert approx_f32(st.world_anchor.frame.z.to_f32(), 0.0f32, 1.0e-6f32)
-    assert approx_v3_f32([st.debris_packets[0u64].rows[0u64][0u64], st.debris_packets[0u64].rows[0u64][1u64], st.debris_packets[0u64].rows[0u64][2u64]], before_pkt0[0u64], before_pkt0[1u64], before_pkt0[2u64], 1.0e-4f32)
-    assert approx_v3_f32(st.wrecks.log.rows[0u64].point, before_wreck_pt[0u64], before_wreck_pt[1u64], before_wreck_pt[2u64], 1.0e-4f32)
+    assert approx_v3_f32([st.debris_packets.view()[0u64].rows[0u64][0u64], st.debris_packets.view()[0u64].rows[0u64][1u64], st.debris_packets.view()[0u64].rows[0u64][2u64]], before_pkt0[0u64], before_pkt0[1u64], before_pkt0[2u64], 1.0e-4f32)
+    assert approx_v3_f32(st.wrecks.log.rows.view()[0u64].point, before_wreck_pt[0u64], before_wreck_pt[1u64], before_wreck_pt[2u64], 1.0e-4f32)
     let after_cond = st.script_query("condition", parse_json_str("{\"target\":\"pillar\"}")?)?
     assert jencode_canonical(after_cond) == jencode_canonical(before_cond)
 }
@@ -741,7 +741,7 @@ test "render_plugin_lifecycle_dormancy_passes_and_growth" {
     pe_plugin.SimPlugin.pre_physics(sim, mut active, tctx)?
     active.physics.step(1.0f32 / 60.0f32)
     pe_plugin.SimPlugin.post_physics(sim, mut active, tctx)?
-    assert !active.debris_packets.is_empty()
+    assert !active.debris_packets.view().is_empty()
 
     dev.begin_frame()
     pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, active, frame)?
@@ -756,7 +756,7 @@ test "render_plugin_lifecycle_dormancy_passes_and_growth" {
 
     // 3. Dynamic power-of-2 capacity growth when packet count exceeds initial 64
     let big = DestructionState.default()
-    for _ in 0u64..80u64 { big.debris_packets.push(DebrisPacket.zero()) }
+    big.debris_packets.set(Vec.filled<DebrisPacket>(80u64, DebrisPacket.zero()))
     dev.begin_frame()
     pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, big, frame)?
     assert inst.packet_capacity >= 128u64 && inst.active_packets == 80u32
@@ -859,15 +859,15 @@ test "verify_pbt_partset_boolean_algebra" {
             a.mark(t.uint_span(0u64, 95u64), true)
             b.mark(t.uint_span(0u64, 95u64), true)
         }
-        let u = a.duplicate()
+        let u = a.clone()
         u.add(b)
-        let i = a.duplicate()
+        let i = a.clone()
         i.keep(b)
-        let d = a.duplicate()
+        let d = a.clone()
         d.remove(b)
-        let di = d.duplicate()
+        let di = d.clone()
         di.keep(b)
-        let rec = d.duplicate()
+        let rec = d.clone()
         rec.add(i)
         // Inclusion-exclusion & disjointness invariants
         u.count() + i.count() == a.count() + b.count()
@@ -1123,8 +1123,8 @@ test "wide_assembly_48_parts_110_bonds_greedy_split_and_v2_snapshot" {
         d.now[i] = .Some("wide.h$i")
         d.next[i] = .Some("wide.h$i")
     }
-    d.pins = c.original.duplicate()
-    d.goal_pins = c.original.duplicate()
+    d.pins = c.original.clone()
+    d.goal_pins = c.original.clone()
     d.supported = PartSet.first_n(n_parts)
     d.next_supported = PartSet.first_n(n_parts)
 
@@ -1214,7 +1214,7 @@ test "structural_commands_anchor_detach_connect_and_validation" {
     d.pool_size = 2u32
     d.now = Vec.new<Option<str>>(); d.now.push(.Some("h0")); d.now.push(.Some("h1")); d.now.push(.Some("h2"))
     d.next = Vec.new<Option<str>>(); d.next.push(.Some("h0")); d.next.push(.Some("h1")); d.next.push(.Some("h2"))
-    d.pins = c.original.duplicate(); d.goal_pins = c.original.duplicate()
+    d.pins = c.original.clone(); d.goal_pins = c.original.clone()
     d.supported = PartSet.first_n(3u64); d.next_supported = PartSet.first_n(3u64)
     d.fit(sz)
     let rt = CollectionRuntime.new("beam")
@@ -1415,12 +1415,12 @@ test "w7_d1_status_entities_live_query_contact_index_and_cached_graph" {
     let tctx = pe_plugin.SimTickCtx { tick: 1u32, dt: 1.0f32 / 60.0f32, seed: 1u32, origin: pe_math.Vec3.zero() }
     pe_plugin.SimPlugin.pre_physics(sim, mut st_asm, tctx)?
     pe_plugin.SimPlugin.post_physics(sim, mut st_asm, tctx)?
-    let .Some(rt_init) = st_asm.collections.val_at_view(0u64) else { assert false; return }
-    assert rt_init.cached_graph is .Some(_)
+    let shared: view std.Cow<CollectionRuntime> = st_asm.collections.val(0u64)
+    assert shared.view().cached_graph is .Some(_)
     let deb_bad = DebrisComponent.default()
     deb_bad.revision = 1u32
     deb_bad.physics = [0.0f32, 1.0f32, 1.0f32, 0.5f32] // invalid radius <= 0 => RANGE error
-    let rt_err = rt_init.duplicate()
+    let rt_err = shared.get()
     rt_err.debris = .Some(move deb_bad)
     let out_pkts = Vec.new<DebrisPacket>()
     let err_res = collect_collection_debris_mut(mut rt_err, 1u32, 8u64, mut out_pkts, WindSampleOverride.none(), false)

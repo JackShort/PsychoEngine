@@ -4,7 +4,7 @@
 # Usage:
 #   ./scripts/check.sh              # Tier 1: fast Venom check, lint, release tests, privacy (default)
 #   ./scripts/check.sh --fast       # Tier 1: venom check --all-errors, venom lint + perf guards, venom test --release, privacy
-#   ./scripts/check.sh --perf-guards # Static perf & structural CI guards (lint ratchets, Box copy trap, plugin copy, PluginSet parity)
+#   ./scripts/check.sh --perf-guards # Static perf & structural CI guards (lint ratchets, Box copy trap, plugin copy, shared plugin states)
 #   ./scripts/check.sh --verify     # Tier 2: pe-verify (4,560+ PBT, 5,378 BFS, 8 mutants) + pe-examples + pe-kits
 #   ./scripts/check.sh --faults     # Mutation-testing guard: verify all 8/8 fail-first verify.breaks gates
 #   ./scripts/check.sh --strict-lint # Full Venom lint gate across {packages,plugins,ffi,targets}

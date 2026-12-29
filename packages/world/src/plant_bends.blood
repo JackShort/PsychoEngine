@@ -2,7 +2,7 @@
 /// accepted physics ticks, so frame rate, pause and seek never drive recovery.
 namespace world
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct PlantPose {
     pub at: pe_math.Vec3
     pub turn: pe_math.Quat
@@ -52,7 +52,7 @@ struct PlantRate {
 /// Eight time constants settle the spring to within 0.31 percent of its
 /// target over the specified duration. Compute the exponential only when
 /// reading the component, never in the simulation loop.
-priv fn plant_step(seconds: f32) -> PlantRate {
+fn plant_step(seconds: f32) -> PlantRate {
     let step = if seconds <= 1.0f32 / 60.0f32 { 1.0f32 } else { 1.0f32 / (60.0f32 * seconds) }
     let frequency = 8.0f32 * step
     PlantRate { step, frequency, decay: pe_math.libm_exp_f32(-frequency) }
@@ -123,14 +123,15 @@ pub fn PlantPose.under(p: PlantPose, translation: [f32; 3], rotation: [f32; 4]) 
 }
 
 priv fn plant_target(v: PlantVolume, actor: u64, sdk: SdkStore, poses: Poses, physics: Physics) -> Option<PlantPose> {
-    if !v.active || actor >= sdk.actors.len() || !sdk.actors[actor].active { return .None }
-    let id: view str = sdk.actors[actor].id
+    let actors: view Vec<std.Cow<SdkActor>> = sdk.actors.view()
+    if !v.active || actor >= actors.len() || !actors[actor].view().active { return .None }
+    let id: view str = actors[actor].view().id
     let .Some(place) = poses.driver_place(actor, id) else { return .None }
     let .Some(p) = poses.val_at_view(place) else { return .None }
     // An enabled collider can drive a separate skinned visual, with the
     // mesh on the collider itself hidden. Pooled or disabled bodies cannot.
     if physics.find_body_present(id) is .Some(index) {
-        if !physics.entries[index].pose.enabled { return .None }
+        if !physics.entries[index].view().pose.enabled { return .None }
     } else if !p.visible { return .None }
     .Some(v.mount.under(p.at.translation, p.at.rotation))
 }
@@ -144,10 +145,10 @@ priv fn plant_key(id: str) -> u64 {
 }
 
 fn Arcade.open_plant_bends(mut a: Arcade, project: Project, indices: [u64], retain: bool = false) -> Result<(), str> {
-    let next = Vec.new<PlantTrack>()
+    let next = pe_codec.Pages.new<PlantTrack>()
     let old = std.Map.new<u64, u64>()
     if retain {
-        for i in 0u64..a.plant_bends.len() { old.insert(a.plant_bends[i].key, i) }
+        for i in 0u64..a.plant_bends.len() { old.insert(a.plant_bends.at(i).key, i) }
     }
     for i in indices {
         let e: view Entity = project.scene.entities[i]
@@ -170,7 +171,8 @@ fn Arcade.open_plant_bends(mut a: Arcade, project: Project, indices: [u64], reta
         let .Some(row) = a.poses.ref_of(project.scene.entities[actor].id) else { continue }
         let owner = row.index.to_u64()
         if old.lookup(key) is .Some(k) {
-            let held = a.plant_bends[k].clone()
+            let row: view PlantTrack = a.plant_bends.at(k)
+            let held = row.to_owned()
             held.actor = owner
             held.volume = v
             next.push(move held)
@@ -230,6 +232,25 @@ priv fn PlantTrack.advance(mut t: PlantTrack, target: Option<PlantPose>) {
     t.press.approach(v.rise, v.splay > 0.0f32, 1.0f32)
 }
 
+priv fn PlantTrack.shift(mut t: PlantTrack, by: pe_math.Vec3) {
+    t.press.pose.at = t.press.pose.at.add(by)
+    t.before.at = t.before.at.add(by)
+    t.anchor.at = t.anchor.at.add(by)
+    for i in 0u64..3u64 { t.trail[i].pose.at = t.trail[i].pose.at.add(by) }
+}
+
+priv fn PlantPress.settled(p: PlantPress, level: f32) -> bool {
+    p.level == level && p.previous == level && p.velocity == 0.0f32
+}
+
+/// Whether another tick would leave the track as it is
+priv fn PlantTrack.rests(t: PlantTrack, target: Option<PlantPose>) -> bool {
+    for i in 0u64..3u64 { if !t.trail[i].settled(0.0f32) { return false } }
+    if t.before != t.press.pose { return false }
+    let .Some(next) = target else { return t.press.settled(0.0f32) }
+    next == t.press.pose && t.press.settled(1.0f32) && next.at.y >= t.anchor.at.y
+}
+
 fn Arcade.advance_plant_bends(mut a: Arcade) {
     // Commit the origin and the solved poses together. Until this point a
     // rejected tick can return the original histories without undoing a shift.
@@ -238,17 +259,19 @@ fn Arcade.advance_plant_bends(mut a: Arcade) {
         a.shift_plant_bends(pe_math.Vec3.from_array(by))
         a.plant_origin = a.runtime.effect_origin
     }
+    // The rows that lie still stay shared with the tick before.
     for i in 0u64..a.plant_bends.len() {
-        let target = plant_target(a.plant_bends[i].volume, a.plant_bends[i].actor, a.sdk, a.poses, a.physics)
-        a.plant_bends[i].advance(target)
+        let t: view PlantTrack = a.plant_bends.at(i)
+        let target = plant_target(t.volume, t.actor, a.sdk, a.poses, a.physics)
+        if t.rests(target) { continue }
+        let own = a.plant_bends.edit(i)
+        own[0u64].advance(target)
     }
 }
 
 fn Arcade.shift_plant_bends(mut a: Arcade, by: pe_math.Vec3) {
-    for t in mut a.plant_bends {
-        t.press.pose.at = t.press.pose.at.add(by)
-        t.before.at = t.before.at.add(by)
-        t.anchor.at = t.anchor.at.add(by)
-        for i in 0u64..3u64 { t.trail[i].pose.at = t.trail[i].pose.at.add(by) }
+    for i in 0u64..a.plant_bends.len() {
+        let own = a.plant_bends.edit(i)
+        own[0u64].shift(by)
     }
 }

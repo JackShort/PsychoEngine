@@ -120,8 +120,8 @@ test "dormant_activation_and_validation_catches_errors" {
     add_walker_ent(mut native, "w1", [0.0f32, 0.9f32, 0.0f32], "{\"id\":1,\"group\":1}", false)
     assert CrowdsConfig.is_project_active(native)
     let st = init_test_state(native, 73u32)?
-    assert st.ids.len() == 1u64 && st.ids[0u64] == 1u32
-    assert st.members[1u64].entity_id == "w1"
+    assert st.ids.view().len() == 1u64 && st.ids.view()[0u64] == 1u32
+    assert st.names.view()[1u64] == "w1"
     assert st.members[1u64].slot == 1u32
 
     // Duplicate ID, duplicate slot, non-reciprocal partner
@@ -151,7 +151,7 @@ test "dormant_activation_and_validation_catches_errors" {
     }
     assert CrowdsConfig.validate_project_issues(big).is_empty()
     let big_st = init_test_state(big, 11u32)?
-    assert big_st.ids.len() == 300u64
+    assert big_st.ids.view().len() == 300u64
     assert big_st.max_members == 512u64
 }
 
@@ -606,14 +606,14 @@ test "lifted_caps_members_over_4096_groups_80_streams_20_obstacles_300" {
     assert st.max_members >= 5001u64
     assert st.max_groups >= 80u64
     assert st.district.active_stream_count() == 20u64
-    assert st.obstacles.len() == 300u64
-    assert st.ids.len() == 2u64 && st.ids[0u64] == 5000u32 && st.ids[1u64] == 5001u32
+    assert st.obstacles.view().len() == 300u64
+    assert st.ids.view().len() == 2u64 && st.ids.view()[0u64] == 5000u32 && st.ids.view()[1u64] == 5001u32
 
     assert j_as_bool(jget_or_null(cmd_ok(mut st, 1u32, phys, "move", "{\"group\":80,\"destination\":[0.0,0.9,10.0]}")?, "accepted")) == .Some(true)
     for tick in 1u32..11u32 { step_tick(mut st, mut phys, p.terrain, tick) }
 
-    assert st.gpu_district[0u64][3u64] == 20.0f32
-    assert st.gpu_district.len() == 8u64 + 20u64 * 5u64 + 20u64 * 12u64
+    assert st.gpu_district.view()[0u64][3u64] == 20.0f32
+    assert st.gpu_district.view().len() == 8u64 + 20u64 * 5u64 + 20u64 * 12u64
     let snap = pe_plugin.PluginState.snapshot(st)
     let restored = init_test_state(p, 73u32)?
     pe_plugin.PluginState.restore(mut restored, snap.view_of())?
@@ -675,7 +675,7 @@ test "floating_origin_shift_frame_invariance" {
     assert approx(st_b.planner.nodes[1u64].pos[0u64] - st_a.planner.nodes[1u64].pos[0u64], delta[0u64], 1.0e-3f32)
     assert approx(st_b.district.lanes[0u64].origin[0u64] - st_a.district.lanes[0u64].origin[0u64], delta[0u64], 1.0e-3f32)
     assert approx(st_b.district.zones[0u64].center[2u64] - st_a.district.zones[0u64].center[2u64], delta[2u64], 1.0e-3f32)
-    assert approx(st_b.gpu_figures[1u64][0u64] - st_a.gpu_figures[1u64][0u64], delta[0u64], 1.0e-3f32)
+    assert approx(st_b.gpu_figures.view()[1u64][0u64] - st_a.gpu_figures.view()[1u64][0u64], delta[0u64], 1.0e-3f32)
 
     // Continue stepping both worlds; trajectories remain invariant modulo `delta`!
     for tick in 31u32..71u32 {
@@ -1005,7 +1005,7 @@ test "simpool_multithread_1_2_4_8_bit_exact_determinism" {
         for tick in 1u32..11u32 { step_tick(mut st, mut phys, p.terrain, tick) }
         assert st.figure_count() == 128u32
         let dig = pe_plugin.PluginState.digest(st)
-        let fig_bytes = pack_vec4f_rows(st.gpu_figures.view_of(), st.gpu_figures.len())
+        let fig_bytes = pack_vec4f_rows(st.gpu_figures.view().view_of(), st.gpu_figures.view().len())
         let fig_dig = pe_codec.digest(fig_bytes.view_of())
         if tc == 1u64 {
             base_digest = move dig
@@ -1042,6 +1042,19 @@ test "verify_pbt_pecr_snapshot_roundtrip_and_determinism" {
         let s2 = pe_plugin.PluginState.snapshot(rt)
         let d2 = pe_plugin.PluginState.digest(rt)
         d1 == d2 && s1 == s2
+    }
+}
+
+test "a shift by nothing, or there and back, leaves a state as it is, also the groups that nobody has used" {
+    let st = init_test_state(CrowdProjectView.with_config("{}"), 3u32)?
+    let (whole, small, groups) = (crowds_snapshot_bytes(st), crowds_snapshot_compact(st), st.groups.len())
+    let ways: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32], [48.0f32, 0.0f32, 16.0f32], [-48.0f32, 0.0f32, -16.0f32]]
+    for i in 0u64..3u64 {
+        pe_plugin.SimPlugin.shift_frame(CrowdsSimPlugin {}, mut st, pe_math.Vec3.from_array(ways[i]))?
+        assert st.groups.len() == groups
+        if i == 1u64 { continue }
+        assert crowds_snapshot_bytes(st) == whole
+        assert crowds_snapshot_compact(st) == small
     }
 }
 
@@ -1362,7 +1375,7 @@ test "hierarchical_flow_field_2048_cell_pecr_snapshot_restore_and_shift_frame" {
     let (pl, _) = build_grid_planner(w, h, 256u32)
     st.planner = move pl
     let _ = st.planner.configure_flow_field(1u64, n, 1u32, 0.3f32, 0u32, 0u32, U32_MAX, 256u32, 0u32, 0.4f32, 0.0f32, 0.12f32, 1u32)
-    st.planner.advance(1u32, st.members.view_of(), st.ids.view_of())
+    st.planner.advance(1u32, st.members.view_of(), st.ids.view().view_of())
 
     // Mid-plan PECR snapshot & restore must deterministically rebuild binary heap + HPA* hierarchy!
     let snap = pe_plugin.PluginState.snapshot(st)
@@ -1372,8 +1385,8 @@ test "hierarchical_flow_field_2048_cell_pecr_snapshot_restore_and_shift_frame" {
 
     // Continue both to completion -> bit-exact identical distances & links across all 2,048 cells!
     for t in 2u32..12u32 {
-        st.planner.advance(t, st.members.view_of(), st.ids.view_of())
-        st_restored.planner.advance(t, st_restored.members.view_of(), st_restored.ids.view_of())
+        st.planner.advance(t, st.members.view_of(), st.ids.view().view_of())
+        st_restored.planner.advance(t, st_restored.members.view_of(), st_restored.ids.view().view_of())
     }
     assert st.planner.fields[1u64].status == STATUS_MOVING && st_restored.planner.fields[1u64].status == STATUS_MOVING
     assert pe_plugin.PluginState.digest(st) == pe_plugin.PluginState.digest(st_restored)

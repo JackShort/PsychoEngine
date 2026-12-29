@@ -38,12 +38,6 @@ impl world.PluginSet for OneNav {
 
     fn duplicate(s: OneNav) -> OneNav { OneNav { nav: s.nav.clone() } }
 
-    // The mesh keeper contains in-flight repair work, as in the stock sets.
-    fn copy_for_checkpoint(s: OneNav) -> OneNav { OneNav { nav: s.nav.clone() } }
-    fn copy_without_tables(s: OneNav) -> OneNav { OneNav { nav: world.state_without_tables(s.nav) } }
-
-    fn move_tables(mut s: OneNav, mut from: OneNav) { world.hand_tables(mut s.nav, mut from.nav) }
-
     fn run(
         mut s: OneNav, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
         mut physics: world.Physics, mut poses: world.Poses,
@@ -485,19 +479,13 @@ test "navigation samples each resting water column independently of waves" {
     let walk = pe_walk.RouteRequest.from_point("walk", near, far)
     let .Some(dry) = state.keeper else { assert false; return }
     assert (try dry.mesh().route(p.terrain, p.physics, walk, 20000u64)) is .Ok(r) && r.reachable == .Some(true)
-    state.begin_shadow_step()
-    let .Some(required) = state.unchanged_keeper() else { assert false; return }
-    assert required.matches(world.PluginServices.current_walk(state))
-    // This one-plugin adapter has no linked optimization. The default must
-    // keep its complete table even when the plugin itself knows the mark.
-    let other = OneNav { nav: .Some(state.clone()) }
-    let copy = world.PluginSet.copy_for_next(other)
-    let .Some(saved) = copy.nav else { assert false; return }
-    assert saved.keeper is .Some(_)
+    // A copy of the state shares the mesh, and keeps it when the original gets another.
+    let saved = state.clone()
+    let .Some(kept) = saved.keeper else { assert false; return }
+    assert kept.shares_mesh(dry)
     assert world.refresh_linked(Sim<TestBanks> {}, mut state, p.terrain, p.physics, p.poses, TestBanks {}) is .Ok(_)
-    // A new water field replaces the keeper even at the same repair epoch.
-    assert state.unchanged_keeper() is .None
     let .Some(wet) = state.keeper else { assert false; return }
+    assert !kept.shares_mesh(wet)
     let .Ok(level) = world.WalkGround.of_level(project, p.terrain, p.water_y, p.physics, TestBanks {}) else { assert false; return }
     let .Some(mesh) = level.mesh() else { assert false; return }
     assert mesh.revision == wet.mesh().revision
@@ -522,7 +510,7 @@ test "walkability_grid_from_mesh_matches_mesh_overlay_live_obstacles" {
     assert world.PluginServices.walkable(run.plugins, pe_math.Vec3.new(0.0f32, 0.0f32, 1.0f32)) == .Some(false)
 }
 
-test "W7-D3 parity regressions: without_tables/take_tables, Cylinder/Cone AABB, level configure, all 6 tables, route/check/prove/path, live_query" {
+test "W7-D3 parity regressions: shared tables, Cylinder/Cone AABB, level configure, all 6 tables, route/check/prove/path, live_query" {
     // 1. Rotated Cylinder & Cone exact analytical world-axis AABB
     let cyl_x = NavSolid.from_world_shape(
         "cyl",
@@ -540,7 +528,7 @@ test "W7-D3 parity regressions: without_tables/take_tables, Cylinder/Cone AABB, 
     assert std.f32.abs(cone_z.half_extents[2u64] - 1.5f32) < 0.001f32
     assert std.f32.abs(cone_z.half_extents[0u64] - 0.5f32) < 0.001f32
 
-    // 2. O(1) without_tables strips heavy tables & take_tables restores them
+    // 2. A copy shares the heavy tables
     let game = r#"{"schema":1,"id":"w7nav","name":"W7Nav","scene":"main","seed":9,"tickLimit":600,"rules":"game","environment":{"waterY":-2},"terrain":{"form":"flat"},"play":{"state":{},"controls":{},"navigation":{"bounds":[-6,-4,6,4],"cell":0.5,"blockers":["gate"]}}}"#
     let scene = r#"{"schema":1,"scene":"main","entities":[
         {"id":"camera","name":"cam","components":{"Transform":{"translation":[0,6,10]},"Camera":{"target":[0,0,0],"fov":50}}},
@@ -558,23 +546,22 @@ test "W7-D3 parity regressions: without_tables/take_tables, Cylinder/Cone AABB, 
     let .Ok(run) = world.Run.start_with(project, "", world.StillModule.new(), OneNav.new(), 9u32) else { assert false; return }
     let .Some(st) = run.plugins.nav.take() else { assert false; return }
     assert st.keeper is .Some(_) && st.nav.grid is .Some(_) && st.world_terrain is .Some(_) && st.walk_config is .Some(_)
-    let .Some(stripped) = world.PluginServices.without_tables(st) else { assert false; return }
-    assert stripped.keeper is .None && stripped.nav.grid is .None && stripped.world_terrain is .None
-        && stripped.walk_config is .None && stripped.nav.solids.is_empty() && stripped.nav.blocker_ids.is_empty()
-    world.PluginServices.take_tables(mut stripped, mut st)
-    assert stripped.keeper is .Some(_) && stripped.nav.grid is .Some(_) && stripped.world_terrain is .Some(_)
-        && stripped.walk_config is .Some(_)
+    let copied = st.clone()
+    assert copied.nav.solids.shares(st.nav.solids) && copied.nav.blocker_ids.shares(st.nav.blocker_ids)
+    let .Some(first) = st.nav.grid else { assert false; return }
+    let .Some(second) = copied.nav.grid else { assert false; return }
+    assert second.shares(first)
 
     // 3. Live `live_navigation_query` (inspect runtime+follower, route, routeCheck, prove)
     let p = run.state.play
     let .Ok(live_ins) = try live_navigation_query(
-        stripped, r#"{"run":"run_1","revision":"r_live","query":{"type":"inspect","actor":"walker"}}"#,
+        copied, r#"{"run":"run_1","revision":"r_live","query":{"type":"inspect","actor":"walker"}}"#,
         0u32, -2.0f32, p.terrain, p.physics, pe_walk.LevelFrame.empty(), "r_live", "",
     ) else { assert false; return }
     assert live_ins.contains("\"run\":\"run_1\"") && live_ins.contains("\"runtime\":{")
         && live_ins.contains("\"follower\":null") && live_ins.contains("\"level\":null")
     let .Ok(live_rt) = try live_navigation_query(
-        stripped, r#"{"run":"run_1","revision":"r_live","query":{"type":"route","actor":"walker","to":[3,0,0]}}"#,
+        copied, r#"{"run":"run_1","revision":"r_live","query":{"type":"route","actor":"walker","to":[3,0,0]}}"#,
         0u32, -2.0f32, p.terrain, p.physics, pe_walk.LevelFrame.empty(), "r_live", "",
     ) else { assert false; return }
     assert live_rt.contains("\"status\":\"ready\"") && live_rt.contains("\"actor\":\"walker\"")

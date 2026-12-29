@@ -16,10 +16,11 @@ fn Physics.transfer_cell_contacts(
     for id in ids { if !placed.contains(id) { let _ = carried.insert(id.clone()) } }
     if carried.is_empty() { return .Ok(()) }
     let common = std.Set.new<str>()
-    for e in w.entries {
+    for row in w.entries {
+        let e: view BodyEntry = row.view()
         let .Some(owner) = e.cell_owner else { continue }
         let .Some(i) = old.find_body_present(e.id) else { continue }
-        let prior = old.entries[i]
+        let prior = old.entries[i].view()
         if !(prior.cell_owner is .Some(prev) && prev == owner) { continue }
         let center = grid.rebase_point(from, to, prior.pose.translation)?
         let matches = prior.body == e.body && prior.pose.rotation == e.pose.rotation
@@ -50,27 +51,28 @@ fn Physics.transfer_cell_contacts(
         if !carried.contains(id) { continue }
         let .Some(i) = old.find_body_present(id) else { continue }
         let .Some(j) = w.find_body_present(id) else { continue }
-        let source = old.entries[i]
+        let source = old.entries[i].view()
         let .Some(support) = source.pose.support else { continue }
         if !common.contains(support) { continue }
-        w.entries[j].pose.grounded = source.pose.grounded
-        w.entries[j].pose.support = .Some(support.clone())
+        let own = w.entries[j].edit()
+        own[0u64].pose.grounded = source.pose.grounded
+        own[0u64].pose.support = .Some(support.clone())
         if source.pose.movement is .Some(m) {
             let ok = true
             for hit in m.hits { if !common.contains(hit.id) { ok = false; break } }
             if ok {
                 let movement = m.clone_movement()
-                movement.translation = w.entries[j].pose.translation
+                movement.translation = own[0u64].pose.translation
                 for k in 0u64..movement.hits.len() {
                     movement.hits[k].point = zero3(grid.rebase_point(from, to, movement.hits[k].point)?)
                 }
-                w.entries[j].pose.movement = .Some(move movement)
+                own[0u64].pose.movement = .Some(move movement)
             }
         }
-        if source.body.kind is .Dynamic && source.body == w.entries[j].body && same_gravity && !changed.contains(id) {
-            w.entries[j].pose.sleeping = source.pose.sleeping
-            w.entries[j].quiet = source.quiet
-            w.entries[j].lift = source.lift
+        if source.body.view().kind is .Dynamic && source.body == own[0u64].body && same_gravity && !changed.contains(id) {
+            own[0u64].pose.sleeping = source.pose.sleeping
+            own[0u64].quiet = source.quiet
+            own[0u64].lift = source.lift
         }
     }
     for event in old.events {
@@ -79,7 +81,8 @@ fn Physics.transfer_cell_contacts(
         c.point = zero3(grid.rebase_point(from, to, event.point)?)
         w.events.push(move c)
     }
-    for previous in old.contact_impulses {
+    for shared in old.contact_impulses {
+        let previous: view CachedManifold = shared.view()
         if !cell_pairs_match(carried, common, previous.a, previous.b) { continue }
         let manifold = previous.clone_manifold()
         if manifold.b == GROUND_ID {
@@ -87,7 +90,7 @@ fn Physics.transfer_cell_contacts(
                 manifold.points[i].local_b = zero3(grid.rebase_point(from, to, manifold.points[i].local_b)?)
             }
         }
-        w.contact_impulses.push(move manifold)
+        w.contact_impulses.push(std.Cow.new(move manifold))
     }
     w.callbacks_consumed = old.callbacks_consumed && !w.events.is_empty()
     if !w.contact_impulses.is_empty() { w.impulse_rate = old.impulse_rate }
@@ -144,16 +147,6 @@ fn LevelRuntime.read_cell_carry(mut lv: LevelRuntime, v: std.json.Value) -> Resu
     .Ok(())
 }
 
-fn LevelRuntime.copy_placements(lv: LevelRuntime) -> pe_codec.SortedMap<CellPlacement> {
-    let out = pe_codec.SortedMap.new<CellPlacement>()
-    for i in 0u64..lv.pending_places.len() {
-        if lv.pending_places.key_at(i) is .Some(id) && lv.pending_places.val_at_view(i) is .Some(p) {
-            let _ = out.insert(id.to_owned(), p.to_owned())
-        }
-    }
-    out
-}
-
 /// Convert between committed frames. Stream relocation uses the live origin
 /// rather than the cell in which the old scene originally opened.
 priv fn LevelRuntime.destination(lv: LevelRuntime, target: str) -> Result<CellCoord, str> {
@@ -187,7 +180,7 @@ fn LevelRuntime.carried_camera(lv: LevelRuntime, camera: Lens, target: str) -> R
 fn LevelRuntime.rebase_staged(lv: LevelRuntime, target: str, mut pose: ActorPose) -> Result<(), str> {
     if pose.staged.take() is .Some(sb) {
         let bx = move sb
-        let sl = bx.view_of_mut()
+        let sl = bx.edit()
         for i in 0u64..sl[0u64].look.len() {
             sl[0u64].look[i].target = lv.rebase_point(target, sl[0u64].look[i].target)?
         }

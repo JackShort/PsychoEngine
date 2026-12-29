@@ -47,27 +47,8 @@ impl world.PluginSet for AnimWithObserver {
 
     fn duplicate(s: AnimWithObserver) -> AnimWithObserver {
         AnimWithObserver {
-            anim: match s.anim { .Some(st) => .Some(st.duplicate()), .None => .None }
+            anim: s.anim.clone()
             observed_joint_y: s.observed_joint_y.clone()
-        }
-    }
-
-    fn copy_without_tables(s: AnimWithObserver) -> AnimWithObserver {
-        AnimWithObserver {
-            anim: match s.anim { .Some(st) => world.PluginServices.without_tables(st), .None => .None }
-            observed_joint_y: s.observed_joint_y.clone()
-        }
-    }
-
-    fn move_tables(mut s: AnimWithObserver, mut from: AnimWithObserver) {
-        if std.mem.replace(mut s.anim, Option<SimState>.None) is .Some(a) {
-            let own = move a
-            if std.mem.replace(mut from.anim, Option<SimState>.None) is .Some(b) {
-                let oth = move b
-                world.PluginServices.take_tables(mut own, mut oth)
-                from.anim = .Some(move oth)
-            }
-            s.anim = .Some(move own)
         }
     }
 
@@ -259,7 +240,7 @@ test "anim_world_plugin_cooked_rig_hills_terrain_pose_provider_write_presentatio
     // 8. Floating-origin shift_frame moves PoseProvider joint coordinates by exact delta
     if run.plugins.anim is .Some(st_before) {
         let .Some(m0) = world.PluginServices.joint(st_before, "hero", 0u32) else { assert false; return }
-        let copy = st_before.duplicate()
+        let copy = st_before.clone()
         let plugin: Sim<AnimWithObserver> = Sim {}
         assert (try world.WorldPlugin.shift_frame(plugin, mut copy, [200.0f32, -5.0f32, -150.0f32])).is_ok()
         let .Some(m1) = world.PluginServices.joint(copy, "hero", 0u32) else { assert false; return }
@@ -371,14 +352,12 @@ priv fn build_anim_scaling_state(n: u64) -> SimState {
     SimState { anim: move st }
 }
 
-test "anim_world_plugin_without_tables_scaling_rollback_and_duplicate_parity" {
+test "animation: a copy costs the same for small and large tables, and its changes stay its own" {
     let forward_costs = Vec.new<u64>()
-    let rollback_costs = Vec.new<u64>()
     for n in [4u64, 200u64] {
         let state = build_anim_scaling_state(n)
         let before = std.perf.heap_allocs()
-        let .Some(step) = world.PluginServices.without_tables(state) else { assert false; return }
-        world.PluginServices.take_tables(mut step, mut state)
+        let step = state.clone()
         forward_costs.push(std.perf.heap_allocs() - before)
 
         assert step.anim.rigs.len() == n
@@ -391,21 +370,17 @@ test "anim_world_plugin_without_tables_scaling_rollback_and_duplicate_parity" {
         assert step.anim.contact_indices.len() == n
         assert step.anim.postures.len() == 1u64
 
-        let rb_before = std.perf.heap_allocs()
-        world.PluginServices.take_tables(mut state, mut step)
-        rollback_costs.push(std.perf.heap_allocs() - rb_before)
         assert state.anim.rigs.len() == n && state.anim.libraries.len() == n
     }
     // Exact 2-point scaling invariant: heap allocations do NOT scale with static animation tables.
     assert forward_costs[0u64] == forward_costs[1u64]
-    assert rollback_costs[0u64] == rollback_costs[1u64]
 
-    // Verify full `duplicate()` parity (direct structural clone, zero PEAN snapshot/restore roundtrip).
+    // A copy tells the same as the state (, zero PEAN snapshot/restore roundtrip).
     let state = build_anim_scaling_state(200u64)
     let snap_orig = pe_plugin.PluginState.snapshot(state)
     let joint0_orig = world.PluginServices.joint(state, "hero", 0u32)
     assert joint0_orig is .Some(_)
-    let dup = state.duplicate()
+    let dup = state.clone()
     assert pe_plugin.PluginState.snapshot(dup) == snap_orig
     assert world.PluginServices.joint(dup, "hero", 0u32) == joint0_orig
 
@@ -416,8 +391,7 @@ test "anim_world_plugin_without_tables_scaling_rollback_and_duplicate_parity" {
     assert pe_plugin.PluginState.snapshot(state) == snap_orig
 
     // Verify stepping + static `writeComponent` mutation + rollback preserves exact outputs bit-for-bit!
-    let .Some(staged) = world.PluginServices.without_tables(state) else { assert false; return }
-    world.PluginServices.take_tables(mut staged, mut state)
+    let staged = state.clone()
     assert (try staged.anim.script_command("writeComponent", "{\"entity\":\"rig_0\",\"component\":\"Rig\",\"patch\":{\"spine\":2}}", 1u32, empty_phys, empty_poses)).is_ok()
     assert (try staged.anim.script_command("writeComponent", "{\"entity\":\"style_0\",\"component\":\"AttentionStyle\",\"patch\":{\"point\":[9,9,9]}}", 1u32, empty_phys, empty_poses)).is_ok()
     let poses_mut = pe_codec.SortedMap.new<AnimPresentation>()
@@ -429,8 +403,7 @@ test "anim_world_plugin_without_tables_scaling_rollback_and_duplicate_parity" {
     let .Some(r0_staged) = staged.anim.rigs.get_view("rig_0") else { assert false; return }
     assert r0_staged.spine == 2u32
 
-    // Roll back aborted tick into `state`: static tables & snapshot bytes match verbatim!
-    world.PluginServices.take_tables(mut state, mut staged)
+    // The state itself is as it was.
     assert pe_plugin.PluginState.snapshot(state) == snap_orig
     assert world.PluginServices.joint(state, "hero", 0u32) == joint0_orig
     let .Some(r0_after) = state.anim.rigs.get_view("rig_0") else { assert false; return }
@@ -528,29 +501,25 @@ test "anim_world_plugin_write_presentation_preserves_other_actors_and_dialogue_l
 }
 
 test "anim_world_plugin_attention_style_rollback_errors_and_malformed_plugin_data" {
-    // 1. Interleaved AttentionStyle writeComponent + shift_frame rollback in BOTH orders
+    // 1. Interleaved AttentionStyle writeComponent + shift_frame in BOTH orders on a copy: the state itself stays as it was
     let base = build_anim_scaling_state(8u64)
     let snap_orig = pe_plugin.PluginState.snapshot(base)
     let empty_phys = AnimPhysics.new()
     let empty_poses = pe_codec.SortedMap.new<AnimPresentation>()
 
-    // Order A: writeComponent (edit existing + add new) -> shift -> rollback
-    let .Some(staged_a) = world.PluginServices.without_tables(base) else { assert false; return }
-    world.PluginServices.take_tables(mut staged_a, mut base)
+    // Order A: writeComponent (edit existing + add new) -> shift
+    let staged_a = base.clone()
     assert (try staged_a.anim.script_command("writeComponent", "{\"entity\":\"style_0\",\"component\":\"AttentionStyle\",\"patch\":{\"point\":[5,6,7]}}", 1u32, empty_phys, empty_poses)).is_ok()
     assert (try staged_a.anim.script_command("writeComponent", "{\"entity\":\"style_new\",\"component\":\"AttentionStyle\",\"patch\":{\"point\":[1,2,3]}}", 1u32, empty_phys, empty_poses)).is_ok()
     staged_a.anim.shift([100.0f32, -10.0f32, 50.0f32])
-    world.PluginServices.take_tables(mut base, mut staged_a)
     assert pe_plugin.PluginState.snapshot(base) == snap_orig
     assert !base.anim.attention_styles.contains("style_new")
 
-    // Order B: shift(d1) -> writeComponent -> shift(d2) -> rollback
-    let .Some(staged_b) = world.PluginServices.without_tables(base) else { assert false; return }
-    world.PluginServices.take_tables(mut staged_b, mut base)
+    // Order B: shift(d1) -> writeComponent -> shift(d2)
+    let staged_b = base.clone()
     staged_b.anim.shift([10.0f32, 0.0f32, -20.0f32])
     assert (try staged_b.anim.script_command("writeComponent", "{\"entity\":\"style_1\",\"component\":\"AttentionStyle\",\"patch\":{\"point\":[33,44,55]}}", 2u32, empty_phys, empty_poses)).is_ok()
     staged_b.anim.shift([5.0f32, 2.0f32, 8.0f32])
-    world.PluginServices.take_tables(mut base, mut staged_b)
     assert pe_plugin.PluginState.snapshot(base) == snap_orig
     if base.anim.attention_styles.get_view("style_1") is .Some(st1) {
         assert st1.point[0u64] == 1.0f32 && st1.point[1u64] == 1.5f32 && st1.point[2u64] == 0.0f32
@@ -569,7 +538,7 @@ test "anim_world_plugin_attention_style_rollback_errors_and_malformed_plugin_dat
         assert q_unk is .Err(.UnknownMethod { .. })
         let q_bad = try world.WorldPlugin.query(plugin, st, "members", "{invalid_json", t0, terrain, AnimWithObserver.new(), run.state.play.physics, run.state.play.poses)
         assert q_bad is .Err(.InvalidCommand { .. })
-        let st_mut = st.duplicate()
+        let st_mut = st.clone()
         let c_unk = try world.WorldPlugin.command(plugin, mut st_mut, "noSuchCmd", "{}", t0, terrain, AnimWithObserver.new(), mut run.state.play.physics, mut run.state.play.poses)
         assert c_unk is .Err(.UnknownMethod { .. })
         let c_bad = try world.WorldPlugin.command(plugin, mut st_mut, "steer", "{invalid_json", t0, terrain, AnimWithObserver.new(), mut run.state.play.physics, mut run.state.play.poses)
@@ -633,7 +602,7 @@ test "anim_world_plugin_custom_inertia_and_zero_clone_scene_scaling" {
         assert run.step() is .Ok(_)
         let at = world.PluginTick.at(2u32, 1978u32, -10.0f32)
         if run.plugins.anim is .Some(st0) {
-            let st = st0.duplicate()
+            let st = st0.clone()
             let others = AnimWithObserver.new()
             let before = std.perf.heap_allocs()
             assert (try world.WorldPlugin.pre_physics(plugin, mut st, at, terrain, others, mut run.state.play.physics, mut run.state.play.poses)).is_ok()

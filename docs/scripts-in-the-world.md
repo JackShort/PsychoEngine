@@ -95,7 +95,7 @@ The engine must also undo `plugin_command` of a tick that failed, as it must for
 
 Here the part of the scripts ends. `changes.text(span)` gives a text of a row. All checks of names, rights, limits and conflicts are done. The rows stand in this order:
 
-1. For every actor that changes, in the order of the actors: `OP_SPAWN` if it was born, its `OP_SET` rows, at most one per field and named expression, and
+1. For every actor that changes, in the order of the actors: `OP_SPAWN` if it was born, its `OP_SET` rows, at most one per field, named expression and material parameter, and
    `OP_DESTROY` if it left. The rows that hide it (`visible false`, `snap`, `enabled false`) are ordinary `OP_SET` rows before that.
    For an actor that came and left in the same tick there is no `OP_SPAWN`.
 2. `OP_PUT`, one for an area.
@@ -114,6 +114,8 @@ Here the part of the scripts ends. `changes.text(span)` gives a text of a row. A
 | `VALUE_JSON` | `changes.text(row.data)`: `clip` and `frame` are JSON texts, the others objects or lists |
 
 An animation row with `pe.ROW_EXPRESSION` carries a UTF-8 control name in `key` and its numeric weight in `at[0]`. Apply these rows after any full animation edit and before taking the snap baseline. See [named expression controls](characters.md#expressions-and-casting).
+
+A `materials` row with `pe.ROW_PARAM` sets one parameter of one slot. `key` is the name of the slot, a zero byte and the name of the parameter, and `at` has its `number` values. Apply these rows after any full `materials` edit.
 
 With `row.flags & pe.ROW_NULL != 0` the field goes back to the project's: `.Some(.None)`. That happens only for `flight, roughness, metallic, wetness, wetnessDirect, layerBlend, layerBlendOffset, frame`. For the others null never arrives. `tint` is numbers already, also if the script gave `"#RRGGBB"`. All numbers are finite.
 The place of a part of another actor is seen from that one, as in `main`. `flight` belongs to `translation` of the same actor.

@@ -71,19 +71,25 @@ pub struct RigBindingTarget {
     pub offset: [f32; 3]
 }
 
+/// How an actor was shown at a tick, and what the clock of its clip said
+pub struct ActorMoment {
+    pub pose: world.ActorPose
+    pub seconds: f32
+}
+
 pub struct TakeRow {
     pub lens: Option<GameLens>
     pub weather: Option<CinemaWeather>
     pub tension: f64
     pub poses: pe_codec.SortedMap<Pose>
-    pub actor_poses: pe_codec.SortedMap<world.ActorPose>
+    pub actor_poses: pe_codec.SortedMap<ActorMoment>
 }
 
 pub fn TakeRow.empty() -> TakeRow {
     TakeRow {
         lens: .None, weather: .None, tension: 0.0,
         poses: pe_codec.SortedMap.new<Pose>(),
-        actor_poses: pe_codec.SortedMap.new<world.ActorPose>(),
+        actor_poses: pe_codec.SortedMap.new<ActorMoment>(),
     }
 }
 
@@ -268,7 +274,7 @@ pub fn Take.from_scene(scene: CinemaScene, seq: Sequence, ticks_in: u32, seed: u
         rows.push(TakeRow {
             lens: move row_lens, weather: .None, tension: 0.0,
             poses: move rposes,
-            actor_poses: pe_codec.SortedMap.new<world.ActorPose>(),
+            actor_poses: pe_codec.SortedMap.new<ActorMoment>(),
         })
         frames.push([0.0f32, 0.0f32, 0.0f32])
         jumps.push(0u32)
@@ -775,12 +781,13 @@ priv fn sample_cinema_pose_track(
 
 @deterministic
 priv fn blend_cinema_actor_pose(
-    prev: world.ActorPose,
-    curr: world.ActorPose,
+    before: ActorMoment,
+    after: ActorMoment,
     shift: pe_math.DVec3,
     alpha: f32,
-) -> world.ActorPose {
-    let out = curr.clone_pose()
+) -> ActorMoment {
+    let (prev, curr): (view world.ActorPose, view world.ActorPose) = (before.pose, after.pose)
+    let out = after.clone()
     if alpha >= 1.0f32 { return move out }
     let a = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
     let pt = pe_math.Vec3.new(
@@ -789,15 +796,15 @@ priv fn blend_cinema_actor_pose(
         prev.at.translation[2u64] + shift.z.to_f32(),
     )
     let ct = pe_math.Vec3.from_array(curr.at.translation)
-    out.at.translation = pt.lerp(ct, a).to_array()
+    out.pose.at.translation = pt.lerp(ct, a).to_array()
     let pq = pe_math.Quat.from_array(prev.at.rotation).normalize()
     let cq = pe_math.Quat.from_array(curr.at.rotation).normalize()
-    out.at.rotation = pq.slerp(cq, a).normalize().to_array()
+    out.pose.at.rotation = pq.slerp(cq, a).normalize().to_array()
     let ps = pe_math.Vec3.from_array(prev.at.scale)
     let cs = pe_math.Vec3.from_array(curr.at.scale)
-    out.at.scale = ps.lerp(cs, a).to_array()
+    out.pose.at.scale = ps.lerp(cs, a).to_array()
     if prev.clip == curr.clip {
-        out.seconds = prev.seconds + (curr.seconds - prev.seconds) * a
+        out.seconds = before.seconds + (after.seconds - before.seconds) * a
     }
     move out
 }
@@ -816,15 +823,15 @@ pub fn Take.anchor(t: Take, id: str, raw: f64, shot: Shot, frame: f64, live: boo
         let ri = right.to_u64()
         if ri >= t.rows.len() { fail cin_err("tick ${right} outside take") }
         let alpha = t.alpha(raw).to_f32()
-        let actor_pose = match t.rows[ri].actor_poses.get_view(rt.entity) {
+        let moment: ActorMoment = match t.rows[ri].actor_poses.get_view(rt.entity) {
             .Some(curr) => {
                 if t.continuous(left, right) && left != right && left.to_u64() < t.rows.len() {
                     match t.rows[left.to_u64()].actor_poses.get_view(rt.entity) {
-                        .Some(prev) => blend_cinema_actor_pose(prev.clone_pose(), curr.clone_pose(), t.moved(left, right), alpha)
-                        .None => curr.clone_pose()
+                        .Some(prev) => blend_cinema_actor_pose(prev, curr, t.moved(left, right), alpha)
+                        .None => curr.to_owned()
                     }
                 } else {
-                    curr.clone_pose()
+                    curr.to_owned()
                 }
             }
             .None => {
@@ -836,10 +843,10 @@ pub fn Take.anchor(t: Take, id: str, raw: f64, shot: Shot, frame: f64, live: boo
                 }
                 let ap = world.ActorPose.new(pres)
                 ap.clip = match am.default_clip { .Some(c) => .Some(c.clone()), .None => .None }
-                ap.seconds = pe_math.f32_max((raw.to_f32()) / 60.0f32, 0.0f32)
-                move ap
+                ActorMoment { pose: move ap, seconds: pe_math.f32_max((raw.to_f32()) / 60.0f32, 0.0f32) }
             }
         }
+        let ActorMoment { pose: actor_pose, seconds } = move moment
         if shot.actors.get_view(rt.entity) is .Some(actor) {
             if actor.clip is .Some(cl) { actor_pose.clip = .Some(cl.clone()) }
             if actor.tracks.get_view("opacity") is .Some(ot) {
@@ -860,7 +867,7 @@ pub fn Take.anchor(t: Take, id: str, raw: f64, shot: Shot, frame: f64, live: boo
                 actor_pose.at.scale = [v.x.to_f32(), v.y.to_f32(), v.z.to_f32()]
             }
             if actor.tracks.get_view("seconds") is .Some(sect) {
-                actor_pose.seconds = sect.sample_value(frame, false).x.to_f32()
+                seconds = sect.sample_value(frame, false).x.to_f32()
             }
             if actor.pose is .Some(pt) {
                 let elapsed = pe_math.f64_max(frame - shot.range[0u64].to_f64(), 0.0) * t.seconds_per_frame
@@ -872,7 +879,7 @@ pub fn Take.anchor(t: Take, id: str, raw: f64, shot: Shot, frame: f64, live: boo
         if !actor_pose.visible || actor_pose.opacity <= 0.0f32 {
             fail cin_err("binding ${id} is hidden at tick ${right}")
         }
-        let (model_mat, rig_world) = ba.evaluate_nodes(am, actor_pose)
+        let (model_mat, rig_world) = ba.evaluate_nodes(am, actor_pose, seconds)
         if rt.node_index >= rig_world.len() {
             fail cin_err("binding ${id} rig node index ${rt.node_index} out of bounds")
         }

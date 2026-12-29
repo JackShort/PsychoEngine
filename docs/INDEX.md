@@ -158,6 +158,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [debug-draw.md](debug-draw.md) | Presentation-only 3D world debug lines, boxes, spheres, points, and labels returned from gameplay `step`. |
 | [profiling.md](profiling.md) | WebGPU frame timing, startup/transfer metrics, sun cache budgeting, `profile.measure`, `profile.forward`, and `profile.triage`. |
 | [instrumentation.md](instrumentation.md) | Native replay profiling (`run.profile`), custom `c.span`/`c.gauge`/`c.counter` marks, spike isolation, and Perfetto traces. |
+| [shared-state.md](shared-state.md) | How ticks, forks and snapshots share one game state until someone writes to it, and what that asks of a plug-in. |
 | [parallel-simulation.md](parallel-simulation.md) | Multi-core counterfactual simulation sweeps (`run.sweep`) with deterministic probes across any number of variants. |
 | [qa.md](qa.md) | Headless static preflight audits (`qa.check`) and multi-seed autonomous playtesting with minimal reproducers (`qa.playtest`). |
 | [gameplay-recording.md](gameplay-recording.md) | Record live desktop gameplay captures with audio for presentation review. |

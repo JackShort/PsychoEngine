@@ -35,40 +35,6 @@ pub fn SimState.new(move play: Arcade, seed: u32, limit: u32, player: u8) -> Sim
     }
 }
 
-pub fn SimState.clone_state(s: SimState) -> SimState { s.checkpoint_copy(false, false) }
-
-/// Storage supplied by the preceding committed tick or by a seek point's
-/// immutable opening. Ordinary clones always own all parts.
-@derive(Copy)
-struct CheckpointReuse {
-    previous: bool = false
-    poses: bool = false
-    bodies: bool = false
-    motion_tables: bool = false
-    meshes: bool = false
-    materials: bool = false
-}
-
-fn SimState.checkpoint_copy(s: SimState, omit_actors: bool, opening_layout: bool, reuse: CheckpointReuse = CheckpointReuse {}) -> SimState {
-    let res: Option<MatchEnd> = match s.result {
-        .Some(me) => {
-            let act = Vec.with_capacity<u64>(me.active.len())
-            for i in 0u64..me.active.len() { act.push(me.active[i]) }
-            .Some(MatchEnd { winner: me.winner, reason: me.reason.clone(), tick: me.tick, active: move act })
-        }
-        .None => .None
-    }
-    SimState {
-        tick: s.tick
-        limit: s.limit
-        seed: s.seed
-        player: s.player
-        result: move res
-        play: s.play.checkpoint_copy(omit_actors, opening_layout, reuse)
-        orders: s.orders
-    }
-}
-
 /// The text of the whole state, with its parts in the order of `main`. Two versions that hold the
 /// same state give the same text and so the same digest. `rules` is the state of the module, `plugins`
 /// are those of the plugins. A run has all three: `Run.snapshot_json`.
@@ -132,8 +98,8 @@ pub fn SimState.shown(s: SimState, alpha: f32) -> Shown {
     s.play.shown_table(alpha)
 }
 
-/// Atomic single-tick simulation step: stages `Arcade`, `module` AND `plugins` so any `ScriptError`
-/// (e.g. `BudgetExceeded`, `PoolExhausted`) or a plugin that fails leaves all three rolled back!
+/// One tick. If a script fails (`BudgetExceeded`, `PoolExhausted` and the like) or a plugin, the world,
+/// `module` and `plugins` all go back to where they were.
 /// `walk` is lent to the plugins and comes back as it was, also if the tick fails.
 pub fn SimState.step<M: GameplayModule, P: PluginSet + std.Storable>(
     mut s: SimState,
@@ -146,80 +112,79 @@ pub fn SimState.step<M: GameplayModule, P: PluginSet + std.Storable>(
     s.step_in_project(commands, mut module, mut plugins, mut walk, max_steps, .None)
 }
 
-/// Steps one tick directly against caller-staged `staged_mod` and `staged_set`, rolling back
-/// `s.play` on any error without requiring `M` or `P` to be `std.Storable`.
+/// Steps one tick on the module and the plugins of the caller, who has to put both back after an
+/// error. The world is then as it was before.
 pub fn SimState.step_staged<M: GameplayModule, P: PluginSet>(
-    mut s: SimState, commands: [Command], mut staged_mod: M, mut staged_set: P, mut walk: WalkGround,
+    mut s: SimState, commands: [Command], mut module: M, mut plugins: P, mut walk: WalkGround,
     max_steps: u64, project: Option<Project>,
 ) -> Result<SimStep, str> {
-    if !(s.result is .None) {
-        return .Err("match_finished")
+    if !(s.result is .None) { return .Err("match_finished") }
+    let kept = s.play.before_tick()
+    match s.step_in_place(commands, mut module, mut plugins, mut walk, max_steps, project) {
+        .Ok(step) => .Ok(move step)
+        .Err(why) => {
+            s.play = move kept
+            .Err(move why)
+        }
     }
+}
+
+/// Steps one tick and leaves a world that is only partly stepped after an error. For whoever keeps a
+/// copy to go back to, or drops the state then.
+fn SimState.step_in_place<M: GameplayModule, P: PluginSet>(
+    mut s: SimState, commands: [Command], mut module: M, mut plugins: P, mut walk: WalkGround,
+    max_steps: u64, project: Option<Project>,
+) -> Result<SimStep, str> {
     let next_tick = s.tick + 1u32
-    let tracked = PluginSet.tracks_actor_writes(staged_set) &&
-        (!GameplayModule.is_compiled_program(staged_mod) || GameplayModule.tracks_actor_writes(staged_mod))
-    let body_methods = PluginSet.tracks_body_writes(staged_set) &&
-        (!GameplayModule.is_compiled_program(staged_mod) || GameplayModule.tracks_body_writes(staged_mod))
-    let staged_play = s.play.stage_tick(tracked, body_methods)
-    if !staged_play.runtime.spots.is_empty() && project is .Some(proj) {
-        staged_play.resolve_static_spots(proj)
-    }
-    PluginSet.swap_walk(mut staged_set, mut walk)
+    if !s.play.runtime.spots.is_empty() && project is .Some(proj) { s.play.resolve_static_spots(proj) }
+    PluginSet.swap_walk(mut plugins, mut walk)
     let events = Vec.new<SimEvent>()
     let receipts = Vec.new<Receipt>()
-    let ended = staged_play.step_tick(
-        mut staged_mod, mut staged_set, next_tick, s.player, s.seed, commands, max_steps, mut events, mut receipts,
+    let ended = s.play.step_tick(
+        mut module, mut plugins, next_tick, s.player, s.seed, commands, max_steps, mut events, mut receipts,
     )
     let delta: Option<StreamStepDelta> = .None
     if ended is .Ok(_) {
-        match staged_play.stream_project(project, mut staged_set, next_tick, mut events) {
+        match s.play.stream_project(project, mut plugins, next_tick, mut events) {
             .Ok(change) => { delta = move change }
             .Err(why) => { ended = .Err(move why) }
         }
     }
-    PluginSet.swap_walk(mut staged_set, mut walk)
-    if ended is .Err(why) {
-        s.play.reject_tick(mut staged_play)
-        return .Err(why.clone())
-    }
-    let finish = ended?
-    staged_play.sdk.finish_actor_edits()
-    staged_play.poses.finish_tick()
-    staged_play.physics.finish_bodies()
-    std.mem.swap(mut staged_play.history, mut s.play.history)
-    if project is .Some(proj) { staged_play.complete_stream(proj, delta) }
-    staged_play.record_emitters(next_tick)
-    let progress = staged_play.progress.take_returned()
-    s.play = move staged_play
-    s.tick = next_tick
-    s.orders += commands.len().to_u32()
-    if finish is .Some(me) {
+    PluginSet.swap_walk(mut plugins, mut walk)
+    let finish = (move ended)?
+    let progress = s.finish_tick(next_tick, commands.len().to_u32(), project, move delta, move finish)
+    .Ok(SimStep { events: move events, receipts: move receipts, progress: move progress })
+}
+
+/// Closes a tick whose every phase went well.
+fn SimState.finish_tick(
+    mut s: SimState, tick: u32, orders: u32, project: Option<Project>, move delta: Option<StreamStepDelta>, move finish: Option<MatchEnd>,
+) -> Option<Vec<ProgressSection>> {
+    s.play.poses.finish_tick()
+    if project is .Some(proj) { s.play.complete_stream(proj, delta) }
+    s.play.record_emitters(tick)
+    s.tick = tick
+    s.orders += orders
+    if move finish is .Some(me) {
         s.result = .Some(move me)
     } else if s.tick >= s.limit {
         s.result = .Some(MatchEnd { winner: .None, reason: "tick_limit", tick: s.tick, active: [1u64] })
     }
-    .Ok(SimStep { events: move events, receipts: move receipts, progress: move progress })
+    s.play.progress.take_returned()
 }
 
 fn SimState.step_in_project<M: GameplayModule, P: PluginSet + std.Storable>(
     mut s: SimState, commands: [Command], mut module: M, mut plugins: P, mut walk: WalkGround,
     max_steps: u64, project: Option<Project>,
 ) -> Result<SimStep, str> {
-    if !(s.result is .None) {
-        return .Err("match_finished")
-    }
+    if !(s.result is .None) { return .Err("match_finished") }
     let saved_rules = module.snapshot_state_json()
-    // As with the poses: what never changes is handed on and not copied
-    let staged_set = PluginSet.copy_without_tables(plugins)
-    PluginSet.move_tables(mut staged_set, mut plugins)
-    match s.step_staged(commands, mut module, mut staged_set, mut walk, max_steps, project) {
-        .Ok(step) => {
-            plugins = move staged_set
-            .Ok(move step)
-        }
+    let kept = PluginSet.duplicate(plugins)
+    match s.step_staged(commands, mut module, mut plugins, mut walk, max_steps, project) {
+        .Ok(step) => .Ok(move step)
         .Err(why) => {
             let _ = module.restore_state_json(saved_rules)
-            PluginSet.move_tables(mut plugins, mut staged_set)
+            plugins = move kept
             .Err(move why)
         }
     }

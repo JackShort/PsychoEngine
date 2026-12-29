@@ -10,89 +10,12 @@ namespace pe_cloth
 pub const SNAPSHOT_MAGIC: [u8; 4] = [80u8, 69u8, 67u8, 76u8] // "PECL"
 pub const SNAPSHOT_VERSION: u32 = 2u32
 
-/// Compact Copy snapshot of the only mutable runtime flags inside an `EntityClothRecords`
-/// (`surface.active`, `quality_range` LOD telemetry, and `fabric` output telemetry).
-/// Enables O(1) `without_tables` / `take_tables` sharing of heavy static rest-pose meshes,
-/// constraints, render buffers, anchors, stitches, curves, and clips with 100% exact rollback.
-@derive(Copy, Eq, Show)
-pub struct RecordMutableState {
-    /// Bitmask: 1=has_surface, 2=surface_active, 4=has_qr, 8=qr_selected, 16=qr_at_distance, 32=has_fabric
-    pub flags: u32
-    pub qr_distance: f32
-    pub qr_representation: u32
-    pub qr_refusal: u32
-    pub fab_air: [f32; 3]
-    pub fab_reaction: [f32; 3]
-    pub fab_strain: [f32; 3]
-    pub fab_contacts: u32
-    pub fab_torn: u32
-    pub fab_opening: f32
-}
-
-pub fn RecordMutableState.from_rec(r: EntityClothRecords) -> RecordMutableState {
-    let flags: u32 = 0u32
-    if r.surface is .Some(sf) {
-        flags = flags | 1u32
-        if sf.active { flags = flags | 2u32 }
-    }
-    let (qr_distance, qr_representation, qr_refusal) = match r.quality_range {
-        .Some(qr) => {
-            flags = flags | 4u32
-            if qr.selected { flags = flags | 8u32 }
-            if qr.at_distance { flags = flags | 16u32 }
-            (qr.distance, qr.representation, qr.refusal)
-        }
-        .None => (0.0f32, 0u32, 0u32)
-    }
-    let (fab_air, fab_reaction, fab_strain, fab_contacts, fab_torn, fab_opening) = match r.fabric {
-        .Some(fb) => {
-            flags = flags | 32u32
-            (fb.air, fb.reaction, fb.strain, fb.contacts, fb.torn, fb.opening)
-        }
-        .None => ([0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 0u32, 0u32, 0.0f32)
-    }
-    RecordMutableState {
-        flags, qr_distance, qr_representation, qr_refusal, fab_air, fab_reaction, fab_strain,
-        fab_contacts, fab_torn, fab_opening,
-    }
-}
-
-pub fn RecordMutableState.apply_to_rec(m: RecordMutableState, mut r: EntityClothRecords) {
-    if (m.flags & 1u32) != 0u32 {
-        if std.mem.take(mut r.surface) is .Some(sf) {
-            sf.active = (m.flags & 2u32) != 0u32
-            r.surface = .Some(move sf)
-        }
-    }
-    if (m.flags & 4u32) != 0u32 {
-        if std.mem.take(mut r.quality_range) is .Some(qr) {
-            qr.distance = m.qr_distance
-            qr.selected = (m.flags & 8u32) != 0u32
-            qr.at_distance = (m.flags & 16u32) != 0u32
-            qr.representation = m.qr_representation
-            qr.refusal = m.qr_refusal
-            r.quality_range = .Some(move qr)
-        }
-    }
-    if (m.flags & 32u32) != 0u32 {
-        if std.mem.take(mut r.fabric) is .Some(fb) {
-            fb.air = m.fab_air
-            fb.reaction = m.fab_reaction
-            fb.strain = m.fab_strain
-            fb.contacts = m.fab_contacts
-            fb.torn = m.fab_torn
-            fb.opening = m.fab_opening
-            r.fabric = .Some(move fb)
-        }
-    }
-}
-
 /// Complete deterministic runtime state for `pe-cloth`.
 pub struct ClothState {
     // --- Authoritative state (serialized in canonical binary snapshot `b"PECL"` v2) ---
     pub tick: u32
     pub seed: u32
-    pub config: ClothConfig
+    pub config: std.Cow<ClothConfig>
     pub panels: pe_codec.SortedMap<Panel>
     pub sheets: pe_codec.SortedMap<Sheet>
     pub garment_history: GarmentHistory
@@ -102,12 +25,12 @@ pub struct ClothState {
     pub frame: pe_math.Vec3
 
     // --- Compiler-checked Venom `@world_coord` + `@state` floating-origin anchor ---
-    pub world_anchor: ClothWorldAnchor
+    pub world_anchor: std.Cow<ClothWorldAnchor>
 
     // --- Derived deterministic GPU/render caches (rebuilt on init/tick/restore) ---
-    pub panel_packets: Vec<PanelPacketBox>
-    pub indexed: IndexedFrameOutputs
-    pub garment_packets: Vec<GarmentPacketBox>
+    pub panel_packets: std.Cow<Vec<PanelPacketBox>>
+    pub indexed: std.Cow<IndexedFrameOutputs>
+    pub garment_packets: std.Cow<Vec<GarmentPacketBox>>
 
     // --- Simulation world bindings for standalone `SimPlugin` ticks ---
     pub stage: ClothStage
@@ -116,14 +39,6 @@ pub struct ClothState {
     pub physics: ClothPhysicsWorld
     pub live_poses: PoseMap
     pub use_parallel_panels: bool
-
-    // --- Transient table-sharing bookkeeping for O(1) `without_tables` / `take_tables` (never serialized) ---
-    pub tables_omitted: bool = false
-    pub gpu_omitted: bool = false
-    pub gpu_gen: u64 = 0u64
-    pub rec_gen: u64 = 0u64
-    pub rec_deltas: pe_codec.SortedMap<RecordMutableState> = pe_codec.SortedMap.new<RecordMutableState>()
-    pub initial_rec_state: pe_codec.SortedMap<RecordMutableState> = pe_codec.SortedMap.new<RecordMutableState>()
 }
 
 @derive(Copy, Eq, Show)
@@ -136,7 +51,7 @@ pub fn ClothState.default() -> ClothState {
     ClothState {
         tick: 0u32
         seed: 0u32
-        config: ClothConfig.default()
+        config: std.Cow.new(ClothConfig.default())
         panels: pe_codec.SortedMap.new<Panel>()
         sheets: pe_codec.SortedMap.new<Sheet>()
         garment_history: GarmentHistory.new()
@@ -144,317 +59,16 @@ pub fn ClothState.default() -> ClothState {
         entity_poses: pe_codec.SortedMap.new<EntityPose>()
         entity_records: pe_codec.SortedMap.new<EntityClothRecords>()
         frame: pe_math.Vec3.zero()
-        world_anchor: ClothWorldAnchor.zero()
-        panel_packets: Vec.new<PanelPacketBox>()
-        indexed: IndexedFrameOutputs.default()
-        garment_packets: Vec.new<GarmentPacketBox>()
+        world_anchor: std.Cow.new(ClothWorldAnchor.zero())
+        panel_packets: std.Cow.new(Vec.new<PanelPacketBox>())
+        indexed: std.Cow.new(IndexedFrameOutputs.default())
+        garment_packets: std.Cow.new(Vec.new<GarmentPacketBox>())
         stage: ClothStage.default()
         atmo: UniformAtmoField.none()
         pose_provider: JointPoseTable.none()
         physics: ClothPhysicsWorld.new()
         live_poses: PoseMap.new()
         use_parallel_panels: true
-    }
-}
-
-priv fn clone_world_pos_cloth(xs: [std.WorldPos]) -> Vec<std.WorldPos> {
-    if xs.is_empty() { return Vec.new<std.WorldPos>() }
-    let out = Vec.with_capacity<std.WorldPos>(xs.len())
-    for i in 0u64..xs.len() { out.push(xs[i]) }
-    out
-}
-
-priv fn clone_cloth_anchor(a: ClothWorldAnchor) -> ClothWorldAnchor {
-    ClothWorldAnchor {
-        frame: a.frame
-        panel_origins: clone_world_pos_cloth(a.panel_origins.view_of())
-        panel_centers: clone_world_pos_cloth(a.panel_centers.view_of())
-        sheet_origins: clone_world_pos_cloth(a.sheet_origins.view_of())
-        sheet_centers: clone_world_pos_cloth(a.sheet_centers.view_of())
-        garment_centers: clone_world_pos_cloth(a.garment_centers.view_of())
-    }
-}
-
-priv fn clone_panels_map(m: pe_codec.SortedMap<Panel>) -> pe_codec.SortedMap<Panel> {
-    if m.is_empty() { return pe_codec.SortedMap.new<Panel>() }
-    let ks = m.keys_cloned()
-    let vs = Vec.with_capacity<Panel>(m.len())
-    for i in 0u64..m.len() { vs.push(m.val(i).clone_panel()) }
-    pe_codec.SortedMap.from_sorted(move ks, move vs)
-}
-
-priv fn clone_sheets_map(m: pe_codec.SortedMap<Sheet>) -> pe_codec.SortedMap<Sheet> {
-    if m.is_empty() { return pe_codec.SortedMap.new<Sheet>() }
-    let ks = m.keys_cloned()
-    let vs = Vec.with_capacity<Sheet>(m.len())
-    for i in 0u64..m.len() { vs.push(m.val(i).clone_sheet()) }
-    pe_codec.SortedMap.from_sorted(move ks, move vs)
-}
-
-priv fn clone_entity_poses_map(m: pe_codec.SortedMap<EntityPose>) -> pe_codec.SortedMap<EntityPose> {
-    if m.is_empty() { return pe_codec.SortedMap.new<EntityPose>() }
-    let ks = m.keys_cloned()
-    let vs = Vec.with_capacity<EntityPose>(m.len())
-    for i in 0u64..m.len() {
-        let ep = m.val(i)
-        vs.push(EntityPose { translation: ep.translation, rotation: ep.rotation })
-    }
-    pe_codec.SortedMap.from_sorted(move ks, move vs)
-}
-
-priv fn clone_entity_records_map(m: pe_codec.SortedMap<EntityClothRecords>) -> pe_codec.SortedMap<EntityClothRecords> {
-    if m.is_empty() { return pe_codec.SortedMap.new<EntityClothRecords>() }
-    let ks = m.keys_cloned()
-    let vs = Vec.with_capacity<EntityClothRecords>(m.len())
-    for i in 0u64..m.len() { vs.push(m.val(i).clone_rec()) }
-    pe_codec.SortedMap.from_sorted(move ks, move vs)
-}
-
-priv fn clone_panel_packets(xs: [PanelPacketBox]) -> Vec<PanelPacketBox> {
-    if xs.is_empty() { return Vec.new<PanelPacketBox>() }
-    let out = Vec.with_capacity<PanelPacketBox>(xs.len())
-    for i in 0u64..xs.len() { out.push(PanelPacketBox { rows: xs[i].rows }) }
-    out
-}
-
-priv fn clone_garment_packets(xs: [GarmentPacketBox]) -> Vec<GarmentPacketBox> {
-    if xs.is_empty() { return Vec.new<GarmentPacketBox>() }
-    let out = Vec.with_capacity<GarmentPacketBox>(xs.len())
-    for i in 0u64..xs.len() { out.push(xs[i]) }
-    out
-}
-
-priv fn clone_vec_u32x4(xs: [[u32; 4]]) -> Vec<[u32; 4]> {
-    if xs.is_empty() { return Vec.new<[u32; 4]>() }
-    let out = Vec.with_capacity<[u32; 4]>(xs.len())
-    for i in 0u64..xs.len() { out.push(xs[i]) }
-    out
-}
-
-priv fn clone_vec_u32x2(xs: [[u32; 2]]) -> Vec<[u32; 2]> {
-    if xs.is_empty() { return Vec.new<[u32; 2]>() }
-    let out = Vec.with_capacity<[u32; 2]>(xs.len())
-    for i in 0u64..xs.len() { out.push(xs[i]) }
-    out
-}
-
-priv fn clone_vec_u32x36(xs: [[u32; 36]]) -> Vec<[u32; 36]> {
-    if xs.is_empty() { return Vec.new<[u32; 36]>() }
-    let out = Vec.with_capacity<[u32; 36]>(xs.len())
-    for i in 0u64..xs.len() { out.push(xs[i]) }
-    out
-}
-
-priv fn clone_vec_vec_u32x4(xs: [Vec<[u32; 4]>]) -> Vec<Vec<[u32; 4]>> {
-    if xs.is_empty() { return Vec.new<Vec<[u32; 4]>>() }
-    let out = Vec.with_capacity<Vec<[u32; 4]>>(xs.len())
-    for i in 0u64..xs.len() { out.push(clone_vec_u32x4(xs[i].view_of())) }
-    out
-}
-
-priv fn clone_indexed_outputs(o: IndexedFrameOutputs) -> IndexedFrameOutputs {
-    let rows = if o.quality_trace.rows.is_empty() {
-        Vec.new<[[u32; 4]; 4]>()
-    } else {
-        let r = Vec.with_capacity<[[u32; 4]; 4]>(o.quality_trace.rows.len())
-        for i in 0u64..o.quality_trace.rows.len() { r.push(o.quality_trace.rows[i]) }
-        move r
-    }
-    let errs = if o.quality_trace.errors.is_empty() {
-        Vec.new<[[u32; 4]; 3]>()
-    } else {
-        let e = Vec.with_capacity<[[u32; 4]; 3]>(o.quality_trace.errors.len())
-        for i in 0u64..o.quality_trace.errors.len() { e.push(o.quality_trace.errors[i]) }
-        move e
-    }
-    IndexedFrameOutputs {
-        gpu_words: clone_vec_u32x4(o.gpu_words.view_of())
-        sheet_bases: if o.sheet_bases.is_empty() { Vec.new<u32>() } else { clone_vec_u32(o.sheet_bases.view_of()) }
-        draw_ranges: clone_vec_u32x2(o.draw_ranges.view_of())
-        scatter_gpu_words: clone_vec_u32x4(o.scatter_gpu_words.view_of())
-        scatter_slots: o.scatter_slots
-        scatter_slot_stride: o.scatter_slot_stride
-        scatter_total_verts: o.scatter_total_verts
-        emblems: clone_vec_u32x36(o.emblems.view_of())
-        edge_curves: o.edge_curves.clone_curves()
-        timeline: clone_vec_vec_u32x4(o.timeline.view_of())
-        quality_trace: LevelTrace { rows: move rows, errors: move errs }
-        quality_motion: MotionSamples { frames: clone_vec_vec_u32x4(o.quality_motion.frames.view_of()) }
-    }
-}
-
-priv fn clone_world_air_volumes(src: [world.AirVolume]) -> Vec<world.AirVolume> {
-    if src.is_empty() { return Vec.new<world.AirVolume>() }
-    let out = Vec.with_capacity<world.AirVolume>(src.len())
-    for i in 0u64..src.len() {
-        out.push(world.AirVolume { id: src[i].id.clone(), ..src[i] })
-    }
-    out
-}
-
-priv fn clone_cloth_stage(st: ClothStage) -> ClothStage {
-    let vols = if st.volumes.is_empty() {
-        Vec.new<AtmoVolume>()
-    } else {
-        let v = Vec.with_capacity<AtmoVolume>(st.volumes.len())
-        for i in 0u64..st.volumes.len() { v.push(st.volumes[i]) }
-        move v
-    }
-    ClothStage {
-        weather: st.weather
-        volumes: move vols
-        world_volumes: clone_world_air_volumes(st.world_volumes.view_of())
-        terrain: st.terrain
-        world_terrain: match st.world_terrain { .Some(t) => .Some(t.clone_terrain()), .None => .None }
-    }
-}
-
-priv fn clone_joint_pose_table(jt: JointPoseTable) -> JointPoseTable {
-    if jt.entries.is_empty() {
-        return JointPoseTable { active: jt.active, entries: pe_codec.SortedMap.new<pe_math.Mat4>() }
-    }
-    JointPoseTable { active: jt.active, entries: jt.entries.clone_map() }
-}
-
-priv fn clone_rec_mut_map(m: pe_codec.SortedMap<RecordMutableState>) -> pe_codec.SortedMap<RecordMutableState> {
-    if m.is_empty() { return pe_codec.SortedMap.new<RecordMutableState>() }
-    m.clone_map()
-}
-
-pub fn ClothState.note_rec_mutation(mut s: ClothState, id: str, prev: RecordMutableState, next: RecordMutableState) {
-    if prev == next { return }
-    if !s.initial_rec_state.contains(id) {
-        let _ = s.initial_rec_state.insert(id.clone(), prev)
-    }
-    let _ = s.rec_deltas.insert(id.clone(), next)
-    s.rec_gen += 1u64
-}
-
-/// Complete independent structural clone of `ClothState` (zero `PECL` binary snapshot/restore
-/// roundtrip, zero JSON parsing, zero `rebuild_derived`). Preserves every field bit-for-bit.
-pub fn ClothState.clone_state(s: ClothState) -> ClothState {
-    ClothState {
-        tick: s.tick
-        seed: s.seed
-        config: s.config.clone_cfg()
-        panels: clone_panels_map(s.panels)
-        sheets: clone_sheets_map(s.sheets)
-        garment_history: s.garment_history.clone_history()
-        bone_history: s.bone_history.clone_history()
-        entity_poses: clone_entity_poses_map(s.entity_poses)
-        entity_records: clone_entity_records_map(s.entity_records)
-        frame: s.frame
-        world_anchor: clone_cloth_anchor(s.world_anchor)
-        panel_packets: if s.gpu_omitted { Vec.new<PanelPacketBox>() } else { clone_panel_packets(s.panel_packets.view_of()) }
-        indexed: if s.gpu_omitted { IndexedFrameOutputs.default() } else { clone_indexed_outputs(s.indexed) }
-        garment_packets: if s.gpu_omitted { Vec.new<GarmentPacketBox>() } else { clone_garment_packets(s.garment_packets.view_of()) }
-        stage: clone_cloth_stage(s.stage)
-        atmo: s.atmo
-        pose_provider: clone_joint_pose_table(s.pose_provider)
-        physics: s.physics.clone_world()
-        live_poses: if s.live_poses.entries.is_empty() { PoseMap.new() } else { s.live_poses.clone_map() }
-        use_parallel_panels: s.use_parallel_panels
-        tables_omitted: s.tables_omitted
-        gpu_omitted: s.gpu_omitted
-        gpu_gen: s.gpu_gen
-        rec_gen: s.rec_gen
-        rec_deltas: clone_rec_mut_map(s.rec_deltas)
-        initial_rec_state: clone_rec_mut_map(s.initial_rec_state)
-    }
-}
-
-/// Copies only per-tick mutable cloth simulation state for `world.PluginServices.without_tables`,
-/// omitting heavy static `config`, `entity_poses`, `entity_records` (rest meshes, constraints,
-/// render UVs, anchors, stitches, curves, clips, wardrobes), `stage.world_terrain`, `stage.world_volumes`,
-/// `world_anchor`, derived GPU output buffers (`panel_packets`, `indexed`, `garment_packets`),
-/// and transient per-tick world bridges (`physics`, `live_poses`, `pose_provider`).
-pub fn ClothState.copy_for_step(s: ClothState) -> ClothState {
-    let light_stage = ClothStage {
-        weather: s.stage.weather
-        volumes: Vec.new<AtmoVolume>()
-        world_volumes: Vec.new<world.AirVolume>()
-        terrain: s.stage.terrain
-        world_terrain: .None
-    }
-    ClothState {
-        tick: s.tick
-        seed: s.seed
-        config: ClothConfig.default()
-        panels: clone_panels_map(s.panels)
-        sheets: clone_sheets_map(s.sheets)
-        garment_history: s.garment_history.clone_history()
-        bone_history: s.bone_history.clone_history()
-        entity_poses: pe_codec.SortedMap.new<EntityPose>()
-        entity_records: pe_codec.SortedMap.new<EntityClothRecords>()
-        frame: s.frame
-        world_anchor: ClothWorldAnchor.zero()
-        panel_packets: Vec.new<PanelPacketBox>()
-        indexed: IndexedFrameOutputs.default()
-        garment_packets: Vec.new<GarmentPacketBox>()
-        stage: move light_stage
-        atmo: s.atmo
-        pose_provider: JointPoseTable.none()
-        physics: ClothPhysicsWorld.new()
-        live_poses: PoseMap.new()
-        use_parallel_panels: s.use_parallel_panels
-        tables_omitted: true
-        gpu_omitted: true
-        gpu_gen: s.gpu_gen
-        rec_gen: s.rec_gen
-        rec_deltas: clone_rec_mut_map(s.rec_deltas)
-        initial_rec_state: pe_codec.SortedMap.new<RecordMutableState>()
-    }
-}
-
-/// Transfers static cloth definitions (`config`, `entity_poses`, `entity_records`, `stage.world_terrain`,
-/// `stage.world_volumes`) and derived GPU output buffers (`panel_packets`, `indexed`, `garment_packets`)
-/// in O(1) via `std.mem.swap`, restoring exact per-entity mutable record flags and derived GPU caches on rollback or rewind.
-pub fn ClothState.receive_tables(mut dst: ClothState, mut src: ClothState) {
-    if dst.tables_omitted && !src.tables_omitted {
-        std.mem.swap(mut dst.config, mut src.config)
-        std.mem.swap(mut dst.entity_poses, mut src.entity_poses)
-        std.mem.swap(mut dst.entity_records, mut src.entity_records)
-        std.mem.swap(mut dst.initial_rec_state, mut src.initial_rec_state)
-        std.mem.swap(mut dst.stage.world_terrain, mut src.stage.world_terrain)
-        std.mem.swap(mut dst.stage.volumes, mut src.stage.volumes)
-        std.mem.swap(mut dst.stage.world_volumes, mut src.stage.world_volumes)
-        dst.tables_omitted = false
-        src.tables_omitted = true
-
-        if dst.rec_gen != src.rec_gen {
-            // Undo any entity record mutations made by `src` that are absent from `dst`.
-            for i in 0u64..src.rec_deltas.len() {
-                if src.rec_deltas.key_at(i) is .Some(k) {
-                    if !dst.rec_deltas.contains(k) {
-                        if dst.initial_rec_state.get_view(k) is .Some(init_m) {
-                            let m_val = init_m
-                            if dst.entity_records.index_of(k) is .Some(ridx) {
-                                dst.entity_records.with_val_mut(ridx, |mut r: EntityClothRecords| { m_val.apply_to_rec(mut r) })
-                            }
-                        }
-                    }
-                }
-            }
-            // Apply `dst`'s exact mutable record flags.
-            for i in 0u64..dst.rec_deltas.len() {
-                if dst.rec_deltas.key_at(i) is .Some(k) && dst.rec_deltas.val_at_view(i) is .Some(m) {
-                    let m_val = m
-                    if dst.entity_records.index_of(k) is .Some(ridx) {
-                        dst.entity_records.with_val_mut(ridx, |mut r: EntityClothRecords| { m_val.apply_to_rec(mut r) })
-                    }
-                }
-            }
-        }
-    }
-    if dst.gpu_omitted && !src.gpu_omitted {
-        std.mem.swap(mut dst.panel_packets, mut src.panel_packets)
-        std.mem.swap(mut dst.indexed, mut src.indexed)
-        std.mem.swap(mut dst.garment_packets, mut src.garment_packets)
-        dst.gpu_omitted = false
-        src.gpu_omitted = true
-        if dst.gpu_gen != src.gpu_gen {
-            dst.rebuild_derived()
-        }
     }
 }
 
@@ -510,7 +124,7 @@ pub fn ClothState.from_project(
     let state = ClothState {
         tick: 0u32
         seed
-        config: move config
+        config: std.Cow.new(move config)
         panels: move panels
         sheets: move sheets
         garment_history: GarmentHistory.new()
@@ -518,10 +132,10 @@ pub fn ClothState.from_project(
         entity_poses: move entity_poses
         entity_records: move entity_records
         frame: pe_math.Vec3.zero()
-        world_anchor: ClothWorldAnchor.zero()
-        panel_packets: Vec.new<PanelPacketBox>()
-        indexed: IndexedFrameOutputs.default()
-        garment_packets: Vec.new<GarmentPacketBox>()
+        world_anchor: std.Cow.new(ClothWorldAnchor.zero())
+        panel_packets: std.Cow.new(Vec.new<PanelPacketBox>())
+        indexed: std.Cow.new(IndexedFrameOutputs.default())
+        garment_packets: std.Cow.new(Vec.new<GarmentPacketBox>())
         stage: ClothStage.default()
         atmo: UniformAtmoField.none()
         pose_provider: JointPoseTable.none()
@@ -557,20 +171,20 @@ pub fn ClothState.sync_world_anchor(mut s: ClothState) {
         let c = s.garment_history.entries[i].tracked.center
         gc.push(std.WorldPos.new(c.x.to_f64(), c.y.to_f64(), c.z.to_f64()))
     }
-    s.world_anchor = ClothWorldAnchor {
+    s.world_anchor.set(ClothWorldAnchor {
         frame: std.WorldPos.new(s.frame.x.to_f64(), s.frame.y.to_f64(), s.frame.z.to_f64())
         panel_origins: move po
         panel_centers: move pc
         sheet_origins: move so
         sheet_centers: move sc
         garment_centers: move gc
-    }
+    })
 }
 
 /// Deterministically rebuild derived GPU packets from authoritative state (e.g. after restore).
 pub fn ClothState.rebuild_derived(mut s: ClothState) {
     // 1. Rebuild procedural panel packets.
-    s.panel_packets.clear()
+    let packets = Vec.with_capacity<PanelPacketBox>(s.panels.len())
     for i in 0u64..s.panels.len() {
         if s.panels.key_at(i) is .Some(id) && s.panels.val_at_view(i) is .Some(panel) {
             if panel.tick == 0u32 { continue }
@@ -583,15 +197,15 @@ pub fn ClothState.rebuild_derived(mut s: ClothState) {
                 }
             }
             if !found_fab {
-                for pi in 0u64..s.config.panels.len() {
-                    if s.config.panels[pi].id == id {
-                        fab_comp = s.config.panels[pi].fabric.clone_comp()
+                for pi in 0u64..s.config.view().panels.len() {
+                    if s.config.view().panels[pi].id == id {
+                        fab_comp = s.config.view().panels[pi].fabric.clone_comp()
                         break
                     }
                 }
             }
             let c = PanelFabric.from_component(fab_comp)
-            c.apply_global_config(s.config)
+            c.apply_global_config(s.config.view())
             let pkt = PanelPacketBox.zero()
             pkt.rows[0u64] = [panel.tick.to_f32(), c.kind.to_f32(), panel.broken.to_f32(), c.motif.to_f32()]
             pkt.rows[1u64] = pack_vec4(c.tint, c.width)
@@ -602,12 +216,13 @@ pub fn ClothState.rebuild_derived(mut s: ClothState) {
                 pkt.rows[4u64 + 2u64 * k] = pack_vec4(panel.x[k], pinned)
                 pkt.rows[5u64 + 2u64 * k] = pack_vec4(panel.x[k], 0.0f32)
             }
-            s.panel_packets.push(pkt)
+            packets.push(pkt)
         }
     }
 
     // 2. Rebuild indexed deformation packets & draw ranges.
-    s.indexed = IndexedFrameOutputs.default()
+    s.panel_packets.set(move packets)
+    let indexed = IndexedFrameOutputs.default()
     for i in 0u64..s.sheets.len() {
         if s.sheets.key_at(i) is .Some(id) && s.sheets.val_at_view(i) is .Some(sheet) {
             if !sheet.active || sheet.tick == 0u32 { continue }
@@ -618,7 +233,7 @@ pub fn ClothState.rebuild_derived(mut s: ClothState) {
                 .None => FabricComponent.default()
             }
             let c = PanelFabric.from_component(fab_comp)
-            c.apply_global_config(s.config)
+            c.apply_global_config(s.config.view())
             let n = sheet.n.to_u64()
             let max_v = if sheet.n > d.display { sheet.n } else { d.display }
             let layout = SheetLayout.for_counts(max_v, sheet.triangles, sheet.rv, sheet.rf, d.display > 0u32)
@@ -637,35 +252,36 @@ pub fn ClothState.rebuild_derived(mut s: ClothState) {
                 normal[k] = vec_unit(normal[k])
                 pkt[layout.off_before + k] = pack_vec4_bits(sheet.x[k], sheet.depth[k])
             }
-            let slot = s.indexed.sheet_bases.len()
+            let slot = indexed.sheet_bases.len()
             let sh_copy = sheet.clone_sheet()
             sh_copy.pack_packet(c, d, slot, layout, mut pkt, normal.view_of(), sh_copy.origin)
             if d.display > 0u32 {
                 let qr: Option<QualityRangeComponent> = match rec.quality_range { .Some(q) => .Some(q.clone_comp()), .None => .None }
                 let _ = try levels_presentation(sh_copy, .None, d, qr, 0u32, mut pkt, normal.view_of())
             }
-            let base = s.indexed.gpu_words.len().to_u32()
-            s.indexed.sheet_bases.push(base)
-            for wi in 0u64..pkt.len() { s.indexed.gpu_words.push(pkt[wi]) }
+            let base = indexed.gpu_words.len().to_u32()
+            indexed.sheet_bases.push(base)
+            for wi in 0u64..pkt.len() { indexed.gpu_words.push(pkt[wi]) }
             if d.scatter.count == 0u32 || d.surface.overlay != 0u32 {
                 let faces = if d.surface.overlay == 2u32 || d.surface.overlay == 5u32 { sheet.triangles } else { sheet.rf }
                 let groups = (faces + 31u32) / 32u32
                 for g in 0u32..groups {
-                    s.indexed.draw_ranges.push([base, g * 32u32])
+                    indexed.draw_ranges.push([base, g * 32u32])
                 }
             }
             if d.emblem is .Some(rows) {
-                while s.indexed.emblems.len() <= slot { s.indexed.emblems.push([0u32; 36]) }
-                s.indexed.emblems[slot][0u64] = sh_copy.tick
-                s.indexed.emblems[slot][1u64] = fnv1a_32(sh_copy.owner)
-                s.indexed.emblems[slot][2u64] = sh_copy.topology
-                s.indexed.emblems[slot][3u64] = 1u32
-                for ri in 0u64..32u64 { s.indexed.emblems[slot][4u64 + ri] = rows[ri] }
+                while indexed.emblems.len() <= slot { indexed.emblems.push([0u32; 36]) }
+                indexed.emblems[slot][0u64] = sh_copy.tick
+                indexed.emblems[slot][1u64] = fnv1a_32(sh_copy.owner)
+                indexed.emblems[slot][2u64] = sh_copy.topology
+                indexed.emblems[slot][3u64] = 1u32
+                for ri in 0u64..32u64 { indexed.emblems[slot][4u64 + ri] = rows[ri] }
             }
-            let _ = try s.indexed.edge_curves.panel(slot, sh_copy, d)
+            let _ = try indexed.edge_curves.panel(slot, sh_copy, d)
         }
     }
-    s.indexed.edge_curves.finalize()
+    indexed.edge_curves.finalize()
+    s.indexed.set(move indexed)
 }
 
 /// Move every world-space coordinate in state and derived packets by `delta` metres on floating-origin rebase.
@@ -680,7 +296,8 @@ pub fn ClothState.shift(mut s: ClothState, delta: pe_math.Vec3) {
         ]
     }
     // Compiler-checked `@world_coord` floating-origin anchor shift!
-    std.WorldCoord.shift_frame(mut s.world_anchor, std.WorldPos.new(delta.x.to_f64(), delta.y.to_f64(), delta.z.to_f64()))
+    let anchor = s.world_anchor.edit()
+    std.WorldCoord.shift_frame(mut anchor[0u64], std.WorldPos.new(delta.x.to_f64(), delta.y.to_f64(), delta.z.to_f64()))
 
     let pkeys = s.panels.keys_cloned()
     for i in 0u64..pkeys.len() {
@@ -702,7 +319,7 @@ pub fn ClothState.shift(mut s: ClothState, delta: pe_math.Vec3) {
                 sh.origin = sh.origin.add(delta)
                 sh.m.center = sh.m.center.add(delta)
                 let authored_rebase = match s.entity_records.get_view(k) {
-                    .Some(r) => match r.surface {
+                    .Some(r) => match r.rest.view().surface {
                         .Some(sf) => pe_math.Vec3.from_array(sf.rebase)
                         .None => pe_math.Vec3.zero()
                     }
@@ -726,30 +343,31 @@ pub fn ClothState.shift(mut s: ClothState, delta: pe_math.Vec3) {
         s.bone_history.entries[i].mat[13u64] = s.bone_history.entries[i].mat[13u64] + by[1u64]
         s.bone_history.entries[i].mat[14u64] = s.bone_history.entries[i].mat[14u64] + by[2u64]
     }
-    for i in 0u64..s.panel_packets.len() {
+    let panels = s.panel_packets.edit()
+    for i in 0u64..panels[0u64].len() {
         for r in 4u64..PANEL_PACKET_WORDS {
-            s.panel_packets[i].rows[r][0u64] = s.panel_packets[i].rows[r][0u64] + by[0u64]
-            s.panel_packets[i].rows[r][1u64] = s.panel_packets[i].rows[r][1u64] + by[1u64]
-            s.panel_packets[i].rows[r][2u64] = s.panel_packets[i].rows[r][2u64] + by[2u64]
+            for c in 0u64..3u64 { panels[0u64][i].rows[r][c] = panels[0u64][i].rows[r][c] + by[c] }
         }
     }
-    for i in 0u64..s.indexed.sheet_bases.len() {
-        let b = s.indexed.sheet_bases[i].to_u64()
-        if b + 8u64 <= s.indexed.gpu_words.len() {
+    let sheets = s.indexed.edit()
+    for i in 0u64..sheets[0u64].sheet_bases.len() {
+        let b = sheets[0u64].sheet_bases[i].to_u64()
+        if b + 8u64 <= sheets[0u64].gpu_words.len() {
             for r in (b + 6u64)..(b + 8u64) {
-                let row = s.indexed.gpu_words[r]
+                let row = sheets[0u64].gpu_words[r]
                 let px = std.f32.from_bits(row[0u64]) + by[0u64]
                 let py = std.f32.from_bits(row[1u64]) + by[1u64]
                 let pz = std.f32.from_bits(row[2u64]) + by[2u64]
-                s.indexed.gpu_words[r] = [std.f32.to_bits(px), std.f32.to_bits(py), std.f32.to_bits(pz), row[3u64]]
+                sheets[0u64].gpu_words[r] = [std.f32.to_bits(px), std.f32.to_bits(py), std.f32.to_bits(pz), row[3u64]]
             }
         }
     }
-    for i in 0u64..s.garment_packets.len() {
-        if s.garment_packets[i].rows[0u64][3u64] != 0.0f32 {
+    let garments = s.garment_packets.edit()
+    for i in 0u64..garments[0u64].len() {
+        if garments[0u64][i].rows[0u64][3u64] != 0.0f32 {
             for c in 0u64..3u64 {
-                s.garment_packets[i].rows[0u64][c] = s.garment_packets[i].rows[0u64][c] + by[c]
-                s.garment_packets[i].rows[2u64][c] = s.garment_packets[i].rows[2u64][c] + by[c]
+                garments[0u64][i].rows[0u64][c] = garments[0u64][i].rows[0u64][c] + by[c]
+                garments[0u64][i].rows[2u64][c] = garments[0u64][i].rows[2u64][c] + by[c]
             }
         }
     }
@@ -773,7 +391,6 @@ priv fn SnapWriter.put_bytes(mut w: SnapWriter, bs: [u8]) {
     for i in 0u64..bs.len() { w.bytes.push(bs[i]) }
 }
 
-priv fn SnapWriter.put_u8(mut w: SnapWriter, v: u8) { w.bytes.push(v) }
 priv fn SnapWriter.put_bool(mut w: SnapWriter, v: bool) { w.bytes.push(if v { 1u8 } else { 0u8 }) }
 
 priv fn SnapWriter.put_u32(mut w: SnapWriter, v: u32) {
@@ -970,7 +587,7 @@ pub impl pe_plugin.PluginState for ClothState {
         w.put_u32(s.seed)
 
         // Config as exact serde_json-compatible JSON (struct field order, -0.0 -> 0)
-        let cfg_str = jencode_ordered(s.config.to_json_norm0())
+        let cfg_str = jencode_ordered(s.config.view().to_json_norm0())
         let cfg_bytes: [u8] = cfg_str
         w.put_u32(cfg_bytes.len().to_u32())
         w.put_bytes(cfg_bytes)
@@ -1127,7 +744,7 @@ pub impl pe_plugin.PluginState for ClothState {
         for i in 0u64..s.entity_records.len() {
             if s.entity_records.key_at(i) is .Some(id) && s.entity_records.val_at_view(i) is .Some(rec) {
                 w.put_str(id)
-                let surf_active = match rec.surface { .Some(sf) => sf.active, .None => false }
+                let surf_active = match rec.rest.view().surface { .Some(sf) => sf.active, .None => false }
                 w.put_bool(surf_active)
                 match rec.quality_range {
                     .Some(qr) => {
@@ -1409,26 +1026,16 @@ pub impl pe_plugin.PluginState for ClothState {
 
         s.tick = tick
         s.seed = seed
-        s.config = move config
+        s.config = std.Cow.new(move config)
         s.panels = move panels
         s.sheets = move sheets
         s.garment_history = move garment_history
         s.bone_history = move bone_history
         s.frame = frame
-        s.tables_omitted = false
-        s.gpu_omitted = false
-        s.gpu_gen = s.gpu_gen.wrapping_add(1u64)
-        s.rec_gen = 0u64
-        s.rec_deltas.clear()
-        s.initial_rec_state.clear()
         for i in 0u64..rec_count {
             let id = rec_ids[i]
             if s.entity_records.remove(id) is .Some(rec) {
-                if rec.surface is .Some(sf_v) {
-                    let sf = sf_v.clone_surf()
-                    sf.active = rec_act[i]
-                    rec.surface = .Some(move sf)
-                }
+                let _ = rec.set_active(rec_act[i])
                 if rec_has_qr[i] {
                     if rec.quality_range is .Some(qr_v) {
                         let qr = qr_v.clone_comp()
@@ -1456,7 +1063,7 @@ pub fn ClothState.step_animation(mut s: ClothState, tick: u32) {
     if !s.pose_provider.active { return }
     for i in 0u64..s.entity_records.len() {
         if s.entity_records.key_at(i) is .Some(id) && s.entity_records.val_at_view(i) is .Some(rec) {
-            if rec.anchors is .Some(anchors) {
+            if rec.rest.view().anchors is .Some(anchors) {
                 for k in 0u64..anchors.count.to_u64() {
                     if k < anchors.spaces.len() && anchors.spaces[k] >= 2u32 {
                         let target = if k < anchors.targets.len() {
@@ -1467,7 +1074,7 @@ pub fn ClothState.step_animation(mut s: ClothState, tick: u32) {
                     }
                 }
             }
-            if rec.garment is .Some(g) {
+            if rec.rest.view().garment is .Some(g) {
                 if g.joint[0u64] != 0u32 || g.joint[1u64] != 0u32 || g.joint[2u64] != 0u32 {
                     let _ = try s.bone_history.sample_joint(s.pose_provider, id.to_owned(), g.joint[2u64], tick)
                 }
@@ -1546,14 +1153,14 @@ pub fn ClothState.step_post_physics_with(
         }
     }
 
-    let config = s.config.placed(s.frame)
+    let config = s.config.view().placed(s.frame)
     let extra_colliders = Vec.with_capacity<Obstacle>(config.colliders.len())
     for i in 0u64..config.colliders.len() {
         extra_colliders.push(Obstacle.from_config(config.colliders[i], poses))
     }
 
     // 1. Update cosmetic wardrobe / garments (per-garment spatial air sampling).
-    s.garment_packets = wardrobe_update_with(
+    let garments = wardrobe_update_with(
         mut s.garment_history,
         s.entity_records,
         config,
@@ -1565,6 +1172,7 @@ pub fn ClothState.step_post_physics_with(
         poses,
         mut s.bone_history,
     )?
+    s.garment_packets.set(move garments)
 
     // 2. Partition indexed sheets vs procedural panels.
     let sheet_ids = Vec.new<str>()
@@ -1575,15 +1183,7 @@ pub fn ClothState.step_post_physics_with(
     }
     let panel_ids = s.panels.keys_cloned()
 
-    // 3. Step all indexed triangle-mesh sheets (tracking any mutable record flag deltas for O(1) rollback).
-    let sheet_prev_muts = Vec.with_capacity<RecordMutableState>(sheet_ids.len())
-    for i in 0u64..sheet_ids.len() {
-        let pm = match s.entity_records.get_view(sheet_ids[i]) {
-            .Some(rec) => RecordMutableState.from_rec(rec)
-            .None => RecordMutableState.from_rec(EntityClothRecords.default())
-        }
-        sheet_prev_muts.push(pm)
-    }
+    // 3. Step all indexed triangle-mesh sheets.
     let idx_res = try indexed_step_all_with(
         mut s.sheets,
         mut s.entity_records,
@@ -1606,20 +1206,14 @@ pub fn ClothState.step_post_physics_with(
         mut s.physics,
         extra_colliders.view_of(),
     )
-    for i in 0u64..sheet_ids.len() {
-        if s.entity_records.get_view(sheet_ids[i]) is .Some(rec) {
-            let nm = RecordMutableState.from_rec(rec)
-            s.note_rec_mutation(sheet_ids[i], sheet_prev_muts[i], nm)
-        }
-    }
-    s.indexed = match move idx_res {
-        .Ok(v) => move v
+    match move idx_res {
+        .Ok(v) => s.indexed.set(move v)
         .Err(e) => fail e
     }
 
     // 4. Step all procedural 7×8 split-leaf panels (with Venom `SimPool.par_chunks_mut` when >= 2 panels!).
-    s.panel_packets.clear()
     let np = panel_ids.len()
+    let packets = Vec.with_capacity<PanelPacketBox>(np)
     if s.use_parallel_panels && np > 1u64 {
         let jobs = Vec.with_capacity<ParallelPanelJob>(np)
         let active_ids = Vec.with_capacity<str>(np)
@@ -1657,7 +1251,7 @@ pub fn ClothState.step_post_physics_with(
             }
             if !has_panel_cfg { continue }
             let cfg = PanelFabric.from_component(fab_comp)
-            cfg.apply_global_config(s.config)
+            cfg.apply_global_config(s.config.view())
             let .Some(p) = s.panels.remove(id) else { continue }
             p.flow.deliver(mut cfg, p.m, tick)
             let env = PanelEnvironment.load_stage_with(
@@ -1685,9 +1279,9 @@ pub fn ClothState.step_post_physics_with(
             dt,
             gravity,
             seconds,
-            s.config.substeps,
-            s.config.iterations,
-            s.config.wind_coupling,
+            s.config.view().substeps,
+            s.config.view().iterations,
+            s.config.view().wind_coupling,
             s.stage,
             s.atmo,
             flags.has_spatial_atmo,
@@ -1707,7 +1301,6 @@ pub fn ClothState.step_post_physics_with(
                 s.physics.apply(id, BodyAction.AngularImpulse { v: react.angular_impulse })
             }
             if s.entity_records.remove(id) is .Some(rec) {
-                let prev_m = RecordMutableState.from_rec(rec)
                 if rec.fabric is .Some(fab_v) {
                     let fab = fab_v.clone_comp()
                     fab.air = m_copy.air.to_array()
@@ -1718,11 +1311,9 @@ pub fn ClothState.step_post_physics_with(
                     fab.opening = m_copy.opening
                     rec.fabric = .Some(move fab)
                 }
-                let next_m = RecordMutableState.from_rec(rec)
                 let _ = s.entity_records.insert(id.clone(), move rec)
-                s.note_rec_mutation(id, prev_m, next_m)
             }
-            s.panel_packets.push(pkt)
+            packets.push(pkt)
         }
     } else {
         for i in 0u64..np {
@@ -1759,22 +1350,21 @@ pub fn ClothState.step_post_physics_with(
             }
             if !has_panel_cfg { continue }
             let cfg = PanelFabric.from_component(fab_comp)
-            cfg.apply_global_config(s.config)
+            cfg.apply_global_config(s.config.view())
             let .Some(p) = s.panels.remove(id) else { continue }
             p.flow.deliver(mut cfg, p.m, tick)
             let pkt = PanelPacketBox.zero()
             solve_panel_frame_with(
                 mut p, cfg, pose, tick, dt, gravity, seconds,
-                s.config.substeps, s.config.iterations, s.config.wind_coupling,
+                s.config.view().substeps, s.config.view().iterations, s.config.view().wind_coupling,
                 s.stage, air_fn, flags.has_ground, ground_fn,
                 extra_colliders.view_of(), mut s.physics, mut pkt,
             )
             let m_copy = p.m
             let broken = p.broken
             let _ = s.panels.insert(id.clone(), move p)
-            s.panel_packets.push(pkt)
+            packets.push(pkt)
             if s.entity_records.remove(id) is .Some(rec) {
-                let prev_m = RecordMutableState.from_rec(rec)
                 if rec.fabric is .Some(fab_v) {
                     let fab = fab_v.clone_comp()
                     fab.air = m_copy.air.to_array()
@@ -1785,14 +1375,11 @@ pub fn ClothState.step_post_physics_with(
                     fab.opening = m_copy.opening
                     rec.fabric = .Some(move fab)
                 }
-                let next_m = RecordMutableState.from_rec(rec)
                 let _ = s.entity_records.insert(id.clone(), move rec)
-                s.note_rec_mutation(id, prev_m, next_m)
             }
         }
     }
-    s.gpu_omitted = false
-    s.gpu_gen = s.gpu_gen.wrapping_add(1u64)
+    s.panel_packets.set(move packets)
     s.sync_world_anchor()
 }
 
@@ -1867,7 +1454,7 @@ pub impl pe_plugin.SimPlugin<ClothState> for ClothSimPlugin {
                         if info.carried_entities[ci] == id { wanted = true; break }
                     }
                 }
-                if wanted && (next.panels.len() < next.config.max_panels || next.panels.contains(id)) {
+                if wanted && (next.panels.len() < next.config.view().max_panels || next.panels.contains(id)) {
                     let _ = next.panels.insert(id.to_owned(), p.clone_panel())
                 }
             }
@@ -1880,7 +1467,7 @@ pub impl pe_plugin.SimPlugin<ClothState> for ClothSimPlugin {
                         if info.carried_entities[ci] == id { wanted = true; break }
                     }
                 }
-                if wanted && (next.sheets.len() < next.config.max_sheets || next.sheets.contains(id)) {
+                if wanted && (next.sheets.len() < next.config.view().max_sheets || next.sheets.contains(id)) {
                     let copy = sh.clone_sheet()
                     copy.rebase = copy.rebase.add(prev.frame.sub(next.frame))
                     let _ = next.sheets.insert(id.to_owned(), move copy)

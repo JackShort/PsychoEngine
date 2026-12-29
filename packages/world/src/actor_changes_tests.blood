@@ -257,7 +257,7 @@ pub fn step(state: str, input: str) -> Result<str, str> {
         && bb.clearance == 2.0f32 && bb.sort_center == 0.5f32 && bb.sort_clearance == .Some(3.0f32)
 
     let jb = JsonBuf.with_capacity(256u64)
-    push_actor_pose_json(mut jb, pose, pose.seconds)
+    push_actor_pose_json(mut jb, pose, run.state.play.shown_seconds("crate", 0.5f32))
     let saved = jb.into_str()
     assert saved.contains("\"billboard\":")
     let parsed_v = std.json.Value.parse(saved) catch { _ => { assert false; return } }
@@ -268,7 +268,7 @@ pub fn step(state: str, input: str) -> Result<str, str> {
     let .Some(cleared) = run.state.presentation("crate", 1.0f32) else { assert false; return }
     assert cleared.billboard is .None
     let jb2 = JsonBuf.with_capacity(256u64)
-    push_actor_pose_json(mut jb2, cleared, cleared.seconds)
+    push_actor_pose_json(mut jb2, cleared, run.state.play.shown_seconds("crate", 1.0f32))
     assert !jb2.into_str().contains("billboard")
 
     // Invalid billboard payloads must be rejected deterministically.
@@ -319,7 +319,7 @@ test "a picture shows every actor as a search for it does" {
             prev.at.translation[2u64] += 1.0f32
             prev.visible = i != 5u64
             if run.state.play.poses.ref_of("n${i}") is .Some(who) && run.state.play.poses.place_of(who) is .Some(pl) {
-                run.state.play.poses.set_before(pl, move prev)
+                run.state.play.poses.set_before(pl, std.Cow.new(move prev), 0.0f32)
             }
         }
     }
@@ -364,7 +364,7 @@ test "a picture shows every actor as a search for it does" {
             }
             match (seen, found) {
                 (.None, .None) => {}
-                (.Some(s), .Some(f)) => assert s.looks_like(f) && s.seconds == f.seconds
+                (.Some(s), .Some(f)) => assert s.looks_like(f)
                 _ => assert false
             }
         }
@@ -376,14 +376,14 @@ test "a picture shows every actor as a search for it does" {
             let hb = shown.hidden(run.state.play, id)
             match (ha, hb) {
                 (.None, .None) => {}
-                (.Some(x), .Some(y)) => assert x.looks_like(y) && x.seconds == y.seconds
+                (.Some(x), .Some(y)) => assert x.looks_like(y)
                 _ => assert false
             }
             let ga = shown.get_at(run.state.play, id, mut hint)
             let gb = shown.get(run.state.play, id)
             match (ga, gb) {
                 (.None, .None) => {}
-                (.Some(x), .Some(y)) => assert x.looks_like(y) && x.seconds == y.seconds
+                (.Some(x), .Some(y)) => assert x.looks_like(y)
                 _ => assert false
             }
             let expected: Option<u64> = for r in 0u64..shown.rows.len() {
@@ -404,17 +404,22 @@ test "a picture shows every actor as a search for it does" {
     }
 }
 
+priv fn ArcadeRuntime.add_mark(mut rt: ArcadeRuntime, move d: RuntimeDecal) {
+    let own = rt.decals.edit()
+    own[0u64].push(std.Cow.new(move d))
+}
+
 test "runtime decals expire in-place without disturbing surviving decals" {
     let rt = ArcadeRuntime.empty()
-    rt.decals.push(RuntimeDecal {
+    rt.add_mark(RuntimeDecal {
         id: "_d0", position: [0.0f32, 0.0f32, 0.0f32], normal: [0.0f32, 1.0f32, 0.0f32], size: [1.0f32, 1.0f32, 1.0f32]
         material: "scorch", opacity: 1.0f32, remaining_ticks: 4u32
     })
-    rt.decals.push(RuntimeDecal {
+    rt.add_mark(RuntimeDecal {
         id: "scorch", position: [1.0f32, 0.0f32, 0.0f32], normal: [0.0f32, 1.0f32, 0.0f32], size: [2.0f32, 2.0f32, 2.0f32]
         material: "scorch", opacity: 0.8f32, remaining_ticks: 0u32
     })
-    rt.decals.push(RuntimeDecal {
+    rt.add_mark(RuntimeDecal {
         id: "_d1", position: [2.0f32, 0.0f32, 0.0f32], normal: [0.0f32, 1.0f32, 0.0f32], size: [1.5f32, 1.5f32, 1.5f32]
         material: "ash", opacity: 0.5f32, remaining_ticks: 6u32
     })
@@ -424,16 +429,16 @@ test "runtime decals expire in-place without disturbing surviving decals" {
     let events = Vec.new<SimEvent>()
     for tick in 1u32..4u32 {
         rt.step_pre_tick(tick, controls, mut weather, mut params, mut events)
-        assert rt.decals.len() == 3u64
-        assert rt.decals[0u64].id == "_d0" && rt.decals[0u64].remaining_ticks == 4u32 - tick
-        assert rt.decals[1u64].id == "scorch" && rt.decals[1u64].remaining_ticks == 0u32
-        assert rt.decals[2u64].id == "_d1" && rt.decals[2u64].remaining_ticks == 6u32 - tick
+        assert rt.decals.view().len() == 3u64
+        assert rt.decals.view()[0u64].view().id == "_d0" && rt.decals.view()[0u64].view().remaining_ticks == 4u32 - tick
+        assert rt.decals.view()[1u64].view().id == "scorch" && rt.decals.view()[1u64].view().remaining_ticks == 0u32
+        assert rt.decals.view()[2u64].view().id == "_d1" && rt.decals.view()[2u64].view().remaining_ticks == 6u32 - tick
     }
     // Tick 4: _d0 (remaining_ticks==1) expires; scorch and _d1 survive in exact order.
     rt.step_pre_tick(4u32, controls, mut weather, mut params, mut events)
-    assert rt.decals.len() == 2u64
-    assert rt.decals[0u64].id == "scorch" && rt.decals[0u64].remaining_ticks == 0u32
-    assert rt.decals[1u64].id == "_d1" && rt.decals[1u64].remaining_ticks == 2u32
+    assert rt.decals.view().len() == 2u64
+    assert rt.decals.view()[0u64].view().id == "scorch" && rt.decals.view()[0u64].view().remaining_ticks == 0u32
+    assert rt.decals.view()[1u64].view().id == "_d1" && rt.decals.view()[1u64].view().remaining_ticks == 2u32
 }
 
 priv fn burn_decal_id(i: u64) -> str {
@@ -444,7 +449,7 @@ test "runtime decals expire across snapshots without changing previous ticks" {
     // 1:1 port of `crates/world/src/arcade/decals.rs::runtime_decals_expire_across_blocks_without_changing_previous_ticks` (`4afe466c7`).
     let rt = ArcadeRuntime.empty()
     for i in 0u64..720u64 {
-        rt.decals.push(RuntimeDecal {
+        rt.add_mark(RuntimeDecal {
             id: burn_decal_id(i)
             position: [i.to_f32(), 0.0f32, 0.0f32]
             normal: [0.0f32, 1.0f32, 0.0f32]
@@ -454,27 +459,27 @@ test "runtime decals expire across snapshots without changing previous ticks" {
             remaining_ticks: (1u64 + i % 3u64).to_u32()
         })
     }
-    let original = rt.clone_runtime()
+    let original = rt.clone()
     let weather = TickWeather.of(Environment.default())
     let controls = ControlsState.default()
     let params = ParamStore.new()
     let events = Vec.new<SimEvent>()
     // Tick 1: remaining_ticks == 1 (i % 3 == 0) expire -> 480 remain.
     rt.step_pre_tick(13u32, controls, mut weather, mut params, mut events)
-    let middle = rt.clone_runtime()
-    std.test.assert_eq("middle decals", middle.decals.len(), 480u64)
+    let middle = rt.clone()
+    std.test.assert_eq("middle decals", middle.decals.view().len(), 480u64)
     // Tick 2: i % 3 == 1 expire -> 240 remain.
     rt.step_pre_tick(14u32, controls, mut weather, mut params, mut events)
-    std.test.assert_eq("after tick 14", rt.decals.len(), 240u64)
+    std.test.assert_eq("after tick 14", rt.decals.view().len(), 240u64)
     // Tick 3: all 240 remaining expire via fast clear -> 0 remain.
     rt.step_pre_tick(15u32, controls, mut weather, mut params, mut events)
-    assert rt.decals.is_empty()
-    std.test.assert_eq("original unchanged", original.decals.len(), 720u64)
-    std.test.assert_eq("middle unchanged", middle.decals.len(), 480u64)
+    assert rt.decals.view().is_empty()
+    std.test.assert_eq("original unchanged", original.decals.view().len(), 720u64)
+    std.test.assert_eq("middle unchanged", middle.decals.view().len(), 480u64)
     let mi = 0u64
     for i in 0u64..720u64 {
         if i % 3u64 != 0u64 {
-            std.test.assert_eq("middle id ${i}", middle.decals[mi].id, original.decals[i].id)
+            std.test.assert_eq("middle id ${i}", middle.decals.view()[mi].view().id, original.decals.view()[i].view().id)
             mi += 1u64
         }
     }
@@ -514,7 +519,7 @@ pub fn step(state: str, input: str) -> Result<str, str> {
     let light = light_b.view()
     assert light.flicker == .Some(FlickerSpec { amount: 0.375f32, rate: 7.0f32, sway: 0.125f32 })
     let jb = JsonBuf.with_capacity(512u64)
-    push_actor_pose_json(mut jb, pose, pose.seconds)
+    push_actor_pose_json(mut jb, pose, run.state.play.shown_seconds("flare", 0.5f32))
     let record = std.json.Value.parse(jb.into_str()) catch { _ => { assert false; return } }
     let .Some(b) = record.get_view("billboard") else { assert false; return }
     let .Some(l) = record.get_view("light") else { assert false; return }
@@ -532,13 +537,19 @@ pub fn step(state: str, input: str) -> Result<str, str> {
     assert run.seek(3u32) == .Ok(at_three)
 }
 
+/// What an edit does to a pose, whose clock is no matter here
+priv fn changed(mut p: ActorPose, c: ActorChange) -> Result<(), str> {
+    let seconds = 0.0f32
+    p.change(mut seconds, c)
+}
+
 test "an axial billboard preserves its anchor and direction across save and restore" {
     let .Ok(b) = Billboard.from_json(r#"{"axis":[3,2,-1],"anchor":0.2,"sortCenter":0.5,"sortClearance":0.8}"#) else { assert false; return }
     assert b.axis == .Some([3.0f32, 2.0f32, -1.0f32])
     let patch = ActorChange.none()
     patch.billboard = .Some(.Some(b))
     let pose = ActorPose.new(Presentation.default())
-    assert pose.change(patch) is .Ok(_)
+    assert changed(mut pose, patch) is .Ok(_)
     let text = JsonBuf.with_capacity(256u64)
     push_actor_pose_json(mut text, pose, 0.0f32)
     let value = std.json.Value.parse(text.into_str()) catch { _ => std.json.Value.Null }
@@ -556,22 +567,22 @@ test "a light edit can set, preserve and clear flicker" {
     p.set_light(.Some(LightSpec.default()))
     let edit = ActorChange.none()
     edit.light_json = .Some(r#"{"flicker":{"amount":0.4,"rate":9,"sway":0.23}}"#)
-    assert p.change(edit) is .Ok(_)
+    assert changed(mut p, edit) is .Ok(_)
     let expected = FlickerSpec { amount: 0.4f32, rate: 9.0f32, sway: 0.23f32 }
     assert p.light is .Some(lamp) && lamp.view().flicker == .Some(expected)
     edit.light_json = .Some(r#"{"lumens":1600}"#)
-    assert p.change(edit) is .Ok(_)
+    assert changed(mut p, edit) is .Ok(_)
     assert p.light is .Some(next) && next.view().flicker == .Some(expected) && next.view().lumens == 1600.0f32
     for invalid in [
         r#"{"amount":1.1,"rate":1}"#, r#"{"amount":0.5}"#, r#"{"amount":0.4,"rate":0}"#,
         r#"{"amount":0.4,"rate":2,"sway":20}"#, r#"{"amount":1,"rate":1,"extra":1}"#, "true"
     ] {
         edit.light_json = .Some("{\"lumens\":2,\"flicker\":${invalid}}")
-        assert p.change(edit) is .Err(_)
+        assert changed(mut p, edit) is .Err(_)
         assert p.light is .Some(old) && old.view().flicker == .Some(expected) && old.view().lumens == 1600.0f32
     }
     edit.light_json = .Some(r#"{"flicker":null}"#)
-    assert p.change(edit) is .Ok(_)
+    assert changed(mut p, edit) is .Ok(_)
     assert p.light is .Some(quiet) && quiet.view().flicker is .None
     let text = JsonBuf.with_capacity(256u64)
     push_actor_pose_json(mut text, p, 0.0f32)
@@ -590,7 +601,7 @@ test "compact script light and emitter numbers agree with complete edits" {
         let other = ActorChange.none()
         other.light_json = .Some("{ \"lumens\":${token} }")
         other.emitter_json = .Some("{ \"rate\":${token} }")
-        assert p.change(edit) == q.change(other)
+        assert changed(mut p, edit) == changed(mut q, other)
         let .Some(lb) = p.light else { assert false; return }
         let .Some(mb) = q.light else { assert false; return }
         assert std.f32.to_bits(lb.view().lumens) == std.f32.to_bits(mb.view().lumens)
@@ -614,35 +625,35 @@ test "numeric effect rows preserve the last representation, validate and clone" 
     let p = ActorPose.new(Presentation.default())
     let edit = ActorChange.none()
     edit.light_lumens = .Some(23.5f32)
-    assert p.change(edit) == .Err("missing Light component")
+    assert changed(mut p, edit) == .Err("missing Light component")
     let light = LightSpec.default()
     light.source = .Some(.Sphere { radius: 0.1f32 })
     light.radius = 1.0f32
     p.set_light(.Some(move light))
     edit.emitter_rate = .Some(100000.0f32)
-    assert p.change(edit) == .Err("missing Emitter component")
+    assert changed(mut p, edit) == .Err("missing Emitter component")
     p.set_emitter(.Some(ActorEmission { color: "#112233", rate: 2.0f32, size: 1.5f32 }))
     let general = ActorChange.none()
     general.light_json = .Some(r#"{"lumens":9}"#)
     general.emitter_json = .Some(r#"{"rate":11}"#)
     let changes = general.clone_change()
     changes.take_over(edit.clone_change())
-    assert p.change(changes) is .Ok(_)
+    assert changed(mut p, changes) is .Ok(_)
     assert p.light is .Some(l) && l.view().lumens == 23.5f32 && l.view().source is .Some(.Sphere { .. })
     assert p.emitter is .Some(e) && e.view().rate == 100000.0f32 && e.view().size == 1.5f32
     changes.take_over(move general)
-    assert p.change(changes) is .Ok(_)
+    assert changed(mut p, changes) is .Ok(_)
     assert p.light is .Some(l) && l.view().lumens == 9.0f32
     assert p.emitter is .Some(e) && e.view().rate == 11.0f32
     for bad in [-1.0f32, std.f32.NAN, std.f32.INFINITY] {
         edit.light_lumens = .Some(bad)
-        assert p.change(edit) is .Err(_)
+        assert changed(mut p, edit) is .Err(_)
         assert p.light is .Some(l) && l.view().lumens == 9.0f32
     }
     edit.light_lumens = .None
     for bad in [-1.0f32, 100001.0f32, std.f32.NAN, std.f32.INFINITY] {
         edit.emitter_rate = .Some(bad)
-        assert p.change(edit) is .Err(_)
+        assert changed(mut p, edit) is .Err(_)
         assert p.emitter is .Some(e) && e.view().rate == 11.0f32
     }
 }
@@ -668,26 +679,27 @@ test "simulation budget recipient totals survive activation, rollback and roster
     let .Some(crate) = run.state.play.actor_index("crate") else { assert false; return }
     let before = run.state.play.sdk.recipients
     assert before >= 1u64
-    let next = run.state.play.stage_tick(true)
-    next.sdk.set_active(crate, false)
-    next.sdk.set_active(crate, false)
-    assert next.sdk.recipients == before - 1u64
-    next.sdk.set_active(crate, true)
-    next.sdk.set_active(crate, true)
-    assert next.sdk.recipients == before
-    next.sdk.set_active(crate, false)
-    run.state.play.reject_tick(mut next)
-    assert run.state.play.sdk.recipients == before && run.state.play.sdk.actors[crate].active
-    let slot = run.state.play.sdk.actors[crate].clone_actor()
+    let kept = run.state.play.before_tick()
+    run.state.play.sdk.set_active(crate, false)
+    run.state.play.sdk.set_active(crate, false)
+    assert run.state.play.sdk.recipients == before - 1u64
+    run.state.play.sdk.set_active(crate, true)
+    run.state.play.sdk.set_active(crate, true)
+    assert run.state.play.sdk.recipients == before
+    run.state.play.sdk.set_active(crate, false)
+    run.state.play = move kept
+    assert run.state.play.sdk.recipients == before && run.state.play.sdk.actor(crate).active
+    let slot = run.state.play.sdk.actor(crate).to_owned()
     slot.id = "guest"
     slot.active = false
     slot.pool = .Some("guests")
     run.state.play.sdk.register_actor(move slot)
-    let last = run.state.play.sdk.actors.len() - 1u64
+    let last = run.state.play.sdk.actor_count() - 1u64
     assert run.state.play.sdk.recipients == before
     run.state.play.sdk.set_active(last, true)
     assert run.state.play.sdk.recipients == before + 1u64
-    run.state.play.sdk.actors.truncate(last)
+    let list = run.state.play.sdk.actors.edit()
+    list[0u64].truncate(last)
     run.state.play.sdk.recount_recipients()
     assert run.state.play.sdk.recipients == before
 }

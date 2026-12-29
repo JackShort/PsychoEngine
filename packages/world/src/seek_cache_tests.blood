@@ -27,77 +27,87 @@ priv fn cache_roster() -> Result<Run<StillModule, NoPlugins>, str> {
     Run.new(SimState.new(move arc, 1u32, 600u32, 0u8), StillModule.new(), "seek")
 }
 
-test "seek cache owns edits independently of the journal and keeps public snapshots complete" {
+test "seek cache owns edits independently of the journal and shares the actors that nobody wrote to" {
     let .Ok(run) = cache_roster() else { assert false; return }
     run.cache.push(run.cache_point())
-    assert run.cache[0u64].state.play.sdk.actors.is_empty()
-    assert run.cache[0u64].state.play.poses.names.is_empty()
-    run.state.play.sdk.actors[1u64].translation[2u64] = -0.0f32
-    run.state.play.sdk.actors[2u64].scale[1u64] = 1.2f32
-    run.state.play.sdk.actors[3u64].bindings[0u64].initial_state_json = "3"
-    run.state.play.sdk.actors[4u64].pool = .Some("lantern")
-    run.state.play.sdk.actors[5u64].generation = 11u32
-    run.state.play.sdk.actors[6u64].visible = false
-    run.state.play.sdk.actors[7u64].active = false
-    let _ = run.state.play.sdk.actors[8u64].components.insert("extra", "8")
-    run.state.play.sdk.actors[9u64].rotation[1u64] = 0.61f32
+    assert run.cache[0u64].state.play.sdk.actors.shares(run.state.play.sdk.actors)
+    assert run.cache[0u64].state.play.poses.now.shares(run.state.play.poses.now)
+    let own = run.state.play.sdk.edit_actor(1u64)
+    own[0u64].translation[2u64] = -0.0f32
+    let own = run.state.play.sdk.edit_actor(2u64)
+    own[0u64].scale[1u64] = 1.2f32
+    let own = run.state.play.sdk.edit_actor(3u64)
+    own[0u64].bindings[0u64].initial_state_json = "3"
+    let own = run.state.play.sdk.edit_actor(4u64)
+    own[0u64].pool = .Some("lantern")
+    let own = run.state.play.sdk.edit_actor(5u64)
+    own[0u64].generation = 11u32
+    let own = run.state.play.sdk.edit_actor(6u64)
+    own[0u64].visible = false
+    let own = run.state.play.sdk.edit_actor(7u64)
+    own[0u64].active = false
+    let own = run.state.play.sdk.edit_actor(8u64)
+    let _ = own[0u64].components.insert("extra", "8")
+    let own = run.state.play.sdk.edit_actor(9u64)
+    own[0u64].rotation[1u64] = 0.61f32
     run.state.tick = 120u32
     let full = run.save_snapshot()
-    assert full.state.play.sdk.actors.len() == 96u64
+    assert full.state.play.sdk.actor_count() == 96u64
     assert full.state.play.poses.actor_count() == 96u64
     run.cache.push(run.cache_point())
-    assert run.cache[1u64].opening_layout
-    let .Some(patch) = run.cache[1u64].actors else { assert false; return }
-    assert patch.len() == 9u64
+    // Both points hold the same rows but for the nine actors that were written to
+    let own_rows = 0u64
+    for i in 0u64..96u64 {
+        if !run.cache[1u64].state.play.sdk.actors.view()[i].shares(run.cache[0u64].state.play.sdk.actors.view()[i]) { own_rows += 1u64 }
+    }
+    assert own_rows == 9u64
     let cloned = run.cache[1u64].clone_point()
     run.cache.clear()
     run.cache.push(move cloned)
-    run.state.play.sdk.actors.clear()
+    run.state.play.sdk = SdkStore.new("stage")
     run.state.play.poses = Poses.new()
     assert run.restore_cached(0u64) is .Ok(_)
     assert run.digest() == full.digest
-    assert run.state.play.sdk.actors[1u64].translation[2u64].to_bits() == 2147483648u32
-    assert run.state.play.sdk.actors[3u64].bindings[0u64].initial_state_json == "3"
+    assert run.state.play.sdk.actor(1u64).translation[2u64].to_bits() == 2147483648u32
+    assert run.state.play.sdk.actor(3u64).bindings[0u64].initial_state_json == "3"
     assert run.state.play.poses.id_of("actor_2") == .Some(ActorId { index: 2u32, generation: 1u32 })
-    run.state.play.sdk.actors[3u64].bindings[0u64].initial_state_json = "77"
+    let own = run.state.play.sdk.edit_actor(3u64)
+    own[0u64].bindings[0u64].initial_state_json = "77"
     assert run.restore_cached(0u64) is .Ok(_)
-    assert run.state.play.sdk.actors[3u64].bindings[0u64].initial_state_json == "3"
-    assert run.initial.play.sdk.actors[3u64].bindings[0u64].initial_state_json == "0"
+    assert run.state.play.sdk.actor(3u64).bindings[0u64].initial_state_json == "3"
+    assert run.initial.play.sdk.actor(3u64).bindings[0u64].initial_state_json == "0"
     assert run.restore_cached(1u64) is .Err(_)
     assert run.digest() == full.digest
 }
 
 test "seek cache keeps dense rosters, actor generations, streamed placements and resized tables" {
     let .Ok(run) = cache_roster() else { assert false; return }
-    for i in 0u64..62u64 { run.state.play.sdk.actors[i].visible = false }
+    for i in 0u64..62u64 { let own = run.state.play.sdk.edit_actor(i); own[0u64].visible = false }
     run.state.play.poses.begin_life(15u64, 9u32)
-    run.state.play.sdk.actors[15u64].generation = 9u32
+    let own = run.state.play.sdk.edit_actor(15u64)
+    own[0u64].generation = 9u32
     run.cache.push(run.cache_point())
-    assert run.cache[0u64].actors is .None
-    assert !run.cache[0u64].opening_layout
-    run.state.play.sdk.actors.truncate(82u64)
+    let list = run.state.play.sdk.actors.edit()
+    list[0u64].truncate(82u64)
     run.state.play.poses.set("other", ActorPose.new(Presentation.default()))
     run.cache.push(run.cache_point())
-    assert run.cache[1u64].actors is .None
-    assert !run.cache[1u64].opening_layout
-    run.state.play.sdk.actors.clear()
+    run.state.play.sdk = SdkStore.new("stage")
     assert run.restore_cached(0u64) is .Ok(_)
-    assert run.state.play.sdk.actors.len() == 96u64
-    assert !run.state.play.sdk.actors[61u64].visible
+    assert run.state.play.sdk.actor_count() == 96u64
+    assert !run.state.play.sdk.actor(61u64).visible
     assert run.state.play.poses.id_of("actor_15") == .Some(ActorId { index: 15u32, generation: 9u32 })
     assert run.state.play.poses.id_of("other") is .None
     assert run.restore_cached(1u64) is .Ok(_)
-    assert run.state.play.sdk.actors.len() == 82u64
+    assert run.state.play.sdk.actor_count() == 82u64
     assert run.state.play.poses.id_of("other") is .Some(_)
 }
 
-test "seek cache retains clocks and sparse extended poses independently of later edits" {
+test "seek cache keeps clocks and poses with all that belongs to them, whatever comes later" {
     let names = Vec.new<str>()
     let rows = Vec.new<Option<ActorPose>>()
     for i in 0u64..96u64 {
         let pose = ActorPose.new(Presentation.default())
         pose.at.translation = [i.to_f32(), -0.0f32, 2.0f32]
-        pose.seconds = i.to_f32() * 0.1f32
         pose.sort_offset = -0.0f32
         pose.visible = i % 7u64 != 0u64
         pose.wetness_direct = .Some(true)
@@ -113,6 +123,10 @@ test "seek cache retains clocks and sparse extended poses independently of later
     }
     let arc = Arcade.bare(Physics.default(), Terrain.default(), -10.0f32, SdkStore.new("stage"))
     arc.poses = Poses.of(move names, move rows)
+    for i in 0u32..96u32 {
+        let who = ActorId { index: i, generation: 1u32 }
+        assert arc.poses.edit_clock(who, |mut _: ActorPose, mut seconds: f32| -> () { seconds = i.to_f32() * 0.1f32 })
+    }
     let .Ok(run) = Run.new(SimState.new(move arc, 1u32, 600u32, 0u8), StillModule.new(), "seek") else { assert false; return }
     run.state.play.poses.begin_tick()
     for row in 0u32..88u32 {
@@ -121,81 +135,85 @@ test "seek cache retains clocks and sparse extended poses independently of later
     }
     assert run.state.play.poses.show(ActorId { index: 19u32, generation: 1u32 }, false, "run")
     run.state.play.poses.finish_tick()
-    let before = run.state.play.poses.clone_poses()
-    let point = run.cache_point()
-    assert point.state.play.poses.now.is_empty()
-    let .Some(packed) = point.poses else { assert false; return }
-    assert packed.rows.len() == 93u64 && packed.extras.len() == 3u64
-    assert point.state.play.poses.saved_count() == 0u64
-    assert point.previous is .Some(saved) && saved.len() == before.saved_count()
-    run.cache.push(point.clone_point())
+    let before = run.state.play.poses.clone()
+    run.cache.push(run.cache_point())
+    for i in 0u32..36u32 {
+        assert run.state.play.poses.edit(ActorId { index: i, generation: 1u32 }, { mut pose: ActorPose => pose.set_animation(.Some(Animation {})) })
+    }
+    run.cache.push(run.cache_point())
     for _ in 0u64..2u64 {
         run.state.play.poses = Poses.new()
         assert run.restore_cached(0u64) is .Ok(_)
-        let actual = run.state.play.poses
+        let actual = run.state.play.poses.clone()
         for j in 0u64..96u64 {
-            assert actual.now[j].looks_like(before.now[j])
-            assert actual.old_rows[j] == before.old_rows[j]
+            let .Some(now) = actual.val_at_view(j) else { assert false; return }
+            let .Some(expected) = before.val_at_view(j) else { assert false; return }
             let .Some(was) = before.before_at(j) else { assert false; return }
             let .Some(restored) = actual.before_at(j) else { assert false; return }
-            assert restored.looks_like(was)
-            assert restored.at.translation[1u64].to_bits() == was.at.translation[1u64].to_bits()
-            assert actual.now[j].seconds.to_bits() == before.now[j].seconds.to_bits()
-            assert actual.now[j].sort_offset.to_bits() == (-0.0f32).to_bits()
-            assert actual.now[j].at.translation[1u64].to_bits() == before.now[j].at.translation[1u64].to_bits()
-            assert restored.at.translation[1u64].to_bits() == (-0.0f32).to_bits()
-            assert actual.now[j].layer_blend_offset is .Some(x) && x.to_bits() == (-0.0f32).to_bits()
+            assert now.looks_like(expected) && restored.looks_like(was)
+            assert (actual.saved_before_at(j) is .Some(_)) == (before.saved_before_at(j) is .Some(_))
+            assert actual.seconds_at(j).to_bits() == before.seconds_at(j).to_bits()
             assert actual.seconds_before(j).to_bits() == before.seconds_before(j).to_bits()
+            assert now.sort_offset.to_bits() == (-0.0f32).to_bits()
+            assert restored.at.translation[1u64].to_bits() == (-0.0f32).to_bits()
+            assert now.layer_blend_offset is .Some(x) && x.to_bits() == (-0.0f32).to_bits()
         }
+        assert run.restore_cached(1u64) is .Ok(_)
+        assert run.state.play.poses.get_view("actor_100") is .Some(p) && p.animation is .Some(_)
     }
-    for i in 0u64..36u64 { run.state.play.poses.now[i].set_animation(.Some(Animation {})) }
-    let dense = run.cache_point()
-    assert dense.poses is .None && dense.state.play.poses.now.len() == 96u64
 }
 
-test "seek cache reuses opening solids only across identical definitions" {
+test "a cached point shares the bodies with the run until either changes" {
     let w = world_to_change()
     let arc = Arcade.bare(move w, Terrain.flat(-10.0f32), -100.0f32, SdkStore.new("main"))
     let .Ok(run) = Run.new(SimState.new(move arc, 1u32, 600u32, 0u8), StillModule.new(), "seek") else { assert false; return }
     let (_, at) = run.state.play.physics.find_body("crate")
     assert run.state.play.physics.apply("crate", .Impulse { v: [1.0f32, 0.0f32, 0.5f32] }) is .Ok(_)
-    run.state.play.physics.entries[at].prev_pose = .Some(([0.0f32, 1.0f32, -0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+    let start = run.state.play.physics.entries[at].edit()
+    start[0u64].prev_pose = .Some(([0.0f32, 1.0f32, -0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
     let before = run.state.play.physics.snapshot_json()
     let point = run.cache_point()
-    assert point.state.play.physics.entries.is_empty()
-    assert point.state.play.physics.motion_rows.len() == run.initial.play.physics.entries.len()
+    for i in 0u64..run.state.play.physics.entries.len() {
+        assert point.state.play.physics.entries[i].shares(run.state.play.physics.entries[i])
+        assert point.state.play.physics.entries[i].view().built.shares(run.initial.play.physics.entries[i].view().built)
+    }
     run.cache.push(point.clone_point())
-    // No definition journal runs on a direct tool edit.
-    run.state.play.physics.entries[at].body.friction = 0.91f32
+    // A tool edits a body directly, outside the methods of the physics.
+    let own = run.state.play.physics.entries[at].edit()
+    let body = own[0u64].body.edit()
+    body[0u64].friction = 0.91f32
     let edited = run.cache_point()
-    assert edited.state.play.physics.motion_rows.is_empty()
-    assert edited.state.play.physics.entries[at].body.friction == 0.91f32
+    assert !edited.state.play.physics.entries[at].shares(run.cache[0u64].state.play.physics.entries[at])
+    assert edited.state.play.physics.entries[at].view().body.view().friction == 0.91f32
     run.cache.push(move edited)
     assert run.state.play.physics.remove_many(["crate"]) is .Ok(_)
     let missing = run.cache_point()
-    assert missing.state.play.physics.motion_rows.is_empty()
+    assert missing.state.play.physics.find_body_present("crate") is .None
     for _ in 0u32..2u32 {
         assert run.restore_cached(0u64) is .Ok(_)
         assert run.state.play.physics.snapshot_json() == before
-        assert run.state.play.physics.entries[at].prev_pose is .Some((p, _)) && p[2u64].to_bits() == (-0.0f32).to_bits()
+        assert run.state.play.physics.entries[at].view().prev_pose is .Some((p, _)) && p[2u64].to_bits() == (-0.0f32).to_bits()
         assert run.restore_cached(1u64) is .Ok(_)
-        assert run.state.play.physics.entries[at].body.friction == 0.91f32
+        assert run.state.play.physics.entries[at].view().body.view().friction == 0.91f32
     }
 }
 
 test "player visible SDK order is independent of scene, pool, and binding storage order" {
     let .Ok(run) = cache_roster() else { assert false; return }
     run.state.play.sdk.version = 1u32
-    run.state.play.sdk.actors[3u64].bindings.push(BehaviorBinding {
+    let own = run.state.play.sdk.edit_actor(3u64)
+    own[0u64].bindings.push(BehaviorBinding {
         name: "early", module: "test", state_json: "{\"lit\":true}", initial_state_json: "{}", params_json: "{}"
     })
     let seen = run.seen()
     let digest = run.digest()
-    run.state.play.sdk.actors[3u64].bindings.swap(0u64, 1u64)
+    let again = run.state.play.sdk.edit_actor(3u64)
+    again[0u64].bindings.swap(0u64, 1u64)
     assert run.seen() == seen && run.digest() == digest
     // This also exercises a directory whose actor numbers no longer agree.
-    run.state.play.sdk.actors.swap(1u64, 3u64)
-    run.state.play.sdk.actors.swap(9u64, 10u64)
+    let list = run.state.play.sdk.actors.edit()
+    list[0u64].swap(1u64, 3u64)
+    list[0u64].swap(9u64, 10u64)
     assert run.seen() == seen && run.digest() == digest
     run.state.play.sdk.schedule_timer("actor_3", "early", "on", 120u32, 0u32, "{}")
     assert run.seen() == seen && run.digest() != digest

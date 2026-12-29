@@ -25,7 +25,7 @@ pub struct ManagedRun<M> {
 }
 
 pub struct RunnerHost<M> {
-    pub runs: pe_codec.SortedMap<ManagedRun<M>>
+    pub runs: pe_codec.Registry<ManagedRun<M>>
     /// What `run.snapshot` kept, the oldest first
     pub snapshots: Vec<KeptRun<M>>
     pub next_id: u64
@@ -34,16 +34,16 @@ pub struct RunnerHost<M> {
     /// Optional zero-plugin-dep headless 14-plugin `WorldPluginHooks` (registered by `targets/pe`).
     pub world_hooks: Option<WorldPluginHooks>
     /// Persistent loaded native `pe_script.GameLibrary` sessions keyed by `run_id` (closed on stop/session close).
-    pub compiled: pe_codec.SortedMap<EngineCompiledSession>
+    pub compiled: pe_codec.Registry<EngineCompiledSession>
 }
 
 pub fn RunnerHost.new<M: world.GameplayModule>() -> RunnerHost<M> {
     RunnerHost {
-        runs: pe_codec.SortedMap.new<ManagedRun<M>>()
+        runs: pe_codec.Registry.new<ManagedRun<M>>()
         snapshots: Vec.new<KeptRun<M>>()
         next_id: 1u64
         world_hooks: .None
-        compiled: pe_codec.SortedMap.new<EngineCompiledSession>()
+        compiled: pe_codec.Registry.new<EngineCompiledSession>()
     }
 }
 
@@ -113,17 +113,12 @@ fn RunnerHost.close_plugin_handle<M: world.GameplayModule>(host: RunnerHost<M>, 
 
 /// Closes all live boxed `PluginSet` handles currently held by runs and snapshots in `host`.
 pub fn RunnerHost.close_all_plugin_handles<M: world.GameplayModule>(mut host: RunnerHost<M>) {
-    let hooks = host.world_hooks
-    let keys = host.runs.keys_cloned()
-    for i in 0u64..keys.len() {
-        if host.runs.index_of(keys[i]) is .Some(idx) {
-            let _ = host.runs.with_val_mut_arg(idx, hooks, |mut mr: ManagedRun<M>, move hk: Option<WorldPluginHooks>| -> () {
-                if mr.plugin_handle != 0u64 {
-                    if hk is .Some(h) { h.call_close_session(mr.plugin_handle) }
-                    mr.plugin_handle = 0u64
-                }
-            })
-        }
+    let hooks = host.world_hooks.clone()
+    for i in 0u64..host.runs.len() {
+        let handle = host.runs.val(i).plugin_handle
+        if handle == 0u64 { continue }
+        host.runs.vals[i].plugin_handle = 0u64
+        if hooks is .Some(h) { h.call_close_session(handle) }
     }
     for i in 0u64..host.snapshots.len() {
         if host.snapshots[i].plugin_handle != 0u64 {
@@ -274,12 +269,8 @@ pub fn RunnerHost.run_sweep<M: world.GameplayModule + std.Storable>(
         return .Err(EngineFault.new("unknown_run", "base run '${base_run_id}' is unavailable"))
     }
 
-    let hooks = host.world_hooks
-    let runs = std.mem.replace(mut host.runs, pe_codec.SortedMap.new<ManagedRun<M>>())
-    let (keys, vals) = move runs.into_parts()
-    let report = run_sweep_on(mut vals[idx], base_run_id, specs, hooks)
-    host.runs = pe_codec.SortedMap.from_sorted(move keys, move vals)
-    report
+    let hooks = host.world_hooks.clone()
+    run_sweep_on(mut host.runs.vals[idx], base_run_id, specs, hooks)
 }
 
 priv fn run_sweep_on<M: world.GameplayModule + std.Storable>(
@@ -298,7 +289,7 @@ priv fn run_sweep_on<M: world.GameplayModule + std.Storable>(
         let res_outcome = match sp.seed_override {
             .Some(new_seed) => {
                 // The same start with another seed
-                let st = mr.run.initial.clone_state()
+                let st = mr.run.initial.clone()
                 st.seed = new_seed
                 st.play.external_native_states_json = ""
                 let vr = match world.Run.new(move st, mr.run.initial_module.clone_module(), "sweep:${sp.name}") {
@@ -434,8 +425,8 @@ fn hydrate_project_sdk(proj: world.Project, mut play: world.Arcade) {
                         }
                         .None => values[ci].clone()
                     }
-                    play.sdk.editing_actor(ai)
-                    let _ = play.sdk.actors[ai].components.insert(move cname, std.json.encode<std.json.Value>(merged))
+                    let own = play.sdk.edit_actor(ai)
+                    let _ = own[0u64].components.insert(move cname, std.json.encode<std.json.Value>(merged))
                     has_activity = true
                 }
             }
@@ -467,11 +458,12 @@ fn hydrate_project_sdk(proj: world.Project, mut play: world.Arcade) {
                     }
                     let init_state = std.json.encode<std.json.Value>(state_val)
                     let exists = false
-                    for ei in 0u64..play.sdk.actors[ai].bindings.len() {
-                        if play.sdk.actors[ai].bindings[ei].name == bname { exists = true; break }
+                    for ei in 0u64..play.sdk.actor(ai).bindings.len() {
+                        if play.sdk.actor(ai).bindings[ei].name == bname { exists = true; break }
                     }
                     if !exists {
-                        play.sdk.actors[ai].bindings.push(world.BehaviorBinding {
+                        let own = play.sdk.edit_actor(ai)
+                        own[0u64].bindings.push(world.BehaviorBinding {
                             name: bname.clone()
                             module: move mod_name
                             params_json: move params_json
@@ -526,8 +518,8 @@ priv fn behavior_default_state_json(bdef: std.json.Value) -> str {
 /// Whether `run` has any active hydrated SDK behavior bindings.
 fn run_has_active_behaviors<M: world.GameplayModule, P: world.PluginSet>(run: world.Run<M, P>) -> bool {
     if run.template is .None { return false }
-    for ai in 0u64..run.state.play.sdk.actors.len() {
-        if run.state.play.sdk.actors[ai].active && !run.state.play.sdk.actors[ai].bindings.is_empty() {
+    for ai in 0u64..run.state.play.sdk.actor_count() {
+        if run.state.play.sdk.actor(ai).active && !run.state.play.sdk.actor(ai).bindings.is_empty() {
             return true
         }
     }
@@ -547,7 +539,7 @@ fn step_venom_run_one<P: world.PluginSet + std.Storable>(mut run: world.Run<worl
         return run.step()
     }
     let next_tick = run.state.tick + 1u32
-    let saved_play = run.state.play.clone_arcade()
+    let saved_play = run.state.play.clone()
     let saved_mod = run.module.snapshot_state_json()
     if step_project_behaviors(proj, next_tick, mut run.state.play) is .Err(why) {
         run.state.play = move saved_play
@@ -622,7 +614,7 @@ priv fn step_compiled_venom_guest<P: world.PluginSet + std.Storable>(
 ) -> Result<(), str> {
     let next_tick = run.state.tick + 1u32
     let cmds = run.inputs.at_tick(next_tick)
-    let saved_play = run.state.play.clone_arcade()
+    let saved_play = run.state.play.clone()
     let saved_mod = run.module.snapshot_state_json()
     let cur_save = take_play_internal_state(mut run.state.play, WORLD_PLUGIN_COMPILED_KEY)
     if cur_save.is_empty() {
@@ -649,7 +641,6 @@ priv fn step_compiled_venom_guest<P: world.PluginSet + std.Storable>(
     let world_state_json = saved_mod.clone()
     let next_save = cur_save.clone()
     if !run.state.play.runtime.frozen("scripts") {
-        let spare = world.PluginSet.copy_without_tables(run.plugins)
         match sess.step_tick<P>(
             cur_save,
             next_tick,
@@ -657,7 +648,6 @@ priv fn step_compiled_venom_guest<P: world.PluginSet + std.Storable>(
             run.state.seed,
             mut run.state.play,
             mut run.plugins,
-            move spare,
             mut prepared.events,
             mut finish_out,
         ) {
@@ -911,7 +901,6 @@ pub fn EngineCompiledSession.step_tick<P: world.PluginSet + std.Storable>(
     seed: u32,
     mut play: world.Arcade,
     mut plugins: P,
-    move spare: P,
     mut events: Vec<world.SimEvent>,
     mut finish_out: Option<world.MatchEnd>,
 ) -> Result<(str, str), str> {
@@ -931,7 +920,7 @@ pub fn EngineCompiledSession.step_tick<P: world.PluginSet + std.Storable>(
         play.fill_script_seen_full(mut s.script_run, tick, seat, mut s.seen)
         let bridge = world.ArcadeScriptWorld {
             arcade: std.mem.replace(mut play, world.Arcade.bare(world.Physics.default(), world.Terrain.default(), -1000.0f32, world.SdkStore.new("")))
-            plugins: std.mem.replace(mut plugins, move spare)
+            plugins: std.mem.replace(mut plugins, world.PluginSet.placeholder(plugins))
             walk: world.WalkGround.none()
             tick
             seed
@@ -954,7 +943,7 @@ pub fn EngineCompiledSession.step_tick<P: world.PluginSet + std.Storable>(
     play.fill_script_seen_full(mut s.script_run, tick, seat, mut s.seen)
     let bridge = world.ArcadeScriptWorld {
         arcade: std.mem.replace(mut play, world.Arcade.bare(world.Physics.default(), world.Terrain.default(), -1000.0f32, world.SdkStore.new("")))
-        plugins: std.mem.replace(mut plugins, move spare)
+        plugins: std.mem.replace(mut plugins, world.PluginSet.placeholder(plugins))
         walk: world.WalkGround.none()
         tick
         seed
@@ -1076,8 +1065,8 @@ fn run_has_active_scripts_with_hooks<M: world.GameplayModule>(
     if run.state.play.has_walkers() {
         return true
     }
-    for ai in 0u64..run.state.play.sdk.actors.len() {
-        if run.state.play.sdk.actors[ai].active && !run.state.play.sdk.actors[ai].bindings.is_empty() {
+    for ai in 0u64..run.state.play.sdk.actor_count() {
+        if run.state.play.sdk.actor(ai).active && !run.state.play.sdk.actor(ai).bindings.is_empty() {
             return true
         }
     }
@@ -1209,7 +1198,7 @@ priv fn make_hook_arcade(
     weather: world.TickWeather,
 ) -> world.Arcade {
     let a = world.Arcade.bare(physics.clone_physics(), terrain.clone_terrain(), water_y, world.SdkStore.new("main"))
-    a.poses = poses.clone_poses()
+    a.poses = poses.clone()
     a.weather = weather
     a
 }
@@ -1217,7 +1206,6 @@ priv fn make_hook_arcade(
 impl world.PluginServices for HookedPluginSet {}
 
 impl world.PluginSet for HookedPluginSet {
-    fn tracks_actor_writes(_s: HookedPluginSet) -> bool { true }
     fn require_npc_plan(s: HookedPluginSet) -> bool { s.has_internal_dispatch }
 
     fn start(like: HookedPluginSet, _project: world.Project, _seed: u32, _terrain: world.Terrain) -> Result<HookedPluginSet, Vec<world.Issue>> {
@@ -1447,7 +1435,6 @@ priv struct EngineStepModule {
 }
 
 impl world.GameplayModule for EngineStepModule {
-    fn tracks_actor_writes(_s: EngineStepModule) -> bool { true }
     fn abi_tag(m: EngineStepModule) -> world.ScriptAbiTag {
         world.GameplayModule.abi_tag(m.inner)
     }
@@ -1604,7 +1591,7 @@ fn step_project_run_one_impl<M: world.GameplayModule + std.Storable>(
     let next_tick = run.state.tick + 1u32
     let cmds = run.inputs.at_tick(next_tick)
 
-    let saved_play = run.state.play.clone_arcade()
+    let saved_play = run.state.play.clone()
     let saved_mod = run.module.snapshot_state_json()
     let saved_tick = run.state.tick
     let saved_orders = run.state.orders
@@ -1868,8 +1855,8 @@ fn step_project_run_one_impl<M: world.GameplayModule + std.Storable>(
             )
         }
         let has_beh = false
-        for ai in 0u64..run.state.play.sdk.actors.len() {
-            if run.state.play.sdk.actors[ai].active && !run.state.play.sdk.actors[ai].bindings.is_empty() {
+        for ai in 0u64..run.state.play.sdk.actor_count() {
+            if run.state.play.sdk.actor(ai).active && !run.state.play.sdk.actor(ai).bindings.is_empty() {
                 has_beh = true
                 break
             }
@@ -2127,12 +2114,12 @@ priv fn step_project_behaviors(proj: world.Project, tick: u32, mut play: world.A
             }
         }
     }
-    let na = play.sdk.actors.len()
+    let na = play.sdk.actor_count()
     for ai in 0u64..na {
-        if !play.sdk.actors[ai].active { continue }
-        let nb = play.sdk.actors[ai].bindings.len()
+        if !play.sdk.actor(ai).active { continue }
+        let nb = play.sdk.actor(ai).bindings.len()
         for bi in 0u64..nb {
-            let mod_name = play.sdk.actors[ai].bindings[bi].module.clone()
+            let mod_name = play.sdk.actor(ai).bindings[bi].module.clone()
             let script_id = beh_scripts.get_cloned(mod_name) ?? mod_name.clone()
             if proj.scripts.get_view(script_id) is .Some(src_view) {
                 let src = src_view.to_owned()
@@ -2203,12 +2190,12 @@ priv fn step_pe_frame_on_tick(
     }
     let structs = beh_parse_structs(cleaned)
 
-    let raw_params = std.json.Value.parse(play.sdk.actors[ai].bindings[bi].params_json) catch { _ => empty_object() }
+    let raw_params = std.json.Value.parse(play.sdk.actor(ai).bindings[bi].params_json) catch { _ => empty_object() }
     let params = match structs.get_view("Params") {
         .Some(def_p) => beh_merge_objects(def_p.to_owned(), raw_params)
         .None => move raw_params
     }
-    let raw_state = std.json.Value.parse(play.sdk.actors[ai].bindings[bi].state_json) catch { _ => empty_object() }
+    let raw_state = std.json.Value.parse(play.sdk.actor(ai).bindings[bi].state_json) catch { _ => empty_object() }
     let state = match structs.get_view("State") {
         .Some(def_s) => beh_merge_objects(def_s.to_owned(), raw_state)
         .None => move raw_state
@@ -2218,8 +2205,8 @@ priv fn step_pe_frame_on_tick(
         own_var
         frame_var
         actor_idx: ai
-        actor_id: play.sdk.actors[ai].id.clone()
-        binding_name: play.sdk.actors[ai].bindings[bi].name.clone()
+        actor_id: play.sdk.actor(ai).id.clone()
+        binding_name: play.sdk.actor(ai).bindings[bi].name.clone()
         tick
         state: move state
         params: move params
@@ -2230,8 +2217,8 @@ priv fn step_pe_frame_on_tick(
         steps: 0u64
     }
     beh_exec_block(body, proj, mut env, mut play, 0u32)?
-    play.sdk.editing_actor(ai)
-    play.sdk.actors[ai].bindings[bi].state_json = std.json.encode<std.json.Value>(env.state)
+    let own = play.sdk.edit_actor(ai)
+    own[0u64].bindings[bi].state_json = std.json.encode<std.json.Value>(env.state)
     .Ok(())
 }
 
@@ -3563,7 +3550,7 @@ priv fn beh_call_frame_method(
     if method == "valid" {
         let ok = if args.len() >= 1u64 {
             match beh_resolve_target_idx(args[0u64], env, play) {
-                .Some(ti) => play.sdk.actors[ti].active
+                .Some(ti) => play.sdk.actor(ti).active
                 .None => false
             }
         } else { false }
@@ -3571,7 +3558,7 @@ priv fn beh_call_frame_method(
     }
     if method == "pose" && args.len() >= 1u64 {
         if beh_resolve_target_idx(args[0u64], env, play) is .Some(ti) {
-            let a = play.sdk.actors[ti]
+            let a = play.sdk.actor(ti)
             let po = empty_object()
             set_member(mut po, "translation", numbers_value([a.translation[0u64], a.translation[1u64], a.translation[2u64]]))
             set_member(mut po, "rotation", numbers_value([a.rotation[0u64], a.rotation[1u64], a.rotation[2u64], a.rotation[3u64]]))
@@ -3582,7 +3569,7 @@ priv fn beh_call_frame_method(
     }
     if method == "translation" && args.len() >= 1u64 {
         if beh_resolve_target_idx(args[0u64], env, play) is .Some(ti) {
-            let t = play.sdk.actors[ti].translation
+            let t = play.sdk.actor(ti).translation
             return .Ok(numbers_value([t[0u64], t[1u64], t[2u64]]))
         }
         return .Ok(std.json.Value.Null)
@@ -3590,7 +3577,7 @@ priv fn beh_call_frame_method(
     if method == "has" && args.len() >= 2u64 {
         let comp = args[1u64].as_str() ?? ""
         let ok = match beh_resolve_target_idx(args[0u64], env, play) {
-            .Some(ti) => play.sdk.actors[ti].components.contains(comp)
+            .Some(ti) => play.sdk.actor(ti).components.contains(comp)
             .None => false
         }
         return .Ok(std.json.Value.Bool { value: ok })
@@ -3598,7 +3585,7 @@ priv fn beh_call_frame_method(
     if method == "read" && args.len() >= 2u64 {
         let comp = args[1u64].as_str() ?? ""
         let .Some(ti) = beh_resolve_target_idx(args[0u64], env, play) else { return .Ok(std.json.Value.Null) }
-        if play.sdk.actors[ti].components.get_view(comp) is .Some(raw) {
+        if play.sdk.actor(ti).components.get_view(comp) is .Some(raw) {
             let parsed = std.json.Value.parse(raw.to_owned()) catch { _ => return .Ok(std.json.Value.Null) }
             if !type_arg.is_empty() {
                 if env.structs.get_view(type_arg) is .Some(def_s) {
@@ -3608,7 +3595,7 @@ priv fn beh_call_frame_method(
             return .Ok(move parsed)
         }
         if comp == "Emitter" {
-            let tid = play.sdk.actors[ti].id
+            let tid = play.sdk.actor(ti).id
             if play.poses.get_view(tid) is .Some(ep) && ep.emitter is .Some(em_b) {
                 let em = em_b.view()
                 let eo = empty_object()
@@ -3651,8 +3638,8 @@ priv fn beh_call_frame_method(
             if val.get_view("scale") is .Some(sv) { if beh_as_f32_3(sv.to_owned()) is .Some(v3) { ch.scale = .Some(v3) } }
             play.wish_actor(ti, move ch)?
         } else if !comp.is_empty() {
-            play.sdk.editing_actor(ti)
-            let _ = play.sdk.actors[ti].components.insert(comp, std.json.encode<std.json.Value>(val))
+            let own = play.sdk.edit_actor(ti)
+            let _ = own[0u64].components.insert(comp, std.json.encode<std.json.Value>(val))
         }
         return .Ok(std.json.Value.Null)
     }
@@ -3724,17 +3711,17 @@ priv fn beh_call_frame_method(
         let topic = args[0u64].as_str() ?? ""
         if !topic.is_empty() {
             let data_json = std.json.encode<std.json.Value>(args[1u64])
-            let from_gen = play.sdk.actors[env.actor_idx].generation
-            for ti in 0u64..play.sdk.actors.len() {
-                if !play.sdk.actors[ti].active { continue }
-                for bi in 0u64..play.sdk.actors[ti].bindings.len() {
-                    let tmod = play.sdk.actors[ti].bindings[bi].module
+            let from_gen = play.sdk.actor(env.actor_idx).generation
+            for ti in 0u64..play.sdk.actor_count() {
+                if !play.sdk.actor(ti).active { continue }
+                for bi in 0u64..play.sdk.actor(ti).bindings.len() {
+                    let tmod = play.sdk.actor(ti).bindings[bi].module
                     if env.beh_subscribe.get_view(tmod) is .Some(subs) && subs.contains(topic) {
                         play.sdk.inbox.push(world.SdkMessage {
                             from_actor: env.actor_id.clone()
                             from_gen
-                            to_actor: play.sdk.actors[ti].id.clone()
-                            to_binding: play.sdk.actors[ti].bindings[bi].name.clone()
+                            to_actor: play.sdk.actor(ti).id.clone()
+                            to_binding: play.sdk.actor(ti).bindings[bi].name.clone()
                             name: topic.clone()
                             data_json: data_json.clone()
                         })
@@ -3905,7 +3892,7 @@ fn seek_project_run_live<M: world.GameplayModule + std.Storable>(
             // non-serialized tables (e.g. `pe_walk.MeshKeeper`) match tick `target_tick` bit-for-bit.
             if hooks is .Some(h) { h.call_close_session(plugin_handle) }
             plugin_handle = 0u64
-            run.state = run.initial.clone_state()
+            run.state = run.initial.clone()
             run.module.reset_from(run.initial_module)
             run.events.clear()
             run.events.push(world.SimEvent.new(0u32, "match.started", ""))
@@ -3933,7 +3920,7 @@ fn seek_project_run_live<M: world.GameplayModule + std.Storable>(
                     run.restore_cached(ci)?
                 }
                 .None => {
-                    run.state = run.initial.clone_state()
+                    run.state = run.initial.clone()
                     run.module.reset_from(run.initial_module)
                     run.events.clear()
                     run.events.push(world.SimEvent.new(0u32, "match.started", ""))

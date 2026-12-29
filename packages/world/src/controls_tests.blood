@@ -114,7 +114,7 @@ test "the names of the first game follow the others" {
     assert c.move_x == 1.0f32 && c.move_y == -0.5f32 && c.record && c.pressed_record
     c.begin_tick()
     assert c.record && !c.pressed_record && !c.released_record
-    let copy = c.clone_controls()
+    let copy = c.clone()
     assert c.apply("{}") is .Ok(_)
     assert c.move_x == 0.0f32 && !c.record && c.released_record
     // The copy keeps its own
@@ -271,8 +271,8 @@ test "compact seat controls preserve independent holds, edges and numeric order"
     c.begin_tick()
     assert c.apply(r#"{"v":2,"seats":{"0":{"aim":-1},"10":{"aim":0.75},"2":{"aim":0.125}}}"#) is .Ok(_)
     assert c.axis("aim") == 0.75f32
-    assert c.seat_axis(0u8, "aim") == -1.0f32
-    assert c.seat_axis(2u8, "aim") == 0.125f32
+    assert c.seat_axis(0u32, "aim") == -1.0f32
+    assert c.seat_axis(2u32, "aim") == 0.125f32
     let rows = c.script_rows(0u32)
     assert rows.len() == 3u64
     assert rows[0u64].seat == 0u32 && rows[1u64].seat == 2u32 && rows[2u64].seat == 10u32
@@ -280,7 +280,7 @@ test "compact seat controls preserve independent holds, edges and numeric order"
     let out = JsonBuf.with_capacity(128u64)
     c.push_state(mut out)
     assert out.into_str() == r#""controls":{"aim":750},"seatControls":{"0":{"aim":-1000},"2":{"aim":125},"10":{"aim":750}}"#
-    let next = c.clone_controls()
+    let next = c.clone()
     next.begin_tick()
     assert next.apply(r#"{"v":2,"seats":{"10":{"aim":0.75}}}"#) is .Ok(_)
     let changed = next.script_rows(0u32)
@@ -288,8 +288,8 @@ test "compact seat controls preserve independent holds, edges and numeric order"
     assert (changed[0u64].flags & pe.CONTROL_RELEASED) != 0u32
     assert (changed[1u64].flags & pe.CONTROL_RELEASED) != 0u32
     assert changed[2u64].flags == pe.CONTROL_HELD
-    assert next.seat_axis(0u8, "aim") == 0.0f32
-    assert c.seat_axis(0u8, "aim") == -1.0f32
+    assert next.seat_axis(0u32, "aim") == 0.0f32
+    assert c.seat_axis(0u32, "aim") == -1.0f32
     next.begin_tick()
     assert next.script_rows(0u32).len() == 1u64
 }
@@ -298,7 +298,7 @@ test "compact seat controls reject mixed, oversized and malformed inputs before 
     let c = ControlsState.default()
     assert c.apply(r#"{"v":2,"seats":{"1":{"turn":0.5}}}"#) is .Ok(_)
     for invalid in [
-        r#"{"v":2}"#, r#"{"v":2,"seats":[]}"#, r#"{"v":2,"seats":{"254":{}}}"#,
+        r#"{"v":2}"#, r#"{"v":2,"seats":[]}"#, r#"{"v":2,"seats":{"1024":{}}}"#,
         r#"{"v":2,"seats":{"-1":{}}}"#, r#"{"v":2,"seats":{"0":{"params":1}}}"#,
         r#"{"v":2,"seats":{"0":{"axis":-1.1}}}"#, r#"{"v":2,"seats":{},"aim":0.1}"#,
     ] { assert c.apply(invalid) is .Err(_) }
@@ -308,5 +308,29 @@ test "compact seat controls reject mixed, oversized and malformed inputs before 
         fields.push("\"a${i}\":1")
     }
     assert c.apply("{\"v\":2,\"seats\":{\"1\":{${fields}}}}") is .Err(_)
-    assert c.seat_axis(1u8, "turn") == 0.5f32
+    assert c.seat_axis(1u32, "turn") == 0.5f32
+}
+
+test "compact seat controls take a full room, in the order of the seats, and share them with the tick before" {
+    let c = ControlsState.default()
+    let seats = ""
+    for i in 0u64..NET_MAX_COMPACT_SEATS {
+        // The record names them backwards. Each has more axes than an average of two.
+        let seat = NET_MAX_COMPACT_SEATS - 1u64 - i
+        if i != 0u64 { seats.push(",") }
+        seats.push("\"${seat}\":{\"moveX\":0.5,\"moveY\":-1,\"fire\":1}")
+    }
+    assert c.apply("{\"v\":2,\"seats\":{${seats}}}") is .Ok(_)
+    assert c.seat_axis(1023u32, "moveX") == 0.5f32 && c.seat_axis(0u32, "fire") == 1.0f32
+    assert c.seat_axes.len() == 1024u64
+    for i in 0u64..1024u64 { assert c.seat_axes.at(i).seat.to_u64() == i }
+
+    c.begin_tick()
+    assert c.previous_seats.shares(c.seat_axes)
+    let rows = c.script_rows(0u32)
+    assert rows.len() >= 3u64 * 1024u64 && rows[0u64].seat == 0u32 && rows[rows.len() - 1u64].seat == 1023u32
+    // One seat lets go. The state before the tick stays as it was.
+    assert c.apply(r#"{"v":2,"seats":{"1023":{"moveX":0.25}}}"#) is .Ok(_)
+    assert c.seat_axis(1023u32, "moveX") == 0.25f32 && c.seat_axis(5u32, "fire") == 0.0f32
+    assert c.previous_seats.len() == 1024u64 && c.script_rows(0u32).len() >= 3u64 * 1024u64
 }

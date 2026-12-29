@@ -123,18 +123,6 @@ pub fn UiPluginState.default() -> UiPluginState {
     }
 }
 
-pub fn UiPluginState.clone_state(s: UiPluginState) -> UiPluginState {
-    UiPluginState {
-        tick: s.tick
-        seed: s.seed
-        revision: s.revision
-        has_ui: s.has_ui
-        active_screen: s.active_screen.clone()
-        source_digest: s.source_digest.clone()
-        update_count: s.update_count
-    }
-}
-
 /// Builds initial deterministic state from a project view, plugin config JSON, and seed.
 @deterministic
 pub fn UiPluginState.from_init(project: UiProjectView, config_json: str, seed: u32) -> UiPluginState fails { pe_plugin.PluginError } {
@@ -413,26 +401,6 @@ pub struct UiTimelineEntry {
     pub commands: Vec<UiCommand>
 }
 
-pub fn UiTimelineEntry.clone_entry(e: UiTimelineEntry) -> UiTimelineEntry {
-    let cs = if e.commands.is_empty() {
-        Vec.new<UiCommand>()
-    } else {
-        let out = Vec.with_capacity<UiCommand>(e.commands.len())
-        for i in 0u64..e.commands.len() { out.push(e.commands[i].clone_cmd()) }
-        move out
-    }
-    UiTimelineEntry {
-        index: e.index
-        time_ms: e.time_ms
-        source: e.source.clone()
-        event_type: e.event_type.clone()
-        digest: e.digest.clone()
-        focus: e.focus.clone()
-        consumed: e.consumed
-        commands: move cs
-    }
-}
-
 pub fn UiTimelineEntry.to_json(e: UiTimelineEntry) -> std.json.Value {
     let o = std.json.object()
     o.push("index", interface.j_u64(e.index))
@@ -453,20 +421,18 @@ pub fn UiTimelineEntry.to_json(e: UiTimelineEntry) -> std.json.Value {
 /// and GPU quad + glyph atlas generation (`Atlas`).
 pub struct UiReplaySession {
     pub sim: UiPluginState
-    pub pkg: interface.Package
-    pub tree: interface.Tree
+    pub pkg: std.Cow<interface.Package>
+    pub tree: std.Cow<interface.Tree>
     pub router: interface.Router
-    pub atlas: interface.Atlas
+    pub atlas: std.Cow<interface.Atlas>
     pub viewport: interface.Viewport
-    pub roots: Vec<interface.Piece>
+    pub roots: std.Cow<Vec<interface.Piece>>
     pub commands: Vec<UiCommand>
     pub timeline: Vec<UiTimelineEntry>
     pub time_ms: f32
     pub projection: Option<[f32; 16]>
     pub tree_stamp: u64 = 0u64
-    pub tables_omitted: bool = false
     pub has_animated_css: bool = false
-    pub saved_motions: pe_codec.SortedMap<interface.Motion> = pe_codec.SortedMap.new<interface.Motion>()
 }
 
 priv fn sheet_has_animated_css(sheet: interface.Sheet) -> bool {
@@ -480,143 +446,24 @@ priv fn sheet_has_animated_css(sheet: interface.Sheet) -> bool {
     false
 }
 
-priv fn clone_active_ui_motions(m: pe_codec.SortedMap<interface.Motion>, now: f32) -> pe_codec.SortedMap<interface.Motion> {
-    if m.is_empty() { return pe_codec.SortedMap.new<interface.Motion>() }
-    let ks = Vec.new<str>()
-    let vs = Vec.new<interface.Motion>()
-    for i in 0u64..m.len() {
-        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(mv) {
-            if !mv.settled(now) {
-                ks.push(k.to_owned())
-                vs.push(mv.clone_m())
-            }
-        }
-    }
-    if ks.is_empty() { return pe_codec.SortedMap.new<interface.Motion>() }
-    pe_codec.SortedMap.from_sorted(move ks, move vs)
-}
-
-priv fn clone_ui_commands(xs: [UiCommand]) -> Vec<UiCommand> {
-    if xs.is_empty() { return Vec.new<UiCommand>() }
-    let out = Vec.with_capacity<UiCommand>(xs.len())
-    for i in 0u64..xs.len() { out.push(xs[i].clone_cmd()) }
-    out
-}
-
-priv fn clone_ui_timeline(xs: [UiTimelineEntry]) -> Vec<UiTimelineEntry> {
-    if xs.is_empty() { return Vec.new<UiTimelineEntry>() }
-    let out = Vec.with_capacity<UiTimelineEntry>(xs.len())
-    for i in 0u64..xs.len() { out.push(xs[i].clone_entry()) }
-    out
-}
-
-priv fn clone_ui_roots(xs: [interface.Piece]) -> Vec<interface.Piece> {
-    if xs.is_empty() { return Vec.new<interface.Piece>() }
-    let out = Vec.with_capacity<interface.Piece>(xs.len())
-    for i in 0u64..xs.len() { out.push(xs[i].clone_piece()) }
-    out
-}
-
-priv fn clone_ui_motions(m: pe_codec.SortedMap<interface.Motion>) -> pe_codec.SortedMap<interface.Motion> {
-    if m.is_empty() { return pe_codec.SortedMap.new<interface.Motion>() }
-    let ks = m.keys_cloned()
-    let vs = Vec.with_capacity<interface.Motion>(m.len())
-    for i in 0u64..m.len() { vs.push(m.val(i).clone_m()) }
-    pe_codec.SortedMap.from_sorted(move ks, move vs)
-}
-
-/// Complete independent structural clone of `UiReplaySession` (zero JSON/CSS/JSX re-parsing,
-/// zero `rebuild_session_for`, zero layout/atlas recomputation).
-pub fn UiReplaySession.clone_session(s: UiReplaySession) -> UiReplaySession {
-    UiReplaySession {
-        sim: s.sim.clone_state()
-        pkg: s.pkg.clone()
-        tree: s.tree.clone()
-        router: s.router.clone_r()
-        atlas: s.atlas.clone()
-        viewport: s.viewport.clone_vp()
-        roots: clone_ui_roots(s.roots.view_of())
-        commands: clone_ui_commands(s.commands.view_of())
-        timeline: clone_ui_timeline(s.timeline.view_of())
-        time_ms: s.time_ms
-        projection: s.projection
-        tree_stamp: s.tree_stamp
-        tables_omitted: s.tables_omitted
-        has_animated_css: s.has_animated_css
-        saved_motions: clone_ui_motions(s.saved_motions)
-    }
-}
-
-/// Lightweight per-tick copy of `UiReplaySession` omitting static compiled `pkg`, `roots`,
-/// and derived `tree`/`atlas` tables so `receive_tables` transfers them in O(1) via swap.
-pub fn UiReplaySession.copy_for_step(s: UiReplaySession) -> UiReplaySession {
-    let motions = if !s.has_animated_css {
-        pe_codec.SortedMap.new<interface.Motion>()
-    } else if s.tables_omitted {
-        clone_ui_motions(s.saved_motions)
-    } else {
-        clone_active_ui_motions(s.tree.motions, s.time_ms)
-    }
-    UiReplaySession {
-        sim: s.sim.clone_state()
-        pkg: interface.Package.empty()
-        tree: interface.Tree.empty()
-        router: s.router.clone_r()
-        atlas: interface.Atlas.empty()
-        viewport: s.viewport.clone_vp()
-        roots: Vec.new<interface.Piece>()
-        commands: clone_ui_commands(s.commands.view_of())
-        timeline: clone_ui_timeline(s.timeline.view_of())
-        time_ms: s.time_ms
-        projection: s.projection
-        tree_stamp: s.tree_stamp
-        tables_omitted: true
-        has_animated_css: s.has_animated_css
-        saved_motions: move motions
-    }
-}
-
-/// Transfers compiled `pkg`, `roots`, `tree`, and `atlas` in O(1) via `std.mem.swap`.
-/// On rollback or checkpoint rewind (detected via `tree_stamp` mismatch), re-resolves `tree`
-/// and `atlas` from the already-compiled `pkg` and `roots` with zero JSON/CSS/JSX re-parsing.
-pub fn UiReplaySession.receive_tables(mut dst: UiReplaySession, mut src: UiReplaySession) {
-    if dst.tables_omitted && !src.tables_omitted {
-        if src.has_animated_css && !src.tree.motions.is_empty() && src.saved_motions.is_empty() {
-            src.saved_motions = clone_active_ui_motions(src.tree.motions, src.time_ms)
-        }
-        std.mem.swap(mut dst.pkg, mut src.pkg)
-        std.mem.swap(mut dst.roots, mut src.roots)
-        std.mem.swap(mut dst.tree, mut src.tree)
-        std.mem.swap(mut dst.atlas, mut src.atlas)
-        dst.tables_omitted = false
-        src.tables_omitted = true
-        if dst.tree_stamp != src.tree_stamp {
-            dst.tree.motions = clone_ui_motions(dst.saved_motions)
-            let saved_stamp = dst.tree_stamp
-            let _ = dst.update(dst.time_ms) catch { _ => "" }
-            dst.tree_stamp = saved_stamp
-        }
-    }
-}
-
 pub fn UiReplaySession.new(
     move sim: UiPluginState,
     move pkg: interface.Package,
     move roots: Vec<interface.Piece>,
     view: interface.Viewport,
 ) -> UiReplaySession fails { pe_plugin.PluginError } {
-    let animated = sheet_has_animated_css(pkg.sheet)
+    let animated = sheet_has_animated_css(pkg.sheet.view())
     let atlas = interface.Atlas.from_package(pkg) catch {
         e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message() }
     }
     UiReplaySession {
         sim: move sim
-        pkg: move pkg
-        tree: interface.Tree.empty()
+        pkg: std.Cow.new(move pkg)
+        tree: std.Cow.new(interface.Tree.empty())
         router: interface.Router.default()
-        atlas: move atlas
+        atlas: std.Cow.new(move atlas)
         viewport: view.clone_vp()
-        roots: move roots
+        roots: std.Cow.new(move roots)
         commands: Vec.new<UiCommand>()
         timeline: Vec.new<UiTimelineEntry>()
         time_ms: 0.0f32
@@ -630,9 +477,11 @@ pub fn UiReplaySession.new(
 pub fn UiReplaySession.update(mut s: UiReplaySession, time_ms: f32) -> str fails { pe_plugin.PluginError } {
     s.time_ms = time_ms
     let strings = interface.Fields.new()
-    s.tree.resolve(
-        mut s.pkg,
-        s.roots.view_of(),
+    let tree = s.tree.edit()
+    let pkg = s.pkg.edit()
+    tree[0u64].resolve(
+        mut pkg[0u64],
+        s.roots.view().view_of(),
         s.router.input,
         strings,
         s.viewport,
@@ -642,8 +491,9 @@ pub fn UiReplaySession.update(mut s: UiReplaySession, time_ms: f32) -> str fails
     ) catch {
         e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message() }
     }
-    s.router.reconcile(s.tree)
-    s.atlas.prepare_tree(s.pkg, s.tree, .None, .All) catch {
+    s.router.reconcile(s.tree.view())
+    let atlas = s.atlas.edit()
+    atlas[0u64].prepare_tree(s.pkg.view(), s.tree.view(), .None, .All) catch {
         e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message() }
     }
     s.tree_stamp += 1u64
@@ -715,8 +565,8 @@ pub fn UiReplaySession.dispatch_event(mut s: UiReplaySession, event: std.json.Va
         }
         consumed = false
     } else {
-        let hot = s.pkg.config.hot_keys.clone_map()
-        consumed = s.router.route(s.tree, event, hot) catch {
+        let hot = s.pkg.view().config.hot_keys.clone_map()
+        consumed = s.router.route(s.tree.view(), event, hot) catch {
             e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message() }
         }
     }
@@ -764,7 +614,7 @@ pub fn UiReplaySession.dispatch_event(mut s: UiReplaySession, event: std.json.Va
 /// Canonical BLAKE3 digest over GPU draw quads + tail panels (`interface.digest_ui_draws`).
 @deterministic
 pub fn UiReplaySession.draw_digest(s: UiReplaySession) -> str {
-    interface.digest_ui_draws(s.atlas.quads.view_of(), s.atlas.panels.view_of())
+    interface.digest_ui_draws(s.atlas.view().quads.view_of(), s.atlas.view().panels.view_of())
 }
 
 /// Combined canonical BLAKE3 digest of both `UiPluginState` (`PEUI` v1) and GPU draw list.
@@ -773,7 +623,7 @@ pub fn UiReplaySession.combined_digest(s: UiReplaySession) -> str {
     let h = pe_codec.Blake3Hasher.new()
     let snap = pe_plugin.PluginState.snapshot(s.sim)
     h.update(snap.view_of())
-    let draw_bytes = interface.pack_ui_draws_bytes(s.atlas.quads.view_of(), s.atlas.panels.view_of())
+    let draw_bytes = interface.pack_ui_draws_bytes(s.atlas.view().quads.view_of(), s.atlas.view().panels.view_of())
     h.update(draw_bytes.view_of())
     h.update_u64_le(s.timeline.len())
     h.update_u64_le(s.commands.len())
@@ -790,7 +640,7 @@ pub fn build_sample_menu_session(width: f32, height: f32, seed: u32) -> UiReplay
         e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message() }
     }
     let pkg = interface.Package.empty()
-    pkg.sheet = move sheet
+    pkg.sheet = std.Cow.new(move sheet)
     pkg.refresh_digest()
 
     let p_begin = std.json.object()

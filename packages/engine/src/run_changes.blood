@@ -63,11 +63,8 @@ fn RunnerHost.change<M: world.GameplayModule + std.Storable>(mut host: RunnerHos
     if op == "run.fork" {
         let fork_tick = tick_of(args, "tick", 0u32)?
         let exp_flag = j_opt_bool(args, "experiment", false)
-        let hooks = host.world_hooks
-        let runs = std.mem.replace(mut host.runs, pe_codec.SortedMap.new<ManagedRun<M>>())
-        let (keys, vals) = move runs.into_parts()
-        let forked = change_fork_run(mut vals[idx], fork_tick, exp_flag, hooks)
-        host.runs = pe_codec.SortedMap.from_sorted(move keys, move vals)
+        let hooks = host.world_hooks.clone()
+        let forked = change_fork_run(mut host.runs.vals[idx], fork_tick, exp_flag, hooks)
         let (new_mr, parent_id) = forked?
         let (_, info) = host.take_in(move new_mr)
         return .Ok(with_members(info, ",\"parent\":\"${parent_id}\""))
@@ -79,11 +76,8 @@ fn RunnerHost.change<M: world.GameplayModule + std.Storable>(mut host: RunnerHos
             return .Err(EngineFault.new("snapshot_limit", "a session keeps at most ${MAX_SNAPSHOTS} snapshots. Let go of one with run.forget"))
         }
         let snap_name = j_opt_str(args, "name") ?? ""
-        let hooks = host.world_hooks
-        let runs = std.mem.replace(mut host.runs, pe_codec.SortedMap.new<ManagedRun<M>>())
-        let (keys, vals) = move runs.into_parts()
-        let kept_pair = change_snapshot_run(mut vals[idx], move snap_name, hooks)
-        host.runs = pe_codec.SortedMap.from_sorted(move keys, move vals)
+        let hooks = host.world_hooks.clone()
+        let kept_pair = change_snapshot_run(mut host.runs.vals[idx], move snap_name, hooks)
         let (kept, more) = kept_pair?
         kept.id = host.mint("snap")
         let out = with_members(kept.row(), more)
@@ -153,58 +147,47 @@ fn RunnerHost.change<M: world.GameplayModule + std.Storable>(mut host: RunnerHos
             .None => "{}"
         }
         let cmd = world.Command.input(cmd_id, tick_of(cmd_src, "tick", 0u32)?, seat.to_u8(), input)
-        return host.runs.with_val_mut_arg(idx, move cmd, |mut mr: ManagedRun<M>, move c: world.Command| -> Result<str, EngineFault> {
-            let at = match mr.run.input(move c) {
-                .Ok(tick) => tick
-                .Err(why) => return .Err(EngineFault.new("sim_error", why))
-            }
-            mr.version += 1u32
-            .Ok(with_members(mr.info(), ",\"scheduledTick\":${at},\"scheduled\":${at}"))
-        })
+        return change_input(mut host.runs.vals[idx], move cmd)
     }
     if op == "run.step" {
         let ticks = tick_of(args, "ticks", 1u32)?
         if ticks == 0u32 || ticks > MAX_PLAY_TICKS { return .Err(EngineFault.new("invalid_request", "ticks needs a whole number from 1 to ${MAX_PLAY_TICKS}")) }
-        let hooks = host.world_hooks
+        let hooks = host.world_hooks.clone()
         let cached_vec = Vec.new<EngineCompiledSession>()
         if host.compiled.remove(id) is .Some(s) {
             cached_vec.push(move s)
         }
-        let runs = std.mem.replace(mut host.runs, pe_codec.SortedMap.new<ManagedRun<M>>())
-        let (keys, vals) = move runs.into_parts()
-        let res = change_step_run(mut vals[idx], ticks, hooks, mut cached_vec)
-        host.runs = pe_codec.SortedMap.from_sorted(move keys, move vals)
-        if !cached_vec.is_empty() {
-            if (try cached_vec.pop()) is .Ok(s) {
-                let _ = host.compiled.insert(id, move s)
-            }
-        }
+        let res = change_step_run(mut host.runs.vals[idx], ticks, hooks, mut cached_vec)
+        if (try cached_vec.pop()) is .Ok(s) { let _ = host.compiled.insert(id, move s) }
         return res
     }
     if op == "run.seek" {
         let target = tick_of(args, "tick", 0u32)?
-        let hooks = host.world_hooks
+        let hooks = host.world_hooks.clone()
         let cached_vec = Vec.new<EngineCompiledSession>()
         if host.compiled.remove(id) is .Some(s) {
             cached_vec.push(move s)
         }
-        let runs = std.mem.replace(mut host.runs, pe_codec.SortedMap.new<ManagedRun<M>>())
-        let (keys, vals) = move runs.into_parts()
-        let res = change_seek_run(mut vals[idx], target, hooks, mut cached_vec)
-        host.runs = pe_codec.SortedMap.from_sorted(move keys, move vals)
-        if !cached_vec.is_empty() {
-            if (try cached_vec.pop()) is .Ok(s) {
-                let _ = host.compiled.insert(id, move s)
-            }
-        }
+        let res = change_seek_run(mut host.runs.vals[idx], target, hooks, mut cached_vec)
+        if (try cached_vec.pop()) is .Ok(s) { let _ = host.compiled.insert(id, move s) }
         return res
     }
     .Ok(host.runs.val(idx).info())
 }
 
+priv fn change_input<M: world.GameplayModule + std.Storable>(mut mr: ManagedRun<M>, move cmd: world.Command) -> Result<str, EngineFault> {
+    match mr.run.input(move cmd) {
+        .Ok(at) => {
+            mr.version += 1u32
+            .Ok(with_members(mr.info(), ",\"scheduledTick\":${at},\"scheduled\":${at}"))
+        }
+        .Err(why) => .Err(EngineFault.new("sim_error", why))
+    }
+}
+
 priv fn change_fork_run<M: world.GameplayModule + std.Storable>(
     mut mr: ManagedRun<M>, ft: u32, ef: bool, hk: Option<WorldPluginHooks>,
-) -> Result<(ManagedRun<M>, str), EngineFault> {
+) -> Result<(ManagedRun<M>, str), EngineFault> from {} {
     let cvec = Vec.new<EngineCompiledSession>()
     let (run, child_handle) = match fork_project_run_live(mut mr.run, ft, hk, mr.plugin_handle, mut cvec) {
         .Ok(pair) => move pair
@@ -225,7 +208,7 @@ priv fn change_fork_run<M: world.GameplayModule + std.Storable>(
 
 priv fn change_snapshot_run<M: world.GameplayModule + std.Storable>(
     mut mr: ManagedRun<M>, move nm: str, hk: Option<WorldPluginHooks>,
-) -> Result<(KeptRun<M>, str), EngineFault> {
+) -> Result<(KeptRun<M>, str), EngineFault> from {} {
     let run = match mr.run.twin() {
         .Ok(r) => move r
         .Err(why) => return .Err(EngineFault.new("sim_error", why))

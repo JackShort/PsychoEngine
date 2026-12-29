@@ -403,28 +403,30 @@ pub fn VenomScriptModule.migrate_from(
 ) -> Result<(), str> {
     if m.version < previous.version { return .Err("state schema version regression") }
     m.state_json = migrate_state(m.script_source, m.state_schema, "world.state", previous.state_json, previous.version)?
-    for i in 0u64..sdk.actors.len() {
-        if !sdk.actors[i].active { continue }
-        let id = sdk.actors[i].id.clone()
-        for key in sdk.actors[i].components.keys_cloned() {
+    for i in 0u64..sdk.actor_count() {
+        if !sdk.actor(i).active { continue }
+        let id = sdk.actor(i).id.clone()
+        for key in sdk.actor(i).components.keys_cloned() {
             let .Some(schema) = m.component_schemas.get_view(key) else {
                 if previous.component_schemas.contains(key) { return .Err("${id}.${key}: removed component") }
                 continue
             }
-            let next = migration_value(schema, "${id}.${key}", sdk.actors[i].components.get_cloned(key) ?? "null")?
-            let _ = sdk.actors[i].components.insert(key.clone(), move next)
+            let next = migration_value(schema, "${id}.${key}", sdk.actor(i).components.get_cloned(key) ?? "null")?
+            let own = sdk.edit_actor(i)
+            let _ = own[0u64].components.insert(key.clone(), move next)
         }
-        for j in 0u64..sdk.actors[i].bindings.len() {
-            let name = sdk.actors[i].bindings[j].module.clone()
-            let owner = "${id}/${sdk.actors[i].bindings[j].name}"
+        for j in 0u64..sdk.actor(i).bindings.len() {
+            let name = sdk.actor(i).bindings[j].module.clone()
+            let owner = "${id}/${sdk.actor(i).bindings[j].name}"
             let prior = 1u32
             for def in previous.behaviors { if def.name == name { prior = def.version; break } }
             let found = false
             for def in m.behaviors {
                 if def.name != name { continue }
                 if def.version < prior { return .Err("${owner}: version regression") }
-                let state = sdk.actors[i].bindings[j].state_json.clone()
-                sdk.actors[i].bindings[j].state_json = migrate_state(def.source, def.state_schema, owner, state, prior)?
+                let state = sdk.actor(i).bindings[j].state_json.clone()
+                let own = sdk.edit_actor(i)
+                own[0u64].bindings[j].state_json = migrate_state(def.source, def.state_schema, owner, state, prior)?
                 found = true
                 break
             }

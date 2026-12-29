@@ -507,18 +507,21 @@ test "Recording-only programs publish actor state and lifecycle without serializ
     let .Ok(module) = CompiledProgramModule.start(project, move guest, [], 9u32) else { assert false; return }
     defer { module.close() }
     let .Some(ai) = arc.actor_index("sled") else { assert false; return }
-    assert arc.sdk.actors[ai].bindings.len() == 1u64 && module.run.store.instances.len() == 1u64
-    arc.sdk.actors[ai].bindings[0u64].state_json = "null"
+    assert arc.sdk.actor(ai).bindings.len() == 1u64 && module.run.store.instances.len() == 1u64
+    let own = arc.sdk.edit_actor(ai)
+    own[0u64].bindings[0u64].state_json = "null"
     module.run.store.instances[0u64] = InstanceRow { version: 3u32, started: true, active: true, enabled: true }
-    let staged = arc.stage_tick(true)
-    let .Ok((root, report)) = module.run.state_and_save_for_play(mut staged) else { assert false; return }
+    let kept = arc.before_tick()
+    let .Ok((root, report)) = module.run.state_and_save_for_play(mut arc) else { assert false; return }
     assert root == "{}" && report == r#"{"state":{},"streams":{}}"#
-    let b = staged.sdk.actors[ai].bindings[0u64]
+    let b = arc.sdk.actor(ai).bindings[0u64].clone()
     assert b.state_json == "{}" && b.version == 3u32 && b.started && b.active && b.enabled
-    assert staged.sdk.undo.rows.len() == 1u64
-    arc.reject_tick(mut staged)
-    assert arc.sdk.actors[ai].bindings[0u64].state_json == "null"
-    assert !arc.sdk.actors[ai].bindings[0u64].started
+    for i in 0u64..arc.sdk.actor_count() {
+        assert arc.sdk.actors.view()[i].shares(kept.sdk.actors.view()[i]) == (i != ai)
+    }
+    arc = move kept
+    assert arc.sdk.actor(ai).bindings[0u64].state_json == "null"
+    assert !arc.sdk.actor(ai).bindings[0u64].started
 }
 
 priv fn arcade_motion_program_project() -> Project needs { std.test.Asserts } {
@@ -572,7 +575,7 @@ test "arcade_executes_pe_play_scripts_with_all_outputs_and_atomic_rollback" {
     assert LocomotionRequest.from_json_value(invalid_motion) is .Err(_)
     std.test.assert_eq("ui json", run.arcade.ui_json, "{\"score\":42}")
     std.test.assert_eq("weather wind", run.arcade.weather.wind, 5.5f32)
-    std.test.assert_eq("decals count", run.arcade.runtime.decals.len(), 1u64)
+    std.test.assert_eq("decals count", run.arcade.runtime.decals.view().len(), 1u64)
     std.test.assert_eq("rumble count", run.arcade.runtime.rumble.len(), 1u64)
     // Delayed sound (sample 2400 -> tick 3) MUST NOT have fired on tick 1!
     std.test.assert_eq("delayed queued", run.arcade.runtime.sound_rt.delayed.len(), 1u64)
@@ -757,7 +760,7 @@ test "controls_presentation_fallback_rebindings_and_rich_inputs" {
     assert cs.apply(r##"{"moveX":0.5,"subtick":{"moveX":0.25},"voters":[0,1],"params":{"fov":1.2},"triggers":["ping"],"xr":{"head":{"position":[0,1.7,0],"orientation":[0,0,0,1]}},"seats":{"1":{"jump":1}}}"##) is .Err(_)
     assert cs.apply(r##"{"v":2,"subtick":{"moveX":0.25},"voters":[0,1],"params":{"fov":1.2},"triggers":["ping"],"xr":{"head":{"position":[0,1.7,0],"orientation":[0,0,0,1]}},"seats":{"0":{"moveX":0.5},"1":{"jump":1}}}"##) is .Ok(_)
     std.test.assert_eq("seat 0 moveX", cs.axis("moveX"), 0.5f32)
-    std.test.assert_eq("seat 1 jump", cs.seat_axis(1u8, "jump"), 1.0f32)
+    std.test.assert_eq("seat 1 jump", cs.seat_axis(1u32, "jump"), 1.0f32)
     assert cs.xr_json is .Some(_)
     assert cs.input_triggers.len() == 1u64 && cs.input_triggers[0u64] == "ping"
     assert cs.input_params.contains("fov")

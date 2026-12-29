@@ -8,7 +8,7 @@ const BODY_UNIT_SCALE: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
 /// accumulate rounding error. A mass edit made at another size sets a new density there.
 @derive(Eq)
 struct ScaleBasis {
-    shape: Shape
+    shape: std.Cow<Shape>
     scale: [f32; 3]
     mass: ScaleMass
 }
@@ -27,13 +27,13 @@ fn ScaleMass.of(b: Body, at: [f32; 3]) -> ScaleMass {
 }
 
 fn BodyEntry.rebase_scaled_mass(mut e: BodyEntry) {
-    let .Some(boxed) = e.scale_basis.take() else { return }
-    let owned = move boxed
-    let basis = owned.view_of_mut()
-    let scale = basis[0u64].scale
+    let .Some(saved) = e.scale_basis.take() else { return }
+    let shared = move saved
+    let scale = shared.view().scale
     if scale == BODY_UNIT_SCALE { return }
-    basis[0u64].mass = ScaleMass.of(e.body, scale)
-    e.scale_basis = .Some(move owned)
+    let basis = shared.edit()
+    basis[0u64].mass = ScaleMass.of(e.body.view(), scale)
+    e.scale_basis = .Some(move shared)
 }
 
 @deterministic
@@ -143,25 +143,25 @@ fn ScaleMass.apply_to(source: ScaleMass, mut b: Body, scale: [f32; 3]) {
 priv fn BodyEntry.resized_body(e: BodyEntry, scale: [f32; 3]) -> Result<Body, str> {
     let (shape, mass) = if e.scale_basis is .Some(saved) {
         let basis = saved.view()
-        (basis.shape.stretched(scale)?, basis.mass)
+        (basis.shape.view().stretched(scale)?, basis.mass)
     } else {
-        (e.body.shape.stretched(scale)?, ScaleMass.of(e.body, BODY_UNIT_SCALE))
+        (e.body.view().shape.stretched(scale)?, ScaleMass.of(e.body.view(), BODY_UNIT_SCALE))
     }
-    let next = e.body.with_shape(move shape)
+    let next = e.body.view().with_shape(move shape)
     mass.apply_to(mut next, scale)
     .Ok(move next)
 }
 
-priv fn BodyEntry.save_scale(mut e: BodyEntry, move old: Body, scale: [f32; 3]) {
-    if e.scale_basis.take() is .Some(boxed) {
-        let owned = move boxed
-        let basis = owned.view_of_mut()
+priv fn BodyEntry.save_scale(mut e: BodyEntry, old: Body, scale: [f32; 3]) {
+    if e.scale_basis.take() is .Some(saved) {
+        let shared = move saved
+        let basis = shared.edit()
         if scale == BODY_UNIT_SCALE && basis[0u64].mass.at == BODY_UNIT_SCALE { return }
         basis[0u64].scale = scale
-        e.scale_basis = .Some(move owned)
+        e.scale_basis = .Some(move shared)
     } else {
         let mass = ScaleMass.of(old, BODY_UNIT_SCALE)
-        e.scale_basis = .Some(std.Box.new(ScaleBasis { shape: move old.shape, scale, mass }))
+        e.scale_basis = .Some(std.Cow.new(ScaleBasis { shape: std.Cow.new(old.shape.clone()), scale, mass }))
     }
 }
 
@@ -172,15 +172,15 @@ fn BodyEntry.body_scale(e: BodyEntry) -> [f32; 3] {
 
 pub fn Physics.body_scale(w: Physics, id: str) -> Option<[f32; 3]> {
     let (found, i) = w.find_body(id)
-    if found { .Some(w.entries[i].body_scale()) } else { .None }
+    if found { .Some(w.entries[i].view().body_scale()) } else { .None }
 }
 
 /// All validation precedes the first write, including the new motion at the centre
 /// of mass. The caller touches the changed body to wake it and invalidate spatial data.
 fn Physics.resize_body(mut w: Physics, idx: u64, scale: [f32; 3]) -> Result<bool, str> {
     if !valid_body_scale(scale) { return .Err("bodyScale requires three factors between 0.0001 and 1000") }
-    if scale == w.entries[idx].body_scale() { return .Ok(false) }
-    let next = w.entries[idx].resized_body(scale)?
+    if scale == w.entries[idx].view().body_scale() { return .Ok(false) }
+    let next = w.entries[idx].view().resized_body(scale)?
     let built = next.shape.build()?
     next.check_around()?
     next.check_solids(built)?
@@ -189,21 +189,20 @@ fn Physics.resize_body(mut w: Physics, idx: u64, scale: [f32; 3]) -> Result<bool
         built = Built.of_body(next)
     }
     let (moments, principal) = next.mass_frame(built)
-    let (velocity, spin, torque) = w.entries[idx].motion_for_mass(next, moments, principal, .Velocity, w.config.plane)?
-    w.editing_bodies()
-    let old = std.mem.replace(mut w.entries[idx].body, move next)
-    w.entries[idx].save_scale(move old, scale)
-    w.entries[idx].built = move built
-    w.entries[idx].hull_predecessor = .None
-    w.entries[idx].moments = moments
-    w.entries[idx].principal = principal
-    w.entries[idx].pose.velocity = velocity
-    w.entries[idx].pose.angular_velocity = spin
-    w.entries[idx].torque = torque
-    w.entries[idx].pose.grounded = false
-    w.entries[idx].pose.support = .None
-    w.entries[idx].pose.movement = .None
-    w.entries[idx].pose.wheels.clear()
+    let (velocity, spin, torque) = w.entries[idx].view().motion_for_mass(next, moments, principal, .Velocity, w.config.plane)?
+    let own = w.entries[idx].edit()
+    let old = std.mem.replace(mut own[0u64].body, std.Cow.new(move next))
+    own[0u64].save_scale(old.view(), scale)
+    own[0u64].built = std.Cow.new(move built)
+    own[0u64].moments = moments
+    own[0u64].principal = principal
+    own[0u64].pose.velocity = velocity
+    own[0u64].pose.angular_velocity = spin
+    own[0u64].torque = torque
+    own[0u64].pose.grounded = false
+    own[0u64].pose.support = .None
+    own[0u64].pose.movement = .None
+    own[0u64].pose.wheels.clear()
     w.resized(idx)
     .Ok(true)
 }
@@ -214,7 +213,7 @@ fn ScaleBasis.push_basis(source: ScaleBasis, mut jb: JsonBuf) {
     jb.push_raw(",\"bodyScale\":{\"scale\":")
     jb.push_f32_3(source.scale)
     jb.push_raw(",\"shape\":")
-    push_shape_json(mut jb, source.shape)
+    push_shape_json(mut jb, source.shape.view())
     jb.push_raw(",\"massAt\":")
     jb.push_f32_3(source.mass.at)
     jb.push_raw(",\"mass\":")
@@ -233,7 +232,7 @@ fn ScaleBasis.push_basis(source: ScaleBasis, mut jb: JsonBuf) {
 }
 
 /// Refuse checkpoints that would substitute another shape or mass on the next edit.
-fn read_scale_basis(move f: Fields, body: Body, mut issues: Vec<Issue>) -> Option<std.Box<ScaleBasis>> {
+fn read_scale_basis(move f: Fields, body: Body, mut issues: Vec<Issue>) -> Option<std.Cow<ScaleBasis>> {
     let before = issues.len()
     f.needs(["scale", "shape", "massAt", "mass", "centerOfMass"])
     let scale = f.triple("scale", BODY_UNIT_SCALE)
@@ -270,5 +269,5 @@ fn read_scale_basis(move f: Fields, body: Body, mut issues: Vec<Issue>) -> Optio
     f.end([], mut issues)
     if issues.len() > before { return .None }
     let .Some(source) = move shape else { return .None }
-    .Some(std.Box.new(ScaleBasis { shape: move source, scale, mass }))
+    .Some(std.Cow.new(ScaleBasis { shape: std.Cow.new(move source), scale, mass }))
 }

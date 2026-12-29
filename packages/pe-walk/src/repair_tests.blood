@@ -4,8 +4,8 @@ namespace pe_walk
 
 /// The column of a span and its rank there, which do not depend on the numbers of the spans
 fn rank(l: NavLayer, id: u32) -> str {
-    let c = l.spans[id.to_u64()].column
-    let at = for i in 0u64..l.columns[c].len() { if l.columns[c][i] == id { break i } } else { 99u64 }
+    let c = l.spans.at(id.to_u64()).column
+    let at = for i in 0u64..l.columns.at(c).len() { if l.columns.at(c)[i] == id { break i } } else { 99u64 }
     "${c}.${at}"
 }
 
@@ -19,12 +19,12 @@ fn told(m: NavMesh) -> Vec<str> {
         let .Some(name) = m.layers.key_at(p) else { continue }
         let .Some(l) = m.layers.val_at_view(p) else { continue }
         for c in 0u64..l.columns.len() {
-            for id in l.columns[c] {
-                let s = l.spans[id.to_u64()]
+            for id in l.columns.at(c) {
+                let s = l.spans.at(id.to_u64())
                 let edges: Vec<str> = []
                 for e in s.edges {
                     let link = "-"
-                    if e.link is .Some(k) && l.links[k.to_u64()] is .Resolved { pair } {
+                    if e.link is .Some(k) && l.links.at(k.to_u64()) is .Resolved { pair } {
                         link = "${l.link_at(m.config, k).kind.tag()} ${rank(l, pair[0u64])} ${rank(l, pair[1u64])}"
                     }
                     let sides = match e.sides { .Some(x) => "${rank(l, x[0u64])} ${rank(l, x[1u64])}", .None => "-" }
@@ -38,8 +38,8 @@ fn told(m: NavMesh) -> Vec<str> {
         }
         let live = 0u64
         for i in 0u64..l.links.len() {
-            let pair = match l.links[i] { .Resolved { pair } => "${rank(l, pair[0u64])} ${rank(l, pair[1u64])}", .Failed { reason } => reason.clone() }
-            if i < authored { rows.push("${name} link ${i} ${pair}") } else if l.links[i] is .Resolved { .. } { live += 1u64 }
+            let pair = match l.links.at(i) { .Resolved { pair } => "${rank(l, pair[0u64])} ${rank(l, pair[1u64])}", .Failed { reason } => reason.clone() }
+            if i < authored { rows.push("${name} link ${i} ${pair}") } else if l.links.at(i) is .Resolved { .. } { live += 1u64 }
         }
         let areas = l.compute_merge()
         rows.push("${name} polygons ${areas.polygons.len()} portals ${areas.portals.len()} generated ${live}")
@@ -89,33 +89,33 @@ test "a repaired mesh equals a fresh bake" {
     let c = WalkConfig.from_json_value(std.json.decode<std.json.Value>("{\"bounds\":[-6,-4,6,4],\"rebakePerTick\":9,\"profiles\":{\"walk\":{\"traversal\":{\"dropHeight\":2,\"climbHeight\":2,\"jumpDistance\":2}},\"wide\":{\"radius\":0.45}},\"links\":[{\"id\":\"door\",\"kind\":\"door\",\"body\":\"gate\",\"from\":[-3.75,0,0.25],\"to\":[-2.25,0,0.25],\"bidirectional\":false},{\"id\":\"hop\",\"kind\":\"jump\",\"from\":[-5.25,0,-3.25],\"to\":[-5.25,0,3.25]}]}")?)?
     let bake = NavMesh.bake(c, t, -2.0f32, p)?
     assert bake.layer_view("walk")?.stats.traversals > 20u64
-    let k = MeshKeeper.new(bake.clone_mesh())
+    let k = MeshKeeper.new(bake.clone())
     let tick = 0u32
     // Nothing moved
     k.step(t, p, still(t), 1u32)?
-    assert k.mesh.revision == bake.revision && k.mesh.version == 0u64 && !k.repair.busy()
+    assert k.mesh().revision == bake.revision && k.mesh().version == 0u64 && !k.repair.busy()
     // The pier slides and turns
     p.apply("pier", .Teleport { translation: [1.3f32, 1.0f32, -0.4f32], rotation: turned(0.5f32) })?
     let most = settle(mut k, t, p, mut tick)?
     assert most >= 1u64 && most <= 9u64
-    assert differs(k.mesh, NavMesh.bake(c, t, -2.0f32, p)?) == ""
-    assert k.mesh.revision != bake.revision && k.mesh.version == k.repair.epoch.to_u64()
+    assert differs(k.mesh(), NavMesh.bake(c, t, -2.0f32, p)?) == ""
+    assert k.mesh().revision != bake.revision && k.mesh().version == k.repair.epoch.to_u64()
     // The deck goes across the room with the climbs and drops at its edge
     p.apply("deck", .Teleport { translation: [-1.0f32, 0.6f32, 2.2f32], rotation: UNIT_QUAT })?
     let _ = settle(mut k, t, p, mut tick)?
-    assert differs(k.mesh, NavMesh.bake(c, t, -2.0f32, p)?) == ""
+    assert differs(k.mesh(), NavMesh.bake(c, t, -2.0f32, p)?) == ""
     // The pier goes, and comes back
     for enabled in [false, true] {
         p.apply("pier", .Enabled { enabled })?
         let _ = settle(mut k, t, p, mut tick)?
-        assert differs(k.mesh, NavMesh.bake(c, t, -2.0f32, p)?) == ""
-        assert k.mesh.fixed.contains("pier") == enabled && k.mesh.fixed.contains("deck") && k.mesh.fixed.len() == (if enabled { 3u64 } else { 2u64 })
+        assert differs(k.mesh(), NavMesh.bake(c, t, -2.0f32, p)?) == ""
+        assert k.mesh().fixed.contains("pier") == enabled && k.mesh().fixed.contains("deck") && k.mesh().fixed.len() == (if enabled { 3u64 } else { 2u64 })
     }
     // All is where it was baked
     p.apply("pier", .Teleport { translation: [0.0f32, 1.0f32, 0.0f32], rotation: UNIT_QUAT })?
     p.apply("deck", .Teleport { translation: [3.5f32, 0.6f32, -2.0f32], rotation: UNIT_QUAT })?
     let _ = settle(mut k, t, p, mut tick)?
-    assert differs(k.mesh, bake) == "" && k.repair.jobs == 5u32 && k.repair.moved().is_empty()
+    assert differs(k.mesh(), bake) == "" && k.repair.jobs == 5u32 && k.repair.moved().is_empty()
     // Two changes at once
     p.apply("pier", .Teleport { translation: [2.0f32, 1.0f32, 2.0f32], rotation: turned(1.0f32) })?
     tick += 1u32
@@ -123,9 +123,9 @@ test "a repaired mesh equals a fresh bake" {
     assert k.repair.busy() && k.repair.pending() > 0u64
     p.apply("deck", .Teleport { translation: [-3.5f32, 0.6f32, -2.0f32], rotation: turned(0.3f32) })?
     let _ = settle(mut k, t, p, mut tick)?
-    assert differs(k.mesh, NavMesh.bake(c, t, -2.0f32, p)?) == ""
+    assert differs(k.mesh(), NavMesh.bake(c, t, -2.0f32, p)?) == ""
     // The counts tell of the bake
-    let now = k.mesh.layer_view("walk")?.stats
+    let now = k.mesh().layer_view("walk")?.stats
     let was = bake.layer_view("walk")?.stats
     assert now.samples == was.samples && now.connections == was.connections
 }
@@ -162,7 +162,7 @@ test "a wall that loses a stone is repaired only there" {
     let c = WalkConfig.new([-6.0f32, -14.0f32, 6.0f32, 14.0f32], 0.5f32)
     let k = MeshKeeper.new(NavMesh.bake(c, t, -2.0f32, p)?)
     let across = RouteRequest.from_point("walk", [-3.0f32, 0.0f32, -5.25f32], [3.0f32, 0.0f32, -5.25f32])
-    let long = k.mesh.route(t, p, across, 20000u64)?
+    let long = k.mesh().route(t, p, across, 20000u64)?
     let tick = 0u32
     let before = 0u64
     let gone: Vec<u32> = []
@@ -170,26 +170,26 @@ test "a wall that loses a stone is repaired only there" {
         gone.push(i)
         p.replace_parts("wall", stones(gone), [stone(i)])?
         let _ = settle(mut k, t, p, mut tick)?
-        assert differs(k.mesh, NavMesh.bake(c, t, -2.0f32, p)?) == ""
+        assert differs(k.mesh(), NavMesh.bake(c, t, -2.0f32, p)?) == ""
         let work = k.repair.columns_rebuilt - before
         assert work >= 1u64 && work <= 90u64
         before = k.repair.columns_rebuilt
     }
     // The way leads through the gap now
-    let short = k.mesh.route(t, p, across, 20000u64)?
+    let short = k.mesh().route(t, p, across, 20000u64)?
     assert short.reachable == .Some(true) && short.cost_m is .Some(now) && long.cost_m is .Some(was) && now + 3.0f32 < was
     // Two changes between two looks add up
     p.replace_parts("wall", stones([4u32, 5u32, 17u32, 0u32]), [stone(0u32)])?
     p.replace_parts("wall", stones([5u32, 17u32, 0u32]), [stone(4u32)])?
     let _ = settle(mut k, t, p, mut tick)?
-    assert differs(k.mesh, NavMesh.bake(c, t, -2.0f32, p)?) == ""
+    assert differs(k.mesh(), NavMesh.bake(c, t, -2.0f32, p)?) == ""
     let two = k.repair.columns_rebuilt - before
     assert two >= 90u64 && two <= 180u64
     before = k.repair.columns_rebuilt
     // More changes than are remembered mean the whole wall
     for i in 0u32..6u32 { p.replace_parts("wall", stones([i]), [stone(i), stone(if i == 0u32 { 17u32 } else { i - 1u32 })])? }
     let _ = settle(mut k, t, p, mut tick)?
-    assert differs(k.mesh, NavMesh.bake(c, t, -2.0f32, p)?) == ""
+    assert differs(k.mesh(), NavMesh.bake(c, t, -2.0f32, p)?) == ""
     assert k.repair.columns_rebuilt - before > 200u64
 }
 
@@ -210,7 +210,7 @@ fn divided() -> (NavPhysics, NavMesh, WalkConfig) fails { NavError } {
 fn walked(change: u32, kept: bool) -> (u32, AgentTrack, str) fails { NavError } {
     let (p, m, c) = divided()?
     let t = NavTerrain.flat_dry()
-    let k = MeshKeeper.new(m.clone_mesh())
+    let k = MeshKeeper.new(m.clone())
     let agents = NavAgents.new()
     let goals = pe_codec.SortedMap.new<Goal>()
     let _ = goals.insert("walker", Goal.to_point([4.25f32, 0.0f32, 3.25f32]))
@@ -221,14 +221,14 @@ fn walked(change: u32, kept: bool) -> (u32, AgentTrack, str) fails { NavError } 
         if tick == 30u32 && change == 1u32 { p.apply("wall", .Enabled { enabled: false })? }
         if tick == 30u32 && change == 2u32 { p.apply("shed", .Teleport { translation: [5.6f32, 1.0f32, -3.5f32], rotation: UNIT_QUAT })? }
         if kept { k.step(t, p, still(t), tick)? }
-        let moves = if kept { agents.travel(k.mesh, t, p, tick, goals, LevelFrame.empty(), still(t))? } else { agents.travel(m, t, p, tick, goals, LevelFrame.empty(), still(t))? }
+        let moves = if kept { agents.travel(k.mesh(), t, p, tick, goals, LevelFrame.empty(), still(t))? } else { agents.travel(m, t, p, tick, goals, LevelFrame.empty(), still(t))? }
         let .Some(mv) = moves.get_view("walker") else { fail nav_err("no move") }
         for d in mv.displacement { digest.update_u32_le(std.f32.to_bits(d)) }
         p.apply("walker", .MoveAndSlide { mv: mv.to_owned() })?
         p.step_at(t, -2.0f32, tick)
         if agents.followers.get_view("walker") is .Some(a) && a.track.status == "arrived" { break }
     }
-    let seen = if kept { differs(k.mesh, NavMesh.bake(c, t, -2.0f32, p)?) } else { differs(agents.mesh(m), NavMesh.bake(c, t, -2.0f32, p)?) }
+    let seen = if kept { differs(k.mesh(), NavMesh.bake(c, t, -2.0f32, p)?) } else { differs(agents.mesh(m), NavMesh.bake(c, t, -2.0f32, p)?) }
     if change > 0u32 && seen != "" { fail nav_err(seen) }
     let .Some(a) = agents.followers.get_view("walker") else { fail nav_err("no agent") }
     (tick, a.track.clone_track(), digest.finish_hex())
@@ -289,17 +289,17 @@ test "a wall that breaks in its place opens the way, and closes it when it is wh
     let k = MeshKeeper.new(NavMesh.bake(c, t, -2.0f32, p)?)
     let across = RouteRequest.from_point("walk", [-3.0f32, 0.0f32, 0.0f32], [3.0f32, 0.0f32, 0.0f32])
     let tick = 0u32
-    assert k.mesh.route(t, p, across, 20000u64)?.reachable == .Some(false)
+    assert k.mesh().route(t, p, across, 20000u64)?.reachable == .Some(false)
     p.replace_shape("wall", stones([9u32, 10u32]))?
     let _ = settle(mut k, t, p, mut tick)?
-    assert k.mesh.route(t, p, across, 20000u64)?.reachable == .Some(true)
+    assert k.mesh().route(t, p, across, 20000u64)?.reachable == .Some(true)
     p.apply("wall", .Enabled { enabled: false })?
     let _ = settle(mut k, t, p, mut tick)?
-    assert k.mesh.route(t, p, across, 20000u64)?.reachable == .Some(true) && k.mesh.fixed.is_empty()
+    assert k.mesh().route(t, p, across, 20000u64)?.reachable == .Some(true) && k.mesh().fixed.is_empty()
     p.replace_shape("wall", whole.shape)?
     p.apply("wall", .Enabled { enabled: true })?
     let _ = settle(mut k, t, p, mut tick)?
-    assert k.mesh.route(t, p, across, 20000u64)?.reachable == .Some(false)
+    assert k.mesh().route(t, p, across, 20000u64)?.reachable == .Some(false)
 }
 
 test "a set of numbers gives the lowest first" {
@@ -313,51 +313,27 @@ test "a set of numbers gives the lowest first" {
     assert s.pop() == .Some(3u64)
 }
 
-test "linked navigator notices changed lookup hints and keeps partial mesh repairs" {
+test "a repair leaves the copies of a mesh as they are and copies the columns that it touches" {
     let t = NavTerrain.flat_dry()
     let p = NavPhysics.new()
-    p.insert("wall", NavBody.default_static_box([0.8f32, 1.0f32, 0.8f32]), [0.0f32, 1.0f32, 0.0f32], UNIT_QUAT)?
-    let c = WalkConfig.from_json_value(std.json.decode<std.json.Value>(r#"{"bounds":[-5,-4,5,4],"cell":0.5,"rebakePerTick":1}"#)?)?
-    let k = MeshKeeper.new(NavMesh.bake(c, t, -2.0f32, p)?)
-    assert !k.unchanged_since_step()
-    // First contact establishes known, but leaves the mesh unchanged.
-    k.begin_shadow_step()
+    p.insert("wall", NavBody.default_static_box([0.4f32, 1.0f32, 0.4f32]), [-8.0f32, 1.0f32, -8.0f32], UNIT_QUAT)?
+    let c = WalkConfig.from_json_value(std.json.decode<std.json.Value>(r#"{"bounds":[-10,-10,10,10],"cell":0.5}"#)?)?
+    let bake = NavMesh.bake(c, t, -2.0f32, p)?
+    let k = MeshKeeper.new(bake.clone())
     k.step(t, p, still(t), 1u32)?
-    assert !k.unchanged_since_step() && k.repair.epoch == 0u32
-    k.begin_shadow_step()
+    let before = k.clone()
     k.step(t, p, still(t), 2u32)?
-    assert k.unchanged_since_step()
-    // An unrelated moving body slots in before the wall. The next lookup
-    // needs a different place even though no floor changed.
-    let actor = NavBody.default_static_box([0.1f32, 0.1f32, 0.1f32])
-    actor.kind = .Kinematic
-    p.insert("actor", actor, [-3.0f32, 1.0f32, 0.0f32], UNIT_QUAT)?
-    k.begin_shadow_step()
-    k.step(t, p, still(t), 3u32)?
-    assert !k.unchanged_since_step() && k.repair.epoch == 0u32
-    k.step(t, p, still(t), 3u32)?
-    assert !k.unchanged_since_step()
-    k.begin_shadow_step()
-    k.step(t, p, still(t), 4u32)?
-    assert k.unchanged_since_step()
-    p.apply("wall", .Teleport { translation: [1.5f32, 1.0f32, 0.0f32], rotation: UNIT_QUAT })?
-    k.begin_shadow_step()
-    k.step(t, p, still(t), 5u32)?
-    assert !k.unchanged_since_step() && k.repair.busy()
-    let tick = 5u32
-    for _ in 0u32..1000u32 {
-        if !k.repair.busy() { break }
-        tick += 1u32
-        k.begin_shadow_step()
-        k.step(t, p, still(t), tick)?
-        assert !k.unchanged_since_step()
-    }
-    assert !k.repair.busy() && differs(k.mesh, NavMesh.bake(c, t, -2.0f32, p)?) == ""
-    k.begin_shadow_step()
-    k.step(t, p, still(t), tick + 1u32)?
-    assert k.unchanged_since_step()
-    let fresh = MeshKeeper.new(k.mesh.clone_mesh())
-    assert !fresh.unchanged_since_step()
+    assert k.mesh.shares(before.mesh) && k.repair.bodies.shares(before.repair.bodies)
+    p.apply("wall", .Enabled { enabled: false })?
+    let tick = 2u32
+    let _ = settle(mut k, t, p, mut tick)?
+    assert !k.mesh.shares(before.mesh) && differs(before.mesh(), bake) == ""
+    assert differs(k.mesh(), NavMesh.bake(c, t, -2.0f32, p)?) == ""
+    let now = k.mesh().layer_view("walk")?
+    let old = before.mesh().layer_view("walk")?
+    let shared = 0u64
+    for i in 0u64..old.columns.len() { if now.columns.shares_row(old.columns, i) { shared += 1u64 } }
+    assert shared > 1000u64 && shared < old.columns.len()
 }
 
 /// Builds a canonical sorted `nx x nz` grid of tile coordinates at `ty = 0`.
@@ -400,7 +376,7 @@ test "tiled 4x4 navmesh dynamically rebakes breached wall across seam within reb
 
     let k = MeshKeeper.new(move mesh)
     let across = RouteRequest.from_actor("walk", "seam_walker", [14.25f32, 0.0f32, 8.25f32])
-    let r_blocked = k.mesh.route(t, p, across, 40000u64)?
+    let r_blocked = k.mesh().route(t, p, across, 40000u64)?
     assert r_blocked.reachable == .Some(true)
     let .Some(detour_cost) = r_blocked.cost_m else { assert false; return }
     assert detour_cost > 7.0f32 // Must detour diagonally around the 5m wall across the seam!
@@ -413,7 +389,7 @@ test "tiled 4x4 navmesh dynamically rebakes breached wall across seam within reb
     let tick = 1u32
     k.step(t, p, still(t), tick)?
     assert k.repair.epoch == 0u32 && k.repair.tiles_rebuilt == 0u64 && !k.repair.busy()
-    let _ = agents.travel(k.mesh, t, p, tick, goals, LevelFrame.empty(), still(t))?
+    let _ = agents.travel(k.mesh(), t, p, tick, goals, LevelFrame.empty(), still(t))?
     assert agents.followers.get_view("far_walker") is .Some(fa0) && fa0.track.plans == 1u32
     assert agents.followers.get_view("seam_walker") is .Some(sa0) && sa0.track.plans == 1u32
 
@@ -424,19 +400,19 @@ test "tiled 4x4 navmesh dynamically rebakes breached wall across seam within reb
     k.step(t, p, still(t), tick)?
     assert k.repair.tiles_rebuilt == 1u64
     assert k.repair.busy() && k.repair.pending() == 1u64
-    assert k.repair.epoch == 1u32 && k.mesh.version == 1u64 && k.mesh.revision != init_rev
-    let _ = agents.travel(k.mesh, t, p, tick, goals, LevelFrame.empty(), still(t))?
+    assert k.repair.epoch == 1u32 && k.mesh().version == 1u64 && k.mesh().revision != init_rev
+    let _ = agents.travel(k.mesh(), t, p, tick, goals, LevelFrame.empty(), still(t))?
 
     // Tick 3: 2nd dirty tile rebakes -> repair finishes with ONLY 2 of 16 tiles rebuilt!
     tick += 1u32
     k.step(t, p, still(t), tick)?
     assert !k.repair.busy() && k.repair.pending() == 0u64
     assert k.repair.tiles_rebuilt == 2u64
-    assert k.repair.epoch == 2u32 && k.mesh.version == 2u64 && k.repair.jobs == 1u32
-    let _ = agents.travel(k.mesh, t, p, tick, goals, LevelFrame.empty(), still(t))?
+    assert k.repair.epoch == 2u32 && k.mesh().version == 2u64 && k.repair.jobs == 1u32
+    let _ = agents.travel(k.mesh(), t, p, tick, goals, LevelFrame.empty(), still(t))?
 
     // Route now cuts straight through the breached cross-tile seam!
-    let r_direct = k.mesh.route(t, p, across, 40000u64)?
+    let r_direct = k.mesh().route(t, p, across, 40000u64)?
     assert r_direct.reachable == .Some(true)
     let .Some(direct_cost) = r_direct.cost_m else { assert false; return }
     assert direct_cost < 4.6f32 && direct_cost + 2.5f32 < detour_cost
@@ -447,7 +423,7 @@ test "tiled 4x4 navmesh dynamically rebakes breached wall across seam within reb
 
     // Repaired 4x4 tiled mesh matches a full fresh 16-tile world bake bit-for-bit!
     let fresh = bake_tiled_world(cfg, 8u32, cells.view_of(), t, p)?
-    assert differs(k.mesh, fresh) == ""
+    assert differs(k.mesh(), fresh) == ""
 }
 
 test "tiled 3x3 navmesh seals seam on newly placed static obstacle and reopens on partial breach and removal" {
@@ -466,20 +442,20 @@ test "tiled 3x3 navmesh seals seam on newly placed static obstacle and reopens o
     assert k.repair.epoch == 0u32 && k.repair.tiles_rebuilt == 0u64
 
     let across = RouteRequest.from_point("walk", [1.75f32, 0.0f32, 8.25f32], [6.25f32, 0.0f32, 8.25f32])
-    let r0 = k.mesh.route(t, p, across, 40000u64)?
+    let r0 = k.mesh().route(t, p, across, 40000u64)?
     assert r0.reachable == .Some(true)
     let .Some(c0) = r0.cost_m else { assert false; return }
     assert c0 < 4.6f32
-    assert k.mesh.tiled_info is .Some(ti0) && ti0.leads([0i32, 0i32, 1i32], [1i32, 0i32, 1i32])
+    assert k.mesh().tiled_info is .Some(ti0) && ti0.leads([0i32, 0i32, 1i32], [1i32, 0i32, 1i32])
 
     // 1. Place a BRAND-NEW static wall sealing the entire x=4.0 seam between tile (0,0,1) and tile (1,0,1)!
     p.insert("new_barrier", NavBody.default_static_box([0.4f32, 1.0f32, 4.0f32]), [4.0f32, 1.0f32, 8.0f32], UNIT_QUAT)?
     let _ = settle(mut k, t, p, mut tick)?
     assert k.repair.tiles_rebuilt > 0u64 && k.repair.tiles_rebuilt <= 6u64 // Strictly fewer than all 9 tiles!
-    assert k.mesh.tiled_info is .Some(ti1) && !ti1.leads([0i32, 0i32, 1i32], [1i32, 0i32, 1i32])
-    let r_sealed = k.mesh.route(t, p, across, 40000u64)?
+    assert k.mesh().tiled_info is .Some(ti1) && !ti1.leads([0i32, 0i32, 1i32], [1i32, 0i32, 1i32])
+    let r_sealed = k.mesh().route(t, p, across, 40000u64)?
     assert r_sealed.reachable == .Some(true) && r_sealed.cost_m is .Some(c1) && c1 > c0 + 5.0f32
-    assert differs(k.mesh, bake_tiled_world(cfg, 8u32, cells.view_of(), t, p)?) == ""
+    assert differs(k.mesh(), bake_tiled_world(cfg, 8u32, cells.view_of(), t, p)?) == ""
 
     // 2. Also test placing an obstacle INSIDE tile (0,0,1) near the seam (within agent radius+padding overlap of tile (1,0,1)):
     // Remove barrier first, then place near-seam obstacle at x = 3.7 (inside tile 0, 0.3m from x=4.0 seam)
@@ -487,24 +463,24 @@ test "tiled 3x3 navmesh seals seam on newly placed static obstacle and reopens o
     p.apply("new_barrier", .Teleport { translation: [3.65f32, 1.0f32, 8.0f32], rotation: UNIT_QUAT })?
     let _ = settle(mut k, t, p, mut tick)?
     assert k.repair.tiles_rebuilt - before_tiles >= 2u64
-    assert differs(k.mesh, bake_tiled_world(cfg, 8u32, cells.view_of(), t, p)?) == ""
+    assert differs(k.mesh(), bake_tiled_world(cfg, 8u32, cells.view_of(), t, p)?) == ""
 
     // 3. Breach the middle of the barrier via partial reshape -> cross-tile seam reopens!
     let breached_wall = stones([17u32, 18u32]) // stone i covers z in [i-10, i-9]; shifted to world z=0 -> gap at z in [7, 9]!
     p.apply("new_barrier", .Teleport { translation: [4.0f32, 1.0f32, 0.0f32], rotation: UNIT_QUAT })?
     p.replace_shape("new_barrier", breached_wall)?
     let _ = settle(mut k, t, p, mut tick)?
-    assert k.mesh.tiled_info is .Some(ti2) && ti2.leads([0i32, 0i32, 1i32], [1i32, 0i32, 1i32])
-    let r_gap = k.mesh.route(t, p, across, 40000u64)?
+    assert k.mesh().tiled_info is .Some(ti2) && ti2.leads([0i32, 0i32, 1i32], [1i32, 0i32, 1i32])
+    let r_gap = k.mesh().route(t, p, across, 40000u64)?
     assert r_gap.reachable == .Some(true) && r_gap.cost_m is .Some(cg) && cg < 5.0f32
-    assert differs(k.mesh, bake_tiled_world(cfg, 8u32, cells.view_of(), t, p)?) == ""
+    assert differs(k.mesh(), bake_tiled_world(cfg, 8u32, cells.view_of(), t, p)?) == ""
 
     // 4. Remove barrier completely -> full open mesh restored, free-block reuse keeps spans bounded!
     p.apply("new_barrier", .Enabled { enabled: false })?
     let _ = settle(mut k, t, p, mut tick)?
-    let r_open = k.mesh.route(t, p, across, 40000u64)?
+    let r_open = k.mesh().route(t, p, across, 40000u64)?
     assert r_open.reachable == .Some(true) && r_open.cost_m is .Some(co) && co < 4.6f32
-    assert differs(k.mesh, bake_tiled_world(cfg, 8u32, cells.view_of(), t, p)?) == ""
+    assert differs(k.mesh(), bake_tiled_world(cfg, 8u32, cells.view_of(), t, p)?) == ""
 }
 
 test "tiled dynamic rebake is 1T == 4T bit-exact under SimPool" {
@@ -524,7 +500,7 @@ test "tiled dynamic rebake is 1T == 4T bit-exact under SimPool" {
             let _ = try settle(mut k, t, p, mut tick)
             let _ = try p.insert("rubble", NavBody.default_static_box([0.5f32, 1.0f32, 0.5f32]), [12.0f32, 1.0f32, 8.0f32], UNIT_QUAT)
             let _ = try settle(mut k, t, p, mut tick)
-            (k.mesh.revision.clone(), k.repair.tiles_rebuilt, k.mesh.version, told(k.mesh))
+            (k.mesh().revision.clone(), k.repair.tiles_rebuilt, k.mesh().version, told(k.mesh()))
         })
     }
     let (rev1, tiles1, ver1, rows1) = run_once(1u64)

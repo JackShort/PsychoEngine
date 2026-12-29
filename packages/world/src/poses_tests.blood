@@ -46,7 +46,7 @@ test "the opening pose table reserves the populated rows and keeps sparse actor 
     }
     let p = Poses.of(move names, move rows)
     assert p.actor_count() == 111u64 && p.len() == 37u64
-    assert p.now.cap() == Vec.with_capacity<ActorPose>(37u64).cap()
+    assert p.now.view().cap() == Vec.with_capacity<std.Cow<ActorPose>>(37u64).cap()
     for i in 0u64..111u64 {
         let .Some(id) = p.id_of("name${200u64 - i}") else { assert false; return }
         assert id.index.to_u64() == i
@@ -118,14 +118,14 @@ test "a clip changes its actor in every tick until it ends" {
     assert p.show(number(0u32), true, "wave")
     p.finish_tick()
     assert is_changed(p, [1u32])
-    assert p.at(number(0u32)) is .Some(begun) && begun.seconds == 0.0f32
+    assert p.at(number(0u32)) is .Some(_) && p.seconds_at(1u64) == 0.0f32
 
     p.begin_tick()
     // The same clip goes on
     assert p.show(number(0u32), true, "wave")
     p.finish_tick()
     assert is_changed(p, [1u32])
-    assert p.at(number(0u32)) is .Some(on) && on.seconds == 0.016666668f32
+    assert p.at(number(0u32)) is .Some(_) && p.seconds_at(1u64) == 0.016666668f32
     assert p.seconds_before(1u64) == 0.0f32
 
     p.begin_tick()
@@ -157,7 +157,7 @@ test "an actor that jumps was there before" {
     p.jump("tree")
     p.finish_tick()
     assert is_changed(p, [1u32])
-    assert p.before("tree") is .Some(before) && before.at.translation[0u64] == 7.0f32
+    assert p.before_of("tree") is .Some(before) && before.at.translation[0u64] == 7.0f32
 }
 
 test "an actor that comes shifts the places and keeps the numbers" {
@@ -170,7 +170,7 @@ test "an actor that comes shifts the places and keeps the numbers" {
     assert p.key_at(1u64) is .Some(name) && name == "cat"
     assert p.ref_of("cat") == .Some(number(3u32)) && p.place_of(number(0u32)) == .Some(2u64)
     // What is known of the tick before stays with the actor
-    assert p.before("tree") is .Some(before) && before.at.translation[0u64] == 0.0f32
+    assert p.before_of("tree") is .Some(before) && before.at.translation[0u64] == 0.0f32
 
     p.begin_tick()
     p.remove("bird")
@@ -204,10 +204,10 @@ test "a tick that fails leaves no trace" {
         p.finish_tick()
         let whole = all_of(p)
 
-        p.stage()
+        let kept = p.clone()
         busy_tick(mut p, round == 1u32)
         assert all_of(p) != whole
-        p.roll_back()
+        p = move kept
         std.test.assert_eq("round ${round}", all_of(p), whole)
         std.test.assert_eq("changed in round ${round}", is_changed(p, [0u32, 1u32]), true)
 
@@ -219,7 +219,6 @@ test "a tick that fails leaves no trace" {
         untouched.finish_tick()
         untouched.begin_tick()
         untouched.finish_tick()
-        p.stage()
         p.begin_tick()
         p.finish_tick()
         std.test.assert_eq("after round ${round}", all_of(p), all_of(untouched))
@@ -274,15 +273,17 @@ test "a tick with 20,000 actors copies those that move" {
         let x = if i < 300u32 { 1.0f32 } else { 0.0f32 }
         rows.push(PoseRow { who: number(i), translation: [x, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32] })
     }
-    p.stage()
+    let kept = p.clone()
     p.begin_tick()
     assert p.place_rows(rows.view_of()) == 0u32
     p.finish_tick()
     std.test.assert_eq("copies", p.copies() - before, 300u64)
     assert p.changed().len() == 300u64
+    // A copy from before the tick shares all the others
+    assert !kept.now.view()[299u64].shares(p.now.view()[299u64]) && kept.now.view()[300u64].shares(p.now.view()[300u64])
 }
 
-test "a driver hint is checked and full replacements retain the first pose for undo" {
+test "a driver hint is checked and a whole new pose leaves the one of the tick before" {
     let p = few_poses()
     assert p.driver_place(2u64,"bird") == .Some(0u64)
     assert p.driver_place(0u64,"bird") == .Some(0u64)
@@ -293,18 +294,17 @@ test "a driver hint is checked and full replacements retain the first pose for u
     p.finish_tick()
     let original = all_of(p)
     let copies = p.copies()
-    p.stage()
+    let kept = p.clone()
     p.begin_tick()
     let first = Presentation.default()
     first.translation = [1.0f32, 2.0f32, 3.0f32]
-    p.replace_at(0u64, ActorPose.new(first))
+    p.replace_at(0u64, ActorPose.new(first), 0.0f32)
     first.translation = [4.0f32, 5.0f32, 6.0f32]
     p.set("bird", ActorPose.new(first))
     assert p.copies() == copies
     assert p.before_at(0u64) is .Some(old) && old.at.translation == [0.0f32; 3]
     assert p.get_view("bird") is .Some(current) && current.at.translation == first.translation
-    p.roll_back()
-    assert all_of(p) == original
+    assert all_of(kept) == original
 }
 
 test "a planned row has to name the same actor, including one without a pose" {
@@ -334,18 +334,18 @@ test "a script view may keep ordinary clock advances but must read edits and new
     assert !p.kept_order()
 }
 
-test "each staged pose tick can still roll back after several accepted frames" {
+test "a tick can still go back after several that went well" {
     let p = few_poses()
     for tick in 1u32..15u32 {
         let was = all_of(p)
-        p.stage()
+        let kept = p.clone()
         p.begin_tick()
         let x = tick.to_f32()
         let _ = p.place(number(0u32), [x, -x, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
         if tick % 2u32 == 0u32 { let _ = p.show(number(2u32), true, "glide") }
         if tick % 4u32 == 0u32 {
             if tick == 8u32 { p.set("cat", ActorPose.new(Presentation.default())) }
-            p.roll_back()
+            p = move kept
             assert all_of(p) == was
         } else {
             p.finish_tick()
@@ -369,382 +369,103 @@ test "saved_before_at only returns a separate pose from the previous tick" {
     assert p.before_at(0u64) is .Some(last) && !last.visible
 }
 
-test "detached pose updates preserve clocks, interpolation, lives and changes across accepted and rejected rows" {
+/// One of eight ticks that touch all that a list of poses knows
+priv fn worker_tick(mut p: Poses, frame: u32) {
+    let straight: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    // Before the tick begins, then during it
+    let _ = p.show(number(9u32), frame % 2u32 == 0u32, "early")
+    p.begin_tick()
+    let _ = p.place(number(3u32), [frame.to_f32(), -0.0f32, 3.0f32], straight)
+    if frame == 2u32 { p.begin_life(6u64, 3u32) }
+    if frame == 4u32 { p.jump("agent103") }
+    if frame == 5u32 { p.switch_off(5u64, true) }
+    if frame == 6u32 { p.set("later", ActorPose.new(Presentation.default())) }
+    if frame == 7u32 { p.remove("agent104") }
+    p.finish_tick()
+}
+
+test "what a worker hands over stays as it was while the worker goes on" {
     let names = Vec.new<str>()
     let poses = Vec.new<Option<ActorPose>>()
     for i in 0u64..64u64 {
         names.push("agent${100u64 + i}")
         let pose = ActorPose.new(Presentation.default())
         if i % 2u64 == 0u64 { pose.clip = .Some("idle") }
+        if i == 7u64 { pose.set_animation(.Some(Animation { rate: 0.25f32 })) }
         poses.push(.Some(move pose))
     }
     let worker = Poses.of(move names, move poses)
-    let live = worker.clone_poses()
+    let kept = Vec.new<Poses>()
+    let texts = Vec.new<str>()
+    let changed = Vec.new<Vec<u32>>()
     for frame in 1u32..9u32 {
-        worker.stage()
-        worker.begin_tick()
-        assert worker.place(number(3u32), [frame.to_f32(), -0.0f32, 3.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
-        // A write may be invisible in the final camera list.
-        assert worker.edit(number(1u32), { mut pose: ActorPose => pose.opacity = 0.5f32 })
-        assert worker.edit(number(1u32), { mut pose: ActorPose => pose.opacity = 1.0f32 })
-        if frame == 2u32 { worker.begin_life(6u64, 3u32) }
-        if frame == 4u32 { worker.jump("agent103") }
-        worker.finish_tick()
-        let .Some(delta) = worker.capture_step() else { assert false; return }
-        assert delta.edits.len() == 2u64 && delta.seconds.is_empty()
-        let next = worker.checkpoint_copy(false, true, true)
-        assert next.now.is_empty() && next.names.is_empty() && next.lives.is_empty() &&
-            next.clocks.is_empty() && next.off.is_empty() && next.old_rows.is_empty()
-        assert next.accept_step(mut live, move delta)
-        live = move next
-        assert all_of(live) == all_of(worker)
-        assert is_changed(live, worker.changed())
-        for i in 0u64..64u64 {
-            assert live.now[i].seconds.to_bits() == worker.now[i].seconds.to_bits()
-            assert live.seconds_before(i).to_bits() == worker.seconds_before(i).to_bits()
-            assert live.key_at(i) == worker.key_at(i)
-        }
-        // The row cannot replace a game which has already taken that tick.
-        let .Some(late) = worker.capture_step() else { assert false; return }
-        let duplicate = worker.checkpoint_copy(false, true, true)
-        assert !duplicate.accept_step(mut live, move late)
-        assert all_of(live) == all_of(worker)
+        worker_tick(mut worker, frame)
+        texts.push(all_of(worker))
+        changed.push(worker.changed().to_vec())
+        kept.push(worker.clone())
     }
-    let prior = all_of(live)
-    live.stage()
-    live.begin_tick()
-    assert live.show(number(4u32), false, "fallen")
-    live.roll_back()
-    assert all_of(live) == prior && live.capture_step() is .None
-    // Writes before begin_tick are not represented by its interpolation log.
-    assert live.show(number(2u32), false, "hidden")
-    live.begin_tick()
-    live.finish_tick()
-    assert live.capture_step() is .None
-    live.begin_tick()
-    live.remove("agent104")
-    live.finish_tick()
-    assert live.capture_step() is .None
-    let preceding = live.clone_poses()
-    live.begin_tick()
-    for i in 10u32..60u32 { assert live.show(number(i), false, "run") }
-    live.finish_tick()
-    let .Some(dense) = live.capture_step() else { assert false; return }
-    assert dense.packed is .Some(_) && dense.edits.is_empty()
-    let accepted = live.checkpoint_copy(false, true, true)
-    assert accepted.accept_step(mut preceding, move dense)
-    assert all_of(accepted) == all_of(live)
-    // A cast with many large payloads retains the full checkpoint path.
-    live.begin_tick()
-    for i in 10u32..60u32 {
-        assert live.edit(number(i), { mut pose: ActorPose => pose.set_animation(.Some(Animation { rate: 0.5f32 })) })
-    }
-    live.finish_tick()
-    assert live.capture_step() is .None
-}
-
-test "dense pose transfer preserves both pictures through cuts, reordered edits, reuse and rollback" {
-    let names = Vec.new<str>()
-    let poses = Vec.new<Option<ActorPose>>()
-    for i in 0u64..80u64 {
-        names.push("actor${i + 100u64}")
-        let pose = ActorPose.new(Presentation.default())
-        pose.clip = .Some("walk")
-        poses.push(.Some(move pose))
-    }
-    let worker = Poses.of(move names, move poses)
-    let live = worker.clone_poses()
-    for tick in 1u32..8u32 {
-        worker.begin_linked_step()
-        worker.stage()
-        // This write stays out of the interpolation log while other
-        // actors are densely packed. The second will be written twice.
-        let early = (tick + 79u32 * 31u32) % 80u32
-        assert worker.show(number(early), false, "early")
-        assert worker.show(number(tick), true, "double")
-        worker.begin_tick()
-        let count = if tick % 2u32 == 0u32 { 39u32 } else { 73u32 }
-        for i in 0u32..count {
-            let index = (i * 31u32 + tick) % 80u32
-            assert worker.edit(number(index), { mut pose: ActorPose =>
-                pose.at.translation = [index.to_f32(), tick.to_f32(), -0.0f32]
-                pose.visible = index % 7u32 != 0u32
-                pose.clip = if tick % 2u32 == 0u32 { .None } else { .Some("run") }
-                pose.wetness_direct = .Some(index % 3u32 == 0u32)
-                pose.layer_blend_offset = .Some(-0.0f32)
-                pose.section_mask = tick + i
-                pose.set_emitter(if i == 3u32 { .Some(ActorEmission { color: "#204080", rate: 5.0f32 }) } else { .None })
-                pose.set_staged(if i == 6u32 { .Some(StagedPose { part: "wheel", asset: "cart", inherit: true }) } else { .None })
-                pose.set_animation(if i == 9u32 { .Some(Animation { rate: 0.25f32 }) } else { .None })
-            })
+    for i in 0u64..8u64 {
+        std.test.assert_eq("tick ${i + 1u64}", all_of(kept[i]), texts[i])
+        assert kept[i].changed().to_vec() == changed[i]
+        assert kept[i].is_off(5u64) == (i >= 4u64 && i < 6u64)
+        // Whoever goes on from here comes to the same
+        if i < 7u64 {
+            let again = kept[i].clone()
+            worker_tick(mut again, i.to_u32() + 2u32)
+            std.test.assert_eq("again after tick ${i + 1u64}", all_of(again), texts[i + 1u64])
         }
-        worker.jump("actor${tick + 100u32}")
-        worker.finish_tick()
-        let .Some(delta) = worker.capture_step() else { assert false; return }
-        assert delta.packed is .Some(_) && delta.edits.is_empty() && delta.overrides.is_empty()
-        assert delta.early.len() == 1u64 && delta.early[0u64].place == early
-        let published = worker.checkpoint_copy(false, true, true)
-        assert published.old.is_empty() && published.now.is_empty()
-        assert published.accept_step(mut live, move delta)
-        live = move published
-        assert all_of(live) == all_of(worker)
-        assert is_changed(live, worker.changed())
-        for i in 0u64..worker.len() {
-            assert live.now[i].staged == worker.now[i].staged
-            assert live.now[i].animation == worker.now[i].animation
-            assert live.now[i].emitter == worker.now[i].emitter
-            assert same_bits(live.now[i].at.translation, worker.now[i].at.translation)
-        }
-        live.stage()
-        live.begin_tick()
-        assert live.show(number(6u32), false, "jump")
-        live.roll_back()
-        assert all_of(live) == all_of(worker)
     }
 }
 
-test "linked pose updates include writes before interpolation without changing previous poses" {
-    let names = Vec.new<str>()
-    let poses = Vec.new<Option<ActorPose>>()
-    for i in 0u64..64u64 {
-        names.push("agent${100u64 + i}")
-        poses.push(.Some(ActorPose.new(Presentation.default())))
-    }
-    let worker = Poses.of(move names, move poses)
-    let live = worker.clone_poses()
-    for frame in 1u32..=12u32 {
-        worker.begin_linked_step()
-        worker.stage()
-        // One actor changes early only. A second changes both early and
-        // during the tick. A touch changes visibility outside the pose.
-        assert worker.show(number(3u32), frame % 2u32 == 0u32, "inspect")
-        assert worker.edit(number(1u32), { mut p: ActorPose => p.opacity = 0.41f32 })
-        assert worker.touch(number(5u32))
-        worker.begin_tick()
-        assert worker.edit(number(1u32), { mut p: ActorPose => p.opacity = 0.8f32 })
-        assert worker.place(number(4u32), [frame.to_f32(), 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
-        worker.finish_tick()
-        let .Some(delta) = worker.capture_step() else { assert false; return }
-        assert delta.early.len() == 2u64 && delta.edits.len() == 2u64 && delta.overrides.len() == 1u64
-        let posted = worker.checkpoint_copy(false, true, true)
-        assert posted.accept_step(mut live, move delta)
-        assert posted.copies() == worker.copies() + 5u64
-        assert all_of(posted) == all_of(worker)
-        assert is_changed(posted, worker.changed())
-        for place in 0u64..64u64 {
-            assert posted.now[place].seconds.to_bits() == worker.now[place].seconds.to_bits()
-            assert posted.seconds_before(place).to_bits() == worker.seconds_before(place).to_bits()
-            assert (posted.saved_before_at(place) is .Some(_)) == (worker.saved_before_at(place) is .Some(_))
-        }
-        live = move posted
-    }
+test "a clock runs beside a pose that stays shared, and stands still when it is locked" {
+    let p = few_poses()
+    p.begin_tick()
+    assert p.show(number(0u32), true, "wave") && p.show(number(2u32), true, "sing")
+    p.finish_tick()
+    let copies = p.copies()
+    p.begin_tick()
+    p.finish_tick()
+    assert is_changed(p, [0u32, 1u32]) && p.copies() == copies
+    assert p.now.view()[1u64].shares(p.before.view()[1u64]) && p.seconds_at(1u64) > p.seconds_before(1u64)
 
-    let saved = all_of(live)
-    live.begin_linked_step()
-    live.stage()
-    assert live.show(number(2u32), false, "rolled-back")
-    live.begin_tick()
-    live.roll_back()
-    assert all_of(live) == saved && live.capture_step() is .None
-    // Pending owner work is earlier than the private step.
-    assert live.show(number(6u32), false, "outside")
-    live.begin_linked_step()
-    live.begin_tick()
-    live.finish_tick()
-    assert live.capture_step() is .None
-    live.begin_linked_step()
-    for i in 0u32..40u32 { assert live.touch(number(i)) }
-    live.begin_tick()
-    live.finish_tick()
-    assert live.capture_step() is .None
-    live.begin_linked_step()
-    live.remove("agent104")
-    live.begin_tick()
-    live.finish_tick()
-    assert live.capture_step() is .None
+    p.begin_with_locks(.None, true)
+    p.finish_tick()
+    assert is_changed(p, []) && p.seconds_at(0u64) == p.seconds_before(0u64)
+    p.begin_with_locks(.Some(ExperimentLocks { actors: ["tree"], systems: [] }), false)
+    p.finish_tick()
+    assert is_changed(p, [0u32]) && p.seconds_at(1u64) == p.seconds_before(1u64)
 }
 
-test "posted poses transfer both directions of optional ownership and preserve all visible state" {
-    let first = ActorPose.new(Presentation.default())
-    let second = ActorPose.new(Presentation.default())
-    second.at.translation = [0.2f32, 0.4f32, -1.0f32]
-    second.set_animation(.Some(Animation { graph: .Some("moving".clone()), rate: 1.25f32 }))
-    second.set_light(.Some(LightSpec.default()))
-    second.set_staged(.Some(StagedPose { part: "arm".clone(), asset: "rig".clone(), inherit: true }))
-    second.set_emitter(.Some(ActorEmission { color: "#04a0ff".clone(), rate: 12.0f32 }))
-    second.set_billboard(.Some(Billboard { anchor: 4.0f32 }))
-    second.clip = .Some("wave".clone())
-    second.visible = false
-    second.seconds = -0.0f32
-    second.tint = [0.6f32, 0.5f32, 0.4f32]
-    second.emission = 3.0f32
-    second.opacity = 0.625f32
-    second.section_mask = 3u32
-    second.sort_offset = 0.005f32
-    second.roughness = .Some(0.6f32)
-    second.metallic = .Some(0.5f32)
-    second.wetness = .Some(0.4f32)
-    second.wetness_direct = .Some(true)
-    second.layer_blend = .Some(0.3f32)
-    second.layer_blend_offset = .Some(-0.1f32)
-    let current = first.clone_pose()
-    for i in 0u32..12u32 {
-        let next = if i % 4u32 < 2u32 { second.clone_pose() } else { first.clone_pose() }
-        let expected = next.clone_pose()
-        let displaced = current.clone_pose()
-        current.take_posted(mut next)
-        assert next.looks_like(displaced) && next.seconds.to_bits() == displaced.seconds.to_bits()
-        assert current.looks_like(expected) && current.seconds.to_bits() == expected.seconds.to_bits()
-    }
+test "another pose of the same actor goes on with its clock" {
+    let p = few_poses()
+    p.begin_tick()
+    assert p.show(number(2u32), true, "sing")
+    p.finish_tick()
+    p.begin_tick()
+    // Poses stand in the order of the names: the bird, a fish that comes later, the tree
+    let clock = p.seconds_at(0u64)
+    p.set("bird", ActorPose.new(Presentation.default()))
+    assert clock > 0.0f32 && p.seconds_at(0u64) == clock
+    p.set("fish", ActorPose.new(Presentation.default()))
+    assert p.key_at(1u64) == .Some("fish")
+    assert p.seconds_at(1u64) == 0.0f32 && p.seconds_at(0u64) == clock
+    p.finish_tick()
 }
 
-test "a linked handoff keeps a single explicit previous pose across repeated snaps, early edits and retries" {
-    let names = Vec.new<str>()
-    let poses = Vec.new<Option<ActorPose>>()
-    for i in 0u64..64u64 {
-        names.push("agent${100u64 + i}")
-        poses.push(.Some(ActorPose.new(Presentation.default())))
-    }
-    let worker = Poses.of(move names, move poses)
-    let live = worker.clone_poses()
-    let original = all_of(live)
-    worker.begin_linked_step()
-    worker.stage()
-    assert worker.show(number(3u32), true, "start")
-    worker.begin_tick()
-    worker.jump("agent103")
-    assert worker.edit(number(3u32), { mut pose: ActorPose =>
+test "a jump takes what is there at that moment" {
+    let p = few_poses()
+    p.begin_tick()
+    p.jump("tree")
+    assert p.edit(number(0u32), { mut pose: ActorPose =>
         pose.opacity = 0.275f32
         pose.at.translation = [12.0f32, -0.0f32, 4.0f32]
-        pose.set_emitter(.Some(ActorEmission { color: "#8040ff".clone(), rate: 3.0f32 }))
     })
-    worker.jump("agent103")
-    assert worker.show(number(3u32), false, "stop")
-    assert worker.edit(number(4u32), { mut pose: ActorPose =>
-        pose.visible = false
-        pose.set_light(.Some(LightSpec.default()))
-    })
-    worker.finish_tick()
-    let .Some(bad) = worker.capture_step() else { assert false; return }
-    assert bad.overrides.len() == 1u64 && bad.early.is_empty() && bad.edits.len() == 2u64
-    bad.overrides[0].place = 64u32
-    let stale = worker.checkpoint_copy(false, true, true)
-    assert !stale.accept_step(mut live, move bad)
-    assert all_of(live) == original
-    // Dropping an uncommitted packet cannot consume the worker's history.
-    let .Some(cancelled) = worker.capture_step() else { assert false; return }
-    assert cancelled.edits.len() == 2u64
-    let .Some(delta) = worker.capture_step() else { assert false; return }
-    let next = worker.checkpoint_copy(false, true, true)
-    assert next.old.is_empty() && next.accept_step(mut live, move delta)
-    assert all_of(next) == all_of(worker)
-    assert next.copies() == worker.copies() + 3u64
-    let .Some(old) = next.before_at(3u64) else { assert false; return }
-    assert old.visible && old.clip is .Some(c) && c == "start" && old.opacity == 0.275f32
-    assert old.at.translation[1].to_bits() == 2147483648u32
-    assert old.emitter is .Some(em) && em.view().color == "#8040ff"
-}
-
-test "pose transfer switches between archives and sparse edits without losing the previous picture" {
-    let names = Vec.new<str>()
-    let poses = Vec.new<Option<ActorPose>>()
-    for i in 0u64..120u64 {
-        names.push("slot${i + 100u64}")
-        let pose = ActorPose.new(Presentation.default())
-        pose.clip = .Some("walk")
-        poses.push(.Some(move pose))
-    }
-    let worker = Poses.of(move names, move poses)
-    let live = worker.clone_poses()
-    for tick in 0u32..14u32 {
-        worker.begin_linked_step()
-        worker.stage()
-        assert worker.edit(number(117u32), { mut pose: ActorPose => pose.opacity = tick.to_f32() / 15.0f32 })
-        worker.begin_tick()
-        let dense = tick % 2u32 == 0u32
-        let cap = if dense { 90u32 } else { 11u32 }
-        for i in 0u32..cap {
-            let slot = (i * 31u32 + tick) % 113u32
-            assert worker.edit(number(slot), { mut pose: ActorPose =>
-                pose.at.translation = [tick.to_f32(), -0.0f32, i.to_f32()]
-                pose.visible = (i + tick) % 5u32 != 0u32
-                pose.set_light(if i == 1u32 { .Some(LightSpec.default()) } else { .None })
-                pose.set_staged(if i == 2u32 { .Some(StagedPose { part: "wheel", asset: "cart", inherit: true }) } else { .None })
-                pose.set_animation(if i == 3u32 { .Some(Animation { rate: 0.25f32 }) } else { .None })
-            })
-        }
-        worker.jump("slot${tick + 100u32}")
-        worker.jump("slot${tick + 100u32}")
-        worker.finish_tick()
-        let .Some(delta) = worker.capture_step() else { assert false; return }
-        if dense { assert delta.packed is .Some(_) && delta.overrides.is_empty() }
-        else { assert delta.packed is .None && delta.overrides.len() == 1u64 }
-        assert delta.early.len() == 1u64
-        let posted = worker.checkpoint_copy(false, true, true)
-        assert posted.accept_step(mut live, move delta)
-        live = move posted
-        assert all_of(live) == all_of(worker)
-        assert is_changed(live, worker.changed())
-        for i in 0u64..worker.len() {
-            assert live.seconds_before(i).to_bits() == worker.seconds_before(i).to_bits()
-            assert same_bits(live.now[i].at.translation, worker.now[i].at.translation)
-        }
-    }
-}
-
-test "sparse pose step preserves off switches, locked clocks, custom experiment locks, and custom animation rates" {
-    let names = Vec.new<str>()
-    let poses = Vec.new<Option<ActorPose>>()
-    for i in 0u64..64u64 {
-        names.push("unit${100u64 + i}")
-        let pose = ActorPose.new(Presentation.default())
-        if i % 4u64 == 0u64 { pose.clip = .Some("idle") }
-        if i == 7u64 { pose.set_animation(.Some(Animation { rate: 0.25f32 })) }
-        if i == 11u64 { pose.seconds = -0.0f32 }
-        poses.push(.Some(move pose))
-    }
-    let worker = Poses.of(move names, move poses)
-    let live = worker.clone_poses()
-
-    // 1. Normal advance with non-1.0 animation rate (runs() == false), begin_life, and switch_off.
-    worker.begin_linked_step()
-    worker.begin_with_locks(.None, false)
-    worker.begin_life(9u64, 4u32)
-    worker.switch_off(5u64, true)
-    worker.finish_tick()
-    let .Some(d1) = worker.capture_step() else { assert false; return }
-    assert d1.seconds.is_empty() && d1.lives_edits.len() == 1u64 && d1.off_edits.len() == 1u64
-    let n1 = worker.checkpoint_copy(false, true, true)
-    assert n1.lives.is_empty() && n1.clocks.is_empty() && n1.off.is_empty() && n1.old_rows.is_empty()
-    assert n1.accept_step(mut live, move d1)
-    live = move n1
-    assert all_of(live) == all_of(worker) && live.is_off(5u64) && !live.is_off(6u64)
-    assert live.now[7u64].seconds.to_bits() == worker.now[7u64].seconds.to_bits()
-    assert live.seconds_before(11u64).to_bits() == (-0.0f32).to_bits()
-
-    // 2. Animation-locked tick (`CLOCKS_LOCKED`): no clocks advance, seconds remains omitted.
-    worker.begin_linked_step()
-    worker.begin_with_locks(.None, true)
-    worker.switch_off(5u64, false)
-    worker.finish_tick()
-    let .Some(d2) = worker.capture_step() else { assert false; return }
-    assert d2.seconds.is_empty()
-    let n2 = worker.checkpoint_copy(false, true, true)
-    assert n2.clocks.is_empty() && n2.accept_step(mut live, move d2)
-    live = move n2
-    assert all_of(live) == all_of(worker) && !live.is_off(5u64)
-
-    // 3. Per-actor experiment lock (`CLOCKS_CUSTOM`): falls back to dense clocks/seconds cleanly.
-    let locks = ExperimentLocks { actors: ["unit107"], systems: [] }
-    worker.begin_linked_step()
-    worker.begin_with_locks(.Some(move locks), false)
-    worker.finish_tick()
-    let .Some(d3) = worker.capture_step() else { assert false; return }
-    assert d3.seconds.len() == 64u64
-    let n3 = worker.checkpoint_copy(false, true, true)
-    assert n3.clocks.len() == 64u64 && n3.accept_step(mut live, move d3)
-    live = move n3
-    assert all_of(live) == all_of(worker)
+    p.jump("tree")
+    assert p.show(number(0u32), false, "stop")
+    p.finish_tick()
+    let .Some(old) = p.before_at(1u64) else { assert false; return }
+    assert old.visible && old.clip is .None && old.opacity == 0.275f32
+    assert old.at.translation[1u64].to_bits() == (-0.0f32).to_bits()
 }
 
 test "actor pose layout size audit" {
@@ -754,14 +475,14 @@ test "actor pose layout size audit" {
         + std.mem.size_of<Option<Animation>>()
         + std.mem.size_of<Option<StagedPose>>()
         + std.mem.size_of<Option<Billboard>>()
-    let boxed_cold = std.mem.size_of<Option<std.Box<LightSpec>>>()
-        + std.mem.size_of<Option<std.Box<ActorEmission>>>()
-        + std.mem.size_of<Option<std.Box<Animation>>>()
-        + std.mem.size_of<Option<std.Box<StagedPose>>>()
-        + std.mem.size_of<Option<std.Box<Billboard>>>()
-    // Cold optional sub-structs are boxed (`Option<std.Box<T>>` == 8 B each), keeping
-    // `ActorPose` compact at 184 B (down from 1,328 B inline).
+    let boxed_cold = std.mem.size_of<Option<std.Cow<LightSpec>>>()
+        + std.mem.size_of<Option<std.Cow<ActorEmission>>>()
+        + std.mem.size_of<Option<std.Cow<Animation>>>()
+        + std.mem.size_of<Option<std.Cow<StagedPose>>>()
+        + std.mem.size_of<Option<std.Cow<Billboard>>>()
+    // What few actors have is shared (`Option<std.Cow<T>>` == 8 B each), which keeps `ActorPose` at
+    // 176 B (down from 1,328 B inline). Its clock stands beside it, so that a pose may stay shared.
     std.test.assert_eq("boxed cold optional fields", boxed_cold, 40u64)
-    std.test.assert_eq("ActorPose inline size", total, 184u64)
+    std.test.assert_eq("ActorPose inline size", total, 176u64)
     assert total + 1000u64 < unboxed_cold
 }

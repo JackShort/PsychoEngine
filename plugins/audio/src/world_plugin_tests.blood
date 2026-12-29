@@ -54,31 +54,10 @@ impl world.PluginSet for AudioWithEnv {
 
     fn duplicate(s: AudioWithEnv) -> AudioWithEnv {
         AudioWithEnv {
-            audio: match s.audio { .Some(st) => .Some(st.duplicate()), .None => .None }
+            audio: s.audio.clone()
             wind: s.wind
             rain: s.rain
             water_y: s.water_y
-        }
-    }
-
-    fn copy_without_tables(s: AudioWithEnv) -> AudioWithEnv {
-        AudioWithEnv {
-            audio: match s.audio { .Some(st) => world.PluginServices.without_tables(st), .None => .None }
-            wind: s.wind
-            rain: s.rain
-            water_y: s.water_y
-        }
-    }
-
-    fn move_tables(mut s: AudioWithEnv, mut from: AudioWithEnv) {
-        if std.mem.replace(mut s.audio, Option<SimState>.None) is .Some(a) {
-            let own = move a
-            if std.mem.replace(mut from.audio, Option<SimState>.None) is .Some(b) {
-                let oth = move b
-                world.PluginServices.take_tables(mut own, mut oth)
-                from.audio = .Some(move oth)
-            }
-            s.audio = .Some(move own)
         }
     }
 
@@ -225,7 +204,7 @@ test "audio_world_plugin_real_physics_wall_occlusion_portal_bypass_and_sibling_e
     if run.plugins.audio is .Some(st_before) {
         let .Some(e0) = st_before.audio.emitters.get_view("organ") else { assert false; return }
         let dist0 = pe_math.Vec3.from_array(e0.at).sub(pe_math.Vec3.from_array(st_before.audio.listener.at)).length()
-        let copy = st_before.duplicate()
+        let copy = st_before.clone()
         let plugin: Sim<AudioWithEnv> = Sim {}
         assert (try world.WorldPlugin.shift_frame(plugin, mut copy, [250.0f32, -12.0f32, -180.0f32])).is_ok()
         let .Some(e1) = copy.audio.emitters.get_view("organ") else { assert false; return }
@@ -294,41 +273,35 @@ priv fn build_audio_scaling_state(n: u64) -> SimState {
     let proj = AudioProject.blank()
     proj.seed = 17u32
     let st = AudioState.from_project(proj, move cfg, 17u32) catch { _ => AudioState.default() }
-    assert st.rooms.len() == n && st.portals.len() == n && st.zones.len() == n && st.barriers.len() == n
+    assert st.rooms.len() == n && st.portals.len() == n && st.zones.view().len() == n && st.barriers.len() == n
     SimState { audio: move st }
 }
 
-test "audio_world_plugin_without_tables_scaling_rollback_and_duplicate_parity" {
+test "audio: a copy costs the same for small and large tables, and its changes stay its own" {
     let forward_costs = Vec.new<u64>()
-    let rollback_costs = Vec.new<u64>()
     for n in [4u64, 200u64] {
         let state = build_audio_scaling_state(n)
         let before = std.perf.heap_allocs()
-        let .Some(step) = world.PluginServices.without_tables(state) else { assert false; return }
-        world.PluginServices.take_tables(mut step, mut state)
+        let step = state.clone()
         forward_costs.push(std.perf.heap_allocs() - before)
 
         assert step.audio.rooms.len() == n
         assert step.audio.portals.len() == n
-        assert step.audio.zones.len() == n
+        assert step.audio.zones.view().len() == n
         assert step.audio.barriers.len() == n
-        assert step.audio.config.soundscapes.len() == n
-        assert step.audio.config.presets.len() == n
+        assert step.audio.config.view().soundscapes.len() == n
+        assert step.audio.config.view().presets.len() == n
         assert step.audio.emitters.len() == 1u64
 
-        let rb_before = std.perf.heap_allocs()
-        world.PluginServices.take_tables(mut state, mut step)
-        rollback_costs.push(std.perf.heap_allocs() - rb_before)
         assert state.audio.rooms.len() == n && state.audio.portals.len() == n
     }
     // Exact 2-point scaling invariant: heap allocations do NOT scale with static audio tables.
     assert forward_costs[0u64] == forward_costs[1u64]
-    assert rollback_costs[0u64] == rollback_costs[1u64]
 
-    // Verify full `duplicate()` parity (direct structural clone, zero snapshot/restore roundtrip).
+    // A copy tells the same as the state (, zero snapshot/restore roundtrip).
     let state = build_audio_scaling_state(200u64)
     let snap_orig = pe_plugin.PluginState.snapshot(state)
-    let dup = state.duplicate()
+    let dup = state.clone()
     assert pe_plugin.PluginState.snapshot(dup) == snap_orig
     assert dup.audio.routes.map.len() == state.audio.routes.map.len()
     assert dup.audio.compiled_rooms.len() == state.audio.compiled_rooms.len()
@@ -343,21 +316,19 @@ test "audio_world_plugin_without_tables_scaling_rollback_and_duplicate_parity" {
     assert pe_plugin.PluginState.snapshot(state) == snap_orig
 
     // Verify stepping + dirty config/portal mutation + rollback preserves exact state & outputs.
-    let .Some(staged) = world.PluginServices.without_tables(state) else { assert false; return }
-    world.PluginServices.take_tables(mut staged, mut state)
+    let staged = state.clone()
     let cfg_args2 = jparse_str("{\"master\":0.25,\"speedMps\":500.0,\"environmentEnabled\":false}") catch { _ => jobj_empty() }
     assert (try staged.audio.script_command("configure", cfg_args2, 1u32, scene, .None, .None, .None, .None)).is_ok()
     let portal_args = jparse_str("{\"id\":\"portal_0\",\"open\":true}") catch { _ => jobj_empty() }
     assert (try staged.audio.script_command("setPortal", portal_args, 1u32, scene, .None, .None, .None, .None)).is_ok()
     assert (try staged.audio.post_physics_tick(1u32, scene, .None, .None, .None, .None)).is_ok()
-    assert staged.audio.config.mix.master == 0.25f32
+    assert staged.audio.config.view().mix.master == 0.25f32
     assert staged.audio.portal_open.get_view("portal_0") == .Some(true)
 
-    // Roll back aborted tick into `state`: all config scalars, portals, and snapshot bytes match verbatim!
-    world.PluginServices.take_tables(mut state, mut staged)
+    // The state itself is as it was.
     assert pe_plugin.PluginState.snapshot(state) == snap_orig
-    assert state.audio.config.mix.master == 1.0f32
-    assert state.audio.config.environment.enabled
+    assert state.audio.config.view().mix.master == 1.0f32
+    assert state.audio.config.view().environment.enabled
     assert state.audio.portal_open.get_view("portal_0") == .Some(false)
     let .Some(p0) = state.audio.portals.get_view("portal_0") else { assert false; return }
     assert !p0.open
@@ -429,24 +400,21 @@ test "audio_world_plugin_parity_start_false_step_listener_env_water_gating_and_a
     assert state.audio.environment.submerged
     assert state.audio.environment.waterfall_proximity == 0.0f32
 
-    // 3. receive_tables / copy_for_step None -> Some(400) -> rollback to None -> re-switch to Some(400) integrity!
+    // 3. A copy that switches the acoustics on leaves the state it came from as it was, and the other way round
     let s0 = SimState { audio: AudioState.from_project(AudioProject.blank(), AudioPluginConfig.default(), 1u32) catch { _ => AudioState.default() } }
-    assert s0.audio.config.acoustics is .None
+    assert s0.audio.config.view().acoustics is .None
     let snap0 = pe_plugin.PluginState.snapshot(s0)
 
-    let .Some(s1) = world.PluginServices.without_tables(s0) else { assert false; return }
-    world.PluginServices.take_tables(mut s1, mut s0)
+    let s1 = s0.clone()
     let _ = world.WorldPlugin.command(plugin, mut s1, "configure", "{\"speedMps\":410.0}", t1, terrain, mock, mut phys, mut poses) catch { _ => { assert false; return } }
-    assert match s1.audio.config.acoustics { .Some(a) => std.f32.abs(a.speed_mps - 410.0f32) < 1.0e-4f32, .None => false }
+    assert match s1.audio.config.view().acoustics { .Some(a) => std.f32.abs(a.speed_mps - 410.0f32) < 1.0e-4f32, .None => false }
     let snap1 = pe_plugin.PluginState.snapshot(s1)
 
-    // Roll back to s0 (None): acoustics becomes None on s0 (stashed, NOT dropped!)
-    world.PluginServices.take_tables(mut s0, mut s1)
-    assert s0.audio.config.acoustics is .None
+    // The state it came from still has none
+    assert s0.audio.config.view().acoustics is .None
     assert pe_plugin.PluginState.snapshot(s0) == snap0
 
-    // Re-switch back to s1 (Some(410)): acoustics MUST be restored with speed_mps=410 and matching snapshot!
-    world.PluginServices.take_tables(mut s1, mut s0)
-    assert match s1.audio.config.acoustics { .Some(a) => std.f32.abs(a.speed_mps - 410.0f32) < 1.0e-4f32, .None => false }
+    // and the copy keeps its own
+    assert match s1.audio.config.view().acoustics { .Some(a) => std.f32.abs(a.speed_mps - 410.0f32) < 1.0e-4f32, .None => false }
     assert pe_plugin.PluginState.snapshot(s1) == snap1
 }

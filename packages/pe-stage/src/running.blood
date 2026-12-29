@@ -57,7 +57,7 @@ pub struct RunningScene {
     book: world.EmitterBook
     /// Of each place in the book, and of each source and each top that the particles ask for
     mounts: Vec<world.EmitterMount>
-    mount_places: Vec<Option<u64>> = []
+    mount_places: std.Cow<Vec<Option<u64>>> = std.Cow.new(Vec.new<Option<u64>>())
     particle_rows: pe_render.ParticleRows = pe_render.ParticleRows {}
     tops: Vec<str>
     /// Ticks since the start
@@ -106,12 +106,6 @@ pub fn RunningScene.sample_baked_mirror(s: RunningScene, pos: pe_math.Vec3, refl
 
 /// Number of resident scenery clusters (ground, mountains, river, props, prototypes).
 pub fn RunningScene.scenery_cluster_count(s: RunningScene) -> u64 { s.picture.scenery.clusters.len() }
-
-/// Static sites have no driver. Several child emitters can share a driver.
-/// Verify the name before reusing a row after scene changes and actor reordering.
-fn follow_emitters(p: world.Poses, places: [world.EmitterPlace], mut slots: Vec<Option<u64>>, mut mounts: Vec<world.EmitterMount>) {
-    world.follow_emitters(p, places, mut slots, mut mounts)
-}
 
 /// Before each of its pictures: puts finer triangles, maps and rows of the sky in place that were read, and
 /// asks for more. `files` are those of the export.
@@ -169,10 +163,10 @@ pub fn RunningScene.relocate(mut s: RunningScene, a: world.Arcade, tick: u32) {
     s.painter.reset_cell_lamps()
     s.painter.invalidate_shadow_maps()
     s.picture.terrain = a.terrain.clone_terrain()
-    let places = std.mem.replace(mut s.book.places, Vec.new<world.EmitterPlace>())
-    s.book = world.EmitterBook.new(move places)
-    s.mount_places.clear()
-    follow_emitters(a.poses, s.book.places, mut s.mount_places, mut s.mounts)
+    s.book = world.EmitterBook.new(s.book.places.get())
+    s.mount_places.set(Vec.new<Option<u64>>())
+    let places: view Vec<world.EmitterPlace> = s.book.places.view()
+    world.follow_emitters(a.poses, places.view_of(), mut s.mount_places, mut s.mounts)
     s.book.record(tick, s.mounts)
     if !s.painter.scene.is_empty() && !s.painter.scene[0u64].living.is_empty() {
         s.painter.scene[0u64].living[0u64].tick(a.poses, true)
@@ -196,7 +190,8 @@ pub fn RunningScene.sync_tick(mut s: RunningScene, a: world.Arcade, tick: u32, r
     }
     if !s.painter.scene.is_empty() && !s.painter.scene[0u64].living.is_empty() { s.painter.scene[0u64].living[0u64].tick(a.poses, jump) }
     if a.history is .Some(history) && history.book.same_sources(s.book) { return }
-    follow_emitters(a.poses, s.book.places, mut s.mount_places, mut s.mounts)
+    let places: view Vec<world.EmitterPlace> = s.book.places.view()
+    world.follow_emitters(a.poses, places.view_of(), mut s.mount_places, mut s.mounts)
     s.book.record(s.ticks, s.mounts)
 }
 
@@ -345,7 +340,7 @@ fn RunningScene.refresh_layer(mut s: RunningScene, a: world.Arcade) {
 
 @inline(never)
 fn layered_picture(a: world.Arcade, layers: std.json.Value, t: f32) -> Result<std.Box<world.Arcade>, str> {
-    let sample = std.Box.new(a.clone_arcade())
+    let sample = std.Box.new(a.clone())
     let slot = sample.view_of_mut()
     slot[0u64].direct_film(layers, t)?
     .Ok(move sample)

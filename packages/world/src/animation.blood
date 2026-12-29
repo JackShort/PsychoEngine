@@ -310,11 +310,20 @@ fn Animation.advance(mut a: Animation) {
     }
 }
 
+/// Whether the next tick changes it. One that rests stays shared with the ticks before.
+fn Animation.goes_on(a: Animation) -> bool {
+    if a.transition is .Some(_) || !a.history.is_empty() || !a.inertialize.is_empty() { return true }
+    if a.locomotion is .Some(loc) && loc.jumped { return true }
+    for i in 0u64..a.layers.len() { if a.layers[i].speed != 0.0f32 { return true } }
+    false
+}
+
 /// The clocks of its layers and fades one tick on
 fn ActorPose.advance_animation(mut p: ActorPose) {
+    if !(p.animation is .Some(now) && now.view().goes_on()) { return }
     if p.animation.take() is .Some(b) {
         let bx = move b
-        let sl = bx.view_of_mut()
+        let sl = bx.edit()
         sl[0u64].advance()
         p.animation = .Some(move bx)
     }
@@ -323,15 +332,16 @@ fn ActorPose.advance_animation(mut p: ActorPose) {
 /// How fast its clip runs
 fn ActorPose.clip_rate(p: ActorPose) -> f32 { match p.animation { .Some(ab) => ab.view().rate, .None => 1.0f32 } }
 
-/// The actor plays another clip from its start. With a `fade` the one until now goes on underneath, as
-/// fast as it ran: `rate`, which a change of the same moment may already have replaced in the pose.
-fn ActorPose.play(mut p: ActorPose, clip: str, rate: f32) {
+/// The actor plays another clip from its start, so its clock (`seconds`) goes back. With a `fade` the
+/// one until now goes on underneath, as fast as it ran: `rate`, which a change of the same moment may
+/// already have replaced in the pose.
+fn ActorPose.play(mut p: ActorPose, mut seconds: f32, clip: str, rate: f32) {
     let same = match p.clip { .Some(now) => now == clip, .None => clip.is_empty() }
     if same { return }
     let before = std.mem.replace(mut p.clip, if clip.is_empty() { .None } else { .Some(clip.clone()) })
     if p.animation.take() is .Some(b) {
         let bx = move b
-        let sl = bx.view_of_mut()
+        let sl = bx.edit()
         let previous_looping: Option<bool> = match sl[0u64].locomotion {
             .Some(g) => .Some(g.previous_looping)
             .None => .None
@@ -344,19 +354,19 @@ fn ActorPose.play(mut p: ActorPose, clip: str, rate: f32) {
         }
         if sl[0u64].fade > 0.0f32 && sl[0u64].fade_mode == .Some("inertialize") {
             let looping = match sl[0u64].locomotion { .Some(g) => g.looping, .None => true }
-            let from = CutSample { clip: move before, seconds: p.seconds, rate, looping: previous_looping ?? true, scaled: true }
+            let from = CutSample { clip: move before, seconds, rate, looping: previous_looping ?? true, scaled: true }
             let to = CutSample { clip: p.clip.clone(), seconds: 0.0f32, rate: sl[0u64].rate, looping, scaled: true }
             let fade = sl[0u64].fade
             sl[0u64].cut_to(fade, [move from], [move to])
         } else {
             let next_fade: Option<ClipFade> = if sl[0u64].fade > 0.0f32 {
-                .Some(ClipFade { clip: move before, seconds: p.seconds, rate, elapsed: 0.0f32, duration: sl[0u64].fade })
+                .Some(ClipFade { clip: move before, seconds, rate, elapsed: 0.0f32, duration: sl[0u64].fade })
             } else { .None }
             sl[0u64].replace_transition(move next_fade, previous_looping)
         }
         p.animation = .Some(move bx)
     }
-    p.seconds = 0.0f32
+    seconds = 0.0f32
 }
 
 // --- Between two ticks
@@ -528,7 +538,7 @@ priv fn StagedPose.between(p: StagedPose, old: StagedPose, t: f32) -> StagedPose
 
 /// Lays the pose of a running sequence over the animation, `t` of the way from that of the tick before.
 /// Its joints stay in `staged`: they count where the bones are worked out.
-fn ActorPose.stage(mut p: ActorPose, old: Option<std.Box<StagedPose>>, t: f32) {
+fn ActorPose.stage(mut p: ActorPose, old: Option<std.Cow<StagedPose>>, t: f32) {
     let .Some(shot_b) = p.staged.take() else { return }
     let shot = shot_b.view()
     let pose = if t < 1.0f32 && old is .Some(before_b) { shot.between(before_b.view(), t) } else { shot_b.get() }
@@ -542,7 +552,7 @@ fn ActorPose.stage(mut p: ActorPose, old: Option<std.Box<StagedPose>>, t: f32) {
         p.set_animation(.Some(move a))
     }
     if pose.joints.is_empty() { return }
-    p.staged = .Some(std.Box.new(StagedPose { part: pose.part.clone(), asset: pose.asset.clone(), inherit: true, joints: pose.joints.clone() }))
+    p.staged = .Some(std.Cow.new(StagedPose { part: pose.part.clone(), asset: pose.asset.clone(), inherit: true, joints: pose.joints.clone() }))
 }
 
 priv fn unit3(v: [f32; 3]) -> pe_math.Vec3 { pe_math.Vec3.from_array(v).normalize() }
@@ -593,7 +603,7 @@ fn same_light(a: Option<LightSpec>, b: Option<LightSpec>) -> bool {
     }
 }
 
-fn same_boxed_light(a: Option<std.Box<LightSpec>>, b: Option<std.Box<LightSpec>>) -> bool {
+fn same_boxed_light(a: Option<std.Cow<LightSpec>>, b: Option<std.Cow<LightSpec>>) -> bool {
     match (a, b) {
         (.Some(x), .Some(y)) => same_light_spec(x.view(), y.view())
         (.None, .None) => true

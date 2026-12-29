@@ -96,11 +96,11 @@ priv fn walk_by_row(mut w: Physics, id: str, how: CharacterMove) -> Result<(), s
 /// One change at random. Bodies refuse some of them, and that is fine: the copy is made afterwards.
 priv fn disturb(mut w: Physics, mut ground: Terrain, mut level: f32, mut state: u32, tick: u32) {
     let at = roll(mut state, w.entries.len().to_u32()).to_u64()
-    let id = w.entries[at].id.clone()
-    let p = w.entries[at].pose.translation
-    let q = w.entries[at].pose.rotation
-    let on = w.entries[at].pose.enabled
-    let framed = w.entries[at].pose.frame is .Some(_)
+    let id = w.entries[at].view().id.clone()
+    let p = w.entries[at].view().pose.translation
+    let q = w.entries[at].view().pose.rotation
+    let on = w.entries[at].view().pose.enabled
+    let framed = w.entries[at].view().pose.frame is .Some(_)
     let side = roll(mut state, 5u32).to_f32() * 0.4f32 - 0.8f32
     let plate = if roll(mut state, 2u32) == 0u32 { "lift" } else { "pallet" }
     let from = match w.pose(plate) { .Some(pose) => pose.translation, .None => p }
@@ -156,6 +156,13 @@ priv fn disturb(mut w: Physics, mut ground: Terrain, mut level: f32, mut state: 
     }
 }
 
+/// A copy whose next tick leaves nobody out, to compare with
+fn Physics.visits_all(w: Physics) -> Physics {
+    let all = w.clone()
+    all.forget_sleep_groups()
+    all
+}
+
 /// Disturb the yard for 500 ticks. Returns the first tick after which the copy differs, or 0, and
 /// how many ticks left bodies out.
 priv fn compare_yard(seed: u32) -> (u32, u64) {
@@ -167,7 +174,7 @@ priv fn compare_yard(seed: u32) -> (u32, u64) {
     let partly: u64 = 0u64
     for tick in 1u32..=500u32 {
         if tick >= 60u32 && tick % 20u32 == 0u32 { disturb(mut w, mut ground, mut level, mut state, tick) }
-        let all = w.clone_physics()
+        let all = w.visits_all()
         let divided = w.has_sleep_groups
         let one = w.step_at(ground, level, tick) is .Ok(_)
         let two = all.step_at(ground, level, tick) is .Ok(_)
@@ -193,7 +200,7 @@ test "no result shows which bodies a tick leaves out" {
 /// Whether a world and its copy that visits all bodies are the same after some more ticks.
 priv fn stays_equal(mut w: Physics, ground: Terrain, from: u32, ticks: u32) -> bool {
     for tick in from..from + ticks {
-        let all = w.clone_physics()
+        let all = w.visits_all()
         if !(w.step_at(ground, 0.0f32, tick) is .Ok(_)) || !(all.step_at(ground, 0.0f32, tick) is .Ok(_)) { return false }
         if w.digest_u64() != all.digest_u64() { return false }
     }
@@ -221,18 +228,18 @@ test "who sleeps on a moving deck moves with it while others are left out" {
     for i in 0u64..20u64 {
         let (a, crate_at) = w.find_body("crate${i}")
         let (b, rider_at) = w.find_body("rider${i}")
-        assert a && b && w.entries[crate_at].pose.sleeping && w.entries[rider_at].pose.sleeping
-        assert !w.sleep_groups.within[crate_at] && w.sleep_groups.within[rider_at]
+        assert a && b && w.entries[crate_at].view().pose.sleeping && w.entries[rider_at].view().pose.sleeping
+        assert !w.sleep_groups.view().within[crate_at] && w.sleep_groups.view().within[rider_at]
     }
     let (_, middle) = w.find_body("rider10")
-    let before = w.entries[middle].pose.translation[0u64]
+    let before = w.entries[middle].view().pose.translation[0u64]
     assert stays_equal(mut w, ground, 91u32, 60u32)
-    assert w.entries[middle].pose.sleeping
-    assert w.entries[middle].pose.translation[0u64] > before + 0.5f32
+    assert w.entries[middle].view().pose.sleeping
+    assert w.entries[middle].view().pose.translation[0u64] > before + 0.5f32
     // Without its deck a rider falls
     assert w.apply("deck", .Enabled { enabled: false }) is .Ok(_)
     assert stays_equal(mut w, ground, 151u32, 20u32)
-    assert !w.entries[middle].pose.sleeping && w.entries[middle].pose.velocity[1u64] < -1.0f32
+    assert !w.entries[middle].view().pose.sleeping && w.entries[middle].view().pose.velocity[1u64] < -1.0f32
 }
 
 /// A deck that floats and is pushed by forces alone. A ball rolls on it and pulls a box by a rope, and
@@ -282,7 +289,7 @@ priv fn play_barge() -> (u64, u64, u64, u32, u64) {
     let partly: u64 = 0u64
     let differs: u32 = 0u32
     for tick in 1u32..=150u32 {
-        let all = w.clone_physics()
+        let all = w.visits_all()
         let divided = w.has_sleep_groups
         let done = w.step_at(ground, 0.0f32, tick) is .Ok(_) && all.step_at(ground, 0.0f32, tick) is .Ok(_)
         if differs == 0u32 && (!done || w.digest_u64() != all.digest_u64()) { differs = tick }
@@ -319,7 +326,7 @@ priv fn balls_at_rest(ground: Terrain) -> Physics needs { std.test.Asserts } {
         assert w.insert("ball${i}", ball, [i.to_f32() * 2.0f32, 5.0f32, 0.0f32], NO_TURN) is .Ok(_)
     }
     for tick in 1u32..=80u32 { assert w.step_at(ground, 0.0f32, tick) is .Ok(_) }
-    assert w.has_sleep_groups && w.sleep_groups.resting()
+    assert w.has_sleep_groups && w.sleep_groups.view().resting()
     w
 }
 
@@ -329,7 +336,7 @@ test "balls that rest without gravity fall when some comes" {
     w.config.gravity = [0.0f32, -9.81f32, 0.0f32]
     assert w.step_at(ground, 0.0f32, 81u32) is .Ok(_)
     for i in 0u64..20u64 {
-        assert !w.entries[i].pose.sleeping && w.entries[i].pose.velocity[1u64] < -0.1f32
+        assert !w.entries[i].view().pose.sleeping && w.entries[i].view().pose.velocity[1u64] < -0.1f32
     }
 }
 
@@ -340,10 +347,10 @@ test "a row wakes the body it changes and leaves the others out" {
     let rows = Vec.new<BodyRow>()
     rows.push(BodyRow.velocity(body, [0.0f32, 1.0f32, 0.0f32]))
     assert w.apply_rows(rows.view_of()) is .Ok(_)
-    assert w.has_sleep_groups && !w.sleep_groups.resting()
-    let all = w.clone_physics()
+    assert w.has_sleep_groups && !w.sleep_groups.view().resting()
+    let all = w.visits_all()
     assert w.step_at(ground, 0.0f32, 81u32) is .Ok(_) && all.step_at(ground, 0.0f32, 81u32) is .Ok(_)
-    assert w.has_sleep_groups && w.sleep_groups.active_bodies.len() == 1u64
+    assert w.has_sleep_groups && w.sleep_groups.view().active_bodies.len() == 1u64
     assert w.body_at(body) is .Some(e) && e.pose.velocity[1u64] == 1.0f32
     assert w.digest_u64() == all.digest_u64()
 }
@@ -352,30 +359,30 @@ test "what rests is asked again when the settings, the ground or the water chang
     let ground = Terrain.default()
     let w = balls_at_rest(ground)
     let n = w.entries.len()
-    assert w.sleep_groups.holds(w.config, ground, 0.0f32, false, n)
-    assert !w.sleep_groups.holds(w.config, ground, 0.5f32, false, n)
-    assert !w.sleep_groups.holds(PhysicsConfig.default(), ground, 0.0f32, false, n)
+    assert w.sleep_groups.view().holds(w.config, ground, 0.0f32, false, n)
+    assert !w.sleep_groups.view().holds(w.config, ground, 0.5f32, false, n)
+    assert !w.sleep_groups.view().holds(PhysicsConfig.default(), ground, 0.0f32, false, n)
     ground.water = .Sea
-    assert !w.sleep_groups.holds(w.config, ground, 0.0f32, false, n)
+    assert !w.sleep_groups.view().holds(w.config, ground, 0.0f32, false, n)
     ground.water = .Dry
     ground.elevation = 0.25f32
-    assert !w.sleep_groups.holds(w.config, ground, 0.0f32, false, n)
+    assert !w.sleep_groups.view().holds(w.config, ground, 0.0f32, false, n)
     // The water of a plugin moves with the clock
     ground.elevation = 0.0f32
-    assert !w.sleep_groups.holds(w.config, ground, 0.0f32, true, n)
+    assert !w.sleep_groups.view().holds(w.config, ground, 0.0f32, true, n)
     // Colours carry nobody
     ground.elevation = 0.0f32
     ground.turf = 0x102030u32
-    assert w.sleep_groups.holds(w.config, ground, 0.0f32, false, n)
+    assert w.sleep_groups.view().holds(w.config, ground, 0.0f32, false, n)
 }
 
-test "neither the text of a state nor a copy knows which bodies are left out" {
+test "the text of a state does not know which bodies are left out, and a copy goes on leaving them out" {
     let ground = Terrain.default()
     let w = balls_at_rest(ground)
     let copy = w.clone_physics()
-    assert !copy.has_sleep_groups
-    assert w.snapshot_json() == copy.snapshot_json()
+    assert copy.has_sleep_groups && copy.sleep_groups.shares(w.sleep_groups)
     w.forget_sleep_groups()
+    assert copy.has_sleep_groups && w.snapshot_json() == copy.snapshot_json()
     assert w.digest_u64() == copy.digest_u64()
 }
 
@@ -387,7 +394,7 @@ test "an unrelated piece can leave without disturbing resting contacts" {
         assert w.insert("stack${i}", b, [0.0f32, 0.5f32 + i.to_f32() * 1.01f32, 0.0f32], NO_TURN) is .Ok(_)
     }
     for tick in 1u32..=120u32 { assert w.step_at(ground, -10.0f32, tick) is .Ok(_) }
-    assert w.has_sleep_groups && w.sleep_groups.resting()
+    assert w.has_sleep_groups && w.sleep_groups.view().resting()
     assert !w.events.is_empty()
 
     assert w.insert_piece("stack0", "far", box_of(0.1f32, 0.1f32, 0.1f32), [90.0f32, 2.0f32, 0.0f32], NO_TURN) is .Ok(_)
@@ -420,15 +427,15 @@ priv fn resting_row() -> Result<Physics, str> {
 }
 
 priv fn group_left_out(w: Physics, i: u64) -> bool {
-    if !w.has_sleep_groups || w.sleep_groups.within[i] { return false }
-    let g = w.sleep_groups.body_group[i]
-    g == NONE_U32 || !w.sleep_groups.awake[g.to_u64()]
+    if !w.has_sleep_groups || w.sleep_groups.view().within[i] { return false }
+    let g = w.sleep_groups.view().body_group[i]
+    g == NONE_U32 || !w.sleep_groups.view().awake[g.to_u64()]
 }
 
 priv fn idle_boxes(w: Physics) -> u64 {
     let n = 0u64
     for i in 0u64..w.entries.len() {
-        if w.entries[i].id.starts_with("box") && group_left_out(w, i) { n += 1u64 }
+        if w.entries[i].view().id.starts_with("box") && group_left_out(w, i) { n += 1u64 }
     }
     n
 }
@@ -459,7 +466,7 @@ test "batched static motion wakes intermediate contacts and publishes final boun
     let (_, wall_at) = w.find_body("wall")
     let (_, other_at) = w.find_body("other")
     let copies = 0u64
-    for item in w.sleep_groups.rest_bvh.items {
+    for item in w.sleep_groups.view().rest_bvh.view().items {
         assert item.entry_idx.to_u64() != other_at
         if item.entry_idx.to_u64() == wall_at { copies += 1u64 }
     }
@@ -548,7 +555,7 @@ test "sparse sleep groups: joints that come, go, change or break wake only their
         assert stays_equal(mut w, t, 121u32, 1u32)
         assert w.broken_joints.len() == (if what == 6u64 { 1u64 } else { 0u64 })
         for i in 0u64..w.entries.len() {
-            let id = w.entries[i].id
+            let id = w.entries[i].view().id
             if id.starts_with("box") { assert group_left_out(w, i) == (id != a && id != b) }
         }
         assert stays_equal(mut w, t, 122u32, 400u32)

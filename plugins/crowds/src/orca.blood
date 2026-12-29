@@ -715,19 +715,6 @@ pub fn OrcaCsrGrid.empty() -> OrcaCsrGrid {
     }
 }
 
-pub fn OrcaCsrGrid.clone_grid(g: OrcaCsrGrid) -> OrcaCsrGrid {
-    let bc = Vec.with_capacity<u32>(g.bucket_counts.len()); bc.append_copy(g.bucket_counts)
-    let bo = Vec.with_capacity<u32>(g.bucket_offsets.len()); bo.append_copy(g.bucket_offsets)
-    let bcur = Vec.with_capacity<u32>(g.bucket_cursor.len()); bcur.append_copy(g.bucket_cursor)
-    let ent = Vec.with_capacity<CsrAgentEntry>(g.entries.len()); ent.append_copy(g.entries)
-    let t0 = Vec.with_capacity<u32>(g.tier0_indices.len()); t0.append_copy(g.tier0_indices)
-    OrcaCsrGrid {
-        cell_size: g.cell_size, inv_cell_size: g.inv_cell_size, bucket_mask: g.bucket_mask
-        bucket_counts: move bc, bucket_offsets: move bo, bucket_cursor: move bcur
-        entries: move ent, tier0_indices: move t0
-    }
-}
-
 @deterministic
 @overflow(wrap)
 @inline
@@ -908,7 +895,7 @@ priv fn solve_tier0_agent_orca(
 // ============================================================================
 
 /// 50,000-agent hierarchical LOD + ZoneGraph + Parallel ORCA engine.
-/// Held inside `CrowdsWorldTables` so `without_tables` / `take_tables` stays strictly O(1)!
+/// The copies of a plug-in state share it until a step writes it.
 pub struct CrowdLodWorld {
     pub agents: Vec<LodAgent>
     pub scratch_next: Vec<LodAgent>
@@ -957,22 +944,6 @@ pub fn CrowdLodWorld.with_capacity(n: u64) -> CrowdLodWorld {
         lod_cfg: CrowdLodConfig.default()
         stats: LodStats.zero()
         tick: 0u32
-    }
-}
-
-pub fn CrowdLodWorld.clone_world(w: CrowdLodWorld) -> CrowdLodWorld {
-    let ag = Vec.with_capacity<LodAgent>(w.agents.len()); ag.append_copy(w.agents)
-    let sn = Vec.with_capacity<LodAgent>(w.scratch_next.len()); sn.append_copy(w.scratch_next)
-    let lbo = Vec.with_capacity<u32>(w.lane_bin_offsets.len()); lbo.append_copy(w.lane_bin_offsets)
-    let lbc = Vec.with_capacity<u32>(w.lane_bin_counts.len()); lbc.append_copy(w.lane_bin_counts)
-    let lbs = Vec.with_capacity<u32>(w.lane_bin_sizes.len()); lbs.append_copy(w.lane_bin_sizes)
-    let mbf = Vec.with_capacity<MergeBranch>(w.merge_branches_flat.len()); mbf.append_copy(w.merge_branches_flat)
-    let mof = Vec.with_capacity<u32>(w.merge_owners_flat.len()); mof.append_copy(w.merge_owners_flat)
-    CrowdLodWorld {
-        agents: move ag, scratch_next: move sn, grid: w.grid.clone_grid()
-        lane_bin_offsets: move lbo, lane_bin_counts: move lbc, lane_bin_sizes: move lbs
-        merge_branches_flat: move mbf, merge_owners_flat: move mof
-        orca_params: w.orca_params, lod_cfg: w.lod_cfg, stats: w.stats, tick: w.tick
     }
 }
 
@@ -1524,49 +1495,64 @@ priv fn step_single_lod_agent(
 /// using `std.sync.SimPool.par_chunks_mut` with **0-ULP bit-exact `1T == 2T == 4T` determinism**!
 @deterministic
 pub fn CrowdLodWorld.step(mut w: CrowdLodWorld, mut zg: ZoneGraph, dt: f32) {
-    let n = w.agents.len()
+    zg.ensure_flat_lut()
+    w.begin_step(zg)
+    w.arbitrate_merges(mut zg)
+    w.finish_step(zg, dt)
+}
+
+/// The first part of a step: the level of detail of each agent, the grid of the near ones and how full the
+/// lanes are. The lanes must have their flat tables (`ensure_flat_lut`).
+@deterministic
+pub fn CrowdLodWorld.begin_step(mut w: CrowdLodWorld, zg: ZoneGraph) {
     w.tick = w.tick + 1u32
+    w.merge_branches_flat.clear()
+    w.merge_owners_flat.clear()
+    if w.agents.is_empty() { return }
+    // One pass gives the level of detail, the grid and the density
+    w.prepare_lod_grid_and_bins(zg)
+}
+
+/// The second part: who may pass where lanes meet. Only a graph with such places is written to.
+@deterministic
+pub fn CrowdLodWorld.arbitrate_merges(mut w: CrowdLodWorld, mut zg: ZoneGraph) {
+    let n = w.agents.len()
+    if n == 0u64 { return }
+    for mi in 0u64..zg.merges.len() {
+        let bids = Vec.new<MergeBid>()
+        let branches = zg.merges[mi].branches.view_of()
+        for ai in 0u64..n {
+            let a = w.agents[ai]
+            if (a.tier_flags & AGENT_FLAG_ACTIVE) == 0u32 || a.tier() == LOD_TIER_AMBIENT || a.lane_id == 0u32 { continue }
+            for bi in 0u64..branches.len() {
+                let br = branches[bi]
+                if br.lane_id != a.lane_id { continue }
+                if a.lane_s >= br.trigger_s && a.lane_s <= br.exit_s {
+                    bids.push(MergeBid {
+                        agent_id: a.id
+                        branch_idx: bi.to_u32()
+                        priority: br.priority
+                        wait_ticks: a.wait_ticks()
+                        dist_to_stop: pe_math.f32_max(br.stop_s - a.lane_s, 0.0f32)
+                        inside: if a.lane_s > br.stop_s { 1u32 } else { 0u32 }
+                    })
+                    break
+                }
+            }
+        }
+        zg.merges[mi].arbitrate(bids.view_of())
+        w.merge_branches_flat.append_copy(zg.merges[mi].branches)
+        w.merge_owners_flat.append_copy(zg.merges[mi].active_owners)
+    }
+}
+
+/// The last part: every agent moves.
+@deterministic
+pub fn CrowdLodWorld.finish_step(mut w: CrowdLodWorld, zg: ZoneGraph, dt: f32) {
+    let n = w.agents.len()
     if n == 0u64 { return }
     if w.scratch_next.len() != n {
         w.scratch_next = Vec.filled<LodAgent>(n, LodAgent.default())
-    }
-
-    // 0. Ensure flattened zero-copy LUT cache is built (0-alloc no-op on steady-state ticks!)
-    zg.ensure_flat_lut()
-
-    // 1-2. Fused single-pass LOD update + Tier 0 CSR grid build + Tier 1 density histogram!
-    w.prepare_lod_grid_and_bins(zg)
-
-    // 3. Deterministic MergeZone priority arbitration (when merges are authored)
-    w.merge_branches_flat.clear()
-    w.merge_owners_flat.clear()
-    if !zg.merges.is_empty() {
-        for mi in 0u64..zg.merges.len() {
-            let bids = Vec.new<MergeBid>()
-            let branches = zg.merges[mi].branches.view_of()
-            for ai in 0u64..n {
-                let a = w.agents[ai]
-                if (a.tier_flags & AGENT_FLAG_ACTIVE) == 0u32 || a.tier() == LOD_TIER_AMBIENT || a.lane_id == 0u32 { continue }
-                for bi in 0u64..branches.len() {
-                    let br = branches[bi]
-                    if br.lane_id != a.lane_id { continue }
-                    if a.lane_s >= br.trigger_s && a.lane_s <= br.exit_s {
-                        bids.push(MergeBid {
-                            agent_id: a.id
-                            branch_idx: bi.to_u32()
-                            priority: br.priority
-                            wait_ticks: a.wait_ticks()
-                            dist_to_stop: pe_math.f32_max(br.stop_s - a.lane_s, 0.0f32)
-                            inside: if a.lane_s > br.stop_s { 1u32 } else { 0u32 }
-                        })
-                        break
-                    }
-                }
-            }
-            zg.merges[mi].arbitrate(bids.view_of())
-            w.merge_branches_flat.append_copy(zg.merges[mi].branches)
-            w.merge_owners_flat.append_copy(zg.merges[mi].active_owners)
-        }
     }
 
     // 4. Parallel double-buffered step across ALL agents via `std.sync.SimPool.par_chunks_mut`!

@@ -123,7 +123,8 @@ pub struct HeightField {
     pub rows: u64
     pub spacing: f32
     pub origin: [f32; 2]
-    pub cm: Vec<i16>
+    /// Shared by all copies of the ground
+    pub cm: std.Cow<Vec<i16>>
     pub window: Option<GroundWindow> = .None
 }
 
@@ -196,47 +197,7 @@ pub fn Terrain.valley() -> Terrain {
     t
 }
 
-pub fn Terrain.clone_terrain(t: Terrain) -> Terrain {
-    let paths = Vec.with_capacity<Trail>(t.paths.len())
-    for i in 0u64..t.paths.len() {
-        let points = Vec.with_capacity<[f32; 2]>(t.paths[i].points.len())
-        points.append_copy(t.paths[i].points)
-        paths.push(Trail { points: move points, width: t.paths[i].width })
-    }
-    let brushes = Vec.with_capacity<Brush>(t.brushes.len())
-    brushes.append_copy(t.brushes)
-    let field: Option<HeightField> = match t.field {
-        .Some(f) => {
-            let cm = Vec.with_capacity<i16>(f.cm.len())
-            cm.append_copy(f.cm)
-            .Some(HeightField { columns: f.columns, rows: f.rows, spacing: f.spacing, origin: f.origin, cm: move cm,
-                window: match f.window { .Some(w) => .Some(w.duplicate()), .None => .None } })
-        }
-        .None => .None
-    }
-    Terrain {
-        form: t.form
-        water: t.water
-        seed: t.seed
-        elevation: t.elevation
-        relief: t.relief
-        wavelength: t.wavelength
-        center: t.center
-        radius: t.radius
-        shore: t.shore
-        max_grade: t.max_grade
-        wade_depth: t.wade_depth
-        turf: t.turf
-        beach: t.beach
-        trail: t.trail
-        water_color: t.water_color
-        written_colors: t.written_colors.clone()
-        paths: move paths
-        brushes: move brushes
-        field: move field
-        surfaces: match t.surfaces { .Some(s) => .Some(s.clone_surfaces()), .None => .None }
-    }
-}
+pub fn Terrain.clone_terrain(t: Terrain) -> Terrain { t.clone() }
 
 /// Whether two grounds are the same in every field.
 @deterministic
@@ -263,7 +224,7 @@ pub fn Terrain.same(a: Terrain, b: Terrain) -> bool {
         (.None, .None) => true
         (.Some(f), .Some(g)) => {
             if f.columns != g.columns || f.rows != g.rows || f.spacing != g.spacing || f.origin != g.origin
-                || f.cm.len() != g.cm.len()
+                || f.cm.view().len() != g.cm.view().len()
             {
                 return false
             }
@@ -272,8 +233,7 @@ pub fn Terrain.same(a: Terrain, b: Terrain) -> bool {
                 (.None, .None) => {}
                 _ => return false
             }
-            for i in 0u64..f.cm.len() { if f.cm[i] != g.cm[i] { return false } }
-            true
+            std.Cow.shares(f.cm, g.cm) || f.cm.view() == g.cm.view()
         }
         _ => false
     }
@@ -364,8 +324,8 @@ pub fn Terrain.height(t: Terrain, x: f32, z: f32) -> f32 {
         let b = v - j.to_f32()
         let lo = f.columns * j + i
         let hi = lo + f.columns
-        let near = f.cm[lo].to_f32() * (1.0f32 - a) + f.cm[lo + 1u64].to_f32() * a
-        let far = f.cm[hi].to_f32() * (1.0f32 - a) + f.cm[hi + 1u64].to_f32() * a
+        let near = f.cm.view()[lo].to_f32() * (1.0f32 - a) + f.cm.view()[lo + 1u64].to_f32() * a
+        let far = f.cm.view()[hi].to_f32() * (1.0f32 - a) + f.cm.view()[hi + 1u64].to_f32() * a
         y += (near * (1.0f32 - b) + far * b) * 0.01f32
     }
     for i in 0u64..t.brushes.len() {
@@ -489,9 +449,9 @@ pub fn Terrain.validate(t: Terrain) -> Result<(), str> {
     if t.field is .Some(f) {
         let ok = on_map(f.origin) && within(f.spacing, 0.25f32, 128.0f32)
             && f.rows >= 2u64 && f.rows <= 4097u64 && f.columns >= 2u64 && f.columns <= 4097u64
-            && f.rows * f.columns == f.cm.len()
+            && f.rows * f.columns == f.cm.view().len()
         if ok {
-            for i in 0u64..f.cm.len() { if f.cm[i] == -32768i16 { ok = false } }
+            for i in 0u64..f.cm.view().len() { if f.cm.view()[i] == -32768i16 { ok = false } }
         }
         if !ok {
             return .Err("Expected 2–4097 rows and columns of signed centimetres (±32767), spacing 0.25–128 m")

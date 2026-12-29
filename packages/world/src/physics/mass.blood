@@ -45,7 +45,7 @@ pub fn MassProperties.is_empty(m: MassProperties) -> bool {
 
 /// Where the centre of mass is in the world.
 fn BodyEntry.center(e: BodyEntry) -> pe_math.DVec3 {
-    vec3_d(e.pose.translation).add(quat_d(e.pose.rotation).mul_vec3(vec3_d(e.body.center_of_mass)))
+    vec3_d(e.pose.translation).add(quat_d(e.pose.rotation).mul_vec3(vec3_d(e.body.view().center_of_mass)))
 }
 
 /// The principal axes of a body that is turned by `q`.
@@ -70,17 +70,17 @@ fn turn_tensor(axes: pe_math.DQuat, diagonal: pe_math.DVec3, v: pe_math.DVec3) -
 
 pub fn Physics.center_of_mass(w: Physics, id: str) -> Option<[f32; 3]> {
     let (found, i) = w.find_body(id)
-    if found { .Some(zero3(arr_f32(w.entries[i].center()))) } else { .None }
+    if found { .Some(zero3(arr_f32(w.entries[i].view().center()))) } else { .None }
 }
 
 /// The moments about the principal axes in kg m².
 pub fn Physics.principal_inertia(w: Physics, id: str) -> Option<[f32; 3]> {
     let (found, i) = w.find_body(id)
     if !found { return .None }
-    let values = arr_f32(w.entries[i].moments)
+    let values = arr_f32(w.entries[i].view().moments)
     if w.config.plane is .Some(pl) {
-        if w.entries[i].body.inertia is .None {
-            values[pl.depth()] = pl.moment(w.entries[i].body).to_f32()
+        if w.entries[i].view().body.view().inertia is .None {
+            values[pl.depth()] = pl.moment(w.entries[i].view().body.view()).to_f32()
         }
     }
     .Some(values)
@@ -89,17 +89,17 @@ pub fn Physics.principal_inertia(w: Physics, id: str) -> Option<[f32; 3]> {
 /// The axes that the moments belong to, in the axes of the body.
 pub fn Physics.principal_orientation(w: Physics, id: str) -> Option<[f32; 4]> {
     let (found, i) = w.find_body(id)
-    if found { .Some(w.entries[i].principal ?? IDENTITY_QUAT) } else { .None }
+    if found { .Some(w.entries[i].view().principal ?? IDENTITY_QUAT) } else { .None }
 }
 
 /// Gives a body other mass properties. Whether anything changed is the answer, and `Physics.touch`
 /// has to follow then.
 fn BodyEntry.change_mass(mut e: BodyEntry, edit: MassProperties, plane: Option<Plane>) -> Result<bool, str> {
-    if !(e.body.kind is .Dynamic) { return .Err("Changing mass properties requires a dynamic body") }
+    if !(e.body.view().kind is .Dynamic) { return .Err("Changing mass properties requires a dynamic body") }
     if edit.is_empty() || (!(edit.inertia is .None) && edit.auto_inertia) {
         return .Err("Expected mass, centerOfMass, inertia or autoInertia. Cannot specify both inertia and autoInertia")
     }
-    let next = e.body.clone_body()
+    let next = e.body.view().clone_body()
     if edit.mass is .Some(m) { next.mass = m }
     if edit.center_of_mass is .Some(c) { next.center_of_mass = c }
     // Axes count only with moments of their own. Alone they are refused, whatever the body has
@@ -111,15 +111,15 @@ fn BodyEntry.change_mass(mut e: BodyEntry, edit: MassProperties, plane: Option<P
     if plane is .Some(axis) { axis.check_body(next, e.pose.rotation)? }
     next.check_mass()?
     next.check_around()?
-    next.check_solids(e.built)?
+    next.check_solids(e.built.view())?
     next.canonicalize()
-    let same = next.mass == e.body.mass && next.center_of_mass == e.body.center_of_mass
-        && next.inertia == e.body.inertia && next.inertia_orientation == e.body.inertia_orientation
+    let same = next.mass == e.body.view().mass && next.center_of_mass == e.body.view().center_of_mass
+        && next.inertia == e.body.view().inertia && next.inertia_orientation == e.body.view().inertia_orientation
     if same { return .Ok(false) }
 
-    let (moments, principal) = next.mass_frame(e.built)
+    let (moments, principal) = next.mass_frame(e.built.view())
     let (velocity, angular_velocity, torque) = e.motion_for_mass(next, moments, principal, edit.keep, plane)?
-    e.body = move next
+    e.body = std.Cow.new(move next)
     e.moments = moments
     e.principal = principal
     e.pose.velocity = velocity
@@ -135,15 +135,15 @@ fn BodyEntry.motion_for_mass(
     e: BodyEntry, next: Body, moments: pe_math.DVec3, principal: Option<[f32; 4]>, keep: MassKeep, plane: Option<Plane>,
 ) -> Result<([f32; 3], [f32; 3], [f32; 3]), str> {
     let q = quat_d(e.pose.rotation)
-    let shift = q.mul_vec3(vec3_d(next.center_of_mass).sub(vec3_d(e.body.center_of_mass)))
+    let shift = q.mul_vec3(vec3_d(next.center_of_mass).sub(vec3_d(e.body.view().center_of_mass)))
     let v = vec3_d(e.pose.velocity)
     let spin = vec3_d(e.pose.angular_velocity)
     match keep {
         .Velocity => { v = v.add(spin.cross(shift)) }
         .Momentum => {
-            let p = v.scale(e.body.mass.to_f64())
+            let p = v.scale(e.body.view().mass.to_f64())
             spin = if plane is .Some(ax) {
-                dvec3_over(spin.scale(ax.moment(e.body)).sub(shift.cross(p)), ax.moment(next))
+                dvec3_over(spin.scale(ax.moment(e.body.view())).sub(shift.cross(p)), ax.moment(next))
             } else {
                 let around = turn_tensor(turned_axes(e.principal, q), e.moments, spin).sub(shift.cross(p))
                 turn_tensor(turned_axes(principal, q), dvec3_recip(moments), around)

@@ -363,7 +363,8 @@ fn StreamLive.stamp_scope(mut st: StreamLive, project: Project, grid: CellGrid, 
 fn StreamLive.needs_stamps(st: StreamLive, a: Arcade, delta: StreamStepDelta, size: u32, old: CellCoord) -> bool {
     if !st.stamped { return false }
     if !delta.removed.is_empty() || !delta.added.is_empty() { return true }
-    for row in a.sdk.actors {
+    for i in 0u64..a.sdk.actor_count() {
+        let row = a.sdk.actor(i)
         if !row.active || !row.id.contains(".c") { continue }
         if stream_stamp_home(row.id) is .None { continue }
         if CellAddress.new(old, row.translation, size) is .Ok(at) && !st.is_resident(at.cell) { return true }
@@ -374,7 +375,7 @@ fn StreamLive.needs_stamps(st: StreamLive, a: Arcade, delta: StreamStepDelta, si
 fn Arcade.open_stamps(mut a: Arcade, project: Project, tick: u32) -> Result<(), str> {
     let .Some(lv) = a.runtime.levels else { return .Ok(()) }
     if !(lv.stream is .Some(live) && live.stamped) { return .Ok(()) }
-    let owned = lv.clone_level()
+    let owned = lv.clone()
     let .Some(st) = owned.stream else { return .Ok(()) }
     let .Some(grid) = lv.grid else { return .Err("missing grid") }
     let scope = st.stamp_scope(project, grid, [])?
@@ -385,15 +386,15 @@ fn Arcade.open_stamps(mut a: Arcade, project: Project, tick: u32) -> Result<(), 
         }
     }
     a.sdk_on = a.sdk_on || setup.enabled
-    let indices = Vec.with_capacity<u64>(a.sdk.actors.len())
-    for actor in a.sdk.actors {
-        if scope.find_entity(actor.id) is .Some(i) { indices.push(i) }
+    let indices = Vec.with_capacity<u64>(a.sdk.actor_count())
+    for at in 0u64..a.sdk.actor_count() {
+        if scope.find_entity(a.sdk.actor(at).id) is .Some(i) { indices.push(i) }
     }
     if !setup.roster.legacy_view {
-        check_script_slots(a.sdk.actors.len(), scope.budgets().simulation.sdk_slots)?
-        a.telemetry.record_slots(a.sdk.actors.len())
+        check_script_slots(a.sdk.actor_count(), scope.budgets().simulation.sdk_slots)?
+        a.telemetry.record_slots(a.sdk.actor_count())
     }
-    a.hierarchy = setup.roster.links(scope, indices.view_of())
+    a.hierarchy = std.Cow.new(setup.roster.links(scope, indices.view_of()))
     a.open_plant_bends(scope, indices, true)?
     a.open_emitters(scope, indices, tick)
     let (tb, ta, ts, tst) = a.physics.body_counts()

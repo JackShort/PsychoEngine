@@ -120,8 +120,8 @@ fn WheelPlan.empty() -> WheelPlan {
 }
 
 priv fn WheelPlan.add_force(mut plan: WheelPlan, gi: u32, e: BodyEntry, point: pe_math.DVec3, force: pe_math.DVec3) {
-    if !(e.body.kind is .Dynamic) { return }
-    let torque = if e.body.lock_rotation {
+    if !(e.body.view().kind is .Dynamic) { return }
+    let torque = if e.body.view().lock_rotation {
         pe_math.DVec3.zero()
     } else {
         point.sub(e.center()).cross(force)
@@ -167,9 +167,9 @@ priv fn wheel_entry_velocity(e: BodyEntry, p: pe_math.DVec3, hz: f64) -> pe_math
 
 @deterministic
 priv fn wheel_inverse_mass(e: BodyEntry, p: pe_math.DVec3, axis: pe_math.DVec3) -> f64 {
-    if !(e.body.kind is .Dynamic) { return 0.0 }
-    let inv = 1.0 / e.body.mass.to_f64()
-    if !e.body.lock_rotation {
+    if !(e.body.view().kind is .Dynamic) { return 0.0 }
+    let inv = 1.0 / e.body.view().mass.to_f64()
+    if !e.body.view().lock_rotation {
         let lever = p.sub(e.center()).cross(axis)
         inv += lever.dot(turn_tensor(turned_axes(e.principal, quat_d(e.pose.rotation)), dvec3_recip(e.moments), lever))
     }
@@ -207,9 +207,9 @@ priv fn Physics.wheel_contacts_at(
     place: u64,
     wheels: [Wheel],
 ) -> Result<Vec<WheelContact>, str> {
-    let entry = w.entries[place]
+    let entry = w.entries[place].view()
     let id = entry.id
-    let body = entry.body
+    let body = entry.body.view()
     if !(body.kind is .Dynamic) || body.sensor || !entry.pose.enabled || wheels.len() > MAX_WHEELS {
         return .Err("Wheel contacts require a solid dynamic chassis and at most ${MAX_WHEELS} wheels")
     }
@@ -222,7 +222,7 @@ priv fn Physics.wheel_contacts_at(
         let p = vec3_d(entry.pose.translation).add(q.mul_vec3(vec3_d(wheel.mount)))
         let axis = q.mul_vec3(vec3_d(wheel.axis)).normalize()
         let d = axis.scale(wheel.rest_length.to_f64())
-        let a = Asked.new_in(.Sphere { radius: wheel.radius }, .None, p, q, d, w.config.plane)
+        let a = Asked.new_in(.Sphere { radius: wheel.radius }, std.Cow.new(Built.None), p, q, d, w.config.plane)
         a.layer = body.layer
         a.mask = body.mask
         a.sensors = false
@@ -246,7 +246,7 @@ priv fn Physics.wheel_contacts_at(
             let n = vec3_d(h.normal).normalize()
             let (has_surf, surf_idx) = w.find_body(h.id)
             let hz = HZ.to_f64() / w.step_rate.to_f64()
-            let surf_v = if has_surf { wheel_entry_velocity(w.entries[surf_idx], point, hz) } else { pe_math.DVec3.zero() }
+            let surf_v = if has_surf { wheel_entry_velocity(w.entries[surf_idx].view(), point, hz) } else { pe_math.DVec3.zero() }
             let relative = wheel_entry_velocity(entry, point, hz).sub(surf_v)
             let direction = q.mul_vec3(vec3_d(wheel.forward))
             let forward = direction.sub(n.scale(direction.dot(n))).normalize()
@@ -260,13 +260,13 @@ priv fn Physics.wheel_contacts_at(
             let spring = wheel.stiffness.to_f64() * c.compression.to_f64()
             let damper = wheel.damping.to_f64() * relative.dot(n)
             let normal = pe_math.f64_max(spring - damper, 0.0)
-            let material = if has_surf { w.entries[surf_idx].body.friction } else { w.config.terrain_friction }
+            let material = if has_surf { w.entries[surf_idx].view().body.view().friction } else { w.config.terrain_friction }
             let grip = normal * std.f64.sqrt(material.to_f64() * wheel.friction.to_f64())
             let inv_fwd = wheel_inverse_mass(entry, point, forward)
-                + if has_surf { wheel_inverse_mass(w.entries[surf_idx], point, forward) } else { 0.0 }
+                + if has_surf { wheel_inverse_mass(w.entries[surf_idx].view(), point, forward) } else { 0.0 }
             let res_fwd = -relative.dot(forward) * hz / (inv_fwd * nw_f)
             let inv_lat = wheel_inverse_mass(entry, point, lateral)
-                + if has_surf { wheel_inverse_mass(w.entries[surf_idx], point, lateral) } else { 0.0 }
+                + if has_surf { wheel_inverse_mass(w.entries[surf_idx].view(), point, lateral) } else { 0.0 }
             let res_lat = -relative.dot(lateral) * hz / (inv_lat * nw_f)
             let brake = wheel.brake.to_f64()
             let drive = wheel.drive.to_f64() + pe_math.f64_clamp(res_fwd, -brake, brake)
@@ -285,10 +285,10 @@ priv fn Physics.wheel_contacts_at(
 fn Physics.plan_wheels(mut w: Physics, terrain: Terrain, is_partial: bool) -> Result<WheelPlan, str> {
     let plan = WheelPlan.empty()
     let wheeled = Vec.new<u32>()
-    let count = if is_partial { w.sleep_groups.active_bodies.len() } else { w.entries.len() }
+    let count = if is_partial { w.sleep_groups.view().active_bodies.len() } else { w.entries.len() }
     for k in 0u64..count {
-        let at = if is_partial { w.sleep_groups.active_bodies[k] } else { k.to_u32() }
-        let e = w.entries[at.to_u64()]
+        let at = if is_partial { w.sleep_groups.view().active_bodies[k] } else { k.to_u32() }
+        let e = w.entries[at.to_u64()].view()
         if e.pose.enabled && !e.wheels.is_empty() {
             wheeled.push(at)
         }
@@ -297,11 +297,11 @@ fn Physics.plan_wheels(mut w: Physics, terrain: Terrain, is_partial: bool) -> Re
     let use_tree = w.entries.len() >= 32u64
     let index = if use_tree {
         if !w.fixed_bvh_valid {
-            w.fixed_bvh = build_fixed_query_bvh(w.entries.view_of(), w.config.plane)
+            w.fixed_bvh = std.Cow.new(build_fixed_query_bvh(w.entries.view_of(), w.config.plane))
             w.fixed_bvh_valid = true
         }
         if !w.resting_bvh_valid {
-            w.resting_bvh = build_resting_query_bvh(w.entries.view_of(), w.config.plane)
+            w.resting_bvh = std.Cow.new(build_resting_query_bvh(w.entries.view_of(), w.config.plane))
             w.resting_bvh_valid = true
         }
         w.query_index()
@@ -319,13 +319,13 @@ fn Physics.plan_wheels(mut w: Physics, terrain: Terrain, is_partial: bool) -> Re
         std.sync.SimPool.par_chunks_mut(mut slots, share, |ci, mut chunk| {
             for i in 0u64..chunk.len() {
                 let at = w_ids[ci * share + i].to_u64()
-                chunk[i] = .Some(w.wheel_contacts_at(index, terrain, at, w.entries[at].wheels.view_of()))
+                chunk[i] = .Some(w.wheel_contacts_at(index, terrain, at, w.entries[at].view().wheels.view_of()))
             }
         })
     } else {
         for i in 0u64..nw {
             let at = wheeled[i].to_u64()
-            all_res.push(.Some(w.wheel_contacts_at(index, terrain, at, w.entries[at].wheels.view_of())))
+            all_res.push(.Some(w.wheel_contacts_at(index, terrain, at, w.entries[at].view().wheels.view_of())))
         }
     }
     for i in 0u64..nw {
@@ -339,10 +339,10 @@ fn Physics.plan_wheels(mut w: Physics, terrain: Terrain, is_partial: bool) -> Re
             if contacts[k].hit is .Some(h) {
                 let p = vec3_d(h.point)
                 let f = vec3_d(contacts[k].force)
-                plan.add_force(gi, w.entries[gi.to_u64()], p, f)
+                plan.add_force(gi, w.entries[gi.to_u64()].view(), p, f)
                 let (has_other, o_idx) = w.find_body(h.id)
                 if has_other {
-                    plan.add_force(o_idx.to_u32(), w.entries[o_idx], p, f.neg())
+                    plan.add_force(o_idx.to_u32(), w.entries[o_idx].view(), p, f.neg())
                 }
             }
         }
@@ -352,7 +352,7 @@ fn Physics.plan_wheels(mut w: Physics, terrain: Terrain, is_partial: bool) -> Re
     for i in 0u64..plan.force_bodies.len() {
         let (f, t) = plan.force_values[i]
         if !bounded3(arr_f32(f), MAX_FORCE) || !bounded3(arr_f32(t), MAX_FORCE) {
-            let id = w.entries[plan.force_bodies[i].to_u64()].id
+            let id = w.entries[plan.force_bodies[i].to_u64()].view().id
             return .Err("Wheel forces exceed body limits on ${id}")
         }
     }

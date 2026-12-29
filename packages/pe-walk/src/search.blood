@@ -405,7 +405,7 @@ pub fn LiveView.straight<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(v: L
         let .Some(next) = layer.pick([q[0u64], layer.at(here)[1u64], q[2u64]]) else { return false }
         if next != here {
             let ok = false
-            let edges = layer.spans[here.to_u64()].edges
+            let edges = layer.edges(here)
             for ei in 0u64..edges.len() {
                 if edges[ei].to == next && edges[ei].link is .None { ok = true; break }
             }
@@ -443,7 +443,7 @@ pub fn LiveView.beside<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(v: Liv
                 if (if ai > aj { ai } else { aj }) == ring {
                     let probe: [f32; 3] = [to[0u64] + i.to_f32() * sx, to[1u64], to[2u64] + j.to_f32() * sz]
                     if grid.column(probe) is .Some(col) {
-                        let cvec = layer.columns[col]
+                        let cvec = layer.columns.at(col)
                         for ci in 0u64..cvec.len() {
                             let n = cvec[ci]
                             let at = layer.at(n)
@@ -497,9 +497,9 @@ pub fn LiveView.check_link<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
     id: u16,
 ) -> Option<Block> fails { NavError } {
     let l = layer.link_at(mesh.config, id)
-    let pair = match layer.links[id.to_u64()] {
+    let pair = match layer.links.at(id.to_u64()) {
         .Resolved { pair } => pair
-        .Failed { reason } => return .Some(Block.new(reason, .None, .Some(l.id.clone())))
+        .Failed { reason } => return .Some(Block.new(reason.clone(), .None, .Some(l.id.clone())))
     }
     let a = layer.at(pair[0u64])
     let b = layer.at(pair[1u64])
@@ -908,7 +908,7 @@ pub fn Ticket.polygons(t: Ticket, layer: NavLayer) -> Vec<u32> {
     let polys = if layer.unmerged() { layer.compute_merge().polys } else { Vec.new<u32>() }
     for i in 0u64..t.cells.len() {
         let cell = t.cells[i].to_u64()
-        let pid = if polys.is_empty() { layer.spans[cell].poly } else { polys[cell] }
+        let pid = if polys.is_empty() { layer.spans.at(cell).poly } else { polys[cell] }
         if out.is_empty() || out[out.len() - 1u64] != pid {
             out.push(pid)
         }
@@ -954,7 +954,7 @@ pub fn Ticket.verify<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
         let c1 = t.cells[i + 1u64]
         let lid = t.link_at_index(i)
         let found_edge: Option<NavEdge> = .None
-        let edges = layer.spans[c0.to_u64()].edges
+        let edges = layer.edges(c0)
         for ei in 0u64..edges.len() {
             let e = edges[ei]
             if e.to == c1 && e.link == lid { found_edge = .Some(e); break }
@@ -1009,10 +1009,6 @@ pub struct SearchLabels {
 
 pub fn SearchLabels.new() -> SearchLabels {
     SearchLabels { items: Vec.new<SearchLabel>(), slots: Vec.filled<u32>(16u64, 0u32) }
-}
-
-pub fn SearchLabels.clone_labels(ls: SearchLabels) -> SearchLabels {
-    SearchLabels { items: ls.items.clone(), slots: ls.slots.clone() }
 }
 
 /// The slot that names the label of `cell`, or the empty one where it belongs
@@ -1127,27 +1123,6 @@ pub struct NavSearch {
     pub partial: bool
 }
 
-pub fn NavSearch.clone_search(s: NavSearch) -> NavSearch {
-    let open = Vec.with_capacity<OpenRank>(s.open.len())
-    for i in 0u64..s.open.len() { open.push(s.open[i]) }
-    let blockers = Vec.with_capacity<Block>(s.blockers.len())
-    for i in 0u64..s.blockers.len() { blockers.push(s.blockers[i].clone_block()) }
-    NavSearch {
-        start: s.start
-        stood: s.stood
-        end: s.end
-        started_on: s.started_on
-        tiled_revision: match s.tiled_revision { .Some(r) => .Some(r.clone()), .None => .None }
-        open: move open
-        labels: s.labels.clone_labels()
-        expansions: s.expansions
-        blockers: move blockers
-        leave: s.leave
-        near: s.near
-        partial: s.partial
-    }
-}
-
 pub enum SearchOutcome {
     Pending
     Ready { ticket: Ticket, cost: u32 }
@@ -1187,7 +1162,7 @@ priv fn LiveView.recover_start<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>
     v: LiveView<G, X, B>, mesh: NavMesh, layer: NavLayer, from: [f32; 3], start: u32,
 ) -> Option<u32> {
     let p = layer.profile
-    let cell = layer.spans[start.to_u64()]
+    let cell = layer.spans.at(start.to_u64())
     let f = p.filter(v.place)
     f.terrain = p.terrain
     // Whoever moves gets out of the way by itself, and is no floor
@@ -1201,11 +1176,11 @@ priv fn LiveView.recover_start<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>
     let sides: [(i32, i32); 4] = [(-1i32, 0i32), (1i32, 0i32), (0i32, -1i32), (0i32, 1i32)]
     for (x, z) in sides {
         let .Some(column) = layer.grid.offset(cell.column, x, z) else { continue }
-        for n in layer.columns[column] {
+        for n in layer.columns.at(column) {
             let next = layer.at(n)
             let distance = horiz_dist(from, next)
             // Of the floor there the plane counts, since a floor may rise all the way
-            let normal = pe_math.Vec3.from_array(layer.spans[n.to_u64()].normal)
+            let normal = pe_math.Vec3.from_array(layer.spans.at(n.to_u64()).normal)
             let way = way_of(from, next)
             if std.f32.abs(pe_math.Vec3.from_array(way).dot(normal)) > 0.004f32 * normal.y { continue }
             if distance >= horiz_dist(cell.at, next) { continue }
@@ -1240,7 +1215,7 @@ pub fn NavSearch.begin<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
         return .Blocked { block: Block.new("startOffMesh", .None, .None) }
     }
     let stood: Option<u32> = .None
-    let under = layer.spans[start.to_u64()]
+    let under = layer.spans.at(start.to_u64())
     if v.place != NO_PLACE && layer.profile.medium.is_walk() && under.normal[1u64] >= 0.99999f32
         && under.at[1u64] > from[1u64] + layer.profile.step_height + 0.004f32
     {
@@ -1262,7 +1237,7 @@ pub fn NavSearch.begin<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
             let best_d = 0.0f32
             let best_n: u32 = 0u32
             let found = false
-            let edges = layer.spans[start.to_u64()].edges
+            let edges = layer.edges(start)
             for ei in 0u64..edges.len() {
                 let e = edges[ei]
                 if e.link is .None {
@@ -1464,7 +1439,7 @@ pub fn NavSearch.advance<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
         } else if n == s.end {
             return s.trace(v, mesh, layer, profile, to)?
         }
-        let edges = layer.spans[n.to_u64()].edges
+        let edges = layer.edges(n)
         for ei in 0u64..edges.len() {
             let edge = edges[ei]
             let prior = s.labels.get(edge.to)
@@ -1785,7 +1760,7 @@ pub fn NavMesh.regions<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
     }
     for i in 0u64..n {
         if blocked[i] { continue }
-        let edges = layer.spans[i].edges
+        let edges = layer.spans.at(i).edges
         for ei in 0u64..edges.len() {
             let e = edges[ei]
             let j = e.to.to_u64()
@@ -1998,7 +1973,7 @@ pub fn NavMesh.overlay<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
         let row_bytes = std.bytes.Bytes.with_capacity(grid.width)
         for col in 0u64..grid.width {
             let state: u8 = 45u8 // '-'
-            let cvec = layer.columns[row * grid.width + col]
+            let cvec = layer.columns.at(row * grid.width + col)
             for ci in 0u64..cvec.len() {
                 let at = layer.at(cvec[ci])
                 let vis = match q.ceiling { .Some(cy) => at[1u64] <= cy, .None => true }

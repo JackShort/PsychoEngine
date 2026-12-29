@@ -22,9 +22,13 @@ priv fn TrioSet.new() -> TrioSet {
     TrioSet { order: Vec.new<u64>(), crowds: .None, npc: .None, nav: .None }
 }
 
+priv fn trio_nav(s: TrioSet) -> Option<view pe_navigation.SimState> {
+    match s.nav { .Some(state) => .Some(state), .None => .None }
+}
+
 impl world.PluginServices for TrioSet {
     fn current_walk(s: TrioSet) -> Option<world.WalkView> {
-        let .Some(n) = world.plugin_view(s.nav) else { return .None }
+        let .Some(n) = trio_nav(s) else { return .None }
         world.PluginServices.current_walk(n)
     }
     fn walkable(s: TrioSet, point: pe_math.Vec3) -> Option<bool> {
@@ -56,61 +60,7 @@ impl world.PluginSet for TrioSet {
         .Ok(TrioSet { order: move order, crowds: move cr_st, npc: move npc_st, nav: move nav_st })
     }
 
-    fn duplicate(s: TrioSet) -> TrioSet {
-        let cr_copy: Option<SimState> = match s.crowds {
-            .Some(st) => match world.PluginServices.without_tables(st) {
-                .Some(c) => { c.tables = st.tables.clone_tables(); .Some(move c) }
-                .None => .None
-            }
-            .None => .None
-        }
-        let npc_copy: Option<pe_npc.SimState> = match s.npc {
-            .Some(st) => match world.PluginServices.without_tables(st) {
-                .Some(c) => { c.tables = st.tables.clone_tables(); .Some(move c) }
-                .None => .None
-            }
-            .None => .None
-        }
-        let nav_copy = s.nav.clone()
-        TrioSet { order: s.order.clone(), crowds: move cr_copy, npc: move npc_copy, nav: move nav_copy }
-    }
-
-    fn copy_for_checkpoint(s: TrioSet) -> TrioSet {
-        let kept = world.PluginSet.copy_without_tables(s)
-        kept.nav = s.nav.clone()
-        move kept
-    }
-
-    fn copy_without_tables(s: TrioSet) -> TrioSet {
-        let cr_copy: Option<SimState> = match s.crowds { .Some(st) => world.PluginServices.without_tables(st), .None => .None }
-        let npc_copy: Option<pe_npc.SimState> = match s.npc { .Some(st) => world.PluginServices.without_tables(st), .None => .None }
-        let nav_copy: Option<pe_navigation.SimState> = match s.nav { .Some(st) => world.PluginServices.without_tables(st), .None => .None }
-        TrioSet { order: s.order.clone(), crowds: move cr_copy, npc: move npc_copy, nav: move nav_copy }
-    }
-
-    fn move_tables(mut s: TrioSet, mut from: TrioSet) {
-        if s.crowds.take() is .Some(a) {
-            if from.crowds.take() is .Some(b) {
-                world.PluginServices.take_tables(mut a, mut b)
-                from.crowds = .Some(move b)
-            }
-            s.crowds = .Some(move a)
-        }
-        if s.npc.take() is .Some(a) {
-            if from.npc.take() is .Some(b) {
-                world.PluginServices.take_tables(mut a, mut b)
-                from.npc = .Some(move b)
-            }
-            s.npc = .Some(move a)
-        }
-        if s.nav.take() is .Some(a) {
-            if from.nav.take() is .Some(b) {
-                world.PluginServices.take_tables(mut a, mut b)
-                from.nav = .Some(move b)
-            }
-            s.nav = .Some(move a)
-        }
-    }
+    fn duplicate(s: TrioSet) -> TrioSet { s.clone() }
 
     fn run(
         mut s: TrioSet, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
@@ -420,7 +370,7 @@ test "crowds_author_ctx_real_project_storage_configure_inspect_clear" {
 }
 
 // ============================================================================
-// 4. W7-F3 Regression Tests: O(1) `without_tables`, `floor==None` safety, live query
+// 4. W7-F3 Regression Tests: cheap copies, `floor==None` safety, live query
 // ============================================================================
 
 priv fn build_crowds_scaling_state(n_agents: u64) -> Option<(SimState, world.Physics, world.Poses, world.Terrain)> {
@@ -438,45 +388,35 @@ priv fn build_crowds_scaling_state(n_agents: u64) -> Option<(SimState, world.Phy
     let .Ok(run) = world.Run.start_with(p, "", world.StillModule.new(), TrioSet.new(), 13u32) else { return .None }
     if !(run.step_n(2u32) is .Ok(_)) { return .None }
     let .Some(st) = run.plugins.crowds.take() else { return .None }
-    .Some((move st, run.state.play.physics.clone_physics(), run.state.play.poses.clone_poses(), run.state.play.terrain.clone_terrain()))
+    .Some((move st, run.state.play.physics.clone_physics(), run.state.play.poses.clone(), run.state.play.terrain.clone_terrain()))
 }
 
-test "crowds_without_tables_o1_scaling_zero_pecr_and_rollback_fork_parity" {
+test "crowds: a copy costs the same for small and large surfaces, and going back is exact" {
     let fwd_allocs = Vec.new<u64>()
-    let rb_allocs = Vec.new<u64>()
     for n in [8u64, 120u64] {
         let .Some((st, _phys, _poses, _terr)) = build_crowds_scaling_state(n) else { assert false; return }
         assert st.crowds.members.len() > n
         assert !st.crowds.grid.agents.is_empty()
         let b0 = std.perf.heap_allocs()
-        let .Some(step) = world.PluginServices.without_tables(st) else { assert false; return }
-        world.PluginServices.take_tables(mut step, mut st)
+        let step = st.clone()
         fwd_allocs.push(std.perf.heap_allocs() - b0)
-        assert !step.crowds.grid_omitted
         assert step.crowds.grid.agents.len() == step.crowds.members.len()
 
-        let b1 = std.perf.heap_allocs()
-        world.PluginServices.take_tables(mut st, mut step)
-        rb_allocs.push(std.perf.heap_allocs() - b1)
-        assert !st.crowds.grid_omitted
         assert st.crowds.grid.agents.len() == st.crowds.members.len()
     }
-    // Exact O(1) allocation scaling invariant: zero PECR serialize/JSON/restore, zero grid/GPU clones!
-    std.test.assert_eq("crowds forward without_tables+take_tables O(1) allocs", fwd_allocs[0u64], fwd_allocs[1u64])
-    std.test.assert_eq("crowds rollback take_tables O(1) allocs", rb_allocs[0u64], rb_allocs[1u64])
+    // A copy costs the same whatever the size of the surfaces.
+    std.test.assert_eq("crowds copy allocs", fwd_allocs[0u64], fwd_allocs[1u64])
 
     // Verify rollback after stepping restores exact PECR snapshot bytes!
     let .Some((st, phys, poses, terr)) = build_crowds_scaling_state(24u64) else { assert false; return }
     let snap_before = pe_plugin.PluginState.snapshot(st)
-    let .Some(staged) = world.PluginServices.without_tables(st) else { assert false; return }
-    world.PluginServices.take_tables(mut staged, mut st)
+    let staged = st.clone()
     let plugin: Sim<TrioSet> = Sim {}
     let at3 = world.PluginTick.at(3u32, 13u32, -10.0f32)
     assert (try world.WorldPlugin.pre_physics(plugin, mut staged, at3, terr, TrioSet.new(), mut phys, mut poses)).is_ok()
     assert (try world.WorldPlugin.post_physics(plugin, mut staged, at3, terr, TrioSet.new(), mut phys, mut poses)).is_ok()
     assert pe_plugin.PluginState.snapshot(staged) != snap_before
-    // Roll back aborted step into `st`
-    world.PluginServices.take_tables(mut st, mut staged)
+    // The state itself is as it was.
     assert pe_plugin.PluginState.snapshot(st) == snap_before
 }
 
@@ -524,10 +464,10 @@ test "crowds_world_probe_is_safe_returns_false_on_none_floor_and_live_query_pari
 }
 
 // ============================================================================
-// 5. UE6-T3-C: WorldPlugin ZoneGraph + ORCA + 50k LOD O(1) `without_tables` Guard
+// 5. Lanes and a crowd of 50,000 on them: a copy is cheap and keeps its own
 // ============================================================================
 
-test "crowds_world_plugin_zonegraph_orca_50k_o1_without_tables_guard" {
+test "crowds: a copy costs the same for a small and a very large crowd on lanes, and keeps its own" {
     let crowds_cfg = "{\"active\":true,\"orca\":{\"enabled\":true,\"timeHorizon\":2.0},\"groups\":[{\"group\":1,\"style\":1,\"limits\":[2.5,8.0,6.0,0.1]}]}"
     let e_m1 = ",{\"id\":\"z1\",\"name\":\"z1\",\"components\":{\"Transform\":{\"translation\":[-2,0.9,0]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}},\"PluginData\":{\"crowds.Member\":{\"id\":1,\"group\":1,\"slot\":1}}}}"
     let e_m2 = ",{\"id\":\"z2\",\"name\":\"z2\",\"components\":{\"Transform\":{\"translation\":[2,0.9,0]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}},\"PluginData\":{\"crowds.Member\":{\"id\":2,\"group\":1,\"slot\":2}}}}"
@@ -560,24 +500,80 @@ test "crowds_world_plugin_zonegraph_orca_50k_o1_without_tables_guard" {
     }
     assert lod_q.contains("\"total\":500")
 
-    // Verify STRICT O(1) `without_tables` + `take_tables` allocations with 500 vs 50,000 LOD agents!
     let .Some(st) = run.plugins.crowds.take() else { assert false; return }
-    assert st.tables.orca_enabled && st.tables.lod_world.agents.len() == 500u64
-
+    assert st.orca_enabled && st.lod_world.view().agents.len() == 500u64
     let a0 = std.perf.heap_allocs()
-    let .Some(step_small) = world.PluginServices.without_tables(st) else { assert false; return }
-    world.PluginServices.take_tables(mut step_small, mut st)
+    let small = st.clone()
     let allocs_500 = std.perf.heap_allocs() - a0
-    world.PluginServices.take_tables(mut st, mut step_small)
+    assert small.lod_world.shares(st.lod_world) && small.zones.shares(st.zones)
 
-    // Scale `tables.lod_world` up 100x to 50,000 agents -> `without_tables + take_tables` MUST stay O(1)!
-    let _ = st.tables.lod_world.spawn_on_zone_graph(st.tables.zone_graph, 49_500u64, 0.3f32, 1.2f32, 1.8f32, 99u32)
-    assert st.tables.lod_world.agents.len() == 50_000u64
+    let lod = st.lod_world.edit()
+    let _ = lod[0u64].spawn_on_zone_graph(st.zones.view(), 49_500u64, 0.3f32, 1.2f32, 1.8f32, 99u32)
+    assert st.lod_world.view().agents.len() == 50_000u64 && small.lod_world.view().agents.len() == 500u64
 
     let a1 = std.perf.heap_allocs()
-    let .Some(step_50k) = world.PluginServices.without_tables(st) else { assert false; return }
-    world.PluginServices.take_tables(mut step_50k, mut st)
-    let allocs_50k = std.perf.heap_allocs() - a1
-    assert step_50k.tables.lod_world.agents.len() == 50_000u64
-    std.test.assert_eq("50k ZoneGraph+ORCA without_tables+take_tables O(1) allocs", allocs_500, allocs_50k)
+    let large = st.clone()
+    std.test.assert_eq("requests for a copy", std.perf.heap_allocs() - a1, allocs_500)
+
+    // A step of the copy leaves the state as it was. No crowds merge here, so the lanes stay shared.
+    let was = st.lod_world.view().digest_u64()
+    large.step_lanes(1.0f32 / 60.0f32)
+    assert large.lod_world.view().digest_u64() != was && st.lod_world.view().digest_u64() == was
+    assert large.zones.shares(st.zones)
+}
+
+test "crowds: lanes, their meeting places and the crowd on them come back from a saved state" {
+    let p = build_trio_project("{\"crowds\":{\"active\":true,\"groups\":[{\"group\":1}]}}", "", "{\"form\":\"flat\"}", "")
+    let .Ok(run) = world.Run.start_with(p, "", world.StillModule.new(), TrioSet.new(), 19u32) else { assert false; return }
+    let .Some(plain) = run.plugins.crowds.take() else { assert false; return }
+    let bare = pe_plugin.PluginState.snapshot(plain)
+    assert lanes_start(bare.view_of()) == bare.len()
+
+    let game = plain.clone()
+    let zones = game.zones.edit()
+    let knots = [
+        SplineKnot.new([0.0f32, 0.0f32, 0.0f32], ZERO, 2.0f32, 1.6f32), SplineKnot.new([20.0f32, 0.0f32, 10.0f32], ZERO, 2.0f32, 1.6f32),
+        SplineKnot.new([0.0f32, 0.0f32, 20.0f32], ZERO, 2.0f32, 1.6f32), SplineKnot.new([-20.0f32, 0.0f32, 10.0f32], ZERO, 2.0f32, 1.6f32),
+    ]
+    assert zones[0u64].add_lane(1u32, ZONE_SPLINE_CATMULL_ROM, true, 0.5f32, 0u32, knots, 32u32).is_ok()
+    let corridor = ZoneCorridor.default()
+    corridor.id = 1u32
+    corridor.lane_id = 1u32
+    corridor.sub_lane_count = 3u32
+    assert zones[0u64].add_corridor(corridor).is_ok()
+    let branch = MergeBranch.default()
+    branch.lane_id = 1u32
+    branch.trigger_s = 5.0f32
+    branch.stop_s = 10.0f32
+    branch.exit_s = 14.0f32
+    assert zones[0u64].add_merge(4u32, [10.0f32, 0.0f32, 5.0f32], 3.0f32, 1u32, 90u32, [branch]).is_ok()
+    // The samples of a moved lane differ in the last digit from newly baked ones.
+    zones[0u64].shift([0.3f32, 0.1f32, -0.7f32])
+    let lod = game.lod_world.edit()
+    let _ = lod[0u64].spawn_on_zone_graph(game.zones.view(), 200u64, 0.3f32, 1.2f32, 1.8f32, 7u32)
+    game.orca_enabled = true
+    game.orca_params.time_horizon = 2.0f32
+    for _ in 0u64..40u64 { game.step_lanes(1.0f32 / 60.0f32) }
+
+    let saved = pe_plugin.PluginState.snapshot(game)
+    let back = plain.clone()
+    assert (try pe_plugin.PluginState.restore(mut back, saved.view_of())) is .Ok(_)
+    assert back.orca_enabled && back.orca_params == game.orca_params
+    assert back.lod_world.view().agents.len() == 200u64 && back.lod_world.view().stats == game.lod_world.view().stats
+    assert pe_plugin.PluginState.snapshot(back) == saved
+    for _ in 0u64..60u64 {
+        game.step_lanes(1.0f32 / 60.0f32)
+        back.step_lanes(1.0f32 / 60.0f32)
+    }
+    assert back.lod_world.view().digest_u64() == game.lod_world.view().digest_u64()
+    assert back.zones.view().digest_u64() == game.zones.view().digest_u64()
+
+    // A damaged block changes nothing, and a state without lanes takes them away again.
+    let broken = saved.clone()
+    let from = lanes_start(broken.view_of())
+    broken[from] = 9u8
+    assert (try pe_plugin.PluginState.restore(mut back, broken.view_of())) is .Err(_)
+    assert back.lod_world.view().agents.len() == 200u64
+    assert (try pe_plugin.PluginState.restore(mut back, bare.view_of())) is .Ok(_)
+    assert back.lod_world.view().agents.is_empty() && back.zones.view().lanes.is_empty() && !back.orca_enabled
 }

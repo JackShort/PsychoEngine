@@ -1,6 +1,4 @@
-/// Regression tests for ER-141 `emitter_book.blood` callers:
-/// 1. `record_world_trails_ordered` wired to `RecordingOrder.new(places)`.
-/// 2. `follow_emitters` / `emitter_pose` 1-entry `LastEmitterColor` pigment cache.
+/// `follow_emitters` and the one-entry pigment cache of `emitter_pose`.
 namespace world
 
 priv fn eb_test_place(id: str, actor: Option<str>, rate: f32, space: EmitterSpace) -> EmitterPlace {
@@ -9,55 +7,6 @@ priv fn eb_test_place(id: str, actor: Option<str>, rate: f32, space: EmitterSpac
         local: pe_math.Mat4.identity(), position: [0.0f32; 3], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
         rate, color: [1.0f32; 3], config: EmitterConfig { space }
     }
-}
-
-priv fn eb_births(trails: pe_codec.SortedMap<EmitterTrail>, k: str) -> u32 {
-    match trails.get_view(k) { .Some(t) => t.total_births, .None => 0u32 }
-}
-
-test "record_world_trails_ordered interleaves unmounted and mounted runs via RecordingOrder" {
-    // Stage order: unmounted sites sorted ("a", "m", "z") followed by mounted sites sorted ("b", "local_only", "y").
-    // RecordingOrder interleaves them as ["a", "b", "local_only", "m", "y", "z"] matching SortedMap key order directly.
-    let places = [
-        eb_test_place("a", .None, 60.0f32, .World),
-        eb_test_place("m", .None, 120.0f32, .World),
-        eb_test_place("z", .None, 180.0f32, .World),
-        eb_test_place("b", .Some("b"), 240.0f32, .World),
-        eb_test_place("local_only", .Some("local_only"), 60.0f32, .Local),
-        eb_test_place("y", .Some("y"), 300.0f32, .World),
-    ]
-    let order = EmitterPlace.recording_order(places)
-    assert order.len() == 6u64
-    assert places[order[0u64]].id == "a"
-        && places[order[1u64]].id == "b"
-        && places[order[2u64]].id == "local_only"
-        && places[order[3u64]].id == "m"
-        && places[order[4u64]].id == "y"
-        && places[order[5u64]].id == "z"
-
-    let mounted = EmitterMount { pose: .Some(EmitterPose {}), before: .Some(EmitterPose {}), member: true, enabled: true }
-    let mounts = [EmitterMount {}, EmitterMount {}, EmitterMount {}, mounted, mounted, mounted]
-
-    let trails = pe_codec.SortedMap.new<EmitterTrail>()
-    for tick in 1u32..=2u32 {
-        assert record_world_trails_ordered(places, mounts, tick, mut trails) is .Ok(())
-    }
-    assert trails.len() == 5u64
-    assert trails.get_view("local_only") is .None
-    std.test.assert_eq("births after 2 ticks", [eb_births(trails, "a"), eb_births(trails, "b"), eb_births(trails, "m"), eb_births(trails, "y"), eb_births(trails, "z")], [2u32, 8u32, 4u32, 10u32, 6u32])
-
-    // Missing middle key triggers rebuild pass without double-recording the already-matched prefix.
-    let _ = trails.remove("m")
-    assert record_world_trails_ordered(places, mounts, 3u32, mut trails) is .Ok(())
-    std.test.assert_eq("births after rebuild", [eb_births(trails, "a"), eb_births(trails, "b"), eb_births(trails, "m"), eb_births(trails, "y"), eb_births(trails, "z")], [3u32, 12u32, 2u32, 15u32, 9u32])
-
-    // Duplicate ID across unmounted + mounted runs is rejected cleanly.
-    let dup_places = [
-        eb_test_place("a", .None, 60.0f32, .World),
-        eb_test_place("a", .Some("a"), 60.0f32, .World),
-    ]
-    let dup_mounts = [EmitterMount {}, mounted]
-    assert record_world_trails_ordered(dup_places, dup_mounts, 4u32, mut trails) is .Err(msg) && msg.contains("duplicate emitter ID")
 }
 
 test "follow_emitters 1-entry color cache matches emitter_pose across steady, mixed, and transition pools" {
@@ -85,7 +34,7 @@ test "follow_emitters 1-entry color cache matches emitter_pose across steady, mi
     }
     poses.finish_tick()
 
-    let slots = Vec.new<Option<u64>>()
+    let slots = std.Cow.new(Vec.new<Option<u64>>())
     let mounts = Vec.new<EmitterMount>()
     follow_emitters(poses, places, mut slots, mut mounts)
     assert mounts.len() == 5u64

@@ -36,11 +36,11 @@ priv fn yard_project() -> Project {
 }
 
 priv fn seconds_of(poses: Poses, id: str) -> f32 {
-    match poses.get_view(id) { .Some(p) => p.seconds, .None => -1.0f32 }
+    if poses.ref_of(id) is .Some(who) && poses.place_of(who) is .Some(place) { poses.seconds_at(place) } else { -1.0f32 }
 }
 
 priv fn seconds_before(poses: Poses, id: str) -> f32 {
-    match poses.before(id) { .Some(p) => p.seconds, .None => -1.0f32 }
+    if poses.ref_of(id) is .Some(who) && poses.place_of(who) is .Some(place) { poses.seconds_before(place) } else { -1.0f32 }
 }
 
 priv fn place_of(poses: Poses, id: str) -> [f32; 3] {
@@ -48,7 +48,7 @@ priv fn place_of(poses: Poses, id: str) -> [f32; 3] {
 }
 
 priv fn place_before(poses: Poses, id: str) -> [f32; 3] {
-    match poses.before(id) { .Some(p) => p.at.translation, .None => [-1000.0f32, -1000.0f32, -1000.0f32] }
+    match poses.before_of(id) { .Some(p) => p.at.translation, .None => [-1000.0f32, -1000.0f32, -1000.0f32] }
 }
 
 priv fn height_of(poses: Poses, id: str) -> f32 {
@@ -59,10 +59,10 @@ test "only_what_can_change_has_a_pose" {
     let .Ok(a) = Arcade.from_project(yard_project()) else { assert false; return }
     assert a.poses.len() == 3u64
     assert a.poses.contains("crate") && a.poses.contains("floor") && a.poses.contains("flag")
-    assert a.sdk.actors.len() == 4u64
+    assert a.sdk.actor_count() == 4u64
 
     let .Some(p) = a.poses.get_view("crate") else { assert false; return }
-    assert p.visible && p.clip is .None && p.seconds == 0.0f32
+    assert p.visible && p.clip is .None && a.clock_of("crate") == 0.0f32
     assert p.tint[0u64] == 1.0f32 && p.tint[1u64] == 1.0f32 && p.tint[2u64] == 1.0f32
     assert p.emission == 1.0f32 && p.opacity == 1.0f32
     let .Some(f) = a.poses.get_view("flag") else { assert false; return }
@@ -75,7 +75,7 @@ test "sdk scenes keep scenery out of actor slots and script plans" {
     play.sdk_json = .Some(r#"{"version":1}"#)
     project.game.play = .Some(move play)
     let .Ok(a) = Arcade.from_project(project) else { assert false; return }
-    assert a.sdk.actors.len() == 3u64
+    assert a.sdk.actor_count() == 3u64
     assert a.sdk.find_actor("lamp") is .None
     assert a.poses.id_of("lamp") is .None
     let .Ok(plan) = ScriptPlan.from_project_full(project) else { assert false; return }
@@ -113,8 +113,9 @@ test "pooled graph children wait without advertising extra free slots" {
     scene.entities.push(move bow)
     let project = Project.new(move game, move scene)
     let .Ok(a) = Arcade.from_project(project) else { assert false; return }
-    assert a.sdk.actors.len() == 3u64
-    for actor in a.sdk.actors {
+    assert a.sdk.actor_count() == 3u64
+    for i in 0u64..a.sdk.actor_count() {
+        let actor = a.sdk.actor(i)
         assert !actor.active && actor.generation == 0u32
         let .Some(p) = a.poses.get_view(actor.id) else { assert false; return }
         assert !p.visible
@@ -309,12 +310,12 @@ test "camera arm invalid requests never become live" {
 
 test "actor pose keeps cold optional fields boxed and compact" {
     let pose_bytes = std.mem.size_of<ActorPose>()
-    std.test.assert_eq("ActorPose inline size", pose_bytes, 184u64)
-    std.test.assert_eq("boxed light option", std.mem.size_of<Option<std.Box<LightSpec>>>(), 8u64)
-    std.test.assert_eq("boxed emitter option", std.mem.size_of<Option<std.Box<ActorEmission>>>(), 8u64)
-    std.test.assert_eq("boxed animation option", std.mem.size_of<Option<std.Box<Animation>>>(), 8u64)
-    std.test.assert_eq("boxed staged option", std.mem.size_of<Option<std.Box<StagedPose>>>(), 8u64)
-    std.test.assert_eq("boxed billboard option", std.mem.size_of<Option<std.Box<Billboard>>>(), 8u64)
+    std.test.assert_eq("ActorPose inline size", pose_bytes, 176u64)
+    std.test.assert_eq("boxed light option", std.mem.size_of<Option<std.Cow<LightSpec>>>(), 8u64)
+    std.test.assert_eq("boxed emitter option", std.mem.size_of<Option<std.Cow<ActorEmission>>>(), 8u64)
+    std.test.assert_eq("boxed animation option", std.mem.size_of<Option<std.Cow<Animation>>>(), 8u64)
+    std.test.assert_eq("boxed staged option", std.mem.size_of<Option<std.Cow<StagedPose>>>(), 8u64)
+    std.test.assert_eq("boxed billboard option", std.mem.size_of<Option<std.Cow<Billboard>>>(), 8u64)
     // 24,265-actor scene inline array footprint stays under 5 MiB (was 30.73 MiB at 1,328 B/actor).
     assert 24265u64 * pose_bytes < 5u64 * 1024u64 * 1024u64
 

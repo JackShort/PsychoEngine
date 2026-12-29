@@ -83,7 +83,7 @@ impl world.PluginSet for OneVehicles {
 
     fn duplicate(s: OneVehicles) -> OneVehicles {
         let copy: Option<SimState> = match s.vehicles {
-            .Some(v) => .Some(v.duplicate())
+            .Some(v) => .Some(v.clone())
             .None => .None
         }
         OneVehicles {
@@ -95,26 +95,6 @@ impl world.PluginSet for OneVehicles {
             air_wind: s.air_wind
             air_wetness: s.air_wetness
         }
-    }
-
-    fn copy_without_tables(s: OneVehicles) -> OneVehicles {
-        let light: Option<SimState> = match s.vehicles {
-            .Some(v) => world.PluginServices.without_tables(v)
-            .None => .None
-        }
-        OneVehicles {
-            vehicles: move light
-            water_on: s.water_on
-            water_height: s.water_height
-            water_vel: s.water_vel
-            air_on: s.air_on
-            air_wind: s.air_wind
-            air_wetness: s.air_wetness
-        }
-    }
-
-    fn move_tables(mut s: OneVehicles, mut from: OneVehicles) {
-        world.hand_tables(mut s.vehicles, mut from.vehicles)
     }
 
     fn run(
@@ -324,7 +304,7 @@ test "a_parked_car_with_a_load_on_a_joint_stands_still" {
         let saved = w_snapshot(run)
         assert u32_le(saved.view_of(), 4u64) == 3u32
         let .Some(orig) = run.plugins.vehicles else { assert false; return }
-        let again = orig.duplicate()
+        let again = orig.clone()
         assert (try pe_plugin.PluginState.restore(mut again, saved.view_of())).is_ok()
         assert pe_plugin.PluginState.snapshot(again) == saved
 
@@ -803,10 +783,10 @@ priv fn vehicles_state_with_tables(n: u64) -> SimState {
     let vs = VehiclesState {
         tick: 1u32
         world_seed: 42u32
-        config: move cfg
+        config: std.Cow.new(move cfg)
         roads: move roads
         vehicles: move live
-        world_anchor: move anchor
+        world_anchor: std.Cow.new(move anchor)
         physics: VehiclePhysicsWorld.new()
         stage: StageView.default()
         atmo: UniformAtmoField.none()
@@ -820,46 +800,30 @@ priv fn vehicles_state_with_tables(n: u64) -> SimState {
     SimState { state: move vs }
 }
 
-test "vehicles without_tables and take_tables scale O(1) in static tables with exact rollback and replay" {
+test "vehicles: a copy costs the same for small and large tables, and going back is exact" {
     let step_allocs = Vec.new<u64>()
-    let dup_allocs = Vec.new<u64>()
     for n in [4u64, 200u64] {
         let base = vehicles_state_with_tables(n)
-        let before_dup = std.perf.heap_allocs()
-        let full = base.duplicate()
-        dup_allocs.push(std.perf.heap_allocs() - before_dup)
-        assert full.state.config.surfaces.len() == n
-        assert full.state.config.vehicles.len() == n
-        assert full.state.roads.len() == n
-        assert full.state.world_anchor.water_heights.len() == n
-
         let before_step = std.perf.heap_allocs()
-        let .Some(staged) = world.PluginServices.without_tables(base) else { assert false; return }
-        world.PluginServices.take_tables(mut staged, mut base)
+        let staged = base.clone()
         step_allocs.push(std.perf.heap_allocs() - before_step)
-        assert staged.state.config.surfaces.len() == n
-        assert staged.state.config.vehicles.len() == n
+        assert staged.state.config.view().surfaces.len() == n
+        assert staged.state.config.view().vehicles.len() == n
         assert staged.state.roads.len() == n
-        assert staged.state.world_anchor.water_heights.len() == n
+        assert staged.state.world_anchor.view().water_heights.len() == n
 
-        // Rollback returns config, roads, and anchor vectors with ZERO heap allocations!
-        let before_rb = std.perf.heap_allocs()
-        world.PluginServices.take_tables(mut base, mut staged)
-        assert std.perf.heap_allocs() - before_rb == 0u64
-        assert base.state.config.surfaces.len() == n
+        // The state itself is as it was.
+        assert base.state.config.view().surfaces.len() == n
         assert base.state.roads.len() == n
     }
     std.test.assert_eq("vehicles O(1) tick-copy heap allocs", step_allocs[0u64], step_allocs[1u64])
-    assert dup_allocs[1u64] > dup_allocs[0u64] + 2000u64
 
     // Rollback after command mutation restores bit-exact PEVH snapshot and tables
     let base = vehicles_state_with_tables(16u64)
     let baseline_snap = pe_plugin.PluginState.snapshot(base)
-    let .Some(staged) = world.PluginServices.without_tables(base) else { assert false; return }
-    world.PluginServices.take_tables(mut staged, mut base)
+    let staged = base.clone()
     let _ = handle_vehicles_command(mut staged.state, "drive", std.json.Value.parse("{\"target\":\"car\",\"throttle\":1.0,\"steer\":0.25,\"brake\":0.0,\"park\":0.0}") catch { _ => jnull() }, 2u32) catch { _ => jnull() }
     assert pe_plugin.PluginState.snapshot(staged) != baseline_snap
-    world.PluginServices.take_tables(mut base, mut staged)
     assert pe_plugin.PluginState.snapshot(base) == baseline_snap
 
     // Seek + replay determinism through `world.Run`

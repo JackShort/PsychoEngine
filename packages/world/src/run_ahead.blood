@@ -11,132 +11,14 @@ namespace world
 
 priv struct AheadCommit<M, P> {
     state: SimState
-    poses: Option<PoseStep>
-    previous_bodies: u64
-    motion_tables: bool
-    level_tables: bool = false
-    body_tables: bool = false
-    emitter_step: Option<EmitterStep> = .None
-    probe_fixed_gen: u64 = 0u64
-    probe_fixed_rows: u64 = 0u64
-    pose_tables: bool = false
-    pose_bodies_len: u64 = 0u64
-    inherited_decals: u64 = 0u64
-    actors: Option<ActorDelta>
-    materials: Option<ActorMaterialStep>
+    /// The change of the bodies that the tick began with. One that the run got since is not in it.
+    bodies: u64
+    /// Missing if the host brings the rules of the tick itself
     module: Option<M>
     plugins: P
-    walk: GroundStep
+    walk: WalkGround
     step: SimStep
     cmds: Vec<Command>
-}
-
-/// Level-scoped immutable tables and unchanged acceleration structures parked
-/// out of `shadow_state.play` during `checkpoint_copy`, then restored in O(1).
-priv struct ParkedTables {
-    terrain: Option<Terrain> = .None
-    sound_sources: Option<SoundSources> = .None
-    hierarchy: Vec<HierarchyLink> = []
-    policies: pe_codec.SortedMap<str> = pe_codec.SortedMap.new<str>()
-    spots: pe_codec.SortedMap<str> = pe_codec.SortedMap.new<str>()
-    material_schema: MaterialSchema = MaterialSchema {}
-    sound_events: pe_codec.SortedMap<SoundEventSpec> = pe_codec.SortedMap.new<SoundEventSpec>()
-    sound_param_specs: pe_codec.SortedMap<AudioParameterSpec> = pe_codec.SortedMap.new<AudioParameterSpec>()
-    sound_continuous: Vec<str> = []
-    sdk_behaviors: Vec<BehaviorDef> = []
-    indices: Option<BodyIndices> = .None
-    shape_versions: pe_codec.SortedMap<u64> = pe_codec.SortedMap.new<u64>()
-    shape_changes: pe_codec.SortedMap<Vec<ShapeChange>> = pe_codec.SortedMap.new<Vec<ShapeChange>>()
-    probe_fixed: Option<ProbeFixed> = .None
-    pose_numbers: Vec<u32> = []
-    pose_rows: Vec<u32> = []
-    pose_marks: Vec<u8> = []
-    pose_bodies: Vec<BodyRef> = []
-    pose_body_places: Vec<u32> = []
-    history: Option<EmitterHistory> = .None
-    decals: Vec<RuntimeDecal> = []
-    plant_bends: Vec<PlantTrack> = []
-}
-
-priv fn Arcade.park_immutable(
-    mut a: Arcade, level_tables: bool, body_tables: bool, park_probe: bool,
-    pose_tables: bool, park_pose_bodies: bool, park_history: bool, decal_base: Option<u64>,
-) -> ParkedTables {
-    let parked = ParkedTables { decals: a.runtime.park_decals(decal_base) }
-    if level_tables {
-        parked.plant_bends = std.mem.take(mut a.plant_bends)
-        parked.terrain = .Some(std.mem.replace(mut a.terrain, Terrain.default()))
-        parked.sound_sources = .Some(std.mem.replace(mut a.sound_sources, SoundSources.none()))
-        parked.hierarchy = std.mem.take(mut a.hierarchy)
-        parked.policies = std.mem.replace(mut a.runtime.policies, pe_codec.SortedMap.new<str>())
-        parked.spots = std.mem.replace(mut a.runtime.spots, pe_codec.SortedMap.new<str>())
-        parked.material_schema = std.mem.replace(mut a.runtime.material_schema, MaterialSchema {})
-        parked.sound_events = std.mem.replace(mut a.runtime.sound_rt.events, pe_codec.SortedMap.new<SoundEventSpec>())
-        parked.sound_param_specs = std.mem.replace(mut a.runtime.sound_rt.param_specs, pe_codec.SortedMap.new<AudioParameterSpec>())
-        parked.sound_continuous = std.mem.take(mut a.runtime.sound_rt.continuous)
-        parked.sdk_behaviors = std.mem.take(mut a.sdk.behaviors)
-    }
-    if body_tables {
-        parked.indices = .Some(std.mem.replace(mut a.physics.indices, BodyIndices.new()))
-        parked.shape_versions = std.mem.replace(mut a.physics.shape_versions, pe_codec.SortedMap.new<u64>())
-        parked.shape_changes = std.mem.replace(mut a.physics.shape_changes, pe_codec.SortedMap.new<Vec<ShapeChange>>())
-    }
-    if park_probe {
-        parked.probe_fixed = .Some(std.mem.replace(mut a.physics.probe_fixed, ProbeFixed.empty()))
-    }
-    if pose_tables {
-        parked.pose_numbers = std.mem.take(mut a.poses.numbers)
-        parked.pose_rows = std.mem.take(mut a.poses.rows)
-        parked.pose_marks = std.mem.take(mut a.poses.marks)
-    }
-    if park_pose_bodies {
-        parked.pose_bodies = std.mem.take(mut a.poses.bodies)
-        parked.pose_body_places = std.mem.take(mut a.poses.body_places)
-    }
-    if park_history {
-        parked.history = std.mem.take(mut a.history)
-    }
-    move parked
-}
-
-priv fn Arcade.restore_immutable(mut a: Arcade, move parked: ParkedTables) {
-    if !parked.plant_bends.is_empty() { a.plant_bends = move parked.plant_bends }
-    if !parked.decals.is_empty() { a.runtime.decals = move parked.decals }
-    if move parked.terrain is .Some(t) { a.terrain = move t }
-    if move parked.sound_sources is .Some(s) { a.sound_sources = move s }
-    if !parked.hierarchy.is_empty() { a.hierarchy = move parked.hierarchy }
-    if !parked.policies.is_empty() { a.runtime.policies = move parked.policies }
-    if !parked.spots.is_empty() { a.runtime.spots = move parked.spots }
-    if !parked.material_schema.ids.is_empty() || !parked.material_schema.layout.is_empty() {
-        a.runtime.material_schema = move parked.material_schema
-    }
-    if !parked.sound_events.is_empty() { a.runtime.sound_rt.events = move parked.sound_events }
-    if !parked.sound_param_specs.is_empty() { a.runtime.sound_rt.param_specs = move parked.sound_param_specs }
-    if !parked.sound_continuous.is_empty() { a.runtime.sound_rt.continuous = move parked.sound_continuous }
-    if !parked.sdk_behaviors.is_empty() { a.sdk.behaviors = move parked.sdk_behaviors }
-    if move parked.indices is .Some(idx) { a.physics.indices = move idx }
-    if !parked.shape_versions.is_empty() { a.physics.shape_versions = move parked.shape_versions }
-    if !parked.shape_changes.is_empty() { a.physics.shape_changes = move parked.shape_changes }
-    if move parked.probe_fixed is .Some(pf) { a.physics.probe_fixed = move pf }
-    if !parked.pose_numbers.is_empty() { a.poses.numbers = move parked.pose_numbers }
-    if !parked.pose_rows.is_empty() { a.poses.rows = move parked.pose_rows }
-    if !parked.pose_marks.is_empty() { a.poses.marks = move parked.pose_marks }
-    if !parked.pose_bodies.is_empty() { a.poses.bodies = move parked.pose_bodies }
-    if !parked.pose_body_places.is_empty() { a.poses.body_places = move parked.pose_body_places }
-    if move parked.history is .Some(h) { a.history = .Some(move h) }
-}
-
-priv fn Arcade.swap_level_tables(mut dst: Arcade, mut src: Arcade) {
-    std.mem.swap(mut dst.terrain, mut src.terrain)
-    std.mem.swap(mut dst.sound_sources, mut src.sound_sources)
-    std.mem.swap(mut dst.hierarchy, mut src.hierarchy)
-    std.mem.swap(mut dst.runtime.policies, mut src.runtime.policies)
-    std.mem.swap(mut dst.runtime.spots, mut src.runtime.spots)
-    std.mem.swap(mut dst.runtime.material_schema, mut src.runtime.material_schema)
-    std.mem.swap(mut dst.runtime.sound_rt.events, mut src.runtime.sound_rt.events)
-    std.mem.swap(mut dst.runtime.sound_rt.param_specs, mut src.runtime.sound_rt.param_specs)
-    std.mem.swap(mut dst.runtime.sound_rt.continuous, mut src.runtime.sound_rt.continuous)
-    std.mem.swap(mut dst.sdk.behaviors, mut src.sdk.behaviors)
 }
 
 priv enum AheadDone<M, P> {
@@ -164,16 +46,9 @@ pub struct Ahead<M, P> {
     open: bool
     /// Whether the shadow worker stopped after an error or game outcome.
     stopped: bool
-    // Each generation begins with a complete material table.
-    material_base: bool = false
-    /// Emitter history presence and epoch at the start of the previous tick,
-    /// enabling parallel worker computation with O(emitters) delta handoff.
-    has_history: bool = false
-    history_epoch: u64 = 0u64
-    body_revision: u64
-    probe_fixed_gen: u64 = 0u64
-    pose_bodies_len: u64 = 0u64
     shadow_state: SimState
+    /// The change of the bodies that the next tick begins with
+    bodies: u64
     shadow_module: M
     shadow_plugins: P
     shadow_walk: WalkGround
@@ -263,12 +138,6 @@ pub fn Run.begin_ahead<M: GameplayModule + std.Storable, P: PluginSet + std.Stor
 pub fn Run.detached_ahead<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(mut r: Run<M, P>) -> Option<Ahead<M, P>> {
     if r.state.tick >= r.state.limit || r.more_than_steps() { return .None }
     r.hand_progress()
-    let has_history = r.state.play.history is .Some(_)
-    let history_epoch = match r.state.play.history {
-        .Some(h) => h.book.epoch
-        .None => 0u64
-    }
-    let shadow_state = r.state.clone_state()
     let ahead = Ahead {
         until: r.state.tick
         revision: r.inputs.revision
@@ -279,12 +148,8 @@ pub fn Run.detached_ahead<M: GameplayModule + std.Storable, P: PluginSet + std.S
         head: 0u64
         open: true
         stopped: false
-        has_history
-        history_epoch
-        body_revision: r.state.play.physics.body_revision
-        probe_fixed_gen: r.state.play.physics.probe_fixed.generation
-        pose_bodies_len: r.state.play.poses.bodies.len()
-        shadow_state: move shadow_state
+        shadow_state: r.state.clone()
+        bodies: r.state.play.physics.body_revision
         shadow_module: r.module.clone_module()
         shadow_plugins: PluginSet.duplicate(r.plugins)
         shadow_walk: r.walk.duplicate()
@@ -340,60 +205,19 @@ priv fn Ahead.start_clock<M, P>(mut a: Ahead<M, P>) {
     a.shadow_state.play.metrics.stamp(0u64)
 }
 
-priv fn Ahead.prepare_one<M: GameplayModule, P: PluginSet>(
-    mut ahead: Ahead<M, P>, move row: Vec<Command>, tracked: bool = true,
-) -> AheadDone<M, P> {
+priv fn Ahead.prepare_one<M: GameplayModule, P: PluginSet>(mut ahead: Ahead<M, P>, move row: Vec<Command>) -> AheadDone<M, P> {
     if ahead.stopped { return .Empty }
-    if !(ahead.shadow_state.result is .None) {
-        return ahead.finished(move row, .Err("match_finished"), tracked)
-    }
+    if !(ahead.shadow_state.result is .None) { return ahead.finished(move row, .Err("match_finished")) }
     ahead.start_clock()
-    // The worker already owns a private shadow generation that stops on any
-    // error, so step directly without a redundant per-tick rollback staging
-    // copy and arm forward shadow tracking for incremental publication.
-    let compiled = GameplayModule.is_compiled_program(ahead.shadow_module)
-    let actor_tracked = tracked && PluginSet.tracks_actor_writes(ahead.shadow_plugins) &&
-        (!compiled || GameplayModule.tracks_actor_writes(ahead.shadow_module))
-    if actor_tracked {
-        ahead.shadow_state.play.sdk.begin_shadow_edits()
-        ahead.shadow_state.play.poses.begin_linked_step()
-        ahead.shadow_state.play.physics.begin_mesh_step(PluginSet.tracks_mesh_trees(ahead.shadow_plugins))
-        PluginSet.begin_shadow_tables(mut ahead.shadow_plugins)
-        ahead.shadow_walk.begin_ground_step(PluginSet.retains_fixed_walk(ahead.shadow_plugins))
-    }
+    // These states are private and stop at the first error, so there is nothing to go back to.
     ahead.shadow_state.play.physics.prepare_reads()
-    PluginSet.swap_walk(mut ahead.shadow_plugins, mut ahead.shadow_walk)
-    let next_tick = ahead.shadow_state.tick + 1u32
-    let events = Vec.new<SimEvent>()
-    let receipts = Vec.new<Receipt>()
-    let ended = ahead.shadow_state.play.step_tick(
-        mut ahead.shadow_module, mut ahead.shadow_plugins, next_tick,
-        ahead.shadow_state.player, ahead.shadow_state.seed, row.view_of(),
-        ahead.step_budget, mut events, mut receipts,
+    let result = ahead.shadow_state.step_in_place(
+        row.view_of(), mut ahead.shadow_module, mut ahead.shadow_plugins, mut ahead.shadow_walk, ahead.step_budget, .None,
     )
-    PluginSet.swap_walk(mut ahead.shadow_plugins, mut ahead.shadow_walk)
-    let result: Result<SimStep, str> = match move ended {
-        .Err(why) => .Err(move why)
-        .Ok(finish) => {
-            ahead.shadow_state.play.sdk.finish_actor_edits()
-            ahead.shadow_state.play.poses.finish_tick()
-            ahead.shadow_state.play.physics.finish_bodies()
-            ahead.shadow_state.play.record_emitters(next_tick)
-            let progress = ahead.shadow_state.play.progress.take_returned()
-            ahead.shadow_state.tick = next_tick
-            ahead.shadow_state.orders += row.len().to_u32()
-            if finish is .Some(me) {
-                ahead.shadow_state.result = .Some(move me)
-            } else if ahead.shadow_state.tick >= ahead.shadow_state.limit {
-                ahead.shadow_state.result = .Some(MatchEnd { winner: .None, reason: "tick_limit", tick: ahead.shadow_state.tick, active: [1u64] })
-            }
-            if PluginSet.has_own_water(ahead.shadow_plugins) {
-                ahead.shadow_state.play.water_records = PluginSet.surface_records(ahead.shadow_plugins)
-            }
-            .Ok(SimStep { events: move events, receipts: move receipts, progress: move progress })
-        }
+    if result is .Ok(_) && PluginSet.has_own_water(ahead.shadow_plugins) {
+        ahead.shadow_state.play.water_records = PluginSet.surface_records(ahead.shadow_plugins)
     }
-    ahead.finished(move row, move result, tracked, actor_tracked)
+    ahead.finished(move row, move result)
 }
 
 /// A late command for an earlier row invalidates the entire suffix. An
@@ -412,7 +236,6 @@ pub fn Ahead.stage<M: GameplayModule, P: PluginSet>(
     prepare: |mut SimState, mut M, mut P, mut WalkGround, move Vec<Command>| -> Vec<Command> from {},
 ) {
     if !a.follows(row) { return }
-    a.material_base = false
     row.staged = true
     row.commands = prepare(mut a.shadow_state, mut a.shadow_module, mut a.shadow_plugins, mut a.shadow_walk,
         std.mem.take(mut row.commands))
@@ -420,121 +243,42 @@ pub fn Ahead.stage<M: GameplayModule, P: PluginSet>(
 
 /// Finish a detached simulation after its linked guest has issued commands.
 /// Publication and command invalidation are shared with ordinary modules.
-/// Set tracked only if both callbacks use Physics methods for all body
-/// edits and keep the level motion tables immutable throughout the tick.
 pub fn Ahead.calculate_with<M: GameplayModule, P: PluginSet>(
     mut a: Ahead<M, P>, mut row: AheadRow<M, P>,
     step: |mut SimState, mut M, mut P, mut WalkGround, move Vec<Command>| -> (Vec<Command>, Result<SimStep, str>) from {},
-    tracked: bool = false,
-    // Only linked, uninterrupted ticks may rely on the material edit log.
-    tracked_materials: bool = false,
     // Linked hosts can apply only the changed world state JSON on the owner,
     // avoiding per-tick deep cloning and synchronous drop of script metadata.
     keep_module: bool = false,
-    // Both the callback and its plugins must route all writes through the decal API.
-    tracked_decals: bool = false,
 ) {
     if !a.follows(row) { return }
     a.until = row.tick
     a.through = row.through
     a.start_clock()
-    let decal_base: Option<u64> = if tracked_decals && !row.staged { .Some(a.shadow_state.play.runtime.decal_revision) } else { .None }
     let (commands, result) = step(mut a.shadow_state, mut a.shadow_module, mut a.shadow_plugins,
         mut a.shadow_walk, std.mem.take(mut row.commands))
     if result is .Ok(_) && PluginSet.has_own_water(a.shadow_plugins) {
         a.shadow_state.play.water_records = PluginSet.surface_records(a.shadow_plugins)
     }
-    row.outcome = a.finished(move commands, move result, tracked, tracked_materials && !row.staged, keep_module && !row.staged, decal_base)
+    row.outcome = a.finished(move commands, move result, keep_module && !row.staged)
 }
 
+/// Hands over a copy of the tick. The next one goes on from the same state, and the two share all
+/// that it leaves as it is.
 priv fn Ahead.finished<M: GameplayModule, P: PluginSet>(
-    mut ahead: Ahead<M, P>, move row: Vec<Command>, move result: Result<SimStep, str>, tracked: bool,
-    tracked_materials: bool = false, keep_module: bool = false, decal_base: Option<u64> = .None,
+    mut ahead: Ahead<M, P>, move row: Vec<Command>, move result: Result<SimStep, str>, keep_module: bool = false,
 ) -> AheadDone<M, P> {
     match move result {
         .Ok(st) => {
             if !(ahead.shadow_state.result is .None) { ahead.stopped = true }
             if ahead.timing { ahead.shadow_state.play.metrics.stamp(5u64) }
-            let previous = ahead.body_revision
-            ahead.body_revision = ahead.shadow_state.play.physics.body_revision
-            let compiled = GameplayModule.is_compiled_program(ahead.shadow_module)
-            let motion_tables = tracked && PluginSet.tracks_actor_writes(ahead.shadow_plugins) &&
-                (!compiled || GameplayModule.tracks_actor_writes(ahead.shadow_module))
-            let bodies = tracked && previous == ahead.body_revision &&
-                PluginSet.tracks_body_writes(ahead.shadow_plugins) &&
-                (!compiled || GameplayModule.tracks_body_writes(ahead.shadow_module))
-            let poses: Option<PoseStep> = if tracked { ahead.shadow_state.play.poses.capture_step() } else { .None }
-            let forward = ahead.shadow_state.play.sdk.undo.forward
-            let actors = ahead.shadow_state.play.sdk.take_shadow_edits()
-            let consecutive = tracked && forward && actors is .Some(_)
-            let ground = ahead.shadow_walk.finish_ground_step(consecutive)
-            let logged = consecutive && tracked_materials && PluginSet.tracks_material_writes(ahead.shadow_plugins)
-            let materials: Option<ActorMaterialStep> = if logged && ahead.material_base {
-                ahead.shadow_state.play.runtime.material_step()
-            } else { .None }
-            ahead.material_base = logged
-            let cur_has_history = ahead.shadow_state.play.history is .Some(_)
-            let cur_history_epoch = match ahead.shadow_state.play.history {
-                .Some(h) => h.book.epoch
-                .None => 0u64
-            }
-            let emitter_step: Option<EmitterStep> = if tracked && ahead.has_history && cur_has_history {
-                match ahead.shadow_state.play.history {
-                    .Some(h) => h.capture_step(ahead.shadow_state.tick, ahead.history_epoch)
-                    .None => .None
-                }
-            } else { .None }
-            ahead.has_history = cur_has_history
-            ahead.history_epoch = cur_history_epoch
-            let level_tables = motion_tables && ahead.shadow_state.play.runtime.levels is .None
-            let body_tables = bodies
-            let cur_probe_gen = ahead.shadow_state.play.physics.probe_fixed.generation
-            let cur_probe_rows = ahead.shadow_state.play.physics.probe_fixed.rows.len()
-            let probe_fixed_gen = if bodies && cur_probe_gen != 0u64 && cur_probe_gen == ahead.probe_fixed_gen {
-                cur_probe_gen
-            } else { 0u64 }
-            let probe_fixed_rows = if probe_fixed_gen != 0u64 { cur_probe_rows } else { 0u64 }
-            ahead.probe_fixed_gen = cur_probe_gen
-            let pose_tables = poses is .Some(_)
-            let cur_pose_bodies = ahead.shadow_state.play.poses.bodies.len()
-            let pose_bodies_len = if pose_tables && bodies && ahead.pose_bodies_len != 0u64 &&
-                cur_pose_bodies == ahead.pose_bodies_len &&
-                ahead.shadow_state.play.poses.body_places.len() == ahead.pose_bodies_len {
-                ahead.pose_bodies_len
-            } else { 0u64 }
-            ahead.pose_bodies_len = cur_pose_bodies
-            let reuse = CheckpointReuse {
-                poses: poses is .Some(_), bodies, motion_tables, meshes: consecutive && !bodies
-                previous: poses is .Some(_)
-                materials: materials is .Some(_)
-            }
-            let parked = ahead.shadow_state.play.park_immutable(
-                level_tables, body_tables, probe_fixed_gen != 0u64, pose_tables, pose_bodies_len != 0u64,
-                emitter_step is .Some(_), if consecutive { decal_base } else { .None },
-            )
-            let inherited_decals = parked.decals.len()
-            let state = ahead.shadow_state.checkpoint_copy(actors is .Some(_), false, reuse)
-            ahead.shadow_state.play.restore_immutable(move parked)
             let next_module: Option<M> = if keep_module { .None } else { .Some(ahead.shadow_module.clone_module()) }
+            let now = ahead.shadow_state.play.physics.body_revision
             let commit = AheadCommit {
-                state: move state
-                materials: move materials
-                inherited_decals
-                previous_bodies: previous
-                motion_tables
-                level_tables
-                body_tables
-                emitter_step: move emitter_step
-                probe_fixed_gen
-                probe_fixed_rows
-                pose_tables
-                pose_bodies_len
-                poses: move poses
-                actors: move actors
+                state: ahead.shadow_state.clone()
+                bodies: std.mem.replace(mut ahead.bodies, now)
                 module: move next_module
-                plugins: if consecutive { PluginSet.copy_for_next(ahead.shadow_plugins) }
-                    else { PluginSet.copy_for_checkpoint(ahead.shadow_plugins) }
-                walk: move ground
+                plugins: PluginSet.duplicate(ahead.shadow_plugins)
+                walk: ahead.shadow_walk.clone()
                 step: move st
                 cmds: move row
             }
@@ -581,7 +325,7 @@ pub fn Ahead.calculate<M: GameplayModule, P: PluginSet>(mut a: Ahead<M, P>, mut 
     if !a.follows(row) { return }
     a.until = row.tick
     a.through = row.through
-    row.outcome = a.prepare_one(std.mem.take(mut row.commands), !row.staged)
+    row.outcome = a.prepare_one(std.mem.take(mut row.commands))
 }
 
 pub fn Run.valid_ahead_row<M: GameplayModule, P: PluginSet>(r: Run<M, P>, tick: u32, stamp: u64) -> bool {
@@ -598,108 +342,32 @@ pub fn Run.publish_row<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Ru
         .Empty => .Ok(false)
         .Failed { error } => .Err(r.stop_before_commit(error))
         .Ready { commit } => {
-            .Ok(r.accept_prepared(tick, move commit))
+            if !r.has_bodies_of(commit) { return .Ok(false) }
+            r.accept_prepared(tick, move commit)
+            .Ok(true)
         }
     }
 }
 
-/// A queued row owns a snapshot distinct from the worker's mutable state.
-/// Both mailbox and local lookahead commit the row exactly once by move.
+/// Whether nobody edited a body since the tick took its copy. Commands have a stamp of their own.
+priv fn Run.has_bodies_of<M: GameplayModule, P: PluginSet>(r: Run<M, P>, commit: AheadCommit<M, P>) -> bool {
+    r.state.play.physics.body_revision == commit.bodies
+}
+
+/// The world of the tick takes the place of the one before it. Both mailbox and local lookahead
+/// commit a row exactly once by move.
 priv fn Run.accept_prepared<M: GameplayModule, P: PluginSet + std.Storable>(
     mut r: Run<M, P>, tick: u32, move commit: AheadCommit<M, P>,
-) -> bool {
-    if commit.state.play.metrics.timing { commit.state.play.metrics.resumed = profile_clock_ns() }
-    // Validate every predecessor before withdrawing any owned live rows.
-    if !PluginSet.shadow_tables_fit(commit.plugins, r.plugins) { return false }
-    if !commit.walk.fits(r.walk) { return false }
-    if !commit.state.play.runtime.decals_fit(r.state.play.runtime, commit.inherited_decals) { return false }
-    if commit.materials is .Some(edits) && !edits.fits(commit.state.play.runtime, r.state.play.runtime) { return false }
-    if commit.actors is .Some(changes) && !changes.fits(commit.state.play.sdk, r.state.play.sdk) { return false }
-    if r.state.play.physics.body_revision != commit.previous_bodies { return false }
-    if !commit.state.play.physics.meshes_fit(r.state.play.physics) { return false }
-    if commit.level_tables && !(r.state.play.runtime.levels is .None) { return false }
-    if commit.emitter_step is .Some(estep) {
-        let fits = match r.state.play.history {
-            .Some(h) => h.fits_step(estep)
-            .None => false
-        }
-        if !fits { return false }
-    }
-    if commit.probe_fixed_gen != 0u64 && (
-        r.state.play.physics.probe_fixed.generation != commit.probe_fixed_gen ||
-        r.state.play.physics.probe_fixed.rows.len() != commit.probe_fixed_rows
-    ) { return false }
-    if commit.pose_tables {
-        let n = r.state.play.poses.now.len()
-        if r.state.play.poses.numbers.len() != n || r.state.play.poses.rows.len() != n ||
-            r.state.play.poses.marks.len() != n || !r.state.play.poses.written.is_empty() { return false }
-    }
-    if commit.pose_bodies_len != 0u64 && (
-        r.state.play.poses.bodies.len() != commit.pose_bodies_len ||
-        r.state.play.poses.body_places.len() != commit.pose_bodies_len
-    ) { return false }
-    let count = commit.state.play.physics.motion_rows.len()
-    if count != 0u64 && count != r.state.play.physics.entries.len() { return false }
-    if move commit.poses is .Some(delta) {
-        if !commit.state.play.poses.accept_step(mut r.state.play.poses, move delta) { return false }
-    }
-    if commit.pose_tables {
-        std.mem.swap(mut r.state.play.poses.numbers, mut commit.state.play.poses.numbers)
-        std.mem.swap(mut r.state.play.poses.rows, mut commit.state.play.poses.rows)
-        std.mem.swap(mut r.state.play.poses.marks, mut commit.state.play.poses.marks)
-    }
-    if commit.pose_bodies_len != 0u64 {
-        std.mem.swap(mut r.state.play.poses.bodies, mut commit.state.play.poses.bodies)
-        std.mem.swap(mut r.state.play.poses.body_places, mut commit.state.play.poses.body_places)
-    }
-    if count != 0u64 {
-        std.mem.swap(mut r.state.play.physics.entries, mut commit.state.play.physics.entries)
-        commit.state.play.physics.restore_motion()
-    }
-    if commit.body_tables {
-        std.mem.swap(mut r.state.play.physics.indices, mut commit.state.play.physics.indices)
-        std.mem.swap(mut r.state.play.physics.shape_versions, mut commit.state.play.physics.shape_versions)
-        std.mem.swap(mut r.state.play.physics.shape_changes, mut commit.state.play.physics.shape_changes)
-    }
-    if commit.probe_fixed_gen != 0u64 {
-        std.mem.swap(mut r.state.play.physics.probe_fixed, mut commit.state.play.physics.probe_fixed)
-    }
-    if commit.motion_tables { commit.state.play.swap_motion_tables(mut r.state.play) }
-    if commit.level_tables { commit.state.play.swap_level_tables(mut r.state.play) }
-    if commit.inherited_decals != 0u64 {
-        std.mem.swap(mut commit.state.play.runtime.decals, mut r.state.play.runtime.decals)
-    }
-    if move commit.materials is .Some(edits) {
-        commit.state.play.runtime.receive_material_step(mut r.state.play.runtime, move edits)
-    }
-    if move commit.actors is .Some(changes) {
-        // The checks above inspected only the SDK. Pose acceptance never touches it.
-        let _ = commit.state.play.sdk.accept_shadow_edits(mut r.state.play.sdk, move changes)
-    }
+) {
+    let AheadCommit { state, bodies: _, module, plugins, walk, step, cmds } = move commit
+    if state.play.metrics.timing { state.play.metrics.resumed = profile_clock_ns() }
     r.paused_error = .None
-    commit.state.play.physics.receive_meshes(mut r.state.play.physics)
-    // Rebuild only the accepted tick from the committed pose delta. No
-    // per-worker heap copy or publication for the contact histories.
-    if commit.level_tables {
-        std.mem.swap(mut commit.state.play.plant_bends, mut r.state.play.plant_bends)
-        commit.state.play.plant_origin = r.state.play.plant_origin
-        commit.state.play.advance_plant_bends()
-    }
-    if move commit.emitter_step is .Some(estep) {
-        if std.mem.take(mut r.state.play.history) is .Some(h) {
-            let _ = h.apply_step(move estep)
-            commit.state.play.history = .Some(move h)
-        }
-    }
-    let old_state = std.mem.replace(mut r.state, move commit.state)
+    let old_state = std.mem.replace(mut r.state, move state)
     r.retire_state(move old_state)
-    if move commit.module is .Some(next_mod) { r.module = move next_mod }
-    if move commit.walk is .Replace { ground } { r.walk = move ground }
-    let next_p = move commit.plugins
-    PluginSet.move_tables(mut next_p, mut r.plugins)
-    r.replace_plugins(move next_p)
-    r.commit_stepped(tick, commit.cmds.view_of(), move commit.step)
-    true
+    if move module is .Some(next) { r.module = move next }
+    r.walk = move walk
+    r.replace_plugins(move plugins)
+    r.commit_stepped(tick, cmds.view_of(), move step)
 }
 
 /// Does the next outstanding step still describe this run and its inputs?
@@ -760,7 +428,9 @@ pub fn Run.take_ahead<M: GameplayModule, P: PluginSet + std.Storable>(
     ahead.done = move saved
     let result: Result<bool, str> = match move outcome {
         .Ready { commit } => {
-            .Ok(r.accept_prepared(next, move commit))
+            let fits = r.has_bodies_of(commit)
+            if fits { r.accept_prepared(next, move commit) }
+            .Ok(fits)
         }
         .Failed { error } => .Err(r.stop_before_commit(error))
         .Empty => {

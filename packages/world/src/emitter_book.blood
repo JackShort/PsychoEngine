@@ -236,8 +236,10 @@ pub fn EmitterPlace.tick(p: EmitterPlace, mount: EmitterMount, trail: EmitterTra
     let pose = match mount.pose {
         .Some(pose) if mount.member => pose
         _ => {
-            let n = trail.samples.len()
-            let (at, turn) = if n > 0u64 { (trail.samples[n - 1u64].position, trail.samples[n - 1u64].rotation) } else { (p.position, p.rotation) }
+            let (at, turn) = if trail.samples.is_empty() { (p.position, p.rotation) } else {
+                let last = trail.samples.last()
+                (last.position, last.rotation)
+            }
             return EmitterTick { position: at, rotation: turn, before: at, before_rotation: turn, rate: 0.0f32, visible: false, ..still }
         }
     }
@@ -269,74 +271,91 @@ priv struct BirthLine {
     logged: bool
     rates: RateLog
     /// What `trail` would be without hiding, once that differs
-    parted: bool
-    shown: EmitterTrail
+    shown: Option<std.Cow<EmitterTrail>>
     /// How often the actor was destroyed. Particles do not outlive it.
     life: u32
     gone: bool
-    /// Compact incremental trail delta from the most recent `record` call.
-    last_delta: TrailDelta = TrailDelta {}
-}
-
-priv fn BirthLine.clone_line(l: BirthLine) -> BirthLine {
-    BirthLine {
-        trail: l.trail.clone_trail(), shown: l.shown.clone_trail()
-        rates: l.rates.clone(), logged: l.logged, parted: l.parted
-        life: l.life, gone: l.gone, last_delta: l.last_delta
-    }
 }
 
 /// The births of all emitters of a running game. All but `game_trail` is there for the picture alone:
-/// it follows from the ticks and belongs into no digest.
+/// it follows from the ticks and belongs into no digest. A copy shares everything but the lines,
+/// and of those the samples.
 pub struct EmitterBook {
-    pub places: Vec<EmitterPlace>
+    pub places: std.Cow<Vec<EmitterPlace>>
     /// Actor order stays intact. Only the index follows bytewise emitter IDs.
-    priv by_name: Vec<u64>
-    priv lines: Vec<BirthLine>
+    priv by_name: std.Cow<Vec<u64>>
+    priv lines: std.Cow<Vec<BirthLine>>
     /// The last tick recorded, `.None` for a state that was just decoded
     priv seen: Option<u32>
-    priv prev_seen: Option<u32> = .None
-    priv delta_tick: Option<u32> = .None
-    priv epoch: u64 = 0u64
 }
 
 pub fn EmitterBook.new(move places: Vec<EmitterPlace>) -> EmitterBook {
-    let lines = Vec.with_capacity<BirthLine>(places.len())
-    for _ in 0u64..places.len() { lines.push(BirthLine { trail: EmitterTrail {}, logged: false, rates: RateLog {}, parted: false, shown: EmitterTrail {}, life: 0u32, gone: false }) }
+    // They all share one empty trail.
+    let blank = BirthLine { trail: EmitterTrail {}, logged: false, rates: RateLog {}, shown: .None, life: 0u32, gone: false }
+    let lines = Vec.filled<BirthLine>(places.len(), move blank)
     let by_name = [i for i in 0u64..places.len()]
     by_name.sort_unstable_by(|a: u64, b: u64| {
         let order = pe_codec.cmp_str_bytes(places[a].id, places[b].id)
         if order == .Equal { a.cmp(b) } else { order }
     })
-    EmitterBook { places: move places, by_name: move by_name, lines: move lines, seen: .None }
+    EmitterBook { places: std.Cow.new(move places), by_name: std.Cow.new(move by_name), lines: std.Cow.new(move lines), seen: .None }
+}
+
+@inline
+pub fn EmitterBook.len(b: EmitterBook) -> u64 { b.places.view().len() }
+
+@inline
+pub fn EmitterBook.place(b: EmitterBook, at: u64) -> view EmitterPlace from { b } {
+    let all: view Vec<EmitterPlace> = b.places.view()
+    all[at]
+}
+
+@inline
+priv fn EmitterBook.line(b: EmitterBook, at: u64) -> view BirthLine from { b } {
+    let all: view Vec<BirthLine> = b.lines.view()
+    all[at]
 }
 
 /// Goes on with the emitters of another scene. Those with the same ID keep their births.
 pub fn EmitterBook.change(mut b: EmitterBook, move places: Vec<EmitterPlace>) {
     let fresh = EmitterBook.new(move places)
-    for i in 0u64..fresh.places.len() {
-        if b.find(fresh.places[i].id) is .Some(at) { std.mem.swap(mut fresh.lines[i], mut b.lines[at]) }
+    let lines = fresh.lines.edit()
+    for i in 0u64..lines[0u64].len() {
+        if b.find(fresh.places.view()[i].id) is .Some(at) { lines[0u64][i] = b.lines.view()[at].clone() }
     }
     fresh.seen = b.seen
-    fresh.epoch = b.epoch + 1u64
     b = move fresh
 }
 
 /// The births of an emitter in the world, as the renderer should draw them. A hidden emitter carries
 /// on out of sight there. `.None` before the first tick.
 pub fn EmitterBook.trail(b: EmitterBook, at: u64) -> Option<view EmitterTrail> {
-    if b.places[at].config.space == .Local || b.lines[at].trail.samples.is_empty() { return .None }
-    if b.lines[at].parted { .Some(b.lines[at].shown) } else { .Some(b.lines[at].trail) }
+    let line: view BirthLine = b.line(at)
+    if b.place(at).config.space == .Local || line.trail.samples.is_empty() { return .None }
+    let drawn: view EmitterTrail = line.drawn()
+    .Some(drawn)
+}
+
+/// The births that a picture shows
+priv fn BirthLine.drawn(l: BirthLine) -> view EmitterTrail {
+    let .Some(shown) = l.shown else { return l.trail }
+    let kept: view std.Cow<EmitterTrail> = shown
+    let trail: view EmitterTrail = kept.view()
+    trail
 }
 
 /// The same births as the game counts them.
-pub fn EmitterBook.game_trail(b: EmitterBook, at: u64) -> view EmitterTrail { b.lines[at].trail }
-
-pub fn EmitterBook.rates(b: EmitterBook, at: u64) -> Option<view RateLog> {
-    if b.lines[at].logged { .Some(b.lines[at].rates) } else { .None }
+pub fn EmitterBook.game_trail(b: EmitterBook, at: u64) -> view EmitterTrail {
+    let line: view BirthLine = b.line(at)
+    line.trail
 }
 
-pub fn EmitterBook.life(b: EmitterBook, at: u64) -> u32 { b.lines[at].life }
+pub fn EmitterBook.rates(b: EmitterBook, at: u64) -> Option<view RateLog> {
+    let line: view BirthLine = b.line(at)
+    if line.logged { .Some(line.rates) } else { .None }
+}
+
+pub fn EmitterBook.life(b: EmitterBook, at: u64) -> u32 { b.line(at).life }
 
 /// Where an emitter is among `places`.
 pub fn EmitterBook.find(b: EmitterBook, id: str) -> Option<u64> {
@@ -347,42 +366,47 @@ pub fn EmitterBook.find(b: EmitterBook, id: str) -> Option<u64> {
 /// Adjacent sites in a sorted render pass cost one equality test. Unmounted
 /// emitters and actors reordered by restore can jump to any other ID.
 pub fn EmitterBook.find_next(b: EmitterBook, id: str, mut cursor: u64) -> Option<u64> {
-    let n = b.by_name.len()
-    if cursor < n && b.places[b.by_name[cursor]].id == id {
+    let (names, places): (view Vec<u64>, view Vec<EmitterPlace>) = (b.by_name.view(), b.places.view())
+    let n = names.len()
+    if cursor < n && places[names[cursor]].id == id {
         cursor += 1u64
-        return .Some(b.by_name[cursor - 1u64])
+        return .Some(names[cursor - 1u64])
     }
     let (lo, hi) = (0u64, n)
     while lo < hi {
         let mid = lo + (hi - lo) / 2u64
-        if pe_codec.cmp_str_bytes(b.places[b.by_name[mid]].id, id) is .Less { lo = mid + 1u64 }
+        if pe_codec.cmp_str_bytes(places[names[mid]].id, id) is .Less { lo = mid + 1u64 }
         else { hi = mid }
     }
     cursor = lo
-    if lo == n || b.places[b.by_name[lo]].id != id { return .None }
+    if lo == n || places[names[lo]].id != id { return .None }
     cursor += 1u64
-    .Some(b.by_name[lo])
+    .Some(names[lo])
 }
 
 /// The origin of a streamed world has moved, and all places in it by `by`.
 pub fn EmitterBook.move_by(mut b: EmitterBook, by: [f32; 3]) {
-    b.epoch += 1u64
-    b.delta_tick = .None
-    for line in mut b.lines {
-        for s in mut line.trail.samples { for c in 0u64..3u64 { s.position[c] += by[c] } }
-        for s in mut line.shown.samples { for c in 0u64..3u64 { s.position[c] += by[c] } }
+    let shift = |mut s: TrailSample| -> () { for c in 0u64..3u64 { s.position[c] += by[c] } }
+    let lines = b.lines.edit()
+    for line in mut lines[0u64] {
+        line.trail.samples.each(shift)
+        if line.shown is .Some(shown) {
+            let own = shown.get()
+            own.samples.each(shift)
+            line.shown = .Some(std.Cow.new(move own))
+        }
     }
 }
 
 /// Records one tick. `mounts` holds one entry for each of `places`.
 pub fn EmitterBook.record(mut b: EmitterBook, tick: u32, mounts: [EmitterMount]) {
-    assert mounts.len() == b.places.len()
-    b.prev_seen = b.seen
-    let n = b.places.len()
+    let n = b.len()
+    assert mounts.len() == n
     if n > 0u64 {
-        let (places, seen): (view Vec<EmitterPlace>, Option<u32>) = (b.places, b.seen)
+        let (places, seen): (view Vec<EmitterPlace>, Option<u32>) = (b.places.view(), b.seen)
+        let all = b.lines.edit()
         let width = if std.os.target() is .Wasm && (n < 512u64 || !pe_codec.PreparePool.tick_workers()) { n } else { 64u64 }
-        pe_codec.PreparePool.par_chunks_mut<BirthLine>(mut b.lines.slice_mut(0u64, n), width, |part: u64, mut lines: [BirthLine]| {
+        pe_codec.PreparePool.par_chunks_mut<BirthLine>(mut all[0u64].slice_mut(0u64, n), width, |part: u64, mut lines: [BirthLine]| {
             for i in 0u64..lines.len() {
                 let at = part * width + i
                 if places[at].config.space == .Local {
@@ -394,11 +418,9 @@ pub fn EmitterBook.record(mut b: EmitterBook, tick: u32, mounts: [EmitterMount])
         })
     }
     b.seen = .Some(tick)
-    b.delta_tick = .Some(tick)
 }
 
 priv fn BirthLine.follow_trail(mut l: BirthLine, p: EmitterPlace, tick: u32, mount: EmitterMount) {
-    let was_parted = l.parted
     let now = p.tick(mount, l.trail)
     // The game's trail stops while its actor is hidden. A hidden emitter keeps emitting, and a
     // destroyed one takes its particles along, so the picture follows a copy from the first tick
@@ -406,26 +428,27 @@ priv fn BirthLine.follow_trail(mut l: BirthLine, p: EmitterPlace, tick: u32, mou
     let differs = if mount.member {
         !now.visible && now.rate > 0.0f32
     } else {
-        !l.trail.samples.is_empty() && l.trail.samples[0u64].births < l.trail.total_births
+        !l.trail.samples.is_empty() && l.trail.samples.at(0u64).births < l.trail.total_births
     }
-    if !l.parted && differs {
-        l.parted = true
-        // Ordinary ticks already update the same per-emitter allocation.
-        // A hidden actor forks its history only on the first divergent tick.
-        l.shown.refill_for_record(l.trail, tick, p.config)
+    if l.shown is .None && differs {
+        l.shown = .Some(std.Cow.new(l.trail.clone()))
         l.gone = false
     }
-    let delta = l.trail.record_delta(tick, now, p.config)
-    if !l.parted {
-        l.last_delta = if !was_parted { delta } else { TrailDelta {} }
-        return
-    }
-    l.last_delta = TrailDelta {}
+    l.trail.record(tick, now, p.config)
+    if l.shown is .None { return }
     if mount.member {
-        l.shown.record(tick, EmitterTick { visible: true, ..now }, p.config)
+        if l.shown.take() is .Some(shown) {
+            let own = shown.edit()
+            own[0u64].record(tick, EmitterTick { visible: true, ..now }, p.config)
+            l.shown = .Some(move shown)
+        }
         l.gone = false
     } else if !l.gone {
-        l.shown.samples.clear()
+        if l.shown.take() is .Some(shown) {
+            let own = shown.edit()
+            own[0u64].samples.clear()
+            l.shown = .Some(move shown)
+        }
         l.gone = true
         l.life += 1u32
     }
@@ -443,10 +466,7 @@ priv fn BirthLine.follow_rate(mut l: BirthLine, p: EmitterPlace, seen: Option<u3
         l.logged = false
     }
     if !l.logged {
-        if mount.member && rate == p.rate && scale.is_authored() && c.burst == 0u32 {
-            l.last_delta = TrailDelta { kind: TRAIL_DELTA_NOOP }
-            return
-        }
+        if mount.member && rate == p.rate && scale.is_authored() && c.burst == 0u32 { return }
         // An actor waiting in its pool has not started. An emitter that enters later starts a pulse.
         // A decoded state does not say when the pulse began, and its burst is over.
         let before = if !mount.member && tick == 0u32 { 0.0f32 }
@@ -458,7 +478,6 @@ priv fn BirthLine.follow_rate(mut l: BirthLine, p: EmitterPlace, seen: Option<u3
         l.life = 0u32
         l.gone = tick == 0u32 && !mount.member
     }
-    l.last_delta = TrailDelta {}
     if mount.member {
         l.rates.record(tick, rate, scale, c)
         l.gone = false
@@ -467,117 +486,6 @@ priv fn BirthLine.follow_rate(mut l: BirthLine, p: EmitterPlace, seen: Option<u3
         l.gone = true
         l.life += 1u32
     }
-}
-
-/// Pairs world-space `places` (in mount order, which can differ from ID order) against a sorted
-/// `trails` table in one ordered pass with binary-search fallback on out-of-order runs, rejecting
-/// duplicate emitter IDs and recording once without double-recording any matched prefix
-/// (`crates/world/src/arcade.rs::Arcade::record_emitter_trails`).
-pub fn record_world_trails_ordered(
-    places: [EmitterPlace],
-    mounts: [EmitterMount],
-    tick: u32,
-    mut trails: pe_codec.SortedMap<EmitterTrail>,
-) -> Result<(), str> {
-    assert mounts.len() == places.len()
-    let (keys, vals) = std.mem.replace(mut trails, pe_codec.SortedMap.new<EmitterTrail>()).into_parts()
-    let paired_places = Vec.with_capacity<u64>(places.len())
-    let paired_slots = Vec.with_capacity<u64>(places.len())
-    let attempts = 0u32
-    while attempts < 2u32 {
-        attempts += 1u32
-        paired_places.clear()
-        paired_slots.clear()
-        let taken = Vec.filled<bool>(keys.len(), false)
-        let missing = Vec.new<str>()
-        let ordered = 0u64
-        let rest_from = keys.len()
-        let next = 0u64
-        let order = RecordingOrder.new(places)
-        while order.next_index(places) is .Some(pi) {
-            if places[pi].config.space == .Local { continue }
-            let id = places[pi].id
-            if rest_from == keys.len() {
-                if ordered < keys.len() && keys[ordered] == id {
-                    if taken[ordered] {
-                        trails = pe_codec.SortedMap.from_sorted(move keys, move vals)
-                        return .Err("duplicate emitter ID: ${id}")
-                    }
-                    taken[ordered] = true
-                    paired_places.push(pi)
-                    paired_slots.push(ordered)
-                    ordered += 1u64
-                    continue
-                }
-                // Children and unmounted emitters can interrupt ID order.
-                // Index remaining entries and seek once per ordered run.
-                rest_from = ordered
-                next = rest_from
-            }
-            if next >= keys.len() || keys[next] != id {
-                let lo = rest_from
-                let hi = keys.len()
-                let found = keys.len()
-                while lo < hi {
-                    let mid = lo + (hi - lo) / 2u64
-                    match pe_codec.cmp_str_bytes(keys[mid], id) {
-                        .Equal => { found = mid; break }
-                        .Less => lo = mid + 1u64
-                        .Greater => hi = mid
-                    }
-                }
-                if found == keys.len() {
-                    // Check if already matched in prefix (duplicate ID!)
-                    let p_lo = 0u64
-                    let p_hi = rest_from
-                    while p_lo < p_hi {
-                        let mid = p_lo + (p_hi - p_lo) / 2u64
-                        match pe_codec.cmp_str_bytes(keys[mid], id) {
-                            .Equal => {
-                                trails = pe_codec.SortedMap.from_sorted(move keys, move vals)
-                                return .Err("duplicate emitter ID: ${id}")
-                            }
-                            .Less => p_lo = mid + 1u64
-                            .Greater => p_hi = mid
-                        }
-                    }
-                    missing.push(id.clone())
-                    continue
-                }
-                next = found
-            }
-            if taken[next] {
-                trails = pe_codec.SortedMap.from_sorted(move keys, move vals)
-                return .Err("duplicate emitter ID: ${id}")
-            }
-            taken[next] = true
-            paired_places.push(pi)
-            paired_slots.push(next)
-            next += 1u64
-        }
-        if missing.is_empty() { break }
-        // Only a new or restored stage needs another pass. No writes yet.
-        let rebuilt = pe_codec.SortedMap.from_sorted(move keys, move vals)
-        let expected = rebuilt.len() + missing.len()
-        for mi in 0u64..missing.len() {
-            let _ = rebuilt.insert(missing[mi].clone(), EmitterTrail {})
-        }
-        if rebuilt.len() != expected {
-            trails = move rebuilt
-            return .Err("duplicate emitter ID")
-        }
-        let (rk, rv) = rebuilt.into_parts()
-        keys = move rk
-        vals = move rv
-    }
-    for k in 0u64..paired_places.len() {
-        let pi = paired_places[k]
-        let slot = paired_slots[k]
-        let now = places[pi].tick(mounts[pi], vals[slot])
-        vals[slot].record(tick, now, places[pi].config)
-    }
-    trails = pe_codec.SortedMap.from_sorted(move keys, move vals)
-    .Ok(())
 }
 
 /// 1-entry pigment cache matching `crates/world/src/arcade.rs::Emitted::of` (`555c6bda4`):
@@ -635,31 +543,38 @@ pub fn emitter_pose(p: ActorPose, off: bool) -> EmitterPose {
 
 /// Static sites have no driver. Several child emitters can share a driver.
 /// Verify the name before reusing a row after scene changes and actor reordering.
-pub fn follow_emitters(p: Poses, places: [EmitterPlace], mut slots: Vec<Option<u64>>, mut mounts: Vec<EmitterMount>) {
-    while slots.len() < places.len() { slots.push(.None) }
-    slots.truncate(places.len())
+pub fn follow_emitters(p: Poses, places: [EmitterPlace], mut slots: std.Cow<Vec<Option<u64>>>, mut mounts: Vec<EmitterMount>) {
+    if slots.view().len() != places.len() { slots.set(Vec.filled<Option<u64>>(places.len(), .None)) }
+    // Rows rarely change, and copies share them as long as they do not.
+    let keep = |mut slots: std.Cow<Vec<Option<u64>>>, i: u64, at: Option<u64>| -> () {
+        if slots.view()[i] != at {
+            let own = slots.edit()
+            own[0u64][i] = at
+        }
+    }
     mounts.clear()
     let last_color = LastEmitterColor {}
     let last_before = LastEmitterColor {}
     for i in 0u64..places.len() {
         let .Some(id) = places[i].actor else {
-            slots[i] = .None
+            keep(mut slots, i, .None)
             mounts.push(EmitterMount {})
             continue
         }
         if i > 0u64 && places[i - 1u64].actor == places[i].actor {
-            slots[i] = slots[i - 1u64]
+            let same = slots.view()[i - 1u64]
+            keep(mut slots, i, same)
             let previous = mounts[i - 1u64]
             mounts.push(previous)
             continue
         }
         let at: Option<u64> = .None
-        if slots[i] is .Some(slot) && p.key_at(slot) is .Some(name) && name == id {
+        if slots.view()[i] is .Some(slot) && p.key_at(slot) is .Some(name) && name == id {
             at = .Some(slot)
         } else if p.ref_of(id) is .Some(who) {
             at = p.place_of(who)
         }
-        slots[i] = at
+        keep(mut slots, i, at)
         if at is .Some(place) && p.val_at_view(place) is .Some(now) && p.before_at(place) is .Some(old) {
             let now_pose = emitter_pose_cached(now, false, mut last_color)
             let old_pose = if old.emitter is .Some(oe_b) && last_color.hit(oe_b.view().color) is .Some(rgb) {
@@ -689,98 +604,28 @@ pub fn follow_emitters(p: Poses, places: [EmitterPlace], mut slots: Vec<Option<u
 pub struct EmitterHistory {
     pub book: EmitterBook
     effect_origin: [f32; 3] = [0.0f32; 3]
-    slots: Vec<Option<u64>> = []
+    slots: std.Cow<Vec<Option<u64>>> = std.Cow.new(Vec.new<Option<u64>>())
+    /// Room for the mounts of one tick, empty between ticks
     mounts: Vec<EmitterMount> = []
 }
 
 /// Display-only birth history does not participate in the gameplay digest.
 fn EmitterHistory.fits(h: EmitterHistory, tick: u32) -> bool {
     if h.book.seen is .Some(seen) && seen > tick { return false }
-    if h.book.lines.len() != h.book.places.len() { return false }
-    for line in h.book.lines {
+    if h.book.lines.view().len() != h.book.len() { return false }
+    for line in h.book.lines.view() {
         if line.life > tick || !line.trail.fits(tick) { return false }
-        if line.parted && !line.shown.fits(tick) { return false }
+        if line.shown is .Some(shown) && !shown.view().fits(tick) { return false }
         if line.logged && !line.rates.fits(tick) { return false }
     }
     true
 }
 
-/// Incremental per-tick emitter delta computed on the detached simulation
-/// worker (in parallel with idle draw helpers) and applied in place at publish
-/// time with zero per-tick `EmitterHistory` cloning.
-priv struct EmitterStep {
-    tick: u32
-    prev_seen: Option<u32>
-    epoch: u64
-    count: u64
-    deltas: Vec<TrailDelta>
-    fallbacks: Vec<(u64, BirthLine)>
-}
-
-fn EmitterHistory.capture_step(h: EmitterHistory, tick: u32, prev_epoch: u64) -> Option<EmitterStep> {
-    if h.book.epoch != prev_epoch || h.book.delta_tick != .Some(tick) { return .None }
-    let n = h.book.lines.len()
-    let deltas = Vec.with_capacity<TrailDelta>(n)
-    let fallbacks = Vec.new<(u64, BirthLine)>()
-    for i in 0u64..n {
-        let d = h.book.lines[i].last_delta
-        deltas.push(d)
-        if d.kind == TRAIL_DELTA_FALLBACK {
-            fallbacks.push((i, h.book.lines[i].clone_line()))
-        }
-    }
-    .Some(EmitterStep {
-        tick, prev_seen: h.book.prev_seen, epoch: prev_epoch, count: n
-        deltas: move deltas, fallbacks: move fallbacks
-    })
-}
-
-fn EmitterHistory.fits_step(h: EmitterHistory, step: EmitterStep) -> bool {
-    h.book.epoch == step.epoch && h.book.lines.len() == step.count && h.book.places.len() == step.count
-        && h.book.seen == step.prev_seen && step.deltas.len() == step.count
-}
-
-fn EmitterHistory.apply_step(mut h: EmitterHistory, move step: EmitterStep) -> bool {
-    if !h.fits_step(step) { return false }
-    // The trails are long, and each moves up by a sample per tick.
-    let deltas: view Vec<TrailDelta> = step.deltas
-    let width = 64u64
-    pe_codec.PreparePool.par_chunks_mut<BirthLine>(mut h.book.lines.slice_mut(0u64, step.count), width, |part: u64, mut lines: [BirthLine]| {
-        for i in 0u64..lines.len() {
-            let d = deltas[part * width + i]
-            if d.kind != TRAIL_DELTA_FALLBACK { let _ = lines[i].trail.apply_delta(d) }
-        }
-    })
-    for item in move step.fallbacks {
-        let (idx, line) = move item
-        h.book.lines[idx] = move line
-    }
-    h.book.prev_seen = h.book.seen
-    h.book.seen = .Some(step.tick)
-    h.book.delta_tick = .Some(step.tick)
-    true
-}
-
-pub fn EmitterHistory.clone_history(h: EmitterHistory) -> EmitterHistory {
-    let lines = Vec.with_capacity<BirthLine>(h.book.lines.len())
-    for line in h.book.lines {
-        lines.push(line.clone_line())
-    }
-    EmitterHistory {
-        book: EmitterBook {
-            places: h.book.places.clone(), by_name: h.book.by_name.clone()
-            lines: move lines, seen: h.book.seen, epoch: h.book.epoch
-        }
-        effect_origin: h.effect_origin
-        slots: h.slots.clone()
-    }
-}
-
 pub fn EmitterBook.same_sources(b: EmitterBook, other: EmitterBook) -> bool {
-    if b.places.len() != other.places.len() { return false }
-    for i in 0u64..b.places.len() {
-        if b.places[i].id != other.places[i].id { return false }
-    }
+    if std.Cow.shares(b.places, other.places) { return true }
+    let (all, others): (view Vec<EmitterPlace>, view Vec<EmitterPlace>) = (b.places.view(), other.places.view())
+    if all.len() != others.len() { return false }
+    for i in 0u64..all.len() { if all[i].id != others[i].id { return false } }
     true
 }
 
@@ -800,21 +645,23 @@ fn Arcade.open_emitters(mut a: Arcade, project: Project, indices: [u64], tick: u
 
 fn Arcade.record_emitters(mut a: Arcade, tick: u32) {
     let .Some(h) = std.mem.take(mut a.history) else { return }
-    // Staged ticks receive the live history only after a successful commit.
     // Move old samples before adding this tick's local emitter positions.
     if h.effect_origin != a.runtime.effect_origin {
         h.book.move_by(effect_displacement(h.effect_origin, a.runtime.effect_origin))
         h.effect_origin = a.runtime.effect_origin
     }
-    follow_emitters(a.poses, h.book.places, mut h.slots, mut h.mounts)
+    let places: view Vec<EmitterPlace> = h.book.places.view()
+    follow_emitters(a.poses, places.view_of(), mut h.slots, mut h.mounts)
     h.book.record(tick, h.mounts)
+    h.mounts.clear()
     a.history = .Some(move h)
 }
 
 fn Arcade.shift_emitters(mut a: Arcade, delta: [f32; 3]) {
     let .Some(h) = std.mem.take(mut a.history) else { return }
     h.book.move_by(delta)
-    for place in mut h.book.places {
+    let places = h.book.places.edit()
+    for place in mut places[0u64] {
         if place.actor is .None {
             for i in 0u64..3u64 { place.position[i] += delta[i] }
         }
@@ -833,7 +680,7 @@ priv fn JsonBuf.birth_scale(mut jb: JsonBuf, scale: BirthScale) {
 priv fn EmitterTrail.write_trail(t: EmitterTrail, mut jb: JsonBuf) {
     jb.push_raw("{\"samples\":[")
     for i in 0u64..t.samples.len() {
-        let s = t.samples[i]
+        let s = t.samples.at(i)
         if i != 0u64 { jb.push_byte(44u8) }
         jb.push_raw("{\"tick\":")
         jb.push_u32(s.tick)
@@ -869,10 +716,10 @@ priv fn EmitterTrail.write_trail(t: EmitterTrail, mut jb: JsonBuf) {
 
 fn EmitterHistory.write_trails(h: EmitterHistory, mut jb: JsonBuf) {
     let started = false
-    for at in h.book.by_name {
-        if h.book.places[at].config.space == .Local { continue }
+    for at in h.book.by_name.view() {
+        if h.book.place(at).config.space == .Local { continue }
         if started { jb.push_byte(44u8) } else { jb.push_raw(",\"emitterTrails\":{"); started = true }
-        jb.push_key(h.book.places[at].id)
+        jb.push_key(h.book.place(at).id)
         h.book.game_trail(at).write_trail(mut jb)
     }
     if started { jb.push_byte(125u8) }
@@ -899,8 +746,7 @@ fn Arcade.complete_stream(mut a: Arcade, project: Project, delta: Option<StreamS
     if places.is_empty() { a.history = .None; return }
     if a.history.take() is .Some(h) {
         h.book.change(move places)
-        h.slots.clear()
-        h.mounts.clear()
+        h.slots.set(Vec.new<Option<u64>>())
         a.history = .Some(move h)
     } else {
         a.history = .Some(EmitterHistory { book: EmitterBook.new(move places) })

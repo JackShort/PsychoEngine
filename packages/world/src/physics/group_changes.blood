@@ -79,12 +79,13 @@ fn SleepGroups.move_fixed(mut g: SleepGroups, at: u64, old: Option<Bounds>, now:
     // A static body has no sleep group. During an actor pass the previous
     // tree still finds every sleeper, even as more static bodies move.
     if staged { return }
-    let items = Vec.with_capacity<QueryBvhItem>(g.rest_bvh.items.len() + 1u64)
-    for i in 0u64..g.rest_bvh.items.len() {
-        if g.rest_bvh.items[i].entry_idx.to_u64() != at { items.push(g.rest_bvh.items[i]) }
+    let before = g.rest_bvh.view().items.view_of()
+    let items = Vec.with_capacity<QueryBvhItem>(before.len() + 1u64)
+    for i in 0u64..before.len() {
+        if before[i].entry_idx.to_u64() != at { items.push(before[i]) }
     }
     if now is .Some(bounds) { items.push(QueryBvhItem { bounds, entry_idx: at.to_u32() }) }
-    g.rest_bvh = QueryBvh.build(move items)
+    g.rest_bvh = std.Cow.new(QueryBvh.build(move items))
 }
 
 /// Wake affected groups for every edit, including intermediate placements,
@@ -98,15 +99,16 @@ fn Physics.end_actor_motion(mut w: Physics) {
     if w.fixed_edits.is_empty() { return }
     if w.has_sleep_groups {
         let items = Vec.with_capacity<QueryBvhItem>(w.entries.len())
-        for item in w.sleep_groups.rest_bvh.items {
+        for item in w.sleep_groups.view().rest_bvh.view().items {
             if !w.fixed_edits[item.entry_idx.to_u64()] { items.push(item) }
         }
         for i in 0u64..w.fixed_edits.len() {
-            if w.fixed_edits[i] && w.entries[i].footprint(w.config.plane) is .Some(bounds) {
+            if w.fixed_edits[i] && w.entries[i].view().footprint(w.config.plane) is .Some(bounds) {
                 items.push(QueryBvhItem { bounds, entry_idx: i.to_u32() })
             }
         }
-        w.sleep_groups.rest_bvh = QueryBvh.build(move items)
+        let groups = w.sleep_groups.edit()
+        groups[0u64].rest_bvh = std.Cow.new(QueryBvh.build(move items))
     }
     w.fixed_edits.clear()
 }
@@ -115,16 +117,17 @@ fn Physics.end_actor_motion(mut w: Physics) {
 /// order. Save just the numbers for a whole batch. A replaced body keeps its
 /// public number but counts as a new entry for contact and sleep purposes.
 fn Physics.before_body_edits(mut w: Physics, gone: [bool]) -> Vec<u32> {
-    w.editing_bodies()
+    w.body_revision += 1u64
     if !w.has_sleep_groups { return Vec.new<u32>() }
     let ids = Vec.with_capacity<u32>(w.entries.len())
     for i in 0u64..w.entries.len() {
         if i < gone.len() && gone[i] {
-            let bounds = w.entries[i].footprint(w.config.plane)
-            w.sleep_groups.depart(i, bounds)
+            let bounds = w.entries[i].view().footprint(w.config.plane)
+            let groups = w.sleep_groups.edit()
+            groups[0u64].depart(i, bounds)
             ids.push(NONE_U32)
         } else {
-            ids.push(w.entries[i].index)
+            ids.push(w.entries[i].view().index)
         }
     }
     // The index is unusable during the edit. Rebuild its row mapping once,
@@ -135,10 +138,8 @@ fn Physics.before_body_edits(mut w: Physics, gone: [bool]) -> Vec<u32> {
 
 fn Physics.after_body_edits(mut w: Physics, ids: [u32]) {
     if ids.is_empty() { return }
-    let g = std.mem.replace(mut w.sleep_groups, SleepGroups.empty())
-    let kept = g.remap_rows(ids, w.indices, w.entries.view_of(), w.config.plane)
-    w.sleep_groups = move g
-    w.has_sleep_groups = kept
+    let groups = w.sleep_groups.edit()
+    w.has_sleep_groups = groups[0u64].remap_rows(ids, w.indices.view(), w.entries.view_of(), w.config.plane)
 }
 
 priv fn remap_list(mut items: Vec<u32>, places: [u32]) {
@@ -153,7 +154,7 @@ priv fn remap_list(mut items: Vec<u32>, places: [u32]) {
 }
 
 priv fn SleepGroups.remap_rows(
-    mut g: SleepGroups, ids: [u32], indices: BodyIndices, entries: [BodyEntry], plane: Option<Plane>,
+    mut g: SleepGroups, ids: [u32], indices: BodyIndices, entries: [std.Cow<BodyEntry>], plane: Option<Plane>,
 ) -> bool {
     let count = entries.len()
     if ids.len() != g.world_len || count == 0u64 { return false }
@@ -168,15 +169,16 @@ priv fn SleepGroups.remap_rows(
     // Query the previous index before changing its row numbers.
     for i in 0u64..count {
         if prior[i] != NONE_U32 { continue }
-        let e = entries[i]
+        let e = entries[i].view()
         if e.pose.frame is .Some(_) { return false }
-        if e.body.ccd { g.has_ccd = true }
-        if e.body.kind is .Static { g.disturb(e.footprint(plane)) }
+        if e.body.view().ccd { g.has_ccd = true }
+        if e.body.view().kind is .Static { g.disturb(e.footprint(plane)) }
     }
     g.gather()
     let items = Vec.with_capacity<QueryBvhItem>(count)
-    for i in 0u64..g.rest_bvh.items.len() {
-        let old = g.rest_bvh.items[i]
+    let before = g.rest_bvh.view().items.view_of()
+    for i in 0u64..before.len() {
+        let old = before[i]
         let at = places[old.entry_idx.to_u64()]
         if at != NONE_U32 { items.push(QueryBvhItem { bounds: old.bounds, entry_idx: at }) }
     }
@@ -207,10 +209,10 @@ priv fn SleepGroups.remap_rows(
         if before != NONE_U32 {
             within.push(g.within[before.to_u64()])
             groups.push(g.body_group[before.to_u64()])
-        } else if entries[i].body.kind is .Static {
+        } else if entries[i].view().body.view().kind is .Static {
             within.push(false)
             groups.push(NONE_U32)
-            if entries[i].footprint(plane) is .Some(bounds) {
+            if entries[i].view().footprint(plane) is .Some(bounds) {
                 items.push(QueryBvhItem { bounds, entry_idx: i.to_u32() })
             }
         } else {
@@ -231,7 +233,7 @@ priv fn SleepGroups.remap_rows(
     }
     g.body_group = move groups
     g.within = move within
-    g.rest_bvh = QueryBvh.build(move items)
+    g.rest_bvh = std.Cow.new(QueryBvh.build(move items))
     g.world_len = count
     g.stale = true
     g.asked = true

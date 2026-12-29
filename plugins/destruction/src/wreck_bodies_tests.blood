@@ -98,7 +98,7 @@ priv fn Ruin.now(r: Ruin) -> WreckCondition fails { std.NotFound } {
 
 priv fn Ruin.told(r: Ruin, kind: BreakKind) -> u64 {
     let n = 0u64
-    for i in 0u64..r.state.game.wrecks.log.rows.len() { if r.state.game.wrecks.log.rows[i].kind == kind { n += 1u64 } }
+    for i in 0u64..r.state.game.wrecks.log.rows.view().len() { if r.state.game.wrecks.log.rows.view()[i].kind == kind { n += 1u64 } }
     n
 }
 
@@ -112,8 +112,8 @@ priv fn fnv_on(h: u64, bytes: [u8]) -> u64 {
 priv fn hash_of_bodies(w: world.Physics) -> str {
     let h = 0xcbf2_9ce4_8422_2325u64
     for i in 0u64..w.entries.len() {
-        h = fnv_on(h, std.bytes.of_str(w.entries[i].id))
-        let p = w.entries[i].pose
+        h = fnv_on(h, std.bytes.of_str(w.entries[i].view().id))
+        let p = w.entries[i].view().pose
         let numbers = Vec.with_capacity<f32>(13u64)
         for k in 0u64..3u64 { numbers.push(p.translation[k]) }
         for k in 0u64..4u64 { numbers.push(p.rotation[k]) }
@@ -185,8 +185,8 @@ test "a piece flies off, lands and then costs nothing" {
     // Its own body is what is left of it, on the layer that it had.
     let (known, at) = r.physics.find_body("house")
     assert known
-    assert r.physics.entries[at].body.kind is .Static && r.physics.entries[at].body.layer == 4u32
-    assert r.physics.entries[at].body.shape is .Mesh { .. }
+    assert r.physics.entries[at].view().body.view().kind is .Static && r.physics.entries[at].view().body.view().layer == 4u32
+    assert r.physics.entries[at].view().body.view().shape is .Mesh { .. }
     assert r.physics.piece_owner("house") == .Some("house")
     let moving = world.PluginServices.pieces_version(r.state, "house", 0.0f32)
     assert moving != world.PluginServices.pieces_version(r.state, "house", 1.0f32)
@@ -259,7 +259,7 @@ test "a shot goes through, and a repair takes the bodies away again" {
     assert r.now()?.standing == 92u64
     r.live(40u32)?
     assert r.tell(41u32, "repair", r#"{"target":"house"}"#)?.contains("\"affected\":1")
-    assert r.physics.entries.len() == 1u64 && r.physics.entries[0u64].body.shape is .Box { .. }
+    assert r.physics.entries.len() == 1u64 && r.physics.entries[0u64].view().body.view().shape is .Box { .. }
     assert pieces_of_ruin(r.state, "house", 1.0f32) is .None && r.now()?.health == 1000.0f32
     r.live(5u32)?
 }
@@ -343,7 +343,7 @@ test "several pieces that fall together keep the openings between them" {
         if g.parts.len() < 2u64 || g.parts.len() > 128u64 || !g.solid { continue }
         let (known, at) = r.physics.find_body(g.body("house"))
         assert known
-        if r.physics.entries[at].body.shape is .Compound { .. } { seen = true }
+        if r.physics.entries[at].view().body.view().shape is .Compound { .. } { seen = true }
     }
     assert seen
 }
@@ -399,7 +399,7 @@ priv fn dummy_wreck(broken: bool, version: u32) -> Wreck {
         lies: Vec.new<PartMotionEntry>(), groups: Vec.new<LumpGroup>(), heaps: Vec.new<Heap>()
         next: 1u32, version, seen: 0u32, broken, falling: false, unsure: false, reshape: false
         holes: Vec.new<HoleEntry>(), anchors: Vec.new<PartBoolEntry>(), rest_age: Vec.new<PartU32Entry>()
-        cause: 0u32, changing: false, edit_epoch: 0u64, solid_gen: 0u64
+        cause: 0u32, changing: false, solid_gen: 0u64
     }
 }
 
@@ -412,15 +412,16 @@ test "drawing uses current wrecks in each snapshot and preserves save order" {
         let id = ids[vi]
         let version = vi.to_u32()
         let w = dummy_wreck(true, version)
-        let _ = ordered.insert(id.clone(), w.duplicate())
-        let _ = live.ensure(id, || w.duplicate())
+        let _ = ordered.insert(id.clone(), w.clone())
+        let _ = live.ensure(id, || w.clone())
         let .Some(shown) = live.shown(id) else { assert false; return }
         assert shown.version == version
         assert put_live_bytes(live) == put_sorted_live_bytes(ordered)
     }
-    let previous = live.duplicate()
+    let previous = live.clone()
     let .Some(west_row) = live.find("west") else { assert false; return }
-    live.rows[west_row].wreck.broken = false
+    let west = live.edit(west_row)
+    west[0u64].broken = false
     assert live.shown("west") is .None
     assert previous.shown("west") is .Some(_)
     assert live.remove("east") is .Some(_)
@@ -451,14 +452,16 @@ test "queued holes sleep until a body slot opens" {
         assert t.state.game.wrecks.before(t.state.game.models, mut t.physics, t.poses, t.ground, t.state.game.tick, 0u64) is .Ok(_)
         assert t.state.game.wrecks.after_with_config(t.state.game.models, mut t.physics, t.poses, t.ground, t.state.game.tick, 1.0f32 / 60.0f32, t.state.game.config.min_impact_floor, |_: pe_math.Vec3| -> Option<f32> { .None }) is .Ok(_)
     }
-    let prior = t.state.game.wrecks.duplicate()
+    let prior = t.state.game.wrecks.clone()
     let .Some(w) = prior.live.get_view("house") else { assert false; return }
     assert !w.moves() && !w.holes.is_empty()
     let save = prior.save_bytes()
     assert t.state.game.wrecks.before(t.state.game.models, mut t.physics, t.poses, t.ground, t.state.game.tick, 0u64) is .Ok(_)
     assert t.state.game.wrecks.after_with_config(t.state.game.models, mut t.physics, t.poses, t.ground, t.state.game.tick, 1.0f32 / 60.0f32, t.state.game.config.min_impact_floor, |_: pe_math.Vec3| -> Option<f32> { .None }) is .Ok(_)
     let .Some(after_w) = t.state.game.wrecks.live.get_view("house") else { assert false; return }
-    assert w.shares(after_w)
+    let .Some(row) = t.state.game.wrecks.live.find("house") else { assert false; return }
+    assert after_w.holes.len() == w.holes.len()
+    assert prior.live.shares_row(t.state.game.wrecks.live, row)
     assert t.state.game.wrecks.save_bytes() == save
 
     // Restoring into a fresh physics world must recover the broken collider
@@ -468,7 +471,8 @@ test "queued holes sleep until a body slot opens" {
     assert t.state.game.wrecks.before(t.state.game.models, mut t.physics, t.poses, t.ground, t.state.game.tick, 0u64) is .Ok(_)
     assert t.physics.piece_owner("house") == .Some("house")
     let .Some(recovered_w) = t.state.game.wrecks.live.get_view("house") else { assert false; return }
-    assert w.shares(recovered_w)
+    assert recovered_w.holes.len() == w.holes.len()
+    assert prior.live.shares_row(t.state.game.wrecks.live, row)
     assert t.state.game.wrecks.before(t.state.game.models, mut t.physics, t.poses, t.ground, t.state.game.tick, 1u64) is .Ok(_)
     let .Some(woken_w) = t.state.game.wrecks.live.get_view("house") else { assert false; return }
     assert woken_w.holes.is_empty()
@@ -484,7 +488,7 @@ priv fn body_def_has_section(w: Wreck, def: WreckDef, section: u16) -> bool {
 priv fn physics_mesh_ends_with(p: world.Physics, id: str, verts: [[f32; 3]; 9]) -> bool {
     let (known, at) = p.find_body(id)
     if !known { return false }
-    let .Mesh { vertices, .. } = p.entries[at].body.shape else { return false }
+    let .Mesh { vertices, .. } = p.entries[at].view().body.view().shape else { return false }
     if vertices.len() < 9u64 { return false }
     let base = vertices.len() - 9u64
     for i in 0u64..9u64 {
@@ -515,10 +519,11 @@ test "unchanged rubble keeps its collider across reshapes" {
     assert body_def_has_section(first_w, def, 96u16)
     let .Some(first) = first_w.heaps[0u64].solid else { assert false; return }
     assert physics_mesh_ends_with(t.physics, "house", first.vertices)
-    let prior = t.state.game.wrecks.duplicate()
+    let prior = t.state.game.wrecks.clone()
     let save = prior.save_bytes()
     let .Some(row) = t.state.game.wrecks.live.find("house") else { assert false; return }
-    t.state.game.wrecks.live.rows[row].wreck.reshape = true
+    let house = t.state.game.wrecks.live.edit(row)
+    house[0u64].reshape = true
     assert t.state.game.wrecks.before(t.state.game.models, mut t.physics, t.poses, t.ground, t.state.game.tick, 0u64) is .Ok(_)
     let .Some(same_w) = t.state.game.wrecks.live.get_view("house") else { assert false; return }
     assert same_w.heaps[0u64].solid == .Some(first)
@@ -683,7 +688,7 @@ test "fracture on release is opt in and keeps connected heavy sections" {
             w.worn[i] = 0.55f32
         }
     }
-    let again = w.duplicate()
+    let again = w.clone()
     let gravity = pe_math.Vec3.new(0.0f32, -9.81f32, 0.0f32)
     let groups = wreck_fracture(mut w, def, upper.view_of(), upper.view_of(), gravity)
     let repeat = wreck_fracture(mut again, def, upper.view_of(), upper.view_of(), gravity)
@@ -716,10 +721,11 @@ test "settled piece keys survive both wreck formats and corrupt saves do not mut
         if !house.rest_age.is_empty() { break }
     }
     assert town.state.game.tick == 210u32
-    let source = town.state.game.wrecks.duplicate()
+    let source = town.state.game.wrecks.clone()
     let .Some(row) = source.live.find("house") else { assert false; return }
-    let piece = source.live.rows[row].wreck.rest_age[0u64].part
-    bool_map_set(mut source.live.rows[row].wreck.anchors, piece, false)
+    let piece = source.live.at(row).rest_age[0u64].part
+    let house = source.live.edit(row)
+    bool_map_set(mut house[0u64].anchors, piece, false)
     for (version, first, digest) in [
         (0u32, 91u8, "24fac65d30ad6a81caed1735fbe1c2094e278988babc712b1f1dfc2026972daa"),
         (7u32, 123u8, "aca1aae2a8a97af7127e606a151fe68e66bf4a52f742340d6683e19373b7b049")
@@ -771,8 +777,8 @@ priv fn live_inspection_tower() -> Ruin fails { pe_plugin.PluginError } {
 
 priv fn Ruin.debris_ages(r: Ruin, paused: bool) -> Vec<u32> fails { pe_plugin.PluginError } {
     let ages = Vec.new<u32>()
-    for i in 0u64..r.state.game.debris_packets.len() {
-        let stamp = r.state.game.debris_packets[i].rows[0u64][3u64].to_u32()
+    for i in 0u64..r.state.game.debris_packets.view().len() {
+        let stamp = r.state.game.debris_packets.view()[i].rows[0u64][3u64].to_u32()
         if (stamp >= 65536u32) != paused { fail stopped("wrong interpolation for debris") }
         ages.push(if paused { stamp - 65536u32 } else { r.state.game.tick.wrapping_sub(stamp) & 65535u32 })
     }
@@ -826,7 +832,7 @@ test "hold a live collapse and resume at the same piece and field tick" {
         assert inspection_sample(inspect)
         let tick = normal.state.game.tick
         assert inspect.ask("wreckClock", "{}")? == "{\"paused\":false,\"tick\":$tick}"
-        let resumed = inspect.state.game.wrecks.duplicate()
+        let resumed = inspect.state.game.wrecks.clone()
         resumed.clock = WreckClock {}
         assert resumed.save_bytes() == normal.state.game.wrecks.save_bytes()
         assert inspect.physics.snapshot_json() == normal.physics.snapshot_json()
@@ -847,7 +853,7 @@ test "a looping cache crosses a live hold without delivering stale notices" {
     let last = t.state.game.wrecks.log.sequence
     assert last > 0u32
     assert t.tell(34u32, "pauseWrecks", r#"{"paused":true}"#)?.contains("\"accepted\":true")
-    assert !t.state.game.wrecks.log.playback.is_empty()
+    assert !t.state.game.wrecks.log.playback.view().is_empty()
     let .Some(track) = t.state.game.wrecks.caches.get_view("fall") else { assert false; return }
     let duration = track.length
     let due = 0u32
@@ -897,7 +903,7 @@ test "live hold keeps the last pose and resumes on the next wreck tick" {
     let field = a.tell(0u32, "applyField", r#"{"target":"house","mode":"strain","point":[106,22,56],"radius":3.0,"amount":120.0,"delay":4,"duration":3}"#)?
     assert field.contains("\"effective\":4")
     a.hold_tick(false)?
-    assert a.now()?.moving > 0u64 && !a.state.game.debris_packets.is_empty()
+    assert a.now()?.moving > 0u64 && !a.state.game.debris_packets.view().is_empty()
     let .Some(pose) = pieces_of_ruin(a.state, "house", 1.0f32) else { assert false; return }
     let .Some(older) = pieces_of_ruin(a.state, "house", 0.0f32) else { assert false; return }
     assert pose.joints != older.joints
@@ -909,24 +915,24 @@ test "live hold keeps the last pose and resumes on the next wreck tick" {
     b.hold_tick(true)?
     let frozen = b.state.game.wrecks.save_bytes()
     assert std.text.from_utf8_lossy(frozen.view_of()).contains(r#""clock":{"since":2,"skipped":0}"#)
-    let chips = Vec.with_capacity<DebrisPacket>(b.state.game.debris_packets.len())
-    for packet in b.state.game.debris_packets { chips.push(packet) }
-    assert chips.len() == a.state.game.debris_packets.len()
+    let chips = Vec.with_capacity<DebrisPacket>(b.state.game.debris_packets.view().len())
+    for packet in b.state.game.debris_packets.view() { chips.push(packet) }
+    assert chips.len() == a.state.game.debris_packets.view().len()
     for i in 0u64..chips.len() {
-        assert chips[i].rows[0u64][3u64] == 65536.0f32 + a.state.game.tick.to_f32() - a.state.game.debris_packets[i].rows[0u64][3u64]
+        assert chips[i].rows[0u64][3u64] == 65536.0f32 + a.state.game.tick.to_f32() - a.state.game.debris_packets.view()[i].rows[0u64][3u64]
     }
     for method in ["collapse","strike","cancelField","applyField","repair","union","unweld","cacheRecord","cachePlay","cacheSeek","cacheStop","cacheLoad","pauseWrecks"] {
         assert b.tell(2u32, method, r#"{"target":"house","name":"fall","on":false}"#)? == std.json.Value.encode(Reply.fail(BUSY).to_json())
     }
     let saved = pe_plugin.PluginState.snapshot(b.state)
     pe_plugin.PluginState.restore(mut b.state, intact.view_of())?
-    assert b.state.game.wrecks.is_empty() && b.state.game.debris_packets.is_empty()
+    assert b.state.game.wrecks.is_empty() && b.state.game.debris_packets.view().is_empty()
     pe_plugin.PluginState.restore(mut b.state, saved.view_of())?
     assert pe_plugin.PluginState.snapshot(b.state) == saved
-    assert b.state.game.debris_packets == chips
+    assert b.state.game.debris_packets.view() == chips
     for _ in 1u32..211u32 { b.hold_tick(true)? }
     assert b.state.game.wrecks.save_bytes() == frozen
-    assert b.state.game.debris_packets == chips
+    assert b.state.game.debris_packets.view() == chips
     for alpha in [0.0f32, 0.3f32, 1.0f32] {
         let .Some(shown) = pieces_of_ruin(b.state, "house", alpha) else { assert false; return }
         assert pose.version == shown.version && pose.joints == shown.joints
@@ -946,7 +952,7 @@ test "live hold keeps the last pose and resumes on the next wreck tick" {
             assert b.tell(b.state.game.tick, "cacheRecord", stop)?.contains("\"accepted\":true")
         }
         if i == 2u32 || i == 4u32 || i == 6u32 || i == 9u32 || i == 15u32 || i == 180u32 {
-            let resumed = b.state.game.wrecks.duplicate()
+            let resumed = b.state.game.wrecks.clone()
             resumed.clock = WreckClock {}
             assert resumed.save_bytes() == a.state.game.wrecks.save_bytes()
             assert a.debris_ages(false)? == b.debris_ages(false)?

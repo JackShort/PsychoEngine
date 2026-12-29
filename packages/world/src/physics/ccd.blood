@@ -646,19 +646,19 @@ priv fn ccd_pairs_collide(a: Rigid, b: Rigid, pair: BodyPair, excluded: [BodyPai
 }
 
 @deterministic
-priv fn ccd_angular_reach(entries: [BodyEntry], r: Rigid) -> f64 {
+priv fn ccd_angular_reach(entries: [std.Cow<BodyEntry>], r: Rigid) -> f64 {
     let com = r.com.length()
-    let e = entries[r.entry_idx.to_u64()]
-    let sr = match e.body.shape {
+    let e = entries[r.entry_idx.to_u64()].view()
+    let sr = match e.body.view().shape {
         .Sphere { .. } => 0.0
-        .Mesh { .. } => match e.built { .Tree { tree } => tree.radius, _ => 0.0 }
-        _ => shape_angular_radius(e.body.shape, e.built)
+        .Mesh { .. } => match e.built.view() { .Tree { tree } => tree.radius, _ => 0.0 }
+        _ => shape_angular_radius(e.body.view().shape, e.built.view())
     }
     sr + com
 }
 
 @deterministic
-priv fn ccd_travel_bound(entries: [BodyEntry], bodies: [Rigid], r: Rigid, gravity: pe_math.DVec3, dt: f64) -> f64 {
+priv fn ccd_travel_bound(entries: [std.Cow<BodyEntry>], bodies: [Rigid], r: Rigid, gravity: pe_math.DVec3, dt: f64) -> f64 {
     if !r.enabled || r.sleeping || (r.kind is .Static) { return 0.0 }
     let accel = estimated_accel(bodies, r, gravity)
     let v0 = r.v
@@ -675,7 +675,7 @@ priv fn ccd_travel_bound(entries: [BodyEntry], bodies: [Rigid], r: Rigid, gravit
 
 @deterministic
 pub fn needs_bullet_toi(
-    entries: [BodyEntry],
+    entries: [std.Cow<BodyEntry>],
     joints: [Joint],
     links: [LinkItem],
     excluded: [BodyPair],
@@ -845,7 +845,7 @@ priv fn ccd_frame_state_at(base_bodies: [Rigid], fi: u64, t: f64) -> FrameState 
 }
 
 @deterministic
-priv fn ccd_body_at_time(entries: [BodyEntry], base_bodies: [Rigid], idx: u64, t: f64) -> Result<Rigid, str> {
+priv fn ccd_body_at_time(entries: [std.Cow<BodyEntry>], base_bodies: [Rigid], idx: u64, t: f64) -> Result<Rigid, str> {
     let r = base_bodies[idx].clone_rigid()
     if t <= 0.0 || !ccd_body_moves(r) { return .Ok(move r) }
     if r.frame is .Some(fi) && r.is_dynamic() {
@@ -868,7 +868,7 @@ priv fn NonMemberCache.new(t: f64) -> NonMemberCache {
     NonMemberCache { t, ids: Vec.new<u64>(), moved: Vec.new<Rigid>() }
 }
 
-priv fn NonMemberCache.ensure(mut c: NonMemberCache, entries: [BodyEntry], base_bodies: [Rigid], idx: u64) -> Result<(), str> {
+priv fn NonMemberCache.ensure(mut c: NonMemberCache, entries: [std.Cow<BodyEntry>], base_bodies: [Rigid], idx: u64) -> Result<(), str> {
     if c.t <= 0.0 || !ccd_body_moves(base_bodies[idx]) { return .Ok(()) }
     for i in 0u64..c.ids.len() { if c.ids[i] == idx { return .Ok(()) } }
     let adv = ccd_body_at_time(entries, base_bodies, idx, c.t)?
@@ -912,23 +912,23 @@ priv fn ccd_lookup(
 }
 
 @deterministic
-priv fn ccd_cast_pair(entries: [BodyEntry], a: Rigid, b: Rigid, is_terrain: bool, terrain: Terrain, dt: f64, plane: Option<Plane>, solved: Option<Feature> = .None) -> Option<CastHit> {
-    let ae = entries[a.entry_idx.to_u64()]
+priv fn ccd_cast_pair(entries: [std.Cow<BodyEntry>], a: Rigid, b: Rigid, is_terrain: bool, terrain: Terrain, dt: f64, plane: Option<Plane>, solved: Option<Feature> = .None) -> Option<CastHit> {
+    let ae = entries[a.entry_idx.to_u64()].view()
     if is_terrain {
-        return surface_cast_moving(ae.body.shape, ae.built, rigid_motion(a, dt), terrain)
+        return surface_cast_moving(ae.body.view().shape, ae.built.view(), rigid_motion(a, dt), terrain)
     }
-    let be = entries[b.entry_idx.to_u64()]
-    cast_moving_in(ae.body.shape, ae.built, rigid_motion(a, dt), be.body.shape, be.built, rigid_motion(b, dt), plane, solved)
+    let be = entries[b.entry_idx.to_u64()].view()
+    cast_moving_in(ae.body.view().shape, ae.built.view(), rigid_motion(a, dt), be.body.view().shape, be.built.view(), rigid_motion(b, dt), plane, solved)
 }
 
 @deterministic
-priv fn ccd_patch_pair(entries: [BodyEntry], a: Rigid, b: Rigid, is_terrain: bool, terrain: Terrain, margin: f64, plane: Option<Plane>) -> Patch {
-    let ae = entries[a.entry_idx.to_u64()]
+priv fn ccd_patch_pair(entries: [std.Cow<BodyEntry>], a: Rigid, b: Rigid, is_terrain: bool, terrain: Terrain, margin: f64, plane: Option<Plane>) -> Patch {
+    let ae = entries[a.entry_idx.to_u64()].view()
     if is_terrain {
-        return surface_contacts(ae.body.shape, ae.built, a.origin(), a.q, terrain, margin)
+        return surface_contacts(ae.body.view().shape, ae.built.view(), a.origin(), a.q, terrain, margin)
     }
-    let be = entries[b.entry_idx.to_u64()]
-    pair_contacts_in(ae.body.shape, ae.built, a.origin(), a.q, be.body.shape, be.built, b.origin(), b.q, margin, plane)
+    let be = entries[b.entry_idx.to_u64()].view()
+    pair_contacts_in(ae.body.view().shape, ae.built.view(), a.origin(), a.q, be.body.view().shape, be.built.view(), b.origin(), b.q, margin, plane)
 }
 
 @deterministic
@@ -941,7 +941,7 @@ priv fn ccd_ground_ok(r: Rigid, terrain: Terrain, config: PhysicsConfig) -> bool
 
 @deterministic
 priv fn drift_island_members(
-    entries: [BodyEntry], base_bodies: [Rigid], body_island: [u32], island_id: u32,
+    entries: [std.Cow<BodyEntry>], base_bodies: [Rigid], body_island: [u32], island_id: u32,
     island: CcdIsland, mut local_members: [Rigid], mut member_swept: [Option<Bounds>],
     t_elapsed: f64, step_dt: f64,
 ) -> Result<(), str> {
@@ -1013,7 +1013,7 @@ priv fn dedup_body_pairs(mut xs: Vec<BodyPair>) {
 @deterministic
 priv fn solve_local_impact(
     config: PhysicsConfig,
-    entries: [BodyEntry],
+    entries: [std.Cow<BodyEntry>],
     terrain: Terrain,
     rules: TickRules,
     links: [LinkItem],
@@ -1236,7 +1236,7 @@ priv fn solve_local_impact(
 
 @deterministic
 priv fn finish_island_done(
-    entries: [BodyEntry],
+    entries: [std.Cow<BodyEntry>],
     island: CcdIsland,
     local_members: [Rigid],
     member_swept_opt: [Option<Bounds>],
@@ -1271,7 +1271,7 @@ priv fn finish_island_done(
 @deterministic
 priv fn advance_island(
     config: PhysicsConfig,
-    entries: [BodyEntry],
+    entries: [std.Cow<BodyEntry>],
     terrain: Terrain,
     rules: TickRules,
     links: [LinkItem],
@@ -1502,7 +1502,7 @@ pub fn travel_islands(
     for i in 0u64..end {
         if bodies[i].enabled && bodies[i].ccd { any_ccd = true; break }
     }
-    if !any_ccd && !(is_partial && w.sleep_groups.has_ccd) {
+    if !any_ccd && !(is_partial && w.sleep_groups.view().has_ccd) {
         drift_substep(w.entries.view_of(), rules, mut bodies)?
         return .Ok(true)
     }
@@ -1544,10 +1544,13 @@ pub fn travel_islands(
             let size = pe_math.f64_max(b.max.x - b.min.x, pe_math.f64_max(b.max.y - b.min.y, b.max.z - b.min.z))
             let near_raw = 0.01 + (r.v.length() + r.w.length() * size) * dt
             let near = pe_math.f64_min(near_raw, 0.5 * size + 0.01)
-            w.sleep_groups.reach(b, 8.0 * near, mut reached)
+            w.sleep_groups.view().reach(b, 8.0 * near, mut reached)
         }
         if !reached.is_empty() {
-            for ri in 0u64..reached.len() { w.sleep_groups.include_body(reached[ri]) }
+            for ri in 0u64..reached.len() {
+                let groups = w.sleep_groups.edit()
+                groups[0u64].include_body(reached[ri])
+            }
             return .Ok(false)
         }
     }
@@ -1559,7 +1562,7 @@ pub fn travel_islands(
     })
 
     let most_p = w.most_pairs()
-    let idle_pairs = if is_partial { w.sleep_groups.idle_pairs } else { 0u64 }
+    let idle_pairs = if is_partial { w.sleep_groups.view().idle_pairs } else { 0u64 }
     if candidates.len() + idle_pairs > most_p {
         return .Err("More than ${most_p} pairs of bodies overlap in one tick")
     }
@@ -1806,11 +1809,14 @@ pub fn travel_islands(
         let reached = Vec.new<u32>()
         for di in 0u64..final_done.len() {
             for mi in 0u64..final_done[di].member_swept.len() {
-                w.sleep_groups.reach(final_done[di].member_swept[mi], 0.0, mut reached)
+                w.sleep_groups.view().reach(final_done[di].member_swept[mi], 0.0, mut reached)
             }
         }
         if !reached.is_empty() {
-            for ri in 0u64..reached.len() { w.sleep_groups.include_body(reached[ri]) }
+            for ri in 0u64..reached.len() {
+                let groups = w.sleep_groups.edit()
+                groups[0u64].include_body(reached[ri])
+            }
             return .Ok(false)
         }
     }

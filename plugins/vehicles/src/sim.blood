@@ -26,12 +26,12 @@ pub struct VehiclesState {
     // --- Authoritative state (serialized in canonical PEVH v2/v3 binary snapshot) ---
     pub tick: u32
     pub world_seed: u32
-    pub config: VehiclesConfig
+    pub config: std.Cow<VehiclesConfig>
     pub roads: pe_codec.SortedMap<RoadComponent>
     pub vehicles: pe_codec.SortedMap<VehicleEntry>
 
     // --- Floating-origin `@world_coord` anchor ---
-    pub world_anchor: VehiclesWorldAnchor
+    pub world_anchor: std.Cow<VehiclesWorldAnchor>
 
     // --- Self-contained deterministic physics/stage/environment bridge ---
     pub physics: VehiclePhysicsWorld
@@ -47,20 +47,16 @@ pub struct VehiclesState {
     pub cached_parts: u64
     pub cached_probes: u64
     pub cached_fuel: u64
-
-    // --- Transient table-sharing flags for `without_tables` / `take_tables` (not serialized) ---
-    priv tables_omitted: bool = false
-    priv anchor_epoch: u64 = 0u64
 }
 
 pub fn VehiclesState.default() -> VehiclesState {
     VehiclesState {
         tick: 0u32
         world_seed: 0u32
-        config: VehiclesConfig.default()
+        config: std.Cow.new(VehiclesConfig.default())
         roads: pe_codec.SortedMap.new<RoadComponent>()
         vehicles: pe_codec.SortedMap.new<VehicleEntry>()
-        world_anchor: VehiclesWorldAnchor.zero()
+        world_anchor: std.Cow.new(VehiclesWorldAnchor.zero())
         physics: VehiclePhysicsWorld.new()
         stage: StageView.default()
         atmo: UniformAtmoField.none()
@@ -193,10 +189,10 @@ pub fn VehiclesState.from_project(
     let state = VehiclesState {
         tick: 0u32
         world_seed: seed
-        config: move config
+        config: std.Cow.new(move config)
         roads: move roads
         vehicles: move vehicles
-        world_anchor: VehiclesWorldAnchor.zero()
+        world_anchor: std.Cow.new(VehiclesWorldAnchor.zero())
         physics: move physics
         stage: project.stage.clone_stage()
         atmo: UniformAtmoField.none()
@@ -234,7 +230,7 @@ pub fn VehiclesState.rebuild_derived(mut s: VehiclesState) {
 }
 
 pub fn VehiclesState.check_budgets(s: VehiclesState) fails { VehiclesError } {
-    let b = s.config.budgets
+    let b = s.config.view().budgets
     if s.vehicles.len() > b.max_vehicles {
         fail veh_err("vehicles(10): active vehicle count ${s.vehicles.len()} exceeds budget ${b.max_vehicles}")
     }
@@ -258,11 +254,11 @@ pub fn VehiclesState.check_budgets(s: VehiclesState) fails { VehiclesError } {
     }
 }
 
-/// Synchronize the `@world_coord` anchor from current vehicle contact/part coordinates.
+/// Synchronize the `@world_coord` anchor from current vehicle contact/part coordinates. How far the
+/// origin moved stays, for the vehicles do not say it.
 pub fn VehiclesState.sync_world_anchor(mut s: VehiclesState) {
-    s.world_anchor.wheel_contacts.clear()
-    s.world_anchor.part_points.clear()
-    s.world_anchor.water_heights.clear()
+    let a = VehiclesWorldAnchor.zero()
+    a.frame = s.world_anchor.view().frame
     for i in 0u64..s.vehicles.len() {
         if s.vehicles.val_at_view(i) is .Some(entry) {
             let wn = if entry.runtime.points.len() < entry.runtime.normals.len() {
@@ -274,7 +270,7 @@ pub fn VehiclesState.sync_world_anchor(mut s: VehiclesState) {
                 let nrm = entry.runtime.normals[k]
                 if nrm[0u64] != 0.0f32 || nrm[1u64] != 0.0f32 || nrm[2u64] != 0.0f32 {
                     let pt = entry.runtime.points[k]
-                    s.world_anchor.wheel_contacts.push(std.WorldPos.new(pt[0u64].to_f64(), pt[1u64].to_f64(), pt[2u64].to_f64()))
+                    a.wheel_contacts.push(std.WorldPos.new(pt[0u64].to_f64(), pt[1u64].to_f64(), pt[2u64].to_f64()))
                 }
             }
             if entry.parts is .Some(p) {
@@ -283,7 +279,7 @@ pub fn VehiclesState.sync_world_anchor(mut s: VehiclesState) {
                 if p.runtime.tick != 0u32 {
                     for k in 0u64..pn {
                         let pt = p.runtime.point[k]
-                        s.world_anchor.part_points.push(std.WorldPos.new(pt[0u64].to_f64(), pt[1u64].to_f64(), pt[2u64].to_f64()))
+                        a.part_points.push(std.WorldPos.new(pt[0u64].to_f64(), pt[1u64].to_f64(), pt[2u64].to_f64()))
                     }
                 }
                 let hn = if p.runtime.height.len() < p.runtime.provider.len() {
@@ -293,165 +289,13 @@ pub fn VehiclesState.sync_world_anchor(mut s: VehiclesState) {
                 }
                 for k in 0u64..hn {
                     if p.runtime.provider[k] != 0u32 {
-                        s.world_anchor.water_heights.push(std.WorldPos.new(0.0, p.runtime.height[k].to_f64(), 0.0))
+                        a.water_heights.push(std.WorldPos.new(0.0, p.runtime.height[k].to_f64(), 0.0))
                     }
                 }
             }
         }
     }
-    s.anchor_epoch = s.anchor_epoch.wrapping_add(1u64)
-}
-
-/// Direct in-memory deep copy of `VehiclesState` (replacing the old `snapshot` + JSON + `restore`
-/// roundtrip). Preserves `tables_omitted` so duplicating a checkpoint keeps omitted tables empty
-/// until `receive_tables` transfers them.
-pub fn VehiclesState.clone_state(s: VehiclesState) -> VehiclesState {
-    let roads = if s.tables_omitted || s.roads.is_empty() {
-        pe_codec.SortedMap.new<RoadComponent>()
-    } else {
-        let rm = pe_codec.SortedMap.with_capacity<RoadComponent>(s.roads.len())
-        for i in 0u64..s.roads.len() {
-            if s.roads.key_at(i) is .Some(k) && s.roads.val_at_view(i) is .Some(v) {
-                let _ = rm.insert(k.to_owned(), RoadComponent {
-                    grip: v.grip, rolling: v.rolling, belt: v.belt, reaction: v.reaction, material: v.material,
-                })
-            }
-        }
-        rm
-    }
-    let vehicles = if s.vehicles.is_empty() {
-        pe_codec.SortedMap.new<VehicleEntry>()
-    } else {
-        let vm = pe_codec.SortedMap.with_capacity<VehicleEntry>(s.vehicles.len())
-        for i in 0u64..s.vehicles.len() {
-            if s.vehicles.key_at(i) is .Some(k) && s.vehicles.val_at_view(i) is .Some(v) {
-                let _ = vm.insert(k.to_owned(), v.clone_entry())
-            }
-        }
-        vm
-    }
-    let anchor = if s.tables_omitted {
-        VehiclesWorldAnchor {
-            frame: s.world_anchor.frame
-            wheel_contacts: Vec.new<std.WorldPos>()
-            part_points: Vec.new<std.WorldPos>()
-            water_heights: Vec.new<std.WorldPos>()
-        }
-    } else {
-        let wc = if s.world_anchor.wheel_contacts.is_empty() {
-            Vec.new<std.WorldPos>()
-        } else {
-            let out = Vec.with_capacity<std.WorldPos>(s.world_anchor.wheel_contacts.len())
-            for i in 0u64..s.world_anchor.wheel_contacts.len() { out.push(s.world_anchor.wheel_contacts[i]) }
-            out
-        }
-        let pp = if s.world_anchor.part_points.is_empty() {
-            Vec.new<std.WorldPos>()
-        } else {
-            let out = Vec.with_capacity<std.WorldPos>(s.world_anchor.part_points.len())
-            for i in 0u64..s.world_anchor.part_points.len() { out.push(s.world_anchor.part_points[i]) }
-            out
-        }
-        let wh = if s.world_anchor.water_heights.is_empty() {
-            Vec.new<std.WorldPos>()
-        } else {
-            let out = Vec.with_capacity<std.WorldPos>(s.world_anchor.water_heights.len())
-            for i in 0u64..s.world_anchor.water_heights.len() { out.push(s.world_anchor.water_heights[i]) }
-            out
-        }
-        VehiclesWorldAnchor {
-            frame: s.world_anchor.frame
-            wheel_contacts: move wc
-            part_points: move pp
-            water_heights: move wh
-        }
-    }
-    VehiclesState {
-        tick: s.tick
-        world_seed: s.world_seed
-        config: if s.tables_omitted { VehiclesConfig.default() } else { s.config.clone_cfg() }
-        roads: move roads
-        vehicles: move vehicles
-        world_anchor: move anchor
-        physics: if s.physics.entries.is_empty() && s.physics.joints.is_empty() {
-            VehiclePhysicsWorld.new()
-        } else {
-            s.physics.clone_world()
-        }
-        stage: s.stage.clone_stage()
-        atmo: s.atmo
-        water: s.water
-        use_parallel_fleet: s.use_parallel_fleet
-        cached_wheels: s.cached_wheels
-        cached_parts: s.cached_parts
-        cached_probes: s.cached_probes
-        cached_fuel: s.cached_fuel
-        tables_omitted: s.tables_omitted
-        anchor_epoch: s.anchor_epoch
-    }
-}
-
-/// Copies only live mutable vehicle entries for a staged/worker tick, omitting immutable
-/// `config` (`surfaces`, authored `vehicles` specs, `roads`), immutable `roads`, and derived
-/// `world_anchor` coordinate vectors so `receive_tables` can swap them in O(1).
-pub fn VehiclesState.copy_for_step(s: VehiclesState) -> VehiclesState {
-    let vehicles = if s.vehicles.is_empty() {
-        pe_codec.SortedMap.new<VehicleEntry>()
-    } else {
-        let vm = pe_codec.SortedMap.with_capacity<VehicleEntry>(s.vehicles.len())
-        for i in 0u64..s.vehicles.len() {
-            if s.vehicles.key_at(i) is .Some(k) && s.vehicles.val_at_view(i) is .Some(v) {
-                let _ = vm.insert(k.to_owned(), v.clone_entry())
-            }
-        }
-        vm
-    }
-    VehiclesState {
-        tick: s.tick
-        world_seed: s.world_seed
-        config: VehiclesConfig.default()
-        roads: pe_codec.SortedMap.new<RoadComponent>()
-        vehicles: move vehicles
-        world_anchor: VehiclesWorldAnchor {
-            frame: s.world_anchor.frame
-            wheel_contacts: Vec.new<std.WorldPos>()
-            part_points: Vec.new<std.WorldPos>()
-            water_heights: Vec.new<std.WorldPos>()
-        }
-        physics: if s.physics.entries.is_empty() && s.physics.joints.is_empty() {
-            VehiclePhysicsWorld.new()
-        } else {
-            s.physics.clone_world()
-        }
-        stage: s.stage.clone_stage()
-        atmo: s.atmo
-        water: s.water
-        use_parallel_fleet: s.use_parallel_fleet
-        cached_wheels: s.cached_wheels
-        cached_parts: s.cached_parts
-        cached_probes: s.cached_probes
-        cached_fuel: s.cached_fuel
-        tables_omitted: true
-        anchor_epoch: s.anchor_epoch
-    }
-}
-
-/// Transfers immutable `config`, immutable `roads`, and derived `world_anchor` vectors
-/// in O(1) via swap, rebuilding `world_anchor` only if rollback/seek crossed an anchor mutation.
-pub fn VehiclesState.receive_tables(mut dst: VehiclesState, mut src: VehiclesState) {
-    if !dst.tables_omitted { return }
-    std.mem.swap(mut dst.config, mut src.config)
-    std.mem.swap(mut dst.roads, mut src.roads)
-    std.mem.swap(mut dst.world_anchor.wheel_contacts, mut src.world_anchor.wheel_contacts)
-    std.mem.swap(mut dst.world_anchor.part_points, mut src.world_anchor.part_points)
-    std.mem.swap(mut dst.world_anchor.water_heights, mut src.world_anchor.water_heights)
-    dst.tables_omitted = false
-    src.tables_omitted = true
-    if dst.anchor_epoch != src.anchor_epoch {
-        let saved_ae = dst.anchor_epoch
-        dst.sync_world_anchor()
-        dst.anchor_epoch = saved_ae
-    }
+    s.world_anchor.set(move a)
 }
 
 // ============================================================================
@@ -464,7 +308,6 @@ priv struct BinWriter {
 
 priv fn BinWriter.new() -> BinWriter { BinWriter { buf: Vec.with_capacity<u8>(4096u64) } }
 priv fn BinWriter.push_bytes(mut w: BinWriter, b: [u8]) { for i in 0u64..b.len() { w.buf.push(b[i]) } }
-priv fn BinWriter.push_u8(mut w: BinWriter, v: u8) { w.buf.push(v) }
 priv fn BinWriter.push_bool(mut w: BinWriter, v: bool) { w.buf.push(if v { 1u8 } else { 0u8 }) }
 
 priv fn BinWriter.push_u32(mut w: BinWriter, v: u32) {
@@ -725,7 +568,7 @@ impl pe_plugin.PluginState for VehiclesState {
         w.push_u32(s.world_seed)
 
         // Config as canonical struct-ordered JSON with normalized zero floats (matches Rust `serde_json::to_vec`).
-        let cfg_str = jencode_ordered(s.config.to_json_norm0())
+        let cfg_str = jencode_ordered(s.config.view().to_json_norm0())
         let cfg_bytes: [u8] = cfg_str
         w.push_u32(cfg_bytes.len().to_u32())
         w.push_bytes(cfg_bytes)
@@ -1379,10 +1222,9 @@ impl pe_plugin.PluginState for VehiclesState {
 
         s.tick = tick
         s.world_seed = world_seed
-        s.config = move config
+        s.config = std.Cow.new(move config)
         s.roads = move roads
         s.vehicles = move vehicles
-        s.tables_omitted = false
         s.rebuild_derived()
         s.sync_world_anchor()
     }
@@ -1604,7 +1446,7 @@ pub struct FleetSlot {
 
 priv fn can_run_parallel_fleet(s: VehiclesState) -> bool {
     if !s.use_parallel_fleet || s.vehicles.len() < 2u64 { return false }
-    if !s.roads.is_empty() || !s.config.surfaces.is_empty() || !s.stage.volumes.is_empty() { return false }
+    if !s.roads.is_empty() || !s.config.view().surfaces.is_empty() || !s.stage.volumes.is_empty() { return false }
     if s.water.active || s.stage.terrain.water != .Dry { return false }
     if s.physics.entries.len() != s.vehicles.len() { return false }
     // Ensure every vehicle is an independent dynamic chassis without Ground/Drive/Parts/Mass cross-body deps
@@ -1758,7 +1600,7 @@ pub fn VehiclesState.step_pre_physics(mut s: VehiclesState, tick: u32, dt: f32) 
         let terrain = s.stage.terrain
         let weather = s.stage.weather
         let atmo = s.atmo
-        let wind_cfg = s.config.wind_coupling
+        let wind_cfg = s.config.view().wind_coupling
         std.sync.SimPool.par_chunks_mut<FleetSlot>(
             mut slots.items.slice_mut(0u64, n),
             1u64,
@@ -1798,7 +1640,7 @@ pub fn VehiclesState.step_pre_physics(mut s: VehiclesState, tick: u32, dt: f32) 
         return
     }
 
-    let cfg = s.config.clone_cfg()
+    let cfg = s.config.view().clone_cfg()
     let roads_copy = pe_codec.SortedMap.with_capacity<RoadComponent>(s.roads.len())
     for i in 0u64..s.roads.len() {
         if s.roads.key_at(i) is .Some(k) && s.roads.val_at_view(i) is .Some(v) {
@@ -1961,8 +1803,9 @@ impl pe_plugin.SimPlugin<VehiclesState> for VehiclesSimPlugin {
     /// Move every world-space coordinate stored in `state` by `delta` metres on floating-origin rebase,
     /// using Venom's compiler-checked `@world_coord` `std.WorldCoord.shift_frame`!
     fn shift_frame(_p: Self, mut state: VehiclesState, delta: pe_math.Vec3) fails { pe_plugin.PluginError } {
+        let places = state.world_anchor.edit()
         std.WorldCoord.shift_frame(
-            mut state.world_anchor,
+            mut places[0u64],
             std.WorldPos.new(delta.x.to_f64(), delta.y.to_f64(), delta.z.to_f64()),
         )
         let d_arr: [f32; 3] = [delta.x, delta.y, delta.z]
@@ -2080,7 +1923,7 @@ pub fn handle_vehicles_query(
     tick: u32,
 ) -> std.json.Value fails { VehiclesError } {
     if method == "budget" {
-        return budget_query_json(vs.vehicles, vs.config, tick)
+        return budget_query_json(vs.vehicles, vs.config.view(), tick)
     }
     if method == "telemetry" {
         let .Some(target) = arg_str(args, "target") else { fail veh_err("vehicles.telemetry requires target") }

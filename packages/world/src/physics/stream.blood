@@ -15,48 +15,60 @@ priv fn QueryBvh.shift(mut tree: QueryBvh, d: pe_math.DVec3) {
     }
 }
 
+priv fn BodyEntry.shift(mut e: BodyEntry, offset: [f32; 3]) {
+    e.pose.translation = shifted_point(e.pose.translation, offset)
+    if e.target.take() is .Some((point, rotation)) {
+        e.target = .Some((shifted_point(point, offset), rotation))
+    }
+    if e.pose.movement.take() is .Some(motion) {
+        motion.translation = shifted_point(motion.translation, offset)
+        for h in 0u64..motion.hits.len() {
+            motion.hits[h].point = shifted_point(motion.hits[h].point, offset)
+        }
+        e.pose.movement = .Some(move motion)
+    }
+    for j in 0u64..e.pose.wheels.len() {
+        e.pose.wheels[j].center = shifted_point(e.pose.wheels[j].center, offset)
+        if e.pose.wheels[j].hit.take() is .Some(hit) {
+            hit.point = shifted_point(hit.point, offset)
+            e.pose.wheels[j].hit = .Some(move hit)
+        }
+    }
+}
+
 /// Re-express the complete solver state in a frame whose origin moved by -offset.
 pub fn Physics.shift_frame(mut w: Physics, offset: [f32; 3]) -> Result<(), str> {
     for axis in 0u64..3u64 {
         if !std.f32.is_finite(offset[axis]) { return .Err("invalid frame shift") }
     }
     for i in 0u64..w.entries.len() {
-        w.entries[i].pose.translation = shifted_point(w.entries[i].pose.translation, offset)
-        if w.entries[i].target.take() is .Some((point, rotation)) {
-            w.entries[i].target = .Some((shifted_point(point, offset), rotation))
-        }
-        if w.entries[i].pose.movement.take() is .Some(motion) {
-            motion.translation = shifted_point(motion.translation, offset)
-            for h in 0u64..motion.hits.len() {
-                motion.hits[h].point = shifted_point(motion.hits[h].point, offset)
-            }
-            w.entries[i].pose.movement = .Some(move motion)
-        }
-        for j in 0u64..w.entries[i].pose.wheels.len() {
-            w.entries[i].pose.wheels[j].center = shifted_point(w.entries[i].pose.wheels[j].center, offset)
-            if w.entries[i].pose.wheels[j].hit.take() is .Some(hit) {
-                hit.point = shifted_point(hit.point, offset)
-                w.entries[i].pose.wheels[j].hit = .Some(move hit)
-            }
-        }
+        let own = w.entries[i].edit()
+        own[0u64].shift(offset)
     }
     for i in 0u64..w.events.len() {
         w.events[i].point = shifted_point(w.events[i].point, offset)
     }
     for i in 0u64..w.contact_impulses.len() {
-        if w.contact_impulses[i].b != GROUND_ID { continue }
-        for j in 0u64..w.contact_impulses[i].points.len() {
-            w.contact_impulses[i].points[j].local_b = shifted_point(w.contact_impulses[i].points[j].local_b, offset)
+        if w.contact_impulses[i].view().b != GROUND_ID { continue }
+        let own = w.contact_impulses[i].edit()
+        for j in 0u64..own[0u64].points.len() {
+            own[0u64].points[j].local_b = shifted_point(own[0u64].points[j].local_b, offset)
         }
     }
     let d = vec3_d(offset)
-    w.fixed_bvh.shift(d)
-    w.resting_bvh.shift(d)
-    w.static_broad_bvh.shift(d)
-    w.sleep_groups.rest_bvh.shift(d)
-    w.probe_fixed.bvh.shift(d)
-    for i in 0u64..w.probe_fixed.rows.len() {
-        w.probe_fixed.rows[i].translation = shifted_point(w.probe_fixed.rows[i].translation, offset)
+    let fixed = w.fixed_bvh.edit()
+    fixed[0u64].shift(d)
+    let resting = w.resting_bvh.edit()
+    resting[0u64].shift(d)
+    let broad = w.static_broad_bvh.edit()
+    broad[0u64].shift(d)
+    let groups = w.sleep_groups.edit()
+    let rest = groups[0u64].rest_bvh.edit()
+    rest[0u64].shift(d)
+    let probes = w.probe_fixed.edit()
+    probes[0u64].bvh.shift(d)
+    for i in 0u64..probes[0u64].rows.len() {
+        probes[0u64].rows[i].translation = shifted_point(probes[0u64].rows[i].translation, offset)
     }
     .Ok(())
 }

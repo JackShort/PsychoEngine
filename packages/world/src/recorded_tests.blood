@@ -84,8 +84,8 @@ priv fn trial_materials(rt: ArcadeRuntime) -> bool {
     if rt.actor_materials.contains("shell") { return false }
     let .Some(cur) = rt.actor_materials.get_view("hero") else { return false }
     let .Some(prev) = rt.previous_actor_materials.get_view("hero") else { return false }
-    let .Some(a) = cur.slots.get_view("hull") else { return false }
-    let .Some(b) = prev.slots.get_view("hull") else { return false }
+    let .Some(a) = cur.slots.view().get_view("hull") else { return false }
+    let .Some(b) = prev.slots.view().get_view("hull") else { return false }
     (a.emission ?? 0.0f32) == 4.0f32 && (b.emission ?? 0.0f32) == 3.0f32
 }
 
@@ -333,7 +333,7 @@ priv fn recorded_slot_step() -> Result<(), str> {
     let rows = Vec.new<AheadRow<VenomScriptModule, NoPlugins>>()
     let updates = Vec.new<WorkerCheckpoint<RecordedGame>>()
     // Queue an entire burst before accepting any row. Only hero changes
-    // after the initial full snapshot, wing retains its first material.
+    // after the first, wing retains its first material.
     for i in 1u32..7u32 {
         let .Some(row) = run.ahead_row(i) else { return .Err("no input row") }
         ahead.calculate_with(mut row, { mut state, mut script, mut plugins, mut walk, move commands =>
@@ -341,34 +341,25 @@ priv fn recorded_slot_step() -> Result<(), str> {
                 mut script, mut plugins, mut walk, commands.view_of(), mut worker, mut updates,
                 { mut g => g.inner.game.clone() })
             (move commands, move result)
-        }, true, true)
-        let .Ready { commit } = row.outcome else { return .Err("no calculated row") }
-        if i == 1u32 {
-            if !(commit.materials is .None) { return .Err("first row needs a complete table") }
-        } else {
-            let .Some(step) = commit.materials else { return .Err("no sparse materials") }
-            if step.writes.len() != 1u64 || !commit.state.play.runtime.actor_materials.is_empty() {
-                return .Err("expected one tracked material")
-            }
-        }
+        })
+        if !(row.outcome is .Ready { .. }) { return .Err("no calculated row") }
         rows.push(move row)
     }
-    // Even after tracked steps, an ordinary callback may write a nested
-    // value directly. Its complete snapshot must include the change.
+    // A callback may also write a nested value directly, and its tick has it.
     let .Some(direct) = run.ahead_row(7u32) else { return .Err("no callback row") }
     ahead.calculate_with(mut direct, { mut state, mut script, mut plugins, mut walk, move commands =>
         let result = state.step_linked_shadow<VenomScriptModule, NoPlugins, CountedGuest, RecordedGame>(
             mut script, mut plugins, mut walk, commands.view_of(), mut worker, mut updates,
             { mut g => g.inner.game.clone() })
         state.play.runtime.actor_materials.with_val_mut(1u64, |mut actor: ActorMaterialSlots| {
-            actor.slots.with_val_mut(0u64, |mut ink: MaterialOverride| { ink.emission = .Some(99.0f32) })
+            let own = actor.slots.edit()
+            own[0u64].with_val_mut(0u64, |mut ink: MaterialOverride| { ink.emission = .Some(99.0f32) })
         })
         (move commands, move result)
     })
     let .Ready { commit } = direct.outcome else { return .Err("no callback result") }
-    if !(commit.materials is .None) { return .Err("callback was compressed") }
     let .Some(repaint) = commit.state.play.runtime.actor_materials.get_view("wing") else { return .Err("no direct paint") }
-    if repaint.slots.val(0u64).emission != .Some(99.0f32) { return .Err("callback paint lost") }
+    if repaint.slots.view().val(0u64).emission != .Some(99.0f32) { return .Err("callback paint lost") }
     for i in 1u32..5u32 {
         let .Ok(row) = try rows.remove(0u64) else { return .Err("missing row") }
         if !run.publish_row(move row)? { return .Err("row rejected") }
@@ -376,9 +367,9 @@ priv fn recorded_slot_step() -> Result<(), str> {
         owner.accept_worker<pe.BuiltIn<RecordedGame>, RecordedGame>(
             move update, { mut g, move copy => g.game = move copy })
         let .Some(wing) = run.state.play.runtime.actor_materials.get_view("wing") else { return .Err("wing missing") }
-        if wing.slots.val(0u64).emission != .Some(1.0f32) { return .Err("steady material changed") }
+        if wing.slots.view().val(0u64).emission != .Some(1.0f32) { return .Err("steady material changed") }
         let .Some(hero) = run.state.play.runtime.actor_materials.get_view("hero") else { return .Err("hero missing") }
-        if hero.slots.val(0u64).emission != .Some(i.to_f32()) { return .Err("current material lost") }
+        if hero.slots.view().val(0u64).emission != .Some(i.to_f32()) { return .Err("current material lost") }
     }
     if !trial_materials(run.state.play.runtime) { return .Err("interpolation mismatch") }
     let replay = run.replay_text(run.recording_text())?
@@ -394,6 +385,6 @@ priv fn recorded_slot_step() -> Result<(), str> {
     .Ok(())
 }
 
-test "sparse materials survive a linked burst, stale controls and recorded replay" {
+test "materials survive a linked burst, stale controls and recorded replay" {
     if recorded_slot_step() is .Err(why) { std.test.assert_eq("material transfer", why, "") }
 }

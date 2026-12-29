@@ -11,7 +11,7 @@
 ///    explosion blast flattening, smooth bilinear sampling, deterministic spring-back recovery
 ///    with automatic tile reclamation, O(1) floating-origin `shift_frame`, and `PETG` + `PEVG/PET2`
 ///    snapshot/restore bit-exact parity!
-/// 5. O(1) `without_tables` / `take_tables` Master Scaling Guard WITH active `TrampleGrid` and
+/// 5. A copy of the state costs the same for any size of an active `TrampleGrid` and
 ///    512-volume `BendSpatialGrid` (O(1) forward step allocs + 0-alloc rollback!)
 /// 6. Release benchmark comparing **4,096 plots x 512 bends** ms/tick on **1T vs 4T**!
 namespace pe_vegetation
@@ -162,8 +162,8 @@ test "vegetation_state_4096_active_plots_and_512_bend_volumes_lifecycle" {
         state.push_bend_volume(vols[i])
     }
     state.rebuild_bend_spatial_grid()
-    assert state.bend_volumes.len() == 512u64
-    assert state.bend_grid.len() == 512u64
+    assert state.bend_volumes.view().len() == 512u64
+    assert state.bend_grid.view().len() == 512u64
 
     // Pulse all 4,096 plots cleanly with zero O(N^2) blowup!
     let stage = VegStage.flat()
@@ -223,8 +223,8 @@ test "trample_grid_actor_vehicle_explosion_recovery_shift_and_petg_snapshot" {
     std.test.assert_eq("TrampleGrid shift_frame flatten", std.f32.to_bits(s_shifted.flatten), std.f32.to_bits(s_walk.flatten))
 
     // 6. Deterministic spring-back recovery over ticks (1T == 4T) & automatic tile pruning back to empty!
-    let tg1 = restored.clone_grid()
-    let tg4 = restored.clone_grid()
+    let tg1 = restored.clone()
+    let tg4 = restored.clone()
     for _ in 0u32..10u32 {
         let _ = std.sync.SimPool.with_threads<u64>(1u64, || { tg1.step_recovery() })
         let _ = std.sync.SimPool.with_threads<u64>(4u64, || { tg4.step_recovery() })
@@ -241,11 +241,11 @@ test "trample_grid_actor_vehicle_explosion_recovery_shift_and_petg_snapshot" {
 }
 
 // ============================================================================
-// 4. O(1) `without_tables` / `take_tables` Master Scaling Guard WITH TrampleGrid + BendSpatialGrid
+// 4. A copy of the state with TrampleGrid + BendSpatialGrid
 // ============================================================================
 
-test "without_tables_and_take_tables_o1_with_active_trample_grid_and_512_bend_grid" {
-    let fwd_allocs = Vec.new<u64>()
+test "a_copy_costs_the_same_for_a_small_and_a_large_trample_grid_and_keeps_its_own" {
+    let asked = Vec.new<u64>()
     for scale in [4u64, 64u64] {
         let cfg = VegetationConfig.default()
         cfg.groundcover.enabled = false
@@ -258,28 +258,24 @@ test "without_tables_and_take_tables_o1_with_active_trample_grid_and_512_bend_gr
             let x = k.to_f32() * 12.0f32
             st.stamp_trample_actor([x, 0.0f32], [x + 2.0f32, 0.0f32], 1.0f32, 0.9f32, [1.0f32, 0.0f32], 120u32)
         }
-        assert st.trample_grid.active_tile_count() >= scale
+        assert st.trample_grid.view().active_tile_count() >= scale
         let (_, vols, _) = make_4k_plots_and_512_bends()
-        st.bend_grid.rebuild_from_volumes(vols.view_of()[0u64..(scale * 8u64)])
-        assert st.bend_grid.len() == scale * 8u64
+        let grid = st.bend_grid.edit()
+        grid[0u64].rebuild_from_volumes(vols.view_of()[0u64..(scale * 8u64)])
 
         let sim = SimState { vegetation: move st }
-        let before_step = std.perf.heap_allocs()
-        let .Some(staged) = world.PluginServices.without_tables(sim) else { assert false; return }
-        world.PluginServices.take_tables(mut staged, mut sim)
-        fwd_allocs.push(std.perf.heap_allocs() - before_step)
-        assert staged.vegetation.trample_grid.active_tile_count() >= scale
-        assert staged.vegetation.bend_grid.len() == scale * 8u64
+        let before = std.perf.heap_allocs()
+        let staged = sim.clone()
+        asked.push(std.perf.heap_allocs() - before)
+        assert staged.vegetation.bend_grid.view().len() == scale * 8u64
 
-        // Rollback hands back `trample_grid` and `bend_grid` with ZERO heap allocations!
-        let before_rb = std.perf.heap_allocs()
-        world.PluginServices.take_tables(mut sim, mut staged)
-        std.test.assert_eq("trample+bend rollback zero allocs", std.perf.heap_allocs() - before_rb, 0u64)
-        assert sim.vegetation.trample_grid.active_tile_count() >= scale
-        assert sim.vegetation.bend_grid.len() == scale * 8u64
+        // What the copy treads down is not trodden down in the other
+        let tiles = sim.vegetation.trample_grid.view().active_tile_count()
+        staged.vegetation.stamp_trample_actor([0.0f32, 90.0f32], [2.0f32, 90.0f32], 1.0f32, 0.9f32, [1.0f32, 0.0f32], 120u32)
+        assert staged.vegetation.trample_grid.view().active_tile_count() > tiles
+        assert sim.vegetation.trample_grid.view().active_tile_count() == tiles
     }
-    // O(1) heap allocs invariant: 64 trample tiles + 512 bends == 4 trample tiles + 32 bends!
-    std.test.assert_eq("O(1) without_tables allocs across TrampleGrid + BendSpatialGrid scale", fwd_allocs[0u64], fwd_allocs[1u64])
+    std.test.assert_eq("allocations of a copy", asked[0u64], asked[1u64])
 
     // Also verify `PEVG` + `PET2` round-trip preserves active `bend_volumes` + `trample_grid` bit-exact!
     let st2 = VegetationState.from_project(VegProject.flat(), VegetationConfig.default(), 19u32)?
@@ -291,9 +287,9 @@ test "without_tables_and_take_tables_o1_with_active_trample_grid_and_512_bend_gr
     let st3 = VegetationState.default()
     pe_plugin.PluginState.restore(mut st3, snap.view_of())?
     std.test.assert_eq("PEVG+PET2 digest bit-exact", pe_plugin.PluginState.digest(st3), pe_plugin.PluginState.digest(st2))
-    assert st3.bend_volumes.len() == 1u64
-    assert !st3.trample_grid.is_empty()
-    assert st3.trample_grid.sample(5.0f32, -3.0f32).flatten > 0.3f32
+    assert st3.bend_volumes.view().len() == 1u64
+    assert !st3.trample_grid.view().is_empty()
+    assert st3.trample_grid.view().sample(5.0f32, -3.0f32).flatten > 0.3f32
 }
 
 // ============================================================================

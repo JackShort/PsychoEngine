@@ -132,19 +132,6 @@ pub struct NavPolygon {
     pub neighbors: Vec<u32>
 }
 
-pub fn NavPolygon.clone_poly(p: NavPolygon) -> NavPolygon {
-    let nb = Vec.with_capacity<u32>(p.neighbors.len())
-    for i in 0u64..p.neighbors.len() { nb.push(p.neighbors[i]) }
-    NavPolygon {
-        id: p.id
-        support: p.support.clone()
-        normal: p.normal
-        corners: p.corners
-        cells: p.cells
-        neighbors: move nb
-    }
-}
-
 @derive(Copy, Eq, Show)
 pub struct NavPortal {
     pub polygons: [u32; 2]
@@ -175,19 +162,6 @@ pub fn NavSpan.blank() -> NavSpan {
 
 @deterministic @inline pub fn NavSpan.dead(s: NavSpan) -> bool { s.column == DEAD_COLUMN }
 
-pub fn NavSpan.clone_span(s: NavSpan) -> NavSpan {
-    let es = Vec.with_capacity<NavEdge>(s.edges.len())
-    for i in 0u64..s.edges.len() { es.push(s.edges[i]) }
-    NavSpan {
-        column: s.column
-        at: s.at
-        normal: s.normal
-        support: s.support.clone()
-        poly: s.poly
-        edges: move es
-    }
-}
-
 @derive(Eq)
 pub struct SpanPlace {
     pub column: u64
@@ -204,22 +178,15 @@ pub enum LinkResolution {
     Failed { reason: str }
 }
 
-pub fn LinkResolution.clone_res(r: LinkResolution) -> LinkResolution {
-    match r {
-        .Resolved { pair } => .Resolved { pair }
-        .Failed { reason } => .Failed { reason: reason.clone() }
-    }
-}
-
 pub struct NavLayer {
     pub grid: NavGrid
     pub profile: Profile
-    pub spans: Vec<NavSpan>
-    pub columns: Vec<Vec<u32>>
+    pub spans: pe_codec.Pages<NavSpan>
+    pub columns: pe_codec.Pages<Vec<u32>>
     pub polygons: Vec<NavPolygon>
     pub portals: Vec<NavPortal>
-    pub links: Vec<LinkResolution>
-    pub hops: Vec<NavLink>
+    pub links: pe_codec.Pages<LinkResolution>
+    pub hops: pe_codec.Pages<NavLink>
     pub stats: BakeStats
     /// The numbers of spans and of generated links that a repair has set free
     pub free_ids: NumberSet
@@ -227,62 +194,52 @@ pub struct NavLayer {
 }
 
 pub fn NavLayer.empty(grid: NavGrid, profile: Profile) -> NavLayer {
-    let cols = Vec.with_capacity<Vec<u32>>(grid.count())
+    let cols = pe_codec.Pages.new<Vec<u32>>()
     for _ in 0u64..grid.count() { cols.push(Vec.new<u32>()) }
     NavLayer {
         grid
         profile
-        spans: Vec.new<NavSpan>()
+        spans: pe_codec.Pages.new<NavSpan>()
         columns: move cols
         polygons: Vec.new<NavPolygon>()
         portals: Vec.new<NavPortal>()
-        links: Vec.new<LinkResolution>()
-        hops: Vec.new<NavLink>()
+        links: pe_codec.Pages.new<LinkResolution>()
+        hops: pe_codec.Pages.new<NavLink>()
         stats: BakeStats.zero()
         free_ids: NumberSet.new()
         spare_hops: NumberSet.new()
     }
 }
 
-pub fn NavLayer.clone_layer(l: NavLayer) -> NavLayer {
-    let spans = Vec.with_capacity<NavSpan>(l.spans.len())
-    for i in 0u64..l.spans.len() { spans.push(l.spans[i].clone_span()) }
-    let cols = Vec.with_capacity<Vec<u32>>(l.columns.len())
-    for i in 0u64..l.columns.len() {
-        let c = Vec.with_capacity<u32>(l.columns[i].len())
-        for j in 0u64..l.columns[i].len() { c.push(l.columns[i][j]) }
-        cols.push(move c)
-    }
-    let polys = Vec.with_capacity<NavPolygon>(l.polygons.len())
-    for i in 0u64..l.polygons.len() { polys.push(l.polygons[i].clone_poly()) }
-    let portals = Vec.with_capacity<NavPortal>(l.portals.len())
-    for i in 0u64..l.portals.len() { portals.push(l.portals[i]) }
-    let links = Vec.with_capacity<LinkResolution>(l.links.len())
-    for i in 0u64..l.links.len() { links.push(l.links[i].clone_res()) }
-    let hops = Vec.with_capacity<NavLink>(l.hops.len())
-    for i in 0u64..l.hops.len() { hops.push(l.hops[i].clone_link()) }
-    NavLayer {
-        grid: l.grid
-        profile: l.profile
-        spans: move spans
-        columns: move cols
-        polygons: move polys
-        portals: move portals
-        links: move links
-        hops: move hops
-        stats: l.stats
-        free_ids: l.free_ids.clone_set()
-        spare_hops: l.spare_hops.clone_set()
-    }
+/// The passages out of a floor
+@deterministic @inline
+pub fn NavLayer.edges(l: NavLayer, id: u32) -> [NavEdge] from { l } {
+    let s: view NavSpan = l.spans.at(id.to_u64())
+    s.edges.view_of()
+}
+
+/// A passage more out of a floor
+@deterministic
+fn NavLayer.add_edge(mut l: NavLayer, from: u32, e: NavEdge) {
+    let own = l.spans.edit(from.to_u64())
+    own[0u64].edges.push(e)
+    l.stats.connections += 1u64
+}
+
+/// A floor more in a column
+@deterministic
+fn NavLayer.add_to_column(mut l: NavLayer, column: u64, id: u32) {
+    let own = l.columns.edit(column)
+    own[0u64].push(id)
 }
 
 @deterministic @inline pub fn NavLayer.len(l: NavLayer) -> u64 { l.spans.len() }
-@deterministic @inline pub fn NavLayer.at(l: NavLayer, id: u32) -> [f32; 3] { l.spans[id.to_u64()].at }
-@deterministic @inline pub fn NavLayer.column_of(l: NavLayer, id: u32) -> u64 { l.spans[id.to_u64()].column }
+@deterministic @inline pub fn NavLayer.at(l: NavLayer, id: u32) -> [f32; 3] { l.spans.at(id.to_u64()).at }
+@deterministic @inline pub fn NavLayer.column_of(l: NavLayer, id: u32) -> u64 { l.spans.at(id.to_u64()).column }
 
 @deterministic
 pub fn NavLayer.span_place(l: NavLayer, id: u32) -> SpanPlace {
-    let s = l.spans[id.to_u64()]
+    let s = l.spans.at(id.to_u64())
     SpanPlace { column: s.column, at: s.at, normal: s.normal, support: s.support.clone() }
 }
 
@@ -304,10 +261,10 @@ pub fn NavLayer.pick(l: NavLayer, point: [f32; 3]) -> Option<u32> {
     let best_id: u32 = 0u32
     let best_dy: f32 = 0.0f32
     let found = false
-    let cvec = l.columns[col]
+    let cvec = l.columns.at(col)
     for i in 0u64..cvec.len() {
         let n = cvec[i]
-        let dy = std.f32.abs(point[1u64] - l.spans[n.to_u64()].at[1u64])
+        let dy = std.f32.abs(point[1u64] - l.spans.at(n.to_u64()).at[1u64])
         if dy <= tol {
             let better = if !found {
                 true
@@ -389,47 +346,6 @@ pub struct NavMesh {
     pub fixed_bounds: pe_codec.SortedMap<[f32; 4]>
     pub is_tiled: bool
     pub tiled_info: Option<TiledInfo>
-}
-
-pub fn NavMesh.clone_mesh(m: NavMesh) -> NavMesh {
-    let layers = pe_codec.SortedMap.with_capacity<NavLayer>(m.layers.len())
-    for i in 0u64..m.layers.len() {
-        if m.layers.key_at(i) is .Some(k) && m.layers.val_at_view(i) is .Some(v) {
-            let _ = layers.insert(k.to_owned(), v.clone_layer())
-        }
-    }
-    let fixed = pe_codec.SortedMap.with_capacity<([f32; 3], [f32; 4])>(m.fixed.len())
-    for i in 0u64..m.fixed.len() {
-        if m.fixed.key_at(i) is .Some(k) && m.fixed.val_at_view(i) is .Some(v) {
-            let p0: [f32; 3] = [v.0[0u64], v.0[1u64], v.0[2u64]]
-            let p1: [f32; 4] = [v.1[0u64], v.1[1u64], v.1[2u64], v.1[3u64]]
-            let _ = fixed.insert(k.to_owned(), (p0, p1))
-        }
-    }
-    let fixed_bounds = pe_codec.SortedMap.with_capacity<[f32; 4]>(m.fixed_bounds.len())
-    for i in 0u64..m.fixed_bounds.len() {
-        if m.fixed_bounds.key_at(i) is .Some(k) && m.fixed_bounds.val_at_view(i) is .Some(v) {
-            let fb: [f32; 4] = [v[0u64], v[1u64], v[2u64], v[3u64]]
-            let _ = fixed_bounds.insert(k.to_owned(), fb)
-        }
-    }
-    let ti: Option<TiledInfo> = match m.tiled_info {
-        .Some(t) => .Some(t.clone_tiled())
-        .None => .None
-    }
-    NavMesh {
-        config: m.config.clone_config()
-        revision: m.revision.clone()
-        version: m.version
-        changes: Vec.from_fn<MeshChange>(m.changes.len(), |i| m.changes[i].clone_change())
-        kept: m.kept
-        water_y: m.water_y
-        layers: move layers
-        fixed: move fixed
-        fixed_bounds: move fixed_bounds
-        is_tiled: m.is_tiled
-        tiled_info: move ti
-    }
 }
 
 pub fn NavMesh.layer_view(m: NavMesh, name: str) -> view NavLayer fails { NavError } {
@@ -927,7 +843,7 @@ pub fn BakeContext.bake_floors<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>
                 poly: NO_POLY
                 edges: Vec.new<NavEdge>()
             })
-            layer.columns[col].push(slot)
+            layer.add_to_column(col, slot)
         }
     }
 }
@@ -936,8 +852,8 @@ pub fn BakeContext.bake_floors<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>
 @deterministic
 pub fn NavLayer.connect_lattice_cell<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(mut layer: NavLayer, ctx: BakeContext<G, X, B, W>, m: u32, mut touched: Vec<u32>) {
     let p = layer.profile
-    let col = layer.spans[m.to_u64()].column
-    let at = layer.spans[m.to_u64()].at
+    let col = layer.spans.at(m.to_u64()).column
+    let at = layer.spans.at(m.to_u64()).at
     let level = p.level_of(at[1u64])
     let dirs: [[i32; 2]; 9] = [
         [0i32, 0i32], [1i32, 0i32], [-1i32, 0i32], [0i32, 1i32], [0i32, -1i32],
@@ -947,21 +863,19 @@ pub fn NavLayer.connect_lattice_cell<G: Ground, X, B: WalkBodies + WalkQuestions
         let dx = dirs[di][0u64]
         let dz = dirs[di][1u64]
         let .Some(next) = layer.grid.offset(col, dx, dz) else { continue }
-        let ncol = layer.columns[next].len()
+        let ncol = layer.columns.at(next).len()
         for slot in 0u64..ncol {
-            let n = layer.columns[next][slot]
+            let n = layer.columns.at(next)[slot]
             if n == m { continue }
-            let other = layer.spans[n.to_u64()].at
+            let other = layer.spans.at(n.to_u64()).at
             let dy = p.level_of(other[1u64]) - level
             if dy < -1i32 || dy > 1i32 || (dx != 0i32 && dz != 0i32 && dy != 0i32) { continue }
-            let already = for ei in 0u64..layer.spans[m.to_u64()].edges.len() {
-                if layer.spans[m.to_u64()].edges[ei].to == n { break true }
-            } else { false }
+            let already = for edge in layer.edges(m) { if edge.to == n { break true } } else { false }
             if already { continue }
             let forward = col < next || (col == next && level < level + dy)
             let a = if forward { m } else { n }
             let b = if forward { n } else { m }
-            if ctx.volume_passage(p, layer.spans[a.to_u64()].at, layer.spans[b.to_u64()].at) {
+            if ctx.volume_passage(p, layer.spans.at(a.to_u64()).at, layer.spans.at(b.to_u64()).at) {
                 let _ = add_span_edges(a, b, mut layer, .None, [true, true])
                 touched.push(n)
                 touched.push(m)
@@ -1273,7 +1187,7 @@ pub fn NavMesh.snap(m: NavMesh, profile: str, point: [f32; 3], max_radius: f32) 
     for row in min_z..=max_z {
         for col in min_x..=max_x {
             let idx = row * grid.width + col
-            let col_cells = layer.columns[idx]
+            let col_cells = layer.columns.at(idx)
             for ci in 0u64..col_cells.len() {
                 let cell = col_cells[ci]
                 let at = layer.at(cell)
@@ -1326,7 +1240,7 @@ pub fn NavMesh.raycast(m: NavMesh, profile: str, from: [f32; 3], to: [f32; 3]) -
         }
         if next != here {
             let joined = false
-            let edges = layer.spans[here.to_u64()].edges
+            let edges = layer.edges(here)
             for ei in 0u64..edges.len() {
                 if edges[ei].to == next && edges[ei].link is .None { joined = true; break }
             }

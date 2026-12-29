@@ -54,10 +54,7 @@ pub struct SpatialGrid {
     pub agents: Vec<AgentSnap>
     pub walls: Vec<WallSnap>
     pub used_slots: Vec<u32>
-    pub dyn_mass: Vec<f32>
-    pub due_buf: Vec<u32>
     pub pos_half: Vec<[f32; 4]>
-    pub nbr_out: Vec<NeighborQueryOut>
 }
 
 priv fn next_pow2_u64(v: u64) -> u64 {
@@ -79,10 +76,7 @@ pub fn SpatialGrid.with_capacity(max_members: u64) -> SpatialGrid {
         agents: Vec.filled<AgentSnap>(cap + 1u64, AgentSnap.default())
         walls: Vec.new<WallSnap>()
         used_slots: Vec.with_capacity<u32>(cap)
-        dyn_mass: Vec.filled<f32>(cap + 1u64, 0.0f32)
-        due_buf: Vec.with_capacity<u32>(cap)
         pos_half: Vec.filled<[f32; 4]>(cap + 1u64, [0.0f32; 4])
-        nbr_out: Vec.new<NeighborQueryOut>()
     }
 }
 
@@ -99,26 +93,7 @@ pub fn SpatialGrid.empty() -> SpatialGrid {
         agents: Vec.new<AgentSnap>()
         walls: Vec.new<WallSnap>()
         used_slots: Vec.new<u32>()
-        dyn_mass: Vec.new<f32>()
-        due_buf: Vec.new<u32>()
         pos_half: Vec.new<[f32; 4]>()
-        nbr_out: Vec.new<NeighborQueryOut>()
-    }
-}
-
-pub fn SpatialGrid.clone_grid(g: SpatialGrid) -> SpatialGrid {
-    let head = Vec.with_capacity<u32>(g.head.len()); head.append_copy(g.head)
-    let next = Vec.with_capacity<u32>(g.next.len()); next.append_copy(g.next)
-    let agents = Vec.with_capacity<AgentSnap>(g.agents.len()); agents.append_copy(g.agents)
-    let walls = Vec.with_capacity<WallSnap>(g.walls.len()); walls.append_copy(g.walls)
-    let used_slots = Vec.with_capacity<u32>(g.used_slots.len()); used_slots.append_copy(g.used_slots)
-    let dyn_mass = Vec.with_capacity<f32>(g.dyn_mass.len()); dyn_mass.append_copy(g.dyn_mass)
-    let pos_half = Vec.with_capacity<[f32; 4]>(g.pos_half.len()); pos_half.append_copy(g.pos_half)
-    SpatialGrid {
-        scale: g.scale, observers_only: g.observers_only, planar: g.planar, mask: g.mask
-        head: move head, next: move next, agents: move agents, walls: move walls
-        used_slots: move used_slots, dyn_mass: move dyn_mass, due_buf: Vec.new<u32>()
-        pos_half: move pos_half, nbr_out: Vec.new<NeighborQueryOut>()
     }
 }
 
@@ -808,10 +783,10 @@ pub fn steer_seek<G: CrowdGround, N: pe_plugin.NavProvider, W: pe_plugin.WaterFi
     let (target, activity) = steer_dispatch(mut state, id)
     let gi = state.members[id].group.to_u64()
     let tick = state.tick
-    let nav_on = state.config.avoidance.nav_coupling
-    let water_on = state.config.avoidance.water_coupling
-    let wade_depth = state.config.avoidance.wade_depth
-    let water_current_w = state.config.avoidance.water_current_weight
+    let nav_on = state.config.view().avoidance.nav_coupling
+    let water_on = state.config.view().avoidance.water_coupling
+    let wade_depth = state.config.view().avoidance.wade_depth
+    let water_current_w = state.config.view().avoidance.water_current_weight
 
     let volume = state.groups[gi].volume != 0u32
     let speed = state.groups[gi].limits[0u64]
@@ -1381,7 +1356,7 @@ pub fn steer_seek_fast_batch(mut state: CrowdsState) {
     let offsets = state.offsets.view_of()
     let tick = state.tick
     let threads = std.sync.SimPool.configured_threads()
-    if state.ids.len() >= 96u64 && threads > 1u64 && mlen > 1u64 {
+    if state.ids.view().len() >= 96u64 && threads > 1u64 && mlen > 1u64 {
         let target_chunks = u64_min(threads, 4u64)
         let chunk = u64_max((mlen + target_chunks - 1u64) / target_chunks, 64u64)
         std.sync.SimPool.par_chunks_mut<Member>(
@@ -1397,8 +1372,8 @@ pub fn steer_seek_fast_batch(mut state: CrowdsState) {
             },
         )
     } else {
-        for j in 0u64..state.ids.len() {
-            let id = state.ids[j].to_u64()
+        for j in 0u64..state.ids.view().len() {
+            let id = state.ids.view()[j].to_u64()
             steer_member_fast_inplace(grid, groups, offsets, tick, id, mut state.members[id])
         }
     }
@@ -1417,10 +1392,10 @@ pub fn steer_seek_world_services<O: world.PluginServices>(
     let (target, activity) = steer_dispatch(mut state, id)
     let gi = state.members[id].group.to_u64()
     let tick = state.tick
-    let nav_on = state.config.avoidance.nav_coupling
-    let water_on = state.config.avoidance.water_coupling
-    let wade_depth = state.config.avoidance.wade_depth
-    let water_current_w = state.config.avoidance.water_current_weight
+    let nav_on = state.config.view().avoidance.nav_coupling
+    let water_on = state.config.view().avoidance.water_coupling
+    let wade_depth = state.config.view().avoidance.wade_depth
+    let water_current_w = state.config.view().avoidance.water_current_weight
 
     let volume = state.groups[gi].volume != 0u32
     let speed = state.groups[gi].limits[0u64]
@@ -1656,18 +1631,18 @@ pub fn steer_step_coupled<N: pe_plugin.NavProvider, W: pe_plugin.WaterField>(
     }
 
     let obs_only: bool = true
-    for idx in 0u64..state.ids.len() {
-        if state.members[state.ids[idx].to_u64()].owner != 2u32 { obs_only = false; break }
+    for idx in 0u64..state.ids.view().len() {
+        if state.members[state.ids.view()[idx].to_u64()].owner != 2u32 { obs_only = false; break }
     }
     state.grid.observers_only = obs_only
 
     let retired_any: bool = false
     if !state.grid.observers_only {
-        let n_ids = state.ids.len()
+        let n_ids = state.ids.view().len()
         let ri: u64 = n_ids
         while ri > 0u64 {
             ri -= 1u64
-            let i = state.ids[ri].to_u64()
+            let i = state.ids.view()[ri].to_u64()
             if state.members[i].enabled == 0u32 { continue }
             if state.members[i].owner == 2u32 {
                 let m = state.members[i]
@@ -1677,7 +1652,7 @@ pub fn steer_step_coupled<N: pe_plugin.NavProvider, W: pe_plugin.WaterField>(
                 }
                 continue
             }
-            let eid = state.members[i].entity_id.clone()
+            let eid = state.names.view()[i].clone()
             let .Some(pose) = physics.pose(eid) else { continue }
             let .Some(body) = physics.body(eid) else { continue }
             if !pose.enabled {
@@ -1722,8 +1697,8 @@ pub fn steer_step_coupled<N: pe_plugin.NavProvider, W: pe_plugin.WaterField>(
 
     // Snapshot active obstacle bodies.
     state.grid.walls.clear()
-    for oi in 0u64..state.obstacles.len() {
-        let obs = state.obstacles[oi]
+    for oi in 0u64..state.obstacles.view().len() {
+        let obs = state.obstacles.view()[oi]
         let .Some(body) = physics.body(obs.entity_id) else { continue }
         let .Some(pose) = physics.pose(obs.entity_id) else { continue }
         if !pose.enabled { continue }
@@ -1749,15 +1724,15 @@ pub fn steer_step_coupled<N: pe_plugin.NavProvider, W: pe_plugin.WaterField>(
 
     state.district.advance(state.tick)
     service_step(mut state, physics)
-    state.planner.advance(state.tick, state.members.view_of(), state.ids.view_of())
+    state.planner.advance(state.tick, state.members.view_of(), state.ids.view().view_of())
 
     if state.grid.observers_only {
         state.rebuild_gpu_district()
         return
     }
 
-    for j in 0u64..state.ids.len() {
-        let id = state.ids[j].to_u64()
+    for j in 0u64..state.ids.view().len() {
+        let id = state.ids.view()[j].to_u64()
         if state.members[id].enabled == 0u32
             || state.members[id].group == 0u32
             || state.members[id].owner == 2u32
@@ -1772,11 +1747,11 @@ pub fn steer_step_coupled<N: pe_plugin.NavProvider, W: pe_plugin.WaterField>(
 
         let m = state.members[id]
         if m.body_kind == 3u32 && m.owner == 0u32 {
-            if physics.body(m.entity_id) is .Some(body) && physics.pose(m.entity_id) is .Some(pose) {
+            if physics.body(state.names.view()[id]) is .Some(body) && physics.pose(state.names.view()[id]) is .Some(pose) {
                 if body.kind is .Dynamic && pose.enabled {
                     let delta = physical(v_sub(m.request, pose.velocity), state.groups[m.group.to_u64()].volume != 0u32)
                     if v_dot(delta, delta) > 1.0e-12f32 {
-                        physics.apply_impulse(m.entity_id, v_mul(delta, body.mass))
+                        physics.apply_impulse(state.names.view()[id], v_mul(delta, body.mass))
                     }
                 }
             }
@@ -1810,21 +1785,16 @@ priv fn u64_rotl1(v: u64) -> u64 {
     (v << 1u64) | (v >> 63u64)
 }
 
-/// Zero-alloc adaptive neighbor refresh: uses `SimPool` with 1 chunk per thread into
-/// reusable `state.grid.nbr_out` when `due.len() >= 96` and `threads > 1`, or sequential
-/// in-place for small crowds — 100% bit-exact across 1T/2T/4T/8T!
+/// Looks up the neighbours of the members in `due`. A large crowd is shared among the workers, with
+/// the same result for any number of them.
 @deterministic
-pub fn refresh_neighbours_fast(mut state: CrowdsState) {
-    let n = state.grid.due_buf.len()
+pub fn refresh_neighbours_fast(mut state: CrowdsState, due: [u32]) {
+    let n = due.len()
     if n == 0u64 { return }
     let threads = std.sync.SimPool.configured_threads()
     if n >= 96u64 && threads > 1u64 {
-        if state.grid.nbr_out.len() < n {
-            while state.grid.nbr_out.len() < n { state.grid.nbr_out.push(NeighborQueryOut.default()) }
-        }
-        let nbr_out = std.mem.replace(mut state.grid.nbr_out, Vec.new<NeighborQueryOut>())
-        let grid = state.grid
-        let due = state.grid.due_buf.view_of()
+        let nbr_out = Vec.filled<NeighborQueryOut>(n, NeighborQueryOut.default())
+        let grid: view SpatialGrid = state.grid
         let members = state.members.view_of()
         let groups = state.groups.view_of()
         let target_chunks = u64_min(threads, 4u64)
@@ -1870,7 +1840,7 @@ pub fn refresh_neighbours_fast(mut state: CrowdsState) {
             },
         )
         for k in 0u64..n {
-            let i = state.grid.due_buf[k].to_u64()
+            let i = due[k].to_u64()
             let r = nbr_out[k]
             state.members[i].near = r.near
             state.members[i].lost = r.lost
@@ -1881,47 +1851,8 @@ pub fn refresh_neighbours_fast(mut state: CrowdsState) {
                 state.members[i].social_out = r.social_out
             }
         }
-        state.grid.nbr_out = move nbr_out
     } else {
-        refresh_neighbours_inplace_grid_due(mut state)
-    }
-}
-
-@deterministic
-pub fn refresh_neighbours_inplace_grid_due(mut state: CrowdsState) {
-    let n = state.grid.due_buf.len()
-    for k in 0u64..n {
-        let i = state.grid.due_buf[k].to_u64()
-        let gi = state.members[i].group.to_u64()
-        let rad = state.groups[gi].radii[1u64]
-        let vol = state.groups[gi].volume != 0u32
-        let (near, lost, checks) = state.grid.nearest_query(i, state.members[i].partner, rad, vol)
-        state.members[i].near = near
-        state.members[i].lost = lost
-        state.groups[gi].checks = state.groups[gi].checks + checks
-        if state.members[i].owner == 2u32 {
-            let count: u32 = 0u32
-            let c_obs: u32 = 0u32
-            let minimum: f32 = 1000.0f32
-            let m_pos = state.members[i].pos
-            let m_vel = state.members[i].velocity
-            let m_rad = state.members[i].radius
-            for ni in 0u64..8u64 {
-                let j = near[ni]
-                if j == 0u32 { break }
-                let ju = j.to_u64()
-                let offset = physical(v_sub(state.grid.agents[ju].pos, m_pos), vol)
-                let gap = v_length(offset) - m_rad - state.grid.agents[ju].radius
-                minimum = pe_math.f32_min(minimum, gap)
-                count += 1u32
-                if gap < 0.38f32 && v_dot(offset, v_sub(state.grid.agents[ju].vel, m_vel)) < 0.0f32 {
-                    c_obs += 1u32
-                }
-            }
-            if count == 0u32 { minimum = 0.0f32 }
-            state.members[i].conflicts = c_obs
-            state.members[i].social_out = canon_row([near[0u64].to_f32(), count.to_f32(), minimum, c_obs.to_f32()])
-        }
+        refresh_neighbours_inplace(mut state, due)
     }
 }
 
@@ -2096,8 +2027,8 @@ pub fn steer_commit(mut state: CrowdsState, physics: CrowdPhysicsWorld, tick: u3
     }
     if !state.grid.planar && any_ground {
         let tallest_g: f32 = 0.0f32
-        for idx in 0u64..state.ids.len() {
-            let m = state.members[state.ids[idx].to_u64()]
+        for idx in 0u64..state.ids.view().len() {
+            let m = state.members[state.ids.view()[idx].to_u64()]
             if m.enabled != 0u32 { tallest_g = pe_math.f32_max(tallest_g, m.half) }
         }
         y_scale = pe_math.f32_max(y_scale, 2.0f32 * tallest_g)
@@ -2106,24 +2037,24 @@ pub fn steer_commit(mut state: CrowdsState, physics: CrowdPhysicsWorld, tick: u3
     let low_top: f32 = F32_MAX
     let high_base: f32 = F32_MIN
     let tallest: f32 = 0.0f32
-    let due = Vec.with_capacity<u32>(state.ids.len())
-    let vis_ids = Vec.with_capacity<u32>(state.ids.len())
+    let due = Vec.with_capacity<u32>(state.ids.view().len())
+    let vis_ids = Vec.with_capacity<u32>(state.ids.view().len())
 
-    let member_count = state.ids.len()
+    let member_count = state.ids.view().len()
     for idx in 0u64..member_count {
-        let id = state.ids[idx]
+        let id = state.ids.view()[idx]
         let i = id.to_u64()
         if state.members[i].enabled == 0u32 { continue }
         let gi = state.members[i].group.to_u64()
         let g = state.groups[gi]
         let owner = state.members[i].owner
         if owner == 2u32 {
-            if physics.presentation(state.members[i].entity_id) is .Some(p) {
+            if physics.presentation(state.names.view()[i]) is .Some(p) {
                 state.members[i].old = state.members[i].pos
                 state.members[i].pos = p.translation
                 state.members[i].facing = forward(p.rotation)
             }
-        } else if physics.pose(state.members[i].entity_id) is .Some(b) {
+        } else if physics.pose(state.names.view()[i]) is .Some(b) {
             state.members[i].pos = b.translation
         }
 
@@ -2192,8 +2123,8 @@ pub fn steer_commit(mut state: CrowdsState, physics: CrowdPhysicsWorld, tick: u3
     // Stacked multi-floor band isolation for large planar populations (>30 members).
     let any_bridge: bool = false
     if low_top < high_base && !(high_base - low_top > 2.0f32 * tallest) {
-        for idx in 0u64..state.ids.len() {
-            let i = state.ids[idx].to_u64()
+        for idx in 0u64..state.ids.view().len() {
+            let i = state.ids.view()[idx].to_u64()
             let a = state.grid.agents[i]
             if state.members[i].enabled != 0u32
                 && a.pos[1u64] - a.half <= low_top
@@ -2209,8 +2140,8 @@ pub fn steer_commit(mut state: CrowdsState, physics: CrowdPhysicsWorld, tick: u3
         let span = pe_math.f32_max(2.0f32 * tallest, 1.0e-6f32)
         state.grid.clear_bins()
         let bands: u64 = 0u64
-        for idx in 0u64..state.ids.len() {
-            let id = state.ids[idx]
+        for idx in 0u64..state.ids.view().len() {
+            let id = state.ids.view()[idx]
             let i = id.to_u64()
             if state.members[i].enabled == 0u32 { continue }
             let cy = floor_i32(state.grid.agents[i].pos[1u64] / span)
@@ -2238,7 +2169,7 @@ pub fn steer_commit(mut state: CrowdsState, physics: CrowdPhysicsWorld, tick: u3
         }
     }
 
-    state.gpu_figures = pack_figures_simpool(vis_ids.view_of(), state.members.view_of(), state.groups.view_of(), state.tick)
+    state.gpu_figures.set(pack_figures_simpool(vis_ids.view_of(), state.members.view_of(), state.groups.view_of(), state.tick))
     state.rebuild_gpu_district()
     state.gpu_generation = state.gpu_generation + 1u64
 }
@@ -2268,16 +2199,16 @@ pub fn steer_rebuild_derived(mut state: CrowdsState) {
     }
     if !state.grid.planar && any_ground {
         let tallest: f32 = 0.0f32
-        for idx in 0u64..state.ids.len() {
-            let m = state.members[state.ids[idx].to_u64()]
+        for idx in 0u64..state.ids.view().len() {
+            let m = state.members[state.ids.view()[idx].to_u64()]
             if m.enabled != 0u32 { tallest = pe_math.f32_max(tallest, m.half) }
         }
         y_scale = pe_math.f32_max(y_scale, 2.0f32 * tallest)
     }
 
-    let vis_ids = Vec.with_capacity<u32>(state.ids.len())
-    for idx in 0u64..state.ids.len() {
-        let id = state.ids[idx]
+    let vis_ids = Vec.with_capacity<u32>(state.ids.view().len())
+    for idx in 0u64..state.ids.view().len() {
+        let id = state.ids.view()[idx]
         let i = id.to_u64()
         let m = state.members[i]
         if m.enabled == 0u32 { continue }
@@ -2312,99 +2243,9 @@ pub fn steer_rebuild_derived(mut state: CrowdsState) {
         }
     }
 
-    state.gpu_figures = pack_figures_simpool(vis_ids.view_of(), state.members.view_of(), state.groups.view_of(), state.tick)
+    state.gpu_figures.set(pack_figures_simpool(vis_ids.view_of(), state.members.view_of(), state.groups.view_of(), state.tick))
     state.rebuild_gpu_district()
     state.gpu_generation = state.gpu_generation + 1u64
-}
-
-/// Rebuilds `state.grid` cleanly from `state.members` (used only on rollback/seek when `grid` was dirty/mismatched).
-@deterministic
-pub fn steer_rebuild_grid_only(mut state: CrowdsState) {
-    let needed = if state.members.len() > 1u64 { state.members.len() - 1u64 } else { 1u64 }
-    if state.grid.agents.len() < state.members.len() || state.grid.head.is_empty() {
-        state.grid = SpatialGrid.with_capacity(needed)
-    } else {
-        state.grid.clear_bins()
-        state.grid.walls.clear()
-    }
-    state.grid.scale = 1.0f32
-    let any_vol: bool = false
-    for gi in 0u64..state.groups.len() {
-        let g = state.groups[gi]
-        if g.count != 0u32 {
-            if g.volume != 0u32 { any_vol = true }
-            state.grid.scale = pe_math.f32_max(
-                pe_math.f32_max(state.grid.scale, g.radii[1u64]),
-                2.0f32 * g.largest,
-            )
-        }
-    }
-    state.grid.planar = !any_vol
-
-    let y_scale = state.grid.scale
-    let any_ground: bool = false
-    for gi in 0u64..state.groups.len() {
-        if state.groups[gi].count != 0u32 && state.groups[gi].volume == 0u32 { any_ground = true; break }
-    }
-    if !state.grid.planar && any_ground {
-        let tallest: f32 = 0.0f32
-        for idx in 0u64..state.ids.len() {
-            let m = state.members[state.ids[idx].to_u64()]
-            if m.enabled != 0u32 { tallest = pe_math.f32_max(tallest, m.half) }
-        }
-        y_scale = pe_math.f32_max(y_scale, 2.0f32 * tallest)
-    }
-
-    for idx in 0u64..state.ids.len() {
-        let id = state.ids[idx]
-        let i = id.to_u64()
-        let m = state.members[i]
-        if m.enabled == 0u32 { continue }
-        let g = state.groups[m.group.to_u64()]
-        let cell: [i32; 3] = [
-            floor_i32(m.pos[0u64] / state.grid.scale),
-            if state.grid.planar { 0i32 } else { floor_i32(m.pos[1u64] / y_scale) },
-            floor_i32(m.pos[2u64] / state.grid.scale),
-        ]
-        let k = state.grid.slot(cell)
-        let fixed: u32 = if m.owner == 2u32
-            || m.group == 0u32
-            || g.paused != 0u32
-            || (g.active == 0u32 && m.personal == 0u32 && m.booking.point == 0u32)
-            || m.booking.occupied != 0u32
-        {
-            1u32
-        } else {
-            0u32
-        }
-        state.grid.agents[i] = AgentSnap {
-            pos: m.pos, vel: m.velocity, radius: m.radius, half: m.half
-            priority: m.priority, cell, fixed
-        }
-        if i < state.grid.pos_half.len() {
-            state.grid.pos_half[i] = [m.pos[0u64], m.pos[1u64], m.pos[2u64], m.half]
-        }
-        state.grid.link_bin(k, id)
-    }
-}
-
-/// Rebuilds `state.gpu_figures` and `state.gpu_district` without modifying `gpu_generation`
-/// (used only on rollback/seek when `gpu_generation` mismatched).
-@deterministic
-pub fn steer_rebuild_gpu_only(mut state: CrowdsState) {
-    let vis_ids = Vec.with_capacity<u32>(state.ids.len())
-    for idx in 0u64..state.ids.len() {
-        let id = state.ids[idx]
-        let i = id.to_u64()
-        let m = state.members[i]
-        if m.enabled == 0u32 { continue }
-        let g = state.groups[m.group.to_u64()]
-        if g.style != 0u32 && m.owner != 2u32 {
-            vis_ids.push(id)
-        }
-    }
-    state.gpu_figures = pack_figures_simpool(vis_ids.view_of(), state.members.view_of(), state.groups.view_of(), state.tick)
-    state.rebuild_gpu_district()
 }
 
 /// Applies exact 2D/3D Van den Berg ORCA velocity-obstacle solving (`steer_orca_spatial_grid`)
@@ -2412,12 +2253,12 @@ pub fn steer_rebuild_gpu_only(mut state: CrowdsState) {
 /// replacing heuristic repulsion with exact LP2/LP3 collision-free velocities when ORCA is enabled.
 @deterministic
 pub fn steer_refine_requests_orca_simpool(mut state: CrowdsState, params: OrcaParams) {
-    let n = state.ids.len()
+    let n = state.ids.view().len()
     if n == 0u64 { return }
-    let ids_v = state.ids.view_of()
+    let ids_v = state.ids.view().view_of()
     let members_v = state.members.view_of()
     let groups_v = state.groups.view_of()
-    let grid_v = state.grid
+    let grid_v: view SpatialGrid = state.grid
     let threads = std.sync.SimPool.configured_threads()
     let chunk = if threads > 1u64 && n >= 64u64 {
         let b = (n + threads - 1u64) / threads
@@ -2445,7 +2286,7 @@ pub fn steer_refine_requests_orca_simpool(mut state: CrowdsState, params: OrcaPa
         },
     )
     for k in 0u64..n {
-        let id = state.ids[k].to_u64()
+        let id = state.ids.view()[k].to_u64()
         if state.members[id].enabled == 0u32 || state.members[id].group == 0u32 || state.members[id].owner == 2u32 { continue }
         let r = packed[k]
         let next = canon_v3([r[0u64], r[1u64], r[2u64]])

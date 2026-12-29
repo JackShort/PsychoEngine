@@ -37,7 +37,8 @@ pub struct CollectionRuntime {
     pub fragment_policy: Option<FragmentPolicyComponent>
     pub debris: Option<DebrisComponent>
     pub submerged: PartSet
-    pub cached_graph: Option<Graph>
+    /// Made from the three components, which no tick changes in ways that it shows.
+    pub cached_graph: Option<std.Cow<Graph>>
 }
 
 pub fn CollectionRuntime.new(id: str) -> CollectionRuntime {
@@ -56,28 +57,10 @@ pub fn CollectionRuntime.new(id: str) -> CollectionRuntime {
     }
 }
 
-pub fn CollectionRuntime.duplicate(rt: CollectionRuntime) -> CollectionRuntime {
-    let fp: Option<FragmentPolicyComponent> = match rt.fragment_policy {
-        .Some(v) => .Some(v.duplicate())
-        .None => .None
-    }
-    let deb: Option<DebrisComponent> = match rt.debris {
-        .Some(v) => .Some(v.duplicate())
-        .None => .None
-    }
-    CollectionRuntime {
-        id: rt.id.clone()
-        collection: rt.collection.duplicate()
-        links: rt.links.duplicate()
-        dispatch: rt.dispatch.duplicate()
-        scheduled: rt.scheduled.duplicate()
-        history: rt.history.duplicate()
-        contact_tail: rt.contact_tail.duplicate()
-        fragment_policy: move fp
-        debris: move deb
-        submerged: rt.submerged.duplicate()
-        cached_graph: .None
-    }
+/// The assembly of `id`, to look at. States share one until one of them changes it.
+pub fn assembly_in(collections: pe_codec.SortedMap<std.Cow<CollectionRuntime>>, id: str) -> Option<view CollectionRuntime> {
+    let .Some(shared) = collections.get_view(id) else { return .None }
+    .Some(shared.view())
 }
 
 @inline
@@ -101,7 +84,7 @@ pub fn CollectionRuntime.size(rt: CollectionRuntime) -> AssemblySize {
 pub fn CollectionRuntime.normalize(mut rt: CollectionRuntime) {
     let sz = rt.size()
     let made = match rt.cached_graph {
-        .Some(g) => g.fits(rt.collection, rt.dispatch)
+        .Some(g) => g.view().fits(rt.collection, rt.dispatch)
         .None => false
     }
     if made
@@ -127,7 +110,7 @@ pub fn CollectionRuntime.normalize(mut rt: CollectionRuntime) {
         rt.debris = .Some(move deb)
     }
     if rt.has_collection() {
-        rt.cached_graph = .Some(Graph.from_components(rt.collection, rt.links, rt.dispatch))
+        rt.cached_graph = .Some(std.Cow.new(Graph.from_components(rt.collection, rt.links, rt.dispatch)))
     } else {
         rt.cached_graph = .None
     }
@@ -137,12 +120,11 @@ pub fn CollectionRuntime.build_graph(rt: CollectionRuntime) -> Graph {
     Graph.from_components(rt.collection, rt.links, rt.dispatch)
 }
 
-/// Takes `rt.cached_graph` in O(1) when normalized, falling back to `build_graph()`.
-/// Callers must restore `rt.cached_graph = .Some(move g)` after use.
-pub fn CollectionRuntime.take_cached_graph(mut rt: CollectionRuntime) -> Graph {
-    match std.mem.replace(mut rt.cached_graph, .None) {
-        .Some(g) => move g
-        .None => rt.build_graph()
+/// The graph of the parts and their bonds. It is the one that `normalize` made, or a new one before that.
+pub fn CollectionRuntime.graph(rt: CollectionRuntime) -> std.Cow<Graph> {
+    match rt.cached_graph {
+        .Some(g) => g.clone()
+        .None => std.Cow.new(rt.build_graph())
     }
 }
 
@@ -161,9 +143,9 @@ pub fn CollectionRuntime.is_small_v1(rt: CollectionRuntime) -> bool {
 
 pub fn CollectionRuntime.initial_state(rt: CollectionRuntime) -> (Flags, PartSet) {
     if rt.dispatch.effective != 0u32 {
-        (rt.dispatch.plan.duplicate(), rt.dispatch.plan_pins.duplicate())
+        (rt.dispatch.plan.clone(), rt.dispatch.plan_pins.clone())
     } else {
-        (rt.links.failed.duplicate(), rt.dispatch.pins.duplicate())
+        (rt.links.failed.clone(), rt.dispatch.pins.clone())
     }
 }
 
@@ -228,11 +210,8 @@ pub fn query_connection_json(rt_opt: Option<view CollectionRuntime>, bond_key: u
     let point_v = [0.0f32, 0.0f32, 0.0f32]
 
     if rt_opt is .Some(rt) && rt.has_collection() {
-        let found_idx: Option<u64> = match rt.cached_graph {
-            .Some(cg) => cg.bond_index(bond_key)
-            .None => rt.build_graph().bond_index(bond_key)
-        }
-        if found_idx is .Some(i) {
+        let g = rt.graph()
+        if g.view().bond_index(bond_key) is .Some(i) {
             found = true
             let f_bit = rt.links.failed.has(i)
             let g_bit = rt.links.goal.has(i)
@@ -330,14 +309,9 @@ pub fn query_select_json<Bodies: AssemblyBodies>(
     let picked = Selection.new(B)
     let code: u32 = ABSENT
     if rt_opt is .Some(rt) && rt.has_collection() {
-        let (sel_res, b_cnt) = match rt.cached_graph {
-            .Some(cg) => (select_bonds(rt, cg, args, physics), cg.b)
-            .None => {
-                let g = rt.build_graph()
-                (select_bonds(rt, g, args, physics), g.b)
-            }
-        }
-        match sel_res {
+        let g = rt.graph()
+        let b_cnt = g.view().b
+        match select_bonds(rt, g.view(), args, physics) {
             .Ok(s) => { picked = move s; code = 0u32 }
             .Err(c) => { picked = Selection.new(b_cnt); code = c }
         }
@@ -371,7 +345,7 @@ pub fn damage_accumulate(
     cause: u32,
     tick: u32,
 ) -> Reply {
-    let goal = rt.links.goal.duplicate()
+    let goal = rt.links.goal.clone()
     let mems = selection.bits.members()
     let hits = Vec.with_capacity<BondHit>(mems.len())
     let breaks = false
@@ -810,8 +784,8 @@ priv fn reconfigure_cmd<Bodies: AssemblyBodies>(
     args: std.json.Value,
     physics: Bodies,
 ) -> Reply {
-    let goal = rt.links.goal.duplicate()
-    let pins = rt.dispatch.goal_pins.duplicate()
+    let goal = rt.links.goal.clone()
+    let pins = rt.dispatch.goal_pins.clone()
     let mask = PartSet.sized(g.n)
     let cause: u32 = 0u32
     let restore = false
@@ -862,7 +836,7 @@ priv fn reconfigure_cmd<Bodies: AssemblyBodies>(
         if !ok { return Reply.fail(CONFLICT) }
         goal.mark(i, false)
     } else if method == "restore" {
-        mask = if group.is_empty() { g.bits.duplicate() } else { group.duplicate() }
+        mask = if group.is_empty() { g.bits.clone() } else { group.clone() }
         if !g.valid_set(mask) || g.free { return Reply.fail(RANGE) }
         if rt.dispatch.effective != 0u32
             || !Flags.eq_flags(goal, rt.links.failed)
@@ -886,7 +860,7 @@ priv fn reconfigure_cmd<Bodies: AssemblyBodies>(
             }
         }
         pins.remove(mask)
-        let anchors = rt.collection.original.duplicate()
+        let anchors = rt.collection.original.clone()
         anchors.keep(mask)
         pins.add(anchors)
         if clearance(rt, g, mask, physics) is .Err(code) { return Reply.fail(code) }
@@ -974,13 +948,12 @@ pub fn damage_command<Bodies: AssemblyBodies>(
         rt.dispatch.impulse = vec
         return Reply.ok(1u32, tick)
     }
-    let g = rt.take_cached_graph()
+    let g = rt.graph()
     let rep = if method == "apply" {
-        field_cmd(mut rt, g, args, request_id, tick, physics)
+        field_cmd(mut rt, g.view(), args, request_id, tick, physics)
     } else {
-        reconfigure_cmd(mut rt, g, tick, method, args, physics)
+        reconfigure_cmd(mut rt, g.view(), tick, method, args, physics)
     }
-    rt.cached_graph = .Some(move g)
     rep
 }
 
@@ -1312,8 +1285,8 @@ priv fn announce_handoff<Bodies: AssemblyBodies>(
         }
     }
 
-    let previous_pins = rt.dispatch.pins.duplicate()
-    let restoring = rt.dispatch.restoring.duplicate()
+    let previous_pins = rt.dispatch.pins.clone()
+    let restoring = rt.dispatch.restoring.clone()
     for i in 0u64..g.n {
         let before = previous.slot[i]
         let body = next.owners.slot[i]
@@ -1366,18 +1339,18 @@ priv fn accept_handoff<Bodies: AssemblyBodies>(
 ) -> Result<(), u32> {
     if rt.dispatch.commit != tick { return .Err(MISSING) }
     let cancelled = rt.dispatch.abort
-    let restoring = rt.dispatch.restoring.duplicate()
+    let restoring = rt.dispatch.restoring.clone()
     if cancelled != 0u32 {
         if restoring.is_empty() { return .Err(CONFLICT) }
         if verify_bodies(rt, g, g.owners_from_names(rt.dispatch.now.view_of()), physics, nodes) is .Err(c) {
             return .Err(c)
         }
-        rt.links.goal = rt.links.failed.duplicate()
-        rt.dispatch.plan = rt.links.failed.duplicate()
+        rt.links.goal = rt.links.failed.clone()
+        rt.dispatch.plan = rt.links.failed.clone()
         rt.dispatch.next = clone_vec_opt_str(rt.dispatch.now.view_of())
-        rt.dispatch.next_supported = rt.dispatch.supported.duplicate()
-        rt.dispatch.goal_pins = rt.dispatch.pins.duplicate()
-        rt.dispatch.plan_pins = rt.dispatch.pins.duplicate()
+        rt.dispatch.next_supported = rt.dispatch.supported.clone()
+        rt.dispatch.goal_pins = rt.dispatch.pins.clone()
+        rt.dispatch.plan_pins = rt.dispatch.pins.clone()
         rt.dispatch.status = cancelled
         rt.dispatch.last_code = cancelled
         rt.dispatch.moved.clear()
@@ -1389,8 +1362,8 @@ priv fn accept_handoff<Bodies: AssemblyBodies>(
         rt.dispatch.last_tick = 0u32
         return .Ok(())
     }
-    let failed = rt.dispatch.plan.duplicate()
-    let pins = rt.dispatch.plan_pins.duplicate()
+    let failed = rt.dispatch.plan.clone()
+    let pins = rt.dispatch.plan_pins.clone()
     let next = match g.solve(failed, pins) {
         .Ok(l) => move l
         .Err(c) => return .Err(c)
@@ -1409,7 +1382,7 @@ priv fn accept_handoff<Bodies: AssemblyBodies>(
     rt.links.failed = move failed
     g.write_owner_names(next.owners, mut rt.dispatch.now)
     rt.dispatch.load = next.count
-    rt.dispatch.supported = next.supported.duplicate()
+    rt.dispatch.supported = next.supported.clone()
     rt.dispatch.pins = move pins
     rt.dispatch.topology = rt.dispatch.topology + 1u32
     rt.dispatch.restoring.clear()
@@ -1457,7 +1430,7 @@ priv fn propose_handoff(mut rt: CollectionRuntime, g: Graph, tick: u32) -> Resul
     rt.dispatch.pending = pending
     if pending == 0u32 && !restore { return .Ok(()) }
     let step = if restore {
-        rt.links.goal.duplicate()
+        rt.links.goal.clone()
     } else {
         g.next_step(rt.links.failed, rt.links.goal)
     }
@@ -1475,9 +1448,9 @@ priv fn propose_handoff(mut rt: CollectionRuntime, g: Graph, tick: u32) -> Resul
         rt.dispatch.pending += next.cuts.len().to_u32()
     }
     g.write_owner_names(next.owners, mut rt.dispatch.next)
-    rt.dispatch.next_supported = next.supported.duplicate()
+    rt.dispatch.next_supported = next.supported.clone()
     rt.dispatch.plan = move step
-    rt.dispatch.plan_pins = rt.dispatch.goal_pins.duplicate()
+    rt.dispatch.plan_pins = rt.dispatch.goal_pins.clone()
     rt.dispatch.plan_pin_cause = clone_vec_u32(rt.dispatch.pin_cause.view_of())
     rt.dispatch.effective = tick + 1u32
     .Ok(())
@@ -1491,10 +1464,8 @@ pub fn dispatch_before<Bodies: AssemblyBodies>(
     nodes: pe_codec.SortedMap<NodeComponent>,
 ) -> Result<(), u32> {
     rt.normalize()
-    let g = rt.take_cached_graph()
-    let res = dispatch_before_with_graph(mut rt, g, tick, mut physics, nodes)
-    rt.cached_graph = .Some(move g)
-    res
+    let g = rt.graph()
+    dispatch_before_with_graph(mut rt, g.view(), tick, mut physics, nodes)
 }
 
 priv fn dispatch_before_with_graph<Bodies: AssemblyBodies>(
@@ -1593,10 +1564,8 @@ fn assembly_after<Bodies: AssemblyBodies>(
     water: |pe_math.Vec3| -> Option<f32>, couple_ocean: bool, min_impact_floor: f32,
 ) -> Result<(), u32> {
     rt.normalize()
-    let g = rt.take_cached_graph()
-    let res = assembly_after_with_graph(mut rt, g, tick, physics, events, contacts, water, couple_ocean, min_impact_floor)
-    rt.cached_graph = .Some(move g)
-    res
+    let g = rt.graph()
+    assembly_after_with_graph(mut rt, g.view(), tick, physics, events, contacts, water, couple_ocean, min_impact_floor)
 }
 
 priv fn assembly_after_with_graph<Bodies: AssemblyBodies>(

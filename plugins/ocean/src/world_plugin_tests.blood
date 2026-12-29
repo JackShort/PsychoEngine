@@ -53,10 +53,6 @@ impl world.PluginSet for OneSea {
 
     fn duplicate(s: OneSea) -> OneSea { OneSea { sea: s.sea.clone() } }
 
-    fn copy_without_tables(s: OneSea) -> OneSea { OneSea { sea: world.state_without_tables(s.sea) } }
-
-    fn move_tables(mut s: OneSea, mut from: OneSea) { world.hand_tables(mut s.sea, mut from.sea) }
-
     fn run(
         mut s: OneSea, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
         mut physics: world.Physics, mut poses: world.Poses,
@@ -643,53 +639,39 @@ priv fn ocean_state_with_tables(n: u64) -> SimState fails { OceanError } {
     SimState { ocean: move ocean }
 }
 
-test "ocean without_tables and take_tables scale O(1) in static tables with exact rollback and replay" {
+test "ocean: a copy costs the same for small and large tables, and going back is exact" {
     let step_allocs = Vec.new<u64>()
-    let clone_allocs = Vec.new<u64>()
     for n in [4u64, 200u64] {
         let .Ok(base) = try ocean_state_with_tables(n) else { assert false; return }
-        let before_clone = std.perf.heap_allocs()
-        let full = base.clone()
-        clone_allocs.push(std.perf.heap_allocs() - before_clone)
-        assert full.ocean.config.bodies.len() == n
-        assert full.ocean.piece_parts.len() == n
-        assert full.ocean.compiled_hydrology.patches.len() == n
 
         let before_step = std.perf.heap_allocs()
-        let .Some(staged) = world.PluginServices.without_tables(base) else { assert false; return }
-        world.PluginServices.take_tables(mut staged, mut base)
+        let staged = base.clone()
         step_allocs.push(std.perf.heap_allocs() - before_step)
-        assert staged.ocean.config.bodies.len() == n
+        assert staged.ocean.config.view().bodies.len() == n
         assert staged.ocean.piece_parts.len() == n
-        assert staged.ocean.compiled_hydrology.patches.len() == n
-        assert staged.ocean.modes_packet.len() == MODE_PACKET_WORDS
+        assert staged.ocean.compiled_hydrology.patches.view().len() == n
+        assert staged.ocean.modes_packet.view().len() == MODE_PACKET_WORDS
 
-        // Rollback returns every table losslessly in O(1)
-        let before_rb = std.perf.heap_allocs()
-        world.PluginServices.take_tables(mut base, mut staged)
-        assert std.perf.heap_allocs() - before_rb == 0u64
-        assert base.ocean.config.bodies.len() == n
+        // The state itself is as it was.
+        assert base.ocean.config.view().bodies.len() == n
         assert base.ocean.piece_parts.len() == n
-        assert base.ocean.compiled_hydrology.patches.len() == n
+        assert base.ocean.compiled_hydrology.patches.view().len() == n
     }
     // Static table growth from N=4 to N=200 causes ZERO extra heap allocations per tick!
     std.test.assert_eq("ocean O(1) tick-copy heap allocs", step_allocs[0u64], step_allocs[1u64])
-    assert clone_allocs[1u64] > clone_allocs[0u64] + 1000u64
 
     // Tick + configure mutation + rollback + replay bit-exact determinism
     let .Ok(base) = try ocean_state_with_tables(16u64) else { assert false; return }
     let baseline_snap = pe_plugin.PluginState.snapshot(base)
-    let .Some(staged) = world.PluginServices.without_tables(base) else { assert false; return }
-    world.PluginServices.take_tables(mut staged, mut base)
+    let staged = base.clone()
     let _ = staged.ocean.script_command(
         "configure", r#"{"bodies":[{"id":"override","kind":"lake","center":[0,0],"radius":[5,5]}],"dry":[]}"#,
         1u32, world.TickWeather {}, |_p, _s| .None,
     ) catch { _ => { assert false; "" } }
-    assert staged.ocean.config.bodies.len() == 1u64
-    // Rollback failed tick -> restores original 16 bodies and bit-exact snapshot
-    world.PluginServices.take_tables(mut base, mut staged)
-    assert base.ocean.config.bodies.len() == 16u64
-    assert base.ocean.compiled_hydrology.patches.len() == 16u64
+    assert staged.ocean.config.view().bodies.len() == 1u64
+    // The state itself is as it was.
+    assert base.ocean.config.view().bodies.len() == 16u64
+    assert base.ocean.compiled_hydrology.patches.view().len() == 16u64
     assert pe_plugin.PluginState.snapshot(base) == baseline_snap
 
     // Replay with `world.Run` (seek + replay) matches clean run bit-for-bit

@@ -33,15 +33,7 @@ impl world.PluginSet for OneVfx {
     }
 
     fn duplicate(s: OneVfx) -> OneVfx {
-        OneVfx { vfx: match s.vfx { .Some(st) => .Some(st.duplicate()), .None => .None } }
-    }
-
-    fn copy_without_tables(s: OneVfx) -> OneVfx {
-        OneVfx { vfx: match s.vfx { .Some(st) => world.PluginServices.without_tables(st), .None => .None } }
-    }
-
-    fn move_tables(mut s: OneVfx, mut from: OneVfx) {
-        world.hand_tables(mut s.vfx, mut from.vfx)
+        OneVfx { vfx: s.vfx.clone() }
     }
 
     fn methods(s: OneVfx) -> Vec<world.PluginMethods> {
@@ -204,7 +196,7 @@ impl world.PluginSet for VfxWorldRig {
 
     fn duplicate(s: VfxWorldRig) -> VfxWorldRig {
         VfxWorldRig {
-            vfx: match s.vfx { .Some(st) => .Some(st.duplicate()), .None => .None }
+            vfx: s.vfx.clone()
             water_enabled: s.water_enabled
             water_height: s.water_height
             water_vel: s.water_vel
@@ -360,19 +352,19 @@ priv fn collect_world_places(st: SimState, origin_offset: [f32; 3]) -> Vec<[f32;
         out.push(v3_add(l.position.to_array(), origin_offset))
         out.push(v3_add(l.previous_position.to_array(), origin_offset))
     }
-    let ec = st.vfx.plan.emitter_count.to_u64()
+    let ec = st.vfx.plan.view().emitter_count.to_u64()
     for ei in 0u64..ec {
         let live = st.vfx.runtime.stats(ei).live.to_u64()
         for idx in 0u64..live {
-            if st.vfx.runtime.particle(st.vfx.plan, ei, idx) is .Some(p) {
+            if st.vfx.runtime.particle(st.vfx.plan.view(), ei, idx) is .Some(p) {
                 out.push(v3_add(p.body.position, origin_offset))
                 out.push(v3_add(p.body.previous, origin_offset))
                 out.push(v3_add(p.origin, origin_offset))
             }
         }
     }
-    for i in 0u64..st.vfx.packed_rows.len() {
-        let r = st.vfx.packed_rows[i]
+    for i in 0u64..st.vfx.packed_rows.view().len() {
+        let r = st.vfx.packed_rows.view()[i]
         out.push(v3_add([std.f32.from_bits(r[0u64]), std.f32.from_bits(r[1u64]), std.f32.from_bits(r[2u64])], origin_offset))
     }
     out
@@ -561,7 +553,7 @@ test "world_plugin_multi_plugin_water_air_and_joint_coupling" {
     assert st.vfx.runtime.stats(0u64).contacts >= 1u32
     assert std.f32.abs(st.vfx.runtime.stats(0u64).last_contact[1u64] - 1.75f32) < 0.05f32
     // 2. Atmosphere wind [12, 0, 0] pushed leaf in +X!
-    let .Some(leaf) = st.vfx.runtime.particle(st.vfx.plan, 1u64, 0u64) else { assert false; return }
+    let .Some(leaf) = st.vfx.runtime.particle(st.vfx.plan.view(), 1u64, 0u64) else { assert false; return }
     assert leaf.body.velocity[0u64] > 0.5f32
     // 3. Socket instance resolved hero joint 3 at [4, 2, -1] + offset [0, 0.5, 0] = [4, 2.5, -1]!
     let .Some(insp) = st.vfx.runtime.inspect(h_sock.to_u32()) else { assert false; return }
@@ -581,7 +573,7 @@ test "world_plugin_multi_plugin_water_air_and_joint_coupling" {
     assert st_sea.vfx.runtime.stats(0u64).contacts >= 1u32
     assert std.f32.abs(st_sea.vfx.runtime.stats(0u64).last_contact[1u64] - 1.6f32) < 0.05f32
     // Fallback weather wind (2.0 * 5.0 = 10.0) also accelerated leaf in +X!
-    let .Some(leaf2) = st_sea.vfx.runtime.particle(st_sea.vfx.plan, 1u64, 0u64) else { assert false; return }
+    let .Some(leaf2) = st_sea.vfx.runtime.particle(st_sea.vfx.plan.view(), 1u64, 0u64) else { assert false; return }
     assert leaf2.body.velocity[0u64] > 0.5f32
 }
 
@@ -609,7 +601,7 @@ test "world_plugin_dormancy_validation_and_entity_components" {
     assert world.WorldPlugin.validate_project(sim, p_dec).is_empty()
     let .Ok(run_dec) = world.Run.start_with(p_dec, "", world.StillModule.new(), OneVfx.new(), 1u32) else { assert false; return }
     let .Some(st_dec) = run_dec.plugins.vfx else { assert false; return }
-    assert !st_dec.vfx.surfaces_table.is_empty()
+    assert !st_dec.vfx.surfaces_table.view().is_empty()
 
     // Invalid config reported by validate_project
     let bad = make_world_project(base_game("{\"form\":\"flat\",\"water\":\"dry\"}", "{}", "{\"preset\":\"no_such_preset\"}"), base_scene(""))
@@ -870,8 +862,9 @@ priv fn vfx_state_with_tables(n: u64) -> SimState fails { VfxError } {
             scale: [1.0f32, 1.0f32, 1.0f32]
         })
     }
-    vfx.bank.atlas = Vec.filled<u8>(n * 256u64, 42u8)
-    vfx.bank.forms = Vec.filled<u8>(n * 64u64, 7u8)
+    let bank = vfx.bank.edit()
+    bank[0u64].atlas = Vec.filled<u8>(n * 256u64, 42u8)
+    bank[0u64].forms = Vec.filled<u8>(n * 64u64, 7u8)
     let e_empty = EmptyEnv {}
     vfx.step_tick_env(1u32, mut e_empty) catch { _ => fail vfx_err("step_tick_env failed") }
     let vols = Vec.with_capacity<world.AirVolume>(n)
@@ -884,59 +877,44 @@ priv fn vfx_state_with_tables(n: u64) -> SimState fails { VfxError } {
             density: 0.5f32
         })
     }
-    SimState { vfx: move vfx, air_volumes: move vols }
+    SimState { vfx: move vfx, air_volumes: std.Cow.new(move vols) }
 }
 
-test "vfx without_tables and take_tables scale O(1) in static tables with exact rollback and replay" {
+test "vfx: a copy costs the same for small and large tables, and going back is exact" {
     let step_allocs = Vec.new<u64>()
-    let clone_allocs = Vec.new<u64>()
     for n in [4u64, 200u64] {
         let .Ok(base) = try vfx_state_with_tables(n) else { assert false; return }
-        let before_clone = std.perf.heap_allocs()
-        let full = base.duplicate()
-        clone_allocs.push(std.perf.heap_allocs() - before_clone)
-        assert full.air_volumes.len() == n
-        assert full.vfx.entity_keys.len() == n
-        assert full.vfx.entity_transforms.len() == n
-        assert full.vfx.bank.atlas.len() == n * 256u64
 
         let before_step = std.perf.heap_allocs()
-        let .Some(staged) = world.PluginServices.without_tables(base) else { assert false; return }
-        world.PluginServices.take_tables(mut staged, mut base)
+        let staged = base.clone()
         step_allocs.push(std.perf.heap_allocs() - before_step)
-        assert staged.air_volumes.len() == n
+        assert staged.air_volumes.view().len() == n
         assert staged.vfx.entity_keys.len() == n
         assert staged.vfx.entity_transforms.len() == n
-        assert staged.vfx.bank.atlas.len() == n * 256u64
-        assert staged.vfx.packed_rows.len() == 8u64
+        assert staged.vfx.bank.view().atlas.len() == n * 256u64
+        assert staged.vfx.packed_rows.view().len() == 8u64
 
-        // Rollback hands Plan, GraphicsBank, entity tables, air_volumes, and GPU buffers back in O(1)!
-        let before_rb = std.perf.heap_allocs()
-        world.PluginServices.take_tables(mut base, mut staged)
-        assert std.perf.heap_allocs() - before_rb == 0u64
-        assert base.air_volumes.len() == n
+        // The state itself is as it was.
+        assert base.air_volumes.view().len() == n
         assert base.vfx.entity_keys.len() == n
-        assert base.vfx.bank.atlas.len() == n * 256u64
+        assert base.vfx.bank.view().atlas.len() == n * 256u64
     }
     std.test.assert_eq("vfx O(1) tick-copy heap allocs", step_allocs[0u64], step_allocs[1u64])
-    assert clone_allocs[1u64] > clone_allocs[0u64] + 500u64
 
     // Rollback after step + shift_frame restores exact air_volumes centers, GPU rows, and PEVX snapshot!
     let .Ok(base) = try vfx_state_with_tables(12u64) else { assert false; return }
     let baseline_snap = pe_plugin.PluginState.snapshot(base)
-    let baseline_vol0 = base.air_volumes[0u64].center
-    let baseline_rows = base.vfx.packed_rows.clone()
-    let .Some(staged) = world.PluginServices.without_tables(base) else { assert false; return }
-    world.PluginServices.take_tables(mut staged, mut base)
+    let baseline_vol0 = base.air_volumes.view()[0u64].center
+    let baseline_rows = base.vfx.packed_rows.view().clone()
+    let staged = base.clone()
     let e_empty = EmptyEnv {}
     staged.vfx.step_tick_env(2u32, mut e_empty)?
     let plugin: Sim<OneVfx> = Sim {}
     world.WorldPlugin.shift_frame(plugin, mut staged, [55.25f32, -2.5f32, 13.75f32])?
-    assert staged.air_volumes[0u64].center != baseline_vol0
-    world.PluginServices.take_tables(mut base, mut staged)
+    assert staged.air_volumes.view()[0u64].center != baseline_vol0
     assert pe_plugin.PluginState.snapshot(base) == baseline_snap
-    assert base.air_volumes[0u64].center == baseline_vol0
-    assert base.vfx.packed_rows == baseline_rows
+    assert base.air_volumes.view()[0u64].center == baseline_vol0
+    assert base.vfx.packed_rows.view() == baseline_rows
 
     // Seek + replay determinism through `world.Run`
     let game_json = r#"{"schema":1,"id":"vfx_rb","name":"VfxRB","scene":"main","seed":7,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"vfx":{"enabled":true,"effect":{"schema":1,"id":"rb_fx","seed":7,"emitters":[{"id":"sparks","capacity":64,"spawn":{"rate":12},"init":{"life":1.5,"width":0.1},"render":[{"type":"sprite"}]}]},"instances":[{}]}}}"#
@@ -1039,18 +1017,16 @@ test "world_plugin_despawned_entity_returns_missing_no_stale_transform_leak" {
     }
 }
 
-test "world_plugin_added_entity_keys_rollback_works_on_tick_1_tick_2_and_tick_10" {
+test "world_plugin_forgets_the_entities_of_a_tick_that_fails" {
     let .Ok(committed) = try vfx_state_with_tables(4u64) else { assert false; return }
     let plugin: Sim<OneVfx> = Sim {}
     let terrain = world.Terrain.flat(0.0f32)
     let physics = world.Physics.default()
     let poses = world.Poses.new()
 
-    // Test rollback on tick 1 (before any commit), tick 2 (after 1 commit), and tick 10 (after 9 commits)!
+    // Before any tick stood, after one of them, and after nine
     for tick in 1u32..=10u32 {
-        let .Some(staged) = world.PluginServices.without_tables(committed) else { assert false; return }
-        world.PluginServices.take_tables(mut staged, mut committed)
-
+        let staged = committed.clone()
         let id_tmp = "ephemeral_tick_${tick}"
         let k_tmp = "${vfx_key(id_tmp)}"
         poses.set(id_tmp, world.ActorPose.new(world.Presentation.default()))
@@ -1058,23 +1034,16 @@ test "world_plugin_added_entity_keys_rollback_works_on_tick_1_tick_2_and_tick_10
         assert staged.vfx.entity_keys.contains(k_tmp)
 
         if tick == 1u32 || tick == 2u32 || tick == 10u32 {
-            // Simulate rollback on tick 1, 2, AND 10!
-            world.PluginServices.take_tables(mut committed, mut staged)
+            // The tick fails, and the state before it goes on
             let _ = poses.remove(id_tmp)
             assert !committed.vfx.entity_keys.contains(k_tmp)
-            assert lookup_entity_key_u32(committed.vfx.entity_key_u32.view_of(), vfx_key(id_tmp)) is .None
+            assert lookup_entity_key_u32(committed.vfx.entity_key_u32.view().view_of(), vfx_key(id_tmp)) is .None
 
-            // Now commit a real entity for this tick so subsequent ticks run after committed ticks
-            let .Some(staged_ok) = world.PluginServices.without_tables(committed) else { assert false; return }
-            world.PluginServices.take_tables(mut staged_ok, mut committed)
             let id_keep = "kept_tick_${tick}"
-            let k_keep = "${vfx_key(id_keep)}"
             poses.set(id_keep, world.ActorPose.new(world.Presentation.default()))
-            world.WorldPlugin.refresh(plugin, mut staged_ok, terrain, physics, poses)?
-            assert staged_ok.vfx.entity_keys.contains(k_keep)
-            committed = move staged_ok
+            world.WorldPlugin.refresh(plugin, mut committed, terrain, physics, poses)?
+            assert committed.vfx.entity_keys.contains("${vfx_key(id_keep)}")
         } else {
-            // Normal forward commit
             committed = move staged
         }
     }

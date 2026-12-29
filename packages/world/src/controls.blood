@@ -43,10 +43,10 @@ pub struct ControlsState {
     pub xr_json: Option<str> = .None
     xr: Option<XrState> = .None
     previous_xr: Option<XrState> = .None
-    /// Per-seat control values (keyed by seat decimal string) for multi-seat local/net play.
-    pub seat_axes: pe_codec.SortedMap<pe_codec.SortedMap<i64>> = pe_codec.SortedMap.new<pe_codec.SortedMap<i64>>()
+    /// Per-seat control values for multi-seat local/net play.
+    pub seat_axes: SeatAxes = SeatAxes.new()
     /// Held state at the start of this tick for seat-specific edge detection.
-    previous_seats: pe_codec.SortedMap<pe_codec.SortedMap<i64>> = pe_codec.SortedMap.new<pe_codec.SortedMap<i64>>()
+    previous_seats: SeatAxes = SeatAxes.new()
 }
 
 pub fn ControlsState.default() -> ControlsState {
@@ -58,34 +58,6 @@ pub fn ControlsState.default() -> ControlsState {
         released_record: false
         held: pe_codec.SortedMap.new<i64>()
         before: pe_codec.SortedMap.new<i64>()
-    }
-}
-
-pub fn ControlsState.clone_controls(c: ControlsState) -> ControlsState {
-    let seats = pe_codec.SortedMap.new<pe_codec.SortedMap<i64>>()
-    for i in 0u64..c.seat_axes.len() {
-        if c.seat_axes.key_at(i) is .Some(k) && c.seat_axes.val_at_view(i) is .Some(m) {
-            let _ = seats.insert(k.to_owned(), m.clone_map())
-        }
-    }
-    ControlsState {
-        move_x: c.move_x
-        move_y: c.move_y
-        record: c.record
-        pressed_record: c.pressed_record
-        released_record: c.released_record
-        held: c.held.clone_map()
-        before: c.before.clone_map()
-        timed: c.timed.clone_map()
-        voters: match c.voters { .Some(s) => .Some(s.clone()), .None => .None }
-        ui_events: c.ui_events.clone()
-        input_params: clone_str_map(c.input_params)
-        input_triggers: c.input_triggers.clone()
-        xr_json: match c.xr_json { .Some(x) => .Some(x.clone()), .None => .None }
-        xr: c.xr, previous_xr: c.previous_xr
-        seat_axes: move seats
-        seats_updated: c.seats_updated
-        previous_seats: clone_seat_controls(c.previous_seats)
     }
 }
 
@@ -144,7 +116,7 @@ pub fn ControlsState.rows(c: ControlsState, seat: u32) -> Vec<SeenControl> {
 /// A new tick. Until an input says otherwise, what was held stays so.
 fn ControlsState.begin_tick(mut c: ControlsState) {
     c.before = c.held.clone_map()
-    if !c.seat_axes.is_empty() || !c.previous_seats.is_empty() { c.previous_seats = clone_seat_controls(c.seat_axes) }
+    c.previous_seats = c.seat_axes.clone()
     c.timed = pe_codec.SortedMap.new<i64>()
     c.voters = .None
     c.seats_updated = false
@@ -211,10 +183,9 @@ priv fn ControlsState.take_input(mut c: ControlsState, move input: InputRecord) 
 }
 
 /// Reads an axis for a specific seat (falling back to seat 0's `held` controls if seat == 0).
-pub fn ControlsState.seat_axis(c: ControlsState, seat: u8, name: str) -> f32 {
-    if seat == 0u8 && c.seat_axes.is_empty() { return c.axis(name) }
-    let key = "${seat}"
-    if c.seat_axes.get_view(key) is .Some(m) {
+pub fn ControlsState.seat_axis(c: ControlsState, seat: u32, name: str) -> f32 {
+    if seat == 0u32 && c.seat_axes.is_empty() { return c.axis(name) }
+    if c.seat_axes.get(seat) is .Some(m) {
         return ((m.get_cloned(name) ?? 0i64).to_f64() / 1000.0).to_f32()
     }
     0.0f32
@@ -307,7 +278,7 @@ struct InputRecord {
     xr_update: Option<Option<XrState>>
     compact: bool
     /// Per-seat control records (`seats`)
-    seat_axes: pe_codec.SortedMap<pe_codec.SortedMap<i64>>
+    seat_axes: SeatAxes
 }
 
 fn read_input(input_json: str) -> Result<InputRecord, str> {
@@ -328,13 +299,12 @@ priv fn read_input_mode(input_json: str, allow_ui_events: bool) -> Result<InputR
     let input_params = pe_codec.SortedMap.new<std.json.Value>()
     let input_triggers = Vec.new<(str,str)>()
     let xr_update: Option<Option<XrState>> = .None
-    let seat_axes = pe_codec.SortedMap.new<pe_codec.SortedMap<i64>>()
+    let seat_axes = SeatAxes.new()
     let axes = 0u64
     let compact = match v.get_view("v") {
         .Some(version) => version.as_u64() == .Some(NET_INPUT_RECORD_V2.to_u64())
         .None => false
     }
-    let total_seat_axes = 0u64
     let params_only = false
     let says_controls = true
     match v {
@@ -346,7 +316,7 @@ priv fn read_input_mode(input_json: str, allow_ui_events: bool) -> Result<InputR
             }
             if compact {
                 let .Some(.Object { keys: seats, .. }) = v.get_view("seats") else { return .Err("v2 input record requires a seats map") }
-                if seats.len() > NET_MAX_COMPACT_SEATS { return .Err("at most 254 seats in a compact input record") }
+                if seats.len() > NET_MAX_COMPACT_SEATS { return .Err("at most ${NET_MAX_COMPACT_SEATS} seats in a compact input record") }
             }
             if keys.len() > MAX_AXES { return .Err("at most 48 axes in an input record") }
             params_only = keys.len() > 0u64
@@ -416,9 +386,7 @@ priv fn read_input_mode(input_json: str, allow_ui_events: bool) -> Result<InputR
                         if seat >= NET_MAX_COMPACT_SEATS { return .Err("invalid compact input seat '${skeys[j]}'") }
                         let sm = pe_codec.SortedMap.new<i64>()
                         if svals[j] is .Object { keys: akeys, values: avals } {
-                            if akeys.len() > NET_MAX_SEAT_AXES { return .Err("at most 32 axes per seat in compact input record") }
-                            total_seat_axes += akeys.len()
-                            if total_seat_axes > 2048u64 { return .Err("at most 2048 total axes in a compact input record") }
+                            if akeys.len() > NET_MAX_SEAT_AXES { return .Err("at most ${NET_MAX_SEAT_AXES} axes per seat in compact input record") }
                             for m in 0u64..akeys.len() {
                                 let x = match avals[m] {
                                     .Number { value } => std.num.parse_f64(value.text) catch { _ => return .Err("input action must be a number") }
@@ -433,7 +401,7 @@ priv fn read_input_mode(input_json: str, allow_ui_events: bool) -> Result<InputR
                         } else {
                             return .Err("compact seat input must be an axis map")
                         }
-                        let _ = seat_axes.insert("${seat}", move sm)
+                        seat_axes.set(seat.to_u32(), move sm)
                     }
                     continue
                 }
@@ -465,12 +433,11 @@ priv fn read_input_mode(input_json: str, allow_ui_events: bool) -> Result<InputR
     if compact {
         // Numeric seat order, even for seat 10 versus 2. Only nonzero
         // values enter the flat compatibility view.
-        for seat in 0u64..NET_MAX_COMPACT_SEATS {
-            if seat_axes.get_view("${seat}") is .Some(sm) {
-                for j in 0u64..sm.len() {
-                    if sm.key_at(j) is .Some(name) && sm.val_at_view(j) is .Some(q) {
-                        let _ = held.insert(name.to_owned(), q)
-                    }
+        for i in 0u64..seat_axes.len() {
+            let sm: view pe_codec.SortedMap<i64> = seat_axes.at(i).axes
+            for j in 0u64..sm.len() {
+                if sm.key_at(j) is .Some(name) && sm.val_at_view(j) is .Some(q) {
+                    let _ = held.insert(name.to_owned(), q)
                 }
             }
         }
@@ -650,28 +617,16 @@ pub fn ControlPlan.apply_rebindings(plan: ControlPlan, overrides_json: str) -> R
     .Ok(move out)
 }
 
-
-fn clone_seat_controls(source: pe_codec.SortedMap<pe_codec.SortedMap<i64>>) -> pe_codec.SortedMap<pe_codec.SortedMap<i64>> {
-    let out = pe_codec.SortedMap.new<pe_codec.SortedMap<i64>>()
-    for i in 0u64..source.len() {
-        if source.key_at(i) is .Some(key) && source.val_at_view(i) is .Some(axes) {
-            let _ = out.insert(key.to_owned(), axes.clone_map())
-        }
-    }
-    out
-}
-
-/// Serialize compact inputs in the same numeric order as Rust's BTreeMap<u8, _>.
+/// Serialize compact inputs in the order of the seats.
 fn ControlsState.append_seats(c: ControlsState, mut out: JsonBuf, frame: bool) {
     if c.seat_axes.is_empty() { return }
     out.push_raw(if frame { ",\"seatInputs\":{" } else { ",\"seatControls\":{" })
     let comma = false
-    for seat in 0u64..NET_MAX_COMPACT_SEATS {
-        let key = "${seat}"
-        let .Some(axes) = c.seat_axes.get_view(key) else { continue }
+    for n in 0u64..c.seat_axes.len() {
+        let axes: view pe_codec.SortedMap<i64> = c.seat_axes.at(n).axes
         if comma { out.push_byte(44u8) }
         comma = true
-        out.push_key(key)
+        out.push_key("${c.seat_axes.at(n).seat}")
         if !frame {
             push_thousandths(mut out, axes)
             continue
@@ -692,18 +647,22 @@ fn ControlsState.append_seats(c: ControlsState, mut out: JsonBuf, frame: bool) {
 fn ControlsState.script_rows(c: ControlsState, local_seat: u32) -> Vec<SeenControl> {
     if c.seat_axes.is_empty() && c.previous_seats.is_empty() { return c.rows(local_seat) }
     let result = Vec.new<SeenControl>()
-    for seat in 0u64..NET_MAX_COMPACT_SEATS {
-        let key = "${seat}"
-        if !c.seat_axes.contains(key) && !c.previous_seats.contains(key) { continue }
+    // Both lists are in order. A seat may be in one of them only.
+    let i = 0u64
+    let j = 0u64
+    while i < c.seat_axes.len() || j < c.previous_seats.len() {
+        let now_seat = if i < c.seat_axes.len() { c.seat_axes.at(i).seat } else { std.u32.MAX }
+        let was_seat = if j < c.previous_seats.len() { c.previous_seats.at(j).seat } else { std.u32.MAX }
+        let seat = if now_seat < was_seat { now_seat } else { was_seat }
         let local = ControlsState.default()
-        if c.seat_axes.get_view(key) is .Some(now) { local.held = now.clone_map() }
-        if c.previous_seats.get_view(key) is .Some(was) { local.before = was.clone_map() }
-        if seat == local_seat.to_u64() {
+        if now_seat == seat { local.held = c.seat_axes.at(i).axes.clone_map(); i += 1u64 }
+        if was_seat == seat { local.before = c.previous_seats.at(j).axes.clone_map(); j += 1u64 }
+        if seat == local_seat {
             local.timed = c.timed.clone_map()
             local.xr = c.xr
             local.previous_xr = c.previous_xr
         }
-        for row in move local.rows(seat.to_u32()) { result.push(move row) }
+        for row in move local.rows(seat) { result.push(move row) }
     }
     result
 }
@@ -718,9 +677,9 @@ fn ControlsState.matches_input(c: ControlsState, input: InputRecord) -> bool {
     if input.compact {
         if c.seat_axes.len() != input.seat_axes.len() { return false }
         for i in 0u64..input.seat_axes.len() {
-            let .Some(key) = input.seat_axes.key_at(i) else { return false }
-            let .Some(a) = input.seat_axes.val_at_view(i) else { return false }
-            let .Some(b) = c.seat_axes.get_view(key) else { return false }
+            if input.seat_axes.at(i).seat != c.seat_axes.at(i).seat { return false }
+            let a: view pe_codec.SortedMap<i64> = input.seat_axes.at(i).axes
+            let b: view pe_codec.SortedMap<i64> = c.seat_axes.at(i).axes
             if a.len() != b.len() { return false }
             for j in 0u64..a.len() {
                 if a.key_at(j) is .Some(name) && b.get_cloned(name) != a.get_cloned(name) { return false }
@@ -738,13 +697,13 @@ fn ControlsState.cutscene_presses(c: ControlsState, key: str) -> Vec<u32> {
     let presses = Vec.new<u32>()
     if c.seats_updated {
         for i in 0u64..c.seat_axes.len() {
-            let .Some(seat) = c.seat_axes.key_at(i) else { continue }
-            let .Some(now) = c.seat_axes.val_at_view(i) else { continue }
+            let seat = c.seat_axes.at(i).seat
+            let now: view pe_codec.SortedMap<i64> = c.seat_axes.at(i).axes
             for j in 0u64..now.len() {
                 let .Some(name) = now.key_at(j) else { continue }
                 if !cutscene_control_matches(key,name) { continue }
-                if c.previous_seats.get_view(seat) is .Some(was) && was.contains(name) { continue }
-                presses.push((seat.parse_u64() ?? NET_MAX_COMPACT_SEATS).to_u32())
+                if c.previous_seats.get(seat) is .Some(was) && was.contains(name) { continue }
+                presses.push(seat)
                 break
             }
         }
@@ -776,29 +735,29 @@ priv fn spend_button(mut before: pe_codec.SortedMap<i64>, now: pe_codec.SortedMa
 fn ControlsState.for_sequence(c: ControlsState, iso: CutsceneSkipIsolation) -> ControlsState {
     if iso.held_input {
         let hidden = ControlsState.default()
-        for key in c.seat_axes.keys_view() {
-            let _ = hidden.seat_axes.insert(key.clone(),pe_codec.SortedMap.new<i64>())
+        for i in 0u64..c.seat_axes.len() {
+            hidden.seat_axes.set(c.seat_axes.at(i).seat, pe_codec.SortedMap.new<i64>())
         }
         if iso.first_held {
             hidden.before = c.before.clone_map()
-            hidden.previous_seats = clone_seat_controls(c.previous_seats)
+            hidden.previous_seats = c.previous_seats.clone()
             hidden.previous_xr = c.previous_xr
             hidden.sync()
         }
         return hidden
     }
-    let out = c.clone_controls()
+    let out = c.clone()
     let .Some(key) = iso.spent_control else { return out }
     spend_button(mut out.before,c.held,key)
     if xr_axis(c.xr,key) != 0i64 { let _ = out.before.insert(key.clone(),xr_axis(c.xr,key)) }
     for name in c.timed.keys_view() {
         if cutscene_control_matches(key,name) { let _ = out.timed.remove(name) }
     }
-    for seat in c.seat_axes.keys_view() {
-        let .Some(now) = c.seat_axes.get_view(seat) else { continue }
-        let prev = out.previous_seats.remove(seat) ?? pe_codec.SortedMap.new<i64>()
-        spend_button(mut prev,now,key)
-        let _ = out.previous_seats.insert(seat.clone(),move prev)
+    for i in 0u64..c.seat_axes.len() {
+        let seat = c.seat_axes.at(i).seat
+        let prev = if c.previous_seats.get(seat) is .Some(was) { was.clone_map() } else { pe_codec.SortedMap.new<i64>() }
+        spend_button(mut prev, c.seat_axes.at(i).axes, key)
+        out.previous_seats.set(seat, move prev)
     }
     out.sync()
     out

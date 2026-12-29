@@ -125,7 +125,7 @@ pub fn moved_entities(old: Project, new: Project) -> std.Set<str> {
 priv fn live_actor_pose(play: Arcade, entity: Entity) -> Option<Presentation> {
     let pose_opt: Option<Presentation> = match play.poses.id_of(entity.id) {
         .Some(who) => {
-            let act = play.sdk.actors[who.index.to_u64()]
+            let act = play.sdk.actor(who.index.to_u64())
             .Some(Presentation { translation: act.translation, rotation: act.rotation, scale: act.scale })
         }
         .None => .None
@@ -292,7 +292,7 @@ pub fn Run.swap_scene<M: GameplayModule, P: PluginSet + std.Storable>(
 
     if pose_mode != .Authored {
         for i in 0u64..r.state.play.physics.entries.len() {
-            let old_e = r.state.play.physics.entries[i]
+            let old_e = r.state.play.physics.entries[i].view()
             let id = old_e.id
             // What somebody has moved starts anew where the project has it now.
             if next_physics.body(id) is .Some(body) {
@@ -305,56 +305,46 @@ pub fn Run.swap_scene<M: GameplayModule, P: PluginSet + std.Storable>(
         }
     }
 
-    let next_actors = Vec.with_capacity<SdkActor>(fresh_play.sdk.actors.len())
-    for i in 0u64..fresh_play.sdk.actors.len() {
-        let fresh_a = fresh_play.sdk.actors[i]
-        let id = fresh_a.id
-        let is_moved = moved.contains(id)
-        let merged = match (pose_mode, r.state.play.poses.id_of(id)) {
-            (.Authored, _) => fresh_a.clone_actor()
-            (_, .None) => fresh_a.clone_actor()
-            (_, .Some(who)) => {
-                let m = r.state.play.sdk.actors[who.index.to_u64()].clone_actor()
-                if is_moved {
-                    m.translation = fresh_a.translation
-                    m.rotation = fresh_a.rotation
-                    m.scale = fresh_a.scale
-                }
-                m
-            }
+    // Those that go on are the same rows. One that was moved is put where the project has it now.
+    let next_actors = Vec.with_capacity<std.Cow<SdkActor>>(fresh_play.sdk.actor_count())
+    for i in 0u64..fresh_play.sdk.actor_count() {
+        let id = fresh_play.sdk.actor(i).id
+        let live = if pose_mode == .Authored { Option<ActorId>.None } else { r.state.play.poses.id_of(id) }
+        let .Some(who) = live else {
+            next_actors.push(fresh_play.sdk.rows()[i].clone())
+            continue
         }
-        next_actors.push(move merged)
+        let row = r.state.play.sdk.rows()[who.index.to_u64()].clone()
+        if moved.contains(id) {
+            let own = row.edit()
+            own[0u64].translation = fresh_play.sdk.actor(i).translation
+            own[0u64].rotation = fresh_play.sdk.actor(i).rotation
+            own[0u64].scale = fresh_play.sdk.actor(i).scale
+        }
+        next_actors.push(move row)
     }
 
     let relit = match r.template { .Some(old) => relit_entities(old, effective), .None => std.Set.new<str>() }
 
     // What moved in the project jumps to its new place, and keeps how it is shown. A lamp that was
     // changed there shines as it says now. The rest goes on.
-    let next_poses = fresh_play.poses.clone_poses()
-    for i in 0u64..next_actors.len() { next_poses.begin_life(i, next_actors[i].generation) }
-    for i in 0u64..fresh_play.poses.len() {
-        let id = match fresh_play.poses.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
-        if fresh_play.poses.val_at_view(i) is .Some(fresh_pose) {
+    let next_poses = fresh_play.poses.clone()
+    for i in 0u64..next_actors.len() { next_poses.begin_life(i, next_actors[i].view().generation) }
+    if pose_mode != .Authored {
+        for place in 0u64..fresh_play.poses.len() {
+            let id = match fresh_play.poses.key_at(place) { .Some(name) => name.to_owned(), .None => "" }
+            let .Some(who) = r.state.play.poses.ref_of(id) else { continue }
+            let .Some(there) = r.state.play.poses.place_of(who) else { continue }
+            next_poses.carry(place, r.state.play.poses, there)
             let is_moved = moved.contains(id)
-            let pose = fresh_pose.clone_pose()
-            if pose_mode != .Authored {
-                if r.state.play.poses.get_view(id) is .Some(cur) {
-                    pose = cur.clone_pose()
-                    if is_moved { pose.at = fresh_pose.at }
-                    if relit.contains(id) {
-                        pose.light = match fresh_pose.light { .Some(l) => .Some(l.clone()), .None => .None }
-                    }
-                }
-            }
-            let prev = if pose_mode == .Authored || is_moved {
-                pose.clone_pose()
-            } else {
-                match r.state.play.poses.before(id) {
-                    .Some(p) => move p
-                    .None => pose.clone_pose()
-                }
-            }
-            next_poses.carry(i, move pose, move prev)
+            if !is_moved && !relit.contains(id) { continue }
+            let .Some(cur) = r.state.play.poses.val_at_view(there) else { continue }
+            let .Some(fresh_pose) = fresh_play.poses.val_at_view(place) else { continue }
+            let pose = cur.clone_pose()
+            if is_moved { pose.at = fresh_pose.at }
+            if relit.contains(id) { pose.light = fresh_pose.light.clone() }
+            next_poses.replace_at(place, move pose, r.state.play.poses.seconds_at(there))
+            if is_moved { next_poses.jump(id) }
         }
     }
 
@@ -390,14 +380,14 @@ pub fn Run.swap_scene<M: GameplayModule, P: PluginSet + std.Storable>(
     r.walk = move walk
     r.replace_plugins(move next_plugins)
     r.state.play.physics = move next_physics
-    r.state.play.terrain = fresh_play.terrain.clone_terrain()
+    r.state.play.terrain = fresh_play.terrain.clone()
     r.state.play.water_y = fresh_play.water_y
     // The named sounds go on, and those that start from now on are as long as the project says now.
-    r.state.play.sound_sources = fresh_play.sound_sources.clone_sources()
+    r.state.play.sound_sources = fresh_play.sound_sources.clone()
     r.state.play.progress.most = fresh_play.progress.most
     r.state.play.weather = fresh_play.weather
     r.state.play.runtime.weather_set = fresh_play.runtime.weather_set
-    r.state.play.sdk.actors = move next_actors
+    r.state.play.sdk.set_rows(move next_actors)
     next_poses.jumped()
     r.state.play.poses = move next_poses
     r.state.play.locals = move next_locals

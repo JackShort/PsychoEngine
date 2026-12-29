@@ -478,17 +478,6 @@ pub fn AnimatedCatalog.is_empty(c: AnimatedCatalog) -> bool {
     c.assets.is_empty() || c.actors.is_empty()
 }
 
-pub fn AnimatedCatalog.clone_catalog(c: AnimatedCatalog) -> AnimatedCatalog {
-    let assets = pe_codec.SortedMap.new<BoundAsset>()
-    for i in 0u64..c.assets.len() {
-        if c.assets.key_at(i) is .Some(k) && c.assets.val_at_view(i) is .Some(v) {
-            let _ = assets.insert(k.to_owned(), v.clone_asset())
-        }
-    }
-    let actors = c.actors.clone_map()
-    AnimatedCatalog { assets: move assets, actors: move actors }
-}
-
 priv fn parse_asset_sockets(settings_v: std.json.Value) -> pe_codec.SortedMap<RigSocket> {
     let out = pe_codec.SortedMap.new<RigSocket>()
     if settings_v.get_view("sockets") is .Some(.Object { keys, values }) {
@@ -754,6 +743,7 @@ pub fn BoundAsset.evaluate_nodes(
     ba: BoundAsset,
     am: ActorModel,
     pose: ActorPose,
+    clock: f32,
 ) -> (pe_math.Mat4, Vec<pe_math.Mat4>) {
     let actor_m = pe_math.Mat4.from_scale_rotation_translation(
         pe_math.Vec3.from_array(pose.at.scale),
@@ -772,11 +762,11 @@ pub fn BoundAsset.evaluate_nodes(
         .None => base_m
     }
 
-    let shown = pose.sample(pose, pose.seconds, 1.0f32)
+    let shown = pose.sample(pose, clock, 1.0f32)
     let repeat = am.looping
     if shown.animation.take() is .Some(ab) {
         let bx = move ab
-        let sl = bx.view_of_mut()
+        let sl = bx.edit()
         if sl[0u64].locomotion is .Some(gait) { repeat = gait.looping }
         if !ba.roles.is_empty() { ba.resolve_controls(mut sl[0u64]) }
         shown.animation = .Some(move bx)
@@ -791,7 +781,7 @@ pub fn BoundAsset.evaluate_nodes(
         .None => .None
     }
 
-    let seconds = rig_clock(ba.rig, clip_idx, shown.seconds, am.speed, repeat)
+    let seconds = rig_clock(ba.rig, clip_idx, clock, am.speed, repeat)
     let sampled = ba.rig.pose(ba.tracks, clip_idx, seconds, repeat)
     let _ = sampled.controlled(ba.rig, ba.tracks, shown, model_mat, am.speed, am.looping)
     (model_mat, move sampled.nodes)
@@ -847,7 +837,7 @@ pub fn AnimatedCatalog.bone_world(
     let .Some(pose) = poses.get_view(actor_id) else { return .None }
     let .Some(am) = cat.actors.get_view(actor_id) else { return .None }
     let .Some(ba) = cat.assets.get_view(am.asset_id) else { return .None }
-    let (model_mat, rig_world) = ba.evaluate_nodes(am, pose)
+    let (model_mat, rig_world) = ba.evaluate_nodes(am, pose, poses.clock_of(actor_id))
     if ba.sockets.get_view(bone_label) is .Some(sock) {
         let .Some(ni) = ba.resolve_node(sock.node) else { return .None }
         let sock_m = pe_math.Mat4.from_scale_rotation_translation(
@@ -898,7 +888,7 @@ priv fn pose_link_regions(
     if has_bound {
         let .Some(am) = cat.actors.get_view(link.actor) else { return .None }
         let .Some(ba) = cat.assets.get_view(am.asset_id) else { return .None }
-        let (model_mat, rig_world) = ba.evaluate_nodes(am, pose)
+        let (model_mat, rig_world) = ba.evaluate_nodes(am, pose, poses.clock_of(link.actor))
         for ri in 0u64..link.regions.len() {
             let r = link.regions[ri]
             let bone_m_opt: Option<pe_math.Mat4> = if ba.sockets.get_view(r.bone) is .Some(sock) {

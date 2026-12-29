@@ -330,8 +330,7 @@ test "detached body edits invalidate stale motion without changing the owner" {
     let .Some(worker) = live.detached_ahead() else { assert false; return }
     let .Some(row) = live.ahead_row(1u32) else { assert false; return }
     worker.calculate(mut row)
-    assert row.outcome is .Ready { commit } && commit.state.play.physics.entries.is_empty() &&
-        commit.state.play.physics.motion_rows.len() == 1u64 && commit.motion_tables
+    assert row.outcome is .Ready { commit } && commit.state.play.physics.entries.len() == 1u64
     assert live.state.play.physics.apply("mover", .CollisionFilter {
         layer: .Some(2u32), mask: .Some(7u32), group: .None
     }) is .Ok(_)
@@ -339,11 +338,11 @@ test "detached body edits invalidate stale motion without changing the owner" {
     assert live.publish_row(move row) == .Ok(false)
     assert live.snapshot_json() == before
     assert live.state.tick == 0u32
-    assert live.state.play.physics.entries[0u64].body.layer == 2u32
+    assert live.state.play.physics.entries[0u64].view().body.view().layer == 2u32
     assert live.step() is .Ok(_)
 }
 
-test "a detached change of collision definitions sends one complete table before motion resumes" {
+test "a detached change of collision definitions reaches the run and later ticks share it" {
     let .Ok(live) = ahead_run(false) else { assert false; return }
     let .Ok(serial) = ahead_run(false) else { assert false; return }
     let .Some(worker) = live.detached_ahead() else { assert false; return }
@@ -356,8 +355,9 @@ test "a detached change of collision definitions sends one complete table before
         let .Some(row) = live.ahead_row(tick) else { assert false; return }
         worker.calculate(mut row)
         if row.outcome is .Ready { commit } {
-            assert commit.state.play.physics.motion_rows.is_empty() == (tick == 2u32)
-            assert commit.state.play.physics.entries.is_empty() == (tick != 2u32)
+            let next: view Physics = commit.state.play.physics
+            let now: view Physics = live.state.play.physics
+            assert next.entries[0u64].view().body.shares(now.entries[0u64].view().body) == (tick != 2u32)
         } else { assert false; return }
         assert serial.step() is .Ok(_)
         assert live.publish_row(move row) == .Ok(true)
@@ -405,7 +405,7 @@ test "pose handoff skips stale commands, preserves collision and survives a seek
     let .Some(worker) = live.detached_ahead() else { assert false; return }
     let .Some(first) = live.ahead_row(1u32) else { assert false; return }
     worker.calculate(mut first)
-    assert first.outcome is .Ready { commit } && commit.poses is .Some(_)
+    assert first.outcome is .Ready { .. }
     push_right(mut live, 1u32)
     push_right(mut serial, 1u32)
     let before = live.snapshot_json()
@@ -467,13 +467,41 @@ priv fn city_scale_run(actors: u32, emitters: u32, statics: u32, links: u32) -> 
     let cm = Vec.filled<i16>(256u64 * 256u64, 10i16)
     let terrain = Terrain.default()
     terrain.form = .Hills
-    terrain.field = .Some(HeightField { columns: 256u64, rows: 256u64, spacing: 1.0f32, origin: [-128.0f32, -128.0f32], cm: move cm })
+    terrain.field = .Some(HeightField { columns: 256u64, rows: 256u64, spacing: 1.0f32, origin: [-128.0f32, -128.0f32], cm: std.Cow.new(move cm) })
     proj.game.terrain = .Some(move terrain)
     let run = Run.start(proj, "", AheadTestModule.new(false), 9u32)?
     // Warm `probe_fixed` BVH via `probe_index()` so `probe_fixed.generation >= 1`.
     let _ = run.state.play.physics.probe_index()
-    assert run.state.play.physics.probe_fixed.generation >= 1u64
+    assert run.state.play.physics.probe_fixed.view().generation >= 1u64
     .Ok(move run)
+}
+
+/// Whether a tick that was calculated ahead still shares with the run all that no tick changes
+priv fn shares_level(tick: Arcade, live: Arcade) -> bool {
+    let .Some(a) = tick.terrain.field else { return false }
+    let .Some(b) = live.terrain.field else { return false }
+    a.cm.shares(b.cm) && tick.hierarchy.shares(live.hierarchy) &&
+        tick.physics.probe_fixed.shares(live.physics.probe_fixed) && tick.physics.indices.shares(live.physics.indices) &&
+        tick.poses.names.shares(live.poses.names) && tick.poses.places.shares(live.poses.places) &&
+        tick.poses.lives.shares(live.poses.lives) && tick.poses.rows.shares(live.poses.rows) &&
+        tick.poses.bodies.shares(live.poses.bodies) && tick.poses.body_places.shares(live.poses.body_places)
+}
+
+/// How many actors, bodies and poses of the tick are not those of the run any more
+priv fn own_rows(tick: Arcade, live: Arcade) -> (u64, u64, u64) {
+    let actors = 0u64
+    for i in 0u64..tick.sdk.actor_count() {
+        if !tick.sdk.actors.view()[i].shares(live.sdk.actors.view()[i]) { actors += 1u64 }
+    }
+    let bodies = 0u64
+    for i in 0u64..tick.physics.entries.len() {
+        if !tick.physics.entries[i].shares(live.physics.entries[i]) { bodies += 1u64 }
+    }
+    let poses = 0u64
+    for i in 0u64..tick.poses.len() {
+        if !tick.poses.now.view()[i].shares(live.poses.now.view()[i]) { poses += 1u64 }
+    }
+    (actors, bodies, poses)
 }
 
 test "city-scale worker ticks match serial run bit-for-bit across terrain, emitters, probes, hierarchy, and poses" {
@@ -493,22 +521,12 @@ test "city-scale worker ticks match serial run bit-for-bit across terrain, emitt
         let .Some(row) = live.ahead_row(next) else { assert false; return }
         worker.calculate(mut row)
         if step >= 1u32 {
-            // Verify zero-copy handoff: immutable level, physics, probe, pose, actor and emitter tables are NOT cloned per tick.
-            assert row.outcome is .Ready { commit } &&
-                commit.level_tables && commit.body_tables && commit.emitter_step is .Some(_) && commit.pose_tables &&
-                commit.probe_fixed_gen >= 1u64 && commit.pose_bodies_len > 0u64 &&
-                commit.state.play.terrain.field is .None &&
-                commit.state.play.hierarchy.is_empty() &&
-                commit.state.play.history is .None &&
-                commit.state.play.physics.probe_fixed.generation == 0u64 &&
-                commit.state.play.physics.indices.places.is_empty() &&
-                commit.state.play.poses.numbers.is_empty() &&
-                commit.state.play.poses.rows.is_empty() &&
-                commit.state.play.poses.marks.is_empty() &&
-                commit.state.play.poses.bodies.is_empty() &&
-                commit.state.play.poses.body_places.is_empty() &&
-                commit.state.play.sdk.actors.is_empty() &&
-                commit.actors is .Some(delta) && delta.rows.len() <= 200u64
+            // The tick shares with the run all that it left as it was: the level, and every row of
+            // the 1500 actors but those that moved.
+            let .Ready { commit } = row.outcome else { assert false; return }
+            assert shares_level(commit.state.play, live.state.play)
+            let (actors, bodies, poses) = own_rows(commit.state.play, live.state.play)
+            assert actors <= 200u64 && bodies <= 4u64 && poses <= 200u64
         }
         assert live.publish_row(move row) == .Ok(true)
         assert serial.step() is .Ok(_)
@@ -517,9 +535,9 @@ test "city-scale worker ticks match serial run bit-for-bit across terrain, emitt
     std.test.assert_eq("city-scale digest parity", live.digest(), serial.digest())
     std.test.assert_eq("city-scale recording parity", live.recording_text(), serial.recording_text())
     // Verify `probe_fixed`, `terrain`, `hierarchy`, and `history` remain fully intact on live run.
-    assert live.state.play.physics.probe_fixed.generation >= 1u64
-    assert live.state.play.terrain.field is .Some(hf) && hf.cm.len() == 256u64 * 256u64
-    assert live.state.play.hierarchy.len() == 150u64
+    assert live.state.play.physics.probe_fixed.view().generation >= 1u64
+    assert live.state.play.terrain.field is .Some(hf) && hf.cm.view().len() == 256u64 * 256u64
+    assert live.state.play.hierarchy.view().len() == 150u64
     let .Some(hist) = live.state.play.history else { assert false; return }
     let .Some(em0) = hist.book.find("em0") else { assert false; return }
     assert hist.book.game_trail(em0).last_tick == live.state.tick
@@ -536,66 +554,56 @@ test "city-scale worker ticks match serial run bit-for-bit across terrain, emitt
     std.test.assert_eq("raycast parity after worker ticks", lh.len(), sh.len())
 }
 
-test "deferred probe_fixed rebuild, body edits, rejection safety, seek, and keep_module handoff" {
+test "a detached tick shares the ray tree, follows body edits, keeps the module and survives a seek" {
     let .Ok(live) = city_scale_run(120u32, 20u32, 30u32, 10u32) else { assert false; return }
     let .Ok(serial) = city_scale_run(120u32, 20u32, 30u32, 10u32) else { assert false; return }
-    // Reset `probe_fixed` to cold (gen 0) on both so tick 1 exercises lazy build -> tick 2 zero-copy.
-    live.state.play.physics.probe_fixed = ProbeFixed.empty()
-    serial.state.play.physics.probe_fixed = ProbeFixed.empty()
+    // Reset `probe_fixed` to cold (gen 0) on both so tick 1 exercises the lazy build and tick 3 shares it.
+    live.state.play.physics.probe_fixed = std.Cow.new(ProbeFixed.empty())
+    serial.state.play.physics.probe_fixed = std.Cow.new(ProbeFixed.empty())
     assert live.step() is .Ok(_) && serial.step() is .Ok(_)
     let .Some(worker) = live.detached_ahead() else { assert false; return }
-    // Tick 2: worker warms `probe_fixed` (gen 0 -> 1); commit must carry full `probe_fixed`.
+    // Tick 2: worker warms `probe_fixed` (gen 0 -> 1) and the commit brings it.
     let _ = worker.shadow_state.play.physics.probe_index()
     let _ = serial.state.play.physics.probe_index()
     let .Some(r2) = live.ahead_row(2u32) else { assert false; return }
     worker.calculate(mut r2)
-    assert r2.outcome is .Ready { commit } && commit.probe_fixed_gen == 0u64 &&
-        commit.state.play.physics.probe_fixed.generation == 1u64
+    assert r2.outcome is .Ready { commit } && commit.state.play.physics.probe_fixed.view().generation == 1u64
     assert live.publish_row(move r2) == .Ok(true)
     assert serial.step() is .Ok(_)
-    assert live.state.play.physics.probe_fixed.generation == 1u64
-    // Tick 3: `probe_fixed` generation unchanged -> zero-copy handoff!
+    assert live.state.play.physics.probe_fixed.view().generation == 1u64
+    // Tick 3: nothing that stands changed, so both keep the same tree.
     let .Some(r3) = live.ahead_row(3u32) else { assert false; return }
     worker.calculate(mut r3)
-    assert r3.outcome is .Ready { commit } && commit.probe_fixed_gen == 1u64 &&
-        commit.state.play.physics.probe_fixed.generation == 0u64
+    assert r3.outcome is .Ready { commit } && commit.state.play.physics.probe_fixed.shares(live.state.play.physics.probe_fixed)
     assert live.publish_row(move r3) == .Ok(true)
     assert serial.step() is .Ok(_)
-    assert live.state.play.physics.probe_fixed.generation == 1u64
-    // Tick 4: worker edits a body definition (bumping `body_revision`) -> falls back cleanly, then tick 5 resumes zero-copy.
+    assert live.state.play.physics.probe_fixed.view().generation == 1u64
+    // Tick 4: worker edits a body definition (bumping `body_revision`). Tick 5 shares again.
     let filter_edit: BodyAction = .CollisionFilter { layer: .Some(4u32), mask: .Some(6u32), group: .None }
     assert worker.shadow_state.play.physics.apply("mover", filter_edit) is .Ok(_)
     assert serial.state.play.physics.apply("mover", filter_edit) is .Ok(_)
     let .Some(r4) = live.ahead_row(4u32) else { assert false; return }
     worker.calculate(mut r4)
-    assert r4.outcome is .Ready { commit } && !commit.body_tables && commit.probe_fixed_gen == 0u64 && commit.pose_bodies_len == 0u64
+    assert r4.outcome is .Ready { commit } && commit.state.play.physics.body_revision != live.state.play.physics.body_revision
     assert live.publish_row(move r4) == .Ok(true)
     assert serial.step() is .Ok(_)
     let .Some(r5) = live.ahead_row(5u32) else { assert false; return }
     worker.calculate(mut r5)
-    assert r5.outcome is .Ready { commit } && commit.body_tables && commit.probe_fixed_gen == 1u64 && commit.pose_bodies_len > 0u64
+    assert r5.outcome is .Ready { commit } && shares_level(commit.state.play, live.state.play)
     assert live.publish_row(move r5) == .Ok(true)
     assert serial.step() is .Ok(_)
     std.test.assert_eq("mid-gen edit parity", live.snapshot_json(), serial.snapshot_json())
-    // Rejection safety: mutating `probe_fixed` generation on live rejects row without disturbing any live table.
-    let .Some(r6) = live.ahead_row(6u32) else { assert false; return }
-    worker.calculate(mut r6)
-    live.state.play.physics.probe_fixed.generation = 99u64
-    let before = live.snapshot_json()
-    assert live.publish_row(move r6) == .Ok(false)
-    assert live.snapshot_json() == before
-    assert live.state.play.terrain.field is .Some(hf) && hf.cm.len() == 256u64 * 256u64
-    assert live.state.play.hierarchy.len() == 10u64
+    assert live.state.play.terrain.field is .Some(hf) && hf.cm.view().len() == 256u64 * 256u64
+    assert live.state.play.hierarchy.view().len() == 10u64
     assert live.state.play.history is .Some(h) && h.book.find("em0") is .Some(idx) && h.book.game_trail(idx).last_tick == 5u32
     // `keep_module: true` omits module clone in `calculate_with` and preserves owner's module.
-    live.state.play.physics.probe_fixed.generation = 1u64
     let .Some(w2) = live.detached_ahead() else { assert false; return }
     let .Some(km_row) = live.ahead_row(6u32) else { assert false; return }
     w2.calculate_with(mut km_row,
         { mut st, mut md, mut pl, mut wk, move cmds =>
             let res = st.step(cmds.view_of(), mut md, mut pl, mut wk, 100000u64)
             (move cmds, move res)
-        }, true, false, true)
+        }, true)
     assert km_row.outcome is .Ready { commit } && commit.module is .None
     let mod_steps_before = live.module.steps
     assert live.publish_row(move km_row) == .Ok(true)
@@ -619,8 +627,6 @@ impl GameplayModule for CompiledBenchModule {
     fn snapshot_state_json(m: CompiledBenchModule) -> str { "{\"steps\":${m.steps}}" }
     fn restore_state_json(mut m: CompiledBenchModule, _json: str) -> Result<(), ScriptError> { .Ok(()) }
     fn is_compiled_program(_m: CompiledBenchModule) -> bool { true }
-    fn tracks_actor_writes(_m: CompiledBenchModule) -> bool { true }
-    fn tracks_body_writes(_m: CompiledBenchModule) -> bool { true }
     fn step_compiled_program(
         mut m: CompiledBenchModule, mut a: Arcade, _tick: u32, _seat: u8, _seed: u32,
         mut _events: Vec<SimEvent>, mut _finish_out: Option<MatchEnd>,
@@ -678,7 +684,7 @@ priv fn compiled_city_run(actors: u32, emitters: u32, statics: u32, links: u32) 
     let cm = Vec.filled<i16>(512u64 * 512u64, 10i16)
     let terrain = Terrain.default()
     terrain.form = .Hills
-    terrain.field = .Some(HeightField { columns: 512u64, rows: 512u64, spacing: 1.0f32, origin: [-256.0f32, -256.0f32], cm: move cm })
+    terrain.field = .Some(HeightField { columns: 512u64, rows: 512u64, spacing: 1.0f32, origin: [-256.0f32, -256.0f32], cm: std.Cow.new(move cm) })
     proj.game.terrain = .Some(move terrain)
     let run = Run.start(proj, "", CompiledBenchModule {}, 9u32)?
     let _ = run.state.play.physics.probe_index()
@@ -698,30 +704,3 @@ test "city-scale worker throughput benchmark 60 ticks" {
     assert live.state.tick == 61u32
 }
 
-test "city-scale compiled worker full-copy baseline vs zero-copy 40 ticks" {
-    let .Ok(fast) = compiled_city_run(3000u32, 400u32, 400u32, 300u32) else { assert false; return }
-    let .Ok(full) = compiled_city_run(3000u32, 400u32, 400u32, 300u32) else { assert false; return }
-    assert fast.step() is .Ok(_) && full.step() is .Ok(_)
-    let .Some(wf) = fast.detached_ahead() else { assert false; return }
-    let .Some(ws) = full.detached_ahead() else { assert false; return }
-    // Force `tracked=false` (`row.staged = true`) on `ws` to compare full-copy vs zero-copy.
-    for step in 0u32..40u32 {
-        let next = fast.state.tick + 1u32
-        let .Some(rf) = fast.ahead_row(next) else { assert false; return }
-        wf.calculate(mut rf)
-        if step >= 1u32 {
-            assert rf.outcome is .Ready { commit } &&
-                commit.level_tables && commit.body_tables && commit.emitter_step is .Some(_) &&
-                commit.pose_tables && commit.probe_fixed_gen >= 1u64 && commit.pose_bodies_len > 0u64 &&
-                commit.state.play.terrain.field is .None && commit.state.play.history is .None &&
-                commit.state.play.physics.probe_fixed.generation == 0u64 &&
-                commit.state.play.sdk.actors.is_empty()
-        }
-        assert fast.publish_row(move rf) == .Ok(true)
-        let .Some(rs) = full.ahead_row(next) else { assert false; return }
-        rs.staged = true
-        ws.calculate(mut rs)
-        assert full.publish_row(move rs) == .Ok(true)
-    }
-    std.test.assert_eq("40-tick compiled worker parity", fast.digest(), full.digest())
-}

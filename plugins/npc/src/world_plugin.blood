@@ -20,7 +20,7 @@ pub const PNAI_VERSION: u32 = 1u32
 pub const PNX2_MAGIC: u32 = 0x32584e50u32 // "PNX2" LE (optional StateTree + SmartObjects trailer)
 pub const PNX2_VERSION: u32 = 1u32
 
-/// Immutable compiled tables and tick-indexed trace history held out of per-tick state copies via `without_tables`/`take_tables`.
+/// The compiled plan, the baked walking mesh and the entities of a project.
 pub struct NpcWorldTables {
     pub plan: Option<NpcPlan>
     pub walk_mesh: Option<NpcWalkMesh>
@@ -29,13 +29,9 @@ pub struct NpcWorldTables {
     pub base_fog: f32
     pub walk_config_json: Option<str>
     pub water_y: f32
-    /// Tick-indexed `(generation, Trace)` history log kept out of per-tick `without_tables` copies.
-    pub trace_log: pe_codec.SortedMap<Vec<(u32, Trace)>>
-    pub actor_refs: Vec<Option<world.ActorId>>
-    pub body_refs: Vec<Option<world.BodyRef>>
-    /// Compiled immutable Hierarchical StateTree definitions (kept out of per-tick copies).
+    /// The behaviour trees that commands loaded
     pub state_trees: pe_codec.SortedMap<StateTree>
-    /// Compiled spatial SmartObject catalog + grid (kept out of per-tick copies).
+    /// The objects an agent can take a place at
     pub smart_catalog: SmartObjectCatalog
 }
 
@@ -48,48 +44,8 @@ pub fn NpcWorldTables.empty() -> NpcWorldTables {
         base_fog: 0.0f32
         walk_config_json: .None
         water_y: -1000.0f32
-        trace_log: pe_codec.SortedMap.new<Vec<(u32, Trace)>>()
-        actor_refs: Vec.new<Option<world.ActorId>>()
-        body_refs: Vec.new<Option<world.BodyRef>>()
         state_trees: pe_codec.SortedMap.new<StateTree>()
         smart_catalog: SmartObjectCatalog.empty()
-    }
-}
-
-pub fn NpcWorldTables.clone_tables(t: NpcWorldTables) -> NpcWorldTables {
-    let ents = Vec.with_capacity<NpcEntity>(t.entities.len())
-    for i in 0u64..t.entities.len() { ents.push(t.entities[i].clone_entity()) }
-    let tk = Vec.with_capacity<str>(t.trace_log.len())
-    let tv = Vec.with_capacity<Vec<(u32, Trace)>>(t.trace_log.len())
-    for i in 0u64..t.trace_log.len() {
-        if t.trace_log.key_at(i) is .Some(k) && t.trace_log.val_at_view(i) is .Some(list) {
-            let copy = Vec.with_capacity<(u32, Trace)>(list.len())
-            for j in 0u64..list.len() { copy.push((list[j].0, list[j].1.clone_trace())) }
-            tk.push(k.to_owned())
-            tv.push(move copy)
-        }
-    }
-    let stk = Vec.with_capacity<str>(t.state_trees.len())
-    let stv = Vec.with_capacity<StateTree>(t.state_trees.len())
-    for i in 0u64..t.state_trees.len() {
-        if t.state_trees.key_at(i) is .Some(k) && t.state_trees.val_at_view(i) is .Some(tree) {
-            stk.push(k.to_owned())
-            stv.push(tree.clone_tree())
-        }
-    }
-    NpcWorldTables {
-        plan: match t.plan { .Some(p) => .Some(p.clone_plan()), .None => .None }
-        walk_mesh: match t.walk_mesh { .Some(m) => .Some(m.clone_mesh()), .None => .None }
-        entities: move ents
-        atmosphere: match t.atmosphere { .Some(a) => .Some(a.clone_atmo()), .None => .None }
-        base_fog: t.base_fog
-        walk_config_json: match t.walk_config_json { .Some(s) => .Some(s.clone()), .None => .None }
-        water_y: t.water_y
-        trace_log: pe_codec.SortedMap.from_sorted<Vec<(u32, Trace)>>(move tk, move tv)
-        actor_refs: t.actor_refs.clone()
-        body_refs: t.body_refs.clone()
-        state_trees: pe_codec.SortedMap.from_sorted<StateTree>(move stk, move stv)
-        smart_catalog: t.smart_catalog.clone_catalog()
     }
 }
 
@@ -100,16 +56,14 @@ pub struct SimState {
     /// The AI commit occurs before physics. Only the plugin foot probe
     /// remains after physics on a linked scripting tick.
     pub committed_tick: Option<u32> = .None
-    pub tables: NpcWorldTables
+    /// What the project gives. The copies of a state share it, and only a bake of the walking mesh writes it.
+    pub tables: std.Cow<NpcWorldTables>
     pub world_id: str
     pub has_levels: bool
-    /// Kept for backwards compatibility; live refs are swapped inside `tables`.
-    pub actor_refs: Vec<Option<world.ActorId>>
-    pub body_refs: Vec<Option<world.BodyRef>>
-    /// Per-agent Hierarchical StateTree runtime cursors (empty = zero-alloc O(1) copy).
-    pub state_tree_agents: pe_codec.SortedMap<StateTreeInstance>
-    /// Live SmartObject slot leases & cooldowns (empty = zero-alloc O(1) copy).
-    pub smart_state: SmartObjectState
+    /// Where each agent stands in its behaviour tree
+    pub state_tree_agents: std.Cow<pe_codec.SortedMap<StateTreeInstance>>
+    /// Who holds which place of an object, and until when
+    pub smart_state: std.Cow<SmartObjectState>
 }
 
 @derive(Copy)
@@ -275,7 +229,7 @@ pub fn walk_mesh_from_pe_walk(mesh: pe_walk.NavMesh) -> Option<NpcWalkMesh> {
     let n = cols.to_u64() * rows.to_u64()
     let heights = Vec.filled<Option<f32>>(n, .None)
     for i in 0u64..layer.spans.len() {
-        let sp = layer.spans[i]
+        let sp = layer.spans.at(i)
         if sp.dead() { continue }
         let idx = sp.column
         if idx < n {
@@ -369,7 +323,7 @@ pub fn build_live_npc_scene<O: world.PluginServices>(
             let name = pe_walk.WalkBodies.name(physics, i).to_owned()
             if physics.body_ref(name) is .Some(bref) {
                 if physics.body_at(bref) is .Some(entry) {
-                    let nb = world_body_to_npc(entry.body)
+                    let nb = world_body_to_npc(entry.body.view())
                     scene.physics.insert(name, nb, entry.pose.translation, entry.pose.rotation)
                     if !entry.pose.enabled {
                         scene.physics.set_enabled(name, false)
@@ -380,7 +334,8 @@ pub fn build_live_npc_scene<O: world.PluginServices>(
     } else {
         // Record only disabled bodies so `scene.pose(id)` matches `Scope.pose(id)` everywhere (e.g. `spots`)!
         for i in 0u64..physics.entries.len() {
-            let entry = physics.entries[i]
+            let row: view std.Cow<world.BodyEntry> = physics.entries[i]
+            let entry: view world.BodyEntry = row.view()
             if !entry.pose.enabled {
                 scene.physics.insert(entry.id, NpcBody.kinematic_sphere(0.1f32), entry.pose.translation, entry.pose.rotation)
                 scene.physics.set_enabled(entry.id, false)
@@ -763,42 +718,9 @@ priv fn w_opt_decision(mut out: std.bytes.Bytes, d_opt: Option<Decision>) {
     }
 }
 
-priv fn collect_active_traces(
-    trace_log: pe_codec.SortedMap<Vec<(u32, Trace)>>,
-    aid: str,
-    undrained: [Trace],
-    generation: u32,
-    tick: u32,
-    depth: u64,
-) -> Vec<Trace> {
-    let all = Vec.new<Trace>()
-    if trace_log.get_view(aid) is .Some(entries) {
-        let idxs = active_trace_indices(entries.view_of(), generation, tick, depth)
-        for ti in 0u64..idxs.len() {
-            all.push(entries[idxs[ti]].1.clone_trace())
-        }
-    }
-    for ti in 0u64..undrained.len() {
-        if undrained[ti].tick <= tick {
-            all.push(undrained[ti].clone_trace())
-        }
-    }
-    if depth == 0u64 {
-        all.clear()
-        return all
-    }
-    if all.len() <= depth { return all }
-    let start = all.len() - depth
-    let out = Vec.with_capacity<Trace>(depth)
-    for ti in start..all.len() { out.push(all[ti].clone_trace()) }
-    out
-}
-
 priv fn write_storage_trailer(
     mut out: std.bytes.Bytes,
     st: NpcStorage,
-    trace_log: pe_codec.SortedMap<Vec<(u32, Trace)>>,
-    depth: u64,
 ) {
     out.push_u32_le(PNAI_MAGIC)
     out.push_u32_le(PNAI_VERSION)
@@ -820,19 +742,8 @@ priv fn write_storage_trailer(
             for pi in 0u64..a.probes.len() { w_probe(mut out, a.probes[pi]) }
             out.push_u32_le(a.pending.len().to_u32())
             for hi in 0u64..a.pending.len() { w_heard(mut out, a.pending[hi]) }
-            if a.history.is_empty() {
-                if trace_log.get_view(aid) is .Some(entries) {
-                    let idxs = active_trace_indices(entries.view_of(), a.generation, st.tick, depth)
-                    out.push_u32_le(idxs.len().to_u32())
-                    for ti in 0u64..idxs.len() { w_trace(mut out, entries[idxs[ti]].1) }
-                } else {
-                    out.push_u32_le(0u32)
-                }
-            } else {
-                let merged = collect_active_traces(trace_log, aid, a.history.view_of(), a.generation, st.tick, depth)
-                out.push_u32_le(merged.len().to_u32())
-                for ti in 0u64..merged.len() { w_trace(mut out, merged[ti]) }
-            }
+            out.push_u32_le(a.history.len().to_u32())
+            for ti in 0u64..a.history.len() { w_trace(mut out, a.history[ti].view()) }
             out.push_u32_le(a.dropped_sounds)
             out.push_u32_le(a.cooldown_until.len().to_u32())
             for ci in 0u64..a.cooldown_until.len() {
@@ -1048,7 +959,7 @@ priv fn read_storage_trailer_inner(bytes: [u8]) -> (NpcStorage, u64) fails { pe_
         let pending = Vec.with_capacity<Heard>(n_pnd)
         for _ in 0u64..n_pnd { pending.push(c.heard(bytes)?) }
         let n_hist = c.u32(bytes)?.to_u64()
-        let history = Vec.with_capacity<Trace>(n_hist)
+        let history = Vec.with_capacity<std.Cow<Trace>>(n_hist)
         for _ in 0u64..n_hist {
             let tt = c.u32(bytes)?; let ag = c.text(bytes)?; let sel = c.text(bytes)?; let rsn = c.opt_text(bytes)?
             let nc = c.u32(bytes)?.to_u64()
@@ -1071,10 +982,10 @@ priv fn read_storage_trailer_inner(bytes: [u8]) -> (NpcStorage, u64) fails { pe_
             let inputs = pe_codec.SortedMap.new<str>()
             for _ in 0u64..ni { let ik = c.text(bytes)?; let iv = c.text(bytes)?; let _ = inputs.insert(ik, iv) }
             let observed = c.observation(bytes)?
-            history.push(Trace {
+            history.push(std.Cow.new(Trace {
                 tick: tt, agent: ag, selected: sel, reason: move rsn,
                 conditions: move conds, rejected: move rej, inputs: move inputs, observed: move observed,
-            })
+            }))
         }
         let dropped_sounds = c.u32(bytes)?
         let n_cd = c.u32(bytes)?.to_u64()
@@ -1280,18 +1191,6 @@ priv fn read_pnx2_trailer(bytes: [u8]) -> (pe_codec.SortedMap<StateTreeInstance>
     (move st_agents, move smart)
 }
 
-priv fn clone_state_tree_agents(m: pe_codec.SortedMap<StateTreeInstance>) -> pe_codec.SortedMap<StateTreeInstance> {
-    if m.is_empty() { return pe_codec.SortedMap.new<StateTreeInstance>() }
-    let ks = Vec.with_capacity<str>(m.len())
-    let vs = Vec.with_capacity<StateTreeInstance>(m.len())
-    for i in 0u64..m.len() {
-        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
-            ks.push(k.to_owned()); vs.push(v.clone_inst())
-        }
-    }
-    pe_codec.SortedMap.from_sorted<StateTreeInstance>(move ks, move vs)
-}
-
 /// Scans the exact byte length of the leading `PNPC` v1 record so we can split `PNPC` + optional `PNAI`.
 priv fn pnpc_prefix_len(bytes: [u8]) -> Option<u64> {
     if bytes.len() < 70u64 { return .None }
@@ -1319,24 +1218,6 @@ priv fn pnpc_prefix_len(bytes: [u8]) -> Option<u64> {
         if c.pos > bytes.len() { return .None }
     }
     .Some(c.pos)
-}
-
-priv fn clone_changes(ch: NpcChanges) -> NpcChanges {
-    let out = NpcChanges.default()
-    for i in 0u64..ch.write.len() { out.write.push(ch.write[i].clone_write()) }
-    for i in 0u64..ch.forget.len() { out.forget.push(ch.forget[i].clone_forget()) }
-    for i in 0u64..ch.share.len() { out.share.push(ch.share[i].clone_share()) }
-    for i in 0u64..ch.sounds.len() { out.sounds.push(ch.sounds[i].clone_sound()) }
-    for i in 0u64..ch.decisions.len() { out.decisions.push(ch.decisions[i].clone_decision()) }
-    for i in 0u64..ch.claims.len() { out.claims.push(ch.claims[i].clone_req()) }
-    for i in 0u64..ch.releases.len() { out.releases.push(ch.releases[i].clone_rel()) }
-    out
-}
-
-priv fn changes_non_empty(ch: NpcChanges) -> bool {
-    !ch.write.is_empty() || !ch.forget.is_empty() || !ch.share.is_empty()
-        || !ch.sounds.is_empty() || !ch.decisions.is_empty()
-        || !ch.claims.is_empty() || !ch.releases.is_empty()
 }
 
 // ============================================================================
@@ -1479,17 +1360,12 @@ pub fn npc_world_methods() -> Vec<world.PluginMethod> {
 impl pe_plugin.PluginState for SimState {
     fn snapshot(s: SimState) -> Vec<u8> {
         let base = pe_plugin.PluginState.snapshot(s.npc)
-        let has_x2 = !s.state_tree_agents.is_empty() || !s.smart_state.is_empty()
+        let has_x2 = !s.state_tree_agents.view().is_empty() || !s.smart_state.view().is_empty()
         if (s.storage is .None) && !has_x2 { return base }
         let out = std.bytes.Bytes.with_capacity(base.len() + 256u64)
         out.push_bytes(base.view_of())
-        if s.storage is .Some(st) {
-            let depth = match s.tables.plan { .Some(p) => p.config.trace_depth, .None => 16u64 }
-            write_storage_trailer(mut out, st, s.tables.trace_log, depth)
-        }
-        if has_x2 {
-            write_pnx2_trailer(mut out, s.state_tree_agents, s.smart_state)
-        }
+        if s.storage is .Some(st) { write_storage_trailer(mut out, st) }
+        if has_x2 { write_pnx2_trailer(mut out, s.state_tree_agents.view(), s.smart_state.view()) }
         let v = out.view_of()
         let vec = Vec.with_capacity<u8>(v.len())
         for i in 0u64..v.len() { vec.push(v[i]) }
@@ -1505,84 +1381,40 @@ impl pe_plugin.PluginState for SimState {
             let next_npc = NpcPluginState.default()
             pe_plugin.PluginState.restore(mut next_npc, bytes[0u64..n])?
             let tail = bytes[n..bytes.len()]
-            let next_st_opt: Option<NpcStorage> = .None
+            let next_storage: Option<NpcStorage> = .None
             let next_st_agents = pe_codec.SortedMap.new<StateTreeInstance>()
             let next_smart = SmartObjectState.empty()
-            let tcur = AiCur { pos: 0u64 }
-            let tmagic = tcur.u32(tail)?
-            if tmagic == PNAI_MAGIC {
-                let (st_val, consumed) = read_storage_trailer(tail)?
-                next_st_opt = .Some(move st_val)
-                if consumed < tail.len() {
-                    let (sta, sm) = read_pnx2_trailer(tail[consumed..tail.len()])?
-                    next_st_agents = move sta
-                    next_smart = move sm
-                }
-            } else if tmagic == PNX2_MAGIC {
-                let (sta, sm) = read_pnx2_trailer(tail)?
-                next_st_agents = move sta
-                next_smart = move sm
-            } else {
+            let start = AiCur { pos: 0u64 }
+            let magic = start.u32(tail)?
+            let read: u64 = 0u64
+            if magic == PNAI_MAGIC {
+                let (stored, consumed) = read_storage_trailer(tail)?
+                next_storage = .Some(move stored)
+                read = consumed
+            } else if magic != PNX2_MAGIC {
                 fail pe_plugin.PluginError.RestoreFailed { reason: "invalid PNAI/PNX2 trailer magic" }
             }
-            s.tables.trace_log.clear()
-            if next_st_opt is .Some(st_val) {
-                st_val.drain_histories_into(mut s.tables.trace_log)
-                s.storage = .Some(move st_val)
-            } else {
-                s.storage = .None
+            if read < tail.len() {
+                let (agents, smart) = read_pnx2_trailer(tail[read..tail.len()])?
+                next_st_agents = move agents
+                next_smart = move smart
             }
+            s.storage = move next_storage
             s.npc = move next_npc
-            s.state_tree_agents = move next_st_agents
-            s.smart_state = move next_smart
+            s.state_tree_agents = std.Cow.new(move next_st_agents)
+            s.smart_state = std.Cow.new(move next_smart)
             s.pending = NpcChanges.default()
-            s.actor_refs.clear()
-            s.body_refs.clear()
-            s.tables.actor_refs.clear()
-            s.tables.body_refs.clear()
         } else {
             pe_plugin.PluginState.restore(mut s.npc, bytes)?
             s.storage = .None
-            s.state_tree_agents = pe_codec.SortedMap.new<StateTreeInstance>()
-            s.smart_state = SmartObjectState.empty()
-            s.tables.trace_log.clear()
+            s.state_tree_agents = std.Cow.new(pe_codec.SortedMap.new<StateTreeInstance>())
+            s.smart_state = std.Cow.new(SmartObjectState.empty())
             s.pending = NpcChanges.default()
-            s.actor_refs.clear()
-            s.body_refs.clear()
-            s.tables.actor_refs.clear()
-            s.tables.body_refs.clear()
         }
     }
 }
 
-impl world.PluginServices for SimState {
-    fn without_tables(s: SimState) -> Option<SimState> {
-        .Some(SimState {
-            npc: s.npc.clone_state()
-            storage: match s.storage { .Some(st) => .Some(st.clone_storage()), .None => .None }
-            pending: clone_changes(s.pending)
-            committed_tick: s.committed_tick
-            tables: NpcWorldTables.empty()
-            world_id: s.world_id.clone()
-            has_levels: s.has_levels
-            actor_refs: Vec.new<Option<world.ActorId>>()
-            body_refs: Vec.new<Option<world.BodyRef>>()
-            state_tree_agents: clone_state_tree_agents(s.state_tree_agents)
-            smart_state: s.smart_state.clone_state()
-        })
-    }
-
-    fn take_tables(mut s: SimState, mut from: SimState) {
-        let rewound_tick: Option<u32> = match (s.storage, from.storage) {
-            (.Some(dst_st), .Some(src_st)) => if dst_st.tick < src_st.tick { .Some(dst_st.tick) } else { .None }
-            _ => .None
-        }
-        std.mem.swap(mut s.tables, mut from.tables)
-        if rewound_tick is .Some(t) {
-            truncate_trace_log_after(mut s.tables.trace_log, t)
-        }
-    }
-}
+impl world.PluginServices for SimState {}
 
 priv fn npc_refused(e: NpcError) -> pe_plugin.PluginError {
     .ValidationFailed { reason: e.message.clone() }
@@ -1718,9 +1550,6 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             base_fog: project.game.environment.fog
             walk_config_json: move nav_json_opt
             water_y: project.game.environment.water_y
-            trace_log: pe_codec.SortedMap.new<Vec<(u32, Trace)>>()
-            actor_refs: Vec.new<Option<world.ActorId>>()
-            body_refs: Vec.new<Option<world.BodyRef>>()
             state_trees: pe_codec.SortedMap.new<StateTree>()
             smart_catalog: SmartObjectCatalog.empty()
         }
@@ -1728,30 +1557,22 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             npc: move npc_state
             storage: move storage_opt
             pending: NpcChanges.default()
-            tables: move tables
+            tables: std.Cow.new(move tables)
             world_id: project.game.id.clone()
             has_levels: false
-            actor_refs: Vec.new<Option<world.ActorId>>()
-            body_refs: Vec.new<Option<world.BodyRef>>()
-            state_tree_agents: pe_codec.SortedMap.new<StateTreeInstance>()
-            smart_state: SmartObjectState.empty()
+            state_tree_agents: std.Cow.new(pe_codec.SortedMap.new<StateTreeInstance>())
+            smart_state: std.Cow.new(SmartObjectState.empty())
         }
     }
 
     fn refresh(
         _p: Sim<O>, mut state: SimState, terrain: world.Terrain, physics: world.Physics, poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
-        state.tables.actor_refs.clear()
-        state.tables.body_refs.clear()
-        for i in 0u64..state.npc.agent_ids.len() {
-            let id = state.npc.agent_ids[i]
-            state.tables.actor_refs.push(poses.ref_of(id))
-            state.tables.body_refs.push(physics.body_ref(id))
-        }
-        if state.tables.walk_mesh is .None && state.tables.walk_config_json is .Some(_) {
-            state.tables.walk_mesh = bake_npc_walk_mesh_from_world(
-                state.tables.walk_config_json, terrain, state.tables.water_y, physics,
-            )
+        let known: view NpcWorldTables = state.tables.view()
+        if known.walk_mesh is .None && known.walk_config_json is .Some(_) {
+            let mesh = bake_npc_walk_mesh_from_world(known.walk_config_json, terrain, known.water_y, physics)
+            let own = state.tables.edit()
+            own[0u64].walk_mesh = move mesh
         }
     }
 
@@ -1764,19 +1585,21 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         state.npc.probe_world_nav(at.tick, physics, poses, others)
 
         // 1b. Deterministic SmartObject lease expiry sweep (zero cost when empty)
-        if !state.smart_state.is_empty() {
-            let _ = smart_expire_leases(state.tables.smart_catalog, mut state.smart_state, at.tick)
+        if !state.smart_state.view().is_empty() {
+            let held = state.smart_state.edit()
+            let _ = smart_expire_leases(state.tables.view().smart_catalog, mut held[0u64], at.tick)
         }
 
         if state.committed_tick == .Some(at.tick) { return }
 
         // 2. Full NPC AI runtime: perception + memory/facts + spot claims + policy + auto-traces
-        let has_trees = !state.tables.state_trees.is_empty() && !state.state_tree_agents.is_empty()
-        if state.tables.plan is .Some(plan) && state.storage.take() is .Some(st) {
+        let known: view NpcWorldTables = state.tables.view()
+        let has_trees = !known.state_trees.is_empty() && !state.state_tree_agents.view().is_empty()
+        if known.plan is .Some(plan) && state.storage.take() is .Some(st) {
             let walk_view = world.PluginServices.current_walk(others)
             let walk_ref: Option<view pe_walk.NavMesh> = match walk_view { .Some(wv) => .Some(wv.keeper.mesh()), .None => .None }
             let scene = build_live_npc_scene(
-                state.world_id, state.has_levels, state.tables, at, terrain, others, physics, poses, true, true,
+                state.world_id, state.has_levels, known, at, terrain, others, physics, poses, true, true,
             )
             let sense_res = try st.sense_world(plan, scene, at.tick, physics, terrain, walk_ref)
             if sense_res is .Err(e) {
@@ -1784,7 +1607,8 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
                 fail npc_refused(e)
             }
             if has_trees {
-                let _ = st.evaluate_state_trees(state.tables.state_trees, mut state.state_tree_agents, scene, plan.config.trace_depth)
+                let bound = state.state_tree_agents.edit()
+                let _ = st.evaluate_state_trees(known.state_trees, mut bound[0u64], scene, plan.config.trace_depth)
             }
             let batch = std.mem.replace(mut state.pending, NpcChanges.default())
             let com_res = try st.commit_world(plan, scene, batch, physics, terrain, walk_ref, true)
@@ -1792,23 +1616,23 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
                 state.storage = .Some(move st)
                 fail npc_refused(e)
             }
-            st.drain_histories_into(mut state.tables.trace_log)
             state.storage = .Some(move st)
         } else if has_trees {
             // Standalone StateTree evaluation even when legacy play.npc config is absent
             let scene = build_live_npc_scene(
-                state.world_id, state.has_levels, state.tables, at, terrain, others, physics, poses, true, true,
+                state.world_id, state.has_levels, known, at, terrain, others, physics, poses, true, true,
             )
-            let tree_keys = state.tables.state_trees.keys_cloned()
+            let bound = state.state_tree_agents.edit()
+            let tree_keys = known.state_trees.keys_cloned()
             for ti in 0u64..tree_keys.len() {
                 let tid = tree_keys[ti]
-                let .Some(tree) = state.tables.state_trees.get_view(tid) else { continue }
+                let .Some(tree) = known.state_trees.get_view(tid) else { continue }
                 let bids = Vec.new<str>()
                 let bobs = Vec.new<Observation>()
                 let btags = Vec.new<Vec<str>>()
                 let binsts = Vec.new<StateTreeInstance>()
-                for ii in 0u64..state.state_tree_agents.len() {
-                    if state.state_tree_agents.key_at(ii) is .Some(ak) && state.state_tree_agents.val_at_view(ii) is .Some(iv) {
+                for ii in 0u64..bound[0u64].len() {
+                    if bound[0u64].key_at(ii) is .Some(ak) && bound[0u64].val_at_view(ii) is .Some(iv) {
                         if iv.tree_id != tid { continue }
                         let aid = ak.to_owned()
                         bids.push(aid.clone())
@@ -1823,7 +1647,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
                     mut binsts.items.slice_mut(0u64, bids.len()), at.tick, false,
                 )
                 for bi in 0u64..bids.len() {
-                    let _ = state.state_tree_agents.insert(bids[bi].clone(), binsts[bi].clone_inst())
+                    let _ = bound[0u64].insert(bids[bi].clone(), binsts[bi].clone_inst())
                 }
             }
         }
@@ -1835,7 +1659,10 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             st.shift(delta)
             state.storage = .Some(move st)
         }
-        state.tables.smart_catalog.shift(delta)
+        if !state.tables.view().smart_catalog.objects.is_empty() {
+            let own = state.tables.edit()
+            own[0u64].smart_catalog.shift(delta)
+        }
     }
 
     fn query(
@@ -1847,12 +1674,12 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         }
         if method == "frame" {
             return match state.storage {
-                .Some(st) => match state.tables.plan {
+                .Some(st) => match state.tables.view().plan {
                     .Some(plan) => {
                         let walk_view = world.PluginServices.current_walk(others)
                         let walk_ref: Option<view pe_walk.NavMesh> = match walk_view { .Some(wv) => .Some(wv.keeper.mesh()), .None => .None }
                         let scene = build_live_npc_scene(
-                            state.world_id, state.has_levels, state.tables, at, terrain, others, physics, poses, true, true,
+                            state.world_id, state.has_levels, state.tables.view(), at, terrain, others, physics, poses, true, true,
                         )
                         st.frame_with_spots_json(plan, scene, walk_ref)
                     }
@@ -1872,10 +1699,8 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             let .Some(ag) = st.agents.get_view(id) else {
                 return if method == "traces" { "[]" } else if method == "facts" { "{}" } else { "null" }
             }
-            let depth = match state.tables.plan { .Some(p) => p.config.trace_depth, .None => 16u64 }
             if method == "agent" {
-                let active = collect_active_traces(state.tables.trace_log, id, ag.history.view_of(), ag.generation, st.tick, depth)
-                return ag.inspect_json_with_traces(active.view_of())
+                return ag.inspect_json()
             }
             if method == "facts" {
                 let out = std.bytes.Bytes.with_capacity(128u64)
@@ -1892,21 +1717,20 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             // traces
             let out = std.bytes.Bytes.with_capacity(256u64)
             out.push_byte(91u8)
-            let active = collect_active_traces(state.tables.trace_log, id, ag.history.view_of(), ag.generation, st.tick, depth)
-            for i in 0u64..active.len() {
+            for i in 0u64..ag.history.len() {
                 if i > 0u64 { out.push_byte(44u8) }
-                push_json_trace(mut out, active[i])
+                push_json_trace(mut out, ag.history[i].view())
             }
             out.push_byte(93u8)
             return std.text.from_utf8_lossy(out.view_of())
         }
         if method == "claims" {
-            let .Some(plan) = state.tables.plan else { return "{}" }
+            let .Some(plan) = state.tables.view().plan else { return "{}" }
             let .Some(st) = state.storage else { return "{}" }
             let walk_view = world.PluginServices.current_walk(others)
             let walk_ref: Option<view pe_walk.NavMesh> = match walk_view { .Some(wv) => .Some(wv.keeper.mesh()), .None => .None }
             let scene = build_live_npc_scene(
-                state.world_id, state.has_levels, state.tables, at, terrain, others, physics, poses, true, true,
+                state.world_id, state.has_levels, state.tables.view(), at, terrain, others, physics, poses, true, true,
             )
             let resolved = st.resolve_spots(plan, scene, walk_ref)
             let out = std.bytes.Bytes.with_capacity(256u64)
@@ -1925,30 +1749,30 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             let qv = match json_get_field(val, "query") { .Some(inner) => inner, .None => val }
             let query = SpotsQuery.from_json(qv) catch { e => fail npc_bad_cmd(e) }
             let scene = build_live_npc_scene(
-                state.world_id, state.has_levels, state.tables, at, terrain, others, physics, poses, true, true,
+                state.world_id, state.has_levels, state.tables.view(), at, terrain, others, physics, poses, true, true,
             )
             let report = score_world_spots(
-                scene, state.tables.plan, state.storage, query, world.PluginServices.current_walk(others), terrain, physics,
+                scene, state.tables.view().plan, state.storage, query, world.PluginServices.current_walk(others), terrain, physics,
             ) catch { e => fail npc_bad_cmd(e) }
             return report.to_json_str()
         }
         if method == "stateTree" {
             let val = parse_json_str(if args_json.trim().is_empty() { "{}" } else { args_json }) catch { e => fail npc_bad_cmd(e) }
             if json_get_field(val, "id") is .Some(.Str { value: aid }) {
-                let .Some(inst) = state.state_tree_agents.get_view(aid) else { return "null" }
-                let .Some(tree) = state.tables.state_trees.get_view(inst.tree_id) else { return "null" }
+                let .Some(inst) = state.state_tree_agents.view().get_view(aid) else { return "null" }
+                let .Some(tree) = state.tables.view().state_trees.get_view(inst.tree_id) else { return "null" }
                 return inst.to_json_str(tree)
             }
             if json_get_field(val, "tree") is .Some(.Str { value: tid }) {
-                let .Some(tree) = state.tables.state_trees.get_view(tid) else { return "null" }
+                let .Some(tree) = state.tables.view().state_trees.get_view(tid) else { return "null" }
                 return tree.describe_json()
             }
             let out = std.bytes.Bytes.with_capacity(256u64)
-            out.push_str("{\"agents\":"); push_json_str_vec(mut out, state.state_tree_agents.keys_cloned().view_of())
+            out.push_str("{\"agents\":"); push_json_str_vec(mut out, state.state_tree_agents.view().keys_cloned().view_of())
             out.push_str(",\"trees\":[")
-            for i in 0u64..state.tables.state_trees.len() {
+            for i in 0u64..state.tables.view().state_trees.len() {
                 if i > 0u64 { out.push_byte(44u8) }
-                if state.tables.state_trees.val_at_view(i) is .Some(tr) { out.push_str(tr.describe_json()) }
+                if state.tables.view().state_trees.val_at_view(i) is .Some(tr) { out.push_str(tr.describe_json()) }
             }
             out.push_str("]}")
             return std.text.from_utf8_lossy(out.view_of())
@@ -1956,7 +1780,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         if method == "smartObjects" {
             let trimmed = args_json.trim()
             if trimmed.is_empty() || trimmed == "{}" {
-                return smart_catalog_summary_json(state.tables.smart_catalog, state.smart_state)
+                return smart_catalog_summary_json(state.tables.view().smart_catalog, state.smart_state.view())
             }
             let val = parse_json_str(trimmed) catch { e => fail npc_bad_cmd(e) }
             let limit: u64 = match json_get_field(val, "limit") {
@@ -1964,7 +1788,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
                 .None => 8u64
             }
             let query = SmartSlotQuery.from_json(val) catch { e => fail npc_bad_cmd(e) }
-            let matches = smart_find_slots(state.tables.smart_catalog, state.smart_state, query, at.tick, limit)
+            let matches = smart_find_slots(state.tables.view().smart_catalog, state.smart_state.view(), query, at.tick, limit)
             let out = std.bytes.Bytes.with_capacity(512u64)
             out.push_str("{\"best\":")
             if !matches.is_empty() { push_json_smart_match(mut out, matches[0u64]) } else { out.push_str("null") }
@@ -1989,7 +1813,8 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             let tree = StateTree.from_json(val) catch { e => fail npc_bad_cmd(e) }
             let desc = tree.describe_json()
             let tid = tree.id.clone()
-            let _ = state.tables.state_trees.insert(tid, move tree)
+            let own = state.tables.edit()
+            let _ = own[0u64].state_trees.insert(tid, move tree)
             return desc
         }
         if method == "stateTreeBind" {
@@ -1999,10 +1824,11 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             let .Some(.Str { value: tid }) = json_get_field(val, "tree") else {
                 fail pe_plugin.PluginError.InvalidCommand { reason: "npc.stateTreeBind requires string tree" }
             }
-            if !state.tables.state_trees.contains(tid) {
+            if !state.tables.view().state_trees.contains(tid) {
                 fail pe_plugin.PluginError.InvalidCommand { reason: "npc.stateTreeBind: unknown stateTree '${tid}'" }
             }
-            let _ = state.state_tree_agents.insert(aid.clone(), StateTreeInstance.new(tid))
+            let bound = state.state_tree_agents.edit()
+            let _ = bound[0u64].insert(aid.clone(), StateTreeInstance.new(tid))
             let out = std.bytes.Bytes.with_capacity(96u64)
             out.push_str("{\"agent\":"); push_json_str(mut out, aid)
             out.push_str(",\"bound\":true,\"tree\":"); push_json_str(mut out, tid)
@@ -2016,18 +1842,22 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             let .Some(.Str { value: ev }) = json_get_field(val, "event") else {
                 fail pe_plugin.PluginError.InvalidCommand { reason: "npc.stateTreeEvent requires string event" }
             }
-            let .Some(inst) = state.state_tree_agents.remove(aid) else {
+            if !state.state_tree_agents.view().contains(aid) {
                 fail pe_plugin.PluginError.InvalidCommand { reason: "npc.stateTreeEvent: agent '${aid}' is not bound to a stateTree" }
             }
-            inst.post_event(ev)
-            let _ = state.state_tree_agents.insert(aid, move inst)
+            let bound = state.state_tree_agents.edit()
+            if bound[0u64].remove(aid) is .Some(inst) {
+                inst.post_event(ev)
+                let _ = bound[0u64].insert(aid, move inst)
+            }
             return "{\"queued\":true}"
         }
         if method == "smartObjectRegister" {
             let obj = SmartObjectDef.from_json(val) catch { e => fail npc_bad_cmd(e) }
             let oid = obj.id.clone()
             let nslots = obj.slots.len()
-            state.tables.smart_catalog.register(move obj) catch { e => fail npc_bad_cmd(e) }
+            let own = state.tables.edit()
+            own[0u64].smart_catalog.register(move obj) catch { e => fail npc_bad_cmd(e) }
             let out = std.bytes.Bytes.with_capacity(96u64)
             out.push_str("{\"id\":"); push_json_str(mut out, oid)
             out.push_str(",\"registered\":true,\"slots\":"); out.push_u64(nslots)
@@ -2065,10 +1895,12 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
                 .Some(v) => (json_as_bool(v, "preempt") catch { e => fail npc_bad_cmd(e) })
                 .None => false
             }
+            let known: view NpcWorldTables = state.tables.view()
+            let held = state.smart_state.edit()
             let res = if do_preempt {
-                smart_preempt_slot(state.tables.smart_catalog, mut state.smart_state, aid, oid, sid, prio, tier, team, at.tick, lease_ticks)
+                smart_preempt_slot(known.smart_catalog, mut held[0u64], aid, oid, sid, prio, tier, team, at.tick, lease_ticks)
             } else {
-                smart_claim_slot(state.tables.smart_catalog, mut state.smart_state, aid, oid, sid, prio, tier, team, at.tick, lease_ticks)
+                smart_claim_slot(known.smart_catalog, mut held[0u64], aid, oid, sid, prio, tier, team, at.tick, lease_ticks)
             }
             return res.to_json_str()
         }
@@ -2084,10 +1916,11 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
                 .Some(.Str { value: s }) => .Some(s.clone())
                 _ => .None
             }
-            let res = smart_release_slot(state.tables.smart_catalog, mut state.smart_state, aid, oid, sid, at.tick)
+            let held = state.smart_state.edit()
+            let res = smart_release_slot(state.tables.view().smart_catalog, mut held[0u64], aid, oid, sid, at.tick)
             return res.to_json_str()
         }
-        let .Some(plan) = state.tables.plan else {
+        let .Some(plan) = state.tables.view().plan else {
             fail pe_plugin.PluginError.InvalidCommand { reason: "npc.${method}: NPC AI runtime is not configured in this project" }
         }
         if method == "claimSpot" {
@@ -2126,7 +1959,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             return "{\"queued\":true}"
         }
         if method == "commit" {
-            let batch = clone_changes(state.pending)
+            let batch = state.pending.clone()
             batch.append(val) catch { e => fail npc_bad_cmd(e) }
             let .Some(st) = state.storage.take() else {
                 fail pe_plugin.PluginError.InvalidCommand { reason: "npc.commit: NPC storage unavailable" }
@@ -2134,14 +1967,13 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             let walk_view = world.PluginServices.current_walk(others)
             let walk_ref: Option<view pe_walk.NavMesh> = match walk_view { .Some(wv) => .Some(wv.keeper.mesh()), .None => .None }
             let scene = build_live_npc_scene(
-                state.world_id, state.has_levels, state.tables, at, terrain, others, physics, poses, true, true,
+                state.world_id, state.has_levels, state.tables.view(), at, terrain, others, physics, poses, true, true,
             )
             let res = try st.commit_world(plan, scene, batch, physics, terrain, walk_ref, false)
             if res is .Err(e) {
                 state.storage = .Some(move st)
                 fail npc_bad_cmd(e)
             }
-            st.drain_histories_into(mut state.tables.trace_log)
             state.storage = .Some(move st)
             state.pending = NpcChanges.default()
             state.committed_tick = .Some(at.tick)
@@ -2209,19 +2041,19 @@ pub fn sense_frame<O: world.PluginServices>(
     mut st: SimState, at: world.PluginTick, play: world.Arcade, others: O,
 ) -> Result<str, str> {
     if !st.npc.enabled { return .Ok("") }
-    let .Some(plan) = st.tables.plan else { return .Ok("") }
+    let .Some(plan) = st.tables.view().plan else { return .Ok("") }
     let .Some(stor) = st.storage.take() else { return .Err("Missing NPC state") }
     let walk_view = world.PluginServices.current_walk(others)
     let walk_ref: Option<view pe_walk.NavMesh> = match walk_view { .Some(wv) => .Some(wv.keeper.mesh()), .None => .None }
     let scene = build_live_npc_scene(
-        st.world_id, st.has_levels, st.tables, at, play.terrain, others, play.physics, play.poses, true, true,
+        st.world_id, st.has_levels, st.tables.view(), at, play.terrain, others, play.physics, play.poses, true, true,
     )
     let result = match try stor.sense_world(plan, scene, at.tick, play.physics, play.terrain, walk_ref) {
         .Ok(_) => {
-            if !st.tables.state_trees.is_empty() && !st.state_tree_agents.is_empty() {
-                let _ = stor.evaluate_state_trees(st.tables.state_trees, mut st.state_tree_agents, scene, plan.config.trace_depth)
+            if !st.tables.view().state_trees.is_empty() && !st.state_tree_agents.view().is_empty() {
+                let bound = st.state_tree_agents.edit()
+                let _ = stor.evaluate_state_trees(st.tables.view().state_trees, mut bound[0u64], scene, plan.config.trace_depth)
             }
-            stor.drain_histories_into(mut st.tables.trace_log)
             .Ok(stor.frame_with_spots_json(plan, scene, walk_ref))
         }
         .Err(e) => .Err(e.message)
@@ -2270,7 +2102,7 @@ pub fn npc_headless_commit_and_queries(
     let at = npc_headless_tick(tick, seed, play)
     let others = HeadlessNoServices {}
     let scene = build_live_npc_scene(
-        st.world_id, st.has_levels, st.tables, at, play.terrain, others, play.physics, play.poses,
+        st.world_id, st.has_levels, st.tables.view(), at, play.terrain, others, play.physics, play.poses,
     )
     let trimmed_ch = npc_changes_json.trim()
     let batch = if !trimmed_ch.is_empty() && trimmed_ch != "{}" && trimmed_ch != "null" {
@@ -2280,10 +2112,9 @@ pub fn npc_headless_commit_and_queries(
     } else {
         NpcChanges.default()
     }
-    if st.tables.plan is .Some(plan) {
+    if st.tables.view().plan is .Some(plan) {
         if st.storage.take() is .Some(stor) {
             let cres = try stor.commit(plan, scene, batch)
-            if cres is .Ok(_) { stor.drain_histories_into(mut st.tables.trace_log) }
             st.storage = .Some(move stor)
             if cres is .Err(e) { return .Err(e.message) }
         }
@@ -2307,8 +2138,8 @@ pub fn npc_headless_commit_and_queries(
                     }
                     let report = run_spots_query(
                         scene,
-                        match st.tables.plan { .Some(p) => .Some(p.clone_plan()), .None => .None },
-                        match st.storage { .Some(stor) => .Some(stor.clone_storage()), .None => .None },
+                        match st.tables.view().plan { .Some(p) => .Some(p.clone_plan()), .None => .None },
+                        st.storage.clone(),
                         sq,
                     ) catch {
                         e => return .Err("requests.${qk}: ${e.message}")
@@ -2342,9 +2173,7 @@ pub fn npc_headless_inspect_actor(
     }
     let .Some(stor) = st.storage else { return .None }
     let .Some(ag) = stor.agents.get_view(actor_id) else { return .None }
-    let depth = match st.tables.plan { .Some(p) => p.config.trace_depth, .None => 16u64 }
-    let active = collect_active_traces(st.tables.trace_log, actor_id, ag.history.view_of(), ag.generation, stor.tick, depth)
-    .Some(ag.inspect_json_with_traces(active.view_of()))
+    .Some(ag.inspect_json())
 }
 
 /// Evaluates a live `npc.spots(run=...)` scored spatial query against a committed run without advancing it.
@@ -2367,12 +2196,12 @@ pub fn npc_headless_live_spots(
     let at = npc_headless_tick(tick, seed, play)
     let others = HeadlessNoServices {}
     let scene = build_live_npc_scene(
-        st.world_id, st.has_levels, st.tables, at, play.terrain, others, play.physics, play.poses,
+        st.world_id, st.has_levels, st.tables.view(), at, play.terrain, others, play.physics, play.poses,
     )
     let report = run_spots_query(
         scene,
-        match st.tables.plan { .Some(p) => .Some(p.clone_plan()), .None => .None },
-        match st.storage { .Some(stor) => .Some(stor.clone_storage()), .None => .None },
+        match st.tables.view().plan { .Some(p) => .Some(p.clone_plan()), .None => .None },
+        st.storage.clone(),
         query,
     ) catch { e => return .Err(e.message) }
     let rep_json = report.to_json_str()

@@ -92,8 +92,11 @@ pub struct WalkView { pub keeper: view pe_walk.MeshKeeper }
 
 /// A loan into a plugin slot may be returned by a service for the duration
 /// of a query. Destructuring a slot by value only provides a local binding.
-pub fn plugin_view<S>(slot: Option<S>) -> Option<view S> {
-    match slot { .Some(state) => .Some(state), .None => .None }
+pub fn plugin_view<S>(slot: Option<std.Cow<S>>) -> Option<view S> {
+    let .Some(shared) = slot else { return .None }
+    let kept: view std.Cow<S> = shared
+    let state: view S = kept.view()
+    .Some(state)
 }
 
 /// What the plugins of a game tell each other. The state of a plugin answers for itself, and one that
@@ -158,13 +161,6 @@ pub trait PluginServices {
     /// same list was filled the last time. If its `version` is still right, nothing but `changed` and
     /// `still` is touched. False while the model is whole, and then the list stays as it is.
     fn pieces_into(_s: Self, _entity: str, _alpha: f32, mut _out: ShownPieces) -> bool { false }
-
-    /// **Tables.** Some of a state never changes in a game, such as the pieces of its models, and is not
-    /// in its bytes. If that is much, the state keeps it in one field and answers here with a copy that
-    /// lacks it. Otherwise all of it is copied in every tick.
-    fn without_tables(_s: Self) -> Option<Self> { .None }
-    /// Swaps the tables with those of `from`, another copy of the same state. One of the two has none.
-    fn take_tables(mut _s: Self, mut _from: Self) {}
 }
 
 /// What a script can ask of a plugin or tell it to do
@@ -291,28 +287,6 @@ pub trait WorldPlugin<S, O> {
 
 /// All plugins of a build with their states. The build writes the implementation.
 pub trait PluginSet {
-    /// A set with direct access to the world must call editing_actor before
-    /// writing SDK rows and changing_layout before reordering them. External
-    /// sets keep a full rollback copy unless they opt into this contract.
-    /// Opting in also treats the level's timelines and animated catalog as
-    /// immutable. Only level changes outside the staged tick replace them.
-    fn tracks_actor_writes(_s: Self) -> bool { false }
-
-    /// During a staged tick, use Physics methods to edit definitions and
-    /// membership. Sets or compiled modules that access body definitions
-    /// directly retain the independent full rollback table by default.
-    fn tracks_body_writes(_s: Self) -> bool { false }
-    /// Allow sparse publication only for material edits routed through the
-    /// runtime API. Direct writes and removals need independent full maps.
-    fn tracks_material_writes(_s: Self) -> bool { false }
-    /// Opt in only if mesh acceleration data is immutable once built.
-    /// Replace geometry through the physics API so a new tree accompanies it.
-    /// Other plugins retain full trees, even if they track SDK actor edits.
-    fn tracks_mesh_trees(_s: Self) -> bool { false }
-
-    /// Can lend an immutable, non-streamed WalkGround for a linked tick.
-    /// A custom plugin set may replace the ground and must opt in explicitly.
-    fn retains_fixed_walk(_s: Self) -> bool { false }
     /// The set with the states that this game starts with, or everything that keeps it from
     /// starting. `like` only says which set is meant. Its states count for nothing.
     fn start(like: Self, project: Project, seed: u32, terrain: Terrain) -> Result<Self, Vec<Issue>>
@@ -329,35 +303,14 @@ pub trait PluginSet {
         Self.walk_level(s, project, terrain, water_y, physics)
     }
 
-    /// A copy that shares nothing with this one
+    /// A copy whose changes nobody else sees. One is made in every tick, to go back to if the tick
+    /// fails, and one more for every tick that is calculated ahead. A plugin therefore keeps what is
+    /// large in `std.Cow`: the copies share it until one of them changes it.
     fn duplicate(s: Self) -> Self
-
-    /// A copy for one tick, or for going back, without the tables that its plugins name. None of its
-    /// hooks may run before it has got them from the set that it was made of.
-    fn copy_without_tables(s: Self) -> Self { Self.duplicate(s) }
 
     /// A temporary replacement while the actual set is owned by a script call.
     /// No hook or query runs on it. A stock player can leave it empty.
-    fn placeholder(s: Self) -> Self { Self.copy_without_tables(s) }
-
-    /// Immutable tables can be lent to a restored checkpoint. A set with
-    /// mutable tables (e.g. navigation repairs) must retain those in its copy.
-    fn copy_for_checkpoint(s: Self) -> Self { Self.copy_without_tables(s) }
-
-    /// Called only on the private linked worker before consecutive steps.
-    /// A plugin may track private table mutations until copy_for_next.
-    fn begin_shadow_tables(mut _s: Self) {}
-
-    /// This receipt is usable only after acceptance by its exact predecessor.
-    /// A set that did not track changes must keep a complete checkpoint.
-    fn copy_for_next(s: Self) -> Self { Self.copy_for_checkpoint(s) }
-
-    /// Check a forward receipt before moving any of the owner's rows.
-    /// Ordinary checkpoints retain all mutable tables and require no check.
-    fn shadow_tables_fit(_s: Self, _owner: Self) -> bool { true }
-
-    /// `take_tables` of every plugin
-    fn move_tables(mut _s: Self, mut _from: Self) {}
+    fn placeholder(s: Self) -> Self { Self.duplicate(s) }
 
     /// Whether a plugin of the set has water. It takes the place of the ground's.
     fn has_own_water(_s: Self) -> bool { false }
@@ -379,7 +332,6 @@ pub trait PluginSet {
     fn scene_route(mut s: Self, method: str, query: std.json.Value, at: PluginTick, mut a: Arcade) -> Result<str, str> {
         Self.query(s, "navigation", method, std.json.encode(query), at, a.terrain, a.physics, a.poses)
     }
-
 
     /// A level's mesh includes bounded water fields supplied by linked plugins.
     fn walk_level(_s: Self, project: Project, terrain: Terrain, water_y: f32, physics: Physics) -> Result<WalkGround, str> {
@@ -520,25 +472,6 @@ pub fn start_plugin<S, O, W: WorldPlugin<S, O>>(
     }
 }
 
-/// The state of one plugin for `copy_without_tables`
-pub fn state_without_tables<S: PluginServices + std.Clone>(state: Option<S>) -> Option<S> {
-    let .Some(own) = state else { return .None }
-    let light = PluginServices.without_tables(own)
-    if light is .Some(_) { light } else { .Some(own.clone()) }
-}
-
-/// The tables of one plugin for `move_tables`
-pub fn hand_tables<S: PluginServices + std.Storable>(mut to: Option<S>, mut from: Option<S>) {
-    let .Some(taken) = std.mem.replace(mut to, Option<S>.None) else { return }
-    let own = move taken
-    if std.mem.replace(mut from, Option<S>.None) is .Some(given) {
-        let other = move given
-        PluginServices.take_tables(mut own, mut other)
-        from = .Some(move other)
-    }
-    to = .Some(move own)
-}
-
 /// The entry of one plugin in `PluginSet.methods`
 pub fn methods_of<S, O, W: WorldPlugin<S, O>>(plugin: W) -> PluginMethods {
     PluginMethods {
@@ -583,6 +516,68 @@ pub fn refresh_linked<S, O, W: WorldPlugin<S, O>>(
     }
 }
 
+// A set keeps each state in `std.Cow`, so that a copy of the set shares all of them. What follows runs
+// a plugin on such a slot. The state is copied first if another set still has it. The bodies stay out
+// of line: a set has one arm for each of its plugins, and a browser thread has a small stack.
+
+@inline(never)
+pub fn start_shared<S: std.Storable + std.Portable + std.Shareable, O, W: WorldPlugin<S, O>>(
+    plugin: W, project: Project, seed: u32, terrain: Terrain, mut issues: Vec<Issue>,
+) -> Option<std.Cow<S>> { share_plugin(start_plugin<S, O, W>(plugin, project, seed, terrain, mut issues)) }
+
+pub fn share_plugin<S: std.Storable + std.Portable + std.Shareable>(move state: Option<S>) -> Option<std.Cow<S>> {
+    match move state { .Some(own) => .Some(std.Cow.new(move own)), .None => .None }
+}
+
+@inline(never)
+pub fn run_shared<S: std.Clone + std.Storable + std.Portable + std.Shareable, O, W: WorldPlugin<S, O>>(
+    plugin: W, mut slot: std.Cow<S>, phase: pe_plugin.SimPhase, at: PluginTick, terrain: Terrain, others: O,
+    mut physics: Physics, mut poses: Poses,
+) -> Result<(), str> {
+    let own = slot.edit()
+    run_plugin(plugin, mut own[0u64], phase, at, terrain, others, mut physics, mut poses)
+}
+
+@inline(never)
+pub fn refresh_shared<S: std.Clone + std.Storable + std.Portable + std.Shareable, O, W: WorldPlugin<S, O>>(
+    plugin: W, mut slot: std.Cow<S>, terrain: Terrain, physics: Physics, poses: Poses, others: O,
+) -> Result<(), str> {
+    let own = slot.edit()
+    refresh_linked(plugin, mut own[0u64], terrain, physics, poses, others)
+}
+
+@inline(never)
+pub fn tell_shared<S: std.Clone + std.Storable + std.Portable + std.Shareable, O, W: WorldPlugin<S, O>>(
+    plugin: W, mut slot: std.Cow<S>, method: str, args_json: str, at: PluginTick, terrain: Terrain, others: O,
+    mut physics: Physics, mut poses: Poses,
+) -> Result<str, str> {
+    let own = slot.edit()
+    tell_plugin(plugin, mut own[0u64], method, args_json, at, terrain, others, mut physics, mut poses)
+}
+
+@inline(never)
+pub fn shift_shared<S: std.Clone + std.Storable + std.Portable + std.Shareable, O, W: WorldPlugin<S, O>>(
+    plugin: W, name: str, mut slot: std.Cow<S>, delta: [f32; 3],
+) -> Result<(), str> {
+    let own = slot.edit()
+    match try WorldPlugin.shift_frame(plugin, mut own[0u64], delta) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("shift ${name}: ${e}")
+    }
+}
+
+/// The state that the bytes of a saved game hold, for a plugin that already runs
+@inline(never)
+pub fn restore_shared<S: pe_plugin.PluginState + std.Clone + std.Storable + std.Portable + std.Shareable>(
+    name: str, mut slot: std.Cow<S>, bytes: [u8],
+) -> Result<(), str> {
+    let own = slot.edit()
+    match try pe_plugin.PluginState.restore(mut own[0u64], bytes) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("restore ${name}: ${e}")
+    }
+}
+
 /// Why a call failed. One that asks with a command, or the other way round, is told so (`main`). It is
 /// looked up only now, since a script may ask thousands of times in a tick.
 priv fn why_no_answer<S, O, W: WorldPlugin<S, O>>(plugin: W, method: str, command: bool, why: str) -> str {
@@ -616,6 +611,23 @@ pub fn ask_plugin_rows<S, O, W: WorldPlugin<S, O>>(
         .Ok(rows) => .Ok(move rows)
         .Err(e) => .Err(why_no_answer<S, O, W>(plugin, method, false, "${e}"))
     }
+}
+
+/// The same for a state that lies shared in its slot
+pub fn ask_shared<S, O, W: WorldPlugin<S, O>>(
+    plugin: W, shared: std.Cow<S>, method: str, args_json: str, at: PluginTick, terrain: Terrain, others: O,
+    physics: Physics, poses: Poses,
+) -> Result<str, str> {
+    let state: view S = shared.view()
+    ask_plugin<S, O, W>(plugin, state, method, args_json, at, terrain, others, physics, poses)
+}
+
+pub fn ask_shared_rows<S, O, W: WorldPlugin<S, O>>(
+    plugin: W, shared: std.Cow<S>, method: str, args_json: str, at: PluginTick, terrain: Terrain, others: O,
+    physics: Physics, poses: Poses,
+) -> Result<PluginRows, str> {
+    let state: view S = shared.view()
+    ask_plugin_rows<S, O, W>(plugin, state, method, args_json, at, terrain, others, physics, poses)
 }
 
 /// The same for what a script asks a plugin to do. Its state is out of the set, as in `run_plugin`.
@@ -656,9 +668,6 @@ pub struct NoPlugins { walk: WalkGround = WalkGround.none() }
 impl PluginServices for NoPlugins {}
 
 impl PluginSet for NoPlugins {
-    fn tracks_actor_writes(_s: NoPlugins) -> bool { true }
-    fn tracks_body_writes(_s: NoPlugins) -> bool { true }
-    fn tracks_material_writes(_s: NoPlugins) -> bool { true }
     fn start(_like: NoPlugins, project: Project, _seed: u32, _terrain: Terrain) -> Result<NoPlugins, Vec<Issue>> {
         let issues = Vec.new<Issue>()
         let _ = PluginRoll.new().order(project, mut issues)

@@ -249,7 +249,7 @@ priv fn fmt_agent_report_json(ag: pe_walk.NavAgent, actor: str) -> str {
     if ag.goal.budget is .Some(limit) && ag.spending is .Some(sp) {
         b.push_str(",\"search\":{\"budget\":${limit},\"spent\":${sp.spent},\"retryIn\":${sp.wait}}")
     }
-    if ag.route is .Some(rt) && ag.goal.partial && rt.to != ag.goal.to {
+    if ag.route is .Some(rt) && ag.goal.partial && rt.view().to != ag.goal.to {
         b.push_str(",\"partial\":true")
     }
     let s = ag.steer
@@ -269,7 +269,7 @@ pub fn fmt_agents_summary_json(agents: pe_walk.NavAgents) -> str {
     for i in 0u64..agents.followers.len() {
         if i > 0u64 { b.push_byte(44u8) }
         if agents.followers.key_at(i) is .Some(fid) && agents.followers.val_at_view(i) is .Some(ag) {
-            let vis_s = match ag.search { .Some(sr) => "${sr.len()}", .None => "null" }
+            let vis_s = match ag.search { .Some(sr) => "${sr.view().len()}", .None => "null" }
             b.push_str("{\"id\":${std.json.Value.encode(std.json.Value.Str { value: fid.to_owned() })},\"status\":${std.json.Value.encode(std.json.Value.Str { value: ag.track.status.clone() })},\"target\":${nav_fmt_pt_json(ag.goal.to)},\"index\":${ag.track.index},\"visited\":${vis_s}}")
         }
     }
@@ -289,22 +289,23 @@ pub fn fmt_follower_details_json(
     let b = std.bytes.Bytes.with_capacity(raw.len() + 256u64)
     if raw.len() > 0u64 { b.push_bytes(raw[0u64..(raw.len() - 1u64)]) } else { b.push_byte(123u8) }
     b.push_str(",\"ticket\":")
-    match ag.route { .Some(rt) => b.push_str(fmt_ticket_json(rt)), .None => b.push_str("null") }
+    match ag.route { .Some(rt) => b.push_str(fmt_ticket_json(rt.view())), .None => b.push_str("null") }
     b.push_str(",\"visited\":")
-    match ag.search { .Some(sr) => b.push_u64(sr.len()), .None => b.push_str("null") }
+    match ag.search { .Some(sr) => b.push_u64(sr.view().len()), .None => b.push_str("null") }
     b.push_str(",\"blockers\":")
     match ag.search {
         .Some(sr) => {
             b.push_byte(91u8)
-            for bi in 0u64..sr.blockers.len() {
+            for bi in 0u64..sr.view().blockers.len() {
                 if bi > 0u64 { b.push_byte(44u8) }
-                b.push_str(fmt_block_json(sr.blockers[bi]))
+                b.push_str(fmt_block_json(sr.view().blockers[bi]))
             }
             b.push_byte(93u8)
         }
         .None => b.push_str("null")
     }
-    if ag.route is .Some(rt) && rt.mesh_revision == mesh.revision {
+    if ag.route is .Some(shared) && shared.view().mesh_revision == mesh.revision {
+        let rt = shared.view()
         if (try mesh.layer_view(ag.goal.profile)) is .Ok(layer) {
             let valid_cells = true
             for ci in 0u64..rt.cells.len() {
@@ -760,11 +761,12 @@ priv fn fmt_inspect_links_json(
     for i in 0u64..mesh.config.links.len() {
         if i > 0u64 { b.push_byte(44u8) }
         let l = mesh.config.links[i]
-        let (cells_s, blocked_opt): (str, Option<pe_walk.Block>) = match layer.links[i] {
-            .Failed { reason } => (
-                "null",
-                .Some(pe_walk.Block.new(reason, .None, .Some(l.id.clone()))),
-            )
+        let link: view pe_walk.LinkResolution = layer.links.at(i)
+        let (cells_s, blocked_opt): (str, Option<pe_walk.Block>) = match link {
+            .Failed { reason } => {
+                let why = pe_walk.Block.new(reason.clone(), .None, .Some(l.id.clone()))
+                ("null", .Some(move why))
+            }
             .Resolved { pair } => {
                 let cs = "[${pair[0u64]},${pair[1u64]}]"
                 let tcells = Vec.with_capacity<u32>(2u64)
@@ -931,7 +933,7 @@ pub fn nav_inspect_response_json(
             b.push_str(",\"total\":${total},\"offset\":${offset},\"next\":${next_s},\"rows\":[")
             for i in offset..end {
                 if i > offset { b.push_byte(44u8) }
-                let sp = layer.spans[i]
+                let sp = layer.spans.at(i)
                 if sp.dead() {
                     b.push_str("{\"id\":${i},\"removed\":true}")
                     continue
@@ -994,14 +996,14 @@ pub fn nav_inspect_response_json(
             b.push_str(",\"total\":${total},\"offset\":${offset},\"next\":${next_s},\"rows\":[")
             for i in offset..end {
                 if i > offset { b.push_byte(44u8) }
-                let gl = layer.hops[i]
+                let gl = layer.hops.at(i)
                 let slot = mesh.config.links.len() + i
                 let is_spare = layer.spare_hops.has(i)
                 if is_spare || slot >= layer.links.len() {
                     b.push_str("{\"id\":${std.json.Value.encode(std.json.Value.Str { value: gl.id.clone() })},\"removed\":true}")
                     continue
                 }
-                match layer.links[slot] {
+                match layer.links.at(slot) {
                     .Resolved { pair } => {
                         let tcells = Vec.with_capacity<u32>(2u64)
                         tcells.push(pair[0u64]); tcells.push(pair[1u64])
@@ -1020,7 +1022,7 @@ pub fn nav_inspect_response_json(
                             e => fail nav_refused(e)
                         }
                         let cost_s = "null"
-                        let src_edges = layer.spans[pair[0u64].to_u64()].edges
+                        let src_edges = layer.spans.at(pair[0u64].to_u64()).edges
                         for ei in 0u64..src_edges.len() {
                             if src_edges[ei].link == .Some(slot.to_u16()) {
                                 cost_s = fmt_f32_canon(src_edges[ei].cost.to_f32() / 1000.0f32)
@@ -1138,7 +1140,7 @@ priv fn route_via(mesh: pe_walk.NavMesh, ticket: pe_walk.Ticket) -> str fails { 
     for i in 0u64..ticket.links.len() {
         let step = ticket.links[i]
         let link = layer.link_at(mesh.config, step.link_id)
-        let backward = match layer.links[step.link_id.to_u64()] {
+        let backward = match layer.links.at(step.link_id.to_u64()) {
             .Resolved { pair } => pair[0u64] != ticket.cells[step.index]
             .Failed { .. } => false
         }

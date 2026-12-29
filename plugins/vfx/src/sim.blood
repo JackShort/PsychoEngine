@@ -30,51 +30,18 @@ pub fn EntityTransform.identity() -> EntityTransform {
     }
 }
 
-/// Saved original compiled tables captured lazily only if `reconfigure_plan` replaces the plan.
-priv struct VfxInitialPlanTables {
-    pub plan: Plan
-    pub previous_plan: Option<Plan>
-    pub presentation_code: Vec<u8>
-    pub surfaces_table: Vec<u8>
-    pub bank: GraphicsBank
-    pub emitter_names: Vec<str>
-    pub param_slots: pe_codec.SortedMap<u32>
-    pub config_hash: [u8; 32]
-}
-
-priv fn VfxInitialPlanTables.duplicate(t: VfxInitialPlanTables) -> VfxInitialPlanTables {
-    let en = Vec.with_capacity<str>(t.emitter_names.len())
-    for i in 0u64..t.emitter_names.len() { en.push(t.emitter_names[i].clone()) }
-    let ps = pe_codec.SortedMap.with_capacity<u32>(t.param_slots.len())
-    for i in 0u64..t.param_slots.len() {
-        if t.param_slots.key_at(i) is .Some(k) && t.param_slots.val_at_view(i) is .Some(v) {
-            let _ = ps.insert(k.to_owned(), v)
-        }
-    }
-    VfxInitialPlanTables {
-        plan: t.plan.duplicate()
-        previous_plan: match t.previous_plan { .Some(p) => .Some(p.duplicate()), .None => .None }
-        presentation_code: t.presentation_code.clone()
-        surfaces_table: t.surfaces_table.clone()
-        bank: t.bank.duplicate()
-        emitter_names: move en
-        param_slots: move ps
-        config_hash: t.config_hash
-    }
-}
-
 /// Deterministic native runtime state for `pe-vfx`.
 pub struct VfxState {
     pub tick: u32
     pub world_seed: u32
     pub config_hash: [u8; 32]
     pub budgets: VfxBudgets
-    pub plan: Plan
-    pub previous_plan: Option<Plan>
-    pub presentation_code: Vec<u8>
-    pub surfaces_table: Vec<u8>
-    pub bank: GraphicsBank
-    pub emitter_names: Vec<str>
+    pub plan: std.Cow<Plan>
+    pub previous_plan: Option<std.Cow<Plan>>
+    pub presentation_code: std.Cow<Vec<u8>>
+    pub surfaces_table: std.Cow<Vec<u8>>
+    pub bank: std.Cow<GraphicsBank>
+    pub emitter_names: std.Cow<Vec<str>>
     pub param_slots: pe_codec.SortedMap<u32>
     pub entity_keys: pe_codec.SortedMap<str>
     pub entity_transforms: pe_codec.SortedMap<EntityTransform>
@@ -82,25 +49,16 @@ pub struct VfxState {
     pub world_anchor: VfxWorldAnchor
     pub prior_lamps: Vec<PriorLamp>
     pub active_lights: Vec<pe_plugin.PluginLight>
-    pub packed_rows: Vec<[u32; 16]>
-    pub packed_extras: Vec<[u32; 4]>
-    pub packed_veils: Vec<[f32; 24]>
-    pub packed_display: Vec<[[f32; 4]; 17]>
-
-    // --- Transient table-sharing flags for `without_tables` / `take_tables` (not serialized) ---
-    pub tables_omitted: bool = false
-    pub plan_tables_omitted: bool = false
-    pub plan_dirty: bool = false
-    pub derived_omitted: bool = false
-    pub derived_epoch: u64 = 0u64
-    pub tracking_entity_keys: bool = false
-    pub added_entity_keys: Vec<str> = Vec.new<str>()
-    pub entity_key_u32: Vec<(u32, str)> = Vec.new<(u32, str)>()
-    pub added_entity_u32: Vec<u32> = Vec.new<u32>()
+    pub packed_rows: std.Cow<Vec<[u32; 16]>>
+    pub packed_extras: std.Cow<Vec<[u32; 4]>>
+    pub packed_veils: std.Cow<Vec<[f32; 24]>>
+    pub packed_display: std.Cow<Vec<[[f32; 4]; 17]>>
+    /// The entities by their key, sorted, so that nobody has to write a number as text to find one
+    pub entity_key_u32: std.Cow<Vec<(u32, str)>>
+    /// How many bodies and actors there were when the entities were looked through last
     pub last_physics_count: u64 = 0u64
     pub last_poses_count: u64 = 0u64
     pub entity_index_synced: bool = false
-    priv initial_plan_tables: Option<VfxInitialPlanTables> = .None
 }
 
 /// Binary searches a sorted `(u32, str)` entity key table for key existence (zero allocations).
@@ -148,310 +106,18 @@ pub fn insert_entity_key_u32(mut entries: Vec<(u32, str)>, key: u32, move id: st
     true
 }
 
-/// Removes `key` from a sorted `(u32, str)` table if present.
-pub fn remove_entity_key_u32(mut entries: Vec<(u32, str)>, key: u32) {
-    let lo: u64 = 0u64
-    let hi: u64 = entries.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
-        let mk = entries[mid].0
-        if mk == key {
-            let n = entries.len()
-            let i = mid
-            while i + 1u64 < n {
-                entries.swap(i, i + 1u64)
-                i += 1u64
-            }
-            entries.truncate(n - 1u64)
-            return
-        }
-        if mk < key { lo = mid + 1u64 } else { hi = mid }
-    }
+/// Adds an entity that is not there yet.
+fn VfxState.learn_entity(mut s: VfxState, key: u32, move id: str) {
+    let _ = s.entity_keys.insert("${key}", id.clone())
+    let table = s.entity_key_u32.edit()
+    let _ = insert_entity_key_u32(mut table[0u64], key, move id)
 }
 
 pub fn VfxState.effective_slots(s: VfxState) -> u64 {
-    let a = s.plan.total_slots()
+    let a = s.plan.view().total_slots()
     let b = s.budgets.max_slots
     let m = if a > b { a } else { b }
     if m > 1u32 { m.to_u64() } else { 1u64 }
-}
-
-/// Deep independent copy of `VfxState` for deterministic world checkpoints, `fork`, and `seek`.
-/// Preserves table-omission markers when duplicating a table-stripped checkpoint.
-pub fn VfxState.duplicate(s: VfxState) -> VfxState {
-    let en = if s.plan_tables_omitted || s.emitter_names.is_empty() {
-        Vec.new<str>()
-    } else {
-        let out = Vec.with_capacity<str>(s.emitter_names.len())
-        for i in 0u64..s.emitter_names.len() { out.push(s.emitter_names[i].clone()) }
-        out
-    }
-    let ps = if s.plan_tables_omitted || s.param_slots.is_empty() {
-        pe_codec.SortedMap.new<u32>()
-    } else {
-        let out = pe_codec.SortedMap.with_capacity<u32>(s.param_slots.len())
-        for i in 0u64..s.param_slots.len() {
-            if s.param_slots.key_at(i) is .Some(k) && s.param_slots.val_at_view(i) is .Some(v) {
-                let _ = out.insert(k.to_owned(), v)
-            }
-        }
-        out
-    }
-    let ek = if s.tables_omitted || s.entity_keys.is_empty() {
-        pe_codec.SortedMap.new<str>()
-    } else {
-        let out = pe_codec.SortedMap.with_capacity<str>(s.entity_keys.len())
-        for i in 0u64..s.entity_keys.len() {
-            if s.entity_keys.key_at(i) is .Some(k) && s.entity_keys.val_at_view(i) is .Some(v) {
-                let _ = out.insert(k.to_owned(), v.to_owned())
-            }
-        }
-        out
-    }
-    let et = if s.tables_omitted || s.entity_transforms.is_empty() {
-        pe_codec.SortedMap.new<EntityTransform>()
-    } else {
-        let out = pe_codec.SortedMap.with_capacity<EntityTransform>(s.entity_transforms.len())
-        for i in 0u64..s.entity_transforms.len() {
-            if s.entity_transforms.key_at(i) is .Some(k) && s.entity_transforms.val_at_view(i) is .Some(v) {
-                let _ = out.insert(k.to_owned(), EntityTransform {
-                    translation: v.translation
-                    rotation: v.rotation
-                    scale: v.scale
-                })
-            }
-        }
-        out
-    }
-    let ek_u32 = if s.tables_omitted || s.entity_key_u32.is_empty() {
-        Vec.new<(u32, str)>()
-    } else {
-        let out = Vec.with_capacity<(u32, str)>(s.entity_key_u32.len())
-        for i in 0u64..s.entity_key_u32.len() {
-            out.push((s.entity_key_u32[i].0, s.entity_key_u32[i].1.clone()))
-        }
-        out
-    }
-    VfxState {
-        tick: s.tick
-        world_seed: s.world_seed
-        config_hash: s.config_hash
-        budgets: s.budgets
-        plan: if s.plan_tables_omitted { Plan.empty_placeholder() } else { s.plan.duplicate() }
-        previous_plan: if s.plan_tables_omitted { .None } else { match s.previous_plan { .Some(p) => .Some(p.duplicate()), .None => .None } }
-        presentation_code: if s.plan_tables_omitted || s.presentation_code.is_empty() { Vec.new<u8>() } else { s.presentation_code.clone() }
-        surfaces_table: if s.plan_tables_omitted || s.surfaces_table.is_empty() { Vec.new<u8>() } else { s.surfaces_table.clone() }
-        bank: if s.plan_tables_omitted { GraphicsBank.default() } else { s.bank.duplicate() }
-        emitter_names: move en
-        param_slots: move ps
-        entity_keys: move ek
-        entity_transforms: move et
-        runtime: s.runtime.duplicate()
-        world_anchor: VfxWorldAnchor {
-            frame: s.world_anchor.frame
-            primary_instance: s.world_anchor.primary_instance
-            primary_particle: s.world_anchor.primary_particle
-            primary_light: s.world_anchor.primary_light
-            live_instances: s.world_anchor.live_instances
-            live_particles: s.world_anchor.live_particles
-        }
-        prior_lamps: if s.prior_lamps.is_empty() { Vec.new<PriorLamp>() } else { s.prior_lamps.clone() }
-        active_lights: if s.active_lights.is_empty() { Vec.new<pe_plugin.PluginLight>() } else { s.active_lights.clone() }
-        packed_rows: if s.derived_omitted || s.packed_rows.is_empty() { Vec.new<[u32; 16]>() } else { s.packed_rows.clone() }
-        packed_extras: if s.derived_omitted || s.packed_extras.is_empty() { Vec.new<[u32; 4]>() } else { s.packed_extras.clone() }
-        packed_veils: if s.derived_omitted || s.packed_veils.is_empty() { Vec.new<[f32; 24]>() } else { s.packed_veils.clone() }
-        packed_display: if s.derived_omitted || s.packed_display.is_empty() { Vec.new<[[f32; 4]; 17]>() } else { s.packed_display.clone() }
-        tables_omitted: s.tables_omitted
-        plan_tables_omitted: s.plan_tables_omitted
-        plan_dirty: s.plan_dirty
-        derived_omitted: s.derived_omitted
-        derived_epoch: s.derived_epoch
-        tracking_entity_keys: false
-        added_entity_keys: Vec.new<str>()
-        entity_key_u32: move ek_u32
-        added_entity_u32: Vec.new<u32>()
-        last_physics_count: s.last_physics_count
-        last_poses_count: s.last_poses_count
-        entity_index_synced: s.entity_index_synced
-        initial_plan_tables: match s.initial_plan_tables { .Some(t) => .Some(t.duplicate()), .None => .None }
-    }
-}
-
-/// Copies only mutable per-tick simulation state (`runtime`, `prior_lamps`, `active_lights`,
-/// `world_anchor`), omitting compiled `plan`, `previous_plan`, `presentation_code`,
-/// `surfaces_table`, `bank` (mesh/atlas bytes), `emitter_names`, `param_slots`, scene
-/// `entity_keys`/`entity_transforms`, and derived GPU packed buffers so `receive_tables`
-/// can transfer them in O(1) via swap.
-pub fn VfxState.copy_for_step(s: VfxState) -> VfxState {
-    let omit_plan = !s.plan_dirty
-    let en = if omit_plan || s.emitter_names.is_empty() {
-        Vec.new<str>()
-    } else {
-        let out = Vec.with_capacity<str>(s.emitter_names.len())
-        for i in 0u64..s.emitter_names.len() { out.push(s.emitter_names[i].clone()) }
-        out
-    }
-    let ps = if omit_plan || s.param_slots.is_empty() {
-        pe_codec.SortedMap.new<u32>()
-    } else {
-        let out = pe_codec.SortedMap.with_capacity<u32>(s.param_slots.len())
-        for i in 0u64..s.param_slots.len() {
-            if s.param_slots.key_at(i) is .Some(k) && s.param_slots.val_at_view(i) is .Some(v) {
-                let _ = out.insert(k.to_owned(), v)
-            }
-        }
-        out
-    }
-    VfxState {
-        tick: s.tick
-        world_seed: s.world_seed
-        config_hash: s.config_hash
-        budgets: s.budgets
-        plan: if omit_plan { Plan.empty_placeholder() } else { s.plan.duplicate() }
-        previous_plan: if omit_plan { .None } else { match s.previous_plan { .Some(p) => .Some(p.duplicate()), .None => .None } }
-        presentation_code: if omit_plan || s.presentation_code.is_empty() { Vec.new<u8>() } else { s.presentation_code.clone() }
-        surfaces_table: if omit_plan || s.surfaces_table.is_empty() { Vec.new<u8>() } else { s.surfaces_table.clone() }
-        bank: if omit_plan { GraphicsBank.default() } else { s.bank.duplicate() }
-        emitter_names: move en
-        param_slots: move ps
-        entity_keys: pe_codec.SortedMap.new<str>()
-        entity_transforms: pe_codec.SortedMap.new<EntityTransform>()
-        runtime: s.runtime.duplicate()
-        world_anchor: VfxWorldAnchor {
-            frame: s.world_anchor.frame
-            primary_instance: s.world_anchor.primary_instance
-            primary_particle: s.world_anchor.primary_particle
-            primary_light: s.world_anchor.primary_light
-            live_instances: s.world_anchor.live_instances
-            live_particles: s.world_anchor.live_particles
-        }
-        prior_lamps: if s.prior_lamps.is_empty() { Vec.new<PriorLamp>() } else { s.prior_lamps.clone() }
-        active_lights: if s.active_lights.is_empty() { Vec.new<pe_plugin.PluginLight>() } else { s.active_lights.clone() }
-        packed_rows: Vec.new<[u32; 16]>()
-        packed_extras: Vec.new<[u32; 4]>()
-        packed_veils: Vec.new<[f32; 24]>()
-        packed_display: Vec.new<[[f32; 4]; 17]>()
-        tables_omitted: true
-        plan_tables_omitted: omit_plan
-        plan_dirty: s.plan_dirty
-        derived_omitted: true
-        derived_epoch: s.derived_epoch
-        tracking_entity_keys: true
-        added_entity_keys: Vec.new<str>()
-        entity_key_u32: Vec.new<(u32, str)>()
-        added_entity_u32: Vec.new<u32>()
-        last_physics_count: s.last_physics_count
-        last_poses_count: s.last_poses_count
-        entity_index_synced: s.entity_index_synced
-        initial_plan_tables: .None
-    }
-}
-
-/// Repacks only the derived GPU buffers (`packed_rows`, `packed_extras`, `packed_veils`,
-/// `packed_display`) from `runtime` + `plan` without disturbing `active_lights` or `prior_lamps`.
-priv fn VfxState.repack_gpu_buffers(mut s: VfxState) {
-    let slot_cap = s.effective_slots()
-    let rows = Vec.filled<[u32; 16]>(slot_cap, [0u32; 16])
-    let extras = Vec.filled<[u32; 4]>(slot_cap, [0u32; 4])
-    let live_count = s.runtime.pack(s.plan, mut rows, mut extras, slot_cap)
-    rows.truncate(live_count)
-    extras.truncate(live_count)
-
-    let inst_cap = if s.runtime.instance_len() > 1u64 { s.runtime.instance_len() } else { 1u64 }
-    let veils = Vec.filled<[f32; 24]>(inst_cap * PLAN_EMITTERS, [0.0f32; 24])
-    let veil_count = s.runtime.pack_veils(s.plan, mut veils)
-    veils.truncate(veil_count)
-
-    let display = Vec.filled<[[f32; 4]; 17]>(inst_cap, [[0.0f32; 4]; 17])
-    let display_count = if (s.plan.flags & FLAG_PRESENTATION) != 0u32 {
-        s.runtime.pack_display(s.plan, mut display)
-    } else {
-        0u64
-    }
-    display.truncate(display_count)
-
-    s.packed_rows = move rows
-    s.packed_extras = move extras
-    s.packed_veils = move veils
-    s.packed_display = move display
-}
-
-/// Transfers compiled VFX plan/bank/entity tables and derived GPU buffers in O(1) via swap,
-/// recovering cleanly across failed-tick rollbacks (`reconfigure` or entity spawn) and seeks.
-pub fn VfxState.receive_tables(mut dst: VfxState, mut src: VfxState) {
-    if dst.tables_omitted {
-        if dst.tracking_entity_keys {
-            // Forward handoff from committed `src` -> newly staged `dst`:
-            // Clear `src`'s tracking flag & delta log so a rollback back into `src`
-            // on tick >= 2 reliably undoes any keys added during `dst`'s staged tick.
-            src.tracking_entity_keys = false
-            src.added_entity_keys.clear()
-            src.added_entity_u32.clear()
-        } else if !src.added_entity_keys.is_empty() || !src.added_entity_u32.is_empty() {
-            // Rollback or checkpoint restore from staged `src` -> committed/checkpoint `dst`:
-            // Undo any entity keys added by the uncommitted staged tick.
-            for i in 0u64..src.added_entity_keys.len() {
-                let _ = src.entity_keys.remove(src.added_entity_keys[i])
-            }
-            for i in 0u64..src.added_entity_u32.len() {
-                remove_entity_key_u32(mut src.entity_key_u32, src.added_entity_u32[i])
-            }
-            src.added_entity_keys.clear()
-            src.added_entity_u32.clear()
-            dst.entity_index_synced = false
-        }
-        std.mem.swap(mut dst.entity_keys, mut src.entity_keys)
-        std.mem.swap(mut dst.entity_key_u32, mut src.entity_key_u32)
-        std.mem.swap(mut dst.entity_transforms, mut src.entity_transforms)
-        std.mem.swap(mut dst.initial_plan_tables, mut src.initial_plan_tables)
-        dst.tables_omitted = false
-        src.tables_omitted = true
-    }
-    if dst.plan_tables_omitted {
-        if !src.plan_tables_omitted && !src.plan_dirty {
-            std.mem.swap(mut dst.plan, mut src.plan)
-            std.mem.swap(mut dst.previous_plan, mut src.previous_plan)
-            std.mem.swap(mut dst.presentation_code, mut src.presentation_code)
-            std.mem.swap(mut dst.surfaces_table, mut src.surfaces_table)
-            std.mem.swap(mut dst.bank, mut src.bank)
-            std.mem.swap(mut dst.emitter_names, mut src.emitter_names)
-            std.mem.swap(mut dst.param_slots, mut src.param_slots)
-            src.plan_tables_omitted = true
-        } else if dst.initial_plan_tables.take() is .Some(orig) {
-            dst.plan = move orig.plan
-            dst.previous_plan = move orig.previous_plan
-            dst.presentation_code = move orig.presentation_code
-            dst.surfaces_table = move orig.surfaces_table
-            dst.bank = move orig.bank
-            dst.emitter_names = move orig.emitter_names
-            dst.param_slots = move orig.param_slots
-            dst.config_hash = orig.config_hash
-        }
-        dst.plan_tables_omitted = false
-    } else if dst.plan_dirty && !src.plan_dirty && !src.plan_tables_omitted && (dst.initial_plan_tables is .None) {
-        dst.initial_plan_tables = .Some(VfxInitialPlanTables {
-            plan: std.mem.replace(mut src.plan, Plan.empty_placeholder())
-            previous_plan: std.mem.replace(mut src.previous_plan, Option<Plan>.None)
-            presentation_code: std.mem.replace(mut src.presentation_code, Vec.new<u8>())
-            surfaces_table: std.mem.replace(mut src.surfaces_table, Vec.new<u8>())
-            bank: std.mem.replace(mut src.bank, GraphicsBank.default())
-            emitter_names: std.mem.replace(mut src.emitter_names, Vec.new<str>())
-            param_slots: std.mem.replace(mut src.param_slots, pe_codec.SortedMap.new<u32>())
-            config_hash: src.config_hash
-        })
-        src.plan_tables_omitted = true
-    }
-    if dst.derived_omitted {
-        std.mem.swap(mut dst.packed_rows, mut src.packed_rows)
-        std.mem.swap(mut dst.packed_extras, mut src.packed_extras)
-        std.mem.swap(mut dst.packed_veils, mut src.packed_veils)
-        std.mem.swap(mut dst.packed_display, mut src.packed_display)
-        dst.derived_omitted = false
-        src.derived_omitted = true
-        if dst.derived_epoch != src.derived_epoch {
-            dst.repack_gpu_buffers()
-        }
-    }
 }
 
 pub fn VfxState.sync_world_anchor(mut s: VfxState) {
@@ -473,9 +139,9 @@ pub fn VfxState.sync_world_anchor(mut s: VfxState) {
     }
     s.world_anchor.live_instances = live_i
     s.world_anchor.primary_instance = first_inst
-    s.world_anchor.live_particles = s.packed_rows.len().to_u32()
-    if !s.packed_rows.is_empty() {
-        let r0 = s.packed_rows[0u64]
+    s.world_anchor.live_particles = s.packed_rows.view().len().to_u32()
+    if !s.packed_rows.view().is_empty() {
+        let r0 = s.packed_rows.view()[0u64]
         s.world_anchor.primary_particle = std.WorldPos {
             x: std.f32.from_bits(r0[0u64]).to_f64()
             y: std.f32.from_bits(r0[1u64]).to_f64()
@@ -496,18 +162,18 @@ pub fn VfxState.rebuild_derived_outputs(mut s: VfxState, prev_lamps: [PriorLamp]
     let slot_cap = s.effective_slots()
     let rows = Vec.filled<[u32; 16]>(slot_cap, [0u32; 16])
     let extras = Vec.filled<[u32; 4]>(slot_cap, [0u32; 4])
-    let live_count = s.runtime.pack(s.plan, mut rows, mut extras, slot_cap)
+    let live_count = s.runtime.pack(s.plan.view(), mut rows, mut extras, slot_cap)
     rows.truncate(live_count)
     extras.truncate(live_count)
 
     let inst_cap = if s.runtime.instance_len() > 1u64 { s.runtime.instance_len() } else { 1u64 }
     let veils = Vec.filled<[f32; 24]>(inst_cap * PLAN_EMITTERS, [0.0f32; 24])
-    let veil_count = s.runtime.pack_veils(s.plan, mut veils)
+    let veil_count = s.runtime.pack_veils(s.plan.view(), mut veils)
     veils.truncate(veil_count)
 
     let display = Vec.filled<[[f32; 4]; 17]>(inst_cap, [[0.0f32; 4]; 17])
-    let display_count = if (s.plan.flags & FLAG_PRESENTATION) != 0u32 {
-        s.runtime.pack_display(s.plan, mut display)
+    let display_count = if (s.plan.view().flags & FLAG_PRESENTATION) != 0u32 {
+        s.runtime.pack_display(s.plan.view(), mut display)
     } else {
         0u64
     }
@@ -515,7 +181,7 @@ pub fn VfxState.rebuild_derived_outputs(mut s: VfxState, prev_lamps: [PriorLamp]
 
     let max_lights = if s.budgets.max_lights.to_u64() < LAMP_CAPACITY { s.budgets.max_lights.to_u64() } else { LAMP_CAPACITY }
     let emitted = Vec.new<RankedLamp>()
-    let _ = s.runtime.collect_lamps(s.plan, mut emitted)
+    let _ = s.runtime.collect_lamps(s.plan.view(), mut emitted)
     let lights = Vec.new<pe_plugin.PluginLight>()
     let ranked = Vec.with_capacity<(u64, u32, f32)>(emitted.len())
     for i in 0u64..emitted.len() {
@@ -564,11 +230,10 @@ pub fn VfxState.rebuild_derived_outputs(mut s: VfxState, prev_lamps: [PriorLamp]
     }
     s.prior_lamps = move current_lamps
     s.active_lights = move lights
-    s.packed_rows = move rows
-    s.packed_extras = move extras
-    s.packed_veils = move veils
-    s.packed_display = move display
-    s.derived_epoch = s.derived_epoch.wrapping_add(1u64)
+    s.packed_rows.set(move rows)
+    s.packed_extras.set(move extras)
+    s.packed_veils.set(move veils)
+    s.packed_display.set(move display)
     s.sync_world_anchor()
 }
 
@@ -590,37 +255,25 @@ pub fn VfxState.register_entity(mut s: VfxState, id: str, tr: EntityTransform) {
     let u = vfx_key(id)
     let k = "${u}"
     let _ = s.entity_keys.insert(move k, id.clone())
-    let _ = insert_entity_key_u32(mut s.entity_key_u32, u, id.clone())
+    let table = s.entity_key_u32.edit()
+    let _ = insert_entity_key_u32(mut table[0u64], u, id.clone())
     let _ = s.entity_transforms.insert(id.clone(), tr)
 }
 
 /// Reconfigure the active plan dynamically (host/script hot-reload transaction).
 pub fn VfxState.reconfigure_plan(mut s: VfxState, move next: CompiledEffect) -> TransitionReport {
     let hash = next.hash()
-    let report = s.runtime.reconfigure(s.plan, next.plan)
+    let report = s.runtime.reconfigure(s.plan.view(), next.plan)
     if report.status == STATUS_ACCEPTED {
-        if !s.plan_dirty {
-            s.initial_plan_tables = .Some(VfxInitialPlanTables {
-                plan: s.plan.duplicate()
-                previous_plan: match s.previous_plan { .Some(p) => .Some(p.duplicate()), .None => .None }
-                presentation_code: std.mem.replace(mut s.presentation_code, Vec.new<u8>())
-                surfaces_table: std.mem.replace(mut s.surfaces_table, Vec.new<u8>())
-                bank: std.mem.replace(mut s.bank, GraphicsBank.default())
-                emitter_names: std.mem.replace(mut s.emitter_names, Vec.new<str>())
-                param_slots: std.mem.replace(mut s.param_slots, pe_codec.SortedMap.new<u32>())
-                config_hash: s.config_hash
-            })
-            s.plan_dirty = true
-        }
-        let old_plan = std.mem.replace(mut s.plan, move next.plan)
+        let old_plan = std.mem.replace(mut s.plan, std.Cow.new(move next.plan))
         s.previous_plan = .Some(move old_plan)
-        let ts = s.plan.total_slots()
+        let ts = s.plan.view().total_slots()
         if ts > s.budgets.max_slots { s.budgets.max_slots = ts }
         s.runtime.ensure_slots(s.effective_slots())
-        s.presentation_code = move next.presentation
-        s.surfaces_table = move next.surfaces
-        s.bank = move next.bank
-        s.emitter_names = move next.emitter_names
+        s.presentation_code = std.Cow.new(move next.presentation)
+        s.surfaces_table = std.Cow.new(move next.surfaces)
+        s.bank = std.Cow.new(move next.bank)
+        s.emitter_names = std.Cow.new(move next.emitter_names)
         s.param_slots = move next.param_slots
         s.config_hash = hash
         let prev = Vec.with_capacity<PriorLamp>(s.prior_lamps.len())
@@ -702,24 +355,24 @@ pub fn VfxState.from_bundle(move bundle: ProjectVfxBundle, seed: u32, entity_ids
         world_seed: seed
         config_hash: bundle.config_hash
         budgets
-        plan: move bundle.compiled.plan
+        plan: std.Cow.new(move bundle.compiled.plan)
         previous_plan: .None
-        presentation_code: move bundle.compiled.presentation
-        surfaces_table: move bundle.compiled.surfaces
-        bank: move bundle.compiled.bank
-        emitter_names: move bundle.compiled.emitter_names
+        presentation_code: std.Cow.new(move bundle.compiled.presentation)
+        surfaces_table: std.Cow.new(move bundle.compiled.surfaces)
+        bank: std.Cow.new(move bundle.compiled.bank)
+        emitter_names: std.Cow.new(move bundle.compiled.emitter_names)
         param_slots: move bundle.compiled.param_slots
         entity_keys: move entity_keys
-        entity_key_u32: move entity_key_u32
+        entity_key_u32: std.Cow.new(move entity_key_u32)
         entity_transforms: pe_codec.SortedMap.new<EntityTransform>()
         runtime: move runtime
         world_anchor: VfxWorldAnchor.zero()
         prior_lamps: Vec.new<PriorLamp>()
         active_lights: Vec.new<pe_plugin.PluginLight>()
-        packed_rows: Vec.new<[u32; 16]>()
-        packed_extras: Vec.new<[u32; 4]>()
-        packed_veils: Vec.new<[f32; 24]>()
-        packed_display: Vec.new<[[f32; 4]; 17]>()
+        packed_rows: std.Cow.new(Vec.new<[u32; 16]>())
+        packed_extras: std.Cow.new(Vec.new<[u32; 4]>())
+        packed_veils: std.Cow.new(Vec.new<[f32; 24]>())
+        packed_display: std.Cow.new(Vec.new<[[f32; 4]; 17]>())
     }
     let empty: [PriorLamp; 0] = []
     state.rebuild_derived_outputs(empty)
@@ -766,7 +419,7 @@ impl pe_plugin.PluginState for VfxState {
             push_u32_le(mut out, s.prior_lamps[i].id)
             push_f32_le(mut out, s.prior_lamps[i].lumens)
         }
-        s.runtime.encode_canonical(s.plan, mut out)
+        s.runtime.encode_canonical(s.plan.view(), mut out)
         out
     }
 
@@ -800,13 +453,13 @@ impl pe_plugin.PluginState for VfxState {
             let lum = read_f32_le(bytes, mut off) catch { VfxError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message } }
             prior_lamps.push(PriorLamp { id, lumens: lum })
         }
-        let restored = EngineState.decode_canonical(s.plan, bytes, mut off) catch {
+        let restored = EngineState.decode_canonical(s.plan.view(), bytes, mut off) catch {
             VfxError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
         }
         if off != bytes.len() {
             fail pe_plugin.PluginError.RestoreFailed { reason: "VFX snapshot has trailing unexpected bytes" }
         }
-        if !plan_valid(s.plan) {
+        if !plan_valid(s.plan.view()) {
             fail pe_plugin.PluginError.RestoreFailed { reason: "VFX snapshot plan failed invariant check" }
         }
         restored.ensure_slots(s.effective_slots())
@@ -836,19 +489,9 @@ pub struct VfxWorldEnv {
 }
 
 pub fn VfxWorldEnv.from_state(s: VfxState, tick: u32) -> VfxWorldEnv {
-    let ek = pe_codec.SortedMap.new<str>()
-    let ek_ks = s.entity_keys.keys_cloned()
-    for i in 0u64..ek_ks.len() {
-        if s.entity_keys.get_cloned(ek_ks[i]) is .Some(v) { let _ = ek.insert(ek_ks[i].clone(), move v) }
-    }
-    let et = pe_codec.SortedMap.new<EntityTransform>()
-    let et_ks = s.entity_transforms.keys_cloned()
-    for i in 0u64..et_ks.len() {
-        if s.entity_transforms.get_cloned(et_ks[i]) is .Some(v) { let _ = et.insert(et_ks[i].clone(), v) }
-    }
     let secs = (if tick > 0u32 { tick - 1u32 } else { 0u32 }).to_f32() / HZ
     VfxWorldEnv {
-        tick, seconds: secs, entity_keys: move ek, entity_transforms: move et,
+        tick, seconds: secs, entity_keys: s.entity_keys.clone_map(), entity_transforms: s.entity_transforms.clone_map(),
         wind_override: .None, terrain_plane_y: .None, scene_collider_y: .None,
         max_casts: s.budgets.max_casts, casts_submitted: 0u32, casts_denied: 0u32,
     }
@@ -953,7 +596,7 @@ pub fn step_with_atmosphere<A: pe_plugin.AtmosphereField>(
 
 pub fn VfxState.collect_prior_lamps(s: VfxState) -> Vec<PriorLamp> {
     let emitted = Vec.new<RankedLamp>()
-    let _ = s.runtime.collect_lamps(s.plan, mut emitted)
+    let _ = s.runtime.collect_lamps(s.plan.view(), mut emitted)
     let ranked = Vec.with_capacity<(u64, u32, f32)>(emitted.len())
     for i in 0u64..emitted.len() {
         ranked.push((emitted[i].rank, emitted[i].particle.id, emitted[i].spec.lumens * emitted[i].particle.tint[3u64]))
@@ -976,7 +619,7 @@ pub fn VfxState.finish_tick_step(mut s: VfxState, tick: u32, prior: [PriorLamp])
 
 pub fn VfxState.step_tick_env_ctx<C, E: VfxEnvironment<C>>(mut s: VfxState, tick: u32, mut env: E, ctx: C) fails { pe_plugin.PluginError } {
     let prior = s.collect_prior_lamps()
-    s.runtime.step_ctx(s.plan, tick, mut env, ctx)
+    s.runtime.step_ctx(s.plan.view(), tick, mut env, ctx)
     s.finish_tick_step(tick, prior.view_of())?
 }
 
@@ -1202,7 +845,7 @@ priv fn tr_report_to_json(r: TransitionReport) -> std.json.Value {
 
 /// Executes any of the 8 script runtime queries on `VfxState` (1:1 parity with `sim.rs`).
 pub fn vfx_script_query(s: VfxState, method: str, args: std.json.Value) -> std.json.Value fails { VfxError } {
-    let p = s.plan
+    let p = s.plan.view()
     let rt = s.runtime
     if method == "inspect" {
         let h = sarg_u32(args, "handle")
@@ -1506,7 +1149,7 @@ pub fn vfx_script_command_with_env_ctx<C, E: VfxEnvironment<C>>(
         } else if jget_or_null(args, "preset").as_str() is .Some(pr) {
             preset_doc(pr)?
         } else if s.previous_plan is .Some(prev) {
-            let report = s.runtime.reconfigure(prev, s.plan)
+            let report = s.runtime.reconfigure(prev.view(), s.plan.view())
             return tr_report_to_json(report)
         } else {
             return tr_report_to_json(TransitionReport.rejected(s.runtime.tick, TR_NO_PREVIOUS_INPUT, 0u32, 0u32))
@@ -1515,7 +1158,7 @@ pub fn vfx_script_command_with_env_ctx<C, E: VfxEnvironment<C>>(
         let report = s.reconfigure_plan(move compiled)
         return tr_report_to_json(report)
     }
-    vfx_runtime_command_with_env_ctx(mut s.runtime, s.plan, method, args, mut env, ctx)?
+    vfx_runtime_command_with_env_ctx(mut s.runtime, s.plan.view(), method, args, mut env, ctx)?
 }
 
 /// Executes any of the 21 script runtime commands on `VfxState` using its standalone `VfxWorldEnv`.

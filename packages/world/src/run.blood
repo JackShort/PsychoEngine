@@ -183,7 +183,7 @@ pub fn Tape.pending_stamp(t: Tape, tick: u32) -> u64 {
 /// Snapshot checkpoint used by `seek`, `save_snapshot`, and `restore_snapshot`.
 pub struct RunSnapshot<P> {
     pub state: SimState
-    /// The plugins at that tick, as they were and not as bytes. They lack their tables.
+    /// The plugins at that tick, as they were and not as bytes
     pub plugins: P
     /// The state of the rules at that tick
     pub rules: str
@@ -195,7 +195,7 @@ pub struct RunSnapshot<P> {
 
 pub fn RunSnapshot.clone_snap<P: PluginSet + std.Storable>(sn: RunSnapshot<P>) -> RunSnapshot<P> {
     RunSnapshot {
-        state: sn.state.clone_state()
+        state: sn.state.clone()
         plugins: PluginSet.duplicate(sn.plugins)
         rules: sn.rules.clone()
         event_count: sn.event_count
@@ -340,10 +340,8 @@ priv fn Run.assemble<M: GameplayModule, P: PluginSet + std.Storable>(
     if PluginSet.has_own_water(plugins) {
         initial_state.play.water_records = PluginSet.surface_records(plugins)
     }
-    let init_copy = initial_state.clone_state()
-    // Rewinding to zero must restore mutable tables such as the navigation
-    // mesh's repair queue. Only a transient tick can borrow the live tables.
-    let set_copy = PluginSet.copy_for_checkpoint(plugins)
+    let init_copy = initial_state.clone()
+    let set_copy = PluginSet.duplicate(plugins)
 
     let events = Vec.new<SimEvent>()
     events.push(SimEvent.new(0u32, "match.started", ""))
@@ -639,7 +637,7 @@ pub fn Run.finish_guest_level<M: GameplayModule, P: PluginSet + std.Storable>(
         if result is .Err(_) {
             r.state = move previous
             r.walk = move walk
-            r.go_back_to(plugins)
+            r.plugins = move plugins
         } else {
             r.retire_state(move previous)
             r.retire_plugins(move plugins)
@@ -668,14 +666,14 @@ priv fn Run.prepare_due_level_transition<M: GameplayModule, P: PluginSet + std.S
         return .Ok(.None)
     }
     let cancel = r.level_cancellation()
-    let saved_state = r.state.clone_state()
+    let saved_state = r.state.clone()
     let saved_walk = r.walk.duplicate()
-    let saved_plugins = PluginSet.copy_for_checkpoint(r.plugins)
+    let saved_plugins = PluginSet.duplicate(r.plugins)
     if r.state.play.activate_pending_level(project, next_tick, cancel) {
         if PluginSet.refresh(mut r.plugins, r.state.play.terrain, r.state.play.physics, r.state.play.poses) is .Err(why) {
             r.state = move saved_state
             r.walk = move saved_walk
-            r.go_back_to(saved_plugins)
+            r.plugins = move saved_plugins
             return .Err(move why)
         }
         match PluginSet.walk_level(r.plugins, project, r.state.play.terrain, r.state.play.water_y, r.state.play.physics) {
@@ -686,7 +684,7 @@ priv fn Run.prepare_due_level_transition<M: GameplayModule, P: PluginSet + std.S
             .Err(why) => {
                 r.state = move saved_state
                 r.walk = move saved_walk
-                r.go_back_to(saved_plugins)
+                r.plugins = move saved_plugins
                 return .Err(move why)
             }
         }
@@ -713,91 +711,72 @@ pub fn Run.step_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storabl
         }
     }
 
-    let staged_play = r.state.play.stage_tick(PluginSet.tracks_actor_writes(r.plugins), PluginSet.tracks_body_writes(r.plugins))
-    staged_play.metrics = move observation
-    let staged_set = PluginSet.copy_without_tables(r.plugins)
-    PluginSet.move_tables(mut staged_set, mut r.plugins)
-    PluginSet.swap_walk(mut staged_set, mut r.walk)
+    let kept = r.state.play.before_tick()
+    let kept_plugins = PluginSet.duplicate(r.plugins)
+    r.state.play.metrics = move observation
+    PluginSet.swap_walk(mut r.plugins, mut r.walk)
 
     let events = Vec.new<SimEvent>()
     let receipts = Vec.new<Receipt>()
     let finish_out: Option<MatchEnd> = .None
     let delta: Option<StreamStepDelta> = .None
-    let ended: Result<Option<MatchEnd>, str> = match staged_play.step_pre_scripts_compiled(
+    let ended: Result<(), str> = match r.state.play.step_pre_scripts_compiled(
         next_tick, r.state.player, cmds.view_of(), mut events, mut receipts,
     ) {
         .Err(why) => .Err(move why)
         .Ok(cutscene_cam) => {
-            staged_play.metrics.stamp(1u64)
-            let scripted: Result<(), str> = if staged_play.sense_people(mut staged_set, next_tick, r.state.seed) is .Err(why) {
+            r.state.play.metrics.stamp(1u64)
+            let scripted: Result<(), str> = if r.state.play.sense_people(mut r.plugins, next_tick, r.state.seed) is .Err(why) {
                 .Err(move why)
-            } else if staged_play.runtime.frozen("scripts") {
+            } else if r.state.play.runtime.frozen("scripts") {
                 .Ok(())
             } else {
                 r.module.step_with_plugins<S, P>(
-                    mut staged_play, mut staged_set, next_tick, r.state.player, r.state.seed, mut events, mut finish_out,
+                    mut r.state.play, mut r.plugins, next_tick, r.state.player, r.state.seed, mut events, mut finish_out,
                 )
             }
             match scripted {
                 .Err(why) => .Err(move why)
                 .Ok(_) => {
-                    staged_play.metrics.stamp(2u64)
-                    match staged_play.step_post_scripts(
-                    mut staged_set, next_tick, r.state.seed, cutscene_cam, true, mut events,
-                ) {
-                    .Ok(_) => match staged_play.stream_project(r.template, mut staged_set, next_tick, mut events) {
+                    r.state.play.metrics.stamp(2u64)
+                    let rest: Result<Option<StreamStepDelta>, str> = match r.state.play.step_post_scripts(
+                        mut r.plugins, next_tick, r.state.seed, cutscene_cam, true, mut events,
+                    ) {
+                        .Ok(_) => r.state.play.stream_project(r.template, mut r.plugins, next_tick, mut events)
+                        .Err(why) => .Err(move why)
+                    }
+                    match move rest {
                         .Ok(change) => {
                             delta = move change
                             r.module.commit_compiled_program()
-                            .Ok(move finish_out)
+                            .Ok(())
                         }
                         .Err(why) => {
                             r.module.rollback_compiled_program()
                             .Err(move why)
                         }
                     }
-                    .Err(why) => {
-                        r.module.rollback_compiled_program()
-                        .Err(move why)
-                    }
-                    }
                 }
             }
         }
     }
-    PluginSet.swap_walk(mut staged_set, mut r.walk)
+    PluginSet.swap_walk(mut r.plugins, mut r.walk)
     if ended is .Err(why) {
-        r.state.play.reject_tick(mut staged_play)
-        PluginSet.move_tables(mut r.plugins, mut staged_set)
+        r.state.play = move kept
+        r.plugins = move kept_plugins
         if level_rollback is .Some((saved_state, saved_walk, saved_plugins)) {
             r.state = move saved_state
             r.walk = move saved_walk
-            r.go_back_to(saved_plugins)
+            r.plugins = move saved_plugins
         }
         return .Err(r.stop_before_commit(why))
     }
-    let finish = ended?
     if level_rollback is .Some((old_state, _, old_plugins)) {
         r.retire_state(move old_state)
         r.retire_plugins(move old_plugins)
     }
-    staged_play.sdk.finish_actor_edits()
-    staged_play.poses.finish_tick()
-    staged_play.physics.finish_bodies()
-    std.mem.swap(mut staged_play.history, mut r.state.play.history)
-    if r.template is .Some(proj) { staged_play.complete_stream(proj, delta) }
-    staged_play.record_emitters(next_tick)
-    let progress = staged_play.progress.take_returned()
-    r.state.play = move staged_play
-    let old_set = std.mem.replace(mut r.plugins, move staged_set)
-    r.retire_plugins(move old_set)
-    r.state.tick = next_tick
-    r.state.orders += cmds.len().to_u32()
-    if finish is .Some(me) {
-        r.state.result = .Some(move me)
-    } else if r.state.tick >= r.state.limit {
-        r.state.result = .Some(MatchEnd { winner: .None, reason: "tick_limit", tick: r.state.tick, active: [1u64] })
-    }
+    r.retire_plugins(move kept_plugins)
+    let progress = r.state.finish_tick(next_tick, cmds.len().to_u32(), r.template, move delta, move finish_out)
     if PluginSet.has_own_water(r.plugins) { r.state.play.water_records = PluginSet.surface_records(r.plugins) }
     r.paused_error = .None
     r.commit_stepped(next_tick, cmds.view_of(), SimStep { events: move events, receipts: move receipts, progress: move progress })
@@ -834,10 +813,9 @@ pub fn Run.seek_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storabl
         if r.cache.len() > 0u64 && !r.module.recording_only() {
             r.restore_cached(r.cache.len() - 1u64)?
         } else {
-            r.state = r.initial.clone_state()
+            r.state = r.initial.clone()
             r.module.reset_from(r.initial_module)
-            let start = PluginSet.duplicate(r.initial_plugins)
-            r.go_back_to(start)
+            r.plugins = PluginSet.duplicate(r.initial_plugins)
             r.events.clear()
             r.events.push(SimEvent.new(0u32, "match.started", ""))
             r.receipts.clear()
@@ -861,12 +839,12 @@ pub fn Run.fork_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storabl
 ) -> Result<Run<CompiledProgramModule<S>, P>, str> {
     let saved_tick = r.state.tick
     let _ = r.seek_compiled(tick)?
-    let forked_state = r.state.clone_state()
+    let forked_state = r.state.clone()
     let forked_mod = r.module.clone_module()
     let forked_tape = r.inputs.clone_tape()
     forked_tape.cut(tick)
     let child = Run.assemble(
-        r.initial.clone_state(), move forked_mod, r.initial_module.clone_module(), PluginSet.duplicate(r.initial_plugins), r.simulation,
+        r.initial.clone(), move forked_mod, r.initial_module.clone_module(), PluginSet.duplicate(r.initial_plugins), r.simulation,
     )?
     child.simulation = r.simulation.clone()
     child.interventions = [e.clone_edit() for e in r.interventions]
@@ -1206,7 +1184,7 @@ pub fn Run.step<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>
             if level_rollback is .Some((saved_state, saved_walk, saved_plugins)) {
                 r.state = move saved_state
                 r.walk = move saved_walk
-                r.go_back_to(saved_plugins)
+                r.plugins = move saved_plugins
             }
             return .Err(r.stop_before_commit(why))
         }
@@ -1391,11 +1369,11 @@ pub fn Run.digest_u64<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> u64 {
 pub fn Run.save_snapshot<M: GameplayModule, P: PluginSet + std.Storable>(r: Run<M, P>) -> RunSnapshot<P> {
     let rules = r.module.snapshot_state_json()
     let digest = r.state.digest(rules, PluginSet.states(r.plugins), r.module.snapshot_is_compiled())
-    let state = r.state.clone_state()
+    let state = r.state.clone()
     state.play.metrics = RuntimeMetrics.empty()
     RunSnapshot {
         state: move state
-        plugins: PluginSet.copy_for_checkpoint(r.plugins)
+        plugins: PluginSet.duplicate(r.plugins)
         rules: move rules
         event_count: r.events.len()
         receipt_count: r.receipts.len()
@@ -1406,7 +1384,7 @@ pub fn Run.save_snapshot<M: GameplayModule, P: PluginSet + std.Storable>(r: Run<
 
 pub fn Run.restore_snapshot<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>, snap: RunSnapshot<P>) -> Result<str, str> {
     let point = SeekPoint {
-        state: snap.state.clone_state(), actors: .None, opening_layout: false
+        state: snap.state.clone()
         plugins: PluginSet.duplicate(snap.plugins), rules: snap.rules.clone()
         event_count: snap.event_count, receipt_count: snap.receipt_count
         applied_interventions: snap.applied_interventions
@@ -1428,19 +1406,11 @@ fn Run.install_point<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<
     r.retire_state(move old_state)
     r.applied_interventions = snap.applied_interventions
     r.state.play.poses.jumped()
-    PluginSet.move_tables(mut snap.plugins, mut r.plugins)
     r.plugins = move snap.plugins
     r.paused_error = .None
     if snap.event_count < r.events.len() { r.events.truncate(snap.event_count) }
     if snap.receipt_count < r.receipts.len() { r.receipts.truncate(snap.receipt_count) }
     .Ok(())
-}
-
-/// The plugins as they were at another tick of this run. Their tables stay.
-priv fn Run.go_back_to<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>, then: P) {
-    let next = PluginSet.duplicate(then)
-    PluginSet.move_tables(mut next, mut r.plugins)
-    r.plugins = move next
 }
 
 /// The number of the pieces of a broken model, or `.None` while it is whole. `pieces_into` compares it
@@ -1549,7 +1519,7 @@ pub fn Run.nearest<M: GameplayModule, P: PluginSet>(r: Run<M, P>, tick: u32) -> 
 /// Resets a run back to tick 0 with a new `seed` and `seat`, dropping all recorded inputs,
 /// snapshots, events, receipts, and pending progress (`origin/main:crates/world/src/run.rs::reset`).
 pub fn Run.reset<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>, seed: u32, seat: u8) -> Result<(), str> {
-    let st = r.initial.clone_state()
+    let st = r.initial.clone()
     st.seed = seed
     st.player = seat
     r.initial.seed = seed
@@ -1558,8 +1528,7 @@ pub fn Run.reset<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P
     r.state.play.poses.jumped()
     r.module.reset_from(r.initial_module)
     r.module.on_reset_seed(seed)
-    let start = PluginSet.duplicate(r.initial_plugins)
-    r.go_back_to(start)
+    r.plugins = PluginSet.duplicate(r.initial_plugins)
     r.inputs = Tape { commands: [], revision: r.inputs.revision.wrapping_add(1u32) }
     r.events.clear()
     r.events.push(SimEvent.new(0u32, "match.started", ""))
@@ -1577,9 +1546,7 @@ pub fn Run.reset<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P
 /// (`origin/main:crates/world/src/run.rs::fork_empty`).
 pub fn Run.fork_empty<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(r: Run<M, P>) -> Result<Run<M, P>, str> {
     let plugins = PluginSet.duplicate(r.initial_plugins)
-    let tables = PluginSet.duplicate(r.plugins)
-    PluginSet.move_tables(mut plugins, mut tables)
-    let child = Run.with_plugins(r.initial.clone_state(), r.initial_module.clone_module(), move plugins, "")?
+    let child = Run.with_plugins(r.initial.clone(), r.initial_module.clone_module(), move plugins, "")?
     child.simulation = r.simulation.clone()
     child.copy_programs_from(r)
     child.is_game = r.is_game
@@ -1601,7 +1568,7 @@ pub fn Run.fork_empty<M: GameplayModule + std.Storable, P: PluginSet + std.Stora
 }
 
 /// Fast deterministic replay of a single already-committed tick (`<= r.horizon`) during `seek`.
-/// Matches `Ahead.prepare_one` + `commit_stepped` without rollback staging copies or pose undo logs.
+/// Matches `Ahead.prepare_one` + `commit_stepped`, and keeps no copy to go back to.
 priv fn Run.step_replay_fast<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>) -> Result<(), str> {
     if r.paused_error is .Some(why) { return .Err(why.clone()) }
     r.hand_progress()
@@ -1611,36 +1578,13 @@ priv fn Run.step_replay_fast<M: GameplayModule, P: PluginSet + std.Storable>(mut
     let cmds = r.inputs.at_tick(next_tick)
     r.state.play.metrics = RuntimeMetrics.empty()
     r.state.play.physics.prepare_reads()
-    if !r.state.play.runtime.spots.is_empty() && r.template is .Some(proj) {
-        r.state.play.resolve_static_spots(proj)
-    }
-    PluginSet.swap_walk(mut r.plugins, mut r.walk)
-    let events = Vec.new<SimEvent>()
-    let receipts = Vec.new<Receipt>()
-    let ended = r.state.play.step_tick(
-        mut r.module, mut r.plugins, next_tick, r.state.player, r.state.seed,
-        cmds.view_of(), r.step_budget, mut events, mut receipts,
-    )
-    PluginSet.swap_walk(mut r.plugins, mut r.walk)
-    let finish = match move ended {
-        .Ok(f) => move f
+    let step = match r.state.step_in_place(cmds.view_of(), mut r.module, mut r.plugins, mut r.walk, r.step_budget, r.template) {
+        .Ok(done) => move done
         .Err(why) => return .Err(r.stop_before_commit(why))
-    }
-    r.state.play.sdk.finish_actor_edits()
-    r.state.play.poses.finish_tick()
-    r.state.play.physics.finish_bodies()
-    r.state.play.record_emitters(next_tick)
-    let progress = r.state.play.progress.take_returned()
-    r.state.tick = next_tick
-    r.state.orders += cmds.len().to_u32()
-    if finish is .Some(me) {
-        r.state.result = .Some(move me)
-    } else if r.state.tick >= r.state.limit {
-        r.state.result = .Some(MatchEnd { winner: .None, reason: "tick_limit", tick: r.state.tick, active: [1u64] })
     }
     if PluginSet.has_own_water(r.plugins) { r.state.play.water_records = PluginSet.surface_records(r.plugins) }
     r.paused_error = .None
-    r.commit_stepped(next_tick, cmds.view_of(), SimStep { events: move events, receipts: move receipts, progress: move progress })
+    r.commit_stepped(next_tick, cmds.view_of(), move step)
     .Ok(())
 }
 
@@ -1659,11 +1603,10 @@ pub fn Run.seek_tick<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<
             r.rewind_program(.Some(r.cache[last].tick()))
             r.restore_cached(last)?
         } else {
-            let old_state = std.mem.replace(mut r.state, r.initial.clone_state())
+            let old_state = std.mem.replace(mut r.state, r.initial.clone())
             r.retire_state(move old_state)
             r.module.reset_from(r.initial_module)
-            let start = PluginSet.duplicate(r.initial_plugins)
-            r.go_back_to(start)
+            r.plugins = PluginSet.duplicate(r.initial_plugins)
             r.events.clear()
             r.events.push(SimEvent.new(0u32, "match.started", ""))
             r.receipts.clear()
@@ -1696,12 +1639,12 @@ pub fn Run.seek<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>
 pub fn Run.fork<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(mut r: Run<M, P>, tick: u32) -> Result<Run<M, P>, str> {
     let saved_tick = r.state.tick
     let _ = r.seek(tick)?
-    let forked_state = r.state.clone_state()
+    let forked_state = r.state.clone()
     let forked_mod = r.module.clone_module()
     let forked_tape = r.inputs.clone_tape()
     forked_tape.cut(tick)
     let child = Run.with_plugins(
-        r.initial.clone_state(), r.initial_module.clone_module(), PluginSet.duplicate(r.initial_plugins), r.simulation,
+        r.initial.clone(), r.initial_module.clone_module(), PluginSet.duplicate(r.initial_plugins), r.simulation,
     )?
     // It plays the same game
     child.simulation = r.simulation.clone()

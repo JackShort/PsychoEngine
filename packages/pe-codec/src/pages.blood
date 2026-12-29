@@ -1,0 +1,86 @@
+namespace pe_codec
+
+/// So many rows lie in one page.
+const PAGE_ROWS: u64 = 64u64
+
+/// A long list whose copies share its rows by the page. A copy costs one count for each page, and the first
+/// write to a row after it copies the page that the row lies in, not the list.
+///
+/// It is for large tables of which a step changes a few rows in place, such as the floors of a walking mesh
+/// that a broken wall opens. A list that changes as a whole, or not at all, belongs in a `std.Cow<Vec<T>>`,
+/// which reads faster.
+@derive(Eq)
+pub struct Pages<T> {
+    /// Each one is full but the last
+    priv pages: Vec<std.Cow<Vec<T>>>
+    priv count: u64
+}
+
+pub fn Pages.new<T>() -> Pages<T> { Pages { pages: Vec.new<std.Cow<Vec<T>>>(), count: 0u64 } }
+
+@inline pub fn Pages.len<T>(p: Pages<T>) -> u64 { p.count }
+@inline pub fn Pages.is_empty<T>(p: Pages<T>) -> bool { p.count == 0u64 }
+
+/// The row at a place below `len`
+@inline
+pub fn Pages.at<T>(p: Pages<T>, i: u64) -> view T from { p } {
+    let page: view std.Cow<Vec<T>> = p.pages[i / PAGE_ROWS]
+    let rows: view Vec<T> = page.view()
+    rows[i % PAGE_ROWS]
+}
+
+/// The row at a place below `len` to write to, as a slice of one: `let own = p.edit(i); own[0].x = 1`.
+@inline
+pub fn Pages.edit<T: std.Clone + std.Portable + std.Shareable>(mut p: Pages<T>, i: u64) -> [T] from { p } {
+    row_of(p.pages[i / PAGE_ROWS].edit(), i % PAGE_ROWS)
+}
+
+/// The rows of a table to write to, from the slice of one that `std.Cow.edit` gives
+@inline
+fn rows_of<T>(move table: [Vec<T>]) -> [T] from { table } { table[0u64].view_of_mut() }
+
+/// One of those rows
+@inline
+fn row_of<T>(move table: [Vec<T>], at: u64) -> [T] from { table } { table[0u64].slice_mut(at, at + 1u64) }
+
+pub fn Pages.set<T: std.Clone + std.Portable + std.Shareable>(mut p: Pages<T>, i: u64, move row: T) {
+    let own = p.edit(i)
+    own[0u64] = move row
+}
+
+pub fn Pages.push<T: std.Clone + std.Portable + std.Shareable>(mut p: Pages<T>, move row: T) {
+    if p.count % PAGE_ROWS == 0u64 { p.pages.push(std.Cow.new(Vec.with_capacity<T>(PAGE_ROWS))) }
+    let last = p.pages.len() - 1u64
+    let page = p.pages[last].edit()
+    page[0u64].push(move row)
+    p.count += 1u64
+}
+
+pub fn Pages.clear<T>(mut p: Pages<T>) {
+    p.pages.clear()
+    p.count = 0u64
+}
+
+/// Whether the row lies in a page that neither list was written to since one was copied from the other
+pub fn Pages.shares_row<T>(a: Pages<T>, b: Pages<T>, i: u64) -> bool {
+    i < a.count && i < b.count && a.pages[i / PAGE_ROWS].shares(b.pages[i / PAGE_ROWS])
+}
+
+test "pages: a copy keeps its rows, and a write copies one page" {
+    let a = Pages.new<str>()
+    assert a.is_empty()
+    for i in 0u64..200u64 { a.push("row ${i}") }
+    assert a.len() == 200u64 && a.at(0u64) == "row 0" && a.at(63u64) == "row 63" && a.at(64u64) == "row 64" && a.at(199u64) == "row 199"
+    let b = a.clone()
+    assert a == b
+    let own = b.edit(70u64)
+    own[0u64] = "other"
+    b.push("last")
+    assert b.at(70u64) == "other" && a.at(70u64) == "row 70" && b.at(71u64) == "row 71"
+    assert a.len() == 200u64 && b.len() == 201u64 && b.at(200u64) == "last" && a != b
+    assert a.shares_row(b, 63u64) && !a.shares_row(b, 64u64) && a.shares_row(b, 128u64) && !a.shares_row(b, 199u64)
+    b.set(0u64, "first")
+    assert b.at(0u64) == "first" && a.at(0u64) == "row 0"
+    b.clear()
+    assert b.is_empty() && a.len() == 200u64
+}

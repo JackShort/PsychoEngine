@@ -278,7 +278,7 @@ pub struct SleepGroups {
     pub manifold_owners: Vec<u32>
     pub active_manifolds: Vec<u32>
     pub idle_pairs: u64
-    pub rest_bvh: QueryBvh
+    pub rest_bvh: std.Cow<QueryBvh>
     pub stale: bool
     pub asked: bool
     pub floats: bool
@@ -311,7 +311,7 @@ pub fn SleepGroups.empty() -> SleepGroups {
         manifold_owners: Vec.new<u32>()
         active_manifolds: Vec.new<u32>()
         idle_pairs: 0u64
-        rest_bvh: QueryBvh.empty()
+        rest_bvh: std.Cow.new(QueryBvh.empty())
         stale: false
         asked: false
         floats: false
@@ -460,7 +460,9 @@ pub fn SleepGroups.idle_events(g: SleepGroups) -> u64 {
 /// Query `g.rest_bvh` for any body not in `g.within` intersecting `box_b`.
 /// If `farther > 0.0` and anything was hit, also pulls in nearby static bodies within `box_b.grow(farther)`.
 pub fn SleepGroups.reach(g: SleepGroups, box_b: Bounds, farther: f64, mut out: Vec<u32>) {
-    if g.rest_bvh.nodes.is_empty() { return }
+    let nodes = g.rest_bvh.view().nodes.view_of()
+    let items = g.rest_bvh.view().items.view_of()
+    if nodes.is_empty() { return }
     let before = out.len()
     let stack: [u32; 64] = [0u32; 64]
     let sp: u64 = 1u64
@@ -468,25 +470,25 @@ pub fn SleepGroups.reach(g: SleepGroups, box_b: Bounds, farther: f64, mut out: V
     while sp > 0u64 {
         sp -= 1u64
         let ni = stack[sp].to_u64()
-        if !g.rest_bvh.nodes[ni].bounds.intersects(box_b) { continue }
-        let cnt = g.rest_bvh.nodes[ni].count.to_u64()
+        if !nodes[ni].bounds.intersects(box_b) { continue }
+        let cnt = nodes[ni].count.to_u64()
         if cnt > 0u64 {
-            let lo = g.rest_bvh.nodes[ni].first.to_u64()
+            let lo = nodes[ni].first.to_u64()
             for k in lo..(lo + cnt) {
-                if g.rest_bvh.items[k].bounds.intersects(box_b) {
-                    let b = g.rest_bvh.items[k].entry_idx
+                if items[k].bounds.intersects(box_b) {
+                    let b = items[k].entry_idx
                     if !g.within[b.to_u64()] {
                         out.push(b)
                     }
                 }
             }
         } else {
-            let left = g.rest_bvh.nodes[ni].first
-            let right = g.rest_bvh.nodes[ni].right
-            if g.rest_bvh.nodes[right.to_u64()].bounds.intersects(box_b) && sp < 64u64 {
+            let left = nodes[ni].first
+            let right = nodes[ni].right
+            if nodes[right.to_u64()].bounds.intersects(box_b) && sp < 64u64 {
                 stack[sp] = right; sp += 1u64
             }
-            if g.rest_bvh.nodes[left.to_u64()].bounds.intersects(box_b) && sp < 64u64 {
+            if nodes[left.to_u64()].bounds.intersects(box_b) && sp < 64u64 {
                 stack[sp] = left; sp += 1u64
             }
         }
@@ -498,25 +500,25 @@ pub fn SleepGroups.reach(g: SleepGroups, box_b: Bounds, farther: f64, mut out: V
         while sp > 0u64 {
             sp -= 1u64
             let ni = stack[sp].to_u64()
-            if !g.rest_bvh.nodes[ni].bounds.intersects(wide) { continue }
-            let cnt = g.rest_bvh.nodes[ni].count.to_u64()
+            if !nodes[ni].bounds.intersects(wide) { continue }
+            let cnt = nodes[ni].count.to_u64()
             if cnt > 0u64 {
-                let lo = g.rest_bvh.nodes[ni].first.to_u64()
+                let lo = nodes[ni].first.to_u64()
                 for k in lo..(lo + cnt) {
-                    if g.rest_bvh.items[k].bounds.intersects(wide) {
-                        let b = g.rest_bvh.items[k].entry_idx
+                    if items[k].bounds.intersects(wide) {
+                        let b = items[k].entry_idx
                         if !g.within[b.to_u64()] && g.body_group[b.to_u64()] == NONE_U32 {
                             out.push(b)
                         }
                     }
                 }
             } else {
-                let left = g.rest_bvh.nodes[ni].first
-                let right = g.rest_bvh.nodes[ni].right
-                if g.rest_bvh.nodes[right.to_u64()].bounds.intersects(wide) && sp < 64u64 {
+                let left = nodes[ni].first
+                let right = nodes[ni].right
+                if nodes[right.to_u64()].bounds.intersects(wide) && sp < 64u64 {
                     stack[sp] = right; sp += 1u64
                 }
-                if g.rest_bvh.nodes[left.to_u64()].bounds.intersects(wide) && sp < 64u64 {
+                if nodes[left.to_u64()].bounds.intersects(wide) && sp < 64u64 {
                     stack[sp] = left; sp += 1u64
                 }
             }
@@ -808,7 +810,7 @@ pub fn find_sleep_groups(
         manifold_owners: Vec.new<u32>()
         active_manifolds: Vec.new<u32>()
         idle_pairs: 0u64
-        rest_bvh: QueryBvh.empty()
+        rest_bvh: std.Cow.new(QueryBvh.empty())
         stale: true
         asked: false
         floats: false
@@ -867,14 +869,14 @@ pub fn find_sleep_groups(
         }
     }
     if has_old {
-        for k in 0u64..old_g.rest_bvh.items.len() {
-            let it = old_g.rest_bvh.items[k]
+        for k in 0u64..old_g.rest_bvh.view().items.len() {
+            let it = old_g.rest_bvh.view().items[k]
             if !old_g.within[it.entry_idx.to_u64()] {
                 items.push(it)
             }
         }
     }
-    found.rest_bvh = QueryBvh.build(move items)
+    found.rest_bvh = std.Cow.new(QueryBvh.build(move items))
     found.floats = floats
     .Some(move found)
 }
@@ -965,8 +967,8 @@ pub fn merge_partial_events(
 /// updating `g.manifold_owners` and `g.active_manifolds`.
 pub fn merge_partial_manifolds(
     mut g: SleepGroups,
-    mut all_mf: Vec<CachedManifold>,
-    move new_mf: Vec<CachedManifold>,
+    mut all_mf: Vec<std.Cow<CachedManifold>>,
+    move new_mf: Vec<std.Cow<CachedManifold>>,
     new_owners: [u32],
 ) {
     let n_act = g.active_manifolds.len()
@@ -975,7 +977,7 @@ pub fn merge_partial_manifolds(
     if same {
         for k in 0u64..n_act {
             let mi = g.active_manifolds[k].to_u64()
-            if all_mf[mi].a != new_mf[k].a || all_mf[mi].b != new_mf[k].b {
+            if all_mf[mi].view().a != new_mf[k].view().a || all_mf[mi].view().b != new_mf[k].view().b {
                 same = false
                 break
             }
@@ -984,13 +986,13 @@ pub fn merge_partial_manifolds(
     if same {
         for k in 0u64..n_act {
             let mi = g.active_manifolds[k].to_u64()
-            all_mf[mi] = new_mf[k].clone_manifold()
+            all_mf[mi] = new_mf[k].clone()
             g.manifold_owners[mi] = new_owners[k]
         }
         return
     }
     let n_all = all_mf.len()
-    let merged = Vec.with_capacity<CachedManifold>(n_all - n_act + n_new)
+    let merged = Vec.with_capacity<std.Cow<CachedManifold>>(n_all - n_act + n_new)
     let merged_owners = Vec.with_capacity<u32>(n_all - n_act + n_new)
     let next_active = Vec.with_capacity<u32>(n_new)
     let oi: u64 = 0u64
@@ -1002,23 +1004,23 @@ pub fn merge_partial_manifolds(
             ai += 1u64
         }
         if oi < n_all && ni < n_new {
-            if cmp_pair_str(all_mf[oi].a, all_mf[oi].b, new_mf[ni].a, new_mf[ni].b) is .Less {
-                merged.push(all_mf[oi].clone_manifold())
+            if cmp_pair_str(all_mf[oi].view().a, all_mf[oi].view().b, new_mf[ni].view().a, new_mf[ni].view().b) is .Less {
+                merged.push(all_mf[oi].clone())
                 merged_owners.push(g.manifold_owners[oi])
                 oi += 1u64
             } else {
                 next_active.push(merged.len().to_u32())
-                merged.push(new_mf[ni].clone_manifold())
+                merged.push(new_mf[ni].clone())
                 merged_owners.push(new_owners[ni])
                 ni += 1u64
             }
         } else if oi < n_all {
-            merged.push(all_mf[oi].clone_manifold())
+            merged.push(all_mf[oi].clone())
             merged_owners.push(g.manifold_owners[oi])
             oi += 1u64
         } else if ni < n_new {
             next_active.push(merged.len().to_u32())
-            merged.push(new_mf[ni].clone_manifold())
+            merged.push(new_mf[ni].clone())
             merged_owners.push(new_owners[ni])
             ni += 1u64
         }

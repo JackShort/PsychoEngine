@@ -85,29 +85,13 @@ pub struct SimState {
     pub session: Option<UiReplaySession>
     pub world_panels: pe_codec.SortedMap<WorldPanelState>
     pub anchor: UiWorldAnchor
-    pub reactive: ReactiveStore
-    pub virtual_lists: pe_codec.SortedMap<VirtualList>
-    pub tables_omitted: bool = false
+    /// Values that widgets show, and the long lists. Nothing is copied until something writes them.
+    pub reactive: std.Cow<ReactiveStore>
+    pub virtual_lists: std.Cow<pe_codec.SortedMap<VirtualList>>
 }
 
 @derive(Copy)
 pub struct Sim<O> {}
-
-priv fn clone_world_panels(m: pe_codec.SortedMap<WorldPanelState>) -> pe_codec.SortedMap<WorldPanelState> {
-    if m.is_empty() { return pe_codec.SortedMap.new<WorldPanelState>() }
-    let ks = m.keys_cloned()
-    let vs = Vec.with_capacity<WorldPanelState>(m.len())
-    for i in 0u64..m.len() { vs.push(m.val(i).clone_panel()) }
-    pe_codec.SortedMap.from_sorted(move ks, move vs)
-}
-
-priv fn clone_virtual_lists(m: pe_codec.SortedMap<VirtualList>) -> pe_codec.SortedMap<VirtualList> {
-    if m.is_empty() { return pe_codec.SortedMap.new<VirtualList>() }
-    let ks = m.keys_cloned()
-    let vs = Vec.with_capacity<VirtualList>(m.len())
-    for i in 0u64..m.len() { vs.push(m.val(i).clone_list()) }
-    pe_codec.SortedMap.from_sorted(move ks, move vs)
-}
 
 priv fn rebuild_session_for(
     ui: UiPluginState,
@@ -120,7 +104,7 @@ priv fn rebuild_session_for(
     let parsed = std.json.Value.parse(source_json) catch { std.json.Bad { .. } => return .None }
     match try build_session_from_source(parsed, viewport_size[0u64], viewport_size[1u64], ui.seed, ui.active_screen) {
         .Ok(sess) => {
-            sess.sim = ui.clone_state()
+            sess.sim = ui.clone()
             .Some(move sess)
         }
         .Err(_) => .None
@@ -137,21 +121,6 @@ pub fn SimState.sync_anchor(mut s: SimState) {
                 p.position[2u64].to_f64(),
             ))
         }
-    }
-}
-
-pub fn SimState.duplicate(s: SimState) -> SimState {
-    SimState {
-        ui: s.ui.clone_state()
-        source_json: s.source_json.clone()
-        controls_json: s.controls_json.clone()
-        viewport_size: s.viewport_size
-        session: match s.session { .Some(orig) => .Some(orig.clone_session()), .None => .None }
-        world_panels: clone_world_panels(s.world_panels)
-        anchor: s.anchor.clone_anchor()
-        reactive: s.reactive.clone_store()
-        virtual_lists: clone_virtual_lists(s.virtual_lists)
-        tables_omitted: s.tables_omitted
     }
 }
 
@@ -368,48 +337,13 @@ impl pe_plugin.PluginState for SimState {
         pe_plugin.PluginState.restore(mut s.ui, bytes)?
         if std.mem.replace(mut s.session, Option<UiReplaySession>.None) is .Some(taken) {
             let live = move taken
-            live.sim = s.ui.clone_state()
+            live.sim = s.ui.clone()
             s.session = .Some(move live)
         }
     }
 }
 
-impl world.PluginServices for SimState {
-    fn without_tables(s: SimState) -> Option<SimState> {
-        .Some(SimState {
-            ui: s.ui.clone_state()
-            source_json: ""
-            controls_json: ""
-            viewport_size: s.viewport_size
-            session: match s.session { .Some(orig) => .Some(orig.copy_for_step()), .None => .None }
-            world_panels: clone_world_panels(s.world_panels)
-            anchor: UiWorldAnchor.zero()
-            reactive: s.reactive.copy_for_step()
-            virtual_lists: pe_codec.SortedMap.new<VirtualList>()
-            tables_omitted: true
-        })
-    }
-
-    fn take_tables(mut s: SimState, mut from: SimState) {
-        if s.tables_omitted && !from.tables_omitted {
-            std.mem.swap(mut s.source_json, mut from.source_json)
-            std.mem.swap(mut s.controls_json, mut from.controls_json)
-            std.mem.swap(mut s.virtual_lists, mut from.virtual_lists)
-            s.tables_omitted = false
-            from.tables_omitted = true
-        }
-        s.reactive.receive_tables(mut from.reactive)
-        if std.mem.replace(mut s.session, Option<UiReplaySession>.None) is .Some(dst_s) {
-            let own = move dst_s
-            if std.mem.replace(mut from.session, Option<UiReplaySession>.None) is .Some(src_s) {
-                let oth = move src_s
-                own.receive_tables(mut oth)
-                from.session = .Some(move oth)
-            }
-            s.session = .Some(move own)
-        }
-    }
-}
+impl world.PluginServices for SimState {}
 
 impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
     fn id(_p: Sim<O>) -> str { UI_PLUGIN_ID.clone() }
@@ -497,7 +431,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             }
         }
 
-        let session = rebuild_session_for(ui.clone_state(), source_json, vp_size)
+        let session = rebuild_session_for(ui.clone(), source_json, vp_size)
         let st = SimState {
             ui: move ui
             source_json: move source_json
@@ -506,8 +440,8 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             session: move session
             world_panels: move world_panels
             anchor: UiWorldAnchor.zero()
-            reactive: ReactiveStore.new()
-            virtual_lists: pe_codec.SortedMap.new<VirtualList>()
+            reactive: std.Cow.new(ReactiveStore.new())
+            virtual_lists: std.Cow.new(pe_codec.SortedMap.new<VirtualList>())
         }
         st.sync_anchor()
         st
@@ -536,7 +470,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             let screen_or_rev_changed = live.sim.revision != state.ui.revision
                 || live.sim.active_screen != state.ui.active_screen
             if live.has_animated_css || live.tree_stamp == 0u64 || screen_or_rev_changed {
-                live.sim = state.ui.clone_state()
+                live.sim = state.ui.clone()
                 let _ = live.update(t_ms)?
             } else {
                 live.sim.tick = state.ui.tick
@@ -581,10 +515,10 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             state.sync_anchor()
         }
         if state.ui.has_ui && (state.session is .None) {
-            state.session = rebuild_session_for(state.ui.clone_state(), state.source_json, state.viewport_size)
+            state.session = rebuild_session_for(state.ui.clone(), state.source_json, state.viewport_size)
         } else if std.mem.replace(mut state.session, Option<UiReplaySession>.None) is .Some(taken) {
             let live = move taken
-            live.sim = state.ui.clone_state()
+            live.sim = state.ui.clone()
             let _ = live.update(live.time_ms)?
             state.session = .Some(move live)
         }
@@ -621,7 +555,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             match state.session {
                 .Some(sess) => {
                     o.push("focus", if sess.router.input.focus.len() == 0u64 { .Null } else { interface.j_str(sess.router.input.focus) })
-                    o.push("quads", interface.j_u64(sess.atlas.quads.len()))
+                    o.push("quads", interface.j_u64(sess.atlas.view().quads.len()))
                     o.push("commands", interface.j_u64(sess.commands.len()))
                     o.push("drawDigest", interface.j_str(sess.draw_digest()))
                 }
@@ -639,7 +573,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             let limit = match args.get_view("limit") { .Some(v) => v.as_u64() ?? 64u64, .None => 64u64 }
             let hidden = match args.get_view("hidden") { .Some(v) => v.as_bool() ?? false, .None => false }
             match state.session {
-                .Some(sess) => return sess.tree.inspect(sess.router.input, start, limit, hidden).encode()
+                .Some(sess) => return sess.tree.view().inspect(sess.router.input, start, limit, hidden).encode()
                 .None => return "{\"nodes\":[],\"total\":0}"
             }
         }
@@ -647,7 +581,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             let id = match args.get_view("id") { .Some(.Str { value }) => value.clone(), _ => fail pe_plugin.PluginError.InvalidCommand { reason: "ui.element requires id" } }
             match state.session {
                 .Some(sess) => {
-                    let elems = sess.tree.elements()
+                    let elems = sess.tree.view().elements()
                     for i in 0u64..elems.len() {
                         if elems[i].about.id == id { return elems[i].to_json().encode() }
                     }
@@ -675,7 +609,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
                 .Some(sess) => {
                     let o = std.json.object()
                     o.push("drawDigest", interface.j_str(sess.draw_digest()))
-                    o.push("report", sess.atlas.report())
+                    o.push("report", sess.atlas.view().report())
                     return o.finish().encode()
                 }
                 .None => return "{\"drawDigest\":\"\",\"report\":{\"quads\":0,\"panels\":0}}"
@@ -722,7 +656,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             state.ui.set_active_screen(screen)?
             if std.mem.replace(mut state.session, Option<UiReplaySession>.None) is .Some(taken) {
                 let live = move taken
-                live.sim = state.ui.clone_state()
+                live.sim = state.ui.clone()
                 state.session = .Some(move live)
             }
             let o = std.json.object()
@@ -742,7 +676,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
                     fail e
                 }
             }
-            state.ui = live.sim.clone_state()
+            state.ui = live.sim.clone()
             state.ui.tick = at.tick
             let focus = live.router.input.focus.clone()
             let cmd_cnt = live.commands.len()

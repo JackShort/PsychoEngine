@@ -17,7 +17,7 @@ priv struct Walker {
     /// `NO_PLACE` for one that is not in the world
     place: u64
     shape: Shape
-    built: Built
+    built: std.Cow<Built>
     layer: u32
     mask: u32
     ground: bool
@@ -57,13 +57,13 @@ priv fn travel_to(p: pe_math.DVec3, d: pe_math.DVec3, hit: Option<Found>) -> pe_
 priv fn Walker.first(
     k: Walker, w: Physics, x: QueryIndex, terrain: Terrain, p: pe_math.DVec3, q: pe_math.DQuat, d: pe_math.DVec3, led: bool, besides: u64,
 ) -> Option<Found> {
-    k.first_of(w, x, terrain, k.shape, k.built.duplicate(), p, q, d, led, besides)
+    k.first_of(w, x, terrain, k.shape, k.built.clone(), p, q, d, led, besides)
 }
 
 /// The first thing that a solid meets, besides the walker itself and one more place. Without a way it
 /// is the one that it is deepest in.
 priv fn Walker.first_of(
-    k: Walker, w: Physics, x: QueryIndex, terrain: Terrain, shape: Shape, move built: Built, p: pe_math.DVec3, q: pe_math.DQuat, d: pe_math.DVec3,
+    k: Walker, w: Physics, x: QueryIndex, terrain: Terrain, shape: Shape, move built: std.Cow<Built>, p: pe_math.DVec3, q: pe_math.DQuat, d: pe_math.DVec3,
     led: bool, besides: u64,
 ) -> Option<Found> {
     let a = Asked.new_in(shape, move built, p, q, d, w.config.plane)
@@ -97,9 +97,9 @@ priv fn Walker.carried(
     k: Walker, w: Physics, x: QueryIndex, terrain: Terrain, p: pe_math.DVec3, facing: pe_math.DQuat, floor: Found,
 ) -> (pe_math.DVec3, pe_math.DQuat, Option<Found>) {
     if floor.place == GROUND_PLACE { return (p, facing, .None) }
-    if !(w.entries[floor.place].body.kind is .Kinematic) { return (p, facing, .None) }
-    let (at, turned) = w.entries[floor.place].stand(false)
-    let (end, end_turned) = w.entries[floor.place].stand(true, w.step_rate)
+    if !(w.entries[floor.place].view().body.view().kind is .Kinematic) { return (p, facing, .None) }
+    let (at, turned) = w.entries[floor.place].view().stand(false)
+    let (end, end_turned) = w.entries[floor.place].view().stand(true, w.step_rate)
     let turn = end_turned.mul_quat(turned.conjugate()).normalize()
     let next = if k.request.carry_rotation { turn.mul_quat(facing).normalize() } else { facing }
     let delta = end.add(turn.mul_vec3(p.sub(at))).sub(p)
@@ -142,7 +142,7 @@ priv fn Walker.tread(
     let hit = match k.shape {
         .Capsule { radius, half_height } => {
             let foot = from.sub(q.mul_vec3(pe_math.DVec3.unit_y()).scale(half_height.to_f64()))
-            k.first_of(w, x, terrain, .Sphere { radius: radius }, .None, foot, q, down, true, NO_PLACE)
+            k.first_of(w, x, terrain, .Sphere { radius: radius }, std.Cow.new(Built.None), foot, q, down, true, NO_PLACE)
         }
         _ => k.first(w, x, terrain, from, q, down, true, NO_PLACE)
     }
@@ -355,7 +355,7 @@ priv fn Walker.plan(
     if turned { m.rotation = .Some([zero_f32(facing.x.to_f32()), zero_f32(facing.y.to_f32()), zero_f32(facing.z.to_f32()), zero_f32(facing.w.to_f32())]) }
     if ground is .Some(h) {
         m.grounded = true
-        m.support = .Some(if h.place == GROUND_PLACE { GROUND_ID.clone() } else { entries[h.place].id.clone() })
+        m.support = .Some(if h.place == GROUND_PLACE { GROUND_ID.clone() } else { entries[h.place].view().id.clone() })
         m.normal = arr_f32(h.cast.contact.n)
     }
     if !m.fits() { return .Err("Invalid character movement report") }
@@ -393,7 +393,7 @@ fn Hit.fits(h: Hit) -> bool {
 
 /// Whether the body with this name, or the ground, is at a place.
 priv fn Physics.is_at(w: Physics, place: u64, id: str) -> bool {
-    if place == GROUND_PLACE { id == GROUND_ID } else { w.entries[place].id == id }
+    if place == GROUND_PLACE { id == GROUND_ID } else { w.entries[place].view().id == id }
 }
 
 /// The least upward part of a normal that can be stood on.
@@ -403,20 +403,20 @@ priv fn CharacterMove.floor_y(m: CharacterMove) -> f64 {
 }
 
 priv fn plan_walk(w: Physics, x: QueryIndex, terrain: Terrain, place: u64, request: CharacterMove) -> Result<Movement, str> {
-    let e = w.entries[place]
+    let e = w.entries[place].view()
     let frame: Option<CarrierStep> = .None
     let up = pe_math.DVec3.unit_y()
     if e.pose.frame is .Some(id) {
         let (known, at) = w.find_body(id)
-        if known && w.entries[at].pose.enabled {
-            let (p, q) = w.entries[at].stand(false)
-            let (end_p, end_q) = w.entries[at].stand(true, w.step_rate)
+        if known && w.entries[at].view().pose.enabled {
+            let (p, q) = w.entries[at].view().stand(false)
+            let (end_p, end_q) = w.entries[at].view().stand(true, w.step_rate)
             frame = .Some(CarrierStep { p: p, q: q, end_p: end_p, end_q: end_q })
             up = end_q.mul_vec3(up).normalize()
         }
     }
     let k = Walker {
-        place: place, shape: e.body.shape.clone_shape(), built: e.built.duplicate(), layer: e.body.layer, mask: e.body.mask, ground: e.body.terrain
+        place: place, shape: e.body.view().shape.clone_shape(), built: e.built.clone(), layer: e.body.view().layer, mask: e.body.view().mask, ground: e.body.view().terrain
         request: request, floor_y: request.floor_y(), up: up, still: false
     }
     let facing = match e.target { .Some((_, q)) => q, .None => e.pose.rotation }
@@ -445,7 +445,7 @@ pub fn QueryIndex.walk(
     if !physics_within(stride, 0.0001f32, MAX_POSITION) { return .Err("A walk needs a stride above 0 metres") }
     let level = pe_math.DQuat.identity()
     let k = Walker {
-        place: NO_PLACE, shape: body.shape.clone_shape(), built: Built.of(body.shape), layer: body.layer, mask: body.mask, ground: body.terrain
+        place: NO_PLACE, shape: body.shape.clone_shape(), built: std.Cow.new(Built.of(body.shape)), layer: body.layer, mask: body.mask, ground: body.terrain
         request: request, floor_y: request.floor_y(), up: pe_math.DVec3.unit_y(), still: true
     }
     if ignore is .Some(id) {
@@ -474,7 +474,7 @@ pub fn QueryIndex.walk(
 
     let at = arr_f32(p)
     let stands = true
-    let stepped_on: Option<str> = .Some(if ground.place == GROUND_PLACE { GROUND_ID.clone() } else { w.entries[ground.place].id.clone() })
+    let stepped_on: Option<str> = .Some(if ground.place == GROUND_PLACE { GROUND_ID.clone() } else { w.entries[ground.place].view().id.clone() })
     let idle = 0u32
     while true {
         // It heads for the goal like one that follows a way, since a slope can turn it aside. A drop
@@ -505,7 +505,7 @@ pub fn Physics.move_and_slide(w: Physics, terrain: Terrain, id: str, request: Ch
     if w.config.plane is .Some(pl) { pl.linear(request.displacement)? }
     let (known, place) = w.find_body(id)
     if !known { return .Err("Unknown body ${id}") }
-    if !(w.entries[place].body.kind is .Kinematic) || w.entries[place].body.sensor || !w.entries[place].pose.enabled {
+    if !(w.entries[place].view().body.view().kind is .Kinematic) || w.entries[place].view().body.view().sensor || !w.entries[place].view().pose.enabled {
         return .Err("Character movement needs an enabled, solid kinematic body")
     }
     plan_walk(w, QueryIndex.none(w), terrain, place, request)
@@ -537,13 +537,13 @@ pub fn Physics.predict_character_step(
     let built = Built.of(transient.shape)
     let index = w.query_index_where(|e: BodyEntry| -> bool {
         let skipped = match ignore { .Some(id) => e.id == id, .None => false }
-        !skipped && (!static_only || (e.body.kind is .Static))
+        !skipped && (!static_only || (e.body.view().kind is .Static))
     })
     let ground_ok = transient.terrain && match ignore { .Some(id) => id != GROUND_ID, .None => true }
     let k = Walker {
         place: NO_PLACE
         shape: transient.shape.clone_shape()
-        built: move built
+        built: std.Cow.new(move built)
         layer: transient.layer
         mask: transient.mask
         ground: ground_ok

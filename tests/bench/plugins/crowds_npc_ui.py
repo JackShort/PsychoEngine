@@ -1394,9 +1394,8 @@ WORKLOADS: List[Tuple[str, common.SubsystemSpec]] = [
             check_prereqs=_check_cli_engine,
             run_sample=run_crowds_crossing,
             root_cause_hint=(
-                "Venom per-tick SimState::without_tables -> CrowdsState.clone_state() "
-                "(plugins/crowds/src/world_plugin.blood:995-1001, sim.blood:1356-1377) runs full PECR "
-                "binary serialize + JSON config encode/parse + restore + steer_rebuild_derived every tick"
+                "Steering, neighbour search and flow of 300 agents (plugins/crowds/src/steer.blood); "
+                "the copy of a tick shares every table"
             ),
         ),
     ),

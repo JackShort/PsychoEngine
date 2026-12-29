@@ -3356,7 +3356,7 @@ priv fn svc_audio_occ_mat(cfg: SvcAudioOccCfg, id: str, phys: world.Physics) -> 
     }
     let (found, bidx) = phys.find_body(id)
     if found {
-        let blayer = phys.entries[bidx].body.layer
+        let blayer = phys.entries[bidx].view().body.view().layer
         for i in 0u64..cfg.layers.len() {
             if (cfg.layers[i].mask & blayer) != 0u32 {
                 if cfg.materials.get_cloned(cfg.layers[i].material) is .Some(m) { return m }
@@ -6436,40 +6436,27 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     let fork_tick = tick_of(args, "tick", 0u32)?
     let exp_flag = j_opt_bool(args, "experiment", false)
     let hooks = svc.runner.world_hooks
-    let cached_vec = Vec.new<EngineCompiledSession>()
-    if svc.runner.compiled.remove(rid) is .Some(s) {
-        cached_vec.push(move s)
+    let sessions = Vec.new<EngineCompiledSession>()
+    if svc.runner.compiled.remove(rid) is .Some(s) { sessions.push(move s) }
+    let handle = svc.runner.runs.val(idx).plugin_handle
+    let forked = fork_project_run_live(mut svc.runner.runs.vals[idx].run, fork_tick, hooks, handle, mut sessions)
+    let parent: view ManagedRun<world.StillModule> = svc.runner.runs.val(idx)
+    let forked_res: Result<ManagedRun<world.StillModule>, EngineFault> = match move forked {
+        .Ok((child_run, child_handle)) => .Ok(ManagedRun {
+            id: ""
+            session_id: parent.session_id.clone()
+            revision: parent.run.revision_at(fork_tick, parent.revision)
+            origin: .Some(parent.id.clone())
+            experiment: parent.experiment || exp_flag
+            run: move child_run
+            version: 0u32
+            stream: 0u32
+            plugin_handle: child_handle
+        })
+        .Err(why) => .Err(EngineFault.new("sim_error", why))
     }
-    let forked_pair = svc.runner.runs.with_val_mut_arg(
-        idx,
-        (fork_tick, exp_flag, hooks, move cached_vec),
-        |mut mr: ManagedRun<world.StillModule>, move p: (u32, bool, Option<WorldPluginHooks>, Vec<EngineCompiledSession>)| -> (Vec<EngineCompiledSession>, Result<(ManagedRun<world.StillModule>, str), EngineFault>) {
-            let (ft, ef, hk, cvec) = move p
-            let (child_run, child_handle) = match fork_project_run_live(mut mr.run, ft, hk, mr.plugin_handle, mut cvec) {
-                .Ok(pair) => move pair
-                .Err(why) => return (move cvec, .Err(EngineFault.new("sim_error", why)))
-            }
-            let new_mr = ManagedRun {
-                id: ""
-                session_id: mr.session_id.clone()
-                revision: mr.run.revision_at(ft, mr.revision)
-                origin: .Some(mr.id.clone())
-                experiment: mr.experiment || ef
-                run: move child_run
-                version: 0u32
-                stream: 0u32
-                plugin_handle: child_handle
-            }
-            (move cvec, .Ok((move new_mr, mr.id.clone())))
-        },
-    )
-    let (back_vec, forked_res) = move forked_pair
-    if !back_vec.is_empty() {
-        if (try back_vec.pop()) is .Ok(s) {
-            let _ = svc.runner.compiled.insert(rid.clone(), move s)
-        }
-    }
-    let (new_mr, parent_id) = forked_res?
+    if sessions.try_pop() is .Some(s) { let _ = svc.runner.compiled.insert(rid.clone(), move s) }
+    let new_mr = forked_res?
     let editions = match compiled_editions(new_mr.run, svc.runner.world_hooks) {
         .Ok(sessions) => move sessions
         .Err(fault) => {
@@ -6482,7 +6469,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
         let _ = svc.runner.compiled.insert(new_rid.clone(), move live)
     }
     svc.persist_run_to_store(new_rid)
-    let out = with_members(info, ",\"parent\":\"${parent_id}\"")
+    let out = with_members(info, ",\"parent\":\"${rid}\"")
     out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
     .Ok(out)
 }
@@ -7078,7 +7065,7 @@ test "compiled_pe_frame_dialogue_kit_route_play_and_cross_process_hydration" {
             }
             // Simulate separate CLI subprocess by clearing in-memory runner & closing compiled handles!
             svc.close_all_compiled_runs()
-            svc.runner.runs = pe_codec.SortedMap.new<ManagedRun<world.StillModule>>()
+            svc.runner.runs = pe_codec.Registry.new<ManagedRun<world.StillModule>>()
             let st_s = match svc.run_compiled_op_with_host("", "run.step", "{\"session\":\"${sid}\",\"run\":\"${run_a}\",\"expectedTick\":${ci},\"ticks\":1,\"requestKey\":\"st${t}\"}") {
                 .Ok(s) => s
                 .Err(e) => { std.test.assert_eq("run.step ${t}: ${e.message}", e.code, ""); return }
@@ -7087,7 +7074,7 @@ test "compiled_pe_frame_dialogue_kit_route_play_and_cross_process_hydration" {
         }
         // Clear in-memory runner again before `play.inspect` and `run.recording`!
         svc.close_all_compiled_runs()
-        svc.runner.runs = pe_codec.SortedMap.new<ManagedRun<world.StillModule>>()
+        svc.runner.runs = pe_codec.Registry.new<ManagedRun<world.StillModule>>()
         let insp_a = object_value(match svc.run_compiled_op_with_host("", "play.inspect", "{\"session\":\"${sid}\",\"run\":\"${run_a}\"}") {
             .Ok(s) => s
             .Err(e) => { std.test.assert_eq("play.inspect a: ${e.message}", e.code, ""); return }
@@ -7108,7 +7095,7 @@ test "compiled_pe_frame_dialogue_kit_route_play_and_cross_process_hydration" {
             .Err(e) => { std.test.assert_eq("run.start c: ${e.message}", e.code, ""); return }
         }), "run") ?? ""
         svc.close_all_compiled_runs()
-        svc.runner.runs = pe_codec.SortedMap.new<ManagedRun<world.StillModule>>()
+        svc.runner.runs = pe_codec.Registry.new<ManagedRun<world.StillModule>>()
         let rec_c_wrap = object_value(match svc.run_compiled_op_with_host("", "run.recording", "{\"session\":\"${sid}\",\"run\":\"${run_c}\"}") {
             .Ok(s) => s
             .Err(e) => { std.test.assert_eq("run.recording c: ${e.message}", e.code, ""); return }

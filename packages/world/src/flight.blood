@@ -181,7 +181,7 @@ fn Arcade.start_flight(mut a: Arcade, id: str, tick: u32, mut change: ActorChang
         return .Ok(())
     }
     let (is_body, at_body) = a.physics.find_body(id)
-    if change.navigate_json is .Some(_) || (is_body && a.physics.entries[at_body].body.kind is .Dynamic) {
+    if change.navigate_json is .Some(_) || (is_body && a.physics.entries[at_body].view().body.view().kind is .Dynamic) {
         return .Err("flight needs an actor that neither navigates nor has a dynamic Body")
     }
     let .Some(pose) = a.poses.get_view(id) else { return .Err("unknown driver ${id}") }
@@ -207,10 +207,10 @@ fn Arcade.fly(mut a: Arcade, tick: u32) -> Result<(), str> {
         let .Some(key) = a.runtime.flights.key_at(i) else { continue }
         let .Some(who) = a.poses.ref_of(key) else { ended.push(key.to_owned()); continue }
         let slot = who.index.to_u64()
-        let actor = if slot < a.sdk.actors.len() && a.sdk.actors[slot].id == key { slot }
+        let actor = if slot < a.sdk.actor_count() && a.sdk.actor(slot).id == key { slot }
             else if a.sdk.find_actor(key) is .Some(ai) { ai }
             else { ended.push(key.to_owned()); continue }
-        if a.sdk_on && !a.sdk.actors[actor].active { ended.push(key.to_owned()); continue }
+        if a.sdk_on && !a.sdk.actor(actor).active { ended.push(key.to_owned()); continue }
         let body = a.physics.find_body_present(key) is .Some(_)
         if a.runtime.frozen_actor(key) || (body && locked) { continue }
         let f = a.runtime.flights.val(i)
@@ -225,13 +225,13 @@ fn Arcade.fly(mut a: Arcade, tick: u32) -> Result<(), str> {
                 change.translation = .Some(point)
                 change.rotation = .Some(turn)
                 if a.change_actor(actor, change) is .Err(why) {
-                    return .Err("actors.${a.sdk.actors[actor].id}: ${why}")
+                    return .Err("actors.${a.sdk.actor(actor).id}: ${why}")
                 }
             } else {
                 let _ = a.poses.place(who, point, turn)
-                a.sdk.editing_actor(actor)
-                a.sdk.actors[actor].translation = point
-                a.sdk.actors[actor].rotation = turn
+                let own = a.sdk.edit_actor(actor)
+                own[0u64].translation = point
+                own[0u64].rotation = turn
             }
         }
         if done && f.hide {
@@ -239,19 +239,19 @@ fn Arcade.fly(mut a: Arcade, tick: u32) -> Result<(), str> {
                 pose.visible = false
                 if pose.emitter.take() is .Some(eb) {
                     let bx = move eb
-                    let sl = bx.view_of_mut()
+                    let sl = bx.edit()
                     sl[0u64].rate = 0.0f32
                     pose.emitter = .Some(move bx)
                 }
                 if pose.light.take() is .Some(lb) {
                     let bx = move lb
-                    let sl = bx.view_of_mut()
+                    let sl = bx.edit()
                     sl[0u64].lumens = 0.0f32
                     pose.light = .Some(move bx)
                 }
             })
-            a.sdk.editing_actor(actor)
-            a.sdk.actors[actor].visible = false
+            let own = a.sdk.edit_actor(actor)
+            own[0u64].visible = false
         }
     }
     for id in move ended { let _ = a.runtime.flights.remove(id) }

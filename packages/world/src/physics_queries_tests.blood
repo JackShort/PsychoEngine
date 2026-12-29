@@ -48,22 +48,23 @@ priv fn asked_told(w: Physics, query: PhysicsQuery) -> str {
     }
 }
 
-test "recorded rollback rebuilds the collision trees from retained geometry" {
+test "a copy of the world shares its collision trees and answers alike" {
     let active = world_to_ask()
-    let saved = active.copy_physics(false)
-    assert saved.entries[1u64].built is .None
-    assert active.entries[1u64].built is .Tree { .. }
-    saved.rebuild_shapes()
-    assert saved.entries[1u64].built is .Tree { .. }
+    let saved = active.clone_physics()
+    assert saved.entries[1u64].shares(active.entries[1u64])
+    assert saved.entries[1u64].view().built.view() is .Tree { .. }
     let cast = ray_down(4.25f32, 0.2f32, 12.0f32)
     assert asked_told(active, cast) == "sheet "
     assert asked_told(saved, cast) == "sheet "
+    assert active.remove("sheet") is .Ok(_)
+    assert asked_told(active, cast) == ""
+    assert asked_told(saved, cast) == "sheet "
 }
 
-test "aborting a recorded tick restores changed and newly introduced materials and collision reads" {
+test "a tick that fails restores changed and newly introduced materials and collision reads" {
     let game = Arcade.bare(world_to_ask(), Terrain.flat(-20.0f32), -1000.0f32, SdkStore.new("stage"))
     for id in ["painted", "fresh"] {
-        game.sdk.actors.push(SdkActor {
+        game.sdk.register_actor(SdkActor {
             id: id.clone(), pool: .None, active: true, generation: 1u32
             translation: [0.0f32;3], rotation: IDENTITY_QUAT, scale: [1.0f32;3], visible: true
             components: pe_codec.SortedMap.new<str>(), bindings: []
@@ -73,9 +74,8 @@ test "aborting a recorded tick restores changed and newly introduced materials a
     let edit = ActorChange.none()
     edit.materials_json = .Some(r#"{"body":{"opacity":0.75}}"#)
     assert game.change_actor(0u64, edit) is .Ok(())
-    let saved = game.before_recorded()
-    assert saved.physics.entries[1u64].built is .None && saved.runtime.actor_materials.is_empty()
-    game.poses.stage()
+    let kept = game.before_tick()
+    assert kept.physics.entries[1u64].shares(game.physics.entries[1u64]) && kept.runtime.actor_materials.shares(game.runtime.actor_materials)
     edit.materials_json = .Some(r#"{"body":{"opacity":0.25}}"#)
     edit.visible = .Some(false)
     assert game.change_actor(0u64, edit) is .Ok(())
@@ -84,12 +84,12 @@ test "aborting a recorded tick restores changed and newly introduced materials a
     assert game.physics.remove("sheet") is .Ok(())
     let ray = ray_down(4.25f32, 0.2f32, 12.0f32)
     assert asked_told(game.physics, ray) == ""
-    game.abort_recorded(move saved)
+    game = move kept
     assert asked_told(game.physics, ray) == "sheet "
-    assert game.sdk.actors[0u64].visible && game.sdk.actors[1u64].visible
+    assert game.sdk.actor(0u64).visible && game.sdk.actor(1u64).visible
     assert game.runtime.actor_materials.len() == 1u64 && !game.runtime.actor_materials.contains("fresh")
     let .Some(painted) = game.runtime.actor_materials.get_view("painted") else { assert false; return }
-    let .Some(body) = painted.slots.get_view("body") else { assert false; return }
+    let .Some(body) = painted.slots.view().get_view("body") else { assert false; return }
     assert body.opacity == .Some(0.75f32)
 }
 
@@ -117,7 +117,7 @@ test "questions that main refuses are refused with its sentence" {
     assert asked_told(w, ray_down(0.0f32, 0.0f32, -1.0f32)) == "Ray requires a finite direction and nonnegative distance up to 100 km"
     let ball: Shape = .Sphere { radius: 0.5f32 }
     assert asked_told(w, .Sweep { shape: ball.clone_shape(), translation: at, rotation: IDENTITY_QUAT, displacement: [0.0f32, 200000.0f32, 0.0f32], filter: bodies_only() }) == "Invalid sweep displacement"
-    let sheet = w.entries[1u64].body.shape.clone_shape()
+    let sheet = w.entries[1u64].view().body.view().shape.clone_shape()
     assert asked_told(w, .Overlap { shape: sheet.clone_shape(), translation: at, rotation: IDENTITY_QUAT, filter: bodies_only() }) == "Sweep and overlap require a convex shape or a compound of convex solids, cylinders and cones"
     let f = bodies_only()
     f.limit = 0u64
@@ -200,7 +200,7 @@ test "a vertical line meets the faces of meshes, and their normals point up" {
     assert one.len() == 1u64 && other.len() == 1u64
     assert one[0u64].point == [4.5f32, 2.0f32, 0.25f32]
     assert one[0u64].normal == [0.0f32, 1.0f32, 0.0f32] && other[0u64].normal == [0.0f32, 1.0f32, 0.0f32]
-    assert w.entries[one[0u64].entry].id == "sheet"
+    assert w.entries[one[0u64].entry].view().id == "sheet"
     assert beside.is_empty()
 }
 
@@ -303,7 +303,7 @@ test "a diagonal tests only the bodies on its way" {
     }
     let index = p.query_index()
     let a = Asked.new(
-        .Sphere { radius: 0.0f32 }, .None,
+        .Sphere { radius: 0.0f32 }, std.Cow.new(Built.None),
         pe_math.DVec3.new(-1.0, 0.0, -1.0), pe_math.DQuat.identity(), pe_math.DVec3.new(71.0, 0.0, 71.0),
     )
     let boxed = index.count_near_probe(p, QueryProbe.box_only(a.space))
@@ -534,10 +534,11 @@ test "indexed body lookups follow the keys of each snapshot" {
     for k in 0u64..500u64 {
         assert base.insert(snap_body_key(2u64 * k), wall.clone_body(), [k.to_f32(), 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
     }
-    // Never indexes mid-batch; indexing starts on the next snapshot clone.
-    assert base.body_slots.is_empty()
+    // Never indexes mid-batch. A tick asks for the index before it begins, and its copies share it.
+    assert base.body_slots.view().is_empty()
+    base.prepare_reads()
     let first = base.clone_physics()
-    assert !first.body_slots.is_empty()
+    assert !first.body_slots.view().is_empty() && first.body_slots.shares(base.body_slots)
     for k in 0u64..1000u64 {
         let key = snap_body_key(k)
         let got = first.pose(key)
@@ -549,21 +550,22 @@ test "indexed body lookups follow the keys of each snapshot" {
     }
     // Mutating an existing body preserves `body_slots` on `next` without disturbing `first`.
     let next = first.clone_physics()
-    assert !next.body_slots.is_empty()
+    assert !next.body_slots.view().is_empty()
     assert next.apply(snap_body_key(40u64), .Teleport { translation: [999.0f32, 0.0f32, 0.0f32], rotation: IDENTITY_QUAT }) is .Ok(_)
-    assert !next.body_slots.is_empty()
+    assert !next.body_slots.view().is_empty()
     let .Some(np) = next.pose(snap_body_key(40u64)) else { assert false; return }
     let .Some(fp) = first.pose(snap_body_key(40u64)) else { assert false; return }
     assert np.translation[0u64] == 999.0f32 && fp.translation[0u64] == 20.0f32
 
-    // Structural edits clear `body_slots` on `next`; cloning into `after` builds a fresh index.
+    // Structural edits clear `body_slots` on `next`, and `after` gets a fresh index.
     for k in 0u64..200u64 {
         assert next.remove(snap_body_key(2u64 * k)) is .Ok(_)
         assert next.insert(snap_body_key(2u64 * k + 1u64), wall.clone_body(), [k.to_f32() + 1000.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
     }
-    assert next.body_slots.is_empty()
+    assert next.body_slots.view().is_empty()
     let after = next.clone_physics()
-    assert !after.body_slots.is_empty()
+    after.prepare_reads()
+    assert !after.body_slots.view().is_empty() && next.body_slots.view().is_empty()
     for k in 0u64..1000u64 {
         let key = snap_body_key(k)
         let f_got = first.pose(key)
@@ -604,9 +606,9 @@ test "clustered hints wrap then use the ordered keys" {
         assert w.insert(keys[i], wall.clone_body(), [1000.0f32 + i.to_f32(), 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
     }
     assert w.entries.len() == count
-    assert w.body_slots.is_empty()
+    assert w.body_slots.view().is_empty()
     w.prepare_reads()
-    assert !w.body_slots.is_empty()
+    assert !w.body_slots.view().is_empty()
     let before = w.clone_physics()
     for i in 0u64..keys.len() {
         let got = w.pose(keys[i])
@@ -633,7 +635,7 @@ test "clustered hints wrap then use the ordered keys" {
     let batch = Vec.with_capacity<Remains>(1u64)
     batch.push(move rem)
     assert wreck.replace_own_solids(move batch) is .Ok(_)
-    assert !wreck.body_slots.is_empty()
+    assert !wreck.body_slots.view().is_empty()
     let .Some(rp) = wreck.pose("x0") else { assert false; return }
     std.test.assert_eq("replaced x0", rp.translation[0u64], 5.0f32)
 }

@@ -2,7 +2,7 @@
 """Static & structural performance-fault CI guardrails for Pure-Venom PsychoEngine.
 
 Prevents systemic Venom memory/copy faults (such as 45fa6c9bf, 96e448fee, per-tick
-snapshot/restore storms, PluginSet table-handoff drift, O(n^2) Vec.remove(0) loops,
+snapshot/restore storms, plugin states copied instead of shared, O(n^2) Vec.remove(0) loops,
 and large @derive(Copy) structs) from ever silently regressing into the codebase.
 
 Guards:
@@ -22,19 +22,18 @@ Guards:
          when `<box>` is a `std.Box<...>` or boxed slot/handle
        - Audits `plugins/*/src/world_plugin.blood`, `packages/pe-stock/src/plugins.blood`,
          `targets/player-web/src/web_plugins.blood`, and `targets/pe/src/world_plugins.blood`
-         copy helpers (`clone_*`, `*without_tables*`, `*duplicate*`, `move_tables`)
+         copy helpers (`clone_*`, `*duplicate*`)
   3. Forbidden Snapshot/Restore or JSON Re-parse Inside Per-Tick Plugin Copy:
        - Scans `plugins/*/src/world_plugin.blood` inside `fn duplicate(`,
-         `fn without_tables(`, and `fn clone_state(` (and `fn clone_sim(` / `Clone.clone`
-         under `--strict-plugins`) for `PluginState.snapshot`, `PluginState.restore`,
+         and `fn clone_state(` (and `fn clone_sim(` / `Clone.clone` under
+         `--strict-plugins`) for `PluginState.snapshot`, `PluginState.restore`,
          `rebuild_session`, `Value.parse`, or `json.parse`
-  4. Cross-Player `PluginSet` Table-Handoff Parity Check:
-       - Discovers every plugin in `plugins/*/src/world_plugin.blood` implementing
-         `fn without_tables(` and verifies ALL THREE shipping `PluginSet`s
-         (`DesktopPluginSet`, `WebPluginSet`, `PeWorldPluginSet`) wire every such plugin
-         into BOTH `*copy_slots_without_tables` AND `fn move_tables(`
-       - Verifies `targets/pe/src/custom_player.blood` (and `custom_player_text.blood`)
-         detect and wire `without_tables` cleanly
+  4. Shared Plugin States:
+       - Every plugin state in the slots of the three shipping `PluginSet`s
+         (`DesktopPluginSet`, `WebPluginSet`, `PeWorldPluginSet`) and in the text of a custom
+         player is a `std.Cow`: the copies of a tick share it until one of them changes it
+       - No plugin, set or world file brings back a second copy that leaves tables out and
+         is handed them afterwards (`without_tables`, `take_tables`, `move_tables`, `hand_tables`)
   5. Zero-Alloc & Struct-Layout Static Check (`blood-lint.json`):
        - Verifies `blood-lint.json` does not suppress `remove_front_in_loop`,
          `large_copy_struct`, `needless_clone`, `redundant_self_copy`,
@@ -160,19 +159,16 @@ SHIPPING_PLUGIN_SETS: tuple[dict[str, str], ...] = (
         "name": "DesktopPluginSet",
         "path": "packages/pe-stock/src/plugins.blood",
         "slots_struct": "DesktopPluginSlots",
-        "copy_fn": "dp_copy_slots_without_tables",
     },
     {
         "name": "WebPluginSet",
         "path": "targets/player-web/src/web_plugins.blood",
         "slots_struct": "WebPluginSlots",
-        "copy_fn": "copy_slots_without_tables",
     },
     {
         "name": "PeWorldPluginSet",
         "path": "targets/pe/src/world_plugins.blood",
         "slots_struct": "PeWorldPluginSlots",
-        "copy_fn": "pe_copy_slots_without_tables",
     },
 )
 
@@ -1048,13 +1044,12 @@ def guard_box_value_copy(root: Path) -> dict[str, Any]:
                         violations.append(rec)
 
         # 2d. PluginSet & world_plugin helper audit: forbid ANY `let ... = <expr>.view_of()[0u64]`
-        # inside `clone_*`, `*without_tables*`, `*duplicate*`, `move_tables` helpers.
+        # inside `clone_*`, `*duplicate*` helpers.
         if rel in PLUGIN_HELPER_FILES or rel.endswith("/world_plugin.blood"):
             helper_fns = extract_named_functions(
                 text,
                 masked,
-                r"(?:clone_[A-Za-z0-9_]*|[A-Za-z0-9_]*without_tables[A-Za-z0-9_]*|"
-                r"[A-Za-z0-9_]*duplicate[A-Za-z0-9_]*|move_tables)",
+                r"(?:clone_[A-Za-z0-9_]*|[A-Za-z0-9_]*duplicate[A-Za-z0-9_]*)",
             )
             helper_let_re = re.compile(
                 r"\blet[ \t]+(?:mut[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?::[ \t]*[^=\n]+)?="
@@ -1114,7 +1109,7 @@ def guard_plugin_copy_purity(
     plugins_dir = root / "plugins"
     world_plugin_files = sorted(plugins_dir.glob("*/src/world_plugin.blood")) if plugins_dir.is_dir() else []
 
-    always_fn_pat = r"(?:duplicate|without_tables|clone_state)"
+    always_fn_pat = r"(?:duplicate|clone_state)"
     strict_extra_pat = r"(?:clone_sim|clone)"
 
     for path in world_plugin_files:
@@ -1145,7 +1140,7 @@ def guard_plugin_copy_purity(
                         "snippet": raw_line,
                         "message": (
                             f"plugin `{plugin_name}` calls `{pat_name}` inside per-tick copy "
-                            f"helper `{fn['name']}` (use direct field copy / `without_tables`)"
+                            f"helper `{fn['name']}` (share the large parts in `std.Cow` and copy the fields)"
                         ),
                     }
                     if is_extra and not strict_plugins:
@@ -1174,295 +1169,86 @@ def guard_plugin_copy_purity(
 
 
 # ---------------------------------------------------------------------------
-# Guard 4: Cross-Player `PluginSet` Table-Handoff Parity Check
+# Guard 4: Shared Plugin States
 # ---------------------------------------------------------------------------
 
-def _parse_slots_namespace_map(slots_body: str) -> dict[str, str]:
-    """Parse `*PluginSlots` struct fields -> `{namespace: field_name}`."""
-    ns_to_field: dict[str, str] = {}
-    field_re = re.compile(
-        r"\b(?:pub\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*Option\s*<\s*"
-        r"(?:(?:std\.)?Box\s*<\s*)?([A-Za-z_][A-Za-z0-9_]*)\.SimState\s*>?"
-    )
-    for m in field_re.finditer(slots_body):
-        field_name, ns = m.group(1), m.group(2)
-        ns_to_field[ns] = field_name
-    return ns_to_field
+HANDOVER_RE = re.compile(
+    r"\bfn\s+(?:[A-Za-z_][A-Za-z0-9_]*\.)?((?:[A-Za-z0-9_]*without_tables|take_tables|move_tables|hand_tables)[A-Za-z0-9_]*)\s*[<(]"
+)
+STATE_FIELD_RE = re.compile(r"\b(?:pub\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^\n,]*\.SimState\b[^\n,]*)")
+SHARED_STATE_RE = re.compile(r"^Option\s*<\s*std\.Cow\s*<\s*[A-Za-z_][A-Za-z0-9_]*\.SimState\s*>\s*>$")
 
 
-def _check_copy_without_tables_wiring(
-    copy_fn_body: str,
-    full_text: str,
-    full_masked: str,
-    slots_struct: str,
-    field: str,
-) -> tuple[bool, str]:
-    """Verify `field:` inside `*copy_slots_without_tables` uses `without_tables`."""
-    # Find the returned struct literal `<SlotsStruct> { ... }`
-    struct_lit = re.search(rf"\b{re.escape(slots_struct)}\s*\{{", copy_fn_body)
-    if not struct_lit:
-        return (False, f"could not locate `{slots_struct} {{ ... }}` in copy_slots_without_tables")
-    lit_open = struct_lit.end() - 1
-    lit_end = find_matching_brace(copy_fn_body, lit_open)
-    lit_body = copy_fn_body[lit_open + 1:lit_end - 1]
-    prelude = copy_fn_body[:struct_lit.start()]
-
-    # Find `<field>: <expr>` line/entry in struct literal
-    fmatch = re.search(rf"(?:^|[\n,])[ \t]*{re.escape(field)}[ \t]*:[ \t]*([^\n,}}]+)", lit_body)
-    if not fmatch:
-        return (False, f"field `{field}` missing from `{slots_struct}` literal")
-    rhs = fmatch.group(1).strip()
-
-    # Case 1: direct call mentioning `without_tables` (state_without_tables, without_tables_box,
-    # without_tables_or_clone_box, PluginServices.without_tables, etc.)
-    if "without_tables" in rhs:
-        return (True, f"direct: `{field}: {rhs}`")
-
-    # Case 2: local variable `move <var>` or `<var>` bound in prelude with `st.<field>` + `without_tables`
-    m_var = re.match(r"(?:move\s+)?([A-Za-z_][A-Za-z0-9_]*)$", rhs)
-    if m_var:
-        var = m_var.group(1)
-        let_m = re.search(rf"\blet\s+{re.escape(var)}\b[^=]*=", prelude)
-        if let_m:
-            # Slice up to the next top-level `let ` or end of prelude
-            next_let = re.search(r"\n[ \t]*let\s+", prelude[let_m.end():])
-            binding_expr = prelude[let_m.start():let_m.end() + next_let.start()] if next_let else prelude[let_m.start():]
-            if f".{field}" in binding_expr and "without_tables" in binding_expr:
-                return (True, f"local `{var}` uses without_tables")
-
-    # Case 3: helper call `helper_fn(st.<field>)` — inspect helper body in same file
-    m_call = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", rhs)
-    if m_call:
-        helper_name = m_call.group(1)
-        helpers = extract_named_functions(full_text, full_masked, re.escape(helper_name))
-        if helpers and "without_tables" in helpers[0]["body_masked"]:
-            return (True, f"helper `{helper_name}` uses without_tables")
-
-    return (False, f"`{field}: {rhs}` does not wire `without_tables`")
-
-
-def _check_move_tables_wiring(move_fn_body: str, field: str) -> tuple[bool, str]:
-    """Verify `fn move_tables` hands over tables for `field`."""
-    # Pattern A: `hand_tables` / `hand_tables_box` referencing `.<field>` twice (dst & src)
-    hand_re = re.compile(
-        rf"\b(?:world\.)?hand_tables(?:_box)?\s*\([^)]*\.{re.escape(field)}\b[^)]*\.{re.escape(field)}\b"
-    )
-    if hand_re.search(move_fn_body):
-        return (True, "hand_tables")
-
-    # Pattern B: explicit `std.mem.replace` / `std.mem.take` on `.<field>` paired with `take_tables` / `receive_tables`
-    take_block_re = re.compile(
-        rf"\bstd\.mem\.(?:replace|take)\s*\([^)]*\.{re.escape(field)}\b"
-    )
-    for m in take_block_re.finditer(move_fn_body):
-        # Find enclosing `{ ... }` of the `if ... is .Some(...) { ... }`
-        brace = move_fn_body.find("{", m.end())
-        if brace == -1:
-            continue
-        end = find_matching_brace(move_fn_body, brace)
-        block = move_fn_body[m.start():end]
-        if f".{field}" in block[m.end() - m.start():] and (
-            "take_tables" in block or "receive_tables" in block
-        ):
-            return (True, "take_tables")
-
-    return (False, f"`fn move_tables` does not hand over `.{field}` via hand_tables/hand_tables_box/take_tables")
-
-
-def guard_pluginset_parity(root: Path) -> dict[str, Any]:
-    """Verify all 3 shipping PluginSets + custom_player wire every `without_tables` plugin."""
+def guard_shared_plugin_states(root: Path) -> dict[str, Any]:
+    """Every set keeps its plugin states shared, and no second way to copy them exists."""
     violations: list[dict[str, Any]] = []
-    notes: list[str] = []
+    shared: dict[str, list[str]] = {}
 
-    # 1. Discover every plugin implementing `fn without_tables(`
-    plugins_dir = root / "plugins"
-    wt_plugins: list[dict[str, str]] = []
-    if plugins_dir.is_dir():
-        for path in sorted(plugins_dir.glob("*/src/world_plugin.blood")):
-            plugin_name = path.parent.parent.name
-            text = path.read_text(encoding="utf-8", errors="replace")
-            masked = strip_blood_comments_and_strings(text)
-            ns_m = re.search(r"(?:^|\n)[ \t]*namespace[ \t]+([A-Za-z_][A-Za-z0-9_]*)", masked)
-            ns = ns_m.group(1) if ns_m else f"pe_{plugin_name.replace('-', '_')}"
-            wt_fns = extract_named_functions(text, masked, r"without_tables")
-            if wt_fns:
-                take_fns = extract_named_functions(text, masked, r"take_tables")
-                if not take_fns:
-                    violations.append({
-                        "rule": "without_tables_missing_take_tables",
-                        "file": path.relative_to(root).as_posix(),
-                        "line": wt_fns[0]["line"],
-                        "plugin": plugin_name,
-                        "message": (
-                            f"plugin `{plugin_name}` implements `fn without_tables` but is missing "
-                            f"`fn take_tables` in {path.relative_to(root).as_posix()}"
-                        ),
-                    })
-                wt_plugins.append({"plugin": plugin_name, "namespace": ns})
-
-    # 2. Check all three shipping PluginSets
-    wired_summary: dict[str, list[str]] = {}
     for spec in SHIPPING_PLUGIN_SETS:
-        pset_name = spec["name"]
-        pset_path = root / spec["path"]
-        if not pset_path.is_file():
-            violations.append({
-                "rule": "pluginset_file_missing",
-                "file": spec["path"],
-                "message": f"shipping PluginSet file missing: {spec['path']}",
-            })
-            continue
-        text = pset_path.read_text(encoding="utf-8", errors="replace")
-        masked = strip_blood_comments_and_strings(text)
-
-        slots_body = extract_struct_body(masked, spec["slots_struct"])
-        if slots_body is None:
+        path = root / spec["path"]
+        body = None
+        if path.is_file():
+            masked = strip_blood_comments_and_strings(path.read_text(encoding="utf-8", errors="replace"))
+            body = extract_struct_body(masked, spec["slots_struct"])
+        if body is None:
             violations.append({
                 "rule": "pluginset_slots_missing",
                 "file": spec["path"],
-                "message": f"could not locate struct `{spec['slots_struct']}` in {spec['path']}",
+                "message": f"could not find the struct `{spec['slots_struct']}` in {spec['path']}",
             })
             continue
-        ns_to_field = _parse_slots_namespace_map(slots_body)
-
-        copy_fns = extract_named_functions(text, masked, re.escape(spec["copy_fn"]))
-        move_fns = extract_named_functions(text, masked, r"move_tables")
-        if not copy_fns:
-            violations.append({
-                "rule": "pluginset_copy_fn_missing",
-                "file": spec["path"],
-                "message": f"missing `{spec['copy_fn']}` in {spec['path']}",
-            })
-            continue
-        if not move_fns:
-            violations.append({
-                "rule": "pluginset_move_fn_missing",
-                "file": spec["path"],
-                "message": f"missing `fn move_tables` in {spec['path']}",
-            })
-            continue
-
-        copy_body = copy_fns[0]["body_masked"]
-        move_body = move_fns[0]["body_masked"]
-        wired_list: list[str] = []
-
-        for entry in wt_plugins:
-            ns = entry["namespace"]
-            plugin_name = entry["plugin"]
-            field = ns_to_field.get(ns)
-            if field is None:
-                # Author-only plugin not hosted in shipping PluginSlots
-                notes.append(f"{pset_name}: skipping non-slot plugin `{plugin_name}` ({ns})")
+        shared[spec["name"]] = []
+        for m in STATE_FIELD_RE.finditer(body):
+            field, kind = m.group(1), m.group(2).strip()
+            if SHARED_STATE_RE.match(kind):
+                shared[spec["name"]].append(field)
                 continue
+            violations.append({
+                "rule": "plugin_state_not_shared",
+                "pluginset": spec["name"],
+                "field": field,
+                "file": spec["path"],
+                "message": (
+                    f"{spec['name']} keeps `{field}: {kind}`, which is copied whole in every tick; "
+                    f"use `Option<std.Cow<...SimState>>`"
+                ),
+            })
+        if not shared[spec["name"]] and not any(v.get("pluginset") == spec["name"] for v in violations):
+            violations.append({
+                "rule": "pluginset_slots_missing",
+                "file": spec["path"],
+                "message": f"`{spec['slots_struct']}` holds no plugin state",
+            })
 
-            ok_copy, detail_copy = _check_copy_without_tables_wiring(
-                copy_body, text, masked, spec["slots_struct"], field
-            )
-            if not ok_copy:
-                violations.append({
-                    "rule": "pluginset_copy_without_tables_drift",
-                    "pluginset": pset_name,
-                    "plugin": plugin_name,
-                    "field": field,
-                    "file": spec["path"],
-                    "line": copy_fns[0]["line"],
-                    "message": (
-                        f"{pset_name} ({spec['path']}): `{plugin_name}` implements `fn without_tables`, "
-                        f"but `{spec['copy_fn']}` does not wire `.{field}` ({detail_copy})"
-                    ),
-                })
-
-            ok_move, detail_move = _check_move_tables_wiring(move_body, field)
-            if not ok_move:
-                violations.append({
-                    "rule": "pluginset_move_tables_drift",
-                    "pluginset": pset_name,
-                    "plugin": plugin_name,
-                    "field": field,
-                    "file": spec["path"],
-                    "line": move_fns[0]["line"],
-                    "message": (
-                        f"{pset_name} ({spec['path']}): `{plugin_name}` implements `fn without_tables`, "
-                        f"but `fn move_tables` does not wire `.{field}` ({detail_move})"
-                    ),
-                })
-
-            if ok_copy and ok_move:
-                wired_list.append(plugin_name)
-        wired_summary[pset_name] = wired_list
-
-    # 3. Verify targets/pe/src/custom_player.blood (& custom_player_text.blood if present)
-    custom_player = root / "targets/pe/src/custom_player.blood"
-    if not custom_player.is_file():
+    custom = root / "targets/pe/src/custom_player_text.blood"
+    if not custom.is_file() or "Option<std.Cow<@N.SimState>>" not in custom.read_text(encoding="utf-8", errors="replace"):
         violations.append({
-            "rule": "custom_player_missing",
-            "file": "targets/pe/src/custom_player.blood",
-            "message": "targets/pe/src/custom_player.blood is missing",
+            "rule": "custom_player_state_not_shared",
+            "file": "targets/pe/src/custom_player_text.blood",
+            "message": "the text of a custom player must keep its plugin states as `Option<std.Cow<@N.SimState>>`",
         })
-    else:
-        cp_text = custom_player.read_text(encoding="utf-8", errors="replace")
-        cp_masked = strip_blood_comments_and_strings(cp_text)
-        detect_fns = extract_named_functions(cp_text, cp_masked, r"detect_clone_kind")
-        if not detect_fns:
-            violations.append({
-                "rule": "custom_player_detect_missing",
-                "file": "targets/pe/src/custom_player.blood",
-                "message": "missing `fn detect_clone_kind` in targets/pe/src/custom_player.blood",
-            })
-        else:
-            raw_body = detect_fns[0]["body_raw"]
-            if "without_tables(" not in raw_body or "WithoutTablesCloneTables" not in raw_body:
-                violations.append({
-                    "rule": "custom_player_without_tables_detection",
-                    "file": "targets/pe/src/custom_player.blood",
-                    "line": detect_fns[0]["line"],
-                    "message": (
-                        "`detect_clone_kind` in targets/pe/src/custom_player.blood must detect "
-                        "`fn without_tables(` and handle `.WithoutTablesCloneTables`"
-                    ),
-                })
 
-    custom_text = root / "targets/pe/src/custom_player_text.blood"
-    if custom_text.is_file():
-        ct_text = custom_text.read_text(encoding="utf-8", errors="replace")
-        ct_masked = strip_blood_comments_and_strings(ct_text)
-        ls_fns = extract_named_functions(ct_text, ct_masked, r"linked_set_for")
-        if not ls_fns:
+    files = [p for top in ("packages", "plugins", "targets") if (root / top).is_dir() for p in sorted((root / top).glob("*/src/*.blood"))]
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if "_tables" not in text:
+            continue
+        masked = strip_blood_comments_and_strings(text)
+        for m in HANDOVER_RE.finditer(masked):
             violations.append({
-                "rule": "custom_player_linked_set_missing",
-                "file": "targets/pe/src/custom_player_text.blood",
-                "message": "missing `fn linked_set_for` in targets/pe/src/custom_player_text.blood",
+                "rule": "table_handover",
+                "file": path.relative_to(root).as_posix(),
+                "line": masked.count("\n", 0, m.start()) + 1,
+                "fn": m.group(1),
+                "message": f"`fn {m.group(1)}` hands tables between copies; keep them in `std.Cow` instead",
             })
-        else:
-            raw_body = ls_fns[0]["body_raw"]
-            missing_bits = [
-                tok for tok in (
-                    "state_without_tables",
-                    "PluginServices.without_tables",
-                    "world.hand_tables",
-                )
-                if tok not in raw_body
-            ]
-            if missing_bits:
-                violations.append({
-                    "rule": "custom_player_linked_set_wiring",
-                    "file": "targets/pe/src/custom_player_text.blood",
-                    "line": ls_fns[0]["line"],
-                    "message": (
-                        f"`linked_set_for` in targets/pe/src/custom_player_text.blood is missing "
-                        f"table-handoff wiring: {', '.join(missing_bits)}"
-                    ),
-                })
 
     return {
-        "guard": "4_pluginset_table_handoff_parity",
+        "guard": "4_shared_plugin_states",
         "ok": len(violations) == 0,
         "violations": violations,
-        "notes": notes,
-        "stats": {
-            "without_tables_plugins": [p["plugin"] for p in wt_plugins],
-            "wired_by_pluginset": wired_summary,
-        },
+        "notes": [],
+        "stats": {"shared_by_pluginset": shared},
     }
 
 
@@ -1572,10 +1358,7 @@ def _clean_synthetic_repo() -> dict[str, str]:
 namespace pe_destruction
 pub struct SimState { pub n: u64 }
 priv fn fmt_msg(x: str) -> str { "label=${x.replace("a", "b")}" }
-impl world.PluginServices for SimState {
-    fn without_tables(s: SimState) -> Option<SimState> { .Some(SimState { n: s.n }) }
-    fn take_tables(mut s: SimState, mut from: SimState) { s.n = from.n }
-}
+impl world.PluginServices for SimState {}
 """,
         "plugins/audio/src/world_plugin.blood": """
 namespace pe_audio
@@ -1585,76 +1368,27 @@ pub fn SimState.duplicate(s: SimState) -> SimState { SimState { n: s.n } }
         "packages/pe-stock/src/plugins.blood": """
 namespace pe_stock
 pub struct DesktopPluginSlots {
-    pub destruction: Option<pe_destruction.SimState>
-    pub audio: Option<pe_audio.SimState>
-}
-priv fn dp_copy_slots_without_tables(st: DesktopPluginSlots) -> DesktopPluginSlots {
-    DesktopPluginSlots {
-        destruction: world.state_without_tables(st.destruction)
-        audio: st.audio.clone()
-    }
-}
-impl world.PluginSet for DesktopPluginSet {
-    fn move_tables(mut s: DesktopPluginSet, mut from: DesktopPluginSet) {
-        world.hand_tables(mut s.slots[0u64].destruction, mut from.slots[0u64].destruction)
-    }
+    pub destruction: Option<std.Cow<pe_destruction.SimState>>
+    pub audio: Option<std.Cow<pe_audio.SimState>>
 }
 """,
         "targets/player-web/src/web_plugins.blood": """
 namespace pe_player_web
 pub struct WebPluginSlots {
-    pub destruction: Option<std.Box<pe_destruction.SimState>>
-    pub audio: Option<std.Box<pe_audio.SimState>>
-}
-priv fn copy_slots_without_tables(st: WebPluginSlots) -> WebPluginSlots {
-    WebPluginSlots {
-        destruction: without_tables_box(st.destruction)
-        audio: clone_audio_state(st.audio)
-    }
-}
-impl world.PluginSet for WebPluginSet {
-    fn move_tables(mut s: WebPluginSet, mut from: WebPluginSet) {
-        hand_tables_box(mut s.slots[0u64].destruction, mut from.slots[0u64].destruction)
-    }
+    pub destruction: Option<std.Cow<pe_destruction.SimState>>
+    pub audio: Option<std.Cow<pe_audio.SimState>>
 }
 """,
         "targets/pe/src/world_plugins.blood": """
 namespace pe
 pub struct PeWorldPluginSlots {
-    pub destruction: Option<pe_destruction.SimState>
-    pub audio: Option<pe_audio.SimState>
-}
-priv fn pe_copy_slots_without_tables(st: PeWorldPluginSlots) -> PeWorldPluginSlots {
-    PeWorldPluginSlots {
-        destruction: world.state_without_tables(st.destruction)
-        audio: st.audio.clone()
-    }
-}
-impl world.PluginSet for PeWorldPluginSet {
-    fn move_tables(mut s: PeWorldPluginSet, mut from: PeWorldPluginSet) {
-        world.hand_tables(mut s.slots[0u64].destruction, mut from.slots[0u64].destruction)
-    }
-}
-""",
-        "targets/pe/src/custom_player.blood": """
-namespace pe
-fn detect_clone_kind(files: Map, namespace_name: str) -> SimCloneKind {
-    let has_without_tables = false
-    let has_clone_tables = false
-    if text.contains("fn without_tables(") { has_without_tables = true }
-    if text.contains(".clone_tables(") { has_clone_tables = true }
-    if has_without_tables && has_clone_tables { return .WithoutTablesCloneTables }
-    .StdClone
+    pub destruction: Option<std.Cow<pe_destruction.SimState>>
+    pub audio: Option<std.Cow<pe_audio.SimState>>
 }
 """,
         "targets/pe/src/custom_player_text.blood": """
 namespace pe
-fn linked_set_for(ns: str, linked: [LinkedPluginSpec]) -> str {
-    let a = "world.state_without_tables(s.slots[0u64].p@I)"
-    let b = "world.PluginServices.without_tables(st)"
-    let c = "world.hand_tables(mut s.slots[0u64].p@I, mut from.slots[0u64].p@I)"
-    a
-}
+fn linked_set_for(ns: str) -> str { "    p@I: Option<std.Cow<@N.SimState>>\\n" }
 """,
         "targets/player-desktop/src/preview_worker.blood": """
 namespace pe_player_desktop
@@ -1695,7 +1429,7 @@ def run_self_tests(as_json: bool = False) -> int:
         r1_ok = guard_venom_lint(clean_dir, lint_data=clean_lint)
         r2_ok = guard_box_value_copy(clean_dir)
         r3_ok = guard_plugin_copy_purity(clean_dir)
-        r4_ok = guard_pluginset_parity(clean_dir)
+        r4_ok = guard_shared_plugin_states(clean_dir)
         r5_ok = guard_blood_lint_config(clean_dir)
         check("baseline_clean_g1_allows_96B_in_targets", r1_ok["ok"], str(r1_ok["violations"]))
         check("baseline_clean_g2_allows_two_step_view", r2_ok["ok"], str(r2_ok["violations"]))
@@ -1782,7 +1516,7 @@ def run_self_tests(as_json: bool = False) -> int:
         g2_45 = tmp_root / "g2_45fa6c9bf"
         files = _clean_synthetic_repo()
         files["targets/player-web/src/web_plugins.blood"] += """
-priv fn destruction_without_tables_box(o: Option<std.Box<pe_destruction.SimState>>) -> Option<std.Box<pe_destruction.SimState>> {
+priv fn clone_destruction_box(o: Option<std.Box<pe_destruction.SimState>>) -> Option<std.Box<pe_destruction.SimState>> {
     match o {
         .Some(b) => {
             let d = b.view_of()[0u64]
@@ -1879,7 +1613,7 @@ pub fn SimState.duplicate(s: SimState) -> SimState {
         calls = {v["call"] for v in r3_snap["violations"]}
         check("g3_catches_snapshot_and_restore_in_duplicate", not r3_snap["ok"] and calls == {"PluginState.snapshot", "PluginState.restore"}, str(calls))
 
-        # 3b. Guard 3 catches rebuild_session & json.parse / Value.parse in duplicate() / without_tables()
+        # 3b. Guard 3 catches rebuild_session & json.parse / Value.parse in duplicate()
         g3_ui = tmp_root / "g3_ui"
         files = _clean_synthetic_repo()
         files["plugins/ui/src/world_plugin.blood"] = """
@@ -1896,7 +1630,7 @@ pub fn SimState.duplicate(s: SimState) -> SimState {
         calls_ui = {v["call"] for v in r3_ui["violations"]}
         check("g3_catches_rebuild_session_and_json_parse", not r3_ui["ok"] and calls_ui == {"rebuild_session", "Value.parse"}, str(calls_ui))
 
-        # 3c. Guard 3 ignores PluginState.snapshot inside fn snapshot() (not duplicate/without_tables/clone_state)
+        # 3c. Guard 3 ignores PluginState.snapshot inside fn snapshot() (not duplicate/clone_state)
         g3_ok = tmp_root / "g3_ok"
         files = _clean_synthetic_repo()
         files["plugins/audio/src/world_plugin.blood"] += """
@@ -1911,40 +1645,34 @@ impl pe_plugin.PluginState for SimState {
         r3_ok2 = guard_plugin_copy_purity(g3_ok)
         check("g3_allows_snapshot_in_PluginState_impl", r3_ok2["ok"], str(r3_ok2["violations"]))
 
-        # 4a. Guard 4 catches unwired copy_slots_without_tables in WebPluginSet
-        g4_copy = tmp_root / "g4_copy"
+        # 4a. Guard 4 catches a plugin state that is copied whole
+        g4_plain = tmp_root / "g4_plain"
         files = _clean_synthetic_repo()
         files["targets/player-web/src/web_plugins.blood"] = files["targets/player-web/src/web_plugins.blood"].replace(
-            "destruction: without_tables_box(st.destruction)",
-            "destruction: clone_box_state(st.destruction)",
+            "Option<std.Cow<pe_destruction.SimState>>", "Option<std.Box<pe_destruction.SimState>>",
         )
-        _write_tree(g4_copy, files)
-        r4_copy = guard_pluginset_parity(g4_copy)
-        check("g4_catches_unwired_copy_slots_without_tables", not r4_copy["ok"] and any(v["rule"] == "pluginset_copy_without_tables_drift" for v in r4_copy["violations"]), str(r4_copy["violations"]))
+        _write_tree(g4_plain, files)
+        r4_plain = guard_shared_plugin_states(g4_plain)
+        check("g4_catches_a_state_that_is_not_shared", not r4_plain["ok"] and any(v["rule"] == "plugin_state_not_shared" for v in r4_plain["violations"]), str(r4_plain["violations"]))
 
-        # 4b. Guard 4 catches unwired move_tables in DesktopPluginSet
-        g4_move = tmp_root / "g4_move"
+        # 4b. Guard 4 catches a plugin that hands its tables over again
+        g4_hand = tmp_root / "g4_hand"
         files = _clean_synthetic_repo()
-        files["packages/pe-stock/src/plugins.blood"] = files["packages/pe-stock/src/plugins.blood"].replace(
-            "world.hand_tables(mut s.slots[0u64].destruction, mut from.slots[0u64].destruction)",
-            "// forgot to hand over destruction tables",
+        files["plugins/destruction/src/world_plugin.blood"] = files["plugins/destruction/src/world_plugin.blood"].replace(
+            "impl world.PluginServices for SimState {}",
+            "impl world.PluginServices for SimState {\n    fn without_tables(s: SimState) -> Option<SimState> { .None }\n}",
         )
-        _write_tree(g4_move, files)
-        r4_move = guard_pluginset_parity(g4_move)
-        check("g4_catches_unwired_move_tables", not r4_move["ok"] and any(v["rule"] == "pluginset_move_tables_drift" for v in r4_move["violations"]), str(r4_move["violations"]))
+        _write_tree(g4_hand, files)
+        r4_hand = guard_shared_plugin_states(g4_hand)
+        check("g4_catches_a_table_handover", not r4_hand["ok"] and any(v["rule"] == "table_handover" for v in r4_hand["violations"]), str(r4_hand["violations"]))
 
-        # 4c. Guard 4 catches broken custom_player without_tables detection
+        # 4c. Guard 4 catches a custom player that copies its states whole
         g4_cp = tmp_root / "g4_cp"
         files = _clean_synthetic_repo()
-        files["targets/pe/src/custom_player.blood"] = """
-namespace pe
-fn detect_clone_kind(files: Map, namespace_name: str) -> SimCloneKind {
-    .StdClone
-}
-"""
+        files["targets/pe/src/custom_player_text.blood"] = files["targets/pe/src/custom_player_text.blood"].replace("std.Cow", "std.Box")
         _write_tree(g4_cp, files)
-        r4_cp = guard_pluginset_parity(g4_cp)
-        check("g4_catches_custom_player_missing_without_tables", not r4_cp["ok"] and any(v["rule"] == "custom_player_without_tables_detection" for v in r4_cp["violations"]), str(r4_cp["violations"]))
+        r4_cp = guard_shared_plugin_states(g4_cp)
+        check("g4_catches_a_custom_player_that_copies", not r4_cp["ok"] and any(v["rule"] == "custom_player_state_not_shared" for v in r4_cp["violations"]), str(r4_cp["violations"]))
 
         # 5. Guard 5 catches suppressed perf rules in blood-lint.json
         g5_bad = tmp_root / "g5_bad"
@@ -1999,9 +1727,9 @@ def _print_human_report(results: list[dict[str, Any]]) -> None:
                 f"violations={stats.get('violations', 0)}, "
                 f"advisories={stats.get('advisories', 0)}"
             )
-        elif guard == "4_pluginset_table_handoff_parity":
-            wt = ", ".join(stats.get("without_tables_plugins", []))
-            summary = f"without_tables plugins=[{wt}], PluginSets=3 + custom_player"
+        elif guard == "4_shared_plugin_states":
+            shared = ", ".join(f"{k}={len(v)}" for k, v in stats.get("shared_by_pluginset", {}).items())
+            summary = f"shared plugin states: {shared} + custom player"
         elif guard == "5_blood_lint_config":
             summary = f"protected_rules={stats.get('protected_rules_checked', 0)}"
         else:
@@ -2074,7 +1802,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_known_plugin_dups=args.allow_known_plugin_dups,
         )
     )
-    results.append(guard_pluginset_parity(root))
+    results.append(guard_shared_plugin_states(root))
     results.append(guard_blood_lint_config(root))
 
     all_ok = all(r["ok"] for r in results)

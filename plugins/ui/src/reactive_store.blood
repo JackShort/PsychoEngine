@@ -5,9 +5,8 @@
 /// - **Diamond-dependency glitch-free single-evaluation guarantee** (zero redundant
 ///   recomputes, plus early-cutoff short-circuiting when upstream values don't change).
 /// - Nested batched transactions (`begin_batch` / `end_batch`).
-/// - Zero-alloc steady-state flush buffers + **O(1) `copy_for_step` / `receive_tables`**
-///   handoff with exact rollback undo journal for `pe_ui.SimState` `without_tables` /
-///   `take_tables` parity!
+/// - A flush in place asks for no memory. The copies of a store share its graph, and its values by the page,
+///   so going back a tick is a matter of dropping the copy.
 ///
 /// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
 namespace pe_ui
@@ -231,39 +230,17 @@ pub fn ComputedOp.clone_op(op: ComputedOp) -> ComputedOp {
 }
 
 // ============================================================================
-// Graph Nodes, Property Bindings & Undo Log
+// The graph, which only building it writes, and what its signals hold now
 // ============================================================================
 
 pub struct SignalNode {
     pub id: SignalId
     pub name: str
-    pub value: SignalValue
     pub op: ComputedOp
     pub deps: Vec<u32>
     pub dependents: Vec<u32>
     pub topo_level: u32
-    pub version: u64
-    pub eval_count: u64
     pub is_computed: bool
-}
-
-pub fn SignalNode.clone_node(n: SignalNode) -> SignalNode {
-    let ds = Vec.with_capacity<u32>(n.deps.len())
-    for i in 0u64..n.deps.len() { ds.push(n.deps[i]) }
-    let outs = Vec.with_capacity<u32>(n.dependents.len())
-    for i in 0u64..n.dependents.len() { outs.push(n.dependents[i]) }
-    SignalNode {
-        id: n.id
-        name: n.name.clone()
-        value: n.value.clone_val()
-        op: n.op.clone_op()
-        deps: move ds
-        dependents: move outs
-        topo_level: n.topo_level
-        version: n.version
-        eval_count: n.eval_count
-        is_computed: n.is_computed
-    }
 }
 
 /// Binding connecting a reactive signal to a widget property (e.g. `("hp_bar", "width")`).
@@ -273,22 +250,28 @@ pub struct PropertyBinding {
     pub property: str
     pub signal_index: u32
     pub signal_generation: u32
+}
+
+pub struct SignalGraph {
+    pub nodes: Vec<SignalNode>
+    pub bindings: Vec<PropertyBinding>
+    pub bindings_by_signal: Vec<Vec<u32>>
+    pub name_to_index: pe_codec.SortedMap<u32>
+}
+
+/// What a signal holds
+pub struct SignalNow {
+    pub value: SignalValue
+    pub version: u64
+    pub eval_count: u64
+}
+
+/// What a binding was told last
+@derive(Copy)
+pub struct BindingNow {
     pub active: bool
     pub last_version: u64
     pub notify_count: u64
-}
-
-pub fn PropertyBinding.clone_binding(b: PropertyBinding) -> PropertyBinding {
-    PropertyBinding {
-        id: b.id
-        widget_id: b.widget_id.clone()
-        property: b.property.clone()
-        signal_index: b.signal_index
-        signal_generation: b.signal_generation
-        active: b.active
-        last_version: b.last_version
-        notify_count: b.notify_count
-    }
 }
 
 /// Emitted binding update produced during `ReactiveStore.flush()` when a bound signal changes.
@@ -301,72 +284,25 @@ pub struct DirtyBindingEvent {
     pub version: u64
 }
 
-pub fn DirtyBindingEvent.clone_event(e: DirtyBindingEvent) -> DirtyBindingEvent {
-    DirtyBindingEvent {
-        binding_id: e.binding_id
-        widget_id: e.widget_id.clone()
-        property: e.property.clone()
-        signal_id: e.signal_id
-        value: e.value.clone_val()
-        version: e.version
-    }
-}
-
-/// Exact per-mutation undo record enabling O(1) `without_tables` + bit-exact rollback.
-pub struct SignalUndoEntry {
-    pub node_idx: u32
-    pub prev_value: SignalValue
-    pub prev_version: u64
-    pub prev_eval_count: u64
-}
-
-pub fn SignalUndoEntry.clone_entry(e: SignalUndoEntry) -> SignalUndoEntry {
-    SignalUndoEntry {
-        node_idx: e.node_idx
-        prev_value: e.prev_value.clone_val()
-        prev_version: e.prev_version
-        prev_eval_count: e.prev_eval_count
-    }
-}
-
-/// Heavy graph, bindings, and reusable zero-alloc scratch tables transferred in O(1) via swap.
-pub struct ReactiveTables {
-    pub nodes: Vec<SignalNode>
-    pub bindings: Vec<PropertyBinding>
-    pub bindings_by_signal: Vec<Vec<u32>>
-    pub name_to_index: pe_codec.SortedMap<u32>
-    pub dirty_bindings: Vec<DirtyBindingEvent>
-    pub undo_log: Vec<SignalUndoEntry>
-    pub recording_undo: bool
-
-    // Reusable zero-alloc flush scratch buffers
-    pub flush_epoch: u64
-    pub dirty_epoch: Vec<u64>
-    pub changed_epoch: Vec<u64>
-    pub changed_roots: Vec<u32>
+/// The work space of a flush. It holds nothing between two flushes.
+pub struct FlushWork {
+    pub epoch: u64
+    /// The flush that queued a signal last, and the one that changed it last
+    pub queued: Vec<u64>
+    pub changed: Vec<u64>
     pub changed_signals: Vec<u32>
-    pub bfs_queue: Vec<u32>
     pub dirty_nodes: Vec<u32>
     pub level_counts: Vec<u32>
     pub level_offsets: Vec<u32>
     pub sorted_dirty: Vec<u32>
 }
 
-pub fn ReactiveTables.empty() -> ReactiveTables {
-    ReactiveTables {
-        nodes: Vec.new<SignalNode>()
-        bindings: Vec.new<PropertyBinding>()
-        bindings_by_signal: Vec.new<Vec<u32>>()
-        name_to_index: pe_codec.SortedMap.new<u32>()
-        dirty_bindings: Vec.new<DirtyBindingEvent>()
-        undo_log: Vec.new<SignalUndoEntry>()
-        recording_undo: false
-        flush_epoch: 0u64
-        dirty_epoch: Vec.new<u64>()
-        changed_epoch: Vec.new<u64>()
-        changed_roots: Vec.new<u32>()
+fn FlushWork.new() -> FlushWork {
+    FlushWork {
+        epoch: 0u64
+        queued: Vec.new<u64>()
+        changed: Vec.new<u64>()
         changed_signals: Vec.new<u32>()
-        bfs_queue: Vec.new<u32>()
         dirty_nodes: Vec.new<u32>()
         level_counts: Vec.new<u32>()
         level_offsets: Vec.new<u32>()
@@ -374,52 +310,19 @@ pub fn ReactiveTables.empty() -> ReactiveTables {
     }
 }
 
-pub fn ReactiveTables.clone_tables(t: ReactiveTables) -> ReactiveTables {
-    let ns = Vec.with_capacity<SignalNode>(t.nodes.len())
-    for i in 0u64..t.nodes.len() { ns.push(t.nodes[i].clone_node()) }
-    let bs = Vec.with_capacity<PropertyBinding>(t.bindings.len())
-    for i in 0u64..t.bindings.len() { bs.push(t.bindings[i].clone_binding()) }
-    let bbs = Vec.with_capacity<Vec<u32>>(t.bindings_by_signal.len())
-    for i in 0u64..t.bindings_by_signal.len() {
-        let row = Vec.with_capacity<u32>(t.bindings_by_signal[i].len())
-        for j in 0u64..t.bindings_by_signal[i].len() { row.push(t.bindings_by_signal[i][j]) }
-        bbs.push(move row)
+/// Queues the signals that read `node` and are not queued yet. Returns the highest level seen.
+fn FlushWork.queue_readers(mut w: FlushWork, nodes: [SignalNode], node: u64, highest: u32) -> u32 {
+    let top = highest
+    for k in 0u64..nodes[node].dependents.len() {
+        let next = nodes[node].dependents[k]
+        let at = next.to_u64()
+        if w.queued[at] == w.epoch { continue }
+        w.queued[at] = w.epoch
+        w.dirty_nodes.push(next)
+        if nodes[at].topo_level > top { top = nodes[at].topo_level }
     }
-    let ks = t.name_to_index.keys_cloned()
-    let vs = Vec.with_capacity<u32>(t.name_to_index.len())
-    for i in 0u64..t.name_to_index.len() { vs.push(t.name_to_index.val(i).to_owned()) }
-    let n2i = if ks.is_empty() { pe_codec.SortedMap.new<u32>() } else { pe_codec.SortedMap.from_sorted(move ks, move vs) }
-    let db = Vec.with_capacity<DirtyBindingEvent>(t.dirty_bindings.len())
-    for i in 0u64..t.dirty_bindings.len() { db.push(t.dirty_bindings[i].clone_event()) }
-    let ul = Vec.with_capacity<SignalUndoEntry>(t.undo_log.len())
-    for i in 0u64..t.undo_log.len() { ul.push(t.undo_log[i].clone_entry()) }
-    let cr = Vec.with_capacity<u32>(t.changed_roots.len())
-    for i in 0u64..t.changed_roots.len() { cr.push(t.changed_roots[i]) }
-    let n_nodes = ns.len()
-    ReactiveTables {
-        nodes: move ns
-        bindings: move bs
-        bindings_by_signal: move bbs
-        name_to_index: move n2i
-        dirty_bindings: move db
-        undo_log: move ul
-        recording_undo: t.recording_undo
-        flush_epoch: 0u64
-        dirty_epoch: Vec.filled<u64>(n_nodes, 0u64)
-        changed_epoch: Vec.filled<u64>(n_nodes, 0u64)
-        changed_roots: move cr
-        changed_signals: Vec.new<u32>()
-        bfs_queue: Vec.new<u32>()
-        dirty_nodes: Vec.new<u32>()
-        level_counts: Vec.new<u32>()
-        level_offsets: Vec.new<u32>()
-        sorted_dirty: Vec.new<u32>()
-    }
+    top
 }
-
-// ============================================================================
-// ReactiveStore: Glitch-Free Single-Eval Signal Graph & O(1) Table Handoff
-// ============================================================================
 
 /// Fine-grained reactive signal & widget data-binding engine.
 pub struct ReactiveStore {
@@ -428,9 +331,14 @@ pub struct ReactiveStore {
     pub total_evals: u64
     pub total_flushes: u64
     pub computed_count: u64
-    pub tables_omitted: bool
-    pub undo_checkpoint_len: u64
-    pub tables: ReactiveTables
+    pub graph: std.Cow<SignalGraph>
+    pub now: pe_codec.Pages<SignalNow>
+    pub bound: pe_codec.Pages<BindingNow>
+    /// The source signals that were set since the last flush
+    pub changed_roots: Vec<u32>
+    /// What the last flush changed in the widgets
+    pub dirty_bindings: std.Cow<Vec<DirtyBindingEvent>>
+    pub work: std.Cow<FlushWork>
 }
 
 pub fn ReactiveStore.new() -> ReactiveStore {
@@ -440,81 +348,26 @@ pub fn ReactiveStore.new() -> ReactiveStore {
         total_evals: 0u64
         total_flushes: 0u64
         computed_count: 0u64
-        tables_omitted: false
-        undo_checkpoint_len: 0u64
-        tables: ReactiveTables.empty()
-    }
-}
-
-/// Complete independent structural clone (zero JSON parsing, zero snapshot/restore).
-pub fn ReactiveStore.clone_store(s: ReactiveStore) -> ReactiveStore {
-    ReactiveStore {
-        revision: s.revision
-        batch_depth: s.batch_depth
-        total_evals: s.total_evals
-        total_flushes: s.total_flushes
-        computed_count: s.computed_count
-        tables_omitted: s.tables_omitted
-        undo_checkpoint_len: s.undo_checkpoint_len
-        tables: s.tables.clone_tables()
-    }
-}
-
-/// O(1) zero-allocation lightweight copy omitting the heavy signal graph & bindings tables,
-/// paired with `ReactiveStore.receive_tables` for `pe_ui.SimState` `without_tables`/`take_tables`.
-pub fn ReactiveStore.copy_for_step(s: ReactiveStore) -> ReactiveStore {
-    ReactiveStore {
-        revision: s.revision
-        batch_depth: s.batch_depth
-        total_evals: s.total_evals
-        total_flushes: s.total_flushes
-        computed_count: s.computed_count
-        tables_omitted: true
-        undo_checkpoint_len: 0u64
-        tables: ReactiveTables.empty()
-    }
-}
-
-/// Transfers `ReactiveTables` in O(1) via `std.mem.swap`.
-/// - Forward handoff (`dst.revision == src.revision`): clears undo log and enables undo recording.
-/// - Rollback handoff (`dst.revision != src.revision`): replays `undo_log` backward to restore
-///   exact pre-tick signal values, versions, and eval counts!
-pub fn ReactiveStore.receive_tables(mut dst: ReactiveStore, mut src: ReactiveStore) {
-    if dst.tables_omitted && !src.tables_omitted {
-        std.mem.swap(mut dst.tables, mut src.tables)
-        dst.tables_omitted = false
-        src.tables_omitted = true
-        if dst.revision != src.revision {
-            // Rollback: unwind mutations in strict reverse chronological order.
-            let target_len = dst.undo_checkpoint_len
-            while dst.tables.undo_log.len() > target_len {
-                if (try dst.tables.undo_log.pop()) is .Ok(entry) {
-                    let idx = entry.node_idx.to_u64()
-                    if idx < dst.tables.nodes.len() {
-                        dst.tables.nodes[idx].value = move entry.prev_value
-                        dst.tables.nodes[idx].version = entry.prev_version
-                        dst.tables.nodes[idx].eval_count = entry.prev_eval_count
-                    }
-                }
-            }
-            dst.tables.changed_roots.clear()
-            dst.tables.dirty_bindings.clear()
-            dst.tables.recording_undo = false
-        } else {
-            // Forward step: begin a fresh undo checkpoint window for the new tick.
-            src.undo_checkpoint_len = 0u64
-            dst.tables.undo_log.clear()
-            dst.tables.recording_undo = true
-        }
+        graph: std.Cow.new(SignalGraph {
+            nodes: Vec.new<SignalNode>()
+            bindings: Vec.new<PropertyBinding>()
+            bindings_by_signal: Vec.new<Vec<u32>>()
+            name_to_index: pe_codec.SortedMap.new<u32>()
+        })
+        now: pe_codec.Pages.new<SignalNow>()
+        bound: pe_codec.Pages.new<BindingNow>()
+        changed_roots: Vec.new<u32>()
+        dirty_bindings: std.Cow.new(Vec.new<DirtyBindingEvent>())
+        work: std.Cow.new(FlushWork.new())
     }
 }
 
 @deterministic
 pub fn ReactiveStore.stats(s: ReactiveStore) -> ReactiveStats {
     ReactiveStats {
-        signal_count: s.tables.nodes.len()
+        signal_count: s.now.len()
         computed_count: s.computed_count
-        binding_count: s.tables.bindings.len()
+        binding_count: s.bound.len()
         total_evals: s.total_evals
         total_flushes: s.total_flushes
         revision: s.revision
@@ -524,22 +377,22 @@ pub fn ReactiveStore.stats(s: ReactiveStore) -> ReactiveStats {
 @deterministic
 priv fn ReactiveStore.validate_signal(s: ReactiveStore, id: SignalId) -> u64 fails { pe_plugin.PluginError } {
     let idx = id.index.to_u64()
-    if idx >= s.tables.nodes.len() || s.tables.nodes[idx].id.generation != id.generation {
+    if idx >= s.now.len() || s.graph.view().nodes[idx].id.generation != id.generation {
         fail pe_plugin.PluginError.InvalidCommand { reason: "invalid or stale SignalId(${id.index}, gen=${id.generation})" }
     }
     idx
 }
 
 @deterministic
-priv fn eval_computed_op(op: ComputedOp, nodes: [SignalNode], deps: [u32]) -> SignalValue {
+priv fn eval_computed_op(op: ComputedOp, now: pe_codec.Pages<SignalNow>, deps: [u32]) -> SignalValue {
     let n = deps.len()
     match op {
-        .Source => if n > 0u64 { nodes[deps[0u64].to_u64()].value.clone_val() } else { .Int { v: 0i64 } }
-        .Identity => if n > 0u64 { nodes[deps[0u64].to_u64()].value.clone_val() } else { .Int { v: 0i64 } }
+        .Source => if n > 0u64 { now.at(deps[0u64].to_u64()).value.clone_val() } else { .Int { v: 0i64 } }
+        .Identity => if n > 0u64 { now.at(deps[0u64].to_u64()).value.clone_val() } else { .Int { v: 0i64 } }
         .Add => {
-            if n < 2u64 { return if n == 1u64 { nodes[deps[0u64].to_u64()].value.clone_val() } else { .Int { v: 0i64 } } }
-            let a = nodes[deps[0u64].to_u64()].value
-            let b = nodes[deps[1u64].to_u64()].value
+            if n < 2u64 { return if n == 1u64 { now.at(deps[0u64].to_u64()).value.clone_val() } else { .Int { v: 0i64 } } }
+            let a = now.at(deps[0u64].to_u64()).value.clone_val()
+            let b = now.at(deps[1u64].to_u64()).value.clone_val()
             match (a, b) {
                 (.Int { v: x }, .Int { v: y }) => .Int { v: x + y }
                 (.Vec4 { v: x }, .Vec4 { v: y }) => .Vec4 { v: [x[0u64] + y[0u64], x[1u64] + y[1u64], x[2u64] + y[2u64], x[3u64] + y[3u64]] }
@@ -548,8 +401,8 @@ priv fn eval_computed_op(op: ComputedOp, nodes: [SignalNode], deps: [u32]) -> Si
         }
         .Sub => {
             if n < 2u64 { return .Float { v: 0.0 } }
-            let a = nodes[deps[0u64].to_u64()].value
-            let b = nodes[deps[1u64].to_u64()].value
+            let a = now.at(deps[0u64].to_u64()).value.clone_val()
+            let b = now.at(deps[1u64].to_u64()).value.clone_val()
             match (a, b) {
                 (.Int { v: x }, .Int { v: y }) => .Int { v: x - y }
                 (.Vec4 { v: x }, .Vec4 { v: y }) => .Vec4 { v: [x[0u64] - y[0u64], x[1u64] - y[1u64], x[2u64] - y[2u64], x[3u64] - y[3u64]] }
@@ -558,8 +411,8 @@ priv fn eval_computed_op(op: ComputedOp, nodes: [SignalNode], deps: [u32]) -> Si
         }
         .Mul => {
             if n < 2u64 { return .Float { v: 0.0 } }
-            let a = nodes[deps[0u64].to_u64()].value
-            let b = nodes[deps[1u64].to_u64()].value
+            let a = now.at(deps[0u64].to_u64()).value.clone_val()
+            let b = now.at(deps[1u64].to_u64()).value.clone_val()
             match (a, b) {
                 (.Int { v: x }, .Int { v: y }) => .Int { v: x * y }
                 _ => .Float { v: a.as_f64() * b.as_f64() }
@@ -567,27 +420,27 @@ priv fn eval_computed_op(op: ComputedOp, nodes: [SignalNode], deps: [u32]) -> Si
         }
         .Div => {
             if n < 2u64 { return .Float { v: 0.0 } }
-            let a = nodes[deps[0u64].to_u64()].value.as_f64()
-            let b = nodes[deps[1u64].to_u64()].value.as_f64()
+            let a = now.at(deps[0u64].to_u64()).value.as_f64()
+            let b = now.at(deps[1u64].to_u64()).value.as_f64()
             .Float { v: if std.f64.abs(b) > 1e-12 { a / b } else { 0.0 } }
         }
         .Min => {
             if n == 0u64 { return .Float { v: 0.0 } }
             let all_int = true
             for i in 0u64..n {
-                if !(nodes[deps[i].to_u64()].value is .Int { .. }) { all_int = false; break }
+                if !(now.at(deps[i].to_u64()).value is .Int { .. }) { all_int = false; break }
             }
             if all_int {
-                let best = nodes[deps[0u64].to_u64()].value.as_i64()
+                let best = now.at(deps[0u64].to_u64()).value.as_i64()
                 for i in 1u64..n {
-                    let v = nodes[deps[i].to_u64()].value.as_i64()
+                    let v = now.at(deps[i].to_u64()).value.as_i64()
                     if v < best { best = v }
                 }
                 return .Int { v: best }
             }
-            let best = nodes[deps[0u64].to_u64()].value.as_f64()
+            let best = now.at(deps[0u64].to_u64()).value.as_f64()
             for i in 1u64..n {
-                best = pe_math.f64_min(best, nodes[deps[i].to_u64()].value.as_f64())
+                best = pe_math.f64_min(best, now.at(deps[i].to_u64()).value.as_f64())
             }
             .Float { v: best }
         }
@@ -595,19 +448,19 @@ priv fn eval_computed_op(op: ComputedOp, nodes: [SignalNode], deps: [u32]) -> Si
             if n == 0u64 { return .Float { v: 0.0 } }
             let all_int = true
             for i in 0u64..n {
-                if !(nodes[deps[i].to_u64()].value is .Int { .. }) { all_int = false; break }
+                if !(now.at(deps[i].to_u64()).value is .Int { .. }) { all_int = false; break }
             }
             if all_int {
-                let best = nodes[deps[0u64].to_u64()].value.as_i64()
+                let best = now.at(deps[0u64].to_u64()).value.as_i64()
                 for i in 1u64..n {
-                    let v = nodes[deps[i].to_u64()].value.as_i64()
+                    let v = now.at(deps[i].to_u64()).value.as_i64()
                     if v > best { best = v }
                 }
                 return .Int { v: best }
             }
-            let best = nodes[deps[0u64].to_u64()].value.as_f64()
+            let best = now.at(deps[0u64].to_u64()).value.as_f64()
             for i in 1u64..n {
-                best = pe_math.f64_max(best, nodes[deps[i].to_u64()].value.as_f64())
+                best = pe_math.f64_max(best, now.at(deps[i].to_u64()).value.as_f64())
             }
             .Float { v: best }
         }
@@ -615,91 +468,91 @@ priv fn eval_computed_op(op: ComputedOp, nodes: [SignalNode], deps: [u32]) -> Si
             if n == 0u64 { return .Int { v: 0i64 } }
             let all_int = true
             for i in 0u64..n {
-                if !(nodes[deps[i].to_u64()].value is .Int { .. }) { all_int = false; break }
+                if !(now.at(deps[i].to_u64()).value is .Int { .. }) { all_int = false; break }
             }
             if all_int {
                 let acc: i64 = 0i64
-                for i in 0u64..n { acc += nodes[deps[i].to_u64()].value.as_i64() }
+                for i in 0u64..n { acc += now.at(deps[i].to_u64()).value.as_i64() }
                 return .Int { v: acc }
             }
             let acc = 0.0
-            for i in 0u64..n { acc += nodes[deps[i].to_u64()].value.as_f64() }
+            for i in 0u64..n { acc += now.at(deps[i].to_u64()).value.as_f64() }
             .Float { v: acc }
         }
         .Clamp { lo, hi } => {
             if n == 0u64 { return .Float { v: lo } }
-            .Float { v: pe_math.f64_clamp(nodes[deps[0u64].to_u64()].value.as_f64(), lo, hi) }
+            .Float { v: pe_math.f64_clamp(now.at(deps[0u64].to_u64()).value.as_f64(), lo, hi) }
         }
         .ScaleOffset { scale, offset } => {
             if n == 0u64 { return .Float { v: offset } }
-            .Float { v: nodes[deps[0u64].to_u64()].value.as_f64() * scale + offset }
+            .Float { v: now.at(deps[0u64].to_u64()).value.as_f64() * scale + offset }
         }
         .Lerp => {
             if n < 3u64 { return .Float { v: 0.0 } }
-            let a = nodes[deps[0u64].to_u64()].value.as_f64()
-            let b = nodes[deps[1u64].to_u64()].value.as_f64()
-            let t = pe_math.f64_clamp(nodes[deps[2u64].to_u64()].value.as_f64(), 0.0, 1.0)
+            let a = now.at(deps[0u64].to_u64()).value.as_f64()
+            let b = now.at(deps[1u64].to_u64()).value.as_f64()
+            let t = pe_math.f64_clamp(now.at(deps[2u64].to_u64()).value.as_f64(), 0.0, 1.0)
             .Float { v: a + (b - a) * t }
         }
         .Ratio => {
             if n < 2u64 { return .Float { v: 0.0 } }
-            let num = nodes[deps[0u64].to_u64()].value.as_f64()
-            let den = nodes[deps[1u64].to_u64()].value.as_f64()
+            let num = now.at(deps[0u64].to_u64()).value.as_f64()
+            let den = now.at(deps[1u64].to_u64()).value.as_f64()
             .Float { v: if std.f64.abs(den) > 1e-12 { pe_math.f64_clamp(num / den, 0.0, 1.0) } else { 0.0 } }
         }
-        .Not => .Bool { v: if n > 0u64 { !nodes[deps[0u64].to_u64()].value.as_bool() } else { true } }
+        .Not => .Bool { v: if n > 0u64 { !now.at(deps[0u64].to_u64()).value.as_bool() } else { true } }
         .And => {
             let res = true
-            for i in 0u64..n { if !nodes[deps[i].to_u64()].value.as_bool() { res = false; break } }
+            for i in 0u64..n { if !now.at(deps[i].to_u64()).value.as_bool() { res = false; break } }
             .Bool { v: res }
         }
         .Or => {
             let res = false
-            for i in 0u64..n { if nodes[deps[i].to_u64()].value.as_bool() { res = true; break } }
+            for i in 0u64..n { if now.at(deps[i].to_u64()).value.as_bool() { res = true; break } }
             .Bool { v: res }
         }
         .Eq => {
             if n < 2u64 { return .Bool { v: false } }
-            .Bool { v: nodes[deps[0u64].to_u64()].value.val_eq(nodes[deps[1u64].to_u64()].value) }
+            .Bool { v: now.at(deps[0u64].to_u64()).value.val_eq(now.at(deps[1u64].to_u64()).value) }
         }
         .Lt => {
             if n < 2u64 { return .Bool { v: false } }
-            .Bool { v: nodes[deps[0u64].to_u64()].value.as_f64() < nodes[deps[1u64].to_u64()].value.as_f64() }
+            .Bool { v: now.at(deps[0u64].to_u64()).value.as_f64() < now.at(deps[1u64].to_u64()).value.as_f64() }
         }
         .Gt => {
             if n < 2u64 { return .Bool { v: false } }
-            .Bool { v: nodes[deps[0u64].to_u64()].value.as_f64() > nodes[deps[1u64].to_u64()].value.as_f64() }
+            .Bool { v: now.at(deps[0u64].to_u64()).value.as_f64() > now.at(deps[1u64].to_u64()).value.as_f64() }
         }
         .Select => {
             if n < 3u64 { return .Bool { v: false } }
-            if nodes[deps[0u64].to_u64()].value.as_bool() {
-                nodes[deps[1u64].to_u64()].value.clone_val()
+            if now.at(deps[0u64].to_u64()).value.as_bool() {
+                now.at(deps[1u64].to_u64()).value.clone_val()
             } else {
-                nodes[deps[2u64].to_u64()].value.clone_val()
+                now.at(deps[2u64].to_u64()).value.clone_val()
             }
         }
         .FormatTemplate { prefix, suffix } => {
-            let mid = if n > 0u64 { nodes[deps[0u64].to_u64()].value.format_text() } else { "" }
+            let mid = if n > 0u64 { now.at(deps[0u64].to_u64()).value.format_text() } else { "" }
             .Str { v: "${prefix}${mid}${suffix}" }
         }
         .Concat { sep } => {
             let buf = std.bytes.Bytes.new()
             for i in 0u64..n {
                 if i > 0u64 && sep.len() > 0u64 { buf.push_str(sep) }
-                buf.push_str(nodes[deps[i].to_u64()].value.format_text())
+                buf.push_str(now.at(deps[i].to_u64()).value.format_text())
             }
             .Str { v: std.text.from_utf8_lossy(buf.view_of()) }
         }
         .Vec4Compose => {
-            let x = if n > 0u64 { nodes[deps[0u64].to_u64()].value.as_f64().to_f32() } else { 0.0f32 }
-            let y = if n > 1u64 { nodes[deps[1u64].to_u64()].value.as_f64().to_f32() } else { 0.0f32 }
-            let z = if n > 2u64 { nodes[deps[2u64].to_u64()].value.as_f64().to_f32() } else { 0.0f32 }
-            let w = if n > 3u64 { nodes[deps[3u64].to_u64()].value.as_f64().to_f32() } else { 1.0f32 }
+            let x = if n > 0u64 { now.at(deps[0u64].to_u64()).value.as_f64().to_f32() } else { 0.0f32 }
+            let y = if n > 1u64 { now.at(deps[1u64].to_u64()).value.as_f64().to_f32() } else { 0.0f32 }
+            let z = if n > 2u64 { now.at(deps[2u64].to_u64()).value.as_f64().to_f32() } else { 0.0f32 }
+            let w = if n > 3u64 { now.at(deps[3u64].to_u64()).value.as_f64().to_f32() } else { 1.0f32 }
             .Vec4 { v: [x, y, z, w] }
         }
         .Vec4Lane { lane } => {
             if n == 0u64 { return .Float { v: 0.0 } }
-            match nodes[deps[0u64].to_u64()].value {
+            match now.at(deps[0u64].to_u64()).value.clone_val() {
                 .Vec4 { v } => {
                     let li = if lane < 4u8 { lane.to_u64() } else { 0u64 }
                     .Float { v: v[li].to_f64() }
@@ -710,29 +563,38 @@ priv fn eval_computed_op(op: ComputedOp, nodes: [SignalNode], deps: [u32]) -> Si
     }
 }
 
+/// Adds a signal to the graph and what it holds. The graph must know its inputs already.
+fn ReactiveStore.add_node(mut s: ReactiveStore, move node: SignalNode, move held: SignalNow) {
+    let index = node.id.index
+    let table = s.graph.edit()
+    if node.name.len() > 0u64 { let _ = table[0u64].name_to_index.insert(node.name.clone(), index) }
+    // The signals it reads from know it once, however often it reads one of them
+    for i in 0u64..node.deps.len() {
+        let d = node.deps[i].to_u64()
+        let known = false
+        for k in 0u64..table[0u64].nodes[d].dependents.len() {
+            if table[0u64].nodes[d].dependents[k] == index { known = true; break }
+        }
+        if !known { table[0u64].nodes[d].dependents.push(index) }
+    }
+    table[0u64].nodes.push(move node)
+    table[0u64].bindings_by_signal.push(Vec.new<u32>())
+    s.now.push(move held)
+}
+
 /// Creates a new root source signal with an optional lookup `name` and initial value.
 @deterministic
 pub fn ReactiveStore.create_signal(mut s: ReactiveStore, name: str, move initial: SignalValue) -> SignalId {
-    let idx = s.tables.nodes.len().to_u32()
-    let id = SignalId { index: idx, generation: 1u32 }
-    s.tables.nodes.push(SignalNode {
+    let id = SignalId { index: s.now.len().to_u32(), generation: 1u32 }
+    s.add_node(SignalNode {
         id
         name: name.clone()
-        value: move initial
         op: .Source
         deps: Vec.new<u32>()
         dependents: Vec.new<u32>()
         topo_level: 0u32
-        version: 1u64
-        eval_count: 0u64
         is_computed: false
-    })
-    s.tables.bindings_by_signal.push(Vec.new<u32>())
-    s.tables.dirty_epoch.push(0u64)
-    s.tables.changed_epoch.push(0u64)
-    if name.len() > 0u64 {
-        let _ = s.tables.name_to_index.insert(name.clone(), idx)
-    }
+    }, SignalNow { value: move initial, version: 1u64, eval_count: 0u64 })
     id
 }
 
@@ -748,48 +610,27 @@ pub fn ReactiveStore.create_computed(
     if dep_ids.is_empty() {
         fail pe_plugin.PluginError.ValidationFailed { reason: "computed signal '${name}' requires at least 1 dependency" }
     }
-    let dep_indices = Vec.with_capacity<u32>(dep_ids.len())
-    let max_dep_level: u32 = 0u32
+    let deps = Vec.with_capacity<u32>(dep_ids.len())
+    let level: u32 = 0u32
     for i in 0u64..dep_ids.len() {
-        let di = s.validate_signal(dep_ids[i])?
-        let lvl = s.tables.nodes[di].topo_level
-        if lvl > max_dep_level { max_dep_level = lvl }
-        dep_indices.push(di.to_u32())
+        let d = s.validate_signal(dep_ids[i])?
+        let below = s.graph.view().nodes[d].topo_level
+        if below > level { level = below }
+        deps.push(d.to_u32())
     }
-    let init_val = eval_computed_op(op, s.tables.nodes.view_of(), dep_indices.view_of())
-    let idx = s.tables.nodes.len().to_u32()
-    let id = SignalId { index: idx, generation: 1u32 }
-
-    // Wire reverse dependent adjacency (deduplicated so multi-input same-dep never double-queues).
-    for i in 0u64..dep_indices.len() {
-        let d = dep_indices[i].to_u64()
-        let already = false
-        for k in 0u64..s.tables.nodes[d].dependents.len() {
-            if s.tables.nodes[d].dependents[k] == idx { already = true; break }
-        }
-        if !already { s.tables.nodes[d].dependents.push(idx) }
-    }
-
-    s.tables.nodes.push(SignalNode {
+    let value = eval_computed_op(op, s.now, deps.view_of())
+    let id = SignalId { index: s.now.len().to_u32(), generation: 1u32 }
+    s.add_node(SignalNode {
         id
         name: name.clone()
-        value: move init_val
         op: move op
-        deps: move dep_indices
+        deps: move deps
         dependents: Vec.new<u32>()
-        topo_level: max_dep_level + 1u32
-        version: 1u64
-        eval_count: 1u64
+        topo_level: level + 1u32
         is_computed: true
-    })
-    s.tables.bindings_by_signal.push(Vec.new<u32>())
-    s.tables.dirty_epoch.push(0u64)
-    s.tables.changed_epoch.push(0u64)
+    }, SignalNow { value: move value, version: 1u64, eval_count: 1u64 })
     s.computed_count += 1u64
     s.total_evals += 1u64
-    if name.len() > 0u64 {
-        let _ = s.tables.name_to_index.insert(name.clone(), idx)
-    }
     id
 }
 
@@ -802,39 +643,38 @@ pub fn ReactiveStore.bind_property(
     signal_id: SignalId,
 ) -> BindingId fails { pe_plugin.PluginError } {
     let si = s.validate_signal(signal_id)?
-    let b_idx = s.tables.bindings.len().to_u32()
-    let bid = BindingId { index: b_idx, generation: 1u32 }
-    let ver = s.tables.nodes[si].version
-    s.tables.bindings.push(PropertyBinding {
-        id: bid
+    let id = BindingId { index: s.bound.len().to_u32(), generation: 1u32 }
+    let version = s.now.at(si).version
+    let table = s.graph.edit()
+    table[0u64].bindings.push(PropertyBinding {
+        id
         widget_id: widget_id.clone()
         property: property.clone()
         signal_index: signal_id.index
         signal_generation: signal_id.generation
-        active: true
-        last_version: ver
-        notify_count: 0u64
     })
-    s.tables.bindings_by_signal[si].push(b_idx)
-    bid
+    table[0u64].bindings_by_signal[si].push(id.index)
+    s.bound.push(BindingNow { active: true, last_version: version, notify_count: 0u64 })
+    id
 }
 
 @deterministic
 pub fn ReactiveStore.unbind(mut s: ReactiveStore, bid: BindingId) -> bool {
     let idx = bid.index.to_u64()
-    if idx >= s.tables.bindings.len() || s.tables.bindings[idx].id.generation != bid.generation {
+    if idx >= s.bound.len() || s.graph.view().bindings[idx].id.generation != bid.generation {
         return false
     }
-    s.tables.bindings[idx].active = false
+    let own = s.bound.edit(idx)
+    own[0u64].active = false
     true
 }
 
 @deterministic
 pub fn ReactiveStore.find_by_name(s: ReactiveStore, name: str) -> Option<SignalId> {
-    match s.tables.name_to_index.get_view(name) {
+    match s.graph.view().name_to_index.get_view(name) {
         .Some(idx) => {
             let i = idx.to_u64()
-            if i < s.tables.nodes.len() { .Some(s.tables.nodes[i].id) } else { .None }
+            if i < s.now.len() { .Some(s.graph.view().nodes[i].id) } else { .None }
         }
         .None => .None
     }
@@ -843,19 +683,19 @@ pub fn ReactiveStore.find_by_name(s: ReactiveStore, name: str) -> Option<SignalI
 @deterministic
 pub fn ReactiveStore.get(s: ReactiveStore, id: SignalId) -> SignalValue fails { pe_plugin.PluginError } {
     let idx = s.validate_signal(id)?
-    s.tables.nodes[idx].value.clone_val()
+    s.now.at(idx).value.clone_val()
 }
 
 @deterministic
 pub fn ReactiveStore.eval_count(s: ReactiveStore, id: SignalId) -> u64 fails { pe_plugin.PluginError } {
     let idx = s.validate_signal(id)?
-    s.tables.nodes[idx].eval_count
+    s.now.at(idx).eval_count
 }
 
 @deterministic
 pub fn ReactiveStore.version_of(s: ReactiveStore, id: SignalId) -> u64 fails { pe_plugin.PluginError } {
     let idx = s.validate_signal(id)?
-    s.tables.nodes[idx].version
+    s.now.at(idx).version
 }
 
 /// Begins a nested batched transaction; derived signals & bindings defer propagation
@@ -883,194 +723,145 @@ pub fn ReactiveStore.end_batch(mut s: ReactiveStore) -> u64 {
 @deterministic
 pub fn ReactiveStore.set(mut s: ReactiveStore, id: SignalId, move new_value: SignalValue) -> bool fails { pe_plugin.PluginError } {
     let idx = s.validate_signal(id)?
-    if s.tables.nodes[idx].is_computed {
-        fail pe_plugin.PluginError.InvalidCommand { reason: "cannot directly set computed signal '${s.tables.nodes[idx].name}'" }
+    let graph: view SignalGraph = s.graph.view()
+    if graph.nodes[idx].is_computed {
+        fail pe_plugin.PluginError.InvalidCommand { reason: "cannot directly set computed signal '${graph.nodes[idx].name}'" }
     }
-    if s.tables.nodes[idx].value.val_eq(new_value) {
+    if s.now.at(idx).value.val_eq(new_value) {
         return false
     }
-    if s.tables.recording_undo {
-        s.tables.undo_log.push(SignalUndoEntry {
-            node_idx: id.index
-            prev_value: s.tables.nodes[idx].value.clone_val()
-            prev_version: s.tables.nodes[idx].version
-            prev_eval_count: s.tables.nodes[idx].eval_count
-        })
-    }
-    s.tables.nodes[idx].value = move new_value
-    s.tables.nodes[idx].version += 1u64
-    s.tables.changed_roots.push(id.index)
+    let own = s.now.edit(idx)
+    own[0u64].value = move new_value
+    own[0u64].version += 1u64
+    s.changed_roots.push(id.index)
     if s.batch_depth == 0u32 {
         let _ = s.flush()
     }
     true
 }
 
-/// Glitch-free, single-evaluation, level-bucketed topological flush of all dirty downstream
-/// computed signals and widget property bindings.
-/// Returns the number of computed evaluations performed during this flush.
-/// Zero heap allocations on steady-state flushes; zero `remove(0)` front removals.
+/// Brings every signal that depends on a changed one up to date, each once and after its inputs, and notes
+/// the widget properties that changed. Returns how many signals it computed.
+/// A flush of a store that shares nothing asks for no memory after the first one.
 @deterministic
 pub fn ReactiveStore.flush(mut s: ReactiveStore) -> u64 {
-    if s.tables.changed_roots.is_empty() { return 0u64 }
-
-    s.tables.flush_epoch += 1u64
-    let epoch = s.tables.flush_epoch
-    s.tables.bfs_queue.clear()
-    s.tables.dirty_nodes.clear()
-    s.tables.changed_signals.clear()
-    s.tables.dirty_bindings.clear()
-
-    let max_level: u32 = 0u32
-
-    // Phase 1: Seed changed roots and BFS reachable computed subgraph using a `head` cursor.
-    for ri in 0u64..s.tables.changed_roots.len() {
-        let r = s.tables.changed_roots[ri]
-        let ru = r.to_u64()
-        if s.tables.changed_epoch[ru] == epoch { continue }
-        s.tables.changed_epoch[ru] = epoch
-        s.tables.changed_signals.push(r)
-        let deps_out_len = s.tables.nodes[ru].dependents.len()
-        for k in 0u64..deps_out_len {
-            let nxt = s.tables.nodes[ru].dependents[k]
-            let nu = nxt.to_u64()
-            if s.tables.dirty_epoch[nu] != epoch {
-                s.tables.dirty_epoch[nu] = epoch
-                s.tables.bfs_queue.push(nxt)
-                s.tables.dirty_nodes.push(nxt)
-                let lvl = s.tables.nodes[nu].topo_level
-                if lvl > max_level { max_level = lvl }
-            }
-        }
+    if s.changed_roots.is_empty() { return 0u64 }
+    // Work space that a copy shares is worth nothing to it, so it is not worth copying either
+    if !s.work.is_unique() { s.work = std.Cow.new(FlushWork.new()) }
+    let graph: view SignalGraph = s.graph.view()
+    let nodes = graph.nodes.view_of()
+    let space = s.work.edit()
+    while space[0u64].queued.len() < nodes.len() {
+        space[0u64].queued.push(0u64)
+        space[0u64].changed.push(0u64)
     }
-    s.tables.changed_roots.clear()
+    space[0u64].epoch += 1u64
+    let epoch = space[0u64].epoch
+    space[0u64].dirty_nodes.clear()
+    space[0u64].changed_signals.clear()
 
+    // 1. The changed sources, and everything that depends on them
+    let highest: u32 = 0u32
+    for i in 0u64..s.changed_roots.len() {
+        let root = s.changed_roots[i]
+        if space[0u64].changed[root.to_u64()] == epoch { continue }
+        space[0u64].changed[root.to_u64()] = epoch
+        space[0u64].changed_signals.push(root)
+        highest = space[0u64].queue_readers(nodes, root.to_u64(), highest)
+    }
+    s.changed_roots.clear()
     let head: u64 = 0u64
-    while head < s.tables.bfs_queue.len() {
-        let u = s.tables.bfs_queue[head].to_u64()
+    while head < space[0u64].dirty_nodes.len() {
+        let next = space[0u64].dirty_nodes[head].to_u64()
         head += 1u64
-        let out_len = s.tables.nodes[u].dependents.len()
-        for k in 0u64..out_len {
-            let nxt = s.tables.nodes[u].dependents[k]
-            let nu = nxt.to_u64()
-            if s.tables.dirty_epoch[nu] != epoch {
-                s.tables.dirty_epoch[nu] = epoch
-                s.tables.bfs_queue.push(nxt)
-                s.tables.dirty_nodes.push(nxt)
-                let lvl = s.tables.nodes[nu].topo_level
-                if lvl > max_level { max_level = lvl }
-            }
+        highest = space[0u64].queue_readers(nodes, next, highest)
+    }
+
+    // 2. Sorted by level, so that every input is done before what reads it
+    let queued = space[0u64].dirty_nodes.len()
+    let levels = highest.to_u64() + 1u64
+    while space[0u64].level_counts.len() < levels {
+        space[0u64].level_counts.push(0u32)
+        space[0u64].level_offsets.push(0u32)
+    }
+    while space[0u64].sorted_dirty.len() < queued { space[0u64].sorted_dirty.push(0u32) }
+    for l in 0u64..levels { space[0u64].level_counts[l] = 0u32 }
+    for i in 0u64..queued {
+        let l = nodes[space[0u64].dirty_nodes[i].to_u64()].topo_level.to_u64()
+        space[0u64].level_counts[l] = space[0u64].level_counts[l] + 1u32
+    }
+    let first: u32 = 0u32
+    for l in 0u64..levels {
+        space[0u64].level_offsets[l] = first
+        first += space[0u64].level_counts[l]
+    }
+    for i in 0u64..queued {
+        let node = space[0u64].dirty_nodes[i]
+        let l = nodes[node.to_u64()].topo_level.to_u64()
+        let place = space[0u64].level_offsets[l]
+        space[0u64].sorted_dirty[place.to_u64()] = node
+        space[0u64].level_offsets[l] = place + 1u32
+    }
+
+    let computed: u64 = 0u64
+    for i in 0u64..queued {
+        let node = space[0u64].sorted_dirty[i]
+        let u = node.to_u64()
+        // Nothing to do where no input changed its value
+        let stale = false
+        for k in 0u64..nodes[u].deps.len() {
+            if space[0u64].changed[nodes[u].deps[k].to_u64()] == epoch { stale = true; break }
+        }
+        if !stale { continue }
+        let value = eval_computed_op(nodes[u].op, s.now, nodes[u].deps.view_of())
+        let differs = !s.now.at(u).value.val_eq(value)
+        let own = s.now.edit(u)
+        own[0u64].eval_count += 1u64
+        computed += 1u64
+        if differs {
+            own[0u64].value = move value
+            own[0u64].version += 1u64
+            space[0u64].changed[u] = epoch
+            space[0u64].changed_signals.push(node)
         }
     }
 
-    // Phase 2: Linear-time O(K + max_level) counting sort by topological level and single-pass evaluation.
-    let k_dirty = s.tables.dirty_nodes.len()
-    let evals_this_flush: u64 = 0u64
-
-    if k_dirty > 0u64 {
-        let num_buckets = max_level.to_u64() + 1u64
-        while s.tables.level_counts.len() < num_buckets { s.tables.level_counts.push(0u32) }
-        while s.tables.level_offsets.len() < num_buckets { s.tables.level_offsets.push(0u32) }
-        for b in 0u64..num_buckets { s.tables.level_counts[b] = 0u32 }
-
-        for i in 0u64..k_dirty {
-            let u = s.tables.dirty_nodes[i].to_u64()
-            let lvl = s.tables.nodes[u].topo_level.to_u64()
-            s.tables.level_counts[lvl] = s.tables.level_counts[lvl] + 1u32
-        }
-
-        let running: u32 = 0u32
-        for b in 0u64..num_buckets {
-            s.tables.level_offsets[b] = running
-            running += s.tables.level_counts[b]
-        }
-
-        while s.tables.sorted_dirty.len() < k_dirty { s.tables.sorted_dirty.push(0u32) }
-        for i in 0u64..k_dirty {
-            let node_u32 = s.tables.dirty_nodes[i]
-            let lvl = s.tables.nodes[node_u32.to_u64()].topo_level.to_u64()
-            let pos = s.tables.level_offsets[lvl].to_u64()
-            s.tables.sorted_dirty[pos] = node_u32
-            s.tables.level_offsets[lvl] = (pos + 1u64).to_u32()
-        }
-
-        // Strict ascending topological evaluation: every dependency finishes before any consumer!
-        for i in 0u64..k_dirty {
-            let node_u32 = s.tables.sorted_dirty[i]
-            let u = node_u32.to_u64()
-
-            // Early-cutoff check: only recompute if at least one direct input actually changed value!
-            let any_dep_changed = false
-            let dlen = s.tables.nodes[u].deps.len()
-            for di in 0u64..dlen {
-                let d_idx = s.tables.nodes[u].deps[di].to_u64()
-                if s.tables.changed_epoch[d_idx] == epoch {
-                    any_dep_changed = true
-                    break
-                }
-            }
-            if !any_dep_changed { continue }
-
-            let next_val = eval_computed_op(
-                s.tables.nodes[u].op,
-                s.tables.nodes.view_of(),
-                s.tables.nodes[u].deps.view_of(),
-            )
-            let prev_eval = s.tables.nodes[u].eval_count
-            let changed = !s.tables.nodes[u].value.val_eq(next_val)
-            if s.tables.recording_undo {
-                s.tables.undo_log.push(SignalUndoEntry {
-                    node_idx: node_u32
-                    prev_value: s.tables.nodes[u].value.clone_val()
-                    prev_version: s.tables.nodes[u].version
-                    prev_eval_count: prev_eval
-                })
-            }
-            s.tables.nodes[u].eval_count = prev_eval + 1u64
-            s.total_evals += 1u64
-            evals_this_flush += 1u64
-
-            if changed {
-                s.tables.nodes[u].value = move next_val
-                s.tables.nodes[u].version += 1u64
-                s.tables.changed_epoch[u] = epoch
-                s.tables.changed_signals.push(node_u32)
-            }
-        }
-    }
-
-    // Phase 3: Notify widget property bindings attached to signals that actually changed value.
-    for ci in 0u64..s.tables.changed_signals.len() {
-        let su = s.tables.changed_signals[ci].to_u64()
-        let b_list_len = s.tables.bindings_by_signal[su].len()
-        if b_list_len == 0u64 { continue }
-        let sig_id = s.tables.nodes[su].id
-        let sig_ver = s.tables.nodes[su].version
-        for bi in 0u64..b_list_len {
-            let b_idx = s.tables.bindings_by_signal[su][bi].to_u64()
-            if !s.tables.bindings[b_idx].active { continue }
-            if s.tables.bindings[b_idx].last_version == sig_ver { continue }
-            s.tables.bindings[b_idx].last_version = sig_ver
-            s.tables.bindings[b_idx].notify_count += 1u64
-            s.tables.dirty_bindings.push(DirtyBindingEvent {
-                binding_id: s.tables.bindings[b_idx].id
-                widget_id: s.tables.bindings[b_idx].widget_id.clone()
-                property: s.tables.bindings[b_idx].property.clone()
-                signal_id: sig_id
-                value: s.tables.nodes[su].value.clone_val()
-                version: sig_ver
+    // 3. The widget properties that show a signal that changed
+    let events = Vec.new<DirtyBindingEvent>()
+    for i in 0u64..space[0u64].changed_signals.len() {
+        let u = space[0u64].changed_signals[i].to_u64()
+        let shown = graph.bindings_by_signal[u].view_of()
+        if shown.is_empty() { continue }
+        let version = s.now.at(u).version
+        for k in 0u64..shown.len() {
+            let b = shown[k].to_u64()
+            if !s.bound.at(b).active || s.bound.at(b).last_version == version { continue }
+            let own = s.bound.edit(b)
+            own[0u64].last_version = version
+            own[0u64].notify_count += 1u64
+            events.push(DirtyBindingEvent {
+                binding_id: graph.bindings[b].id
+                widget_id: graph.bindings[b].widget_id.clone()
+                property: graph.bindings[b].property.clone()
+                signal_id: nodes[u].id
+                value: s.now.at(u).value.clone_val()
+                version
             })
         }
     }
+    if !events.is_empty() || !s.dirty_bindings.view().is_empty() { s.dirty_bindings = std.Cow.new(move events) }
 
+    s.total_evals += computed
     s.revision += 1u64
     s.total_flushes += 1u64
-    evals_this_flush
+    computed
 }
 
 /// Drains pending `DirtyBindingEvent` updates produced by the last flush.
 pub fn ReactiveStore.take_dirty_bindings(mut s: ReactiveStore) -> Vec<DirtyBindingEvent> {
-    std.mem.replace(mut s.tables.dirty_bindings, Vec.new<DirtyBindingEvent>())
+    if s.dirty_bindings.view().is_empty() { return Vec.new<DirtyBindingEvent>() }
+    let own = s.dirty_bindings.edit()
+    std.mem.replace(mut own[0u64], Vec.new<DirtyBindingEvent>())
 }
 
 /// Deterministic BLAKE3 digest over all current signal values and versions.
@@ -1078,12 +869,12 @@ pub fn ReactiveStore.take_dirty_bindings(mut s: ReactiveStore) -> Vec<DirtyBindi
 pub fn ReactiveStore.state_digest(s: ReactiveStore) -> str {
     let h = pe_codec.Blake3Hasher.new()
     h.update_str("pe_ui.reactive.v1:")
-    h.update_u64_le(s.tables.nodes.len())
-    for i in 0u64..s.tables.nodes.len() {
-        let n = s.tables.nodes[i]
-        h.update_u32_le(n.id.index)
-        h.update_u64_le(n.version)
-        h.update_str(n.value.format_text())
+    h.update_u64_le(s.now.len())
+    for i in 0u64..s.now.len() {
+        let held: view SignalNow = s.now.at(i)
+        h.update_u32_le(s.graph.view().nodes[i].id.index)
+        h.update_u64_le(held.version)
+        h.update_str(held.value.format_text())
     }
     h.finish_hex()
 }

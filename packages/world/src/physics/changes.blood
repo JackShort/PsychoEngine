@@ -32,26 +32,26 @@ fn BodyEntry.check_change(e: BodyEntry, change: BodyChange, v: [f32; 3], turn: [
         }
     }
     match change {
-        .Velocity => e.body.check_motion(v, still)
-        .Spin => e.body.check_motion(still, v)
-        .Impulse => e.body.check_push(v)
-        .AngularImpulse => e.body.check_push(v)
+        .Velocity => e.body.view().check_motion(v, still)
+        .Spin => e.body.view().check_motion(still, v)
+        .Impulse => e.body.view().check_push(v)
+        .AngularImpulse => e.body.view().check_push(v)
         .Target => {
-            if !(e.body.kind is .Kinematic) { return .Err("Only kinematic bodies accept a target") }
+            if !(e.body.view().kind is .Kinematic) { return .Err("Only kinematic bodies accept a target") }
             check_transform(v, turn)?
             let delta = vec3_d(v).sub(vec3_d(e.pose.translation))
             let way = match plane { .Some(axis) => axis.project(delta), .None => delta }
             let arc = rotation_delta(quat_d(e.pose.rotation), quat_d(turn))
             let hz = HZ.to_f64() / rate.to_f64()
-            e.body.check_motion(arr_f32(way.scale(hz)), arr_f32(arc.scale(hz)))
+            e.body.view().check_motion(arr_f32(way.scale(hz)), arr_f32(arc.scale(hz)))
         }
     }
 }
 
 /// Notes where a body is to walk in the next tick, or refuses it. `Physics.touch` has to follow.
 fn BodyEntry.walk(mut e: BodyEntry, request: CharacterMove, rate: f32) -> Result<(), str> {
-    if !(e.body.kind is .Kinematic) || e.body.sensor { return .Err("Character movement needs a solid kinematic body") }
-    if e.body.shape is .Mesh { .. } {
+    if !(e.body.view().kind is .Kinematic) || e.body.view().sensor { return .Err("Character movement needs a solid kinematic body") }
+    if e.body.view().shape is .Mesh { .. } {
         return .Err("Character movement cannot sweep a mesh. Use a primitive, convex, compound, cylinder or cone shape")
     }
     request.validate()?
@@ -89,7 +89,7 @@ fn BodyEntry.make_change(mut e: BodyEntry, change: BodyChange, v: [f32; 3], turn
         .Impulse => {
             let push = vec3_d(v)
             if !dvec3_is_zero(push) {
-                let mass = e.body.mass.to_f64()
+                let mass = e.body.view().mass.to_f64()
                 let next = vec3_d(e.pose.velocity).add(pe_math.DVec3.new(push.x / mass, push.y / mass, push.z / mass))
                 hold_vec(mut next, MAX_SPEED)
                 e.pose.velocity = arr_f32(next)
@@ -105,9 +105,9 @@ fn BodyEntry.make_change(mut e: BodyEntry, change: BodyChange, v: [f32; 3], turn
 
 /// What an angular impulse does to the spin.
 priv fn BodyEntry.twist(mut e: BodyEntry, push: pe_math.DVec3, plane: Option<Plane>) {
-    if dvec3_is_zero(push) || e.body.lock_rotation { return }
+    if dvec3_is_zero(push) || e.body.view().lock_rotation { return }
     let dw = match plane {
-        .Some(axis) => dvec3_over(push, axis.moment(e.body))
+        .Some(axis) => dvec3_over(push, axis.moment(e.body.view()))
         .None => {
             let axes = turned_axes(e.principal, quat_d(e.pose.rotation))
             turn_tensor(axes, dvec3_recip(e.moments), push)
@@ -121,7 +121,7 @@ priv fn BodyEntry.twist(mut e: BodyEntry, push: pe_math.DVec3, plane: Option<Pla
 /// Adds to the forces and torques that wait for the tick.
 priv fn BodyEntry.pull(mut e: BodyEntry, force: pe_math.DVec3, torque: pe_math.DVec3) -> Result<(), str> {
     let f = arr_f32(vec3_d(e.force).add(force))
-    let t = if e.body.lock_rotation { [0.0f32, 0.0f32, 0.0f32] } else { arr_f32(vec3_d(e.torque).add(torque)) }
+    let t = if e.body.view().lock_rotation { [0.0f32, 0.0f32, 0.0f32] } else { arr_f32(vec3_d(e.torque).add(torque)) }
     if !bounded3(f, MAX_FORCE) || !bounded3(t, MAX_FORCE) { return .Err("Invalid force, torque or impulse") }
     e.force = zero3(f)
     e.torque = zero3(t)
@@ -137,8 +137,9 @@ priv fn BodyEntry.lever(e: BodyEntry, point: [f32; 3], plane: Option<Plane>) -> 
 /// `Physics.touch` has to follow.
 fn Physics.change(mut w: Physics, idx: u64, change: BodyChange, v: [f32; 3], turn: [f32; 4]) -> Result<(), str> {
     let pl = w.config.plane
-    w.entries[idx].check_change(change, v, turn, pl, w.step_rate)?
-    w.entries[idx].make_change(change, v, turn, pl)
+    w.entries[idx].view().check_change(change, v, turn, pl, w.step_rate)?
+    let own = w.entries[idx].edit()
+    own[0u64].make_change(change, v, turn, pl)
     .Ok(())
 }
 
@@ -146,19 +147,20 @@ fn Physics.change(mut w: Physics, idx: u64, change: BodyChange, v: [f32; 3], tur
 priv fn Physics.change_frame(mut w: Physics, idx: u64, frame: Option<str>) -> Result<(), str> {
     let motion: Option<([f32; 3], [f32; 3])> = .None
     if frame is .Some(ship) {
-        let id = w.entries[idx].id.clone()
+        let id = w.entries[idx].view().id.clone()
         if ship == id { return .Err("Body ${id} cannot use itself as a reference frame") }
         let (found, at) = w.find_body(ship)
         if !found { return .Err("Unknown reference frame body ${ship}") }
-        let p = w.entries[at].pose
+        let p = w.entries[at].view().pose
         if !(p.frame is .None) { return .Err("Reference frame ${ship} cannot itself ride another reference frame") }
         motion = .Some((p.velocity, p.angular_velocity))
     }
-    if w.entries[idx].body.kind is .Static { return .Err("Static bodies cannot ride a moving reference frame") }
+    if w.entries[idx].view().body.view().kind is .Static { return .Err("Static bodies cannot ride a moving reference frame") }
     // Whoever rides there already keeps what is known of the motion
-    if w.entries[idx].pose.frame != frame {
-        w.entries[idx].pose.frame = match frame { .Some(ship) => .Some(ship.clone()), .None => .None }
-        w.entries[idx].frame_motion = motion
+    if w.entries[idx].view().pose.frame != frame {
+        let own = w.entries[idx].edit()
+        own[0u64].pose.frame = frame.clone()
+        own[0u64].frame_motion = motion
     }
     .Ok(())
 }
@@ -182,9 +184,9 @@ pub fn Physics.lead(w: Physics, id: str, translation: [f32; 3], rotation: [f32; 
 pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), str> {
     let (found, idx) = w.find_body(id)
     if !found { return .Err("Unknown body ${id}") }
-    if w.entries[idx].cell_owner is .Some(owner) { return .Err("${id}: immutable cell collision owned by ${owner}") }
-    let old: Option<Bounds> = if w.has_sleep_groups && w.entries[idx].body.kind is .Static {
-        w.entries[idx].footprint(w.config.plane)
+    if w.entries[idx].view().cell_owner is .Some(owner) { return .Err("${id}: immutable cell collision owned by ${owner}") }
+    let old: Option<Bounds> = if w.has_sleep_groups && w.entries[idx].view().body.view().kind is .Static {
+        w.entries[idx].view().footprint(w.config.plane)
     } else { .None }
     let pl = w.config.plane
     if pl is .Some(axis) { axis.check_action(action)? }
@@ -197,87 +199,102 @@ pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), 
         .AngularImpulse { w: spin } => { w.change(idx, .AngularImpulse, spin, upright)? }
         .KinematicTarget { translation, rotation } => { w.change(idx, .Target, translation, rotation)? }
         .Force { v } => {
-            w.entries[idx].body.check_push(v)?
-            w.entries[idx].pull(vec3_d(v), pe_math.DVec3.zero())?
+            w.entries[idx].view().body.view().check_push(v)?
+            let own = w.entries[idx].edit()
+            own[0u64].pull(vec3_d(v), pe_math.DVec3.zero())?
         }
         .Torque { w: twist } => {
-            w.entries[idx].body.check_push(twist)?
-            w.entries[idx].pull(pe_math.DVec3.zero(), vec3_d(twist))?
+            w.entries[idx].view().body.view().check_push(twist)?
+            let own = w.entries[idx].edit()
+            own[0u64].pull(pe_math.DVec3.zero(), vec3_d(twist))?
         }
         .ImpulseAt { impulse, point } => {
-            w.entries[idx].body.check_push(impulse)?
+            w.entries[idx].view().body.view().check_push(impulse)?
             if !bounded3(point, MAX_POSITION) { return .Err("Invalid impulse point") }
-            let around = w.entries[idx].lever(point, pl).cross(vec3_d(impulse))
-            w.entries[idx].make_change(.Impulse, impulse, upright, pl)
-            w.entries[idx].twist(around, pl)
+            let around = w.entries[idx].view().lever(point, pl).cross(vec3_d(impulse))
+            let own = w.entries[idx].edit()
+            own[0u64].make_change(.Impulse, impulse, upright, pl)
+            own[0u64].twist(around, pl)
         }
         .ForceAt { force, point } => {
-            w.entries[idx].body.check_push(force)?
+            w.entries[idx].view().body.view().check_push(force)?
             if !bounded3(point, MAX_POSITION) { return .Err("Invalid force point") }
-            let around = w.entries[idx].lever(point, pl).cross(vec3_d(force))
-            w.entries[idx].pull(vec3_d(force), around)?
+            let around = w.entries[idx].view().lever(point, pl).cross(vec3_d(force))
+            let own = w.entries[idx].edit()
+            own[0u64].pull(vec3_d(force), around)?
         }
         .Rotation { rotation } => {
-            check_transform(w.entries[idx].pose.translation, rotation)?
+            check_transform(w.entries[idx].view().pose.translation, rotation)?
             let facing = unit_quat(rotation)
-            w.entries[idx].pose.rotation = facing
-            w.entries[idx].pose.grounded = false
-            w.entries[idx].pose.support = .None
-            w.entries[idx].pose.movement = .None
+            let own = w.entries[idx].edit()
+            own[0u64].pose.rotation = facing
+            own[0u64].pose.grounded = false
+            own[0u64].pose.support = .None
+            own[0u64].pose.movement = .None
             // Facing elsewhere does not end a way that is asked for
-            if w.entries[idx].target is .Some((to, _)) { w.entries[idx].target = .Some((to, facing)) }
+            if own[0u64].target is .Some((to, _)) { own[0u64].target = .Some((to, facing)) }
         }
         .Teleport { translation, rotation } => {
             check_transform(translation, rotation)?
-            w.entries[idx].pose.translation = zero3(translation)
-            w.entries[idx].pose.rotation = unit_quat(rotation)
-            w.entries[idx].pose.grounded = false
-            w.entries[idx].pose.support = .None
-            w.entries[idx].pose.movement = .None
-            w.entries[idx].pose.wheels.clear()
-            w.entries[idx].target = .None
-            w.entries[idx].controller = .None
+            let own = w.entries[idx].edit()
+            own[0u64].pose.translation = zero3(translation)
+            own[0u64].pose.rotation = unit_quat(rotation)
+            own[0u64].pose.grounded = false
+            own[0u64].pose.support = .None
+            own[0u64].pose.movement = .None
+            own[0u64].pose.wheels.clear()
+            own[0u64].target = .None
+            own[0u64].controller = .None
         }
-        .MoveAndSlide { request } => { w.entries[idx].walk(request, w.step_rate)? }
+        .MoveAndSlide { request } => {
+            let rate = w.step_rate
+            let own = w.entries[idx].edit()
+            own[0u64].walk(request, rate)?
+        }
         .Wheel { wheel } => {
-            if !(w.entries[idx].body.kind is .Dynamic) { return .Err("Forces and impulses require a dynamic body") }
-            if w.entries[idx].body.sensor || w.entries[idx].wheels.len() >= MAX_WHEELS {
+            if !(w.entries[idx].view().body.view().kind is .Dynamic) { return .Err("Forces and impulses require a dynamic body") }
+            if w.entries[idx].view().body.view().sensor || w.entries[idx].view().wheels.len() >= MAX_WHEELS {
                 return .Err("Expected a solid chassis with at most ${MAX_WHEELS} wheels")
             }
             wheel.validate()?
             let wc = wheel
             wc.canonicalize()
-            w.entries[idx].wheels.push(wc)
+            let own = w.entries[idx].edit()
+            own[0u64].wheels.push(wc)
         }
         .Frame { frame } => { w.change_frame(idx, frame)? }
         .CollisionFilter { layer, mask, group } => {
             if layer is .Some(n) && n == 0u32 { return .Err("Collision layer must be nonzero") }
-            w.editing_bodies()
-            if layer is .Some(n) { w.entries[idx].body.layer = n }
-            if mask is .Some(n) { w.entries[idx].body.mask = n }
-            if group is .Some(n) { w.entries[idx].body.group = n }
+            w.body_revision += 1u64
+            let own = w.entries[idx].edit()
+            let body = own[0u64].body.edit()
+            if layer is .Some(n) { body[0u64].layer = n }
+            if mask is .Some(n) { body[0u64].mask = n }
+            if group is .Some(n) { body[0u64].group = n }
         }
         .BodyScale { scale } => {
             if !w.resize_body(idx, scale)? { return .Ok(()) }
         }
         .MassProperties { patch } => {
-            w.editing_bodies()
+            let own = w.entries[idx].edit()
             // The same again wakes nobody
-            let changed = w.entries[idx].change_mass(patch, pl)?
+            let changed = own[0u64].change_mass(patch, pl)?
             if !changed { return .Ok(()) }
+            w.body_revision += 1u64
         }
         .Enabled { enabled } => {
-            w.entries[idx].pose.enabled = enabled
-            w.entries[idx].pose.movement = .None
+            let own = w.entries[idx].edit()
+            own[0u64].pose.enabled = enabled
+            own[0u64].pose.movement = .None
             if !enabled {
-                w.entries[idx].pose.grounded = false
-                w.entries[idx].pose.support = .None
-                w.entries[idx].pose.wheels.clear()
-                w.entries[idx].wheels.clear()
-                w.entries[idx].force = still
-                w.entries[idx].torque = still
-                w.entries[idx].target = .None
-                w.entries[idx].controller = .None
+                own[0u64].pose.grounded = false
+                own[0u64].pose.support = .None
+                own[0u64].pose.wheels.clear()
+                own[0u64].wheels.clear()
+                own[0u64].force = still
+                own[0u64].torque = still
+                own[0u64].target = .None
+                own[0u64].controller = .None
             }
         }
         .Wake => {}

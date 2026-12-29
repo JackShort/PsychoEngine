@@ -12,10 +12,6 @@ pub struct SimState {
     pub state: ClothState
 }
 
-pub fn SimState.duplicate(s: SimState) -> SimState {
-    SimState { state: s.state.clone_state() }
-}
-
 @derive(Copy)
 pub struct Sim<O> {}
 
@@ -115,13 +111,13 @@ priv fn sync_one_cloth_entity_from_world(
         if physics.body_ref(id) is .Some(bref) {
             if physics.body_at(bref) is .Some(e) {
                 let rb = RigidBody {
-                    kind: world_kind_to_cloth(e.body.kind)
-                    enabled: e.body.enabled
-                    sensor: e.body.sensor
-                    mass: e.body.mass
-                    layer: e.body.layer
-                    mask: e.body.mask
-                    shape: world_shape_to_rigid(e.body.shape)
+                    kind: world_kind_to_cloth(e.body.view().kind)
+                    enabled: e.body.view().enabled
+                    sensor: e.body.view().sensor
+                    mass: e.body.view().mass
+                    layer: e.body.view().layer
+                    mask: e.body.view().mask
+                    shape: world_shape_to_rigid(e.body.view().shape)
                 }
                 let rp = RigidPose {
                     enabled: e.pose.enabled
@@ -191,21 +187,21 @@ priv fn sync_cloth_referenced_world_state(
                     sync_one_cloth_entity_from_world(sid, physics, poses, mut state.physics, mut state.live_poses)
                 }
             }
-            if rec.anchors is .Some(anc) {
+            if rec.rest.view().anchors is .Some(anc) {
                 for ti in 0u64..anc.targets.len() {
                     if anc.targets[ti] is .Some(tid) {
                         sync_one_cloth_entity_from_world(tid, physics, poses, mut state.physics, mut state.live_poses)
                     }
                 }
             }
-            if rec.wardrobe is .Some(w) {
+            if rec.rest.view().wardrobe is .Some(w) {
                 for ai in 0u64..w.actors.len() {
                     if w.actors[ai] is .Some(aid) {
                         sync_one_cloth_entity_from_world(aid, physics, poses, mut state.physics, mut state.live_poses)
                     }
                 }
             }
-            if rec.garment_set is .Some(gs) {
+            if rec.rest.view().garment_set is .Some(gs) {
                 for ai in 0u64..gs.actors.len() {
                     if gs.actors[ai] is .Some(aid) {
                         sync_one_cloth_entity_from_world(aid, physics, poses, mut state.physics, mut state.live_poses)
@@ -214,19 +210,19 @@ priv fn sync_cloth_referenced_world_state(
             }
         }
     }
-    for i in 0u64..state.config.panels.len() {
-        if state.config.panels[i].follow is .Some(fid) {
+    for i in 0u64..state.config.view().panels.len() {
+        if state.config.view().panels[i].follow is .Some(fid) {
             sync_one_cloth_entity_from_world(fid, physics, poses, mut state.physics, mut state.live_poses)
         }
-        if state.config.panels[i].fabric.supports0 is .Some(sid) {
+        if state.config.view().panels[i].fabric.supports0 is .Some(sid) {
             sync_one_cloth_entity_from_world(sid, physics, poses, mut state.physics, mut state.live_poses)
         }
-        if state.config.panels[i].fabric.supports1 is .Some(sid) {
+        if state.config.view().panels[i].fabric.supports1 is .Some(sid) {
             sync_one_cloth_entity_from_world(sid, physics, poses, mut state.physics, mut state.live_poses)
         }
     }
-    for i in 0u64..state.config.colliders.len() {
-        match state.config.colliders[i] {
+    for i in 0u64..state.config.view().colliders.len() {
+        match state.config.view().colliders[i] {
             .Sphere { follow, .. } => {
                 if follow is .Some(fid) {
                     sync_one_cloth_entity_from_world(fid, physics, poses, mut state.physics, mut state.live_poses)
@@ -239,8 +235,8 @@ priv fn sync_cloth_referenced_world_state(
             }
         }
     }
-    for i in 0u64..state.config.garments.len() {
-        if state.config.garments[i].actor is .Some(aid) {
+    for i in 0u64..state.config.view().garments.len() {
+        if state.config.view().garments[i].actor is .Some(aid) {
             sync_one_cloth_entity_from_world(aid, physics, poses, mut state.physics, mut state.live_poses)
         }
     }
@@ -258,7 +254,7 @@ priv fn sync_world_joints<O: world.PluginServices>(
     for i in 0u64..records.len() {
         let .Some(id) = records.key_at(i) else { continue }
         let .Some(rec) = records.val_at_view(i) else { continue }
-        if rec.anchors is .Some(anc) {
+        if rec.rest.view().anchors is .Some(anc) {
             for k in 0u64..anc.count.to_u64() {
                 if k < anc.spaces.len() && anc.spaces[k] >= 2u32 {
                     let target = if k < anc.targets.len() {
@@ -273,7 +269,7 @@ priv fn sync_world_joints<O: world.PluginServices>(
                 }
             }
         }
-        if rec.garment is .Some(g) {
+        if rec.rest.view().garment is .Some(g) {
             if g.joint[0u64] != 0u32 || g.joint[1u64] != 0u32 || g.joint[2u64] != 0u32 {
                 if world.PluginServices.joint(others, id.to_owned(), g.joint[2u64]) is .Some(m) {
                     dst.set(id.to_owned(), g.joint[2u64], m)
@@ -451,15 +447,7 @@ impl pe_plugin.PluginState for SimState {
     }
 }
 
-impl world.PluginServices for SimState {
-    fn without_tables(s: SimState) -> Option<SimState> {
-        .Some(SimState { state: s.state.copy_for_step() })
-    }
-
-    fn take_tables(mut s: SimState, mut from: SimState) {
-        s.state.receive_tables(mut from.state)
-    }
-}
+impl world.PluginServices for SimState {}
 
 impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
     fn id(_p: Sim<O>) -> str { PLUGIN_ID.clone() }

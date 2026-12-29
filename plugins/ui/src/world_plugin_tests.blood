@@ -23,23 +23,7 @@ impl world.PluginSet for OneUi {
     }
 
     fn duplicate(s: OneUi) -> OneUi {
-        OneUi { ui: match s.ui { .Some(st) => .Some(st.duplicate()), .None => .None } }
-    }
-
-    fn copy_without_tables(s: OneUi) -> OneUi {
-        OneUi { ui: match s.ui { .Some(st) => world.PluginServices.without_tables(st), .None => .None } }
-    }
-
-    fn move_tables(mut s: OneUi, mut from: OneUi) {
-        if std.mem.replace(mut s.ui, Option<SimState>.None) is .Some(a) {
-            let own = move a
-            if std.mem.replace(mut from.ui, Option<SimState>.None) is .Some(b) {
-                let oth = move b
-                world.PluginServices.take_tables(mut own, mut oth)
-                from.ui = .Some(move oth)
-            }
-            s.ui = .Some(move own)
-        }
+        OneUi { ui: s.ui.clone() }
     }
 
     fn run(
@@ -182,7 +166,7 @@ test "ui_world_plugin_live_tree_input_events_commands_queries_and_world_panel_sh
         let x0 = p0.position[0u64]
         let y0 = p0.position[1u64]
         let z0 = p0.position[2u64]
-        let owned = st_before.duplicate()
+        let owned = st_before.clone()
         let plugin: Sim<OneUi> = Sim {}
         assert (try world.WorldPlugin.shift_frame(plugin, mut owned, [-100.0f32, 5.0f32, 42.0f32])).is_ok()
         let .Some(p1) = owned.world_panels.get_view("signpost") else { assert false; return }
@@ -220,47 +204,41 @@ priv fn build_ui_scaling_state(n: u64) -> SimState {
                 ui: UiPluginState.default(), source_json: "", controls_json: "null",
                 viewport_size: [1280.0f32, 720.0f32], session: .None,
                 world_panels: pe_codec.SortedMap.new<WorldPanelState>(), anchor: UiWorldAnchor.zero(),
-                reactive: ReactiveStore.new(), virtual_lists: pe_codec.SortedMap.new<VirtualList>(),
+                reactive: std.Cow.new(ReactiveStore.new()), virtual_lists: std.Cow.new(pe_codec.SortedMap.new<VirtualList>()),
             }
         }
     }
     st
 }
 
-test "ui_world_plugin_without_tables_scaling_rollback_and_duplicate_parity" {
+test "ui: a copy costs the same for a small and a large interface, and its changes stay its own" {
     let forward_costs = Vec.new<u64>()
-    let rollback_costs = Vec.new<u64>()
     for n in [4u64, 200u64] {
         let state = build_ui_scaling_state(n)
         let before = std.perf.heap_allocs()
-        let .Some(step) = world.PluginServices.without_tables(state) else { assert false; return }
-        world.PluginServices.take_tables(mut step, mut state)
+        let step = state.clone()
         forward_costs.push(std.perf.heap_allocs() - before)
 
         assert step.source_json.len() > 0u64
         let .Some(sess) = step.session else { assert false; return }
-        assert sess.pkg.sheet.rules.len() >= n
-        assert sess.tree.nodes.len() >= n
-        assert sess.atlas.quads.len() >= n
+        assert sess.pkg.view().sheet.view().rules.len() >= n
+        assert sess.tree.view().nodes.len() >= n
+        assert sess.atlas.view().quads.len() >= n
 
-        let rb_before = std.perf.heap_allocs()
-        world.PluginServices.take_tables(mut state, mut step)
-        rollback_costs.push(std.perf.heap_allocs() - rb_before)
         let .Some(back_sess) = state.session else { assert false; return }
-        assert back_sess.tree.nodes.len() >= n
+        assert back_sess.tree.view().nodes.len() >= n
     }
     // Exact 2-point scaling invariant: heap allocations do NOT scale with UI widget/CSS rule count.
     assert forward_costs[0u64] == forward_costs[1u64]
-    assert rollback_costs[0u64] == rollback_costs[1u64]
 
-    // Verify full `duplicate()` parity (direct structural clone, zero JSON/CSS/JSX re-parsing!).
+    // A copy tells the same as the state (, zero JSON/CSS/JSX re-parsing!).
     let state = build_ui_scaling_state(200u64)
     let snap_orig = pe_plugin.PluginState.snapshot(state)
     let draw_orig = match state.session { .Some(s) => s.draw_digest(), .None => "" }
     let comb_orig = match state.session { .Some(s) => s.combined_digest(), .None => "" }
     assert draw_orig.len() == 64u64
 
-    let dup = state.duplicate()
+    let dup = state.clone()
     assert pe_plugin.PluginState.snapshot(dup) == snap_orig
     assert (match dup.session { .Some(s) => s.draw_digest(), .None => "" }) == draw_orig
     assert (match dup.session { .Some(s) => s.combined_digest(), .None => "" }) == comb_orig
@@ -279,15 +257,13 @@ test "ui_world_plugin_without_tables_scaling_rollback_and_duplicate_parity" {
 
     // Verify stepping + event + viewport mutation + rollback restores exact outputs & draw digest!
     let status_orig = world.WorldPlugin.query(plugin, state, "status", "{}", t1, terrain, OneUi.new(), phys, poses) catch { _ => "" }
-    let .Some(staged) = world.PluginServices.without_tables(state) else { assert false; return }
-    world.PluginServices.take_tables(mut staged, mut state)
+    let staged = state.clone()
     assert (try world.WorldPlugin.command(plugin, mut staged, "event", "{\"type\":\"focus\",\"node\":\"btn_1\",\"atMs\":20}", t1, terrain, OneUi.new(), mut phys, mut poses)).is_ok()
     assert (try world.WorldPlugin.command(plugin, mut staged, "viewport", "{\"width\":800,\"height\":600}", t1, terrain, OneUi.new(), mut phys, mut poses)).is_ok()
     assert (try world.WorldPlugin.post_physics(plugin, mut staged, t1, terrain, OneUi.new(), mut phys, mut poses)).is_ok()
     assert (match staged.session { .Some(s) => s.draw_digest(), .None => "" }) != draw_orig
 
-    // Roll back aborted tick into `state`: snapshot, draw digest, and status match verbatim!
-    world.PluginServices.take_tables(mut state, mut staged)
+    // The state itself is as it was.
     assert pe_plugin.PluginState.snapshot(state) == snap_orig
     assert (match state.session { .Some(s) => s.draw_digest(), .None => "" }) == draw_orig
     assert (match state.session { .Some(s) => s.combined_digest(), .None => "" }) == comb_orig

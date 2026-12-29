@@ -119,11 +119,136 @@ pub struct TrailSample {
     pub scale: BirthScale
 }
 
+priv const TRAIL_ROW: u64 = 8u64
+
+priv const NO_SAMPLE: TrailSample = TrailSample {
+    tick: 0u32, position: [0.0f32, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], births: 0u32
+    color: [1.0f32, 1.0f32, 1.0f32], opacity: 1.0f32, scale: BirthScale { size: 1.0f32, speed: 1.0f32 }
+}
+
+/// The samples of a trail, oldest first. A copy shares them. Only the latest one ever changes, so a
+/// tick writes one short row of its own at most, and none at all while the emitter rests.
+pub struct TrailSamples {
+    /// Full rows, oldest first
+    priv rows: std.Cow<Vec<std.Cow<[TrailSample; 8]>>> = std.Cow.new(Vec.new<std.Cow<[TrailSample; 8]>>())
+    /// The row after them, `filled` samples of it
+    priv row: std.Cow<[TrailSample; 8]> = std.Cow.new([NO_SAMPLE; 8])
+    priv filled: u64 = 0u64
+    /// So many samples at the start of the first row have expired.
+    priv gone: u64 = 0u64
+    /// All samples, the latest included
+    priv count: u64 = 0u64
+    priv latest: TrailSample = NO_SAMPLE
+}
+
+pub fn TrailSamples.of(samples: [TrailSample]) -> TrailSamples {
+    let out = TrailSamples {}
+    for i in 0u64..samples.len() { out.push(samples[i]) }
+    out
+}
+
+@inline
+pub fn TrailSamples.len(s: TrailSamples) -> u64 { s.count }
+
+@inline
+pub fn TrailSamples.is_empty(s: TrailSamples) -> bool { s.count == 0u64 }
+
+/// Sample `i`, 0 for the oldest.
+@inline
+pub fn TrailSamples.at(s: TrailSamples, i: u64) -> TrailSample {
+    assert i < s.count
+    if i + 1u64 == s.count { return s.latest }
+    let place = s.gone + i
+    let full = s.rows.view().len() * TRAIL_ROW
+    if place < full { s.rows.view()[place / TRAIL_ROW].view()[place % TRAIL_ROW] } else { s.row.view()[place - full] }
+}
+
+/// The latest sample. There has to be one.
+@inline
+pub fn TrailSamples.last(s: TrailSamples) -> TrailSample {
+    assert s.count > 0u64
+    s.latest
+}
+
+fn TrailSamples.push(mut s: TrailSamples, sample: TrailSample) {
+    if s.count > 0u64 {
+        if s.filled == TRAIL_ROW {
+            let whole = std.mem.replace(mut s.row, std.Cow.new([s.latest; 8]))
+            let rows = s.rows.edit()
+            rows[0u64].push(move whole)
+            s.filled = 1u64
+        } else {
+            let row = s.row.edit()
+            row[0u64][s.filled] = s.latest
+            s.filled += 1u64
+        }
+    }
+    s.latest = sample
+    s.count += 1u64
+}
+
+@inline
+fn TrailSamples.set_last(mut s: TrailSamples, sample: TrailSample) {
+    assert s.count > 0u64
+    s.latest = sample
+}
+
+/// Takes out the oldest `n` samples. At least one has to stay.
+fn TrailSamples.drop_first(mut s: TrailSamples, n: u64) {
+    assert n < s.count
+    s.gone += n
+    s.count -= n
+    let whole = std.num.min(s.gone / TRAIL_ROW, s.rows.view().len())
+    if whole > 0u64 {
+        let rows = s.rows.view()
+        s.rows = std.Cow.new([rows[i].clone() for i in whole..rows.len()])
+        s.gone -= whole * TRAIL_ROW
+    }
+    if s.count == 1u64 {
+        s.gone = 0u64
+        s.filled = 0u64
+    }
+}
+
+fn TrailSamples.clear(mut s: TrailSamples) {
+    if !s.rows.view().is_empty() { s.rows.set(Vec.new<std.Cow<[TrailSample; 8]>>()) }
+    s.filled = 0u64
+    s.gone = 0u64
+    s.count = 0u64
+}
+
+/// All samples in one list.
+pub fn TrailSamples.list(s: TrailSamples) -> Vec<TrailSample> {
+    let out = Vec.with_capacity<TrailSample>(s.count)
+    for i in 0u64..s.count { out.push(s.at(i)) }
+    out
+}
+
+/// Changes every sample, for what moves a whole trail.
+fn TrailSamples.each(mut s: TrailSamples, change: |mut TrailSample| -> ()) {
+    let all = s.list()
+    for i in 0u64..all.len() { change(mut all[i]) }
+    s = TrailSamples.of(all)
+}
+
+/// How the samples are spread over the rows makes no difference.
+impl std.Eq for TrailSamples {
+    fn eq(a: TrailSamples, b: TrailSamples) -> bool {
+        if a.count != b.count { return false }
+        for i in 0u64..a.count { if a.at(i) != b.at(i) { return false } }
+        true
+    }
+}
+
+impl std.Show for TrailSamples {
+    fn show(v: TrailSamples, mut s: str) { std.Show.show(v.list(), mut s) }
+}
+
 /// The recent past of an emitter in the world, bounded in length. The same ticks give the same
 /// trail, after a pause and in a replay too.
 @derive(Eq, Show)
 pub struct EmitterTrail {
-    pub samples: Vec<TrailSample> = Vec.new<TrailSample>()
+    pub samples: TrailSamples = TrailSamples {}
     pub total_births: u32 = 0u32
     pub carry: f32 = 0.0f32
     pub last_tick: u32 = 0u32
@@ -142,52 +267,13 @@ fn EmitterTrail.fits(t: EmitterTrail, tick: u32) -> bool {
     if t.samples.len() > MAX_TRAIL_SAMPLES || t.last_tick > tick || t.peak_tick > tick { return false }
     if !(t.last_rate >= 0.0f32 && t.last_rate <= EMITTER_MAX_RATE && t.carry >= 0.0f32 && t.carry <= 1.0f32) { return false }
     let (before, count) = (0u32, 0u32)
-    for sample in t.samples {
+    for i in 0u64..t.samples.len() {
+        let sample = t.samples.at(i)
         if sample.tick < before || sample.births < count { return false }
         before = sample.tick
         count = sample.births
     }
     before <= tick && count <= t.total_births
-}
-
-/// Reuse the destination when a picture starts following its own copy of
-/// the trail. Preserve three samples for the next tick's compression tests.
-/// A discontinuity needs the ordinary record path, including its reset.
-pub fn EmitterTrail.refill_for_record(mut dst: EmitterTrail, src: EmitterTrail, tick: u32, config: EmitterConfig) {
-    let first = 0u64
-    let n = src.samples.len()
-    if n > 3u64 && tick > 0u32 && src.last_tick == tick - 1u32 {
-        let life = std.f64.ceil(config.lifetime.to_f64() * TICKS).to_u32()
-        let keep = plus(life, 2u32)
-        if tick >= keep {
-            while n - first > 3u64 && src.samples[first + 1u64].tick <= tick - keep {
-                first += 1u64
-            }
-        }
-    }
-    let samples = std.mem.replace(mut dst.samples, Vec.new<TrailSample>())
-    samples.clear()
-    if first == 0u64 {
-        samples.append_copy(src.samples)
-    } else {
-        samples.reserve(n - first)
-        for at in first..n { samples.push(src.samples[at]) }
-    }
-    dst = EmitterTrail {
-        samples: move samples, total_births: src.total_births, carry: src.carry, last_tick: src.last_tick
-        last_rate: src.last_rate, last_visible: src.last_visible, last_scale: src.last_scale
-        admit_period: src.admit_period, peak_tick: src.peak_tick, held: src.held
-    }
-}
-
-pub fn EmitterTrail.clone_trail(t: EmitterTrail) -> EmitterTrail {
-    let samples = Vec.with_capacity<TrailSample>(t.samples.len())
-    samples.append_copy(t.samples)
-    EmitterTrail {
-        samples: move samples, total_births: t.total_births, carry: t.carry, last_tick: t.last_tick
-        last_rate: t.last_rate, last_visible: t.last_visible, last_scale: t.last_scale
-        admit_period: t.admit_period, peak_tick: t.peak_tick, held: t.held
-    }
 }
 
 /// What an emitter does in one tick.
@@ -246,92 +332,7 @@ priv fn blend3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 @inline
 priv fn when(s: TrailSample) -> f64 { s.tick.to_f64() / TICKS }
 
-priv const TRAIL_DELTA_FALLBACK: u8 = 0u8
-priv const TRAIL_DELTA_PUSH: u8 = 1u8
-priv const TRAIL_DELTA_REPLACE: u8 = 2u8
-priv const TRAIL_DELTA_NOOP: u8 = 3u8
-
-@derive(Copy, Eq, Show)
-priv struct TrailDelta {
-    kind: u8 = 0u8
-    trim_front: u16 = 0u16
-    held: bool = false
-    last_visible: bool = false
-    carry: f32 = 0.0f32
-    last_rate: f32 = 0.0f32
-    admit_period: u32 = 0u32
-    peak_tick: u32 = 0u32
-    sample: TrailSample = TrailSample {
-        tick: 0u32
-        position: [0.0f32, 0.0f32, 0.0f32]
-        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
-        births: 0u32
-        color: [1.0f32, 1.0f32, 1.0f32]
-        opacity: 1.0f32
-        scale: BirthScale {}
-    }
-}
-
-@inline
-priv fn EmitterTrail.make_delta(t: EmitterTrail, simple: bool, replaced: bool, trimmed: u64, sample: TrailSample) -> TrailDelta {
-    if !simple || trimmed > 65535u64 { return TrailDelta {} }
-    TrailDelta {
-        kind: if replaced { TRAIL_DELTA_REPLACE } else { TRAIL_DELTA_PUSH }
-        trim_front: trimmed.to_u16()
-        held: t.held
-        last_visible: t.last_visible
-        carry: t.carry
-        last_rate: t.last_rate
-        admit_period: t.admit_period
-        peak_tick: t.peak_tick
-        sample
-    }
-}
-
-@inline
-fn EmitterTrail.apply_delta(mut t: EmitterTrail, d: TrailDelta) -> bool {
-    if d.kind == TRAIL_DELTA_NOOP { return true }
-    let gone = d.trim_front.to_u64()
-    if d.kind == TRAIL_DELTA_PUSH {
-        if gone == 1u64 && !t.samples.is_empty() {
-            let n = t.samples.len()
-            if n > 1u64 { t.samples.copy_within(0u64, 1u64, n - 1u64) }
-            t.samples[n - 1u64] = d.sample
-            gone = 0u64
-        } else {
-            if t.samples.len() == 2u64 { t.samples.reserve(62u64) }
-            t.samples.push(d.sample)
-        }
-    } else if d.kind == TRAIL_DELTA_REPLACE {
-        let n = t.samples.len()
-        if n == 0u64 { return false }
-        t.samples[n - 1u64] = d.sample
-    } else {
-        return false
-    }
-    if gone > 0u64 {
-        if gone >= t.samples.len() { return false }
-        let live = t.samples.len() - gone
-        t.samples.copy_within(0u64, gone, live)
-        t.samples.truncate(live)
-    }
-    t.total_births = d.sample.births
-    t.carry = d.carry
-    t.last_tick = d.sample.tick
-    t.last_rate = d.last_rate
-    t.last_visible = d.last_visible
-    t.last_scale = d.sample.scale
-    t.admit_period = d.admit_period
-    t.peak_tick = d.peak_tick
-    t.held = d.held
-    true
-}
-
 pub fn EmitterTrail.record(mut t: EmitterTrail, tick: u32, now: EmitterTick, config: EmitterConfig) {
-    let _ = t.record_delta(tick, now, config)
-}
-
-fn EmitterTrail.record_delta(mut t: EmitterTrail, tick: u32, now: EmitterTick, config: EmitterConfig) -> TrailDelta {
     let rate = if now.visible && std.f32.is_finite(now.rate) { std.num.clamp(now.rate, 0.0f32, EMITTER_MAX_RATE) } else { 0.0f32 }
     let opacity = if std.f32.is_finite(now.opacity) { std.num.clamp(now.opacity, 0.0f32, 1.0f32) } else { 0.0f32 }
     let here = TrailSample { tick, position: now.position, rotation: level(now.rotation), births: 0u32, color: now.color, opacity, scale: now.scale }
@@ -339,10 +340,9 @@ fn EmitterTrail.record_delta(mut t: EmitterTrail, tick: u32, now: EmitterTick, c
     // With no live births the anchor and the latest sample are the entire
     // history. A restart still needs the latest tint, orientation and scale.
     if rate == 0.0f32 && tick > t.last_tick && tick - t.last_tick == 1u32
-        && t.samples.len() == 2u64 && t.samples[0u64].births == t.total_births
-        && t.samples[1u64].births == t.total_births && t.samples[1u64].position == now.before {
-        let updated = TrailSample { births: t.total_births, ..here }
-        t.samples[1u64] = updated
+        && t.samples.len() == 2u64 && t.samples.at(0u64).births == t.total_births
+        && t.samples.at(1u64).births == t.total_births && t.samples.at(1u64).position == now.before {
+        t.samples.set_last(TrailSample { births: t.total_births, ..here })
         t.last_tick = tick
         t.last_rate = rate
         t.last_visible = now.visible
@@ -351,14 +351,11 @@ fn EmitterTrail.record_delta(mut t: EmitterTrail, tick: u32, now: EmitterTick, c
         t.carry = 0.0f32
         t.admit_period = 0u32
         t.peak_tick = 0u32
-        return t.make_delta(true, true, 0u64, updated)
+        return
     }
-
-    let simple = true
 
     // A new trail starts at tick 0, and wherever the ticks do not follow each other.
     if t.samples.is_empty() || tick <= t.last_tick || tick > plus(t.last_tick, 1u32) {
-        simple = false
         t.samples.clear()
         t.carry = 0.0f32
         t.admit_period = 0u32
@@ -369,7 +366,7 @@ fn EmitterTrail.record_delta(mut t: EmitterTrail, tick: u32, now: EmitterTick, c
             t.last_rate = rate
             t.last_visible = now.visible
             t.samples.push(here)
-            return TrailDelta {}
+            return
         }
         t.last_tick = tick - 1u32
         // An emitter that enters with its rate set starts a pulse.
@@ -382,10 +379,9 @@ fn EmitterTrail.record_delta(mut t: EmitterTrail, tick: u32, now: EmitterTick, c
     let prev_births = t.total_births
 
     // A jump breaks the trail, so that no birth lies between its two ends.
-    let last = t.samples[t.samples.len() - 1u64]
+    let last = t.samples.last()
     let jump = pe_math.Vec3.from_array(now.before).sub(pe_math.Vec3.from_array(last.position))
     if jump.length_squared() > 0.000001f32 {
-        simple = false
         t.samples.push(TrailSample { tick: t.last_tick, position: now.before, rotation: level(now.before_rotation), births: prev_births, ..here })
     }
 
@@ -397,7 +393,6 @@ fn EmitterTrail.record_delta(mut t: EmitterTrail, tick: u32, now: EmitterTick, c
         let start = config.start.to_f64()
         pulse = config.burst > 0u32 && t_cur > start && !((t.last_rate > 0.0f32 || t.held) && t_prev > start)
         if pulse {
-            simple = false
             // Two samples at one moment, so the whole burst is born then and there.
             let prev_rot = level(now.before_rotation)
             t.samples.push(TrailSample { tick: t.last_tick, position: now.before, rotation: prev_rot, births: prev_births, ..here })
@@ -431,14 +426,14 @@ fn EmitterTrail.record_delta(mut t: EmitterTrail, tick: u32, now: EmitterTick, c
     t.held = config.burst > 0u32 && !now.visible && now.rate > 0.0f32
 
     let n = t.samples.len()
-    let still = n >= 2u64 && t.samples[n - 2u64].births == t.total_births && t.samples[n - 1u64].births == t.total_births
+    let still = n >= 2u64 && t.samples.at(n - 2u64).births == t.total_births && t.samples.at(n - 1u64).births == t.total_births
     if still && n == 2u64 {
         // Only the anchor and the latest pose remain. The latter is where
         // interpolation must start if the next tick turns the emitter on.
-        t.samples[1u64] = sample
+        t.samples.set_last(sample)
         t.admit_period = 0u32
         t.peak_tick = 0u32
-        return t.make_delta(simple, true, 0u64, sample)
+        return
     }
     let life = std.f64.ceil(config.lifetime.to_f64() * TICKS).to_u32()
     let most = (MAX_TRAIL_SAMPLES - 4u64).to_u32()
@@ -446,54 +441,32 @@ fn EmitterTrail.record_delta(mut t: EmitterTrail, tick: u32, now: EmitterTick, c
     let joins = !still && stride > 1u32
         && !(pulse || std.f32.abs(rate - last_rate) > 0.001f32 || now.visible != last_visible || now.scale != last_scale)
         && n >= 2u64
-        && t.samples[n - 1u64].births > t.samples[n - 2u64].births
-        && t.total_births > t.samples[n - 1u64].births
-        && less(tick, t.samples[n - 2u64].tick) <= stride
-        && on_the_way(t.samples[n - 2u64].position, t.samples[n - 1u64].position, now.position)
-    let replaced = still || joins
-    if replaced {
-        t.samples[n - 1u64] = sample
-    } else {
-        if n == 2u64 {
-            let want = std.num.min(plus(life, 4u32).to_u64(), 64u64)
-            if want > 2u64 { t.samples.reserve(want - 2u64) }
-        }
-        t.samples.push(sample)
-    }
+        && t.samples.at(n - 1u64).births > t.samples.at(n - 2u64).births
+        && t.total_births > t.samples.at(n - 1u64).births
+        && less(tick, t.samples.at(n - 2u64).tick) <= stride
+        && on_the_way(t.samples.at(n - 2u64).position, t.samples.at(n - 1u64).position, now.position)
+    if still || joins { t.samples.set_last(sample) } else { t.samples.push(sample) }
 
     // A sample is of no use once the one after it is older than any live particle. Until then all of
     // them count, a burst on the first tick included.
-    let trimmed = 0u64
     let keep = plus(life, 2u32)
     if tick >= keep {
         let gone = 0u64
-        while gone + 1u64 < t.samples.len() && t.samples[gone + 1u64].tick <= tick - keep { gone += 1u64 }
-        if gone > 0u64 {
-            // TrailSample is Copy. Slide the live suffix in one overlapping
-            // move instead of swapping every sample with the expired prefix.
-            let live = t.samples.len() - gone
-            t.samples.copy_within(0u64, gone, live)
-            t.samples.truncate(live)
-            trimmed = gone
-        }
+        while gone + 1u64 < t.samples.len() && t.samples.at(gone + 1u64).tick <= tick - keep { gone += 1u64 }
+        if gone > 0u64 { t.samples.drop_first(gone) }
     }
-    while t.samples.len() > MAX_TRAIL_SAMPLES {
-        simple = false
-        t.thin(config.burst > 0u32)
-    }
+    while t.samples.len() > MAX_TRAIL_SAMPLES { t.thin(config.burst > 0u32) }
 
     // The same births stay while an emitter that was over its capacity fades out.
     // The retained samples include every live birth, plus a few ticks of history.
     // If even that upper bound fits, there is no thinning to start or retire.
     if t.admit_period == 0u32 && t.peak_tick == 0u32
-        && less(t.total_births, t.samples[0u64].births) <= config.capacity
-    {
-        return t.make_delta(simple, replaced, trimmed, sample)
-    }
+        && less(t.total_births, t.samples.at(0u64).births) <= config.capacity
+    { return }
     // At the sample just appended the end of the live range is already known.
     let t_cur = tick.to_f64() / TICKS
     let expired = t.births_at_or_before(t_cur - config.lifetime.to_f64())
-    let requested = less(t.total_births, std.num.max(expired, t.samples[0u64].births))
+    let requested = less(t.total_births, std.num.max(expired, t.samples.at(0u64).births))
     if requested == 0u32 {
         t.admit_period = 0u32
         t.peak_tick = 0u32
@@ -503,7 +476,7 @@ fn EmitterTrail.record_delta(mut t: EmitterTrail, tick: u32, now: EmitterTick, c
         if config.burst > 0u32 {
             let live = less(tick, life)
             for i in 1u64..t.samples.len() {
-                let (a, b) = (t.samples[i - 1u64], t.samples[i])
+                let (a, b) = (t.samples.at(i - 1u64), t.samples.at(i))
                 if a.tick == b.tick && a.tick >= live { reach += b.births - a.births }
             }
         }
@@ -513,7 +486,6 @@ fn EmitterTrail.record_delta(mut t: EmitterTrail, tick: u32, now: EmitterTick, c
         t.admit_period = 0u32
         t.peak_tick = 0u32
     }
-    t.make_delta(simple, replaced, trimmed, sample)
 }
 
 /// Takes out the sample whose neighbours lie closest in time. Losing either end of a burst would
@@ -523,7 +495,7 @@ priv fn EmitterTrail.thin(mut t: EmitterTrail, bursts: bool) {
     let shortest = 0xffff_ffffu32
     if t.samples.len() > 2u64 {
         for i in 1u64..t.samples.len() - 2u64 {
-            let (a, b, c) = (t.samples[i - 1u64], t.samples[i], t.samples[i + 1u64])
+            let (a, b, c) = (t.samples.at(i - 1u64), t.samples.at(i), t.samples.at(i + 1u64))
             if bursts && (a.tick == b.tick && a.births < b.births || b.tick == c.tick && b.births < c.births) { continue }
             let span = less(c.tick, a.tick)
             if span < shortest {
@@ -532,25 +504,27 @@ priv fn EmitterTrail.thin(mut t: EmitterTrail, bursts: bool) {
             }
         }
     }
-    let _ = t.samples.try_remove(best)
+    let kept = t.samples.list()
+    let _ = kept.try_remove(best)
+    t.samples = TrailSamples.of(kept)
 }
 
 /// Births up to `at`, that moment included.
 pub fn EmitterTrail.births_at_or_before(t: EmitterTrail, at: f64) -> u32 {
     let n = t.samples.len()
     if n == 0u64 { return 0u32 }
-    if at < when(t.samples[0u64]) { return t.samples[0u64].births }
-    if at >= when(t.samples[n - 1u64]) { return t.samples[n - 1u64].births }
+    if at < when(t.samples.at(0u64)) { return t.samples.at(0u64).births }
+    if at >= when(t.samples.at(n - 1u64)) { return t.samples.at(n - 1u64).births }
     let (lo, hi) = (0u64, n - 1u64)
     // Ordinary display and expiration query opposite ends of the live trail.
     // Equal ticks stay on the lower side of this upper-bound search.
-    if hi > 1u64 && when(t.samples[hi - 1u64]) <= at { lo = hi - 1u64 }
-    else if hi > 3u64 && when(t.samples[3u64]) > at { hi = 3u64 }
+    if hi > 1u64 && when(t.samples.at(hi - 1u64)) <= at { lo = hi - 1u64 }
+    else if hi > 3u64 && when(t.samples.at(3u64)) > at { hi = 3u64 }
     while lo + 1u64 < hi {
         let mid = (lo + hi) >> 1u64
-        if when(t.samples[mid]) <= at { lo = mid } else { hi = mid }
+        if when(t.samples.at(mid)) <= at { lo = mid } else { hi = mid }
     }
-    let (a, b) = (t.samples[lo], t.samples[hi])
+    let (a, b) = (t.samples.at(lo), t.samples.at(hi))
     let more = less(b.births, a.births)
     if more == 0u32 { return a.births }
     let long = when(b) - when(a)
@@ -566,8 +540,8 @@ pub fn EmitterTrail.live_birth_range(t: EmitterTrail, now: f64, config: EmitterC
     // A spent trail retains an anchor and the latest pose, both at
     // the same cumulative ordinal. Rate zero alone says nothing about
     // particles still in flight. Compare the retained span instead.
-    let first = t.samples[0u64].births
-    if first == t.samples[n - 1u64].births { return (first, first) }
+    let first = t.samples.at(0u64).births
+    if first == t.samples.at(n - 1u64).births { return (first, first) }
     let end = t.births_at_or_before(now)
     let expired = t.births_at_or_before(now - config.lifetime.to_f64())
     (std.num.min(std.num.max(expired, first), end), end)
@@ -583,12 +557,12 @@ pub fn EmitterTrail.window(t: EmitterTrail, now: f64, config: EmitterConfig) -> 
 pub fn EmitterTrail.evaluate_birth(t: EmitterTrail, birth: u32, now: f64, config: EmitterConfig) -> Option<BirthSample> {
     if t.samples.len() < 2u64 { return .None }
     let (lo, hi) = (0u64, t.samples.len() - 1u64)
-    if t.samples[hi - 1u64].births <= birth { lo = hi - 1u64 }
+    if t.samples.at(hi - 1u64).births <= birth { lo = hi - 1u64 }
     while lo + 1u64 < hi {
         let mid = (lo + hi) >> 1u64
-        if t.samples[mid].births <= birth { lo = mid } else { hi = mid }
+        if t.samples.at(mid).births <= birth { lo = mid } else { hi = mid }
     }
-    let (a, b) = (t.samples[lo], t.samples[hi])
+    let (a, b) = (t.samples.at(lo), t.samples.at(hi))
     if birth < a.births || birth >= b.births { return .None }
     let part = (((birth - a.births).to_f64() + 0.5) / (b.births - a.births).to_f64()).to_f32()
     let born = when(a) + (when(b) - when(a)) * part.to_f64()
@@ -656,7 +630,8 @@ pub struct BirthRun {
 /// `EmitterConfig.window` follows from its rate and the time alone.
 @derive(Eq, Show)
 pub struct RateLog {
-    priv steps: Vec<RateStep> = Vec.new<RateStep>()
+    /// Copies share the steps until the rate changes.
+    priv steps: std.Cow<Vec<RateStep>> = std.Cow.new(Vec.new<RateStep>())
     /// Births before the first step
     priv base: u32 = 0u32
     /// Thinning period while over capacity, and the last tick that was. See `EmitterTrail`.
@@ -670,17 +645,17 @@ priv fn whole_births(births: f64) -> u32 { std.f64.floor(births + 0.000000001).t
 
 /// The first interval can wait for the emitter's start in a later tick.
 fn RateLog.fits(log: RateLog, tick: u32) -> bool {
-    if log.steps.is_empty() || log.steps.len() + log.bursts() > MAX_RATE_STEPS + 2u64 || log.peak > tick { return false }
+    if log.steps.view().is_empty() || log.steps.view().len() + log.bursts() > MAX_RATE_STEPS + 2u64 || log.peak > tick { return false }
     let most = EMITTER_MAX_RATE.to_f64() / TICKS * 2.0
-    for i in 0u64..log.steps.len() {
-        let s = log.steps[i]
+    for i in 0u64..log.steps.view().len() {
+        let s = log.steps.view()[i]
         if !(s.births >= 0.0 && s.births <= 4294967295.0 && s.rate >= 0.0 && s.rate <= most) { return false }
         let all = whole_births(s.births)
         if all < s.burst { return false }
         if i == 0u64 {
             if all - s.burst < log.base { return false }
         } else {
-            let last = log.steps[i - 1u64]
+            let last = log.steps.view()[i - 1u64]
             if !(last.since < s.since && s.since <= tick.to_f64() && last.births <= s.births - s.burst.to_f64() + 0.000001) {
                 return false
             }
@@ -710,14 +685,14 @@ priv fn RateLog.running(rate: f32, at: f64, c: EmitterConfig) -> RateLog {
     let log = RateLog {}
     if rate > 0.0f32 && start <= at {
         let demand = std.f32.ceil(rate * c.lifetime).to_u32()
-        log.steps.push(RateStep { since: start, births: 1.0 + c.burst.to_f64(), rate: rate.to_f64() / TICKS, burst: c.burst, scale: BirthScale {} })
+        log.steps.set([RateStep { since: start, births: 1.0 + c.burst.to_f64(), rate: rate.to_f64() / TICKS, burst: c.burst, scale: BirthScale {} }])
         if demand > c.capacity {
             log.period = demand
             log.peak = (at + 1.0).to_u32()
         }
     } else {
         // Starting halfway rounds a pulse to the nearest whole count.
-        log.steps.push(RateStep { since: std.num.max(at, start), births: 0.5, rate: 0.0, burst: 0u32, scale: BirthScale {} })
+        log.steps.set([RateStep { since: std.num.max(at, start), births: 0.5, rate: 0.0, burst: 0u32, scale: BirthScale {} }])
     }
     log
 }
@@ -726,66 +701,70 @@ priv fn RateLog.running(rate: f32, at: f64, c: EmitterConfig) -> RateLog {
 pub fn RateLog.record(mut l: RateLog, tick: u32, per_second: f32, scale: BirthScale, c: EmitterConfig) {
     let rate = per_second.to_f64() / TICKS
     let now = tick.to_f64()
-    let n = l.steps.len()
-    if n > 0u64 && (l.steps[n - 1u64].rate != rate || rate > 0.0 && l.steps[n - 1u64].scale != scale) {
-        let last = l.steps[n - 1u64]
+    let n = l.steps.view().len()
+    if n > 0u64 && (l.steps.view()[n - 1u64].rate != rate || rate > 0.0 && l.steps.view()[n - 1u64].scale != scale) {
+        let last = l.steps.view()[n - 1u64]
         // The first step waits for `start`, so it can lie ahead of this tick.
         if last.since >= now - 1.0 {
             let burst = if rate > 0.0 { c.burst } else { 0u32 }
-            l.steps[n - 1u64] = RateStep { births: last.births + (burst.to_f64() - last.burst.to_f64()), rate, burst, scale, ..last }
+            let steps = l.steps.edit()
+            steps[0u64][n - 1u64] = RateStep { births: last.births + (burst.to_f64() - last.burst.to_f64()), rate, burst, scale, ..last }
         } else {
             let burst = if last.rate == 0.0 { c.burst } else { 0u32 }
             let births = last.births + (now - 1.0 - last.since) * last.rate + burst.to_f64()
-            l.steps.push(RateStep { since: now - 1.0, births, rate, burst, scale })
+            let steps = l.steps.edit()
+            steps[0u64].push(RateStep { since: now - 1.0, births, rate, burst, scale })
         }
     }
     // Keep a lifetime, and at least the second that a slow frame can span.
     let life = c.lifetime.to_f64() * TICKS
     let keep = now - std.num.max(life, TICKS) - 2.0
     let gone = 0u64
-    while l.steps.len() - gone > 1u64 && l.steps[gone + 1u64].since <= keep { gone += 1u64 }
+    while l.steps.view().len() - gone > 1u64 && l.steps.view()[gone + 1u64].since <= keep { gone += 1u64 }
     if gone > 0u64 {
-        let live = l.steps.len() - gone
-        l.steps.copy_within(0u64, gone, live)
-        l.steps.truncate(live)
+        let steps = l.steps.edit()
+        let live = steps[0u64].len() - gone
+        steps[0u64].copy_within(0u64, gone, live)
+        steps[0u64].truncate(live)
         // Its burst, if any, is over as well.
-        l.steps[0u64].burst = 0u32
-        l.base = whole_births(l.steps[0u64].births)
+        steps[0u64][0u64].burst = 0u32
+        l.base = whole_births(l.steps.view()[0u64].births)
     }
-    while l.steps.len() > 2u64 && l.steps.len() + l.bursts() > MAX_RATE_STEPS { l.join() }
+    while l.steps.view().len() > 2u64 && l.steps.view().len() + l.bursts() > MAX_RATE_STEPS { l.join() }
     l.settle(now, c)
 }
 
 /// A burst is a run of its own, so it counts as a step.
 priv fn RateLog.bursts(l: RateLog) -> u64 {
     let n = 0u64
-    for i in 0u64..l.steps.len() { if l.steps[i].burst > 0u32 { n += 1u64 } }
+    for i in 0u64..l.steps.view().len() { if l.steps.view()[i].burst > 0u32 { n += 1u64 } }
     n
 }
 
 /// Joins the two shortest neighbours, bursts last. Counts at every step that remains stay exact.
 priv fn RateLog.join(mut l: RateLog) {
     let best = 1u64
-    let span = { i: u64 => l.steps[i + 1u64].since - l.steps[i - 1u64].since }
-    for i in 2u64..l.steps.len() - 1u64 {
-        let (a, b) = (l.steps[i].burst > 0u32, l.steps[best].burst > 0u32)
+    let span = { i: u64 => l.steps.view()[i + 1u64].since - l.steps.view()[i - 1u64].since }
+    for i in 2u64..l.steps.view().len() - 1u64 {
+        let (a, b) = (l.steps.view()[i].burst > 0u32, l.steps.view()[best].burst > 0u32)
         if if a == b { span(i) < span(best) } else { !a } { best = i }
     }
-    let (next, joined) = (l.steps[best + 1u64], l.steps[best - 1u64])
-    l.steps[best - 1u64].rate = (next.births - next.burst.to_f64() - joined.births) / (next.since - joined.since)
-    let _ = l.steps.try_remove(best)
+    let (next, joined) = (l.steps.view()[best + 1u64], l.steps.view()[best - 1u64])
+    let steps = l.steps.edit()
+    steps[0u64][best - 1u64].rate = (next.births - next.burst.to_f64() - joined.births) / (next.since - joined.since)
+    let _ = steps[0u64].try_remove(best)
 }
 
 /// Holds the thinning period while demand at tick `now` exceeds capacity, and for a lifetime after.
 priv fn RateLog.settle(mut l: RateLog, now: f64, c: EmitterConfig) {
     let tick = std.num.max(now, 0.0).to_u32()
-    let n = l.steps.len()
-    let rate = if n > 0u64 { l.steps[n - 1u64].rate } else { 0.0 }
+    let n = l.steps.view().len()
+    let rate = if n > 0u64 { l.steps.view()[n - 1u64].rate } else { 0.0 }
     let life = c.lifetime.to_f64() * TICKS
     let demand = less(l.count(now), l.count(now - life))
     if demand > c.capacity {
         let most = std.f64.ceil(rate * life).to_u32()
-        for i in 0u64..n { if l.steps[i].since > now - life { most += l.steps[i].burst } }
+        for i in 0u64..n { if l.steps.view()[i].since > now - life { most += l.steps.view()[i].burst } }
         l.period = std.num.max(std.num.max(l.period, demand), most)
         l.peak = tick
     } else if demand == 0u32 || less(tick, l.peak).to_f64() > life {
@@ -798,32 +777,31 @@ pub fn RateLog.retire(mut l: RateLog, tick: u32) {
     let at = tick.to_f64()
     l.base = l.count(at)
     l.period = 0u32
-    l.steps.clear()
-    l.steps.push(RateStep { since: at, births: l.base.to_f64() + 0.5, rate: 0.0, burst: 0u32, scale: BirthScale {} })
+    l.steps.set([RateStep { since: at, births: l.base.to_f64() + 0.5, rate: 0.0, burst: 0u32, scale: BirthScale {} }])
 }
 
 /// Births up to and including tick `at`.
 pub fn RateLog.count(l: RateLog, at: f64) -> u32 {
     // The first step that lies ahead.
-    let (lo, hi) = (0u64, l.steps.len())
+    let (lo, hi) = (0u64, l.steps.view().len())
     while lo < hi {
         let mid = (lo + hi) >> 1u64
-        if l.steps[mid].since <= at { lo = mid + 1u64 } else { hi = mid }
+        if l.steps.view()[mid].since <= at { lo = mid + 1u64 } else { hi = mid }
     }
     if lo == 0u64 { return l.base }
-    let s = l.steps[lo - 1u64]
+    let s = l.steps.view()[lo - 1u64]
     let n = whole_births(s.births + (at - s.since) * s.rate)
     // Read a step's end where the next one starts, so both agree to the last bit.
-    if lo < l.steps.len() { std.num.min(n, whole_births(l.steps[lo].births) - l.steps[lo].burst) } else { n }
+    if lo < l.steps.view().len() { std.num.min(n, whole_births(l.steps.view()[lo].births) - l.steps.view()[lo].burst) } else { n }
 }
 
 /// Gives the births `first..end` in order, as evenly spaced runs.
 pub fn RateLog.runs(l: RateLog, first: u32, end: u32, mut out: Vec<BirthRun>) {
     out.clear()
-    for i in 0u64..l.steps.len() {
-        let s = l.steps[i]
+    for i in 0u64..l.steps.view().len() {
+        let s = l.steps.view()[i]
         let start = if i == 0u64 { l.base } else { whole_births(s.births) - s.burst }
-        let to = if i + 1u64 < l.steps.len() { whole_births(l.steps[i + 1u64].births) - l.steps[i + 1u64].burst } else { end }
+        let to = if i + 1u64 < l.steps.view().len() { whole_births(l.steps.view()[i + 1u64].births) - l.steps.view()[i + 1u64].burst } else { end }
         let (a, b) = (std.num.max(start, first), std.num.min(start + s.burst, end))
         if a < b { out.push(BirthRun { first: a, count: b - a, at: s.since, every: 0.0, scale: s.scale }) }
         let (c, d) = (std.num.max(start + s.burst, first), std.num.min(to, end))

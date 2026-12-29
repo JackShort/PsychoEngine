@@ -333,24 +333,23 @@ fn push_billboard_json(mut jb: JsonBuf, b: Billboard) {
 }
 
 /// How an actor is shown: its place, and what its animation and the script make of it.
-/// `seconds` counts how long `clip` has been running. (`Pose` is the one of a body.)
-/// Cold optional sub-structs (`light`, `emitter`, `animation`, `staged`, `billboard`) are
-/// heap-boxed (`Option<std.Box<T>>`, 8 bytes each when absent) so ordinary actors pay ~184 B
-/// inline instead of ~1.3 KB.
+/// How long `clip` has been running stands beside it in `Poses`, for it changes every tick and the
+/// rest does not. (`Pose` is the one of a body.) What few actors have (`light`, `emitter`, `animation`,
+/// `staged`, `billboard`) is shared, 8 bytes each when absent, so an ordinary actor pays 176 B inline
+/// instead of 1.3 KB.
 pub struct ActorPose {
     /// As its lamp shines now
-    pub light: Option<std.Box<LightSpec>> = .None
+    pub light: Option<std.Cow<LightSpec>> = .None
     /// As its emitter gives off particles now
-    pub emitter: Option<std.Box<ActorEmission>> = .None
+    pub emitter: Option<std.Cow<ActorEmission>> = .None
     /// What it plays beside `clip`
-    pub animation: Option<std.Box<Animation>> = .None
+    pub animation: Option<std.Cow<Animation>> = .None
     /// How a running sequence poses it on top of that
-    pub staged: Option<std.Box<StagedPose>> = .None
+    pub staged: Option<std.Cow<StagedPose>> = .None
     /// Optional camera-facing billboard override (drawn pose only).
-    pub billboard: Option<std.Box<Billboard>> = .None
+    pub billboard: Option<std.Cow<Billboard>> = .None
     pub clip: Option<str>
     pub at: Presentation
-    pub seconds: f32
     pub tint: [f32; 3]
     pub emission: f32
     pub opacity: f32
@@ -375,7 +374,6 @@ pub fn ActorPose.new(at: Presentation) -> ActorPose {
         at: at
         visible: true
         clip: .None
-        seconds: 0.0f32
         tint: [1.0f32, 1.0f32, 1.0f32]
         emission: 1.0f32
         opacity: 1.0f32
@@ -397,7 +395,7 @@ pub fn ActorPose.set_light(mut p: ActorPose, move light: Option<LightSpec>) {
     match move light {
         .Some(v) => match p.light.take() {
             .Some(b) => { let bx = move b; bx.set(move v); p.light = .Some(move bx) }
-            .None => p.light = .Some(std.Box.new(move v))
+            .None => p.light = .Some(std.Cow.new(move v))
         }
         .None => p.light = .None
     }
@@ -407,7 +405,7 @@ pub fn ActorPose.set_emitter(mut p: ActorPose, move emitter: Option<ActorEmissio
     match move emitter {
         .Some(v) => match p.emitter.take() {
             .Some(b) => { let bx = move b; bx.set(move v); p.emitter = .Some(move bx) }
-            .None => p.emitter = .Some(std.Box.new(move v))
+            .None => p.emitter = .Some(std.Cow.new(move v))
         }
         .None => p.emitter = .None
     }
@@ -417,7 +415,7 @@ pub fn ActorPose.set_animation(mut p: ActorPose, move animation: Option<Animatio
     match move animation {
         .Some(v) => match p.animation.take() {
             .Some(b) => { let bx = move b; bx.set(move v); p.animation = .Some(move bx) }
-            .None => p.animation = .Some(std.Box.new(move v))
+            .None => p.animation = .Some(std.Cow.new(move v))
         }
         .None => p.animation = .None
     }
@@ -427,7 +425,7 @@ pub fn ActorPose.set_staged(mut p: ActorPose, move staged: Option<StagedPose>) {
     match move staged {
         .Some(v) => match p.staged.take() {
             .Some(b) => { let bx = move b; bx.set(move v); p.staged = .Some(move bx) }
-            .None => p.staged = .Some(std.Box.new(move v))
+            .None => p.staged = .Some(std.Cow.new(move v))
         }
         .None => p.staged = .None
     }
@@ -437,7 +435,7 @@ pub fn ActorPose.set_billboard(mut p: ActorPose, billboard: Option<Billboard>) {
     match billboard {
         .Some(v) => match p.billboard.take() {
             .Some(b) => { let bx = move b; bx.set(v); p.billboard = .Some(move bx) }
-            .None => p.billboard = .Some(std.Box.new(v))
+            .None => p.billboard = .Some(std.Cow.new(v))
         }
         .None => p.billboard = .None
     }
@@ -561,9 +559,9 @@ fn ActorPose.sample(p: ActorPose, old: ActorPose, old_seconds: f32, t: f32) -> A
         out.stage(.None, 1.0f32)
         return out
     }
-    let light: Option<std.Box<LightSpec>> = if p.light is .Some(lb) {
+    let light: Option<std.Cow<LightSpec>> = if p.light is .Some(lb) {
         let l = lb.view()
-        if old.light is .Some(last_b) { .Some(std.Box.new(l.between(last_b.view(), t))) } else { .Some(std.Box.new(l.between(l, t))) }
+        if old.light is .Some(last_b) { .Some(std.Cow.new(l.between(last_b.view(), t))) } else { .Some(std.Cow.new(l.between(l, t))) }
     } else {
         .None
     }
@@ -574,17 +572,10 @@ fn ActorPose.sample(p: ActorPose, old: ActorPose, old_seconds: f32, t: f32) -> A
             .toward(pe_math.Quat.from_xyzw(b[0u64], b[1u64], b[2u64], b[3u64]), t)
         rotation = [turned.x, turned.y, turned.z, turned.w]
     }
-    // Motion matching can jump forward to another sample in the very same clip.
-    let jumped = if p.animation is .Some(ab) && ab.view().locomotion is .Some(gait) { gait.jumped } else { false }
-    let seconds = if !jumped && p.clip == old.clip && p.seconds >= old_seconds {
-        old_seconds + (p.seconds - old_seconds) * t
-    } else {
-        p.seconds
-    }
     let out = ActorPose {
         light: move light
         emitter: p.emitter.clone()
-        animation: match Animation.between(p, old, old_seconds, t) { .Some(a) => .Some(std.Box.new(move a)), .None => .None }
+        animation: match Animation.between(p, old, old_seconds, t) { .Some(a) => .Some(std.Cow.new(move a)), .None => .None }
         staged: p.staged.clone()
         at: Presentation {
             translation: resting3(old.at.translation, p.at.translation, t)
@@ -593,7 +584,6 @@ fn ActorPose.sample(p: ActorPose, old: ActorPose, old_seconds: f32, t: f32) -> A
         }
         visible: p.visible
         clip: p.clip.clone()
-        seconds: seconds
         tint: resting3(old.tint, p.tint, t)
         emission: old.emission + (p.emission - old.emission) * t
         opacity: old.opacity + (p.opacity - old.opacity) * t
@@ -609,6 +599,14 @@ fn ActorPose.sample(p: ActorPose, old: ActorPose, old_seconds: f32, t: f32) -> A
     }
     out.stage(old.staged, t)
     out
+}
+
+/// What the clock of its clip says `t` of the way from `old_seconds` to `seconds`. A clip that began in
+/// this tick, or a gait that jumped to another sample of the very same clip, has no way to there.
+fn ActorPose.clock_between(p: ActorPose, seconds: f32, old: ActorPose, old_seconds: f32, t: f32) -> f32 {
+    if t >= 1.0f32 || p.visible != old.visible || p.clip != old.clip || seconds < old_seconds { return seconds }
+    if p.animation is .Some(ab) && ab.view().locomotion is .Some(gait) && gait.jumped { return seconds }
+    old_seconds + (seconds - old_seconds) * t
 }
 
 /// Whether something in the world can move or change this entity while the game runs. Only these
@@ -645,16 +643,13 @@ test "a gait can jump forward within one clip without playing the skipped part" 
         translation: [1.0f32, 2.0f32, 3.0f32], rotation: IDENTITY_QUAT, scale: [1.0f32, 1.0f32, 1.0f32]
     })
     before.clip = .Some("walk")
-    before.seconds = 0.25f32
     let now = before.clone_pose()
-    now.seconds = 2.25f32
     now.at.translation[0u64] = 3.0f32
     now.set_animation(.Some(Animation { locomotion: .Some(Locomotion { jumped: true }) }))
     for t in [0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32] {
-        let sample = now.sample_root(before, before.seconds, t, true)
-        assert sample.seconds == 2.25f32
-        assert sample.at.translation[0u64] == 1.0f32 + 2.0f32 * t
+        assert now.clock_between(2.25f32, before, 0.25f32, t) == 2.25f32
+        assert now.sample_root(before, 0.25f32, t, true).at.translation[0u64] == 1.0f32 + 2.0f32 * t
     }
     now.set_animation(.Some(Animation { locomotion: .Some(Locomotion {}) }))
-    assert now.sample_root(before, before.seconds, 0.5f32, true).seconds == 1.25f32
+    assert now.clock_between(2.25f32, before, 0.25f32, 0.5f32) == 1.25f32
 }

@@ -9,7 +9,7 @@
 ///    benchmark.
 /// 3. Live `WorldPlugin` (`Sim<O>`) integration: `stateTree*` and `smartObject*` queries/commands,
 ///    lossless `PNX2` snapshot/restore (preserving byte-exact `PNPC`/`PNAI` when unused), and
-///    O(1) `without_tables`/`take_tables` scaling.
+///    copies that share the trees and the objects.
 namespace pe_npc
 
 priv fn mk_tactical_statetree_json() -> str {
@@ -465,7 +465,7 @@ test "SmartObjects: release throughput benchmark (slots/ms)" {
 // 6. Live WorldPlugin Integration: Commands, Queries, PNX2 Snapshot & O(1) Tables
 // ============================================================================
 
-test "WorldPlugin integration: live stateTree & smartObjects queries/commands, PNX2 snapshot and without_tables" {
+test "WorldPlugin integration: live stateTree & smartObjects queries/commands, PNX2 snapshot and shared tables" {
     let nav_cfg = "{\"cell\":0.5,\"bounds\":[-8,-8,8,8],\"profiles\":{\"walk\":{\"radius\":0.35,\"height\":1.8}}}"
     let ai_cfg = "{\"profiles\":{\"guard\":{\"range\":20,\"fov\":120,\"eye\":[0,1.0,0],\"forward\":[0,0,-1]}},\"agents\":{\"g1\":{\"profile\":\"guard\",\"targets\":[\"hero\"]}},\"targets\":{\"hero\":{\"offset\":[0,1.0,0]}}}"
     let ents = ",{\"id\":\"g1\",\"name\":\"g1\",\"components\":{\"Transform\":{\"translation\":[0,0.9,0]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}},{\"id\":\"hero\",\"name\":\"hero\",\"components\":{\"Transform\":{\"translation\":[0,0.9,-3]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}}"
@@ -512,20 +512,19 @@ test "WorldPlugin integration: live stateTree & smartObjects queries/commands, P
     let .Some(st_cur) = run.plugins.npc else { assert false; return }
     let snap_x2 = pe_plugin.PluginState.snapshot(st_cur)
     assert snap_x2.len() > snap_base.len()
-    let .Some(rest) = world.PluginServices.without_tables(st_cur) else { assert false; return }
-    rest.tables = st_cur.tables.clone_tables()
-    rest.state_tree_agents.clear()
-    rest.smart_state = SmartObjectState.empty()
+    let rest = st_cur.clone()
+    rest.state_tree_agents = std.Cow.new(pe_codec.SortedMap.new<StateTreeInstance>())
+    rest.smart_state = std.Cow.new(SmartObjectState.empty())
     assert (try pe_plugin.PluginState.restore(mut rest, snap_x2.view_of())).is_ok()
     assert pe_plugin.PluginState.snapshot(rest) == snap_x2
-    assert rest.smart_state.digest() == st_cur.smart_state.digest()
-    let .Some(g1_cur) = st_cur.state_tree_agents.get_view("g1") else { assert false; return }
-    let .Some(g1_res) = rest.state_tree_agents.get_view("g1") else { assert false; return }
+    assert rest.smart_state.view().digest() == st_cur.smart_state.view().digest()
+    let .Some(g1_cur) = st_cur.state_tree_agents.view().get_view("g1") else { assert false; return }
+    let .Some(g1_res) = rest.state_tree_agents.view().get_view("g1") else { assert false; return }
     assert g1_res.path.leaf() == g1_cur.path.leaf()
 
-    // Verify without_tables keeps state_trees & smart_catalog empty in the lightweight copy (O(1) scaling!)
-    let .Some(light) = world.PluginServices.without_tables(st_cur) else { assert false; return }
-    assert light.tables.state_trees.is_empty() && light.tables.smart_catalog.objects.is_empty()
+    // A copy shares the trees and the objects.
+    let light = st_cur.clone()
+    assert light.tables.shares(st_cur.tables) && light.tables.view().smart_catalog.objects.len() == 1u64
 
     // Step ticks 2, 3, 4 -> SmartObject lease (claimed tick 1, leaseTicks=3 -> expires tick 4) expires automatically!
     assert run.step() is .Ok(_)

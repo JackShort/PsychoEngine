@@ -1,0 +1,214 @@
+/// Lanes, the places where they meet, the crowd on them and its avoidance settings can all change
+/// while a game runs. They follow the members in the saved state, as a block of their own at the
+/// end. A game without any of them writes no block.
+namespace pe_crowds
+
+priv const LANES_MARK: [u8; 4] = [80u8, 69u8, 67u8, 76u8] // "PECL"
+priv const LANES_VERSION: u32 = 1u32
+
+priv fn BinWriter.orca(mut w: BinWriter, p: OrcaParams) {
+    w.f32(p.time_horizon); w.f32(p.time_horizon_obst); w.f32(p.time_step); w.u32(p.max_neighbors)
+    w.f32(p.neighbor_dist); w.f32(p.symmetry_bias); w.bool(p.enabled_3d)
+}
+
+priv fn BinReader.orca(mut r: BinReader, data: [u8]) -> OrcaParams fails { CrowdsError } {
+    OrcaParams {
+        time_horizon: r.f32(data)?, time_horizon_obst: r.f32(data)?, time_step: r.f32(data)?, max_neighbors: r.u32(data)?
+        neighbor_dist: r.f32(data)?, symmetry_bias: r.f32(data)?, enabled_3d: r.bool(data)?
+    }
+}
+
+/// The curve and its samples. A moved origin shifts both, so the samples can't be baked again from
+/// the knots without a difference in the last digit.
+priv fn BinWriter.lane(mut w: BinWriter, l: ZoneLane) {
+    w.u32(l.id); w.u32(l.mode); w.bool(l.closed); w.f32(l.tension); w.u32(l.tags); w.u32(l.next_lane_id)
+    w.u32(l.knots.len().to_u32())
+    for k in l.knots { w.f32_3(k.pos); w.f32_3(k.tangent); w.f32(k.width); w.f32(k.speed_limit) }
+    w.u32(l.substeps)
+    w.u32(l.cum_s.len().to_u32())
+    for s in l.cum_s { w.f32(s) }
+    w.f32(l.total_length); w.f32(l.inv_ds)
+    w.u32(l.lut_pos.len().to_u32())
+    for i in 0u64..l.lut_pos.len() {
+        w.f32_3(l.lut_pos[i]); w.f32_3(l.lut_tan[i]); w.f32_3(l.lut_right[i]); w.f32(l.lut_width[i]); w.f32(l.lut_speed[i])
+    }
+}
+
+priv fn BinReader.lane(mut r: BinReader, data: [u8]) -> ZoneLane fails { CrowdsError } {
+    let l = ZoneLane.empty(r.u32(data)?)
+    l.mode = r.u32(data)?
+    l.closed = r.bool(data)?
+    l.tension = r.f32(data)?
+    l.tags = r.u32(data)?
+    l.next_lane_id = r.u32(data)?
+    for _ in 0u32..r.u32(data)? {
+        l.knots.push(SplineKnot { pos: r.f32_3(data)?, tangent: r.f32_3(data)?, width: r.f32(data)?, speed_limit: r.f32(data)? })
+    }
+    l.substeps = r.u32(data)?
+    for _ in 0u32..r.u32(data)? { l.cum_s.push(r.f32(data)?) }
+    l.total_length = r.f32(data)?
+    l.inv_ds = r.f32(data)?
+    l.lut_count = r.u32(data)?
+    for _ in 0u32..l.lut_count {
+        l.lut_pos.push(r.f32_3(data)?)
+        l.lut_tan.push(r.f32_3(data)?)
+        l.lut_right.push(r.f32_3(data)?)
+        l.lut_width.push(r.f32(data)?)
+        l.lut_speed.push(r.f32(data)?)
+    }
+    l
+}
+
+priv fn BinWriter.merge(mut w: BinWriter, m: MergeZone) {
+    w.u32(m.id); w.f32_3(m.center); w.f32(m.radius); w.u32(m.capacity); w.u32(m.max_quantum)
+    w.u32(m.branches.len().to_u32())
+    for b in m.branches {
+        w.u32(b.lane_id); w.f32(b.trigger_s); w.f32(b.stop_s); w.f32(b.exit_s)
+        w.u32(b.priority); w.u32(b.next_lane_id); w.f32(b.next_entry_s); w.u32(b.open)
+    }
+    w.u32(m.active_owners.len().to_u32())
+    for i in 0u64..m.active_owners.len() { w.u32(m.active_owners[i]); w.u32(m.active_branches[i]) }
+    w.u32(m.hold_ticks); w.u32(m.last_branch); w.u32(m.token); w.u32(m.grants); w.u32(m.yields); w.u32(m.conflicts_prevented)
+}
+
+priv fn BinReader.merge(mut r: BinReader, data: [u8]) -> MergeZone fails { CrowdsError } {
+    let m = MergeZone.new(r.u32(data)?, r.f32_3(data)?, r.f32(data)?, r.u32(data)?, r.u32(data)?)
+    for _ in 0u32..r.u32(data)? {
+        m.branches.push(MergeBranch {
+            lane_id: r.u32(data)?, trigger_s: r.f32(data)?, stop_s: r.f32(data)?, exit_s: r.f32(data)?
+            priority: r.u32(data)?, next_lane_id: r.u32(data)?, next_entry_s: r.f32(data)?, open: r.u32(data)?
+        })
+    }
+    for _ in 0u32..r.u32(data)? {
+        m.active_owners.push(r.u32(data)?)
+        m.active_branches.push(r.u32(data)?)
+    }
+    m.hold_ticks = r.u32(data)?
+    m.last_branch = r.u32(data)?
+    m.token = r.u32(data)?
+    m.grants = r.u32(data)?
+    m.yields = r.u32(data)?
+    m.conflicts_prevented = r.u32(data)?
+    m
+}
+
+priv fn BinWriter.agent(mut w: BinWriter, a: LodAgent) {
+    w.u32(a.id); w.u32(a.lane_id); w.f32(a.px); w.f32(a.py); w.f32(a.pz); w.f32(a.vx); w.f32(a.vy); w.f32(a.vz)
+    w.f32(a.radius); w.f32(a.max_speed); w.f32(a.lane_s); w.f32(a.lateral); w.f32(a.target_lateral)
+    w.f32(a.goal_x); w.f32(a.goal_z); w.u32(a.tier_flags)
+}
+
+priv fn BinReader.agent(mut r: BinReader, data: [u8]) -> LodAgent fails { CrowdsError } {
+    LodAgent {
+        id: r.u32(data)?, lane_id: r.u32(data)?, px: r.f32(data)?, py: r.f32(data)?, pz: r.f32(data)?
+        vx: r.f32(data)?, vy: r.f32(data)?, vz: r.f32(data)?, radius: r.f32(data)?, max_speed: r.f32(data)?
+        lane_s: r.f32(data)?, lateral: r.f32(data)?, target_lateral: r.f32(data)?
+        goal_x: r.f32(data)?, goal_z: r.f32(data)?, tier_flags: r.u32(data)?
+    }
+}
+
+fn SimState.lanes_used(s: SimState) -> bool {
+    let g: view ZoneGraph = s.zones.view()
+    let w: view CrowdLodWorld = s.lod_world.view()
+    g.revision != 0u32 || !g.lanes.is_empty() || !g.corridors.is_empty() || !g.merges.is_empty()
+        || !w.agents.is_empty() || w.tick != 0u32 || w.lod_cfg != CrowdLodConfig.default()
+        || s.orca_enabled || s.orca_params != OrcaParams.default() || w.orca_params != OrcaParams.default()
+}
+
+/// The saved members, with the block of the lanes behind them if there is one
+fn SimState.with_lanes(s: SimState, move members: Vec<u8>) -> Vec<u8> {
+    if !s.lanes_used() { return move members }
+    let from = members.len()
+    let w = BinWriter { buf: std.bytes.Bytes.from_vec(move members) }
+    w.u32(LANES_VERSION)
+    let g: view ZoneGraph = s.zones.view()
+    w.u32(g.revision)
+    w.u32(g.lanes.len().to_u32())
+    for l in g.lanes { w.lane(l) }
+    w.u32(g.corridors.len().to_u32())
+    for c in g.corridors {
+        w.u32(c.id); w.u32(c.lane_id); w.u32(c.sub_lane_count); w.f32(c.lane_width)
+        w.u32(c.bidirectional); w.f32(c.lane_change_rate); w.f32(c.density_cap); w.u32(c.flags)
+    }
+    w.u32(g.merges.len().to_u32())
+    for m in g.merges { w.merge(m) }
+
+    let lod: view CrowdLodWorld = s.lod_world.view()
+    w.u32(lod.tick)
+    let c = lod.lod_cfg
+    w.f32_3(c.focus); w.f32(c.tier0_radius); w.f32(c.tier1_radius); w.f32(c.hysteresis)
+    w.u32(c.tier0_budget); w.u32(c.ambient_stride); w.f32(c.density_bin_size)
+    let t = lod.stats
+    w.u32_8([t.total_agents, t.tier0_count, t.tier1_count, t.tier2_count, t.promotions, t.demotions, t.orca_lines_built, t.orca_fallbacks])
+    w.orca(lod.orca_params)
+    w.u32(lod.agents.len().to_u32())
+    for a in lod.agents { w.agent(a) }
+    w.orca(s.orca_params)
+    w.bool(s.orca_enabled)
+
+    let size = w.buf.len() - from
+    w.u32(size.to_u32())
+    w.write_raw(LANES_MARK)
+    BinWriter.into_vec(move w)
+}
+
+/// Where the block of the lanes begins, or the end of the data without one
+fn lanes_start(data: [u8]) -> u64 {
+    let n = data.len()
+    if n < 8u64 { return n }
+    for i in 0u64..4u64 { if data[n - 4u64 + i] != LANES_MARK[i] { return n } }
+    let size = 0u64
+    for i in 0u64..4u64 { size |= data[n - 8u64 + i].to_u64() << (8u64 * i) }
+    if size + 8u64 > n { return n }
+    n - 8u64 - size
+}
+
+/// What the block of the lanes holds
+struct SavedLanes {
+    zones: ZoneGraph
+    lod: CrowdLodWorld
+    params: OrcaParams
+    enabled: bool
+}
+
+/// Reads the block written by [[SimState.with_lanes]]. Without one a game has no lanes.
+fn SavedLanes.read(block: [u8]) -> SavedLanes fails { CrowdsError } {
+    let g = ZoneGraph.empty()
+    let w = CrowdLodWorld.empty()
+    let params = OrcaParams.default()
+    let enabled = false
+    if !block.is_empty() {
+        let r = BinReader.new()
+        let data = block[0u64..block.len() - 8u64]
+        let version = r.u32(data)?
+        if version != LANES_VERSION { fail crowds_err("unsupported version ${version} of the saved lanes") }
+        g.revision = r.u32(data)?
+        for _ in 0u32..r.u32(data)? { g.lanes.push(r.lane(data)?) }
+        for _ in 0u32..r.u32(data)? {
+            g.corridors.push(ZoneCorridor {
+                id: r.u32(data)?, lane_id: r.u32(data)?, sub_lane_count: r.u32(data)?, lane_width: r.f32(data)?
+                bidirectional: r.u32(data)?, lane_change_rate: r.f32(data)?, density_cap: r.f32(data)?, flags: r.u32(data)?
+            })
+        }
+        for _ in 0u32..r.u32(data)? { g.merges.push(r.merge(data)?) }
+        g.flat_dirty = true
+        g.ensure_flat_lut()
+
+        w.tick = r.u32(data)?
+        w.lod_cfg = CrowdLodConfig {
+            focus: r.f32_3(data)?, tier0_radius: r.f32(data)?, tier1_radius: r.f32(data)?, hysteresis: r.f32(data)?
+            tier0_budget: r.u32(data)?, ambient_stride: r.u32(data)?, density_bin_size: r.f32(data)?
+        }
+        let t = r.u32_8(data)?
+        w.stats = LodStats {
+            total_agents: t[0], tier0_count: t[1], tier1_count: t[2], tier2_count: t[3]
+            promotions: t[4], demotions: t[5], orca_lines_built: t[6], orca_fallbacks: t[7]
+        }
+        w.orca_params = r.orca(data)?
+        for _ in 0u32..r.u32(data)? { w.agents.push(r.agent(data)?) }
+        params = r.orca(data)?
+        enabled = r.bool(data)?
+        r.finish(data)?
+    }
+    SavedLanes { zones: move g, lod: move w, params, enabled }
+}

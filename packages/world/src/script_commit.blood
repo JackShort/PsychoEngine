@@ -229,7 +229,10 @@ priv fn ScriptCommit.push_set(mut c: ScriptCommit, row: pe.CommandRow) {
 
 priv fn ScriptCommit.has_set(c: ScriptCommit, actor: u32, field: u32) -> bool { c.taken[actor.to_u64()] & (1u64 << field) != 0u64 }
 
-/// A world step can supply the whole animation and override individual
+/// The rows of a field that each set one named value of it
+priv const NAMED_ROWS: u32 = pe.ROW_EXPRESSION | pe.ROW_PARAM
+
+/// A world step can supply the whole animation or materials and override individual
 /// controls. Separate commands must agree on a single writer per control.
 priv fn ScriptCommit.previous_set(c: ScriptCommit, row: pe.CommandRow, direct: bool) -> Option<u64> {
     if !c.has_set(row.target.index, row.field) { return .None }
@@ -238,8 +241,8 @@ priv fn ScriptCommit.previous_set(c: ScriptCommit, row: pe.CommandRow, direct: b
         let index = (at - 1u32).to_u64()
         let old = c.sets[index]
         if old.field == row.field {
-            if old.flags != pe.ROW_EXPRESSION || row.flags != pe.ROW_EXPRESSION {
-                if !direct || (old.flags | row.flags) & pe.ROW_EXPRESSION == 0u32 { return .Some(index) }
+            if old.flags & NAMED_ROWS == 0u32 || row.flags & NAMED_ROWS == 0u32 {
+                if !direct || (old.flags | row.flags) & NAMED_ROWS == 0u32 { return .Some(index) }
             } else {
                 let bytes = c.data.view_of()
                 if std.bytes.eq(bytes[old.key.from.to_u64()..old.key.to.to_u64()], bytes[row.key.from.to_u64()..row.key.to.to_u64()]) { return .Some(index) }
@@ -313,6 +316,14 @@ fn compact_field_object(bytes: [u8]) -> bool {
     end == n
 }
 
+/// The slot and the parameter that the key of a `ROW_PARAM` names
+fn param_names(key: [u8]) -> (str, str) {
+    let cut = 0u64
+    while cut < key.len() && key[cut] != 0u8 { cut += 1u64 }
+    let after = std.num.min(cut + 1u64, key.len())
+    (std.text.from_utf8_lossy(key[0u64..cut]), std.text.from_utf8_lossy(key[after..key.len()]))
+}
+
 /// A row of a script as a checked one: the value is where [[script_field_kind]] says, and all numbers are real.
 @inline
 priv fn ScriptCommit.checked(mut c: ScriptCommit, plan: ScriptPlan, r: pe.CommandRow, data: [u8]) -> pe.CommandRow fails { ScriptFault } {
@@ -330,6 +341,25 @@ priv fn ScriptCommit.checked(mut c: ScriptCommit, plan: ScriptPlan, r: pe.Comman
         out.flags = pe.ROW_EXPRESSION
         out.key = c.keep(key)
         out.at[0] = no_minus(r.at[0])
+        return out
+    }
+    if r.flags & pe.ROW_PARAM != 0u32 {
+        if (r.flags != pe.ROW_PARAM && r.flags != (pe.ROW_PARAM | pe.ROW_DIRECT))
+            || r.field != pe.FIELD_MATERIALS || r.data.from != r.data.to || r.number == 0u32 || r.number > 4u32
+            || r.key.from >= r.key.to || r.key.to.to_u64() > data.len() || r.key.len() > 512u64 {
+            fail script_fault("invalid material parameter row")
+        }
+        let key = data[r.key.from.to_u64()..r.key.to.to_u64()]
+        let (slot, name) = param_names(key)
+        if !std.bytes.is_valid_utf8(key) || !valid_material_slot(slot) || !valid_wgsl_name(name) {
+            fail script_fault("materials.${slot}.params.${name}: invalid name")
+        }
+        if !all_finite(r.at) { fail script_fault(not_finite(plan, r.target.index, r.field)) }
+        let out = set_row(r.target, r.field)
+        out.flags = pe.ROW_PARAM
+        out.key = c.keep(key)
+        out.number = r.number
+        for i in 0u64..r.number.to_u64() { out.at[i] = no_minus(r.at[i]) }
         return out
     }
     if r.flags & pe.ROW_EFFECT != 0u32 {

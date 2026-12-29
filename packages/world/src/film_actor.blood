@@ -119,7 +119,7 @@ pub fn StagedPose.film_json(pose: StagedPose) -> str {
     out.into_str()
 }
 
-pub fn ActorPose.film_layer(move pose: ActorPose, layer: std.json.Value) -> Result<ActorPose, str> {
+pub fn ActorPose.film_layer(move pose: ActorPose, mut seconds: f32, layer: std.json.Value) -> Result<ActorPose, str> {
     let issues = Vec.new<Issue>()
     let .Some(fields) = Fields.of(layer.clone(), "filmActors", mut issues) else {
         return .Err("invalid presentation layer")
@@ -133,7 +133,7 @@ pub fn ActorPose.film_layer(move pose: ActorPose, layer: std.json.Value) -> Resu
     pose.opacity = f.number("opacity", pose.opacity)
     if f.has("clip") || f.has("seconds") { pose.animation = .None }
     if f.has("clip") { pose.clip = f.maybe_text("clip") }
-    pose.seconds = f.number("seconds", pose.seconds)
+    seconds = f.number("seconds", seconds)
     if f.object("pose") is .Some(track) {
         let shot = read_film_pose(move track, mut issues)
         pose.set_staged(.Some(move shot))
@@ -146,16 +146,18 @@ pub fn ActorPose.film_layer(move pose: ActorPose, layer: std.json.Value) -> Resu
 
 pub fn Arcade.direct_film(mut a: Arcade, layers: std.json.Value, alpha: f32, advancing: bool = false) -> Result<(), str> {
     let .Object { keys, values } = layers else { return .Err("invalid filmActors") }
-    let projected = Vec.new<(str, ActorPose)>()
+    let projected = Vec.new<(str, ActorPose, f32)>()
     for i in 0u64..keys.len() {
         let .Some(pose) = a.presentation(keys[i], alpha) else {
             if advancing { continue }
             return .Err("missing actor ${keys[i]}")
         }
-        projected.push((keys[i].clone(), pose.film_layer(values[i])?))
+        let seconds = a.shown_seconds(keys[i], alpha)
+        let shown = pose.film_layer(mut seconds, values[i])?
+        projected.push((keys[i].clone(), move shown, seconds))
     }
-    for (id, pose) in move projected {
-        a.poses.set(id, move pose)
+    for (id, pose, seconds) in move projected {
+        a.poses.set_with_clock(id, move pose, seconds)
         a.poses.jump(id)
     }
     .Ok(())

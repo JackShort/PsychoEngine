@@ -28,35 +28,9 @@ struct WalkLevel {
 }
 
 pub struct WalkGround {
-    level: Option<WalkLevel>
+    /// Shared by all copies. A level that opens gets a new one.
+    level: Option<std.Cow<WalkLevel>>
     tiles: Option<WalkTiles> = .None
-    // Private, single-tick provenance. A duplicate or a replacement is new.
-    adjacent: bool = false
-}
-
-/// Only an accepted, adjoining row may leave the same level mesh in place.
-/// This does not cover the plugin's live MeshKeeper and its mutable repairs.
-enum GroundStep {
-    Retain { revision: str }
-    Replace { ground: WalkGround }
-}
-
-fn WalkGround.begin_ground_step(mut g: WalkGround, enabled: bool) {
-    g.adjacent = enabled && g.tiles is .None && g.level is .Some(v) && !v.mesh.is_tiled
-}
-
-fn WalkGround.finish_ground_step(mut g: WalkGround, adjacent: bool) -> GroundStep {
-    let keep = adjacent && g.adjacent
-    g.adjacent = false
-    if keep && g.tiles is .None && g.level is .Some(v) && !v.mesh.is_tiled {
-        return .Retain { revision: v.mesh.revision.clone() }
-    }
-    .Replace { ground: g.duplicate() }
-}
-
-fn GroundStep.fits(step: GroundStep, previous: WalkGround) -> bool {
-    let .Retain { revision } = step else { return true }
-    previous.tiles is .None && previous.level is .Some(v) && !v.mesh.is_tiled && v.mesh.revision == revision
 }
 
 /// Where somebody wants to go. `actor` names a body that is an upright capsule.
@@ -110,24 +84,23 @@ pub fn WalkGround.is_there(w: WalkGround) -> bool { w.level is .Some(_) || w.til
 
 pub fn WalkGround.has_profile(w: WalkGround, profile: str) -> bool {
     if w.tiles is .Some(cache) { return cache.config.profiles.contains(profile) }
-    match w.level { .Some(l) => l.mesh.layers.contains(profile), .None => false }
+    match w.level { .Some(l) => l.view().mesh.layers.contains(profile), .None => false }
 }
 
 /// The mesh, for whoever needs more than ways
 pub fn WalkGround.mesh(w: WalkGround) -> Option<view pe_walk.NavMesh> {
-    let .Some(l) = w.level else { return .None }
-    .Some(l.mesh)
+    let .Some(shared) = w.level else { return .None }
+    let kept: view std.Cow<WalkLevel> = shared
+    let level: view WalkLevel = kept.view()
+    .Some(level.mesh)
 }
 
-pub fn WalkGround.duplicate(w: WalkGround) -> WalkGround {
-    let .Some(l) = w.level else { return WalkGround { level: .None, tiles: w.tiles.clone() } }
-    WalkGround { tiles: w.tiles.clone(), level: .Some(WalkLevel { mesh: l.mesh.clone_mesh(), terrain: l.terrain.clone_terrain(), water_y: l.water_y }) }
-}
+pub fn WalkGround.duplicate(w: WalkGround) -> WalkGround { w.clone() }
 
 /// The navigation plugin keeps its own mutable repair state. Walking uses
 /// an independent snapshot of the same checked mesh.
 pub fn WalkGround.from_baked(mesh: pe_walk.NavMesh, terrain: Terrain, water_y: f32) -> WalkGround {
-    WalkGround { level: .Some(WalkLevel { mesh: mesh.clone_mesh(), terrain: terrain.clone_terrain(), water_y }) }
+    WalkGround { level: .Some(std.Cow.new(WalkLevel { mesh: mesh.clone(), terrain: terrain.clone(), water_y })) }
 }
 
 /// Makes the mesh of a level that opens. `physics` holds the bodies as they stand at the start.
@@ -145,7 +118,7 @@ pub fn WalkGround.of_level<O: PluginServices>(project: Project, terrain: Terrain
     }
     let field: WalkWater<O> = WalkWater { services: plugins, water_y, supplied: PluginServices.has_water(plugins) }
     match try pe_walk.NavMesh.bake_with_water(config, terrain, water_y, physics, field) {
-        .Ok(mesh) => .Ok(WalkGround { level: .Some(WalkLevel { mesh: move mesh, terrain: terrain.clone_terrain(), water_y }) })
+        .Ok(mesh) => .Ok(WalkGround { level: .Some(std.Cow.new(WalkLevel { mesh: move mesh, terrain: terrain.clone(), water_y })) })
         .Err(e) => .Err("game.play.navigation: ${e.message}")
     }
 }
@@ -163,7 +136,8 @@ pub fn WalkGround.travel_with<O: PluginServices>(
     w: WalkGround, mut walkers: Walkers, physics: Physics, tick: u32, goals: [WalkGoal], services: O,
 ) -> Vec<Option<[f32; 3]>> {
     let out = Vec.filled<Option<[f32; 3]>>(goals.len(), .None)
-    let .Some(level) = w.level else { return out }
+    let .Some(shared) = w.level else { return out }
+    let level: view WalkLevel = shared.view()
     let wanted = pe_codec.SortedMap.with_capacity<pe_walk.Goal>(goals.len())
     for i in 0u64..goals.len() {
         let g = goals[i]

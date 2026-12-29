@@ -35,14 +35,6 @@ impl world.PluginSet for OneFluids {
         OneFluids { fluids: match s.fluids { .Some(st) => .Some(st.clone()), .None => .None } }
     }
 
-    fn copy_without_tables(s: OneFluids) -> OneFluids {
-        OneFluids { fluids: world.state_without_tables(s.fluids) }
-    }
-
-    fn move_tables(mut s: OneFluids, mut from: OneFluids) {
-        world.hand_tables(mut s.fluids, mut from.fluids)
-    }
-
     fn run(
         mut s: OneFluids, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
         mut physics: world.Physics, mut poses: world.Poses,
@@ -460,47 +452,33 @@ priv fn fluids_state_with_tables(n: u64) -> SimState {
     SimState { fluids: move st }
 }
 
-test "fluids without_tables and take_tables scale O(1) in static tables with exact rollback and replay" {
+test "fluids: a copy costs the same for small and large tables, and going back is exact" {
     let step_allocs = Vec.new<u64>()
-    let clone_allocs = Vec.new<u64>()
     for n in [4u64, 200u64] {
         let base = fluids_state_with_tables(n)
-        let before_clone = std.perf.heap_allocs()
-        let full = base.clone()
-        clone_allocs.push(std.perf.heap_allocs() - before_clone)
-        assert full.fluids.config.materials.len() == n
-        assert full.fluids.config.shared_fields.len() == n
-        assert full.fluids.gpu_flow.len() >= GPU_SLOTS
 
         let before_step = std.perf.heap_allocs()
-        let .Some(staged) = world.PluginServices.without_tables(base) else { assert false; return }
-        world.PluginServices.take_tables(mut staged, mut base)
+        let staged = base.clone()
         step_allocs.push(std.perf.heap_allocs() - before_step)
-        assert staged.fluids.config.materials.len() == n
-        assert staged.fluids.config.shared_fields.len() == n
-        assert staged.fluids.gpu_flow.len() >= GPU_SLOTS
+        assert staged.fluids.config.view().materials.len() == n
+        assert staged.fluids.config.view().shared_fields.len() == n
+        assert staged.fluids.gpu_flow.view().len() >= GPU_SLOTS
 
-        // Rollback hands config, scratch work buffers, and GPU caches back with ZERO allocs!
-        let before_rb = std.perf.heap_allocs()
-        world.PluginServices.take_tables(mut base, mut staged)
-        assert std.perf.heap_allocs() - before_rb == 0u64
-        assert base.fluids.config.materials.len() == n
-        assert base.fluids.config.shared_fields.len() == n
+        // The state itself is as it was.
+        assert base.fluids.config.view().materials.len() == n
+        assert base.fluids.config.view().shared_fields.len() == n
     }
     std.test.assert_eq("fluids O(1) tick-copy heap allocs", step_allocs[0u64], step_allocs[1u64])
-    assert clone_allocs[1u64] > clone_allocs[0u64] + 300u64
 
     // Tick + rollback recovers exact snapshot and GPU display packet
     let base = fluids_state_with_tables(16u64)
     let baseline_snap = pe_plugin.PluginState.snapshot(base)
-    let baseline_row3 = base.fluids.gpu_flow[0u64].rows[3u64]
-    let .Some(staged) = world.PluginServices.without_tables(base) else { assert false; return }
-    world.PluginServices.take_tables(mut staged, mut base)
+    let baseline_row3 = base.fluids.gpu_flow.view()[0u64].rows[3u64]
+    let staged = base.clone()
     staged.fluids.step_post_physics(2u32, .None)
     assert pe_plugin.PluginState.snapshot(staged) != baseline_snap
-    world.PluginServices.take_tables(mut base, mut staged)
     assert pe_plugin.PluginState.snapshot(base) == baseline_snap
-    assert base.fluids.gpu_flow[0u64].rows[3u64] == baseline_row3
+    assert base.fluids.gpu_flow.view()[0u64].rows[3u64] == baseline_row3
 
     // Seek + replay bit-exact determinism through `world.Run`
     let game_json = "{\"schema\":1,\"id\":\"fl_rb\",\"name\":\"FlRB\",\"scene\":\"main\",\"seed\":41,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{\"waterY\":-10},\"terrain\":{\"form\":\"flat\",\"elevation\":0},\"play\":{\"state\":{},\"controls\":{\"move\":false}},\"pluginConfigs\":{\"fluids\":${PRESET_CAMPFIRE_JSON}}}"

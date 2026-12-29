@@ -233,11 +233,20 @@ test "reactive_store_typed_signals_diamond_glitch_free_single_eval_and_batching"
 }
 
 // ============================================================================
-// 4. O(1) `without_tables`/`take_tables` Scaling & Rollback Parity on SimState
+// 4. A copy of the state is cheap and keeps its own values
 // ============================================================================
 
 priv fn build_reactive_sim_state(n_signals: u64) -> SimState {
-    let st = SimState {
+    let store = ReactiveStore.new()
+    let root = store.create_signal("root", SignalValue.float(1.0))
+    for i in 0u64..n_signals {
+        let _ = store.create_computed("", [root], .ScaleOffset { scale: 1.0, offset: i.to_f64() }) catch { _ => root }
+    }
+    let lists = pe_codec.SortedMap.new<VirtualList>()
+    let rows = VirtualList.new("rows", 720.0f32, 32.0f32)
+    rows.set_uniform_rows(n_signals * 10u64, 32.0f32)
+    let _ = lists.insert("rows", move rows)
+    SimState {
         ui: UiPluginState.default()
         source_json: ""
         controls_json: "null"
@@ -245,60 +254,57 @@ priv fn build_reactive_sim_state(n_signals: u64) -> SimState {
         session: .None
         world_panels: pe_codec.SortedMap.new<WorldPanelState>()
         anchor: UiWorldAnchor.zero()
-        reactive: ReactiveStore.new()
-        virtual_lists: pe_codec.SortedMap.new<VirtualList>()
+        reactive: std.Cow.new(move store)
+        virtual_lists: std.Cow.new(move lists)
     }
-    let root = st.reactive.create_signal("root", SignalValue.float(1.0))
-    for i in 0u64..n_signals {
-        let _ = st.reactive.create_computed("", [root], .ScaleOffset { scale: 1.0, offset: i.to_f64() }) catch { _ => root }
-    }
-    let vl = VirtualList.new("rows", 720.0f32, 32.0f32)
-    vl.set_uniform_rows(n_signals * 10u64, 32.0f32)
-    let _ = st.virtual_lists.insert("rows", move vl)
-    st
 }
 
-test "reactive_store_and_sim_state_o1_without_tables_take_tables_rollback_parity" {
-    let fwd_allocs = Vec.new<u64>()
-    let rb_allocs = Vec.new<u64>()
+test "ui: a copy costs the same for few and many signals and rows" {
+    let requests = Vec.new<u64>()
     for n in [20u64, 4000u64] {
         let state = build_reactive_sim_state(n)
         let before = std.perf.heap_allocs()
-        let .Some(step) = world.PluginServices.without_tables(state) else { assert false; return }
-        world.PluginServices.take_tables(mut step, mut state)
-        fwd_allocs.push(std.perf.heap_allocs() - before)
-
-        assert step.reactive.tables.nodes.len() == n + 1u64
-        assert step.virtual_lists.len() == 1u64
-
-        let rb_before = std.perf.heap_allocs()
-        world.PluginServices.take_tables(mut state, mut step)
-        rb_allocs.push(std.perf.heap_allocs() - rb_before)
-        assert state.reactive.tables.nodes.len() == n + 1u64
+        let copy = state.clone()
+        requests.push(std.perf.heap_allocs() - before)
+        assert copy.reactive.shares(state.reactive) && copy.virtual_lists.shares(state.virtual_lists)
+        assert copy.reactive.view().now.len() == n + 1u64 && copy.virtual_lists.view().len() == 1u64
     }
-    // Exact O(1) Master Scaling Guard invariant: 0 scaling with 200x larger reactive & virtual UI!
-    std.test.assert_eq("O(1) forward handoff allocs", fwd_allocs[0u64], fwd_allocs[1u64])
-    std.test.assert_eq("O(1) rollback handoff allocs", rb_allocs[0u64], rb_allocs[1u64])
+    std.test.assert_eq("requests for a copy", requests[1u64], requests[0u64])
+}
 
-    // Verify mutation inside staged tick + rollback restores EXACT signal values, versions & digest!
-    let base = build_reactive_sim_state(50u64)
-    let snap0 = pe_plugin.PluginState.snapshot(base)
-    let dig0 = base.reactive.state_digest()
-    let .Some(root_id) = base.reactive.find_by_name("root") else { assert false; return }
-    let leaf_id = SignalId { index: 50u32, generation: 1u32 }
-    assert ui_approx(base.reactive.get(leaf_id)?.as_f64(), 50.0, 1e-9)
+test "ui: what a copy sets does not reach the state, and only the pages it wrote are its own" {
+    let base = build_reactive_sim_state(500u64)
+    let saved = pe_plugin.PluginState.snapshot(base)
+    let was = base.reactive.view().state_digest()
+    let .Some(root) = base.reactive.view().find_by_name("root") else { assert false; return }
+    let leaf = SignalId { index: 50u32, generation: 1u32 }
+    assert ui_approx(base.reactive.view().get(leaf)?.as_f64(), 50.0, 1e-9)
 
-    let .Some(staged) = world.PluginServices.without_tables(base) else { assert false; return }
-    world.PluginServices.take_tables(mut staged, mut base)
-    assert staged.reactive.set(root_id, SignalValue.float(99.0))?
-    assert ui_approx(staged.reactive.get(leaf_id)?.as_f64(), 148.0, 1e-9)
-    assert staged.reactive.state_digest() != dig0
+    let next = base.clone()
+    let store = next.reactive.edit()
+    let lone = store[0u64].create_signal("lone", SignalValue.int(1i64))
+    assert store[0u64].set(lone, SignalValue.int(2i64))?
+    // The signal lies in the last page, and nothing depends on it
+    assert next.reactive.view().now.shares_row(base.reactive.view().now, 0u64)
+    let again = next.reactive.edit()
+    assert again[0u64].set(root, SignalValue.float(99.0))?
+    assert ui_approx(next.reactive.view().get(leaf)?.as_f64(), 148.0, 1e-9)
+    assert next.reactive.view().state_digest() != was
 
-    // Roll back aborted tick into `base`
-    world.PluginServices.take_tables(mut base, mut staged)
-    std.test.assert_eq("PEUI snapshot bit-exact after rollback", pe_plugin.PluginState.snapshot(base), snap0)
-    std.test.assert_eq("ReactiveStore digest bit-exact after rollback", base.reactive.state_digest(), dig0)
-    assert ui_approx(base.reactive.get(leaf_id)?.as_f64(), 50.0, 1e-9)
+    std.test.assert_eq("the saved state", pe_plugin.PluginState.snapshot(base), saved)
+    std.test.assert_eq("the values", base.reactive.view().state_digest(), was)
+    assert ui_approx(base.reactive.view().get(leaf)?.as_f64(), 50.0, 1e-9)
+
+    // A list that scrolls keeps the heights it shares
+    let list = base.virtual_lists.view().get_cloned("rows")
+    let .Some(other) = list else { assert false; return }
+    let .Some(first) = base.virtual_lists.view().get_view("rows") else { assert false; return }
+    other.scroll_by(500.0)
+    let _ = other.materialize_visible()
+    assert other.row_heights.shares(first.row_heights) && other.prefix_offsets.shares(first.prefix_offsets)
+    other.set_row_height(3u64, 80.0f32)
+    let _ = other.content_height()
+    assert first.row_heights.view()[3u64] == 32.0f32 && other.row_heights.view()[3u64] == 80.0f32
 }
 
 // ============================================================================
@@ -343,7 +349,7 @@ test "bench_virtual_list_100k_scroll_and_reactive_store_10k_propagation" {
         let d = store.create_computed("", [b, c], .Add)?
         last_out = store.create_computed("", [d], .ScaleOffset { scale: 0.5, offset: 0.25 })?
     }
-    std.test.assert_eq("10,001 total reactive nodes", store.tables.nodes.len(), 1u64 + n_diamonds * 4u64)
+    std.test.assert_eq("10,001 total reactive nodes", store.now.len(), 1u64 + n_diamonds * 4u64)
 
     // Warmup flush allocates scratch buffers once; subsequent flushes are 100% zero-alloc!
     assert store.set(root, SignalValue.float(2.0))?
@@ -358,7 +364,7 @@ test "bench_virtual_list_100k_scroll_and_reactive_store_10k_propagation" {
     let us_per_10k_flush = dt_rx_ns.to_f64() / (flushes.to_f64() * 1000.0)
     // Verify glitch-free single-evaluation across all 40 flushes + 1 warmup + 1 init = 42 evals!
     std.test.assert_eq("10k diamond leaf evaluated exactly once per flush", store.eval_count(last_out)?, flushes + 2u64)
-    std.test.assert_eq("10k ReactiveStore flush zero heap allocs", r_allocs, 0u64)
+    std.test.assert_eq("10k ReactiveStore flush zero heap allocs ($r_allocs)", r_allocs, 0u64)
     // ~0.23 us/frame (100k VirtualList scroll) & ~194 us/flush (10k-node ReactiveStore cascade) in --release
     assert us_per_10k_flush > 0.0 && us_per_10k_flush < 5_000.0
 }

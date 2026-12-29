@@ -135,9 +135,9 @@ test "native_large_grid_removes_wasm_caps_and_packs_gpu_cleanly" {
     assert j_f64(vol, "contained") > 0.0
     assert j_u64(vol, "particles") > 0u64
 
-    let hdr = state.gpu_flow[0u64].rows[3u64]
+    let hdr = state.gpu_flow.view()[0u64].rows[3u64]
     assert hdr[0u64] == 12.0f32 && hdr[1u64] == 12.0f32 && hdr[2u64] == 12.0f32 && hdr[3u64] == 256.0f32
-    assert state.gpu_flow[0u64].rows[15u64][1u64] == (16u64 + 2u64 * 1728u64).to_f32()
+    assert state.gpu_flow.view()[0u64].rows[15u64][1u64] == (16u64 + 2u64 * 1728u64).to_f32()
     assert state.gpu_flow_stride() >= (16u64 + 2u64 * 1728u64 + 2u64 * 256u64).to_u32()
 }
 
@@ -175,7 +175,7 @@ test "regions_keep_their_place_when_the_frame_origin_moves" {
     pe_plugin.LightFeed.collect_lights(state, mut pre_lights)
     assert pre_lights.len() == 1u64
     let pre_lx = pre_lights[0u64].position.x
-    let pre_det_cx = match state.gpu_detail { .Some(p) => p.spec[0u64][1u64][0u64], .None => 0.0f32 }
+    let pre_det_cx = match state.gpu_detail.view() { .Some(p) => p.spec[0u64][1u64][0u64], .None => 0.0f32 }
 
     let delta = pe_math.Vec3.new(120.0f32, -4.5f32, -240.0f32)
     let sim = FluidsSimPlugin {}
@@ -188,8 +188,15 @@ test "regions_keep_their_place_when_the_frame_origin_moves" {
     assert approx_f32(state.regions[1u64].colliders[0u64].geo.center[2u64], -234.0f32, 1.0e-4f32)
     assert approx_f32(state.regions[2u64].sensors[0u64].geo.center[1u64], -4.0f32, 1.0e-4f32)
 
-    let post_det_cx = match state.gpu_detail { .Some(p) => p.spec[0u64][1u64][0u64], .None => 0.0f32 }
+    let post_det_cx = match state.gpu_detail.view() { .Some(p) => p.spec[0u64][1u64][0u64], .None => 0.0f32 }
     assert approx_f32(post_det_cx, pre_det_cx + 120.0f32, 1.0e-3f32)
+
+    // How far the origin moved outlasts the next tick, which gathers the places anew
+    let moved = state.world_anchor.view().origin
+    assert approx_f64(std.f64.abs(moved.x), 120.0, 1.0e-9) && approx_f64(std.f64.abs(moved.z), 240.0, 1.0e-9)
+    state.sync_world_anchor()
+    let after = state.world_anchor.view().origin
+    assert after.x == moved.x && after.y == moved.y && after.z == moved.z
 
     let post_lights = Vec.new<pe_plugin.PluginLight>()
     pe_plugin.LightFeed.collect_lights(state, mut post_lights)
@@ -372,7 +379,7 @@ test "all_nine_presets_parse_validate_and_step" {
         assert !state.regions.is_empty()
         let is_detail = name == "campfire" || name == "blaze" || name == "burst" || name == "mud"
         assert state.has_detail() == is_detail
-        assert (state.gpu_detail is .Some(_)) == is_detail
+        assert (state.gpu_detail.view() is .Some(_)) == is_detail
     }
 }
 
@@ -514,7 +521,7 @@ test "lifted_caps_many_regions_large_grids_parcels_and_inputs" {
         assert j_bool(run_cmd(mut multi, "create",
             "{\"region\":${i},\"solver\":3,\"size\":[4,2,4],\"resolution\":[4,1,4],\"center\":[${cx},1,0],\"initialVolume\":2}", .None), "accepted")
     }
-    assert multi.regions.len() == 12u64 && multi.gpu_flow.len() == 12u64 && multi.gpu_slot_region_ids.len() == 12u64
+    assert multi.regions.len() == 12u64 && multi.gpu_flow.view().len() == 12u64 && multi.gpu_slot_region_ids.view().len() == 12u64
     step_n(mut multi, 2u32, 41u32, .None)
     let snap = pe_plugin.PluginState.snapshot(multi)
     let rt = FluidsState.default()
@@ -570,7 +577,7 @@ test "configurable_detail_pool_four_detailed_regions_and_coarse_downsampling" {
     cfg.validate()?
     let cust_st = FluidsState.from_project(empty_project(), cfg, 11u32)?
     assert cust_st.detail_bricks() == 1024u32 && cust_st.detail_particles() == 262_144u32
-    let row79 = match cust_st.gpu_detail { .Some(p) => p.spec[0u64][79u64], .None => [0.0f32; 4] }
+    let row79 = match cust_st.gpu_detail.view() { .Some(p) => p.spec[0u64][79u64], .None => [0.0f32; 4] }
     assert row79[0u64] == 1024.0f32 && row79[1u64] == 262_144.0f32 && row79[2u64] == 1280.0f32 && row79[3u64] == 64.0f32
 
     // 4 simultaneous detailed 3D GPU regions + 4096 bricks
@@ -594,7 +601,7 @@ test "configurable_detail_pool_four_detailed_regions_and_coarse_downsampling" {
     let four_st = FluidsState.from_project(empty_project(), four_cfg, 77u32)?
     step_n(mut four_st, 2u32, 41u32, .None)
     assert four_st.has_detail_active && four_st.detail_bricks() == 4096u32
-    if four_st.gpu_detail is .Some(pk) {
+    if four_st.gpu_detail.view() is .Some(pk) {
         assert pk.spec.len() == 4u64 && pk.ground.len() == 4u64
         for s in 0u64..4u64 {
             assert pk.spec[s][0u64][0u64] == (s + 1u64).to_f32()
@@ -612,12 +619,12 @@ test "configurable_detail_pool_four_detailed_regions_and_coarse_downsampling" {
     let cs = FluidsState.from_project(empty_project(), FluidsConfig.default(), 91u32)?
     assert j_bool(run_cmd(mut cs, "create",
         "{\"region\":1,\"solver\":5,\"mode\":3,\"size\":[8,8,8],\"resolution\":[16,16,16],\"particles\":1024,\"maxSubsteps\":2,\"center\":[0,4,0]}", .None), "accepted")
-    assert cs.gpu_flow[0u64].rows[3u64] == [16.0f32, 16.0f32, 16.0f32, 1024.0f32]
-    assert cs.gpu_flow[0u64].rows.len() == 16u64 + 2u64 * 4096u64 + 2u64 * 1024u64
+    assert cs.gpu_flow.view()[0u64].rows[3u64] == [16.0f32, 16.0f32, 16.0f32, 1024.0f32]
+    assert cs.gpu_flow.view()[0u64].rows.len() == 16u64 + 2u64 * 4096u64 + 2u64 * 1024u64
 
     assert j_bool(run_cmd(mut cs, "create",
         "{\"region\":2,\"solver\":2,\"mode\":3,\"size\":[16,16,16],\"resolution\":[32,32,32],\"maxSubsteps\":2,\"center\":[20,8,0]}", .None), "accepted")
-    let sh2 = cs.gpu_flow[1u64].rows[3u64]
+    let sh2 = cs.gpu_flow.view()[1u64].rows[3u64]
     let gcells2 = sh2[0u64] * sh2[1u64] * sh2[2u64]
     assert gcells2 <= GPU_CELLS.to_f32() && gcells2 > 320.0f32
 }
@@ -1349,9 +1356,6 @@ test "W7-F1 regression: fluids 2-MRT pipelines, clamped copy_scene, zero-alloc p
     step_n(mut gas_a, 8u32, 19u32, .None)
     step_n(mut gas_b, 8u32, 19u32, .None)
     assert pe_plugin.PluginState.snapshot(gas_a) == pe_plugin.PluginState.snapshot(gas_b)
-    // Verify Work scratch arrays were allocated once and persisted on gas_a.work
-    assert gas_a.work.gas_cx.len() >= gas_a.regions[0u64].domain.cells
-    assert gas_a.work.gas_scale.len() >= gas_a.regions[0u64].domain.cells
 
     // 2. TerrainView.of_world skips world.Terrain deep-clone for Void and Flat terrains
     let flat_t = world.Terrain.default()

@@ -49,25 +49,6 @@ pub struct CacheFrame {
     pub heaps: Vec<CacheHeapEntry>
 }
 
-pub fn CacheFrame.duplicate(f: CacheFrame) -> CacheFrame {
-    let moved = Vec.with_capacity<PartMotionEntry>(f.moved.len())
-    for i in 0u64..f.moved.len() { moved.push(f.moved[i]) }
-    let crumbling = Vec.with_capacity<CacheCrumbleEntry>(f.crumbling.len())
-    for i in 0u64..f.crumbling.len() { crumbling.push(f.crumbling[i]) }
-    let gone = Vec.with_capacity<u32>(f.gone.len())
-    for i in 0u64..f.gone.len() { gone.push(f.gone[i]) }
-    let heaps = Vec.with_capacity<CacheHeapEntry>(f.heaps.len())
-    for i in 0u64..f.heaps.len() { heaps.push(f.heaps[i]) }
-    CacheFrame {
-        tick: f.tick
-        broken: f.broken
-        moved: move moved
-        crumbling: move crumbling
-        gone: move gone
-        heaps: move heaps
-    }
-}
-
 pub struct CacheTrack {
     pub version: u8
     pub parts: u32
@@ -75,21 +56,6 @@ pub struct CacheTrack {
     pub length: u32
     pub frames: Vec<CacheFrame>
     pub events: Vec<CacheEvent>
-}
-
-pub fn CacheTrack.duplicate(tr: CacheTrack) -> CacheTrack {
-    let frames = Vec.with_capacity<CacheFrame>(tr.frames.len())
-    for i in 0u64..tr.frames.len() { frames.push(tr.frames[i].duplicate()) }
-    let events = Vec.with_capacity<CacheEvent>(tr.events.len())
-    for i in 0u64..tr.events.len() { events.push(tr.events[i]) }
-    CacheTrack {
-        version: tr.version
-        parts: tr.parts
-        mounds: tr.mounds
-        length: tr.length
-        frames: move frames
-        events: move events
-    }
 }
 
 priv fn motion_finite(m: Motion) -> bool {
@@ -282,17 +248,6 @@ pub struct CacheRecorder {
     pub track: CacheTrack
 }
 
-pub fn CacheRecorder.duplicate(r: CacheRecorder) -> CacheRecorder {
-    CacheRecorder {
-        name: r.name.clone()
-        start_tick: r.start_tick
-        last_log_seq: r.last_log_seq
-        last_version: r.last_version
-        was_moving: r.was_moving
-        track: r.track.duplicate()
-    }
-}
-
 pub struct CachePlayback {
     pub name: str
     pub prev_tick_f: f32
@@ -303,20 +258,6 @@ pub struct CachePlayback {
     pub emit_events: bool
     pub last_emitted: Option<u32>
     pub version: u32
-}
-
-pub fn CachePlayback.duplicate(p: CachePlayback) -> CachePlayback {
-    CachePlayback {
-        name: p.name.clone()
-        prev_tick_f: p.prev_tick_f
-        tick_f: p.tick_f
-        rate: p.rate
-        looping: p.looping
-        paused: p.paused
-        emit_events: p.emit_events
-        last_emitted: p.last_emitted
-        version: p.version
-    }
 }
 
 // ============================================================================
@@ -385,7 +326,8 @@ pub fn Wrecks.cache_play<B: WreckBodies>(
         return .Err("cache '$name' does not match pieces of '$target'")
     }
     let max_t = (if tr.length > 0u32 { tr.length - 1u32 } else { 0u32 }).to_f32()
-    if w.live.remove(target) is .Some(wk) {
+    if w.live.remove(target) is .Some(taken) {
+        let wk = taken.view()
         let gone = Vec.new<str>()
         for gi in 0u64..wk.groups.len() {
             let b = wk.groups[gi].body(target)
@@ -447,11 +389,11 @@ pub fn Wrecks.cache_stop<B: WreckBodies, P: WreckStands>(
 }
 
 pub fn Wrecks.cache_track_cloned(w: Wrecks, name: str) -> Option<CacheTrack> {
-    if w.caches.get_view(name) is .Some(tr) { return .Some(tr.duplicate()) }
+    if w.caches.get_view(name) is .Some(tr) { return .Some(tr.to_owned()) }
     let rkeys = w.recorders.keys_cloned()
     for i in 0u64..rkeys.len() {
         if w.recorders.get_view(rkeys[i]) is .Some(rec) && rec.name == name {
-            return .Some(rec.track.duplicate())
+            return .Some(rec.track.clone())
         }
     }
     .None
@@ -500,8 +442,8 @@ pub fn Wrecks.tick_caches<P: WreckStands, G: WreckLand>(mut w: Wrecks, models: W
             rvals[i].last_version = cur_ver
             rvals[i].was_moving = moving
             let base = WreckStands.stand(stands, target) ?? Motion.still()
-            for ri in 0u64..w.log.rows.len() {
-                let row = w.log.rows[ri]
+            for ri in 0u64..w.log.rows.view().len() {
+                let row = w.log.rows.view()[ri]
                 if row.sequence > rvals[i].last_log_seq && row.target == target {
                     let lpt = base.back(row.point)
                     let ldir = base.turn().conjugate().mul_vec3(pe_math.Vec3.from_array(row.dir).as_dvec3()).as_vec3().to_array()
@@ -599,7 +541,7 @@ pub fn Wrecks.tick_caches<P: WreckStands, G: WreckLand>(mut w: Wrecks, models: W
         w.playbacks = pe_codec.SortedMap.from_sorted(move pkeys, move pvals)
         for i in 0u64..replay.len() {
             w.log.add(replay[i])
-            if w.clock.used() && !w.clock.standard { w.log.playback.push((w.log.sequence, tick.saturating_add(w.clock.skipped))) }
+            if w.clock.used() && !w.clock.standard { w.log.birth(w.log.sequence, tick.saturating_add(w.clock.skipped)) }
         }
     }
 }
@@ -858,7 +800,6 @@ priv fn wreck_from_json(v: std.json.Value) -> Wreck fails { DestructionError } {
         rest_age: move rest_age
         cause: jget_u32(v, "cause") ?? 0u32
         changing: false
-        edit_epoch: 0u64
         solid_gen: 0u64
     }
     out.refresh_changing()
@@ -913,7 +854,7 @@ priv fn log_from_json(v: std.json.Value) -> BreakLog fails { DestructionError } 
             playback.push((seq, tick))
         }
     }
-    BreakLog { rows: move rows, sequence: jget_u32(v, "sequence") ?? 0u32, playback: move playback }
+    BreakLog { rows: std.Cow.new(move rows), sequence: jget_u32(v, "sequence") ?? 0u32, playback: std.Cow.new(move playback) }
 }
 
 priv fn field_from_json(v: std.json.Value) -> WreckField fails { DestructionError } {
@@ -1425,7 +1366,7 @@ pub fn wreck_query<P: WreckStands>(
     }
     if method == "breaks" {
         let after = arg_u32(args, "after")
-        let oldest = if w.log.rows.len() > 0u64 { w.log.rows[0u64].sequence } else { w.log.sequence + 1u32 }
+        let oldest = if w.log.rows.view().len() > 0u64 { w.log.rows.view()[0u64].sequence } else { w.log.sequence + 1u32 }
         let seqs = Vec.new<std.json.Value>()
         let ticks = Vec.new<std.json.Value>()
         let targets = Vec.new<std.json.Value>()
@@ -1437,9 +1378,9 @@ pub fn wreck_query<P: WreckStands>(
         let causes = Vec.new<std.json.Value>()
         let mats = Vec.new<std.json.Value>()
         let through = if w.log.sequence < after { w.log.sequence } else { after }
-        for i in 0u64..w.log.rows.len() {
+        for i in 0u64..w.log.rows.view().len() {
             if seqs.len() >= WRECK_BREAKS_PAGE { break }
-            let r = w.log.rows[i]
+            let r = w.log.rows.view()[i]
             if r.sequence <= after { continue }
             through = r.sequence
             seqs.push(ju32(r.sequence))
@@ -1600,8 +1541,8 @@ pub fn wreck_command<B: WreckBodies, P: WreckStands, G: WreckLand>(
         if changed && on {
             // Remote physics bodies belong to the shared solver. A standard
             // hold cannot leave them moving while their Wreck is stationary.
-            for i in 0u64..w.live.rows.len() {
-                let groups = w.live.rows[i].wreck.groups
+            for i in 0u64..w.live.len() {
+                let groups = w.live.at(i).groups
                 for j in 0u64..groups.len() {
                     if groups[j].solid { return .Ok(.Some(Reply.fail(BUSY).to_json())) }
                 }
@@ -1613,9 +1554,12 @@ pub fn wreck_command<B: WreckBodies, P: WreckStands, G: WreckLand>(
             w.clock.skipped = w.clock.skipped.saturating_add(duration)
             // In games that also use the independent playback option, move
             // those cues' world stamps forward by this standard hold too.
-            for i in 0u64..w.log.playback.len() {
-                let pair = w.log.playback[i]
-                w.log.playback[i] = (pair.0, pair.1.saturating_add(duration))
+            if !w.log.playback.view().is_empty() {
+                let births = w.log.playback.edit()
+                for i in 0u64..births[0u64].len() {
+                    let pair = births[0u64][i]
+                    births[0u64][i] = (pair.0, pair.1.saturating_add(duration))
+                }
             }
             w.clock.since = .None
         }
@@ -1625,16 +1569,18 @@ pub fn wreck_command<B: WreckBodies, P: WreckStands, G: WreckLand>(
     if method == "pauseWrecks" {
         let .Some(paused) = jget_bool(args, "paused") else { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
         if paused && (w.clock.standard || !w.clock.used()) && !w.playbacks.is_empty() {
-            let previous = std.mem.replace(mut w.log.playback, Vec.new<(u32, u32)>())
+            let previous = w.log.playback.get()
+            let births = Vec.with_capacity<(u32, u32)>(previous.len())
             let cursor = 0u64
-            for row in w.log.rows {
+            for row in w.log.rows.view() {
                 while cursor < previous.len() && previous[cursor].0 < row.sequence { cursor += 1u64 }
                 if cursor < previous.len() && previous[cursor].0 == row.sequence {
-                    w.log.playback.push(previous[cursor])
+                    births.push(previous[cursor])
                 } else if w.playbacks.contains(row.target) {
-                    w.log.playback.push((row.sequence, row.tick.saturating_add(w.clock.skipped)))
+                    births.push((row.sequence, row.tick.saturating_add(w.clock.skipped)))
                 }
             }
+            w.log.playback.set(move births)
         }
         let changed = w.clock.set(now, paused)
         return .Ok(.Some(Reply.ok(if changed { 1u32 } else { 0u32 }, w.clock.effective(now)).to_json()))

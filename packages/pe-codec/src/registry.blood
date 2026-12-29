@@ -1,0 +1,66 @@
+namespace pe_codec
+
+/// Things by name that live once and are never copied, such as the running games of a service. Their
+/// names are in the order of their bytes. Unlike a `SortedMap` it holds what has no copy, and a thing
+/// is changed where it lies.
+pub struct Registry<V> {
+    priv keys: Vec<str>
+    /// The things in the order of their names. One is changed in place: `r.vals[i]`. Only `insert` and `remove`
+    /// change how many there are.
+    pub vals: Vec<V>
+}
+
+pub fn Registry.new<V>() -> Registry<V> { Registry { keys: Vec.new<str>(), vals: Vec.new<V>() } }
+
+@inline pub fn Registry.len<V>(r: Registry<V>) -> u64 { r.keys.len() }
+@inline pub fn Registry.is_empty<V>(r: Registry<V>) -> bool { r.keys.is_empty() }
+pub fn Registry.keys_cloned<V>(r: Registry<V>) -> Vec<str> { r.keys.clone() }
+pub fn Registry.key_at<V>(r: Registry<V>, idx: u64) -> Option<view str> { r.keys.get_view(idx) }
+/// The thing at a place below `len`
+pub fn Registry.val<V>(r: Registry<V>, idx: u64) -> view V { r.vals[idx] }
+pub fn Registry.val_at_view<V>(r: Registry<V>, idx: u64) -> Option<view V> { r.vals.get_view(idx) }
+
+pub fn Registry.index_of<V>(r: Registry<V>, key: str) -> Option<u64> {
+    let (found, idx) = sorted_find(r.keys.view_of(), key)
+    if found { .Some(idx) } else { .None }
+}
+
+pub fn Registry.contains<V>(r: Registry<V>, key: str) -> bool { r.index_of(key) is .Some(_) }
+
+pub fn Registry.get_view<V>(r: Registry<V>, key: str) -> Option<view V> {
+    let (found, idx) = sorted_find(r.keys.view_of(), key)
+    if found { r.vals.get_view(idx) } else { .None }
+}
+
+/// Puts a thing under its name, and answers with the one that had it.
+pub fn Registry.insert<V>(mut r: Registry<V>, move key: str, move value: V) -> Option<V> {
+    let (found, idx) = sorted_find(r.keys.view_of(), key)
+    // `idx` is at most the length, so both inserts have their place.
+    r.vals.insert(idx, move value) catch { NotFound => {} }
+    if found { return r.vals.try_remove(idx + 1u64) }
+    r.keys.insert(idx, move key) catch { NotFound => {} }
+    .None
+}
+
+pub fn Registry.remove<V>(mut r: Registry<V>, key: str) -> Option<V> {
+    let (found, idx) = sorted_find(r.keys.view_of(), key)
+    if !found { return .None }
+    let _ = r.keys.try_remove(idx)
+    r.vals.try_remove(idx)
+}
+
+test "registry: things that have no copy keep the order of their names" {
+    let one: fn(u32) -> u32 = |n: u32| -> u32 { n + 1u32 }
+    let two: fn(u32) -> u32 = |n: u32| -> u32 { n + 2u32 }
+    let three: fn(u32) -> u32 = |n: u32| -> u32 { n + 3u32 }
+    let ten: fn(u32) -> u32 = |n: u32| -> u32 { n * 10u32 }
+    let r = Registry.new<fn(u32) -> u32>()
+    assert r.is_empty() && r.insert("b", two) is .None
+    assert r.insert("a", one) is .None && r.insert("c", three) is .None
+    assert r.keys_cloned() == ["a", "b", "c"] && r.index_of("c") == .Some(2u64) && r.contains("b") && !r.contains("d")
+    r.vals[1u64] = ten
+    let third = r.vals[2u64]
+    assert third(5u32) == 8u32 && r.len() == 3u64
+    assert r.remove("b") is .Some(times) && times(4u32) == 40u32
+    assert r.remove("b") is .None && r.len() == 2u64 && r.key_at(1u64) == .Some("c")
+}

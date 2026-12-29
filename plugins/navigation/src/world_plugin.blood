@@ -3,7 +3,7 @@
 ///
 /// - Real navmesh baking & incremental dynamic repair (`pe_walk.MeshKeeper`) directly on `world.Terrain`
 ///   (flat, hills, island, valley, brushes, heightfield, water) and `world.Physics` (zero full body copy)
-/// - Live sibling `PluginServices` (`walkable`, `floor`, `has_profile`, `travel`, `without_tables`/`take_tables`)
+/// - Live sibling `PluginServices` (`walkable`, `floor`, `has_profile`, `travel`)
 /// - Plugin water coupling (`others.water(...)`) and optional `"ocean"` dependency ordering
 /// - Script queries (`walkable`, `floor`, `snap`, `route`, `check`, `inspect`, `regions`, `status`, `agent`)
 ///   and commands (`navigate`, `stop`, `clear`, `repair`)
@@ -14,8 +14,8 @@ namespace pe_navigation
 pub struct SimState {
     pub nav: NavPluginState
     pub walk_config: Option<pe_walk.WalkConfig>
-    /// Baked & incrementally repaired 3D walking mesh. Kept out of tick copies via
-    /// `without_tables`/`take_tables` and not serialized into `PENV` bytes.
+    /// Baked & incrementally repaired 3D walking mesh. Its parts are shared between the copies of a
+    /// state, and it is not serialized into `PENV` bytes.
     pub keeper: Option<pe_walk.MeshKeeper>
     /// Live navigation followers driven by script `navigate` commands.
     pub agents: pe_walk.NavAgents
@@ -86,7 +86,7 @@ priv fn can_share_opening(project: world.Project, physics: world.Physics) -> boo
     for e in project.scene.entities {
         let .Some(body) = e.body else { continue }
         let .Some(index) = physics.find_body_present(e.id) else { return false }
-        if physics.entries[index].pose.enabled != body.enabled { return false }
+        if physics.entries[index].view().pose.enabled != body.enabled { return false }
         count += 1u64
     }
     count == physics.len()
@@ -137,39 +137,6 @@ pub fn start_on<O: world.PluginServices>(
     }
 }
 
-/// Only a private linked step can borrow its owner's previous keeper.
-pub fn SimState.begin_shadow_step(mut state: SimState) {
-    if state.keeper.take() is .Some(k) {
-        k.begin_shadow_step()
-        state.keeper = .Some(move k)
-    }
-}
-
-/// Carried only by an uncommitted row that omitted its keeper.
-pub struct KeeperVersion {
-    revision: str
-    epoch: u32
-    jobs: u32
-    columns: u64
-}
-
-pub fn SimState.unchanged_keeper(state: SimState) -> Option<KeeperVersion> {
-    let .Some(k) = state.keeper else { return .None }
-    if !k.unchanged_since_step() { return .None }
-    .Some(KeeperVersion {
-        revision: k.mesh().revision.clone(), epoch: k.repair.epoch
-        jobs: k.repair.jobs, columns: k.repair.columns_rebuilt
-    })
-}
-
-/// Check before any live SDK or pose tables change hands.
-pub fn KeeperVersion.matches(expected: KeeperVersion, previous: Option<world.WalkView>) -> bool {
-    let .Some(walk) = previous else { return false }
-    let k: view pe_walk.MeshKeeper = walk.keeper
-    !k.repair.busy() && k.repair.epoch == expected.epoch && k.repair.jobs == expected.jobs &&
-        k.repair.columns_rebuilt == expected.columns && k.mesh().revision == expected.revision
-}
-
 pub fn SimState.opening_mesh(state: SimState, project: world.Project, terrain: world.Terrain, water_y: f32, physics: world.Physics) -> Option<world.WalkGround> {
     if !state.baked_live || state.water_y != water_y || !can_share_opening(project, physics) { return .None }
     let .Some(k) = state.keeper else { return .None }
@@ -178,16 +145,6 @@ pub fn SimState.opening_mesh(state: SimState, project: world.Project, terrain: w
 
 priv fn nav_refused(e: pe_walk.NavError) -> pe_plugin.PluginError {
     .ValidationFailed { reason: e.message.clone() }
-}
-
-priv fn clone_goals(src: pe_codec.SortedMap<pe_walk.Goal>) -> pe_codec.SortedMap<pe_walk.Goal> {
-    let out = pe_codec.SortedMap.with_capacity<pe_walk.Goal>(src.len())
-    for i in 0u64..src.len() {
-        if src.key_at(i) is .Some(k) && src.val_at_view(i) is .Some(g) {
-            let _ = out.insert(k.to_owned(), g.clone_goal())
-        }
-    }
-    out
 }
 
 /// The gameplay query and movement batch debit the same per-tick budget.
@@ -231,7 +188,7 @@ priv fn run_scene_route<O: world.PluginServices>(
     k.step(game.terrain, game.physics, water, tick) catch { e => fail nav_refused(e) }
     if k.repair.epoch != prior {
         let grid = WalkabilityGrid.from_mesh(k.mesh(), game.terrain, game.physics, state.profile_name) catch { e => fail nav_refused(e) }
-        state.nav.grid = .Some(move grid)
+        state.nav.grid = .Some(std.Cow.new(move grid))
         state.nav.mesh_revision = .Some(k.mesh().revision.clone())
     }
     state.agents.queries += 1u64
@@ -365,39 +322,6 @@ impl world.PluginServices for SimState {
             .None => false
         }
     }
-
-    fn without_tables(s: SimState) -> Option<SimState> {
-        .Some(SimState {
-            nav: s.nav.clone_without_tables()
-            walk_config: .None
-            keeper: .None
-            agents: s.agents.clone()
-            goals: clone_goals(s.goals)
-            blocker_refs: Vec.new<Option<world.BodyRef>>()
-            world_terrain: .None
-            profile_name: s.profile_name.clone()
-            water_y: s.water_y
-            baked_live: s.baked_live
-        })
-    }
-
-    fn take_tables(mut s: SimState, mut from: SimState) {
-        // Tick staging borrows immutable static tables and the active mesh in O(1)
-        // with zero per-tick allocations; checkpoints retain their own full copies.
-        if s.keeper is .None { std.mem.swap(mut s.keeper, mut from.keeper) }
-        if s.nav.grid is .None { std.mem.swap(mut s.nav.grid, mut from.nav.grid) }
-        if s.nav.solids.is_empty() && !from.nav.solids.is_empty() {
-            std.mem.swap(mut s.nav.solids, mut from.nav.solids)
-        }
-        if s.nav.blocker_ids.is_empty() && !from.nav.blocker_ids.is_empty() {
-            std.mem.swap(mut s.nav.blocker_ids, mut from.nav.blocker_ids)
-        }
-        if s.walk_config is .None { std.mem.swap(mut s.walk_config, mut from.walk_config) }
-        if s.world_terrain is .None { std.mem.swap(mut s.world_terrain, mut from.world_terrain) }
-        if s.blocker_refs.is_empty() && !from.blocker_refs.is_empty() {
-            std.mem.swap(mut s.blocker_refs, mut from.blocker_refs)
-        }
-    }
 }
 
 priv fn parse_json_args(text: str) -> std.json.Value fails { pe_plugin.PluginError } {
@@ -522,10 +446,10 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         _p: Sim<O>, mut state: SimState, terrain: world.Terrain, physics: world.Physics, _poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
         state.world_terrain = .Some(terrain.clone_terrain())
-        state.nav.terrain = world_terrain_to_nav(terrain)
+        state.nav.terrain = std.Cow.new(world_terrain_to_nav(terrain))
         state.blocker_refs.clear()
-        for i in 0u64..state.nav.blocker_ids.len() {
-            state.blocker_refs.push(physics.body_ref(state.nav.blocker_ids[i]))
+        for i in 0u64..state.nav.blocker_ids.view().len() {
+            state.blocker_refs.push(physics.body_ref(state.nav.blocker_ids.view()[i]))
         }
         // Re-sync live blockers directly from live `world.Physics` via `BodyRef` handles (zero copy).
         state.nav.sync_world_blockers(physics, state.blocker_refs.view_of())
@@ -547,7 +471,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             let field: world.WalkWater<O> = world.WalkWater { services: others, water_y: state.water_y, supplied: world.PluginServices.has_water(others) }
             let mesh = pe_walk.NavMesh.bake_with_water(config, terrain, state.water_y, physics, field) catch { e => fail nav_refused(e) }
             let grid = WalkabilityGrid.from_mesh(mesh, terrain, physics, state.profile_name) catch { e => fail nav_refused(e) }
-            state.nav.grid = .Some(move grid)
+            state.nav.grid = .Some(std.Cow.new(move grid))
             state.nav.mesh_revision = .Some(mesh.revision.clone())
             state.keeper = .Some(pe_walk.MeshKeeper.new(move mesh))
         }
@@ -575,7 +499,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
                 let grid = WalkabilityGrid.from_mesh(k.mesh(), terrain, physics, state.profile_name) catch {
                     e => { state.keeper = .Some(move k); fail nav_refused(e) }
                 }
-                state.nav.grid = .Some(move grid)
+                state.nav.grid = .Some(std.Cow.new(move grid))
                 state.nav.mesh_revision = .Some(k.mesh().revision.clone())
             }
             // Drive active script `navigate` goals on the repaired mesh via `WalkRow` batch!

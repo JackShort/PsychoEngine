@@ -178,9 +178,9 @@ pub struct VirtualList {
     pub selection_anchor: Option<u64>
 
     /// Per-row heights (`len == N`, up to 100,000+ rows).
-    pub row_heights: Vec<f32>
+    pub row_heights: std.Cow<Vec<f32>>
     /// Prefix sums of cumulative Y offsets (`len == N + 1`, `prefix_offsets[0] == 0.0`).
-    pub prefix_offsets: Vec<f64>
+    pub prefix_offsets: std.Cow<Vec<f64>>
     /// Lowest index requiring prefix recomputation (`std.u64.MAX` when clean).
     pub dirty_from: u64
 
@@ -218,8 +218,8 @@ pub fn VirtualList.new(id: str, viewport_height: f32, default_row_height: f32) -
         selection_mode: .Multi
         focused_index: .None
         selection_anchor: .None
-        row_heights: Vec.new<f32>()
-        prefix_offsets: move pref
+        row_heights: std.Cow.new(Vec.new<f32>())
+        prefix_offsets: std.Cow.new(move pref)
         dirty_from: std.u64.MAX
         section_headers: Vec.new<u64>()
         section_ids: Vec.new<u32>()
@@ -234,52 +234,10 @@ pub fn VirtualList.new(id: str, viewport_height: f32, default_row_height: f32) -
     }
 }
 
-/// Structural deep clone of `VirtualList` (zero JSON, zero snapshot).
-pub fn VirtualList.clone_list(l: VirtualList) -> VirtualList {
-    let rh = Vec.with_capacity<f32>(l.row_heights.len())
-    for i in 0u64..l.row_heights.len() { rh.push(l.row_heights[i]) }
-    let po = Vec.with_capacity<f64>(l.prefix_offsets.len())
-    for i in 0u64..l.prefix_offsets.len() { po.push(l.prefix_offsets[i]) }
-    let sh = Vec.with_capacity<u64>(l.section_headers.len())
-    for i in 0u64..l.section_headers.len() { sh.push(l.section_headers[i]) }
-    let si = Vec.with_capacity<u32>(l.section_ids.len())
-    for i in 0u64..l.section_ids.len() { si.push(l.section_ids[i]) }
-    let sb = Vec.with_capacity<u64>(l.selected_bits.len())
-    for i in 0u64..l.selected_bits.len() { sb.push(l.selected_bits[i]) }
-    let vc = Vec.with_capacity<VisibleRow>(l.visible_cache.len())
-    for i in 0u64..l.visible_cache.len() { vc.push(l.visible_cache[i]) }
-    VirtualList {
-        id: l.id.clone()
-        viewport_height: l.viewport_height
-        item_gap: l.item_gap
-        overscan: l.overscan
-        default_row_height: l.default_row_height
-        scroll_y: l.scroll_y
-        target_scroll_y: l.target_scroll_y
-        smooth_active: l.smooth_active
-        smooth_stiffness: l.smooth_stiffness
-        sticky_headers_enabled: l.sticky_headers_enabled
-        skip_headers_on_focus: l.skip_headers_on_focus
-        selection_mode: l.selection_mode
-        focused_index: l.focused_index
-        selection_anchor: l.selection_anchor
-        row_heights: move rh
-        prefix_offsets: move po
-        dirty_from: l.dirty_from
-        section_headers: move sh
-        section_ids: move si
-        selected_bits: move sb
-        selected_count: l.selected_count
-        visible_cache: move vc
-        sticky_header: l.sticky_header
-        last_stats: l.last_stats
-    }
-}
-
 @deterministic
 @inline
 pub fn VirtualList.row_count(l: VirtualList) -> u64 {
-    l.row_heights.len()
+    l.row_heights.view().len()
 }
 
 /// Bulk-populates `count` uniform-height rows (e.g. 100,000 rows in < 1 ms).
@@ -287,15 +245,16 @@ pub fn VirtualList.row_count(l: VirtualList) -> u64 {
 pub fn VirtualList.set_uniform_rows(mut l: VirtualList, count: u64, row_height: f32) {
     let h = pe_math.f32_max(row_height, 1.0f32)
     l.default_row_height = h
-    l.row_heights = Vec.filled<f32>(count, h)
-    l.prefix_offsets = Vec.with_capacity<f64>(count + 1u64)
+    l.row_heights = std.Cow.new(Vec.filled<f32>(count, h))
+    let offsets = Vec.with_capacity<f64>(count + 1u64)
     let stride = h.to_f64() + l.item_gap.to_f64()
-    l.prefix_offsets.push(0.0)
+    offsets.push(0.0)
     let acc = 0.0
     for _ in 0u64..count {
         acc += stride
-        l.prefix_offsets.push(acc)
+        offsets.push(acc)
     }
+    l.prefix_offsets = std.Cow.new(move offsets)
     l.dirty_from = std.u64.MAX
     l.section_headers.clear()
     l.section_ids.clear()
@@ -310,17 +269,19 @@ pub fn VirtualList.set_uniform_rows(mut l: VirtualList, count: u64, row_height: 
 @deterministic
 pub fn VirtualList.set_variable_rows(mut l: VirtualList, heights: [f32]) {
     let n = heights.len()
-    l.row_heights = Vec.with_capacity<f32>(n)
-    l.prefix_offsets = Vec.with_capacity<f64>(n + 1u64)
-    l.prefix_offsets.push(0.0)
+    let rows = Vec.with_capacity<f32>(n)
+    let offsets = Vec.with_capacity<f64>(n + 1u64)
+    offsets.push(0.0)
     let gap = l.item_gap.to_f64()
     let acc = 0.0
     for i in 0u64..n {
         let h = pe_math.f32_max(heights[i], 1.0f32)
-        l.row_heights.push(h)
+        rows.push(h)
         acc += h.to_f64() + gap
-        l.prefix_offsets.push(acc)
+        offsets.push(acc)
     }
+    l.row_heights = std.Cow.new(move rows)
+    l.prefix_offsets = std.Cow.new(move offsets)
     l.dirty_from = std.u64.MAX
     l.section_headers.clear()
     l.section_ids.clear()
@@ -334,12 +295,15 @@ pub fn VirtualList.set_variable_rows(mut l: VirtualList, heights: [f32]) {
 /// Appends one row with height `h` in O(1) amortized time without marking earlier rows dirty.
 @deterministic
 pub fn VirtualList.push_row(mut l: VirtualList, height: f32) -> u64 {
-    let idx = l.row_heights.len()
+    let idx = l.row_heights.view().len()
     let h = pe_math.f32_max(height, 1.0f32)
-    l.row_heights.push(h)
-    if l.dirty_from == std.u64.MAX && l.prefix_offsets.len() == idx + 1u64 {
-        let prev = l.prefix_offsets[idx]
-        l.prefix_offsets.push(prev + h.to_f64() + l.item_gap.to_f64())
+    let rows = l.row_heights.edit()
+    rows[0u64].push(h)
+    if l.dirty_from == std.u64.MAX && l.prefix_offsets.view().len() == idx + 1u64 {
+        let prev = l.prefix_offsets.view()[idx]
+        let next = prev + h.to_f64() + l.item_gap.to_f64()
+        let offsets = l.prefix_offsets.edit()
+        offsets[0u64].push(next)
     } else {
         if idx < l.dirty_from { l.dirty_from = idx }
     }
@@ -349,34 +313,36 @@ pub fn VirtualList.push_row(mut l: VirtualList, height: f32) -> u64 {
 /// Updates a single row's height lazily; prefix sums only rebuild from the minimum dirty index.
 @deterministic
 pub fn VirtualList.set_row_height(mut l: VirtualList, row_idx: u64, height: f32) {
-    if row_idx >= l.row_heights.len() { return }
+    if row_idx >= l.row_heights.view().len() { return }
     let h = pe_math.f32_max(height, 1.0f32)
-    if l.row_heights[row_idx] == h { return }
-    l.row_heights[row_idx] = h
+    if l.row_heights.view()[row_idx] == h { return }
+    let rows = l.row_heights.edit()
+    rows[0u64][row_idx] = h
     if row_idx < l.dirty_from { l.dirty_from = row_idx }
 }
 
 /// Ensures `prefix_offsets` is clean. O(1) immediate no-op on the clean scroll hot path.
 @deterministic
 pub fn VirtualList.ensure_prefix(mut l: VirtualList) {
-    let n = l.row_heights.len()
-    if l.dirty_from == std.u64.MAX && l.prefix_offsets.len() == n + 1u64 { return }
-    let start = if l.dirty_from < n && l.prefix_offsets.len() > l.dirty_from {
+    let n = l.row_heights.view().len()
+    if l.dirty_from == std.u64.MAX && l.prefix_offsets.view().len() == n + 1u64 { return }
+    let start = if l.dirty_from < n && l.prefix_offsets.view().len() > l.dirty_from {
         l.dirty_from
     } else {
-        l.prefix_offsets.clear()
-        l.prefix_offsets.push(0.0)
+        l.prefix_offsets = std.Cow.new(Vec.filled<f64>(1u64, 0.0))
         0u64
     }
     let gap = l.item_gap.to_f64()
-    let acc = l.prefix_offsets[start]
+    let rows: view Vec<f32> = l.row_heights.view()
+    let table = l.prefix_offsets.edit()
+    let acc = table[0u64][start]
     for i in start..n {
-        acc += l.row_heights[i].to_f64() + gap
+        acc += rows[i].to_f64() + gap
         let next_pos = i + 1u64
-        if next_pos < l.prefix_offsets.len() {
-            l.prefix_offsets[next_pos] = acc
+        if next_pos < table[0u64].len() {
+            table[0u64][next_pos] = acc
         } else {
-            l.prefix_offsets.push(acc)
+            table[0u64].push(acc)
         }
     }
     l.dirty_from = std.u64.MAX
@@ -385,9 +351,9 @@ pub fn VirtualList.ensure_prefix(mut l: VirtualList) {
 @deterministic
 pub fn VirtualList.content_height(mut l: VirtualList) -> f64 {
     l.ensure_prefix()
-    let n = l.row_heights.len()
+    let n = l.row_heights.view().len()
     if n == 0u64 { return 0.0 }
-    let raw = l.prefix_offsets[n] - l.item_gap.to_f64()
+    let raw = l.prefix_offsets.view()[n] - l.item_gap.to_f64()
     if raw > 0.0 { raw } else { 0.0 }
 }
 
@@ -408,16 +374,16 @@ pub fn VirtualList.clamp_scroll(mut l: VirtualList) {
 /// Exact O(log N) binary-search mapping from content offset `y` to row index `0..N-1`.
 @deterministic
 pub fn VirtualList.row_at_offset(l: VirtualList, y: f64) -> u64 {
-    let n = l.row_heights.len()
+    let n = l.row_heights.view().len()
     if n == 0u64 { return 0u64 }
     if y <= 0.0 { return 0u64 }
-    if y >= l.prefix_offsets[n] { return n - 1u64 }
+    if y >= l.prefix_offsets.view()[n] { return n - 1u64 }
     // Find largest `lo` such that `prefix_offsets[lo] <= y < prefix_offsets[lo + 1]`.
     let lo: u64 = 0u64
     let hi: u64 = n
     while lo + 1u64 < hi {
         let mid = lo + ((hi - lo) >> 1u64)
-        if l.prefix_offsets[mid] <= y {
+        if l.prefix_offsets.view()[mid] <= y {
             lo = mid
         } else {
             hi = mid
@@ -429,8 +395,8 @@ pub fn VirtualList.row_at_offset(l: VirtualList, y: f64) -> u64 {
 @deterministic
 pub fn VirtualList.row_offset(mut l: VirtualList, row_idx: u64) -> f64 {
     l.ensure_prefix()
-    if row_idx >= l.row_heights.len() { return l.content_height() }
-    l.prefix_offsets[row_idx]
+    if row_idx >= l.row_heights.view().len() { return l.content_height() }
+    l.prefix_offsets.view()[row_idx]
 }
 
 // ============================================================================
@@ -440,7 +406,7 @@ pub fn VirtualList.row_offset(mut l: VirtualList, row_idx: u64) -> f64 {
 /// Marks `row_idx` as a sticky section header (maintains sorted header index array).
 @deterministic
 pub fn VirtualList.mark_section_header(mut l: VirtualList, row_idx: u64, section_id: u32) {
-    if row_idx >= l.row_heights.len() { return }
+    if row_idx >= l.row_heights.view().len() { return }
     let n = l.section_headers.len()
     if n == 0u64 || row_idx > l.section_headers[n - 1u64] {
         l.section_headers.push(row_idx)
@@ -500,7 +466,7 @@ pub fn VirtualList.clear_selection(mut l: VirtualList) {
 
 @deterministic
 pub fn VirtualList.select_single(mut l: VirtualList, row_idx: u64) {
-    if l.selection_mode == .None || row_idx >= l.row_heights.len() { return }
+    if l.selection_mode == .None || row_idx >= l.row_heights.view().len() { return }
     l.clear_selection()
     l.selected_count = bitset_set(mut l.selected_bits, l.selected_count, row_idx, true)
     l.selection_anchor = .Some(row_idx)
@@ -508,7 +474,7 @@ pub fn VirtualList.select_single(mut l: VirtualList, row_idx: u64) {
 
 @deterministic
 pub fn VirtualList.toggle_select(mut l: VirtualList, row_idx: u64) {
-    if l.selection_mode == .None || row_idx >= l.row_heights.len() { return }
+    if l.selection_mode == .None || row_idx >= l.row_heights.view().len() { return }
     if l.selection_mode == .Single {
         if l.is_selected(row_idx) {
             l.clear_selection()
@@ -524,7 +490,7 @@ pub fn VirtualList.toggle_select(mut l: VirtualList, row_idx: u64) {
 
 @deterministic
 pub fn VirtualList.select_range(mut l: VirtualList, a_in: u64, b_in: u64, replace_existing: bool) {
-    let n = l.row_heights.len()
+    let n = l.row_heights.view().len()
     if l.selection_mode == .None || n == 0u64 { return }
     let a = if a_in >= n { n - 1u64 } else { a_in }
     let b = if b_in >= n { n - 1u64 } else { b_in }
@@ -548,11 +514,11 @@ pub fn VirtualList.select_range(mut l: VirtualList, a_in: u64, b_in: u64, replac
 @deterministic
 priv fn VirtualList.compute_scroll_target(mut l: VirtualList, row_idx: u64, align: ScrollAlign) -> f64 {
     l.ensure_prefix()
-    let n = l.row_heights.len()
+    let n = l.row_heights.view().len()
     if n == 0u64 { return 0.0 }
     let idx = if row_idx >= n { n - 1u64 } else { row_idx }
-    let top = l.prefix_offsets[idx]
-    let h = l.row_heights[idx].to_f64()
+    let top = l.prefix_offsets.view()[idx]
+    let h = l.row_heights.view()[idx].to_f64()
     let bottom = top + h
     let vp = l.viewport_height.to_f64()
     let raw = match align {
@@ -616,7 +582,7 @@ pub fn VirtualList.step_scroll(mut l: VirtualList, dt_sec: f32) -> bool {
 
 @deterministic
 priv fn VirtualList.find_focusable(l: VirtualList, start_idx: u64, forward: bool) -> Option<u64> {
-    let n = l.row_heights.len()
+    let n = l.row_heights.view().len()
     if n == 0u64 { return .None }
     let cur = if start_idx >= n { n - 1u64 } else { start_idx }
     if !l.skip_headers_on_focus { return .Some(cur) }
@@ -640,7 +606,7 @@ priv fn VirtualList.find_focusable(l: VirtualList, start_idx: u64, forward: bool
 /// Handles keyboard/gamepad focus & selection navigation and keeps focus smoothly scrolled into view.
 @deterministic
 pub fn VirtualList.navigate(mut l: VirtualList, action: NavAction) -> Option<u64> {
-    let n = l.row_heights.len()
+    let n = l.row_heights.view().len()
     if n == 0u64 { return .None }
     let cur = match l.focused_index {
         .Some(i) => if i < n { i } else { n - 1u64 }
@@ -719,7 +685,7 @@ pub fn VirtualList.materialize_visible(mut l: VirtualList) -> u64 {
     l.visible_cache.clear()
     l.sticky_header = .None
 
-    let n = l.row_heights.len()
+    let n = l.row_heights.view().len()
     if n == 0u64 {
         l.last_stats = VirtualWindowStats {
             total_rows: 0u64, first_visible: 0u64, last_visible: 0u64,
@@ -728,7 +694,7 @@ pub fn VirtualList.materialize_visible(mut l: VirtualList) -> u64 {
         return 0u64
     }
 
-    let content_h = l.prefix_offsets[n] - l.item_gap.to_f64()
+    let content_h = l.prefix_offsets.view()[n] - l.item_gap.to_f64()
     let ch = if content_h > 0.0 { content_h } else { 0.0 }
     let vp_h = l.viewport_height.to_f64()
     let max_s = if ch > vp_h { ch - vp_h } else { 0.0 }
@@ -767,7 +733,7 @@ pub fn VirtualList.materialize_visible(mut l: VirtualList) -> u64 {
                 cur_sec = l.section_ids[hdr_cursor]
             }
         }
-        let y_off = l.prefix_offsets[r]
+        let y_off = l.prefix_offsets.view()[r]
         let flags: u32 = 0u32
         if focused_has && r == focused_row { flags = flags | ROW_FLAG_FOCUSED }
         if bitset_get(l.selected_bits.view_of(), r) { flags = flags | ROW_FLAG_SELECTED }
@@ -777,7 +743,7 @@ pub fn VirtualList.materialize_visible(mut l: VirtualList) -> u64 {
             row_index: r
             y_offset: y_off
             viewport_y: (y_off - scroll).to_f32()
-            height: l.row_heights[r]
+            height: l.row_heights.view()[r]
             flags
             section_id: cur_sec
         })
@@ -787,13 +753,13 @@ pub fn VirtualList.materialize_visible(mut l: VirtualList) -> u64 {
     if l.sticky_headers_enabled && has_headers {
         if find_header_le(l.section_headers.view_of(), first_vis) is .Some(hi) {
             let hdr_row = l.section_headers[hi]
-            let hdr_y = l.prefix_offsets[hdr_row]
-            let hdr_h = l.row_heights[hdr_row]
+            let hdr_y = l.prefix_offsets.view()[hdr_row]
+            let hdr_h = l.row_heights.view()[hdr_row]
             if scroll > hdr_y {
                 let sticky_vp_y = 0.0f32
                 if hi + 1u64 < l.section_headers.len() {
                     let next_hdr_row = l.section_headers[hi + 1u64]
-                    let next_vp_y = (l.prefix_offsets[next_hdr_row] - scroll).to_f32()
+                    let next_vp_y = (l.prefix_offsets.view()[next_hdr_row] - scroll).to_f32()
                     if next_vp_y < hdr_h {
                         sticky_vp_y = next_vp_y - hdr_h
                     }

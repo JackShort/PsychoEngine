@@ -31,7 +31,6 @@ pub fn Booking.default() -> Booking {
 }
 
 pub struct Member {
-    pub entity_id: str
     pub actor_key: u32
     /// `0` = none/observer, `2` = Kinematic, `3` = Dynamic.
     pub body_kind: u32
@@ -98,7 +97,6 @@ pub struct Member {
 
 pub fn Member.default() -> Member {
     Member {
-        entity_id: ""
         actor_key: 0u32, body_kind: 0u32, owner: 0u32, partner: 0u32, monitor: 0u32
         generation: 0u32, group: 0u32, slot: 0u32, role: 0u32, tags: 0u32
         priority: 0.0f32, radius: 0.0f32, half: 0.0f32
@@ -113,44 +111,6 @@ pub fn Member.default() -> Member {
         tier: 0u32, enabled: 0u32, sample: 0u32, age: 0u32
         booking: Booking.default()
         motion_out: [0.0f32; 4], pose_out: [0.0f32; 4], social_out: [0.0f32; 4]
-    }
-}
-
-pub fn Member.duplicate_without_id(m: Member) -> Member {
-    Member {
-        entity_id: ""
-        actor_key: m.actor_key, body_kind: m.body_kind, owner: m.owner, partner: m.partner
-        monitor: m.monitor, generation: m.generation, group: m.group, slot: m.slot
-        role: m.role, tags: m.tags, priority: m.priority, radius: m.radius, half: m.half
-        pos: m.pos, velocity: m.velocity, accepted: m.accepted, facing: m.facing
-        phase: m.phase, old: m.old, status: m.status, since: m.since, tick: m.tick
-        target: m.target, wish: m.wish, request: m.request, correction: m.correction
-        error: m.error, remaining: m.remaining, progress: m.progress, last_remaining: m.last_remaining
-        stall: m.stall, reversals: m.reversals, reversed: m.reversed, seen: m.seen, hit: m.hit
-        near: m.near, lost: m.lost, conflicts: m.conflicts, field: m.field, cell: m.cell
-        next: m.next, order: m.order, crossed: m.crossed, lane: m.lane, ahead: m.ahead
-        columns: m.columns, personal: m.personal, goal: m.goal, tier: m.tier
-        enabled: m.enabled, sample: m.sample, age: m.age, booking: m.booking
-        motion_out: m.motion_out, pose_out: m.pose_out, social_out: m.social_out
-    }
-}
-
-pub fn Member.duplicate(m: Member) -> Member {
-    Member {
-        entity_id: m.entity_id.clone()
-        actor_key: m.actor_key, body_kind: m.body_kind, owner: m.owner, partner: m.partner
-        monitor: m.monitor, generation: m.generation, group: m.group, slot: m.slot
-        role: m.role, tags: m.tags, priority: m.priority, radius: m.radius, half: m.half
-        pos: m.pos, velocity: m.velocity, accepted: m.accepted, facing: m.facing
-        phase: m.phase, old: m.old, status: m.status, since: m.since, tick: m.tick
-        target: m.target, wish: m.wish, request: m.request, correction: m.correction
-        error: m.error, remaining: m.remaining, progress: m.progress, last_remaining: m.last_remaining
-        stall: m.stall, reversals: m.reversals, reversed: m.reversed, seen: m.seen, hit: m.hit
-        near: m.near, lost: m.lost, conflicts: m.conflicts, field: m.field, cell: m.cell
-        next: m.next, order: m.order, crossed: m.crossed, lane: m.lane, ahead: m.ahead
-        columns: m.columns, personal: m.personal, goal: m.goal, tier: m.tier
-        enabled: m.enabled, sample: m.sample, age: m.age, booking: m.booking
-        motion_out: m.motion_out, pose_out: m.pose_out, social_out: m.social_out
     }
 }
 
@@ -316,19 +276,23 @@ pub struct CrowdsState {
     // --- Authoritative state (serialized in canonical PECR v1 snapshot) ---
     pub tick: u32
     pub world_seed: u32
-    pub config: CrowdsConfig
+    pub config: std.Cow<CrowdsConfig>
+    /// `config` as it stands in a saved state
+    pub config_text: std.Cow<str>
     pub max_members: u64
     pub max_groups: u64
     pub max_points: u64
     pub sequence: u32
     pub token: u32
-    pub ids: Vec<u32>
+    pub ids: std.Cow<Vec<u32>>
     pub reports: Vec<ContactReport>
     pub members: Vec<Member>
+    /// The entity of each row of `members`. The copies of a state share them.
+    pub names: std.Cow<Vec<str>>
     pub groups: Vec<Group>
     pub offsets: Vec<Offset>
     pub points: Vec<InteractionPoint>
-    pub obstacles: Vec<ObstacleReg>
+    pub obstacles: std.Cow<Vec<ObstacleReg>>
     pub planner: Planner
     pub district: District
     pub events: Vec<CrowdEvent>
@@ -338,17 +302,12 @@ pub struct CrowdsState {
 
     // --- Derived deterministic caches (rebuilt on init/tick/restore) ---
     pub grid: SpatialGrid
-    pub gpu_figures: Vec<[f32; 4]>
-    pub gpu_district: Vec<[f32; 4]>
-    pub gpu_draw_rows: Vec<u32>
+    pub gpu_figures: std.Cow<Vec<[f32; 4]>>
+    pub gpu_district: std.Cow<Vec<[f32; 4]>>
+    pub gpu_draw_rows: std.Cow<Vec<u32>>
     pub gpu_generation: u64
 
-    // --- O(1) per-tick table handoff & lazy-storage flags ---
-    pub tables_omitted: bool = false
-    pub entity_ids_omitted: bool = false
-    pub gpu_omitted: bool = false
-    pub grid_omitted: bool = false
-    pub grid_dirty: bool = false
+    /// Whether any member walks by itself or only watches. Neither changes while a game runs.
     pub has_kinematic: bool = false
     pub has_observer: bool = false
     pub snapshot_min_groups: u64 = 1u64
@@ -388,6 +347,8 @@ pub fn CrowdsState.from_project(
 
     let members = Vec.with_capacity<Member>(1u64)
     members.push(Member.default())
+    let names = Vec.with_capacity<str>(1u64)
+    names.push("")
     let max_group_used: u64 = 0u64
     for i in 0u64..config.groups.len() {
         max_group_used = u64_max(max_group_used, config.groups[i].group.to_u64())
@@ -405,7 +366,7 @@ pub fn CrowdsState.from_project(
             let comp = parse_member_component(raw)?
             comp.validate_for_budgets(max_members, max_groups)?
             let id = comp.id.to_u64()
-            while members.len() <= id { members.push(Member.default()) }
+            while members.len() <= id { members.push(Member.default()); names.push("") }
             if members[id].actor_key != 0u32 {
                 fail crowds_err("duplicate crowds.Member id ${id}")
             }
@@ -417,7 +378,7 @@ pub fn CrowdsState.from_project(
 
             if comp.owner == 2u32 {
                 let m = Member.default()
-                m.entity_id = entity.id.clone()
+                names[id] = entity.id.clone()
                 m.actor_key = actor_key
                 m.body_kind = 0u32
                 m.owner = 2u32
@@ -454,7 +415,7 @@ pub fn CrowdsState.from_project(
                     _ => fail crowds_err("entity ${entity.id} crowds.Member Body shape must be sphere or capsule")
                 }
                 let m = Member.default()
-                m.entity_id = entity.id.clone()
+                names[id] = entity.id.clone()
                 m.actor_key = actor_key
                 m.body_kind = body_kind
                 m.owner = comp.owner
@@ -605,27 +566,29 @@ pub fn CrowdsState.from_project(
     let st = CrowdsState {
         tick: 0u32
         world_seed: seed
-        config: move config
+        config_text: std.Cow.new(config.to_serde_json_str())
+        config: std.Cow.new(move config)
         max_members
         max_groups
         max_points
         sequence: 0u32
         token: 0u32
-        ids: move ids
+        ids: std.Cow.new(move ids)
         reports: if has_kinematic { Vec.filled<ContactReport>(member_table_len, ContactReport.default()) } else { Vec.new<ContactReport>() }
         members: move members
+        names: std.Cow.new(move names)
         groups: move groups
         offsets: Vec.new<Offset>()
         points: Vec.new<InteractionPoint>()
-        obstacles: move obstacles
+        obstacles: std.Cow.new(move obstacles)
         planner: move planner
         district: move district
         events: Vec.new<CrowdEvent>()
         anchor: CrowdsWorldAnchor.zero()
         grid: SpatialGrid.with_capacity(grid_cap)
-        gpu_figures: move gpu_figures
-        gpu_district: Vec.new<[f32; 4]>()
-        gpu_draw_rows: Vec.new<u32>()
+        gpu_figures: std.Cow.new(move gpu_figures)
+        gpu_district: std.Cow.new(Vec.new<[f32; 4]>())
+        gpu_draw_rows: std.Cow.new(Vec.new<u32>())
         gpu_generation: 0u64
         has_kinematic
         has_observer
@@ -685,8 +648,8 @@ pub fn CrowdsState.recensus(mut s: CrowdsState) {
         s.groups[gi].count = 0u32
         s.groups[gi].largest = 0.0f32
     }
-    for idx in 0u64..s.ids.len() {
-        let m = s.members[s.ids[idx].to_u64()]
+    for idx in 0u64..s.ids.view().len() {
+        let m = s.members[s.ids.view()[idx].to_u64()]
         if m.enabled == 0u32 || m.group == 0u32 { continue }
         let gi = m.group.to_u64()
         s.groups[gi].count = s.groups[gi].count + 1u32
@@ -719,7 +682,9 @@ pub fn CrowdsState.check_member_active(s: CrowdsState, id: u64, generation: u32)
 
 @deterministic
 pub fn CrowdsState.rebuild_gpu_district(mut s: CrowdsState) {
-    s.district.build_gpu_packets(mut s.gpu_district, mut s.gpu_draw_rows)
+    let packets = s.gpu_district.edit()
+    let rows = s.gpu_draw_rows.edit()
+    s.district.build_gpu_packets(mut packets[0u64], mut rows[0u64])
 }
 
 @inline
@@ -782,8 +747,8 @@ priv fn CrowdsState.sync_anchor(mut s: CrowdsState) {
     }
     s.anchor.figure_places.clear()
     let fi: u64 = 1u64
-    while fi < s.gpu_figures.len() {
-        let f = s.gpu_figures[fi]
+    while fi < s.gpu_figures.view().len() {
+        let f = s.gpu_figures.view()[fi]
         s.anchor.figure_places.push(v3_to_wp([f[0u64], f[1u64], f[2u64]]))
         fi += 4u64
     }
@@ -791,9 +756,10 @@ priv fn CrowdsState.sync_anchor(mut s: CrowdsState) {
 
 /// Compiler-checked floating-origin shift (`@world_coord` `std.WorldCoord.shift_frame`),
 /// moving every world-space position in members, groups, interaction points, flow nodes,
-/// pedestrian districts, and packed GPU figures by `delta` metres.
+/// pedestrian districts, and packed GPU figures by `delta` metres. Groups that nobody has used yet have no
+/// place, so there and back again leaves the state as it was.
 pub fn CrowdsState.shift(mut s: CrowdsState, delta: [f32; 3]) {
-    if s.snapshot_min_groups > 0u64 { s.ensure_group(s.snapshot_min_groups - 1u64) }
+    if delta == [0.0f32, 0.0f32, 0.0f32] { return }
     s.sync_anchor()
     // `std.WorldPos.shift` subtracts delta, so pass `-delta` to add `delta`.
     let neg_delta = std.WorldPos.new(-delta[0u64].to_f64(), -delta[1u64].to_f64(), -delta[2u64].to_f64())
@@ -856,9 +822,10 @@ pub fn CrowdsState.shift(mut s: CrowdsState, delta: [f32; 3]) {
     }
     let fi: u64 = 1u64
     let fp_idx: u64 = 0u64
-    while fi < s.gpu_figures.len() && fp_idx < s.anchor.figure_places.len() {
+    let figures = s.gpu_figures.edit()
+    while fi < figures[0u64].len() && fp_idx < s.anchor.figure_places.len() {
         let p = wp_to_v3(s.anchor.figure_places[fp_idx])
-        s.gpu_figures[fi] = [p[0u64], p[1u64], p[2u64], s.gpu_figures[fi][3u64]]
+        figures[0u64][fi] = [p[0u64], p[1u64], p[2u64], figures[0u64][fi][3u64]]
         fi += 4u64
         fp_idx += 1u64
     }
@@ -868,7 +835,7 @@ pub fn CrowdsState.shift(mut s: CrowdsState, delta: [f32; 3]) {
 
 @inline
 pub fn CrowdsState.figure_count(s: CrowdsState) -> u32 {
-    if s.gpu_figures.is_empty() { 0u32 } else { s.gpu_figures[0u64][0u64].to_u32() }
+    if s.gpu_figures.view().is_empty() { 0u32 } else { s.gpu_figures.view()[0u64][0u64].to_u32() }
 }
 
 @inline
@@ -927,18 +894,14 @@ priv fn r_var_u32(mut r: BinReader, data: [u8]) -> u32 fails { CrowdsError } {
     }
 }
 
-pub fn crowds_snapshot_bytes_ext(
-    s: CrowdsState,
-    cfg: CrowdsConfig,
-    cfg_json: str,
-    ids: [u32],
-    obstacles: [ObstacleReg],
-    member_eids: [str],
-    pad_legacy: bool,
-) -> Vec<u8> {
-    let compact_v2 = !pad_legacy
-    let cfg_str = if !cfg_json.is_empty() { cfg_json } else { cfg.to_serde_json_str() }
-    let cfg_bytes: [u8] = cfg_str
+/// The first layout has rows of a fixed size. The second leaves out what a member doesn't use.
+priv fn CrowdsState.write_snapshot(s: CrowdsState, compact_v2: bool) -> Vec<u8> {
+    let pad_legacy = !compact_v2
+    let ids: view Vec<u32> = s.ids.view()
+    let names: view Vec<str> = s.names.view()
+    let obstacles: view Vec<ObstacleReg> = s.obstacles.view()
+    let cfg_text: view str = s.config_text.view()
+    let cfg_bytes: [u8] = cfg_text
     let pop_count: u32 = 0u32
     for i in 1u64..s.members.len() {
         if s.members[i].actor_key != 0u32 { pop_count += 1u32 }
@@ -988,7 +951,7 @@ pub fn crowds_snapshot_bytes_ext(
         for i in 1u64..s.members.len() {
             if s.members[i].actor_key == 0u32 { continue }
             if small_ids { w.u16(i.to_u16()) } else { w.u32(i.to_u32()) }
-            let eid = if s.entity_ids_omitted && i < member_eids.len() { member_eids[i] } else { s.members[i].entity_id }
+            let eid = names[i]
             let gi = s.members[i].group.to_u64()
 
             let has_rep = has_reports && i < s.reports.len() && {
@@ -1165,8 +1128,7 @@ pub fn crowds_snapshot_bytes_ext(
             if s.members[i].actor_key == 0u32 { continue }
             w.u32(i.to_u32())
             let m = s.members[i]
-            let eid = if s.entity_ids_omitted && i < member_eids.len() { member_eids[i] } else { m.entity_id }
-            w.string(eid)
+            w.string(names[i])
             w.u32_4(m.actor_key, m.body_kind, m.owner, m.partner)
             w.u32_4(m.monitor, m.generation, m.group, m.slot)
             w.u32_2([m.role, m.tags])
@@ -1427,10 +1389,11 @@ pub fn crowds_snapshot_bytes_ext(
     BinWriter.into_vec(move w)
 }
 
-pub fn crowds_snapshot_bytes(s: CrowdsState) -> Vec<u8> {
-    let empty_eids = Vec.new<str>()
-    crowds_snapshot_bytes_ext(s, s.config, "", s.ids.view_of(), s.obstacles.view_of(), empty_eids.view_of(), true)
-}
+/// The saved state in the first layout
+pub fn crowds_snapshot_bytes(s: CrowdsState) -> Vec<u8> { s.write_snapshot(false) }
+
+/// The saved state in the second, smaller layout. [[crowds_restore_bytes]] reads both.
+pub fn crowds_snapshot_compact(s: CrowdsState) -> Vec<u8> { s.write_snapshot(true) }
 
 pub fn crowds_restore_bytes(mut s: CrowdsState, data: [u8]) fails { CrowdsError } {
     let r = BinReader.new()
@@ -1482,6 +1445,7 @@ pub fn crowds_restore_bytes(mut s: CrowdsState, data: [u8]) fails { CrowdsError 
 
     let members = Vec.with_capacity<Member>(members_len)
     for _ in 0u64..members_len { members.push(Member.default()) }
+    let names = Vec.filled<str>(members_len, "")
     let reports = Vec.filled<ContactReport>(members_len, ContactReport.default())
     let pop_len = r.u32(data)?.to_u64()
     if pop_len >= members_len {
@@ -1500,7 +1464,7 @@ pub fn crowds_restore_bytes(mut s: CrowdsState, data: [u8]) fails { CrowdsError 
             let flags = r.u16(data)?
             let m = Member.default()
             let elen_b = r.u8(data)?
-            m.entity_id = if elen_b < 255u8 {
+            names[idx] = if elen_b < 255u8 {
                 let s0 = r.take_check(data, elen_b.to_u64())?
                 std.text.from_utf8_lossy(data[s0..(s0 + elen_b.to_u64())])
             } else {
@@ -1622,7 +1586,7 @@ pub fn crowds_restore_bytes(mut s: CrowdsState, data: [u8]) fails { CrowdsError 
                 fail crowds_err("out-of-range member slot in PECR snapshot")
             }
             let m = Member.default()
-            m.entity_id = r.string(data)?
+            names[idx] = r.string(data)?
             m.actor_key = r.u32(data)?; m.body_kind = r.u32(data)?; m.owner = r.u32(data)?
             m.partner = r.u32(data)?; m.monitor = r.u32(data)?; m.generation = r.u32(data)?
             m.group = r.u32(data)?; m.slot = r.u32(data)?; m.role = r.u32(data)?; m.tags = r.u32(data)?
@@ -1919,291 +1883,29 @@ pub fn crowds_restore_bytes(mut s: CrowdsState, data: [u8]) fails { CrowdsError 
     }
     s.tick = tick
     s.world_seed = world_seed
-    s.config = move config
+    s.config_text = std.Cow.new(config.to_serde_json_str())
+    s.config = std.Cow.new(move config)
     s.max_members = max_members
     s.max_groups = max_groups
     s.max_points = max_points
     s.sequence = sequence
     s.token = token
-    s.ids = move ids
+    s.ids = std.Cow.new(move ids)
     s.reports = move reports
     s.members = move members
+    s.names = std.Cow.new(move names)
     s.snapshot_min_groups = groups.len()
     s.groups = move groups
     s.offsets = move offsets
     s.points = move points
-    s.obstacles = move obstacles
+    s.obstacles = std.Cow.new(move obstacles)
     s.planner = move planner
     s.district = move district
     s.events = move events
     s.grid = SpatialGrid.with_capacity(if members_len > 1u64 { members_len - 1u64 } else { 1u64 })
-    s.tables_omitted = false
-    s.entity_ids_omitted = false
-    s.gpu_omitted = false
-    s.grid_omitted = false
-    s.grid_dirty = false
     s.has_kinematic = has_kin
     s.has_observer = has_obs
     steer_rebuild_derived(mut s)
-}
-
-/// Direct structural clone of `CrowdsState` (zero PECR snapshot/restore, zero JSON encode/parse).
-pub fn CrowdsState.clone_state(s: CrowdsState) -> CrowdsState {
-    let ids = if s.tables_omitted || s.ids.is_empty() {
-        Vec.new<u32>()
-    } else {
-        let v = Vec.with_capacity<u32>(s.ids.len()); v.append_copy(s.ids); v
-    }
-    let reports = if s.reports.is_empty() {
-        Vec.new<ContactReport>()
-    } else {
-        let v = Vec.with_capacity<ContactReport>(s.reports.len()); v.append_copy(s.reports); v
-    }
-    let members = Vec.with_capacity<Member>(s.members.len())
-    if s.entity_ids_omitted {
-        for i in 0u64..s.members.len() { members.push(s.members[i].duplicate_without_id()) }
-    } else {
-        for i in 0u64..s.members.len() { members.push(s.members[i].duplicate()) }
-    }
-    let groups = Vec.with_capacity<Group>(s.groups.len()); groups.append_copy(s.groups)
-    let offsets = if s.offsets.is_empty() {
-        Vec.new<Offset>()
-    } else {
-        let v = Vec.with_capacity<Offset>(s.offsets.len()); v.append_copy(s.offsets); v
-    }
-    let points = if s.points.is_empty() {
-        Vec.new<InteractionPoint>()
-    } else {
-        let pts = Vec.with_capacity<InteractionPoint>(s.points.len())
-        for i in 0u64..s.points.len() { pts.push(s.points[i].duplicate()) }
-        pts
-    }
-    let obstacles = if s.tables_omitted || s.obstacles.is_empty() {
-        Vec.new<ObstacleReg>()
-    } else {
-        let obs = Vec.with_capacity<ObstacleReg>(s.obstacles.len())
-        for i in 0u64..s.obstacles.len() { obs.push(s.obstacles[i].duplicate()) }
-        obs
-    }
-    let events = if s.events.is_empty() {
-        Vec.new<CrowdEvent>()
-    } else {
-        let v = Vec.with_capacity<CrowdEvent>(s.events.len()); v.append_copy(s.events); v
-    }
-    let gpu_figures = if s.gpu_omitted || s.gpu_figures.is_empty() {
-        Vec.new<[f32; 4]>()
-    } else {
-        let v = Vec.with_capacity<[f32; 4]>(s.gpu_figures.len()); v.append_copy(s.gpu_figures); v
-    }
-    let gpu_district = if s.gpu_omitted || s.gpu_district.is_empty() {
-        Vec.new<[f32; 4]>()
-    } else {
-        let v = Vec.with_capacity<[f32; 4]>(s.gpu_district.len()); v.append_copy(s.gpu_district); v
-    }
-    let gpu_draw_rows = if s.gpu_omitted || s.gpu_draw_rows.is_empty() {
-        Vec.new<u32>()
-    } else {
-        let v = Vec.with_capacity<u32>(s.gpu_draw_rows.len()); v.append_copy(s.gpu_draw_rows); v
-    }
-    CrowdsState {
-        tick: s.tick
-        world_seed: s.world_seed
-        config: if s.tables_omitted { CrowdsConfig.default() } else { s.config.duplicate() }
-        max_members: s.max_members
-        max_groups: s.max_groups
-        max_points: s.max_points
-        sequence: s.sequence
-        token: s.token
-        ids: move ids
-        reports: move reports
-        members: move members
-        groups: move groups
-        offsets: move offsets
-        points: move points
-        obstacles: move obstacles
-        planner: s.planner.clone_planner()
-        district: s.district.clone_district()
-        events: move events
-        anchor: CrowdsWorldAnchor.zero()
-        grid: if s.grid_omitted { SpatialGrid.empty() } else { s.grid.clone_grid() }
-        gpu_figures: move gpu_figures
-        gpu_district: move gpu_district
-        gpu_draw_rows: move gpu_draw_rows
-        gpu_generation: s.gpu_generation
-        tables_omitted: s.tables_omitted
-        entity_ids_omitted: s.entity_ids_omitted
-        gpu_omitted: s.gpu_omitted
-        grid_omitted: s.grid_omitted
-        grid_dirty: s.grid_dirty
-        has_kinematic: s.has_kinematic
-        has_observer: s.has_observer
-        snapshot_min_groups: s.snapshot_min_groups
-    }
-}
-
-/// Ultra-light per-tick copy for `SimState.without_tables`: omits immutable `config`, `ids`,
-/// `obstacles`, `members[i].entity_id` (all preserved in `CrowdsWorldTables` & O(1) swapped in
-/// `take_tables`), `grid`, and GPU buffers — zero per-member string allocations!
-pub fn CrowdsState.copy_for_step_world(s: CrowdsState) -> CrowdsState {
-    let reports = if s.reports.is_empty() {
-        Vec.new<ContactReport>()
-    } else {
-        let v = Vec.with_capacity<ContactReport>(s.reports.len()); v.append_copy(s.reports); v
-    }
-    let members = Vec.with_capacity<Member>(s.members.len())
-    for i in 0u64..s.members.len() { members.push(s.members[i].duplicate_without_id()) }
-    let groups = Vec.with_capacity<Group>(s.groups.len()); groups.append_copy(s.groups)
-    let offsets = if s.offsets.is_empty() {
-        Vec.new<Offset>()
-    } else {
-        let v = Vec.with_capacity<Offset>(s.offsets.len()); v.append_copy(s.offsets); v
-    }
-    let points = if s.points.is_empty() {
-        Vec.new<InteractionPoint>()
-    } else {
-        let pts = Vec.with_capacity<InteractionPoint>(s.points.len())
-        for i in 0u64..s.points.len() { pts.push(s.points[i].duplicate()) }
-        pts
-    }
-    let events = if s.events.is_empty() {
-        Vec.new<CrowdEvent>()
-    } else {
-        let v = Vec.with_capacity<CrowdEvent>(s.events.len()); v.append_copy(s.events); v
-    }
-    CrowdsState {
-        tick: s.tick
-        world_seed: s.world_seed
-        config: CrowdsConfig.default()
-        max_members: s.max_members
-        max_groups: s.max_groups
-        max_points: s.max_points
-        sequence: s.sequence
-        token: s.token
-        ids: Vec.new<u32>()
-        reports: move reports
-        members: move members
-        groups: move groups
-        offsets: move offsets
-        points: move points
-        obstacles: Vec.new<ObstacleReg>()
-        planner: s.planner.clone_planner()
-        district: s.district.clone_district()
-        events: move events
-        anchor: CrowdsWorldAnchor.zero()
-        grid: SpatialGrid.empty()
-        gpu_figures: Vec.new<[f32; 4]>()
-        gpu_district: Vec.new<[f32; 4]>()
-        gpu_draw_rows: Vec.new<u32>()
-        gpu_generation: s.gpu_generation
-        tables_omitted: true
-        entity_ids_omitted: true
-        gpu_omitted: true
-        grid_omitted: true
-        grid_dirty: false
-        has_kinematic: s.has_kinematic
-        has_observer: s.has_observer
-        snapshot_min_groups: s.snapshot_min_groups
-    }
-}
-
-/// Lightweight per-tick copy omitting derived `anchor`/GPU buffers and spatial `grid` so
-/// `receive_tables` transfers them in O(1) via `std.mem.swap` (while keeping `config`/`ids`/`obstacles`
-/// self-contained for standalone callers).
-pub fn CrowdsState.copy_for_step(s: CrowdsState) -> CrowdsState {
-    let ids = Vec.with_capacity<u32>(s.ids.len()); ids.append_copy(s.ids)
-    let reports = if s.reports.is_empty() {
-        Vec.new<ContactReport>()
-    } else {
-        let v = Vec.with_capacity<ContactReport>(s.reports.len()); v.append_copy(s.reports); v
-    }
-    let members = Vec.with_capacity<Member>(s.members.len())
-    for i in 0u64..s.members.len() { members.push(s.members[i].duplicate()) }
-    let groups = Vec.with_capacity<Group>(s.groups.len()); groups.append_copy(s.groups)
-    let offsets = if s.offsets.is_empty() {
-        Vec.new<Offset>()
-    } else {
-        let v = Vec.with_capacity<Offset>(s.offsets.len()); v.append_copy(s.offsets); v
-    }
-    let points = if s.points.is_empty() {
-        Vec.new<InteractionPoint>()
-    } else {
-        let pts = Vec.with_capacity<InteractionPoint>(s.points.len())
-        for i in 0u64..s.points.len() { pts.push(s.points[i].duplicate()) }
-        pts
-    }
-    let obstacles = Vec.with_capacity<ObstacleReg>(s.obstacles.len())
-    for i in 0u64..s.obstacles.len() { obstacles.push(s.obstacles[i].duplicate()) }
-    let events = if s.events.is_empty() {
-        Vec.new<CrowdEvent>()
-    } else {
-        let v = Vec.with_capacity<CrowdEvent>(s.events.len()); v.append_copy(s.events); v
-    }
-    CrowdsState {
-        tick: s.tick
-        world_seed: s.world_seed
-        config: s.config.duplicate()
-        max_members: s.max_members
-        max_groups: s.max_groups
-        max_points: s.max_points
-        sequence: s.sequence
-        token: s.token
-        ids: move ids
-        reports: move reports
-        members: move members
-        groups: move groups
-        offsets: move offsets
-        points: move points
-        obstacles: move obstacles
-        planner: s.planner.clone_planner()
-        district: s.district.clone_district()
-        events: move events
-        anchor: CrowdsWorldAnchor.zero()
-        grid: SpatialGrid.empty()
-        gpu_figures: Vec.new<[f32; 4]>()
-        gpu_district: Vec.new<[f32; 4]>()
-        gpu_draw_rows: Vec.new<u32>()
-        gpu_generation: s.gpu_generation
-        tables_omitted: false
-        entity_ids_omitted: false
-        gpu_omitted: true
-        grid_omitted: true
-        grid_dirty: false
-        has_kinematic: s.has_kinematic
-        has_observer: s.has_observer
-        snapshot_min_groups: s.snapshot_min_groups
-    }
-}
-
-/// Transfers immutable `config`/`ids`/`obstacles`, `grid`, and GPU buffers in O(1) via swap.
-/// On rollback or checkpoint rewind (tick/dirty/generation mismatch), rebuilds `grid` and/or GPU
-/// buffers cleanly without any snapshot/restore or JSON work.
-pub fn CrowdsState.receive_tables(mut dst: CrowdsState, mut src: CrowdsState) {
-    if dst.tables_omitted && !src.tables_omitted {
-        std.mem.swap(mut dst.config, mut src.config)
-        std.mem.swap(mut dst.ids, mut src.ids)
-        std.mem.swap(mut dst.obstacles, mut src.obstacles)
-        dst.tables_omitted = false
-        src.tables_omitted = true
-    }
-    if dst.grid_omitted && !src.grid_omitted {
-        std.mem.swap(mut dst.grid, mut src.grid)
-        dst.grid_omitted = false
-        src.grid_omitted = true
-        if dst.tick != src.tick || src.grid_dirty {
-            steer_rebuild_grid_only(mut dst)
-        }
-        dst.grid_dirty = false
-    }
-    if dst.gpu_omitted && !src.gpu_omitted {
-        std.mem.swap(mut dst.gpu_figures, mut src.gpu_figures)
-        std.mem.swap(mut dst.gpu_district, mut src.gpu_district)
-        std.mem.swap(mut dst.gpu_draw_rows, mut src.gpu_draw_rows)
-        dst.gpu_omitted = false
-        src.gpu_omitted = true
-        if dst.gpu_generation != src.gpu_generation {
-            steer_rebuild_gpu_only(mut dst)
-        }
-    }
 }
 
 /// Live committed `crowds.query` report matching `origin/main:plugins/crowds/src/author.rs::query_live` 1:1.
@@ -2232,8 +1934,8 @@ pub fn CrowdsState.query_live_json(s: CrowdsState, args: std.json.Value, tick: u
     }
     let o = JObj.new()
     o.put("tick", ju32(tick))
-    o.put("active", jbool(s.config.active))
-    o.put("members", ju64(s.ids.len()))
+    o.put("active", jbool(s.config.view().active))
+    o.put("members", ju64(s.ids.view().len()))
     o.put("figures", ju32(s.figure_count()))
     o.put("logical", ju32(s.district.n))
     o.put("ambient", ju32(s.district.ambient))
@@ -2478,7 +2180,7 @@ priv fn CrowdsState.handle_join_or_replace(
     physics: CrowdPhysicsWorld,
 ) -> Ack {
     if id == 0u64 || id >= s.members.len() { return ack_err(1u32, id.to_u32()) }
-    let prev = s.members[id].duplicate()
+    let prev = s.members[id]
     if replace {
         if prev.owner == 2u32 { return ack_err(1u32, id.to_u32()) }
         if prev.actor_key == 0u32 || prev.generation >= generation {
@@ -2493,8 +2195,8 @@ priv fn CrowdsState.handle_join_or_replace(
     if group != 0u32 {
         s.ensure_group(group.to_u64())
         let seats = Vec.new<u32>()
-        for idx in 0u64..s.ids.len() {
-            let i = s.ids[idx].to_u64()
+        for idx in 0u64..s.ids.view().len() {
+            let i = s.ids.view()[idx].to_u64()
             let m = s.members[i]
             if m.enabled != 0u32 && m.group == group && i != id && m.slot != 0u32 {
                 seats.push(m.slot)
@@ -2529,12 +2231,11 @@ priv fn CrowdsState.handle_join_or_replace(
     }
 
     if replace {
-        let .Some(pose) = physics.pose(prev.entity_id) else { return ack_err(1u32, id.to_u32()) }
+        let .Some(pose) = physics.pose(s.names.view()[id]) else { return ack_err(1u32, id.to_u32()) }
         if !pose.enabled { return ack_err(1u32, id.to_u32()) }
         service_release(mut s, id, 5u32)
         let f = forward(pose.rotation)
         let nm = Member.default()
-        nm.entity_id = prev.entity_id
         nm.actor_key = prev.actor_key
         nm.body_kind = prev.body_kind
         nm.owner = prev.owner
@@ -3063,9 +2764,9 @@ pub fn crowds_carry(
         dst.events = Vec.with_capacity<CrowdEvent>(src.events.len())
         for i in 0u64..src.events.len() { dst.events.push(src.events[i]) }
     }
-    for di in 0u64..dst.ids.len() {
-        let id = dst.ids[di].to_u64()
-        let eid = dst.members[id].entity_id
+    for di in 0u64..dst.ids.view().len() {
+        let id = dst.ids.view()[di].to_u64()
+        let eid = dst.names.view()[id].clone()
         let should_carry = carry_all
         if !should_carry {
             for ci in 0u64..carried_entities.len() {
@@ -3073,9 +2774,10 @@ pub fn crowds_carry(
             }
         }
         if !should_carry { continue }
-        for si in 0u64..src.ids.len() {
-            let old = src.members[src.ids[si].to_u64()]
-            if old.entity_id == eid {
+        for si in 0u64..src.ids.view().len() {
+            let from = src.ids.view()[si].to_u64()
+            if src.names.view()[from] == eid {
+                let old = src.members[from]
                 if old.group.to_u64() <= dst.max_groups {
                     dst.ensure_group(old.group.to_u64())
                     dst.members[id].group = old.group
@@ -3127,16 +2829,16 @@ impl pe_plugin.SimPlugin<CrowdsState> for CrowdsSimPlugin {
     }
 
     fn pre_physics(_p: Self, mut state: CrowdsState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
-        if !state.config.active { return }
+        if !state.config.view().active { return }
         // Advance district streams & planner cleanly even in standalone SimPlugin ticks without external physics.
         state.tick = ctx.tick
         state.district.advance(state.tick)
-        state.planner.advance(state.tick, state.members.view_of(), state.ids.view_of())
+        state.planner.advance(state.tick, state.members.view_of(), state.ids.view().view_of())
         state.rebuild_gpu_district()
     }
 
     fn post_physics(_p: Self, mut state: CrowdsState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
-        if !state.config.active { return }
+        if !state.config.view().active { return }
         state.tick = ctx.tick
         steer_rebuild_derived(mut state)
     }

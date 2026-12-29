@@ -555,85 +555,69 @@ pub fn Data.normalize_sizes(mut d: Data) {
     while d.render.uv.len() < rv { d.render.uv.push([0.0f32, 0.0f32]) }
 }
 
+/// The authored parts of a cloth that play leaves alone: meshes, bindings, clips and wardrobes.
+/// A tick shares them. Only switching a surface on or off writes here.
+pub struct ClothRest {
+    pub surface: Option<Surface> = .None
+    pub textile: Option<Textile> = .None
+    pub render: Option<Render> = .None
+    pub anchors: Option<Anchors> = .None
+    pub stitches: Option<Stitches> = .None
+    pub lower_surface: Option<Surface> = .None
+    pub lower_textile: Option<Textile> = .None
+    pub lower_render: Option<Render> = .None
+    pub lower_anchors: Option<Anchors> = .None
+    pub lower_stitches: Option<Stitches> = .None
+    pub scatter: Option<Scatter> = .None
+    pub playback: Option<Playback> = .None
+    pub edge_curves: Option<EdgeCurvesData> = .None
+    pub lower_edge_curves: Option<EdgeCurvesData> = .None
+    pub emblem: Option<[u32; 32]> = .None
+    pub clip_frame: Option<ClipFrameData> = .None
+    pub clip_motion: Option<ClipMotionData> = .None
+    pub garment: Option<GarmentComponent> = .None
+    pub wardrobe: Option<WardrobeComponent> = .None
+    pub garment_set: Option<GarmentSetComponent> = .None
+}
+
 /// All authored cloth components belonging to one scene entity.
 pub struct EntityClothRecords {
     pub fabric: Option<FabricComponent>
     pub reaction_accept: bool
     pub is_mini: bool
-    pub surface: Option<Surface>
-    pub textile: Option<Textile>
-    pub render: Option<Render>
-    pub anchors: Option<Anchors>
-    pub stitches: Option<Stitches>
-    pub lower_surface: Option<Surface>
-    pub lower_textile: Option<Textile>
-    pub lower_render: Option<Render>
-    pub lower_anchors: Option<Anchors>
-    pub lower_stitches: Option<Stitches>
-    pub scatter: Option<Scatter>
-    pub playback: Option<Playback>
     pub quality_range: Option<QualityRangeComponent>
-    pub edge_curves: Option<EdgeCurvesData>
-    pub lower_edge_curves: Option<EdgeCurvesData>
-    pub emblem: Option<[u32; 32]>
     pub support_start: Option<SupportStartComponent>
-    pub clip_frame: Option<ClipFrameData>
-    pub clip_motion: Option<ClipMotionData>
-    pub garment: Option<GarmentComponent>
-    pub wardrobe: Option<WardrobeComponent>
-    pub garment_set: Option<GarmentSetComponent>
+    pub rest: std.Cow<ClothRest>
 }
 
 pub fn EntityClothRecords.default() -> EntityClothRecords {
     EntityClothRecords {
-        fabric: .None, reaction_accept: false, is_mini: false,
-        surface: .None, textile: .None, render: .None, anchors: .None, stitches: .None,
-        lower_surface: .None, lower_textile: .None, lower_render: .None,
-        lower_anchors: .None, lower_stitches: .None,
-        scatter: .None, playback: .None, quality_range: .None,
-        edge_curves: .None, lower_edge_curves: .None, emblem: .None,
-        support_start: .None, clip_frame: .None, clip_motion: .None,
-        garment: .None, wardrobe: .None, garment_set: .None,
+        fabric: .None, reaction_accept: false, is_mini: false, quality_range: .None, support_start: .None,
+        rest: std.Cow.new(ClothRest {})
     }
 }
 
-pub fn EntityClothRecords.clone_rec(r: EntityClothRecords) -> EntityClothRecords {
-    EntityClothRecords {
-        fabric: match r.fabric { .Some(x) => .Some(x.clone_comp()), .None => .None },
-        reaction_accept: r.reaction_accept,
-        is_mini: r.is_mini,
-        surface: match r.surface { .Some(x) => .Some(x.clone_surf()), .None => .None },
-        textile: match r.textile { .Some(x) => .Some(x.clone_tex()), .None => .None },
-        render: match r.render { .Some(x) => .Some(x.clone_ren()), .None => .None },
-        anchors: match r.anchors { .Some(x) => .Some(x.clone_anc()), .None => .None },
-        stitches: match r.stitches { .Some(x) => .Some(x.clone_st()), .None => .None },
-        lower_surface: match r.lower_surface { .Some(x) => .Some(x.clone_surf()), .None => .None },
-        lower_textile: match r.lower_textile { .Some(x) => .Some(x.clone_tex()), .None => .None },
-        lower_render: match r.lower_render { .Some(x) => .Some(x.clone_ren()), .None => .None },
-        lower_anchors: match r.lower_anchors { .Some(x) => .Some(x.clone_anc()), .None => .None },
-        lower_stitches: match r.lower_stitches { .Some(x) => .Some(x.clone_st()), .None => .None },
-        scatter: match r.scatter { .Some(x) => .Some(x.clone_sc()), .None => .None },
-        playback: match r.playback { .Some(x) => .Some(x.clone_pb()), .None => .None },
-        quality_range: match r.quality_range { .Some(x) => .Some(x.clone_comp()), .None => .None },
-        edge_curves: match r.edge_curves { .Some(x) => .Some(x.clone_ec()), .None => .None },
-        lower_edge_curves: match r.lower_edge_curves { .Some(x) => .Some(x.clone_ec()), .None => .None },
-        emblem: r.emblem,
-        support_start: r.support_start,
-        clip_frame: match r.clip_frame { .Some(x) => .Some(x.clone_cf()), .None => .None },
-        clip_motion: match r.clip_motion { .Some(x) => .Some(x.clone_cm()), .None => .None },
-        garment: r.garment,
-        wardrobe: match r.wardrobe { .Some(x) => .Some(x.clone_comp()), .None => .None },
-        garment_set: match r.garment_set { .Some(x) => .Some(x.clone_comp()), .None => .None },
+/// Switches the cloth's own surface on or off. False when it has none.
+pub fn EntityClothRecords.set_active(mut r: EntityClothRecords, active: bool) -> bool {
+    let was = match r.rest.view().surface { .Some(sf) => sf.active, .None => return false }
+    if was != active {
+        let own = r.rest.edit()
+        if own[0u64].surface.take() is .Some(sf) {
+            sf.active = active
+            own[0u64].surface = .Some(move sf)
+        }
     }
+    true
 }
 
 @inline
 pub fn EntityClothRecords.has_indexed_surface(r: EntityClothRecords) -> bool {
-    r.surface.is_some()
+    r.rest.view().surface.is_some()
 }
 
 pub fn EntityClothRecords.from_entity(e: ClothEntityView) -> Option<EntityClothRecords> fails { ClothError } {
     let rec = EntityClothRecords.default()
+    let rest = ClothRest {}
     let any = false
     if e.read_cloth("Fabric") is .Some(raw) {
         let comp = FabricComponent.from_json(raw)?
@@ -647,61 +631,61 @@ pub fn EntityClothRecords.from_entity(e: ClothEntityView) -> Option<EntityClothR
     }
     if e.read_cloth("Surface") is .Some(raw) {
         let comp = SurfaceComponent.from_json(raw)?
-        rec.surface = .Some(Surface.from_component(comp))
+        rest.surface = .Some(Surface.from_component(comp))
         rec.is_mini = false
         any = true
     } else if e.read_cloth("MiniSurface") is .Some(raw) {
         let comp = SurfaceComponent.from_json(raw)?
-        rec.surface = .Some(Surface.from_component(comp))
+        rest.surface = .Some(Surface.from_component(comp))
         rec.is_mini = true
         any = true
     }
     let tex_raw: Option<std.json.Value> = match e.read_cloth("Textile") { .Some(v) => .Some(v), .None => e.read_cloth("MiniTextile") }
     if tex_raw is .Some(raw) {
-        rec.textile = .Some(Textile.from_component(TextileComponent.from_json(raw)?))
+        rest.textile = .Some(Textile.from_component(TextileComponent.from_json(raw)?))
         any = true
     }
     let ren_raw: Option<std.json.Value> = match e.read_cloth("Render") { .Some(v) => .Some(v), .None => e.read_cloth("MiniRender") }
     if ren_raw is .Some(raw) {
-        rec.render = .Some(Render.from_component(RenderComponent.from_json(raw)?))
+        rest.render = .Some(Render.from_component(RenderComponent.from_json(raw)?))
         any = true
     }
     let anc_raw: Option<std.json.Value> = match e.read_cloth("Anchors") { .Some(v) => .Some(v), .None => e.read_cloth("MiniAnchors") }
     if anc_raw is .Some(raw) {
-        rec.anchors = .Some(Anchors.from_component(AnchorsComponent.from_json(raw)?))
+        rest.anchors = .Some(Anchors.from_component(AnchorsComponent.from_json(raw)?))
         any = true
     }
     let st_raw: Option<std.json.Value> = match e.read_cloth("Stitches") { .Some(v) => .Some(v), .None => e.read_cloth("MiniStitches") }
     if st_raw is .Some(raw) {
-        rec.stitches = .Some(Stitches.from_component(StitchesComponent.from_json(raw)?))
+        rest.stitches = .Some(Stitches.from_component(StitchesComponent.from_json(raw)?))
         any = true
     }
     if e.read_cloth("LowerSurface") is .Some(raw) {
-        rec.lower_surface = .Some(Surface.from_component(SurfaceComponent.from_json(raw)?))
+        rest.lower_surface = .Some(Surface.from_component(SurfaceComponent.from_json(raw)?))
         any = true
     }
     if e.read_cloth("LowerTextile") is .Some(raw) {
-        rec.lower_textile = .Some(Textile.from_component(TextileComponent.from_json(raw)?))
+        rest.lower_textile = .Some(Textile.from_component(TextileComponent.from_json(raw)?))
         any = true
     }
     if e.read_cloth("LowerRender") is .Some(raw) {
-        rec.lower_render = .Some(Render.from_component(RenderComponent.from_json(raw)?))
+        rest.lower_render = .Some(Render.from_component(RenderComponent.from_json(raw)?))
         any = true
     }
     if e.read_cloth("LowerAnchors") is .Some(raw) {
-        rec.lower_anchors = .Some(Anchors.from_component(AnchorsComponent.from_json(raw)?))
+        rest.lower_anchors = .Some(Anchors.from_component(AnchorsComponent.from_json(raw)?))
         any = true
     }
     if e.read_cloth("LowerStitches") is .Some(raw) {
-        rec.lower_stitches = .Some(Stitches.from_component(StitchesComponent.from_json(raw)?))
+        rest.lower_stitches = .Some(Stitches.from_component(StitchesComponent.from_json(raw)?))
         any = true
     }
     if e.read_cloth("Scatter") is .Some(raw) {
-        rec.scatter = .Some(Scatter.from_component(ScatterComponent.from_json(raw)?))
+        rest.scatter = .Some(Scatter.from_component(ScatterComponent.from_json(raw)?))
         any = true
     }
     if e.read_cloth("Playback") is .Some(raw) {
-        rec.playback = .Some(Playback.from_component(PlaybackComponent.from_json(raw)?))
+        rest.playback = .Some(Playback.from_component(PlaybackComponent.from_json(raw)?))
         any = true
     }
     if e.read_cloth("QualityRange") is .Some(raw) {
@@ -709,11 +693,11 @@ pub fn EntityClothRecords.from_entity(e: ClothEntityView) -> Option<EntityClothR
         any = true
     }
     if e.read_cloth("EdgeCurves") is .Some(raw) {
-        rec.edge_curves = .Some(EdgeCurvesData.from_component(EdgeCurvesComponent.from_json(raw)?))
+        rest.edge_curves = .Some(EdgeCurvesData.from_component(EdgeCurvesComponent.from_json(raw)?))
         any = true
     }
     if e.read_cloth("LowerEdgeCurves") is .Some(raw) {
-        rec.lower_edge_curves = .Some(EdgeCurvesData.from_component(EdgeCurvesComponent.from_json(raw)?))
+        rest.lower_edge_curves = .Some(EdgeCurvesData.from_component(EdgeCurvesComponent.from_json(raw)?))
         any = true
     }
     if e.read_cloth("Emblem") is .Some(raw) {
@@ -721,7 +705,7 @@ pub fn EntityClothRecords.from_entity(e: ClothEntityView) -> Option<EntityClothR
         let rows = [0u32; 32]
         let n = if comp.rows.len() < 32u64 { comp.rows.len() } else { 32u64 }
         for i in 0u64..n { rows[i] = comp.rows[i] }
-        rec.emblem = .Some(rows)
+        rest.emblem = .Some(rows)
         any = true
     }
     if e.read_cloth("SupportStart") is .Some(raw) {
@@ -729,70 +713,73 @@ pub fn EntityClothRecords.from_entity(e: ClothEntityView) -> Option<EntityClothR
         any = true
     }
     if e.read_cloth("ClipFrame") is .Some(raw) {
-        rec.clip_frame = .Some(ClipFrameData.from_json(raw)?)
+        rest.clip_frame = .Some(ClipFrameData.from_json(raw)?)
         any = true
     }
     if e.read_cloth("ClipMotion") is .Some(raw) {
-        rec.clip_motion = .Some(ClipMotionData.from_json(raw)?)
+        rest.clip_motion = .Some(ClipMotionData.from_json(raw)?)
         any = true
     }
     if e.read_cloth("Garment") is .Some(raw) {
         let comp = GarmentComponent.from_json(raw)?
         comp.validate()?
-        rec.garment = .Some(comp)
+        rest.garment = .Some(comp)
         any = true
     }
     if e.read_cloth("Wardrobe") is .Some(raw) {
         let comp = WardrobeComponent.from_json(raw)?
         comp.validate()?
-        rec.wardrobe = .Some(move comp)
+        rest.wardrobe = .Some(move comp)
         any = true
     }
     if e.read_cloth("GarmentSet") is .Some(raw) {
         let comp = GarmentSetComponent.from_json(raw)?
         comp.validate()?
-        rec.garment_set = .Some(move comp)
+        rest.garment_set = .Some(move comp)
         any = true
     }
-    if any { .Some(move rec) } else { .None }
+    if !any { return .None }
+    rec.rest = std.Cow.new(move rest)
+    .Some(move rec)
 }
 
 pub fn EntityClothRecords.load_data(r: EntityClothRecords, resolving: bool) -> Data fails { ClothError } {
     let d = Data.default()
+    let rest = r.rest.view()
     d.level = levels_select(r.quality_range, resolving)?
     if d.level == 2u32 {
-        let .Some(surf) = r.lower_surface else { fail cloth_err("cloth LowerSurface missing for quality tier 2") }
-        let .Some(tex) = r.lower_textile else { fail cloth_err("cloth LowerTextile missing for quality tier 2") }
-        let .Some(ren) = r.lower_render else { fail cloth_err("cloth LowerRender missing for quality tier 2") }
+        let .Some(surf) = rest.lower_surface else { fail cloth_err("cloth LowerSurface missing for quality tier 2") }
+        let .Some(tex) = rest.lower_textile else { fail cloth_err("cloth LowerTextile missing for quality tier 2") }
+        let .Some(ren) = rest.lower_render else { fail cloth_err("cloth LowerRender missing for quality tier 2") }
         d.surface = surf.clone_surf()
         d.textile = tex.clone_tex()
         d.render = ren.clone_ren()
-        if r.lower_anchors is .Some(a) { d.anchors = a.clone_anc() }
-        if r.lower_stitches is .Some(st) { d.stitches = st.clone_st() }
-        if r.surface is .Some(upper) {
+        if rest.lower_anchors is .Some(a) { d.anchors = a.clone_anc() }
+        if rest.lower_stitches is .Some(st) { d.stitches = st.clone_st() }
+        if rest.surface is .Some(upper) {
             d.surface.active = upper.active
             d.surface.rebase = upper.rebase
         }
     } else {
-        let .Some(surf) = r.surface else { fail cloth_err("cloth indexed sheet requires Surface record") }
-        let .Some(tex) = r.textile else { fail cloth_err("cloth indexed sheet requires Textile record") }
-        let .Some(ren) = r.render else { fail cloth_err("cloth indexed sheet requires Render record") }
+        let .Some(surf) = rest.surface else { fail cloth_err("cloth indexed sheet requires Surface record") }
+        let .Some(tex) = rest.textile else { fail cloth_err("cloth indexed sheet requires Textile record") }
+        let .Some(ren) = rest.render else { fail cloth_err("cloth indexed sheet requires Render record") }
         d.surface = surf.clone_surf()
         d.textile = tex.clone_tex()
         d.render = ren.clone_ren()
         d.small = r.is_mini
-        if r.anchors is .Some(a) { d.anchors = a.clone_anc() }
-        if r.stitches is .Some(st) { d.stitches = st.clone_st() }
+        if rest.anchors is .Some(a) { d.anchors = a.clone_anc() }
+        if rest.stitches is .Some(st) { d.stitches = st.clone_st() }
     }
-    if r.scatter is .Some(sc) { d.scatter = sc.clone_sc() }
-    if r.playback is .Some(pb) { d.playback = pb.clone_pb() }
-    d.emblem = r.emblem
+    if rest.scatter is .Some(sc) { d.scatter = sc.clone_sc() }
+    if rest.playback is .Some(pb) { d.playback = pb.clone_pb() }
+    d.emblem = rest.emblem
     d.normalize_sizes()
     levels_validate(r, mut d)?
     d.edge_curves = if d.display > 0u32 {
-        match r.lower_edge_curves { .Some(ec) => .Some(ec.clone_ec()), .None => .None }
+        match rest.lower_edge_curves { .Some(ec) => .Some(ec.clone_ec()), .None => .None }
     } else {
-        match r.edge_curves { .Some(ec) => .Some(ec.clone_ec()), .None => .None }
+        match rest.edge_curves { .Some(ec) => .Some(ec.clone_ec()), .None => .None }
     }
     d
 }

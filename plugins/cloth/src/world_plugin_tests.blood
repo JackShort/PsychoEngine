@@ -621,30 +621,10 @@ impl world.PluginSet for OneCloth {
 
     fn duplicate(s: OneCloth) -> OneCloth {
         let copy: Option<SimState> = match s.cloth {
-            .Some(c) => .Some(c.duplicate())
+            .Some(c) => .Some(c.clone())
             .None => .None
         }
         OneCloth { cloth: move copy, wind: s.wind, joint_pos: s.joint_pos }
-    }
-
-    fn copy_without_tables(s: OneCloth) -> OneCloth {
-        let copy: Option<SimState> = match s.cloth {
-            .Some(c) => world.PluginServices.without_tables(c)
-            .None => .None
-        }
-        OneCloth { cloth: move copy, wind: s.wind, joint_pos: s.joint_pos }
-    }
-
-    fn move_tables(mut s: OneCloth, mut from: OneCloth) {
-        if std.mem.replace(mut s.cloth, Option<SimState>.None) is .Some(a) {
-            let own = move a
-            if std.mem.replace(mut from.cloth, Option<SimState>.None) is .Some(b) {
-                let oth = move b
-                world.PluginServices.take_tables(mut own, mut oth)
-                from.cloth = .Some(move oth)
-            }
-            s.cloth = .Some(move own)
-        }
     }
 
     fn run(
@@ -763,7 +743,7 @@ test "cloth_world_plugin_sail_reaction_atmosphere_pose_provider_shift_and_restor
 
     // Bone history received the live joint matrix from `world.PluginServices.joint` during `animation` hook
     assert !cstate.state.bone_history.entries.is_empty()
-    assert cstate.state.garment_packets.len() == 1u64
+    assert cstate.state.garment_packets.view().len() == 1u64
 
     // Deterministic seek + snapshot/restore roundtrip
     let d30 = run.digest()
@@ -962,8 +942,8 @@ test "cloth_world_plugin_indexed_surface_anchors_cut_and_convex_world_collision"
     // Confirm real `world.Physics` convex pillar was registered and indexed sheet produced GPU words & draw ranges
     let .Some(cstate) = run.plugins.cloth else { assert false; return }
     assert cstate.state.sheets.contains("curtain")
-    assert !cstate.state.indexed.gpu_words.is_empty()
-    assert !cstate.state.indexed.draw_ranges.is_empty()
+    assert !cstate.state.indexed.view().gpu_words.is_empty()
+    assert !cstate.state.indexed.view().draw_ranges.is_empty()
 
     // Deterministic `seek` replay matches exact digest
     let d25 = run.digest()
@@ -1010,7 +990,7 @@ test "cloth nearby packet heights equal scalar casts for tilted floors, overlap 
             let .Ok(faces) = index.vertical_faces(w, px, pz, world.QueryFilter.default()) else { assert false; return }
             let expected = GROUND_NONE
             for f in faces {
-                if w.entries[f.entry].id != "wearer" && f.normal[1] > 0.2f32 && f.point[1] <= 1.25f32 {
+                if w.entries[f.entry].view().id != "wearer" && f.normal[1] > 0.2f32 && f.point[1] <= 1.25f32 {
                     expected = pe_math.f32_max(expected, f.point[1])
                 }
             }
@@ -1046,13 +1026,14 @@ priv fn build_cloth_scaling_state(n: u64) -> SimState {
         sf.hinges = [1u32, 2u32, 0u32, 3u32]
         let rec = EntityClothRecords.default()
         rec.fabric = .Some(FabricComponent.default())
-        rec.surface = .Some(move sf)
+        rec.rest = std.Cow.new(ClothRest { surface: .Some(move sf) })
         let qr = QualityRangeComponent.default()
         qr.distance = 10.0f32
         rec.quality_range = .Some(move qr)
         let _ = st.entity_records.insert(id.clone(), move rec)
 
-        st.config.colliders.push(ClothColliderConfig.Sphere {
+        let config = st.config.edit()
+        config[0u64].colliders.push(ClothColliderConfig.Sphere {
             id: "col_${i}"
             follow: .None
             center: [i.to_f32(), 0.5f32, 0.0f32]
@@ -1060,7 +1041,7 @@ priv fn build_cloth_scaling_state(n: u64) -> SimState {
         })
         let gp = GarmentPresetConfig.default()
         gp.id = "garm_${i}"
-        st.config.garments.push(move gp)
+        config[0u64].garments.push(move gp)
     }
     let _ = st.panels.insert("banner", Panel.new("banner"))
     let _ = st.entity_poses.insert("banner", EntityPose {
@@ -1074,78 +1055,59 @@ priv fn build_cloth_scaling_state(n: u64) -> SimState {
     SimState { state: move st }
 }
 
-test "cloth_world_plugin_without_tables_scaling_rollback_and_duplicate_parity" {
+test "cloth: a copy costs the same for small and large tables, and its changes stay its own" {
     let forward_costs = Vec.new<u64>()
-    let rollback_costs = Vec.new<u64>()
     for n in [4u64, 200u64] {
         let state = build_cloth_scaling_state(n)
         let before = std.perf.heap_allocs()
-        let .Some(step) = world.PluginServices.without_tables(state) else { assert false; return }
-        world.PluginServices.take_tables(mut step, mut state)
+        let step = state.clone()
         forward_costs.push(std.perf.heap_allocs() - before)
 
         assert step.state.entity_records.len() == n + 1u64
         assert step.state.entity_poses.len() == n + 1u64
-        assert step.state.config.colliders.len() == n
-        assert step.state.config.garments.len() == n
+        assert step.state.config.view().colliders.len() == n
+        assert step.state.config.view().garments.len() == n
         assert step.state.panels.len() == 1u64
 
-        let rb_before = std.perf.heap_allocs()
-        world.PluginServices.take_tables(mut state, mut step)
-        rollback_costs.push(std.perf.heap_allocs() - rb_before)
         assert state.state.entity_records.len() == n + 1u64
-        assert state.state.config.colliders.len() == n
+        assert state.state.config.view().colliders.len() == n
     }
-    // Exact 2-point scaling invariant: heap allocations do NOT scale with static cloth tables.
+    // Exact 2-point scaling invariant: a copy costs the same whatever the size of the tables.
     assert forward_costs[0u64] == forward_costs[1u64]
-    assert rollback_costs[0u64] == rollback_costs[1u64]
 
-    // Verify full `duplicate()` parity (direct structural clone, zero PECL snapshot/restore roundtrip).
+    // A copy tells the same as the state.
     let state = build_cloth_scaling_state(200u64)
     let snap_orig = pe_plugin.PluginState.snapshot(state)
-    let dup = state.duplicate()
+    let dup = state.clone()
     assert pe_plugin.PluginState.snapshot(dup) == snap_orig
     assert dup.state.entity_records.len() == 201u64
     assert dup.state.entity_poses.len() == 201u64
-    assert dup.state.config.colliders.len() == 200u64
+    assert dup.state.config.view().colliders.len() == 200u64
 
     // Mutate `dup` and verify `state` is completely untouched.
     if dup.state.entity_records.index_of("cloth_0") is .Some(ridx) {
-        dup.state.entity_records.with_val_mut(ridx, |mut r: EntityClothRecords| {
-            if std.mem.take(mut r.surface) is .Some(sf) {
-                sf.active = false
-                r.surface = .Some(move sf)
-            }
-        })
+        dup.state.entity_records.with_val_mut(ridx, |mut r: EntityClothRecords| { let _ = r.set_active(false) })
     }
     assert pe_plugin.PluginState.snapshot(state) == snap_orig
 
     // Verify stepping + record mutation + rollback preserves exact outputs bit-for-bit!
-    let .Some(staged) = world.PluginServices.without_tables(state) else { assert false; return }
-    world.PluginServices.take_tables(mut staged, mut state)
+    let staged = state.clone()
     if staged.state.entity_records.index_of("cloth_0") is .Some(ridx) {
-        let prev_m = RecordMutableState.from_rec(staged.state.entity_records.val(ridx))
         staged.state.entity_records.with_val_mut(ridx, |mut r: EntityClothRecords| {
-            if std.mem.take(mut r.surface) is .Some(sf) {
-                sf.active = false
-                r.surface = .Some(move sf)
-            }
+            let _ = r.set_active(false)
             if std.mem.take(mut r.quality_range) is .Some(qr) {
                 qr.distance = 42.0f32
                 qr.selected = true
                 r.quality_range = .Some(move qr)
             }
         })
-        let next_m = RecordMutableState.from_rec(staged.state.entity_records.val(ridx))
-        staged.state.note_rec_mutation("cloth_0", prev_m, next_m)
     }
     assert pe_plugin.PluginState.snapshot(staged) != snap_orig
 
-    // Roll back aborted tick into `state`: static records & mutable flags restore bit-for-bit!
-    world.PluginServices.take_tables(mut state, mut staged)
+    // The state itself is as it was.
     assert pe_plugin.PluginState.snapshot(state) == snap_orig
     let .Some(rec0) = state.state.entity_records.get_view("cloth_0") else { assert false; return }
-    let .Some(sf0) = rec0.surface else { assert false; return }
+    let .Some(sf0) = rec0.rest.view().surface else { assert false; return }
     assert sf0.active
     let .Some(qr0) = rec0.quality_range else { assert false; return }
     assert qr0.distance == 10.0f32 && !qr0.selected
@@ -1185,15 +1147,7 @@ impl world.PluginSet for SpatialAirCloth {
     }
 
     fn duplicate(s: SpatialAirCloth) -> SpatialAirCloth {
-        SpatialAirCloth { cloth: match s.cloth { .Some(c) => .Some(c.duplicate()), .None => .None } }
-    }
-
-    fn copy_without_tables(s: SpatialAirCloth) -> SpatialAirCloth {
-        SpatialAirCloth { cloth: match s.cloth { .Some(c) => world.PluginServices.without_tables(c), .None => .None } }
-    }
-
-    fn move_tables(mut s: SpatialAirCloth, mut from: SpatialAirCloth) {
-        world.hand_tables(mut s.cloth, mut from.cloth)
+        SpatialAirCloth { cloth: match s.cloth { .Some(c) => .Some(c.clone()), .None => .None } }
     }
 
     fn run(
@@ -1282,15 +1236,7 @@ impl world.PluginSet for NoAirCloth {
     }
 
     fn duplicate(s: NoAirCloth) -> NoAirCloth {
-        NoAirCloth { cloth: match s.cloth { .Some(c) => .Some(c.duplicate()), .None => .None } }
-    }
-
-    fn copy_without_tables(s: NoAirCloth) -> NoAirCloth {
-        NoAirCloth { cloth: match s.cloth { .Some(c) => world.PluginServices.without_tables(c), .None => .None } }
-    }
-
-    fn move_tables(mut s: NoAirCloth, mut from: NoAirCloth) {
-        world.hand_tables(mut s.cloth, mut from.cloth)
+        NoAirCloth { cloth: match s.cloth { .Some(c) => .Some(c.clone()), .None => .None } }
     }
 
     fn run(
@@ -1584,15 +1530,16 @@ test "cloth_parallel_can_transfer_and_over_8_obstacles_parity" {
     let build_state = |parallel: bool| -> ClothState {
         let st = ClothState.default()
         st.use_parallel_panels = parallel
-        st.config.substeps = 2u32
-        st.config.iterations = 2u32
+        let config = st.config.edit()
+        config[0u64].substeps = 2u32
+        config[0u64].iterations = 2u32
         // 9 distant colliders + 10th collider directly intersecting panel `p0`!
         for ci in 0u64..9u64 {
-            st.config.colliders.push(ClothColliderConfig.Sphere {
+            config[0u64].colliders.push(ClothColliderConfig.Sphere {
                 id: "far_${ci}", follow: .None, center: [100.0f32 + ci.to_f32() * 5.0f32, 2.0f32, 0.0f32], radius: 0.3f32
             })
         }
-        st.config.colliders.push(ClothColliderConfig.Sphere {
+        config[0u64].colliders.push(ClothColliderConfig.Sphere {
             id: "hit_10th", follow: .None, center: [0.0f32, 2.1f32, 0.1f32], radius: 0.65f32
         })
 
@@ -1687,15 +1634,11 @@ test "cloth_zero_per_tick_physics_and_terrain_clone_and_gpu_omission" {
         assert st.state.stage.world_terrain is .None
         assert st.state.physics.bodies.is_empty()
 
-        // Confirm `copy_for_step` omits derived GPU output buffers (`panel_packets`, `garment_packets`, `indexed`)
-        let .Some(copied) = world.PluginServices.without_tables(st) else { assert false; return }
-        assert copied.state.gpu_omitted
-        assert copied.state.panel_packets.is_empty()
-        assert copied.state.garment_packets.is_empty()
-        assert copied.state.indexed.gpu_words.is_empty()
-        world.PluginServices.take_tables(mut copied, mut st)
-        assert !copied.state.gpu_omitted
-        assert copied.state.panel_packets.len() == 1u64
+        // A copy shares what is drawn.
+        let copied = st.clone()
+        assert copied.state.panel_packets.view().len() == 1u64
+        assert copied.state.panel_packets.shares(st.state.panel_packets)
+        assert copied.state.indexed.shares(st.state.indexed)
     }
     // Per-tick allocations do NOT scale with unrelated scene rigid bodies or terrain brushes!
     std.test.assert_eq("cloth post_physics allocs O(1) in unrelated bodies & brushes", tick_allocs[0u64], tick_allocs[1u64])

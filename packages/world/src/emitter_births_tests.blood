@@ -76,11 +76,11 @@ test "births, places and poses are those of Rust to the last bit" {
     let p = Project.new(move game, move sc)
     // The base moves, and so does every emitter that stands on its own.
     let book = EmitterBook.new(emitter_places(p, emitters, { id: str => id == "base" || (id[0u64..1u64] == "e" && p.find_entity(id) is .Some(at) && p.scene.entities[at].parent is .None) }))
-    let n = book.places.len()
+    let n = book.len()
 
     let s = Digest {}
     for i in 0u64..n {
-        let e = book.places[i]
+        let e = book.place(i)
         s.all(e.position)
         s.all(e.rotation)
         s.all(e.local.to_cols_array())
@@ -95,7 +95,7 @@ test "births, places and poses are those of Rust to the last bit" {
     for i in 0u64..n {
         for _ in 0u32..50u32 {
             let rate = d.f(0.0f32, 400.0f32)
-            let w = book.places[i].config.window(rate, d.f(0.0f32, 6.0f32).to_f64())
+            let w = book.place(i).config.window(rate, d.f(0.0f32, 6.0f32).to_f64())
             s2.window(w)
             s2.r(w.phase)
         }
@@ -145,7 +145,7 @@ test "births, places and poses are those of Rust to the last bit" {
             }
             poses[i].0 = now
             before[i] = prev
-            let has = book.places[i].actor is .Some(_)
+            let has = book.place(i).actor is .Some(_)
             if !has { poses[i] = (now, true, true) }
             mounts.push(EmitterMount {
                 pose: if has { Option.Some(now) } else { Option.None }, before: if has { Option.Some(prev) } else { Option.None }
@@ -156,7 +156,7 @@ test "births, places and poses are those of Rust to the last bit" {
         let alpha = d.unit()
         let now = trail_seconds(tick, alpha)
         for i in 0u64..n {
-            let c: view EmitterConfig = book.places[i].config
+            let c: view EmitterConfig = book.place(i).config
             sums[i].n(book.life(i))
             let shown = poses[i].0.between(before[i], alpha)
             between.all(shown.translation)
@@ -238,7 +238,7 @@ test "births, places and poses are those of Rust to the last bit" {
     let all = Digest {}
     let births = 0u32
     for i in 0u64..n {
-        std.test.assert_eq("births of ${book.places[i].id}", sums[i].sum, expected[i].1)
+        std.test.assert_eq("births of ${book.place(i).id}", sums[i].sum, expected[i].1)
         all.n((sums[i].sum & 0xffff_ffffu64).to_u32())
         all.n((sums[i].sum >> 32u64).to_u32())
         births += book.game_trail(i).total_births
@@ -385,20 +385,22 @@ test "local rate expiration keeps the last anchor and its birth number" {
     history.record(221u32, 0.0f32, BirthScale {}, long)
     compact.record(221u32, 0.0f32, BirthScale {}, short)
     let start = 0u64
-    while start < history.steps.len() && history.steps[start].since != 159.0 { start += 1u64 }
-    assert start < history.steps.len() && history.steps[start].burst == 3u32
-    history.steps[start].burst = 0u32
-    assert compact.base == whole_births(history.steps[start].births)
-    assert compact.steps.len() == history.steps.len() - start
-    for i in 0u64..compact.steps.len() { assert compact.steps[i] == history.steps[start + i] }
+    while start < history.steps.view().len() && history.steps.view()[start].since != 159.0 { start += 1u64 }
+    let full = history.steps.edit()
+    assert start < full[0u64].len() && full[0u64][start].burst == 3u32
+    full[0u64][start].burst = 0u32
+    let kept: view Vec<RateStep> = compact.steps.view()
+    assert compact.base == whole_births(full[0u64][start].births)
+    assert kept.len() == full[0u64].len() - start
+    for i in 0u64..kept.len() { assert kept[i] == full[0u64][start + i] }
     assert compact.fits(221u32)
     assert !compact.fits(219u32)
-    let step = compact.steps[1u64]
-    compact.steps[1u64].since = compact.steps[0u64].since
-    assert !compact.fits(221u32)
-    compact.steps[1u64] = step
-    compact.steps[0u64].burst = 1u32
-    assert !compact.fits(221u32)
+    let broken = [compact.clone(), compact.clone()]
+    let late = broken[0u64].steps.edit()
+    late[0u64][1u64].since = late[0u64][0u64].since
+    let bursting = broken[1u64].steps.edit()
+    bursting[0u64][0u64].burst = 1u32
+    assert compact.fits(221u32) && !broken[0u64].fits(221u32) && !broken[1u64].fits(221u32)
 }
 
 test "particle history outside the restored tick is rejected without replacing the run" {
@@ -406,7 +408,9 @@ test "particle history outside the restored tick is rejected without replacing t
     let c = EmitterConfig { space: .World }
     for tick in 1u32..5u32 { trail.record(tick, moved(tick.to_f32(), (tick - 1u32).to_f32(), 120.0f32), c) }
     assert trail.fits(4u32) && !trail.fits(3u32)
-    trail.samples[0u64].births = trail.total_births + 1u32
+    let list = trail.samples.list()
+    list[0u64].births = trail.total_births + 1u32
+    trail.samples = TrailSamples.of(list)
     assert !trail.fits(4u32)
     let arcade = Arcade.bare(Physics.default(), Terrain.default(), -10.0f32, SdkStore.new("main"))
     let .Ok(run) = Run.new(SimState.new(move arcade, 1u32, 600u32, 0u8), StillModule.new(), "emission") else {
@@ -457,7 +461,7 @@ test "a log of rates counts every pulse and stays bounded" {
     for tick in 1u32..3001u32 {
         log.record(tick, (tick % 7u32).to_f32() * 60.0f32, BirthScale {}, c)
         total += (tick % 7u32).to_f64()
-        assert log.steps.len() <= MAX_RATE_STEPS
+        assert log.steps.view().len() <= MAX_RATE_STEPS
         assert log.count(tick.to_f64()) == total.to_u32()
     }
 }
@@ -582,9 +586,7 @@ test "world trail crosses capacity then keeps its period until the last birth ex
             (0u32, 0u32)
         }
         std.test.assert_eq("tick ${tick}", (trail.admit_period, trail.peak_tick), expected)
-        if tick == 4u32 || tick == 16u32 {
-            trail = trail.clone_trail()
-        }
+        if tick == 4u32 || tick == 16u32 { trail = trail.clone() }
     }
 }
 
@@ -599,7 +601,7 @@ test "an idle moving trail starts at its last pose and respects snap" {
             trail.record(tick, moved(tick.to_f32(), from, 0.0f32), config)
         }
         assert trail.samples.len() == 2u64
-        assert trail.samples[1u64].position[0u64] == 11.0f32
+        assert trail.samples.at(1u64).position[0u64] == 11.0f32
         trail.record(12u32, moved(12.0f32, if snap { 12.0f32 } else { 11.0f32 }, 60.0f32), config)
         let .Some(birth) = trail.evaluate_birth(0u32, 12.0 / 60.0, config) else { assert false; return }
         std.test.assert_eq("snap=${snap}", birth.position[0u64], expected)
@@ -633,68 +635,49 @@ test "spent emitter spans retain appearance, restart and ordered lookups after a
     assert book.find("mover") is .None
     assert book.game_trail(1u64).last_tick == 99u32
     assert book.game_trail(2u64).samples.is_empty()
-    let trail = book.game_trail(1u64).clone_trail()
+    let trail = book.game_trail(1u64).to_owned()
     let tick = moved(4.0f32, 0.0f32, 0.0f32)
     tick.color = [0.4f32, 0.7f32, 0.2f32]
     tick.scale = BirthScale { size: 1.25f32, speed: 0.5f32 }
-    trail.record(100u32, tick, book.places[1u64].config)
+    trail.record(100u32, tick, book.place(1u64).config)
     assert trail.samples.len() == 2u64
-    assert trail.samples[1u64].color == tick.color
-    assert trail.samples[1u64].scale == tick.scale
-    trail.record(101u32, moved(6.0f32, 4.0f32, 60.0f32), book.places[1u64].config)
+    assert trail.samples.at(1u64).color == tick.color
+    assert trail.samples.at(1u64).scale == tick.scale
+    trail.record(101u32, moved(6.0f32, 4.0f32, 60.0f32), book.place(1u64).config)
     assert trail.total_births == 1u32
-    trail.record(102u32, moved(7.0f32, 6.0f32, 0.0f32), book.places[1u64].config)
-    assert trail.window(102.0 / 60.0, book.places[1u64].config).active > 0u32
+    trail.record(102u32, moved(7.0f32, 6.0f32, 0.0f32), book.place(1u64).config)
+    assert trail.window(102.0 / 60.0, book.place(1u64).config).active > 0u32
 }
 
-test "trail pairing keeps mount order distinct from id order and rejects duplicates" {
-    let world_cfg = EmitterConfig { space: .World }
-    let places = Vec.new<EmitterPlace>()
-    // Two unmounted emitters ("a", "z") precede the driver ("mover").
-    // Mount order ["a", "z", "mover"] differs from sorted ID order ["a", "mover", "z"].
-    places.push(EmitterPlace {
-        id: "a", actor: .None, direct: false, local: pe_math.Mat4.identity()
-        position: [0.0f32, 0.0f32, 0.0f32], rotation: LEVEL, rate: 60.0f32, color: [1.0f32, 1.0f32, 1.0f32], config: world_cfg.clone()
-    })
-    places.push(EmitterPlace {
-        id: "z", actor: .None, direct: false, local: pe_math.Mat4.identity()
-        position: [0.0f32, 0.0f32, 0.0f32], rotation: LEVEL, rate: 180.0f32, color: [1.0f32, 1.0f32, 1.0f32], config: world_cfg.clone()
-    })
-    places.push(EmitterPlace {
-        id: "mover", actor: .Some("mover"), direct: true, local: pe_math.Mat4.identity()
-        position: [0.0f32, 0.0f32, 0.0f32], rotation: LEVEL, rate: 120.0f32, color: [1.0f32, 1.0f32, 1.0f32], config: world_cfg.clone()
-    })
-    let mounts = Vec.new<EmitterMount>()
-    mounts.push(EmitterMount {})
-    mounts.push(EmitterMount {})
-    mounts.push(EmitterMount { pose: .Some(EmitterPose {}), before: .Some(EmitterPose {}), member: true, enabled: true })
-
-    let trails = pe_codec.SortedMap.new<EmitterTrail>()
-    let rec = EmitterPlace.recording_order(places.view_of())
-    assert rec.len() == 3u64
-    assert places[rec[0u64]].id == "a" && places[rec[1u64]].id == "mover" && places[rec[2u64]].id == "z"
-    for tick in 1u32..=3u32 {
-        assert record_world_trails_ordered(places.view_of(), mounts.view_of(), tick, mut trails) is .Ok(())
+/// A tick may only cost what it writes, so that a run can keep each of its states.
+test "a kept copy of a trail stays as it was while the trail goes on" {
+    let config = EmitterConfig { space: .World, lifetime: 0.5f32 }
+    let trail = EmitterTrail {}
+    let kept = Vec.new<EmitterTrail>()
+    let lists = Vec.new<Vec<TrailSample>>()
+    for tick in 0u32..200u32 {
+        let x = tick.to_f32()
+        trail.record(tick, moved(x, x - 1.0f32, 60.0f32), config)
+        assert trail.samples.len() <= 34u64
+        kept.push(trail.clone())
+        lists.push(trail.samples.list())
     }
-    let b_a = match trails.get_view("a") { .Some(t) => t.total_births, .None => 0u32 }
-    let b_m = match trails.get_view("mover") { .Some(t) => t.total_births, .None => 0u32 }
-    let b_z = match trails.get_view("z") { .Some(t) => t.total_births, .None => 0u32 }
-    std.test.assert_eq("after 3 ticks", (b_a, b_m, b_z), (3u32, 6u32, 9u32))
-
-    // A restored table missing one ID must not double-record its matched prefix.
-    let _ = trails.remove("z")
-    assert record_world_trails_ordered(places.view_of(), mounts.view_of(), 4u32, mut trails) is .Ok(())
-    let b_a2 = match trails.get_view("a") { .Some(t) => t.total_births, .None => 0u32 }
-    let b_m2 = match trails.get_view("mover") { .Some(t) => t.total_births, .None => 0u32 }
-    let b_z2 = match trails.get_view("z") { .Some(t) => t.total_births, .None => 0u32 }
-    std.test.assert_eq("after missing z", (b_a2, b_m2, b_z2), (4u32, 8u32, 3u32))
-
-    // Duplicate emitter ID cannot retry pairing forever and must return an error.
-    let dup_places = places.clone()
-    dup_places.push(places[0u64].clone())
-    let dup_mounts = mounts.clone()
-    dup_mounts.push(EmitterMount {})
-    assert record_world_trails_ordered(dup_places.view_of(), dup_mounts.view_of(), 5u32, mut trails) is .Err(msg) && msg.contains("duplicate emitter ID")
+    for i in 0u64..kept.len() {
+        assert kept[i].samples.list() == lists[i]
+        assert kept[i].last_tick.to_u64() == i
+    }
+    // Two trails of the same ticks agree, however their samples lie.
+    let last = kept[199u64].samples.list()
+    assert TrailSamples.of(last) == kept[199u64].samples && kept[198u64].samples != kept[199u64].samples
+    let moved_on = kept[199u64].clone()
+    moved_on.samples.each(|mut s: TrailSample| -> () { s.position[0u64] += 5.0f32 })
+    assert kept[199u64].samples.list() == last && moved_on.samples.last().position[0u64] == 204.0f32
+    // An emitter at rest writes nothing but its latest sample.
+    for tick in 200u32..260u32 { trail.record(tick, moved(199.0f32, 199.0f32, 0.0f32), config) }
+    let rest = trail.clone()
+    trail.record(260u32, moved(199.0f32, 199.0f32, 0.0f32), config)
+    assert trail.samples.len() == 2u64 && std.Cow.shares(rest.samples.row, trail.samples.row)
+    assert rest.samples.last().tick == 259u32 && trail.samples.last().tick == 260u32
 }
 
 test "mixed emitter batches keep the same gameplay and display histories across threads" {
@@ -775,7 +758,7 @@ test "particle records refilling a live trail preserves every sample and counter
             let rate = if (tick >= 37u32 && tick <= 90u32) || tick % 27u32 == 14u32 { 0.0f32 } else { 127.5f32 }
             let old = if tick % 19u32 == 3u32 { x } else { x - 1.0f32 }
             let now = EmitterTick { position: [x; 3], before: [old; 3], visible: tick % 17u32 != 8u32, ..moved(x, old, rate) }
-            spare.refill_for_record(expected, tick, c)
+            spare = expected.clone()
             expected.record(tick, now, c)
             spare.record(tick, now, c)
             assert spare == expected
@@ -795,8 +778,8 @@ test "particle records a hidden trail forks independently from the game" {
     for tick in 0u32..=24u32 {
         let pose = EmitterPose { translation: [tick.to_f32(), 0.0f32, 0.0f32], visible: tick != 12u32 }
         let mount = EmitterMount { pose: .Some(pose), before: .Some(previous) }
-        let saved = book.game_trail(0u64).clone_trail()
-        let now = book.places[0u64].tick(mount, expected)
+        let saved = book.game_trail(0u64).to_owned()
+        let now = book.place(0u64).tick(mount, expected)
         book.record(tick, [mount])
         assert saved == expected
         expected.record(tick, now, config)
@@ -818,21 +801,21 @@ test "particle records recent and expiring births match full history with bursts
         trail.record(tick, EmitterTick { position: [t; 3], before: [old; 3], ..moved(t, old, rate) }, c)
     }
     let n = trail.samples.len()
-    let now = trail.samples[n - 1u64].tick.to_f64() / 60.0
+    let now = trail.samples.at(n - 1u64).tick.to_f64() / 60.0
     for tick in 44u32..=91u32 {
         for alpha in [0.0f32, 0.00001f32, 0.25f32, 0.75f32, 1.0f32] {
             let t = trail_seconds(tick, alpha)
             let lo = 0u64
-            while lo + 2u64 < n && trail.samples[lo + 1u64].tick.to_f64() / 60.0 <= t { lo += 1u64 }
-            let exact = EmitterTrail { samples: [trail.samples[lo], trail.samples[lo + 1u64]] }
+            while lo + 2u64 < n && trail.samples.at(lo + 1u64).tick.to_f64() / 60.0 <= t { lo += 1u64 }
+            let exact = EmitterTrail { samples: TrailSamples.of([trail.samples.at(lo), trail.samples.at(lo + 1u64)]) }
             assert trail.births_at_or_before(t) == exact.births_at_or_before(t)
         }
     }
-    for ordinal in trail.samples[0u64].births..trail.total_births {
+    for ordinal in trail.samples.at(0u64).births..trail.total_births {
         let i = 1u64
-        while i < n && trail.samples[i].births <= ordinal { i += 1u64 }
+        while i < n && trail.samples.at(i).births <= ordinal { i += 1u64 }
         assert i < n
-        let exact = EmitterTrail { samples: [trail.samples[i - 1u64], trail.samples[i]] }
+        let exact = EmitterTrail { samples: TrailSamples.of([trail.samples.at(i - 1u64), trail.samples.at(i)]) }
         let birth = trail.evaluate_birth(ordinal, now, c)
         assert birth == exact.evaluate_birth(ordinal, now, c)
         if birth is .Some(b) {
@@ -854,10 +837,10 @@ test "particle trail expiration preserves the exact suffix after a jump and a li
         let keep = if tick < 100u32 { 62u32 } else { 17u32 }
         let first = 0u64
         if tick >= keep {
-            while first + 1u64 < source.samples.len() && source.samples[first + 1u64].tick <= tick - keep { first += 1u64 }
+            while first + 1u64 < source.samples.len() && source.samples.at(first + 1u64).tick <= tick - keep { first += 1u64 }
         }
         assert compact.samples.len() == source.samples.len() - first
-        for i in 0u64..compact.samples.len() { assert compact.samples[i] == source.samples[i + first] }
+        for i in 0u64..compact.samples.len() { assert compact.samples.at(i) == source.samples.at(i + first) }
         assert compact.total_births == source.total_births
     }
 }
@@ -892,7 +875,7 @@ test "spent emitter trail preserves the ordinal and a new burst after idle" {
             let w = trail.window(now, c)
             std.test.assert_eq("tick ${tick} alpha ${alphas[ai]}", (w.births, w.requested), (end, end - first))
             if trail.samples.len() >= 2u64 {
-                let min_b = trail.samples[0u64].births
+                let min_b = trail.samples.at(0u64).births
                 assert trail.live_birth_range(now, c) == (std.num.min(std.num.max(expired, min_b), end), end)
             }
             if tick == 2u32 {
@@ -901,7 +884,7 @@ test "spent emitter trail preserves the ordinal and a new burst after idle" {
             if tick == 89u32 {
                 std.test.assert_eq("spent tick 89", (w.births, w.active, w.admitted), (9u32, 0u32, 9u32))
                 assert trail.samples.len() == 2u64
-                assert trail.samples[0u64].births == 9u32 && trail.samples[1u64].births == 9u32
+                assert trail.samples.at(0u64).births == 9u32 && trail.samples.at(1u64).births == 9u32
                 assert trail.live_birth_range(now, c) == (9u32, 9u32)
                 assert trail.live_birth_range(-10.0, c) == (9u32, 9u32)
                 assert trail.live_birth_range(1000.0, c) == (9u32, 9u32)

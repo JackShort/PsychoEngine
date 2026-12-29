@@ -33,26 +33,38 @@ pub fn sort_strings(mut xs: Vec<str>) {
 
 /// Deterministic string-keyed map keeping keys in strict lexicographical UTF-8 byte order
 /// regardless of insertion or removal sequence (1:1 replacement for Rust `BTreeMap<String, V>`).
+///
+/// A copy of a map shares the keys and the values with it. The first write after a copy makes the
+/// writer a table of its own: of the values alone when a value changes, and of the keys only when
+/// one comes or goes. A value that is heavy and changes alone belongs in a `std.Cow` itself.
 @derive(Eq)
 pub struct SortedMap<V> {
-    priv keys_vec: Vec<str>
-    priv vals_vec: Vec<V>
+    priv keys: std.Cow<Vec<str>>
+    priv vals: std.Cow<Vec<V>>
 }
 
-pub fn SortedMap.new<V>() -> SortedMap<V> {
-    SortedMap { keys_vec: Vec.new<str>(), vals_vec: Vec.new<V>() }
+pub fn SortedMap.new<V: std.Portable + std.Shareable>() -> SortedMap<V> {
+    SortedMap { keys: std.Cow.new(Vec.new<str>()), vals: std.Cow.new(Vec.new<V>()) }
 }
 
-pub fn SortedMap.with_capacity<V>(cap: u64) -> SortedMap<V> {
+pub fn SortedMap.with_capacity<V: std.Portable + std.Shareable>(cap: u64) -> SortedMap<V> {
     SortedMap {
-        keys_vec: Vec.with_capacity<str>(cap)
-        vals_vec: Vec.with_capacity<V>(cap)
+        keys: std.Cow.new(Vec.with_capacity<str>(cap))
+        vals: std.Cow.new(Vec.with_capacity<V>(cap))
     }
 }
 
-@inline pub fn SortedMap.len<V>(m: SortedMap<V>) -> u64 { m.keys_vec.len() }
-@inline pub fn SortedMap.is_empty<V>(m: SortedMap<V>) -> bool { m.keys_vec.is_empty() }
-@inline pub fn SortedMap.keys_view<V>(m: SortedMap<V>) -> [str] { m.keys_vec.view_of() }
+@inline pub fn SortedMap.len<V>(m: SortedMap<V>) -> u64 { m.keys.view().len() }
+@inline pub fn SortedMap.is_empty<V>(m: SortedMap<V>) -> bool { m.keys.view().is_empty() }
+@inline pub fn SortedMap.keys_view<V>(m: SortedMap<V>) -> [str] { m.keys.view().view_of() }
+/// The values in the order of the keys
+@inline pub fn SortedMap.vals_view<V>(m: SortedMap<V>) -> [V] { m.vals.view().view_of() }
+
+/// Whether neither map was written to since one was copied from the other. No says nothing about
+/// what they hold.
+pub fn SortedMap.shares<V>(a: SortedMap<V>, b: SortedMap<V>) -> bool {
+    a.keys.shares(b.keys) && a.vals.shares(b.vals)
+}
 
 priv fn sorted_find(keys: [str], key: str) -> (bool, u64) {
     let lo: u64 = 0u64
@@ -69,127 +81,123 @@ priv fn sorted_find(keys: [str], key: str) -> (bool, u64) {
 }
 
 pub fn SortedMap.contains<V>(m: SortedMap<V>, key: str) -> bool {
-    let (found, _idx) = sorted_find(m.keys_vec.view_of(), key)
+    let (found, _idx) = sorted_find(m.keys_view(), key)
     found
 }
 
 pub fn SortedMap.get_view<V>(m: SortedMap<V>, key: str) -> Option<view V> {
-    let (found, idx) = sorted_find(m.keys_vec.view_of(), key)
+    let (found, idx) = sorted_find(m.keys_view(), key)
     if !found { return .None }
-    m.vals_vec.get_view(idx)
+    m.vals.view().get_view(idx)
 }
 
 pub fn SortedMap.get_cloned<V: std.Clone>(m: SortedMap<V>, key: str) -> Option<V> {
-    let (found, idx) = sorted_find(m.keys_vec.view_of(), key)
+    let (found, idx) = sorted_find(m.keys_view(), key)
     if !found { return .None }
-    m.vals_vec.get_cloned(idx)
+    m.vals.view().get_cloned(idx)
 }
 
 pub fn SortedMap.key_at<V>(m: SortedMap<V>, idx: u64) -> Option<view str> {
-    m.keys_vec.get_view(idx)
+    m.keys.view().get_view(idx)
 }
 
 pub fn SortedMap.val_at_view<V>(m: SortedMap<V>, idx: u64) -> Option<view V> {
-    m.vals_vec.get_view(idx)
+    m.vals.view().get_view(idx)
 }
 
 /// The value at a place below `len`
-pub fn SortedMap.val<V>(m: SortedMap<V>, idx: u64) -> view V from { m } { m.vals_vec[idx] }
+pub fn SortedMap.val<V>(m: SortedMap<V>, idx: u64) -> view V from { m } {
+    let all: view Vec<V> = m.vals.view()
+    all[idx]
+}
 
 /// Index of `key` if present.
 pub fn SortedMap.index_of<V>(m: SortedMap<V>, key: str) -> Option<u64> {
-    let (found, idx) = sorted_find(m.keys_vec.view_of(), key)
+    let (found, idx) = sorted_find(m.keys_view(), key)
     if found { .Some(idx) } else { .None }
 }
 
+/// The values to write to, in the order of the keys. Another map that shares them keeps them as they are.
+pub fn SortedMap.edit_vals<V: std.Clone + std.Storable + std.Portable + std.Shareable>(mut m: SortedMap<V>) -> [V] from { m } {
+    rows_of(m.vals.edit())
+}
+
 /// Runs `f` with exclusive mutable access to the value at `idx` in place.
-pub fn SortedMap.with_val_mut<V, R>(mut m: SortedMap<V>, idx: u64, f: |mut V| -> R from {}) -> R from {} {
-    f(mut m.vals_vec[idx])
+pub fn SortedMap.with_val_mut<V: std.Clone + std.Storable + std.Portable + std.Shareable, R>(mut m: SortedMap<V>, idx: u64, f: |mut V| -> R from {}) -> R from {} {
+    let own = m.vals.edit()
+    f(mut own[0u64][idx])
 }
 
 /// Runs `f` with exclusive mutable access to the value at `idx` in place and an owned argument.
-pub fn SortedMap.with_val_mut_arg<V, A, R>(mut m: SortedMap<V>, idx: u64, move arg: A, f: |mut V, move A| -> R) -> R {
-    f(mut m.vals_vec[idx], move arg)
+pub fn SortedMap.with_val_mut_arg<V: std.Clone + std.Storable + std.Portable + std.Shareable, A, R>(mut m: SortedMap<V>, idx: u64, move arg: A, f: |mut V, move A| -> R) -> R {
+    let own = m.vals.edit()
+    f(mut own[0u64][idx], move arg)
 }
 
 /// Inserts or replaces `key`, preserving strict lexicographical key order.
 /// Returns the previous value if `key` already existed.
-pub fn SortedMap.insert<V>(mut m: SortedMap<V>, move key: str, move value: V) -> Option<V> {
-    let (found, idx) = sorted_find(m.keys_vec.view_of(), key)
-    if found {
-        let last = m.vals_vec.len()
-        m.vals_vec.push(move value)
-        m.vals_vec.swap(idx, last)
-        let old = m.vals_vec.pop() catch { NotFound => return .None }
-        return .Some(move old)
-    }
-    // Append then bubble into sorted slot `idx` without requiring `V: Clone`.
-    let n: u64 = m.keys_vec.len()
-    m.keys_vec.push(move key)
-    m.vals_vec.push(move value)
-    let j: u64 = n
-    while j > idx {
-        m.keys_vec.swap(j - 1u64, j)
-        m.vals_vec.swap(j - 1u64, j)
-        j -= 1u64
-    }
+pub fn SortedMap.insert<V: std.Clone + std.Storable + std.Portable + std.Shareable>(mut m: SortedMap<V>, move key: str, move value: V) -> Option<V> {
+    let (found, idx) = sorted_find(m.keys_view(), key)
+    let vals = m.vals.edit()
+    if found { return .Some(std.mem.replace(mut vals[0u64][idx], move value)) }
+    let keys = m.keys.edit()
+    // `idx` is at most the length, so both inserts have their place.
+    keys[0u64].insert(idx, move key) catch { NotFound => {} }
+    vals[0u64].insert(idx, move value) catch { NotFound => {} }
     .None
 }
 
 /// Removes `key` if present, preserving strict lexicographical order of remaining entries.
-pub fn SortedMap.remove<V>(mut m: SortedMap<V>, key: str) -> Option<V> {
-    let (found, idx) = sorted_find(m.keys_vec.view_of(), key)
+pub fn SortedMap.remove<V: std.Clone + std.Storable + std.Portable + std.Shareable>(mut m: SortedMap<V>, key: str) -> Option<V> {
+    let (found, idx) = sorted_find(m.keys_view(), key)
     if !found { return .None }
-    let last: u64 = m.keys_vec.len() - 1u64
-    let j: u64 = idx
-    while j < last {
-        m.keys_vec.swap(j, j + 1u64)
-        m.vals_vec.swap(j, j + 1u64)
-        j += 1u64
+    let keys = m.keys.edit()
+    let _ = keys[0u64].try_remove(idx)
+    let vals = m.vals.edit()
+    let gone = vals[0u64].try_remove(idx)
+    move gone
+}
+
+pub fn SortedMap.clear<V: std.Clone + std.Storable + std.Portable + std.Shareable>(mut m: SortedMap<V>) {
+    if m.is_empty() { return }
+    if m.keys.is_unique() && m.vals.is_unique() {
+        let keys = m.keys.edit()
+        keys[0u64].clear()
+        let vals = m.vals.edit()
+        vals[0u64].clear()
+    } else {
+        m = SortedMap.new<V>()
     }
-    m.keys_vec.truncate(last)
-    let removed = m.vals_vec.pop() catch { NotFound => return .None }
-    .Some(move removed)
 }
 
-pub fn SortedMap.clear<V>(mut m: SortedMap<V>) {
-    m.keys_vec.clear()
-    m.vals_vec.clear()
-}
+pub fn SortedMap.keys_cloned<V>(m: SortedMap<V>) -> Vec<str> { m.keys.get() }
 
-pub fn SortedMap.keys_cloned<V>(m: SortedMap<V>) -> Vec<str> {
-    let out = Vec.with_capacity<str>(m.keys_vec.len())
-    for i in 0u64..m.keys_vec.len() {
-        out.push(m.keys_vec[i].clone())
-    }
-    out
-}
-
+/// A copy that shares its tables with `m` until one of the two is written to
+@inline
 pub fn SortedMap.clone_map<V: std.Clone>(m: SortedMap<V>) -> SortedMap<V> {
-    let out = SortedMap.with_capacity<V>(m.len())
-    for i in 0u64..m.keys_vec.len() {
-        out.keys_vec.push(m.keys_vec[i].clone())
-        out.vals_vec.push(m.vals_vec[i].clone())
-    }
-    out
+    SortedMap { keys: m.keys.clone(), vals: m.vals.clone() }
 }
 
-/// The keys and the values, both in the order of the keys, to change values in place without a copy
-pub fn SortedMap.into_parts<V>(move m: SortedMap<V>) -> (Vec<str>, Vec<V>) {
-    let SortedMap { keys_vec, vals_vec } = move m
-    (move keys_vec, move vals_vec)
+/// The keys and the values, both in the order of the keys. What another map still shares is copied.
+pub fn SortedMap.into_parts<V: std.Clone + std.Storable + std.Portable + std.Shareable>(move m: SortedMap<V>) -> (Vec<str>, Vec<V>) {
+    let SortedMap { keys, vals } = move m
+    let k = keys.edit()
+    let v = vals.edit()
+    let names = std.mem.replace(mut k[0u64], Vec.new<str>())
+    let values = std.mem.replace(mut v[0u64], Vec.new<V>())
+    (move names, move values)
 }
 
 /// A map of as many keys as values. The keys are in order and none is there twice, as `into_parts` gives them.
-pub fn SortedMap.from_sorted<V>(move keys: Vec<str>, move vals: Vec<V>) -> SortedMap<V>
+pub fn SortedMap.from_sorted<V: std.Portable + std.Shareable>(move keys: Vec<str>, move vals: Vec<V>) -> SortedMap<V>
     requires keys.len() == vals.len()
 {
-    SortedMap { keys_vec: move keys, vals_vec: move vals }
+    SortedMap { keys: std.Cow.new(move keys), vals: std.Cow.new(move vals) }
 }
 
 /// Builds a `SortedMap<V>` in O(N) directly from pre-sorted unique `(key, value)` pairs
 /// without O(N log N) or O(N^2) re-insertion.
-pub fn SortedMap.from_sorted_entries<V>(move entries: Vec<(str, V)>) -> SortedMap<V> {
+pub fn SortedMap.from_sorted_entries<V: std.Portable + std.Shareable>(move entries: Vec<(str, V)>) -> SortedMap<V> {
     let n: u64 = entries.len()
     let keys = Vec.with_capacity<str>(n)
     let vals = Vec.with_capacity<V>(n)
@@ -197,7 +205,7 @@ pub fn SortedMap.from_sorted_entries<V>(move entries: Vec<(str, V)>) -> SortedMa
         keys.push(move k)
         vals.push(move v)
     }
-    SortedMap { keys_vec: move keys, vals_vec: move vals }
+    SortedMap.from_sorted(move keys, move vals)
 }
 
 /// Insertion-order-preserving deterministic map constructor (wraps `std.OrderedMap`).

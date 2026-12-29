@@ -369,7 +369,7 @@ priv fn pack_tile_from_mesh(
         let index = Vec.filled<u32>(nsrc, NO_POLY)
         let kept: u32 = 0u32
         for i in 0u64..nsrc {
-            let s = layer.spans[i]
+            let s = layer.spans.at(i)
             let tx = (s.column.to_i32() % width) - m.to_i32()
             let tz = (s.column.to_i32() / width) - m.to_i32()
             let ly = if shifted { s.at[1u64] - oy } else { s.at[1u64] }
@@ -395,7 +395,7 @@ priv fn pack_tile_from_mesh(
         for src_i in 0u64..nsrc {
             if index[src_i] == NO_POLY { continue }
             let local_i = index[src_i]
-            let s = layer.spans[src_i]
+            let s = layer.spans.at(src_i)
             let tx = (s.column.to_i32() % width) - m.to_i32()
             let tz = (s.column.to_i32() / width) - m.to_i32()
             let col = tz.to_u32() * k + tx.to_u32()
@@ -438,7 +438,7 @@ priv fn pack_tile_from_mesh(
         let seams_once = Vec.new<OrthoSeam>()
         for u in 0u64..n {
             let src_i = kept_src[u]
-            let s = layer.spans[src_i]
+            let s = layer.spans.at(src_i)
             let u_idx = u.to_u32()
             let ucol = columns[u]
             let ux = (ucol % k).to_i32()
@@ -460,7 +460,7 @@ priv fn pack_tile_from_mesh(
                         let dx = (vcol % k).to_i32() - ux
                         let dz = (vcol / k).to_i32() - uz
                         let dir_bit = find_tile_dir(dx, dz, 0u64, 4u64)
-                        let raw_c = mm_dist(s.at, layer.spans[kept_src[v.to_u64()]].at)
+                        let raw_c = mm_dist(s.at, layer.spans.at(kept_src[v.to_u64()]).at)
                         let exp_c = if raw_c < 1u32 { 1u32 } else { raw_c }
                         if dir_bit is .Some(bit)
                             && !col_multi[vcol.to_u64()]
@@ -482,7 +482,7 @@ priv fn pack_tile_from_mesh(
                             let dx = (vcol % k).to_i32() - ux
                             let dz = (vcol / k).to_i32() - uz
                             let dir_bit = find_tile_dir(dx, dz, 4u64, 8u64)
-                            let raw_c = mm_dist(s.at, layer.spans[kept_src[v.to_u64()]].at)
+                            let raw_c = mm_dist(s.at, layer.spans.at(kept_src[v.to_u64()]).at)
                             let exp_c = if raw_c < 1u32 { 1u32 } else { raw_c }
                             let packed = false
                             if dir_bit is .Some(bit)
@@ -590,7 +590,7 @@ pub fn tile_bake_world_in<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: 
 priv fn pack_target_offset(cell: u32, index: [u32], layer: NavLayer, width: i32, m: u32, oy: f32, shifted: bool) -> PackedTarget {
     let idx = index[cell.to_u64()]
     if idx == NO_POLY {
-        let s = layer.spans[cell.to_u64()]
+        let s = layer.spans.at(cell.to_u64())
         let tx = (s.column.to_i32() % width) - m.to_i32()
         let tz = (s.column.to_i32() / width) - m.to_i32()
         let ly = if shifted { s.at[1u64] - oy } else { s.at[1u64] }
@@ -650,49 +650,13 @@ pub struct TiledInfo {
     pub known_world_cells: Vec<[i32; 3]>
     pub extent: Option<([i32; 3], [i32; 3])> = .None
     /// Packed tiles parallel to `cells` for DetourTileCache-style incremental dirty-tile replacement & seam stitching.
-    pub tiles: Vec<NavTile> = Vec.new<NavTile>()
+    pub tiles: Vec<std.Cow<NavTile>> = Vec.new<std.Cow<NavTile>>()
     /// Minimum `(x0, z0)` cell coordinates of the assembled global grid.
     pub grid_min_cell: [i32; 2] = [0i32, 0i32]
     /// Initial origin cell for authored region links.
     pub initial: [i32; 3] = [0i32, 0i32, 0i32]
     /// Per-profile coalesced free contiguous span blocks `[start, end_exclusive]` for zero-leak tile swaps.
     pub free_blocks: pe_codec.SortedMap<Vec<[u32; 2]>> = pe_codec.SortedMap.new<Vec<[u32; 2]>>()
-}
-
-pub fn TiledInfo.clone_tiled(t: TiledInfo) -> TiledInfo {
-    let cells = Vec.with_capacity<[i32; 3]>(t.cells.len())
-    for i in 0u64..t.cells.len() { cells.push(t.cells[i]) }
-    let joined = Vec.with_capacity<CellPair>(t.joined.len())
-    for i in 0u64..t.joined.len() { joined.push(t.joined[i]) }
-    let once = Vec.with_capacity<CellPair>(t.once.len())
-    for i in 0u64..t.once.len() { once.push(t.once[i]) }
-    let ranges = pe_codec.SortedMap.with_capacity<Vec<CellRange>>(t.ranges.len())
-    for i in 0u64..t.ranges.len() {
-        if t.ranges.key_at(i) is .Some(k) && t.ranges.val_at_view(i) is .Some(rv) {
-            let cp = Vec.with_capacity<CellRange>(rv.len())
-            for j in 0u64..rv.len() { cp.push(rv[j]) }
-            let _ = ranges.insert(k.to_owned(), move cp)
-        }
-    }
-    let kw = Vec.with_capacity<[i32; 3]>(t.known_world_cells.len())
-    for i in 0u64..t.known_world_cells.len() { kw.push(t.known_world_cells[i]) }
-    let tiles = Vec.with_capacity<NavTile>(t.tiles.len())
-    for i in 0u64..t.tiles.len() { tiles.push(t.tiles[i].clone_tile()) }
-    let free_blocks = pe_codec.SortedMap.with_capacity<Vec<[u32; 2]>>(t.free_blocks.len())
-    for i in 0u64..t.free_blocks.len() {
-        if t.free_blocks.key_at(i) is .Some(k) && t.free_blocks.val_at_view(i) is .Some(fb) {
-            let cp = Vec.with_capacity<[u32; 2]>(fb.len())
-            for j in 0u64..fb.len() { cp.push(fb[j]) }
-            let _ = free_blocks.insert(k.to_owned(), move cp)
-        }
-    }
-    TiledInfo {
-        origin: t.origin, size: t.size, side: t.side,
-        cells: move cells, joined: move joined, once: move once,
-        ranges: move ranges, known_world_cells: move kw, extent: t.extent,
-        tiles: move tiles, grid_min_cell: t.grid_min_cell, initial: t.initial,
-        free_blocks: move free_blocks,
-    }
 }
 
 @deterministic
@@ -798,13 +762,13 @@ priv fn resolve_tile_target(
             }
             let gcol = gz.to_u64() * grid_width + gx.to_u64()
             let wy = y + src_off[1u64]
-            let cvec = layer.columns[gcol]
+            let cvec = layer.columns.at(gcol)
             let best_dy = 0.0f32
             let best_id: u32 = 0u32
             let found = false
             for ci in 0u64..cvec.len() {
                 let id = cvec[ci]
-                let dy = std.f32.abs(layer.spans[id.to_u64()].at[1u64] - wy)
+                let dy = std.f32.abs(layer.spans.at(id.to_u64()).at[1u64] - wy)
                 if dy <= SEAM_TOL && (!found || dy < best_dy || (dy == best_dy && id < best_id)) {
                     found = true
                     best_dy = dy
@@ -918,28 +882,31 @@ pub fn assemble_tiles_in(
                     poly: NO_POLY
                     edges: Vec.new<NavEdge>()
                 })
-                layer.columns[gcol].push(id)
+                layer.add_to_column(gcol, id)
             }
             let end_id = layer.spans.len().to_u32()
             pranges.push(CellRange { cell, start: base, end: end_id })
         }
         // Sort multi-stratum columns highest Y first
         for col in 0u64..grid.count() {
-            let clen = layer.columns[col].len()
+            let clen = layer.columns.at(col).len()
             if clen > 1u64 {
                 for i in 1u64..clen {
                     let j = i
                     while j > 0u64 {
-                        let a_id = layer.columns[col][j]
-                        let b_id = layer.columns[col][j - 1u64]
-                        let ay = layer.spans[a_id.to_u64()].at[1u64]
-                        let by = layer.spans[b_id.to_u64()].at[1u64]
+                        let a_id = layer.columns.at(col)[j]
+                        let b_id = layer.columns.at(col)[j - 1u64]
+                        let ay = layer.spans.at(a_id.to_u64()).at[1u64]
+                        let by = layer.spans.at(b_id.to_u64()).at[1u64]
                         let better = match total_cmp_f32(ay, by) {
                             .Greater => true
                             .Equal => a_id < b_id
                             .Less => false
                         }
-                        if better { layer.columns[col].swap(j, j - 1u64); j -= 1u64 } else { break }
+                        if !better { break }
+                        let own = layer.columns.edit(col)
+                        own[0u64].swap(j, j - 1u64)
+                        j -= 1u64
                     }
                 }
             }
@@ -964,21 +931,20 @@ pub fn assemble_tiles_in(
                 let ucol = pl.columns[si]
                 let ux = (ucol % k).to_i32()
                 let uz = (ucol / k).to_i32()
-                let u_at = layer.spans[u_id.to_u64()].at
+                let u_at = layer.spans.at(u_id.to_u64()).at
                 for bit in 0u64..8u64 {
                     if ((m >> bit.to_u8()) & 1u8) == 0u8 { continue }
                     let dx = TILE_DIRS[bit][0u64]
                     let dz = TILE_DIRS[bit][1u64]
                     let v_id = col_first[((uz + dz).to_u32() * k + (ux + dx).to_u32()).to_u64()]
-                    let raw_c = mm_dist(u_at, layer.spans[v_id.to_u64()].at)
+                    let raw_c = mm_dist(u_at, layer.spans.at(v_id.to_u64()).at)
                     let cost = if raw_c < 1u32 { 1u32 } else { raw_c }
                     let sides: Option<[u32; 2]> = if bit >= 4u64 {
                         let x_id = col_first[(uz.to_u32() * k + (ux + dx).to_u32()).to_u64()]
                         let z_id = col_first[((uz + dz).to_u32() * k + ux.to_u32()).to_u64()]
                         .Some(if dz > 0i32 { [x_id, z_id] } else { [z_id, x_id] })
                     } else { .None }
-                    layer.spans[u_id.to_u64()].edges.push(NavEdge { to: v_id, cost, link: .None, sides })
-                    layer.stats.connections += 1u64
+                    layer.add_edge(u_id, NavEdge { to: v_id, cost, link: .None, sides })
                 }
             }
             // Extra local edges
@@ -987,8 +953,7 @@ pub fn assemble_tiles_in(
                 let u_id = base + ex.from
                 let v_id = base + ex.to
                 let sides: Option<[u32; 2]> = match ex.sides { .Some(ss) => .Some([base + ss[0u64], base + ss[1u64]]), .None => .None }
-                layer.spans[u_id.to_u64()].edges.push(NavEdge { to: v_id, cost: ex.cost, link: .None, sides })
-                layer.stats.connections += 1u64
+                layer.add_edge(u_id, NavEdge { to: v_id, cost: ex.cost, link: .None, sides })
             }
             // Bidirectional ortho seams
             for si in 0u64..pl.seams_ortho.len() {
@@ -1060,8 +1025,8 @@ pub fn assemble_tiles_in(
     let revision = h.finish_hex()
     let kw = Vec.with_capacity<[i32; 3]>(known_world_cells.len())
     for i in 0u64..known_world_cells.len() { kw.push(known_world_cells[i]) }
-    let stored_tiles = Vec.with_capacity<NavTile>(ntiles)
-    for i in 0u64..ntiles { stored_tiles.push(tiles[i].tile.clone_tile()) }
+    let stored_tiles = Vec.with_capacity<std.Cow<NavTile>>(ntiles)
+    for i in 0u64..ntiles { stored_tiles.push(std.Cow.new(tiles[i].tile.clone_tile())) }
     let free_blocks = pe_codec.SortedMap.with_capacity<Vec<[u32; 2]>>(pkeys.len())
     for pi in 0u64..pkeys.len() {
         let _ = free_blocks.insert(pkeys[pi].clone(), Vec.new<[u32; 2]>())
@@ -1103,13 +1068,12 @@ priv fn push_unique_edge(mut layer: NavLayer, from: u32, e: NavEdge) {
 
 @deterministic
 priv fn push_unique_edge_tracked(mut layer: NavLayer, from: u32, e: NavEdge) -> bool {
-    let edges = layer.spans[from.to_u64()].edges
+    let edges = layer.edges(from)
     for i in 0u64..edges.len() {
         let cur = edges[i]
         if cur.to == e.to && cur.link == e.link && cur.sides == e.sides { return false }
     }
-    layer.spans[from.to_u64()].edges.push(e)
-    layer.stats.connections += 1u64
+    layer.add_edge(from, e)
     true
 }
 
@@ -1179,7 +1143,7 @@ priv fn free_tile_block(mut blocks: Vec<[u32; 2]>, start: u32, end: u32) {
 /// Allocates a contiguous span range `[start, start + need)` from the lowest fitting free block
 /// or appends to `spans`.
 @deterministic
-priv fn alloc_tile_block(mut blocks: Vec<[u32; 2]>, mut spans: Vec<NavSpan>, need: u32) -> (u32, u32) {
+priv fn alloc_tile_block(mut blocks: Vec<[u32; 2]>, mut spans: pe_codec.Pages<NavSpan>, need: u32) -> (u32, u32) {
     if need == 0u32 { return (0u32, 0u32) }
     for i in 0u64..blocks.len() {
         let bs = blocks[i][0u64]
@@ -1245,10 +1209,12 @@ pub fn replace_tile_in_mesh(
 
         // Step A: Mark old spans of tile `ti` dead & remove from columns
         for id in old_range.start..old_range.end {
-            let gcol = layers[pi].spans[id.to_u64()].column
-            layers[pi].spans[id.to_u64()].column = DEAD_COLUMN
+            let gcol = layers[pi].column_of(id)
+            let floor = layers[pi].spans.edit(id.to_u64())
+            floor[0u64].column = DEAD_COLUMN
             if gcol < layers[pi].columns.len() {
-                layers[pi].columns[gcol].retain(|x| x != id)
+                let column = layers[pi].columns.edit(gcol)
+                column[0u64].retain(|x| x != id)
             }
             touched[pi].push(id)
         }
@@ -1259,59 +1225,50 @@ pub fn replace_tile_in_mesh(
         let hz0: u64 = if tile_oz > 0u64 { tile_oz - 1u64 } else { 0u64 }
         let hz1: u64 = std.num.min(tile_oz + k.to_u64(), grid.height - 1u64)
         for gz in hz0..=hz1 {
-            let on_z_halo = gz < tile_oz || gz >= tile_oz + k.to_u64()
             for gx in hx0..=hx1 {
                 let gcol = gz * grid.width + gx
-                let cvec = layers[pi].columns[gcol]
-                if cvec.is_empty() { continue }
-                let on_x_halo = gx < tile_ox || gx >= tile_ox + k.to_u64()
-                // Inside tile `ti`, only surviving spans from other vertical strata remain in `columns[gcol]`.
-                let _ = on_z_halo
-                let _ = on_x_halo
-                for ci in 0u64..cvec.len() {
-                    let nid = cvec[ci]
-                    let edges = std.mem.take(mut layers[pi].spans[nid.to_u64()].edges)
-                    let kept = 0u64
-                    for ei in 0u64..edges.len() {
-                        let e = edges[ei]
-                        let gone = e.link is .None && (layers[pi].spans[e.to.to_u64()].dead()
-                            || (e.sides is .Some(s) && (layers[pi].spans[s[0u64].to_u64()].dead() || layers[pi].spans[s[1u64].to_u64()].dead())))
-                        if gone { continue }
-                        edges[kept] = e
-                        kept += 1u64
+                // Inside tile `ti`, only surviving spans from other vertical strata remain in this column.
+                for ci in 0u64..layers[pi].columns.at(gcol).len() {
+                    let nid = layers[pi].columns.at(gcol)[ci]
+                    let edges = layers[pi].edges(nid)
+                    let kept = Vec.with_capacity<NavEdge>(edges.len())
+                    for e in edges {
+                        let gone = e.link is .None && (layers[pi].spans.at(e.to.to_u64()).dead()
+                            || (e.sides is .Some(s) && (layers[pi].spans.at(s[0u64].to_u64()).dead() || layers[pi].spans.at(s[1u64].to_u64()).dead())))
+                        if !gone { kept.push(e) }
                     }
-                    if kept < edges.len() {
-                        edges.truncate(kept)
-                        touched[pi].push(nid)
-                    }
-                    layers[pi].spans[nid.to_u64()].edges = move edges
+                    // A floor that keeps all its passages stays shared.
+                    if kept.len() == edges.len() { continue }
+                    let floor = layers[pi].spans.edit(nid.to_u64())
+                    floor[0u64].edges = move kept
+                    touched[pi].push(nid)
                 }
             }
         }
 
         // Withdraw authored region links whose landing died
         for li in 0u64..layers[pi].links.len() {
-            let pair: [u32; 2] = match layers[pi].links[li] { .Resolved { pair } => pair, .Failed { .. } => continue }
-            let gone0 = layers[pi].spans[pair[0u64].to_u64()].dead()
-            let gone1 = layers[pi].spans[pair[1u64].to_u64()].dead()
+            let pair: [u32; 2] = match layers[pi].links.at(li) { .Resolved { pair } => pair, .Failed { .. } => continue }
+            let gone0 = layers[pi].spans.at(pair[0u64].to_u64()).dead()
+            let gone1 = layers[pi].spans.at(pair[1u64].to_u64()).dead()
             if !gone0 && !gone1 { continue }
             if !gone0 {
-                layers[pi].spans[pair[0u64].to_u64()].drop_link(li.to_u16())
+                layers[pi].drop_link(pair[0u64], li.to_u16())
                 touched[pi].push(pair[0u64])
             }
             if !gone1 {
-                layers[pi].spans[pair[1u64].to_u64()].drop_link(li.to_u16())
+                layers[pi].drop_link(pair[1u64], li.to_u16())
                 touched[pi].push(pair[1u64])
             }
             if li < authored {
-                layers[pi].links[li] = .Failed { reason: "rebaking" }
+                layers[pi].links.set(li, .Failed { reason: "rebaking" })
                 need_relink = true
             }
         }
 
         // Blank old slots & return to coalesced free-block pool
         for id in old_range.start..old_range.end {
-            layers[pi].spans[id.to_u64()] = NavSpan.blank()
+            layers[pi].spans.set(id.to_u64(), NavSpan.blank())
         }
         free_tile_block(mut fb_lists[pi], old_range.start, old_range.end)
 
@@ -1327,15 +1284,15 @@ pub fn replace_tile_in_mesh(
             let lat = pl.local_at(si, new_tile.side, new_tile.margin, new_tile.grid_min, new_tile.spacing)
             let wat: [f32; 3] = [lat[0u64] + off[0u64], lat[1u64] + off[1u64], lat[2u64] + off[2u64]]
             let id = base + si.to_u32()
-            layers[pi].spans[id.to_u64()] = NavSpan {
+            layers[pi].spans.set(id.to_u64(), NavSpan {
                 column: gcol
                 at: wat
                 normal: pl.normals[si]
                 support: pl.supports[pl.support_idx[si].to_u64()].clone()
                 poly: NO_POLY
                 edges: Vec.new<NavEdge>()
-            }
-            layers[pi].columns[gcol].push(id)
+            })
+            layers[pi].add_to_column(gcol, id)
             if col_first[lcol.to_u64()] == NO_POLY { col_first[lcol.to_u64()] = id }
             touched[pi].push(id)
         }
@@ -1344,24 +1301,24 @@ pub fn replace_tile_in_mesh(
         for lz in 0u64..k.to_u64() {
             for lx in 0u64..k.to_u64() {
                 let gcol = (tile_oz + lz) * grid.width + (tile_ox + lx)
-                let clen = layers[pi].columns[gcol].len()
-                if clen > 1u64 {
-                    for i in 1u64..clen {
-                        let j = i
-                        while j > 0u64 {
-                            let a_id = layers[pi].columns[gcol][j]
-                            let b_id = layers[pi].columns[gcol][j - 1u64]
-                            let ay = layers[pi].spans[a_id.to_u64()].at[1u64]
-                            let by = layers[pi].spans[b_id.to_u64()].at[1u64]
-                            let better = match total_cmp_f32(ay, by) {
-                                .Greater => true
-                                .Equal => a_id < b_id
-                                .Less => false
-                            }
-                            if better { layers[pi].columns[gcol].swap(j, j - 1u64); j -= 1u64 } else { break }
+                let ids: Vec<u32> = layers[pi].columns.at(gcol).to_owned()
+                if ids.len() < 2u64 { continue }
+                let moved = false
+                for i in 1u64..ids.len() {
+                    let j = i
+                    while j > 0u64 {
+                        let better = match total_cmp_f32(layers[pi].at(ids[j])[1u64], layers[pi].at(ids[j - 1u64])[1u64]) {
+                            .Greater => true
+                            .Equal => ids[j] < ids[j - 1u64]
+                            .Less => false
                         }
+                        if !better { break }
+                        ids.swap(j, j - 1u64)
+                        j -= 1u64
+                        moved = true
                     }
                 }
+                if moved { layers[pi].columns.set(gcol, move ids) }
             }
         }
 
@@ -1373,21 +1330,20 @@ pub fn replace_tile_in_mesh(
             let ucol = pl.columns[si]
             let ux = (ucol % k).to_i32()
             let uz = (ucol / k).to_i32()
-            let u_at = layers[pi].spans[u_id.to_u64()].at
+            let u_at = layers[pi].at(u_id)
             for bit in 0u64..8u64 {
                 if ((m >> bit.to_u8()) & 1u8) == 0u8 { continue }
                 let dx = TILE_DIRS[bit][0u64]
                 let dz = TILE_DIRS[bit][1u64]
                 let v_id = col_first[((uz + dz).to_u32() * k + (ux + dx).to_u32()).to_u64()]
-                let raw_c = mm_dist(u_at, layers[pi].spans[v_id.to_u64()].at)
+                let raw_c = mm_dist(u_at, layers[pi].at(v_id))
                 let cost = if raw_c < 1u32 { 1u32 } else { raw_c }
                 let sides: Option<[u32; 2]> = if bit >= 4u64 {
                     let x_id = col_first[(uz.to_u32() * k + (ux + dx).to_u32()).to_u64()]
                     let z_id = col_first[((uz + dz).to_u32() * k + ux.to_u32()).to_u64()]
                     .Some(if dz > 0i32 { [x_id, z_id] } else { [z_id, x_id] })
                 } else { .None }
-                layers[pi].spans[u_id.to_u64()].edges.push(NavEdge { to: v_id, cost, link: .None, sides })
-                layers[pi].stats.connections += 1u64
+                layers[pi].add_edge(u_id, NavEdge { to: v_id, cost, link: .None, sides })
             }
         }
         for ei in 0u64..pl.extra.len() {
@@ -1395,8 +1351,7 @@ pub fn replace_tile_in_mesh(
             let u_id = base + ex.from
             let v_id = base + ex.to
             let sides: Option<[u32; 2]> = match ex.sides { .Some(ss) => .Some([base + ss[0u64], base + ss[1u64]]), .None => .None }
-            layers[pi].spans[u_id.to_u64()].edges.push(NavEdge { to: v_id, cost: ex.cost, link: .None, sides })
-            layers[pi].stats.connections += 1u64
+            layers[pi].add_edge(u_id, NavEdge { to: v_id, cost: ex.cost, link: .None, sides })
         }
 
         // Step D.1: Stitch outgoing OrthoSeam, seams_once, and DiagSeam from `new_tile` to live neighbors
@@ -1438,7 +1393,7 @@ pub fn replace_tile_in_mesh(
                 let dy_c = ncell[1u64] - cell[1u64]
                 let dz_c = ncell[2u64] - cell[2u64]
                 if dx_c < -1i32 || dx_c > 1i32 || dy_c < -1i32 || dy_c > 1i32 || dz_c < -1i32 || dz_c > 1i32 { continue }
-                let .Some(npl) = info.tiles[nj].layers.get_view(pname) else { continue }
+                let .Some(npl) = info.tiles[nj].view().layers.get_view(pname) else { continue }
                 let nbase = r_lists[pi][nj].start
                 let noff = info.offset(ncell)
                 for si in 0u64..npl.seams_ortho.len() {
@@ -1486,7 +1441,7 @@ pub fn replace_tile_in_mesh(
 
     // Step E: Store updated packed tile & incrementally refresh `info.joined` / `info.once` for `cell`
     if info.tiles.len() == ntiles {
-        info.tiles[ti] = move new_tile
+        info.tiles[ti] = std.Cow.new(move new_tile)
     }
     info.joined.retain(|cp| cp.a != cell && cp.b != cell)
     info.once.retain(|cp| cp.a != cell && cp.b != cell)
@@ -1494,9 +1449,7 @@ pub fn replace_tile_in_mesh(
         let cur_range = r_lists[pi][ti]
         let grid = layers[pi].grid
         for id in cur_range.start..cur_range.end {
-            let edges = layers[pi].spans[id.to_u64()].edges
-            for ei in 0u64..edges.len() {
-                let e = edges[ei]
+            for e in layers[pi].edges(id) {
                 if e.to >= cur_range.start && e.to < cur_range.end { continue }
                 let dst_cell = find_range_cell(r_lists[pi].view_of(), e.to)
                 if dst_cell == cell { continue }
@@ -1515,13 +1468,11 @@ pub fn replace_tile_in_mesh(
         for gz in hz0..=hz1 {
             for gx in hx0..=hx1 {
                 let gcol = gz * grid.width + gx
-                let cvec = layers[pi].columns[gcol]
+                let cvec: view Vec<u32> = layers[pi].columns.at(gcol)
                 for ci in 0u64..cvec.len() {
                     let nid = cvec[ci]
                     if nid >= cur_range.start && nid < cur_range.end { continue }
-                    let edges = layers[pi].spans[nid.to_u64()].edges
-                    for ei in 0u64..edges.len() {
-                        let e = edges[ei]
+                    for e in layers[pi].edges(nid) {
                         if e.to >= cur_range.start && e.to < cur_range.end {
                             let src_cell = find_range_cell(r_lists[pi].view_of(), nid)
                             if src_cell == cell { continue }
@@ -1556,9 +1507,9 @@ pub fn relink_tiled_layers(
         if !layers[pi].profile.medium.is_walk() { continue }
         for li in 0u64..reg_cfg.links.len() {
             if li < layers[pi].links.len() {
-                if layers[pi].links[li] is .Resolved { pair } {
+                if layers[pi].links.at(li) is .Resolved { pair } {
                     for end in pair {
-                        layers[pi].spans[end.to_u64()].drop_link(li.to_u16())
+                        layers[pi].drop_link(end, li.to_u16())
                         touched[pi].push(end)
                     }
                 }
@@ -1584,7 +1535,7 @@ pub fn relink_tiled_layers(
                 if ca != cb { insert_unique_pair(mut info.joined, canonical_cell_pair(ca, cb)) }
             }
             if li < layers[pi].links.len() {
-                layers[pi].links[li] = move res
+                layers[pi].links.set(li, move res)
             } else {
                 layers[pi].links.push(move res)
             }

@@ -105,7 +105,7 @@ test "film writer reports a failed plane and an independent writer retries in or
 }
 
 test "film writer lease does not survive in a nested process and a second crash reports the cause" {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { std.sys.Clock.Live, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
         let folder = "/tmp/pe-test-film-worker-${std.sys.Process.pid()}-${std.perf.now_ns()}"
         assert (try std.sys.Fs.make_dir_all(folder)).is_ok()
         defer { let _ = try std.sys.Fs.remove_tree(folder) }
@@ -122,7 +122,14 @@ test "film writer lease does not survive in a nested process and a second crash 
         let sent = (try child.write_all(std.bytes.of_str("ready\n").view_of())).is_ok()
         let received = child.read_stdout_within(mut answer, 5_000_000_000u64) catch { _ => 0u64 }
         std.sys.Fs.close_quiet(std.os.from_raw(handle))
+        // A program that another test starts at this moment holds a copy of the lease until it runs.
+        // The helper would hold it for as long as it waits for input.
         let again = detached_worker_lease(folder)
+        let late = std.perf.now_ns() + 5_000_000_000u64
+        while again == -2i32 && std.perf.now_ns() < late {
+            std.sys.Clock.sleep(std.time.millis(2i64))
+            again = detached_worker_lease(folder)
+        }
         let still_running = (child.try_wait() catch { _ => .Some(.Unknown) }) is .None
         child.abort()
         assert sent && received > 0u64

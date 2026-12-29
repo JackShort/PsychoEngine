@@ -266,20 +266,57 @@ pub fn Frame.set_emitter_rate<W: Who>(mut f: Frame, who: W, rate: f32, @caller s
 /// animation edit in the same world step supplies the controls first.
 pub fn Frame.set_expression<W: Who>(mut f: Frame, who: W, name: str, weight: f32, @caller site: std.Site) {
     let id = f.need(site, who)
-    if id.index == NONE { return }
+    let .Some(row) = f.named_row(site, id, FIELD_ANIMATION) else { return }
+    f.data.reserve(name.len())
+    f.append_expression(row, name, weight)
+}
+
+/// The row for one named value of a field, with room for it in the list.
+priv fn Frame.named_row(mut f: Frame, site: std.Site, id: Id, field: u32) -> Option<CommandRow> {
+    if id.index == NONE { return .None }
     let row = if f.answering && f.stands(id) {
         let direct = row_of(OP_SET, f.at, 0u32)
         direct.target = id
-        direct.field = FIELD_ANIMATION
+        direct.field = field
         direct.flags = ROW_DIRECT
         direct
     } else {
-        let .Some(later) = f.same_command(site, id, FIELD_ANIMATION) else { return }
+        let .Some(later) = f.same_command(site, id, field) else { return .None }
         later
     }
     if f.rows.len() == f.rows.cap() { f.rows.reserve(std.num.max(4u64, f.rows.len())) }
-    f.data.reserve(name.len())
-    f.append_expression(row, name, weight)
+    .Some(row)
+}
+
+/// What a material parameter can be: a number, or two, three or four of them
+pub trait ParamValue {
+    fn numbers(v: Self) -> ([f32; 4], u32)
+}
+impl ParamValue for f32 { fn numbers(v: f32) -> ([f32; 4], u32) { ([v, 0.0f32, 0.0f32, 0.0f32], 1u32) } }
+impl ParamValue for [f32; 2] { fn numbers(v: [f32; 2]) -> ([f32; 4], u32) { ([v[0], v[1], 0.0f32, 0.0f32], 2u32) } }
+impl ParamValue for [f32; 3] { fn numbers(v: [f32; 3]) -> ([f32; 4], u32) { ([v[0], v[1], v[2], 0.0f32], 3u32) } }
+impl ParamValue for [f32; 4] { fn numbers(v: [f32; 4]) -> ([f32; 4], u32) { (v, 4u32) } }
+
+/// Set one parameter of the material in a slot of an actor. The others stay as they are. This is the way
+/// for what moves every tick: it writes no text. A `materials` edit in the same world step comes first.
+pub fn Frame.set_material_param<W: Who, V: ParamValue>(mut f: Frame, who: W, slot: str, name: str, value: V, @caller site: std.Site) {
+    let id = f.need(site, who)
+    let .Some(row) = f.named_row(site, id, FIELD_MATERIALS) else { return }
+    let (at, count) = value.numbers()
+    f.data.reserve(slot.len() + name.len() + 1u64)
+    f.append_param(row, slot, name, at, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Frame.append_param(mut f: Frame, base: CommandRow, slot: str, name: str, at: [f32; 4], count: u32) {
+    let row = base
+    let from = f.keep(slot).from
+    f.data.push_byte(0u8)
+    row.key = Span { from, to: f.keep(name).to }
+    row.flags |= ROW_PARAM
+    row.at = at
+    row.number = count
+    f.rows.push(row)
 }
 
 /// The only variable storage is the frame's existing command and text buffers.

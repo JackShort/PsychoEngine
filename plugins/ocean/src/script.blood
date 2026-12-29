@@ -86,7 +86,7 @@ priv fn OceanState.configure(
     weather: world.TickWeather,
     air: |pe_math.Vec3, f32| -> Option<pe_plugin.AtmosphereSample>,
 ) fails { OceanError } {
-    let sp = match s.config.spectral { .Some(now) => now, .None => SpectralConfig.default() }
+    let sp = match s.config.view().spectral { .Some(now) => now, .None => SpectralConfig.default() }
     if arg_number(args, "level") is .Some(x) { sp.level = x }
     if arg_xy(args, "configure", "wind")? is .Some(x) { sp.wind = x }
     if arg_number(args, "fetch") is .Some(x) { sp.fetch = x }
@@ -122,29 +122,19 @@ priv fn OceanState.configure(
         .Some(_) => fail ocean_err("ocean.configure.dry: needs a list")
         .None => .None
     }
-    if (mutating_bodies || mutating_dry) && !s.hydro_dirty {
-        if parsed_bodies is .Some(_) {
-            s.initial_hydro_bodies = .Some(std.mem.replace(mut s.config.bodies, Vec.new<WaterBody>()))
-        } else {
-            s.initial_hydro_bodies = .Some(s.config.bodies.clone())
-        }
-        if parsed_dry is .Some(_) {
-            s.initial_hydro_dry = .Some(std.mem.replace(mut s.config.dry, Vec.new<DryDeck>()))
-        } else {
-            s.initial_hydro_dry = .Some(s.config.dry.clone())
-        }
-        s.hydro_dirty = true
-    }
     if parsed_bodies is .Some(bodies) {
-        s.config.bodies = move bodies
+        let config = s.config.edit()
+        config[0u64].bodies = move bodies
         s.bodies_frame = [0.0f32, 0.0f32, 0.0f32]
     }
     if parsed_dry is .Some(dry) {
-        s.config.dry = move dry
+        let config = s.config.edit()
+        config[0u64].dry = move dry
         s.dry_frame = [0.0f32, 0.0f32, 0.0f32]
     }
-    s.config.spectral = .Some(sp)
-    s.config.validate()?
+    let config = s.config.edit()
+    config[0u64].spectral = .Some(sp)
+    s.config.view().validate()?
     s.spectral_active = true
     s.spectral = SpectralRuntime.from_config(sp, s.world_seed)
     s.rebuild_sea_packet()
@@ -219,10 +209,11 @@ pub fn OceanState.script_command(
         let words = s.sea_packet.len()
         let sea = s.sea_packet.items.slice_mut(0u64, words)
         sea[4u64][1u64] = mask.to_f32()
-        if s.config.spectral is .Some(now) {
+        if s.config.view().spectral is .Some(now) {
             let sp = now
             sp.sources = mask
-            s.config.spectral = .Some(sp)
+            let config = s.config.edit()
+            config[0u64].spectral = .Some(sp)
         }
     } else if method == "airflow" {
         accepted = s.bind_air(args, tick)?
@@ -277,7 +268,7 @@ priv fn Answer.to_json(a: Answer, sample: bool, of: Option<BoundedSurface>) -> s
 
 /// The answer about a lake, a river, a waterfall or the ground's own water
 priv fn OceanState.about_body(s: OceanState, b: BoundedSurface, point: [f32; 3], seconds: f32, sample: bool) -> str {
-    let floor = s.terrain_snapshot.ground_at(point, 0.0f32)
+    let floor = s.terrain_snapshot.view().ground_at(point, 0.0f32)
     let wet = match floor { .Some(y) => y < b.height, .None => true }
     let falls = b.kind is .Waterfall
     let a = Answer {
@@ -300,7 +291,7 @@ priv fn OceanState.about_place(s: OceanState, point: [f32; 3], tick: u32, sample
     let at = pe_math.Vec3.from_array(point)
     let dry_there = s.compiled_hydrology.clipped(at)
     let bounded: Option<BoundedSurface> = if !dry_there && s.compiled_hydrology.configured {
-        s.compiled_hydrology.liquid(s.terrain_snapshot, at, seconds, "", [])
+        s.compiled_hydrology.liquid(s.terrain_snapshot.view(), at, seconds, "", [])
     } else { .None }
 
     if !dry_there && s.spectral_active {
@@ -322,10 +313,10 @@ priv fn OceanState.about_place(s: OceanState, point: [f32; 3], tick: u32, sample
     }
     if bounded is .Some(b) { return s.about_body(b, point, seconds, sample) }
 
-    let old = s.compiled_hydrology.for_body(s.terrain_snapshot, pe_math.Vec2.new(point[0u64], point[2u64]), seconds, "", [])
+    let old = s.compiled_hydrology.for_body(s.terrain_snapshot.view(), pe_math.Vec2.new(point[0u64], point[2u64]), seconds, "", [])
     if old is .Some(b) { return s.about_body(b, point, seconds, sample) }
 
-    let bottom = match s.terrain_snapshot.ground_at(point, 0.0f32) { .Some(y) => y, .None => s.water_y - 10000.0f32 }
+    let bottom = match s.terrain_snapshot.view().ground_at(point, 0.0f32) { .Some(y) => y, .None => s.water_y - 10000.0f32 }
     let a = Answer {
         height: s.water_y
         normal: [0.0f32, 1.0f32, 0.0f32]
@@ -357,8 +348,8 @@ priv fn OceanState.status_json(s: OceanState) -> str {
     put_count(mut out, "impulses", sea[5u64][1u64].to_u64())
     put_count(mut out, "rocks", sea[5u64][2u64].to_u64())
     put_named(mut out, "rain", sea[5u64][3u64])
-    put_count(mut out, "bodies", s.config.bodies.len())
-    put_count(mut out, "dry", s.config.dry.len())
+    put_count(mut out, "bodies", s.config.view().bodies.len())
+    put_count(mut out, "dry", s.config.view().dry.len())
     out.push_raw("}")
     out.into_str()
 }

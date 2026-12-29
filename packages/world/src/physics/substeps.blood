@@ -53,7 +53,7 @@ priv fn find_decks<W: pe_plugin.WaterField>(w: Physics, field: W, is_partial: bo
     let ids = pe_plugin.WaterField.decks(field)
     for i in 0u64..ids.len() {
         let (known, place) = w.find_body(ids[i])
-        if !known || !w.entries[place].pose.enabled {
+        if !known || !w.entries[place].view().pose.enabled {
             out.push(.Gone)
             continue
         }
@@ -61,13 +61,13 @@ priv fn find_decks<W: pe_plugin.WaterField>(w: Physics, field: W, is_partial: bo
             out.push(.Moves { at: place })
             continue
         }
-        let (here, at) = find_u32_sorted(w.sleep_groups.active_bodies.view_of(), place.to_u32())
+        let (here, at) = find_u32_sorted(w.sleep_groups.view().active_bodies.view_of(), place.to_u32())
         if here {
             out.push(.Moves { at: at })
         } else {
-            let e = w.entries[place]
+            let e = w.entries[place].view()
             let q = quat_d(e.pose.rotation)
-            let com = vec3_d(e.body.center_of_mass)
+            let com = vec3_d(e.body.view().center_of_mass)
             out.push(.Rests { place: deck_place(vec3_d(e.pose.translation).add(q.mul_vec3(com)), q, com) })
         }
     }
@@ -76,7 +76,7 @@ priv fn find_decks<W: pe_plugin.WaterField>(w: Physics, field: W, is_partial: bo
 
 /// Gravity, forces and water for the length of substep `s`.
 priv fn kick_substep<W: pe_plugin.WaterField>(
-    entries: [BodyEntry], rules: TickRules, terrain: Terrain, field: W, decks: [Deck], s: u64, mut bodies: [Rigid],
+    entries: [std.Cow<BodyEntry>], rules: TickRules, terrain: Terrain, field: W, decks: [Deck], s: u64, mut bodies: [Rigid],
 ) -> Result<(), str> {
     // In the water of a plugin, the time in the middle of the substep
     let seconds: Option<f32> = match rules.water_tick {
@@ -109,7 +109,7 @@ priv fn kick_substep<W: pe_plugin.WaterField>(
 
 /// Moves all bodies by a substep: first what others ride on, then the riders with it.
 @deterministic
-fn drift_substep(entries: [BodyEntry], rules: TickRules, mut bodies: [Rigid]) -> Result<(), str> {
+fn drift_substep(entries: [std.Cow<BodyEntry>], rules: TickRules, mut bodies: [Rigid]) -> Result<(), str> {
     let from = ridden_states(bodies)
     for i in 0u64..bodies.len() {
         if bodies[i].frame is .None || !bodies[i].is_dynamic() { bodies[i].drift_free(entries, rules.h)? }
@@ -132,7 +132,7 @@ priv fn begin_island(
     links: [LinkItem],
     patches: [WitnessedPatch],
     touches: [TouchItem],
-    cached_manifolds: [CachedManifold],
+    cached_manifolds: [std.Cow<CachedManifold>],
     all: Islands,
     impulses_push: [pe_math.DVec3],
     impulses_twist: [pe_math.DVec3],
@@ -156,10 +156,10 @@ priv fn begin_island(
 @deterministic
 priv fn end_island(
     mut g: SubstepIsland,
-    entries: [BodyEntry],
+    entries: [std.Cow<BodyEntry>],
     bodies: [Rigid],
     touches: [TouchItem],
-    cached_manifolds: [CachedManifold],
+    cached_manifolds: [std.Cow<CachedManifold>],
     island_touches: [u32],
     rules: TickRules,
 ) {
@@ -246,13 +246,13 @@ fn solve_substeps<W: pe_plugin.WaterField>(
     let damping_ratio = w.config.contact_damping_ratio.to_f64()
     let contact_speed = w.config.contact_speed.to_f64()
     // Contacts begin a substep with the forces of the one before
-    let cache = Vec.new<CachedManifold>()
+    let cache = Vec.new<std.Cow<CachedManifold>>()
     if is_partial {
-        for k in 0u64..w.sleep_groups.active_manifolds.len() {
-            cache.push(w.contact_impulses[w.sleep_groups.active_manifolds[k].to_u64()].clone_manifold())
+        for k in 0u64..w.sleep_groups.view().active_manifolds.len() {
+            cache.push(w.contact_impulses[w.sleep_groups.view().active_manifolds[k].to_u64()].clone())
         }
     } else {
-        for k in 0u64..w.contact_impulses.len() { cache.push(w.contact_impulses[k].clone_manifold()) }
+        for k in 0u64..w.contact_impulses.len() { cache.push(w.contact_impulses[k].clone()) }
     }
     let nothing: [u32; 0] = []
     let decks = if rules.water_tick is .Some(_) { find_decks(w, field, is_partial) } else { Vec.new<Deck>() }
@@ -365,7 +365,7 @@ fn solve_substeps<W: pe_plugin.WaterField>(
                 if st.peak_twist > peak_twist[li] { peak_twist[li] = st.peak_twist }
             }
             for i in 0u64..groups[k].out.obs_outs.len() { unseen.push(groups[k].out.obs_outs[i].1) }
-            for i in 0u64..groups[k].out.mf_outs.len() { next.push(groups[k].out.mf_outs[i].1.clone_manifold()) }
+            for i in 0u64..groups[k].out.mf_outs.len() { next.push(groups[k].out.mf_outs[i].1.clone()) }
             for i in 0u64..groups[k].out.dyn_supports.len() {
                 let m = groups[k].out.dyn_supports[i]
                 bodies[m.body_g.to_u64()].mark_support(m.sup_g.to_u64(), m.y)

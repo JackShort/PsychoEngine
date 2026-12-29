@@ -5,9 +5,11 @@ namespace world
 
 /// How an actor is shown now. Nothing if there is no such actor or if it has no pose.
 pub fn Arcade.shown_json(a: Arcade, id: str) -> Option<str> {
-    let .Some(pose) = a.poses.get_view(id) else { return .None }
+    let .Some(who) = a.poses.ref_of(id) else { return .None }
+    let .Some(place) = a.poses.place_of(who) else { return .None }
+    let .Some(pose) = a.poses.val_at_view(place) else { return .None }
     let jb = JsonBuf.with_capacity(256u64)
-    push_actor_pose_json(mut jb, pose, pose.seconds, a.runtime.actor_materials.get_view(id))
+    push_actor_pose_json(mut jb, pose, a.poses.seconds_at(place), a.runtime.actor_materials.get_view(id))
     .Some(jb.into_str())
 }
 
@@ -16,24 +18,24 @@ pub fn Arcade.body_json(a: Arcade, id: str) -> Option<str> {
     let w = a.physics
     let (found, at) = w.find_body(id)
     if !found { return .None }
-    let e = w.entries[at]
+    let e = w.entries[at].view()
     let jb = JsonBuf.with_capacity(512u64)
     push_pose_json(mut jb, e.pose)
     let pose = jb.into_str()
     let out = JsonBuf.with_capacity(pose.len() + 256u64)
     out.push_raw(pose[0u64..pose.len() - 1u64])
     out.push_raw(",\"mass\":")
-    out.push_f32(e.body.mass)
+    out.push_f32(e.body.view().mass)
     out.push_raw(",\"inertia\":")
     out.push_f32_3(w.principal_inertia(id) ?? [0.0f32, 0.0f32, 0.0f32])
     out.push_raw(",\"inertiaOrientation\":")
     out.push_f32_4(w.principal_orientation(id) ?? IDENTITY_QUAT)
     out.push_raw(",\"centerOfMass\":")
-    out.push_f32_3(e.body.center_of_mass)
+    out.push_f32_3(e.body.view().center_of_mass)
     out.push_raw(",\"worldCenterOfMass\":")
     out.push_f32_3(w.center_of_mass(id) ?? [0.0f32, 0.0f32, 0.0f32])
     out.push_raw(",\"autoInertia\":")
-    out.push_bool(e.body.inertia is .None)
+    out.push_bool(e.body.view().inertia is .None)
     out.push_byte(125u8)
     .Some(out.into_str())
 }
@@ -86,11 +88,8 @@ pub fn SimState.outcome_json(s: SimState) -> str {
 /// The same run at its start, with all its inputs and its recorded future. Whoever plays it sees every
 /// tick once more, and this run stays where it is.
 pub fn Run.at_start<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(r: Run<M, P>) -> Result<Run<M, P>, str> {
-    // Its plugins are those of the start, with the tables that they made then
     let plugins = PluginSet.duplicate(r.initial_plugins)
-    let tables = PluginSet.duplicate(r.plugins)
-    PluginSet.move_tables(mut plugins, mut tables)
-    let child = Run.with_plugins(r.initial.clone_state(), r.initial_module.clone_module(), move plugins, "")?
+    let child = Run.with_plugins(r.initial.clone(), r.initial_module.clone_module(), move plugins, "")?
     child.simulation = r.simulation.clone()
     child.is_game = r.is_game
     child.walk = r.walk.duplicate()

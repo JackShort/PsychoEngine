@@ -148,8 +148,30 @@ priv fn same_solid(before: Body, p: SolidPlace, after: Body, q: SolidPlace) -> b
 /// number of bodies or ticks. Slot collisions have no semantic effect. The
 /// exact indexed geometry, including winding, decides whether to reuse.
 struct RecentSolids {
-    slots: Vec<Option<SmallSolid>> = []
+    slots: pe_codec.Pages<Option<std.Cow<SmallSolid>>> = pe_codec.Pages.new<Option<std.Cow<SmallSolid>>>()
     enabled: bool = true
+}
+
+priv const RECENT_SOLIDS: u64 = 1024u64
+
+/// A solid that a rebuilt body needed and the directory did not have, with its slot there
+struct FreshSolid {
+    slot: u64
+    solid: std.Cow<SmallSolid>
+}
+
+priv fn RecentSolids.find(r: RecentSolids, slot: u64) -> Option<std.Cow<SmallSolid>> {
+    if r.slots.is_empty() { .None } else { r.slots.at(slot).to_owned() }
+}
+
+/// Takes up what a rebuilt body had to make.
+fn RecentSolids.keep(mut r: RecentSolids, move fresh: Vec<FreshSolid>) {
+    if fresh.is_empty() { return }
+    if r.slots.is_empty() { for _ in 0u64..RECENT_SOLIDS { r.slots.push(.None) } }
+    for f in move fresh {
+        let FreshSolid { slot, solid } = move f
+        r.slots.set(slot, .Some(move solid))
+    }
 }
 
 struct SmallSolid {
@@ -182,7 +204,7 @@ priv fn MeshTree.take_new(mut t: MeshTree, mut staged: Vec<MeshBvhNode>, made: M
 
 /// The tree over one solid of a body, with its own numbers of corners and faces.
 priv fn MeshTree.add_solid_tree(
-    mut t: MeshTree, mut staged: Vec<MeshBvhNode>, b: Body, run: SolidPlace, mut recent: RecentSolids,
+    mut t: MeshTree, mut staged: Vec<MeshBvhNode>, b: Body, run: SolidPlace, recent: RecentSolids, mut fresh: Vec<FreshSolid>,
 ) {
     // solid_runs already checked the ranges and each triangle's base.
     // Compare borrowed source slices first. A cache hit needs no private
@@ -194,18 +216,13 @@ priv fn MeshTree.add_solid_tree(
     let keep = recent.enabled && run.corners > 0u64 && run.corners <= 48u64 && run.faces <= 64u64
     let slot = 0u64
     if keep {
-        let slots = 1024u64
-        if recent.slots.is_empty() {
-            recent.slots.reserve(slots)
-            for _ in 0u64..slots { recent.slots.push(.None) }
-        }
         let key = ts.len().to_u32()
         for i in [0u64, vs.len() - 1u64] {
             for j in 0u64..3u64 { key = pe.mix(key ^ std.f32.to_bits(vs[i][j])) }
         }
-        slot = key.to_u64() % slots
-        if recent.slots[slot] is .Some(old) && old.matches(vs, ts, by) {
-            t.take_new(mut staged, old.tree, run)
+        slot = key.to_u64() % RECENT_SOLIDS
+        if recent.find(slot) is .Some(old) && old.view().matches(vs, ts, by) {
+            t.take_new(mut staged, old.view().tree, run)
             return
         }
     }
@@ -219,7 +236,7 @@ priv fn MeshTree.add_solid_tree(
     if keep {
         let corners = Vec.with_capacity<[f32; 3]>(run.corners)
         corners.items.copy_from_slice(0u64, vs, 0u64, run.corners)
-        recent.slots[slot] = .Some(SmallSolid { vertices: move corners, triangles: move faces, tree: move made })
+        fresh.push(FreshSolid { slot, solid: std.Cow.new(SmallSolid { vertices: move corners, triangles: move faces, tree: move made }) })
     }
 }
 
@@ -264,7 +281,7 @@ priv fn MeshTree.take_solid(
 }
 
 /// One tree over all solids of a body. Those that `old` has too, at the places in `known`, come from there.
-priv fn MeshTree.of_solids(b: Body, runs: [SolidPlace], old: MeshTree, known: [u64], mut recent: RecentSolids) -> MeshTree {
+priv fn MeshTree.of_solids(b: Body, runs: [SolidPlace], old: MeshTree, known: [u64], recent: RecentSolids, mut fresh: Vec<FreshSolid>) -> MeshTree {
     let t = MeshTree.empty()
     // Runs cover disjoint ranges of faces and corners in ascending order.
     // Reserve the flattened buffers once, including while growing the first
@@ -284,7 +301,7 @@ priv fn MeshTree.of_solids(b: Body, runs: [SolidPlace], old: MeshTree, known: [u
     for i in 0u64..runs.len() {
         let bounds = if known[i] == NEW_SOLID {
             let root = staged.len()
-            t.add_solid_tree(mut staged, b, runs[i], mut recent)
+            t.add_solid_tree(mut staged, b, runs[i], recent, mut fresh)
             staged[root].bounds
         } else {
             let existing = old.solids[known[i]]
@@ -342,16 +359,16 @@ priv fn place_solids(
 
 /// All that contacts need of a body after its checks.
 fn Built.of_body(b: Body) -> Built {
-    let cold = RecentSolids { enabled: false }
-    Built.of_body_with_solids(b, mut cold)
+    let unused = Vec.new<FreshSolid>()
+    Built.of_body_with_solids(b, RecentSolids { enabled: false }, mut unused)
 }
 
-priv fn Built.of_body_with_solids(b: Body, mut recent: RecentSolids) -> Built {
+priv fn Built.of_body_with_solids(b: Body, recent: RecentSolids, mut fresh: Vec<FreshSolid>) -> Built {
     if !b.separate_sections { return Built.of(b.shape) }
     let .Ok(runs) = b.solid_runs() else { return .None }
     let known = Vec.with_capacity<u64>(runs.len())
     for _ in 0u64..runs.len() { known.push(NEW_SOLID) }
-    .Tree { tree: MeshTree.of_solids(b, runs.view_of(), MeshTree.empty(), known.view_of(), mut recent) }
+    .Tree { tree: MeshTree.of_solids(b, runs.view_of(), MeshTree.empty(), known.view_of(), recent, mut fresh) }
 }
 
 // ---------------------------------------------------------------------------
@@ -360,28 +377,33 @@ priv fn Built.of_body_with_solids(b: Body, mut recent: RecentSolids) -> Built {
 
 /// What `next` needs in the place of this body, and where the two shapes differ. That is known only if
 /// the body stays where it is, and if both consist of solids or both have sections.
-fn BodyEntry.remade(mut e: BodyEntry, next: Body, translation: [f32; 3], rotation: [f32; 4], mut recent: RecentSolids) -> (Built, Option<Vec<[[f32; 3]; 2]>>) {
-    let before = e.body
+///
+/// Several bodies can be made anew side by side: what the directory of recent solids lacks comes back
+/// in `fresh`.
+fn BodyEntry.remade(
+    e: BodyEntry, next: Body, translation: [f32; 3], rotation: [f32; 4], recent: RecentSolids, mut fresh: Vec<FreshSolid>,
+) -> (std.Cow<Built>, Option<Vec<[[f32; 3]; 2]>>) {
+    let before: view Body = e.body.view()
     let stays = e.pose.enabled && e.pose.translation == translation && e.pose.rotation == rotation
         && before.kind == next.kind && before.sensor == next.sensor && before.layer == next.layer && before.mask == next.mask
     // A replacement can change body properties without moving any solid.
-    // The caller retires this entry immediately. Move the complete existing
-    // tree when both the indexed mesh and the section boundaries match.
-    if before.separate_sections && next.separate_sections && e.built is .Tree { .. }
+    // Keep the complete tree when both the indexed mesh and the section
+    // boundaries match.
+    if before.separate_sections && next.separate_sections && e.built.view() is .Tree { .. }
         && before.triangle_sections == next.triangle_sections && before.shape == next.shape {
         let change: Option<Vec<[[f32; 3]; 2]>> = if stays { .Some([]) } else { .None }
-        return (std.mem.replace(mut e.built, .None), move change)
+        return (e.built.clone(), move change)
     }
-    if before.separate_sections && next.separate_sections && e.built is .Tree { tree } {
-        let .Ok(runs) = next.solid_runs() else { return (Built.None, Option<Vec<[[f32; 3]; 2]>>.None) }
+    if before.separate_sections && next.separate_sections && e.built.view() is .Tree { tree } {
+        let .Ok(runs) = next.solid_runs() else { return (std.Cow.new(Built.None), Option<Vec<[[f32; 3]; 2]>>.None) }
         let known = known_solids(before, tree.solids.view_of(), next, runs.view_of())
         let change: Option<Vec<[[f32; 3]; 2]>> = .None
         if stays { change = .Some(changed_solids(tree, next, runs.view_of(), known.view_of(), translation, rotation)) }
-        return (Built.Tree { tree: MeshTree.of_solids(next, runs.view_of(), tree, known.view_of(), mut recent) }, move change)
+        return (std.Cow.new(Built.Tree { tree: MeshTree.of_solids(next, runs.view_of(), tree, known.view_of(), recent, mut fresh) }), move change)
     }
     let change: Option<Vec<[[f32; 3]; 2]>> = .None
     if stays { change = changed_sections(before, next, translation, rotation) }
-    (Built.of_body_with_solids(next, mut recent), move change)
+    (std.Cow.new(Built.of_body_with_solids(next, recent, mut fresh)), move change)
 }
 
 /// The bounds of every solid that only one of the two has, or that differs.

@@ -229,7 +229,7 @@ priv fn read_entry_json(id: str, move v: std.json.Value, path: str, mut issues: 
         }
         .Some(_) => { f.issue("frame_motion", "needs [velocity, angularVelocity]"); .None }
     }
-    let scale_basis: Option<std.Box<ScaleBasis>> = match f.object("bodyScale") {
+    let scale_basis: Option<std.Cow<ScaleBasis>> = match f.object("bodyScale") {
         .Some(basis) => read_scale_basis(move basis, body, mut f.found)
         .None => .None
     }
@@ -242,11 +242,11 @@ priv fn read_entry_json(id: str, move v: std.json.Value, path: str, mut issues: 
     .Some(BodyEntry {
         id: id.clone()
         index: 0u32
-        body: move body
+        body: std.Cow.new(move body)
         scale_basis: move scale_basis
         moments: moments
         principal: principal
-        built: move built
+        built: std.Cow.new(move built)
         pose: move pose
         force: force
         torque: torque
@@ -404,10 +404,10 @@ pub fn Physics.from_json(move v: std.json.Value) -> Result<Physics, str> {
             .None => f.issue("shapeVersions.${id}", "needs an unsigned integer")
         }
     }
-    let shape_changes = pe_codec.SortedMap.new<Vec<ShapeChange>>()
+    let shape_changes = pe_codec.SortedMap.new<std.Cow<Vec<ShapeChange>>>()
     for (id, scv) in move f.members("shapeChanges") {
         match read_shape_changes_val(scv) {
-            .Some(list) => { let _ = shape_changes.insert(move id, move list) }
+            .Some(list) => { let _ = shape_changes.insert(move id, std.Cow.new(move list)) }
             .None => f.issue("shapeChanges.${id}", "invalid shape change list")
         }
     }
@@ -416,8 +416,8 @@ pub fn Physics.from_json(move v: std.json.Value) -> Result<Physics, str> {
     let broken_joints = Vec.new<JointBreakEvent>()
     for bf in move f.objects("brokenJoints") { broken_joints.push(read_broken_joint_json(move bf, mut f.found)) }
     let joint_impulses = read_joint_impulses_json(mut f)
-    let contact_impulses = Vec.new<CachedManifold>()
-    for mf in move f.objects("contactImpulses") { contact_impulses.push(read_cached_manifold_json(move mf, mut f.found)) }
+    let contact_impulses = Vec.new<std.Cow<CachedManifold>>()
+    for mf in move f.objects("contactImpulses") { contact_impulses.push(std.Cow.new(read_cached_manifold_json(move mf, mut f.found))) }
     let callbacks_consumed = f.flag("callbacksConsumed", false)
     let body_limit: Option<u64> = match f.maybe("bodyLimit") {
         .None => .None
@@ -456,15 +456,15 @@ pub fn Physics.from_json(move v: std.json.Value) -> Result<Physics, str> {
             pe_codec.cmp_str_bytes(pv[a].id, pv[b].id)
         })
     }
-    let entries = Vec.with_capacity<BodyEntry>(parsed.len())
+    let entries = Vec.with_capacity<std.Cow<BodyEntry>>(parsed.len())
     let indices = BodyIndices.new()
     let holds_ccd = false
     for i in 0u64..order.len() {
         let slot = order[i]
         let idx = indices.take(i)
         let dummy = BodyEntry {
-            id: "", index: 0u32, body: Body.default(), moments: pe_math.DVec3.one(), principal: .None
-            built: .None, pose: Pose {
+            id: "", index: 0u32, body: std.Cow.new(Body.default()), moments: pe_math.DVec3.one(), principal: .None
+            built: std.Cow.new(Built.None), pose: Pose {
                 translation: [0.0f32; 3], rotation: IDENTITY_QUAT, velocity: [0.0f32; 3], angular_velocity: [0.0f32; 3]
                 enabled: false, sleeping: false, grounded: false, support: .None, frame: .None, movement: .None
                 wheels: Vec.new<WheelContact>()
@@ -474,8 +474,8 @@ pub fn Physics.from_json(move v: std.json.Value) -> Result<Physics, str> {
         }
         let e = std.mem.replace(mut parsed[slot], move dummy)
         e.index = idx
-        if e.body.ccd { holds_ccd = true }
-        entries.push(move e)
+        if e.body.view().ccd { holds_ccd = true }
+        entries.push(std.Cow.new(move e))
     }
 
     config.canonicalize()
@@ -484,7 +484,7 @@ pub fn Physics.from_json(move v: std.json.Value) -> Result<Physics, str> {
         water_tick: water_tick
         impulse_rate
         entries: move entries
-        body_slots: Vec.new<u32>()
+        body_slots: std.Cow.new(Vec.new<u32>())
         events: move events
         broken_joints: move broken_joints
         joint_impulses: move joint_impulses
@@ -495,18 +495,18 @@ pub fn Physics.from_json(move v: std.json.Value) -> Result<Physics, str> {
         holds_ccd: holds_ccd
         shape_versions: move shape_versions
         shape_changes: move shape_changes
-        indices: move indices
-        fixed_bvh: QueryBvh.empty()
+        indices: std.Cow.new(move indices)
+        fixed_bvh: std.Cow.new(QueryBvh.empty())
         fixed_bvh_valid: false
-        probe_fixed: ProbeFixed.empty()
-        resting_bvh: QueryBvh.empty()
+        probe_fixed: std.Cow.new(ProbeFixed.empty())
+        resting_bvh: std.Cow.new(QueryBvh.empty())
         resting_bvh_valid: false
-        static_broad_bvh: QueryBvh.empty()
+        static_broad_bvh: std.Cow.new(QueryBvh.empty())
         static_broad_valid: false
         joint_body_cache: Vec.new<(u32, u32)>()
         joint_body_cache_valid: false
         has_sleep_groups: false
-        sleep_groups: SleepGroups.empty()
+        sleep_groups: std.Cow.new(SleepGroups.empty())
         sleep_watch: SleepWatch.default()
     }
     for i in 0u64..cell_owners.len() {
@@ -522,7 +522,8 @@ pub fn Physics.from_json(move v: std.json.Value) -> Result<Physics, str> {
                 }
                 let (found, at) = w.find_body(pid)
                 if !found { return .Err("Unknown piece body ${pid} in pieceOwners") }
-                w.entries[at].owner = .Some(owner.to_owned())
+                let own = w.entries[at].edit()
+                own[0u64].owner = .Some(owner.to_owned())
             }
         }
     }
@@ -542,7 +543,7 @@ pub fn Physics.from_snapshot_json(text: str) -> Result<Physics, str> {
 /// Validates every resumable data dependency of a `Physics` world (`checkpoint.rs::Physics::validate`).
 pub fn Physics.validate(w: Physics) -> Result<(), str> {
     for i in 0u64..w.entries.len() {
-        if w.entries[i].cell_owner is .Some(owner) { w.check_cell(i, owner)? }
+        if w.entries[i].view().cell_owner is .Some(owner) { w.check_cell(i, owner)? }
     }
     w.config.validate()?
     w.check_links()?
@@ -574,10 +575,10 @@ pub fn Physics.validate(w: Physics) -> Result<(), str> {
     }
     let z3: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
     for i in 0u64..w.entries.len() {
-        let e = w.entries[i]
+        let e = w.entries[i].view()
         let id = e.id
         let p = e.pose
-        let b = e.body
+        let b = e.body.view()
         check_transform(p.translation, p.rotation)?
         b.check_motion(p.velocity, p.angular_velocity)?
         if e.scale_basis is .Some(_) && (w.config.plane is .Some(_) || e.cell_owner is .Some(_)) {
@@ -601,7 +602,7 @@ pub fn Physics.validate(w: Physics) -> Result<(), str> {
                 if fr == id || (b.kind is .Static) { true }
                 else {
                     let (found, at) = w.find_body(fr)
-                    !found || !(w.entries[at].pose.frame is .None)
+                    !found || !(w.entries[at].view().pose.frame is .None)
                 }
             }
             .None => false
@@ -685,13 +686,13 @@ pub fn Physics.validate(w: Physics) -> Result<(), str> {
         }
         let (fa, ia) = w.find_body(ev.a)
         if !fa { return .Err("Missing first contact body") }
-        let a_body = w.entries[ia].body
+        let a_body = w.entries[ia].view().body.view()
         let sensor = if ev.b == GROUND_ID {
             a_body.sensor
         } else {
             let (fb, ib) = w.find_body(ev.b)
             if !fb { return .Err("Missing second contact body") }
-            a_body.sensor || w.entries[ib].body.sensor
+            a_body.sensor || w.entries[ib].view().body.view().sensor
         }
         let prev_bad = if i > 0u64 {
             !(cmp_pair_str(w.events[i - 1u64].a, w.events[i - 1u64].b, ev.a, ev.b) is .Less)
@@ -732,24 +733,24 @@ pub fn Physics.validate(w: Physics) -> Result<(), str> {
 
     // Contact impulses validation
     for i in 0u64..w.contact_impulses.len() {
-        let m = w.contact_impulses[i]
+        let m: view CachedManifold = w.contact_impulses[i].view()
         if w.config.plane is .Some(pl) {
             if m.b == GROUND_ID { return .Err("planar checkpoint contains a terrain contact impulse") }
             pl.linear(m.normal)?
         }
         let (fa, ia) = w.find_body(m.a)
         if !fa { return .Err("Missing first contact impulse body") }
-        let a_body = w.entries[ia].body
+        let a_body = w.entries[ia].view().body.view()
         let (sensor, has_dynamic) = if m.b == GROUND_ID {
             (a_body.sensor, a_body.kind is .Dynamic)
         } else {
             let (fb, ib) = w.find_body(m.b)
             if !fb { return .Err("Missing second contact impulse body") }
-            let b_body = w.entries[ib].body
+            let b_body = w.entries[ib].view().body.view()
             (a_body.sensor || b_body.sensor, (a_body.kind is .Dynamic) || (b_body.kind is .Dynamic))
         }
         let prev_bad = if i > 0u64 {
-            !(cmp_pair_str(w.contact_impulses[i - 1u64].a, w.contact_impulses[i - 1u64].b, m.a, m.b) is .Less)
+            !(cmp_pair_str(w.contact_impulses[i - 1u64].view().a, w.contact_impulses[i - 1u64].view().b, m.a, m.b) is .Less)
         } else { false }
         let order_bad = m.b != GROUND_ID && !(pe_codec.cmp_str_bytes(m.a, m.b) is .Less)
         let n_len2 = vec3_d(m.normal).length_squared()

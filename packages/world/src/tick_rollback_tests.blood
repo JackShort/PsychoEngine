@@ -1,0 +1,107 @@
+/// What a tick costs that goes well, and what is left of one that failed.
+namespace world
+
+priv fn actors_json(s: SdkStore) -> str {
+    let b = JsonBuf.with_capacity(4096u64)
+    s.append_snapshot_json(mut b)
+    b.into_str()
+}
+
+/// Whether both hold the very same row for an actor
+priv fn shares_actor(a: SdkStore, b: SdkStore, i: u64) -> bool { a.actors.view()[i].shares(b.actors.view()[i]) }
+
+priv fn change_first_actor(mut game: Arcade) {
+    let target = ActorRef { world_id: game.sdk.world_id.clone(), id: game.sdk.actor(0u64).id.clone(), generation: game.sdk.actor(0u64).generation }
+    let finish: Option<MatchEnd> = .None
+    for value in ["1", "2", "3"] {
+        assert game.apply_intents([ScriptIntent.WriteComponent {
+            owner: "", target: target.clone_ref(), key: "progress", value_json: value.clone()
+        }], 1u32, mut finish) is .Ok(_)
+    }
+    assert game.sdk.actor(0u64).components.get_cloned("progress") == .Some("3")
+}
+
+test "a copy of the actors shares each until one of the two writes to it" {
+    let .Ok(play) = echo_build_arcade() else { assert false; return }
+    let before = actors_json(play.sdk)
+    let kept = play.before_tick()
+    assert play.sdk.actors.shares(kept.sdk.actors)
+    change_first_actor(mut play)
+    assert !shares_actor(play.sdk, kept.sdk, 0u64) && shares_actor(play.sdk, kept.sdk, 1u64)
+    assert actors_json(kept.sdk) == before && actors_json(play.sdk) != before
+    let more = play.sdk.actor(0u64).to_owned()
+    more.id = "late"
+    play.sdk.register_actor(move more)
+    assert kept.sdk.actor_count() + 1u64 == play.sdk.actor_count() && actors_json(kept.sdk) == before
+}
+
+test "a failed tick puts back actors, their order, their bindings and all that a program did to the level" {
+    let .Ok(play) = echo_build_arcade() else { assert false; return }
+    let binding = BehaviorBinding { name: "a", module: "level", params_json: "{}", state_json: "1", initial_state_json: "0" }
+    let own = play.sdk.edit_actor(1u64)
+    own[0u64].bindings.push(binding.clone_binding())
+    own[0u64].bindings.push(move binding)
+    add_motion_binding(mut play)
+    let before = actors_json(play.sdk)
+    let kept = play.before_tick()
+    play.sdk.dedup_bindings()
+    assert play.sdk.actor(1u64).bindings.len() == 1u64
+    change_first_actor(mut play)
+    let list = play.sdk.actors.edit()
+    list[0u64].swap(1u64, 0u64)
+    list[0u64].truncate(1u64)
+    play.timelines = Timelines.empty()
+    play.animated_catalog = AnimatedCatalog.empty()
+    play = move kept
+    assert actors_json(play.sdk) == before && play.sdk.actor(1u64).bindings.len() == 2u64
+    check_motion_binding(play, true)
+    // A copy does not see what comes after it either
+    let fork = play.clone()
+    let _ = play.timelines.actors.remove("one")
+    let _ = play.animated_catalog.actors.remove("one")
+    check_motion_binding(play, false)
+    check_motion_binding(fork, true)
+}
+
+priv fn add_motion_binding(mut play: Arcade) {
+    let motion = ActorMotionBinding {
+        asset: "runner", offset: [0.0, 1.0, 2.0], scale: [1.0, 1.0, 1.0]
+        rotation: [0.0, 0.0, 0.0, 1.0], speed: 2.0, looping: true
+    }
+    let model = ActorModel {
+        asset_id: motion.asset.clone(), default_clip: .Some("stride")
+        speed: motion.speed, looping: motion.looping, visual_translation: motion.offset
+        visual_rotation: motion.rotation, visual_scale: motion.scale, visual_size: motion.scale
+    }
+    let _ = play.timelines.actors.insert("one", move motion)
+    let _ = play.animated_catalog.actors.insert("one", move model)
+}
+
+priv fn check_motion_binding(play: Arcade, present: bool) {
+    assert play.timelines.actors.contains("one") == present
+    assert play.animated_catalog.actors.contains("one") == present
+    if present {
+        let .Some(motion) = play.timelines.actors.get_view("one") else { assert false; return }
+        let .Some(model) = play.animated_catalog.actors.get_view("one") else { assert false; return }
+        assert motion.asset == "runner" && model.default_clip == .Some("stride")
+        assert motion.speed == 2.0 && model.visual_translation[2] == 2.0
+    }
+}
+
+test "a body that rests leaves its actor shared, and even the sign of a zero counts as a move" {
+    let .Ok(play) = echo_build_arcade() else { assert false; return }
+    let at = play.sdk.actor(0u64).translation
+    let turn = play.sdk.actor(0u64).rotation
+    let kept = play.before_tick()
+    play.sdk.follow_body(0u64, at, turn)
+    assert play.sdk.actors.shares(kept.sdk.actors)
+    let shifted = at
+    shifted[0u64] = -0.0f32
+    play.sdk.follow_body(0u64, shifted, turn)
+    assert play.sdk.actor(0u64).translation[0u64].to_bits() == (-0.0f32).to_bits()
+    shifted[0u64] = 0.0f32
+    play.sdk.follow_body(0u64, shifted, turn)
+    assert play.sdk.actor(0u64).translation[0u64].to_bits() == 0u32
+    assert !shares_actor(play.sdk, kept.sdk, 0u64) && shares_actor(play.sdk, kept.sdk, 1u64)
+    assert kept.sdk.actor(0u64).translation == at
+}

@@ -1342,45 +1342,9 @@ pub struct IndexedMotionClip {
     curved: Option<Vec<pe_math.Vec3>>
 }
 
-pub fn IndexedMotionClip.clone_indexed(c: IndexedMotionClip) -> IndexedMotionClip {
-    let fj = Vec.with_capacity<f32>(c.follow_joint.len())
-    for i in 0u64..c.follow_joint.len() { fj.push(c.follow_joint[i]) }
-    let ss = Vec.with_capacity<LocoDescriptor>(c.samples.len())
-    for i in 0u64..c.samples.len() { ss.push(c.samples[i].clone_desc()) }
-    let crv: Option<Vec<pe_math.Vec3>> = match c.curved {
-        .Some(vs) => {
-            let out = Vec.with_capacity<pe_math.Vec3>(vs.len())
-            for i in 0u64..vs.len() { out.push(vs[i]) }
-            .Some(move out)
-        }
-        .None => .None
-    }
-    IndexedMotionClip {
-        kind: c.kind
-        seconds: c.seconds
-        looping: c.looping
-        stride: c.stride
-        yaw: c.yaw
-        follow_joint: move fj
-        samples: move ss
-        curved: move crv
-    }
-}
-
 pub struct MotionIndex {
     pub rig: GaitRig
     pub clips: pe_codec.SortedMap<IndexedMotionClip>
-}
-
-pub fn MotionIndex.clone_index(idx: MotionIndex) -> MotionIndex {
-    let out = pe_codec.SortedMap.new<IndexedMotionClip>()
-    let ks = idx.clips.keys_view()
-    for i in 0u64..ks.len() {
-        if idx.clips.val_at_view(i) is .Some(v) {
-            let _ = out.insert(ks[i].clone(), v.clone_indexed())
-        }
-    }
-    MotionIndex { rig: idx.rig.clone_rig(), clips: move out }
 }
 
 @deterministic
@@ -1947,6 +1911,7 @@ priv fn cast_support_surface(
 pub fn MotionIndex.preview(
     idx: MotionIndex,
     mut pose: ActorPose,
+    mut seconds: f32,
     world_mat: pe_math.Mat4,
     speed: f32,
     floor: f32,
@@ -1956,6 +1921,7 @@ pub fn MotionIndex.preview(
     }
     idx.step_with(
         mut pose,
+        mut seconds,
         .None,
         world_mat,
         speed,
@@ -1981,6 +1947,7 @@ pub fn MotionIndex.preview(
 priv fn MotionIndex.step_with(
     idx: MotionIndex,
     mut pose: ActorPose,
+    mut seconds: f32,
     physics_opt: Option<view Physics>,
     world_mat: pe_math.Mat4,
     speed: f32,
@@ -2056,7 +2023,7 @@ priv fn MotionIndex.step_with(
     }
     let due = std.u32.saturating_sub(tick, gait.tick) >= q.interval
     if changed || moving_now != moving_old || due {
-        let selected = idx.select(local, pose.clip.clone(), pose.seconds * speed, anim.rate * speed)?
+        let selected = idx.select(local, pose.clip.clone(), seconds * speed, anim.rate * speed)?
         let .Some(sel_ci) = idx.clips.index_of(selected.clip) else { return .Err("no selected motion clip") }
         let .Some(sel_clip) = idx.clips.val_at_view(sel_ci) else { return .Err("no selected motion clip") }
         if selected.jump {
@@ -2071,17 +2038,17 @@ priv fn MotionIndex.step_with(
             let fading = q.fade > 0.0f32 && !preview && pose.clip is .Some(_)
             if fading && q.transition_mode == .Inertialize {
                 let rate = if q.mode != .Manual { pe_math.f32_clamp(selected.rate / speed, 0.0f32, 32.0f32) } else { anim.rate }
-                let from = CutSample { clip: pose.clip.clone(), seconds: pose.seconds, rate: anim.rate, looping: gait.previous_looping, scaled: true }
+                let from = CutSample { clip: pose.clip.clone(), seconds, rate: anim.rate, looping: gait.previous_looping, scaled: true }
                 let to = CutSample { clip: .Some(selected.clip.clone()), seconds: selected.seconds / speed, rate, looping: sel_clip.looping, scaled: true }
                 anim.cut_to(q.fade, [move from], [move to])
             } else {
                 let next_fade: Option<ClipFade> = if fading {
-                    .Some(ClipFade { clip: pose.clip.clone(), seconds: pose.seconds, rate: anim.rate, elapsed: 0.0f32, duration: q.fade })
+                    .Some(ClipFade { clip: pose.clip.clone(), seconds, rate: anim.rate, elapsed: 0.0f32, duration: q.fade })
                 } else { .None }
                 anim.replace_transition(move next_fade, .Some(previous_looping))
             }
             pose.clip = .Some(selected.clip.clone())
-            pose.seconds = selected.seconds / speed
+            seconds = selected.seconds / speed
             gait.jumped = true
         }
         gait.looping = sel_clip.looping
@@ -2111,7 +2078,7 @@ priv fn MotionIndex.step_with(
                 break
             }
         }
-        let (point, contact) = cur_clip.sole(i, pose.seconds * speed)
+        let (point, contact) = cur_clip.sole(i, seconds * speed)
         if anim.transition is .Some(tr) {
             if tr.clip is .Some(tname) {
                 if idx.clips.index_of(tname) is .Some(tci) {
@@ -2389,43 +2356,6 @@ pub fn Timelines.empty() -> Timelines {
     }
 }
 
-priv fn clone_motion_map(m: pe_codec.SortedMap<MotionClip>) -> pe_codec.SortedMap<MotionClip> {
-    let out = pe_codec.SortedMap.new<MotionClip>()
-    let ks = m.keys_view()
-    for i in 0u64..ks.len() {
-        if m.val_at_view(i) is .Some(c) {
-            let _ = out.insert(ks[i].clone(), c.clone_clip())
-        }
-    }
-    out
-}
-
-pub fn Timelines.clone_timelines(t: Timelines) -> Timelines {
-    let clips = pe_codec.SortedMap.new<pe_codec.SortedMap<MotionClip>>()
-    let cks = t.clips.keys_view()
-    for i in 0u64..cks.len() {
-        if t.clips.val_at_view(i) is .Some(m) {
-            let _ = clips.insert(cks[i].clone(), clone_motion_map(m))
-        }
-    }
-    let indexes = pe_codec.SortedMap.new<MotionIndex>()
-    let iks = t.indexes.keys_view()
-    for i in 0u64..iks.len() {
-        if t.indexes.val_at_view(i) is .Some(idx) {
-            let _ = indexes.insert(iks[i].clone(), idx.clone_index())
-        }
-    }
-    // The source is already sorted. Copy its dense arrays without a
-    // fresh binary search for every actor in a snapshot.
-    let actors = t.actors.clone_map()
-    Timelines {
-        clips: move clips
-        indexes: move indexes
-        actors: move actors
-        invalid: match t.invalid { .Some(s) => .Some(s.clone()), .None => .None }
-    }
-}
-
 pub fn Timelines.from_project(project: Project) -> Timelines {
     let all = Vec.with_capacity<u64>(project.scene.entities.len())
     for i in 0u64..project.scene.entities.len() { all.push(i) }
@@ -2590,7 +2520,7 @@ fn Timelines.locomote_unlocked(
         }
         let carried = match support {
             .Some(sup_id) => match physics.pose(sup_id) {
-                .Some(body) => match poses.before(sup_id) {
+                .Some(body) => match poses.before_of(sup_id) {
                     .Some(old) => {
                         let local = pe_math.Quat.from_array(old.at.rotation).conjugate()
                             .mul_vec3(previous.sub(pe_math.Vec3.from_array(old.at.translation)))
@@ -2612,8 +2542,10 @@ fn Timelines.locomote_unlocked(
         let velocity = position.sub(carried).scale(HZ.to_f32())
 
         let next_pose = pose_v.clone_pose()
+        let seconds = poses.seconds_at(place)
         let stepped = index.step_with(
             mut next_pose,
+            mut seconds,
             .Some(physics),
             world_mat,
             binding.speed,
@@ -2627,7 +2559,7 @@ fn Timelines.locomote_unlocked(
         if stepped is .Err(why) {
             return .Err("actors.${id}.animation.locomotion: ${why}")
         }
-        poses.set(id, move next_pose)
+        poses.set_with_clock(id, move next_pose, seconds)
     }
     .Ok(())
 }

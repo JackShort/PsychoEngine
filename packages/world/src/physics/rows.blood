@@ -87,24 +87,25 @@ pub fn BodyRef.ground() -> BodyRef { BodyRef { index: GONE, generation: GONE } }
 pub fn Physics.body_ref(w: Physics, id: str) -> Option<BodyRef> {
     let (found, place) = w.find_body(id)
     if !found { return .None }
-    let index = w.entries[place].index
-    .Some(BodyRef { index: index, generation: w.indices.generations[index.to_u64()] })
+    let index = w.entries[place].view().index
+    .Some(BodyRef { index: index, generation: w.indices.view().generations[index.to_u64()] })
 }
 
 /// How many numbers were ever given. All bodies in the order of their numbers are `ref_at` of 0 up to
 /// this.
-pub fn Physics.ref_count(w: Physics) -> u64 { w.indices.places.len() }
+pub fn Physics.ref_count(w: Physics) -> u64 { w.indices.view().places.len() }
 
 /// None if no body has the number `index` now.
 pub fn Physics.ref_at(w: Physics, index: u64) -> Option<BodyRef> {
-    if index >= w.indices.places.len() || w.indices.places[index] == GONE { return .None }
-    .Some(BodyRef { index: index.to_u32(), generation: w.indices.generations[index] })
+    if index >= w.indices.view().places.len() || w.indices.view().places[index] == GONE { return .None }
+    .Some(BodyRef { index: index.to_u32(), generation: w.indices.view().generations[index] })
 }
 
 /// A body with its pose, to be read where it stands. Nothing is copied.
 pub fn Physics.body_at(w: Physics, body: BodyRef) -> Option<view BodyEntry> {
-    let .Some(place) = w.indices.place_of(body) else { return .None }
-    w.entries.get_view(place)
+    let .Some(place) = w.indices.view().place_of(body) else { return .None }
+    let row: view std.Cow<BodyEntry> = w.entries[place]
+    .Some(row.view())
 }
 
 /// One change of one body.
@@ -139,17 +140,18 @@ pub fn Physics.apply_rows(mut w: Physics, rows: [BodyRow]) -> Result<(), str> {
     let pl = w.config.plane
     for i in 0u64..rows.len() {
         let r = rows[i]
-        let .Some(place) = w.indices.place_of(r.body) else {
+        let .Some(place) = w.indices.view().place_of(r.body) else {
             return .Err("Row ${i}: there is no body ${r.body.index} of generation ${r.body.generation}")
         }
-        if w.entries[place].check_change(r.change, r.vector, r.rotation, pl, w.step_rate) is .Err(why) {
-            return .Err("Row ${i}, ${w.entries[place].id}: ${why}")
+        if w.entries[place].view().check_change(r.change, r.vector, r.rotation, pl, w.step_rate) is .Err(why) {
+            return .Err("Row ${i}, ${w.entries[place].view().id}: ${why}")
         }
     }
     for i in 0u64..rows.len() {
         let r = rows[i]
-        if w.indices.place_of(r.body) is .Some(place) {
-            w.entries[place].make_change(r.change, r.vector, r.rotation, pl)
+        if w.indices.view().place_of(r.body) is .Some(place) {
+            let own = w.entries[place].edit()
+            own[0u64].make_change(r.change, r.vector, r.rotation, pl)
             w.touch(place, false)
         }
     }
@@ -162,7 +164,7 @@ pub fn Physics.apply_rows_each(mut w: Physics, rows: [BodyRow]) -> u32 {
     let refused = 0u32
     for i in 0u64..rows.len() {
         let r = rows[i]
-        let done = match w.indices.place_of(r.body) {
+        let done = match w.indices.view().place_of(r.body) {
             .Some(place) => {
                 let taken = w.change(place, r.change, r.vector, r.rotation) is .Ok(_)
                 if taken { w.touch(place, false) }
@@ -198,7 +200,7 @@ pub fn Physics.walk_rows_each(mut w: Physics, rows: [WalkRow]) -> u32 {
     for i in 0u64..rows.len() {
         let r = rows[i]
         let taken = false
-        if w.indices.place_of(r.body) is .Some(place) {
+        if w.indices.view().place_of(r.body) is .Some(place) {
             let request = CharacterMove.default()
             request.displacement = r.displacement
             request.step_height = r.step_height
@@ -211,7 +213,11 @@ pub fn Physics.walk_rows_each(mut w: Physics, rows: [WalkRow]) -> u32 {
                 .Some(pl) => pl.linear(request.displacement) is .Ok(_)
                 .None => true
             }
-            taken = plane_ok && (w.entries[place].walk(request, w.step_rate) is .Ok(_))
+            if plane_ok {
+                let rate = w.step_rate
+                let own = w.entries[place].edit()
+                taken = own[0u64].walk(request, rate) is .Ok(_)
+            }
             if taken { w.touch(place, false) }
         }
         if !taken { refused += 1u32 }

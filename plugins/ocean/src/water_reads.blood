@@ -46,7 +46,7 @@ fn authored_water_state(project: Option<world.Project>, cfg: OceanConfig, tick: 
         state.tick = tick
         let bodies = Option<HydroWorld>.Some(state.bodies_of(arcade.physics))
         state.rebuild_derived(bodies)
-        state.compiled_hydrology.update_wakes(state.terrain_snapshot, bodies, tick.to_f32() / SIM_HZ)
+        state.compiled_hydrology.update_wakes(state.terrain_snapshot.view(), bodies, tick.to_f32() / SIM_HZ)
         return state
     }
     let state = OceanState.new(TerrainSurface.void_dry(), cfg, 0u32, 0.0f32, .None) catch {
@@ -70,13 +70,13 @@ priv fn OceanState.water_point(s: OceanState, point: [f32; 3], seconds: f32) -> 
     let p = pe_math.Vec3.from_array(point)
     if s.compiled_hydrology.clipped(p) { return .None }
     let bounded: Option<HydroSample> = if s.compiled_hydrology.configured || !s.spectral_active {
-        s.compiled_hydrology.sample(s.terrain_snapshot, point, seconds)
+        s.compiled_hydrology.sample(s.terrain_snapshot.view(), point, seconds)
     } else { .None }
     if !s.spectral_active { return bounded }
     let .Some(surf) = pe_plugin.WaterField.sample(s, p, seconds) else { return bounded }
     if bounded is .Some(b) && (b.kind == .Waterfall || b.height >= surf.height) { return bounded }
     let depth = if surf.is_waterfall { 0.0f32 } else { std.f32.max(surf.height - p.y, 0.0f32) }
-    let column: Option<f32> = if !surf.is_waterfall && s.terrain_snapshot.ground_at(point, 0.0f32) is .Some(y) {
+    let column: Option<f32> = if !surf.is_waterfall && s.terrain_snapshot.view().ground_at(point, 0.0f32) is .Some(y) {
         .Some(std.f32.max(surf.height - y, 0.0f32))
     } else { Option<f32>.None }
     .Some(HydroSample {
@@ -123,10 +123,11 @@ fn water_points(
 /// Query the actual committed ocean state. Dry, unconfigured runs do not
 /// allocate a plugin slot. They still accept the same point query.
 pub fn query_water(
-    sim: Option<SimState>, args_json: str, at: world.PluginTick, terrain: world.Terrain, physics: world.Physics,
+    sim: Option<std.Cow<SimState>>, args_json: str, at: world.PluginTick, terrain: world.Terrain, physics: world.Physics,
 ) -> Result<str, str> {
     let args = std.json.Value.parse(args_json) catch { _ => return .Err("malformed water query JSON") }
-    if sim is .Some(s) {
+    if sim is .Some(shared) {
+        let s: view SimState = shared.view()
         let configured = s.ocean.spectral_active || s.ocean.compiled_hydrology.configured
         return .Ok(water_points(s.ocean, args, at.tick, .None, configured, true) catch {
             pe_plugin.PluginError.InvalidCommand { reason } => return .Err(reason)
@@ -139,7 +140,7 @@ pub fn query_water(
     state.tick = at.tick
     let bodies = Option<HydroWorld>.Some(state.bodies_of(physics))
     state.rebuild_derived(bodies)
-    state.compiled_hydrology.update_wakes(state.terrain_snapshot, bodies, at.tick.to_f32() / SIM_HZ)
+    state.compiled_hydrology.update_wakes(state.terrain_snapshot.view(), bodies, at.tick.to_f32() / SIM_HZ)
     .Ok(water_points(state, args, at.tick, .None, false, false) catch {
         pe_plugin.PluginError.InvalidCommand { reason } => return .Err(reason)
         _ => return .Err("invalid water query")

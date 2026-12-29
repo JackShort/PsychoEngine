@@ -16,29 +16,7 @@ pub const VFX_PLUGIN_ID: str = "vfx"
 
 pub struct SimState {
     pub vfx: VfxState
-    pub air_volumes: Vec<world.AirVolume>
-    priv air_volumes_omitted: bool = false
-    priv air_volumes_frame: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
-    priv initial_air_centers: Option<Vec<[f32; 3]>> = .None
-}
-
-pub fn SimState.duplicate(s: SimState) -> SimState {
-    let vols = if s.air_volumes_omitted || s.air_volumes.is_empty() {
-        Vec.new<world.AirVolume>()
-    } else {
-        let out = Vec.with_capacity<world.AirVolume>(s.air_volumes.len())
-        for i in 0u64..s.air_volumes.len() {
-            out.push(world.AirVolume { id: s.air_volumes[i].id.clone(), ..s.air_volumes[i] })
-        }
-        out
-    }
-    SimState {
-        vfx: s.vfx.duplicate()
-        air_volumes: move vols
-        air_volumes_omitted: s.air_volumes_omitted
-        air_volumes_frame: s.air_volumes_frame
-        initial_air_centers: match s.initial_air_centers { .Some(v) => .Some(v.clone()), .None => .None }
-    }
+    pub air_volumes: std.Cow<Vec<world.AirVolume>>
 }
 
 @derive(Copy)
@@ -141,29 +119,15 @@ priv fn sync_vfx_entity_keys_if_changed(mut vfx: VfxState, physics: world.Physic
         let .Some(r) = physics.ref_at(i) else { continue }
         let .Some(entry) = physics.body_at(r) else { continue }
         let u = vfx_key(entry.id)
-        if !contains_entity_key_u32(vfx.entity_key_u32.view_of(), u) {
-            if insert_entity_key_u32(mut vfx.entity_key_u32, u, entry.id.clone()) {
-                let k = "${u}"
-                if vfx.tracking_entity_keys {
-                    vfx.added_entity_keys.push(k.clone())
-                    vfx.added_entity_u32.push(u)
-                }
-                let _ = vfx.entity_keys.insert(move k, entry.id.clone())
-            }
+        if !contains_entity_key_u32(vfx.entity_key_u32.view().view_of(), u) {
+            vfx.learn_entity(u, entry.id.clone())
         }
     }
     for i in 0u64..scount {
         let .Some(id) = poses.key_at(i) else { continue }
         let u = vfx_key(id)
-        if !contains_entity_key_u32(vfx.entity_key_u32.view_of(), u) {
-            if insert_entity_key_u32(mut vfx.entity_key_u32, u, id.to_owned()) {
-                let k = "${u}"
-                if vfx.tracking_entity_keys {
-                    vfx.added_entity_keys.push(k.clone())
-                    vfx.added_entity_u32.push(u)
-                }
-                let _ = vfx.entity_keys.insert(move k, id.to_owned())
-            }
+        if !contains_entity_key_u32(vfx.entity_key_u32.view().view_of(), u) {
+            vfx.learn_entity(u, id.to_owned())
         }
     }
     vfx.last_physics_count = pcount
@@ -370,7 +334,7 @@ pub fn step_tick_world<O: world.PluginServices>(
     others: O,
 ) fails { pe_plugin.PluginError } {
     let prior = state.vfx.collect_prior_lamps()
-    let need_sweeps = plan_uses_scene_collision(state.vfx.plan)
+    let need_sweeps = plan_uses_scene_collision(state.vfx.plan.view())
     let secs = (if at.tick > 0u32 { at.tick - 1u32 } else { 0u32 }).to_f32() / HZ
     let env = LiveWorldEnv {
         tick: at.tick
@@ -386,10 +350,10 @@ pub fn step_tick_world<O: world.PluginServices>(
         terrain
         physics
         poses
-        entity_key_u32: state.vfx.entity_key_u32
-        air_volumes: state.air_volumes
+        entity_key_u32: state.vfx.entity_key_u32.view()
+        air_volumes: state.air_volumes.view()
     }
-    state.vfx.runtime.step_ctx(state.vfx.plan, at.tick, mut env, ctx)
+    state.vfx.runtime.step_ctx(state.vfx.plan.view(), at.tick, mut env, ctx)
     state.vfx.finish_tick_step(at.tick, prior.view_of())?
 }
 
@@ -432,10 +396,10 @@ pub fn vfx_script_command_world<O: world.PluginServices>(
         terrain
         physics
         poses
-        entity_key_u32: state.vfx.entity_key_u32
-        air_volumes: state.air_volumes
+        entity_key_u32: state.vfx.entity_key_u32.view()
+        air_volumes: state.air_volumes.view()
     }
-    vfx_runtime_command_with_env_ctx(mut state.vfx.runtime, state.vfx.plan, method, args, mut env, ctx)?
+    vfx_runtime_command_with_env_ctx(mut state.vfx.runtime, state.vfx.plan.view(), method, args, mut env, ctx)?
 }
 
 // ============================================================================
@@ -638,52 +602,6 @@ impl world.PluginServices for SimState {
         pe_plugin.LightFeed.collect_lights(s.vfx, mut out)
     }
 
-    fn without_tables(s: SimState) -> Option<SimState> {
-        .Some(SimState {
-            vfx: s.vfx.copy_for_step()
-            air_volumes: Vec.new<world.AirVolume>()
-            air_volumes_omitted: true
-            air_volumes_frame: s.air_volumes_frame
-            initial_air_centers: .None
-        })
-    }
-
-    fn take_tables(mut s: SimState, mut from: SimState) {
-        s.vfx.receive_tables(mut from.vfx)
-        if s.air_volumes_omitted {
-            std.mem.swap(mut s.air_volumes, mut from.air_volumes)
-            std.mem.swap(mut s.initial_air_centers, mut from.initial_air_centers)
-            s.air_volumes_frame = from.air_volumes_frame
-            s.air_volumes_omitted = false
-            from.air_volumes_omitted = true
-            let want = s.vfx.runtime.frame
-            if want[0u64] != s.air_volumes_frame[0u64]
-                || want[1u64] != s.air_volumes_frame[1u64]
-                || want[2u64] != s.air_volumes_frame[2u64]
-            {
-                match s.initial_air_centers {
-                    .Some(orig) => {
-                        for i in 0u64..s.air_volumes.len() {
-                            if i < orig.len() {
-                                s.air_volumes[i].center = v3_add(orig[i], want)
-                            }
-                        }
-                    }
-                    .None => {
-                        let df: [f32; 3] = [
-                            want[0u64] - s.air_volumes_frame[0u64],
-                            want[1u64] - s.air_volumes_frame[1u64],
-                            want[2u64] - s.air_volumes_frame[2u64],
-                        ]
-                        for i in 0u64..s.air_volumes.len() {
-                            s.air_volumes[i].center = v3_add(s.air_volumes[i].center, df)
-                        }
-                    }
-                }
-                s.air_volumes_frame = want
-            }
-        }
-    }
 }
 
 priv fn vfx_refused(e: VfxError) -> pe_plugin.PluginError {
@@ -746,7 +664,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         }
         SimState {
             vfx: move vfx
-            air_volumes: clone_air_volumes(project)
+            air_volumes: std.Cow.new(clone_air_volumes(project))
         }
     }
 
@@ -802,21 +720,9 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
 
     fn shift_frame(_p: Sim<O>, mut state: SimState, delta: [f32; 3]) fails { pe_plugin.PluginError } {
         state.vfx.shift(delta)
-        if state.initial_air_centers is .None {
-            let orig = Vec.with_capacity<[f32; 3]>(state.air_volumes.len())
-            for i in 0u64..state.air_volumes.len() {
-                orig.push([
-                    state.air_volumes[i].center[0u64] - state.air_volumes_frame[0u64],
-                    state.air_volumes[i].center[1u64] - state.air_volumes_frame[1u64],
-                    state.air_volumes[i].center[2u64] - state.air_volumes_frame[2u64],
-                ])
-            }
-            state.initial_air_centers = .Some(move orig)
-        }
-        state.air_volumes_frame = v3_add(state.air_volumes_frame, delta)
-        for i in 0u64..state.air_volumes.len() {
-            state.air_volumes[i].center = v3_add(state.air_volumes[i].center, delta)
-        }
+        if state.air_volumes.view().is_empty() { return }
+        let volumes = state.air_volumes.edit()
+        for i in 0u64..volumes[0u64].len() { volumes[0u64][i].center = v3_add(volumes[0u64][i].center, delta) }
     }
 
     fn query(

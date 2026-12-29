@@ -7,23 +7,6 @@ pub const PLAYER_PACKAGE: str = "pe-custom-desktop"
 pub const WEB_PLAYER_PACKAGE: str = "pe-custom-web"
 pub const PE_TOOL_PACKAGE: str = "pe-custom-pe"
 
-/// How a linked `WorldPlugin`'s `SimState` is cloned inside the generated `Linked` set.
-@derive(Eq, Show)
-pub enum SimCloneKind {
-    /// Standard `std.Clone` (`s.slots[0u64].p@I.clone()` + `world.state_without_tables(s.slots[0u64].p@I)`).
-    StdClone
-    /// Explicit inherent cloning method on `SimState` (e.g. `duplicate`, `clone_state`, `clone_sim`).
-    Method { name: str }
-    /// `PluginServices.without_tables(st)` paired with `st.tables.clone_tables()` (e.g. `pe-crowds`, `pe-npc`).
-    WithoutTablesCloneTables
-}
-
-/// One `world.WorldPlugin` package linked into a custom `desktop` or `web` player.
-pub struct LinkedPluginSpec {
-    pub package_name: str
-    pub clone_kind: SimCloneKind
-}
-
 fn player_build_words(release: bool) -> Vec<str> {
     let out = Vec.new<str>()
     out.push("build")
@@ -299,23 +282,14 @@ priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write
 priv fn complain(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes("${line}\n") }
 "#
 
-/// Convenience wrapper for tests / callers with default `StdClone` plugins in `PLAYER_PACKAGE`.
-fn linked_set(linked: [str]) -> str {
-    let specs = Vec.with_capacity<LinkedPluginSpec>(linked.len())
-    for i in 0u64..linked.len() {
-        specs.push(LinkedPluginSpec { package_name: linked[i].clone(), clone_kind: .StdClone })
-    }
-    linked_set_for(namespace_of(PLAYER_PACKAGE), specs.view_of())
-}
+/// The set of a desktop player
+fn linked_set(linked: [str]) -> str { linked_set_for(namespace_of(PLAYER_PACKAGE), linked) }
 
 /// The set of linked `world.WorldPlugin`s in namespace `ns`. Shared by both `desktop` and `web`
 /// custom players so every chosen runtime plugin (first-party or third-party) runs real ticks.
-fn linked_set_for(ns: str, linked: [LinkedPluginSpec]) -> str {
+fn linked_set_for(ns: str, linked: [str]) -> str {
     let fields = ""
     let nothing = ""
-    let copies = ""
-    let light_copies = ""
-    let tables = ""
     let methods = ""
     let enter = ""
     let start = ""
@@ -325,7 +299,6 @@ fn linked_set_for(ns: str, linked: [LinkedPluginSpec]) -> str {
     let names = ""
     let profiles = ""
     let shifts = ""
-    let checkpoint = ""
     let scene_route = ""
     let ask = ""
     let rows = ""
@@ -350,38 +323,23 @@ fn linked_set_for(ns: str, linked: [LinkedPluginSpec]) -> str {
     let pieces_version = ""
     let pieces = ""
     for i in 0u64..linked.len() {
-        let pkg = linked[i].package_name
+        let pkg = linked[i]
         let of = |text: str| -> str { text.replace("@I", "${i}").replace("@N", namespace_of(pkg)) }
-        fields.push(of("    p@I: Option<@N.SimState>\n"))
+        fields.push(of("    p@I: Option<std.Cow<@N.SimState>>\n"))
         nothing.push(of(", p@I: .None"))
-        match linked[i].clone_kind {
-            .StdClone => {
-                copies.push(of(", p@I: s.slots[0u64].p@I.clone()"))
-                light_copies.push(of(", p@I: world.state_without_tables(s.slots[0u64].p@I)"))
-            }
-            .Method { name } => {
-                copies.push(of(", p@I: match s.slots[0u64].p@I { .Some(st) => .Some(st.${name}()), .None => .None }"))
-                light_copies.push(of(", p@I: match s.slots[0u64].p@I { .Some(st) => match world.PluginServices.without_tables(st) { .Some(c) => .Some(move c), .None => .Some(st.${name}()) }, .None => .None }"))
-            }
-            .WithoutTablesCloneTables => {
-                copies.push(of(", p@I: match s.slots[0u64].p@I { .Some(st) => match world.PluginServices.without_tables(st) { .Some(c) => { c.tables = st.tables.clone_tables(); .Some(move c) }, .None => .None }, .None => .None }"))
-                light_copies.push(of(", p@I: match s.slots[0u64].p@I { .Some(st) => world.PluginServices.without_tables(st), .None => .None }"))
-            }
-        }
         methods.push(of("                @Iu64 => out.push(world.methods_of<@N.SimState, Linked, @N.Sim<Linked>>(@N.Sim {}))\n"))
-        tables.push(of("        world.hand_tables(mut s.slots[0u64].p@I, mut from.slots[0u64].p@I)\n"))
         enter.push(of("        roll.enter<@N.SimState, Linked, @N.Sim<Linked>>(@N.Sim {}, project, mut issues)\n"))
-        start.push(of("                @Iu64 => { s.slots[0u64].p@I = world.start_plugin<@N.SimState, Linked, @N.Sim<Linked>>(@N.Sim {}, project, seed, terrain, mut issues) }\n"))
+        start.push(of("                @Iu64 => { s.slots[0u64].p@I = world.start_shared<@N.SimState, Linked, @N.Sim<Linked>>(@N.Sim {}, project, seed, terrain, mut issues) }\n"))
         run.push(of(RUN_ARM))
-        refresh.push(of(RUN_ARM.replace("run_plugin(sim@I(), mut own, phase, at, terrain, s, mut physics, mut poses)", "refresh_linked(sim@I(), mut own, terrain, physics, poses, s)")))
-        states.push(of("        if s.slots[0u64].p@I is .Some(state) { out.put_state(world.WorldPlugin.id(sim@I()), state) }\n"))
+        refresh.push(of(RUN_ARM.replace("run_shared(sim@I(), mut own, phase, at, terrain, s, mut physics, mut poses)", "refresh_shared(sim@I(), mut own, terrain, physics, poses, s)")))
+        states.push(of("        if s.slots[0u64].p@I is .Some(state) { out.put_state(world.WorldPlugin.id(sim@I()), state.view()) }\n"))
         names.push(of("                @Iu64 => { if s.slots[0u64].p@I is .Some(_) { out.push(world.WorldPlugin.id(sim@I())) } }\n"))
-        profiles.push(of("        if s.slots[0u64].p@I is .Some(state) && world.PluginServices.has_profile(state, profile) { return true }\n"))
+        profiles.push(of("        if s.slots[0u64].p@I is .Some(state) && world.PluginServices.has_profile(state.view(), profile) { return true }\n"))
         shifts.push(of(SHIFT_ARM))
         if pkg=="pe-ocean" {
             static_field.push(of(r#"    if @N.static_water(_project) is .Some(field) {
         s.slots.push(LinkedStates { active:true@BLANK })
-        s.slots[0u64].p@I = .Some(move field)
+        s.slots[0u64].p@I = .Some(std.Cow.new(move field))
         s.order.push(@Iu64)
     }
 "#))
@@ -392,14 +350,15 @@ fn linked_set_for(ns: str, linked: [LinkedPluginSpec]) -> str {
     fn sense_npc(mut s: Linked, at: world.PluginTick, a: world.Arcade) -> Result<str, str> {
         if s.slots.is_empty() { return .Ok("") }
         let .Some(own) = std.mem.take(mut s.slots[0u64].p@I) else { return .Ok("") }
-        let result = @N.sense_frame(mut own, at, a, s)
+        let state = own.edit()
+        let result = @N.sense_frame(mut state[0u64], at, a, s)
         s.slots[0u64].p@I = .Some(move own)
         result
     }
 
     fn scene_spots(s: Linked, query: std.json.Value, at: world.PluginTick, a: world.Arcade, actors: [world.ScriptActor]) -> Result<str, str> {
         if !s.slots.is_empty() && s.slots[0u64].p@I is .Some(state) {
-            return @N.scene_spots(s, state.tables, state.storage, query, at, a, actors)
+            return @N.scene_spots(s, state.view().tables.view(), state.view().storage, query, at, a, actors)
         }
         @N.scene_spots(s, @N.NpcWorldTables.empty(), .None, query, at, a, actors)
     }
@@ -410,46 +369,46 @@ fn linked_set_for(ns: str, linked: [LinkedPluginSpec]) -> str {
             scene_route.push(of(r#"    fn scene_route(mut s: Linked, method: str, query: std.json.Value, at: world.PluginTick, mut a: world.Arcade) -> Result<str, str> {
         if s.slots.is_empty() { return .Err("route queries need play.navigation") }
         let .Some(own) = std.mem.take(mut s.slots[0u64].p@I) else { return .Err("route queries need play.navigation") }
-        let result = @N.linked_route(mut own, method, query, at, s, mut a)
+        let state = own.edit()
+        let result = @N.linked_route(mut state[0u64], method, query, at, s, mut a)
         s.slots[0u64].p@I = .Some(move own)
         result
     }
 
 "#))
-            checkpoint.push(of("        if !s.slots.is_empty() { kept.slots[0u64].p@I = s.slots[0u64].p@I.clone() }\n"))
         }
         ask.push(of(ASK_ARM))
-        rows.push(of(ASK_ARM.replace("ask_plugin", "ask_plugin_rows")))
+        rows.push(of(ASK_ARM.replace("ask_shared", "ask_shared_rows")))
         tell.push(of(TELL_ARM))
-        water_there.push(of("        if s.slots[0u64].p@I is .Some(state) && world.PluginServices.has_water(state) { return true }\n"))
-        water.push(of(water_of("water(state, point, seconds)")))
-        shore_rest.push(of(water_of("water_rest_height(state, x, z)")))
-        shore_bank.push(of(water_of("water_bank(state, x, z)")))
-        shore_sand.push(of(water_of("water_sand_fraction(state, x, z, height, noise)")))
-        records.push(of(water_of("water_records(state)")))
-        decks.push(of(water_of("water_decks(state)")))
-        body_water.push(of(water_of("water_for_body(state, point, seconds, body, places)")))
-        clipped.push(of(water_of("water_is_clipped(state, point, body, places)")))
-        waterfall.push(of(water_of("waterfall(state, point, body, places)")))
-        air.push(of(first_of("air(state, point, seconds)")))
-        joint.push(of(first_of("joint(state, entity, joint)")))
+        water_there.push(of("        if s.slots[0u64].p@I is .Some(state) && world.PluginServices.has_water(state.view()) { return true }\n"))
+        water.push(of(water_of("water(state.view(), point, seconds)")))
+        shore_rest.push(of(water_of("water_rest_height(state.view(), x, z)")))
+        shore_bank.push(of(water_of("water_bank(state.view(), x, z)")))
+        shore_sand.push(of(water_of("water_sand_fraction(state.view(), x, z, height, noise)")))
+        records.push(of(water_of("water_records(state.view())")))
+        decks.push(of(water_of("water_decks(state.view())")))
+        body_water.push(of(water_of("water_for_body(state.view(), point, seconds, body, places)")))
+        clipped.push(of(water_of("water_is_clipped(state.view(), point, body, places)")))
+        waterfall.push(of(water_of("waterfall(state.view(), point, body, places)")))
+        air.push(of(first_of("air(state.view(), point, seconds)")))
+        joint.push(of(first_of("joint(state.view(), entity, joint)")))
         current_walk.push(of("                @Iu64 => { if world.plugin_view(s.slots[0u64].p@I) is .Some(state) && world.PluginServices.current_walk(state) is .Some(found) { return .Some(found) } }\n"))
-        walkable.push(of(first_of("walkable(state, point)")))
-        floor.push(of(first_of("floor(state, from, to)")))
-        lights.push(of("                @Iu64 => { if s.slots[0u64].p@I is .Some(state) { world.PluginServices.collect_lights(state, mut out) } }\n"))
-        pieces_version.push(of(first_of("pieces_version(state, entity, alpha)")))
+        walkable.push(of(first_of("walkable(state.view(), point)")))
+        floor.push(of(first_of("floor(state.view(), from, to)")))
+        lights.push(of("                @Iu64 => { if s.slots[0u64].p@I is .Some(state) { world.PluginServices.collect_lights(state.view(), mut out) } }\n"))
+        pieces_version.push(of(first_of("pieces_version(state.view(), entity, alpha)")))
         pieces.push(of(PIECES_ARM))
     }
     let sims = ""
     for i in 0u64..linked.len() {
-        let package = namespace_of(linked[i].package_name)
+        let package = namespace_of(linked[i])
         sims.push("\npriv fn sim${i}() -> ${package}.Sim<Linked> { ${package}.Sim {} }\n")
     }
     SET_TEXT.replace("@NAMESPACE", ns)
-        .replace("@NAMES", names).replace("@CHECKPOINT",checkpoint).replace("@ROUTE",scene_route).replace("@SHIFT", shifts).replace("@PROFILES",profiles)
+        .replace("@NAMES", names).replace("@ROUTE",scene_route).replace("@SHIFT", shifts).replace("@PROFILES",profiles)
         .replace("@STATIC_FIELD", static_field).replace("@BLANK",nothing)
-        .replace("@FIELDS", fields).replace("@NOTHING", nothing).replace("@COPIES", copies)
-        .replace("@LIGHT_COPIES", light_copies).replace("@TABLES", tables).replace("@METHODS", methods)
+        .replace("@FIELDS", fields).replace("@NOTHING", nothing)
+        .replace("@METHODS", methods)
         .replace("@ENTER", enter).replace("@START", start).replace("@RUN", run).replace("@REFRESH", refresh).replace("@STATES", states)
         .replace("@ASK", ask).replace("@ROWS", rows).replace("@TELL", tell).replace("@SIMS", sims)
         .replace("@SHORE_REST", shore_rest)
@@ -468,17 +427,17 @@ priv fn first_of(call: str) -> str {
 
 /// The arm of a question about water. The first plugin that has some answers alone.
 priv fn water_of(call: str) -> str {
-    "                @Iu64 => { if s.slots[0u64].p@I is .Some(state) && world.PluginServices.has_water(state) { return world.PluginServices.${call} } }\n"
+    "                @Iu64 => { if s.slots[0u64].p@I is .Some(state) && world.PluginServices.has_water(state.view()) { return world.PluginServices.${call} } }\n"
 }
 
 /// The same for the pieces, which the plugin writes into the list of the caller
-priv const PIECES_ARM: str = r#"                @Iu64 => { if s.slots[0u64].p@I is .Some(state) && world.PluginServices.pieces_into(state, entity, alpha, mut out) { return true } }
+priv const PIECES_ARM: str = r#"                @Iu64 => { if s.slots[0u64].p@I is .Some(state) && world.PluginServices.pieces_into(state.view(), entity, alpha, mut out) { return true } }
 "#
 
 priv const RUN_ARM: str = r#"                @Iu64 => {
-                    if std.mem.replace(mut s.slots[0u64].p@I, Option<@N.SimState>.None) is .Some(taken) {
+                    if std.mem.replace(mut s.slots[0u64].p@I, Option<std.Cow<@N.SimState>>.None) is .Some(taken) {
                         let own = move taken
-                        let done = world.run_plugin(sim@I(), mut own, phase, at, terrain, s, mut physics, mut poses)
+                        let done = world.run_shared(sim@I(), mut own, phase, at, terrain, s, mut physics, mut poses)
                         s.slots[0u64].p@I = .Some(move own)
                         done?
                     }
@@ -486,24 +445,24 @@ priv const RUN_ARM: str = r#"                @Iu64 => {
 "#
 
 priv const SHIFT_ARM: str = r#"                @Iu64 => {
-                    if std.mem.replace(mut s.slots[0u64].p@I, Option<@N.SimState>.None) is .Some(taken) {
+                    if std.mem.replace(mut s.slots[0u64].p@I, Option<std.Cow<@N.SimState>>.None) is .Some(taken) {
                         let state = move taken
-                        let result = try world.WorldPlugin.shift_frame(sim@I(), mut state, delta)
+                        let result = world.shift_shared(sim@I(), world.WorldPlugin.id(sim@I()), mut state, delta)
                         s.slots[0u64].p@I = .Some(move state)
-                        if result is .Err(e) { return .Err("shift ${world.WorldPlugin.id(sim@I())}: ${e}") }
+                        result?
                     }
                 }
 "#
 
 priv const ASK_ARM: str = r#"        if id == world.WorldPlugin.id(sim@I()) && s.slots[0u64].p@I is .Some(state) {
-            return world.ask_plugin(sim@I(), state, method, args_json, at, terrain, s, physics, poses)
+            return world.ask_shared(sim@I(), state, method, args_json, at, terrain, s, physics, poses)
         }
 "#
 
 priv const TELL_ARM: str = r#"        if id == world.WorldPlugin.id(sim@I()) {
-            if std.mem.replace(mut s.slots[0u64].p@I, Option<@N.SimState>.None) is .Some(taken) {
+            if std.mem.replace(mut s.slots[0u64].p@I, Option<std.Cow<@N.SimState>>.None) is .Some(taken) {
                 let own = move taken
-                let answer = world.tell_plugin(sim@I(), mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+                let answer = world.tell_shared(sim@I(), mut own, method, args_json, at, terrain, s, mut physics, mut poses)
                 s.slots[0u64].p@I = .Some(move own)
                 return answer
             }
@@ -763,8 +722,6 @@ impl pe_plugin.WaterField for Linked {
 }
 
 impl world.PluginSet for Linked {
-    fn tracks_actor_writes(_s: Linked) -> bool { true }
-    fn tracks_body_writes(_s: Linked) -> bool { true }
     fn start(_like: Linked, project: world.Project, seed: u32, terrain: world.Terrain) -> Result<Linked, Vec<world.Issue>> {
         let issues = Vec.new<world.Issue>()
         let roll = world.PluginRoll.new()
@@ -780,22 +737,7 @@ impl world.PluginSet for Linked {
     }
 
     fn duplicate(s: Linked) -> Linked {
-        let out = Linked.new()
-        out.order = s.order.clone()
-        if !s.slots.is_empty() { out.slots.push(LinkedStates { active:true@COPIES }) }
-        out
-    }
-
-    fn copy_for_checkpoint(s: Linked) -> Linked {
-        let kept = world.PluginSet.copy_without_tables(s)
-@CHECKPOINT        move kept
-    }
-
-    fn copy_without_tables(s: Linked) -> Linked {
-        let out = Linked.new()
-        out.order = s.order.clone()
-        if !s.slots.is_empty() { out.slots.push(LinkedStates { active:true@LIGHT_COPIES }) }
-        out
+        Linked { order: s.order.clone(), walk: world.WalkGround.none(), slots: s.slots.clone() }
     }
 
     fn shift_frame(mut s: Linked, delta: [f32; 3]) -> Result<(),str> {
@@ -806,10 +748,6 @@ impl world.PluginSet for Linked {
         }
         .Ok(())
     }
-
-    fn move_tables(mut s: Linked, mut from: Linked) {
-        if s.slots.is_empty() || from.slots.is_empty() { return }
-@TABLES    }
 
 @ROUTE    fn surface_records(s: Linked) -> Vec<u8> { world.PluginServices.water_records(s) }
     fn surface_at(s: Linked, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {

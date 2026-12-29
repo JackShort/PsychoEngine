@@ -114,13 +114,11 @@ fn Ruin.pass(mut r: Ruin, tick: u32) fails { pe_plugin.PluginError } {
     r.finish(tick)?
 }
 
-/// What comes before the physics, as a run does it: with a copy of the state that gets the tables from
-/// the last one
+/// What comes before the physics, as a run does it: beside a copy to fall back on, which shares the
+/// tables with the state
 fn Ruin.begin(mut r: Ruin, tick: u32) fails { pe_plugin.PluginError } {
-    let .Some(next) = world.PluginServices.without_tables(r.state) else { fail stopped("no copy") }
-    if !next.game.models.defs.is_empty() { fail stopped("the tables were copied") }
-    world.PluginServices.take_tables(mut next, mut r.state)
-    r.state = move next
+    let kept = r.state.clone()
+    if !kept.game.models.defs.shares(r.state.game.models.defs) { fail stopped("the tables were copied") }
     let plugin: Sim<Flood> = Sim {}
     let at = world.PluginTick.at(tick, 7u32, 0.0f32)
     world.WorldPlugin.pre_physics(plugin, mut r.state, at, r.ground, r.others, mut r.physics, mut r.poses)?
@@ -286,7 +284,7 @@ test "the water of another plugin splashes, unless the settings say no" {
     }
     let splashes = |s: SimState| -> u64 {
         let n = 0u64
-        for i in 0u64..s.game.wrecks.log.rows.len() { if s.game.wrecks.log.rows[i].water { n += 1u64 } }
+        for i in 0u64..s.game.wrecks.log.rows.view().len() { if s.game.wrecks.log.rows.view()[i].water { n += 1u64 } }
         n
     }
     assert splashes(wet.state) > 0u64 && splashes(dry.state) == 0u64
@@ -430,10 +428,6 @@ impl world.PluginSet for OneRuin {
     }
 
     fn duplicate(s: OneRuin) -> OneRuin { OneRuin { ruin: s.ruin.clone() } }
-
-    fn copy_without_tables(s: OneRuin) -> OneRuin { OneRuin { ruin: world.state_without_tables(s.ruin) } }
-
-    fn move_tables(mut s: OneRuin, mut from: OneRuin) { world.hand_tables(mut s.ruin, mut from.ruin) }
 
     fn run(
         mut s: OneRuin, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,

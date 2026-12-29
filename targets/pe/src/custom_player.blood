@@ -80,7 +80,7 @@ fn PlayerFiles.gather_runtime(
     }
     let members = Vec.new<str>()
     members.push("program")
-    let specs = Vec.new<LinkedPluginSpec>()
+    let specs = Vec.new<str>()
     let pkg_name = if is_web { WEB_PLAYER_PACKAGE } else { PLAYER_PACKAGE }
 
     let out_len = windows_utf16_len(normalize_path(output_hint))
@@ -99,11 +99,11 @@ fn PlayerFiles.gather_runtime(
         if p.files.contains("${place}/package.blood") || p.in_world.contains(name) {
             return .Err(refuse("the plugin '${name}' is given twice"))
         }
-        let (needs, ckind) = p.add_outside_runtime(outside[i], place, known, is_web)?
+        let needs = p.add_outside_runtime(outside[i], place, known, is_web)?
         for j in 0u64..needs.len() { wanted.push(needs[j].clone()) }
         members.push(place)
         p.in_world.push(name.clone())
-        specs.push(LinkedPluginSpec { package_name: move name, clone_kind: move ckind })
+        specs.push(name)
     }
 
     let live_cinema = false
@@ -120,10 +120,9 @@ fn PlayerFiles.gather_runtime(
                     return .Err(refuse(why))
                 }
             }
-            let ckind = detect_clone_kind(own, ns)
             wanted.push(name.clone())
             p.in_world.push(name.clone())
-            specs.push(LinkedPluginSpec { package_name: move name, clone_kind: move ckind })
+            specs.push(name)
         } else {
             // The optional sequence transport is a presentation dependency,
             // not a world plugin. It owns no simulation state or tick hook.
@@ -139,7 +138,7 @@ fn PlayerFiles.gather_runtime(
 
     pe_codec.sort_strings(mut members)
     pe_codec.sort_strings(mut p.in_world)
-    sort_linked_specs(mut specs)
+    specs.sort()
 
     p.put("workspace.blood", player_workspace(members.view_of()))
     p.add_runtime_sources(root, is_web, live_cinema)?
@@ -181,7 +180,7 @@ pub fn PlayerFiles.gather_pe(
 
     let cat = plugin_catalog()
     let chosen_pkgs = Vec.new<str>()
-    let runtime_specs = Vec.new<LinkedPluginSpec>()
+    let runtime_specs = Vec.new<str>()
     for i in 0u64..cat.len() {
         if filter.has(i) {
             let pkg = cat[i].package_name.clone()
@@ -191,7 +190,7 @@ pub fn PlayerFiles.gather_pe(
                 let own = read_folder_for_build("${root}/${folder}/src",true)?
                 let ns = namespace_of(pkg)
                 if missing_of_plugin(own,ns) is .None {
-                    runtime_specs.push(LinkedPluginSpec { package_name:pkg.clone(),clone_kind:detect_clone_kind(own,ns) })
+                    runtime_specs.push(pkg.clone())
                 }
             }
             wanted.push(pkg.clone())
@@ -221,7 +220,7 @@ pub fn PlayerFiles.gather_pe(
         let own = read_folder_for_build(outside[i].path,true)?
         let ns = namespace_of(name)
         if missing_of_plugin(own,ns) is .None {
-            runtime_specs.push(LinkedPluginSpec { package_name:name.clone(),clone_kind:detect_clone_kind(own,ns) })
+            runtime_specs.push(name.clone())
         }
         for j in 0u64..needs.len() { wanted.push(needs[j].clone()) }
         members.push(place)
@@ -241,7 +240,7 @@ pub fn PlayerFiles.gather_pe(
     let has_importers = filter.has(IDX_IMPORTERS)
     let has_light_baker = filter.has(IDX_LIGHT_BAKER)
     let has_fluid_studio = filter.has(IDX_FLUID_STUDIO)
-    sort_linked_specs(mut runtime_specs)
+    runtime_specs.sort()
     for i in 0u64..pe_names.len() {
         let rel = pe_names[i]
         if rel == "fluid_recipe.blood" && !has_fluid_studio { continue }
@@ -806,33 +805,6 @@ pub fn NetworkListenerHost.close_all(move h: NetworkListenerHost) needs { std.sy
 }
 "#
 
-priv fn sort_linked_specs(mut specs: Vec<LinkedPluginSpec>) {
-    let n = specs.len()
-    for i in 0u64..n {
-        let j = i
-        while j > 0u64 && specs[j - 1u64].package_name > specs[j].package_name {
-            let tmp = LinkedPluginSpec {
-                package_name: specs[j].package_name.clone()
-                clone_kind: clone_sim_kind(specs[j].clone_kind)
-            }
-            specs[j] = LinkedPluginSpec {
-                package_name: specs[j - 1u64].package_name.clone()
-                clone_kind: clone_sim_kind(specs[j - 1u64].clone_kind)
-            }
-            specs[j - 1u64] = move tmp
-            j -= 1u64
-        }
-    }
-}
-
-priv fn clone_sim_kind(k: SimCloneKind) -> SimCloneKind {
-    match k {
-        .StdClone => .StdClone
-        .Method { name } => .Method { name: name.clone() }
-        .WithoutTablesCloneTables => .WithoutTablesCloneTables
-    }
-}
-
 priv fn PlayerFiles.copy_transitive_deps(
     mut p: PlayerFiles,
     root: str,
@@ -971,14 +943,14 @@ priv fn collect_outside_deps(
     .Ok(move needs)
 }
 
-/// Copies a third-party runtime plugin (`WorldPlugin`) and returns its engine deps & clone strategy.
+/// Copies a third-party runtime plugin (`WorldPlugin`) and returns its engine deps.
 priv fn PlayerFiles.add_outside_runtime(
     mut p: PlayerFiles,
     plugin: ThirdPartyPlugin,
     place: str,
     known: pe_codec.SortedMap<str>,
     is_web: bool,
-) -> Result<(Vec<str>, SimCloneKind), engine.EngineFault> needs { std.sys.Fs } {
+) -> Result<Vec<str>, engine.EngineFault> needs { std.sys.Fs } {
     let name = plugin.package_name
     let (found, manifest) = read_outside_checked(plugin)?
     if is_web {
@@ -990,11 +962,10 @@ priv fn PlayerFiles.add_outside_runtime(
     if missing_of_plugin(found, ns) is .Some(what) {
         return .Err(refuse("the package '${name}' holds no plugin that the world can call: it lacks ${what}. See packages/world/src/plugin_contract.blood."))
     }
-    let ckind = detect_clone_kind(found, ns)
     let needs = collect_outside_deps(name, manifest, known)?
     p.add_folder(place, found)
     p.put("${place}/package.blood", without_sources(strip_test_deps(manifest), known))
-    .Ok((move needs, move ckind))
+    .Ok(move needs)
 }
 
 /// Copies a third-party authoring plugin (`AuthorPlugin`) for `--target pe`.
@@ -1098,25 +1069,6 @@ priv fn missing_of_plugin(files: pe_codec.SortedMap<Vec<u8>>, namespace_name: st
     if !has_state { return .Some("'pub struct SimState' in the namespace ${namespace_name}") }
     if !has_sim { return .Some("'pub struct Sim<O>' in the namespace ${namespace_name}") }
     .None
-}
-
-/// Detects how `SimState` in `namespace_name` is cloned inside the generated `Linked` set.
-fn detect_clone_kind(files: pe_codec.SortedMap<Vec<u8>>, namespace_name: str) -> SimCloneKind {
-    let has_without_tables = false
-    let has_clone_tables = false
-    let names = files.keys_view()
-    for i in 0u64..names.len() {
-        if !names[i].ends_with(".blood") || names[i].ends_with("_tests.blood") { continue }
-        let text = text_of(files, names[i])
-        if !text.contains("namespace ${namespace_name}\n") { continue }
-        if text.contains("pub fn SimState.duplicate(") { return .Method { name: "duplicate" } }
-        if text.contains("pub fn SimState.clone_state(") { return .Method { name: "clone_state" } }
-        if text.contains("pub fn SimState.clone_sim(") { return .Method { name: "clone_sim" } }
-        if text.contains("fn without_tables(") { has_without_tables = true }
-        if text.contains(".clone_tables(") { has_clone_tables = true }
-    }
-    if has_without_tables && has_clone_tables { return .WithoutTablesCloneTables }
-    .StdClone
 }
 
 // --- Manifests. Only what a custom workspace needs to know of them is read.

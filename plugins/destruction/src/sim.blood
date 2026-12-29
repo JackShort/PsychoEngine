@@ -13,7 +13,8 @@ pub const MAX_SNAPSHOT_COLLECTIONS: u64 = 4096u64
 pub const MAX_SNAPSHOT_NODES: u64       = 1048576u64
 pub const MAX_SNAPSHOT_CONFIG: u64      = 268435456u64
 
-/// Complete deterministic runtime state for `pe-destruction`.
+/// Complete deterministic runtime state for `pe-destruction`. A copy of it shares the tables, the
+/// assemblies, the wrecks and the packets with it until one of the two changes them.
 pub struct DestructionState {
     /// Compiler-checked floating-origin anchor (`@world_coord` + `std.WorldPos`).
     pub world_anchor: DestructionWorldAnchor
@@ -22,7 +23,7 @@ pub struct DestructionState {
     /// Active plugin configuration (`game.pluginConfigs["destruction"]`).
     pub config: DestructionConfig
     /// Authoritative destructible assemblies keyed by sorted entity ID.
-    pub collections: pe_codec.SortedMap<CollectionRuntime>
+    pub collections: pe_codec.SortedMap<std.Cow<CollectionRuntime>>
     /// Authoritative node ownership bindings keyed by sorted entity ID.
     pub nodes: pe_codec.SortedMap<NodeComponent>
     /// The tables of the breakable models, which no tick changes.
@@ -30,17 +31,13 @@ pub struct DestructionState {
     /// Breakable models runtime (single-entity + Cluster Unions + cache tracks).
     pub wrecks: Wrecks
     /// Derived 128-byte WebGPU debris source packets (rebuilt on `post_physics` and `restore`).
-    pub debris_packets: Vec<DebrisPacket>
+    pub debris_packets: std.Cow<Vec<DebrisPacket>>
     /// Embedded deterministic physics & terrain world for standalone / Wasm32 simulation.
     pub physics: PhysicsWorld
     /// Optional external ocean water height sample (zero coupling to `pe-ocean`).
     pub water_sample: WaterHeightOverride
     /// Optional external atmosphere wind sample (zero coupling to `pe-atmosphere`).
     pub atmo_sample: WindSampleOverride
-    /// Transient flags set only on table-stripped staged/checkpoint copies until
-    /// `receive_tables` swaps immutable `config` / unmodified `wrecks.unions` back.
-    pub config_omitted: bool = false
-    pub unions_omitted: bool = false
 }
 
 pub fn DestructionState.default() -> DestructionState {
@@ -48,158 +45,14 @@ pub fn DestructionState.default() -> DestructionState {
         world_anchor: DestructionWorldAnchor.zero()
         tick: 0u32
         config: DestructionConfig.default()
-        collections: pe_codec.SortedMap.new<CollectionRuntime>()
+        collections: pe_codec.SortedMap.new<std.Cow<CollectionRuntime>>()
         nodes: pe_codec.SortedMap.new<NodeComponent>()
         models: WreckModels.new()
         wrecks: Wrecks.new()
-        debris_packets: Vec.new<DebrisPacket>()
+        debris_packets: std.Cow.new(Vec.new<DebrisPacket>())
         physics: PhysicsWorld.new()
         water_sample: WaterHeightOverride.none()
         atmo_sample: WindSampleOverride.none()
-    }
-}
-
-priv fn copy_wrecks_fast(w: Wrecks, omit_unions: bool) -> Wrecks {
-    let fields = Vec.with_capacity<ScheduledWreckField>(w.fields.len())
-    for i in 0u64..w.fields.len() { fields.push(w.fields[i].duplicate()) }
-    let unions = if omit_unions || w.unions.is_empty() {
-        pe_codec.SortedMap.new<Vec<str>>()
-    } else {
-        let ukeys = w.unions.keys_cloned()
-        let uvals = Vec.with_capacity<Vec<str>>(w.unions.len())
-        for i in 0u64..w.unions.len() {
-            let ms = w.unions.val(i)
-            let cp = Vec.with_capacity<str>(ms.len())
-            for j in 0u64..ms.len() { cp.push(ms[j].clone()) }
-            uvals.push(move cp)
-        }
-        pe_codec.SortedMap.from_sorted(move ukeys, move uvals)
-    }
-    let caches = if w.caches.is_empty() {
-        pe_codec.SortedMap.new<CacheTrack>()
-    } else {
-        let ckeys = w.caches.keys_cloned()
-        let cvals = Vec.with_capacity<CacheTrack>(w.caches.len())
-        for i in 0u64..w.caches.len() { cvals.push(w.caches.val(i).duplicate()) }
-        pe_codec.SortedMap.from_sorted(move ckeys, move cvals)
-    }
-    let recorders = if w.recorders.is_empty() {
-        pe_codec.SortedMap.new<CacheRecorder>()
-    } else {
-        let rkeys = w.recorders.keys_cloned()
-        let rvals = Vec.with_capacity<CacheRecorder>(w.recorders.len())
-        for i in 0u64..w.recorders.len() { rvals.push(w.recorders.val(i).duplicate()) }
-        pe_codec.SortedMap.from_sorted(move rkeys, move rvals)
-    }
-    let playbacks = if w.playbacks.is_empty() {
-        pe_codec.SortedMap.new<CachePlayback>()
-    } else {
-        let pkeys = w.playbacks.keys_cloned()
-        let pvals = Vec.with_capacity<CachePlayback>(w.playbacks.len())
-        for i in 0u64..w.playbacks.len() { pvals.push(w.playbacks.val(i).duplicate()) }
-        pe_codec.SortedMap.from_sorted(move pkeys, move pvals)
-    }
-    Wrecks {
-        clock: w.clock
-        removes_sleepers: w.removes_sleepers
-        live: w.live.duplicate()
-        log: w.log.duplicate()
-        fields: move fields
-        next_field: w.next_field
-        unions: move unions
-        unions_dirty: w.unions_dirty
-        caches: move caches
-        recorders: move recorders
-        playbacks: move playbacks
-    }
-}
-
-pub fn DestructionState.duplicate(s: DestructionState) -> DestructionState {
-    s.copy_runtime_impl(s.models.duplicate(), s.config_omitted, s.unions_omitted)
-}
-
-fn DestructionState.copy_runtime(s: DestructionState, move tables: WreckModels) -> DestructionState {
-    s.copy_runtime_impl(move tables, s.config_omitted, s.unions_omitted)
-}
-
-/// Copies only the mutable simulation state for a staged or worker tick,
-/// omitting immutable `models`, immutable `config`, and unmodified `wrecks.unions`
-/// so `receive_tables` can transfer them in O(1) via swap.
-pub fn DestructionState.copy_for_step(s: DestructionState) -> DestructionState {
-    s.copy_runtime_impl(WreckModels.new(), true, !s.wrecks.unions_dirty)
-}
-
-/// Transfers immutable `models`, `config`, and clean `wrecks.unions` in O(1)
-/// between a staged/checkpointed `DestructionState` and its predecessor.
-pub fn DestructionState.receive_tables(mut dst: DestructionState, mut src: DestructionState) {
-    std.mem.swap(mut dst.models, mut src.models)
-    if dst.config_omitted {
-        std.mem.swap(mut dst.config, mut src.config)
-        dst.config_omitted = false
-        src.config_omitted = true
-    }
-    if dst.unions_omitted {
-        if !src.wrecks.unions_dirty && !src.unions_omitted {
-            std.mem.swap(mut dst.wrecks.unions, mut src.wrecks.unions)
-            src.unions_omitted = true
-        } else {
-            dst.wrecks.unions = dst.models.authored_unions()
-        }
-        dst.unions_omitted = false
-    }
-}
-
-priv fn DestructionState.copy_runtime_impl(
-    s: DestructionState, move tables: WreckModels, omit_config: bool, omit_unions: bool,
-) -> DestructionState {
-    let cols = if s.collections.is_empty() {
-        pe_codec.SortedMap.new<CollectionRuntime>()
-    } else {
-        let ckeys = s.collections.keys_cloned()
-        let cvals = Vec.with_capacity<CollectionRuntime>(s.collections.len())
-        for i in 0u64..s.collections.len() { cvals.push(s.collections.val(i).duplicate()) }
-        pe_codec.SortedMap.from_sorted(move ckeys, move cvals)
-    }
-    let nds = if s.nodes.is_empty() {
-        pe_codec.SortedMap.new<NodeComponent>()
-    } else {
-        let nkeys = s.nodes.keys_cloned()
-        let nvals = Vec.with_capacity<NodeComponent>(s.nodes.len())
-        for i in 0u64..s.nodes.len() { nvals.push(s.nodes.val(i).duplicate()) }
-        pe_codec.SortedMap.from_sorted(move nkeys, move nvals)
-    }
-    let pkts = Vec.with_capacity<DebrisPacket>(s.debris_packets.len())
-    for i in 0u64..s.debris_packets.len() { pkts.push(s.debris_packets[i]) }
-    let phys = PhysicsWorld.new()
-    phys.gravity = s.physics.gravity
-    phys.max_bodies = s.physics.max_bodies
-    phys.terrain = s.physics.terrain
-    if !s.physics.bodies.is_empty() {
-        let bkeys = s.physics.bodies.keys_cloned()
-        let bvals = Vec.with_capacity<BodyRecord>(s.physics.bodies.len())
-        for i in 0u64..s.physics.bodies.len() { bvals.push(s.physics.bodies.val(i).duplicate()) }
-        phys.bodies = pe_codec.SortedMap.from_sorted(move bkeys, move bvals)
-    }
-    if !s.physics.poses.is_empty() {
-        let pkeys = s.physics.poses.keys_cloned()
-        let pvals = Vec.with_capacity<EntityPose>(s.physics.poses.len())
-        for i in 0u64..s.physics.poses.len() { pvals.push(s.physics.poses.val(i).to_owned()) }
-        phys.poses = pe_codec.SortedMap.from_sorted(move pkeys, move pvals)
-    }
-    DestructionState {
-        world_anchor: s.world_anchor.clone()
-        tick: s.tick
-        config: if omit_config { DestructionConfig.default() } else { s.config.duplicate() }
-        collections: move cols
-        nodes: move nds
-        models: move tables
-        wrecks: copy_wrecks_fast(s.wrecks, omit_unions)
-        debris_packets: move pkts
-        physics: move phys
-        water_sample: s.water_sample
-        atmo_sample: s.atmo_sample
-        config_omitted: omit_config
-        unions_omitted: omit_unions
     }
 }
 
@@ -210,30 +63,30 @@ pub fn DestructionState.strike(mut s: DestructionState, tick: u32, target: Optio
 }
 
 pub fn DestructionState.is_dormant(s: DestructionState) -> bool {
-    s.collections.len() == 0u64 && s.nodes.len() == 0u64 && s.models.defs.len() == 0u64 && s.debris_packets.len() == 0u64
+    s.collections.len() == 0u64 && s.nodes.len() == 0u64 && s.models.defs.len() == 0u64 && s.debris_packets.view().len() == 0u64
 }
 
 pub fn DestructionState.from_config(cfg: DestructionConfig) -> DestructionState fails { DestructionError } {
     cfg.validate()?
     let state = DestructionState.default()
-    state.config = cfg.duplicate()
-    for i in 0u64..cfg.assemblies.len() {
-        let asm = cfg.assemblies[i]
+    state.config = cfg.clone()
+    for i in 0u64..cfg.assemblies.view().len() {
+        let asm = cfg.assemblies.view()[i]
         let rt = CollectionRuntime {
             id: asm.id.clone()
-            collection: asm.collection.duplicate()
-            links: asm.links.duplicate()
-            dispatch: asm.dispatch.duplicate()
-            scheduled: asm.scheduled.duplicate()
-            history: asm.history.duplicate()
-            contact_tail: asm.contact_tail.duplicate()
-            fragment_policy: match asm.fragment_policy { .Some(v) => .Some(v.duplicate()), .None => .None }
-            debris: match asm.debris { .Some(v) => .Some(v.duplicate()), .None => .None }
+            collection: asm.collection.clone()
+            links: asm.links.clone()
+            dispatch: asm.dispatch.clone()
+            scheduled: asm.scheduled.clone()
+            history: asm.history.clone()
+            contact_tail: asm.contact_tail.clone()
+            fragment_policy: match asm.fragment_policy { .Some(v) => .Some(v.clone()), .None => .None }
+            debris: match asm.debris { .Some(v) => .Some(v.clone()), .None => .None }
             submerged: PartSet.default()
             cached_graph: .None
         }
         rt.normalize()
-        let _ = state.collections.insert(asm.id.clone(), move rt)
+        let _ = state.collections.insert(asm.id.clone(), std.Cow.new(move rt))
     }
     state.rebuild_derived()
     state
@@ -242,13 +95,13 @@ pub fn DestructionState.from_config(cfg: DestructionConfig) -> DestructionState 
 pub fn DestructionState.add_collection(mut s: DestructionState, move rt: CollectionRuntime) {
     let id = rt.id.clone()
     rt.normalize()
-    let _ = s.collections.insert(move id, move rt)
+    let _ = s.collections.insert(move id, std.Cow.new(move rt))
     s.rebuild_derived()
 }
 
 pub fn DestructionState.add_node(mut s: DestructionState, id: str, move node: NodeComponent) {
     if node.owner is .Some(own) {
-        if s.collections.get_view(own) is .Some(rt) {
+        if assembly_in(s.collections, own) is .Some(rt) {
             node.members.fit(rt.size().parts)
         }
     }
@@ -259,14 +112,14 @@ pub fn DestructionState.rebuild_derived(mut s: DestructionState) {
     let cap0 = s.config.max_debris_packets.to_u64()
     let cap = if cap0 < MAX_DEBRIS_PACKETS { cap0 } else { MAX_DEBRIS_PACKETS }
     let wsrcs = s.wrecks.debris_sources(s.models)
-    s.debris_packets = rebuild_debris_packets(
+    s.debris_packets.set(rebuild_debris_packets(
         s.collections,
         wsrcs.view_of(),
         s.tick,
         cap,
         s.config.max_debris_fragments,
         s.config.default_wind,
-    )
+    ))
 }
 
 pub fn DestructionState.sync_world_anchor(mut s: DestructionState) {
@@ -276,7 +129,7 @@ pub fn DestructionState.sync_world_anchor(mut s: DestructionState) {
     let floors = Vec.new<std.WorldPos>()
     let ckeys = s.collections.keys_cloned()
     for i in 0u64..ckeys.len() {
-        let .Some(rt) = s.collections.get_view(ckeys[i]) else { continue }
+        let .Some(rt) = assembly_in(s.collections, ckeys[i]) else { continue }
         if rt.collection.support is .None {
             let r = rt.collection.rest
             rests.push(std.WorldPos.new(r[0u64].to_f64(), r[1u64].to_f64(), r[2u64].to_f64()))
@@ -300,14 +153,14 @@ pub fn DestructionState.sync_world_anchor(mut s: DestructionState) {
             floors.push(std.WorldPos.new(0.0f64, d.floor.to_f64(), 0.0f64))
         }
     }
-    let pkts = Vec.with_capacity<std.WorldPos>(s.debris_packets.len())
-    for i in 0u64..s.debris_packets.len() {
-        let p = s.debris_packets[i].rows[0u64]
+    let pkts = Vec.with_capacity<std.WorldPos>(s.debris_packets.view().len())
+    for i in 0u64..s.debris_packets.view().len() {
+        let p = s.debris_packets.view()[i].rows[0u64]
         pkts.push(std.WorldPos.new(p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()))
     }
-    let wpts = Vec.with_capacity<std.WorldPos>(s.wrecks.log.rows.len())
-    for i in 0u64..s.wrecks.log.rows.len() {
-        let p = s.wrecks.log.rows[i].point
+    let wpts = Vec.with_capacity<std.WorldPos>(s.wrecks.log.rows.view().len())
+    for i in 0u64..s.wrecks.log.rows.view().len() {
+        let p = s.wrecks.log.rows.view()[i].point
         wpts.push(std.WorldPos.new(p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()))
     }
     let wfpts = Vec.with_capacity<std.WorldPos>(s.wrecks.fields.len())
@@ -330,39 +183,36 @@ pub fn DestructionState.shift_all(mut s: DestructionState, delta: [f32; 3]) {
     s.sync_world_anchor()
     let neg_wp = std.WorldPos.new(-delta[0u64].to_f64(), -delta[1u64].to_f64(), -delta[2u64].to_f64())
     std.WorldCoord.shift_frame(mut s.world_anchor, neg_wp)
-    let ckeys = s.collections.keys_cloned()
-    for i in 0u64..ckeys.len() {
-        let id = ckeys[i].clone()
-        let .Some(rt) = s.collections.remove(id) else { continue }
-        if rt.collection.support is .None {
-            rt.collection.rest[0u64] = rt.collection.rest[0u64] + delta[0u64]
-            rt.collection.rest[1u64] = rt.collection.rest[1u64] + delta[1u64]
-            rt.collection.rest[2u64] = rt.collection.rest[2u64] + delta[2u64]
+    let rows = s.collections.edit_vals()
+    for i in 0u64..rows.len() {
+        let own = rows[i].edit()
+        if own[0u64].collection.support is .None {
+            own[0u64].collection.rest[0u64] = own[0u64].collection.rest[0u64] + delta[0u64]
+            own[0u64].collection.rest[1u64] = own[0u64].collection.rest[1u64] + delta[1u64]
+            own[0u64].collection.rest[2u64] = own[0u64].collection.rest[2u64] + delta[2u64]
         }
-        let n = if rt.history.kind.len() < rt.history.point.len() { rt.history.kind.len() } else { rt.history.point.len() }
+        let n = if own[0u64].history.kind.len() < own[0u64].history.point.len() { own[0u64].history.kind.len() } else { own[0u64].history.point.len() }
         for k in 0u64..n {
-            if rt.history.kind[k] != 0u32 {
-                let p = rt.history.point[k]
-                rt.history.point[k] = [p[0u64] + delta[0u64], p[1u64] + delta[1u64], p[2u64] + delta[2u64]]
+            if own[0u64].history.kind[k] != 0u32 {
+                let p = own[0u64].history.point[k]
+                own[0u64].history.point[k] = [p[0u64] + delta[0u64], p[1u64] + delta[1u64], p[2u64] + delta[2u64]]
             }
         }
-        for k in 0u64..rt.contact_tail.x.len() { rt.contact_tail.x[k] = rt.contact_tail.x[k] + delta[0u64] }
-        for k in 0u64..rt.contact_tail.y.len() { rt.contact_tail.y[k] = rt.contact_tail.y[k] + delta[1u64] }
-        for k in 0u64..rt.contact_tail.z.len() { rt.contact_tail.z[k] = rt.contact_tail.z[k] + delta[2u64] }
-        if rt.debris is .Some(dv) {
-            let d = dv.duplicate()
+        for k in 0u64..own[0u64].contact_tail.x.len() { own[0u64].contact_tail.x[k] = own[0u64].contact_tail.x[k] + delta[0u64] }
+        for k in 0u64..own[0u64].contact_tail.y.len() { own[0u64].contact_tail.y[k] = own[0u64].contact_tail.y[k] + delta[1u64] }
+        for k in 0u64..own[0u64].contact_tail.z.len() { own[0u64].contact_tail.z[k] = own[0u64].contact_tail.z[k] + delta[2u64] }
+        if own[0u64].debris.take() is .Some(taken) {
+            let d = move taken
             d.floor = d.floor + delta[1u64]
-            rt.debris = .Some(move d)
+            own[0u64].debris = .Some(move d)
         }
-        let _ = s.collections.insert(id, move rt)
     }
-    for i in 0u64..s.debris_packets.len() {
-        let pkt = s.debris_packets[i]
-        pkt.rows[0u64][0u64] = pkt.rows[0u64][0u64] + delta[0u64]
-        pkt.rows[0u64][1u64] = pkt.rows[0u64][1u64] + delta[1u64]
-        pkt.rows[0u64][2u64] = pkt.rows[0u64][2u64] + delta[2u64]
-        pkt.rows[5u64][0u64] = pkt.rows[5u64][0u64] + delta[1u64]
-        s.debris_packets[i] = pkt
+    if !s.debris_packets.view().is_empty() {
+        let packets = s.debris_packets.edit()
+        for i in 0u64..packets[0u64].len() {
+            for axis in 0u64..3u64 { packets[0u64][i].rows[0u64][axis] = packets[0u64][i].rows[0u64][axis] + delta[axis] }
+            packets[0u64][i].rows[5u64][0u64] = packets[0u64][i].rows[5u64][0u64] + delta[1u64]
+        }
     }
     s.wrecks.shift(delta)
     s.physics.shift_frame(delta)
@@ -724,7 +574,7 @@ pub fn DestructionState.snapshot_assemblies(s: DestructionState) -> Vec<u8> {
     let wide = false
     let ckeys = s.collections.keys_cloned()
     for i in 0u64..ckeys.len() {
-        if s.collections.get_view(ckeys[i]) is .Some(rt) && !collection_is_small(rt) {
+        if assembly_in(s.collections, ckeys[i]) is .Some(rt) && !collection_is_small(rt) {
             wide = true
             break
         }
@@ -762,7 +612,7 @@ pub fn DestructionState.snapshot_assemblies(s: DestructionState) -> Vec<u8> {
     w.u32(ckeys.len().to_u32())
     for i in 0u64..ckeys.len() {
         let id = ckeys[i]
-        let .Some(rt) = s.collections.get_view(id) else { continue }
+        let .Some(rt) = assembly_in(s.collections, id) else { continue }
         w.str_val(id)
         w.set(rt.submerged)
 
@@ -884,7 +734,7 @@ pub fn DestructionState.restore_assemblies(mut s: DestructionState, bytes: [u8])
 
     let col_count = r.u32()?.to_u64()
     if col_count > MAX_SNAPSHOT_COLLECTIONS { fail destr_err("pe-destruction snapshot collection count out of bounds") }
-    let collections = pe_codec.SortedMap.new<CollectionRuntime>()
+    let collections = pe_codec.SortedMap.new<std.Cow<CollectionRuntime>>()
     for _ in 0u64..col_count {
         let id = r.str_val(128u64)?
         let submerged = r.set()?
@@ -1105,7 +955,7 @@ pub fn DestructionState.restore_assemblies(mut s: DestructionState, bytes: [u8])
             cached_graph: .None
         }
         rt.normalize()
-        let _ = collections.insert(move id, move rt)
+        let _ = collections.insert(move id, std.Cow.new(move rt))
     }
 
     if r.pos != r.data.len() { fail destr_err("trailing bytes in pe-destruction snapshot") }
@@ -1113,8 +963,6 @@ pub fn DestructionState.restore_assemblies(mut s: DestructionState, bytes: [u8])
     s.config = move config
     s.nodes = move nodes
     s.collections = move collections
-    s.config_omitted = false
-    s.unions_omitted = false
 }
 
 pub fn DestructionState.snapshot_bytes(s: DestructionState) -> Vec<u8> {
@@ -1185,7 +1033,7 @@ pub impl pe_plugin.PluginState for DestructionState {
 // ============================================================================
 
 priv fn query_owner_motion<Bodies: AssemblyBodies>(s: DestructionState, target: str, source: str, physics: Bodies) -> std.json.Value {
-    let attached = target.len() > 0u64 && source.len() > 0u64 && match s.collections.get_view(target) {
+    let attached = target.len() > 0u64 && source.len() > 0u64 && match assembly_in(s.collections, target) {
         .Some(rt) => rt.has_collection() && (
             match s.nodes.get_view(source) {
                 .Some(n) => match n.owner { .Some(o) => o == target, .None => false }
@@ -1290,26 +1138,21 @@ priv fn query_inspect(rt_opt: Option<view CollectionRuntime>, group: Option<Part
         return o.build()
     }
     let rev = rt.collection.revision
-    match rt.cached_graph {
-        .Some(cg) => return query_inspect_with_graph(rt, cg, group, rev)
-        .None => {
-            let g = rt.build_graph()
-            return query_inspect_with_graph(rt, g, group, rev)
-        }
-    }
+    let g = rt.graph()
+    query_inspect_with_graph(rt, g.view(), group, rev)
 }
 
 priv fn query_inspect_with_graph(rt: CollectionRuntime, g: Graph, group: Option<PartSet>, rev: u32) -> std.json.Value {
     let o = JObj.new()
     let owners = g.owners_from_names(rt.dispatch.now.view_of())
     let valid_grp: Option<PartSet> = match group {
-        .Some(gr) => if gr.within(g.bits) { .Some(gr.duplicate()) } else { .None }
+        .Some(gr) => if gr.within(g.bits) { .Some(gr.clone()) } else { .None }
         .None => .None
     }
     let valid = rev != 0u32 && valid_grp is .Some(_)
     let sel = match valid_grp {
-        .Some(gr) => if !gr.is_empty() { gr } else { g.bits.duplicate() }
-        .None => g.bits.duplicate()
+        .Some(gr) => if !gr.is_empty() { gr } else { g.bits.clone() }
+        .None => g.bits.clone()
     }
     let first_owner: Option<str> = match sel.first() {
         .Some(fi) => if fi < rt.dispatch.now.len() {
@@ -1385,12 +1228,10 @@ priv fn dispatch_structural_command<Bodies: AssemblyBodies>(
         if when != tick || when != rt.dispatch.effective { return Reply.fail(STALE) }
         if rt.dispatch.commit != 0u32 { return Reply.fail(CONFLICT) }
         if method == "abortRestore" {
-            let group = rt.dispatch.restoring.duplicate()
+            let group = rt.dispatch.restoring.clone()
             if group.is_empty() { return Reply.fail(CONFLICT) }
-            let g = rt.take_cached_graph()
-            let clr = clearance(rt, g, group, phys)
-            rt.cached_graph = .Some(move g)
-            match clr {
+            let g = rt.graph()
+            match clearance(rt, g.view(), group, phys) {
                 .Err(reason) => rt.dispatch.abort = reason
                 .Ok(_) => return Reply.fail(CONFLICT)
             }
@@ -1445,7 +1286,7 @@ fn DestructionState.assembly_query<Bodies: AssemblyBodies>(
     s: DestructionState, method: str, args: std.json.Value, physics: Bodies,
 ) -> std.json.Value {
     let target = jget_str(args, "target") ?? ""
-    let rt_opt = s.collections.get_view(target)
+    let rt_opt = assembly_in(s.collections, target)
     if method == "event" {
         return match rt_opt {
             .Some(r) => query_event_json(target, .Some(r.history), .Some(r.contact_tail), arg_u32(args, "sequence"))
@@ -1479,22 +1320,11 @@ fn DestructionState.assembly_query<Bodies: AssemblyBodies>(
                         .Err(c) => c
                         .Ok(gr) => {
                             let shift = arg_vec3(args, "shift")
-                            match r.cached_graph {
-                                .Some(cg) => {
-                                    let use_g = if gr.is_empty() { cg.bits.duplicate() } else { move gr }
-                                    match shifted_clearance(r, cg, use_g, shift, physics) {
-                                        .Ok(_) => 0u32
-                                        .Err(c) => c
-                                    }
-                                }
-                                .None => {
-                                    let g = r.build_graph()
-                                    let use_g = if gr.is_empty() { g.bits.duplicate() } else { move gr }
-                                    match shifted_clearance(r, g, use_g, shift, physics) {
-                                        .Ok(_) => 0u32
-                                        .Err(c) => c
-                                    }
-                                }
+                            let g = r.graph()
+                            let use_g = if gr.is_empty() { g.view().bits.clone() } else { move gr }
+                            match shifted_clearance(r, g.view(), use_g, shift, physics) {
+                                .Ok(_) => 0u32
+                                .Err(c) => c
                             }
                         }
                     }
@@ -1531,16 +1361,16 @@ pub fn DestructionState.script_command(mut s: DestructionState, method: str, arg
 }
 
 fn assembly_command<Bodies: AssemblyBodies>(
-    mut collections: pe_codec.SortedMap<CollectionRuntime>,
+    mut collections: pe_codec.SortedMap<std.Cow<CollectionRuntime>>,
     method: str, args: std.json.Value, tick: u32, physics: Bodies,
 ) -> Option<std.json.Value> {
     let target = jget_str(args, "target") ?? ""
     if method == "cue" || method == "retire" {
-        let reply = match collections.remove(target) {
-            .Some(rt) => {
-                let r = debris_command(mut rt, method, args, tick)
-                let _ = collections.insert(target, move rt)
-                r
+        let reply = match collections.index_of(target) {
+            .Some(at) => {
+                let rows = collections.edit_vals()
+                let own = rows[at].edit()
+                debris_command(mut own[0u64], method, args, tick)
             }
             .None => Reply.fail(ABSENT)
         }
@@ -1550,11 +1380,11 @@ fn assembly_command<Bodies: AssemblyBodies>(
         || method == "connect" || method == "restore" || method == "impulse"
         || method == "commit" || method == "abortRestore"
     {
-        let reply = match collections.remove(target) {
-            .Some(rt) => {
-                let r = dispatch_structural_command(mut rt, method, args, tick, physics)
-                let _ = collections.insert(target, move rt)
-                r
+        let reply = match collections.index_of(target) {
+            .Some(at) => {
+                let rows = collections.edit_vals()
+                let own = rows[at].edit()
+                dispatch_structural_command(mut own[0u64], method, args, tick, physics)
             }
             .None => Reply.fail(ABSENT)
         }
@@ -1615,19 +1445,13 @@ pub impl pe_plugin.SimPlugin<DestructionState> for DestructionSimPlugin {
     fn pre_physics(_p: DestructionSimPlugin, mut state: DestructionState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
         state.tick = ctx.tick
         if !state.collections.is_empty() {
-            let (ckeys, cvals) = std.mem.replace(mut state.collections, pe_codec.SortedMap.new<CollectionRuntime>()).into_parts()
-            let err_opt: Option<str> = .None
-            for i in 0u64..cvals.len() {
-                if cvals[i].has_collection() {
-                    if dispatch_before(mut cvals[i], ctx.tick, mut state.physics, state.nodes) is .Err(code) {
-                        err_opt = .Some("destruction.pre_physics failed on ${ckeys[i]} (code ${code})")
-                        break
-                    }
+            let rows = state.collections.edit_vals()
+            for i in 0u64..rows.len() {
+                if !rows[i].view().has_collection() { continue }
+                let own = rows[i].edit()
+                if dispatch_before(mut own[0u64], ctx.tick, mut state.physics, state.nodes) is .Err(code) {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "destruction.pre_physics failed on ${own[0u64].id} (code $code)" }
                 }
-            }
-            state.collections = pe_codec.SortedMap.from_sorted(move ckeys, move cvals)
-            if err_opt is .Some(msg) {
-                fail pe_plugin.PluginError.ValidationFailed { reason: msg }
             }
         }
         let scene = state.physics.scene()
@@ -1643,30 +1467,18 @@ pub impl pe_plugin.SimPlugin<DestructionState> for DestructionSimPlugin {
         let couple_atmo = state.config.couple_atmosphere
         let min_floor = state.config.min_impact_floor
 
-        let contacts_opt: Option<ContactIndex> = .None
         if !state.collections.is_empty() {
-            let (ckeys, cvals) = std.mem.replace(mut state.collections, pe_codec.SortedMap.new<CollectionRuntime>()).into_parts()
-            let err_opt: Option<str> = .None
-            for i in 0u64..cvals.len() {
-                if cvals[i].has_collection() {
-                    if contacts_opt is .None {
-                        contacts_opt = .Some(ContactIndex.new(state.physics.events.view_of()))
-                    }
-                    let .Some(contacts) = contacts_opt else { continue }
-                    if dispatch_after(
-                        mut cvals[i], ctx.tick, state.physics, contacts,
-                        state.water_sample,
-                        couple_ocean,
-                        min_floor,
-                    ) is .Err(code) {
-                        err_opt = .Some("destruction.post_physics failed on ${ckeys[i]} (code ${code})")
-                        break
-                    }
+            let contacts = ContactIndex.new(state.physics.events.view_of())
+            let rows = state.collections.edit_vals()
+            for i in 0u64..rows.len() {
+                if !rows[i].view().has_collection() { continue }
+                let own = rows[i].edit()
+                let done = dispatch_after(
+                    mut own[0u64], ctx.tick, state.physics, contacts, state.water_sample, couple_ocean, min_floor,
+                )
+                if done is .Err(code) {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "destruction.post_physics failed on ${own[0u64].id} (code $code)" }
                 }
-            }
-            state.collections = pe_codec.SortedMap.from_sorted(move ckeys, move cvals)
-            if err_opt is .Some(msg) {
-                fail pe_plugin.PluginError.ValidationFailed { reason: msg }
             }
         }
 
@@ -1690,7 +1502,7 @@ pub impl pe_plugin.SimPlugin<DestructionState> for DestructionSimPlugin {
             state.atmo_sample,
             couple_atmo,
         ) {
-            .Ok(pkts) => state.debris_packets = move pkts
+            .Ok(pkts) => state.debris_packets.set(move pkts)
             .Err(code) => fail pe_plugin.PluginError.ValidationFailed { reason: "destruction.debris.publish failed (code $code)" }
         }
     }
@@ -1702,11 +1514,11 @@ pub impl pe_plugin.SimPlugin<DestructionState> for DestructionSimPlugin {
     fn carry(_p: DestructionSimPlugin, prev: DestructionState, mut next: DestructionState, info: pe_plugin.CarryInfo) fails { pe_plugin.PluginError } {
         for i in 0u64..info.carried_entities.len() {
             let id = info.carried_entities[i].clone()
-            if prev.collections.get_view(id) is .Some(rt) {
-                let _ = next.collections.insert(id.clone(), rt.duplicate())
+            if prev.collections.get_view(id) is .Some(shared) {
+                let _ = next.collections.insert(id.clone(), shared.to_owned())
             }
             if prev.nodes.get_view(id) is .Some(nd) {
-                let _ = next.nodes.insert(id.clone(), nd.duplicate())
+                let _ = next.nodes.insert(id.clone(), nd.to_owned())
             }
         }
         next.wrecks.carry_from(next.models, prev.wrecks, prev.models, info.carried_entities.view_of())
@@ -1714,29 +1526,31 @@ pub impl pe_plugin.SimPlugin<DestructionState> for DestructionSimPlugin {
     }
 }
 
-test "destruction copy_for_step shares config and clean unions and recovers after dirty union rollback" {
+test "a copy of the state shares what neither of the two has changed since" {
     let base = DestructionState.default()
     base.config.max_debris_fragments = 777u32
     let members: Vec<str> = ["a", "b"]
     let _ = base.wrecks.unions.insert("wall_u", move members)
+    base.add_collection(CollectionRuntime.new("tower"))
+    base.add_collection(CollectionRuntime.new("wall"))
+    base.debris_packets.set([DebrisPacket.zero()])
+    base.wrecks.log.birth(1u32, 2u32)
 
-    // 1. Clean tick: copy_for_step omits config and unions; receive_tables transfers them in O(1).
-    let staged = base.copy_for_step()
-    assert staged.config_omitted && staged.unions_omitted
-    assert staged.wrecks.unions.is_empty()
-    staged.receive_tables(mut base)
-    assert !staged.config_omitted && !staged.unions_omitted
-    assert staged.config.max_debris_fragments == 777u32
-    assert staged.wrecks.unions.len() == 1u64
-    assert staged.wrecks.unions.get_view("wall_u") is .Some(_)
+    let kept = base.clone()
+    assert kept.models.defs.shares(base.models.defs) && kept.wrecks.unions.shares(base.wrecks.unions)
+    assert kept.collections.shares(base.collections) && kept.nodes.shares(base.nodes)
+    assert kept.debris_packets.shares(base.debris_packets) && kept.wrecks.log.playback.shares(base.wrecks.log.playback)
+    assert kept.config.max_debris_fragments == 777u32
 
-    // 2. Dirty rollback tick: src mutated unions (e.g. join_union), rollback copy restores clean unions
-    //    via models.authored_unions() instead of inheriting dirty unions from the aborted tick.
-    let rollback = staged.copy_for_step()
+    // Only what changes gets a place of its own, and the copy keeps what was.
     let extra: Vec<str> = ["c", "d"]
-    let _ = staged.wrecks.unions.insert("temp_u", move extra)
-    staged.wrecks.unions_dirty = true
-    rollback.receive_tables(mut staged)
-    assert !rollback.unions_omitted && !rollback.wrecks.unions_dirty
-    assert rollback.wrecks.unions.get_view("temp_u") is .None
+    let _ = base.wrecks.unions.insert("temp_u", move extra)
+    let rows = base.collections.edit_vals()
+    let own = rows[1u64].edit()
+    own[0u64].collection.layer = 9u32
+    assert kept.wrecks.unions.get_view("temp_u") is .None && base.wrecks.unions.len() == 2u64
+    assert assembly_in(kept.collections, "wall") is .Some(before) && before.collection.layer != 9u32
+    let towers = (kept.collections.val(0u64), base.collections.val(0u64))
+    assert towers.0.shares(towers.1)
+    assert !kept.collections.shares(base.collections) && kept.models.defs.shares(base.models.defs)
 }

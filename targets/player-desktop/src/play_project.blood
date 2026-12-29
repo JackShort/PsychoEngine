@@ -530,9 +530,9 @@ pub fn PlayerUi.new(project: world.Project) -> PlayerUi {
         }
     }
     if (try interface.Sheet.parse(css_src)) is .Ok(sh) {
-        pkg.sheet = move sh
+        pkg.sheet = std.Cow.new(move sh)
     } else if (try interface.Sheet.parse(PLAYER_UI_CSS)) is .Ok(sh) {
-        pkg.sheet = move sh
+        pkg.sheet = std.Cow.new(move sh)
     }
     pkg.refresh_digest()
     let atlas = match try interface.Atlas.from_package(pkg) {
@@ -1541,32 +1541,30 @@ fn prepare_desktop_guest_tick(
     mut plugins: pe_stock.DesktopPluginSet, mut walk: world.WalkGround,
     commands: [world.Command], mut cb: DesktopCompiledBridge,
 ) -> Result<world.SimStep,str> {
-    let rollback = state.play.before_recorded(world.PluginSet.tracks_actor_writes(plugins), world.PluginSet.tracks_body_writes(plugins))
+    let kept = state.play.before_tick()
+    let kept_plugins = world.PluginSet.duplicate(plugins)
     let old_state = script.snapshot_state_json()
-    let staged = world.PluginSet.copy_without_tables(plugins)
-    world.PluginSet.move_tables(mut staged,mut plugins)
-    world.PluginSet.swap_walk(mut staged,mut walk)
+    world.PluginSet.swap_walk(mut plugins,mut walk)
     let finish: Option<world.MatchEnd> = .None
     let ran = false
-    let stepped: Result<world.SimStep,str> = match begin_desktop_guest(mut state, mut script, mut staged, commands, mut cb.module) {
+    let stepped: Result<world.SimStep,str> = match begin_desktop_guest(mut state, mut script, mut plugins, commands, mut cb.module) {
         .Err(why) => .Err(move why)
         .Ok(frame) => {
             ran = frame.ran
             finish = move frame.end
-            state.finish_guest_tick(mut staged,move frame.tick)
+            state.finish_guest_tick(mut plugins,move frame.tick)
         }
     }
-    world.PluginSet.swap_walk(mut staged,mut walk)
+    world.PluginSet.swap_walk(mut plugins,mut walk)
     match move stepped {
         .Err(why) => {
             if ran { cb.module.rollback_compiled_program() }
             let _ = script.restore_state_json(old_state)
-            state.play.abort_recorded(move rollback)
-            world.PluginSet.move_tables(mut plugins,mut staged)
+            state.play = move kept
+            plugins = move kept_plugins
             .Err(move why)
         }
         .Ok(step) => {
-            plugins=move staged
             if ran {
                 cb.module.commit_compiled_program()
                 cb.last_save=cb.module.saved_state()

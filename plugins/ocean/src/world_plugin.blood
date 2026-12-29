@@ -57,12 +57,12 @@ priv fn solid_part(vertices: [[f32; 3]], triangles: [[u16; 3]], floats: bool) ->
 }
 
 priv fn HydroWorld.take(mut w: HydroWorld, e: world.BodyEntry, floats: bool) {
-    let leaves_wake = !e.pose.sleeping && !e.body.sensor
-    let mass = e.body.mass
+    let leaves_wake = !e.pose.sleeping && !e.body.view().sensor
+    let mass = e.body.view().mass
     let moments: [f32; 3] = [e.moments.x.to_f32(), e.moments.y.to_f32(), e.moments.z.to_f32()]
     w.insert(HydroBody {
         id: e.id.clone()
-        kind: match e.body.kind { .Static => .Static, .Dynamic => .Dynamic, .Kinematic => .Kinematic }
+        kind: match e.body.view().kind { .Static => .Static, .Dynamic => .Dynamic, .Kinematic => .Kinematic }
         enabled: e.pose.enabled
         mass
         inv_mass: if mass > 0.0f32 { 1.0f32 / mass } else { 0.0f32 }
@@ -73,14 +73,14 @@ priv fn HydroWorld.take(mut w: HydroWorld, e: world.BodyEntry, floats: bool) {
         rotation: e.pose.rotation
         linear_velocity: e.pose.velocity
         angular_velocity: e.pose.angular_velocity
-        gravity_scale: e.body.gravity_scale
-        center_of_mass: e.body.center_of_mass
+        gravity_scale: e.body.view().gravity_scale
+        center_of_mass: e.body.view().center_of_mass
         inertia_orientation: match e.principal { .Some(q) => q, .None => [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
-        buoyancy: if leaves_wake { e.body.buoyancy } else { 0.0f32 }
-        linear_damping: e.body.linear_damping
-        angular_damping: e.body.angular_damping
-        can_sleep: e.body.can_sleep
-        shape: shape_in_water(e.body.shape, floats)
+        buoyancy: if leaves_wake { e.body.view().buoyancy } else { 0.0f32 }
+        linear_damping: e.body.view().linear_damping
+        angular_damping: e.body.view().angular_damping
+        can_sleep: e.body.view().can_sleep
+        shape: shape_in_water(e.body.view().shape, floats)
         pending_impulse: [0.0f32, 0.0f32, 0.0f32]
         pending_ang_impulse: [0.0f32, 0.0f32, 0.0f32]
     })
@@ -104,15 +104,15 @@ pub fn OceanState.bodies_of(s: OceanState, physics: world.Physics) -> HydroWorld
             if s.pieces.key_at(i) is .Some(id) { out.take_named(physics, id, true) }
         }
     }
-    for i in 0u64..s.config.dry.len() {
-        if s.config.dry[i].follow is .Some(id) && !out.has(id) { out.take_named(physics, id, false) }
+    for i in 0u64..s.config.view().dry.len() {
+        if s.config.view().dry[i].follow is .Some(id) && !out.has(id) { out.take_named(physics, id, false) }
     }
     if s.compiled_hydrology.configured {
         for i in 0u64..physics.ref_count() {
             let .Some(number) = physics.ref_at(i) else { continue }
             let .Some(entry) = physics.body_at(number) else { continue }
-            if entry.body.buoyancy <= 0.0f32 || !entry.pose.enabled || entry.pose.sleeping || entry.body.sensor { continue }
-            if (entry.body.kind is .Static) || out.has(entry.id) { continue }
+            if entry.body.view().buoyancy <= 0.0f32 || !entry.pose.enabled || entry.pose.sleeping || entry.body.view().sensor { continue }
+            if (entry.body.view().kind is .Static) || out.has(entry.id) { continue }
             out.take(entry, false)
         }
     }
@@ -282,7 +282,7 @@ impl world.PluginServices for SimState {
         if !s.ocean.compiled_hydrology.configured { return Vec.new<u8>() }
         // Particle flight evaluates the waves at the time of the picture.
         // Neither that time nor eye depth changes the patch geometry.
-        let rows = s.ocean.compiled_hydrology.pack_gpu(s.ocean.terrain_snapshot, 0.0f32, [0.0f32; 3])
+        let rows = s.ocean.compiled_hydrology.pack_gpu(s.ocean.terrain_snapshot.view(), 0.0f32, [0.0f32; 3])
         pack_vec4_bytes(rows)
     }
 
@@ -304,13 +304,6 @@ impl world.PluginServices for SimState {
         pe_plugin.WaterField.waterfall_for_body(s.ocean, point, body, places)
     }
 
-    fn without_tables(s: SimState) -> Option<SimState> {
-        .Some(SimState { ocean: s.ocean.copy_for_step() })
-    }
-
-    fn take_tables(mut s: SimState, mut from: SimState) {
-        s.ocean.receive_tables(mut from.ocean)
-    }
 }
 
 priv fn refused(e: OceanError) -> pe_plugin.PluginError { .ValidationFailed { reason: e.message.clone() } }
@@ -387,8 +380,8 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
     }
 
     fn refresh(_p: Sim<O>, mut state: SimState, terrain: world.Terrain, physics: world.Physics, _poses: world.Poses) fails { pe_plugin.PluginError } {
-        state.ocean.terrain_snapshot = TerrainSurface.of_land(terrain)
-        state.ocean.terrain_digest = state.ocean.terrain_snapshot.digest()
+        state.ocean.terrain_snapshot = std.Cow.new(TerrainSurface.of_land(terrain))
+        state.ocean.terrain_digest = state.ocean.terrain_snapshot.view().digest()
         let _ = state.ocean.read_bodies(physics, state.ocean.tick)
         state.ocean.rebuild_sea_packet()
     }

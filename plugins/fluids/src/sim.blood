@@ -17,25 +17,19 @@ pub struct FluidsState {
     pub seq: u32
     pub world_seed: u32
     pub detailed: bool
-    pub config: FluidsConfig
+    pub config: std.Cow<FluidsConfig>
     pub regions: Vec<FluidRegion>
     pub transfers: Vec<TransferRecord>
 
     // --- Derived deterministic caches (rebuilt on init/tick/command/restore) ---
     pub active: bool
-    pub gpu_flow: Vec<GpuDisplaySlot>
-    pub gpu_detail: Option<DetailPackets>
+    pub gpu_flow: std.Cow<Vec<GpuDisplaySlot>>
+    pub gpu_detail: std.Cow<Option<DetailPackets>>
     pub has_coarse_visible: bool
     pub has_detail_active: bool
-    pub gpu_slot_region_ids: Vec<u32>
-    pub world_anchor: FluidsWorldAnchor
-    priv work: Work
-
-    // --- Transient table-sharing flags for `without_tables` / `take_tables` (not serialized) ---
-    priv tables_omitted: bool = false
-    priv cache_epoch: u64 = 0u64
-    priv anchor_epoch: u64 = 0u64
-    /// Transient two-way rigid-body <-> fluid momentum coupling config & per-tick telemetry (zero heap allocs).
+    pub gpu_slot_region_ids: std.Cow<Vec<u32>>
+    pub world_anchor: std.Cow<FluidsWorldAnchor>
+    /// How rigid bodies and the fluid push each other, and what they exchanged in the last tick
     pub two_way_cfg: CouplingConfig = CouplingConfig.default()
     pub two_way_ledger: TwoWayCouplingLedger = TwoWayCouplingLedger.zero()
 }
@@ -48,98 +42,16 @@ pub fn FluidsState.default() -> FluidsState {
         seq: 0u32
         world_seed: 0u32
         detailed: false
-        config: FluidsConfig.default()
+        config: std.Cow.new(FluidsConfig.default())
         regions: Vec.new<FluidRegion>()
         transfers: Vec.new<TransferRecord>()
         active: false
-        gpu_flow: move flow
-        gpu_detail: .None
+        gpu_flow: std.Cow.new(move flow)
+        gpu_detail: std.Cow.new(Option<DetailPackets>.None)
         has_coarse_visible: false
         has_detail_active: false
-        gpu_slot_region_ids: Vec.filled<u32>(GPU_SLOTS, 0u32)
-        world_anchor: FluidsWorldAnchor.zero()
-        work: Work.default()
-    }
-}
-
-pub fn FluidsState.clone_state(s: FluidsState) -> FluidsState {
-    let regions = Vec.with_capacity<FluidRegion>(s.regions.len())
-    for i in 0u64..s.regions.len() { regions.push(s.regions[i].clone_val()) }
-    let transfers = Vec.with_capacity<TransferRecord>(s.transfers.len())
-    for i in 0u64..s.transfers.len() { transfers.push(s.transfers[i]) }
-    let gpu_flow = Vec.with_capacity<GpuDisplaySlot>(s.gpu_flow.len())
-    for i in 0u64..s.gpu_flow.len() { gpu_flow.push(s.gpu_flow[i].clone_val()) }
-    let slot_ids = Vec.with_capacity<u32>(s.gpu_slot_region_ids.len())
-    for i in 0u64..s.gpu_slot_region_ids.len() { slot_ids.push(s.gpu_slot_region_ids[i]) }
-    let out = FluidsState {
-        tick: s.tick
-        seq: s.seq
-        world_seed: s.world_seed
-        detailed: s.detailed
-        config: s.config.clone_val()
-        regions: move regions
-        transfers: move transfers
-        active: s.active
-        gpu_flow: move gpu_flow
-        gpu_detail: match s.gpu_detail { .Some(p) => .Some(p.clone_val()), .None => .None }
-        has_coarse_visible: s.has_coarse_visible
-        has_detail_active: s.has_detail_active
-        gpu_slot_region_ids: move slot_ids
-        world_anchor: FluidsWorldAnchor.zero()
-        work: Work.default()
-        tables_omitted: s.tables_omitted
-        cache_epoch: s.cache_epoch
-        anchor_epoch: s.anchor_epoch
-        two_way_cfg: s.two_way_cfg
-        two_way_ledger: s.two_way_ledger
-    }
-    if !out.tables_omitted {
-        let saved_ae = out.anchor_epoch
-        out.sync_world_anchor()
-        out.anchor_epoch = saved_ae
-    }
-    out
-}
-
-/// Copies only mutable per-tick simulation state, omitting immutable `config`, transient
-/// scratch `work` (16 cell-sized Vecs), derived GPU display caches (`gpu_flow`, `gpu_detail`,
-/// `gpu_slot_region_ids`), and derived `world_anchor` so `receive_tables` can swap them in O(1).
-pub fn FluidsState.copy_for_step(s: FluidsState) -> FluidsState {
-    let regions = if s.regions.is_empty() {
-        Vec.new<FluidRegion>()
-    } else {
-        let rs = Vec.with_capacity<FluidRegion>(s.regions.len())
-        for i in 0u64..s.regions.len() { rs.push(s.regions[i].clone_val()) }
-        rs
-    }
-    let transfers = if s.transfers.is_empty() {
-        Vec.new<TransferRecord>()
-    } else {
-        let ts = Vec.with_capacity<TransferRecord>(s.transfers.len())
-        for i in 0u64..s.transfers.len() { ts.push(s.transfers[i]) }
-        ts
-    }
-    FluidsState {
-        tick: s.tick
-        seq: s.seq
-        world_seed: s.world_seed
-        detailed: s.detailed
-        config: FluidsConfig.default()
-        regions: move regions
-        transfers: move transfers
-        active: s.active
-        gpu_flow: Vec.new<GpuDisplaySlot>()
-        gpu_detail: .None
-        has_coarse_visible: s.has_coarse_visible
-        has_detail_active: s.has_detail_active
-        gpu_slot_region_ids: Vec.new<u32>()
-        world_anchor: FluidsWorldAnchor.zero()
-        work: Work.default()
-        tables_omitted: true
-        cache_epoch: s.cache_epoch
-        anchor_epoch: s.anchor_epoch
-        two_way_cfg: s.two_way_cfg
-        two_way_ledger: s.two_way_ledger
+        gpu_slot_region_ids: std.Cow.new(Vec.filled<u32>(GPU_SLOTS, 0u32))
+        world_anchor: std.Cow.new(FluidsWorldAnchor.zero())
     }
 }
 
@@ -150,30 +62,6 @@ pub fn FluidsState.set_two_way_coupling(mut s: FluidsState, cfg: CouplingConfig)
 pub fn FluidsState.enable_two_way_all_dynamic(mut s: FluidsState, all_dynamic: bool) {
     s.two_way_cfg.enabled = true
     s.two_way_cfg.couple_all_dynamic = all_dynamic
-}
-
-/// Transfers immutable `config`, reusable scratch `work`, and derived GPU/anchor tables
-/// in O(1) via swap, rebuilding derived GPU caches only on rollback/seek across cache mutations.
-pub fn FluidsState.receive_tables(mut dst: FluidsState, mut src: FluidsState) {
-    if !dst.tables_omitted { return }
-    std.mem.swap(mut dst.config, mut src.config)
-    std.mem.swap(mut dst.work, mut src.work)
-    std.mem.swap(mut dst.gpu_flow, mut src.gpu_flow)
-    std.mem.swap(mut dst.gpu_detail, mut src.gpu_detail)
-    std.mem.swap(mut dst.gpu_slot_region_ids, mut src.gpu_slot_region_ids)
-    std.mem.swap(mut dst.world_anchor, mut src.world_anchor)
-    dst.tables_omitted = false
-    src.tables_omitted = true
-    if dst.cache_epoch != src.cache_epoch {
-        let saved_ce = dst.cache_epoch
-        dst.refresh_gpu_caches_readonly()
-        dst.cache_epoch = saved_ce
-    }
-    if dst.anchor_epoch != src.anchor_epoch {
-        let saved_ae = dst.anchor_epoch
-        dst.sync_world_anchor()
-        dst.anchor_epoch = saved_ae
-    }
 }
 
 pub fn FluidsState.slot(s: FluidsState, id: u32) -> Option<u64> {
@@ -193,7 +81,7 @@ pub fn FluidsState.has_detail(s: FluidsState) -> bool {
 
 /// Resolved detailed 3D GPU brick pool capacity (defaults to 512 when omitted).
 pub fn FluidsState.detail_bricks(s: FluidsState) -> u32 {
-    let raw = s.config.resolved_detail_bricks()
+    let raw = s.config.view().resolved_detail_bricks()
     for i in 0u64..s.regions.len() {
         if s.regions[i].detail.on() {
             raw = max_u32(raw, s.regions[i].detail.bricks_for(0u64))
@@ -204,7 +92,7 @@ pub fn FluidsState.detail_bricks(s: FluidsState) -> u32 {
 
 /// Resolved detailed 3D GPU liquid particle pool capacity (defaults to 131_072 when omitted).
 pub fn FluidsState.detail_particles(s: FluidsState) -> u32 {
-    let raw = s.config.resolved_detail_particles()
+    let raw = s.config.view().resolved_detail_particles()
     for i in 0u64..s.regions.len() {
         if s.regions[i].detail.on() {
             raw = max_u32(raw, s.regions[i].detail.particles_for(0u64))
@@ -216,51 +104,46 @@ pub fn FluidsState.detail_particles(s: FluidsState) -> u32 {
 /// Required `vec4f` stride per coarse GPU `flow` slot across all active slots (minimum 848).
 pub fn FluidsState.gpu_flow_stride(s: FluidsState) -> u32 {
     let best = GPU_FLOW_ROWS_PER_SLOT
-    for i in 0u64..s.gpu_flow.len() {
-        if s.gpu_flow[i].rows.len() > best { best = s.gpu_flow[i].rows.len() }
+    for i in 0u64..s.gpu_flow.view().len() {
+        if s.gpu_flow.view()[i].rows.len() > best { best = s.gpu_flow.view()[i].rows.len() }
     }
     best.to_u32()
 }
 
 /// Synchronize the `@world_coord` anchor from live region/source/collider/sensor/nozzle/field/light positions.
+/// How far the origin moved stays, for the regions do not say it.
 pub fn FluidsState.sync_world_anchor(mut s: FluidsState) {
-    s.world_anchor.region_centers.clear()
-    s.world_anchor.source_centers.clear()
-    s.world_anchor.collider_centers.clear()
-    s.world_anchor.sensor_centers.clear()
-    s.world_anchor.nozzle_centers.clear()
-    s.world_anchor.field_centers.clear()
-    s.world_anchor.light_positions.clear()
-    s.world_anchor.prev_light_positions.clear()
+    let a = FluidsWorldAnchor.zero()
+    a.origin = s.world_anchor.view().origin
     for i in 0u64..s.regions.len() {
         let r = s.regions[i]
-        s.world_anchor.region_centers.push(std.WorldPos.new(r.domain.center[0u64].to_f64(), r.domain.center[1u64].to_f64(), r.domain.center[2u64].to_f64()))
+        a.region_centers.push(std.WorldPos.new(r.domain.center[0u64].to_f64(), r.domain.center[1u64].to_f64(), r.domain.center[2u64].to_f64()))
         for j in 0u64..r.sources.len() {
             let c = r.sources[j].geo.center
-            s.world_anchor.source_centers.push(std.WorldPos.new(c[0u64].to_f64(), c[1u64].to_f64(), c[2u64].to_f64()))
+            a.source_centers.push(std.WorldPos.new(c[0u64].to_f64(), c[1u64].to_f64(), c[2u64].to_f64()))
         }
         for j in 0u64..r.colliders.len() {
             let c = r.colliders[j].geo.center
-            s.world_anchor.collider_centers.push(std.WorldPos.new(c[0u64].to_f64(), c[1u64].to_f64(), c[2u64].to_f64()))
+            a.collider_centers.push(std.WorldPos.new(c[0u64].to_f64(), c[1u64].to_f64(), c[2u64].to_f64()))
         }
         for j in 0u64..r.sensors.len() {
             let c = r.sensors[j].geo.center
-            s.world_anchor.sensor_centers.push(std.WorldPos.new(c[0u64].to_f64(), c[1u64].to_f64(), c[2u64].to_f64()))
+            a.sensor_centers.push(std.WorldPos.new(c[0u64].to_f64(), c[1u64].to_f64(), c[2u64].to_f64()))
         }
         for j in 0u64..r.detail.nozzles.len() {
             let c = r.detail.nozzles[j].geo.center
-            s.world_anchor.nozzle_centers.push(std.WorldPos.new(c[0u64].to_f64(), c[1u64].to_f64(), c[2u64].to_f64()))
+            a.nozzle_centers.push(std.WorldPos.new(c[0u64].to_f64(), c[1u64].to_f64(), c[2u64].to_f64()))
         }
         for j in 0u64..r.fields.len() {
             let c = r.fields[j].center
-            s.world_anchor.field_centers.push(std.WorldPos.new(c[0u64].to_f64(), c[1u64].to_f64(), c[2u64].to_f64()))
+            a.field_centers.push(std.WorldPos.new(c[0u64].to_f64(), c[1u64].to_f64(), c[2u64].to_f64()))
         }
         if r.emission.light is .Some(l) {
-            s.world_anchor.light_positions.push(std.WorldPos.new(l.position.x.to_f64(), l.position.y.to_f64(), l.position.z.to_f64()))
-            s.world_anchor.prev_light_positions.push(std.WorldPos.new(l.previous_position.x.to_f64(), l.previous_position.y.to_f64(), l.previous_position.z.to_f64()))
+            a.light_positions.push(std.WorldPos.new(l.position.x.to_f64(), l.position.y.to_f64(), l.position.z.to_f64()))
+            a.prev_light_positions.push(std.WorldPos.new(l.previous_position.x.to_f64(), l.previous_position.y.to_f64(), l.previous_position.z.to_f64()))
         }
     }
-    s.anchor_epoch = s.anchor_epoch.wrapping_add(1u64)
+    s.world_anchor.set(move a)
 }
 
 /// Construct a fresh `FluidsState` from `project`, `config`, and deterministic `seed`.
@@ -282,7 +165,7 @@ pub fn FluidsState.from_project(
 
     let state = FluidsState.default()
     state.world_seed = seed
-    state.config = config.clone_val()
+    state.config = std.Cow.new(config.clone_val())
     state.active = true
 
     // 1. Declarative regions from `game.pluginConfigs["fluids"].regions`.
@@ -443,7 +326,7 @@ pub fn FluidsState.from_project(
 
     state.refresh_gpu_caches(.None)
     // Sample initial ground heights for active shallow detailed regions.
-    let taken = std.mem.replace(mut state.gpu_detail, Option<DetailPackets>.None)
+    let taken = state.gpu_detail.get()
     if taken is .Some(packets) {
         for slot_idx in 0u64..packets.region_ids.len() {
             let reg_id = packets.region_ids[slot_idx]
@@ -455,7 +338,7 @@ pub fn FluidsState.from_project(
                 }
             }
         }
-        state.gpu_detail = .Some(move packets)
+        state.gpu_detail.set(.Some(move packets))
     }
     state.sync_world_anchor()
     state
@@ -737,7 +620,7 @@ priv fn shallow_boundary_world_point(r: FluidRegion) -> [f32; 3] {
 @overflow(wrap)
 priv fn FluidsState.step_post_physics_core(mut s: FluidsState, tick: u32, world: Option<WorldAccess>) {
     s.tick = tick
-    let work = std.mem.replace(mut s.work, Work.default())
+    let work = Work.default()
     for ri in 0u64..s.regions.len() {
         if s.regions[ri].domain.id == 0u32 || s.regions[ri].domain.cache_tick != 0u32 {
             continue
@@ -784,7 +667,6 @@ priv fn FluidsState.step_post_physics_core(mut s: FluidsState, tick: u32, world:
             s.regions[ri].emission.light = .None
         }
     }
-    s.work = move work
 
     s.refresh_gpu_caches(world)
     s.sync_world_anchor()
@@ -901,8 +783,7 @@ pub fn FluidsState.refresh_gpu_caches(mut s: FluidsState, world: Option<WorldAcc
     let slot_count = max_u64(chosen.len(), GPU_SLOTS)
     let next_flow = Vec.with_capacity<GpuDisplaySlot>(slot_count)
     for _k in 0u64..slot_count { next_flow.push(GpuDisplaySlot.default()) }
-    s.gpu_flow = move next_flow
-    s.gpu_slot_region_ids = Vec.filled<u32>(slot_count, 0u32)
+    let next_ids = Vec.filled<u32>(slot_count, 0u32)
 
     s.has_detail_active = detail_count > 0u64
     let pool_bricks = s.detail_bricks()
@@ -911,7 +792,8 @@ pub fn FluidsState.refresh_gpu_caches(mut s: FluidsState, world: Option<WorldAcc
     let atlas_h = atlas_height_for_bricks_and_slots(pool_bricks, detail_slot_cap.to_u32())
     let glow_h = glow_height_for_bricks_and_slots(pool_bricks, detail_slot_cap.to_u32())
 
-    let prev_packets = std.mem.replace(mut s.gpu_detail, Option<DetailPackets>.None)
+    let shared_packets = s.gpu_detail.clone()
+    let prev_packets: view Option<DetailPackets> = shared_packets.view()
     let packets_opt: Option<DetailPackets> = if detail_count > 0u64 {
         let zero_spec: [[f32; 4]; 80] = [[0.0f32, 0.0f32, 0.0f32, 0.0f32]; 80]
         let zero_g: [f32; 1024] = [0.0f32; 1024]
@@ -940,8 +822,8 @@ pub fn FluidsState.refresh_gpu_caches(mut s: FluidsState, world: Option<WorldAcc
 
     for slot in 0u64..chosen.len() {
         let reg_idx = chosen[slot]
-        s.gpu_slot_region_ids[slot] = s.regions[reg_idx].domain.id
-        s.gpu_flow[slot] = s.regions[reg_idx].pack_gpu_slot(s.tick)
+        next_ids[slot] = s.regions[reg_idx].domain.id
+        next_flow[slot] = s.regions[reg_idx].pack_gpu_slot(s.tick)
         if !s.regions[reg_idx].detail.on() || slot >= detail_count {
             s.has_coarse_visible = true
         }
@@ -972,24 +854,9 @@ pub fn FluidsState.refresh_gpu_caches(mut s: FluidsState, world: Option<WorldAcc
         }
     }
 
-    s.gpu_detail = move packets_opt
-    s.cache_epoch = s.cache_epoch.wrapping_add(1u64)
-}
-
-/// Rebuilds `gpu_flow` and `gpu_detail` for rollback/seek recovery without mutating region
-/// `detail.ground` flags (preserving any previously sampled ground rows in `gpu_detail`).
-@deterministic
-@overflow(wrap)
-priv fn FluidsState.refresh_gpu_caches_readonly(mut s: FluidsState) {
-    let saved_ground = Vec.with_capacity<u32>(s.regions.len())
-    for i in 0u64..s.regions.len() {
-        saved_ground.push(s.regions[i].detail.ground)
-        if s.regions[i].detail.ground == 1u32 { s.regions[i].detail.ground = 0u32 }
-    }
-    s.refresh_gpu_caches(.None)
-    for i in 0u64..saved_ground.len() {
-        s.regions[i].detail.ground = saved_ground[i]
-    }
+    s.gpu_flow.set(move next_flow)
+    s.gpu_slot_region_ids.set(move next_ids)
+    s.gpu_detail.set(move packets_opt)
 }
 
 /// Move every world-space place in regions, inputs, lights, GPU packets, and `@world_coord` anchor by `delta`.
@@ -1026,18 +893,20 @@ pub fn FluidsState.shift(mut s: FluidsState, delta: [f32; 3]) {
             s.regions[ri].cached_display = .Some(move c2)
         }
     }
-    for slot in 0u64..s.gpu_slot_region_ids.len() {
-        let id = s.gpu_slot_region_ids[slot]
+    let flow = s.gpu_flow.get()
+    for slot in 0u64..s.gpu_slot_region_ids.view().len() {
+        let id = s.gpu_slot_region_ids.view()[slot]
         if id == 0u32 { continue }
         if s.slot(id) is .Some(_) {
-            s.gpu_flow[slot].shift(delta)
+            flow[slot].shift(delta)
         }
     }
-    let p_taken = std.mem.replace(mut s.gpu_detail, Option<DetailPackets>.None)
+    s.gpu_flow.set(move flow)
+    let p_taken = s.gpu_detail.get()
     match move p_taken {
         .Some(p) => {
-            for slot in 0u64..s.gpu_slot_region_ids.len() {
-                let id = s.gpu_slot_region_ids[slot]
+            for slot in 0u64..s.gpu_slot_region_ids.view().len() {
+                let id = s.gpu_slot_region_ids.view()[slot]
                 if id == 0u32 { continue }
                 if s.slot(id) is .Some(ri) && s.regions[ri].detail.on() && slot < p.spec.len() {
                     let rows = p.spec[slot]
@@ -1045,14 +914,13 @@ pub fn FluidsState.shift(mut s: FluidsState, delta: [f32; 3]) {
                     p.spec[slot] = rows
                 }
             }
-            s.gpu_detail = .Some(move p)
+            s.gpu_detail.set(.Some(move p))
         }
         .None => {}
     }
     // Compiler-checked floating-origin rebase on `@world_coord` anchor
-    std.WorldCoord.shift_frame(mut s.world_anchor, std.WorldPos.new(delta[0u64].to_f64(), delta[1u64].to_f64(), delta[2u64].to_f64()))
-    s.cache_epoch = s.cache_epoch.wrapping_add(1u64)
-    s.anchor_epoch = s.anchor_epoch.wrapping_add(1u64)
+    let places = s.world_anchor.edit()
+    std.WorldCoord.shift_frame(mut places[0u64], std.WorldPos.new(delta[0u64].to_f64(), delta[1u64].to_f64(), delta[2u64].to_f64()))
 }
 
 // ============================================================================
@@ -1218,8 +1086,8 @@ impl pe_plugin.PluginState for FluidsState {
         out.push_u32_le(s.seq)
         out.push_u32_le(s.world_seed)
         put_bool(mut out, s.detailed)
-        out.push_u32_le(match s.config.detail_bricks { .Some(v) => v, .None => 0u32 })
-        out.push_u32_le(match s.config.detail_particles { .Some(v) => v, .None => 0u32 })
+        out.push_u32_le(match s.config.view().detail_bricks { .Some(v) => v, .None => 0u32 })
+        out.push_u32_le(match s.config.view().detail_particles { .Some(v) => v, .None => 0u32 })
 
         out.push_u32_le(s.regions.len().to_u32())
         for ri in 0u64..s.regions.len() {
@@ -1817,11 +1685,11 @@ impl pe_plugin.PluginState for FluidsState {
         s.world_seed = world_seed
         s.detailed = detailed
         s.active = !regions.is_empty() || !transfers.is_empty() || tick > 0u32 || seq > 0u32
-        s.config.detail_bricks = cfg_detail_bricks
-        s.config.detail_particles = cfg_detail_particles
+        let config = s.config.edit()
+        config[0u64].detail_bricks = cfg_detail_bricks
+        config[0u64].detail_particles = cfg_detail_particles
         s.regions = move regions
         s.transfers = move transfers
-        s.tables_omitted = false
         s.refresh_gpu_caches(.None)
         s.sync_world_anchor()
     }

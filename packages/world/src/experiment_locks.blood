@@ -17,7 +17,7 @@ priv fn lock_keys(move input: Vec<str>) -> Vec<str> {
 }
 
 fn Arcade.live_actor(a: Arcade, name: str) -> Result<u64, str> {
-    if a.poses.contains(name) && a.sdk.find_actor(name) is .Some(i) && (!a.sdk_on || a.sdk.actors[i].active) {
+    if a.poses.contains(name) && a.sdk.find_actor(name) is .Some(i) && (!a.sdk_on || a.sdk.actor(i).active) {
         return .Ok(i)
     }
     .Err("no live actor ${name}")
@@ -110,10 +110,7 @@ pub fn Physics.set_gravity(mut w: Physics, gravity: [f32; 3]) -> Result<(), str>
     w.config = move config
     w.forget_sleep_groups()
     for i in 0u64..w.entries.len() {
-        if !(w.entries[i].body.kind is .Dynamic) { continue }
-        w.entries[i].quiet = 0u16
-        w.entries[i].lift = .None
-        w.entries[i].pose.sleeping = false
+        if w.entries[i].view().body.view().kind is .Dynamic { w.rouse(i) }
     }
     .Ok(())
 }
@@ -130,14 +127,14 @@ fn Physics.step_locked<P: PluginSet>(
     let keep = Vec.with_capacity<u64>(held.actors.len())
     for id in held.actors {
         let .Some(i) = scratch.find_body_present(id) else { continue }
-        if scratch.entries[i].body.kind is .Static { continue }
+        if scratch.entries[i].view().body.view().kind is .Static { continue }
         keep.push(i)
         scratch.hold_body(i)
     }
     PluginSet.step_physics(plugins, mut scratch, terrain, water_y, tick)?
     for i in keep { std.mem.swap(mut scratch.entries[i], mut w.entries[i]) }
     scratch.forget_sleep_groups()
-    w.accept_scratch(move scratch)
+    w = move scratch
     .Ok(())
 }
 
@@ -148,18 +145,16 @@ fn Physics.callback_count(w: Physics) -> u64 {
 /// Apply the same stationary collision rules to inspection holds and explicit
 /// experiment locks. The caller restores the complete entry after solving.
 fn Physics.hold_body(mut scratch: Physics, i: u64) {
-    scratch.entries[i].body.kind = .Kinematic
-    scratch.entries[i].body.inertia = .None
-    scratch.entries[i].body.inertia_orientation = .None
-    scratch.entries[i].body.center_of_mass = [0.0f32; 3]
-    scratch.entries[i].body.velocity = [0.0f32; 3]
-    scratch.entries[i].body.angular_velocity = [0.0f32; 3]
-    scratch.entries[i].pose.velocity = [0.0f32; 3]
-    scratch.entries[i].pose.angular_velocity = [0.0f32; 3]
-    scratch.entries[i].pose.sleeping = false
-    scratch.entries[i].controller = .None
-    scratch.entries[i].target = .None
-    scratch.entries[i].wheels.clear()
-    scratch.entries[i].force = [0.0f32; 3]
-    scratch.entries[i].torque = [0.0f32; 3]
+    let own = scratch.entries[i].edit()
+    let body = own[0u64].body.edit()
+    body[0u64].kind = .Kinematic
+    body[0u64].inertia = .None
+    body[0u64].inertia_orientation = .None
+    body[0u64].center_of_mass = [0.0f32; 3]
+    body[0u64].velocity = [0.0f32; 3]
+    body[0u64].angular_velocity = [0.0f32; 3]
+    own[0u64].pose.velocity = [0.0f32; 3]
+    own[0u64].pose.angular_velocity = [0.0f32; 3]
+    own[0u64].pose.sleeping = false
+    own[0u64].drop_requests()
 }

@@ -110,88 +110,6 @@ pub fn level_receipt_json(
     jb.into_str()
 }
 
-pub fn LevelRuntime.clone_level(lv: LevelRuntime) -> LevelRuntime {
-    let grid_c: Option<CellGrid> = match lv.grid {
-        .Some(g) => {
-            let origins = Vec.with_capacity<NamedCellOrigin>(g.origins.len())
-            for i in 0u64..g.origins.len() {
-                origins.push(NamedCellOrigin { level: g.origins[i].level.clone(), cell: g.origins[i].cell })
-            }
-            let sc: Option<StreamConfig> = match g.stream {
-                .Some(s) => .Some(StreamConfig {
-                    load: s.load, release: s.release, recenter: s.recenter
-                    focus: s.focus.clone(), extent: s.extent, assign: s.assign
-                    budget: s.budget, far: s.far
-                })
-                .None => .None
-            }
-            .Some(CellGrid {
-                size: g.size, origins: move origins
-                focus: match g.focus { .Some(f) => .Some(f.clone()), .None => .None }
-                prefetch: g.prefetch, rates: g.rates, tracks: g.copy_tracks(), stream: move sc
-            })
-        }
-        .None => .None
-    }
-    let stream_c: Option<StreamLive> = match lv.stream {
-        .Some(st) => {
-            let pend = Vec.with_capacity<LevelWaiting>(st.pending.len())
-            for i in 0u64..st.pending.len() { pend.push(LevelWaiting { cell: st.pending[i].cell, reason: st.pending[i].reason.clone() }) }
-            let rel = Vec.with_capacity<LevelDeparture>(st.released.len())
-            for i in 0u64..st.released.len() { rel.push(LevelDeparture { cell: st.released[i].cell, tick: st.released[i].tick, reason: st.released[i].reason.clone() }) }
-            let prk = Vec.with_capacity<ParkedActor>(st.parked.len())
-            for i in 0u64..st.parked.len() { prk.push(ParkedActor { id: st.parked[i].id.clone(), at: st.parked[i].at, rotation: st.parked[i].rotation, since: st.parked[i].since }) }
-            .Some(StreamLive {
-                origin: st.origin, cells: st.cells.clone(), foci: st.foci.clone(), layout: st.layout.clone(), stamped: st.stamped, last: st.last.clone()
-                pending: move pend, released: move rel
-                parked: move prk, absent: st.absent.clone(), visitors: st.visitors.clone()
-                rebases: st.rebases, changes: st.changes
-            })
-        }
-        .None => .None
-    }
-    let pend_req: Option<LevelLoadRequest> = match lv.loader.pending {
-        .Some(req) => .Some(LevelLoadRequest {
-            target_level: req.target_level.clone(), directive: req.directive
-            due_tick: req.due_tick, seed: req.seed, arrival: req.arrival
-        })
-        .None => .None
-    }
-    let entry = Vec.with_capacity<SimEvent>(lv.entry.len())
-    for i in 0u64..lv.entry.len() { entry.push(SimEvent.new(lv.entry[i].tick, lv.entry[i].kind, lv.entry[i].detail)) }
-    LevelRuntime {
-        entry: move entry
-        active_level: lv.active_level.clone()
-        entered_tick: lv.entered_tick
-        loader: LevelLoaderMachine {
-            active_level: lv.loader.active_level.clone()
-            phase: lv.loader.phase
-            pending: move pend_req
-            progress_steps: lv.loader.progress_steps
-            total_steps: lv.loader.total_steps
-            last_error: match lv.loader.last_error { .Some(e) => .Some(e.clone()), .None => .None }
-            transitions: lv.loader.transitions
-        }
-        pending_carry: lv.pending_carry.clone()
-        pending_rebase: lv.pending_rebase
-        pending_camera: lv.pending_camera
-        pending_request: lv.pending_request.clone()
-        generations: lv.generations.clone_map()
-        lead_ticks: lv.lead_ticks
-        cancel_input: match lv.cancel_input { .Some(k) => .Some(k.clone()), .None => .None }
-        references: lv.copy_references()
-        world_id: lv.world_id.clone()
-        pending_places: lv.copy_placements()
-        cells: lv.cells.copy_activity()
-        grid: move grid_c
-        stream: move stream_c
-        frame_shift: lv.frame_shift
-        transitions: lv.transitions
-        requested_tick: lv.requested_tick
-        last_receipt_json: lv.last_receipt_json.clone()
-    }
-}
-
 pub fn LevelRuntime.from_project(project: Project) -> Result<Option<LevelRuntime>, str> {
     let .Some(play) = project.game.play else { return .Ok(.None) }
     let .Some(plan) = play.levels else { return .Ok(.None) }
@@ -400,16 +318,6 @@ pub struct CutsceneTrack {
     pub keys: Vec<CutsceneKey>
 }
 
-priv fn clone_cutscene_track(t: CutsceneTrack) -> CutsceneTrack {
-    let ks = Vec.with_capacity<CutsceneKey>(t.keys.len())
-    for i in 0u64..t.keys.len() { ks.push(t.keys[i]) }
-    CutsceneTrack { dim: t.dim, default_interp: t.default_interp, constant: t.constant, keys: move ks }
-}
-
-priv fn clone_opt_track(o: Option<CutsceneTrack>) -> Option<CutsceneTrack> {
-    match o { .Some(t) => .Some(clone_cutscene_track(t)), .None => .None }
-}
-
 priv fn parse_cutscene_interp(s: str) -> CutsceneInterp {
     if s == "hold" || s == "step" { return .Hold }
     if s == "cubic" { return .Cubic }
@@ -587,71 +495,6 @@ pub struct SeqActorPoseSpec {
     pub look: Vec<SeqPoseLookSpec>
     pub ik: Vec<SeqPoseIkSpec>
     pub morphs: Vec<SeqPoseMorphSpec>
-}
-
-priv fn clone_actor_pose_spec(s: SeqActorPoseSpec) -> SeqActorPoseSpec {
-    let layers = Vec.with_capacity<SeqPoseLayerSpec>(s.layers.len())
-    for i in 0u64..s.layers.len() {
-        let l = s.layers[i]
-        layers.push(SeqPoseLayerSpec {
-            clip: l.clip.clone()
-            mask: match l.mask { .Some(m) => .Some(m.clone()), .None => .None }
-            seconds: clone_opt_track(l.seconds)
-            weight: clone_opt_track(l.weight)
-            looping: l.looping
-            additive: l.additive
-        })
-    }
-    let joints = Vec.with_capacity<SeqPoseJointSpec>(s.joints.len())
-    for i in 0u64..s.joints.len() {
-        let j = s.joints[i]
-        joints.push(SeqPoseJointSpec {
-            node: j.node.clone()
-            translation: clone_opt_track(j.translation)
-            rotation: clone_opt_track(j.rotation)
-            scale: clone_opt_track(j.scale)
-            weight: clone_opt_track(j.weight)
-            additive: j.additive
-            after_ik: j.after_ik
-        })
-    }
-    let look = Vec.with_capacity<SeqPoseLookSpec>(s.look.len())
-    for i in 0u64..s.look.len() {
-        let l = s.look[i]
-        look.push(SeqPoseLookSpec {
-            node: l.node.clone()
-            target: clone_cutscene_track(l.target)
-            axis: l.axis
-            limit: l.limit
-            weight: clone_opt_track(l.weight)
-        })
-    }
-    let ik = Vec.with_capacity<SeqPoseIkSpec>(s.ik.len())
-    for i in 0u64..s.ik.len() {
-        let k = s.ik[i]
-        ik.push(SeqPoseIkSpec {
-            root: k.root.clone()
-            joint: k.joint.clone()
-            end: k.end.clone()
-            target: clone_cutscene_track(k.target)
-            pole: clone_opt_track(k.pole)
-            weight: clone_opt_track(k.weight)
-        })
-    }
-    let morphs = Vec.with_capacity<SeqPoseMorphSpec>(s.morphs.len())
-    for i in 0u64..s.morphs.len() {
-        let m = s.morphs[i]
-        morphs.push(SeqPoseMorphSpec {
-            node: m.node.clone()
-            target: m.target.clone()
-            weight: clone_cutscene_track(m.weight)
-            mix: clone_opt_track(m.mix)
-        })
-    }
-    SeqActorPoseSpec {
-        actor: s.actor.clone(), part: s.part.clone(), inherit: s.inherit
-        layers: move layers, joints: move joints, look: move look, ik: move ik, morphs: move morphs
-    }
 }
 
 priv fn parse_actor_pose_spec(actor: str, pv: std.json.Value) -> SeqActorPoseSpec {
@@ -842,18 +685,6 @@ pub struct PendingCutscenePlay {
     pub blend_out: u32 = 0u32
 }
 
-priv fn clone_pending_play(o: Option<PendingCutscenePlay>) -> Option<PendingCutscenePlay> {
-    match o {
-        .Some(p) => .Some(PendingCutscenePlay {
-            id: p.id.clone(), at_tick: p.at_tick, hold_input: p.hold_input
-            active_skippable: p.active_skippable
-            active_skip_control: match p.active_skip_control { .Some(s) => .Some(s.clone()), .None => .None }
-            skip_by: p.skip_by.clone(), rate: p.rate, blend_in: p.blend_in, blend_out: p.blend_out
-        })
-        .None => .None
-    }
-}
-
 pub struct SequenceShotSpec {
     pub id: str
     pub from_tick: u32
@@ -952,87 +783,6 @@ pub fn CutsceneRuntime.new() -> CutsceneRuntime {
         pending_play: .None
         pending_request: .None
         staged_actors: Vec.new<str>()
-    }
-}
-
-priv fn clone_shot_spec(s: SequenceShotSpec) -> SequenceShotSpec {
-    let lights = Vec.with_capacity<SequenceLightCue>(s.lights.len())
-    for i in 0u64..s.lights.len() {
-        lights.push(SequenceLightCue {
-            id: s.lights[i].id.clone(), color: s.lights[i].color.clone()
-            lumens: s.lights[i].lumens, radius: s.lights[i].radius, position: s.lights[i].position
-        })
-    }
-    let staged = Vec.with_capacity<(str, StagedPose)>(s.staged.len())
-    for i in 0u64..s.staged.len() { staged.push((s.staged[i].0.clone(), s.staged[i].1.clone())) }
-    let actor_poses = Vec.with_capacity<SeqActorPoseSpec>(s.actor_poses.len())
-    for i in 0u64..s.actor_poses.len() { actor_poses.push(clone_actor_pose_spec(s.actor_poses[i])) }
-    SequenceShotSpec {
-        id: s.id.clone(), from_tick: s.from_tick, to_tick: s.to_tick
-        from_frame: s.from_frame, to_frame: s.to_frame, cut_frame: s.cut_frame
-        eye: s.eye, target: s.target, fov: s.fov, roll: s.roll, up: s.up
-        follow: match s.follow { .Some(x) => .Some(x.clone()), .None => .None }
-        follow_offset: s.follow_offset
-        look_at: match s.look_at { .Some(x) => .Some(x.clone()), .None => .None }
-        look_offset: s.look_offset
-        param_tracks: s.param_tracks.clone_map()
-        steady: s.steady, lights: move lights, staged: move staged, actor_poses: move actor_poses
-    }
-}
-
-pub fn CutsceneRuntime.clone_cutscene(c: CutsceneRuntime, lend: bool = false) -> CutsceneRuntime {
-    let seqs = if lend || c.sequences.is_empty() {
-        pe_codec.SortedMap.new<SequenceSpec>()
-    } else {
-        let keys = c.sequences.keys_cloned()
-        let vals = Vec.with_capacity<SequenceSpec>(c.sequences.len())
-        for i in 0u64..c.sequences.len() {
-            let sp = c.sequences.val(i)
-            let shots = Vec.with_capacity<SequenceShotSpec>(sp.shots.len())
-            for si in 0u64..sp.shots.len() { shots.push(clone_shot_spec(sp.shots[si])) }
-            let evs = Vec.with_capacity<(u32, str)>(sp.events.len())
-            for ei in 0u64..sp.events.len() { evs.push((sp.events[ei].0, sp.events[ei].1.clone())) }
-            vals.push(SequenceSpec {
-                id: sp.id.clone(), fps_num: sp.fps_num, fps_den: sp.fps_den
-                duration_ticks: sp.duration_ticks, end_frame: sp.end_frame
-                skippable: sp.skippable, skip_control: sp.skip_control.clone()
-                shots: move shots, events: move evs, subtitles: sp.subtitles.clone(), markers: sp.markers.clone(), triggers: sp.triggers.clone(), has_params: sp.has_params
-            })
-        }
-        pe_codec.SortedMap.from_sorted(move keys, move vals)
-    }
-    let lights = Vec.with_capacity<SequenceLightCue>(c.active_shot_lights.len())
-    for i in 0u64..c.active_shot_lights.len() {
-        lights.push(SequenceLightCue {
-            id: c.active_shot_lights[i].id.clone(), color: c.active_shot_lights[i].color.clone()
-            lumens: c.active_shot_lights[i].lumens, radius: c.active_shot_lights[i].radius, position: c.active_shot_lights[i].position
-        })
-    }
-    CutsceneRuntime {
-        sequences: move seqs
-        playing_id: match c.playing_id { .Some(s) => .Some(s.clone()), .None => .None }
-        began_tick: c.began_tick
-        elapsed_ticks: c.elapsed_ticks
-        paused: c.paused
-        rate: c.rate
-        last_shot_idx: c.last_shot_idx
-        steady_prev_fwd: c.steady_prev_fwd
-        steady_right: c.steady_right
-        hold_input: c.hold_input
-        active_skippable: c.active_skippable
-        active_skip_control: match c.active_skip_control { .Some(s) => .Some(s.clone()), .None => .None }
-        skip_by: c.skip_by.clone()
-        voters: match c.voters { .Some(vs) => .Some(vs.clone()), .None => .None }
-        votes_cast: c.votes_cast.clone()
-        skip_isolation: CutsceneSkipIsolation {
-            held_input: c.skip_isolation.held_input, first_held: c.skip_isolation.first_held
-            spent_control: match c.skip_isolation.spent_control { .Some(s) => .Some(s.clone()), .None => .None }
-        }
-        tick_events: c.tick_events.clone()
-        active_shot_lights: move lights
-        pending_play: clone_pending_play(c.pending_play)
-        pending_request: match c.pending_request { .Some(s) => .Some(s.clone()), .None => .None }
-        staged_actors: c.staged_actors.clone()
     }
 }
 
@@ -1643,29 +1393,14 @@ pub struct RumbleState {
     pub remaining_ticks: u32
 }
 
+/// The material edits of one actor, by slot. Versions of the state share them until one changes.
+@derive(Eq)
 pub struct ActorMaterialSlots {
-    pub slots: pe_codec.SortedMap<MaterialOverride>
+    pub slots: std.Cow<pe_codec.SortedMap<MaterialOverride>>
 }
 
-pub fn MaterialOverride.clone_override(m: MaterialOverride) -> MaterialOverride {
-    let params = copy_material_values(m.params)
-    MaterialOverride {
-        tint: m.tint, emission: m.emission, emission_color: m.emission_color, opacity: m.opacity
-        roughness: m.roughness, metallic: m.metallic, wetness: m.wetness, wetness_direct: m.wetness_direct
-        layer_blend: m.layer_blend, layer_blend_offset: m.layer_blend_offset
-        uv_offset: m.uv_offset, uv_scale: m.uv_scale
-        coat_weight: m.coat_weight, coat_roughness: m.coat_roughness
-        sheen_weight: m.sheen_weight, sheen_roughness: m.sheen_roughness
-        render_target: match m.render_target { .Some(s) => .Some(s.clone()), .None => .None }
-        params: move params
-    }
-}
-
-pub fn ActorMaterialSlots.clone_slots(s: ActorMaterialSlots) -> ActorMaterialSlots {
-    let names = s.slots.keys_cloned()
-    let overrides = Vec.with_capacity<MaterialOverride>(s.slots.len())
-    for i in 0u64..s.slots.len() { overrides.push(s.slots.val(i).clone_override()) }
-    ActorMaterialSlots { slots: pe_codec.SortedMap.from_sorted(move names, move overrides) }
+pub fn ActorMaterialSlots.none() -> ActorMaterialSlots {
+    ActorMaterialSlots { slots: std.Cow.new(pe_codec.SortedMap.new<MaterialOverride>()) }
 }
 
 /// Consolidated live runtime subsystems hosted on `Arcade`.
@@ -1680,10 +1415,10 @@ pub struct ArcadeRuntime {
     pub weather_set: bool = false
     pub post_grade: Option<Grade> = .None
     pub weather_tx: Option<WeatherTransition>
-    pub decals: Vec<RuntimeDecal>
+    /// The marks on the ground and on actors. There may be thousands, so ticks share the list, and
+    /// lists share the marks that they have in common.
+    pub decals: std.Cow<Vec<std.Cow<RuntimeDecal>>>
     pub decal_serial: u32 = 0u32
-    /// Local publication metadata. A patch or expiry can leave the spawn serial unchanged.
-    decal_revision: u64 = 0u64
     pub bends: Vec<RuntimeBend>
     /// Requests staged during one tick. No timer state is checkpointed.
     pub rumble: Vec<RumbleState>
@@ -1699,8 +1434,6 @@ pub struct ArcadeRuntime {
     /// Only actors whose slots changed since the preceding tick need a
     /// previous value. The renderer samples the current slots for all others.
     pub previous_actor_materials: pe_codec.SortedMap<ActorMaterialSlots> = pe_codec.SortedMap.new<ActorMaterialSlots>()
-    /// First writes in this tick. Undo removes these entries altogether.
-    new_actor_materials: Vec<str> = []
     /// Empty when no shader graph is authored or animated.
     pub graph_parameters: Vec<GraphParameters> = []
     cameras: SeatCameras
@@ -1718,7 +1451,7 @@ pub fn ArcadeRuntime.empty() -> ArcadeRuntime {
         sequences: CutsceneRuntime.new()
         sound_rt: SoundRuntime.new()
         weather_tx: .None
-        decals: Vec.new<RuntimeDecal>()
+        decals: std.Cow.new(Vec.new<std.Cow<RuntimeDecal>>())
         bends: Vec.new<RuntimeBend>()
         rumble: Vec.new<RumbleState>()
         xr_json: .None
@@ -1733,95 +1466,6 @@ pub fn ArcadeRuntime.empty() -> ArcadeRuntime {
         npc_world_json: ""
         npc_actor_orders: pe_codec.SortedMap.new<str>()
         debug_draw: DebugDrawBuffer.new()
-    }
-}
-
-priv fn clone_anim_graph(g: AnimGraphMachine) -> AnimGraphMachine {
-    let states = Vec.with_capacity<AnimGraphState>(g.states.len())
-    for i in 0u64..g.states.len() {
-        states.push(AnimGraphState {
-            name: g.states[i].name.clone(), clip: g.states[i].clip.clone()
-            speed: g.states[i].speed, looping: g.states[i].looping
-        })
-    }
-    let edges = Vec.with_capacity<AnimGraphEdge>(g.edges.len())
-    for i in 0u64..g.edges.len() {
-        let e = g.edges[i]
-        let conds = Vec.with_capacity<AnimCondition>(e.conditions.len())
-        for ci in 0u64..e.conditions.len() {
-            conds.push(AnimCondition { param: e.conditions[ci].param.clone(), op: e.conditions[ci].op, rhs: e.conditions[ci].rhs })
-        }
-        edges.push(AnimGraphEdge {
-            from_state: e.from_state.clone(), to_state: e.to_state.clone()
-            conditions: move conds, fade_duration: e.fade_duration, priority: e.priority
-        })
-    }
-    let params = Vec.with_capacity<AnimParamEntry>(g.params.len())
-    for i in 0u64..g.params.len() {
-        params.push(AnimParamEntry { name: g.params[i].name.clone(), val: g.params[i].val })
-    }
-    AnimGraphMachine {
-        states: move states, edges: move edges, params: move params
-        current_state: g.current_state.clone(), state_time: g.state_time, transition_count: g.transition_count
-    }
-}
-
-pub fn ArcadeRuntime.clone_runtime(
-    rt: ArcadeRuntime, lend_motion: bool = false, omit_materials: bool = false, omit_previous_materials: bool = false,
-) -> ArcadeRuntime {
-    let decals = Vec.with_capacity<RuntimeDecal>(rt.decals.len())
-    for i in 0u64..rt.decals.len() {
-        decals.push(rt.decals[i].clone_decal())
-    }
-    let bends = Vec.with_capacity<RuntimeBend>(rt.bends.len())
-    for i in 0u64..rt.bends.len() {
-        let b = rt.bends[i]
-        bends.push(RuntimeBend {
-            id: b.id.clone(), center: b.center, radius: b.radius, direction: b.direction, strength: b.strength
-        })
-    }
-    let agraphs = if rt.anim_graphs.is_empty() {
-        pe_codec.SortedMap.new<AnimGraphMachine>()
-    } else {
-        let akeys = rt.anim_graphs.keys_cloned()
-        let avals = Vec.with_capacity<AnimGraphMachine>(rt.anim_graphs.len())
-        for i in 0u64..rt.anim_graphs.len() { avals.push(clone_anim_graph(rt.anim_graphs.val(i))) }
-        pe_codec.SortedMap.from_sorted(move akeys, move avals)
-    }
-    ArcadeRuntime {
-        effect_origin: rt.effect_origin
-        levels: match rt.levels { .Some(lv) => .Some(lv.clone_level()), .None => .None }
-        sequences: rt.sequences.clone_cutscene(lend_motion)
-        sound_rt: rt.sound_rt.clone_runtime()
-        locks: match rt.locks { .Some(l) => .Some(l.duplicate()), .None => .None }
-        weather_set: rt.weather_set
-        post_grade: rt.post_grade
-        weather_tx: rt.weather_tx
-        decals: move decals, decal_serial: rt.decal_serial, decal_revision: rt.decal_revision
-        bends: move bends
-        rumble: Vec.new<RumbleState>()
-        xr_json: match rt.xr_json { .Some(x) => .Some(x.clone()), .None => .None }
-        actor_materials: if omit_materials || rt.actor_materials.is_empty() { pe_codec.SortedMap.new<ActorMaterialSlots>() } else { copy_actor_slots(rt.actor_materials) }
-        anim_graphs: move agraphs
-        flights: if rt.flights.is_empty() { pe_codec.SortedMap.new<Flight>() } else { rt.flights.clone_map() }
-        spots: if rt.spots.is_empty() { pe_codec.SortedMap.new<str>() } else { clone_str_map(rt.spots) }
-        policies: if rt.policies.is_empty() { pe_codec.SortedMap.new<str>() } else { clone_str_map(rt.policies) }
-        material_schema: rt.material_schema.copied()
-        named_materials: if rt.named_materials.is_empty() { pe_codec.SortedMap.new<pe_codec.SortedMap<MaterialValue>>() } else { copy_named_materials(rt.named_materials) }
-        previous_named_materials: if rt.previous_named_materials.is_empty() { pe_codec.SortedMap.new<pe_codec.SortedMap<MaterialValue>>() } else { copy_named_materials(rt.previous_named_materials) }
-        previous_actor_materials: if omit_previous_materials || rt.previous_actor_materials.is_empty() { pe_codec.SortedMap.new<ActorMaterialSlots>() } else { copy_actor_slots(rt.previous_actor_materials) }
-        graph_parameters: copy_graph_parameters(rt.graph_parameters.view_of())
-        cameras: rt.cameras.copied()
-        queries_json: rt.queries_json.clone()
-        distant_json: rt.distant_json.clone()
-        npc_world_json: rt.npc_world_json.clone()
-        npc_frame_json: rt.npc_frame_json.clone()
-        npc_actor_orders: if rt.npc_actor_orders.is_empty() { pe_codec.SortedMap.new<str>() } else { clone_str_map(rt.npc_actor_orders) }
-        debug_draw: DebugDrawBuffer {
-            prims: rt.debug_draw.prims.clone()
-            enabled: rt.debug_draw.enabled
-            raw_json: match rt.debug_draw.raw_json { .Some(s) => .Some(s.clone()), .None => .None }
-        }
     }
 }
 
@@ -1867,7 +1511,7 @@ pub fn ArcadeRuntime.step_animation_subsystems(mut rt: ArcadeRuntime, mut poses:
         let id = actor_id.to_owned()
         if rt.frozen_actor(id) { continue }
         let .Some(gm_v) = rt.anim_graphs.val_at_view(i) else { continue }
-        let gm = clone_anim_graph(gm_v)
+        let gm = gm_v.to_owned()
         if poses.get_view(id) is .Some(p) {
             if p.animation is .Some(ab) {
                 let a = ab.view()
@@ -1879,13 +1523,13 @@ pub fn ArcadeRuntime.step_animation_subsystems(mut rt: ArcadeRuntime, mut poses:
         if gm.step(1.0f32 / 60.0f32) is .Some((next_clip, fade_s)) {
             if poses.ref_of(id) is .Some(who) {
                 let state_name = gm.current_state.clone()
-                let _ = poses.edit(who, |mut pose: ActorPose| -> () {
+                let _ = poses.edit_clock(who, |mut pose: ActorPose, mut seconds: f32| -> () {
                     let a = match pose.animation { .Some(cur) => cur.get(), .None => Animation {} }
                     a.fade = fade_s
                     a.graph = .Some(state_name.clone())
                     let rate = a.rate
                     pose.set_animation(.Some(move a))
-                    pose.play(next_clip, rate)
+                    pose.play(mut seconds, next_clip, rate)
                 })
             }
         }

@@ -20,6 +20,25 @@ pub struct Remains {
     pub rotation: [f32; 4]
 }
 
+/// The body that `replace_all` puts in the place of the one at `at`, made ready beside the others.
+priv struct Remake {
+    at: u64
+    body: Body
+    translation: [f32; 3]
+    rotation: [f32; 4]
+    built: std.Cow<Built>
+    change: Option<Vec<[[f32; 3]; 2]>>
+    fresh: Vec<FreshSolid>
+}
+
+/// Works out what the body is built from, in place of what stands there now.
+priv fn Remake.build(mut m: Remake, now: BodyEntry, recent: RecentSolids) {
+    m.body.canonicalize()
+    let (built, change) = now.remade(m.body, m.translation, m.rotation, recent, mut m.fresh)
+    m.built = move built
+    m.change = move change
+}
+
 /// How many versions of a shape are remembered for `reshaped`.
 priv const REMEMBERED: u64 = 4u64
 
@@ -34,7 +53,7 @@ pub struct ShapeChange {
 pub fn Physics.piece_owner(w: Physics, id: str) -> Option<str> {
     let (known, at) = w.find_body(id)
     if !known { return .None }
-    match w.entries[at].owner { .Some(owner) => .Some(owner.clone()), .None => .None }
+    match w.entries[at].view().owner { .Some(owner) => .Some(owner.clone()), .None => .None }
 }
 
 /// 0 until the entity's shape changes by replacement, restoration or scaling, then one more each time.
@@ -50,7 +69,8 @@ pub fn Physics.reshaped(w: Physics, id: str, since: u64) -> Option<Vec<[[f32; 3]
     if since > now { return .None }
     let out = Vec.new<[[f32; 3]; 2]>()
     let later = 0u64
-    if w.shape_changes.get_view(id) is .Some(known) {
+    if w.shape_changes.get_view(id) is .Some(shared) {
+        let known: view Vec<ShapeChange> = shared.view()
         for i in 0u64..known.len() {
             if known[i].version <= since { continue }
             later += 1u64
@@ -60,18 +80,8 @@ pub fn Physics.reshaped(w: Physics, id: str, since: u64) -> Option<Vec<[[f32; 3]
     if later == now - since { .Some(move out) } else { .None }
 }
 
-/// A copy of what is remembered of an entity's shape.
-fn Physics.known_changes(w: Physics, id: str) -> Vec<ShapeChange> {
-    let out = Vec.new<ShapeChange>()
-    if w.shape_changes.get_view(id) is .Some(known) {
-        for i in 0u64..known.len() {
-            let boxes = Vec.with_capacity<[[f32; 3]; 2]>(known[i].boxes.len())
-            for k in 0u64..known[i].boxes.len() { boxes.push(known[i].boxes[k]) }
-            out.push(ShapeChange { version: known[i].version, boxes: move boxes })
-        }
-    }
-    out
-}
+/// What is remembered of an entity's shape
+fn Physics.known_changes(w: Physics, id: str) -> Option<std.Cow<Vec<ShapeChange>>> { w.shape_changes.get_cloned(id) }
 
 pub fn Physics.insert_piece(
     mut w: Physics, owner: str, id: str, body: Body, translation: [f32; 3], rotation: [f32; 4],
@@ -79,7 +89,8 @@ pub fn Physics.insert_piece(
     check_owner(owner, id)?
     w.insert(id, body, translation, rotation)?
     let (_, at) = w.find_body(id)
-    w.entries[at].owner = .Some(owner.clone())
+    let own = w.entries[at].edit()
+    own[0u64].owner = .Some(owner.clone())
     .Ok(())
 }
 
@@ -124,13 +135,14 @@ pub fn Physics.insert_pieces(mut w: Physics, pieces: [Piece]) -> Result<(), str>
     }
     // Numbers go by the list, as if the pieces came one after the other
     let numbers = Vec.with_capacity<u32>(pieces.len())
-    for _ in 0u64..pieces.len() { numbers.push(w.indices.take(0u64)) }
+    let own = w.indices.edit()
+    for _ in 0u64..pieces.len() { numbers.push(own[0u64].take(0u64)) }
     for k in 0u64..order.len() {
         let p = pieces[order[k]]
         let index = numbers[order[k]]
         let entry = body_entry(p.id, p.body, p.translation, p.rotation, index)
         entry.owner = .Some(p.owner.clone())
-        w.entries.push(move entry)
+        w.entries.push(std.Cow.new(move entry))
         goes.push(places[k])
     }
     for i in 0u64..goes.len() {
@@ -140,10 +152,8 @@ pub fn Physics.insert_pieces(mut w: Physics, pieces: [Piece]) -> Result<(), str>
             goes.swap(i, to)
         }
     }
-    for i in places[0u64]..w.entries.len() {
-        let index = w.entries[i].index
-        w.indices.moved(index, i)
-    }
+    let rows = w.indices.edit()
+    for i in places[0u64]..w.entries.len() { rows[0u64].moved(w.entries[i].view().index, i) }
     w.forget_places()
     w.after_body_edits(layout.view_of())
     .Ok(())
@@ -156,7 +166,7 @@ pub fn Physics.remove_pieces(mut w: Physics, ids: [str]) -> Result<(), str> {
     for i in 0u64..ids.len() {
         let (known, at) = w.find_body(ids[i])
         let piece = false
-        if known { piece = w.entries[at].owner is .Some(_) }
+        if known { piece = w.entries[at].view().owner is .Some(_) }
         if !piece { return .Err("${ids[i]} is no piece") }
         gone[at] = true
     }
@@ -273,26 +283,47 @@ priv fn Physics.replace_all(mut w: Physics, move all: Vec<Remains>) -> Result<()
     }
     if any { w.leave(leaves.view_of()) }
 
+    // A wall of many solids is much to look through, and no body needs anything of another.
+    let made = Vec.new<Remake>()
+    for r in mut all {
+        let (known, at) = w.find_body(r.entity)
+        if !known { continue }
+        if r.body.take() is .Some(body) {
+            made.push(Remake {
+                at, body: move body, translation: r.translation, rotation: r.rotation
+                built: w.entries[at].view().built.clone(), change: .None, fresh: Vec.new<FreshSolid>()
+            })
+        }
+    }
+    let count = made.len()
+    pe_codec.PreparePool.par_chunks_mut<Remake>(mut made.slice_mut(0u64, count), 1u64, |_: u64, mut some: [Remake]| {
+        for m in mut some { m.build(w.entries[m.at].view(), w.recent_solids) }
+    })
+    // All of them have their places before one that is new here moves the others up.
+    for m in move made {
+        let Remake { at, body, translation, rotation, built, change, fresh } = move m
+        if body.ccd { w.holds_ccd = true }
+        w.recent_solids.keep(move fresh)
+        let entity = w.entries[at].view().id.clone()
+        let index = w.entries[at].view().index
+        let entry = entry_of(entity, move body, move built, translation, rotation, index)
+        entry.owner = .Some(entity.clone())
+        w.entries[at] = std.Cow.new(move entry)
+        w.remember_change(entity, move change)
+    }
+    if count > 0u64 { w.forget_places() }
     for r in move all {
         let Remains { entity, body, translation, rotation } = move r
-        let change: Option<Vec<[[f32; 3]; 2]>> = .None
-        if move body is .Some(given) {
-            let next = move given
-            let (known, at) = w.find_body(entity)
-            if known {
-                next.canonicalize()
-                if next.ccd { w.holds_ccd = true }
-                let (built, differs) = w.entries[at].remade(next, translation, rotation, mut w.recent_solids)
-                change = move differs
-                let index = w.entries[at].index
-                w.entries[at] = entry_of(entity, move next, move built, translation, rotation, index)
-                w.forget_places()
-            } else {
-                w.insert(entity, next, translation, rotation)?
-            }
-            w.entries[at].owner = .Some(entity.clone())
+        if move body is .Some(next) {
+            w.insert(entity, next, translation, rotation)?
+            let (_, at) = w.find_body(entity)
+            let own = w.entries[at].edit()
+            own[0u64].owner = .Some(entity.clone())
+        } else if w.find_body(entity).0 {
+            // One of those above
+            continue
         }
-        w.remember_change(entity, move change)
+        w.remember_change(entity, .None)
     }
     // Removing and reinserting the fractured bodies invalidated the lookup hints.
     // The rest of the tick still has to visit the actors (`physics/pieces.rs`, `4afe466c7`).
@@ -317,14 +348,15 @@ priv fn Physics.remember_change(mut w: Physics, entity: str, move change: Option
     // Preserve the sorted row when appending to a shape's short history.
     // Erasing and reinserting it would move every subsequent key twice.
     if w.shape_changes.index_of(entity) is .Some(at) {
-        w.shape_changes.with_val_mut_arg(at, move edit, |mut known: Vec<ShapeChange>, move latest: ShapeChange| -> () {
-            known.push(move latest)
-            if known.len() > REMEMBERED { let _ = try known.remove(0u64) }
+        w.shape_changes.with_val_mut_arg(at, move edit, |mut known: std.Cow<Vec<ShapeChange>>, move latest: ShapeChange| -> () {
+            let own = known.edit()
+            own[0u64].push(move latest)
+            if own[0u64].len() > REMEMBERED { let _ = own[0u64].try_remove(0u64) }
         })
     } else {
         let known = Vec.with_capacity<ShapeChange>(REMEMBERED + 1u64)
         known.push(move edit)
-        let _ = w.shape_changes.insert(entity.clone(), move known)
+        let _ = w.shape_changes.insert(entity.clone(), std.Cow.new(move known))
     }
 }
 
@@ -334,7 +366,10 @@ pub fn Physics.return_own(
 ) -> Result<(), str> {
     if w.replace_own(entity, body, translation, rotation)? {
         let (known, at) = w.find_body(entity)
-        if known { w.entries[at].owner = .None }
+        if known {
+            let own = w.entries[at].edit()
+            own[0u64].owner = .None
+        }
     }
     .Ok(())
 }
@@ -355,16 +390,17 @@ priv fn Physics.is_marked(w: Physics, marks: [bool], id: str) -> bool {
 priv fn Physics.leave(mut w: Physics, gone: [bool]) {
     w.let_go(gone)
     let layout = w.before_body_edits(gone)
+    let own = w.indices.edit()
     let kept = 0u64
     for i in 0u64..gone.len() {
-        let index = w.entries[i].index
+        let index = w.entries[i].view().index
         if gone[i] {
-            w.indices.release(index)
+            own[0u64].release(index)
             continue
         }
         if kept != i {
             w.entries.swap(kept, i)
-            w.indices.moved(index, kept)
+            own[0u64].moved(index, kept)
         }
         kept += 1u64
     }
@@ -376,7 +412,7 @@ priv fn Physics.leave(mut w: Physics, gone: [bool]) {
 /// A resize changes contact features but keeps the body, its reference frame and the
 /// previous pair history. The solver needs the history to distinguish stay from end.
 fn Physics.resized(mut w: Physics, at: u64) {
-    let id = w.entries[at].id.clone()
+    let id = w.entries[at].view().id.clone()
     let marked = w.no_marks()
     marked[at] = true
     w.let_go(marked.view_of(), true)
@@ -408,20 +444,24 @@ priv fn Physics.let_go(mut w: Physics, gone: [bool], resize: bool = false) {
             if !w.is_marked(gone, w.events[i].a) && !w.is_marked(gone, w.events[i].b) {
                 if kept != i {
                     w.events.swap(kept, i)
-                    if w.has_sleep_groups { w.sleep_groups.event_owners.swap(kept, i) }
+                    if w.has_sleep_groups {
+                        let groups = w.sleep_groups.edit()
+                        groups[0u64].event_owners.swap(kept, i)
+                    }
                 }
                 kept += 1u64
             }
         }
         w.events.truncate(kept)
         if w.has_sleep_groups {
-            w.sleep_groups.event_owners.truncate(kept)
-            w.sleep_groups.stale = true
+            let groups = w.sleep_groups.edit()
+            groups[0u64].event_owners.truncate(kept)
+            groups[0u64].stale = true
         }
     }
     let drop_imp = false
     for i in 0u64..w.contact_impulses.len() {
-        if w.is_marked(gone, w.contact_impulses[i].a) || w.is_marked(gone, w.contact_impulses[i].b) {
+        if w.is_marked(gone, w.contact_impulses[i].view().a) || w.is_marked(gone, w.contact_impulses[i].view().b) {
             drop_imp = true
             break
         }
@@ -429,42 +469,61 @@ priv fn Physics.let_go(mut w: Physics, gone: [bool], resize: bool = false) {
     if drop_imp {
         let kept = 0u64
         for i in 0u64..w.contact_impulses.len() {
-            if !w.is_marked(gone, w.contact_impulses[i].a) && !w.is_marked(gone, w.contact_impulses[i].b) {
+            if !w.is_marked(gone, w.contact_impulses[i].view().a) && !w.is_marked(gone, w.contact_impulses[i].view().b) {
                 if kept != i {
                     w.contact_impulses.swap(kept, i)
-                    if w.has_sleep_groups { w.sleep_groups.manifold_owners.swap(kept, i) }
+                    if w.has_sleep_groups {
+                        let groups = w.sleep_groups.edit()
+                        groups[0u64].manifold_owners.swap(kept, i)
+                    }
                 }
                 kept += 1u64
             }
         }
         w.contact_impulses.truncate(kept)
         if w.has_sleep_groups {
-            w.sleep_groups.manifold_owners.truncate(kept)
-            w.sleep_groups.stale = true
+            let groups = w.sleep_groups.edit()
+            groups[0u64].manifold_owners.truncate(kept)
+            groups[0u64].stale = true
         }
     }
 
     for i in 0u64..gone.len() {
         if gone[i] { continue }
         let stood = false
-        if w.entries[i].pose.support is .Some(id) { stood = w.is_marked(gone, id) }
+        if w.entries[i].view().pose.support is .Some(id) { stood = w.is_marked(gone, id) }
         if stood {
-            w.entries[i].pose.support = .None
-            w.entries[i].pose.grounded = false
+            let own = w.entries[i].edit()
+            own[0u64].pose.support = .None
+            own[0u64].pose.grounded = false
         }
         let rode = false
-        if !resize && w.entries[i].pose.frame is .Some(id) { rode = w.is_marked(gone, id) }
-        if rode { w.entries[i].pose.frame = .None }
+        if !resize && w.entries[i].view().pose.frame is .Some(id) { rode = w.is_marked(gone, id) }
+        if rode {
+            let own = w.entries[i].edit()
+            own[0u64].pose.frame = .None
+        }
         let released = stood || rode
         let next: Option<Movement> = .None
-        if w.entries[i].pose.movement is .Some(m) { next = w.movement_without(gone, m) }
-        if next is .Some(_) { released = true; w.entries[i].pose.movement = move next }
-        for wi in 0u64..w.entries[i].pose.wheels.len() {
-            let clear_w = false
-            if w.entries[i].pose.wheels[wi].hit is .Some(h) { clear_w = w.is_marked(gone, h.id) }
-            if clear_w { released = true; w.entries[i].pose.wheels[wi].hit = .None }
+        if w.entries[i].view().pose.movement is .Some(m) { next = w.movement_without(gone, m) }
+        if next is .Some(_) {
+            released = true
+            let own = w.entries[i].edit()
+            own[0u64].pose.movement = move next
         }
-        if released && w.has_sleep_groups { let _ = w.sleep_groups.touch_body(i) }
+        for wi in 0u64..w.entries[i].view().pose.wheels.len() {
+            let clear_w = false
+            if w.entries[i].view().pose.wheels[wi].hit is .Some(h) { clear_w = w.is_marked(gone, h.id) }
+            if clear_w {
+                released = true
+                let own = w.entries[i].edit()
+                own[0u64].pose.wheels[wi].hit = .None
+            }
+        }
+        if released && w.has_sleep_groups {
+            let groups = w.sleep_groups.edit()
+            let _ = groups[0u64].touch_body(i)
+        }
     }
 }
 

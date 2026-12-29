@@ -1,0 +1,82 @@
+/// Material parameters that a script sets by the row, without a text on the way. Each one is a name in a
+/// slot of an actor and a number or a few.
+namespace world
+
+struct ParamEdit {
+    slot: str
+    name: str
+    value: MaterialValue
+}
+
+priv fn param_value(r: pe.CommandRow) -> MaterialValue {
+    match r.number {
+        1u32 => .Scalar(r.at[0])
+        2u32 => .Vec2([r.at[0], r.at[1]])
+        3u32 => .Vec3([r.at[0], r.at[1], r.at[2]])
+        _ => .Vec4(r.at)
+    }
+}
+
+/// Lays the parameters of one actor's rows into the list of the tick. One that the actor has with the same
+/// value already is left out, unless a `materials` edit comes before it.
+fn Arcade.collect_params(mut a: Arcade, id: str, rows: [pe.CommandRow], data: [u8], declaring: bool) -> pe.Span {
+    let start = a.wishes.params.len().to_u32()
+    let known = !declaring
+    if known && a.actor_index(id) is .Some(actor) && a.wishes.places.lookup(actor) is .Some(i)
+        && (a.wishes.changes[i].materials_json is .Some(_) || a.wishes.changes[i].param_rows.len() != 0u64) { known = false }
+    for r in rows {
+        if r.flags != pe.ROW_PARAM { continue }
+        let (slot, name) = param_names(data[r.key.from.to_u64()..r.key.to.to_u64()])
+        let value = param_value(r)
+        if known && a.runtime.has_param(id, slot, name, value) { continue }
+        a.wishes.params.push(ParamEdit { slot: move slot, name: move name, value: move value })
+    }
+    pe.Span { from: start, to: a.wishes.params.len().to_u32() }
+}
+
+/// Whether the parameter has just this value
+priv fn ArcadeRuntime.has_param(rt: ArcadeRuntime, id: str, slot: str, name: str, value: MaterialValue) -> bool {
+    let .Some(at) = rt.actor_materials.index_of(id) else { return false }
+    let worn: view ActorMaterialSlots = rt.actor_materials.val(at)
+    let slots: view pe_codec.SortedMap<MaterialOverride> = worn.slots.view()
+    let .Some(row) = slots.index_of(slot) else { return false }
+    let paint: view MaterialOverride = slots.val(row)
+    paint.params.index_of(name) is .Some(place) && paint.params.val(place) == value
+}
+
+/// Sets the parameters of an actor. The rest of its slots stays as it is.
+fn edit_actor_params(mut rt: ArcadeRuntime, id: str, edits: [ParamEdit]) -> Result<(), str> {
+    let before = match rt.actor_materials.index_of(id) { .Some(at) => rt.actor_materials.val(at).to_owned(), .None => ActorMaterialSlots.none() }
+    let next = before.clone()
+    let own = next.slots.edit()
+    for e in edits {
+        if !own[0u64].contains(e.slot) { let _ = own[0u64].insert(e.slot.clone(), MaterialOverride.default()) }
+        let row = own[0u64].index_of(e.slot) ?? 0u64
+        let slots = own[0u64].edit_vals()
+        let _ = slots[row].params.insert(e.name.clone(), e.value.clone())
+        if slots[row].params.len() > MAX_MATERIAL_PARAMS { return .Err("materials.${e.slot}.params: at most ${MAX_MATERIAL_PARAMS} parameters") }
+    }
+    if next.slots.view().len() > VISUAL_MAX_MATERIAL_OVERRIDES { return .Err("materials: at most ${VISUAL_MAX_MATERIAL_OVERRIDES} slots per actor") }
+    let _ = rt.actor_materials.insert(id.clone(), move next)
+    if !rt.previous_actor_materials.contains(id) { let _ = rt.previous_actor_materials.insert(id.clone(), move before) }
+    .Ok(())
+}
+
+test "parameters set by the row are the same state as those from a text" {
+    let (typed, told) = (ArcadeRuntime.empty(), ArcadeRuntime.empty())
+    assert apply_actor_materials_json(mut told, "fire", r#"{"film":{"params":{"clock":[1,2,3,4],"soft":0.5}}}"#) is .Ok(_)
+    assert edit_actor_params(mut typed, "fire", [
+        ParamEdit { slot: "film", name: "soft", value: .Scalar(0.5f32) }
+        ParamEdit { slot: "film", name: "clock", value: .Vec4([1.0f32, 2.0f32, 3.0f32, 4.0f32]) }
+    ]) is .Ok(_)
+    assert typed.actor_materials == told.actor_materials && typed.previous_actor_materials == told.previous_actor_materials
+    assert typed.has_param("fire", "film", "soft", .Scalar(0.5f32))
+    assert !typed.has_param("fire", "film", "soft", .Scalar(0.25f32)) && !typed.has_param("smoke", "film", "soft", .Scalar(0.5f32))
+
+    // The picture between two ticks needs what was before the first edit of a tick.
+    typed.begin_material_tick()
+    assert edit_actor_params(mut typed, "fire", [ParamEdit { slot: "film", name: "soft", value: .Scalar(1.0f32) }]) is .Ok(_)
+    assert edit_actor_params(mut typed, "fire", [ParamEdit { slot: "film", name: "soft", value: .Scalar(2.0f32) }]) is .Ok(_)
+    assert typed.previous_actor_materials == told.actor_materials
+    assert typed.has_param("fire", "film", "soft", .Scalar(2.0f32)) && typed.has_param("fire", "film", "clock", .Vec4([1.0f32, 2.0f32, 3.0f32, 4.0f32]))
+}

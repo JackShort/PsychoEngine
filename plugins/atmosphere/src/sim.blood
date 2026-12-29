@@ -16,9 +16,9 @@ pub struct AtmosphereState {
     pub p: Vec<[f32; 4]>
     pub group_cap: [u64; 4]
     pub transitions: Vec<Tween>
-    pub links0: Vec<Link>
-    pub links1: Vec<Link>
-    pub links2: Vec<Link>
+    pub links0: std.Cow<Vec<Link>>
+    pub links1: std.Cow<Vec<Link>>
+    pub links2: std.Cow<Vec<Link>>
     pub n: [u32; 4]
     pub axis: [f32; 3]
     pub requested: [u32; 3]
@@ -46,25 +46,11 @@ pub struct AtmosphereState {
     pub frame: [f32; 3]
 
     // --- Derived deterministic caches (rebuilt on init/tick/restore) ---
-    pub grid: Vec<u32>
+    pub grid: std.Cow<Vec<u32>>
     pub grid_len: u64
     pub lights: Vec<pe_plugin.PluginLight>
-    pub sky_solver: SkySolver
-    pub world_anchor: AtmosphereWorldAnchor
-
-    // --- Transient table-sharing flags for `without_tables` / `take_tables` (not serialized) ---
-    priv tables_omitted: bool = false
-    priv grid_epoch: u64 = 0u64
-    priv anchor_epoch: u64 = 0u64
-    priv links_omitted: bool = false
-    priv links_dirty: bool = false
-    priv links_avail_epoch: u64 = 0u64
-    priv links_avail0: Vec<bool> = Vec.new<bool>()
-    priv links_avail1: Vec<bool> = Vec.new<bool>()
-    priv links_avail2: Vec<bool> = Vec.new<bool>()
-    priv initial_links0: Option<Vec<Link>> = .None
-    priv initial_links1: Option<Vec<Link>> = .None
-    priv initial_links2: Option<Vec<Link>> = .None
+    pub sky_solver: std.Cow<SkySolver>
+    pub world_anchor: std.Cow<AtmosphereWorldAnchor>
 }
 
 pub fn AtmosphereState.default() -> AtmosphereState {
@@ -75,9 +61,9 @@ pub fn AtmosphereState.default() -> AtmosphereState {
         p: move p
         group_cap: [9u64, 8u64, 8u64, 8u64]
         transitions: Vec.new<Tween>()
-        links0: Vec.new<Link>()
-        links1: Vec.new<Link>()
-        links2: Vec.new<Link>()
+        links0: std.Cow.new(Vec.new<Link>())
+        links1: std.Cow.new(Vec.new<Link>())
+        links2: std.Cow.new(Vec.new<Link>())
         n: [0u32, 0u32, 0u32, 0u32]
         axis: [0.0f32, 0.0f32, 0.0f32]
         requested: [7u32, 5u32, 7u32]
@@ -102,182 +88,40 @@ pub fn AtmosphereState.default() -> AtmosphereState {
         optics: .None
         sky_clouds: .None
         frame: [0.0f32, 0.0f32, 0.0f32]
-        grid: Vec.new<u32>()
+        grid: std.Cow.new(Vec.new<u32>())
         grid_len: 0u64
         lights: Vec.new<pe_plugin.PluginLight>()
-        sky_solver: SkySolver.new(.Standard)
-        world_anchor: AtmosphereWorldAnchor.zero()
+        sky_solver: std.Cow.new(SkySolver.new(.Standard))
+        world_anchor: std.Cow.new(AtmosphereWorldAnchor.zero())
     }
+}
+
+/// Replaces one link of a group.
+pub fn AtmosphereState.put_link(mut s: AtmosphereState, g: u64, at: u64, move link: Link) {
+    if g == 0u64 { let own = s.links0.edit(); own[0u64][at] = move link }
+    else if g == 1u64 { let own = s.links1.edit(); own[0u64][at] = move link }
+    else if g == 2u64 { let own = s.links2.edit(); own[0u64][at] = move link }
+}
+
+/// Adds a link to a group.
+pub fn AtmosphereState.add_link(mut s: AtmosphereState, g: u64, move link: Link) {
+    if g == 0u64 { let own = s.links0.edit(); own[0u64].push(move link) }
+    else if g == 1u64 { let own = s.links1.edit(); own[0u64].push(move link) }
+    else { let own = s.links2.edit(); own[0u64].push(move link) }
+}
+
+/// Notes whether the thing a link follows is there. An unchanged answer writes nothing.
+pub fn AtmosphereState.set_link_available(mut s: AtmosphereState, g: u64, at: u64, avail: bool) {
+    if g > 2u64 || s.links_for_view(g)[at].available == avail { return }
+    if g == 0u64 { let own = s.links0.edit(); own[0u64][at].available = avail }
+    else if g == 1u64 { let own = s.links1.edit(); own[0u64][at].available = avail }
+    else { let own = s.links2.edit(); own[0u64][at].available = avail }
 }
 
 pub fn AtmosphereState.links_for_view(s: AtmosphereState, g: u64) -> [Link] {
-    if g == 0u64 { s.links0.view_of() }
-    else if g == 1u64 { s.links1.view_of() }
-    else { s.links2.view_of() }
-}
-
-pub fn AtmosphereState.set_link_available(mut s: AtmosphereState, g: u64, idx: u64, avail: bool) {
-    if g == 0u64 {
-        if s.links0[idx].available != avail {
-            s.links0[idx].available = avail
-            s.links_avail_epoch = s.links_avail_epoch.wrapping_add(1u64)
-        }
-    } else if g == 1u64 {
-        if s.links1[idx].available != avail {
-            s.links1[idx].available = avail
-            s.links_avail_epoch = s.links_avail_epoch.wrapping_add(1u64)
-        }
-    } else if g == 2u64 {
-        if s.links2[idx].available != avail {
-            s.links2[idx].available = avail
-            s.links_avail_epoch = s.links_avail_epoch.wrapping_add(1u64)
-        }
-    }
-}
-
-/// Snapshot original link tables lazily before the first structural link mutation (`attach`/`detach`/`configure`).
-pub fn AtmosphereState.mark_links_dirty(mut s: AtmosphereState) {
-    if !s.links_dirty {
-        s.initial_links0 = .Some(s.links0.clone())
-        s.initial_links1 = .Some(s.links1.clone())
-        s.initial_links2 = .Some(s.links2.clone())
-        s.links_dirty = true
-    }
-}
-
-priv fn pack_link_avail(links: [Link]) -> Vec<bool> {
-    if links.is_empty() { return Vec.new<bool>() }
-    let out = Vec.with_capacity<bool>(links.len())
-    for i in 0u64..links.len() { out.push(links[i].available) }
-    out
-}
-
-priv fn apply_link_avail(mut links: Vec<Link>, avail: [bool]) {
-    let n = if links.len() < avail.len() { links.len() } else { avail.len() }
-    for i in 0u64..n { links[i].available = avail[i] }
-}
-
-/// Copies only mutable per-tick simulation state, omitting precomputed `sky_solver` LUTs,
-/// derived 3D `grid`, derived `world_anchor`, and unmodified attachment `links0..2` strings
-/// so `receive_tables` can transfer them in O(1) via swap.
-pub fn AtmosphereState.copy_for_step(s: AtmosphereState) -> AtmosphereState {
-    let omit_links = !s.links_dirty
-    AtmosphereState {
-        p: s.p.clone()
-        group_cap: s.group_cap
-        transitions: if s.transitions.is_empty() { Vec.new<Tween>() } else { s.transitions.clone() }
-        links0: if omit_links || s.links0.is_empty() { Vec.new<Link>() } else { s.links0.clone() }
-        links1: if omit_links || s.links1.is_empty() { Vec.new<Link>() } else { s.links1.clone() }
-        links2: if omit_links || s.links2.is_empty() { Vec.new<Link>() } else { s.links2.clone() }
-        n: s.n
-        axis: s.axis
-        requested: s.requested
-        resolution: s.resolution
-        mask: s.mask
-        initialized: s.initialized
-        active: s.active
-        tick: s.tick
-        revision: s.revision
-        steps: s.steps
-        dirty: s.dirty
-        updates: s.updates
-        published: s.published
-        work: s.work
-        calls: s.calls
-        clipped: s.clipped
-        rebuilds: s.rebuilds
-        travel_len: s.travel_len
-        travel: s.travel.clone()
-        light_count: s.light_count
-        baseline_weather: s.baseline_weather
-        optics: s.optics
-        sky_clouds: s.sky_clouds
-        frame: s.frame
-        grid: Vec.new<u32>()
-        grid_len: s.grid_len
-        lights: if s.lights.is_empty() { Vec.new<pe_plugin.PluginLight>() } else { s.lights.clone() }
-        sky_solver: SkySolver {
-            quality: s.sky_solver.quality
-            air: .None
-            lookup: .None
-            cached_optics: .None
-            cached_source: .None
-            cached_profile: .Standard
-            diffuse_cache: .None
-            cache_reason: ""
-            updates: 0u32
-            hillaire: HillaireSkyCache.new()
-        }
-        world_anchor: AtmosphereWorldAnchor.zero()
-        tables_omitted: true
-        grid_epoch: s.grid_epoch
-        anchor_epoch: s.anchor_epoch
-        links_omitted: omit_links
-        links_dirty: s.links_dirty
-        links_avail_epoch: s.links_avail_epoch
-        links_avail0: if omit_links { pack_link_avail(s.links0.view_of()) } else { Vec.new<bool>() }
-        links_avail1: if omit_links { pack_link_avail(s.links1.view_of()) } else { Vec.new<bool>() }
-        links_avail2: if omit_links { pack_link_avail(s.links2.view_of()) } else { Vec.new<bool>() }
-        initial_links0: .None
-        initial_links1: .None
-        initial_links2: .None
-    }
-}
-
-/// Transfers `sky_solver` LUTs, 3D `grid`, `world_anchor`, and clean `links0..2` in O(1) via swap,
-/// rebuilding derived caches only when rollback or checkpoint seek crossed a grid/anchor mutation.
-pub fn AtmosphereState.receive_tables(mut dst: AtmosphereState, mut src: AtmosphereState) {
-    if dst.tables_omitted {
-        std.mem.swap(mut dst.sky_solver, mut src.sky_solver)
-        std.mem.swap(mut dst.grid, mut src.grid)
-        std.mem.swap(mut dst.world_anchor, mut src.world_anchor)
-        std.mem.swap(mut dst.initial_links0, mut src.initial_links0)
-        std.mem.swap(mut dst.initial_links1, mut src.initial_links1)
-        std.mem.swap(mut dst.initial_links2, mut src.initial_links2)
-        dst.tables_omitted = false
-        src.tables_omitted = true
-        if dst.grid_epoch != src.grid_epoch {
-            let saved_epoch = dst.grid_epoch
-            if dst.active && dst.initialized && dst.grid_len > 0u64 {
-                dst.rebuild_grid()
-            } else {
-                dst.grid_len = 0u64
-                if !dst.grid.is_empty() { dst.grid[0u64] = 0u32 }
-            }
-            dst.grid_epoch = saved_epoch
-        }
-        if dst.anchor_epoch != src.anchor_epoch {
-            let saved_anchor_ep = dst.anchor_epoch
-            dst.sync_world_anchor()
-            dst.anchor_epoch = saved_anchor_ep
-        }
-    }
-    if dst.links_omitted {
-        if !src.links_omitted && !src.links_dirty {
-            std.mem.swap(mut dst.links0, mut src.links0)
-            std.mem.swap(mut dst.links1, mut src.links1)
-            std.mem.swap(mut dst.links2, mut src.links2)
-            src.links_omitted = true
-        } else {
-            if dst.initial_links0.take() is .Some(l0) { dst.links0 = move l0 }
-            if dst.initial_links1.take() is .Some(l1) { dst.links1 = move l1 }
-            if dst.initial_links2.take() is .Some(l2) { dst.links2 = move l2 }
-        }
-        if dst.links_avail_epoch != src.links_avail_epoch {
-            apply_link_avail(mut dst.links0, dst.links_avail0.view_of())
-            apply_link_avail(mut dst.links1, dst.links_avail1.view_of())
-            apply_link_avail(mut dst.links2, dst.links_avail2.view_of())
-        }
-        dst.links_avail0.clear()
-        dst.links_avail1.clear()
-        dst.links_avail2.clear()
-        dst.links_omitted = false
-    } else if dst.links_dirty && !src.links_dirty && !src.links_omitted && (dst.initial_links0 is .None) {
-        dst.initial_links0 = .Some(std.mem.replace(mut src.links0, Vec.new<Link>()))
-        dst.initial_links1 = .Some(std.mem.replace(mut src.links1, Vec.new<Link>()))
-        dst.initial_links2 = .Some(std.mem.replace(mut src.links2, Vec.new<Link>()))
-        src.links_omitted = true
-    }
+    if g == 0u64 { s.links0.view().view_of() }
+    else if g == 1u64 { s.links1.view().view_of() }
+    else { s.links2.view().view_of() }
 }
 
 /// Grow the packet backing `Vec` when group `g` needs more than `s.group_cap[g]` slots,
@@ -378,10 +222,6 @@ pub fn AtmosphereState.from_project(
     s.baseline_weather = project.baseline_weather
     s.p[4u64] = s.weather_row()
     s.apply_config_and_entities(cfg, project)?
-    s.links_dirty = false
-    s.initial_links0 = .None
-    s.initial_links1 = .None
-    s.initial_links2 = .None
     s.sync_packet_header(0u32)
     s.update_strikes(0u32)
     s.update_bolts()
@@ -437,8 +277,7 @@ pub fn AtmosphereState.step_tick(
     if !s.active {
         if s.dirty {
             s.grid_len = 0u64
-            if !s.grid.is_empty() { s.grid[0u64] = 0u32 }
-            s.grid_epoch = s.grid_epoch.wrapping_add(1u64)
+            s.empty_grid()
             if s.calls <= 4_294_967_293u32 { s.calls += 2u32 }
             s.dirty = false
         }
@@ -491,8 +330,7 @@ pub fn AtmosphereState.sync_world_anchor(mut s: AtmosphereState) {
         let l = s.lights[i].position
         a.light_positions.push(std.WorldPos.new(l.x.to_f64(), l.y.to_f64(), l.z.to_f64()))
     }
-    s.world_anchor = move a
-    s.anchor_epoch = s.anchor_epoch.wrapping_add(1u64)
+    s.world_anchor.set(move a)
 }
 
 /// Move every world-space coordinate in the simulation state and derived grid/lights by `delta` metres,
@@ -503,7 +341,8 @@ pub fn AtmosphereState.shift(mut s: AtmosphereState, delta: [f32; 3]) {
     // Note: `std.WorldPos.shift` subtracts `delta`, whereas engine `shift_place` adds `delta`,
     // so we pass negated delta into `std.WorldCoord.shift_frame` to keep exact sign parity.
     let neg_wp = std.WorldPos.new(-delta[0u64].to_f64(), -delta[1u64].to_f64(), -delta[2u64].to_f64())
-    std.WorldCoord.shift_frame(mut s.world_anchor, neg_wp)
+    let places = s.world_anchor.edit()
+    std.WorldCoord.shift_frame(mut places[0u64], neg_wp)
 
     s.frame = v3_add(s.frame, delta)
     s.p[0u64] = row(v3_add(xyz(s.p[0u64]), delta), s.p[0u64][3u64])
@@ -553,9 +392,9 @@ pub fn AtmosphereState.rebuild_grid(mut s: AtmosphereState) {
 
 pub fn AtmosphereState.climate_grid_words(s: AtmosphereState) -> [u32] from s {
     if s.active && s.grid_len > 0u64 {
-        s.grid.view_of()[0u64..s.grid_len]
+        s.grid.view().view_of()[0u64..s.grid_len]
     } else {
-        s.grid.view_of()[0u64..0u64]
+        s.grid.view().view_of()[0u64..0u64]
     }
 }
 
@@ -880,9 +719,7 @@ pub impl pe_plugin.PluginState for AtmosphereState {
                 let orient = r.take_bool(bytes)?
                 let available = r.take_bool(bytes)?
                 let lk = Link { id: lid, target, offset, orient, available }
-                if grp == 0u64 { next.links0.push(move lk) }
-                else if grp == 1u64 { next.links1.push(move lk) }
-                else { next.links2.push(move lk) }
+                next.add_link(grp, move lk)
             }
         }
         next.travel_len = r.take_u32(bytes)?

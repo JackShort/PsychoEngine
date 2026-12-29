@@ -41,15 +41,6 @@ pub fn SteerState.default() -> SteerState {
     }
 }
 
-pub fn SteerState.clone_steer(s: SteerState) -> SteerState {
-    SteerState {
-        sent: s.sent, stall: s.stall, give: s.give, loose: s.loose,
-        pressed: s.pressed, crowded: s.crowded, neighbors: s.neighbors,
-        nearest: match s.nearest { .Some(n) => .Some(n.clone()), .None => .None },
-        free: s.free,
-    }
-}
-
 @derive(Copy, Eq)
 pub struct AvoidMover {
     /// Its place in the list of the physics, which is in the order of the names
@@ -182,7 +173,7 @@ priv fn avoid_limits_ok(limits: [AvoidLimit], v: pe_math.Vec2) -> bool {
 pub fn avoid_onto(layer: NavLayer, here: u32, at: [f32; 3], step: pe_math.Vec2) -> bool {
     let .Some(next) = layer.pick([at[0u64] + step.x, at[1u64], at[2u64] + step.y]) else { return false }
     if next == here { return true }
-    let edges = layer.spans[here.to_u64()].edges
+    let edges = layer.edges(here)
     for i in 0u64..edges.len() {
         if edges[i].to == next && edges[i].link is .None { return true }
     }
@@ -544,10 +535,12 @@ pub fn AgentTrack.clone_track(t: AgentTrack) -> AgentTrack {
 pub struct NavAgent {
     pub goal: Goal
     pub track: AgentTrack
-    pub route: Option<Ticket>
+    /// Shared with the copies of the agent, as it stays while the agent walks along it
+    pub route: Option<std.Cow<Ticket>>
     /// The version of the mesh that the route is good for
     pub on_mesh: u64
-    pub search: Option<NavSearch>
+    /// Shared likewise while the search waits for its turn
+    pub search: Option<std.Cow<NavSearch>>
     pub board_offset: Option<[f32; 3]>
     pub last: [f32; 3]
     pub steer: SteerState
@@ -565,20 +558,6 @@ pub fn NavAgent.new(goal: Goal) -> NavAgent {
         last: [0.0f32, 0.0f32, 0.0f32]
         steer: SteerState.default()
         spending: match goal.budget { .Some(_) => .Some(Spending { spent: 0u64, wait: 0u8 }), .None => .None }
-    }
-}
-
-pub fn NavAgent.clone_agent(a: NavAgent) -> NavAgent {
-    NavAgent {
-        goal: a.goal.clone_goal()
-        track: a.track.clone_track()
-        route: match a.route { .Some(r) => .Some(r.clone_ticket()), .None => .None }
-        on_mesh: a.on_mesh
-        search: match a.search { .Some(s) => .Some(s.clone_search()), .None => .None }
-        board_offset: a.board_offset
-        last: a.last
-        steer: a.steer.clone_steer()
-        spending: a.spending
     }
 }
 
@@ -625,25 +604,27 @@ priv fn NavAgent.invalidate_with(mut a: NavAgent, block: Block) {
 @deterministic
 fn NavAgent.remesh(mut a: NavAgent, revision: str, version: u64, cells: [u32], marks: NumberSet) {
     if a.search is .Some(s) {
-        if s.touches(cells, marks) {
+        if s.view().touches(cells, marks) {
             a.search = .None
-        } else if s.tiled_revision is .Some(_) {
-            if std.mem.take(mut a.search) is .Some(kept_s) {
-                kept_s.tiled_revision = .Some(revision.clone())
-                a.search = .Some(move kept_s)
+        } else if s.view().tiled_revision is .Some(_) {
+            if std.mem.take(mut a.search) is .Some(kept) {
+                let own = kept.edit()
+                own[0u64].tiled_revision = .Some(revision.clone())
+                a.search = .Some(move kept)
             }
         }
     }
     if a.on_mesh.wrapping_add(1u64) != version { return }
     let hit = false
-    if a.route is .Some(r) { for c in r.cells { if marks.has(c.to_u64()) { hit = true; break } } } else { return }
+    if a.route is .Some(r) { for c in r.view().cells { if marks.has(c.to_u64()) { hit = true; break } } } else { return }
     if hit {
         a.invalidate_with(Block.new("meshChanged", .None, .None))
         return
     }
     a.on_mesh = version
     if std.mem.take(mut a.route) is .Some(same) {
-        same.mesh_revision = revision.clone()
+        let own = same.edit()
+        own[0u64].mesh_revision = revision.clone()
         a.route = .Some(move same)
     }
 }
@@ -668,7 +649,8 @@ priv fn first_waypoint_index<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
 @deterministic
 priv fn NavAgent.on_crossing(a: NavAgent, layer: NavLayer, config: WalkConfig, at: [f32; 3]) -> bool {
     if a.track.link is .None || !(a.track.phase is .Ground) { return false }
-    let .Some(path) = a.route else { return false }
+    let .Some(ticket) = a.route else { return false }
+    let path = ticket.view()
     if a.track.index == 0u64 { return false }
     let .Some(lid) = path.link_at_index(a.track.index - 1u64) else { return false }
     let link = layer.link_at(config, lid)
@@ -687,7 +669,8 @@ priv fn NavAgent.on_crossing(a: NavAgent, layer: NavLayer, config: WalkConfig, a
 
 @deterministic
 priv fn NavAgent.astray(a: NavAgent, layer: NavLayer, config: WalkConfig, at: [f32; 3]) -> bool {
-    let .Some(path) = a.route else { return false }
+    let .Some(ticket) = a.route else { return false }
+    let path = ticket.view()
     let .Some(here) = layer.pick(at) else { return false }
     let from = if a.track.index < path.cells.len() { a.track.index } else { path.cells.len() - 1u64 }
     let lo = if from > 0u64 { from - 1u64 } else { 0u64 }
@@ -696,7 +679,7 @@ priv fn NavAgent.astray(a: NavAgent, layer: NavLayer, config: WalkConfig, at: [f
         if path.cells[i] == here { return false }
     }
     if a.on_crossing(layer, config, at) { return false }
-    let edges = layer.spans[here.to_u64()].edges
+    let edges = layer.edges(here)
     for i in 0u64..edges.len() {
         if edges[i].link is .None && edges[i].to == path.cells[from] { return false }
     }
@@ -721,7 +704,8 @@ priv struct Aim {
 priv fn NavAgent.ahead<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(a: NavAgent, v: LiveView<G, X, B>, layer: NavLayer, at: [f32; 3]) -> Option<Aim> {
     let look = a.goal.look_ahead
     if !(look > 0.0f32) || !(a.track.phase is .Ground) || !layer.profile.medium.is_walk() { return .None }
-    let .Some(path) = a.route else { return .None }
+    let .Some(ticket) = a.route else { return .None }
+    let path = ticket.view()
     let n = path.cells.len()
     let index = if a.track.index < n { a.track.index } else { n }
     if index > 0u64 && path.link_at_index(index - 1u64) is .Some(_) { return .None }
@@ -809,7 +793,8 @@ priv fn NavAgent.direct<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
         a.track.status = "planning"
         return stationary
     }
-    let .Some(path) = a.route else { return stationary }
+    let .Some(ticket) = a.route else { return stationary }
+    let path = ticket.view()
     let grounded = WalkBodies.look<B>(v.physics, v.place.to_u64()).grounded
     let threshold = pe_math.f32_clamp(a.goal.speed / SIM_HZ * 0.26f32, 0.002f32, 0.035f32)
     if a.goal.look_ahead > 0.0f32 && a.goal.acceptance > threshold { threshold = a.goal.acceptance }
@@ -887,9 +872,9 @@ priv fn NavAgent.direct<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
                 }
                 if link.ride is .Some(ride) {
                     a.steer.free = false
-                    let pair = match layer.links[lid.to_u64()] {
+                    let pair = match layer.links.at(lid.to_u64()) {
                         .Resolved { pair } => pair
-                        .Failed { reason } => fail nav_err(reason)
+                        .Failed { reason } => fail nav_err(reason.clone())
                     }
                     let forward = pair[0u64] == path.cells[i - 1u64]
                     let board = if forward { ride.board } else { ride.exit }
@@ -1081,7 +1066,7 @@ fn NavAgent.step<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
     at: [f32; 3],
 ) -> Option<CharacterMove> fails { NavError } {
     if a.search is .Some(s) {
-        if !s.matches_tiles(mesh) { a.invalidate_with(Block.new("meshChanged", .None, .None)) }
+        if !s.view().matches_tiles(mesh) { a.invalidate_with(Block.new("meshChanged", .None, .None)) }
     }
     if a.route is .Some(_) {
         if a.on_mesh != mesh.version { a.invalidate_with(Block.new("meshChanged", .None, .None)) }
@@ -1124,7 +1109,8 @@ fn NavAgent.step<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
         } else {
             a.track.stuck = 0u8
         }
-        if a.route is .Some(r) && changed {
+        if a.route is .Some(shared) && changed {
+            let r = shared.view()
             let st = if a.track.index > 0u64 { a.track.index - 1u64 } else { 0u64 }
             let start_i = if st < r.cells.len() { st } else { r.cells.len() - 1u64 }
             if r.verify(v, mesh, layer, start_i)? is .Some((_, bl)) {
@@ -1154,7 +1140,8 @@ fn NavAgent.step<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
     a.track.link = .None
     a.track.next = .None
     a.track.status = "planning"
-    if a.search is .Some(s) {
+    if a.search is .Some(shared) {
+        let s = shared.view()
         let base_c = match s.stood { .Some(st) => st, .None => s.start }
         if !(layer.pick(at) is .Some(pc) && pc == base_c) {
             a.invalidate_with(Block.new("actorMoved", .None, .None))
@@ -1174,7 +1161,7 @@ fn NavAgent.step<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
             .None => if a.goal.partial { NavSearch.new_partial(v, mesh, layer, at, a.goal.to) } else { NavSearch.new_direct(v, mesh, layer, at, a.goal.to) }
         }
         match init {
-            .Started { search } => { a.search = .Some(move search) }
+            .Started { search } => { a.search = .Some(std.Cow.new(move search)) }
             .Blocked { block } => {
                 a.fail_with(block)
                 return .Some(a.direct(v, mesh, layer, at, leave)?)
@@ -1195,23 +1182,24 @@ fn NavAgent.search_on<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
     at: [f32; 3],
     budget: u64,
 ) -> (CharacterMove, u64) fails { NavError } {
-    let .Some(s_mut) = std.mem.take(mut a.search) else { return (a.direct(v, mesh, layer, at, leave)?, 0u64) }
-    let prior = s_mut.expansions
+    let .Some(kept) = std.mem.take(mut a.search) else { return (a.direct(v, mesh, layer, at, leave)?, 0u64) }
+    let prior = kept.view().expansions
     let to_pt = match leave {
-        .Some(lp) => match lp.exit { .Some(ex) => ex, .None => match s_mut.near { .Some(np) => np, .None => a.goal.to } }
-        .None => match s_mut.near { .Some(np) => np, .None => a.goal.to }
+        .Some(lp) => match lp.exit { .Some(ex) => ex, .None => match kept.view().near { .Some(np) => np, .None => a.goal.to } }
+        .None => match kept.view().near { .Some(np) => np, .None => a.goal.to }
     }
     let left_b = match (a.goal.budget, a.spending) {
         (.Some(lim), .Some(sp)) => if lim > sp.spent { lim - sp.spent } else { 0u64 }
         _ => MAX_SEARCH
     }
     let step_b = if budget < left_b { budget } else { left_b }
-    let outcome = if step_b == 0u64 && s_mut.waits(layer) {
+    let outcome = if step_b == 0u64 && kept.view().waits(layer) {
         SearchOutcome.Pending
     } else {
-        s_mut.advance(v, mesh, layer, a.goal.profile, to_pt, step_b, MAX_SEARCH)?
+        let own = kept.edit()
+        own[0u64].advance(v, mesh, layer, a.goal.profile, to_pt, step_b, MAX_SEARCH)?
     }
-    let spent = s_mut.expansions - prior
+    let spent = kept.view().expansions - prior
     if a.spending is .Some(sp) {
         let keep_open = match outcome {
             .Pending => true
@@ -1228,13 +1216,13 @@ fn NavAgent.search_on<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
         .Ready { ticket, .. } => {
             a.track.index = first_waypoint_index(v, layer, at, ticket)
             a.track.points = ticket.cells.len()
-            a.route = .Some(move ticket)
+            a.route = .Some(std.Cow.new(move ticket))
             a.on_mesh = mesh.version
             a.search = .None
         }
         .Failed { block } => {
-            let bl = if block.reason == "disconnected" && !s_mut.blockers.is_empty() {
-                s_mut.blockers[0u64].clone_block()
+            let bl = if block.reason == "disconnected" && !kept.view().blockers.is_empty() {
+                kept.view().blockers[0u64].clone_block()
             } else {
                 block
             }
@@ -1242,12 +1230,12 @@ fn NavAgent.search_on<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
         }
         .Pending => {
             if spent == left_b {
-                let whole = match a.goal.budget { .Some(lim) => s_mut.expansions >= lim, .None => true }
+                let whole = match a.goal.budget { .Some(lim) => kept.view().expansions >= lim, .None => true }
                 a.fail_with(Block.new(EXHAUSTED, .None, .None))
                 if !whole { a.track.seen = .None }
                 a.spending = .Some(Spending { spent: 0u64, wait: AGENT_RETRY_TICKS })
             } else {
-                a.search = .Some(move s_mut)
+                a.search = .Some(move kept)
             }
         }
     }
@@ -1312,7 +1300,8 @@ fn NavAgent.shift(mut a: NavAgent, d: [f32; 3]) {
     }
     if a.track.next is .Some(np) { a.track.next = .Some([np[0u64] + d[0u64], np[1u64] + d[1u64], np[2u64] + d[2u64]]) }
     if std.mem.take(mut a.route) is .Some(r) {
-        for k in 0u64..3u64 { r.to[k] += d[k] }
+        let own = r.edit()
+        for k in 0u64..3u64 { own[0u64].to[k] += d[k] }
         a.route = .Some(move r)
     }
 }
@@ -1328,14 +1317,14 @@ fn NavAgents.sync_rebake<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: W
     }
     if base.is_tiled {
         if !a.rebake.seeded {
-            let mesh = match std.mem.take(mut a.live) { .Some(m) => m, .None => base.clone_mesh() }
+            let mesh = match std.mem.take(mut a.live) { .Some(m) => m, .None => base.clone() }
             a.rebake.seed_from_physics(mut mesh, physics)
             a.live = .Some(move mesh)
             if !a.rebake.busy() { return }
         }
         let moved = a.rebake.look_tiled(physics, base.config)
         if moved.is_empty() && !(a.rebake.worked != a.tick && a.rebake.busy()) { return }
-        let mesh = match std.mem.take(mut a.live) { .Some(m) => m, .None => base.clone_mesh() }
+        let mesh = match std.mem.take(mut a.live) { .Some(m) => m, .None => base.clone() }
         let done = try a.rebake.step_tiled_with(mut mesh, terrain, physics, water, a.tick, moved)
         a.live = .Some(move mesh)
         done?
@@ -1343,7 +1332,7 @@ fn NavAgents.sync_rebake<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: W
     }
     let moved = a.rebake.look(physics)
     if moved.is_empty() && !(a.rebake.worked != a.tick && a.rebake.busy()) { return }
-    let mesh = match std.mem.take(mut a.live) { .Some(m) => m, .None => base.clone_mesh() }
+    let mesh = match std.mem.take(mut a.live) { .Some(m) => m, .None => base.clone() }
     let done = try a.rebake.step(mut mesh, terrain, physics, water, a.tick, moved)
     a.live = .Some(move mesh)
     done?

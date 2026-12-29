@@ -96,42 +96,7 @@ impl world.PluginSet for MockNavNpcSet {
         .Ok(MockNavNpcSet { order: move order, npc: move npc_st, nav: move nav_st })
     }
 
-    fn duplicate(s: MockNavNpcSet) -> MockNavNpcSet {
-        let npc_copy: Option<SimState> = match s.npc {
-            .Some(st) => match world.PluginServices.without_tables(st) {
-                .Some(c) => { c.tables = st.tables.clone_tables(); .Some(move c) }
-                .None => .None
-            }
-            .None => .None
-        }
-        let nav_copy: Option<MockNavState> = match s.nav {
-            .Some(n) => .Some(MockNavState { max_z: n.max_z })
-            .None => .None
-        }
-        MockNavNpcSet { order: s.order.clone(), npc: move npc_copy, nav: move nav_copy }
-    }
-
-    fn copy_without_tables(s: MockNavNpcSet) -> MockNavNpcSet {
-        let npc_copy: Option<SimState> = match s.npc {
-            .Some(st) => world.PluginServices.without_tables(st)
-            .None => .None
-        }
-        let nav_copy: Option<MockNavState> = match s.nav {
-            .Some(n) => .Some(MockNavState { max_z: n.max_z })
-            .None => .None
-        }
-        MockNavNpcSet { order: s.order.clone(), npc: move npc_copy, nav: move nav_copy }
-    }
-
-    fn move_tables(mut s: MockNavNpcSet, mut from: MockNavNpcSet) {
-        if s.npc.take() is .Some(a) {
-            if from.npc.take() is .Some(b) {
-                world.PluginServices.take_tables(mut a, mut b)
-                from.npc = .Some(move b)
-            }
-            s.npc = .Some(move a)
-        }
-    }
+    fn duplicate(s: MockNavNpcSet) -> MockNavNpcSet { s.clone() }
 
     fn run(
         mut s: MockNavNpcSet, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
@@ -235,9 +200,13 @@ fn RealNavNpcSet.new() -> RealNavNpcSet {
     RealNavNpcSet { order: Vec.new<u64>(), npc: .None, nav: .None }
 }
 
+priv fn nav_of(s: RealNavNpcSet) -> Option<view pe_navigation.SimState> {
+    match s.nav { .Some(state) => .Some(state), .None => .None }
+}
+
 impl world.PluginServices for RealNavNpcSet {
     fn current_walk(s: RealNavNpcSet) -> Option<world.WalkView> {
-        let .Some(n) = world.plugin_view(s.nav) else { return .None }
+        let .Some(n) = nav_of(s) else { return .None }
         world.PluginServices.current_walk(n)
     }
     fn walkable(s: RealNavNpcSet, point: pe_math.Vec3) -> Option<bool> {
@@ -275,52 +244,7 @@ impl world.PluginSet for RealNavNpcSet {
         .Ok(RealNavNpcSet { order: move order, npc: move npc_st, nav: move nav_st })
     }
 
-    fn duplicate(s: RealNavNpcSet) -> RealNavNpcSet {
-        let npc_copy: Option<SimState> = match s.npc {
-            .Some(st) => match world.PluginServices.without_tables(st) {
-                .Some(c) => { c.tables = st.tables.clone_tables(); .Some(move c) }
-                .None => .None
-            }
-            .None => .None
-        }
-        let nav_copy = s.nav.clone()
-        RealNavNpcSet { order: s.order.clone(), npc: move npc_copy, nav: move nav_copy }
-    }
-
-    fn copy_for_checkpoint(s: RealNavNpcSet) -> RealNavNpcSet {
-        let kept = world.PluginSet.copy_without_tables(s)
-        kept.nav = s.nav.clone()
-        move kept
-    }
-
-    fn copy_without_tables(s: RealNavNpcSet) -> RealNavNpcSet {
-        let npc_copy: Option<SimState> = match s.npc {
-            .Some(st) => world.PluginServices.without_tables(st)
-            .None => .None
-        }
-        let nav_copy: Option<pe_navigation.SimState> = match s.nav {
-            .Some(st) => world.PluginServices.without_tables(st)
-            .None => .None
-        }
-        RealNavNpcSet { order: s.order.clone(), npc: move npc_copy, nav: move nav_copy }
-    }
-
-    fn move_tables(mut s: RealNavNpcSet, mut from: RealNavNpcSet) {
-        if s.npc.take() is .Some(a) {
-            if from.npc.take() is .Some(b) {
-                world.PluginServices.take_tables(mut a, mut b)
-                from.npc = .Some(move b)
-            }
-            s.npc = .Some(move a)
-        }
-        if s.nav.take() is .Some(a) {
-            if from.nav.take() is .Some(b) {
-                world.PluginServices.take_tables(mut a, mut b)
-                from.nav = .Some(move b)
-            }
-            s.nav = .Some(move a)
-        }
-    }
+    fn duplicate(s: RealNavNpcSet) -> RealNavNpcSet { s.clone() }
 
     fn run(
         mut s: RealNavNpcSet, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
@@ -548,8 +472,8 @@ test "full NPC AI policy, perception, spot claiming, live spots query & snapshot
     assert run.state.play.runtime.npc_frame_json.is_empty()
     assert run.state.play.runtime.npc_world_json.is_empty()
     let bytes = pe_plugin.PluginState.snapshot(st_before)
-    let .Some(restored) = world.PluginServices.without_tables(st_before) else { assert false; return }
-    restored.tables = st_before.tables.clone_tables()
+    let restored = st_before.clone()
+    assert restored.tables.shares(st_before.tables)
     restored.storage = .None
     assert (try pe_plugin.PluginState.restore(mut restored, bytes.view_of())).is_ok()
     assert pe_plugin.PluginState.snapshot(restored) == bytes
@@ -1035,7 +959,7 @@ test "npc_offline_spots_uses_pe_walk_navprobe_matching_live_bit_for_bit" {
     }
 }
 
-test "npc_without_tables_o1_trace_log_scaling_rollback_and_fork_parity" {
+test "npc: a copy costs the same however many decisions are remembered, and going back keeps them exact" {
     let nav_cfg = "{\"cell\":0.5,\"bounds\":[-10,-10,10,10],\"profiles\":{\"walk\":{\"radius\":0.35,\"height\":1.8}}}"
     let ai_cfg = "{\"ambient\":0.2,\"traceDepth\":32,\"profiles\":{\"sentry\":{\"range\":20,\"fov\":120,\"eye\":[0,1.2,0],\"forward\":[0,0,-1],\"senseEvery\":1,\"decideEvery\":1}},\"agents\":{\"watcher\":{\"profile\":\"sentry\",\"targets\":[\"enemy\"],\"policy\":\"guard_ai\"}},\"targets\":{\"enemy\":{\"offset\":[0,1.0,0]}},\"policies\":{\"guard_ai\":{\"entry\":\"idle\",\"modes\":{\"idle\":{},\"engage\":{}},\"transitions\":[{\"from\":\"idle\",\"to\":\"engage\",\"when\":[{\"sensor\":\"hasVisible\"}],\"reason\":\"spotted\"}]}}}"
     let ents = ",{\"id\":\"watcher\",\"name\":\"watcher\",\"components\":{\"Transform\":{\"translation\":[0,0.9,2]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}},{\"id\":\"enemy\",\"name\":\"enemy\",\"components\":{\"Transform\":{\"translation\":[0,0.9,-6]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}}"
@@ -1044,14 +968,12 @@ test "npc_without_tables_o1_trace_log_scaling_rollback_and_fork_parity" {
         assert false; return
     }
 
-    // Measure without_tables + take_tables at 2 ticks vs 20 ticks of accumulated trace history!
+    // A copy after 2 ticks against one after 20 ticks of remembered decisions.
     assert run.step_n(2u32) is .Ok(_)
     let .Some(st2) = run.plugins.npc.take() else { assert false; return }
     let b2 = std.perf.heap_allocs()
-    let .Some(copy2) = world.PluginServices.without_tables(st2) else { assert false; return }
-    world.PluginServices.take_tables(mut copy2, mut st2)
+    let copy2 = st2.clone()
     let alloc2 = std.perf.heap_allocs() - b2
-    world.PluginServices.take_tables(mut st2, mut copy2)
     run.plugins.npc = .Some(move st2)
 
     let snap2 = run.save_snapshot()
@@ -1059,14 +981,12 @@ test "npc_without_tables_o1_trace_log_scaling_rollback_and_fork_parity" {
     let d20 = run.digest()
     let .Some(st20) = run.plugins.npc.take() else { assert false; return }
     let b20 = std.perf.heap_allocs()
-    let .Some(copy20) = world.PluginServices.without_tables(st20) else { assert false; return }
-    world.PluginServices.take_tables(mut copy20, mut st20)
+    let copy20 = st20.clone()
     let alloc20 = std.perf.heap_allocs() - b20
-    world.PluginServices.take_tables(mut st20, mut copy20)
     run.plugins.npc = .Some(move st20)
 
-    // Trace log lives in NpcWorldTables (swapped O(1)), so heap allocs do NOT grow with trace history!
-    std.test.assert_eq("npc without_tables+take_tables O(1) across trace history", alloc2, alloc20)
+    // The copies share the remembered decisions.
+    std.test.assert_eq("npc copy allocs across trace history", alloc2, alloc20)
 
     // Backward restore & fork keep exact trace counts and bit-exact digests!
     assert run.restore_snapshot(snap2) is .Ok(_)

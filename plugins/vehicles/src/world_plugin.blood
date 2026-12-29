@@ -11,7 +11,6 @@ namespace pe_vehicles
 pub struct SimState {
     pub state: VehiclesState
     pub volumes: Vec<world.AirVolume> = Vec.new<world.AirVolume>()
-    pub volumes_omitted: bool = false
 }
 
 priv fn clone_air_volumes(src: [world.AirVolume]) -> Vec<world.AirVolume> {
@@ -20,14 +19,6 @@ priv fn clone_air_volumes(src: [world.AirVolume]) -> Vec<world.AirVolume> {
         out.push(world.AirVolume { id: src[i].id.clone(), ..src[i] })
     }
     out
-}
-
-pub fn SimState.duplicate(s: SimState) -> SimState {
-    SimState {
-        state: s.state.clone_state()
-        volumes: if s.volumes_omitted { Vec.new<world.AirVolume>() } else { clone_air_volumes(s.volumes.view_of()) }
-        volumes_omitted: s.volumes_omitted
-    }
 }
 
 @derive(Copy)
@@ -76,11 +67,11 @@ priv fn world_mass_frame(physics: world.Physics, id: str) -> Option<MassFrameDat
         .None => [0.0f32, 0.0f32, 0.0f32, 1.0f32]
     }
     .Some(MassFrameData {
-        mass: e.body.mass
+        mass: e.body.view().mass
         inertia
-        center_of_mass: e.body.center_of_mass
+        center_of_mass: e.body.view().center_of_mass
         inertia_orientation: orient
-        auto_inertia: e.body.inertia is .None
+        auto_inertia: e.body.view().inertia is .None
     })
 }
 
@@ -90,21 +81,21 @@ priv fn world_body_snapshot(physics: world.Physics, id: str) -> Option<BodySnaps
     let .Some(e) = physics.body_at(bref) else { return .None }
     .Some(BodySnapshot {
         id: e.id.clone()
-        kind: kind_of_world(e.body.kind)
+        kind: kind_of_world(e.body.view().kind)
         enabled: e.pose.enabled
-        sensor: e.body.sensor
-        layer: e.body.layer
-        mask: e.body.mask
-        terrain: e.body.terrain
+        sensor: e.body.view().sensor
+        layer: e.body.view().layer
+        mask: e.body.view().mask
+        terrain: e.body.view().terrain
         translation: pe_math.Vec3.from_array(e.pose.translation)
         rotation: e.pose.rotation
         velocity: pe_math.Vec3.from_array(e.pose.velocity)
         angular_velocity: pe_math.Vec3.from_array(e.pose.angular_velocity)
-        mass: e.body.mass
+        mass: e.body.view().mass
         axis_inertia: world_axis_inertia(e)
-        gravity_scale: e.body.gravity_scale
-        friction: e.body.friction
-        buoyancy: e.body.buoyancy
+        gravity_scale: e.body.view().gravity_scale
+        friction: e.body.view().friction
+        buoyancy: e.body.view().buoyancy
     })
 }
 
@@ -217,10 +208,10 @@ priv fn world_road_from_hit(
     let .Some(entry) = physics.body_at(bref) else {
         return Road.terrain(default_terrain[0u64], default_terrain[1u64], 0u32, .None)
     }
-    let bkind = kind_of_world(entry.body.kind)
+    let bkind = kind_of_world(entry.body.view().kind)
     let enabled = entry.pose.enabled
 
-    let grip = f32_clamp(entry.body.friction / 0.6f32, 0.0f32, 4.0f32)
+    let grip = f32_clamp(entry.body.view().friction / 0.6f32, 0.0f32, 4.0f32)
     let rolling = 0.015f32
     let material = 0u32
     let reaction = false
@@ -254,7 +245,7 @@ priv fn world_road_from_hit(
         rolling
         wet_loss_override
         material
-        gravity_scale: entry.body.gravity_scale
+        gravity_scale: entry.body.view().gravity_scale
         dynamic_without_reaction: !active_reaction && bkind == .Dynamic
     }
 }
@@ -537,10 +528,10 @@ priv fn vehicles_state_from_world_project(
     let state = VehiclesState {
         tick: 0u32
         world_seed: seed
-        config: move config
+        config: std.Cow.new(move config)
         roads: move roads
         vehicles: move vehicles
-        world_anchor: VehiclesWorldAnchor.zero()
+        world_anchor: std.Cow.new(VehiclesWorldAnchor.zero())
         physics: VehiclePhysicsWorld.new()
         stage: StageView.default()
         atmo: UniformAtmoField.none()
@@ -911,24 +902,7 @@ impl pe_plugin.PluginState for SimState {
     }
 }
 
-impl world.PluginServices for SimState {
-    fn without_tables(s: SimState) -> Option<SimState> {
-        .Some(SimState {
-            state: s.state.copy_for_step()
-            volumes: Vec.new<world.AirVolume>()
-            volumes_omitted: true
-        })
-    }
-
-    fn take_tables(mut s: SimState, mut from: SimState) {
-        s.state.receive_tables(mut from.state)
-        if s.volumes_omitted && !from.volumes_omitted {
-            std.mem.swap(mut s.volumes, mut from.volumes)
-            s.volumes_omitted = false
-            from.volumes_omitted = true
-        }
-    }
-}
+impl world.PluginServices for SimState {}
 
 impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
     fn id(_p: Sim<O>) -> str { PLUGIN_ID.clone() }
@@ -965,7 +939,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             .Some(a) => clone_air_volumes(a.volumes.view_of())
             .None => Vec.new<world.AirVolume>()
         }
-        SimState { state: move vs, volumes: move volumes, volumes_omitted: false }
+        SimState { state: move vs, volumes: move volumes }
     }
 
     fn pre_physics(
@@ -990,7 +964,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             let .Some(entry) = state.state.vehicles.remove(id) else { continue }
             let res = try step_vehicle_world_pre(
                 mut physics, at, terrain, others,
-                state.state.config, state.state.roads, state.volumes.view_of(),
+                state.state.config.view(), state.state.roads, state.volumes.view_of(),
                 mut entry, mut body, frame,
             )
             let _ = state.state.vehicles.insert(id.clone(), move entry)

@@ -508,24 +508,21 @@ priv fn wreck_house(parts: u64) -> pe_destruction.WreckDef {
     }
 }
 
-test "a tick's copy of the plugins leaves the tables of the wrecks where they are" {
+test "a copy of the plugins shares their states, however large they are" {
     let costs = Vec.new<u64>()
     for parts in [1u64, 500u64] {
         let state = pe_destruction.SimState { game: pe_destruction.DestructionState.default(), shown: pe_codec.SortedMap.new<u64>() }
         state.game.models.defs.insert("house", wreck_house(parts))
         let slots = WebPluginSlots.empty()
-        slots.destruction = .Some(std.Box.new(move state))
+        slots.destruction = .Some(std.Cow.new(move state))
         let set = WebPluginSet.new()
         set.slots.push(move slots)
         let before = std.perf.heap_allocs()
-        let step = world.PluginSet.copy_without_tables(set)
+        let step = world.PluginSet.duplicate(set)
         costs.push(std.perf.heap_allocs() - before)
-        world.PluginSet.move_tables(mut step, mut set)
-        let moved: u64 = match step.slots[0u64].destruction {
-            .Some(own) => match own.view_of()[0u64].game.models.defs.get_view("house") { .Some(def) => def.table.parts.len(), .None => 0u64 }
-            .None => 0u64
-        }
-        assert moved == parts
+        let .Some(kept) = set.slots[0u64].destruction else { assert false; return }
+        let .Some(own) = step.slots[0u64].destruction else { assert false; return }
+        assert own.shares(kept)
     }
     assert costs[0u64] == costs[1u64]
 }
@@ -780,20 +777,12 @@ test "WebPluginSet dry-land game.play.navigation + npc + vehicles + cloth + atmo
     assert list_precedes(active.view_of(), "atmosphere", "vegetation")
     assert !world.PluginServices.has_water(g.run.plugins)
     assert world.PluginServices.walkable(g.run.plugins, pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32)) is .Some(_)
+    // A copy for the worker has the same walking mesh, and so do its own copies
     let worker = world.PluginSet.duplicate(g.run.plugins)
-    let old = world.PluginSet.duplicate(g.run.plugins)
-    world.PluginSet.begin_shadow_tables(mut worker)
-    let next = world.PluginSet.copy_for_next(worker)
-    let snapshot = world.PluginSet.copy_for_checkpoint(worker)
-    assert world.PluginServices.current_walk(next) is .None
-    assert world.PluginServices.current_walk(snapshot) is .Some(_)
-    assert world.PluginSet.shadow_tables_fit(next, old)
-    assert !world.PluginSet.shadow_tables_fit(next, next)
-    world.PluginSet.move_tables(mut next, mut old)
-    assert world.PluginSet.shadow_tables_fit(next, old)
-    assert world.PluginServices.current_walk(next) is .Some(_)
-    assert world.PluginServices.current_walk(old) is .None
-    assert world.PluginServices.current_walk(worker) is .Some(_)
+    let next = world.PluginSet.duplicate(worker)
+    let .Some(live) = world.PluginServices.current_walk(g.run.plugins) else { assert false; return }
+    let .Some(far) = world.PluginServices.current_walk(next) else { assert false; return }
+    assert live.keeper.shares_mesh(far.keeper)
     assert g.advance(15u32) == .Ok(15u32)
     let d15 = g.digest()
     assert g.seek(0u32) == .Ok(0u32)
@@ -2562,6 +2551,26 @@ test "web_streamed_cell_crossing_matches_native_run_digest_and_recording" {
     assert wg.save_json() == nrun.full_recording().text()
 }
 
+priv fn flat_corner(x: f32, y: f32) -> art.ModelVertex {
+    art.ModelVertex {
+        pos: [x, y, 0.0f32], normal: [0i8, 0i8, 127i8, 0i8], color: [255u8; 4]
+        joints: [0u16; 4], uv: [0.0f32, 0.0f32], weights: [0u8; 4], tangent: [127i8, 0i8, 0i8, 127i8]
+    }
+}
+
+/// A page of one triangle
+priv fn small_page(id: u32, blocks: u32) -> art.ScenePage {
+    art.ScenePage {
+        id, name: "p${id}", digest: "", vertex_count: 0u32, index_count: 0u32
+        visual_vertices: 3u32, visual_indices: 3u32, visual_blocks: blocks, cluster_count: 1u32
+        bytes: 64u64, sphere: [0.0f32, 0.0f32, 0.0f32, 1.0f32], priority: 0u32, parts: []
+    }
+}
+
+priv fn put_word(mut b: Vec<u8>, idx: u64, val: u32) {
+    for i in 0u64..4u64 { b[idx * 4u64 + i] = ((val >> (i.to_u32() * 8u32)) & 0xffu32).to_u8() }
+}
+
 test "web_scene_painter_clustered_set_limit_released_requests_and_mixed_levels" {
     let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
     let .Ok(scoped) = scoped_project_for_active_level(g) else { assert false; return }
@@ -2580,12 +2589,8 @@ test "web_scene_painter_clustered_set_limit_released_requests_and_mixed_levels" 
     // onto `sp.running`'s painter so every browser residency & snapshot path executes unconditionally.
     let lo = [-1.0f32; 3]
     let hi = [1.0f32; 3]
-    let mk_v = |x: f32, y: f32| art.ModelVertex {
-        pos: [x, y, 0.0f32], normal: [0i8, 0i8, 127i8, 0i8], color: [255u8; 4]
-        joints: [0u16; 4], uv: [0.0f32, 0.0f32], weights: [0u8; 4], tangent: [127i8, 0i8, 0i8, 127i8]
-    }
     let base = art.VisualStream.new()
-    base.vertices = [mk_v(0.0f32, 0.0f32), mk_v(1.0f32, 0.0f32), mk_v(0.0f32, 1.0f32)]
+    base.vertices = [flat_corner(0.0f32, 0.0f32), flat_corner(1.0f32, 0.0f32), flat_corner(0.0f32, 1.0f32)]
     base.indices = [0u32, 1u32, 2u32]
     let sample_card = art.CardPage.of(base.clone(), true)
     let sample_sz = sample_card.size()
@@ -2604,14 +2609,9 @@ test "web_scene_painter_clustered_set_limit_released_requests_and_mixed_levels" 
             art.ClusterApex { page: 0u32, first: 0u32, count: 3u32, error: 1.0f32, closed: 0u32 }
         ]
     }
-    let mk_pg = |id: u32| art.ScenePage {
-        id, name: "p${id}", digest: "", vertex_count: 0u32, index_count: 0u32
-        visual_vertices: 3u32, visual_indices: 3u32, visual_blocks: sample_sz[0u64].to_u32(), cluster_count: 1u32
-        bytes: 64u64, sphere: [0.0f32, 0.0f32, 0.0f32, 1.0f32], priority: 0u32, parts: []
-    }
     let cat = art.Catalogue.new()
     cat.groups.push(group.copied())
-    for pid in [0u32, 32u32, 33u32, 34u32] { cat.scene.pages.push(mk_pg(pid)) }
+    for pid in [0u32, 32u32, 33u32, 34u32] { cat.scene.pages.push(small_page(pid, sample_sz[0u64].to_u32())) }
 
     let attached = false
     {
@@ -2674,22 +2674,15 @@ test "web_scene_painter_clustered_set_limit_released_requests_and_mixed_levels" 
         let rsl = sp.running.view_of_mut()
         let words = rsl[0u64].painter.scene[0u64].cuts[0u64].cut.answer_bytes() / 8u64
         let raw = Vec.filled<u8>(rsl[0u64].painter.scene[0u64].cuts[0u64].cut.answer_bytes(), 0u8)
-        let put_u32 = |mut b: Vec<u8>, idx: u64, val: u32| {
-            let off = idx * 4u64
-            b[off] = (val & 0xffu32).to_u8()
-            b[off + 1u64] = ((val >> 8u32) & 0xffu32).to_u8()
-            b[off + 2u64] = ((val >> 16u32) & 0xffu32).to_u8()
-            b[off + 3u64] = ((val >> 24u32) & 0xffu32).to_u8()
-        }
         // Mixed-cut counters: selected=3, refined=1, substitutions=1, levels mask = bit 0 | bit 1 (3u32).
-        put_u32(mut raw, 0u64, 3u32)
-        put_u32(mut raw, 1u64, 1u32)
-        put_u32(mut raw, 2u64, 1u32)
-        put_u32(mut raw, 15u64, 3u32)
+        put_word(mut raw, 0u64, 3u32)
+        put_word(mut raw, 1u64, 1u32)
+        put_word(mut raw, 2u64, 1u32)
+        put_word(mut raw, 15u64, 3u32)
         // Request keys: page 32 = SPARE (1), page 33 = missing (err=2.0), page 34 = missing (err=8.0).
-        put_u32(mut raw, pe_render.CUT_FIELDS + 32u64, pe_render.CUT_SPARE)
-        put_u32(mut raw, pe_render.CUT_FIELDS + 33u64, 0x8000_0000u32 | std.f32.to_bits(2.0f32))
-        put_u32(mut raw, pe_render.CUT_FIELDS + 34u64, 0x8000_0000u32 | std.f32.to_bits(8.0f32))
+        put_word(mut raw, pe_render.CUT_FIELDS + 32u64, pe_render.CUT_SPARE)
+        put_word(mut raw, pe_render.CUT_FIELDS + 33u64, 0x8000_0000u32 | std.f32.to_bits(2.0f32))
+        put_word(mut raw, pe_render.CUT_FIELDS + 34u64, 0x8000_0000u32 | std.f32.to_bits(8.0f32))
         let _ = words
         rsl[0u64].painter.scene[0u64].cuts[0u64].cut.frame = 3u64
         let enc = pe_gpu_abi.CommandEncoder.new()
@@ -3119,7 +3112,7 @@ priv fn web_scale_project(game_json: str, scene_json: str, ui_json: str) -> worl
     reading.project.clone_project()
 }
 
-priv fn web_scale_ocean(n: u64) -> Option<std.Box<pe_ocean.SimState>> {
+priv fn web_scale_ocean(n: u64) -> Option<pe_ocean.SimState> {
     let terrain = world.Terrain.flat(-12.0f32)
     for i in 0u64..n {
         terrain.brushes.push(world.Brush {
@@ -3158,7 +3151,7 @@ priv fn web_scale_ocean(n: u64) -> Option<std.Box<pe_ocean.SimState>> {
         }
         let _ = ocean.piece_parts.insert("web_hull_${i}", move pp)
     }
-    .Some(std.Box.new(pe_ocean.SimState { ocean: move ocean }))
+    .Some(pe_ocean.SimState { ocean: move ocean })
 }
 
 priv fn web_scale_destruction(n: u64) -> pe_destruction.SimState {
@@ -3190,10 +3183,11 @@ priv fn web_scale_atmosphere(n: u64) -> pe_atmosphere.SimState {
     let air = pe_atmosphere.Air.new(optics)
     let src = pe_atmosphere.SkySource.evaluate(optics, world.Weather.default(), 10.0f32, 0.0f32, 0.0f32)
     let lk = pe_atmosphere.SkyLookup.integrate(optics, src, .Compact, .Some(pe_atmosphere.Air.new(optics)))
-    st.sky_solver.air = .Some(move air)
-    st.sky_solver.lookup = .Some(move lk)
-    st.sky_solver.cached_optics = .Some(optics)
-    st.sky_solver.cached_source = .Some(src)
+    let sky = st.sky_solver.edit()
+    sky[0u64].air = .Some(move air)
+    sky[0u64].lookup = .Some(move lk)
+    sky[0u64].cached_optics = .Some(optics)
+    sky[0u64].cached_source = .Some(src)
     pe_atmosphere.SimState { atmosphere: move st }
 }
 
@@ -3265,7 +3259,7 @@ priv fn web_scale_fluids(n: u64) -> pe_fluids.SimState {
     pe_fluids.SimState { fluids: move st }
 }
 
-priv fn web_scale_vfx(n: u64) -> Option<std.Box<pe_vfx.SimState>> {
+priv fn web_scale_vfx(n: u64) -> Option<pe_vfx.SimState> {
     let game = r#"{"schema":1,"id":"web-vfx","name":"Vfx","scene":"main","seed":7,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"vfx":{"enabled":true}}}"#
     let scene = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"cam","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}}]}"#
     let proj = web_scale_project(game, scene, "")
@@ -3286,8 +3280,9 @@ priv fn web_scale_vfx(n: u64) -> Option<std.Box<pe_vfx.SimState>> {
             scale: [1.0f32, 1.0f32, 1.0f32]
         })
     }
-    vfx.bank.atlas = Vec.filled<u8>(n * 256u64, 42u8)
-    vfx.bank.forms = Vec.filled<u8>(n * 64u64, 7u8)
+    let bank = vfx.bank.edit()
+    bank[0u64].atlas = Vec.filled<u8>(n * 256u64, 42u8)
+    bank[0u64].forms = Vec.filled<u8>(n * 64u64, 7u8)
     let e_empty = pe_vfx.EmptyEnv {}
     let _ = try vfx.step_tick_env(1u32, mut e_empty)
     let vols = Vec.with_capacity<world.AirVolume>(n)
@@ -3301,29 +3296,31 @@ priv fn web_scale_vfx(n: u64) -> Option<std.Box<pe_vfx.SimState>> {
         })
     }
     st.vfx = move vfx
-    st.air_volumes = move vols
-    .Some(std.Box.new(move st))
+    st.air_volumes.set(move vols)
+    .Some(move st)
 }
 
-priv fn web_scale_vehicles(n: u64) -> Option<std.Box<pe_vehicles.SimState>> {
+priv fn web_scale_vehicles(n: u64) -> Option<pe_vehicles.SimState> {
     let game = r#"{"schema":1,"id":"web-veh","name":"Veh","scene":"main","seed":42,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"vehicles":{}}}"#
     let scene = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"cam","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}}]}"#
     let proj = web_scale_project(game, scene, "")
     let terrain = proj.game.terrain_or_default()
     let plugin: pe_vehicles.Sim<world.NoPlugins> = pe_vehicles.Sim {}
     let .Ok(st) = try world.WorldPlugin.start(plugin, proj, "{}", 42u32, terrain) else { assert false; return .None }
+    let config = st.state.config.edit()
+    let anchor = st.state.world_anchor.edit()
     for i in 0u64..n {
-        let _ = st.state.config.surfaces.insert("web_surf_${i}", pe_vehicles.SurfaceGrip {
+        let _ = config[0u64].surfaces.insert("web_surf_${i}", pe_vehicles.SurfaceGrip {
             grip: 0.9f32, rolling: 0.015f32, wet_loss: .Some(0.2f32), material: i.to_u32()
         })
         let def = pe_vehicles.VehicleDefinition.default()
         def.drive = .Some(pe_vehicles.DriveComponent.default())
         def.ground = .Some(pe_vehicles.GroundComponent.default())
-        let _ = st.state.config.vehicles.insert("web_spec_${i}", move def)
+        let _ = config[0u64].vehicles.insert("web_spec_${i}", move def)
         let _ = st.state.roads.insert("web_road_${i}", pe_vehicles.RoadComponent {
             grip: 1.0f32, rolling: 0.01f32, belt: [0.0f32, 0.0f32, 0.0f32], reaction: false, material: i.to_u32()
         })
-        st.state.world_anchor.water_heights.push(std.WorldPos.new(0.0, i.to_f64() * 0.1, 0.0))
+        anchor[0u64].water_heights.push(std.WorldPos.new(0.0, i.to_f64() * 0.1, 0.0))
     }
     let _ = st.state.vehicles.insert("car", pe_vehicles.VehicleEntry.new(
         pe_vehicles.VehicleComponent.default(),
@@ -3332,7 +3329,7 @@ priv fn web_scale_vehicles(n: u64) -> Option<std.Box<pe_vehicles.SimState>> {
         .None,
         .None,
     ))
-    .Some(std.Box.new(move st))
+    .Some(move st)
 }
 
 priv fn web_scale_cloth(n: u64) -> pe_cloth.SimState {
@@ -3359,17 +3356,19 @@ priv fn web_scale_cloth(n: u64) -> pe_cloth.SimState {
         sf.hinges = [1u32, 2u32, 0u32, 3u32]
         let rec = pe_cloth.EntityClothRecords.default()
         rec.fabric = .Some(pe_cloth.FabricComponent.default())
-        rec.surface = .Some(move sf)
+        rec.rest = std.Cow.new(pe_cloth.ClothRest { surface: .Some(move sf) })
         let qr = pe_cloth.QualityRangeComponent.default()
         qr.distance = 10.0f32
         rec.quality_range = .Some(move qr)
         let _ = st.entity_records.insert(id, move rec)
-        st.config.colliders.push(pe_cloth.ClothColliderConfig.Sphere {
+        let config = st.config.edit()
+        config[0u64].colliders.push(pe_cloth.ClothColliderConfig.Sphere {
             id: "web_col_${i}", follow: .None, center: [i.to_f32(), 0.5f32, 0.0f32], radius: 0.4f32
         })
         let gp = pe_cloth.GarmentPresetConfig.default()
         gp.id = "web_garm_${i}"
-        st.config.garments.push(move gp)
+        let config = st.config.edit()
+        config[0u64].garments.push(move gp)
     }
     let _ = st.panels.insert("banner", pe_cloth.Panel.new("banner"))
     let _ = st.entity_poses.insert("banner", pe_cloth.EntityPose {
@@ -3382,7 +3381,7 @@ priv fn web_scale_cloth(n: u64) -> pe_cloth.SimState {
     pe_cloth.SimState { state: move st }
 }
 
-priv fn web_scale_navigation(n: u64) -> Option<std.Box<pe_navigation.SimState>> {
+priv fn web_scale_navigation(n: u64) -> Option<pe_navigation.SimState> {
     let half = 4u64 + n / 10u64
     let game = "{\"schema\":1,\"id\":\"web-nav\",\"name\":\"Nav\",\"scene\":\"main\",\"seed\":17,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{\"waterY\":-4},\"terrain\":{\"form\":\"flat\"},\"play\":{\"state\":{},\"controls\":{},\"navigation\":{\"bounds\":[-${half},-4,${half},4],\"cell\":0.5}}}"
     let scene = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"cam","components":{"Transform":{"translation":[0,6,10]},"Camera":{"target":[0,0,0],"fov":50}}}]}"#
@@ -3391,33 +3390,35 @@ priv fn web_scale_navigation(n: u64) -> Option<std.Box<pe_navigation.SimState>> 
     let plugin: pe_navigation.Sim<world.NoPlugins> = pe_navigation.Sim {}
     let .Ok(st) = try world.WorldPlugin.start(plugin, proj, "{}", 17u32, terrain) else { assert false; return .None }
     assert st.keeper is .Some(_)
-    .Some(std.Box.new(move st))
+    .Some(move st)
 }
 
-priv fn web_scale_npc(n: u64) -> Option<std.Box<pe_npc.SimState>> {
+priv fn web_scale_npc(n: u64) -> Option<pe_npc.SimState> {
     let game = r#"{"schema":1,"id":"web-npc","name":"Npc","scene":"main","seed":17,"tickLimit":600,"rules":"game","environment":{"waterY":-4},"terrain":{"form":"flat"},"play":{"state":{},"controls":{}},"pluginConfigs":{"npc":{}}}"#
     let scene = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"cam","components":{"Transform":{"translation":[0,6,10]},"Camera":{"target":[0,0,0],"fov":50}}}]}"#
     let proj = web_scale_project(game, scene, "")
     let terrain = proj.game.terrain_or_default()
     let plugin: pe_npc.Sim<world.NoPlugins> = pe_npc.Sim {}
     let .Ok(st) = try world.WorldPlugin.start(plugin, proj, "{}", 17u32, terrain) else { assert false; return .None }
-    st.tables.entities.clear()
+    let tables = st.tables.edit()
+    tables[0u64].entities.clear()
     for i in 0u64..n {
-        st.tables.entities.push(pe_npc.NpcEntity.new("web_npc_ent_${i}", [i.to_f32() * 2.0f32, 0.0f32, 0.0f32]))
+        tables[0u64].entities.push(pe_npc.NpcEntity.new("web_npc_ent_${i}", [i.to_f32() * 2.0f32, 0.0f32, 0.0f32]))
     }
-    .Some(std.Box.new(move st))
+    .Some(move st)
 }
 
-priv fn web_scale_crowds(n: u64) -> Option<std.Box<pe_crowds.SimState>> {
+priv fn web_scale_crowds(n: u64) -> Option<pe_crowds.SimState> {
     let game = r#"{"schema":1,"id":"web-crowds","name":"Crowds","scene":"main","seed":17,"tickLimit":600,"rules":"game","environment":{"waterY":-4},"terrain":{"form":"flat"},"play":{"state":{},"controls":{}},"pluginConfigs":{"crowds":{}}}"#
     let scene = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"cam","components":{"Transform":{"translation":[0,6,10]},"Camera":{"target":[0,0,0],"fov":50}}}]}"#
     let proj = web_scale_project(game, scene, "")
     let terrain = proj.game.terrain_or_default()
     let plugin: pe_crowds.Sim<world.NoPlugins> = pe_crowds.Sim {}
     let .Ok(st) = try world.WorldPlugin.start(plugin, proj, "{}", 17u32, terrain) else { assert false; return .None }
-    st.tables.surfaces.clear()
+    let tables = st.tables.edit()
+    tables[0u64].surfaces.clear()
     for i in 0u64..n {
-        st.tables.surfaces.push(pe_crowds.WalkSurfaceProfileView {
+        tables[0u64].surfaces.push(pe_crowds.WalkSurfaceProfileView {
             name: "web_profile_${i}", radius: 0.4f32, height: 1.8f32, padding: 0.1f32
             terrain: true, has_wade_depth: false, is_walk_medium: true
             mesh_revision_hex: "0000", nav_revision_hex: "0000"
@@ -3425,7 +3426,7 @@ priv fn web_scale_crowds(n: u64) -> Option<std.Box<pe_crowds.SimState>> {
             cells: Vec.new<pe_crowds.WalkSurfaceCellView>()
         })
     }
-    .Some(std.Box.new(move st))
+    .Some(move st)
 }
 
 priv fn web_scale_animation(n: u64) -> pe_animation.SimState {
@@ -3533,7 +3534,7 @@ priv fn web_scale_audio(n: u64) -> pe_audio.SimState {
     pe_audio.SimState { audio: move st }
 }
 
-priv fn web_scale_ui(n: u64) -> Option<std.Box<pe_ui.SimState>> {
+priv fn web_scale_ui(n: u64) -> Option<pe_ui.SimState> {
     let jsx_buf = std.bytes.Bytes.with_capacity(n * 64u64 + 64u64)
     jsx_buf.push_str("function view(u){return <screen id='menu'>")
     let css_buf = std.bytes.Bytes.with_capacity(n * 72u64 + 128u64)
@@ -3552,29 +3553,33 @@ priv fn web_scale_ui(n: u64) -> Option<std.Box<pe_ui.SimState>> {
     let terrain = proj.game.terrain_or_default()
     let plugin: pe_ui.Sim<world.NoPlugins> = pe_ui.Sim {}
     match try world.WorldPlugin.start(plugin, proj, "{\"enabled\":true,\"initialScreen\":\"menu\"}", 11u32, terrain) {
-        .Ok(st) => .Some(std.Box.new(move st))
+        .Ok(st) => .Some(move st)
         .Err(_) => { assert false; .None }
     }
+}
+
+priv fn share_state<S>(move state: Option<S>) -> Option<std.Cow<S>> {
+    match move state { .Some(s) => .Some(std.Cow.new(move s)), .None => .None }
 }
 
 priv fn build_web_all14_set(n: u64) -> WebPluginSet {
     let set = WebPluginSet.new()
     for idx in 0u64..14u64 { set.order.push(idx) }
     set.slots.push(WebPluginSlots {
-        ocean: web_scale_ocean(n)
-        destruction: .Some(std.Box.new(web_scale_destruction(n)))
-        atmosphere: .Some(std.Box.new(web_scale_atmosphere(n)))
-        vegetation: .Some(std.Box.new(web_scale_vegetation(n)))
-        fluids: .Some(std.Box.new(web_scale_fluids(n)))
-        vfx: web_scale_vfx(n)
-        vehicles: web_scale_vehicles(n)
-        cloth: .Some(std.Box.new(web_scale_cloth(n)))
-        navigation: web_scale_navigation(n)
-        npc: web_scale_npc(n)
-        crowds: web_scale_crowds(n)
-        animation: .Some(std.Box.new(web_scale_animation(n)))
-        audio: .Some(std.Box.new(web_scale_audio(n)))
-        ui: web_scale_ui(n)
+        ocean: share_state(web_scale_ocean(n))
+        destruction: .Some(std.Cow.new(web_scale_destruction(n)))
+        atmosphere: .Some(std.Cow.new(web_scale_atmosphere(n)))
+        vegetation: .Some(std.Cow.new(web_scale_vegetation(n)))
+        fluids: .Some(std.Cow.new(web_scale_fluids(n)))
+        vfx: share_state(web_scale_vfx(n))
+        vehicles: share_state(web_scale_vehicles(n))
+        cloth: .Some(std.Cow.new(web_scale_cloth(n)))
+        navigation: share_state(web_scale_navigation(n))
+        npc: share_state(web_scale_npc(n))
+        crowds: share_state(web_scale_crowds(n))
+        animation: .Some(std.Cow.new(web_scale_animation(n)))
+        audio: .Some(std.Cow.new(web_scale_audio(n)))
+        ui: share_state(web_scale_ui(n))
     })
     assert set.active_names().len() == 14u64
     move set
@@ -3583,65 +3588,116 @@ priv fn build_web_all14_set(n: u64) -> WebPluginSet {
 priv fn assert_web_all14_tables_present(s: WebPluginSet, n: u64) {
     assert !s.slots.is_empty()
     let .Some(oc_b) = s.slots[0u64].ocean else { assert false; return }
-    assert oc_b.view_of()[0u64].ocean.config.bodies.len() == n && oc_b.view_of()[0u64].ocean.piece_parts.len() == n
+    assert oc_b.view().ocean.config.view().bodies.len() == n && oc_b.view().ocean.piece_parts.len() == n
     let .Some(de_b) = s.slots[0u64].destruction else { assert false; return }
-    let .Some(hdef) = de_b.view_of()[0u64].game.models.defs.get_view("house") else { assert false; return }
+    let .Some(hdef) = de_b.view().game.models.defs.get_view("house") else { assert false; return }
     assert hdef.table.parts.len() == n
     let .Some(at_b) = s.slots[0u64].atmosphere else { assert false; return }
-    assert at_b.view_of()[0u64].atmosphere.links0.len() == n
-    assert at_b.view_of()[0u64].atmosphere.sky_solver.air is .Some(_) && at_b.view_of()[0u64].atmosphere.sky_solver.lookup is .Some(_)
+    assert at_b.view().atmosphere.links0.view().len() == n
+    assert at_b.view().atmosphere.sky_solver.view().air is .Some(_) && at_b.view().atmosphere.sky_solver.view().lookup is .Some(_)
     let .Some(vg_b) = s.slots[0u64].vegetation else { assert false; return }
-    assert vg_b.view_of()[0u64].vegetation.roster.len() == n && vg_b.view_of()[0u64].vegetation.config.stands.len() == n
+    assert vg_b.view().vegetation.roster.len() == n && vg_b.view().vegetation.config.view().stands.len() == n
     let .Some(fl_b) = s.slots[0u64].fluids else { assert false; return }
-    assert fl_b.view_of()[0u64].fluids.config.materials.len() == n && fl_b.view_of()[0u64].fluids.config.shared_fields.len() == n
+    assert fl_b.view().fluids.config.view().materials.len() == n && fl_b.view().fluids.config.view().shared_fields.len() == n
     let .Some(vf_b) = s.slots[0u64].vfx else { assert false; return }
-    assert vf_b.view_of()[0u64].air_volumes.len() == n && vf_b.view_of()[0u64].vfx.entity_keys.len() == n
-    assert vf_b.view_of()[0u64].vfx.bank.atlas.len() == n * 256u64
+    assert vf_b.view().air_volumes.view().len() == n && vf_b.view().vfx.entity_keys.len() == n
+    assert vf_b.view().vfx.bank.view().atlas.len() == n * 256u64
     let .Some(vh_b) = s.slots[0u64].vehicles else { assert false; return }
-    assert vh_b.view_of()[0u64].state.config.surfaces.len() == n && vh_b.view_of()[0u64].state.config.vehicles.len() == n
-    assert vh_b.view_of()[0u64].state.roads.len() == n
+    assert vh_b.view().state.config.view().surfaces.len() == n && vh_b.view().state.config.view().vehicles.len() == n
+    assert vh_b.view().state.roads.len() == n
     let .Some(cl_b) = s.slots[0u64].cloth else { assert false; return }
-    assert cl_b.view_of()[0u64].state.entity_records.len() == n + 1u64 && cl_b.view_of()[0u64].state.config.colliders.len() == n
+    assert cl_b.view().state.entity_records.len() == n + 1u64 && cl_b.view().state.config.view().colliders.len() == n
     assert world.PluginServices.current_walk(s) is .Some(_)
     let .Some(np_b) = s.slots[0u64].npc else { assert false; return }
-    assert np_b.view_of()[0u64].tables.entities.len() == n
+    assert np_b.view().tables.view().entities.len() == n
     let .Some(cr_b) = s.slots[0u64].crowds else { assert false; return }
-    assert cr_b.view_of()[0u64].tables.surfaces.len() == n
+    assert cr_b.view().tables.view().surfaces.len() == n
     let .Some(an_b) = s.slots[0u64].animation else { assert false; return }
-    assert an_b.view_of()[0u64].anim.rigs.len() == n && an_b.view_of()[0u64].anim.libraries.len() == n
+    assert an_b.view().anim.rigs.len() == n && an_b.view().anim.libraries.len() == n
     let .Some(au_b) = s.slots[0u64].audio else { assert false; return }
-    assert au_b.view_of()[0u64].audio.rooms.len() == n && au_b.view_of()[0u64].audio.portals.len() == n
-    assert au_b.view_of()[0u64].audio.zones.len() == n && au_b.view_of()[0u64].audio.barriers.len() == n
+    assert au_b.view().audio.rooms.len() == n && au_b.view().audio.portals.len() == n
+    assert au_b.view().audio.zones.view().len() == n && au_b.view().audio.barriers.len() == n
     let .Some(ui_b) = s.slots[0u64].ui else { assert false; return }
-    assert !ui_b.view_of()[0u64].source_json.is_empty()
-    let .Some(sess) = ui_b.view_of()[0u64].session else { assert false; return }
-    assert sess.tree.nodes.len() >= n && sess.atlas.quads.len() >= n
+    assert !ui_b.view().source_json.is_empty()
+    let .Some(sess) = ui_b.view().session else { assert false; return }
+    assert sess.tree.view().nodes.len() >= n && sess.atlas.view().quads.len() >= n
 }
 
-test "master scaling guard: WebPluginSet all 14 plugins O(1) without_tables + 0-alloc rollback" {
-    let fwd_allocs = Vec.new<u64>()
-    let dup_allocs = Vec.new<u64>()
+/// What the first change of a tick costs in every plugin: its state becomes the set's own.
+priv fn change_all_14(mut s: WebPluginSet) {
+    if s.slots[0u64].ocean.take() is .Some(shared) {
+        let _ = shared.edit()
+        s.slots[0u64].ocean = .Some(move shared)
+    }
+    if s.slots[0u64].destruction.take() is .Some(shared) {
+        let _ = shared.edit()
+        s.slots[0u64].destruction = .Some(move shared)
+    }
+    if s.slots[0u64].atmosphere.take() is .Some(shared) {
+        let _ = shared.edit()
+        s.slots[0u64].atmosphere = .Some(move shared)
+    }
+    if s.slots[0u64].vegetation.take() is .Some(shared) {
+        let _ = shared.edit()
+        s.slots[0u64].vegetation = .Some(move shared)
+    }
+    if s.slots[0u64].fluids.take() is .Some(shared) {
+        let _ = shared.edit()
+        s.slots[0u64].fluids = .Some(move shared)
+    }
+    if s.slots[0u64].vfx.take() is .Some(shared) {
+        let _ = shared.edit()
+        s.slots[0u64].vfx = .Some(move shared)
+    }
+    if s.slots[0u64].vehicles.take() is .Some(shared) {
+        let _ = shared.edit()
+        s.slots[0u64].vehicles = .Some(move shared)
+    }
+    if s.slots[0u64].cloth.take() is .Some(shared) {
+        let _ = shared.edit()
+        s.slots[0u64].cloth = .Some(move shared)
+    }
+    if s.slots[0u64].navigation.take() is .Some(shared) {
+        let _ = shared.edit()
+        s.slots[0u64].navigation = .Some(move shared)
+    }
+    if s.slots[0u64].npc.take() is .Some(shared) {
+        let _ = shared.edit()
+        s.slots[0u64].npc = .Some(move shared)
+    }
+    if s.slots[0u64].crowds.take() is .Some(shared) {
+        let _ = shared.edit()
+        s.slots[0u64].crowds = .Some(move shared)
+    }
+    if s.slots[0u64].animation.take() is .Some(shared) {
+        let _ = shared.edit()
+        s.slots[0u64].animation = .Some(move shared)
+    }
+    if s.slots[0u64].audio.take() is .Some(shared) {
+        let _ = shared.edit()
+        s.slots[0u64].audio = .Some(move shared)
+    }
+    if s.slots[0u64].ui.take() is .Some(shared) {
+        let _ = shared.edit()
+        s.slots[0u64].ui = .Some(move shared)
+    }
+}
+
+test "WebPluginSet: a changed copy of all 14 plugins costs the same for small and large tables" {
+    let copies = Vec.new<u64>()
+    let changes = Vec.new<u64>()
     for n in [4u64, 100u64] {
         let base = build_web_all14_set(n)
         assert_web_all14_tables_present(base, n)
-
-        let dup_before = std.perf.heap_allocs()
-        let full = world.PluginSet.duplicate(base)
-        dup_allocs.push(std.perf.heap_allocs() - dup_before)
-        assert_web_all14_tables_present(full, n)
-
-        let fwd_before = std.perf.heap_allocs()
-        let step = world.PluginSet.copy_without_tables(base)
-        world.PluginSet.move_tables(mut step, mut base)
-        fwd_allocs.push(std.perf.heap_allocs() - fwd_before)
-        assert_web_all14_tables_present(step, n)
-
-        let rb_before = std.perf.heap_allocs()
-        world.PluginSet.move_tables(mut base, mut step)
-        let rb_allocs = std.perf.heap_allocs() - rb_before
-        std.test.assert_eq("WebPluginSet rollback allocs (n=${n})", rb_allocs, 0u64)
+        let before = std.perf.heap_allocs()
+        let copy = world.PluginSet.duplicate(base)
+        copies.push(std.perf.heap_allocs() - before)
+        let shared = std.perf.heap_allocs()
+        change_all_14(mut copy)
+        changes.push(std.perf.heap_allocs() - shared)
+        assert_web_all14_tables_present(copy, n)
         assert_web_all14_tables_present(base, n)
     }
-    std.test.assert_eq("WebPluginSet all-14 O(1) allocs(N=100) == allocs(N=4)", fwd_allocs[1u64], fwd_allocs[0u64])
-    assert dup_allocs[1u64] > dup_allocs[0u64] + 5000u64
+    std.test.assert_eq("WebPluginSet copy allocs", copies[1u64], copies[0u64])
+    std.test.assert_eq("WebPluginSet first change allocs", changes[1u64], changes[0u64])
 }

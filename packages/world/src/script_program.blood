@@ -292,7 +292,7 @@ fn Arcade.read_script_frame<S>(
         if i >= n { continue }
         let .Some(p) = a.poses.val_at_view(place) else { continue }
         if reuse && a.poses.clock_only(place) {
-            seen.looks[i].seconds = p.seconds
+            seen.looks[i].seconds = a.poses.seconds_at(place)
             continue
         }
         seen.parts[i] = 0u32
@@ -311,7 +311,7 @@ fn Arcade.read_script_frame<S>(
         }
         seen.looks[i] = pe.Look {
             tint: p.tint, emission: p.emission, opacity: p.opacity, sort_offset: p.sort_offset
-            seconds: p.seconds, section_mask: p.section_mask, clip: clip_word, visible: p.visible
+            seconds: a.poses.seconds_at(place), section_mask: p.section_mask, clip: clip_word, visible: p.visible
         }
         if !(p.light is .None) { seen.parts[i] |= pe.ACTOR_LIGHT }
         if !(p.emitter is .None) { seen.parts[i] |= pe.ACTOR_EMITTER }
@@ -321,7 +321,7 @@ fn Arcade.read_script_frame<S>(
     // previous hint against the current name before using it.
     places.bodies.truncate(a.physics.entries.len())
     for entry in 0u64..a.physics.entries.len() {
-        let be = a.physics.entries[entry]
+        let be = a.physics.entries[entry].view()
         let hint = if entry < places.bodies.len() { places.bodies[entry].to_u64() } else { n }
         let i = if hint < n && run.plan.actors[hint].id == be.id { hint }
             else {
@@ -336,7 +336,7 @@ fn Arcade.read_script_frame<S>(
         let sup = match bp.support { .Some(sid) => run.plan.names.get_cloned(sid) ?? pe.NONE, .None => pe.NONE }
         seen.bodies[i] = pe.Body {
             velocity: bp.velocity, angular_velocity: bp.angular_velocity
-            mass: be.body.mass, enabled: bp.enabled, sleeping: bp.sleeping, grounded: bp.grounded, support: sup
+            mass: be.body.view().mass, enabled: bp.enabled, sleeping: bp.sleeping, grounded: bp.grounded, support: sup
         }
         if bp.enabled && !bp.sleeping && (bp.velocity != [0.0f32; 3] || bp.angular_velocity != [0.0f32; 3]) {
             seen.stirs[i] = true
@@ -546,7 +546,7 @@ impl<P: PluginSet> ScriptWorld for CompiledArcadeWorld<P> {
             return w.arcade.level_view_json()
         }
         if w.arcade.actor_index(id) is .Some(ai) {
-            return w.arcade.sdk.actors[ai].components.get_cloned(name) ?? ""
+            return w.arcade.sdk.actor(ai).components.get_cloned(name) ?? ""
         }
         ""
     }
@@ -714,8 +714,8 @@ priv fn apply_set_row_into_change(r: pe.CommandRow, changes: ScriptChanges, mut 
 }
 
 priv fn Arcade.command_actor(a: Arcade, row: u64, id: str) -> Option<u64> {
-    if a.poses.actor_count() == a.sdk.actors.len() && a.poses.actor_at_row(row, id) is .Some(i)
-        && a.sdk.actors[i].id == id { return .Some(i) }
+    if a.poses.actor_count() == a.sdk.actor_count() && a.poses.actor_at_row(row, id) is .Some(i)
+        && a.sdk.actor(i).id == id { return .Some(i) }
     a.actor_index(id)
 }
 
@@ -752,10 +752,10 @@ pub fn Arcade.apply_script_changes_full(
             if idx < plan.actors.len() {
                 let sa = plan.actors[idx]
                 if a.command_actor(idx, sa.id) is .Some(ai) {
-                    a.sdk.editing_actor(ai)
                     a.sdk.set_active(ai, true)
-                    a.sdk.actors[ai].visible = sa.visible
-                    a.sdk.actors[ai].generation = r.target.generation
+                    let own = a.sdk.edit_actor(ai)
+                    own[0u64].visible = sa.visible
+                    own[0u64].generation = r.target.generation
                     a.poses.begin_life(ai, r.target.generation)
                     let ch = ActorChange.none()
                     ch.translation = .Some(sa.pose.translation)
@@ -779,9 +779,9 @@ pub fn Arcade.apply_script_changes_full(
             if idx < plan.actors.len() {
                 let sa = plan.actors[idx]
                 if a.command_actor(idx, sa.id) is .Some(ai) {
-                    a.sdk.editing_actor(ai)
                     a.sdk.set_active(ai, false)
-                    a.sdk.actors[ai].visible = false
+                    let own = a.sdk.edit_actor(ai)
+                    own[0u64].visible = false
                     let ch = ActorChange.none()
                     ch.visible = .Some(false)
                     ch.snap = true
@@ -803,16 +803,18 @@ pub fn Arcade.apply_script_changes_full(
             let .Some(ai) = a.command_actor(idx, id) else { return .Err("unknown actor ${id}") }
             let ch = ActorChange.none()
             let start = ri
-            let named = 0u64
+            let (named, painted) = (0u64, 0u64)
             while ri < nrows && changes.rows[ri].op == pe.OP_SET && changes.rows[ri].target.index == target_idx {
                 if changes.rows[ri].flags == pe.ROW_EXPRESSION { named += 1u64 }
+                else if changes.rows[ri].flags == pe.ROW_PARAM { painted += 1u64 }
                 else { apply_set_row_into_change(changes.rows[ri], changes, mut ch)? }
                 ri += 1u64
             }
-            if named != 0u64 {
+            if named + painted != 0u64 {
                 let rows = changes.rows.view_of()[start..ri]
-                ch.expression_rows = a.collect_expressions(ai, id, rows, changes.data.view_of(), ch.animation_json is .Some(_))
-                if named == rows.len() && ch.expression_rows.len() == 0u64 { continue }
+                if named != 0u64 { ch.expression_rows = a.collect_expressions(ai, id, rows, changes.data.view_of(), ch.animation_json is .Some(_)) }
+                if painted != 0u64 { ch.param_rows = a.collect_params(id, rows, changes.data.view_of(), ch.materials_json is .Some(_)) }
+                if named + painted == rows.len() && ch.expression_rows.len() == 0u64 && ch.param_rows.len() == 0u64 { continue }
             }
             a.wish_actor(ai, move ch)?
             continue
@@ -1328,8 +1330,6 @@ fn json_has_sdk_envelope(text: str) -> bool {
 }
 
 impl<S: pe.Program + ProgramFork> GameplayModule for CompiledProgramModule<S> {
-    fn tracks_actor_writes(_s: CompiledProgramModule<S>) -> bool { true }
-    fn tracks_body_writes(_s: CompiledProgramModule<S>) -> bool { true }
     fn abi_tag(m: CompiledProgramModule<S>) -> ScriptAbiTag { m.abi }
     fn module_id(m: CompiledProgramModule<S>) -> str { m.id.clone() }
 

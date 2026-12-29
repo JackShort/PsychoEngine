@@ -18,26 +18,26 @@
 /// 12. `audio`               (`pe_audio.Sim<O>` / `pe_audio.SimState`)
 /// 13. `ui`                  (`pe_ui.Sim<O>` / `pe_ui.SimState`)
 ///
-/// Each active plugin state is individually heap-boxed (`Option<std.Box<SimState>>`) inside
-/// `WebPluginSlots` (itself stored in a 0/1-element `Vec`), keeping every dispatch function's
-/// wasm32 stack frame tiny and allocating ZERO bytes when dormant!
+/// Each active state has a `std.Cow` of its own in `WebPluginSlots`, which is itself stored in a `Vec`
+/// of none or one. The copies of a set share the states, the stack frames stay small, and a game
+/// without plugins allocates nothing.
 namespace pe_player_web
 
 pub struct WebPluginSlots {
-    pub ocean: Option<std.Box<pe_ocean.SimState>>
-    pub destruction: Option<std.Box<pe_destruction.SimState>>
-    pub atmosphere: Option<std.Box<pe_atmosphere.SimState>>
-    pub vegetation: Option<std.Box<pe_vegetation.SimState>>
-    pub fluids: Option<std.Box<pe_fluids.SimState>>
-    pub vfx: Option<std.Box<pe_vfx.SimState>>
-    pub vehicles: Option<std.Box<pe_vehicles.SimState>>
-    pub cloth: Option<std.Box<pe_cloth.SimState>>
-    pub navigation: Option<std.Box<pe_navigation.SimState>>
-    pub npc: Option<std.Box<pe_npc.SimState>>
-    pub crowds: Option<std.Box<pe_crowds.SimState>>
-    pub animation: Option<std.Box<pe_animation.SimState>>
-    pub audio: Option<std.Box<pe_audio.SimState>>
-    pub ui: Option<std.Box<pe_ui.SimState>>
+    pub ocean: Option<std.Cow<pe_ocean.SimState>>
+    pub destruction: Option<std.Cow<pe_destruction.SimState>>
+    pub atmosphere: Option<std.Cow<pe_atmosphere.SimState>>
+    pub vegetation: Option<std.Cow<pe_vegetation.SimState>>
+    pub fluids: Option<std.Cow<pe_fluids.SimState>>
+    pub vfx: Option<std.Cow<pe_vfx.SimState>>
+    pub vehicles: Option<std.Cow<pe_vehicles.SimState>>
+    pub cloth: Option<std.Cow<pe_cloth.SimState>>
+    pub navigation: Option<std.Cow<pe_navigation.SimState>>
+    pub npc: Option<std.Cow<pe_npc.SimState>>
+    pub crowds: Option<std.Cow<pe_crowds.SimState>>
+    pub animation: Option<std.Cow<pe_animation.SimState>>
+    pub audio: Option<std.Cow<pe_audio.SimState>>
+    pub ui: Option<std.Cow<pe_ui.SimState>>
 }
 
 pub fn WebPluginSlots.empty() -> WebPluginSlots {
@@ -60,8 +60,6 @@ pub fn WebPluginSlots.empty() -> WebPluginSlots {
 }
 
 pub struct WebPluginSet {
-    // Present only on a detached row, never on an active player or checkpoint.
-    pending_keeper: Option<pe_navigation.KeeperVersion> = .None
     pub order: Vec<u64>
     /// Heap-boxed active plugin slots: empty when dormant (0 active plugins), 1 element when active.
     pub slots: Vec<WebPluginSlots>
@@ -82,7 +80,7 @@ pub fn WebPluginSet.static_water(project: world.Project) -> WebPluginSet {
     let s = WebPluginSet.new()
     if pe_ocean.static_water(project) is .Some(field) {
         s.slots.push(WebPluginSlots.empty())
-        s.slots[0u64].ocean = .Some(std.Box.new(move field))
+        s.slots[0u64].ocean = .Some(std.Cow.new(move field))
         s.order.push(0u64)
     }
     move s
@@ -117,222 +115,12 @@ pub fn WebPluginSet.active_names(s: WebPluginSet) -> Vec<str> {
     out
 }
 
-@inline(never)
-priv fn start_plugin_box<S: std.Storable, O: world.PluginServices, P: world.WorldPlugin<S, O>>(
-    p: P,
-    project: world.Project,
-    seed: u32,
-    terrain: world.Terrain,
-    mut issues: Vec<world.Issue>,
-) -> Option<std.Box<S>> {
-    match world.start_plugin<S, O, P>(p, project, seed, terrain, mut issues) {
-        .Some(st) => .Some(std.Box.new(move st))
-        .None => .None
-    }
-}
-
-@inline(never)
-priv fn run_plugin_box<S: std.Storable, O: world.PluginServices, P: world.WorldPlugin<S, O>>(
-    p: P,
-    mut b: std.Box<S>,
-    phase: pe_plugin.SimPhase,
-    at: world.PluginTick,
-    terrain: world.Terrain,
-    other: O,
-    mut physics: world.Physics,
-    mut poses: world.Poses,
-) -> Result<(), str> {
-    let sl = b.view_of_mut()
-    world.run_plugin(p, mut sl[0u64], phase, at, terrain, other, mut physics, mut poses)
-}
-
-@inline(never)
-priv fn refresh_plugin_box<S: std.Storable, O: world.PluginServices, P: world.WorldPlugin<S, O>>(
-    p: P,
-    mut b: std.Box<S>,
-    terrain: world.Terrain,
-    physics: world.Physics,
-    poses: world.Poses,
-    others: O,
-) -> Result<(), str> {
-    let sl = b.view_of_mut()
-    world.refresh_linked(p, mut sl[0u64], terrain, physics, poses, others)
-}
-
-@inline(never)
-priv fn tell_plugin_box<S: std.Storable, O: world.PluginServices, P: world.WorldPlugin<S, O>>(
-    p: P,
-    mut b: std.Box<S>,
-    method: str,
-    args_json: str,
-    at: world.PluginTick,
-    terrain: world.Terrain,
-    other: O,
-    mut physics: world.Physics,
-    mut poses: world.Poses,
-) -> Result<str, str> {
-    let sl = b.view_of_mut()
-    world.tell_plugin(p, mut sl[0u64], method, args_json, at, terrain, other, mut physics, mut poses)
-}
-
-@inline(never)
-priv fn shift_plugin_box<S: std.Storable, O: world.PluginServices, P: world.WorldPlugin<S, O>>(
-    p: P,
-    name: str,
-    mut b: std.Box<S>,
-    delta: [f32; 3],
-) -> Result<(), str> {
-    let sl = b.view_of_mut()
-    match try world.WorldPlugin.shift_frame(p, mut sl[0u64], delta) {
-        .Ok(()) => .Ok(())
-        .Err(e) => .Err("shift ${name}: ${e}")
-    }
-}
-
-@inline(never)
-priv fn clone_box_state<T: std.Clone + std.Storable>(o: Option<std.Box<T>>) -> Option<std.Box<T>> {
-    match o {
-        .Some(b) => .Some(std.Box.new(b.get()))
-        .None => .None
-    }
-}
-
-@inline(never)
-priv fn clone_veg_state(o: Option<std.Box<pe_vegetation.SimState>>) -> Option<std.Box<pe_vegetation.SimState>> {
-    match o { .Some(b) => .Some(std.Box.new(b.view_of()[0u64].clone_state())), .None => .None }
-}
-
-@inline(never)
-priv fn clone_vfx_state(o: Option<std.Box<pe_vfx.SimState>>) -> Option<std.Box<pe_vfx.SimState>> {
-    match o { .Some(b) => .Some(std.Box.new(b.view_of()[0u64].duplicate())), .None => .None }
-}
-
-@inline(never)
-priv fn clone_veh_state(o: Option<std.Box<pe_vehicles.SimState>>) -> Option<std.Box<pe_vehicles.SimState>> {
-    match o { .Some(b) => .Some(std.Box.new(b.view_of()[0u64].duplicate())), .None => .None }
-}
-
-@inline(never)
-priv fn clone_cloth_state(o: Option<std.Box<pe_cloth.SimState>>) -> Option<std.Box<pe_cloth.SimState>> {
-    match o { .Some(b) => .Some(std.Box.new(b.view_of()[0u64].duplicate())), .None => .None }
-}
-
-@inline(never)
-priv fn clone_npc_state(o: Option<std.Box<pe_npc.SimState>>) -> Option<std.Box<pe_npc.SimState>> {
-    match o {
-        .Some(b) => match world.PluginServices.without_tables(b.view_of()[0u64]) {
-            .Some(c) => { c.tables = b.view_of()[0u64].tables.clone_tables(); .Some(std.Box.new(move c)) }
-            .None => .None
-        }
-        .None => .None
-    }
-}
-
-@inline(never)
-priv fn clone_crowds_state(o: Option<std.Box<pe_crowds.SimState>>) -> Option<std.Box<pe_crowds.SimState>> {
-    match o {
-        .Some(b) => match world.PluginServices.without_tables(b.view_of()[0u64]) {
-            .Some(c) => { c.tables = b.view_of()[0u64].tables.clone_tables(); .Some(std.Box.new(move c)) }
-            .None => .None
-        }
-        .None => .None
-    }
-}
-
-@inline(never)
-priv fn clone_anim_state(o: Option<std.Box<pe_animation.SimState>>) -> Option<std.Box<pe_animation.SimState>> {
-    match o { .Some(b) => .Some(std.Box.new(b.view_of()[0u64].duplicate())), .None => .None }
-}
-
-@inline(never)
-priv fn clone_audio_state(o: Option<std.Box<pe_audio.SimState>>) -> Option<std.Box<pe_audio.SimState>> {
-    match o { .Some(b) => .Some(std.Box.new(b.view_of()[0u64].duplicate())), .None => .None }
-}
-
-@inline(never)
-priv fn clone_ui_state(o: Option<std.Box<pe_ui.SimState>>) -> Option<std.Box<pe_ui.SimState>> {
-    match o { .Some(b) => .Some(std.Box.new(b.view_of()[0u64].duplicate())), .None => .None }
-}
-
-@inline(never)
-priv fn without_tables_box<T: world.PluginServices + std.Storable>(o: Option<std.Box<T>>) -> Option<std.Box<T>> {
-    match o {
-        .Some(b) => match world.PluginServices.without_tables(b.view_of()[0u64]) {
-            .Some(c) => .Some(std.Box.new(move c))
-            .None => .None
-        }
-        .None => .None
-    }
-}
-
-@inline(never)
-priv fn without_tables_or_clone_box<T: world.PluginServices + std.Clone + std.Storable>(o: Option<std.Box<T>>) -> Option<std.Box<T>> {
-    match o {
-        .Some(b) => match world.PluginServices.without_tables(b.view_of()[0u64]) {
-            .Some(c) => .Some(std.Box.new(move c))
-            .None => .Some(std.Box.new(b.get()))
-        }
-        .None => .None
-    }
-}
-
-@inline(never)
-priv fn hand_tables_box<T: world.PluginServices + std.Storable>(mut dst: Option<std.Box<T>>, mut src: Option<std.Box<T>>) {
-    if std.mem.take(mut dst) is .Some(a) {
-        if std.mem.take(mut src) is .Some(b) {
-            let as_ = a.view_of_mut()
-            let bs_ = b.view_of_mut()
-            world.PluginServices.take_tables(mut as_[0u64], mut bs_[0u64])
-            src = .Some(move b)
-        }
-        dst = .Some(move a)
-    }
-}
-
-priv fn duplicate_slots(st: WebPluginSlots) -> WebPluginSlots {
-    WebPluginSlots {
-        ocean: clone_box_state(st.ocean)
-        destruction: clone_box_state(st.destruction)
-        atmosphere: clone_box_state(st.atmosphere)
-        vegetation: clone_veg_state(st.vegetation)
-        fluids: clone_box_state(st.fluids)
-        vfx: clone_vfx_state(st.vfx)
-        vehicles: clone_veh_state(st.vehicles)
-        cloth: clone_cloth_state(st.cloth)
-        navigation: clone_box_state(st.navigation)
-        npc: clone_npc_state(st.npc)
-        crowds: clone_crowds_state(st.crowds)
-        animation: clone_anim_state(st.animation)
-        audio: clone_audio_state(st.audio)
-        ui: clone_ui_state(st.ui)
-    }
-}
-
-priv fn copy_slots_without_tables(st: WebPluginSlots) -> WebPluginSlots {
-    WebPluginSlots {
-        ocean: without_tables_or_clone_box(st.ocean)
-        destruction: without_tables_or_clone_box(st.destruction)
-        atmosphere: without_tables_or_clone_box(st.atmosphere)
-        vegetation: without_tables_box(st.vegetation)
-        fluids: without_tables_or_clone_box(st.fluids)
-        vfx: without_tables_box(st.vfx)
-        vehicles: without_tables_box(st.vehicles)
-        cloth: without_tables_box(st.cloth)
-        navigation: without_tables_or_clone_box(st.navigation)
-        npc: without_tables_box(st.npc)
-        crowds: without_tables_box(st.crowds)
-        animation: without_tables_box(st.animation)
-        audio: without_tables_box(st.audio)
-        ui: without_tables_box(st.ui)
-    }
-}
-
 impl world.PluginServices for WebPluginSet {
     fn has_water(s: WebPluginSet) -> bool {
         if s.slots.is_empty() { return false }
         for i in 0u64..s.order.len() {
             if s.order[i] == 0u64 {
-                if s.slots[0u64].ocean is .Some(b) && world.PluginServices.has_water(b.view_of()[0u64]) { return true }
+                if s.slots[0u64].ocean is .Some(b) && world.PluginServices.has_water(b.view()) { return true }
             }
         }
         false
@@ -342,8 +130,8 @@ impl world.PluginServices for WebPluginSet {
         if s.slots.is_empty() { return .None }
         for i in 0u64..s.order.len() {
             if s.order[i] == 0u64 {
-                if s.slots[0u64].ocean is .Some(b) && world.PluginServices.has_water(b.view_of()[0u64]) {
-                    return world.PluginServices.water(b.view_of()[0u64], point, seconds)
+                if s.slots[0u64].ocean is .Some(b) && world.PluginServices.has_water(b.view()) {
+                    return world.PluginServices.water(b.view(), point, seconds)
                 }
             }
         }
@@ -352,21 +140,21 @@ impl world.PluginServices for WebPluginSet {
 
     fn water_rest_height(s: WebPluginSet, x: f32, z: f32) -> Option<f32> {
         if !s.slots.is_empty() && s.slots[0u64].ocean is .Some(st) {
-            return world.PluginServices.water_rest_height(st.view_of()[0u64], x, z)
+            return world.PluginServices.water_rest_height(st.view(), x, z)
         }
         .None
     }
 
     fn water_bank(s: WebPluginSet, x: f32, z: f32) -> f32 {
         if !s.slots.is_empty() && s.slots[0u64].ocean is .Some(st) {
-            return world.PluginServices.water_bank(st.view_of()[0u64], x, z)
+            return world.PluginServices.water_bank(st.view(), x, z)
         }
         1000.0f32
     }
 
     fn water_sand_fraction(s: WebPluginSet, x: f32, z: f32, height: f32, noise: f32) -> f32 {
         if !s.slots.is_empty() && s.slots[0u64].ocean is .Some(st) {
-            return world.PluginServices.water_sand_fraction(st.view_of()[0u64], x, z, height, noise)
+            return world.PluginServices.water_sand_fraction(st.view(), x, z, height, noise)
         }
         0.0f32
     }
@@ -375,8 +163,8 @@ impl world.PluginServices for WebPluginSet {
         if s.slots.is_empty() { return Vec.new<u8>() }
         for i in 0u64..s.order.len() {
             if s.order[i] == 0u64 {
-                if s.slots[0u64].ocean is .Some(b) && world.PluginServices.has_water(b.view_of()[0u64]) {
-                    return world.PluginServices.water_records(b.view_of()[0u64])
+                if s.slots[0u64].ocean is .Some(b) && world.PluginServices.has_water(b.view()) {
+                    return world.PluginServices.water_records(b.view())
                 }
             }
         }
@@ -387,8 +175,8 @@ impl world.PluginServices for WebPluginSet {
         if s.slots.is_empty() { return Vec.new<str>() }
         for i in 0u64..s.order.len() {
             if s.order[i] == 0u64 {
-                if s.slots[0u64].ocean is .Some(b) && world.PluginServices.has_water(b.view_of()[0u64]) {
-                    return world.PluginServices.water_decks(b.view_of()[0u64])
+                if s.slots[0u64].ocean is .Some(b) && world.PluginServices.has_water(b.view()) {
+                    return world.PluginServices.water_decks(b.view())
                 }
             }
         }
@@ -405,8 +193,8 @@ impl world.PluginServices for WebPluginSet {
         if s.slots.is_empty() { return .None }
         for i in 0u64..s.order.len() {
             if s.order[i] == 0u64 {
-                if s.slots[0u64].ocean is .Some(b) && world.PluginServices.has_water(b.view_of()[0u64]) {
-                    return world.PluginServices.water_for_body(b.view_of()[0u64], point, seconds, body, places)
+                if s.slots[0u64].ocean is .Some(b) && world.PluginServices.has_water(b.view()) {
+                    return world.PluginServices.water_for_body(b.view(), point, seconds, body, places)
                 }
             }
         }
@@ -422,8 +210,8 @@ impl world.PluginServices for WebPluginSet {
         if s.slots.is_empty() { return false }
         for i in 0u64..s.order.len() {
             if s.order[i] == 0u64 {
-                if s.slots[0u64].ocean is .Some(b) && world.PluginServices.has_water(b.view_of()[0u64]) {
-                    return world.PluginServices.water_is_clipped(b.view_of()[0u64], point, body, places)
+                if s.slots[0u64].ocean is .Some(b) && world.PluginServices.has_water(b.view()) {
+                    return world.PluginServices.water_is_clipped(b.view(), point, body, places)
                 }
             }
         }
@@ -439,8 +227,8 @@ impl world.PluginServices for WebPluginSet {
         if s.slots.is_empty() { return .None }
         for i in 0u64..s.order.len() {
             if s.order[i] == 0u64 {
-                if s.slots[0u64].ocean is .Some(b) && world.PluginServices.has_water(b.view_of()[0u64]) {
-                    return world.PluginServices.waterfall(b.view_of()[0u64], point, body, places)
+                if s.slots[0u64].ocean is .Some(b) && world.PluginServices.has_water(b.view()) {
+                    return world.PluginServices.waterfall(b.view(), point, body, places)
                 }
             }
         }
@@ -452,7 +240,7 @@ impl world.PluginServices for WebPluginSet {
         for i in 0u64..s.order.len() {
             if s.order[i] == 2u64 {
                 if s.slots[0u64].atmosphere is .Some(b) {
-                    if world.PluginServices.air(b.view_of()[0u64], point, seconds) is .Some(sample) {
+                    if world.PluginServices.air(b.view(), point, seconds) is .Some(sample) {
                         return .Some(sample)
                     }
                 }
@@ -466,7 +254,7 @@ impl world.PluginServices for WebPluginSet {
         for i in 0u64..s.order.len() {
             if s.order[i] == 11u64 {
                 if s.slots[0u64].animation is .Some(b) {
-                    if world.PluginServices.joint(b.view_of()[0u64], entity, joint_idx) is .Some(m) {
+                    if world.PluginServices.joint(b.view(), entity, joint_idx) is .Some(m) {
                         return .Some(m)
                     }
                 }
@@ -477,7 +265,7 @@ impl world.PluginServices for WebPluginSet {
 
     fn current_walk(s: WebPluginSet) -> Option<world.WalkView> {
         if !s.slots.is_empty() && world.plugin_view(s.slots[0u64].navigation) is .Some(state) {
-            return world.PluginServices.current_walk(state.view_of()[0u64])
+            return world.PluginServices.current_walk(state)
         }
         .None
     }
@@ -487,7 +275,7 @@ impl world.PluginServices for WebPluginSet {
         for i in 0u64..s.order.len() {
             if s.order[i] == 8u64 {
                 if s.slots[0u64].navigation is .Some(b) {
-                    if world.PluginServices.walkable(b.view_of()[0u64], point) is .Some(w) {
+                    if world.PluginServices.walkable(b.view(), point) is .Some(w) {
                         return .Some(w)
                     }
                 }
@@ -501,7 +289,7 @@ impl world.PluginServices for WebPluginSet {
         for i in 0u64..s.order.len() {
             if s.order[i] == 8u64 {
                 if s.slots[0u64].navigation is .Some(b) {
-                    if world.PluginServices.floor(b.view_of()[0u64], from, to) is .Some(y) {
+                    if world.PluginServices.floor(b.view(), from, to) is .Some(y) {
                         return .Some(y)
                     }
                 }
@@ -514,9 +302,9 @@ impl world.PluginServices for WebPluginSet {
         if s.slots.is_empty() { return }
         for i in 0u64..s.order.len() {
             match s.order[i] {
-                2u64 => { if s.slots[0u64].atmosphere is .Some(b) { world.PluginServices.collect_lights(b.view_of()[0u64], mut out) } }
-                4u64 => { if s.slots[0u64].fluids is .Some(b) { world.PluginServices.collect_lights(b.view_of()[0u64], mut out) } }
-                5u64 => { if s.slots[0u64].vfx is .Some(b) { world.PluginServices.collect_lights(b.view_of()[0u64], mut out) } }
+                2u64 => { if s.slots[0u64].atmosphere is .Some(b) { world.PluginServices.collect_lights(b.view(), mut out) } }
+                4u64 => { if s.slots[0u64].fluids is .Some(b) { world.PluginServices.collect_lights(b.view(), mut out) } }
+                5u64 => { if s.slots[0u64].vfx is .Some(b) { world.PluginServices.collect_lights(b.view(), mut out) } }
                 _ => {}
             }
         }
@@ -527,7 +315,7 @@ impl world.PluginServices for WebPluginSet {
         for i in 0u64..s.order.len() {
             if s.order[i] == 1u64 {
                 if s.slots[0u64].destruction is .Some(b) {
-                    if world.PluginServices.pieces_version(b.view_of()[0u64], entity, alpha) is .Some(v) {
+                    if world.PluginServices.pieces_version(b.view(), entity, alpha) is .Some(v) {
                         return .Some(v)
                     }
                 }
@@ -541,7 +329,7 @@ impl world.PluginServices for WebPluginSet {
         for i in 0u64..s.order.len() {
             if s.order[i] == 1u64 {
                 if s.slots[0u64].destruction is .Some(b) {
-                    if world.PluginServices.pieces_into(b.view_of()[0u64], entity, alpha, mut out) {
+                    if world.PluginServices.pieces_into(b.view(), entity, alpha, mut out) {
                         return true
                     }
                 }
@@ -554,7 +342,7 @@ impl world.PluginServices for WebPluginSet {
         if !s.slots.is_empty() {
             for i in 0u64..s.order.len() {
                 if s.order[i] == 8u64 {
-                    if s.slots[0u64].navigation is .Some(b) && world.PluginServices.has_profile(b.view_of()[0u64], profile) {
+                    if s.slots[0u64].navigation is .Some(b) && world.PluginServices.has_profile(b.view(), profile) {
                         return true
                     }
                 }
@@ -633,11 +421,6 @@ impl pe_plugin.WaterField for WebPluginSet {
 }
 
 impl world.PluginSet for WebPluginSet {
-    fn tracks_actor_writes(_s: WebPluginSet) -> bool { true }
-    fn tracks_body_writes(_s: WebPluginSet) -> bool { true }
-    fn tracks_material_writes(_s: WebPluginSet) -> bool { true }
-    fn tracks_mesh_trees(_s: WebPluginSet) -> bool { true }
-    fn retains_fixed_walk(_s: WebPluginSet) -> bool { true }
     fn start(
         like: WebPluginSet,
         project: world.Project,
@@ -677,20 +460,20 @@ impl world.PluginSet for WebPluginSet {
             s.slots.push(WebPluginSlots.empty())
             for i in 0u64..s.order.len() {
                 match s.order[i] {
-                    0u64  => { s.slots[0u64].ocean = start_plugin_box<pe_ocean.SimState, WebPluginSet, pe_ocean.Sim<WebPluginSet>>(pe_ocean.Sim {}, project, seed, terrain, mut issues) }
-                    1u64  => { s.slots[0u64].destruction = start_plugin_box<pe_destruction.SimState, WebPluginSet, pe_destruction.Sim<WebPluginSet>>(pe_destruction.Sim {}, project, seed, terrain, mut issues) }
-                    2u64  => { s.slots[0u64].atmosphere = start_plugin_box<pe_atmosphere.SimState, WebPluginSet, pe_atmosphere.Sim<WebPluginSet>>(pe_atmosphere.Sim {}, project, seed, terrain, mut issues) }
-                    3u64  => { s.slots[0u64].vegetation = start_plugin_box<pe_vegetation.SimState, WebPluginSet, pe_vegetation.Sim<WebPluginSet>>(pe_vegetation.Sim {}, project, seed, terrain, mut issues) }
-                    4u64  => { s.slots[0u64].fluids = start_plugin_box<pe_fluids.SimState, WebPluginSet, pe_fluids.Sim<WebPluginSet>>(pe_fluids.Sim {}, project, seed, terrain, mut issues) }
-                    5u64  => { s.slots[0u64].vfx = start_plugin_box<pe_vfx.SimState, WebPluginSet, pe_vfx.Sim<WebPluginSet>>(pe_vfx.Sim {}, project, seed, terrain, mut issues) }
-                    6u64  => { s.slots[0u64].vehicles = start_plugin_box<pe_vehicles.SimState, WebPluginSet, pe_vehicles.Sim<WebPluginSet>>(pe_vehicles.Sim {}, project, seed, terrain, mut issues) }
-                    7u64  => { s.slots[0u64].cloth = start_plugin_box<pe_cloth.SimState, WebPluginSet, pe_cloth.Sim<WebPluginSet>>(pe_cloth.Sim {}, project, seed, terrain, mut issues) }
-                    8u64  => { s.slots[0u64].navigation = match pe_navigation.start_on<WebPluginSet>(project, seed, terrain, physics, mut issues) { .Some(n) => .Some(std.Box.new(move n)), .None => .None } }
-                    9u64  => { s.slots[0u64].npc = start_plugin_box<pe_npc.SimState, WebPluginSet, pe_npc.Sim<WebPluginSet>>(pe_npc.Sim {}, project, seed, terrain, mut issues) }
-                    10u64 => { s.slots[0u64].crowds = start_plugin_box<pe_crowds.SimState, WebPluginSet, pe_crowds.Sim<WebPluginSet>>(pe_crowds.Sim {}, project, seed, terrain, mut issues) }
-                    11u64 => { s.slots[0u64].animation = start_plugin_box<pe_animation.SimState, WebPluginSet, pe_animation.Sim<WebPluginSet>>(pe_animation.Sim {}, project, seed, terrain, mut issues) }
-                    12u64 => { s.slots[0u64].audio = start_plugin_box<pe_audio.SimState, WebPluginSet, pe_audio.Sim<WebPluginSet>>(pe_audio.Sim {}, project, seed, terrain, mut issues) }
-                    13u64 => { s.slots[0u64].ui = start_plugin_box<pe_ui.SimState, WebPluginSet, pe_ui.Sim<WebPluginSet>>(pe_ui.Sim {}, project, seed, terrain, mut issues) }
+                    0u64  => { s.slots[0u64].ocean = world.start_shared<pe_ocean.SimState, WebPluginSet, pe_ocean.Sim<WebPluginSet>>(pe_ocean.Sim {}, project, seed, terrain, mut issues) }
+                    1u64  => { s.slots[0u64].destruction = world.start_shared<pe_destruction.SimState, WebPluginSet, pe_destruction.Sim<WebPluginSet>>(pe_destruction.Sim {}, project, seed, terrain, mut issues) }
+                    2u64  => { s.slots[0u64].atmosphere = world.start_shared<pe_atmosphere.SimState, WebPluginSet, pe_atmosphere.Sim<WebPluginSet>>(pe_atmosphere.Sim {}, project, seed, terrain, mut issues) }
+                    3u64  => { s.slots[0u64].vegetation = world.start_shared<pe_vegetation.SimState, WebPluginSet, pe_vegetation.Sim<WebPluginSet>>(pe_vegetation.Sim {}, project, seed, terrain, mut issues) }
+                    4u64  => { s.slots[0u64].fluids = world.start_shared<pe_fluids.SimState, WebPluginSet, pe_fluids.Sim<WebPluginSet>>(pe_fluids.Sim {}, project, seed, terrain, mut issues) }
+                    5u64  => { s.slots[0u64].vfx = world.start_shared<pe_vfx.SimState, WebPluginSet, pe_vfx.Sim<WebPluginSet>>(pe_vfx.Sim {}, project, seed, terrain, mut issues) }
+                    6u64  => { s.slots[0u64].vehicles = world.start_shared<pe_vehicles.SimState, WebPluginSet, pe_vehicles.Sim<WebPluginSet>>(pe_vehicles.Sim {}, project, seed, terrain, mut issues) }
+                    7u64  => { s.slots[0u64].cloth = world.start_shared<pe_cloth.SimState, WebPluginSet, pe_cloth.Sim<WebPluginSet>>(pe_cloth.Sim {}, project, seed, terrain, mut issues) }
+                    8u64  => { s.slots[0u64].navigation = world.share_plugin(pe_navigation.start_on<WebPluginSet>(project, seed, terrain, physics, mut issues)) }
+                    9u64  => { s.slots[0u64].npc = world.start_shared<pe_npc.SimState, WebPluginSet, pe_npc.Sim<WebPluginSet>>(pe_npc.Sim {}, project, seed, terrain, mut issues) }
+                    10u64 => { s.slots[0u64].crowds = world.start_shared<pe_crowds.SimState, WebPluginSet, pe_crowds.Sim<WebPluginSet>>(pe_crowds.Sim {}, project, seed, terrain, mut issues) }
+                    11u64 => { s.slots[0u64].animation = world.start_shared<pe_animation.SimState, WebPluginSet, pe_animation.Sim<WebPluginSet>>(pe_animation.Sim {}, project, seed, terrain, mut issues) }
+                    12u64 => { s.slots[0u64].audio = world.start_shared<pe_audio.SimState, WebPluginSet, pe_audio.Sim<WebPluginSet>>(pe_audio.Sim {}, project, seed, terrain, mut issues) }
+                    13u64 => { s.slots[0u64].ui = world.start_shared<pe_ui.SimState, WebPluginSet, pe_ui.Sim<WebPluginSet>>(pe_ui.Sim {}, project, seed, terrain, mut issues) }
                     _ => {}
                 }
             }
@@ -699,85 +482,17 @@ impl world.PluginSet for WebPluginSet {
     }
 
     fn duplicate(s: WebPluginSet) -> WebPluginSet {
-        let out_slots = Vec.new<WebPluginSlots>()
-        if !s.slots.is_empty() {
-            out_slots.push(duplicate_slots(s.slots[0u64]))
-        }
-        WebPluginSet {
-            order: s.order.clone()
-            slots: move out_slots
-            walk: world.WalkGround.none()
-        }
-    }
-
-    fn begin_shadow_tables(mut s: WebPluginSet) {
-        if s.slots.is_empty() { return }
-        if std.mem.take(mut s.slots[0u64].navigation) is .Some(nav) {
-            let rows = nav.view_of_mut()
-            rows[0u64].begin_shadow_step()
-            s.slots[0u64].navigation = .Some(move nav)
-        }
-    }
-
-    fn copy_for_next(s: WebPluginSet) -> WebPluginSet {
-        if !s.slots.is_empty() && s.slots[0u64].navigation is .Some(nav) && nav.view_of()[0u64].unchanged_keeper() is .Some(expected) {
-            let light = world.PluginSet.copy_without_tables(s)
-            light.pending_keeper = .Some(move expected)
-            return move light
-        }
-        world.PluginSet.copy_for_checkpoint(s)
-    }
-
-    fn shadow_tables_fit(s: WebPluginSet, owner: WebPluginSet) -> bool {
-        let .Some(expected) = s.pending_keeper else { return true }
-        expected.matches(world.PluginServices.current_walk(owner))
-    }
-
-    fn copy_for_checkpoint(s: WebPluginSet) -> WebPluginSet {
-        let kept = world.PluginSet.copy_without_tables(s)
-        if !s.slots.is_empty() { kept.slots[0u64].navigation = clone_box_state(s.slots[0u64].navigation) }
-        move kept
+        WebPluginSet { order: s.order.clone(), slots: s.slots.clone(), walk: world.WalkGround.none() }
     }
 
     fn placeholder(_s: WebPluginSet) -> WebPluginSet { WebPluginSet.new() }
-
-    fn copy_without_tables(s: WebPluginSet) -> WebPluginSet {
-        let out_slots = Vec.new<WebPluginSlots>()
-        if !s.slots.is_empty() {
-            out_slots.push(copy_slots_without_tables(s.slots[0u64]))
-        }
-        WebPluginSet {
-            order: s.order.clone()
-            slots: move out_slots
-            walk: world.WalkGround.none()
-        }
-    }
-
-    fn move_tables(mut s: WebPluginSet, mut from: WebPluginSet) {
-        s.pending_keeper = .None
-        if s.slots.is_empty() || from.slots.is_empty() { return }
-        hand_tables_box(mut s.slots[0u64].ocean, mut from.slots[0u64].ocean)
-        hand_tables_box(mut s.slots[0u64].destruction, mut from.slots[0u64].destruction)
-        hand_tables_box(mut s.slots[0u64].atmosphere, mut from.slots[0u64].atmosphere)
-        hand_tables_box(mut s.slots[0u64].vegetation, mut from.slots[0u64].vegetation)
-        hand_tables_box(mut s.slots[0u64].fluids, mut from.slots[0u64].fluids)
-        hand_tables_box(mut s.slots[0u64].vfx, mut from.slots[0u64].vfx)
-        hand_tables_box(mut s.slots[0u64].vehicles, mut from.slots[0u64].vehicles)
-        hand_tables_box(mut s.slots[0u64].cloth, mut from.slots[0u64].cloth)
-        hand_tables_box(mut s.slots[0u64].navigation, mut from.slots[0u64].navigation)
-        hand_tables_box(mut s.slots[0u64].npc, mut from.slots[0u64].npc)
-        hand_tables_box(mut s.slots[0u64].crowds, mut from.slots[0u64].crowds)
-        hand_tables_box(mut s.slots[0u64].animation, mut from.slots[0u64].animation)
-        hand_tables_box(mut s.slots[0u64].audio, mut from.slots[0u64].audio)
-        hand_tables_box(mut s.slots[0u64].ui, mut from.slots[0u64].ui)
-    }
 
     fn require_npc_plan(_s: WebPluginSet) -> bool { true }
 
     fn sense_npc(mut s: WebPluginSet, at: world.PluginTick, a: world.Arcade) -> Result<str, str> {
         if s.slots.is_empty() { return .Ok("") }
         let .Some(own) = std.mem.take(mut s.slots[0u64].npc) else { return .Ok("") }
-        let rows = own.view_of_mut()
+        let rows = own.edit()
         let result = pe_npc.sense_frame(mut rows[0u64], at, a, s)
         s.slots[0u64].npc = .Some(move own)
         result
@@ -785,7 +500,7 @@ impl world.PluginSet for WebPluginSet {
 
     fn scene_spots(s: WebPluginSet, query: std.json.Value, at: world.PluginTick, a: world.Arcade, actors: [world.ScriptActor]) -> Result<str, str> {
         if !s.slots.is_empty() && s.slots[0u64].npc is .Some(state) {
-            return pe_npc.scene_spots(s, state.view_of()[0u64].tables, state.view_of()[0u64].storage, query, at, a, actors)
+            return pe_npc.scene_spots(s, state.view().tables.view(), state.view().storage, query, at, a, actors)
         }
         pe_npc.scene_spots(s, pe_npc.NpcWorldTables.empty(), .None, query, at, a, actors)
     }
@@ -793,7 +508,7 @@ impl world.PluginSet for WebPluginSet {
     fn scene_route(mut s: WebPluginSet, method: str, query: std.json.Value, at: world.PluginTick, mut a: world.Arcade) -> Result<str, str> {
         if s.slots.is_empty() { return .Err("route queries need play.navigation") }
         let .Some(own) = std.mem.take(mut s.slots[0u64].navigation) else { return .Err("route queries need play.navigation") }
-        let rows = own.view_of_mut()
+        let rows = own.edit()
         let result = pe_navigation.linked_route(mut rows[0u64], method, query, at, s, mut a)
         s.slots[0u64].navigation = .Some(move own)
         result
@@ -816,7 +531,7 @@ impl world.PluginSet for WebPluginSet {
 
     fn opening_walk(s: WebPluginSet, project: world.Project, terrain: world.Terrain, water_y: f32, physics: world.Physics) -> Result<world.WalkGround, str> {
         if !s.slots.is_empty() && s.slots[0u64].navigation is .Some(n) {
-            if n.view_of()[0u64].opening_mesh(project, terrain, water_y, physics) is .Some(walk) { return .Ok(move walk) }
+            if n.view().opening_mesh(project, terrain, water_y, physics) is .Some(walk) { return .Ok(move walk) }
         }
         world.WalkGround.of_level(project, terrain, water_y, physics, s)
     }
@@ -869,20 +584,20 @@ impl world.PluginSet for WebPluginSet {
         if s.slots.is_empty() { return .Ok(()) }
         for i in 0u64..s.order.len() {
             match s.order[i] {
-                0u64  => { if std.mem.take(mut s.slots[0u64].ocean) is .Some(b) { let p: pe_ocean.Sim<WebPluginSet> = pe_ocean.Sim {}; let r = run_plugin_box(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].ocean = .Some(move b); r? } }
-                1u64  => { if std.mem.take(mut s.slots[0u64].destruction) is .Some(b) { let p: pe_destruction.Sim<WebPluginSet> = pe_destruction.Sim {}; let r = run_plugin_box(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].destruction = .Some(move b); r? } }
-                2u64  => { if std.mem.take(mut s.slots[0u64].atmosphere) is .Some(b) { let p: pe_atmosphere.Sim<WebPluginSet> = pe_atmosphere.Sim {}; let r = run_plugin_box(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].atmosphere = .Some(move b); r? } }
-                3u64  => { if std.mem.take(mut s.slots[0u64].vegetation) is .Some(b) { let p: pe_vegetation.Sim<WebPluginSet> = pe_vegetation.Sim {}; let r = run_plugin_box(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].vegetation = .Some(move b); r? } }
-                4u64  => { if std.mem.take(mut s.slots[0u64].fluids) is .Some(b) { let p: pe_fluids.Sim<WebPluginSet> = pe_fluids.Sim {}; let r = run_plugin_box(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].fluids = .Some(move b); r? } }
-                5u64  => { if std.mem.take(mut s.slots[0u64].vfx) is .Some(b) { let p: pe_vfx.Sim<WebPluginSet> = pe_vfx.Sim {}; let r = run_plugin_box(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].vfx = .Some(move b); r? } }
-                6u64  => { if std.mem.take(mut s.slots[0u64].vehicles) is .Some(b) { let p: pe_vehicles.Sim<WebPluginSet> = pe_vehicles.Sim {}; let r = run_plugin_box(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].vehicles = .Some(move b); r? } }
-                7u64  => { if std.mem.take(mut s.slots[0u64].cloth) is .Some(b) { let p: pe_cloth.Sim<WebPluginSet> = pe_cloth.Sim {}; let r = run_plugin_box(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].cloth = .Some(move b); r? } }
-                8u64  => { if std.mem.take(mut s.slots[0u64].navigation) is .Some(b) { let p: pe_navigation.Sim<WebPluginSet> = pe_navigation.Sim {}; let r = run_plugin_box(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].navigation = .Some(move b); r? } }
-                9u64  => { if std.mem.take(mut s.slots[0u64].npc) is .Some(b) { let p: pe_npc.Sim<WebPluginSet> = pe_npc.Sim {}; let r = run_plugin_box(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].npc = .Some(move b); r? } }
-                10u64 => { if std.mem.take(mut s.slots[0u64].crowds) is .Some(b) { let p: pe_crowds.Sim<WebPluginSet> = pe_crowds.Sim {}; let r = run_plugin_box(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].crowds = .Some(move b); r? } }
-                11u64 => { if std.mem.take(mut s.slots[0u64].animation) is .Some(b) { let p: pe_animation.Sim<WebPluginSet> = pe_animation.Sim {}; let r = run_plugin_box(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].animation = .Some(move b); r? } }
-                12u64 => { if std.mem.take(mut s.slots[0u64].audio) is .Some(b) { let p: pe_audio.Sim<WebPluginSet> = pe_audio.Sim {}; let r = run_plugin_box(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].audio = .Some(move b); r? } }
-                13u64 => { if std.mem.take(mut s.slots[0u64].ui) is .Some(b) { let p: pe_ui.Sim<WebPluginSet> = pe_ui.Sim {}; let r = run_plugin_box(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].ui = .Some(move b); r? } }
+                0u64  => { if std.mem.take(mut s.slots[0u64].ocean) is .Some(b) { let p: pe_ocean.Sim<WebPluginSet> = pe_ocean.Sim {}; let r = world.run_shared(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].ocean = .Some(move b); r? } }
+                1u64  => { if std.mem.take(mut s.slots[0u64].destruction) is .Some(b) { let p: pe_destruction.Sim<WebPluginSet> = pe_destruction.Sim {}; let r = world.run_shared(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].destruction = .Some(move b); r? } }
+                2u64  => { if std.mem.take(mut s.slots[0u64].atmosphere) is .Some(b) { let p: pe_atmosphere.Sim<WebPluginSet> = pe_atmosphere.Sim {}; let r = world.run_shared(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].atmosphere = .Some(move b); r? } }
+                3u64  => { if std.mem.take(mut s.slots[0u64].vegetation) is .Some(b) { let p: pe_vegetation.Sim<WebPluginSet> = pe_vegetation.Sim {}; let r = world.run_shared(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].vegetation = .Some(move b); r? } }
+                4u64  => { if std.mem.take(mut s.slots[0u64].fluids) is .Some(b) { let p: pe_fluids.Sim<WebPluginSet> = pe_fluids.Sim {}; let r = world.run_shared(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].fluids = .Some(move b); r? } }
+                5u64  => { if std.mem.take(mut s.slots[0u64].vfx) is .Some(b) { let p: pe_vfx.Sim<WebPluginSet> = pe_vfx.Sim {}; let r = world.run_shared(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].vfx = .Some(move b); r? } }
+                6u64  => { if std.mem.take(mut s.slots[0u64].vehicles) is .Some(b) { let p: pe_vehicles.Sim<WebPluginSet> = pe_vehicles.Sim {}; let r = world.run_shared(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].vehicles = .Some(move b); r? } }
+                7u64  => { if std.mem.take(mut s.slots[0u64].cloth) is .Some(b) { let p: pe_cloth.Sim<WebPluginSet> = pe_cloth.Sim {}; let r = world.run_shared(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].cloth = .Some(move b); r? } }
+                8u64  => { if std.mem.take(mut s.slots[0u64].navigation) is .Some(b) { let p: pe_navigation.Sim<WebPluginSet> = pe_navigation.Sim {}; let r = world.run_shared(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].navigation = .Some(move b); r? } }
+                9u64  => { if std.mem.take(mut s.slots[0u64].npc) is .Some(b) { let p: pe_npc.Sim<WebPluginSet> = pe_npc.Sim {}; let r = world.run_shared(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].npc = .Some(move b); r? } }
+                10u64 => { if std.mem.take(mut s.slots[0u64].crowds) is .Some(b) { let p: pe_crowds.Sim<WebPluginSet> = pe_crowds.Sim {}; let r = world.run_shared(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].crowds = .Some(move b); r? } }
+                11u64 => { if std.mem.take(mut s.slots[0u64].animation) is .Some(b) { let p: pe_animation.Sim<WebPluginSet> = pe_animation.Sim {}; let r = world.run_shared(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].animation = .Some(move b); r? } }
+                12u64 => { if std.mem.take(mut s.slots[0u64].audio) is .Some(b) { let p: pe_audio.Sim<WebPluginSet> = pe_audio.Sim {}; let r = world.run_shared(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].audio = .Some(move b); r? } }
+                13u64 => { if std.mem.take(mut s.slots[0u64].ui) is .Some(b) { let p: pe_ui.Sim<WebPluginSet> = pe_ui.Sim {}; let r = world.run_shared(p, mut b, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].ui = .Some(move b); r? } }
                 _ => {}
             }
         }
@@ -898,20 +613,20 @@ impl world.PluginSet for WebPluginSet {
         if s.slots.is_empty() { return .Ok(()) }
         for i in 0u64..s.order.len() {
             match s.order[i] {
-                0u64  => { if std.mem.take(mut s.slots[0u64].ocean) is .Some(b) { let p: pe_ocean.Sim<WebPluginSet> = pe_ocean.Sim {}; let r = refresh_plugin_box(p, mut b, terrain, physics, poses, s); s.slots[0u64].ocean = .Some(move b); r? } }
-                1u64  => { if std.mem.take(mut s.slots[0u64].destruction) is .Some(b) { let p: pe_destruction.Sim<WebPluginSet> = pe_destruction.Sim {}; let r = refresh_plugin_box(p, mut b, terrain, physics, poses, s); s.slots[0u64].destruction = .Some(move b); r? } }
-                2u64  => { if std.mem.take(mut s.slots[0u64].atmosphere) is .Some(b) { let p: pe_atmosphere.Sim<WebPluginSet> = pe_atmosphere.Sim {}; let r = refresh_plugin_box(p, mut b, terrain, physics, poses, s); s.slots[0u64].atmosphere = .Some(move b); r? } }
-                3u64  => { if std.mem.take(mut s.slots[0u64].vegetation) is .Some(b) { let p: pe_vegetation.Sim<WebPluginSet> = pe_vegetation.Sim {}; let r = refresh_plugin_box(p, mut b, terrain, physics, poses, s); s.slots[0u64].vegetation = .Some(move b); r? } }
-                4u64  => { if std.mem.take(mut s.slots[0u64].fluids) is .Some(b) { let p: pe_fluids.Sim<WebPluginSet> = pe_fluids.Sim {}; let r = refresh_plugin_box(p, mut b, terrain, physics, poses, s); s.slots[0u64].fluids = .Some(move b); r? } }
-                5u64  => { if std.mem.take(mut s.slots[0u64].vfx) is .Some(b) { let p: pe_vfx.Sim<WebPluginSet> = pe_vfx.Sim {}; let r = refresh_plugin_box(p, mut b, terrain, physics, poses, s); s.slots[0u64].vfx = .Some(move b); r? } }
-                6u64  => { if std.mem.take(mut s.slots[0u64].vehicles) is .Some(b) { let p: pe_vehicles.Sim<WebPluginSet> = pe_vehicles.Sim {}; let r = refresh_plugin_box(p, mut b, terrain, physics, poses, s); s.slots[0u64].vehicles = .Some(move b); r? } }
-                7u64  => { if std.mem.take(mut s.slots[0u64].cloth) is .Some(b) { let p: pe_cloth.Sim<WebPluginSet> = pe_cloth.Sim {}; let r = refresh_plugin_box(p, mut b, terrain, physics, poses, s); s.slots[0u64].cloth = .Some(move b); r? } }
-                8u64  => { if std.mem.take(mut s.slots[0u64].navigation) is .Some(b) { let p: pe_navigation.Sim<WebPluginSet> = pe_navigation.Sim {}; let r = refresh_plugin_box(p, mut b, terrain, physics, poses, s); s.slots[0u64].navigation = .Some(move b); r? } }
-                9u64  => { if std.mem.take(mut s.slots[0u64].npc) is .Some(b) { let p: pe_npc.Sim<WebPluginSet> = pe_npc.Sim {}; let r = refresh_plugin_box(p, mut b, terrain, physics, poses, s); s.slots[0u64].npc = .Some(move b); r? } }
-                10u64 => { if std.mem.take(mut s.slots[0u64].crowds) is .Some(b) { let p: pe_crowds.Sim<WebPluginSet> = pe_crowds.Sim {}; let r = refresh_plugin_box(p, mut b, terrain, physics, poses, s); s.slots[0u64].crowds = .Some(move b); r? } }
-                11u64 => { if std.mem.take(mut s.slots[0u64].animation) is .Some(b) { let p: pe_animation.Sim<WebPluginSet> = pe_animation.Sim {}; let r = refresh_plugin_box(p, mut b, terrain, physics, poses, s); s.slots[0u64].animation = .Some(move b); r? } }
-                12u64 => { if std.mem.take(mut s.slots[0u64].audio) is .Some(b) { let p: pe_audio.Sim<WebPluginSet> = pe_audio.Sim {}; let r = refresh_plugin_box(p, mut b, terrain, physics, poses, s); s.slots[0u64].audio = .Some(move b); r? } }
-                13u64 => { if std.mem.take(mut s.slots[0u64].ui) is .Some(b) { let p: pe_ui.Sim<WebPluginSet> = pe_ui.Sim {}; let r = refresh_plugin_box(p, mut b, terrain, physics, poses, s); s.slots[0u64].ui = .Some(move b); r? } }
+                0u64  => { if std.mem.take(mut s.slots[0u64].ocean) is .Some(b) { let p: pe_ocean.Sim<WebPluginSet> = pe_ocean.Sim {}; let r = world.refresh_shared(p, mut b, terrain, physics, poses, s); s.slots[0u64].ocean = .Some(move b); r? } }
+                1u64  => { if std.mem.take(mut s.slots[0u64].destruction) is .Some(b) { let p: pe_destruction.Sim<WebPluginSet> = pe_destruction.Sim {}; let r = world.refresh_shared(p, mut b, terrain, physics, poses, s); s.slots[0u64].destruction = .Some(move b); r? } }
+                2u64  => { if std.mem.take(mut s.slots[0u64].atmosphere) is .Some(b) { let p: pe_atmosphere.Sim<WebPluginSet> = pe_atmosphere.Sim {}; let r = world.refresh_shared(p, mut b, terrain, physics, poses, s); s.slots[0u64].atmosphere = .Some(move b); r? } }
+                3u64  => { if std.mem.take(mut s.slots[0u64].vegetation) is .Some(b) { let p: pe_vegetation.Sim<WebPluginSet> = pe_vegetation.Sim {}; let r = world.refresh_shared(p, mut b, terrain, physics, poses, s); s.slots[0u64].vegetation = .Some(move b); r? } }
+                4u64  => { if std.mem.take(mut s.slots[0u64].fluids) is .Some(b) { let p: pe_fluids.Sim<WebPluginSet> = pe_fluids.Sim {}; let r = world.refresh_shared(p, mut b, terrain, physics, poses, s); s.slots[0u64].fluids = .Some(move b); r? } }
+                5u64  => { if std.mem.take(mut s.slots[0u64].vfx) is .Some(b) { let p: pe_vfx.Sim<WebPluginSet> = pe_vfx.Sim {}; let r = world.refresh_shared(p, mut b, terrain, physics, poses, s); s.slots[0u64].vfx = .Some(move b); r? } }
+                6u64  => { if std.mem.take(mut s.slots[0u64].vehicles) is .Some(b) { let p: pe_vehicles.Sim<WebPluginSet> = pe_vehicles.Sim {}; let r = world.refresh_shared(p, mut b, terrain, physics, poses, s); s.slots[0u64].vehicles = .Some(move b); r? } }
+                7u64  => { if std.mem.take(mut s.slots[0u64].cloth) is .Some(b) { let p: pe_cloth.Sim<WebPluginSet> = pe_cloth.Sim {}; let r = world.refresh_shared(p, mut b, terrain, physics, poses, s); s.slots[0u64].cloth = .Some(move b); r? } }
+                8u64  => { if std.mem.take(mut s.slots[0u64].navigation) is .Some(b) { let p: pe_navigation.Sim<WebPluginSet> = pe_navigation.Sim {}; let r = world.refresh_shared(p, mut b, terrain, physics, poses, s); s.slots[0u64].navigation = .Some(move b); r? } }
+                9u64  => { if std.mem.take(mut s.slots[0u64].npc) is .Some(b) { let p: pe_npc.Sim<WebPluginSet> = pe_npc.Sim {}; let r = world.refresh_shared(p, mut b, terrain, physics, poses, s); s.slots[0u64].npc = .Some(move b); r? } }
+                10u64 => { if std.mem.take(mut s.slots[0u64].crowds) is .Some(b) { let p: pe_crowds.Sim<WebPluginSet> = pe_crowds.Sim {}; let r = world.refresh_shared(p, mut b, terrain, physics, poses, s); s.slots[0u64].crowds = .Some(move b); r? } }
+                11u64 => { if std.mem.take(mut s.slots[0u64].animation) is .Some(b) { let p: pe_animation.Sim<WebPluginSet> = pe_animation.Sim {}; let r = world.refresh_shared(p, mut b, terrain, physics, poses, s); s.slots[0u64].animation = .Some(move b); r? } }
+                12u64 => { if std.mem.take(mut s.slots[0u64].audio) is .Some(b) { let p: pe_audio.Sim<WebPluginSet> = pe_audio.Sim {}; let r = world.refresh_shared(p, mut b, terrain, physics, poses, s); s.slots[0u64].audio = .Some(move b); r? } }
+                13u64 => { if std.mem.take(mut s.slots[0u64].ui) is .Some(b) { let p: pe_ui.Sim<WebPluginSet> = pe_ui.Sim {}; let r = world.refresh_shared(p, mut b, terrain, physics, poses, s); s.slots[0u64].ui = .Some(move b); r? } }
                 _ => {}
             }
         }
@@ -934,20 +649,20 @@ impl world.PluginSet for WebPluginSet {
     fn states(s: WebPluginSet) -> pe_plugin.PluginStateStore {
         let out = pe_plugin.PluginStateStore.new()
         if s.slots.is_empty() { return out }
-        if s.slots[0u64].ocean is .Some(b) { out.put_state("ocean", b.view_of()[0u64]) }
-        if s.slots[0u64].destruction is .Some(b) { out.put_state("destruction", b.view_of()[0u64]) }
-        if s.slots[0u64].atmosphere is .Some(b) { out.put_state("atmosphere", b.view_of()[0u64]) }
-        if s.slots[0u64].vegetation is .Some(b) { out.put_state("vegetation", b.view_of()[0u64]) }
-        if s.slots[0u64].fluids is .Some(b) { out.put_state("fluids", b.view_of()[0u64]) }
-        if s.slots[0u64].vfx is .Some(b) { out.put_state("vfx", b.view_of()[0u64]) }
-        if s.slots[0u64].vehicles is .Some(b) { out.put_state("vehicles", b.view_of()[0u64]) }
-        if s.slots[0u64].cloth is .Some(b) { out.put_state("cloth", b.view_of()[0u64]) }
-        if s.slots[0u64].navigation is .Some(b) { out.put_state("navigation", b.view_of()[0u64]) }
-        if s.slots[0u64].npc is .Some(b) { out.put_state("npc", b.view_of()[0u64]) }
-        if s.slots[0u64].crowds is .Some(b) { out.put_state("crowds", b.view_of()[0u64]) }
-        if s.slots[0u64].animation is .Some(b) { out.put_state("character-animation", b.view_of()[0u64]) }
-        if s.slots[0u64].audio is .Some(b) { out.put_state("audio", b.view_of()[0u64]) }
-        if s.slots[0u64].ui is .Some(b) { out.put_state("ui", b.view_of()[0u64]) }
+        if s.slots[0u64].ocean is .Some(b) { out.put_state("ocean", b.view()) }
+        if s.slots[0u64].destruction is .Some(b) { out.put_state("destruction", b.view()) }
+        if s.slots[0u64].atmosphere is .Some(b) { out.put_state("atmosphere", b.view()) }
+        if s.slots[0u64].vegetation is .Some(b) { out.put_state("vegetation", b.view()) }
+        if s.slots[0u64].fluids is .Some(b) { out.put_state("fluids", b.view()) }
+        if s.slots[0u64].vfx is .Some(b) { out.put_state("vfx", b.view()) }
+        if s.slots[0u64].vehicles is .Some(b) { out.put_state("vehicles", b.view()) }
+        if s.slots[0u64].cloth is .Some(b) { out.put_state("cloth", b.view()) }
+        if s.slots[0u64].navigation is .Some(b) { out.put_state("navigation", b.view()) }
+        if s.slots[0u64].npc is .Some(b) { out.put_state("npc", b.view()) }
+        if s.slots[0u64].crowds is .Some(b) { out.put_state("crowds", b.view()) }
+        if s.slots[0u64].animation is .Some(b) { out.put_state("character-animation", b.view()) }
+        if s.slots[0u64].audio is .Some(b) { out.put_state("audio", b.view()) }
+        if s.slots[0u64].ui is .Some(b) { out.put_state("ui", b.view()) }
         out
     }
 
@@ -962,20 +677,20 @@ impl world.PluginSet for WebPluginSet {
         poses: world.Poses,
     ) -> Result<str, str> {
         if s.slots.is_empty() { return .Err("inactive plugin ${id}") }
-        if id == "ocean" && s.slots[0u64].ocean is .Some(b) { let p: pe_ocean.Sim<WebPluginSet> = pe_ocean.Sim {}; return world.ask_plugin(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "destruction" && s.slots[0u64].destruction is .Some(b) { let p: pe_destruction.Sim<WebPluginSet> = pe_destruction.Sim {}; return world.ask_plugin(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "atmosphere" && s.slots[0u64].atmosphere is .Some(b) { let p: pe_atmosphere.Sim<WebPluginSet> = pe_atmosphere.Sim {}; return world.ask_plugin(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "vegetation" && s.slots[0u64].vegetation is .Some(b) { let p: pe_vegetation.Sim<WebPluginSet> = pe_vegetation.Sim {}; return world.ask_plugin(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "fluids" && s.slots[0u64].fluids is .Some(b) { let p: pe_fluids.Sim<WebPluginSet> = pe_fluids.Sim {}; return world.ask_plugin(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "vfx" && s.slots[0u64].vfx is .Some(b) { let p: pe_vfx.Sim<WebPluginSet> = pe_vfx.Sim {}; return world.ask_plugin(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "vehicles" && s.slots[0u64].vehicles is .Some(b) { let p: pe_vehicles.Sim<WebPluginSet> = pe_vehicles.Sim {}; return world.ask_plugin(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "cloth" && s.slots[0u64].cloth is .Some(b) { let p: pe_cloth.Sim<WebPluginSet> = pe_cloth.Sim {}; return world.ask_plugin(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "navigation" && s.slots[0u64].navigation is .Some(b) { let p: pe_navigation.Sim<WebPluginSet> = pe_navigation.Sim {}; return world.ask_plugin(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "npc" && s.slots[0u64].npc is .Some(b) { let p: pe_npc.Sim<WebPluginSet> = pe_npc.Sim {}; return world.ask_plugin(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "crowds" && s.slots[0u64].crowds is .Some(b) { let p: pe_crowds.Sim<WebPluginSet> = pe_crowds.Sim {}; return world.ask_plugin(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "character-animation" && s.slots[0u64].animation is .Some(b) { let p: pe_animation.Sim<WebPluginSet> = pe_animation.Sim {}; return world.ask_plugin(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "audio" && s.slots[0u64].audio is .Some(b) { let p: pe_audio.Sim<WebPluginSet> = pe_audio.Sim {}; return world.ask_plugin(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "ui" && s.slots[0u64].ui is .Some(b) { let p: pe_ui.Sim<WebPluginSet> = pe_ui.Sim {}; return world.ask_plugin(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
+        if id == "ocean" && s.slots[0u64].ocean is .Some(b) { let p: pe_ocean.Sim<WebPluginSet> = pe_ocean.Sim {}; return world.ask_shared(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "destruction" && s.slots[0u64].destruction is .Some(b) { let p: pe_destruction.Sim<WebPluginSet> = pe_destruction.Sim {}; return world.ask_shared(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "atmosphere" && s.slots[0u64].atmosphere is .Some(b) { let p: pe_atmosphere.Sim<WebPluginSet> = pe_atmosphere.Sim {}; return world.ask_shared(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "vegetation" && s.slots[0u64].vegetation is .Some(b) { let p: pe_vegetation.Sim<WebPluginSet> = pe_vegetation.Sim {}; return world.ask_shared(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "fluids" && s.slots[0u64].fluids is .Some(b) { let p: pe_fluids.Sim<WebPluginSet> = pe_fluids.Sim {}; return world.ask_shared(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "vfx" && s.slots[0u64].vfx is .Some(b) { let p: pe_vfx.Sim<WebPluginSet> = pe_vfx.Sim {}; return world.ask_shared(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "vehicles" && s.slots[0u64].vehicles is .Some(b) { let p: pe_vehicles.Sim<WebPluginSet> = pe_vehicles.Sim {}; return world.ask_shared(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "cloth" && s.slots[0u64].cloth is .Some(b) { let p: pe_cloth.Sim<WebPluginSet> = pe_cloth.Sim {}; return world.ask_shared(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "navigation" && s.slots[0u64].navigation is .Some(b) { let p: pe_navigation.Sim<WebPluginSet> = pe_navigation.Sim {}; return world.ask_shared(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "npc" && s.slots[0u64].npc is .Some(b) { let p: pe_npc.Sim<WebPluginSet> = pe_npc.Sim {}; return world.ask_shared(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "crowds" && s.slots[0u64].crowds is .Some(b) { let p: pe_crowds.Sim<WebPluginSet> = pe_crowds.Sim {}; return world.ask_shared(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "character-animation" && s.slots[0u64].animation is .Some(b) { let p: pe_animation.Sim<WebPluginSet> = pe_animation.Sim {}; return world.ask_shared(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "audio" && s.slots[0u64].audio is .Some(b) { let p: pe_audio.Sim<WebPluginSet> = pe_audio.Sim {}; return world.ask_shared(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "ui" && s.slots[0u64].ui is .Some(b) { let p: pe_ui.Sim<WebPluginSet> = pe_ui.Sim {}; return world.ask_shared(p, b, method, args_json, at, terrain, s, physics, poses) }
         .Err("inactive plugin ${id}")
     }
 
@@ -990,20 +705,20 @@ impl world.PluginSet for WebPluginSet {
         poses: world.Poses,
     ) -> Result<world.PluginRows, str> {
         if s.slots.is_empty() { return .Err("inactive plugin ${id}") }
-        if id == "ocean" && s.slots[0u64].ocean is .Some(b) { let p: pe_ocean.Sim<WebPluginSet> = pe_ocean.Sim {}; return world.ask_plugin_rows(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "destruction" && s.slots[0u64].destruction is .Some(b) { let p: pe_destruction.Sim<WebPluginSet> = pe_destruction.Sim {}; return world.ask_plugin_rows(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "atmosphere" && s.slots[0u64].atmosphere is .Some(b) { let p: pe_atmosphere.Sim<WebPluginSet> = pe_atmosphere.Sim {}; return world.ask_plugin_rows(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "vegetation" && s.slots[0u64].vegetation is .Some(b) { let p: pe_vegetation.Sim<WebPluginSet> = pe_vegetation.Sim {}; return world.ask_plugin_rows(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "fluids" && s.slots[0u64].fluids is .Some(b) { let p: pe_fluids.Sim<WebPluginSet> = pe_fluids.Sim {}; return world.ask_plugin_rows(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "vfx" && s.slots[0u64].vfx is .Some(b) { let p: pe_vfx.Sim<WebPluginSet> = pe_vfx.Sim {}; return world.ask_plugin_rows(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "vehicles" && s.slots[0u64].vehicles is .Some(b) { let p: pe_vehicles.Sim<WebPluginSet> = pe_vehicles.Sim {}; return world.ask_plugin_rows(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "cloth" && s.slots[0u64].cloth is .Some(b) { let p: pe_cloth.Sim<WebPluginSet> = pe_cloth.Sim {}; return world.ask_plugin_rows(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "navigation" && s.slots[0u64].navigation is .Some(b) { let p: pe_navigation.Sim<WebPluginSet> = pe_navigation.Sim {}; return world.ask_plugin_rows(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "npc" && s.slots[0u64].npc is .Some(b) { let p: pe_npc.Sim<WebPluginSet> = pe_npc.Sim {}; return world.ask_plugin_rows(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "crowds" && s.slots[0u64].crowds is .Some(b) { let p: pe_crowds.Sim<WebPluginSet> = pe_crowds.Sim {}; return world.ask_plugin_rows(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "character-animation" && s.slots[0u64].animation is .Some(b) { let p: pe_animation.Sim<WebPluginSet> = pe_animation.Sim {}; return world.ask_plugin_rows(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "audio" && s.slots[0u64].audio is .Some(b) { let p: pe_audio.Sim<WebPluginSet> = pe_audio.Sim {}; return world.ask_plugin_rows(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
-        if id == "ui" && s.slots[0u64].ui is .Some(b) { let p: pe_ui.Sim<WebPluginSet> = pe_ui.Sim {}; return world.ask_plugin_rows(p, b.view_of()[0u64], method, args_json, at, terrain, s, physics, poses) }
+        if id == "ocean" && s.slots[0u64].ocean is .Some(b) { let p: pe_ocean.Sim<WebPluginSet> = pe_ocean.Sim {}; return world.ask_shared_rows(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "destruction" && s.slots[0u64].destruction is .Some(b) { let p: pe_destruction.Sim<WebPluginSet> = pe_destruction.Sim {}; return world.ask_shared_rows(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "atmosphere" && s.slots[0u64].atmosphere is .Some(b) { let p: pe_atmosphere.Sim<WebPluginSet> = pe_atmosphere.Sim {}; return world.ask_shared_rows(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "vegetation" && s.slots[0u64].vegetation is .Some(b) { let p: pe_vegetation.Sim<WebPluginSet> = pe_vegetation.Sim {}; return world.ask_shared_rows(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "fluids" && s.slots[0u64].fluids is .Some(b) { let p: pe_fluids.Sim<WebPluginSet> = pe_fluids.Sim {}; return world.ask_shared_rows(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "vfx" && s.slots[0u64].vfx is .Some(b) { let p: pe_vfx.Sim<WebPluginSet> = pe_vfx.Sim {}; return world.ask_shared_rows(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "vehicles" && s.slots[0u64].vehicles is .Some(b) { let p: pe_vehicles.Sim<WebPluginSet> = pe_vehicles.Sim {}; return world.ask_shared_rows(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "cloth" && s.slots[0u64].cloth is .Some(b) { let p: pe_cloth.Sim<WebPluginSet> = pe_cloth.Sim {}; return world.ask_shared_rows(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "navigation" && s.slots[0u64].navigation is .Some(b) { let p: pe_navigation.Sim<WebPluginSet> = pe_navigation.Sim {}; return world.ask_shared_rows(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "npc" && s.slots[0u64].npc is .Some(b) { let p: pe_npc.Sim<WebPluginSet> = pe_npc.Sim {}; return world.ask_shared_rows(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "crowds" && s.slots[0u64].crowds is .Some(b) { let p: pe_crowds.Sim<WebPluginSet> = pe_crowds.Sim {}; return world.ask_shared_rows(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "character-animation" && s.slots[0u64].animation is .Some(b) { let p: pe_animation.Sim<WebPluginSet> = pe_animation.Sim {}; return world.ask_shared_rows(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "audio" && s.slots[0u64].audio is .Some(b) { let p: pe_audio.Sim<WebPluginSet> = pe_audio.Sim {}; return world.ask_shared_rows(p, b, method, args_json, at, terrain, s, physics, poses) }
+        if id == "ui" && s.slots[0u64].ui is .Some(b) { let p: pe_ui.Sim<WebPluginSet> = pe_ui.Sim {}; return world.ask_shared_rows(p, b, method, args_json, at, terrain, s, physics, poses) }
         .Err("inactive plugin ${id}")
     }
 
@@ -1018,20 +733,20 @@ impl world.PluginSet for WebPluginSet {
         mut poses: world.Poses,
     ) -> Result<str, str> {
         if s.slots.is_empty() { return .Err("inactive plugin ${id}") }
-        if id == "ocean" { if std.mem.take(mut s.slots[0u64].ocean) is .Some(b) { let p: pe_ocean.Sim<WebPluginSet> = pe_ocean.Sim {}; let r = tell_plugin_box(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].ocean = .Some(move b); return r } }
-        if id == "destruction" { if std.mem.take(mut s.slots[0u64].destruction) is .Some(b) { let p: pe_destruction.Sim<WebPluginSet> = pe_destruction.Sim {}; let r = tell_plugin_box(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].destruction = .Some(move b); return r } }
-        if id == "atmosphere" { if std.mem.take(mut s.slots[0u64].atmosphere) is .Some(b) { let p: pe_atmosphere.Sim<WebPluginSet> = pe_atmosphere.Sim {}; let r = tell_plugin_box(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].atmosphere = .Some(move b); return r } }
-        if id == "vegetation" { if std.mem.take(mut s.slots[0u64].vegetation) is .Some(b) { let p: pe_vegetation.Sim<WebPluginSet> = pe_vegetation.Sim {}; let r = tell_plugin_box(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].vegetation = .Some(move b); return r } }
-        if id == "fluids" { if std.mem.take(mut s.slots[0u64].fluids) is .Some(b) { let p: pe_fluids.Sim<WebPluginSet> = pe_fluids.Sim {}; let r = tell_plugin_box(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].fluids = .Some(move b); return r } }
-        if id == "vfx" { if std.mem.take(mut s.slots[0u64].vfx) is .Some(b) { let p: pe_vfx.Sim<WebPluginSet> = pe_vfx.Sim {}; let r = tell_plugin_box(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].vfx = .Some(move b); return r } }
-        if id == "vehicles" { if std.mem.take(mut s.slots[0u64].vehicles) is .Some(b) { let p: pe_vehicles.Sim<WebPluginSet> = pe_vehicles.Sim {}; let r = tell_plugin_box(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].vehicles = .Some(move b); return r } }
-        if id == "cloth" { if std.mem.take(mut s.slots[0u64].cloth) is .Some(b) { let p: pe_cloth.Sim<WebPluginSet> = pe_cloth.Sim {}; let r = tell_plugin_box(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].cloth = .Some(move b); return r } }
-        if id == "navigation" { if std.mem.take(mut s.slots[0u64].navigation) is .Some(b) { let p: pe_navigation.Sim<WebPluginSet> = pe_navigation.Sim {}; let r = tell_plugin_box(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].navigation = .Some(move b); return r } }
-        if id == "npc" { if std.mem.take(mut s.slots[0u64].npc) is .Some(b) { let p: pe_npc.Sim<WebPluginSet> = pe_npc.Sim {}; let r = tell_plugin_box(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].npc = .Some(move b); return r } }
-        if id == "crowds" { if std.mem.take(mut s.slots[0u64].crowds) is .Some(b) { let p: pe_crowds.Sim<WebPluginSet> = pe_crowds.Sim {}; let r = tell_plugin_box(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].crowds = .Some(move b); return r } }
-        if id == "character-animation" { if std.mem.take(mut s.slots[0u64].animation) is .Some(b) { let p: pe_animation.Sim<WebPluginSet> = pe_animation.Sim {}; let r = tell_plugin_box(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].animation = .Some(move b); return r } }
-        if id == "audio" { if std.mem.take(mut s.slots[0u64].audio) is .Some(b) { let p: pe_audio.Sim<WebPluginSet> = pe_audio.Sim {}; let r = tell_plugin_box(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].audio = .Some(move b); return r } }
-        if id == "ui" { if std.mem.take(mut s.slots[0u64].ui) is .Some(b) { let p: pe_ui.Sim<WebPluginSet> = pe_ui.Sim {}; let r = tell_plugin_box(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].ui = .Some(move b); return r } }
+        if id == "ocean" { if std.mem.take(mut s.slots[0u64].ocean) is .Some(b) { let p: pe_ocean.Sim<WebPluginSet> = pe_ocean.Sim {}; let r = world.tell_shared(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].ocean = .Some(move b); return r } }
+        if id == "destruction" { if std.mem.take(mut s.slots[0u64].destruction) is .Some(b) { let p: pe_destruction.Sim<WebPluginSet> = pe_destruction.Sim {}; let r = world.tell_shared(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].destruction = .Some(move b); return r } }
+        if id == "atmosphere" { if std.mem.take(mut s.slots[0u64].atmosphere) is .Some(b) { let p: pe_atmosphere.Sim<WebPluginSet> = pe_atmosphere.Sim {}; let r = world.tell_shared(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].atmosphere = .Some(move b); return r } }
+        if id == "vegetation" { if std.mem.take(mut s.slots[0u64].vegetation) is .Some(b) { let p: pe_vegetation.Sim<WebPluginSet> = pe_vegetation.Sim {}; let r = world.tell_shared(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].vegetation = .Some(move b); return r } }
+        if id == "fluids" { if std.mem.take(mut s.slots[0u64].fluids) is .Some(b) { let p: pe_fluids.Sim<WebPluginSet> = pe_fluids.Sim {}; let r = world.tell_shared(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].fluids = .Some(move b); return r } }
+        if id == "vfx" { if std.mem.take(mut s.slots[0u64].vfx) is .Some(b) { let p: pe_vfx.Sim<WebPluginSet> = pe_vfx.Sim {}; let r = world.tell_shared(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].vfx = .Some(move b); return r } }
+        if id == "vehicles" { if std.mem.take(mut s.slots[0u64].vehicles) is .Some(b) { let p: pe_vehicles.Sim<WebPluginSet> = pe_vehicles.Sim {}; let r = world.tell_shared(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].vehicles = .Some(move b); return r } }
+        if id == "cloth" { if std.mem.take(mut s.slots[0u64].cloth) is .Some(b) { let p: pe_cloth.Sim<WebPluginSet> = pe_cloth.Sim {}; let r = world.tell_shared(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].cloth = .Some(move b); return r } }
+        if id == "navigation" { if std.mem.take(mut s.slots[0u64].navigation) is .Some(b) { let p: pe_navigation.Sim<WebPluginSet> = pe_navigation.Sim {}; let r = world.tell_shared(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].navigation = .Some(move b); return r } }
+        if id == "npc" { if std.mem.take(mut s.slots[0u64].npc) is .Some(b) { let p: pe_npc.Sim<WebPluginSet> = pe_npc.Sim {}; let r = world.tell_shared(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].npc = .Some(move b); return r } }
+        if id == "crowds" { if std.mem.take(mut s.slots[0u64].crowds) is .Some(b) { let p: pe_crowds.Sim<WebPluginSet> = pe_crowds.Sim {}; let r = world.tell_shared(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].crowds = .Some(move b); return r } }
+        if id == "character-animation" { if std.mem.take(mut s.slots[0u64].animation) is .Some(b) { let p: pe_animation.Sim<WebPluginSet> = pe_animation.Sim {}; let r = world.tell_shared(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].animation = .Some(move b); return r } }
+        if id == "audio" { if std.mem.take(mut s.slots[0u64].audio) is .Some(b) { let p: pe_audio.Sim<WebPluginSet> = pe_audio.Sim {}; let r = world.tell_shared(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].audio = .Some(move b); return r } }
+        if id == "ui" { if std.mem.take(mut s.slots[0u64].ui) is .Some(b) { let p: pe_ui.Sim<WebPluginSet> = pe_ui.Sim {}; let r = world.tell_shared(p, mut b, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].ui = .Some(move b); return r } }
         .Err("inactive plugin ${id}")
     }
 
@@ -1045,20 +760,20 @@ pub fn WebPluginSet.shift_all(mut s: WebPluginSet, delta: [f32; 3]) -> Result<()
     if s.slots.is_empty() { return .Ok(()) }
     for i in 0u64..s.order.len() {
         match s.order[i] {
-            0u64  => { if std.mem.take(mut s.slots[0u64].ocean) is .Some(b) { let p: pe_ocean.Sim<WebPluginSet> = pe_ocean.Sim {}; let r = shift_plugin_box(p, "ocean", mut b, delta); s.slots[0u64].ocean = .Some(move b); r? } }
-            1u64  => { if std.mem.take(mut s.slots[0u64].destruction) is .Some(b) { let p: pe_destruction.Sim<WebPluginSet> = pe_destruction.Sim {}; let r = shift_plugin_box(p, "destruction", mut b, delta); s.slots[0u64].destruction = .Some(move b); r? } }
-            2u64  => { if std.mem.take(mut s.slots[0u64].atmosphere) is .Some(b) { let p: pe_atmosphere.Sim<WebPluginSet> = pe_atmosphere.Sim {}; let r = shift_plugin_box(p, "atmosphere", mut b, delta); s.slots[0u64].atmosphere = .Some(move b); r? } }
-            3u64  => { if std.mem.take(mut s.slots[0u64].vegetation) is .Some(b) { let p: pe_vegetation.Sim<WebPluginSet> = pe_vegetation.Sim {}; let r = shift_plugin_box(p, "vegetation", mut b, delta); s.slots[0u64].vegetation = .Some(move b); r? } }
-            4u64  => { if std.mem.take(mut s.slots[0u64].fluids) is .Some(b) { let p: pe_fluids.Sim<WebPluginSet> = pe_fluids.Sim {}; let r = shift_plugin_box(p, "fluids", mut b, delta); s.slots[0u64].fluids = .Some(move b); r? } }
-            5u64  => { if std.mem.take(mut s.slots[0u64].vfx) is .Some(b) { let p: pe_vfx.Sim<WebPluginSet> = pe_vfx.Sim {}; let r = shift_plugin_box(p, "vfx", mut b, delta); s.slots[0u64].vfx = .Some(move b); r? } }
-            6u64  => { if std.mem.take(mut s.slots[0u64].vehicles) is .Some(b) { let p: pe_vehicles.Sim<WebPluginSet> = pe_vehicles.Sim {}; let r = shift_plugin_box(p, "vehicles", mut b, delta); s.slots[0u64].vehicles = .Some(move b); r? } }
-            7u64  => { if std.mem.take(mut s.slots[0u64].cloth) is .Some(b) { let p: pe_cloth.Sim<WebPluginSet> = pe_cloth.Sim {}; let r = shift_plugin_box(p, "cloth", mut b, delta); s.slots[0u64].cloth = .Some(move b); r? } }
-            8u64  => { if std.mem.take(mut s.slots[0u64].navigation) is .Some(b) { let p: pe_navigation.Sim<WebPluginSet> = pe_navigation.Sim {}; let r = shift_plugin_box(p, "navigation", mut b, delta); s.slots[0u64].navigation = .Some(move b); r? } }
-            9u64  => { if std.mem.take(mut s.slots[0u64].npc) is .Some(b) { let p: pe_npc.Sim<WebPluginSet> = pe_npc.Sim {}; let r = shift_plugin_box(p, "npc", mut b, delta); s.slots[0u64].npc = .Some(move b); r? } }
-            10u64 => { if std.mem.take(mut s.slots[0u64].crowds) is .Some(b) { let p: pe_crowds.Sim<WebPluginSet> = pe_crowds.Sim {}; let r = shift_plugin_box(p, "crowds", mut b, delta); s.slots[0u64].crowds = .Some(move b); r? } }
-            11u64 => { if std.mem.take(mut s.slots[0u64].animation) is .Some(b) { let p: pe_animation.Sim<WebPluginSet> = pe_animation.Sim {}; let r = shift_plugin_box(p, "character-animation", mut b, delta); s.slots[0u64].animation = .Some(move b); r? } }
-            12u64 => { if std.mem.take(mut s.slots[0u64].audio) is .Some(b) { let p: pe_audio.Sim<WebPluginSet> = pe_audio.Sim {}; let r = shift_plugin_box(p, "audio", mut b, delta); s.slots[0u64].audio = .Some(move b); r? } }
-            13u64 => { if std.mem.take(mut s.slots[0u64].ui) is .Some(b) { let p: pe_ui.Sim<WebPluginSet> = pe_ui.Sim {}; let r = shift_plugin_box(p, "ui", mut b, delta); s.slots[0u64].ui = .Some(move b); r? } }
+            0u64  => { if std.mem.take(mut s.slots[0u64].ocean) is .Some(b) { let p: pe_ocean.Sim<WebPluginSet> = pe_ocean.Sim {}; let r = world.shift_shared(p, "ocean", mut b, delta); s.slots[0u64].ocean = .Some(move b); r? } }
+            1u64  => { if std.mem.take(mut s.slots[0u64].destruction) is .Some(b) { let p: pe_destruction.Sim<WebPluginSet> = pe_destruction.Sim {}; let r = world.shift_shared(p, "destruction", mut b, delta); s.slots[0u64].destruction = .Some(move b); r? } }
+            2u64  => { if std.mem.take(mut s.slots[0u64].atmosphere) is .Some(b) { let p: pe_atmosphere.Sim<WebPluginSet> = pe_atmosphere.Sim {}; let r = world.shift_shared(p, "atmosphere", mut b, delta); s.slots[0u64].atmosphere = .Some(move b); r? } }
+            3u64  => { if std.mem.take(mut s.slots[0u64].vegetation) is .Some(b) { let p: pe_vegetation.Sim<WebPluginSet> = pe_vegetation.Sim {}; let r = world.shift_shared(p, "vegetation", mut b, delta); s.slots[0u64].vegetation = .Some(move b); r? } }
+            4u64  => { if std.mem.take(mut s.slots[0u64].fluids) is .Some(b) { let p: pe_fluids.Sim<WebPluginSet> = pe_fluids.Sim {}; let r = world.shift_shared(p, "fluids", mut b, delta); s.slots[0u64].fluids = .Some(move b); r? } }
+            5u64  => { if std.mem.take(mut s.slots[0u64].vfx) is .Some(b) { let p: pe_vfx.Sim<WebPluginSet> = pe_vfx.Sim {}; let r = world.shift_shared(p, "vfx", mut b, delta); s.slots[0u64].vfx = .Some(move b); r? } }
+            6u64  => { if std.mem.take(mut s.slots[0u64].vehicles) is .Some(b) { let p: pe_vehicles.Sim<WebPluginSet> = pe_vehicles.Sim {}; let r = world.shift_shared(p, "vehicles", mut b, delta); s.slots[0u64].vehicles = .Some(move b); r? } }
+            7u64  => { if std.mem.take(mut s.slots[0u64].cloth) is .Some(b) { let p: pe_cloth.Sim<WebPluginSet> = pe_cloth.Sim {}; let r = world.shift_shared(p, "cloth", mut b, delta); s.slots[0u64].cloth = .Some(move b); r? } }
+            8u64  => { if std.mem.take(mut s.slots[0u64].navigation) is .Some(b) { let p: pe_navigation.Sim<WebPluginSet> = pe_navigation.Sim {}; let r = world.shift_shared(p, "navigation", mut b, delta); s.slots[0u64].navigation = .Some(move b); r? } }
+            9u64  => { if std.mem.take(mut s.slots[0u64].npc) is .Some(b) { let p: pe_npc.Sim<WebPluginSet> = pe_npc.Sim {}; let r = world.shift_shared(p, "npc", mut b, delta); s.slots[0u64].npc = .Some(move b); r? } }
+            10u64 => { if std.mem.take(mut s.slots[0u64].crowds) is .Some(b) { let p: pe_crowds.Sim<WebPluginSet> = pe_crowds.Sim {}; let r = world.shift_shared(p, "crowds", mut b, delta); s.slots[0u64].crowds = .Some(move b); r? } }
+            11u64 => { if std.mem.take(mut s.slots[0u64].animation) is .Some(b) { let p: pe_animation.Sim<WebPluginSet> = pe_animation.Sim {}; let r = world.shift_shared(p, "character-animation", mut b, delta); s.slots[0u64].animation = .Some(move b); r? } }
+            12u64 => { if std.mem.take(mut s.slots[0u64].audio) is .Some(b) { let p: pe_audio.Sim<WebPluginSet> = pe_audio.Sim {}; let r = world.shift_shared(p, "audio", mut b, delta); s.slots[0u64].audio = .Some(move b); r? } }
+            13u64 => { if std.mem.take(mut s.slots[0u64].ui) is .Some(b) { let p: pe_ui.Sim<WebPluginSet> = pe_ui.Sim {}; let r = world.shift_shared(p, "ui", mut b, delta); s.slots[0u64].ui = .Some(move b); r? } }
             _ => {}
         }
     }

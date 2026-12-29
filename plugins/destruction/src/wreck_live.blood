@@ -8,58 +8,98 @@
 /// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
 namespace pe_destruction
 
-pub struct LiveRow {
-    pub id: str
-    pub wreck: Wreck
-}
-
-pub fn LiveRow.duplicate(r: LiveRow) -> LiveRow {
-    LiveRow { id: r.id.clone(), wreck: r.wreck.duplicate() }
-}
-
+/// The wrecks in the order of their entities. Versions of the state share a wreck until one of them
+/// changes it, so a tick copies only the wrecks that it moves. Read one with [[WreckLive.at]] and
+/// write to it through [[WreckLive.edit]].
 pub struct WreckLive {
-    pub rows: Vec<LiveRow>
-    priv slots: std.Map<str, u64>
+    priv rows: pe_codec.SortedMap<std.Cow<Wreck>>
+    /// Changes only when a wreck comes or goes.
+    priv slots: std.Cow<std.Map<str, u64>>
 }
 
 pub fn WreckLive.new() -> WreckLive {
     WreckLive {
-        rows: Vec.new<LiveRow>()
-        slots: std.Map.new<str, u64>()
+        rows: pe_codec.SortedMap.new<std.Cow<Wreck>>()
+        slots: std.Cow.new(std.Map.new<str, u64>())
     }
 }
 
-pub fn WreckLive.duplicate(l: WreckLive) -> WreckLive {
-    let rows = Vec.with_capacity<LiveRow>(l.rows.len())
-    for i in 0u64..l.rows.len() { rows.push(l.rows[i].duplicate()) }
-    WreckLive { rows: move rows, slots: l.slots.clone() }
+/// The entities of the rows
+@inline
+pub fn WreckLive.ids(l: WreckLive) -> [str] { l.rows.keys_view() }
+
+/// Whether row `row` of both is one and the same wreck in memory
+fn WreckLive.shares_row(a: WreckLive, b: WreckLive, row: u64) -> bool {
+    let mine: view std.Cow<Wreck> = a.rows.val(row)
+    mine.shares(b.rows.val(row))
+}
+
+/// The wreck of row `row`.
+@inline
+pub fn WreckLive.at(l: WreckLive, row: u64) -> view Wreck from { l } {
+    let shared: view std.Cow<Wreck> = l.rows.val(row)
+    shared.view()
+}
+
+/// The wreck of row `row` to write to, as a slice of one. The first call after the state was copied
+/// copies the wreck, so ask only for one that changes.
+@inline
+pub fn WreckLive.edit(mut l: WreckLive, row: u64) -> [Wreck] from { l } {
+    let rows = l.rows.edit_vals()
+    rows[row].edit()
+}
+
+/// One wreck out of its row, and what goes with it
+priv struct WreckJob<J> {
+    row: u64
+    wreck: std.Cow<Wreck>
+    given: J
+}
+
+priv fn WreckJob.run<J: std.Portable + std.Shareable>(mut j: WreckJob<J>, change: |mut Wreck, mut J| -> () from {}) {
+    let own = j.wreck.edit()
+    change(mut own[0u64], mut j.given)
+}
+
+/// Changes the wrecks of some rows side by side, each with what is given for it. A row stands there
+/// once. Gives back what was given, in the same order, for whoever left a result in it.
+pub fn WreckLive.edit_many<J: std.Portable + std.Shareable>(
+    mut l: WreckLive, move given: Vec<(u64, J)>, change: |mut Wreck, mut J| -> () from {},
+) -> Vec<J> {
+    let out = Vec.with_capacity<J>(given.len())
+    if given.is_empty() { return out }
+    let rows = l.rows.edit_vals()
+    let gap = std.Cow.new(Wreck.empty())
+    let jobs = Vec.with_capacity<WreckJob<J>>(given.len())
+    for (row, g) in move given {
+        jobs.push(WreckJob { row, wreck: std.mem.replace(mut rows[row], gap.clone()), given: move g })
+    }
+    let count = jobs.len()
+    pe_codec.PreparePool.par_chunks_mut<WreckJob<J>>(mut jobs.slice_mut(0u64, count), 1u64, |_: u64, mut some: [WreckJob<J>]| {
+        for job in mut some { job.run(change) }
+    })
+    for job in move jobs {
+        let WreckJob { row, wreck, given: g } = move job
+        rows[row] = move wreck
+        out.push(move g)
+    }
+    out
+}
+
+/// Asks for wreck `row` to be looked at again. Writes only where it was not already asked.
+pub fn WreckLive.doubt(mut l: WreckLive, row: u64) {
+    if l.at(row).unsure { return }
+    let own = l.edit(row)
+    own[0u64].unsure = true
 }
 
 pub fn WreckLive.from_sorted_map(move map: pe_codec.SortedMap<Wreck>) -> WreckLive {
-    let (keys, vals) = map.into_parts()
-    let n = keys.len()
-    let rows = Vec.with_capacity<LiveRow>(n)
-    let slots = std.Map.with_capacity<str, u64>(n)
-    // Consume `keys` and `vals` in sorted order; `into_parts` preserves sorted order.
-    let i = 0u64
-    let kv = move keys
-    let vv = move vals
-    let ks_rev = Vec.with_capacity<str>(n)
-    let vs_rev = Vec.with_capacity<Wreck>(n)
-    while (try kv.pop()).ok() is .Some(k) {
-        if (try vv.pop()).ok() is .Some(v) {
-            ks_rev.push(move k)
-            vs_rev.push(move v)
-        }
-    }
-    while (try ks_rev.pop()).ok() is .Some(k) {
-        if (try vs_rev.pop()).ok() is .Some(v) {
-            let _ = slots.insert(k.clone(), i)
-            rows.push(LiveRow { id: move k, wreck: move v })
-            i += 1u64
-        }
-    }
-    WreckLive { rows: move rows, slots: move slots }
+    let (ids, wrecks) = map.into_parts()
+    let slots = std.Map.with_capacity<str, u64>(ids.len())
+    for i in 0u64..ids.len() { let _ = slots.insert(ids[i].clone(), i) }
+    let rows = Vec.with_capacity<std.Cow<Wreck>>(ids.len())
+    for wreck in move wrecks { rows.push(std.Cow.new(move wreck)) }
+    WreckLive { rows: pe_codec.SortedMap.from_sorted(move ids, move rows), slots: std.Cow.new(move slots) }
 }
 
 @inline
@@ -68,24 +108,11 @@ pub fn WreckLive.len(l: WreckLive) -> u64 { l.rows.len() }
 @inline
 pub fn WreckLive.is_empty(l: WreckLive) -> bool { l.rows.is_empty() }
 
-/// Binary search position in sorted `rows` (exact `BTreeMap` byte order).
-priv fn WreckLive.position(l: WreckLive, id: str) -> (bool, u64) {
-    let lo: u64 = 0u64
-    let hi: u64 = l.rows.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
-        let ord = pe_codec.cmp_str_bytes(l.rows[mid].id, id)
-        if ord is .Equal { return (true, mid) }
-        if ord is .Less { lo = mid + 1u64 } else { hi = mid }
-    }
-    (false, lo)
-}
-
 /// O(1) slot lookup via `slots` map.
 @inline
 pub fn WreckLive.find(l: WreckLive, id: str) -> Option<u64> {
     if l.rows.is_empty() { return .None }
-    l.slots.lookup(id)
+    l.slots.view().lookup(id)
 }
 
 @inline
@@ -96,75 +123,48 @@ pub fn WreckLive.contains(l: WreckLive, id: str) -> bool {
 /// Renderer fast-path: returns the wreck only if present and `broken`.
 pub fn WreckLive.shown(l: WreckLive, id: str) -> Option<view Wreck> {
     if l.rows.is_empty() { return .None }
-    let .Some(idx) = l.slots.lookup(id) else { return .None }
-    if l.rows[idx].wreck.broken { .Some(l.rows[idx].wreck) } else { .None }
+    let .Some(idx) = l.slots.view().lookup(id) else { return .None }
+    if l.at(idx).broken { .Some(l.at(idx)) } else { .None }
 }
 
 pub fn WreckLive.get_view(l: WreckLive, id: str) -> Option<view Wreck> {
     let .Some(idx) = l.find(id) else { return .None }
-    .Some(l.rows[idx].wreck)
+    .Some(l.at(idx))
 }
 
 /// Ensures `id` exists in sorted order and returns its row index.
 /// Updates `slots` only when a new entity enters the live set.
 pub fn WreckLive.ensure(mut l: WreckLive, id: str, make: || -> Wreck) -> u64 {
-    if l.slots.lookup(id) is .Some(idx) { return idx }
-    let (found, at) = l.position(id)
-    if found { return at }
-    let n = l.rows.len()
-    l.rows.push(LiveRow { id: id.clone(), wreck: make() })
-    let k = n
-    while k > at {
-        l.rows.swap(k, k - 1u64)
-        k -= 1u64
-    }
-    for j in at..l.rows.len() {
-        let _ = l.slots.insert(l.rows[j].id.clone(), j)
-    }
-    at
+    if l.find(id) is .Some(row) { return row }
+    let _ = l.rows.insert(id.clone(), std.Cow.new(make()))
+    l.seat(id)
 }
 
 /// Inserts or replaces `id` in sorted order, keeping `slots` synchronized.
-pub fn WreckLive.insert(mut l: WreckLive, move id: str, move wreck: Wreck) -> Option<Wreck> {
-    if l.slots.lookup(id) is .Some(idx) {
-        let old = std.mem.replace(mut l.rows[idx].wreck, move wreck)
-        return .Some(move old)
-    }
-    let (_, at) = l.position(id)
-    let n = l.rows.len()
-    l.rows.push(LiveRow { id: move id, wreck: move wreck })
-    let k = n
-    while k > at {
-        l.rows.swap(k, k - 1u64)
-        k -= 1u64
-    }
-    for j in at..l.rows.len() {
-        let _ = l.slots.insert(l.rows[j].id.clone(), j)
-    }
-    .None
+pub fn WreckLive.insert(mut l: WreckLive, move id: str, move wreck: Wreck) {
+    let known = l.contains(id)
+    let _ = l.rows.insert(id.clone(), std.Cow.new(move wreck))
+    if !known { let _ = l.seat(id) }
 }
 
-/// Removes `id` while preserving sorted order and rebuilding shifted `slots`.
-pub fn WreckLive.remove(mut l: WreckLive, id: str) -> Option<Wreck> {
+/// Numbers the rows from the new `id` on, and answers its row.
+priv fn WreckLive.seat(mut l: WreckLive, id: str) -> u64 {
+    let at = l.rows.index_of(id) ?? 0u64
+    let slots = l.slots.edit()
+    let ids = l.rows.keys_view()
+    for j in at..ids.len() { let _ = slots[0u64].insert(ids[j].clone(), j) }
+    at
+}
+
+/// Takes `id` out while preserving sorted order and rebuilding shifted `slots`.
+pub fn WreckLive.remove(mut l: WreckLive, id: str) -> Option<std.Cow<Wreck>> {
     let .Some(at) = l.find(id) else { return .None }
-    let _ = l.slots.remove(id)
-    let last = l.rows.len() - 1u64
-    let k = at
-    while k < last {
-        l.rows.swap(k, k + 1u64)
-        k += 1u64
-    }
-    let .Ok(removed) = try l.rows.pop() else { return .None }
-    for j in at..l.rows.len() {
-        let _ = l.slots.insert(l.rows[j].id.clone(), j)
-    }
-    .Some(move removed.wreck)
-}
-
-pub fn WreckLive.keys_cloned(l: WreckLive) -> Vec<str> {
-    let out = Vec.with_capacity<str>(l.rows.len())
-    for i in 0u64..l.rows.len() { out.push(l.rows[i].id.clone()) }
-    out
+    let gone = l.rows.remove(id)
+    let slots = l.slots.edit()
+    let _ = slots[0u64].remove(id)
+    let ids = l.rows.keys_view()
+    for j in at..ids.len() { let _ = slots[0u64].insert(ids[j].clone(), j) }
+    move gone
 }
 
 /// Monotonic cursor for ordered joins over sorted key slices (`world::shared::Along`).

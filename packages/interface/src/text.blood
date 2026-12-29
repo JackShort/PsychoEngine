@@ -153,7 +153,7 @@ priv struct EvictItem {
 }
 
 pub struct Fonts {
-    pub faces: Vec<Font>
+    pub faces: std.Cow<Vec<Font>>
     priv cache: Vec<CachedPara>
     priv cache_slots: Vec<u32>
     priv total_bytes: u64
@@ -162,7 +162,7 @@ pub struct Fonts {
 
 pub fn Fonts.empty() -> Fonts {
     Fonts {
-        faces: Vec.new<Font>()
+        faces: std.Cow.new(Vec.new<Font>())
         cache: Vec.new<CachedPara>()
         cache_slots: Vec.new<u32>()
         total_bytes: 0u64
@@ -179,11 +179,11 @@ pub fn Fonts.add(mut f: Fonts, name: str, move bytes: Vec<u8>) fails { UiError }
 }
 
 pub fn Fonts.add_face(mut f: Fonts, name: str, move bytes: Vec<u8>, face_index: u32) fails { UiError } {
-    if bytes.len() > MAX_FONT_BYTES || f.faces.len() >= MAX_FONT_FACES || name.len() == 0u64 || name.len() > 256u64 {
+    if bytes.len() > MAX_FONT_BYTES || f.faces.view().len() >= MAX_FONT_FACES || name.len() == 0u64 || name.len() > 256u64 {
         fail UiError.Invalid("invalid or duplicate font ${name}")
     }
-    for i in 0u64..f.faces.len() {
-        if f.faces[i].name == name {
+    for i in 0u64..f.faces.view().len() {
+        if f.faces.view()[i].name == name {
             fail UiError.Invalid("invalid or duplicate font ${name}")
         }
     }
@@ -196,7 +196,8 @@ pub fn Fonts.add_face(mut f: Fonts, name: str, move bytes: Vec<u8>, face_index: 
         let outlines = Outlines.new_face(move bytes, name, face_index)?
         (copy_b, info0, Raster.Native(move outlines))
     }
-    f.faces.push(Font {
+    let faces = f.faces.edit()
+    faces[0u64].push(Font {
         name: name.clone()
         bytes: move shaping_bytes
         info
@@ -213,8 +214,8 @@ priv fn Fonts.preferred_faces(f: Fonts, family: str) -> Vec<u64> {
     let parts = str_split_byte(family, 44u8) // ','
     for i in 0u64..parts.len() {
         let name = str_trim_quotes(str_trim(parts[i]))
-        for fi in 0u64..f.faces.len() {
-            if f.faces[fi].name == name {
+        for fi in 0u64..f.faces.view().len() {
+            if f.faces.view()[fi].name == name {
                 out.push(fi)
                 break
             }
@@ -226,10 +227,10 @@ priv fn Fonts.preferred_faces(f: Fonts, family: str) -> Vec<u64> {
 priv fn Fonts.pick_face(f: Fonts, preferred: [u64], cp: u32, mut missing: Vec<u32>) -> u64 {
     for i in 0u64..preferred.len() {
         let fi = preferred[i]
-        if f.faces[fi].raster.lookup_glyph_index(cp) != 0u16 { return fi }
+        if f.faces.view()[fi].raster.lookup_glyph_index(cp) != 0u16 { return fi }
     }
-    for fi in 0u64..f.faces.len() {
-        if f.faces[fi].raster.lookup_glyph_index(cp) != 0u16 { return fi }
+    for fi in 0u64..f.faces.view().len() {
+        if f.faces.view()[fi].raster.lookup_glyph_index(cp) != 0u16 { return fi }
     }
     if !is_unicode_control(cp) && cp != 0x200du32 && cp != 0x200cu32 && cp != 0xfe0fu32 && cp != 0xfe0eu32 {
         insert_missing_sorted(mut missing, cp)
@@ -242,7 +243,7 @@ priv fn is_run_join_char(cp: u32) -> bool {
 }
 
 priv fn Fonts.font_scale_baseline(f: Fonts, font_idx: u64, style: TextStyle) -> (f32, f32) {
-    let info = f.faces[font_idx].info
+    let info = f.faces.view()[font_idx].info
     let scale = style.size / info.units_per_em.to_f32()
     let baseline = (style.line + (info.ascender.to_f32() + info.descender.to_f32()) * scale) * 0.5f32
     (scale, baseline)
@@ -257,7 +258,7 @@ priv fn Fonts.shape_piece_plain(
 ) -> Line {
     let line = Line.empty()
     let b: [u8] = text
-    if b.len() == 0u64 || f.faces.len() == 0u64 { return line }
+    if b.len() == 0u64 || f.faces.view().len() == 0u64 { return line }
     let dirs = bidi_directions(text, style.rtl)
 
     for di in 0u64..dirs.len() {
@@ -300,9 +301,9 @@ priv fn Fonts.shape_piece_plain(
                 sp = dc.end
             }
             let shaped = ot_shape_run(
-                f.faces[fi].info,
-                f.faces[fi].bytes.view_of(),
-                f.faces[fi].raster,
+                f.faces.view()[fi].info,
+                f.faces.view()[fi].bytes.view_of(),
+                f.faces.view()[fi].raster,
                 seg_chars.view_of(),
                 dr.rtl,
                 style.lang,
@@ -676,7 +677,7 @@ priv fn Fonts.shape_rich_range(
     mut missing: Vec<u32>,
 ) -> Line {
     let line = Line.empty()
-    if f.faces.len() == 0u64 || runs.len() == 0u64 { return line }
+    if f.faces.view().len() == 0u64 || runs.len() == 0u64 { return line }
     let piece = text[range_start..range_end].clone()
     let pb: [u8] = piece
     if pb.len() == 0u64 {
@@ -767,9 +768,9 @@ priv fn Fonts.shape_rich_range(
                         sp = dc.end
                     }
                     let shaped = ot_shape_run(
-                        f.faces[fi].info,
-                        f.faces[fi].bytes.view_of(),
-                        f.faces[fi].raster,
+                        f.faces.view()[fi].info,
+                        f.faces.view()[fi].bytes.view_of(),
+                        f.faces.view()[fi].raster,
                         seg_chars.view_of(),
                         dr.rtl,
                         style.lang,

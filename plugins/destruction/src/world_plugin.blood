@@ -31,8 +31,8 @@ pub fn SimState.of_project(project: world.Project, move config: DestructionConfi
 /// Tells the pictures which models look different from what they last heard.
 priv fn SimState.show_changes(mut s: SimState, mut poses: world.Poses) {
     if s.game.wrecks.live.is_empty() && s.game.wrecks.playbacks.is_empty() && s.shown.is_empty() { return }
-    for i in 0u64..s.game.wrecks.live.rows.len() {
-        let id = s.game.wrecks.live.rows[i].id
+    for i in 0u64..s.game.wrecks.live.len() {
+        let id = s.game.wrecks.live.ids()[i]
         let now = s.game.wrecks.pieces_version(s.game.models, id, 1.0f32)
         let known: Option<u64> = match s.shown.get_view(id) { .Some(n) => .Some(n), .None => .None }
         if now == known { continue }
@@ -76,11 +76,9 @@ impl pe_plugin.PluginState for SimState {
 
     fn restore(mut s: SimState, bytes: [u8]) fails { pe_plugin.PluginError } {
         let next = DestructionState.default()
-        std.mem.swap(mut next.models, mut s.game.models)
-        let done = try next.restore_bytes(bytes)
-        if done is .Err(why) {
-            std.mem.swap(mut next.models, mut s.game.models)
-            fail pe_plugin.PluginError.RestoreFailed { reason: why.message.clone() }
+        next.models = s.game.models.clone()
+        next.restore_bytes(bytes) catch {
+            DestructionError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
         }
         s.game = move next
         s.shown.clear()
@@ -94,11 +92,6 @@ impl world.PluginServices for SimState {
         s.game.wrecks.pieces_into(s.game.models, entity, alpha, mut out)
     }
 
-    fn without_tables(s: SimState) -> Option<SimState> {
-        .Some(SimState { game: s.game.copy_for_step(), shown: s.shown.clone_map() })
-    }
-
-    fn take_tables(mut s: SimState, mut from: SimState) { s.game.receive_tables(mut from.game) }
 }
 
 priv fn stopped(why: str) -> pe_plugin.PluginError { .ValidationFailed { reason: why.clone() } }
@@ -135,18 +128,14 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
     ) fails { pe_plugin.PluginError } {
         state.game.tick = at.tick
         if !state.game.collections.is_empty() {
-            let (ckeys, cvals) = std.mem.replace(mut state.game.collections, pe_codec.SortedMap.new<CollectionRuntime>()).into_parts()
-            let err_opt: Option<str> = .None
-            for i in 0u64..cvals.len() {
-                if cvals[i].has_collection() {
-                    if dispatch_before(mut cvals[i], at.tick, mut physics, state.game.nodes) is .Err(code) {
-                        err_opt = .Some("destruction.pre_physics failed on collection ${ckeys[i]} (code ${code})")
-                        break
-                    }
+            let rows = state.game.collections.edit_vals()
+            for i in 0u64..rows.len() {
+                if !rows[i].view().has_collection() { continue }
+                let own = rows[i].edit()
+                if dispatch_before(mut own[0u64], at.tick, mut physics, state.game.nodes) is .Err(code) {
+                    fail stopped("destruction.pre_physics failed on collection ${own[0u64].id} (code ${code})")
                 }
             }
-            state.game.collections = pe_codec.SortedMap.from_sorted(move ckeys, move cvals)
-            if err_opt is .Some(msg) { fail stopped(msg) }
         }
         let most = state.game.config.loose_bodies.to_u64()
         if state.game.wrecks.before(state.game.models, mut physics, poses, terrain, at.tick, most) is .Err(why) { fail stopped(why) }
@@ -167,18 +156,14 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         if !state.game.collections.is_empty() {
             let events = assembly_contacts(physics)
             let contacts = ContactIndex.new(events.view_of())
-            let (ckeys, cvals) = std.mem.replace(mut state.game.collections, pe_codec.SortedMap.new<CollectionRuntime>()).into_parts()
-            let err_opt: Option<str> = .None
-            for i in 0u64..cvals.len() {
-                if cvals[i].has_collection() {
-                    if assembly_after(mut cvals[i], at.tick, physics, events.view_of(), contacts, water, wet, floor) is .Err(code) {
-                        err_opt = .Some("destruction.post_physics failed on collection ${ckeys[i]} (code ${code})")
-                        break
-                    }
+            let rows = state.game.collections.edit_vals()
+            for i in 0u64..rows.len() {
+                if !rows[i].view().has_collection() { continue }
+                let own = rows[i].edit()
+                if assembly_after(mut own[0u64], at.tick, physics, events.view_of(), contacts, water, wet, floor) is .Err(code) {
+                    fail stopped("destruction.post_physics failed on collection ${own[0u64].id} (code ${code})")
                 }
             }
-            state.game.collections = pe_codec.SortedMap.from_sorted(move ckeys, move cvals)
-            if err_opt is .Some(msg) { fail stopped(msg) }
         }
         let wreck_time = state.game.wrecks.clock.effective(at.tick).to_f32() / 60.0f32
         let wreck_water = |p: pe_math.Vec3| -> Option<f32> {
@@ -199,7 +184,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             mut state.game.collections, sources.view_of(), at.tick, config.max_debris_packets.to_u64(),
             config.max_debris_fragments, config.default_wind, wind, config.couple_atmosphere,
         ) {
-            .Ok(rows) => state.game.debris_packets = move rows
+            .Ok(rows) => state.game.debris_packets.set(move rows)
             .Err(code) => fail stopped("destruction.debris.publish failed (code ${code})")
         }
         state.show_changes(mut poses)

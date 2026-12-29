@@ -211,7 +211,7 @@ impl<P: PluginSet> ScriptWorld for ArcadeScriptWorld<P> {
             return w.arcade.level_view_json()
         }
         if w.arcade.actor_index(id) is .Some(ai) {
-            return w.arcade.sdk.actors[ai].components.get_cloned(name) ?? ""
+            return w.arcade.sdk.actor(ai).components.get_cloned(name) ?? ""
         }
         ""
     }
@@ -301,24 +301,24 @@ pub fn Arcade.fill_script_seen(a: Arcade, plan: ScriptPlan, tick: u32, seat: u8,
             seen.poses[i] = next_pose
             seen.looks[i] = pe.Look {
                 tint: p.tint, emission: p.emission, opacity: p.opacity, sort_offset: p.sort_offset
-                seconds: p.seconds, section_mask: p.section_mask, clip: pe.NONE, visible: p.visible
+                seconds: a.poses.seconds_at(pi), section_mask: p.section_mask, clip: pe.NONE, visible: p.visible
             }
             if !(p.light is .None) { parts |= pe.ACTOR_LIGHT }
             if !(p.emitter is .None) { parts |= pe.ACTOR_EMITTER }
         }
-        while body_at < body_n && pe_codec.cmp_str_bytes(a.physics.entries[body_at].id, id) is .Less {
+        while body_at < body_n && pe_codec.cmp_str_bytes(a.physics.entries[body_at].view().id, id) is .Less {
             body_at += 1u64
         }
-        if body_at < body_n && a.physics.entries[body_at].id == id {
+        if body_at < body_n && a.physics.entries[body_at].view().id == id {
             let bplace = body_at
             body_at += 1u64
             parts |= pe.ACTOR_BODY
-            let be = a.physics.entries[bplace]
+            let be = a.physics.entries[bplace].view()
             let bp = be.pose
             let sup = match bp.support { .Some(sid) => plan.names.get_cloned(sid) ?? pe.NONE, .None => pe.NONE }
             seen.bodies[i] = pe.Body {
                 velocity: bp.velocity, angular_velocity: bp.angular_velocity
-                mass: be.body.mass, enabled: bp.enabled, sleeping: bp.sleeping, grounded: bp.grounded, support: sup
+                mass: be.body.view().mass, enabled: bp.enabled, sleeping: bp.sleeping, grounded: bp.grounded, support: sup
             }
             if bp.enabled && !bp.sleeping {
                 if bp.velocity != [0.0f32, 0.0f32, 0.0f32] || bp.angular_velocity != [0.0f32, 0.0f32, 0.0f32] {
@@ -566,8 +566,8 @@ pub fn ScriptedRun.step<S: pe.Program, P: PluginSet + std.Storable>(mut r: Scrip
         let sk = r.scripts.keep()?
         r.kept = .Some(ScriptedCheckpoint {
             tick: r.tick
-            arcade: r.arcade.clone_arcade()
-            plugins: PluginSet.copy_without_tables(r.plugins)
+            arcade: r.arcade.clone()
+            plugins: PluginSet.duplicate(r.plugins)
             scripts: move sk
             event_count: r.events.len()
             receipt_count: r.receipts.len()
@@ -606,10 +606,8 @@ pub fn ScriptedRun.step<S: pe.Program, P: PluginSet + std.Storable>(mut r: Scrip
             if std.mem.replace(mut r.kept, .None) is .Some(k) {
                 let target_tick = r.tick
                 let _ = r.scripts.back(k.scripts)
-                r.arcade = k.arcade.clone_arcade()
-                let next_p = PluginSet.duplicate(k.plugins)
-                PluginSet.move_tables(mut next_p, mut r.plugins)
-                r.plugins = move next_p
+                r.arcade = k.arcade.clone()
+                r.plugins = PluginSet.duplicate(k.plugins)
                 r.tick = k.tick
                 r.since_kept = 0u32
                 r.kept = .Some(move k)

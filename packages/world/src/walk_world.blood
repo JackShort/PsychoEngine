@@ -27,7 +27,7 @@ impl pe_walk.Ground for Terrain {
         }
         if g.field is .Some(f) {
             h.update_str("${f.columns} ${f.rows} ${f.spacing} ${f.origin[0u64]} ${f.origin[1u64]}")
-            for c in f.cm { h.update_u32_le(c.to_u32()) }
+            for c in f.cm.view() { h.update_u32_le(c.to_u32()) }
         }
     }
 }
@@ -79,50 +79,51 @@ priv fn Shape.cover(s: Shape, at: pe_math.Vec3, turn: pe_math.Quat, mut rect: [f
 
 impl pe_walk.WalkBodies for Physics {
     fn len(b: Physics) -> u64 { b.entries.len() }
-    fn name(b: Physics, place: u64) -> view str { b.entries[place].id }
+    fn name(b: Physics, place: u64) -> view str { b.entries[place].view().id }
     fn find(b: Physics, id: str) -> Option<u64> {
         let (known, place) = b.find_body(id)
         if known { .Some(place) } else { .None }
     }
     fn place_of(b: Physics, who: pe_walk.BodyNo) -> u64 {
-        b.indices.place_of(BodyRef { index: who.index, generation: who.generation }) ?? b.entries.len()
+        b.indices.view().place_of(BodyRef { index: who.index, generation: who.generation }) ?? b.entries.len()
     }
     fn look(b: Physics, place: u64) -> pe_walk.WalkBody {
-        let e = b.entries[place]
+        let e = b.entries[place].view()
+        let body: view Body = e.body.view()
         pe_walk.WalkBody {
-            kind: match e.body.kind { .Static => .Static, .Dynamic => .Dynamic, .Kinematic => .Kinematic }
-            sensor: e.body.sensor, enabled: e.pose.enabled, grounded: e.pose.grounded, terrain: e.body.terrain
-            layer: e.body.layer, mask: e.body.mask
+            kind: match body.kind { .Static => .Static, .Dynamic => .Dynamic, .Kinematic => .Kinematic }
+            sensor: body.sensor, enabled: e.pose.enabled, grounded: e.pose.grounded, terrain: body.terrain
+            layer: body.layer, mask: body.mask
             at: e.pose.translation, turn: e.pose.rotation, velocity: e.pose.velocity
             shape_version: if b.shape_versions.is_empty() { 0u64 } else { b.shape_version(e.id) }
-            round: match e.body.shape {
+            round: match body.shape {
                 .Capsule { radius, half_height } => .Some(pe_walk.Round { radius, half_height })
                 .Sphere { radius } => .Some(pe_walk.Round { radius, half_height: 0.0f32 })
                 _ => .None
             }
-            soup: match e.body.shape { .Mesh { .. } | .Compound { .. } => true, _ => false }
+            soup: match body.shape { .Mesh { .. } | .Compound { .. } => true, _ => false }
         }
     }
     fn went(b: Physics, place: u64) -> Option<[f32; 3]> {
-        match b.entries[place].pose.movement { .Some(m) => .Some(m.displacement), .None => .None }
+        match b.entries[place].view().pose.movement { .Some(m) => .Some(m.displacement), .None => .None }
     }
     fn stands_on(b: Physics, place: u64) -> Option<u64> {
-        let .Some(id) = b.entries[place].pose.support else { return .None }
+        let .Some(id) = b.entries[place].view().pose.support else { return .None }
         let (known, at) = b.find_body(id)
         if known { .Some(at) } else { .None }
     }
     fn on_edge(b: Physics, place: u64, floor: f32) -> bool {
-        let .Some(m) = b.entries[place].pose.movement else { return false }
+        let .Some(m) = b.entries[place].view().pose.movement else { return false }
         m.blocked && m.hits.any(|h| h.normal[1u64] > 0.0f32 && h.normal[1u64] < floor)
     }
     fn bounds(b: Physics, place: u64) -> pe_walk.NearBox {
-        let around = b.entries[place].bounds()
+        let around = b.entries[place].view().bounds()
         pe_walk.NearBox { lo: arr_f32(around.min), hi: arr_f32(around.max) }
     }
     fn cover(b: Physics, place: u64, at: [f32; 3], turn: [f32; 4], mut rect: [f32; 4]) {
-        b.entries[place].body.shape.cover(pe_math.Vec3.from_array(at), pe_math.Quat.from_array(turn), mut rect)
+        b.entries[place].view().body.view().shape.cover(pe_math.Vec3.from_array(at), pe_math.Quat.from_array(turn), mut rect)
     }
-    fn reshaped(b: Physics, place: u64, since: u64) -> Option<Vec<[[f32; 3]; 2]>> { Physics.reshaped(b, b.entries[place].id, since) }
+    fn reshaped(b: Physics, place: u64, since: u64) -> Option<Vec<[[f32; 3]; 2]>> { Physics.reshaped(b, b.entries[place].view().id, since) }
     fn ground_layer(b: Physics) -> u32 { b.config.terrain_layer }
     fn is_planar(_b: Physics) -> bool { false }
 }
@@ -141,7 +142,7 @@ priv fn Asked.of_walker(move a: Asked, f: pe_walk.NavQueryFilter) -> Asked {
 priv fn ask_round(r: pe_walk.Round, from: [f32; 3], way: [f32; 3], f: pe_walk.NavQueryFilter) -> Option<Asked> {
     if !bounded3(from, MAX_POSITION) || !bounded3(way, MAX_POSITION) { return .None }
     let shape: Shape = .Capsule { radius: r.radius, half_height: r.half_height }
-    let a = Asked.new(shape, .None, vec3_d(from), pe_math.DQuat.identity(), vec3_d(way)).of_walker(f)
+    let a = Asked.new(shape, std.Cow.new(Built.None), vec3_d(from), pe_math.DQuat.identity(), vec3_d(way)).of_walker(f)
     a.ground = false
     .Some(move a)
 }
@@ -215,7 +216,7 @@ impl pe_walk.WalkQuestions<Terrain, QueryIndex> for Physics {
         how.snap_distance = request.snap_distance
         how.max_slope_degrees = request.max_slope_degrees
         how.carry = request.carry
-        let besides: Option<str> = if f.ignore.to_u64() < b.entries.len() { .Some(b.entries[f.ignore.to_u64()].id.clone()) } else { .None }
+        let besides: Option<str> = if f.ignore.to_u64() < b.entries.len() { .Some(b.entries[f.ignore.to_u64()].view().id.clone()) } else { .None }
         x.walk(b, ground, body, ends, stride, how, besides) is .Ok(true)
     }
 }

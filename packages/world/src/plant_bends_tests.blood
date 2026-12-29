@@ -1,0 +1,45 @@
+namespace world
+
+priv fn sole(at: pe_math.Vec3) -> PlantTrack {
+    let pose = PlantPose { at, turn: pe_math.Quat.identity() }
+    let volume = PlantVolume {
+        size: pe_math.vec3(0.3f32, 0.2f32, 0.5f32), edge: 0.15f32, flex: 0.1f32, splay: 0.5f32, strength: 1.0f32
+        mount: pose, active: true, rise: plant_step(0.1f32), fall: plant_step(0.2f32)
+    }
+    PlantTrack {
+        key: 1u64, actor: 0u64, volume, anchor: pose, before: pose
+        press: PlantPress { pose }
+        trail: [PlantPress { pose }; 3]
+    }
+}
+
+test "plants: a track that lies still stays shared with the tick before, a moving one gets its own row" {
+    let a = Arcade.bare(Physics.default(), Terrain.default(), -10.0f32, SdkStore.new("main"))
+    // More than one page of tracks
+    for i in 0u64..130u64 { a.plant_bends.push(sole(pe_math.vec3(i.to_f32(), 0.0f32, 0.0f32))) }
+    let pressed = a.plant_bends.edit(3u64)
+    pressed[0u64].press.level = 1.0f32
+    let before = a.clone()
+    // None of the tracks has an actor, so the pressed one rises
+    a.advance_plant_bends()
+    assert !before.plant_bends.shares_row(a.plant_bends, 3u64)
+    assert before.plant_bends.shares_row(a.plant_bends, 64u64)
+    assert before.plant_bends.shares_row(a.plant_bends, 129u64)
+    assert a.plant_bends.at(3u64).press.level < 1.0f32 && before.plant_bends.at(3u64).press.level == 1.0f32
+    // It comes to rest, and then no tick writes to it any more
+    for _ in 0u64..60u64 { a.advance_plant_bends() }
+    assert a.plant_bends.at(3u64).press.level == 0.0f32
+    let rest = a.clone()
+    a.advance_plant_bends()
+    assert rest.plant_bends.shares_row(a.plant_bends, 3u64)
+}
+
+test "plants: a change of the effect origin carries the tracks once" {
+    let a = Arcade.bare(Physics.default(), Terrain.default(), -10.0f32, SdkStore.new("main"))
+    a.plant_bends.push(sole(pe_math.vec3(5.0f32, 0.0f32, 0.0f32)))
+    let before = a.clone()
+    a.runtime.effect_origin = [2.0f32, 0.0f32, 0.0f32]
+    a.advance_plant_bends()
+    a.advance_plant_bends()
+    assert a.plant_bends.at(0u64).press.pose.at.x == 3.0f32 && before.plant_bends.at(0u64).press.pose.at.x == 5.0f32
+}

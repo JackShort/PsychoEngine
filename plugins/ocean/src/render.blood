@@ -1400,11 +1400,11 @@ pub impl pe_plugin.RenderPlugin<OceanState, OceanRenderInst> for OceanRenderPlug
     ) fails { pe_plugin.PluginError } {
         for group in inst.bounded_groups { let _ = device.retire_resource(group.lease) }
         inst.bounded_groups.clear()
-        inst.legacy_water = !(sim.terrain_snapshot.water is .Dry)
+        inst.legacy_water = !(sim.terrain_snapshot.view().water is .Dry)
 
         // 1. Bounded hydrology record upload
         if sim.compiled_hydrology.configured {
-            let packed = sim.compiled_hydrology.pack_gpu(sim.terrain_snapshot, frame.time_seconds, frame.eye.to_array())
+            let packed = sim.compiled_hydrology.pack_gpu(sim.terrain_snapshot.view(), frame.time_seconds, frame.eye.to_array())
             let byte_len = packed.len() * 16u64
             if byte_len > inst.hydro_records_bytes {
                 let p2 = next_pow2_u64(byte_len)
@@ -1445,7 +1445,7 @@ pub impl pe_plugin.RenderPlugin<OceanState, OceanRenderInst> for OceanRenderPlug
             return
         }
 
-        let target_spray = match sim.config.spectral {
+        let target_spray = match sim.config.view().spectral {
             .Some(sp) => sp.spray_capacity
             .None => DEFAULT_SPRAY_CAPACITY
         }
@@ -1504,7 +1504,7 @@ pub impl pe_plugin.RenderPlugin<OceanState, OceanRenderInst> for OceanRenderPlug
             tick,
             delta_ticks,
             reset,
-            sim.terrain_snapshot.has_holes(),
+            sim.terrain_snapshot.view().has_holes(),
             sp.spray_capacity,
             moved,
             sim.spectral.caustic_strength,
@@ -1513,7 +1513,7 @@ pub impl pe_plugin.RenderPlugin<OceanState, OceanRenderInst> for OceanRenderPlug
         sp.next_origin = sim.frame
 
         upload_vec4_rows(mut device, sp.sea, sim.sea_packet.view_of())?
-        upload_vec4_rows(mut device, sp.modes, sim.modes_packet.view_of())?
+        upload_vec4_rows(mut device, sp.modes, sim.modes_packet.view().view_of())?
 
         let same_ground = sp.bed_digest == sim.terrain_digest
         let grid_elems: u64 = (COAST_N * COAST_N).to_u64()
@@ -1522,7 +1522,7 @@ pub impl pe_plugin.RenderPlugin<OceanState, OceanRenderInst> for OceanRenderPlug
             if !same_ground || sp.bed_grids[k] != grids[k] {
                 let by: Option<[i32; 2]> = if same_ground { went_on(sp.bed_grids[k], grids[k]) } else { Option<[i32; 2]>.None }
                 let from = k * grid_elems
-                sample_terrain_bed(mut sp.bed_cells.items.slice_mut(from, from + grid_elems), sim.terrain_snapshot, mid, by)
+                sample_terrain_bed(mut sp.bed_cells.items.slice_mut(from, from + grid_elems), sim.terrain_snapshot.view(), mid, by)
                 let slice_bytes = pack_f32_bytes(sp.bed_cells.view_of()[from..(from + grid_elems)])
                 device.queue_write_buffer(sp.bed, (from * 4u64).to_u32(), slice_bytes.view_of()) catch {
                     e => fail pe_plugin.PluginError.GpuFailed { inner: e }

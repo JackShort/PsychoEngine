@@ -709,7 +709,7 @@ test "lifted caps: 6 hulls, 12 rocks, 48 pieces, 20-part compound, 16 ripples an
     }
     let hydro = CompiledHydrology.compile(bodies.view_of(), dry.view_of(), 0.0f32, .Some(w2.clone()))
     hydro.update_wakes(TerrainSurface.void_dry(), .Some(w2), 0.0f32)
-    assert hydro.patches.len() == 36u64 && hydro.waves.len() == 41u64 && hydro.dry.len() == 16u64 && hydro.wakes.len() == 20u64
+    assert hydro.patches.view().len() == 36u64 && hydro.waves.view().len() == 41u64 && hydro.dry.len() == 16u64 && hydro.wakes.len() == 20u64
     let packed = hydro.pack_gpu(TerrainSurface.void_dry(), 0.0f32, [0.0f32, 0.5f32, 0.0f32])
     assert packed.len() > 256u64
     let tag35 = packed[PATCH_OFFSET + 35u64 * 5u64][3u64].to_u32()
@@ -1114,7 +1114,7 @@ test "W7-F1 regression: Cylinder/Cone hydro dimensions, model=0 piece rejection,
     pc.model = 0u32
     assert piece_shape_mode(bv, pc, mut bounds) == .Some(PIECE_UNSUPPORTED)
 
-    // 2. Stale FFT mode-bin leak: switching from passage -> still via receive_tables / configure leaves zero stale bins
+    // 2. Stale FFT mode-bin leak: switching from passage -> still by a command leaves zero stale bins
     let .Some(p_pas) = preset_by_name("passage") else { assert false; return }
     let .Some(p_stl) = preset_by_name("still") else { assert false; return }
     let cfg_pas = OceanConfig { spectral: .Some(p_pas.to_spectral()), bodies: Vec.new<WaterBody>(), dry: Vec.new<DryDeck>(), ripples: Vec.new<ScheduledRipple>() }
@@ -1123,12 +1123,13 @@ test "W7-F1 regression: Cylinder/Cone hydro dimensions, model=0 piece rejection,
     st_pas.rebuild_derived(.None)
     let st_stl = OceanState.new(TerrainSurface.flat(-10.0f32, .Sea), cfg_stl, 11u32, 0.0f32, .None) catch { _ => { assert false; return } }
     st_stl.rebuild_derived(.None)
-    // Copy still without modes, then receive tables from passage (which has 64 non-zero bins in modes_packet)
-    let dst = st_stl.copy_for_step()
-    dst.modes_epoch = st_pas.modes_epoch + 1u64
-    OceanState.receive_tables(mut dst, mut st_pas)
+    // Passage has 64 bins that are not zero. The still sea takes its place on the same rows.
+    let dst = st_pas.clone()
+    dst.config = st_stl.config.clone()
+    dst.spectral = st_stl.spectral
+    dst.rebuild_derived(.None)
     for i in 3u64..MODE_PACKET_WORDS {
-        assert dst.modes_packet[i] == [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        assert dst.modes_packet.view()[i] == [0.0f32, 0.0f32, 0.0f32, 0.0f32]
     }
     // 3. TerrainSurface.ground_at 3D query matches ground(x, z)
     let flat = TerrainSurface.flat(-5.0f32, .Sea)

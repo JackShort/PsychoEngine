@@ -104,9 +104,10 @@ pub struct SdkStore {
     version: u32 = 0u32
     serial: u32 = 0u32
     pub world_id: str
-    pub actors: Vec<SdkActor>
+    /// Retained copies of the store hold the same rows until one of them changes a row, which then
+    /// becomes its own. Read with `actor`, write with `edit_actor`.
+    actors: std.Cow<Vec<std.Cow<SdkActor>>>
     recipients: u64 = 0u64
-    undo: ActorUndo = ActorUndo {}
     pub timers: Vec<SdkTimer>
     pub inbox: Vec<SdkMessage>
     pub behaviors: Vec<BehaviorDef>
@@ -116,39 +117,43 @@ pub fn SdkStore.new(world_id: str) -> SdkStore {
     SdkStore {
         scene_id: world_id.clone()
         world_id: world_id.clone()
-        actors: Vec.new<SdkActor>()
+        actors: std.Cow.new(Vec.new<std.Cow<SdkActor>>())
         timers: Vec.new<SdkTimer>()
         inbox: Vec.new<SdkMessage>()
         behaviors: Vec.new<BehaviorDef>()
     }
 }
 
-pub fn SdkStore.clone_store(s: SdkStore) -> SdkStore { s.checkpoint(false) }
+@inline
+pub fn SdkStore.actor_count(s: SdkStore) -> u64 { s.actors.view().len() }
 
-fn SdkStore.checkpoint(s: SdkStore, lend_actors: bool) -> SdkStore {
-    let actors = if lend_actors { Vec.new<SdkActor>() } else { s.actors.clone() }
-    SdkStore {
-        scene_id: s.scene_id.clone(), version: s.version, serial: s.serial
-        world_id: s.world_id.clone()
-        actors: move actors
-        recipients: s.recipients
-        timers: s.timers.clone()
-        inbox: s.inbox.clone()
-        behaviors: s.behaviors.clone()
-    }
+pub fn SdkStore.is_empty(s: SdkStore) -> bool { s.actors.view().is_empty() }
+
+@inline
+pub fn SdkStore.actor(s: SdkStore, i: u64) -> view SdkActor from { s } {
+    let all: view Vec<std.Cow<SdkActor>> = s.actors.view()
+    let row: view std.Cow<SdkActor> = all[i]
+    row.view()
+}
+
+/// The one row to write to, as `[0]`. A row that a retained copy still holds is copied first.
+@inline
+pub fn SdkStore.edit_actor(mut s: SdkStore, i: u64) -> [SdkActor] from { s } {
+    let all = s.actors.edit()
+    all[0u64][i].edit()
 }
 
 pub fn SdkStore.find_actor(s: SdkStore, id: str) -> Option<u64> {
-    for i in 0u64..s.actors.len() {
-        if s.actors[i].id == id { return .Some(i) }
+    for i in 0u64..s.actor_count() {
+        if s.actor(i).id == id { return .Some(i) }
     }
     .None
 }
 
 pub fn SdkStore.actor_views(s: SdkStore) -> Vec<ActorView> {
-    let out = Vec.with_capacity<ActorView>(s.actors.len())
-    for i in 0u64..s.actors.len() {
-        let a = s.actors[i]
+    let out = Vec.with_capacity<ActorView>(s.actor_count())
+    for i in 0u64..s.actor_count() {
+        let a = s.actor(i)
         if a.active {
             out.push(ActorView {
                 id: a.id.clone()
@@ -158,7 +163,7 @@ pub fn SdkStore.actor_views(s: SdkStore) -> Vec<ActorView> {
                 visible: a.visible
                 generation: a.generation
                 active: a.active
-                components: a.components.clone_map()
+                components: a.components.clone()
             })
         }
     }
@@ -167,8 +172,8 @@ pub fn SdkStore.actor_views(s: SdkStore) -> Vec<ActorView> {
 
 pub fn SdkStore.free_pool_slots(s: SdkStore) -> Vec<FreePoolSlot> {
     let out = Vec.new<FreePoolSlot>()
-    for i in 0u64..s.actors.len() {
-        let a = s.actors[i]
+    for i in 0u64..s.actor_count() {
+        let a = s.actor(i)
         if a.active { continue }
         if a.pool is .Some(pname) {
             out.push(FreePoolSlot {
@@ -186,25 +191,49 @@ pub fn SdkStore.free_pool_slots(s: SdkStore) -> Vec<FreePoolSlot> {
 
 pub fn SdkStore.register_actor(mut s: SdkStore, move actor: SdkActor) {
     if actor.active && actor.receives { s.recipients += 1u64 }
-    s.actors.push(move actor)
+    let all = s.actors.edit()
+    all[0u64].push(std.Cow.new(move actor))
+}
+
+/// The rows for a new store, which can take over those of another one as they are
+fn SdkStore.rows(s: SdkStore) -> [std.Cow<SdkActor>] from { s } { s.actors.view().view_of() }
+
+fn SdkStore.set_rows(mut s: SdkStore, move rows: Vec<std.Cow<SdkActor>>) {
+    s.actors = std.Cow.new(move rows)
+    s.recount_recipients()
+}
+
+fn SdkStore.forget_actors(mut s: SdkStore, gone: std.Set<str>) {
+    let all = s.actors.edit()
+    all[0u64].retain(|row: std.Cow<SdkActor>| -> bool { !gone.contains(row.view().id) })
+    s.recount_recipients()
 }
 
 /// Keep the live total on the same side of the tick transaction as the
 /// actors. A regular tick does not have to walk every slot to count them.
 fn SdkStore.set_active(mut s: SdkStore, i: u64, active: bool) {
-    if s.actors[i].active == active { return }
-    s.editing_actor(i)
-    if s.actors[i].receives {
+    if s.actor(i).active == active { return }
+    if s.actor(i).receives {
         if active { s.recipients += 1u64 }
         else if s.recipients != 0u64 { s.recipients -= 1u64 }
     }
-    s.actors[i].active = active
+    let own = s.edit_actor(i)
+    own[0u64].active = active
+}
+
+/// Kinematic bodies and sleeping actors commonly have no motion to publish. Compare against the
+/// row itself because a script can have changed it independently of the previous physics pose.
+fn SdkStore.follow_body(mut s: SdkStore, i: u64, at: [f32; 3], turn: [f32; 4]) {
+    if same_bits(s.actor(i).translation, at) && same_bits(s.actor(i).rotation, turn) { return }
+    let own = s.edit_actor(i)
+    own[0u64].translation = at
+    own[0u64].rotation = turn
 }
 
 fn SdkStore.recount_recipients(mut s: SdkStore) {
     s.recipients = 0u64
-    for i in 0u64..s.actors.len() {
-        if s.actors[i].active && s.actors[i].receives { s.recipients += 1u64 }
+    for i in 0u64..s.actor_count() {
+        if s.actor(i).active && s.actor(i).receives { s.recipients += 1u64 }
     }
 }
 
@@ -220,21 +249,20 @@ pub fn SdkStore.register_behavior(mut s: SdkStore, name: str, batch: bool) {
 
 /// Removes duplicate behavior bindings with the same `name` on any actor (preserving first state).
 pub fn SdkStore.dedup_bindings(mut s: SdkStore) {
-    for ai in 0u64..s.actors.len() {
-        let nb = s.actors[ai].bindings.len()
+    for ai in 0u64..s.actor_count() {
+        let nb = s.actor(ai).bindings.len()
         if nb <= 1u64 { continue }
         let kept = Vec.with_capacity<BehaviorBinding>(nb)
         for bi in 0u64..nb {
-            let bname = s.actors[ai].bindings[bi].name
             let seen = false
             for ki in 0u64..kept.len() {
-                if kept[ki].name == bname { seen = true; break }
+                if kept[ki].name == s.actor(ai).bindings[bi].name { seen = true; break }
             }
-            if !seen { kept.push(s.actors[ai].bindings[bi].clone_binding()) }
+            if !seen { kept.push(s.actor(ai).bindings[bi].clone()) }
         }
         if kept.len() != nb {
-            s.editing_actor(ai)
-            s.actors[ai].bindings = move kept
+            let own = s.edit_actor(ai)
+            own[0u64].bindings = move kept
         }
     }
 }
@@ -287,9 +315,9 @@ pub fn SdkStore.append_snapshot_json(s: SdkStore, mut jb: JsonBuf) {
     jb.push_raw("{\"world\":")
     jb.push_str(s.world_id)
     jb.push_raw(",\"actors\":[")
-    for i in 0u64..s.actors.len() {
+    for i in 0u64..s.actor_count() {
         if i > 0u64 { jb.push_byte(44u8) }
-        let a = s.actors[i]
+        let a = s.actor(i)
         jb.push_raw("{\"id\":")
         jb.push_str(a.id)
         jb.push_raw(",\"active\":")
