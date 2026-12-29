@@ -234,7 +234,11 @@ impl world.GameplayModule for WebGameplayModule {
             return m.step_typed(mut a, tick, seat, seed, mut events, mut finish_out)
         }
         if m.inner.still { m.inner.invocations += 1u64; return .Ok(true) }
-        let view = a.make_world_view(tick, seat, seed, .None)
+        let view = if !m.inner.needs_full_view() && a.controls.input_params.is_empty() {
+            a.make_world_view_lite(tick, seat, seed)
+        } else {
+            a.make_world_view(tick, seat, seed, .None)
+        }
         let me = world.ActorRef { world_id: a.sdk.world_id.clone(), id: "world", generation: 0u32 }
         let budget = world.StepBudget.new(world.DEFAULT_GAMEPLAY_MAX_STEPS)
         let ctx = world.HookCtx.new(move view, "", "", move me, budget)
@@ -342,7 +346,9 @@ pub struct WebGameSession {
     pub material_library: world.MaterialLibrary
     pub run: world.Run<WebGameplayModule, WebPluginSet>
     pub started_as_game: bool
-    pub sound_bank: WebSoundBank
+    pub sound_bank: Option<WebSoundBank> = .None
+    sound_audio_json: str = "{}"
+    sound_limits: sound.AudioBudgets = sound.AudioBudgets.web()
     capture_captions: Option<sound.CaptionTrack> = .None
     pub log_told: u64
     pub edition: str
@@ -435,19 +441,20 @@ pub fn WebGameSession.open_owned(move world_text: str, code_bytes: [u8]) -> Resu
         }
         .None => Vec.new<world.CompiledProgramModule<pe_linked.Program>>()
     }
-    let bank = WebSoundBank.new(audio_json)
-    if bank.bank.sample_ids().len() > audio_limits.max_audio_files {
-        return .Err("graph samples exceed game.budgets.assets.maxAudioFiles")
-    }
-    bank.bank.limits = sound.AudioBudgets {
+    let sound_limits = sound.AudioBudgets {
         max_file_bytes: audio_limits.max_file_bytes, max_audio_files: audio_limits.max_audio_files
         max_audio_decoded_bytes: audio_limits.max_audio_decoded_bytes, max_audio_file_bytes: audio_limits.max_audio_file_bytes
         max_audio_stream_bytes: audio_limits.max_audio_stream_bytes, max_audio_seconds: audio_limits.max_audio_seconds
     }
-    // Seed initial sound state with opening camera and skip match.started from triggering SFX
+    // Only compile audio graphs eagerly when file-backed samples could exceed
+    // maxAudioFiles; procedural/empty sessions initialize the mixer lazily.
+    if audio_json.contains("\"file\"") || audio_json.contains("\"sample\"") || audio_json.contains("\"ir\"") {
+        if sound.GraphBank.compile(audio_json) is .Ok(gb) && gb.sample_ids().len() > audio_limits.max_audio_files {
+            return .Err("graph samples exceed game.budgets.assets.maxAudioFiles")
+        }
+    }
+    // Skip match.started from triggering SFX once the mixer is materialized.
     let told = run.events.len()
-    let named = web_named_sounds(run.state.play.named_sounds)
-    bank.feed_tick(run.state.tick, sound_scene_from_lens(run.state.play.camera), [], move named, true)
 
     .Ok(WebGameSession {
         linked: move linked
@@ -457,7 +464,9 @@ pub fn WebGameSession.open_owned(move world_text: str, code_bytes: [u8]) -> Resu
         material_library: move reading.library
         run: move run
         started_as_game
-        sound_bank: move bank
+        sound_bank: .None
+        sound_audio_json: move audio_json
+        sound_limits: sound_limits
         log_told: told
         edition: ""
         level_serial: 0u32
@@ -498,15 +507,35 @@ pub fn WebGameSession.open_boxed_owned(move world_text: str, code_bytes: [u8]) -
     unwrap_game_box(move res_box)
 }
 
+/// Lazily materializes the live `WebSoundBank` mixer on first audio render or sample bind,
+/// avoiding ~12 ms of eager DSP/reverb initialization on headless and browser simulation sessions.
+pub fn WebGameSession.ensure_sound_bank(mut g: WebGameSession) {
+    if g.sound_bank is .Some(_) { return }
+    let bank = WebSoundBank.new(g.sound_audio_json)
+    bank.bank.limits = g.sound_limits
+    let named = web_named_sounds(g.run.state.play.named_sounds)
+    let seed_tick = if g.log_told < g.run.events.len() { 0u32 } else { g.run.state.tick }
+    bank.feed_tick(seed_tick, sound_scene_from_lens(g.run.state.play.camera), [], move named, true)
+    g.sound_bank = .Some(move bank)
+    if g.log_told < g.run.events.len() {
+        g.sync_sound_after_step(false)
+    }
+}
+
 /// Bind a sealed audio sample to the same mixer as the game event stream.
 pub fn WebGameSession.bind_audio_sample(mut g: WebGameSession, id: str, data: [u8]) -> Result<(), str> {
-    match g.sound_bank.bind_sample(id, data) {
+    g.ensure_sound_bank()
+    let .Some(bank) = std.mem.take(mut g.sound_bank) else { return .Err("audio bank unavailable") }
+    let res = bank.bind_sample(id, data)
+    g.sound_bank = .Some(move bank)
+    match move res {
         .Ok(()) => { g.last_err = ""; .Ok(()) }
         .Err(e) => { g.last_err = e.clone(); .Err(e) }
     }
 }
 
 fn WebGameSession.sync_sound_after_step(mut g: WebGameSession, jumped: bool) {
+    let .Some(bank) = std.mem.take(mut g.sound_bank) else { return }
     let evs = g.run.events
     let news = Vec.new<sound.SoundNews>()
     if g.log_told > evs.len() { g.log_told = evs.len() }
@@ -520,7 +549,8 @@ fn WebGameSession.sync_sound_after_step(mut g: WebGameSession, jumped: bool) {
     g.log_told = evs.len()
     let named = web_named_sounds(g.run.state.play.named_sounds)
     let scene = sound_scene_from_lens(g.run.state.play.camera)
-    g.sound_bank.feed_tick(g.run.state.tick, scene, news.view_of(), move named, jumped)
+    bank.feed_tick(g.run.state.tick, scene, news.view_of(), move named, jumped)
+    g.sound_bank = .Some(move bank)
 }
 
 pub fn WebGameSession.advance(mut g: WebGameSession, ticks: u32) -> Result<u32, str> {
@@ -631,8 +661,11 @@ pub fn WebGameSession.reset(mut g: WebGameSession, seed_opt: Option<u32>, seat_o
     g.started_as_game = started
     g.next_cmd_seq = 1u64
     g.log_told = g.run.events.len()
-    g.sound_bank.reset_stream()
-    g.sync_sound_after_step(true)
+    if std.mem.take(mut g.sound_bank) is .Some(bank) {
+        bank.reset_stream()
+        g.sound_bank = .Some(move bank)
+        g.sync_sound_after_step(true)
+    }
     .Ok(())
 }
 
@@ -786,8 +819,11 @@ pub fn WebGameSession.install_replayed_run(mut g: WebGameSession, move restored:
     }
     g.param_previews.clear()
     g.log_told = g.run.events.len()
-    g.sound_bank.reset_stream()
-    g.sync_sound_after_step(true)
+    if std.mem.take(mut g.sound_bank) is .Some(bank) {
+        bank.reset_stream()
+        g.sound_bank = .Some(move bank)
+        g.sync_sound_after_step(true)
+    }
 }
 
 pub fn WebGameSession.restore_json(mut g: WebGameSession, rec_text: str) -> Result<(), str> {
@@ -1640,7 +1676,10 @@ pub fn WebGameSession.trigger(mut g: WebGameSession, name: str, detail_json: str
 
 /// Renders `frames` of 48 kHz stereo PCM directly from the game's live `packages/sound` mixer.
 pub fn WebGameSession.render_audio(mut g: WebGameSession, frames: u64) -> u64 {
-    let pcm = g.sound_bank.render_stereo(frames)
+    g.ensure_sound_bank()
+    let .Some(bank) = std.mem.take(mut g.sound_bank) else { return 0u64 }
+    let pcm = bank.render_stereo(frames)
+    g.sound_bank = .Some(move bank)
     let len = pcm.len()
     g.last_pcm = move pcm
     len

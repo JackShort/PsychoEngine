@@ -277,29 +277,37 @@ test "bell-yard bundle runs with controls, non-zero 48 kHz audio PCM, acoustic p
     // Trigger bell.ring event at tick 10 + verify packages/sound mixer produces real non-zero 48 kHz
     // stereo PCM at exact sample-accurate tick time (tick 10 is 9/60s + 15ms = 0.165s = frame 7920).
     mixer_test_event(mut g,"bell.ring","{}")
-    assert g.sound_bank.conductor.counts.events > 0u64
-    assert g.sound_bank.conductor.counts.scheduled > 0u64
-    assert g.sound_bank.mixer.voice_count() > 0u64
+    {
+        let .Some(sb) = g.sound_bank else { assert false; return }
+        assert sb.conductor.counts.events > 0u64
+        assert sb.conductor.counts.scheduled > 0u64
+        assert sb.mixer.voice_count() > 0u64
+    }
     assert g.render_audio(8800u64) == 17600u64
-    assert g.sound_bank.mixer.loudest > 0.01f32
+    {
+        let .Some(sb) = g.sound_bank else { assert false; return }
+        assert sb.mixer.loudest > 0.01f32
+    }
     assert pcm_has_signal(g.last_pcm.view_of())
 
     // Verify bell-yard procedural audio graphs (`throw`, `bounce`, `bell`) synthesize non-zero stereo PCM
-    let .Ok(bell_pcm) = g.sound_bank.clip_pcm("bell") else { assert false; return }
+    let .Some(sb) = std.mem.take(mut g.sound_bank) else { assert false; return }
+    let .Ok(bell_pcm) = sb.clip_pcm("bell") else { assert false; return }
     assert bell_pcm.len() == 57600u64 * 2u64
     assert pcm_has_signal(bell_pcm.view_of())
-    let .Ok(throw_pcm) = g.sound_bank.clip_pcm("throw") else { assert false; return }
+    let .Ok(throw_pcm) = sb.clip_pcm("throw") else { assert false; return }
     assert pcm_has_signal(throw_pcm.view_of())
 
     // Verify SoundBank offline mixdown + report JSON produce non-zero PCM for bell-yard finite cue `bounce`
-    let .Ok(bounce_mix) = g.sound_bank.mix("{\"samples\":256,\"events\":[{\"sample\":0,\"cue\":\"bounce\",\"gain\":0.8}]}") else { assert false; return }
+    let .Ok(bounce_mix) = sb.mix("{\"samples\":256,\"events\":[{\"sample\":0,\"cue\":\"bounce\",\"gain\":0.8}]}") else { assert false; return }
     assert bounce_mix.pcm.len() == 256u64 * 2u64
     assert pcm_has_signal(bounce_mix.pcm.view_of())
-    let .Ok(bounce_rep) = g.sound_bank.report_json() else { assert false; return }
+    let .Ok(bounce_rep) = sb.report_json() else { assert false; return }
     assert bounce_rep.contains("\"voices\":[") && bounce_rep.contains("\"cue\":\"bounce\"")
     // And an idle stream_buses step returns finite silence on all 5 stereo buses
-    let .Ok(bus_pcm) = g.sound_bank.stream_buses("[]", 256u64) else { assert false; return }
+    let .Ok(bus_pcm) = sb.stream_buses("[]", 256u64) else { assert false; return }
     assert bus_pcm.len() == 256u64 * 5u64 * 2u64
+    g.sound_bank = .Some(move sb)
 
     // Verify physics-backed acoustic occlusion across bell-yard's wall at z=-6.0
     assert WebSoundProbe.open("{}") is .Ok(.None)
@@ -936,14 +944,18 @@ test "WebSoundBank delegates 1:1 to packages/sound with all 11 DSP ops, endless 
     // Supplied assets survive game resets and are shared by the event and PCM paths.
     assert se_sess.bind_audio_sample("cooked", adpcm_bytes.view_of()) is .Ok(_)
     assert se_sess.bind_audio_sample("cooked", adpcm_bytes.view_of()) is .Err(_)
-    assert se_sess.sound_bank.mixer.adpcm_streams.len() == 1u64
+    {
+        let .Some(sb) = se_sess.sound_bank else { assert false; return }
+        assert sb.mixer.adpcm_streams.len() == 1u64
+    }
     for _ in 0u64..2u64 {
         assert se_sess.reset(.None, .None) is .Ok(_)
         assert se_sess.advance(1u32) == .Ok(1u32)
         mixer_test_event(mut se_sess,"audio", "{\"cue\":\"bed\",\"instance\":\"air\"}")
         assert se_sess.render_audio(9600u64) == 19200u64
         assert pcm_has_signal(se_sess.last_pcm.view_of())
-        assert se_sess.sound_bank.mixer.stream.active_count() == 1u64
+        let .Some(sb) = se_sess.sound_bank else { assert false; return }
+        assert sb.mixer.stream.active_count() == 1u64
     }
 }
 
@@ -2977,6 +2989,7 @@ test "web subtitles override sound and authored UI only on the corresponding fra
 /// Mixer tests inject the same simulation event the sound runtime publishes.
 /// Game.trigger is exclusively for declared, recorded gameplay triggers.
 priv fn mixer_test_event(mut g: WebGameSession, name: str, detail: str) {
+    g.ensure_sound_bank()
     g.run.events.push(world.SimEvent.new(g.run.state.tick,name,detail))
     g.sync_sound_after_step(false)
 }
