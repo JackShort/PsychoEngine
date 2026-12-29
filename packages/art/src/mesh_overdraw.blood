@@ -9,28 +9,32 @@ priv struct OverdrawCache {
     time: u64 = 0u64
 }
 
-@inline
-priv fn OverdrawCache.visit(mut cache: OverdrawCache, indices: [u32], face: u64) -> u64 {
-    let before = cache.time
-    for i in 0u64..3u64 {
-        let id = indices[face * 3u64 + i].to_u64()
-        if cache.time - cache.at[id] > 16u64 {
-            cache.at[id] = cache.time
-            cache.time += 1u64
-        }
-    }
-    cache.time - before
+@inline(always)
+@overflow(wrap)
+priv fn overdraw_visit(mut at: [u64], mut time: u64, indices: [u32], face: u64) -> u64 {
+    let before = time
+    let base = face * 3u64
+    let i0 = indices[base].to_u64()
+    if time - at[i0] > 16u64 { at[i0] = time; time += 1u64 }
+    let i1 = indices[base + 1u64].to_u64()
+    if time - at[i1] > 16u64 { at[i1] = time; time += 1u64 }
+    let i2 = indices[base + 2u64].to_u64()
+    if time - at[i2] > 16u64 { at[i2] = time; time += 1u64 }
+    time - before
 }
 
 /// Start a patch when all three corners miss the cache. Subdivide each
 /// patch once the local miss ratio reaches the target, keeping the tail
 /// with the previous cluster so tiny final fragments do not hurt locality.
+@overflow(wrap)
 priv fn overdraw_clusters(indices: [u32], vertices: u64, threshold: f32) -> Vec<u64> {
-    let cache = OverdrawCache { at: Vec.filled<u64>(vertices, 0u64), time: 17u64 }
+    let at_vec = Vec.filled<u64>(vertices, 0u64)
+    let at = at_vec.items.slice_mut(0u64, vertices)
+    let time = 17u64
     let faces = indices.len() / 3u64
     let hard: Vec<u64> = []
     for i in 0u64..faces {
-        let misses = cache.visit(indices, i)
+        let misses = overdraw_visit(mut at, mut time, indices, i)
         if i == 0u64 || misses == 3u64 { hard.push(i) }
     }
     hard.push(faces)
@@ -38,20 +42,20 @@ priv fn overdraw_clusters(indices: [u32], vertices: u64, threshold: f32) -> Vec<
     for i in 0u64..(hard.len() - 1u64) {
         let begin = hard[i]
         let end = hard[i + 1u64]
-        cache.time += 17u64
+        time += 17u64
         let misses = 0u64
-        for j in begin..end { misses += cache.visit(indices, j) }
+        for j in begin..end { misses += overdraw_visit(mut at, mut time, indices, j) }
         let limit = threshold * (misses.to_f32() / (end - begin).to_f32())
         bounds.push(begin)
-        cache.time += 17u64
+        time += 17u64
         misses = 0u64
         let count = 0u64
         for j in begin..end {
-            misses += cache.visit(indices, j)
+            misses += overdraw_visit(mut at, mut time, indices, j)
             count += 1u64
             if misses.to_f32() / count.to_f32() <= limit {
                 bounds.push(j + 1u64)
-                cache.time += 17u64
+                time += 17u64
                 misses = 0u64
                 count = 0u64
             }
@@ -64,6 +68,7 @@ priv fn overdraw_clusters(indices: [u32], vertices: u64, threshold: f32) -> Vec<
 
 /// The projected displacement from the mesh centre to the area-weighted
 /// cluster centre ranks outward-facing surfaces ahead of occluded ones.
+@overflow(wrap)
 priv fn overdraw_direction(
     vertices: [ModelVertex], indices: [u32], centre: pe_math.Vec3, start: u64, end: u64,
 ) -> f32 {
@@ -71,9 +76,10 @@ priv fn overdraw_direction(
     let normal = pe_math.Vec3.zero()
     let area = 0.0f32
     for face in start..end {
-        let a = pe_math.Vec3.from_array(vertices[indices[face * 3u64].to_u64()].pos)
-        let b = pe_math.Vec3.from_array(vertices[indices[face * 3u64 + 1u64].to_u64()].pos)
-        let c = pe_math.Vec3.from_array(vertices[indices[face * 3u64 + 2u64].to_u64()].pos)
+        let base = face * 3u64
+        let a = pe_math.Vec3.from_array(vertices[indices[base].to_u64()].pos)
+        let b = pe_math.Vec3.from_array(vertices[indices[base + 1u64].to_u64()].pos)
+        let c = pe_math.Vec3.from_array(vertices[indices[base + 2u64].to_u64()].pos)
         let n = q_cross(b.sub(a), c.sub(a))
         let w = q_length(n)
         weighted = q_madd(a.add(b).add(c), w / 3.0f32, weighted)
@@ -88,45 +94,57 @@ priv fn overdraw_direction(
 
 /// Reorder a cache-optimized triangle list without changing vertex indices
 /// or triangle winding. Equal quantized keys retain their input order.
+@overflow(wrap)
 pub fn mesh_overdraw_order(vertices: [ModelVertex], indices: [u32], threshold: f32) -> Vec<u32> {
     if vertices.is_empty() || indices.is_empty() || indices.len() % 3u64 != 0u64 { return [] }
-    for id in indices { if id.to_u64() >= vertices.len() { return [] } }
-    let bounds = overdraw_clusters(indices, vertices.len(), threshold)
-    let n = bounds.len() - 1u64
+    let vlen = vertices.len()
+    for i in 0u64..indices.len() { if indices[i].to_u64() >= vlen { return [] } }
+    let bounds = overdraw_clusters(indices, vlen, threshold)
+    let bounds_s = bounds.view_of()
+    let n = bounds_s.len() - 1u64
     let centre = pe_math.Vec3.zero()
-    for v in vertices { centre = centre.add(pe_math.Vec3.from_array(v.pos)) }
-    let count = vertices.len().to_f32()
+    for i in 0u64..vlen { centre = centre.add(pe_math.Vec3.from_array(vertices[i].pos)) }
+    let count = vlen.to_f32()
     centre = pe_math.Vec3.new(centre.x / count, centre.y / count, centre.z / count)
     let keys = Vec.with_capacity<f32>(n)
     let extent = 0.001f32
     for i in 0u64..n {
-        let key = overdraw_direction(vertices, indices, centre, bounds[i], bounds[i + 1u64])
+        let key = overdraw_direction(vertices, indices, centre, bounds_s[i], bounds_s[i + 1u64])
         keys.push(key)
         if extent < std.f32.abs(key) { extent = std.f32.abs(key) }
     }
     let offsets = Vec.filled<u64>(2048u64, 0u64)
-    let bins = Vec.with_capacity<u64>(n)
-    for value in keys {
-        let key = 0.5f32 - 0.5f32 * (value / extent)
+    let offsets_m = offsets.items.slice_mut(0u64, 2048u64)
+    let bins = Vec.filled<u64>(n, 0u64)
+    let bins_m = bins.items.slice_mut(0u64, n)
+    let keys_s = keys.view_of()
+    for i in 0u64..n {
+        let key = 0.5f32 - 0.5f32 * (keys_s[i] / extent)
         let bin = q_fma(pe_math.f32_clamp(key, 0.0f32, 1.0f32), 2047.0f32, 0.5f32).to_u64() & 2047u64
-        bins.push(bin)
-        offsets[bin] += 1u64
+        bins_m[i] = bin
+        offsets_m[bin] += 1u64
     }
     let at = 0u64
-    for i in 0u64..offsets.len() {
-        let amount = offsets[i]
-        offsets[i] = at
+    for i in 0u64..2048u64 {
+        let amount = offsets_m[i]
+        offsets_m[i] = at
         at += amount
     }
     let order = Vec.filled<u64>(n, 0u64)
+    let order_m = order.items.slice_mut(0u64, n)
     for i in 0u64..n {
-        let bin = bins[i]
-        order[offsets[bin]] = i
-        offsets[bin] += 1u64
+        let bin = bins_m[i]
+        order_m[offsets_m[bin]] = i
+        offsets_m[bin] += 1u64
     }
-    let out = Vec.with_capacity<u32>(indices.len())
-    for i in order {
-        for j in (bounds[i] * 3u64)..(bounds[i + 1u64] * 3u64) { out.push(indices[j]) }
+    let out = Vec.filled<u32>(indices.len(), 0u32)
+    let out_m = out.items.slice_mut(0u64, indices.len())
+    let out_at = 0u64
+    for k in 0u64..n {
+        let i = order_m[k]
+        let lo = bounds_s[i] * 3u64
+        let hi = bounds_s[i + 1u64] * 3u64
+        for j in lo..hi { out_m[out_at] = indices[j]; out_at += 1u64 }
     }
     move out
 }

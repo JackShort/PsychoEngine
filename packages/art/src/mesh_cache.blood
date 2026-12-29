@@ -11,23 +11,32 @@ priv struct CacheFaces {
     faces: Vec<u32>
 }
 
+@overflow(wrap)
 priv fn cache_faces(src: [u32], vertices: u64) -> Option<CacheFaces> {
     if vertices == 0u64 || src.is_empty() || src.len() % 3u64 != 0u64 { return .None }
     let counts = Vec.filled<u32>(vertices, 0u32)
-    for v in src {
-        if v.to_u64() >= vertices { return .None }
-        counts[v.to_u64()] += 1u32
-    }
-    let starts = Vec.with_capacity<u32>(vertices)
-    let off = 0u32
-    for n in counts { starts.push(off); off += n }
-    let faces = Vec.filled<u32>(src.len(), 0u32)
+    let counts_m = counts.items.slice_mut(0u64, vertices)
     for i in 0u64..src.len() {
         let v = src[i].to_u64()
-        faces[starts[v].to_u64()] = (i / 3u64).to_u32()
-        starts[v] += 1u32
+        if v >= vertices { return .None }
+        counts_m[v] += 1u32
     }
-    for i in 0u64..vertices { starts[i] -= counts[i] }
+    let starts = Vec.filled<u32>(vertices, 0u32)
+    let starts_m = starts.items.slice_mut(0u64, vertices)
+    let off = 0u32
+    for i in 0u64..vertices {
+        starts_m[i] = off
+        off += counts_m[i]
+    }
+    let faces = Vec.filled<u32>(src.len(), 0u32)
+    let faces_m = faces.items.slice_mut(0u64, src.len())
+    for i in 0u64..src.len() {
+        let v = src[i].to_u64()
+        let pos = starts_m[v]
+        faces_m[pos.to_u64()] = (i / 3u64).to_u32()
+        starts_m[v] = pos + 1u32
+    }
+    for i in 0u64..vertices { starts_m[i] -= counts_m[i] }
     .Some(CacheFaces { counts: move counts, starts: move starts, faces: move faces })
 }
 
@@ -40,37 +49,47 @@ priv const LIVE_SCORES: [f32; 9] = [
     0.0f32, 0.995f32, 0.713f32, 0.450f32, 0.404f32, 0.059f32, 0.005f32, 0.147f32, 0.006f32,
 ]
 
-@inline
+@inline(always)
 priv fn cache_score(place: u64, live: u32) -> f32 {
     CACHE_SCORES[min_u64(place, 16u64)] + LIVE_SCORES[min_u64(live.to_u64(), 8u64)]
 }
 
 /// Score the faces next to the last sixteen vertices. Include vertices
 /// displaced from that cache when updating the running face scores.
+@overflow(wrap)
 fn mesh_cache_order(src: [u32], vertices: u64) -> Vec<u32> {
     let .Some(adj) = cache_faces(src, vertices) else { return Vec.new<u32>() }
     let n = src.len() / 3u64
     let emitted = Vec.filled<bool>(n, false)
-    let scores = Vec.with_capacity<f32>(vertices)
-    for live in adj.counts { scores.push(cache_score(16u64, live)) }
-    let faces = Vec.with_capacity<f32>(n)
+    let emitted_m = emitted.items.slice_mut(0u64, n)
+    let counts_m = adj.counts.items.slice_mut(0u64, vertices)
+    let starts_s = adj.starts.view_of()
+    let faces_adj = adj.faces.items.slice_mut(0u64, src.len())
+    let scores = Vec.filled<f32>(vertices, 0.0f32)
+    let scores_m = scores.items.slice_mut(0u64, vertices)
+    for i in 0u64..vertices { scores_m[i] = cache_score(16u64, counts_m[i]) }
+    let faces = Vec.filled<f32>(n, 0.0f32)
+    let faces_m = faces.items.slice_mut(0u64, n)
     for i in 0u64..n {
         let j = i * 3u64
-        faces.push(scores[src[j].to_u64()] + scores[src[j + 1u64].to_u64()] + scores[src[j + 2u64].to_u64()])
+        faces_m[i] = scores_m[src[j].to_u64()] + scores_m[src[j + 1u64].to_u64()] + scores_m[src[j + 2u64].to_u64()]
     }
     let recent = [0u32; 19]
     let used = 0u64
     let current = 0u64
     let cursor = 1u64
-    let out = Vec.with_capacity<u32>(src.len())
+    let out = Vec.filled<u32>(src.len(), 0u32)
+    let out_m = out.items.slice_mut(0u64, src.len())
+    let out_at = 0u64
     while current < n {
         let at = current * 3u64
         let a = src[at]
         let b = src[at + 1u64]
         let c = src[at + 2u64]
-        out.push(a); out.push(b); out.push(c)
-        emitted[current] = true
-        faces[current] = 0.0f32
+        out_m[out_at] = a; out_m[out_at + 1u64] = b; out_m[out_at + 2u64] = c
+        out_at += 3u64
+        emitted_m[current] = true
+        faces_m[current] = 0.0f32
 
         let next = [0u32; 19]
         next[0u64] = a; next[1u64] = b; next[2u64] = c
@@ -83,12 +102,12 @@ fn mesh_cache_order(src: [u32], vertices: u64) -> Vec<u32> {
         used = min_u64(total, 16u64)
         for j in 0u64..3u64 {
             let v = src[at + j].to_u64()
-            let begin = adj.starts[v].to_u64()
-            let end = begin + adj.counts[v].to_u64()
+            let begin = starts_s[v].to_u64()
+            let end = begin + counts_m[v].to_u64()
             for i in begin..end {
-                if adj.faces[i].to_u64() == current {
-                    adj.faces[i] = adj.faces[end - 1u64]
-                    adj.counts[v] -= 1u32
+                if faces_adj[i].to_u64() == current {
+                    faces_adj[i] = faces_adj[end - 1u64]
+                    counts_m[v] -= 1u32
                     break
                 }
             }
@@ -97,23 +116,23 @@ fn mesh_cache_order(src: [u32], vertices: u64) -> Vec<u32> {
         let high = 0.0f32
         for i in 0u64..total {
             let v = recent[i].to_u64()
-            let count = adj.counts[v]
+            let count = counts_m[v]
             if count == 0u32 { continue }
             let value = cache_score(i, count)
-            let delta = value - scores[v]
-            scores[v] = value
-            let start = adj.starts[v].to_u64()
+            let delta = value - scores_m[v]
+            scores_m[v] = value
+            let start = starts_s[v].to_u64()
             let end = start + count.to_u64()
             for j in start..end {
-                let tri = adj.faces[j].to_u64()
-                let points = faces[tri] + delta
+                let tri = faces_adj[j].to_u64()
+                let points = faces_m[tri] + delta
                 if points > high { high = points; best = tri }
-                faces[tri] = points
+                faces_m[tri] = points
             }
         }
         current = best
         if current == n {
-            while cursor < n && emitted[cursor] { cursor += 1u64 }
+            while cursor < n && emitted_m[cursor] { cursor += 1u64 }
             current = cursor
         }
     }

@@ -173,20 +173,28 @@ priv fn reduction_input(
     if wind { weights.push(0.08f32) }
     if painted { for _ in 0u64..4u64 { weights.push(0.02f32) } }
     let n_verts = vertices.len()
-    let position = Vec.with_capacity<f32>(n_verts * 3u64)
-    let attributes = Vec.with_capacity<f32>(n_verts * weights.len())
     if joints.is_empty() && deformation.is_empty() && !wind && !painted {
+        let position = Vec.filled<f32>(n_verts * 3u64, 0.0f32)
+        let attributes = Vec.filled<f32>(n_verts * 5u64, 0.0f32)
+        let pos_m = position.items.slice_mut(0u64, n_verts * 3u64)
+        let attr_m = attributes.items.slice_mut(0u64, n_verts * 5u64)
+        let p_at = 0u64
+        let a_at = 0u64
         for i in 0u64..n_verts {
             let v = vertices[i]
-            position.push(v.pos[0u64]); position.push(v.pos[1u64]); position.push(v.pos[2u64])
-            attributes.push(v.normal[0u64].to_f32() / 127.0f32)
-            attributes.push(v.normal[1u64].to_f32() / 127.0f32)
-            attributes.push(v.normal[2u64].to_f32() / 127.0f32)
-            attributes.push(v.uv[0u64])
-            attributes.push(v.uv[1u64])
+            pos_m[p_at] = v.pos[0u64]; pos_m[p_at + 1u64] = v.pos[1u64]; pos_m[p_at + 2u64] = v.pos[2u64]
+            p_at += 3u64
+            attr_m[a_at] = v.normal[0u64].to_f32() / 127.0f32
+            attr_m[a_at + 1u64] = v.normal[1u64].to_f32() / 127.0f32
+            attr_m[a_at + 2u64] = v.normal[2u64].to_f32() / 127.0f32
+            attr_m[a_at + 3u64] = v.uv[0u64]
+            attr_m[a_at + 4u64] = v.uv[1u64]
+            a_at += 5u64
         }
         return ReductionInput { position, attributes, weights }
     }
+    let position = Vec.with_capacity<f32>(n_verts * 3u64)
+    let attributes = Vec.with_capacity<f32>(n_verts * weights.len())
     let joints_v = joints.view_of()
     let def_v = deformation.view_of()
     let has_def = !def_v.is_empty()
@@ -226,12 +234,12 @@ priv fn reduction_input(
     ReductionInput { position, attributes, weights }
 }
 
-fn ReductionInput.simplify(
-    data: ReductionInput, indices: [u32], limit: u64, error: f32, flags: u32,
+fn ReductionInput.simplify_with<E: ImpExec + Copy>(
+    data: ReductionInput, exec: E, indices: [u32], limit: u64, error: f32, flags: u32,
     locks: [u8] = [],
 ) -> (Vec<u32>, f32) fails { ImportError } {
-    let (out, report) = art.MeshoptSeam.simplify_with_attributes(
-        art.PureQemMeshopt {}, indices, data.position.view_of(), data.attributes.view_of(),
+    let (out, report) = ImpExec.simplify_mesh(
+        exec, indices, data.position.view_of(), data.attributes.view_of(),
         data.weights.view_of(), locks, art.MeshoptSimplifySpec {
             target_index_count: limit.to_u32(), target_error: error, options: flags,
             vertex_stride: 12u32, vertex_count: (data.position.len() / 3u64).to_u32(),
@@ -242,9 +250,17 @@ fn ReductionInput.simplify(
     (move out, report.result_error)
 }
 
+fn ReductionInput.simplify(
+    data: ReductionInput, indices: [u32], limit: u64, error: f32, flags: u32,
+    locks: [u8] = [],
+) -> (Vec<u32>, f32) fails { ImportError } {
+    data.simplify_with<SeqExec>(SeqExec {}, indices, limit, error, flags, locks)?
+}
+
 /// Cache ordering and first-use vertex packing apply even without decimation.
 /// Carry the source map through both fine and coarse passes.
-fn import_reduce(
+fn import_reduce_with<E: ImpExec + Copy>(
+    exec: E,
     vertices: [art.ModelVertex], indices: [u32], targets: [MorphTargetData], source: [u64],
     skinned: bool, material: art.Finish, plan: ImportLevels, budget: u64, coarse: bool,
     lock_cut: bool = false,
@@ -270,7 +286,7 @@ fn import_reduce(
         let locks: Vec<u8> = if lock && rigid_chain {
             art.meshopt_boundary_locks(shell_points(vertices).view_of(), indices)
         } else { [] }
-        let (initial, off) = input.simplify(indices, limit, max_error, flags, locks.view_of())?
+        let (initial, off) = input.simplify_with<E>(exec, indices, limit, max_error, flags, locks.view_of())?
         error = off
         selected = move initial
         let stuck = selected.is_empty() || selected.len() > limit * 2u64
@@ -290,7 +306,7 @@ fn import_reduce(
                 else { art.MESHOPT_OPT_REGULARIZE }
             selected = guard_level_uv(vertices, indices, targets.len(), move selected, limit,
                 || -> Result<Vec<u32>, ImportError> {
-                    match try input.simplify(indices, limit, max_error, safe) {
+                    match try input.simplify_with<E>(exec, indices, limit, max_error, safe) {
                         .Ok((other, _)) => .Ok(move other)
                         .Err(e) => .Err(e)
                     }
@@ -299,6 +315,14 @@ fn import_reduce(
     }
     let kept = if selected.is_empty() { indices } else { selected.view_of() }
     pack_reduced(vertices, kept, source, error, false)?
+}
+
+fn import_reduce(
+    vertices: [art.ModelVertex], indices: [u32], targets: [MorphTargetData], source: [u64],
+    skinned: bool, material: art.Finish, plan: ImportLevels, budget: u64, coarse: bool,
+    lock_cut: bool = false,
+) -> ReducedMesh fails { ImportError } {
+    import_reduce_with<SeqExec>(SeqExec {}, vertices, indices, targets, source, skinned, material, plan, budget, coarse, lock_cut)?
 }
 
 @overflow(wrap)

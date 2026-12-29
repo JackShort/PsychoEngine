@@ -454,6 +454,7 @@ pub struct ModelVertex {
 }
 
 @deterministic
+@inline(always)
 pub fn ModelVertex.new(p: pe_math.Vec3, n: pe_math.Vec3, uv: pe_math.Vec2) -> ModelVertex {
     let nn = vec3_normalize_or(n, pe_math.Vec3.unit_y())
     ModelVertex {
@@ -492,6 +493,7 @@ pub fn push_model_vertex_le(mut out: Vec<u8>, v: ModelVertex) {
 // ---------------------------------------------------------------------------
 
 @deterministic
+@inline(always)
 pub fn tangent_encode(tangent: pe_math.Vec3, handedness: f32) -> [i8; 4] {
     let t = tangent.normalize_or_zero()
     if (t.x == 0.0f32 && t.y == 0.0f32 && t.z == 0.0f32) || handedness == 0.0f32 || !std.f32.is_finite(handedness) {
@@ -514,6 +516,7 @@ pub fn tangent_decode(v: [i8; 4]) -> Option<(pe_math.Vec3, f32)> {
 }
 
 @deterministic
+@inline(always)
 priv fn mv_normal(v: ModelVertex) -> pe_math.Vec3 {
     pe_math.Vec3.new(v.normal[0u64].to_f32(), v.normal[1u64].to_f32(), v.normal[2u64].to_f32()).normalize_or_zero()
 }
@@ -529,185 +532,171 @@ pub fn tangent_transform(mut v: ModelVertex, linear_m: pe_math.Mat3) -> ModelVer
     v
 }
 
-@derive(Copy, Eq)
-priv struct CornerKey {
-    px: u32
-    py: u32
-    pz: u32
-    nx: i8
-    ny: i8
-    nz: i8
-    ux: u32
-    uy: u32
-    vert_idx: u64
+@inline(always)
+@overflow(wrap)
+priv fn tangent_corner_hash(v: ModelVertex) -> u64 {
+    let h = (std.f32.to_bits(v.pos[0u64]).to_u64() * 0x9e3779b185ebca87u64)
+        ^ (std.f32.to_bits(v.pos[1u64]).to_u64() * 0xc2b2ae3d27d4eb4fu64)
+        ^ (std.f32.to_bits(v.pos[2u64]).to_u64() * 0x165667b19e3779f9u64)
+        ^ (std.f32.to_bits(v.uv[0u64]).to_u64() * 0x85ebca77c2b2ae63u64)
+        ^ (std.f32.to_bits(v.uv[1u64]).to_u64() * 0x27d4eb2f165667c5u64)
+        ^ ((v.normal[0u64].to_u8().to_u64()
+            | (v.normal[1u64].to_u8().to_u64() << 8u64)
+            | (v.normal[2u64].to_u8().to_u64() << 16u64)) * 0x94d049bb133111ebu64)
+    h ^ (h >> 32u64)
 }
 
-priv fn corner_key_of(v: ModelVertex, vert_idx: u64) -> CornerKey {
-    CornerKey {
-        px: std.f32.to_bits(v.pos[0u64])
-        py: std.f32.to_bits(v.pos[1u64])
-        pz: std.f32.to_bits(v.pos[2u64])
-        nx: v.normal[0u64]
-        ny: v.normal[1u64]
-        nz: v.normal[2u64]
-        ux: std.f32.to_bits(v.uv[0u64])
-        uy: std.f32.to_bits(v.uv[1u64])
-        vert_idx
-    }
-}
-
-priv fn corner_key_eq(a: CornerKey, b: CornerKey) -> bool {
-    a.px == b.px && a.py == b.py && a.pz == b.pz
-        && a.nx == b.nx && a.ny == b.ny && a.nz == b.nz
-        && a.ux == b.ux && a.uy == b.uy
-}
-
-priv fn corner_key_lt(a: CornerKey, b: CornerKey) -> bool {
-    if a.px != b.px { return a.px < b.px }
-    if a.py != b.py { return a.py < b.py }
-    if a.pz != b.pz { return a.pz < b.pz }
-    if a.nx != b.nx { return a.nx < b.nx }
-    if a.ny != b.ny { return a.ny < b.ny }
-    if a.nz != b.nz { return a.nz < b.nz }
-    if a.ux != b.ux { return a.ux < b.ux }
-    if a.uy != b.uy { return a.uy < b.uy }
-    a.vert_idx < b.vert_idx
-}
-
-/// Deterministic heapsort on `CornerKey` (O(N log N), zero recursion, zero HashMap).
-@deterministic
-priv fn sort_corner_keys(mut arr: Vec<CornerKey>) {
-    let n = arr.len()
-    if n < 2u64 { return }
-    // Build max-heap
-    let start = n / 2u64
-    while start > 0u64 {
-        start -= 1u64
-        let root = start
-        while true {
-            let child = root * 2u64 + 1u64
-            if child >= n { break }
-            let swap_i = root
-            if corner_key_lt(arr[swap_i], arr[child]) { swap_i = child }
-            if child + 1u64 < n && corner_key_lt(arr[swap_i], arr[child + 1u64]) { swap_i = child + 1u64 }
-            if swap_i == root { break }
-            let tmp = arr[root]
-            arr[root] = arr[swap_i]
-            arr[swap_i] = tmp
-            root = swap_i
-        }
-    }
-    let end = n
-    while end > 1u64 {
-        end -= 1u64
-        let tmp = arr[end]
-        arr[end] = arr[0u64]
-        arr[0u64] = tmp
-        let root: u64 = 0u64
-        while true {
-            let child = root * 2u64 + 1u64
-            if child >= end { break }
-            let swap_i = root
-            if corner_key_lt(arr[swap_i], arr[child]) { swap_i = child }
-            if child + 1u64 < end && corner_key_lt(arr[swap_i], arr[child + 1u64]) { swap_i = child + 1u64 }
-            if swap_i == root { break }
-            let t2 = arr[root]
-            arr[root] = arr[swap_i]
-            arr[swap_i] = t2
-            root = swap_i
-        }
-    }
+@inline(always)
+priv fn tangent_corner_eq(a: ModelVertex, b: ModelVertex) -> bool {
+    std.f32.to_bits(a.pos[0u64]) == std.f32.to_bits(b.pos[0u64])
+        && std.f32.to_bits(a.pos[1u64]) == std.f32.to_bits(b.pos[1u64])
+        && std.f32.to_bits(a.pos[2u64]) == std.f32.to_bits(b.pos[2u64])
+        && a.normal[0u64] == b.normal[0u64]
+        && a.normal[1u64] == b.normal[1u64]
+        && a.normal[2u64] == b.normal[2u64]
+        && std.f32.to_bits(a.uv[0u64]) == std.f32.to_bits(b.uv[0u64])
+        && std.f32.to_bits(a.uv[1u64]) == std.f32.to_bits(b.uv[1u64])
 }
 
 /// Fill every vertex that holds no tangent (`tangent[3] == 0`), matching `visual/tangent.rs::generate`.
 @deterministic
+@overflow(wrap)
 pub fn tangent_generate(mut vertices: Vec<ModelVertex>, indices: [u32]) -> u64 {
-    let needs = for i in 0u64..vertices.len() {
-        if vertices[i].tangent[3u64] == 0i8 { break true }
+    let nverts = vertices.len()
+    let verts_s = vertices.view_of()
+    let needs = for i in 0u64..nverts {
+        if verts_s[i].tangent[3u64] == 0i8 { break true }
     } else { false }
     if !needs { return 0u64 }
 
-    let nverts = vertices.len()
-    let keys = Vec.with_capacity<CornerKey>(nverts)
+    // O(N) open-addressed corner deduplication (bijective ID assignment produces bit-exact tangents).
+    let cap: u64 = 16u64
+    let target_cap = nverts * 2u64
+    while cap < target_cap { cap = cap << 1u64 }
+    let mask = cap - 1u64
+    let table = Vec.filled<u32>(cap, 0xffff_ffffu32)
+    let table_m = table.items.slice_mut(0u64, cap)
+    let rep_vert = Vec.with_capacity<u32>(nverts)
+    let corner = Vec.filled<u32>(nverts, 0u32)
+    let corner_m = corner.items.slice_mut(0u64, nverts)
     for i in 0u64..nverts {
-        keys.push(corner_key_of(vertices[i], i))
-    }
-    sort_corner_keys(mut keys)
-
-    let corner = Vec.filled<u64>(nverts, 0u64)
-    let corner_count: u64 = 0u64
-    for i in 0u64..nverts {
-        if i == 0u64 || !corner_key_eq(keys[i - 1u64], keys[i]) {
-            corner_count += 1u64
+        let v = verts_s[i]
+        let slot = tangent_corner_hash(v) & mask
+        while true {
+            let cid = table_m[slot]
+            if cid == 0xffff_ffffu32 {
+                let new_id = rep_vert.len().to_u32()
+                rep_vert.push(i.to_u32())
+                table_m[slot] = new_id
+                corner_m[i] = new_id
+                break
+            }
+            if tangent_corner_eq(verts_s[rep_vert[cid.to_u64()].to_u64()], v) {
+                corner_m[i] = cid
+                break
+            }
+            slot = (slot + 1u64) & mask
         }
-        corner[keys[i].vert_idx] = corner_count - 1u64
     }
+    let corner_count = rep_vert.len()
+    let corner_s = corner.view_of()
 
     let sum0 = Vec.filled<pe_math.Vec3>(corner_count, pe_math.Vec3.zero())
     let sum1 = Vec.filled<pe_math.Vec3>(corner_count, pe_math.Vec3.zero())
     let wt0 = Vec.filled<f32>(corner_count, 0.0f32)
     let wt1 = Vec.filled<f32>(corner_count, 0.0f32)
+    let sum0_m = sum0.items.slice_mut(0u64, corner_count)
+    let sum1_m = sum1.items.slice_mut(0u64, corner_count)
+    let wt0_m = wt0.items.slice_mut(0u64, corner_count)
+    let wt1_m = wt1.items.slice_mut(0u64, corner_count)
 
     let tris = indices.len() / 3u64
     for ti in 0u64..tris {
-        let i0 = indices[ti * 3u64].to_u64()
-        let i1 = indices[ti * 3u64 + 1u64].to_u64()
-        let i2 = indices[ti * 3u64 + 2u64].to_u64()
+        let base = ti * 3u64
+        let i0 = indices[base].to_u64()
+        let i1 = indices[base + 1u64].to_u64()
+        let i2 = indices[base + 2u64].to_u64()
         if i0 >= nverts || i1 >= nverts || i2 >= nverts { continue }
-        let ids: [u64; 3] = [i0, i1, i2]
-        let p: [pe_math.Vec3; 3] = [
-            pe_math.Vec3.from_array(vertices[i0].pos),
-            pe_math.Vec3.from_array(vertices[i1].pos),
-            pe_math.Vec3.from_array(vertices[i2].pos),
-        ]
-        let uv: [pe_math.Vec2; 3] = [
-            pe_math.Vec2.from_array(vertices[i0].uv),
-            pe_math.Vec2.from_array(vertices[i1].uv),
-            pe_math.Vec2.from_array(vertices[i2].uv),
-        ]
-        let e1 = p[1u64].sub(p[0u64])
-        let e2 = p[2u64].sub(p[0u64])
-        let d1 = uv[1u64].sub(uv[0u64])
-        let d2 = uv[2u64].sub(uv[0u64])
-        let r = d1.x * d2.y - d2.x * d1.y
+        let v0 = verts_s[i0]
+        let v1 = verts_s[i1]
+        let v2 = verts_s[i2]
+        let p0 = pe_math.Vec3.from_array(v0.pos)
+        let p1 = pe_math.Vec3.from_array(v1.pos)
+        let p2 = pe_math.Vec3.from_array(v2.pos)
+        let e1 = p1.sub(p0)
+        let e2 = p2.sub(p0)
+        let d1x = v1.uv[0u64] - v0.uv[0u64]
+        let d1y = v1.uv[1u64] - v0.uv[1u64]
+        let d2x = v2.uv[0u64] - v0.uv[0u64]
+        let d2y = v2.uv[1u64] - v0.uv[1u64]
+        let r = d1x * d2y - d2x * d1y
         if std.f32.abs(r) < 1e-20f32 || !std.f32.is_finite(r) { continue }
         // Divide each component as in glam::Vec3 / f32. Rounding the
         // reciprocal first can move a tangent across an i8 midpoint.
         let det = pe_math.Vec3.splat(r)
-        let along_u = e1.scale(d2.y).sub(e2.scale(d1.y)).div(det)
-        let along_v = e2.scale(d1.x).sub(e1.scale(d2.x)).div(det)
+        let along_u = e1.scale(d2y).sub(e2.scale(d1y)).div(det)
+        let along_v = e2.scale(d1x).sub(e1.scale(d2x)).div(det)
         if !along_u.is_finite() || !along_v.is_finite() { continue }
-        for k in 0u64..3u64 {
-            let vi = ids[k]
-            let a = p[(k + 1u64) % 3u64].sub(p[k]).normalize_or_zero()
-            let b = p[(k + 2u64) % 3u64].sub(p[k]).normalize_or_zero()
-            let angle = std.f32.acos(pe_math.f32_clamp(a.dot(b), -1.0f32, 1.0f32))
-            let n = mv_normal(vertices[vi])
-            let t = along_u.sub(n.scale(along_u.dot(n))).normalize_or_zero()
-            if (t.x == 0.0f32 && t.y == 0.0f32 && t.z == 0.0f32) || !std.f32.is_finite(angle) || angle <= 0.0f32 {
-                continue
+
+        let u01 = e1.normalize_or_zero()
+        let u02 = e2.normalize_or_zero()
+        let u12 = p2.sub(p1).normalize_or_zero()
+
+        // Corner 0: edges (p1-p0, p2-p0) = (u01, u02)
+        let ang0 = std.f32.acos(pe_math.f32_clamp(u01.dot(u02), -1.0f32, 1.0f32))
+        if std.f32.is_finite(ang0) && ang0 > 0.0f32 {
+            let n0 = mv_normal(v0)
+            let t0 = along_u.sub(n0.scale(along_u.dot(n0))).normalize_or_zero()
+            if t0.x != 0.0f32 || t0.y != 0.0f32 || t0.z != 0.0f32 {
+                let c0 = corner_s[i0].to_u64()
+                if n0.cross(t0).dot(along_v) < 0.0f32 {
+                    sum1_m[c0] = sum1_m[c0].add(t0.scale(ang0)); wt1_m[c0] += ang0
+                } else {
+                    sum0_m[c0] = sum0_m[c0].add(t0.scale(ang0)); wt0_m[c0] += ang0
+                }
             }
-            let c = corner[vi]
-            if n.cross(t).dot(along_v) < 0.0f32 {
-                sum1[c] = sum1[c].add(t.scale(angle))
-                wt1[c] += angle
-            } else {
-                sum0[c] = sum0[c].add(t.scale(angle))
-                wt0[c] += angle
+        }
+        // Corner 1: edges (p2-p1, p0-p1) = (u12, -u01)
+        let ang1 = std.f32.acos(pe_math.f32_clamp(u12.dot(u01.neg()), -1.0f32, 1.0f32))
+        if std.f32.is_finite(ang1) && ang1 > 0.0f32 {
+            let n1 = mv_normal(v1)
+            let t1 = along_u.sub(n1.scale(along_u.dot(n1))).normalize_or_zero()
+            if t1.x != 0.0f32 || t1.y != 0.0f32 || t1.z != 0.0f32 {
+                let c1 = corner_s[i1].to_u64()
+                if n1.cross(t1).dot(along_v) < 0.0f32 {
+                    sum1_m[c1] = sum1_m[c1].add(t1.scale(ang1)); wt1_m[c1] += ang1
+                } else {
+                    sum0_m[c1] = sum0_m[c1].add(t1.scale(ang1)); wt0_m[c1] += ang1
+                }
+            }
+        }
+        // Corner 2: edges (p0-p2, p1-p2) = (-u02, -u12)
+        let ang2 = std.f32.acos(pe_math.f32_clamp(u02.neg().dot(u12.neg()), -1.0f32, 1.0f32))
+        if std.f32.is_finite(ang2) && ang2 > 0.0f32 {
+            let n2 = mv_normal(v2)
+            let t2 = along_u.sub(n2.scale(along_u.dot(n2))).normalize_or_zero()
+            if t2.x != 0.0f32 || t2.y != 0.0f32 || t2.z != 0.0f32 {
+                let c2 = corner_s[i2].to_u64()
+                if n2.cross(t2).dot(along_v) < 0.0f32 {
+                    sum1_m[c2] = sum1_m[c2].add(t2.scale(ang2)); wt1_m[c2] += ang2
+                } else {
+                    sum0_m[c2] = sum0_m[c2].add(t2.scale(ang2)); wt0_m[c2] += ang2
+                }
             }
         }
     }
 
     let filled: u64 = 0u64
+    let verts_m = vertices.items.slice_mut(0u64, nverts)
     for i in 0u64..nverts {
-        if vertices[i].tangent[3u64] != 0i8 { continue }
-        let c = corner[i]
-        let side1 = wt1[c] > wt0[c]
-        let s = if side1 { sum1[c] } else { sum0[c] }
-        let n = mv_normal(vertices[i])
+        if verts_m[i].tangent[3u64] != 0i8 { continue }
+        let c = corner_s[i].to_u64()
+        let side1 = wt1_m[c] > wt0_m[c]
+        let s = if side1 { sum1_m[c] } else { sum0_m[c] }
+        let n = mv_normal(verts_m[i])
         let t = s.sub(n.scale(s.dot(n)))
         if t.length_squared() > 1e-12f32 {
-            vertices[i].tangent = tangent_encode(t, if side1 { 1.0f32 } else { -1.0f32 })
+            verts_m[i].tangent = tangent_encode(t, if side1 { 1.0f32 } else { -1.0f32 })
             filled += 1u64
         }
     }

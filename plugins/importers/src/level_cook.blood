@@ -52,6 +52,7 @@ priv trait ImpExec {
     fn views_authored(e: Self, mut items: [ModelProjectionView], mf: art.ModelFile, source: [RawPrimitive], pts: [pe_math.Vec3], bases: [u64], maps: [art.MaterialTile])
     fn rig_score(e: Self, mut items: [Result<RigMix, ImportError>], chunk_sz: u64, n_bones: u64, pts: [pe_math.Vec3], ptz: [u64], pre: [RigBonePrecomp], jids: [u16], za: [Vec<bool>], two_soft_sq: f32)
     fn rig_smooth(e: Self, mut items: [Result<RigMix, ImportError>], chunk_sz: u64, n_bones: u64, pts: [pe_math.Vec3], edges: [Vec<u64>], skin: [RigMix], jids: [u16], scale: f32)
+    fn simplify_mesh(e: Self, indices: [u32], pos: [f32], attr: [f32], weights: [f32], locks: [u8], spec: art.MeshoptSimplifySpec) -> (Vec<u32>, art.MeshoptSimplifyResult)
 }
 
 @derive(Copy)
@@ -84,6 +85,9 @@ impl ImpExec for SeqExec {
         imp_seq_chunks_mut<Result<RigMix, ImportError>>(mut items, chunk_sz, |ci: u64, mut dst: [Result<RigMix, ImportError>]| {
             run_rig_smooth_chunk(ci, mut dst, chunk_sz, n_bones, pts, edges, skin, jids, scale)
         })
+    }
+    fn simplify_mesh(_e: SeqExec, indices: [u32], pos: [f32], attr: [f32], weights: [f32], locks: [u8], spec: art.MeshoptSimplifySpec) -> (Vec<u32>, art.MeshoptSimplifyResult) {
+        art.MeshoptSeam.simplify_with_attributes(art.PureQemMeshopt {}, indices, pos, attr, weights, locks, spec)
     }
 }
 
@@ -129,6 +133,9 @@ impl ImpExec for ParExec {
         pe_codec.PreparePool.par_chunks_mut<Result<RigMix, ImportError>>(mut items, chunk_sz, |ci: u64, mut dst: [Result<RigMix, ImportError>]| {
             run_rig_smooth_chunk(ci, mut dst, chunk_sz, n_bones, pts, edges, skin, jids, scale)
         })
+    }
+    fn simplify_mesh(_e: ParExec, indices: [u32], pos: [f32], attr: [f32], weights: [f32], locks: [u8], spec: art.MeshoptSimplifySpec) -> (Vec<u32>, art.MeshoptSimplifyResult) {
+        art.mesh_simplify_parallel(indices, pos, attr, weights, locks, spec)
     }
 }
 
@@ -193,8 +200,8 @@ priv fn push_prepared_piece(mut cook: LevelCook, move pp: PreparedCookPiece) {
     cook.prepared_pieces.push(move pp)
 }
 
-priv fn build_prepared_piece(
-    atlas: bool, input_triangles: u64, levels: ImportLevels,
+priv fn build_prepared_piece_with<E: ImpExec + Copy>(
+    exec: E, atlas: bool, input_triangles: u64, levels: ImportLevels,
     move fine_verts: Vec<art.ModelVertex>, move fine_idx: Vec<u32>,
     move raw_targets: Vec<MorphTargetData>, node_opt: Option<u64>, skin_opt: Option<u64>,
     move fin: art.Finish, move slot_name: Option<str>, move grown_opt: Option<GrownStrandsResult>,
@@ -209,7 +216,7 @@ priv fn build_prepared_piece(
     let fine = if atlas {
         atlas_mesh(move fine_verts, move fine_idx, !targets.is_empty())
     } else {
-        import_reduce(fine_verts.view_of(), fine_idx.view_of(), targets, [],
+        import_reduce_with<E>(exec, fine_verts.view_of(), fine_idx.view_of(), targets, [],
             skin_opt is .Some(_), fin, levels, budget, false)?
     }
     let coarse_budget = override ?? import_piece_budget(coarse_limit, count, input_triangles)
@@ -221,7 +228,7 @@ priv fn build_prepared_piece(
             atlas_mesh(fine.vertices.clone(), fine.indices.clone(), !targets.is_empty())
         }
     } else {
-        import_reduce(fine.vertices.view_of(), fine.indices.view_of(), targets, fine.source.view_of(),
+        import_reduce_with<E>(exec, fine.vertices.view_of(), fine.indices.view_of(), targets, fine.source.view_of(),
             skin_opt is .Some(_), fin, levels, coarse_budget, true)?
     }
     PreparedCookPiece {
@@ -231,6 +238,36 @@ priv fn build_prepared_piece(
     }
 }
 
+priv fn build_prepared_piece(
+    atlas: bool, input_triangles: u64, levels: ImportLevels,
+    move fine_verts: Vec<art.ModelVertex>, move fine_idx: Vec<u32>,
+    move raw_targets: Vec<MorphTargetData>, node_opt: Option<u64>, skin_opt: Option<u64>,
+    move fin: art.Finish, move slot_name: Option<str>, move grown_opt: Option<GrownStrandsResult>,
+    tress: Option<art.Tress>, override: Option<u64>, move atlas_low: Option<RawPrimitive>,
+    pre_welded: bool,
+) -> PreparedCookPiece fails { ImportError } {
+    build_prepared_piece_with<SeqExec>(
+        SeqExec {}, atlas, input_triangles, levels, move fine_verts, move fine_idx, move raw_targets,
+        node_opt, skin_opt, move fin, move slot_name, move grown_opt, tress, override, move atlas_low,
+        pre_welded,
+    )?
+}
+
+priv fn push_level_piece_with<E: ImpExec + Copy>(
+    exec: E, mut cook: LevelCook, levels: ImportLevels, move fine_verts: Vec<art.ModelVertex>,
+    move fine_idx: Vec<u32>, move raw_targets: Vec<MorphTargetData>, node_opt: Option<u64>,
+    skin_opt: Option<u64>, move fin: art.Finish, move slot_name: Option<str>,
+    move grown_opt: Option<GrownStrandsResult>, tress: Option<art.Tress>, override: Option<u64>,
+    move atlas_low: Option<RawPrimitive> = .None, pre_welded: bool = false,
+) fails { ImportError } {
+    let pp = build_prepared_piece_with<E>(
+        exec, cook.atlas, cook.input_triangles, levels, move fine_verts, move fine_idx, move raw_targets,
+        node_opt, skin_opt, move fin, move slot_name, move grown_opt, tress, override, move atlas_low,
+        pre_welded,
+    )?
+    push_prepared_piece(mut cook, move pp)
+}
+
 priv fn push_level_piece(
     mut cook: LevelCook, levels: ImportLevels, move fine_verts: Vec<art.ModelVertex>,
     move fine_idx: Vec<u32>, move raw_targets: Vec<MorphTargetData>, node_opt: Option<u64>,
@@ -238,12 +275,11 @@ priv fn push_level_piece(
     move grown_opt: Option<GrownStrandsResult>, tress: Option<art.Tress>, override: Option<u64>,
     move atlas_low: Option<RawPrimitive> = .None, pre_welded: bool = false,
 ) fails { ImportError } {
-    let pp = build_prepared_piece(
-        cook.atlas, cook.input_triangles, levels, move fine_verts, move fine_idx, move raw_targets,
+    push_level_piece_with<SeqExec>(
+        SeqExec {}, mut cook, levels, move fine_verts, move fine_idx, move raw_targets,
         node_opt, skin_opt, move fin, move slot_name, move grown_opt, tress, override, move atlas_low,
         pre_welded,
     )?
-    push_prepared_piece(mut cook, move pp)
 }
 
 priv struct PieceCookJob {
