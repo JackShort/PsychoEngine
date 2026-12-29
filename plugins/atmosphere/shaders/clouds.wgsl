@@ -844,6 +844,12 @@ fn cloud_ray_and_dist(uv: vec2f, z: f32) -> vec4f {
     return vec4f(dir, d);
 }
 
+// Trace and resolve must agree on the current 2x2 Bayer phase: [0, 2; 3, 1].
+fn cloud_on_phase(cid: vec2u) -> bool {
+    let order = 2u * ((cid.x ^ cid.y) & 1u) + (cid.y & 1u);
+    return order == (u32(f.cloud_motion.w) & 3u);
+}
+
 // ---------------------------------------------------------------------------
 // Entry Point 6: Half-Resolution Depth-Aware Volumetric Cloud Raymarch
 // ---------------------------------------------------------------------------
@@ -871,10 +877,7 @@ fn cloud_trace(@builtin(global_invocation_id) gid: vec3u) {
 
     let temporal_on = (f.cloud_ctrl.w & 1u) != 0u && f.aux.x >= 0.0;
     let is_reset = f.settings.y != 0u || !temporal_on;
-    let bayer_idx = (gid.x & 1u) | ((gid.y & 1u) << 1u);
-    var bayer_order = array<u32, 4>(0u, 2u, 3u, 1u);
-    let frame_phase = u32(f.cloud_motion.w) & 3u;
-    var should_trace = is_reset || (bayer_order[bayer_idx] == frame_phase);
+    var should_trace = is_reset || cloud_on_phase(gid.xy);
 
     // Force fresh trace at depth silhouette edges or disoccluded regions so
     // checkerboard skipping never lags behind fast pans or object silhouettes.
@@ -939,7 +942,11 @@ fn cloud_resolve(@builtin(global_invocation_id) gid: vec3u) {
         return;
     }
 
-    // Gather 3x3 depth-compatible fresh samples for variance/AABB clamping & fallback.
+    // A contiguous 3x3 around a Bayer trace contains only that one fresh
+    // sample. Its zero variance would clamp the entire history to a single
+    // jittered ray. Gather the nine fresh lattice sites instead. Keep the
+    // nearest taps for skipped sites and forced traces at silhouettes.
+    let tap_stride = select(1, 2, cloud_on_phase(gid.xy));
     let cur_sky = raw_meta.x > 19.0;
     var m1 = vec4f(0.0);
     var m2 = vec4f(0.0);
@@ -950,7 +957,7 @@ fn cloud_resolve(@builtin(global_invocation_id) gid: vec3u) {
     var count = 0.0;
     for (var oy = -1; oy <= 1; oy++) {
         for (var ox = -1; ox <= 1; ox++) {
-            let np = clamp(ipx + vec2i(ox, oy), vec2i(0), cmax);
+            let np = clamp(ipx + vec2i(ox, oy) * tap_stride, vec2i(0), cmax);
             let nm = textureLoad(cloud_raw_meta_in, np, 0);
             if nm.z <= 0.5 { continue; }
             let n_sky = nm.x > 19.0;
@@ -992,16 +999,21 @@ fn cloud_resolve(@builtin(global_invocation_id) gid: vec3u) {
         let depth_ok = (hist_sky == cur_sky) && (cur_sky || abs(hist_meta.x - raw_meta.x) < 0.50);
         if depth_ok && hist_meta.z > 0.01 {
             var clamped_h = hist_col;
-            if count > 0.5 {
+            // A skipped texel has no new observation. Re-clamping it to a
+            // different pair of noisy neighbors on every phase makes the
+            // lattice visible even at rest. Ignore subpixel camera jitter,
+            // then restore clipping as the reprojected footprint moves.
+            let motion_px = length((p_uv - uv) * vec2f(cdim));
+            let clip_weight = select(smoothstep(0.75, 2.0, motion_px), 1.0, is_fresh);
+            if count > 0.5 && clip_weight > 0.0 {
                 let mean = m1 / count;
                 let sigma = sqrt(max(vec4f(0.0), m2 / count - mean * mean));
                 let gamma = select(1.45, 1.85, !is_fresh);
                 let pad = vec4f(0.008, 0.008, 0.008, 0.02);
                 let box_lo = max(lo - pad, mean - sigma * gamma - pad);
                 let box_hi = min(hi + pad, mean + sigma * gamma + pad);
-                clamped_h = clamp(hist_col, box_lo, box_hi);
+                clamped_h = mix(hist_col, clamp(hist_col, box_lo, box_hi), clip_weight);
             }
-            let motion_px = length((p_uv - uv) * vec2f(cdim));
             if is_fresh {
                 let blend = mix(0.28, 0.86, sat(hist_meta.z)) * exp(-motion_px * 0.08);
                 out_col = mix(raw_col, clamped_h, blend);
