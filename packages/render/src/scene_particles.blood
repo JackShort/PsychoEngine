@@ -185,24 +185,47 @@ pub fn Painter.brought(mut t: Painter, mut k: Keeper, move plan: ParticlePlan, b
     .Ok(())
 }
 
-/// Works out what is in the air of `p`, for the next `draw`. `poses` are those of the sources, and
-/// `tops` those of `Air.roots`, where a game has them.
+/// Works out what is in the air of `p`, for the next `draw`. A game that keeps the emitters of the scene
+/// itself has the newer `book`. `roots` are those of `Air.roots`.
 pub fn Painter.fly_game(mut t: Painter, p: Picture, a: world.Arcade, book: world.EmitterBook, roots: [str], now: Airborne, mut rows: ParticleRows) {
     if t.particles.is_empty() { return }
-    rows.gather(t.particles[0u64].sources, t.particles[0u64].flights, a, book, roots, now, p.lens.seconds)
-    t.fly(p, book, rows.poses, rows.tops, now)
+    t.particles[0u64].fly_game(ParticleSight.of(p), a, book, roots, now, mut rows)
 }
 
+fn SceneParticles.fly_game(mut s: SceneParticles, sight: ParticleSight, a: world.Arcade, book: world.EmitterBook, roots: [str], now: Airborne, mut rows: ParticleRows) {
+    if a.history is .Some(history) && history.book.same_sources(book) {
+        rows.gather(s.sources, s.flights, a, history.book, roots, now, sight.lens.seconds)
+        s.prepare(sight, history.book, rows.poses, rows.tops, now)
+        return
+    }
+    rows.gather(s.sources, s.flights, a, book, roots, now, sight.lens.seconds)
+    s.prepare(sight, book, rows.poses, rows.tops, now)
+}
+
+/// What particles need to know of a picture.
+@derive(Copy)
+struct ParticleSight {
+    lens: Lens
+    weather: pe_math.Vec4
+    compact: bool
+    live: bool
+}
+
+fn ParticleSight.of(p: Picture) -> ParticleSight {
+    ParticleSight { lens: p.lens, weather: p.now.weather, compact: p.tier.is_compact(), live: p.live }
+}
+
+/// `poses` are those of the sources, and `tops` those of `Air.roots`, where a game has them.
 pub fn Painter.fly(mut t: Painter, p: Picture, book: world.EmitterBook, poses: [Option<FlightPose>], tops: [Option<world.EmitterPose>], now: Airborne) {
     if t.particles.is_empty() { return }
-    t.particles[0u64].prepare(p, book, poses, tops, now)
+    t.particles[0u64].prepare(ParticleSight.of(p), book, poses, tops, now)
 }
 
-priv fn SceneParticles.prepare(mut s: SceneParticles, p: Picture, book: world.EmitterBook, poses: [Option<FlightPose>], tops: [Option<world.EmitterPose>], now: Airborne) {
+priv fn SceneParticles.prepare(mut s: SceneParticles, p: ParticleSight, book: world.EmitterBook, poses: [Option<FlightPose>], tops: [Option<world.EmitterPose>], now: Airborne) {
     let _ = s.flights.enter(now.world, now.fresh, now.origin)
     let sight = p.lens.sight()
-    let view = AirView { eye: p.lens.eye, clip: sight.clip, px: sight.pixels, compact: p.tier.is_compact() }
-    s.air.prepare(tops, view, p.lens.seconds, AirWeather { wind: p.now.weather.x, rain: p.now.weather.z, snow: now.snow }, now.shown)
+    let view = AirView { eye: p.lens.eye, clip: sight.clip, px: sight.pixels, compact: p.compact }
+    s.air.prepare(tops, view, p.lens.seconds, AirWeather { wind: p.weather.x, rain: p.weather.z, snow: now.snow }, now.shown)
     s.readings.live = p.live
     s.readings.seconds = p.lens.seconds
     s.flights.prepare(book, poses, FlightMoment { tick: now.tick, alpha: now.alpha, seconds: p.lens.seconds, enabled: now.shown, offset: s.air.sprites.len().to_u32() })

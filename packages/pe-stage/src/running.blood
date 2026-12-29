@@ -456,18 +456,37 @@ priv fn RunningScene.sample_presented(
     cut: bool, pivot: Option<pe_math.Mat4>, hands: pe_render.XrOverrides,
 ) -> Result<(), str> {
     let seconds = s.picture.lens.seconds
-    s.painter.sample_materials(a.runtime, t)
-    sample_scene_lamps(mut s.painter, a, s.picture.lens.eye, pe_render.LampMoment { tick: s.ticks, alpha: t, whole: !s.picture.live }, hands)
+    let ticks = s.ticks
+    s.painter.sample_gas(a, t, s.options.effects, hands)
+    s.painter.particle_water(mut k, a.water_records)?
+    s.picture.origin = pe_render.scene_origin(a)
+    let at = pe_render.LampMoment { tick: ticks, alpha: t, whole: !s.picture.live }
+    let now = s.airborne(a, t, s.motion.begin)
+    let motion = std.mem.replace(mut s.motion, StageMotion {})
+    // Idle workers do the lamps, the decals and the particles meanwhile.
+    let moved = s.painter.sample_beside<Result<(), str>>(mut s.picture, mut s.decals, mut s.particle_rows, a, s.book, s.tops, at, now, hands, |mut painter: pe_render.Painter, picture: pe_render.Picture| -> Result<(), str> {
+        painter.sample_materials(a.runtime, t)
+        if !painter.scene.is_empty() { painter.scene[0u64].step_living(a.poses, t, seconds, cut, pivot, hands) }
+        motion.present(mut painter, mut k, a, picture, ticks, cut, t)
+    })
+    s.motion = move motion
+    moved?
     s.directives.illuminate(mut s.painter, s.picture.lens)?
     if s.painter.extras.lamps.sources is .Some(lamps) {
         for i in 0u64..std.num.min(s.picture.lamps.len(), lamps.current.len()) { s.picture.lamps[i].light = lamps.current[i] }
     }
-    if !s.painter.scene.is_empty() { s.painter.scene[0u64].step_living(a.poses, t, seconds, cut, pivot, hands) }
-    s.motion.present(mut s.painter,mut k,a,s.picture,s.ticks,cut,t)?
-    s.decals.sample(a, s.ticks, t, mut s.picture.air, hands)
-    s.sample_particles(mut k, a, t, s.motion.begin, hands)?
     s.motion.begin = .None
     .Ok(())
+}
+
+/// What the game says about its particles now.
+priv fn RunningScene.airborne(s: RunningScene, a: world.Arcade, t: f32, reset: Option<bool>) -> pe_render.Airborne {
+    pe_render.Airborne {
+        world: if a.runtime.levels is .Some(lv) { lv.transitions } else { 0u32 }
+        origin: s.picture.origin.truncate().to_array()
+        snow: s.picture.air.weather.snow
+        tick: s.ticks, alpha: t, fresh: reset ?? s.fresh, shown: s.options.effects
+    }
 }
 
 priv fn RunningScene.encode_presented(
@@ -506,17 +525,8 @@ pub fn RunningScene.sample_particles(
     s.painter.sample_gas(a, t, s.options.effects, hands)
     s.painter.particle_water(mut k, a.water_records)?
     s.picture.origin = pe_render.scene_origin(a)
-    let flight = pe_render.Airborne {
-        world: if a.runtime.levels is .Some(lv) { lv.transitions } else { 0u32 }
-        origin: s.picture.origin.truncate().to_array()
-        snow: s.picture.air.weather.snow
-        tick: s.ticks, alpha: t, fresh: reset ?? s.fresh, shown: s.options.effects
-    }
-    if a.history is .Some(history) && history.book.same_sources(s.book) {
-        s.painter.fly_game(s.picture, a, history.book, s.tops, flight, mut s.particle_rows)
-    } else {
-        s.painter.fly_game(s.picture, a, s.book, s.tops, flight, mut s.particle_rows)
-    }
+    let flight = s.airborne(a, t, reset)
+    s.painter.fly_game(s.picture, a, s.book, s.tops, flight, mut s.particle_rows)
     .Ok(())
 }
 
@@ -526,23 +536,7 @@ pub fn RunningScene.sample_decals(mut s: RunningScene, a: world.Arcade, alpha: f
 }
 
 pub fn sample_scene_lamps(mut painter: pe_render.Painter, a: world.Arcade, eye: pe_math.Vec3, at: pe_render.LampMoment, hands: pe_render.XrOverrides = pe_render.XrOverrides {}) {
-    if painter.extras.lamps.sources is .None { return }
-    if a.runtime.levels is .Some(lv) && lv.grid is .Some(grid) && grid.stream is .Some(cfg) && lv.stream is .Some(st) {
-        painter.sync_far_lamps(st, cfg, at)
-    }
-    let poses: Vec<Option<pe_render.LampPose>> = []
-    let .Some(lamps) = painter.extras.lamps.sources else { return }
-    for id in lamps.asked {
-        poses.push(match hands.lookup(a, id, at.alpha) {
-            .Some(p) => .Some(pe_render.LampPose {
-                scale: pe_math.Vec3.from_array(p.at.scale), translation: pe_math.Vec3.from_array(p.at.translation), visible: p.visible
-                rotation: pe_math.Quat.from_array(p.at.rotation)
-                light: match p.light { .Some(light) => .Some(pe_render.LampSpec.of(light.view())), .None => .None }
-            })
-            .None => .None
-        })
-    }
-    painter.sample_lamps(at, [eye], poses)
+    painter.sample_game_lamps(a, eye, at, hands)
 }
 
 /// What the card still has to answer, each with its number and how many bytes that has.

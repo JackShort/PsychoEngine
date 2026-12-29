@@ -1,0 +1,91 @@
+/// Lamps, decals and particles of a picture beside its actors. None of them looks at what the others
+/// work out, so each can have a worker of its own while the caller moves the models.
+namespace pe_render
+
+/// One of those with everything that it changes, on the way to a worker and back.
+priv enum SampleShare {
+    Lamps(SceneLamps)
+    Decals(DecalSites, PictureAir)
+    Flights(SceneParticles, ParticleRows)
+    /// Taken out
+    Away
+}
+
+/// The names that the lamps of a scene hang on, where they are now.
+priv fn SceneLamps.sample_game(mut l: SceneLamps, a: world.Arcade, eye: pe_math.Vec3, at: LampMoment, hands: XrOverrides) {
+    let poses = Vec.with_capacity<Option<LampPose>>(l.asked.len())
+    for id in l.asked {
+        poses.push(match hands.lookup(a, id, at.alpha) {
+            .Some(p) => .Some(LampPose {
+                scale: pe_math.Vec3.from_array(p.at.scale), translation: pe_math.Vec3.from_array(p.at.translation), visible: p.visible
+                rotation: pe_math.Quat.from_array(p.at.rotation)
+                light: match p.light { .Some(light) => .Some(LampSpec.of(light.view())), .None => .None }
+            })
+            .None => .None
+        })
+    }
+    l.sample(at, [eye], poses)
+}
+
+/// Samples the lamps of a scene alone, for a picture that has nothing else to do beside them.
+pub fn Painter.sample_game_lamps(mut t: Painter, a: world.Arcade, eye: pe_math.Vec3, at: LampMoment, hands: XrOverrides) {
+    t.follow_far_lamps(a, at)
+    let .Some(lamps) = std.mem.take(mut t.extras.lamps.sources) else { return }
+    lamps.sample_game(a, eye, at, hands)
+    t.extras.lamps.sources = .Some(move lamps)
+    t.extras.lamps.sampled_this_frame = true
+}
+
+/// Lamps that came or went with the cells of a streamed world.
+priv fn Painter.follow_far_lamps(mut t: Painter, a: world.Arcade, at: LampMoment) {
+    if t.extras.lamps.sources is .None { return }
+    if a.runtime.levels is .Some(lv) && lv.grid is .Some(grid) && grid.stream is .Some(cfg) && lv.stream is .Some(st) {
+        t.sync_far_lamps(st, cfg, at)
+    }
+}
+
+/// Runs `models` here and samples the lamps, the decals and the particles beside it. `models` finds a
+/// painter without lamps and particles, and `p` without its air.
+pub fn Painter.sample_beside<R>(
+    mut t: Painter, mut p: Picture, mut decals: DecalSites, mut rows: ParticleRows, a: world.Arcade, book: world.EmitterBook, tops: [str],
+    at: LampMoment, now: Airborne, hands: XrOverrides, models: |mut Painter, Picture| -> R from {},
+) -> R {
+    let sight = ParticleSight.of(p)
+    let eye = p.lens.eye
+    t.follow_far_lamps(a, at)
+    let shares = Vec.with_capacity<SampleShare>(3u64)
+    // The longest first. A worker takes the next one that nobody has begun.
+    if !t.particles.is_empty() {
+        let flights = std.mem.take(mut t.particles)
+        if (try flights.pop()) is .Ok(own) { shares.push(.Flights(move own, std.mem.replace(mut rows, ParticleRows {}))) }
+    }
+    if std.mem.take(mut t.extras.lamps.sources) is .Some(lamps) { shares.push(.Lamps(move lamps)) }
+    shares.push(.Decals(std.mem.replace(mut decals, DecalSites.none()), std.mem.replace(mut p.air, PictureAir {})))
+    let n = shares.len()
+    let out = pe_codec.PreparePool.alongside<SampleShare, R>(mut shares.slice_mut(0u64, n), |_: u64, mut one: [SampleShare]| {
+        one[0u64] = match move std.mem.replace(mut one[0u64], SampleShare.Away) {
+            .Lamps(lamps) => { lamps.sample_game(a, eye, at, hands); SampleShare.Lamps(move lamps) }
+            .Decals(sites, air) => { sites.sample(a, at.tick, at.alpha, mut air, hands); SampleShare.Decals(move sites, move air) }
+            .Flights(own, held) => { own.fly_game(sight, a, book, tops, now, mut held); SampleShare.Flights(move own, move held) }
+            .Away => SampleShare.Away
+        }
+    }, || models(mut t, p))
+    for one in move shares {
+        match move one {
+            .Lamps(lamps) => {
+                t.extras.lamps.sources = .Some(move lamps)
+                t.extras.lamps.sampled_this_frame = true
+            }
+            .Decals(sites, air) => {
+                decals = move sites
+                p.air = move air
+            }
+            .Flights(own, held) => {
+                t.particles.push(move own)
+                rows = move held
+            }
+            .Away => {}
+        }
+    }
+    out
+}
