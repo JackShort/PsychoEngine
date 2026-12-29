@@ -379,10 +379,29 @@ fn area_poly(corners:array<vec3f,4>,n:vec3f,clip:bool)->vec3f{
 }
 
 
+struct TubeSpan { e0:vec3f, e1:vec3f, fraction:f32 }
+fn tube_span(c:vec3f,hx:vec3f,n:vec3f,clip:bool)->TubeSpan{
+    let e0=c-hx;let e1=c+hx;
+    if clip{
+        let d0=dot(e0,n);let d1=dot(e1,n);
+        if d0<=0.&&d1<=0.{return TubeSpan(e0,e0,0.);}
+        if d0<0.{
+            let t=d1/(d1-d0);
+            return TubeSpan(e1-hx*(2.*t),e1,t);
+        }
+        if d1<0.{
+            let t=d0/(d0-d1);
+            return TubeSpan(e0,e0+hx*(2.*t),t);
+        }
+    }
+    return TubeSpan(e0,e1,1.);
+}
 
 
 
-fn area_corners(a:Area,p:vec3f)->array<vec3f,4>{
+
+
+fn area_corners(a:Area,p:vec3f,n:vec3f,clip:bool)->array<vec3f,4>{
     let c=a.center-p;
     let hx=a.x*a.half.x;
     if a.kind==1u{
@@ -391,7 +410,8 @@ fn area_corners(a:Area,p:vec3f)->array<vec3f,4>{
     }
     let side=cross(a.x,c);
     let b=side/max(length(side),1e-8);
-    let e0=c-hx;let e1=c+hx;
+    let span=tube_span(c,hx,n,clip);
+    let e0=span.e0;let e1=span.e1;
     let r=max(a.half.y,1e-3);
     let w0=r/max(length(cross(a.x,e0))/max(length(e0),1e-6),.1);
     let w1=r/max(length(cross(a.x,e1))/max(length(e1),1e-6),.1);
@@ -400,7 +420,7 @@ fn area_corners(a:Area,p:vec3f)->array<vec3f,4>{
 
 
 fn area_rect(a:Area,p:vec3f,n:vec3f,clip:bool)->vec3f{
-    let sum=area_poly(area_corners(a,p),n,clip);
+    let sum=area_poly(area_corners(a,p,n,clip),n,clip);
 
     return sum*select(1.,-1.,dot(sum,a.normal)>0.);
 }
@@ -425,19 +445,14 @@ fn area_light(a:Area,p:vec3f,n:vec3f,plain:bool)->vec4f{
         let m=length(v);
         return vec4f(v/max(m,1e-20),m);
     }
-    var e0=a.center-a.x*a.half.x-p;
-    var e1=a.center+a.x*a.half.x-p;
-    if plain{
-        let d0=dot(e0,n);let d1=dot(e1,n);
-        if d0<=0.&&d1<=0.{return vec4f(0.);}
-        if d0<0.{e0=e0+(e1-e0)*(d0/(d0-d1));}
-        if d1<0.{e1=e1+(e0-e1)*(d1/(d1-d0));}
-    }
+    let span=tube_span(a.center-p,a.x*a.half.x,n,plain);
+    if span.fraction<=0.{return vec4f(0.);}
+    let e0=span.e0;let e1=span.e1;
 
     let mid=e0/max(length(e0),1e-6)+e1/max(length(e1),1e-6);
     let wi=select(normalize(a.center-p),normalize(mid),dot(mid,mid)>1e-8);
     if plain{
-        return vec4f(wi,area_line(e0,e1,n,a.half.y)/max(dot(wi,n),1e-3));
+        return vec4f(wi,span.fraction*area_line(e0,e1,n,a.half.y)/max(dot(wi,n),1e-3));
     }
     return vec4f(wi,area_line(e0,e1,wi,a.half.y));
 }
@@ -474,9 +489,9 @@ fn area_lobe(rough:f32,nv:f32)->AreaLobe{
 
 
 
-fn area_gloss(light:OESceneLamp,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f32,axis:vec4f)->vec3f{
+fn area_gloss(light:OESceneLamp,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f32,axis:vec4f,plain:bool)->vec3f{
     let a=lamp_area(light);
-    var corners=area_corners(a,p);
+    var corners=area_corners(a,p,n,plain);
     let diffuse=length(area_poly(corners,n,true));
     if diffuse<=1e-12{return vec3f(0.);}
     if axis.w>0.{
@@ -7284,9 +7299,9 @@ struct Tress { surface:Reflections, gloss:vec3f, body:vec3f }
 
 
 
-fn lamp_gloss(lamp:u32,sample:Incident,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f32)->vec3f{
+fn lamp_gloss(lamp:u32,sample:Incident,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f32,plain:bool)->vec3f{
    if sample.kind==0u{return sample.radiance*gloss_lobe(n,v,sample.wi,f0,rough);}
-   if sample.kind<3u{return sample.radiance*area_gloss(lights[lamp],p,n,v,f0,rough,lobe_axis);}
+   if sample.kind<3u{return sample.radiance*area_gloss(lights[lamp],p,n,v,f0,rough,lobe_axis,plain);}
 
    var stretch=0.;
    if lobe_axis.w>0.{stretch=mix(max(.034,rough*rough),1.,lobe_axis.w*lobe_axis.w);}
@@ -7376,14 +7391,14 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
       }
       if flesh{
          lit.surface.diffuse+=sample.radiance*flesh_diffuse(s,sample.wi);
-         if dot(sample.wi,n)>0.{lit.surface.glossy+=mix(lamp_gloss(lamp,sample,p,n,v,f0,broad),lamp_gloss(lamp,sample,p,n,v,f0,tight),.85);}
+         if dot(sample.wi,n)>0.{lit.surface.glossy+=mix(lamp_gloss(lamp,sample,p,n,v,f0,broad,false),lamp_gloss(lamp,sample,p,n,v,f0,tight,false),.85);}
          run_floor=max(run_floor,luma(lit.surface.diffuse)*rough_scale);
          continue;
       }
       let facing=select(sample.cosine,dot(sample.wi,n),hair);
       if facing>0.{
          lit.surface.diffuse+=sample.radiance*(facing*inv_pdf);
-         lit.surface.glossy+=lamp_gloss(lamp,sample,p,n,v,f0,rough)*inv_pdf;
+         lit.surface.glossy+=lamp_gloss(lamp,sample,p,n,v,f0,rough,!hair)*inv_pdf;
          run_floor=max(run_floor,luma(lit.surface.diffuse)*rough_scale);
       }
       if hair{

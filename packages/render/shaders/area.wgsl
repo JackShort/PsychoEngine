@@ -58,12 +58,31 @@ fn area_poly(corners:array<vec3f,4>,n:vec3f,clip:bool)->vec3f{
     for(var i=0u;i<count;i++){sum+=area_edge(w[i],w[(i+1u)%count]);}
     return .5*sum;
 }
+// The power per metre of a tube stays constant when the horizon cuts
+// through it. Both the irradiance and the highlight see the same segment.
+struct TubeSpan { e0:vec3f, e1:vec3f, fraction:f32 }
+fn tube_span(c:vec3f,hx:vec3f,n:vec3f,clip:bool)->TubeSpan{
+    let e0=c-hx;let e1=c+hx;
+    if clip{
+        let d0=dot(e0,n);let d1=dot(e1,n);
+        if d0<=0.&&d1<=0.{return TubeSpan(e0,e0,0.);}
+        if d0<0.{
+            let t=d1/(d1-d0);
+            return TubeSpan(e1-hx*(2.*t),e1,t);
+        }
+        if d1<0.{
+            let t=d0/(d0-d1);
+            return TubeSpan(e0,e0+hx*(2.*t),t);
+        }
+    }
+    return TubeSpan(e0,e1,1.);
+}
 // Corners relative to `p` of what a surface sees: a rectangle's panel, or
 // for a tube a ribbon along its axis turned to face `p`. The ribbon is the
 // tube's width where `p` sees it broadside and widens toward each end by
 // one over the sine of the angle there, so that it subtends what the
 // isotropic line of area_light does.
-fn area_corners(a:Area,p:vec3f)->array<vec3f,4>{
+fn area_corners(a:Area,p:vec3f,n:vec3f,clip:bool)->array<vec3f,4>{
     let c=a.center-p;
     let hx=a.x*a.half.x;
     if a.kind==1u{
@@ -72,7 +91,8 @@ fn area_corners(a:Area,p:vec3f)->array<vec3f,4>{
     }
     let side=cross(a.x,c);
     let b=side/max(length(side),1e-8);
-    let e0=c-hx;let e1=c+hx;
+    let span=tube_span(c,hx,n,clip);
+    let e0=span.e0;let e1=span.e1;
     let r=max(a.half.y,1e-3);
     let w0=r/max(length(cross(a.x,e0))/max(length(e0),1e-6),.1);
     let w1=r/max(length(cross(a.x,e1))/max(length(e1),1e-6),.1);
@@ -81,12 +101,12 @@ fn area_corners(a:Area,p:vec3f)->array<vec3f,4>{
 // Vector irradiance of the rectangle per unit radiance at `p`, clipped to
 // the horizon of `n` with `clip`.
 fn area_rect(a:Area,p:vec3f,n:vec3f,clip:bool)->vec3f{
-    let sum=area_poly(area_corners(a,p),n,clip);
+    let sum=area_poly(area_corners(a,p,n,clip),n,clip);
     // Light arrives against the panel's normal: orient the sum that way.
     return sum*select(1.,-1.,dot(sum,a.normal)>0.);
 }
-// Irradiance along `n` from a line of unit intensity per unit length
-// times its length, from end `e0` to end `e1` relative to the receiver,
+// Irradiance along `n` from a segment of unit total intensity,
+// from end `e0` to end `e1` relative to the receiver,
 // both above its horizon. A tube of radius `r` bounds the near field.
 fn area_line(e0:vec3f,e1:vec3f,n:vec3f,r:f32)->f32{
     let l0=max(length(e0),1e-6);let l1=max(length(e1),1e-6);
@@ -106,19 +126,14 @@ fn area_light(a:Area,p:vec3f,n:vec3f,plain:bool)->vec4f{
         let m=length(v);
         return vec4f(v/max(m,1e-20),m);
     }
-    var e0=a.center-a.x*a.half.x-p;
-    var e1=a.center+a.x*a.half.x-p;
-    if plain{
-        let d0=dot(e0,n);let d1=dot(e1,n);
-        if d0<=0.&&d1<=0.{return vec4f(0.);}
-        if d0<0.{e0=e0+(e1-e0)*(d0/(d0-d1));}
-        if d1<0.{e1=e1+(e0-e1)*(d1/(d1-d0));}
-    }
+    let span=tube_span(a.center-p,a.x*a.half.x,n,plain);
+    if span.fraction<=0.{return vec4f(0.);}
+    let e0=span.e0;let e1=span.e1;
     // An isotropic line of intensity I in all carries I/length per metre.
     let mid=e0/max(length(e0),1e-6)+e1/max(length(e1),1e-6);
     let wi=select(normalize(a.center-p),normalize(mid),dot(mid,mid)>1e-8);
     if plain{
-        return vec4f(wi,area_line(e0,e1,n,a.half.y)/max(dot(wi,n),1e-3));
+        return vec4f(wi,span.fraction*area_line(e0,e1,n,a.half.y)/max(dot(wi,n),1e-3));
     }
     return vec4f(wi,area_line(e0,e1,wi,a.half.y));
 }
@@ -155,9 +170,9 @@ fn area_lobe(rough:f32,nv:f32)->AreaLobe{
 // `axis.w` the lobe stretches along `axis` as gloss_lobe's does: the
 // source squeezes across the reflected ray by as much, which keeps the
 // lobe's energy.
-fn area_gloss(light:OESceneLamp,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f32,axis:vec4f)->vec3f{
+fn area_gloss(light:OESceneLamp,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f32,axis:vec4f,plain:bool)->vec3f{
     let a=lamp_area(light);
-    var corners=area_corners(a,p);
+    var corners=area_corners(a,p,n,plain);
     let diffuse=length(area_poly(corners,n,true));
     if diffuse<=1e-12{return vec3f(0.);}
     if axis.w>0.{

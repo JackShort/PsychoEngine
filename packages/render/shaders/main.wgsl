@@ -1005,9 +1005,9 @@ struct Tress { surface:Reflections, gloss:vec3f, body:vec3f }
 // A lamp's highlight. Rectangles and tubes integrate the lobe over their
 // shape; spheres move it to their point nearest the reflected ray and
 // widen it by their size (area.wgsl).
-fn lamp_gloss(lamp:u32,sample:Incident,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f32)->vec3f{
+fn lamp_gloss(lamp:u32,sample:Incident,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f32,plain:bool)->vec3f{
    if sample.kind==0u{return sample.radiance*gloss_lobe(n,v,sample.wi,f0,rough);}
-   if sample.kind<3u{return sample.radiance*area_gloss(lights[lamp],p,n,v,f0,rough,lobe_axis);}
+   if sample.kind<3u{return sample.radiance*area_gloss(lights[lamp],p,n,v,f0,rough,lobe_axis,plain);}
    // A stretched lobe gathers more of a sphere along its stretch.
    var stretch=0.;
    if lobe_axis.w>0.{stretch=mix(max(.034,rough*rough),1.,lobe_axis.w*lobe_axis.w);}
@@ -1097,14 +1097,14 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
       }
       if flesh{
          lit.surface.diffuse+=sample.radiance*flesh_diffuse(s,sample.wi);
-         if dot(sample.wi,n)>0.{lit.surface.glossy+=mix(lamp_gloss(lamp,sample,p,n,v,f0,broad),lamp_gloss(lamp,sample,p,n,v,f0,tight),.85);}
+         if dot(sample.wi,n)>0.{lit.surface.glossy+=mix(lamp_gloss(lamp,sample,p,n,v,f0,broad,false),lamp_gloss(lamp,sample,p,n,v,f0,tight,false),.85);}
          run_floor=max(run_floor,luma(lit.surface.diffuse)*rough_scale);
          continue;
       }
       let facing=select(sample.cosine,dot(sample.wi,n),hair);
       if facing>0.{
          lit.surface.diffuse+=sample.radiance*(facing*inv_pdf);
-         lit.surface.glossy+=lamp_gloss(lamp,sample,p,n,v,f0,rough)*inv_pdf;
+         lit.surface.glossy+=lamp_gloss(lamp,sample,p,n,v,f0,rough,!hair)*inv_pdf;
          run_floor=max(run_floor,luma(lit.surface.diffuse)*rough_scale);
       }
       if hair{
