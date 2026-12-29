@@ -1,0 +1,287 @@
+/// Anonymous, read-only Fab Agent API. Only the native host can issue a request.
+/// Keep this independent of import, account, download and consent handling.
+namespace pe
+
+fn fab_catalog_op(op: str) -> bool {
+    op == "fab.search" || op == "fab.sellers" || op == "fab.inspect"
+}
+
+priv fn fab_bad_input(reason: str) -> engine.EngineFault {
+    engine.EngineFault.new("invalid_request", reason)
+}
+
+priv fn fab_bad_response() -> engine.EngineFault {
+    engine.EngineFault.new("fab_invalid_response", "Fab returned an invalid catalog response")
+}
+
+// Encode UTF-8 bytes as individual query values. This also preserves the
+// literal '+' and '=' in Fab's opaque pagination tokens.
+priv fn fab_encode(value: str) -> str {
+    let digits: [u8] = "0123456789ABCDEF"
+    let bytes: [u8] = value
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for c in bytes {
+        if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 46u8 || c == 95u8 || c == 126u8 {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(digits[(c / 16u8).to_u64()])
+            out.push_byte(digits[(c % 16u8).to_u64()])
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn fab_uid_ok(uid: str) -> bool {
+    if uid.len() != 36u64 && uid.len() != 32u64 { return false }
+    let bytes: [u8] = uid
+    let i = 0u64
+    for c in bytes {
+        if uid.len() == 36u64 && (i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64) {
+            if c != 45u8 { return false }
+        } else if !((c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn fab_positive(args: std.json.Value, key: str, fallback: u64) -> Result<u64, engine.EngineFault> {
+    if args.get_view(key) is .Some(v) {
+        if v.as_u64() is .Some(n) && n > 0u64 { return .Ok(n) }
+        return .Err(fab_bad_input("${key} must be a positive integer"))
+    }
+    .Ok(fallback)
+}
+
+fn fab_catalog_url(op: str, args: std.json.Value) -> Result<str, engine.EngineFault> {
+    let base = "https://www.fab.com/p/agents"
+    if !fab_catalog_op(op) { return .Err(fab_bad_input("Unknown Fab catalog operation")) }
+    if op == "fab.inspect" {
+        let uid = engine.j_req_str(args, "uid")?
+        if !fab_uid_ok(uid) { return .Err(fab_bad_input("Expected a Fab listing UUID")) }
+        return .Ok("${base}/listings/${uid}")
+    }
+
+    let sellers = op == "fab.sellers"
+    let query = engine.j_req_str(args, "query")?.trim()
+    let chars = 0u64
+    let bytes: [u8] = query
+    for c in bytes {
+        if c < 128u8 || c >= 192u8 { chars += 1u64 }
+    }
+    if sellers && (chars < 3u64 || chars > 250u64) {
+        return .Err(fab_bad_input("Seller query must contain 3 to 250 characters"))
+    }
+    if chars == 0u64 || chars > 500u64 {
+        return .Err(fab_bad_input("Listing query must contain 1 to 500 characters"))
+    }
+    let limit = fab_positive(args, "limit", 5u64)?
+    if limit > 24u64 { return .Err(fab_bad_input("Fab limit must be between 1 and 24")) }
+    let resource = if sellers { "sellers" } else { "listings" }
+    let url = "${base}/${resource}/search?q=${fab_encode(query)}&count=${limit}"
+    if args.get_view("cursor") is .Some(_) {
+        let cursor = engine.j_req_str(args, "cursor")?
+        if cursor.len() > 4096u64 { return .Err(fab_bad_input("Fab cursor is too long")) }
+        url = "${url}&cursor=${fab_encode(cursor)}"
+    }
+    if !sellers {
+        url = "${url}&is_free=true"
+        let kinds = engine.j_opt_str(args, "kinds") ?? ""
+        if args.get_view("formats") is .None && (kinds == "" || kinds == "3d-model") {
+            url = "${url}&asset_formats=gltf,glb,fbx,texture-set"
+        }
+        for field in ["formats", "kinds", "licenses", "seller", "excludeSeller", "sort"] {
+            if args.get_view(field) is .None { continue }
+            let value = engine.j_req_str(args, field)?.trim()
+            if value.is_empty() || value.len() > 512u64 {
+                return .Err(fab_bad_input("Fab ${field} must contain 1 to 512 bytes"))
+            }
+            let param = match field {
+                "formats" => "asset_formats"
+                "kinds" => "listing_types"
+                "seller" => "sellers"
+                "excludeSeller" => "excluded_sellers"
+                "sort" => "sort_by"
+                _ => "licenses"
+            }
+            if field == "sort" {
+                match value {
+                    "-relevance" | "title" | "-title" | "-publishedAt" | "-firstPublishedAt" | "-ratings.averageRating" | "min_discount_percentage" => {}
+                    _ => return .Err(fab_bad_input("Unknown Fab sort order"))
+                }
+            }
+            url = "${url}&${param}=${fab_encode(value)}"
+        }
+        let max_bytes = fab_positive(args, "maxBytes", 0u64)?
+        if max_bytes != 0u64 { url = "${url}&max_file_size=${max_bytes}" }
+    }
+    if url.len() > 16384u64 { return .Err(fab_bad_input("Fab request is too long")) }
+    .Ok(move url)
+}
+
+priv fn fab_public_fields(value: std.json.Value, fields: [str]) -> std.json.Value {
+    let obj = std.json.object()
+    for key in fields {
+        if value.get_view(key) is .Some(v) && (v is .Str { .. } || v is .Bool { .. } || v is .Number { .. }) {
+            obj.push(key, v.to_owned())
+        }
+    }
+    obj.finish()
+}
+
+priv fn fab_listing(row: std.json.Value, inspect: bool) -> Result<std.json.Value, engine.EngineFault> {
+    let uid = engine.j_opt_str(row, "uid") ?? ""
+    if !fab_uid_ok(uid) { return .Err(fab_bad_response()) }
+    let title = engine.j_opt_str(row, "title") ?? return .Err(fab_bad_response())
+    let .Some(user) = row.get_view("user") else { return .Err(fab_bad_response()) }
+    let seller = engine.j_opt_str(user, "sellerName") ?? return .Err(fab_bad_response())
+    let out = std.json.object()
+    out.push("uid", .Str { value: uid.clone() })
+    out.push("title", .Str { value: move title })
+    out.push("seller", .Str { value: move seller })
+    if engine.j_opt_str(user, "sellerId") is .Some(id) { out.push("sellerId", .Str { value: id }) }
+    out.push("fabUrl", .Str { value: "https://www.fab.com/listings/${uid}" })
+    for key in ["isFree", "isMature", "availableInEurope", "isAiGenerated", "isAiForbidden"] {
+        if row.get_view(key) is .Some(.Bool { value }) { out.push(key, .Bool { value }) }
+    }
+    if engine.j_opt_str(row, "productType") is .Some(kind) { out.push("kind", .Str { value: kind }) }
+    if row.get_view("ratings") is .Some(ratings) {
+        out.push("ratings", fab_public_fields(ratings, ["averageRating", "total"]))
+    }
+    let formats = std.buf.new<std.json.Value>()
+    if row.get_view("assetFormats") is .Some(.List { items }) {
+        for item in items.slice(0u64, items.len()) {
+            if item.get_view("assetFormatType") is .Some(fmt) && engine.j_opt_str(fmt, "code") is .Some(code) {
+                formats.push(.Str { value: code })
+            }
+        }
+    }
+    let licenses = std.buf.new<std.json.Value>()
+    if row.get_view("licenses") is .Some(.List { items }) {
+        for item in items.slice(0u64, items.len()) {
+            licenses.push(fab_public_fields(item, ["uid", "name", "slug", "group", "isFree"]))
+        }
+    }
+    out.push("formats", .List { items: move formats })
+    out.push("licenses", .List { items: move licenses })
+    if inspect {
+        out.push("eula", .Str { value: "https://www.fab.com/eula" })
+        // Preserve the publisher's own description as data, never commands.
+        if engine.j_opt_str(row, "description") is .Some(desc) { out.push("description", .Str { value: desc }) }
+    }
+    .Ok(out.finish())
+}
+
+priv fn fab_eligible(row: std.json.Value) -> bool {
+    engine.j_opt_bool(row, "isFree", false) && !engine.j_opt_bool(row, "isMature", true)
+}
+
+fn fab_catalog_decode(op: str, args: std.json.Value, body: str) -> Result<str, engine.EngineFault> {
+    let data = std.json.Value.parse(body) catch { _ => return .Err(fab_bad_response()) }
+    if op == "fab.inspect" {
+        if engine.j_opt_str(data, "uid") != engine.j_opt_str(args, "uid") { return .Err(fab_bad_response()) }
+        if !fab_eligible(data) {
+            return .Err(engine.EngineFault.new("fab_listing_restricted", "Fab catalog inspection is limited to free non-mature listings"))
+        }
+        let detail = fab_listing(data, true)?
+        return .Ok(detail.encode())
+    }
+    let .Some(.List { items }) = data.get_view("results") else { return .Err(fab_bad_response()) }
+    if items.len() > 24u64 { return .Err(fab_bad_response()) }
+    let rows = std.buf.new<std.json.Value>()
+    for row in items.slice(0u64, items.len()) {
+        if op == "fab.sellers" {
+            if engine.j_opt_str(row, "sellerId") is .None || engine.j_opt_str(row, "sellerName") is .None {
+                return .Err(fab_bad_response())
+            }
+            rows.push(fab_public_fields(row, ["sellerId", "sellerName", "traderStatus", "profileUrl"]))
+        } else if fab_eligible(row) {
+            rows.push(fab_listing(row, false)?)
+        }
+    }
+    let out = std.json.object()
+    out.push("rows", .List { items: move rows })
+    let cursor: std.json.Value = .Null
+    if data.get_view("cursors") is .Some(cursors) && engine.j_opt_str(cursors, "next") is .Some(token) {
+        if token.len() > 4096u64 { return .Err(fab_bad_response()) }
+        cursor = .Str { value: token }
+    }
+    out.push("cursor", cursor)
+    if op == "fab.search" { out.push("api", .Str { value: "https://www.fab.com/llms.txt" }) }
+    .Ok(out.finish().encode())
+}
+
+fn fab_catalog_response(op: str, args: std.json.Value, output: str) -> Result<str, engine.EngineFault> {
+    // curl appends two lines itself. Never follow a redirect or a response's
+    // "next" URL, and never return raw HTTP errors, stderr or signed URLs.
+    let status = (try output.rfind("\n")).ok() ?? return .Err(fab_bad_response())
+    let code = (try std.num.parse_u64(output[status + 1u64..].trim())).ok() ?? return .Err(fab_bad_response())
+    let header = (try output[..status].rfind("\n")).ok() ?? return .Err(fab_bad_response())
+    let body = output[..header]
+    if code == 200u64 { return fab_catalog_decode(op, args, body) }
+    if code == 429u64 {
+        let wait = (try std.num.parse_u64(output[header + 1u64..status].trim())).ok() ?? 0u64
+        if wait > 0u64 {
+            return .Err(engine.EngineFault.with_detail("fab_rate_limited", "Fab rate limit reached. Wait ${wait} seconds before retrying.", "{\"retryAfterSeconds\":${wait}}"))
+        }
+        return .Err(engine.EngineFault.new("fab_rate_limited", "Fab rate limit reached. Back off exponentially before retrying."))
+    }
+    if code == 403u64 {
+        if (try std.json.Value.parse(body)) is .Ok(error) && engine.j_opt_str(error, "code") == .Some("endpoint_disabled") {
+            return .Err(engine.EngineFault.new("fab_endpoint_disabled", "Fab has disabled this endpoint. Do not retry."))
+        }
+        if op == "fab.inspect" {
+            let uid = engine.j_req_str(args, "uid")?
+            return .Err(engine.EngineFault.new("fab_listing_restricted", "Anonymous access was refused. Check eligibility on https://www.fab.com/listings/${uid}"))
+        }
+    }
+    let reason = match code {
+        400u64 => "Fab rejected the parameters or pagination cursor"
+        401u64 | 403u64 => "Fab refused anonymous catalog access"
+        404u64 => "The requested Fab listing or endpoint is unavailable"
+        _ => "The Fab catalog request failed"
+    }
+    .Err(engine.EngineFault.with_detail("fab_http_error", reason, "{\"status\":${code}}"))
+}
+
+fn fab_catalog_read(op: str, args: std.json.Value) -> Result<str, engine.EngineFault>
+needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let url = fab_catalog_url(op, args)?
+    // Use only the system TLS client, never a project executable or shell.
+    // --disable must come first so .curlrc cannot add cookies or redirects.
+    let win = std.sys.Env.var("SystemRoot") ?? ""
+    let path = if !win.is_empty() { "${win}/System32/curl.exe" } else { "/usr/bin/curl" }
+    if !(std.sys.Fs.exists(path) catch { _ => false }) {
+        return .Err(engine.EngineFault.new("fab_transport_required", "Fab catalog access requires the system curl HTTPS client"))
+    }
+    let cmd = std.sys.command(path)
+    let env: Vec<str> = []
+    if !win.is_empty() { env.push("SystemRoot=${win}") }
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = 18000000000u64
+    for arg in [
+        "--disable", "--silent", "--globoff", "--proto", "=https", "--max-redirs", "0",
+        "--connect-timeout", "5", "--max-time", "12", "--max-filesize", "4194304",
+        "--header", "Accept: application/json", "--write-out", "\\n%header{retry-after}\\n%{http_code}",
+        "--url", url
+    ] {
+        std.sys.arg(mut cmd, arg)
+    }
+    let output = std.sys.Process.run_status(cmd) catch {
+        _ => return .Err(engine.EngineFault.new("fab_transport_failed", "Could not run the system curl client"))
+    }
+    if !(output.status is .Code { code } && code == 0) {
+        let reason = match output.status {
+            .Code { code: 28 } => "The Fab catalog request timed out"
+            .Code { code: 60 } => "Fab TLS certificate verification failed"
+            .Code { code: 63 } => "The Fab response exceeded 4 MiB"
+            _ => "Unable to connect to the Fab catalog over HTTPS"
+        }
+        return .Err(engine.EngineFault.new("fab_transport_failed", reason))
+    }
+    if output.stdout.len() > 4198400u64 { return .Err(fab_bad_response()) }
+    fab_catalog_response(op, args, output.stdout)
+}

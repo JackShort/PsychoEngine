@@ -1,0 +1,80 @@
+namespace pe
+
+test "fab_catalog builds only anonymous search URLs and encodes opaque values" {
+    let args = std.json.Value.parse(r##"{
+        "query":"fir & ice?雪","limit":3,"cursor":"+A/=&&","formats":"fbx,glb","kinds":"3d-model",
+        "licenses":"cc-by","seller":"a","excludeSeller":"b","maxBytes":999,"sort":"-publishedAt",
+        "session":"private","token":"private","url":"https://example.com"
+    }"##)?
+    let url = fab_catalog_url("fab.search", args)?
+    assert url == "https://www.fab.com/p/agents/listings/search?q=fir%20%26%20ice%3F%E9%9B%AA&count=3&cursor=%2BA%2F%3D%26%26&is_free=true&asset_formats=fbx%2Cglb&listing_types=3d-model&licenses=cc-by&sellers=a&excluded_sellers=b&sort_by=-publishedAt&max_file_size=999"
+    assert fab_catalog_url("fab.sellers", args)? == "https://www.fab.com/p/agents/sellers/search?q=fir%20%26%20ice%3F%E9%9B%AA&count=3&cursor=%2BA%2F%3D%26%26"
+    assert fab_catalog_url("fab.acquire", args) is .Err(_)
+    assert fab_catalog_url("fab.files", args) is .Err(_)
+}
+
+test "fab_catalog rejects malformed inputs before transport" {
+    for bad in [
+        r##"{"query":" "}"##, r##"{"query":"oak","limit":0}"##, r##"{"query":"oak","limit":25}"##,
+        r##"{"query":"oak","limit":2.5}"##, r##"{"query":"oak","sort":"bad"}"##,
+        r##"{"query":"oak","maxBytes":-1}"##, r##"{"query":"oak","cursor":false}"##
+    ] {
+        let args = std.json.Value.parse(bad)?
+        assert fab_catalog_url("fab.search", args) is .Err(_)
+    }
+    let bad = std.json.Value.parse(r##"{"query":"Ω雪","uid":"../listings/123/download-info"}"##)?
+    assert fab_catalog_url("fab.sellers", bad) is .Err(_)
+    assert fab_catalog_url("fab.inspect", bad) is .Err(_)
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let .Err(fault) = fab_catalog_read("fab.inspect", bad) else { assert false; return }
+        assert fault.code == "invalid_request"
+    }
+}
+
+test "fab_catalog maps free non-mature search results and cursor without leaking transport data" {
+    let args = std.json.Value.parse(r##"{"query":"oak"}"##)?
+    let response = r##"{
+        "results":[
+            {"uid":"fedcba98-7654-3210-0123-456789abcdef","title":"Oak","isFree":true,"isMature":false,
+             "availableInEurope":false,"user":{"sellerName":"Example","sellerId":"123"},
+             "assetFormats":[{"assetFormatType":{"code":"glb"}}],"licenses":[{"name":"Personal"}]},
+            {"title":"Restricted","isMature":true,"isFree":true},
+            {"title":"Paid","isMature":false,"isFree":false},
+            {"title":"Unknown","isFree":true}
+        ],"cursors":{"next":"secret+/="},"next":"https://example.com"
+    }"##
+    let raw = fab_catalog_decode("fab.search", args, response)?
+    let mapped = std.json.Value.parse(raw)?
+    assert engine.j_opt_str(mapped, "cursor") == .Some("secret+/=")
+    let .Some(.List { items }) = mapped.get_view("rows") else { assert false; return }
+    assert items.len() == 1u64
+    assert engine.j_opt_str(items[0u64], "seller") == .Some("Example")
+    assert engine.j_field_json(items[0u64], "formats") == .Some("[\"glb\"]")
+    assert !raw.contains("example.com")
+}
+
+test "fab_catalog maps seller and listing detail and drops signed and payment metadata" {
+    let args = std.json.Value.parse(r##"{"uid":"fedcba98-7654-3210-0123-456789abcdef"}"##)?
+    assert fab_catalog_url("fab.inspect", args)? == "https://www.fab.com/p/agents/listings/fedcba98-7654-3210-0123-456789abcdef"
+    let detail = r##"{"uid":"fedcba98-7654-3210-0123-456789abcdef","title":"Oak","user":{"sellerName":"Example"},
+        "isFree":true,"isMature":false,"licenses":[{"isFree":true,"name":"Personal","offerId":"unknown"}],
+        "thumbnails":[{"url":"private"}],"externalUrl":"private"}"##
+    let mapped = fab_catalog_decode("fab.inspect", args, detail)?
+    assert mapped.contains("https://www.fab.com/eula")
+    assert mapped.contains("Personal") && !mapped.contains("offerId") && !mapped.contains("private")
+    let sellers = r##"{"results":[{"sellerId":"42","sellerName":"Example","other":"ignored"}],"cursors":{"next":null}}"##
+    let raw = fab_catalog_decode("fab.sellers", args, sellers)?
+    assert raw.contains("Example") && !raw.contains("ignored")
+}
+
+test "fab_catalog returns stable failures and never retries or follows redirects" {
+    let args = std.json.Value.parse(r##"{"query":"oak"}"##)?
+    let .Err(limited) = fab_catalog_response("fab.search", args, "{}\n73\n429") else { assert false; return }
+    assert limited.code == "fab_rate_limited"
+    assert limited.detail_json == "{\"retryAfterSeconds\":73}"
+    let .Err(disabled) = fab_catalog_response("fab.search", args, "{\"code\":\"endpoint_disabled\"}\n\n403") else { assert false; return }
+    assert disabled.code == "fab_endpoint_disabled"
+    assert fab_catalog_response("fab.search", args, "https://example.com\n\n302") is .Err(_)
+    assert fab_catalog_response("fab.search", args, "<html/>\n\n200") is .Err(_)
+    assert fab_catalog_response("fab.search", args, "{\"results\":[]}\n\n200") is .Ok(_)
+}
