@@ -141,15 +141,21 @@ priv fn sort_clusters_by_byte(mut clusters: Vec<Cluster>) {
 // ---------------------------------------------------------------------------
 
 priv struct CachedPara {
-    key: str
+    key: [u8; 32]
     para: Paragraph
     bytes: u64
     used: u64
 }
 
+priv struct EvictItem {
+    used: u64
+    bytes: u64
+}
+
 pub struct Fonts {
     pub faces: Vec<Font>
     priv cache: Vec<CachedPara>
+    priv cache_slots: Vec<u32>
     priv total_bytes: u64
     priv stamp: u64
 }
@@ -158,6 +164,7 @@ pub fn Fonts.empty() -> Fonts {
     Fonts {
         faces: Vec.new<Font>()
         cache: Vec.new<CachedPara>()
+        cache_slots: Vec.new<u32>()
         total_bytes: 0u64
         stamp: 0u64
     }
@@ -196,6 +203,7 @@ pub fn Fonts.add_face(mut f: Fonts, name: str, move bytes: Vec<u8>, face_index: 
         raster: move raster
     })
     f.cache.clear()
+    f.cache_slots.clear()
     f.total_bytes = 0u64
     f.stamp = 0u64
 }
@@ -343,35 +351,142 @@ priv fn Fonts.shape_piece_plain(
     line
 }
 
+priv fn cache_key_hash(key: [u8; 32]) -> u64 {
+    key[0u64].to_u64()
+        | (key[1u64].to_u64() << 8u64)
+        | (key[2u64].to_u64() << 16u64)
+        | (key[3u64].to_u64() << 24u64)
+        | (key[4u64].to_u64() << 32u64)
+        | (key[5u64].to_u64() << 40u64)
+        | (key[6u64].to_u64() << 48u64)
+        | (key[7u64].to_u64() << 56u64)
+}
+
+priv fn cache_key_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0u64..32u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn sift_down_evict(mut items: Vec<EvictItem>, start: u64, end: u64) {
+    let root = start
+    while true {
+        let child = root * 2u64 + 1u64
+        if child >= end { break }
+        let best = child
+        let right = child + 1u64
+        if right < end && items[right].used > items[best].used {
+            best = right
+        }
+        if items[root].used >= items[best].used { break }
+        items.swap(root, best)
+        root = best
+    }
+}
+
+priv fn sort_evict_by_used(mut items: Vec<EvictItem>) {
+    let n = items.len()
+    if n <= 1u64 { return }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_evict(mut items, start, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        items.swap(0u64, end)
+        sift_down_evict(mut items, 0u64, end)
+    }
+}
+
+priv fn Fonts.cache_rebuild_index(mut f: Fonts) {
+    let n = f.cache.len()
+    if n == 0u64 {
+        f.cache_slots.clear()
+        return
+    }
+    let cap: u64 = 64u64
+    while n * 10u64 >= cap * 7u64 {
+        cap *= 2u64
+    }
+    let slots = Vec.with_capacity<u32>(cap)
+    for _ in 0u64..cap { slots.push(0u32) }
+    let mask = cap - 1u64
+    for ci in 0u64..n {
+        let pos = cache_key_hash(f.cache[ci].key) & mask
+        while slots[pos] != 0u32 {
+            pos = (pos + 1u64) & mask
+        }
+        slots[pos] = (ci + 1u64).to_u32()
+    }
+    f.cache_slots = move slots
+}
+
+priv fn Fonts.cache_find(f: Fonts, key: [u8; 32]) -> Option<u64> {
+    let cap = f.cache_slots.len()
+    if cap == 0u64 { return .None }
+    let mask = cap - 1u64
+    let pos = cache_key_hash(key) & mask
+    while true {
+        let slot = f.cache_slots[pos]
+        if slot == 0u32 { return .None }
+        let ci = (slot - 1u32).to_u64()
+        if cache_key_eq(f.cache[ci].key, key) { return .Some(ci) }
+        pos = (pos + 1u64) & mask
+    }
+    .None
+}
+
+priv fn Fonts.cache_insert(mut f: Fonts, key: [u8; 32], move para: Paragraph, bytes: u64) {
+    f.trim_cache(bytes)
+    f.stamp += 1u64
+    f.total_bytes += bytes
+    let ci = f.cache.len()
+    f.cache.push(CachedPara {
+        key
+        para: move para
+        bytes
+        used: f.stamp
+    })
+    let cap = f.cache_slots.len()
+    if cap == 0u64 || f.cache.len() * 10u64 >= cap * 7u64 {
+        f.cache_rebuild_index()
+    } else {
+        let mask = cap - 1u64
+        let pos = cache_key_hash(key) & mask
+        while f.cache_slots[pos] != 0u32 {
+            pos = (pos + 1u64) & mask
+        }
+        f.cache_slots[pos] = (ci + 1u64).to_u32()
+    }
+}
+
 priv fn Fonts.trim_cache(mut f: Fonts, incoming_bytes: u64) {
     if f.cache.len() < MAX_CACHE_ENTRIES && f.total_bytes + incoming_bytes <= MAX_CACHE_BYTES {
         return
     }
     let target_entries = if f.cache.len() >= MAX_CACHE_ENTRIES { MAX_CACHE_ENTRIES / 2u64 } else { f.cache.len() }
     let byte_target = if incoming_bytes >= MAX_CACHE_BYTES { 0u64 } else { u64_min(MAX_CACHE_BYTES - incoming_bytes, MAX_CACHE_BYTES / 2u64) }
-    // Evict oldest LRU entries by sorting indices by `used`
+    // Evict oldest LRU entries by sorting (used, bytes) ascending in O(N log N)
     let n = f.cache.len()
-    let used_vals = Vec.with_capacity<u64>(n)
-    for i in 0u64..n { used_vals.push(f.cache[i].used) }
-    // Sort used_vals ascending
-    let i: u64 = 1u64
-    while i < n {
-        let j = i
-        while j > 0u64 && used_vals[j - 1u64] > used_vals[j] {
-            used_vals.swap(j - 1u64, j)
-            j -= 1u64
-        }
-        i += 1u64
+    let items = Vec.with_capacity<EvictItem>(n)
+    for i in 0u64..n {
+        items.push(EvictItem { used: f.cache[i].used, bytes: f.cache[i].bytes })
     }
+    sort_evict_by_used(mut items)
     let rem_entries = n
     let rem_bytes = f.total_bytes
     let evict: u64 = 0u64
     while evict < n && (rem_entries > target_entries || rem_bytes > byte_target) {
         rem_entries -= 1u64
+        let eb = items[evict].bytes
+        rem_bytes = if rem_bytes > eb { rem_bytes - eb } else { 0u64 }
         evict += 1u64
     }
     if evict == 0u64 { return }
-    let cutoff = used_vals[evict - 1u64]
+    let cutoff = items[evict - 1u64].used
     let kept = Vec.with_capacity<CachedPara>(n - evict)
     let new_bytes: u64 = 0u64
     while f.cache.len() > 0u64 {
@@ -383,9 +498,10 @@ priv fn Fonts.trim_cache(mut f: Fonts, incoming_bytes: u64) {
     }
     f.cache = move kept
     f.total_bytes = new_bytes
+    f.cache_rebuild_index()
 }
 
-priv fn make_plain_cache_key(text: str, style: TextStyle, w_centi: i64) -> str {
+priv fn make_plain_cache_key(text: str, style: TextStyle, w_centi: i64) -> [u8; 32] {
     let h = pe_codec.Blake3Hasher.new()
     h.update_str("plain|")
     h.update_str(text)
@@ -402,7 +518,7 @@ priv fn make_plain_cache_key(text: str, style: TextStyle, w_centi: i64) -> str {
     h.update_str(style.align)
     h.update_str(style.lang)
     h.update_u64_le(w_centi.to_u64())
-    h.finish_hex()
+    h.finish_bytes()
 }
 
 /// Shapes and wraps plain single-style text into a `Paragraph`.
@@ -410,12 +526,10 @@ pub fn Fonts.paragraph(mut f: Fonts, text: str, style: TextStyle, width: f32) ->
     let w = if !style.wrap { F32_INF } else { f32_max(width, 0.0f32) }
     let w_centi: i64 = if w < 1.0e12f32 { std.f32.round(w * 100.0f32).to_i64() } else { 9223372036854775807i64 }
     let key = make_plain_cache_key(text, style, w_centi)
-    for ci in 0u64..f.cache.len() {
-        if f.cache[ci].key == key {
-            f.stamp += 1u64
-            f.cache[ci].used = f.stamp
-            return f.cache[ci].para.clone_para()
-        }
+    if f.cache_find(key) is .Some(ci) {
+        f.stamp += 1u64
+        f.cache[ci].used = f.stamp
+        return f.cache[ci].para.clone_para()
     }
 
     let result = Paragraph.empty()
@@ -527,15 +641,7 @@ pub fn Fonts.paragraph(mut f: Fonts, text: str, style: TextStyle, width: f32) ->
     ]
 
     if text.len() <= MAX_CACHE_BYTES {
-        f.trim_cache(text.len())
-        f.stamp += 1u64
-        f.total_bytes += text.len()
-        f.cache.push(CachedPara {
-            key
-            para: result.clone_para()
-            bytes: text.len()
-            used: f.stamp
-        })
+        f.cache_insert(key, result.clone_para(), text.len())
     }
     result
 }
@@ -697,7 +803,7 @@ priv fn Fonts.shape_rich_range(
     line
 }
 
-priv fn make_rich_cache_key(runs: [Run], base: TextStyle, w: f32) -> str {
+priv fn make_rich_cache_key(runs: [Run], base: TextStyle, w: f32) -> [u8; 32] {
     let h = pe_codec.Blake3Hasher.new()
     h.update_str("rich|")
     h.update_f32_le(w)
@@ -716,19 +822,17 @@ priv fn make_rich_cache_key(runs: [Run], base: TextStyle, w: f32) -> str {
         h.update_u32_le(r.image[0u64])
         h.update_u32_le(r.image[1u64])
     }
-    h.finish_hex()
+    h.finish_bytes()
 }
 
 /// Shapes and wraps runs of differently styled text & inline icons as one paragraph.
 pub fn Fonts.rich(mut f: Fonts, runs: [Run], base: TextStyle, width: f32) -> Paragraph {
     let w = if base.wrap { f32_max(width, 0.0f32) } else { F32_INF }
     let key = make_rich_cache_key(runs, base, w)
-    for ci in 0u64..f.cache.len() {
-        if f.cache[ci].key == key {
-            f.stamp += 1u64
-            f.cache[ci].used = f.stamp
-            return f.cache[ci].para.clone_para()
-        }
+    if f.cache_find(key) is .Some(ci) {
+        f.stamp += 1u64
+        f.cache[ci].used = f.stamp
+        return f.cache[ci].para.clone_para()
     }
 
     let text_buf = std.bytes.Bytes.new()
@@ -796,15 +900,7 @@ pub fn Fonts.rich(mut f: Fonts, runs: [Run], base: TextStyle, width: f32) -> Par
     result.size = [std.f32.ceil(max_w), std.f32.ceil(sum_h)]
 
     if full_text.len() <= MAX_CACHE_BYTES {
-        f.trim_cache(full_text.len())
-        f.stamp += 1u64
-        f.total_bytes += full_text.len()
-        f.cache.push(CachedPara {
-            key
-            para: result.clone_para()
-            bytes: full_text.len()
-            used: f.stamp
-        })
+        f.cache_insert(key, result.clone_para(), full_text.len())
     }
     result
 }
