@@ -109,6 +109,24 @@ pub fn read_project_text(root: str, path: str) -> pe_plugin.Answer needs { std.s
     .Text { text }
 }
 
+/// A file of the project's folder: returns `.Text` for valid UTF-8 so text/JSON callers
+/// (`AuthorCtx.file`, `dependency_reads`, `kits`) work unchanged, and raw `.Bytes` for
+/// binary inputs (WAV, PNG, etc.) so `AuthorCtx.file_bytes` never corrupts binary payloads.
+pub fn read_project_answer(root: str, path: str) -> pe_plugin.Answer needs { std.sys.Fs } {
+    let full = match resolve_project_path(root, path) {
+        .Ok(p) => p
+        .Err(f) => return refusal(f)
+    }
+    if !(std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }) { return .Nothing }
+    let stat = std.sys.Fs.stat(full) catch { std.sys.IoError { .. } => return refusal(EngineFault.new("io_error", "`$path` cannot be read.")) }
+    if stat.len > MAX_TEXT_FILE { return refusal(EngineFault.new("file_too_large", "`$path` is larger than ${MAX_TEXT_FILE / 1048576u64} MiB.")) }
+    let bytes = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => return refusal(EngineFault.new("io_error", "`$path` cannot be read.")) }
+    match (try std.text.from_utf8(bytes.clone())) {
+        .Ok(text) => .Text { text }
+        .Err(_) => .Bytes { bytes }
+    }
+}
+
 /// Whether `path` is beneath the folder `home`, both with `/` or `\` between their parts.
 fn lies_within(path: str, home: str) -> bool {
     let p: [u8] = path
@@ -254,7 +272,7 @@ pub layer Errands.Folder(libraries: Vec<pe_script.ScriptLibrary>): Errands needs
     fn run(root: str, ask: pe_plugin.Ask) -> pe_plugin.Answer {
         match ask {
             .Record { .. } => .Nothing
-            .File { path } => read_project_text(root, path)
+            .File { path } => read_project_answer(root, path)
             .Stored { digest, format } => match read_stored(root, digest, format) {
                 .Ok(.Some(bytes)) => .Bytes { bytes: bytes.clone() }
                 .Ok(.None) => .Nothing

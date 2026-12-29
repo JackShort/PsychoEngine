@@ -207,3 +207,63 @@ test "water_sample_validation_enforces_finite_upward_normal" {
     let bad_sample = try validate_water_sample(inverted)
     assert bad_sample.is_err()
 }
+
+test "author_ctx_file_bytes_preserves_binary_payloads_and_text_replies" {
+    let ctx = AuthorCtx.new(GrantSet.empty().with(.Read), "rev-1")
+    // First ask pauses with Waiting and records Ask.File { path }
+    let first = try ctx.file_bytes("assets/raw/tone.wav")
+    assert first is .Err(.Waiting)
+    let open = ctx.take_open()
+    assert open == .Some(.File { path: "assets/raw/tone.wav" })
+
+    // Supply non-UTF-8 binary payload (PNG/WAV bytes with 0x89, 0xFF, 0xFE, 0x00, 0x80)
+    let raw_bin: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0xFFu8, 0xFEu8, 0x00u8, 0x80u8]
+    ctx.answer(.File { path: "assets/raw/tone.wav" }, .Bytes { bytes: raw_bin.clone() })
+    let got_bin = ctx.file_bytes("assets/raw/tone.wav")?
+    assert got_bin is .Some(_)
+    if got_bin is .Some(b) {
+        assert b.len() == raw_bin.len()
+        for i in 0u64..raw_bin.len() {
+            assert b[i] == raw_bin[i]
+        }
+    }
+
+    // Text replies also convert losslessly to exact UTF-8 bytes via file_bytes, while file() keeps text semantics
+    ctx.answer(.File { path: "notes/hello.txt" }, .Text { text: "hello utf8" })
+    let got_txt_bytes = ctx.file_bytes("notes/hello.txt")?
+    assert got_txt_bytes == .Some(std.bytes.of_str("hello utf8"))
+    let got_txt = ctx.file("notes/hello.txt")?
+    assert got_txt == .Some("hello utf8")
+
+    // Missing file returns .None
+    ctx.answer(.File { path: "notes/missing.bin" }, .Nothing)
+    assert (ctx.file_bytes("notes/missing.bin")?) is .None
+
+    // Refused answer propagates PluginError.Refused
+    ctx.answer(.File { path: "notes/secret.bin" }, .Refused { code: "denied", message: "blocked", details: "{}" })
+    let denied = try ctx.file_bytes("notes/secret.bin")
+    assert denied is .Err(.Refused { code: "denied", .. })
+}
+
+test "carry_info_defaults_empty_extensions_and_checks_membership" {
+    // Existing struct-literal callers omit `extensions` and get empty default
+    let basic = CarryInfo {
+        from_level: "yard"
+        to_level: "cellar"
+        carried_entities: ["player"]
+    }
+    assert basic.extensions.is_empty()
+    assert !basic.has_extension("audio")
+
+    // Explicit plugin extension carry list matches Rust Carry::extensions
+    let with_exts = CarryInfo {
+        from_level: "yard"
+        to_level: "cellar"
+        carried_entities: ["player"]
+        extensions: ["audio", "vfx"]
+    }
+    assert with_exts.extensions.len() == 2u64
+    assert with_exts.has_extension("audio")
+    assert with_exts.has_extension("vfx")
+    assert !with_exts.has_extension("character-animation")
+}

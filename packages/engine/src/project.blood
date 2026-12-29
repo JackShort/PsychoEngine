@@ -1249,7 +1249,7 @@ pub fn Project.validate_issues(p: Project) -> Vec<str> {
 }
 
 /// What the engine itself asks of scripts, assets, materials, animations, emitters and levels, beyond what a game needs to be played.
-priv fn Project.own_issues(p: Project) -> Vec<str> {
+priv fn Project.core_own_issues(p: Project) -> Vec<str> {
     let issues = Vec.new<str>()
     let linked = match linked_binding(p.game.rules, p.scripts) {
         .Ok(binding) => binding is .Some(_)
@@ -1264,6 +1264,15 @@ priv fn Project.own_issues(p: Project) -> Vec<str> {
     for part in ["levels", "animation", "emitters", "materials", "assets"] {
         let more = p.issues_of(part)
         for i in 0u64..more.len() { issues.push(more[i].clone()) }
+    }
+    issues
+}
+
+priv fn Project.own_issues(p: Project) -> Vec<str> {
+    let issues = p.core_own_issues()
+    let plug_issues = plugin_config_issues(p)
+    for i in 0u64..plug_issues.len() {
+        issues.push("${plug_issues[i].path} ${plug_issues[i].message}")
     }
     issues
 }
@@ -1292,6 +1301,24 @@ pub fn Project.validate_since(p: Project, before: Project) -> Result<(), EngineF
     let now = p.validate_issues()
     if now.is_empty() { return .Ok(()) }
     refuse_issues(new_lines(now, before.validate_issues()))
+}
+
+/// Validates `p` against `before` including host-registered `WorldPlugin.validate_project` hooks
+/// (preserving step-by-step repair by only refusing issues introduced since `before`).
+pub fn Project.validate_since_with_host(p: Project, before: Project, host: EnginePluginHost) -> Result<(), EngineFault> {
+    p.validate_since(before)?
+    let host_now = host.validate_world_plugins(p)
+    if host_now.is_empty() { return .Ok(()) }
+    let now_lines = Vec.with_capacity<str>(host_now.len())
+    for i in 0u64..host_now.len() {
+        now_lines.push("${host_now[i].path} ${host_now[i].message}")
+    }
+    let host_prev = host.validate_world_plugins(before)
+    let prev_lines = Vec.with_capacity<str>(host_prev.len())
+    for i in 0u64..host_prev.len() {
+        prev_lines.push("${host_prev[i].path} ${host_prev[i].message}")
+    }
+    refuse_issues(new_lines(now_lines, prev_lines))
 }
 
 priv fn Project.can_validate_without_scene_reparse(p: Project, before: Project) -> bool {
@@ -1622,10 +1649,20 @@ test "project: played_json stores the primary scene once, keeps secondary scenes
 }
 
 /// Report the canonical rule, path, and message of each failed check (matching Rust
-/// `service.rs::"project.validate"` + `world::schema::Issue`). A shader warning remains
-/// actionable on a valid project and never turns into a failed edit by itself.
+/// `service.rs::"project.validate"` + `world::schema::Issue` + `WorldPlugin::validate_project`).
+/// A shader warning remains actionable on a valid project and never turns into a failed edit by itself.
 fn project_validation(p: Project, rev: str) -> Result<str, EngineFault> needs { Errands } {
+    project_validation_with_hooks(p, rev, .None, .None)
+}
+
+fn project_validation_with_hooks(
+    p: Project,
+    rev: str,
+    validate_hook: Option<PluginValidateHook>,
+    world_hooks: Option<WorldPluginHooks>,
+) -> Result<str, EngineFault> needs { Errands } {
     let issues = Vec.new<std.json.Value>()
+    let seen_plugin = std.Set.new<str>()
     let read = pe_project.game_project_playable(p.files)
     for issue in read.issues {
         if issue.is_later() { continue }
@@ -1635,7 +1672,29 @@ fn project_validation(p: Project, rev: str) -> Result<str, EngineFault> needs { 
         set_member(mut row, "message", text_value(issue.message))
         issues.push(move row)
     }
-    for msg in p.own_issues() {
+    for pi in plugin_config_issues(p) {
+        let key = "${pi.path}|${pi.message}"
+        if !seen_plugin.contains(key) {
+            let _ = seen_plugin.insert(move key)
+            let row = empty_object()
+            set_member(mut row, "rule", text_value(pi.rule))
+            set_member(mut row, "path", text_value(pi.path))
+            set_member(mut row, "message", text_value(pi.message))
+            issues.push(move row)
+        }
+    }
+    for wi in validate_world_plugins_with_hooks(p, validate_hook, world_hooks) {
+        let key = "${wi.path}|${wi.message}"
+        if !seen_plugin.contains(key) {
+            let _ = seen_plugin.insert(move key)
+            let row = empty_object()
+            set_member(mut row, "rule", text_value(wi.rule))
+            set_member(mut row, "path", text_value(wi.path))
+            set_member(mut row, "message", text_value(wi.message))
+            issues.push(move row)
+        }
+    }
+    for msg in p.core_own_issues() {
         let row = empty_object()
         set_member(mut row, "rule", text_value("project.compile"))
         set_member(mut row, "message", text_value(msg))

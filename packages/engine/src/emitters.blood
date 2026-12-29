@@ -2,14 +2,15 @@
 /// draws them: when each one is born follows from the rate and the time.
 namespace engine
 
-priv const MAX_RATE: f64 = 1000000000.0
+priv const MAX_RATE: f64 = 20000.0
+priv const MAX_SOURCE: f64 = 8192.0
 /// Ticks in a second of a game.
 priv const TICKS: f64 = 60.0
 
 /// The fields of `simulation` and of its parts, with their kind and their range. The kinds are
 /// `number`, `whole`, `flag`, `color`, `text`, `two` and `three` numbers, and `group`.
 priv const EMITTER_FIELDS: [(str, str, str, f64, f64); 74] = [
-    ("", "space", "text", 0.0, 0.0), ("", "capacity", "whole", 1.0, 4294967295.0), ("", "burst", "whole", 0.0, 4294967295.0),
+    ("", "space", "text", 0.0, 0.0), ("", "capacity", "whole", 1.0, MAX_SOURCE), ("", "burst", "whole", 0.0, MAX_SOURCE),
     ("", "lifetime", "number", 0.01, 3600.0), ("", "start", "number", 0.0, 86400.0), ("", "seed", "whole", 0.0, 4294967295.0),
     ("", "velocity", "three", -100.0, 100.0), ("", "spread", "three", 0.0, 100.0), ("", "volume", "three", 0.0, 200.0),
     ("", "outward", "number", -200.0, 200.0), ("", "acceleration", "three", -100.0, 100.0), ("", "drag", "number", 0.0, 20.0),
@@ -111,7 +112,7 @@ fn check_emitter(own: std.json.Value) -> Result<(), EngineFault> {
     let named = kind == "smoke" || kind == "dust" || kind == "mist" || kind == "motes" || kind == "embers"
     if !named || !world.valid_color(j_req_str(own, "color")?) { return .Err(emitter_fault("Emitter needs the kind smoke, dust, mist, motes or embers, and a color such as #ffd27d")) }
     let .Some(rate) = own.get_view("rate") else { return .Err(emitter_fault("Emitter needs a rate")) }
-    if !number_fits(rate, 0.0, MAX_RATE) { return .Err(emitter_fault("Emitter.rate needs a number from 0 on")) }
+    if !number_fits(rate, 0.0, MAX_RATE) { return .Err(emitter_fault("Emitter.rate needs a number from 0 to 20000")) }
     let .Some(s) = part(own, "simulation") else { return .Ok(()) }
     check_group("Emitter.simulation", "", s)?
     let space = j_opt_str(s, "space") ?? "local"
@@ -237,6 +238,21 @@ priv fn told_or(s: std.json.Value, name: str, move without: std.json.Value) -> s
     match part(s, name) { .Some(found) => found, .None => without }
 }
 
+/// Expands authored `Emitter.simulation.collision` with Rust `particles::Collision` defaults
+/// (`floor: Option<f32>`, `restitution: f32 = 0.0`, `extinguishInWater: bool = false`).
+priv fn expand_collision(s: std.json.Value) -> std.json.Value {
+    let .Some(c) = part(s, "collision") else { return std.json.Value.Null }
+    let out = empty_object()
+    let floor_val = match part(c, "floor") {
+        .Some(fv) => match fv.as_f64() { .Some(n) => std.json.Value.from_f64(n), .None => std.json.Value.Null }
+        .None => std.json.Value.Null
+    }
+    set_member(mut out, "floor", move floor_val)
+    set_member(mut out, "restitution", std.json.Value.from_f64(j_opt_f64(c, "restitution", 0.0)))
+    set_member(mut out, "extinguishInWater", std.json.Value.Bool { value: j_opt_bool(c, "extinguishInWater", false) })
+    move out
+}
+
 /// `particles.inspect`: how many particles each emitter with a `simulation` has at a time.
 fn inspect_particles(p: Project, args: std.json.Value, mut out: std.json.Value) -> Result<(), EngineFault> {
     let seconds = j_opt_f64(args, "seconds", 0.0)
@@ -271,7 +287,7 @@ fn inspect_particles(p: Project, args: std.json.Value, mut out: std.json.Value) 
         for count in [("peakDemand", peak), ("active", w.active), ("liveDemand", w.requested), ("liveDeficit", w.requested - w.active), ("births", w.births), ("admitted", w.admitted), ("drops", w.births - w.admitted), ("firstOrdinal", w.first)] {
             set_member(mut row, count.0, std.json.Value.from_u64(count.1))
         }
-        set_member(mut row, "collision", told_or(s, "collision", std.json.Value.Null))
+        set_member(mut row, "collision", expand_collision(s))
         set_member(mut row, "wind", std.json.Value.from_f64(j_opt_f64(s, "wind", 0.5)))
         set_member(mut row, "rain", std.json.Value.from_f64(j_opt_f64(s, "rain", 0.0)))
         set_member(mut row, "seed", std.json.Value.from_u64(whole_of(j_opt_f64(s, "seed", 1.0))))

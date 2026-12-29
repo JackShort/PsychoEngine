@@ -10,6 +10,7 @@ impl pe_plugin.AuthorPlugin for NotesPlugin {
     fn register_commands(_p: NotesPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
         reg.register(pe_plugin.CommandDef { name: "notes.add", domain: "notes", grant: .Some(.Stage), effect: .Edit, signature: "base text", result: "object", summary: "Write a note." })?
         reg.register(pe_plugin.CommandDef { name: "notes.look", domain: "notes", grant: .Some(.Read), effect: .Read, signature: "digest", result: "object", summary: "Read the note." })?
+        reg.register(pe_plugin.CommandDef { name: "notes.cook_keep", domain: "notes", grant: .Some(.Read), effect: .Read, signature: "path", result: "object", summary: "Read binary file and keep product without mutating records." })?
     }
     fn register_schemas(_p: NotesPlugin, mut _reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {}
     fn execute_command(_p: NotesPlugin, mut ctx: pe_plugin.AuthorCtx, cmd: str, args_json: str) -> str fails { pe_plugin.PluginError } {
@@ -19,6 +20,15 @@ impl pe_plugin.AuthorPlugin for NotesPlugin {
             let bytes = ctx.stored(j_opt_str(args, "digest") ?? "", "txt")?
             let kept = match bytes { .Some(b) => std.text.from_utf8_lossy(b.view_of()), .None => "nothing" }
             return "{\"note\":$note,\"kept\":\"$kept\"}"
+        }
+        if cmd == "notes.cook_keep" {
+            let path = j_opt_str(args, "path") ?? ""
+            let .Some(raw) = ctx.file_bytes(path)? else {
+                fail pe_plugin.refused("not_found", "missing file", "{}")
+            }
+            let len = raw.len()
+            let digest = ctx.keep("bin", move raw)
+            return "{\"digest\":\"$digest\",\"bytes\":$len}"
         }
         // Written before it asks, so a call that starts over must not count.
         ctx.write("documents/draft.json", "{}")
@@ -133,5 +143,46 @@ test "a script that the compiler refuses names its lines" {
         assert told("fn other() -> str { \"\" }").starts_with("script_refused: ")
         let far = told("pub fn note() -> str {\n    let v: Vec<u64> = []\n    \"$${v[3]}\"\n}")
         assert far.starts_with("script_failed: ") && far.contains("index")
+    }
+}
+
+test "read-only plugin command persists ctx.keep blobs and reads binary files bit-exact via file_bytes" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, ShaderCompiler.Unavailable, Errands.Folder(words()) } {
+        let root = fresh_folder("keep_binary")
+        // Non-UTF-8 WAV/PNG binary payload with invalid UTF-8 sequences (0xFF, 0xFE, 0x89, 0x80, 0xC0, 0x00)
+        let raw_bin: Vec<u8> = [0x52u8, 0x49u8, 0x46u8, 0x46u8, 0xFFu8, 0xFEu8, 0x00u8, 0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x80u8, 0xC0u8]
+        assert (try std.sys.Fs.write("$root/notes/raw.bin", raw_bin.clone())).is_ok()
+        let expected_digest = pe_codec.digest(raw_bin.view_of())
+
+        let svc = notes_service(root)
+        let opened = match svc.call("session.open", "{\"branch\":\"main\"}") { .Ok(t) => t, .Err(_) => "" }
+        let (sid, first) = (field(opened, "session"), field(opened, "revision"))
+        assert sid != "" && first != ""
+
+        // dryRun: true must NOT write kept blobs to disk, even though file_bytes reads bit-exact bytes
+        let dry_out = ask(mut svc, "notes.cook_keep", "{\"session\":\"$sid\",\"path\":\"notes/raw.bin\",\"dryRun\":true}")
+        assert field(dry_out, "digest") == expected_digest
+        assert dry_out.contains("\"bytes\":13")
+        assert !(std.sys.Fs.exists("$root/.engine/blobs/$expected_digest") catch { _ => true })
+
+        // Normal read-only call (ctx.changed.is_empty()) MUST persist ctx.keep blob to .engine/blobs/<digest>
+        let live_out = ask(mut svc, "notes.cook_keep", "{\"session\":\"$sid\",\"path\":\"notes/raw.bin\"}")
+        assert field(live_out, "digest") == expected_digest
+        assert head_of(svc) == first
+        let stored = match read_stored(root, expected_digest, "bin") {
+            .Ok(.Some(b)) => move b
+            _ => { assert false; return }
+        }
+        assert stored.len() == raw_bin.len()
+        for i in 0u64..raw_bin.len() {
+            assert stored[i] == raw_bin[i]
+        }
+
+        // UTF-8 text files still return .Text from read_project_answer AND convert cleanly through file_bytes
+        assert (try std.sys.Fs.write("$root/notes/plain.txt", std.bytes.of_str("utf8-ok"))).is_ok()
+        assert read_project_answer(root, "notes/plain.txt") is .Text { text: "utf8-ok" }
+        assert read_project_answer(root, "notes/raw.bin") is .Bytes { .. }
+        let txt_out = ask(mut svc, "notes.cook_keep", "{\"session\":\"$sid\",\"path\":\"notes/plain.txt\"}")
+        assert field(txt_out, "digest") == pe_codec.digest(std.bytes.of_str("utf8-ok").view_of())
     }
 }

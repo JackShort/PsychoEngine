@@ -81,6 +81,43 @@ test "emitters are checked, and their particles counted" {
     }
 }
 
+test "particles.inspect enforces Rust MAX_RATE=20000, MAX_SOURCE=8192 and expands collision defaults" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        // Exceeding MAX_RATE (20000) or MAX_SOURCE (8192) is refused
+        let over_rate = r##"{"op":"create","id":"too_fast","components":{"Emitter":{"kind":"embers","rate":20001,"color":"#ffd27d","simulation":{"capacity":64}}}}"##
+        assert edit_with(mut svc, sid, "scene.patch", ",\"requestKey\":\"r_over\",\"ops\":[${over_rate}]").starts_with("validation_failed\n")
+        let over_cap = r##"{"op":"create","id":"too_big","components":{"Emitter":{"kind":"embers","rate":100,"color":"#ffd27d","simulation":{"capacity":8193}}}}"##
+        assert edit_with(mut svc, sid, "scene.patch", ",\"requestKey\":\"c_over\",\"ops\":[${over_cap}]").starts_with("validation_failed\n")
+
+        // Exact boundary rate=20000, capacity=8192 + partial collision objects expand defaults
+        assert changed_with(mut svc, sid, r##"{"op":"create","id":"max_floor","components":{"Emitter":{"kind":"embers","rate":20000,"color":"#ffd27d","simulation":{"capacity":8192,"acceleration":[0,-9.81,0],"collision":{"floor":0}}}}}"##)
+        assert changed_with(mut svc, sid, r##"{"op":"create","id":"water_only","components":{"Emitter":{"kind":"smoke","rate":50,"color":"#aabbcc","simulation":{"capacity":64,"collision":{"extinguishInWater":true}}}}}"##)
+        let told = read_with(mut svc, sid, "particles.inspect", ",\"seconds\":1")
+        let .Ok(obj) = parse_json_obj(told) else { assert false; return }
+        let .Some(.List { items }) = obj.get_view("sources") else { assert false; return }
+        assert items.len() == 2u64
+        let saw_floor = false
+        let saw_water = false
+        for i in 0u64..items.len() {
+            let sid_ent = j_opt_str(items[i], "id") ?? ""
+            let .Some(col) = items[i].get_view("collision") else { assert false; return }
+            if sid_ent == "max_floor" {
+                assert col.get_view("floor") is .Some(f) && (f.as_f64() ?? -1.0) == 0.0
+                assert col.get_view("restitution") is .Some(r) && (r.as_f64() ?? -1.0) == 0.0
+                assert col.get_view("extinguishInWater") is .Some(.Bool { value: false })
+                saw_floor = true
+            } else if sid_ent == "water_only" {
+                assert col.get_view("floor") is .Some(.Null)
+                assert col.get_view("restitution") is .Some(r) && (r.as_f64() ?? -1.0) == 0.0
+                assert col.get_view("extinguishInWater") is .Some(.Bool { value: true })
+                saw_water = true
+            }
+        }
+        assert saw_floor && saw_water
+    }
+}
+
 test "the ground is measured at places, in each level" {
     provide { std.sys.SystemFs } {
         let .Some((svc, sid)) = yard_service() else { assert false; return }

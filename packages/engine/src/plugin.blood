@@ -724,6 +724,12 @@ pub struct GuideReader {
     pub search_words: fn(str, [str]) -> Vec<str>
 }
 
+/// Optional project-level `WorldPlugin.validate_project` hook registered by the host.
+@derive(Copy)
+pub struct PluginValidateHook {
+    pub validate: fn(world.Project) -> Vec<world.Issue>
+}
+
 /// Engine-level host coordinating registered `pe_plugin.AuthorPlugin` commands, component schemas,
 /// and optional zero-plugin-dep headless `WorldPluginHooks`.
 pub struct EnginePluginHost {
@@ -746,6 +752,8 @@ pub struct EnginePluginHost {
     pub terrain_reader: Option<pe_plugin.TerrainReader> = .None
     pub kit_library_hook: Option<KitLibraryHook> = .None
     pub guides: Vec<GuideReader> = Vec.new<GuideReader>()
+    /// Optional explicit `WorldPlugin.validate_project` hook invoked by `project.validate` and `validate_since`.
+    pub validate_project_hook: Option<PluginValidateHook> = .None
 }
 
 pub fn EnginePluginHost.new() -> EnginePluginHost {
@@ -763,6 +771,151 @@ pub fn EnginePluginHost.set_world_hooks(mut host: EnginePluginHost, hooks: World
     host.catalog_cache = .None
     host.argument_checks.clear()
     host.world_hooks = .Some(hooks)
+}
+
+pub fn EnginePluginHost.set_validate_project_hook(mut host: EnginePluginHost, hook: PluginValidateHook) {
+    host.validate_project_hook = .Some(hook)
+}
+
+priv fn split_first_colon_space(line: str) -> (str, str) {
+    let b: [u8] = line
+    if b.len() >= 2u64 {
+        for i in 0u64..(b.len() - 1u64) {
+            if b[i] == 58u8 && b[i + 1u64] == 32u8 {
+                let p = std.text.from_utf8_lossy(b[0u64..i]).trim()
+                let m = std.text.from_utf8_lossy(b[(i + 2u64)..b.len()]).trim()
+                return (p, m)
+            }
+        }
+    }
+    ("game.pluginConfigs", line.trim())
+}
+
+priv fn rule_for_world_plugin_issue(path: str, message: str) -> str {
+    if path.contains("audio.Emitter") { return "audio.emitter" }
+    if path.contains("audio.Zone") { return "audio.zone" }
+    if path.contains("audio.Portal") { return "audio.portal" }
+    if path.contains("audio.Barrier") { return "audio.barrier" }
+    if path.contains("audio.Listener") { return "audio.listener" }
+    if path == "game.play.audio" { return "audio.play_size" }
+    if path.contains("audio") || message.contains("audio.") { return "audio.config" }
+    if path.contains("character-animation") || message.contains("character-animation") { return "character-animation.config" }
+    if path.contains("vfx.Emitter") || path.contains("vfx.Source") || path.contains("vfx.Decal") { return "vfx.component" }
+    if path.contains("vfx") || message.contains("vfx") { return "vfx.config" }
+    rule_for_issue(path, message)
+}
+
+/// Builds a lightweight `world.Project` clone retaining ONLY `audio`, `character-animation`,
+/// and `vfx` configs/components so `WorldPluginHooks.call_start_project` executes real
+/// `WorldPlugin.validate_project` for those plugins without triggering heavy ocean/navmesh/NPC work.
+priv fn audited_world_plugin_project(wp: world.Project) -> world.Project {
+    let filtered = wp.clone_project()
+    filtered.ui = ""
+    filtered.game.environment.atmosphere = .None
+    filtered.game.environment.rain = 0.0f32
+    filtered.game.environment.vegetation = 0.0f32
+    let pcfgs = pe_codec.SortedMap.new<str>()
+    for key in ["audio", "character-animation", "vfx"] {
+        if wp.game.plugin_configs.get_cloned(key) is .Some(val) {
+            let _ = pcfgs.insert(key.clone(), move val)
+        }
+    }
+    filtered.game.plugin_configs = move pcfgs
+    if filtered.game.play is .Some(pl) {
+        let next_pl = pl.clone_play()
+        next_pl.navigation_json = .None
+        next_pl.npc_json = .None
+        next_pl.levels = .None
+        next_pl.ui_json = "{}"
+        filtered.game.play = .Some(move next_pl)
+    }
+    filtered.scene.prefabs = pe_codec.SortedMap.new<world.Prefab>()
+    let kept_entities = Vec.with_capacity<world.Entity>(wp.scene.entities.len())
+    for i in 0u64..wp.scene.entities.len() {
+        let e = wp.scene.entities[i].clone_entity()
+        let keep_pd = pe_codec.SortedMap.new<str>()
+        for pi in 0u64..e.plugin_data.len() {
+            let .Some(pk) = e.plugin_data.key_at(pi) else { continue }
+            if pk.starts_with("audio.") || pk.starts_with("character-animation.") || pk.starts_with("vfx.") {
+                if e.plugin_data.val_at_view(pi) is .Some(pv) {
+                    let _ = keep_pd.insert(pk.to_owned(), pv.to_owned())
+                }
+            }
+        }
+        e.plugin_data = move keep_pd
+        let keep_cust = pe_codec.SortedMap.new<str>()
+        if e.custom_json.get_cloned("Extensions") is .Some(ext) && ext.contains("\"audio\"") {
+            let _ = keep_cust.insert("Extensions", move ext)
+        }
+        e.custom_json = move keep_cust
+        e.has_emitter = false
+        e.emitter = .None
+        e.has_prop = false
+        e.has_torch = false
+        e.has_water = false
+        e.has_clearing = false
+        e.has_bend_volume = false
+        e.has_decal = false
+        kept_entities.push(move e)
+    }
+    filtered.scene.entities = move kept_entities
+    filtered
+}
+
+/// Invokes registered `WorldPlugin.validate_project` hooks (`validate_project_hook` and,
+/// when `audio`/`character-animation`/`vfx` is active, `world_hooks.call_start_project` on
+/// a filtered clone) matching Rust `crates/engine/src/project.rs::validate` & `service.rs`.
+pub fn validate_world_plugins_with_hooks(
+    p: Project,
+    validate_hook: Option<PluginValidateHook>,
+    world_hooks: Option<WorldPluginHooks>,
+) -> Vec<PluginCheckIssue> {
+    let out = Vec.new<PluginCheckIssue>()
+    let need_hook = validate_hook is .Some(_)
+    let need_wp = world_hooks is .Some(_) && project_uses_audited_world_plugins(p)
+    if !need_hook && !need_wp { return out }
+    let wp = world.read_world(p.played_json()).project
+    if validate_hook is .Some(vh) {
+        let f = vh.validate
+        let issues = f(wp.clone_project())
+        for i in 0u64..issues.len() {
+            let iss = issues[i]
+            out.push(PluginCheckIssue {
+                rule: rule_for_world_plugin_issue(iss.path, iss.message)
+                path: iss.path.clone()
+                message: iss.message.clone()
+            })
+        }
+    }
+    if need_wp {
+        if world_hooks is .Some(wh) {
+            let filtered = audited_world_plugin_project(wp)
+            let arcade = world.Arcade.bare(
+                world.Physics.default(),
+                filtered.game.terrain_or_default(),
+                -1000.0f32,
+                world.SdkStore.new(""),
+            )
+            if wh.call_start_project(filtered, filtered.game.seed, arcade) is .Err(err_text) {
+                let parts = err_text.split("; ")
+                for i in 0u64..parts.len() {
+                    let seg = parts[i].trim()
+                    if seg.is_empty() { continue }
+                    let (path, msg) = split_first_colon_space(seg)
+                    out.push(PluginCheckIssue {
+                        rule: rule_for_world_plugin_issue(path, msg)
+                        path: move path
+                        message: move msg
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn EnginePluginHost.validate_world_plugins(host: EnginePluginHost, p: Project) -> Vec<PluginCheckIssue> {
+    validate_world_plugins_with_hooks(p, host.validate_project_hook, host.world_hooks)
 }
 
 pub fn plugin_error_to_fault(e: pe_plugin.PluginError) -> EngineFault {

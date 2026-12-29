@@ -1,0 +1,139 @@
+/// Targeted regression tests for W7-HOST-HOOKS fixes 4 & 5:
+/// - `scene.patch` ops `audio.configure`, `animation.configure`, and `vfx.configure` validate
+///   strict plugin schemas & entity components and return rich receipts.
+/// - `project.validate` and `Project.validate_since` / `validate_since_with_host` validate
+///   `audio`, `character-animation`, and `vfx` configs/components and invoke `WorldPlugin` hooks.
+namespace engine
+
+priv fn mock_wp_validate_hook(wp: world.Project) -> Vec<world.Issue> {
+    let out = Vec.new<world.Issue>()
+    if wp.game.plugin_configs.get_view("audio") is .Some(raw) && raw.contains("\"revision\":\"blocked-by-hook\"") {
+        out.push(world.Issue {
+            path: "game.pluginConfigs.audio"
+            message: "rejected by host WorldPlugin.validate_project hook"
+        })
+    }
+    out
+}
+
+priv fn mock_wp_start_rejects_vfx(
+    _bits: u64,
+    proj: world.Project,
+    _seed: u32,
+    _play: world.Arcade,
+) -> Result<str, str> {
+    if proj.game.plugin_configs.get_view("vfx") is .Some(raw) && raw.contains("\"preset\":\"trail\"") {
+        return .Err("game.pluginConfigs.vfx: simulated WorldPlugin.validate_project refusal for trail")
+    }
+    .Ok("")
+}
+
+test "scene.patch validates audio.configure, animation.configure, and vfx.configure strictly" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+
+        // 1. audio.configure valid rich config returns receipt counts
+        let audio_ok = std.json.Value.parse(r##"{"ops":[{"op":"audio.configure","value":{"enabled":true,"mix":{"maxVoices":48,"master":1.0},"music":{"bpm":120,"initial":"calm","stems":{"pad":{"bus":"music"}},"sections":{"calm":{"pad":1.0}}},"presets":{"bell":{"node":"glass","controls":{"hz":440,"level":0.5}}}}}]}"##) catch { _ => { assert false; return } }
+        let audio_res = match move apply_ops(mut p, audio_ok) {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("audio_ok", f.message, ""); return }
+        }
+        assert audio_res.contains("\"music\":true") && audio_res.contains("\"presets\":1")
+
+        // audio.configure rejects unknown fields, out-of-range maxVoices, bad music.initial, pulse+doppler, bad DSP node
+        assert run_ops(mut p, r##"[{"op":"audio.configure","value":{"bogus":1}}]"##).contains("unknown field 'bogus'")
+        assert run_ops(mut p, r##"[{"op":"audio.configure","value":{"mix":{"maxVoices":0}}}]"##).contains("maxVoices")
+        assert run_ops(mut p, r##"[{"op":"audio.configure","value":{"music":{"bpm":120,"initial":"missing","stems":{"s":{}},"sections":{"calm":{"s":1}}}}}]"##).contains("declared section")
+        assert run_ops(mut p, r##"[{"op":"audio.configure","value":{"acoustics":{"emitters":{"e1":{"at":[0,0,0],"room":"r1","pulse":true,"doppler":{"maxRatio":1.5}}}}}}]"##).contains("doppler requires a sustained source")
+        assert run_ops(mut p, r##"[{"op":"audio.configure","value":{"presets":{"bad":{"node":"nonexistent"}}}}]"##).contains("unknown DSP library node")
+
+        // 2. animation.configure valid config returns receipt fields and rejects bad values
+        let anim_ok = std.json.Value.parse(r##"{"ops":[{"op":"animation.configure","value":{"enabled":true,"publishPoses":true,"writePresentation":true,"maxActors":32,"sampleRateHz":120,"profiles":{"hero":{"tier":"high"}}}}]}"##) catch { _ => { assert false; return } }
+        let anim_res = match move apply_ops(mut p, anim_ok) {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("anim_ok", f.message, ""); return }
+        }
+        assert anim_res.contains("\"sampleRateHz\":120") && anim_res.contains("\"maxActors\":32") && anim_res.contains("\"writePresentation\":true")
+        assert run_ops(mut p, r##"[{"op":"animation.configure","value":{"unknownField":1}}]"##).contains("unknown field 'unknownField'")
+        assert run_ops(mut p, r##"[{"op":"animation.configure","value":{"sampleRateHz":5}}]"##).contains("sampleRateHz")
+        assert run_ops(mut p, r##"[{"op":"animation.configure","value":{"sampleRateHz":300}}]"##).contains("sampleRateHz")
+        assert run_ops(mut p, r##"[{"op":"animation.configure","value":{"profiles":{"-bad":{}}}}]"##).contains("invalid profile ID")
+
+        // 3. vfx.configure valid stock preset & custom effect, rejects unknown preset / both preset+effect / bad budgets / bad entity
+        let vfx_ok = std.json.Value.parse(r##"{"ops":[{"op":"vfx.configure","value":{"preset":"campfire","budgets":{"maxSlots":2048,"maxLights":64,"quality":"adaptive"}}}]}"##) catch { _ => { assert false; return } }
+        let vfx_res = match move apply_ops(mut p, vfx_ok) {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("vfx_ok", f.message, ""); return }
+        }
+        assert vfx_res.contains("\"preset\":\"campfire\"") && vfx_res.contains("\"enabled\":true")
+        assert run_ops(mut p, r##"[{"op":"vfx.configure","value":{"preset":"nope"}}]"##).contains("unknown preset nope")
+        assert run_ops(mut p, r##"[{"op":"vfx.configure","value":{"preset":"portal","effect":{"schema":1,"id":"e1","emitters":[{"id":"a","capacity":16,"spawn":{"rate":1},"init":{"life":1},"render":[{"type":"sprite"}]}]}}}]"##).contains("cannot specify both")
+        assert run_ops(mut p, r##"[{"op":"vfx.configure","value":{"budgets":{"maxLights":5000}}}]"##).contains("maxLights")
+        assert run_ops(mut p, r##"[{"op":"vfx.configure","value":{"extraKey":true}}]"##).contains("unknown field 'extraKey'")
+
+        // vfx.configure validates scene entity PluginData vfx.Source (compile_project_vfx parity)
+        assert run_ops(mut p, r##"[{"op":"create","id":"bad_vfx","components":{"PluginData":{"vfx.Source":{"capacity":0}}}},{"op":"vfx.configure","value":{"enabled":true}}]"##).contains("vfx.Source.capacity")
+    }
+}
+
+test "project.validate and validate_since enforce audio, animation, vfx checks and WorldPlugin hooks" {
+    provide { Errands.Folderless } {
+        // 1. Dormant configs (`false` / `enabled:false`) pass with 0 issues
+        let p = Project.blank("plug-val", "Plug Val")
+        let dormant_game = r#"{"schema":1,"id":"plug-val","name":"Plug Val","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{},"terrain":{},"pluginConfigs":{"audio":false,"character-animation":{"enabled":false},"vfx":false},"play":{"sdk":{"version":1},"state":{},"controls":{"move":false}}}"#
+        let files = p.files.clone()
+        assert files.set_text("game.json", dormant_game) is .Ok(_)
+        let .Ok(dormant_proj) = Project.of_files(move files) else { assert false; return }
+        let .Ok(pass_raw) = project_validation(dormant_proj, "r0") else { assert false; return }
+        assert pass_raw.contains("\"verdict\":\"pass\"")
+
+        // 2. Invalid audio + character-animation + vfx configs surface canonical rules in project.validate & fail validate_since
+        let bad_game = r#"{"schema":1,"id":"plug-val","name":"Plug Val","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{},"terrain":{},"pluginConfigs":{"audio":{"mix":{"maxVoices":0}},"character-animation":{"sampleRateHz":999},"vfx":{"preset":"bogus"}},"play":{"sdk":{"version":1},"state":{},"controls":{"move":false}}}"#
+        let bad_files = p.files.clone()
+        assert bad_files.set_text("game.json", bad_game) is .Ok(_)
+        let .Ok(bad_proj) = Project.of_files(move bad_files) else { assert false; return }
+        let .Ok(fail_raw) = project_validation(bad_proj, "r1") else { assert false; return }
+        assert fail_raw.contains("\"verdict\":\"fail\"")
+        assert fail_raw.contains("\"rule\":\"audio.config\"")
+        assert fail_raw.contains("\"rule\":\"character-animation.config\"")
+        assert fail_raw.contains("\"rule\":\"vfx.config\"")
+        assert bad_proj.validate_since(p) is .Err(_)
+
+        // Step-by-step repair: fixing audio while animation/vfx remain broken is allowed by validate_since
+        let repaired_game = r#"{"schema":1,"id":"plug-val","name":"Plug Val","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{},"terrain":{},"pluginConfigs":{"audio":{"enabled":true},"character-animation":{"sampleRateHz":999},"vfx":{"preset":"bogus"}},"play":{"sdk":{"version":1},"state":{},"controls":{"move":false}}}"#
+        let rep_files = bad_proj.files.clone()
+        assert rep_files.set_text("game.json", repaired_game) is .Ok(_)
+        let .Ok(rep_proj) = Project.of_files(move rep_files) else { assert false; return }
+        assert rep_proj.validate_since(bad_proj) is .Ok(())
+
+        // 3. Host-registered PluginValidateHook & WorldPluginHooks.start_project are invoked by project.validate and validate_since_with_host
+        let svc = EngineService.local("", p)
+        svc.plugins.set_validate_project_hook(PluginValidateHook { validate: mock_wp_validate_hook })
+        let wp_hooks = WorldPluginHooks.noop()
+        wp_hooks.start_project = mock_wp_start_rejects_vfx
+        svc.plugins.set_world_hooks(wp_hooks)
+
+        let opened = match svc.call("session.open", "{\"branch\":\"main\"}") { .Ok(t) => t, .Err(_) => "" }
+        let sid = field(opened, "session")
+        let base = field(opened, "revision")
+        assert sid != "" && base != ""
+
+        // scene.patch introducing config rejected by PluginValidateHook fails via validate_since_with_host
+        let hook_reject = svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${base}\",\"requestKey\":\"hk1\",\"ops\":[{\"op\":\"audio.configure\",\"value\":{\"revision\":\"blocked-by-hook\"}}]}")
+        assert hook_reject is .Err(_)
+
+        // scene.patch introducing config rejected by WorldPluginHooks.start_project (WorldPlugin.validate_project) also fails!
+        let wp_reject = svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${base}\",\"requestKey\":\"hk2\",\"ops\":[{\"op\":\"vfx.configure\",\"value\":{\"preset\":\"trail\"}}]}")
+        assert wp_reject is .Err(_)
+
+        // And project_validation_with_hooks surfaces both hook issues cleanly
+        let hooked_game = r#"{"schema":1,"id":"plug-val","name":"Plug Val","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{},"terrain":{},"pluginConfigs":{"audio":{"revision":"blocked-by-hook"},"vfx":{"preset":"trail"}},"play":{"sdk":{"version":1},"state":{},"controls":{"move":false}}}"#
+        let hf = p.files.clone()
+        assert hf.set_text("game.json", hooked_game) is .Ok(_)
+        let .Ok(hp) = Project.of_files(move hf) else { assert false; return }
+        let .Ok(hv_raw) = project_validation_with_hooks(hp, "r_hook", svc.plugins.validate_project_hook, svc.plugins.world_hooks) else { assert false; return }
+        assert hv_raw.contains("\"verdict\":\"fail\"")
+        assert hv_raw.contains("rejected by host WorldPlugin.validate_project hook")
+        assert hv_raw.contains("simulated WorldPlugin.validate_project refusal for trail")
+    }
+}

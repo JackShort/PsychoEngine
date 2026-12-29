@@ -215,14 +215,21 @@ priv fn EngineService.run_plugin<P: pe_plugin.AuthorPlugin>(
         // A measured proposal may conclude that no change is needed. It
         // still belongs to the same dry-run envelope as a publishable one.
         let measured = dry && (op == "models.prepare" || op == "models.assemble")
-        if ctx.changed.is_empty() && !ctx.lean && !measured { return .Ok(out) }
+        if ctx.changed.is_empty() && !ctx.lean && !measured {
+            // Persist kept products (`keepProducts: true` / `store: true`) even when the
+            // plugin command modified no project records (matches Rust `service.rs`).
+            if !dry {
+                for f in ctx.kept { Errands.keep(svc.store.root_label, f)? }
+            }
+            return .Ok(out)
+        }
         let .Some(s) = sess else {
             return if dry { .Ok(out) } else { .Err(EngineFault.new("session_required", "Only a session can change the project. Without one, `dryRun` shows what `$op` would do.")) }
         }
         let old = match before.take() { .Some(p) => move p, .None => svc.store.read_revision(at)? }
         let next = old.clone_project()
         for c in ctx.changed { next.put_record(c.path, c.text)? }
-        next.validate_since(old)?
+        next.validate_since_with_host(old, svc.plugins)?
         if !dry { svc.check_hold()? }
         if !dry { for f in ctx.kept { Errands.keep(svc.store.root_label, f)? } }
         return svc.save_edit(s, op, args, args_json, at, old, next, out, ctx.lean, true)
@@ -550,7 +557,7 @@ fn EngineService.call_checked(
     }
     if op == "project.validate" {
         let p = svc.store.read_revision(selected_rev)?
-        return project_validation(p, selected_rev)
+        return project_validation_with_hooks(p, selected_rev, svc.plugins.validate_project_hook, svc.plugins.world_hooks)
     }
     if is_dependency_read(op) {
         // Without a host nobody can look into the builds
@@ -674,7 +681,8 @@ fn EngineService.call_checked(
                 }
             }
         }
-        return svc.save_edit(sess, op, args, args_json, base, old, next, details, false)
+        next.validate_since_with_host(old, svc.plugins)?
+        return svc.save_edit(sess, op, args, args_json, base, old, next, details, false, true)
     }
     if is_edit_step(op) {
         if !j_opt_bool(args, "dryRun", false) {
@@ -689,7 +697,8 @@ fn EngineService.call_checked(
         if op == "audio.set" || op == "audio.remove" {
             svc_validate_audio_edit(old, next, op, args)?
         }
-        return svc.save_edit(sess, op, args, args_json, base, old, next, details, false)
+        next.validate_since_with_host(old, svc.plugins)?
+        return svc.save_edit(sess, op, args, args_json, base, old, next, details, false, true)
     }
     // Build / jobs
     if op == "build.plan" {
