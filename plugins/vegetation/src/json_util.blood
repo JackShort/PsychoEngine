@@ -21,18 +21,94 @@ pub fn ji32(v: i32) -> std.json.Value { std.json.Value.from_i64(v.to_i64()) }
 pub fn ji64(v: i64) -> std.json.Value { std.json.Value.from_i64(v) }
 pub fn jstr(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
 
+/// Formats a finite `f64` matching Rust `serde_json` (`ryu`/`zmij`) exactly:
+/// - integral floats -> `"1.0"`, `"3.0"`
+/// - `1e-5 <= |x| < 1e-4` -> fixed-point `"0.0000..."` matching `ryu`'s `exp == -5` rule!
+pub fn fmt_f64_ryu_compat(f: f64) -> str {
+    let raw = pe_codec.fmt_f64_shortest(f)
+    let bs: [u8] = raw
+    let has_dot = false
+    let exp_pos: i64 = -1i64
+    for i in 0u64..bs.len() {
+        let c = bs[i]
+        if c == 46u8 { has_dot = true }
+        if c == 101u8 || c == 69u8 { exp_pos = i.to_i64() }
+    }
+    if exp_pos >= 0i64 {
+        let ep = exp_pos.to_u64()
+        let neg_exp = (ep + 1u64 < bs.len()) && (bs[ep + 1u64] == 45u8)
+        let start = if (ep + 1u64 < bs.len()) && (bs[ep + 1u64] == 45u8 || bs[ep + 1u64] == 43u8) { ep + 2u64 } else { ep + 1u64 }
+        let exp_val: i64 = 0i64
+        for i in start..bs.len() {
+            let c = bs[i]
+            if c >= 48u8 && c <= 57u8 { exp_val = exp_val * 10i64 + (c - 48u8).to_i64() }
+        }
+        if neg_exp { exp_val = -exp_val }
+        if exp_val == -5i64 || exp_val == -4i64 || exp_val == -3i64 || exp_val == -2i64 || exp_val == -1i64 {
+            let out = Vec.with_capacity<u8>(bs.len() + 8u64)
+            let m_start: u64 = 0u64
+            if bs.len() > 0u64 && bs[0u64] == 45u8 {
+                out.push(45u8)
+                m_start = 1u64
+            }
+            out.push(48u8)
+            out.push(46u8)
+            let zeros = (-exp_val - 1i64).to_u64()
+            for _ in 0u64..zeros { out.push(48u8) }
+            for i in m_start..ep {
+                if bs[i] != 46u8 { out.push(bs[i]) }
+            }
+            return std.text.from_utf8_lossy(out.view_of())
+        }
+        return raw
+    }
+    if !has_dot {
+        return "${raw}.0"
+    }
+    raw
+}
+
 pub fn jf32(v: f32) -> std.json.Value {
     if !std.f32.is_finite(v) { return std.json.Value.Null }
     let c = if v == 0.0f32 { 0.0f32 } else { v }
-    let t = pe_codec.fmt_f32_shortest(c)
-    std.json.Value.Number { value: std.json.Number { text: t } }
+    std.json.Value.Number { value: std.json.Number { text: fmt_f64_ryu_compat(c.to_f64()) } }
+}
+
+/// Formats `f32` matching Rust `serde_json` + `normalize_json_floats` (`0.0`/`-0.0` -> `0`, else `ryu` f64).
+pub fn jf32_norm0(v: f32) -> std.json.Value {
+    if !std.f32.is_finite(v) { return std.json.Value.Null }
+    if v == 0.0f32 { return std.json.Value.from_i64(0i64) }
+    std.json.Value.Number { value: std.json.Number { text: fmt_f64_ryu_compat(v.to_f64()) } }
 }
 
 pub fn jf64(v: f64) -> std.json.Value {
     if !std.f64.is_finite(v) { return std.json.Value.Null }
     let c = if v == 0.0 { 0.0 } else { v }
-    let t = pe_codec.fmt_f64_shortest(c)
-    std.json.Value.Number { value: std.json.Number { text: t } }
+    std.json.Value.Number { value: std.json.Number { text: fmt_f64_ryu_compat(c) } }
+}
+
+pub fn jvec2_norm0(v: [f32; 2]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(jf32_norm0(v[0u64]))
+    items.push(jf32_norm0(v[1u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jvec3_norm0(v: [f32; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(jf32_norm0(v[0u64]))
+    items.push(jf32_norm0(v[1u64]))
+    items.push(jf32_norm0(v[2u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jvec4_norm0(v: [f32; 4]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(4u64)
+    items.push(jf32_norm0(v[0u64]))
+    items.push(jf32_norm0(v[1u64]))
+    items.push(jf32_norm0(v[2u64]))
+    items.push(jf32_norm0(v[3u64]))
+    std.json.Value.List { items: move items.items }
 }
 
 pub fn jvec2(v: [f32; 2]) -> std.json.Value {
@@ -308,6 +384,70 @@ pub fn jencode_canonical(v: std.json.Value) -> str {
     pe_codec.canonicalize_json(raw) catch {
         std.json.Bad { .. } => raw
     }
+}
+
+priv fn push_str_bytes(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    for i in 0u64..bs.len() { out.push(bs[i]) }
+}
+
+priv fn jwrite_escaped_str(s: str, mut out: Vec<u8>) {
+    out.push(34u8)
+    let bytes: [u8] = s
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b == 34u8 { out.push(92u8); out.push(34u8) }
+        else if b == 92u8 { out.push(92u8); out.push(92u8) }
+        else if b == 8u8 { out.push(92u8); out.push(98u8) }
+        else if b == 12u8 { out.push(92u8); out.push(102u8) }
+        else if b == 10u8 { out.push(92u8); out.push(110u8) }
+        else if b == 13u8 { out.push(92u8); out.push(114u8) }
+        else if b == 9u8 { out.push(92u8); out.push(116u8) }
+        else if b < 32u8 {
+            let hex: [u8; 16] = [48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8]
+            out.push(92u8); out.push(117u8); out.push(48u8); out.push(48u8)
+            out.push(hex[(b >> 4u8).to_u64()])
+            out.push(hex[(b & 15u8).to_u64()])
+        } else {
+            out.push(b)
+        }
+    }
+    out.push(34u8)
+}
+
+priv fn jwrite_ordered(v: std.json.Value, mut out: Vec<u8>) {
+    match v {
+        .Null => push_str_bytes(mut out, "null")
+        .Bool { value } => push_str_bytes(mut out, if value { "true" } else { "false" })
+        .Number { value } => push_str_bytes(mut out, value.text)
+        .Str { value } => jwrite_escaped_str(value, mut out)
+        .List { items } => {
+            out.push(91u8)
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push(44u8) }
+                jwrite_ordered(items[i], mut out)
+            }
+            out.push(93u8)
+        }
+        .Object { keys, values } => {
+            out.push(123u8)
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                if i > 0u64 { out.push(44u8) }
+                jwrite_escaped_str(keys[i], mut out)
+                out.push(58u8)
+                jwrite_ordered(values[i], mut out)
+            }
+            out.push(125u8)
+        }
+    }
+}
+
+/// Exact field-order preserving JSON encoding matching Rust `serde_json::to_vec` (`preserve_order`).
+pub fn jencode_ordered(v: std.json.Value) -> str {
+    let out = Vec.with_capacity<u8>(256u64)
+    jwrite_ordered(v, mut out)
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Checks if a JSON object only contains keys in `allowed`.

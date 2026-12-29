@@ -328,18 +328,18 @@ priv fn resolve_self_contact(mut w: SurfaceWork, mut p: Sheet, s: Surface) {
 }
 
 @deterministic
-priv fn resolve_scene_contact(
+priv fn resolve_scene_contact_with(
     p: Sheet,
     s: Surface,
     i: u64,
     to: pe_math.Vec3,
     radius: f32,
-    physics: ClothPhysicsWorld,
+    sphere_fn: |str, u32, u32, pe_math.Vec3, pe_math.Vec3, f32, bool| -> Option<SceneHit>,
 ) -> Option<Contact> {
     let delta = to.sub(p.x[i])
     let sweep = s.continuous && delta.length_squared() > 1.0e-12f32
     let start_w = if sweep { p.origin.add(p.x[i]) } else { p.origin.add(to) }
-    let .Some(hit) = physics.query_sphere(p.owner, s.collision_group, s.collision_mask, start_w, delta, radius, sweep) else {
+    let .Some(hit) = sphere_fn(p.owner, s.collision_group, s.collision_mask, start_w, delta, radius, sweep) else {
         return .None
     }
     let normal = pe_math.Vec3.from_array(hit.normal)
@@ -364,6 +364,30 @@ pub fn collision_resolve(
     mut physics: ClothPhysicsWorld,
     stage: ClothStage,
 ) {
+    let phys_q = physics.clone_world()
+    collision_resolve_with(
+        mut w, mut p, c, s, phase, h, records, mut physics, stage.has_ground(),
+        |from: pe_math.Vec3, to: pe_math.Vec3| -> GroundSample { stage.sample_ground(from, to) },
+        |ign: str, layer: u32, mask: u32, center: pe_math.Vec3, disp: pe_math.Vec3, radius: f32, sweep: bool| -> Option<SceneHit> {
+            phys_q.query_sphere(ign, layer, mask, center, disp, radius, sweep)
+        },
+    )
+}
+
+@deterministic
+pub fn collision_resolve_with(
+    mut w: SurfaceWork,
+    mut p: Sheet,
+    c: PanelFabric,
+    s: Surface,
+    phase: u32,
+    h: f32,
+    records: pe_codec.SortedMap<EntityClothRecords>,
+    mut physics: ClothPhysicsWorld,
+    has_ground: bool,
+    ground_fn: |pe_math.Vec3, pe_math.Vec3| -> GroundSample,
+    sphere_fn: |str, u32, u32, pe_math.Vec3, pe_math.Vec3, f32, bool| -> Option<SceneHit>,
+) {
     let any_shape = w.collisions.shapes[0u64].body.shape != .None
         || w.collisions.shapes[1u64].body.shape != .None
         || w.collisions.shapes[2u64].body.shape != .None
@@ -378,9 +402,9 @@ pub fn collision_resolve(
     if s.self_contact {
         resolve_self_contact(mut w, mut p, s)
     }
-    if c.terrain && stage.has_ground() {
+    if c.terrain && has_ground {
         for i in 0u64..n {
-            w.collisions.ground[i] = stage.sample_ground(p.origin.add(p.x[i]), p.origin.add(w.x[i]))
+            w.collisions.ground[i] = ground_fn(p.origin.add(p.x[i]), p.origin.add(w.x[i]))
         }
     } else {
         for i in 0u64..n { w.collisions.ground[i] = GroundSample.default() }
@@ -406,7 +430,7 @@ pub fn collision_resolve(
         let thickness = w.materials[i][1u64]
         if s.scene_contact {
             p.stats.checks += 1u32
-            if resolve_scene_contact(p, s, i, w.x[i], thickness, physics) is .Some(hit) {
+            if resolve_scene_contact_with(p, s, i, w.x[i], thickness, sphere_fn) is .Some(hit) {
                 if collision_record(mut w, mut p, i, hit) {
                     w.x[i] = w.x[i].add(hit.normal.scale(hit.depth))
                     if s.continuous { p.stats.sweeps += 1u32 }

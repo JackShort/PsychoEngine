@@ -2065,6 +2065,78 @@ priv fn cook_load(p: CookedPattern, m: CookedMesh, textile: std.json.Value, wind
     o.build()
 }
 
+priv fn cook_references(fabric: std.json.Value, anchors: std.json.Value) -> Vec<str> {
+    let seen = pe_codec.SortedMap.new<bool>()
+    if jget(fabric, "supports") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if j_as_str(items[i]) is .Some(s) { let _ = seen.insert(s, true) }
+        }
+    }
+    if jget(anchors, "targets") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if j_as_str(items[i]) is .Some(s) { let _ = seen.insert(s, true) }
+        }
+    }
+    seen.keys_cloned()
+}
+
+priv fn cook_probe(
+    p: CookedPattern,
+    anchors: std.json.Value,
+    records: std.json.Value,
+    cost: std.json.Value,
+    mut rep: JObj,
+) -> Option<std.json.Value> {
+    let targets = cook_references(p.fabric, anchors)
+    rep.put("dependencies", jstr_slice(targets.view_of()))
+    let transfer_on = match jget(cost, "transfer") { .Some(.Bool { value }) => value, _ => false }
+    let active_off = match jget(cost, "active") { .Some(.Bool { value }) => !value, _ => false }
+    if !targets.is_empty() || transfer_on || active_off {
+        rep.put("probeAvailable", jbool(false))
+        rep.put("probeReason", jstr("Use a project scene for external dependencies, reaction forces or inactive panels."))
+        return .None
+    }
+    let entity = JObj.new()
+    entity.put("id", jstr("rig"))
+    let at_v = Vec.with_capacity<std.json.Value>(3u64)
+    at_v.push(ju32(0u32)); at_v.push(ju32(3u32)); at_v.push(ju32(0u32))
+    entity.put("at", jlist(move at_v))
+    entity.put("components", jclone(records))
+    if jget(p.fabric, "collideOwner") is .Some(.Bool { value: true }) {
+        let shape = JObj.new()
+        shape.put("type", jstr("capsule"))
+        shape.put("radius", jf64(0.282))
+        shape.put("halfHeight", jf64(0.365))
+        let body = JObj.new()
+        body.put("kind", jstr("static"))
+        body.put("shape", shape.build())
+        entity.put("body", body.build())
+    }
+    rep.put("probeAvailable", jbool(true))
+    let terrain = JObj.new()
+    terrain.put("form", jstr("flat"))
+    terrain.put("water", jstr("dry"))
+    let ents = Vec.with_capacity<std.json.Value>(1u64)
+    ents.push(entity.build())
+    let call_args = JObj.new()
+    call_args.put("target", jstr("rig"))
+    let call0 = JObj.new()
+    call0.put("tick", ju32(3u32))
+    call0.put("method", jstr("budget"))
+    call0.put("args", call_args.build())
+    let calls = Vec.with_capacity<std.json.Value>(1u64)
+    calls.push(call0.build())
+    let case_o = JObj.new()
+    case_o.put("ticks", ju32(3u32))
+    case_o.put("terrain", terrain.build())
+    case_o.put("entities", jlist(move ents))
+    case_o.put("calls", jlist(move calls))
+    let probe = JObj.new()
+    probe.put("id", jstr("cloth"))
+    probe.put("case", case_o.build())
+    .Some(probe.build())
+}
+
 pub fn describe_cloth() -> std.json.Value fails { ClothError } {
     let controls = jparse(CONTROLS_JSON)?
     let presets_list: [str; 6] = ["banner", "sheet", "cape", "curtain", "sail", "net"]
@@ -2109,23 +2181,117 @@ pub fn describe_cloth() -> std.json.Value fails { ClothError } {
             mat_ranges.put(mnames[i], b.build())
         }
     }
+
+    let fields = JObj.new()
+    fields.put("schema", jstr("1"))
+    fields.put("preset", jstr("Select a named generator or use mesh for indexed input."))
+    fields.put("shape", jstr("width, height in metres and columns, rows in cells. The net has fixed holes. The sail counts columns per half and accepts camber, tension, breakLoad and duration."))
+    fields.put("mesh", jstr("positions, triangles, optional ids, uv, cornerUV, panels, faceIds, groups, edgeGroups and seams. Use zero-based triangle indices and named group members."))
+    fields.put("attachments", jstr("Replace defaults with an array selecting group or vertices. Each has id, optional target, weight, mode, compliance, maxDistance, radius, offset, normal and transfer. Choose local, transform, world or a bound socket or bone."))
+    fields.put("material", jstr("preset plus optional per-property overrides"))
+    fields.put("maps", jstr("Bounded material overrides selecting a vertex group or edgeGroup by property and value."))
+    fields.put("compact", jstr("auto uses mini when possible. full and mini force that layout."))
+    fields.put("rig", jstr("entity, partKey, assetKey, meshId and a bone or socket dictionary of {poseKey}."))
+    fields.put("fabric", jget(controls, "Fabric") ?? jobj_empty())
+    fields.put("solver", jget(controls, "Surface") ?? jobj_empty())
+
+    let sc_size = JObj.new()
+    sc_size.put("width", jparse("[0.08,10]")?)
+    sc_size.put("height", jparse("[0.08,10]")?)
+    let sc_grid = JObj.new()
+    let gc = Vec.with_capacity<std.json.Value>(2u64); gc.push(ju32(1u32)); gc.push(ju64(SAFE_MAX_COUNT))
+    let gr = Vec.with_capacity<std.json.Value>(2u64); gr.push(ju32(1u32)); gr.push(ju64(SAFE_MAX_COUNT))
+    sc_grid.put("columns", jlist(move gc))
+    sc_grid.put("rows", jlist(move gr))
+    sc_grid.put("note", jstr("The net keeps a fixed topology. The sail uses columns per side."))
+    let sc_sail = JObj.new()
+    sc_sail.put("camber", jparse("[-2,2]")?)
+    sc_sail.put("tension", jparse("[0,1]")?)
+    sc_sail.put("breakLoad", jparse("[0,50000]")?)
+    sc_sail.put("duration", jparse("[1,65535]")?)
+    let sc_curtain = JObj.new()
+    sc_curtain.put("folds", jparse("[1,24]")?)
+    sc_curtain.put("depth", jparse("[0,2]")?)
+    let sc_cape = JObj.new()
+    sc_cape.put("flare", jparse("[0,6]")?)
+    sc_cape.put("trail", jparse("[-2,2]")?)
+    let shape_controls = JObj.new()
+    shape_controls.put("size", sc_size.build())
+    shape_controls.put("grid", sc_grid.build())
+    shape_controls.put("sail", sc_sail.build())
+    shape_controls.put("curtain", sc_curtain.build())
+    shape_controls.put("cape", sc_cape.build())
+
+    let anchor_modes: [str; 5] = ["pin", "drive", "tether", "maxDistance", "backstop"]
+    let transfer_modes: [str; 3] = ["none", "script", "auto"]
+    let mesh_example = jparse(r#"{"positions":[[0,0,0],[0,-1,0],[1,0,0]],"triangles":[[0,1,2]],"uv":[[0,1],[0,0],[1,1]],"ids":["port","hem","starboard"],"groups":{"rail":["port","starboard"]}}"#)?
+
+    let units = JObj.new()
+    units.put("distance", jstr("m"))
+    units.put("density", jstr("kg/m\u{00b2}"))
+    units.put("loads", jstr("N"))
+    units.put("speed", jstr("m/s"))
+    units.put("grain", jstr("degrees"))
+    units.put("compliance", jstr("m/N"))
+    units.put("tick", jstr("1/60 s"))
+
+    let mini = JObj.new()
+    mini.put("vertices", ju32(16u32))
+    mini.put("triangles", ju32(24u32))
+    mini.put("edges", ju32(40u32))
+    mini.put("bends", ju32(36u32))
+    mini.put("stitches", ju32(8u32))
+    mini.put("attachments", ju32(4u32))
+    mini.put("renderVertices", ju32(64u32))
+    mini.put("renderTriangles", ju32(64u32))
+
+    let lim = JObj.new()
+    lim.put("vertices", ju64(SAFE_MAX_COUNT))
+    lim.put("triangles", ju64(SAFE_MAX_COUNT))
+    lim.put("edges", ju64(SAFE_MAX_COUNT))
+    lim.put("bends", ju64(SAFE_MAX_COUNT))
+    lim.put("seamChains", ju64(SAFE_MAX_COUNT))
+    lim.put("stitches", ju64(SAFE_MAX_COUNT))
+    lim.put("attachments", ju64(SAFE_MAX_COUNT))
+    lim.put("maps", ju64(SAFE_MAX_COUNT))
+    lim.put("renderVertices", ju64(SAFE_MAX_COUNT))
+    lim.put("renderTriangles", ju64(SAFE_MAX_COUNT))
+    lim.put("work", ju32(SAFE_MAX_U32))
+    lim.put("contactsPerPanel", ju64(SAFE_MAX_COUNT))
+    lim.put("sceneCasts", ju32(SAFE_MAX_U32))
+    lim.put("documentBytes", ju64(MAX_SOURCE_BYTES))
+    lim.put("mini", mini.build())
+
+    let workflow: [str; 3] = [
+        "Call cloth.create with a preset. Keep the source product as a project document.",
+        "Inspect or edit using inline source. Merge patches replace arrays and null removes overrides.",
+        "Compile, inspect records, and bind under PluginData cloth.* or Extensions.cloth after review.",
+    ]
+    let rt_outputs: [str; 4] = ["source", "records", "ids", "probe"]
+    let runtime = JObj.new()
+    runtime.put("binding", jstr("component records"))
+    runtime.put("render", jstr("identity attachment with independently split UV corners"))
+    runtime.put("outputs", jstr_slice(rt_outputs[0u64..4u64]))
+    runtime.put("config", jbool(true))
+
     let all_presets: [str; 7] = ["banner", "sheet", "cape", "curtain", "sail", "net", "mesh"]
     let o = JObj.new()
     o.put("version", ju32(1u32))
     o.put("document", jstr("Cloth recipe"))
     o.put("methods", jparse(TOOLS_JSON)?)
     o.put("presets", jstr_slice(all_presets[0u64..7u64]))
+    o.put("fields", fields.build())
     o.put("patternDefaults", patterns.build())
+    o.put("shapeControls", shape_controls.build())
+    o.put("anchorModes", jstr_slice(anchor_modes[0u64..5u64]))
+    o.put("transferModes", jstr_slice(transfer_modes[0u64..3u64]))
+    o.put("meshExample", move mesh_example)
     o.put("materialRanges", mat_ranges.build())
     o.put("materials", jparse(PRESETS_JSON)?)
-    let lim = JObj.new()
-    lim.put("vertices", ju64(SAFE_MAX_COUNT))
-    lim.put("triangles", ju64(SAFE_MAX_COUNT))
-    lim.put("edges", ju64(SAFE_MAX_COUNT))
-    lim.put("bends", ju64(SAFE_MAX_COUNT))
-    lim.put("work", ju32(SAFE_MAX_U32))
-    lim.put("documentBytes", ju64(MAX_SOURCE_BYTES))
+    o.put("units", units.build())
     o.put("limits", lim.build())
+    o.put("workflow", jstr_slice(workflow[0u64..3u64]))
+    o.put("runtime", runtime.build())
     o.build()
 }
 
@@ -2249,11 +2415,13 @@ pub fn cook_tool(method: str, args: std.json.Value) -> std.json.Value fails { Cl
     rep.put("topology", ju32(topo_tok))
     rep.put("binding", ju32(bind_tok))
     rep.put("counts", cnt.build())
-    rep.put("massKg", jget(material, "massKg") ?? jf64(0.0))
+    let mass_kg = jget(material, "massKg") ?? jf64(0.0)
     rep.put("material", move material)
+    rep.put("massKg", mass_kg)
     rep.put("areaM2", jf64(total_area))
     rep.put("diagnostics", jclone(m.diagnostics))
-    rep.put("cost", move cost)
+    rep.put("cost", jclone(cost))
+    let probe_opt = cook_probe(p, anchors, records, cost, mut rep)
 
     if method == "load" {
         rep.put("load", cook_load(p, m, textile, jget(args, "wind") ?? jnull())?)
@@ -2264,6 +2432,9 @@ pub fn cook_tool(method: str, args: std.json.Value) -> std.json.Value fails { Cl
     if method == "create" || method == "edit" || method == "compile" {
         rep.put("records", move records)
         rep.put("ids", move m.names)
+        if probe_opt is .Some(probe_val) {
+            rep.put("probe", move probe_val)
+        }
     }
     rep.build()
 }
@@ -2441,7 +2612,7 @@ pub impl pe_plugin.AuthorPlugin for ClothAuthorPlugin {
                 let res = cook_tool(short_m, args) catch {
                     e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
                 }
-                return jencode_canonical(res)
+                return jencode_ordered(res)
             }
         }
         if cmd == "cloth.configure" {

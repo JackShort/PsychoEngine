@@ -97,7 +97,11 @@ pub struct VegetationState {
     pub tables_omitted: bool = false
     pub book_omitted: bool = false
     pub book_dirty: bool = false
+    pub book_epoch: u64 = 0u64
+    pub book_overrides: Vec<SpeciesBookEntry> = Vec.new<SpeciesBookEntry>()
     pub gpu_omitted: bool = false
+    pub gpu_used_water: bool = false
+    pub prev_gpu_instances: Option<(u64, Vec<GpuFoliageInstance>)> = .None
     pub anchor_epoch: u64 = 0u64
     pub tables_frame: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
     pub unshifted_roster_pos: Option<Vec<[f32; 3]>> = .None
@@ -326,7 +330,13 @@ pub fn VegetationState.sync_world_anchor(mut s: VegetationState) {
 /// `roster`, `stand_entities`, unmodified `book`, derived `gpu_instances`, and derived
 /// `world_anchor` so `receive_tables` can transfer them in O(1) via swap.
 pub fn VegetationState.copy_for_step(src: VegetationState) -> VegetationState {
-    let omit_book = !src.book_dirty
+    let book_overrides = if src.book_overrides.is_empty() {
+        Vec.new<SpeciesBookEntry>()
+    } else {
+        let bo = Vec.with_capacity<SpeciesBookEntry>(src.book_overrides.len())
+        for i in 0u64..src.book_overrides.len() { bo.push(src.book_overrides[i].clone_val()) }
+        bo
+    }
     let plants = if src.plants.is_empty() {
         Vec.new<Plant>()
     } else {
@@ -404,7 +414,7 @@ pub fn VegetationState.copy_for_step(src: VegetationState) -> VegetationState {
         visits: src.visits
         deferred: src.deferred
         epoch: src.epoch
-        book: if omit_book { SpeciesBook.new() } else { src.book.clone_val() }
+        book: SpeciesBook.new()
         roster: pe_codec.SortedMap.new<PlotRegistration>()
         plants: move plants
         dormant: move dormant
@@ -425,9 +435,13 @@ pub fn VegetationState.copy_for_step(src: VegetationState) -> VegetationState {
         gpu_bend_sources: move gpu_bend_sources
         provisional: src.provisional
         tables_omitted: true
-        book_omitted: omit_book
-        book_dirty: src.book_dirty
+        book_omitted: true
+        book_dirty: false
+        book_epoch: src.book_epoch
+        book_overrides: move book_overrides
         gpu_omitted: true
+        gpu_used_water: src.gpu_used_water
+        prev_gpu_instances: .None
         anchor_epoch: src.anchor_epoch
         tables_frame: src.tables_frame
         unshifted_roster_pos: .None
@@ -435,13 +449,17 @@ pub fn VegetationState.copy_for_step(src: VegetationState) -> VegetationState {
     }
 }
 
-priv fn rebuild_book_from_config(cfg: VegetationConfig) -> SpeciesBook {
+priv fn rebuild_book_from_config(cfg: VegetationConfig, overrides: [SpeciesBookEntry]) -> SpeciesBook {
     let book = SpeciesBook.new()
     for i in 0u64..cfg.species.len() {
         let sp = cfg.species[i]
         if Traits.from_profile(sp) is .Some(t) {
             book.insert(sp.slot, move t)
         }
+    }
+    for i in 0u64..overrides.len() {
+        let e = overrides[i]
+        book.insert(e.slot, e.traits.clone_val())
     }
     book
 }
@@ -528,31 +546,44 @@ pub fn VegetationState.receive_tables(mut dst: VegetationState, mut src: Vegetat
         }
     }
     if dst.book_omitted {
-        if !src.book_omitted && !src.book_dirty {
+        if !src.book_omitted && dst.book_epoch == src.book_epoch {
             std.mem.swap(mut dst.book, mut src.book)
             src.book_omitted = true
         } else {
-            dst.book = rebuild_book_from_config(dst.config)
+            dst.book = rebuild_book_from_config(dst.config, dst.book_overrides.view_of())
         }
         dst.book_omitted = false
+        dst.book_dirty = false
     }
     if dst.gpu_omitted {
         std.mem.swap(mut dst.gpu_instances, mut src.gpu_instances)
         dst.gpu_omitted = false
         src.gpu_omitted = true
         if dst.gpu_instances_generation != src.gpu_instances_generation {
-            dst.gpu_instances = build_gpu_instances_with_water<NoWaterField>(
-                dst.config,
-                dst.frame,
-                dst.world_seed,
-                dst.terrain_snapshot,
-                Option<NoWaterField>.None,
-                dst.water_y,
-                dst.day,
-                dst.stand_entities.view_of(),
-                dst.plants.view_of(),
-                dst.book,
-            )
+            let restored = false
+            if std.mem.replace(mut src.prev_gpu_instances, .None) is .Some((prev_gen, prev_vec)) {
+                if prev_gen == dst.gpu_instances_generation {
+                    dst.gpu_instances = move prev_vec
+                    restored = true
+                }
+            }
+            if !restored {
+                dst.gpu_instances = build_gpu_instances_with_water<NoWaterField>(
+                    dst.config,
+                    dst.frame,
+                    dst.world_seed,
+                    dst.terrain_snapshot,
+                    Option<NoWaterField>.None,
+                    dst.water_y,
+                    dst.day,
+                    dst.stand_entities.view_of(),
+                    dst.plants.view_of(),
+                    dst.book,
+                )
+                if dst.gpu_used_water {
+                    dst.provisional = true
+                }
+            }
         }
     }
     if dst.anchor_epoch != src.anchor_epoch {
@@ -566,7 +597,7 @@ pub fn VegetationState.rebuild_derived_with_water<W: pe_plugin.WaterField>(
     mut s: VegetationState,
     water: Option<W>,
 ) {
-    s.gpu_instances = build_gpu_instances_with_water<W>(
+    let next_gpu = build_gpu_instances_with_water<W>(
         s.config,
         s.frame,
         s.world_seed,
@@ -578,6 +609,9 @@ pub fn VegetationState.rebuild_derived_with_water<W: pe_plugin.WaterField>(
         s.plants.view_of(),
         s.book,
     )
+    let old_gpu = std.mem.replace(mut s.gpu_instances, move next_gpu)
+    s.prev_gpu_instances = .Some((s.gpu_instances_generation, move old_gpu))
+    s.gpu_used_water = water is .Some(_)
     s.gpu_instances_generation = s.gpu_instances_generation.wrapping_add(1u64)
     s.rebuild_gpu_bend_sources()
     s.provisional = false
@@ -587,7 +621,7 @@ pub fn VegetationState.rebuild_derived_with_services<O: world.PluginServices>(
     mut s: VegetationState,
     others: O,
 ) {
-    s.gpu_instances = build_gpu_instances_with_services<O>(
+    let next_gpu = build_gpu_instances_with_services<O>(
         s.config,
         s.frame,
         s.world_seed,
@@ -599,6 +633,9 @@ pub fn VegetationState.rebuild_derived_with_services<O: world.PluginServices>(
         s.plants.view_of(),
         s.book,
     )
+    let old_gpu = std.mem.replace(mut s.gpu_instances, move next_gpu)
+    s.prev_gpu_instances = .Some((s.gpu_instances_generation, move old_gpu))
+    s.gpu_used_water = world.PluginServices.has_water(others)
     s.gpu_instances_generation = s.gpu_instances_generation.wrapping_add(1u64)
     s.rebuild_gpu_bend_sources()
     s.provisional = false
@@ -804,6 +841,220 @@ pub fn VegetationState.update_environment_coupling_services<O: world.PluginServi
     } else {
         s.update_environment_coupling<NoAtmosphereField>(tick, stage, Option<NoAtmosphereField>.None)
     }
+}
+
+/// Direct world-borrowed environment coupling (zero `clone_terrain` per tick).
+pub fn VegetationState.update_environment_coupling_world<O: world.PluginServices>(
+    mut s: VegetationState,
+    tick: u32,
+    weather: VegStageWeather,
+    others: O,
+) {
+    let seconds = tick.to_f32() / SIM_HZ
+    let probe = pe_math.Vec3.new(0.0f32, 2.0f32, 0.0f32)
+    let has_atmo = false
+    let w = if world.PluginServices.air(others, probe, seconds) is .Some(atmo) {
+        has_atmo = true
+        WeatherSample.sample_with_atmo<FixedAtmoField>(probe, seconds, weather, .Some(FixedAtmoField { sample: atmo }))
+    } else {
+        WeatherSample.sample_plain(weather)
+    }
+    s.resolved_wetness = unit(w.wetness)
+    s.resolved_snow = unit(w.snow_cover)
+
+    if s.climate.wind.enabled {
+        s.resolved_wind = s.climate.wind.actual
+    } else if !s.config.wind.enabled {
+        s.resolved_wind = [0.0f32, 0.0f32, 0.0f32]
+    } else if has_atmo {
+        let c = unit(s.config.wind.atmosphere_coupling)
+        let base = s.config.wind.baseline
+        s.resolved_wind = [
+            base[0u64] + c * (w.wind_vec[0u64] - base[0u64]),
+            base[1u64] + c * (w.wind_vec[1u64] - base[1u64]),
+            base[2u64] + c * (w.wind_vec[2u64] - base[2u64]),
+        ]
+    } else {
+        let base = s.config.wind.baseline
+        let scale = if weather.wind > 0.0f32 { weather.wind } else { 1.0f32 }
+        s.resolved_wind = [base[0u64] * scale, base[1u64] * scale, base[2u64] * scale]
+    }
+}
+
+priv fn VegetationState.resolve_entity_pos_world(
+    _s: VegetationState,
+    id: str,
+    authored: [f32; 3],
+    physics: world.Physics,
+    poses: world.Poses,
+) -> [f32; 3] {
+    if physics.pose(id) is .Some(p) {
+        return p.translation
+    }
+    if poses.get_view(id) is .Some(ap) {
+        return ap.at.translation
+    }
+    authored
+}
+
+/// Zero-allocation pre-physics trampler snapshot reading directly from borrowed `world.Physics` and `world.Poses`.
+pub fn VegetationState.snapshot_pre_physics_tramplers_world(
+    mut s: VegetationState,
+    physics: world.Physics,
+    poses: world.Poses,
+) {
+    if !s.config.trampling.enabled { return }
+    let n_tr = s.tramplers.len()
+    for i in 0u64..n_tr {
+        if s.tramplers.key_at(i) is .Some(id_v) && s.tramplers.val_at_view(i) is .Some(t_v) {
+            let authored = s.trampler_place(t_v.authored_pos)
+            let off = t_v.config.offset
+            let pos = s.resolve_entity_pos_world(id_v, authored, physics, poses)
+            let next_xz: [f32; 2] = [pos[0u64] + off[0u64], pos[2u64] + off[2u64]]
+            s.tramplers.with_val_mut(i, |mut t: TramplerRegistration| {
+                t.prev_xz = .Some(next_xz)
+            })
+        }
+    }
+    let n_ref = physics.ref_count()
+    for i in 0u64..n_ref {
+        let .Some(bref) = physics.ref_at(i) else { continue }
+        let .Some(e) = physics.body_at(bref) else { continue }
+        if !e.pose.enabled || !e.body.enabled { continue }
+        let xz: [f32; 2] = [e.pose.translation[0u64], e.pose.translation[2u64]]
+        if s.body_prev_xz.index_of(e.id) is .Some(bi) {
+            s.body_prev_xz.with_val_mut(bi, |mut slot: [f32; 2]| {
+                slot[0u64] = xz[0u64]
+                slot[1u64] = xz[1u64]
+            })
+        } else {
+            let _ = s.body_prev_xz.insert(e.id.clone(), xz)
+        }
+    }
+}
+
+/// Zero-clone trampling contact update reading directly from borrowed `world.Terrain`, `world.Physics`, and `world.Poses`.
+pub fn VegetationState.update_trampling_contacts_world(
+    mut s: VegetationState,
+    tick: u32,
+    terrain: world.Terrain,
+    physics: world.Physics,
+    poses: world.Poses,
+) {
+    let recover = if s.config.trampling.recover_ticks > 1u32 { s.config.trampling.recover_ticks } else { 1u32 }
+    if !s.contacts.is_empty() {
+        let kept = Vec.with_capacity<BendContact>(s.contacts.len())
+        for i in 0u64..s.contacts.len() {
+            if tick.saturating_sub(s.contacts[i].born_tick) < recover {
+                kept.push(s.contacts[i])
+            }
+        }
+        s.contacts = move kept
+    }
+
+    if !s.config.trampling.enabled || s.config.trampling.strength <= 0.0f32 {
+        s.rebuild_gpu_bend_sources()
+        return
+    }
+
+    let raw_max = s.config.budgets.max_bend_contacts.to_u64()
+    let max_contacts = if raw_max < MAX_BEND_CONTACTS { raw_max } else { MAX_BEND_CONTACTS }
+    let global_strength = s.config.trampling.strength
+    let radius_scale = s.config.trampling.body_radius_scale
+
+    // 1. Explicit `vegetation.Trampler` entities (in-place update, zero key cloning).
+    let n_tr = s.tramplers.len()
+    for i in 0u64..n_tr {
+        if s.contacts.len() >= max_contacts { break }
+        if s.tramplers.key_at(i) is .Some(id_v) && s.tramplers.val_at_view(i) is .Some(t) {
+            let cfg = t.config
+            let authored = s.trampler_place(t.authored_pos)
+            let prev_xz = t.prev_xz
+            let pos = s.resolve_entity_pos_world(id_v, authored, physics, poses)
+            let curr: [f32; 2] = [pos[0u64] + cfg.offset[0u64], pos[2u64] + cfg.offset[2u64]]
+            let contact = step_contact(prev_xz, curr, cfg.radius, cfg.strength * global_strength, cfg.heading, tick, 2.5f32)
+            s.push_or_merge_contact(contact, max_contacts)
+            s.tramplers.with_val_mut(i, |mut tr: TramplerRegistration| {
+                tr.prev_xz = .Some(curr)
+            })
+        }
+    }
+
+    // 2. Automatic trampling from moving physics bodies near the ground (canonical body-ID order
+    // matching `VegPhysics` SortedMap iteration).
+    let has_ground = !(terrain.form is .Void)
+    let n_ref = physics.ref_count()
+    let moving = Vec.new<u64>()
+    for i in 0u64..n_ref {
+        let .Some(bref) = physics.ref_at(i) else { continue }
+        let .Some(e) = physics.body_at(bref) else { continue }
+        if !e.pose.enabled || !e.body.enabled { continue }
+        let vx = e.pose.velocity[0u64]
+        let vz = e.pose.velocity[2u64]
+        if vx * vx + vz * vz < 0.01f32 { continue }
+        if s.tramplers.contains(e.id) { continue }
+        moving.push(i)
+    }
+    // Sort moving indices lexicographically by body ID (typically 0..4 bodies) for bit-exact parity.
+    for a in 1u64..moving.len() {
+        let cur = moving[a]
+        let j = a
+        while j > 0u64 {
+            let prev = moving[j - 1u64]
+            let prev_id = match physics.ref_at(prev) {
+                .Some(br) => match physics.body_at(br) { .Some(be) => be.id, .None => "" }
+                .None => ""
+            }
+            let cur_id = match physics.ref_at(cur) {
+                .Some(br) => match physics.body_at(br) { .Some(be) => be.id, .None => "" }
+                .None => ""
+            }
+            if prev_id > cur_id {
+                moving[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        moving[j] = cur
+    }
+    for mi in 0u64..moving.len() {
+        if s.contacts.len() >= max_contacts { break }
+        let .Some(bref) = physics.ref_at(moving[mi]) else { continue }
+        let .Some(e) = physics.body_at(bref) else { continue }
+        let curr: [f32; 2] = [e.pose.translation[0u64], e.pose.translation[2u64]]
+        let ground_y: f32 = if has_ground {
+            match terrain.ground(curr[0u64], curr[1u64]) {
+                .Some(y) => y
+                .None => continue
+            }
+        } else {
+            0.0f32
+        }
+        if std.f32.abs(e.pose.translation[1u64] - ground_y) > 2.5f32 { continue }
+        let he = shape_half_extents(e.body.shape)
+        let rx = he[0u64]
+        let rz = he[2u64]
+        let r_raw = (if rx > rz { rx } else { rz }) * radius_scale
+        let radius = if r_raw < 0.15f32 { 0.15f32 } else if r_raw > 4.0f32 { 4.0f32 } else { r_raw }
+        let prev: Option<[f32; 2]> = match s.body_prev_xz.get_view(e.id) {
+            .Some(xz) => .Some([xz[0u64], xz[1u64]])
+            .None => .None
+        }
+        let heading = safe_dir_xz([e.pose.velocity[0u64], e.pose.velocity[2u64]])
+        let contact = step_contact(prev, curr, radius, global_strength, heading, tick, 2.5f32)
+        s.push_or_merge_contact(contact, max_contacts)
+        if s.body_prev_xz.index_of(e.id) is .Some(bi) {
+            s.body_prev_xz.with_val_mut(bi, |mut slot: [f32; 2]| {
+                slot[0u64] = curr[0u64]
+                slot[1u64] = curr[1u64]
+            })
+        } else {
+            let _ = s.body_prev_xz.insert(e.id.clone(), curr)
+        }
+    }
+
+    s.rebuild_gpu_bend_sources()
 }
 
 pub fn VegetationState.snapshot_pre_physics_tramplers(
@@ -1203,6 +1454,307 @@ pub fn VegetationState.pulse_with_fields<A: pe_plugin.AtmosphereField, W: pe_plu
     }
 }
 
+/// Core ecology pulse using live borrowed `world.Terrain`, `world.Physics`, `world.Poses`,
+/// and sibling `world.PluginServices` with ZERO per-tick terrain/physics/pose cloning.
+pub fn VegetationState.pulse_with_world<O: world.PluginServices>(
+    mut s: VegetationState,
+    tick: u32,
+    seed: u32,
+    terrain: world.Terrain,
+    water_y: f32,
+    weather: VegStageWeather,
+    physics: world.Physics,
+    poses: world.Poses,
+    others: O,
+) fails { VegError } {
+    s.tick = tick
+    s.world_seed = seed
+    s.water_y = water_y
+
+    let reset = s.steps == 0u32 || s.dirty == 2u32
+    let due = !reset && s.days > 0u32 && tick.saturating_sub(s.last) >= s.interval
+    let mp0 = s.config.budgets.max_plots.to_u64()
+    let max_plots = if mp0 < ECO_MAX { mp0 } else { ECO_MAX }
+    let n = s.roster.len()
+    if n > max_plots {
+        fail veg_err("vegetation plot limit exceeded (status 21)")
+    }
+    let same_roster: bool = if n == s.plants.len() {
+        for i in 0u64..n {
+            let .Some(reg) = s.roster.val_at_view(i) else { break false }
+            if reg.entity_id != s.plants[i].entity_id || reg.input.stable != s.plants[i].stable {
+                break false
+            }
+        } else { true }
+    } else { false }
+
+    if s.dirty == 0u32 && !due && same_roster {
+        if s.provisional {
+            if !s.terrain_snapshot.inner.same(terrain) {
+                s.terrain_snapshot = VegTerrain.of_world(terrain)
+            }
+            s.rebuild_derived_with_services<O>(others)
+            s.sync_world_anchor()
+        }
+        return
+    }
+
+    if !s.terrain_snapshot.inner.same(terrain) {
+        s.terrain_snapshot = VegTerrain.of_world(terrain)
+    }
+    let stage = VegStage {
+        terrain: VegTerrain.flat()
+        water_y
+        weather
+    }
+    let phys = if n > 0u64 { build_veg_physics(physics) } else { VegPhysics.new() }
+    let pose_map = if n > 0u64 { build_veg_poses(poses) } else { pe_codec.SortedMap.new<[f32; 3]>() }
+    let need_rebuild = s.pulse_with_samplers_no_terrain_overwrite(
+        tick, seed, stage, phys, pose_map,
+        |x: f32, z: f32, secs: f32| -> SurfaceSample {
+            SurfaceSample.sample_world_services<O>(terrain, others, water_y, x, z, secs)
+        },
+        |p: pe_math.Vec3, secs: f32| -> WeatherSample {
+            WeatherSample.sample_with_services<O>(p, secs, weather, others)
+        },
+    )?
+    if need_rebuild {
+        s.rebuild_derived_with_services<O>(others)
+        s.sync_world_anchor()
+    }
+}
+
+priv fn VegetationState.pulse_with_samplers_no_terrain_overwrite(
+    mut s: VegetationState,
+    tick: u32,
+    seed: u32,
+    stage: VegStage,
+    physics: VegPhysics,
+    poses: pe_codec.SortedMap<[f32; 3]>,
+    sample_surf: |f32, f32, f32| -> SurfaceSample,
+    sample_air: |pe_math.Vec3, f32| -> WeatherSample,
+) -> bool fails { VegError } {
+    s.tick = tick
+    s.world_seed = seed
+    s.water_y = stage.water_y
+
+    let reset = s.steps == 0u32 || s.dirty == 2u32
+    let due = !reset && s.days > 0u32 && tick.saturating_sub(s.last) >= s.interval
+    let mp0 = s.config.budgets.max_plots.to_u64()
+    let max_plots = if mp0 < ECO_MAX { mp0 } else { ECO_MAX }
+    let md0 = s.config.budgets.max_dormant.to_u64()
+    let max_dormant = if md0 < MAX_DORMANT { md0 } else { MAX_DORMANT }
+
+    let n = s.roster.len()
+    if n > max_plots {
+        fail veg_err("vegetation plot limit exceeded (status 21)")
+    }
+
+    let same_roster: bool = if n == s.plants.len() {
+        for i in 0u64..n {
+            let .Some(reg) = s.roster.val_at_view(i) else { break false }
+            if reg.entity_id != s.plants[i].entity_id || reg.input.stable != s.plants[i].stable {
+                break false
+            }
+        } else { true }
+    } else { false }
+
+    if s.dirty == 0u32 && !due && same_roster {
+        return s.provisional
+    }
+
+    let roster_list = Vec.with_capacity<PlotRegistration>(n)
+    for i in 0u64..n {
+        if s.roster.val_at_view(i) is .Some(r) {
+            roster_list.push(r.clone_val())
+        }
+    }
+
+    let days = if due { s.days } else { 0u32 }
+    s.dirty = 0u32
+    if due || reset {
+        s.last = tick
+    }
+    s.steps = s.steps.saturating_add(1u32)
+
+    let seconds = tick.to_f32() / SIM_HZ
+    let positions = Vec.with_capacity<[f32; 3]>(n)
+    let inputs = Vec.with_capacity<PlotInput>(n)
+    let claimed = Vec.with_capacity<u32>(n)
+
+    for i in 0u64..n {
+        let reg = roster_list[i]
+        let pos = s.resolve_entity_pos(reg.entity_id, reg.authored_pos, physics, poses)
+        let inp = reg.input
+        if inp.profile != 0u32 {
+            let .Some(t) = s.book.get(inp.profile) else {
+                fail veg_err("vegetation plot references undefined profile slot (status 23)")
+            }
+            if t.species == 0u32 {
+                fail veg_err("vegetation plot references undefined profile slot (status 23)")
+            }
+            inp.guild = t.guild
+        }
+        let dup: bool = for k in 0u64..claimed.len() {
+            if claimed[k] == inp.stable { break true }
+        } else { false }
+        if dup {
+            fail veg_err("duplicate vegetation stable ID (status 24)")
+        }
+        claimed.push(inp.stable)
+        positions.push(pos)
+        inputs.push(inp)
+    }
+
+    let land = Vec.with_capacity<SurfaceSample>(n)
+    let air = Vec.with_capacity<WeatherSample>(n)
+    for i in 0u64..n {
+        let pos = positions[i]
+        land.push(sample_surf(pos[0u64], pos[2u64], seconds))
+        air.push(sample_air(pe_math.Vec3.new(pos[0u64], pos[1u64], pos[2u64]), seconds))
+    }
+
+    let changed: bool = if s.plants.len() != n {
+        true
+    } else {
+        for i in 0u64..n {
+            if s.plants[i].stable != inputs[i].stable { break true }
+        } else { false }
+    }
+
+    let next = Vec.with_capacity<Plant>(n)
+    let seen_active = Vec.filled<bool>(s.plants.len(), false)
+    let seen_dormant = Vec.filled<bool>(s.dormant.len(), false)
+
+    for i in 0u64..n {
+        let reg = roster_list[i]
+        let inp = inputs[i]
+        let found_existing = false
+        let p = Plant.empty()
+
+        if !changed {
+            seen_active[i] = true
+            p = s.plants[i].clone_val()
+            found_existing = true
+        } else {
+            let act_idx: i64 = -1i64
+            for k in 0u64..s.plants.len() {
+                if s.plants[k].stable == inp.stable {
+                    act_idx = k.to_i64()
+                    break
+                }
+            }
+            if act_idx >= 0i64 {
+                let ui = act_idx.to_u64()
+                seen_active[ui] = true
+                p = s.plants[ui].clone_val()
+                found_existing = true
+            } else {
+                let dorm_idx: i64 = -1i64
+                for k in 0u64..s.dormant.len() {
+                    if s.dormant[k].stable == inp.stable {
+                        dorm_idx = k.to_i64()
+                        break
+                    }
+                }
+                if dorm_idx >= 0i64 {
+                    let ui = dorm_idx.to_u64()
+                    seen_dormant[ui] = true
+                    p = s.dormant[ui].clone_val()
+                    found_existing = true
+                }
+            }
+        }
+
+        if !found_existing {
+            p = establish(reg.entity_id, inp.stable, seed, inp, habitat(land[i], air[i], s.climate, s.day))
+            if p.species != 0u32 {
+                if p.traits(s.book) is .Some(t) {
+                    p.age = (inp.initial * t.days.to_f32()).to_u32()
+                    p.size = t.size(p.age)
+                }
+            }
+            for ri in 0u64..s.retired.len() {
+                if s.retired[ri][0u64] == inp.stable {
+                    p.lose(1.0f32)
+                    p.removed = s.retired[ri][1u64]
+                    p.seed = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                    break
+                }
+            }
+        }
+
+        p.entity_id = reg.entity_id.clone()
+        p.x = positions[i][0u64]
+        p.z = positions[i][2u64]
+        next.push(move p)
+    }
+
+    if changed {
+        let next_dormant = Vec.with_capacity<Plant>(s.dormant.len())
+        for i in 0u64..s.dormant.len() {
+            if !seen_dormant[i] {
+                next_dormant.push(s.dormant[i].clone_val())
+            }
+        }
+        for i in 0u64..s.plants.len() {
+            if !seen_active[i] && s.plants[i].removed == 0u32 {
+                if next_dormant.len() >= max_dormant {
+                    fail veg_err("vegetation dormant plot capacity exceeded (status 25)")
+                }
+                let saved = s.plants[i].clone_val()
+                saved.entity_id = ""
+                next_dormant.push(move saved)
+            }
+        }
+        s.dormant = move next_dormant
+    }
+
+    s.plants = move next
+
+    let remaining = days
+    loop {
+        let dt = if remaining < 7u32 { remaining } else { 7u32 }
+        s.day = s.day + dt
+        if s.day >= 365u32 {
+            s.day = s.day - 365u32
+            s.year = s.year.saturating_add(1u32)
+        }
+        let context = Vec.filled<Neighbours>(n, Neighbours.default())
+        let ctx_sl = context.items.slice_mut(0u64, n)
+        let (vis, def) = interact(
+            s.plants.view_of(),
+            mut ctx_sl,
+            s.climate.wind,
+            s.book,
+            s.epoch,
+            s.config.budgets.max_visits.to_u64(),
+        )
+        s.visits = vis
+        s.deferred = def
+        if dt != 0u32 {
+            s.epoch = s.epoch.wrapping_add(1u32)
+        }
+        s.elapsed = s.elapsed.saturating_add(dt)
+        for i in 0u64..n {
+            let p = s.plants[i].clone_val()
+            let previous = p.species
+            let h = habitat(land[i], air[i], s.climate, s.day)
+            grow(mut p, h, inputs[i], context[i], s.day, dt, s.book)
+            if previous != 0u32 && p.species == 0u32 {
+                s.losses = s.losses.saturating_add(1u32)
+            }
+            if previous == 0u32 && p.species != 0u32 {
+                s.recruits = s.recruits.saturating_add(1u32)
+            }
+            s.plants[i] = move p
+        }
+        remaining = remaining - dt
+        if remaining == 0u32 { break }
+    }
+    true
+}
+
 /// Core ecology pulse using live sibling `world.PluginServices` (Atmosphere + Ocean).
 pub fn VegetationState.pulse_with_services<O: world.PluginServices>(
     mut s: VegetationState,
@@ -1385,6 +1937,28 @@ pub fn VegetationState.execute_query_with_services<O: world.PluginServices>(
     fail veg_err("unknown plugin query vegetation.${method}")
 }
 
+pub fn VegetationState.execute_query_world<O: world.PluginServices>(
+    s: VegetationState,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+    terrain: world.Terrain,
+    water_y: f32,
+    weather: VegStageWeather,
+    others: O,
+) -> std.json.Value fails { VegError } {
+    if method == "page" { return s.query_page(args) }
+    if method == "progress" { return s.query_progress() }
+    if method == "phenotype" { return s.query_phenotype(args) }
+    if method == "flow" { return s.query_flow() }
+    if method == "status" { return s.query_status() }
+    if method == "plant" { return s.query_plant(args) }
+    if method == "site" { return s.query_site_world<O>(args, tick, terrain, water_y, weather, others)? }
+    if method == "survey" { return s.query_survey_world<O>(args, tick, terrain, water_y, others)? }
+    if method == "bend" { return s.query_bend(args)? }
+    fail veg_err("unknown plugin query vegetation.${method}")
+}
+
 pub fn VegetationState.execute_query_plain(
     s: VegetationState,
     method: str,
@@ -1427,8 +2001,19 @@ priv fn VegetationState.cmd_species(mut s: VegetationState, args: std.json.Value
         }
         let unique = !s.book.has_species_in_other_slot(slot, traits.species)
         if unique && (current.species == 0u32 || (current.species == traits.species && current.guild == traits.guild)) {
+            let entry_copy = SpeciesBookEntry { slot, traits: traits.clone_val() }
             s.book.insert(slot, move traits)
-            s.book_dirty = true
+            let updated_ov = for oi in 0u64..s.book_overrides.len() {
+                if s.book_overrides[oi].slot == slot {
+                    s.book_overrides[oi] = entry_copy.clone_val()
+                    break true
+                }
+            } else { false }
+            if !updated_ov {
+                s.book_overrides.push(move entry_copy)
+            }
+            s.book_epoch = s.book_epoch.wrapping_add(1u64)
+            s.book_dirty = false
             if s.dirty < 1u32 { s.dirty = 1u32 }
             accepted = true
         }
@@ -1953,6 +2538,90 @@ pub fn VegetationState.query_survey<W: pe_plugin.WaterField>(
     o.build()
 }
 
+pub fn VegetationState.query_site_world<O: world.PluginServices>(
+    s: VegetationState,
+    args: std.json.Value,
+    tick: u32,
+    terrain: world.Terrain,
+    water_y: f32,
+    weather: VegStageWeather,
+    others: O,
+) -> std.json.Value fails { VegError } {
+    let xz = arg_vec2(args, "point", [0.0f32, 0.0f32])
+    if !valid_vec2(xz, -10_000.0f32, 10_000.0f32) {
+        fail veg_err("vegetation.site point must be finite XZ within +/-10000 m")
+    }
+    let seconds = tick.to_f32() / SIM_HZ
+    let land = SurfaceSample.sample_world_services<O>(terrain, others, water_y, xz[0u64], xz[1u64], seconds)
+    let air = WeatherSample.sample_with_services<O>(
+        pe_math.Vec3.new(xz[0u64], land.height + 1.0f32, xz[1u64]), seconds, weather, others,
+    )
+    let h = habitat(land, air, s.climate, s.day)
+    let o = JObj.new()
+    o.put("ground", jbool(land.ground))
+    o.put("biome", ju32(h.biome))
+    o.put("height", jf32(h.height))
+    o.put("slope", jf32(h.slope))
+    o.put("temperature", jf32(h.temperature))
+    o.put("rain", jf32(h.rain))
+    o.put("sun", jf32(h.sun))
+    o.put("soil", jf32(h.soil))
+    o.put("flood", jf32(h.flood))
+    o.put("scores", jvec4(h.scores))
+    o.build()
+}
+
+pub fn VegetationState.query_survey_world<O: world.PluginServices>(
+    s: VegetationState,
+    args: std.json.Value,
+    tick: u32,
+    terrain: world.Terrain,
+    water_y: f32,
+    others: O,
+) -> std.json.Value fails { VegError } {
+    let pts = Vec.new<[f32; 2]>()
+    if jget(args, "points") is .Some(.List { items }) {
+        if items.len() > MAX_PLOTS {
+            fail veg_err("vegetation.survey accepts at most MAX_PLOTS points")
+        }
+        for i in 0u64..items.len() {
+            match items[i] {
+                .List { items: pair } => {
+                    if pair.len() == 2u64 {
+                        let x = pair[0u64].as_f64().unwrap_or(0.0).to_f32()
+                        let z = pair[1u64].as_f64().unwrap_or(0.0).to_f32()
+                        if !valid_range(x, -10_000.0f32, 10_000.0f32) || !valid_range(z, -10_000.0f32, 10_000.0f32) {
+                            fail veg_err("vegetation.survey point out of +/-10000 m range")
+                        }
+                        pts.push([x, z])
+                    } else {
+                        pts.push([0.0f32, 0.0f32])
+                    }
+                }
+                _ => pts.push([0.0f32, 0.0f32])
+            }
+        }
+    }
+    while pts.len() < 16u64 {
+        pts.push([0.0f32, 0.0f32])
+    }
+    let seconds = tick.to_f32() / SIM_HZ
+    let air = WeatherSample.default()
+    let biomes = Vec.with_capacity<std.json.Value>(pts.len())
+    let scores = Vec.with_capacity<std.json.Value>(pts.len())
+    for i in 0u64..pts.len() {
+        let pt = pts[i]
+        let land = SurfaceSample.sample_world_services<O>(terrain, others, water_y, pt[0u64], pt[1u64], seconds)
+        let h = habitat(land, air, s.climate, s.day)
+        biomes.push(ju32(h.biome))
+        scores.push(jvec4(h.scores))
+    }
+    let o = JObj.new()
+    o.put("biomes", jlist(move biomes))
+    o.put("scores", jlist(move scores))
+    o.build()
+}
+
 pub fn VegetationState.query_site_services<O: world.PluginServices>(
     s: VegetationState,
     args: std.json.Value,
@@ -2229,8 +2898,8 @@ pub fn VegetationState.snapshot_bytes(s: VegetationState) -> Vec<u8> {
     w.u32(s.world_seed)
     w.f32(s.water_y)
 
-    // Config as canonical JSON (sorted keys, -0.0 normalized to 0).
-    let cfg_json = jencode_canonical(jnormalize_zero(s.config.to_json()))
+    // Config as exact serde_json-compatible JSON (struct field order, -0.0/0.0 -> 0, ryu f64).
+    let cfg_json = jencode_ordered(s.config.to_json_norm0())
     let cfg_b: [u8] = cfg_json
     w.u32(cfg_b.len().to_u32())
     w.bytes(cfg_b)
@@ -2587,7 +3256,11 @@ pub fn VegetationState.restore_bytes(mut s: VegetationState, bytes: [u8]) fails 
     s.tables_omitted = false
     s.book_omitted = false
     s.book_dirty = false
+    s.book_epoch = 0u64
+    s.book_overrides.clear()
     s.gpu_omitted = false
+    s.gpu_used_water = false
+    s.prev_gpu_instances = .None
     s.tables_frame = frame
     s.unshifted_roster_pos = .None
     s.unshifted_stand_origins = .None

@@ -18,17 +18,17 @@ pub fn AirSample.default() -> AirSample {
     }
 }
 
-/// Sample wind from any `pe_plugin.AtmosphereField` (when active) or fall back to
-/// `stage.weather` + `stage.volumes`.
+/// Sample wind via a spatial callback (e.g. `world.PluginServices.air`), falling back to
+/// `stage.weather` + `stage.world_volumes` (real `world.AirVolume.sample`) + `stage.volumes`
+/// matching Rust `air.rs:20-50` 1:1.
 @deterministic
-pub fn sample_air_generic<A: pe_plugin.AtmosphereField>(
+pub fn sample_air_with(
     point: pe_math.Vec3,
     seconds: f32,
     stage: ClothStage,
-    atmo: Option<A>,
+    air_fn: |pe_math.Vec3, f32| -> Option<pe_plugin.AtmosphereSample>,
 ) -> AirSample {
-    if atmo is .Some(field) {
-        let s = pe_plugin.AtmosphereField.sample(field, point, seconds)
+    if air_fn(point, seconds) is .Some(s) {
         return AirSample {
             weather_wind: stage.weather.wind
             volume_velocity: s.wind
@@ -38,6 +38,11 @@ pub fn sample_air_generic<A: pe_plugin.AtmosphereField>(
     let w = stage.weather
     let sum: f32 = 0.0f32
     let drift = pe_math.Vec3.zero()
+    for i in 0u64..stage.world_volumes.len() {
+        let d = stage.world_volumes[i].sample(point, seconds, w.wind)
+        sum += d
+        drift = drift.add(pe_math.Vec3.from_array(stage.world_volumes[i].velocity).scale(d))
+    }
     for i in 0u64..stage.volumes.len() {
         let v = stage.volumes[i]
         let d = v.sample(point, seconds, w.wind)
@@ -45,13 +50,30 @@ pub fn sample_air_generic<A: pe_plugin.AtmosphereField>(
         drift = drift.add(pe_math.Vec3.from_array(v.velocity).scale(d))
     }
     if sum > 0.0f32 {
-        drift = drift.scale(1.0f32 / sum)
+        drift = drift.div(pe_math.Vec3.splat(sum))
     }
     AirSample {
         weather_wind: w.wind
         volume_velocity: drift
         atmosphere_wind: .None
     }
+}
+
+/// Sample wind from any `pe_plugin.AtmosphereField` (when active) or fall back to
+/// `stage.weather` + `stage.world_volumes` + `stage.volumes`.
+@deterministic
+pub fn sample_air_generic<A: pe_plugin.AtmosphereField>(
+    point: pe_math.Vec3,
+    seconds: f32,
+    stage: ClothStage,
+    atmo: Option<A>,
+) -> AirSample {
+    sample_air_with(point, seconds, stage, |pt: pe_math.Vec3, secs: f32| -> Option<pe_plugin.AtmosphereSample> {
+        match atmo {
+            .Some(field) => .Some(pe_plugin.AtmosphereField.sample(field, pt, secs))
+            .None => .None
+        }
+    })
 }
 
 /// Concrete convenience wrapper using `UniformAtmoField` (active flag selects direct field vs stage fallback).
@@ -82,9 +104,10 @@ pub fn combine_wind(c: PanelFabric, sample: AirSample, wind_coupling: f32) -> pe
     }
 }
 
-/// Integrate aerodynamic pressure and tangential skin drag on each quad of the 7×8 split-leaf grid.
+/// Integrate aerodynamic pressure and tangential skin drag on each quad of the 7×8 split-leaf grid
+/// with per-quad spatial atmosphere/volume sampling (`air.rs:20-121`).
 @deterministic
-pub fn air_integrate(
+pub fn air_integrate_with(
     c: PanelFabric,
     x: [pe_math.Vec3; 56],
     v: [pe_math.Vec3; 56],
@@ -93,8 +116,8 @@ pub fn air_integrate(
     dt: f32,
     seconds: f32,
     stage: ClothStage,
-    atmo: UniformAtmoField,
     wind_coupling: f32,
+    air_fn: |pe_math.Vec3, f32| -> Option<pe_plugin.AtmosphereSample>,
 ) {
     let spatial = (c.climate.x != 0.0f32 || c.climate.y != 0.0f32 || c.climate.z != 0.0f32) || c.advection > 0.0f32
     let z4 = std.simd.f32x4.splat(0.0f32)
@@ -121,10 +144,10 @@ pub fn air_integrate(
         let j3 = i3 + 1u64; let l3 = i3 + PAT_STRIDE; let h3 = l3 + 1u64
         let w0 = wind_const; let w1 = wind_const; let w2 = wind_const; let w3 = wind_const
         if spatial {
-            let r0 = combine_wind(c, sample_air(x[i0].add(x[j0]).add(x[l0]).add(x[h0]).scale(0.25f32), seconds, stage, atmo), wind_coupling)
-            let r1 = combine_wind(c, sample_air(x[i1].add(x[j1]).add(x[l1]).add(x[h1]).scale(0.25f32), seconds, stage, atmo), wind_coupling)
-            let r2 = combine_wind(c, sample_air(x[i2].add(x[j2]).add(x[l2]).add(x[h2]).scale(0.25f32), seconds, stage, atmo), wind_coupling)
-            let r3 = combine_wind(c, sample_air(x[i3].add(x[j3]).add(x[l3]).add(x[h3]).scale(0.25f32), seconds, stage, atmo), wind_coupling)
+            let r0 = combine_wind(c, sample_air_with(x[i0].add(x[j0]).add(x[l0]).add(x[h0]).scale(0.25f32), seconds, stage, air_fn), wind_coupling)
+            let r1 = combine_wind(c, sample_air_with(x[i1].add(x[j1]).add(x[l1]).add(x[h1]).scale(0.25f32), seconds, stage, air_fn), wind_coupling)
+            let r2 = combine_wind(c, sample_air_with(x[i2].add(x[j2]).add(x[l2]).add(x[h2]).scale(0.25f32), seconds, stage, air_fn), wind_coupling)
+            let r3 = combine_wind(c, sample_air_with(x[i3].add(x[j3]).add(x[l3]).add(x[h3]).scale(0.25f32), seconds, stage, air_fn), wind_coupling)
             m.requested = m.requested.add(r0).add(r1).add(r2).add(r3)
             if r0.length_squared() > 48.0f32 * 48.0f32 || r1.length_squared() > 48.0f32 * 48.0f32
                 || r2.length_squared() > 48.0f32 * 48.0f32 || r3.length_squared() > 48.0f32 * 48.0f32
@@ -206,7 +229,7 @@ pub fn air_integrate(
         let h = l + 1u64
         let raw = if spatial {
             let center = x[i].add(x[j]).add(x[l]).add(x[h]).scale(0.25f32)
-            let sample = sample_air(center, seconds, stage, atmo)
+            let sample = sample_air_with(center, seconds, stage, air_fn)
             combine_wind(c, sample, wind_coupling)
         } else {
             c.wind
@@ -246,4 +269,23 @@ pub fn air_integrate(
     } else {
         m.wind.scale(1.0f32 / PAT_CELLS.to_f32())
     }
+}
+
+/// Integrate aerodynamic pressure and tangential skin drag on each quad of the 7×8 split-leaf grid.
+@deterministic
+pub fn air_integrate(
+    c: PanelFabric,
+    x: [pe_math.Vec3; 56],
+    v: [pe_math.Vec3; 56],
+    mut loads: [pe_math.Vec3; 56],
+    mut m: Metrics,
+    dt: f32,
+    seconds: f32,
+    stage: ClothStage,
+    atmo: UniformAtmoField,
+    wind_coupling: f32,
+) {
+    air_integrate_with(c, x, v, mut loads, mut m, dt, seconds, stage, wind_coupling, |pt: pe_math.Vec3, secs: f32| -> Option<pe_plugin.AtmosphereSample> {
+        if atmo.active { .Some(pe_plugin.AtmosphereField.sample(atmo, pt, secs)) } else { .None }
+    })
 }

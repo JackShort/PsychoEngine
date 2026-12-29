@@ -1472,6 +1472,67 @@ priv fn population_process(
     }
 }
 
+priv fn cook_tools_metadata() -> std.json.Value {
+    let tools = JObj.new()
+
+    let t_desc = JObj.new()
+    t_desc.put("description", jstr("List built-in species and biomes, units, limits, source shapes and tool examples. Filter species by habitat, form or mature height range in metres."))
+    let d_ex = JObj.new()
+    d_ex.put("habitat", jstr("woodland"))
+    let d_hm = Vec.with_capacity<std.json.Value>(2u64)
+    d_hm.push(ju32(5u32))
+    d_hm.push(ju32(22u32))
+    d_ex.put("heightM", jlist(move d_hm))
+    t_desc.put("example", d_ex.build())
+    tools.put("describe", t_desc.build())
+
+    let t_create = JObj.new()
+    t_create.put("description", jstr("Create a directly usable species recipe or population configuration from a preset. Optionally merge patch fields."))
+    let c_ex = JObj.new()
+    c_ex.put("preset", jstr("valley-oak"))
+    t_create.put("example", c_ex.build())
+    tools.put("create", t_create.build())
+
+    let t_edit = JObj.new()
+    t_edit.put("description", jstr("Supply one source document. Merge patch objects and replace arrays. A layer patch changes only the named layer in the active biome. Set a candidate ID under patch.overrides to a move, removal or null."))
+    let e_ex = JObj.new()
+    let e_patch = JObj.new()
+    e_patch.put("seed", ju32(1710u32))
+    e_ex.put("patch", e_patch.build())
+    t_edit.put("example", e_ex.build())
+    tools.put("edit", t_edit.build())
+
+    let t_val = JObj.new()
+    t_val.put("description", jstr("Check one source against the recipe, guest profile or population limits. Return the normalized document digest and dependency summary with exact propagated counts, site inputs and up to 32 unmatched IDs."))
+    t_val.put("example", jobj_empty())
+    tools.put("validate", t_val.build())
+
+    let t_cmp = JObj.new()
+    t_cmp.put("description", jstr("Compile one species to a methods.species argument object, or one population to geometry.scatter batches and ordered metadata plus a pluginConfig. Slot is >= 1, species ID 5\u{2013}4294967295, guild 1\u{2013}4."))
+    t_cmp.put("example", jobj_empty())
+    tools.put("compile", t_cmp.build())
+
+    let t_smp = JObj.new()
+    t_smp.put("description", jstr("Supply a species source. Sample the same seeded form inputs as vegetation.generate and the seasonal response at normalized ages, days of year and a fixed health."))
+    let s_ex = JObj.new()
+    s_ex.put("variant", ju32(0u32))
+    let s_ages = Vec.with_capacity<std.json.Value>(3u64)
+    s_ages.push(jf64(0.2))
+    s_ages.push(jf64(0.5))
+    s_ages.push(ju32(1u32))
+    s_ex.put("ages", jlist(move s_ages))
+    let s_days = Vec.with_capacity<std.json.Value>(4u64)
+    s_days.push(ju32(15u32))
+    s_days.push(ju32(95u32))
+    s_days.push(ju32(180u32))
+    s_days.push(ju32(285u32))
+    s_ex.put("days", jlist(move s_days))
+    t_smp.put("example", s_ex.build())
+    tools.put("sample", t_smp.build())
+
+    tools.build()
+}
+
 /// Public entry point for all 6 vegetation cooker operations (`describe`, `create`,
 /// `edit`, `validate`, `compile`, `sample`), matching `author.rs::cook_handle` 1:1.
 pub fn cook_handle(method: str, args: std.json.Value) -> std.json.Value fails { VegError } {
@@ -1480,12 +1541,63 @@ pub fn cook_handle(method: str, args: std.json.Value) -> std.json.Value fails { 
 
     if method == "describe" {
         cook_fields(args, "args", ["form", "habitat", "heightM"])?
+        // Preserve exact catalog biome order (`woodland, pine, jungle, meadow, wetland, steppe, verge, alien`)!
         let biome_names = Vec.new<str>()
         if jget(landscape, "biomes") is .Some(.Object { keys, .. }) {
-            let sm = pe_codec.SortedMap.new<bool>()
-            for i in 0u64..keys.len() { let _ = sm.insert(keys[i].clone(), true) }
-            biome_names = sm.keys_cloned()
+            for i in 0u64..keys.len() { biome_names.push(keys[i].clone()) }
         }
+        let units = JObj.new()
+        units.put("heightM", jstr("metres"))
+        units.put("densityHa", jstr("candidates per hectare"))
+        units.put("angles", jstr("degrees"))
+        units.put("days", jstr("0..364"))
+        units.put("ages", jstr("0..1"))
+
+        let src_o = JObj.new()
+        src_o.put("species", jstr("Resolved recipe for vegetation.compile, and for the function vegetation.generate of the library examples/lib/plants.psy"))
+        src_o.put("population", jstr("Configuration for vegetation.compile, with named biomes from presets/biomes.json"))
+
+        let examples = JObj.new()
+        let ex_biome = JObj.new()
+        ex_biome.put("preset", jstr("woodland"))
+        let ex_b_patch = JObj.new()
+        let ex_bounds = Vec.with_capacity<std.json.Value>(4u64)
+        ex_bounds.push(ji32(-28i32)); ex_bounds.push(ji32(-34i32)); ex_bounds.push(ji32(28i32)); ex_bounds.push(ji32(20i32))
+        ex_b_patch.put("bounds", jlist(move ex_bounds))
+        ex_b_patch.put("cellM", ju32(28u32))
+        ex_biome.put("patch", ex_b_patch.build())
+        let ex_b_layer = JObj.new()
+        ex_b_layer.put("name", jstr("cover"))
+        let ex_b_fields = JObj.new()
+        ex_b_fields.put("densityHa", ju32(2250u32))
+        ex_b_layer.put("fields", ex_b_fields.build())
+        ex_biome.put("layer", ex_b_layer.build())
+        examples.put("biome", ex_biome.build())
+
+        let ex_sites = JObj.new()
+        let ex_s_patch = JObj.new()
+        let ex_mask = JObj.new()
+        ex_mask.put("kind", jstr("sunlight"))
+        let ex_mbounds = Vec.with_capacity<std.json.Value>(4u64)
+        ex_mbounds.push(ju32(0u32)); ex_mbounds.push(ju32(1u32)); ex_mbounds.push(ju32(8u32)); ex_mbounds.push(ju32(9u32))
+        ex_mask.put("bounds", jlist(move ex_mbounds))
+        ex_mask.put("value", jf64(0.25))
+        let ex_masks = Vec.with_capacity<std.json.Value>(1u64)
+        ex_masks.push(ex_mask.build())
+        ex_s_patch.put("masks", jlist(move ex_masks))
+        let ex_prop = JObj.new()
+        ex_prop.put("steps", ju32(2u32))
+        ex_prop.put("radiusM", ju32(6u32))
+        ex_s_patch.put("propagation", ex_prop.build())
+        ex_sites.put("patch", ex_s_patch.build())
+        examples.put("sites", ex_sites.build())
+
+        let ex_traits = JObj.new()
+        ex_traits.put("slot", ju32(1u32))
+        ex_traits.put("species", ju32(101u32))
+        ex_traits.put("guild", ju32(1u32))
+        examples.put("traits", ex_traits.build())
+
         let lim = JObj.new()
         lim.put("documentBytes", ju64(COOK_DOC_MAX))
         lim.put("cells", ju32(16_384u32))
@@ -1502,15 +1614,15 @@ pub fn cook_handle(method: str, args: std.json.Value) -> std.json.Value fails { 
 
         let o = JObj.new()
         o.put("version", ju32(1u32))
+        o.put("tools", cook_tools_metadata())
         o.put("species", species_search(catalog, args)?)
         o.put("biomes", jstr_list(biome_names.view_of()))
+        o.put("units", units.build())
+        o.put("source", src_o.build())
+        o.put("examples", examples.build())
         o.put("limits", lim.build())
         let guilds: [str; 4] = ["1 deciduous", "2 conifer", "3 meadow", "4 marsh"]
         o.put("guilds", jstr_list(guilds))
-        let src_o = JObj.new()
-        src_o.put("species", jstr("Resolved recipe for vegetation.compile, and for the function vegetation.generate of the library examples/lib/plants.psy"))
-        src_o.put("population", jstr("Configuration for vegetation.compile, with named biomes from presets/biomes.json"))
-        o.put("source", src_o.build())
         o.put("runtimeBinding", jbool(false))
         return o.build()
     } else if method == "create" {
@@ -1572,7 +1684,7 @@ pub fn cook_handle(method: str, args: std.json.Value) -> std.json.Value fails { 
         species_process(doc, catalog, method, args)?
     }
 
-    let canonical_str = jencode_canonical(doc)
+    let canonical_str = jencode_ordered(doc)
     let canonical_bytes: [u8] = canonical_str
     cook_ensure(canonical_bytes.len() <= COOK_DOC_MAX, "source", "output budget exceeded")?
     let sha = pe_codec.sha256(canonical_bytes)
@@ -1740,28 +1852,45 @@ pub fn site_authored(project: VegProject, revision: str, args: std.json.Value) -
 }
 
 pub fn query_live_state(state: Option<VegetationState>, tick: u32) -> std.json.Value {
+    match state {
+        .Some(s) => query_live_state_ref(s, tick)
+        .None => query_live_state_absent(tick)
+    }
+}
+
+/// Zero-clone live query helper matching `author.rs::query_live` 1:1 (for `run_reads.blood`).
+pub fn query_live_state_ref(s: VegetationState, tick: u32) -> std.json.Value {
     let o = JObj.new()
     o.put("tick", ju32(tick))
-    match state {
-        .Some(s) => {
-            o.put("active", jbool(s.config.active))
-            o.put("status", s.query_status())
-            o.put("progress", s.query_progress())
-            o.put("flow", s.query_flow())
-            o.put("resolvedWind", jvec3(s.resolved_wind))
-            o.put("resolvedWetness", jf32(s.resolved_wetness))
-            o.put("resolvedSnow", jf32(s.resolved_snow))
-            o.put("gpuInstances", ju64(s.gpu_instances.len()))
-            o.put("bendContacts", ju64(s.contacts.len()))
-        }
-        .None => {
-            o.put("active", jbool(false))
-            o.put("status", jnull())
-            o.put("progress", jnull())
-            o.put("flow", jnull())
-        }
-    }
+    o.put("active", jbool(s.config.active))
+    o.put("status", s.query_status())
+    o.put("progress", s.query_progress())
+    o.put("flow", s.query_flow())
+    o.put("resolvedWind", jvec3(s.resolved_wind))
+    o.put("resolvedWetness", jf32(s.resolved_wetness))
+    o.put("resolvedSnow", jf32(s.resolved_snow))
+    o.put("gpuInstances", ju64(s.gpu_instances.len()))
+    o.put("bendContacts", ju64(s.contacts.len()))
     o.build()
+}
+
+pub fn query_live_state_absent(tick: u32) -> std.json.Value {
+    let o = JObj.new()
+    o.put("tick", ju32(tick))
+    o.put("active", jbool(false))
+    o.put("status", jnull())
+    o.put("progress", jnull())
+    o.put("flow", jnull())
+    o.build()
+}
+
+/// Encodes committed live `vegetation.query` JSON from a live run's `Option<view SimState>` + `tick`.
+pub fn query_live_sim_state_json(state: Option<view SimState>, tick: u32) -> str {
+    let val = match state {
+        .Some(s) => query_live_state_ref(s.vegetation, tick)
+        .None => query_live_state_absent(tick)
+    }
+    jencode_ordered(val)
 }
 
 // ============================================================================
@@ -1878,27 +2007,27 @@ pub impl pe_plugin.AuthorPlugin for VegetationAuthorPlugin {
         // Cooker tools
         if cmd == "vegetation.describe" {
             let r = cook_handle("describe", args) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
-            return jencode_canonical(r)
+            return jencode_ordered(r)
         }
         if cmd == "vegetation.create" {
             let r = cook_handle("create", args) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
-            return jencode_canonical(r)
+            return jencode_ordered(r)
         }
         if cmd == "vegetation.edit" {
             let r = cook_handle("edit", args) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
-            return jencode_canonical(r)
+            return jencode_ordered(r)
         }
         if cmd == "vegetation.validate" {
             let r = cook_handle("validate", args) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
-            return jencode_canonical(r)
+            return jencode_ordered(r)
         }
         if cmd == "vegetation.compile" {
             let r = cook_handle("compile", args) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
-            return jencode_canonical(r)
+            return jencode_ordered(r)
         }
         if cmd == "vegetation.sample" {
             let r = cook_handle("sample", args) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
-            return jencode_canonical(r)
+            return jencode_ordered(r)
         }
 
         // Project authoring & live inspection commands backed by real `AuthorCtx` records
@@ -1985,7 +2114,7 @@ pub impl pe_plugin.AuthorPlugin for VegetationAuthorPlugin {
                     }
                 }
             }
-            return jencode_canonical(query_live_state(st, 0u32))
+            return jencode_ordered(query_live_state(st, 0u32))
         }
         fail pe_plugin.PluginError.UnknownMethod { plugin: "vegetation", method: cmd.clone() }
     }
@@ -2043,11 +2172,6 @@ priv fn read_scene_veg_comp_json(ent: std.json.Value, kind: str) -> Option<std.j
     let key = "vegetation.${kind}"
     if jget(comps, "PluginData") is .Some(pd) {
         if jget(pd, key) is .Some(v) { return .Some(v) }
-    }
-    if jget(comps, "Extensions") is .Some(ext) {
-        if jget(ext, "vegetation") is .Some(vo) {
-            if jget(vo, kind) is .Some(v) { return .Some(v) }
-        }
     }
     .None
 }

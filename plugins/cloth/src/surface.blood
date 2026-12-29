@@ -411,7 +411,7 @@ priv fn SurfaceWork.prepare_pins(
 }
 
 @deterministic
-priv fn SurfaceWork.integrate_air(
+priv fn SurfaceWork.integrate_air_with(
     mut w: SurfaceWork,
     mut p: Sheet,
     d: Data,
@@ -421,7 +421,7 @@ priv fn SurfaceWork.integrate_air(
     gravity: pe_math.Vec3,
     wind_coupling: f32,
     stage: ClothStage,
-    atmo: UniformAtmoField,
+    air_fn: |pe_math.Vec3, f32| -> Option<pe_plugin.AtmosphereSample>,
 ) {
     let s = d.surface
     let n_tris = s.triangles.to_u64()
@@ -437,7 +437,7 @@ priv fn SurfaceWork.integrate_air(
         let e = s.faces[j * 3u64 + 2u64].to_u64()
         let (raw, wind) = if spatial {
             let pt = p.origin.add(p.x[a].add(p.x[b]).add(p.x[e]).scale(1.0f32 / 3.0f32))
-            let sample = sample_air(pt, seconds, stage, atmo)
+            let sample = sample_air_with(pt, seconds, stage, air_fn)
             let rw = combine_wind(c, sample, wind_coupling)
             (rw, vec_limit(rw, 48.0f32))
         } else {
@@ -595,14 +595,16 @@ priv fn SurfaceWork.solve_drives(mut w: SurfaceWork, p: Sheet, d: Data) {
 }
 
 @deterministic
-priv fn SurfaceWork.integrate_phase(
+priv fn SurfaceWork.integrate_phase_with(
     mut w: SurfaceWork,
     mut p: Sheet,
     d: Data,
     c: PanelFabric,
     records: pe_codec.SortedMap<EntityClothRecords>,
-    stage: ClothStage,
     mut physics: ClothPhysicsWorld,
+    has_ground: bool,
+    ground_fn: |pe_math.Vec3, pe_math.Vec3| -> GroundSample,
+    sphere_fn: |str, u32, u32, pe_math.Vec3, pe_math.Vec3, f32, bool| -> Option<SceneHit>,
     phase: u32,
     h: f32,
     h2: f32,
@@ -636,7 +638,7 @@ priv fn SurfaceWork.integrate_phase(
         w.solve_drives(p, d)
         w.solve_stitches(mut p, d, h2)
     }
-    collision_resolve(mut w, mut p, c, d.surface, phase, h, records, mut physics, stage)
+    collision_resolve_with(mut w, mut p, c, d.surface, phase, h, records, mut physics, has_ground, ground_fn, sphere_fn)
     let ratio = 1.0f32 / p.substeps.to_f32()
     for i in 0u64..n {
         let velocity = w.x[i].sub(p.x[i]).scale(1.0f32 / h)
@@ -700,7 +702,8 @@ priv fn SurfaceWork.finish_step(
         p.bind[k].reaction = vec_limit(p.bind[k].reaction, 50_000.0f32)
         p.bind[k].torque = vec_limit(p.bind[k].torque, 100_000.0f32)
         p.m.reaction = p.m.reaction.add(p.bind[k].reaction)
-        p.m.torque = p.m.torque.add(p.bind[k].torque).add(w.center[k].cross(p.bind[k].reaction))
+        // Exact Rust associativity (`m.torque += g.torque + center[k].cross(g.reaction)`) for 0-ULP parity!
+        p.m.torque = p.m.torque.add(p.bind[k].torque.add(w.center[k].cross(p.bind[k].reaction)))
         if p.bind[k].automatic && c.transfer > 0.0f32 && p.stats.teleported == 0u32 {
             let body_id = p.bind[k].body.clone()
             if !surface_deliver(p.owner, body_id, p.bind[k].reaction, p.bind[k].torque, c.transfer * dt, records, mut physics) {
@@ -783,6 +786,46 @@ pub fn surface_advance(
     mut out: Vec<[u32; 4]>,
     mut normal: Vec<pe_math.Vec3>,
 ) -> pe_math.Vec3 fails { ClothError } {
+    let phys_q = physics.clone_world()
+    surface_advance_with(
+        mut p, c, d, tick, dt, seconds, gravity, wind_coupling, stage,
+        |pt: pe_math.Vec3, secs: f32| -> Option<pe_plugin.AtmosphereSample> {
+            if atmo.active { .Some(pe_plugin.AtmosphereField.sample(atmo, pt, secs)) } else { .None }
+        },
+        stage.has_ground(),
+        |from: pe_math.Vec3, to: pe_math.Vec3| -> GroundSample { stage.sample_ground(from, to) },
+        |ign: str, layer: u32, mask: u32, center: pe_math.Vec3, disp: pe_math.Vec3, radius: f32, sweep: bool| -> Option<SceneHit> {
+            phys_q.query_sphere(ign, layer, mask, center, disp, radius, sweep)
+        },
+        pose_provider, records, extra_colliders, pose, poses, mut bone_history, mut physics, layout, mut out, mut normal,
+    )?
+}
+
+pub fn surface_advance_with(
+    mut p: Sheet,
+    c: PanelFabric,
+    d: Data,
+    tick: u32,
+    dt: f32,
+    seconds: f32,
+    gravity: pe_math.Vec3,
+    wind_coupling: f32,
+    stage: ClothStage,
+    air_fn: |pe_math.Vec3, f32| -> Option<pe_plugin.AtmosphereSample>,
+    has_ground: bool,
+    ground_fn: |pe_math.Vec3, pe_math.Vec3| -> GroundSample,
+    sphere_fn: |str, u32, u32, pe_math.Vec3, pe_math.Vec3, f32, bool| -> Option<SceneHit>,
+    pose_provider: JointPoseTable,
+    records: pe_codec.SortedMap<EntityClothRecords>,
+    extra_colliders: [Obstacle],
+    pose: EntityPose,
+    poses: PoseMap,
+    mut bone_history: BoneHistory,
+    mut physics: ClothPhysicsWorld,
+    layout: SheetLayout,
+    mut out: Vec<[u32; 4]>,
+    mut normal: Vec<pe_math.Vec3>,
+) -> pe_math.Vec3 fails { ClothError } {
     let s = d.surface
     let n = p.n.to_u64()
     let w = SurfaceWork.new(n, s.edges.to_u64(), s.bends.to_u64(), p.mounts.to_u64(), p.seams.to_u64(), s.self_contact)
@@ -817,10 +860,10 @@ pub fn surface_advance(
             out[layout.off_before + i] = pack_vec4_bits(p.x[i], 0.0f32)
         }
     }
-    w.integrate_air(mut p, d, c, dt, seconds, gravity, wind_coupling, stage, atmo)
+    w.integrate_air_with(mut p, d, c, dt, seconds, gravity, wind_coupling, stage, air_fn)
     w.collisions.init(mut p, c, s, shift, reset, tick, records, physics, extra_colliders)?
     for phase in 0u32..p.substeps {
-        w.integrate_phase(mut p, d, c, records, stage, mut physics, phase, h, h2)
+        w.integrate_phase_with(mut p, d, c, records, mut physics, has_ground, ground_fn, sphere_fn, phase, h, h2)
     }
     w.finish_step(mut p, d, c, tick, dt, records, mut physics, mut normal)?
     p.tick = tick

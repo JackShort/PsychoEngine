@@ -877,3 +877,86 @@ test "vehicles without_tables and take_tables scale O(1) in static tables with e
     assert run_b.step_n(12u32) is .Ok(_)
     std.test.assert_eq("vehicles seek+replay digest", run_a.digest(), run_b.digest())
 }
+
+// ============================================================================
+// W7-F2 Parity Regression Tests: Stage AirVolume Fallback & Terrain `water_at`
+// ============================================================================
+
+test "vehicles_stage_atmosphere_volumes_wind_fallback_without_atmosphere_service" {
+    // Build identical floating zero-gravity vehicle with high aero drag (`aero: [3.0, 0.0]`),
+    // with NO `AtmosphereField` service (`OneVehicles.new()` has `air_on = false`).
+    let run_with_volume = |with_vol: bool| -> f32 {
+        let body = w_car_body(400.0f32)
+        body.gravity_scale = 0.0f32
+        let pd = pe_codec.SortedMap.new<str>()
+        let _ = pd.insert("vehicles.Vehicle", "{\"count\":0,\"aero\":[3.0,0.0]}")
+        let ents = Vec.new<world.Entity>()
+        ents.push(w_entity("sail_car", [0.0f32, 2.0f32, 0.0f32], .Some(move body), move pd))
+        let proj = w_project(w_void_terrain(), move ents, .Some("{}"))
+        if with_vol {
+            let atmo = world.Atmosphere {}
+            atmo.volumes.push(world.AirVolume {
+                id: "jet"
+                mist: true
+                center: [0.0f32, 2.0f32, 0.0f32]
+                radii: [30.0f32, 30.0f32, 30.0f32]
+                density: 1.0f32
+                velocity: [25.0f32, 0.0f32, 0.0f32]
+            })
+            proj.game.environment.atmosphere = .Some(move atmo)
+        }
+        let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneVehicles.new(), 42u32) else {
+            return -999.0f32
+        }
+        let _ = run.step_n(30u32)
+        match run.state.play.physics.pose("sail_car") {
+            .Some(po) => po.velocity[0u64]
+            .None => -999.0f32
+        }
+    }
+    let vx_calm = run_with_volume(false)
+    let vx_gust = run_with_volume(true)
+    assert std.f32.abs(vx_calm) < 1.0e-4f32
+    assert vx_gust > 0.5f32
+}
+
+test "vehicles_river_valley_water_at_excludes_dry_basin_and_detects_channel" {
+    let valley = world.Terrain.valley()
+    let others = OneVehicles.new()
+    let at0 = world.PluginTick.at(0u32, 7u32, 0.0f32)
+
+    // Find a verified dry-basin point (`!valley.water_at(x, z)`) and a verified wet river channel point!
+    let dry_pt = pe_math.Vec3.new(0.0f32, -2.0f32, 0.0f32)
+    assert !valley.water_at(dry_pt.x, dry_pt.z)
+    let dry_sample = world_sample_water(at0, valley, others, dry_pt)
+    assert dry_sample is .None
+
+    // Inside the river channel (`valley.water_at(x, z) == true`), returns `.Some` with `kind == 3` (river)!
+    let wet_x: f32 = 0.0f32
+    let found_wet = for xi in -120i32..=120i32 {
+        let fx = xi.to_f32() * 0.5f32
+        if valley.water_at(fx, 0.0f32) {
+            wet_x = fx
+            break true
+        }
+    } else { false }
+    assert found_wet
+    let wet_pt = pe_math.Vec3.new(wet_x, -2.0f32, 0.0f32)
+    let .Some((river_sample, river_med)) = world_sample_water(at0, valley, others, wet_pt) else {
+        assert false; return
+    }
+    assert river_sample.height == 0.0f32
+    assert river_sample.kind == 3u8
+    assert river_med == MEDIUM_WATER
+
+    // Sea terrain returns `kind == 1` everywhere!
+    let sea = world.Terrain.flat(-5.0f32)
+    sea.water = .Sea
+    let at_sea = world.PluginTick.at(0u32, 7u32, 0.5f32)
+    let .Some((sea_sample, sea_med)) = world_sample_water(at_sea, sea, others, dry_pt) else {
+        assert false; return
+    }
+    assert sea_sample.height == 0.5f32
+    assert sea_sample.kind == 1u8
+    assert sea_med == MEDIUM_WATER
+}

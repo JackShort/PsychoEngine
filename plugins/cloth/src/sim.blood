@@ -119,9 +119,17 @@ pub struct ClothState {
 
     // --- Transient table-sharing bookkeeping for O(1) `without_tables` / `take_tables` (never serialized) ---
     pub tables_omitted: bool = false
+    pub gpu_omitted: bool = false
+    pub gpu_gen: u64 = 0u64
     pub rec_gen: u64 = 0u64
     pub rec_deltas: pe_codec.SortedMap<RecordMutableState> = pe_codec.SortedMap.new<RecordMutableState>()
     pub initial_rec_state: pe_codec.SortedMap<RecordMutableState> = pe_codec.SortedMap.new<RecordMutableState>()
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClothStepFlags {
+    pub has_spatial_atmo: bool
+    pub has_ground: bool
 }
 
 pub fn ClothState.default() -> ClothState {
@@ -275,6 +283,15 @@ priv fn clone_indexed_outputs(o: IndexedFrameOutputs) -> IndexedFrameOutputs {
     }
 }
 
+priv fn clone_world_air_volumes(src: [world.AirVolume]) -> Vec<world.AirVolume> {
+    if src.is_empty() { return Vec.new<world.AirVolume>() }
+    let out = Vec.with_capacity<world.AirVolume>(src.len())
+    for i in 0u64..src.len() {
+        out.push(world.AirVolume { id: src[i].id.clone(), ..src[i] })
+    }
+    out
+}
+
 priv fn clone_cloth_stage(st: ClothStage) -> ClothStage {
     let vols = if st.volumes.is_empty() {
         Vec.new<AtmoVolume>()
@@ -286,6 +303,7 @@ priv fn clone_cloth_stage(st: ClothStage) -> ClothStage {
     ClothStage {
         weather: st.weather
         volumes: move vols
+        world_volumes: clone_world_air_volumes(st.world_volumes.view_of())
         terrain: st.terrain
         world_terrain: match st.world_terrain { .Some(t) => .Some(t.clone_terrain()), .None => .None }
     }
@@ -327,9 +345,9 @@ pub fn ClothState.clone_state(s: ClothState) -> ClothState {
         entity_records: clone_entity_records_map(s.entity_records)
         frame: s.frame
         world_anchor: clone_cloth_anchor(s.world_anchor)
-        panel_packets: clone_panel_packets(s.panel_packets.view_of())
-        indexed: clone_indexed_outputs(s.indexed)
-        garment_packets: clone_garment_packets(s.garment_packets.view_of())
+        panel_packets: if s.gpu_omitted { Vec.new<PanelPacketBox>() } else { clone_panel_packets(s.panel_packets.view_of()) }
+        indexed: if s.gpu_omitted { IndexedFrameOutputs.default() } else { clone_indexed_outputs(s.indexed) }
+        garment_packets: if s.gpu_omitted { Vec.new<GarmentPacketBox>() } else { clone_garment_packets(s.garment_packets.view_of()) }
         stage: clone_cloth_stage(s.stage)
         atmo: s.atmo
         pose_provider: clone_joint_pose_table(s.pose_provider)
@@ -337,6 +355,8 @@ pub fn ClothState.clone_state(s: ClothState) -> ClothState {
         live_poses: if s.live_poses.entries.is_empty() { PoseMap.new() } else { s.live_poses.clone_map() }
         use_parallel_panels: s.use_parallel_panels
         tables_omitted: s.tables_omitted
+        gpu_omitted: s.gpu_omitted
+        gpu_gen: s.gpu_gen
         rec_gen: s.rec_gen
         rec_deltas: clone_rec_mut_map(s.rec_deltas)
         initial_rec_state: clone_rec_mut_map(s.initial_rec_state)
@@ -345,12 +365,14 @@ pub fn ClothState.clone_state(s: ClothState) -> ClothState {
 
 /// Copies only per-tick mutable cloth simulation state for `world.PluginServices.without_tables`,
 /// omitting heavy static `config`, `entity_poses`, `entity_records` (rest meshes, constraints,
-/// render UVs, anchors, stitches, curves, clips, wardrobes), `stage.world_terrain`, `world_anchor`,
+/// render UVs, anchors, stitches, curves, clips, wardrobes), `stage.world_terrain`, `stage.world_volumes`,
+/// `world_anchor`, derived GPU output buffers (`panel_packets`, `indexed`, `garment_packets`),
 /// and transient per-tick world bridges (`physics`, `live_poses`, `pose_provider`).
 pub fn ClothState.copy_for_step(s: ClothState) -> ClothState {
     let light_stage = ClothStage {
         weather: s.stage.weather
         volumes: Vec.new<AtmoVolume>()
+        world_volumes: Vec.new<world.AirVolume>()
         terrain: s.stage.terrain
         world_terrain: .None
     }
@@ -366,9 +388,9 @@ pub fn ClothState.copy_for_step(s: ClothState) -> ClothState {
         entity_records: pe_codec.SortedMap.new<EntityClothRecords>()
         frame: s.frame
         world_anchor: ClothWorldAnchor.zero()
-        panel_packets: clone_panel_packets(s.panel_packets.view_of())
-        indexed: clone_indexed_outputs(s.indexed)
-        garment_packets: clone_garment_packets(s.garment_packets.view_of())
+        panel_packets: Vec.new<PanelPacketBox>()
+        indexed: IndexedFrameOutputs.default()
+        garment_packets: Vec.new<GarmentPacketBox>()
         stage: move light_stage
         atmo: s.atmo
         pose_provider: JointPoseTable.none()
@@ -376,14 +398,17 @@ pub fn ClothState.copy_for_step(s: ClothState) -> ClothState {
         live_poses: PoseMap.new()
         use_parallel_panels: s.use_parallel_panels
         tables_omitted: true
+        gpu_omitted: true
+        gpu_gen: s.gpu_gen
         rec_gen: s.rec_gen
         rec_deltas: clone_rec_mut_map(s.rec_deltas)
         initial_rec_state: pe_codec.SortedMap.new<RecordMutableState>()
     }
 }
 
-/// Transfers static cloth definitions (`config`, `entity_poses`, `entity_records`, `stage.world_terrain`)
-/// in O(1) via `std.mem.swap`, restoring exact per-entity mutable record flags on rollback or rewind.
+/// Transfers static cloth definitions (`config`, `entity_poses`, `entity_records`, `stage.world_terrain`,
+/// `stage.world_volumes`) and derived GPU output buffers (`panel_packets`, `indexed`, `garment_packets`)
+/// in O(1) via `std.mem.swap`, restoring exact per-entity mutable record flags and derived GPU caches on rollback or rewind.
 pub fn ClothState.receive_tables(mut dst: ClothState, mut src: ClothState) {
     if dst.tables_omitted && !src.tables_omitted {
         std.mem.swap(mut dst.config, mut src.config)
@@ -392,6 +417,7 @@ pub fn ClothState.receive_tables(mut dst: ClothState, mut src: ClothState) {
         std.mem.swap(mut dst.initial_rec_state, mut src.initial_rec_state)
         std.mem.swap(mut dst.stage.world_terrain, mut src.stage.world_terrain)
         std.mem.swap(mut dst.stage.volumes, mut src.stage.volumes)
+        std.mem.swap(mut dst.stage.world_volumes, mut src.stage.world_volumes)
         dst.tables_omitted = false
         src.tables_omitted = true
 
@@ -418,6 +444,16 @@ pub fn ClothState.receive_tables(mut dst: ClothState, mut src: ClothState) {
                     }
                 }
             }
+        }
+    }
+    if dst.gpu_omitted && !src.gpu_omitted {
+        std.mem.swap(mut dst.panel_packets, mut src.panel_packets)
+        std.mem.swap(mut dst.indexed, mut src.indexed)
+        std.mem.swap(mut dst.garment_packets, mut src.garment_packets)
+        dst.gpu_omitted = false
+        src.gpu_omitted = true
+        if dst.gpu_gen != src.gpu_gen {
+            dst.rebuild_derived()
         }
     }
 }
@@ -636,6 +672,13 @@ pub fn ClothState.rebuild_derived(mut s: ClothState) {
 pub fn ClothState.shift(mut s: ClothState, delta: pe_math.Vec3) {
     s.frame = s.frame.add(delta)
     let by = delta.to_array()
+    for vi in 0u64..s.stage.world_volumes.len() {
+        s.stage.world_volumes[vi].center = [
+            s.stage.world_volumes[vi].center[0u64] + by[0u64],
+            s.stage.world_volumes[vi].center[1u64] + by[1u64],
+            s.stage.world_volumes[vi].center[2u64] + by[2u64],
+        ]
+    }
     // Compiler-checked `@world_coord` floating-origin anchor shift!
     std.WorldCoord.shift_frame(mut s.world_anchor, std.WorldPos.new(delta.x.to_f64(), delta.y.to_f64(), delta.z.to_f64()))
 
@@ -1373,6 +1416,8 @@ pub impl pe_plugin.PluginState for ClothState {
         s.bone_history = move bone_history
         s.frame = frame
         s.tables_omitted = false
+        s.gpu_omitted = false
+        s.gpu_gen = s.gpu_gen.wrapping_add(1u64)
         s.rec_gen = 0u64
         s.rec_deltas.clear()
         s.initial_rec_state.clear()
@@ -1433,6 +1478,46 @@ pub fn ClothState.step_animation(mut s: ClothState, tick: u32) {
 
 /// Step all cloth panels (with optional `SimPool.par_chunks_mut`), indexed sheets, and wardrobe garments.
 pub fn ClothState.step_post_physics(mut s: ClothState, tick: u32, dt: f32) fails { ClothError } {
+    let atmo = s.atmo
+    let stage_terrain = s.stage.terrain
+    let stage_world_terrain = std.mem.replace(mut s.stage.world_terrain, .None)
+    let has_ground = match stage_world_terrain {
+        .Some(t) => !(t.form is .Void)
+        .None => stage_terrain.has_ground()
+    }
+    let phys_query = s.physics.clone_world()
+    let flags = ClothStepFlags { has_spatial_atmo: false, has_ground }
+    let res = try s.step_post_physics_with(
+        tick, dt, flags,
+        |pt: pe_math.Vec3, secs: f32| -> Option<pe_plugin.AtmosphereSample> {
+            if atmo.active { .Some(pe_plugin.AtmosphereField.sample(atmo, pt, secs)) } else { .None }
+        },
+        |from: pe_math.Vec3, to: pe_math.Vec3| -> GroundSample {
+            if stage_world_terrain is .Some(t) {
+                world_terrain_sample_ground(t, from, to)
+            } else {
+                GroundSample.sample(stage_terrain, from, to)
+            }
+        },
+        |ign: str, layer: u32, mask: u32, center: pe_math.Vec3, disp: pe_math.Vec3, radius: f32, sweep: bool| -> Option<SceneHit> {
+            phys_query.query_sphere(ign, layer, mask, center, disp, radius, sweep)
+        },
+    )
+    s.stage.world_terrain = move stage_world_terrain
+    if res is .Err(e) { fail e }
+}
+
+/// Zero-clone post-physics step accepting borrowed world callbacks for spatial atmosphere,
+/// terrain ground/ceiling contact, and rigid-body scene queries.
+pub fn ClothState.step_post_physics_with(
+    mut s: ClothState,
+    tick: u32,
+    dt: f32,
+    flags: ClothStepFlags,
+    air_fn: |pe_math.Vec3, f32| -> Option<pe_plugin.AtmosphereSample>,
+    ground_fn: |pe_math.Vec3, pe_math.Vec3| -> GroundSample,
+    sphere_fn: |str, u32, u32, pe_math.Vec3, pe_math.Vec3, f32, bool| -> Option<SceneHit>,
+) fails { ClothError } {
     s.tick = tick
     let seconds = tick.to_f32() / WORLD_HZ.to_f32()
     let gravity = pe_math.Vec3.from_array(s.physics.gravity)
@@ -1467,15 +1552,15 @@ pub fn ClothState.step_post_physics(mut s: ClothState, tick: u32, dt: f32) fails
         extra_colliders.push(Obstacle.from_config(config.colliders[i], poses))
     }
 
-    // 1. Update cosmetic wardrobe / garments.
-    s.garment_packets = wardrobe_update(
+    // 1. Update cosmetic wardrobe / garments (per-garment spatial air sampling).
+    s.garment_packets = wardrobe_update_with(
         mut s.garment_history,
         s.entity_records,
         config,
         tick,
         seconds,
         s.stage,
-        s.atmo,
+        air_fn,
         s.pose_provider,
         poses,
         mut s.bone_history,
@@ -1499,7 +1584,7 @@ pub fn ClothState.step_post_physics(mut s: ClothState, tick: u32, dt: f32) fails
         }
         sheet_prev_muts.push(pm)
     }
-    let idx_res = try indexed_step_all(
+    let idx_res = try indexed_step_all_with(
         mut s.sheets,
         mut s.entity_records,
         sheet_ids.view_of(),
@@ -1511,7 +1596,10 @@ pub fn ClothState.step_post_physics(mut s: ClothState, tick: u32, dt: f32) fails
         config,
         s.frame,
         s.stage,
-        s.atmo,
+        air_fn,
+        flags.has_ground,
+        ground_fn,
+        sphere_fn,
         s.pose_provider,
         poses,
         mut s.bone_history,
@@ -1572,12 +1660,13 @@ pub fn ClothState.step_post_physics(mut s: ClothState, tick: u32, dt: f32) fails
             cfg.apply_global_config(s.config)
             let .Some(p) = s.panels.remove(id) else { continue }
             p.flow.deliver(mut cfg, p.m, tick)
-            let env = PanelEnvironment.load_stage(
-                cfg, p.owner, p.x, s.physics, s.stage, extra_colliders.view_of(),
+            let env = PanelEnvironment.load_stage_with(
+                cfg, p.owner, p.x, s.physics, flags.has_ground, ground_fn, extra_colliders.view_of(),
             )
-            let can_transfer = match s.physics.body(id) {
-                .Some(b) => b.kind == .Dynamic && b.enabled
-                .None => false
+            // Exact parity with sequential `solve_panel_frame` & Rust (`!b.sensor && po.enabled`).
+            let can_transfer = match (s.physics.body(id), s.physics.pose(id)) {
+                (.Some(b), .Some(po)) => b.kind == .Dynamic && b.enabled && !b.sensor && po.enabled
+                _ => false
             }
             jobs.push(ParallelPanelJob {
                 panel: move p
@@ -1590,7 +1679,7 @@ pub fn ClothState.step_post_physics(mut s: ClothState, tick: u32, dt: f32) fails
             })
             active_ids.push(id.clone())
         }
-        solve_panels_parallel(
+        solve_panels_parallel_with(
             mut jobs,
             tick,
             dt,
@@ -1601,6 +1690,8 @@ pub fn ClothState.step_post_physics(mut s: ClothState, tick: u32, dt: f32) fails
             s.config.wind_coupling,
             s.stage,
             s.atmo,
+            flags.has_spatial_atmo,
+            air_fn,
         )
         // Commit deterministic outputs & reaction impulses in canonical sorted panel order!
         for i in 0u64..jobs.len() {
@@ -1672,10 +1763,11 @@ pub fn ClothState.step_post_physics(mut s: ClothState, tick: u32, dt: f32) fails
             let .Some(p) = s.panels.remove(id) else { continue }
             p.flow.deliver(mut cfg, p.m, tick)
             let pkt = PanelPacketBox.zero()
-            solve_panel_frame(
+            solve_panel_frame_with(
                 mut p, cfg, pose, tick, dt, gravity, seconds,
                 s.config.substeps, s.config.iterations, s.config.wind_coupling,
-                s.stage, s.atmo, extra_colliders.view_of(), mut s.physics, mut pkt,
+                s.stage, air_fn, flags.has_ground, ground_fn,
+                extra_colliders.view_of(), mut s.physics, mut pkt,
             )
             let m_copy = p.m
             let broken = p.broken
@@ -1699,6 +1791,8 @@ pub fn ClothState.step_post_physics(mut s: ClothState, tick: u32, dt: f32) fails
             }
         }
     }
+    s.gpu_omitted = false
+    s.gpu_gen = s.gpu_gen.wrapping_add(1u64)
     s.sync_world_anchor()
 }
 

@@ -706,3 +706,174 @@ test "vegetation without_tables and take_tables scale O(1) in static tables with
     assert run_b.step_n(10u32) is .Ok(_)
     std.test.assert_eq("vegetation seek+replay digest", run_a.digest(), run_b.digest())
 }
+
+// ============================================================================
+// W7-F2 Parity & Performance Regression Tests
+// ============================================================================
+
+test "vegetation_pevg_snapshot_config_json_and_live_query_rust_parity" {
+    let game_json = r#"{"schema":1,"id":"gt","name":"gt","scene":"main","seed":7,"tickLimit":100,"rules":"game","environment":{},"terrain":{"form":"flat","elevation":0,"water":"dry"},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"vegetation":{}}}"#
+    let scene_json = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,10,22]},"Camera":{"target":[0,1.5,0],"fov":52}}}]}"#
+    let proj = make_veg_world_project(game_json, scene_json)
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneVegetation.new(), 7u32) else {
+        assert false; return
+    }
+    assert run.step_n(5u32) is .Ok(_)
+    let .Some(vst) = run.plugins.veg else { assert false; return }
+
+    // 1. Exact Rust PEVG snapshot config JSON & full 1292-byte SHA-256 bit parity!
+    let snap = pe_plugin.PluginState.snapshot(vst)
+    assert snap.len() == 1292u64
+    let cfg_len = snap[20u64].to_u64()
+        | (snap[21u64].to_u64() << 8u64)
+        | (snap[22u64].to_u64() << 16u64)
+        | (snap[23u64].to_u64() << 24u64)
+    assert cfg_len == 1087u64
+    let cfg_json = std.text.from_utf8_lossy(snap[24u64..24u64 + cfg_len])
+    let rust_cfg_json = r#"{"active":true,"seed":0,"climate":{"mean":12.0,"amplitude":14.0,"rain":2.5,"waterTable":-8.0,"solar":1.0,"weather":0.3499999940395355},"calendar":{"day":145,"interval":30,"days":7},"wind":{"enabled":true,"baseline":[1.7000000476837158,0,0.6000000238418579],"stiffness":0.6499999761581421,"flutter":0.25,"frequency":1.0,"responseTicks":0,"atmosphereCoupling":1.0},"trampling":{"enabled":true,"recoverTicks":36,"maxSources":8,"bodyRadiusScale":1.0,"strength":0.8500000238418579},"groundcover":{"enabled":true,"density":1.0,"maxDistanceM":64.0,"bladeHeightM":[0.18000000715255737,0.5199999809265137],"bladeWidthM":0.04500000178813934,"maxSlopeDeg":36.0,"shoreClearanceM":-0.009999999776482582,"roadClearanceM":0.550000011920929,"windBend":0.3499999940395355,"albedo":[0.23999999463558197,0.4399999976158142,0.14000000059604645],"tipAlbedo":[0.47999998927116394,0.6800000071525574,0.2199999988079071],"translucency":0.3799999952316284},"budgets":{"maxPlots":2147483647,"maxDormant":2147483647,"maxRetired":2147483647,"maxGpuInstances":2147483647,"maxBendContacts":2147483647,"maxVisits":12}}"#
+    std.test.assert_eq("PEVG config JSON matches Rust", cfg_json, rust_cfg_json)
+    std.test.assert_eq(
+        "PEVG full snapshot SHA-256 matches Rust",
+        pe_codec.sha256(snap.view_of()),
+        "dff02de5328a75da4f8060008c214691c051d7de7cddccf8007feb3d449bacb3",
+    )
+
+    // 2. Live `query_live_sim_state_json` helper matches Rust `vegetation.query` schema!
+    let live_json = query_live_sim_state_json(.Some(vst), 5u32)
+    let .Ok(live_val) = try parse_json_str(live_json) else { assert false; return }
+    assert jget(live_val, "tick") == .Some(ju32(5u32))
+    assert jget(live_val, "active") == .Some(jbool(true))
+    assert jget(live_val, "gpuInstances") == .Some(ju32(1024u32))
+    assert jget(live_val, "bendContacts") == .Some(ju32(0u32))
+    let st_v = jget(live_val, "status").unwrap_or(jnull())
+    assert jget(st_v, "day") == .Some(ju32(145u32))
+    assert jget(st_v, "steps") == .Some(ju32(1u32))
+    let abs_json = query_live_sim_state_json(.None, 5u32)
+    assert abs_json == "{\"tick\":5,\"active\":false,\"status\":null,\"progress\":null,\"flow\":null}"
+}
+
+test "vegetation_describe_and_canonical_sha256_rust_parity" {
+    let ap = VegetationAuthorPlugin.new()
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty(), "r0")
+
+    // 1. `vegetation.describe`: tools, units, examples, and catalog biome ordering match Rust
+    let .Ok(desc_str) = (try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "vegetation.describe", "{}")) else {
+        assert false; return
+    }
+    let .Ok(desc) = try parse_json_str(desc_str) else { assert false; return }
+    assert jget(desc, "tools") is .Some(.Object { .. })
+    assert jget(desc, "units") is .Some(.Object { .. })
+    assert jget(desc, "examples") is .Some(.Object { .. })
+    let expected_biomes: [str; 8] = ["woodland", "pine", "jungle", "meadow", "wetland", "steppe", "verge", "alien"]
+    match jget(desc, "biomes") {
+        .Some(.List { items }) => {
+            assert items.len() == 8u64
+            for i in 0u64..8u64 {
+                std.test.assert_eq("biome order", items[i].as_str() ?? "", expected_biomes[i])
+            }
+        }
+        _ => assert false
+    }
+
+    // 2. `valley-oak` & `woodland` canonicalSha256 and sourceBytes match Rust byte-for-byte!
+    let oak_r = try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "vegetation.create", "{\"preset\":\"valley-oak\"}")
+    let .Ok(oak_str) = move oak_r else { assert false; return }
+    let .Ok(oak) = try parse_json_str(oak_str) else { assert false; return }
+    let oak_rep = jget(oak, "report").unwrap_or(jnull())
+    std.test.assert_eq(
+        "valley-oak canonicalSha256",
+        jget(oak_rep, "canonicalSha256").unwrap_or(jnull()).as_str() ?? "",
+        "423fa0dc3b08bdf1d38a26215b3c55e04971eb76aa6a975eb882aee84ec74d59",
+    )
+    assert jget(oak_rep, "sourceBytes") == .Some(ju64(1331u64))
+
+    let wood_r = try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "vegetation.create", "{\"preset\":\"woodland\"}")
+    let .Ok(wood_str) = move wood_r else { assert false; return }
+    let .Ok(wood) = try parse_json_str(wood_str) else { assert false; return }
+    let wood_rep = jget(wood, "report").unwrap_or(jnull())
+    std.test.assert_eq(
+        "woodland canonicalSha256",
+        jget(wood_rep, "canonicalSha256").unwrap_or(jnull()).as_str() ?? "",
+        "58a17ad0389c6c68687cb8a72b97592bc925c3cfc61e67b66e13c5ed7296a2bc",
+    )
+    assert jget(wood_rep, "sourceBytes") == .Some(ju64(145u64))
+
+    // 3. `compile` & `sample` preserve exact `valley-oak` canonicalSha256
+    let oak_src = jencode_ordered(jget(oak, "source").unwrap_or(jnull()))
+    let comp_r = try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "vegetation.compile", "{\"source\":${oak_src},\"slot\":1}")
+    let .Ok(comp_str) = move comp_r else { assert false; return }
+    let .Ok(comp) = try parse_json_str(comp_str) else { assert false; return }
+    std.test.assert_eq(
+        "valley-oak compile canonicalSha256",
+        jget(jget(comp, "report").unwrap_or(jnull()), "canonicalSha256").unwrap_or(jnull()).as_str() ?? "",
+        "423fa0dc3b08bdf1d38a26215b3c55e04971eb76aa6a975eb882aee84ec74d59",
+    )
+    let samp_r = try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "vegetation.sample", "{\"source\":${oak_src},\"days\":[180]}")
+    let .Ok(samp_str) = move samp_r else { assert false; return }
+    let .Ok(samp) = try parse_json_str(samp_str) else { assert false; return }
+    std.test.assert_eq(
+        "valley-oak sample canonicalSha256",
+        jget(jget(samp, "report").unwrap_or(jnull()), "canonicalSha256").unwrap_or(jnull()).as_str() ?? "",
+        "423fa0dc3b08bdf1d38a26215b3c55e04971eb76aa6a975eb882aee84ec74d59",
+    )
+}
+
+test "vegetation_strict_activation_book_dirty_and_zero_clone_tick_parity" {
+    // 1. `pluginConfigs.vegetation: false` disables even with `vegetation.Plot` entity!
+    let disabled_game = r#"{"schema":1,"id":"veg_dis","name":"Dis","scene":"main","seed":1,"tickLimit":100,"rules":"game","environment":{},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"vegetation":false}}"#
+    let plot_scene = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,5,15]},"Camera":{"target":[0,0,0],"fov":50}}},{"id":"p1","name":"p1","components":{"Transform":{"translation":[1,0,0]},"PluginData":{"vegetation.Plot":{"guild":1}}}}]}"#
+    let proj_dis = make_veg_world_project(disabled_game, plot_scene)
+    assert !world_project_uses_vegetation(proj_dis)
+
+    // 2. `{"enabled":false}` is NOT treated as disabling activation (strict Rust schema parity)
+    let enabled_false_game = r#"{"schema":1,"id":"veg_ef","name":"Ef","scene":"main","seed":1,"tickLimit":100,"rules":"game","environment":{},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"vegetation":{"enabled":false}}}"#
+    let proj_ef = make_veg_world_project(enabled_false_game, plot_scene)
+    assert world_project_uses_vegetation(proj_ef)
+
+    // 3. `book_dirty` does NOT stay stuck permanently after `cmd_species`!
+    let .Ok(st_small) = try vegetation_state_with_tables(4u64) else { assert false; return }
+    let .Ok(st_large) = try vegetation_state_with_tables(200u64) else { assert false; return }
+    let sp_args = r#"{"slot":1,"species":9,"guild":1,"matureDays":30,"heightM":4.0,"radiusM":1.2,"winterCover":0.4,"leafOn":[60,110],"leafOff":[260,310],"flower":[120,160],"sizeAtQuarters":[0.2,0.5,0.8,1.0],"summerColor":[0.2,0.6,0.2],"fallColor":[0.8,0.4,0.1]}"#
+    let _ = st_small.vegetation.execute_command("species", parse_json_str(sp_args)?, 1u32)?
+    let _ = st_large.vegetation.execute_command("species", parse_json_str(sp_args)?, 1u32)?
+
+    let b0 = std.perf.heap_allocs()
+    let .Some(next_s) = world.PluginServices.without_tables(st_small) else { assert false; return }
+    assert !next_s.vegetation.book_dirty
+    world.PluginServices.take_tables(mut next_s, mut st_small)
+    let c_small = std.perf.heap_allocs() - b0
+
+    let b1 = std.perf.heap_allocs()
+    let .Some(next_l) = world.PluginServices.without_tables(st_large) else { assert false; return }
+    assert !next_l.vegetation.book_dirty
+    world.PluginServices.take_tables(mut next_l, mut st_large)
+    let c_large = std.perf.heap_allocs() - b1
+    std.test.assert_eq("O(1) allocs after cmd_species (book_dirty not stuck)", c_small, c_large)
+    assert next_l.vegetation.book.get(1u32) is .Some(_)
+
+    // 4. Zero per-tick `clone_terrain()` scaling in `Sim.pre_physics` + `Sim.post_physics`!
+    let tick_allocs = Vec.new<u64>()
+    for n in [4u64, 200u64] {
+        let terrain = world.Terrain.flat(0.0f32)
+        for bi in 0u64..n {
+            terrain.brushes.push(world.Brush {
+                center: [bi.to_f32() * 6.0f32, 0.0f32], radius: 3.0f32, core: 1.0f32, add: 1.0f32, level: .None
+            })
+        }
+        let .Ok(vst) = try vegetation_state_with_tables(4u64) else { assert false; return }
+        vst.vegetation.terrain_snapshot = VegTerrain.of_world(terrain)
+        let .Ok(phys) = world.Physics.new(world.PhysicsConfig.default()) else { assert false; return }
+        let poses = world.Poses.new()
+        let others = OneVegetation.new()
+        let plugin: Sim<OneVegetation> = Sim {}
+        let at1 = world.PluginTick.at(1u32, 73u32, -10.0f32)
+        assert (try world.WorldPlugin.pre_physics(plugin, mut vst, at1, terrain, others, mut phys, mut poses)).is_ok()
+        assert (try world.WorldPlugin.post_physics(plugin, mut vst, at1, terrain, others, mut phys, mut poses)).is_ok()
+        let at2 = world.PluginTick.at(2u32, 73u32, -10.0f32)
+        let before = std.perf.heap_allocs()
+        assert (try world.WorldPlugin.pre_physics(plugin, mut vst, at2, terrain, others, mut phys, mut poses)).is_ok()
+        assert (try world.WorldPlugin.post_physics(plugin, mut vst, at2, terrain, others, mut phys, mut poses)).is_ok()
+        tick_allocs.push(std.perf.heap_allocs() - before)
+    }
+    std.test.assert_eq("vegetation per-tick allocs O(1) in terrain brushes (zero clone_terrain)", tick_allocs[0u64], tick_allocs[1u64])
+}

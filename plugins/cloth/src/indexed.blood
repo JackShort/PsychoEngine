@@ -754,6 +754,43 @@ pub fn indexed_step_all(
     mut physics: ClothPhysicsWorld,
     extra_colliders: [Obstacle],
 ) -> IndexedFrameOutputs fails { ClothError } {
+    let phys_q = physics.clone_world()
+    indexed_step_all_with(
+        mut sheets, mut records, sheet_ids, panel_count, tick, dt, seconds, gravity, config, frame, stage,
+        |pt: pe_math.Vec3, secs: f32| -> Option<pe_plugin.AtmosphereSample> {
+            if atmo.active { .Some(pe_plugin.AtmosphereField.sample(atmo, pt, secs)) } else { .None }
+        },
+        stage.has_ground(),
+        |from: pe_math.Vec3, to: pe_math.Vec3| -> GroundSample { stage.sample_ground(from, to) },
+        |ign: str, layer: u32, mask: u32, center: pe_math.Vec3, disp: pe_math.Vec3, radius: f32, sweep: bool| -> Option<SceneHit> {
+            phys_q.query_sphere(ign, layer, mask, center, disp, radius, sweep)
+        },
+        pose_provider, poses, mut bone_history, mut physics, extra_colliders,
+    )?
+}
+
+pub fn indexed_step_all_with(
+    mut sheets: pe_codec.SortedMap<Sheet>,
+    mut records: pe_codec.SortedMap<EntityClothRecords>,
+    sheet_ids: [str],
+    panel_count: u64,
+    tick: u32,
+    dt: f32,
+    seconds: f32,
+    gravity: pe_math.Vec3,
+    config: ClothConfig,
+    frame: pe_math.Vec3,
+    stage: ClothStage,
+    air_fn: |pe_math.Vec3, f32| -> Option<pe_plugin.AtmosphereSample>,
+    has_ground: bool,
+    ground_fn: |pe_math.Vec3, pe_math.Vec3| -> GroundSample,
+    sphere_fn: |str, u32, u32, pe_math.Vec3, pe_math.Vec3, f32, bool| -> Option<SceneHit>,
+    pose_provider: JointPoseTable,
+    poses: PoseMap,
+    mut bone_history: BoneHistory,
+    mut physics: ClothPhysicsWorld,
+    extra_colliders: [Obstacle],
+) -> IndexedFrameOutputs fails { ClothError } {
     let out = IndexedFrameOutputs.new()
     let scatter_entries = Vec.new<Option<ScatterEntry>>()
     let vertices: u64 = panel_count * 56u64
@@ -863,9 +900,9 @@ pub fn indexed_step_all(
         let prior = if d.playback.enabled {
             restore_playback(mut p, d, tick, dt, layout, mut packet, mut normal)?
         } else {
-            surface_advance(
+            surface_advance_with(
                 mut p, c, d, tick, dt, seconds, gravity, config.wind_coupling,
-                stage, atmo, pose_provider, records_ro, extra_colliders,
+                stage, air_fn, has_ground, ground_fn, sphere_fn, pose_provider, records_ro, extra_colliders,
                 pose, poses, mut bone_history, mut physics, layout, mut packet, mut normal,
             )?
         }

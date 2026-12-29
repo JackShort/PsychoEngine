@@ -199,6 +199,34 @@ pub fn solve_panel_step(
     owner_can_receive_transfer: bool,
     mut packet: PanelPacketBox,
 ) -> PanelReactionOutput {
+    solve_panel_step_with(
+        mut p, c, pose, tick, dt_frame, gravity, seconds, substeps_in, iterations_in,
+        wind_coupling, stage,
+        |pt: pe_math.Vec3, secs: f32| -> Option<pe_plugin.AtmosphereSample> {
+            if atmo.active { .Some(pe_plugin.AtmosphereField.sample(atmo, pt, secs)) } else { .None }
+        },
+        obstacles, owner_can_receive_transfer, mut packet,
+    )
+}
+
+@deterministic
+pub fn solve_panel_step_with(
+    mut p: Panel,
+    c: PanelFabric,
+    pose: EntityPose,
+    tick: u32,
+    dt_frame: f32,
+    gravity: pe_math.Vec3,
+    seconds: f32,
+    substeps_in: u32,
+    iterations_in: u32,
+    wind_coupling: f32,
+    stage: ClothStage,
+    air_fn: |pe_math.Vec3, f32| -> Option<pe_plugin.AtmosphereSample>,
+    obstacles: PanelEnvironment,
+    owner_can_receive_transfer: bool,
+    mut packet: PanelPacketBox,
+) -> PanelReactionOutput {
     let links_tbl = pattern_links()
     let triples_tbl = pattern_triples()
     let substeps = if substeps_in < 1u32 { 1u32 } else { substeps_in }
@@ -228,7 +256,7 @@ pub fn solve_panel_step(
     }
     p.origin = origin
     p.pins = c.pins
-    air_integrate(c, p.x, p.v, mut wk.loads, mut p.m, dt_frame, seconds, stage, atmo, wind_coupling)
+    air_integrate_with(c, p.x, p.v, mut wk.loads, mut p.m, dt_frame, seconds, stage, wind_coupling, air_fn)
     let decay = 1.0f32 / (1.0f32 + dt * c.damping)
     let anchor = [pe_math.Vec3.zero(); 56]
     let masses = [0.0f32; 56]
@@ -442,14 +470,46 @@ pub fn solve_panel_frame(
     mut physics: ClothPhysicsWorld,
     mut packet: PanelPacketBox,
 ) {
-    let obstacles = PanelEnvironment.load_stage(c, p.owner, p.x, physics, stage, extra_colliders)
+    solve_panel_frame_with(
+        mut p, c, pose, tick, dt_frame, gravity, seconds, substeps, iterations,
+        wind_coupling, stage,
+        |pt: pe_math.Vec3, secs: f32| -> Option<pe_plugin.AtmosphereSample> {
+            if atmo.active { .Some(pe_plugin.AtmosphereField.sample(atmo, pt, secs)) } else { .None }
+        },
+        stage.has_ground(),
+        |from: pe_math.Vec3, to: pe_math.Vec3| -> GroundSample { stage.sample_ground(from, to) },
+        extra_colliders, mut physics, mut packet,
+    )
+}
+
+@deterministic
+pub fn solve_panel_frame_with(
+    mut p: Panel,
+    c: PanelFabric,
+    pose: EntityPose,
+    tick: u32,
+    dt_frame: f32,
+    gravity: pe_math.Vec3,
+    seconds: f32,
+    substeps: u32,
+    iterations: u32,
+    wind_coupling: f32,
+    stage: ClothStage,
+    air_fn: |pe_math.Vec3, f32| -> Option<pe_plugin.AtmosphereSample>,
+    has_ground: bool,
+    ground_fn: |pe_math.Vec3, pe_math.Vec3| -> GroundSample,
+    extra_colliders: [Obstacle],
+    mut physics: ClothPhysicsWorld,
+    mut packet: PanelPacketBox,
+) {
+    let obstacles = PanelEnvironment.load_stage_with(c, p.owner, p.x, physics, has_ground, ground_fn, extra_colliders)
     let can_transfer = match (physics.body(p.owner), physics.pose(p.owner)) {
         (.Some(b), .Some(po)) => b.kind == .Dynamic && b.enabled && !b.sensor && po.enabled
         _ => false
     }
-    let out = solve_panel_step(
+    let out = solve_panel_step_with(
         mut p, c, pose, tick, dt_frame, gravity, seconds, substeps, iterations,
-        wind_coupling, stage, atmo, obstacles, can_transfer, mut packet,
+        wind_coupling, stage, air_fn, obstacles, can_transfer, mut packet,
     )
     if out.transfer_active {
         let _ = physics.apply(p.owner, .Impulse { v: out.impulse })
@@ -470,6 +530,90 @@ pub struct ParallelPanelJob {
     pub reaction: PanelReactionOutput
 }
 
+priv fn solve_jobs_serial_with(
+    mut jobs: Vec<ParallelPanelJob>,
+    tick: u32,
+    dt_frame: f32,
+    gravity: pe_math.Vec3,
+    seconds: f32,
+    substeps: u32,
+    iterations: u32,
+    wind_coupling: f32,
+    stage: ClothStage,
+    air_fn: |pe_math.Vec3, f32| -> Option<pe_plugin.AtmosphereSample>,
+) {
+    for i in 0u64..jobs.len() {
+        let p = jobs[i].panel.clone_panel()
+        let f = jobs[i].fabric.clone_fabric()
+        let pose = jobs[i].pose
+        let obs = PanelEnvironment {
+            objects: {
+                let v = Vec.with_capacity<Obstacle>(jobs[i].obstacles.objects.len())
+                for k in 0u64..jobs[i].obstacles.objects.len() { v.push(jobs[i].obstacles.objects[k]) }
+                move v
+            }
+            ground: jobs[i].obstacles.ground
+        }
+        let can_t = jobs[i].can_transfer
+        let pkt = PanelPacketBox.zero()
+        let react = solve_panel_step_with(
+            mut p, f, pose, tick, dt_frame, gravity, seconds,
+            substeps, iterations, wind_coupling, stage, air_fn, obs, can_t, mut pkt,
+        )
+        jobs[i].panel = move p
+        jobs[i].packet = move pkt
+        jobs[i].reaction = react
+    }
+}
+
+/// Steps a batch of independent procedural panels in parallel via Venom `std.sync.SimPool.par_chunks_mut`
+/// (automatic serial fallback when `jobs.len() < 2`, on `wasm32`, when any panel has `> 8` obstacles,
+/// or when spatial `AtmosphereField` / `world_volumes` / multiple volumes are active — zero silent truncation!).
+pub fn solve_panels_parallel_with(
+    mut jobs: Vec<ParallelPanelJob>,
+    tick: u32,
+    dt_frame: f32,
+    gravity: pe_math.Vec3,
+    seconds: f32,
+    substeps: u32,
+    iterations: u32,
+    wind_coupling: f32,
+    stage: ClothStage,
+    atmo: UniformAtmoField,
+    has_spatial_atmo: bool,
+    air_fn: |pe_math.Vec3, f32| -> Option<pe_plugin.AtmosphereSample>,
+) {
+    let n = jobs.len()
+    if n == 0u64 { return }
+    let obs_fit = for i in 0u64..n {
+        if jobs[i].obstacles.objects.len() > 8u64 { break false }
+    } else { true }
+    let vol_count = stage.volumes.len()
+    let flat_stage_ok = vol_count <= 1u64 && stage.world_volumes.is_empty() && !has_spatial_atmo && obs_fit
+    if n < 2u64 || std.sync.SimPool.configured_threads() <= 1u64 || !flat_stage_ok {
+        solve_jobs_serial_with(mut jobs, tick, dt_frame, gravity, seconds, substeps, iterations, wind_coupling, stage, air_fn)
+        return
+    }
+    let slots = Vec.with_capacity<PortablePanelSlot>(n)
+    for i in 0u64..n {
+        slots.push(PortablePanelSlot.from_job(jobs[i]))
+    }
+    let stage_weather_wind = stage.weather.wind
+    let vol0 = if vol_count > 0u64 { stage.volumes[0u64] } else { AtmoVolume { center: [0.0f32; 3], radii: [1.0f32; 3], velocity: [0.0f32; 3], density: 0.0f32 } }
+    let has_vol0 = vol_count == 1u64
+    std.sync.SimPool.par_chunks_mut<PortablePanelSlot>(mut slots.items.slice_mut(0u64, n), 1u64, |_idx, mut chunk| {
+        let s = chunk[0u64]
+        let local_stage = ClothStage.default()
+        local_stage.weather.wind = stage_weather_wind
+        if has_vol0 { local_stage.volumes.push(vol0) }
+        s.step_in_place(tick, dt_frame, gravity, seconds, substeps, iterations, wind_coupling, local_stage, atmo)
+        chunk[0u64] = s
+    })
+    for i in 0u64..n {
+        slots[i].write_back(mut jobs[i])
+    }
+}
+
 /// Steps a batch of independent procedural panels in parallel via Venom `std.sync.SimPool.par_chunks_mut`
 /// (automatic serial fallback when `jobs.len() < 2` or on `wasm32`), producing bit-exact results
 /// identical to sequential `solve_panel_frame` across 1/2/4/8 threads!
@@ -485,81 +629,12 @@ pub fn solve_panels_parallel(
     stage: ClothStage,
     atmo: UniformAtmoField,
 ) {
-    let n = jobs.len()
-    if n == 0u64 { return }
-    if n < 2u64 || std.sync.SimPool.configured_threads() <= 1u64 {
-        for i in 0u64..n {
-            let p = jobs[i].panel.clone_panel()
-            let f = jobs[i].fabric.clone_fabric()
-            let pose = jobs[i].pose
-            let obs = PanelEnvironment {
-                objects: {
-                    let v = Vec.with_capacity<Obstacle>(jobs[i].obstacles.objects.len())
-                    for k in 0u64..jobs[i].obstacles.objects.len() { v.push(jobs[i].obstacles.objects[k]) }
-                    move v
-                }
-                ground: jobs[i].obstacles.ground
-            }
-            let can_t = jobs[i].can_transfer
-            let pkt = PanelPacketBox.zero()
-            let react = solve_panel_step(
-                mut p, f, pose, tick, dt_frame, gravity, seconds,
-                substeps, iterations, wind_coupling, stage, atmo, obs, can_t, mut pkt,
-            )
-            jobs[i].panel = move p
-            jobs[i].packet = move pkt
-            jobs[i].reaction = react
-        }
-        return
-    }
-    // Note: SimPool.par_chunks_mut operates on `Portable` slices; we pack each panel's fixed POD
-    // inputs/outputs into a `Copy` `PortablePanelSlot` and run the full XPBD solver per slot in parallel!
-    let slots = Vec.with_capacity<PortablePanelSlot>(n)
-    for i in 0u64..n {
-        slots.push(PortablePanelSlot.from_job(jobs[i]))
-    }
-    let stage_weather_wind = stage.weather.wind
-    let vol_count = stage.volumes.len()
-    let vol0 = if vol_count > 0u64 { stage.volumes[0u64] } else { AtmoVolume { center: [0.0f32; 3], radii: [1.0f32; 3], velocity: [0.0f32; 3], density: 0.0f32 } }
-    let has_vol0 = vol_count == 1u64
-    let flat_stage_ok = vol_count <= 1u64
-    if !flat_stage_ok {
-        // Fallback cleanly to serial if multiple custom atmospheric volumes exist
-        for i in 0u64..n {
-            let p = jobs[i].panel.clone_panel()
-            let f = jobs[i].fabric.clone_fabric()
-            let pose = jobs[i].pose
-            let obs = PanelEnvironment {
-                objects: {
-                    let v = Vec.with_capacity<Obstacle>(jobs[i].obstacles.objects.len())
-                    for k in 0u64..jobs[i].obstacles.objects.len() { v.push(jobs[i].obstacles.objects[k]) }
-                    move v
-                }
-                ground: jobs[i].obstacles.ground
-            }
-            let can_t = jobs[i].can_transfer
-            let pkt = PanelPacketBox.zero()
-            let react = solve_panel_step(
-                mut p, f, pose, tick, dt_frame, gravity, seconds,
-                substeps, iterations, wind_coupling, stage, atmo, obs, can_t, mut pkt,
-            )
-            jobs[i].panel = move p
-            jobs[i].packet = move pkt
-            jobs[i].reaction = react
-        }
-        return
-    }
-    std.sync.SimPool.par_chunks_mut<PortablePanelSlot>(mut slots.items.slice_mut(0u64, n), 1u64, |_idx, mut chunk| {
-        let s = chunk[0u64]
-        let local_stage = ClothStage.default()
-        local_stage.weather.wind = stage_weather_wind
-        if has_vol0 { local_stage.volumes.push(vol0) }
-        s.step_in_place(tick, dt_frame, gravity, seconds, substeps, iterations, wind_coupling, local_stage, atmo)
-        chunk[0u64] = s
-    })
-    for i in 0u64..n {
-        slots[i].write_back(mut jobs[i])
-    }
+    solve_panels_parallel_with(
+        mut jobs, tick, dt_frame, gravity, seconds, substeps, iterations, wind_coupling, stage, atmo, false,
+        |pt: pe_math.Vec3, secs: f32| -> Option<pe_plugin.AtmosphereSample> {
+            if atmo.active { .Some(pe_plugin.AtmosphereField.sample(atmo, pt, secs)) } else { .None }
+        },
+    )
 }
 
 /// Fixed-size `Copy` (and thus `std.Portable`) snapshot of one procedural panel job for zero-unsafe

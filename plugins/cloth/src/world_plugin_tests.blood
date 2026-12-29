@@ -1150,3 +1150,553 @@ test "cloth_world_plugin_without_tables_scaling_rollback_and_duplicate_parity" {
     let .Some(qr0) = rec0.quality_range else { assert false; return }
     assert qr0.distance == 10.0f32 && !qr0.selected
 }
+
+// ============================================================================
+// W7-F2 Parity & Performance Regression Tests
+// ============================================================================
+
+/// Spatial mock `PluginServices` returning opposing wind for `pt.x >= 0` vs `pt.x < 0`.
+struct SpatialAirCloth {
+    pub cloth: Option<SimState>
+}
+
+impl world.PluginServices for SpatialAirCloth {
+    fn air(_s: SpatialAirCloth, point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.AtmosphereSample> {
+        let out = pe_plugin.AtmosphereSample.default()
+        out.wind = if point.x >= 0.0f32 {
+            pe_math.Vec3.new(12.0f32, 0.0f32, 0.0f32)
+        } else {
+            pe_math.Vec3.new(-12.0f32, 0.0f32, 0.0f32)
+        }
+        .Some(out)
+    }
+}
+
+impl world.PluginSet for SpatialAirCloth {
+    fn start(_like: SpatialAirCloth, project: world.Project, seed: u32, terrain: world.Terrain) -> Result<SpatialAirCloth, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let roll = world.PluginRoll.new()
+        roll.enter<SimState, SpatialAirCloth, Sim<SpatialAirCloth>>(Sim {}, project, mut issues)
+        let s = SpatialAirCloth { cloth: .None }
+        if !roll.order(project, mut issues).is_empty() {
+            s.cloth = world.start_plugin<SimState, SpatialAirCloth, Sim<SpatialAirCloth>>(Sim {}, project, seed, terrain, mut issues)
+        }
+        if issues.is_empty() { .Ok(move s) } else { .Err(move issues) }
+    }
+
+    fn duplicate(s: SpatialAirCloth) -> SpatialAirCloth {
+        SpatialAirCloth { cloth: match s.cloth { .Some(c) => .Some(c.duplicate()), .None => .None } }
+    }
+
+    fn copy_without_tables(s: SpatialAirCloth) -> SpatialAirCloth {
+        SpatialAirCloth { cloth: match s.cloth { .Some(c) => world.PluginServices.without_tables(c), .None => .None } }
+    }
+
+    fn move_tables(mut s: SpatialAirCloth, mut from: SpatialAirCloth) {
+        world.hand_tables(mut s.cloth, mut from.cloth)
+    }
+
+    fn run(
+        mut s: SpatialAirCloth, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<(), str> {
+        if std.mem.replace(mut s.cloth, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<SpatialAirCloth> = Sim {}
+            let done = world.run_plugin(plugin, mut own, phase, at, terrain, s, mut physics, mut poses)
+            s.cloth = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut s: SpatialAirCloth, terrain: world.Terrain, physics: world.Physics, poses: world.Poses) -> Result<(), str> {
+        if std.mem.replace(mut s.cloth, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<SpatialAirCloth> = Sim {}
+            let done = world.refresh_plugin(plugin, mut own, terrain, physics, poses)
+            s.cloth = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn step_physics(_s: SpatialAirCloth, mut physics: world.Physics, terrain: world.Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: SpatialAirCloth) -> pe_plugin.PluginStateStore {
+        let out = pe_plugin.PluginStateStore.new()
+        if s.cloth is .Some(st) { out.put_state("cloth", st) }
+        out
+    }
+
+    fn query(
+        s: SpatialAirCloth, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        physics: world.Physics, poses: world.Poses,
+    ) -> Result<str, str> {
+        let plugin: Sim<SpatialAirCloth> = Sim {}
+        if s.cloth is .Some(state) {
+            return world.ask_plugin(plugin, state, method, args_json, at, terrain, s, physics, poses)
+        }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn query_rows(
+        _s: SpatialAirCloth, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<world.PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut s: SpatialAirCloth, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<str, str> {
+        if std.mem.replace(mut s.cloth, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<SpatialAirCloth> = Sim {}
+            let answer = world.tell_plugin(plugin, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+            s.cloth = .Some(move own)
+            return answer
+        }
+        .Err("inactive plugin ${id}")
+    }
+}
+
+/// Zero-atmosphere `PluginSet` so `stage.world_volumes` fallback runs directly.
+struct NoAirCloth {
+    pub cloth: Option<SimState>
+}
+
+impl world.PluginServices for NoAirCloth {}
+
+impl world.PluginSet for NoAirCloth {
+    fn start(_like: NoAirCloth, project: world.Project, seed: u32, terrain: world.Terrain) -> Result<NoAirCloth, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let roll = world.PluginRoll.new()
+        roll.enter<SimState, NoAirCloth, Sim<NoAirCloth>>(Sim {}, project, mut issues)
+        let s = NoAirCloth { cloth: .None }
+        if !roll.order(project, mut issues).is_empty() {
+            s.cloth = world.start_plugin<SimState, NoAirCloth, Sim<NoAirCloth>>(Sim {}, project, seed, terrain, mut issues)
+        }
+        if issues.is_empty() { .Ok(move s) } else { .Err(move issues) }
+    }
+
+    fn duplicate(s: NoAirCloth) -> NoAirCloth {
+        NoAirCloth { cloth: match s.cloth { .Some(c) => .Some(c.duplicate()), .None => .None } }
+    }
+
+    fn copy_without_tables(s: NoAirCloth) -> NoAirCloth {
+        NoAirCloth { cloth: match s.cloth { .Some(c) => world.PluginServices.without_tables(c), .None => .None } }
+    }
+
+    fn move_tables(mut s: NoAirCloth, mut from: NoAirCloth) {
+        world.hand_tables(mut s.cloth, mut from.cloth)
+    }
+
+    fn run(
+        mut s: NoAirCloth, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<(), str> {
+        if std.mem.replace(mut s.cloth, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<NoAirCloth> = Sim {}
+            let done = world.run_plugin(plugin, mut own, phase, at, terrain, s, mut physics, mut poses)
+            s.cloth = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut s: NoAirCloth, terrain: world.Terrain, physics: world.Physics, poses: world.Poses) -> Result<(), str> {
+        if std.mem.replace(mut s.cloth, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<NoAirCloth> = Sim {}
+            let done = world.refresh_plugin(plugin, mut own, terrain, physics, poses)
+            s.cloth = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn step_physics(_s: NoAirCloth, mut physics: world.Physics, terrain: world.Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: NoAirCloth) -> pe_plugin.PluginStateStore {
+        let out = pe_plugin.PluginStateStore.new()
+        if s.cloth is .Some(st) { out.put_state("cloth", st) }
+        out
+    }
+
+    fn query(
+        s: NoAirCloth, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        physics: world.Physics, poses: world.Poses,
+    ) -> Result<str, str> {
+        let plugin: Sim<NoAirCloth> = Sim {}
+        if s.cloth is .Some(state) {
+            return world.ask_plugin(plugin, state, method, args_json, at, terrain, s, physics, poses)
+        }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn query_rows(
+        _s: NoAirCloth, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<world.PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut s: NoAirCloth, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<str, str> {
+        if std.mem.replace(mut s.cloth, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<NoAirCloth> = Sim {}
+            let answer = world.tell_plugin(plugin, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+            s.cloth = .Some(move own)
+            return answer
+        }
+        .Err("inactive plugin ${id}")
+    }
+}
+
+test "cloth_cape_two_mount_torque_zero_ulp_rust_parity" {
+    let ap = ClothAuthorPlugin {}
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty(), "r0")
+    let .Ok(cr_str) = try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "cloth.create", "{\"preset\":\"cape\"}") else {
+        assert false; return
+    }
+    let .Ok(cr) = try jparse(cr_str) else { assert false; return }
+    let .Some(recs) = jget(cr, "records") else { assert false; return }
+
+    let game = world.Game.default("probe_cape", "probe_cape")
+    let hills = world.Terrain.flat(0.0f32)
+    hills.form = .Hills
+    hills.relief = 1.2f32
+    hills.water = .Dry
+    game.terrain = .Some(move hills)
+    game.play = .Some(world.Play.default())
+    let _ = game.plugin_configs.insert("cloth", "{}")
+
+    let scene = world.SceneData.new("main")
+    let cam = world.Entity.new("camera", "Camera")
+    cam.transform.translation = [0.0f32, 10.0f32, 22.0f32]
+    cam.camera = .Some(world.CameraSpec { target: [0.0f32, 1.5f32, 0.0f32], fov: 52.0f32, near_meters: .None, far_meters: .None })
+    scene.entities.push(move cam)
+
+    let cape = world.Entity.new("c_cape", "Cape")
+    cape.transform.translation = [-2.0f32, 3.0f32, 0.0f32]
+    if recs is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let v = jclone(values[i])
+            if keys[i] == "Surface" {
+                // Pin Rust FixtureCache topology/binding tokens so the entire 3452-byte PECL
+                // SHA-256 checks 100% bit-exact physics parity (including 0-ULP m.torque) at t0, t1, and t30!
+                jset(mut v, "topology", ju32(1036107619u32))
+                jset(mut v, "binding", ju32(2813711710u32))
+            }
+            let _ = cape.plugin_data.insert("cloth.${keys[i]}", jencode_ordered(v))
+        }
+    }
+    scene.entities.push(move cape)
+
+    let proj = world.Project.new(move game, move scene)
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), NoAirCloth { cloth: .None }, 7u32) else {
+        assert false; return
+    }
+    let .Some(cst0) = run.plugins.cloth else { assert false; return }
+    let pecl0 = pe_plugin.PluginState.snapshot(cst0)
+    std.test.assert_eq(
+        "cape t0 PECL SHA-256",
+        pe_codec.sha256(pecl0.view_of()),
+        "b024d7fb8a63076cc2e70bc0c0a4293e7defdb15532b6c2f37ae233e6b85a815",
+    )
+    assert run.step_n(1u32) is .Ok(_)
+    let .Some(cst1) = run.plugins.cloth else { assert false; return }
+    let .Some(sh1) = cst1.state.sheets.get_view("c_cape") else { assert false; return }
+    std.test.assert_eq("cape t1 torque.x bits (0-ULP)", std.f32.to_bits(sh1.m.torque.x), 0xbd96_d7f2u32)
+    std.test.assert_eq("cape t1 torque.y bits (0-ULP)", std.f32.to_bits(sh1.m.torque.y), 0xbca1_e69eu32)
+    std.test.assert_eq("cape t1 torque.z bits (0-ULP)", std.f32.to_bits(sh1.m.torque.z), 0xbe24_ca15u32)
+    let pecl1 = pe_plugin.PluginState.snapshot(cst1)
+    std.test.assert_eq(
+        "cape t1 PECL SHA-256 (0-ULP Rust parity)",
+        pe_codec.sha256(pecl1.view_of()),
+        "f80230076485d3afd8481fc14f31a28a9523e571ea5f1a941a5d510621a6d896",
+    )
+    assert run.step_n(29u32) is .Ok(_)
+    let .Some(cst) = run.plugins.cloth else { assert false; return }
+    let pecl = pe_plugin.PluginState.snapshot(cst)
+    assert pecl.len() == 3452u64
+    std.test.assert_eq(
+        "cape 2-mount non-zero-offset t30 PECL SHA-256 (0-ULP Rust parity)",
+        pe_codec.sha256(pecl.view_of()),
+        "0cf8002e9b0ef07e2a585713851dd52966444bd59e6a5ae901fb6b79603265e2",
+    )
+}
+
+test "cloth_describe_create_compile_response_schema_rust_parity" {
+    let ap = ClothAuthorPlugin {}
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty(), "r0")
+
+    // 1. `cloth.describe` matches all 16 Rust keys & `SAFE_MAX_COUNT = 2147483647` + `mini` limits
+    let .Ok(desc_str) = try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "cloth.describe", "{}") else {
+        assert false; return
+    }
+    let .Ok(desc) = try jparse(desc_str) else { assert false; return }
+    let req_keys: [str; 16] = [
+        "version", "document", "methods", "presets", "fields", "patternDefaults",
+        "shapeControls", "anchorModes", "transferModes", "meshExample",
+        "materialRanges", "materials", "units", "limits", "workflow", "runtime",
+    ]
+    for i in 0u64..16u64 {
+        assert jhas(desc, req_keys[i])
+    }
+    let lim = jget(desc, "limits") ?? jnull()
+    assert jget(lim, "vertices") == .Some(ju64(2_147_483_647u64))
+    assert jget(jget(lim, "mini") ?? jnull(), "vertices") == .Some(ju32(16u32))
+
+    // 2. `cloth.create(preset="banner")` exact Rust SHAs, `dependencies`, `probeAvailable`, `probe`
+    let .Ok(ban_str) = try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "cloth.create", "{\"preset\":\"banner\"}") else {
+        assert false; return
+    }
+    let .Ok(ban) = try jparse(ban_str) else { assert false; return }
+    std.test.assert_eq(
+        "banner assetSha256",
+        j_as_str(jget(ban, "assetSha256") ?? jnull()) ?? "",
+        "cb9cde6d9ed28482c6735e0050e9ca7ab77907b58ff5171c139b53cce54dd568",
+    )
+    std.test.assert_eq(
+        "banner sourceSha256",
+        j_as_str(jget(ban, "sourceSha256") ?? jnull()) ?? "",
+        "cc70e7a411e92ece48ab66fb71c81397379cbc897b0782fe9f5d9af7e0a97873",
+    )
+    assert jget(ban, "probeAvailable") == .Some(jbool(true))
+    assert jget(ban, "dependencies") is .Some(.List { .. })
+    assert jget(ban, "probe") is .Some(.Object { .. })
+
+    // 3. `cloth.compile` includes `dependencies`, `probeAvailable`, and `probe`
+    let ban_src = jencode_ordered(jget(ban, "source") ?? jnull())
+    let .Ok(cmp_str) = try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "cloth.compile", "{\"source\":${ban_src}}") else {
+        assert false; return
+    }
+    let .Ok(cmp) = try jparse(cmp_str) else { assert false; return }
+    assert jget(cmp, "probeAvailable") == .Some(jbool(true))
+    assert jget(cmp, "probe") is .Some(.Object { .. })
+    std.test.assert_eq(
+        "banner compile assetSha256",
+        j_as_str(jget(cmp, "assetSha256") ?? jnull()) ?? "",
+        "cb9cde6d9ed28482c6735e0050e9ca7ab77907b58ff5171c139b53cce54dd568",
+    )
+
+    // 4. External dependency disables probe (`probeAvailable: false`, `probeReason` present, `probe` absent)
+    let .Ok(dep_str) = try pe_plugin.AuthorPlugin.execute_command(
+        ap, mut ctx, "cloth.create", "{\"preset\":\"banner\",\"fabric\":{\"supports\":[\"pole_a\",null]}}",
+    ) else { assert false; return }
+    let .Ok(dep) = try jparse(dep_str) else { assert false; return }
+    assert jget(dep, "probeAvailable") == .Some(jbool(false))
+    assert jhas(dep, "probeReason")
+    assert !jhas(dep, "probe")
+}
+
+test "cloth_3d_ceiling_contact_and_spatial_atmosphere_volumes" {
+    // 1. 3D cave/ceiling contact (`ClothTerrain.ceiling` -> `below: true`, inverted downward normal)
+    let ceil = ClothTerrain.ceiling(1.5f32)
+    let gs = GroundSample.sample(ceil, pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), pe_math.Vec3.new(0.0f32, 1.6f32, 0.0f32))
+    assert gs.has_ground && gs.below && gs.normal.y == -1.0f32
+    let p_env = PanelEnvironment.load(
+        PanelFabric.from_component(FabricComponent.default()),
+        "panel",
+        [pe_math.Vec3.new(0.0f32, 1.6f32, 0.0f32); 56],
+        ClothPhysicsWorld.new(),
+        ceil,
+        [],
+    )
+    let q = pe_math.Vec3.new(0.0f32, 1.6f32, 0.0f32)
+    let hit = p_env.project(mut q, 0u64, PanelFabric.from_component(FabricComponent.default()))
+    assert hit.depth > 0.0f32 && hit.normal.y == -1.0f32 && q.y < 1.5f32
+
+    // 2. Per-point spatial `AtmosphereField` drives panels at x=+5 and x=-5 in opposite directions!
+    let game = world.Game.default("spatial-air", "Spatial Air")
+    game.terrain = .Some(world.Terrain.flat(0.0f32))
+    game.play = .Some(world.Play.default())
+    let _ = game.plugin_configs.insert("cloth", "{\"windCoupling\":1.0,\"substeps\":2,\"iterations\":2}")
+    let scene = world.SceneData.new("main")
+    let cam = world.Entity.new("camera", "camera")
+    cam.transform.translation = [0.0f32, 2.0f32, 12.0f32]
+    cam.camera = .Some(world.CameraSpec { target: [0.0f32, 0.0f32, 0.0f32], fov: 60.0f32, near_meters: .None, far_meters: .None })
+    scene.entities.push(move cam)
+
+    let east = world.Entity.new("east", "East")
+    east.transform.translation = [5.0f32, 3.0f32, 0.0f32]
+    let _ = east.plugin_data.insert("cloth.Fabric", "{\"width\":1.5,\"height\":1.5,\"advection\":1.0,\"pressure\":1.2,\"wind\":[0,0,0]}")
+    scene.entities.push(move east)
+
+    let west = world.Entity.new("west", "West")
+    west.transform.translation = [-5.0f32, 3.0f32, 0.0f32]
+    let _ = west.plugin_data.insert("cloth.Fabric", "{\"width\":1.5,\"height\":1.5,\"advection\":1.0,\"pressure\":1.2,\"wind\":[0,0,0]}")
+    scene.entities.push(move west)
+
+    let proj = world.Project.new(move game, move scene)
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), SpatialAirCloth { cloth: .None }, 7u32) else {
+        assert false; return
+    }
+    assert run.step_n(20u32) is .Ok(_)
+    let .Some(cst) = run.plugins.cloth else { assert false; return }
+    let .Some(pe) = cst.state.panels.get_view("east") else { assert false; return }
+    let .Some(pw) = cst.state.panels.get_view("west") else { assert false; return }
+    assert pe.m.wind.x > 6.0f32
+    assert pw.m.wind.x < -6.0f32
+
+    // 3. `stage.world_volumes` wind fallback drives cloth when no `AtmosphereField` service exists!
+    let g_vol = world.Game.default("vol-air", "Vol Air")
+    g_vol.terrain = .Some(world.Terrain.flat(0.0f32))
+    g_vol.play = .Some(world.Play.default())
+    let atmo = world.Atmosphere {}
+    atmo.volumes.push(world.AirVolume {
+        id: "draft"
+        mist: true
+        center: [0.0f32, 3.0f32, 0.0f32]
+        radii: [10.0f32, 10.0f32, 10.0f32]
+        density: 1.0f32
+        velocity: [0.0f32, 0.0f32, 14.0f32]
+    })
+    g_vol.environment.atmosphere = .Some(move atmo)
+    let _ = g_vol.plugin_configs.insert("cloth", "{\"windCoupling\":1.0,\"substeps\":2,\"iterations\":2}")
+    let sc_vol = world.SceneData.new("main")
+    let cam2 = world.Entity.new("camera", "camera")
+    cam2.transform.translation = [0.0f32, 2.0f32, 12.0f32]
+    cam2.camera = .Some(world.CameraSpec { target: [0.0f32, 0.0f32, 0.0f32], fov: 60.0f32, near_meters: .None, far_meters: .None })
+    sc_vol.entities.push(move cam2)
+    let flag = world.Entity.new("flag", "Flag")
+    flag.transform.translation = [0.0f32, 3.0f32, 0.0f32]
+    let _ = flag.plugin_data.insert("cloth.Fabric", "{\"width\":1.5,\"height\":1.5,\"advection\":1.0,\"pressure\":1.2,\"wind\":[0,0,0]}")
+    sc_vol.entities.push(move flag)
+    let .Ok(run_v) = world.Run.start_with(world.Project.new(move g_vol, move sc_vol), "", world.StillModule.new(), NoAirCloth { cloth: .None }, 7u32) else {
+        assert false; return
+    }
+    assert run_v.step_n(20u32) is .Ok(_)
+    let .Some(cst_v) = run_v.plugins.cloth else { assert false; return }
+    let .Some(pf) = cst_v.state.panels.get_view("flag") else { assert false; return }
+    assert pf.m.wind.z > 6.0f32
+}
+
+test "cloth_parallel_can_transfer_and_over_8_obstacles_parity" {
+    // Build 2 procedural panels with 10 colliders (> 8!) + sensor/disabled dynamic owners.
+    let build_state = |parallel: bool| -> ClothState {
+        let st = ClothState.default()
+        st.use_parallel_panels = parallel
+        st.config.substeps = 2u32
+        st.config.iterations = 2u32
+        // 9 distant colliders + 10th collider directly intersecting panel `p0`!
+        for ci in 0u64..9u64 {
+            st.config.colliders.push(ClothColliderConfig.Sphere {
+                id: "far_${ci}", follow: .None, center: [100.0f32 + ci.to_f32() * 5.0f32, 2.0f32, 0.0f32], radius: 0.3f32
+            })
+        }
+        st.config.colliders.push(ClothColliderConfig.Sphere {
+            id: "hit_10th", follow: .None, center: [0.0f32, 2.1f32, 0.1f32], radius: 0.65f32
+        })
+
+        let fab = FabricComponent.default()
+        fab.transfer = 1.0f32
+        fab.wind = [0.0f32, 0.0f32, 10.0f32]
+        fab.climate = [0.0f32, 0.0f32, 0.0f32]
+
+        // `p0`: dynamic body marked `sensor = true` -> MUST NOT receive transfer impulse!
+        let _ = st.panels.insert("p0", Panel.new("p0"))
+        let _ = st.entity_poses.insert("p0", EntityPose { translation: pe_math.Vec3.new(0.0f32, 3.0f32, 0.0f32), rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32] })
+        let r0 = EntityClothRecords.default()
+        r0.fabric = .Some(fab.clone_comp())
+        let _ = st.entity_records.insert("p0", move r0)
+        let b0 = RigidBody.default_dynamic(10.0f32, .Sphere { radius: 0.2f32 })
+        b0.sensor = true
+        st.physics.insert("p0", b0, RigidPose.at([0.0f32, 3.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+
+        // `p1`: dynamic body with `pose.enabled = false` -> MUST NOT receive transfer impulse!
+        let _ = st.panels.insert("p1", Panel.new("p1"))
+        let _ = st.entity_poses.insert("p1", EntityPose { translation: pe_math.Vec3.new(5.0f32, 3.0f32, 0.0f32), rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32] })
+        let r1 = EntityClothRecords.default()
+        r1.fabric = .Some(fab.clone_comp())
+        let _ = st.entity_records.insert("p1", move r1)
+        let po1 = RigidPose.at([5.0f32, 3.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        po1.enabled = false
+        st.physics.insert("p1", RigidBody.default_dynamic(10.0f32, .Sphere { radius: 0.2f32 }), po1)
+        st
+    }
+
+    let s_seq = build_state(false)
+    let s_par = build_state(true)
+    for t in 1u32..=12u32 {
+        assert (try s_seq.step_post_physics(t, FRAME_DT)).is_ok()
+        assert (try s_par.step_post_physics(t, FRAME_DT)).is_ok()
+    }
+    // Neither sensor nor disabled-pose body received transfer impulses, and 10th obstacle was NOT truncated!
+    assert s_seq.physics.applied_impulses.is_empty()
+    assert s_par.physics.applied_impulses.is_empty()
+    let .Some(p0_par) = s_par.panels.get_view("p0") else { assert false; return }
+    assert p0_par.m.contacts > 0u32
+    assert pe_plugin.PluginState.snapshot(s_par) == pe_plugin.PluginState.snapshot(s_seq)
+}
+
+test "cloth_zero_per_tick_physics_and_terrain_clone_and_gpu_omission" {
+    let tick_allocs = Vec.new<u64>()
+    for n in [4u64, 200u64] {
+        let terrain = world.Terrain.flat(0.0f32)
+        for bi in 0u64..n {
+            terrain.brushes.push(world.Brush {
+                center: [bi.to_f32() * 6.0f32, 0.0f32], radius: 3.0f32, core: 1.0f32, add: 1.0f32, level: .None
+            })
+        }
+        let game = world.Game.default("cloth-perf", "Cloth Perf")
+        game.terrain = .Some(terrain.clone_terrain())
+        game.play = .Some(world.Play.default())
+        let _ = game.plugin_configs.insert("cloth", "{\"substeps\":2,\"iterations\":2}")
+        let scene = world.SceneData.new("main")
+        let cam = world.Entity.new("camera", "camera")
+        cam.transform.translation = [0.0f32, 2.0f32, 10.0f32]
+        cam.camera = .Some(world.CameraSpec { target: [0.0f32, 0.0f32, 0.0f32], fov: 60.0f32, near_meters: .None, far_meters: .None })
+        scene.entities.push(move cam)
+
+        let flag = world.Entity.new("flag", "Flag")
+        flag.transform.translation = [0.0f32, 3.0f32, 0.0f32]
+        let _ = flag.plugin_data.insert("cloth.Fabric", "{\"width\":1.2,\"height\":1.2,\"wind\":[0,0,3]}")
+        scene.entities.push(move flag)
+
+        let .Ok(phys) = world.Physics.new(world.PhysicsConfig.default()) else { assert false; return }
+        let poses = world.Poses.new()
+        poses.set("flag", world.ActorPose.new(world.Presentation { translation: [0.0f32, 3.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], scale: [1.0f32, 1.0f32, 1.0f32] }))
+        for bi in 0u64..n {
+            let b = world.Body.default()
+            b.kind = .Static
+            b.shape = .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+            let _ = phys.insert("prop_${bi}", b, [50.0f32 + bi.to_f32() * 3.0f32, 0.5f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+            poses.set("prop_${bi}", world.ActorPose.new(world.Presentation { translation: [50.0f32 + bi.to_f32() * 3.0f32, 0.5f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], scale: [1.0f32, 1.0f32, 1.0f32] }))
+        }
+
+        let proj = world.Project.new(move game, move scene)
+        let plugin: Sim<NoAirCloth> = Sim {}
+        let .Ok(st) = try world.WorldPlugin.start(plugin, proj, "{\"substeps\":2,\"iterations\":2}", 7u32, terrain) else {
+            assert false; return
+        }
+        let others = NoAirCloth { cloth: .None }
+        let at = world.PluginTick.at(1u32, 7u32, -10.0f32)
+        let before = std.perf.heap_allocs()
+        assert (try world.WorldPlugin.post_physics(plugin, mut st, at, terrain, others, mut phys, mut poses)).is_ok()
+        tick_allocs.push(std.perf.heap_allocs() - before)
+        // Confirm zero stored deep clones of `world.Physics` or `world.Terrain`!
+        assert st.state.physics.world_physics is .None
+        assert st.state.stage.world_terrain is .None
+        assert st.state.physics.bodies.is_empty()
+
+        // Confirm `copy_for_step` omits derived GPU output buffers (`panel_packets`, `garment_packets`, `indexed`)
+        let .Some(copied) = world.PluginServices.without_tables(st) else { assert false; return }
+        assert copied.state.gpu_omitted
+        assert copied.state.panel_packets.is_empty()
+        assert copied.state.garment_packets.is_empty()
+        assert copied.state.indexed.gpu_words.is_empty()
+        world.PluginServices.take_tables(mut copied, mut st)
+        assert !copied.state.gpu_omitted
+        assert copied.state.panel_packets.len() == 1u64
+    }
+    // Per-tick allocations do NOT scale with unrelated scene rigid bodies or terrain brushes!
+    std.test.assert_eq("cloth post_physics allocs O(1) in unrelated bodies & brushes", tick_allocs[0u64], tick_allocs[1u64])
+}

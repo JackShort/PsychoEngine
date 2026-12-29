@@ -104,43 +104,144 @@ priv fn world_kind_to_cloth(k: world.BodyKind) -> BodyKind {
     }
 }
 
-priv fn sync_world_physics_into_cloth(mut dst: ClothPhysicsWorld, src: world.Physics) {
-    dst.gravity = src.gravity()
-    dst.bodies = pe_codec.SortedMap.with_capacity<RigidBody>(src.entries.len())
-    dst.poses = pe_codec.SortedMap.with_capacity<RigidPose>(src.entries.len())
-    dst.applied_impulses.clear()
-    for i in 0u64..src.entries.len() {
-        let e = src.entries[i]
-        let rb = RigidBody {
-            kind: world_kind_to_cloth(e.body.kind)
-            enabled: e.body.enabled
-            sensor: e.body.sensor
-            mass: e.body.mass
-            layer: e.body.layer
-            mask: e.body.mask
-            shape: world_shape_to_rigid(e.body.shape)
+priv fn sync_one_cloth_entity_from_world(
+    id: str,
+    physics: world.Physics,
+    poses: world.Poses,
+    mut dst_phys: ClothPhysicsWorld,
+    mut dst_poses: PoseMap,
+) {
+    if !dst_phys.bodies.contains(id) {
+        if physics.body_ref(id) is .Some(bref) {
+            if physics.body_at(bref) is .Some(e) {
+                let rb = RigidBody {
+                    kind: world_kind_to_cloth(e.body.kind)
+                    enabled: e.body.enabled
+                    sensor: e.body.sensor
+                    mass: e.body.mass
+                    layer: e.body.layer
+                    mask: e.body.mask
+                    shape: world_shape_to_rigid(e.body.shape)
+                }
+                let rp = RigidPose {
+                    enabled: e.pose.enabled
+                    translation: e.pose.translation
+                    rotation: e.pose.rotation
+                    velocity: e.pose.velocity
+                    angular_velocity: e.pose.angular_velocity
+                }
+                let _ = dst_phys.bodies.insert(id.clone(), rb)
+                let _ = dst_phys.poses.insert(id.clone(), rp)
+            }
         }
-        let rp = RigidPose {
-            enabled: e.pose.enabled
-            translation: e.pose.translation
-            rotation: e.pose.rotation
-            velocity: e.pose.velocity
-            angular_velocity: e.pose.angular_velocity
-        }
-        let _ = dst.bodies.insert(e.id.clone(), rb)
-        let _ = dst.poses.insert(e.id.clone(), rp)
     }
-    dst.world_physics = .Some(src.clone_physics())
-}
-
-priv fn sync_world_poses_into_cloth(mut dst: PoseMap, poses: world.Poses) {
-    dst.entries = pe_codec.SortedMap.with_capacity<EntityPose>(poses.len())
-    for i in 0u64..poses.len() {
-        if poses.key_at(i) is .Some(id) && poses.val_at_view(i) is .Some(ap) {
-            dst.insert(id.to_owned(), EntityPose {
+    if !dst_poses.entries.contains(id) {
+        if poses.get_view(id) is .Some(ap) {
+            dst_poses.insert(id.clone(), EntityPose {
                 translation: pe_math.Vec3.from_array(ap.at.translation)
                 rotation: ap.at.rotation
             })
+        }
+    }
+}
+
+/// Sync ONLY cloth-referenced rigid bodies and actor poses via O(1) lookups — ZERO `clone_physics()`
+/// and ZERO O(total_scene_bodies) full-world copies! Full-scene complex-shape queries borrow
+/// `world.Physics` directly through `world_physics_query_sphere`.
+priv fn sync_cloth_referenced_world_state(
+    mut state: ClothState,
+    physics: world.Physics,
+    poses: world.Poses,
+    extra_id: Option<str>,
+) {
+    state.physics.gravity = physics.gravity()
+    state.physics.bodies = pe_codec.SortedMap.new<RigidBody>()
+    state.physics.poses = pe_codec.SortedMap.new<RigidPose>()
+    state.physics.applied_impulses.clear()
+    state.physics.world_physics = .None
+    state.live_poses = PoseMap.new()
+
+    if extra_id is .Some(eid) {
+        sync_one_cloth_entity_from_world(eid, physics, poses, mut state.physics, mut state.live_poses)
+    }
+    for i in 0u64..state.panels.len() {
+        if state.panels.key_at(i) is .Some(id) {
+            sync_one_cloth_entity_from_world(id, physics, poses, mut state.physics, mut state.live_poses)
+        }
+    }
+    for i in 0u64..state.sheets.len() {
+        if state.sheets.key_at(i) is .Some(id) && state.sheets.val_at_view(i) is .Some(sh) {
+            sync_one_cloth_entity_from_world(id, physics, poses, mut state.physics, mut state.live_poses)
+            for k in 0u64..sh.bind.len() {
+                let bid = sh.bind[k].body
+                if !bid.is_empty() {
+                    sync_one_cloth_entity_from_world(bid, physics, poses, mut state.physics, mut state.live_poses)
+                }
+            }
+        }
+    }
+    for i in 0u64..state.entity_records.len() {
+        if state.entity_records.key_at(i) is .Some(id) && state.entity_records.val_at_view(i) is .Some(rec) {
+            sync_one_cloth_entity_from_world(id, physics, poses, mut state.physics, mut state.live_poses)
+            if rec.fabric is .Some(fab) {
+                if fab.supports0 is .Some(sid) {
+                    sync_one_cloth_entity_from_world(sid, physics, poses, mut state.physics, mut state.live_poses)
+                }
+                if fab.supports1 is .Some(sid) {
+                    sync_one_cloth_entity_from_world(sid, physics, poses, mut state.physics, mut state.live_poses)
+                }
+            }
+            if rec.anchors is .Some(anc) {
+                for ti in 0u64..anc.targets.len() {
+                    if anc.targets[ti] is .Some(tid) {
+                        sync_one_cloth_entity_from_world(tid, physics, poses, mut state.physics, mut state.live_poses)
+                    }
+                }
+            }
+            if rec.wardrobe is .Some(w) {
+                for ai in 0u64..w.actors.len() {
+                    if w.actors[ai] is .Some(aid) {
+                        sync_one_cloth_entity_from_world(aid, physics, poses, mut state.physics, mut state.live_poses)
+                    }
+                }
+            }
+            if rec.garment_set is .Some(gs) {
+                for ai in 0u64..gs.actors.len() {
+                    if gs.actors[ai] is .Some(aid) {
+                        sync_one_cloth_entity_from_world(aid, physics, poses, mut state.physics, mut state.live_poses)
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..state.config.panels.len() {
+        if state.config.panels[i].follow is .Some(fid) {
+            sync_one_cloth_entity_from_world(fid, physics, poses, mut state.physics, mut state.live_poses)
+        }
+        if state.config.panels[i].fabric.supports0 is .Some(sid) {
+            sync_one_cloth_entity_from_world(sid, physics, poses, mut state.physics, mut state.live_poses)
+        }
+        if state.config.panels[i].fabric.supports1 is .Some(sid) {
+            sync_one_cloth_entity_from_world(sid, physics, poses, mut state.physics, mut state.live_poses)
+        }
+    }
+    for i in 0u64..state.config.colliders.len() {
+        match state.config.colliders[i] {
+            .Sphere { follow, .. } => {
+                if follow is .Some(fid) {
+                    sync_one_cloth_entity_from_world(fid, physics, poses, mut state.physics, mut state.live_poses)
+                }
+            }
+            .Capsule { follow, .. } => {
+                if follow is .Some(fid) {
+                    sync_one_cloth_entity_from_world(fid, physics, poses, mut state.physics, mut state.live_poses)
+                }
+            }
+        }
+    }
+    for i in 0u64..state.config.garments.len() {
+        if state.config.garments[i].actor is .Some(aid) {
+            sync_one_cloth_entity_from_world(aid, physics, poses, mut state.physics, mut state.live_poses)
         }
     }
 }
@@ -182,23 +283,19 @@ priv fn sync_world_joints<O: world.PluginServices>(
     }
 }
 
-/// Sample real `world.PluginServices.air` at the cloth domain centroid (falling back cleanly to
-/// `at.weather` when no atmosphere plugin is active).
-priv fn sync_world_atmosphere<O: world.PluginServices>(
+/// Update stage weather scalars and check whether a sibling `AtmosphereField` service is active.
+/// Actual wind sampling happens spatially per quad / triangle / garment via `others.air(pt, seconds)`
+/// (with `stage.world_volumes` fallback), matching Rust `air.rs:20-50` 1:1.
+priv fn prepare_world_atmosphere<O: world.PluginServices>(
     mut state: ClothState,
     at: world.PluginTick,
     others: O,
-) {
+) -> bool {
     let seconds = at.tick.to_f32() / WORLD_HZ.to_f32()
     state.stage.weather.wind = at.weather.wind
     state.stage.weather.rain = at.weather.rain
-    // Sample centroid of active cloth anchor/panel frame
-    let sample_pt = state.frame
-    if world.PluginServices.air(others, sample_pt, seconds) is .Some(sample) {
-        state.atmo = UniformAtmoField.constant(sample.wind)
-    } else {
-        state.atmo = UniformAtmoField.none()
-    }
+    state.atmo = UniformAtmoField.none()
+    world.PluginServices.air(others, state.frame, seconds).is_some()
 }
 
 fn cloth_world_methods() -> Vec<world.PluginMethod> {
@@ -397,8 +494,15 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         }
         let pv = cloth_project_to_view(project, terrain)
         let st = ClothState.from_project(pv, move cfg, seed) catch { e => fail cloth_refused(e) }
-        st.stage.world_terrain = .Some(terrain.clone_terrain())
+        st.stage.world_terrain = .None
         st.stage.terrain = if terrain.form is .Void { ClothTerrain.void_land() } else { ClothTerrain.flat(terrain.elevation) }
+        if project.game.environment.atmosphere is .Some(atmo) {
+            let vols = Vec.with_capacity<world.AirVolume>(atmo.volumes.len())
+            for i in 0u64..atmo.volumes.len() {
+                vols.push(world.AirVolume { id: atmo.volumes[i].id.clone(), ..atmo.volumes[i] })
+            }
+            st.stage.world_volumes = move vols
+        }
         SimState { state: move st }
     }
 
@@ -421,18 +525,31 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         _p: Sim<O>, mut state: SimState, at: world.PluginTick, terrain: world.Terrain, others: O,
         mut physics: world.Physics, mut poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
-        state.state.stage.world_terrain = .Some(terrain.clone_terrain())
-        state.state.stage.terrain = if terrain.form is .Void { ClothTerrain.void_land() } else { ClothTerrain.flat(terrain.elevation) }
-        sync_world_physics_into_cloth(mut state.state.physics, physics)
-        sync_world_poses_into_cloth(mut state.state.live_poses, poses)
+        // Zero `terrain.clone_terrain()` and zero `physics.clone_physics()` per tick:
+        // borrow `terrain`, `physics`, and `others` directly through closures!
+        sync_cloth_referenced_world_state(mut state.state, physics, poses, .None)
         sync_world_joints(mut state.state.pose_provider, state.state.entity_records, others)
-        sync_world_atmosphere(mut state.state, at, others)
+        let has_spatial_atmo = prepare_world_atmosphere(mut state.state, at, others)
+        let flags = ClothStepFlags {
+            has_spatial_atmo
+            has_ground: !(terrain.form is .Void)
+        }
 
-        let res = try state.state.step_post_physics(at.tick, at.dt)
+        let res = try state.state.step_post_physics_with(
+            at.tick, at.dt, flags,
+            |pt: pe_math.Vec3, secs: f32| -> Option<pe_plugin.AtmosphereSample> {
+                world.PluginServices.air(others, pt, secs)
+            },
+            |from: pe_math.Vec3, to: pe_math.Vec3| -> GroundSample {
+                world_terrain_sample_ground(terrain, from, to)
+            },
+            |ign: str, layer: u32, mask: u32, center: pe_math.Vec3, disp: pe_math.Vec3, radius: f32, sweep: bool| -> Option<SceneHit> {
+                world_physics_query_sphere(physics, ign, layer, mask, center, disp, radius, sweep)
+            },
+        )
 
         // Transfer every dynamic cloth reaction impulse & angular impulse back onto real `world.Physics`!
         let impulses = std.mem.replace(mut state.state.physics.applied_impulses, Vec.new<(str, BodyAction)>())
-        state.state.physics.world_physics = .None
         for i in 0u64..impulses.len() {
             let (target_id, act) = impulses[i]
             match act {
@@ -450,11 +567,9 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
     fn refresh(
         _p: Sim<O>, mut state: SimState, terrain: world.Terrain, physics: world.Physics, poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
-        state.state.stage.world_terrain = .Some(terrain.clone_terrain())
+        state.state.stage.world_terrain = .None
         state.state.stage.terrain = if terrain.form is .Void { ClothTerrain.void_land() } else { ClothTerrain.flat(terrain.elevation) }
-        sync_world_physics_into_cloth(mut state.state.physics, physics)
-        state.state.physics.world_physics = .None
-        sync_world_poses_into_cloth(mut state.state.live_poses, poses)
+        sync_cloth_referenced_world_state(mut state.state, physics, poses, .None)
         state.state.rebuild_derived()
     }
 
@@ -487,14 +602,16 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
                 std.json.Bad { .. } => fail pe_plugin.PluginError.InvalidCommand { reason: "invalid JSON args" }
             }
         }
-        sync_world_physics_into_cloth(mut state.state.physics, physics)
+        let extra_id: Option<str> = match jget(args, "entity") {
+            .Some(v) => j_as_str(v)
+            .None => .None
+        }
+        sync_cloth_referenced_world_state(mut state.state, physics, poses, extra_id)
         if method == "attach" {
-            sync_world_poses_into_cloth(mut state.state.live_poses, poses)
             sync_world_joints(mut state.state.pose_provider, state.state.entity_records, others)
         }
         let res = try handle_cloth_command(mut state.state, method, args, at.tick)
         let impulses = std.mem.replace(mut state.state.physics.applied_impulses, Vec.new<(str, BodyAction)>())
-        state.state.physics.world_physics = .None
         for i in 0u64..impulses.len() {
             let (target_id, act) = impulses[i]
             match act {

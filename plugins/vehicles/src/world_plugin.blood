@@ -10,10 +10,24 @@ namespace pe_vehicles
 
 pub struct SimState {
     pub state: VehiclesState
+    pub volumes: Vec<world.AirVolume> = Vec.new<world.AirVolume>()
+    pub volumes_omitted: bool = false
+}
+
+priv fn clone_air_volumes(src: [world.AirVolume]) -> Vec<world.AirVolume> {
+    let out = Vec.with_capacity<world.AirVolume>(src.len())
+    for i in 0u64..src.len() {
+        out.push(world.AirVolume { id: src[i].id.clone(), ..src[i] })
+    }
+    out
 }
 
 pub fn SimState.duplicate(s: SimState) -> SimState {
-    SimState { state: s.state.clone_state() }
+    SimState {
+        state: s.state.clone_state()
+        volumes: if s.volumes_omitted { Vec.new<world.AirVolume>() } else { clone_air_volumes(s.volumes.view_of()) }
+        volumes_omitted: s.volumes_omitted
+    }
 }
 
 @derive(Copy)
@@ -273,6 +287,7 @@ priv fn world_sample_air<O: world.PluginServices>(
     at: world.PluginTick,
     others: O,
     cfg: VehiclesConfig,
+    volumes: [world.AirVolume],
     point: pe_math.Vec3,
 ) -> (pe_math.Vec3, f32, bool) {
     let seconds = at.tick.to_f32() / WORLD_HZ.to_f32()
@@ -284,8 +299,19 @@ priv fn world_sample_air<O: world.PluginServices>(
             return (wind, wetness, true)
         }
     }
+    // Stage.weather + Atmosphere volumes fallback (matches Rust `ground.rs:141-153`).
+    let sum = 0.0f32
+    let drift = pe_math.Vec3.zero()
+    for i in 0u64..volumes.len() {
+        let d = volumes[i].sample(point, seconds, at.weather.wind)
+        sum += d
+        drift = drift.add(pe_math.Vec3.from_array(volumes[i].velocity).scale(d))
+    }
+    if sum > 0.0f32 {
+        drift = drift.div(pe_math.Vec3.splat(sum))
+    }
     let wetness = f32_clamp(at.weather.wetness ?? at.weather.rain, 0.0f32, 1.0f32)
-    (pe_math.Vec3.zero(), wetness, false)
+    (drift.scale(scale), wetness, false)
 }
 
 @deterministic
@@ -302,9 +328,10 @@ priv fn world_sample_water<O: world.PluginServices>(
             .None => return .None
         }
     }
-    if !(terrain.water is .Dry) {
+    if !(terrain.water is .Dry) && terrain.water_at(point.x, point.z) {
         let s = pe_plugin.WaterSurfaceSample.default()
         s.height = at.water_y
+        s.kind = if terrain.water is .Sea { 1u8 } else { 3u8 }
         return .Some((s, MEDIUM_WATER))
     }
     .None
@@ -540,6 +567,7 @@ priv fn step_vehicle_world_pre<O: world.PluginServices>(
     others: O,
     cfg: VehiclesConfig,
     road_components: pe_codec.SortedMap<RoadComponent>,
+    volumes: [world.AirVolume],
     mut entry: VehicleEntry,
     mut body: BodySnapshot,
     frame: StepFrame,
@@ -583,7 +611,7 @@ priv fn step_vehicle_world_pre<O: world.PluginServices>(
         |q: PhysicsQuery| -> Vec<PhysicsHit> { world_query_cast(physics, terrain, q) },
         |hit: PhysicsHit, def_t: [f32; 2]| -> Road { world_road_from_hit(hit, physics, road_components, cfg, def_t) },
         |pt: pe_math.Vec3| -> (pe_math.Vec3, bool) {
-            let (aw, _wet, from_atmo) = world_sample_air(at, others, cfg, pt)
+            let (aw, _wet, from_atmo) = world_sample_air(at, others, cfg, volumes, pt)
             (aw, from_atmo)
         },
         |pt: pe_math.Vec3| -> Option<(pe_plugin.WaterSurfaceSample, u32)> { world_sample_water(at, terrain, others, pt) },
@@ -618,13 +646,13 @@ priv fn step_vehicle_world_pre<O: world.PluginServices>(
     )
 
     let aero_point = body.translation.add(car.axes.world(pe_math.Vec3.from_array(ground.point)))
-    let (atmo_wind, body_wet, _from_atmo) = world_sample_air(at, others, cfg, aero_point)
+    let (atmo_wind, body_wet, _from_atmo) = world_sample_air(at, others, cfg, volumes, aero_point)
 
     let (wheels, roads, water_drags) = contact_probe_with(
         |q: PhysicsQuery| -> Vec<PhysicsHit> { world_query_cast(physics, terrain, q) },
         |hit: PhysicsHit, def_t: [f32; 2]| -> Road { world_road_from_hit(hit, physics, road_components, cfg, def_t) },
         |pt: pe_math.Vec3| -> (pe_math.Vec3, f32) {
-            let (aw, awet, _fa) = world_sample_air(at, others, cfg, pt)
+            let (aw, awet, _fa) = world_sample_air(at, others, cfg, volumes, pt)
             (aw, awet)
         },
         |pt: pe_math.Vec3| -> Option<(pe_plugin.WaterSurfaceSample, u32)> { world_sample_water(at, terrain, others, pt) },
@@ -885,11 +913,20 @@ impl pe_plugin.PluginState for SimState {
 
 impl world.PluginServices for SimState {
     fn without_tables(s: SimState) -> Option<SimState> {
-        .Some(SimState { state: s.state.copy_for_step() })
+        .Some(SimState {
+            state: s.state.copy_for_step()
+            volumes: Vec.new<world.AirVolume>()
+            volumes_omitted: true
+        })
     }
 
     fn take_tables(mut s: SimState, mut from: SimState) {
         s.state.receive_tables(mut from.state)
+        if s.volumes_omitted && !from.volumes_omitted {
+            std.mem.swap(mut s.volumes, mut from.volumes)
+            s.volumes_omitted = false
+            from.volumes_omitted = true
+        }
     }
 }
 
@@ -924,7 +961,11 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             VehiclesConfig.from_json(val) catch { e => fail veh_refused(e) }
         }
         let vs = vehicles_state_from_world_project(project, move cfg, seed) catch { e => fail veh_refused(e) }
-        SimState { state: move vs }
+        let volumes = match project.game.environment.atmosphere {
+            .Some(a) => clone_air_volumes(a.volumes.view_of())
+            .None => Vec.new<world.AirVolume>()
+        }
+        SimState { state: move vs, volumes: move volumes, volumes_omitted: false }
     }
 
     fn pre_physics(
@@ -949,7 +990,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             let .Some(entry) = state.state.vehicles.remove(id) else { continue }
             let res = try step_vehicle_world_pre(
                 mut physics, at, terrain, others,
-                state.state.config, state.state.roads,
+                state.state.config, state.state.roads, state.volumes.view_of(),
                 mut entry, mut body, frame,
             )
             let _ = state.state.vehicles.insert(id.clone(), move entry)
@@ -1006,6 +1047,13 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
     }
 
     fn shift_frame(_p: Sim<O>, mut state: SimState, delta: [f32; 3]) fails { pe_plugin.PluginError } {
+        for i in 0u64..state.volumes.len() {
+            state.volumes[i].center = [
+                state.volumes[i].center[0u64] + delta[0u64],
+                state.volumes[i].center[1u64] + delta[1u64],
+                state.volumes[i].center[2u64] + delta[2u64],
+            ]
+        }
         pe_plugin.SimPlugin.shift_frame(VehiclesSimPlugin {}, mut state.state, pe_math.Vec3.from_array(delta))?
     }
 

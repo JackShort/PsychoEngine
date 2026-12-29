@@ -178,17 +178,17 @@ priv fn emit_garment(
 }
 
 @deterministic @inline
-priv fn resolve_garment_wind(
+priv fn resolve_garment_wind_with(
     authored: [f32; 3],
     root: pe_math.Vec3,
     seconds: f32,
     config: ClothConfig,
     stage: ClothStage,
-    atmo: UniformAtmoField,
+    air_fn: |pe_math.Vec3, f32| -> Option<pe_plugin.AtmosphereSample>,
 ) -> [f32; 3] {
     let w = pe_math.Vec3.from_array(authored).add(pe_math.Vec3.from_array(config.wind))
     if config.wind_coupling > 0.0f32 {
-        let air = sample_air(root, seconds, stage, atmo)
+        let air = sample_air_with(root, seconds, stage, air_fn)
         match air.atmosphere_wind {
             .Some(aw) => { w = w.add(aw.scale(config.wind_coupling)) }
             .None => { w = w.add(air.volume_velocity.scale(config.wind_coupling)) }
@@ -214,7 +214,7 @@ priv fn anchor_garment_joint(
     .Some(pe_math.Vec3.new(sample.current[12u64], sample.current[13u64], sample.current[14u64]))
 }
 
-priv fn append_config_garments(
+priv fn append_config_garments_with(
     mut history: GarmentHistory,
     mut out: Vec<GarmentPacketBox>,
     start_slot: u64,
@@ -223,7 +223,7 @@ priv fn append_config_garments(
     tick: u32,
     seconds: f32,
     stage: ClothStage,
-    atmo: UniformAtmoField,
+    air_fn: |pe_math.Vec3, f32| -> Option<pe_plugin.AtmosphereSample>,
     pose_provider: JointPoseTable,
     poses: PoseMap,
     mut bone_history: BoneHistory,
@@ -262,7 +262,7 @@ priv fn append_config_garments(
         }
         let root = body.add(rotate_xyzw(pe_math.Vec3.from_array(g.offset), pose.rotation))
         let rot = quat_mul(pose.rotation, g.orientation)
-        let wind = resolve_garment_wind(g.wind, root, seconds, config, stage, atmo)
+        let wind = resolve_garment_wind_with(g.wind, root, seconds, config, stage, air_fn)
         emit_garment(
             mut history, mut out, tick, slot, actor_key, root, rot,
             g.dimensions, g.tint, g.trim, wind,
@@ -279,6 +279,27 @@ pub fn wardrobe_update(
     seconds: f32,
     stage: ClothStage,
     atmo: UniformAtmoField,
+    pose_provider: JointPoseTable,
+    poses: PoseMap,
+    mut bone_history: BoneHistory,
+) -> Vec<GarmentPacketBox> fails { ClothError } {
+    wardrobe_update_with(
+        mut history, records, config, tick, seconds, stage,
+        |pt: pe_math.Vec3, secs: f32| -> Option<pe_plugin.AtmosphereSample> {
+            if atmo.active { .Some(pe_plugin.AtmosphereField.sample(atmo, pt, secs)) } else { .None }
+        },
+        pose_provider, poses, mut bone_history,
+    )?
+}
+
+pub fn wardrobe_update_with(
+    mut history: GarmentHistory,
+    records: pe_codec.SortedMap<EntityClothRecords>,
+    config: ClothConfig,
+    tick: u32,
+    seconds: f32,
+    stage: ClothStage,
+    air_fn: |pe_math.Vec3, f32| -> Option<pe_plugin.AtmosphereSample>,
     pose_provider: JointPoseTable,
     poses: PoseMap,
     mut bone_history: BoneHistory,
@@ -346,16 +367,16 @@ pub fn wardrobe_update(
                 fail cloth_err("cloth Wardrobe actor ${actor} has no pose")
             }
             let root = pose.translation.add(rotate_xyzw(pe_math.Vec3.from_array(off), pose.rotation))
-            let wind = resolve_garment_wind(w.wind, root, seconds, config, stage, atmo)
+            let wind = resolve_garment_wind_with(w.wind, root, seconds, config, stage, air_fn)
             emit_garment(
                 mut history, mut out, tick, i, actor, root, pose.rotation,
                 dims, tint, trim, wind, w.near, w.far, motif, damage,
             )
         }
         if emit_cfg > 0u64 {
-            append_config_garments(
+            append_config_garments_with(
                 mut history, mut out, emit_w, total_emit, config, tick, seconds,
-                stage, atmo, pose_provider, poses, mut bone_history,
+                stage, air_fn, pose_provider, poses, mut bone_history,
             )?
         }
         history.retain_lt(out.len())
@@ -433,7 +454,7 @@ pub fn wardrobe_update(
             }
             let root = body.add(rotate_xyzw(pe_math.Vec3.from_array(gs.offset), pose.rotation))
             let rot = quat_mul(pose.rotation, gs.orientation)
-            let wind = resolve_garment_wind(gs.wind, root, seconds, config, stage, atmo)
+            let wind = resolve_garment_wind_with(gs.wind, root, seconds, config, stage, air_fn)
             emit_garment(
                 mut history, mut out, tick, slot, actor, root, rot,
                 gs.dimensions, tint, gs.trim, wind,
@@ -479,7 +500,7 @@ pub fn wardrobe_update(
         }
         let root = body.add(rotate_xyzw(pe_math.Vec3.from_array(g.offset), pose.rotation))
         let rot = quat_mul(pose.rotation, g.orientation)
-        let wind = resolve_garment_wind(g.wind, root, seconds, config, stage, atmo)
+        let wind = resolve_garment_wind_with(g.wind, root, seconds, config, stage, air_fn)
         emit_garment(
             mut history, mut out, tick, slot, id, root, rot,
             g.dimensions, g.tint, g.trim, wind,
@@ -487,9 +508,9 @@ pub fn wardrobe_update(
         )
     }
 
-    append_config_garments(
+    append_config_garments_with(
         mut history, mut out, entity_total, total, config, tick, seconds,
-        stage, atmo, pose_provider, poses, mut bone_history,
+        stage, air_fn, pose_provider, poses, mut bone_history,
     )?
 
     if out.len() > effective_max {

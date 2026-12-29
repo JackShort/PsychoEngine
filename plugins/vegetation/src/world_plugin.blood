@@ -106,7 +106,15 @@ pub fn SimState.clone_state(s: SimState) -> SimState {
         tables_omitted: src.tables_omitted
         book_omitted: src.book_omitted
         book_dirty: src.book_dirty
+        book_epoch: src.book_epoch
+        book_overrides: {
+            let bo = Vec.with_capacity<SpeciesBookEntry>(src.book_overrides.len())
+            for i in 0u64..src.book_overrides.len() { bo.push(src.book_overrides[i].clone_val()) }
+            move bo
+        }
         gpu_omitted: src.gpu_omitted
+        gpu_used_water: src.gpu_used_water
+        prev_gpu_instances: .None
         anchor_epoch: src.anchor_epoch
         tables_frame: src.tables_frame
         unshifted_roster_pos: match src.unshifted_roster_pos { .Some(v) => .Some(v.clone()), .None => .None }
@@ -127,38 +135,21 @@ pub struct Sim<O> {}
 // Reading `world.Project`, `world.Terrain`, `world.Physics`, and `world.Poses`
 // ============================================================================
 
-/// Read raw JSON text for `PluginData["vegetation.<kind>"]`, falling back to legacy
-/// `Extensions.vegetation.<kind>` in `custom_json` when present (matches `read_entity_component_raw`).
+/// Read raw JSON text for `PluginData["vegetation.<kind>"]` (1:1 with `schema.rs::read_entity_component_raw`).
 priv fn read_world_veg_comp_raw(e: world.Entity, kind: str) -> Option<str> {
     let key = "vegetation.${kind}"
-    if e.plugin_data.get_cloned(key) is .Some(text) {
-        return .Some(text)
-    }
-    if e.custom_json.get_view("Extensions") is .Some(ext_raw) {
-        let parsed = std.json.Value.parse(ext_raw) catch { _ => return .None }
-        if jget(parsed, "vegetation") is .Some(vobj) {
-            if jget(vobj, kind) is .Some(val) {
-                return .Some(jencode_canonical(val))
-            }
-        }
-    }
-    .None
-}
-
-priv fn world_veg_config_wanted(project: world.Project) -> bool {
-    let .Some(raw) = project.game.plugin_configs.get_view("vegetation") else { return false }
-    let parsed = std.json.Value.parse(raw) catch { _ => return true }
-    match parsed {
-        .Bool { value } => value
-        .Object { .. } => !(parsed.get_view("enabled") is .Some(.Bool { value: false }))
-        _ => true
-    }
+    e.plugin_data.get_cloned(key)
 }
 
 /// Whether `project` activates `pe-vegetation` via `game.pluginConfigs.vegetation` or any
 /// `vegetation.*` entity component (`origin/main:schema.rs::VegetationConfig::is_project_active`).
 pub fn world_project_uses_vegetation(project: world.Project) -> bool {
-    if world_veg_config_wanted(project) { return true }
+    if project.game.plugin_configs.get_view("vegetation") is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed == "false" { return false }
+        let parsed = std.json.Value.parse(trimmed) catch { _ => return true }
+        return !(parsed is .Bool { value: false })
+    }
     for i in 0u64..project.scene.entities.len() {
         let e = project.scene.entities[i]
         if read_world_veg_comp_raw(e, "Plot") is .Some(_)
@@ -172,7 +163,7 @@ pub fn world_project_uses_vegetation(project: world.Project) -> bool {
 }
 
 /// Compute local half-extents of a `world.Shape` for automatic physics body trampling radius.
-priv fn shape_half_extents(shape: world.Shape) -> [f32; 3] {
+fn shape_half_extents(shape: world.Shape) -> [f32; 3] {
     match shape {
         .Box { half_extents } => half_extents
         .Sphere { radius } => [radius, radius, radius]
@@ -587,9 +578,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         mut physics: world.Physics,
         mut poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
-        let phys = build_veg_physics(physics)
-        let pose_map = build_veg_poses(poses)
-        state.vegetation.snapshot_pre_physics_tramplers(phys, pose_map)
+        state.vegetation.snapshot_pre_physics_tramplers_world(physics, poses)
     }
 
     fn post_physics(
@@ -601,13 +590,11 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         mut physics: world.Physics,
         mut poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
-        let stage = build_veg_stage(terrain, at)
-        let phys = build_veg_physics(physics)
-        let pose_map = build_veg_poses(poses)
+        let weather = veg_weather(at.weather.current())
         state.vegetation.climate.wind.advance()
-        state.vegetation.update_environment_coupling_services<O>(at.tick, stage, others)
-        state.vegetation.update_trampling_contacts(at.tick, stage, phys, pose_map)
-        state.vegetation.pulse_with_services<O>(at.tick, at.seed, stage, phys, pose_map, others) catch {
+        state.vegetation.update_environment_coupling_world<O>(at.tick, weather, others)
+        state.vegetation.update_trampling_contacts_world(at.tick, terrain, physics, poses)
+        state.vegetation.pulse_with_world<O>(at.tick, at.seed, terrain, at.water_y, weather, physics, poses, others) catch {
             e => fail veg_refused(e)
         }
     }
@@ -644,8 +631,8 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             fail pe_plugin.PluginError.UnknownMethod { plugin: "vegetation", method: method.clone() }
         }
         let args = parse_veg_world_args(args_json)?
-        let stage = build_veg_stage(terrain, at)
-        let out = state.vegetation.execute_query_with_services<O>(method, args, at.tick, stage, others) catch {
+        let weather = veg_weather(at.weather.current())
+        let out = state.vegetation.execute_query_world<O>(method, args, at.tick, terrain, at.water_y, weather, others) catch {
             VegError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
         }
         jencode_canonical(out)

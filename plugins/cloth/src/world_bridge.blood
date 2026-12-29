@@ -205,6 +205,58 @@ pub fn ClothPhysicsWorld.apply(mut w: ClothPhysicsWorld, id: str, action: BodyAc
     true
 }
 
+/// Queries a real borrowed `world.Physics` directly (zero `clone_physics()` per tick!) so EVERY
+/// shape (Sphere, Box, Capsule, Convex, Compound, Mesh) participates in cloth scene contacts.
+@deterministic
+pub fn world_physics_query_sphere(
+    wp: world.Physics,
+    ignore_id: str,
+    layer: u32,
+    mask: u32,
+    center: pe_math.Vec3,
+    disp: pe_math.Vec3,
+    radius: f32,
+    sweep: bool,
+) -> Option<SceneHit> {
+    let void_t = world.Terrain.flat(0.0f32)
+    void_t.form = .Void
+    let filter = world.QueryFilter {
+        layer: if layer == 0u32 { 0xffff_ffffu32 } else { layer }
+        mask: if layer == 0u32 { 0xffff_ffffu32 } else { mask }
+        ignore: if ignore_id.is_empty() { .None } else { .Some(ignore_id.clone()) }
+        sensors: false
+        terrain: false
+        limit: 4u64
+    }
+    let q = if sweep {
+        world.PhysicsQuery.Sweep {
+            shape: world.Shape.Sphere { radius }
+            translation: center.to_array()
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            displacement: disp.to_array()
+            filter: move filter
+        }
+    } else {
+        world.PhysicsQuery.Overlap {
+            shape: world.Shape.Sphere { radius }
+            translation: center.to_array()
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            filter: move filter
+        }
+    }
+    if wp.query(void_t, q) is .Ok(hits) {
+        if !hits.is_empty() {
+            let h = hits[0u64]
+            return .Some(SceneHit {
+                normal: h.normal
+                penetration: h.penetration
+                fraction: h.fraction
+            })
+        }
+    }
+    .None
+}
+
 /// Overlap/sweep query against all non-ignored enabled non-sensor rigid bodies in `w`.
 /// Delegates to real `world.Physics.query` when `w.world_physics` is present so EVERY physics
 /// shape (Sphere, Box, Capsule, Convex, Compound, Mesh) participates in scene contacts!
@@ -220,43 +272,7 @@ pub fn ClothPhysicsWorld.query_sphere(
     sweep: bool,
 ) -> Option<SceneHit> {
     if w.world_physics is .Some(wp) {
-        let void_t = world.Terrain.flat(0.0f32)
-        void_t.form = .Void
-        let filter = world.QueryFilter {
-            layer: if layer == 0u32 { 0xffff_ffffu32 } else { layer }
-            mask: if layer == 0u32 { 0xffff_ffffu32 } else { mask }
-            ignore: if ignore_id.is_empty() { .None } else { .Some(ignore_id.clone()) }
-            sensors: false
-            terrain: false
-            limit: 4u64
-        }
-        let q = if sweep {
-            world.PhysicsQuery.Sweep {
-                shape: world.Shape.Sphere { radius }
-                translation: center.to_array()
-                rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
-                displacement: disp.to_array()
-                filter: move filter
-            }
-        } else {
-            world.PhysicsQuery.Overlap {
-                shape: world.Shape.Sphere { radius }
-                translation: center.to_array()
-                rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
-                filter: move filter
-            }
-        }
-        if wp.query(void_t, q) is .Ok(hits) {
-            if !hits.is_empty() {
-                let h = hits[0u64]
-                return .Some(SceneHit {
-                    normal: h.normal
-                    penetration: h.penetration
-                    fraction: h.fraction
-                })
-            }
-        }
-        return .None
+        return world_physics_query_sphere(wp, ignore_id, layer, mask, center, disp, radius, sweep)
     }
     let best: Option<SceneHit> = .None
     for idx in 0u64..w.bodies.len() {
@@ -330,6 +346,8 @@ pub enum TerrainForm {
     Void
     Flat { elevation: f32 }
     Slope { elevation: f32, slope_x: f32, slope_z: f32 }
+    /// Cave / roof sheet where cloth hanging below `height` contacts it as a ceiling (`below: true`).
+    Ceiling { height: f32 }
 }
 
 @derive(Copy, Eq, Show)
@@ -345,11 +363,15 @@ pub fn ClothTerrain.flat(elevation: f32) -> ClothTerrain {
     ClothTerrain { form: .Flat { elevation } }
 }
 
+pub fn ClothTerrain.ceiling(height: f32) -> ClothTerrain {
+    ClothTerrain { form: .Ceiling { height } }
+}
+
 @deterministic @inline
 pub fn ClothTerrain.has_ground(t: ClothTerrain) -> bool {
     match t.form {
         .Void => false
-        .Flat { .. } | .Slope { .. } => true
+        .Flat { .. } | .Slope { .. } | .Ceiling { .. } => true
     }
 }
 
@@ -359,23 +381,51 @@ pub fn ClothTerrain.ground(t: ClothTerrain, x: f32, z: f32) -> Option<f32> {
         .Void => .None
         .Flat { elevation } => .Some(elevation)
         .Slope { elevation, slope_x, slope_z } => .Some(elevation + slope_x * x + slope_z * z)
+        .Ceiling { height } => .Some(height)
     }
 }
 
 @deterministic
 pub fn ClothTerrain.normal(t: ClothTerrain, _x: f32, _z: f32) -> pe_math.Vec3 {
     match t.form {
-        .Void | .Flat { .. } => pe_math.Vec3.unit_y()
+        .Void | .Flat { .. } | .Ceiling { .. } => pe_math.Vec3.unit_y()
         .Slope { slope_x, slope_z, .. } => vec_unit(pe_math.Vec3.new(-slope_x, 1.0f32, -slope_z))
     }
 }
 
-/// Exact match to `world::Terrain::sheet(from, to)` returning `(height, below)`.
+/// Exact match to `world::Terrain::sheet(from, to)` returning `(height, below)` (supports ceiling/cave contact).
 @deterministic
 pub fn ClothTerrain.sheet(t: ClothTerrain, _from: pe_math.Vec3, to: pe_math.Vec3) -> Option<(f32, bool)> {
+    match t.form {
+        .Void => .None
+        .Flat { elevation } => .Some((elevation, false))
+        .Slope { elevation, slope_x, slope_z } => .Some((elevation + slope_x * to.x + slope_z * to.z, false))
+        .Ceiling { height } => .Some((height, true))
+    }
+}
+
+/// Exact match to Rust `world::Terrain::sheet(from, to)` returning `(height, below)` without cloning `world.Terrain`.
+@deterministic
+pub fn world_terrain_sheet(t: world.Terrain, _from: pe_math.Vec3, to: pe_math.Vec3) -> Option<(f32, bool)> {
+    if t.form is .Void || t.hole(to.x, to.z) { return .None }
     match t.ground(to.x, to.z) {
         .Some(h) => .Some((h, false))
         .None => .None
+    }
+}
+
+/// Exact match to Rust `contact.rs::GroundSample::sample(terrain, from, to)` on a borrowed `world.Terrain`.
+@deterministic
+pub fn world_terrain_sample_ground(t: world.Terrain, from: pe_math.Vec3, to: pe_math.Vec3) -> GroundSample {
+    let .Some((height, below)) = world_terrain_sheet(t, from, to) else {
+        return GroundSample.default()
+    }
+    let n = t.normal(to.x, to.z)
+    GroundSample {
+        has_ground: true
+        below
+        height
+        normal: if below { n.neg() } else { n }
     }
 }
 
@@ -415,6 +465,7 @@ pub fn AtmoVolume.sample(v: AtmoVolume, point: pe_math.Vec3, _seconds: f32, _win
 pub struct ClothStage {
     pub weather: StageWeather
     pub volumes: Vec<AtmoVolume>
+    pub world_volumes: Vec<world.AirVolume> = Vec.new<world.AirVolume>()
     pub terrain: ClothTerrain
     pub world_terrain: Option<world.Terrain>
 }
@@ -423,6 +474,7 @@ pub fn ClothStage.default() -> ClothStage {
     ClothStage {
         weather: StageWeather.default()
         volumes: Vec.new<AtmoVolume>()
+        world_volumes: Vec.new<world.AirVolume>()
         terrain: ClothTerrain.void_land()
         world_terrain: .None
     }
@@ -439,11 +491,7 @@ pub fn ClothStage.has_ground(s: ClothStage) -> bool {
 @deterministic
 pub fn ClothStage.sample_ground(s: ClothStage, from: pe_math.Vec3, to: pe_math.Vec3) -> GroundSample {
     if s.world_terrain is .Some(t) {
-        if t.form is .Void { return GroundSample.default() }
-        if t.hole(to.x, to.z) { return GroundSample.default() }
-        let .Some(h) = t.ground(to.x, to.z) else { return GroundSample.default() }
-        let n = t.normal(to.x, to.z)
-        return GroundSample { has_ground: true, below: false, height: h, normal: n }
+        return world_terrain_sample_ground(t, from, to)
     }
     GroundSample.sample(s.terrain, from, to)
 }
