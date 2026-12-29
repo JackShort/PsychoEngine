@@ -106,3 +106,144 @@ priv fn profile_pass(h: u64, bytes: [u8], mut counts: PassCounts) needs { WgpuRa
     let _ = WgpuRaw.dawn_profile(h, part, flags, group, stage, if sample { 1u32 } else { 0u32 },
         bytes[0u64..std.num.min<u64>(255u64, bytes.len())])
 }
+
+pub const STAGE_INTERVAL_FLAG_WHOLE: u32      = 1u32
+pub const STAGE_INTERVAL_FLAG_SERIALIZED: u32 = 2u32
+priv const STAGE_INTERVAL_HEADER_BYTES: u64   = 32u64
+priv const STAGE_INTERVAL_ENTRY_BYTES: u64    = 44u64
+priv const STAGE_INTERVAL_MAX_PASSES: u64     = 144u64
+
+/// Normalized GPU timestamp interval for a single pass from `REQ_STAGE_INTERVALS` (`0xffffff05`).
+pub struct StageIntervalSample {
+    pub part: u32
+    pub flags: u32
+    pub group: u32
+    pub stage: u32
+    pub start_ns: u64
+    pub end_ns: u64
+    pub duration_ns: u64
+    pub label: str
+}
+
+/// Decoded frame of normalized GPU timestamp intervals from `REQ_STAGE_INTERVALS` (`0xffffff05`).
+pub struct StageIntervalFrame {
+    pub frame: u32
+    pub flags: u32
+    pub whole: bool
+    pub serialized: bool
+    pub frame_start_ns: u64
+    pub frame_end_ns: u64
+    pub frame_span_ns: u64
+    pub passes: Vec<StageIntervalSample>
+}
+
+/// Lightweight handle for configuring GPU profiling on an active WebGPU context.
+@derive(Copy, Eq, Show)
+pub struct Device {
+    pub ctx: u64
+}
+
+pub fn Device.from_ctx(ctx: u64) -> Device { Device { ctx } }
+
+/// Enables or disables detailed per-pass GPU timestamp collection on this device.
+pub fn Device.set_measure_gpu(d: Device, on: bool) -> bool needs { WgpuRaw } {
+    if d.ctx == 0u64 { return false }
+    WgpuRaw.context_measure_gpu(d.ctx, if on { 1u32 } else { 0u32 }) != 0u32
+}
+
+/// Enables or disables profiling-only GPU pass serialization barriers on this device.
+/// Default is `false` (zero overhead in normal gameplay); enable only during GPU profiling.
+pub fn Device.set_serialize_passes(d: Device, on: bool) -> bool needs { WgpuRaw } {
+    set_serialize_passes(d.ctx, on)
+}
+
+/// Drains all completed `REQ_STAGE_INTERVALS` (`0xffffff05`) frames from this device.
+pub fn Device.take_stage_intervals(d: Device) -> Vec<StageIntervalFrame> needs { WgpuRaw } {
+    take_stage_intervals(d.ctx)
+}
+
+/// Context-ID helper for enabling/disabling profiling-only GPU pass serialization barriers.
+pub fn set_serialize_passes(ctx: u64, on: bool) -> bool needs { WgpuRaw } {
+    if ctx == 0u64 { return false }
+    WgpuRaw.context_serialize_passes(ctx, if on { 1u32 } else { 0u32 }) != 0u32
+}
+
+priv fn prof_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn prof_u64_le(b: [u8], at: u64) -> u64 {
+    prof_u32_le(b, at).to_u64() | (prof_u32_le(b, at + 4u64).to_u64() << 32u64)
+}
+
+/// Decodes raw `REQ_STAGE_INTERVALS` (`0xffffff05`) bytes written by `ffi/wgpu/dawn/timestamps.cpp`.
+pub fn decode_stage_intervals(bytes: [u8]) -> Vec<StageIntervalFrame> {
+    let out = Vec.new<StageIntervalFrame>()
+    let at = 0u64
+    while bytes.len() - at >= STAGE_INTERVAL_HEADER_BYTES {
+        let frame = prof_u32_le(bytes, at)
+        let flags = prof_u32_le(bytes, at + 4u64)
+        let count = prof_u32_le(bytes, at + 8u64).to_u64()
+        let frame_start_ns = prof_u64_le(bytes, at + 16u64)
+        let frame_end_ns = prof_u64_le(bytes, at + 24u64)
+        at += STAGE_INTERVAL_HEADER_BYTES
+        if count > STAGE_INTERVAL_MAX_PASSES || frame_end_ns < frame_start_ns { break }
+        if count * STAGE_INTERVAL_ENTRY_BYTES > bytes.len() - at { break }
+        let passes = Vec.with_capacity<StageIntervalSample>(count)
+        for _ in 0u64..count {
+            if bytes.len() - at < STAGE_INTERVAL_ENTRY_BYTES { return out }
+            let part = prof_u32_le(bytes, at)
+            let pflags = prof_u32_le(bytes, at + 4u64)
+            let group = prof_u32_le(bytes, at + 8u64)
+            let stage = prof_u32_le(bytes, at + 12u64)
+            let start_ns = prof_u64_le(bytes, at + 16u64)
+            let end_ns = prof_u64_le(bytes, at + 24u64)
+            let duration_ns = prof_u64_le(bytes, at + 32u64)
+            let label_len = prof_u32_le(bytes, at + 40u64).to_u64()
+            at += STAGE_INTERVAL_ENTRY_BYTES
+            if label_len > 255u64 || label_len > bytes.len() - at { return out }
+            let label = std.text.from_utf8_lossy(bytes[at..at + label_len])
+            at += label_len
+            let safe_end = if end_ns >= start_ns { end_ns } else { start_ns }
+            let safe_dur = if duration_ns == safe_end - start_ns { duration_ns } else { safe_end - start_ns }
+            passes.push(StageIntervalSample {
+                part
+                flags: pflags
+                group
+                stage
+                start_ns
+                end_ns: safe_end
+                duration_ns: safe_dur
+                label: move label
+            })
+        }
+        out.push(StageIntervalFrame {
+            frame
+            flags
+            whole: (flags & STAGE_INTERVAL_FLAG_WHOLE) != 0u32
+            serialized: (flags & STAGE_INTERVAL_FLAG_SERIALIZED) != 0u32
+            frame_start_ns
+            frame_end_ns
+            frame_span_ns: frame_end_ns - frame_start_ns
+            passes: move passes
+        })
+    }
+    out
+}
+
+/// Drains and decodes completed `REQ_STAGE_INTERVALS` (`0xffffff05`) frames for `ctx`.
+pub fn take_stage_intervals(ctx: u64) -> Vec<StageIntervalFrame> needs { WgpuRaw } {
+    if ctx == 0u64 { return Vec.new<StageIntervalFrame>() }
+    let empty: [u8; 0] = []
+    let need = WgpuRaw.take_readback(ctx, REQ_STAGE_INTERVALS, mut empty)
+    if need <= 0i64 { return Vec.new<StageIntervalFrame>() }
+    let n = need.to_u64()
+    let buf = Vec.filled<u8>(n, 0u8)
+    let got = WgpuRaw.take_readback(ctx, REQ_STAGE_INTERVALS, mut buf.items.slice_mut(0u64, n))
+    if got <= 0i64 { return Vec.new<StageIntervalFrame>() }
+    let avail = std.num.min<u64>(got.to_u64(), n)
+    decode_stage_intervals(buf.items.slice(0u64, avail))
+}

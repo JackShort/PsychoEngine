@@ -759,6 +759,9 @@ PE_WGPU_EXPORT void pe_wgpu_context_destroy(Q id) {
     c->clearTable();
     c->clearShaderCache();
     c->boundary = nullptr;
+    c->serializeBarrierGroup = nullptr;
+    c->serializeBarrierPipe = nullptr;
+    c->serializeBarrierBuf = nullptr;
     c->upscaleEasuPipe = nullptr;
     c->upscaleRcasPipe = nullptr;
     c->upscalePresentPipe = nullptr;

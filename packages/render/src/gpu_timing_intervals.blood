@@ -1,0 +1,672 @@
+/// Overlapping GPU pass timestamp interval accounting: deterministic O(N log N) sweep-line
+/// attribution of inclusive, exclusive, and concurrency-weighted exclusive GPU time.
+///
+/// Decodes the native `kStageIntervals` (`0xffffff05`) companion payload emitted alongside
+/// `kFrameSamples` (`0xffffff01`) and `kStageSamples` (`0xffffff04`), ensuring overlapping
+/// async compute and render passes never sum past 100% of active GPU frame time.
+namespace pe_render
+
+pub const REQ_STAGE_INTERVALS_TAG: u32        = 0xffff_ff05u32
+pub const STAGE_INTERVAL_FLAG_WHOLE: u32      = 1u32
+pub const STAGE_INTERVAL_FLAG_SERIALIZED: u32 = 2u32
+
+priv const INTERVAL_WIRE_HEADER_BYTES: u64 = 32u64
+priv const INTERVAL_WIRE_ENTRY_BYTES: u64  = 44u64
+priv const INTERVAL_WIRE_MAX_PASSES: u64   = 144u64
+
+/// Single timestamped GPU pass interval normalized relative to the frame's opening timestamp.
+pub struct GpuStageInterval {
+    pub name: str
+    pub part: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub group: u32 = 0u32
+    pub stage: u32 = 0u32
+    pub start_ns: u64
+    pub end_ns: u64
+    pub duration_ns: u64 = 0u64
+}
+
+pub fn GpuStageInterval.new(name: str, start_ns: u64, end_ns: u64) -> GpuStageInterval {
+    let safe_end = if end_ns >= start_ns { end_ns } else { start_ns }
+    GpuStageInterval {
+        name: name.clone()
+        start_ns
+        end_ns: safe_end
+        duration_ns: safe_end - start_ns
+    }
+}
+
+/// Converts a legacy `GpuPassInterval` (`diagnostics.blood`) into a normalized `GpuStageInterval`.
+pub fn GpuStageInterval.from_pass_interval(iv: GpuPassInterval, frame_start_ns: u64) -> GpuStageInterval {
+    let rel_start = if iv.from_tick > frame_start_ns { iv.from_tick - frame_start_ns } else { 0u64 }
+    let rel_end = if iv.to_tick > frame_start_ns { iv.to_tick - frame_start_ns } else { 0u64 }
+    let safe_end = if rel_end >= rel_start { rel_end } else { rel_start }
+    let name = if iv.part < GPU_PARTS_COUNT { GPU_PASS_NAMES[iv.part].clone() } else { "pass_${iv.part}" }
+    GpuStageInterval {
+        name: move name
+        part: iv.part.to_u32()
+        start_ns: rel_start
+        end_ns: safe_end
+        duration_ns: safe_end - rel_start
+    }
+}
+
+/// Decoded frame of normalized pass intervals from `REQ_STAGE_INTERVALS_TAG` (`0xffffff05`).
+pub struct GpuFrameIntervals {
+    pub frame: u32
+    pub whole: bool = true
+    pub serialized: bool = false
+    pub frame_start_ns: u64 = 0u64
+    pub frame_end_ns: u64 = 0u64
+    pub frame_span_ns: u64 = 0u64
+    pub passes: Vec<GpuStageInterval> = []
+}
+
+/// Per-pass inclusive, exclusive, and weighted-exclusive GPU timing attribution.
+pub struct GpuPassAttribution {
+    pub name: str
+    pub part: u32
+    pub flags: u32
+    pub group: u32
+    pub stage: u32
+    pub start_ns: u64
+    pub end_ns: u64
+    pub inclusive_ns: u64
+    pub exclusive_ns: u64
+    pub weighted_exclusive_ns: u64
+    pub start_ms: f64
+    pub end_ms: f64
+    pub inclusive_ms: f64
+    pub exclusive_ms: f64
+    pub weighted_exclusive_ms: f64
+    /// Fraction of this pass's inclusive duration overlapped by at least one other pass (`[0.0, 1.0]`).
+    pub overlap_ratio: f64
+    /// Number of other passes in the frame whose interval strictly overlapped this pass.
+    pub overlapped_by: u32
+}
+
+/// Frame-wide sweep-line attribution summary across all timestamped GPU passes.
+pub struct GpuIntervalSummary {
+    pub frame: u32
+    pub whole: bool
+    pub serialized: bool
+    pub frame_start_ns: u64
+    pub frame_end_ns: u64
+    pub frame_span_ns: u64
+    pub union_active_gpu_ns: u64
+    pub sum_inclusive_ns: u64
+    pub frame_span_ms: f64
+    pub union_busy_ms: f64
+    pub sum_inclusive_ms: f64
+    pub idle_ms: f64
+    /// `sum_inclusive_ns / union_active_gpu_ns` (`1.0` when completely non-overlapping).
+    pub overlap_ratio: f64
+    pub max_concurrency: u32
+    pub overlapping_pass_count: u32
+    pub has_overlap: bool
+    pub diagnostic: str
+    pub passes: Vec<GpuPassAttribution>
+}
+
+@derive(Copy, Eq)
+priv struct SweepEvent {
+    time: u64
+    pass_idx: u64
+    /// `0` = END, `1` = START so touching intervals `[a, b]` and `[b, c]` do not overlap.
+    kind: u32
+    _pad: u32 = 0u32
+}
+
+@derive(Copy)
+priv struct RemEntry {
+    frac: f64
+    idx: u64
+}
+
+priv fn wire_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn wire_u64_le(b: [u8], at: u64) -> u64 {
+    wire_u32_le(b, at).to_u64() | (wire_u32_le(b, at + 4u64).to_u64() << 32u64)
+}
+
+/// Decodes raw `kStageIntervals` (`0xffffff05`) bytes with exact layout parity against
+/// `ffi/wgpu/dawn/timestamps.cpp` and `ffi/wgpu/profile.blood`.
+pub fn decode_stage_intervals(bytes: [u8]) -> Vec<GpuFrameIntervals> {
+    let out = Vec.new<GpuFrameIntervals>()
+    let at = 0u64
+    while bytes.len() - at >= INTERVAL_WIRE_HEADER_BYTES {
+        let frame = wire_u32_le(bytes, at)
+        let hdr_flags = wire_u32_le(bytes, at + 4u64)
+        let count = wire_u32_le(bytes, at + 8u64).to_u64()
+        let frame_start_ns = wire_u64_le(bytes, at + 16u64)
+        let frame_end_ns = wire_u64_le(bytes, at + 24u64)
+        at += INTERVAL_WIRE_HEADER_BYTES
+        if count > INTERVAL_WIRE_MAX_PASSES || frame_end_ns < frame_start_ns { break }
+        if count * INTERVAL_WIRE_ENTRY_BYTES > bytes.len() - at { break }
+        let passes = Vec.with_capacity<GpuStageInterval>(count)
+        for _ in 0u64..count {
+            if bytes.len() - at < INTERVAL_WIRE_ENTRY_BYTES { return out }
+            let part = wire_u32_le(bytes, at)
+            let pflags = wire_u32_le(bytes, at + 4u64)
+            let group = wire_u32_le(bytes, at + 8u64)
+            let stage = wire_u32_le(bytes, at + 12u64)
+            let start_ns = wire_u64_le(bytes, at + 16u64)
+            let end_ns = wire_u64_le(bytes, at + 24u64)
+            let duration_ns = wire_u64_le(bytes, at + 32u64)
+            let label_len = wire_u32_le(bytes, at + 40u64).to_u64()
+            at += INTERVAL_WIRE_ENTRY_BYTES
+            if label_len > 255u64 || label_len > bytes.len() - at { return out }
+            let name = std.text.from_utf8_lossy(bytes[at..at + label_len])
+            at += label_len
+            let safe_end = if end_ns >= start_ns { end_ns } else { start_ns }
+            let safe_dur = if duration_ns == safe_end - start_ns { duration_ns } else { safe_end - start_ns }
+            passes.push(GpuStageInterval {
+                name: move name
+                part
+                flags: pflags
+                group
+                stage
+                start_ns
+                end_ns: safe_end
+                duration_ns: safe_dur
+            })
+        }
+        out.push(GpuFrameIntervals {
+            frame
+            whole: (hdr_flags & STAGE_INTERVAL_FLAG_WHOLE) != 0u32
+            serialized: (hdr_flags & STAGE_INTERVAL_FLAG_SERIALIZED) != 0u32
+            frame_start_ns
+            frame_end_ns
+            frame_span_ns: frame_end_ns - frame_start_ns
+            passes: move passes
+        })
+    }
+    out
+}
+
+priv fn event_less_eq(a: SweepEvent, b: SweepEvent) -> bool {
+    if a.time != b.time { return a.time < b.time }
+    if a.kind != b.kind { return a.kind < b.kind }
+    a.pass_idx <= b.pass_idx
+}
+
+/// Deterministic bottom-up merge sort for `SweepEvent` in guaranteed O(N log N) time.
+priv fn sort_sweep_events(mut items: Vec<SweepEvent>) {
+    let n = items.len()
+    if n <= 1u64 { return }
+    let scratch = Vec.filled<SweepEvent>(n, SweepEvent { time: 0u64, pass_idx: 0u64, kind: 0u32 })
+    let width = 1u64
+    while width < n {
+        let left = 0u64
+        while left < n {
+            let mid = std.num.min<u64>(left + width, n)
+            let right = std.num.min<u64>(left + width * 2u64, n)
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if event_less_eq(items[i], items[j]) {
+                    scratch[k] = items[i]
+                    i += 1u64
+                } else {
+                    scratch[k] = items[j]
+                    j += 1u64
+                }
+                k += 1u64
+            }
+            while i < mid { scratch[k] = items[i]; i += 1u64; k += 1u64 }
+            while j < right { scratch[k] = items[j]; j += 1u64; k += 1u64 }
+            left = right
+        }
+        for p in 0u64..n { items[p] = scratch[p] }
+        width *= 2u64
+    }
+}
+
+/// Deterministic bottom-up merge sort for `u64` timestamps in guaranteed O(N log N) time.
+priv fn sort_u64_asc(mut items: Vec<u64>) {
+    let n = items.len()
+    if n <= 1u64 { return }
+    let scratch = Vec.filled<u64>(n, 0u64)
+    let width = 1u64
+    while width < n {
+        let left = 0u64
+        while left < n {
+            let mid = std.num.min<u64>(left + width, n)
+            let right = std.num.min<u64>(left + width * 2u64, n)
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if items[i] <= items[j] {
+                    scratch[k] = items[i]
+                    i += 1u64
+                } else {
+                    scratch[k] = items[j]
+                    j += 1u64
+                }
+                k += 1u64
+            }
+            while i < mid { scratch[k] = items[i]; i += 1u64; k += 1u64 }
+            while j < right { scratch[k] = items[j]; j += 1u64; k += 1u64 }
+            left = right
+        }
+        for p in 0u64..n { items[p] = scratch[p] }
+        width *= 2u64
+    }
+}
+
+priv fn rem_before(a: RemEntry, b: RemEntry, desc: bool) -> bool {
+    if a.frac != b.frac {
+        return if desc { a.frac > b.frac } else { a.frac < b.frac }
+    }
+    if desc { a.idx <= b.idx } else { a.idx >= b.idx }
+}
+
+/// Deterministic bottom-up merge sort for Hamilton largest-remainder apportionment in O(N log N).
+priv fn sort_rem_entries(mut items: Vec<RemEntry>, desc: bool) {
+    let n = items.len()
+    if n <= 1u64 { return }
+    let scratch = Vec.filled<RemEntry>(n, RemEntry { frac: 0.0f64, idx: 0u64 })
+    let width = 1u64
+    while width < n {
+        let left = 0u64
+        while left < n {
+            let mid = std.num.min<u64>(left + width, n)
+            let right = std.num.min<u64>(left + width * 2u64, n)
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if rem_before(items[i], items[j], desc) {
+                    scratch[k] = items[i]
+                    i += 1u64
+                } else {
+                    scratch[k] = items[j]
+                    j += 1u64
+                }
+                k += 1u64
+            }
+            while i < mid { scratch[k] = items[i]; i += 1u64; k += 1u64 }
+            while j < right { scratch[k] = items[j]; j += 1u64; k += 1u64 }
+            left = right
+        }
+        for p in 0u64..n { items[p] = scratch[p] }
+        width *= 2u64
+    }
+}
+
+/// First index in sorted `arr` where `arr[idx] >= key`.
+priv fn lower_bound_u64(arr: [u64], key: u64) -> u64 {
+    let lo = 0u64
+    let hi = arr.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if arr[mid] < key { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// First index in sorted `arr` where `arr[idx] > key` (count of elements `<= key`).
+priv fn upper_bound_u64(arr: [u64], key: u64) -> u64 {
+    let lo = 0u64
+    let hi = arr.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if arr[mid] <= key { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn fmt_fixed3(scaled_milli: u64) -> str {
+    let whole = scaled_milli / 1000u64
+    let frac = scaled_milli % 1000u64
+    let d2 = frac / 100u64
+    let d1 = (frac / 10u64) % 10u64
+    let d0 = frac % 10u64
+    "${whole}.${d2}${d1}${d0}"
+}
+
+priv fn fmt_ns_as_ms3(ns: u64) -> str {
+    let rounded_us = (ns + 500u64) / 1000u64
+    "${fmt_fixed3(rounded_us)}ms"
+}
+
+/// Computes deterministic O(N log N) sweep-line GPU pass interval attribution.
+///
+/// Guarantees:
+/// - `exclusive_ns <= weighted_exclusive_ns <= inclusive_ns` for every pass,
+/// - `sum(weighted_exclusive_ns) == union_active_gpu_ns` EXACTLY,
+/// - `union_active_gpu_ns <= frame_span_ns`,
+/// - `overlapped_by` counts all strictly overlapping sibling passes in O(N log N).
+pub fn analyze_gpu_intervals(
+    frame: u32,
+    frame_start_ns: u64,
+    frame_end_ns: u64,
+    passes: [GpuStageInterval],
+    flags: u32 = STAGE_INTERVAL_FLAG_WHOLE,
+) -> GpuIntervalSummary {
+    let whole = (flags & STAGE_INTERVAL_FLAG_WHOLE) != 0u32
+    let serialized = (flags & STAGE_INTERVAL_FLAG_SERIALIZED) != 0u32
+    let n = passes.len()
+    let inclusive_ns = Vec.filled<u64>(n, 0u64)
+    let exclusive_ns = Vec.filled<u64>(n, 0u64)
+    let weighted_ns = Vec.filled<u64>(n, 0u64)
+    let overlapped_by = Vec.filled<u32>(n, 0u32)
+    let start_coord = Vec.filled<u64>(n, 0u64)
+    let end_coord = Vec.filled<u64>(n, 0u64)
+    let valid_mask = Vec.filled<bool>(n, false)
+
+    let events = Vec.with_capacity<SweepEvent>(n * 2u64)
+    let sorted_starts = Vec.with_capacity<u64>(n)
+    let sorted_ends = Vec.with_capacity<u64>(n)
+    let sum_inclusive_ns = 0u64
+    let max_pass_end = 0u64
+
+    for i in 0u64..n {
+        let p = passes[i]
+        let s = p.start_ns
+        let e = if p.end_ns >= s { p.end_ns } else { s }
+        if e > max_pass_end { max_pass_end = e }
+        let dur = e - s
+        inclusive_ns[i] = dur
+        sum_inclusive_ns += dur
+        if dur > 0u64 {
+            valid_mask[i] = true
+            events.push(SweepEvent { time: s, pass_idx: i, kind: 1u32 })
+            events.push(SweepEvent { time: e, pass_idx: i, kind: 0u32 })
+            sorted_starts.push(s)
+            sorted_ends.push(e)
+        }
+    }
+
+    let valid_count = sorted_starts.len()
+    sort_sweep_events(mut events)
+    sort_u64_asc(mut sorted_starts)
+    sort_u64_asc(mut sorted_ends)
+
+    // Sweep sorted events in O(N), accumulating union busy time, O(1) exclusive time via
+    // active-index XOR, and a prefix sum of `dt / k` for O(1) weighted-exclusive lookup.
+    let union_active_gpu_ns = 0u64
+    let max_concurrency = 0u32
+    let active_count = 0u64
+    let active_xor = 0u64
+    let cur_int = 0u64
+    let cur_frac = 0.0f64
+    let coords = Vec.with_capacity<u64>(events.len())
+    let prefix_int = Vec.with_capacity<u64>(events.len())
+    let prefix_frac = Vec.with_capacity<f64>(events.len())
+
+    let ei = 0u64
+    while ei < events.len() {
+        let t = events[ei].time
+        if !coords.is_empty() {
+            let prev_t = coords[coords.len() - 1u64]
+            let dt = t - prev_t
+            if active_count > 0u64 && dt > 0u64 {
+                union_active_gpu_ns += dt
+                if active_count == 1u64 {
+                    exclusive_ns[active_xor] += dt
+                }
+                let q = dt / active_count
+                let r = (dt % active_count).to_f64() / active_count.to_f64()
+                cur_int += q
+                cur_frac += r
+                if cur_frac >= 1.0f64 {
+                    let whole_inc = cur_frac.to_u64()
+                    cur_int += whole_inc
+                    cur_frac -= whole_inc.to_f64()
+                }
+            }
+        }
+        let cidx = coords.len()
+        coords.push(t)
+        prefix_int.push(cur_int)
+        prefix_frac.push(cur_frac)
+
+        while ei < events.len() && events[ei].time == t {
+            let ev = events[ei]
+            if ev.kind == 0u32 {
+                active_count -= 1u64
+                active_xor = active_xor ^ ev.pass_idx
+                end_coord[ev.pass_idx] = cidx
+            } else {
+                active_count += 1u64
+                active_xor = active_xor ^ ev.pass_idx
+                start_coord[ev.pass_idx] = cidx
+            }
+            ei += 1u64
+        }
+        if active_count.to_u32() > max_concurrency {
+            max_concurrency = active_count.to_u32()
+        }
+    }
+
+    // Extract per-pass weighted exclusive times via O(1) prefix difference and close any
+    // sub-nanosecond rounding remainder via Hamilton largest-remainder apportionment.
+    let rem_entries = Vec.with_capacity<RemEntry>(valid_count)
+    let base_sum = 0u64
+    let starts_view = sorted_starts.view_of()
+    let ends_view = sorted_ends.view_of()
+    let overlapping_pass_count = 0u32
+
+    for i in 0u64..n {
+        if !valid_mask[i] { continue }
+        let s = passes[i].start_ns
+        let e = passes[i].end_ns
+        let ended_before = upper_bound_u64(ends_view, s)
+        let started_after = valid_count - lower_bound_u64(starts_view, e)
+        let non_overlap = ended_before + started_after
+        let ov = if valid_count > 1u64 + non_overlap { valid_count - 1u64 - non_overlap } else { 0u64 }
+        overlapped_by[i] = ov.to_u32()
+        if ov > 0u64 { overlapping_pass_count += 1u32 }
+
+        let sc = start_coord[i]
+        let ec = end_coord[i]
+        let di = prefix_int[ec] - prefix_int[sc]
+        let df = prefix_frac[ec] - prefix_frac[sc]
+        if df < 0.0f64 {
+            if di > 0u64 {
+                di -= 1u64
+                df += 1.0f64
+            } else {
+                df = 0.0f64
+            }
+        }
+        if di < exclusive_ns[i] { di = exclusive_ns[i]; df = 0.0f64 }
+        if di > inclusive_ns[i] { di = inclusive_ns[i]; df = 0.0f64 }
+        weighted_ns[i] = di
+        base_sum += di
+        rem_entries.push(RemEntry { frac: df, idx: i })
+    }
+
+    if base_sum < union_active_gpu_ns && !rem_entries.is_empty() {
+        let deficit = union_active_gpu_ns - base_sum
+        sort_rem_entries(mut rem_entries, true)
+        let pos = 0u64
+        let guard_steps = 0u64
+        let max_steps = rem_entries.len() * 4u64 + deficit + 1u64
+        while deficit > 0u64 && guard_steps < max_steps {
+            let idx = rem_entries[pos].idx
+            if weighted_ns[idx] < inclusive_ns[idx] {
+                weighted_ns[idx] += 1u64
+                deficit -= 1u64
+            }
+            pos += 1u64
+            if pos >= rem_entries.len() { pos = 0u64 }
+            guard_steps += 1u64
+        }
+    } else if base_sum > union_active_gpu_ns && !rem_entries.is_empty() {
+        let excess = base_sum - union_active_gpu_ns
+        sort_rem_entries(mut rem_entries, false)
+        let pos = 0u64
+        let guard_steps = 0u64
+        let max_steps = rem_entries.len() * 4u64 + excess + 1u64
+        while excess > 0u64 && guard_steps < max_steps {
+            let idx = rem_entries[pos].idx
+            if weighted_ns[idx] > exclusive_ns[idx] {
+                weighted_ns[idx] -= 1u64
+                excess -= 1u64
+            }
+            pos += 1u64
+            if pos >= rem_entries.len() { pos = 0u64 }
+            guard_steps += 1u64
+        }
+    }
+
+    let raw_span = if frame_end_ns >= frame_start_ns { frame_end_ns - frame_start_ns } else { 0u64 }
+    let frame_span_ns = if max_pass_end > raw_span { max_pass_end } else { raw_span }
+    let eff_frame_end_ns = frame_start_ns + frame_span_ns
+    let idle_ns = if frame_span_ns > union_active_gpu_ns { frame_span_ns - union_active_gpu_ns } else { 0u64 }
+    let overlap_ratio = if union_active_gpu_ns > 0u64 {
+        sum_inclusive_ns.to_f64() / union_active_gpu_ns.to_f64()
+    } else {
+        1.0f64
+    }
+    let has_overlap = sum_inclusive_ns > union_active_gpu_ns || overlapping_pass_count > 0u32
+    let diagnostic = if has_overlap {
+        let ratio_milli = if union_active_gpu_ns > 0u64 {
+            (sum_inclusive_ns * 1000u64 + union_active_gpu_ns / 2u64) / union_active_gpu_ns
+        } else {
+            1000u64
+        }
+        "async GPU overlap detected: ${overlapping_pass_count} overlapping passes (sumInclusive=${fmt_ns_as_ms3(sum_inclusive_ns)} vs unionBusy=${fmt_ns_as_ms3(union_active_gpu_ns)}, overlapRatio=${fmt_fixed3(ratio_milli)}x, maxConcurrency=${max_concurrency})"
+    } else if serialized {
+        "serialized GPU timeline: 0 overlapping passes (unionBusy=${fmt_ns_as_ms3(union_active_gpu_ns)})"
+    } else {
+        "no GPU pass overlap (unionBusy=${fmt_ns_as_ms3(union_active_gpu_ns)})"
+    }
+
+    let out_passes = Vec.with_capacity<GpuPassAttribution>(n)
+    for i in 0u64..n {
+        let p = passes[i]
+        let s = p.start_ns
+        let e = if p.end_ns >= s { p.end_ns } else { s }
+        let inc = inclusive_ns[i]
+        let exc = exclusive_ns[i]
+        let wex = weighted_ns[i]
+        let pass_ov_ratio = if inc > 0u64 {
+            (inc - exc).to_f64() / inc.to_f64()
+        } else {
+            0.0f64
+        }
+        out_passes.push(GpuPassAttribution {
+            name: p.name.clone()
+            part: p.part
+            flags: p.flags
+            group: p.group
+            stage: p.stage
+            start_ns: s
+            end_ns: e
+            inclusive_ns: inc
+            exclusive_ns: exc
+            weighted_exclusive_ns: wex
+            start_ms: s.to_f64() * 1.0e-6f64
+            end_ms: e.to_f64() * 1.0e-6f64
+            inclusive_ms: inc.to_f64() * 1.0e-6f64
+            exclusive_ms: exc.to_f64() * 1.0e-6f64
+            weighted_exclusive_ms: wex.to_f64() * 1.0e-6f64
+            overlap_ratio: pass_ov_ratio
+            overlapped_by: overlapped_by[i]
+        })
+    }
+
+    GpuIntervalSummary {
+        frame
+        whole
+        serialized
+        frame_start_ns
+        frame_end_ns: eff_frame_end_ns
+        frame_span_ns
+        union_active_gpu_ns
+        sum_inclusive_ns
+        frame_span_ms: frame_span_ns.to_f64() * 1.0e-6f64
+        union_busy_ms: union_active_gpu_ns.to_f64() * 1.0e-6f64
+        sum_inclusive_ms: sum_inclusive_ns.to_f64() * 1.0e-6f64
+        idle_ms: idle_ns.to_f64() * 1.0e-6f64
+        overlap_ratio
+        max_concurrency
+        overlapping_pass_count
+        has_overlap
+        diagnostic: move diagnostic
+        passes: move out_passes
+    }
+}
+
+/// Convenience wrapper analyzing a decoded `GpuFrameIntervals` record.
+pub fn analyze_gpu_frame_intervals(f: GpuFrameIntervals) -> GpuIntervalSummary {
+    let flags = (if f.whole { STAGE_INTERVAL_FLAG_WHOLE } else { 0u32 })
+        | (if f.serialized { STAGE_INTERVAL_FLAG_SERIALIZED } else { 0u32 })
+    analyze_gpu_intervals(f.frame, f.frame_start_ns, f.frame_end_ns, f.passes.view_of(), flags)
+}
+
+/// Convenience wrapper running deterministic O(N log N) sweep-line attribution directly on
+/// legacy `GpuPassInterval` slices (`diagnostics.blood`).
+pub fn analyze_gpu_pass_intervals(
+    frame: u32,
+    frame_start_ns: u64,
+    frame_end_ns: u64,
+    passes: [GpuPassInterval],
+) -> GpuIntervalSummary {
+    let stage_passes = Vec.with_capacity<GpuStageInterval>(passes.len())
+    for i in 0u64..passes.len() {
+        stage_passes.push(GpuStageInterval.from_pass_interval(passes[i], frame_start_ns))
+    }
+    analyze_gpu_intervals(frame, frame_start_ns, frame_end_ns, stage_passes.view_of(), STAGE_INTERVAL_FLAG_WHOLE)
+}
+
+/// Writes `GpuIntervalSummary` into an active `std.json.Writer` object value.
+pub fn write_gpu_interval_summary_json(mut w: std.json.Writer, s: GpuIntervalSummary) {
+    w.begin_object()
+    w.field_u64("frame", s.frame.to_u64())
+    w.field_bool("whole", s.whole)
+    w.field_bool("serialized", s.serialized)
+    w.field_u64("frameStartNs", s.frame_start_ns)
+    w.field_u64("frameEndNs", s.frame_end_ns)
+    w.field_f64("frameSpanMs", s.frame_span_ms)
+    w.field_u64("unionActiveGpuNs", s.union_active_gpu_ns)
+    w.field_f64("unionBusyMs", s.union_busy_ms)
+    w.field_f64("sumInclusiveMs", s.sum_inclusive_ms)
+    w.field_f64("idleMs", s.idle_ms)
+    w.field_f64("overlapRatio", s.overlap_ratio)
+    w.field_u64("maxConcurrency", s.max_concurrency.to_u64())
+    w.field_u64("overlappingPassCount", s.overlapping_pass_count.to_u64())
+    w.field_bool("hasOverlap", s.has_overlap)
+    w.field_str("diagnostic", s.diagnostic)
+    w.key("passes")
+    w.begin_array()
+    for i in 0u64..s.passes.len() {
+        let p: view GpuPassAttribution = s.passes[i]
+        w.begin_object()
+        w.field_str("name", p.name)
+        w.field_u64("part", p.part.to_u64())
+        w.field_u64("flags", p.flags.to_u64())
+        w.field_u64("group", p.group.to_u64())
+        w.field_u64("stage", p.stage.to_u64())
+        w.field_u64("startNs", p.start_ns)
+        w.field_u64("endNs", p.end_ns)
+        w.field_u64("durationNs", p.inclusive_ns)
+        w.field_f64("startMs", p.start_ms)
+        w.field_f64("endMs", p.end_ms)
+        w.field_f64("inclusiveMs", p.inclusive_ms)
+        w.field_f64("exclusiveMs", p.exclusive_ms)
+        w.field_f64("weightedExclusiveMs", p.weighted_exclusive_ms)
+        w.field_f64("overlapRatio", p.overlap_ratio)
+        w.field_u64("overlappedBy", p.overlapped_by.to_u64())
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// Renders a standalone JSON GPU timing interval attribution report.
+pub fn GpuIntervalSummary.to_json(s: GpuIntervalSummary) -> str {
+    let w = std.json.Writer.new()
+    write_gpu_interval_summary_json(mut w, s)
+    w.finish()
+}

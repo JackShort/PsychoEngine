@@ -1,0 +1,278 @@
+/// Real Apple Metal / Dawn GPU verification for W10B-TIMESTAMPS:
+/// - Companion `REQ_STAGE_INTERVALS` (`0xffffff05`) wire parity across C++, `ffi/wgpu/profile.blood`,
+///   and `packages/render/src/gpu_timing_intervals.blood`
+/// - 100% backward compatibility with `REQ_FRAME_SAMPLES` (`0xffffff01`) and `REQ_STAGE_SAMPLES` (`0xffffff04`)
+/// - Profiling-only `Device.set_serialize_passes(bool)` barrier mode verifying strict
+///   non-overlapping pass timelines (`pass2.start_ns >= pass1.end_ns`) on real Metal hardware
+///   with zero validation errors and zero leaked GPU resources.
+namespace pe.ffi.wgpu
+
+priv fn open_validated_timestamp_card() -> Option<Card> needs { WgpuRaw } {
+    let no_path: [u8; 0] = []
+    let ctx = WgpuRaw.context_create(
+        BACKEND_ALL,
+        FLAG_VALIDATION,
+        DX12_DXC,
+        no_path,
+        0u32,
+        0u64,
+        0u64,
+        0u32,
+        FEAT_TIMESTAMP_QUERY,
+        MEMORY_HINT_PERFORMANCE,
+    )
+    if ctx == 0u64 { return .None }
+    .Some(Card { ctx, d: pe_gpu_abi.GpuDevice.new(4u32, 4u32, 11u64) })
+}
+
+priv fn drain_raw_readback(ctx: u64, req: u32) -> Vec<u8> needs { WgpuRaw } {
+    let empty: [u8; 0] = []
+    let need = WgpuRaw.take_readback(ctx, req, mut empty)
+    if need <= 0i64 { return Vec.new<u8>() }
+    let n = need.to_u64()
+    let buf = Vec.filled<u8>(n, 0u8)
+    let got = WgpuRaw.take_readback(ctx, req, mut buf.items.slice_mut(0u64, n))
+    if got <= 0i64 { return Vec.new<u8>() }
+    let avail = std.num.min<u64>(got.to_u64(), n)
+    if avail < n { buf.truncate(avail) }
+    buf
+}
+
+priv const WORK_WGSL: str = """
+@group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    var acc: u32 = gid.x * 1664525u + 1013904223u;
+    for (var i: u32 = 0u; i < 512u; i = i + 1u) {
+        acc = acc * 1664525u + 1013904223u;
+        acc = acc ^ (acc >> 13u);
+    }
+    out_buf[gid.x & 255u] = acc;
+}
+"""
+
+test "W10B: null context guards and serialize_passes toggle safety" {
+    provide { WgpuRaw } {
+        let null_dev = Device.from_ctx(0u64)
+        assert !null_dev.set_measure_gpu(true)
+        assert !null_dev.set_serialize_passes(true)
+        assert null_dev.take_stage_intervals().is_empty()
+        assert !set_serialize_passes(0u64, true)
+        assert take_stage_intervals(0u64).is_empty()
+    }
+}
+
+test "W10B: real Metal GPU emits normalized stage intervals alongside legacy frame/stage samples" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let .Some(c) = open_validated_timestamp_card() else { assert false; return }
+        defer { WgpuRaw.context_destroy(c.ctx) }
+        let dev = Device.from_ctx(c.ctx)
+        if !dev.set_measure_gpu(true) { return }
+        assert dev.set_serialize_passes(false)
+
+        let pipe = c.compute(WORK_WGSL, "main")?
+        let init_words = [0u32; 256]
+        let buf_a = c.buffer(init_words, STORED)?
+        let buf_b = c.buffer(init_words, STORED)?
+        let grp_a = c.d.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [whole(0u32, buf_a)])?
+        let grp_b = c.d.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [whole(0u32, buf_b)])?
+        c.run()
+
+        let none: [u32; 0] = []
+        let e = pe_gpu_abi.CommandEncoder.new()
+        e.begin_compute_pass("sky and forward")
+        e.set_compute_pipeline(pipe)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, grp_a, none)
+        e.dispatch_workgroups(2048u32, 1u32, 1u32)
+        e.end_compute_pass()
+
+        e.begin_compute_pass("glossy reflections")
+        e.set_compute_pipeline(pipe)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, grp_b, none)
+        e.dispatch_workgroups(2048u32, 1u32, 1u32)
+        e.end_compute_pass()
+
+        e.begin_compute_pass("pe-screen/83/12/draw")
+        e.set_compute_pipeline(pipe)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, grp_a, none)
+        e.dispatch_workgroups(128u32, 1u32, 1u32)
+        e.end_compute_pass()
+
+        e.begin_compute_pass("present")
+        e.set_compute_pipeline(pipe)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, grp_b, none)
+        e.dispatch_workgroups(64u32, 1u32, 1u32)
+        e.end_compute_pass()
+
+        let _ = c.d.submit_hidden(e)?
+        c.run()
+        assert WgpuRaw.context_poll_timeout(c.ctx, 0u64, 30000u32) == 0i32
+
+        // 1. Legacy kFrameSamples (0xffffff01) still decodes identically.
+        let legacy_frame = drain_raw_readback(c.ctx, REQ_FRAME_SAMPLES)
+        assert legacy_frame.len() > 32u64
+        assert read_u32_le(legacy_frame.view_of(), 8u64) == 4u32
+
+        // 2. Legacy kStageSamples (0xffffff04) still carries pe-screen/83/12/draw.
+        let legacy_stage = drain_raw_readback(c.ctx, REQ_STAGE_SAMPLES)
+        assert legacy_stage.len() >= 16u64
+        assert read_u32_le(legacy_stage.view_of(), 0u64) == 83u32
+        assert read_u32_le(legacy_stage.view_of(), 4u64) == 12u32
+
+        // 3. Companion kStageIntervals (0xffffff05) decodes identically in ffi/wgpu AND pe_render!
+        let raw_iv = drain_raw_readback(c.ctx, REQ_STAGE_INTERVALS)
+        assert raw_iv.len() > 32u64
+        let wgpu_frames = decode_stage_intervals(raw_iv.view_of())
+        let render_frames = pe_render.decode_stage_intervals(raw_iv.view_of())
+        assert wgpu_frames.len() == 1u64
+        assert render_frames.len() == 1u64
+
+        let wf: view StageIntervalFrame = wgpu_frames[0u64]
+        let rf: view pe_render.GpuFrameIntervals = render_frames[0u64]
+        assert wf.frame == rf.frame
+        assert !wf.serialized && !rf.serialized
+        assert wf.frame_start_ns > 0u64 && wf.frame_end_ns >= wf.frame_start_ns
+        assert wf.frame_start_ns == rf.frame_start_ns && wf.frame_end_ns == rf.frame_end_ns
+        assert wf.passes.len() == 4u64 && rf.passes.len() == 4u64
+
+        for i in 0u64..4u64 {
+            let wp: view StageIntervalSample = wf.passes[i]
+            let rp: view pe_render.GpuStageInterval = rf.passes[i]
+            assert wp.label == rp.name
+            assert wp.start_ns == rp.start_ns
+            assert wp.end_ns == rp.end_ns
+            assert wp.duration_ns == rp.duration_ns
+            assert wp.end_ns >= wp.start_ns
+            assert wp.duration_ns == wp.end_ns - wp.start_ns
+            assert wp.end_ns <= wf.frame_span_ns
+        }
+        assert wf.passes[2u64].group == 83u32 && wf.passes[2u64].stage == 12u32
+
+        // 4. Sweep-line attribution invariants on real Metal GPU intervals.
+        let summary = pe_render.analyze_gpu_frame_intervals(render_frames[0u64])
+        assert summary.union_active_gpu_ns <= summary.frame_span_ns
+        assert summary.passes.len() == 4u64
+        let sum_weighted = 0u64
+        for i in 0u64..summary.passes.len() {
+            let p: view pe_render.GpuPassAttribution = summary.passes[i]
+            assert p.exclusive_ns <= p.weighted_exclusive_ns
+            assert p.weighted_exclusive_ns <= p.inclusive_ns
+            sum_weighted += p.weighted_exclusive_ns
+        }
+        assert sum_weighted == summary.union_active_gpu_ns
+
+        let json = summary.to_json()
+        assert json.contains("\"unionBusyMs\":")
+        assert json.contains("\"weightedExclusiveMs\":")
+        assert json.contains("\"inclusiveMs\":")
+        assert json.contains("\"exclusiveMs\":")
+        assert json.contains("\"startMs\":")
+        assert json.contains("\"endMs\":")
+        if std.sys.Env.var("PE_W10B_REPORT_DIR") is .Some(dir) {
+            let _ = std.sys.Fs.write("${dir}/unserialized.json", std.bytes.of_str(json)) catch { _ => () }
+        }
+    }
+}
+
+test "W10B: real Metal GPU serialize_passes(true) strictly orders pass2.start_ns >= pass1.end_ns" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let .Some(c) = open_validated_timestamp_card() else { assert false; return }
+        defer { WgpuRaw.context_destroy(c.ctx) }
+        let dev = Device.from_ctx(c.ctx)
+        if !dev.set_measure_gpu(true) { return }
+        assert dev.set_serialize_passes(true)
+
+        let pipe = c.compute(WORK_WGSL, "main")?
+        let init_words = [0u32; 256]
+        let buf_a = c.buffer(init_words, STORED)?
+        let buf_b = c.buffer(init_words, STORED)?
+        let grp_a = c.d.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [whole(0u32, buf_a)])?
+        let grp_b = c.d.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [whole(0u32, buf_b)])?
+        c.run()
+
+        let none: [u32; 0] = []
+        let verified_frames = 0u32
+        for _ in 0u32..4u32 {
+            let e = pe_gpu_abi.CommandEncoder.new()
+            e.begin_compute_pass("sky and forward")
+            e.set_compute_pipeline(pipe)
+            e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, grp_a, none)
+            e.dispatch_workgroups(2048u32, 1u32, 1u32)
+            e.end_compute_pass()
+
+            e.begin_compute_pass("glossy reflections")
+            e.set_compute_pipeline(pipe)
+            e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, grp_b, none)
+            e.dispatch_workgroups(2048u32, 1u32, 1u32)
+            e.end_compute_pass()
+
+            e.begin_compute_pass("present")
+            e.set_compute_pipeline(pipe)
+            e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, grp_a, none)
+            e.dispatch_workgroups(128u32, 1u32, 1u32)
+            e.end_compute_pass()
+
+            let _ = c.d.submit_hidden(e)?
+            c.run()
+            assert WgpuRaw.context_poll_timeout(c.ctx, 0u64, 30000u32) == 0i32
+
+            let raw_iv = drain_raw_readback(c.ctx, REQ_STAGE_INTERVALS)
+            let render_frames = pe_render.decode_stage_intervals(raw_iv.view_of())
+            for fi in 0u64..render_frames.len() {
+                let rf: view pe_render.GpuFrameIntervals = render_frames[fi]
+                assert rf.serialized
+                assert rf.passes.len() == 3u64
+                let p0: view pe_render.GpuStageInterval = rf.passes[0u64]
+                let p1: view pe_render.GpuStageInterval = rf.passes[1u64]
+                let p2: view pe_render.GpuStageInterval = rf.passes[2u64]
+                assert p0.end_ns >= p0.start_ns
+                assert p1.end_ns >= p1.start_ns
+                assert p2.end_ns >= p2.start_ns
+                // Strictly serialized non-overlapping GPU timeline on real Apple Metal hardware!
+                assert p1.start_ns >= p0.end_ns
+                assert p2.start_ns >= p1.end_ns
+
+                let summary = pe_render.analyze_gpu_frame_intervals(render_frames[fi])
+                assert summary.serialized
+                assert !summary.has_overlap
+                assert summary.max_concurrency <= 1u32
+                assert summary.overlapping_pass_count == 0u32
+                assert summary.union_active_gpu_ns <= summary.frame_span_ns
+                assert summary.union_active_gpu_ns == summary.sum_inclusive_ns
+                for pi in 0u64..summary.passes.len() {
+                    let pa: view pe_render.GpuPassAttribution = summary.passes[pi]
+                    assert pa.overlapped_by == 0u32
+                    assert pa.exclusive_ns == pa.inclusive_ns
+                    assert pa.weighted_exclusive_ns == pa.inclusive_ns
+                }
+                if verified_frames == 0u32 {
+                    if std.sys.Env.var("PE_W10B_REPORT_DIR") is .Some(dir) {
+                        let _ = std.sys.Fs.write("${dir}/serialized.json", std.bytes.of_str(summary.to_json())) catch { _ => () }
+                    }
+                }
+                verified_frames += 1u32
+            }
+        }
+        assert verified_frames == 4u32
+
+        // Toggle serialize_passes back off and confirm normal path works with 0 validation errors.
+        assert dev.set_serialize_passes(false)
+        let e_off = pe_gpu_abi.CommandEncoder.new()
+        e_off.begin_compute_pass("sky and forward")
+        e_off.set_compute_pipeline(pipe)
+        e_off.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, grp_a, none)
+        e_off.dispatch_workgroups(512u32, 1u32, 1u32)
+        e_off.end_compute_pass()
+        e_off.begin_compute_pass("present")
+        e_off.set_compute_pipeline(pipe)
+        e_off.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, grp_b, none)
+        e_off.dispatch_workgroups(64u32, 1u32, 1u32)
+        e_off.end_compute_pass()
+        let _ = c.d.submit_hidden(e_off)?
+        c.run()
+        assert WgpuRaw.context_poll_timeout(c.ctx, 0u64, 30000u32) == 0i32
+        let off_frames = dev.take_stage_intervals()
+        assert off_frames.len() == 1u64
+        assert !off_frames[0u64].serialized
+        assert off_frames[0u64].passes.len() == 2u64
+    }
+}

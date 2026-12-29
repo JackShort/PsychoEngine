@@ -1,0 +1,304 @@
+/// Unit tests for O(N log N) GPU pass timestamp interval attribution, wire decoding,
+/// and `FrameReport` JSON integration.
+namespace pe_render
+
+priv fn push_le_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn push_le_u64(mut out: Vec<u8>, v: u64) {
+    push_le_u32(mut out, (v & 0xffff_ffffu64).to_u32())
+    push_le_u32(mut out, (v >> 32u64).to_u32())
+}
+
+priv fn encode_stage_interval_frame(
+    mut out: Vec<u8>,
+    frame: u32,
+    flags: u32,
+    frame_start_ns: u64,
+    frame_end_ns: u64,
+    passes: [GpuStageInterval],
+) {
+    push_le_u32(mut out, frame)
+    push_le_u32(mut out, flags)
+    push_le_u32(mut out, passes.len().to_u32())
+    push_le_u32(mut out, 0u32)
+    push_le_u64(mut out, frame_start_ns)
+    push_le_u64(mut out, frame_end_ns)
+    for i in 0u64..passes.len() {
+        let p: view GpuStageInterval = passes[i]
+        let label_bytes = std.bytes.of_str(p.name)
+        let dur = if p.end_ns >= p.start_ns { p.end_ns - p.start_ns } else { 0u64 }
+        push_le_u32(mut out, p.part)
+        push_le_u32(mut out, p.flags)
+        push_le_u32(mut out, p.group)
+        push_le_u32(mut out, p.stage)
+        push_le_u64(mut out, p.start_ns)
+        push_le_u64(mut out, p.end_ns)
+        push_le_u64(mut out, dur)
+        push_le_u32(mut out, label_bytes.len().to_u32())
+        for b in label_bytes { out.push(b) }
+    }
+}
+
+test "W10B: overlapping forward [0..72ms] and glossy [1..72ms] exact sweep-line attribution and JSON" {
+    let ms = 1_000_000u64
+    let passes = [
+        GpuStageInterval {
+            name: "sky and forward"
+            part: 4u32
+            flags: 3u32
+            start_ns: 0u64
+            end_ns: 72u64 * ms
+            duration_ns: 72u64 * ms
+        }
+        GpuStageInterval {
+            name: "glossy reflections"
+            part: 28u32
+            flags: 0u32
+            start_ns: 1u64 * ms
+            end_ns: 72u64 * ms
+            duration_ns: 71u64 * ms
+        }
+    ]
+    let summary = analyze_gpu_intervals(42u32, 1_000_000_000u64, 1_072_000_000u64, passes, STAGE_INTERVAL_FLAG_WHOLE)
+    assert summary.frame == 42u32
+    assert summary.whole && !summary.serialized
+    assert summary.frame_span_ns == 72u64 * ms
+    assert summary.union_active_gpu_ns == 72u64 * ms
+    assert summary.sum_inclusive_ns == 143u64 * ms
+    assert summary.has_overlap
+    assert summary.max_concurrency == 2u32
+    assert summary.overlapping_pass_count == 2u32
+    assert summary.union_busy_ms == 72.0f64
+    assert summary.sum_inclusive_ms == 143.0f64
+    assert summary.idle_ms == 0.0f64
+    assert summary.overlap_ratio > 1.986f64 && summary.overlap_ratio < 1.987f64
+    assert summary.diagnostic.contains("async GPU overlap detected")
+    assert summary.diagnostic.contains("143.000ms")
+    assert summary.diagnostic.contains("72.000ms")
+
+    assert summary.passes.len() == 2u64
+    let a: view GpuPassAttribution = summary.passes[0u64]
+    let b: view GpuPassAttribution = summary.passes[1u64]
+    assert a.name == "sky and forward"
+    assert a.inclusive_ns == 72u64 * ms
+    assert a.exclusive_ns == 1u64 * ms
+    assert a.weighted_exclusive_ns == 36_500_000u64
+    assert a.overlapped_by == 1u32
+    assert a.overlap_ratio > 0.986f64 && a.overlap_ratio < 0.987f64
+
+    assert b.name == "glossy reflections"
+    assert b.inclusive_ns == 71u64 * ms
+    assert b.exclusive_ns == 0u64
+    assert b.weighted_exclusive_ns == 35_500_000u64
+    assert b.overlapped_by == 1u32
+    assert b.overlap_ratio == 1.0f64
+
+    // Exact conservation: sum(weighted_exclusive_ns) == union_active_gpu_ns
+    assert a.weighted_exclusive_ns + b.weighted_exclusive_ns == summary.union_active_gpu_ns
+    assert a.weighted_exclusive_ms + b.weighted_exclusive_ms == summary.union_busy_ms
+
+    // Verify JSON output contains all required fields cleanly.
+    let json = summary.to_json()
+    for key in [
+        "\"unionBusyMs\":72",
+        "\"startMs\":0",
+        "\"endMs\":72",
+        "\"inclusiveMs\":72",
+        "\"exclusiveMs\":1",
+        "\"weightedExclusiveMs\":36.5",
+        "\"startMs\":1",
+        "\"inclusiveMs\":71",
+        "\"exclusiveMs\":0",
+        "\"weightedExclusiveMs\":35.5",
+        "\"overlappedBy\":1",
+        "\"hasOverlap\":true",
+    ] {
+        assert json.contains(key)
+    }
+
+    // Verify FrameReport.gpu_timings integration produces valid parseable JSON.
+    let parsed = std.json.Value.parse(json) catch { _ => { assert false; return } }
+    assert parsed.get_view("unionBusyMs") is .Some(_)
+    let r = FrameReport {}
+    r.gpu_timings(move summary)
+    let report_json = r.finish(42u32, 7u32, "null", "[]")?
+    let rep_val = std.json.Value.parse(report_json) catch { _ => { assert false; return } }
+    assert rep_val.get_view("gpuTiming") is .Some(_)
+    assert report_json.contains("\"weightedExclusiveMs\":36.5")
+    assert report_json.contains("\"unionBusyMs\":72")
+}
+
+test "W10B: non-overlapping and touching intervals report zero overlap and exact idle time" {
+    let ms = 1_000_000u64
+    let passes = [
+        GpuStageInterval.new("cull", 0u64, 10u64 * ms)
+        GpuStageInterval.new("forward", 10u64 * ms, 25u64 * ms)
+        GpuStageInterval.new("present", 30u64 * ms, 40u64 * ms)
+    ]
+    let summary = analyze_gpu_intervals(9u32, 500u64 * ms, 550u64 * ms, passes, STAGE_INTERVAL_FLAG_WHOLE | STAGE_INTERVAL_FLAG_SERIALIZED)
+    assert !summary.has_overlap
+    assert summary.serialized
+    assert summary.max_concurrency == 1u32
+    assert summary.overlapping_pass_count == 0u32
+    assert summary.frame_span_ns == 50u64 * ms
+    assert summary.union_active_gpu_ns == 35u64 * ms
+    assert summary.sum_inclusive_ns == 35u64 * ms
+    assert summary.idle_ms == 15.0f64
+    assert summary.overlap_ratio == 1.0f64
+    assert summary.diagnostic.contains("serialized GPU timeline")
+    for i in 0u64..summary.passes.len() {
+        let p: view GpuPassAttribution = summary.passes[i]
+        assert p.overlapped_by == 0u32
+        assert p.overlap_ratio == 0.0f64
+        assert p.exclusive_ns == p.inclusive_ns
+        assert p.weighted_exclusive_ns == p.inclusive_ns
+    }
+}
+
+test "W10B: multi-way odd-nanosecond overlap conserves weighted_exclusive_ns == union_active_gpu_ns exactly" {
+    // 3 identical passes over [0..10ns]: 10 / 3 = 3.333... -> exact partition 4 + 3 + 3 == 10.
+    let triple = [
+        GpuStageInterval.new("a", 0u64, 10u64)
+        GpuStageInterval.new("b", 0u64, 10u64)
+        GpuStageInterval.new("c", 0u64, 10u64)
+    ]
+    let s3 = analyze_gpu_intervals(1u32, 0u64, 10u64, triple)
+    assert s3.union_active_gpu_ns == 10u64
+    assert s3.max_concurrency == 3u32
+    let sum3 = 0u64
+    for i in 0u64..3u64 {
+        let p: view GpuPassAttribution = s3.passes[i]
+        assert p.exclusive_ns == 0u64
+        assert p.overlapped_by == 2u32
+        assert p.weighted_exclusive_ns >= 3u64 && p.weighted_exclusive_ns <= 4u64
+        sum3 += p.weighted_exclusive_ns
+    }
+    assert sum3 == 10u64
+
+    // Mixed unsorted, nested, zero-duration, and 5-way overlapping intervals.
+    let mixed = [
+        GpuStageInterval.new("p0", 20u64, 57u64)
+        GpuStageInterval.new("p1", 0u64, 100u64)
+        GpuStageInterval.new("zero", 35u64, 35u64)
+        GpuStageInterval.new("p2", 10u64, 41u64)
+        GpuStageInterval.new("p3", 20u64, 41u64)
+        GpuStageInterval.new("p4", 30u64, 90u64)
+        GpuStageInterval.new("p5", 100u64, 113u64)
+    ]
+    let sm = analyze_gpu_intervals(2u32, 0u64, 120u64, mixed)
+    assert sm.union_active_gpu_ns == 113u64
+    assert sm.max_concurrency == 5u32
+    let sum_w = 0u64
+    for i in 0u64..mixed.len() {
+        let p: view GpuPassAttribution = sm.passes[i]
+        assert p.exclusive_ns <= p.weighted_exclusive_ns
+        assert p.weighted_exclusive_ns <= p.inclusive_ns
+        sum_w += p.weighted_exclusive_ns
+        // Brute-force oracle check for overlapped_by.
+        let expected_ov = 0u32
+        let si = mixed[i].start_ns
+        let ei = mixed[i].end_ns
+        if ei > si {
+            for j in 0u64..mixed.len() {
+                if i == j { continue }
+                let sj = mixed[j].start_ns
+                let ej = mixed[j].end_ns
+                if ej > sj && sj < ei && ej > si { expected_ov += 1u32 }
+            }
+        }
+        assert p.overlapped_by == expected_ov
+    }
+    assert sum_w == sm.union_active_gpu_ns
+    // Zero-duration pass has 0 attribution and 0 overlap.
+    assert sm.passes[2u64].inclusive_ns == 0u64
+    assert sm.passes[2u64].weighted_exclusive_ns == 0u64
+    assert sm.passes[2u64].overlapped_by == 0u32
+    // Disjoint touching pass [100..113] is completely exclusive.
+    assert sm.passes[6u64].exclusive_ns == 13u64
+    assert sm.passes[6u64].weighted_exclusive_ns == 13u64
+    assert sm.passes[6u64].overlapped_by == 0u32
+}
+
+test "W10B: deterministic O(N log N) sweep-line matches oracle across 128 pseudo-random intervals" {
+    let passes = Vec.with_capacity<GpuStageInterval>(128u64)
+    let seed = 0x9e37_79b9_7f4a_7c15u64
+    for i in 0u64..128u64 {
+        seed = seed ^ (seed << 13u64)
+        seed = seed ^ (seed >> 7u64)
+        seed = seed ^ (seed << 17u64)
+        let start = (seed >> 16u64) % 10000u64
+        seed = seed ^ (seed << 13u64)
+        seed = seed ^ (seed >> 7u64)
+        seed = seed ^ (seed << 17u64)
+        let dur = 1u64 + ((seed >> 16u64) % 1500u64)
+        passes.push(GpuStageInterval.new("pass_${i}", start, start + dur))
+    }
+    let summary = analyze_gpu_intervals(77u32, 0u64, 12000u64, passes.view_of())
+    assert summary.union_active_gpu_ns <= summary.frame_span_ns
+    let sum_w = 0u64
+    for i in 0u64..128u64 {
+        let p: view GpuPassAttribution = summary.passes[i]
+        assert p.exclusive_ns <= p.weighted_exclusive_ns
+        assert p.weighted_exclusive_ns <= p.inclusive_ns
+        sum_w += p.weighted_exclusive_ns
+        let ov = 0u32
+        let si = passes[i].start_ns
+        let ei = passes[i].end_ns
+        for j in 0u64..128u64 {
+            if i != j && passes[j].start_ns < ei && passes[j].end_ns > si { ov += 1u32 }
+        }
+        assert p.overlapped_by == ov
+    }
+    assert sum_w == summary.union_active_gpu_ns
+}
+
+test "W10B: kStageIntervals wire format decoder round-trips multiple frames and rejects truncated tails" {
+    let wire = Vec.new<u8>()
+    let f1 = [
+        GpuStageInterval { name: "sky and forward", part: 4u32, flags: 3u32, start_ns: 100u64, end_ns: 72_100_000u64, duration_ns: 72_099_900u64 }
+        GpuStageInterval { name: "glossy reflections", part: 28u32, flags: 0u32, start_ns: 1_100_000u64, end_ns: 72_100_000u64, duration_ns: 71_000_000u64 }
+    ]
+    let f2 = [
+        GpuStageInterval { name: "pe-screen/83/12/draw", part: 11u32, flags: 4u32, group: 83u32, stage: 12u32, start_ns: 0u64, end_ns: 500_000u64, duration_ns: 500_000u64 }
+        GpuStageInterval { name: "present", part: 9u32, flags: 3u32, start_ns: 500_000u64, end_ns: 900_000u64, duration_ns: 400_000u64 }
+    ]
+    encode_stage_interval_frame(mut wire, 10u32, STAGE_INTERVAL_FLAG_WHOLE, 5000u64, 72_105_000u64, f1)
+    encode_stage_interval_frame(mut wire, 11u32, STAGE_INTERVAL_FLAG_WHOLE | STAGE_INTERVAL_FLAG_SERIALIZED, 80_000_000u64, 80_900_000u64, f2)
+
+    let frames = decode_stage_intervals(wire.view_of())
+    assert frames.len() == 2u64
+    assert frames[0u64].frame == 10u32 && frames[0u64].whole && !frames[0u64].serialized
+    assert frames[0u64].passes.len() == 2u64
+    assert frames[0u64].passes[0u64].name == "sky and forward"
+    assert frames[0u64].passes[1u64].name == "glossy reflections"
+
+    assert frames[1u64].frame == 11u32 && frames[1u64].whole && frames[1u64].serialized
+    assert frames[1u64].passes.len() == 2u64
+    assert frames[1u64].passes[0u64].group == 83u32 && frames[1u64].passes[0u64].stage == 12u32
+
+    let s1 = analyze_gpu_frame_intervals(frames[0u64])
+    let s2 = analyze_gpu_frame_intervals(frames[1u64])
+    assert s1.has_overlap
+    assert !s2.has_overlap && s2.serialized
+
+    // Truncated tail drops only the incomplete trailing frame.
+    let truncated = decode_stage_intervals(wire.view_of()[0u64..wire.len() - 5u64])
+    assert truncated.len() == 1u64
+    assert truncated[0u64].frame == 10u32
+
+    // Legacy `GpuPassInterval` (`diagnostics.blood`) bridge also works seamlessly.
+    let legacy_ivs: [GpuPassInterval; 2] = [
+        GpuPassInterval { from_tick: 1_000_000u64, to_tick: 73_000_000u64, part: 4u64 }
+        GpuPassInterval { from_tick: 2_000_000u64, to_tick: 73_000_000u64, part: 28u64 }
+    ]
+    let legacy_sum = analyze_gpu_pass_intervals(99u32, 1_000_000u64, 73_000_000u64, legacy_ivs)
+    assert legacy_sum.union_active_gpu_ns == 72_000_000u64
+    assert legacy_sum.passes[0u64].exclusive_ns == 1_000_000u64
+    assert legacy_sum.passes[1u64].exclusive_ns == 0u64
+    assert legacy_sum.passes[0u64].weighted_exclusive_ns + legacy_sum.passes[1u64].weighted_exclusive_ns == 72_000_000u64
+}
