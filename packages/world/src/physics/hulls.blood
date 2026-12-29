@@ -194,6 +194,72 @@ fn Hull.revolved(f: Frustum) -> Hull {
     }
 }
 
+/// A flat cap can round to either side of its diagonal after an f32 resize,
+/// especially on a small part well away from the body origin. If a fourth
+/// point is now just outside its neighbour, keep all four new coordinates
+/// and try the other diagonal. Only the resize retry of a validated basis
+/// uses this. The whole result still has to pass the ordinary hull checks.
+fn scaled_cap_faces(points: [[f32; 3]], mut faces: Vec<[u16; 3]>) {
+    let centre = pe_math.DVec3.zero()
+    let extent = 0.0
+    for i in 0u64..points.len() {
+        let p = vec3_d(points[i])
+        centre = centre.add(p)
+        extent = pe_math.f64_max(extent, dvec3_max_elem(p.abs()))
+    }
+    centre = dvec3_over(centre, points.len().to_f64())
+    let radius = 0.0
+    for i in 0u64..points.len() { radius = pe_math.f64_max(radius, vec3_d(points[i]).sub(centre).length()) }
+    let slack = hull_plane_slack(radius)
+    let limit = 4.0 * F32_STEP * extent
+    if limit <= slack { return }
+    for i in 0u64..faces.len() {
+        let t = faces[i]
+        let a = vec3_d(points[t[0u64].to_u64()])
+        let ab = vec3_d(points[t[1u64].to_u64()]).sub(a)
+        let ac = vec3_d(points[t[2u64].to_u64()]).sub(a)
+        let normal = ab.cross(ac).normalize_or_zero()
+        for k in 0u64..points.len() {
+            let out = vec3_d(points[k]).sub(a).dot(normal)
+            if out <= slack || out > limit { continue }
+            // One neighbour scan per failed triangle keeps this bounded by
+            // the same quadratic cost as ordinary hull validation.
+            flip_scaled_cap(points, mut faces, i, normal, slack, limit)
+            break
+        }
+    }
+}
+
+priv fn flip_scaled_cap(
+    points: [[f32; 3]], mut faces: Vec<[u16; 3]>, i: u64, normal: pe_math.DVec3, slack: f64, limit: f64,
+) {
+    let t = faces[i]
+    for j in 0u64..faces.len() {
+        let q = faces[j]
+        for r in 0u64..3u64 {
+            let d = q[r]
+            let b = q[(r + 1u64) % 3u64]
+            let a = q[(r + 2u64) % 3u64]
+            for s in 0u64..3u64 {
+                if t[s] != a || t[(s + 1u64) % 3u64] != b { continue }
+                let c = t[(s + 2u64) % 3u64]
+                let p = vec3_d(points[d.to_u64()])
+                let gap = p.sub(vec3_d(points[t[0u64].to_u64()])).dot(normal)
+                if gap <= slack || gap > limit { continue }
+                let db = vec3_d(points[b.to_u64()]).sub(p)
+                let da = vec3_d(points[a.to_u64()]).sub(p)
+                if db.cross(da).normalize_or_zero().dot(normal) < 0.9999999 { continue }
+                // abc and bad share ab. Keep the oriented outer loop cadb.
+                faces[i] = [c, a, d]
+                faces[j] = [c, d, b]
+                return
+            }
+        }
+    }
+}
+
+priv fn hull_plane_slack(radius: f64) -> f64 { pe_math.f64_max(radius * 7.0e-7, 1.0e-10) }
+
 /// Checks that the triangles close one convex solid, and joins those in one plane to faces.
 fn Hull.new(vertices: [[f32; 3]], indices: [[u16; 3]]) -> Result<Hull, str> {
     let n = vertices.len()
@@ -214,7 +280,7 @@ fn Hull.new(vertices: [[f32; 3]], indices: [[u16; 3]]) -> Result<Hull, str> {
     let radius = 0.0
     for i in 0u64..n { radius = pe_math.f64_max(radius, points[i].sub(mean).length()) }
     // A turned square whose corners are rounded to single precision is still one face
-    let slack = pe_math.f64_max(radius * 7.0e-7, 1.0e-10)
+    let slack = hull_plane_slack(radius)
     for i in 0u64..n {
         for k in 0u64..i {
             if dvec3_dist_sq(points[k], points[i]) <= 1.0e-18 { return .Err("Convex vertex ${i} is duplicated") }
