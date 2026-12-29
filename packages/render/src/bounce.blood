@@ -18,12 +18,16 @@ pub struct Bounce {
     pub count: u32
     /// Boxes, then traced triangles
     pub rows: pe_gpu_abi.Buffer
-    /// The probes of a frame's update
+    /// Scheduled probes, then a word for each box's inside test when tracing
     list: pe_gpu_abi.Buffer
     /// The cube maps, as surfaces read them and as rays write them
     pub volumes: pe_gpu_abi.ImageView
     volume_image: pe_gpu_abi.Image
     volumes_out: pe_gpu_abi.ImageView
+    /// The tree prefix only. Plane records beyond it are never husk candidates.
+    trace_nodes: u64 = BOX_ROWS
+    classifier: Option<pe_gpu_abi.ComputePipeline> = .None
+    classifier_group: Option<pe_gpu_abi.BindGroup> = .None
     update: pe_gpu_abi.ComputePipeline
     carry: pe_gpu_abi.ComputePipeline
     carry_group: pe_gpu_abi.BindGroup
@@ -45,9 +49,11 @@ pub fn Bounce.new(mut k: Keeper, count: u32, side: u32, layers: u32, traced: [u8
     let carry_code = k.dev.create_shader_module("moved origin", WGSL_PROBE_CARRY)?
     let carry = k.dev.create_compute_pipeline(0u32, carry_code, "carry_probes", false)?
     let code = k.dev.create_shader_module("probe traversal", linked_text(WGSL_PROBES, TextOptions { lighting: true })?)?
+    let extra = if traced.len() > 0u64 { BOX_ROWS } else { 0u64 }
     Bounce {
         probes, next, count, rows, volumes, carry, moved, volume_image: image
-        list: k.buffer(.Rest, "probes to update", count.to_u64() * 4u64, kept)?
+        classifier: if extra > 0u64 { .Some(k.dev.create_compute_pipeline(0u32, code, "classify_probe_boxes", false)?) } else { .None }
+        list: k.buffer(.Rest, "probes to update", (count.to_u64() + extra) * 4u64, kept)?
         volumes_out: k.dev.create_image_view(image, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
         update: k.dev.create_compute_pipeline(0u32, code, "update_probes", false)?
         carry_group: k.dev.create_bind_group(carry.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [whole(0u32, probes), whole(1u32, next), whole(2u32, moved)])?
@@ -55,7 +61,16 @@ pub fn Bounce.new(mut k: Keeper, count: u32, side: u32, layers: u32, traced: [u8
 }
 
 /// `scene` holds what the rays are lit with: the frame, lamps and shadow maps.
-pub fn Bounce.group(b: Bounce, mut d: pe_gpu_abi.GpuDevice, scene: [pe_gpu_abi.BindGroupEntry]) -> pe_gpu_abi.BindGroup fails { pe_gpu_abi.AbiError } {
+pub fn Bounce.group(mut b: Bounce, mut d: pe_gpu_abi.GpuDevice, scene: [pe_gpu_abi.BindGroupEntry]) -> pe_gpu_abi.BindGroup fails { pe_gpu_abi.AbiError } {
+    // The frame and box buffers stay in place across changes to the lighting bindings.
+    if b.classifier_group is .None && b.classifier is .Some(classifier) {
+        for entry in scene {
+            if entry.binding == 0u32 {
+                b.classifier_group = .Some(d.create_bind_group(classifier.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [entry, whole(10u32, b.list), whole(13u32, b.rows)])?)
+                break
+            }
+        }
+    }
     let entries = [scene[i] for i in 0u64..scene.len()]
     entries.push(whole(6u32, b.probes))
     entries.push(whole(7u32, b.next))
@@ -83,6 +98,9 @@ pub fn Bounce.shift(b: Bounce, mut d: pe_gpu_abi.GpuDevice, mut e: pe_gpu_abi.Co
 
 /// Sends the rays of `probes` entries of the list and of `texels` of the reflection volumes.
 pub fn Bounce.record(b: Bounce, mut e: pe_gpu_abi.CommandEncoder, group: pe_gpu_abi.BindGroup, probes: u32, texels: u32) {
+    if probes > 0u32 && b.trace_nodes > 0u64 && b.classifier is .Some(classifier) && b.classifier_group is .Some(reads) {
+        run_over(mut e, "probe box interiors", classifier, reads, (b.trace_nodes.to_u32() + 63u32) / 64u32, 1u32)
+    }
     run_over(mut e, "multi-bounce DDGI", b.update, group, (probes * PROBE_LANES + texels + 63u32) / 64u32, 1u32)
     if probes > 0u32 { e.copy_buffer_to_buffer(b.next, 0u32, b.probes, 0u32, b.count * PROBE_BYTES.to_u32()) }
 }

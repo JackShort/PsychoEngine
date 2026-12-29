@@ -1,6 +1,6 @@
 // Stackless BVH. Interior nodes store their escape index, leaves carry material and emission.
 @group(0) @binding(7) var<storage,read_write> next_field:array<Probe>;
-@group(0) @binding(10) var<storage,read> updates:array<u32>;
+@group(0) @binding(10) var<storage,read_write> updates:array<u32>;
 @group(0) @binding(32) var local_radiance:texture_storage_2d_array<rgba16float,write>;
 // `inside` marks a ray that met the back of a closed traced surface and
 // `mesh` any traced triangle hit.
@@ -93,6 +93,25 @@ fn hollow(n:OESceneNode)->bool{
     let m=mesh_trace(.5*(n.lo.xyz+n.hi.xyz),vec3f(.829,.21,.518),.001,1e4,f.mesh.w,false);
     return m.t>=1e4||m.front;
 }
+// A coarse probe can touch hundreds of tiny pieces. The inside ray depends
+// only on the box and the frame, so run it in parallel once per candidate,
+// not in series on the one lane that grows each husk. The schedule occupies
+// the first f.trace.z words. Only the frame's probe pass reads this tail.
+@compute @workgroup_size(64) fn classify_probe_boxes(@builtin(global_invocation_id) gid:vec3u){
+    let i=gid.x;
+    if i>=f.counts.y||!mesh_enabled(MESH_PROBES){return;}
+    let a=nodes[i];
+    if a.hi.w<.999||a.reflectance.x<0.||box_ground(a)||a.reflectance.w>=0.{return;}
+    let widest=max(grid_spacing(0u).x,max(grid_spacing(1u).x,grid_spacing(2u).x));
+    if any(a.hi.xz-a.lo.xz>=vec2f(.5*widest)){return;}
+    updates[f.trace.z+i]=select(0u,1u,hollow(a));
+}
+fn box_hollow(i:u32,a:OESceneNode)->bool{
+    if !mesh_enabled(MESH_PROBES)||a.reflectance.w>=0.{return false;}
+    // Standalone probe buffers need only the schedule.
+    if arrayLength(&updates)<f.trace.z+f.counts.y{return hollow(a);}
+    return updates[f.trace.z+i]!=0u;
+}
 // The thing is smaller than half a cell with all that touches it sideways. One
 // block of a wall is no thing by itself, and past it lies the next room.
 fn husk_around(p:vec3f,step_size:f32)->Husk{
@@ -110,7 +129,7 @@ fn husk_around(p:vec3f,step_size:f32)->Husk{
             i++;
             // Leaves, the boxes of rigged models and the ground don't count.
             if a.hi.w<.999||a.reflectance.x<0.||box_ground(a)||husk_holds(h,a){continue;}
-            let small=all(a.hi.xz-a.lo.xz<vec2f(.5*step_size))&&!hollow(a);
+            let small=all(a.hi.xz-a.lo.xz<vec2f(.5*step_size))&&!box_hollow(i-1u,a);
             if first{
                 if !small||max(a.reflectance.w,-1.-a.reflectance.w)>.02{continue;}
             }else{
