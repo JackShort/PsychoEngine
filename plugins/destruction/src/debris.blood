@@ -232,22 +232,31 @@ priv fn collect_collection_debris_mut(
     atmo: WindSampleOverride,
     couple_atmosphere: bool,
 ) -> Result<u64, u32> {
-    let .Some(d_view) = rt.debris else { return .Ok(0u64) }
-    if d_view.revision == 0u32 { return .Ok(0u64) }
-    let physics = d_view.physics
-    let control = d_view.cleanup
+    let .Some(d) = std.mem.replace(mut rt.debris, .None) else { return .Ok(0u64) }
+    if d.revision == 0u32 {
+        rt.debris = .Some(move d)
+        return .Ok(0u64)
+    }
+    let physics = d.physics
+    let control = d.cleanup
     if physics[0u64] <= 0.0f32 || physics[2u64] <= 0.0f32
         || physics[3u64] < 0.0f32 || physics[3u64] > 1.0f32
         || control[0u64] < 0.0f32 || control[1u64] < 0.0f32
         || control[2u64] <= 0.0f32 || control[2u64] > 60.0f32
     {
+        rt.debris = .Some(move d)
         return .Err(RANGE)
     }
-    if policy_check(rt.fragment_policy) is .Err(c) { return .Err(c) }
+    if policy_check(rt.fragment_policy) is .Err(c) {
+        rt.debris = .Some(move d)
+        return .Err(c)
+    }
     let head = rt.history.sequence
-    if head == 0u32 { return .Ok(0u64) }
+    if head == 0u32 {
+        rt.debris = .Some(move d)
+        return .Ok(0u64)
+    }
 
-    let d = d_view.duplicate()
     let log = HistoryCursor.new(rt.id, rt.history)
     let wind = d.wind
     let wind_vector = if d.air_tick != 0u32 && d.air_tick.to_u64() + 1u64 == tick.to_u64() {
@@ -494,29 +503,31 @@ fn publish_debris_with_wind(
 ) -> Result<Vec<DebrisPacket>, u32> {
     let cap = if max_packets < MAX_DEBRIS_PACKETS { max_packets } else { MAX_DEBRIS_PACKETS }
     if cap == 0u64 { return .Ok(Vec.new<DebrisPacket>()) }
-    let active_ids = Vec.new<str>()
-    let keys = collections.keys_cloned()
-    for i in 0u64..keys.len() {
-        if collections.get_view(keys[i]) is .Some(rt) && rt.has_debris() {
-            active_ids.push(keys[i].clone())
-        }
-    }
-    let count = active_ids.len()
     let init_cap = if cap < DEFAULT_DEBRIS_PACKETS { cap } else { DEFAULT_DEBRIS_PACKETS }
     let packets = Vec.with_capacity<DebrisPacket>(init_cap)
-    for k in 0u64..count {
-        let remaining = if cap > packets.len() { cap - packets.len() } else { 0u64 }
-        if remaining == 0u64 { break }
-        let share = remaining / (count - k)
-        let allowed0 = if share < 1u64 { 1u64 } else { share }
-        let allowed = if allowed0 < remaining { allowed0 } else { remaining }
-        let id = active_ids[k].clone()
-        if collections.remove(id) is .Some(rt) {
-            let atmo = if couple_atmosphere { sample(rt.collection.rest, tick) } else { WindSampleOverride.none() }
-            let res = collect_collection_debris_mut(mut rt, tick, allowed, mut packets, atmo, couple_atmosphere)
-            let _ = collections.insert(id, move rt)
-            if res is .Err(code) { return .Err(code) }
+    if !collections.is_empty() {
+        let (ckeys, cvals) = std.mem.replace(mut collections, pe_codec.SortedMap.new<CollectionRuntime>()).into_parts()
+        let active_idxs = Vec.new<u64>()
+        for i in 0u64..cvals.len() {
+            if cvals[i].has_debris() { active_idxs.push(i) }
         }
+        let count = active_idxs.len()
+        let err_opt: Option<u32> = .None
+        for k in 0u64..count {
+            let remaining = if cap > packets.len() { cap - packets.len() } else { 0u64 }
+            if remaining == 0u64 { break }
+            let share = remaining / (count - k)
+            let allowed0 = if share < 1u64 { 1u64 } else { share }
+            let allowed = if allowed0 < remaining { allowed0 } else { remaining }
+            let ci = active_idxs[k]
+            let atmo = if couple_atmosphere { sample(cvals[ci].collection.rest, tick) } else { WindSampleOverride.none() }
+            if collect_collection_debris_mut(mut cvals[ci], tick, allowed, mut packets, atmo, couple_atmosphere) is .Err(code) {
+                err_opt = .Some(code)
+                break
+            }
+        }
+        collections = pe_codec.SortedMap.from_sorted(move ckeys, move cvals)
+        if err_opt is .Some(code) { return .Err(code) }
     }
     append_wreck_samples(wreck_sources, tick, cap, max_fragments, default_wind, sample, couple_atmosphere, mut packets)
     .Ok(move packets)
@@ -532,14 +543,13 @@ pub fn rebuild_debris_packets(
 ) -> Vec<DebrisPacket> {
     let cap = if max_packets < MAX_DEBRIS_PACKETS { max_packets } else { MAX_DEBRIS_PACKETS }
     if cap == 0u64 { return Vec.new<DebrisPacket>() }
-    let active_ids = Vec.new<str>()
-    let keys = collections.keys_cloned()
-    for i in 0u64..keys.len() {
-        if collections.get_view(keys[i]) is .Some(rt) && rt.has_debris() {
-            active_ids.push(keys[i].clone())
+    let active_idxs = Vec.new<u64>()
+    for i in 0u64..collections.len() {
+        if collections.val_at_view(i) is .Some(rt) && rt.has_debris() {
+            active_idxs.push(i)
         }
     }
-    let count = active_ids.len()
+    let count = active_idxs.len()
     let init_cap = if cap < DEFAULT_DEBRIS_PACKETS { cap } else { DEFAULT_DEBRIS_PACKETS }
     let packets = Vec.with_capacity<DebrisPacket>(init_cap)
     for k in 0u64..count {
@@ -548,7 +558,7 @@ pub fn rebuild_debris_packets(
         let share = remaining / (count - k)
         let allowed0 = if share < 1u64 { 1u64 } else { share }
         let allowed = if allowed0 < remaining { allowed0 } else { remaining }
-        let .Some(rt) = collections.get_view(active_ids[k]) else { continue }
+        let .Some(rt) = collections.val_at_view(active_idxs[k]) else { continue }
         let .Some(d) = rt.debris else { continue }
         if rt.history.sequence == 0u32 { continue }
         let log = HistoryCursor.new(rt.id, rt.history)

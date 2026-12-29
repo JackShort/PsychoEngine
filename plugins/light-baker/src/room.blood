@@ -60,35 +60,78 @@ priv fn uf_root(mut root: Vec<u32>, start: u32) -> u32 {
     i
 }
 
+@derive(Copy, Eq)
+priv struct UvCornerRec {
+    u_bits: u32
+    v_bits: u32
+    slot: u32
+}
+
 @deterministic
 priv fn cover_charts(faces: [CoverFace]) -> Vec<u32> {
-    let ids = pe_codec.SortedMap.new<u32>()
-    let root = Vec.new<u32>()
-    let first = Vec.with_capacity<u32>(faces.len())
-    for fi in 0u64..faces.len() {
+    let n_faces = faces.len()
+    if n_faces == 0u64 { return Vec.new<u32>() }
+    let n_slots = n_faces * 3u64
+    let corners = Vec.with_capacity<UvCornerRec>(n_slots)
+    for fi in 0u64..n_faces {
         let f = faces[fi]
-        let fids: [u32; 3] = [0u32; 3]
+        let base = (fi * 3u64).to_u32()
         for k in 0u64..3u64 {
-            let key = "${std.f32.to_bits(f.uv[k][0u64])}:${std.f32.to_bits(f.uv[k][1u64])}"
-            match ids.get_cloned(key) {
-                .Some(id) => { fids[k] = id }
-                .None => {
-                    let id = root.len().to_u32()
-                    root.push(id)
-                    let _ = ids.insert(move key, id)
-                    fids[k] = id
-                }
-            }
+            corners.push(UvCornerRec {
+                u_bits: std.f32.to_bits(f.uv[k][0u64])
+                v_bits: std.f32.to_bits(f.uv[k][1u64])
+                slot: base + k.to_u32()
+            })
         }
-        for k in 1u64..3u64 {
-            let a = uf_root(mut root, fids[0u64])
-            let b = uf_root(mut root, fids[k])
-            root[b.to_u64()] = a
-        }
-        first.push(fids[0u64])
     }
-    let out = Vec.with_capacity<u32>(first.len())
-    for i in 0u64..first.len() {
+    corners.sort_by(|a: UvCornerRec, b: UvCornerRec| -> Ordering {
+        if a.u_bits != b.u_bits { return a.u_bits.cmp(b.u_bits) }
+        if a.v_bits != b.v_bits { return a.v_bits.cmp(b.v_bits) }
+        a.slot.cmp(b.slot)
+    })
+    // Map each corner slot to the minimum slot sharing its exact (u, v) bits, then assign
+    // dense first-seen vertex IDs in O(V) so chart IDs match Rust's insertion order 1:1.
+    let min_slot = Vec.filled<u32>(n_slots, 0u32)
+    let is_first = Vec.filled<bool>(n_slots, false)
+    let ci: u64 = 0u64
+    while ci < n_slots {
+        let rep = corners[ci].slot
+        let ub = corners[ci].u_bits
+        let vb = corners[ci].v_bits
+        is_first[rep.to_u64()] = true
+        let cj = ci
+        while cj < n_slots && corners[cj].u_bits == ub && corners[cj].v_bits == vb {
+            min_slot[corners[cj].slot.to_u64()] = rep
+            cj += 1u64
+        }
+        ci = cj
+    }
+    let dense = Vec.filled<u32>(n_slots, 0u32)
+    let n_unique: u32 = 0u32
+    for s in 0u64..n_slots {
+        if is_first[s] {
+            dense[s] = n_unique
+            n_unique += 1u32
+        }
+    }
+    let root = Vec.with_capacity<u32>(n_unique.to_u64())
+    for i in 0u32..n_unique { root.push(i) }
+    let first = Vec.with_capacity<u32>(n_faces)
+    for fi in 0u64..n_faces {
+        let base = fi * 3u64
+        let id0 = dense[min_slot[base].to_u64()]
+        let id1 = dense[min_slot[base + 1u64].to_u64()]
+        let id2 = dense[min_slot[base + 2u64].to_u64()]
+        let a1 = uf_root(mut root, id0)
+        let b1 = uf_root(mut root, id1)
+        root[b1.to_u64()] = a1
+        let a2 = uf_root(mut root, id0)
+        let b2 = uf_root(mut root, id2)
+        root[b2.to_u64()] = a2
+        first.push(id0)
+    }
+    let out = Vec.with_capacity<u32>(n_faces)
+    for i in 0u64..n_faces {
         out.push(uf_root(mut root, first[i]) + 1u32)
     }
     out
@@ -96,7 +139,7 @@ priv fn cover_charts(faces: [CoverFace]) -> Vec<u32> {
 
 @deterministic
 priv fn pt3_key(p: pe_math.Vec3) -> [u32; 3] {
-    [std.f32.to_bits(p.x), std.f32.to_bits(p.y), std.f32.to_bits(p.z)]
+    [std.f32.to_bits(p.x + 0.0f32), std.f32.to_bits(p.y + 0.0f32), std.f32.to_bits(p.z + 0.0f32)]
 }
 
 @deterministic
@@ -106,45 +149,91 @@ priv fn pt3_lt(a: [u32; 3], b: [u32; 3]) -> bool {
     a[2u64] < b[2u64]
 }
 
-/// Discovers smooth chart-boundary seam pairs (`cover.rs::seams` 1:1).
+@deterministic
+priv fn pt3_eq(a: [u32; 3], b: [u32; 3]) -> bool {
+    a[0u64] == b[0u64] && a[1u64] == b[1u64] && a[2u64] == b[2u64]
+}
+
+@derive(Copy, Eq)
+priv struct SeamEdgeRec {
+    lo: [u32; 3]
+    hi: [u32; 3]
+    fi: u32
+    order: u32
+    k: u8
+    forward: bool
+}
+
+@derive(Copy, Eq)
+priv struct SeamPairRec {
+    first_order: u32
+    fa: u32
+    fb: u32
+    ka: u8
+    kb: u8
+    fwd_a: bool
+    fwd_b: bool
+}
+
+/// Discovers smooth chart-boundary seam pairs (`cover.rs::seams` 1:1) in O(E log E) with zero string keys.
 @deterministic
 priv fn cover_seams(faces: [CoverFace]) -> Vec<[[f32; 2]; 2]> {
-    let edges = pe_codec.SortedMap.new<Vec<(u64, u64, bool)>>()
-    let order = Vec.new<str>()
-    for fi in 0u64..faces.len() {
+    let n_faces = faces.len()
+    let recs = Vec.with_capacity<SeamEdgeRec>(n_faces * 3u64)
+    let ord: u32 = 0u32
+    for fi in 0u64..n_faces {
         let f = faces[fi]
         for k in 0u64..3u64 {
             let a = pt3_key(f.corners[k])
             let b = pt3_key(f.corners[(k + 1u64) % 3u64])
+            if pt3_eq(a, b) { continue }
             let forward = pt3_lt(a, b)
             let lo = if forward { a } else { b }
             let hi = if forward { b } else { a }
-            let ek = "${lo[0u64]},${lo[1u64]},${lo[2u64]}-${hi[0u64]},${hi[1u64]},${hi[2u64]}"
-            let existed = edges.contains(ek)
-            let list = match edges.remove(ek) {
-                .Some(v) => move v
-                .None => Vec.new<(u64, u64, bool)>()
-            }
-            list.push((fi, k, forward))
-            if !existed { order.push(ek.clone()) }
-            let _ = edges.insert(move ek, move list)
+            recs.push(SeamEdgeRec { lo, hi, fi: fi.to_u32(), order: ord, k: k.to_u8(), forward })
+            ord += 1u32
         }
     }
+    recs.sort_by(|a: SeamEdgeRec, b: SeamEdgeRec| -> Ordering {
+        if !pt3_eq(a.lo, b.lo) { return if pt3_lt(a.lo, b.lo) { .Less } else { .Greater } }
+        if !pt3_eq(a.hi, b.hi) { return if pt3_lt(a.hi, b.hi) { .Less } else { .Greater } }
+        a.order.cmp(b.order)
+    })
+    let pairs = Vec.new<SeamPairRec>()
+    let ri: u64 = 0u64
+    let rlen = recs.len()
+    while ri < rlen {
+        let r0 = recs[ri]
+        let rj = ri + 1u64
+        while rj < rlen && pt3_eq(recs[rj].lo, r0.lo) && pt3_eq(recs[rj].hi, r0.hi) {
+            rj += 1u64
+        }
+        if rj - ri == 2u64 {
+            let r1 = recs[ri + 1u64]
+            pairs.push(SeamPairRec {
+                first_order: r0.order
+                fa: r0.fi, fb: r1.fi
+                ka: r0.k, kb: r1.k
+                fwd_a: r0.forward, fwd_b: r1.forward
+            })
+        }
+        ri = rj
+    }
+    pairs.sort_by(|a: SeamPairRec, b: SeamPairRec| -> Ordering { a.first_order.cmp(b.first_order) })
     let out = Vec.new<[[f32; 2]; 2]>()
-    for oi in 0u64..order.len() {
-        let .Some(list) = edges.get_view(order[oi]) else { continue }
-        if list.len() != 2u64 { continue }
-        let a = list[0u64]
-        let b = list[1u64]
-        let fa = faces[a.0]
-        let fb = faces[b.0]
+    for pi in 0u64..pairs.len() {
+        let pr = pairs[pi]
+        let fa = faces[pr.fa.to_u64()]
+        let fb = faces[pr.fb.to_u64()]
         let na = fa.corners[1u64].sub(fa.corners[0u64]).cross(fa.corners[2u64].sub(fa.corners[0u64])).normalize_or_zero()
         let nb = fb.corners[1u64].sub(fb.corners[0u64]).cross(fb.corners[2u64].sub(fb.corners[0u64])).normalize_or_zero()
         if na.dot(nb) < COVER_SMOOTH { continue }
-        let pa0 = if a.2 { fa.uv[a.1] } else { fa.uv[(a.1 + 1u64) % 3u64] }
-        let pa1 = if a.2 { fa.uv[(a.1 + 1u64) % 3u64] } else { fa.uv[a.1] }
-        let pb0 = if b.2 { fb.uv[b.1] } else { fb.uv[(b.1 + 1u64) % 3u64] }
-        let pb1 = if b.2 { fb.uv[(b.1 + 1u64) % 3u64] } else { fb.uv[b.1] }
+        let ka = pr.ka.to_u64()
+        let kb = pr.kb.to_u64()
+        let pa0 = if pr.fwd_a { fa.uv[ka] } else { fa.uv[(ka + 1u64) % 3u64] }
+        let pa1 = if pr.fwd_a { fa.uv[(ka + 1u64) % 3u64] } else { fa.uv[ka] }
+        let pb0 = if pr.fwd_b { fb.uv[kb] } else { fb.uv[(kb + 1u64) % 3u64] }
+        let pb1 = if pr.fwd_b { fb.uv[(kb + 1u64) % 3u64] } else { fb.uv[kb] }
         if pa0[0u64] == pb0[0u64] && pa0[1u64] == pb0[1u64] && pa1[0u64] == pb1[0u64] && pa1[1u64] == pb1[1u64] {
             continue
         }

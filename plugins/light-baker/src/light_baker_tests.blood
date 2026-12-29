@@ -1332,3 +1332,130 @@ test "prepare_and_finalize_scene_bake_via_ctx_cancel_resume_and_unchanged" {
     let prep3 = test_prepare_via_host(host, mut ctx3, args)?
     assert prep3 is .Same { report_json } && report_json.contains("\"state\":\"unchanged\"")
 }
+
+test "w7_d1_gpu_three_mirrors_no_u32_overflow_and_incremental_reuse" {
+    let g = "{\"schema\":1,\"id\":\"m3\",\"name\":\"m3\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":3600,\"rules\":\"game\",\"environment\":{\"sun\":[0.4,0.7,0.6],\"sunStrength\":4,\"sky\":{\"brightness\":1,\"ambient\":1},\"clouds\":0,\"fog\":0,\"reflectionProbes\":[{\"id\":\"r0\",\"center\":[-1.2,1.5,0],\"halfExtents\":[1,1.3,1],\"capture\":[-1.2,1.5,0],\"fade\":0.1},{\"id\":\"r1\",\"center\":[0,1.5,0],\"halfExtents\":[1,1.3,1],\"capture\":[0,1.5,0],\"fade\":0.1},{\"id\":\"r2\",\"center\":[1.2,1.5,0],\"halfExtents\":[1,1.3,1],\"capture\":[1.2,1.5,0],\"fade\":0.1}]},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}"
+    let s = make_scene_json("{\"id\":\"floor\",\"name\":\"Floor\",\"components\":{\"Transform\":{\"translation\":[0,-0.1,0]},\"Visual\":{\"kind\":\"box\",\"size\":[6,0.2,6],\"color\":\"#b8b0a4\",\"roughness\":0.85}}}")
+    let ask = Ask { texels_per_meter: 2.0f32, margin: 1u32, triangles: 65_536u32, edge: 512u32 }
+    let tr = TraceOptions { samples: 8u32, bounces: 1u32, clamp: .None, seed: 7u32, smooth: 0u32, shared: false, probe_spacing: 0.0f32, reflection_edge: 16u32 }
+
+    // 1. Fresh GPU bake with 3 reflection probe volumes (`vi = 0, 1, 2` — `2 * 0x9e3779b9` previously trapped!).
+    let sc1 = parse_scene_from_texts(g, s, ask)
+    let sess1 = SceneBakeSession.start(
+        move sc1, pe_codec.SortedMap.new<str>(), "m3", .None, ask, tr, .None, 64u64 << 20u64, 1.0f32, .None,
+    )?
+    let seen_vol2 = false
+    let mirror_bakes: u64 = 0u64
+    loop {
+        match sess1.next_gpu_work(256u64) {
+            .Surface { item_count, .. } => {
+                let rows = Vec.filled<f32>(item_count.to_u64() * 28u64, 0.0f32)
+                for k in 0u64..item_count.to_u64() { rows[k * 28u64 + 19u64] = 8.0f32 }
+                let _ = sess1.absorb_gpu_work(rows.view_of())
+            }
+            .Mirror { vol_index, is_probe, item_count, .. } => {
+                assert !is_probe
+                if vol_index == 2u64 { seen_vol2 = true }
+                mirror_bakes += 1u64
+                let rows = Vec.filled<f32>(item_count.to_u64() * 8u64, 0.0f32)
+                for k in 0u64..item_count.to_u64() {
+                    rows[k * 8u64 + 4u64] = 1.0f32
+                    rows[k * 8u64 + 5u64] = 1.0f32
+                    rows[k * 8u64 + 6u64] = 1.0f32
+                    rows[k * 8u64 + 7u64] = 8.0f32
+                }
+                let _ = sess1.absorb_gpu_work(rows.view_of())
+            }
+            .StepReady { step } => {
+                if step is .AllDone { break }
+            }
+            _ => {}
+        }
+    }
+    assert seen_vol2 && mirror_bakes >= 3u64
+    let out1 = sess1.finish(false)?
+
+    // 2. Incremental GPU re-bake: ALL 3 volumes (`0, 1, 2`) must probe `old_kept.mirror` and reuse without full bake!
+    let prev_kept = Kept.read(out1.kept_bytes.view_of())?
+    let sc2 = parse_scene_from_texts(g, s, ask)
+    let sess2 = SceneBakeSession.start(
+        move sc2, pe_codec.SortedMap.new<str>(), "m3", .None, ask, tr, .Some(move prev_kept), 64u64 << 20u64, 1.0f32, .None,
+    )?
+    let probed_vols = Vec.new<u64>()
+    let full_mirror_bakes: u64 = 0u64
+    loop {
+        match sess2.next_gpu_work(256u64) {
+            .Surface { item_count, .. } => {
+                let rows = Vec.filled<f32>(item_count.to_u64() * 28u64, 0.0f32)
+                for k in 0u64..item_count.to_u64() { rows[k * 28u64 + 19u64] = 8.0f32 }
+                let _ = sess2.absorb_gpu_work(rows.view_of())
+            }
+            .Mirror { vol_index, is_probe, item_count, .. } => {
+                if is_probe {
+                    probed_vols.push(vol_index)
+                } else {
+                    full_mirror_bakes += 1u64
+                }
+                let rows = Vec.filled<f32>(item_count.to_u64() * 8u64, 0.0f32)
+                // Match the old stored RGB (`0.5 / 4 = 0.125`) over 8 probe samples (`8 * 0.125 = 1.0`).
+                for k in 0u64..item_count.to_u64() {
+                    rows[k * 8u64 + 4u64] = 1.0f32
+                    rows[k * 8u64 + 5u64] = 1.0f32
+                    rows[k * 8u64 + 6u64] = 1.0f32
+                    rows[k * 8u64 + 7u64] = 8.0f32
+                }
+                let _ = sess2.absorb_gpu_work(rows.view_of())
+            }
+            .StepReady { step } => {
+                if step is .AllDone { break }
+            }
+            _ => {}
+        }
+    }
+    assert probed_vols.len() == 3u64
+    assert probed_vols[0u64] == 0u64 && probed_vols[1u64] == 1u64 && probed_vols[2u64] == 2u64
+    assert full_mirror_bakes == 0u64
+}
+
+test "w7_d1_cover_seams_neg_zero_and_degenerate_edge_and_worst_ties" {
+    // -0.0 vs +0.0 on shared seam edge must match; degenerate zero-length edge must be skipped!
+    let neg_zero = -0.0f32
+    let f0 = CoverFace {
+        corners: [pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32), pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32), pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)]
+        uv: [[0.0f32, 0.0f32], [4.0f32, 0.0f32], [0.0f32, 4.0f32]]
+        tri_id: 0u32
+    }
+    let f1 = CoverFace {
+        corners: [pe_math.Vec3.new(1.0f32, neg_zero, neg_zero), pe_math.Vec3.new(neg_zero, neg_zero, 0.0f32), pe_math.Vec3.new(1.0f32, -1.0f32, 0.0f32)]
+        uv: [[8.0f32, 0.0f32], [12.0f32, 0.0f32], [8.0f32, 4.0f32]]
+        tri_id: 1u32
+    }
+    let degen = CoverFace {
+        corners: [pe_math.Vec3.new(2.0f32, 2.0f32, 2.0f32), pe_math.Vec3.new(2.0f32, 2.0f32, 2.0f32), pe_math.Vec3.new(3.0f32, 2.0f32, 2.0f32)]
+        uv: [[0.0f32, 8.0f32], [2.0f32, 8.0f32], [0.0f32, 10.0f32]]
+        tri_id: 2u32
+    }
+    let faces = [f0, f1, degen]
+    let cov = build_cover(faces, [16u32, 16u32])
+    assert cov.seams.len() > 0u64
+
+    // `select_cameras` tie-break matches Rust `Iterator::max_by` (LAST wins on equal `far` and `gap`).
+    let sp0 = Spot { at: [0.0f32, 1.5f32, 0.0f32], far: [5.0f32, 5.0f32, 5.0f32, 5.0f32] }
+    let sp1 = Spot { at: [3.0f32, 1.5f32, 0.0f32], far: [2.0f32, 2.0f32, 2.0f32, 2.0f32] }
+    let sp2 = Spot { at: [-3.0f32, 1.5f32, 0.0f32], far: [2.0f32, 2.0f32, 2.0f32, 2.0f32] }
+    let cams = select_cameras([sp0, sp1, sp2])
+    assert cams.len() == 3u64
+    // All 4 directions tied at 5.0 -> way == 3 (-Z: axis=2, -1.0)
+    assert cams[0u64].target[2u64] < cams[0u64].eye[2u64]
+    // sp1 and sp2 tied at gap == 9.0 -> last index (sp2 at x=-3.0) wins first!
+    assert cams[1u64].eye[0u64] == -3.0f32
+
+    // `find_worst_square` tie-break matches Rust `max_by` (last square wins when all squares equal).
+    let img_a = RgbaImage.from_pixel(16u32, 16u32, [10u8, 10u8, 10u8, 255u8])
+    let img_b = RgbaImage.from_pixel(16u32, 16u32, [20u8, 20u8, 20u8, 255u8])
+    let wd = find_worst_square(img_a, img_b)
+    assert wd.square[0u64] > 0u32 && wd.square[1u64] > 0u32
+
+    // Air probe multiplier matches Rust `air.rs::MORE = 4`.
+    assert AIR_MORE_SAMPLES == 4u32
+}

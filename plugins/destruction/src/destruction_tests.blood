@@ -1321,3 +1321,109 @@ test "destruction precompiles shared programs without packet storage" {
     assert debris_commands(dev2, pe_gpu_abi.OP_CREATE_COMPUTE_PIPELINE) == 1u32
     assert debris_commands(dev2, pe_gpu_abi.OP_WIDE_RENDER_PIPELINE) == 2u32
 }
+
+// ============================================================================
+// 14. W7-D1 Regression: `destruction.status` Entities & Normalized Config,
+//     `destruction.query` / `live_query` Schema, `ContactIndex`, & `cached_graph`
+// ============================================================================
+
+test "w7_d1_status_entities_live_query_contact_index_and_cached_graph" {
+    let ap = DestructionAuthorPlugin.new()
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r42")
+    ctx.project_backed = true
+    ctx.answer(.Record { path: "game.json" }, .Text { text: r#"{"scene":"main"}"# })
+    ctx.answer(
+        .Record { path: "scenes/main.scene.json" },
+        .Text { text: r#"{"entities":[{"id":"pillar","components":{"PluginData":{"destruction.Breakable":{"model":"pillar.broken"}}}}]}"# },
+    )
+
+    // 1. No plugin config, but entity has `destruction.Breakable` -> configured=false, active=true, entities populated.
+    let st0 = parse_json_str(pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "destruction.status", "{}")?)?
+    assert jget_bool(st0, "configured") == .Some(false)
+    assert jget_bool(st0, "active") == .Some(true)
+    assert (jget(st0, "config") ?? jbool(false)) is .Null
+    let ents0 = jget(st0, "entities") ?? jnull()
+    for ci in 0u64..COMPONENT_NAMES.len() {
+        assert jhas(ents0, COMPONENT_NAMES[ci])
+    }
+    let brk_list = jget(ents0, "Breakable") ?? jnull()
+    let .List { items: brk_items } = brk_list else { assert false; return }
+    assert brk_items.len() == 1u64 && brk_items[0u64].as_str() == .Some("pillar")
+
+    // 2. Configure minimal `{}` -> `status.config` emits all normalized Rust defaults.
+    let _ = ctx.plugin_configs.insert("destruction", "{}")
+    let st1 = parse_json_str(pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "destruction.status", "{}")?)?
+    assert jget_bool(st1, "configured") == .Some(true)
+    assert jget_bool(st1, "active") == .Some(true)
+    let cfg1 = jget(st1, "config") ?? jnull()
+    assert jget_bool(cfg1, "enabled") == .Some(true)
+    assert jget_bool(cfg1, "coupleAtmosphere") == .Some(true)
+    assert jget_bool(cfg1, "coupleOcean") == .Some(true)
+    assert jhas(cfg1, "defaultFloor") && jhas(cfg1, "defaultWind") && jhas(cfg1, "maxDebrisPackets") && jhas(cfg1, "minImpactFloor")
+
+    // 3. Clear config -> stays active=true because entity `pillar` still has `destruction.Breakable`.
+    let _ = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "destruction.clear", "{}")?
+    let st2 = parse_json_str(pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "destruction.status", "{}")?)?
+    assert jget_bool(st2, "configured") == .Some(false)
+    assert jget_bool(st2, "active") == .Some(true)
+
+    // 4. Explicit `enabled: false` disables even with entity components.
+    let _ = ctx.plugin_configs.insert("destruction", r#"{"enabled":false}"#)
+    let st3 = parse_json_str(pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "destruction.status", "{}")?)?
+    assert jget_bool(st3, "configured") == .Some(false)
+    assert jget_bool(st3, "active") == .Some(false)
+    assert (jget(st3, "config") ?? jbool(true)) is .Null
+
+    // 5. `destruction.query` validates required `run` and matches Rust dormant/active schemas (no `wrecks`).
+    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "destruction.query", "{}")).is_err()
+    let dorm = parse_json_str(query_dormant_state_json(7u32))?
+    assert (jget(dorm, "tick") ?? ju32(0u32)).as_f64() == .Some(7.0f64)
+    assert jget_bool(dorm, "active") == .Some(false)
+    assert !jhas(dorm, "nodes") && !jhas(dorm, "wrecks") && jhas(dorm, "collections") && jhas(dorm, "debrisPackets")
+
+    let sim_state = SimState { game: DestructionState.default(), shown: pe_codec.SortedMap.new<u64>() }
+    let plugin: Sim<Flood> = Sim {}
+    let at = world.PluginTick.at(5u32, 1u32, 0.0f32)
+    let live_str = world.WorldPlugin.query(
+        plugin, sim_state, "live_query", "{}", at,
+        world.Terrain.flat(0.0f32), Flood { level: .None }, world.Physics.default(), world.Poses.new(),
+    )?
+    let live = parse_json_str(live_str)?
+    assert (jget(live, "tick") ?? ju32(0u32)).as_f64() == .Some(5.0f64)
+    assert jget_bool(live, "active") == .Some(true)
+    assert jhas(live, "nodes") && !jhas(live, "wrecks") && jhas(live, "collections") && jhas(live, "debrisPackets")
+
+    // 6. `ContactIndex` O(E) hash lookup preserves exact per-body event ordering and sides.
+    let evs = Vec.new<ContactEvent>()
+    evs.push(ContactEvent { a: "bodyA", b: "bodyB", phase: .Begin, point: [0.0f32, 0.0f32, 0.0f32], normal: [0.0f32, 1.0f32, 0.0f32], impulse: 5.0f32, closing_speed: 2.0f32, penetration: 0.01f32, part_a: .None, part_b: .None, sensor: false })
+    evs.push(ContactEvent { a: "bodyC", b: "bodyA", phase: .Begin, point: [1.0f32, 0.0f32, 0.0f32], normal: [0.0f32, 1.0f32, 0.0f32], impulse: 9.0f32, closing_speed: 4.0f32, penetration: 0.01f32, part_a: .None, part_b: .None, sensor: false })
+    evs.push(ContactEvent { a: "bodyA", b: "bodyA", phase: .Begin, point: [0.0f32, 0.0f32, 0.0f32], normal: [0.0f32, 1.0f32, 0.0f32], impulse: 1.0f32, closing_speed: 0.5f32, penetration: 0.01f32, part_a: .None, part_b: .None, sensor: false })
+    let cidx = ContactIndex.new(evs.view_of())
+    let .Some(rows_a) = cidx.get_view("bodyA") else { assert false; return }
+    assert rows_a.len() == 3u64
+    assert rows_a[0u64].event_idx == 0u64 && rows_a[0u64].side == 0u8
+    assert rows_a[1u64].event_idx == 1u64 && rows_a[1u64].side == 1u8
+    assert rows_a[2u64].event_idx == 2u64 && rows_a[2u64].side == 0u8
+    let .Some(rows_b) = cidx.get_view("bodyB") else { assert false; return }
+    assert rows_b.len() == 1u64 && rows_b[0u64].event_idx == 0u64 && rows_b[0u64].side == 1u8
+    assert cidx.get_view("missing") is .None
+
+    // 7. `cached_graph` stays populated across `pre_physics` & `post_physics`, and `collect_collection_debris_mut`
+    //    restores `rt.debris` on error paths without cloning.
+    let st_asm = build_demo_destruction_state()
+    let sim = DestructionSimPlugin.new()
+    let tctx = pe_plugin.SimTickCtx { tick: 1u32, dt: 1.0f32 / 60.0f32, seed: 1u32, origin: pe_math.Vec3.zero() }
+    pe_plugin.SimPlugin.pre_physics(sim, mut st_asm, tctx)?
+    pe_plugin.SimPlugin.post_physics(sim, mut st_asm, tctx)?
+    let .Some(rt_init) = st_asm.collections.val_at_view(0u64) else { assert false; return }
+    assert rt_init.cached_graph is .Some(_)
+    let deb_bad = DebrisComponent.default()
+    deb_bad.revision = 1u32
+    deb_bad.physics = [0.0f32, 1.0f32, 1.0f32, 0.5f32] // invalid radius <= 0 => RANGE error
+    let rt_err = rt_init.duplicate()
+    rt_err.debris = .Some(move deb_bad)
+    let out_pkts = Vec.new<DebrisPacket>()
+    let err_res = collect_collection_debris_mut(mut rt_err, 1u32, 8u64, mut out_pkts, WindSampleOverride.none(), false)
+    assert err_res is .Err(_)
+    assert rt_err.debris is .Some(_)
+}

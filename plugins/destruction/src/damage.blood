@@ -118,15 +118,13 @@ pub fn CollectionRuntime.normalize(mut rt: CollectionRuntime) {
     rt.history.fit(sz)
     rt.contact_tail.fit(sz)
     rt.submerged.fit(sz.parts)
-    if rt.fragment_policy is .Some(fp) {
-        let fpc = fp.duplicate()
-        fpc.normalize()
-        rt.fragment_policy = .Some(move fpc)
+    if std.mem.replace(mut rt.fragment_policy, .None) is .Some(fp) {
+        fp.normalize()
+        rt.fragment_policy = .Some(move fp)
     }
-    if rt.debris is .Some(deb) {
-        let dc = deb.duplicate()
-        dc.fit(sz)
-        rt.debris = .Some(move dc)
+    if std.mem.replace(mut rt.debris, .None) is .Some(deb) {
+        deb.fit(sz)
+        rt.debris = .Some(move deb)
     }
     if rt.has_collection() {
         rt.cached_graph = .Some(Graph.from_components(rt.collection, rt.links, rt.dispatch))
@@ -137,6 +135,15 @@ pub fn CollectionRuntime.normalize(mut rt: CollectionRuntime) {
 
 pub fn CollectionRuntime.build_graph(rt: CollectionRuntime) -> Graph {
     Graph.from_components(rt.collection, rt.links, rt.dispatch)
+}
+
+/// Takes `rt.cached_graph` in O(1) when normalized, falling back to `build_graph()`.
+/// Callers must restore `rt.cached_graph = .Some(move g)` after use.
+pub fn CollectionRuntime.take_cached_graph(mut rt: CollectionRuntime) -> Graph {
+    match std.mem.replace(mut rt.cached_graph, .None) {
+        .Some(g) => move g
+        .None => rt.build_graph()
+    }
 }
 
 pub fn CollectionRuntime.is_small_v1(rt: CollectionRuntime) -> bool {
@@ -221,8 +228,11 @@ pub fn query_connection_json(rt_opt: Option<view CollectionRuntime>, bond_key: u
     let point_v = [0.0f32, 0.0f32, 0.0f32]
 
     if rt_opt is .Some(rt) && rt.has_collection() {
-        let g = rt.build_graph()
-        if g.bond_index(bond_key) is .Some(i) {
+        let found_idx: Option<u64> = match rt.cached_graph {
+            .Some(cg) => cg.bond_index(bond_key)
+            .None => rt.build_graph().bond_index(bond_key)
+        }
+        if found_idx is .Some(i) {
             found = true
             let f_bit = rt.links.failed.has(i)
             let g_bit = rt.links.goal.has(i)
@@ -320,10 +330,16 @@ pub fn query_select_json<Bodies: AssemblyBodies>(
     let picked = Selection.new(B)
     let code: u32 = ABSENT
     if rt_opt is .Some(rt) && rt.has_collection() {
-        let g = rt.build_graph()
-        match select_bonds(rt, g, args, physics) {
+        let (sel_res, b_cnt) = match rt.cached_graph {
+            .Some(cg) => (select_bonds(rt, cg, args, physics), cg.b)
+            .None => {
+                let g = rt.build_graph()
+                (select_bonds(rt, g, args, physics), g.b)
+            }
+        }
+        match sel_res {
             .Ok(s) => { picked = move s; code = 0u32 }
-            .Err(c) => { picked = Selection.new(g.b); code = c }
+            .Err(c) => { picked = Selection.new(b_cnt); code = c }
         }
     }
     let o = JObj.new()
@@ -958,12 +974,14 @@ pub fn damage_command<Bodies: AssemblyBodies>(
         rt.dispatch.impulse = vec
         return Reply.ok(1u32, tick)
     }
-    let g = rt.build_graph()
-    if method == "apply" {
+    let g = rt.take_cached_graph()
+    let rep = if method == "apply" {
         field_cmd(mut rt, g, args, request_id, tick, physics)
     } else {
         reconfigure_cmd(mut rt, g, tick, method, args, physics)
     }
+    rt.cached_graph = .Some(move g)
+    rep
 }
 
 // ============================================================================
@@ -977,29 +995,44 @@ pub struct ContactRef {
 }
 
 pub struct ContactIndex {
-    pub by_body: pe_codec.SortedMap<Vec<ContactRef>>
+    priv slots: std.Map<str, u64>
+    priv rows: Vec<Vec<ContactRef>>
 }
 
 pub fn ContactIndex.new(events: [ContactEvent]) -> ContactIndex {
-    let by_body = pe_codec.SortedMap.new<Vec<ContactRef>>()
+    let slots = std.Map.with_capacity<str, u64>(events.len() * 2u64)
+    let rows = Vec.with_capacity<Vec<ContactRef>>(events.len() * 2u64)
     for i in 0u64..events.len() {
         let ev = events[i]
-        let list_a = match by_body.remove(ev.a) {
-            .Some(v) => move v
-            .None => Vec.new<ContactRef>()
-        }
-        list_a.push(ContactRef { event_idx: i, side: 0u8 })
-        let _ = by_body.insert(ev.a.clone(), move list_a)
-        if ev.b != ev.a {
-            let list_b = match by_body.remove(ev.b) {
-                .Some(v) => move v
-                .None => Vec.new<ContactRef>()
+        match slots.lookup(ev.a) {
+            .Some(idx) => rows[idx].push(ContactRef { event_idx: i, side: 0u8 })
+            .None => {
+                let idx = rows.len()
+                let _ = slots.insert(ev.a.clone(), idx)
+                let list = Vec.with_capacity<ContactRef>(4u64)
+                list.push(ContactRef { event_idx: i, side: 0u8 })
+                rows.push(move list)
             }
-            list_b.push(ContactRef { event_idx: i, side: 1u8 })
-            let _ = by_body.insert(ev.b.clone(), move list_b)
+        }
+        if ev.b != ev.a {
+            match slots.lookup(ev.b) {
+                .Some(idx) => rows[idx].push(ContactRef { event_idx: i, side: 1u8 })
+                .None => {
+                    let idx = rows.len()
+                    let _ = slots.insert(ev.b.clone(), idx)
+                    let list = Vec.with_capacity<ContactRef>(4u64)
+                    list.push(ContactRef { event_idx: i, side: 1u8 })
+                    rows.push(move list)
+                }
+            }
         }
     }
-    ContactIndex { by_body: move by_body }
+    ContactIndex { slots: move slots, rows: move rows }
+}
+
+pub fn ContactIndex.get_view(c: ContactIndex, body: str) -> Option<view Vec<ContactRef>> {
+    let .Some(idx) = c.slots.lookup(body) else { return .None }
+    .Some(c.rows[idx])
 }
 
 @derive(Copy, Eq, Show)
@@ -1458,7 +1491,19 @@ pub fn dispatch_before<Bodies: AssemblyBodies>(
     nodes: pe_codec.SortedMap<NodeComponent>,
 ) -> Result<(), u32> {
     rt.normalize()
-    let g = rt.build_graph()
+    let g = rt.take_cached_graph()
+    let res = dispatch_before_with_graph(mut rt, g, tick, mut physics, nodes)
+    rt.cached_graph = .Some(move g)
+    res
+}
+
+priv fn dispatch_before_with_graph<Bodies: AssemblyBodies>(
+    mut rt: CollectionRuntime,
+    g: Graph,
+    tick: u32,
+    mut physics: Bodies,
+    nodes: pe_codec.SortedMap<NodeComponent>,
+) -> Result<(), u32> {
     let waiting = rt.dispatch.effective
     if rt.dispatch.state_tick == 0u32 {
         if g.validate(rt.links.threshold.view_of()) is .Err(c) { return .Err(c) }
@@ -1548,7 +1593,16 @@ fn assembly_after<Bodies: AssemblyBodies>(
     water: |pe_math.Vec3| -> Option<f32>, couple_ocean: bool, min_impact_floor: f32,
 ) -> Result<(), u32> {
     rt.normalize()
-    let g = rt.build_graph()
+    let g = rt.take_cached_graph()
+    let res = assembly_after_with_graph(mut rt, g, tick, physics, events, contacts, water, couple_ocean, min_impact_floor)
+    rt.cached_graph = .Some(move g)
+    res
+}
+
+priv fn assembly_after_with_graph<Bodies: AssemblyBodies>(
+    mut rt: CollectionRuntime, g: Graph, tick: u32, physics: Bodies, events: [ContactEvent], contacts: ContactIndex,
+    water: |pe_math.Vec3| -> Option<f32>, couple_ocean: bool, min_impact_floor: f32,
+) -> Result<(), u32> {
     let owners = g.owners_from_names(rt.dispatch.now.view_of())
     let log = Observations.new(tick, rt.size())
     let count: u32 = 0u32
@@ -1608,7 +1662,7 @@ fn assembly_after<Bodies: AssemblyBodies>(
             }
         }
 
-        let .Some(rows_view) = contacts.by_body.get_view(actor) else { continue }
+        let .Some(rows_view) = contacts.get_view(actor) else { continue }
         let total_for_actor = rows_view.len()
         if total_for_actor > CONTACT_PAGE { overflow += 1u32 }
         let take_n = if total_for_actor < CONTACT_PAGE { total_for_actor } else { CONTACT_PAGE }

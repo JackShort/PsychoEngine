@@ -92,17 +92,71 @@ pub fn apply_destruction_edit(
     fail pe_plugin.PluginError.InvalidCommand { reason: "unsupported destruction edit op $op" }
 }
 
-/// Inspects authored `game.pluginConfigs.destruction` and reports full engine limits.
-pub fn inspect_authored_ctx(ctx: pe_plugin.AuthorCtx) -> std.json.Value fails { pe_plugin.PluginError } {
-    let configured = ctx.plugin_configs.contains("destruction")
-    let cfg_val: std.json.Value = match ctx.plugin_configs.get_view("destruction") {
-        .Some(raw) => {
-            parse_json_str(raw) catch {
+/// Inspects authored `game.pluginConfigs.destruction`, scene entity components, and engine limits
+/// (1:1 parity with Rust `plugins/destruction/src/author.rs::inspect_authored`).
+pub fn inspect_authored_ctx(mut ctx: pe_plugin.AuthorCtx) -> std.json.Value fails { pe_plugin.PluginError } {
+    let by_comp = Vec.with_capacity<Vec<str>>(COMPONENT_NAMES.len())
+    for _ in 0u64..COMPONENT_NAMES.len() { by_comp.push(Vec.new<str>()) }
+    let any_entity_comp = false
+    if ctx.project_backed {
+        let game_txt = ctx.record("game.json")? ?? "{}"
+        let game = parse_json_str(game_txt) catch {
+            DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        let scene_id = jget_str(game, "scene") ?? "main"
+        if ctx.record("scenes/${scene_id}.scene.json")? is .Some(scene_txt) {
+            let scene = parse_json_str(scene_txt) catch {
                 DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
             }
+            if jget(scene, "entities") is .Some(.List { items }) {
+                for ei in 0u64..items.len() {
+                    let e = items[ei]
+                    let eid = jget_str(e, "id") ?? ""
+                    let comps = jget(e, "components") ?? jobj_empty()
+                    let pd = jget(comps, "PluginData") ?? jobj_empty()
+                    for ci in 0u64..COMPONENT_NAMES.len() {
+                        if jhas(pd, "destruction.${COMPONENT_NAMES[ci]}") {
+                            by_comp[ci].push(eid.clone())
+                            any_entity_comp = true
+                        }
+                    }
+                }
+            }
         }
-        .None => jnull()
     }
+
+    let configured = false
+    let active = any_entity_comp
+    let cfg_val: std.json.Value = jnull()
+    if ctx.plugin_configs.get_view("destruction") is .Some(raw) {
+        let v = parse_json_str(raw) catch {
+            DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        if v is .Bool { value: false } {
+            configured = false
+            active = false
+            cfg_val = jnull()
+        } else {
+            let cfg = DestructionConfig.from_json(v) catch {
+                DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            if !cfg.enabled {
+                configured = false
+                active = false
+                cfg_val = jnull()
+            } else {
+                configured = true
+                active = true
+                cfg_val = cfg.to_json()
+            }
+        }
+    }
+
+    let entities_obj = JObj.new()
+    for ci in 0u64..COMPONENT_NAMES.len() {
+        entities_obj.put(COMPONENT_NAMES[ci], jstr_list(by_comp[ci].view_of()))
+    }
+
     let largest = AssemblySize { parts: MAX_PARTS, bonds: MAX_BONDS }
     let sm = JObj.new()
     sm.put("parts", ju64(N))
@@ -128,20 +182,37 @@ pub fn inspect_authored_ctx(ctx: pe_plugin.AuthorCtx) -> std.json.Value fails { 
     let o = JObj.new()
     o.put("revision", jstr(ctx.revision))
     o.put("configured", jbool(configured))
-    o.put("active", jbool(configured))
+    o.put("active", jbool(active))
     o.put("config", move cfg_val)
+    o.put("entities", entities_obj.build())
     o.put("limits", lim.build())
     o.build()
 }
 
-/// Inspects live `DestructionState` (collections, nodes, debris packets, wrecks) for `destruction.query`.
-pub fn query_live_state(state: DestructionState, target_opt: Option<str>) -> std.json.Value {
+/// Dormant response for `destruction.query` when a live run does not have an active destruction plugin
+/// (1:1 parity with Rust `plugins/destruction/src/author.rs::query_live` dormant branch).
+pub fn query_dormant_state(tick: u32) -> std.json.Value {
+    let o = JObj.new()
+    o.put("tick", ju32(tick))
+    o.put("active", jbool(false))
+    o.put("collections", jobj_empty())
+    o.put("debrisPackets", ju64(0u64))
+    o.build()
+}
+
+/// Canonical JSON string of `query_dormant_state(tick)` for host live-run dispatch fallback.
+pub fn query_dormant_state_json(tick: u32) -> str {
+    jencode_canonical(query_dormant_state(tick))
+}
+
+/// Inspects active live `DestructionState` at `tick` (collections, nodes, debrisPackets)
+/// matching Rust `plugins/destruction/src/author.rs::query_live` schema 1:1.
+pub fn query_live_state_at(state: DestructionState, tick: u32, target_opt: Option<str>) -> std.json.Value {
     let cols = JObj.new()
-    let ckeys = state.collections.keys_cloned()
-    for i in 0u64..ckeys.len() {
-        let id = ckeys[i]
+    for i in 0u64..state.collections.len() {
+        let .Some(id) = state.collections.key_at(i) else { continue }
         if target_opt is .Some(flt) && flt != id { continue }
-        let .Some(rt) = state.collections.get_view(id) else { continue }
+        let .Some(rt) = state.collections.val_at_view(i) else { continue }
         let co = JObj.new()
         co.put("revision", ju32(rt.collection.revision))
         co.put("parts", ju32(rt.collection.count))
@@ -159,16 +230,23 @@ pub fn query_live_state(state: DestructionState, target_opt: Option<str>) -> std
         let dalloc = match rt.debris { .Some(d) => d.allocated, .None => 0u32 }
         co.put("debrisSources", ju32(dsrc))
         co.put("debrisAllocated", ju32(dalloc))
-        cols.put(id, co.build())
+        cols.put(id.to_owned(), co.build())
     }
     let o = JObj.new()
-    o.put("tick", ju32(state.tick))
-    o.put("active", jbool(!state.is_dormant()))
+    o.put("tick", ju32(tick))
+    o.put("active", jbool(true))
     o.put("collections", cols.build())
     o.put("nodes", ju64(state.nodes.len()))
-    o.put("wrecks", ju64(state.models.defs.len()))
     o.put("debrisPackets", ju64(state.debris_packets.len()))
     o.build()
+}
+
+/// Inspects `DestructionState` at `state.tick`, returning the dormant schema if `state.is_dormant()`.
+pub fn query_live_state(state: DestructionState, target_opt: Option<str>) -> std.json.Value {
+    if state.is_dormant() {
+        return query_dormant_state(state.tick)
+    }
+    query_live_state_at(state, state.tick, target_opt)
 }
 
 pub impl pe_plugin.AuthorPlugin for DestructionAuthorPlugin {
@@ -226,8 +304,8 @@ pub impl pe_plugin.AuthorPlugin for DestructionAuthorPlugin {
             "op cleared:boolean",
             "Remove game.pluginConfigs.destruction so scenes without destruction entities stay dormant with zero GPU cost.")?
         reg_cmd(mut reg, "destruction.status", .Some(.Read), .Read, "revision?",
-            "revision configured:boolean active:boolean limits:object",
-            "Inspect authored game.pluginConfigs.destruction and engine limits.")?
+            "revision configured:boolean active:boolean config?:object entities:object limits:object",
+            "Inspect authored game.pluginConfigs.destruction, entity components, and engine limits.")?
         reg_cmd(mut reg, "destruction.query", .Some(.Execute), .Read, "run target?",
             "tick:integer active:boolean collections:object debrisPackets:integer",
             "Inspect live destruction simulation state (topologies, support masks, bonds, and debris counters).")?
@@ -280,26 +358,34 @@ pub impl pe_plugin.AuthorPlugin for DestructionAuthorPlugin {
         }
         if cmd == "destruction.status" {
             ctx.require_grant(.Read, cmd)?
-            return jencode_canonical(inspect_authored_ctx(ctx)?)
+            return jencode_canonical(inspect_authored_ctx(mut ctx)?)
         }
         if cmd == "destruction.query" {
             ctx.require_grant(.Execute, cmd)?
-            let st = match ctx.plugin_configs.get_view("destruction") {
-                .Some(raw) => {
-                    let v = parse_json_str(raw) catch {
-                        DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
-                    }
+            let .Some(run_id) = jget_str(args, "run") else {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "destruction.query requires run: string" }
+            }
+            if run_id.is_empty() {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "destruction.query requires non-empty run" }
+            }
+            let tgt = jget_str(args, "target")
+            if ctx.plugin_configs.get_view("destruction") is .Some(raw) {
+                let v = parse_json_str(raw) catch {
+                    DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                if !(v is .Bool { value: false }) {
                     let cfg = DestructionConfig.from_json(v) catch {
                         DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
                     }
-                    DestructionState.from_config(cfg) catch {
-                        DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                    if cfg.enabled {
+                        let st = DestructionState.from_config(cfg) catch {
+                            DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                        }
+                        return jencode_canonical(query_live_state_at(st, st.tick, tgt))
                     }
                 }
-                .None => DestructionState.default()
             }
-            let tgt = jget_str(args, "target")
-            return jencode_canonical(query_live_state(st, tgt))
+            return query_dormant_state_json(0u32)
         }
         // Strip "destruction." prefix for the 12 cooker commands
         let prefix = "destruction."

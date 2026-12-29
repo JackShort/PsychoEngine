@@ -558,35 +558,35 @@ pub fn tiles_changed(found: [AgainFound], size: [u32; 2]) -> Vec<bool> {
     sides.push(whole)
     let first_side = if 12u32 < whole { 12u32 } else { whole }
 
+    let entries = Vec.with_capacity<(u64, u64)>(found.len())
     for si in 0u64..sides.len() {
         let side = sides[si]
-        let gx_n = (size[0u64] / side) + 1u32
-        let gy_n = (size[1u64] / side) + 1u32
-        let buckets = pe_codec.SortedMap.new<Vec<u64>>()
+        entries.clear()
         for fi in 0u64..found.len() {
             let f = found[fi]
             if out[again_tile_idx(f.at, size)] { continue }
             let bx = f.at[0u64] / side
             let by = f.at[1u64] / side
-            let bk = "${bx}:${by}"
-            let list = match buckets.remove(bk) {
-                .Some(v) => move v
-                .None => Vec.new<u64>()
-            }
-            list.push(fi)
-            let _ = buckets.insert(move bk, move list)
+            let bkey = (bx.to_u64() << 32u64) | by.to_u64()
+            entries.push((bkey, fi))
         }
-        let _ = gx_n; let _ = gy_n
-        for bi in 0u64..buckets.len() {
-            let .Some(s) = buckets.val_at_view(bi) else { continue }
-            let sn = s.len()
-            if sn == 0u64 { continue }
+        entries.sort_by(|a: (u64, u64), b: (u64, u64)| -> Ordering {
+            if a.0 != b.0 { return a.0.cmp(b.0) }
+            a.1.cmp(b.1)
+        })
+        let bi: u64 = 0u64
+        let elen = entries.len()
+        while bi < elen {
+            let bk = entries[bi].0
+            let bj = bi + 1u64
+            while bj < elen && entries[bj].0 == bk { bj += 1u64 }
+            let sn = bj - bi
             let nf = sn.to_f32()
             let was_sum: f32 = 0.0f32
             let err_sq_sum: f32 = 0.0f32
             let single_cnt: u64 = 0u64
-            for k in 0u64..sn {
-                let f = found[s[k]]
+            for k in bi..bj {
+                let f = found[entries[k].1]
                 was_sum += f.was
                 err_sq_sum += f.error * f.error
                 let s_lim = 6.0f32 * f.error + 0.15f32 * (f.was + 0.01f32 * usual)
@@ -604,11 +604,11 @@ pub fn tiles_changed(found: [AgainFound], size: [u32; 2]) -> Vec<bool> {
                 let denom = if nf - 1.0f32 > 1.0f32 { nf - 1.0f32 } else { 1.0f32 }
                 for ch in 0u64..3u64 {
                     let m_sum: f32 = 0.0f32
-                    for k in 0u64..sn { m_sum += found[s[k]].more[ch] }
+                    for k in bi..bj { m_sum += found[entries[k].1].more[ch] }
                     let mean = m_sum / nf
                     let sp_sum: f32 = 0.0f32
-                    for k in 0u64..sn {
-                        let d = found[s[k]].more[ch] - mean
+                    for k in bi..bj {
+                        let d = found[entries[k].1].more[ch] - mean
                         sp_sum += d * d
                     }
                     let spread = (sp_sum / denom) / nf
@@ -623,10 +623,11 @@ pub fn tiles_changed(found: [AgainFound], size: [u32; 2]) -> Vec<bool> {
                 triggered = true
             }
             if triggered {
-                for k in 0u64..sn {
-                    out[again_tile_idx(found[s[k]].at, size)] = true
+                for k in bi..bj {
+                    out[again_tile_idx(found[entries[k].1].at, size)] = true
                 }
             }
+            bi = bj
         }
     }
     out

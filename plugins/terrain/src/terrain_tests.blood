@@ -966,3 +966,61 @@ test "terrain_entity_write_scene_entity_json_matches_canonical_ast" {
         }
     }
 }
+
+test "w7_d1_terrain_body_terrain_false_inspect_schema_and_validation" {
+    let spec = TerrainSpec.from_json_str(
+        r##"{"id":"d1_check","seed":11,"bounds":{"min":[-32,-32],"max":[32,32],"minY":-10,"maxY":40},"partitionSize":64,"resolution":"draft","modifiers":[{"kind":"landform","primitive":"fbm","amplitude":6,"wavelength":32,"octaves":3},{"kind":"river","id":"r1","source":{"mode":"autoFlow","min_accumulation":0.25,"count":1},"width":4,"depth":2}]}"##
+    )?
+    // Verify Rust `min_accumulation` snake_case key parsed accurately
+    assert spec.modifiers.len() == 2u64
+    let author = TerrainAuthorPlugin.new()
+    let nc: Option<ErosionStageCache> = .None
+    let _ = cook_terrain(true, mut author.project, spec, mut nc)?
+    assert author.project.entities.len() == 1u64
+
+    // 1. Cooked partition `Body` MUST explicitly set `"terrain": false` matching Rust `cook.rs:278`.
+    let ent_v = author.project.entities[0u64].to_scene_entity_json(true)
+    let .Some(comps) = jget(ent_v, "components") else { assert false; return }
+    let .Some(body) = jget(comps, "Body") else { assert false; return }
+    assert jget(body, "terrain") is .Some(.Bool { value: false })
+
+    // 2. `terrain.inspect` returns `partitionEntities`, `partitionAssets`, `topoPath`, `previews`.
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev_1")
+    let out1 = author.execute(ctx, "terrain.inspect", "{\"id\":\"d1_check\",\"topo\":true,\"topoSize\":64}")?
+    let v1 = std.json.Value.parse(out1)?
+    assert jget(v1, "partitionEntities") is .Some(.List { items }) && items.len() == 1u64
+    assert jget(v1, "partitionAssets") is .Some(.List { items }) && items.len() == 1u64
+    assert jget(v1, "topoPath") is .Some(.Str { value }) && value.starts_with(".engine/previews/")
+    assert jget(v1, "previews") is .Some(.List { items }) && items.len() == 1u64
+
+    // 3. `topoMode: null` must NOT trigger topo rendering.
+    let out_null = author.execute(ctx, "terrain.inspect", "{\"id\":\"d1_check\",\"topoMode\":null}")?
+    let v_null = std.json.Value.parse(out_null)?
+    assert jget(v_null, "topoPath") is .None && jget(v_null, "topoBytes") is .None
+
+    // 4. Non-string `topoMode` and non-numeric `contourInterval`/`topoSize` must fail validation;
+    //    `contourInterval <= 0` succeeds with contours disabled (matching Rust `author.rs:277`).
+    let bad_mode = try author.execute(ctx, "terrain.inspect", "{\"id\":\"d1_check\",\"topoMode\":123}")
+    assert bad_mode is .Err(_)
+    let bad_ci = try author.execute(ctx, "terrain.inspect", "{\"id\":\"d1_check\",\"topo\":true,\"contourInterval\":\"wide\"}")
+    assert bad_ci is .Err(_)
+    let ok_neg_ci = author.execute(ctx, "terrain.inspect", "{\"id\":\"d1_check\",\"topo\":true,\"topoSize\":64,\"contourInterval\":-2.0}")?
+    assert !ok_neg_ci.is_empty()
+    let bad_sz = try author.execute(ctx, "terrain.inspect", "{\"id\":\"d1_check\",\"topo\":true,\"topoSize\":\"big\"}")
+    assert bad_sz is .Err(_)
+
+    // 5. `surface_color_average` matches Rust `surfaces::average` exact integer math.
+    let px: [u8; 8] = [255u8, 0u8, 128u8, 255u8, 0u8, 255u8, 128u8, 0u8]
+    let avg_cov = surface_color_average(px, true)
+    assert std.f32.abs(avg_cov[0u64] - 1.0f32) < 1.0e-6f32
+    assert std.f32.abs(avg_cov[1u64] - 0.0f32) < 1.0e-6f32
+    assert std.f32.abs(avg_cov[2u64] - (128.0f32 * 128.0f32) / (255.0f32 * 255.0f32)) < 1.0e-6f32
+
+    // 6. `dominant_material_and_walkable` tie-break matches Rust `max_by` (last wins).
+    let tie_spec = TerrainSpec.from_json_str(
+        r##"{"id":"tie","seed":1,"bounds":{"min":[-16,-16],"max":[16,16],"minY":-10,"maxY":20},"partitionSize":32,"resolution":"draft","materials":[{"id":"a","color":"#444444","walkable":true},{"id":"b","color":"#888888","walkable":false}]}"##
+    )?
+    let (dom_id, walkable) = dominant_material_and_walkable(tie_spec, [0.5f32, 0.5f32], 5.0f32, 0.99f32)
+    std.test.assert_eq("last material wins on equal weight", dom_id, "b")
+    assert !walkable
+}

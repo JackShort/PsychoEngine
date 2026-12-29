@@ -274,6 +274,7 @@ pub fn TerrainEntityRecord.to_scene_entity_json(e: TerrainEntityRecord, include_
             for i in 0u64..e.collision_surfaces.len() { sfs.push(jstr(e.collision_surfaces[i])) }
             jpush_kv(mut bks, mut bvs, "surfaces", jlist(move sfs))
         }
+        jpush_kv(mut bks, mut bvs, "terrain", jbool(false))
         if !e.collision_triangle_surfaces.is_empty() {
             let tsf = Vec.with_capacity<std.json.Value>(e.collision_triangle_surfaces.len())
             for i in 0u64..e.collision_triangle_surfaces.len() { tsf.push(ju64(e.collision_triangle_surfaces[i].to_u64())) }
@@ -360,6 +361,7 @@ pub fn TerrainEntityRecord.write_scene_entity_json(
             }
             out.push_byte(93u8)
         }
+        out.push_str(",\"terrain\":false")
         if !e.collision_triangle_surfaces.is_empty() {
             out.push_str(",\"triangleSurfaces\":[")
             let nts = e.collision_triangle_surfaces.len()
@@ -408,6 +410,7 @@ pub struct TerrainProjectStore {
     pub master_material: Option<TerrainMaterialAsset>
     pub material_instances: pe_codec.SortedMap<TerrainMaterialInstance>
     pub surface_assets: Vec<str>
+    pub surface_mean_colors: pe_codec.SortedMap<[f32; 3]>
     pub plugin_config: Option<std.json.Value>
     pub legacy_terrain: world.Terrain
 }
@@ -420,6 +423,7 @@ pub fn TerrainProjectStore.new() -> TerrainProjectStore {
         master_material: .None
         material_instances: pe_codec.SortedMap.new<TerrainMaterialInstance>()
         surface_assets: Vec.new<str>()
+        surface_mean_colors: pe_codec.SortedMap.new<[f32; 3]>()
         plugin_config: .None
         legacy_terrain: world.Terrain.default()
     }
@@ -712,11 +716,47 @@ pub fn ensure_partition_material_instance(
     ensure_partition_material_in_store(mut project, terrain_id, spec, slot_indices)?
 }
 
-/// Linear mean colour of each terrain material from its hex tint (matches `cook.rs::mean_colors`).
-priv fn material_mean_colors(spec: TerrainSpec) -> Vec<[f32; 3]> fails { TerrainError } {
+/// Coverage-weighted integer linear RGB average of an RGBA8 surface tile (`surfaces.rs::average` 1:1).
+@deterministic
+pub fn surface_color_average(rgba: [u8], coverage: bool) -> [f32; 3] {
+    let total: u64 = 0u64
+    let r_sum: u64 = 0u64
+    let g_sum: u64 = 0u64
+    let b_sum: u64 = 0u64
+    let n = rgba.len() / 4u64
+    for i in 0u64..n {
+        let base = i * 4u64
+        let alpha = if coverage { rgba[base + 3u64].to_u64() } else { 1u64 }
+        let r = rgba[base].to_u64()
+        let g = rgba[base + 1u64].to_u64()
+        let b = rgba[base + 2u64].to_u64()
+        r_sum += r * r * alpha
+        g_sum += g * g * alpha
+        b_sum += b * b * alpha
+        total += alpha
+    }
+    let denom_u = (if total > 1u64 { total } else { 1u64 }) * 255u64 * 255u64
+    let denom = denom_u.to_f32()
+    [r_sum.to_f32() / denom, g_sum.to_f32() / denom, b_sum.to_f32() / denom]
+}
+
+/// Linear mean colour of each terrain material: hex tint times surface texture mean when present (`cook.rs::mean_colors`).
+priv fn material_mean_colors(spec: TerrainSpec, surface_means: pe_codec.SortedMap<[f32; 3]>) -> Vec<[f32; 3]> fails { TerrainError } {
     let out = Vec.with_capacity<[f32; 3]>(spec.materials.len())
     for i in 0u64..spec.materials.len() {
-        out.push(parse_hex_color(spec.materials[i].color)?)
+        let tint = parse_hex_color(spec.materials[i].color)?
+        let col = match spec.materials[i].surface {
+            .Some(sid) => match surface_means.get_cloned(sid) {
+                .Some(mean) => [
+                    pe_math.f32_clamp(tint[0u64] * mean[0u64], 0.0f32, 1.0f32),
+                    pe_math.f32_clamp(tint[1u64] * mean[1u64], 0.0f32, 1.0f32),
+                    pe_math.f32_clamp(tint[2u64] * mean[2u64], 0.0f32, 1.0f32),
+                ]
+                .None => tint
+            }
+            .None => tint
+        }
+        out.push(col)
     }
     out
 }
@@ -916,7 +956,7 @@ priv fn cook_terrain_with_owned_field(
         .None
     }
 
-    let mat_colors = material_mean_colors(spec)?
+    let mat_colors = material_mean_colors(spec, project.surface_mean_colors)?
     let legacy_ground = project.legacy_terrain.clone_terrain()
 
     let coords = grid.all_coords()
@@ -1237,7 +1277,7 @@ priv fn dominant_material_and_walkable(
 ) -> (str, bool) {
     let best_idx: u64 = 0u64
     for i in 1u64..weights.len() {
-        if f32_total_cmp(weights[i], weights[best_idx]) is .Greater {
+        if !(f32_total_cmp(weights[i], weights[best_idx]) is .Less) {
             best_idx = i
         }
     }

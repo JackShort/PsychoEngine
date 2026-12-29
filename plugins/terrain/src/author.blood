@@ -72,7 +72,7 @@ pub fn terrain_command_defs() -> Vec<pe_plugin.CommandDef> {
         grant: .Some(.Read)
         effect: .Read
         signature: "revision? id? topo?:boolean topoMode? topoSize?:integer contourInterval?:number sightlines?:array profiles?:array minCaveHeadroom?:number"
-        result: "revision id? spec?:object plan?:object constraints?:object audit?:object profiles?:array topoBytes?:integer terrains?:array"
+        result: "revision id? spec?:object plan?:object constraints?:object audit?:object profiles?:array partitionEntities?:array partitionAssets?:array topoMode? topoPath? previews?:array topoBytes?:integer terrains?:array"
         summary: "Inspect authored Partitioned 3D Mesh Terrain specs, constraint telemetry, gameplay invariant audits (pad flatness, road grade compliance, river monotonicity, cave headroom, 3D sightlines), cross-section profiles, and annotated topographic PNG maps."
     })
     out.push(pe_plugin.CommandDef {
@@ -373,8 +373,15 @@ pub fn TerrainAuthorPlugin.execute(
                 }
                 let audit = run_audit_from_eval(stored.spec, field, eval, compiled_vol, move sightlines, min_hr)
 
-                let want_topo = (jdef_bool(args, "topo", false, "terrain.inspect") catch { TerrainError { .. } => false })
-                    || (jget(args, "topoMode") is .Some(_))
+                let topo_flag = jdef_bool(args, "topo", false, "terrain.inspect") catch {
+                    TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                let topo_mode_opt: Option<str> = match jget(args, "topoMode") {
+                    .Some(.Null) | .None => .None
+                    .Some(.Str { value }) => .Some(value.clone())
+                    .Some(_) => fail pe_plugin.PluginError.ValidationFailed { reason: "terrain.inspect: field \"topoMode\" must be a string" }
+                }
+                let want_topo = topo_flag || (topo_mode_opt is .Some(_))
 
                 let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
                 jpush_kv(mut ks, mut vs, "revision", jstr(ctx.revision))
@@ -386,17 +393,30 @@ pub fn TerrainAuthorPlugin.execute(
                 let prof_js = Vec.with_capacity<std.json.Value>(profiles.len())
                 for i in 0u64..profiles.len() { prof_js.push(profiles[i].to_json()) }
                 jpush_kv(mut ks, mut vs, "profiles", jlist(move prof_js))
+                let pe_js = Vec.with_capacity<std.json.Value>(stored.partition_entities.len())
+                for i in 0u64..stored.partition_entities.len() { pe_js.push(jstr(stored.partition_entities[i])) }
+                jpush_kv(mut ks, mut vs, "partitionEntities", jlist(move pe_js))
+                let pa_js = Vec.with_capacity<std.json.Value>(stored.partition_assets.len())
+                for i in 0u64..stored.partition_assets.len() { pa_js.push(jstr(stored.partition_assets[i])) }
+                jpush_kv(mut ks, mut vs, "partitionAssets", jlist(move pa_js))
 
                 if want_topo {
-                    let mode_str = match jget(args, "topoMode") {
-                        .Some(.Str { value }) => value.clone()
-                        _ => "composite"
+                    let mode_str = match move topo_mode_opt {
+                        .Some(s) => move s
+                        .None => "composite"
                     }
                     let mode = TopoMode.from_str(mode_str) catch {
                         TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
                     }
-                    let size = jdef_u32(args, "topoSize", DEFAULT_TOPO_SIZE, "terrain.inspect") catch { TerrainError { .. } => DEFAULT_TOPO_SIZE }
-                    let ci = jdef_f32(args, "contourInterval", 5.0f32, "terrain.inspect") catch { TerrainError { .. } => 5.0f32 }
+                    let size = jdef_u32(args, "topoSize", DEFAULT_TOPO_SIZE, "terrain.inspect") catch {
+                        TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                    }
+                    let ci = jdef_f32(args, "contourInterval", 5.0f32, "terrain.inspect") catch {
+                        TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                    }
+                    if !std.f32.is_finite(ci) {
+                        fail pe_plugin.PluginError.ValidationFailed { reason: "terrain.inspect: contourInterval must be finite" }
+                    }
                     let road_paths = Vec.new<Vec<[f32; 2]>>()
                     for i in 0u64..eval.constraints.roads.len() {
                         let cl = eval.constraints.roads[i].centerline
@@ -432,8 +452,13 @@ pub fn TerrainAuthorPlugin.execute(
                     }
                     let png_len = png.len()
                     let png_digest = pe_codec.digest(png.view_of())
+                    let topo_path = ".engine/previews/${png_digest}.png"
                     p.last_topo_png = .Some(move png)
                     jpush_kv(mut ks, mut vs, "topoMode", jstr(mode_str))
+                    jpush_kv(mut ks, mut vs, "topoPath", jstr(topo_path))
+                    let prev_list = Vec.with_capacity<std.json.Value>(1u64)
+                    prev_list.push(jstr(topo_path))
+                    jpush_kv(mut ks, mut vs, "previews", jlist(move prev_list))
                     jpush_kv(mut ks, mut vs, "topoBytes", ju64(png_len))
                     jpush_kv(mut ks, mut vs, "topoDigest", jstr(png_digest))
                 }
@@ -560,7 +585,7 @@ priv fn run_sample3d_json(
 
         let best_m: u64 = 0u64
         for mi in 1u64..wlen {
-            if f32_total_cmp(w_buf[mi], w_buf[best_m]) is .Greater { best_m = mi }
+            if !(f32_total_cmp(w_buf[mi], w_buf[best_m]) is .Less) { best_m = mi }
         }
         let dom_json = if best_m < mat_count { mat_ids_json[best_m] } else { "\"\"" }
 
@@ -1079,7 +1104,10 @@ impl pe_plugin.AuthorPlugin for TerrainAuthorDesc {
             let prev_doc_opt = ctx.record(doc_path)?
 
             // Check which referenced PBR surface assets exist in `assets/<sid>.asset.json`
+            // and fetch their stored `.surface` payloads to compute exact linear mean albedo
+            // matching Rust `cook.rs::mean_colors`.
             let avail_surfaces = Vec.new<str>()
+            let surface_digests = Vec.new<(str, str)>()
             for mi in 0u64..spec.materials.len() {
                 if spec.materials[mi].surface is .Some(sid) {
                     if sid.len() > 0u64 && !str_in_slice(avail_surfaces.view_of(), sid) {
@@ -1087,9 +1115,32 @@ impl pe_plugin.AuthorPlugin for TerrainAuthorDesc {
                             if (try std.json.Value.parse(atxt)) is .Ok(av) {
                                 if jget(av, "format") is .Some(.Str { value: "surface" }) {
                                     avail_surfaces.push(sid.clone())
+                                    if jget(av, "digest") is .Some(.Str { value: dig }) && dig.len() > 0u64 {
+                                        surface_digests.push((sid.clone(), dig.clone()))
+                                    }
                                 }
                             }
                         }
+                    }
+                }
+            }
+            let surf_means = pe_codec.SortedMap.new<[f32; 3]>()
+            for si in 0u64..surface_digests.len() {
+                let (sid, dig) = surface_digests[si]
+                if ctx.stored(dig, "surface")? is .Some(raw_bytes) {
+                    let mean_opt: Option<[f32; 3]> = try {
+                        let spans = art.parse_material_stream(raw_bytes.view_of())?
+                        if spans.is_empty() {
+                            Option<[f32; 3]>.None
+                        } else {
+                            let tile = art.decode_material_tile(raw_bytes.view_of(), spans[0u64])?
+                            Option<[f32; 3]>.Some(surface_color_average(tile.color.view_of(), true))
+                        }
+                    } catch {
+                        _ => Option<[f32; 3]>.None
+                    }
+                    if mean_opt is .Some(mean_rgb) {
+                        let _ = surf_means.insert(sid.clone(), mean_rgb)
                     }
                 }
             }
@@ -1098,6 +1149,7 @@ impl pe_plugin.AuthorPlugin for TerrainAuthorDesc {
             let author = TerrainAuthorPlugin.new()
             author.project.legacy_terrain = parse_world_terrain_from_game(game_val)
             author.project.surface_assets = move avail_surfaces
+            author.project.surface_mean_colors = move surf_means
 
             let prev_entities = Vec.new<str>()
             let prev_assets = Vec.new<str>()
@@ -1178,7 +1230,7 @@ impl pe_plugin.AuthorPlugin for TerrainAuthorDesc {
             // 4. Write `documents/terrain.mesh.<id>.json`
             if author.project.documents.get_view(doc_key(spec.id)) is .Some(doc_v) {
                 let doc_str = jencode(doc_v)
-                ctx.write(doc_path, doc_str.clone())
+                ctx.write(doc_path, doc_str)
                 let _ = ctx.plugin_configs.insert(doc_key(spec.id), move doc_str)
             }
 
@@ -1296,7 +1348,11 @@ impl pe_plugin.AuthorPlugin for TerrainAuthorDesc {
                     }
                 }
             }
-            return author.execute(ctx, cmd, args_json)?
+            let out_json = author.execute(ctx, cmd, args_json)?
+            if author.last_topo_png is .Some(png_bytes) {
+                let _ = ctx.keep("png", move png_bytes)
+            }
+            return out_json
         }
 
         // -------------------------------------------------------------------

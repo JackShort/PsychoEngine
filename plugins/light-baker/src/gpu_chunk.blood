@@ -284,6 +284,13 @@ priv enum GpuBakeDriverState {
         packed_probes: Vec<u32>
         inside_count: u64
     }
+    /// Ready to probe/bake reflection volume `vol_idx` (`start_mirror_volume`).
+    MirrorNext {
+        mirror: Mirror
+        vol_idx: u64
+        cubes_out: Vec<u32>
+        inside_ids: Vec<str>
+    }
     /// Waiting for GPU reflection-volume incremental reuse probe (`path_mirror`, 8 samples).
     MirrorProbe {
         mirror: Mirror
@@ -543,7 +550,7 @@ priv fn start_mirror_volume(
                 })
                 return .Mirror {
                     vol_index: vi, is_probe: true, samples: 8u32, bounces: s.trace.bounces
-                    seed: s.trace.seed ^ (vi.to_u32() * 0x9e37_79b9u32), clamp: s.trace.clamp
+                    seed: s.trace.seed ^ vi.to_u32().wrapping_mul(0x9e37_79b9u32), clamp: s.trace.clamp
                     rows: move rows, item_count: n_look.to_u32()
                 }
             }
@@ -566,7 +573,7 @@ priv fn start_mirror_volume(
         })
         return .Mirror {
             vol_index: vi, is_probe: false, samples: cube_samples, bounces: s.trace.bounces
-            seed: s.trace.seed ^ (vi.to_u32() * 0x9e37_79b9u32), clamp: s.trace.clamp
+            seed: s.trace.seed ^ vi.to_u32().wrapping_mul(0x9e37_79b9u32), clamp: s.trace.clamp
             rows: move rows, item_count: batch_n.to_u32()
         }
     }
@@ -641,6 +648,9 @@ pub fn SceneBakeSession.next_gpu_work(mut s: SceneBakeSession, chunk_texels_in: 
                 rows: move rows, item_count: take.to_u32()
             }
         }
+        .Some(.MirrorNext { mirror, vol_idx, cubes_out, inside_ids }) => {
+            return start_mirror_volume(mut s, move mirror, vol_idx, move cubes_out, move inside_ids, chunk_texels)
+        }
         .Some(.MirrorBake { mirror, vol_idx, cursor, batch_len: _, samples, mip0, seen_total, cubes_out, inside_ids }) => {
             let n_mip0 = 6u64 * mirror.side.to_u64() * mirror.side.to_u64()
             let rem = n_mip0 - cursor
@@ -652,7 +662,7 @@ pub fn SceneBakeSession.next_gpu_work(mut s: SceneBakeSession, chunk_texels_in: 
             })
             return .Mirror {
                 vol_index: vol_idx, is_probe: false, samples, bounces: s.trace.bounces
-                seed: s.trace.seed ^ (vol_idx.to_u32() * 0x9e37_79b9u32) ^ cursor.to_u32()
+                seed: s.trace.seed ^ vol_idx.to_u32().wrapping_mul(0x9e37_79b9u32) ^ cursor.to_u32()
                 clamp: s.trace.clamp, rows: move rows, item_count: take.to_u32()
             }
         }
@@ -1055,7 +1065,8 @@ pub fn SceneBakeSession.absorb_gpu_work(mut s: SceneBakeSession, gpu_rows: [f32]
                 valid_flags.push(ok)
                 moved_flags.push(ok && best_pick > 0u64)
             }
-            let light_samples = if s.trace.samples * 2u32 < 16u32 { 16u32 } else { s.trace.samples * 2u32 }
+            let scaled_s = s.trace.samples * AIR_MORE_SAMPLES
+            let light_samples = if scaled_s < 16u32 { 16u32 } else { scaled_s }
             s.gpu_state = .Some(.AirLight {
                 air, chosen_pos: move chosen_pos, valid_flags: move valid_flags, moved_flags: move moved_flags
                 cursor: 0u64, batch_len: 0u64, reach, samples: light_samples
@@ -1141,10 +1152,8 @@ pub fn SceneBakeSession.absorb_gpu_work(mut s: SceneBakeSession, gpu_rows: [f32]
                         traced_texels: s.traced_texels, parts_done: s.persisted_parts, parts_total: n_parts
                     }
                 }
-                s.gpu_state = .Some(.MirrorBake {
-                    mirror: move mirror, vol_idx: next_vi, cursor: 0u64, batch_len: 0u64
-                    samples: if s.trace.samples < 4u32 { 4u32 } else if s.trace.samples > 64u32 { 64u32 } else { s.trace.samples }
-                    mip0: Vec.new<pe_math.Vec3>(), seen_total: 0u64
+                s.gpu_state = .Some(.MirrorNext {
+                    mirror: move mirror, vol_idx: next_vi
                     cubes_out: move cubes_out, inside_ids: move inside_ids
                 })
                 let comp = s.progress_completed(0u64, false)
@@ -1210,9 +1219,8 @@ pub fn SceneBakeSession.absorb_gpu_work(mut s: SceneBakeSession, gpu_rows: [f32]
             }
             let next_vi = vol_idx + 1u64
             if next_vi < mirror.captures.len() {
-                s.gpu_state = .Some(.MirrorBake {
-                    mirror: move mirror, vol_idx: next_vi, cursor: 0u64, batch_len: 0u64, samples
-                    mip0: Vec.with_capacity<pe_math.Vec3>(n_mip0), seen_total: 0u64
+                s.gpu_state = .Some(.MirrorNext {
+                    mirror: move mirror, vol_idx: next_vi
                     cubes_out: move cubes_out, inside_ids: move inside_ids
                 })
                 let comp = s.progress_completed(0u64, false)

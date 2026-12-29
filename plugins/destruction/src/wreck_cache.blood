@@ -472,44 +472,40 @@ priv fn around_track(x: f32, span: f32) -> f32 {
 
 pub fn Wrecks.tick_caches<P: WreckStands, G: WreckLand>(mut w: Wrecks, models: WreckModels, stands: P, land: G, tick: u32) {
     // 1. Sample active recorders
-    if !w.clock.paused() && w.recorders.len() > 0u64 {
-        let rkeys = w.recorders.keys_cloned()
-        for i in 0u64..rkeys.len() {
-            let target = rkeys[i].clone()
-            let .Some(rec) = w.recorders.remove(target) else { continue }
-            if !models.defs.contains(target) {
-                let _ = w.recorders.insert(target, move rec)
-                continue
-            }
-            let rel = tick.saturating_sub(rec.start_tick)
+    if !w.clock.paused() && !w.recorders.is_empty() {
+        let (rkeys, rvals) = std.mem.replace(mut w.recorders, pe_codec.SortedMap.new<CacheRecorder>()).into_parts()
+        for i in 0u64..rvals.len() {
+            let target = rkeys[i]
+            if !models.defs.contains(target) { continue }
+            let rel = tick.saturating_sub(rvals[i].start_tick)
             let next_len = rel.saturating_add(1u32)
-            if next_len > rec.track.length { rec.track.length = next_len }
+            if next_len > rvals[i].track.length { rvals[i].track.length = next_len }
             let wk_opt = w.live.get_view(target)
             let cur_ver: Option<u32> = match wk_opt { .Some(wk) => .Some(wk.version), .None => .None }
             let moving = match wk_opt { .Some(wk) => wk.moves(), .None => false }
-            let ver_changed = match (cur_ver, rec.last_version) {
+            let ver_changed = match (cur_ver, rvals[i].last_version) {
                 (.Some(a), .Some(b)) => a != b
                 (.None, .None) => false
                 _ => true
             }
-            if (ver_changed || moving || rec.was_moving) && rec.track.frames.len() < MAX_CACHE_FRAMES {
+            if (ver_changed || moving || rvals[i].was_moving) && rvals[i].track.frames.len() < MAX_CACHE_FRAMES {
                 let frame = cache_capture_frame(rel, wk_opt)
-                let flen = rec.track.frames.len()
-                if flen > 0u64 && rec.track.frames[flen - 1u64].tick == rel {
-                    rec.track.frames[flen - 1u64] = move frame
+                let flen = rvals[i].track.frames.len()
+                if flen > 0u64 && rvals[i].track.frames[flen - 1u64].tick == rel {
+                    rvals[i].track.frames[flen - 1u64] = move frame
                 } else {
-                    rec.track.frames.push(move frame)
+                    rvals[i].track.frames.push(move frame)
                 }
             }
-            rec.last_version = cur_ver
-            rec.was_moving = moving
+            rvals[i].last_version = cur_ver
+            rvals[i].was_moving = moving
             let base = WreckStands.stand(stands, target) ?? Motion.still()
             for ri in 0u64..w.log.rows.len() {
                 let row = w.log.rows[ri]
-                if row.sequence > rec.last_log_seq && row.target == target {
+                if row.sequence > rvals[i].last_log_seq && row.target == target {
                     let lpt = base.back(row.point)
                     let ldir = base.turn().conjugate().mul_vec3(pe_math.Vec3.from_array(row.dir).as_dvec3()).as_vec3().to_array()
-                    rec.track.events.push(CacheEvent {
+                    rvals[i].track.events.push(CacheEvent {
                         tick: rel
                         kind: row.kind
                         point: lpt
@@ -524,28 +520,24 @@ pub fn Wrecks.tick_caches<P: WreckStands, G: WreckLand>(mut w: Wrecks, models: W
                     })
                 }
             }
-            rec.last_log_seq = w.log.sequence
-            let _ = w.recorders.insert(target, move rec)
+            rvals[i].last_log_seq = w.log.sequence
         }
+        w.recorders = pe_codec.SortedMap.from_sorted(move rkeys, move rvals)
     }
 
     // 2. Advance active playbacks
-    if w.playbacks.len() > 0u64 {
+    if !w.playbacks.is_empty() {
         let replay = Vec.new<BreakEvent>()
-        let pkeys = w.playbacks.keys_cloned()
-        for i in 0u64..pkeys.len() {
-            let target = pkeys[i].clone()
-            let .Some(pb) = w.playbacks.remove(target) else { continue }
-            let .Some(tr) = w.caches.get_view(pb.name) else {
-                let _ = w.playbacks.insert(target, move pb)
-                continue
-            }
+        let (pkeys, pvals) = std.mem.replace(mut w.playbacks, pe_codec.SortedMap.new<CachePlayback>()).into_parts()
+        for i in 0u64..pvals.len() {
+            let target = pkeys[i]
+            let .Some(tr) = w.caches.get_view(pvals[i].name) else { continue }
             let max_t = (if tr.length > 0u32 { tr.length - 1u32 } else { 0u32 }).to_f32()
-            pb.prev_tick_f = pb.tick_f
-            if !pb.paused && pb.rate != 0.0f32 && max_t > 0.0f32 {
-                let next = pb.tick_f + pb.rate
+            pvals[i].prev_tick_f = pvals[i].tick_f
+            if !pvals[i].paused && pvals[i].rate != 0.0f32 && max_t > 0.0f32 {
+                let next = pvals[i].tick_f + pvals[i].rate
                 let wrapped = false
-                if pb.looping {
+                if pvals[i].looping {
                     let span = tr.length.to_f32()
                     if next >= span || next < 0.0f32 {
                         next = pe_math.f32_min(around_track(next, span), max_t)
@@ -555,27 +547,26 @@ pub fn Wrecks.tick_caches<P: WreckStands, G: WreckLand>(mut w: Wrecks, models: W
                     next = pe_math.f32_clamp(next, 0.0f32, max_t)
                 }
                 if wrapped {
-                    pb.prev_tick_f = next
-                    pb.last_emitted = .None
+                    pvals[i].prev_tick_f = next
+                    pvals[i].last_emitted = .None
                 }
-                pb.tick_f = next
-                if std.f32.abs(pb.tick_f - pb.prev_tick_f) > 1.0e-6f32 || wrapped {
-                    let nv = pb.version.wrapping_add(1u32)
-                    pb.version = if nv == 0u32 { 1u32 } else { nv }
+                pvals[i].tick_f = next
+                if std.f32.abs(pvals[i].tick_f - pvals[i].prev_tick_f) > 1.0e-6f32 || wrapped {
+                    let nv = pvals[i].version.wrapping_add(1u32)
+                    pvals[i].version = if nv == 0u32 { 1u32 } else { nv }
                 }
             }
-            if pb.emit_events && !pb.paused && pb.rate > 0.0f32 {
-                let cur_tick = std.f32.floor(pb.tick_f).to_u32()
+            if pvals[i].emit_events && !pvals[i].paused && pvals[i].rate > 0.0f32 {
+                let cur_tick = std.f32.floor(pvals[i].tick_f).to_u32()
                 // A wrap or seek while inspecting must not accumulate old
                 // cache events for a burst on the first resumed tick.
                 if w.clock.paused() {
-                    pb.last_emitted = .Some(cur_tick)
-                    let _ = w.playbacks.insert(target, move pb)
+                    pvals[i].last_emitted = .Some(cur_tick)
                     continue
                 }
                 let base = WreckStands.stand(stands, target) ?? Motion.still()
                 let table_floor = match models.defs.get_view(target) { .Some(d) => d.table.floor, .None => 0.0f32 }
-                let from_tick = match pb.last_emitted { .Some(t) => t.saturating_add(1u32), .None => 0u32 }
+                let from_tick = match pvals[i].last_emitted { .Some(t) => t.saturating_add(1u32), .None => 0u32 }
                 if cur_tick >= from_tick {
                     for ei in 0u64..tr.events.len() {
                         let ev = tr.events[ei]
@@ -601,13 +592,13 @@ pub fn Wrecks.tick_caches<P: WreckStands, G: WreckLand>(mut w: Wrecks, models: W
                             })
                         }
                     }
-                    pb.last_emitted = .Some(cur_tick)
+                    pvals[i].last_emitted = .Some(cur_tick)
                 }
             }
-            let _ = w.playbacks.insert(target, move pb)
         }
+        w.playbacks = pe_codec.SortedMap.from_sorted(move pkeys, move pvals)
         for i in 0u64..replay.len() {
-            w.log.add(replay[i].duplicate())
+            w.log.add(replay[i])
             if w.clock.used() && !w.clock.standard { w.log.playback.push((w.log.sequence, tick.saturating_add(w.clock.skipped))) }
         }
     }

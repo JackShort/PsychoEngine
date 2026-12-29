@@ -665,11 +665,9 @@ pub fn BreakLog.add(mut l: BreakLog, row_in: BreakEvent) {
     }
     if l.rows.len() == WRECK_LOG_CAP {
         if !l.playback.is_empty() && l.playback[0u64].0 == l.rows[0u64].sequence {
-            let _ = try l.playback.remove(0u64)
+            if (try l.playback.remove(0u64)) is .Err(_) {}
         }
-        let kept = Vec.with_capacity<BreakEvent>(WRECK_LOG_CAP)
-        for i in 1u64..l.rows.len() { kept.push(l.rows[i].duplicate()) }
-        l.rows = move kept
+        if (try l.rows.remove(0u64)) is .Err(_) {}
     }
     l.rows.push(move row)
 }
@@ -1214,22 +1212,18 @@ pub fn Wrecks.leave_union(mut w: Wrecks, models: WreckModels, target: str) -> bo
 
 pub fn Wrecks.shift(mut w: Wrecks, by: [f32; 3]) {
     for i in 0u64..w.log.rows.len() {
-        let r = w.log.rows[i].duplicate()
-        r.point[0u64] = r.point[0u64] + by[0u64]
-        r.point[1u64] = r.point[1u64] + by[1u64]
-        r.point[2u64] = r.point[2u64] + by[2u64]
-        r.floor = r.floor + by[1u64]
-        w.log.rows[i] = move r
+        w.log.rows[i].point[0u64] = w.log.rows[i].point[0u64] + by[0u64]
+        w.log.rows[i].point[1u64] = w.log.rows[i].point[1u64] + by[1u64]
+        w.log.rows[i].point[2u64] = w.log.rows[i].point[2u64] + by[2u64]
+        w.log.rows[i].floor = w.log.rows[i].floor + by[1u64]
     }
     for i in 0u64..w.fields.len() {
-        let sf = w.fields[i].duplicate()
-        sf.field.point[0u64] = sf.field.point[0u64] + by[0u64]
-        sf.field.point[1u64] = sf.field.point[1u64] + by[1u64]
-        sf.field.point[2u64] = sf.field.point[2u64] + by[2u64]
-        if sf.field.to is .Some(to) {
-            sf.field.to = .Some([to[0u64] + by[0u64], to[1u64] + by[1u64], to[2u64] + by[2u64]])
+        w.fields[i].field.point[0u64] = w.fields[i].field.point[0u64] + by[0u64]
+        w.fields[i].field.point[1u64] = w.fields[i].field.point[1u64] + by[1u64]
+        w.fields[i].field.point[2u64] = w.fields[i].field.point[2u64] + by[2u64]
+        if w.fields[i].field.to is .Some(to) {
+            w.fields[i].field.to = .Some([to[0u64] + by[0u64], to[1u64] + by[1u64], to[2u64] + by[2u64]])
         }
-        w.fields[i] = move sf
     }
 }
 
@@ -3243,8 +3237,8 @@ pub fn Wrecks.after_with_config<B: WreckBodies, P: WreckStands, G: WreckLand>(
         }
         let gcap = w.live.rows[i].wreck.groups.len()
         let old_groups = std.mem.replace(mut w.live.rows[i].wreck.groups, Vec.with_capacity<LumpGroup>(gcap))
-        for gi in 0u64..old_groups.len() {
-            let g = old_groups[gi].duplicate()
+        for g_in in move old_groups {
+            let g = move g_in
             g.was = g.at
             g.age += 1u32
             let before = g.speed
@@ -3612,13 +3606,14 @@ pub fn Wrecks.apply_field_now<B: WreckBodies, P: WreckStands, G: WreckLand>(
                 let is_radial = field.mode is .RadialVelocity
                 let any_pushed = false
                 for gi in 0u64..w.live.rows[row].wreck.groups.len() {
-                    let g = w.live.rows[row].wreck.groups[gi].duplicate()
-                    let wp = base.at(g.at.t)
+                    let wp = base.at(w.live.rows[row].wreck.groups[gi].at.t)
                     let wt = wreck_field_weight(field, wp)
-                    if wt <= 0.0f32 { w.live.rows[row].wreck.groups[gi] = move g; continue }
+                    if wt <= 0.0f32 { continue }
                     let dir = if is_radial { field_away(field, wp) } else { field_direction(field, wp) }
                     let mass: f32 = 0.0f32
-                    for pi in 0u64..g.parts.len() { mass += t.mass[g.parts[pi].to_u64()] }
+                    for pi in 0u64..w.live.rows[row].wreck.groups[gi].parts.len() {
+                        mass += t.mass[w.live.rows[row].wreck.groups[gi].parts[pi].to_u64()]
+                    }
                     mass = pe_math.f32_max(mass, 0.1f32)
                     let mag = if is_radial {
                         pe_math.f32_clamp(per_tick * wt, -80.0f32, 80.0f32)
@@ -3626,19 +3621,18 @@ pub fn Wrecks.apply_field_now<B: WreckBodies, P: WreckStands, G: WreckLand>(
                         pe_math.f32_clamp((per_tick * wt) / mass, -80.0f32, 80.0f32)
                     }
                     let dv = dir.scale(mag)
-                    let v = pe_math.Vec3.from_array(g.speed).add(dv)
+                    let v = pe_math.Vec3.from_array(w.live.rows[row].wreck.groups[gi].speed).add(dv)
                     // As `glam::Vec3::clamp_length_max` does it
                     let long = v.length_squared()
                     let clamped_v = if long > 80.0f32 * 80.0f32 {
                         let len = std.f32.sqrt(long)
                         pe_math.Vec3.new(80.0f32 * (v.x / len), 80.0f32 * (v.y / len), 80.0f32 * (v.z / len))
                     } else { v }
-                    g.speed = clamped_v.to_array()
-                    g.quiet = 0u32
-                    if g.solid {
-                        WreckBodies.push(mut bodies, g.body(id), dv.scale(mass).to_array())
+                    w.live.rows[row].wreck.groups[gi].speed = clamped_v.to_array()
+                    w.live.rows[row].wreck.groups[gi].quiet = 0u32
+                    if w.live.rows[row].wreck.groups[gi].solid {
+                        WreckBodies.push(mut bodies, w.live.rows[row].wreck.groups[gi].body(id), dv.scale(mass).to_array())
                     }
-                    w.live.rows[row].wreck.groups[gi] = move g
                     any_pushed = true
                     total_affected += 1u32
                 }
@@ -3733,8 +3727,8 @@ pub fn Wrecks.apply_field_now<B: WreckBodies, P: WreckStands, G: WreckLand>(
                 let old_groups = move wk.groups
                 wk.groups = Vec.new<LumpGroup>()
                 let slept: u32 = 0u32
-                for gi in 0u64..old_groups.len() {
-                    let g = old_groups[gi].duplicate()
+                for g_in in move old_groups {
+                    let g = move g_in
                     if wreck_field_weight(field, base.at(g.at.t)) > 0.0f32 {
                         if g.solid { str_set_insert(mut gone, g.body(id)) }
                         wreck_rest(mut wk, id, def, base, land, tick, mut w.log, g)
@@ -3743,7 +3737,7 @@ pub fn Wrecks.apply_field_now<B: WreckBodies, P: WreckStands, G: WreckLand>(
                         kept.push(move g)
                     }
                 }
-                for ki in 0u64..kept.len() { wk.groups.push(kept[ki].duplicate()) }
+                wk.groups = move kept
                 if gone.len() > 0u64 { WreckBodies.take_lumps(mut bodies, gone.view_of())? }
                 if slept > 0u32 {
                     wk.change()

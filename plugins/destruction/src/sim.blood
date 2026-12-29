@@ -1290,7 +1290,17 @@ priv fn query_inspect(rt_opt: Option<view CollectionRuntime>, group: Option<Part
         return o.build()
     }
     let rev = rt.collection.revision
-    let g = rt.build_graph()
+    match rt.cached_graph {
+        .Some(cg) => return query_inspect_with_graph(rt, cg, group, rev)
+        .None => {
+            let g = rt.build_graph()
+            return query_inspect_with_graph(rt, g, group, rev)
+        }
+    }
+}
+
+priv fn query_inspect_with_graph(rt: CollectionRuntime, g: Graph, group: Option<PartSet>, rev: u32) -> std.json.Value {
+    let o = JObj.new()
     let owners = g.owners_from_names(rt.dispatch.now.view_of())
     let valid_grp: Option<PartSet> = match group {
         .Some(gr) => if gr.within(g.bits) { .Some(gr.duplicate()) } else { .None }
@@ -1377,8 +1387,10 @@ priv fn dispatch_structural_command<Bodies: AssemblyBodies>(
         if method == "abortRestore" {
             let group = rt.dispatch.restoring.duplicate()
             if group.is_empty() { return Reply.fail(CONFLICT) }
-            let g = rt.build_graph()
-            match clearance(rt, g, group, phys) {
+            let g = rt.take_cached_graph()
+            let clr = clearance(rt, g, group, phys)
+            rt.cached_graph = .Some(move g)
+            match clr {
                 .Err(reason) => rt.dispatch.abort = reason
                 .Ok(_) => return Reply.fail(CONFLICT)
             }
@@ -1463,14 +1475,26 @@ fn DestructionState.assembly_query<Bodies: AssemblyBodies>(
         let code: u32 = match rt_opt {
             .Some(r) => {
                 if r.has_collection() {
-                    let g = r.build_graph()
                     match arg_set(args, "group") {
                         .Err(c) => c
                         .Ok(gr) => {
-                            let use_g = if gr.is_empty() { g.bits.duplicate() } else { move gr }
-                            match shifted_clearance(r, g, use_g, arg_vec3(args, "shift"), physics) {
-                                .Ok(_) => 0u32
-                                .Err(c) => c
+                            let shift = arg_vec3(args, "shift")
+                            match r.cached_graph {
+                                .Some(cg) => {
+                                    let use_g = if gr.is_empty() { cg.bits.duplicate() } else { move gr }
+                                    match shifted_clearance(r, cg, use_g, shift, physics) {
+                                        .Ok(_) => 0u32
+                                        .Err(c) => c
+                                    }
+                                }
+                                .None => {
+                                    let g = r.build_graph()
+                                    let use_g = if gr.is_empty() { g.bits.duplicate() } else { move gr }
+                                    match shifted_clearance(r, g, use_g, shift, physics) {
+                                        .Ok(_) => 0u32
+                                        .Err(c) => c
+                                    }
+                                }
                             }
                         }
                     }
@@ -1590,18 +1614,20 @@ pub impl pe_plugin.SimPlugin<DestructionState> for DestructionSimPlugin {
 
     fn pre_physics(_p: DestructionSimPlugin, mut state: DestructionState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
         state.tick = ctx.tick
-        let ckeys = state.collections.keys_cloned()
-        for i in 0u64..ckeys.len() {
-            let id = ckeys[i].clone()
-            let .Some(rt) = state.collections.remove(id) else { continue }
-            if rt.has_collection() {
-                let res = dispatch_before(mut rt, ctx.tick, mut state.physics, state.nodes)
-                let _ = state.collections.insert(id.clone(), move rt)
-                if res is .Err(code) {
-                    fail pe_plugin.PluginError.ValidationFailed { reason: "destruction.pre_physics failed on $id (code $code)" }
+        if !state.collections.is_empty() {
+            let (ckeys, cvals) = std.mem.replace(mut state.collections, pe_codec.SortedMap.new<CollectionRuntime>()).into_parts()
+            let err_opt: Option<str> = .None
+            for i in 0u64..cvals.len() {
+                if cvals[i].has_collection() {
+                    if dispatch_before(mut cvals[i], ctx.tick, mut state.physics, state.nodes) is .Err(code) {
+                        err_opt = .Some("destruction.pre_physics failed on ${ckeys[i]} (code ${code})")
+                        break
+                    }
                 }
-            } else {
-                let _ = state.collections.insert(id, move rt)
+            }
+            state.collections = pe_codec.SortedMap.from_sorted(move ckeys, move cvals)
+            if err_opt is .Some(msg) {
+                fail pe_plugin.PluginError.ValidationFailed { reason: msg }
             }
         }
         let scene = state.physics.scene()
@@ -1618,32 +1644,29 @@ pub impl pe_plugin.SimPlugin<DestructionState> for DestructionSimPlugin {
         let min_floor = state.config.min_impact_floor
 
         let contacts_opt: Option<ContactIndex> = .None
-        if state.collections.len() > 0u64 {
-            let ckeys = state.collections.keys_cloned()
-            for i in 0u64..ckeys.len() {
-                let id = ckeys[i].clone()
-                let .Some(rt) = state.collections.remove(id) else { continue }
-                if rt.has_collection() {
+        if !state.collections.is_empty() {
+            let (ckeys, cvals) = std.mem.replace(mut state.collections, pe_codec.SortedMap.new<CollectionRuntime>()).into_parts()
+            let err_opt: Option<str> = .None
+            for i in 0u64..cvals.len() {
+                if cvals[i].has_collection() {
                     if contacts_opt is .None {
                         contacts_opt = .Some(ContactIndex.new(state.physics.events.view_of()))
                     }
-                    let .Some(contacts) = contacts_opt else {
-                        let _ = state.collections.insert(id, move rt)
-                        continue
-                    }
-                    let res = dispatch_after(
-                        mut rt, ctx.tick, state.physics, contacts,
+                    let .Some(contacts) = contacts_opt else { continue }
+                    if dispatch_after(
+                        mut cvals[i], ctx.tick, state.physics, contacts,
                         state.water_sample,
                         couple_ocean,
                         min_floor,
-                    )
-                    let _ = state.collections.insert(id.clone(), move rt)
-                    if res is .Err(code) {
-                        fail pe_plugin.PluginError.ValidationFailed { reason: "destruction.post_physics failed on $id (code $code)" }
+                    ) is .Err(code) {
+                        err_opt = .Some("destruction.post_physics failed on ${ckeys[i]} (code ${code})")
+                        break
                     }
-                } else {
-                    let _ = state.collections.insert(id, move rt)
                 }
+            }
+            state.collections = pe_codec.SortedMap.from_sorted(move ckeys, move cvals)
+            if err_opt is .Some(msg) {
+                fail pe_plugin.PluginError.ValidationFailed { reason: msg }
             }
         }
 

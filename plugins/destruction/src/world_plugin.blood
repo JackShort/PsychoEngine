@@ -31,13 +31,8 @@ pub fn SimState.of_project(project: world.Project, move config: DestructionConfi
 /// Tells the pictures which models look different from what they last heard.
 priv fn SimState.show_changes(mut s: SimState, mut poses: world.Poses) {
     if s.game.wrecks.live.is_empty() && s.game.wrecks.playbacks.is_empty() && s.shown.is_empty() { return }
-    let ids = Vec.with_capacity<str>(s.game.wrecks.live.len() + s.game.wrecks.playbacks.len() + s.shown.len())
-    for i in 0u64..s.game.wrecks.live.rows.len() { ids.push(s.game.wrecks.live.rows[i].id.clone()) }
-    for id in s.game.wrecks.playbacks.keys_view() { ids.push(id.clone()) }
-    // One that was repaired is in neither of the two.
-    for id in s.shown.keys_view() { ids.push(id.clone()) }
-    for i in 0u64..ids.len() {
-        let id = ids[i]
+    for i in 0u64..s.game.wrecks.live.rows.len() {
+        let id = s.game.wrecks.live.rows[i].id
         let now = s.game.wrecks.pieces_version(s.game.models, id, 1.0f32)
         let known: Option<u64> = match s.shown.get_view(id) { .Some(n) => .Some(n), .None => .None }
         if now == known { continue }
@@ -45,6 +40,31 @@ priv fn SimState.show_changes(mut s: SimState, mut poses: world.Poses) {
             .Some(version) => { let _ = s.shown.insert(id.clone(), version) }
             .None => { let _ = s.shown.remove(id) }
         }
+        if poses.ref_of(id) is .Some(who) { let _ = poses.touch(who) }
+    }
+    for i in 0u64..s.game.wrecks.playbacks.len() {
+        let .Some(id) = s.game.wrecks.playbacks.key_at(i) else { continue }
+        if s.game.wrecks.live.contains(id) { continue }
+        let now = s.game.wrecks.pieces_version(s.game.models, id, 1.0f32)
+        let known: Option<u64> = match s.shown.get_view(id) { .Some(n) => .Some(n), .None => .None }
+        if now == known { continue }
+        match now {
+            .Some(version) => { let _ = s.shown.insert(id.to_owned(), version) }
+            .None => { let _ = s.shown.remove(id) }
+        }
+        if poses.ref_of(id) is .Some(who) { let _ = poses.touch(who) }
+    }
+    // One that was repaired is in neither of the two.
+    let stale = Vec.new<str>()
+    for i in 0u64..s.shown.len() {
+        let .Some(id) = s.shown.key_at(i) else { continue }
+        if !s.game.wrecks.live.contains(id) && !s.game.wrecks.playbacks.contains(id) {
+            stale.push(id.to_owned())
+        }
+    }
+    for i in 0u64..stale.len() {
+        let id = stale[i]
+        let _ = s.shown.remove(id)
         if poses.ref_of(id) is .Some(who) { let _ = poses.touch(who) }
     }
 }
@@ -114,13 +134,19 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         mut physics: world.Physics, mut poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
         state.game.tick = at.tick
-        for id in state.game.collections.keys_cloned() {
-            let .Some(rt) = state.game.collections.remove(id) else { continue }
-            if rt.has_collection() {
-                let result = dispatch_before(mut rt, at.tick, mut physics, state.game.nodes)
-                let _ = state.game.collections.insert(id.clone(), move rt)
-                if result is .Err(code) { fail stopped("destruction.pre_physics failed on collection ${id} (code ${code})") }
-            } else { let _ = state.game.collections.insert(id.clone(), move rt) }
+        if !state.game.collections.is_empty() {
+            let (ckeys, cvals) = std.mem.replace(mut state.game.collections, pe_codec.SortedMap.new<CollectionRuntime>()).into_parts()
+            let err_opt: Option<str> = .None
+            for i in 0u64..cvals.len() {
+                if cvals[i].has_collection() {
+                    if dispatch_before(mut cvals[i], at.tick, mut physics, state.game.nodes) is .Err(code) {
+                        err_opt = .Some("destruction.pre_physics failed on collection ${ckeys[i]} (code ${code})")
+                        break
+                    }
+                }
+            }
+            state.game.collections = pe_codec.SortedMap.from_sorted(move ckeys, move cvals)
+            if err_opt is .Some(msg) { fail stopped(msg) }
         }
         let most = state.game.config.loose_bodies.to_u64()
         if state.game.wrecks.before(state.game.models, mut physics, poses, terrain, at.tick, most) is .Err(why) { fail stopped(why) }
@@ -141,14 +167,18 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         if !state.game.collections.is_empty() {
             let events = assembly_contacts(physics)
             let contacts = ContactIndex.new(events.view_of())
-            for id in state.game.collections.keys_cloned() {
-                let .Some(rt) = state.game.collections.remove(id) else { continue }
-                if rt.has_collection() {
-                    let result = assembly_after(mut rt, at.tick, physics, events.view_of(), contacts, water, wet, floor)
-                    let _ = state.game.collections.insert(id.clone(), move rt)
-                    if result is .Err(code) { fail stopped("destruction.post_physics failed on collection ${id} (code ${code})") }
-                } else { let _ = state.game.collections.insert(id.clone(), move rt) }
+            let (ckeys, cvals) = std.mem.replace(mut state.game.collections, pe_codec.SortedMap.new<CollectionRuntime>()).into_parts()
+            let err_opt: Option<str> = .None
+            for i in 0u64..cvals.len() {
+                if cvals[i].has_collection() {
+                    if assembly_after(mut cvals[i], at.tick, physics, events.view_of(), contacts, water, wet, floor) is .Err(code) {
+                        err_opt = .Some("destruction.post_physics failed on collection ${ckeys[i]} (code ${code})")
+                        break
+                    }
+                }
             }
+            state.game.collections = pe_codec.SortedMap.from_sorted(move ckeys, move cvals)
+            if err_opt is .Some(msg) { fail stopped(msg) }
         }
         let wreck_time = state.game.wrecks.clock.effective(at.tick).to_f32() / 60.0f32
         let wreck_water = |p: pe_math.Vec3| -> Option<f32> {
@@ -184,6 +214,9 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         physics: world.Physics, poses: world.Poses,
     ) -> str fails { pe_plugin.PluginError } {
         let args = read_args(args_json)?
+        if method == "live_query" {
+            return jencode_canonical(query_live_state_at(state.game, _at.tick, jget_str(args, "target")))
+        }
         if is_assembly_query(method) {
             return std.json.Value.encode(state.game.assembly_query(method, args, physics))
         }
