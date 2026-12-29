@@ -1486,14 +1486,15 @@ test "w9_r2_gpu_shared_radiance_cache_bounce_and_glossy_metal" {
             _ => { assert false; return }
         }
         let _ = move air
+        // W9-B1 wires Glossy.new_with_cache directly in Painter.over, so the radiance cache is
+        // already shared from frame 0 with zero duplicate RadianceCache allocation.
+        assert painter.shares_radiance_cache()
         let before_mem = k.total()
         let shared_ok = painter.share_glossy_radiance_cache(mut k) catch { _ => false }
         assert shared_ok
-        // Drain fence on Metal so Keeper reclaims Glossy's released duplicate RadianceCache buffer!
         let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
         assert send_and_wait(ctx, mut k) is .Ok(_)
-        // Reclaiming Glossy's duplicate cache strictly drops GPU memory by the standard RadianceCache footprint!
-        assert k.total() + pe_render.RadianceCacheConfig.standard().buffer_bytes() == before_mem
+        assert k.total() == before_mem
 
         for fi in 0u32..6u32 {
             assert painter.next(mut k, pic, pe_render.Onset { cut: fi == 0u32, jitter: false }) is .Ok(_)
@@ -1518,7 +1519,7 @@ test "w9_r2_gpu_shared_radiance_cache_bounce_and_glossy_metal" {
             if r > max_r { max_r = r }
             at += 12u64
         }
-        std.sys.Stdio.eprintln("[w9_r2_shared_rc_metal] adapter=${backend.gpu_adapter} saved_bytes=${before_mem - k.total()} lit_px=${lit_px} max_r=${max_r}")
+        std.sys.Stdio.eprintln("[w9_r2_shared_rc_metal] adapter=${backend.gpu_adapter} before_mem=${before_mem} after_mem=${k.total()} lit_px=${lit_px} max_r=${max_r}")
         assert lit_px > 1000u64 && max_r > 0.5f32
     }
 }
