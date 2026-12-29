@@ -1,0 +1,170 @@
+/// The fine tiles of large textures for a picture that waits for them. A game brings them while it runs,
+/// with readers in tasks of their own. A still has no such tasks, so it reads them itself, draws the view
+/// until it wants no more of them and only then begins its picture.
+namespace pe_player_desktop
+
+/// Most pictures that a still waits for its tiles. Nobody sees them.
+priv const TILE_PICTURES: u32 = 1024u32
+/// After so many pictures in a row that brought nothing new, all is there. A pixel asks for one of its
+/// textures in each picture, and only one pixel in four asks at all, so four pictures ask for everything.
+priv const TILE_CALM: u32 = 6u32
+
+/// What a view waited for. `missing` counts tiles that it wants and that could not be had.
+@derive(Copy, Eq, Show)
+struct StillTiles {
+    frames: u32
+    pages: u64
+    resident: u64
+    missing: u32
+    blurred: u64
+    settled: bool
+}
+
+/// The rows of `virtualTiles` in a report.
+fn still_tiles_json(rows: [StillTiles]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 0u64..rows.len() { rows[i].write(mut w) }
+    w.end_array()
+    w.finish()
+}
+
+fn StillTiles.write(t: StillTiles, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("frames", t.frames.to_u64())
+    w.field_u64("pages", t.pages)
+    w.field_u64("residentTiles", t.resident)
+    w.field_u64("missingTiles", t.missing.to_u64())
+    w.field_u64("blurredLayers", t.blurred)
+    w.field_bool("settled", t.settled)
+    w.end_object()
+}
+
+/// Reads all files that are asked for at the moment, and says how many there were.
+fn read_wanted(reader: art.PackReader) -> u64 needs { std.sys.Fs } {
+    let n = 0u64
+    while reader.step() { n += 1u64 }
+    n
+}
+
+/// Loads the tiles that the view of `a` shows, and none where the scene has no texture that needs them.
+/// The next picture begins as after a cut of the camera.
+fn settle_tiles(ctx: u64, mut k: pe_render.Keeper, mut s: pe_stage.RunningScene, a: world.Arcade, alpha: f32, mut files: art.PackFiles, maps: art.PackReader, tiles: art.PackReader) -> Result<Option<StillTiles>, str>
+needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    if !s.painter.wear.has_tiles() { return .Ok(.None) }
+    let (frames, pages, calm) = (0u32, 0u64, 0u32)
+    let film = s.picture.lens.film is .Some(_)
+    if film {
+        // An exposure shows the tiles that it asked for and no others, so that it never depends on the
+        // one before it. One picture without any light asks for all of them.
+        s.painter.film_tiles(mut k, 5u32, false, false)?
+        s.picture.tiles_only = true
+        let drawn = s.draw(mut k, a, alpha)
+        s.picture.tiles_only = false
+        let _ = drawn?
+        s.painter.film_tiles(mut k, 6u32, true, true)?
+        frames = 1u32
+    }
+    for _ in 0u32..TILE_PICTURES {
+        // What the last picture asked for, what has come since, and then the next picture
+        if film { s.painter.film_tiles(mut k, 7u32, false, false)? }
+        else { let _ = s.draw(mut k, a, alpha)?; frames += 1u32 }
+        let _ = sent_and_heard(ctx, mut k, mut s)?
+        s.stream(mut k, mut files)?
+        let got = read_wanted(tiles)
+        pages += got
+        let more = read_wanted(maps) + got > 0u64 || s.is_loading(files) || s.painter.wear.tiles.report().staged > 0u64
+        calm = if more { 0u32 } else { calm + 1u32 }
+        if calm >= TILE_CALM { break }
+    }
+    if film { s.painter.film_tiles(mut k, 8u32, false, false)? }
+    let now = s.painter.wear.tiles.report()
+    // The report counts what was missing when the last picture was heard.
+    let missing = if s.painter.wear.tiles.requests().is_empty() { 0u32 } else { now.missing_tiles }
+    s.reset_cut()
+    .Ok(.Some(StillTiles {
+        frames, pages, resident: now.resident_tiles, missing, blurred: now.blurred_layers
+        settled: calm >= TILE_CALM && missing == 0u32
+    }))
+}
+
+/// How much neighbouring pixels differ on average, along the rows of a picture.
+priv fn stripes_seen(path: str) -> f64 needs { std.sys.Fs } {
+    let png = std.sys.Fs.read(path) catch { _ => return -1.0 }
+    let img = art.png_decode_rgba(png.view_of()) catch { _ => return -1.0 }
+    let (sum, n) = (0.0f64, 0.0f64)
+    for y in 0u64..img.height.to_u64() {
+        for x in 2u64..img.width.to_u64() {
+            let at = (y * img.width.to_u64() + x) * 4u64
+            sum += std.f64.abs(img.rgba[at + 1u64].to_f64() - img.rgba[at - 7u64].to_f64())
+            n += 1.0
+        }
+    }
+    sum / n
+}
+
+test "a still waits for the fine tiles of what it shows" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, std.sys.SystemFs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let (dir, work) = ("/tmp/pe-still-tiles-test", "/tmp/pe-still-tiles-work")
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let _ = try std.sys.Fs.remove_tree(work)
+        defer { let _ = try std.sys.Fs.remove_tree(dir); let _ = try std.sys.Fs.remove_tree(work) }
+        for one in ["scenes", "assets", ".engine/blobs"] { let _ = try std.sys.Fs.make_dir_all("${dir}/${one}") }
+        // Stripes of one texel, which any smaller level of the texture averages away
+        let edge = 1024u32
+        let (color, response) = (Vec.with_capacity<u8>(4u64 << 20u64), Vec.with_capacity<u8>(4u64 << 20u64))
+        for i in 0u32..edge * edge {
+            let v = if i % 2u32 == 0u32 { 235u8 } else { 20u8 }
+            for b in [v, v, v, 255u8] { color.push(b) }
+            for b in [128u8, 128u8, 230u8, 0u8] { response.push(b) }
+        }
+        let bytes = art.vt_encode_surface_stream(art.SurfaceEncodeSpec { slot: 5u32, flags: art.MAT_FLAG_MODEL, texture_edge: edge, force_virtual: true, relief: false }, edge, edge, color.view_of(), response.view_of())?
+        let digest = pe_codec.digest(bytes.view_of())
+        let about = "{\"id\":\"stripes\",\"format\":\"surface\",\"source\":\"assets/stripes.surface\",\"digest\":\"${digest}\",\"bytes\":${bytes.len()},\"license\":\"CC0-1.0\",\"distribute\":true,\"settings\":{\"kind\":\"surface\",\"slot\":5,\"flags\":${art.MAT_FLAG_MODEL}}}"
+        let _ = try std.sys.Fs.write("${dir}/.engine/blobs/${digest}", bytes)
+        let _ = try std.sys.Fs.write("${dir}/assets/stripes.asset.json", std.bytes.of_str(about))
+        let game = "{\"schema\":1,\"id\":\"st\",\"name\":\"ST\",\"version\":\"0.1.0\",\"scene\":\"main\",\"seed\":1,\"terrain\":{\"form\":\"flat\"},\"environment\":{\"sun\":[0.2,0.5,0.9],\"sunStrength\":2.0}}"
+        let scene = "{\"scene\":\"main\",\"entities\":[{\"id\":\"cam\",\"components\":{\"Transform\":{\"translation\":[0,3,5]},\"Camera\":{\"target\":[0,3,0],\"fov\":5}}},{\"id\":\"wall\",\"components\":{\"Transform\":{\"translation\":[0,3,0]},\"Visual\":{\"kind\":\"box\",\"size\":[6,6,1],\"color\":\"#ffffff\",\"material\":\"stripes\"}}}]}"
+        let _ = try std.sys.Fs.write("${dir}/game.json", std.bytes.of_str(game))
+        let _ = try std.sys.Fs.write("${dir}/scenes/main.scene.json", std.bytes.of_str(scene))
+
+        let s = PreviewWorkerSession.open(work, 640u32, 360u32, .None)
+        defer { s.close() }
+        if !s.backend.has_wgpu_native { return }
+        let ask = |mut to: PreviewWorkerSession, name: str, more: str| -> std.json.Value {
+            let (said, _) = pwe_dispatch_request(mut to, "{\"project\":\"${dir}\",\"resolution\":[640,360],\"outputPng\":\"${work}/${name}.png\"${more}}")
+            std.json.Value.parse(said) catch { _ => std.json.Value.Null }
+        }
+        // Everything has come, few pictures were needed for it, and the stripes show.
+        let whole = |rows: Option<std.json.Value>, count: u64| {
+            let .Some(.List { items }) = rows else { assert false; return }
+            std.test.assert_eq("views", items.len(), count)
+            for i in 0u64..items.len() {
+                let said = std.json.encode<std.json.Value>(items[i])
+                std.test.assert_eq("${said}", pwe_j_bool(items[i], "settled", false) && pwe_j_u32(items[i], "missingTiles", 9u32) == 0u32, true)
+                std.test.assert_eq("${said}", pwe_j_u32(items[i], "residentTiles", 0u32) > 0u32 && pwe_j_u32(items[i], "frames", 999u32) < 100u32, true)
+            }
+        }
+        let own = "{\"eye\":[0,3,5],\"target\":[0,3,0],\"fov\":5}"
+        let other = "{\"eye\":[1.7,4,5],\"target\":[1.7,4,0],\"fov\":5}"
+        for (name, warmup) in [("cold", 2u32), ("lit", 16u32)] {
+            whole(pwe_j_get(ask(mut s, name, ",\"op\":\"capture\",\"warmup\":${warmup},\"views\":[${own},${other}]"), "virtualTiles"), 2u64)
+            let seen = stripes_seen("${work}/${name}.png")
+            std.test.assert_eq("${name} shows ${seen}", seen > 25.0, true)
+        }
+        // A scene that is asked for again brings the tiles of another place too.
+        for (name, camera) in [("first", own.clone()), ("second", other.clone())] {
+            whole(pwe_j_get(ask(mut s, name, ",\"op\":\"capture\",\"warmup\":2,\"revision\":\"r1\",\"stageKey\":\"k1\",\"session\":\"s1\",\"camera\":${camera}"), "virtualTiles"), 1u64)
+            let seen = stripes_seen("${work}/${name}.png")
+            std.test.assert_eq("${name} shows ${seen}", seen > 25.0, true)
+        }
+        let swept = ask(mut s, "sweep", ",\"op\":\"sweep\",\"outDir\":\"${work}\",\"series\":[{\"samples\":[{\"tick\":0,\"camera\":${own}}]}]")
+        let .Some(.List { items: tiles }) = pwe_j_get(swept, "tiles") else { assert false; return }
+        assert tiles.len() == 1u64 && pwe_j_bool(pwe_j_get(tiles[0u64], "virtualTiles") ?? std.json.Value.Null, "settled", false)
+        // An exposure of a film
+        let film = ask(mut s, "film", ",\"op\":\"capture\",\"warmup\":0,\"filmLinear\":true,\"passes\":[\"color\"],\"camera\":${own}")
+        whole(pwe_j_get(film, "virtualTiles"), 1u64)
+        let seen = stripes_seen("${work}/film.png")
+        std.test.assert_eq("film shows ${seen}", seen > 25.0, true)
+    }
+}

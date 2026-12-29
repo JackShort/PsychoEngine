@@ -41,17 +41,19 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     let s = pe_stage.RunningScene.open(mut keeper, move pack, a, pe_stage.SceneOptions {
         drawn: size, shown: size, tier, binding: b.largest_binding(), notes: b.material_notes(), jitter: still.jitter
     })?
-    let (maps, pages) = (files.reader(.Maps), files.page_reader())
-    defer { maps.close(); pages.close() }
+    let (maps, tiles, pages) = (files.reader(.Maps), files.reader(.Tiles), files.page_reader())
+    defer { maps.close(); tiles.close(); pages.close() }
     for shown in 1u32..STILL_LOADING {
         s.stream(mut keeper, mut files)?
         s.settle(mut keeper, a)?
         let _ = sent_and_heard(ctx, mut keeper, mut s)?
         let (map, page) = (maps.step(), pages.step())
+        let _ = read_wanted(tiles)
         // What the first pictures show says which triangles and maps are wanted at all.
         if grows && shown < STILL_LOOKS || map || page || s.is_loading(files) { continue }
         if still.warmup < LIGHT_WARMUP || shown >= LIGHT_PICTURES || !s.painter.light_settling() { break }
     }
+    let _ = settle_tiles(ctx, mut keeper, mut s, a, 1.0f32, mut files, maps, tiles)?
     let warm = StillWarmup {}
     while warm.more(still.warmup) {
         s.draw(mut keeper, a, 1.0f32)?
@@ -67,7 +69,7 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
 
 /// Sends the picture and waits for what the card has counted in it, so that every still of a scene
 /// comes about in the same way.
-priv fn sent_and_heard(ctx: u64, mut k: pe_render.Keeper, mut s: pe_stage.RunningScene) -> Result<pe.ffi.wgpu.PeWgpuExecReport, str> needs { pe.ffi.wgpu.WgpuRaw } {
+fn sent_and_heard(ctx: u64, mut k: pe_render.Keeper, mut s: pe_stage.RunningScene) -> Result<pe.ffi.wgpu.PeWgpuExecReport, str> needs { pe.ffi.wgpu.WgpuRaw } {
     let report = send_and_wait(ctx, mut k)?
     for (request, size) in s.awaits() {
         let bytes = Vec.filled<u8>(size, 0u8)

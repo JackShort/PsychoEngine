@@ -554,14 +554,16 @@ priv fn gd_run_once(
     if stream_root is .Some(_) { gd_prepare_cells(mut feed, mut running, mut keeper, mut files, proj_for_run, run.state().play, 1.0f32)? }
 
     // 5. Stream model detail pages & textures until settled at `prev_tick`
-    let (maps, pages) = (files.reader(.Maps), files.page_reader())
-    defer { maps.close(); pages.close() }
+    let (maps, tiles, pages) = (files.reader(.Maps), files.reader(.Tiles), files.page_reader())
+    defer { maps.close(); tiles.close(); pages.close() }
     for step_i in 0u32..160u32 {
         running.stream(mut keeper, mut files)?
         let _ = gd_draw_step(ctx, mut keeper, mut running, run.state().play, prev_sec, step_i == 0u32, false, true, lights, 1.0f32)?
         let (m_busy, p_busy) = (maps.step(), pages.step())
+        let _ = read_wanted(tiles)
         if step_i >= 4u32 && !m_busy && !p_busy && !running.is_loading(files) { break }
     }
+    let waited = settle_tiles(ctx, mut keeper, mut running, run.state().play, 1.0f32, mut files, maps, tiles)?
 
     // The fields which had placeholders when settling began now see
     // the uploaded mesh pages, including a diagnosis of tick zero.
@@ -577,6 +579,7 @@ priv fn gd_run_once(
         let _ = gd_draw_step(ctx, mut keeper, mut running, run.state().play, prev_sec, wi == 0u32, false, false, lights, 1.0f32)?
         let _ = maps.step()
         let _ = pages.step()
+        let _ = read_wanted(tiles)
     }
 
     // 6. Advance exactly 1 tick (`prev_tick` -> `tick`) & draw the SINGLE committed frame!
@@ -857,6 +860,7 @@ priv fn gd_run_once(
     rw.field_u64("warmup", warmup.to_u64())
     rw.field_f64("alpha", alpha.to_f64())
     rw.field_str("temporal", "one held camera warmup followed by a committed frame without jitter")
+    if waited is .Some(row) { rw.key("virtualTiles"); row.write(mut rw) }
     rw.end_object()
 
     gd_field_json(mut rw, "pose", scene_rep.pose_json)

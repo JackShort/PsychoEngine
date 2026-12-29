@@ -1166,6 +1166,7 @@ struct PweStageRenderOut {
     draws: u32
     card_bytes: u64
     geometry_pages: Vec<PweGeometryPagesRow>
+    virtual_tiles: Vec<StillTiles> = []
     lenses: Vec<PweViewLens>
 }
 
@@ -3629,8 +3630,8 @@ priv fn pwe_render_stage_views_once(
         rs.options.jitter = false
     }
 
-    let (maps_reader, pages_reader) = (pack_files.reader(.Maps), pack_files.page_reader())
-    defer { maps_reader.close(); pages_reader.close() }
+    let (maps_reader, tiles_reader, pages_reader) = (pack_files.reader(.Maps), pack_files.reader(.Tiles), pack_files.page_reader())
+    defer { maps_reader.close(); tiles_reader.close(); pages_reader.close() }
     pwe_upload_mesh_pages(ctx, mut keeper, mut rs, mut pack_files, mut pages_reader, mut maps_reader, pack_prefix)?
 
     let (init_res, init_total) = pwe_resident_page_count(rs)
@@ -3638,6 +3639,7 @@ priv fn pwe_render_stage_views_once(
 
     let view_images = Vec.with_capacity<Vec<u8>>(views.len())
     let geometry_pages = Vec.new<PweGeometryPagesRow>()
+    let virtual_tiles = Vec.new<StillTiles>()
     let rendered_lenses = Vec.with_capacity<PweViewLens>(views.len())
     let total_draws = 0u32
     let cells = StreamedCellFeed {}
@@ -3721,6 +3723,8 @@ priv fn pwe_render_stage_views_once(
             })
         }
 
+        if settle_tiles(ctx, mut keeper, mut rs, a, prep.alpha, mut pack_files, maps_reader, tiles_reader)? is .Some(row) { virtual_tiles.push(row) }
+
         // Let bounced light (and any remaining textures/sky) settle before visible draws.
         let need_light = rs.is_loading(pack_files) || still.warmup >= LIGHT_WARMUP
         if need_light {
@@ -3731,6 +3735,7 @@ priv fn pwe_render_stage_views_once(
                 let _ = rs.settle(mut keeper, a)?
                 let _ = pwe_sent_and_heard(ctx, mut keeper, mut rs)?
                 let map = maps_reader.step()
+                let _ = read_wanted(tiles_reader)
                 if map || rs.is_loading(pack_files) { continue }
                 if still.warmup < LIGHT_WARMUP || !rs.painter.light_settling() { break }
             }
@@ -3768,7 +3773,7 @@ priv fn pwe_render_stage_views_once(
                 frame: .None, gpu_views: move gpu_views, missing_cells: move missing_cells,
                 width: size[0u64], height: size[1u64], rgba: [], adapter: b.gpu_adapter.clone(),
                 draws: report.draw_calls, card_bytes: keeper.total(),
-                geometry_pages: move geometry_pages, lenses: move rendered_lenses,
+                geometry_pages: move geometry_pages, virtual_tiles: move virtual_tiles, lenses: move rendered_lenses,
             })
         }
         let warm = StillWarmup {}
@@ -3813,7 +3818,8 @@ priv fn pwe_render_stage_views_once(
         (size[0u64], size[1u64], move single_img)
     } else { pwe_compose_grid_rgba8(view_images.view_of(), size[0u64], size[1u64])? }
     let card_bytes = keeper.total()
-    let can_cache_warm = !paged && !rs.is_loading(pack_files) && !separate && !prep.motion && prep.film is .None
+    // A scene that stays has no files, and another view of it would want other tiles.
+    let can_cache_warm = !paged && !rs.is_loading(pack_files) && !rs.painter.wear.has_tiles() && !separate && !prep.motion && prep.film is .None
         && prep.stream_root is .None && prep.fluids is .None && prep.ocean.is_empty()
         && prep.debris.packets.is_empty() && lead.saved.is_empty() && passes.is_empty()
     if can_cache_warm && warm_key is .Some(wkey) {
@@ -3846,6 +3852,7 @@ priv fn pwe_render_stage_views_once(
         draws: total_draws
         card_bytes
         geometry_pages: move geometry_pages
+        virtual_tiles: move virtual_tiles
         lenses: move rendered_lenses
     })
 }
@@ -4276,6 +4283,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
     let tile_ticks = Vec.new<u32>()
     let tile_shas = Vec.new<str>()
     let tile_files = Vec.new<str>()
+    let waits = Vec.new<Vec<StillTiles>>()
 
     let has_series = false
     if pwe_j_get(req, "series") is .Some(.List { items: series_items }) {
@@ -4314,6 +4322,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
                     if (try std.sys.Fs.write("${out_dir}/${tfile}", tpng)).is_err() {
                         return pwe_err_json("failed writing sweep tile '${tfile}'")
                     }
+                    waits.push(move seen.virtual_tiles)
                     tiles.push(move seen.rgba)
                     labels.push(sl)
                     tile_ticks.push(st)
@@ -4347,6 +4356,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
                         .Ok(sv) => move sv
                         .Err(e) => return pwe_err_json(e)
                     }
+                    waits.push(move seen.virtual_tiles)
                     move seen.rgba
                 }
                 .None => {
@@ -4411,6 +4421,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
         jw.field_str("label", labels[i])
         jw.field_u64("tick", tile_ticks[i].to_u64())
         jw.field_str("file", tile_files[i])
+        if i < waits.len() { for row in waits[i] { jw.key("virtualTiles"); row.write(mut jw) } }
         jw.field_str("sha256", tile_shas[i])
         jw.end_object()
     }
@@ -5776,6 +5787,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
 
     let out_w = width
     let out_h = height
+    let virtual_tiles = Vec.new<StillTiles>()
     let geometry_pages = Vec.new<PweGeometryPagesRow>()
     let out_lenses = Vec.new<PweViewLens>()
     let out_cells = Vec.new<u64>()
@@ -5788,6 +5800,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
     out_w = seen.width
     out_h = seen.height
     geometry_pages = move seen.geometry_pages
+    virtual_tiles = move seen.virtual_tiles
     out_lenses = move seen.lenses
     out_cells = move seen.missing_cells
     frame_meta = seen.frame
@@ -5910,6 +5923,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
         jb.raw(",\"geometryPages\":")
         pwe_write_geometry_pages_json(mut jb, geometry_pages.view_of())
     }
+    if !virtual_tiles.is_empty() { jb.raw(",\"virtualTiles\":"); jb.raw(still_tiles_json(virtual_tiles.view_of())) }
     if !out_cells.is_empty() {
         jb.raw(",\"streamedCells\":")
         jb.raw(pwe_streamed_cells_json(out_cells.view_of()))
