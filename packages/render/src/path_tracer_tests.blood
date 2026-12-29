@@ -356,6 +356,31 @@ test "pt_slopes: an unknown type is level and named" {
     assert std.text.contains(code, "((m * p.base)*0.)")
 }
 
+test "pt_slopes: the report names materials by their ids" {
+    let masters = pe_codec.SortedMap.new<str>()
+    // A slope of a type that the path tracer cannot read, in two hooks of the second master with code
+    let slope = "let m = mat3x3f(vec3f(p.uv, 1.0), vec3f(p.uv, 1.0), vec3f(p.uv, 1.0)); let d = dpdx(m * vec3f(1.0));"
+    let _ = masters.insert("a-plain", "{\"color\":\"#ff0000\"}")
+    let _ = masters.insert("b-calm", "{\"surface\":\"var o = oe_surface(p); o.base = vec3f(1.0); return o;\"}")
+    let _ = masters.insert("c-steep", "{\"blend\":\"masked\",\"surface\":\"var o = oe_surface(p); ${slope} o.base = d; return o;\",\"mask\":\"${slope} return d.x;\"}")
+    let issues: Vec<world.Issue> = []
+    let library: Option<world.MaterialLibrary> = .Some(world.MaterialLibrary.from_texts(pe_codec.SortedMap.new<str>(), masters, pe_codec.SortedMap.new<str>(), mut issues))
+    assert issues.is_empty()
+    let .Ok(forward) = path_forward_source(true, true, true, Signals {}, .None) else { assert false; return }
+    let dev = pe_gpu_abi.GpuDevice.new(64u32, 64u32, 1u64)
+    let volumes: [(str, str); 0] = []
+    let .Ok(kernels) = PathTracerKernels.create(mut dev, "steep", forward, false, library, volumes) else { assert false; return }
+    assert kernels.level == ["c-steep"]
+    let gaps = path_collect_gaps(PathGapInputs { level_materials: kernels.level.clone() })
+    assert gaps.len() == 1u64 && gaps[0u64].feature == "a screen derivative in the material c-steep"
+
+    // Materials of a screen graph count from 0 and have a name of their own.
+    let graph = world.ScreenGraph { version: 1u32, budget: world.GraphBudget { width: 64u32, height: 64u32, bytes: 1048576u64, operations_per_pixel: 16u32 }, materials: [world.GraphMaterial { id: "wet" }, world.GraphMaterial { id: "rust" }] }
+    let hooks = ["custom_surface_1", "oe_custom_surface_1", "oe_custom_mask_2", "oe_custom_surface_2", "custom_surface_9", "oe_custom_surface_9"]
+    assert path_hook_owners(hooks, .Some(graph), library) == ["rust", "b-calm", "c-steep"]
+    assert path_hook_owners(hooks, .None, .None).is_empty()
+}
+
 // ---------------------------------------------------------------------------
 // 3. `volumes.rs` Tests (Plugin Namespacing, Binding Offsets, Budget)
 // ---------------------------------------------------------------------------

@@ -765,6 +765,25 @@ pub fn PathPace.learn(mut p: PathPace, bands: [(u64, u64)], ms: f64) {
 // Flags, Gaps, Noise Metric & Point Readout (`path_tracer.rs`)
 // ---------------------------------------------------------------------------
 
+/// The ids of the materials that these hooks in the shader belong to. A graph of the project numbers its
+/// materials from 0 and has the names `custom_surface_N`; all other hooks have the number of a master.
+pub fn path_hook_owners(hooks: [str], graph: Option<world.ScreenGraph>, materials: Option<world.MaterialLibrary>) -> Vec<str> {
+    let out: Vec<str> = []
+    for hook in hooks {
+        let end = std.text.rfind(hook, "_") catch { _ => continue }
+        let number = std.num.parse_u32(hook[end + 1u64..hook.len]) catch { _ => continue }
+        let own = graph is .Some(_) && hook[0u64..end] == "custom_surface"
+        let found: Option<str> = if own {
+            match graph { .Some(g) => if number.to_u64() < g.materials.len() { .Some(g.materials[number.to_u64()].id.clone()) } else { .None }, .None => .None }
+        } else {
+            match materials { .Some(l) => l.master_with(number), .None => .None }
+        }
+        let .Some(id) = found else { continue }
+        if out.is_empty() || out[out.len() - 1u64] != id { out.push(id) }
+    }
+    out
+}
+
 /// Computes triangle flags for a placed model (`path_tracer.rs::model_flags`).
 @deterministic
 pub fn path_model_flags(
@@ -1084,6 +1103,7 @@ pub fn PathTracerKernels.create(
     rtt: bool,
     materials: Option<world.MaterialLibrary>,
     plugins: [(str, str)],
+    graph: Option<world.ScreenGraph> = .None,
 ) -> Result<PathTracerKernels, str> {
     let cap_raw = path_capture_source(forward)?
     let cap_wgsl = linked_text(cap_raw, TextOptions { lighting: true }) catch {
@@ -1139,7 +1159,7 @@ pub fn PathTracerKernels.create(
 
     let params = match materials { .Some(lib) => path_own_params(lib), .None => false }
     .Ok(PathTracerKernels {
-        key: key.clone(), params, level: move level
+        key: key.clone(), params, level: path_hook_owners(level.view_of(), graph, materials)
         capture_models, capture_props, capture_ground, capture_copies, capture_given
         trace_code: move trace_raw, trace, bake, air, mirror, noise, picture, resolve
         clean_ready, clean_picture, svgf_temporal, svgf_moments, svgf_atrous, table: path_lobe_table()
