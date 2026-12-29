@@ -37,6 +37,11 @@ pub struct MaterialMoves {
     pub alpha: f32 = 1.0f32
 }
 
+/// Those that a running game has set, for a picture `alpha` of the way from the tick before.
+pub fn MaterialMoves.of(rt: world.ArcadeRuntime, alpha: f32) -> MaterialMoves {
+    MaterialMoves { current: world.copy_named_materials(rt.named_materials), previous: world.copy_named_materials(rt.previous_named_materials), alpha }
+}
+
 /// What a project says of one material, and where it lies in this frame.
 @derive(Copy)
 priv struct TableEntry {
@@ -234,12 +239,12 @@ pub struct OwnRows {
     pub serial: u64
 }
 
+/// The rows of all materials that a project writes itself, in one frame. `MaterialRows` has them on the card.
 pub struct GameMaterialTable {
     /// Whether the project has a material with code. Without one nothing of this is needed.
     pub enabled: bool
     /// Zero, or the number of the master with a surface of its own that the ground wears
     pub terrain_master: u32
-    pub buffer: pe_gpu_abi.Buffer
     /// Goes up when any material differs from what it was in the last frame.
     pub epoch: u64
     /// The IDs of all masters with code and of their instances, sorted, and what is known of each
@@ -262,8 +267,6 @@ pub struct GameMaterialTable {
     order: Vec<u32>
     /// The rows in use
     data: Vec<CardNumber>
-    data_mirror: SentMirror = SentMirror.new(256u64)
-    own_mirror: SentMirror = SentMirror.new(256u64)
     finder: RowFinder
     /// First row and number of rows of each entry of `finder`
     packed: Vec<[u32; 2]>
@@ -286,10 +289,9 @@ pub fn game_material_flags(m: world.MasterMaterial, r: world.ResolvedMaterial) -
 }
 
 /// `limit` is what the card can bind as one storage buffer, in bytes. `ground` names the material of the ground.
-pub fn GameMaterialTable.new(mut k: Keeper, l: world.MaterialLibrary, ground: str, limit: u64) -> GameMaterialTable fails { KeepError, pe_gpu_abi.AbiError } {
-    let buffer = k.buffer(.Rest, "custom material params", world.MAX_MATERIAL_ROWS * PARAM_ROW_BYTES, gpu.BUF_STORAGE)?
+pub fn GameMaterialTable.new(l: world.MaterialLibrary, ground: str, limit: u64) -> GameMaterialTable {
     let t = GameMaterialTable {
-        enabled: false, terrain_master: 0u32, buffer, epoch: 0u64, ids: [], entries: [], layouts: [], bends: [], surface_lanes: [], values: [], starts: [], shown: []
+        enabled: false, terrain_master: 0u32, epoch: 0u64, ids: [], entries: [], layouts: [], bends: [], surface_lanes: [], values: [], starts: [], shown: []
         ground: NO_SET, order: [], data: Vec.filled<CardNumber>(FIRST_PARAM_ROW.to_u64() * 4u64, CardNumber { bits: 0u32 }), finder: RowFinder.new(), packed: []
         limit: std.num.min(limit / PARAM_ROW_BYTES, 0xffff_ffffu64), crowded: false, fresh: true, own: RowSets.new(), scratch: []
     }
@@ -297,7 +299,16 @@ pub fn GameMaterialTable.new(mut k: Keeper, l: world.MaterialLibrary, ground: st
     t
 }
 
-/// Takes over the materials of a project, with the same buffer.
+/// The table of a scene in its first frame, whose ground wears no material with code. The running scene,
+/// its copy for rays and the picture that a path trace starts from all get their rows here, so that a
+/// material has the same ones wherever a piece was painted from it.
+pub fn GameMaterialTable.of_scene(l: world.MaterialLibrary, limit: u64, moves: MaterialMoves, layer_of: |str| -> u32) -> GameMaterialTable {
+    let t = GameMaterialTable.new(l, "", limit)
+    t.begin_frame(moves, [], layer_of)
+    t
+}
+
+/// Takes over the materials of a project.
 pub fn GameMaterialTable.refresh(mut t: GameMaterialTable, l: world.MaterialLibrary, ground: str) {
     t.enabled = l.programmed()
     t.ids.clear()
@@ -639,27 +650,39 @@ pub fn GameMaterialTable.bends_scene(t: GameMaterialTable, master: u32) -> bool 
 /// How many rows a frame has of the materials themselves.
 pub fn GameMaterialTable.rows(t: GameMaterialTable) -> u64 { t.data.len() / 4u64 }
 
-/// Sends the rows in use. True when they needed a larger buffer: then every group that holds the old
-/// one must be made again.
-pub fn GameMaterialTable.upload(mut t: GameMaterialTable, mut k: Keeper) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+/// The rows of a table on the card, for whoever shows them, and what was sent of them.
+pub struct MaterialRows {
+    pub buffer: pe_gpu_abi.Buffer
+    data: SentMirror = SentMirror.new(256u64)
+    own: SentMirror = SentMirror.new(256u64)
+}
+
+/// With room for the rows of most projects.
+pub fn MaterialRows.new(mut k: Keeper) -> MaterialRows fails { KeepError, pe_gpu_abi.AbiError } {
+    MaterialRows { buffer: k.buffer(.Rest, "custom material params", world.MAX_MATERIAL_ROWS * PARAM_ROW_BYTES, gpu.BUF_STORAGE)? }
+}
+
+/// Sends the rows in use that changed. True when they needed a larger buffer: then every group that holds
+/// the old one must be made again.
+pub fn MaterialRows.send(mut r: MaterialRows, mut k: Keeper, t: GameMaterialTable) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
     if !t.enabled { return false }
     let bytes = (if t.own.rows.is_empty() { t.data.len() } else { t.own.from * 4u64 + t.own.rows.len() }) * 4u64
-    let grows = bytes > t.buffer.size
+    let grows = bytes > r.buffer.size
     if grows {
         // Twice the room, so that a battle that builds up does this a few times and not in every frame
         let wide = 1u64
         while wide < bytes { wide *= 2u64 }
         let made = k.buffer(.Rest, "custom material params", std.num.min(wide, t.limit * PARAM_ROW_BYTES), gpu.BUF_STORAGE)?
-        k.release_buffer(.Rest, t.buffer)
-        t.buffer = made
+        k.release_buffer(.Rest, r.buffer)
+        r.buffer = made
     }
-    t.data_mirror.send(mut k.dev, t.buffer, std.pod.vec_as_bytes(t.data))?
+    r.data.send(mut k.dev, r.buffer, std.pod.vec_as_bytes(t.data))?
     if !t.own.rows.is_empty() {
         let own_at = t.own.from * PARAM_ROW_BYTES
-        t.data_mirror.clip(own_at)
-        t.own_mirror.send_at(mut k.dev, t.buffer, own_at, std.pod.vec_as_bytes(t.own.rows))?
+        r.data.clip(own_at)
+        r.own.send_at(mut k.dev, r.buffer, own_at, std.pod.vec_as_bytes(t.own.rows))?
     } else {
-        t.own_mirror.invalidate()
+        r.own.invalidate()
     }
     grows
 }

@@ -218,6 +218,86 @@ test "gpu_path_tracer_glass_pane_and_mirror_metal_gpu" {
     }
 }
 
+/// A project's own materials: a master, an instance with values of its own, one that cuts holes and one
+/// that moves vertices, in front of a blue wall and beside a box without any.
+test "path trace: self-written materials show their own colour, holes and vertices" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let wdir = "/tmp/pe-test-gpu-pt-own-materials"
+        let _ = try std.sys.Fs.remove_tree(wdir)
+        defer { let _ = try std.sys.Fs.remove_tree(wdir) }
+        let game_json = "{\"schema\":1,\"id\":\"pt-pm\",\"name\":\"PM\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":3600,\"rules\":\"game\",\"environment\":{\"sun\":[-0.4,0.8,0.3],\"sunStrength\":0,\"sky\":{\"brightness\":0,\"ambient\":0},\"clouds\":0,\"fog\":0,\"vegetation\":0,\"wind\":0,\"exposure\":1},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}"
+        let scene_json = pt_test_scene_json([
+            "{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,2,8]},\"Camera\":{\"target\":[0,2,0],\"fov\":45}}}",
+            "{\"id\":\"wall\",\"name\":\"wall\",\"components\":{\"Transform\":{\"translation\":[0,2,-2]},\"Visual\":{\"kind\":\"box\",\"size\":[16,10,0.1],\"roughness\":1,\"color\":\"#0000ff\",\"emission\":1}}}",
+            "{\"id\":\"master\",\"name\":\"master\",\"components\":{\"Transform\":{\"translation\":[-3,2,0]},\"Visual\":{\"kind\":\"box\",\"size\":[1,1,1],\"roughness\":1,\"color\":\"#808080\",\"material\":\"paint\"}}}",
+            "{\"id\":\"instance\",\"name\":\"instance\",\"components\":{\"Transform\":{\"translation\":[-1.5,2,0]},\"Visual\":{\"kind\":\"box\",\"size\":[1,1,1],\"roughness\":1,\"color\":\"#808080\",\"material\":\"paint-green\"}}}",
+            "{\"id\":\"plain\",\"name\":\"plain\",\"components\":{\"Transform\":{\"translation\":[0,2,0]},\"Visual\":{\"kind\":\"box\",\"size\":[1,1,1],\"roughness\":1,\"color\":\"#ffff00\",\"emission\":1}}}",
+            "{\"id\":\"cut\",\"name\":\"cut\",\"components\":{\"Transform\":{\"translation\":[1.5,2,0]},\"Visual\":{\"kind\":\"box\",\"size\":[1,1,1],\"roughness\":1,\"color\":\"#808080\",\"material\":\"fence\"}}}",
+            "{\"id\":\"moved\",\"name\":\"moved\",\"components\":{\"Transform\":{\"translation\":[3,0.8,0]},\"Visual\":{\"kind\":\"box\",\"size\":[1,1,1],\"roughness\":1,\"color\":\"#808080\",\"material\":\"lift\"}}}",
+        ])
+        assert pt_test_write_project(wdir, game_json, scene_json) is .Ok(_)
+        let texts: [(str, str); 4] = [
+            ("materials/paint", "{\"params\":{\"tone\":{\"kind\":\"color\",\"default\":\"#ff0000\"},\"strength\":{\"kind\":\"scalar\",\"default\":2}},\"surface\":\"var o = oe_surface(p);\\no.base = vec3f(0.0);\\no.emission = params.tone * params.strength;\\nreturn o;\"}"),
+            ("materials/fence", "{\"blend\":\"masked\",\"params\":{\"tone\":{\"kind\":\"color\",\"default\":\"#ffffff\"},\"strength\":{\"kind\":\"scalar\",\"default\":1},\"height\":{\"kind\":\"scalar\",\"default\":2}},\"surface\":\"var o = oe_surface(p);\\no.base = vec3f(0.0);\\no.emission = params.tone * params.strength;\\nreturn o;\",\"mask\":\"return select(0.0, 1.0, p.position.y > params.height);\"}"),
+            ("materials/lift", "{\"maxDisplacementMeters\":2,\"params\":{\"tone\":{\"kind\":\"color\",\"default\":\"#ff00ff\"},\"strength\":{\"kind\":\"scalar\",\"default\":1},\"rise\":{\"kind\":\"scalar\",\"default\":1.5}},\"surface\":\"var o = oe_surface(p);\\no.base = vec3f(0.0);\\no.emission = params.tone * params.strength;\\nreturn o;\",\"vertex\":\"var o = oe_vertex(v);\\no.offset = vec3f(0.0, params.rise, 0.0);\\nreturn o;\"}"),
+            ("material-instances/paint-green", "{\"parent\":\"paint\",\"params\":{\"tone\":\"#00ff00\",\"strength\":3}}"),
+        ]
+        for folder in ["materials", "material-instances"] { assert (try std.sys.Fs.make_dir_all("${wdir}/${folder}")) is .Ok(_) }
+        for one in texts { assert (try std.sys.Fs.write("${wdir}/${one.0}.json", std.bytes.of_str(one.1))) is .Ok(_) }
+
+        let w = 320u32; let h = 180u32
+        let backend = NativeGpuBackend.open_headless(w, h, .None)
+        defer { backend.close() }
+        assert backend.has_wgpu_native && backend.wgpu_ctx != 0u64
+        let read = read_folder(wdir)
+        for issue in read.issues { std.sys.Stdio.eprintln("${issue.path}: ${issue.message}") }
+        assert read.issues.is_empty() && read.library.programmed()
+        let library: Option<world.MaterialLibrary> = .Some(move read.library)
+        let proj = move read.project
+        let (pic, limits, _lacks) = opening_picture(wdir, proj, backend, .Standard, w, h, .None, library)
+        let air = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
+        let req = pe_render.PathTraceRequest {
+            core: pe_render.PathTraceOptions { samples: 16u32, bounces: 0u32, seed: 5u32, ..pe_render.PathTraceOptions {} }
+            ..pe_render.PathTraceRequest {}
+        }
+        let out = match gpu_path_trace_scene(mut backend, pic, proj, library, limits, move air, req, [], .None) {
+            .Ok(o) => move o
+            .Err(why) => { std.sys.Stdio.eprintln("trace of self-written materials: ${why}"); assert false; return }
+        }
+        assert out.validation_errors == 0u32
+        let eye: [f32; 3] = [0.0f32, 2.0f32, 8.0f32]
+        let tgt: [f32; 3] = [0.0f32, 2.0f32, 0.0f32]
+        // Where to look, and the light that has to come from there
+        let wanted: [([f32; 3], [f64; 3], str); 7] = [
+            ([-3.0f32, 2.0f32, 0.5f32], [2.0, 0.0, 0.0], "the master"),
+            ([-1.5f32, 2.0f32, 0.5f32], [0.0, 3.0, 0.0], "its instance"),
+            ([0.0f32, 2.0f32, 0.5f32], [1.0, 1.0, 0.0], "the box without a material"),
+            ([1.5f32, 2.25f32, 0.5f32], [1.0, 1.0, 1.0], "what the mask keeps"),
+            ([1.5f32, 1.75f32, 0.5f32], [0.0, 0.0, 1.0], "the wall behind the hole"),
+            ([3.0f32, 2.3f32, 0.5f32], [1.0, 0.0, 1.0], "where the vertices moved to"),
+            ([3.0f32, 0.8f32, 0.5f32], [0.0, 0.0, 1.0], "where they were"),
+        ]
+        let at = [pt_test_project(eye, tgt, 45.0f32, w, h, one.0) for one in wanted]
+        let seen = pe_render.sample_path_points(out.sums.view_of(), [w, h], out.samples, at.view_of())
+        let good = true
+        for i in 0u64..wanted.len() {
+            let got = seen[i].rgb
+            for k in 0u64..3u64 { if std.f64.abs(got[k] - wanted[i].1[k]) > 0.03 { good = false } }
+            std.sys.Stdio.eprintln("[own materials] ${wanted[i].2}: ${got[0u64]} ${got[1u64]} ${got[2u64]}")
+        }
+        assert good
+    }
+}
+
 test "gpu_path_tracer_denoiser_noise_passes_and_views_metal_gpu" {
     provide {
         std.sys.SystemFs,

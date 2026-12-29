@@ -247,6 +247,8 @@ pub struct PainterPath {
     kernels: Option<PathTracerKernels> = .None
     job: Option<PainterPathJob> = .None
     bake: Option<PainterBakeJob> = .None
+    /// The rows of the picture's own materials on the card, at most one: see `Painter.bring_own_materials`
+    rows: Vec<MaterialRows> = []
     pub last_readback: Option<(u32, u64)> = .None
 }
 
@@ -1286,7 +1288,7 @@ fn PainterClear.prepare(
             m.wear[0u64].look_through(copy.seen, canvas.depth, filter)
             let mat_reads = [reads[n] for n in 0u64..reads.len()]
             m.entries(mut mat_reads)
-            mat_reads.push(whole(16u32, m.wear[0u64].table.buffer))
+            mat_reads.push(whole(16u32, m.wear[0u64].rows.buffer))
             rebuild_scene_materials_shown(mut m.wear[0u64], mut k, mat_reads.view_of())?
             m.wear[0u64].bound = true
             g.custom_copy_view_id = copy.seen.id
@@ -1458,7 +1460,7 @@ fn Painter.prepare_haze_materials(
         t.scene[0u64].wear[0u64].bound = false
         let mat_reads = [t.reads[i] for i in 0u64..t.reads.len()]
         t.scene[0u64].entries(mut mat_reads)
-        mat_reads.push(whole(16u32, t.scene[0u64].wear[0u64].table.buffer))
+        mat_reads.push(whole(16u32, t.scene[0u64].wear[0u64].rows.buffer))
         rebuild_scene_materials_shown(mut t.scene[0u64].wear[0u64], mut k, mat_reads.view_of())?
         t.scene[0u64].wear[0u64].bound = true
     }
@@ -1721,27 +1723,6 @@ pub fn Painter.is_plugin_traced(t: Painter, plugin_id: str) -> bool {
 /// `path_step` (noise), or `bake_step` call.
 pub fn Painter.path_readback_request(t: Painter) -> Option<(u32, u64)> { t.extras.path.last_readback }
 
-priv fn pt_has_binding(list: [u32], b: u32) -> bool {
-    for i in 0u64..list.len() { if list[i] == b { return true } }
-    false
-}
-
-/// Builds `@group(0)` entries for the path tracer / light baker matching `PT_SCENE_BINDINGS`
-/// plus optional detail (`35, 36`) and custom material parameters (`16`).
-priv fn Painter.path_scene_entries(t: Painter, include_params: bool) -> Vec<pe_gpu_abi.BindGroupEntry> {
-    let out = Vec.with_capacity<pe_gpu_abi.BindGroupEntry>(20u64)
-    for i in 0u64..t.reads.len() {
-        let e = t.reads[i]
-        let keep = pt_has_binding(PT_SCENE_BINDINGS, e.binding)
-            || (t.wear.has_finer() && (e.binding == 35u32 || e.binding == 36u32))
-        if keep { out.push(e) }
-    }
-    if include_params && !t.scene.is_empty() && !t.scene[0u64].wear.is_empty() {
-        out.push(whole(16u32, t.scene[0u64].wear[0u64].table.buffer))
-    }
-    out
-}
-
 priv fn keep_alloc_buffer(mut k: Keeper, kind: Pool, label: str, size: u64, usage: u32) -> Result<pe_gpu_abi.Buffer, str> {
     let b = k.buffer(kind, label.clone(), size, usage) catch {
         KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes, ${left} left")
@@ -1895,7 +1876,7 @@ pub fn Painter.path_start(
     let noise_blocks = ((width + 15u32) / 16u32).to_u64() * ((height + 15u32) / 16u32).to_u64()
     let noise_buf = keep_alloc_buffer(mut k, .Rest, "path tracer noise", std.num.max(noise_blocks, 1u64) * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
 
-    let scene_entries = t.path_scene_entries(kernels.params)
+    let scene_entries = gpu_pt_scene_entries(t, t.frame, kernels.params)?
     let scene_bg = k.dev.create_bind_group(kernels.trace.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, scene_entries.view_of()) catch { e => return .Err("path scene group: ${e}") }
     let own_bg = k.dev.create_bind_group(kernels.trace.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 1u32, [
         whole(0u32, nodes_buf), whole(1u32, tris_buf), whole(2u32, mesh_buf), whole(3u32, sums_buf), whole(4u32, run_buf),
@@ -2326,7 +2307,7 @@ pub fn Painter.bake_start(
     fill_path_run_energy(mut run, kernels.table.view_of())
     let run_buf = keep_filled_buffer(mut k, .Rest, "light baker run", gpu.BUF_UNIFORM, pack_path_run_bytes(run).view_of())?
 
-    let scene_entries = t.path_scene_entries(kernels.params)
+    let scene_entries = gpu_pt_scene_entries(t, t.frame, kernels.params)?
     let own_entries: [pe_gpu_abi.BindGroupEntry; 5] = [
         whole(0u32, nodes_buf), whole(1u32, tris_buf), whole(2u32, mesh_buf), whole(3u32, sums_buf), whole(4u32, run_buf),
     ]

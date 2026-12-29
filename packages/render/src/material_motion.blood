@@ -42,7 +42,7 @@ priv fn parameter_edit(old: world.ActorMaterialSlots, next: world.ActorMaterialS
         && only_parameters(old.slots.val(0u64)) && only_parameters(next.slots.val(0u64))
 }
 
-priv fn MaterialDress.sample(mut kept: MaterialDress, rt: world.ArcadeRuntime, id: str, alpha: f32) -> bool {
+fn MaterialDress.sample(mut kept: MaterialDress, rt: world.ArcadeRuntime, id: str, alpha: f32) -> bool {
     kept.parameters_only = false
     if kept.source >= rt.actor_materials.len() || rt.actor_materials.keys_view()[kept.source] != id {
         kept.source = rt.actor_materials.index_of(id) ?? std.u64.MAX
@@ -67,13 +67,22 @@ priv fn MaterialDress.sample(mut kept: MaterialDress, rt: world.ArcadeRuntime, i
     true
 }
 
-priv fn MaterialDress.values(kept: MaterialDress, empty: world.ActorMaterialSlots) -> view world.ActorMaterialSlots from { kept, empty } {
+fn MaterialDress.values(kept: MaterialDress, empty: world.ActorMaterialSlots) -> view world.ActorMaterialSlots from { kept, empty } {
     if kept.current.is_empty() { empty } else { kept.current[0u64] }
+}
+
+/// What a script laid over the slots of an actor, for its paints.
+fn WornSlots.of(slots: world.ActorMaterialSlots, book: MaterialBook) -> WornSlots {
+    let out = WornSlots {}
+    for j in 0u64..slots.slots.len() {
+        out.put(slots.slots.keys_view()[j], SlotWear.of(slots.slots.val(j), |name: str| book.screen(name)))
+    }
+    out
 }
 
 /// Resolve the wildcard first, then a piece's index, then its imported
 /// material name. Each may replace a subset of the previous values.
-priv fn piece_values(slots: world.ActorMaterialSlots, piece: u64, name: Option<str>) -> Option<pe_codec.SortedMap<world.MaterialValue>> {
+fn piece_values(slots: world.ActorMaterialSlots, piece: u64, name: Option<str>) -> Option<pe_codec.SortedMap<world.MaterialValue>> {
     if slots.slots.is_empty() { return .None }
     let out = pe_codec.SortedMap.new<world.MaterialValue>()
     let number = "${piece}"
@@ -256,7 +265,7 @@ priv fn actor_material_frames(
     mut l: LivingModels, mut lists: InstanceLists, mut wear: Vec<SceneMaterials>,
     book: MaterialBook, rt: world.ArcadeRuntime, alpha: f32,
 ) {
-    let layer = |id: str| match book.surface(id) { .Some(s) => s.slot, .None => world.NO_SURFACE_LAYER }
+    let layer = |id: str| book.layer(id)
     let named = !rt.named_materials.is_empty() || !rt.previous_named_materials.is_empty()
     let actors = !rt.actor_materials.is_empty()
     if !named && !actors && !l.materials_moving { return }
@@ -264,12 +273,7 @@ priv fn actor_material_frames(
     let moved = false
     if !wear.is_empty() {
         let before = wear[0u64].table.epoch
-        let moves = MaterialMoves {
-            current: world.copy_named_materials(rt.named_materials)
-            previous: world.copy_named_materials(rt.previous_named_materials)
-            alpha
-        }
-        wear[0u64].table.begin_frame(moves, [], layer)
+        wear[0u64].table.begin_frame(MaterialMoves.of(rt, alpha), [], layer)
         moved = before != wear[0u64].table.epoch
     }
     let empty = world.ActorMaterialSlots { slots: pe_codec.SortedMap.new<world.MaterialOverride>() }
@@ -295,10 +299,7 @@ priv fn actor_material_frames(
                 mut lists.groups[g].actors[a].parts[0u64], l.models[model], slots, mut wear[0u64].table, layer
             ) { continue }
         }
-        let over = WornSlots {}
-        for j in 0u64..slots.slots.len() {
-            over.put(slots.slots.keys_view()[j], SlotWear.of(slots.slots.val(j), |name: str| book.screen(name)))
-        }
+        let over = WornSlots.of(slots, book)
         for j in 0u64..l.shown[i].parts.len() {
             let model = lists.groups[g].actors[a].parts[j].model.to_u64()
             let changed = if wear.is_empty() { false } else {

@@ -56,6 +56,7 @@ priv fn gpu_pt_open_and_prime_painter(
         .Ok(p) => move p
         .Err(why) => return .Err("GPU path tracer painter open failed: ${why}")
     }
+    painter.bring_own_materials(mut keeper, picture)?
     if !picture.air.sky.base.is_empty() {
         if painter.hang_sky(mut keeper, picture.air.sky, picture.tier.is_compact()) is .Err(why) {
             return .Err("GPU path tracer sky setup failed: ${why}")
@@ -354,7 +355,7 @@ priv fn gpu_path_trace_view(
     for surface in surfaces { plugin_tris += surface.count }
     let unshown_plugins = Vec.new<str>()
     if fluids is .Some(_) && volumes.shown.is_empty() { unshown_plugins.push("fluids") }
-    let kernels = pe_render.GpuPathTraceKernels.create(painter, mut keeper, pe_render.gpu_pt_clone_screen_graph(graph), materials, volumes.code.view_of(), !surfaces.is_empty())?
+    let kernels = pe_render.GpuPathTraceKernels.create(painter, mut keeper, pe_render.gpu_pt_clone_screen_graph(graph), materials, volumes.code.view_of(), picture.models, !surfaces.is_empty())?
 
     if gpu_pt_is_cancelled(cancel_path) {
         return .Err("path-traced picture cancelled")
@@ -1010,10 +1011,10 @@ pub fn gpu_path_render_baked_scene(
 
     let painter = gpu_pt_open_and_prime_painter(ctx, mut keeper, picture, move air_in)?
     let no_plugins: [(str, str); 0] = []
-    let kernels = pe_render.GpuPathBakedKernels.create(painter, mut keeper, pe_render.gpu_pt_clone_screen_graph(graph), materials, no_plugins)?
+    let kernels = pe_render.GpuPathBakedKernels.create(painter, mut keeper, pe_render.gpu_pt_clone_screen_graph(graph), materials, no_plugins, picture.models)?
 
     let cap = pe_render.gpu_pt_encode_capture_with_pipelines(
-        painter, mut keeper, kernels.capture_models, kernels.capture_props, picture, proj, graph, false,
+        painter, mut keeper, kernels.capture_models, kernels.movers.view_of(), kernels.capture_props, picture, proj, graph, false,
     )?
     let r_cap = send_and_wait(ctx, mut keeper)?
     total_val_errs += r_cap.validation_errors
@@ -1136,10 +1137,10 @@ pub fn gpu_bake_compare_views(
         pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
         let painter = gpu_pt_open_and_prime_painter(ctx, mut keeper, pic, move air)?
         let no_plugins: [(str, str); 0] = []
-        let t_kernels = pe_render.GpuPathTraceKernels.create(painter, mut keeper, pe_render.gpu_pt_clone_screen_graph(graph), mat_opt, no_plugins)?
+        let t_kernels = pe_render.GpuPathTraceKernels.create(painter, mut keeper, pe_render.gpu_pt_clone_screen_graph(graph), mat_opt, no_plugins, pic.models)?
 
         let cap = pe_render.gpu_pt_encode_capture_with_pipelines(
-            painter, mut keeper, t_kernels.capture_models, t_kernels.capture_props, pic, proj, graph, false,
+            painter, mut keeper, t_kernels.capture_models, t_kernels.movers.view_of(), t_kernels.capture_props, pic, proj, graph, false,
         )?
         let r_cap = send_and_wait(ctx, mut keeper)?
         total_val_errs += r_cap.validation_errors
@@ -1223,10 +1224,10 @@ pub fn gpu_bake_compare_views(
     defer { pe.ffi.wgpu.WgpuRaw.clear_resources(ctx) }
     let lpainter = gpu_pt_open_and_prime_painter(ctx, mut lkeeper, lpic, move lair)?
     let no_plugins2: [(str, str); 0] = []
-    let lt_kernels = pe_render.GpuPathTraceKernels.create(lpainter, mut lkeeper, pe_render.gpu_pt_clone_screen_graph(lgraph), mat_opt, no_plugins2)?
+    let lt_kernels = pe_render.GpuPathTraceKernels.create(lpainter, mut lkeeper, pe_render.gpu_pt_clone_screen_graph(lgraph), mat_opt, no_plugins2, lpic.models)?
 
     let lcap = pe_render.gpu_pt_encode_capture_with_pipelines(
-        lpainter, mut lkeeper, lt_kernels.capture_models, lt_kernels.capture_props, lpic, proj, lgraph, false,
+        lpainter, mut lkeeper, lt_kernels.capture_models, lt_kernels.movers.view_of(), lt_kernels.capture_props, lpic, proj, lgraph, false,
     )?
     let r_lcap = send_and_wait(ctx, mut lkeeper)?
     total_val_errs += r_lcap.validation_errors

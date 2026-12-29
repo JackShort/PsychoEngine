@@ -22,6 +22,8 @@ struct FirstCorner { at: u32 = 0u32 }
 
 pub struct SceneMaterials {
     pub table: GameMaterialTable
+    /// Its rows on the card
+    pub rows: MaterialRows
     pub programs: MaterialPrograms
     /// What the programs read in the picture and in the first two maps of the sun
     pub shown: MaterialGroups
@@ -71,7 +73,7 @@ pub fn Painter.take_materials(mut t: Painter, mut k: Keeper, l: world.MaterialLi
     world.MaterialError, ShaderError, KeepError, pe_gpu_abi.AbiError
 } {
     if t.scene.is_empty() { return }
-    let table = GameMaterialTable.new(mut k, l, ground, setup.binding)?
+    let table = GameMaterialTable.new(l, ground, setup.binding)
     table.begin_frame(MaterialMoves {}, [], |_: str| world.NO_SURFACE_LAYER)
     t.wear_materials(mut k, move table, l, ground, setup)?
 }
@@ -90,17 +92,14 @@ pub fn Painter.wear_scene_materials(mut t: Painter, mut k: Keeper, move table: G
 } {
     for i in 0u64..t.scene[0u64].wear.len() { t.scene[0u64].wear[i].give_back(mut k) }
     t.scene[0u64].wear.clear()
-    if !l.programmed() {
-        k.release_buffer(.Rest, table.buffer)
-        return
-    }
+    if !l.programmed() { return }
     let env = MaterialEnv { signals: t.signals, detail: t.wear.has_finer(), pictures: !(t.atlas is .None), features: ForwardFeatures { absent: t.surfaces.absent } }.with_notes(setup.notes)
     let plans = plan_materials(l, ground, [], [])?
     plan_actor_fades(mut plans, l, entities)
     let programs = MaterialPrograms.new(mut k, env, move plans, t.surface_overrides())?
     let starts = k.buffer(.Geometry, "where the triangles of objects start", 4096u64, gpu.BUF_STORAGE)?
     t.scene[0u64].wear.push(SceneMaterials {
-        table: move table, programs: move programs, shown: MaterialGroups.new(.Scene), sun: [], lamps: [], thin: [], notes: [], starts, places: []
+        table: move table, rows: MaterialRows.new(mut k)?, programs: move programs, shown: MaterialGroups.new(.Scene), sun: [], lamps: [], thin: [], notes: [], starts, places: []
         behind: [view(0u32, t.veil), view(1u32, t.canvas.depth), sampler(2u32, t.samplers.smooth)], ranges: [], noted: []
     })
     t.ensure_thin_surfaces(mut k)?
@@ -135,6 +134,30 @@ fn Painter.ensure_thin_surfaces(mut t: Painter, mut k: Keeper) fails { KeepError
     }
     t.scene[0u64].wear[0u64].retained_thin = move held
     t.scene[0u64].wear[0u64].thin.push(move made)
+}
+
+/// Sends the rows of the materials that a staged picture was painted with, for the path tracer. The table
+/// of a running scene does that by itself.
+pub fn Painter.bring_own_materials(mut t: Painter, mut k: Keeper, p: Picture) -> Result<(), str> {
+    if p.own.is_empty() { return .Ok(()) }
+    t.send_own_rows(mut k, p.own[0u64]) catch {
+        KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
+        e => return .Err("the rows of the project's own materials could not be sent: ${e}")
+    }
+    .Ok(())
+}
+
+priv fn Painter.send_own_rows(mut t: Painter, mut k: Keeper, table: GameMaterialTable) fails { KeepError, pe_gpu_abi.AbiError } {
+    if t.extras.path.rows.is_empty() { t.extras.path.rows.push(MaterialRows.new(mut k)?) }
+    let _ = t.extras.path.rows[0u64].send(mut k, table)?
+}
+
+/// The rows of the project's own materials on the card, for shaders beside those of the running scene.
+pub fn Painter.own_rows(t: Painter) -> Result<pe_gpu_abi.Buffer, str> {
+    if !t.scene.is_empty() && !t.scene[0u64].wear.is_empty() { return .Ok(t.scene[0u64].wear[0u64].rows.buffer) }
+    if !t.extras.path.rows.is_empty() { return .Ok(t.extras.path.rows[0u64].buffer) }
+    .Err("the table 'custom material params' with the values of the project's own materials is missing")
 }
 
 /// `take_materials` with its failure in words.
@@ -262,10 +285,10 @@ fn SceneMaterials.prepare(mut w: SceneMaterials, mut k: Keeper, lists: InstanceL
     w.noting = !s.ids && env.notes && once && notes_fit(lists.instances.len(), highest)
     if !cuts.is_empty() { cuts[0u64].cut.keep_first(mut k, w.noting)? }
     let _ = w.programs.ensure(mut k, w.wants(lists, s.ids).view_of())?
-    if w.table.upload(mut k)? { w.bound = false }
+    if w.rows.send(mut k, w.table)? { w.bound = false }
 
     let reads = [s.reads[i] for i in 0u64..s.reads.len()]
-    reads.push(whole(16u32, w.table.buffer))
+    reads.push(whole(16u32, w.rows.buffer))
     w.bind(mut k, reads, light)?
     if w.fills {
         // Layers lie on these surfaces alone.
@@ -384,7 +407,7 @@ fn SceneMaterials.give_back(mut w: SceneMaterials, mut k: Keeper) {
     if w.retained_thin is .Some(p) { p.give_back(mut k) }
     for i in 0u64..w.notes.len() { w.notes[i].give_back(mut k) }
     k.release_buffer(.Geometry, w.starts)
-    k.release_buffer(.Rest, w.table.buffer)
+    k.release_buffer(.Rest, w.rows.buffer)
 }
 
 // ---------------------------------------------------------------------------

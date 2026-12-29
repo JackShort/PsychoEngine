@@ -1,0 +1,75 @@
+/// Staged pictures: what the models of a project wear before play or at one moment of it.
+namespace pe_render
+
+/// Boxes with materials that the project writes itself, and the last one without any.
+priv fn own_material_project() -> world.Reading needs { std.test.Asserts } {
+    let texts = world.ProjectTexts.new(r#"{"schema":1,"id":"own","name":"Own","scene":"main","seed":1,"tickLimit":3600,"environment":{},"terrain":{"form":"void","water":"dry"}}"#)
+    let _ = texts.scenes.insert("main", r##"{"schema":1,"scene":"main","entities":[
+        {"id":"master","name":"a","components":{"Transform":{"translation":[0,1,0]},"Visual":{"kind":"box","size":[1,1,1],"color":"#808080","material":"paint"}}},
+        {"id":"instance","name":"b","components":{"Transform":{"translation":[2,1,0]},"Visual":{"kind":"box","size":[1,1,1],"color":"#808080","material":"paint-green"}}},
+        {"id":"cut","name":"c","components":{"Transform":{"translation":[4,1,0]},"Visual":{"kind":"box","size":[1,1,1],"color":"#808080","material":"fence"}}},
+        {"id":"plain","name":"d","components":{"Transform":{"translation":[6,1,0]},"Visual":{"kind":"box","size":[1,1,1],"color":"#ffff00"}}}]}"##)
+    let _ = texts.materials.insert("paint", r##"{"params":{"tone":{"kind":"color","default":"#ff0000"},"strength":{"kind":"scalar","default":2}},"surface":"var o = oe_surface(p);\no.emission = params.tone * params.strength;\nreturn o;"}"##)
+    let _ = texts.materials.insert("fence", r##"{"blend":"masked","params":{"height":{"kind":"scalar","default":7}},"mask":"return step(params.height, p.position.y);"}"##)
+    let _ = texts.material_instances.insert("paint-green", r##"{"parent":"paint","params":{"tone":"#00ff00","strength":3}}"##)
+    let reading = world.read_project(texts)
+    for i in reading.issues { std.test.assert_eq("the project of this test", "${i.path}: ${i.message}", "") }
+    assert reading.library.programmed()
+    reading
+}
+
+priv fn no_layer(_: str) -> u32 { world.NO_SURFACE_LAYER }
+
+/// Whether the first row of a piece holds this number.
+priv fn row_holds(t: GameMaterialTable, look: Look, x: f32) -> bool {
+    for lane in 0u64..4u64 { if t.bits_at(look.custom[1u64].to_u64(), lane) == .Some(std.f32.to_bits(x)) { return true } }
+    false
+}
+
+test "staged models name the rows of the same table as a running scene" {
+    let r = own_material_project()
+    let live = GameMaterialTable.of_scene(r.library, 1u64 << 27u64, MaterialMoves {}, no_layer)
+    let s = Staged.of(r.project, Library.none(), 64u32, 64u32, true, .None, false, .Some(r.library))
+    assert s.own.len() == 1u64
+    let rows: view GameMaterialTable = s.own[0u64]
+    assert s.models.placed.len() == 4u64
+    let ids: [str; 3] = ["paint", "paint-green", "fence"]
+    for i in 0u64..3u64 {
+        let look = s.models.placed[i].look
+        assert live.slot(ids[i], .None, no_layer) == .Some(look.custom)
+        for lane in 0u64..4u64 { assert rows.bits_at(look.custom[1u64].to_u64(), lane) == live.bits_at(look.custom[1u64].to_u64(), lane) }
+    }
+    let (one, two, cut, plain) = (s.models.placed[0u64].look, s.models.placed[1u64].look, s.models.placed[2u64].look, s.models.placed[3u64].look)
+    assert one.custom[0u64] == two.custom[0u64] && one.custom[1u64] != two.custom[1u64]
+    assert row_holds(rows, one, 2.0f32) && row_holds(rows, two, 3.0f32) && row_holds(rows, cut, 7.0f32)
+    assert cut.custom[2u64] & PROGRAM_CUTS != 0u32 && one.custom[2u64] & PROGRAM_CUTS == 0u32
+    assert plain.custom == [0u32; 4]
+    // Nothing is made for a project without any.
+    let bare = Staged.of(r.project, Library.none(), 64u32, 64u32, true, .None, false, .Some(world.MaterialLibrary {}))
+    assert bare.own.is_empty() && bare.models.placed[0u64].look.custom == [0u32; 4]
+}
+
+test "a staged moment of a game shows what its script set on materials and actors" {
+    let r = own_material_project()
+    let .Ok(a) = world.Arcade.from_project(r.project) else { assert false; return }
+    let all = pe_codec.SortedMap.new<world.MaterialValue>()
+    let _ = all.insert("strength", .Scalar(5.0f32))
+    let _ = a.runtime.named_materials.insert("paint", move all)
+    let slots = pe_codec.SortedMap.new<world.MaterialOverride>()
+    let edit = world.MaterialOverride.default()
+    let _ = edit.params.insert("strength", .Scalar(9.0f32))
+    let _ = slots.insert("*", move edit)
+    let _ = a.runtime.actor_materials.insert("instance", world.ActorMaterialSlots { slots: move slots })
+    let dye = pe_codec.SortedMap.new<world.MaterialOverride>()
+    let tint = world.MaterialOverride.default()
+    tint.tint = .Some([0.0f32, 1.0f32, 0.0f32])
+    let _ = dye.insert("*", move tint)
+    let _ = a.runtime.actor_materials.insert("plain", world.ActorMaterialSlots { slots: move dye })
+    let s = Staged.of(r.project, Library.none(), 64u32, 64u32, true, .None, false, .Some(r.library), .Some(a))
+    let rows: view GameMaterialTable = s.own[0u64]
+    let (one, two, cut, plain) = (s.models.placed[0u64].look, s.models.placed[1u64].look, s.models.placed[2u64].look, s.models.placed[3u64].look)
+    assert row_holds(rows, one, 5.0f32) && !row_holds(rows, one, 2.0f32)
+    assert row_holds(rows, two, 9.0f32) && !row_holds(rows, two, 3.0f32)
+    assert row_holds(rows, cut, 7.0f32)
+    assert plain.color.x == 0.0f32 && plain.color.y > 0.9f32 && plain.color.z == 0.0f32
+}
