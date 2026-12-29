@@ -703,7 +703,11 @@ priv enum SchemaPropLookup {
     Typed { kind: str }
 }
 
-priv fn lookup_schema_prop(op: str, key: str) -> SchemaPropLookup {
+priv fn lookup_schema_prop(op: str, key: str, linked: Option<CommandArguments>) -> SchemaPropLookup {
+    if linked is .Some(spec) && !op.is_empty() {
+        let .Some(field) = spec.fields.get_view(key) else { return .Missing }
+        return if field.kind.is_empty() { .Untyped } else { .Typed { kind: field.kind.clone() } }
+    }
     let .Some(spec) = find_builtin_command(op) else { return .Missing }
     let fields = parse_sig_fields_for_schema(spec.signature)
     for i in 0u64..fields.len() {
@@ -716,11 +720,11 @@ priv fn lookup_schema_prop(op: str, key: str) -> SchemaPropLookup {
     .Missing
 }
 
-priv fn is_cli_bool_flag(op: str, key: str) -> bool {
+priv fn is_cli_bool_flag(op: str, key: str, lookup: SchemaPropLookup) -> bool {
     if op == "export" && (key == "compressedOnly" || key == "debugDraw" || key == "app") { return true }
     if op == "verify" && key == "hosted" { return true }
     if op == "play" && (key == "edit" || key == "headless") { return true }
-    match lookup_schema_prop(op, key) {
+    match lookup {
         .Typed { kind } => kind == "boolean"
         _ => false
     }
@@ -754,8 +758,7 @@ priv fn encode_str_vec_json(items: [str]) -> str {
 }
 
 /// Converts a CLI flag value to its typed JSON representation matching `registry.rs::typed` 1:1.
-priv fn parse_typed_cli_value(op: str, key: str, text: str) -> Result<str, EngineFault> {
-    let lookup = lookup_schema_prop(op, key)
+priv fn parse_typed_cli_value(op: str, key: str, text: str, lookup: SchemaPropLookup) -> Result<str, EngineFault> {
     let kind_opt: Option<str> = match lookup {
         .Typed { kind } => .Some(kind.clone())
         _ => .None
@@ -952,7 +955,22 @@ priv fn read_cli_input_io(op: str, path: str) -> Result<str, EngineFault> needs 
 /// `--args FILE`, `-` stdin JSON, `script.run`/`script.submit` source file loading (64 MiB limit
 /// with largest-field diagnostics), and canonical `--root` resolution.
 pub fn parse_cli_io(raw: [str]) -> Result<CliAction, EngineFault> needs { std.sys.Fs, std.sys.Stdio } {
+    parse_cli_io_with(raw, .None)
+}
+
+/// Use the linked command's public schema for flags as well as validation.
+/// Without it, plugin arrays, numbers and switches all arrived as strings.
+pub fn EnginePluginHost.parse_cli_io(host: EnginePluginHost, op: str, raw: [str]) -> Result<CliAction, EngineFault> needs { std.sys.Fs, std.sys.Stdio } {
+    if host.commands.get_view(op) is .Some(def) {
+        let args = CommandArguments.read(host, linked_command(host, def))
+        return parse_cli_io_with(raw, .Some(move args))
+    }
+    parse_cli_io_with(raw, .None)
+}
+
+priv fn parse_cli_io_with(raw: [str], move linked: Option<CommandArguments>) -> Result<CliAction, EngineFault> needs { std.sys.Fs, std.sys.Stdio } {
     let st = CliParseState.new()
+    st.linked = move linked
     let i: u64 = 0u64
     let n = raw.len()
     while i < n {
@@ -985,6 +1003,7 @@ pub fn parse_cli_io(raw: [str]) -> Result<CliAction, EngineFault> needs { std.sy
 
 priv struct CliParseState {
     op: str
+    linked: Option<CommandArguments> = .None
     fields: pe_codec.SortedMap<str>
     domains: Vec<str>
     output: bool
@@ -1080,7 +1099,8 @@ priv fn parse_cli_step(
         } else {
             key
         }
-        let is_bool = is_cli_bool_flag(st.op, eff_key)
+        let lookup = lookup_schema_prop(st.op, eff_key, st.linked)
+        let is_bool = is_cli_bool_flag(st.op, eff_key, lookup)
         let val_text = match fixed {
             .Some(v) => v
             .None => if st.op == "verify" && eff_key == "hosted" && (i >= n || (raw[i] != "true" && raw[i] != "false")) {
@@ -1126,7 +1146,7 @@ priv fn parse_cli_step(
         if eff_key == "args" {
             return .Ok(.NeedReadArgs { op: st.op.clone(), path: val_text })
         }
-        let typed_json = parse_typed_cli_value(st.op, eff_key, val_text)?
+        let typed_json = parse_typed_cli_value(st.op, eff_key, val_text, lookup)?
         merge_cli_field(mut st.fields, eff_key, typed_json)?
         return .Ok(.Continue)
     }
