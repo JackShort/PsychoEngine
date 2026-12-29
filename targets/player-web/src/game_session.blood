@@ -346,6 +346,8 @@ pub struct WebGameSession {
     pub material_library: world.MaterialLibrary
     pub run: world.Run<WebGameplayModule, WebPluginSet>
     pub started_as_game: bool
+    /// The seed that the run was built with, or nothing once its project, script or opening changed
+    opened_from: Option<u32> = .None
     pub sound_bank: Option<WebSoundBank> = .None
     sound_audio_json: str = "{}"
     sound_limits: sound.AudioBudgets = sound.AudioBudgets.web()
@@ -464,6 +466,7 @@ pub fn WebGameSession.open_owned(move world_text: str, code_bytes: [u8]) -> Resu
         material_library: move reading.library
         run: move run
         started_as_game
+        opened_from: .Some(seed)
         sound_bank: .None
         sound_audio_json: move audio_json
         sound_limits: sound_limits
@@ -638,6 +641,15 @@ pub fn WebGameSession.command(mut g: WebGameSession, cmd_json: str) -> Result<u3
     }
 }
 
+/// Whether a new game from `seed` begins with the state that the run opened with. A run that goes
+/// from level to level is built again, because the ground for walking follows the level. So is one
+/// that came from a recording or that a module of the page plays, whose opening is its own.
+fn WebGameSession.begins_as_opened(g: WebGameSession, seed: u32) -> bool {
+    let .Some(opened) = g.opened_from else { return false }
+    opened == seed && g.started_as_game && !g.wasm_bridge.attached && g.run.state.play.runtime.levels is .None
+        && g.run.program_epochs.is_empty() && g.run.interventions.is_empty()
+}
+
 pub fn WebGameSession.reset(mut g: WebGameSession, seed_opt: Option<u32>, seat_opt: Option<u8>) -> Result<(), str> {
     let .Some(authored) = g.run.template else { return .Err("web session has no authored project") }
     let seed = match seed_opt { .Some(s) => s, .None => g.run.state.seed }
@@ -645,10 +657,20 @@ pub fn WebGameSession.reset(mut g: WebGameSession, seed_opt: Option<u32>, seat_o
     if seat != 0u8 && seat != world.PLAYER_NONE { return .Err("invalid seat") }
     // PLAYER_NONE is accepted at the boundary. As in State::start, every
     // single-seat game records player zero in the initial and live state.
-    let (new_run, started) = build_run_for_project(authored, g.script_source, seed)?
-    let linked = linked_for_play(authored, g.script_source, started, mut new_run)?
-    g.linked = move linked
-    g.run = move new_run
+    if g.begins_as_opened(seed) {
+        // The run kept its opening: collision trees, walk mesh and breakable
+        // models with it. Building all of that again takes a second in a
+        // large level, and room for a second world beside the first.
+        g.relink(authored)?
+        g.run.reset(seed, 0u8)?
+    } else {
+        let (new_run, started) = build_run_for_project(authored, g.script_source, seed)?
+        let linked = linked_for_play(authored, g.script_source, started, mut new_run)?
+        g.linked = move linked
+        g.run = move new_run
+        g.started_as_game = started
+        g.opened_from = .Some(seed)
+    }
     g.param_previews.clear()
     // #if pe-cinema
     g.sequence = .None
@@ -658,7 +680,6 @@ pub fn WebGameSession.reset(mut g: WebGameSession, seed_opt: Option<u32>, seat_o
     g.pending_reload.clear()
     g.applied_changes = 0u64
     if g.wasm_bridge.abi_version == 2u32 && g.wasm_bridge.attached { g.start_typed()? }
-    g.started_as_game = started
     g.next_cmd_seq = 1u64
     g.log_told = g.run.events.len()
     if std.mem.take(mut g.sound_bank) is .Some(bank) {
@@ -810,6 +831,7 @@ pub fn WebGameSession.finish_replay_boxed(mut g: WebGameSession, move rs_box: st
 /// Installs a verified finished `world.Run` returned by `world.Replay.finish()` into this session.
 pub fn WebGameSession.install_replayed_run(mut g: WebGameSession, move restored: world.Run<WebGameplayModule, WebPluginSet>) {
     g.run = move restored
+    g.opened_from = .None
     g.scene_epoch += 1u32
     g.sync_program()
     g.program_changes.truncate(g.run.program_epochs.len())
@@ -1558,6 +1580,7 @@ pub fn WebGameSession.swap_scene_json(
     }
     g.reconcile_params_from_project()
     g.world_text = next_world_json.clone()
+    g.opened_from = .None
     g.material_library = move reading.library
     g.read_issues = move reading.issues
     if !to_rev.is_empty() { g.edition = to_rev.clone() }
@@ -1694,6 +1717,7 @@ pub fn WebGameSession.clone_copy(g: WebGameSession) -> Result<WebGameSession, st
         copy.applied_changes = g.applied_changes
         copy.run.simulation = g.run.simulation.clone()
         copy.run.copy_programs_from(g.run)
+        copy.opened_from = .None
         copy.run.initial = g.run.initial.clone_state()
         copy.run.initial_module = world.GameplayModule.clone_module(g.run.initial_module)
         copy.run.module = world.GameplayModule.clone_module(g.run.module)

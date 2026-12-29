@@ -1185,6 +1185,29 @@ pub fn step(state: str, input: str) -> Result<str, str> {
     assert other.digest() == ring_digest
     assert other.save_json() == saved
 
+    // A new game from the same seed starts from the opening that the run kept, any other from a new
+    // run. Both are what a game that was just opened plays.
+    let .Ok(again) = WebGameSession.open(world_files_json, orders_bytes) else { assert false; return }
+    let opening = again.digest()
+    let first_seed = again.run.state.seed
+    for seed in [first_seed, 1u32, 1u32, first_seed, first_seed] {
+        let kept = again.begins_as_opened(seed)
+        assert kept == (again.opened_from == .Some(seed))
+        assert again.reset(.Some(seed), .Some(0u8)) is .Ok(())
+        assert again.opened_from == .Some(seed) && again.run.state.tick == 0u32 && again.started_as_game
+        if seed == first_seed { assert again.digest() == opening }
+        assert again.command("{\"action\":\"input\",\"seat\":0,\"id\":\"press-0\",\"tick\":1,\"input\":{\"throw\":1}}") is .Ok(_)
+        assert again.command("{\"action\":\"input\",\"seat\":0,\"id\":\"press-1\",\"tick\":41,\"input\":{}}") is .Ok(_)
+        assert again.advance(130u32) == .Ok(130u32)
+        assert again.run.module.snapshot_state_json() == ring_state
+        if seed == 1u32 { assert again.digest() == ring_digest && again.save_json() == saved }
+    }
+    // The opening of a recording is its own.
+    assert again.restore_json(saved) is .Ok(())
+    assert !again.begins_as_opened(1u32)
+    assert again.reset(.Some(1u32), .Some(0u8)) is .Ok(())
+    assert again.begins_as_opened(1u32) && !again.begins_as_opened(2u32)
+
     // Miss route (release at tick 9 -> attempts=1, rung=0)
     let .Ok(gm) = WebGameSession.open(world_files_json, orders_bytes) else { assert false; return }
     assert gm.reset(.Some(1u32), .Some(0u8)) is .Ok(())
