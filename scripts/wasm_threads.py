@@ -76,6 +76,10 @@ def lock_runtime(ir):
     threads_ll = ROOT / "threads.ll"
     if not threads_ll.is_file():
         threads_ll = ROOT / "wasm_threads.ll"
+    # The runtime declares only the intrinsics that it uses itself.
+    count = "declare i64 @llvm.cttz.i64("
+    if count not in ir:
+        ir += f"\n{count}i64, i1 immarg) nounwind readnone\n"
     return ir + "\n" + threads_ll.read_text(encoding="utf-8")
 
 

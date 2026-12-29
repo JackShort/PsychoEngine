@@ -233,6 +233,10 @@ def native(binary, jobs=None, entry=ENTRY):
         "-o",
         str(built),
     ]
+    if mac:
+        # The compiler drops the names of functions unless asked. crash_symbols.py and samples of
+        # a running player read them from the copy kept below, and the player itself is stripped.
+        cmd.append("--symbols")
     print(f"==> [native] Building Venom player-desktop ({entry} --release --fp-strict)...", file=sys.stderr)
     with link_game.native_workspace(ROOT, SOURCES) as workspace:
         if link:
