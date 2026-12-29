@@ -1,0 +1,774 @@
+/// Pure-Venom WebRTC DataChannels, STUN/TURN ICE configuration, SDP/trickle-ICE
+/// signaling protocol (`rtc.offer`, `rtc.answer`, `rtc.ice`, `rtc.ice_servers`),
+/// and peer session state machine.
+///
+/// Wires cleanly to:
+/// - Desktop native `ffi/net-tls` (`libdatachannel` via `dlopen`/`LoadLibraryW` + UDP loopback)
+/// - Browser `web/webrtc_voip.mjs` (`RTCPeerConnection` + `RTCDataChannel` + `WebTransport`)
+/// - Room signaling via `lobby_relay.blood` and `ws_host.blood`
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_network
+
+pub const WEBRTC_MAX_ICE_SERVERS: u64    = 16u64
+pub const WEBRTC_MAX_SIGNAL_QUEUE: u64   = 256u64
+pub const WEBRTC_MAX_SDP_BYTES: u64      = 32_768u64
+pub const WEBRTC_MAX_CAND_BYTES: u64     = 1024u64
+pub const WEBRTC_DEFAULT_MTU: u32        = 1200u32
+pub const WEBRTC_DC_WIRE_MAGIC: u8       = 0xDCu8
+pub const WEBRTC_DC_HEADER_BYTES: u64    = 12u64
+
+pub const DC_LABEL_RELIABLE_CONTROL: str = "reliable-control"
+pub const DC_LABEL_UNRELIABLE_STATE: str = "unreliable-state"
+pub const DC_LABEL_VOIP_OPUS: str        = "voip-opus"
+
+/// ICE candidate transport policy matching W3C `RTCIceTransportPolicy`.
+@derive(Copy, Eq, Show)
+pub enum IceTransportPolicy {
+    All
+    Relay
+}
+
+pub fn IceTransportPolicy.as_str(p: IceTransportPolicy) -> str {
+    match p {
+        .All => "all"
+        .Relay => "relay"
+    }
+}
+
+pub fn IceTransportPolicy.parse(raw: str) -> IceTransportPolicy fails { NetworkError } {
+    let t = ascii_lower(raw.trim())
+    if t == "all" { return .All }
+    if t == "relay" { return .Relay }
+    fail net_err("iceTransportPolicy must be 'all' or 'relay'")
+}
+
+/// Configurable STUN / TURN ICE server descriptor (W3C `RTCIceServer`).
+pub struct IceServerConfig {
+    pub urls: Vec<str>
+    pub username: Option<str>
+    pub credential: Option<str>
+}
+
+pub fn IceServerConfig.stun(url: str) -> IceServerConfig {
+    let urls = Vec.with_capacity<str>(1u64)
+    urls.push(url.clone())
+    IceServerConfig { urls: move urls, username: .None, credential: .None }
+}
+
+pub fn IceServerConfig.turn(url: str, username: str, credential: str) -> IceServerConfig {
+    let urls = Vec.with_capacity<str>(1u64)
+    urls.push(url.clone())
+    IceServerConfig {
+        urls: move urls
+        username: .Some(username.clone())
+        credential: .Some(credential.clone())
+    }
+}
+
+pub fn IceServerConfig.duplicate(s: IceServerConfig) -> IceServerConfig {
+    let urls = Vec.with_capacity<str>(s.urls.len())
+    for i in 0u64..s.urls.len() { urls.push(s.urls[i].clone()) }
+    IceServerConfig {
+        urls: move urls
+        username: match s.username { .Some(u) => .Some(u.clone()), .None => .None }
+        credential: match s.credential { .Some(c) => .Some(c.clone()), .None => .None }
+    }
+}
+
+pub fn IceServerConfig.validate(s: IceServerConfig) fails { NetworkError } {
+    if s.urls.is_empty() { fail net_err("ICE server requires at least one STUN/TURN URL") }
+    for i in 0u64..s.urls.len() {
+        let u = ascii_lower(s.urls[i].trim())
+        let ok = u.starts_with("stun:") || u.starts_with("stuns:") || u.starts_with("turn:") || u.starts_with("turns:")
+        if !ok {
+            fail net_err("ICE server URL must use stun:, stuns:, turn:, or turns: scheme")
+        }
+    }
+}
+
+pub fn IceServerConfig.to_json(s: IceServerConfig) -> str {
+    let out = Vec.new<u8>()
+    push_bytes(mut out, b"{\"urls\":[")
+    for i in 0u64..s.urls.len() {
+        if i > 0u64 { out.push(44u8) }
+        append_json_escaped_str(mut out, s.urls[i])
+    }
+    out.push(93u8)
+    if s.username is .Some(u) {
+        push_bytes(mut out, b",\"username\":")
+        append_json_escaped_str(mut out, u)
+    }
+    if s.credential is .Some(c) {
+        push_bytes(mut out, b",\"credential\":")
+        append_json_escaped_str(mut out, c)
+    }
+    out.push(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn IceServerConfig.from_json(val: std.json.Value) -> IceServerConfig fails { NetworkError } {
+    let .Object { keys, values } = val else { fail net_err("ICE server entry must be an object") }
+    let urls = Vec.new<str>()
+    let username: Option<str> = .None
+    let credential: Option<str> = .None
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k == "urls" {
+            match values[i] {
+                .Str { value } => urls.push(value.clone())
+                .List { items } => {
+                    for j in 0u64..items.len() {
+                        if items[j] is .Str { value } { urls.push(value.clone()) }
+                    }
+                }
+                _ => {}
+            }
+        } else if k == "username" {
+            if values[i] is .Str { value } { username = .Some(value.clone()) }
+        } else if k == "credential" {
+            if values[i] is .Str { value } { credential = .Some(value.clone()) }
+        }
+    }
+    let cfg = IceServerConfig { urls: move urls, username: move username, credential: move credential }
+    cfg.validate()?
+    cfg
+}
+
+pub fn ice_servers_to_json(servers: [IceServerConfig]) -> str {
+    let out = Vec.new<u8>()
+    out.push(91u8)
+    for i in 0u64..servers.len() {
+        if i > 0u64 { out.push(44u8) }
+        let s = servers[i].to_json()
+        let sb: [u8] = s
+        push_bytes(mut out, sb)
+    }
+    out.push(93u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn ice_servers_from_json(val: std.json.Value) -> Vec<IceServerConfig> fails { NetworkError } {
+    let .List { items } = val else { fail net_err("iceServers must be an array") }
+    if items.len() > WEBRTC_MAX_ICE_SERVERS { fail net_err("too many ICE servers") }
+    let out = Vec.with_capacity<IceServerConfig>(items.len())
+    for i in 0u64..items.len() {
+        out.push(IceServerConfig.from_json(items[i])?)
+    }
+    out
+}
+
+/// Logical WebRTC DataChannel role.
+@derive(Copy, Eq, Show)
+pub enum DataChannelKind {
+    ReliableControl
+    UnreliableState
+    VoipOpus
+}
+
+pub fn DataChannelKind.label(k: DataChannelKind) -> str {
+    match k {
+        .ReliableControl => DC_LABEL_RELIABLE_CONTROL
+        .UnreliableState => DC_LABEL_UNRELIABLE_STATE
+        .VoipOpus => DC_LABEL_VOIP_OPUS
+    }
+}
+
+pub fn DataChannelKind.index(k: DataChannelKind) -> u64 {
+    match k {
+        .ReliableControl => 0u64
+        .UnreliableState => 1u64
+        .VoipOpus => 2u64
+    }
+}
+
+pub fn DataChannelKind.from_u8(b: u8) -> DataChannelKind fails { NetworkError } {
+    if b == 0u8 { return .ReliableControl }
+    if b == 1u8 { return .UnreliableState }
+    if b == 2u8 { return .VoipOpus }
+    fail net_err("unknown DataChannel kind byte")
+}
+
+/// Ordered / unordered DataChannel delivery profile.
+pub struct DataChannelProfile {
+    pub kind: DataChannelKind
+    pub label: str
+    pub ordered: bool
+    pub max_retransmits: i32
+    pub max_packet_lifetime_ms: i32
+    pub max_message_bytes: u32
+}
+
+pub fn DataChannelProfile.reliable_control() -> DataChannelProfile {
+    DataChannelProfile {
+        kind: .ReliableControl
+        label: DC_LABEL_RELIABLE_CONTROL
+        ordered: true
+        max_retransmits: -1i32
+        max_packet_lifetime_ms: -1i32
+        max_message_bytes: 65_536u32
+    }
+}
+
+pub fn DataChannelProfile.unreliable_state() -> DataChannelProfile {
+    DataChannelProfile {
+        kind: .UnreliableState
+        label: DC_LABEL_UNRELIABLE_STATE
+        ordered: false
+        max_retransmits: 0i32
+        max_packet_lifetime_ms: -1i32
+        max_message_bytes: WEBRTC_DEFAULT_MTU
+    }
+}
+
+pub fn DataChannelProfile.voip_opus() -> DataChannelProfile {
+    DataChannelProfile {
+        kind: .VoipOpus
+        label: DC_LABEL_VOIP_OPUS
+        ordered: false
+        max_retransmits: 0i32
+        max_packet_lifetime_ms: -1i32
+        max_message_bytes: WEBRTC_DEFAULT_MTU
+    }
+}
+
+pub fn DataChannelProfile.duplicate(p: DataChannelProfile) -> DataChannelProfile {
+    DataChannelProfile {
+        kind: p.kind
+        label: p.label.clone()
+        ordered: p.ordered
+        max_retransmits: p.max_retransmits
+        max_packet_lifetime_ms: p.max_packet_lifetime_ms
+        max_message_bytes: p.max_message_bytes
+    }
+}
+
+/// Complete WebRTC DataChannel peer configuration (STUN/TURN + 3 channel profiles).
+pub struct WebRtcConfig {
+    pub ice_servers: Vec<IceServerConfig>
+    pub ice_transport_policy: IceTransportPolicy
+    pub channels: Vec<DataChannelProfile>
+    pub mtu_bytes: u32
+    pub enable_voip: bool
+}
+
+pub fn WebRtcConfig.default() -> WebRtcConfig {
+    let channels = Vec.with_capacity<DataChannelProfile>(3u64)
+    channels.push(DataChannelProfile.reliable_control())
+    channels.push(DataChannelProfile.unreliable_state())
+    channels.push(DataChannelProfile.voip_opus())
+    WebRtcConfig {
+        ice_servers: Vec.new<IceServerConfig>()
+        ice_transport_policy: .All
+        channels: move channels
+        mtu_bytes: WEBRTC_DEFAULT_MTU
+        enable_voip: true
+    }
+}
+
+pub fn WebRtcConfig.with_stun_turn(
+    move ice_servers: Vec<IceServerConfig>,
+    policy: IceTransportPolicy,
+) -> WebRtcConfig {
+    let cfg = WebRtcConfig.default()
+    cfg.ice_servers = move ice_servers
+    cfg.ice_transport_policy = policy
+    cfg
+}
+
+pub fn WebRtcConfig.ice_csv(cfg: WebRtcConfig) -> str {
+    let out = Vec.new<u8>()
+    let count: u64 = 0u64
+    for i in 0u64..cfg.ice_servers.len() {
+        let s = cfg.ice_servers[i]
+        for j in 0u64..s.urls.len() {
+            if count > 0u64 { out.push(44u8) }
+            let u = s.urls[j]
+            // Embed optional TURN credentials in libdatachannel URI format when present
+            if (u.starts_with("turn:") || u.starts_with("turns:"))
+                && s.username is .Some(user)
+                && s.credential is .Some(pass)
+            {
+                let scheme_len = if u.starts_with("turns:") { 6u64 } else { 5u64 }
+                let scheme = str_slice_range(u, 0u64, scheme_len)
+                let rest = str_slice_from(u, scheme_len)
+                let formatted = "${scheme}${user}:${pass}@${rest}"
+                let fb: [u8] = formatted
+                push_bytes(mut out, fb)
+            } else {
+                let ub: [u8] = u
+                push_bytes(mut out, ub)
+            }
+            count += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn WebRtcConfig.ice_servers_message_json(cfg: WebRtcConfig) -> str {
+    "{\"op\":\"rtc.ice_servers\",\"type\":\"rtc.ice_servers\",\"iceServers\":${ice_servers_to_json(cfg.ice_servers.view_of())},\"iceTransportPolicy\":${json_str_lit(cfg.ice_transport_policy.as_str())},\"channels\":[\"reliable-control\",\"unreliable-state\",\"voip-opus\"]}"
+}
+
+// ============================================================================
+// Signaling Messages (`rtc.offer`, `rtc.answer`, `rtc.ice`, `rtc.ice_servers`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum WebRtcSignalKind {
+    Offer
+    Answer
+    IceCandidate
+    IceServers
+}
+
+pub fn WebRtcSignalKind.as_op(k: WebRtcSignalKind) -> str {
+    match k {
+        .Offer => "rtc.offer"
+        .Answer => "rtc.answer"
+        .IceCandidate => "rtc.ice"
+        .IceServers => "rtc.ice_servers"
+    }
+}
+
+pub fn WebRtcSignalKind.parse(op: str) -> WebRtcSignalKind fails { NetworkError } {
+    if op == "rtc.offer" { return .Offer }
+    if op == "rtc.answer" { return .Answer }
+    if op == "rtc.ice" { return .IceCandidate }
+    if op == "rtc.ice_servers" { return .IceServers }
+    fail net_err("unsupported WebRTC signaling op")
+}
+
+/// Routed signaling envelope passed through `lobby_relay.blood` and `ws_host.blood`.
+pub struct WebRtcSignalMessage {
+    pub kind: WebRtcSignalKind
+    pub from_seat: u64
+    pub to_seat: u64
+    pub sdp: str
+    pub candidate: str
+    pub sdp_mid: str
+    pub sdp_mline_index: u32
+    pub ice_servers_json: str
+    pub ice_transport_policy: IceTransportPolicy
+}
+
+pub fn WebRtcSignalMessage.offer(from_seat: u64, to_seat: u64, sdp: str) -> WebRtcSignalMessage {
+    WebRtcSignalMessage {
+        kind: .Offer, from_seat, to_seat, sdp: sdp.clone(),
+        candidate: "", sdp_mid: "", sdp_mline_index: 0u32,
+        ice_servers_json: "[]", ice_transport_policy: .All,
+    }
+}
+
+pub fn WebRtcSignalMessage.answer(from_seat: u64, to_seat: u64, sdp: str) -> WebRtcSignalMessage {
+    WebRtcSignalMessage {
+        kind: .Answer, from_seat, to_seat, sdp: sdp.clone(),
+        candidate: "", sdp_mid: "", sdp_mline_index: 0u32,
+        ice_servers_json: "[]", ice_transport_policy: .All,
+    }
+}
+
+pub fn WebRtcSignalMessage.ice(from_seat: u64, to_seat: u64, candidate: str, sdp_mid: str, sdp_mline_index: u32) -> WebRtcSignalMessage {
+    WebRtcSignalMessage {
+        kind: .IceCandidate, from_seat, to_seat, sdp: "",
+        candidate: candidate.clone(), sdp_mid: sdp_mid.clone(), sdp_mline_index,
+        ice_servers_json: "[]", ice_transport_policy: .All,
+    }
+}
+
+pub fn WebRtcSignalMessage.ice_servers(from_seat: u64, to_seat: u64, servers: [IceServerConfig], policy: IceTransportPolicy) -> WebRtcSignalMessage {
+    WebRtcSignalMessage {
+        kind: .IceServers, from_seat, to_seat, sdp: "",
+        candidate: "", sdp_mid: "", sdp_mline_index: 0u32,
+        ice_servers_json: ice_servers_to_json(servers), ice_transport_policy: policy,
+    }
+}
+
+pub fn WebRtcSignalMessage.duplicate(m: WebRtcSignalMessage) -> WebRtcSignalMessage {
+    WebRtcSignalMessage {
+        kind: m.kind
+        from_seat: m.from_seat
+        to_seat: m.to_seat
+        sdp: m.sdp.clone()
+        candidate: m.candidate.clone()
+        sdp_mid: m.sdp_mid.clone()
+        sdp_mline_index: m.sdp_mline_index
+        ice_servers_json: m.ice_servers_json.clone()
+        ice_transport_policy: m.ice_transport_policy
+    }
+}
+
+pub fn WebRtcSignalMessage.validate(m: WebRtcSignalMessage) fails { NetworkError } {
+    match m.kind {
+        .Offer | .Answer => {
+            if m.sdp.is_empty() || m.sdp.len() > WEBRTC_MAX_SDP_BYTES {
+                fail net_err("WebRTC SDP must be 1..32768 bytes")
+            }
+        }
+        .IceCandidate => {
+            if m.candidate.len() > WEBRTC_MAX_CAND_BYTES {
+                fail net_err("WebRTC ICE candidate exceeds 1024 bytes")
+            }
+        }
+        .IceServers => {}
+    }
+}
+
+pub fn WebRtcSignalMessage.to_json(m: WebRtcSignalMessage) -> str {
+    let op = m.kind.as_op()
+    match m.kind {
+        .Offer | .Answer => {
+            "{\"op\":${json_str_lit(op)},\"type\":${json_str_lit(op)},\"fromSeat\":${m.from_seat},\"toSeat\":${m.to_seat},\"sdp\":${json_str_lit(m.sdp)}}"
+        }
+        .IceCandidate => {
+            "{\"op\":\"rtc.ice\",\"type\":\"rtc.ice\",\"fromSeat\":${m.from_seat},\"toSeat\":${m.to_seat},\"candidate\":${json_str_lit(m.candidate)},\"sdpMid\":${json_str_lit(m.sdp_mid)},\"sdpMLineIndex\":${m.sdp_mline_index}}"
+        }
+        .IceServers => {
+            "{\"op\":\"rtc.ice_servers\",\"type\":\"rtc.ice_servers\",\"fromSeat\":${m.from_seat},\"toSeat\":${m.to_seat},\"iceServers\":${m.ice_servers_json},\"iceTransportPolicy\":${json_str_lit(m.ice_transport_policy.as_str())}}"
+        }
+    }
+}
+
+pub fn WebRtcSignalMessage.from_json(val: std.json.Value, authenticated_from_seat: Option<u64>) -> WebRtcSignalMessage fails { NetworkError } {
+    let .Object { keys, values } = val else { fail net_err("WebRTC signal must be a JSON object") }
+    let op_str = ""
+    let from_seat: u64 = 0u64
+    let to_seat: u64 = 0u64
+    let sdp = ""
+    let candidate = ""
+    let sdp_mid = "0"
+    let sdp_mline_index: u32 = 0u32
+    let ice_servers_json = "[]"
+    let policy = IceTransportPolicy.All
+
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k == "op" || (k == "type" && op_str.is_empty()) {
+            if values[i] is .Str { value } { op_str = value.clone() }
+        } else if k == "fromSeat" {
+            if values[i] is .Number { value } { from_seat = parse_u64_decimal(value.text) catch { _ => 0u64 } }
+        } else if k == "toSeat" {
+            if values[i] is .Number { value } { to_seat = parse_u64_decimal(value.text) catch { _ => 0u64 } }
+        } else if k == "sdp" {
+            if values[i] is .Str { value } { sdp = value.clone() }
+        } else if k == "candidate" {
+            if values[i] is .Str { value } { candidate = value.clone() }
+        } else if k == "sdpMid" {
+            if values[i] is .Str { value } { sdp_mid = value.clone() }
+        } else if k == "sdpMLineIndex" {
+            if values[i] is .Number { value } {
+                let n = parse_u64_decimal(value.text) catch { _ => 0u64 }
+                sdp_mline_index = if n <= 0xFFFFu64 { n.to_u32() } else { 0u32 }
+            }
+        } else if k == "iceServers" {
+            let parsed = ice_servers_from_json(values[i])?
+            ice_servers_json = ice_servers_to_json(parsed.view_of())
+        } else if k == "iceTransportPolicy" {
+            if values[i] is .Str { value } { policy = IceTransportPolicy.parse(value)? }
+        }
+    }
+    let kind = WebRtcSignalKind.parse(op_str)?
+    let sender = match authenticated_from_seat { .Some(s) => s, .None => from_seat }
+    let msg = WebRtcSignalMessage {
+        kind, from_seat: sender, to_seat, sdp: move sdp,
+        candidate: move candidate, sdp_mid: move sdp_mid, sdp_mline_index,
+        ice_servers_json: move ice_servers_json, ice_transport_policy: policy,
+    }
+    msg.validate()?
+    msg
+}
+
+// ============================================================================
+// DataChannel Wire Framing + Peer Session State Machine
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum WebRtcSignalingState {
+    New
+    HaveLocalOffer
+    HaveRemoteOffer
+    Connected
+    Disconnected
+    Closed
+}
+
+/// Compact 64-byte WebRTC peer telemetry (`< 104 B`, Copy-safe).
+@derive(Copy, Eq, Show)
+pub struct WebRtcTelemetry {
+    pub packets_sent: u64
+    pub packets_recv: u64
+    pub bytes_sent: u64
+    pub bytes_recv: u64
+    pub packets_lost: u64
+    pub rtt_ms: f32
+    pub jitter_ms: f32
+    pub loss_rate: f32
+    pub ice_candidates_sent: u32
+    pub ice_candidates_recv: u32
+    pub _pad: u32
+}
+
+pub fn WebRtcTelemetry.zero() -> WebRtcTelemetry {
+    WebRtcTelemetry {
+        packets_sent: 0u64, packets_recv: 0u64, bytes_sent: 0u64, bytes_recv: 0u64,
+        packets_lost: 0u64, rtt_ms: 0.0f32, jitter_ms: 0.0f32, loss_rate: 0.0f32,
+        ice_candidates_sent: 0u32, ice_candidates_recv: 0u32, _pad: 0u32,
+    }
+}
+
+pub struct WebRtcDataPacket {
+    pub channel: DataChannelKind
+    pub seq: u32
+    pub timestamp_ms: u32
+    pub payload: Vec<u8>
+}
+
+pub fn encode_dc_packet(channel: DataChannelKind, seq: u32, timestamp_ms: u32, payload: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(WEBRTC_DC_HEADER_BYTES + payload.len())
+    out.push(WEBRTC_DC_WIRE_MAGIC)
+    out.push(channel.index().to_u8())
+    out.push(if channel == .ReliableControl { 1u8 } else { 0u8 })
+    out.push(0u8)
+    push_u32_le(mut out, seq)
+    push_u32_le(mut out, timestamp_ms)
+    push_bytes(mut out, payload)
+    out
+}
+
+pub fn decode_dc_packet(raw: [u8]) -> WebRtcDataPacket fails { NetworkError } {
+    if raw.len() < WEBRTC_DC_HEADER_BYTES || raw[0u64] != WEBRTC_DC_WIRE_MAGIC {
+        fail net_err("invalid WebRTC DataChannel frame header")
+    }
+    let channel = DataChannelKind.from_u8(raw[1u64])?
+    let seq = u32_from_le_bytes_at(raw, 4u64)
+    let timestamp_ms = u32_from_le_bytes_at(raw, 8u64)
+    let plen = raw.len() - WEBRTC_DC_HEADER_BYTES
+    let payload = Vec.with_capacity<u8>(plen)
+    push_bytes(mut payload, raw[WEBRTC_DC_HEADER_BYTES..raw.len()])
+    WebRtcDataPacket { channel, seq, timestamp_ms, payload: move payload }
+}
+
+/// Complete WebRTC DataChannel peer session state machine with SDP offer/answer
+/// negotiation, pre-SDP trickle ICE queueing, multi-channel framing, and RTT/loss telemetry.
+pub struct WebRtcPeerSession {
+    pub local_seat: u64
+    pub remote_seat: u64
+    pub is_offerer: bool
+    pub state: WebRtcSignalingState
+    pub config: WebRtcConfig
+    pub local_sdp: Option<str>
+    pub remote_sdp: Option<str>
+    pub pending_remote_ice: Vec<WebRtcSignalMessage>
+    pub applied_remote_ice: Vec<WebRtcSignalMessage>
+    pub tx_seq: [u32; 3]
+    pub rx_max_seq: [u32; 3]
+    pub rx_seen: [bool; 3]
+    pub last_rx_ts_ms: u32
+    pub last_rx_arrival_ms: u32
+    pub has_arrival_ref: bool
+    pub telemetry: WebRtcTelemetry
+    priv inbox: Vec<WebRtcDataPacket>
+    priv inbox_head: u64
+}
+
+pub fn WebRtcPeerSession.new(local_seat: u64, remote_seat: u64, move config: WebRtcConfig) -> WebRtcPeerSession {
+    WebRtcPeerSession {
+        local_seat
+        remote_seat
+        is_offerer: false
+        state: .New
+        config: move config
+        local_sdp: .None
+        remote_sdp: .None
+        pending_remote_ice: Vec.new<WebRtcSignalMessage>()
+        applied_remote_ice: Vec.new<WebRtcSignalMessage>()
+        tx_seq: [0u32; 3]
+        rx_max_seq: [0u32; 3]
+        rx_seen: [false; 3]
+        last_rx_ts_ms: 0u32
+        last_rx_arrival_ms: 0u32
+        has_arrival_ref: false
+        telemetry: WebRtcTelemetry.zero()
+        inbox: Vec.new<WebRtcDataPacket>()
+        inbox_head: 0u64
+    }
+}
+
+priv fn default_sdp(seat: u64, role: str) -> str {
+    let setup = if role == "answer" { "active" } else { "actpass" }
+    "v=0\r\no=pe-seat-${seat} 1 2 IN IP4 127.0.0.1\r\ns=PsychoEngine-WebRTC\r\nt=0 0\r\na=group:BUNDLE 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=setup:${setup}\r\na=mid:0\r\na=sctp-port:5000\r\n"
+}
+
+/// Initiates SDP Offer negotiation for `reliable-control` + `unreliable-state` + `voip-opus`.
+pub fn WebRtcPeerSession.create_offer(mut s: WebRtcPeerSession, sdp_override: Option<str>) -> WebRtcSignalMessage {
+    let sdp = match sdp_override {
+        .Some(custom) => custom.clone()
+        .None => default_sdp(s.local_seat, "offer")
+    }
+    s.is_offerer = true
+    s.local_sdp = .Some(sdp.clone())
+    s.state = .HaveLocalOffer
+    WebRtcSignalMessage.offer(s.local_seat, s.remote_seat, sdp)
+}
+
+/// Records a locally gathered ICE candidate and returns the `rtc.ice` signal to send via relay/host.
+pub fn WebRtcPeerSession.add_local_ice(mut s: WebRtcPeerSession, candidate: str, sdp_mid: str, mline: u32) -> WebRtcSignalMessage {
+    s.telemetry.ice_candidates_sent += 1u32
+    WebRtcSignalMessage.ice(s.local_seat, s.remote_seat, candidate, sdp_mid, mline)
+}
+
+priv fn WebRtcPeerSession.flush_pending_ice(mut s: WebRtcPeerSession) {
+    if s.remote_sdp is .None || s.pending_remote_ice.is_empty() { return }
+    let queued = std.mem.replace(mut s.pending_remote_ice, Vec.new<WebRtcSignalMessage>())
+    for i in 0u64..queued.len() {
+        s.applied_remote_ice.push(queued[i].duplicate())
+    }
+}
+
+/// Processes one inbound signaling message (`rtc.offer`, `rtc.answer`, `rtc.ice`, `rtc.ice_servers`).
+/// Returns an automatic `rtc.answer` signal when accepting a remote `rtc.offer`!
+pub fn WebRtcPeerSession.accept_signal(
+    mut s: WebRtcPeerSession,
+    sig: WebRtcSignalMessage,
+    local_answer_override: Option<str>,
+) -> Option<WebRtcSignalMessage> fails { NetworkError } {
+    sig.validate()?
+    match sig.kind {
+        .IceServers => {
+            let parsed = std.json.Value.parse(sig.ice_servers_json) catch { _ => fail net_err("invalid iceServers JSON") }
+            s.config.ice_servers = ice_servers_from_json(parsed)?
+            s.config.ice_transport_policy = sig.ice_transport_policy
+            .None
+        }
+        .Offer => {
+            s.remote_sdp = .Some(sig.sdp.clone())
+            s.state = .HaveRemoteOffer
+            s.flush_pending_ice()
+            let ans = match local_answer_override {
+                .Some(custom) => custom.clone()
+                .None => default_sdp(s.local_seat, "answer")
+            }
+            s.local_sdp = .Some(ans.clone())
+            s.state = .Connected
+            .Some(WebRtcSignalMessage.answer(s.local_seat, sig.from_seat, ans))
+        }
+        .Answer => {
+            if s.state != .HaveLocalOffer {
+                fail net_err("unexpected rtc.answer without local offer")
+            }
+            s.remote_sdp = .Some(sig.sdp.clone())
+            s.state = .Connected
+            s.flush_pending_ice()
+            .None
+        }
+        .IceCandidate => {
+            s.telemetry.ice_candidates_recv += 1u32
+            if s.remote_sdp is .Some(_) {
+                s.applied_remote_ice.push(sig.duplicate())
+            } else {
+                // Trickle ICE arrived before remote SDP — queue until SDP lands!
+                s.pending_remote_ice.push(sig.duplicate())
+            }
+            .None
+        }
+    }
+}
+
+pub fn WebRtcPeerSession.is_connected(s: WebRtcPeerSession) -> bool {
+    s.state == .Connected
+}
+
+/// Frames an outbound DataChannel payload, enforcing MTU on unreliable channels (`unreliable-state` / `voip-opus`).
+pub fn WebRtcPeerSession.send_data(
+    mut s: WebRtcPeerSession,
+    channel: DataChannelKind,
+    now_ms: u32,
+    payload: [u8],
+) -> Vec<u8> fails { NetworkError } {
+    if s.state != .Connected { fail net_err("WebRTC DataChannel session not connected") }
+    let limit: u64 = if channel == .ReliableControl { 65_536u64 } else { s.config.mtu_bytes.to_u64() }
+    if WEBRTC_DC_HEADER_BYTES + payload.len() > limit {
+        fail net_err("WebRTC DataChannel payload exceeds channel MTU")
+    }
+    let ci = channel.index()
+    s.tx_seq[ci] += 1u32
+    let seq = s.tx_seq[ci]
+    let wire = encode_dc_packet(channel, seq, now_ms, payload)
+    s.telemetry.packets_sent += 1u64
+    s.telemetry.bytes_sent += wire.len()
+    wire
+}
+
+/// Decodes an inbound DataChannel wire frame, updates loss & RFC 3550 jitter telemetry, and enqueues it.
+pub fn WebRtcPeerSession.receive_wire(
+    mut s: WebRtcPeerSession,
+    raw: [u8],
+    arrival_ms: u32,
+) -> DataChannelKind fails { NetworkError } {
+    let pkt = decode_dc_packet(raw)?
+    let kind = pkt.channel
+    let ci = kind.index()
+    if s.rx_seen[ci] {
+        if pkt.seq > s.rx_max_seq[ci] + 1u32 {
+            s.telemetry.packets_lost += (pkt.seq - s.rx_max_seq[ci] - 1u32).to_u64()
+        }
+        if pkt.seq > s.rx_max_seq[ci] { s.rx_max_seq[ci] = pkt.seq }
+    } else {
+        s.rx_seen[ci] = true
+        s.rx_max_seq[ci] = pkt.seq
+    }
+    if s.has_arrival_ref {
+        let d_arr = arrival_ms.to_i64() - s.last_rx_arrival_ms.to_i64()
+        let d_ts = pkt.timestamp_ms.to_i64() - s.last_rx_ts_ms.to_i64()
+        let diff = std.f32.abs((d_arr - d_ts).to_f32())
+        s.telemetry.jitter_ms = s.telemetry.jitter_ms + (diff - s.telemetry.jitter_ms) * 0.0625f32
+    }
+    s.last_rx_arrival_ms = arrival_ms
+    s.last_rx_ts_ms = pkt.timestamp_ms
+    s.has_arrival_ref = true
+
+    s.telemetry.packets_recv += 1u64
+    s.telemetry.bytes_recv += raw.len()
+    let total = s.telemetry.packets_recv + s.telemetry.packets_lost
+    s.telemetry.loss_rate = if total > 0u64 { s.telemetry.packets_lost.to_f32() / total.to_f32() } else { 0.0f32 }
+
+    s.inbox.push(move pkt)
+    kind
+}
+
+pub fn WebRtcPeerSession.update_rtt(mut s: WebRtcPeerSession, rtt_ms: f32) {
+    if s.telemetry.rtt_ms <= 0.0f32 {
+        s.telemetry.rtt_ms = rtt_ms
+    } else {
+        s.telemetry.rtt_ms = s.telemetry.rtt_ms * 0.875f32 + rtt_ms * 0.125f32
+    }
+}
+
+pub fn WebRtcPeerSession.pending_inbox(s: WebRtcPeerSession) -> u64 {
+    if s.inbox.len() > s.inbox_head { s.inbox.len() - s.inbox_head } else { 0u64 }
+}
+
+/// Pops the oldest received DataChannel packet in O(1) amortized time (zero remove-front loops!).
+pub fn WebRtcPeerSession.pop_received(mut s: WebRtcPeerSession) -> Option<WebRtcDataPacket> {
+    if s.inbox_head >= s.inbox.len() { return .None }
+    let dummy = WebRtcDataPacket { channel: .ReliableControl, seq: 0u32, timestamp_ms: 0u32, payload: Vec.new<u8>() }
+    let item = std.mem.replace(mut s.inbox[s.inbox_head], move dummy)
+    s.inbox_head += 1u64
+    if s.inbox_head >= s.inbox.len() {
+        s.inbox.clear()
+        s.inbox_head = 0u64
+    } else if s.inbox_head >= 64u64 {
+        let rem = s.inbox.len() - s.inbox_head
+        let next = Vec.with_capacity<WebRtcDataPacket>(rem)
+        for i in s.inbox_head..s.inbox.len() {
+            let d = WebRtcDataPacket { channel: .ReliableControl, seq: 0u32, timestamp_ms: 0u32, payload: Vec.new<u8>() }
+            next.push(std.mem.replace(mut s.inbox[i], move d))
+        }
+        s.inbox = move next
+        s.inbox_head = 0u64
+    }
+    .Some(move item)
+}
+
+pub fn WebRtcPeerSession.close(mut s: WebRtcPeerSession) {
+    s.state = .Closed
+}
