@@ -23,8 +23,8 @@ priv fn wave(x0: f32, y0: f32, size: f32, n: u32, z: f32) -> art.PrimitiveMesh {
     mesh
 }
 
-/// Materials by their ID, each with the fields that come beside its surface.
-fn some_materials() -> world.MaterialLibrary needs { std.test.Asserts } {
+/// Materials by their ID, each with the fields that come beside its surface. `no_fog` is for the light.
+fn some_materials(no_fog: bool = false) -> world.MaterialLibrary needs { std.test.Asserts } {
     let masters = pe_codec.SortedMap.new<str>()
     for (id, more, body) in [
         ("plain", "", "o.base = vec3f(0.6, 0.2, 0.1);")
@@ -34,7 +34,7 @@ fn some_materials() -> world.MaterialLibrary needs { std.test.Asserts } {
         ("holes", "\"blend\": \"masked\", \"mask\": \"return select(0.0, 1.0, fract(p.uv.x * 4.0) < 0.5);\",", "o.base = vec3f(0.1, 0.5, 0.2);")
         ("lift", "\"maxDisplacementMeters\": 0.5, \"vertex\": \"var o = oe_vertex(v); o.offset = vec3f(0.0, 0.0, 0.3); return o;\",", "o.base = vec3f(0.1, 0.2, 0.7);")
         ("skin", "\"shading\": {\"family\": \"skin\"},", "o.base = vec3f(0.7, 0.4, 0.3);")
-        ("light", "\"unlit\": true, \"blend\": \"translucent\",", "o.base = vec3f(0.0, 0.9, 0.0); o.opacity = 0.75;")
+        ("light", "\"unlit\": true, \"noFog\": ${no_fog}, \"blend\": \"translucent\",", "o.base = vec3f(0.0, 0.9, 0.0); o.opacity = 0.75;")
         ("snow", "\"onSurface\": true, \"blend\": \"translucent\",", "o.base = vec3f(0.9); o.opacity = 1.0;")
     ] { let _ = masters.insert(id.clone(), "{\"twoSided\": true, ${more} \"surface\": \"var o = oe_surface(p); ${body} return o;\"}") }
     let issues: Vec<world.Issue> = []
@@ -72,8 +72,10 @@ fn worn_scene() -> (pe_render.Picture, Vec<str>) {
 }
 
 /// The pixels of the scene, each as four bytes in a word.
-priv fn worn_picture(ctx: u64, l: world.MaterialLibrary, once: bool) -> (Vec<u32>, u32) needs { WgpuRaw, std.test.Asserts } {
+priv fn worn_picture(ctx: u64, l: world.MaterialLibrary, once: bool, fog: f32 = 0.0f32) -> (Vec<u32>, u32) needs { WgpuRaw, std.test.Asserts } {
     let (p, worn) = worn_scene()
+    // As much of the air's light and shade for every metre, at any height
+    p.sky.aerial = pe_math.vec4(0.0f32, 1.0f32, 0.0f32, fog)
     let k = pe_render.Keeper.new(WORN_EDGE, WORN_EDGE, 1u64 << 30u64)
     let noted = 0u32
     match pe_render.try_material_picture(mut k, p, l, worn.view_of(), once) {
@@ -112,5 +114,23 @@ test "a mesh with a game's material looks the same whether its geometry draws on
         // Where two triangles meet, one square of four pixels holds both, and what a material works
         // out from its slopes there differs a little.
         assert unlike(once, twice, 1u32) < 300u64 && unlike(once, twice, 24u32) == 0u64
+    }
+}
+
+test "a material that stays out of the fog looks as it does without any" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(64u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let (clear, _) = worn_picture(ctx, some_materials(), true)
+        let (veiled, _) = worn_picture(ctx, some_materials(), true, 0.2f32)
+        let (kept, _) = worn_picture(ctx, some_materials(true), true, 0.2f32)
+        let at = |of: Vec<u32>, x: u32, y: u32, shift: u32| -> i32 { (of[(y * WORN_EDGE + x).to_u64()] >> shift & 255u32).to_i32() }
+        let light = [at(p, 147u32, 100u32, 8u32) for p in [clear.clone(), veiled.clone(), kept.clone()]]
+        let lift = [at(p, 105u32, 45u32, 16u32) for p in [clear.clone(), veiled.clone(), kept.clone()]]
+        let _ = dbg("light ${light[0]} ${light[1]} ${light[2]}, lift ${lift[0]} ${lift[1]} ${lift[2]}")
+        // The gray fog dims the green light and the blue piece, and lets go of the light alone. What
+        // lies behind the light shines through a little.
+        assert light[1] < light[0] - 12i32 && std.i32.abs(light[2] - light[0]) < 6i32
+        assert lift[1] < lift[0] - 12i32 && std.i32.abs(lift[2] - lift[1]) < 2i32
     }
 }

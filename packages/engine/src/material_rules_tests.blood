@@ -27,6 +27,23 @@ test "surface layers validate and inherit the light of the receiving surface" {
     assert validated(r##"{"material":{"onSurface":true,"blend":"translucent","unlit":true,"surface":"return oe_surface(p);"}} "##).contains("cannot be unlit")
 }
 
+test "a material stays out of the fog only where it is see-through" {
+    let smoke = r##"{"blend":"translucent","unlit":true,"noFog":true,"surface":"return oe_surface(p);"}"##
+    let shelf = MaterialShelf { materials: pe_codec.SortedMap.new<str>(), instances: pe_codec.SortedMap.new<str>(), functions: pe_codec.SortedMap.new<str>(), surfaces: std.Set.new<str>() }
+    let _ = shelf.materials.insert("smoke", smoke.clone())
+    let own = std.json.Value.parse(smoke) catch { _ => { assert false; return } }
+    assert shelf.check_material("smoke", own) is .Ok(_)
+    let _ = shelf.instances.insert("dark", r##"{"parent":"smoke","color":"#101010"}"##)
+    if shelf.resolve("dark") is .Ok(.Some(resolved)) { assert j_opt_bool(resolved, "noFog", false) } else { assert false }
+    for text in [r##"{"parent":"smoke","blend":"opaque"}"##, r##"{"parent":"smoke","noFog":false}"##] {
+        let instance = std.json.Value.parse(text) catch { _ => { assert false; return } }
+        assert shelf.check_instance("dark", instance) is .Err(_)
+    }
+    assert validated(r##"{"material":{"noFog":1}}"##).contains("needs true or false")
+    assert validated(r##"{"material":{"noFog":true}}"##).contains("noFog needs blend")
+    assert validated(r##"{"material":{"noFog":true,"onSurface":true,"blend":"translucent","surface":"return oe_surface(p);"}}"##).contains("noFog needs blend")
+}
+
 test "a material is checked field by field" {
     assert validated(r##"{"material":{"color":"#c9a24b","roughness":0.3,"blend":"masked"}}"##).starts_with("{\"valid\":true,\"kind\":\"material\",\"id\":\"preview\",\"blend\":\"masked\",\"programmable\":false")
     let wrong: [(str, str); 14] = [

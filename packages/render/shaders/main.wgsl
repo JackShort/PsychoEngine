@@ -1211,6 +1211,8 @@ fn local_environment(p:vec3f,reflected:vec3f,r:f32)->vec4f{
 // Set in custom_mat.z of a piece no decal may paint. Match visual.rs.
 const NO_DECALS=16777216u;
 const STRAIGHT_GLASS=268435456u;
+// The air does not tint this material (`noFog`).
+const NO_FOG=128u;
 // Set in custom_mat.z of glass that draws its far or its near faces only.
 const FAR_FACES=33554432u;
 const NEAR_FACES=67108864u;
@@ -2054,7 +2056,7 @@ struct LitInput{
    p:vec3f, V:vec3f, dist:f32,
    n:vec3f, gn:vec3f, macro_n:vec3f,
    base:vec3f, ao:f32, rough:f32, metal:f32, wetness:f32, spec_var:f32,
-   kind:u32, allow_light:bool, unlit:bool, canopy:bool, organic:bool, cloth:bool,
+   kind:u32, allow_light:bool, unlit:bool, no_fog:bool, canopy:bool, organic:bool, cloth:bool,
    body:bool, fibre_strand:bool, flesh:bool, layer:Coating,
    emission:vec3f, lightmapped:bool, baked_indirect:vec3f, rtt_screen:bool,
    sheen_w:f32, sheen_r:f32, sheen_col:vec3f,
@@ -2103,10 +2105,10 @@ fn sun_wrap(n:vec3f,V:vec3f,trans:f32,canopy:bool)->vec3f{
 }
 // What reaches the eye of a surface that brings its own light: that light through the
 // air between them. Debug views show what the surface is made of.
-fn unlit_light(p:vec3f,V:vec3f,dist:f32,pos_w:f32,n:vec3f,base:vec3f,emission:vec3f,rough:f32,metal:f32,ao:f32)->vec3f{
+fn unlit_light(p:vec3f,V:vec3f,dist:f32,pos_w:f32,n:vec3f,base:vec3f,emission:vec3f,rough:f32,metal:f32,ao:f32,no_fog:bool)->vec3f{
    let is_viewmodel=(f.shading.y&SHADE_VIEWMODEL)!=0u;
    var c:vec3f;
-   let through=select(aerial_transmittance(f.eye.xyz,p,dist),1.,is_viewmodel);
+   let through=select(aerial_transmittance(f.eye.xyz,p,dist),1.,is_viewmodel||no_fog);
    c=emission;
    if f.settings.z==0u{
        c=clamp(mix(horizon(-V),c,through),vec3f(0.),vec3f(65000.));
@@ -2150,7 +2152,7 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_strands:bool,of_deep:bool,coate
    if s.unlit||!oe_has(oe_lit){
        // True unlit short-circuit: skip sun, local lamps, DDGI, IBL, traced
        // environment, clearcoat, sheen, and SSAO ambient share.
-       c=unlit_light(p,V,dist,s.pos_w,n,base,s.emission,rough,metal,ao);
+       c=unlit_light(p,V,dist,s.pos_w,n,base,s.emission,rough,metal,ao,s.no_fog);
        color_alpha=select(0.,-max(.001,dist),is_viewmodel);
    }else{
        let spread=min(2.*s.spec_var,.18)+s.relief;
@@ -2468,7 +2470,7 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_strands:bool,of_deep:bool,coate
        // Same blend as atmosphere(). The transmittance also scales the share
        // of the final pixel that screen-space ambient occlusion may darken.
        // Viewmodels draw after world composition and skip world aerial fog washout.
-       let through=select(aerial_transmittance(f.eye.xyz,p,dist),1.,is_viewmodel);
+       let through=select(aerial_transmittance(f.eye.xyz,p,dist),1.,is_viewmodel||s.no_fog);
        c=mix(horizon(-V),c,through);
        pane_body*=through;
        var ambient_share=1.;
@@ -2646,7 +2648,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,strands:bool
        v.p, s.V, s.dist,
        s.n, s.gn, s.macro_n,
        s.base, s.ao, s.rough, s.metal, s.wetness, spec_var,
-       s.kind, s.allow_light, s.unlit, s.canopy, s.organic, s.cloth,
+       s.kind, s.allow_light, s.unlit, (v.custom_mat.z&NO_FOG)!=0u, s.canopy, s.organic, s.cloth,
        s.body, s.fibre_strand, s.flesh, s.layer,
        emission, lightmapped, baked_indirect, rtt_screen,
        sheen_w, sheen_r, sheen_col,
@@ -2832,7 +2834,7 @@ struct LampsOut{@location(0) diffuse:u32,@location(1) glossy:u32,@location(2) co
        t.p, t.V, t.dist,
        t.n, t.gn, t.n,
        t.base, t.ao, t.rough, t.metal, t.wetness, t.spec_var,
-       64u, (t.flags&CGBUF_ALLOW_LIGHT)!=0u, (t.flags&CGBUF_UNLIT)!=0u, (t.flags&CGBUF_CANOPY)!=0u, (t.flags&CGBUF_ORGANIC)!=0u, false,
+       64u, (t.flags&CGBUF_ALLOW_LIGHT)!=0u, (t.flags&CGBUF_UNLIT)!=0u, false, (t.flags&CGBUF_CANOPY)!=0u, (t.flags&CGBUF_ORGANIC)!=0u, false,
        false, false, false, t.layer,
        t.emission, false, vec3f(0.), false,
        t.sheen_w, t.sheen_r, vec3f(1.),
@@ -3169,7 +3171,7 @@ fn shining(v:Varying,shown:Shown,n:vec3f,light:vec3f,alpha:f32,ao:f32,coverage:f
    let bends=any(bend!=vec2f(0.))&&f.refraction.x>0.&&f.settings.z==0u&&textureDimensions(scene_color).x>1u;
    if coverage<v.dye.w||(alpha<.005&&!bends){discard;return Veiled();}
    let glow=model_glow(v,true,vec3f(1.),ds,dt).light;
-   var c=unlit_light(v.p,shown.V,shown.dist,v.pos.w,n,vec3f(0.),glow+light,1.,0.,ao);
+   var c=unlit_light(v.p,shown.V,shown.dist,v.pos.w,n,vec3f(0.),glow+light,1.,0.,ao,(v.custom_mat.z&NO_FOG)!=0u);
    var blend=alpha;
    if bends{
        blend=1.;

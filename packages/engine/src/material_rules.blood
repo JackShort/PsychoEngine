@@ -50,9 +50,9 @@ fn check_material_fields(whose: str, own: std.json.Value, is_instance: bool) -> 
     for i in 0u64..keys.len() {
         let key = keys[i]
         let v = values[i]
-        if key == "onSurface" {
-            if is_instance { return .Err(material_fault("${whose}: onSurface belongs to the parent material")) }
-            if !v.is_bool() { return .Err(material_fault("${whose}: onSurface needs true or false")) }
+        if key == "onSurface" || key == "noFog" {
+            if is_instance { return .Err(material_fault("${whose}: ${key} belongs to the parent material")) }
+            if !v.is_bool() { return .Err(material_fault("${whose}: ${key} needs true or false")) }
             continue
         }
         if v.is_null() { continue }
@@ -94,6 +94,10 @@ fn check_material_fields(whose: str, own: std.json.Value, is_instance: bool) -> 
             j_opt_bool(own, "unlit", false), has_layer_shading(own),
         )
         if !reason.is_empty() { return .Err(material_fault("${whose}: onSurface ${reason}")) }
+    }
+    if j_opt_bool(own, "noFog", false) {
+        let reason = world.fog_issue((j_opt_str(own, "blend") ?? "opaque") == "translucent", j_opt_bool(own, "onSurface", false))
+        if !reason.is_empty() { return .Err(material_fault("${whose}: noFog ${reason}")) }
     }
     .Ok(())
 }
@@ -236,6 +240,9 @@ fn MaterialShelf.check_instance(shelf: MaterialShelf, id: str, own: std.json.Val
     if j_opt_bool(parent, "onSurface", false) && ((j_opt_str(own, "blend") ?? "translucent") != "translucent" || j_opt_bool(own, "unlit", false) || has_layer_shading(own)) {
         return .Err(material_fault("materialInstances.${id}: its parent \"${name}\" lies on surfaces (onSurface), so blend, unlit and shading cannot change"))
     }
+    if j_opt_bool(parent, "noFog", false) && (j_opt_str(own, "blend") ?? "translucent") != "translucent" {
+        return .Err(material_fault("materialInstances.${id}: its parent \"${name}\" is left out of the fog (noFog), so blend cannot change"))
+    }
     if j_opt_str(own, "baseSurface") is .Some(surface) { shelf.check_surface(whose, surface)? }
     if own.get_view("params") is .Some(.Object { keys, values }) {
         for i in 0u64..keys.len() {
@@ -347,6 +354,7 @@ fn MaterialShelf.resolve(shelf: MaterialShelf, id: str) -> Result<Option<std.jso
         set_member(mut out, field, move found)
         if field == "unlit" {
             set_member(mut out, "onSurface", std.json.Value.Bool { value: j_opt_bool(parent, "onSurface", false) })
+            set_member(mut out, "noFog", std.json.Value.Bool { value: j_opt_bool(parent, "noFog", false) })
         }
     }
     set_member(mut out, "programmable", std.json.Value.Bool { value: is_programmable(parent) })
