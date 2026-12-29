@@ -372,8 +372,6 @@ Investigate skipping constant lanes and extracting contiguous words together. Ke
 - **`tests/e2e/windows_export.py` is out of date.** It does not expect `SDL3.dll` in the export, and it wants the name of the msvc target in the notices, where the build receipt has `x86_64-pc-windows-gnu`. *Small.*
 - **The first picture of a new preview worker takes 0.9 to 1 s.** Most of that is the driver creating the Direct3D 12 device, 0.35 to 1.2 s when measured alone. Further pictures take 219 ms for rendering and 399 ms for lighting. Compare with Rust again before any work on this: in the earlier numbers Rust had kept its worker and Venom had not. *Medium.*
 
-Left for others: `ffi/codecs` has no native Brotli on Windows, which four tests of `packages/engine` need, and seven `OP_FLUID_BAKE` tests of `plugins/fluid-studio` run into their time limit.
-
 ## Not checked yet
 
 **Windows.** The change of graphics backend is tested without a window by `crates/render/src/opening_tests.rs`: a failure at the device, the compile and the level's contents, a missing `dxcompiler.dll`, a device lost while shaders compile, and a change to another graphics card and quality tier. `desktop_backends.py` plays the changes in both orders, and `desktop_windows.py` watches a cold compile. What still needs a look at a real window (see also [platform checks](platform-checks.md)):
