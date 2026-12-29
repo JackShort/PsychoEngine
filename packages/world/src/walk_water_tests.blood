@@ -1,0 +1,79 @@
+/// Ways beside water: the river of the valley, and the water of a plugin. The digests are what main bakes for the
+/// same levels.
+namespace world
+
+/// A pool whose water stands higher to the east
+struct Pool {}
+
+impl pe_walk.WaterColumns for Pool {
+    fn custom(_w: Pool) -> bool { true }
+    fn column(_w: Pool, x: f32, z: f32) -> Option<f32> {
+        if x > 0.8f32 && x < 3.1f32 && std.f32.abs(z) < 1.7f32 { .Some(0.9f32 + 0.1f32 * x) } else { .None }
+    }
+}
+
+/// The still water of a level without a plugin's
+struct FlatWater {}
+
+impl pe_walk.WaterColumns for FlatWater {
+    fn custom(_w: FlatWater) -> bool { false }
+    fn column(_w: FlatWater, _x: f32, _z: f32) -> Option<f32> { .Some(-2.0f32) }
+}
+
+/// All that a bake decides about the floors of a layer
+priv fn floors_of(m: pe_walk.NavMesh, name: str) -> str {
+    let .Some(l) = m.layers.get_view(name) else { return "no such layer" }
+    let bits = |v: f32| -> str { "${std.f32.to_bits(v)}" }
+    let h = pe_codec.Blake3Hasher.new()
+    for c in 0u64..l.columns.len() {
+        for id in l.columns[c] {
+            let s = l.spans[id.to_u64()]
+            h.update_str("${id} ${c} ${bits(s.at[0u64])},${bits(s.at[1u64])},${bits(s.at[2u64])} ${bits(s.normal[0u64])},${bits(s.normal[1u64])},${bits(s.normal[2u64])} ${s.support} ${s.poly}")
+            for e in s.edges { h.update_str(" ${e.to}:${e.cost}") }
+            h.update_str("\n")
+        }
+    }
+    "${l.spans.len()} floors, ${l.polygons.len()} areas, ${l.portals.len()} portals, ${h.finish_hex()}"
+}
+
+priv fn ways(text: str) -> pe_walk.WalkConfig fails { pe_walk.NavError } {
+    pe_walk.WalkConfig.from_json_value(std.json.Value.parse(text) catch { _ => std.json.Value.Null })?
+}
+
+test "walkers keep out of a river, and boats stay in it" {
+    let c = ways(r#"{"bounds":[39,2,59,16],"cell":0.8,"profiles":{"walk":{"wadeDepth":0.2},"boat":{"medium":"swim","radius":0.2,"height":0.4,"volume":{"cell":0.25,"floor":-2,"ceiling":0,"clearance":0.05}}}}"#)?
+    let m = pe_walk.NavMesh.bake(c, Terrain.valley(), -0.2f32, Physics.default())?
+    std.test.assert_eq("boat", floors_of(m, "boat"), "3832 floors, 0 areas, 0 portals, 96b48c136d70ce09a20536983a285394413c92c0d6c664753744dff1c56e0435")
+    std.test.assert_eq("walk", floors_of(m, "walk"), "301 floors, 232 areas, 479 portals, 813a527ade5d5ec2ba59414cdf95889be1d14ac0f36304d2931f8125b82fe613")
+}
+
+test "a mesh in the water of a plugin stays right when a wall goes" {
+    let c = ways(r#"{"bounds":[-4,-4,4,4],"rebakePerTick":9,"profiles":{"walk":{},"fish":{"medium":"swim","radius":0.2,"height":0.4,"volume":{"cell":0.25,"floor":0,"ceiling":1.5,"clearance":0.05}}}}"#)?
+    let t = Terrain.flat(0.0f32)
+    let p = Physics.default()
+    let wall = Body.default()
+    wall.kind = .Static
+    wall.shape = .Box { half_extents: [0.2f32, 1.0f32, 2.5f32] }
+    let ahead: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    assert p.insert("wall", wall, [1.9f32, 1.0f32, 0.5f32], ahead) is .Ok(_)
+    let pier = Body.default()
+    pier.kind = .Static
+    pier.shape = .Box { half_extents: [1.5f32, 0.55f32, 0.6f32] }
+    assert p.insert("pier", pier, [2.4f32, 0.55f32, -1.4f32], ahead) is .Ok(_)
+    let pool = Pool {}
+    let m = pe_walk.NavMesh.bake_with_water(c, t, -2.0f32, p, pool)?
+    std.test.assert_eq("fish", floors_of(m, "fish"), "189 floors, 0 areas, 0 portals, 73c59896e4dfb733c389c732928e379872a233a007d6beec39b1de4a182533db")
+    std.test.assert_eq("walk", floors_of(m, "walk"), "144 floors, 8 areas, 18 portals, e73c37e98ae064489f2e664bed46fdef8e17082193339a01a3ae6ae943293b91")
+    assert p.apply("wall", .Enabled { enabled: false }) is .Ok(_)
+    let keeper = pe_walk.MeshKeeper.new(m.clone_mesh())
+    let agents = pe_walk.NavAgents.new()
+    let goals = pe_codec.SortedMap.new<pe_walk.Goal>()
+    for tick in 1u32..=80u32 {
+        keeper.step(t, p, pool, tick)?
+        let _ = agents.travel(m, t, p, tick, goals, pe_walk.LevelFrame.empty(), pool)?
+    }
+    for name in ["fish", "walk"] { std.test.assert_eq("both repairs", floors_of(keeper.mesh(), name), floors_of(agents.mesh(m), name)) }
+    std.test.assert_eq("open fish", floors_of(keeper.mesh(), "fish"), "270 floors, 0 areas, 0 portals, 83378cb49969b77a9708dfa08bcc5f2cf9d36756b492405bdddca58b96587269")
+    std.test.assert_eq("open walk", floors_of(keeper.mesh(), "walk"), "154 floors, 0 areas, 0 portals, 7d9c5be79b8baf4bcdfe0842ecb67ea6c2a3383e6d8a2e50e3b37a40f142f901")
+    std.test.assert_eq("open", keeper.mesh().revision, "8ad8a1287debb659853c775629ab1668da0aa78a923a119d9bfbf014a855c209")
+}
