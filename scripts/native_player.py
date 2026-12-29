@@ -230,7 +230,7 @@ def native(binary, jobs=None, entry=ENTRY):
         # a running player read them from the copy kept below, and the player itself is stripped.
         cmd.append("--symbols")
     # A linked game is built from a staged copy. The mark names the checkout it was copied from.
-    sources = player_sources.digest(ROOT)
+    sources = player_sources.digests(ROOT, [player_sources.PLAYER])
     print(f"==> [native] Building Venom player-desktop ({entry} --release --fp-strict)...", file=sys.stderr)
     with link_game.native_workspace(ROOT, SOURCES) as workspace:
         if link:

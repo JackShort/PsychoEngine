@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Mark the engine and the native player with the sources that decide a picture.
+"""Mark the engine and its players with the sources that decide a picture.
 
-The engine asks a separate program, the native player, to draw previews. Both link the same
-worlds, shaders and wire formats, and each is built by its own script. The mark is the SHA-256 of
-those sources. The build scripts write it into both programs, the player says it when it starts,
-and the engine refuses a player with another one (packages/engine/src/player_sources.blood).
+Two programs draw for the engine: the native player and the browser player. They link the same
+worlds, shaders and wire formats as the engine, and each is built by its own script. The mark of a
+player is the SHA-256 of its sources. The build scripts write it into that player and into the
+engine, which carries the marks of both. The engine refuses a player with another mark than its own
+(packages/engine/src/player_sources.blood).
 
-  player_sources.py                       print the digest of this checkout
-  player_sources.py mark PROGRAM DIGEST   write the digest into a freshly linked program
-  player_sources.py compare PROGRAM       tell whether a program was built from this checkout
+  player_sources.py                        print the digests of this checkout
+  player_sources.py mark PROGRAM DIGESTS   write them into a freshly linked engine
+  player_sources.py compare PROGRAM        tell whether a program was built from this checkout
 """
 import argparse
 import hashlib
@@ -21,15 +22,19 @@ import sys
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 PLAYER = "player-desktop"
-# packages/world/src/player_sources.blood holds this text with 64 zeros behind it.
-PREFIX = b"pe-player-sources:"
-EMPTY = PREFIX + b"0" * 64
-MARK = re.compile(re.escape(PREFIX) + rb"([0-9a-f]{64})(?![0-9a-f])")
+WEB_PLAYER = "player-web"
+# packages/world/src/player_sources.blood holds these texts with 64 zeros behind each. A program
+# has a place for a mark if it reads it: the engine for both, a player for its own.
+PREFIXES = {PLAYER: b"pe-player-sources:", WEB_PLAYER: b"pe-web-player-sources:"}
+NO_DIGEST = "0" * 64
+DIGEST = re.compile(r"[0-9a-f]{64}")
 # The folders that hold packages. Everything else in a checkout is content or tools.
 WORKSPACE = ("pkg", "packages", "plugins", "ffi", "targets")
 KINDS = {".blood", ".wgsl", ".c", ".h", ".cpp", ".hpp", ".m", ".mm"}
-# Names the graphics library that is linked instead of compiled.
-PINS = ("scripts/dawn_build.py",)
+# Code from outside the packages. The first names the graphics library that is linked instead of
+# compiled, the second is linked into the browser player with threads. The engine compares the
+# player's JavaScript with its own web folder, so that needs no mark.
+PINS = {PLAYER: ("scripts/dawn_build.py",), WEB_PLAYER: ("scripts/wasm_threads.ll",)}
 SKIPPED = {"tests", "target", "lib", "node_modules"}
 
 
@@ -83,7 +88,7 @@ def linked(root=ROOT, package=PLAYER):
 
 def names(root=ROOT, package=PLAYER):
     root = Path(root)
-    found = {rel for rel in PINS if (root / rel).is_file()}
+    found = {rel for rel in PINS.get(package, ()) if (root / rel).is_file()}
     for top in linked(root, package):
         for folder, files in walk(top):
             found |= {
@@ -103,23 +108,56 @@ def digest(root=ROOT, package=PLAYER):
     return state.hexdigest()
 
 
-def read(program):
-    """Return the digest a program was marked with, or None."""
-    found = {m[1].decode() for m in MARK.finditer(Path(program).read_bytes())} - {"0" * 64}
-    require(len(found) < 2, f"{Path(program).name} carries more than one source mark")
-    return found.pop() if found else None
+def digests(root=ROOT, packages=tuple(PREFIXES)):
+    """What a program has to be marked with: the engine with all, a player with its own."""
+    return {package: digest(root, package) for package in packages}
+
+
+def as_text(sources):
+    """The digests as the command line prints and takes them."""
+    return "\n".join(f"{package} {said}" for package, said in sources.items())
+
+
+def from_text(text):
+    lines = [line.split() for line in text.splitlines() if line.strip()]
+    sources = dict(line for line in lines if len(line) == 2)
+    require(len(lines) == len(sources) and sources.keys() == PREFIXES.keys(), f"Not the digests of {' and '.join(PREFIXES)}: {text!r}")
+    return sources
+
+
+def empty(package=PLAYER):
+    """The place for a mark, as the compiler leaves it."""
+    return PREFIXES[package] + NO_DIGEST.encode()
+
+
+def found(data, package):
+    pattern = re.escape(PREFIXES[package]) + rb"([0-9a-f]{64})(?![0-9a-f])"
+    said = {m[1].decode() for m in re.finditer(pattern, data)} - {NO_DIGEST}
+    require(len(said) < 2, f"More than one source mark of {package}")
+    return said.pop() if said else None
+
+
+def read(program, package=PLAYER):
+    """Return the digest of a player's sources that a program was marked with, or None."""
+    return found(Path(program).read_bytes(), package)
 
 
 def mark(program, sources, root=ROOT):
-    """Write the digest that was taken before the compiler ran into the program it made."""
+    """Write the digests that were taken before the compiler ran into the program it made.
+
+    `root` is where the compiler read the sources. None says that it was a private copy, which nobody
+    could edit meanwhile.
+    """
     program = Path(program)
-    require(re.fullmatch(r"[0-9a-f]{64}", sources) and sources != "0" * 64, f"Not a source digest: {sources!r}")
-    require(digest(root) == sources, "The player's source changed during the build. Run it again")
     data = program.read_bytes()
-    require(EMPTY in data, f"{program.name} has no place for its source mark")
+    for package, said in sources.items():
+        require(DIGEST.fullmatch(said) and said != NO_DIGEST, f"Not a source digest: {said!r}")
+        require(empty(package) in data, f"{program.name} has no place for its source mark of {package}")
+        require(root is None or digest(root, package) == said, "The player's source changed during the build. Run it again")
+        data = data.replace(empty(package), PREFIXES[package] + said.encode())
     # The compiler may share its output with its cache, so the marked program is a new file.
     fresh = program.with_name(program.name + ".marked")
-    fresh.write_bytes(data.replace(EMPTY, PREFIX + sources.encode()))
+    fresh.write_bytes(data)
     shutil.copymode(program, fresh)
     os.replace(fresh, program)
 
@@ -128,8 +166,12 @@ def compare(program, root=ROOT):
     """Return "same", "other", "none" (never marked) or "missing"."""
     if not Path(program).is_file():
         return "missing"
-    said = read(program)
-    return "none" if said is None else "same" if said == digest(root) else "other"
+    data = Path(program).read_bytes()
+    said = {package: found(data, package) for package in PREFIXES}
+    said = {package: one for package, one in said.items() if one}
+    if not said:
+        return "none"
+    return "same" if all(one == digest(root, package) for package, one in said.items()) else "other"
 
 
 def main():
@@ -137,16 +179,16 @@ def main():
     commands = parser.add_subparsers(dest="command")
     one = commands.add_parser("mark")
     one.add_argument("program", type=Path)
-    one.add_argument("digest")
+    one.add_argument("digests")
     two = commands.add_parser("compare")
     two.add_argument("program", type=Path)
     args = parser.parse_args()
     if args.command == "mark":
-        mark(args.program, args.digest)
+        mark(args.program, from_text(args.digests))
     elif args.command == "compare":
         print(compare(args.program))
     else:
-        print(digest())
+        print(as_text(digests()))
 
 
 if __name__ == "__main__":

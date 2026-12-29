@@ -56,6 +56,24 @@ test "the ready line names the sources, and other output is not taken for it" {
     assert said_player_sources("the player is \"ready\"\n{\"ready\":false,\"sources\":\"${own}\"}\n") is .None
 }
 
+test "a player that opens a window is asked before it starts" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = player_folder_for("window")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let own = digest_of("a")
+        let player = "${root}/player"
+        // A missing player has its own fault where it is started
+        assert unheard_player(player, own) is .None
+        put_program(player, own)
+        assert unheard_player(player, own) is .None
+        put_program(player, digest_of("b"))
+        let told = fault_text(unheard_player(player, own))
+        assert told.contains(OUTDATED_PLAYER) && told.contains(player) && told.contains("./scripts/")
+        // An engine without a mark can't compare
+        assert unheard_player(player, "") is .None
+    }
+}
+
 test "a player from these sources is used and any other one is refused" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
         let own = digest_of("a")
@@ -180,5 +198,85 @@ test "a player is packed with a game only when its file carries the sources of t
         let unmarked = std.bytes.of_str("text ${world.PLAYER_SOURCES_PREFIX}${digest_of("0")} more")
         assert packed_player("/x/player", unmarked.view_of(), NATIVE_BUILD, own) is .Some(_)
         assert packed_player("/x/player", unmarked.view_of(), NATIVE_BUILD, "") is .None
+    }
+}
+
+test "a browser player goes into a build only with the sources of this engine" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = player_folder_for("web")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let own = digest_of("a")
+        let player = "${root}/player_bg.wasm"
+        // A folder without a player has a fault of its own, and is not called outdated
+        assert other_web_client(root, false, own) is .None
+        assert !is_outdated_web_player(player, own)
+        for (said, ours) in [(own.clone(), true), (digest_of("b"), false), (digest_of("0"), false)] {
+            assert (try std.sys.Fs.write(player, std.bytes.of_str("wasm ${world.WEB_PLAYER_SOURCES_PREFIX}${said} end"))).is_ok()
+            if !(std.os.target() is .Windows) { date_file(player, "2020") }
+            assert is_outdated_web_player(player, own) != ours
+            let told = fault_text(other_web_client(root, false, own))
+            if ours { std.test.assert_eq("ours", told, "none") } else {
+                assert told.starts_with("outdated_player: The browser player '${player}' was built from other sources than this engine.")
+                if !(std.os.target() is .Windows) { assert told.ends_with("The player is the older one. Build it again with ./scripts/wasm.sh web") }
+            }
+        }
+        std.test.assert_eq("with threads", web_build(true), "PE_WEB_THREADS=1 ./scripts/wasm.sh web")
+        // The page's folder is what the variable names, and the file in it is what is compared
+        assert outdated_player_advice("", player, own, web_build(false), "PE_WEB_CLIENT", true)
+            .ends_with("PE_WEB_CLIENT names this player. Build both from the same sources. For the engine run ./scripts/build.sh. For the player run ./scripts/wasm.sh web")
+        // The mark of the native player says nothing about this one
+        assert (try std.sys.Fs.write(player, std.bytes.of_str("wasm ${world.PLAYER_SOURCES_PREFIX}${own} end"))).is_ok()
+        assert is_outdated_web_player(player, own)
+        // An engine that nobody marked can't tell
+        assert other_web_client(root, false, "") is .None
+        assert other_web_client(root, false) is .None
+    }
+}
+
+/// A finished build with this browser player: as it is, or packed so that only the packed file is there.
+priv fn put_build(dir: str, said: str, packed: bool) needs { std.sys.Fs, std.test.Asserts } {
+    let wasm = std.bytes.of_str("wasm ${world.WEB_PLAYER_SOURCES_PREFIX}${said} end")
+    let size = wasm.len()
+    assert (try std.sys.Fs.make_dir_all("${dir}/app-b1")).is_ok()
+    if packed {
+        // A last block that is stored as it is: the window, the length, then the bytes
+        let raw = stored_brotli(wasm.view_of())
+        assert (try std.sys.Fs.write("${dir}/app-b1/player_bg.wasm.br", raw)).is_ok()
+    } else { assert (try std.sys.Fs.write("${dir}/app-b1/player_bg.wasm", wasm)).is_ok() }
+    let only = if packed { ",\"brotli\":{\"only\":1}" } else { "" }
+    let text = "{\"build\":\"b1\",\"files\":{\"player_bg.wasm\":{\"bytes\":${size}${only}}}}"
+    assert (try std.sys.Fs.write("${dir}/manifest.json", std.bytes.of_str(text))).is_ok()
+}
+
+/// Brotli without compression, for at most 65536 bytes: one stored block and an empty last one.
+priv fn stored_brotli(data: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    // From the lowest bit: a window of 16 bits (0), not the last block (0), a length of four
+    // nibbles (00), the length less one (16 bits), stored (1), and zeros up to a whole byte.
+    let head = ((data.len() - 1u64) << 4u64) | (1u64 << 20u64)
+    for i in 0u64..3u64 { out.push(((head >> (i * 8u64)) & 255u64).to_u8()) }
+    out.push_bytes(data)
+    out.push(3u8)
+    out
+}
+
+test "a finished build is played only with the browser player of this engine" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = player_folder_for("build")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let own = digest_of("a")
+        for packed in [false, true] {
+            let dir = "${root}/packed-${packed}"
+            put_build(dir, own, packed)
+            std.test.assert_eq("ours", fault_text(outdated_build(dir, own)), "none")
+            let told = fault_text(outdated_build(dir, digest_of("b")))
+            assert told.starts_with("outdated_player: The browser player in build 'b1' was built from other sources than this engine.")
+            assert told.contains("build.create")
+            assert outdated_build(dir, "") is .None
+        }
+        // What is missing or damaged is told by whoever reads the build
+        assert outdated_build("${root}/nowhere", own) is .None
+        assert (try std.sys.Fs.write("${root}/packed-true/app-b1/player_bg.wasm.br", std.bytes.of_str("no brotli"))).is_ok()
+        assert outdated_build("${root}/packed-true", own) is .None
     }
 }

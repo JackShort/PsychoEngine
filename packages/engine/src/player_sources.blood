@@ -1,15 +1,22 @@
-/// Refuses a native player that was not built from the sources this engine was built from.
+/// Refuses a player that was not built from the sources this engine was built from.
 ///
-/// The engine and the player are separate programs with separate build scripts. After a change to a
-/// shader or a rule, a player that nobody rebuilt still draws, only not what this engine means.
-/// `scripts/player_sources.py` marks both programs with a digest of the player's sources. A player
-/// says its digest once, when it starts, and nothing it makes is used unless the digest is ours.
+/// The native player and the browser player are separate programs with separate build scripts. After a
+/// change to a shader or a rule, a player that nobody rebuilt still draws, only not what this engine
+/// means. `scripts/player_sources.py` marks each player with a digest of its sources, and the engine
+/// with those of both. The native player says its digest once, when it starts, and nothing it makes is
+/// used unless the digest is ours. The browser player is a file that the engine reads, so its mark is
+/// read there: before it goes into a build, and before a finished build is played or drawn.
 /// An engine without a mark, such as a test, can't compare and takes every player.
 namespace engine
 
 pub const OUTDATED_PLAYER: str = "outdated_player"
 
 pub const NATIVE_BUILD: str = "./scripts/native.sh"
+
+/// The command that builds the browser player into `target/client`, or the one with threads.
+pub fn web_build(threaded: bool) -> str {
+    if threaded { "PE_WEB_THREADS=1 ./scripts/wasm.sh web" } else { "./scripts/wasm.sh web" }
+}
 
 /// The sources a player named in the line it writes when it is ready, `{"ready":true,"sources":"…"}`.
 /// "" if the line names none, as before players were marked. `.None` without such a line.
@@ -57,23 +64,88 @@ pub fn is_outdated_player(player: str, own: str = world.player_sources()) -> boo
     is_regular_file(player) && !own.is_empty() && !is_ours(program_player_sources(player), own)
 }
 
+/// The fault for a player that is about to open a window for somebody. What it
+/// says there is read only after the window has closed.
+pub fn unheard_player(player: str, own: str = world.player_sources()) -> Option<EngineFault> needs { std.sys.Env, std.sys.Fs } {
+    if !is_outdated_player(player, own) { return .None }
+    .Some(EngineFault.new(OUTDATED_PLAYER, outdated_player_text(player, own, NATIVE_BUILD)))
+}
+
+/// Whether a browser player would be refused, by the file of its module.
+pub fn is_outdated_web_player(player: str, own: str = world.web_player_sources()) -> bool needs { std.sys.Fs } {
+    is_regular_file(player) && !own.is_empty() && !is_ours(program_player_sources(player, true), own)
+}
+
+/// The fault for a browser player that is about to be used. `wasm` is the content of the file `player`.
+pub fn other_web_player(player: str, wasm: [u8], threaded: bool, own: str = world.web_player_sources()) -> Option<EngineFault>
+needs { std.sys.Env, std.sys.Fs } {
+    if is_ours(world.player_sources_in(wasm, world.WEB_PLAYER_SOURCES_PREFIX), own) { return .None }
+    .Some(EngineFault.new(OUTDATED_PLAYER, outdated_player_text(player, own, web_build(threaded), true)))
+}
+
+/// The same for the player in a folder such as `target/client`. A folder without one has its own fault.
+pub fn other_web_client(folder: str, threaded: bool, own: str = world.web_player_sources()) -> Option<EngineFault>
+needs { std.sys.Env, std.sys.Fs } {
+    let player = "${folder}/player_bg.wasm"
+    if own.is_empty() { return .None }
+    let wasm = std.sys.Fs.read(player) catch { _ => return .None }
+    other_web_player(player, wasm.view_of(), threaded, own)
+}
+
+/// The fault for a finished build that is about to be played or drawn, if the browser player in it is
+/// another one. A build keeps the player it was made with, so only a new build brings the right one.
+pub fn outdated_build(dir: str, own: str = world.web_player_sources()) -> Option<EngineFault> needs { std.sys.Fs } {
+    if own.is_empty() { return .None }
+    let .Some((id, wasm)) = player_of_build(dir) else { return .None }
+    if is_ours(world.player_sources_in(wasm.view_of(), world.WEB_PLAYER_SOURCES_PREFIX), own) { return .None }
+    .Some(EngineFault.new(
+        OUTDATED_PLAYER,
+        "The browser player in build '${id}' was built from other sources than this engine. It would draw with other shaders and rules, so the build was not used. Make the build again with build.create",
+    ))
+}
+
+/// The ID of a build and its browser player. `.None` for a build without one, and for a damaged one:
+/// what is wrong with it is said where the build is read.
+priv fn player_of_build(dir: str) -> Option<(str, Vec<u8>)> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${dir}/manifest.json") catch { _ => return .None }
+    let .Ok(manifest) = parse_json_obj(text) else { return .None }
+    let id = j_opt_str(manifest, "build") ?? ""
+    let .Some(files) = manifest.get_view("files") else { return .None }
+    let .Some(item) = files.get_view("player_bg.wasm") else { return .None }
+    let path = "${dir}/app-${id}/player_bg.wasm"
+    let packed = match item.get_view("brotli") { .Some(br) => j_opt_u64(br, "only", 0u64) is .Ok(1u64), .None => false }
+    if !packed {
+        let plain = std.sys.Fs.read(path) catch { _ => return .None }
+        return .Some((move id, move plain))
+    }
+    let .Ok(size) = j_opt_u64(item, "bytes", 0u64) else { return .None }
+    let raw = std.sys.Fs.read("${path}.br") catch { _ => return .None }
+    let .Some(plain) = pe_codec.transfer_bytes(raw.view_of(), size, 512u64 << 20u64) else { return .None }
+    .Some((move id, move plain))
+}
+
 priv fn is_ours(said: Option<str>, own: str) -> bool {
     own.is_empty() || (match said { .Some(s) => s == own, .None => false })
 }
 
-priv fn program_player_sources(path: str) -> Option<str> needs { std.sys.Fs } {
+priv fn program_player_sources(path: str, web: bool = false) -> Option<str> needs { std.sys.Fs } {
     let bytes = std.sys.Fs.read(path) catch { _ => return .None }
-    world.player_sources_in(bytes.view_of())
+    world.player_sources_in(bytes.view_of(), if web { world.WEB_PLAYER_SOURCES_PREFIX } else { world.PLAYER_SOURCES_PREFIX })
 }
 
-priv fn outdated_player_text(player: str, own: str, build: str) -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn outdated_player_text(player: str, own: str, build: str, web: bool = false) -> str needs { std.sys.Env, std.sys.Fs } {
     let program = match std.os.argv0_bytes() {
         .Some(raw) => std.text.from_utf8_lossy(raw.view_of())
         .None => ""
     }
-    let named = if names_player("PSYCHOENGINE_PLAYER_BIN", player) { "PSYCHOENGINE_PLAYER_BIN" }
-        else if names_player("ENGINE_NATIVE_PLAYER", player) { "ENGINE_NATIVE_PLAYER" } else { "" }
-    outdated_player_advice(program, player, own, build, named)
+    let named = ""
+    if web {
+        let folder = player.replace("/player_bg.wasm", "")
+        for variable in ["PE_WEB_CLIENT", "ENGINE_CINEMA_CLIENT"] { if names_player(variable, folder) { named = variable.clone() } }
+    } else {
+        for variable in ["ENGINE_NATIVE_PLAYER", "PSYCHOENGINE_PLAYER_BIN"] { if names_player(variable, player) { named = variable.clone() } }
+    }
+    outdated_player_advice(program, player, own, build, named, web)
 }
 
 priv fn names_player(variable: str, player: str) -> bool needs { std.sys.Env } {
@@ -82,10 +154,10 @@ priv fn names_player(variable: str, player: str) -> bool needs { std.sys.Env } {
 
 /// Which of the two programs has to be built again. Both files are asked, because an engine that
 /// keeps running goes on with the sources it started with.
-fn outdated_player_advice(program: str, player: str, own: str, build: str, named: str) -> str needs { std.sys.Fs } {
-    let told = "The native player '${player}' was built from other sources than this engine. It would draw with other shaders and rules, so nothing of it was used."
+fn outdated_player_advice(program: str, player: str, own: str, build: str, named: str, web: bool = false) -> str needs { std.sys.Fs } {
+    let told = "The ${if web { "browser" } else { "native" }} player '${player}' was built from other sources than this engine. It would draw with other shaders and rules, so nothing of it was used."
     let tell = if named.is_empty() { "" } else { " ${named} names this player." }
-    if program_player_sources(program) is .Some(now) && now != own {
+    if program_player_sources(program, web) is .Some(now) && now != own {
         return "${told}${tell} This engine was built again after it started. Stop it and start it again"
     }
     if install_root_from_exe(program.replace("\\", "/")) is .Some(home) && !is_regular_file("${home}/scripts/native.sh") {

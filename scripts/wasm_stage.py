@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 
+import player_sources
+
 if os.name == "nt":
     import windows_build
     from windows_build import temporary_directory
@@ -29,6 +31,9 @@ def prepare(root, stage):
     for path in ["pkg", *("packages/" + x for x in PACKAGES),
                  *("plugins/" + x for x in PLUGINS), "targets/player-web"]:
         shutil.copytree(root / path, stage / path, symlinks=True)
+    for path in player_sources.PINS[player_sources.WEB_PLAYER]:
+        (stage / path).parent.mkdir(exist_ok=True)
+        shutil.copyfile(root / path, stage / path)
 
 
 def wait(command, cwd):
@@ -108,6 +113,9 @@ def build(root, database, output, threaded, compiler):
         if os.name == "nt":
             windows_build.forget_killed_build(database / ".player-web.stage", [stage, pending])
         prepare(root, stage)
+        # The engine is marked with the same digest, so it can refuse a player that nobody built again.
+        # Taken from the copy that is compiled, before a linked game joins it.
+        sources = player_sources.digests(stage, [player_sources.WEB_PLAYER])
         # The object cache must live outside the staged checkout. The
         # compiler database, unlike the cache, records its input checkout.
         compiler_db = database
@@ -131,6 +139,7 @@ def build(root, database, output, threaded, compiler):
         if threaded:
             configure_threads(root, stage, database)
         run([*compiler, "--db", str(compiler_db), "-o", str(wasm)], stage)
+        player_sources.mark(wasm, sources, None)
         profile = [sys.executable, "-B", root / "scripts/wasm_profile.py", wasm]
         if threaded:
             from wasm_profile import thread_pages

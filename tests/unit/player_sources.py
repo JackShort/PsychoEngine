@@ -1,4 +1,4 @@
-"""Check the mark that tells the engine whether a native player belongs to it."""
+"""Check the marks that tell the engine whether a player belongs to it."""
 import os
 from pathlib import Path
 import sys
@@ -39,6 +39,9 @@ class PlayerSources(unittest.TestCase):
             "packages/verify/package.blood": 'Package { name: "verify", deps: [] }\n',
             "packages/engine/package.blood": 'Package { name: "engine", deps: [Dep { name: "world" }] }\n',
             "packages/engine/src/lib.blood": "engine\n",
+            "targets/player-web/package.blood": 'Package { name: "player-web", deps: [Dep { name: "math" }] }\n',
+            "targets/player-web/src/lib.blood": "page\n",
+            "scripts/wasm_threads.ll": "threads\n",
             "scripts/dawn_build.py": "REVISION = 1\n",
         }.items():
             self.write(name, text)
@@ -49,7 +52,7 @@ class PlayerSources(unittest.TestCase):
         path.write_bytes(text.encode())
         return path
 
-    def program(self, name, body=sources.EMPTY):
+    def program(self, name, body=sources.empty()):
         path = self.root / name
         path.write_bytes(b"\xcf\xfa" + body + b"\x00rest")
         path.chmod(0o755)
@@ -88,16 +91,16 @@ class PlayerSources(unittest.TestCase):
 
     def test_a_pair_from_one_tree_matches_and_an_edit_parts_it(self):
         engine, player = self.program("engine"), self.program("player")
-        now = sources.digest(self.root)
+        now = sources.digests(self.root, [sources.PLAYER])
         for program in (engine, player):
             self.assertEqual(sources.compare(program, self.root), "none")
             sources.mark(program, now, self.root)
-            self.assertEqual(sources.read(program), now)
+            self.assertEqual(sources.read(program), now[sources.PLAYER])
             self.assertEqual(sources.compare(program, self.root), "same")
             self.assertTrue(os.access(program, os.X_OK))
         self.write("packages/world/shaders/a.wgsl", "another shader\n")
         self.program("engine")
-        sources.mark(engine, sources.digest(self.root), self.root)
+        sources.mark(engine, sources.digests(self.root, [sources.PLAYER]), self.root)
         self.assertEqual(sources.compare(engine, self.root), "same")
         self.assertEqual(sources.compare(player, self.root), "other")
         self.assertNotEqual(sources.read(engine), sources.read(player))
@@ -105,36 +108,71 @@ class PlayerSources(unittest.TestCase):
 
     def test_a_program_is_not_marked_with_what_it_was_not_built_from(self):
         program = self.program("engine")
-        before = sources.digest(self.root)
+        before = sources.digests(self.root, [sources.PLAYER])
         self.write("packages/world/src/a.blood", "edited while the compiler ran\n")
         with self.assertRaisesRegex(ValueError, "changed during the build"):
             sources.mark(program, before, self.root)
         self.assertIsNone(sources.read(program))
-        now = sources.digest(self.root)
-        with self.assertRaisesRegex(ValueError, "no place for its source mark"):
+        # The compiler read a copy of its own, so the edit is none of its business
+        copied = self.program("copied")
+        sources.mark(copied, before, None)
+        self.assertEqual(sources.read(copied), before[sources.PLAYER])
+        now = sources.digests(self.root, [sources.PLAYER])
+        with self.assertRaisesRegex(ValueError, "no place for its source mark of player-desktop"):
             sources.mark(self.program("other", b"nothing"), now, self.root)
         with self.assertRaisesRegex(ValueError, "Not a source digest"):
-            sources.mark(program, "0" * 64, self.root)
+            sources.mark(program, {sources.PLAYER: "0" * 64}, self.root)
+
+    def test_each_player_is_compared_with_its_own_sources(self):
+        both = sources.empty() + b" " + sources.empty(sources.WEB_PLAYER)
+        engine, native, web = self.program("engine", both), self.program("native"), self.program("web", sources.empty(sources.WEB_PLAYER))
+        now = sources.digests(self.root)
+        self.assertEqual(sources.from_text(sources.as_text(now)), now)
+        self.assertNotEqual(*now.values())
+        sources.mark(engine, now, self.root)
+        sources.mark(native, sources.digests(self.root, [sources.PLAYER]), self.root)
+        sources.mark(web, sources.digests(self.root, [sources.WEB_PLAYER]), self.root)
+        self.assertEqual({p: sources.read(engine, p) for p in now}, now)
+        self.assertIsNone(sources.read(native, sources.WEB_PLAYER))
+        self.assertIsNone(sources.read(web))
+        states = lambda: [sources.compare(program, self.root) for program in (engine, native, web)]
+        self.assertEqual(states(), ["same", "same", "same"])
+        for name, expected in (("targets/player-web/src/lib.blood", ["other", "same", "other"]),
+                               ("scripts/wasm_threads.ll", ["other", "same", "other"]),
+                               ("packages/world/src/a.blood", ["other", "other", "same"]),
+                               ("pkg/math/package.blood", ["other", "other", "other"])):
+            path = self.root / name
+            text = path.read_text()
+            path.write_text(text + "// edited\n")
+            self.assertEqual(states(), expected, name)
+            path.write_text(text)
+        # An engine that lost one of its marks would take every player of that kind
+        with self.assertRaisesRegex(ValueError, "no place for its source mark of player-web"):
+            sources.mark(self.program("half"), now, self.root)
+        with self.assertRaisesRegex(ValueError, "Not the digests"):
+            sources.from_text(now[sources.PLAYER])
 
     def test_the_compiler_cache_keeps_its_own_copy(self):
         cached = self.program("cached")
         out = self.root / "engine"
         os.link(cached, out)
-        sources.mark(out, sources.digest(self.root), self.root)
+        sources.mark(out, sources.digests(self.root, [sources.PLAYER]), self.root)
         self.assertIsNone(sources.read(cached))
         self.assertIsNotNone(sources.read(out))
 
     def test_cross_built_programs_are_marked(self):
-        now = sources.digest(self.root)
-        for package, name in (("engine", "pe"), ("desktop", "player")):
-            plan = {"artifact": str(self.program("built")), "output": str(self.root / "out" / name),
-                    "target": "linux-x64", "package": package}
+        both = sources.empty() + b" " + sources.empty(sources.WEB_PLAYER)
+        for package, name, body in (("engine", "pe", both), ("desktop", "player", sources.empty()),
+                                    ("web", "player.wasm", sources.empty(sources.WEB_PLAYER))):
+            now = sources.digests(self.root, cross_build.MARKS[package])
+            plan = {"artifact": str(self.program("built", body)), "output": str(self.root / "out" / name),
+                    "target": "wasm32" if package == "web" else "linux-x64", "package": package}
             with mock.patch.object(cross_build, "ROOT", self.root), \
                     mock.patch.object(cross_build, "binary_info", return_value="ELF"), \
                     mock.patch.object(cross_build.release_env, "verify"), \
                     mock.patch.object(cross_build.release_env, "for_game"):
                 cross_build.deliver(plan, False, now)
-            self.assertEqual(sources.read(plan["output"]), now)
+            self.assertEqual({one: sources.read(plan["output"], one) for one in now}, now)
 
     def test_this_checkout(self):
         folders = [p.relative_to(ROOT).as_posix() for p in sources.linked()]
@@ -143,9 +181,13 @@ class PlayerSources(unittest.TestCase):
         for unused in ("packages/engine", "targets/pe", "targets/player-web", "plugins/modeler"):
             self.assertNotIn(unused, folders)
         self.assertIn("packages/render/shaders/path_trace.wgsl", sources.names())
-        # The engine reads the same text. Exactly one place in it is written by the build.
+        folders = [p.relative_to(ROOT).as_posix() for p in sources.linked(package=sources.WEB_PLAYER)]
+        self.assertIn("packages/render", folders)
+        self.assertNotIn("targets/player-desktop", folders)
+        # The engine reads the same texts. Exactly one place for each is written by the build.
         text = (ROOT / "packages/world/src/player_sources.blood").read_bytes()
-        self.assertEqual(text.count(sources.EMPTY), 1)
+        for package in sources.PREFIXES:
+            self.assertEqual(text.count(sources.empty(package)), 1)
 
 
 if __name__ == "__main__":

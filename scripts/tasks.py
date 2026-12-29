@@ -102,7 +102,7 @@ def resolve_engine_bin(explicit: str | None) -> Path:
     db_dir.mkdir(parents=True, exist_ok=True)
     tmp_bin = cand.with_name(cand.name + ".new")
     tmp_bin.unlink(missing_ok=True)
-    sources = player_sources.digest(ROOT)
+    sources = player_sources.digests(ROOT)
     proc = subprocess.run(
         [venom, "build", "pe.main", "--release", "--fp-strict", "--db", str(db_dir), "-o", str(tmp_bin)],
         cwd=ROOT,

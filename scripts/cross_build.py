@@ -46,6 +46,13 @@ PACKAGES = {
     "web": ("player-web", "player_bg.wasm", "targets/player-web"),
 }
 
+# Which marks each of them carries: a player its own, the engine those of both players.
+MARKS = {
+    "engine": (player_sources.PLAYER, player_sources.WEB_PLAYER),
+    "desktop": (player_sources.PLAYER,),
+    "web": (player_sources.WEB_PLAYER,),
+}
+
 
 def require(condition, reason):
     if not condition:
@@ -287,9 +294,7 @@ def build(args):
             wgpu_script = ROOT / "scripts/wgpu.sh"
             if wgpu_script.is_file():
                 subprocess.run([posix_sh(), str(wgpu_script)], cwd=ROOT, env=env, stdout=sys.stderr, check=True)
-        # The web player is loaded by the engine's own pages and needs no mark.
-        marked = p["package"] != "web" and not args.check
-        sources = player_sources.digest(ROOT) if marked else None
+        sources = None if args.check else player_sources.digests(ROOT, MARKS[p["package"]])
         subprocess.run(p["command"], cwd=ROOT, env=env, stdout=sys.stderr, check=True)
         if args.check:
             return p

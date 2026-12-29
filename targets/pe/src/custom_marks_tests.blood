@@ -1,0 +1,31 @@
+/// A custom program carries the marks of the checkout that it is built from.
+namespace pe
+
+test "the digests of both players are read from the build script's output" {
+    let (a, b) = (std.text.repeat("a", 64u64), std.text.repeat("b", 64u64))
+    let marks = said_marks("player-desktop ${a}\r\nplayer-web ${b}\n")
+    std.test.assert_eq("native", marks.native, a)
+    std.test.assert_eq("web", marks.web, b)
+    // A checkout of before the browser player's mark, and a line that names nothing
+    let old = said_marks("${a}\nplayer-web ${std.text.repeat("0", 64u64)}\n")
+    assert old.native.is_empty() && old.web.is_empty()
+}
+
+test "the sources of a custom program are marked for each player that is known" {
+    let zeros = std.text.repeat("0", 64u64)
+    let (a, b) = (std.text.repeat("a", 64u64), std.text.repeat("b", 64u64))
+    let path = "packages/world/src/player_sources.blood"
+    let text = "x = \"${world.PLAYER_SOURCES_PREFIX}${zeros}\"\ny = \"${world.WEB_PLAYER_SOURCES_PREFIX}${zeros}\"\n"
+    let marked = |marks: PlayerMarks| -> str {
+        let files = PlayerFiles { files: pe_codec.SortedMap.new<Vec<u8>>(), in_world: [], not_in_world: [], max_rel_len: 0u64 }
+        files.put(path, text)
+        files.mark_sources(marks)
+        let .Some(bytes) = files.files.get_view(path) else { return "" }
+        std.text.from_utf8_lossy(bytes.view_of())
+    }
+    let both = marked(PlayerMarks { native: a.clone(), web: b.clone() })
+    let bytes: [u8] = both
+    std.test.assert_eq("native", world.player_sources_in(bytes) ?? "none", a)
+    std.test.assert_eq("web", world.player_sources_in(bytes, world.WEB_PLAYER_SOURCES_PREFIX) ?? "none", b)
+    std.test.assert_eq("unknown", marked(PlayerMarks {}), text)
+}

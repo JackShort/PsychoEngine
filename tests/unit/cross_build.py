@@ -16,6 +16,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import cross_build as cross
 import vc_runtime
+import player_sources
 import wasm_stage
 
 MAC_ARM, LINUX_X64, LINUX_ARM64, WIN, WASM = cross.TARGETS
@@ -426,8 +427,9 @@ class WasmCheckout(unittest.TestCase):
         for name in ["pkg", "scripts", "web", *("packages/" + p for p in wasm_stage.PACKAGES),
                      *("plugins/" + p for p in wasm_stage.PLUGINS)]:
             (self.base / name).mkdir(parents=True)
-        for name in ["wasm_profile.py", "release_env.py"]:
+        for name in ["wasm_profile.py", "release_env.py", "wasm_threads.ll"]:
             (self.base / "scripts" / name).write_text("")
+        (self.base / "targets/player-web/package.blood").write_text('Package { name: "player-web", deps: [] }')
         (self.base / "web/player.mjs").write_text("adapter")
         self.compiler = self.base / "compiler.py"
         self.compiler.write_text("""
@@ -444,7 +446,7 @@ record.write_text(str(root))
 (db / name).write_text(str(Path.cwd()))
 while name == "first" and not (db / "proceed").exists():
     time.sleep(.01)
-out.write_bytes((root / "targets/player-web/src/lib.blood").read_bytes())
+out.write_bytes((root / "targets/player-web/src/lib.blood").read_bytes() + b" pe-web-player-sources:" + b"0" * 64)
 """)
 
     def launch(self, name):
@@ -463,7 +465,7 @@ signal.signal(getattr(signal, "SIGBREAK", signal.SIGTERM), wasm_stage.interrupt)
 project = Path.cwd()
 with wasm_stage.build(project, project / "db", project / sys.argv[1], False,
                       [sys.executable, str(project / "compiler.py"), sys.argv[1]]) as f:
-    assert f.read().decode() == sys.argv[1]
+    assert f.read().decode().split()[0] == sys.argv[1]
 """
         child = subprocess.Popen([sys.executable, "-B", "-c", command, name], cwd=self.base,
                                  env={**os.environ, "PYTHONPATH": str(Path(wasm_stage.__file__).parent)},
@@ -534,8 +536,12 @@ with wasm_stage.build(project, project / "db", project / sys.argv[1], False,
         self.assertEqual(second.wait(timeout=15), 0)
         self.assertFalse(stage.exists())
         for name in ("first", "second"):
-            self.assertEqual((self.base / name / "player_bg.wasm").read_text(), name)
+            self.assertEqual((self.base / name / "player_bg.wasm").read_text().split()[0], name)
             self.assertEqual((self.base / name / "transfer.wasm").read_text(), "reader-" + name)
+        # Each is marked with what it was compiled from, also when that was edited meanwhile
+        marks = [player_sources.read(self.base / name / "player_bg.wasm", player_sources.WEB_PLAYER) for name in ("first", "second")]
+        self.assertTrue(all(marks) and marks[0] != marks[1])
+        self.assertEqual(marks[1], player_sources.digest(self.base, player_sources.WEB_PLAYER))
 
     def test_cancelled_build_releases_checkout_and_preserves_player(self):
         previous = self.base / "first/player_bg.wasm"
@@ -567,7 +573,7 @@ with wasm_stage.build(project, project / "db", project / sys.argv[1], False,
         self.assertEqual(self.launch("second").wait(timeout=15), 0)
         self.assertFalse(stage.exists())
         self.assertFalse(list(self.base.glob(".player-web.*")))
-        self.assertEqual((self.base / "second/player_bg.wasm").read_text(), "second")
+        self.assertEqual((self.base / "second/player_bg.wasm").read_text().split()[0], "second")
 
 
 if __name__ == "__main__":

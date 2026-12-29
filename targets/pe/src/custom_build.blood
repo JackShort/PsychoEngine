@@ -338,7 +338,7 @@ priv fn CustomBuildPlan.limit(plan: CustomBuildPlan) -> str {
 
 /// Writes the custom build workspace and answers with its receipt (`custom-build.json`).
 pub fn execute_custom_build(req: CustomBuildRequest) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
-    let plan = write_custom_build(req, "")?
+    let plan = write_custom_build(req, PlayerMarks {})?
     .Ok(plan.to_json(req.output_dir, false))
 }
 
@@ -366,21 +366,35 @@ priv fn write_receipt(output: str, receipt: str) -> Result<(), engine.EngineFaul
     .Ok(())
 }
 
-/// The digest of the sources a custom program is built from, as `scripts/player_sources.py` writes it
+/// The digests of the sources a custom program is built from, as `scripts/player_sources.py` writes them
 /// into the programs of a checkout. A release has no scripts, and its sources are those of this engine.
 /// "" leaves the program without a mark, and then the engine refuses it by name.
-priv fn custom_player_sources(engine_root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn custom_player_sources(engine_root: str) -> PlayerMarks needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let script = "${normalize_path(engine_root)}/scripts/player_sources.py"
-    if !(std.sys.Fs.exists(script) catch { _ => false }) { return world.player_sources() }
+    if !(std.sys.Fs.exists(script) catch { _ => false }) {
+        return PlayerMarks { native: world.player_sources(), web: world.web_player_sources() }
+    }
     let cmd = std.sys.command("python3")
     std.sys.arg(mut cmd, "-B")
     std.sys.arg(mut cmd, script)
-    let done = std.sys.Process.run_status(cmd) catch { _ => return "" }
-    let said = done.stdout.trim()
-    if (done.status is .Code { code: 0u8 }) && world.is_player_sources(said) { said } else { "" }
+    let done = std.sys.Process.run_status(cmd) catch { _ => return PlayerMarks {} }
+    if done.status is .Code { code: 0u8 } { said_marks(done.stdout) } else { PlayerMarks {} }
 }
 
-priv fn write_custom_build(req: CustomBuildRequest, sources: str) -> Result<CustomBuildPlan, engine.EngineFault> needs { std.sys.Fs } {
+/// Reads what `scripts/player_sources.py` prints: the package of a player and its digest in each line.
+fn said_marks(output: str) -> PlayerMarks {
+    let marks = PlayerMarks {}
+    let lines = output.split("\n")
+    for i in 0u64..lines.len() {
+        let words = lines[i].trim().split(" ")
+        if words.len() != 2u64 || !world.is_player_sources(words[1u64]) { continue }
+        if words[0u64] == "player-desktop" { marks.native = words[1u64].clone() }
+        if words[0u64] == "player-web" { marks.web = words[1u64].clone() }
+    }
+    marks
+}
+
+priv fn write_custom_build(req: CustomBuildRequest, sources: PlayerMarks) -> Result<CustomBuildPlan, engine.EngineFault> needs { std.sys.Fs } {
     if req.output_dir.trim().len() == 0u64 {
         return .Err(engine.EngineFault.new("invalid_request", "--output <DIR> is required"))
     }
@@ -415,7 +429,7 @@ priv fn write_custom_build(req: CustomBuildRequest, sources: str) -> Result<Cust
         .Pe => PlayerFiles.gather_pe(req.engine_root, plan.enabled, req.third_party.view_of(), req.output_dir)?
     }
 
-    if !sources.is_empty() { workspace.mark_sources(sources) }
+    workspace.mark_sources(sources)
     workspace.write_to(req.output_dir, req.engine_root, req.third_party.view_of(), req.force)?
     plan.describe_workspace(workspace, req.release)
     write_receipt(req.output_dir, plan.to_json(req.output_dir, false))?

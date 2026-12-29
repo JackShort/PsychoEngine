@@ -1541,14 +1541,16 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
 // Checkout Source Freshness Scanner & `pe doctor`
 // ---------------------------------------------------------------------------
 
+/// What the dates say about the engine. The players are compared by the marks of their sources.
 pub struct FreshnessReport {
     pub binary_stale: bool
-    pub player_stale: bool
     pub newest_source: Option<str>
     pub action: Option<str>
 }
 
 priv fn is_tracked_source_name(name: str) -> bool {
+    // No program holds the tests, so an edit there leaves it current
+    if name.ends_with("_tests.blood") { return false }
     name == "package.blood"
         || name == "workspace.blood"
         || name.ends_with(".blood")
@@ -1570,7 +1572,7 @@ priv fn scan_newest_mtime(
     let entries = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => return }
     for i in 0u64..entries.len() {
         let ent = entries[i]
-        if ent.name.starts_with(".") || ent.name == "target" || ent.name == "dist" || ent.name == "node_modules" {
+        if ent.name.starts_with(".") || ent.name == "tests" || ent.name == "target" || ent.name == "dist" || ent.name == "node_modules" {
             continue
         }
         let child_rel = if rel_dir.len() == 0u64 { ent.name.clone() } else { "${rel_dir}/${ent.name}" }
@@ -1588,7 +1590,7 @@ priv fn scan_newest_mtime(
     }
 }
 
-pub fn check_checkout_freshness(home: str, binary_path: str, player_wasm_path: str) -> FreshnessReport needs { std.sys.Fs } {
+pub fn check_checkout_freshness(home: str, binary_path: str) -> FreshnessReport needs { std.sys.Fs } {
     let best_ns: i64 = 0i64
     let best_rel: Option<str> = .None
     let dirs: [str; 4] = ["packages", "plugins", "ffi", "targets"]
@@ -1600,21 +1602,11 @@ pub fn check_checkout_freshness(home: str, binary_path: str, player_wasm_path: s
         .Ok(st) => st.modified.ns
         .Err(_) => 0i64
     }
-    let player_ns: i64 = match (try std.sys.Fs.stat(player_wasm_path)) {
-        .Ok(st) => st.modified.ns
-        .Err(_) => 0i64
-    }
 
     let binary_stale = bin_ns > 0i64 && best_ns > bin_ns
-    let player_stale = if best_ns > 0i64 { player_ns == 0i64 || best_ns > player_ns } else { false }
-    let action: Option<str> = if binary_stale || player_stale {
-        .Some("Rebuild the Venom checkout CLI and player target")
-    } else {
-        .None
-    }
+    let action: Option<str> = if binary_stale { .Some("Run ./scripts/build.sh") } else { .None }
     FreshnessReport {
         binary_stale
-        player_stale
         newest_source: move best_rel
         action: move action
     }
@@ -1743,12 +1735,15 @@ pub fn run_doctor_with_status(
         jb.push_str(pv)
     }
     if mode == "checkout" {
-        let fresh = check_checkout_freshness(home, exe_path, player_wasm)
+        let fresh = check_checkout_freshness(home, exe_path)
         jb.push_raw(",\"checkout\":{\"binaryStale\":")
         jb.push_bool(fresh.binary_stale)
+        // Both players by their marks and not by their dates. A browser player that is missing has to
+        // be built too.
+        let player_stale = !is_regular_file(player_wasm) || engine.is_outdated_web_player(player_wasm)
         jb.push_raw(",\"playerStale\":")
-        jb.push_bool(fresh.player_stale)
-        // The program that draws the native previews, by its mark and not by its date
+        jb.push_bool(player_stale)
+        if player_stale { jb.push_raw(",\"playerAction\":\"Run ${engine.web_build(false)}\"") }
         let native_stale = match engine.discover_native_player_bin(home) {
             .Some(found) => engine.is_outdated_player(found)
             .None => false

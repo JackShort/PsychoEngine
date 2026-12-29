@@ -92,8 +92,13 @@ The engine and the native player are two programs with two build scripts, and th
 
 A player with another digest, or none, is not used for previews, films, light bakes, fluids, running games or routes, and it is not exported. The request fails with `outdated_player`. The message names the player, says which of the two programs is the older one and gives the command that builds it: `./scripts/native.sh` for the player, `./scripts/build.sh` for the engine. An engine that was built again while it ran has to be started again.
 
+The web player has a digest of its own sources in the same way, and the engine that of both players. It is read from the file:
+
+- **Before a build.** `build.create`, `build.plan` and `export.web` refuse a player in `target/client` from other sources and name `./scripts/wasm.sh web`. With `PE_WEB_THREADS=1` they look at the player with threads and name its command.
+- **Before a build is played or drawn.** A finished build keeps the player it was made with. Games in the browser, browser previews, browser routes, measurements and multiplayer rooms refuse a build with a player from other sources, and `build.create` makes a new one of the same revision. `export.web` with `build` still copies the older build, and a page on a web server never asks.
+
 - A build of unchanged sources has the same digest, on every computer. Tests, documents and code that only the engine uses are not part of it.
-- `scripts/build.sh` says at its end when the native player no longer matches.
+- `scripts/build.sh` says at its end when a player no longer matches, for instance after `--no-wasm`.
 - `PSYCHOENGINE_PLAYER_BIN` and `ENGINE_NATIVE_PLAYER` name a player but don't excuse it. `pe build --custom` marks the players it makes, too.
 - A player with a linked game (`PE_LINK_GAME`) has the digest of the checkout it was built from. The game itself is checked by its own digest.
 - An engine compiled without the build scripts carries no digest and takes every player.

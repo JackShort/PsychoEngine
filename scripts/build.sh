@@ -60,7 +60,7 @@ out_bin="$ROOT/target/release/engine$exe"
 tmp_bin="$ROOT/target/release/engine.new$exe"
 rm -f "$tmp_bin"
 
-# The engine and the native player each carry the digest of the player's sources, so the engine
+# The engine carries the digests of both players' sources, and each player its own, so the engine
 # can refuse a player that would draw with other shaders and rules than its own.
 player_sources=$(python3 -B "$ROOT/scripts/player_sources.py")
 
@@ -94,6 +94,16 @@ doc = json.loads(sys.argv[1])
 if not doc.get("ready"):
     sys.exit("pe doctor reported ready=false: " + json.dumps(doc))
 ' "$doctor_json"
+
+for threads in "" "-threaded"; do
+  client="$ROOT/target/client$threads/player_bg.wasm"
+  case "$(python3 -B "$ROOT/scripts/player_sources.py" compare "$client")" in
+    other|none)
+      echo "==> [build] The browser player is outdated: ${client#"$ROOT"/} was built from other sources than this engine."
+      echo "            Web builds are refused until you run ${threads:+PE_WEB_THREADS=1 }./scripts/wasm.sh web"
+      ;;
+  esac
+done
 
 for player in "$ROOT/target/native/psychoengine-player$exe" "$ROOT/target/native/authoring/psychoengine-player$exe"; do
   case "$(python3 -B "$ROOT/scripts/player_sources.py" compare "$player")" in

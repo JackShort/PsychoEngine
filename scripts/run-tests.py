@@ -94,20 +94,19 @@ def run_venom_tier(args, base_env):
 
 def prepare_player(env):
     """Reuse the current non-threaded client. Build it once before Node fans out."""
-    import wasm_stage
+    import player_sources
     target = ROOT / "target" / "client"
     binary = target / "player_bg.wasm"
     adapter = target / "player.js"
     if binary.is_file() and adapter.is_file() and (target / "transfer.wasm").is_file():
+        # The mark names the player's own sources. The compiler, the scripts and the decoder beside the
+        # player have none, so they are compared by date.
         built = binary.stat().st_mtime_ns
-        sources = [ROOT / "pkg", ROOT / "targets" / "player-web", ROOT / "tools" / "transfer"]
-        sources += [ROOT / "packages" / item for item in wasm_stage.PACKAGES]
-        sources += [ROOT / "plugins" / item for item in wasm_stage.PLUGINS]
-        scripts = ["venom.pin", "wasm.sh", "wasm_stage.py", "transfer.py", "../web/transfer.mjs"]
-        current = all((ROOT / "scripts" / name).stat().st_mtime_ns <= built for name in scripts)
-        if current and adapter.read_bytes() == (ROOT / "web" / "player.mjs").read_bytes():
-            if all(p.stat().st_mtime_ns <= built for root in sources for p in root.rglob("*.blood")):
-                return 0
+        others = [ROOT / "scripts" / name for name in ("venom.pin", "wasm.sh", "wasm_stage.py", "transfer.py")]
+        others += [ROOT / "web" / "transfer.mjs", *(ROOT / "tools" / "transfer").rglob("*.blood")]
+        if all(p.stat().st_mtime_ns <= built for p in others) and player_sources.compare(binary) == "same" \
+                and adapter.read_bytes() == (ROOT / "web" / "player.mjs").read_bytes():
+            return 0
     command = ["sh", "scripts/wasm.sh", "web"]
     return subprocess.call(command, env={**env, "PE_WEB_THREADS": "0"}, cwd=ROOT)
 

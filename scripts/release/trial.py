@@ -93,7 +93,7 @@ def run(out, version="0.1.0-rc.1", db_dir=None):
     db.mkdir(parents=True, exist_ok=True)
     out_bin = out / "target/release" / ("engine.exe" if os.name == "nt" else "engine")
     out_bin.parent.mkdir(parents=True, exist_ok=True)
-    sources = player_sources.digest(out)
+    sources = player_sources.digests(out)
     subprocess.run(
         [venom, "build", "pe.main", "--release", "--fp-strict", "--db", str(db), "-o", str(out_bin)],
         check=True,

@@ -1,0 +1,29 @@
+/// What `pe doctor` calls outdated by its date.
+namespace pe
+
+test "an engine is outdated after an edit of its sources, not of its tests" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = "/tmp/pe-freshness-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        for (name, year) in [
+            ("packages/world/src/a.blood", "2020"), ("target/release/engine", "2021"),
+            ("packages/world/src/a_tests.blood", "2022"), ("plugins/cloth/tests/t.blood", "2022"),
+        ] {
+            let path = "${root}/${name}"
+            let words = name.split("/")
+            assert (try std.sys.Fs.make_dir_all(path.replace("/${words[words.len() - 1u64]}", ""))).is_ok()
+            assert (try std.sys.Fs.write(path, std.bytes.of_str("x"))).is_ok()
+            let touch = std.sys.command("/usr/bin/touch")
+            for word in ["-t", "${year}01010000", path.clone()] { std.sys.arg(mut touch, word) }
+            assert (try std.sys.Process.run_status(touch)).is_ok()
+        }
+        let told = check_checkout_freshness(root, "${root}/target/release/engine")
+        assert !told.binary_stale && told.action is .None
+        assert told.newest_source == .Some("packages/world/src/a.blood")
+        assert (try std.sys.Fs.write("${root}/packages/world/src/a.blood", std.bytes.of_str("y"))).is_ok()
+        let edited = check_checkout_freshness(root, "${root}/target/release/engine")
+        assert edited.binary_stale && edited.action == .Some("Run ./scripts/build.sh")
+    }
+}

@@ -152,7 +152,7 @@ pub fn report(_data: Level, s: State) -> str { std.json.encode(s.n) }
             if "-o" in command:
                 for change in during:
                     change()
-                Path(command[command.index("-o") + 1]).write_bytes(b"image " + player.player_sources.EMPTY)
+                Path(command[command.index("-o") + 1]).write_bytes(b"image " + player.player_sources.empty())
 
         with mock.patch.dict(os.environ, {"PE_LINK_GAME": ""}), mock.patch.object(player, "ROOT", self.root), \
                 mock.patch.object(player.release_env, "tool_environment", return_value=env), \
