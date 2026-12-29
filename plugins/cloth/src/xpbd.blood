@@ -371,45 +371,34 @@ pub fn color_bend_batches(
     (move ordered, move batches)
 }
 
-priv struct EdgeWingEntry {
-    pub a: u32
-    pub b: u32
-    pub wings: Vec<u32>
+/// One side of a triangle: its ends with the lower vertex in the high half, its place
+/// among all sides, and the corner across from it.
+@derive(Copy)
+priv struct EdgeSide {
+    ends: u64
+    turn: u32
+    across: u32
 }
 
-priv fn add_edge_wing(mut list: Vec<EdgeWingEntry>, u: u32, v: u32, opp: u32) {
-    let lo = if u < v { u } else { v }
-    let hi = if u < v { v } else { u }
-    // Binary search by (lo, hi) to keep canonical BTreeMap order identical to Rust!
-    let l: u64 = 0u64
-    let r: u64 = list.len()
-    while l < r {
-        let mid = l + (r - l) / 2u64
-        let e = list[mid]
-        if e.a < lo || (e.a == lo && e.b < hi) {
-            l = mid + 1u64
-        } else if e.a > lo || e.b > hi {
-            r = mid
-        } else {
-            list[mid].wings.push(opp)
-            return
+/// The sides of all whole triangles, those of one edge next to each other. Edges ascend by
+/// their two vertices and the sides of an edge keep the order of their triangles.
+priv fn edge_sides(triangles: [[u32; 3]], vertices: u64) -> Vec<EdgeSide> {
+    let sides = Vec.with_capacity<EdgeSide>(triangles.len() * 3u64)
+    for t in triangles {
+        if t[0u64].to_u64() >= vertices || t[1u64].to_u64() >= vertices || t[2u64].to_u64() >= vertices { continue }
+        for k in 0u64..3u64 {
+            let u = t[k]
+            let v = t[(k + 1u64) % 3u64]
+            let (lo, hi) = if u < v { (u, v) } else { (v, u) }
+            sides.push(EdgeSide {
+                ends: lo.to_u64() << 32u64 | hi.to_u64(), turn: sides.len().to_u32(), across: t[(k + 2u64) % 3u64]
+            })
         }
     }
-    let w = Vec.new<u32>()
-    w.push(opp)
-    let next = Vec.with_capacity<EdgeWingEntry>(list.len() + 1u64)
-    for i in 0u64..l {
-        let ws = Vec.with_capacity<u32>(list[i].wings.len())
-        for j in 0u64..list[i].wings.len() { ws.push(list[i].wings[j]) }
-        next.push(EdgeWingEntry { a: list[i].a, b: list[i].b, wings: move ws })
-    }
-    next.push(EdgeWingEntry { a: lo, b: hi, wings: move w })
-    for i in l..list.len() {
-        let ws = Vec.with_capacity<u32>(list[i].wings.len())
-        for j in 0u64..list[i].wings.len() { ws.push(list[i].wings[j]) }
-        next.push(EdgeWingEntry { a: list[i].a, b: list[i].b, wings: move ws })
-    }
-    list = move next
+    sides.sort_unstable_by({x: EdgeSide, y: EdgeSide =>
+        if x.ends != y.ends { x.ends.cmp(y.ends) } else { x.turn.cmp(y.turn) }
+    })
+    move sides
 }
 
 pub fn ClothTopology.from_pattern(
@@ -458,7 +447,6 @@ pub fn ClothTopology.from_mesh(
 ) -> ClothTopology {
     let n = positions.len()
     let masses = Vec.filled<f32>(n, 0.0f32)
-    let edge_wings = Vec.new<EdgeWingEntry>()
     for ti in 0u64..triangles.len() {
         let tri = triangles[ti]
         let i0 = tri[0u64]
@@ -470,9 +458,6 @@ pub fn ClothTopology.from_mesh(
         masses[i0.to_u64()] = masses[i0.to_u64()] + tri_mass / 3.0f32
         masses[i1.to_u64()] = masses[i1.to_u64()] + tri_mass / 3.0f32
         masses[i2.to_u64()] = masses[i2.to_u64()] + tri_mass / 3.0f32
-        add_edge_wing(mut edge_wings, i0, i1, i2)
-        add_edge_wing(mut edge_wings, i1, i2, i0)
-        add_edge_wing(mut edge_wings, i2, i0, i1)
     }
     let inv_masses = Vec.with_capacity<f32>(n)
     for i in 0u64..n {
@@ -482,12 +467,16 @@ pub fn ClothTopology.from_mesh(
     let stretch_c = if std.f32.is_finite(params.stretch_compliance) { pe_math.f32_max(params.stretch_compliance, 0.0f32) } else { 0.0f32 }
     let bend_c = if std.f32.is_finite(params.bend_compliance) { pe_math.f32_max(params.bend_compliance, 0.0f32) } else { 0.0f32 }
 
-    let raw_dist = Vec.with_capacity<DistanceConstraint>(edge_wings.len())
+    let sides = edge_sides(triangles, n)
+    let raw_dist = Vec.with_capacity<DistanceConstraint>(sides.len())
     let raw_bend = Vec.new<DihedralBendConstraint>()
-    for ei in 0u64..edge_wings.len() {
-        let a = edge_wings[ei].a
-        let b = edge_wings[ei].b
-        let ws = edge_wings[ei].wings.view_of()
+    let next = 0u64
+    while next < sides.len() {
+        let first = next
+        let ends = sides[first].ends
+        while next < sides.len() && sides[next].ends == ends { next += 1u64 }
+        let a = (ends >> 32u64).to_u32()
+        let b = (ends & 0xffff_ffffu64).to_u32()
         if inv_masses[a.to_u64()] == 0.0f32 && inv_masses[b.to_u64()] == 0.0f32 { continue }
         let rest = vec_len(positions[a.to_u64()].sub(positions[b.to_u64()]))
         if std.f32.is_finite(rest) && rest > 1.0e-6f32 {
@@ -495,9 +484,9 @@ pub fn ClothTopology.from_mesh(
                 a, b, rest_length: rest, compliance: stretch_c, is_shear: false, torn: false,
             })
         }
-        if ws.len() == 2u64 {
-            let p2 = ws[0u64]
-            let p3 = ws[1u64]
+        if next - first == 2u64 {
+            let p2 = sides[first].across
+            let p3 = sides[first + 1u64].across
             if p2 != p3 {
                 let rest_angle = dihedral_angle(positions[a.to_u64()], positions[b.to_u64()], positions[p2.to_u64()], positions[p3.to_u64()])
                 if std.f32.is_finite(rest_angle) {
