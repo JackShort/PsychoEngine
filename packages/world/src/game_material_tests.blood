@@ -396,7 +396,7 @@ test "the code of every material is that of the Rust build" {
         ("dust", "4db4001faf38f0ab8bc724786d249290b8faf63be7f3352357e89f4c248de508"),
         ("fence", "d9f6a05d19046007dc6cecc9be4883fdd11f3dc702d78629a952be5ef8dcf2c9"),
         ("flag", "8db8a7c0b26b6a12f326a3ee0c539fc1c2acd2d3b72ccb1822bd7194c3ec8107"),
-        ("glow", "44eeda1b26c48ce19492e312862a8a33ed892b0b018ba0c4a21f9cdfdf7b3705"),
+        ("glow", "be4568b93ee7cee6774f8ccdceea755c75bd6542e3bc110f882aaab26e02f11d"),
         ("tile", "5aa728504b8d0896ac0109652bd125210b5885a5fa1a4c01eac64e9d0501c94f"),
     ] {
         i += 1u64
@@ -560,4 +560,52 @@ test "noFog defaults false and parses true on translucent masters" {
     let .Some(plain) = l.masters.get_view("plain") else { assert false; return }
     let .Some(smoke) = l.masters.get_view("smoke") else { assert false; return }
     assert !plain.no_fog && smoke.no_fog && smoke.blend == .Translucent
+}
+
+test "a one-sided surface that bends the scene discards its far side before the material runs" {
+    let l = library_of(r#"{
+        "masters":{
+            "shell":{"blend":"translucent","surface":"var o = oe_surface(p); oe_bend_scene(vec2f(0.1, 0.0)); o.opacity = 0.0; return o;"},
+            "shell_fade":{"blend":"translucent","surface":"var o = oe_surface(p); oe_bend_scene(vec2f(0.1, 0.0)); o.opacity = oe_depth_fade(0.5); return o;"},
+            "fade_only":{"blend":"translucent","surface":"var o = oe_surface(p); o.opacity = oe_depth_fade(0.5); return o;"},
+            "mist":{"blend":"translucent","surface":"var o = oe_surface(p); o.opacity = 0.3; return o;"},
+            "solid_bend":{"blend":"opaque","surface":"var o = oe_surface(p); oe_bend_scene(vec2f(0.1, 0.0)); return o;"},
+            "cut_bend":{"blend":"masked","surface":"var o = oe_surface(p); oe_bend_scene(vec2f(0.1, 0.0)); return o;"}
+        }
+    }"#)
+    assert refused_with(l) == ""
+
+    let shell = l.shader_of("shell") catch { _ => { assert false; return } }
+    assert shell.scene_gap == NEAR_SIDE
+    assert shell.scene_gap.contains("let oe_side=dot(facing,f.eye.xyz-v.p);")
+    assert shell.scene_gap.contains("if (v.custom_mat.z&1u)==0u&&oe_side+abs(dpdx(oe_side))+abs(dpdy(oe_side))<=0.{discard;return Veiled();}")
+    assert !shell.scene_gap.contains("oe_scene_gap")
+    assert shell.scene_bend == SCENE_BEND
+    assert !shell.reads.scene_depth
+
+    let shell_fade = l.shader_of("shell_fade") catch { _ => { assert false; return } }
+    assert shell_fade.scene_gap == "${NEAR_SIDE}${SCENE_GAP}"
+    assert shell_fade.scene_bend == SCENE_BEND
+    assert shell_fade.reads.scene_depth
+
+    let fade_only = l.shader_of("fade_only") catch { _ => { assert false; return } }
+    assert fade_only.scene_gap == SCENE_GAP
+    assert !fade_only.scene_gap.contains("oe_side")
+    assert fade_only.scene_bend == ""
+    assert fade_only.reads.scene_depth
+
+    let mist = l.shader_of("mist") catch { _ => { assert false; return } }
+    assert mist.scene_gap == "" && mist.scene_bend == ""
+
+    for id in ["solid_bend", "cut_bend"] {
+        let m = l.shader_of(id) catch { _ => { assert false; return } }
+        assert m.scene_gap == "" && m.scene_bend == ""
+    }
+
+    // In `transparent`, the early far-side discard lands before the custom material runs.
+    let applied = shell.apply("/*OE_CUSTOM_MATERIAL_SCENE_GAP*/\n/*OE_CUSTOM_MATERIAL_UNLIT*/\n/*OE_CUSTOM_MATERIAL_SCENE_BEND*/")
+    assert !applied.contains("/*OE_CUSTOM_")
+    assert applied.starts_with(NEAR_SIDE)
+    assert applied.contains("oe_custom_surface(")
+    assert applied.contains(SCENE_BEND)
 }
