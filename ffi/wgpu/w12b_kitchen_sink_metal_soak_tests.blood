@@ -941,36 +941,16 @@ test "W12B-METAL-SOAK-2: 300-frame Live gpuDebris32k DestructionPresentation Met
         assert debris.active && debris.gpu_debris_32k
         assert debris.synced_heightfield_samples == 33u32 * 33u32
 
-        // Retire every public lease exposed on `debris.sim32k` BEFORE `painter.leave` (which sweeps `retire_except`)
-        // to measure exact un-retirable anonymous leases inside `GpuDebrisField.init_gpu` / `fragment_render_pipeline`!
+        // Retire every lease owned by `debris` BEFORE `painter.leave` via `debris.retire_all(mut k.dev)`
+        // and verify ZERO un-retirable anonymous leases remain!
         let leases_before_manual = k.dev.leases.live_count()
-        if std.mem.replace(mut debris.sim32k, Option<pe_destruction.GpuDebrisSim32k>.None) is .Some(sim_in) {
-            let sim = move sim_in
-            if std.mem.replace(mut sim.draw_res, Option<pe_destruction.GpuDebrisDrawResources>.None) is .Some(dr) {
-                let _ = k.dev.retire_resource(dr.draw_pipe.lease)
-                let _ = k.dev.retire_resource(dr.draw_bgl.lease)
-                let _ = k.dev.retire_resource(dr.draw_bg.lease)
-                let _ = k.dev.retire_resource(dr.cube_indices.lease)
-            }
-            if std.mem.replace(mut sim.field.gpu, Option<pe_destruction.GpuDebrisGpuResources>.None) is .Some(res) {
-                let _ = k.dev.retire_resource(res.uniform_buf.lease)
-                let _ = k.dev.retire_resource(res.chunks_buf.lease)
-                let _ = k.dev.retire_resource(res.colliders_buf.lease)
-                let _ = k.dev.retire_resource(res.heightfield_buf.lease)
-                let _ = k.dev.retire_resource(res.instances_buf.lease)
-                let _ = k.dev.retire_resource(res.indirect_buf.lease)
-                let _ = k.dev.retire_resource(res.indirect_reset_buf.lease)
-                let _ = k.dev.retire_resource(res.bgl.lease)
-                let _ = k.dev.retire_resource(res.bind_group.lease)
-                let _ = k.dev.retire_resource(res.step_pipeline.lease)
-                let _ = k.dev.retire_resource(res.reset_pipeline.lease)
-            }
-        }
+        debris.retire_all(mut k.dev)
         let f_man = k.submit(pe_gpu_abi.CommandEncoder.new())?
         total_val_errs += w12bs_exec_checked(ctx, mut k.dev, "debris_soak_manual_retire")
         assert k.dev.complete_fence(f_man)
         let leases_after_manual = k.dev.leases.live_count()
         let unretirable_delta = if leases_after_manual > baseline_leases { leases_after_manual - baseline_leases } else { 0u64 }
+        std.test.assert_eq("gpuDebris32k unretirable anonymous leases after debris.retire_all", unretirable_delta, 0u64)
 
         painter.leave(mut k)
         let f_end = k.submit(pe_gpu_abi.CommandEncoder.new())?
