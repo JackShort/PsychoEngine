@@ -33,6 +33,13 @@ pub const PT_SWITCH_LAMPS_SHOW: u32 = 1u32
 pub const PT_SWITCH_STILL: u32      = 2u32
 pub const PT_SWITCH_GUIDES: u32     = 4u32
 pub const PT_SWITCH_PARTS: u32      = 8u32
+pub const PT_SWITCH_TEMPORAL: u32   = 16u32
+
+// SVGF denoiser flags matching `path_clean.wgsl`
+pub const SVGF_FLAG_RESET: u32         = 1u32
+pub const SVGF_FLAG_FINAL: u32         = 2u32
+pub const SVGF_FLAG_REMODULATE: u32    = 4u32
+pub const SVGF_FLAG_FIREFLY_CLAMP: u32 = 8u32
 
 // Pacing & custom material trait constants matching `path_tracer.rs`
 pub const PT_JOB_MS: f64   = 50.0
@@ -169,6 +176,45 @@ pub struct PathCleanUniformGpu {
     pub count: simd<f32, 4>
 }
 
+/// Exact 64-byte `std140` SVGF denoiser uniform matching `path_clean.wgsl::SvgfParams`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct PathSvgfUniformGpu {
+    pub size: simd<u32, 4>
+    pub step: simd<u32, 4>
+    pub weights: simd<f32, 4>
+    pub thresholds: simd<f32, 4>
+}
+
+/// Denoiser mode selector (legacy single-frame 2-half NLM vs spatiotemporal SVGF).
+@derive(Copy, Eq, Show)
+pub enum PathDenoiseMode {
+    None,
+    Nlm,
+    Svgf,
+}
+
+/// Tuning parameters for spatiotemporal SVGF/A-SVGF denoising (Schied et al. HPG 2017/2018).
+@derive(Copy, Eq, Show)
+pub struct PathSvgfConfig {
+    pub min_alpha: f32 = 0.05f32
+    pub moments_alpha: f32 = 0.2f32
+    pub phi_luma: f32 = 4.0f32
+    pub phi_normal: f32 = 128.0f32
+    pub phi_depth: f32 = 1.0f32
+    pub normal_dot_min: f32 = 0.90f32
+    pub depth_rel_max: f32 = 0.10f32
+    pub clamp_sigma: f32 = 2.5f32
+    pub history_cap: u32 = 32u32
+    pub atrous_iterations: u32 = 4u32
+    pub firefly_clamp: bool = true
+}
+
+pub fn PathSvgfConfig.default() -> PathSvgfConfig { PathSvgfConfig {} }
+
 /// Exact 20-byte `std430` capture chunk matching `path_tracer/scene.rs::Chunk`.
 @repr(C, nopad)
 @align(4)
@@ -209,6 +255,7 @@ pub struct PathTraceOptions {
     pub show_lamps: bool = false
     pub denoise: bool = false
     pub keep_parts: bool = false
+    pub temporal_denoise: bool = false
     pub offset: u32 = 0u32
     pub time_limit: Option<f64> = .None
     pub noise: Option<f64> = .None
@@ -227,7 +274,7 @@ pub struct PathTraceRequest {
 pub fn PathTraceOptions.default() -> PathTraceOptions {
     PathTraceOptions {
         samples: 256u32, bounces: 8u32, clamp: 0.0f32, seed: 0u32
-        show_lamps: false, denoise: false, keep_parts: false, offset: 0u32
+        show_lamps: false, denoise: false, keep_parts: false, temporal_denoise: false, offset: 0u32
         time_limit: .None, noise: .None, lens: .None
     }
 }
@@ -242,7 +289,7 @@ pub fn PathTraceOptions.validate(o: PathTraceOptions) -> Result<(), str> {
     if o.noise is .Some(nv) {
         if !(nv > 0.0 && nv < 1.0) { return .Err("pathTrace noise must be between 0 and 1") }
     }
-    if o.denoise && o.samples < 8u32 {
+    if o.denoise && !o.temporal_denoise && o.samples < 8u32 {
         return .Err("pathTrace denoise needs at least 8 samples, in a film for each moment of a frame")
     }
     if o.lens is .Some(ln) {
@@ -266,7 +313,16 @@ pub fn PathTraceRequest.parts(r: PathTraceRequest) -> bool {
 /// Pictures of four floats that `pt_sums` takes (`path_tracer.rs::Options::blocks`).
 pub fn PathTraceRequest.blocks(r: PathTraceRequest) -> u64 {
     let own: u64 = if r.parts() { 3u64 } else if !r.passes.is_empty() { 1u64 } else { 0u64 }
-    if r.core.denoise { 3u64 + own } else { 1u64 + own }
+    let base: u64 = if r.core.denoise && !r.core.temporal_denoise {
+        3u64
+    } else if r.core.denoise && r.core.temporal_denoise {
+        6u64
+    } else if r.core.temporal_denoise {
+        4u64
+    } else {
+        1u64
+    }
+    base + own
 }
 
 pub fn PathTraceRequest.check(r: PathTraceRequest) -> Result<(), str> {
@@ -343,6 +399,9 @@ pub fn PathTraceRequest.from_json(text: str) -> Result<PathTraceRequest, str> {
         } else if k == "denoise" {
             let .Some(b) = val.as_bool() else { return .Err("denoise must be a boolean") }
             out.core.denoise = b
+        } else if k == "temporalDenoise" {
+            let .Some(b) = val.as_bool() else { return .Err("temporalDenoise must be a boolean") }
+            out.core.temporal_denoise = b
         } else if k == "offset" {
             let .Some(f) = val.as_f64() else { return .Err("offset must be an integer") }
             out.core.offset = f.to_u32()
@@ -1011,6 +1070,9 @@ pub struct PathTracerKernels {
     pub resolve: pe_gpu_abi.RenderPipeline
     pub clean_ready: pe_gpu_abi.ComputePipeline
     pub clean_picture: pe_gpu_abi.ComputePipeline
+    pub svgf_temporal: pe_gpu_abi.ComputePipeline
+    pub svgf_moments: pe_gpu_abi.ComputePipeline
+    pub svgf_atrous: pe_gpu_abi.ComputePipeline
     pub table: Vec<[f32; 2]>
 }
 
@@ -1059,6 +1121,9 @@ pub fn PathTracerKernels.create(
     let noise = d.create_compute_pipeline(0u32, show_sm, "path_noise", false) catch { e => return .Err("path_noise: ${e}") }
     let clean_ready = d.create_compute_pipeline(0u32, clean_sm, "clean_ready", false) catch { e => return .Err("clean_ready: ${e}") }
     let clean_picture = d.create_compute_pipeline(0u32, clean_sm, "clean_picture", false) catch { e => return .Err("clean_picture: ${e}") }
+    let svgf_temporal = d.create_compute_pipeline(0u32, clean_sm, "pt_temporal_accumulate", false) catch { e => return .Err("pt_temporal_accumulate: ${e}") }
+    let svgf_moments = d.create_compute_pipeline(0u32, clean_sm, "pt_filter_moments", false) catch { e => return .Err("pt_filter_moments: ${e}") }
+    let svgf_atrous = d.create_compute_pipeline(0u32, clean_sm, "pt_atrous_wavelet", false) catch { e => return .Err("pt_atrous_wavelet: ${e}") }
 
     // `path_picture` preserves alpha (depth for particles); `path_resolve` writes all channels.
     let picture = d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
@@ -1077,7 +1142,7 @@ pub fn PathTracerKernels.create(
         key: key.clone(), params, level: move level
         capture_models, capture_props, capture_ground, capture_copies, capture_given
         trace_code: move trace_raw, trace, bake, air, mirror, noise, picture, resolve
-        clean_ready, clean_picture, table: path_lobe_table()
+        clean_ready, clean_picture, svgf_temporal, svgf_moments, svgf_atrous, table: path_lobe_table()
     })
 }
 
@@ -1299,6 +1364,23 @@ pub fn encode_path_clean_band(
     enc.set_compute_pipeline(clean_pipe)
     enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, clean_bg, no_dyn)
     enc.dispatch_workgroups((width + 7u32) / 8u32, (rows + 7u32) / 8u32, 1u32)
+    enc.end_compute_pass()
+}
+
+/// Encodes one SVGF compute pass (`pt_temporal_accumulate`, `pt_filter_moments`, or `pt_atrous_wavelet`).
+pub fn encode_path_svgf_pass(
+    mut enc: pe_gpu_abi.CommandEncoder,
+    label: str,
+    svgf_pipe: pe_gpu_abi.ComputePipeline,
+    svgf_bg: pe_gpu_abi.BindGroup,
+    width: u32,
+    height: u32,
+) {
+    let no_dyn: [u32; 0] = []
+    enc.begin_compute_pass(label)
+    enc.set_compute_pipeline(svgf_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, svgf_bg, no_dyn)
+    enc.dispatch_workgroups((width + 7u32) / 8u32, (height + 7u32) / 8u32, 1u32)
     enc.end_compute_pass()
 }
 

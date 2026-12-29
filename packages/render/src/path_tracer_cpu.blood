@@ -1164,7 +1164,7 @@ priv fn pt_cpu_eval_view(
 // Path Integrator (`path_trace.wgsl::pt_path` 1:1 port)
 // ---------------------------------------------------------------------------
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct PtCpuPathSample {
     pub glow: pe_math.Vec3
     pub direct: pe_math.Vec3
@@ -1172,8 +1172,11 @@ pub struct PtCpuPathSample {
     pub indirect: pe_math.Vec3
     pub seen_albedo: pe_math.Vec3
     pub seen_n: pe_math.Vec3
+    pub seen_pos: pe_math.Vec3
     pub seen_far: f32
     pub seen_air: f32
+    pub seen_id: u32
+    pub seen_hit: bool
     pub buried: bool
     pub first_t: f32
 }
@@ -1227,8 +1230,11 @@ priv fn pt_cpu_trace_path(
         indirect: pe_math.Vec3.zero()
         seen_albedo: pe_math.Vec3.one()
         seen_n: pe_math.Vec3.zero()
+        seen_pos: pe_math.Vec3.zero()
         seen_far: 60000.0f32
         seen_air: 0.0f32
+        seen_id: 0u32
+        seen_hit: false
         buried: false
         first_t: PT_FAR
     }
@@ -1355,7 +1361,11 @@ priv fn pt_cpu_trace_path(
             let alb = below.add(refl)
             out.seen_albedo = pe_math.Vec3.new(pe_math.f32_clamp(alb.x, 0.0f32, 1.0f32), pe_math.f32_clamp(alb.y, 0.0f32, 1.0f32), pe_math.f32_clamp(alb.z, 0.0f32, 1.0f32))
             out.seen_n = n
+            out.seen_pos = p
             out.seen_far = gone
+            let raw_id = pt_cpu_hash(meta.object_id ^ pt_cpu_hash(meta.material.wrapping_mul(0x9e3779b9u32)))
+            out.seen_id = if raw_id == 0u32 || raw_id == 0xffff_fffeu32 { 1u32 } else { raw_id }
+            out.seen_hit = true
         }
         // Surface emission
         if pt_cpu_most(em) > 0.0f32 {
@@ -1528,6 +1538,27 @@ pub struct PtCpuFrame {
     pub direct: Vec<[f32; 4]>
     pub indirect: Vec<[f32; 4]>
     pub emission: Vec<[f32; 4]>
+    /// Rich SVGF auxiliary G-Buffer AOVs matching `path_trace.wgsl` (`PT_TEMPORAL`):
+    /// `albedo_aov = [albedo.rgb, air_luma]`
+    /// `guide_aov  = [world_normal.xyz, linear_depth]`
+    /// `motion_aov = [motion_uv.xy, bitcast<f32>(mesh_mat_id), expected_prev_depth]`
+    pub albedo_aov: Vec<[f32; 4]>
+    pub guide_aov: Vec<[f32; 4]>
+    pub motion_aov: Vec<[f32; 4]>
+}
+
+@deterministic
+pub fn pt_cpu_camera_view_proj(cam: PtCpuCamera) -> pe_math.Mat4 {
+    let aspect = cam.width.to_f32() / pe_math.f32_max(cam.height.to_f32(), 1.0f32)
+    let proj = perspective_reverse_rh(cam.fov_deg * pe_math.PI_F32 / 180.0f32, aspect, 0.07f32, 490.0f32)
+    let view = pe_math.Mat4.look_at_rh(cam.eye, cam.target, cam.up)
+    proj.mul_mat4(view)
+}
+
+@deterministic
+priv fn pt_cpu_uv_for(clip: pe_math.Vec4) -> [f32; 2] {
+    let inv_w = 1.0f32 / pe_math.f32_max(clip.w, 1.0e-6f32)
+    [clip.x * inv_w * 0.5f32 + 0.5f32, -clip.y * inv_w * 0.5f32 + 0.5f32]
 }
 
 @deterministic
@@ -1548,6 +1579,25 @@ pub fn pt_cpu_trace_frame(
     seed: u32,
     clamp_val: Option<f32>,
 ) -> PtCpuFrame {
+    let vp = pt_cpu_camera_view_proj(cam)
+    pt_cpu_trace_frame_temporal(scene, cam, vp, vp, cam.eye, samples, bounces, seed, 0u32, clamp_val)
+}
+
+/// Traces one temporal frame (`samples` spp starting at Owen-scrambled Sobol index `sample_offset`)
+/// and emits full-precision SVGF G-buffer & motion AOVs matching `path_trace.wgsl` (`PT_TEMPORAL`) 1:1.
+@deterministic
+pub fn pt_cpu_trace_frame_temporal(
+    scene: PtCpuScene,
+    cam: PtCpuCamera,
+    curr_vp: pe_math.Mat4,
+    prev_vp: pe_math.Mat4,
+    prev_eye: pe_math.Vec3,
+    samples: u32,
+    bounces: u32,
+    seed: u32,
+    sample_offset: u32,
+    clamp_val: Option<f32>,
+) -> PtCpuFrame {
     let w = cam.width.to_u64()
     let h = cam.height.to_u64()
     let npix = w * h
@@ -1559,6 +1609,9 @@ pub fn pt_cpu_trace_frame(
     let direct = Vec.filled<[f32; 4]>(npix, [0.0f32; 4])
     let indirect = Vec.filled<[f32; 4]>(npix, [0.0f32; 4])
     let emission = Vec.filled<[f32; 4]>(npix, [0.0f32; 4])
+    let albedo_aov = Vec.filled<[f32; 4]>(npix, [1.0f32, 1.0f32, 1.0f32, 0.0f32])
+    let guide_aov = Vec.filled<[f32; 4]>(npix, [0.0f32, 0.0f32, 0.0f32, PT_FAR])
+    let motion_aov = Vec.filled<[f32; 4]>(npix, [0.0f32, 0.0f32, 0.0f32, -1.0f32])
     let (fwd, right, up) = pt_cpu_camera_basis(cam)
     let tan_half = std.f32.tan(cam.fov_deg * pe_math.PI_F32 / 360.0f32)
     let aspect = cam.width.to_f32() / pe_math.f32_max(cam.height.to_f32(), 1.0f32)
@@ -1577,7 +1630,9 @@ pub fn pt_cpu_trace_frame(
             let e_sum = pe_math.Vec3.zero()
             let ga = [0.0f32; 4]
             let gb = [0.0f32; 4]
-            for sp in 0u32..samples {
+            let alb_mean = [0.0f32; 4]
+            for turn in 0u32..samples {
+                let sp = sample_offset + turn
                 let rng = PtCpuRng {
                     seed: p_seed
                     sample: sp
@@ -1599,7 +1654,8 @@ pub fn pt_cpu_trace_frame(
                     eye = eye.add(shift)
                     ray = meet.sub(shift)
                 }
-                let res = pt_cpu_trace_path(scene, eye, pt_cpu_unit(ray), bounces, 0.0f32, mut rng)
+                let ray_dir = pt_cpu_unit(ray)
+                let res = pt_cpu_trace_path(scene, eye, ray_dir, bounces, 0.0f32, mut rng)
                 let found_c = res.found.max(pe_math.Vec3.zero())
                 let ind_c = res.indirect.max(pe_math.Vec3.zero())
                 let peak = pt_cpu_most(found_c.add(ind_c))
@@ -1611,11 +1667,11 @@ pub fn pt_cpu_trace_frame(
                 let lum = pt_cpu_luma(col)
                 s_sum = s_sum.add(col)
                 s_l2 += lum * lum
-                if (sp & 1u32) != 0u32 { h_sum = h_sum.add(col) }
+                if (turn & 1u32) != 0u32 { h_sum = h_sum.add(col) }
                 d_sum = d_sum.add(straight)
                 i_sum = i_sum.add(ind_kept)
                 e_sum = e_sum.add(glow_c)
-                let sh = 1.0f32 / (sp + 1u32).to_f32()
+                let sh = 1.0f32 / (turn + 1u32).to_f32()
                 let far_log = std.f32.ln(1.0f32 + pe_math.f32_min(res.seen_far, 60000.0f32)) * inv_ln2
                 let air_v = pe_math.f32_min(if res.seen_air < 0.0f32 { lum } else { res.seen_air }, 60000.0f32)
                 ga[0u64] += (res.seen_albedo.x - ga[0u64]) * sh
@@ -1626,12 +1682,32 @@ pub fn pt_cpu_trace_frame(
                 gb[1u64] += (res.seen_n.y - gb[1u64]) * sh
                 gb[2u64] += (res.seen_n.z - gb[2u64]) * sh
                 gb[3u64] += (air_v - gb[3u64]) * sh
+                alb_mean[0u64] += (res.seen_albedo.x - alb_mean[0u64]) * sh
+                alb_mean[1u64] += (res.seen_albedo.y - alb_mean[1u64]) * sh
+                alb_mean[2u64] += (res.seen_albedo.z - alb_mean[2u64]) * sh
+                alb_mean[3u64] += (air_v - alb_mean[3u64]) * sh
+                if turn == 0u32 {
+                    let p_curr = if res.seen_hit { res.seen_pos } else { cam.eye.add(ray_dir.scale(1000.0f32)) }
+                    let p_prev = if res.seen_hit { res.seen_pos } else { prev_eye.add(ray_dir.scale(1000.0f32)) }
+                    let c_curr = curr_vp.mul_vec4(pe_math.Vec4.new(p_curr.x, p_curr.y, p_curr.z, 1.0f32))
+                    let c_prev = prev_vp.mul_vec4(pe_math.Vec4.new(p_prev.x, p_prev.y, p_prev.z, 1.0f32))
+                    let valid_p = c_curr.w > 1.0e-5f32 && c_prev.w > 1.0e-5f32
+                    let uv_c = pt_cpu_uv_for(c_curr)
+                    let uv_p = pt_cpu_uv_for(c_prev)
+                    let mvx = if valid_p { uv_c[0u64] - uv_p[0u64] } else { 2.0f32 }
+                    let mvy = if valid_p { uv_c[1u64] - uv_p[1u64] } else { 2.0f32 }
+                    let lin_z = if res.seen_hit { pe_math.f32_max(c_curr.w, 1.0e-4f32) } else { PT_FAR }
+                    let prev_z = if res.seen_hit && valid_p { pe_math.f32_max(c_prev.w, 1.0e-4f32) } else { -1.0f32 }
+                    guide_aov[idx] = [res.seen_n.x, res.seen_n.y, res.seen_n.z, lin_z]
+                    motion_aov[idx] = [mvx, mvy, std.f32.from_bits(res.seen_id), prev_z]
+                }
             }
             let inv_n = 1.0f32 / pe_math.f32_max(samples.to_f32(), 1.0f32)
             sums[idx] = [s_sum.x, s_sum.y, s_sum.z, s_l2]
             half_sums[idx] = [h_sum.x, h_sum.y, h_sum.z, 0.0f32]
             guide_a[idx] = ga
             guide_b[idx] = gb
+            albedo_aov[idx] = alb_mean
             color[idx] = [s_sum.x * inv_n, s_sum.y * inv_n, s_sum.z * inv_n, 1.0f32]
             direct[idx] = [d_sum.x * inv_n, d_sum.y * inv_n, d_sum.z * inv_n, 1.0f32]
             indirect[idx] = [i_sum.x * inv_n, i_sum.y * inv_n, i_sum.z * inv_n, 1.0f32]
@@ -1650,6 +1726,9 @@ pub fn pt_cpu_trace_frame(
         direct: move direct
         indirect: move indirect
         emission: move emission
+        albedo_aov: move albedo_aov
+        guide_aov: move guide_aov
+        motion_aov: move motion_aov
     }
 }
 
@@ -1852,6 +1931,546 @@ pub fn pt_cpu_denoise(frame: PtCpuFrame) -> Vec<[f32; 4]> {
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic CPU Reference SVGF Denoiser (`path_clean.wgsl` SVGF 1:1 port)
+// ---------------------------------------------------------------------------
+
+/// Persistent CPU ping-pong temporal state matching `path_clean.wgsl` SVGF 1:1.
+pub struct PtCpuSvgfState {
+    pub width: u32
+    pub height: u32
+    pub frame_index: u32
+    /// `[demod_irrad.rgb, variance]` from last frame.
+    pub hist_irrad: Vec<[f32; 4]>
+    /// `[moment1, moment2, history_len, bitcast<f32>(mesh_mat_id)]` from last frame.
+    pub hist_moments: Vec<[f32; 4]>
+    /// `[world_normal.xyz, linear_depth]` from last frame.
+    pub hist_guide: Vec<[f32; 4]>
+}
+
+pub fn PtCpuSvgfState.new(width: u32, height: u32) -> PtCpuSvgfState {
+    let n = width.to_u64() * height.to_u64()
+    PtCpuSvgfState {
+        width, height, frame_index: 0u32
+        hist_irrad: Vec.filled<[f32; 4]>(n, [0.0f32; 4])
+        hist_moments: Vec.filled<[f32; 4]>(n, [0.0f32; 4])
+        hist_guide: Vec.filled<[f32; 4]>(n, [0.0f32; 4])
+    }
+}
+
+pub fn PtCpuSvgfState.reset(mut st: PtCpuSvgfState) {
+    st.frame_index = 0u32
+    for i in 0u64..st.hist_irrad.len() {
+        st.hist_irrad[i] = [0.0f32; 4]
+        st.hist_moments[i] = [0.0f32; 4]
+        st.hist_guide[i] = [0.0f32; 4]
+    }
+}
+
+@deterministic
+priv fn pt_svgf_fin1(x: f32) -> f32 {
+    if std.f32.is_finite(x) && std.f32.abs(x) < 1.0e18f32 { x } else { 0.0f32 }
+}
+
+@deterministic
+priv fn pt_svgf_fin3(c: pe_math.Vec3) -> pe_math.Vec3 {
+    pe_math.Vec3.new(pt_svgf_fin1(c.x), pt_svgf_fin1(c.y), pt_svgf_fin1(c.z))
+}
+
+@deterministic
+priv fn pt_svgf_safe_norm(x: f32, y: f32, z: f32) -> pe_math.Vec3 {
+    let l2 = x * x + y * y + z * z
+    if l2 > 1.0e-12f32 {
+        let inv = 1.0f32 / std.f32.sqrt(l2)
+        pe_math.Vec3.new(x * inv, y * inv, z * inv)
+    } else {
+        pe_math.Vec3.unit_y()
+    }
+}
+
+@deterministic
+priv fn pt_svgf_rgb_to_ycocg(c: pe_math.Vec3) -> pe_math.Vec3 {
+    pe_math.Vec3.new(
+        0.25f32 * c.x + 0.5f32 * c.y + 0.25f32 * c.z,
+        0.5f32 * c.x - 0.5f32 * c.z,
+        -0.25f32 * c.x + 0.5f32 * c.y - 0.25f32 * c.z,
+    )
+}
+
+@deterministic
+priv fn pt_svgf_ycocg_to_rgb(ycc: pe_math.Vec3) -> pe_math.Vec3 {
+    let tmp = ycc.x - ycc.z
+    pe_math.Vec3.new(
+        pe_math.f32_max(0.0f32, tmp + ycc.y),
+        pe_math.f32_max(0.0f32, ycc.x + ycc.z),
+        pe_math.f32_max(0.0f32, tmp - ycc.y),
+    )
+}
+
+@deterministic
+priv fn pt_svgf_eff_albedo(frame: PtCpuFrame, i: u64, inv_n: f32, is_sky: bool) -> pe_math.Vec3 {
+    if is_sky { return pe_math.Vec3.one() }
+    let ar = frame.albedo_aov[i]
+    let sr = frame.sums[i]
+    let raw = pt_svgf_fin3(pe_math.Vec3.new(sr[0u64] * inv_n, sr[1u64] * inv_n, sr[2u64] * inv_n)).max(pe_math.Vec3.zero())
+    let air_f = pe_math.f32_clamp(pt_svgf_fin1(ar[3u64]) / pe_math.f32_max(pt_cpu_luma(raw), 1.0e-6f32), 0.0f32, 1.0f32)
+    let base = pe_math.Vec3.new(
+        pe_math.f32_clamp(pt_svgf_fin1(ar[0u64]), 0.0f32, 1.0f32),
+        pe_math.f32_clamp(pt_svgf_fin1(ar[1u64]), 0.0f32, 1.0f32),
+        pe_math.f32_clamp(pt_svgf_fin1(ar[2u64]), 0.0f32, 1.0f32),
+    )
+    pe_math.Vec3.new(
+        pe_math.f32_max(base.x * (1.0f32 - air_f) + air_f, 0.02f32),
+        pe_math.f32_max(base.y * (1.0f32 - air_f) + air_f, 0.02f32),
+        pe_math.f32_max(base.z * (1.0f32 - air_f) + air_f, 0.02f32),
+    )
+}
+
+@deterministic
+priv fn pt_svgf_demod(frame: PtCpuFrame, i: u64, inv_n: f32, is_sky: bool) -> pe_math.Vec3 {
+    let sr = frame.sums[i]
+    let raw = pt_svgf_fin3(pe_math.Vec3.new(sr[0u64] * inv_n, sr[1u64] * inv_n, sr[2u64] * inv_n)).max(pe_math.Vec3.zero())
+    let alb = pt_svgf_eff_albedo(frame, i, inv_n, is_sky)
+    pe_math.Vec3.new(
+        pe_math.f32_clamp(pt_svgf_fin1(raw.x / alb.x), 0.0f32, 65000.0f32),
+        pe_math.f32_clamp(pt_svgf_fin1(raw.y / alb.y), 0.0f32, 65000.0f32),
+        pe_math.f32_clamp(pt_svgf_fin1(raw.z / alb.z), 0.0f32, 65000.0f32),
+    )
+}
+
+/// Runs one full temporal SVGF frame on CPU (`pt_temporal_accumulate` -> `pt_filter_moments` ->
+/// 4-level `pt_atrous_wavelet(1,2,4,8)` with sharp albedo re-modulation), matching `path_clean.wgsl` 1:1.
+@deterministic
+pub fn pt_cpu_svgf_step(
+    mut st: PtCpuSvgfState,
+    frame: PtCpuFrame,
+    cfg: PathSvgfConfig,
+    force_reset: bool,
+) -> Vec<[f32; 4]> {
+    let w = frame.width.to_i64()
+    let h = frame.height.to_i64()
+    let npix = (w * h).to_u64()
+    if npix == 0u64 { return Vec.new<[f32; 4]>() }
+    let reset = force_reset || st.frame_index == 0u32 || st.width != frame.width || st.height != frame.height
+    if st.width != frame.width || st.height != frame.height {
+        st.width = frame.width; st.height = frame.height
+        st.hist_irrad = Vec.filled<[f32; 4]>(npix, [0.0f32; 4])
+        st.hist_moments = Vec.filled<[f32; 4]>(npix, [0.0f32; 4])
+        st.hist_guide = Vec.filled<[f32; 4]>(npix, [0.0f32; 4])
+    }
+    let idx_of = |x: i64, y: i64| -> u64 {
+        let cx = if x < 0i64 { 0i64 } else if x >= w { w - 1i64 } else { x }
+        let cy = if y < 0i64 { 0i64 } else if y >= h { h - 1i64 } else { y }
+        (cy * w + cx).to_u64()
+    }
+    let n_f = pe_math.f32_max(frame.samples.to_f32(), 1.0f32)
+    let inv_n = 1.0f32 / n_f
+    let w_f = frame.width.to_f32()
+    let h_f = frame.height.to_f32()
+
+    // Pass 1: `pt_temporal_accumulate`
+    let next_irrad = Vec.filled<[f32; 4]>(npix, [0.0f32; 4])
+    let next_moments = Vec.filled<[f32; 4]>(npix, [0.0f32; 4])
+    let next_guide = Vec.filled<[f32; 4]>(npix, [0.0f32; 4])
+
+    for y in 0i64..h {
+        for x in 0i64..w {
+            let i = (y * w + x).to_u64()
+            let g = frame.guide_aov[i]
+            let m = frame.motion_aov[i]
+            let curr_id = std.f32.to_bits(m[2u64])
+            let is_sky = curr_id == 0u32
+            let curr_n = if is_sky { pe_math.Vec3.zero() } else { pt_svgf_safe_norm(g[0u64], g[1u64], g[2u64]) }
+            let curr_z = pe_math.f32_max(pt_svgf_fin1(g[3u64]), 1.0e-4f32)
+            let exp_prev_z = pt_svgf_fin1(m[3u64])
+            let curr_irrad = pt_svgf_demod(frame, i, inv_n, is_sky)
+
+            let zr = pe_math.f32_max(pt_svgf_fin1(frame.guide_aov[idx_of(x + 1i64, y)][3u64]), 1.0e-4f32)
+            let zl = pe_math.f32_max(pt_svgf_fin1(frame.guide_aov[idx_of(x - 1i64, y)][3u64]), 1.0e-4f32)
+            let zd = pe_math.f32_max(pt_svgf_fin1(frame.guide_aov[idx_of(x, y + 1i64)][3u64]), 1.0e-4f32)
+            let zu = pe_math.f32_max(pt_svgf_fin1(frame.guide_aov[idx_of(x, y - 1i64)][3u64]), 1.0e-4f32)
+            let dzx = if std.f32.abs(zr - curr_z) < std.f32.abs(curr_z - zl) { zr - curr_z } else { curr_z - zl }
+            let dzy = if std.f32.abs(zd - curr_z) < std.f32.abs(curr_z - zu) { zd - curr_z } else { curr_z - zu }
+            let fwidth_z = pe_math.f32_max(std.f32.abs(dzx), std.f32.abs(dzy))
+
+            let nb_m1 = pe_math.Vec3.zero()
+            let nb_std = pe_math.Vec3.zero()
+            let nb_cnt = 0.0f32
+            if cfg.firefly_clamp && !is_sky {
+                let nb_m2 = pe_math.Vec3.zero()
+                let z_nb_tol = pe_math.f32_max(fwidth_z * 2.5f32, 0.02f32) + cfg.depth_rel_max * pe_math.f32_max(curr_z, 0.1f32)
+                let dy = -1i64
+                while dy <= 1i64 {
+                    let dx = -1i64
+                    while dx <= 1i64 {
+                        let qx = x + dx; let qy = y + dy
+                        if qx >= 0i64 && qy >= 0i64 && qx < w && qy < h {
+                            let j = (qy * w + qx).to_u64()
+                            if std.f32.to_bits(frame.motion_aov[j][2u64]) == curr_id {
+                                let qg = frame.guide_aov[j]
+                                let qn = pt_svgf_safe_norm(qg[0u64], qg[1u64], qg[2u64])
+                                if curr_n.dot(qn) >= 0.85f32 && std.f32.abs(qg[3u64] - curr_z) <= z_nb_tol {
+                                    let qycc = pt_svgf_rgb_to_ycocg(pt_svgf_demod(frame, j, inv_n, false))
+                                    nb_m1 = nb_m1.add(qycc)
+                                    nb_m2 = nb_m2.add(qycc.mul(qycc))
+                                    nb_cnt += 1.0f32
+                                }
+                            }
+                        }
+                        dx += 1i64
+                    }
+                    dy += 1i64
+                }
+                if nb_cnt >= 3.0f32 {
+                    let inv_c = 1.0f32 / nb_cnt
+                    nb_m1 = nb_m1.scale(inv_c)
+                    let nv = nb_m2.scale(inv_c).sub(nb_m1.mul(nb_m1)).max(pe_math.Vec3.zero())
+                    nb_std = pe_math.Vec3.new(std.f32.sqrt(nv.x), std.f32.sqrt(nv.y), std.f32.sqrt(nv.z))
+                    let cycc = pt_svgf_rgb_to_ycocg(curr_irrad)
+                    let ff_hi = nb_m1.x + 6.0f32 * pe_math.f32_max(nb_std.x, 0.25f32 * pe_math.f32_max(nb_m1.x, 0.05f32) + 0.05f32)
+                    if cycc.x > ff_hi && cycc.x > 1.0e-4f32 {
+                        curr_irrad = curr_irrad.scale(ff_hi / cycc.x)
+                    }
+                }
+            }
+
+            let mvx = pt_svgf_fin1(m[0u64]); let mvy = pt_svgf_fin1(m[1u64])
+            let prev_u = (x.to_f32() + 0.5f32) / w_f - mvx
+            let prev_v = (y.to_f32() + 0.5f32) / h_f - mvy
+            let proj_ok = !reset && prev_u >= 0.0f32 && prev_u < 1.0f32 && prev_v >= 0.0f32 && prev_v < 1.0f32
+                && std.f32.abs(mvx) < 1.5f32 && std.f32.abs(mvy) < 1.5f32 && (is_sky || exp_prev_z > 0.0f32)
+
+            let sum_ir = pe_math.Vec3.zero()
+            let sum_m1 = 0.0f32; let sum_m2 = 0.0f32; let sum_hl = 0.0f32; let sum_w = 0.0f32
+            if proj_ok {
+                let ppx = prev_u * w_f - 0.5f32
+                let ppy = prev_v * h_f - 0.5f32
+                let bx = std.f32.floor(ppx).to_i64()
+                let by = std.f32.floor(ppy).to_i64()
+                let fx = pe_math.f32_clamp(ppx - bx.to_f32(), 0.0f32, 1.0f32)
+                let fy = pe_math.f32_clamp(ppy - by.to_f32(), 0.0f32, 1.0f32)
+                let z_tol = pe_math.f32_max(fwidth_z * 2.5f32, 0.02f32) + cfg.depth_rel_max * pe_math.f32_max(exp_prev_z, 0.1f32)
+                for ty in 0i64..2i64 {
+                    for tx in 0i64..2i64 {
+                        let qx = bx + tx; let qy = by + ty
+                        if qx < 0i64 || qy < 0i64 || qx >= w || qy >= h { continue }
+                        let bw = (if tx == 1i64 { fx } else { 1.0f32 - fx }) * (if ty == 1i64 { fy } else { 1.0f32 - fy })
+                        if bw <= 1.0e-5f32 { continue }
+                        let j = (qy * w + qx).to_u64()
+                        let h1 = st.hist_moments[j]
+                        if std.f32.to_bits(h1[3u64]) != curr_id { continue }
+                        if !is_sky {
+                            let h2 = st.hist_guide[j]
+                            let pn = pt_svgf_safe_norm(h2[0u64], h2[1u64], h2[2u64])
+                            if curr_n.dot(pn) < cfg.normal_dot_min { continue }
+                            if std.f32.abs(h2[3u64] - exp_prev_z) > z_tol { continue }
+                        }
+                        let h0 = st.hist_irrad[j]
+                        sum_ir = sum_ir.add(pt_svgf_fin3(pe_math.Vec3.new(h0[0u64], h0[1u64], h0[2u64])).max(pe_math.Vec3.zero()).scale(bw))
+                        sum_m1 += bw * pe_math.f32_max(0.0f32, pt_svgf_fin1(h1[0u64]))
+                        sum_m2 += bw * pe_math.f32_max(0.0f32, pt_svgf_fin1(h1[1u64]))
+                        sum_hl += bw * pe_math.f32_max(1.0f32, pt_svgf_fin1(h1[2u64]))
+                        sum_w += bw
+                    }
+                }
+            }
+
+            let curr_luma = pt_cpu_luma(curr_irrad)
+            let out_ir = curr_irrad
+            let out_m1 = curr_luma
+            let out_m2 = curr_luma * curr_luma
+            let hist_len = 1.0f32
+            let out_var = 0.0f32
+
+            if sum_w > 1.0e-4f32 {
+                let inv_w = 1.0f32 / sum_w
+                let prev_ir = sum_ir.scale(inv_w)
+                let prev_m1 = sum_m1 * inv_w
+                let prev_m2 = sum_m2 * inv_w
+                hist_len = pe_math.f32_min(sum_hl * inv_w + 1.0f32, pe_math.f32_max(cfg.history_cap.to_f32(), 1.0f32))
+                if cfg.firefly_clamp && !is_sky && nb_cnt >= 3.0f32 {
+                    let gamma = pe_math.f32_max(cfg.clamp_sigma, 1.0f32)
+                    let fy = 0.15f32 * pe_math.f32_max(nb_m1.x, 0.05f32)
+                    let fc = 0.10f32 * pe_math.f32_max(nb_m1.x, 0.05f32)
+                    let pad = pe_math.Vec3.new(
+                        pe_math.f32_max(nb_std.x * gamma, fy),
+                        pe_math.f32_max(nb_std.y * gamma, fc),
+                        pe_math.f32_max(nb_std.z * gamma, fc),
+                    )
+                    let bmin = nb_m1.sub(pad); let bmax = nb_m1.add(pad)
+                    let pycc = pt_svgf_rgb_to_ycocg(prev_ir)
+                    let cycc = pe_math.Vec3.new(
+                        pe_math.f32_clamp(pycc.x, bmin.x, bmax.x),
+                        pe_math.f32_clamp(pycc.y, bmin.y, bmax.y),
+                        pe_math.f32_clamp(pycc.z, bmin.z, bmax.z),
+                    )
+                    let dyc = std.f32.abs(pycc.x - cycc.x)
+                    if dyc > 1.0e-4f32 {
+                        prev_ir = pt_svgf_ycocg_to_rgb(cycc)
+                        let rel = dyc / pe_math.f32_max(nb_m1.x + nb_std.x, 0.05f32)
+                        hist_len = pe_math.f32_max(1.0f32, hist_len / (1.0f32 + rel * 2.0f32))
+                    }
+                }
+                let alpha = pe_math.f32_max(cfg.min_alpha, 1.0f32 / hist_len)
+                let alpha_m = pe_math.f32_max(cfg.moments_alpha, 1.0f32 / hist_len)
+                out_ir = prev_ir.scale(1.0f32 - alpha).add(curr_irrad.scale(alpha))
+                out_m1 = prev_m1 * (1.0f32 - alpha_m) + curr_luma * alpha_m
+                out_m2 = prev_m2 * (1.0f32 - alpha_m) + (curr_luma * curr_luma) * alpha_m
+                out_var = pe_math.f32_max(0.0f32, out_m2 - out_m1 * out_m1)
+            } else if n_f > 1.5f32 {
+                let alb = pt_svgf_eff_albedo(frame, i, inv_n, is_sky)
+                let alb_l = pe_math.f32_max(pt_cpu_luma(alb), 0.02f32)
+                let raw_l2 = pe_math.f32_max(0.0f32, pt_svgf_fin1(frame.sums[i][3u64] * inv_n))
+                out_var = pe_math.f32_max(0.0f32, raw_l2 / (alb_l * alb_l) - curr_luma * curr_luma) / pe_math.f32_max(n_f - 1.0f32, 1.0f32)
+            }
+
+            let fi = pt_svgf_fin3(out_ir)
+            next_irrad[i] = [fi.x, fi.y, fi.z, pe_math.f32_max(0.0f32, pt_svgf_fin1(out_var))]
+            next_moments[i] = [pe_math.f32_max(0.0f32, pt_svgf_fin1(out_m1)), pe_math.f32_max(0.0f32, pt_svgf_fin1(out_m2)), hist_len, std.f32.from_bits(curr_id)]
+            next_guide[i] = [curr_n.x, curr_n.y, curr_n.z, curr_z]
+        }
+    }
+
+    // Pass 1b: `pt_filter_moments`
+    let ping = Vec.filled<[f32; 4]>(npix, [0.0f32; 4])
+    for y in 0i64..h {
+        for x in 0i64..w {
+            let i = (y * w + x).to_u64()
+            let h0 = next_irrad[i]; let h1 = next_moments[i]
+            let hl = h1[2u64]
+            let cid = std.f32.to_bits(h1[3u64])
+            if hl >= 4.0f32 || cid == 0u32 {
+                let v = pe_math.f32_max(0.0f32, pt_svgf_fin1(h1[1u64] - h1[0u64] * h1[0u64]))
+                ping[i] = [pe_math.f32_max(0.0f32, h0[0u64]), pe_math.f32_max(0.0f32, h0[1u64]), pe_math.f32_max(0.0f32, h0[2u64]), v]
+                continue
+            }
+            let h2 = next_guide[i]
+            let cn = pt_svgf_safe_norm(h2[0u64], h2[1u64], h2[2u64])
+            let cz = pe_math.f32_max(pt_svgf_fin1(h2[3u64]), 1.0e-4f32)
+            let zr = pe_math.f32_max(pt_svgf_fin1(next_guide[idx_of(x + 1i64, y)][3u64]), 1.0e-4f32)
+            let zl = pe_math.f32_max(pt_svgf_fin1(next_guide[idx_of(x - 1i64, y)][3u64]), 1.0e-4f32)
+            let zd = pe_math.f32_max(pt_svgf_fin1(next_guide[idx_of(x, y + 1i64)][3u64]), 1.0e-4f32)
+            let zu = pe_math.f32_max(pt_svgf_fin1(next_guide[idx_of(x, y - 1i64)][3u64]), 1.0e-4f32)
+            let dzx = if std.f32.abs(zr - cz) < std.f32.abs(cz - zl) { zr - cz } else { cz - zl }
+            let dzy = if std.f32.abs(zd - cz) < std.f32.abs(cz - zu) { zd - cz } else { cz - zu }
+
+            let rad = if hl < 2.0f32 { 2i64 } else { 1i64 }
+            let s_ir = pe_math.Vec3.new(h0[0u64], h0[1u64], h0[2u64]).max(pe_math.Vec3.zero())
+            let s_m1 = pe_math.f32_max(0.0f32, h1[0u64])
+            let s_m2 = pe_math.f32_max(0.0f32, h1[1u64])
+            let s_w = 1.0f32
+            let dy = -rad
+            while dy <= rad {
+                let dx = -rad
+                while dx <= rad {
+                    if !(dx == 0i64 && dy == 0i64) {
+                        let qx = x + dx; let qy = y + dy
+                        if qx >= 0i64 && qy >= 0i64 && qx < w && qy < h {
+                            let j = (qy * w + qx).to_u64()
+                            let q1 = next_moments[j]
+                            if std.f32.to_bits(q1[3u64]) == cid {
+                                let q2 = next_guide[j]
+                                let qn = pt_svgf_safe_norm(q2[0u64], q2[1u64], q2[2u64])
+                                let wn = std.f32.pow(pe_math.f32_max(0.0f32, cn.dot(qn)), cfg.phi_normal)
+                                if wn >= 1.0e-4f32 {
+                                    let exp_z = cz + dzx * dx.to_f32() + dzy * dy.to_f32()
+                                    let sig_z = cfg.phi_depth * (std.f32.abs(dzx * dx.to_f32()) + std.f32.abs(dzy * dy.to_f32())) + 0.02f32 * pe_math.f32_max(cz, 0.1f32)
+                                    let wz = std.f32.exp(-std.f32.abs(q2[3u64] - exp_z) / pe_math.f32_max(sig_z, 1.0e-5f32))
+                                    let wt = wn * wz
+                                    if wt >= 1.0e-4f32 {
+                                        let q0 = next_irrad[j]
+                                        s_ir = s_ir.add(pe_math.Vec3.new(q0[0u64], q0[1u64], q0[2u64]).max(pe_math.Vec3.zero()).scale(wt))
+                                        s_m1 += wt * pe_math.f32_max(0.0f32, q1[0u64])
+                                        s_m2 += wt * pe_math.f32_max(0.0f32, q1[1u64])
+                                        s_w += wt
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    dx += 1i64
+                }
+                dy += 1i64
+            }
+            let inv_w = 1.0f32 / pe_math.f32_max(s_w, 1.0e-6f32)
+            let mm1 = s_m1 * inv_w; let mm2 = s_m2 * inv_w
+            let sp_var = pe_math.f32_max(0.0f32, mm2 - mm1 * mm1)
+            let v_out = pe_math.f32_max(pe_math.f32_max(0.0f32, h0[3u64]), sp_var * (4.0f32 / pe_math.f32_max(hl, 1.0f32)))
+            let ir_out = s_ir.scale(inv_w)
+            ping[i] = [pt_svgf_fin1(ir_out.x), pt_svgf_fin1(ir_out.y), pt_svgf_fin1(ir_out.z), pt_svgf_fin1(v_out)]
+        }
+    }
+
+    // Pass 2: 4-iteration variance-guided A-Trous wavelet filter (step sizes 1, 2, 4, 8)
+    // matching `path_clean.wgsl::pt_atrous_wavelet` (3x3 B-spline [1/4, 1/2, 1/4] cascaded across 4 levels).
+    let src_buf = move ping
+    let dst_buf = Vec.filled<[f32; 4]>(npix, [0.0f32; 4])
+    let steps: [i64; 4] = [1i64, 2i64, 4i64, 8i64]
+    let gw: [f32; 3] = [0.25f32, 0.125f32, 0.0625f32]
+
+    for iter in 0u64..4u64 {
+        let step_sz = steps[iter]
+        let is_final = iter == 3u64
+        for y in 0i64..h {
+            for x in 0i64..w {
+                let i = (y * w + x).to_u64()
+                let cv = src_buf[i]
+                let c_ir = pe_math.Vec3.new(cv[0u64], cv[1u64], cv[2u64]).max(pe_math.Vec3.zero())
+                let c_var = pe_math.f32_max(0.0f32, pt_svgf_fin1(cv[3u64]))
+                let cid = std.f32.to_bits(next_moments[i][3u64])
+                if cid == 0u32 {
+                    dst_buf[i] = if is_final {
+                        [pe_math.f32_clamp(c_ir.x, 0.0f32, 65000.0f32), pe_math.f32_clamp(c_ir.y, 0.0f32, 65000.0f32), pe_math.f32_clamp(c_ir.z, 0.0f32, 65000.0f32), 1.0f32]
+                    } else {
+                        [c_ir.x, c_ir.y, c_ir.z, c_var]
+                    }
+                    continue
+                }
+                let cg = next_guide[i]
+                let cn = pt_svgf_safe_norm(cg[0u64], cg[1u64], cg[2u64])
+                let cz = pe_math.f32_max(pt_svgf_fin1(cg[3u64]), 1.0e-4f32)
+                let cl = pt_cpu_luma(c_ir)
+                let zr = pe_math.f32_max(pt_svgf_fin1(next_guide[idx_of(x + 1i64, y)][3u64]), 1.0e-4f32)
+                let zl = pe_math.f32_max(pt_svgf_fin1(next_guide[idx_of(x - 1i64, y)][3u64]), 1.0e-4f32)
+                let zd = pe_math.f32_max(pt_svgf_fin1(next_guide[idx_of(x, y + 1i64)][3u64]), 1.0e-4f32)
+                let zu = pe_math.f32_max(pt_svgf_fin1(next_guide[idx_of(x, y - 1i64)][3u64]), 1.0e-4f32)
+                let dzx = if std.f32.abs(zr - cz) < std.f32.abs(cz - zl) { zr - cz } else { cz - zl }
+                let dzy = if std.f32.abs(zd - cz) < std.f32.abs(cz - zu) { zd - cz } else { cz - zu }
+
+                // 3x3 Gaussian variance pre-filter
+                let sv_acc = 0.0f32; let sw_acc = 0.0f32
+                let vy = -1i64
+                while vy <= 1i64 {
+                    let vx = -1i64
+                    while vx <= 1i64 {
+                        let qx = x + vx; let qy = y + vy
+                        if qx >= 0i64 && qy >= 0i64 && qx < w && qy < h {
+                            let j = (qy * w + qx).to_u64()
+                            if std.f32.to_bits(next_moments[j][3u64]) == cid {
+                                let m_abs = (if vx < 0i64 { -vx } else { vx }) + (if vy < 0i64 { -vy } else { vy })
+                                let gwt = gw[m_abs.to_u64()]
+                                sv_acc += gwt * pe_math.f32_max(0.0f32, pt_svgf_fin1(src_buf[j][3u64]))
+                                sw_acc += gwt
+                            }
+                        }
+                        vx += 1i64
+                    }
+                    vy += 1i64
+                }
+                let fvar = sv_acc / pe_math.f32_max(sw_acc, 1.0e-6f32)
+                let phi_l = pe_math.f32_max(cfg.phi_luma * std.f32.sqrt(pe_math.f32_max(fvar, 0.0f32)), 1.0e-4f32)
+
+                let w0 = 0.25f32
+                let s_ir = c_ir.scale(w0)
+                let s_var = c_var * w0 * w0
+                let s_w = w0
+                let dy = -1i64
+                while dy <= 1i64 {
+                    let ky = if dy != 0i64 { 0.25f32 } else { 0.5f32 }
+                    let dx = -1i64
+                    while dx <= 1i64 {
+                        if !(dx == 0i64 && dy == 0i64) {
+                            let kx = if dx != 0i64 { 0.25f32 } else { 0.5f32 }
+                            let ox = dx * step_sz; let oy = dy * step_sz
+                            let qx = x + ox; let qy = y + oy
+                            if qx >= 0i64 && qy >= 0i64 && qx < w && qy < h {
+                                let j = (qy * w + qx).to_u64()
+                                if std.f32.to_bits(next_moments[j][3u64]) == cid {
+                                    let qg = next_guide[j]
+                                    let qn = pt_svgf_safe_norm(qg[0u64], qg[1u64], qg[2u64])
+                                    let ndot = cn.dot(qn)
+                                    if ndot >= 0.85f32 {
+                                        let wn = std.f32.pow(ndot, cfg.phi_normal)
+                                        let ox_f = ox.to_f32(); let oy_f = oy.to_f32()
+                                        let exp_z = cz + dzx * ox_f + dzy * oy_f
+                                        let sig_z = cfg.phi_depth * pe_math.f32_max(std.f32.abs(dzx * ox_f) + std.f32.abs(dzy * oy_f), 0.005f32 * cz) + 0.015f32 * pe_math.f32_max(cz, 0.1f32)
+                                        let wz = std.f32.exp(-std.f32.abs(qg[3u64] - exp_z) / pe_math.f32_max(sig_z, 1.0e-5f32))
+                                        let qv = src_buf[j]
+                                        let q_ir = pe_math.Vec3.new(qv[0u64], qv[1u64], qv[2u64]).max(pe_math.Vec3.zero())
+                                        let q_var = pe_math.f32_max(0.0f32, pt_svgf_fin1(qv[3u64]))
+                                        let wl = std.f32.exp(-std.f32.abs(cl - pt_cpu_luma(q_ir)) / phi_l)
+                                        let wt = kx * ky * wn * wz * wl
+                                        s_ir = s_ir.add(q_ir.scale(wt))
+                                        s_var += wt * wt * q_var
+                                        s_w += wt
+                                    }
+                                }
+                            }
+                        }
+                        dx += 1i64
+                    }
+                    dy += 1i64
+                }
+                let inv_w = 1.0f32 / pe_math.f32_max(s_w, 1.0e-6f32)
+                let o_ir = pt_svgf_fin3(s_ir.scale(inv_w))
+                let o_var = pe_math.f32_max(0.0f32, pt_svgf_fin1(s_var * inv_w * inv_w))
+                if is_final {
+                    let alb = pt_svgf_eff_albedo(frame, i, inv_n, false)
+                    let fin = pt_svgf_fin3(o_ir.mul(alb))
+                    dst_buf[i] = [pe_math.f32_clamp(fin.x, 0.0f32, 65000.0f32), pe_math.f32_clamp(fin.y, 0.0f32, 65000.0f32), pe_math.f32_clamp(fin.z, 0.0f32, 65000.0f32), 1.0f32]
+                } else {
+                    dst_buf[i] = [o_ir.x, o_ir.y, o_ir.z, o_var]
+                }
+            }
+        }
+        if !is_final {
+            let tmp = move src_buf
+            src_buf = move dst_buf
+            dst_buf = move tmp
+        }
+    }
+
+    st.hist_irrad = move next_irrad
+    st.hist_moments = move next_moments
+    st.hist_guide = move next_guide
+    st.frame_index = if reset { 1u32 } else { st.frame_index + 1u32 }
+    dst_buf
+}
+
+/// Computes linear RGB MSE between `img` and `reference` (optional tone-mapped `[0, 1]` via `c / (1 + c)` when `reinhard`).
+@deterministic
+pub fn pt_compute_mse(img: [[f32; 4]], reference: [[f32; 4]], reinhard: bool) -> f64 {
+    let n = std.num.min(img.len(), reference.len())
+    if n == 0u64 { return 0.0 }
+    let sum = 0.0
+    for i in 0u64..n {
+        for ch in 0u64..3u64 {
+            let a0 = pe_math.f32_max(img[i][ch], 0.0f32).to_f64()
+            let b0 = pe_math.f32_max(reference[i][ch], 0.0f32).to_f64()
+            let a = if reinhard { a0 / (1.0 + a0) } else { a0 }
+            let b = if reinhard { b0 / (1.0 + b0) } else { b0 }
+            let d = a - b
+            sum += d * d
+        }
+    }
+    sum / (n * 3u64).to_f64()
+}
+
+/// Computes PSNR (dB) between `img` and `reference` using Reinhard-compressed `[0, 1]` peak (`1.0`).
+@deterministic
+pub fn pt_compute_psnr(img: [[f32; 4]], reference: [[f32; 4]]) -> f64 {
+    let mse = pt_compute_mse(img, reference, true)
+    if mse <= 1.0e-12 { return 120.0 }
+    10.0 * (std.f64.ln(1.0 / mse) / std.f64.ln(10.0))
+}
+
+/// Computes frame-to-frame RMS luminance delta (temporal flicker metric) between two consecutive frames.
+@deterministic
+pub fn pt_compute_rms_delta(prev_img: [[f32; 4]], curr_img: [[f32; 4]]) -> f64 {
+    let n = std.num.min(prev_img.len(), curr_img.len())
+    if n == 0u64 { return 0.0 }
+    let sum = 0.0
+    for i in 0u64..n {
+        let lp = 0.2126 * prev_img[i][0u64].to_f64() + 0.7152 * prev_img[i][1u64].to_f64() + 0.0722 * prev_img[i][2u64].to_f64()
+        let lc = 0.2126 * curr_img[i][0u64].to_f64() + 0.7152 * curr_img[i][1u64].to_f64() + 0.0722 * curr_img[i][2u64].to_f64()
+        let tp = pe_math.f64_max(lp, 0.0) / (1.0 + pe_math.f64_max(lp, 0.0))
+        let tc = pe_math.f64_max(lc, 0.0) / (1.0 + pe_math.f64_max(lc, 0.0))
+        let d = tc - tp
+        sum += d * d
+    }
+    std.f64.sqrt(sum / n.to_f64())
 }
 
 // ---------------------------------------------------------------------------

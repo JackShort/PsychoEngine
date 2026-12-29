@@ -20,6 +20,7 @@ const PT_LAMPS_SHOW:u32=1u;
 const PT_GUIDES:u32=4u; // keep what the noise filter needs
 const PT_STILL:u32=2u; // take the frame's own jitter back out
 const PT_PARTS:u32=8u; // keep the light in three parts beside the sum
+const PT_TEMPORAL:u32=16u; // emit full-precision SVGF G-buffer & motion AOVs
 const PT_FAR=1e6;
 
 // Random numbers: Owen-scrambled Sobol pairs, a new scramble for every pixel
@@ -707,10 +708,24 @@ var<private> pt_seen_far:f32;
 // The light that smoke, fire and mist before that surface give the picture.
 // Below 0, all that the path finds.
 var<private> pt_seen_air:f32;
-fn pt_see(s:PathSurface,far:f32){
+// Rich primary-hit AOVs for spatiotemporal SVGF denoising (PT_TEMPORAL):
+// world hit position for prev_view_proj reprojection, packed mesh/material ID,
+// and whether a surface was hit (false = sky miss).
+var<private> pt_seen_pos:vec3f;
+var<private> pt_seen_id:u32;
+var<private> pt_seen_hit:bool;
+fn pt_surface_id(tri_idx:u32,q:PathPoint)->u32{
+    let row_word=pt_mesh[tri_idx*PT_TRIANGLE+27u];
+    let tag=u32(max(0.,q.v.data.x));
+    let h=pt_hash(row_word^pt_hash(tag^(q.v.props.z*0x9e3779b9u)^(q.field*0x85ebca6bu)));
+    return select(h,1u,h==0u||h==0xfffffffeu);
+}
+fn pt_see(s:PathSurface,far:f32,surf_id:u32){
     let reflectance=pt_reflectance(s.f0,s.e)*s.gloss;
     let below=s.diffuse*(1.-reflectance)*pt_under_coat(s);
-    pt_seen_albedo=clamp(below+s.back+reflectance,vec3f(0.),vec3f(1.));pt_seen_n=s.n;pt_seen_far=far;
+    pt_seen_albedo=clamp(below+s.back+reflectance,vec3f(0.),vec3f(1.));
+    pt_seen_n=s.n;pt_seen_far=far;
+    pt_seen_pos=s.p;pt_seen_id=surf_id;pt_seen_hit=true;
 }
 fn pt_nudge(p:vec3f)->f32{return max(1.2e-4,pt_most(abs(p))*2.4e-6);}
 // Ask for the light straight from the sun and one lamp at `s.p`.
@@ -876,14 +891,16 @@ fn pt_path(origin:vec3f,direction:vec3f,near:f32)->PathSample{
             weight*=through;
         }
         if mist.found&&!viewing{
-            if depth==0u&&(pt.places.y&PT_GUIDES)!=0u{
+            if depth==0u&&(pt.places.y&(PT_GUIDES|PT_TEMPORAL))!=0u{
                 pt_seen_air=-1.;
                 // The noise filter goes by what stands behind the mist: whether
                 // a path got there is chance, and would look like an edge.
                 let past=gone+sea.t-mist.t;
-                if sea.found{pt_see(pt_sea_surface(sea,o+d*sea.t,d),past);}
+                if sea.found{pt_see(pt_sea_surface(sea,o+d*sea.t,d),past,0xfffffffeu);}
                 else if hit.index!=0xffffffffu{
-                    pt_see(pt_surface(pt_point(pt_tris[hit.index],hit.t,hit.bary,d,cone.x+cone.y*hit.t,past),d,direct,inside),past);
+                    let tri_bg=pt_tris[hit.index];
+                    let q_bg=pt_point(tri_bg,hit.t,hit.bary,d,cone.x+cone.y*hit.t,past);
+                    pt_see(pt_surface(q_bg,d,direct,inside),past,pt_surface_id(bitcast<u32>(tri_bg.a.w),q_bg));
                 }
             }
             let p=o+d*mist.t;
@@ -905,19 +922,21 @@ fn pt_path(origin:vec3f,direction:vec3f,near:f32)->PathSample{
             direct=false;shows=false;bent=false;
             continue;
         }
-        var s:PathSurface;var ahead=vec3f(0.);
+        var s:PathSurface;var ahead=vec3f(0.);var surf_id=0xfffffffeu;
         if sea.found{
             s=pt_sea_surface(sea,o+d*sea.t,d);
         }else{
-            let q=pt_point(pt_tris[hit.index],hit.t,hit.bary,d,width,gone);
+            let tri_hit=pt_tris[hit.index];
+            let q=pt_point(tri_hit,hit.t,hit.bary,d,width,gone);
             s=pt_surface(q,d,direct,inside);
             if viewing{pt_viewed=pt_view(q);return out;}
             ahead=q.lift;
+            surf_id=pt_surface_id(bitcast<u32>(tri_hit.a.w),q);
         }
         add+=weight*s.glow;
         let reflectance=pt_reflectance(s.f0,s.e)*s.gloss;
         let below=s.diffuse*(1.-reflectance)*pt_under_coat(s);
-        if depth==0u{pt_see(s,gone);}
+        if depth==0u{pt_see(s,gone,surf_id);}
         if s.flesh{s.diffuse=vec3f(0.);}
         let last=depth>=most;
         if !s.inside&&!s.past{pt_direct(s,ahead,vec2f(width,cone.y),weight);}
@@ -1006,10 +1025,15 @@ fn path_trace(@builtin(global_invocation_id) gid:vec3u){
         ray=(meet-shift)*(length(ray)/length(meet));
     }
     pt_seen_albedo=vec3f(1.);pt_seen_n=vec3f(0.);pt_seen_far=6e4;pt_seen_air=0.;
+    pt_seen_pos=vec3f(0.);pt_seen_id=0u;pt_seen_hit=false;
     let path=pt_path(eye,normalize(ray),length(ray)*near_along(ray));
     let pixels=pt.size.x*pt.size.y;
+    let has_guides=(pt.places.y&PT_GUIDES)!=0u;
+    let has_temporal=(pt.places.y&PT_TEMPORAL)!=0u;
+    let svgf_base=select(1u,3u,has_guides);
+    let base_blocks=svgf_base+select(0u,3u,has_temporal);
     // Past the sum and what the noise filter keeps.
-    let parts=i+pixels*select(1u,3u,(pt.places.y&PT_GUIDES)!=0u);
+    let parts=i+pixels*base_blocks;
     if viewing{pt_sums[parts]=pt_viewed;return;}
     let found=max(vec3f(0.),pt_finite(path.found));
     var indirect=max(vec3f(0.),pt_finite(path.indirect));
@@ -1029,15 +1053,46 @@ fn path_trace(@builtin(global_invocation_id) gid:vec3u){
     var sum=pt_sums[i];
     if pt.sample.x==pt.places.z{sum=vec4f(0.);}
     pt_sums[i]=sum+vec4f(color,sq(luma(color)));
-    if (pt.places.y&PT_GUIDES)==0u{return;}
-    // Then the odd samples alone, and running means of what is seen.
+    if !has_guides&&!has_temporal{return;}
     let turn=pt.sample.x-pt.places.z;
-    var half=pt_sums[i+pixels];var means=bitcast<vec4u>(pt_sums[i+2u*pixels]);
-    if turn==0u{half=vec4f(0.);means=vec4u(0u);}
-    if (turn&1u)!=0u{half+=vec4f(color,0.);}
     let share=1./f32(turn+1u);
-    let a=mix(vec4f(unpack2x16float(means.x),unpack2x16float(means.y)),vec4f(pt_seen_albedo,log2(1.+min(pt_seen_far,6e4))),share);
-    let b=mix(vec4f(unpack2x16float(means.z),unpack2x16float(means.w)),vec4f(pt_seen_n,min(select(pt_seen_air,luma(color),pt_seen_air<0.),6e4)),share);
-    pt_sums[i+pixels]=half;
-    pt_sums[i+2u*pixels]=bitcast<vec4f>(vec4u(pack2x16float(a.xy),pack2x16float(a.zw),pack2x16float(b.xy),pack2x16float(b.zw)));
+    let air_val=min(select(pt_seen_air,luma(color),pt_seen_air<0.),6e4);
+    if has_guides{
+        // Then the odd samples alone, and running means of what is seen.
+        var half=pt_sums[i+pixels];var means=bitcast<vec4u>(pt_sums[i+2u*pixels]);
+        if turn==0u{half=vec4f(0.);means=vec4u(0u);}
+        if (turn&1u)!=0u{half+=vec4f(color,0.);}
+        let a=mix(vec4f(unpack2x16float(means.x),unpack2x16float(means.y)),vec4f(pt_seen_albedo,log2(1.+min(pt_seen_far,6e4))),share);
+        let b=mix(vec4f(unpack2x16float(means.z),unpack2x16float(means.w)),vec4f(pt_seen_n,air_val),share);
+        pt_sums[i+pixels]=half;
+        pt_sums[i+2u*pixels]=bitcast<vec4f>(vec4u(pack2x16float(a.xy),pack2x16float(a.zw),pack2x16float(b.xy),pack2x16float(b.zw)));
+    }
+    if has_temporal{
+        // Rich full-precision auxiliary G-Buffer AOVs for spatiotemporal SVGF denoising:
+        //   +0: albedo_aov = vec4f(demod_albedo.rgb, air_luma)
+        //   +1: guide_aov  = vec4f(world_normal.xyz, linear_depth)
+        //   +2: motion_aov = vec4f(motion_uv.xy, bitcast<f32>(mesh_mat_id), expected_prev_depth)
+        let aov_albedo=i+pixels*svgf_base;
+        let aov_guide=aov_albedo+pixels;
+        let aov_motion=aov_guide+pixels;
+        let prev_alb=select(pt_sums[aov_albedo],vec4f(0.),turn==0u);
+        pt_sums[aov_albedo]=mix(prev_alb,vec4f(pt_seen_albedo,air_val),share);
+        if turn==0u{
+            let jitter_curr=select(vec2f(0.),f.lens.yz*vec2f(.5,-.5),still);
+            let jitter_prev=select(vec2f(0.),f.aux.zw*vec2f(.5,-.5),still);
+            let ray_dir=normalize(ray);
+            let p_curr=select(f.eye.xyz+ray_dir*1000.,pt_seen_pos,pt_seen_hit);
+            let p_prev=select(f.prev_eye.xyz+ray_dir*1000.,pt_seen_pos,pt_seen_hit);
+            let clip_curr=f.clip*vec4f(p_curr,1.);
+            let clip_prev=f.previous*vec4f(p_prev,1.);
+            let uv_curr=uv_for(clip_curr)-jitter_curr;
+            let uv_prev=uv_for(clip_prev)-jitter_prev;
+            let valid_proj=clip_curr.w>1e-5&&clip_prev.w>1e-5;
+            let motion=select(vec2f(2.,2.),uv_curr-uv_prev,valid_proj);
+            let lin_z=select(PT_FAR,max(clip_curr.w,1e-4),pt_seen_hit);
+            let prev_z=select(-1.,max(clip_prev.w,1e-4),pt_seen_hit&&valid_proj);
+            pt_sums[aov_guide]=vec4f(pt_seen_n,lin_z);
+            pt_sums[aov_motion]=vec4f(motion,bitcast<f32>(pt_seen_id),prev_z);
+        }
+    }
 }

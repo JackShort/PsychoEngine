@@ -1,0 +1,410 @@
+/// Spatiotemporal SVGF / A-SVGF Path-Tracer Denoiser tests (`path_trace.wgsl`,
+/// `path_clean.wgsl`, `gpu_path_tracer.blood`, `path_tracer.blood`, `path_tracer_cpu.blood`).
+///
+/// Verifies:
+/// 1. Real WGSL linking, 64B `PathSvgfUniformGpu` layout, JSON options & block counts
+/// 2. PSNR / MSE improvement at 2 SPP (raw 2-SPP vs single-frame NLM vs 8-frame SVGF vs 256-SPP GT)
+///    and razor-sharp albedo edge preservation via demodulated irradiance filtering
+/// 3. Zero disocclusion ghosting on moving occluder & orbiting camera (`history_len` resets to 1, 0 NaN/Inf)
+/// 4. Frame-to-frame temporal flicker reduction vs spatial-only NLM across animated frames
+/// 5. Dynamic lighting convergence without ghosting via variance-aware YCoCg 3x3 clamping
+/// 6. Interactive `GpuPathTracer` ping-pong buffer swap, camera `prev_view_proj` chaining,
+///    and automatic temporal reset on scene/resolution change.
+namespace pe_render
+
+priv fn svgf_test_is_finite_img(img: [[f32; 4]]) -> bool {
+    for i in 0u64..img.len() {
+        for c in 0u64..4u64 {
+            if !std.f32.is_finite(img[i][c]) { return false }
+        }
+    }
+    true
+}
+
+/// Builds a Cornell-like diffuse + metallic scene with a high-contrast checkerboard decal wall
+/// and an optional movable foreground occluder box (`occluder_x`).
+priv fn svgf_test_build_scene(occluder_x: Option<f32>, lamp_watts: f32) -> PtCpuScene {
+    let sc = PtCpuScene.new()
+    let m_gray = sc.add_material(PtCpuMaterial.matte([0.75f32, 0.75f32, 0.75f32], [0.0f32, 0.0f32, 0.0f32]))
+    let m_red = sc.add_material(PtCpuMaterial.matte([0.82f32, 0.18f32, 0.14f32], [0.0f32, 0.0f32, 0.0f32]))
+    let m_green = sc.add_material(PtCpuMaterial.matte([0.16f32, 0.76f32, 0.24f32], [0.0f32, 0.0f32, 0.0f32]))
+    let m_gold = sc.add_material(PtCpuMaterial.metal([0.92f32, 0.76f32, 0.35f32], 0.35f32, true))
+    let m_occ = sc.add_material(PtCpuMaterial.matte([0.15f32, 0.30f32, 0.85f32], [0.0f32, 0.0f32, 0.0f32]))
+
+    // Floor, ceiling, back wall, red left wall, green right wall
+    sc.add_box(pe_math.Vec3.new(0.0f32, -0.1f32, 0.0f32), pe_math.Vec3.new(3.2f32, 0.1f32, 3.2f32), m_gray, 10u32)
+    sc.add_box(pe_math.Vec3.new(0.0f32, 3.1f32, 0.0f32), pe_math.Vec3.new(3.2f32, 0.1f32, 3.2f32), m_gray, 11u32)
+    sc.add_box(pe_math.Vec3.new(0.0f32, 1.5f32, -2.5f32), pe_math.Vec3.new(3.2f32, 1.6f32, 0.1f32), m_gray, 12u32)
+    sc.add_box(pe_math.Vec3.new(-2.6f32, 1.5f32, 0.0f32), pe_math.Vec3.new(0.1f32, 1.6f32, 3.2f32), m_red, 13u32)
+    sc.add_box(pe_math.Vec3.new(2.6f32, 1.5f32, 0.0f32), pe_math.Vec3.new(0.1f32, 1.6f32, 3.2f32), m_green, 14u32)
+    // Glossy box on right side for indirect specular/diffuse bounce
+    sc.add_box(pe_math.Vec3.new(1.05f32, 0.6f32, -1.0f32), pe_math.Vec3.new(0.55f32, 0.6f32, 0.55f32), m_gold, 15u32)
+
+    // Sharp checkerboard albedo decals on back wall (`object_id = 12`) to prove demodulation sharpness!
+    for cy in 0u32..3u32 {
+        for cx in 0u32..4u32 {
+            let dark = ((cx + cy) & 1u32) == 0u32
+            let col: [f32; 3] = if dark { [0.12f32, 0.12f32, 0.14f32] } else { [0.90f32, 0.88f32, 0.84f32] }
+            let wx = -1.5f32 + cx.to_f32() * 1.0f32
+            let wy = 0.5f32 + cy.to_f32() * 0.9f32
+            sc.decals.push(PtCpuDecal.aligned(
+                pe_math.Vec3.new(wx, wy, -2.4f32),
+                pe_math.Vec3.new(0.95f32, 0.85f32, 0.4f32),
+                col, 12u32, false,
+            ))
+        }
+    }
+
+    if occluder_x is .Some(ox) {
+        sc.add_box(pe_math.Vec3.new(ox, 1.15f32, 0.15f32), pe_math.Vec3.new(0.55f32, 0.75f32, 0.25f32), m_occ, 20u32)
+    }
+
+    // Two ceiling lamps so random lamp selection introduces authentic low-SPP Monte Carlo noise!
+    sc.lamps.push(PtCpuLamp { pos: pe_math.Vec3.new(-0.9f32, 2.75f32, -0.4f32), color: pe_math.Vec3.new(1.0f32, 0.92f32, 0.80f32), watts: lamp_watts, radius: 14.0f32 })
+    sc.lamps.push(PtCpuLamp { pos: pe_math.Vec3.new(0.9f32, 2.75f32, -0.8f32), color: pe_math.Vec3.new(0.80f32, 0.92f32, 1.0f32), watts: lamp_watts * 0.85f32, radius: 14.0f32 })
+    sc.build(false)
+    sc
+}
+
+test "path_svgf: shaders link cleanly, 64B uniform layout, options and block counts" {
+    assert std.mem.size_of<PathSvgfUniformGpu>() == 64u64
+    assert std.mem.size_of<PathCleanUniformGpu>() == 32u64
+
+    let clean_src = path_clean_source()
+    assert std.text.contains(clean_src, "fn clean_ready(")
+    assert std.text.contains(clean_src, "fn clean_picture(")
+    assert std.text.contains(clean_src, "fn pt_temporal_accumulate(")
+    assert std.text.contains(clean_src, "fn pt_filter_moments(")
+    assert std.text.contains(clean_src, "fn pt_atrous_wavelet(")
+
+    let fwd = match path_forward_source(false, false, false, Signals {}, .None) {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    let no_vols: [(str, str); 0] = []
+    let (trace_src, _) = match path_trace_source(fwd.clone(), false, .None, no_vols) {
+        .Ok(pair) => pair
+        .Err(_) => { assert false; return }
+    }
+    assert std.text.contains(trace_src, "const PT_TEMPORAL:u32=16u;")
+    assert std.text.contains(trace_src, "fn pt_surface_id(")
+    assert std.text.contains(trace_src, "pt_sums[aov_motion]=")
+
+    // Options validation: legacy NLM still requires >= 8 samples, temporal SVGF allows 1..4 SPP!
+    assert PathTraceRequest.from_json("{\"samples\":2,\"denoise\":true}") is .Err(_)
+    let sv1 = PathTraceRequest.from_json("{\"samples\":1,\"temporalDenoise\":true}")
+    assert sv1 is .Ok(r1) && r1.core.temporal_denoise && !r1.core.denoise && r1.blocks() == 4u64
+    let sv2 = PathTraceRequest.from_json("{\"samples\":2,\"denoise\":true,\"temporalDenoise\":true,\"passes\":[\"direct\"]}")
+    assert sv2 is .Ok(r2) && r2.core.temporal_denoise && r2.core.denoise && r2.blocks() == 9u64
+
+    // All SVGF compute pipelines open cleanly via `PathTracerKernels.create`
+    let dev = pe_gpu_abi.GpuDevice.new(64u32, 64u32, 1u64)
+    let kernels = match PathTracerKernels.create(mut dev, "svgf-test", fwd, false, .None, no_vols) {
+        .Ok(k) => k
+        .Err(why) => { std.test.assert_eq_str("svgf_kernels_err", why, ""); return }
+    }
+    let _ = kernels.svgf_temporal.id
+    let _ = kernels.svgf_moments.id
+    let _ = kernels.svgf_atrous.id
+}
+
+test "path_svgf: 2-SPP 8-frame temporal SVGF beats noisy 2-SPP and single-frame NLM in PSNR and preserves sharp albedo edges" {
+    let sc = svgf_test_build_scene(.None, 160.0f32)
+    let w = 40u32; let h = 28u32
+    let cam = PtCpuCamera {
+        eye: pe_math.Vec3.new(0.0f32, 1.45f32, 2.75f32)
+        target: pe_math.Vec3.new(0.0f32, 1.35f32, -2.5f32)
+        up: pe_math.Vec3.unit_y()
+        fov_deg: 58.0f32
+        width: w, height: h
+    }
+    let vp = pt_cpu_camera_view_proj(cam)
+
+    // High-SPP reference ground truth (128 SPP)
+    let gt = pt_cpu_trace_frame_temporal(sc, cam, vp, vp, cam.eye, 128u32, 4u32, 99u32, 0u32, .None)
+
+    // Single noisy 2-SPP frame & legacy single-frame NLM at 2 SPP
+    let f0 = pt_cpu_trace_frame_temporal(sc, cam, vp, vp, cam.eye, 2u32, 4u32, 7u32, 0u32, .None)
+    let nlm_out = pt_cpu_denoise(f0)
+
+    // 8 frames of 2-SPP temporal SVGF (advancing Owen-scrambled Sobol offset `frame * 2`)
+    let st = PtCpuSvgfState.new(w, h)
+    let cfg = PathSvgfConfig.default()
+    let svgf_out = pt_cpu_svgf_step(mut st, f0, cfg, true)
+    for fi in 1u32..8u32 {
+        let fr = pt_cpu_trace_frame_temporal(sc, cam, vp, vp, cam.eye, 2u32, 4u32, 7u32, fi * 2u32, .None)
+        svgf_out = pt_cpu_svgf_step(mut st, fr, cfg, false)
+    }
+
+    assert svgf_test_is_finite_img(svgf_out.view_of())
+    let psnr_raw = pt_compute_psnr(f0.color.view_of(), gt.color.view_of())
+    let psnr_nlm = pt_compute_psnr(nlm_out.view_of(), gt.color.view_of())
+    let psnr_svgf = pt_compute_psnr(svgf_out.view_of(), gt.color.view_of())
+    let mse_raw = pt_compute_mse(f0.color.view_of(), gt.color.view_of(), true)
+    let mse_nlm = pt_compute_mse(nlm_out.view_of(), gt.color.view_of(), true)
+    let mse_svgf = pt_compute_mse(svgf_out.view_of(), gt.color.view_of(), true)
+
+    // Temporal SVGF must significantly outperform both raw 2-SPP and single-frame NLM!
+    assert psnr_svgf > psnr_raw + 5.0
+    assert psnr_svgf > psnr_nlm + 1.5
+    assert mse_svgf < mse_raw * 0.30
+    assert mse_svgf < mse_nlm * 0.72
+
+    // Verify sharp checkerboard albedo edges on back wall survive demodulated filtering:
+    // compare interior dark vs bright checkerboard tiles along row `h / 2` (avoiding 1px AA straddle).
+    let mid_y = (h / 2u32).to_u64()
+    let max_edge_gt = 0.0f32
+    let max_edge_svgf = 0.0f32
+    for x in 4u64..(w.to_u64() - 6u64) {
+        let a_gt = gt.color[mid_y * w.to_u64() + x][1u64]
+        let b_gt = gt.color[mid_y * w.to_u64() + x + 2u64][1u64]
+        let dg = std.f32.abs(a_gt - b_gt)
+        if dg > max_edge_gt {
+            max_edge_gt = dg
+            let a_sv = svgf_out[mid_y * w.to_u64() + x][1u64]
+            let b_sv = svgf_out[mid_y * w.to_u64() + x + 2u64][1u64]
+            max_edge_svgf = std.f32.abs(a_sv - b_sv)
+        }
+    }
+    assert max_edge_gt > 0.15f32
+    assert max_edge_svgf > max_edge_gt * 0.80f32
+}
+
+test "path_svgf: moving occluder and rotating camera cleanly reject disocclusions with zero ghosting or NaN" {
+    let w = 36u32; let h = 24u32
+    let cam = PtCpuCamera {
+        eye: pe_math.Vec3.new(0.0f32, 1.35f32, 2.8f32)
+        target: pe_math.Vec3.new(0.0f32, 1.25f32, -2.5f32)
+        up: pe_math.Vec3.unit_y()
+        fov_deg: 56.0f32
+        width: w, height: h
+    }
+    let vp = pt_cpu_camera_view_proj(cam)
+    let cfg = PathSvgfConfig.default()
+
+    // Part A: Moving occluder — converge 6 frames with occluder at x = -0.35, then move it to x = +1.35!
+    let sc_before = svgf_test_build_scene(.Some(-0.35f32), 160.0f32)
+    let sc_after = svgf_test_build_scene(.Some(1.35f32), 160.0f32)
+    let st = PtCpuSvgfState.new(w, h)
+    let prev_ids = Vec.filled<u32>(w.to_u64() * h.to_u64(), 0u32)
+    for fi in 0u32..6u32 {
+        let fr = pt_cpu_trace_frame_temporal(sc_before, cam, vp, vp, cam.eye, 2u32, 3u32, 17u32, fi * 2u32, .None)
+        if fi == 5u32 {
+            for p in 0u64..fr.motion_aov.len() { prev_ids[p] = std.f32.to_bits(fr.motion_aov[p][2u64]) }
+        }
+        let out = pt_cpu_svgf_step(mut st, fr, cfg, fi == 0u32)
+        assert svgf_test_is_finite_img(out.view_of())
+    }
+
+    // Frame 6: occluder moved away -> previously occluded pixels now see back wall!
+    let fr_moved = pt_cpu_trace_frame_temporal(sc_after, cam, vp, vp, cam.eye, 2u32, 3u32, 17u32, 12u32, .None)
+    let out_moved = pt_cpu_svgf_step(mut st, fr_moved, cfg, false)
+    assert svgf_test_is_finite_img(out_moved.view_of())
+
+    let disoccluded_cnt = 0u64
+    let disoccluded_reset_cnt = 0u64
+    let static_converged_cnt = 0u64
+    for p in 0u64..fr_moved.motion_aov.len() {
+        let cid = std.f32.to_bits(fr_moved.motion_aov[p][2u64])
+        let hl = st.hist_moments[p][2u64]
+        if cid != prev_ids[p] && cid != 0u32 && prev_ids[p] != 0u32 {
+            disoccluded_cnt += 1u64
+            if std.f32.abs(hl - 1.0f32) < 1.0e-4f32 { disoccluded_reset_cnt += 1u64 }
+        } else if cid == prev_ids[p] && cid != 0u32 {
+            if hl >= 6.0f32 { static_converged_cnt += 1u64 }
+        }
+    }
+    assert disoccluded_cnt >= 30u64
+    // 100% of disoccluded pixels must reset history_len cleanly to 1.0!
+    assert disoccluded_reset_cnt == disoccluded_cnt
+    // Unaffected static pixels keep full accumulated history!
+    assert static_converged_cnt >= 100u64
+
+    // Part B: Rotating camera (yaw right by 0.10 rad/frame) with newly visible pixels entering right border
+    let sc_rot = svgf_test_build_scene(.Some(-0.4f32), 160.0f32)
+    let st_rot = PtCpuSvgfState.new(w, h)
+    let prev_vp = vp
+    let prev_eye = cam.eye
+    for fi in 0u32..6u32 {
+        let ang = fi.to_f32() * 0.10f32
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let eye_r = pe_math.Vec3.new(0.0f32, 1.35f32, 2.5f32)
+        let c_rot = PtCpuCamera {
+            eye: eye_r
+            target: eye_r.add(pe_math.Vec3.new(sa * 4.0f32, -0.1f32, -ca * 4.0f32))
+            up: pe_math.Vec3.unit_y()
+            fov_deg: 56.0f32
+            width: w, height: h
+        }
+        let curr_vp = pt_cpu_camera_view_proj(c_rot)
+        let p_vp = if fi == 0u32 { curr_vp } else { prev_vp }
+        let p_eye = if fi == 0u32 { c_rot.eye } else { prev_eye }
+        let fr = pt_cpu_trace_frame_temporal(sc_rot, c_rot, curr_vp, p_vp, p_eye, 2u32, 3u32, 23u32, fi * 2u32, .None)
+        let out = pt_cpu_svgf_step(mut st_rot, fr, cfg, fi == 0u32)
+        assert svgf_test_is_finite_img(out.view_of())
+        prev_vp = curr_vp
+        prev_eye = c_rot.eye
+    }
+    // Check that newly exposed right-border pixels reset to 1 while interior tracked pixels accumulated history!
+    let border_resets = 0u64
+    let interior_tracked = 0u64
+    for y in 0u64..h.to_u64() {
+        for x in 0u64..w.to_u64() {
+            let hl = st_rot.hist_moments[y * w.to_u64() + x][2u64]
+            if x >= w.to_u64() - 2u64 {
+                if std.f32.abs(hl - 1.0f32) < 1.0e-4f32 { border_resets += 1u64 }
+            } else if x > 4u64 && x < w.to_u64() - 8u64 && y > 3u64 && y < h.to_u64() - 3u64 {
+                if hl >= 3.5f32 { interior_tracked += 1u64 }
+            }
+        }
+    }
+    assert border_resets >= 20u64
+    assert interior_tracked >= 60u64
+}
+
+test "path_svgf: temporal stability reduces frame-to-frame flicker sharply vs spatial NLM and dynamic lights converge fast" {
+    let sc = svgf_test_build_scene(.None, 180.0f32)
+    let w = 32u32; let h = 24u32
+    let cfg = PathSvgfConfig.default()
+    let st = PtCpuSvgfState.new(w, h)
+
+    // Smooth subtle animated camera pan (8 frames at 2 SPP): measure consecutive RMS flicker on frames 4..7
+    let prev_nlm = Vec.new<[f32; 4]>()
+    let prev_svgf = Vec.new<[f32; 4]>()
+    let prev_vp = pe_math.Mat4.identity()
+    let prev_eye = pe_math.Vec3.zero()
+    let sum_flicker_nlm: f64 = 0.0
+    let sum_flicker_svgf: f64 = 0.0
+    let count_f: f64 = 0.0
+
+    for fi in 0u32..8u32 {
+        let pan = fi.to_f32() * 0.015f32
+        let cam = PtCpuCamera {
+            eye: pe_math.Vec3.new(pan, 1.4f32, 2.75f32)
+            target: pe_math.Vec3.new(pan * 0.3f32, 1.3f32, -2.5f32)
+            up: pe_math.Vec3.unit_y()
+            fov_deg: 56.0f32
+            width: w, height: h
+        }
+        let curr_vp = pt_cpu_camera_view_proj(cam)
+        let p_vp = if fi == 0u32 { curr_vp } else { prev_vp }
+        let p_eye = if fi == 0u32 { cam.eye } else { prev_eye }
+        let fr = pt_cpu_trace_frame_temporal(sc, cam, curr_vp, p_vp, p_eye, 2u32, 4u32, 31u32 + fi * 97u32, fi * 2u32, .None)
+        let cur_nlm = pt_cpu_denoise(fr)
+        let cur_svgf = pt_cpu_svgf_step(mut st, fr, cfg, fi == 0u32)
+        assert svgf_test_is_finite_img(cur_svgf.view_of())
+        if fi >= 4u32 {
+            sum_flicker_nlm += pt_compute_rms_delta(prev_nlm.view_of(), cur_nlm.view_of())
+            sum_flicker_svgf += pt_compute_rms_delta(prev_svgf.view_of(), cur_svgf.view_of())
+            count_f += 1.0
+        }
+        prev_nlm = move cur_nlm
+        prev_svgf = move cur_svgf
+        prev_vp = curr_vp
+        prev_eye = cam.eye
+    }
+    let avg_nlm = sum_flicker_nlm / count_f
+    let avg_svgf = sum_flicker_svgf / count_f
+    // Temporal SVGF must substantially reduce frame-to-frame flicker vs spatial-only NLM!
+    assert avg_svgf < avg_nlm * 0.65
+
+    // Dynamic lighting drop test (YCoCg 3x3 clamp prevents ghosting when lamp dims 10x!)
+    let sc_bright = svgf_test_build_scene(.None, 240.0f32)
+    let sc_dim = svgf_test_build_scene(.None, 24.0f32)
+    let cam_dyn = PtCpuCamera {
+        eye: pe_math.Vec3.new(0.0f32, 1.4f32, 2.75f32)
+        target: pe_math.Vec3.new(0.0f32, 1.3f32, -2.5f32)
+        up: pe_math.Vec3.unit_y()
+        fov_deg: 56.0f32
+        width: 24u32, height: 18u32
+    }
+    let vp_d = pt_cpu_camera_view_proj(cam_dyn)
+    let st_d = PtCpuSvgfState.new(24u32, 18u32)
+    let bright_mean = 0.0f32
+    for fi in 0u32..8u32 {
+        let fr = pt_cpu_trace_frame_temporal(sc_bright, cam_dyn, vp_d, vp_d, cam_dyn.eye, 2u32, 3u32, 5u32, fi * 2u32, .None)
+        let out = pt_cpu_svgf_step(mut st_d, fr, cfg, fi == 0u32)
+        if fi == 7u32 {
+            let s = 0.0f32
+            for p in 0u64..out.len() { s += out[p][1u64] }
+            bright_mean = s / out.len().to_f32()
+        }
+    }
+    // Now drop light 10x for 2 frames: YCoCg clamping should adapt mean brightness down by > 60%!
+    let dim_out = Vec.new<[f32; 4]>()
+    for fi in 8u32..10u32 {
+        let fr = pt_cpu_trace_frame_temporal(sc_dim, cam_dyn, vp_d, vp_d, cam_dyn.eye, 2u32, 3u32, 5u32, fi * 2u32, .None)
+        dim_out = pt_cpu_svgf_step(mut st_d, fr, cfg, false)
+    }
+    let dim_s = 0.0f32
+    for p in 0u64..dim_out.len() { dim_s += dim_out[p][1u64] }
+    let dim_mean = dim_s / dim_out.len().to_f32()
+    assert bright_mean > 0.3f32
+    assert dim_mean < bright_mean * 0.40f32
+}
+
+test "path_svgf: GpuPathTracer ping-pong history, prev_view_proj chaining, and auto-reset on scene or resolution change" {
+    let lens0 = Lens { eye: pe_math.Vec3.new(0.0f32, 2.0f32, 5.0f32), target: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), near: 0.1f32, far: 200.0f32, width: 64u32, height: 32u32 }
+    let lens1 = Lens { eye: pe_math.Vec3.new(0.5f32, 2.0f32, 4.9f32), target: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), near: 0.1f32, far: 200.0f32, width: 64u32, height: 32u32 }
+    let lens2 = Lens { eye: pe_math.Vec3.new(0.5f32, 2.0f32, 4.9f32), target: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), near: 0.1f32, far: 200.0f32, width: 96u32, height: 48u32 }
+    let (none, gray) = (pe_math.Vec4.zero(), pe_math.vec4(0.3f32, 0.3f32, 0.3f32, 0.0f32))
+    let pic = Picture {
+        lens: lens0, scenery: art.Geometry.new(), models: Models.none(), absent: 0u32
+        sky: SkyLight {
+            sun: pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 3.0f32), direct: gray, solar: pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 1.0f32), lunar: none, aerial: none, ambient_gain: 1.0f32
+            ambient: pe_math.Vec3.one(), diffuse: [none; 9], table: Vec.filled<u8>(256u64, 0u8), table_size: [8u32, 4u32]
+        }
+        now: Conditions { exposure: 1.0f32, display: world.Grade.default().compile().params, weather: none, fog: 0.0f32, land: gray, trail: gray, lake: gray }
+    }
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let painter = match Painter.open(mut k, pic, PainterOptions {}) {
+        .Ok(p) => p
+        .Err(why) => { std.test.assert_eq_str("painter", why, ""); return }
+    }
+    let no_vols: [(str, str); 0] = []
+    let kernels = match GpuPathTraceKernels.create(painter, mut k, .None, .None, no_vols, Models.none(), false) {
+        .Ok(kn) => kn
+        .Err(why) => { std.test.assert_eq_str("gpu_kernels", why, ""); return }
+    }
+    let sums64 = k.buffer(.Rest, "svgf_test_sums64", 64u64 * 32u64 * 16u64 * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let sums96 = k.buffer(.Rest, "svgf_test_sums96", 96u64 * 48u64 * 16u64 * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+
+    let gpt = GpuPathTracer.default_interactive()
+    let fb = FrameBlock.new()
+
+    // Frame 0: initial camera sets reset=true and `previous == clip`
+    assert gpt.apply_camera_lens(mut fb, lens0, 1u64)
+    let clip0 = lens0.sight().clip
+    assert fb.row_at(OFF_FRAME_CLIP) == clip0.x_axis && fb.row_at(OFF_FRAME_CLIP + 48u64) == clip0.w_axis
+    assert fb.row_at(OFF_FRAME_PREVIOUS) == clip0.x_axis && fb.row_at(OFF_FRAME_PREVIOUS + 48u64) == clip0.w_axis
+    assert gpt.encode_svgf_frame(mut k, kernels, sums64, 1u32, 2u32, 64u32, 32u32, 1u64, false) is .Ok(())
+    assert gpt.frame_counter == 1u32
+    let slot_after_0 = match gpt.svgf { .Some(st) => st.ping_slot, .None => 99u32 }
+    assert slot_after_0 == 1u32
+
+    // Frame 1: camera orbits smoothly -> reset=false, `previous == clip0`, `clip == clip1`, ping_slot flips to 0!
+    assert !gpt.apply_camera_lens(mut fb, lens1, 1u64)
+    let clip1 = lens1.sight().clip
+    assert fb.row_at(OFF_FRAME_CLIP) == clip1.x_axis && fb.row_at(OFF_FRAME_CLIP + 48u64) == clip1.w_axis
+    assert fb.row_at(OFF_FRAME_PREVIOUS) == clip0.x_axis && fb.row_at(OFF_FRAME_PREVIOUS + 48u64) == clip0.w_axis
+    assert gpt.encode_svgf_frame(mut k, kernels, sums64, 1u32, 2u32, 64u32, 32u32, 1u64, false) is .Ok(())
+    assert gpt.frame_counter == 2u32
+    let slot_after_1 = match gpt.svgf { .Some(st) => st.ping_slot, .None => 99u32 }
+    assert slot_after_1 == 0u32
+
+    // Scene epoch change -> automatic reset!
+    assert gpt.apply_camera_lens(mut fb, lens1, 2u64)
+    assert gpt.encode_svgf_frame(mut k, kernels, sums64, 1u32, 2u32, 64u32, 32u32, 2u64, false) is .Ok(())
+    assert gpt.frame_counter == 1u32
+
+    // Resolution change (64x32 -> 96x48) -> automatic reallocation + reset!
+    assert gpt.apply_camera_lens(mut fb, lens2, 2u64)
+    assert gpt.encode_svgf_frame(mut k, kernels, sums96, 1u32, 2u32, 96u32, 48u32, 2u64, false) is .Ok(())
+    assert gpt.frame_counter == 1u32 && gpt.width == 96u32 && gpt.height == 48u32
+
+    // Clean readback encoding & resource release
+    assert gpt.encode_readback_out(mut k) is .Ok(sz_o) && sz_o == 96u64 * 48u64 * 16u64
+    assert gpt.encode_readback_history(mut k) is .Ok(sz_h) && sz_h == 96u64 * 48u64 * 16u64 * 3u64
+    gpt.release(mut k)
+    assert gpt.svgf is .None
+}

@@ -15,6 +15,8 @@ pub const GPU_PT_NOISE_READBACK: u32   = 4101u32
 pub const GPU_PT_SUMS_READBACK: u32    = 4102u32
 pub const GPU_PT_PASS_READBACK: u32    = 4103u32
 pub const GPU_PT_BAKE_READBACK: u32    = 4104u32
+pub const GPU_PT_SVGF_OUT_READBACK: u32  = 4105u32
+pub const GPU_PT_SVGF_HIST_READBACK: u32 = 4106u32
 
 // ---------------------------------------------------------------------------
 // Octahedral, IEEE-754 F16, and PathMesh Packing Helpers (`path_capture.wgsl` 1:1)
@@ -174,6 +176,27 @@ pub fn gpu_pt_make_clean_uniform(width: u32, height: u32, first_row: u32, rows: 
     PathCleanUniformGpu {
         size: u32x4(width, height, first_row, rows)
         count: f32x4(first.to_f32(), second.to_f32(), s.to_f32(), 0.0f32)
+    }
+}
+
+/// Builds exact 64-byte `PathSvgfUniformGpu` matching `path_clean.wgsl::SvgfParams`.
+@deterministic
+pub fn gpu_pt_make_svgf_uniform(
+    width: u32,
+    height: u32,
+    aov_base_block: u32,
+    flags: u32,
+    samples: u32,
+    step_size: u32,
+    frame_index: u32,
+    cfg: PathSvgfConfig,
+) -> PathSvgfUniformGpu {
+    let eff_flags = flags | (if cfg.firefly_clamp { SVGF_FLAG_FIREFLY_CLAMP } else { 0u32 })
+    PathSvgfUniformGpu {
+        size: u32x4(width, height, aov_base_block, eff_flags)
+        step: u32x4(std.num.max(samples, 1u32), std.num.max(step_size, 1u32), frame_index, std.num.max(cfg.history_cap, 1u32))
+        weights: f32x4(cfg.min_alpha, cfg.moments_alpha, cfg.phi_luma, cfg.phi_normal)
+        thresholds: f32x4(cfg.phi_depth, cfg.normal_dot_min, cfg.depth_rel_max, cfg.clamp_sigma)
     }
 }
 
@@ -462,6 +485,9 @@ pub struct GpuPathTraceKernels {
     pub resolve: pe_gpu_abi.RenderPipeline
     pub clean_ready: pe_gpu_abi.ComputePipeline
     pub clean_picture: pe_gpu_abi.ComputePipeline
+    pub svgf_temporal: pe_gpu_abi.ComputePipeline
+    pub svgf_moments: pe_gpu_abi.ComputePipeline
+    pub svgf_atrous: pe_gpu_abi.ComputePipeline
     pub table: Vec<[f32; 2]>
 }
 
@@ -507,6 +533,9 @@ pub fn GpuPathTraceKernels.create(
     let noise = k.dev.create_compute_pipeline(0u32, show_sm, "path_noise", false) catch { e => return .Err("path_noise: ${e}") }
     let clean_ready = k.dev.create_compute_pipeline(0u32, clean_sm, "clean_ready", false) catch { e => return .Err("clean_ready: ${e}") }
     let clean_picture = k.dev.create_compute_pipeline(0u32, clean_sm, "clean_picture", false) catch { e => return .Err("clean_picture: ${e}") }
+    let svgf_temporal = k.dev.create_compute_pipeline(0u32, clean_sm, "pt_temporal_accumulate", false) catch { e => return .Err("pt_temporal_accumulate: ${e}") }
+    let svgf_moments = k.dev.create_compute_pipeline(0u32, clean_sm, "pt_filter_moments", false) catch { e => return .Err("pt_filter_moments: ${e}") }
+    let svgf_atrous = k.dev.create_compute_pipeline(0u32, clean_sm, "pt_atrous_wavelet", false) catch { e => return .Err("pt_atrous_wavelet: ${e}") }
 
     let picture = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
         label: "path_picture", vertex: show_sm, vertex_entry: "fullscreen"
@@ -528,7 +557,8 @@ pub fn GpuPathTraceKernels.create(
     .Ok(GpuPathTraceKernels {
         capture_given
         params, level: move level, movers: move movers
-        capture_models, capture_props, capture_field: [ground, copies], trace, noise, picture, resolve, clean_ready, clean_picture
+        capture_models, capture_props, capture_field: [ground, copies], trace, noise, picture, resolve
+        clean_ready, clean_picture, svgf_temporal, svgf_moments, svgf_atrous
         table: path_lobe_table()
     })
 }
@@ -1336,6 +1366,7 @@ pub fn GpuPathTraceSession.create(
     let switches = (if req.core.show_lamps { PT_SWITCH_LAMPS_SHOW } else { 0u32 })
         | PT_SWITCH_STILL
         | (if req.core.denoise { PT_SWITCH_GUIDES } else { 0u32 })
+        | (if req.core.temporal_denoise { PT_SWITCH_TEMPORAL } else { 0u32 })
         | (if req.parts() { PT_SWITCH_PARTS } else { 0u32 })
     let (lens_r, lens_f) = match req.core.lens { .Some(l) => (l[0u64], l[1u64]), .None => (0.0f32, 0.0f32) }
     let focal_px = pe_math.f32_max(t.last.row_at(OFF_FRAME_LENS).x, 1.0f32)
@@ -1523,7 +1554,7 @@ pub fn GpuPathTraceSession.encode_view_pass(
     k.dev.queue_write_buffer(s.run_buf, 0u32, std.pod.to_bytes<PathRunGpu>(run).view_of()) catch {
         err => return .Err("pt view run write: ${err}")
     }
-    let first: u64 = if s.denoise { 3u64 } else { 1u64 }
+    let first: u64 = (if s.denoise { 3u64 } else { 1u64 }) + (if (s.switches & PT_SWITCH_TEMPORAL) != 0u32 { 3u64 } else { 0u64 })
     let e = pe_gpu_abi.CommandEncoder.new()
     encode_path_view_pass(mut e, kernels.trace, s.trace_g0, s.trace_g1, s.trace_g2, s.width, s.height)
     e.copy_buffer_to_buffer(s.sums_buf, (first * s.block_bytes).to_u32(), s.read_staging, 0u32, s.block_bytes.to_u32())
@@ -2266,6 +2297,9 @@ pub struct GpuPathBakedKernels {
     pub resolve: pe_gpu_abi.RenderPipeline
     pub clean_ready: pe_gpu_abi.ComputePipeline
     pub clean_picture: pe_gpu_abi.ComputePipeline
+    pub svgf_temporal: pe_gpu_abi.ComputePipeline
+    pub svgf_moments: pe_gpu_abi.ComputePipeline
+    pub svgf_atrous: pe_gpu_abi.ComputePipeline
     pub table: Vec<[f32; 2]>
 }
 
@@ -2310,6 +2344,9 @@ pub fn GpuPathBakedKernels.create(
     let noise = k.dev.create_compute_pipeline(0u32, show_sm, "path_noise", false) catch { e => return .Err("baked path_noise: ${e}") }
     let clean_ready = k.dev.create_compute_pipeline(0u32, clean_sm, "clean_ready", false) catch { e => return .Err("baked clean_ready: ${e}") }
     let clean_picture = k.dev.create_compute_pipeline(0u32, clean_sm, "clean_picture", false) catch { e => return .Err("baked clean_picture: ${e}") }
+    let svgf_temporal = k.dev.create_compute_pipeline(0u32, clean_sm, "pt_temporal_accumulate", false) catch { e => return .Err("baked pt_temporal_accumulate: ${e}") }
+    let svgf_moments = k.dev.create_compute_pipeline(0u32, clean_sm, "pt_filter_moments", false) catch { e => return .Err("baked pt_filter_moments: ${e}") }
+    let svgf_atrous = k.dev.create_compute_pipeline(0u32, clean_sm, "pt_atrous_wavelet", false) catch { e => return .Err("baked pt_atrous_wavelet: ${e}") }
     let picture = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
         label: "baked_path_picture", vertex: show_sm, vertex_entry: "fullscreen"
         fragment: .Some(show_sm), fragment_entry: "path_picture"
@@ -2323,7 +2360,8 @@ pub fn GpuPathBakedKernels.create(
 
     let params = match materials { .Some(lib) => path_own_params(lib), .None => false }
     .Ok(GpuPathBakedKernels {
-        params, capture_models, movers: move movers, capture_props, capture_field: [ground, copies], baked_view, trace, noise, picture, resolve, clean_ready, clean_picture
+        params, capture_models, movers: move movers, capture_props, capture_field: [ground, copies], baked_view, trace, noise, picture, resolve
+        clean_ready, clean_picture, svgf_temporal, svgf_moments, svgf_atrous
         table: path_lobe_table()
     })
 }
@@ -2343,6 +2381,9 @@ pub fn GpuPathBakedKernels.as_trace_kernels(bk: GpuPathBakedKernels) -> GpuPathT
         resolve: bk.resolve
         clean_ready: bk.clean_ready
         clean_picture: bk.clean_picture
+        svgf_temporal: bk.svgf_temporal
+        svgf_moments: bk.svgf_moments
+        svgf_atrous: bk.svgf_atrous
         table: bk.table.clone()
     }
 }
@@ -2617,4 +2658,459 @@ pub fn GpuPathBakedSession.encode_render_and_finish(
     }
     let _ = k.submit(e) catch { err => return .Err("pb render submit: ${err}") }
     .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Interactive Low-SPP Spatiotemporal SVGF Path Tracer (`GpuPathTracer`)
+// ---------------------------------------------------------------------------
+
+/// Ping-pong temporal history buffers, A-Trous wavelet ping/pong buffers, and
+/// per-pass 64-byte `SvgfParams` uniform buffers for portable WebGPU SVGF.
+pub struct GpuSvgfTemporalState {
+    pub width: u32
+    pub height: u32
+    pub scene_epoch: u64
+    pub sums_buf_id: u32
+    pub frame_index: u32
+    pub ping_slot: u32
+    pub block_bytes: u64
+    pub hist_bytes: u64
+    pub hist_bufs: [pe_gpu_abi.Buffer; 2]
+    pub ping_buf: pe_gpu_abi.Buffer
+    pub pong_buf: pe_gpu_abi.Buffer
+    pub out_buf: pe_gpu_abi.Buffer
+    pub u_temporal: pe_gpu_abi.Buffer
+    pub u_atrous: [pe_gpu_abi.Buffer; 4]
+    pub out_staging: pe_gpu_abi.Buffer
+    pub hist_staging: pe_gpu_abi.Buffer
+    pub temporal_bg: [pe_gpu_abi.BindGroup; 2]
+    pub moments_bg: [pe_gpu_abi.BindGroup; 2]
+    pub atrous_bg: [[pe_gpu_abi.BindGroup; 4]; 2]
+    pub show_buf: pe_gpu_abi.Buffer
+    pub show_bg: pe_gpu_abi.BindGroup
+}
+
+priv fn gpu_svgf_build_bgs(
+    mut k: Keeper,
+    kernels: GpuPathTraceKernels,
+    sums_buf: pe_gpu_abi.Buffer,
+    hist_bufs: [pe_gpu_abi.Buffer; 2],
+    ping_buf: pe_gpu_abi.Buffer,
+    pong_buf: pe_gpu_abi.Buffer,
+    out_buf: pe_gpu_abi.Buffer,
+    u_temporal: pe_gpu_abi.Buffer,
+    u_atrous: [pe_gpu_abi.Buffer; 4],
+) -> Result<([pe_gpu_abi.BindGroup; 2], [pe_gpu_abi.BindGroup; 2], [[pe_gpu_abi.BindGroup; 4]; 2]), str> {
+    let make_slot = |mut kk: Keeper, read_slot: u64, write_slot: u64| -> Result<(pe_gpu_abi.BindGroup, pe_gpu_abi.BindGroup, [pe_gpu_abi.BindGroup; 4]), str> {
+        let hr = hist_bufs[read_slot]
+        let hw = hist_bufs[write_slot]
+        let tbg = kk.dev.create_bind_group(kernels.svgf_temporal.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(1u32, sums_buf), whole(4u32, u_temporal), whole(5u32, hr), whole(6u32, hw),
+        ]) catch { err => return .Err("svgf temporal bg: ${err}") }
+        let mbg = kk.dev.create_bind_group(kernels.svgf_moments.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(4u32, u_temporal), whole(5u32, hw), whole(7u32, ping_buf),
+        ]) catch { err => return .Err("svgf moments bg: ${err}") }
+        let a0 = kk.dev.create_bind_group(kernels.svgf_atrous.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(1u32, sums_buf), whole(4u32, u_atrous[0u64]), whole(5u32, hw), whole(8u32, ping_buf), whole(7u32, pong_buf),
+        ]) catch { err => return .Err("svgf atrous0 bg: ${err}") }
+        let a1 = kk.dev.create_bind_group(kernels.svgf_atrous.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(1u32, sums_buf), whole(4u32, u_atrous[1u64]), whole(5u32, hw), whole(8u32, pong_buf), whole(7u32, ping_buf),
+        ]) catch { err => return .Err("svgf atrous1 bg: ${err}") }
+        let a2 = kk.dev.create_bind_group(kernels.svgf_atrous.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(1u32, sums_buf), whole(4u32, u_atrous[2u64]), whole(5u32, hw), whole(8u32, ping_buf), whole(7u32, pong_buf),
+        ]) catch { err => return .Err("svgf atrous2 bg: ${err}") }
+        let a3 = kk.dev.create_bind_group(kernels.svgf_atrous.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(1u32, sums_buf), whole(4u32, u_atrous[3u64]), whole(5u32, hw), whole(8u32, pong_buf), whole(7u32, out_buf),
+        ]) catch { err => return .Err("svgf atrous3 bg: ${err}") }
+        .Ok((tbg, mbg, [a0, a1, a2, a3]))
+    }
+    let (t0, m0, a0) = make_slot(mut k, 1u64, 0u64)?
+    let (t1, m1, a1) = make_slot(mut k, 0u64, 1u64)?
+    .Ok(([t0, t1], [m0, m1], [a0, a1]))
+}
+
+pub fn GpuSvgfTemporalState.create(
+    mut k: Keeper,
+    kernels: GpuPathTraceKernels,
+    sums_buf: pe_gpu_abi.Buffer,
+    width: u32,
+    height: u32,
+    scene_epoch: u64,
+) -> Result<GpuSvgfTemporalState, str> {
+    let block_bytes = std.num.max(width.to_u64() * height.to_u64() * 16u64, 16u64)
+    let hist_bytes = block_bytes * 3u64
+    let hist0 = pt_alloc_buf(mut k, .Rest, "svgf hist 0", hist_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)?
+    let hist1 = pt_alloc_buf(mut k, .Rest, "svgf hist 1", hist_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)?
+    let ping_buf = pt_alloc_buf(mut k, .Rest, "svgf ping", block_bytes, gpu.BUF_STORAGE)?
+    let pong_buf = pt_alloc_buf(mut k, .Rest, "svgf pong", block_bytes, gpu.BUF_STORAGE)?
+    let out_buf = pt_alloc_buf(mut k, .Rest, "svgf out", block_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let u_temporal = pt_alloc_buf(mut k, .Rest, "svgf u temporal", 64u64, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+    let ua0 = pt_alloc_buf(mut k, .Rest, "svgf u atrous 0", 64u64, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+    let ua1 = pt_alloc_buf(mut k, .Rest, "svgf u atrous 1", 64u64, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+    let ua2 = pt_alloc_buf(mut k, .Rest, "svgf u atrous 2", 64u64, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+    let ua3 = pt_alloc_buf(mut k, .Rest, "svgf u atrous 3", 64u64, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+    let out_staging = pt_alloc_buf(mut k, .Rest, "svgf out readback", block_bytes, gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)?
+    let hist_staging = pt_alloc_buf(mut k, .Rest, "svgf hist readback", hist_bytes, gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)?
+    let show_u = gpu_pt_make_show_uniform(width, height, 1u32, true)
+    let show_buf = pt_fill_buf(mut k, .Rest, "svgf show uniform", gpu.BUF_UNIFORM, std.pod.to_bytes<PathShowUniformGpu>(show_u).view_of())?
+    let show_bg = k.dev.create_bind_group(kernels.picture.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+        whole(1u32, out_buf), whole(2u32, show_buf),
+    ]) catch { err => return .Err("svgf show bg: ${err}") }
+
+    let hist_bufs: [pe_gpu_abi.Buffer; 2] = [hist0, hist1]
+    let u_atrous: [pe_gpu_abi.Buffer; 4] = [ua0, ua1, ua2, ua3]
+    let (temporal_bg, moments_bg, atrous_bg) = gpu_svgf_build_bgs(
+        mut k, kernels, sums_buf, hist_bufs, ping_buf, pong_buf, out_buf, u_temporal, u_atrous,
+    )?
+
+    .Ok(GpuSvgfTemporalState {
+        width, height, scene_epoch, sums_buf_id: sums_buf.id
+        frame_index: 0u32, ping_slot: 0u32
+        block_bytes, hist_bytes
+        hist_bufs, ping_buf, pong_buf, out_buf, u_temporal, u_atrous, out_staging, hist_staging
+        temporal_bg, moments_bg, atrous_bg, show_buf, show_bg
+    })
+}
+
+pub fn GpuSvgfTemporalState.rebind_sums(
+    mut st: GpuSvgfTemporalState,
+    mut k: Keeper,
+    kernels: GpuPathTraceKernels,
+    sums_buf: pe_gpu_abi.Buffer,
+) -> Result<(), str> {
+    if st.sums_buf_id == sums_buf.id { return .Ok(()) }
+    k.let_go([
+        st.temporal_bg[0u64].lease, st.temporal_bg[1u64].lease,
+        st.moments_bg[0u64].lease, st.moments_bg[1u64].lease,
+        st.atrous_bg[0u64][0u64].lease, st.atrous_bg[0u64][1u64].lease,
+        st.atrous_bg[0u64][2u64].lease, st.atrous_bg[0u64][3u64].lease,
+        st.atrous_bg[1u64][0u64].lease, st.atrous_bg[1u64][1u64].lease,
+        st.atrous_bg[1u64][2u64].lease, st.atrous_bg[1u64][3u64].lease,
+    ])
+    let (tbg, mbg, abg) = gpu_svgf_build_bgs(
+        mut k, kernels, sums_buf, st.hist_bufs, st.ping_buf, st.pong_buf, st.out_buf, st.u_temporal, st.u_atrous,
+    )?
+    st.temporal_bg = tbg
+    st.moments_bg = mbg
+    st.atrous_bg = abg
+    st.sums_buf_id = sums_buf.id
+    .Ok(())
+}
+
+pub fn GpuSvgfTemporalState.release(st: GpuSvgfTemporalState, mut k: Keeper) {
+    k.let_go([
+        st.temporal_bg[0u64].lease, st.temporal_bg[1u64].lease,
+        st.moments_bg[0u64].lease, st.moments_bg[1u64].lease,
+        st.atrous_bg[0u64][0u64].lease, st.atrous_bg[0u64][1u64].lease,
+        st.atrous_bg[0u64][2u64].lease, st.atrous_bg[0u64][3u64].lease,
+        st.atrous_bg[1u64][0u64].lease, st.atrous_bg[1u64][1u64].lease,
+        st.atrous_bg[1u64][2u64].lease, st.atrous_bg[1u64][3u64].lease,
+        st.show_bg.lease,
+    ])
+    k.release_buffer(.Rest, st.hist_bufs[0u64])
+    k.release_buffer(.Rest, st.hist_bufs[1u64])
+    k.release_buffer(.Rest, st.ping_buf)
+    k.release_buffer(.Rest, st.pong_buf)
+    k.release_buffer(.Rest, st.out_buf)
+    k.release_buffer(.Rest, st.u_temporal)
+    for i in 0u64..4u64 { k.release_buffer(.Rest, st.u_atrous[i]) }
+    k.release_buffer(.Rest, st.out_staging)
+    k.release_buffer(.Rest, st.hist_staging)
+    k.release_buffer(.Rest, st.show_buf)
+}
+
+pub fn GpuSvgfTemporalState.last_written_hist(st: GpuSvgfTemporalState) -> pe_gpu_abi.Buffer {
+    st.hist_bufs[st.ping_slot.to_u64()]
+}
+
+/// Interactive low-SPP GPU Path Tracer controller maintaining ping-pong SVGF temporal history,
+/// automatic reset on scene/resolution change, and deterministic frame-to-frame camera
+/// reprojection (`prev_view_proj`).
+pub struct GpuPathTracer {
+    pub denoise_mode: PathDenoiseMode
+    pub svgf_config: PathSvgfConfig
+    pub width: u32
+    pub height: u32
+    pub scene_epoch: u64
+    pub frame_counter: u32
+    pub has_prev_camera: bool
+    pub prev_view_proj: pe_math.Mat4
+    pub prev_eye: pe_math.Vec3
+    pub prev_jitter: [f32; 2]
+    pub pending_reset: bool
+    pub svgf: Option<GpuSvgfTemporalState>
+}
+
+pub fn GpuPathTracer.new(denoise_mode: PathDenoiseMode, svgf_config: PathSvgfConfig) -> GpuPathTracer {
+    GpuPathTracer {
+        denoise_mode, svgf_config
+        width: 0u32, height: 0u32, scene_epoch: 0u64, frame_counter: 0u32
+        has_prev_camera: false
+        prev_view_proj: pe_math.Mat4.identity()
+        prev_eye: pe_math.Vec3.zero()
+        prev_jitter: [0.0f32, 0.0f32]
+        pending_reset: true
+        svgf: .None
+    }
+}
+
+pub fn GpuPathTracer.default_interactive() -> GpuPathTracer {
+    GpuPathTracer.new(PathDenoiseMode.Svgf, PathSvgfConfig.default())
+}
+
+/// Forces clean temporal history invalidation on the next frame (e.g. camera teleport / scene cut).
+pub fn GpuPathTracer.reset_temporal(mut pt: GpuPathTracer) {
+    pt.pending_reset = true
+    pt.has_prev_camera = false
+    pt.frame_counter = 0u32
+}
+
+/// Writes deterministic frame-to-frame camera reprojection (`f.clip`, `f.previous`, `f.prev_eye`,
+/// `f.aux.zw`) into `frame`, automatically triggering temporal reset on resolution or scene change.
+/// Returns `true` when temporal history was reset for this frame.
+pub fn GpuPathTracer.apply_camera_reprojection(
+    mut pt: GpuPathTracer,
+    mut frame: FrameBlock,
+    curr_view_proj: pe_math.Mat4,
+    curr_eye: pe_math.Vec3,
+    curr_jitter: [f32; 2],
+    scene_epoch: u64,
+    width: u32,
+    height: u32,
+) -> bool {
+    let need_reset = pt.pending_reset
+        || !pt.has_prev_camera
+        || pt.width != width
+        || pt.height != height
+        || pt.scene_epoch != scene_epoch
+    let prev_vp = if need_reset { curr_view_proj } else { pt.prev_view_proj }
+    let prev_e = if need_reset { curr_eye } else { pt.prev_eye }
+    let prev_j = if need_reset { curr_jitter } else { pt.prev_jitter }
+    frame.matrix(OFF_FRAME_CLIP, curr_view_proj)
+    frame.matrix(OFF_FRAME_PREVIOUS, prev_vp)
+    let old_prev_eye = frame.row_at(OFF_FRAME_PREV_EYE)
+    frame.row(OFF_FRAME_PREV_EYE, pe_math.Vec4.new(prev_e.x, prev_e.y, prev_e.z, old_prev_eye.w))
+    let old_aux = frame.row_at(OFF_FRAME_AUX)
+    frame.row(OFF_FRAME_AUX, pe_math.Vec4.new(old_aux.x, if need_reset { 1.0f32 } else { 0.0f32 }, prev_j[0u64], prev_j[1u64]))
+    pt.prev_view_proj = curr_view_proj
+    pt.prev_eye = curr_eye
+    pt.prev_jitter = curr_jitter
+    pt.has_prev_camera = true
+    pt.width = width
+    pt.height = height
+    pt.scene_epoch = scene_epoch
+    if need_reset {
+        pt.frame_counter = 0u32
+        pt.pending_reset = true
+    }
+    need_reset
+}
+
+/// Updates all camera fields in `frame` directly from a `Lens` and chains `prev_view_proj`
+/// deterministically across interactive orbit frames.
+pub fn GpuPathTracer.apply_camera_lens(
+    mut pt: GpuPathTracer,
+    mut frame: FrameBlock,
+    lens: Lens,
+    scene_epoch: u64,
+) -> bool {
+    let s = lens.sight()
+    let w_f = lens.width.to_f32()
+    let h_f = lens.height.to_f32()
+    frame.matrix(OFF_FRAME_INV_CLIP, s.inverse)
+    frame.row(OFF_FRAME_EYE, lens.eye.extend(lens.seconds))
+    frame.row(OFF_FRAME_VIEW, lens.target.extend(lens.seconds))
+    frame.row(OFF_FRAME_SCREEN, pe_math.Vec4.new(w_f, h_f, w_f, h_f))
+    frame.row(OFF_FRAME_LENS, pe_math.Vec4.new(s.pixels, 0.0f32, 0.0f32, 1.0f32))
+    frame.row(OFF_FRAME_CLIP_PLANES, pe_math.Vec4.new(lens.near, lens.far, 1.0f32 / lens.near, 1.0f32 / lens.far))
+    frame.row(OFF_FRAME_CAMERA_DIR, s.direction.extend(if lens.directed_clip { 1.0f32 } else { 0.0f32 }))
+    pt.apply_camera_reprojection(mut frame, s.clip, lens.eye, [0.0f32, 0.0f32], scene_epoch, lens.width, lens.height)
+}
+
+/// Ensures ping-pong SVGF temporal history buffers exist for `(width, height)`, reallocating
+/// and resetting automatically on resolution or scene change. Returns `true` if reset occurred.
+pub fn GpuPathTracer.ensure_svgf(
+    mut pt: GpuPathTracer,
+    mut k: Keeper,
+    kernels: GpuPathTraceKernels,
+    sums_buf: pe_gpu_abi.Buffer,
+    width: u32,
+    height: u32,
+    scene_epoch: u64,
+) -> Result<bool, str> {
+    let taken = std.mem.replace(mut pt.svgf, Option<GpuSvgfTemporalState>.None)
+    if taken is .Some(st) {
+        if st.width == width && st.height == height {
+            st.rebind_sums(mut k, kernels, sums_buf)?
+            let epoch_changed = st.scene_epoch != scene_epoch
+            if epoch_changed {
+                st.scene_epoch = scene_epoch
+                st.frame_index = 0u32
+                pt.pending_reset = true
+            }
+            pt.svgf = .Some(move st)
+            pt.width = width
+            pt.height = height
+            pt.scene_epoch = scene_epoch
+            return .Ok(epoch_changed || pt.pending_reset)
+        }
+        st.release(mut k)
+    }
+    let fresh = GpuSvgfTemporalState.create(mut k, kernels, sums_buf, width, height, scene_epoch)?
+    pt.svgf = .Some(move fresh)
+    pt.width = width
+    pt.height = height
+    pt.scene_epoch = scene_epoch
+    pt.pending_reset = true
+    pt.frame_counter = 0u32
+    .Ok(true)
+}
+
+/// Encodes all 6 SVGF passes (`pt_temporal_accumulate` -> `pt_filter_moments` ->
+/// 4-level `pt_atrous_wavelet` with step sizes `1, 2, 4, 8`) into an existing `CommandEncoder`.
+pub fn GpuPathTracer.encode_svgf_into(
+    mut pt: GpuPathTracer,
+    mut k: Keeper,
+    mut e: pe_gpu_abi.CommandEncoder,
+    kernels: GpuPathTraceKernels,
+    sums_buf: pe_gpu_abi.Buffer,
+    aov_base_block: u32,
+    samples: u32,
+    width: u32,
+    height: u32,
+    scene_epoch: u64,
+    force_reset: bool,
+) -> Result<(), str> {
+    let was_reset = pt.ensure_svgf(mut k, kernels, sums_buf, width, height, scene_epoch)?
+    let do_reset = force_reset || was_reset || pt.pending_reset
+    let taken = std.mem.replace(mut pt.svgf, Option<GpuSvgfTemporalState>.None)
+    let .Some(st) = taken else { return .Err("svgf temporal state missing") }
+
+    let write_slot: u32 = 1u32 - st.ping_slot
+    let fidx = if do_reset { 0u32 } else { st.frame_index }
+    let t_flags = if do_reset { SVGF_FLAG_RESET } else { 0u32 }
+    let u_temp = gpu_pt_make_svgf_uniform(width, height, aov_base_block, t_flags, samples, 1u32, fidx, pt.svgf_config)
+    k.dev.queue_write_buffer(st.u_temporal, 0u32, std.pod.to_bytes<PathSvgfUniformGpu>(u_temp).view_of()) catch {
+        err => { pt.svgf = .Some(move st); return .Err("svgf temp uniform: ${err}") }
+    }
+
+    let steps: [u32; 4] = [1u32, 2u32, 4u32, 8u32]
+    let labels: [str; 4] = ["svgf_atrous_1", "svgf_atrous_2", "svgf_atrous_4", "svgf_atrous_8"]
+    for pi in 0u64..4u64 {
+        let pflags = if pi == 3u64 { SVGF_FLAG_FINAL | SVGF_FLAG_REMODULATE } else { 0u32 }
+        let ua = gpu_pt_make_svgf_uniform(width, height, aov_base_block, pflags, samples, steps[pi], fidx, pt.svgf_config)
+        k.dev.queue_write_buffer(st.u_atrous[pi], 0u32, std.pod.to_bytes<PathSvgfUniformGpu>(ua).view_of()) catch {
+            err => { pt.svgf = .Some(move st); return .Err("svgf atrous uniform: ${err}") }
+        }
+    }
+
+    let ws = write_slot.to_u64()
+    encode_path_svgf_pass(mut e, "svgf_temporal_accumulate", kernels.svgf_temporal, st.temporal_bg[ws], width, height)
+    encode_path_svgf_pass(mut e, "svgf_filter_moments", kernels.svgf_moments, st.moments_bg[ws], width, height)
+    for pi in 0u64..4u64 {
+        encode_path_svgf_pass(mut e, labels[pi], kernels.svgf_atrous, st.atrous_bg[ws][pi], width, height)
+    }
+
+    st.ping_slot = write_slot
+    st.frame_index = fidx + 1u32
+    pt.frame_counter = st.frame_index
+    pt.pending_reset = false
+    pt.svgf = .Some(move st)
+    .Ok(())
+}
+
+/// Submits a complete 6-pass SVGF frame (temporal + moments + 4-level A-Trous) in one command buffer.
+pub fn GpuPathTracer.encode_svgf_frame(
+    mut pt: GpuPathTracer,
+    mut k: Keeper,
+    kernels: GpuPathTraceKernels,
+    sums_buf: pe_gpu_abi.Buffer,
+    aov_base_block: u32,
+    samples: u32,
+    width: u32,
+    height: u32,
+    scene_epoch: u64,
+    force_reset: bool,
+) -> Result<(), str> {
+    let e = pe_gpu_abi.CommandEncoder.new()
+    pt.encode_svgf_into(mut k, mut e, kernels, sums_buf, aov_base_block, samples, width, height, scene_epoch, force_reset)?
+    let _ = k.submit(e) catch { err => return .Err("svgf submit: ${err}") }
+    .Ok(())
+}
+
+/// Copies the SVGF denoised linear RGBA output into staging and requests `GPU_PT_SVGF_OUT_READBACK`.
+pub fn GpuPathTracer.encode_readback_out(pt: GpuPathTracer, mut k: Keeper) -> Result<u64, str> {
+    let .Some(st) = pt.svgf else { return .Err("svgf temporal state missing") }
+    let e = pe_gpu_abi.CommandEncoder.new()
+    e.copy_buffer_to_buffer(st.out_buf, 0u32, st.out_staging, 0u32, st.block_bytes.to_u32())
+    e.request_readback(GPU_PT_SVGF_OUT_READBACK, st.out_staging, 0u32, st.block_bytes.to_u32())
+    let _ = k.submit(e) catch { err => return .Err("svgf readback out submit: ${err}") }
+    .Ok(st.block_bytes)
+}
+
+/// Copies the latest written SVGF packed history (`3 * N` `vec4f`) into staging and requests `GPU_PT_SVGF_HIST_READBACK`.
+pub fn GpuPathTracer.encode_readback_history(pt: GpuPathTracer, mut k: Keeper) -> Result<u64, str> {
+    let .Some(st) = pt.svgf else { return .Err("svgf temporal state missing") }
+    let src = st.last_written_hist()
+    let e = pe_gpu_abi.CommandEncoder.new()
+    e.copy_buffer_to_buffer(src, 0u32, st.hist_staging, 0u32, st.hist_bytes.to_u32())
+    e.request_readback(GPU_PT_SVGF_HIST_READBACK, st.hist_staging, 0u32, st.hist_bytes.to_u32())
+    let _ = k.submit(e) catch { err => return .Err("svgf readback hist submit: ${err}") }
+    .Ok(st.hist_bytes)
+}
+
+pub fn GpuPathTracer.release(mut pt: GpuPathTracer, mut k: Keeper) {
+    let taken = std.mem.replace(mut pt.svgf, Option<GpuSvgfTemporalState>.None)
+    if taken is .Some(st) { st.release(mut k) }
+    pt.reset_temporal()
+}
+
+/// Updates the session's scene `FrameBlock` uniform on GPU for interactive camera orbit without re-capturing BVH.
+pub fn GpuPathTraceSession.update_camera_frame(
+    s: GpuPathTraceSession,
+    mut k: Keeper,
+    scene: GpuPathScene,
+    frame: FrameBlock,
+) -> Result<(), str> {
+    let _ = s
+    k.dev.queue_write_buffer(scene.frame_buf, 0u32, frame.bytes.view_of()) catch {
+        err => return .Err("pt interactive frame upload: ${err}")
+    }
+    .Ok(())
+}
+
+/// Encodes one interactive low-SPP (1..4 SPP) camera-orbit frame on GPU: uploads updated camera `FrameBlock`,
+/// dispatches `samples_per_frame` Owen-scrambled Sobol samples with `PT_SWITCH_TEMPORAL` enabled,
+/// and runs the full 6-pass spatiotemporal SVGF denoiser.
+pub fn GpuPathTraceSession.encode_interactive_svgf_frame(
+    s: GpuPathTraceSession,
+    mut k: Keeper,
+    mut pt: GpuPathTracer,
+    kernels: GpuPathTraceKernels,
+    scene: GpuPathScene,
+    frame: FrameBlock,
+    scene_epoch: u64,
+    samples_per_frame: u32,
+    force_reset: bool,
+) -> Result<(), str> {
+    let spp = std.num.max(samples_per_frame, 1u32)
+    s.update_camera_frame(mut k, scene, frame)?
+    let base_sample = pt.frame_counter * spp
+    let switches = s.switches | PT_SWITCH_TEMPORAL
+    let gx = (s.width + 7u32) / 8u32
+    let sa = std.simd.u32x4.to_array(s.run_base.sample)
+    for sp in 0u32..spp {
+        let run = s.run_base
+        run.size = u32x4(s.width, s.height, 0u32, s.height & 0xffffu32)
+        run.sample = u32x4(base_sample + sp, sa[1u64], sa[2u64], sa[3u64])
+        run.places = u32x4(s.flat_words, switches, base_sample, 0u32)
+        k.dev.queue_write_buffer(s.run_buf, 0u32, std.pod.to_bytes<PathRunGpu>(run).view_of()) catch {
+            err => return .Err("pt interactive run write: ${err}")
+        }
+        let e_tr = pe_gpu_abi.CommandEncoder.new()
+        encode_path_trace_band(mut e_tr, kernels.trace, s.trace_g0, s.trace_g1, s.trace_g2, gx, s.height)
+        let _ = k.submit(e_tr) catch { err => return .Err("pt interactive trace submit: ${err}") }
+    }
+    let aov_base: u32 = if (switches & PT_SWITCH_GUIDES) != 0u32 { 3u32 } else { 1u32 }
+    pt.encode_svgf_frame(mut k, kernels, s.sums_buf, aov_base, spp, s.width, s.height, scene_epoch, force_reset)
 }
