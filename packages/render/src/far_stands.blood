@@ -104,6 +104,8 @@ struct StandField {
     baker: Option<StandBaker> = .None
     layout: Option<StandLayouts> = .None
     table: Option<StandTable> = .None
+    rows_mirror: SentMirror = SentMirror.new(1024u64)
+    cells_mirror: SentMirror = SentMirror.new(256u64)
     ranges: Vec<StandRange> = []
     visible: Vec<StandBounds> = []
     homes: Vec<u32> = []
@@ -247,16 +249,20 @@ fn StandField.upload(mut s: StandField, mut k: Keeper, plan: StandPlan, mut take
     }
     if s.table is .Some(old) {
         if old.rows_bytes >= rows.len() && old.cells_bytes >= cells.len() {
-            k.dev.queue_write_buffer(old.rows, 0u32, rows.view_of())?
-            k.dev.queue_write_buffer(old.cells, 0u32, cells.view_of())?
+            s.rows_mirror.send(mut k.dev, old.rows, rows.view_of())?
+            s.cells_mirror.send(mut k.dev, old.cells, cells.view_of())?
             return
         }
         k.let_go([old.group.lease])
         k.release_buffer(.Geometry, old.rows)
         k.release_buffer(.Geometry, old.cells)
     }
-    let vb = far_upload_buffer(mut k, "far models", rows.view_of(), gpu.BUF_VERTEX)?
-    let cb = far_upload_buffer(mut k, "far cells", cells.view_of(), gpu.BUF_STORAGE)?
+    let vb_size = (std.num.max(rows.len(), 4u64) + 3u64) & ~3u64
+    let cb_size = (std.num.max(cells.len(), 4u64) + 3u64) & ~3u64
+    let vb = k.buffer(.Geometry, "far models", vb_size, gpu.BUF_VERTEX | gpu.BUF_COPY_DST | gpu.BUF_STORAGE)?
+    let cb = k.buffer(.Geometry, "far cells", cb_size, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+    s.rows_mirror.send(mut k.dev, vb, rows.view_of())?
+    s.cells_mirror.send(mut k.dev, cb, cells.view_of())?
     let group = k.dev.create_bind_group(layout.cells.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 2u32, [whole(0u32, cb)])?
     s.table = .Some(StandTable { rows: vb, rows_bytes: rows.len(), cells: cb, cells_bytes: cells.len(), group })
 }

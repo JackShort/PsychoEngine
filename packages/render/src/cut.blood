@@ -38,6 +38,7 @@ struct CutSkins {
     pose_walked: pe_gpu_abi.ComputePipeline
     pose_floors: pe_gpu_abi.ComputePipeline
     upload: Vec<CutSkinRow> = []
+    meta_mirror: SentMirror = SentMirror.new(1024u64)
 }
 
 @derive(Copy)
@@ -434,6 +435,7 @@ pub struct Cuts {
     ring: [pe_gpu_abi.Buffer; 3]
     pub reading: CutReading = CutReading {}
     upload: Vec<CutPlacement> = []
+    placements_mirror: SentMirror = SentMirror.new(1024u64)
     walk: CutWalk = CutWalk {}
     sieve: CutSieve
     kept: CutKept
@@ -862,7 +864,7 @@ pub fn Cuts.prepare(mut c: Cuts, mut k: Keeper, jobs: CutJobs, pixels: f32, prog
             span: [nodes[0u64], nodes[1u64], c.elements[i].capacity, scale]
         })
     }
-    if rows > 0u64 { k.dev.queue_write_buffer(c.placements, 0u32, std.pod.vec_as_bytes<CutPlacement>(upload))? }
+    if rows > 0u64 { c.placements_mirror.send(mut k.dev, c.placements, std.pod.vec_as_bytes<CutPlacement>(upload))? }
     c.upload = move upload
     c.kept.follow(mut k.dev, c.addresses, c.offsets, c.reading.needed, c.reading.frame)?
     let places = c.places()
@@ -886,7 +888,7 @@ fn Cuts.pose(mut c: Cuts, mut k: Keeper, jobs: CutJobs) fails { pe_gpu_abi.AbiEr
             let joints = if c.elements[i].skinned { jobs.rows[i].joint_base } else { 0u32 }
             skins.upload.push(CutSkinRow { joints, first: c.elements[i].nodes[0u64], roots: c.elements[i].roots, nodes: c.elements[i].nodes[1u64] })
         }
-        if rows > 0u64 { k.dev.queue_write_buffer(skins.skin_meta, 0u32, std.pod.vec_as_bytes<CutSkinRow>(skins.upload))? }
+        if rows > 0u64 { skins.meta_mirror.send(mut k.dev, skins.skin_meta, std.pod.vec_as_bytes<CutSkinRow>(skins.upload))? }
         c.skins = .Some(move skins)
     }
     let posed = std.mem.take(mut c.some_records)

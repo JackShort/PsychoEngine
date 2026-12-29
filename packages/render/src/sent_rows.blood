@@ -9,6 +9,176 @@ pub const SENT_BLOCK: u64 = 7680u64
 priv const SENT_SHRINK_MIN: u64 = 262144u64
 /// Consecutive under-utilized frames required before shrinking `SentRows.held`.
 priv const SENT_SHRINK_FRAMES: u32 = 4u32
+/// Coarse SIMD scan stride for `SentMirror` before refining dirty spans down to `block`.
+priv const MIRROR_COARSE: u64 = 4096u64
+
+/// Shadow copy of a GPU buffer region so only dirty blocks are uploaded via `queue_write_buffer`
+/// (or `queue_write_late`). Automatically invalidates whenever the target buffer handle (`Buffer`
+/// id/lease/size/usage) or destination offset changes, and shrinks after sustained payload drops
+/// while allocating zero heap bytes on steady frames.
+pub struct SentMirror {
+    /// Total bytes uploaded by the most recent `send*` call.
+    pub written: u64 = 0u64
+    target: Option<pe_gpu_abi.Buffer> = .None
+    at: u64 = 0u64
+    block: u64 = 1024u64
+    held: Vec<u8> = []
+    known: u64 = 0u64
+    small_frames: u32 = 0u32
+}
+
+/// Creates a mirror with fine comparison granularity `block` (rounded down to a 4-byte multiple,
+/// minimum 4 bytes).
+pub fn SentMirror.new(block: u64 = 1024u64) -> SentMirror {
+    SentMirror { block: std.num.max(block & ~3u64, 4u64) }
+}
+
+/// Drops the shadow copy so the next upload sends the full payload.
+pub fn SentMirror.invalidate(mut m: SentMirror) {
+    m.target = .None
+    m.known = 0u64
+    m.held.clear()
+    m.small_frames = 0u32
+}
+
+/// Forgets any cached bytes beyond `limit` (e.g. when another writer overwrote the tail of a
+/// shared GPU buffer). Allocates zero memory.
+pub fn SentMirror.clip(mut m: SentMirror, limit: u64) {
+    if m.known > limit { m.known = limit }
+    if m.held.len() > limit { m.held.truncate(limit) }
+}
+
+/// Uploads only changed blocks of `bytes` into `buf` at offset 0 via `queue_write_buffer`.
+pub fn SentMirror.send(mut m: SentMirror, mut d: pe_gpu_abi.GpuDevice, buf: pe_gpu_abi.Buffer, bytes: [u8]) fails { pe_gpu_abi.AbiError } {
+    m.send_impl(mut d, [buf], 0u64, bytes, false)?
+}
+
+/// Uploads only changed blocks of `bytes` into `buf` at byte offset `at` via `queue_write_buffer`.
+pub fn SentMirror.send_at(mut m: SentMirror, mut d: pe_gpu_abi.GpuDevice, buf: pe_gpu_abi.Buffer, at: u64, bytes: [u8]) fails { pe_gpu_abi.AbiError } {
+    m.send_impl(mut d, [buf], at, bytes, false)?
+}
+
+/// Uploads only changed blocks of `bytes` into `buf` at offset 0 via `queue_write_late`.
+pub fn SentMirror.send_late(mut m: SentMirror, mut d: pe_gpu_abi.GpuDevice, buf: pe_gpu_abi.Buffer, bytes: [u8]) fails { pe_gpu_abi.AbiError } {
+    m.send_impl(mut d, [buf], 0u64, bytes, true)?
+}
+
+/// Uploads only changed blocks of `bytes` into `buf` at byte offset `at` via `queue_write_late`.
+pub fn SentMirror.send_at_late(mut m: SentMirror, mut d: pe_gpu_abi.GpuDevice, buf: pe_gpu_abi.Buffer, at: u64, bytes: [u8]) fails { pe_gpu_abi.AbiError } {
+    m.send_impl(mut d, [buf], at, bytes, true)?
+}
+
+/// Uploads only changed blocks of `bytes` identically into every buffer in `bufs` (at offset 0)
+/// using a single shared CPU shadow copy. All buffers in `bufs` must share their lifecycle with `bufs[0]`.
+pub fn SentMirror.send_all(mut m: SentMirror, mut d: pe_gpu_abi.GpuDevice, bufs: [pe_gpu_abi.Buffer], bytes: [u8]) fails { pe_gpu_abi.AbiError } {
+    m.send_impl(mut d, bufs, 0u64, bytes, false)?
+}
+
+priv fn SentMirror.send_impl(
+    mut m: SentMirror,
+    mut d: pe_gpu_abi.GpuDevice,
+    bufs: [pe_gpu_abi.Buffer],
+    at: u64,
+    bytes: [u8],
+    late: bool,
+) fails { pe_gpu_abi.AbiError } {
+    m.written = 0u64
+    if bufs.is_empty() || bytes.is_empty() { return }
+    let primary = bufs[0u64]
+    if m.target != .Some(primary) || m.at != at {
+        m.target = .Some(primary)
+        m.at = at
+        m.known = 0u64
+        if m.held.cap() > SENT_SHRINK_MIN && bytes.len() * 4u64 < m.held.cap() {
+            m.held = Vec.with_capacity<u8>(bytes.len())
+        } else {
+            m.held.clear()
+        }
+        m.small_frames = 0u32
+    }
+    let step = std.num.max(m.block & ~3u64, 4u64)
+    let coarse = if step < MIRROR_COARSE { MIRROR_COARSE / step * step } else { step }
+    let known = std.num.min(m.known, bytes.len())
+    let (pos, from) = (0u64, 0u64)
+    let differs = false
+    while pos < known {
+        let coarse_end = std.num.min(pos + coarse, known)
+        if std.bytes.eq(bytes[pos..coarse_end], m.held.view_of()[pos..coarse_end]) {
+            if differs {
+                m.write_span(mut d, bufs, bytes, from, pos, late)?
+                differs = false
+            }
+            pos = coarse_end
+            continue
+        }
+        if coarse == step {
+            if !differs { from = pos; differs = true }
+            pos = coarse_end
+            continue
+        }
+        let sub = pos
+        while sub < coarse_end {
+            let sub_end = std.num.min(sub + step, coarse_end)
+            let same = std.bytes.eq(bytes[sub..sub_end], m.held.view_of()[sub..sub_end])
+            if same && differs {
+                m.write_span(mut d, bufs, bytes, from, sub, late)?
+                differs = false
+            } else if !same && !differs {
+                from = sub
+                differs = true
+            }
+            sub = sub_end
+        }
+        pos = coarse_end
+    }
+    if !differs { from = known }
+    if from < bytes.len() { m.write_span(mut d, bufs, bytes, from, bytes.len(), late)? }
+    if m.held.cap() > SENT_SHRINK_MIN && bytes.len() * 4u64 < m.held.cap() {
+        m.small_frames += 1u32
+        if m.small_frames >= SENT_SHRINK_FRAMES {
+            let keep = std.num.min(m.known, bytes.len())
+            let next = Vec.with_capacity<u8>(bytes.len())
+            if keep > 0u64 { next.push_bytes(m.held.view_of()[0u64..keep]) }
+            m.held = move next
+            m.known = keep
+            m.small_frames = 0u32
+        }
+    } else {
+        m.small_frames = 0u32
+    }
+}
+
+priv fn SentMirror.write_span(
+    mut m: SentMirror,
+    mut d: pe_gpu_abi.GpuDevice,
+    bufs: [pe_gpu_abi.Buffer],
+    bytes: [u8],
+    from: u64,
+    to: u64,
+    late: bool,
+) fails { pe_gpu_abi.AbiError } {
+    let dst = (m.at + from).to_u32()
+    let slice = bytes[from..to]
+    for i in 0u64..bufs.len() {
+        if late { d.queue_write_late(bufs[i], dst, slice)? } else { d.queue_write_buffer(bufs[i], dst, slice)? }
+        m.written += slice.len()
+    }
+    let cur = m.held.len()
+    if to > m.held.cap() {
+        let cap = if cur == 0u64 { to } else { std.num.max(to, m.held.cap() + m.held.cap() / 4u64) }
+        let next = Vec.with_capacity<u8>(cap)
+        if cur > 0u64 { next.push_bytes(m.held.view_of()) }
+        m.held = move next
+    }
+    let overlap = std.num.min(cur, to)
+    if from < overlap {
+        let _ = std.slice.copy_bytes(mut m.held.slice_mut(from, overlap), bytes[from..overlap])
+    }
+    if to > cur {
+        m.held.push_bytes(bytes[cur..to])
+    }
+    m.known = m.held.len()
+}
 
 pub struct SentRows {
     pub buffer: pe_gpu_abi.Buffer

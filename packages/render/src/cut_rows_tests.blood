@@ -369,3 +369,66 @@ test "copies come and go for six thousand frames as in Rust" {
     assert n == [14153u64, 87672u64, 21u64, 3u64, 9740u64, 344u64]
     assert h == 0x4f52df9e9f70fd85u64
 }
+
+test "Cuts.prepare and CutSkins upload only dirty placement and skin-meta blocks" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let lo = [-1.0f32; 3]
+    let hi = [1.0f32; 3]
+    let grp = art.ClusterGroup {
+        slot: 0u32, piece: 0u32, materials: [], roots: 1u32, pixels: 1.25f32
+        nodes: [
+            cut_node(lo, hi, 0.12f32, [0u32, 9u32, 3u32], [1u32, 2u32]),
+            cut_node(lo, hi, 0.0f32, [32u32, 0u32, 6u32], [0u32, 0u32]),
+            cut_node(lo, hi, 0.0f32, [32u32, 6u32, 6u32], [0u32, 0u32]),
+        ]
+        bones: [[art.ClusterBone { min: lo, max: hi, joint: 0u16 }], [], []]
+    }
+    let jobs = CutJobs {}
+    for i in 0u32..500u32 { let _ = jobs.add(0u64, i + 1u32) }
+    let .Some(cut) = Cuts.new(mut k, [grp.copied()], jobs, [], CutSetup { budget: 1u64 << 20u64, native: true, binding: 1u64 << 28u64 })? else { assert false; return }
+    let fill = |mut j: CutJobs, move_idx: u64, dx: f32, skin_idx: u64, jbase: u32| {
+        j.reset()
+        for i in 0u64..500u64 {
+            let x = (i % 25u64).to_f32() * 2.0f32 + if i == move_idx { dx } else { 0.0f32 }
+            let m = pe_math.Mat4.from_translation(pe_math.vec3(x, 0.0f32, (i / 25u64).to_f32() * 2.0f32))
+            let jb = if i == skin_idx { jbase } else { 1u32 }
+            j.submit(i, i.to_u32(), m, CutLooks { joint_base: jb })
+        }
+    }
+
+    // Frame 0: uploads full placements (40,000 B), skin meta (8,000 B), and walk list.
+    fill(mut jobs, 9999u64, 0.0f32, 9999u64, 1u32)
+    let f0 = k.dev.stream.cmds.len()
+    cut.prepare(mut k, jobs, 1.0f32, false, 1.0f32)?
+    let (_, _, m0) = write_bytes_by_label(k, f0)
+    assert (m0.get_cloned("cluster transforms") ?? 0u64) == 500u64 * 80u64
+    assert (m0.get_cloned("skinned cluster meta") ?? 0u64) == 500u64 * 16u64
+    assert (m0.get_cloned("cluster cut decisions") ?? 0u64) > 0u64
+
+    // Frame 1: unchanged placements & skin metadata upload 0 B.
+    fill(mut jobs, 9999u64, 0.0f32, 9999u64, 1u32)
+    let f1 = k.dev.stream.cmds.len()
+    cut.prepare(mut k, jobs, 1.0f32, false, 1.0f32)?
+    let (tot1, calls1, _) = write_bytes_by_label(k, f1)
+    assert tot1 == 0u64 && calls1 == 0u64
+
+    // Frame 2: moving 1 placement uploads only 1024 B to cluster transforms (0 B to skin meta & walk).
+    fill(mut jobs, 450u64, 0.5f32, 9999u64, 1u32)
+    let f2 = k.dev.stream.cmds.len()
+    cut.prepare(mut k, jobs, 1.0f32, false, 1.0f32)?
+    let (tot2, calls2, m2) = write_bytes_by_label(k, f2)
+    assert tot2 == 1024u64 && calls2 == 1u64
+    assert (m2.get_cloned("cluster transforms") ?? 0u64) == 1024u64
+    assert (m2.get_cloned("skinned cluster meta") ?? 0u64) == 0u64
+    assert (m2.get_cloned("cluster cut decisions") ?? 0u64) == 0u64
+
+    // Frame 3: updating 1 joint_base uploads only 1024 B to skinned cluster meta (0 B to transforms & walk).
+    fill(mut jobs, 450u64, 0.5f32, 420u64, 9u32)
+    let f3 = k.dev.stream.cmds.len()
+    cut.prepare(mut k, jobs, 1.0f32, false, 1.0f32)?
+    let (tot3, calls3, m3) = write_bytes_by_label(k, f3)
+    assert tot3 == 1024u64 && calls3 == 1u64
+    assert (m3.get_cloned("skinned cluster meta") ?? 0u64) == 1024u64
+    assert (m3.get_cloned("cluster transforms") ?? 0u64) == 0u64
+    assert (m3.get_cloned("cluster cut decisions") ?? 0u64) == 0u64
+}

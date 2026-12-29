@@ -200,3 +200,40 @@ test "2000 placements go to the card without new memory" {
     }
     assert s.instances == 2000u64 && s.model_builds == 1u64 && s.tree_builds == 20u64
 }
+
+test "RayScene.update_instances skips unchanged RayRows, diffs partial edits, and re-uploads after stage" {
+    let l = TraceLibrary.new(20_000u64)
+    let model = kept_model(mut l, traced_cube(at3(0.8f32, 0.2f32, 0.2f32)))
+    for i in 0u32..500u32 {
+        let p = TraceInstance.still(model, moved_to((i % 25u32).to_f32() * 2.0f32, 0.5f32, (i / 25u32).to_f32() * -2.0f32), pe_math.Vec3.one(), 0.0f32, 2001u32 + i)
+        p.dynamic = true
+        assert l.place(p) == .Some(i)
+    }
+    let m = assemble_trace([l], 0u32)
+    let k = Keeper.new(4u32, 4u32, 1u64 << 30u64)
+    let s = RayScene.new(mut k, 20_000u64, 1u32 << 24u32, m)?
+    assert built(mut s, mut k)
+
+    // Frame 0 on live `s.rows`: uploads all 500 RayRows (500 * 16 = 8,000 B).
+    let f0 = k.dev.stream.cmds.len()
+    s.update_instances(mut k, m)?
+    assert write_bytes_for(k, s.rows, f0) == (500u64 * art.RAY_ROW_BYTES, 1u64)
+
+    // Frame 1: unchanged instance looks upload 0 B.
+    let f1 = k.dev.stream.cmds.len()
+    s.update_instances(mut k, m)?
+    assert write_bytes_for(k, s.rows, f1) == (0u64, 0u64)
+
+    // Frame 2: changing 1 instance's tint/roughness uploads only its 512 B dirty block.
+    m.placed[450u64].tint = pe_math.vec3(0.25f32, 0.5f32, 0.75f32)
+    let f2 = k.dev.stream.cmds.len()
+    s.update_instances(mut k, m)?
+    assert write_bytes_for(k, s.rows, f2) == (512u64, 1u64)
+
+    // Restaging via `install` invalidates the mirror and re-uploads all 500 rows.
+    s.install(mut k, m)
+    assert built(mut s, mut k)
+    let f3 = k.dev.stream.cmds.len()
+    s.update_instances(mut k, m)?
+    assert write_bytes_for(k, s.rows, f3) == (500u64 * art.RAY_ROW_BYTES, 1u64)
+}

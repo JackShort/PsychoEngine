@@ -94,3 +94,56 @@ test "casters that crowd the pool leave the camera's limit alone" {
     assert camera.scale == 1.0f32
     assert casters.scale >= 2.2f32 && casters.scale < 3.0f32
 }
+
+test "Cuts.cast uploads only dirty caster placement blocks and re-uploads when caster buffers recreate" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let lo = [-1.0f32; 3]
+    let hi = [1.0f32; 3]
+    let grp = art.ClusterGroup {
+        slot: 0u32, piece: 0u32, materials: [], roots: 1u32, pixels: 1.25f32
+        nodes: [
+            cut_node(lo, hi, 0.12f32, [0u32, 9u32, 3u32], [1u32, 2u32]),
+            cut_node(lo, hi, 0.0f32, [32u32, 0u32, 6u32], [0u32, 0u32]),
+            cut_node(lo, hi, 0.0f32, [32u32, 6u32, 6u32], [0u32, 0u32]),
+        ]
+    }
+    let jobs = CutJobs {}
+    for i in 0u32..500u32 { let _ = jobs.add(0u64, i + 1u32) }
+    let .Some(cut) = Cuts.new(mut k, [grp.copied()], jobs, [], CutSetup { budget: 1u64 << 20u64, native: true, binding: 1u64 << 28u64 })? else { assert false; return }
+    let casts: Vec<CutCast> = [CutCast {
+        job: i, drawn: true
+        matrix: pe_math.Mat4.from_translation(pe_math.vec3((i % 25u64).to_f32() * 2.0f32, 0.0f32, (i / 25u64).to_f32() * 2.0f32))
+        wind: false
+    } for i in 0u64..500u64]
+
+    // Frame 0: creates caster buffers and uploads all 500 placements (40,000 B) + walk list.
+    let f0 = k.dev.stream.cmds.len()
+    cut.cast(mut k, casts.view_of())?
+    let (_, _, m0) = write_bytes_by_label(k, f0)
+    assert (m0.get_cloned("caster transforms") ?? 0u64) == 500u64 * 80u64
+    assert (m0.get_cloned("caster cut decisions") ?? 0u64) > 0u64
+
+    // Frame 1: unchanged casters upload 0 B across both caster transforms and caster walk list.
+    let f1 = k.dev.stream.cmds.len()
+    cut.cast(mut k, casts.view_of())?
+    let (tot1, calls1, _) = write_bytes_by_label(k, f1)
+    assert tot1 == 0u64 && calls1 == 0u64
+
+    // Frame 2: moving 1 caster uploads only its 1024 B block (0 B to caster walk).
+    casts[490u64].matrix = pe_math.Mat4.from_translation(pe_math.vec3(123.0f32, 0.0f32, 45.0f32))
+    let f2 = k.dev.stream.cmds.len()
+    cut.cast(mut k, casts.view_of())?
+    let (tot2, calls2, m2) = write_bytes_by_label(k, f2)
+    assert tot2 == 1024u64 && calls2 == 1u64
+    assert (m2.get_cloned("caster transforms") ?? 0u64) == 1024u64
+    assert (m2.get_cloned("caster cut decisions") ?? 0u64) == 0u64
+
+    // Recreating caster buffers forces a full re-upload of placements and walk list.
+    if cut.casters is .Some(old) { old.give_back(mut k) }
+    cut.casters = .None
+    let f3 = k.dev.stream.cmds.len()
+    cut.cast(mut k, casts.view_of())?
+    let (_, _, m3) = write_bytes_by_label(k, f3)
+    assert (m3.get_cloned("caster transforms") ?? 0u64) == 500u64 * 80u64
+    assert (m3.get_cloned("caster cut decisions") ?? 0u64) > 0u64
+}

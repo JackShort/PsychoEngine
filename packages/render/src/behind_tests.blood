@@ -41,3 +41,93 @@ test "piece occlusion shares the depth pyramid shader module when models enter a
     }
     assert pipelines == 4u32
 }
+
+test "Behind.prepare uploads only dirty blocks, resets draw buffers on zero-instance draws, and re-uploads on growth" {
+    let k = Keeper.new(640u32, 360u32, 1u64 << 28u64)
+    let b = Behind.new(mut k)?
+    b.pays.on = true
+    let draws: Vec<PieceDraw> = []
+    let boxes: Vec<PieceBox> = []
+    for i in 0u32..40u32 {
+        draws.push(PieceDraw { first_index: i * 1000u32, indices: 3000u32, first_instance: i * 50u32, instances: 50u32 })
+        for j in 0u32..50u32 {
+            let p = pe_math.vec3(i.to_f32() * 2.0f32, 0.0f32, j.to_f32() * 2.0f32)
+            boxes.push(PieceBox.new(p, p.add(pe_math.Vec3.one())))
+        }
+    }
+
+    // Frame 0: full upload of pieces, 3x draws, and 3x list uniforms.
+    let f0 = k.dev.stream.cmds.len()
+    b.prepare(mut k, draws.view_of(), boxes.view_of(), true)?
+    let .Some(own0) = b.buffers else { assert false; return }
+    assert write_bytes_for(k, own0.pieces, f0) == (2000u64 * 32u64, 1u64)
+    for list in 0u64..3u64 {
+        assert write_bytes_for(k, own0.draws[list], f0) == (40u64 * BEHIND_ARGS, 1u64)
+        assert write_bytes_for(k, b.lists[list], f0) == (16u64, 1u64)
+    }
+    let card_pieces = Vec.filled<u8>(2000u64 * 32u64, 0u8)
+    let card_draws = Vec.filled<u8>(40u64 * BEHIND_ARGS, 0u8)
+    written_to(k, own0.pieces, f0, mut card_pieces)
+    written_to(k, own0.draws[0u64], f0, mut card_draws)
+    assert card_pieces.view_of() == std.pod.vec_as_bytes<PieceBox>(b.pieces)
+    assert card_draws.view_of() == std.pod.vec_as_bytes<PieceArgs>(b.args)
+
+    // Frame 1: identical inputs upload 0 B and perform 0 heap allocations.
+    let allocs = std.perf.heap_allocs()
+    let f1 = k.dev.stream.cmds.len()
+    b.prepare(mut k, draws.view_of(), boxes.view_of(), true)?
+    let (tot1, calls1, _) = write_bytes_by_label(k, f1)
+    assert tot1 == 0u64 && calls1 == 0u64 && std.perf.heap_allocs() == allocs
+
+    // Frame 2: moving one box uploads only its 1024 B block of pieces (0 B for draws/lists).
+    boxes[1950u64].lo[0u64] += 0.25f32
+    let f2 = k.dev.stream.cmds.len()
+    b.prepare(mut k, draws.view_of(), boxes.view_of(), true)?
+    assert write_bytes_for(k, own0.pieces, f2) == (1024u64, 1u64)
+    for list in 0u64..3u64 {
+        assert write_bytes_for(k, own0.draws[list], f2) == (0u64, 0u64)
+        assert write_bytes_for(k, b.lists[list], f2) == (0u64, 0u64)
+    }
+    written_to(k, own0.pieces, f2, mut card_pieces)
+    assert card_pieces.view_of() == std.pod.vec_as_bytes<PieceBox>(b.pieces)
+
+    // Frame 3: changing one draw's index count uploads only the dirty 512 B block across all 3 draw buffers.
+    draws[39u64].indices = 3006u32
+    let f3 = k.dev.stream.cmds.len()
+    b.prepare(mut k, draws.view_of(), boxes.view_of(), true)?
+    assert write_bytes_for(k, own0.pieces, f3) == (0u64, 0u64)
+    for list in 0u64..3u64 {
+        assert write_bytes_for(k, own0.draws[list], f3) == (800u64 - 512u64, 1u64)
+    }
+    written_to(k, own0.draws[0u64], f3, mut card_draws)
+    assert card_draws.view_of() == std.pod.vec_as_bytes<PieceArgs>(b.args)
+
+    // Frame 4: a zero-instance draw invalidates the draw mirror so all 3 GPU-mutated draw buffers reset in full.
+    let draws_zero = [draws[i] for i in 0u64..draws.len()]
+    draws_zero[5u64].instances = 0u32
+    let f4 = k.dev.stream.cmds.len()
+    b.prepare(mut k, draws_zero.view_of(), boxes.view_of(), true)?
+    for list in 0u64..3u64 {
+        assert write_bytes_for(k, own0.draws[list], f4) == (40u64 * BEHIND_ARGS, 1u64)
+    }
+
+    // Frame 5: growing beyond buffer capacity recreates BehindBuffers and uploads all buffers in full.
+    let big_draws: Vec<PieceDraw> = []
+    let big_boxes: Vec<PieceBox> = []
+    for i in 0u32..82u32 {
+        big_draws.push(PieceDraw { first_index: i * 1000u32, indices: 3000u32, first_instance: i * 50u32, instances: 50u32 })
+        for j in 0u32..50u32 {
+            let p = pe_math.vec3(i.to_f32() * 2.0f32, 0.0f32, j.to_f32() * 2.0f32)
+            big_boxes.push(PieceBox.new(p, p.add(pe_math.Vec3.one())))
+        }
+    }
+    let f5 = k.dev.stream.cmds.len()
+    b.prepare(mut k, big_draws.view_of(), big_boxes.view_of(), true)?
+    let .Some(own1) = b.buffers else { assert false; return }
+    assert own1.pieces != own0.pieces
+    assert write_bytes_for(k, own1.pieces, f5) == (4100u64 * 32u64, 1u64)
+    for list in 0u64..3u64 {
+        assert write_bytes_for(k, own1.draws[list], f5) == (82u64 * BEHIND_ARGS, 1u64)
+        assert write_bytes_for(k, b.lists[list], f5) == (16u64, 1u64)
+    }
+}

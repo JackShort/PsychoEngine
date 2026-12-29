@@ -83,6 +83,11 @@ pub struct LampShadows {
     pub profiles: pe_gpu_abi.ImageView
     /// The frame that each draw slot sees the scene with, as if it were the near map of the sun
     pub poses: Vec<pe_gpu_abi.Buffer>
+    book_mirror: SentMirror = SentMirror.new(256u64)
+    more_faces_mirror: SentMirror = SentMirror.new(256u64)
+    more_views_mirror: SentMirror = SentMirror.new(256u64)
+    sources_mirror: SentMirror = SentMirror.new(64u64)
+    pose_mirrors: Vec<SentMirror> = []
     clear: pe_gpu_abi.RenderPipeline
     restore: pe_gpu_abi.RenderPipeline
     export: pe_gpu_abi.RenderPipeline
@@ -226,16 +231,16 @@ pub fn LampShadows.prepare(mut s: LampShadows, mut k: Keeper, mut f: FrameBlock,
     let bytes = Vec.with_capacity<u8>(s.plan.book_bytes())
     for i in 0u64..LAMP_UNIFORM_FACE_WORDS { push_word(mut bytes, s.plan.face_words[i]) }
     bytes.append_copy(std.pod.slice_to_bytes<LampViewGpu>(s.plan.views.view_of()[0u64..std.num.min(views, LAMP_UNIFORM_VIEWS)]))
-    k.dev.queue_write_late(s.book, 0u32, bytes.view_of())?
+    s.book_mirror.send_late(mut k.dev, s.book, bytes.view_of())?
     f.words(OFF_FRAME_SHADOW_BOOK, [LAMP_FACES_AT.to_u32(), LAMP_VIEWS_AT.to_u32(), views.to_u32(), 0u32])
     if s.plan.overflow_faces_used || s.had_more_faces {
         let more = Vec.with_capacity<u8>(LAMP_EXTRA_FACE_WORDS * 4u64)
         for i in LAMP_UNIFORM_FACE_WORDS..LAMP_FACE_WORDS { push_word(mut more, s.plan.face_words[i]) }
-        k.dev.queue_write_late(lists, (LAMP_FACES_AT * 4u64).to_u32(), more.view_of())?
+        s.more_faces_mirror.send_at_late(mut k.dev, lists, LAMP_FACES_AT * 4u64, more.view_of())?
         s.had_more_faces = s.plan.overflow_faces_used
     }
     if views > LAMP_UNIFORM_VIEWS {
-        k.dev.queue_write_late(lists, (LAMP_VIEWS_AT * 4u64).to_u32(), std.pod.slice_to_bytes<LampViewGpu>(s.plan.views.view_of()[LAMP_UNIFORM_VIEWS..views]).view_of())?
+        s.more_views_mirror.send_at_late(mut k.dev, lists, LAMP_VIEWS_AT * 4u64, std.pod.slice_to_bytes<LampViewGpu>(s.plan.views.view_of()[LAMP_UNIFORM_VIEWS..views]).view_of())?
     }
     let written = Vec.filled<bool>(s.poses.len(), false)
     let own = FrameBlock { bytes: f.bytes.clone() }
@@ -251,7 +256,7 @@ pub fn LampShadows.prepare(mut s: LampShadows, mut k: Keeper, mut f: FrameBlock,
         }
         let rows = Vec.with_capacity<u8>(from.len() * 4u64)
         for i in 0u64..from.len() { push_word(mut rows, from[i]) }
-        k.dev.queue_write_buffer(s.sources, 0u32, rows.view_of())?
+        s.sources_mirror.send(mut k.dev, s.sources, rows.view_of())?
     }
 }
 
@@ -259,12 +264,13 @@ pub fn LampShadows.prepare(mut s: LampShadows, mut k: Keeper, mut f: FrameBlock,
 pub fn lamp_slot_at(lamp: u64) -> u64 { OFF_FRAME_SHADOW_SLOTS + lamp * 4u64 }
 
 /// The frame that one face is drawn with. Two draws of a face share a slot and see the same.
-priv fn LampShadows.pose(s: LampShadows, mut k: Keeper, mut own: FrameBlock, mut written: Vec<bool>, face: LampDraw) fails { pe_gpu_abi.AbiError } {
+priv fn LampShadows.pose(mut s: LampShadows, mut k: Keeper, mut own: FrameBlock, mut written: Vec<bool>, face: LampDraw) fails { pe_gpu_abi.AbiError } {
     if written[face.slot] { return }
     written[face.slot] = true
     own.matrix(OFF_FRAME_SUN_NEAR, face.clip)
     own.row(OFF_FRAME_SUN, face.axis.neg().extend(0.0f32))
-    k.dev.queue_write_buffer(s.poses[face.slot], 0u32, own.bytes.view_of())?
+    while s.pose_mirrors.len() <= face.slot { s.pose_mirrors.push(SentMirror.new(256u64)) }
+    s.pose_mirrors[face.slot].send(mut k.dev, s.poses[face.slot], own.bytes.view_of())?
 }
 
 /// Takes up the edge that the last plan asked for, before anything of this picture is recorded: a

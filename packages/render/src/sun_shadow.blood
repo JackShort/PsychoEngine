@@ -99,6 +99,9 @@ pub struct SunShadows {
     layers: Vec<pe_gpu_abi.ImageView>
     /// What a shader reads that draws into one of the last three
     pub uniforms: Vec<pe_gpu_abi.Buffer>
+    uniform_mirrors: Vec<SentMirror> = []
+    parts_mirrors: Vec<SentMirror> = []
+    moved_mirrors: Vec<SentMirror> = []
     clear: pe_gpu_abi.RenderPipeline
     restore: pe_gpu_abi.RenderPipeline
     shift: pe_gpu_abi.RenderPipeline
@@ -305,7 +308,8 @@ priv fn SunShadows.place(mut s: SunShadows, mut k: Keeper, layer: u64, use_: u64
     if area is .None { return }
     let bytes = Vec.with_capacity<u8>(rects.len() * 16u64)
     for i in 0u64..rects.len() { put_floats(mut bytes, rects[i]) }
-    k.dev.queue_write_buffer(s.parts[at].rects, 0u32, bytes.view_of())?
+    while s.parts_mirrors.len() <= at { s.parts_mirrors.push(SentMirror.new(256u64)) }
+    s.parts_mirrors[at].send(mut k.dev, s.parts[at].rects, bytes.view_of())?
 }
 
 /// The first two cascades share one image. The two outer maps and
@@ -568,7 +572,8 @@ pub fn SunShadows.prepare(
                         let row = Vec.with_capacity<u8>(32u64)
                         put_floats(mut row, shift.old())
                         put_floats(mut row, [shift.texels[0u64].to_f32(), -shift.texels[1u64].to_f32(), shift.by.z, 0.0f32])
-                        k.dev.queue_write_buffer(s.moved[layer], 0u32, row.view_of())?
+                        while s.moved_mirrors.len() <= layer { s.moved_mirrors.push(SentMirror.new(32u64)) }
+                        s.moved_mirrors[layer].send(mut k.dev, s.moved[layer], row.view_of())?
                         s.moves[layer] = true
                     }
                     s.maps[layer].renew(turn)
@@ -588,7 +593,7 @@ pub fn SunShadows.prepare(
 }
 
 /// The numbers that shaders need to read the maps, and those that draw into the last three.
-priv fn SunShadows.enter(s: SunShadows, mut k: Keeper, mut f: FrameBlock, plan: CascadePlan, views: SunViews) fails { pe_gpu_abi.AbiError } {
+priv fn SunShadows.enter(mut s: SunShadows, mut k: Keeper, mut f: FrameBlock, plan: CascadePlan, views: SunViews) fails { pe_gpu_abi.AbiError } {
     // A map with no depth yet is left out rather than read as open sky.
     let ready = 0u32
     while ready < plan.distant && (s.valid[ready.to_u64()] || views.left_out[2u64 + ready.to_u64()]) { ready += 1u32 }
@@ -606,12 +611,13 @@ priv fn SunShadows.enter(s: SunShadows, mut k: Keeper, mut f: FrameBlock, plan: 
     f.row(OFF_FRAME_SOFT, pe_math.vec4(0.035f32, 0.45f32, 0.5f32, DETAIL_WIDTH / wide))
     let mid = { reach: f32 => (reach - 0.01f32) / (2.0f32 * reach + 11.0f32 - 0.01f32) }
     f.row(OFF_FRAME_CASCADE_MID, pe_math.vec4(mid(NEAR_DEFAULT_REACH), mid(NEAR_DEFAULT_REACH), mid(first), mid(second)))
+    while s.uniform_mirrors.len() < CASCADE_LAYERS { s.uniform_mirrors.push(SentMirror.new(256u64)) }
     for layer in 0u64..CASCADE_LAYERS {
         if s.actions[2u64 + layer] == .Skip { continue }
         let own = FrameBlock { bytes: f.bytes.clone() }
         own.matrix(OFF_FRAME_SUN_NEAR, s.clip[layer])
         if views.frustums[2u64 + layer].calm { own.float(OFF_FRAME_WEATHER, 0.0f32) }
-        k.dev.queue_write_buffer(s.uniforms[layer], 0u32, own.bytes.view_of())?
+        s.uniform_mirrors[layer].send(mut k.dev, s.uniforms[layer], own.bytes.view_of())?
     }
 }
 

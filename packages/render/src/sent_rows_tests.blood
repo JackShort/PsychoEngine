@@ -134,3 +134,266 @@ test "shadow held buffer tight-fits actual bytes instead of power_of_two and shr
     written_to(k, s.buffer, from, mut card)
     assert card.view_of() == small.view_of()
 }
+
+/// Counts total OP_WRITE_BUFFER bytes and write count per buffer label since `from`.
+fn write_bytes_by_label(k: Keeper, from: u64) -> (u64, u64, pe_codec.SortedMap<u64>) {
+    let words: [u32] = k.dev.stream.cmds
+    let at = from
+    let total = 0u64
+    let calls = 0u64
+    let by = pe_codec.SortedMap.new<u64>()
+    while at < words.len() {
+        let hdr = words[at]
+        let op = hdr & 0xffffu32
+        let step = (hdr >> 16u32).to_u64()
+        if step == 0u64 { break }
+        if op == pe_gpu_abi.OP_WRITE_BUFFER {
+            let bid = words[at + 1u64].to_u64()
+            let n = words[at + 4u64].to_u64()
+            total += n
+            calls += 1u64
+            let label = if bid < k.held.len() {
+                match k.held[bid] { .Some(h) => k.names[h.name.to_u64()], .None => "<released>" }
+            } else { "<unknown>" }
+            let cur = by.get_cloned(label) ?? 0u64
+            let _ = by.insert(label.clone(), cur + n)
+        }
+        at += step
+    }
+    (total, calls, move by)
+}
+
+fn write_bytes_for(k: Keeper, buffer: pe_gpu_abi.Buffer, from: u64) -> (u64, u64) {
+    let words: [u32] = k.dev.stream.cmds
+    let at = from
+    let total = 0u64
+    let calls = 0u64
+    while at < words.len() {
+        let hdr = words[at]
+        let op = hdr & 0xffffu32
+        let step = (hdr >> 16u32).to_u64()
+        if step == 0u64 { break }
+        if op == pe_gpu_abi.OP_WRITE_BUFFER && words[at + 1u64] == buffer.id {
+            total += words[at + 4u64].to_u64()
+            calls += 1u64
+        }
+        at += step
+    }
+    (total, calls)
+}
+
+test "SentMirror uploads only dirty blocks, coalesces across coarse boundaries, handles offset/handle changes, late writes, multi-buffer mirrors, clip, and shrink" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let n = 20480u64
+    let buf = k.buffer(.Geometry, "mirror test", n + 1024u64, gpu.BUF_STORAGE)?
+    let m = SentMirror.new(256u64)
+    let data = Vec.filled<u8>(n, 0x11u8)
+    let card = Vec.filled<u8>(n + 1024u64, 0u8)
+
+    // Frame 0: full upload.
+    let from = k.dev.stream.cmds.len()
+    m.send(mut k.dev, buf, data.view_of())?
+    assert m.written == n && write_bytes_for(k, buf, from) == (n, 1u64)
+    written_to(k, buf, from, mut card)
+    assert card.view_of()[0u64..n] == data.view_of()
+
+    // Frame 1: identical payload uploads 0 B with 0 heap allocations.
+    let allocs = std.perf.heap_allocs()
+    from = k.dev.stream.cmds.len()
+    m.send(mut k.dev, buf, data.view_of())?
+    assert m.written == 0u64 && k.dev.stream.cmds.len() == from && std.perf.heap_allocs() == allocs
+
+    // Frame 2: single byte inside a 4096 B coarse chunk uploads only one 256 B fine block.
+    data[5123u64] = 0x77u8
+    from = k.dev.stream.cmds.len()
+    m.send(mut k.dev, buf, data.view_of())?
+    assert m.written == 256u64 && write_bytes_for(k, buf, from) == (256u64, 1u64)
+    written_to(k, buf, from, mut card)
+    assert card.view_of()[0u64..n] == data.view_of()
+
+    // Frame 3: edits on both sides of a 4096 B coarse boundary coalesce into one 512 B write.
+    data[4095u64] = 0x22u8
+    data[4096u64] = 0x33u8
+    from = k.dev.stream.cmds.len()
+    m.send(mut k.dev, buf, data.view_of())?
+    assert m.written == 512u64 && write_bytes_for(k, buf, from) == (512u64, 1u64)
+    written_to(k, buf, from, mut card)
+    assert card.view_of()[0u64..n] == data.view_of()
+
+    // Clip forgets bytes past limit so re-sending uploads only the clipped tail.
+    m.clip(4096u64)
+    from = k.dev.stream.cmds.len()
+    m.send(mut k.dev, buf, data.view_of())?
+    assert m.written == n - 4096u64 && write_bytes_for(k, buf, from) == (n - 4096u64, 1u64)
+    m.send(mut k.dev, buf, data.view_of())?
+    assert m.written == 0u64
+
+    // Destination offset change invalidates and uploads full payload at new offset.
+    from = k.dev.stream.cmds.len()
+    m.send_at(mut k.dev, buf, 512u64, data.view_of()[0u64..2048u64])?
+    assert m.written == 2048u64 && write_bytes_for(k, buf, from) == (2048u64, 1u64)
+    written_to(k, buf, from, mut card)
+    assert card.view_of()[512u64..2560u64] == data.view_of()[0u64..2048u64]
+    from = k.dev.stream.cmds.len()
+    m.send_at(mut k.dev, buf, 512u64, data.view_of()[0u64..2048u64])?
+    assert m.written == 0u64 && k.dev.stream.cmds.len() == from
+
+    // Replacing the buffer handle automatically invalidates and re-uploads full payload.
+    let buf2 = k.buffer(.Geometry, "mirror test 2", n, gpu.BUF_STORAGE)?
+    let card2 = Vec.filled<u8>(n, 0u8)
+    from = k.dev.stream.cmds.len()
+    m.send(mut k.dev, buf2, data.view_of())?
+    assert m.written == n && write_bytes_for(k, buf2, from) == (n, 1u64)
+    written_to(k, buf2, from, mut card2)
+    assert card2.view_of() == data.view_of()
+
+    // Explicit invalidate forces full re-upload.
+    m.invalidate()
+    from = k.dev.stream.cmds.len()
+    m.send(mut k.dev, buf2, data.view_of())?
+    assert m.written == n && write_bytes_for(k, buf2, from) == (n, 1u64)
+
+    // Late writes emit the late operand word (6-word OP_WRITE_BUFFER) and skip when unchanged.
+    let ml = SentMirror.new(256u64)
+    from = k.dev.stream.cmds.len()
+    ml.send_at_late(mut k.dev, buf, 256u64, data.view_of()[0u64..1024u64])?
+    assert ml.written == 1024u64 && (k.dev.stream.cmds[from] >> 16u32) == 6u32 && k.dev.stream.cmds[from + 5u64] == 1u32
+    let from_same = k.dev.stream.cmds.len()
+    ml.send_at_late(mut k.dev, buf, 256u64, data.view_of()[0u64..1024u64])?
+    assert ml.written == 0u64 && k.dev.stream.cmds.len() == from_same
+
+    // Multi-buffer `send_all` mirrors one CPU shadow across all buffers and auto-invalidates on handle swap.
+    let trio = [
+        k.buffer(.Geometry, "trio 0", 4096u64, gpu.BUF_STORAGE)?
+        k.buffer(.Geometry, "trio 1", 4096u64, gpu.BUF_STORAGE)?
+        k.buffer(.Geometry, "trio 2", 4096u64, gpu.BUF_STORAGE)?
+    ]
+    let mt = SentMirror.new(512u64)
+    let raw = Vec.filled<u8>(4096u64, 3u8)
+    let cards = [Vec.filled<u8>(4096u64, 0u8), Vec.filled<u8>(4096u64, 0u8), Vec.filled<u8>(4096u64, 0u8)]
+    from = k.dev.stream.cmds.len()
+    mt.send_all(mut k.dev, trio, raw.view_of())?
+    assert mt.written == 4096u64 * 3u64
+    for i in 0u64..3u64 {
+        written_to(k, trio[i], from, mut cards[i])
+        assert cards[i].view_of() == raw.view_of()
+    }
+    from = k.dev.stream.cmds.len()
+    mt.send_all(mut k.dev, trio, raw.view_of())?
+    assert mt.written == 0u64 && k.dev.stream.cmds.len() == from
+    raw[1024u64] = 9u8
+    from = k.dev.stream.cmds.len()
+    mt.send_all(mut k.dev, trio, raw.view_of())?
+    assert mt.written == 512u64 * 3u64
+    for i in 0u64..3u64 {
+        assert write_bytes_for(k, trio[i], from) == (512u64, 1u64)
+        written_to(k, trio[i], from, mut cards[i])
+        assert cards[i].view_of() == raw.view_of()
+    }
+
+    // Sustained payload shrink drops excess shadow capacity without losing diff accuracy.
+    let ms = SentMirror.new(1024u64)
+    let big_buf = k.buffer(.Geometry, "mirror big", 300000u64, gpu.BUF_STORAGE)?
+    let big = Vec.filled<u8>(266240u64, 4u8)
+    ms.send(mut k.dev, big_buf, big.view_of())?
+    assert ms.held.cap() == 266240u64
+    let small = Vec.filled<u8>(4096u64, 4u8)
+    for _ in 0u32..4u32 {
+        ms.send(mut k.dev, big_buf, small.view_of())?
+        assert ms.written == 0u64
+    }
+    assert ms.held.cap() == 4096u64
+    small[2048u64] = 0x99u8
+    from = k.dev.stream.cmds.len()
+    ms.send(mut k.dev, big_buf, small.view_of())?
+    assert ms.written == 1024u64 && write_bytes_for(k, big_buf, from) == (1024u64, 1u64)
+}
+
+test "Painter.draw, Bounce.ask, and morph updates skip unchanged buffers on steady frames" {
+    let k = Keeper.new(128u32, 64u32, 2u64 << 30u64)
+    let mesh = parity_box_mesh()
+    let p = parity_picture(64u32, 32u32, Models.none())
+    p.lens.eye = pe_math.vec3(0.0f32, 20.0f32, 60.0f32)
+    p.lens.target = pe_math.vec3(0.0f32, 0.0f32, 0.0f32)
+    let painter = Painter.new(mut k, p, PainterOptions { smooth: .Off })?
+
+    let dm: Vec<DrawModel> = [DrawModel.of([ModelPiece { first: 0u32, count: mesh.indices.len().to_u32(), rest: PieceBounds { lo: pe_math.Vec3.splat(-0.5f32), hi: pe_math.Vec3.splat(0.5f32) } }])]
+    dm[0u64].base = .Some(0u32)
+    let actors: Vec<SceneActor> = []
+    for i in 0u32..220u32 {
+        let a = SceneActor.new(i + 1u32, [ActorPart.new(0u32, pe_math.Mat4.identity(), [PiecePaint {}])])
+        let x = (i % 20u32).to_f32() * 2.0f32 - 20.0f32
+        let z = (i / 20u32).to_f32() * 2.0f32 - 10.0f32
+        a.fallback = pe_math.Mat4.from_translation(pe_math.vec3(x, 0.5f32, z))
+        if i >= 200u32 { a.state = .Some(i - 200u32) }
+        actors.push(move a)
+    }
+    let lists = InstanceLists.new(move dm, move actors)
+    let geom = ModelGeometry {
+        vertices: k.filled(.Geometry, "inc verts", gpu.BUF_STORAGE, Vec.filled<u8>(mesh.vertices.len() * 48u64, 0u8).view_of())?
+        indices: k.filled(.Geometry, "inc idxs", gpu.BUF_INDEX | gpu.BUF_STORAGE, Vec.filled<u8>(mesh.indices.len() * 4u64, 0u8).view_of())?
+        joints: k.buffer(.Geometry, "inc joints", 128u64, gpu.BUF_STORAGE)?
+        deltas: k.buffer(.Geometry, "inc deltas", 4096u64, gpu.BUF_STORAGE)?
+    }
+    painter.follow_models(mut k, move lists, geom, 1024u64)?
+    painter.scene[0u64].states = [ActorState { known: true, visible: true, translation: pe_math.vec3((i % 10u32).to_f32() * 2.0f32 - 10.0f32, 0.5f32, 20.0f32 + (i / 10u32).to_f32() * 2.0f32) } for i in 0u32..20u32]
+
+    let prop_insts: Vec<art.Placement> = [art.Placement.place(pe_math.Mat4.from_translation(pe_math.vec3((i % 25u32).to_f32() * 2.5f32 - 30.0f32, 0.0f32, (i / 25u32).to_f32() * 2.5f32 - 20.0f32)), pe_math.Vec3.one(), 1u32, true) for i in 0u32..500u32]
+    let proto = art.Prototype { id: 1u32, name: "house", role: "prop", scatter: false, instances: move prop_insts }
+    let base_geo = art.Geometry.new()
+    base_geo.clusters.push(art.Cluster { sphere: [0.0f32, 0.0f32, 0.0f32, 1.0f32], coarse: [0u32, 36u32, 1u32, 0u32], fine: [0u32, 0u32, art.SCENE_INSTANCE, 0u32] })
+    painter.place_scenery(mut k, base_geo, [move proto], [], [], CutSetup { budget: 1u64 << 20u64, native: true, binding: 1u64 << 28u64 })?
+
+    // Warm up Frame 0 & Frame 1 so sun static cache and mirrors are populated.
+    let _ = painter.draw(mut k, p, Onset { cut: true, jitter: false })?
+    let _ = painter.draw(mut k, p, Onset { cut: false, jitter: false })?
+
+    // Frame 2 (steady static): unchanged scenery, shadow book, and visual instances upload 0 B;
+    // `frame` and `distant sun pose` upload only changed 256 B header slices (<< 38,848 B / 116,544 B).
+    let f2 = k.dev.stream.cmds.len()
+    let _ = painter.draw(mut k, p, Onset { cut: false, jitter: false })?
+    let (_, _, map2) = write_bytes_by_label(k, f2)
+    assert (map2.get_cloned("scenery places") ?? 0u64) == 0u64
+    assert (map2.get_cloned("local shadow book") ?? 0u64) == 0u64
+    assert (map2.get_cloned("visual instances") ?? 0u64) == 0u64
+    assert (map2.get_cloned("frame") ?? 0u64) <= 512u64
+    assert (map2.get_cloned("distant sun pose") ?? 0u64) <= 1024u64
+
+    // Frame 3 (move 20 actors): scenery & shadow book remain 0 B; frame & sun pose remain tiny.
+    for i in 0u64..20u64 { painter.scene[0u64].states[i].translation.x += 0.25f32 }
+    let f3 = k.dev.stream.cmds.len()
+    let _ = painter.draw(mut k, p, Onset { cut: false, jitter: false })?
+    let (_, _, map3) = write_bytes_by_label(k, f3)
+    assert (map3.get_cloned("scenery places") ?? 0u64) == 0u64
+    assert (map3.get_cloned("local shadow book") ?? 0u64) == 0u64
+    assert (map3.get_cloned("frame") ?? 0u64) <= 512u64
+    assert (map3.get_cloned("distant sun pose") ?? 0u64) <= 1024u64
+    assert (map3.get_cloned("visual instances") ?? 0u64) > 0u64
+
+    // Bounce.ask: skips identical probe lists and diffs partial changes.
+    let bounce = Bounce.new(mut k, 512u32, 8u32, 1u32, [])?
+    let probes: Vec<u32> = [i for i in 0u32..512u32]
+    let b0 = k.dev.stream.cmds.len()
+    bounce.ask(mut k.dev, probes.view_of())?
+    assert write_bytes_for(k, bounce.list, b0) == (512u64 * 4u64, 1u64)
+    let b1 = k.dev.stream.cmds.len()
+    bounce.ask(mut k.dev, probes.view_of())?
+    assert write_bytes_for(k, bounce.list, b1) == (0u64, 0u64)
+    probes[300u64] = 999u32
+    let b2 = k.dev.stream.cmds.len()
+    bounce.ask(mut k.dev, probes.view_of())?
+    assert write_bytes_for(k, bounce.list, b2) == (256u64, 1u64)
+
+    // Painter.update_morph_rows: skips identical morph weights and diffs partial edits.
+    let morphs: Vec<[u32; 4]> = [[i, 0u32, 0u32, 0u32] for i in 0u32..128u32]
+    let m0 = k.dev.stream.cmds.len()
+    painter.update_morph_rows(mut k, morphs.view_of())?
+    assert write_bytes_for(k, painter.scene[0u64].geometry.deltas, m0) == (128u64 * 16u64, 1u64)
+    let m1 = k.dev.stream.cmds.len()
+    painter.update_morph_rows(mut k, morphs.view_of())?
+    assert write_bytes_for(k, painter.scene[0u64].geometry.deltas, m1) == (0u64, 0u64)
+    morphs[96u64][1u64] = 42u32
+    let m2 = k.dev.stream.cmds.len()
+    painter.update_morph_rows(mut k, morphs.view_of())?
+    assert write_bytes_for(k, painter.scene[0u64].geometry.deltas, m2) == (256u64, 1u64)
+}

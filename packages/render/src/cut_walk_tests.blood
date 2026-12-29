@@ -144,3 +144,55 @@ test "diagnostic cut ranges count each plain and packed index once" {
     assert (begin, begin + count) == (557304u32, 579924u32)
     assert cut_index_span(false, 185768u32, 7540u32) == (begin, count)
 }
+
+test "CutWalk.write skips unchanged lists, diffs partial edits, and re-uploads on room or buffer change" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let room = 64000u64
+    let room2 = 80000u64
+    let choices = k.buffer(.Geometry, "walk choices", cut_choice_bytes(room2), gpu.BUF_STORAGE)?
+    let walk = CutWalk {}
+    let rows = 500u64
+    let live = Vec.filled<bool>(rows, true)
+
+    // Frame 0: initial plan uploads full list at listed_at(room) * WALK_ROW.
+    walk.plan(rows, room, |r: u64| -> CutPart { CutPart { nodes: [(r * 128u64).to_u32(), 128u32], live: live[r], posed: 0u32 } })
+    let full = walk.list.len() * 4u64
+    assert full >= 4000u64
+    let f0 = k.dev.stream.cmds.len()
+    walk.write(mut k.dev, choices, room)?
+    assert write_bytes_for(k, choices, f0) == (full, 1u64)
+    let card = Vec.filled<u8>(cut_choice_bytes(room2), 0u8)
+    let base = listed_at(room) * WALK_ROW
+    written_to(k, choices, f0, mut card)
+    assert card.view_of()[base..base + full] == std.pod.vec_as_bytes<WalkEntry>(walk.list)
+
+    // Frame 1: identical walk uploads 0 B.
+    let f1 = k.dev.stream.cmds.len()
+    walk.plan(rows, room, |r: u64| -> CutPart { CutPart { nodes: [(r * 128u64).to_u32(), 128u32], live: live[r], posed: 0u32 } })
+    walk.write(mut k.dev, choices, room)?
+    assert write_bytes_for(k, choices, f1) == (0u64, 0u64)
+
+    // Frame 2 + Frame 3: deactivate the last row (Frame 2 still visits once to clear; Frame 3 drops its blocks -> tail diff only).
+    live[rows - 1u64] = false
+    walk.plan(rows, room, |r: u64| -> CutPart { CutPart { nodes: [(r * 128u64).to_u32(), 128u32], live: live[r], posed: 0u32 } })
+    walk.write(mut k.dev, choices, room)?
+    let f3 = k.dev.stream.cmds.len()
+    walk.plan(rows, room, |r: u64| -> CutPart { CutPart { nodes: [(r * 128u64).to_u32(), 128u32], live: live[r], posed: 0u32 } })
+    walk.write(mut k.dev, choices, room)?
+    let (bytes3, calls3) = write_bytes_for(k, choices, f3)
+    assert bytes3 > 0u64 && bytes3 <= 1024u64 && calls3 == 1u64
+    let len3 = walk.list.len() * 4u64
+    written_to(k, choices, f3, mut card)
+    assert card.view_of()[base..base + len3] == std.pod.vec_as_bytes<WalkEntry>(walk.list)
+
+    // Changing `room` moves destination offset -> full re-upload at new offset.
+    let f4 = k.dev.stream.cmds.len()
+    walk.write(mut k.dev, choices, room2)?
+    assert write_bytes_for(k, choices, f4) == (len3, 1u64)
+
+    // Replacing `choices` buffer handle -> full re-upload into new buffer.
+    let choices2 = k.buffer(.Geometry, "walk choices 2", cut_choice_bytes(room2), gpu.BUF_STORAGE)?
+    let f5 = k.dev.stream.cmds.len()
+    walk.write(mut k.dev, choices2, room2)?
+    assert write_bytes_for(k, choices2, f5) == (len3, 1u64)
+}

@@ -75,3 +75,46 @@ test "a storm that goes back in time starts over" {
         assert !storm.clear
     }
 }
+
+test "Storm.prepare uploads only dirty rows and travel blocks and re-uploads on buffer growth" {
+    let k = Keeper.new(64u32, 64u32, 512u64 << 20u64)
+    let layout = plugin_frame_layout(mut k.dev)?
+    let programs = StormPrograms.new(mut k.dev, layout)?
+    let (_, depth) = k.seen(.Rest, "depth", pe_gpu_abi.ImageDesc { width: 64u32, height: 64u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: gpu.TEX_SAMPLED }, pe_gpu_abi.VIEW_2D)?
+    let storm = Storm.new(mut k, 1024u32)?
+    let seen = StormView { width: 64u32, height: 64u32, depth }
+    let rows: Vec<[f32; 4]> = [[1.0f32; 4] for _ in 0u32..256u32]
+    let travel: Vec<[f32; 4]> = [[2.0f32; 4] for _ in 0u32..144u32]
+    let n = StormCounts { clouds: 3u32, grounds: 1u32, sprites: 17408u32, tick: 1u32 }
+
+    // Frame 0: uploads full storm rows (4096 B) and storm travel (2304 B).
+    let f0 = k.dev.stream.cmds.len()
+    storm.prepare(mut k, programs, seen, rows.view_of(), travel.view_of(), n, false)?
+    assert write_bytes_for(k, storm.rows, f0) == (256u64 * 16u64, 1u64)
+    assert write_bytes_for(k, storm.travel, f0) == (144u64 * 16u64, 1u64)
+
+    // Frame 1: identical rows & travel upload 0 B.
+    let f1 = k.dev.stream.cmds.len()
+    storm.prepare(mut k, programs, seen, rows.view_of(), travel.view_of(), n, false)?
+    assert write_bytes_for(k, storm.rows, f1) == (0u64, 0u64)
+    assert write_bytes_for(k, storm.travel, f1) == (0u64, 0u64)
+
+    // Frame 2: single-row edits upload only one 256 B block per buffer.
+    rows[200u64] = [3.0f32, 4.0f32, 5.0f32, 6.0f32]
+    travel[100u64] = [7.0f32, 8.0f32, 9.0f32, 10.0f32]
+    let f2 = k.dev.stream.cmds.len()
+    storm.prepare(mut k, programs, seen, rows.view_of(), travel.view_of(), n, false)?
+    assert write_bytes_for(k, storm.rows, f2) == (256u64, 1u64)
+    assert write_bytes_for(k, storm.travel, f2) == (256u64, 1u64)
+
+    // Frame 3: growing beyond capacity recreates both buffers and uploads full contents.
+    let old_rows = storm.rows
+    let old_travel = storm.travel
+    for _ in 0u32..44u32 { rows.push([1.0f32; 4]) }
+    for _ in 0u32..112u32 { travel.push([2.0f32; 4]) }
+    let f3 = k.dev.stream.cmds.len()
+    storm.prepare(mut k, programs, seen, rows.view_of(), travel.view_of(), n, false)?
+    assert storm.rows != old_rows && storm.travel != old_travel
+    assert write_bytes_for(k, storm.rows, f3) == (300u64 * 16u64, 1u64)
+    assert write_bytes_for(k, storm.travel, f3) == (256u64 * 16u64, 1u64)
+}

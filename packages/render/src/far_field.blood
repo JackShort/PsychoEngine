@@ -220,6 +220,10 @@ priv struct FarFieldGpu {
     terrain_ic: u32
     instances_vb: Option<pe_gpu_abi.Buffer>
     instances_cap: u64
+    uniform_mirror: SentMirror = SentMirror.new(256u64)
+    instances_mirror: SentMirror = SentMirror.new(1024u64)
+    shadow_mat_mirrors: Vec<SentMirror> = []
+    shadow_light_mirrors: Vec<SentMirror> = []
     bind_group: Option<pe_gpu_abi.BindGroup>
     bound_ids: [u32; 4]
 }
@@ -2619,7 +2623,7 @@ priv fn FarField.prepare_stream(
                 g.instances_cap = cap
             }
             if g.instances_vb is .Some(vb) {
-                k.dev.queue_write_buffer(vb, 0u32, raw_inst.view_of())?
+                g.instances_mirror.send(mut k.dev, vb, raw_inst.view_of())?
             }
             f.gpu = .Some(move g)
         }
@@ -2793,7 +2797,7 @@ fn Painter.prepare_far_field_frame(mut t: Painter, mut k: Keeper, f: FrameBlock)
         if !t.extras.far_field.stands.is_empty() {
             t.extras.far_field.stands[0u64].link(mut k, t.extras.plugin_layout, pipes.own_layout, formats, pipes.lit, g.shadow_views)?
         }
-        k.dev.queue_write_buffer(g.uniform, 0u32, u.view_of())?
+        g.uniform_mirror.send(mut k.dev, g.uniform, u.view_of())?
         if g.shadow_pipe != pipes.cast.id {
             for group in g.shadow_groups { k.let_go([group.lease]) }
             g.shadow_groups.clear()
@@ -2806,6 +2810,8 @@ fn Painter.prepare_far_field_frame(mut t: Painter, mut k: Keeper, f: FrameBlock)
             }
             g.shadow_pipe = pipes.cast.id
         }
+        while g.shadow_mat_mirrors.len() < SUN_CASCADES { g.shadow_mat_mirrors.push(SentMirror.new(64u64)) }
+        while g.shadow_light_mirrors.len() < SUN_CASCADES { g.shadow_light_mirrors.push(SentMirror.new(16u64)) }
         for c in 0u64..SUN_CASCADES {
             let cards = !t.extras.far_field.stands.is_empty() && t.extras.far_field.stands[0u64].furthest[c] != 0u32
             if t.extras.far_field.cast_masks[c] == 0u32 && !cards { continue }
@@ -2813,10 +2819,10 @@ fn Painter.prepare_far_field_frame(mut t: Painter, mut k: Keeper, f: FrameBlock)
                 let light = t.extras.far_field.stands[0u64].sunlight[c]
                 let row = Vec.with_capacity<u8>(16u64)
                 for x in light.truncate().extend(light.w / std.num.max(1.0f32, t.light.sun.side.to_f32())).to_array() { far_push_f32_le(mut row, x) }
-                k.dev.queue_write_buffer(g.shadow_views, (c * 256u64 + 64u64).to_u32(), row.view_of())?
+                g.shadow_light_mirrors[c].send_at(mut k.dev, g.shadow_views, c * 256u64 + 64u64, row.view_of())?
             }
             let at = 8448u64 + c * 64u64
-            k.dev.queue_write_buffer(g.shadow_views, (c * 256u64).to_u32(), u[at..at + 64u64])?
+            g.shadow_mat_mirrors[c].send_at(mut k.dev, g.shadow_views, c * 256u64, u[at..at + 64u64])?
         }
         let stale = g.bind_group is .None
             || g.bound_ids[0u64] != want_ids[0u64]

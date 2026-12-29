@@ -118,6 +118,9 @@ pub struct Behind {
     starts: Vec<u32> = []
     pieces: Vec<PieceBox> = []
     args: Vec<PieceArgs> = []
+    pieces_mirror: SentMirror = SentMirror.new(1024u64)
+    draws_mirror: SentMirror = SentMirror.new(512u64)
+    sent_list: Option<(u32, u32)> = .None
     mode: BehindMode = .Off
     pays: BehindPays = BehindPays {}
     frame: u64 = 0u64
@@ -177,6 +180,9 @@ pub fn Behind.give_back(mut b: Behind, mut k: Keeper) {
     b.unbind(mut k)
     if b.buffers is .Some(own) { own.give_back(mut k) }
     b.buffers = .None
+    b.pieces_mirror.invalidate()
+    b.draws_mirror.invalidate()
+    b.sent_list = .None
     for one in ([b.lists[0u64], b.lists[1u64], b.lists[2u64], b.ring[0u64], b.ring[1u64], b.ring[2u64], b.tally]) { k.release_buffer(.Geometry, one) }
 }
 
@@ -198,9 +204,15 @@ pub fn Behind.prepare(mut b: Behind, mut k: Keeper, draws: [PieceDraw], boxes: [
     b.pieces.reserve(boxes.len())
     b.args.clear()
     b.starts.clear()
+    let any_zero = false
+    let strict_starts = true
+    let prev_first = 0u32
     for i in 0u64..draws.len() {
         let d = draws[i]
         let first = d.first_instance - row
+        if d.instances == 0u32 { any_zero = true }
+        if i > 0u64 && first <= prev_first { strict_starts = false }
+        prev_first = first
         b.args.push(PieceArgs { indices: d.indices, instances: 0u32, first_index: d.first_index, base: 0u32, first_instance: 0u32 })
         b.starts.push(first * 4u32)
         for n in first..first + d.instances {
@@ -218,12 +230,21 @@ pub fn Behind.prepare(mut b: Behind, mut k: Keeper, draws: [PieceDraw], boxes: [
         b.buffers = .Some(next)
     }
     let .Some(own) = b.buffers else { return }
-    k.dev.queue_write_buffer(own.pieces, 0u32, std.pod.vec_as_bytes<PieceBox>(b.pieces))?
-    for list in own.draws { k.dev.queue_write_buffer(list, 0u32, std.pod.vec_as_bytes<PieceArgs>(b.args))? }
-    for i in 0u64..BEHIND_LISTS {
-        let words = Vec.with_capacity<u8>(16u64)
-        for w in ([count.to_u32(), row, i.to_u32() + 1u32, 0u32]) { words.push_u32_le(w) }
-        k.dev.queue_write_buffer(b.lists[i], 0u32, words.view_of())?
+    b.pieces_mirror.send(mut k.dev, own.pieces, std.pod.vec_as_bytes<PieceBox>(b.pieces))?
+    // `piece_pack` in `visibility.wgsl` unconditionally overwrites `piece_draws[d].instances`
+    // for every draw that has >= 1 piece with a distinct `first` offset, and never reads
+    // `.instances` beforehand. Only when a draw has 0 pieces (or overlapping `first`) could a
+    // stale GPU instance count survive, in which case we force a full reset of all 3 buffers.
+    if any_zero || !strict_starts { b.draws_mirror.invalidate() }
+    b.draws_mirror.send_all(mut k.dev, own.draws, std.pod.vec_as_bytes<PieceArgs>(b.args))?
+    let list_key = (count.to_u32(), row)
+    if b.sent_list != .Some(list_key) {
+        for i in 0u64..BEHIND_LISTS {
+            let words = Vec.with_capacity<u8>(16u64)
+            for w in ([count.to_u32(), row, i.to_u32() + 1u32, 0u32]) { words.push_u32_le(w) }
+            k.dev.queue_write_buffer(b.lists[i], 0u32, words.view_of())?
+        }
+        b.sent_list = .Some(list_key)
     }
 }
 
