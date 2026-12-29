@@ -202,11 +202,39 @@ pub struct NetSession {
     view: ReplicaView
     replay: ClientReplay
     seat: ClientSeat
+    pub full_rollback: bool = false
+    pub rollback_config: WorldRollbackConfig = WorldRollbackConfig.default()
 }
 pub fn NetSession.new() -> NetSession {
-    NetSession { patches: PatchJournal.new(), view: ReplicaView.new(), replay: ClientReplay.new(), seat: ClientSeat.new() }
+    NetSession {
+        patches: PatchJournal.new(), view: ReplicaView.new(), replay: ClientReplay.new(), seat: ClientSeat.new()
+        full_rollback: false, rollback_config: WorldRollbackConfig.default()
+    }
+}
+pub fn NetSession.with_config(options: std.json.Value) -> NetSession {
+    let full_rb = client_flag(options, "fullRollback", false)
+    let rb_cfg = WorldRollbackConfig.from_json(options)
+    NetSession {
+        patches: PatchJournal.new(), view: ReplicaView.new(), replay: ClientReplay.new(), seat: ClientSeat.new()
+        full_rollback: full_rb, rollback_config: rb_cfg
+    }
+}
+pub fn NetSession.rollback_config_json(s: NetSession) -> str {
+    "{\"fullRollback\":${s.full_rollback},\"rollback\":${s.rollback_config.to_json()}}"
 }
 pub fn NetSession.command(mut s: NetSession, op: str, v: std.json.Value) -> Result<str, str> {
+    if op == "configure" {
+        if v.is_object() {
+            if client_has(v, "fullRollback") {
+                s.full_rollback = client_flag(v, "fullRollback", s.full_rollback)
+            }
+            s.rollback_config = WorldRollbackConfig.from_json(v)
+        }
+        return .Ok(s.rollback_config_json())
+    }
+    if op == "rollback_config" {
+        return .Ok(s.rollback_config_json())
+    }
     if op == "propose" || op == "dispatch" || op == "receipt" || op == "reject" || op == "align" {
         return playback_receipt(op, v)
     }

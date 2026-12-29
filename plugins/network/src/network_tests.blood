@@ -2900,3 +2900,45 @@ test "ue6_t1_d_world_rollback_predictor_full_run_reconcile_and_smoothing" {
     }
     assert predictor.max_visual_offset_m() < 0.002f32
 }
+
+test "ue6_t1_d_rollback_config_json_and_net_session_opt_in" {
+    // Default NetSession keeps full_rollback == false for 100% existing Rust parity.
+    let s_def = NetSession.new()
+    assert !s_def.full_rollback
+    let .Ok(cfg_def) = s_def.command("rollback_config", std.json.Value.Null) else { assert false; return }
+    assert cfg_def.contains("\"fullRollback\":false")
+
+    // Opt-in via NetSession.with_config parses rollback tuning cleanly.
+    let opts = std.json.Value.parse("{\"fullRollback\":true,\"maxRollbackTicks\":48,\"maxPendingInputs\":96,\"poseEpsilonM\":0.01,\"snapThresholdM\":3.5,\"smoothingHalfLifeMs\":80}") catch { _ => { assert false; return } }
+    let s_opt = NetSession.with_config(opts)
+    assert s_opt.full_rollback
+    assert s_opt.rollback_config.max_rollback_ticks == 48u32
+    assert s_opt.rollback_config.max_pending_inputs == 96u64
+    assert approx(s_opt.rollback_config.pose_epsilon_m, 0.01f32, 1.0e-5f32)
+    assert approx(s_opt.rollback_config.snap_threshold_m, 3.5f32, 1.0e-4f32)
+    assert approx(s_opt.rollback_config.smoothing_half_life_ms, 80.0f32, 1.0e-3f32)
+
+    // Dynamic "configure" command toggles fullRollback without disturbing patches/session state.
+    let toggle_off = std.json.Value.parse("{\"fullRollback\":false,\"maxRollbackTicks\":32}") catch { _ => { assert false; return } }
+    let .Ok(res_off) = s_opt.command("configure", toggle_off) else { assert false; return }
+    assert !s_opt.full_rollback && res_off.contains("\"fullRollback\":false") && res_off.contains("\"maxRollbackTicks\":32")
+    let .Ok(patches_json) = s_opt.command("patches", std.json.Value.Null) else { assert false; return }
+    assert patches_json.contains("\"applied\":[]")
+
+    // Command & authoritative pose JSON parsers roundtrip cleanly.
+    let cmd_v = std.json.Value.parse("{\"tick\":5,\"seat\":1,\"input\":{\"moveX\":1}}") catch { _ => { assert false; return } }
+    let cmds = parse_world_commands_json(cmd_v, 1u32, 0u8, "p")
+    assert cmds.len() == 1u64 && cmds[0u64].tick == 5u32 && cmds[0u64].seat == 1u8 && cmds[0u64].input_json.contains("\"moveX\":1")
+
+    let pose_v = std.json.Value.parse("{\"poses\":{\"rover\":{\"at\":[1.5,0.5,-2.0],\"rotation\":[0,0,0,1]}}}") catch { _ => { assert false; return } }
+    let poses = parse_authoritative_poses_json(pose_v, "")
+    let .Some(rp) = poses.get_view("rover") else { assert false; return }
+    assert approx(rp.at[0u64], 1.5f32, 1.0e-4f32) && approx(rp.at[2u64], -2.0f32, 1.0e-4f32)
+    let rp_json = rp.to_json()
+    let rp_back_v = std.json.Value.parse(rp_json) catch { _ => { assert false; return } }
+    let rp_back = PredictedPose.read(rp_back_v)
+    assert approx(rp_back.at[0u64].to_f32(), 1.5f32, 1.0e-4f32)
+    assert approx(rp_back.at[1u64].to_f32(), 0.5f32, 1.0e-4f32)
+    assert approx(rp_back.at[2u64].to_f32(), -2.0f32, 1.0e-4f32)
+    assert approx(rp_back.rotation[3u64].to_f32(), 1.0f32, 1.0e-4f32)
+}

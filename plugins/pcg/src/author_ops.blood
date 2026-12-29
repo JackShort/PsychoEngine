@@ -684,7 +684,22 @@ priv fn scatter_summary_json(data: ScatterResult) -> std.json.Value {
 }
 
 pub fn instances_preview(p: PcgProject, _space: AuthoredSpace, item: std.json.Value, args: std.json.Value) -> std.json.Value fails { PcgError } {
-    let sc = Scatter.from_json(item)?
+    let raw_gpu = match jget(item, "gpuPlan") {
+        .Some(v) => v
+        .None => jget(args, "gpuPlan") ?? jnull()
+    }
+    let raw_higen = match jget(item, "higen") {
+        .Some(v) => v
+        .None => jget(args, "higen") ?? jnull()
+    }
+    let gpu_opts = PcgGpuPlanOptions.from_json(raw_gpu)?
+    let higen_opts = PcgHiGenOptions.from_json(raw_higen)?
+    let clean_item = if jhas(item, "gpuPlan") || jhas(item, "higen") {
+        jremove(jremove(jclone(item), "gpuPlan"), "higen")
+    } else {
+        item
+    }
+    let sc = Scatter.from_json(clean_item)?
     let pw: Option<PhysicsWorld> = if sc.clearance is .Some(_) { .Some(AuthoredSpace.new(p)?.physics) } else { .None }
     let data = sc.build_for_project(p, pw)?
     let rep = scatter_summary_json(data)
@@ -711,6 +726,12 @@ pub fn instances_preview(p: PcgProject, _space: AuthoredSpace, item: std.json.Va
     }
     o.put("placements", jlist(move pls))
     if end < data.placements.len() { o.put("nextOffset", ju64(end)) } else { o.put("nextOffset", jnull()) }
+    if gpu_opts.enabled {
+        o.put("gpuPlan", pcg_scatter_gpu_plan_report(p, sc, gpu_opts)?)
+    }
+    if higen_opts.enabled {
+        o.put("higen", pcg_scatter_higen_report(p, sc, higen_opts)?)
+    }
     o.build()
 }
 
@@ -2606,9 +2627,39 @@ pub fn pcg_generate(mut p: PcgProject, args: std.json.Value) -> std.json.Value f
     if spec is .Null { fail pcg_err("Provide a PCG graph recipe") }
     let graph = PcgGraph.from_json(spec)?
 
+    // Optional UE6-T2-C modes (args override recipe; 100% no-op when omitted/disabled).
+    let higen_opt: Option<PcgHiGenOptions> = match jget(args, "higen") {
+        .Some(hv) => {
+            let ho = PcgHiGenOptions.from_json(hv)?
+            if ho.enabled { .Some(move ho) } else { .None }
+        }
+        .None => graph.higen.take()
+    }
+    let hlod_opt: Option<PcgHlodOptions> = match jget(args, "hlod") {
+        .Some(hv) => {
+            let ho = PcgHlodOptions.from_json(hv)?
+            if ho.enabled { .Some(move ho) } else { .None }
+        }
+        .None => graph.hlod.take()
+    }
+    let gpu_opt: Option<PcgGpuPlanOptions> = match jget(args, "gpuPlan") {
+        .Some(gv) => {
+            let go = PcgGpuPlanOptions.from_json(gv)?
+            if go.enabled { .Some(move go) } else { .None }
+        }
+        .None => graph.gpu_plan.take()
+    }
+
     let prior = originals_map(old_val)
     let need_space = graph.needs_space()
-    let eval = if prior.is_empty() {
+    let eval = if graph.nodes.is_empty() && (!(higen_opt is .None) || !(gpu_opt is .None)) {
+        PcgResult {
+            spawns: Vec.new<PcgSpawn>()
+            stats: pe_codec.SortedMap.new<PcgNodeStats>()
+            bounds: [-32.0f32, -32.0f32, 32.0f32, 32.0f32]
+            sink_count: 0u64
+        }
+    } else if prior.is_empty() {
         let space_opt: Option<AuthoredSpace> = if need_space { .Some(AuthoredSpace.new(p)?) } else { .None }
         graph.evaluate(p, space_opt)?
     } else {
@@ -2765,10 +2816,32 @@ pub fn pcg_generate(mut p: PcgProject, args: std.json.Value) -> std.json.Value f
             stats_o.push_unique(sk.to_owned(), ns.to_json())
         }
     }
-    let info_o = JObj.with_capacity(3u64)
-    info_o.push_unique("entities", ju64(outputs.len()))
-    info_o.push_unique("instances", ju64(spawned_roots))
-    info_o.push_unique("nodes", stats_o.build())
+    let info_o = JObj.new()
+    info_o.put("entities", ju64(outputs.len()))
+    info_o.put("instances", ju64(spawned_roots))
+    info_o.put("nodes", stats_o.build())
+
+    let higen_cells = Vec.new<HlodCellInput>()
+    let higen_assets = Vec.new<HlodMeshAsset>()
+    let higen_mats = Vec.new<HlodMaterialSpec>()
+    if higen_opt is .Some(hopts) {
+        let (hrep, hcells, hassets, hmats) = pcg_run_higen_report(graph.seed, p, hopts, eval.bounds)?
+        info_o.put("higen", move hrep)
+        higen_cells = move hcells
+        higen_assets = move hassets
+        higen_mats = move hmats
+    }
+    if gpu_opt is .Some(gopts) {
+        let grep = pcg_run_gpu_plan_report(graph, p, gopts, eval.bounds)?
+        info_o.put("gpuPlan", move grep)
+    }
+    if hlod_opt is .Some(lopts) {
+        let lrep = pcg_run_hlod_report(
+            p, eval.spawns.view_of(), higen_cells.view_of(),
+            higen_assets.view_of(), higen_mats.view_of(), lopts,
+        )?
+        info_o.put("hlod", move lrep)
+    }
 
     let before_world = pe_codec.SortedMap.new<pe_math.Mat4>()
     for i in 0u64..p.entities.len() {
@@ -2967,9 +3040,20 @@ priv fn evaluate_single_item(p: PcgProject, op: str, item: std.json.Value, args:
         return assemble_ragdoll_json(item)?
     }
     if op == "geometry.mesh" {
-        let rec = GeometryRecipe.from_json(item)?
+        let raw_hlod = match jget(item, "hlod") {
+            .Some(v) => v
+            .None => jget(args, "hlod") ?? jnull()
+        }
+        let hlod_opts = PcgHlodOptions.from_json(raw_hlod)?
+        let clean_item = if jhas(item, "hlod") { jremove(jclone(item), "hlod") } else { item }
+        let rec = GeometryRecipe.from_json(clean_item)?
         let prod = rec.build(t)?
-        return mesh_report(prod, args)?
+        let rep = mesh_report(prod, args)?
+        if hlod_opts.enabled && !prod.levels.is_empty() {
+            let hrep = pcg_mesh_hlod_report(prod.levels[0u64], hlod_opts, raw_hlod)?
+            rep = jset(rep, "hlod", move hrep)
+        }
+        return rep
     }
     fail pcg_err("Unknown geometry query $op")
 }
