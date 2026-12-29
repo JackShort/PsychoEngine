@@ -1,0 +1,618 @@
+/// Comprehensive test suite for UE 5.6/UE6 Runtime GPU Compute PCG (`gpu_pcg.blood`),
+/// Hi-Gen Hierarchical Cell Streaming (`higen.blood`), and Multi-Tier Spatial Cell
+/// HLOD Baker with QEM simplification (`hlod.blood`).
+namespace pe_pcg
+
+priv fn ue6_near_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn make_test_hilly_terrain_with_water() -> Terrain {
+    let t = Terrain.default()
+    t.form = .Hills
+    t.water = .Sea
+    t.seed = 2026u32
+    t.elevation = 2.0f32
+    t.relief = 9.0f32
+    t.wavelength = 24.0f32
+    t.brushes.push(Brush { center: [18.0f32, 12.0f32], radius: 14.0f32, core: 0.2f32, add: 14.0f32, level: .None })
+    t.brushes.push(Brush { center: [-22.0f32, -16.0f32], radius: 20.0f32, core: 0.4f32, add: -12.0f32, level: .None })
+    t
+}
+
+// ============================================================================
+// 1. Runtime GPU Compute PCG: WGSL Contract, 10,000-Instance Oracle & Indirect Draw
+// ============================================================================
+
+test "ue6_gpu_pcg_wgsl_10k_scatter_filter_compact_and_indirect" {
+    // 1. Validate WGSL source contract & exact ABI byte packing sizes
+    assert validate_pcg_wgsl_contract(WGSL_PCG_SCATTER)
+
+    let terrain = make_test_hilly_terrain_with_water()
+    let bounds: [f32; 4] = [-50.0f32, -50.0f32, 50.0f32, 50.0f32]
+    let hf = bake_terrain_heightfield(terrain, bounds, 65u32, 65u32)?
+
+    // Build 33x33 biome density mask (0.1..1.0 gradient with zero-density road strip)
+    let mask_vals = Vec.with_capacity<f32>(33u64 * 33u64)
+    for rz in 0u32..33u32 {
+        for rx in 0u32..33u32 {
+            let fx = rx.to_f32() / 32.0f32
+            let fz = rz.to_f32() / 32.0f32
+            let on_road = std.f32.abs(fx - 0.5f32) < 0.06f32
+            mask_vals.push(if on_road { 0.0f32 } else { 0.25f32 + 0.75f32 * fz })
+        }
+    }
+    let mask = GpuPcgFieldGrid {
+        origin_x: -50.0f32, origin_z: -50.0f32,
+        step_x: 100.0f32 / 32.0f32, step_z: 100.0f32 / 32.0f32,
+        cols: 33u32, rows: 33u32, values: move mask_vals,
+    }
+
+    // Exclusion discs (clearing around origin + landmark boulder)
+    let exclusions: [[f32; 4]; 2] = [
+        [0.0f32, 0.0f32, 100.0f32, 1.0f32],    // radius 10m
+        [25.0f32, -20.0f32, 64.0f32, 2.0f32],  // radius 8m
+    ]
+
+    // 100 x 100 = 10,000 candidate scatter grid!
+    let graph = GpuPcgGraph.default(7777u32, bounds, 100u32, 100u32)
+    graph.jitter_fraction = 0.45f32
+    graph.align_normal = true
+    graph.height_range = .Some([-0.2f32, 12.0f32])
+    graph.max_slope_degrees = .Some(30.0f32)
+    graph.water_y = 0.5f32
+    graph.max_water_depth = .Some(0.25f32)
+    graph.density = 0.85f32
+    graph.mask_range = [0.10f32, 1.0f32]
+    graph.yaw_degrees = [0.0f32, 360.0f32]
+    graph.max_tilt_degrees = 8.0f32
+    graph.scale_range = [0.75f32, 1.35f32]
+    graph.y_offset = 0.05f32
+    graph.max_instances = 10_000u32
+    graph.mesh_id = 5u32
+    graph.material_id = 9u32
+    graph.mesh_index_count = 192u32
+    graph.first_index = 12u32
+
+    let plan = graph.compile(.Some(hf), .Some(mask), exclusions)?
+    assert plan.dispatch.total_candidates == 10_000u32
+    assert plan.dispatch.scatter_workgroups == 157u32 // ceil(10000/64)
+    assert plan.dispatch.prefix_workgroups == 1u32
+    assert plan.dispatch.compact_workgroups == 157u32
+    assert plan.pack_config_bytes().len() == 96u64
+    assert plan.pack_field_bytes().len() == 64u64
+    assert plan.pack_exclusions_bytes().len() == 32u64
+
+    let res = evaluate_gpu_pcg_cpu(plan)
+    assert res.indirect.total_evaluated == 10_000u32
+    assert res.indirect.total_accepted + res.indirect.total_rejected == 10_000u32
+    assert res.indirect.instance_count == res.instances.len().to_u32()
+    assert res.indirect.instance_count > 1000u32
+    assert res.indirect.instance_count < 9000u32
+    assert res.indirect.index_count == 192u32
+    assert res.indirect.first_index == 12u32
+    assert res.indirect.base_vertex == 0i32
+    assert res.indirect.first_instance == 0u32
+
+    // Verify all rejection channels actively fired
+    assert res.rejected.height > 0u32 || res.rejected.water > 0u32
+    assert res.rejected.slope > 0u32
+    assert res.rejected.mask > 0u32
+    assert res.rejected.density > 0u32
+    assert res.rejected.exclusion > 0u32
+    let rej_sum = res.rejected.height + res.rejected.slope + res.rejected.water
+        + res.rejected.mask + res.rejected.density + res.rejected.exclusion
+    assert rej_sum == res.indirect.total_rejected
+
+    // Verify exact DrawIndexedIndirect 20-byte WebGPU little-endian layout
+    let ind_bytes = res.pack_indirect_bytes()
+    assert ind_bytes.len() == 32u64
+    let inst_bytes = res.pack_instances_bytes()
+    assert inst_bytes.len() == res.instances.len() * 64u64
+    let read_u32 = |off: u64| -> u32 {
+        ind_bytes[off].to_u32()
+            | (ind_bytes[off + 1u64].to_u32() << 8u32)
+            | (ind_bytes[off + 2u64].to_u32() << 16u32)
+            | (ind_bytes[off + 3u64].to_u32() << 24u32)
+    }
+    assert read_u32(0u64) == 192u32                         // indexCount
+    assert read_u32(4u64) == res.indirect.instance_count    // instanceCount
+    assert read_u32(8u64) == 12u32                          // firstIndex
+    assert read_u32(12u64) == 0u32                          // baseVertex
+    assert read_u32(16u64) == 0u32                          // firstInstance
+
+    // Verify EVERY single compacted instance satisfies ALL bounds, slope, water, exclusion,
+    // scale, quaternion normalization, mesh/material tagging, and strictly ascending slot order!
+    let min_ny = std.f32.cos(f32_to_rad(30.0f32))
+    let prev_slot: i64 = -1i64
+    for i in 0u64..res.instances.len() {
+        let inst = res.instances[i]
+        let p = inst.translation()
+        let sc = inst.scale()
+        let q = inst.rotation()
+        let n = inst.normal()
+        let mv = inst.mask_value()
+        let ids = std.simd.u32x4.to_array(inst.ids)
+
+        assert p[0u64] >= -50.0f32 && p[0u64] <= 50.0f32
+        assert p[2u64] >= -50.0f32 && p[2u64] <= 50.0f32
+        let ground_y = p[1u64] - 0.05f32
+        assert ground_y >= -0.2f32 - 1.0e-5f32 && ground_y <= 12.0f32 + 1.0e-5f32
+        assert (0.5f32 - ground_y) <= 0.25f32 + 1.0e-5f32
+        assert n[1u64] >= min_ny - 1.0e-5f32
+        assert mv >= 0.10f32 - 1.0e-5f32 && mv <= 1.0f32 + 1.0e-5f32
+        assert sc >= 0.75f32 - 1.0e-5f32 && sc <= 1.35f32 + 1.0e-5f32
+
+        let qlen = std.f32.sqrt(q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64])
+        assert ue6_near_f32(qlen, 1.0f32, 1.0e-4f32)
+
+        for ei in 0u64..2u64 {
+            let dx = p[0u64] - exclusions[ei][0u64]
+            let dz = p[2u64] - exclusions[ei][1u64]
+            assert dx * dx + dz * dz >= exclusions[ei][2u64] - 1.0e-4f32
+        }
+
+        assert ids[0u64].to_i64() > prev_slot
+        prev_slot = ids[0u64].to_i64()
+        assert ids[2u64] == 5u32
+        assert ids[3u64] == 9u32
+    }
+
+    // Verify max_instances cap truncates compacted output cleanly while tracking total_accepted
+    graph.max_instances = 512u32
+    let hf2 = bake_terrain_heightfield(terrain, bounds, 65u32, 65u32)?
+    let capped_plan = graph.compile(.Some(hf2), .None, exclusions)?
+    let capped_res = evaluate_gpu_pcg_cpu(capped_plan)
+    assert capped_res.indirect.instance_count == 512u32
+    assert capped_res.instances.len() == 512u64
+    assert capped_res.indirect.total_accepted > 512u32
+    assert capped_res.rejected.capped == capped_res.indirect.total_accepted - 512u32
+}
+
+test "ue6_gpu_pcg_simpool_1t_4t_bit_exact_and_gpu_abi_encode" {
+    let terrain = make_test_hilly_terrain_with_water()
+    let bounds: [f32; 4] = [-40.0f32, -40.0f32, 40.0f32, 40.0f32]
+    let hf = bake_terrain_heightfield(terrain, bounds, 33u32, 33u32)?
+    let graph = GpuPcgGraph.default(4242u32, bounds, 64u32, 64u32)
+    graph.align_normal = true
+    graph.max_slope_degrees = .Some(32.0f32)
+    graph.water_y = 0.0f32
+    graph.max_water_depth = .Some(0.1f32)
+    graph.density = 0.75f32
+    graph.max_tilt_degrees = 6.0f32
+
+    let plan = graph.compile(.Some(hf), .None, [])?
+    let seq = evaluate_gpu_pcg_cpu(plan)
+    let p1 = std.sync.SimPool.with_threads<GpuPcgEvalResult>(1u64, || evaluate_gpu_pcg_cpu_parallel(plan))
+    let p4 = std.sync.SimPool.with_threads<GpuPcgEvalResult>(4u64, || evaluate_gpu_pcg_cpu_parallel(plan))
+
+    assert seq.indirect == p1.indirect
+    assert seq.indirect == p4.indirect
+    assert seq.rejected == p1.rejected
+    assert seq.rejected == p4.rejected
+    assert seq.digest() == p1.digest()
+    assert seq.digest() == p4.digest()
+    assert seq.instances.len() == p4.instances.len()
+    for i in 0u64..seq.instances.len() {
+        assert GpuPcgInstanceGpu.bits_eq(seq.instances[i], p4.instances[i])
+    }
+
+    // Encode real `pe_gpu_abi` 3-pass compute + DrawIndexedIndirect onto CommandStream
+    let dev = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 1u64)
+    dev.begin_frame()
+    let pipe = GpuPcgDevicePipeline.create_for_plan(mut dev, plan) catch { _ => { assert false; return } }
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    pipe.encode_compute(mut enc, plan)
+    pipe.encode_indirect_draw(mut enc)
+    assert pipe.dispatches_encoded == 3u64
+    assert enc.stream.compute_dispatches == 3u32
+    assert enc.stream.draw_calls == 1u32
+    assert dev.stream.cmd_count > 10u32
+}
+
+// ============================================================================
+// 2. Hi-Gen Hierarchical Cell Partitioning (256m -> 64m -> 16m Streaming)
+// ============================================================================
+
+test "ue6_higen_3tier_streaming_walk_inheritance_and_order_invariance" {
+    let terrain = make_test_hilly_terrain_with_water()
+    let cfg = HiGenConfig.default_open_world(9090u32)
+    let streamer = HiGenStreamer.new(move cfg)?
+
+    // Step 1: Initial cold load at origin (0, 0)
+    let r0 = streamer.update_focus(8.0f32, 8.0f32, terrain)?
+    assert r0.tiers.len() == 3u64
+    assert r0.tiers[0u64].loaded == 9u32 && r0.tiers[0u64].reused == 0u32   // 3x3 macro 256m
+    assert r0.tiers[1u64].loaded == 9u32 && r0.tiers[1u64].reused == 0u32   // 3x3 mid 64m
+    assert r0.tiers[2u64].loaded == 25u32 && r0.tiers[2u64].reused == 0u32  // 5x5 micro 16m
+    assert r0.total_resident_instances > 0u64
+
+    // Step 2: Move within the SAME 16m cell -> 100% cache hits, ZERO regeneration!
+    let r1 = streamer.update_focus(10.5f32, 11.0f32, terrain)?
+    assert r1.total_loaded == 0u32
+    assert r1.total_evicted == 0u32
+    assert r1.tiers[0u64].reused == 9u32
+    assert r1.tiers[1u64].reused == 9u32
+    assert r1.tiers[2u64].reused == 25u32
+
+    // Step 3: Cross ONE 16m micro cell boundary -> only 5 new micro cells load; 20 reused, macro/mid 100% reused!
+    let r2 = streamer.update_focus(20.0f32, 11.0f32, terrain)?
+    assert r2.tiers[0u64].loaded == 0u32 && r2.tiers[0u64].reused == 9u32
+    assert r2.tiers[1u64].loaded == 0u32 && r2.tiers[1u64].reused == 9u32
+    assert r2.tiers[2u64].loaded == 5u32 && r2.tiers[2u64].reused == 20u32
+
+    // Step 4: Walk across multiple 64m and 256m cell boundaries -> incremental loads + hysteresis eviction!
+    let total_evicted_walk: u32 = 0u32
+    for step in 1i32..14i32 {
+        let fx = 20.0f32 + step.to_f32() * 24.0f32
+        let fz = 11.0f32 + step.to_f32() * 18.0f32
+        let rep = streamer.update_focus(fx, fz, terrain)?
+        total_evicted_walk += rep.total_evicted
+        for ti in 0u64..3u64 {
+            assert rep.tiers[ti].resident_cells <= streamer.config.tiers[ti].cache_capacity
+        }
+    }
+    assert total_evicted_walk > 0u32
+
+    // Step 5: Verify strict parent-to-child exclusion inheritance (ZERO child spawns inside parent discs!)
+    let micro_fc = higen_world_to_cell(332.0f32, 245.0f32, 16.0f32)
+    let checked_micro_cells: u32 = 0u32
+    let checked_child_instances: u64 = 0u64
+    let dz = -2i32
+    while dz <= 2i32 {
+        let dx = -2i32
+        while dx <= 2i32 {
+            let mcx = micro_fc[0u64] + dx
+            let mcz = micro_fc[1u64] + dz
+            if streamer.caches[2u64].get_cloned(mcx, mcz) is .Some(mcell) {
+                checked_micro_cells += 1u32
+                let mid_cx = higen_floor_div(mcx, 4i32)
+                let mid_cz = higen_floor_div(mcz, 4i32)
+                let .Some(mid_cell) = streamer.caches[1u64].get_cloned(mid_cx, mid_cz) else { assert false; return }
+                let macro_cx = higen_floor_div(mid_cx, 4i32)
+                let macro_cz = higen_floor_div(mid_cz, 4i32)
+                let .Some(macro_cell) = streamer.caches[0u64].get_cloned(macro_cx, macro_cz) else { assert false; return }
+
+                for ii in 0u64..mcell.eval.instances.len() {
+                    checked_child_instances += 1u64
+                    let p = mcell.eval.instances[ii].translation()
+                    // Must not overlap ANY parent (mid_64m) or grandparent (macro_256m) exclusion disc!
+                    for ei in 0u64..mid_cell.emitted_exclusions.len() {
+                        let ex = mid_cell.emitted_exclusions[ei]
+                        let ex_dx = p[0u64] - ex[0u64]
+                        let ex_dz = p[2u64] - ex[1u64]
+                        assert ex_dx * ex_dx + ex_dz * ex_dz >= ex[2u64] - 1.0e-3f32
+                    }
+                    for ei in 0u64..macro_cell.emitted_exclusions.len() {
+                        let ex = macro_cell.emitted_exclusions[ei]
+                        let ex_dx = p[0u64] - ex[0u64]
+                        let ex_dz = p[2u64] - ex[1u64]
+                        assert ex_dx * ex_dx + ex_dz * ex_dz >= ex[2u64] - 1.0e-3f32
+                    }
+                }
+            }
+            dx += 1i32
+        }
+        dz += 1i32
+    }
+    assert checked_micro_cells == 25u32
+    assert checked_child_instances > 0u64
+
+    // Step 6: Walk-Order Independence (North->East == East->North == Direct Teleport, incl. negative coords!)
+    let target_x = -195.0f32
+    let target_z = 275.0f32
+
+    let s_ne = HiGenStreamer.new(HiGenConfig.default_open_world(9090u32))?
+    let _ = s_ne.update_focus(0.0f32, 0.0f32, terrain)?
+    let _ = s_ne.update_focus(0.0f32, 140.0f32, terrain)?
+    let _ = s_ne.update_focus(0.0f32, target_z, terrain)?
+    let _ = s_ne.update_focus(-100.0f32, target_z, terrain)?
+    let _ = s_ne.update_focus(target_x, target_z, terrain)?
+
+    let s_en = HiGenStreamer.new(HiGenConfig.default_open_world(9090u32))?
+    let _ = s_en.update_focus(0.0f32, 0.0f32, terrain)?
+    let _ = s_en.update_focus(-100.0f32, 0.0f32, terrain)?
+    let _ = s_en.update_focus(target_x, 0.0f32, terrain)?
+    let _ = s_en.update_focus(target_x, 140.0f32, terrain)?
+    let _ = s_en.update_focus(target_x, target_z, terrain)?
+
+    let s_tp = HiGenStreamer.new(HiGenConfig.default_open_world(9090u32))?
+    let _ = s_tp.update_focus(target_x, target_z, terrain)?
+
+    let d_ne = s_ne.focus_window_digest(target_x, target_z)
+    let d_en = s_en.focus_window_digest(target_x, target_z)
+    let d_tp = s_tp.focus_window_digest(target_x, target_z)
+    assert d_ne == d_en
+    assert d_ne == d_tp
+}
+
+test "ue6_higen_lru_cache_o1_eviction_and_simpool_determinism" {
+    // Direct O(1) LRU cache ordering & backward-shift hash deletion verification
+    let terrain = Terrain.default()
+    let cfg = HiGenConfig.default_open_world(31415u32)
+    let spec0 = cfg.tiers[0u64]
+    let cache = HiGenTierCache.new(3u32)
+
+    let c0 = generate_higen_cell(31415u32, 0u32, spec0, 0i32, 0i32, HiGenParentContext.none(), terrain)?
+    let c1 = generate_higen_cell(31415u32, 0u32, spec0, 1i32, 0i32, HiGenParentContext.none(), terrain)?
+    let c2 = generate_higen_cell(31415u32, 0u32, spec0, 2i32, 0i32, HiGenParentContext.none(), terrain)?
+    let c3 = generate_higen_cell(31415u32, 0u32, spec0, 3i32, 0i32, HiGenParentContext.none(), terrain)?
+
+    assert cache.insert(move c0) == 0u32
+    assert cache.insert(move c1) == 0u32
+    assert cache.insert(move c2) == 0u32
+    assert cache.live_count == 3u32
+    // Touch (0,0) so (1,0) becomes LRU tail!
+    assert cache.touch(0i32, 0i32)
+    assert cache.insert(move c3) == 1u32
+    assert cache.live_count == 3u32
+    assert cache.contains(0i32, 0i32)
+    assert !cache.contains(1i32, 0i32) // evicted LRU!
+    assert cache.contains(2i32, 0i32)
+    assert cache.contains(3i32, 0i32)
+
+    // Parallel batch Hi-Gen cell generation 1T == 4T bit-exact
+    let coords = Vec.new<[i32; 2]>()
+    let parents = Vec.new<HiGenParentContext>()
+    for i in -2i32..2i32 {
+        coords.push([i, i + 1i32])
+        parents.push(HiGenParentContext.none())
+    }
+    let g1 = std.sync.SimPool.with_threads<Vec<Option<HiGenCellData>>>(1u64, || {
+        generate_higen_cells_parallel(31415u32, 0u32, spec0, coords.view_of(), parents.view_of(), terrain)
+    })
+    let g4 = std.sync.SimPool.with_threads<Vec<Option<HiGenCellData>>>(4u64, || {
+        generate_higen_cells_parallel(31415u32, 0u32, spec0, coords.view_of(), parents.view_of(), terrain)
+    })
+    assert g1.len() == 4u64 && g4.len() == 4u64
+    for i in 0u64..4u64 {
+        let .Some(a) = g1[i] else { assert false; return }
+        let .Some(b) = g4[i] else { assert false; return }
+        assert a.digest_hex == b.digest_hex
+        assert a.eval.indirect == b.eval.indirect
+    }
+}
+
+// ============================================================================
+// 3. Automated Multi-Tier Spatial Cell HLOD Baker (HLOD0 + QEM HLOD1 + HLOD2)
+// ============================================================================
+
+priv fn make_hlod_test_assets_and_materials() -> (Vec<HlodMeshAsset>, Vec<HlodMaterialSpec>) fails { PcgError } {
+    let assets = Vec.new<HlodMeshAsset>()
+    // Mesh 1: Subdivided building block (6 * 4 * 4 * 2 = 192 triangles)
+    assets.push(HlodMeshAsset { mesh_id: 1u32, mesh: hlod_make_subdivided_box(8.0f32, 10.0f32, 6.0f32, 4u32, 4u32, 4u32)? })
+    // Mesh 2: Tree trunk cylinder (12 radial * 4 height * 2 + 24 caps = 120 triangles)
+    assets.push(HlodMeshAsset { mesh_id: 2u32, mesh: hlod_make_cylinder(0.45f32, 0.25f32, 4.5f32, 12u32, 4u32)? })
+    // Mesh 3: Tree canopy UV sphere (10 rings * 14 sectors = 252 triangles)
+    assets.push(HlodMeshAsset { mesh_id: 3u32, mesh: hlod_make_uv_sphere(2.8f32, 5.5f32, 10u32, 14u32)? })
+    // Mesh 4: Boulder UV sphere (8 rings * 12 sectors = 168 triangles)
+    assets.push(HlodMeshAsset { mesh_id: 4u32, mesh: hlod_make_uv_sphere(1.4f32, 1.0f32, 8u32, 12u32)? })
+
+    let mats = Vec.new<HlodMaterialSpec>()
+    mats.push(HlodMaterialSpec {
+        material_id: 10u32, base_color: [0.72f32, 0.34f32, 0.24f32],
+        roughness: 0.82f32, metallic: 0.0f32, emissive: [0.0f32, 0.0f32, 0.0f32], opacity: 1.0f32,
+    })
+    mats.push(HlodMaterialSpec {
+        material_id: 20u32, base_color: [0.36f32, 0.24f32, 0.14f32],
+        roughness: 0.90f32, metallic: 0.0f32, emissive: [0.0f32, 0.0f32, 0.0f32], opacity: 1.0f32,
+    })
+    mats.push(HlodMaterialSpec {
+        material_id: 30u32, base_color: [0.16f32, 0.48f32, 0.18f32],
+        roughness: 0.72f32, metallic: 0.0f32, emissive: [0.0f32, 0.0f32, 0.0f32], opacity: 1.0f32,
+    })
+    mats.push(HlodMaterialSpec {
+        material_id: 40u32, base_color: [0.46f32, 0.47f32, 0.50f32],
+        roughness: 0.85f32, metallic: 0.08f32, emissive: [0.0f32, 0.0f32, 0.0f32], opacity: 1.0f32,
+    })
+    (move assets, move mats)
+}
+
+priv fn make_multi_building_tree_cell(cx: i32, cz: i32) -> HlodCellInput {
+    let ox = cx.to_f32() * 64.0f32
+    let oz = cz.to_f32() * 64.0f32
+    let insts = Vec.new<HlodSourceInstance>()
+
+    // 3 buildings (brick material 10)
+    insts.push(HlodSourceInstance { mesh_id: 1u32, material_id: 10u32, transform: Transform.at(ox + 12.0f32, 0.0f32, oz + 14.0f32) })
+    insts.push(HlodSourceInstance {
+        mesh_id: 1u32, material_id: 10u32,
+        transform: Transform { translation: [ox + 34.0f32, 0.0f32, oz + 18.0f32], rotation: UNIT_QUAT_F32, scale: [1.2f32, 1.4f32, 1.1f32] },
+    })
+    insts.push(HlodSourceInstance {
+        mesh_id: 1u32, material_id: 10u32,
+        transform: Transform { translation: [ox + 22.0f32, 0.0f32, oz + 44.0f32], rotation: UNIT_QUAT_F32, scale: [0.9f32, 0.8f32, 1.3f32] },
+    })
+
+    // 6 trees (each = trunk mesh 2 / mat 20 + canopy mesh 3 / mat 30)
+    let tree_xy: [[f32; 2]; 6] = [
+        [6.0f32, 34.0f32], [14.0f32, 54.0f32], [46.0f32, 8.0f32],
+        [54.0f32, 28.0f32], [48.0f32, 48.0f32], [32.0f32, 34.0f32],
+    ]
+    for i in 0u64..6u64 {
+        let tx = ox + tree_xy[i][0u64]
+        let tz = oz + tree_xy[i][1u64]
+        insts.push(HlodSourceInstance { mesh_id: 2u32, material_id: 20u32, transform: Transform.at(tx, 0.0f32, tz) })
+        insts.push(HlodSourceInstance { mesh_id: 3u32, material_id: 30u32, transform: Transform.at(tx, 0.0f32, tz) })
+    }
+
+    // 3 granite boulders (mesh 4 / mat 40)
+    insts.push(HlodSourceInstance { mesh_id: 4u32, material_id: 40u32, transform: Transform.at(ox + 24.0f32, 0.0f32, oz + 26.0f32) })
+    insts.push(HlodSourceInstance { mesh_id: 4u32, material_id: 40u32, transform: Transform.at(ox + 40.0f32, 0.0f32, oz + 38.0f32) })
+    insts.push(HlodSourceInstance { mesh_id: 4u32, material_id: 40u32, transform: Transform.at(ox + 8.0f32, 0.0f32, oz + 46.0f32) })
+
+    HlodCellInput {
+        cell_x: cx, cell_z: cz
+        cell_bounds: Bounds { min: [ox, 0.0f32, oz], max: [ox + 64.0f32, 20.0f32, oz + 64.0f32] }
+        instances: move insts
+    }
+}
+
+test "ue6_hlod_3tier_multi_building_tree_cell_qem_reduction" {
+    let (assets, mats) = make_hlod_test_assets_and_materials()?
+    let cell = make_multi_building_tree_cell(0i32, 0i32)
+    let cfg = HlodBakeConfig.default()
+    cfg.hlod1_target_ratio = 0.15f32 // target 85% triangle reduction!
+
+    let baked = bake_cell_hlod(cell, assets.view_of(), mats.view_of(), cfg)?
+
+    // --- HLOD0 (Instanced) ---
+    // 18 instances grouped into exactly 4 unique (mesh_id, material_id) instanced batches!
+    assert baked.hlod0.total_instances == 18u32
+    assert baked.hlod0.draw_calls == 4u32
+    assert baked.hlod0.batches.len() == 4u64
+    assert baked.hlod0.batches[0u64].mesh_id == 1u32 && baked.hlod0.batches[0u64].instance_count == 3u32
+    assert baked.hlod0.batches[1u64].mesh_id == 2u32 && baked.hlod0.batches[1u64].instance_count == 6u32
+    assert baked.hlod0.batches[2u64].mesh_id == 3u32 && baked.hlod0.batches[2u64].instance_count == 6u32
+    assert baked.hlod0.batches[3u64].mesh_id == 4u32 && baked.hlod0.batches[3u64].instance_count == 3u32
+    // Expected source tris: 3*192 + 6*120 + 6*252 + 3*168 = 576 + 720 + 1512 + 504 = 3312 tris
+    assert baked.hlod0.total_source_triangles == 3312u64
+
+    // --- HLOD1 (Merged + Welded + Garland-Heckbert QEM Simplified Proxy) ---
+    assert baked.hlod1.draw_calls == 1u32
+    assert baked.hlod1.source_triangles == 3312u64
+    // Must hit exact 15% target budget (~496 tris -> 85.0% reduction, well above 75% floor)!
+    assert baked.hlod1.reduction_ratio >= 0.849f32
+    assert baked.hlod1.simplified_triangles <= 500u64
+    assert baked.hlod1.simplified_triangles >= 400u64
+
+    // Geometry validity: outward-wound positive volume, valid normals/UVs, bounded tightly
+    let h1_info = baked.hlod1.mesh.info()?
+    assert h1_info.triangles == baked.hlod1.simplified_triangles
+    assert h1_info.area > 100.0
+    assert h1_info.signed_volume > 100.0
+    assert baked.hlod1.vertex_colors.len() == baked.hlod1.mesh.positions.len()
+    assert baked.hlod1.vertex_metallic.len() == baked.hlod1.mesh.positions.len()
+    assert baked.hlod1.palette.len() == 4u64
+    assert baked.hlod1.bounds_error_m < 1.5f32
+
+    // Verify all baked vertex colors & roughness are finite and within PBR [0, 1]
+    for vi in 0u64..baked.hlod1.vertex_colors.len() {
+        let vc = baked.hlod1.vertex_colors[vi]
+        for k in 0u64..4u64 {
+            assert std.f32.is_finite(vc[k]) && vc[k] >= 0.0f32 && vc[k] <= 1.0f32
+        }
+    }
+
+    // --- HLOD2 (Far Proxy / Octahedral Impostor Descriptor > 500m) ---
+    assert baked.hlod2.min_distance_m == 500.0f32
+    assert baked.hlod2.octahedral_grid_size == 8u32
+    assert baked.hlod2.octahedral_view_count == 64u32
+    assert baked.hlod2.impostor_cards.len() == 3u64
+    assert baked.hlod2.bounding_sphere[3u64] > 10.0f32
+    assert baked.hlod2.dominant_roughness > 0.5f32 && baked.hlod2.dominant_roughness <= 1.0f32
+    assert baked.hlod2.coverage_ratio > 0.1f32 && baked.hlod2.coverage_ratio <= 1.0f32
+    let h2_info = baked.hlod2.proxy_mesh.info()?
+    assert h2_info.triangles == 12u64
+    assert h2_info.signed_volume > 1000.0
+}
+
+test "ue6_hlod_simpool_1t_4t_bit_exact_world_bake" {
+    let (assets, mats) = make_hlod_test_assets_and_materials()?
+    let cells = Vec.with_capacity<HlodCellInput>(6u64)
+    for cz in 0i32..2i32 {
+        for cx in 0i32..3i32 {
+            cells.push(make_multi_building_tree_cell(cx, cz))
+        }
+    }
+    let cfg = HlodBakeConfig.default()
+    cfg.hlod1_target_ratio = 0.20f32
+
+    let b1 = std.sync.SimPool.with_threads<Vec<Option<HlodCellResult>>>(1u64, || {
+        bake_world_hlod_parallel(cells.view_of(), assets.view_of(), mats.view_of(), cfg)
+    })
+    let b2 = std.sync.SimPool.with_threads<Vec<Option<HlodCellResult>>>(2u64, || {
+        bake_world_hlod_parallel(cells.view_of(), assets.view_of(), mats.view_of(), cfg)
+    })
+    let b4 = std.sync.SimPool.with_threads<Vec<Option<HlodCellResult>>>(4u64, || {
+        bake_world_hlod_parallel(cells.view_of(), assets.view_of(), mats.view_of(), cfg)
+    })
+
+    assert b1.len() == 6u64 && b2.len() == 6u64 && b4.len() == 6u64
+    for i in 0u64..6u64 {
+        let .Some(r1) = b1[i] else { assert false; return }
+        let .Some(r2) = b2[i] else { assert false; return }
+        let .Some(r4) = b4[i] else { assert false; return }
+        assert r1.digest_hex == r2.digest_hex
+        assert r1.digest_hex == r4.digest_hex
+        assert r1.hlod1.simplified_triangles == r4.hlod1.simplified_triangles
+        assert r1.hlod1.reduction_ratio >= 0.75f32
+        assert r1.hlod1.mesh.digest() == r4.hlod1.mesh.digest()
+        assert r1.hlod2.proxy_mesh.digest() == r4.hlod2.proxy_mesh.digest()
+    }
+}
+
+test "ue6_end_to_end_gpu_pcg_higen_to_hlod_pipeline" {
+    // End-to-end UE6 pipeline: Hi-Gen 3-tier stream -> GPU PCG cell instances -> 3-tier HLOD bake!
+    let terrain = make_test_hilly_terrain_with_water()
+    let streamer = HiGenStreamer.new(HiGenConfig.default_open_world(5555u32))?
+    let _ = streamer.update_focus(32.0f32, 32.0f32, terrain)?
+
+    let .Some(mid_cell) = streamer.caches[1u64].get_cloned(0i32, 0i32) else { assert false; return }
+    assert !mid_cell.eval.instances.is_empty()
+
+    let assets = Vec.new<HlodMeshAsset>()
+    assets.push(HlodMeshAsset { mesh_id: 2u32, mesh: hlod_make_uv_sphere(1.8f32, 2.0f32, 8u32, 12u32)? })
+    let mats = Vec.new<HlodMaterialSpec>()
+    mats.push(HlodMaterialSpec {
+        material_id: 2u32, base_color: [0.22f32, 0.52f32, 0.24f32],
+        roughness: 0.78f32, metallic: 0.0f32, emissive: [0.0f32, 0.0f32, 0.0f32], opacity: 1.0f32,
+    })
+
+    let hlod_in = hlod_input_from_higen_cell(mid_cell, -20.0f32, 40.0f32)
+    let cfg = HlodBakeConfig.default()
+    cfg.hlod1_target_ratio = 0.20f32
+    let baked = bake_cell_hlod(hlod_in, assets.view_of(), mats.view_of(), cfg)?
+    assert baked.hlod0.draw_calls == 1u32
+    assert baked.hlod0.total_instances == mid_cell.eval.indirect.instance_count
+    assert baked.hlod1.draw_calls == 1u32
+    assert baked.hlod1.reduction_ratio >= 0.75f32
+    assert baked.hlod2.proxy_mesh.info()?.triangles == 12u64
+}
+
+// ============================================================================
+// 4. Property-Based Tests (`pkg/verify`): GPU PCG & Hi-Gen Invariants
+// ============================================================================
+
+test "ue6_verify_pbt_gpu_pcg_and_higen_invariants" {
+    let terrain = make_test_hilly_terrain_with_water()
+
+    // PBT 1: Randomized GPU PCG graphs satisfy bounds, water, slope & exact indirect count
+    verify.property(seed: 8801u64, trials: 25u64) { mut tr =>
+        let seed = tr.uint_span(1u64, 100_000u64).to_u32()
+        let nx = tr.uint_span(8u64, 24u64).to_u32()
+        let nz = tr.uint_span(8u64, 24u64).to_u32()
+        let max_slope = tr.int_span(15i64, 55i64).to_f32()
+        let bounds: [f32; 4] = [-25.0f32, -25.0f32, 25.0f32, 25.0f32]
+        let hf = bake_terrain_heightfield(terrain, bounds, 17u32, 17u32) catch { PcgError { .. } => return false }
+        let g = GpuPcgGraph.default(seed, bounds, nx, nz)
+        g.max_slope_degrees = .Some(max_slope)
+        g.water_y = 0.0f32
+        g.max_water_depth = .Some(0.2f32)
+        g.density = 0.7f32
+        let plan = g.compile(.Some(hf), .None, []) catch { PcgError { .. } => return false }
+        let res = evaluate_gpu_pcg_cpu(plan)
+        if res.indirect.instance_count != res.instances.len().to_u32() { return false }
+        if res.indirect.total_accepted + res.indirect.total_rejected != nx * nz { return false }
+        let min_ny = std.f32.cos(f32_to_rad(max_slope))
+        for i in 0u64..res.instances.len() {
+            let p = res.instances[i].translation()
+            let n = res.instances[i].normal()
+            if p[0u64] < -25.0f32 || p[0u64] > 25.0f32 || p[2u64] < -25.0f32 || p[2u64] > 25.0f32 { return false }
+            if n[1u64] < min_ny - 1.0e-4f32 { return false }
+            if -p[1u64] > 0.2f32 + 1.0e-4f32 { return false }
+        }
+        true
+    }
+
+    // PBT 2: Hi-Gen floor division maps every child coordinate strictly inside its parent bounds
+    verify.property(seed: 8802u64, trials: 40u64) { mut tr =>
+        let cx = tr.int_span(-500i64, 500i64).to_i32()
+        let cz = tr.int_span(-500i64, 500i64).to_i32()
+        let pcx = higen_floor_div(cx, 4i32)
+        let pcz = higen_floor_div(cz, 4i32)
+        let cb = higen_cell_bounds(cx, cz, 16.0f32)
+        let pb = higen_cell_bounds(pcx, pcz, 64.0f32)
+        cb[0u64] >= pb[0u64] && cb[2u64] <= pb[2u64] && cb[1u64] >= pb[1u64] && cb[3u64] <= pb[3u64]
+    }
+}

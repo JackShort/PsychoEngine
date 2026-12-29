@@ -1,0 +1,1464 @@
+/// Automated 3-Tier Spatial Cell HLOD Baker (UE 5.6/UE6 World Partition HLODs):
+///   - **HLOD0 (Instanced):** Groups static/PCG meshes by `(mesh_id, material_id)` into
+///     compact GPU-instanced draw batches with `DrawIndexedIndirectArgsGpu`.
+///   - **HLOD1 (Merged & QEM-Simplified Proxy):** Merges cell meshes in world space,
+///     spatially welds vertices, runs deterministic Garland & Heckbert (1997) Quadric
+///     Error Metric (QEM) edge-collapse simplification with boundary preservation,
+///     normal-flip prevention, manifold/closed-shell guards, and vertex color/roughness/
+///     metallic material baking into a single draw call.
+///   - **HLOD2 (Far Proxy / Octahedral Impostor Descriptor):** Emits compact >500m far
+///     stand-in bounds, area-weighted dominant material radiance, crossed/octahedral
+///     impostor card specs, and a 12-triangle stand-in proxy hull.
+///   - **Deterministic `SimPool` Multi-Cell Baking:** 100% bit-exact `1T == 2T == 4T == 8T`.
+///
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_pcg
+
+// ============================================================================
+// Material, Asset & Cell Input Types (all Copy structs strictly < 104 bytes)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct HlodMaterialSpec {
+    pub material_id: u32
+    pub base_color: [f32; 3]
+    pub roughness: f32
+    pub metallic: f32
+    pub emissive: [f32; 3]
+    pub opacity: f32
+}
+
+pub fn HlodMaterialSpec.default(material_id: u32) -> HlodMaterialSpec {
+    HlodMaterialSpec {
+        material_id
+        base_color: [0.6f32, 0.6f32, 0.6f32]
+        roughness: 0.75f32
+        metallic: 0.0f32
+        emissive: [0.0f32, 0.0f32, 0.0f32]
+        opacity: 1.0f32
+    }
+}
+
+pub struct HlodMeshAsset {
+    pub mesh_id: u32
+    pub mesh: Mesh
+}
+
+pub fn HlodMeshAsset.clone_asset(a: HlodMeshAsset) -> HlodMeshAsset {
+    HlodMeshAsset { mesh_id: a.mesh_id, mesh: a.mesh.clone_mesh() }
+}
+
+@derive(Copy, Eq, Show)
+pub struct HlodSourceInstance {
+    pub mesh_id: u32
+    pub material_id: u32
+    pub transform: Transform
+}
+
+pub struct HlodCellInput {
+    pub cell_x: i32
+    pub cell_z: i32
+    pub cell_bounds: Bounds
+    pub instances: Vec<HlodSourceInstance>
+}
+
+@derive(Copy, Eq, Show)
+pub struct HlodBakeConfig {
+    pub hlod1_target_ratio: f32      // e.g. 0.15 = target 15% of source tris (85% reduction)
+    pub hlod1_min_triangles: u32
+    pub hlod1_max_triangles: u32
+    pub weld_epsilon: f32            // spatial vertex weld tolerance in metres
+    pub boundary_weight: f64         // boundary edge penalty multiplier
+    pub max_qem_error: f64           // collapse error cap
+    pub hlod0_distance_m: f32        // instanced cutoff (e.g. 150m)
+    pub hlod1_distance_m: f32        // QEM merged proxy cutoff (e.g. 500m)
+    pub hlod2_octa_grid: u32         // octahedral hemisphere view grid (e.g. 8 -> 64 views)
+}
+
+pub fn HlodBakeConfig.default() -> HlodBakeConfig {
+    HlodBakeConfig {
+        hlod1_target_ratio: 0.18f32
+        hlod1_min_triangles: 8u32
+        hlod1_max_triangles: 4096u32
+        weld_epsilon: 1.0e-3f32
+        boundary_weight: 100.0
+        max_qem_error: 1.0e6
+        hlod0_distance_m: 150.0f32
+        hlod1_distance_m: 500.0f32
+        hlod2_octa_grid: 8u32
+    }
+}
+
+// ============================================================================
+// Output Types: HLOD0 (Instanced), HLOD1 (QEM Proxy), HLOD2 (Far Impostor)
+// ============================================================================
+
+pub struct Hlod0Batch {
+    pub mesh_id: u32
+    pub material_id: u32
+    pub instance_count: u32
+    pub triangles_per_instance: u32
+    pub total_triangles: u64
+    pub bounds: Bounds
+    pub transforms: Vec<Transform>
+    pub draw_args: DrawIndexedIndirectArgsGpu
+}
+
+pub struct Hlod0Layer {
+    pub batches: Vec<Hlod0Batch>
+    pub total_instances: u32
+    pub total_source_triangles: u64
+    pub draw_calls: u32
+    pub max_distance_m: f32
+}
+
+pub struct Hlod1Layer {
+    pub mesh: Mesh
+    pub vertex_colors: Vec<[f32; 4]>    // linear (r, g, b, roughness) baked per vertex
+    pub vertex_metallic: Vec<f32>
+    pub palette: Vec<HlodMaterialSpec>
+    pub bounds: Bounds
+    pub source_triangles: u64
+    pub simplified_triangles: u64
+    pub reduction_ratio: f32            // 1.0 - simplified / source
+    pub max_collapse_error: f64
+    pub bounds_error_m: f32
+    pub draw_calls: u32
+    pub min_distance_m: f32
+    pub max_distance_m: f32
+}
+
+@derive(Eq, Show)
+pub struct HlodImpostorCard {
+    pub center: [f32; 3]
+    pub half_extents: [f32; 2]
+    pub normal: [f32; 3]
+    pub up: [f32; 3]
+    pub average_color: [f32; 3]
+    pub roughness: f32
+    pub uv_rect: [f32; 4]
+}
+
+pub struct Hlod2Layer {
+    pub bounds: Bounds
+    pub bounding_sphere: [f32; 4]       // (cx, cy, cz, radius)
+    pub dominant_albedo: [f32; 3]
+    pub dominant_roughness: f32
+    pub dominant_metallic: f32
+    pub emissive_radiance: [f32; 3]
+    pub coverage_ratio: f32
+    pub octahedral_grid_size: u32
+    pub octahedral_view_count: u32
+    pub impostor_cards: Vec<HlodImpostorCard>
+    pub proxy_mesh: Mesh                // compact 12-tri oriented stand-in bounds hull
+    pub min_distance_m: f32
+}
+
+pub struct HlodCellResult {
+    pub cell_x: i32
+    pub cell_z: i32
+    pub hlod0: Hlod0Layer
+    pub hlod1: Hlod1Layer
+    pub hlod2: Hlod2Layer
+    pub digest_hex: str
+}
+
+// ============================================================================
+// Garland & Heckbert (1997) Symmetric 4x4 Quadric Matrix (80 bytes < 104 B)
+// ============================================================================
+
+@derive(Eq)
+pub struct QuadricMat {
+    pub a00: f64
+    pub a01: f64
+    pub a02: f64
+    pub a03: f64
+    pub a11: f64
+    pub a12: f64
+    pub a13: f64
+    pub a22: f64
+    pub a23: f64
+    pub a33: f64
+}
+
+@deterministic
+@inline
+pub fn QuadricMat.zero() -> QuadricMat {
+    QuadricMat {
+        a00: 0.0, a01: 0.0, a02: 0.0, a03: 0.0,
+        a11: 0.0, a12: 0.0, a13: 0.0,
+        a22: 0.0, a23: 0.0, a33: 0.0,
+    }
+}
+
+/// Fundamental plane quadric `weight * (n, d)(n, d)^T` for unit normal `n` and `d = -dot(n, p)`.
+@deterministic
+@inline
+pub fn QuadricMat.from_plane(nx: f64, ny: f64, nz: f64, d: f64, w: f64) -> QuadricMat {
+    QuadricMat {
+        a00: w * nx * nx, a01: w * nx * ny, a02: w * nx * nz, a03: w * nx * d,
+        a11: w * ny * ny, a12: w * ny * nz, a13: w * ny * d,
+        a22: w * nz * nz, a23: w * nz * d, a33: w * d * d,
+    }
+}
+
+@deterministic
+@inline
+pub fn QuadricMat.add(a: QuadricMat, b: QuadricMat) -> QuadricMat {
+    QuadricMat {
+        a00: a.a00 + b.a00, a01: a.a01 + b.a01, a02: a.a02 + b.a02, a03: a.a03 + b.a03,
+        a11: a.a11 + b.a11, a12: a.a12 + b.a12, a13: a.a13 + b.a13,
+        a22: a.a22 + b.a22, a23: a.a23 + b.a23, a33: a.a33 + b.a33,
+    }
+}
+
+@deterministic
+@inline
+pub fn QuadricMat.eval(q: QuadricMat, x: f64, y: f64, z: f64) -> f64 {
+    let e = q.a00 * x * x
+        + 2.0 * q.a01 * x * y
+        + 2.0 * q.a02 * x * z
+        + 2.0 * q.a03 * x
+        + q.a11 * y * y
+        + 2.0 * q.a12 * y * z
+        + 2.0 * q.a13 * y
+        + q.a22 * z * z
+        + 2.0 * q.a23 * z
+        + q.a33
+    if e < 0.0 { 0.0 } else { e }
+}
+
+/// Attempts to solve `A * v = -b` for the optimal QEM contraction target.
+@deterministic
+priv fn QuadricMat.solve_optimal(q: QuadricMat) -> Option<[f64; 3]> {
+    let c00 = q.a11 * q.a22 - q.a12 * q.a12
+    let c01 = q.a02 * q.a12 - q.a01 * q.a22
+    let c02 = q.a01 * q.a12 - q.a02 * q.a11
+    let c11 = q.a00 * q.a22 - q.a02 * q.a02
+    let c12 = q.a01 * q.a02 - q.a00 * q.a12
+    let c22 = q.a00 * q.a11 - q.a01 * q.a01
+    let det = q.a00 * c00 + q.a01 * c01 + q.a02 * c02
+    let scale = pe_math.f64_max(pe_math.f64_max(std.f64.abs(q.a00), std.f64.abs(q.a11)), std.f64.abs(q.a22))
+    let thresh = 1.0e-10 * (scale * scale * scale + 1.0e-12)
+    if !std.f64.is_finite(det) || std.f64.abs(det) <= thresh {
+        return .None
+    }
+    let inv = -1.0 / det
+    let vx = (c00 * q.a03 + c01 * q.a13 + c02 * q.a23) * inv
+    let vy = (c01 * q.a03 + c11 * q.a13 + c12 * q.a23) * inv
+    let vz = (c02 * q.a03 + c12 * q.a13 + c22 * q.a23) * inv
+    if !std.f64.is_finite(vx) || !std.f64.is_finite(vy) || !std.f64.is_finite(vz) {
+        return .None
+    }
+    .Some([vx, vy, vz])
+}
+
+// ============================================================================
+// Deterministic Binary Min-Heap & Spatial Hash Helpers for QEM
+// ============================================================================
+
+/// 48-byte QEM edge contraction candidate (`< 104` bytes Copy safe).
+@derive(Copy, Eq)
+priv struct QemCandidate {
+    pub cost: f64
+    pub u: u32
+    pub v: u32
+    pub gen_u: u32
+    pub gen_v: u32
+    pub tx: f64
+    pub ty: f64
+    pub tz: f64
+}
+
+@deterministic
+@inline
+priv fn qem_cand_less(a: QemCandidate, b: QemCandidate) -> bool {
+    let c = f64_total_cmp(a.cost, b.cost)
+    if c is .Less { return true }
+    if c is .Greater { return false }
+    if a.u != b.u { return a.u < b.u }
+    a.v < b.v
+}
+
+priv struct QemHeap {
+    items: Vec<QemCandidate>
+}
+
+priv fn QemHeap.with_capacity(cap: u64) -> QemHeap {
+    QemHeap { items: Vec.with_capacity<QemCandidate>(cap) }
+}
+
+@deterministic
+priv fn QemHeap.push(mut h: QemHeap, item: QemCandidate) {
+    let idx = h.items.len()
+    h.items.push(item)
+    while idx > 0u64 {
+        let parent = (idx - 1u64) / 2u64
+        if qem_cand_less(h.items[idx], h.items[parent]) {
+            h.items.swap(idx, parent)
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+@deterministic
+priv fn QemHeap.pop(mut h: QemHeap) -> Option<QemCandidate> {
+    if h.items.is_empty() { return .None }
+    let n = h.items.len()
+    if n == 1u64 {
+        return match try h.items.pop() { .Ok(v) => .Some(v), .Err(_) => .None }
+    }
+    let top = h.items[0u64]
+    let last = h.items.pop() catch { NotFound => top }
+    h.items[0u64] = last
+    let cur: u64 = 0u64
+    let len = h.items.len()
+    loop {
+        let l = cur * 2u64 + 1u64
+        let r = l + 1u64
+        let best = cur
+        if l < len && qem_cand_less(h.items[l], h.items[best]) { best = l }
+        if r < len && qem_cand_less(h.items[r], h.items[best]) { best = r }
+        if best == cur { break }
+        h.items.swap(cur, best)
+        cur = best
+    }
+    .Some(top)
+}
+
+@overflow(wrap)
+@deterministic
+@inline
+priv fn pack_edge_u64(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    (lo.to_u64() << 32u64) | hi.to_u64()
+}
+
+@overflow(wrap)
+@deterministic
+@inline
+priv fn hash_u64_mix(k: u64) -> u64 {
+    let x = (k ^ (k >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    let y = (x ^ (x >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    y ^ (y >> 31u64)
+}
+
+@overflow(wrap)
+@deterministic
+@inline
+priv fn pack_weld_key(qx: i64, qy: i64, qz: i64) -> u64 {
+    let a = (qx.to_u64() & 0x1f_ffffu64) << 42u64
+    let b = (qy.to_u64() & 0x1f_ffffu64) << 21u64
+    let c = qz.to_u64() & 0x1f_ffffu64
+    a | b | c
+}
+
+/// Fast open-addressed `u64 -> u32` counter/lookup map (zero heap string allocations).
+priv struct U64U32Map {
+    keys: Vec<u64>
+    vals: Vec<u32>
+    used: Vec<u8>
+    mask: u64
+    len: u64
+}
+
+priv fn U64U32Map.with_capacity(expected: u64) -> U64U32Map {
+    let cap: u64 = 64u64
+    let target = max_u64(expected * 2u64 + 8u64, 64u64)
+    while cap < target && cap < (1u64 << 23u64) { cap = cap << 1u64 }
+    let keys = Vec.with_capacity<u64>(cap)
+    let vals = Vec.with_capacity<u32>(cap)
+    let used = Vec.with_capacity<u8>(cap)
+    for _ in 0u64..cap { keys.push(0u64); vals.push(0u32); used.push(0u8) }
+    U64U32Map { keys: move keys, vals: move vals, used: move used, mask: cap - 1u64, len: 0u64 }
+}
+
+@overflow(wrap)
+@deterministic
+priv fn U64U32Map.grow(mut m: U64U32Map) {
+    let ncap = m.keys.len() * 2u64
+    let nmask = ncap - 1u64
+    let nk = Vec.with_capacity<u64>(ncap)
+    let nv = Vec.with_capacity<u32>(ncap)
+    let nu = Vec.with_capacity<u8>(ncap)
+    for _ in 0u64..ncap { nk.push(0u64); nv.push(0u32); nu.push(0u8) }
+    for i in 0u64..m.keys.len() {
+        if m.used[i] != 0u8 {
+            let k = m.keys[i]
+            let p = hash_u64_mix(k) & nmask
+            while nu[p] != 0u8 { p = (p + 1u64) & nmask }
+            nk[p] = k; nv[p] = m.vals[i]; nu[p] = 1u8
+        }
+    }
+    m.keys = move nk; m.vals = move nv; m.used = move nu; m.mask = nmask
+}
+
+@overflow(wrap)
+@deterministic
+priv fn U64U32Map.get(m: U64U32Map, key: u64) -> Option<u32> {
+    let mask = m.mask
+    let p = hash_u64_mix(key) & mask
+    while m.used[p] != 0u8 {
+        if m.keys[p] == key { return .Some(m.vals[p]) }
+        p = (p + 1u64) & mask
+    }
+    .None
+}
+
+@overflow(wrap)
+@deterministic
+priv fn U64U32Map.insert(mut m: U64U32Map, key: u64, val: u32) {
+    if (m.len + 1u64) * 2u64 >= m.keys.len() { m.grow() }
+    let mask = m.mask
+    let p = hash_u64_mix(key) & mask
+    while m.used[p] != 0u8 && m.keys[p] != key { p = (p + 1u64) & mask }
+    if m.used[p] == 0u8 { m.used[p] = 1u8; m.len += 1u64 }
+    m.keys[p] = key
+    m.vals[p] = val
+}
+
+@overflow(wrap)
+@deterministic
+priv fn U64U32Map.bump(mut m: U64U32Map, key: u64) -> u32 {
+    if (m.len + 1u64) * 2u64 >= m.keys.len() { m.grow() }
+    let mask = m.mask
+    let p = hash_u64_mix(key) & mask
+    while m.used[p] != 0u8 && m.keys[p] != key { p = (p + 1u64) & mask }
+    if m.used[p] == 0u8 {
+        m.used[p] = 1u8
+        m.keys[p] = key
+        m.vals[p] = 1u32
+        m.len += 1u64
+        return 1u32
+    }
+    let next = m.vals[p] + 1u32
+    m.vals[p] = next
+    next
+}
+
+// ============================================================================
+// Lookup Helpers
+// ============================================================================
+
+priv fn find_mesh_asset_idx(assets: [HlodMeshAsset], mesh_id: u32) -> Option<u64> {
+    for i in 0u64..assets.len() {
+        if assets[i].mesh_id == mesh_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_material_spec(materials: [HlodMaterialSpec], material_id: u32) -> HlodMaterialSpec {
+    for i in 0u64..materials.len() {
+        if materials[i].material_id == material_id { return materials[i] }
+    }
+    HlodMaterialSpec.default(material_id)
+}
+
+@deterministic
+priv fn bounds_union(a: Bounds, b: Bounds) -> Bounds {
+    Bounds {
+        min: [
+            pe_math.f32_min(a.min[0u64], b.min[0u64]),
+            pe_math.f32_min(a.min[1u64], b.min[1u64]),
+            pe_math.f32_min(a.min[2u64], b.min[2u64]),
+        ]
+        max: [
+            pe_math.f32_max(a.max[0u64], b.max[0u64]),
+            pe_math.f32_max(a.max[1u64], b.max[1u64]),
+            pe_math.f32_max(a.max[2u64], b.max[2u64]),
+        ]
+    }
+}
+
+@deterministic
+priv fn transform_point_dvec3(t: Transform, p: [f32; 3]) -> pe_math.DVec3 {
+    let tr = vector(t.translation)
+    let sc = vector(t.scale)
+    let qn = dquat_from_f32_array(t.rotation).normalize()
+    tr.add(qn.mul_vec3(sc.mul(vector(p))))
+}
+
+// ============================================================================
+// Tier 0: HLOD0 — Instanced Batch Grouping by (mesh_id, material_id)
+// ============================================================================
+
+@deterministic
+priv fn bake_hlod0(
+    input: HlodCellInput,
+    assets: [HlodMeshAsset],
+    config: HlodBakeConfig,
+) -> Hlod0Layer fails { PcgError } {
+    let n = input.instances.len()
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { order.push(i) }
+
+    // Deterministic sort by (mesh_id, material_id, original_index)
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let a = input.instances[order[j - 1u64]]
+            let b = input.instances[order[j]]
+            let swap_needed = (a.mesh_id > b.mesh_id)
+                || (a.mesh_id == b.mesh_id && a.material_id > b.material_id)
+            if swap_needed {
+                order.swap(j - 1u64, j)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+
+    let batches = Vec.new<Hlod0Batch>()
+    let total_tris: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < n {
+        let first = input.instances[order[idx]]
+        let mid = first.mesh_id
+        let mat_id = first.material_id
+        let .Some(asset_i) = find_mesh_asset_idx(assets, mid) else {
+            fail pcg_err("HLOD0: unknown mesh_id $mid")
+        }
+        let asset_mesh = assets[asset_i].mesh
+        let tris_per = (asset_mesh.indices.len() / 3u64).to_u32()
+        let idx_count = asset_mesh.indices.len().to_u32()
+
+        let transforms = Vec.new<Transform>()
+        let bmin = [1.0e38f32, 1.0e38f32, 1.0e38f32]
+        let bmax = [-1.0e38f32, -1.0e38f32, -1.0e38f32]
+
+        while idx < n {
+            let cur = input.instances[order[idx]]
+            if cur.mesh_id != mid || cur.material_id != mat_id { break }
+            transforms.push(cur.transform)
+            for vi in 0u64..asset_mesh.positions.len() {
+                let wp = xyz(transform_point_dvec3(cur.transform, asset_mesh.positions[vi]))
+                for ax in 0u64..3u64 {
+                    bmin[ax] = pe_math.f32_min(bmin[ax], wp[ax])
+                    bmax[ax] = pe_math.f32_max(bmax[ax], wp[ax])
+                }
+            }
+            idx += 1u64
+        }
+
+        let cnt = transforms.len().to_u32()
+        let batch_tris = tris_per.to_u64() * cnt.to_u64()
+        total_tris += batch_tris
+        let draw_args = DrawIndexedIndirectArgsGpu {
+            index_count: idx_count
+            instance_count: cnt
+            first_index: 0u32
+            base_vertex: 0i32
+            first_instance: 0u32
+            total_accepted: cnt
+            total_evaluated: cnt
+            total_rejected: 0u32
+        }
+        batches.push(Hlod0Batch {
+            mesh_id: mid, material_id: mat_id,
+            instance_count: cnt,
+            triangles_per_instance: tris_per,
+            total_triangles: batch_tris,
+            bounds: Bounds { min: bmin, max: bmax },
+            transforms: move transforms,
+            draw_args,
+        })
+    }
+
+    let draw_calls = batches.len().to_u32()
+    Hlod0Layer {
+        batches: move batches
+        total_instances: n.to_u32()
+        total_source_triangles: total_tris
+        draw_calls
+        max_distance_m: config.hlod0_distance_m
+    }
+}
+
+// ============================================================================
+// Tier 1: HLOD1 — World Merge, Spatial Weld, Garland-Heckbert QEM Simplifier
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct QemTri {
+    pub v0: u32
+    pub v1: u32
+    pub v2: u32
+    pub alive: bool
+}
+
+priv struct QemVertexAttr {
+    pub pos: [f64; 3]
+    pub color: [f64; 3]
+    pub roughness: f64
+    pub metallic: f64
+    pub weight: f64
+    pub q: QuadricMat
+    pub version: u32
+    pub removed: bool
+    pub is_boundary: bool
+    pub tris: Vec<u32>
+}
+
+@deterministic
+priv fn tri_normal_dvec3(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> pe_math.DVec3 {
+    let ab = pe_math.DVec3.new(b[0u64] - a[0u64], b[1u64] - a[1u64], b[2u64] - a[2u64])
+    let ac = pe_math.DVec3.new(c[0u64] - a[0u64], c[1u64] - a[1u64], c[2u64] - a[2u64])
+    ab.cross(ac)
+}
+
+@deterministic
+priv fn eval_edge_candidate(
+    verts: [QemVertexAttr],
+    u: u32,
+    v: u32,
+    source_bounds: Bounds,
+) -> QemCandidate {
+    let vu = verts[u.to_u64()]
+    let vv = verts[v.to_u64()]
+    let q = vu.q.add(vv.q)
+
+    let pu = vu.pos
+    let pv = vv.pos
+    let mid: [f64; 3] = [
+        0.5 * (pu[0u64] + pv[0u64]),
+        0.5 * (pu[1u64] + pv[1u64]),
+        0.5 * (pu[2u64] + pv[2u64]),
+    ]
+
+    let best_p = pu
+    let best_err = q.eval(pu[0u64], pu[1u64], pu[2u64])
+
+    let ev = q.eval(pv[0u64], pv[1u64], pv[2u64])
+    if ev < best_err { best_err = ev; best_p = pv }
+
+    let em = q.eval(mid[0u64], mid[1u64], mid[2u64])
+    if em < best_err { best_err = em; best_p = mid }
+
+    if q.solve_optimal() is .Some(opt) {
+        // Bound optimal point within local edge envelope intersected with source bounds
+        let ex = pe_math.f64_max(std.f64.abs(pu[0u64] - pv[0u64]), 0.1) * 0.5
+        let ey = pe_math.f64_max(std.f64.abs(pu[1u64] - pv[1u64]), 0.1) * 0.5
+        let ez = pe_math.f64_max(std.f64.abs(pu[2u64] - pv[2u64]), 0.1) * 0.5
+        let lo_x = pe_math.f64_max(pe_math.f64_min(pu[0u64], pv[0u64]) - ex, source_bounds.min[0u64].to_f64())
+        let hi_x = pe_math.f64_min(pe_math.f64_max(pu[0u64], pv[0u64]) + ex, source_bounds.max[0u64].to_f64())
+        let lo_y = pe_math.f64_max(pe_math.f64_min(pu[1u64], pv[1u64]) - ey, source_bounds.min[1u64].to_f64())
+        let hi_y = pe_math.f64_min(pe_math.f64_max(pu[1u64], pv[1u64]) + ey, source_bounds.max[1u64].to_f64())
+        let lo_z = pe_math.f64_max(pe_math.f64_min(pu[2u64], pv[2u64]) - ez, source_bounds.min[2u64].to_f64())
+        let hi_z = pe_math.f64_min(pe_math.f64_max(pu[2u64], pv[2u64]) + ez, source_bounds.max[2u64].to_f64())
+        if opt[0u64] >= lo_x && opt[0u64] <= hi_x
+            && opt[1u64] >= lo_y && opt[1u64] <= hi_y
+            && opt[2u64] >= lo_z && opt[2u64] <= hi_z
+        {
+            let eo = q.eval(opt[0u64], opt[1u64], opt[2u64])
+            if eo < best_err { best_err = eo; best_p = opt }
+        }
+    }
+
+    // Small boundary penalty bias so interior edges collapse before open borders
+    let cost = if vu.is_boundary && vv.is_boundary {
+        best_err * 2.0 + 1.0e-7
+    } else if vu.is_boundary || vv.is_boundary {
+        best_err * 1.5 + 5.0e-8
+    } else {
+        best_err
+    }
+
+    let lo_id = if u < v { u } else { v }
+    let hi_id = if u < v { v } else { u }
+    let gen_lo = verts[lo_id.to_u64()].version
+    let gen_hi = verts[hi_id.to_u64()].version
+    QemCandidate {
+        cost, u: lo_id, v: hi_id, gen_u: gen_lo, gen_v: gen_hi,
+        tx: best_p[0u64], ty: best_p[1u64], tz: best_p[2u64],
+    }
+}
+
+@deterministic
+priv fn sorted_tri_triple(a: u32, b: u32, c: u32) -> [u32; 3] {
+    let x = a; let y = b; let z = c
+    if x > y { let t = x; x = y; y = t }
+    if y > z { let t = y; y = z; z = t }
+    if x > y { let t = x; x = y; y = t }
+    [x, y, z]
+}
+
+/// Checks whether collapsing edge `(u, v)` to `target` preserves valid outward normals
+/// and avoids creating degenerate or overlapping duplicate triangles.
+@deterministic
+priv fn collapse_is_safe(
+    verts: [QemVertexAttr],
+    tris: [QemTri],
+    u: u32,
+    v: u32,
+    target: [f64; 3],
+) -> bool {
+    // Collect surviving remapped vertex triples around u and v to detect shell pinch/duplicates
+    let ring = Vec.with_capacity<[u32; 3]>(32u64)
+
+    for pass in 0u64..2u64 {
+        let vid = if pass == 0u64 { u } else { v }
+        let vt = verts[vid.to_u64()].tris.view_of()
+        for k in 0u64..vt.len() {
+            let ti = vt[k].to_u64()
+            let t = tris[ti]
+            if !t.alive { continue }
+            let has_u = t.v0 == u || t.v1 == u || t.v2 == u
+            let has_v = t.v0 == v || t.v1 == v || t.v2 == v
+            if has_u && has_v { continue } // triangle removed by edge collapse
+
+            let p0 = verts[t.v0.to_u64()].pos
+            let p1 = verts[t.v1.to_u64()].pos
+            let p2 = verts[t.v2.to_u64()].pos
+            let old_n = tri_normal_dvec3(p0, p1, p2)
+            let old_l2 = old_n.length_squared()
+
+            let n0 = if t.v0 == u || t.v0 == v { target } else { p0 }
+            let n1 = if t.v1 == u || t.v1 == v { target } else { p1 }
+            let n2 = if t.v2 == u || t.v2 == v { target } else { p2 }
+            let new_n = tri_normal_dvec3(n0, n1, n2)
+            let new_l2 = new_n.length_squared()
+            if new_l2 < 1.0e-18 { return false }
+            if old_l2 >= 1.0e-18 {
+                let cos_a = old_n.dot(new_n) / std.f64.sqrt(old_l2 * new_l2)
+                if cos_a < 0.15 { return false }
+            }
+
+            let rv0 = if t.v0 == v { u } else { t.v0 }
+            let rv1 = if t.v1 == v { u } else { t.v1 }
+            let rv2 = if t.v2 == v { u } else { t.v2 }
+            let triple = sorted_tri_triple(rv0, rv1, rv2)
+            for ri in 0u64..ring.len() {
+                let r = ring[ri]
+                if r[0u64] == triple[0u64] && r[1u64] == triple[1u64] && r[2u64] == triple[2u64] {
+                    return false // prevents closed-shell collapse to zero-volume double face
+                }
+            }
+            ring.push(triple)
+        }
+    }
+    true
+}
+
+@deterministic
+priv fn push_u32_unique(mut list: Vec<u32>, v: u32) {
+    for i in 0u64..list.len() {
+        if list[i] == v { return }
+    }
+    list.push(v)
+}
+
+/// Core deterministic Garland & Heckbert QEM simplification over merged world-space cell geometry.
+@deterministic
+priv fn bake_hlod1(
+    input: HlodCellInput,
+    assets: [HlodMeshAsset],
+    materials: [HlodMaterialSpec],
+    config: HlodBakeConfig,
+) -> Hlod1Layer fails { PcgError } {
+    if input.instances.is_empty() {
+        fail pcg_err("HLOD1: cell contains no source instances")
+    }
+
+    let eps = pe_math.f64_max(config.weld_epsilon.to_f64(), 1.0e-6)
+    let inv_eps = 1.0 / eps
+    let weld_map = U64U32Map.with_capacity(512u64)
+    let verts = Vec.new<QemVertexAttr>()
+    let tris = Vec.new<QemTri>()
+
+    let src_min = [1.0e38f32, 1.0e38f32, 1.0e38f32]
+    let src_max = [-1.0e38f32, -1.0e38f32, -1.0e38f32]
+    let palette = Vec.new<HlodMaterialSpec>()
+    let palette_seen = Vec.new<u32>()
+    let source_triangles: u64 = 0u64
+
+    // 1. Transform all cell instances into world space & spatially weld vertices
+    for ii in 0u64..input.instances.len() {
+        let inst = input.instances[ii]
+        let .Some(ai) = find_mesh_asset_idx(assets, inst.mesh_id) else {
+            fail pcg_err("HLOD1: unknown mesh_id ${inst.mesh_id}")
+        }
+        let mat = find_material_spec(materials, inst.material_id)
+        let seen_mat = for pi in 0u64..palette_seen.len() {
+            if palette_seen[pi] == mat.material_id { break true }
+        } else { false }
+        if !seen_mat { palette_seen.push(mat.material_id); palette.push(mat) }
+
+        let mesh = assets[ai].mesh
+        let sc = vector(inst.transform.scale)
+        let flip_winding = sc.x * sc.y * sc.z < 0.0
+
+        let remap = Vec.with_capacity<u32>(mesh.positions.len())
+        for vi in 0u64..mesh.positions.len() {
+            let wp = transform_point_dvec3(inst.transform, mesh.positions[vi])
+            let wf = xyz(wp)
+            for ax in 0u64..3u64 {
+                src_min[ax] = pe_math.f32_min(src_min[ax], wf[ax])
+                src_max[ax] = pe_math.f32_max(src_max[ax], wf[ax])
+            }
+            let qx = std.f64.floor(wp.x * inv_eps + 0.5).to_i64()
+            let qy = std.f64.floor(wp.y * inv_eps + 0.5).to_i64()
+            let qz = std.f64.floor(wp.z * inv_eps + 0.5).to_i64()
+            let key = pack_weld_key(qx, qy, qz)
+            if weld_map.get(key) is .Some(existing) {
+                let eu = existing.to_u64()
+                let w_old = verts[eu].weight
+                let w_new = w_old + 1.0
+                verts[eu].color = [
+                    (verts[eu].color[0u64] * w_old + mat.base_color[0u64].to_f64()) / w_new,
+                    (verts[eu].color[1u64] * w_old + mat.base_color[1u64].to_f64()) / w_new,
+                    (verts[eu].color[2u64] * w_old + mat.base_color[2u64].to_f64()) / w_new,
+                ]
+                verts[eu].roughness = (verts[eu].roughness * w_old + mat.roughness.to_f64()) / w_new
+                verts[eu].metallic = (verts[eu].metallic * w_old + mat.metallic.to_f64()) / w_new
+                verts[eu].weight = w_new
+                remap.push(existing)
+            } else {
+                let new_id = verts.len().to_u32()
+                weld_map.insert(key, new_id)
+                verts.push(QemVertexAttr {
+                    pos: [wp.x, wp.y, wp.z]
+                    color: [mat.base_color[0u64].to_f64(), mat.base_color[1u64].to_f64(), mat.base_color[2u64].to_f64()]
+                    roughness: mat.roughness.to_f64()
+                    metallic: mat.metallic.to_f64()
+                    weight: 1.0
+                    q: QuadricMat.zero()
+                    version: 0u32
+                    removed: false
+                    is_boundary: false
+                    tris: Vec.new<u32>()
+                })
+                remap.push(new_id)
+            }
+        }
+
+        let n_tris = mesh.indices.len() / 3u64
+        source_triangles += n_tris
+        for ti in 0u64..n_tris {
+            let a = remap[mesh.indices[ti * 3u64].to_u64()]
+            let b_raw = remap[mesh.indices[ti * 3u64 + 1u64].to_u64()]
+            let c_raw = remap[mesh.indices[ti * 3u64 + 2u64].to_u64()]
+            let b = if flip_winding { c_raw } else { b_raw }
+            let c = if flip_winding { b_raw } else { c_raw }
+            if a == b || b == c || c == a { continue }
+            let cross = tri_normal_dvec3(verts[a.to_u64()].pos, verts[b.to_u64()].pos, verts[c.to_u64()].pos)
+            if cross.length_squared() < 1.0e-22 { continue }
+            let tid = tris.len().to_u32()
+            tris.push(QemTri { v0: a, v1: b, v2: c, alive: true })
+            verts[a.to_u64()].tris.push(tid)
+            verts[b.to_u64()].tris.push(tid)
+            verts[c.to_u64()].tris.push(tid)
+        }
+    }
+
+    let source_bounds = Bounds { min: src_min, max: src_max }
+    if tris.is_empty() {
+        fail pcg_err("HLOD1: welded cell mesh has zero valid triangles")
+    }
+
+    // 2. Compute face plane quadrics & edge incidence counts for boundary preservation
+    let edge_counts = U64U32Map.with_capacity(tris.len() * 3u64)
+    let edge_list = Vec.with_capacity<u64>(tris.len() * 3u64)
+    for ti in 0u64..tris.len() {
+        let t = tris[ti]
+        let p0 = verts[t.v0.to_u64()].pos
+        let p1 = verts[t.v1.to_u64()].pos
+        let p2 = verts[t.v2.to_u64()].pos
+        let cross = tri_normal_dvec3(p0, p1, p2)
+        let len = cross.length()
+        if len > 1.0e-12 {
+            let area = 0.5 * len
+            let inv = 1.0 / len
+            let nx = cross.x * inv; let ny = cross.y * inv; let nz = cross.z * inv
+            let d = -(nx * p0[0u64] + ny * p0[1u64] + nz * p0[2u64])
+            let qf = QuadricMat.from_plane(nx, ny, nz, d, area)
+            verts[t.v0.to_u64()].q = verts[t.v0.to_u64()].q.add(qf)
+            verts[t.v1.to_u64()].q = verts[t.v1.to_u64()].q.add(qf)
+            verts[t.v2.to_u64()].q = verts[t.v2.to_u64()].q.add(qf)
+        }
+        let e0 = pack_edge_u64(t.v0, t.v1)
+        let e1 = pack_edge_u64(t.v1, t.v2)
+        let e2 = pack_edge_u64(t.v2, t.v0)
+        if edge_counts.bump(e0) == 1u32 { edge_list.push(e0) }
+        if edge_counts.bump(e1) == 1u32 { edge_list.push(e1) }
+        if edge_counts.bump(e2) == 1u32 { edge_list.push(e2) }
+    }
+
+    // Add perpendicular boundary preservation planes for open edges (count == 1)
+    for ti in 0u64..tris.len() {
+        let t = tris[ti]
+        let p0 = verts[t.v0.to_u64()].pos
+        let p1 = verts[t.v1.to_u64()].pos
+        let p2 = verts[t.v2.to_u64()].pos
+        let cross = tri_normal_dvec3(p0, p1, p2)
+        let len = cross.length()
+        if len <= 1.0e-12 { continue }
+        let fn_v = cross.scale(1.0 / len)
+        let pairs: [[u32; 2]; 3] = [[t.v0, t.v1], [t.v1, t.v2], [t.v2, t.v0]]
+        for pi in 0u64..3u64 {
+            let ea = pairs[pi][0u64]; let eb = pairs[pi][1u64]
+            if edge_counts.get(pack_edge_u64(ea, eb)) == .Some(1u32) {
+                verts[ea.to_u64()].is_boundary = true
+                verts[eb.to_u64()].is_boundary = true
+                let pa = verts[ea.to_u64()].pos
+                let pb = verts[eb.to_u64()].pos
+                let ed = pe_math.DVec3.new(pb[0u64] - pa[0u64], pb[1u64] - pa[1u64], pb[2u64] - pa[2u64])
+                let elen2 = ed.length_squared()
+                let bn = ed.cross(fn_v)
+                let bn_len = bn.length()
+                if bn_len > 1.0e-12 {
+                    let bnu = bn.scale(1.0 / bn_len)
+                    let bd = -(bnu.x * pa[0u64] + bnu.y * pa[1u64] + bnu.z * pa[2u64])
+                    let qb = QuadricMat.from_plane(bnu.x, bnu.y, bnu.z, bd, config.boundary_weight * elen2)
+                    verts[ea.to_u64()].q = verts[ea.to_u64()].q.add(qb)
+                    verts[eb.to_u64()].q = verts[eb.to_u64()].q.add(qb)
+                }
+            }
+        }
+    }
+
+    // 3. Populate deterministic min-heap with all unique mesh edges
+    let heap = QemHeap.with_capacity(edge_list.len() * 2u64)
+    for ei in 0u64..edge_list.len() {
+        let ek = edge_list[ei]
+        let u = (ek >> 32u64).to_u32()
+        let v = (ek & 0xffff_ffffu64).to_u32()
+        heap.push(eval_edge_candidate(verts.view_of(), u, v, source_bounds))
+    }
+
+    let live_tris = tris.len()
+    let ratio = pe_math.f32_clamp(config.hlod1_target_ratio, 0.02f32, 1.0f32).to_f64()
+    let target_raw = std.f64.floor(source_triangles.to_f64() * ratio).to_u64()
+    let target_tris = max_u64(min_u64(target_raw, config.hlod1_max_triangles.to_u64()), config.hlod1_min_triangles.to_u64())
+    let max_err_seen = 0.0
+
+    // 4. Iterative deterministic QEM edge-collapse loop
+    let neighbors = Vec.with_capacity<u32>(32u64)
+    while live_tris > target_tris {
+        let .Some(cand) = heap.pop() else { break }
+        if cand.cost > config.max_qem_error { break }
+        let u = cand.u; let v = cand.v
+        let uu = u.to_u64(); let vu = v.to_u64()
+        if verts[uu].removed || verts[vu].removed { continue }
+        if verts[uu].version != cand.gen_u || verts[vu].version != cand.gen_v { continue }
+
+        let target: [f64; 3] = [cand.tx, cand.ty, cand.tz]
+        if !collapse_is_safe(verts.view_of(), tris.view_of(), u, v, target) {
+            continue
+        }
+
+        // Collapse v -> u
+        if cand.cost > max_err_seen { max_err_seen = cand.cost }
+        verts[uu].pos = target
+        verts[uu].q = verts[uu].q.add(verts[vu].q)
+        verts[uu].is_boundary = verts[uu].is_boundary || verts[vu].is_boundary
+        let wu = verts[uu].weight; let wv = verts[vu].weight
+        let wtot = wu + wv
+        if wtot > 0.0 {
+            verts[uu].color = [
+                (verts[uu].color[0u64] * wu + verts[vu].color[0u64] * wv) / wtot,
+                (verts[uu].color[1u64] * wu + verts[vu].color[1u64] * wv) / wtot,
+                (verts[uu].color[2u64] * wu + verts[vu].color[2u64] * wv) / wtot,
+            ]
+            verts[uu].roughness = (verts[uu].roughness * wu + verts[vu].roughness * wv) / wtot
+            verts[uu].metallic = (verts[uu].metallic * wu + verts[vu].metallic * wv) / wtot
+            verts[uu].weight = wtot
+        }
+        verts[uu].version += 1u32
+        verts[vu].removed = true
+        verts[vu].version += 1u32
+
+        // Redirect v's triangles to u, drop degenerate triangles, compact u's incident list
+        let v_tris = Vec.with_capacity<u32>(verts[vu].tris.len())
+        for k in 0u64..verts[vu].tris.len() { v_tris.push(verts[vu].tris[k]) }
+        for k in 0u64..v_tris.len() {
+            let tid = v_tris[k]
+            let ti = tid.to_u64()
+            if !tris[ti].alive { continue }
+            if tris[ti].v0 == v { tris[ti].v0 = u }
+            if tris[ti].v1 == v { tris[ti].v1 = u }
+            if tris[ti].v2 == v { tris[ti].v2 = u }
+            let t = tris[ti]
+            if t.v0 == t.v1 || t.v1 == t.v2 || t.v2 == t.v0 {
+                tris[ti].alive = false
+                live_tris -= 1u64
+            } else {
+                push_u32_unique(mut verts[uu].tris, tid)
+            }
+        }
+        verts[vu].tris.clear()
+
+        // Filter dead triangles out of u's list and collect unique 1-ring neighbors
+        neighbors.clear()
+        let kept_u = Vec.with_capacity<u32>(verts[uu].tris.len())
+        for k in 0u64..verts[uu].tris.len() {
+            let tid = verts[uu].tris[k]
+            let t = tris[tid.to_u64()]
+            if !t.alive { continue }
+            kept_u.push(tid)
+            if t.v0 != u && !verts[t.v0.to_u64()].removed { push_u32_unique(mut neighbors, t.v0) }
+            if t.v1 != u && !verts[t.v1.to_u64()].removed { push_u32_unique(mut neighbors, t.v1) }
+            if t.v2 != u && !verts[t.v2.to_u64()].removed { push_u32_unique(mut neighbors, t.v2) }
+        }
+        verts[uu].tris = move kept_u
+
+        // Re-evaluate all updated edges incident to u
+        for ni in 0u64..neighbors.len() {
+            heap.push(eval_edge_candidate(verts.view_of(), u, neighbors[ni], source_bounds))
+        }
+    }
+
+    // 5. Compact surviving vertices & triangles into a clean valid `pe_pcg.Mesh`
+    let v_remap = Vec.with_capacity<u32>(verts.len())
+    for _ in 0u64..verts.len() { v_remap.push(HIGEN_NONE) }
+    let out_pos = Vec.new<[f32; 3]>()
+    let out_col = Vec.new<[f32; 4]>()
+    let out_met = Vec.new<f32>()
+    let out_idx = Vec.new<u32>()
+
+    for ti in 0u64..tris.len() {
+        let t = tris[ti]
+        if !t.alive { continue }
+        let vs: [u32; 3] = [t.v0, t.v1, t.v2]
+        let mapped: [u32; 3] = [0u32, 0u32, 0u32]
+        for k in 0u64..3u64 {
+            let old = vs[k].to_u64()
+            if v_remap[old] == HIGEN_NONE {
+                let nid = out_pos.len().to_u32()
+                v_remap[old] = nid
+                let va = verts[old]
+                out_pos.push([
+                    canonical_f32(va.pos[0u64].to_f32()),
+                    canonical_f32(va.pos[1u64].to_f32()),
+                    canonical_f32(va.pos[2u64].to_f32()),
+                ])
+                out_col.push([
+                    canonical_f32(va.color[0u64].to_f32()),
+                    canonical_f32(va.color[1u64].to_f32()),
+                    canonical_f32(va.color[2u64].to_f32()),
+                    canonical_f32(va.roughness.to_f32()),
+                ])
+                out_met.push(canonical_f32(va.metallic.to_f32()))
+            }
+            mapped[k] = v_remap[old]
+        }
+        // Final non-degeneracy check after f32 quantization
+        let pa = vector(out_pos[mapped[0u64].to_u64()])
+        let pb = vector(out_pos[mapped[1u64].to_u64()])
+        let pc = vector(out_pos[mapped[2u64].to_u64()])
+        if pb.sub(pa).cross(pc.sub(pa)).length_squared() >= 1.0e-22 {
+            out_idx.push(mapped[0u64]); out_idx.push(mapped[1u64]); out_idx.push(mapped[2u64])
+        }
+    }
+
+    let raw_mesh = Mesh {
+        positions: move out_pos
+        indices: move out_idx
+        normals: Vec.new<[f32; 3]>()
+        uv: Vec.new<[f32; 2]>()
+    }
+    let built_mesh = raw_mesh.build()?
+    let info = built_mesh.info()?
+
+    let b_err: f32 = 0.0f32
+    for ax in 0u64..3u64 {
+        b_err = pe_math.f32_max(b_err, std.f32.abs(info.bounds.min[ax] - source_bounds.min[ax]))
+        b_err = pe_math.f32_max(b_err, std.f32.abs(info.bounds.max[ax] - source_bounds.max[ax]))
+    }
+
+    let red = if source_triangles > 0u64 {
+        1.0f32 - (info.triangles.to_f64() / source_triangles.to_f64()).to_f32()
+    } else {
+        0.0f32
+    }
+
+    Hlod1Layer {
+        mesh: move built_mesh
+        vertex_colors: move out_col
+        vertex_metallic: move out_met
+        palette: move palette
+        bounds: info.bounds
+        source_triangles
+        simplified_triangles: info.triangles
+        reduction_ratio: red
+        max_collapse_error: max_err_seen
+        bounds_error_m: b_err
+        draw_calls: 1u32
+        min_distance_m: config.hlod0_distance_m
+        max_distance_m: config.hlod1_distance_m
+    }
+}
+
+// ============================================================================
+// Tier 2: HLOD2 — Far Proxy / Octahedral Impostor Card Descriptor (>500m)
+// ============================================================================
+
+@deterministic
+priv fn make_box_proxy_mesh(b: Bounds) -> Mesh fails { PcgError } {
+    let x0 = b.min[0u64]; let y0 = b.min[1u64]; let z0 = b.min[2u64]
+    let x1 = pe_math.f32_max(b.max[0u64], x0 + 0.05f32)
+    let y1 = pe_math.f32_max(b.max[1u64], y0 + 0.05f32)
+    let z1 = pe_math.f32_max(b.max[2u64], z0 + 0.05f32)
+    let pos = Vec.with_capacity<[f32; 3]>(8u64)
+    pos.push([x0, y0, z0]); pos.push([x1, y0, z0]); pos.push([x1, y0, z1]); pos.push([x0, y0, z1])
+    pos.push([x0, y1, z0]); pos.push([x1, y1, z0]); pos.push([x1, y1, z1]); pos.push([x0, y1, z1])
+    let idx_arr: [u32; 36] = [
+        0u32, 1u32, 2u32, 0u32, 2u32, 3u32, // bottom
+        4u32, 6u32, 5u32, 4u32, 7u32, 6u32, // top
+        0u32, 5u32, 1u32, 0u32, 4u32, 5u32, // -Z
+        2u32, 7u32, 3u32, 2u32, 6u32, 7u32, // +Z
+        0u32, 3u32, 7u32, 0u32, 7u32, 4u32, // -X
+        1u32, 5u32, 6u32, 1u32, 6u32, 2u32, // +X
+    ]
+    let idx = Vec.with_capacity<u32>(36u64)
+    for i in 0u64..36u64 { idx.push(idx_arr[i]) }
+    let m = Mesh { positions: move pos, indices: move idx, normals: Vec.new<[f32; 3]>(), uv: Vec.new<[f32; 2]>() }
+    m.build()?
+}
+
+@deterministic
+priv fn bake_hlod2(
+    input: HlodCellInput,
+    assets: [HlodMeshAsset],
+    materials: [HlodMaterialSpec],
+    hlod1_bounds: Bounds,
+    config: HlodBakeConfig,
+) -> Hlod2Layer fails { PcgError } {
+    // Accumulate surface-area-weighted PBR radiance across every source instance in the cell
+    let tot_area = 0.0
+    let col_r = 0.0; let col_g = 0.0; let col_b = 0.0
+    let rough_sum = 0.0; let met_sum = 0.0
+    let em_r = 0.0; let em_g = 0.0; let em_b = 0.0
+
+    for ii in 0u64..input.instances.len() {
+        let inst = input.instances[ii]
+        let .Some(ai) = find_mesh_asset_idx(assets, inst.mesh_id) else { continue }
+        let mat = find_material_spec(materials, inst.material_id)
+        let mesh = assets[ai].mesh
+        let n_tris = mesh.indices.len() / 3u64
+        let inst_area = 0.0
+        for ti in 0u64..n_tris {
+            let p0 = transform_point_dvec3(inst.transform, mesh.positions[mesh.indices[ti * 3u64].to_u64()])
+            let p1 = transform_point_dvec3(inst.transform, mesh.positions[mesh.indices[ti * 3u64 + 1u64].to_u64()])
+            let p2 = transform_point_dvec3(inst.transform, mesh.positions[mesh.indices[ti * 3u64 + 2u64].to_u64()])
+            inst_area += p1.sub(p0).cross(p2.sub(p0)).length() * 0.5
+        }
+        tot_area += inst_area
+        col_r += mat.base_color[0u64].to_f64() * inst_area
+        col_g += mat.base_color[1u64].to_f64() * inst_area
+        col_b += mat.base_color[2u64].to_f64() * inst_area
+        rough_sum += mat.roughness.to_f64() * inst_area
+        met_sum += mat.metallic.to_f64() * inst_area
+        em_r += mat.emissive[0u64].to_f64() * inst_area
+        em_g += mat.emissive[1u64].to_f64() * inst_area
+        em_b += mat.emissive[2u64].to_f64() * inst_area
+    }
+
+    let inv_a = if tot_area > 1.0e-9 { 1.0 / tot_area } else { 1.0 }
+    let albedo: [f32; 3] = [
+        canonical_f32((col_r * inv_a).to_f32()),
+        canonical_f32((col_g * inv_a).to_f32()),
+        canonical_f32((col_b * inv_a).to_f32()),
+    ]
+    let roughness = canonical_f32((rough_sum * inv_a).to_f32())
+    let metallic = canonical_f32((met_sum * inv_a).to_f32())
+    let emissive: [f32; 3] = [
+        canonical_f32((em_r * inv_a).to_f32()),
+        canonical_f32((em_g * inv_a).to_f32()),
+        canonical_f32((em_b * inv_a).to_f32()),
+    ]
+
+    let center = hlod1_bounds.center()
+    let hx = 0.5f32 * (hlod1_bounds.max[0u64] - hlod1_bounds.min[0u64])
+    let hy = 0.5f32 * (hlod1_bounds.max[1u64] - hlod1_bounds.min[1u64])
+    let hz = 0.5f32 * (hlod1_bounds.max[2u64] - hlod1_bounds.min[2u64])
+    let radius = std.f32.sqrt(hx * hx + hy * hy + hz * hz)
+
+    let cell_w = pe_math.f32_max(input.cell_bounds.max[0u64] - input.cell_bounds.min[0u64], 1.0f32)
+    let cell_d = pe_math.f32_max(input.cell_bounds.max[2u64] - input.cell_bounds.min[2u64], 1.0f32)
+    let coverage = pe_math.f32_clamp((4.0f32 * hx * hz) / (cell_w * cell_d), 0.0f32, 1.0f32)
+
+    let oct_grid = if config.hlod2_octa_grid < 2u32 { 2u32 } else { config.hlod2_octa_grid }
+    // Emit 3 orthogonal billboard/impostor card descriptors (Z-facing, X-facing, Top-down)
+    let cards = Vec.with_capacity<HlodImpostorCard>(3u64)
+    cards.push(HlodImpostorCard {
+        center, half_extents: [pe_math.f32_max(hx, 0.1f32), pe_math.f32_max(hy, 0.1f32)],
+        normal: [0.0f32, 0.0f32, 1.0f32], up: [0.0f32, 1.0f32, 0.0f32],
+        average_color: albedo, roughness, uv_rect: [0.0f32, 0.0f32, 0.5f32, 0.5f32],
+    })
+    cards.push(HlodImpostorCard {
+        center, half_extents: [pe_math.f32_max(hz, 0.1f32), pe_math.f32_max(hy, 0.1f32)],
+        normal: [1.0f32, 0.0f32, 0.0f32], up: [0.0f32, 1.0f32, 0.0f32],
+        average_color: albedo, roughness, uv_rect: [0.5f32, 0.0f32, 1.0f32, 0.5f32],
+    })
+    cards.push(HlodImpostorCard {
+        center, half_extents: [pe_math.f32_max(hx, 0.1f32), pe_math.f32_max(hz, 0.1f32)],
+        normal: [0.0f32, 1.0f32, 0.0f32], up: [0.0f32, 0.0f32, -1.0f32],
+        average_color: albedo, roughness, uv_rect: [0.0f32, 0.5f32, 0.5f32, 1.0f32],
+    })
+
+    let proxy_mesh = make_box_proxy_mesh(hlod1_bounds)?
+
+    Hlod2Layer {
+        bounds: hlod1_bounds
+        bounding_sphere: [center[0u64], center[1u64], center[2u64], radius]
+        dominant_albedo: albedo
+        dominant_roughness: roughness
+        dominant_metallic: metallic
+        emissive_radiance: emissive
+        coverage_ratio: coverage
+        octahedral_grid_size: oct_grid
+        octahedral_view_count: oct_grid * oct_grid
+        impostor_cards: move cards
+        proxy_mesh: move proxy_mesh
+        min_distance_m: config.hlod1_distance_m
+    }
+}
+
+// ============================================================================
+// Complete 3-Tier Cell Baker & Deterministic `SimPool` World Baker
+// ============================================================================
+
+@deterministic
+priv fn hash_hlod_result(
+    cell_x: i32,
+    cell_z: i32,
+    hlod0: Hlod0Layer,
+    hlod1: Hlod1Layer,
+    hlod2: Hlod2Layer,
+) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("pe.pcg.hlod.v1")
+    h.update_u32_le(cell_x.to_u32())
+    h.update_u32_le(cell_z.to_u32())
+    h.update_u32_le(hlod0.draw_calls)
+    h.update_u32_le(hlod0.total_instances)
+    for bi in 0u64..hlod0.batches.len() {
+        let b = hlod0.batches[bi]
+        h.update_u32_le(b.mesh_id)
+        h.update_u32_le(b.material_id)
+        h.update_u32_le(b.instance_count)
+    }
+    h.update_str(hlod1.mesh.digest())
+    for vi in 0u64..hlod1.vertex_colors.len() {
+        let c = hlod1.vertex_colors[vi]
+        for k in 0u64..4u64 { h.update_u32_le(std.f32.to_bits(c[k])) }
+    }
+    for k in 0u64..4u64 { h.update_u32_le(std.f32.to_bits(hlod2.bounding_sphere[k])) }
+    for k in 0u64..3u64 { h.update_u32_le(std.f32.to_bits(hlod2.dominant_albedo[k])) }
+    h.update_u32_le(std.f32.to_bits(hlod2.dominant_roughness))
+    h.update_str(hlod2.proxy_mesh.digest())
+    h.finish_hex()
+}
+
+/// Bakes a single world cell into all 3 HLOD tiers (`HLOD0` instanced + `HLOD1` QEM merged
+/// proxy + `HLOD2` far impostor card descriptor & proxy hull).
+@deterministic
+pub fn bake_cell_hlod(
+    input: HlodCellInput,
+    assets: [HlodMeshAsset],
+    materials: [HlodMaterialSpec],
+    config: HlodBakeConfig,
+) -> HlodCellResult fails { PcgError } {
+    let hlod0 = bake_hlod0(input, assets, config)?
+    let hlod1 = bake_hlod1(input, assets, materials, config)?
+    let hlod2 = bake_hlod2(input, assets, materials, hlod1.bounds, config)?
+    let digest_hex = hash_hlod_result(input.cell_x, input.cell_z, hlod0, hlod1, hlod2)
+    HlodCellResult {
+        cell_x: input.cell_x, cell_z: input.cell_z,
+        hlod0: move hlod0, hlod1: move hlod1, hlod2: move hlod2,
+        digest_hex,
+    }
+}
+
+/// Deterministic `SimPool`-parallel multi-cell HLOD baker (100% bit-exact across 1/2/4/8 threads).
+@deterministic
+pub fn bake_world_hlod_parallel(
+    cells: [HlodCellInput],
+    assets: [HlodMeshAsset],
+    materials: [HlodMaterialSpec],
+    config: HlodBakeConfig,
+) -> Vec<Option<HlodCellResult>> {
+    let n = cells.len()
+    let out = Vec.with_capacity<Option<HlodCellResult>>(n)
+    for _ in 0u64..n { out.push(.None) }
+    if n == 0u64 { return out }
+    std.sync.SimPool.par_chunks_mut<Option<HlodCellResult>>(mut out.items.slice_mut(0u64, n), 1u64, |ci, mut dst| {
+        if (try bake_cell_hlod(cells[ci], assets, materials, config)) is .Ok(res) {
+            dst[0u64] = .Some(move res)
+        }
+    })
+    out
+}
+
+/// Converts GPU-PCG compacted `GpuPcgInstanceGpu` outputs directly into an `HlodCellInput`
+/// so GPU PCG & Hi-Gen streamed cells feed seamlessly into the 3-tier HLOD baker.
+@deterministic
+pub fn hlod_input_from_gpu_instances(
+    cell_x: i32,
+    cell_z: i32,
+    cell_bounds: Bounds,
+    instances: [GpuPcgInstanceGpu],
+) -> HlodCellInput {
+    let out = Vec.with_capacity<HlodSourceInstance>(instances.len())
+    for i in 0u64..instances.len() {
+        let inst = instances[i]
+        let ids = std.simd.u32x4.to_array(inst.ids)
+        out.push(HlodSourceInstance {
+            mesh_id: ids[2u64]
+            material_id: ids[3u64]
+            transform: inst.to_transform()
+        })
+    }
+    HlodCellInput { cell_x, cell_z, cell_bounds, instances: move out }
+}
+
+/// Converts a streamed `HiGenCellData` cell into an `HlodCellInput` ready for 3-tier HLOD baking.
+@deterministic
+pub fn hlod_input_from_higen_cell(cell: HiGenCellData, min_y: f32, max_y: f32) -> HlodCellInput {
+    let b = Bounds {
+        min: [cell.bounds[0u64], min_y, cell.bounds[1u64]]
+        max: [cell.bounds[2u64], max_y, cell.bounds[3u64]]
+    }
+    hlod_input_from_gpu_instances(cell.coord.cx, cell.coord.cz, b, cell.eval.instances.view_of())
+}
+
+// ============================================================================
+// Procedural Solid Mesh Primitives (Closed Outward-Wound Meshes for Baking)
+// ============================================================================
+
+/// Builds a closed outward-wound subdivided box (`2*(nx*ny + ny*nz + nx*nz)*2` triangles).
+@deterministic
+pub fn hlod_make_subdivided_box(
+    sx: f32, sy: f32, sz: f32, nx: u32, ny: u32, nz: u32,
+) -> Mesh fails { PcgError } {
+    let hx = sx * 0.5f32; let hz = sz * 0.5f32
+    let pos = Vec.new<[f32; 3]>()
+    let idx = Vec.new<u32>()
+    // 6 faces: (+Z, -Z, +X, -X, +Y, -Y)
+    for face in 0u32..6u32 {
+        let su = if face < 2u32 { nx } else if face < 4u32 { nz } else { nx }
+        let sv = if face < 4u32 { ny } else { nz }
+        let base = pos.len().to_u32()
+        for iv in 0u32..=sv {
+            let fv = iv.to_f32() / sv.to_f32()
+            for iu in 0u32..=su {
+                let fu = iu.to_f32() / su.to_f32()
+                let u = fu * 2.0f32 - 1.0f32
+                let v = fv * 2.0f32 - 1.0f32
+                let p: [f32; 3] = if face == 0u32 { [u * hx, (fv) * sy, hz] }
+                    else if face == 1u32 { [-u * hx, (fv) * sy, -hz] }
+                    else if face == 2u32 { [hx, (fv) * sy, -u * hz] }
+                    else if face == 3u32 { [-hx, (fv) * sy, u * hz] }
+                    else if face == 4u32 { [u * hx, sy, -v * hz] }
+                    else { [u * hx, 0.0f32, v * hz] }
+                pos.push(p)
+            }
+        }
+        let stride = su + 1u32
+        for iv in 0u32..sv {
+            for iu in 0u32..su {
+                let a = base + iv * stride + iu
+                let b = a + 1u32
+                let c = a + stride + 1u32
+                let d = a + stride
+                idx.push(a); idx.push(b); idx.push(c)
+                idx.push(a); idx.push(c); idx.push(d)
+            }
+        }
+    }
+    let m = Mesh { positions: move pos, indices: move idx, normals: Vec.new<[f32; 3]>(), uv: Vec.new<[f32; 2]>() }
+    m.build()?
+}
+
+/// Builds a closed outward-wound UV sphere centered at `(0, center_y, 0)`.
+@deterministic
+pub fn hlod_make_uv_sphere(radius: f32, center_y: f32, rings: u32, sectors: u32) -> Mesh fails { PcgError } {
+    if rings < 3u32 || sectors < 4u32 { fail pcg_err("UV sphere requires rings>=3, sectors>=4") }
+    let pos = Vec.new<[f32; 3]>()
+    let idx = Vec.new<u32>()
+    pos.push([0.0f32, center_y + radius, 0.0f32]) // north pole = 0
+    for r in 1u32..rings {
+        let phi = pe_math.PI_F32 * r.to_f32() / rings.to_f32()
+        let sp = std.f32.sin(phi); let cp = std.f32.cos(phi)
+        for s in 0u32..sectors {
+            let theta = GPU_PCG_TAU_F32 * s.to_f32() / sectors.to_f32()
+            pos.push([radius * sp * std.f32.cos(theta), center_y + radius * cp, radius * sp * std.f32.sin(theta)])
+        }
+    }
+    let south = pos.len().to_u32()
+    pos.push([0.0f32, center_y - radius, 0.0f32])
+
+    // North cap
+    for s in 0u32..sectors {
+        let s1 = (s + 1u32) % sectors
+        idx.push(0u32); idx.push(1u32 + s1); idx.push(1u32 + s)
+    }
+    // Middle quads
+    for r in 0u32..(rings - 2u32) {
+        let row0 = 1u32 + r * sectors
+        let row1 = row0 + sectors
+        for s in 0u32..sectors {
+            let s1 = (s + 1u32) % sectors
+            let a = row0 + s; let b = row0 + s1
+            let c = row1 + s1; let d = row1 + s
+            idx.push(a); idx.push(b); idx.push(c)
+            idx.push(a); idx.push(c); idx.push(d)
+        }
+    }
+    // South cap
+    let last_row = 1u32 + (rings - 2u32) * sectors
+    for s in 0u32..sectors {
+        let s1 = (s + 1u32) % sectors
+        idx.push(south); idx.push(last_row + s); idx.push(last_row + s1)
+    }
+    let m = Mesh { positions: move pos, indices: move idx, normals: Vec.new<[f32; 3]>(), uv: Vec.new<[f32; 2]>() }
+    m.build()?
+}
+
+/// Builds a closed outward-wound tapered cylinder (e.g. tree trunk or column) from `y=0` to `y=height`.
+@deterministic
+pub fn hlod_make_cylinder(
+    r_bot: f32, r_top: f32, height: f32, radial_segs: u32, height_segs: u32,
+) -> Mesh fails { PcgError } {
+    if radial_segs < 4u32 || height_segs < 1u32 { fail pcg_err("Cylinder requires radial_segs>=4, height_segs>=1") }
+    let pos = Vec.new<[f32; 3]>()
+    let idx = Vec.new<u32>()
+    for h in 0u32..=height_segs {
+        let f = h.to_f32() / height_segs.to_f32()
+        let y = f * height
+        let r = r_bot + (r_top - r_bot) * f
+        for s in 0u32..radial_segs {
+            let ang = GPU_PCG_TAU_F32 * s.to_f32() / radial_segs.to_f32()
+            pos.push([r * std.f32.cos(ang), y, r * std.f32.sin(ang)])
+        }
+    }
+    for h in 0u32..height_segs {
+        let r0 = h * radial_segs
+        let r1 = r0 + radial_segs
+        for s in 0u32..radial_segs {
+            let s1 = (s + 1u32) % radial_segs
+            let a = r0 + s; let b = r0 + s1
+            let c = r1 + s1; let d = r1 + s
+            idx.push(a); idx.push(d); idx.push(c)
+            idx.push(a); idx.push(c); idx.push(b)
+        }
+    }
+    let bot_c = pos.len().to_u32()
+    pos.push([0.0f32, 0.0f32, 0.0f32])
+    let top_c = pos.len().to_u32()
+    pos.push([0.0f32, height, 0.0f32])
+    let top_row = height_segs * radial_segs
+    for s in 0u32..radial_segs {
+        let s1 = (s + 1u32) % radial_segs
+        idx.push(bot_c); idx.push(s); idx.push(s1)
+        idx.push(top_c); idx.push(top_row + s1); idx.push(top_row + s)
+    }
+    let m = Mesh { positions: move pos, indices: move idx, normals: Vec.new<[f32; 3]>(), uv: Vec.new<[f32; 2]>() }
+    m.build()?
+}

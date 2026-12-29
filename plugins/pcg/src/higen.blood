@@ -1,0 +1,972 @@
+/// Hi-Gen (Hierarchical Generation) multi-level open-world PCG cell partitioning
+/// and O(1) LRU incremental focus streaming (e.g. 256m macro biome -> 64m mid props
+/// -> 16m micro clutter).
+///
+/// Key properties:
+///   - Deterministic parent-to-child density mask & exclusion disc inheritance
+///   - O(1) intrusive doubly-linked-list + Knuth backward-shift hash LRU cell cache
+///   - Hysteresis load/evict radii preventing boundary thrashing (zero full-world regen)
+///   - 100% walk-order independent & `SimPool` 1T == 4T bit-exact
+///
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_pcg
+
+pub const HIGEN_NONE: u32 = 0xffff_ffffu32
+
+@derive(Copy, Eq, Show)
+pub struct HiGenCellCoord {
+    pub tier: u32
+    pub cx: i32
+    pub cz: i32
+}
+
+/// Exact floor division for signed world cell coordinates (`divisor > 0`).
+@deterministic
+@inline
+pub fn higen_floor_div(a: i32, divisor: i32) -> i32 {
+    let a64 = a.to_i64()
+    let d64 = divisor.to_i64()
+    let q = a64 / d64
+    let r = a64 % d64
+    if r < 0i64 { (q - 1i64).to_i32() } else { q.to_i32() }
+}
+
+@deterministic
+@inline
+pub fn higen_world_to_cell(wx: f32, wz: f32, cell_size_m: f32) -> [i32; 2] {
+    [
+        std.f32.floor(wx / cell_size_m).to_i32(),
+        std.f32.floor(wz / cell_size_m).to_i32(),
+    ]
+}
+
+@deterministic
+@inline
+pub fn higen_cell_bounds(cx: i32, cz: i32, cell_size_m: f32) -> [f32; 4] {
+    let x0 = cx.to_f32() * cell_size_m
+    let z0 = cz.to_f32() * cell_size_m
+    [x0, z0, x0 + cell_size_m, z0 + cell_size_m]
+}
+
+@overflow(wrap)
+@deterministic
+@inline
+pub fn higen_cell_seed(world_seed: u32, tier: u32, cx: i32, cz: i32) -> u32 {
+    let h = pcg_gpu_hash_u32(world_seed ^ ((tier + 1u32) * 0x9e3779b9u32))
+    h = pcg_gpu_hash_u32(h ^ (cx.to_u32() * 0x85ebca6bu32))
+    pcg_gpu_hash_u32(h ^ (cz.to_u32() * 0xc2b2ae35u32))
+}
+
+@overflow(wrap)
+@deterministic
+@inline
+priv fn pack_higen_key(cx: i32, cz: i32) -> u64 {
+    ((cx.to_u32().to_u64()) << 32u64) | cz.to_u32().to_u64()
+}
+
+@overflow(wrap)
+@deterministic
+@inline
+priv fn hash_higen_key(k: u64) -> u64 {
+    let x = (k ^ (k >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    let y = (x ^ (x >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    y ^ (y >> 31u64)
+}
+
+/// Deterministic continuous world-space macro biome density field in `[0.0, 1.0]`.
+@deterministic
+pub fn higen_biome_density(world_seed: u32, wx: f32, wz: f32, wavelength_m: f32) -> f32 {
+    let inv_wl = 1.0f32 / pe_math.f32_max(wavelength_m, 1.0f32)
+    let gx = wx * inv_wl
+    let gz = wz * inv_wl
+    let ix = std.f32.floor(gx).to_i32()
+    let iz = std.f32.floor(gz).to_i32()
+    let tx = gx - ix.to_f32()
+    let tz = gz - iz.to_f32()
+    let ux = tx * tx * (3.0f32 - 2.0f32 * tx)
+    let uz = tz * tz * (3.0f32 - 2.0f32 * tz)
+
+    let v00 = pcg_gpu_rand_f32(higen_cell_seed(world_seed, 101u32, ix, iz))
+    let v10 = pcg_gpu_rand_f32(higen_cell_seed(world_seed, 101u32, ix + 1i32, iz))
+    let v01 = pcg_gpu_rand_f32(higen_cell_seed(world_seed, 101u32, ix, iz + 1i32))
+    let v11 = pcg_gpu_rand_f32(higen_cell_seed(world_seed, 101u32, ix + 1i32, iz + 1i32))
+
+    let lo = v00 + (v10 - v00) * ux
+    let hi = v01 + (v11 - v01) * ux
+    pe_math.f32_clamp(lo + (hi - lo) * uz, 0.0f32, 1.0f32)
+}
+
+// ============================================================================
+// Tier Specification & World Config
+// ============================================================================
+
+pub struct HiGenTierSpec {
+    pub name: str
+    pub cell_size_m: f32
+    pub load_radius_cells: i32
+    pub evict_radius_cells: i32
+    pub cache_capacity: u32
+    pub grid_dim: u32                  // grid_nx = grid_nz = grid_dim per cell
+    pub mask_resolution: u32           // parent->child mask grid resolution
+    pub heightfield_resolution: u32    // per-cell terrain sample grid resolution
+    pub density: f32
+    pub jitter_fraction: f32
+    pub max_slope_degrees: Option<f32>
+    pub max_water_depth: Option<f32>
+    pub water_y: f32
+    pub scale_range: [f32; 2]
+    pub max_tilt_degrees: f32
+    pub align_normal: bool
+    pub exclusion_radius_m: f32        // exclusion disc stamped onto child tiers per spawned instance
+    pub mask_carve_radius_m: f32       // density-mask attenuation radius stamped around parent spawns
+    pub biome_wavelength_m: f32
+    pub mesh_id: u32
+    pub material_id: u32
+    pub mesh_index_count: u32
+}
+
+pub fn HiGenTierSpec.clone_spec(s: HiGenTierSpec) -> HiGenTierSpec {
+    HiGenTierSpec {
+        name: s.name.clone()
+        cell_size_m: s.cell_size_m
+        load_radius_cells: s.load_radius_cells
+        evict_radius_cells: s.evict_radius_cells
+        cache_capacity: s.cache_capacity
+        grid_dim: s.grid_dim
+        mask_resolution: s.mask_resolution
+        heightfield_resolution: s.heightfield_resolution
+        density: s.density
+        jitter_fraction: s.jitter_fraction
+        max_slope_degrees: s.max_slope_degrees
+        max_water_depth: s.max_water_depth
+        water_y: s.water_y
+        scale_range: s.scale_range
+        max_tilt_degrees: s.max_tilt_degrees
+        align_normal: s.align_normal
+        exclusion_radius_m: s.exclusion_radius_m
+        mask_carve_radius_m: s.mask_carve_radius_m
+        biome_wavelength_m: s.biome_wavelength_m
+        mesh_id: s.mesh_id
+        material_id: s.material_id
+        mesh_index_count: s.mesh_index_count
+    }
+}
+
+pub struct HiGenConfig {
+    pub world_seed: u32
+    pub tiers: Vec<HiGenTierSpec>
+}
+
+/// Standard 3-tier UE 5.6/UE6 open-world Hi-Gen preset:
+///   Tier 0: 256m macro biome / landmarks (exclusion radius 18m)
+///   Tier 1:  64m mid props / trees / boulders (exclusion radius 3.5m)
+///   Tier 2:  16m micro clutter / rocks / grass (inherits macro + mid masks & exclusions)
+pub fn HiGenConfig.default_open_world(world_seed: u32) -> HiGenConfig {
+    let tiers = Vec.with_capacity<HiGenTierSpec>(3u64)
+    tiers.push(HiGenTierSpec {
+        name: "macro_256m"
+        cell_size_m: 256.0f32
+        load_radius_cells: 1i32
+        evict_radius_cells: 2i32
+        cache_capacity: 32u32
+        grid_dim: 4u32
+        mask_resolution: 16u32
+        heightfield_resolution: 17u32
+        density: 0.70f32
+        jitter_fraction: 0.35f32
+        max_slope_degrees: .Some(28.0f32)
+        max_water_depth: .Some(0.0f32)
+        water_y: -0.5f32
+        scale_range: [0.9f32, 1.3f32]
+        max_tilt_degrees: 3.0f32
+        align_normal: false
+        exclusion_radius_m: 18.0f32
+        mask_carve_radius_m: 24.0f32
+        biome_wavelength_m: 384.0f32
+        mesh_id: 1u32
+        material_id: 1u32
+        mesh_index_count: 144u32
+    })
+    tiers.push(HiGenTierSpec {
+        name: "mid_64m"
+        cell_size_m: 64.0f32
+        load_radius_cells: 1i32
+        evict_radius_cells: 2i32
+        cache_capacity: 64u32
+        grid_dim: 6u32
+        mask_resolution: 16u32
+        heightfield_resolution: 9u32
+        density: 0.80f32
+        jitter_fraction: 0.42f32
+        max_slope_degrees: .Some(35.0f32)
+        max_water_depth: .Some(0.0f32)
+        water_y: -0.5f32
+        scale_range: [0.75f32, 1.25f32]
+        max_tilt_degrees: 6.0f32
+        align_normal: true
+        exclusion_radius_m: 3.5f32
+        mask_carve_radius_m: 5.0f32
+        biome_wavelength_m: 96.0f32
+        mesh_id: 2u32
+        material_id: 2u32
+        mesh_index_count: 72u32
+    })
+    tiers.push(HiGenTierSpec {
+        name: "micro_16m"
+        cell_size_m: 16.0f32
+        load_radius_cells: 2i32
+        evict_radius_cells: 3i32
+        cache_capacity: 128u32
+        grid_dim: 8u32
+        mask_resolution: 8u32
+        heightfield_resolution: 5u32
+        density: 0.85f32
+        jitter_fraction: 0.45f32
+        max_slope_degrees: .Some(42.0f32)
+        max_water_depth: .Some(0.0f32)
+        water_y: -0.5f32
+        scale_range: [0.5f32, 1.15f32]
+        max_tilt_degrees: 12.0f32
+        align_normal: true
+        exclusion_radius_m: 0.0f32
+        mask_carve_radius_m: 0.0f32
+        biome_wavelength_m: 32.0f32
+        mesh_id: 3u32
+        material_id: 3u32
+        mesh_index_count: 36u32
+    })
+    HiGenConfig { world_seed, tiers: move tiers }
+}
+
+pub fn HiGenConfig.validate(cfg: HiGenConfig) fails { PcgError } {
+    if cfg.tiers.is_empty() || cfg.tiers.len() > 8u64 {
+        fail pcg_err("HiGenConfig requires 1–8 hierarchical tiers")
+    }
+    for i in 0u64..cfg.tiers.len() {
+        let t = cfg.tiers[i]
+        if !std.f32.is_finite(t.cell_size_m) || t.cell_size_m < 1.0f32 {
+            fail pcg_err("HiGen tier ${t.name}: cell_size_m must be >= 1.0")
+        }
+        if t.load_radius_cells < 0i32 || t.evict_radius_cells < t.load_radius_cells {
+            fail pcg_err("HiGen tier ${t.name}: require 0 <= load_radius <= evict_radius")
+        }
+        let side = (t.load_radius_cells * 2i32 + 1i32).to_u32()
+        let active_needed = side * side
+        if t.cache_capacity < active_needed {
+            fail pcg_err("HiGen tier ${t.name}: cache_capacity must hold active load window ($active_needed)")
+        }
+        if t.grid_dim == 0u32 || t.mask_resolution < 2u32 || t.heightfield_resolution < 2u32 {
+            fail pcg_err("HiGen tier ${t.name}: invalid grid/mask/heightfield resolution")
+        }
+        if i > 0u64 {
+            let parent_sz = cfg.tiers[i - 1u64].cell_size_m
+            let ratio_f = parent_sz / t.cell_size_m
+            let ratio_i = std.f32.round(ratio_f)
+            if ratio_i < 2.0f32 || std.f32.abs(ratio_f - ratio_i) > 1.0e-4f32 {
+                fail pcg_err("HiGen tier ${t.name}: parent cell_size must be an integer multiple (>=2) of child cell_size")
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Generated Cell Payload (GPU Indirect Buffer + Inheritable Child Mask/Exclusions)
+// ============================================================================
+
+pub struct HiGenCellData {
+    pub coord: HiGenCellCoord
+    pub cell_seed: u32
+    pub bounds: [f32; 4]
+    pub eval: GpuPcgEvalResult
+    pub child_mask: GpuPcgFieldGrid
+    pub inherited_exclusions: Vec<[f32; 4]>
+    pub emitted_exclusions: Vec<[f32; 4]>
+    pub digest_hex: str
+}
+
+pub fn HiGenCellData.clone_cell(c: HiGenCellData) -> HiGenCellData {
+    let insts = Vec.with_capacity<GpuPcgInstanceGpu>(c.eval.instances.len())
+    for i in 0u64..c.eval.instances.len() { insts.push(c.eval.instances[i]) }
+    let inh = Vec.with_capacity<[f32; 4]>(c.inherited_exclusions.len())
+    for i in 0u64..c.inherited_exclusions.len() { inh.push(c.inherited_exclusions[i]) }
+    let em = Vec.with_capacity<[f32; 4]>(c.emitted_exclusions.len())
+    for i in 0u64..c.emitted_exclusions.len() { em.push(c.emitted_exclusions[i]) }
+    HiGenCellData {
+        coord: c.coord
+        cell_seed: c.cell_seed
+        bounds: c.bounds
+        eval: GpuPcgEvalResult { indirect: c.eval.indirect, instances: move insts, rejected: c.eval.rejected }
+        child_mask: c.child_mask.clone_grid()
+        inherited_exclusions: move inh
+        emitted_exclusions: move em
+        digest_hex: c.digest_hex.clone()
+    }
+}
+
+/// Parent context passed deterministically to child cell generation.
+pub struct HiGenParentContext {
+    pub has_parent: bool
+    pub parent_mask: GpuPcgFieldGrid
+    pub parent_exclusions: Vec<[f32; 4]>
+}
+
+pub fn HiGenParentContext.none() -> HiGenParentContext {
+    HiGenParentContext {
+        has_parent: false
+        parent_mask: GpuPcgFieldGrid.constant(1.0f32)
+        parent_exclusions: Vec.new<[f32; 4]>()
+    }
+}
+
+@deterministic
+priv fn circle_overlaps_bounds(cx: f32, cz: f32, r_sq: f32, bounds: [f32; 4]) -> bool {
+    let clamped_x = pe_math.f32_clamp(cx, bounds[0u64], bounds[2u64])
+    let clamped_z = pe_math.f32_clamp(cz, bounds[1u64], bounds[3u64])
+    let dx = cx - clamped_x
+    let dz = cz - clamped_z
+    dx * dx + dz * dz <= r_sq
+}
+
+/// Builds a child cell's density mask by deterministically sampling the parent's
+/// `child_mask` over the child's exact world-space bounds and multiplying by the
+/// tier's world-space biome density modulation.
+@deterministic
+priv fn build_cell_input_mask(
+    world_seed: u32,
+    spec: HiGenTierSpec,
+    bounds: [f32; 4],
+    parent: HiGenParentContext,
+) -> GpuPcgFieldGrid {
+    let res = spec.mask_resolution
+    let x0 = bounds[0u64]; let z0 = bounds[1u64]
+    let x1 = bounds[2u64]; let z1 = bounds[3u64]
+    let step_x = (x1 - x0) / (res - 1u32).to_f32()
+    let step_z = (z1 - z0) / (res - 1u32).to_f32()
+    let inv_px = if parent.parent_mask.step_x > 1.0e-6f32 { 1.0f32 / parent.parent_mask.step_x } else { 1.0f32 }
+    let inv_pz = if parent.parent_mask.step_z > 1.0e-6f32 { 1.0f32 / parent.parent_mask.step_z } else { 1.0f32 }
+
+    let vals = Vec.with_capacity<f32>(res.to_u64() * res.to_u64())
+    for rz in 0u32..res {
+        let wz = z0 + rz.to_f32() * step_z
+        for rx in 0u32..res {
+            let wx = x0 + rx.to_f32() * step_x
+            let parent_m = if parent.has_parent {
+                gpu_sample_grid_bilinear(
+                    parent.parent_mask.values.view_of(),
+                    parent.parent_mask.cols, parent.parent_mask.rows,
+                    parent.parent_mask.origin_x, parent.parent_mask.origin_z,
+                    inv_px, inv_pz, wx, wz,
+                )
+            } else {
+                1.0f32
+            }
+            let local_m = 0.35f32 + 0.65f32 * higen_biome_density(world_seed, wx, wz, spec.biome_wavelength_m)
+            vals.push(pe_math.f32_clamp(parent_m * local_m, 0.0f32, 1.0f32))
+        }
+    }
+    GpuPcgFieldGrid {
+        origin_x: x0, origin_z: z0, step_x, step_z,
+        cols: res, rows: res, values: move vals,
+    }
+}
+
+/// Deterministically generates a single Hi-Gen cell from `(world_seed, tier, cx, cz)`,
+/// its `HiGenParentContext`, and world `Terrain`. 100% independent of streaming walk order.
+@deterministic
+pub fn generate_higen_cell(
+    world_seed: u32,
+    tier: u32,
+    spec: HiGenTierSpec,
+    cx: i32,
+    cz: i32,
+    parent: HiGenParentContext,
+    terrain: Terrain,
+) -> HiGenCellData fails { PcgError } {
+    let bounds = higen_cell_bounds(cx, cz, spec.cell_size_m)
+    let cell_seed = higen_cell_seed(world_seed, tier, cx, cz)
+
+    // Filter inherited exclusions to discs overlapping this cell's XZ footprint
+    let inh_excl = Vec.new<[f32; 4]>()
+    for i in 0u64..parent.parent_exclusions.len() {
+        let ex = parent.parent_exclusions[i]
+        if circle_overlaps_bounds(ex[0u64], ex[1u64], ex[2u64], bounds) {
+            if inh_excl.len() < GPU_PCG_MAX_EXCLUSIONS {
+                inh_excl.push(ex)
+            }
+        }
+    }
+
+    let hf = bake_terrain_heightfield(terrain, bounds, spec.heightfield_resolution, spec.heightfield_resolution)?
+    let input_mask = build_cell_input_mask(world_seed, spec, bounds, parent)
+
+    let graph = GpuPcgGraph.default(cell_seed, bounds, spec.grid_dim, spec.grid_dim)
+    graph.jitter_fraction = spec.jitter_fraction
+    graph.align_normal = spec.align_normal
+    graph.max_slope_degrees = spec.max_slope_degrees
+    graph.max_water_depth = spec.max_water_depth
+    graph.water_y = spec.water_y
+    graph.density = spec.density
+    graph.mask_range = [0.05f32, 1.0f32]
+    graph.scale_range = spec.scale_range
+    graph.max_tilt_degrees = spec.max_tilt_degrees
+    graph.mesh_id = spec.mesh_id
+    graph.material_id = spec.material_id
+    graph.mesh_index_count = spec.mesh_index_count
+
+    let plan = graph.compile(.Some(hf), .Some(input_mask.clone_grid()), inh_excl.view_of())?
+    let eval = evaluate_gpu_pcg_cpu(plan)
+
+    // Carve child density mask & emit combined exclusion discs for downstream child tiers
+    let child_mask = input_mask.clone_grid()
+    let emitted = Vec.with_capacity<[f32; 4]>(inh_excl.len() + eval.instances.len())
+    for i in 0u64..inh_excl.len() { emitted.push(inh_excl[i]) }
+
+    let carve_r = spec.mask_carve_radius_m
+    let excl_r = spec.exclusion_radius_m
+    if carve_r > 0.0f32 || excl_r > 0.0f32 {
+        for i in 0u64..eval.instances.len() {
+            let p = std.simd.f32x4.to_array(eval.instances[i].pos_scale)
+            let ix = p[0u64]; let iz = p[2u64]; let sc = p[3u64]
+            if excl_r > 0.0f32 && emitted.len() < GPU_PCG_MAX_EXCLUSIONS {
+                let rad = excl_r * sc
+                emitted.push([ix, iz, rad * rad, tier.to_f32()])
+            }
+            if carve_r > 0.0f32 {
+                let cr = carve_r * sc
+                let cr2 = cr * cr
+                for rz in 0u32..child_mask.rows {
+                    let wz = child_mask.origin_z + rz.to_f32() * child_mask.step_z
+                    let dz = wz - iz
+                    let dz2 = dz * dz
+                    if dz2 >= cr2 { continue }
+                    for rx in 0u32..child_mask.cols {
+                        let wx = child_mask.origin_x + rx.to_f32() * child_mask.step_x
+                        let dx = wx - ix
+                        let d2 = dx * dx + dz2
+                        if d2 < cr2 {
+                            let falloff = std.f32.sqrt(d2) / cr
+                            let idx = (rz * child_mask.cols + rx).to_u64()
+                            child_mask.values[idx] = pe_math.f32_min(child_mask.values[idx], falloff * falloff)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let digest_hex = eval.digest()
+    HiGenCellData {
+        coord: HiGenCellCoord { tier, cx, cz }
+        cell_seed, bounds,
+        eval: move eval,
+        child_mask: move child_mask,
+        inherited_exclusions: move inh_excl,
+        emitted_exclusions: move emitted,
+        digest_hex,
+    }
+}
+
+// ============================================================================
+// O(1) Intrusive Doubly-Linked-List + Knuth Backward-Shift Hash LRU Cell Cache
+// ============================================================================
+
+priv struct HiGenCacheSlot {
+    pub occupied: bool
+    pub key: u64
+    pub cx: i32
+    pub cz: i32
+    pub prev: u32
+    pub next: u32
+    pub data: Option<HiGenCellData>
+}
+
+pub struct HiGenTierCache {
+    pub capacity: u32
+    pub live_count: u32
+    pub head: u32          // MRU head
+    pub tail: u32          // LRU tail
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+    priv slots: Vec<HiGenCacheSlot>
+    priv free_list: Vec<u32>
+    priv buckets_key: Vec<u64>
+    priv buckets_slot: Vec<u32>
+    priv bucket_mask: u64
+}
+
+priv fn next_pow2_cache(min_val: u64) -> u64 {
+    let cap: u64 = 64u64
+    while cap < min_val && cap < (1u64 << 22u64) { cap = cap << 1u64 }
+    cap
+}
+
+pub fn HiGenTierCache.new(capacity: u32) -> HiGenTierCache {
+    let cap_u64 = max_u64(capacity.to_u64(), 1u64)
+    let bcap = next_pow2_cache(cap_u64 * 4u64)
+    let slots = Vec.with_capacity<HiGenCacheSlot>(cap_u64)
+    let free_list = Vec.with_capacity<u32>(cap_u64)
+    for i in 0u64..cap_u64 {
+        slots.push(HiGenCacheSlot {
+            occupied: false, key: 0u64, cx: 0i32, cz: 0i32,
+            prev: HIGEN_NONE, next: HIGEN_NONE, data: .None,
+        })
+        free_list.push((cap_u64 - 1u64 - i).to_u32())
+    }
+    let bkeys = Vec.with_capacity<u64>(bcap)
+    let bslots = Vec.with_capacity<u32>(bcap)
+    for _ in 0u64..bcap {
+        bkeys.push(0u64)
+        bslots.push(HIGEN_NONE)
+    }
+    HiGenTierCache {
+        capacity: cap_u64.to_u32()
+        live_count: 0u32
+        head: HIGEN_NONE
+        tail: HIGEN_NONE
+        hits: 0u64
+        misses: 0u64
+        evictions: 0u64
+        slots: move slots
+        free_list: move free_list
+        buckets_key: move bkeys
+        buckets_slot: move bslots
+        bucket_mask: bcap - 1u64
+    }
+}
+
+@overflow(wrap)
+@deterministic
+priv fn HiGenTierCache.hash_find(c: HiGenTierCache, key: u64) -> u32 {
+    let mask = c.bucket_mask
+    let pos = hash_higen_key(key) & mask
+    loop {
+        let sl = c.buckets_slot[pos]
+        if sl == HIGEN_NONE { return HIGEN_NONE }
+        if c.buckets_key[pos] == key { return sl }
+        pos = (pos + 1u64) & mask
+    }
+    HIGEN_NONE
+}
+
+@overflow(wrap)
+@deterministic
+priv fn HiGenTierCache.hash_insert(mut c: HiGenTierCache, key: u64, slot: u32) {
+    let mask = c.bucket_mask
+    let pos = hash_higen_key(key) & mask
+    while c.buckets_slot[pos] != HIGEN_NONE && c.buckets_key[pos] != key {
+        pos = (pos + 1u64) & mask
+    }
+    c.buckets_key[pos] = key
+    c.buckets_slot[pos] = slot
+}
+
+/// O(1) Knuth Algorithm R backward-shift hash removal (zero tombstones).
+@overflow(wrap)
+@deterministic
+priv fn HiGenTierCache.hash_remove(mut c: HiGenTierCache, key: u64) {
+    let mask = c.bucket_mask
+    let pos = hash_higen_key(key) & mask
+    while c.buckets_slot[pos] != HIGEN_NONE {
+        if c.buckets_key[pos] == key {
+            let hole = pos
+            let cur = (hole + 1u64) & mask
+            while c.buckets_slot[cur] != HIGEN_NONE {
+                let nat = hash_higen_key(c.buckets_key[cur]) & mask
+                let dist_cur = (cur - nat) & mask
+                let dist_hole = (hole - nat) & mask
+                if dist_hole < dist_cur {
+                    c.buckets_key[hole] = c.buckets_key[cur]
+                    c.buckets_slot[hole] = c.buckets_slot[cur]
+                    hole = cur
+                }
+                cur = (cur + 1u64) & mask
+            }
+            c.buckets_slot[hole] = HIGEN_NONE
+            c.buckets_key[hole] = 0u64
+            return
+        }
+        pos = (pos + 1u64) & mask
+    }
+}
+
+@deterministic
+priv fn HiGenTierCache.unlink(mut c: HiGenTierCache, slot: u32) {
+    let p = c.slots[slot.to_u64()].prev
+    let n = c.slots[slot.to_u64()].next
+    if p != HIGEN_NONE { c.slots[p.to_u64()].next = n } else { c.head = n }
+    if n != HIGEN_NONE { c.slots[n.to_u64()].prev = p } else { c.tail = p }
+    c.slots[slot.to_u64()].prev = HIGEN_NONE
+    c.slots[slot.to_u64()].next = HIGEN_NONE
+}
+
+@deterministic
+priv fn HiGenTierCache.push_head(mut c: HiGenTierCache, slot: u32) {
+    let old_head = c.head
+    c.slots[slot.to_u64()].prev = HIGEN_NONE
+    c.slots[slot.to_u64()].next = old_head
+    if old_head != HIGEN_NONE {
+        c.slots[old_head.to_u64()].prev = slot
+    } else {
+        c.tail = slot
+    }
+    c.head = slot
+}
+
+@deterministic
+pub fn HiGenTierCache.contains(c: HiGenTierCache, cx: i32, cz: i32) -> bool {
+    c.hash_find(pack_higen_key(cx, cz)) != HIGEN_NONE
+}
+
+/// O(1) lookup + promote to MRU head. Returns `true` if cached.
+@deterministic
+pub fn HiGenTierCache.touch(mut c: HiGenTierCache, cx: i32, cz: i32) -> bool {
+    let sl = c.hash_find(pack_higen_key(cx, cz))
+    if sl == HIGEN_NONE { return false }
+    if c.head != sl {
+        c.unlink(sl)
+        c.push_head(sl)
+    }
+    c.hits += 1u64
+    true
+}
+
+pub fn HiGenTierCache.get_cloned(c: HiGenTierCache, cx: i32, cz: i32) -> Option<HiGenCellData> {
+    let sl = c.hash_find(pack_higen_key(cx, cz))
+    if sl == HIGEN_NONE { return .None }
+    match c.slots[sl.to_u64()].data {
+        .Some(d) => .Some(d.clone_cell())
+        .None => .None
+    }
+}
+
+/// O(1) parent context extraction without cloning all instances of the parent cell.
+pub fn HiGenTierCache.parent_context(c: HiGenTierCache, cx: i32, cz: i32) -> HiGenParentContext {
+    let sl = c.hash_find(pack_higen_key(cx, cz))
+    if sl == HIGEN_NONE { return HiGenParentContext.none() }
+    match c.slots[sl.to_u64()].data {
+        .Some(d) => {
+            let ex = Vec.with_capacity<[f32; 4]>(d.emitted_exclusions.len())
+            for i in 0u64..d.emitted_exclusions.len() { ex.push(d.emitted_exclusions[i]) }
+            HiGenParentContext {
+                has_parent: true
+                parent_mask: d.child_mask.clone_grid()
+                parent_exclusions: move ex
+            }
+        }
+        .None => HiGenParentContext.none()
+    }
+}
+
+/// O(1) eviction of a specific slot.
+@deterministic
+priv fn HiGenTierCache.evict_slot(mut c: HiGenTierCache, slot: u32) {
+    let su = slot.to_u64()
+    if !c.slots[su].occupied { return }
+    let key = c.slots[su].key
+    c.unlink(slot)
+    c.hash_remove(key)
+    c.slots[su].occupied = false
+    c.slots[su].data = .None
+    c.free_list.push(slot)
+    c.live_count -= 1u32
+    c.evictions += 1u64
+}
+
+/// O(1) LRU tail eviction. Returns `true` if a cell was evicted.
+@deterministic
+pub fn HiGenTierCache.evict_lru(mut c: HiGenTierCache) -> bool {
+    if c.tail == HIGEN_NONE { return false }
+    c.evict_slot(c.tail)
+    true
+}
+
+/// O(1) insert or replace at MRU head; evicts LRU tail if at capacity.
+@deterministic
+pub fn HiGenTierCache.insert(mut c: HiGenTierCache, move cell: HiGenCellData) -> u32 {
+    let cx = cell.coord.cx
+    let cz = cell.coord.cz
+    let key = pack_higen_key(cx, cz)
+    let existing = c.hash_find(key)
+    if existing != HIGEN_NONE {
+        c.slots[existing.to_u64()].data = .Some(move cell)
+        if c.head != existing {
+            c.unlink(existing)
+            c.push_head(existing)
+        }
+        return 0u32
+    }
+    let evicted: u32 = 0u32
+    if c.free_list.is_empty() {
+        if c.evict_lru() { evicted += 1u32 }
+    }
+    let slot = c.free_list.pop() catch { NotFound => 0u32 }
+    let su = slot.to_u64()
+    c.slots[su].occupied = true
+    c.slots[su].key = key
+    c.slots[su].cx = cx
+    c.slots[su].cz = cz
+    c.slots[su].data = .Some(move cell)
+    c.hash_insert(key, slot)
+    c.push_head(slot)
+    c.live_count += 1u32
+    c.misses += 1u64
+    evicted
+}
+
+/// Evicts all cached cells strictly outside Chebyshev distance `evict_radius` from `(fcx, fcz)`.
+@deterministic
+pub fn HiGenTierCache.evict_outside_radius(mut c: HiGenTierCache, fcx: i32, fcz: i32, evict_radius: i32) -> u32 {
+    let evicted: u32 = 0u32
+    let cur = c.tail
+    while cur != HIGEN_NONE {
+        let su = cur.to_u64()
+        let prev_slot = c.slots[su].prev
+        let dx = c.slots[su].cx - fcx
+        let dz = c.slots[su].cz - fcz
+        let adx = if dx < 0i32 { -dx } else { dx }
+        let adz = if dz < 0i32 { -dz } else { dz }
+        let cheb = if adx > adz { adx } else { adz }
+        if cheb > evict_radius {
+            c.evict_slot(cur)
+            evicted += 1u32
+        }
+        cur = prev_slot
+    }
+    evicted
+}
+
+pub fn HiGenTierCache.active_instance_count(c: HiGenTierCache) -> u64 {
+    let total: u64 = 0u64
+    let cur = c.head
+    while cur != HIGEN_NONE {
+        let su = cur.to_u64()
+        if c.slots[su].data is .Some(d) {
+            total += d.eval.indirect.instance_count.to_u64()
+        }
+        cur = c.slots[su].next
+    }
+    total
+}
+
+// ============================================================================
+// Incremental Focus-Driven Multi-Tier Hi-Gen Streamer
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct HiGenTierMetrics {
+    pub tier: u32
+    pub focus_cx: i32
+    pub focus_cz: i32
+    pub loaded: u32
+    pub reused: u32
+    pub evicted: u32
+    pub resident_cells: u32
+    pub resident_instances: u64
+}
+
+pub struct HiGenStepReport {
+    pub tiers: Vec<HiGenTierMetrics>
+    pub total_loaded: u32
+    pub total_reused: u32
+    pub total_evicted: u32
+    pub total_resident_cells: u32
+    pub total_resident_instances: u64
+}
+
+pub struct HiGenStreamer {
+    pub config: HiGenConfig
+    pub caches: Vec<HiGenTierCache>
+    pub step_count: u64
+    pub total_cells_generated: u64
+    pub total_cells_reused: u64
+    pub total_cells_evicted: u64
+}
+
+pub fn HiGenStreamer.new(move config: HiGenConfig) -> HiGenStreamer fails { PcgError } {
+    config.validate()?
+    let caches = Vec.with_capacity<HiGenTierCache>(config.tiers.len())
+    for i in 0u64..config.tiers.len() {
+        caches.push(HiGenTierCache.new(config.tiers[i].cache_capacity))
+    }
+    HiGenStreamer {
+        config: move config
+        caches: move caches
+        step_count: 0u64
+        total_cells_generated: 0u64
+        total_cells_reused: 0u64
+        total_cells_evicted: 0u64
+    }
+}
+
+/// Ensures the parent cell required by child `(tier, cx, cz)` is resident (loading recursively
+/// top-down only when needed, e.g. if a child's load radius crosses into an adjacent macro cell).
+@deterministic
+priv fn HiGenStreamer.ensure_cell_with_ancestors(
+    mut s: HiGenStreamer,
+    tier: u64,
+    cx: i32,
+    cz: i32,
+    terrain: Terrain,
+) -> (bool, u32) fails { PcgError } {
+    if s.caches[tier].touch(cx, cz) {
+        return (false, 0u32)
+    }
+    let parent_ctx = if tier > 0u64 {
+        let ratio = std.f32.round(s.config.tiers[tier - 1u64].cell_size_m / s.config.tiers[tier].cell_size_m).to_i32()
+        let pcx = higen_floor_div(cx, ratio)
+        let pcz = higen_floor_div(cz, ratio)
+        let _ = s.ensure_cell_with_ancestors(tier - 1u64, pcx, pcz, terrain)?
+        s.caches[tier - 1u64].parent_context(pcx, pcz)
+    } else {
+        HiGenParentContext.none()
+    }
+    let cell = generate_higen_cell(
+        s.config.world_seed, tier.to_u32(), s.config.tiers[tier], cx, cz, parent_ctx, terrain,
+    )?
+    let ev = s.caches[tier].insert(move cell)
+    (true, ev)
+}
+
+/// Incrementally updates all Hi-Gen tiers around focus position `(focus_x, focus_z)`.
+/// Processes coarse-to-fine (`tier 0 -> 1 -> ...`) so parent cells always exist before children,
+/// reuses all cached cells in O(1), and evicts cells beyond each tier's hysteresis radius.
+@deterministic
+pub fn HiGenStreamer.update_focus(
+    mut s: HiGenStreamer,
+    focus_x: f32,
+    focus_z: f32,
+    terrain: Terrain,
+) -> HiGenStepReport fails { PcgError } {
+    let n_tiers = s.config.tiers.len()
+    let metrics = Vec.with_capacity<HiGenTierMetrics>(n_tiers)
+    let tot_loaded: u32 = 0u32
+    let tot_reused: u32 = 0u32
+    let tot_evicted: u32 = 0u32
+    let tot_res_cells: u32 = 0u32
+    let tot_res_insts: u64 = 0u64
+
+    for ti in 0u64..n_tiers {
+        let spec = s.config.tiers[ti]
+        let fc = higen_world_to_cell(focus_x, focus_z, spec.cell_size_m)
+        let fcx = fc[0u64]; let fcz = fc[1u64]
+        let load_r = spec.load_radius_cells
+        let evict_r = spec.evict_radius_cells
+
+        let loaded: u32 = 0u32
+        let reused: u32 = 0u32
+        let evicted = s.caches[ti].evict_outside_radius(fcx, fcz, evict_r)
+
+        let cz = fcz - load_r
+        while cz <= fcz + load_r {
+            let cx = fcx - load_r
+            while cx <= fcx + load_r {
+                let (was_loaded, lru_ev) = s.ensure_cell_with_ancestors(ti, cx, cz, terrain)?
+                if was_loaded {
+                    loaded += 1u32
+                    evicted += lru_ev
+                } else {
+                    reused += 1u32
+                }
+                cx += 1i32
+            }
+            cz += 1i32
+        }
+
+        let res_cells = s.caches[ti].live_count
+        let res_insts = s.caches[ti].active_instance_count()
+        metrics.push(HiGenTierMetrics {
+            tier: ti.to_u32()
+            focus_cx: fcx, focus_cz: fcz
+            loaded, reused, evicted
+            resident_cells: res_cells
+            resident_instances: res_insts
+        })
+        tot_loaded += loaded
+        tot_reused += reused
+        tot_evicted += evicted
+        tot_res_cells += res_cells
+        tot_res_insts += res_insts
+    }
+
+    s.step_count += 1u64
+    s.total_cells_generated += tot_loaded.to_u64()
+    s.total_cells_reused += tot_reused.to_u64()
+    s.total_cells_evicted += tot_evicted.to_u64()
+
+    HiGenStepReport {
+        tiers: move metrics
+        total_loaded: tot_loaded
+        total_reused: tot_reused
+        total_evicted: tot_evicted
+        total_resident_cells: tot_res_cells
+        total_resident_instances: tot_res_insts
+    }
+}
+
+/// Computes a canonical BLAKE3 digest of all currently active cells across the focus
+/// window of every tier in deterministic `(tier, cz, cx)` order — guarantees walk-order
+/// independence regardless of cache history or previous positions!
+@deterministic
+pub fn HiGenStreamer.focus_window_digest(s: HiGenStreamer, focus_x: f32, focus_z: f32) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("pe.pcg.higen.window.v1")
+    for ti in 0u64..s.config.tiers.len() {
+        let spec = s.config.tiers[ti]
+        let fc = higen_world_to_cell(focus_x, focus_z, spec.cell_size_m)
+        let fcx = fc[0u64]; let fcz = fc[1u64]
+        let r = spec.load_radius_cells
+        h.update_u32_le(ti.to_u32())
+        let cz = fcz - r
+        while cz <= fcz + r {
+            let cx = fcx - r
+            while cx <= fcx + r {
+                h.update_u32_le(cx.to_u32())
+                h.update_u32_le(cz.to_u32())
+                if s.caches[ti].get_cloned(cx, cz) is .Some(cell) {
+                    h.update_str(cell.digest_hex)
+                } else {
+                    h.update_str("MISSING")
+                }
+                cx += 1i32
+            }
+            cz += 1i32
+        }
+    }
+    h.finish_hex()
+}
+
+/// `SimPool`-parallel batch evaluator for a set of cells at a single tier given pre-resolved
+/// parent contexts (100% bit-exact across 1 / 2 / 4 / 8 threads).
+@deterministic
+pub fn generate_higen_cells_parallel(
+    world_seed: u32,
+    tier: u32,
+    spec: HiGenTierSpec,
+    coords: [[i32; 2]],
+    parents: [HiGenParentContext],
+    terrain: Terrain,
+) -> Vec<Option<HiGenCellData>> {
+    let n = coords.len()
+    let out = Vec.with_capacity<Option<HiGenCellData>>(n)
+    for _ in 0u64..n { out.push(.None) }
+    if n == 0u64 { return out }
+    std.sync.SimPool.par_chunks_mut<Option<HiGenCellData>>(mut out.items.slice_mut(0u64, n), 1u64, |idx, mut dst| {
+        let c = coords[idx]
+        let pctx = if idx < parents.len() {
+            let ex = Vec.with_capacity<[f32; 4]>(parents[idx].parent_exclusions.len())
+            for k in 0u64..parents[idx].parent_exclusions.len() { ex.push(parents[idx].parent_exclusions[k]) }
+            HiGenParentContext {
+                has_parent: parents[idx].has_parent
+                parent_mask: parents[idx].parent_mask.clone_grid()
+                parent_exclusions: move ex
+            }
+        } else {
+            HiGenParentContext.none()
+        }
+        if (try generate_higen_cell(world_seed, tier, spec, c[0u64], c[1u64], pctx, terrain)) is .Ok(res) {
+            dst[0u64] = .Some(move res)
+        }
+    })
+    out
+}
