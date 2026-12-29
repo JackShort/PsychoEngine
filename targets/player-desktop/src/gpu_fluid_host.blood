@@ -1462,16 +1462,34 @@ priv fn GpuFluidSolver.memory_mib(s: GpuFluidSolver, bricks: u64) -> u64 {
     fluid_div_ceil_u64((bricks + 2u64) * fluid_per_brick_bytes(s.doc.detail is .Some(_)), 1u64 << 20u64)
 }
 
+priv fn GpuFluidSolver.push_min_free(mut s: GpuFluidSolver, slot: u32) {
+    let i = s.free.len()
+    s.free.push(slot)
+    while i > 0u64 {
+        let p = (i - 1u64) / 2u64
+        if s.free[p] <= s.free[i] { break }
+        s.free.swap(p, i)
+        i = p
+    }
+}
+
 priv fn GpuFluidSolver.pop_min_free(mut s: GpuFluidSolver) -> Option<u32> {
     if s.free.is_empty() { return .None }
-    let best_i: u64 = 0u64
     let best_v = s.free[0u64]
-    for i in 1u64..s.free.len() {
-        if s.free[i] < best_v { best_v = s.free[i]; best_i = i }
-    }
     let last = s.free.len() - 1u64
-    s.free[best_i] = s.free[last]
+    s.free[0u64] = s.free[last]
     let _ = s.free.pop() catch { _ => 0u32 }
+    let n = s.free.len()
+    let i: u64 = 0u64
+    while true {
+        let l = i * 2u64 + 1u64
+        if l >= n { break }
+        let r = l + 1u64
+        let sm = if r < n && s.free[r] < s.free[l] { r } else { l }
+        if s.free[i] <= s.free[sm] { break }
+        s.free.swap(i, sm)
+        i = sm
+    }
     .Some(best_v)
 }
 
@@ -1803,7 +1821,7 @@ priv fn GpuFluidSolver.grow(mut s: GpuFluidSolver, mut gpu: FluidGpu, need: u64)
     }
     gpu.submit_work()
     old.destroy(mut gpu)
-    for slot in old_room.to_u32()..room.to_u32() { s.free.push(slot) }
+    for slot in old_room.to_u32()..room.to_u32() { s.push_min_free(slot) }
 }
 
 priv fn GpuFluidSolver.lay_out(mut s: GpuFluidSolver, mut gpu: FluidGpu, things: [GpuThing], dt: f32) -> Result<(), GpuSimStop>
@@ -1911,7 +1929,7 @@ needs { pe.ffi.wgpu.WgpuRaw } {
             if i < s.measures.len() {
                 s.tally.dropped += s.measures[i].sums[0u64].to_f64() * cube
             }
-            s.free.push(sl)
+            s.push_min_free(sl)
             gone_count += 1u64
         } else {
             kept_slots.push(pe_fluid_studio.BrickSlot { place: p, slot: sl })
