@@ -156,24 +156,26 @@ pub fn worley_bumps_sized(fine: u64) -> Vec<f32> {
         }
     }
     let scale = BUMP_CELLS.to_f32() / fine.to_f32()
-    let out = Vec.with_capacity<f32>(fine * fine * fine)
-    for z in 0u64..fine {
+    let slice_len = fine * fine
+    let out = Vec.filled<f32>(slice_len * fine, 0.0f32)
+    let middles_v = middles.view_of()
+    let fill_z = |z: u64, mut dst: [f32]| {
         let pz = (z.to_f32() + 0.5f32) * scale
         let cz = std.f32.floor(pz).to_i32()
         for y in 0u64..fine {
             let py = (y.to_f32() + 0.5f32) * scale
             let cy = std.f32.floor(py).to_i32()
+            let row = y * fine
             for x in 0u64..fine {
                 let px = (x.to_f32() + 0.5f32) * scale
                 let cx = std.f32.floor(px).to_i32()
                 let near: f32 = 1.0e38f32
                 for dz in 0i32..3i32 {
+                    let qz = (cz + dz).to_u64() * side
                     for dy in 0i32..3i32 {
+                        let qyz = ((cy + dy).to_u64() + qz) * side
                         for dx in 0i32..3i32 {
-                            let qx = (cx + dx).to_u64()
-                            let qy = (cy + dy).to_u64()
-                            let qz = (cz + dz).to_u64()
-                            let m = middles[qx + side * (qy + side * qz)]
+                            let m = middles_v[(cx + dx).to_u64() + qyz]
                             let d0 = px - m[0u64]
                             let d1 = py - m[1u64]
                             let d2 = pz - m[2u64]
@@ -183,8 +185,17 @@ pub fn worley_bumps_sized(fine: u64) -> Vec<f32> {
                     }
                 }
                 let val = 1.0f32 - near / 1.1f32
-                out.push(if val > 0.0f32 { val } else { 0.0f32 })
+                dst[row + x] = if val > 0.0f32 { val } else { 0.0f32 }
             }
+        }
+    }
+    if fine >= 8u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<f32>(mut out.slice_mut(0u64, slice_len * fine), slice_len, |z: u64, mut dst: [f32]| {
+            fill_z(z, mut dst)
+        })
+    } else {
+        for z in 0u64..fine {
+            fill_z(z, mut out.slice_mut(z * slice_len, (z + 1u64) * slice_len))
         }
     }
     out
