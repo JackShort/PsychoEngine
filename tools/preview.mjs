@@ -240,7 +240,7 @@ function lensOf(spec,listener=false){
   const lens={eye,target,fov,roll}
   if(listener)lens.cut=!!cam.cut
   // What a camera may set beyond its pose, passed on as the player does.
-  for(const key of ['nearMeters','farMeters','viewmodelFov','viewmodelNearMeters','viewmodel','grade','optics','filmLights','up'])
+  for(const key of ['referenceAspect','nearMeters','farMeters','viewmodelFov','viewmodelNearMeters','viewmodel','grade','optics','filmLights','up'])
     if(cam[key]!=null)lens[key]=cam[key]
   return lens
 }

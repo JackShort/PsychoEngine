@@ -1151,6 +1151,7 @@ struct PweViewLens {
     target: [f32; 3]
     fov: f32
     roll_radians: f32
+    reference_aspect: Option<f32> = .None
     near: Option<f32> = .None
     far: Option<f32> = .None
 }
@@ -1836,6 +1837,7 @@ priv fn pwe_project_camera(proj: world.Project) -> pe_render.OpeningCamera {
         let e = proj.scene.entities[ei]
         if e.camera is .Some(cm) {
             let lens = world.Lens.opening(proj.position(e), cm.target, cm.fov)
+            lens.reference_aspect = cm.reference_aspect
             lens.near_meters = cm.near_meters
             lens.far_meters = cm.far_meters
             return pe_render.OpeningCamera { lens, optics: cm.optics }
@@ -1844,14 +1846,24 @@ priv fn pwe_project_camera(proj: world.Project) -> pe_render.OpeningCamera {
     pe_render.OpeningCamera { lens: world.Lens.opening([0.0f32, 2.0f32, 8.0f32], [0.0f32; 3], 49.0f32) }
 }
 
+fn pwe_reference_aspect(camera: std.json.Value) -> Result<Option<f32>, str> {
+    if camera.get_view("referenceAspect") is .Some(value) && !value.is_null() {
+        let .Some(n) = value.as_f64() else { return .Err("referenceAspect requires a number") }
+        let reference: Option<f32> = .Some(n.to_f32())
+        world.Lens.validate_reference_aspect(reference)?
+        return .Ok(reference)
+    }
+    .Ok(.None)
+}
+
 /// Both the path tracer and the raster renderer sample this same selection.
 fn pwe_camera_override(
     proj: world.Project,
     cam_opt: Option<std.json.Value>,
     selected: Option<pe_render.OpeningCamera>,
-) -> Option<pe_render.OpeningCamera> {
-    let .Some(co) = cam_opt else { return selected }
-    if !(co is .Object { .. }) { return selected }
+) -> Result<Option<pe_render.OpeningCamera>, str> {
+    let .Some(co) = cam_opt else { return .Ok(selected) }
+    if !(co is .Object { .. }) { return .Ok(selected) }
     let view = selected ?? pwe_project_camera(proj)
     let near = pwe_j_f32(co, "nearMeters", pwe_j_f32(co, "near", -1.0f32))
     let far = pwe_j_f32(co, "farMeters", pwe_j_f32(co, "far", -1.0f32))
@@ -1863,10 +1875,11 @@ fn pwe_camera_override(
     if pwe_j_vec3_opt(co, "filmUp") is .Some(v) { view.lens.up = .Some(v.to_array()); view.lens.roll = 0.0f32; changed = true }
     if pwe_j_vec3_opt(co, "probeTarget") is .Some(v) { view.lens.probe_target = .Some(v.to_array()); changed = true }
     if fov > 0.0f32 { view.lens.fov = fov; changed = true }
+    if co.get_view("referenceAspect") is .Some(_) { view.lens.reference_aspect = pwe_reference_aspect(co)?; changed = true }
     if near > 0.0f32 { view.lens.near_meters = .Some(near); changed = true }
     if far > 0.0f32 { view.lens.far_meters = .Some(far); changed = true }
     if !(co.get_view("roll") is .None) && (co.get_view("filmUp") is .None) { view.lens.roll = pwe_j_f32(co, "roll", 0.0f32); changed = true }
-    if changed { .Some(view) } else { selected }
+    .Ok(if changed { .Some(view) } else { selected })
 }
 
 fn pwe_shot_light(proj: world.Project, cue: str, position: [f32; 3]) -> world.Entity {
@@ -2928,7 +2941,7 @@ priv fn pwe_prepare_scene(
         else { film = .Some(pe_render.FilmCamera {}) }
     }
     let base_camera = camera
-    camera = pwe_camera_override(proj, eff_cam, camera)
+    camera = pwe_camera_override(proj, eff_cam, camera)?
     pwe_apply_environment(mut proj, eff_cam)
     pwe_apply_environment(mut proj_stage, eff_cam)
 
@@ -3116,6 +3129,7 @@ priv fn pwe_resolve_view_spec(prep: PwePreparedScene, spec: std.json.Value) -> R
         eye: prep.picture.lens.eye.to_array()
         target: prep.picture.lens.target.to_array()
         fov: prep.picture.lens.fov
+        reference_aspect: prep.picture.lens.reference_aspect
         roll_radians: prep.picture.lens.roll
         near: .Some(prep.picture.lens.near)
         far: prep.far_meters()
@@ -3135,6 +3149,7 @@ priv fn pwe_resolve_view_spec(prep: PwePreparedScene, spec: std.json.Value) -> R
                             eye: prep.proj_stage.position(prep.proj_stage.scene.entities[ei])
                             target: cm.target
                             fov: cm.fov
+                            reference_aspect: cm.reference_aspect
                             roll_radians: 0.0f32
                             near: cm.near_meters
                             far: cm.far_meters
@@ -3180,6 +3195,7 @@ priv fn pwe_resolve_view_spec(prep: PwePreparedScene, spec: std.json.Value) -> R
                 target: tgt_v.to_array()
                 fov
                 roll_radians: roll
+                reference_aspect: pwe_reference_aspect(spec)?
                 near: near_opt
                 far: far_opt
             })
@@ -3200,6 +3216,7 @@ priv fn pwe_resolve_capture_views(req: std.json.Value, prep: PwePreparedScene) -
         eye: prep.picture.lens.eye.to_array()
         target: prep.picture.lens.target.to_array()
         fov: prep.picture.lens.fov
+        reference_aspect: prep.picture.lens.reference_aspect
         roll_radians: prep.picture.lens.roll
         near: .Some(prep.picture.lens.near)
         far: prep.far_meters()
@@ -3617,6 +3634,7 @@ priv fn pwe_render_stage_views_once(
     let first_v = views[0u64]
     let first_cam = world.Lens.opening(first_v.eye, first_v.target, first_v.fov)
     first_cam.roll = first_v.roll_radians
+    first_cam.reference_aspect = first_v.reference_aspect
     first_cam.cut = false
     a.camera = first_cam
     a.previous_camera = first_cam
@@ -3646,6 +3664,7 @@ priv fn pwe_render_stage_views_once(
     rs.picture.lens.near = first_v.near ?? prep.picture.lens.near
     rs.picture.lens.far = first_v.far ?? prep.picture.lens.far
     rs.picture.now.optics = prep.picture.now.optics
+    rs.picture.now.authored_optics = prep.picture.now.authored_optics
     rs.picture.now.streaks = prep.picture.now.streaks
     if prep.film is .Some(_) {
         let limits = pe.ffi.wgpu.PeWgpuLimits {
@@ -3689,6 +3708,7 @@ priv fn pwe_render_stage_views_once(
         rendered_lenses.push(vw)
         let lens_cam = world.Lens.opening(vw.eye, vw.target, vw.fov)
         lens_cam.roll = vw.roll_radians
+        lens_cam.reference_aspect = vw.reference_aspect
         // RunningScene samples the simulation lens during settling and drawing.
         // Carry the full override through that sample, including authored clips.
         lens_cam.near_meters = .Some(vw.near ?? prep.picture.lens.near)
@@ -3701,6 +3721,7 @@ priv fn pwe_render_stage_views_once(
         rs.picture.lens.eye = pe_math.Vec3.from_array(vw.eye)
         rs.picture.lens.target = pe_math.Vec3.from_array(vw.target)
         rs.picture.lens.fov = vw.fov
+        rs.picture.lens.reference_aspect = vw.reference_aspect
         rs.picture.lens.roll = vw.roll_radians
         rs.picture.lens.near = vw.near ?? prep.picture.lens.near
         rs.picture.lens.far = vw.far ?? prep.picture.lens.far
@@ -3991,6 +4012,7 @@ fn pwe_write_lenses_json(mut jb: sound.SoundJson, lenses: [PweViewLens]) {
         jb.raw("],\"target\":[")
         jb.f32_val(l.target[0u64]); jb.byte(44u8); jb.f32_val(l.target[1u64]); jb.byte(44u8); jb.f32_val(l.target[2u64])
         jb.raw("],\"fov\":"); jb.f32_val(l.fov)
+        if l.reference_aspect is .Some(r) { jb.raw(",\"referenceAspect\":"); jb.f32_val(r) }
         jb.raw(",\"roll\":"); jb.f32_val(l.roll_radians)
         jb.byte(125u8)
     }
@@ -4022,6 +4044,7 @@ priv fn pwe_render_stage_with_retry(
         eye: prep.picture.lens.eye.to_array()
         target: prep.picture.lens.target.to_array()
         fov: prep.picture.lens.fov
+        reference_aspect: prep.picture.lens.reference_aspect
         roll_radians: prep.picture.lens.roll
         near: .Some(prep.picture.lens.near)
         far: prep.far_meters()
@@ -5666,6 +5689,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
                     prep.picture.lens.eye = pe_math.Vec3.from_array(lens.eye)
                     prep.picture.lens.target = pe_math.Vec3.from_array(lens.target)
                     prep.picture.lens.fov = lens.fov
+                    prep.picture.lens.reference_aspect = lens.reference_aspect
                     prep.picture.lens.roll = lens.roll_radians
                     if lens.near is .Some(n) { prep.picture.lens.near = n }
                     if lens.far is .Some(f) { prep.picture.lens.far = f }

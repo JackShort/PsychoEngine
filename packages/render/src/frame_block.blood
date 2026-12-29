@@ -90,6 +90,8 @@ pub struct Lens {
     pub viewmodel: Option<bool> = .None
     /// A mono display correction applied after resolving the rig and before drawing.
     pub look_preview: Option<LookPreview> = .None
+    /// Authored minimum horizontal framing. Tracked displays own their frusta.
+    pub reference_aspect: Option<f32> = .None
 }
 
 /// The light of the sky at a time and height, solved on the processor.
@@ -121,6 +123,8 @@ pub struct Conditions {
     pub streaks: pe_math.Vec4 = pe_math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32)
     /// `CameraOptics.compile` for a picture that is one pixel high
     pub optics: pe_math.Vec4 = pe_math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    /// The same optics before compilation, when an individual view can reframe.
+    pub authored_optics: Option<world.CameraOptics> = .None
     pub display: [pe_math.Vec4; 5]
     /// Wind, clouds, rain and the height of the water
     pub weather: pe_math.Vec4
@@ -173,7 +177,27 @@ pub struct Sight {
     pub pixels: f32
 }
 
-priv fn clamped(x: f32, lo: f32, hi: f32) -> f32 { pe_math.f32_clamp(x, lo, hi) }
+/// The horizontal half-span at unit distance is aspect * tan(vertical / 2).
+/// Keep at least the authored span, within the existing vertical lens limit.
+/// A wider view follows the ordinary vertical FOV policy.
+pub fn framed_fov(fov: f32, reference: Option<f32>, aspect: f32) -> f32 {
+    let vertical = pe_math.f32_clamp(fov, 5.0f32, 155.0f32)
+    if reference is .Some(r) && aspect > 0.0f32 && r > aspect {
+        let rad = pe_math.PI_F64 / 360.0
+        let span = std.f64.tan(vertical.to_f64() * rad) * r.to_f64()
+        return pe_math.f32_min(155.0f32, (std.f64.atan(span / aspect.to_f64()) / rad).to_f32())
+    }
+    vertical
+}
+
+/// Evaluate against the final lens dimensions, including a split viewport
+/// or a render target. Keep the authored numbers intact on resize.
+pub fn Lens.projected_fov(l: Lens) -> f32 {
+    if l.reference_aspect is .Some(_) && l.tangents is .None && l.height > 0u32 {
+        return framed_fov(l.fov, l.reference_aspect, l.width.to_f32() / l.height.to_f32())
+    }
+    pe_math.f32_clamp(l.fov, 5.0f32, 155.0f32)
+}
 
 /// The sideways and upward axis of a camera that looks along `dir`.
 pub fn lens_axes(dir: pe_math.Vec3, roll: f32, axis: Option<pe_math.Vec3>) -> (pe_math.Vec3, pe_math.Vec3) {
@@ -212,7 +236,7 @@ pub fn Lens.camera_view(l: Lens) -> pe_math.Mat4 {
 
 pub fn Lens.sight_beside(l: Lens, aside: pe_math.Vec2) -> Sight {
     let view = l.camera_view()
-    let angle = clamped(l.fov, 5.0f32, 155.0f32) * (std.f32.PI / 180.0f32)
+    let angle = l.projected_fov() * (std.f32.PI / 180.0f32)
     let proj = match l.tangents {
         .Some(sides) => off_axis_reverse_z(sides, l.near, l.far)
         .None => perspective_reverse_rh(angle, l.width.to_f32() / l.height.to_f32(), l.near, l.far)
@@ -327,11 +351,17 @@ fn FrameBlock.row_at(f: FrameBlock, at: u64) -> pe_math.Vec4 {
 
 /// The frame of a picture that follows `last`.
 fn next_frame(lens: Lens, sky: SkyLight, now: Conditions, of: Onward, last: FrameBlock) -> FrameBlock {
-    let f = frame_of(lens, lens.sight_beside(of.aside), sky, now)
+    let sight = lens.sight_beside(of.aside)
+    let f = frame_of(lens, sight, sky, now)
     let (eye, old) = (lens.eye, last.row_at(OFF_FRAME_EYE))
     f.row(OFF_FRAME_SCREEN, pe_math.Vec4.new(lens.width.to_f32(), lens.height.to_f32(), of.shown[0u64].to_f32(), of.shown[1u64].to_f32()))
-    f.row(OFF_FRAME_LENS, pe_math.Vec4.new(lens.sight().pixels, of.aside.x, of.aside.y, of.scale))
-    f.row(OFF_FRAME_OPTICS, pe_math.Vec4.new(now.optics.x, now.optics.y * of.shown[1u64].to_f32(), now.optics.z, now.optics.w))
+    f.row(OFF_FRAME_LENS, pe_math.Vec4.new(sight.pixels, of.aside.x, of.aside.y, of.scale))
+    // Split views and resizes only have their final dimensions here.
+    let optics = now.optics
+    if lens.reference_aspect is .Some(_) && lens.tangents is .None && optics.x > 0.0f32 {
+        if now.authored_optics is .Some(o) && o.compile(lens.projected_fov(), 1.0f32) is .Ok(v) { optics = v }
+    }
+    f.row(OFF_FRAME_OPTICS, pe_math.Vec4.new(optics.x, optics.y * of.shown[1u64].to_f32(), optics.z, optics.w))
     f.row(OFF_FRAME_EXPOSURE_CTRL, now.adapts)
     f.row(OFF_FRAME_MOTION_CTRL, now.streaks.truncate().extend(settling(of.settled, tsr_jitter_phases(of.scale))))
     f.word(OFF_FRAME_COUNTS + 12u64, of.lit)

@@ -2070,7 +2070,7 @@ fn WebScenePainter.prepare_picture(
                         has_film_run = true
                     } else if k == "lights" || k == "boxes" || k == "filmLights" || k == "filmActors" {
                         has_complex_directives = true
-                    } else if k == "mask" || k == "nearMeters" || k == "farMeters" || k == "viewmodelFov"
+                    } else if k == "mask" || k == "referenceAspect" || k == "nearMeters" || k == "farMeters" || k == "viewmodelFov"
                         || k == "viewmodelNearMeters" || k == "viewmodel" || k == "up" || k == "clip" {
                         has_primary = true
                     } else if k == "views" || k == "stereo" {
@@ -2215,6 +2215,11 @@ fn WebScenePainter.prepare_picture(
     let tier_lens = !offline && sp.tier.lens_effects()
     let lens_optics: Option<world.CameraOptics> = if tier_lens { eff_optics } else { .None }
     let dof_lens: Option<world.CameraOptics> = if dof_on { lens_optics } else { .None }
+    // A custom camera owns its framing. Weather and lighting overrides alone
+    // still use the game lens, including for worker-submitted pictures.
+    let reference = if primary.reference_aspect is .Some(_) || has_custom_cam {
+        primary.reference_aspect
+    } else { base_lens.reference_aspect }
     let fov_deg = pe_math.f32_clamp(fov_ovr ?? base_lens.fov, 5.0f32, 155.0f32)
     let compiled_optics = match dof_lens {
         .Some(o) => o.compile(fov_deg, 1.0f32)?
@@ -2267,6 +2272,7 @@ fn WebScenePainter.prepare_picture(
             .None => .None
         }
         primary.apply(mut rsl[0u64].picture.lens)
+        rsl[0u64].picture.lens.reference_aspect = reference
         rsl[0u64].direct(move directives)
         rsl[0u64].picture.lens.film = film_camera
         if film_path is .Some(path) && rsl[0u64].simulates() {
@@ -2297,6 +2303,7 @@ fn WebScenePainter.prepare_picture(
         let eff_lut_opt = match effective_grade.color_lut { .Some(cl) => Option<world.ColorLutConfig>.Some(cl), .None => authored.game.environment.color_lut }
         rsl[0u64].picture.now.lens_optics = pe_render.lens_optics_from_world(eff_lens_opt)
         rsl[0u64].picture.now.color_lut = eff_lut_opt
+        rsl[0u64].picture.now.authored_optics = dof_lens
         rsl[0u64].options.jitter = want_jitter
         rsl[0u64].options.effects = debug_ovr == 0u32 && (effects_ovr ?? true)
     }
@@ -2310,7 +2317,7 @@ fn WebScenePainter.prepare_picture(
         && (match roll_ovr { .Some(v) => std.f32.abs(v - base_lens.roll) <= 1.0e-4f32, .None => true })
     )
 
-    if offline || primary.active() || focus != 0.0f32 || (probe_override is .Some(_) && probe_override != base_lens.probe_target) { cam_matches_game = false }
+    if offline || primary.active() || reference != base_lens.reference_aspect || focus != 0.0f32 || (probe_override is .Some(_) && probe_override != base_lens.probe_target) { cam_matches_game = false }
     sp.effects.prepare(mut sp.keeper, sp.running.view_of()[0u64], game.run.plugins, alpha)?
     if settle_ovr {
         let fresh_scene = sp.scene_frames == 0u32 && !sp.settled_any
