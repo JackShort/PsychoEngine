@@ -643,9 +643,249 @@ export class GpuPolicy {
   static hold(known, found, elapsed, prior) { return requireWasm().exports.pe_gpu_hold(known,found,elapsed,prior) }
 }
 
-export function createGpuDriver(device, options = {}) {
-  const wasm = requireWasm()
-  const e = wasm.exports
+const EMPTY_U32 = new Uint32Array(0)
+const EMPTY_F32 = new Float32Array(0)
+const EMPTY_U8 = new Uint8Array(0)
+const SHARED_UPLOAD_STEADY_CAP = 2 * 1024 * 1024
+const GPU_SYNC_SUBMITTED_SEQ = 0
+const GPU_SYNC_SUBMITTED_DRAW = 1
+const GPU_SYNC_FAILED = 2
+const GPU_POOL_SLOTS = 2
+const GPU_POOL_INIT_CMDS = 16 * 1024
+const GPU_POOL_INIT_PAY = 64 * 1024
+const GPU_BACKPRESSURE_WAIT_SLICE_MS = 50
+const GPU_BACKPRESSURE_MAX_MS = 10000
+
+const GPU_CAP_LIMIT_KEYS = [
+  'maxTextureDimension1D',
+  'maxTextureDimension2D',
+  'maxTextureDimension3D',
+  'maxTextureArrayLayers',
+  'maxBindGroups',
+  'maxBindGroupsPlusVertexBuffers',
+  'maxBindingsPerBindGroup',
+  'maxDynamicUniformBuffersPerPipelineLayout',
+  'maxDynamicStorageBuffersPerPipelineLayout',
+  'maxSampledTexturesPerShaderStage',
+  'maxSamplersPerShaderStage',
+  'maxStorageBuffersPerShaderStage',
+  'maxStorageTexturesPerShaderStage',
+  'maxUniformBuffersPerShaderStage',
+  'maxUniformBufferBindingSize',
+  'maxStorageBufferBindingSize',
+  'minUniformBufferOffsetAlignment',
+  'minStorageBufferOffsetAlignment',
+  'maxVertexBuffers',
+  'maxBufferSize',
+  'maxVertexAttributes',
+  'maxVertexBufferArrayStride',
+  'maxInterStageShaderVariables',
+  'maxColorAttachments',
+  'maxColorAttachmentBytesPerSample',
+  'maxComputeWorkgroupStorageSize',
+  'maxComputeInvocationsPerWorkgroup',
+  'maxComputeWorkgroupSizeX',
+  'maxComputeWorkgroupSizeY',
+  'maxComputeWorkgroupSizeZ',
+  'maxComputeWorkgroupsPerDimension',
+]
+
+const GPU_CAP_FEATURE_KEYS = [
+  'shader-f16',
+  'texture-compression-bc',
+  'texture-compression-astc',
+  'texture-compression-etc2',
+  'timestamp-query',
+]
+
+function gpuMasterOffset(label) {
+  if (label.length > 16 && label.startsWith('custom material ')) return 16
+  if (label.length > 12 && label.startsWith('custom gbuf ')) return 12
+  return 0
+}
+
+function isOwnedGpuKind(kind) {
+  return kind === OP.CREATE_BUFFER || kind === OP.CREATE_TEXTURE || kind === OP.CREATE_QUERY_SET
+}
+
+function gpuKeyText(cmds, ip, len, payloadU8, at, out) {
+  if (at + 2 > len) return -1
+  const start = cmds[ip + at] >>> 0
+  const n = cmds[ip + at + 1] >>> 0
+  if (start + n > payloadU8.byteLength || out.length + 1 + n > 4096) return -1
+  out.push(n)
+  for (let j = 0; j < n; j++) out.push(payloadU8[start + j])
+  return at + 2
+}
+
+function gpuKeyStage(cmds, ip, len, payloadU8, at, out) {
+  at += 1
+  at = gpuKeyText(cmds, ip, len, payloadU8, at, out)
+  if (at < 0 || at >= len || out.length >= 4096) return -1
+  const constants = cmds[ip + at] >>> 0
+  out.push(constants)
+  at += 1
+  for (let c = 0; c < constants; c++) {
+    at = gpuKeyText(cmds, ip, len, payloadU8, at, out)
+    if (at < 0 || at + 2 > len || out.length + 2 > 4096) return -1
+    out.push(cmds[ip + at] >>> 0, cmds[ip + at + 1] >>> 0)
+    at += 2
+  }
+  return at
+}
+
+/**
+ * Pure-JS equivalent of `pe_gpu_cache_key` (targets/player-web/src/gpu_keys.blood),
+ * allowing the dedicated GPU submit worker to compute identical pipeline/layout
+ * cache keys without a Wasm instance.
+ */
+export function computeGpuCacheKey(preferredFormat, cmds, ip, payloadU8, layout = 0, moduleId = 0, fragment = 0) {
+  const hdr = cmds[ip] >>> 0
+  const op = hdr & 0xffff
+  const len = hdr >>> 16
+  if (len < 3 || ip + len > cmds.length) return null
+  const out = [op, layout >>> 0, moduleId >>> 0, fragment >>> 0]
+  let at = 2
+  let end = len
+  if (op === OP.CREATE_BIND_GROUP_LAYOUT || op === OP.WIDE_LAYOUT) {
+    // Immediate descriptor words only.
+  } else {
+    if (!moduleId || (cmds[ip + 2] !== 0 && !layout)) return null
+    if (op === OP.CREATE_RENDER_PIPELINE || op === OP.CREATE_COMPUTE_PIPELINE) {
+      at = 4
+      at = gpuKeyText(cmds, ip, len, payloadU8, at, out)
+      if (at < 0) return null
+      if (op === OP.CREATE_RENDER_PIPELINE) {
+        at = gpuKeyText(cmds, ip, len, payloadU8, at, out)
+        if (at < 0) return null
+      }
+      end -= 1 // omit compile mode
+    } else if (op === OP.WIDE_RENDER_PIPELINE) {
+      at = 5 // omit optional label before stages
+      at = gpuKeyStage(cmds, ip, len, payloadU8, at, out)
+      if (at < 0 || at >= end || (cmds[ip + at] !== 0 && !fragment)) return null
+      at = gpuKeyStage(cmds, ip, len, payloadU8, at, out)
+      if (at < 0) return null
+    } else if (op === OP.WIDE_COMPUTE_PIPELINE) {
+      at = 3
+      at = gpuKeyStage(cmds, ip, len, payloadU8, at, out)
+      if (at < 0) return null
+      end -= 2 // omit trailing label
+    } else {
+      return null
+    }
+  }
+  if (at > end || out.length + (end - at) > 4096) return null
+  for (let i = at; i < end; i++) out.push(cmds[ip + i] >>> 0)
+  return preferredFormat + '/' + out.join(',')
+}
+
+function extractReadbackReqIds(cmds, words) {
+  const ids = []
+  let ip = 0
+  while (ip < words) {
+    const hdr = cmds[ip] >>> 0
+    const op = hdr & 0xffff
+    const len = hdr >>> 16
+    if (!len || ip + len > words) break
+    if (op === OP.MAP_ASYNC || op === OP.READBACK_LATER) {
+      ids.push(cmds[ip + 1] >>> 0)
+    }
+    ip += len
+  }
+  return ids
+}
+
+function growTransferCapacity(current, need) {
+  let next = Math.max(4096, current)
+  if (need >= 1024 * 1024) {
+    next = Math.ceil(Math.max(need, next * 1.25) / 65536) * 65536
+  } else {
+    while (next < need) next *= 2
+  }
+  return next
+}
+
+function serializeGpuCaps(obj) {
+  const limits = {}
+  const srcLimits = obj?.limits ?? {}
+  for (const key of GPU_CAP_LIMIT_KEYS) {
+    if (srcLimits[key] !== undefined) limits[key] = Number(srcLimits[key])
+  }
+  const features = []
+  for (const f of GPU_CAP_FEATURE_KEYS) {
+    if (obj?.features?.has?.(f)) features.push(f)
+  }
+  const rawInfo = obj?.info ?? obj?.adapterInfo ?? {}
+  const info = {
+    description: rawInfo.description ?? '',
+    vendor: rawInfo.vendor ?? '',
+    architecture: rawInfo.architecture ?? '',
+    device: rawInfo.device ?? '',
+    isFallbackAdapter: Boolean(rawInfo.isFallbackAdapter ?? obj?.isFallbackAdapter),
+  }
+  return {
+    limits,
+    features,
+    info,
+    isFallbackAdapter: info.isFallbackAdapter,
+    asyncRender: typeof obj?.createRenderPipelineAsync === 'function',
+    asyncCompute: typeof obj?.createComputePipelineAsync === 'function',
+  }
+}
+
+function hydrateGpuCaps(caps) {
+  const features = new Set(caps?.features ?? [])
+  const out = {
+    limits: { ...(caps?.limits ?? {}) },
+    features,
+    info: { ...(caps?.info ?? {}) },
+    isFallbackAdapter: Boolean(caps?.isFallbackAdapter),
+  }
+  if (caps?.asyncRender) out.createRenderPipelineAsync = () => {}
+  if (caps?.asyncCompute) out.createComputePipelineAsync = () => {}
+  return out
+}
+
+function bindMessagePort(port, onMsg, onErr) {
+  if (typeof port.on === 'function' && typeof port.addEventListener !== 'function') {
+    port.on('message', onMsg)
+    if (onErr) {
+      port.on('error', onErr)
+      port.on('messageerror', onErr)
+      port.on('exit', (code) => { if (code !== 0) onErr(new Error(`GPU submit worker exited (${code})`)) })
+    }
+    return () => {
+      port.off?.('message', onMsg)
+      if (onErr) { port.off?.('error', onErr); port.off?.('messageerror', onErr) }
+    }
+  }
+  const handleMsg = (e) => onMsg(e && typeof e === 'object' && 'data' in e ? e.data : e)
+  const handleErr = (e) => {
+    e?.preventDefault?.()
+    onErr?.(e instanceof Error ? e : new Error(e?.message || 'GPU submit worker error'))
+  }
+  port.onmessage = handleMsg
+  if (onErr) {
+    port.onerror = handleErr
+    port.onmessageerror = handleErr
+  }
+  port.start?.()
+  return () => {
+    if (port.onmessage === handleMsg) port.onmessage = null
+    if (onErr) {
+      if (port.onerror === handleErr) port.onerror = null
+      if (port.onmessageerror === handleErr) port.onmessageerror = null
+    }
+  }
+}
+
+/**
+ * Shared pure-JS 36+wide-opcode WebGPU execution engine.
+ * Used identically by both the in-thread `createGpuDriver` and the dedicated
+ * GPU Submit Worker (`createGpuSubmitWorkerHost`) with zero duplicated opcode logic.
+ */
+function createGpuExecutor(device, options = {}) {
   let frameTex = null
   let frameView = null
   const getSwapchainView = options.getSwapchainView ?? (() => {
@@ -666,11 +906,10 @@ export function createGpuDriver(device, options = {}) {
     typeof device?.createBuffer === 'function'
   )
   const [slotCount, queryCount, queryBytes, resolveUsage, readUsage, timestampBytes] =
-    gpuLayout(e, 'pe_gpu_query_layout', [hasTimestamps], 6)
+    options.queryLayout ?? (hasTimestamps ? [8, 512, 4096, 0x0204, 0x0009, 8] : [0, 512, 4096, 0x0204, 0x0009, 8])
   const TS_READ_MODE = globalThis.GPUMapMode?.READ ?? 1
   let tsSlots = null
   let activeTiming = null
-  const meter = e.pe_gpu_timing_open()
   let timingGeneration = 0
   let traceGeneration = 0
 
@@ -681,7 +920,7 @@ export function createGpuDriver(device, options = {}) {
   }
 
   function ensureTsSlots() {
-    if (tsSlots || !hasTimestamps) return tsSlots
+    if (tsSlots || !hasTimestamps || !slotCount) return tsSlots
     tsSlots = []
     for (let i = 0; i < slotCount; i++) {
       const slot = { busy: false }
@@ -696,25 +935,6 @@ export function createGpuDriver(device, options = {}) {
       }
     }
     return tsSlots
-  }
-
-  // The session pairs query indices with pass offsets. Here we only own
-  // the WebGPU handles and the readback fence for each staging buffer.
-  const planScratch = allocBytes(e, (3 + queryCount) * 4, 16)
-  function beginTiming(frameOpts, cmdPtr, words, payPtr, payloadBytes) {
-    const slots = ensureTsSlots()
-    if (!slots?.length) return
-    const busy = slots.reduce((mask, slot, i) => slot.busy ? mask | (1 << i) : mask, 0)
-    const index = e.pe_gpu_query_plan(meter, frameOpts.timingFrame, !!frameOpts.spans, busy, slots.length,
-      cmdPtr, words, payPtr, payloadBytes, planScratch.ptr, 3 + queryCount)
-    if (index < 0) return
-    // Canvas, format and pipeline callbacks may grow linear memory.
-    const view = new Uint32Array(e.memory.buffer, planScratch.ptr, 3 + queryCount)
-    const plan = view.slice(0, 3 + 2 * view[2])
-    const slot = slots[index]
-    slot.busy = true
-    activeTiming = { frame: frameOpts.timingFrame, generation: timingGeneration, slot, plan, at: 3,
-      used: plan[0], prior: plan[1], records: [], custom: frameOpts.custom, spans: frameOpts.spans, traceGeneration }
   }
 
   function attachPassTiming(desc, offset) {
@@ -732,12 +952,11 @@ export function createGpuDriver(device, options = {}) {
 
   const cache = getDeviceCache(device)
   const resources = new Map()
-  // GpuDevice emits retirement only after every referencing fence completes.
-  // Keep the live opaque handles for a final release on session teardown.
   const destroyable = new Set()
+  const isOwnedKind = options.isOwnedKindFn ?? isOwnedGpuKind
   function bindResource(kind, id, handle) {
     resources.set(id, handle)
-    if (e.pe_gpu_owned(kind)) destroyable.add(id)
+    if (isOwnedKind(kind)) destroyable.add(id)
   }
   function releaseResource(id) {
     pendingPipelines.delete(id)
@@ -748,10 +967,7 @@ export function createGpuDriver(device, options = {}) {
     plKeyById.delete(id)
   }
   const shaderKeyById = new Map()
-  // The pure Wasm player cannot read a wall clock. Measure custom programs
-  // here, where the browser actually compiles the emitted GPU commands.
   const customPrograms = new WeakMap()
-  const completed = []
   let batchStart = null
   function beginCustom(desc) {
     const master = customPrograms.get(desc)
@@ -762,70 +978,23 @@ export function createGpuDriver(device, options = {}) {
   }
   function finishCustom(measurement) {
     if (!measurement || closed) return
-    // Send clock samples outside replay. A Wasm allocation could otherwise
-    // invalidate the typed array views of the in-flight command buffer.
-    if (!completed.length) queueMicrotask(flushCustom)
-    completed.push({ ...measurement, finish: performance.now() })
-  }
-  function flushCustom() {
-    if (closed) return
-    for (const { master, batchStart, start, finish } of completed) {
-      withU8(e, master, (p, n) => e.pe_gpu_compile_event(meter, p, n, batchStart, start, finish))
-    }
-    completed.length = 0
+    options.onCustomCompile?.({ ...measurement, finish: performance.now() })
   }
   const bglKeyById = new Map()
   const plKeyById = new Map()
   const pendingPipelines = new Map()
-  // A pipelineBatch collector returns a placeholder while the native WebGPU
-  // compilation runs. Keep that placeholder out of both live resource tables.
   let preparingSurface = null
   const pendingReadbacks = []
+  const readbacksByToken = new Map()
+  let nextReadbackToken = 0
   const pendingErrorScopes = []
   const seenOpcodes = new Set()
-
-  const EMPTY_U32 = new Uint32Array(0)
-  const EMPTY_F32 = new Float32Array(0)
-  const EMPTY_U8 = new Uint8Array(0)
-  const SHARED_UPLOAD_STEADY_CAP = 2 * 1024 * 1024
-  const headerSlot = allocBytes(e, HEADER_WORDS * 4, 16)
-  const keyScratch = allocBytes(e, 16 * 1024, 16)
-  const cmdScratch = { ptr: 0, cap: 0 }
-  const payScratch = { ptr: 0, cap: 0 }
-  let activePayPtr = 0
-  let activePayCap = 0
-  let sharedUploadScratch = null
+  let presentedCopy = null
   let closed = false
 
-  function nonSharedUploadView(payloadU8) {
-    if (payloadU8.byteLength === 0) return EMPTY_U8
-    const isShared = typeof SharedArrayBuffer !== 'undefined' && payloadU8.buffer instanceof SharedArrayBuffer
-    if (!isShared) return payloadU8
-    // WebGPU queue.writeBuffer/writeTexture reject SharedArrayBuffer-backed views in Chrome;
-    // keep a reusable non-shared scratch copy ONLY when linear memory is shared.
-    const need = payloadU8.byteLength
-    if (!sharedUploadScratch || sharedUploadScratch.byteLength < need) {
-      let next = Math.max(4096, sharedUploadScratch ? sharedUploadScratch.byteLength : 0)
-      if (need >= 1024 * 1024) {
-        next = Math.ceil(Math.max(need, next * 1.25) / 65536) * 65536
-      } else {
-        while (next < need) next *= 2
-      }
-      sharedUploadScratch = new Uint8Array(next)
-    } else if (sharedUploadScratch.byteLength > SHARED_UPLOAD_STEADY_CAP && need <= SHARED_UPLOAD_STEADY_CAP) {
-      sharedUploadScratch = new Uint8Array(SHARED_UPLOAD_STEADY_CAP)
-    }
-    sharedUploadScratch.set(payloadU8)
-    return sharedUploadScratch.subarray(0, need)
-  }
-
-  // Venom keys contain stable references and the exact byte values of
-  // embedded payloads. The browser owns only the device-local object maps.
-  function cacheKey(cmds, ip, layout = 0, vertex = 0, fragment = 0) {
-    const n = e.pe_gpu_cache_key(cmds.byteOffset + ip * 4, cmds[ip] >>> 16,
-      activePayPtr, activePayCap, layout, vertex, fragment, keyScratch.ptr, keyScratch.cap >>> 2)
-    if (!n) return null
-    return preferredFormat + '/' + new Uint32Array(e.memory.buffer, keyScratch.ptr, n).join(',')
+  function cacheKey(cmds, ip, payloadU8, layout = 0, vertex = 0, fragment = 0) {
+    if (options.cacheKeyFn) return options.cacheKeyFn(cmds, ip, layout, vertex, fragment)
+    return computeGpuCacheKey(preferredFormat, cmds, ip, payloadU8, layout, vertex, fragment)
   }
 
   function getOrCreateShader(id, code, label, offset, resMap, sKeyMap) {
@@ -895,7 +1064,7 @@ export function createGpuDriver(device, options = {}) {
     return len === 0 ? '' : decodePlayerText(new Uint8Array(buf, payBase + off, len))
   }
 
-  function makeWideReaders(op, at, end, cmds, f32, buf, payBase) {
+  function makeWideReaders(op, at, end, cmds, f32, buf, payBase, uploadU8) {
     let cur = at
     const u = () => {
       if (cur >= end) throw new Error(`GPU operation ${op} ends early`)
@@ -918,7 +1087,7 @@ export function createGpuDriver(device, options = {}) {
       }
       return out
     }
-    const identity = (layout, vertex, fragment) => cacheKey(cmds, at - 1, layout, vertex, fragment)
+    const identity = (layout, vertex, fragment) => cacheKey(cmds, at - 1, uploadU8, layout, vertex, fragment)
     return { u, f, text, name, format, constants, identity }
   }
 
@@ -998,10 +1167,15 @@ export function createGpuDriver(device, options = {}) {
     return { id, desc, key }
   }
 
-  // One operation from 40 on. Reads its words in the order in which packages/pe-gpu-abi/src/wide.blood
-  // writes them; ffi/wgpu/commands.blood reads the same.
+  function queueReadback(reqId, buffer, offset, size) {
+    const token = ++nextReadbackToken
+    const entry = { token, reqId, buffer, offset, size }
+    pendingReadbacks.push(entry)
+    readbacksByToken.set(token, entry)
+  }
+
   function wide(op, at, end, cmds, f32, buf, payBase, uploadU8, passes) {
-    const r = makeWideReaders(op, at, end, cmds, f32, buf, payBase)
+    const r = makeWideReaders(op, at, end, cmds, f32, buf, payBase, uploadU8)
     const { u, f, text, name, format } = r
     const rest = (n) => n || undefined
     const place = (n) => (n === 0xffffffff ? undefined : n)
@@ -1018,7 +1192,6 @@ export function createGpuDriver(device, options = {}) {
     switch (op) {
       case OP.WIDE_TEXTURE: {
         const id = u(), extent = size(), mipLevelCount = u() || 1, sampleCount = u() || 1, own = format(u()), usage = u()
-        // The highest bit: views may also take it with or without sRGB, whichever its format is not.
         const other = own.endsWith('-srgb') ? own.slice(0, -5) : `${own}-srgb`
         bindResource(OP.CREATE_TEXTURE, id, device.createTexture({
           size: extent, mipLevelCount, sampleCount, format: own, usage: usage & 0x7fffffff,
@@ -1119,14 +1292,13 @@ export function createGpuDriver(device, options = {}) {
         device.queue.writeTexture(to, uploadU8.subarray(off, off + byteLen), { offset: 0, bytesPerRow, rowsPerImage }, extent)
         return
       }
-      // Browser swapchains already acquire on the first request for their view.
       case OP.SCENE_READY:
         return
       case OP.SUBMIT_UNSEEN:
         passes.submit()
         return
       case OP.READBACK_LATER:
-        pendingReadbacks.push({ reqId: u(), buffer: resources.get(u()), offset: u(), size: u() })
+        queueReadback(u(), resources.get(u()), u(), u())
         return
       default:
         throw new Error(`Unhandled WebGPU opcode ${op}`)
@@ -1138,7 +1310,10 @@ export function createGpuDriver(device, options = {}) {
     const pipeMap = isRender ? cache.renderPipelines : cache.computePipelines
     if (preparingSurface) {
       preparingSurface.commands.push({ id, desc, how, key })
-      if (preparingSurface.compile && !pipeMap.has(key)) device[how](desc)
+      if (preparingSurface.compile && !pipeMap.has(key)) {
+        if (preparingSurface.asyncPrewarm) prewarmPipeline(desc, how, key, preparingSurface.started)
+        else device[how](desc)
+      }
       return
     }
     if (key !== null && key !== undefined) {
@@ -1161,7 +1336,6 @@ export function createGpuDriver(device, options = {}) {
           if (key !== null && key !== undefined) {
             pipeMap.set(key, made)
           }
-          // A submitted job may outlive retirement and ID reuse.
           if (!closed && pendingPipelines.get(id) === p) resources.set(id, made)
         }
         return made
@@ -1233,7 +1407,7 @@ export function createGpuDriver(device, options = {}) {
     return entries
   }
 
-  function decodeClassicRenderPipeline(cmds, ip, buf, payBase, resMap, sKeyMap, pKeyMap) {
+  function decodeClassicRenderPipeline(cmds, ip, buf, payBase, uploadU8, resMap, sKeyMap, pKeyMap) {
     const id = cmds[ip + 1], layoutId = cmds[ip + 2], shaderId = cmds[ip + 3]
     const vs = readStr(buf, payBase, cmds[ip + 4], cmds[ip + 5])
     const fs = readStr(buf, payBase, cmds[ip + 6], cmds[ip + 7])
@@ -1266,11 +1440,11 @@ export function createGpuDriver(device, options = {}) {
     const layoutKey = layoutId === 0 ? 0 : pKeyMap.get(layoutId)
     const shader = sKeyMap.get(shaderId)
     if (shader?.master !== undefined) customPrograms.set(desc, shader.master)
-    const key = cacheKey(cmds, ip, layoutKey, shader?.key, shader?.key)
+    const key = cacheKey(cmds, ip, uploadU8, layoutKey, shader?.key, shader?.key)
     return { id, desc, key, asyncFlag }
   }
 
-  function decodeClassicComputePipeline(cmds, ip, buf, payBase, resMap, sKeyMap, pKeyMap) {
+  function decodeClassicComputePipeline(cmds, ip, buf, payBase, uploadU8, resMap, sKeyMap, pKeyMap) {
     const id = cmds[ip + 1], layoutId = cmds[ip + 2], shaderId = cmds[ip + 3]
     const entryPoint = readStr(buf, payBase, cmds[ip + 4], cmds[ip + 5])
     const asyncFlag = cmds[ip + 6] & 1
@@ -1280,15 +1454,13 @@ export function createGpuDriver(device, options = {}) {
     }
     const layoutKey = layoutId === 0 ? 0 : pKeyMap.get(layoutId)
     const csKey = sKeyMap.get(shaderId)?.key
-    const key = cacheKey(cmds, ip, layoutKey, csKey)
+    const key = cacheKey(cmds, ip, uploadU8, layoutKey, csKey)
     return { id, desc, key, asyncFlag }
   }
 
   function replayStream(cmds, f32, uploadU8, buf, payBase, started) {
     batchStart = null
     const isShared = typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer
-    // A prewarm visit gets an isolated handle map. Its pipeline cache is
-    // device-local, but no session resource may be replaced or destroyed.
     const objects = started ? new Map() : resources
     const modules = started ? new Map() : shaderKeyById
     const groups = started ? new Map() : bglKeyById
@@ -1345,17 +1517,20 @@ export function createGpuDriver(device, options = {}) {
         case OP.CREATE_SHADER_MODULE: {
           const id = cmds[ip + 1]
           const code = readStr(buf, payBase, cmds[ip + 2], cmds[ip + 3])
-          const label = readStr(buf, payBase, cmds[ip + 4], cmds[ip + 5])
-          const offset = e.pe_gpu_master_offset(payBase + cmds[ip + 4], cmds[ip + 5])
+          const labelOff = cmds[ip + 4], labelLen = cmds[ip + 5]
+          const label = readStr(buf, payBase, labelOff, labelLen)
+          const offset = options.masterOffsetFn
+            ? options.masterOffsetFn(payBase, labelOff, labelLen, label)
+            : gpuMasterOffset(label)
           getOrCreateShader(id, code, label, offset, objects, modules)
           break
         }
         case OP.CREATE_BIND_GROUP_LAYOUT:
         case OP.WIDE_LAYOUT: {
           const { id, entries } = op === OP.WIDE_LAYOUT
-            ? decodeWideLayout(makeWideReaders(op, ip + 1, ip + words, cmds, f32, buf, payBase))
+            ? decodeWideLayout(makeWideReaders(op, ip + 1, ip + words, cmds, f32, buf, payBase, uploadU8))
             : { id: cmds[ip + 1], entries: decodeClassicBglEntries(cmds, ip, cmds[ip + 2]) }
-          getOrCreateBgl(id, entries, objects, groups, cacheKey(cmds, ip))
+          getOrCreateBgl(id, entries, objects, groups, cacheKey(cmds, ip, uploadU8))
           break
         }
         case OP.CREATE_PIPELINE_LAYOUT: {
@@ -1396,9 +1571,9 @@ export function createGpuDriver(device, options = {}) {
           const complete = op === OP.WIDE_RENDER_PIPELINE || op === OP.WIDE_COMPUTE_PIPELINE
           const { id, desc, key, asyncFlag = true } = complete
             ? (render ? decodeWideRenderPipeline : decodeWideComputePipeline)(
-              makeWideReaders(op, ip + 1, ip + words, cmds, f32, buf, payBase), objects, modules, layouts)
+              makeWideReaders(op, ip + 1, ip + words, cmds, f32, buf, payBase, uploadU8), objects, modules, layouts)
             : (render ? decodeClassicRenderPipeline : decodeClassicComputePipeline)(
-              cmds, ip, buf, payBase, objects, modules, layouts)
+              cmds, ip, buf, payBase, uploadU8, objects, modules, layouts)
           if (started) prewarmPipeline(desc, how, key, started)
           else makePipeline(id, desc, how, key, Boolean(asyncFlag))
           break
@@ -1603,9 +1778,7 @@ export function createGpuDriver(device, options = {}) {
           break
         }
         case OP.MAP_ASYNC: {
-          const reqId = cmds[ip + 1], bufObj = resources.get(cmds[ip + 2])
-          const offset = cmds[ip + 3], size = cmds[ip + 4]
-          pendingReadbacks.push({ reqId, buffer: bufObj, offset, size })
+          queueReadback(cmds[ip + 1], resources.get(cmds[ip + 2]), cmds[ip + 3], cmds[ip + 4])
           break
         }
         default: {
@@ -1624,13 +1797,397 @@ export function createGpuDriver(device, options = {}) {
     return { decoded, readbacks: pendingReadbacks.length, errorScopes: pendingErrorScopes.length }
   }
 
-  function replaySessionHeader(handle, headerPtr = headerSlot.ptr, started = null, frameOpts = null) {
+  function clearPresentedCapture() {
+    if (presentedCopy?.buffer) {
+      try { presentedCopy.buffer.destroy() } catch {}
+    }
+    presentedCopy = null
+  }
+
+  function capturePresentedTexture(tex, layout) {
+    if (!tex || !layout) return false
+    clearPresentedCapture()
+    const w = Math.max(1, (tex.width ?? layout.width) >>> 0)
+    const h = Math.max(1, (tex.height ?? layout.height) >>> 0)
+    const buffer = device.createBuffer({ label: 'presented readback', size: layout.size, usage: layout.usage })
+    try {
+      const enc = device.createCommandEncoder()
+      enc.copyTextureToBuffer(
+        { texture: tex, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
+        { buffer, offset: 0, bytesPerRow: layout.pitch, rowsPerImage: h },
+        { width: w, height: h, depthOrArrayLayers: 1 },
+      )
+      device.queue.submit([enc.finish()])
+      presentedCopy = { buffer, width: w, height: h, pitch: layout.pitch, size: layout.size, mode: layout.mode, elements: layout.elements }
+      return true
+    } catch (error) {
+      try { buffer.destroy() } catch {}
+      throw error
+    }
+  }
+
+  function executeBufferStream({ cmds, f32, uploadU8, buf, payBase = 0, timingPlan = null, capturePresented = null, onAfterFrame = null }) {
     if (closed) throw new Error('GPU driver is closed')
+    frameTex = null
+    frameView = null
+    if (timingPlan) {
+      const slots = ensureTsSlots()
+      const slot = slots?.[timingPlan.slotIndex]
+      if (slot) {
+        slot.busy = true
+        activeTiming = {
+          slotIndex: timingPlan.slotIndex,
+          frame: timingPlan.frame,
+          generation: timingPlan.generation,
+          traceGeneration: timingPlan.traceGeneration,
+          spans: timingPlan.spans,
+          slot,
+          plan: timingPlan.plan,
+          at: 3,
+          used: timingPlan.used,
+          prior: timingPlan.prior,
+          records: [],
+          custom: timingPlan.custom,
+        }
+      }
+    }
+    try {
+      const replay = replayStream(cmds, f32, uploadU8, buf, payBase, null)
+      if (capturePresented && frameTex) {
+        capturePresentedTexture(frameTex, capturePresented)
+      }
+      if (typeof onAfterFrame === 'function') {
+        onAfterFrame(frameTex)
+      }
+      if (activeTiming) {
+        const timing = activeTiming
+        activeTiming = null
+        if (timing.used > 0) {
+          const byteLen = timing.used * timestampBytes
+          const tsEnc = device.createCommandEncoder()
+          tsEnc.resolveQuerySet(timing.slot.querySet, 0, timing.used, timing.slot.resolveBuf, 0)
+          tsEnc.copyBufferToBuffer(timing.slot.resolveBuf, 0, timing.slot.readBuf, 0, byteLen)
+          device.queue.submit([tsEnc.finish()])
+          timing.slot.readBuf.mapAsync(TS_READ_MODE, 0, byteLen).then(() => {
+            let raw = null
+            try {
+              if (!closed && timing.generation === timingGeneration) {
+                raw = new BigUint64Array(timing.slot.readBuf.getMappedRange(0, byteLen)).slice()
+              }
+            } finally {
+              try { timing.slot.readBuf.unmap() } catch {}
+              timing.slot.busy = false
+            }
+            options.onTimingSample?.({
+              slotIndex: timing.slotIndex,
+              frame: timing.frame,
+              generation: timing.generation,
+              traceGeneration: timing.traceGeneration,
+              spans: timing.spans,
+              prior: timing.prior,
+              records: timing.records,
+              custom: timing.custom,
+              raw,
+            })
+          }, () => {
+            timing.slot.busy = false
+            options.onTimingSample?.({
+              slotIndex: timing.slotIndex,
+              frame: timing.frame,
+              generation: timing.generation,
+              raw: null,
+            })
+          })
+        } else {
+          timing.slot.busy = false
+        }
+      }
+      return replay
+    } finally {
+      if (activeTiming) {
+        const abortedSlot = activeTiming.slotIndex
+        activeTiming.slot.busy = false
+        activeTiming = null
+        options.onTimingAbort?.(abortedSlot)
+      }
+      frameTex = null
+      frameView = null
+    }
+  }
+
+  async function readPresentedPixels() {
+    const copy = presentedCopy
+    presentedCopy = null
+    if (!copy || !copy.buffer) return null
+    const readMode = globalThis.GPUMapMode?.READ ?? 1
+    try {
+      await copy.buffer.mapAsync(readMode, 0, copy.size)
+      const bytes = new Uint8Array(copy.buffer.getMappedRange(0, copy.size)).slice()
+      copy.buffer.unmap()
+      return { bytes, width: copy.width, height: copy.height, pitch: copy.pitch, mode: copy.mode, elements: copy.elements }
+    } finally {
+      try { copy.buffer.destroy() } catch {}
+    }
+  }
+
+  function takeReadbackById(reqId) {
+    let found = null
+    const keep = []
+    while (pendingReadbacks.length > 0) {
+      const req = pendingReadbacks.shift()
+      if (req.reqId === reqId) {
+        if (found) readbacksByToken.delete(found.token)
+        found = req
+      } else {
+        keep.push(req)
+      }
+    }
+    for (const req of keep) pendingReadbacks.push(req)
+    if (found) readbacksByToken.delete(found.token)
+    return found
+  }
+
+  function takeReadbackByToken(token) {
+    const req = readbacksByToken.get(token)
+    if (!req) return null
+    readbacksByToken.delete(token)
+    const idx = pendingReadbacks.indexOf(req)
+    if (idx >= 0) pendingReadbacks.splice(idx, 1)
+    return req
+  }
+
+  function dropReadbacksByTokens(tokens) {
+    if (!tokens?.length) return
+    const drop = new Set(tokens)
+    for (const tok of drop) readbacksByToken.delete(tok)
+    let keep = 0
+    for (let i = 0; i < pendingReadbacks.length; i++) {
+      if (!drop.has(pendingReadbacks[i].token)) pendingReadbacks[keep++] = pendingReadbacks[i]
+    }
+    pendingReadbacks.length = keep
+  }
+
+  async function mapReadback(req) {
+    if (!req || !req.buffer || typeof req.buffer.mapAsync !== 'function') return null
+    const readMode = globalThis.GPUMapMode?.READ ?? 1
+    await req.buffer.mapAsync(readMode, req.offset, req.size)
+    const mapped = new Uint8Array(req.buffer.getMappedRange(req.offset, req.size)).slice()
+    req.buffer.unmap()
+    return mapped
+  }
+
+  async function flushReadbacks() {
+    const out = []
+    while (pendingReadbacks.length > 0) {
+      const req = pendingReadbacks.shift()
+      readbacksByToken.delete(req.token)
+      const bytes = await mapReadback(req)
+      if (bytes !== null) out.push({ reqId: req.reqId, bytes })
+    }
+    return out
+  }
+
+  async function flushReadbacksByTokens(tokens) {
+    const out = []
+    for (const tok of tokens) {
+      const req = takeReadbackByToken(tok)
+      if (!req) continue
+      const bytes = await mapReadback(req)
+      if (bytes !== null) out.push({ reqId: req.reqId, bytes })
+    }
+    return out
+  }
+
+  async function flushAsyncPipelines() {
+    if (pendingPipelines.size === 0) return []
+    return Promise.all([...pendingPipelines.values()])
+  }
+
+  async function flushErrorScopes() {
+    const out = []
+    while (pendingErrorScopes.length > 0) {
+      const item = pendingErrorScopes.shift()
+      const err = await item.promise
+      out.push({ scopeId: item.scopeId, error: err })
+    }
+    return out
+  }
+
+  function close() {
+    if (closed) return
+    closed = true
+    clearPresentedCapture()
+    if (tsSlots) {
+      for (const slot of tsSlots) releaseQuerySlot(slot)
+      tsSlots = null
+    }
+    for (const id of destroyable) {
+      try { releaseResource(id) } catch {}
+    }
+    pendingPipelines.clear()
+    pendingReadbacks.length = 0
+    readbacksByToken.clear()
+    pendingErrorScopes.length = 0
+    resources.clear()
+    shaderKeyById.clear()
+    bglKeyById.clear()
+    plKeyById.clear()
+  }
+
+  return {
+    device,
+    hasTimestamps: () => hasTimestamps,
+    ensureTsSlots,
+    getTsBusyMask: () => (tsSlots ? tsSlots.reduce((mask, slot, i) => slot.busy ? mask | (1 << i) : mask, 0) : 0),
+    replayStream,
+    executeBufferStream,
+    setPreparingSurface(val) { preparingSurface = val },
+    admitSurface(commands) {
+      for (const { id, desc, how, key } of commands) makePipeline(id, desc, how, key, false)
+    },
+    resizeCanvas(w, h) {
+      sizePresentationCanvas(options.context?.canvas, w, h)
+    },
+    clearPresentedCapture,
+    readPresentedPixels,
+    resetTimings(tracesOnly, nextTimingGen, nextTraceGen) {
+      if (!tracesOnly) timingGeneration = nextTimingGen ?? (timingGeneration + 1)
+      traceGeneration = nextTraceGen ?? (traceGeneration + 1)
+    },
+    pendingReadbacks,
+    takeReadbackById,
+    takeReadbackByToken,
+    dropReadbacksByTokens,
+    mapReadback,
+    flushReadbacks,
+    flushReadbacksByTokens,
+    flushAsyncPipelines,
+    flushErrorScopes,
+    getResource: (id) => resources.get(id),
+    cacheStats: () => ({ ...cache.stats, inFlight: cache.inFlight.size }),
+    pipelineProgress: () => ({ waiting: pendingPipelines.size }),
+    getSeenOpcodes: () => [...seenOpcodes].sort((a, b) => a - b),
+    resourceCount: () => resources.size,
+    getStats: () => ({
+      resourceCount: resources.size,
+      waitingPipelines: pendingPipelines.size,
+      cacheStats: { ...cache.stats, inFlight: cache.inFlight.size },
+      seenOpcodes: [...seenOpcodes].sort((a, b) => a - b),
+    }),
+    close,
+  }
+}
+
+export function createGpuDriver(device, options = {}) {
+  const wasm = requireWasm()
+  const e = wasm.exports
+  const preferredFormat = options.preferredFormat ?? 'bgra8unorm'
+  const hasTimestamps = Boolean(
+    device?.features?.has?.('timestamp-query') &&
+    typeof device?.createQuerySet === 'function' &&
+    typeof device?.createBuffer === 'function'
+  )
+  const queryLayout = gpuLayout(e, 'pe_gpu_query_layout', [hasTimestamps], 6)
+  const queryCount = queryLayout[1]
+  const meter = e.pe_gpu_timing_open()
+  let timingGeneration = 0
+  let traceGeneration = 0
+  let closed = false
+
+  const headerSlot = allocBytes(e, HEADER_WORDS * 4, 16)
+  const planScratch = allocBytes(e, (3 + queryCount) * 4, 16)
+  const keyScratch = allocBytes(e, 16 * 1024, 16)
+  const cmdScratch = { ptr: 0, cap: 0 }
+  const payScratch = { ptr: 0, cap: 0 }
+  let activePayPtr = 0
+  let activePayCap = 0
+  let sharedUploadScratch = null
+
+  const completedCustom = []
+  function flushCustom() {
+    if (closed) return
+    for (const { master, batchStart, start, finish } of completedCustom) {
+      withU8(e, master, (p, n) => e.pe_gpu_compile_event(meter, p, n, batchStart, start, finish))
+    }
+    completedCustom.length = 0
+  }
+
+  const executor = createGpuExecutor(device, {
+    ...options,
+    preferredFormat,
+    queryLayout,
+    isOwnedKindFn: (kind) => e.pe_gpu_owned(kind),
+    masterOffsetFn: (payBase, off, len) => e.pe_gpu_master_offset(payBase + off, len),
+    cacheKeyFn: (cmds, ip, layout = 0, vertex = 0, fragment = 0) => {
+      const n = e.pe_gpu_cache_key(cmds.byteOffset + ip * 4, cmds[ip] >>> 16,
+        activePayPtr, activePayCap, layout, vertex, fragment, keyScratch.ptr, keyScratch.cap >>> 2)
+      if (!n) return null
+      return preferredFormat + '/' + new Uint32Array(e.memory.buffer, keyScratch.ptr, n).join(',')
+    },
+    onCustomCompile: (ev) => {
+      if (closed) return
+      if (!completedCustom.length) queueMicrotask(flushCustom)
+      completedCustom.push(ev)
+    },
+    onTimingSample: (sample) => {
+      if (closed || !sample.raw || sample.generation !== timingGeneration) return
+      const labels = JSON.stringify({ labels: sample.records, prior: sample.prior, custom: sample.custom })
+      withU8(e, sample.raw, p => withU8(e, labels, (q, n) =>
+        e.pe_gpu_timing_submit(meter, sample.frame, p, sample.raw.length, q, n,
+          sample.spans && sample.traceGeneration === traceGeneration)))
+    },
+    onTimingAbort: () => {
+      if (!closed) e.pe_gpu_query_abort(meter)
+    },
+  })
+
+  function nonSharedUploadView(payloadU8) {
+    if (payloadU8.byteLength === 0) return EMPTY_U8
+    const isShared = typeof SharedArrayBuffer !== 'undefined' && payloadU8.buffer instanceof SharedArrayBuffer
+    if (!isShared) return payloadU8
+    const need = payloadU8.byteLength
+    if (!sharedUploadScratch || sharedUploadScratch.byteLength < need) {
+      let next = Math.max(4096, sharedUploadScratch ? sharedUploadScratch.byteLength : 0)
+      if (need >= 1024 * 1024) {
+        next = Math.ceil(Math.max(need, next * 1.25) / 65536) * 65536
+      } else {
+        while (next < need) next *= 2
+      }
+      sharedUploadScratch = new Uint8Array(next)
+    } else if (sharedUploadScratch.byteLength > SHARED_UPLOAD_STEADY_CAP && need <= SHARED_UPLOAD_STEADY_CAP) {
+      sharedUploadScratch = new Uint8Array(SHARED_UPLOAD_STEADY_CAP)
+    }
+    sharedUploadScratch.set(payloadU8)
+    return sharedUploadScratch.subarray(0, need)
+  }
+
+  function buildTimingPlan(frameOpts, cmdPtr, words, payPtr, payloadBytes) {
+    const slots = executor.ensureTsSlots()
+    if (!slots?.length) return null
+    const busy = executor.getTsBusyMask()
+    const index = e.pe_gpu_query_plan(meter, frameOpts.timingFrame, !!frameOpts.spans, busy, slots.length,
+      cmdPtr, words, payPtr, payloadBytes, planScratch.ptr, 3 + queryCount)
+    if (index < 0) return null
+    const view = new Uint32Array(e.memory.buffer, planScratch.ptr, 3 + queryCount)
+    const plan = view.slice(0, 3 + 2 * view[2])
+    return {
+      slotIndex: index,
+      frame: frameOpts.timingFrame,
+      generation: timingGeneration,
+      traceGeneration,
+      spans: !!frameOpts.spans,
+      plan,
+      used: plan[0],
+      prior: plan[1],
+      custom: frameOpts.custom?.map(p => p.id),
+    }
+  }
+
+  function readStreamForReplay(handle, headerPtr, started) {
     const header = decodeHeader(e.memory.buffer, headerPtr)
     if (header.abiVersion !== ABI_VERSION) {
       throw new Error(`ABI version mismatch: expected ${ABI_VERSION}, got ${header.abiVersion}`)
     }
-
     let cmdPtr = cmdScratch.ptr
     let payPtr = payScratch.ptr
     let payCap = payScratch.cap
@@ -1647,7 +2204,6 @@ export function createGpuDriver(device, options = {}) {
         }
       }
     }
-
     if (!directViews && header.cmdWords > 0) {
       growScratch(e, cmdScratch, header.cmdWords * 4)
       cmdPtr = cmdScratch.ptr
@@ -1656,7 +2212,7 @@ export function createGpuDriver(device, options = {}) {
     }
     const words = guardWasmCall(() => e.pe_gpu_prepare_packets(cmdPtr, header.cmdWords, header.cmdCount, !!started) >>> 0)
     if (words === 0xffffffff) throw new Error('Malformed or unsupported GPU command stream')
-    if (!words && started) return started
+    if (!words && started) return { header, words: 0, cmdPtr: 0, payPtr: 0, payCap: 0 }
     if (!directViews && header.payloadBytes > 0) {
       growScratch(e, payScratch, header.payloadBytes)
       payPtr = payScratch.ptr
@@ -1664,114 +2220,64 @@ export function createGpuDriver(device, options = {}) {
       const got = guardWasmCall(() => e.pe_gpu_read_payload(handle, payScratch.ptr, payScratch.cap) >>> 0)
       if (got !== header.payloadBytes) throw new Error(`Payload byte read mismatch: ${got} != ${header.payloadBytes}`)
     }
+    return { header, words, cmdPtr, payPtr, payCap }
+  }
 
+  function replaySessionHeader(handle, headerPtr = headerSlot.ptr, started = null, frameOpts = null) {
+    if (closed) throw new Error('GPU driver is closed')
+    const { header, words, cmdPtr, payPtr, payCap } = readStreamForReplay(handle, headerPtr, started)
+    if (!words && started) return started
     activePayPtr = payPtr
     activePayCap = payCap
-    if (frameOpts?.timingFrame && hasTimestamps) beginTiming(frameOpts, cmdPtr, words, payPtr, header.payloadBytes)
-    // Re-acquire buffer after any potential memory.grow above.
+    const timingPlan = frameOpts?.timingFrame && hasTimestamps
+      ? buildTimingPlan(frameOpts, cmdPtr, words, payPtr, header.payloadBytes)
+      : null
     const buf = e.memory.buffer
     const cmds = words > 0 ? new Uint32Array(buf, cmdPtr, words) : EMPTY_U32
     const f32 = words > 0 ? new Float32Array(buf, cmdPtr, words) : EMPTY_F32
     const payloadU8 = header.payloadBytes > 0 ? new Uint8Array(buf, payPtr, header.payloadBytes) : EMPTY_U8
     const uploadU8 = nonSharedUploadView(payloadU8)
-
-    const replay = replayStream(cmds, f32, uploadU8, buf, payPtr, started)
+    if (started) {
+      executor.replayStream(cmds, f32, uploadU8, buf, payPtr, started)
+      // Opening a scene uploads all of it. No picture needs that much room again.
+      if (payScratch.cap > PAYLOAD_KEPT) {
+        freeBytes(e, payScratch.ptr, payScratch.cap)
+        payScratch.ptr = payScratch.cap = activePayPtr = activePayCap = 0
+      }
+      return started
+    }
+    const replay = executor.executeBufferStream({
+      cmds,
+      f32,
+      uploadU8,
+      buf,
+      payBase: payPtr,
+      timingPlan,
+      capturePresented: frameOpts?.capturePresented ?? null,
+      onAfterFrame: frameOpts?.onAfterFrame ?? null,
+    })
     // Opening a scene uploads all of it. No picture needs that much room again.
     if (payScratch.cap > PAYLOAD_KEPT) {
       freeBytes(e, payScratch.ptr, payScratch.cap)
       payScratch.ptr = payScratch.cap = activePayPtr = activePayCap = 0
     }
-    if (started) return started
-    return { ok: true, header, replay, seenOpcodes: seenOpcodes.size }
+    return { ok: true, header, replay, seenOpcodes: executor.getSeenOpcodes().length }
   }
 
   function executeSessionFrame(handle, callFn, frameOpts = null) {
     if (closed) throw new Error('GPU driver is closed')
-    frameTex = null
-    frameView = null
-    try {
-      const ok = guardWasmCall(() => callFn(handle, headerSlot.ptr, HEADER_WORDS) >>> 0)
-      if (!ok) {
-        const msg = typeof e.pe_gpu_last_error === 'function'
-          ? readSessionError(e, 'pe_gpu_last_error', handle, 'Wasm GPU frame call returned failure')
-          : 'Wasm GPU frame call returned failure'
-        throw new Error(msg)
-      }
-      const res = replaySessionHeader(handle, headerSlot.ptr, null, frameOpts)
-      if (frameOpts?.scene) {
-        res.live = !!e.pe_gpu_draw_state(handle, frameOpts.timingFrame ? meter : 0n)
-      }
-      if (typeof frameOpts?.onAfterFrame === 'function') {
-        frameOpts.onAfterFrame(frameTex)
-      }
-      if (activeTiming) {
-        const timing = activeTiming
-        activeTiming = null
-        if (timing.used > 0) {
-          const byteLen = timing.used * timestampBytes
-          const tsEnc = device.createCommandEncoder()
-          tsEnc.resolveQuerySet(timing.slot.querySet, 0, timing.used, timing.slot.resolveBuf, 0)
-          tsEnc.copyBufferToBuffer(timing.slot.resolveBuf, 0, timing.slot.readBuf, 0, byteLen)
-          device.queue.submit([tsEnc.finish()])
-          timing.slot.readBuf.mapAsync(TS_READ_MODE, 0, byteLen).then(() => {
-            try {
-              if (closed || timing.generation !== timingGeneration) return
-              const raw = new BigUint64Array(timing.slot.readBuf.getMappedRange(0, byteLen))
-              const labels = JSON.stringify({ labels: timing.records, prior: timing.prior, custom: timing.custom?.map(p => p.id) })
-              withU8(e, raw, p => withU8(e, labels, (q, n) =>
-                e.pe_gpu_timing_submit(meter, timing.frame, p, raw.length, q, n,
-                  timing.spans && timing.traceGeneration === traceGeneration)))
-            } finally {
-              try { timing.slot.readBuf.unmap() } catch {}
-              timing.slot.busy = false
-            }
-          }, () => {
-            timing.slot.busy = false
-          })
-        } else {
-          timing.slot.busy = false
-        }
-      }
-      return res
-    } finally {
-      if (activeTiming) {
-        e.pe_gpu_query_abort(meter)
-        activeTiming.slot.busy = false
-        activeTiming = null
-      }
-      frameTex = null
-      frameView = null
+    const ok = guardWasmCall(() => callFn(handle, headerSlot.ptr, HEADER_WORDS) >>> 0)
+    if (!ok) {
+      const msg = typeof e.pe_gpu_last_error === 'function'
+        ? readSessionError(e, 'pe_gpu_last_error', handle, 'Wasm GPU frame call returned failure')
+        : 'Wasm GPU frame call returned failure'
+      throw new Error(msg)
     }
-  }
-
-  async function flushAsyncPipelines() {
-    if (pendingPipelines.size === 0) return []
-    return Promise.all([...pendingPipelines.values()])
-  }
-
-  async function flushReadbacks() {
-    const out = []
-    while (pendingReadbacks.length > 0) {
-      const req = pendingReadbacks.shift()
-      if (req.buffer && typeof req.buffer.mapAsync === 'function') {
-        const readMode = globalThis.GPUMapMode?.READ ?? 1
-        await req.buffer.mapAsync(readMode, req.offset, req.size)
-        const mapped = new Uint8Array(req.buffer.getMappedRange(req.offset, req.size)).slice()
-        req.buffer.unmap()
-        out.push({ reqId: req.reqId, bytes: mapped })
-      }
+    const res = replaySessionHeader(handle, headerSlot.ptr, null, frameOpts)
+    if (frameOpts?.scene) {
+      res.live = !!e.pe_gpu_draw_state(handle, frameOpts.timingFrame ? meter : 0n)
     }
-    return out
-  }
-
-  async function flushErrorScopes() {
-    const out = []
-    while (pendingErrorScopes.length > 0) {
-      const item = pendingErrorScopes.shift()
-      const err = await item.promise
-      out.push({ scopeId: item.scopeId, error: err })
-    }
-    return out
+    return res
   }
 
   function scanAndPrewarmSessionHeader(handle, customHeaderPtr = headerSlot.ptr) {
@@ -1782,58 +2288,19 @@ export function createGpuDriver(device, options = {}) {
     if (closed) return
     closed = true
     e.pe_gpu_timing_close(meter)
-    if (tsSlots) {
-      for (const slot of tsSlots) releaseQuerySlot(slot)
-      tsSlots = null
-    }
+    executor.close()
     freeBytes(e, headerSlot.ptr, headerSlot.cap)
     freeBytes(e, planScratch.ptr, planScratch.cap)
     freeBytes(e, keyScratch.ptr, keyScratch.cap)
     freeBytes(e, cmdScratch.ptr, cmdScratch.cap)
     freeBytes(e, payScratch.ptr, payScratch.cap)
     sharedUploadScratch = null
-    for (const id of destroyable) {
-      try { releaseResource(id) } catch {}
-    }
-    pendingPipelines.clear()
-    resources.clear()
-    shaderKeyById.clear()
-    bglKeyById.clear()
-    plKeyById.clear()
-  }
-
-  function takeReadbackById(reqId) {
-    let found = null
-    const keep = []
-    while (pendingReadbacks.length > 0) {
-      const req = pendingReadbacks.shift()
-      if (req.reqId === reqId) found = req
-      else keep.push(req)
-    }
-    for (const req of keep) pendingReadbacks.push(req)
-    return found
-  }
-
-  async function mapReadback(req) {
-    if (!req || !req.buffer || typeof req.buffer.mapAsync !== 'function') return null
-    const readMode = globalThis.GPUMapMode?.READ ?? 1
-    await req.buffer.mapAsync(readMode, req.offset, req.size)
-    const mapped = new Uint8Array(req.buffer.getMappedRange(req.offset, req.size)).slice()
-    req.buffer.unmap()
-    return mapped
-  }
-
-  async function flushReadbackById(reqId) {
-    return mapReadback(takeReadbackById(reqId))
-  }
-
-  function pendingReadbackCount() {
-    return pendingReadbacks.length
   }
 
   const inFlightPainterReadbacks = new Set()
 
   function pumpPainterReadbacks(onResult, first = Infinity, live = false) {
+    const pendingReadbacks = executor.pendingReadbacks
     if (closed || pendingReadbacks.length === 0) return
     let keep = 0
     for (let i = 0; i < pendingReadbacks.length; ++i) {
@@ -1883,20 +2350,30 @@ export function createGpuDriver(device, options = {}) {
   }
 
   return {
+    isWorkerThread: false,
     headerPtr: () => headerSlot.ptr,
     replaySessionHeader,
     scanAndPrewarmSessionHeader,
     collectSurface(handle, prepare, compile) {
       const commands = []
-      preparingSurface = { commands, compile }
+      executor.setPreparingSurface({ commands, compile, asyncPrewarm: false, started: [] })
       try { executeSessionFrame(handle, prepare) }
-      finally { preparingSurface = null }
+      finally { executor.setPreparingSurface(null) }
       return commands
     },
     admitSurface(commands) {
-      for (const { id, desc, how, key } of commands) makePipeline(id, desc, how, key, false)
+      executor.admitSurface(commands)
     },
     executeSessionFrame,
+    resizeCanvas: (w, h) => executor.resizeCanvas(w, h),
+    clearPresentedCapture: () => executor.clearPresentedCapture(),
+    readPresentedPixels: () => executor.readPresentedPixels(),
+    supportsAsyncPipelines: () => Boolean(
+      device && (typeof device.createRenderPipelineAsync === 'function' || typeof device.createComputePipelineAsync === 'function')
+    ),
+    copyPresentedBitmap: () => null,
+    waitSubmitReady: () => null,
+    flushSubmit: () => Promise.resolve(),
     hasTimestamps: () => hasTimestamps,
     drainGpuTimings: () => drainTimings(e.pe_gpu_timing_rows, Float32Array),
     drainGpuSpans: () => drainTimings(e.pe_gpu_timing_spans, Float64Array),
@@ -1908,22 +2385,1268 @@ export function createGpuDriver(device, options = {}) {
     resetGpuTimings: (tracesOnly = false) => {
       if (!tracesOnly) timingGeneration++
       traceGeneration++
+      executor.resetTimings(tracesOnly, timingGeneration, traceGeneration)
       e.pe_gpu_timing_reset(meter, tracesOnly)
     },
-    cacheStats: () => ({ ...cache.stats, inFlight: cache.inFlight.size }),
-    flushAsyncPipelines,
-    flushReadbacks,
-    flushReadbackById,
-    takeReadbackById,
-    mapReadback,
-    pendingReadbackCount,
+    cacheStats: () => executor.cacheStats(),
+    flushAsyncPipelines: () => executor.flushAsyncPipelines(),
+    flushReadbacks: () => executor.flushReadbacks(),
+    flushReadbackById: (reqId) => executor.mapReadback(executor.takeReadbackById(reqId)),
+    takeReadbackById: (reqId) => executor.takeReadbackById(reqId),
+    mapReadback: (req) => executor.mapReadback(req),
+    pendingReadbackCount: () => executor.pendingReadbacks.length,
     pumpPainterReadbacks,
     waitPainterReadbacks,
-    getResource: (id) => resources.get(id),
-    flushErrorScopes,
-    pipelineProgress: () => ({ waiting: pendingPipelines.size }),
-    getSeenOpcodes: () => [...seenOpcodes].sort((a, b) => a - b),
-    resourceCount: () => resources.size,
+    getResource: (id) => executor.getResource(id),
+    flushErrorScopes: () => executor.flushErrorScopes(),
+    pipelineProgress: () => executor.pipelineProgress(),
+    getSeenOpcodes: () => executor.getSeenOpcodes(),
+    resourceCount: () => executor.resourceCount(),
+    close,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated GPU Submit Worker Host (`runtime.mjs?gpu`) & Prepare-Thread Client
+// ---------------------------------------------------------------------------
+
+/**
+ * Runs inside the dedicated GPU Submit Worker (`runtime.mjs?gpu`) or on a
+ * MessagePort/worker_threads host in tests. Owns `OffscreenCanvas`, `GPUAdapter`,
+ * `GPUDevice`, `GPUCanvasContext`, and replays all WebGPU command streams through
+ * the exact shared `createGpuExecutor`.
+ */
+export function createGpuSubmitWorkerHost(port, options = {}) {
+  let ownedCanvas = options.canvas ?? null
+  let stereoCopy = null
+  const sync = options.syncSab ? new Int32Array(options.syncSab) : null
+  const sessions = new Map()
+  const post = (msg, transfer = []) => {
+    if (transfer.length) port.postMessage(msg, transfer)
+    else port.postMessage(msg)
+  }
+
+  function replyOk(rpcId, value, transfer = []) {
+    post({ type: 'rpcResult', rpcId, value }, transfer)
+  }
+
+  function replyErr(rpcId, err, transfer = [], extra = null) {
+    post({
+      type: 'rpcError',
+      rpcId,
+      message: String(err?.message ?? err),
+      unavailable: Boolean(err?.unavailable),
+      ...(extra || {}),
+    }, transfer)
+  }
+
+  function notifyFailed() {
+    if (!sync) return
+    Atomics.store(sync, GPU_SYNC_FAILED, 1)
+    Atomics.notify(sync, GPU_SYNC_FAILED)
+    Atomics.notify(sync, GPU_SYNC_SUBMITTED_SEQ)
+    Atomics.notify(sync, GPU_SYNC_SUBMITTED_DRAW)
+  }
+
+  function getSession(sessionId) {
+    const s = sessions.get(sessionId)
+    if (!s || s.closed) throw new Error('GPU submit session is closed')
+    if (s.lostReason) throw new Error('device_lost: ' + s.lostReason)
+    return s
+  }
+
+  function closeSession(sessionId) {
+    const s = sessions.get(sessionId)
+    if (!s || s.closed) return
+    s.closed = true
+    sessions.delete(sessionId)
+    try { s.executor?.close() } catch {}
+    try { s.context?.unconfigure?.() } catch {}
+    if (s.ownsDevice) {
+      try { s.device?.destroy?.() } catch {}
+    }
+    s.stagedSurfaces.clear()
+  }
+
+  async function handleOpenAdapter(msg) {
+    const { rpcId, sessionId, preferredFormatHint } = msg
+    const canvas = ownedCanvas
+    const context = options.context ?? (canvas && typeof canvas.getContext === 'function' ? canvas.getContext('webgpu') : null)
+    const gpu = options.gpu ?? globalThis.navigator?.gpu
+    const preferredFormat = preferredFormatHint ?? gpu?.getPreferredCanvasFormat?.() ?? 'bgra8unorm'
+    const session = {
+      id: sessionId,
+      adapter: null,
+      device: null,
+      ownsDevice: false,
+      context,
+      executor: null,
+      stagedSurfaces: new Map(),
+      lostReason: null,
+      closed: false,
+    }
+    sessions.set(sessionId, session)
+    try {
+      let adapter = options.adapter ?? null
+      if (!adapter && !options.device) {
+        if (!gpu) throw Object.assign(new Error('WebGPU is unavailable in this browser.'), { unavailable: true })
+        adapter = await gpu.requestAdapter()
+        if (!adapter) throw Object.assign(new Error('No WebGPU adapter available.'), { unavailable: true })
+      }
+      if (session.closed) {
+        replyErr(rpcId, new Error('GPU submit session closed during adapter request'))
+        return
+      }
+      session.adapter = adapter
+      if (adapter) post({ type: 'adapterSeen', sessionId })
+      const capsSource = adapter ?? options.device
+      replyOk(rpcId, {
+        adapterCaps: serializeGpuCaps(capsSource),
+        preferredFormat,
+        configurable: typeof context?.configure === 'function',
+        hasSurface: Boolean(context),
+      })
+    } catch (err) {
+      sessions.delete(sessionId)
+      replyErr(rpcId, err)
+    }
+  }
+
+  async function handleOpenDevice(msg) {
+    const { rpcId, sessionId, descriptor } = msg
+    const session = sessions.get(sessionId)
+    if (!session || session.closed) {
+      replyErr(rpcId, new Error('GPU submit session is closed'))
+      return
+    }
+    try {
+      let device = options.device ?? null
+      let ownsDevice = false
+      if (!device) {
+        if (!session.adapter) throw Object.assign(new Error('No WebGPU adapter available.'), { unavailable: true })
+        device = await session.adapter.requestDevice(descriptor)
+        ownsDevice = true
+      }
+      if (session.closed) {
+        if (ownsDevice) try { device?.destroy?.() } catch {}
+        replyErr(rpcId, new Error('GPU submit session closed during device request'))
+        return
+      }
+      session.device = device
+      session.ownsDevice = ownsDevice
+      post({ type: 'deviceOpened', sessionId })
+      if (device?.lost && typeof device.lost.then === 'function') {
+        device.lost.then((info) => {
+          if (session.closed) return
+          const reason = `${info?.reason ?? 'unknown'} ${info?.message ?? ''}`.trim()
+          session.lostReason = reason
+          notifyFailed()
+          post({ type: 'deviceLost', sessionId, reason })
+        }, () => {})
+      }
+      replyOk(rpcId, { deviceCaps: serializeGpuCaps(device) })
+    } catch (err) {
+      replyErr(rpcId, err)
+    }
+  }
+
+  function handleConfigureSurface(msg) {
+    const { rpcId, sessionId, width, height, surfaces, useAsyncPipelines, queryLayout } = msg
+    const session = sessions.get(sessionId)
+    if (!session || session.closed) {
+      replyErr(rpcId, new Error('GPU submit session is closed'))
+      return
+    }
+    if (session.lostReason) {
+      replyErr(rpcId, new Error('device_lost: ' + session.lostReason))
+      return
+    }
+    try {
+      const { device, context } = session
+      sizePresentationCanvas(context?.canvas ?? ownedCanvas, width, height)
+      let surface = null
+      let failure = null
+      for (const candidate of surfaces) {
+        try {
+          context?.configure?.({ device, ...candidate.descriptor })
+          surface = candidate
+          break
+        } catch (error) {
+          failure = error
+        }
+      }
+      if (!surface) {
+        if (session.ownsDevice) try { device.destroy?.() } catch {}
+        sessions.delete(sessionId)
+        replyErr(rpcId, failure ?? new Error('No WebGPU surface available.'))
+        return
+      }
+      const surfaceFormat = surface.descriptor.format
+      session.executor = createGpuExecutor(device, {
+        context,
+        getSwapchainView: options.getSwapchainView,
+        preferredFormat: surfaceFormat,
+        useAsyncPipelines: Boolean(useAsyncPipelines),
+        queryLayout,
+        onCustomCompile: (ev) => {
+          if (!session.closed) post({ type: 'compileEvent', sessionId, ...ev })
+        },
+        onTimingSample: (sample) => {
+          if (session.closed) return
+          const transfer = sample.raw ? [sample.raw.buffer] : []
+          post({ type: 'timing', sessionId, ...sample }, transfer)
+        },
+      })
+      const slots = session.executor.ensureTsSlots()
+      if (sync) {
+        Atomics.store(sync, GPU_SYNC_SUBMITTED_SEQ, 0)
+        Atomics.store(sync, GPU_SYNC_SUBMITTED_DRAW, 0)
+        Atomics.store(sync, GPU_SYNC_FAILED, 0)
+      }
+      replyOk(rpcId, {
+        surface,
+        hasTimestamps: session.executor.hasTimestamps(),
+        availableQuerySlots: slots?.length ?? 0,
+      })
+    } catch (err) {
+      replyErr(rpcId, err)
+    }
+  }
+
+  function handleFrame(msg) {
+    const { sessionId, seq, drawSeq, isDraw, cmdsBuf, cmdWords, payBuf, payloadBytes, timingPlan, capturePresented } = msg
+    const transfer = []
+    if (cmdsBuf) transfer.push(cmdsBuf)
+    if (payBuf) transfer.push(payBuf)
+    const session = sessions.get(sessionId)
+    if (!session || session.closed) {
+      if (sync) {
+        Atomics.store(sync, GPU_SYNC_SUBMITTED_SEQ, seq)
+        if (isDraw && drawSeq) Atomics.store(sync, GPU_SYNC_SUBMITTED_DRAW, drawSeq)
+        Atomics.notify(sync, GPU_SYNC_SUBMITTED_SEQ)
+        Atomics.notify(sync, GPU_SYNC_SUBMITTED_DRAW)
+      }
+      post({ type: 'frameDone', sessionId, seq, drawSeq, isDraw, cmdsBuf, payBuf, stats: null }, transfer)
+      return
+    }
+    if (session.lostReason) {
+      notifyFailed()
+      post({ type: 'frameError', sessionId, seq, drawSeq, isDraw, message: 'device_lost: ' + session.lostReason, cmdsBuf, payBuf }, transfer)
+      return
+    }
+    try {
+      const cmds = cmdWords > 0 ? new Uint32Array(cmdsBuf, 0, cmdWords) : EMPTY_U32
+      const f32 = cmdWords > 0 ? new Float32Array(cmdsBuf, 0, cmdWords) : EMPTY_F32
+      const uploadU8 = payloadBytes > 0 ? new Uint8Array(payBuf, 0, payloadBytes) : EMPTY_U8
+      session.executor.executeBufferStream({
+        cmds,
+        f32,
+        uploadU8,
+        buf: payBuf,
+        payBase: 0,
+        timingPlan,
+        capturePresented,
+      })
+      if (sync) {
+        Atomics.store(sync, GPU_SYNC_SUBMITTED_SEQ, seq)
+        if (isDraw && drawSeq) Atomics.store(sync, GPU_SYNC_SUBMITTED_DRAW, drawSeq)
+        Atomics.notify(sync, GPU_SYNC_SUBMITTED_SEQ)
+        if (isDraw && drawSeq) Atomics.notify(sync, GPU_SYNC_SUBMITTED_DRAW)
+      }
+      post({
+        type: 'frameDone',
+        sessionId,
+        seq,
+        drawSeq,
+        isDraw,
+        cmdsBuf,
+        payBuf,
+        stats: session.executor.getStats(),
+      }, transfer)
+    } catch (err) {
+      if (timingPlan && timingPlan.used > 0 && !session.closed) {
+        post({ type: 'timing', sessionId, slotIndex: timingPlan.slotIndex, frame: timingPlan.frame, generation: timingPlan.generation, raw: null })
+      }
+      if (sync) {
+        Atomics.store(sync, GPU_SYNC_SUBMITTED_SEQ, seq)
+        if (isDraw && drawSeq) Atomics.store(sync, GPU_SYNC_SUBMITTED_DRAW, drawSeq)
+        Atomics.store(sync, GPU_SYNC_FAILED, 1)
+        Atomics.notify(sync, GPU_SYNC_SUBMITTED_SEQ)
+        Atomics.notify(sync, GPU_SYNC_SUBMITTED_DRAW)
+      }
+      post({
+        type: 'frameError',
+        sessionId,
+        seq,
+        drawSeq,
+        isDraw,
+        message: String(err?.message ?? err),
+        cmdsBuf,
+        payBuf,
+      }, transfer)
+    }
+  }
+
+  function handleMessage(msg) {
+    if (!msg || typeof msg !== 'object') return
+    switch (msg.type) {
+      case 'openAdapter':
+        handleOpenAdapter(msg)
+        return
+      case 'openDevice':
+        handleOpenDevice(msg)
+        return
+      case 'configureSurface':
+        handleConfigureSurface(msg)
+        return
+      case 'frame':
+        handleFrame(msg)
+        return
+      case 'prewarm': {
+        const { rpcId, sessionId, cmdsBuf, cmdWords, payBuf, payloadBytes } = msg
+        const transfer = []
+        if (cmdsBuf) transfer.push(cmdsBuf)
+        if (payBuf) transfer.push(payBuf)
+        try {
+          const session = getSession(sessionId)
+          const cmds = cmdWords > 0 ? new Uint32Array(cmdsBuf, 0, cmdWords) : EMPTY_U32
+          const f32 = cmdWords > 0 ? new Float32Array(cmdsBuf, 0, cmdWords) : EMPTY_F32
+          const uploadU8 = payloadBytes > 0 ? new Uint8Array(payBuf, 0, payloadBytes) : EMPTY_U8
+          const started = []
+          session.executor.replayStream(cmds, f32, uploadU8, payBuf, 0, started)
+          Promise.allSettled(started).then(() => {
+            if (session.closed) replyErr(rpcId, new Error('GPU submit session closed'), transfer, { cmdsBuf, payBuf })
+            else replyOk(rpcId, { count: started.length, stats: session.executor.getStats(), cmdsBuf, payBuf }, transfer)
+          })
+        } catch (err) {
+          replyErr(rpcId, err, transfer, { cmdsBuf, payBuf })
+        }
+        return
+      }
+      case 'collectSurface': {
+        const { rpcId, sessionId, surfaceToken, compile, cmdsBuf, cmdWords, payBuf, payloadBytes } = msg
+        const transfer = []
+        if (cmdsBuf) transfer.push(cmdsBuf)
+        if (payBuf) transfer.push(payBuf)
+        try {
+          const session = getSession(sessionId)
+          const cmds = cmdWords > 0 ? new Uint32Array(cmdsBuf, 0, cmdWords) : EMPTY_U32
+          const f32 = cmdWords > 0 ? new Float32Array(cmdsBuf, 0, cmdWords) : EMPTY_F32
+          const uploadU8 = payloadBytes > 0 ? new Uint8Array(payBuf, 0, payloadBytes) : EMPTY_U8
+          const commands = []
+          const started = []
+          session.executor.setPreparingSurface({ commands, compile: Boolean(compile), asyncPrewarm: true, started })
+          try {
+            session.executor.replayStream(cmds, f32, uploadU8, payBuf, 0, null)
+          } finally {
+            session.executor.setPreparingSurface(null)
+          }
+          session.stagedSurfaces.set(surfaceToken, commands)
+          Promise.allSettled(started).then(() => {
+            if (session.closed) replyErr(rpcId, new Error('GPU submit session closed'), transfer, { cmdsBuf, payBuf })
+            else replyOk(rpcId, { count: commands.length, stats: session.executor.getStats(), cmdsBuf, payBuf }, transfer)
+          })
+        } catch (err) {
+          replyErr(rpcId, err, transfer, { cmdsBuf, payBuf })
+        }
+        return
+      }
+      case 'admitSurface': {
+        const session = sessions.get(msg.sessionId)
+        if (!session || session.closed || session.lostReason) return
+        const commands = session.stagedSurfaces.get(msg.surfaceToken)
+        session.stagedSurfaces.delete(msg.surfaceToken)
+        if (commands) session.executor.admitSurface(commands)
+        return
+      }
+      case 'resizeCanvas': {
+        const session = sessions.get(msg.sessionId)
+        if (session && !session.closed) session.executor?.resizeCanvas(msg.width, msg.height)
+        else if (ownedCanvas) sizePresentationCanvas(ownedCanvas, msg.width, msg.height)
+        return
+      }
+      case 'clearPresented': {
+        const session = sessions.get(msg.sessionId)
+        if (session && !session.closed) session.executor?.clearPresentedCapture()
+        return
+      }
+      case 'readPresented': {
+        const { rpcId, sessionId } = msg
+        try {
+          const session = getSession(sessionId)
+          session.executor.readPresentedPixels().then((res) => {
+            if (!res) replyOk(rpcId, null)
+            else replyOk(rpcId, res, [res.bytes.buffer])
+          }, (err) => replyErr(rpcId, err))
+        } catch (err) {
+          replyErr(rpcId, err)
+        }
+        return
+      }
+      case 'copyBitmap': {
+        const { rpcId, sessionId } = msg
+        try {
+          getSession(sessionId)
+          if (!ownedCanvas) {
+            replyOk(rpcId, null)
+            return
+          }
+          stereoCopy ??= new OffscreenCanvas(ownedCanvas.width, ownedCanvas.height)
+          if (stereoCopy.width !== ownedCanvas.width || stereoCopy.height !== ownedCanvas.height) {
+            stereoCopy.width = ownedCanvas.width
+            stereoCopy.height = ownedCanvas.height
+          }
+          stereoCopy.getContext('2d', { alpha: false }).drawImage(ownedCanvas, 0, 0)
+          const bmp = stereoCopy.transferToImageBitmap()
+          replyOk(rpcId, bmp, [bmp])
+        } catch (err) {
+          replyErr(rpcId, err)
+        }
+        return
+      }
+      case 'pumpReadbacks': {
+        const session = sessions.get(msg.sessionId)
+        if (!session || session.closed || !session.executor) return
+        if (msg.dropTokens?.length) session.executor.dropReadbacksByTokens(msg.dropTokens)
+        for (const token of msg.mapTokens ?? []) {
+          const req = session.executor.takeReadbackByToken(token)
+          if (!req || !req.buffer || typeof req.buffer.mapAsync !== 'function') {
+            post({ type: 'painterReadback', sessionId: msg.sessionId, token, bytes: new Uint8Array(0) })
+            continue
+          }
+          session.executor.mapReadback(req).then((bytes) => {
+            if (session.closed) return
+            const out = bytes ?? new Uint8Array(0)
+            post({ type: 'painterReadback', sessionId: msg.sessionId, token, bytes: out }, out.byteLength ? [out.buffer] : [])
+          }, () => {
+            if (!session.closed) post({ type: 'painterReadback', sessionId: msg.sessionId, token, bytes: new Uint8Array(0) })
+          })
+        }
+        return
+      }
+      case 'dropReadbacks': {
+        const session = sessions.get(msg.sessionId)
+        if (session && !session.closed) session.executor?.dropReadbacksByTokens(msg.tokens)
+        return
+      }
+      case 'mapReadback': {
+        const { rpcId, sessionId, token } = msg
+        try {
+          const session = getSession(sessionId)
+          const req = session.executor.takeReadbackByToken(token)
+          session.executor.mapReadback(req).then((bytes) => {
+            if (bytes === null) replyOk(rpcId, null)
+            else replyOk(rpcId, bytes, bytes.byteLength ? [bytes.buffer] : [])
+          }, (err) => replyErr(rpcId, err))
+        } catch (err) {
+          replyErr(rpcId, err)
+        }
+        return
+      }
+      case 'flushReadbacks': {
+        const { rpcId, sessionId, tokens } = msg
+        try {
+          const session = getSession(sessionId)
+          session.executor.flushReadbacksByTokens(tokens).then((rows) => {
+            const transfer = rows.filter(r => r.bytes?.byteLength).map(r => r.bytes.buffer)
+            replyOk(rpcId, rows, transfer)
+          }, (err) => replyErr(rpcId, err))
+        } catch (err) {
+          replyErr(rpcId, err)
+        }
+        return
+      }
+      case 'flushAsyncPipelines': {
+        const { rpcId, sessionId } = msg
+        try {
+          const session = getSession(sessionId)
+          session.executor.flushAsyncPipelines().then((items) => {
+            replyOk(rpcId, { count: items.length, stats: session.executor.getStats() })
+          }, (err) => replyErr(rpcId, err))
+        } catch (err) {
+          replyErr(rpcId, err)
+        }
+        return
+      }
+      case 'flushErrorScopes': {
+        const { rpcId, sessionId } = msg
+        try {
+          const session = getSession(sessionId)
+          session.executor.flushErrorScopes().then((rows) => {
+            const out = rows.map(({ scopeId, error }) => ({
+              scopeId,
+              error: error ? { message: String(error.message ?? error), name: error.constructor?.name ?? 'GPUError' } : null,
+            }))
+            replyOk(rpcId, out)
+          }, (err) => replyErr(rpcId, err))
+        } catch (err) {
+          replyErr(rpcId, err)
+        }
+        return
+      }
+      case 'resetTimings': {
+        const session = sessions.get(msg.sessionId)
+        if (session && !session.closed) {
+          session.executor?.resetTimings(msg.tracesOnly, msg.timingGeneration, msg.traceGeneration)
+        }
+        return
+      }
+      case 'sync': {
+        const { rpcId, sessionId } = msg
+        try {
+          const session = getSession(sessionId)
+          replyOk(rpcId, { stats: session.executor.getStats() })
+        } catch (err) {
+          replyErr(rpcId, err)
+        }
+        return
+      }
+      case 'close':
+        closeSession(msg.sessionId)
+        return
+      case 'shutdown':
+        for (const id of [...sessions.keys()]) closeSession(id)
+        ownedCanvas = null
+        stereoCopy = null
+        unbind()
+        return
+    }
+  }
+
+  const unbind = bindMessagePort(port, handleMessage)
+  return {
+    handleMessage,
+    dispose() {
+      for (const id of [...sessions.keys()]) closeSession(id)
+      unbind()
+    },
+  }
+}
+
+const canvasGpuHosts = new WeakMap()
+
+/**
+ * Attaches a persistent GPU Submit Worker to an `OffscreenCanvas` (or test port)
+ * so reconnects (`quality`, `output`, `device_lost`) reuse the same worker that
+ * holds the transferred `OffscreenCanvas` without neutering it.
+ */
+export function attachGpuSubmitWorker(canvas, worker, hooks = {}) {
+  const existing = canvas && typeof canvas === 'object' ? canvasGpuHosts.get(canvas) : null
+  if (existing) {
+    existing.hooks = { ...existing.hooks, ...hooks }
+    return existing
+  }
+  const useSab = hooks.useSharedSync !== false && typeof SharedArrayBuffer !== 'undefined'
+  const syncSab = useSab ? new SharedArrayBuffer(64) : null
+  const sync = syncSab ? new Int32Array(syncSab) : null
+  const pendingRpcs = new Map()
+  const sessions = new Map()
+  let nextRpcId = 1
+  let nextSessionId = 1
+  let workerDeadError = null
+
+  // 2-slot ping-pong transferable ArrayBuffer pool shared across frames on this worker.
+  const pool = [
+    { cmdsBuf: new ArrayBuffer(GPU_POOL_INIT_CMDS), payBuf: new ArrayBuffer(GPU_POOL_INIT_PAY) },
+    { cmdsBuf: new ArrayBuffer(GPU_POOL_INIT_CMDS), payBuf: new ArrayBuffer(GPU_POOL_INIT_PAY) },
+  ]
+  const poolMetrics = { allocations: 0, reuses: 0 }
+
+  function acquireBuffers(needCmdBytes, needPayBytes) {
+    let slot = pool.pop()
+    if (slot) {
+      poolMetrics.reuses++
+      if (slot.cmdsBuf.byteLength < needCmdBytes) {
+        slot.cmdsBuf = new ArrayBuffer(growTransferCapacity(slot.cmdsBuf.byteLength, needCmdBytes))
+        poolMetrics.allocations++
+      }
+      if (slot.payBuf.byteLength < needPayBytes) {
+        slot.payBuf = new ArrayBuffer(growTransferCapacity(slot.payBuf.byteLength, needPayBytes))
+        poolMetrics.allocations++
+      } else if (slot.payBuf.byteLength > SHARED_UPLOAD_STEADY_CAP && needPayBytes <= SHARED_UPLOAD_STEADY_CAP) {
+        slot.payBuf = new ArrayBuffer(SHARED_UPLOAD_STEADY_CAP)
+      }
+      return slot
+    }
+    poolMetrics.allocations++
+    return {
+      cmdsBuf: new ArrayBuffer(Math.max(GPU_POOL_INIT_CMDS, growTransferCapacity(GPU_POOL_INIT_CMDS, needCmdBytes))),
+      payBuf: new ArrayBuffer(Math.max(GPU_POOL_INIT_PAY, growTransferCapacity(GPU_POOL_INIT_PAY, needPayBytes))),
+    }
+  }
+
+  function recycleBuffers(cmdsBuf, payBuf) {
+    if (!cmdsBuf || !payBuf || cmdsBuf.byteLength === 0 || payBuf.byteLength === 0) return
+    if (pool.length < GPU_POOL_SLOTS) {
+      pool.push({ cmdsBuf, payBuf })
+    }
+  }
+
+  function failAll(err) {
+    workerDeadError = err
+    if (sync) {
+      Atomics.store(sync, GPU_SYNC_FAILED, 1)
+      Atomics.notify(sync, GPU_SYNC_FAILED)
+      Atomics.notify(sync, GPU_SYNC_SUBMITTED_SEQ)
+      Atomics.notify(sync, GPU_SYNC_SUBMITTED_DRAW)
+    }
+    for (const [id, rpc] of pendingRpcs) {
+      pendingRpcs.delete(id)
+      rpc.reject(err)
+    }
+    for (const s of sessions.values()) s.onFatal(err)
+  }
+
+  const host = {
+    worker,
+    syncSab,
+    sync,
+    hooks,
+    activeSessionId: 0,
+    poolMetrics,
+    acquireBuffers,
+    recycleBuffers,
+    allocSessionId: () => nextSessionId++,
+    registerSession(sessionId, handlers) {
+      sessions.set(sessionId, handlers)
+      host.activeSessionId = sessionId
+    },
+    unregisterSession(sessionId) {
+      sessions.delete(sessionId)
+    },
+    post(msg, transfer = []) {
+      if (workerDeadError) throw workerDeadError
+      if (transfer.length) worker.postMessage(msg, transfer)
+      else worker.postMessage(msg)
+    },
+    rpc(msg, transfer = []) {
+      if (workerDeadError) return Promise.reject(workerDeadError)
+      const rpcId = nextRpcId++
+      return new Promise((resolve, reject) => {
+        pendingRpcs.set(rpcId, { resolve, reject, sessionId: msg.sessionId ?? 0 })
+        try {
+          if (transfer.length) worker.postMessage({ ...msg, rpcId }, transfer)
+          else worker.postMessage({ ...msg, rpcId })
+        } catch (err) {
+          pendingRpcs.delete(rpcId)
+          reject(err)
+        }
+      })
+    },
+    rejectSessionRpcs(sessionId, err) {
+      for (const [id, rpc] of pendingRpcs) {
+        if (rpc.sessionId === sessionId) {
+          pendingRpcs.delete(id)
+          rpc.reject(err)
+        }
+      }
+    },
+  }
+
+  bindMessagePort(worker, (msg) => {
+    if (!msg || typeof msg !== 'object') return
+    switch (msg.type) {
+      case 'frameDone': {
+        recycleBuffers(msg.cmdsBuf, msg.payBuf)
+        sessions.get(msg.sessionId)?.onFrameDone(msg)
+        return
+      }
+      case 'frameError': {
+        recycleBuffers(msg.cmdsBuf, msg.payBuf)
+        sessions.get(msg.sessionId)?.onFrameError(msg)
+        return
+      }
+      case 'rpcResult': {
+        if (msg.value?.cmdsBuf && msg.value?.payBuf) {
+          recycleBuffers(msg.value.cmdsBuf, msg.value.payBuf)
+        }
+        const rpc = pendingRpcs.get(msg.rpcId)
+        if (rpc) {
+          pendingRpcs.delete(msg.rpcId)
+          rpc.resolve(msg.value)
+        }
+        return
+      }
+      case 'rpcError': {
+        if (msg.cmdsBuf && msg.payBuf) {
+          recycleBuffers(msg.cmdsBuf, msg.payBuf)
+        }
+        const rpc = pendingRpcs.get(msg.rpcId)
+        if (rpc) {
+          pendingRpcs.delete(msg.rpcId)
+          const err = new Error(msg.message || 'GPU submit worker error')
+          if (msg.unavailable) err.unavailable = true
+          rpc.reject(err)
+        }
+        return
+      }
+      case 'painterReadback':
+        sessions.get(msg.sessionId)?.onPainterReadback(msg)
+        return
+      case 'timing':
+        sessions.get(msg.sessionId)?.onTiming(msg)
+        return
+      case 'compileEvent':
+        sessions.get(msg.sessionId)?.onCompileEvent(msg)
+        return
+      case 'adapterSeen':
+        if (msg.sessionId === host.activeSessionId) host.hooks.onAdapterSeen?.()
+        return
+      case 'deviceOpened': {
+        const s = sessions.get(msg.sessionId)
+        let resolveLost
+        const lostPromise = new Promise((r) => { resolveLost = r })
+        if (s) s.resolveLost = resolveLost
+        if (msg.sessionId === host.activeSessionId) host.hooks.onDeviceOpened?.(lostPromise)
+        return
+      }
+      case 'deviceLost': {
+        const s = sessions.get(msg.sessionId)
+        const err = new Error('device_lost: ' + msg.reason)
+        if (s) {
+          s.resolveLost?.({ reason: msg.reason, message: '' })
+          s.onDeviceLost(err)
+        }
+        host.rejectSessionRpcs(msg.sessionId, err)
+        if (msg.sessionId === host.activeSessionId) host.hooks.onDeviceLost?.(msg.reason)
+        return
+      }
+    }
+  }, (err) => {
+    failAll(err instanceof Error ? err : new Error(String(err)))
+  })
+
+  // Bootstrap the worker once with the transferred OffscreenCanvas and sync SAB.
+  if (hooks.skipBootstrap !== true) {
+    const hasOffscreen = typeof OffscreenCanvas !== 'undefined' && canvas instanceof OffscreenCanvas
+    const bootTransfer = hasOffscreen ? [canvas] : []
+    host.post({ op: 'gpu-worker', canvas: hasOffscreen ? canvas : null, syncSab }, bootTransfer)
+  }
+
+  if (canvas && typeof canvas === 'object') {
+    canvasGpuHosts.set(canvas, host)
+  }
+  return host
+}
+
+function createGpuWorkerDriver(host, sessionId, openInfo) {
+  const wasm = requireWasm()
+  const e = wasm.exports
+  const hasTimestamps = Boolean(openInfo.hasTimestamps)
+  const availableQuerySlots = openInfo.availableQuerySlots ?? 0
+  const queryLayout = openInfo.queryLayout
+  const queryCount = queryLayout[1]
+  const meter = e.pe_gpu_timing_open()
+  let timingGeneration = 0
+  let traceGeneration = 0
+  let tsBusyMask = 0
+  let closed = false
+  let lostError = null
+  let asyncError = null
+
+  const headerSlot = allocBytes(e, HEADER_WORDS * 4, 16)
+  const planScratch = allocBytes(e, (3 + queryCount) * 4, 16)
+  const keyScratch = allocBytes(e, 16 * 1024, 16)
+  const cmdScratch = { ptr: 0, cap: 0 }
+  const payScratch = { ptr: 0, cap: 0 }
+
+  let sentSeq = 0
+  let sentDrawSeq = 0
+  let completedSeq = 0
+  let completedDrawSeq = 0
+  let maxInFlightDraws = 0
+  let maxInFlightTotal = 0
+  let nextReadbackToken = 0
+  let nextSurfaceToken = 1
+  const pendingReadbackMeta = []
+  const inFlightPainterReadbacks = new Map()
+  const readyWaiters = []
+
+  let cachedStats = {
+    resourceCount: 0,
+    waitingPipelines: 0,
+    cacheStats: {
+      shaderHits: 0, shaderMisses: 0,
+      bglHits: 0, bglMisses: 0,
+      plHits: 0, plMisses: 0,
+      renderHits: 0, renderMisses: 0,
+      computeHits: 0, computeMisses: 0,
+      prewarmStarted: 0, prewarmReady: 0,
+      inFlight: 0,
+    },
+    seenOpcodes: [],
+  }
+
+  const sync = host.sync
+  const canBlockingWait = Boolean(sync && typeof document === 'undefined' && typeof Atomics?.wait === 'function')
+
+  function wakeReadyWaiters() {
+    if (!readyWaiters.length) return
+    if (sentDrawSeq - completedDrawSeq < 1 || closed || lostError) {
+      const list = readyWaiters.splice(0)
+      for (const resolve of list) resolve()
+    }
+  }
+
+  function rejectInFlightReadbacks() {
+    for (const [token, entry] of inFlightPainterReadbacks) {
+      inFlightPainterReadbacks.delete(token)
+      entry.resolve()
+    }
+  }
+
+  host.registerSession(sessionId, {
+    onFrameDone(msg) {
+      if (msg.seq > completedSeq) completedSeq = msg.seq
+      if (msg.isDraw && msg.drawSeq > completedDrawSeq) completedDrawSeq = msg.drawSeq
+      if (msg.stats) cachedStats = msg.stats
+      wakeReadyWaiters()
+    },
+    onFrameError(msg) {
+      if (msg.seq > completedSeq) completedSeq = msg.seq
+      if (msg.isDraw && msg.drawSeq > completedDrawSeq) completedDrawSeq = msg.drawSeq
+      if (!asyncError) asyncError = new Error(msg.message || 'GPU submit worker frame error')
+      wakeReadyWaiters()
+    },
+    onPainterReadback(msg) {
+      const entry = inFlightPainterReadbacks.get(msg.token)
+      if (!entry) return
+      inFlightPainterReadbacks.delete(msg.token)
+      try {
+        if (!closed) entry.onResult(entry.reqId, msg.bytes ?? new Uint8Array(0))
+      } finally {
+        entry.resolve()
+      }
+    },
+    onTiming(msg) {
+      tsBusyMask &= ~(1 << msg.slotIndex)
+      if (closed || !msg.raw || msg.generation !== timingGeneration) return
+      const labels = JSON.stringify({ labels: msg.records, prior: msg.prior, custom: msg.custom })
+      withU8(e, msg.raw, p => withU8(e, labels, (q, n) =>
+        e.pe_gpu_timing_submit(meter, msg.frame, p, msg.raw.length, q, n,
+          msg.spans && msg.traceGeneration === traceGeneration)))
+    },
+    onCompileEvent(msg) {
+      if (closed) return
+      withU8(e, msg.master, (p, n) => e.pe_gpu_compile_event(meter, p, n, msg.batchStart, msg.start, msg.finish))
+    },
+    onDeviceLost(err) {
+      lostError = err
+      rejectInFlightReadbacks()
+      wakeReadyWaiters()
+    },
+    onFatal(err) {
+      lostError ??= err
+      rejectInFlightReadbacks()
+      wakeReadyWaiters()
+    },
+  })
+
+  function checkAlive() {
+    if (closed) throw new Error('GPU driver is closed')
+    if (lostError) throw lostError
+    if (asyncError) {
+      const err = asyncError
+      asyncError = null
+      throw err
+    }
+  }
+
+  function waitBackpressure(isDraw) {
+    if (!canBlockingWait) return
+    const idx = isDraw ? GPU_SYNC_SUBMITTED_DRAW : GPU_SYNC_SUBMITTED_SEQ
+    const target = isDraw ? sentDrawSeq : Math.max(0, sentSeq - 3)
+    if (target <= 0) return
+    const start = typeof performance !== 'undefined' ? performance.now() : 0
+    for (;;) {
+      const cur = Atomics.load(sync, idx)
+      if (cur >= target) return
+      if (Atomics.load(sync, GPU_SYNC_FAILED)) {
+        if (lostError) throw lostError
+        return
+      }
+      if (typeof performance !== 'undefined' && performance.now() - start >= GPU_BACKPRESSURE_MAX_MS) return
+      Atomics.wait(sync, idx, cur, GPU_BACKPRESSURE_WAIT_SLICE_MS)
+    }
+  }
+
+  function readStreamForWorker(handle, headerPtr, started) {
+    const header = decodeHeader(e.memory.buffer, headerPtr)
+    if (header.abiVersion !== ABI_VERSION) {
+      throw new Error(`ABI version mismatch: expected ${ABI_VERSION}, got ${header.abiVersion}`)
+    }
+    let cmdPtr = cmdScratch.ptr
+    let payPtr = payScratch.ptr
+    let directViews = false
+    if (!started && typeof e.pe_gpu_stream_views === 'function') {
+      const ok = guardWasmCall(() => e.pe_gpu_stream_views(handle, keyScratch.ptr, 4) >>> 0)
+      if (ok) {
+        const meta = new Uint32Array(e.memory.buffer, keyScratch.ptr, 4)
+        if (meta[1] === header.cmdWords && meta[3] === header.payloadBytes) {
+          cmdPtr = meta[0]
+          payPtr = meta[2]
+          directViews = true
+        }
+      }
+    }
+    if (!directViews && header.cmdWords > 0) {
+      growScratch(e, cmdScratch, header.cmdWords * 4)
+      cmdPtr = cmdScratch.ptr
+      const got = guardWasmCall(() => e.pe_gpu_read_cmds(handle, cmdScratch.ptr, cmdScratch.cap >>> 2) >>> 0)
+      if (got !== header.cmdWords) throw new Error(`Command word read mismatch: ${got} != ${header.cmdWords}`)
+    }
+    const words = guardWasmCall(() => e.pe_gpu_prepare_packets(cmdPtr, header.cmdWords, header.cmdCount, !!started) >>> 0)
+    if (words === 0xffffffff) throw new Error('Malformed or unsupported GPU command stream')
+    if (!words && started) return { header, words: 0, cmdPtr: 0, payPtr: 0 }
+    if (!directViews && header.payloadBytes > 0) {
+      growScratch(e, payScratch, header.payloadBytes)
+      payPtr = payScratch.ptr
+      const got = guardWasmCall(() => e.pe_gpu_read_payload(handle, payScratch.ptr, payScratch.cap) >>> 0)
+      if (got !== header.payloadBytes) throw new Error(`Payload byte read mismatch: ${got} != ${header.payloadBytes}`)
+    }
+    return { header, words, cmdPtr, payPtr }
+  }
+
+  function buildTimingPlan(frameOpts, cmdPtr, words, payPtr, payloadBytes) {
+    if (!hasTimestamps || !availableQuerySlots) return null
+    const index = e.pe_gpu_query_plan(meter, frameOpts.timingFrame, !!frameOpts.spans, tsBusyMask, availableQuerySlots,
+      cmdPtr, words, payPtr, payloadBytes, planScratch.ptr, 3 + queryCount)
+    if (index < 0) return null
+    const view = new Uint32Array(e.memory.buffer, planScratch.ptr, 3 + queryCount)
+    const plan = view.slice(0, 3 + 2 * view[2])
+    const used = plan[0]
+    if (used > 0) tsBusyMask |= (1 << index)
+    return {
+      slotIndex: index,
+      frame: frameOpts.timingFrame,
+      generation: timingGeneration,
+      traceGeneration,
+      spans: !!frameOpts.spans,
+      plan,
+      used,
+      prior: plan[1],
+      custom: frameOpts.custom?.map(p => p.id),
+    }
+  }
+
+  function packStreamBuffers(cmdPtr, words, payPtr, payloadBytes) {
+    const cmdBytes = words * 4
+    const slot = host.acquireBuffers(cmdBytes, payloadBytes)
+    const buf = e.memory.buffer
+    if (words > 0) {
+      new Uint32Array(slot.cmdsBuf, 0, words).set(new Uint32Array(buf, cmdPtr, words))
+    }
+    if (payloadBytes > 0) {
+      new Uint8Array(slot.payBuf, 0, payloadBytes).set(new Uint8Array(buf, payPtr, payloadBytes))
+    }
+    return slot
+  }
+
+  function replaySessionHeader(handle, headerPtr = headerSlot.ptr, started = null, frameOpts = null) {
+    checkAlive()
+    const { header, words, cmdPtr, payPtr } = readStreamForWorker(handle, headerPtr, started)
+    if (!words && started) return started
+    if (started) {
+      const slot = packStreamBuffers(cmdPtr, words, payPtr, header.payloadBytes)
+      const p = host.rpc({
+        type: 'prewarm',
+        sessionId,
+        cmdsBuf: slot.cmdsBuf,
+        cmdWords: words,
+        payBuf: slot.payBuf,
+        payloadBytes: header.payloadBytes,
+      }, [slot.cmdsBuf, slot.payBuf]).then((res) => {
+        if (res?.stats) cachedStats = res.stats
+        return res
+      })
+      started.push(p)
+      return started
+    }
+
+    const isDraw = Boolean(frameOpts?.isDraw)
+    const timingPlan = frameOpts?.timingFrame && hasTimestamps
+      ? buildTimingPlan(frameOpts, cmdPtr, words, payPtr, header.payloadBytes)
+      : null
+
+    if (header.readbackCount > 0 && words > 0) {
+      const cmdsView = new Uint32Array(e.memory.buffer, cmdPtr, words)
+      for (const reqId of extractReadbackReqIds(cmdsView, words)) {
+        pendingReadbackMeta.push({ reqId, token: ++nextReadbackToken })
+      }
+    }
+
+    // Backpressure runs AFTER Wasm prepare (`callFn`) so the previous frame's
+    // GPU submit overlaps completely with this frame's CPU prepare.
+    try {
+      waitBackpressure(isDraw)
+      checkAlive()
+
+      const slot = packStreamBuffers(cmdPtr, words, payPtr, header.payloadBytes)
+      const seq = ++sentSeq
+      const drawSeq = isDraw ? ++sentDrawSeq : 0
+      const doneDraws = sync ? Atomics.load(sync, GPU_SYNC_SUBMITTED_DRAW) : completedDrawSeq
+      const doneTotal = sync ? Atomics.load(sync, GPU_SYNC_SUBMITTED_SEQ) : completedSeq
+      const curDraws = Math.max(0, sentDrawSeq - doneDraws)
+      const curTotal = Math.max(0, sentSeq - doneTotal)
+      if (curDraws > maxInFlightDraws) maxInFlightDraws = curDraws
+      if (curTotal > maxInFlightTotal) maxInFlightTotal = curTotal
+
+      host.post({
+        type: 'frame',
+        sessionId,
+        seq,
+        drawSeq,
+        isDraw,
+        cmdsBuf: slot.cmdsBuf,
+        cmdWords: words,
+        payBuf: slot.payBuf,
+        payloadBytes: header.payloadBytes,
+        timingPlan,
+        capturePresented: frameOpts?.capturePresented ?? null,
+      }, [slot.cmdsBuf, slot.payBuf])
+    } catch (err) {
+      if (timingPlan) {
+        if (timingPlan.used > 0) tsBusyMask &= ~(1 << timingPlan.slotIndex)
+        e.pe_gpu_query_abort(meter)
+      }
+      throw err
+    }
+
+    return {
+      ok: true,
+      header,
+      replay: {
+        decoded: header.cmdCount,
+        readbacks: pendingReadbackMeta.length,
+        errorScopes: header.errorScopeCount,
+      },
+      seenOpcodes: cachedStats.seenOpcodes.length,
+    }
+  }
+
+  function executeSessionFrame(handle, callFn, frameOpts = null) {
+    checkAlive()
+    const ok = guardWasmCall(() => callFn(handle, headerSlot.ptr, HEADER_WORDS) >>> 0)
+    if (!ok) {
+      const msg = typeof e.pe_gpu_last_error === 'function'
+        ? readSessionError(e, 'pe_gpu_last_error', handle, 'Wasm GPU frame call returned failure')
+        : 'Wasm GPU frame call returned failure'
+      throw new Error(msg)
+    }
+    const res = replaySessionHeader(handle, headerSlot.ptr, null, frameOpts)
+    if (frameOpts?.scene) {
+      res.live = !!e.pe_gpu_draw_state(handle, frameOpts.timingFrame ? meter : 0n)
+    }
+    return res
+  }
+
+  function scanAndPrewarmSessionHeader(handle, customHeaderPtr = headerSlot.ptr) {
+    return closed ? [] : replaySessionHeader(handle, customHeaderPtr, [])
+  }
+
+  function takeReadbackById(reqId) {
+    let found = null
+    const dropped = []
+    const keep = []
+    while (pendingReadbackMeta.length > 0) {
+      const req = pendingReadbackMeta.shift()
+      if (req.reqId === reqId) {
+        if (found) dropped.push(found.token)
+        found = req
+      } else {
+        keep.push(req)
+      }
+    }
+    for (const req of keep) pendingReadbackMeta.push(req)
+    if (dropped.length && !closed && !lostError) {
+      try { host.post({ type: 'dropReadbacks', sessionId, tokens: dropped }) } catch {}
+    }
+    return found
+  }
+
+  async function mapReadback(req) {
+    if (!req) return null
+    checkAlive()
+    return host.rpc({ type: 'mapReadback', sessionId, token: req.token })
+  }
+
+  async function flushReadbacks() {
+    if (!pendingReadbackMeta.length) return []
+    checkAlive()
+    const tokens = pendingReadbackMeta.splice(0).map(r => r.token)
+    return host.rpc({ type: 'flushReadbacks', sessionId, tokens })
+  }
+
+  function pumpPainterReadbacks(onResult, first = Infinity, live = false) {
+    if (closed || lostError || pendingReadbackMeta.length === 0) return
+    let keep = 0
+    const dropTokens = []
+    const mapTokens = []
+    for (let i = 0; i < pendingReadbackMeta.length; ++i) {
+      const req = pendingReadbackMeta[i]
+      const route = e.pe_gpu_readback_route(req.reqId, i >= first, live)
+      if (route === 2) {
+        dropTokens.push(req.token)
+        continue
+      }
+      if (route === 1) {
+        pendingReadbackMeta[keep++] = req
+        continue
+      }
+      mapTokens.push(req.token)
+      let resolve
+      const promise = new Promise((r) => { resolve = r })
+      inFlightPainterReadbacks.set(req.token, { reqId: req.reqId, onResult, resolve, promise })
+    }
+    pendingReadbackMeta.length = keep
+    if (dropTokens.length || mapTokens.length) {
+      host.post({ type: 'pumpReadbacks', sessionId, dropTokens, mapTokens })
+    }
+  }
+
+  async function waitPainterReadbacks() {
+    if (inFlightPainterReadbacks.size > 0) {
+      await Promise.all([...inFlightPainterReadbacks.values()].map(x => x.promise))
+    }
+  }
+
+  function drainTimings(read, Type) {
+    const count = read(meter, 0, 0) >>> 0
+    if (!count) return new Type(0)
+    const out = allocBytes(e, count * Type.BYTES_PER_ELEMENT, 16)
+    try {
+      const written = read(meter, out.ptr, count) >>> 0
+      return new Type(e.memory.buffer, out.ptr, written).slice()
+    } finally {
+      freeBytes(e, out.ptr, out.cap)
+    }
+  }
+
+  function close() {
+    if (closed) return
+    closed = true
+    host.rejectSessionRpcs(sessionId, new Error('GPU driver is closed'))
+    host.unregisterSession(sessionId)
+    rejectInFlightReadbacks()
+    wakeReadyWaiters()
+    try { host.post({ type: 'close', sessionId }) } catch {}
+    e.pe_gpu_timing_close(meter)
+    freeBytes(e, headerSlot.ptr, headerSlot.cap)
+    freeBytes(e, planScratch.ptr, planScratch.cap)
+    freeBytes(e, keyScratch.ptr, keyScratch.cap)
+    freeBytes(e, cmdScratch.ptr, cmdScratch.cap)
+    freeBytes(e, payScratch.ptr, payScratch.cap)
+    pendingReadbackMeta.length = 0
+  }
+
+  return {
+    isWorkerThread: true,
+    headerPtr: () => headerSlot.ptr,
+    replaySessionHeader,
+    scanAndPrewarmSessionHeader,
+    collectSurface(handle, prepare, compile) {
+      checkAlive()
+      const ok = guardWasmCall(() => prepare(handle, headerSlot.ptr, HEADER_WORDS) >>> 0)
+      if (!ok) throw new Error(readSessionError(e, 'pe_gpu_last_error', handle, 'collectSurface failed'))
+      const { header, words, cmdPtr, payPtr } = readStreamForWorker(handle, headerSlot.ptr, null)
+      const slot = packStreamBuffers(cmdPtr, words, payPtr, header.payloadBytes)
+      const surfaceToken = nextSurfaceToken++
+      const promise = host.rpc({
+        type: 'collectSurface',
+        sessionId,
+        surfaceToken,
+        compile: Boolean(compile),
+        cmdsBuf: slot.cmdsBuf,
+        cmdWords: words,
+        payBuf: slot.payBuf,
+        payloadBytes: header.payloadBytes,
+      }, [slot.cmdsBuf, slot.payBuf]).then((res) => {
+        if (res?.stats) cachedStats = res.stats
+        return res
+      }, () => null)
+      return { surfaceToken, promise }
+    },
+    admitSurface(commands) {
+      if (!commands?.surfaceToken) return
+      checkAlive()
+      host.post({ type: 'admitSurface', sessionId, surfaceToken: commands.surfaceToken })
+    },
+    executeSessionFrame,
+    resizeCanvas(w, h) {
+      if (!closed && !lostError) host.post({ type: 'resizeCanvas', sessionId, width: w, height: h })
+    },
+    clearPresentedCapture() {
+      if (!closed && !lostError) host.post({ type: 'clearPresented', sessionId })
+    },
+    async readPresentedPixels() {
+      checkAlive()
+      return host.rpc({ type: 'readPresented', sessionId })
+    },
+    supportsAsyncPipelines: () => Boolean(openInfo.asyncRender || openInfo.asyncCompute),
+    copyPresentedBitmap() {
+      if (closed || lostError) return Promise.reject(lostError ?? new Error('GPU driver is closed'))
+      return host.rpc({ type: 'copyBitmap', sessionId })
+    },
+    waitSubmitReady() {
+      if (closed || lostError || canBlockingWait) return null
+      if (sentDrawSeq - completedDrawSeq < 1) return null
+      return new Promise((resolve) => { readyWaiters.push(resolve) })
+    },
+    async flushSubmit() {
+      checkAlive()
+      const res = await host.rpc({ type: 'sync', sessionId })
+      if (res?.stats) cachedStats = res.stats
+      return res
+    },
+    poolStats: () => ({
+      allocations: host.poolMetrics.allocations,
+      reuses: host.poolMetrics.reuses,
+      maxInFlightDraws,
+      maxInFlightTotal,
+      currentInFlightDraws: Math.max(0, sentDrawSeq - (sync ? Atomics.load(sync, GPU_SYNC_SUBMITTED_DRAW) : completedDrawSeq)),
+      framesSubmitted: sentSeq,
+      drawsSubmitted: sentDrawSeq,
+      framesCompleted: sync ? Atomics.load(sync, GPU_SYNC_SUBMITTED_SEQ) : completedSeq,
+      drawsCompleted: sync ? Atomics.load(sync, GPU_SYNC_SUBMITTED_DRAW) : completedDrawSeq,
+      blockingBackpressure: canBlockingWait,
+    }),
+    hasTimestamps: () => hasTimestamps,
+    drainGpuTimings: () => drainTimings(e.pe_gpu_timing_rows, Float32Array),
+    drainGpuSpans: () => drainTimings(e.pe_gpu_timing_spans, Float64Array),
+    latestPresentTiming: () => safeJsonParse(readStringExport('pe_gpu_timing_present', [meter]), null),
+    applyGpuTimings(report) {
+      applyGpuTimings(report, JSON.parse(readStringExport('pe_gpu_timing_report', [meter])))
+    },
+    resetGpuTimings: (tracesOnly = false) => {
+      if (!tracesOnly) timingGeneration++
+      traceGeneration++
+      if (!closed && !lostError) {
+        host.post({ type: 'resetTimings', sessionId, tracesOnly, timingGeneration, traceGeneration })
+      }
+      e.pe_gpu_timing_reset(meter, tracesOnly)
+    },
+    cacheStats: () => ({ ...cachedStats.cacheStats }),
+    async flushAsyncPipelines() {
+      checkAlive()
+      const res = await host.rpc({ type: 'flushAsyncPipelines', sessionId })
+      if (res?.stats) cachedStats = res.stats
+      return []
+    },
+    flushReadbacks,
+    flushReadbackById: (reqId) => mapReadback(takeReadbackById(reqId)),
+    takeReadbackById,
+    mapReadback,
+    pendingReadbackCount: () => pendingReadbackMeta.length,
+    pumpPainterReadbacks,
+    waitPainterReadbacks,
+    getResource: () => undefined,
+    async flushErrorScopes() {
+      checkAlive()
+      return host.rpc({ type: 'flushErrorScopes', sessionId })
+    },
+    pipelineProgress: () => ({ waiting: cachedStats.waitingPipelines }),
+    getSeenOpcodes: () => [...cachedStats.seenOpcodes],
+    resourceCount: () => cachedStats.resourceCount,
     close,
   }
 }
@@ -2375,59 +4098,145 @@ export class Renderer {
 
     const { exports: e } = requireWasm()
     if (attachedGame?._exports) currentRenderer(attachedGame._exports)
+
+    const existingHost = canvas && typeof canvas === 'object' ? canvasGpuHosts.get(canvas) : null
+    const wantSubmitThread = options.device == null && options.submitThread !== false && (
+      Boolean(existingHost) ||
+      (options.submitThread === true && (
+        Boolean(options.submitWorker) ||
+        (typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined' && canvas instanceof OffscreenCanvas)
+      ))
+    )
+
     let adapter = null
-    const context = canvas && typeof canvas.getContext === 'function' ? canvas.getContext('webgpu') : options.context
-    const preferredFormat = options.preferredFormat ?? globalThis.navigator?.gpu?.getPreferredCanvasFormat?.()
+    let context = null
     let device = options.device
-    if (device == null) {
-      if (!globalThis.navigator?.gpu) throw new Error('WebGPU is unavailable in this browser.')
-      adapter = await globalThis.navigator.gpu.requestAdapter()
-      currentRenderer(e)
-      if (!adapter) throw new Error('No WebGPU adapter available.')
-      const request = gpuDevicePlan(adapter, options, compact, preferredFormat, context, scenery?.pages)
-      device = await adapter.requestDevice(request.descriptor)
+    let plan
+    let surface
+    let driver
+    let hasSurface
+
+    if (wantSubmitThread) {
+      let host = existingHost
+      if (!host) {
+        if (options.submitWorker) {
+          host = attachGpuSubmitWorker(canvas, options.submitWorker, {
+            skipBootstrap: options.submitWorkerBootstrapped === true,
+            useSharedSync: options.useSharedSync,
+          })
+        } else {
+          const workerUrl = options.submitWorkerUrl ?? new URL('./runtime.mjs?gpu', import.meta.url)
+          const worker = new Worker(workerUrl, { type: 'module', name: 'PsychoEngine gpu submit' })
+          host = attachGpuSubmitWorker(canvas, worker, { useSharedSync: options.useSharedSync })
+        }
+      }
+      const sessionId = host.allocSessionId()
+      const adapterRes = await host.rpc({
+        type: 'openAdapter',
+        sessionId,
+        preferredFormatHint: options.preferredFormat,
+      })
       try { currentRenderer(e) } catch (error) {
-        device.destroy?.()
+        try { host.post({ type: 'close', sessionId }) } catch {}
         throw error
       }
-    }
-    // The opened device can expose a subset of the adapter's capabilities.
-    const plan = gpuDevicePlan(device, options, compact, preferredFormat, context)
-    let surface
-    let failure
-    if (mode !== 'planar' && attachedGame?._handle && typeof e.pe_gpu_open_scene === 'function') {
-      ;[width, height, rw, rh] = gpuLayout(e, 'pe_display_targets',
-        [width, height, resolveWidth ?? 0, resolveHeight ?? 0, plan.maxTextureDimension2D], 4)
-    }
-    sizePresentationCanvas(context?.canvas ?? canvas, width, height)
-    for (const candidate of plan.surfaces) {
-      try {
-        context?.configure?.({ device, ...candidate.descriptor })
-        surface = candidate
-        break
-      } catch (error) {
-        failure = error
+      const adapterObj = hydrateGpuCaps(adapterRes.adapterCaps)
+      const ctxShim = adapterRes.configurable ? { configure() {} } : null
+      const preferredFormat = options.preferredFormat ?? adapterRes.preferredFormat
+      const request = gpuDevicePlan(adapterObj, options, compact, preferredFormat, ctxShim, scenery?.pages)
+      const deviceRes = await host.rpc({
+        type: 'openDevice',
+        sessionId,
+        descriptor: request.descriptor,
+      })
+      try { currentRenderer(e) } catch (error) {
+        try { host.post({ type: 'close', sessionId }) } catch {}
+        throw error
       }
-    }
-    if (!surface) {
-      if (adapter) device.destroy?.()
-      throw failure ?? Error('No WebGPU surface available.')
+      const deviceObj = hydrateGpuCaps(deviceRes.deviceCaps)
+      plan = gpuDevicePlan(deviceObj, options, compact, preferredFormat, ctxShim)
+      if (mode !== 'planar' && attachedGame?._handle && typeof e.pe_gpu_open_scene === 'function') {
+        ;[width, height, rw, rh] = gpuLayout(e, 'pe_display_targets',
+          [width, height, resolveWidth ?? 0, resolveHeight ?? 0, plan.maxTextureDimension2D], 4)
+      }
+      const hasTs = Boolean(deviceObj.features.has('timestamp-query'))
+      const queryLayout = gpuLayout(e, 'pe_gpu_query_layout', [hasTs], 6)
+      const cfgRes = await host.rpc({
+        type: 'configureSurface',
+        sessionId,
+        width,
+        height,
+        surfaces: plan.surfaces,
+        useAsyncPipelines: Boolean(options.useAsyncPipelines),
+        queryLayout: Array.from(queryLayout),
+      })
+      try { currentRenderer(e) } catch (error) {
+        try { host.post({ type: 'close', sessionId }) } catch {}
+        throw error
+      }
+      adapter = adapterObj
+      device = deviceObj
+      surface = cfgRes.surface
+      hasSurface = Boolean(adapterRes.hasSurface)
+      driver = createGpuWorkerDriver(host, sessionId, {
+        hasTimestamps: cfgRes.hasTimestamps,
+        availableQuerySlots: cfgRes.availableQuerySlots,
+        queryLayout,
+        asyncRender: Boolean(deviceRes.deviceCaps?.asyncRender),
+        asyncCompute: Boolean(deviceRes.deviceCaps?.asyncCompute),
+      })
+    } else {
+      context = canvas && typeof canvas.getContext === 'function' ? canvas.getContext('webgpu') : options.context
+      const preferredFormat = options.preferredFormat ?? globalThis.navigator?.gpu?.getPreferredCanvasFormat?.()
+      if (device == null) {
+        if (!globalThis.navigator?.gpu) throw new Error('WebGPU is unavailable in this browser.')
+        adapter = await globalThis.navigator.gpu.requestAdapter()
+        currentRenderer(e)
+        if (!adapter) throw new Error('No WebGPU adapter available.')
+        const request = gpuDevicePlan(adapter, options, compact, preferredFormat, context, scenery?.pages)
+        device = await adapter.requestDevice(request.descriptor)
+        try { currentRenderer(e) } catch (error) {
+          device.destroy?.()
+          throw error
+        }
+      }
+      // The opened device can expose a subset of the adapter's capabilities.
+      plan = gpuDevicePlan(device, options, compact, preferredFormat, context)
+      let failure
+      if (mode !== 'planar' && attachedGame?._handle && typeof e.pe_gpu_open_scene === 'function') {
+        ;[width, height, rw, rh] = gpuLayout(e, 'pe_display_targets',
+          [width, height, resolveWidth ?? 0, resolveHeight ?? 0, plan.maxTextureDimension2D], 4)
+      }
+      sizePresentationCanvas(context?.canvas ?? canvas, width, height)
+      for (const candidate of plan.surfaces) {
+        try {
+          context?.configure?.({ device, ...candidate.descriptor })
+          surface = candidate
+          break
+        } catch (error) {
+          failure = error
+        }
+      }
+      if (!surface) {
+        if (adapter) device.destroy?.()
+        throw failure ?? Error('No WebGPU surface available.')
+      }
+      driver = createGpuDriver(device, {
+        context,
+        preferredFormat: surface.descriptor.format,
+        getSwapchainView: options.getSwapchainView,
+        useAsyncPipelines: Boolean(options.useAsyncPipelines),
+      })
+      hasSurface = Boolean(context || options.getSwapchainView)
     }
     const { descriptor: { format: surfaceFormat }, copySrc, extendedSurface } = surface
-
-    const driver = createGpuDriver(device, {
-      context,
-      preferredFormat: surfaceFormat,
-      getSwapchainView: options.getSwapchainView,
-      useAsyncPipelines: Boolean(options.useAsyncPipelines),
-    })
-
-    const hasSurface = Boolean(context || options.getSwapchainView)
     const { blockFormat } = plan
     const deviceReport = describeWebGpuDevice(adapter, device, hasSurface, blockFormat)
     const bindingLimit = BigInt(plan.bindingLimit)
     const openPayload = {
       ...options,
+      submitWorker: undefined,
+      submitWorkerUrl: undefined,
       shaderF16: deviceReport.f16Enabled,
       tier: plan.tier,
       scale,
@@ -2600,39 +4409,24 @@ export class Renderer {
     const t0 = typeof performance !== 'undefined' ? performance.now() : 0
     const rbMark = this._driver.pendingReadbackCount()
     const nextFrame = this._frameNumber + 1
+    let capturePresented = null
+    if (this._presentedArmed) {
+      const w = Math.max(1, (this._info.width) >>> 0)
+      const h = Math.max(1, (this._info.height) >>> 0)
+      const fmt = this._info.surfaceFormat || this._info.preferredFormat || 'bgra8unorm'
+      const limit = BigInt(this._device?.limits?.maxBufferSize ?? this._info.deviceReport?.limits?.maxBufferSize ?? 0xffffffff)
+      const [mode, pitch, size, usage, elements] = withU8(e, fmt, (p, n) =>
+        gpuLayout(e, 'pe_gpu_capture_layout', [w, h, p, n, limit], 5))
+      capturePresented = { width: w, height: h, pitch, size, usage, mode, elements }
+      this._presentedArmed = false
+    }
     const frameOpts = {
+      isDraw: true,
       timingFrame: this._filmShadows ? 0 : nextFrame,
       scene: !!gameHandle,
       spans: this._instrumented,
       custom: this._game?._worldGame ? this._game._worldGame()?.gpu?.passes : this._game?._world?.game?.gpu?.passes,
-      onAfterFrame: this._presentedArmed ? (tex) => {
-        if (!tex) return
-        this._presentedArmed = false
-        if (this._presentedCopy?.buffer) {
-          try { this._presentedCopy.buffer.destroy() } catch {}
-          this._presentedCopy = null
-        }
-        const w = Math.max(1, (tex.width ?? this._info.width) >>> 0)
-        const h = Math.max(1, (tex.height ?? this._info.height) >>> 0)
-        const fmt = this._info.surfaceFormat || this._info.preferredFormat || 'bgra8unorm'
-        const limit = BigInt(this._device.limits?.maxBufferSize ?? 0xffffffff)
-        const [mode, pitch, size, usage, elements] = withU8(e, fmt, (p,n) =>
-          gpuLayout(e, 'pe_gpu_capture_layout', [w, h, p, n, limit], 5))
-        const buffer = this._device.createBuffer({ label: 'presented readback', size, usage })
-        try {
-          const enc = this._device.createCommandEncoder()
-          enc.copyTextureToBuffer(
-            { texture: tex, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
-            { buffer, offset: 0, bytesPerRow: pitch, rowsPerImage: h },
-            { width: w, height: h, depthOrArrayLayers: 1 },
-          )
-          this._device.queue.submit([enc.finish()])
-          this._presentedCopy = { buffer, width: w, height: h, pitch, size, mode, elements }
-        } catch (error) {
-          buffer.destroy()
-          throw error
-        }
-      } : null,
+      capturePresented,
     }
     let res
     if (this._info.mode === 'planar') {
@@ -2690,7 +4484,7 @@ export class Renderer {
 
   drawAll36Demo() {
     const { exports: e } = requireWasm()
-    const res = this._driver.executeSessionFrame(this._handle, (h, ptr, words) => e.pe_gpu_frame_all36(h, ptr, words))
+    const res = this._driver.executeSessionFrame(this._handle, (h, ptr, words) => e.pe_gpu_frame_all36(h, ptr, words), { isDraw: true })
     this._frameNumber++
     this._lastHeader = res.header
     return res
@@ -2706,7 +4500,7 @@ export class Renderer {
       ;[w, h, rw, rh] = gpuLayout(e, 'pe_display_targets',
         [w, h, resolveWidth ?? 0, resolveHeight ?? 0, this._info.maxTextureDimension2D], 4)
     }
-    sizePresentationCanvas(this._info.context?.canvas, w, h)
+    this._driver.resizeCanvas(w, h)
     this._info.width = w
     this._info.height = h
     if (Number.isFinite(scale)) this._info.scale = scale
@@ -2830,40 +4624,28 @@ export class Renderer {
     if (!this._info.copySrc) {
       throw new Error('this surface cannot be read back')
     }
-    if (this._presentedCopy?.buffer) {
-      try { this._presentedCopy.buffer.destroy() } catch {}
-      this._presentedCopy = null
-    }
+    this._driver.clearPresentedCapture()
     this._presentedArmed = true
   }
 
   async presentedPixels() {
     return this._enqueueReadback(async () => {
-      const copy = this._presentedCopy
-      this._presentedCopy = null
-      if (!copy || !copy.buffer) {
+      const copy = await this._driver.readPresentedPixels()
+      if (!copy || !copy.bytes) {
         throw new Error('no frame was presented since capturePresented')
       }
-      const readMode = globalThis.GPUMapMode?.READ ?? 1
-      try {
-        await copy.buffer.mapAsync(readMode, 0, copy.size)
-        const bytes = new Uint8Array(copy.buffer.getMappedRange(0, copy.size)).slice()
-        copy.buffer.unmap()
-        const e = requireWasm().exports
-        return withU8(e, bytes, (p,n) => {
-          const slot = allocBytes(e, copy.elements * 4, 16)
-          try {
-            if (!e.pe_gpu_capture_rgb(copy.width, copy.height, copy.mode, copy.pitch, p, n, slot.ptr, copy.elements)) {
-              throw Error('invalid presented readback')
-            }
-            return new Float32Array(e.memory.buffer, slot.ptr, copy.elements).slice()
-          } finally {
-            freeBytes(e, slot.ptr, slot.cap)
+      const e = requireWasm().exports
+      return withU8(e, copy.bytes, (p, n) => {
+        const slot = allocBytes(e, copy.elements * 4, 16)
+        try {
+          if (!e.pe_gpu_capture_rgb(copy.width, copy.height, copy.mode, copy.pitch, p, n, slot.ptr, copy.elements)) {
+            throw Error('invalid presented readback')
           }
-        })
-      } finally {
-        try { copy.buffer.destroy() } catch {}
-      }
+          return new Float32Array(e.memory.buffer, slot.ptr, copy.elements).slice()
+        } finally {
+          freeBytes(e, slot.ptr, slot.cap)
+        }
+      })
     })
   }
 
@@ -2937,7 +4719,7 @@ export class Renderer {
 
   filmStart(shadows) {
     if (this._filmShadows || this._frameNumber || this._info.compact) throw new Error('use a fresh standard renderer for film')
-    const limit = this._device.limits.maxTextureDimension2D
+    const limit = this._device?.limits?.maxTextureDimension2D ?? this._info.maxTextureDimension2D
     if (!Number.isInteger(shadows) || shadows < 512 || shadows > limit || (shadows & (shadows - 1))) {
       throw new Error('unsupported film resolution or shadow size')
     }
@@ -3084,7 +4866,8 @@ export class Renderer {
     const [first, end] = gpuLayout(e, 'pe_gpu_upload_window', [true, data.byteLength, offset], 2)
     const chunk = data.subarray(first, end)
     const next = withU8(e, chunk, (ptr, len) => Number(guardWasmCall(() => e.pe_gpu_background_slice(
-      this._handle, ptr, len, data.byteLength, offset, this._device.limits.maxTextureDimension2D,
+      this._handle, ptr, len, data.byteLength, offset,
+      this._device?.limits?.maxTextureDimension2D ?? this._info.maxTextureDimension2D,
       this._driver.headerPtr(), HEADER_WORDS,
     ))))
     if (next < 0) throw new Error(readSessionError(e, 'pe_gpu_last_error', this._handle, 'Background upload failed'))
@@ -3911,14 +5694,16 @@ export class Renderer {
 
   _prewarmLevelPipelines(game, id, manifestText, baseBytes = null, coarseBytes = null, skyBytes = null) {
     const e = activeWasm?.exports
+    const canAsync = this._driver?.supportsAsyncPipelines?.() ?? Boolean(
+      this._device && (typeof this._device.createRenderPipelineAsync === 'function' ||
+        typeof this._device.createComputePipelineAsync === 'function')
+    )
     if (
       !this._scenePainter ||
       !this._handle ||
       !e ||
       typeof e.pe_gpu_open_scene !== 'function' ||
-      !this._device ||
-      (typeof this._device.createRenderPipelineAsync !== 'function' &&
-        typeof this._device.createComputePipelineAsync !== 'function')
+      !canAsync
     ) {
       return []
     }
@@ -4035,6 +5820,7 @@ export class Renderer {
   }
   createPipeline(kind) {
     this._prepareSurface(kind, true)
+    return this._stagedSurface?.commands?.promise
   }
   admitPipeline(kind) {
     // On browsers without asynchronous pipelines compileLater admits just
@@ -4189,6 +5975,11 @@ export class Renderer {
   flushReadbacks() { return this._driver.flushReadbacks() }
   flushErrorScopes() { return this._driver.flushErrorScopes() }
   getSeenOpcodes() { return this._driver.getSeenOpcodes() }
+  get usesSubmitThread() { return Boolean(this._driver?.isWorkerThread) }
+  copyPresentedBitmap() { return this._driver?.copyPresentedBitmap?.() ?? null }
+  waitSubmitReady() { return this._driver?.waitSubmitReady?.() ?? null }
+  flushSubmit() { return this._driver?.flushSubmit?.() ?? Promise.resolve() }
+  submitPoolStats() { return this._driver?.poolStats?.() ?? null }
 
   free() {
     const handle = this._sessionHandle

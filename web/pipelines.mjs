@@ -48,8 +48,9 @@ export async function compileLater(renderer,current,turn=step=>step()){
     if(kind===undefined)return false
     // Without asynchronous pipelines the next frame waits for this one.
     if(!batch){renderer.admitPipeline(kind);return false}
-    try{batch.collect();renderer.createPipeline(kind)}finally{batch.finish()}
-    compiled=batch.compile()
+    let asyncWork
+    try{batch.collect();asyncWork=renderer.createPipeline(kind)}finally{batch.finish()}
+    compiled=asyncWork?Promise.all([batch.compile(),asyncWork]):batch.compile()
     return true
   }
   while(await turn(step))await compiled

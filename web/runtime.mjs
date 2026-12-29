@@ -50,6 +50,10 @@ function headset(data){
   return null
 }
 function copyEyes(){
+  if(renderer?.usesSubmitThread){
+    const bmp=renderer.copyPresentedBitmap?.()
+    if(bmp)return bmp
+  }
   stereoCopy??=new OffscreenCanvas(output.width,output.height)
   if(stereoCopy.width!==output.width||stereoCopy.height!==output.height){stereoCopy.width=output.width;stereoCopy.height=output.height}
   stereoCopy.getContext('2d',{alpha:false}).drawImage(output,0,0)
@@ -736,6 +740,7 @@ async function start(data) {
     antiAliasing=grid.antiAliasing??antiAliasing
   }
   startTicks(bindings,module,wasm.memory)
+  startGpuWorker(bindings)
   // The original single-seat interface needs its first display size before
   // the page can receive the worker's compiled module. Use the same rules.
   if(data.arcade){
@@ -1245,6 +1250,10 @@ async function render(data) {
   // Keep HUD and listener records with the same presentation. Posting a
   // separate state message here exposes the new state during the previous draw.
   const pictureState=batch?sampleState(false,cameraArm?.resolved):undefined
+  if(renderer.waitSubmitReady){
+    const submitWait=renderer.waitSubmitReady()
+    if(submitWait)await submitWait
+  }
   const submittedFrame=renderer.draw(g,JSON.stringify(opts),batch?ticks:null,frameClock)
   // The game has returned to the owner. A drawn picture can predate the
   // completed batch, and a skipped surface can follow synchronous steps.
@@ -1266,7 +1275,7 @@ async function render(data) {
   // The page copies the eyes into the headset layer. Chromium 147 crashes
   // uploading a WebGPU canvas bitmap to WebGL, so the eyes pass through a 2D
   // canvas. The page's own canvas keeps the frame as a mirror.
-  const image=stereo?copyEyes():null
+  const image=stereo?await copyEyes():null
   if(cellFeed){
     cellFeed.tick(renderer,g)
     if(cellFeed.frame%240===1)send('level',{phase:'cells',...cellFeed.report()})
@@ -1493,11 +1502,43 @@ async function openPageStore(){
   const {openKept}=await import('./keep.mjs')
   return openKept(true,import.meta.url)
 }
-let readerURL=null,readWorker=false
+let readerURL=null,readWorker=false,gpuWorkerMode=false
 try{
   readerURL=new URL('./runtime.mjs?geometry-reads',import.meta.url)
-  readWorker=new URL(import.meta.url).search===readerURL.search
+  const search=new URL(import.meta.url).search
+  readWorker=search===readerURL.search
+  gpuWorkerMode=search==='?gpu'
 }catch{}
+let gpuWorker=null,gpuHost=null
+const gpuInbox=[]
+function startGpuWorker(bindings){
+  if(gpuWorker||typeof Worker==='undefined'||typeof OffscreenCanvas==='undefined'||
+     !(output instanceof OffscreenCanvas)||rendererOptions?.submitThread===false||
+     typeof bindings.attachGpuSubmitWorker!=='function')return
+  let worker
+  try{
+    worker=new Worker(new URL('./runtime.mjs?gpu',import.meta.url),{type:'module',name:'PsychoEngine gpu submit'})
+    bindings.attachGpuSubmitWorker(output,worker,{
+      onAdapterSeen(){adapterSeen=true},
+      onDeviceOpened(lost){
+        adapterSeen=true
+        graphics={device:{lost},lost:null,since:0,failed:false}
+      },
+      onDeviceLost(reason){
+        if(graphics&&!graphics.lost){graphics.lost=reason;graphics.since=now()}
+      },
+    })
+    gpuWorker=worker
+  }catch{
+    worker?.terminate()
+  }
+}
+async function runGpuWorker(boot){
+  const bindings=await import('./player.js')
+  gpuHost=bindings.createGpuSubmitWorkerHost(self,{canvas:boot.canvas,syncSab:boot.syncSab})
+  const queued=gpuInbox.splice(0)
+  for(const msg of queued)gpuHost.handleMessage(msg)
+}
 let ticks,tickRuntime,tickWorker,pageWorker,discardWorker
 let ticksRetired=false
 let queuedThrough=0
@@ -1577,6 +1618,17 @@ async function runTicks({module,memory,op,thread}){
 self.onmessage=e=>{
   if(readWorker){
     fetchPages(e.data).catch(e=>{setTimeout(()=>{throw e},0)})
+    return
+  }
+  if(gpuWorkerMode||e.data?.op==='gpu-worker'){
+    if(e.data?.op==='gpu-worker'){
+      gpuWorkerMode=true
+      runGpuWorker(e.data).catch(reason=>{setTimeout(()=>{throw reason})})
+    }else if(gpuHost){
+      gpuHost.handleMessage(e.data)
+    }else{
+      gpuInbox.push(e.data)
+    }
     return
   }
   if(e.data.op==='tick-worker'||e.data.op==='page-worker'||e.data.op==='prepare-worker'||e.data.op==='discard-worker'){
