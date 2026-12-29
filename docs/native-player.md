@@ -438,6 +438,8 @@ psychoengine-player [content] [options]
   --audio MODE         device (default) or null.
   --audio-dump FILE    No device. Write the mix as a WAV when the player exits.
   --live-stdin         Read JSON commands on stdin during interactive play.
+  --dev-game FILE      Development manifest (`link.json`, same as `PE_DEV_GAME`)
+                       for dynamic multi-package Venom game & menu hot-reload.
   --script FILE        Play scripted input, captures and inspections, then exit.
   --route FILE         No window. Play a recorded route and write --report.
   --report FILE        Where --route writes its JSON report.
@@ -479,6 +481,24 @@ The player checks requests between frames after loading. It can swap spatial mat
 
 - Each request can use up to 16 KiB including the newline. Use only the fields shown above. A malformed or oversized line gets one error reply and the next line is read normally.
 - Only one request runs at a time. A separate thread waits for input and writes replies, though loading and applying a build can delay a frame. Closing the pipe leaves the game playable.
+
+### Multi-package Venom games (`PE_DEV_GAME` vs `PE_LINK_GAME`)
+
+Multi-package pure-Venom games (separate pure-Venom gameplay packages with private non-JSON `State`, optional `"level": true` immutable `Level` data, and optional compiled `venom:<pkg>` menus) use the **exact same `link.json` manifest and project files** across two workflows:
+
+| Workflow | Activation | Player binary | Hot-reload |
+| --- | --- | --- | --- |
+| **Development** | `PE_DEV_GAME=/path/to/link.json` or `--dev-game /path/to/link.json` | Stock unlinked `psychoengine-player` (zero player rebuilds) | Automatic live hot-reload of game & menu `.blood` edits into BLAKE3-cached incremental `cdylib`s; replays recorded inputs `0..tick` atomically on game reload and preserves UI state on menu reload |
+| **Production** | `PE_LINK_GAME=/path/to/link.json` when running `scripts/native.sh` / `scripts/wasm.sh` | Statically linked desktop & Wasm32 players (peak LTO performance) | Disabled (`restart_required`); rebuild player and regenerate `// @linked` binding |
+
+```sh
+# Development iteration on the stock unlinked desktop player (no player rebuilds):
+PE_DEV_GAME=/abs/path/to/link.json target/native/psychoengine-player ./my-game
+# Or via explicit CLI flag (also works with --route and --live-stdin):
+target/native/psychoengine-player ./my-game --dev-game /abs/path/to/link.json
+```
+
+**Security & confinement boundary:** Only the developer-controlled `PE_DEV_GAME` environment variable or `--dev-game` CLI flag may name a local manifest; project files (`world.json`, `scripts/*`) can never specify local package paths or load arbitrary libraries. Shipped stamped native exports and statically linked `PE_LINK_GAME` builds always take priority and never consult `PE_DEV_GAME`. Every package referenced by `link.json` is validated as pure Venom (`caps: []`, no `ffi:` or `allow_ffi:`).
 
 ### Moving the window and switching modes
 

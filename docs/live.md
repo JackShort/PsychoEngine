@@ -180,6 +180,15 @@ Live `replaceModels`, `replaceMaterials`, and `replaceScene` swaps prepare GPU b
 - **Swap telemetry:** Every `replaceModels`, `replaceMaterials`, and `replaceScene` JSON reply reports `swapMs`, `pipelinesRebuilt`, `targetsRebuilt`, and `tracedGrown` alongside its existing fields.
 - **Runtime parameters:** A value that was set in `game.play.params` survives an edit of the scene. If the edit removes the parameter, or no longer allows the value, the running game remembers it. The next edit that declares the parameter again sets it at the following tick, unless something else has set it by then. Undoing the edit therefore needs no `params` of its own. A parameter that only scripts may write starts at its default. A trigger that comes back goes on with its count.
 
+## Live `.blood` hot-reload for multi-package Venom games (`PE_DEV_GAME`)
+
+During desktop development on the stock unlinked `psychoengine-player`, set `PE_DEV_GAME=/path/to/link.json` (or pass `--dev-game /path/to/link.json`) to iterate on multi-package pure-Venom gameplay packages (including private non-JSON `State` and `"level": true` immutable `Level` data) and compiled `venom:<pkg>` menus with zero player rebuilds:
+
+- **Automatic `.blood` polling:** The interactive desktop player polls the `PE_DEV_GAME` game-closure and menu-closure SHA-256 digests every 250 ms without requiring any edit to `world.json` or `scripts/<rules>.venom`.
+- **Selective recompilation:** Editing a game `.blood` file recompiles only the BLAKE3-cached game `cdylib` (`compile_dev_game`) and leaves the compiled menu untouched. Editing a menu `.blood` file recompiles only the menu `cdylib` (`compile_dev_menu`), hot-swapping `UiScriptRuntime` while preserving live UI state (`rt.state`) without interrupting simulation ticks.
+- **Atomic replay-based game reload:** Because `PE_DEV_GAME` games are `recording_only` (non-JSON private `State`), a game reload compiles and loads the new `GameLibrary`, stages a fresh run at tick 0 with fresh `Level`, and deterministically replays recorded inputs `0..target_tick` into the new library before committing. If compilation or replay fails, the failed digest is deduplicated and the previous live `GameLibrary`, simulation state, and menu remain completely intact.
+- **Same manifest for shipping:** When ready to ship, build production desktop and web players from the exact same `link.json` with `PE_LINK_GAME=/path/to/link.json` (see [Run a game as a desktop program](native-player.md#multi-package-venom-games-pe_dev_game-vs-pe_link_game)).
+
 ## Reproduce
 
 Use the three-client test with an existing Periastron session, an exported build ID and a new local output folder. It observes a movement through the same instance from CLI, Psychoscript and MCP, captures a frame, detaches, reconnects, checks standalone delivery and closes the test instance. The independent motion fixture exercises timing, an obstructed camera, custom spans and the Perfetto trace.

@@ -255,9 +255,44 @@ priv fn desktop_local_ui(root: str, project: world.Project, home: Option<str>) -
     .Ok(.Some(move b))
 }
 
+/// Loads a developer-supplied `PE_DEV_GAME` / `--dev-game` manifest when present and returns it
+/// if it targets `(p.game.id, p.game.rules)`. Project files can never supply this path.
+priv fn desktop_dev_link_matching(
+    p: world.Project,
+    dev_game: Option<str>,
+) -> Result<Option<pe_script.DevLink>, str> needs { std.sys.Fs } {
+    let .Some(path) = dev_game else { return .Ok(.None) }
+    if path.trim().is_empty() { return .Ok(.None) }
+    let link = pe_script.DevLink.load(path)?
+    if link.game == p.game.id && link.rules == p.game.rules {
+        return .Ok(.Some(move link))
+    }
+    .Ok(.None)
+}
+
+priv fn project_program_sha_with_dev(p: world.Project, dev_link: Option<pe_script.DevLink>) -> str {
+    let base = project_program_sha(p)
+    match dev_link {
+        .Some(link) => pe_codec.sha256_str("${base}:dev-game:${link.game_digest}")
+        .None => base
+    }
+}
+
+priv fn mix_ui_sha_with_dev(base_ui_sha: str, dev_link: Option<pe_script.DevLink>) -> str {
+    match dev_link {
+        .Some(link) if !link.menu_digest.is_empty() =>
+            pe_codec.sha256_str("${base_ui_sha}:dev-menu:${link.menu_digest}")
+        _ => base_ui_sha
+    }
+}
+
 /// Reopening an undo path must recover the bytes the editor recorded.
-priv fn read_live_checkpoint(s: LiveBuildSnapshot, home: Option<str> = .None) -> Result<LoadedLiveTarget,str> needs { std.sys.Fs } {
-    let target = read_live_target(s.path, home)?
+priv fn read_live_checkpoint(
+    s: LiveBuildSnapshot,
+    home: Option<str> = .None,
+    dev_game: Option<str> = .None,
+) -> Result<LoadedLiveTarget,str> needs { std.sys.Fs } {
+    let target = read_live_target(s.path, home, dev_game)?
     let next = target.snap.clone_snap()
     if s.world_sha != next.world_sha || s.scenery_sha != next.scenery_sha
         || s.materials_sha != next.materials_sha || s.models_sha != next.models_sha

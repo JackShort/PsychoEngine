@@ -19,17 +19,82 @@ priv fn desktop_shipped_library(executable: str, stamp: pe_script.NativeGameStam
     .Ok(move file)
 }
 
-priv fn desktop_library(proj: world.Project) -> Result<DesktopProgram,str>
+/// Resolves the developer-controlled `PE_DEV_GAME` manifest path (explicit `--dev-game` flag
+/// takes precedence over `PE_DEV_GAME` env var). Project files can never supply this path.
+priv fn desktop_dev_game_path(explicit: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if explicit is .Some(p) && !p.trim().is_empty() { return .Some(p.clone()) }
+    if std.sys.Env.var("PE_DEV_GAME") is .Some(p) && !p.trim().is_empty() { return .Some(p) }
+    .None
+}
+
+priv fn desktop_simulation_identity(proj: world.Project, dev_game_digest: str) -> str {
+    if !dev_game_digest.is_empty() {
+        return pe_codec.sha256_str("${proj.program_identity()}:dev:${dev_game_digest}")
+    }
+    proj.program_identity()
+}
+
+/// Returns the matching `PE_DEV_GAME` `DevLink` when the player is NOT a statically linked
+/// (`PE_LINK_GAME`) match and NOT a shipped stamped native player.
+priv fn desktop_uses_dev_game(
+    proj: world.Project,
+    dev_game: Option<str>,
+) -> Result<Option<pe_script.DevLink>, str> needs { std.sys.Env, std.sys.Fs, pe_script.GameDlRaw } {
+    let source = proj.scripts.get_cloned(proj.game.rules) ?? ""
+    if pe_linked.accepts(proj, source) is .Ok(true) { return .Ok(.None) }
+    if pe_script.linked_native_game()? is .Some(_) { return .Ok(.None) }
+    desktop_dev_link_matching(proj, desktop_dev_game_path(dev_game))
+}
+
+/// Compiles and loads the dynamic `venom:<pkg>` menu `cdylib` when `pui_bytes` declares a
+/// `venom:<pkg>` entry matching `PE_DEV_GAME`'s `menu` section (and not statically linked).
+priv fn desktop_load_dev_menu(
+    proj: world.Project,
+    pui_bytes: [u8],
+    dev_game: Option<str>,
+) -> Result<Vec<pe_script.MenuLibrary>, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let pkg = interface.Package.open_pui(pui_bytes) catch {
+        e => return .Err("Invalid interface.pui: ${e.message()}")
+    }
+    if !pkg.config.entry.starts_with("venom:") { return .Ok(Vec.new<pe_script.MenuLibrary>()) }
+    if pe_menu.has_static_entry(pkg.config.entry) { return .Ok(Vec.new<pe_script.MenuLibrary>()) }
+    if pe_script.linked_native_game()? is .Some(_) { return .Ok(Vec.new<pe_script.MenuLibrary>()) }
+    let .Some(link) = desktop_dev_link_matching(proj, desktop_dev_game_path(dev_game))? else {
+        return .Ok(Vec.new<pe_script.MenuLibrary>())
+    }
+    if link.menu_entry() != .Some(pkg.config.entry.clone()) {
+        return .Ok(Vec.new<pe_script.MenuLibrary>())
+    }
+    let opts = pe_script.CompileOptions.default(pe_script.script_cache_folder(), proj.game.id, "")
+    let built = pe_script.compile_dev_menu(opts, link)?
+    let lib = pe_script.MenuLibrary.load(built.path, pkg.config.entry)?
+    .Ok([move lib])
+}
+
+priv fn desktop_library(proj: world.Project, dev_game: Option<str> = .None) -> Result<DesktopProgram,str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
     let source = proj.scripts.get_cloned(proj.game.rules) ?? ""
-    if pe_linked.accepts(proj, source)? {
+    let linked_res = pe_linked.accepts(proj, source)
+    if linked_res is .Ok(true) {
         return .Ok(DesktopProgram { built_in: [pe_linked.Program.new()] })
     }
+    let shipped_stamp = pe_script.linked_native_game()?
+    if shipped_stamp is .None {
+        if desktop_dev_link_matching(proj, desktop_dev_game_path(dev_game))? is .Some(link) {
+            let _ = world.ScriptPlan.from_project_full(proj)?
+            let opts = pe_script.CompileOptions.default(pe_script.script_cache_folder(), proj.game.id, "")
+            let built = pe_script.compile_dev_game(opts, link)?
+            let lib = pe_script.GameLibrary.load(built.path)?
+            return .Ok(DesktopProgram { lib: [move lib] })
+        }
+    }
+    let _ = linked_res?
     // Report script-plan errors before opening a native library handle.
     let _ = world.ScriptPlan.from_project_full(proj)?
     let _ = proj.initial_state_json()?
     let scripts = desktop_project_game_scripts(proj)?
-    if pe_script.linked_native_game()? is .Some(stamp) {
+    if shipped_stamp is .Some(stamp) {
         let exe = std.sys.Process.self_path() catch { _ => return .Err("Cannot locate the exported program") }
         if exe.is_empty() { return .Err("Cannot locate the exported program") }
         let file = desktop_shipped_library(exe,stamp,scripts.ship_identity(proj.game.id))?
@@ -40,6 +105,67 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     let built = pe_script.compile_game(opts, scripts)?
     let lib = pe_script.GameLibrary.load(built.path)?
     .Ok(DesktopProgram { lib: [move lib] })
+}
+
+/// Atomic replay-based hot-reload for a `recording_only` `PE_DEV_GAME` `GameLibrary`.
+/// Compiles and loads the new cdylib, starts a fresh run at tick 0 with fresh `Level`, and
+/// deterministically replays recorded inputs `0..target_tick` BEFORE touching live state.
+priv fn stage_dev_game_reload(
+    session: PlaySession,
+    proj: world.Project,
+    root: str,
+    source: str,
+    link: pe_script.DevLink,
+) -> Result<(world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>, DesktopCompiledBridge), str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let .Some(live) = session.run else { return .Err("No live game to reload") }
+    let target_tick = live.state.tick
+    let seed = live.state.seed
+    let seat = live.state.player
+    let lib = desktop_library(proj, session.dev_game)?
+    let next_mod = world.VenomScriptModule.for_script(source, proj.game.rules)
+    next_mod.load_behaviors(proj, source)
+    let fresh = match move world.Run.start_with(proj.clone_project(), source, move next_mod, pe_stock.DesktopPluginSet.new(), seed) {
+        .Ok(r) => move r
+        .Err(issues) => { lib.close(); return .Err(std.text.join(issue_lines(issues), "; ")) }
+    }
+    match desktop_navigation(root, proj) {
+        .Ok(tiles) => { if !tiles.is_empty() { let _ = fresh.install_navigation(tiles.view_of()) } }
+        .Err(why) => { lib.close(); return .Err(why) }
+    }
+    fresh.state.player = seat
+    fresh.initial.player = seat
+    let sim = desktop_simulation_identity(proj, link.game_digest)
+    fresh.simulation = sim.clone()
+    fresh.inputs = live.inputs.clone_tape()
+    fresh.horizon = live.horizon
+    fresh.template = .Some(proj.clone_project())
+    let sb: [u8] = source
+    fresh.script_code = Vec.new<u8>()
+    fresh.script_code.push_bytes(sb)
+
+    let methods = world.plugin_script_methods<pe_stock.DesktopPluginSet>(fresh.plugins)
+    let module = world.CompiledProgramModule.start<DesktopProgram>(proj, move lib, move methods, seed)?
+    if pe_linked.publish_opening(mut fresh, module) is .Err(why) {
+        module.close()
+        return .Err(why)
+    }
+    let initial = module.saved_state()
+    while fresh.state.tick < target_tick && fresh.state.result is .None {
+        if fresh.step_recorded(mut module) is .Err(why) {
+            module.close()
+            return .Err("Replay across PE_DEV_GAME reload failed at tick ${fresh.state.tick + 1u32}: ${why}")
+        }
+    }
+    fresh.state.play.poses.jumped()
+    let current = module.saved_state()
+    let cb = DesktopCompiledBridge {
+        simulation: move sim
+        module: move module
+        initial_save: move initial
+        last_save: move current
+    }
+    .Ok((move fresh, move cb))
 }
 
 /// A reload takes ownership of the old program. Work on an independently
@@ -84,21 +210,28 @@ priv fn stage_live_program(
     session: PlaySession,
     mut staged: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
     target: LoadedLiveTarget,
-) -> Result<Vec<DesktopCompiledBridge>,str>
+) -> Result<(Vec<DesktopCompiledBridge>, bool), str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
     let proj = target.reading.project
-    let compiled = desktop_project_uses_compiled_pe_frame(proj)
-    // Legacy JSON callbacks and pe.Frame have different owner, timer and
-    // delivery queues. An ordinary state JSON cannot represent that change.
-    if !session.compiled.is_empty() && session.compiled[0].module.recording_only() {
+    // Statically linked `PE_LINK_GAME` programs are baked into the player binary and cannot hot-reload.
+    if !session.compiled.is_empty() && session.compiled[0].module.run.program.is_built_in() {
         return .Err("restart_required: linked program changes require a rebuilt player")
     }
+    let dev_link = desktop_uses_dev_game(proj, session.dev_game)?
+    let compiled = desktop_project_uses_compiled_pe_frame(proj) || (dev_link is .Some(_))
+    // Legacy JSON callbacks and pe.Frame have different owner, timer and
+    // delivery queues. An ordinary state JSON cannot represent that change.
     if compiled != !session.compiled.is_empty() {
         return .Err("restart_required: incompatible game script runtimes")
     }
     let source = session_load_script_source(target.snap.path,target.snap.build,proj)
-    if source.trim().is_empty() && !proj.game.rules.is_empty() {
+    if source.trim().is_empty() && !proj.game.rules.is_empty() && (dev_link is .None) {
         return .Err("Missing rules script '${proj.game.rules}'")
+    }
+    if dev_link is .Some(link) {
+        let (replayed, cb) = stage_dev_game_reload(session, proj, target.snap.path, source, link)?
+        staged = move replayed
+        return .Ok(([move cb], true))
     }
     let next = world.VenomScriptModule.for_script(source,proj.game.rules)
     next.load_behaviors(proj,source)
@@ -139,7 +272,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     let sb: [u8] = source
     staged.script_code = Vec.new<u8>()
     staged.script_code.push_bytes(sb)
-    .Ok(move native)
+    .Ok((move native, false))
 }
 
 /// Stage a scene and program against independent world/plugin state. A
@@ -156,6 +289,7 @@ priv fn stage_desktop_swap(
 ) -> Result<Vec<world.SettledPoseOp>,str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
     let native = Vec.new<DesktopCompiledBridge>()
+    let rebuilt_run = false
     let baked = Vec.new<world.SettledPoseOp>()
     let candidate: Option<world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>> = .None
     if scene || program {
@@ -172,7 +306,10 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
         }
         if program {
             match stage_live_program(session,mut staged,target) {
-                .Ok(cb) => native = move cb
+                .Ok((cb, did_rebuild)) => {
+                    native = move cb
+                    rebuilt_run = did_rebuild
+                }
                 .Err(why) => return .Err("Live program swap failed: ${why}")
             }
         }
@@ -194,7 +331,12 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     }
     if ui {
         let replaced = match target.ui_bytes {
-            .Some(bytes) => session.ui.swap_pui_bytes(bytes.view_of())
+            .Some(bytes) => {
+                match desktop_load_dev_menu(target.reading.project, bytes.view_of(), session.dev_game) {
+                    .Ok(menu_libs) => session.ui.install_pui_with_menu(bytes.view_of(), false, move menu_libs)
+                    .Err(why) => Result<(), str>.Err(why)
+                }
+            }
             .None => session.ui.apply_project_ui(target.reading.project)
         }
         if move replaced is .Err(why) {
@@ -204,23 +346,34 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     }
 
     if move candidate is .Some(staged) && session.run.take() is .Some(live) {
-        live.state = move staged.state
-        live.plugins = move staged.plugins
-        live.walk = move staged.walk
-        live.module = move staged.module
-        live.template = move staged.template
-        live.cache.clear()
-        if program {
-            live.script_code = move staged.script_code
-            live.simulation = move staged.simulation
-            live.paused_error = .None
+        if program && rebuilt_run {
+            staged.paused_error = .None
             session.fault = ""
             session.leave_opening()
             session.archive_guest()
             session.compiled = move native
+            session.log.told = staged.events.len()
+            session.ticks.forget(mut session.compiled)
+            session.run = .Some(move staged)
+        } else {
+            live.state = move staged.state
+            live.plugins = move staged.plugins
+            live.walk = move staged.walk
+            live.module = move staged.module
+            live.template = move staged.template
+            live.cache.clear()
+            if program {
+                live.script_code = move staged.script_code
+                live.simulation = move staged.simulation
+                live.paused_error = .None
+                session.fault = ""
+                session.leave_opening()
+                session.archive_guest()
+                session.compiled = move native
+            }
+            session.ticks.forget(mut session.compiled)
+            session.run = .Some(move live)
         }
-        session.ticks.forget(mut session.compiled)
-        session.run = .Some(move live)
     }
     if graphics { session.live_scene = move picture }
     if graphics || ui {

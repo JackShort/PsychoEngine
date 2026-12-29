@@ -1915,6 +1915,8 @@ priv fn UiEvalCtx.eval_expr(mut ctx: UiEvalCtx, idx: u64, mut sc: UiScope) -> Ui
 pub struct UiScriptRuntime {
     pub script: UiScript
     pub linked: bool = false
+    /// Non-empty when activated against a dynamic `PE_DEV_GAME` `venom:<pkg>` menu host.
+    pub dynamic_entry: str = ""
     pub state: std.json.Value
     pub active: bool
     pub error: str = ""
@@ -1950,18 +1952,29 @@ pub fn UiScriptRuntime.none() -> UiScriptRuntime {
 }
 
 pub fn UiScriptRuntime.from_package(pkg: interface.Package) -> UiScriptRuntime {
+    UiScriptRuntime.from_package_with_menu(pkg, .None)
+}
+
+pub fn UiScriptRuntime.from_package_with_menu(pkg: interface.Package, dynamic_entry: Option<str>) -> UiScriptRuntime {
     if pkg.config.entry.starts_with("venom:") {
         let rt = UiScriptRuntime.none()
         if !pkg.code.is_empty() {
             rt.error = "A linked Venom menu cannot also contain interface script code"
-        } else if pkg.config.entry != ENTRY {
-            rt.error = "This player was not built with menu ${pkg.config.entry}"
-        } else {
+        } else if !ENTRY.is_empty() && pkg.config.entry == ENTRY {
             rt.active = true
             rt.linked = true
             rt.state = pkg.config.initial.clone()
             rt.local = interface.j_empty_obj()
             rt.windows = interface.j_empty_obj()
+        } else if dynamic_entry == .Some(pkg.config.entry.clone()) {
+            rt.active = true
+            rt.linked = true
+            rt.dynamic_entry = pkg.config.entry.clone()
+            rt.state = pkg.config.initial.clone()
+            rt.local = interface.j_empty_obj()
+            rt.windows = interface.j_empty_obj()
+        } else {
+            rt.error = "This player was not built with menu ${pkg.config.entry}"
         }
         return move rt
     }
@@ -1992,7 +2005,36 @@ priv fn UiScriptRuntime.take_game(mut rt: UiScriptRuntime, model: std.json.Value
 
 /// Evaluates `view(u)` and returns `(root_pieces, emitted_commands)`.
 pub fn UiScriptRuntime.eval_view(mut rt: UiScriptRuntime, game_model: std.json.Value) -> (Vec<interface.Piece>, Vec<std.json.Value>) {
+    rt.eval_view_with<NoDynamicMenu>(game_model, .None)
+}
+
+/// Evaluates `view(u)` with an optional dynamic `venom:<pkg>` host and returns `(root_pieces, emitted_commands)`.
+pub fn UiScriptRuntime.eval_view_with<H: DynamicMenuHost>(
+    mut rt: UiScriptRuntime,
+    game_model: std.json.Value,
+    host: Option<view H>,
+) -> (Vec<interface.Piece>, Vec<std.json.Value>) {
     if rt.linked {
+        if !rt.dynamic_entry.is_empty() {
+            let .Some(h) = host else {
+                rt.error = "Dynamic menu host is not attached for ${rt.dynamic_entry}"
+                return (Vec.new<interface.Piece>(), Vec.new<std.json.Value>())
+            }
+            if h.menu_entry() != rt.dynamic_entry {
+                rt.error = "Dynamic menu host mismatch for ${rt.dynamic_entry}"
+                return (Vec.new<interface.Piece>(), Vec.new<std.json.Value>())
+            }
+            match h.menu_view(game_model, rt.frame, rt.state) {
+                .Ok(pieces) => {
+                    rt.error = ""
+                    return (move pieces, Vec.new<std.json.Value>())
+                }
+                .Err(why) => {
+                    rt.error = move why
+                    return (Vec.new<interface.Piece>(), Vec.new<std.json.Value>())
+                }
+            }
+        }
         return (linked_view(game_model,rt.frame,rt.state),Vec.new<std.json.Value>())
     }
     let pieces = Vec.new<interface.Piece>()
@@ -2057,7 +2099,39 @@ pub fn UiScriptRuntime.eval_view(mut rt: UiScriptRuntime, game_model: std.json.V
 
 /// Evaluates `handle(event, state, ui)` and returns all emitted commands.
 pub fn UiScriptRuntime.eval_handle(mut rt: UiScriptRuntime, event: std.json.Value, game_model: std.json.Value) -> Vec<std.json.Value> {
-    if rt.linked { return linked_handle(event,game_model,rt.frame,mut rt.state) }
+    rt.eval_handle_with<NoDynamicMenu>(event, game_model, .None)
+}
+
+/// Evaluates `handle(event, state, ui)` with an optional dynamic `venom:<pkg>` host and returns emitted commands.
+pub fn UiScriptRuntime.eval_handle_with<H: DynamicMenuHost>(
+    mut rt: UiScriptRuntime,
+    event: std.json.Value,
+    game_model: std.json.Value,
+    host: Option<view H>,
+) -> Vec<std.json.Value> {
+    if rt.linked {
+        if !rt.dynamic_entry.is_empty() {
+            let .Some(h) = host else {
+                rt.error = "Dynamic menu host is not attached for ${rt.dynamic_entry}"
+                return Vec.new<std.json.Value>()
+            }
+            if h.menu_entry() != rt.dynamic_entry {
+                rt.error = "Dynamic menu host mismatch for ${rt.dynamic_entry}"
+                return Vec.new<std.json.Value>()
+            }
+            match h.menu_handle(event, game_model, rt.frame, mut rt.state) {
+                .Ok(cmds) => {
+                    rt.error = ""
+                    return move cmds
+                }
+                .Err(why) => {
+                    rt.error = move why
+                    return Vec.new<std.json.Value>()
+                }
+            }
+        }
+        return linked_handle(event,game_model,rt.frame,mut rt.state)
+    }
     if !rt.active || !rt.script.has_handle { return Vec.new<std.json.Value>() }
     let handle_idx: Option<u64> = .None
     for i in 0u64..rt.script.funcs.len() {

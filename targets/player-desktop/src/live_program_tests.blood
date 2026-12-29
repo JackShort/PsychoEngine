@@ -1,0 +1,333 @@
+/// End-to-end tests for `PE_DEV_GAME` (`--dev-game`) on stock unlinked `player-desktop`:
+/// - `// @linked` rejection without `PE_DEV_GAME` vs acceptance with `PE_DEV_GAME` (zero project edits)
+/// - Multi-package pure-Venom game with `"level": true` + private non-JSON `State`
+/// - Replay-based v1 -> v2 `cdylib` hot-reload preserving recorded inputs & tick
+/// - Selective compiled `venom:<pkg>` menu `cdylib` hot-reload preserving UI state
+/// - Automatic `poll_dev_reload()` detection on edited `.blood` files without touching `world.json`
+/// - Failed edit rejection preserving live v1/v2 session intact
+/// - Statically linked `PE_LINK_GAME` (`built_in`) `restart_required` rejection unchanged.
+namespace pe_player_desktop
+
+priv fn dev_desktop_write(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let dir = parent_dir_of(path)
+    if !dir.is_empty() && (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    (try std.sys.Fs.write(path, std.bytes.of_str(text))).is_ok()
+}
+
+test "live_program: --dev-game CLI flag parsing" {
+    let ok = parse_cli(["my-game", "--dev-game", "/tmp/link.json"])
+    assert ok.mistake is .None
+    assert ok.play == .Some("my-game")
+    assert ok.dev_game == .Some("/tmp/link.json")
+
+    let missing = parse_cli(["my-game", "--dev-game"])
+    assert missing.mistake is .Some(_)
+}
+
+test "live_program: PE_DEV_GAME hot-reloads multi-package level:true game on unlinked desktop player" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
+        let tmp = "${test_temp_dir()}/pe-desktop-dev-game-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+        let proj_dir = "${tmp}/project"
+        let pkg_root = "${tmp}/pkgs"
+        let data_dir = "${tmp}/data"
+
+        let core_pkg = "Package { name: \"dev-core\", caps: [], deps: [] }\n"
+        let core_src = r#"namespace dev_core
+pub struct ArenaData { pub bias: i64 }
+pub struct PrivateCounters { pub hits: Vec<i64>, pub score: i64 }
+pub fn make_arena() -> ArenaData { ArenaData { bias: 3i64 } }
+"#
+        let game_pkg = "Package {\n    name: \"dev-bout\"\n    caps: []\n    deps: [\n        Dep { name: \"pe-play\", caps: [] }\n        Dep { name: \"dev-core\", caps: [] }\n    ]\n}\n"
+        let game_src_v1 = r#"namespace dev_bout
+pub struct Level { pub arena: dev_core.ArenaData }
+// Intentionally private non-JSON State (no @derive(std.Json)).
+pub struct State { pub counters: dev_core.PrivateCounters, pub tick: u32 }
+priv const HIT_POWER: i64 = 10i64
+
+pub fn level() -> Level { Level { arena: dev_core.make_arena() } }
+pub fn start(lv: Level) -> State {
+    State { counters: dev_core.PrivateCounters { hits: [lv.arena.bias], score: lv.arena.bias }, tick: 0u32 }
+}
+pub fn step(lv: Level, mut s: State, mut f: pe.Frame) {
+    s.tick = f.tick
+    let bonus = if f.pressed("strike") { HIT_POWER } else { 0i64 }
+    let delta = lv.arena.bias + bonus
+    s.counters.hits.push(delta)
+    s.counters.score += delta
+}
+pub fn report(_lv: Level, s: State) -> str {
+    "{\"tick\":${s.tick},\"score\":${s.counters.score},\"power\":${HIT_POWER}}"
+}
+"#
+        let manifest_path = "${pkg_root}/link.json"
+        let manifest_json = r#"{
+    "game": "bout-dev",
+    "rules": "game",
+    "package": "dev-bout",
+    "namespace": "dev_bout",
+    "level": true,
+    "packages": {
+        "dev-core": "core",
+        "dev-bout": "bout"
+    }
+}"#
+        assert dev_desktop_write("${pkg_root}/core/package.blood", core_pkg)
+        assert dev_desktop_write("${pkg_root}/core/src/core.blood", core_src)
+        assert dev_desktop_write("${pkg_root}/bout/package.blood", game_pkg)
+        assert dev_desktop_write("${pkg_root}/bout/src/game.blood", game_src_v1)
+        assert dev_desktop_write(manifest_path, manifest_json)
+
+        // Generate the exact production `// @linked` project stub (identical to `link_game.py --script`).
+        let .Ok(link_v1) = pe_script.DevLink.load(manifest_path) else { assert false; return }
+        let game_json = "{\"schema\":1,\"id\":\"bout-dev\",\"name\":\"Bout Dev\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{\"waterY\":-10.0},\"play\":{\"state\":{},\"controls\":{\"move\":false,\"actions\":[{\"id\":\"strike\",\"label\":\"Strike\",\"key\":\"KeyJ\"}]},\"physics\":{\"gravity\":[0,-9.81,0]}}}"
+        let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Camera\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,3,9],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}},{\"id\":\"ring\",\"name\":\"Ring\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,0,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]}}}]}"
+        assert dev_desktop_write("${proj_dir}/game.json", game_json)
+        assert dev_desktop_write("${proj_dir}/scenes/main.scene.json", scene_json)
+        assert dev_desktop_write("${proj_dir}/scripts/game.venom", link_v1.script())
+
+        // 1. Without `PE_DEV_GAME` / `--dev-game`, stock unlinked player MUST refuse the `// @linked` project.
+        let unlinked = PlaySession.open_compiled(proj_dir, read_folder(proj_dir), "${data_dir}/unlinked", "unlinked", 0u64)
+        assert unlinked.compiled.is_empty() && !unlinked.stops.is_empty()
+        assert std.text.join(unlinked.stops, " ").contains("not built for the requested linked game")
+
+        // 2. With `--dev-game` pointing at `link.json`, the EXACT SAME project compiles & loads!
+        let target0 = match read_live_target(proj_dir, std.sys.Env.var("ENGINE_HOME"), .Some(manifest_path.clone())) {
+            .Ok(t) => move t
+            .Err(why) => { std.test.assert_eq("read_live_target failed: ${why}", "", "ok"); return }
+        }
+        let session = PlaySession.open_compiled(proj_dir, target0.reading, "${data_dir}/dev", target0.snap.build, 0u64, .Some(manifest_path.clone()))
+        if session.compiled.is_empty() {
+            std.test.assert_eq("open_compiled failed: ${std.text.join(session.stops, "; ")}", "", "ok")
+            return
+        }
+        defer {
+            session.leave_opening()
+            close_desktop_guests(mut session.old_guests)
+            session.close_compiled_bridge()
+            session.ui.close_dev_menus()
+        }
+        assert session.compiled[0u64].module.recording_only()
+        assert !session.compiled[0u64].module.run.program.is_built_in()
+        if session.run is .Some(r0) {
+            std.test.assert_eq("opening report", r0.module.snapshot_state_json(), "{\"tick\":0,\"score\":3,\"power\":10}")
+        } else { assert false }
+
+        // Issue a `strike` action at tick 2 and step 3 ticks under v1.
+        // Score progression: start=3, tick1=+3 (6), tick2=+3+10 (19), tick3=+3 (22).
+        if session.run.take() is .Some(r) {
+            assert r.issue(world.Command.input("act-1", 2u32, 0u8, "{\"strike\":1}")).is_ok()
+            assert r.issue(world.Command.input("act-2", 3u32, 0u8, "{}")).is_ok()
+            session.run = .Some(move r)
+        } else { assert false }
+        std.test.assert_eq("v1 tick 1", typed_live_step(mut session), "{\"tick\":1,\"score\":6,\"power\":10}")
+        std.test.assert_eq("v1 tick 2", typed_live_step(mut session), "{\"tick\":2,\"score\":19,\"power\":10}")
+        std.test.assert_eq("v1 tick 3", typed_live_step(mut session), "{\"tick\":3,\"score\":22,\"power\":10}")
+        assert session.tick() == 3u32
+        assert !session.dev_reload_pending()
+
+        // 3. Edit ONLY `bout/src/game.blood` (`HIT_POWER: 10 -> 25`) without touching `world.json`!
+        let game_src_v2 = game_src_v1.replace("HIT_POWER: i64 = 10i64", "HIT_POWER: i64 = 25i64")
+        assert dev_desktop_write("${pkg_root}/bout/src/game.blood", game_src_v2)
+        assert session.dev_reload_pending()
+        let sim_v1 = session.compiled[0u64].simulation.clone()
+        let reload_t0 = std.perf.now_ns()
+        match session.poll_dev_reload() {
+            .Ok(did) => assert did
+            .Err(why) => { std.test.assert_eq("poll_dev_reload game v2 failed: ${why}", "", "ok"); return }
+        }
+        let reload_ms = (std.perf.now_ns() - reload_t0) / 1_000_000u64
+        std.sys.Stdio.eprintln("PE_DEV_GAME warm game v1->v2 reload: ${reload_ms} ms")
+        assert !session.dev_reload_pending()
+        assert session.tick() == 3u32
+        assert session.compiled[0u64].simulation != sim_v1
+        // Input tape `0..3` was deterministically replayed into v2:
+        // start=3, tick1=+3 (6), tick2=+3+25 (34), tick3=+3 (37)!
+        if session.run is .Some(r2) {
+            std.test.assert_eq("v2 replayed tick 3", r2.module.snapshot_state_json(), "{\"tick\":3,\"score\":37,\"power\":25}")
+        } else { assert false }
+        std.test.assert_eq("v2 tick 4", typed_live_step(mut session), "{\"tick\":4,\"score\":40,\"power\":25}")
+
+        // Seek back to tick 2 and forward to tick 4 under v2.
+        let audio = SoundOutput.open(.File, quiet_plan(), sound.SoundPrefs.new())
+        defer { SoundOutput.close(move audio) }
+        let dig4 = session.digest()
+        assert session.seek_to(2u32, mut audio, 1000u64).is_ok()
+        if session.run is .Some(rs2) {
+            std.test.assert_eq("v2 seek tick 2", rs2.module.snapshot_state_json(), "{\"tick\":2,\"score\":34,\"power\":25}")
+        } else { assert false }
+        assert session.seek_to(4u32, mut audio, 2000u64).is_ok()
+        std.test.assert_eq("v2 seek tick 4", session.digest(), dig4)
+
+        // 4. Broken edit to `bout/src/game.blood` is rejected cleanly while live v2 stays intact!
+        assert dev_desktop_write("${pkg_root}/bout/src/game.blood", "namespace dev_bout\npub fn broken( { }\n")
+        assert session.dev_reload_pending()
+        assert session.poll_dev_reload().is_err()
+        assert !session.dev_reload_pending()
+        assert session.tick() == 4u32
+        std.test.assert_eq("v2 survived bad edit", typed_live_step(mut session), "{\"tick\":5,\"score\":43,\"power\":25}")
+    }
+}
+
+test "live_program: PE_DEV_GAME hot-reloads compiled venom:<pkg> menu preserving UI state" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
+        let tmp = "${test_temp_dir()}/pe-desktop-dev-menu-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+        let proj_dir = "${tmp}/project"
+        let pkg_root = "${tmp}/pkgs"
+        let data_dir = "${tmp}/data"
+
+        let game_pkg = "Package { name: \"hud-host\", caps: [], deps: [Dep { name: \"pe-play\", caps: [] }] }\n"
+        let game_src = r#"namespace hud_host
+pub struct State { pub tick: u32 }
+pub fn start() -> State { State { tick: 0u32 } }
+pub fn step(mut s: State, mut f: pe.Frame) { s.tick = f.tick }
+pub fn report(s: State) -> str { "{\"tick\":${s.tick}}" }
+"#
+        let menu_pkg = "Package { name: \"dev-hud\", caps: [], deps: [Dep { name: \"interface\", caps: [] }] }\n"
+        let menu_src_v1 = r#"namespace dev_hud
+pub fn view(_game: std.json.Value, _frame: std.json.Value, state: std.json.Value) -> Vec<interface.Piece> {
+    let clicks = interface.j_get_u64(state, "clicks") ?? 0u64
+    let kids = Vec.new<interface.Piece>()
+    let bp = interface.j_obj_kv([("id", interface.j_str("start")), ("onPress", interface.j_str("go"))])
+    kids.push(interface.Piece.element("button", bp, "Launch v1", Vec.new<interface.Piece>()))
+    let tp = interface.j_obj_kv([("id", interface.j_str("badge"))])
+    kids.push(interface.Piece.element("text", tp, "v1:${clicks}", Vec.new<interface.Piece>()))
+    [interface.Piece.element("screen", interface.j_empty_obj(), "", move kids)]
+}
+pub fn handle(event: std.json.Value, _game: std.json.Value, _frame: std.json.Value, mut state: std.json.Value) -> Vec<std.json.Value> {
+    let clicks = (interface.j_get_u64(state, "clicks") ?? 0u64) + 1u64
+    state = interface.j_set(state, "clicks", interface.j_u64(clicks))
+    if interface.j_get_str(event, "action") == .Some("go") {
+        return [interface.j_obj_kv([("kind", interface.j_str("platform")), ("name", interface.j_str("start")), ("ver", interface.j_u64(1u64))])]
+    }
+    Vec.new<std.json.Value>()
+}
+"#
+        let manifest_path = "${pkg_root}/link.json"
+        let manifest_json = r#"{
+    "game": "hud-dev",
+    "rules": "game",
+    "package": "hud-host",
+    "namespace": "hud_host",
+    "menu": { "package": "dev-hud", "namespace": "dev_hud" },
+    "packages": {
+        "hud-host": "host",
+        "dev-hud": "hud"
+    }
+}"#
+        assert dev_desktop_write("${pkg_root}/host/package.blood", game_pkg)
+        assert dev_desktop_write("${pkg_root}/host/src/game.blood", game_src)
+        assert dev_desktop_write("${pkg_root}/hud/package.blood", menu_pkg)
+        assert dev_desktop_write("${pkg_root}/hud/src/menu.blood", menu_src_v1)
+        assert dev_desktop_write(manifest_path, manifest_json)
+
+        let .Ok(link_v1) = pe_script.DevLink.load(manifest_path) else { assert false; return }
+        let game_json = "{\"schema\":1,\"id\":\"hud-dev\",\"name\":\"HUD Dev\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{\"waterY\":-10.0},\"play\":{\"state\":{},\"controls\":{\"move\":false,\"actions\":[]},\"physics\":{\"gravity\":[0,-9.81,0]}}}"
+        let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Camera\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,3,9],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}},{\"id\":\"ring\",\"name\":\"Ring\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,0,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]}}}]}"
+        let ui_cfg = "{\"version\":1,\"entry\":\"venom:dev-hud\",\"initial\":{\"clicks\":0}}"
+        let ui_css = "screen { width: 100%; height: 100%; }\nbutton { width: 160px; height: 40px; }\n"
+        assert dev_desktop_write("${proj_dir}/game.json", game_json)
+        assert dev_desktop_write("${proj_dir}/scenes/main.scene.json", scene_json)
+        assert dev_desktop_write("${proj_dir}/scripts/game.venom", link_v1.script())
+        assert dev_desktop_write("${proj_dir}/ui/config.json", ui_cfg)
+        assert dev_desktop_write("${proj_dir}/ui/game.css", ui_css)
+
+        let target0 = match read_live_target(proj_dir, std.sys.Env.var("ENGINE_HOME"), .Some(manifest_path.clone())) {
+            .Ok(t) => move t
+            .Err(why) => { std.test.assert_eq("read_live_target failed: ${why}", "", "ok"); return }
+        }
+        let .Some(pui_bytes) = target0.ui_bytes else { assert false; return }
+        let session = PlaySession.open_compiled(proj_dir, target0.reading, "${data_dir}/dev", target0.snap.build, 0u64, .Some(manifest_path.clone()))
+        if session.compiled.is_empty() {
+            std.test.assert_eq("open_compiled failed: ${std.text.join(session.stops, "; ")}", "", "ok")
+            return
+        }
+        defer {
+            session.leave_opening()
+            close_desktop_guests(mut session.old_guests)
+            session.close_compiled_bridge()
+            session.ui.close_dev_menus()
+        }
+        match session.attach_dev_ui(pui_bytes.view_of()) {
+            .Ok(()) => {}
+            .Err(why) => { std.test.assert_eq("attach_dev_ui failed: ${why}", "", "ok"); return }
+        }
+        assert session.ui.script_rt.active && session.ui.script_rt.linked && session.ui.script_rt.error.is_empty()
+        let (roots_v1, _) = session.ui.eval_view(interface.j_empty_obj())
+        assert roots_v1.len() == 1u64 && roots_v1[0u64].children[0u64].text == "Launch v1"
+        assert roots_v1[0u64].children[1u64].text == "v1:0"
+        let cmds_v1 = session.ui.eval_handle(interface.j_obj_kv([("action", interface.j_str("go"))]), interface.j_empty_obj())
+        assert cmds_v1.len() == 1u64 && interface.j_get_u64(cmds_v1[0u64], "ver") == .Some(1u64)
+        assert interface.j_get_u64(session.ui.script_rt.state, "clicks") == .Some(1u64)
+
+        // Advance 2 game ticks, then edit ONLY `hud/src/menu.blood` (v1 -> v2).
+        std.test.assert_eq("tick 1", typed_live_step(mut session), "{\"tick\":1}")
+        std.test.assert_eq("tick 2", typed_live_step(mut session), "{\"tick\":2}")
+        let sim_before = session.compiled[0u64].simulation.clone()
+
+        let menu_src_v2 = menu_src_v1
+            .replace("Launch v1", "Launch v2")
+            .replace(r#"v1:${clicks}"#, r#"v2:${clicks}"#)
+            .replace("(\"ver\", interface.j_u64(1u64))", "(\"ver\", interface.j_u64(2u64))")
+        assert dev_desktop_write("${pkg_root}/hud/src/menu.blood", menu_src_v2)
+        assert session.dev_reload_pending()
+        let menu_t0 = std.perf.now_ns()
+        match session.poll_dev_reload() {
+            .Ok(did) => assert did
+            .Err(why) => { std.test.assert_eq("poll_dev_reload menu v2 failed: ${why}", "", "ok"); return }
+        }
+        let menu_ms = (std.perf.now_ns() - menu_t0) / 1_000_000u64
+        std.sys.Stdio.eprintln("PE_DEV_GAME warm menu v1->v2 reload: ${menu_ms} ms")
+        assert !session.dev_reload_pending()
+        // Selective menu-only hot-reload: game simulation & tick stayed completely untouched!
+        assert session.compiled[0u64].simulation == sim_before && session.tick() == 2u32
+        let (roots_v2, _) = session.ui.eval_view(interface.j_empty_obj())
+        assert roots_v2.len() == 1u64 && roots_v2[0u64].children[0u64].text == "Launch v2"
+        assert roots_v2[0u64].children[1u64].text == "v2:1"
+        let cmds_v2 = session.ui.eval_handle(interface.j_obj_kv([("action", interface.j_str("go"))]), interface.j_empty_obj())
+        assert cmds_v2.len() == 1u64 && interface.j_get_u64(cmds_v2[0u64], "ver") == .Some(2u64)
+        assert interface.j_get_u64(session.ui.script_rt.state, "clicks") == .Some(2u64)
+
+        // Broken menu edit is rejected while live v2 menu stays intact.
+        assert dev_desktop_write("${pkg_root}/hud/src/menu.blood", "namespace dev_hud\npub fn broken( { }\n")
+        assert session.dev_reload_pending()
+        assert session.poll_dev_reload().is_err()
+        assert !session.dev_reload_pending()
+        let (still_v2, _) = session.ui.eval_view(interface.j_empty_obj())
+        assert still_v2.len() == 1u64 && still_v2[0u64].children[0u64].text == "Launch v2"
+    }
+}
+
+test "live_program: built-in PE_LINK_GAME still refuses live program hot-reload with restart_required" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
+        let tmp = "${test_temp_dir()}/pe-desktop-builtin-guard-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+        let a = "${tmp}/a"
+        let b = "${tmp}/b"
+        assert typed_live_fixture(a, "1i64")
+        assert typed_live_fixture(b, "2i64")
+
+        let session = PlaySession.open_compiled(a, read_folder(a), "${tmp}/data", "first", 0u64)
+        if session.compiled.is_empty() {
+            std.test.assert_eq("open_compiled failed: ${std.text.join(session.stops, "; ")}", "", "ok")
+            return
+        }
+        defer { session.close_compiled_bridge() }
+
+        // Replace dynamic `lib` with static `built_in` to simulate a `PE_LINK_GAME` player binary.
+        session.compiled[0u64].module.run.program.close()
+        session.compiled[0u64].module.run.program = DesktopProgram { built_in: [pe_linked.Program.new()] }
+        assert session.compiled[0u64].module.run.program.is_built_in()
+        assert session.compiled[0u64].module.recording_only()
+
+        let .Err(why) = session.live_swap(b) else { assert false; return }
+        assert why.contains("restart_required: linked program changes require a rebuilt player")
+    }
+}

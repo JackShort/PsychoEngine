@@ -317,7 +317,12 @@ fn DesktopTicks.start(
     b.generation = previous + 1u64 + previous % 2u64
     std.sync.Shared.with(worker.generation, { v => v.store(b.generation, .Release) })
     while worker.replies.try_recv() is .Ok(_) {}
-    b.linked = !compiled.is_empty() && compiled[0].module.recording_only()
+    let built_in = !compiled.is_empty() && compiled[0].module.run.program.is_built_in()
+    if !compiled.is_empty() && !built_in && compiled[0].module.recording_only() {
+        // Dynamic PE_DEV_GAME libraries keep non-JSON state + Level on the loading thread.
+        return false
+    }
+    b.linked = built_in
     if !compiled.is_empty() && !b.linked {
         let .Ok(guest) = fork_tick_guest(run, compiled[0u64]) else { return false }
         b.guests.push(move guest)
@@ -387,7 +392,7 @@ fn DesktopTicks.take(
 ) -> Result<bool, str> {
     if b.pending.is_empty() { return .Ok(false) }
     let next = b.pending.front()
-    if b.linked && (compiled.is_empty() || !compiled[0].module.recording_only() || compiled[0].simulation != run.simulation) {
+    if b.linked && (compiled.is_empty() || !compiled[0].module.run.program.is_built_in() || compiled[0].simulation != run.simulation) {
         b.forget(mut compiled)
         return .Ok(false)
     }

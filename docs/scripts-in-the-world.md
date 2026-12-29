@@ -168,7 +168,16 @@ The states live inside of the library. So a snapshot of the `Arcade` does not co
 
 **A tick that fails** has changed the states inside of the library already. `main` drops its copy of the store then. Here the engine keeps a copy now and then (the stage does it every 60 ticks), and after an `Err` it calls `back` on the scripts, takes the copy of the `Arcade` from the same tick and runs the recorded inputs from there again, without the one that failed. So a normal tick pays for no copy.
 
-## 7. Known differences from `main`
+## 7. Dynamic multi-package games and menus (`PE_DEV_GAME`)
+
+Multi-package pure-Venom games that use a `link.json` manifest (the same manifest accepted by `scripts/link_game.py` for `PE_LINK_GAME`) can run on the stock unlinked desktop player without rebuilding the player binary:
+
+- **Manifest & pure-Venom confinement (`pe_script.DevLink.load`):** Parses `game`, `rules`, `package`, `namespace`, optional `level: bool`, optional `menu: { package, namespace }`, and `packages: { name: rel_path }`. Every declared package (and every staged pure-Venom engine dependency) is validated for `caps: []`, zero `ffi:`/`allow_ffi:`, valid identifiers, matching `Package { name: "..." }`, and non-empty non-test `src/**/*.blood`. Computes deterministic whole-manifest, game-closure (`game_digest`), and menu-closure (`menu_digest`) SHA-256 digests.
+- **Dynamic game package (`pe_script.compile_dev_game` -> `GameLibrary.load`):** Compiles only the game package closure into a BLAKE3-cached incremental `cdylib` exporting `pe_game_*` with `pe.World.enter_recorded` and `pe_game_recording_only() -> 1u32`. `GameLibrary.recording_only()` returns `true` so private non-JSON `State` structs stay inside the library while `report` publishes compact read-only state and saves/seeks replay from tick 0.
+- **Zero-copy immutable `Level` (`"level": true`):** Generated `pe_game_copy` strips `Level` (`take_level`) before cloning `Session` and restores it (`put_level`) on the original, and generated `pe_game_back` transfers the live `Level` from the outgoing instance into the restored checkpoint instead of cloning `Level` or re-running `level()`.
+- **Compiled `venom:<pkg>` menu (`pe_script.compile_dev_menu` -> `MenuLibrary.load`):** Compiles the optional `menu` package into a separate BLAKE3-cached `cdylib` (`pe_menu_entry`, `pe_menu_view`, `pe_menu_handle`, fuel-metered) and bridges it into pure-Venom `packages/pe-menu` (`caps: []`, zero FFI / `std.Storable` / Wasm32-clean) via the `pe_menu.DynamicMenuHost` trait (`UiScriptRuntime.from_package_with_menu`, `eval_view_with`, `eval_handle_with`, `draw_frame_with`).
+
+## 8. Known differences from `main`
 
 - `on_batch` and all other hooks run in one pass before the physics, as in `main`. If the engine calls `run.step` after the physics, contacts and poses are one step newer and digests differ from `main`.
 - Contacts reach the scripts in the tick after they happened, as in `main`.

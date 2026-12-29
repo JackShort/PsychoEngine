@@ -1,0 +1,418 @@
+/// End-to-end tests for `PE_DEV_GAME` multi-package Venom game & compiled menu compilation,
+/// pure-Venom confinement, immutable `Level` zero-copy checkpoints, and live v1 -> v2 hot-reload.
+namespace pe_script
+
+priv fn dev_test_write(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let dir = parent_of(path)
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    (try std.sys.Fs.write(path, std.bytes.of_str(text))).is_ok()
+}
+
+priv fn dev_test_options(cache: str, id: str) -> CompileOptions {
+    CompileOptions.default(cache, id, "")
+}
+
+test "DevLink validates manifest schema, identifiers, and pure-Venom confinement" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = "${temp_dir()}/pe-dev-link-validate-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+        let ok_pkg = "Package {\n    name: \"demo-pkg\"\n    caps: []\n    deps: [Dep { name: \"pe-play\", caps: [] }]\n}\n"
+        let ok_src = "namespace demo_pkg\npub struct State { pub n: i64 = 0i64 }\npub fn start() -> State { State {} }\npub fn step(mut s: State, mut _f: pe.Frame) { s.n += 1i64 }\npub fn report(s: State) -> str { std.json.encode(s.n) }\n"
+        assert dev_test_write("${tmp}/demo/package.blood", ok_pkg)
+        assert dev_test_write("${tmp}/demo/src/game.blood", ok_src)
+        assert dev_test_write("${tmp}/demo/src/ignored_tests.blood", "namespace demo_pkg\ntest \"ignored\" { assert true }\n")
+
+        let base = r#"{"game":"demo","rules":"game","package":"demo-pkg","namespace":"demo_pkg","packages":{"demo-pkg":"demo"}}"#
+        let mf = "${tmp}/link.json"
+        assert dev_test_write(mf, base)
+        let .Ok(link) = DevLink.load(mf) else { assert false; return }
+        assert link.game == "demo" && link.rules == "game" && link.package == "demo-pkg" && link.ns == "demo_pkg"
+        assert !link.level && link.menu is .None && link.digest.len() == 64u64
+        // `_tests.blood` is excluded from staged files and digests.
+        assert link.packages.len() == 1u64 && link.packages[0u64].files.len() == 2u64
+
+        // Non-boolean `level` is rejected.
+        assert dev_test_write(mf, r#"{"game":"demo","rules":"game","package":"demo-pkg","namespace":"demo_pkg","level":"true","packages":{"demo-pkg":"demo"}}"#)
+        assert DevLink.load(mf).is_err()
+
+        // Invalid namespace identifier is rejected.
+        assert dev_test_write(mf, r#"{"game":"demo","rules":"game","package":"demo-pkg","namespace":"1bad","packages":{"demo-pkg":"demo"}}"#)
+        assert DevLink.load(mf).is_err()
+
+        // Missing package in `packages` map is rejected.
+        assert dev_test_write(mf, r#"{"game":"demo","rules":"game","package":"missing","namespace":"demo_pkg","packages":{"demo-pkg":"demo"}}"#)
+        assert DevLink.load(mf).is_err()
+
+        // Impure capabilities (`caps: [.Fs]`) are rejected.
+        assert dev_test_write(mf, base)
+        assert dev_test_write("${tmp}/demo/package.blood", "Package { name: \"demo-pkg\", caps: [.Fs], deps: [Dep { name: \"pe-play\", caps: [] }] }\n")
+        let .Err(cap_err) = DevLink.load(mf) else { assert false; return }
+        assert cap_err.contains("pure Venom")
+
+        // `ffi:` and `allow_ffi:` are rejected.
+        assert dev_test_write("${tmp}/demo/package.blood", "Package { name: \"demo-pkg\", caps: [], ffi: Ffi { symbols: [\"x\"] } }\n")
+        assert DevLink.load(mf).is_err()
+        assert dev_test_write("${tmp}/demo/package.blood", "Package { name: \"demo-pkg\", caps: [], deps: [Dep { name: \"pe-play\", allow_ffi: true }] }\n")
+        assert DevLink.load(mf).is_err()
+        assert dev_test_write("${tmp}/demo/package.blood", "Package { name: \"demo-pkg\", caps: [], deps: [Dep { name: \"pe-play\", caps: [.Env] }] }\n")
+        assert DevLink.load(mf).is_err()
+
+        // Mismatched `Package { name: "..." }` is rejected.
+        assert dev_test_write("${tmp}/demo/package.blood", "Package { name: \"other\", caps: [] }\n")
+        assert DevLink.load(mf).is_err()
+    }
+}
+
+test "compile_dev_game runs multi-package non-JSON State with level:true, zero-copy rollback, and v1->v2 hot-reload" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, GameDlRaw, std.Unsafe } {
+        let tmp = "${temp_dir()}/pe-dev-game-e2e-${std.sys.Process.pid()}"
+        let cache = "${tmp}/cache"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+        // Helper pure-Venom core package (non-JSON private types + level table builder).
+        let core_pkg = "Package {\n    name: \"arena-core\"\n    caps: []\n    deps: []\n}\n"
+        let core_src = r#"namespace arena_core
+pub struct SecretLedger {
+    pub hits: Vec<i64>
+    pub total: i64
+}
+pub struct ArenaTable {
+    pub weights: Vec<i64>
+}
+pub fn build_table() -> ArenaTable {
+    let w = Vec.with_capacity<i64>(2048u64)
+    for i in 0u64..2048u64 { w.push((i % 7u64).to_i64() + 1i64) }
+    ArenaTable { weights: move w }
+}
+"#
+        // Gameplay package with private non-JSON `State` and immutable `Level`.
+        let game_pkg = "Package {\n    name: \"arena-game\"\n    caps: []\n    deps: [\n        Dep { name: \"pe-play\", caps: [] }\n        Dep { name: \"arena-core\", caps: [] }\n    ]\n}\n"
+        let game_src_v1 = r#"namespace arena_game
+pub struct Level {
+    pub table: arena_core.ArenaTable
+}
+// Intentionally NO `@derive(std.Json)` — private runtime-only state.
+pub struct State {
+    pub ledger: arena_core.SecretLedger
+    pub tick: u32
+}
+priv const DAMAGE: i64 = 10i64
+
+pub fn level() -> Level {
+    Level { table: arena_core.build_table() }
+}
+pub fn start(lv: Level) -> State {
+    let base = lv.table.weights[0u64]
+    State { ledger: arena_core.SecretLedger { hits: [base], total: base }, tick: 0u32 }
+}
+pub fn step(lv: Level, mut s: State, mut f: pe.Frame) {
+    s.tick = f.tick
+    if f.pressed("trap") {
+        let _ = s.ledger.hits[999u64]
+    }
+    let idx = (f.tick.to_u64() * 13u64) % lv.table.weights.len()
+    let bonus = if f.pressed("strike") { DAMAGE } else { 0i64 }
+    let delta = lv.table.weights[idx] + bonus
+    s.ledger.hits.push(delta)
+    s.ledger.total += delta
+}
+pub fn report(_lv: Level, s: State) -> str {
+    "{\"tick\":${s.tick},\"total\":${s.ledger.total},\"count\":${s.ledger.hits.len()},\"damage\":${DAMAGE}}"
+}
+"#
+        let manifest_path = "${tmp}/link.json"
+        let manifest_json = r#"{
+    "game": "arena",
+    "rules": "game",
+    "package": "arena-game",
+    "namespace": "arena_game",
+    "level": true,
+    "packages": {
+        "arena-core": "arena-core",
+        "arena-game": "arena-game"
+    }
+}"#
+        assert dev_test_write("${tmp}/arena-core/package.blood", core_pkg)
+        assert dev_test_write("${tmp}/arena-core/src/core.blood", core_src)
+        assert dev_test_write("${tmp}/arena-game/package.blood", game_pkg)
+        assert dev_test_write("${tmp}/arena-game/src/game.blood", game_src_v1)
+        assert dev_test_write(manifest_path, manifest_json)
+
+        let .Ok(link_v1) = DevLink.load(manifest_path) else { assert false; return }
+        assert link_v1.level && link_v1.directive.contains("// @linked arena-game ")
+        let opts = dev_test_options(cache, "arena")
+        let built_v1 = match compile_dev_game(opts, link_v1) {
+            .Ok(b) => move b
+            .Err(e) => { std.test.assert_eq("compile_dev_game v1 failed: ${e}", "", "ok"); return }
+        }
+        assert !built_v1.cache_hit
+        // Second call with identical sources hits the BLAKE3 artifact cache immediately.
+        let .Ok(cached_v1) = compile_dev_game(opts, link_v1) else { assert false; return }
+        assert cached_v1.cache_hit && cached_v1.cache_key == built_v1.cache_key
+
+        // Load v1 GameLibrary and verify `recording_only() == true`.
+        let lib_v1 = match GameLibrary.load(built_v1.path) {
+            .Ok(l) => move l
+            .Err(e) => { std.test.assert_eq("GameLibrary.load v1 failed", e, ""); return }
+        }
+        assert lib_v1.recording_only()
+
+        let plan_v1 = match plan("{\"version\":1}", [world.ScriptActor.of("hero")]) {
+            .Ok(p) => move p
+            .Err(e) => { std.test.assert_eq("plan v1 failed", e, ""); return }
+        }
+        let stage_v1 = match world.ScriptStage.start<GameLibrary>(
+            move plan_v1,
+            move lib_v1,
+            7u32,
+        ) {
+            .Ok(s) => move s
+            .Err(e) => { std.test.assert_eq("ScriptStage.start v1 failed", e, ""); return }
+        }
+
+        // Tick 1: strike pressed -> total = 1 + (weights[13] + 10) = 1 + (7 + 10) = 18.
+        let inp1 = world.StageInput.none()
+        inp1.controls = [world.SeenControl { name: "strike", seat: 0u32, value: 1.0f32, subtick: 0.0f32, flags: pe.CONTROL_HELD | pe.CONTROL_PRESSED }]
+        fine(stage_v1.step_with(move inp1))
+        let rep1 = state_text(mut stage_v1, "world")
+        assert rep1 == "{\"tick\":1,\"total\":18,\"count\":2,\"damage\":10}"
+
+        // Verify zero-copy `keep` / `back` rollback preserves `Level` and exact state across repeated rollbacks.
+        let before_trap = stage_v1.digest()
+        let trap_in = world.StageInput.none()
+        trap_in.controls = [world.SeenControl { name: "trap", seat: 0u32, value: 1.0f32, subtick: 0.0f32, flags: pe.CONTROL_HELD | pe.CONTROL_PRESSED }]
+        let why_trap = stage_v1.step_with(move trap_in) ?? ""
+        assert why_trap.contains("bounds_check")
+        assert stage_v1.digest() == before_trap
+        assert state_text(mut stage_v1, "world") == rep1
+
+        // Verify generated `pe_game_entry` strips `Level` before clone and transfers it on `pe_game_back`.
+        let entry_src = generate_dev_game_entry(link_v1)
+        assert entry_src.contains("take_level(mut g)\n    let copy = g.clone()")
+        assert entry_src.contains("put_level(mut again, move live_level)")
+        assert entry_src.contains("pe_game_recording_only() -> u32 { 1u32 }")
+
+        // Normal checkpoint keep + step + back + step continues cleanly with intact Level.
+        let saved_tick = stage_v1.seen.tick
+        let cp = match stage_v1.run.keep() {
+            .Ok(k) => move k
+            .Err(e) => { std.test.assert_eq("keep failed: ${e}", "", "ok"); return }
+        }
+        fine(stage_v1.step())
+        let rep2 = state_text(mut stage_v1, "world")
+        assert rep2 != rep1
+        for _ in 0u32..16u32 {
+            assert stage_v1.run.back(cp)
+            stage_v1.seen.tick = saved_tick
+            assert state_text(mut stage_v1, "world") == rep1
+            fine(stage_v1.step())
+            assert state_text(mut stage_v1, "world") == rep2
+        }
+        stage_v1.run.forget(move cp)
+
+        // Worker isolation: spawn a fresh worker from the same loaded dylib image.
+        let worker_prog = match stage_v1.run.program.worker_program() {
+            .Ok(w) => move w
+            .Err(e) => { std.test.assert_eq("worker_program failed: ${e}", "", "ok"); return }
+        }
+        let worker_run = match stage_v1.run.with_program(move worker_prog, 7u32) {
+            .Ok(w) => move w
+            .Err(e) => { std.test.assert_eq("with_program failed: ${e}", "", "ok"); return }
+        }
+        let .Ok(w_state) = worker_run.state_of(0u32) else { assert false; return }
+        assert w_state.0 == "{\"tick\":0,\"total\":1,\"count\":1,\"damage\":10}"
+        worker_run.close()
+
+        // Edit `DAMAGE` from 10 -> 25 and recompile warm (v1 -> v2 hot-reload).
+        let game_src_v2 = game_src_v1.replace("DAMAGE: i64 = 10i64", "DAMAGE: i64 = 25i64")
+        assert dev_test_write("${tmp}/arena-game/src/game.blood", game_src_v2)
+        let .Ok(link_v2) = DevLink.load(manifest_path) else { assert false; return }
+        assert link_v2.game_digest != link_v1.game_digest
+        let built_v2 = match compile_dev_game(opts, link_v2) {
+            .Ok(b) => move b
+            .Err(e) => { std.test.assert_eq("compile_dev_game v2 failed", e, ""); return }
+        }
+        assert !built_v2.cache_hit && built_v2.cache_key != built_v1.cache_key
+        let lib_v2 = match GameLibrary.load(built_v2.path) {
+            .Ok(l) => move l
+            .Err(e) => { std.test.assert_eq("GameLibrary.load v2 failed", e, ""); return }
+        }
+        assert lib_v2.recording_only()
+        let plan_v2 = match plan("{\"version\":1}", [world.ScriptActor.of("hero")]) {
+            .Ok(p) => move p
+            .Err(e) => { std.test.assert_eq("plan v2 failed", e, ""); return }
+        }
+        let stage_v2 = match world.ScriptStage.start<GameLibrary>(
+            move plan_v2,
+            move lib_v2,
+            7u32,
+        ) {
+            .Ok(s) => move s
+            .Err(e) => { std.test.assert_eq("ScriptStage.start v2 failed", e, ""); return }
+        }
+        let inp2 = world.StageInput.none()
+        inp2.controls = [world.SeenControl { name: "strike", seat: 0u32, value: 1.0f32, subtick: 0.0f32, flags: pe.CONTROL_HELD | pe.CONTROL_PRESSED }]
+        fine(stage_v2.step_with(move inp2))
+        // total = 1 + (7 + 25) = 33 with v2 damage!
+        assert state_text(mut stage_v2, "world") == "{\"tick\":1,\"total\":33,\"count\":2,\"damage\":25}"
+
+        // Broken edit is rejected cleanly while live v1 and v2 instances remain completely intact!
+        assert dev_test_write("${tmp}/arena-game/src/game.blood", "namespace arena_game\npub fn broken( { }\n")
+        let .Ok(link_bad) = DevLink.load(manifest_path) else { assert false; return }
+        assert compile_dev_game(opts, link_bad).is_err()
+        fine(stage_v1.step())
+        fine(stage_v2.step())
+        stage_v1.run.close()
+        stage_v2.run.close()
+    }
+}
+
+test "compile_dev_menu and MenuLibrary run venom:<pkg> through UiScriptRuntime and hot-reload v1->v2" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, GameDlRaw, std.Unsafe } {
+        let tmp = "${temp_dir()}/pe-dev-menu-e2e-${std.sys.Process.pid()}"
+        let cache = "${tmp}/cache"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+        let game_pkg = "Package { name: \"menu-host\", caps: [], deps: [Dep { name: \"pe-play\", caps: [] }] }\n"
+        let game_src = "namespace menu_host\npub struct State { pub ticks: u32 = 0u32 }\npub fn start() -> State { State {} }\npub fn step(mut s: State, mut f: pe.Frame) { s.ticks = f.tick }\npub fn report(s: State) -> str { std.json.encode(s.ticks) }\n"
+        let menu_pkg = "Package { name: \"test-menu\", caps: [], deps: [Dep { name: \"interface\", caps: [] }] }\n"
+        let menu_src_v1 = r#"namespace test_menu
+pub fn view(game: std.json.Value, _frame: std.json.Value, state: std.json.Value) -> Vec<interface.Piece> {
+    let phase = interface.j_get_str(game, "phase") ?? "menu"
+    let clicks = interface.j_get_u64(state, "clicks") ?? 0u64
+    let kids = Vec.new<interface.Piece>()
+    let bp = interface.j_obj_kv([("id", interface.j_str("go")), ("onPress", interface.j_str("go"))])
+    kids.push(interface.Piece.element("button", bp, "Launch v1", Vec.new<interface.Piece>()))
+    let tp = interface.j_obj_kv([("id", interface.j_str("status"))])
+    kids.push(interface.Piece.element("text", tp, "v1:${phase}:${clicks}", Vec.new<interface.Piece>()))
+    let roots = Vec.new<interface.Piece>()
+    roots.push(interface.Piece.element("screen", interface.j_empty_obj(), "", move kids))
+    roots
+}
+pub fn handle(event: std.json.Value, _game: std.json.Value, _frame: std.json.Value, mut state: std.json.Value) -> Vec<std.json.Value> {
+    let action = interface.j_get_str(event, "action") ?? ""
+    if action == "boom" {
+        let empty: Vec<u64> = []
+        let _ = empty[7u64]
+    }
+    let clicks = (interface.j_get_u64(state, "clicks") ?? 0u64) + 1u64
+    state = interface.j_set(state, "clicks", interface.j_u64(clicks))
+    let cmds = Vec.new<std.json.Value>()
+    if action == "go" {
+        cmds.push(interface.j_obj_kv([
+            ("kind", interface.j_str("platform")),
+            ("name", interface.j_str("start")),
+            ("version", interface.j_u64(1u64)),
+        ]))
+    }
+    cmds
+}
+"#
+        let manifest_path = "${tmp}/link.json"
+        let manifest_json = r#"{
+    "game": "menu-demo",
+    "rules": "game",
+    "package": "menu-host",
+    "namespace": "menu_host",
+    "menu": { "package": "test-menu", "namespace": "test_menu" },
+    "packages": {
+        "menu-host": "host",
+        "test-menu": "menu"
+    }
+}"#
+        assert dev_test_write("${tmp}/host/package.blood", game_pkg)
+        assert dev_test_write("${tmp}/host/src/game.blood", game_src)
+        assert dev_test_write("${tmp}/menu/package.blood", menu_pkg)
+        assert dev_test_write("${tmp}/menu/src/menu.blood", menu_src_v1)
+        assert dev_test_write(manifest_path, manifest_json)
+
+        let .Ok(link_v1) = DevLink.load(manifest_path) else { assert false; return }
+        assert link_v1.menu_entry() == .Some("venom:test-menu")
+        assert !link_v1.menu_digest.is_empty()
+
+        let opts = dev_test_options(cache, "menu-demo")
+        let built_v1 = match compile_dev_menu(opts, link_v1) {
+            .Ok(b) => move b
+            .Err(e) => { std.test.assert_eq("compile_dev_menu v1 failed: ${e}", "", "ok"); return }
+        }
+        assert !built_v1.cache_hit && built_v1.entry == "venom:test-menu"
+        let .Ok(cached_v1) = compile_dev_menu(opts, link_v1) else { assert false; return }
+        assert cached_v1.cache_hit && cached_v1.cache_key == built_v1.cache_key
+
+        // Mismatched expected_entry is rejected.
+        assert MenuLibrary.load(built_v1.path, "venom:wrong").is_err()
+
+        let lib_v1 = match MenuLibrary.load(built_v1.path, "venom:test-menu") {
+            .Ok(l) => move l
+            .Err(e) => { std.test.assert_eq("MenuLibrary.load v1 failed", e, ""); return }
+        }
+        let pkg = interface.Package.empty()
+        pkg.config.entry = "venom:test-menu"
+        pkg.config.initial = interface.j_obj_kv([("clicks", interface.j_u64(0u64))])
+
+        let rt = pe_menu.UiScriptRuntime.from_package_with_menu(pkg, .Some(lib_v1.entry.clone()))
+        assert rt.active && rt.linked && rt.error.is_empty()
+
+        let game_model = interface.j_obj_kv([("phase", interface.j_str("menu"))])
+        let host_v1: Option<view MenuLibrary> = .Some(lib_v1)
+        let (roots1, _) = rt.eval_view_with(game_model, host_v1)
+        assert rt.error.is_empty() && roots1.len() == 1u64 && roots1[0u64].children.len() == 2u64
+        assert roots1[0u64].children[0u64].text == "Launch v1"
+        assert roots1[0u64].children[1u64].text == "v1:menu:0"
+
+        // Click event mutates state and emits command.
+        let click = interface.j_obj_kv([("action", interface.j_str("go"))])
+        let cmds1 = rt.eval_handle_with(click, game_model, host_v1)
+        assert rt.error.is_empty() && cmds1.len() == 1u64
+        assert interface.j_get_u64(cmds1[0u64], "version") == .Some(1u64)
+        assert interface.j_get_u64(rt.state, "clicks") == .Some(1u64)
+
+        // Trap inside menu handler is caught cleanly without crashing host.
+        let boom = interface.j_obj_kv([("action", interface.j_str("boom"))])
+        let boom_cmds = rt.eval_handle_with(boom, game_model, host_v1)
+        assert boom_cmds.is_empty() && rt.error.contains("menu trapped")
+
+        // Edit menu source v1 -> v2 (game digest stays UNCHANGED, menu digest changes!).
+        let menu_src_v2 = menu_src_v1
+            .replace("Launch v1", "Launch v2")
+            .replace(r#"v1:${phase}:${clicks}"#, r#"v2:${phase}:${clicks}"#)
+            .replace("(\"version\", interface.j_u64(1u64))", "(\"version\", interface.j_u64(2u64))")
+        assert dev_test_write("${tmp}/menu/src/menu.blood", menu_src_v2)
+        let .Ok(link_v2) = DevLink.load(manifest_path) else { assert false; return }
+        assert link_v2.game_digest == link_v1.game_digest
+        assert link_v2.menu_digest != link_v1.menu_digest
+
+        let built_v2 = match compile_dev_menu(opts, link_v2) {
+            .Ok(b) => move b
+            .Err(e) => { std.test.assert_eq("compile_dev_menu v2 failed: ${e}", "", "ok"); return }
+        }
+        assert !built_v2.cache_hit && built_v2.cache_key != built_v1.cache_key
+        let lib_v2 = match MenuLibrary.load(built_v2.path, "venom:test-menu") {
+            .Ok(l) => move l
+            .Err(e) => { std.test.assert_eq("MenuLibrary.load v2 failed", e, ""); return }
+        }
+
+        let kept_state = rt.state.clone()
+        let rt2 = pe_menu.UiScriptRuntime.from_package_with_menu(pkg, .Some(lib_v2.entry.clone()))
+        rt2.state = move kept_state
+        let host_v2: Option<view MenuLibrary> = .Some(lib_v2)
+        let (roots2, _) = rt2.eval_view_with(game_model, host_v2)
+        assert rt2.error.is_empty() && roots2[0u64].children[0u64].text == "Launch v2"
+        assert roots2[0u64].children[1u64].text == "v2:menu:1"
+        let cmds2 = rt2.eval_handle_with(click, game_model, host_v2)
+        assert rt2.error.is_empty() && cmds2.len() == 1u64
+        assert interface.j_get_u64(cmds2[0u64], "version") == .Some(2u64)
+        assert interface.j_get_u64(rt2.state, "clicks") == .Some(2u64)
+
+        lib_v1.close()
+        // Closed dynamic menu fails gracefully instead of dereferencing freed memory.
+        let closed_v1: Option<view MenuLibrary> = .Some(lib_v1)
+        let (stale_roots, _) = rt.eval_view_with(game_model, closed_v1)
+        assert stale_roots.is_empty() && rt.error.contains("closed")
+        lib_v2.close()
+    }
+}

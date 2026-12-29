@@ -1,0 +1,1214 @@
+/// Dynamic Venom package game & compiled menu compiler (`PE_DEV_GAME`).
+///
+/// Parses the exact same `link.json` manifest schema used by `scripts/link_game.py` (`PE_LINK_GAME`),
+/// enforces identical pure-Venom confinement (`caps: []`, zero `ffi`/`allow_ffi`, valid identifiers,
+/// matching `Package { name: "..." }`), and compiles ONLY the game package (`compile_dev_game`) and
+/// optional compiled `venom:<pkg>` menu (`compile_dev_menu`) into BLAKE3-cached incremental `cdylib`s
+/// so developers can live hot-reload multi-package Venom games on stock unlinked `psychoengine-player`
+/// without rebuilding the player binary.
+namespace pe_script
+
+/// Bump when generated `pe_game_entry` or `pe_menu_entry` dev wrappers change.
+priv const DEV_GAME_WRAPPER_VERSION: u64 = 1u64
+priv const DEV_MENU_WRAPPER_VERSION: u64 = 1u64
+priv const DEV_MENU_FUEL_LIMIT: u64 = 64_000_000u64
+
+pub struct DevMenuSpec {
+    pub package: str
+    pub ns: str
+}
+
+pub struct DevFile {
+    pub rel_path: str
+    pub content: str
+}
+
+pub struct DevPackage {
+    pub name: str
+    pub root: str
+    pub deps: Vec<str>
+    pub files: Vec<DevFile>
+}
+
+pub struct DevLink {
+    pub manifest_path: str
+    pub game: str
+    pub rules: str
+    pub package: str
+    pub ns: str
+    pub level: bool
+    pub menu: Option<DevMenuSpec>
+    pub packages: Vec<DevPackage>
+    /// Exact SHA-256 digest matching `scripts/link_game.py` over manifest metadata + all packages.
+    pub digest: str
+    /// SHA-256 digest over game metadata + transitive dependency closure of `package`.
+    pub game_digest: str
+    /// SHA-256 digest over menu metadata + transitive dependency closure of `menu.package` (empty if no menu).
+    pub menu_digest: str
+    pub directive: str
+}
+
+pub fn DevLink.menu_entry(link: DevLink) -> Option<str> {
+    match link.menu {
+        .Some(m) => .Some("venom:${m.package}")
+        .None => .None
+    }
+}
+
+pub fn DevLink.script(link: DevLink) -> str {
+    let ns = link.ns
+    if link.level {
+        return "${link.directive}\npub struct Session { priv level: Vec<${ns}.Level>, priv state: ${ns}.State }\npub fn start() -> Session {\n    let level = ${ns}.level()\n    let state = ${ns}.start(level)\n    Session { level: [move level], state: move state }\n}\npub fn step(mut s: Session, mut frame: pe.Frame) { ${ns}.step(s.level[0], mut s.state, mut frame) }\npub fn report(s: Session) -> str { ${ns}.report(s.level[0], s.state) }\n"
+    }
+    "${link.directive}\npub fn start() -> ${ns}.State { ${ns}.start() }\npub fn step(mut s: ${ns}.State, mut frame: pe.Frame) { ${ns}.step(mut s, mut frame) }\npub fn report(s: ${ns}.State) -> str { ${ns}.report(s) }\n"
+}
+
+// ---------------------------------------------------------------------------
+// Identifier & Pure-Venom Package Manifest Validation
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+priv fn valid_game_or_rules_id(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() { return false }
+    for c in b {
+        if !(is_ascii_alpha(c) || is_ascii_digit(c) || c == 95u8 || c == 46u8 || c == 45u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_package_name(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() { return false }
+    for c in b {
+        if !(is_ascii_alpha(c) || is_ascii_digit(c) || c == 95u8 || c == 45u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_namespace_name(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() { return false }
+    if !(is_ascii_alpha(b[0u64]) || b[0u64] == 95u8) { return false }
+    for i in 1u64..b.len() {
+        let c = b[i]
+        if !(is_ascii_alpha(c) || is_ascii_digit(c) || c == 95u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv const MT_WORD: u8 = 1u8
+priv const MT_STR: u8 = 2u8
+priv const MT_PUNCT: u8 = 3u8
+
+priv struct ManifestTok {
+    kind: u8
+    text: str
+}
+
+/// Tokenizes a `package.blood` manifest while skipping comments and preserving string contents.
+priv fn manifest_tokens(src: str) -> Vec<ManifestTok> {
+    let b: [u8] = src
+    let n = b.len()
+    let out = Vec.new<ManifestTok>()
+    let i = 0u64
+    while i < n {
+        let c = b[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            i += 1u64
+            continue
+        }
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            i += 2u64
+            while i < n && b[i] != 10u8 { i += 1u64 }
+            continue
+        }
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            i += 2u64
+            while i + 1u64 < n && !(b[i] == 42u8 && b[i + 1u64] == 47u8) { i += 1u64 }
+            if i + 1u64 < n { i += 2u64 } else { i = n }
+            continue
+        }
+        if c == 34u8 {
+            i += 1u64
+            let buf = std.bytes.Bytes.new()
+            while i < n && b[i] != 34u8 {
+                if b[i] == 92u8 && i + 1u64 < n {
+                    i += 1u64
+                    let esc = b[i]
+                    if esc == 110u8 { buf.push_byte(10u8) }
+                    else if esc == 114u8 { buf.push_byte(13u8) }
+                    else if esc == 116u8 { buf.push_byte(9u8) }
+                    else { buf.push_byte(esc) }
+                    i += 1u64
+                } else {
+                    buf.push_byte(b[i])
+                    i += 1u64
+                }
+            }
+            if i < n { i += 1u64 }
+            out.push(ManifestTok { kind: MT_STR, text: buf.into_str_lossy() })
+            continue
+        }
+        if is_ascii_alpha(c) || c == 95u8 {
+            let start = i
+            while i < n && (is_ascii_alpha(b[i]) || is_ascii_digit(b[i]) || b[i] == 95u8) { i += 1u64 }
+            out.push(ManifestTok { kind: MT_WORD, text: std.text.from_utf8_lossy(b[start..i]) })
+            continue
+        }
+        if is_ascii_digit(c) {
+            let start = i
+            while i < n && (is_ascii_digit(b[i]) || is_ascii_alpha(b[i]) || b[i] == 95u8) { i += 1u64 }
+            out.push(ManifestTok { kind: MT_WORD, text: std.text.from_utf8_lossy(b[start..i]) })
+            continue
+        }
+        out.push(ManifestTok { kind: MT_PUNCT, text: std.text.from_utf8_lossy(b[i..i + 1u64]) })
+        i += 1u64
+    }
+    out
+}
+
+/// Validates a pure-Venom `package.blood` (`Package { name: "<expected>", caps: [] }`, zero `ffi:`
+/// or `allow_ffi:`, and no non-empty dependency caps), returning its declared runtime `deps` names.
+priv fn validate_pure_package_manifest(manifest_path: str, declaration: str, expected_name: str) -> Result<Vec<str>, str> {
+    let toks = manifest_tokens(declaration)
+    let n = toks.len()
+    // Reject `ffi:` and `allow_ffi:` anywhere in the package manifest.
+    for i in 0u64..n {
+        if toks[i].kind == MT_WORD && (toks[i].text == "ffi" || toks[i].text == "allow_ffi")
+            && i + 1u64 < n && toks[i + 1u64].kind == MT_PUNCT && toks[i + 1u64].text == ":"
+        {
+            return .Err("Linked package ${expected_name} must be pure Venom (caps: [], no ffi)")
+        }
+    }
+    let pkg_start: Option<u64> = .None
+    for i in 0u64..n {
+        if toks[i].kind == MT_WORD && toks[i].text == "Package"
+            && i + 1u64 < n && toks[i + 1u64].kind == MT_PUNCT && toks[i + 1u64].text == "{"
+        {
+            pkg_start = .Some(i + 2u64)
+            break
+        }
+    }
+    let .Some(start) = pkg_start else {
+        return .Err("${manifest_path} must declare package ${expected_name}")
+    }
+
+    let declared_name = ""
+    let has_empty_caps = false
+    let deps = Vec.new<str>()
+    let depth = 1u32
+    let i = start
+    while i < n && depth > 0u32 {
+        let t = toks[i]
+        if t.kind == MT_PUNCT && t.text == "{" { depth += 1u32; i += 1u64; continue }
+        if t.kind == MT_PUNCT && t.text == "}" { depth -= 1u32; i += 1u64; continue }
+        if depth == 1u32 && t.kind == MT_WORD && i + 2u64 < n
+            && toks[i + 1u64].kind == MT_PUNCT && toks[i + 1u64].text == ":"
+        {
+            if t.text == "name" && toks[i + 2u64].kind == MT_STR {
+                declared_name = toks[i + 2u64].text.clone()
+                i += 3u64
+                continue
+            }
+            if t.text == "caps" {
+                if toks[i + 2u64].kind == MT_PUNCT && toks[i + 2u64].text == "["
+                    && i + 3u64 < n && toks[i + 3u64].kind == MT_PUNCT && toks[i + 3u64].text == "]"
+                {
+                    has_empty_caps = true
+                    i += 4u64
+                    continue
+                }
+                return .Err("Linked package ${expected_name} must be pure Venom (caps: [], no ffi)")
+            }
+            if t.text == "deps" && toks[i + 2u64].kind == MT_PUNCT && toks[i + 2u64].text == "[" {
+                let bdepth = 1u32
+                let k = i + 3u64
+                while k < n && bdepth > 0u32 {
+                    let tk = toks[k]
+                    if tk.kind == MT_PUNCT && tk.text == "[" { bdepth += 1u32; k += 1u64; continue }
+                    if tk.kind == MT_PUNCT && tk.text == "]" { bdepth -= 1u32; k += 1u64; continue }
+                    if tk.kind == MT_WORD && tk.text == "Dep"
+                        && k + 1u64 < n && toks[k + 1u64].kind == MT_PUNCT && toks[k + 1u64].text == "{"
+                    {
+                        let ddepth = 1u32
+                        let m = k + 2u64
+                        while m < n && ddepth > 0u32 {
+                            let tm = toks[m]
+                            if tm.kind == MT_PUNCT && tm.text == "{" { ddepth += 1u32; m += 1u64; continue }
+                            if tm.kind == MT_PUNCT && tm.text == "}" { ddepth -= 1u32; m += 1u64; continue }
+                            if ddepth == 1u32 && tm.kind == MT_WORD && m + 2u64 < n
+                                && toks[m + 1u64].kind == MT_PUNCT && toks[m + 1u64].text == ":"
+                            {
+                                if tm.text == "name" && toks[m + 2u64].kind == MT_STR {
+                                    let dep_name = toks[m + 2u64].text.clone()
+                                    if !listed(dep_name, deps) { deps.push(move dep_name) }
+                                    m += 3u64
+                                    continue
+                                }
+                                if tm.text == "caps" {
+                                    if !(toks[m + 2u64].kind == MT_PUNCT && toks[m + 2u64].text == "["
+                                        && m + 3u64 < n && toks[m + 3u64].kind == MT_PUNCT && toks[m + 3u64].text == "]")
+                                    {
+                                        return .Err("Linked package ${expected_name} must be pure Venom (caps: [], no ffi)")
+                                    }
+                                    m += 4u64
+                                    continue
+                                }
+                            }
+                            m += 1u64
+                        }
+                        k = m
+                        continue
+                    }
+                    k += 1u64
+                }
+                i = k
+                continue
+            }
+        }
+        i += 1u64
+    }
+    if declared_name != expected_name {
+        return .Err("${manifest_path} must declare package ${expected_name}")
+    }
+    if !has_empty_caps {
+        return .Err("Linked package ${expected_name} must be pure Venom (caps: [], no ffi)")
+    }
+    .Ok(move deps)
+}
+
+// ---------------------------------------------------------------------------
+// Path & Recursive Source Tree Helpers
+// ---------------------------------------------------------------------------
+
+priv fn parent_of(path: str) -> str {
+    let clean = normalize_slashes(path)
+    let b: [u8] = clean
+    let end = b.len()
+    while end > 1u64 && b[end - 1u64] == 47u8 { end -= 1u64 }
+    let i = end
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == 47u8 {
+            if i == 0u64 { return "/" }
+            if i == 2u64 && b[1u64] == 58u8 { return clean[0u64..3u64].clone() }
+            return clean[0u64..i].clone()
+        }
+    }
+    "."
+}
+
+priv fn is_absolute_path(path: str) -> bool {
+    let b: [u8] = path
+    if b.is_empty() { return false }
+    if b[0u64] == 47u8 || b[0u64] == 92u8 { return true }
+    b.len() >= 3u64 && is_ascii_alpha(b[0u64]) && b[1u64] == 58u8 && (b[2u64] == 47u8 || b[2u64] == 92u8)
+}
+
+priv fn join_rel(base: str, rel: str) -> str {
+    if is_absolute_path(rel) { return normalize_slashes(rel) }
+    let clean_base = normalize_slashes(base)
+    let clean_rel = normalize_slashes(rel)
+    if clean_base.ends_with("/") { "${clean_base}${clean_rel}" } else { "${clean_base}/${clean_rel}" }
+}
+
+priv fn collect_blood_recursive(
+    root: str,
+    rel_dir: str,
+    mut out: Vec<DevFile>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let dir = if rel_dir.is_empty() { root.clone() } else { "${root}/${rel_dir}" }
+    let entries = std.sys.Fs.list(dir) catch {
+        _ => return .Err("cannot list directory '${dir}'")
+    }
+    let names = Vec.with_capacity<str>(entries.len())
+    for e in entries { names.push(e.name.clone()) }
+    names.sort_by({ a: str, b: str => a.cmp(b) })
+    for name in names {
+        if name.starts_with(".") || name == "target" || name == "tests" || name == "export_tests" {
+            continue
+        }
+        let rel = if rel_dir.is_empty() { name.clone() } else { "${rel_dir}/${name}" }
+        let full = "${root}/${rel}"
+        let st = std.sys.Fs.lstat(full) catch { _ => continue }
+        if st.kind is std.sys.FileKind.Dir {
+            collect_blood_recursive(root, rel, mut out)?
+        } else if st.kind is std.sys.FileKind.File {
+            if !name.ends_with(".blood") || name.ends_with("_tests.blood") { continue }
+            let text = std.sys.Fs.read_text(full) catch {
+                _ => return .Err("cannot read '${full}'")
+            }
+            out.push(DevFile { rel_path: move rel, content: move text })
+        }
+    }
+    .Ok(())
+}
+
+/// Removes any stale `.blood` files inside `dir` not present in `expected_rel_paths`.
+priv fn prune_stale_files(root: str, rel_dir: str, keep: [str]) needs { std.sys.Fs } {
+    let dir = if rel_dir.is_empty() { root.clone() } else { "${root}/${rel_dir}" }
+    let entries = std.sys.Fs.list(dir) catch { _ => return }
+    for e in entries {
+        let rel = if rel_dir.is_empty() { e.name.clone() } else { "${rel_dir}/${e.name}" }
+        let full = "${root}/${rel}"
+        let st = std.sys.Fs.lstat(full) catch { _ => continue }
+        if st.kind is std.sys.FileKind.Dir {
+            prune_stale_files(root, rel, keep)
+        } else if st.kind is std.sys.FileKind.File && e.name.ends_with(".blood") {
+            if !listed(rel, keep) {
+                std.sys.Fs.remove(full) catch { _ => {} }
+            }
+        }
+    }
+}
+
+priv fn python_json_str_list(items: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8) // '['
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(std.json.encode<str>(items[i]))
+    }
+    out.push_byte(93u8) // ']'
+    out.into_str_lossy()
+}
+
+priv fn find_dev_package(pkgs: [DevPackage], name: str) -> Option<u64> {
+    for i in 0u64..pkgs.len() {
+        if pkgs[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Returns sorted package indices in the transitive dependency closure of `root_pkg` inside `pkgs`.
+priv fn dev_package_closure(pkgs: [DevPackage], root_pkg: str) -> Vec<u64> {
+    let seen = Vec.new<u64>()
+    let queue = Vec.new<str>()
+    queue.push(root_pkg.clone())
+    let head = 0u64
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1u64
+        let .Some(idx) = find_dev_package(pkgs, cur) else { continue }
+        let already = for s in seen { if s == idx { break true } } else { false }
+        if already { continue }
+        seen.push(idx)
+        for dep in pkgs[idx].deps {
+            if find_dev_package(pkgs, dep) is .Some(_) {
+                queue.push(dep.clone())
+            }
+        }
+    }
+    seen.sort_by({ a: u64, b: u64 => pkgs[a].name.cmp(pkgs[b].name) })
+    seen
+}
+
+priv fn hash_package_subset(
+    header: str,
+    pkgs: [DevPackage],
+    indices: [u64],
+) -> str {
+    let entries = Vec.new<(str, str)>()
+    for idx in indices {
+        let p = pkgs[idx]
+        for f in p.files {
+            entries.push(("${p.name}/${f.rel_path}", f.content.clone()))
+        }
+    }
+    entries.sort_by({ a: (str, str), b: (str, str) => a.0.cmp(b.0) })
+    let h = pe_codec.Sha256Hasher.new()
+    h.update_str(header)
+    for item in entries {
+        h.update_str(item.0)
+        h.update([0u8])
+        let content_bytes: [u8] = item.1
+        let fh = pe_codec.sha256_bytes(content_bytes)
+        h.update(fh)
+    }
+    h.finish_hex()
+}
+
+// ---------------------------------------------------------------------------
+// Manifest Loading (`DevLink.load`) & Fast Digest Poll (`dev_link_digests`)
+// ---------------------------------------------------------------------------
+
+priv fn checked_str_field(v: std.json.Value, key: str) -> Result<str, str> {
+    match v.get_view(key) {
+        .Some(.Str { value }) => .Ok(value.clone())
+        _ => .Err("Invalid ${key} in linked game manifest")
+    }
+}
+
+/// Parses and validates a `PE_DEV_GAME` / `PE_LINK_GAME` JSON manifest (1:1 schema with
+/// `scripts/link_game.py`), verifying every package is pure Venom and computing deterministic
+/// whole-manifest, game-closure, and menu-closure SHA-256 digests.
+pub fn DevLink.load(path: str) -> Result<DevLink, str> needs { std.sys.Fs } {
+    if path.trim().is_empty() {
+        return .Err("PE_DEV_GAME manifest path is empty")
+    }
+    let resolved = std.sys.Fs.resolve(path) catch {
+        _ => return .Err("Cannot resolve linked game manifest '${path}'")
+    }
+    let raw = std.sys.Fs.read_text(resolved) catch {
+        _ => return .Err("Cannot read linked game manifest '${resolved}'")
+    }
+    let config = std.json.Value.parse(raw) catch {
+        _ => return .Err("Invalid JSON in linked game manifest '${resolved}'")
+    }
+    if !config.is_object() {
+        return .Err("Linked game manifest must be a JSON object")
+    }
+    let game = checked_str_field(config, "game")?
+    if !valid_game_or_rules_id(game) { return .Err("Invalid game in linked game manifest") }
+    let rules = checked_str_field(config, "rules")?
+    if !valid_game_or_rules_id(rules) { return .Err("Invalid rules in linked game manifest") }
+    let pkg_name = checked_str_field(config, "package")?
+    if !valid_package_name(pkg_name) { return .Err("Invalid package in linked game manifest") }
+    let ns = checked_str_field(config, "namespace")?
+    if !valid_namespace_name(ns) { return .Err("Invalid namespace in linked game manifest") }
+
+    let menu_opt: Option<DevMenuSpec> = match config.get_view("menu") {
+        .None => .None
+        .Some(mv) => {
+            if !mv.is_object() {
+                return .Err("Linked menu needs a package and namespace")
+            }
+            let mp = checked_str_field(mv.to_owned(), "package")?
+            if !valid_package_name(mp) { return .Err("Invalid menu package in linked game manifest") }
+            let mns = checked_str_field(mv.to_owned(), "namespace")?
+            if !valid_namespace_name(mns) { return .Err("Invalid menu namespace in linked game manifest") }
+            .Some(DevMenuSpec { package: move mp, ns: move mns })
+        }
+    }
+
+    let level = match config.get_view("level") {
+        .None => false
+        .Some(.Bool { value }) => value
+        .Some(_) => return .Err("Linked level must be a boolean")
+    }
+
+    let .Some(.Object { keys: pkg_keys, values: pkg_vals }) = config.get_view("packages") else {
+        return .Err("Linked game package missing from packages")
+    }
+    let manifest_dir = parent_of(resolved)
+    let packages = Vec.with_capacity<DevPackage>(pkg_keys.len())
+    let has_game_pkg = false
+    let has_menu_pkg = menu_opt is .None
+    for i in 0u64..pkg_keys.len() {
+        let name = pkg_keys[i].clone()
+        if !valid_package_name(name) {
+            return .Err("Invalid package name in linked game manifest")
+        }
+        let .Str { value: rel_raw } = pkg_vals[i] else {
+            return .Err("Invalid package path for ${name} in linked game manifest")
+        }
+        let rel = rel_raw.clone()
+        if name == pkg_name { has_game_pkg = true }
+        if menu_opt is .Some(m) && name == m.package { has_menu_pkg = true }
+        let pkg_root = std.sys.Fs.resolve(join_rel(manifest_dir, rel)) catch {
+            _ => return .Err("Cannot resolve package directory '${rel}' for ${name}")
+        }
+        let manifest_file = "${pkg_root}/package.blood"
+        let declaration = std.sys.Fs.read_text(manifest_file) catch {
+            _ => return .Err("Missing package.blood for ${name} at '${manifest_file}'")
+        }
+        let deps = validate_pure_package_manifest(manifest_file, declaration, name)?
+        let src_dir = "${pkg_root}/src"
+        if !(std.sys.Fs.exists(src_dir) catch { _ => false }) {
+            return .Err("No sources for ${name}")
+        }
+        let files = Vec.new<DevFile>()
+        collect_blood_recursive(pkg_root, "src", mut files)?
+        if files.is_empty() {
+            return .Err("No sources for ${name}")
+        }
+        files.push(DevFile { rel_path: "package.blood", content: move declaration })
+        files.sort_by({ a: DevFile, b: DevFile => a.rel_path.cmp(b.rel_path) })
+        packages.push(DevPackage { name: move name, root: move pkg_root, deps: move deps, files: move files })
+    }
+    if !has_game_pkg {
+        return .Err("Linked game package missing from packages")
+    }
+    if !has_menu_pkg {
+        return .Err("Linked menu package missing from packages")
+    }
+    packages.sort_by({ a: DevPackage, b: DevPackage => a.name.cmp(b.name) })
+
+    // Compute exact `scripts/link_game.py`-compatible whole-manifest SHA-256 digest.
+    let all_idx: Vec<u64> = [i for i in 0u64..packages.len()]
+    let whole_head = std.bytes.Bytes.new()
+    whole_head.push_str(python_json_str_list([game.clone(), rules.clone(), pkg_name.clone(), ns.clone()]))
+    if menu_opt is .Some(m) {
+        whole_head.push_str(python_json_str_list([m.package.clone(), m.ns.clone()]))
+    }
+    if level {
+        whole_head.push_str("level-v1")
+    }
+    let digest = hash_package_subset(whole_head.into_str_lossy(), packages.view_of(), all_idx.view_of())
+
+    // Compute selective game-only and menu-only digests for independent hot-reload.
+    let game_idx = dev_package_closure(packages.view_of(), pkg_name)
+    let game_head = "${python_json_str_list([game.clone(), rules.clone(), pkg_name.clone(), ns.clone()])}${if level { "level-v1" } else { "" }}"
+    let game_digest = hash_package_subset(game_head, packages.view_of(), game_idx.view_of())
+
+    let menu_digest = match menu_opt {
+        .Some(m) => {
+            let menu_idx = dev_package_closure(packages.view_of(), m.package)
+            hash_package_subset(python_json_str_list([m.package.clone(), m.ns.clone()]), packages.view_of(), menu_idx.view_of())
+        }
+        .None => ""
+    }
+
+    let directive = match menu_opt {
+        .Some(m) => "// @linked ${pkg_name} ${digest}\n// @menu venom:${m.package}"
+        .None => "// @linked ${pkg_name} ${digest}"
+    }
+
+    .Ok(DevLink {
+        manifest_path: move resolved
+        game: move game
+        rules: move rules
+        package: move pkg_name
+        ns: move ns
+        level
+        menu: move menu_opt
+        packages: move packages
+        digest: move digest
+        game_digest: move game_digest
+        menu_digest: move menu_digest
+        directive: move directive
+    })
+}
+
+/// Computes the current `(game_digest, menu_digest)` of a `PE_DEV_GAME` manifest for lightweight
+/// file-change polling without compiling any code.
+pub fn dev_link_digests(path: str) -> Result<(str, str), str> needs { std.sys.Fs } {
+    let link = DevLink.load(path)?
+    .Ok((link.game_digest, link.menu_digest))
+}
+
+// ---------------------------------------------------------------------------
+// Engine Checkout Pure-Venom Dependency Resolution
+// ---------------------------------------------------------------------------
+
+priv fn looks_like_engine_root(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    (std.sys.Fs.exists("${dir}/packages/interface/package.blood") catch { _ => false })
+        && (std.sys.Fs.exists("${dir}/packages/pe-codec/package.blood") catch { _ => false })
+}
+
+priv fn walk_up_engine_root(start: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = normalize_slashes(start)
+    for _ in 0u32..16u32 {
+        if looks_like_engine_root(cur) { return .Some(cur) }
+        let up = parent_of(cur)
+        if up == cur || up == "." { break }
+        cur = up
+    }
+    .None
+}
+
+priv fn find_engine_root() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("ENGINE_HOME") is .Some(home) && !home.is_empty() {
+        let clean = normalize_slashes(home)
+        if looks_like_engine_root(clean) { return .Some(clean) }
+    }
+    if (try std.sys.Fs.resolve(".")) is .Ok(cwd) {
+        if walk_up_engine_root(cwd) is .Some(found) { return .Some(found) }
+    }
+    if (try std.sys.Process.self_path()) is .Ok(exe) && !exe.is_empty() {
+        if walk_up_engine_root(parent_of(exe)) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+priv struct StagedEnginePkg {
+    name: str
+    /// Workspace-relative directory (`"packages/<name>"` or `"pkg/<name>"`) so `Batch` globs
+    /// like `"pkg/abi/*.blood"` stay inside their package!
+    member_dir: str
+    files: Vec<DevFile>
+}
+
+/// Resolves transitive pure-Venom engine packages needed by `seed_deps` (excluding packages
+/// already in `dev_pkgs` and excluding `pe-play`, which is staged from embedded `PLAY_FILES`).
+priv fn resolve_engine_deps(
+    seed_deps: [str],
+    dev_pkgs: [DevPackage],
+) -> Result<Vec<StagedEnginePkg>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out = Vec.new<StagedEnginePkg>()
+    let queue = Vec.new<str>()
+    for d in seed_deps {
+        if d != "pe-play" && find_dev_package(dev_pkgs, d) is .None && !listed(d, queue) {
+            queue.push(d.clone())
+        }
+    }
+    if queue.is_empty() { return .Ok(move out) }
+    let .Some(engine_root) = find_engine_root() else {
+        return .Err("Cannot locate PsychoEngine checkout for pure-Venom dependency '${queue[0u64]}' (set ENGINE_HOME)")
+    }
+    let resolved_names = Vec.new<str>()
+    let head = 0u64
+    while head < queue.len() {
+        let dep = queue[head]
+        head += 1u64
+        if dep == "pe-play" || find_dev_package(dev_pkgs, dep) is .Some(_) || listed(dep, resolved_names) {
+            continue
+        }
+        let member_dir = ""
+        let pkg_dir = ""
+        if std.sys.Fs.exists("${engine_root}/packages/${dep}/package.blood") catch { _ => false } {
+            member_dir = "packages/${dep}"
+            pkg_dir = "${engine_root}/packages/${dep}"
+        } else if std.sys.Fs.exists("${engine_root}/pkg/${dep}/package.blood") catch { _ => false } {
+            member_dir = "pkg/${dep}"
+            pkg_dir = "${engine_root}/pkg/${dep}"
+        } else {
+            return .Err("Unknown dependency '${dep}' in PE_DEV_GAME package (not in packages map or engine pure packages)")
+        }
+        let manifest_path = "${pkg_dir}/package.blood"
+        let decl = std.sys.Fs.read_text(manifest_path) catch {
+            _ => return .Err("Cannot read engine package manifest '${manifest_path}'")
+        }
+        let sub_deps = validate_pure_package_manifest(manifest_path, decl, dep)?
+        let files = Vec.new<DevFile>()
+        collect_blood_recursive(pkg_dir, "", mut files)?
+        files.sort_by({ a: DevFile, b: DevFile => a.rel_path.cmp(b.rel_path) })
+        resolved_names.push(dep.clone())
+        out.push(StagedEnginePkg { name: dep.clone(), member_dir: move member_dir, files: move files })
+        for sd in sub_deps {
+            if sd != "pe-play" && find_dev_package(dev_pkgs, sd) is .None && !listed(sd, queue) {
+                queue.push(sd.clone())
+            }
+        }
+    }
+    out.sort_by({ a: StagedEnginePkg, b: StagedEnginePkg => a.member_dir.cmp(b.member_dir) })
+    .Ok(move out)
+}
+
+priv fn write_staged_files(pkg_dir: str, files: [DevFile]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(pkg_dir)?
+    let keep = Vec.with_capacity<str>(files.len())
+    for f in files {
+        keep.push(f.rel_path.clone())
+        let dst = "${pkg_dir}/${f.rel_path}"
+        let dir = parent_of(dst)
+        std.sys.Fs.make_dir_all(dir)?
+        put_text(dst, f.content)?
+    }
+    prune_stale_files(pkg_dir, "", keep.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic Game Package Compiler (`compile_dev_game`)
+// ---------------------------------------------------------------------------
+
+priv const DEV_ENTRY_COMMON: str = r#"fn fetch(mut l: pe.Lent, mut at: u64) needs { std.Unsafe } { l = std.ffi.Ptr.from_raw<pe.Lent>(at).read() }
+fn run_with_blank(mut b: pe.Blank, mut g: Scripts, at: u64) -> i64 needs { std.Unsafe } {
+    let l = pe.Lent {
+        call: pe.CallRow.new(0u32), shape: 0u64
+        texts: b.texts.slice_mut(0u64, 0u64), words: b.words.slice_mut(0u64, 0u64), index: b.index.slice_mut(0u64, 0u64), holders: b.holders.slice_mut(0u64, 0u64)
+        actors: b.actors.slice_mut(0u64, 0u64), poses: b.poses.slice_mut(0u64, 0u64), bodies: b.bodies.slice_mut(0u64, 0u64), looks: b.looks.slice_mut(0u64, 0u64)
+        links: b.links.slice_mut(0u64, 0u64), order: b.order.slice_mut(0u64, 0u64), owners: b.owners.slice_mut(0u64, 0u64), due: b.due.slice_mut(0u64, 0u64)
+        messages: b.messages.slice_mut(0u64, 0u64), contacts: b.contacts.slice_mut(0u64, 0u64), values: b.values.slice_mut(0u64, 0u64), notes: b.notes.slice_mut(0u64, 0u64)
+        controls: b.controls.slice_mut(0u64, 0u64), pools: b.pools.slice_mut(0u64, 0u64), methods: b.methods.slice_mut(0u64, 0u64), mark: pe.mark_nobody
+        data: b.data.slice_mut(0u64, 0u64), desk: 0u64, ask: pe.ask_nobody, take: pe.take_nothing
+    }
+    let a = at
+    fetch(mut l, mut a)
+    l.call.flags = l.call.flags | pe.CALL_ALONE
+    std.fuel.disable()
+    enter(mut g, move l)
+}
+@export("pe_game_enter")
+pub fn pe_game_enter(live: u64, at: u64) -> i64 {
+    provide { std.Unsafe } {
+        let b = pe.Blank.new()
+        let taken = std.hot.try_box_take<Scripts>(live)
+        let .Some(g) = move taken else { return -1i64 }
+        let code = run_with_blank(mut b, mut g, at)
+        let _ = std.hot.try_box_put<Scripts>(live, move g)
+        code
+    }
+}
+@derive(Copy)
+struct TooDeep { stop: fn(u64) -> i64 }
+fn script_calls_itself(at: u64) -> i64 {
+    let none: Vec<i64> = []
+    none[at]
+}
+@export("pe_game_too_deep")
+pub fn pe_game_too_deep(at: u64) { provide { std.Unsafe } { std.ffi.MutPtr.from_raw<TooDeep>(at).write(TooDeep { stop: script_calls_itself }) } }
+@export("pe_game_drop")
+pub fn pe_game_drop(which: u64) {
+    let taken = std.hot.try_box_take<Scripts>(which)
+    if move taken is .Some(g) {
+        let _ = std.hot.try_box_put<Scripts>(which, move g)
+        std.hot.box_drop<Scripts>(which)
+    }
+}
+"#
+
+priv fn generate_dev_game_entry(link: DevLink) -> str {
+    let ns = link.ns
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("// Generated from PE_DEV_GAME manifest.\n")
+    out.push_str("namespace pe_game_entry\n\n")
+    if link.level {
+        out.push_str("pub struct Session {\n    priv level: Vec<${ns}.Level>\n    priv state: ${ns}.State\n}\n")
+        out.push_str("pub fn start() -> Session {\n    let level = ${ns}.level()\n    let state = ${ns}.start(level)\n    Session { level: [move level], state: move state }\n}\n")
+        out.push_str("pub fn step(mut s: Session, mut frame: pe.Frame) { ${ns}.step(s.level[0], mut s.state, mut frame) }\n")
+        out.push_str("pub fn report(s: Session) -> str { ${ns}.report(s.level[0], s.state) }\n\n")
+        out.push_str("struct Scripts { root: pe.World<Session> }\n")
+        out.push_str("fn scripts_new() -> Scripts { Scripts { root: pe.World.new<Session>() } }\n")
+        out.push_str("fn take_level(mut g: Scripts) -> Vec<${ns}.Level> {\n")
+        out.push_str("    let .Some(s) = g.root.state.take() else { return [] }\n")
+        out.push_str("    let level = std.mem.take(mut s.level)\n")
+        out.push_str("    g.root.state = .Some(move s)\n")
+        out.push_str("    level\n}\n")
+        out.push_str("fn put_level(mut g: Scripts, move level: Vec<${ns}.Level>) {\n")
+        out.push_str("    let .Some(s) = g.root.state.take() else { return }\n")
+        out.push_str("    if level.is_empty() { level.push(${ns}.level()) }\n")
+        out.push_str("    s.level = move level\n")
+        out.push_str("    g.root.state = .Some(move s)\n}\n")
+        out.push_str("fn ensure_level(mut g: Scripts) {\n")
+        out.push_str("    let .Some(s) = g.root.state.take() else { return }\n")
+        out.push_str("    if s.level.is_empty() { s.level.push(${ns}.level()) }\n")
+        out.push_str("    g.root.state = .Some(move s)\n}\n")
+        out.push_str("fn enter(mut g: Scripts, move l: pe.Lent) -> i64 {\n")
+        out.push_str("    if l.call.mode != pe.MODE_MAKE && l.call.mode != pe.MODE_MOVE && l.call.mode != pe.MODE_DROP && l.call.mode != pe.MODE_ABOUT {\n")
+        out.push_str("        ensure_level(mut g)\n    }\n")
+        out.push_str("    g.root.enter_recorded(move l, start, step, report)\n}\n")
+    } else {
+        out.push_str("pub fn start() -> ${ns}.State { ${ns}.start() }\n")
+        out.push_str("pub fn step(mut s: ${ns}.State, mut frame: pe.Frame) { ${ns}.step(mut s, mut frame) }\n")
+        out.push_str("pub fn report(s: ${ns}.State) -> str { ${ns}.report(s) }\n\n")
+        out.push_str("struct Scripts { root: pe.World<${ns}.State> }\n")
+        out.push_str("fn scripts_new() -> Scripts { Scripts { root: pe.World.new<${ns}.State>() } }\n")
+        out.push_str("fn enter(mut g: Scripts, move l: pe.Lent) -> i64 {\n")
+        out.push_str("    g.root.enter_recorded(move l, start, step, report)\n}\n")
+    }
+    out.push_str("@export(\"pe_game_shape\")\npub fn pe_game_shape() -> u64 { pe.shape() }\n")
+    out.push_str("@export(\"pe_game_recording_only\")\npub fn pe_game_recording_only() -> u32 { 1u32 }\n")
+    out.push_str("@export(\"pe_game_make\")\npub fn pe_game_make() -> u64 { std.hot.box_new<Scripts>(scripts_new()) }\n")
+    out.push_str(DEV_ENTRY_COMMON)
+    if link.level {
+        out.push_str("@export(\"pe_game_copy\")\n")
+        out.push_str("pub fn pe_game_copy(from: u64) -> u64 {\n")
+        out.push_str("    let taken = std.hot.try_box_take<Scripts>(from)\n")
+        out.push_str("    let .Some(g) = move taken else { return 0u64 }\n")
+        out.push_str("    let level = take_level(mut g)\n")
+        out.push_str("    let copy = g.clone()\n")
+        out.push_str("    if !level.is_empty() { put_level(mut g, move level) }\n")
+        out.push_str("    let _ = std.hot.try_box_put<Scripts>(from, move g)\n")
+        out.push_str("    std.hot.box_new<Scripts>(move copy)\n}\n")
+        out.push_str("@export(\"pe_game_back\")\n")
+        out.push_str("pub fn pe_game_back(live: u64, kept: u64) -> u64 {\n")
+        out.push_str("    let taken_kept = std.hot.try_box_take<Scripts>(kept)\n")
+        out.push_str("    let .Some(k) = move taken_kept else { return 0u64 }\n")
+        out.push_str("    let k_level = take_level(mut k)\n")
+        out.push_str("    let again = k.clone()\n")
+        out.push_str("    if !k_level.is_empty() { put_level(mut k, move k_level) }\n")
+        out.push_str("    let _ = std.hot.try_box_put<Scripts>(kept, move k)\n")
+        out.push_str("    let live_level: Vec<${ns}.Level> = []\n")
+        out.push_str("    if live != 0u64 {\n")
+        out.push_str("        let taken_live = std.hot.try_box_take<Scripts>(live)\n")
+        out.push_str("        if move taken_live is .Some(old) {\n")
+        out.push_str("            live_level = take_level(mut old)\n")
+        out.push_str("            let _ = std.hot.try_box_put<Scripts>(live, move old)\n")
+        out.push_str("            std.hot.box_drop<Scripts>(live)\n")
+        out.push_str("        }\n")
+        out.push_str("    }\n")
+        out.push_str("    put_level(mut again, move live_level)\n")
+        out.push_str("    std.hot.box_new<Scripts>(move again)\n}\n")
+    } else {
+        out.push_str("@export(\"pe_game_copy\")\n")
+        out.push_str("pub fn pe_game_copy(from: u64) -> u64 {\n")
+        out.push_str("    let taken = std.hot.try_box_take<Scripts>(from)\n")
+        out.push_str("    let .Some(g) = move taken else { return 0u64 }\n")
+        out.push_str("    let copy = g.clone()\n")
+        out.push_str("    let _ = std.hot.try_box_put<Scripts>(from, move g)\n")
+        out.push_str("    std.hot.box_new<Scripts>(move copy)\n}\n")
+    }
+    out.into_str_lossy()
+}
+
+priv fn dev_game_cache_key(
+    opts: CompileOptions,
+    link: DevLink,
+    engine_deps: [StagedEnginePkg],
+    entry_text: str,
+) -> str {
+    let all = std.bytes.Bytes.new()
+    all.push_str("${opts.venom_version}\ndev-game:${DEV_GAME_WRAPPER_VERSION}\n${opts.effective_target()}\n")
+    all.push_str("${link.game}\n${link.rules}\n${link.package}\n${link.ns}\n${link.level}\n${link.game_digest}\n")
+    for f in PLAY_FILES { all.push_str("${pe_codec.digest_str(f.1)}\n") }
+    for ep in engine_deps {
+        all.push_str("eng:${ep.member_dir}\n")
+        for f in ep.files { all.push_str("${f.rel_path}:${pe_codec.digest_str(f.content)}\n") }
+    }
+    all.push_str(entry_text)
+    pe_codec.digest(all.view_of())
+}
+
+priv fn write_dev_game_workspace(
+    root: str,
+    cache: str,
+    link: DevLink,
+    game_indices: [u64],
+    engine_deps: [StagedEnginePkg],
+    entry_text: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${cache}/artifacts")?
+    std.sys.Fs.make_dir_all("${root}/packages/pe-play/src")?
+    std.sys.Fs.make_dir_all("${root}/entry/src")?
+    for f in PLAY_FILES { put_text("${root}/packages/pe-play/${f.0}", f.1)? }
+
+    let members = Vec.new<str>()
+    members.push("packages/pe-play")
+    for ep in engine_deps {
+        write_staged_files("${root}/${ep.member_dir}", ep.files.view_of())?
+        members.push(ep.member_dir.clone())
+    }
+    for idx in game_indices {
+        let p = link.packages[idx]
+        let rel_member = "dev/${p.name}"
+        write_staged_files("${root}/${rel_member}", p.files.view_of())?
+        members.push(move rel_member)
+    }
+    members.push("entry")
+
+    let ws = std.bytes.Bytes.new()
+    ws.push_str("Workspace { members: [")
+    for i in 0u64..members.len() {
+        if i > 0u64 { ws.push_str(", ") }
+        ws.push_str(std.json.encode<str>(members[i]))
+    }
+    ws.push_str("] }\n")
+    put_text("${root}/workspace.blood", ws.into_str_lossy())?
+
+    let entry_manifest = "Package {\n    name: \"entry\"\n    caps: []\n    deps: [\n        Dep { name: \"pe-play\", caps: [] }\n        Dep { name: ${std.json.encode<str>(link.package)}, caps: [] }\n    ]\n    ffi: Ffi { symbols: [\"pe_game_*\"] }\n}\n"
+    put_text("${root}/entry/package.blood", entry_manifest)?
+    put_text("${root}/entry/src/entry.blood", entry_text)?
+}
+
+priv struct DevBuildPaths {
+    root: str
+    db: str
+    key: str
+    path: str
+    entry_id: str
+}
+
+/// Compiles a `PE_DEV_GAME` gameplay package (and its transitive pure-Venom dependencies) into a
+/// BLAKE3-cached incremental native `cdylib` exporting `pe_game_*` with `enter_recorded`,
+/// `pe_game_recording_only`, and zero-copy `Level` checkpoints when `link.level == true`.
+pub fn compile_dev_game(
+    opts: CompileOptions,
+    link: DevLink,
+) -> Result<CompiledGame, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let game_idx = dev_package_closure(link.packages.view_of(), link.package)
+    let ext_seeds = Vec.new<str>()
+    for idx in game_idx {
+        for dep in link.packages[idx].deps {
+            if !listed(dep, ext_seeds) { ext_seeds.push(dep.clone()) }
+        }
+    }
+    let engine_deps = resolve_engine_deps(ext_seeds.view_of(), link.packages.view_of())?
+    let entry_text = generate_dev_game_entry(link)
+    let key = dev_game_cache_key(opts, link, engine_deps.view_of(), entry_text)
+    let ext = host_dylib_ext()
+    let path = "${opts.cache_dir}/artifacts/${key}${ext}"
+    if std.sys.Fs.exists(path) ?? false {
+        return .Ok(CompiledGame { path, cache_key: key, cache_hit: true })
+    }
+    let id = "dev_game_${script_namespace(link.package)}"
+    let root = "${opts.cache_dir}/dev-games/${id}"
+    let db = "${opts.cache_dir}/db/${id}"
+    if (try std.sys.Fs.make_dir_all(root)).is_err() || (try std.sys.Fs.make_dir_all(db)).is_err() {
+        return .Err("cannot prepare dev game build folder '${root}'")
+    }
+    let turn = std.sys.Fs.lock_path("${root}/turn") catch {
+        _ => return .Err("cannot lock dev game build folder '${root}'")
+    }
+    let build_paths = DevBuildPaths { root, db, key, path, entry_id: "" }
+    let res = build_dev_game_locked(opts, link, game_idx.view_of(), engine_deps.view_of(), entry_text, build_paths)
+    turn.release()
+    res
+}
+
+priv fn build_dev_game_locked(
+    opts: CompileOptions,
+    link: DevLink,
+    game_idx: [u64],
+    engine_deps: [StagedEnginePkg],
+    entry_text: str,
+    bp: DevBuildPaths,
+) -> Result<CompiledGame, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Fs.exists(bp.path) ?? false {
+        return .Ok(CompiledGame { path: bp.path.clone(), cache_key: bp.key.clone(), cache_hit: true })
+    }
+    if (try write_dev_game_workspace(bp.root, opts.cache_dir, link, game_idx, engine_deps, entry_text)).is_err() {
+        return .Err("cannot stage PE_DEV_GAME workspace in '${bp.root}'")
+    }
+    let part = "${opts.cache_dir}/artifacts/.part-${bp.key}${host_dylib_ext()}"
+    let cmd = game_command(opts, artifact_rt_prefix(bp.path), bp.db, part)
+    std.sys.in_dir(mut cmd, bp.root)
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => return .Err("cannot start the Venom compiler for PE_DEV_GAME")
+    }
+    if !(out.status is .Code { code } && code == 0) {
+        let diag = if out.stderr.trim().is_empty() { out.stdout } else { "${out.stdout}\n${out.stderr}" }
+        return .Err("PE_DEV_GAME compile failed (${link.package}):\n${diag.trim()}")
+    }
+    if (try std.sys.Fs.rename(part, bp.path)).is_err() {
+        return .Err("cannot store compiled dev game '${bp.path}'")
+    }
+    .Ok(CompiledGame { path: bp.path.clone(), cache_key: bp.key.clone(), cache_hit: false })
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic Compiled Venom Menu Compiler (`compile_dev_menu`)
+// ---------------------------------------------------------------------------
+
+priv fn generate_dev_menu_entry(spec: DevMenuSpec) -> str {
+    let entry_id = "venom:${spec.package}"
+    let ns = spec.ns
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("// Generated from PE_DEV_GAME menu manifest.\n")
+    out.push_str("namespace pe_menu_entry\n\n")
+    out.push_str("priv const PE_MENU_ENTRY: str = ${std.json.encode<str>(entry_id)}\n")
+    out.push_str("priv const PE_MENU_FUEL_LIMIT: u64 = ${DEV_MENU_FUEL_LIMIT}u64\n\n")
+    out.push_str("fn piece_to_json(p: interface.Piece) -> std.json.Value {\n")
+    out.push_str("    if p.nothing { return .Null }\n")
+    out.push_str("    let o = std.json.object()\n")
+    out.push_str("    if p.tag is .Some(t) { o.push(\"tag\", interface.j_str(t)) }\n")
+    out.push_str("    o.push(\"props\", p.props.clone())\n")
+    out.push_str("    o.push(\"text\", interface.j_str(p.text))\n")
+    out.push_str("    if !(p.runs is .Null) { o.push(\"runs\", p.runs.clone()) }\n")
+    out.push_str("    if p.source is .Some(s) { o.push(\"source\", interface.j_str(s)) }\n")
+    out.push_str("    let kids = Vec.with_capacity<std.json.Value>(p.children.len())\n")
+    out.push_str("    for i in 0u64..p.children.len() { kids.push(piece_to_json(p.children[i])) }\n")
+    out.push_str("    o.push(\"children\", interface.j_list(kids))\n")
+    out.push_str("    o.finish()\n}\n\n")
+    out.push_str("fn write_result(res: Result<str, str>, mut out: [u8], mut meta_out: [u64]) -> i32 {\n")
+    out.push_str("    match res {\n")
+    out.push_str("        .Ok(payload) => {\n")
+    out.push_str("            let nb: [u8] = payload\n")
+    out.push_str("            let n = nb.len()\n")
+    out.push_str("            if meta_out.len() >= 1u64 { meta_out[0u64] = n }\n")
+    out.push_str("            if n > out.len() { return -2i32 }\n")
+    out.push_str("            if n > 0u64 { let _ = std.slice.copy_bytes(mut out[0u64..n], nb) }\n")
+    out.push_str("            0i32\n        }\n")
+    out.push_str("        .Err(err_msg) => {\n")
+    out.push_str("            let eb: [u8] = err_msg\n")
+    out.push_str("            let n = if eb.len() < out.len() { eb.len() } else { out.len() }\n")
+    out.push_str("            if meta_out.len() >= 1u64 { meta_out[0u64] = n }\n")
+    out.push_str("            if n > 0u64 { let _ = std.slice.copy_bytes(mut out[0u64..n], eb[0u64..n]) }\n")
+    out.push_str("            1i32\n        }\n")
+    out.push_str("    }\n}\n\n")
+    out.push_str("@export(\"pe_menu_entry\")\n")
+    out.push_str("pub fn pe_menu_entry(mut out: [u8]) -> u32 {\n")
+    out.push_str("    let eb: [u8] = PE_MENU_ENTRY\n")
+    out.push_str("    let n = eb.len()\n")
+    out.push_str("    if n <= out.len() && n > 0u64 { let _ = std.slice.copy_bytes(mut out[0u64..n], eb) }\n")
+    out.push_str("    n.to_u32()\n}\n\n")
+    out.push_str("@export(\"pe_menu_view\")\n")
+    out.push_str("pub fn pe_menu_view(input: [u8], mut out: [u8], mut meta_out: [u64]) -> i32 {\n")
+    out.push_str("    let raw = std.text.from_utf8_lossy(input)\n")
+    out.push_str("    let metered = std.fuel.run_metered<Result<str, str>>(PE_MENU_FUEL_LIMIT, || -> Result<str, str> {\n")
+    out.push_str("        let doc = std.json.Value.parse(raw) catch { _ => return .Err(\"invalid menu view input JSON\") }\n")
+    out.push_str("        let game = interface.j_get(doc, \"game\")\n")
+    out.push_str("        let frame = interface.j_get(doc, \"frame\")\n")
+    out.push_str("        let state = interface.j_get(doc, \"state\")\n")
+    out.push_str("        let pieces = ${ns}.view(game, frame, state)\n")
+    out.push_str("        let arr = Vec.with_capacity<std.json.Value>(pieces.len())\n")
+    out.push_str("        for i in 0u64..pieces.len() { arr.push(piece_to_json(pieces[i])) }\n")
+    out.push_str("        .Ok(interface.j_list(arr).encode())\n")
+    out.push_str("    })\n")
+    out.push_str("    if meta_out.len() >= 2u64 { meta_out[1u64] = std.fuel.consumed() }\n")
+    out.push_str("    let done: Result<str, str> = match metered {\n")
+    out.push_str("        .Ok(r) => move r\n")
+    out.push_str("        .Err(_) => .Err(\"The menu view exceeded step budget\")\n")
+    out.push_str("    }\n")
+    out.push_str("    write_result(done, mut out, mut meta_out)\n}\n\n")
+    out.push_str("@export(\"pe_menu_handle\")\n")
+    out.push_str("pub fn pe_menu_handle(input: [u8], mut out: [u8], mut meta_out: [u64]) -> i32 {\n")
+    out.push_str("    let raw = std.text.from_utf8_lossy(input)\n")
+    out.push_str("    let metered = std.fuel.run_metered<Result<str, str>>(PE_MENU_FUEL_LIMIT, || -> Result<str, str> {\n")
+    out.push_str("        let doc = std.json.Value.parse(raw) catch { _ => return .Err(\"invalid menu handle input JSON\") }\n")
+    out.push_str("        let event = interface.j_get(doc, \"event\")\n")
+    out.push_str("        let game = interface.j_get(doc, \"game\")\n")
+    out.push_str("        let frame = interface.j_get(doc, \"frame\")\n")
+    out.push_str("        let state = interface.j_get(doc, \"state\")\n")
+    out.push_str("        let cmds = ${ns}.handle(event, game, frame, mut state)\n")
+    out.push_str("        let res = std.json.object()\n")
+    out.push_str("        res.push(\"state\", state)\n")
+    out.push_str("        res.push(\"commands\", interface.j_list(cmds))\n")
+    out.push_str("        .Ok(res.finish().encode())\n")
+    out.push_str("    })\n")
+    out.push_str("    if meta_out.len() >= 2u64 { meta_out[1u64] = std.fuel.consumed() }\n")
+    out.push_str("    let done: Result<str, str> = match metered {\n")
+    out.push_str("        .Ok(r) => move r\n")
+    out.push_str("        .Err(_) => .Err(\"The menu handler exceeded step budget\")\n")
+    out.push_str("    }\n")
+    out.push_str("    write_result(done, mut out, mut meta_out)\n}\n")
+    out.into_str_lossy()
+}
+
+priv fn dev_menu_cache_key(
+    opts: CompileOptions,
+    link: DevLink,
+    spec: DevMenuSpec,
+    needs_play: bool,
+    engine_deps: [StagedEnginePkg],
+    entry_text: str,
+) -> str {
+    let all = std.bytes.Bytes.new()
+    all.push_str("${opts.venom_version}\ndev-menu:${DEV_MENU_WRAPPER_VERSION}\n${opts.effective_target()}\n")
+    all.push_str("${spec.package}\n${spec.ns}\n${link.menu_digest}\n")
+    if needs_play {
+        for f in PLAY_FILES { all.push_str("${pe_codec.digest_str(f.1)}\n") }
+    }
+    for ep in engine_deps {
+        all.push_str("eng:${ep.member_dir}\n")
+        for f in ep.files { all.push_str("${f.rel_path}:${pe_codec.digest_str(f.content)}\n") }
+    }
+    all.push_str(entry_text)
+    pe_codec.digest(all.view_of())
+}
+
+priv fn write_dev_menu_workspace(
+    root: str,
+    cache: str,
+    link: DevLink,
+    spec: DevMenuSpec,
+    menu_indices: [u64],
+    needs_play: bool,
+    engine_deps: [StagedEnginePkg],
+    entry_text: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${cache}/artifacts")?
+    std.sys.Fs.make_dir_all("${root}/entry/src")?
+
+    let members = Vec.new<str>()
+    if needs_play {
+        std.sys.Fs.make_dir_all("${root}/packages/pe-play/src")?
+        for f in PLAY_FILES { put_text("${root}/packages/pe-play/${f.0}", f.1)? }
+        members.push("packages/pe-play")
+    }
+    for ep in engine_deps {
+        write_staged_files("${root}/${ep.member_dir}", ep.files.view_of())?
+        members.push(ep.member_dir.clone())
+    }
+    for idx in menu_indices {
+        let p = link.packages[idx]
+        let rel_member = "dev/${p.name}"
+        write_staged_files("${root}/${rel_member}", p.files.view_of())?
+        members.push(move rel_member)
+    }
+    members.push("entry")
+
+    let ws = std.bytes.Bytes.new()
+    ws.push_str("Workspace { members: [")
+    for i in 0u64..members.len() {
+        if i > 0u64 { ws.push_str(", ") }
+        ws.push_str(std.json.encode<str>(members[i]))
+    }
+    ws.push_str("] }\n")
+    put_text("${root}/workspace.blood", ws.into_str_lossy())?
+
+    let entry_manifest = "Package {\n    name: \"entry\"\n    caps: []\n    deps: [\n        Dep { name: \"interface\", caps: [] }\n        Dep { name: ${std.json.encode<str>(spec.package)}, caps: [] }\n    ]\n    ffi: Ffi { symbols: [\"pe_menu_*\"] }\n}\n"
+    put_text("${root}/entry/package.blood", entry_manifest)?
+    put_text("${root}/entry/src/entry.blood", entry_text)?
+}
+
+/// Compiles the optional `venom:<pkg>` menu package declared in `link.menu` (plus its transitive
+/// pure-Venom dependencies) into a BLAKE3-cached incremental native `cdylib` exporting
+/// `pe_menu_entry`, `pe_menu_view`, and `pe_menu_handle`.
+pub fn compile_dev_menu(
+    opts: CompileOptions,
+    link: DevLink,
+) -> Result<CompiledMenu, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(spec) = link.menu else {
+        return .Err("PE_DEV_GAME manifest '${link.manifest_path}' declares no menu package")
+    }
+    let menu_idx = dev_package_closure(link.packages.view_of(), spec.package)
+    let ext_seeds = Vec.new<str>()
+    ext_seeds.push("interface")
+    let needs_play = false
+    for idx in menu_idx {
+        for dep in link.packages[idx].deps {
+            if dep == "pe-play" { needs_play = true }
+            else if !listed(dep, ext_seeds) { ext_seeds.push(dep.clone()) }
+        }
+    }
+    let engine_deps = resolve_engine_deps(ext_seeds.view_of(), link.packages.view_of())?
+    let entry_text = generate_dev_menu_entry(spec)
+    let key = dev_menu_cache_key(opts, link, spec, needs_play, engine_deps.view_of(), entry_text)
+    let ext = host_dylib_ext()
+    let path = "${opts.cache_dir}/artifacts/${key}${ext}"
+    let entry_id = "venom:${spec.package}"
+    if std.sys.Fs.exists(path) ?? false {
+        return .Ok(CompiledMenu { entry: entry_id, path, cache_key: key, cache_hit: true })
+    }
+    let id = "dev_menu_${script_namespace(spec.package)}"
+    let root = "${opts.cache_dir}/dev-menus/${id}"
+    let db = "${opts.cache_dir}/db/${id}"
+    if (try std.sys.Fs.make_dir_all(root)).is_err() || (try std.sys.Fs.make_dir_all(db)).is_err() {
+        return .Err("cannot prepare dev menu build folder '${root}'")
+    }
+    let turn = std.sys.Fs.lock_path("${root}/turn") catch {
+        _ => return .Err("cannot lock dev menu build folder '${root}'")
+    }
+    let build_paths = DevBuildPaths { root, db, key, path, entry_id }
+    let res = build_dev_menu_locked(opts, link, spec, menu_idx.view_of(), needs_play, engine_deps.view_of(), entry_text, build_paths)
+    turn.release()
+    res
+}
+
+priv fn build_dev_menu_locked(
+    opts: CompileOptions,
+    link: DevLink,
+    spec: DevMenuSpec,
+    menu_idx: [u64],
+    needs_play: bool,
+    engine_deps: [StagedEnginePkg],
+    entry_text: str,
+    bp: DevBuildPaths,
+) -> Result<CompiledMenu, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Fs.exists(bp.path) ?? false {
+        return .Ok(CompiledMenu { entry: bp.entry_id.clone(), path: bp.path.clone(), cache_key: bp.key.clone(), cache_hit: true })
+    }
+    if (try write_dev_menu_workspace(bp.root, opts.cache_dir, link, spec, menu_idx, needs_play, engine_deps, entry_text)).is_err() {
+        return .Err("cannot stage PE_DEV_GAME menu workspace in '${bp.root}'")
+    }
+    let part = "${opts.cache_dir}/artifacts/.part-${bp.key}${host_dylib_ext()}"
+    let cmd = game_command(opts, artifact_rt_prefix(bp.path), bp.db, part)
+    std.sys.in_dir(mut cmd, bp.root)
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => return .Err("cannot start the Venom compiler for PE_DEV_GAME menu")
+    }
+    if !(out.status is .Code { code } && code == 0) {
+        let diag = if out.stderr.trim().is_empty() { out.stdout } else { "${out.stdout}\n${out.stderr}" }
+        return .Err("PE_DEV_GAME menu compile failed (${spec.package}):\n${diag.trim()}")
+    }
+    if (try std.sys.Fs.rename(part, bp.path)).is_err() {
+        return .Err("cannot store compiled dev menu '${bp.path}'")
+    }
+    .Ok(CompiledMenu { entry: bp.entry_id.clone(), path: bp.path.clone(), cache_key: bp.key.clone(), cache_hit: false })
+}

@@ -587,6 +587,7 @@ pub fn snapshot_for_opened_root(
     project: world.Project,
     _simulation: str,
     home: Option<str> = .None,
+    dev_game: Option<str> = .None,
 ) -> LiveBuildSnapshot needs { std.sys.Fs } {
     let manifest_text = text_or("${root}/manifest.json", "")
     let mv_opt: Option<std.json.Value> = if !manifest_text.is_empty() {
@@ -605,18 +606,23 @@ pub fn snapshot_for_opened_root(
         .Some(mv) => desktop_asset_seals(root,mv)
         .None => desktop_asset_seals(root,interface.j_empty_obj())
     }
+    let dev_link: Option<pe_script.DevLink> = match desktop_dev_link_matching(project, dev_game) {
+        .Ok(found) => move found
+        .Err(_) => .None
+    }
     let script_sha = if mv_opt is .Some(mv) && !project.scripts.contains(project.game.rules) {
         let loaded = project.clone_project()
         let _ = load_live_sources(root,mv,mut loaded)
-        project_program_sha(loaded)
-    } else { project_program_sha(project) }
-    let ui_sha = match mv_opt {
+        project_program_sha_with_dev(loaded, dev_link)
+    } else { project_program_sha_with_dev(project, dev_link) }
+    let raw_ui_sha = match mv_opt {
         .Some(mv) => manifest_file_sha(mv, "interface.pui") ?? file_sha_if_exists("${root}/interface.pui")
         .None => match desktop_local_ui(root,project,home) {
             .Ok(.Some(bytes)) => pe_codec.sha256(bytes.view_of())
             _ => pe_codec.sha256_str(project.ui)
         }
     }
+    let ui_sha = mix_ui_sha_with_dev(raw_ui_sha, dev_link)
     let renderer = match mv_opt {
         .Some(mv) => opt_str_field(mv, "renderer") ?? "spatial"
         .None => "spatial"
@@ -654,7 +660,7 @@ pub fn snapshot_for_opened_root(
 
 /// Opens a sealed build folder (native `content/` or web `app-<build>/`) or a project folder
 /// for interactive play or `--live-stdin` swap, verifying file seals and UI package budget.
-pub fn read_live_target(path: str, home: Option<str> = .None) -> Result<LoadedLiveTarget, str> needs { std.sys.Fs } {
+pub fn read_live_target(path: str, home: Option<str> = .None, dev_game: Option<str> = .None) -> Result<LoadedLiveTarget, str> needs { std.sys.Fs } {
     if path.is_empty() {
         return .Err("Live swap requires a non-empty build path")
     }
@@ -683,19 +689,21 @@ pub fn read_live_target(path: str, home: Option<str> = .None) -> Result<LoadedLi
         let sim = project_simulation_mode(p)
         let scenery_sha = manifest_file_sha(mv, "scenery.json") ?? file_sha_if_exists(manifest_file_path(path, mv, "scenery.json"))
         let seals = desktop_asset_seals(path,mv)
-        let script_sha = project_program_sha(p)
+        let dev_link = desktop_dev_link_matching(p, dev_game)?
+        let script_sha = project_program_sha_with_dev(p, dev_link)
 
         let ui_bytes: Option<Vec<u8>> = .None
-        let ui_sha = ""
+        let raw_ui_sha = ""
         let ui_path = manifest_file_path(path, mv, "interface.pui")
         if (std.sys.Fs.exists(ui_path) catch { _ => false }) || (manifest_file_sha(mv, "interface.pui") is .Some(_)) {
             let bytes = desktop_sealed_bytes(path,mv,"interface.pui")?
             if bytes.len() > interface.NATIVE_MAX_PACKAGE_BYTES {
                 return .Err("UI package exceeds ${interface.NATIVE_MAX_PACKAGE_BYTES >> 20u64} MiB")
             }
-            ui_sha = pe_codec.sha256(bytes.view_of())
+            raw_ui_sha = pe_codec.sha256(bytes.view_of())
             ui_bytes = .Some(move bytes)
         }
+        let ui_sha = mix_ui_sha_with_dev(raw_ui_sha, dev_link)
         let graph_sha = game_json_graph_sha(world_text)
         let plugins_sha = project_plugins_sha(p)
         return .Ok(LoadedLiveTarget {
@@ -733,13 +741,15 @@ pub fn read_live_target(path: str, home: Option<str> = .None) -> Result<LoadedLi
     }
     let p = reading.project.clone_project()
     let sim = project_simulation_mode(p)
+    let dev_link = desktop_dev_link_matching(p, dev_game)?
     let world_sha = project_scene_fingerprint(path, p)
-    let script_sha = project_program_sha(p)
+    let script_sha = project_program_sha_with_dev(p, dev_link)
     let ui_bytes = desktop_local_ui(path,p,home)?
-    let ui_sha = match ui_bytes {
+    let raw_ui_sha = match ui_bytes {
         .Some(b) => pe_codec.sha256(b.view_of())
         .None => pe_codec.sha256_str(p.ui)
     }
+    let ui_sha = mix_ui_sha_with_dev(raw_ui_sha, dev_link)
     let scenery_sha = file_sha_if_exists("${path}/scenery.json")
     let seals = desktop_asset_seals(path,interface.j_empty_obj())
     let graph_sha = game_json_graph_sha(text_or("${path}/game.json", ""))

@@ -93,3 +93,102 @@ test "UI property enumeration follows JavaScript integer indices before named ke
     let (pieces,_) = rt.eval_view(game)
     assert pieces.len()==1u64 && pieces[0u64].text == "1,9,b,01,a"
 }
+
+priv struct MockDynamicMenu {
+    entry: str
+    tag: u64
+}
+
+impl DynamicMenuHost for MockDynamicMenu {
+    fn menu_entry(m: MockDynamicMenu) -> str { m.entry.clone() }
+    fn menu_view(
+        m: MockDynamicMenu,
+        game: std.json.Value,
+        _frame: std.json.Value,
+        state: std.json.Value,
+    ) -> Result<Vec<interface.Piece>, str> {
+        if m.tag == 999u64 { return .Err("mock view fault") }
+        let clicks = interface.j_get_u64(state, "clicks") ?? 0u64
+        let phase = interface.j_get_str(game, "phase") ?? "menu"
+        let props = interface.j_obj_kv([("id", interface.j_str("status"))])
+        let txt = interface.Piece.element("text", props, "h=${m.tag}:${phase}:${clicks}", Vec.new<interface.Piece>())
+        let kids = Vec.new<interface.Piece>()
+        kids.push(move txt)
+        let roots = Vec.new<interface.Piece>()
+        roots.push(interface.Piece.element("screen", interface.j_empty_obj(), "", move kids))
+        .Ok(move roots)
+    }
+    fn menu_handle(
+        m: MockDynamicMenu,
+        event: std.json.Value,
+        _game: std.json.Value,
+        _frame: std.json.Value,
+        mut state: std.json.Value,
+    ) -> Result<Vec<std.json.Value>, str> {
+        if m.tag == 999u64 { return .Err("mock handle fault") }
+        let action = interface.j_get_str(event, "action") ?? ""
+        let clicks = (interface.j_get_u64(state, "clicks") ?? 0u64) + 1u64
+        state = interface.j_set(state, "clicks", interface.j_u64(clicks))
+        let cmds = Vec.new<std.json.Value>()
+        if action == "go" {
+            cmds.push(interface.j_obj_kv([
+                ("kind", interface.j_str("platform")),
+                ("name", interface.j_str("start")),
+            ]))
+        }
+        .Ok(move cmds)
+    }
+}
+
+test "DynamicMenuHost dispatches view and handle in pure Venom while enforcing entry and code rules" {
+    let host = MockDynamicMenu { entry: "venom:demo-menu", tag: 42u64 }
+    let pkg = interface.Package.empty()
+    pkg.config.entry = "venom:demo-menu"
+    pkg.config.initial = interface.j_obj_kv([("clicks", interface.j_u64(0u64))])
+
+    let rt = UiScriptRuntime.from_package_with_menu(pkg, .Some("venom:demo-menu"))
+    assert rt.active && rt.linked && rt.error.is_empty() && rt.dynamic_entry == "venom:demo-menu"
+
+    let game = interface.j_obj_kv([("phase", interface.j_str("playing"))])
+    let host_opt: Option<view MockDynamicMenu> = .Some(host)
+    let (roots1, cmds1) = rt.eval_view_with(game, host_opt)
+    assert rt.error.is_empty() && cmds1.is_empty() && roots1.len() == 1u64
+    assert roots1[0u64].children.len() == 1u64 && roots1[0u64].children[0u64].text == "h=42:playing:0"
+
+    let ev = interface.j_obj_kv([("action", interface.j_str("go"))])
+    let emitted = rt.eval_handle_with(ev, game, host_opt)
+    assert rt.error.is_empty() && emitted.len() == 1u64
+    assert interface.j_get_str(emitted[0u64], "name") == .Some("start")
+    assert interface.j_get_u64(rt.state, "clicks") == .Some(1u64)
+
+    let (roots2, _) = rt.eval_view_with(game, host_opt)
+    assert rt.error.is_empty() && roots2[0u64].children[0u64].text == "h=42:playing:1"
+
+    // Calling without a host attached or with a mismatched host fails cleanly.
+    let (no_host_roots, _) = rt.eval_view(game)
+    assert no_host_roots.is_empty() && rt.error.contains("not attached")
+    let wrong_host = MockDynamicMenu { entry: "venom:other-menu", tag: 1u64 }
+    let wrong_opt: Option<view MockDynamicMenu> = .Some(wrong_host)
+    let (mismatch_roots, _) = rt.eval_view_with(game, wrong_opt)
+    assert mismatch_roots.is_empty() && rt.error.contains("mismatch")
+
+    // Error propagation from dynamic host populates rt.error cleanly.
+    let bad_host = MockDynamicMenu { entry: "venom:demo-menu", tag: 999u64 }
+    let bad_opt: Option<view MockDynamicMenu> = .Some(bad_host)
+    let bad_rt = UiScriptRuntime.from_package_with_menu(pkg, .Some("venom:demo-menu"))
+    let (bad_roots, _) = bad_rt.eval_view_with(game, bad_opt)
+    assert bad_roots.is_empty() && bad_rt.error == "mock view fault"
+    let bad_cmds = bad_rt.eval_handle_with(ev, game, bad_opt)
+    assert bad_cmds.is_empty() && bad_rt.error == "mock handle fault"
+
+    // Mismatched entry name is rejected with the exact existing error.
+    let wrong = interface.Package.empty()
+    wrong.config.entry = "venom:other-menu"
+    let mismatched = UiScriptRuntime.from_package_with_menu(wrong, .Some("venom:demo-menu"))
+    assert !mismatched.active && mismatched.error == "This player was not built with menu venom:other-menu"
+
+    // Mixed JS/JSX code + Venom menu entry is still rejected even when a matching dynamic entry is provided.
+    pkg.code = std.bytes.of_str("function view(){return []}")
+    let mixed = UiScriptRuntime.from_package_with_menu(pkg, .Some("venom:demo-menu"))
+    assert !mixed.active && mixed.error.contains("cannot also contain")
+}

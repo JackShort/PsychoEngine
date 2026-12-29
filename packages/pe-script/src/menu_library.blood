@@ -1,0 +1,226 @@
+/// Dynamically loaded compiled Venom menu (`venom:<pkg>`) cdylib runtime.
+///
+/// Mirrors `GameLibrary`: `MenuLibrary.load` uses `GameDlRaw` + `std.Unsafe` once to open the
+/// isolated `RTLD_LOCAL` cdylib and capture its pure-scalar C gate table (`MenuGates`). Every
+/// subsequent `view`, `handle`, `DynamicMenuHost`, and `close` call is pure-signature (zero
+/// `needs` effects and zero cross-allocator heap sharing) so `pe_menu.UiScriptRuntime` stays
+/// 100% pure Venom (`caps: []`, freestanding 0-import Wasm32 clean, and `std.Storable`).
+namespace pe_script
+
+pub struct CompiledMenu {
+    pub entry: str
+    pub path: str
+    pub cache_key: str
+    pub cache_hit: bool
+}
+
+@derive(Copy)
+priv struct MenuGates {
+    in_reset: fn(u64, u64) -> u64
+    in_push: fn(u64, u64, u64) -> u64
+    call: fn(u64, u64) -> i64
+    out_len: fn(u64) -> u64
+    out_word: fn(u64, u64) -> u64
+    close: fn(u64) -> u64
+}
+
+pub struct MenuLibrary {
+    pub entry: str
+    pub path: str
+    /// Boxed C `PeScriptMenu*` handle (zeroed & dropped on `close()` to prevent use-after-close).
+    priv slot: u64
+    priv gates: MenuGates
+}
+
+priv fn menu_write_in(menu: u64, g: MenuGates, text: str) -> Result<(), str> {
+    let raw: [u8] = text
+    let n = raw.len()
+    let reset = g.in_reset
+    if reset(menu, n) == 0u64 {
+        return .Err("menu input exceeds 64 MiB limit")
+    }
+    let push = g.in_push
+    let i = 0u64
+    while i < n {
+        let take = if n - i >= 8u64 { 8u64 } else { n - i }
+        let word = 0u64
+        for k in 0u64..take {
+            word |= raw[i + k].to_u64() << (k * 8u64)
+        }
+        if push(menu, word, take) == 0u64 {
+            return .Err("failed to write menu input buffer")
+        }
+        i += take
+    }
+    .Ok(())
+}
+
+priv fn menu_read_out(menu: u64, g: MenuGates) -> str {
+    let get_len = g.out_len
+    let get_word = g.out_word
+    let n = get_len(menu)
+    if n == 0u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let words = (n + 7u64) / 8u64
+    for w in 0u64..words {
+        let word = get_word(menu, w)
+        let left = n - w * 8u64
+        let take = if left >= 8u64 { 8u64 } else { left }
+        for k in 0u64..take {
+            out.push_byte(((word >> (k * 8u64)) & 255u64).to_u8())
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn menu_invoke_raw(slot: u64, g: MenuGates, kind: u64, input_json: str) -> Result<str, str> {
+    if slot == 0u64 { return .Err("dynamic menu is closed") }
+    let taken = std.hot.try_box_take<u64>(slot)
+    let .Some(menu) = move taken else { return .Err("dynamic menu is closed") }
+    defer { let _ = std.hot.try_box_put<u64>(slot, menu) }
+    if menu == 0u64 { return .Err("dynamic menu is closed") }
+    if kind != 0u64 {
+        menu_write_in(menu, g, input_json)?
+    }
+    let go = g.call
+    let status = go(menu, kind)
+    let out = menu_read_out(menu, g)
+    if status == 0i64 {
+        return .Ok(move out)
+    }
+    if status == STATUS_TRAPPED.to_i64() {
+        let msg = if out.is_empty() { "menu trapped" } else { "menu trapped: ${out}" }
+        return .Err(move msg)
+    }
+    if status == 1i64 {
+        let msg = if out.is_empty() { "menu call failed" } else { move out }
+        return .Err(move msg)
+    }
+    .Err("dynamic menu call failed (status ${status})")
+}
+
+/// Loads a compiled Venom menu `cdylib` built by `compile_dev_menu`, verifies its exported
+/// `"venom:<pkg>"` entry matches `expected_entry`, and returns a ready `MenuLibrary`.
+pub fn MenuLibrary.load(path: str, expected_entry: str) -> Result<MenuLibrary, str> needs { GameDlRaw, std.Unsafe } {
+    let handle = 0u64
+    let room = Vec.filled<u8>(512u64, 0u8)
+    let size = 0u64
+    if GameDlRaw.open(path, mut handle, mut room.view_of_mut(), mut size) != 0i32 {
+        return .Err("cannot load menu ${path}: ${std.text.from_utf8_lossy(room[0u64..std.num.min(size, room.len())])}")
+    }
+    let prefix = artifact_rt_prefix(path)
+    let menu = 0u64
+    let code = GameDlRaw.open_menu(handle, prefix, mut menu)
+    if code != 0i32 || menu == 0u64 {
+        let _ = GameDlRaw.close(handle)
+        return .Err("${path} holds no compiled Venom menu")
+    }
+    let gates = std.ffi.Ptr.from_raw<MenuGates>(GameDlRaw.menu_gates()).read()
+    let slot = std.hot.box_new<u64>(menu)
+    let actual = match menu_invoke_raw(slot, gates, 0u64, "") {
+        .Ok(name) => move name
+        .Err(why) => {
+            let tmp = MenuLibrary { entry: "", path: path.clone(), slot, gates }
+            tmp.close()
+            return .Err("cannot query menu entry in ${path}: ${why}")
+        }
+    }
+    if !expected_entry.is_empty() && actual != expected_entry {
+        let tmp = MenuLibrary { entry: actual.clone(), path: path.clone(), slot, gates }
+        tmp.close()
+        return .Err("compiled menu entry mismatch: expected ${expected_entry}, found ${actual}")
+    }
+    .Ok(MenuLibrary { entry: move actual, path: path.clone(), slot, gates })
+}
+
+pub fn MenuLibrary.view(
+    m: MenuLibrary,
+    game: std.json.Value,
+    frame: std.json.Value,
+    state: std.json.Value,
+) -> Result<Vec<interface.Piece>, str> {
+    let req = std.json.object()
+    req.push("game", game)
+    req.push("frame", frame)
+    req.push("state", state)
+    let raw = menu_invoke_raw(m.slot, m.gates, 1u64, req.finish().encode())?
+    let parsed = std.json.Value.parse(raw) catch {
+        _ => return .Err("dynamic menu view returned invalid JSON")
+    }
+    let .List { items } = move parsed else {
+        return .Err("dynamic menu view must return a JSON array of pieces")
+    }
+    let out = Vec.with_capacity<interface.Piece>(items.len())
+    for i in 0u64..items.len() {
+        out.push(interface.Piece.from_json(items[i]))
+    }
+    .Ok(move out)
+}
+
+pub fn MenuLibrary.handle(
+    m: MenuLibrary,
+    event: std.json.Value,
+    game: std.json.Value,
+    frame: std.json.Value,
+    mut state: std.json.Value,
+) -> Result<Vec<std.json.Value>, str> {
+    let req = std.json.object()
+    req.push("event", event)
+    req.push("game", game)
+    req.push("frame", frame)
+    req.push("state", state)
+    let raw = menu_invoke_raw(m.slot, m.gates, 2u64, req.finish().encode())?
+    let parsed = std.json.Value.parse(raw) catch {
+        _ => return .Err("dynamic menu handle returned invalid JSON")
+    }
+    if !parsed.is_object() {
+        return .Err("dynamic menu handle must return a JSON object")
+    }
+    state = interface.j_get(parsed, "state")
+    let out = Vec.new<std.json.Value>()
+    match parsed.get_view("commands") {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                out.push(items[i].clone())
+            }
+        }
+        _ => {}
+    }
+    .Ok(move out)
+}
+
+impl pe_menu.DynamicMenuHost for MenuLibrary {
+    fn menu_entry(m: MenuLibrary) -> str { m.entry.clone() }
+    fn menu_view(
+        m: MenuLibrary,
+        game: std.json.Value,
+        frame: std.json.Value,
+        state: std.json.Value,
+    ) -> Result<Vec<interface.Piece>, str> {
+        m.view(game, frame, state)
+    }
+    fn menu_handle(
+        m: MenuLibrary,
+        event: std.json.Value,
+        game: std.json.Value,
+        frame: std.json.Value,
+        mut state: std.json.Value,
+    ) -> Result<Vec<std.json.Value>, str> {
+        m.handle(event, game, frame, mut state)
+    }
+}
+
+pub fn MenuLibrary.close(mut m: MenuLibrary) {
+    if m.slot != 0u64 {
+        let taken = std.hot.try_box_take<u64>(m.slot)
+        if move taken is .Some(menu) {
+            if menu != 0u64 {
+                let close = m.gates.close
+                let _ = close(menu)
+            }
+            let _ = std.hot.try_box_put<u64>(m.slot, 0u64)
+            std.hot.box_drop<u64>(m.slot)
+        }
+        m.slot = 0u64
+    }
+}

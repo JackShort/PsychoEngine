@@ -79,6 +79,16 @@ int32_t pe_script_dl_open_game(
 uint64_t pe_script_dl_game_gates(void);
 int32_t pe_script_dl_game_stamp(uint8_t *out, size_t len);
 
+/* Take a library opened with `pe_script_dl_open` as a compiled Venom menu (`venom:<pkg>`).
+   Returns 0 on success, -1 on invalid args, -2 if required menu symbols are missing, -4 on OOM. */
+int32_t pe_script_dl_open_menu(
+    uint64_t handle,
+    const uint8_t* rt_prefix_ptr, size_t rt_prefix_len,
+    uint64_t* out_menu
+);
+
+uint64_t pe_script_dl_menu_gates(void);
+
 #ifdef __cplusplus
 }
 #endif

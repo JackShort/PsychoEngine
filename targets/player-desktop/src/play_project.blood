@@ -497,6 +497,9 @@ pub struct PlayerUi {
     pub quad_count: u64
     /// Shared menu runtime for compiled Venom and portable packages.
     pub script_rt: pe_menu.UiScriptRuntime
+    /// Dynamically loaded `PE_DEV_GAME` compiled `venom:<pkg>` menu library (plus rollback slot).
+    dev_menu: Vec<pe_script.MenuLibrary> = []
+    prev_dev_menu: Vec<pe_script.MenuLibrary> = []
     /// Portable UI ownership observed at the last device handoff.
     device_mode: world.UiInput = world.UiInput {}
     /// Authored presentation settings from `interface.pui` `config.presentation`.
@@ -592,19 +595,47 @@ pub fn PlayerUi.close_menu(mut ui: PlayerUi) {
     ui.rebinding = .None
 }
 
+priv fn close_dev_menus(mut menus: Vec<pe_script.MenuLibrary>) {
+    for i in 0u64..menus.len() { menus[i].close() }
+    menus.clear()
+}
+
+priv fn move_dev_menus(mut dst: Vec<pe_script.MenuLibrary>, mut src: Vec<pe_script.MenuLibrary>) {
+    close_dev_menus(mut dst)
+    while (try src.pop()) is .Ok(m) { dst.push(move m) }
+}
+
+pub fn PlayerUi.close_dev_menus(mut ui: PlayerUi) {
+    close_dev_menus(mut ui.dev_menu)
+    close_dev_menus(mut ui.prev_dev_menu)
+}
+
 /// Replaces the portable UI package from verified `interface.pui` bytes during a live swap (ER-112).
 pub fn PlayerUi.swap_pui_bytes(mut ui: PlayerUi, bytes: [u8]) -> Result<(), str> {
     ui.install_pui(bytes,false)
 }
 
 fn PlayerUi.install_pui(mut ui: PlayerUi, bytes: [u8], opening: bool) -> Result<(), str> {
+    ui.install_pui_with_menu(bytes, opening, Vec.new<pe_script.MenuLibrary>())
+}
+
+pub fn PlayerUi.install_pui_with_menu(
+    mut ui: PlayerUi,
+    bytes: [u8],
+    opening: bool,
+    move menu_libs: Vec<pe_script.MenuLibrary>,
+) -> Result<(), str> {
     if bytes.len() > interface.NATIVE_MAX_PACKAGE_BYTES {
+        close_dev_menus(mut menu_libs)
         return .Err("UI package exceeds ${interface.NATIVE_MAX_PACKAGE_BYTES >> 20u64} MiB")
     }
     let pkg = interface.Package.open_pui(bytes) catch {
-        e => return .Err("Invalid interface.pui: ${e.message()}")
+        e => {
+            close_dev_menus(mut menu_libs)
+            return .Err("Invalid interface.pui: ${e.message()}")
+        }
     }
-    ui.replace_package(move pkg,opening)
+    ui.replace_package_with_menu(move pkg, opening, move menu_libs)
 }
 
 priv fn desktop_ui_presentation(pkg: interface.Package) -> std.json.Value {
@@ -612,14 +643,36 @@ priv fn desktop_ui_presentation(pkg: interface.Package) -> std.json.Value {
 }
 
 priv fn PlayerUi.replace_package(mut ui: PlayerUi, move pkg: interface.Package, opening: bool) -> Result<(), str> {
-    let script_rt = pe_menu.UiScriptRuntime.from_package(pkg)
-    if !script_rt.error.is_empty() { return .Err(script_rt.error.clone()) }
-    if !pkg.code.is_empty() && !script_rt.active { return .Err("The UI program has no view function") }
+    ui.replace_package_with_menu(move pkg, opening, Vec.new<pe_script.MenuLibrary>())
+}
+
+priv fn PlayerUi.replace_package_with_menu(
+    mut ui: PlayerUi,
+    move pkg: interface.Package,
+    opening: bool,
+    move menu_libs: Vec<pe_script.MenuLibrary>,
+) -> Result<(), str> {
+    let dyn_entry: Option<str> = if !menu_libs.is_empty() {
+        .Some(menu_libs[0u64].entry.clone())
+    } else {
+        .None
+    }
+    let script_rt = pe_menu.UiScriptRuntime.from_package_with_menu(pkg, dyn_entry)
+    if !script_rt.error.is_empty() {
+        close_dev_menus(mut menu_libs)
+        return .Err(script_rt.error.clone())
+    }
+    if !pkg.code.is_empty() && !script_rt.active {
+        close_dev_menus(mut menu_libs)
+        return .Err("The UI program has no view function")
+    }
     let presentation = desktop_ui_presentation(pkg)
     let atlas = if opening {
         // This is the actual first package. There is no previous UI or
         // renderer to constrain the initial plane or to restore on failure.
-        let atlas = interface.Atlas.from_package(pkg) catch { e => return .Err(e.message()) }
+        let atlas = interface.Atlas.from_package(pkg) catch {
+            e => { close_dev_menus(mut menu_libs); return .Err(e.message()) }
+        }
         ui.surface = interface.Surface.new(move pkg)
         let _ = ui.surface.router.input.text.insert("pause-slot",ui.slot_name.clone())
         move atlas
@@ -632,17 +685,41 @@ priv fn PlayerUi.replace_package(mut ui: PlayerUi, move pkg: interface.Package, 
         if script_rt.active {
             script_rt.frame = ui.surface.script_context(pkg,ui.surface.view,ui.surface.last_ms)
             script_rt.local = ui.surface.local.clone()
-            let (roots,commands) = script_rt.eval_view(ui.surface.model)
-            if !script_rt.error.is_empty() { return .Err(script_rt.error.clone()) }
-            if !commands.is_empty() { return .Err("UI replacements cannot emit commands during mounting") }
-            interface.validate_windows(script_rt.windows) catch { e => return .Err(e.message()) }
+            let host: Option<view pe_script.MenuLibrary> = if !menu_libs.is_empty() {
+                .Some(menu_libs[0u64])
+            } else {
+                .None
+            }
+            let (roots,commands) = script_rt.eval_view_with(ui.surface.model, host)
+            if !script_rt.error.is_empty() {
+                close_dev_menus(mut menu_libs)
+                return .Err(script_rt.error.clone())
+            }
+            if !commands.is_empty() {
+                close_dev_menus(mut menu_libs)
+                return .Err("UI replacements cannot emit commands during mounting")
+            }
+            if (try interface.validate_windows(script_rt.windows)) is .Err(e) {
+                close_dev_menus(mut menu_libs)
+                return .Err(e.message())
+            }
             // Before the first frame no viewport or model has been supplied.
             // Preserve pending input until the player supplies its real size.
             mounted = if ui.surface.roots.is_empty() {
                 .Some(Vec.new<interface.Piece>())
             } else { .Some(move roots) }
         }
-        ui.surface.replace_mounted(move pkg,move mounted) catch { e => return .Err(e.message()) }
+        ui.surface.replace_mounted(move pkg,move mounted) catch {
+            e => { close_dev_menus(mut menu_libs); return .Err(e.message()) }
+        }
+    }
+    if opening {
+        close_dev_menus(mut ui.prev_dev_menu)
+        close_dev_menus(mut ui.dev_menu)
+        ui.dev_menu = move menu_libs
+    } else {
+        move_dev_menus(mut ui.prev_dev_menu, mut ui.dev_menu)
+        ui.dev_menu = move menu_libs
     }
     ui.surface.state = script_rt.state.clone()
     if script_rt.local.is_object() { ui.surface.local = script_rt.local.clone() }
@@ -658,7 +735,13 @@ priv fn PlayerUi.replace_package(mut ui: PlayerUi, move pkg: interface.Package, 
 /// at the current gameplay tick, without reprocessing the rejected input.
 fn PlayerUi.rollback_scripted(mut ui: PlayerUi, why: str) -> Result<bool,str> {
     if !ui.surface.rollback(why) { return .Ok(false) }
-    let script_rt = pe_menu.UiScriptRuntime.from_package(ui.surface.package)
+    move_dev_menus(mut ui.dev_menu, mut ui.prev_dev_menu)
+    let dyn_entry: Option<str> = if !ui.dev_menu.is_empty() {
+        .Some(ui.dev_menu[0u64].entry.clone())
+    } else {
+        .None
+    }
+    let script_rt = pe_menu.UiScriptRuntime.from_package_with_menu(ui.surface.package, dyn_entry)
     script_rt.state = ui.surface.state.clone()
     let atlas = interface.Atlas.from_package(ui.surface.package) catch { e => return .Err(e.message()) }
     atlas.prepare(ui.surface) catch { e => return .Err(e.message()) }
@@ -733,12 +816,39 @@ pub fn PlayerUi.update_scripted(
     .Ok(move view_cmds)
 }
 
+pub fn PlayerUi.eval_view(
+    mut ui: PlayerUi, game_model: std.json.Value,
+) -> (Vec<interface.Piece>, Vec<std.json.Value>) {
+    let host: Option<view pe_script.MenuLibrary> = if !ui.dev_menu.is_empty() {
+        .Some(ui.dev_menu[0u64])
+    } else {
+        .None
+    }
+    ui.script_rt.eval_view_with(game_model, host)
+}
+
+pub fn PlayerUi.eval_handle(
+    mut ui: PlayerUi, event: std.json.Value, game_model: std.json.Value,
+) -> Vec<std.json.Value> {
+    let host: Option<view pe_script.MenuLibrary> = if !ui.dev_menu.is_empty() {
+        .Some(ui.dev_menu[0u64])
+    } else {
+        .None
+    }
+    ui.script_rt.eval_handle_with(event, game_model, host)
+}
+
 priv fn PlayerUi.draw_scripted(
     mut ui: PlayerUi, model: std.json.Value, vp: interface.Viewport, time_ms: f32,
 ) -> Result<Vec<std.json.Value>,str> {
     let display = ui.surface.resolve_viewport(vp) catch { e => return .Err(e.message()) }
     ui.script_rt.frame = ui.surface.script_context(ui.surface.package,display,time_ms)
-    let cmds = ui.script_rt.draw_frame(mut ui.surface,model,vp,display,time_ms)?
+    let host: Option<view pe_script.MenuLibrary> = if !ui.dev_menu.is_empty() {
+        .Some(ui.dev_menu[0u64])
+    } else {
+        .None
+    }
+    let cmds = ui.script_rt.draw_frame_with(mut ui.surface,model,vp,display,time_ms,host)?
     ui.atlas.prepare(ui.surface) catch { e => return .Err(e.message()) }
     if ui.plane is .Some(sample) { ui.atlas.composite_plane(sample) catch { e => return .Err(e.message()) } }
     if ui.atlas.dropped>0u64 && ui.surface.can_rollback() {
@@ -800,7 +910,12 @@ priv fn PlayerUi.finish_event(mut ui: PlayerUi, game_model: std.json.Value, resu
     ui.script_rt.local = ui.surface.local.clone()
     let evs = std.mem.replace(mut ui.surface.router.events, Vec.new<std.json.Value>())
     for i in 0u64..evs.len() {
-        let cmds = ui.script_rt.eval_handle(evs[i], game_model)
+        let host: Option<view pe_script.MenuLibrary> = if !ui.dev_menu.is_empty() {
+            .Some(ui.dev_menu[0u64])
+        } else {
+            .None
+        }
+        let cmds = ui.script_rt.eval_handle_with(evs[i], game_model, host)
         if !ui.script_rt.error.is_empty() {
             let why = ui.script_rt.error.clone()
             ui.surface.router.events = move evs
@@ -1294,15 +1409,18 @@ pub fn DesktopCompiledBridge.open(
     seed: u32,
     plugins: pe_stock.DesktopPluginSet,
     _play: world.Arcade,
+    dev_game: Option<str> = .None,
 ) -> Result<DesktopCompiledBridge, str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
-    let lib = desktop_library(proj)?
+    let dev_link = desktop_uses_dev_game(proj, dev_game)?
+    let dev_digest = match dev_link { .Some(l) => l.game_digest.clone(), .None => "" }
+    let lib = desktop_library(proj, dev_game)?
     let methods = world.plugin_script_methods<pe_stock.DesktopPluginSet>(plugins)
     let module = world.CompiledProgramModule.start<DesktopProgram>(proj, move lib, move methods, seed)?
     let initial_save = module.saved_state()
     .Ok(DesktopCompiledBridge {
         module: move module
-        simulation: proj.program_identity()
+        simulation: desktop_simulation_identity(proj, dev_digest)
         initial_save: initial_save.clone()
         last_save: initial_save
     })
@@ -1635,6 +1753,12 @@ pub struct PlaySession {
     pub scene_reload_needed: bool
     pub live_format: Option<art.BlockFormat>
     pub live_scene: Option<LiveSealedScene>
+    /// Opt-in development multi-package manifest (`PE_DEV_GAME` / `--dev-game`) and last-seen digests.
+    pub dev_game: Option<str> = .None
+    pub dev_game_digest: str = ""
+    pub dev_menu_digest: str = ""
+    dev_failed_digest: str = ""
+    dev_last_poll_ns: u64 = 0u64
     /// Audio asset load diagnostics.
     pub audio_errors: Vec<str>
 }
@@ -1647,6 +1771,7 @@ pub fn PlaySession.open(
     build: str,
     now_ns: u64,
     home: Option<str> = .None,
+    dev_game: Option<str> = .None,
 ) -> PlaySession needs { std.sys.Fs } {
     let name = read.project.game.name.clone()
     let game_id = if read.project.game.id.is_empty() { "game" } else { read.project.game.id.clone() }
@@ -1663,9 +1788,25 @@ pub fn PlaySession.open(
     let settings = PlayerSettings.load(folder, game_id)
 
     let project_for_snap = read.project.clone_project()
+    let dev_link: Option<pe_script.DevLink> = match desktop_dev_link_matching(project_for_snap, dev_game) {
+        .Ok(found) => move found
+        .Err(_) => .None
+    }
+    let dev_game_digest = match dev_link { .Some(l) => l.game_digest.clone(), .None => "" }
+    let dev_menu_digest = match dev_link { .Some(l) => l.menu_digest.clone(), .None => "" }
     let stops = Vec.new<str>()
     let script_src = session_load_script_source(root, build, read.project)
-    let play_issues = pe_project.playable_issues(read)
+    let raw_play_issues = pe_project.playable_issues(read)
+    let play_issues = Vec.new<world.Issue>()
+    let rules_issue_path = "scripts/${project_for_snap.game.rules}"
+    for i in 0u64..raw_play_issues.len() {
+        let iss = raw_play_issues[i]
+        // A bare `// @linked` stub is valid when matched by `PE_DEV_GAME`.
+        if dev_link is .Some(_) && iss.path == rules_issue_path && iss.message.contains("pub fn step") {
+            continue
+        }
+        play_issues.push(world.Issue { path: iss.path.clone(), message: iss.message.clone() })
+    }
     let run_opt: Option<world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>> = if !play_issues.is_empty() {
         stops = issue_lines(play_issues)
         .None
@@ -1677,8 +1818,8 @@ pub fn PlaySession.open(
                     .Ok(bytes) => { if !bytes.is_empty() { let _ = r.install_navigation(bytes.view_of()) } }
                     .Err(why) => { stops.push(why.clone()) }
                 }
-                if desktop_project_uses_compiled_pe_frame(project_for_snap) {
-                    r.simulation = project_for_snap.program_identity()
+                if desktop_project_uses_compiled_pe_frame(project_for_snap) || (dev_link is .Some(_)) {
+                    r.simulation = desktop_simulation_identity(project_for_snap, dev_game_digest)
                 }
                 if stops.is_empty() { .Some(move r) } else { .None }
             }
@@ -1689,7 +1830,7 @@ pub fn PlaySession.open(
         }
     }
     let sim = match run_opt { .Some(r) => r.simulation.clone(), .None => "unplayable" }
-    let live_current = snapshot_for_opened_root(root, build, project_for_snap, sim, home)
+    let live_current = snapshot_for_opened_root(root, build, project_for_snap, sim, home, dev_game)
     let active_build = live_current.build.clone()
     let saves = Saves.new(game_id, active_build, sim, SaveFolder.new(data_dir))
     let journal = CrashJournal.new(saves.journal_path(), active_build, now_ns)
@@ -1766,6 +1907,9 @@ pub fn PlaySession.open(
         scene_reload_needed: false
         live_format: .None
         live_scene: .None
+        dev_game: dev_game.clone()
+        dev_game_digest: move dev_game_digest
+        dev_menu_digest: move dev_menu_digest
         audio_errors: Vec.new<str>()
     }
     opened.refresh_cameras(project_for_snap,desktop_presentation(root,project_for_snap))
@@ -1773,18 +1917,28 @@ pub fn PlaySession.open(
 }
 
 /// Compiles and attaches a live native `pe_script.GameLibrary` onto `s` when the project uses typed
-/// `pe.Frame` scripts (returning `.Ok(true)` if attached, `.Ok(false)` for legacy scripts).
+/// `pe.Frame` scripts or matches `PE_DEV_GAME` (returning `.Ok(true)` if attached, `.Ok(false)` for legacy scripts).
 pub fn PlaySession.attach_compiled_game(mut s: PlaySession) -> Result<bool, str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
     let .Some(r) = s.run else { return .Ok(false) }
     let .Some(proj) = r.template() else { return .Ok(false) }
-    if !desktop_project_uses_compiled_pe_frame(proj) { return .Ok(false) }
-    let cb = DesktopCompiledBridge.open(proj, r.state.seed, r.plugins, r.state.play)?
+    let dev_path = desktop_dev_game_path(s.dev_game)
+    let dev_link = desktop_uses_dev_game(proj, dev_path)?
+    if !desktop_project_uses_compiled_pe_frame(proj) && (dev_link is .None) { return .Ok(false) }
+    let cb = DesktopCompiledBridge.open(proj, r.state.seed, r.plugins, r.state.play, dev_path)?
+    let sim = cb.simulation.clone()
     if cb.module.recording_only() {
         let .Some(opening) = s.run.take() else { cb.close(); return .Ok(false) }
+        opening.simulation = sim.clone()
         let published = pe_linked.publish_opening(mut opening,cb.module)
         s.run = .Some(move opening)
         if published is .Err(why) { cb.close(); return .Err(why) }
+    }
+    if dev_link is .Some(link) {
+        s.dev_game_digest = link.game_digest.clone()
+        s.dev_menu_digest = link.menu_digest.clone()
+        s.dev_failed_digest = ""
+        adopt_live_edition(mut s, sim)
     }
     if !s.compiled.is_empty() {
         s.compiled[0u64].close()
@@ -1794,16 +1948,81 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     .Ok(true)
 }
 
-/// Opens a `PlaySession` and compiles/loads its native `pe_script.GameLibrary` for typed `pe.Frame` projects.
+/// Installs an opening `interface.pui`, compiling and binding the `PE_DEV_GAME` dynamic `venom:<pkg>`
+/// menu `cdylib` automatically when declared and not statically linked.
+pub fn PlaySession.attach_dev_ui(mut s: PlaySession, pui_bytes: [u8]) -> Result<(), str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let menu_libs = match s.run {
+        .Some(r) => match r.template() {
+            .Some(proj) => desktop_load_dev_menu(proj, pui_bytes, s.dev_game)?
+            .None => Vec.new<pe_script.MenuLibrary>()
+        }
+        .None => Vec.new<pe_script.MenuLibrary>()
+    }
+    s.ui.install_pui_with_menu(pui_bytes, true, move menu_libs)
+}
+
+/// Lightweight check whether any `.blood` source in `PE_DEV_GAME` changed since the last load/reload.
+pub fn PlaySession.dev_reload_pending(s: PlaySession) -> bool needs { std.sys.Env, std.sys.Fs, pe_script.GameDlRaw } {
+    let .Some(manifest_path) = desktop_dev_game_path(s.dev_game) else { return false }
+    if pe_script.linked_native_game() is .Ok(.Some(_)) { return false }
+    match pe_script.dev_link_digests(manifest_path) {
+        .Ok((g_dig, m_dig)) => {
+            if g_dig == s.dev_game_digest && m_dig == s.dev_menu_digest { return false }
+            let combined = "${g_dig}:${m_dig}"
+            combined != s.dev_failed_digest
+        }
+        .Err(_) => s.dev_failed_digest != "manifest_err"
+    }
+}
+
+/// Polls `PE_DEV_GAME` `.blood` source digests and triggers selective atomic hot-reload of the
+/// game package and/or compiled `venom:<pkg>` menu without touching `world.json` or rebuilding the player.
+pub fn PlaySession.poll_dev_reload(mut s: PlaySession) -> Result<bool, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let .Some(manifest_path) = desktop_dev_game_path(s.dev_game) else { return .Ok(false) }
+    if pe_script.linked_native_game()? is .Some(_) { return .Ok(false) }
+    let (g_dig, m_dig) = match pe_script.dev_link_digests(manifest_path) {
+        .Ok(pair) => move pair
+        .Err(why) => {
+            s.dev_failed_digest = "manifest_err"
+            return .Err(why)
+        }
+    }
+    if g_dig == s.dev_game_digest && m_dig == s.dev_menu_digest {
+        return .Ok(false)
+    }
+    let combined = "${g_dig}:${m_dig}"
+    if combined == s.dev_failed_digest {
+        return .Ok(false)
+    }
+    match s.apply_script_swap(s.root.clone(), .None) {
+        .Ok(_) => {
+            s.dev_game_digest = move g_dig
+            s.dev_menu_digest = move m_dig
+            s.dev_failed_digest = ""
+            .Ok(true)
+        }
+        .Err(why) => {
+            s.dev_failed_digest = move combined
+            .Err(why)
+        }
+    }
+}
+
+/// Opens a `PlaySession` and compiles/loads its native `pe_script.GameLibrary` for typed `pe.Frame`
+/// or `PE_DEV_GAME` projects.
 pub fn PlaySession.open_compiled(
     root: str,
     read: world.Reading,
     data_dir: str,
     build: str,
     now_ns: u64,
+    dev_game: Option<str> = .None,
 ) -> PlaySession
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
-    let s = PlaySession.open(root, read, data_dir, build, now_ns, std.sys.Env.var("ENGINE_HOME"))
+    let effective_dev = desktop_dev_game_path(dev_game)
+    let s = PlaySession.open(root, read, data_dir, build, now_ns, std.sys.Env.var("ENGINE_HOME"), effective_dev)
     if s.attach_compiled_game() is .Err(why) {
         s.stops.push("compiled script: ${why}")
     }
@@ -2395,7 +2614,7 @@ fn PlaySession.restart_with(mut s: PlaySession, initial: world.Project, seed: u3
         let module = world.CompiledProgramModule.start<DesktopProgram>(project,move program,move methods,seed)?
         if pe_linked.publish_opening(mut fresh,module) is .Err(why) { module.close(); return .Err(why) }
         let save = module.saved_state()
-        fresh.simulation = project.program_identity()
+        fresh.simulation = s.compiled[0u64].simulation.clone()
         s.close_compiled_bridge()
         s.compiled.push(DesktopCompiledBridge {
             module: move module, initial_save: save.clone(), last_save: move save, simulation: fresh.simulation.clone()
@@ -2424,6 +2643,7 @@ pub fn PlaySession.close(mut s: PlaySession, mut devices: DeviceInput, now_ns: u
     s.leave_opening()
     close_desktop_guests(mut s.old_guests)
     s.close_compiled_bridge()
+    s.ui.close_dev_menus()
     let now_ms = now_ns / 1_000_000u64
     if s.run.take() is .Some(r) {
         s.progress.finish_run(mut r, now_ms)
@@ -3466,7 +3686,8 @@ needs {
     let root = resolve_sealed_content_root(root_in)
     let initial_ui_bytes: Option<Vec<u8>> = .None
     let build_id = PLAYER_BUILD_ID.clone()
-    let read = match read_live_target(root, std.sys.Env.var("ENGINE_HOME")) {
+    let dev_game = desktop_dev_game_path(cli.dev_game)
+    let read = match read_live_target(root, std.sys.Env.var("ENGINE_HOME"), dev_game) {
         .Ok(target) => {
             initial_ui_bytes = target.ui_bytes
             build_id = target.snap.build.clone()
@@ -3504,15 +3725,15 @@ needs {
         .None => .None
     }
 
-    let session = PlaySession.open(root, read, data, build_id, started_ns, std.sys.Env.var("ENGINE_HOME"))
+    let session = PlaySession.open(root, read, data, build_id, started_ns, std.sys.Env.var("ENGINE_HOME"), dev_game)
     session.settings.profile_override = cli.profile.clone()
     session.launch_seed = LaunchSeed.for_window()
     // Load typed project code before acquiring a window. A failed load must
     // prevent the player from running a different script at the same path.
     let _ = session.attach_compiled_game()?
-    defer { session.leave_opening(); close_desktop_guests(mut session.old_guests); session.close_compiled_bridge() }
+    defer { session.leave_opening(); close_desktop_guests(mut session.old_guests); session.close_compiled_bridge(); session.ui.close_dev_menus() }
     if initial_ui_bytes is .Some(pui) {
-        if session.ui.install_pui(pui.view_of(),true) is .Err(why) {
+        if session.attach_dev_ui(pui.view_of()) is .Err(why) {
             return .Err("interface.pui: ${why}")
         }
     }
@@ -4189,6 +4410,25 @@ needs {
                 return .Ok(1u8)
             }
             ed.reply_live(reply)
+        }
+
+        // 10b. Automatic `PE_DEV_GAME` `.blood` hot-reload polling (250 ms cadence).
+        if !scripted && now >= session.dev_last_poll_ns + 250_000_000u64 {
+            session.dev_last_poll_ns = now
+            if session.dev_reload_pending() {
+                if tick_worker is .Some(worker) { session.settle_ticks(worker, mut speaker) }
+                match session.poll_dev_reload() {
+                    .Ok(true) => {
+                        session.ui.notice = "Hot-reloaded PE_DEV_GAME"
+                    }
+                    .Ok(false) => {}
+                    .Err(why) => {
+                        let msg = "PE_DEV_GAME reload failed: ${why}"
+                        std.sys.Stdio.eprintln("player-desktop: ${msg}")
+                        session.ui.notice = move msg
+                    }
+                }
+            }
         }
 
         // 11. Evaluate `interface.pui` `view(u)` (in logical points), apply view commands, notify `closing.seen()`, and sync macOS NSAccessibility!

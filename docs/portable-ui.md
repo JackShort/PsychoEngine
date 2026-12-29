@@ -530,6 +530,13 @@ A span takes part in the cascade by tag, class, id and ancestors, and inherits f
 
 [A Rust test](../crates/interface/src/tests/example.rs) drives that source with pointer, touch, keyboard and controller events.
 
+### Compiled Venom menus (`venom:<pkg>`)
+
+Instead of bundling JSX/JS in `ui/game.jsx`, an interface can set `"entry": "venom:<pkg>"` in `ui/config.json` (with no `ui/game.jsx` / `pkg.code`; mixing both is rejected) and implement `view(game, frame, state) -> Vec<interface.Piece>` and `handle(event, game, frame, mut state) -> Vec<std.json.Value>` in a pure-Venom (`caps: []`) package declared under `menu: { "package": "<pkg>", "namespace": "<ns>" }` in `link.json`:
+
+- **Development hot-reload (`PE_DEV_GAME` / `--dev-game`):** On the stock unlinked desktop player, `pe_script.compile_dev_menu` compiles the menu package closure into a BLAKE3-cached incremental `cdylib` (`pe_script.MenuLibrary`) bridged into pure-Venom `packages/pe-menu` (`caps: []`, zero FFI / `std.Storable` / Wasm32-clean) via `pe_menu.DynamicMenuHost`. Saving an edit to any menu `.blood` file hot-reloads the menu `cdylib` in place, preserves `UiScriptRuntime.state`, and retains the previous menu `cdylib` in one rollback slot so runtime traps or mount errors revert cleanly without leaking handles or restarting the game.
+- **Production static linking (`PE_LINK_GAME`):** `scripts/link_game.py` statically links the exact same menu package into `packages/pe-menu/src/linked.blood` for zero-import Wasm32 and native release players. Static `PE_LINK_GAME` entries always take precedence over `PE_DEV_GAME`.
+
 ## Verification and updates
 
 Use `ui.test` to supply `viewport`, `model` and a time-ordered `inputs` array. A supplied `run` binds the committed world at its pinned revision, including SDK state and the camera. Inspect `sample.tick`, `sample.digest` and `sample.alpha`. A provided `source` tests an edit in isolation. A `snapshot` restores interaction state. This call neither advances the run nor commits emitted commands. The returned draw list and semantic tree are headless results. Depth and final pixel colors require the live renderer.

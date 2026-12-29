@@ -208,9 +208,11 @@ typedef struct PeScriptGame {
     uint64_t (*make)(void);
     int64_t (*enter)(uint64_t live, const void* lent);
     uint64_t (*copy)(uint64_t from);
+    uint64_t (*back)(uint64_t live, uint64_t kept);
     void (*drop)(uint64_t which);
     int32_t (*trap_code)(void);
     const char* (*trap_msg)(void);
+    uint32_t recording_only;
     /* Why the last call stopped, or an empty text. */
     char why[1024];
 } PeScriptGame;
@@ -382,6 +384,7 @@ int32_t pe_script_dl_open_game(
     g->make = (uint64_t (*)(void))find_symbol(handle, "pe_game_make");
     g->enter = (int64_t (*)(uint64_t, const void*))find_symbol(handle, "pe_game_enter");
     g->copy = (uint64_t (*)(uint64_t))find_symbol(handle, "pe_game_copy");
+    g->back = (uint64_t (*)(uint64_t, uint64_t))find_symbol(handle, "pe_game_back");
     g->drop = (void (*)(uint64_t))find_symbol(handle, "pe_game_drop");
     g->trap_code = (int32_t (*)(void))find_runtime(handle, rt_prefix_ptr, rt_prefix_len, "_last_trap_code");
     g->trap_msg = (const char* (*)(void))find_runtime(handle, rt_prefix_ptr, rt_prefix_len, "_last_trap_msg");
@@ -389,6 +392,8 @@ int32_t pe_script_dl_open_game(
         free(g);
         return -2;
     }
+    uint32_t (*rec_only)(void) = (uint32_t (*)(void))find_symbol(handle, "pe_game_recording_only");
+    g->recording_only = (rec_only && rec_only() != 0u) ? 1u : 0u;
     void (*tell_stop)(uint64_t) = (void (*)(uint64_t))find_symbol(handle, "pe_game_too_deep");
     if (tell_stop) tell_stop((uint64_t)(uintptr_t)&g->stop);
     if (!g->stop.code) {
@@ -436,6 +441,23 @@ static uint64_t game_copy(uint64_t game, uint64_t from) {
     return g->trap_code() != 0 ? 0 : copy;
 }
 
+static uint64_t game_back(uint64_t game, uint64_t live, uint64_t kept) {
+    PeScriptGame* g = (PeScriptGame*)(uintptr_t)game;
+    if (g->back) {
+        uint64_t again = g->back(live, kept);
+        return g->trap_code() != 0 ? 0 : again;
+    }
+    uint64_t again = g->copy(kept);
+    if (g->trap_code() != 0 || again == 0) return 0;
+    if (live != 0) g->drop(live);
+    return again;
+}
+
+static uint64_t game_recording_only(uint64_t game) {
+    if (!game) return 0;
+    return (uint64_t)((const PeScriptGame*)(uintptr_t)game)->recording_only;
+}
+
 static uint64_t game_drop(uint64_t game, uint64_t which) {
     ((PeScriptGame*)(uintptr_t)game)->drop(which);
     return 0;
@@ -473,9 +495,11 @@ static uint64_t game_worker(uint64_t game) {
     replica->make = src->make;
     replica->enter = src->enter;
     replica->copy = src->copy;
+    replica->back = src->back;
     replica->drop = src->drop;
     replica->trap_code = src->trap_code;
     replica->trap_msg = src->trap_msg;
+    replica->recording_only = src->recording_only;
     return (uint64_t)(uintptr_t)replica;
 }
 
@@ -485,10 +509,205 @@ uint64_t pe_script_dl_game_gates(void) {
         (uint64_t)(uintptr_t)game_make, 0,
         (uint64_t)(uintptr_t)game_enter, 0,
         (uint64_t)(uintptr_t)game_copy, 0,
+        (uint64_t)(uintptr_t)game_back, 0,
         (uint64_t)(uintptr_t)game_drop, 0,
         (uint64_t)(uintptr_t)game_why, 0,
         (uint64_t)(uintptr_t)game_close, 0,
-        (uint64_t)(uintptr_t)game_worker, 0
+        (uint64_t)(uintptr_t)game_worker, 0,
+        (uint64_t)(uintptr_t)game_recording_only, 0
+    };
+    return (uint64_t)(uintptr_t)gates;
+}
+
+/* --- A compiled Venom menu (`venom:<pkg>`) loaded as a dynamic cdylib. See `menu_library.blood`. */
+
+typedef uint32_t (*pe_menu_entry_fn_t)(uint8_t* out_ptr, size_t out_len);
+typedef int32_t (*pe_menu_call_fn_t)(
+    const uint8_t* in_ptr, size_t in_len,
+    uint8_t* out_ptr, size_t out_cap,
+    uint64_t* meta_ptr, size_t meta_len
+);
+
+#define PE_MENU_MAX_BUF (64u * 1024u * 1024u)
+
+typedef struct PeScriptMenu {
+    void* lib;
+    pe_menu_entry_fn_t entry;
+    pe_menu_call_fn_t view;
+    pe_menu_call_fn_t handle;
+    int32_t (*trap_code)(void);
+    const char* (*trap_msg)(void);
+    uint8_t* in_buf;
+    size_t in_len;
+    size_t in_cap;
+    uint8_t* out_buf;
+    size_t out_len;
+    size_t out_cap;
+} PeScriptMenu;
+
+static int menu_ensure_buf(uint8_t** buf, size_t* cap, size_t need) {
+    if (need > PE_MENU_MAX_BUF) return 0;
+    if (need <= *cap) return 1;
+    size_t next = (*cap == 0u) ? 4096u : *cap;
+    while (next < need) {
+        if (next >= PE_MENU_MAX_BUF / 2u) {
+            next = PE_MENU_MAX_BUF;
+            break;
+        }
+        next *= 2u;
+    }
+    if (next < need) next = need;
+    uint8_t* grown = (uint8_t*)realloc(*buf, next);
+    if (!grown) return 0;
+    *buf = grown;
+    *cap = next;
+    return 1;
+}
+
+static void menu_set_out_cstr(PeScriptMenu* m, const char* msg) {
+    if (!msg || !msg[0]) msg = "trap";
+    size_t n = strlen(msg);
+    if (n > PE_MENU_MAX_BUF) n = PE_MENU_MAX_BUF;
+    if (!menu_ensure_buf(&m->out_buf, &m->out_cap, n > 0u ? n : 1u)) {
+        m->out_len = 0u;
+        return;
+    }
+    if (n > 0u) memcpy(m->out_buf, msg, n);
+    m->out_len = n;
+}
+
+int32_t pe_script_dl_open_menu(
+    uint64_t handle,
+    const uint8_t* rt_prefix_ptr, size_t rt_prefix_len,
+    uint64_t* out_menu
+) {
+    if (handle == 0 || !out_menu) return -1;
+    *out_menu = 0;
+    pe_menu_entry_fn_t entry = (pe_menu_entry_fn_t)find_symbol(handle, "pe_menu_entry");
+    pe_menu_call_fn_t view = (pe_menu_call_fn_t)find_symbol(handle, "pe_menu_view");
+    pe_menu_call_fn_t handle_fn = (pe_menu_call_fn_t)find_symbol(handle, "pe_menu_handle");
+    int32_t (*trap_code)(void) = (int32_t (*)(void))find_runtime(handle, rt_prefix_ptr, rt_prefix_len, "_last_trap_code");
+    const char* (*trap_msg)(void) = (const char* (*)(void))find_runtime(handle, rt_prefix_ptr, rt_prefix_len, "_last_trap_msg");
+    if (!entry || !view || !handle_fn || !trap_code || !trap_msg) return -2;
+    PeScriptMenu* m = (PeScriptMenu*)calloc(1, sizeof(*m));
+    if (!m) return -4;
+    m->lib = (void*)(uintptr_t)handle;
+    m->entry = entry;
+    m->view = view;
+    m->handle = handle_fn;
+    m->trap_code = trap_code;
+    m->trap_msg = trap_msg;
+    if (!menu_ensure_buf(&m->out_buf, &m->out_cap, 65536u)) {
+        free(m);
+        return -4;
+    }
+    *out_menu = (uint64_t)(uintptr_t)m;
+    return 0;
+}
+
+static uint64_t menu_in_reset(uint64_t menu, uint64_t reserve) {
+    if (!menu) return 0;
+    PeScriptMenu* m = (PeScriptMenu*)(uintptr_t)menu;
+    m->in_len = 0u;
+    if (reserve > 0u && !menu_ensure_buf(&m->in_buf, &m->in_cap, (size_t)reserve)) return 0;
+    return 1;
+}
+
+static uint64_t menu_in_push(uint64_t menu, uint64_t word, uint64_t count) {
+    if (!menu || count == 0u || count > 8u) return 0;
+    PeScriptMenu* m = (PeScriptMenu*)(uintptr_t)menu;
+    if (!menu_ensure_buf(&m->in_buf, &m->in_cap, m->in_len + (size_t)count)) return 0;
+    for (size_t i = 0u; i < (size_t)count; ++i) {
+        m->in_buf[m->in_len + i] = (uint8_t)((word >> (i * 8u)) & 0xffu);
+    }
+    m->in_len += (size_t)count;
+    return 1;
+}
+
+static int64_t menu_call(uint64_t menu, uint64_t kind) {
+    if (!menu) return -1;
+    PeScriptMenu* m = (PeScriptMenu*)(uintptr_t)menu;
+    m->out_len = 0u;
+    if (!menu_ensure_buf(&m->out_buf, &m->out_cap, 4096u)) return -4;
+    if (kind == 0u) {
+        uint32_t need = m->entry(m->out_buf, m->out_cap);
+        if (m->trap_code() != 0) {
+            menu_set_out_cstr(m, m->trap_msg());
+            return PE_SCRIPT_STATUS_TRAPPED;
+        }
+        if ((size_t)need > m->out_cap) {
+            if (!menu_ensure_buf(&m->out_buf, &m->out_cap, (size_t)need)) return -4;
+            need = m->entry(m->out_buf, m->out_cap);
+            if (m->trap_code() != 0) {
+                menu_set_out_cstr(m, m->trap_msg());
+                return PE_SCRIPT_STATUS_TRAPPED;
+            }
+        }
+        m->out_len = ((size_t)need <= m->out_cap) ? (size_t)need : m->out_cap;
+        return 0;
+    }
+    pe_menu_call_fn_t fn = (kind == 1u) ? m->view : (kind == 2u ? m->handle : NULL);
+    if (!fn) return -1;
+    uint8_t dummy = 0u;
+    const uint8_t* in_ptr = (m->in_len > 0u && m->in_buf) ? m->in_buf : &dummy;
+    uint64_t meta[2] = {0u, 0u};
+    int32_t rc = fn(in_ptr, m->in_len, m->out_buf, m->out_cap, meta, 2u);
+    if (m->trap_code() != 0) {
+        menu_set_out_cstr(m, m->trap_msg());
+        return PE_SCRIPT_STATUS_TRAPPED;
+    }
+    if (rc == -2 && meta[0] <= PE_MENU_MAX_BUF) {
+        if (!menu_ensure_buf(&m->out_buf, &m->out_cap, (size_t)meta[0])) return -4;
+        meta[0] = 0u;
+        meta[1] = 0u;
+        rc = fn(in_ptr, m->in_len, m->out_buf, m->out_cap, meta, 2u);
+        if (m->trap_code() != 0) {
+            menu_set_out_cstr(m, m->trap_msg());
+            return PE_SCRIPT_STATUS_TRAPPED;
+        }
+    }
+    m->out_len = (meta[0] <= m->out_cap) ? (size_t)meta[0] : m->out_cap;
+    return (int64_t)rc;
+}
+
+static uint64_t menu_out_len(uint64_t menu) {
+    if (!menu) return 0;
+    return (uint64_t)((const PeScriptMenu*)(uintptr_t)menu)->out_len;
+}
+
+static uint64_t menu_out_word(uint64_t menu, uint64_t word_idx) {
+    if (!menu) return 0;
+    const PeScriptMenu* m = (const PeScriptMenu*)(uintptr_t)menu;
+    size_t off = (size_t)word_idx * 8u;
+    if (off >= m->out_len || !m->out_buf) return 0;
+    size_t take = m->out_len - off;
+    if (take > 8u) take = 8u;
+    uint64_t word = 0u;
+    for (size_t i = 0u; i < take; ++i) {
+        word |= ((uint64_t)m->out_buf[off + i]) << (i * 8u);
+    }
+    return word;
+}
+
+static uint64_t menu_close(uint64_t menu) {
+    if (!menu) return 0;
+    PeScriptMenu* m = (PeScriptMenu*)(uintptr_t)menu;
+    void* lib = m->lib;
+    free(m->in_buf);
+    free(m->out_buf);
+    free(m);
+    pe_script_dl_close((uint64_t)(uintptr_t)lib);
+    return 0;
+}
+
+uint64_t pe_script_dl_menu_gates(void) {
+    static const uint64_t gates[] = {
+        (uint64_t)(uintptr_t)menu_in_reset, 0,
+        (uint64_t)(uintptr_t)menu_in_push, 0,
+        (uint64_t)(uintptr_t)menu_call, 0,
+        (uint64_t)(uintptr_t)menu_out_len, 0,
+        (uint64_t)(uintptr_t)menu_out_word, 0,
+        (uint64_t)(uintptr_t)menu_close, 0
     };
     return (uint64_t)(uintptr_t)gates;
 }
