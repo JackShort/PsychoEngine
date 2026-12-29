@@ -14,6 +14,7 @@ pub struct DecalSites {
     tags: std.Map<str, u32>
     layers: std.Map<str, u32>
     missing: pe_codec.SortedMap<bool>
+    links: std.Map<(str, str), u32> = std.Map.new<(str, str), u32>()
 }
 
 /// Of a scene without any.
@@ -79,14 +80,15 @@ fn decal_presentation(a: world.Arcade, id: str, t: f32, hands: XrOverrides) -> O
 }
 
 fn DecalSites.bind(
-    sites: DecalSites, a: world.Arcade, t: f32, d: world.RuntimeDecal, mut air: PictureAir, mut links: std.Map<str, u32>, hands: XrOverrides
+    mut sites: DecalSites, a: world.Arcade, t: f32, d: world.RuntimeDecal, mut air: PictureAir, hands: XrOverrides
 ) -> Option<u32> {
     let .Some(id) = d.attach else { return .None }
-    // A valid actor id cannot contain a slash, even if a bone label does.
-    let key = if d.bone is .Some(name) { "${id}/${name}" } else { id.clone() }
-    if links.lookup(key) is .Some(at) { return .Some(at) }
+    // Bone labels are nonempty. Keep the two names separate so several
+    // marks on a sleeve share a link without formatting a new string.
+    let key = (id.clone(), if d.bone is .Some(name) { name.clone() } else { "" })
+    if sites.links.lookup(key) is .Some(at) { return .Some(at) }
     let at = air.bearers.len().to_u32()
-    links.insert(move key, at)
+    sites.links.insert(move key, at)
     let tag = sites.tags.lookup(id) ?? 0u32
     air.bearers.push(DecalBearer { tag, posed: decal_presentation(a, id, t, hands) })
     air.decal_links.push(DecalLink {
@@ -111,13 +113,13 @@ pub fn DecalSites.sample(mut sites: DecalSites, a: world.Arcade, tick: u32, alph
     air.marks.clear()
     air.bearers.clear()
     air.decal_links.clear()
+    sites.links.clear()
     if !air.decal_missing.is_empty() || !sites.missing.is_empty() { air.decal_missing = sites.missing.clone_map() }
     if a.runtime.decals.is_empty() { return }
-    let links = std.Map.new<str, u32>()
     let slots = DecalSurfaceSlots.new()
     for i in 0u64..a.runtime.decals.len() {
         let d: view world.RuntimeDecal = a.runtime.decals[i]
-        let bearer = sites.bind(a, t, d, mut air, mut links, hands)
+        let bearer = sites.bind(a, t, d, mut air, hands)
         air.marks.push(GameDecal {
             paint: sites.paint(mut slots, d, mut air.decal_missing), translation: pe_math.Vec3.from_array(d.position)
             rotation: pe_math.Quat.from_array(d.rotation), size: pe_math.Vec3.from_array(d.size)
@@ -127,25 +129,30 @@ pub fn DecalSites.sample(mut sites: DecalSites, a: world.Arcade, tick: u32, alph
     }
 }
 
+@budget(max_heap_allocs: 0)
 fn decal_bone_delta(rig: world.Rig, node: u64, bone_world: pe_math.Mat4) -> Option<pe_math.Mat4> {
-    let chain: Vec<u64> = []
+    // Walk toward the root, pre-multiplying each parent in bind order.
+    let rest = pe_math.Mat4.identity()
     let at: Option<u64> = .Some(node)
     for _ in 0u64..rig.nodes.len() {
         let .Some(n) = at else { break }
         if n >= rig.nodes.len() { return .None }
-        chain.push(n)
-        at = rig.nodes[n].parent
-    }
-    if at is .Some(_) { return .None }
-    let rest = pe_math.Mat4.identity()
-    for i in 0u64..chain.len() {
-        let r = rig.nodes[chain[chain.len() - i - 1u64]].rest
+        let joint: view world.RigNode = rig.nodes[n]
+        at = joint.parent
+        // An explicit matrix takes priority over TRS, as in Rig.at_rest.
+        if joint.matrix is .Some(local) {
+            rest = local.mul_mat4(rest)
+            continue
+        }
+        let r = joint.rest
         let q = pe_math.Quat.from_array(r.rotation)
         let rot = if q.is_finite() && q.length_squared() > 0.00000001f32 { q.normalize() } else { pe_math.Quat.identity() }
-        rest = rest.mul_mat4(pe_math.Mat4.from_scale_rotation_translation(
+        let local = pe_math.Mat4.from_scale_rotation_translation(
             pe_math.Vec3.from_array(r.scale), rot, pe_math.Vec3.from_array(r.translation)
-        ))
+        )
+        rest = local.mul_mat4(rest)
     }
+    if at is .Some(_) { return .None }
     let inv = box_inverse(rest)
     if !all_finite(inv) { return .None }
     .Some(bone_world.mul_mat4(inv))
