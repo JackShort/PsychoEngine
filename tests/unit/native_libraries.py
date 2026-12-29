@@ -4,6 +4,7 @@ import hashlib
 import io
 from pathlib import Path
 import sys
+import tarfile
 import tempfile
 import unittest
 import unittest.mock
@@ -99,17 +100,87 @@ class Libraries(unittest.TestCase):
             self.assertEqual(self.run_tool()[0], 0)
 
     def test_every_archive_is_fixed(self):
-        archives = self.real_archives()
+        space = self.real_module()
+        archives = space["ARCHIVES"]
         self.assertEqual([e["package"] for e in archives["windows-x64"]], ["sdl3"])
-        for entry in sum(archives.values(), []):
+        for entry in sum(archives.values(), []) + [space["BROTLI"]]:
             self.assertRegex(entry["sha256"], "^[0-9a-f]{64}$")
             self.assertTrue(entry["url"].startswith("https://github.com/"))
 
     @staticmethod
-    def real_archives():
+    def tgz(files):
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode="w:gz") as box:
+            for name, raw in files.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(raw)
+                box.addfile(info, io.BytesIO(raw))
+        return out.getvalue()
+
+    def test_windows_brotli_builds_checks_repairs_and_keeps_meshoptimizer_receipt(self):
+        prefix = "brotli-1.1.0"
+        hdr = b"#pragma once\nint BrotliEncoderCompress(void);\n"
+        lic = b"MIT License\n"
+        raw = self.tgz({
+            f"{prefix}/LICENSE": lic.replace(b"\n", b"\r\n"),
+            f"{prefix}/c/include/brotli/encode.h": hdr.replace(b"\n", b"\r\n"),
+            f"{prefix}/c/common/a.c": b"int brotli_a(void) { return 1; }\n",
+            f"{prefix}/c/dec/b.c": b"int brotli_b(void) { return 2; }\n",
+            f"{prefix}/c/enc/c.c": b"int brotli_c(void) { return 3; }\n",
+        })
+        (self.given / "deeper/brotli-v1.1.0.tar.gz").write_bytes(raw)
+        entry = dict(package="codecs", filename="brotli-v1.1.0.tar.gz",
+                     url="https://example.invalid/v1.1.0.tar.gz", sha256=sha(raw), prefix=prefix)
+        vendor = self.root / "ffi/codecs/vendor/windows-x64"
+        vendor.mkdir(parents=True)
+        mesh_receipt = b'{"from": "mesh", "files": {}}\n'
+        (vendor / "libraries.json").write_bytes(mesh_receipt)
+
+        def fake_run(cmd, cwd=None, check=False, stdout=None):
+            if cmd[0] == "fake-cc":
+                out = Path(cmd[cmd.index("-o") + 1])
+                out.write_bytes(b"obj:" + cmd[-3].encode())
+            elif cmd[0] == "fake-lib":
+                out = Path(next(a.removeprefix("/out:") for a in cmd if a.startswith("/out:")))
+                out.write_bytes(b"BROTLI-LIB")
+            else:
+                raise AssertionError(cmd)
+
+        def run_win(*args):
+            said = io.StringIO()
+            with unittest.mock.patch.object(sys, "argv", ["native_libraries.py", "--platform", "windows-x64", "--from", str(self.given), *args]), \
+                    contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+                return libs.main(), said.getvalue()
+
+        with unittest.mock.patch.object(libs, "ARCHIVES", {"windows-x64": [], "macos-arm64": []}), \
+                unittest.mock.patch.object(libs, "BROTLI", entry), \
+                unittest.mock.patch.object(libs, "here", lambda: "windows-x64"), \
+                unittest.mock.patch.object(libs, "c_compiler", lambda: ("fake-cc", "fake-lib")), \
+                unittest.mock.patch.object(libs.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(run_win("--check")[0], 1)
+            self.assertEqual(run_win("--offline")[0], 0)
+            self.assertEqual((vendor / "lib/brotli.lib").read_bytes(), b"BROTLI-LIB")
+            self.assertEqual((vendor / "include/brotli/encode.h").read_bytes(), hdr)
+            self.assertEqual((vendor / "LICENSE").read_bytes(), lic)
+            self.assertEqual((vendor / "libraries.json").read_bytes(), mesh_receipt)
+            self.assertEqual(run_win("--check")[0], 0)
+
+            (vendor / "lib/brotli.lib").write_bytes(b"tampered")
+            self.assertEqual(run_win("--check")[0], 1)
+            self.assertEqual(run_win("--offline")[0], 0)
+            self.assertEqual((vendor / "lib/brotli.lib").read_bytes(), b"BROTLI-LIB")
+
+            said = io.StringIO()
+            with unittest.mock.patch.object(sys, "argv", ["native_libraries.py", "--platform", "macos-arm64", "--check"]), \
+                    contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+                self.assertEqual(libs.main(), 0)
+            self.assertNotIn("brotli:", said.getvalue())
+
+    @staticmethod
+    def real_module():
         space = {"__file__": str(ROOT / "scripts/native_libraries.py"), "__name__": "again"}
         exec(compile((ROOT / "scripts/native_libraries.py").read_text(encoding="utf-8"), "native_libraries.py", "exec"), space)
-        return space["ARCHIVES"]
+        return space
 
 
 if __name__ == "__main__":

@@ -27,13 +27,22 @@ import platform
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import urllib.request
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 RECEIPT = "libraries.json"
+BROTLI_RECEIPT = "brotli.json"
 SDL = "https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/"
+BROTLI = dict(
+    package="codecs",
+    filename="brotli-v1.1.0.tar.gz",
+    url="https://github.com/google/brotli/archive/refs/tags/v1.1.0.tar.gz",
+    sha256="e720a6ca29428b803f4ad165371771f5398faba397edf6778837a18599ea13ff",
+    prefix="brotli-1.1.0",
+)
 # files: name in the vendor folder -> (name in the archive, SHA-256 or None where only the archive's is known).
 # trees: folder in the vendor folder -> folder in the archive.
 ARCHIVES = {
@@ -74,13 +83,18 @@ def tools_beside_checkout():
 
 
 def archive(entry, given, offline):
-    name = entry["url"].rsplit("/", 1)[1]
+    url_name = entry["url"].rsplit("/", 1)[1]
+    name = entry.get("filename") or url_name
+    names = (name,) if name == url_name else (name, url_name)
     kept = ROOT / "ffi/.archives"
     for folder in ([given] if given else []) + [tools_beside_checkout(), kept]:
-        for path in sorted(folder.rglob(name)) if folder.is_dir() else []:
-            if digest(path) == entry["sha256"]:
-                return path
-            print(f"{path} has another SHA-256 than the fixed version, so it is not used", file=sys.stderr)
+        if not folder.is_dir():
+            continue
+        for candidate in names:
+            for path in sorted(folder.rglob(candidate)):
+                if digest(path) == entry["sha256"]:
+                    return path
+                print(f"{path} has another SHA-256 than the fixed version, so it is not used", file=sys.stderr)
     if offline:
         raise ValueError(f"{name} is not on this computer, and --offline does not download it")
     kept.mkdir(parents=True, exist_ok=True)
@@ -95,16 +109,16 @@ def archive(entry, given, offline):
     return kept / name
 
 
-def current(target, wanted):
+def current(target, wanted, receipt=RECEIPT):
     """Whether the folder holds exactly what was put there for `wanted`, unchanged."""
     try:
-        receipt = json.loads((target / RECEIPT).read_text(encoding="utf-8"))
-        return receipt["from"] == wanted and all(digest(target / name) == sha for name, sha in receipt["files"].items())
+        data = json.loads((target / receipt).read_text(encoding="utf-8"))
+        return data["from"] == wanted and all(digest(target / name) == sha for name, sha in data["files"].items())
     except (OSError, ValueError, KeyError):
         return False
 
 
-def place(target, wanted, contents):
+def place(target, wanted, contents, receipt=RECEIPT):
     """Write each file beside its place first, so that a run that is stopped leaves no half library."""
     written = {}
     for name, raw in contents.items():
@@ -114,7 +128,7 @@ def place(target, wanted, contents):
         part.write_bytes(raw)
         part.replace(path)
         written[name] = hashlib.sha256(raw).hexdigest()
-    (target / RECEIPT).write_bytes((json.dumps({"from": wanted, "files": written}, indent=2) + "\n").encode())
+    (target / receipt).write_bytes((json.dumps({"from": wanted, "files": written}, indent=2) + "\n").encode())
 
 
 def unpack(entry, path):
@@ -136,26 +150,36 @@ def unpack(entry, path):
     return contents
 
 
-def compiler():
-    """clang++ and its archiver, or cl and lib."""
-    if os.environ.get("CXX"):
-        cxx = shutil.which(os.environ["CXX"])
+def _find_compiler(env_var, clang_name, fallback_unix, need_msg):
+    if os.environ.get(env_var):
+        tool = shutil.which(os.environ[env_var])
     else:
-        usual = Path(os.environ.get("ProgramFiles", "")) / "LLVM/bin/clang++.exe"
+        exe = clang_name + ".exe"
+        usual = Path(os.environ.get("ProgramFiles", "")) / "LLVM/bin" / exe
         tools = tools_beside_checkout()
-        bundled = next((p for p in sorted(tools.glob("llvm-*/bin/clang++.exe"), reverse=True) if p.is_file()), None) if tools.is_dir() else None
-        cxx = (
-            shutil.which("clang++")
+        bundled = next((p for p in sorted(tools.glob(f"llvm-*/bin/{exe}"), reverse=True) if p.is_file()), None) if tools.is_dir() else None
+        tool = (
+            shutil.which(clang_name)
             or (str(bundled) if bundled else None)
             or (str(usual) if usual.is_file() else None)
-            or shutil.which("cl" if os.name == "nt" else "c++")
+            or shutil.which("cl" if os.name == "nt" else fallback_unix)
         )
-    if not cxx:
-        raise ValueError("meshoptimizer needs clang++. Install LLVM, or set CXX")
-    if Path(cxx).stem.lower() == "cl":
-        return cxx, shutil.which("lib")
-    beside = lambda *names: next((str(p) for n in names if (p := Path(cxx).with_name(n)).is_file()), None) or next(filter(None, map(shutil.which, names)), None)
-    return cxx, beside("llvm-lib.exe", "llvm-lib") if os.name == "nt" else beside("ar", "llvm-ar")
+    if not tool:
+        raise ValueError(need_msg)
+    if Path(tool).stem.lower() == "cl":
+        return tool, shutil.which("lib")
+    beside = lambda *names: next((str(p) for n in names if (p := Path(tool).with_name(n)).is_file()), None) or next(filter(None, map(shutil.which, names)), None)
+    return tool, beside("llvm-lib.exe", "llvm-lib") if os.name == "nt" else beside("ar", "llvm-ar")
+
+
+def compiler():
+    """clang++ and its archiver, or cl and lib."""
+    return _find_compiler("CXX", "clang++", "c++", "meshoptimizer needs clang++. Install LLVM, or set CXX")
+
+
+def c_compiler():
+    """clang and its archiver, or cl and lib."""
+    return _find_compiler("CC", "clang", "cc", "brotli needs clang. Install LLVM, or set CC")
 
 
 def meshoptimizer(name, check):
@@ -195,6 +219,76 @@ def meshoptimizer(name, check):
     return True
 
 
+def brotli(name, check, source, offline):
+    if not name.startswith("windows"):
+        return True
+    target = ROOT / "ffi/codecs/vendor" / name
+    wanted = BROTLI["sha256"]
+    if current(target, wanted, receipt=BROTLI_RECEIPT):
+        return True
+    if check:
+        return False
+    if name != here():
+        raise ValueError(f"brotli for {name} has to be built on a computer of that kind")
+    tarball = archive(BROTLI, source, offline)
+    cc, archiver = c_compiler()
+    if not archiver:
+        raise ValueError("no archiver beside " + cc)
+    visual = Path(cc).stem.lower() == "cl"
+    prefix = BROTLI["prefix"] + "/"
+    with tempfile.TemporaryDirectory(prefix="brotli-") as folder:
+        work = Path(folder)
+        src_root = work / "src"
+        contents = {}
+        with tarfile.open(tarball, "r:gz") as box:
+            for member in box.getmembers():
+                if not member.isfile():
+                    continue
+                rel = member.name.removeprefix(prefix)
+                if rel == member.name or not rel or rel.startswith("/") or ".." in Path(rel).parts:
+                    continue
+                if rel == "LICENSE":
+                    contents["LICENSE"] = box.extractfile(member).read().replace(b"\r\n", b"\n")
+                elif rel.startswith(("c/common/", "c/dec/", "c/enc/", "c/include/brotli/")):
+                    raw = box.extractfile(member).read()
+                    dest = src_root / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(raw)
+                    if rel.startswith("c/include/brotli/") and rel.endswith(".h"):
+                        contents["include/" + rel.removeprefix("c/include/")] = raw.replace(b"\r\n", b"\n")
+        sources = [
+            path
+            for sub in ("c/common", "c/dec", "c/enc")
+            for path in sorted((src_root / sub).glob("*.c"))
+        ]
+        if not sources or "LICENSE" not in contents or not any(k.startswith("include/brotli/") for k in contents):
+            raise ValueError(f"{tarball.name} is missing expected brotli sources, headers, or LICENSE")
+        flags = (
+            ["/nologo", "/c", "/O2", "/MD", "/Zl", "/DBROTLI_HAVE_LOG2=1", "/Ic/include"]
+            if visual else
+            ["-c", "-std=c99", "-O2", "--target=x86_64-pc-windows-msvc", "-fms-runtime-lib=dll",
+             "-ffile-compilation-dir=.", "-DBROTLI_HAVE_LOG2=1", "-Ic/include"]
+        )
+        obj_dir = work / "obj"
+        obj_dir.mkdir()
+        objects = []
+        for path in sources:
+            rel = path.relative_to(src_root).as_posix()
+            made = obj_dir / (path.parent.name + "_" + path.stem + ".obj")
+            subprocess.run(
+                [cc, *flags, rel, *(["/Fo" + str(made)] if visual else ["-o", str(made)])],
+                cwd=src_root,
+                check=True,
+                stdout=subprocess.DEVNULL if visual else None,
+            )
+            objects.append(made.name)
+        made = work / "brotli.lib"
+        subprocess.run([archiver, "/nologo", f"/out:{made}", *objects], cwd=obj_dir, check=True)
+        contents["lib/brotli.lib"] = made.read_bytes()
+        place(target, wanted, contents, receipt=BROTLI_RECEIPT)
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--platform", choices=sorted(ARCHIVES), default=here())
@@ -227,6 +321,8 @@ def main():
             return True
         report(entry["package"], fetch)
     report("meshoptimizer", lambda: meshoptimizer(args.platform, args.check))
+    if args.platform.startswith("windows"):
+        report("brotli", lambda: brotli(args.platform, args.check, args.source and Path(args.source), args.offline))
     return int(bad)
 
 
