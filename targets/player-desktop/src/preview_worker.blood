@@ -1994,9 +1994,9 @@ priv fn pwe_apply_run_state_to_project(mut proj: world.Project, run: PweRun, app
         let eid = proj.scene.entities[ei].id
         let (found, bidx) = phys.find_body(eid)
         if found {
-            let pose = phys.entries[bidx].view().pose
-            proj.scene.entities[ei].transform.translation = pose.translation
-            proj.scene.entities[ei].transform.rotation = pose.rotation
+            let entry = phys.entries[bidx].view()
+            proj.scene.entities[ei].transform.translation = entry.pose.translation
+            proj.scene.entities[ei].transform.rotation = entry.pose.rotation
         }
         if run.state().presentation(eid, alpha) is .Some(ap) {
             proj.scene.entities[ei].transform.translation = ap.at.translation
@@ -2855,14 +2855,15 @@ priv fn pwe_prepare_scene(
                 if has_v1_seqs {
                     for st in 0u32..tick {
                         let _ = run.step()?
-                        let is_playing = !(run.state().play.runtime.sequences.playing_id is .None)
-                        if !is_playing && run.state().play.camera.is_valid() {
-                            saved_game_cam = run.state().play.camera
+                        let st_v = run.state()
+                        let is_playing = !(st_v.play.runtime.sequences.playing_id is .None)
+                        if !is_playing && st_v.play.camera.is_valid() {
+                            saved_game_cam = st_v.play.camera
                         }
                         if trig_seq_id is .None {
-                            if run.state().play.runtime.sequences.playing_id is .Some(pid) {
+                            if st_v.play.runtime.sequences.playing_id is .Some(pid) {
                                 trig_seq_id = .Some(pid.clone())
-                                trig_start_tick = run.state().play.runtime.sequences.began_tick
+                                trig_start_tick = st_v.play.runtime.sequences.began_tick
                             }
                         }
                     }
@@ -2876,29 +2877,34 @@ priv fn pwe_prepare_scene(
             desktop_scope_project_for_level(mut proj_stage, .Some(run.state().play), raw_texts.game, active_lvl_stage, true)
             let cl_stage = run.state().play.camera.interpolated(run.state().play.previous_camera, alpha)
             if cl_stage.is_valid() { camera = .Some(pe_render.OpeningCamera { lens: cl_stage }) }
-            if !has_v1_seqs && run.state().play.runtime.sequences.is_active() {
-                let cues = run.state().play.runtime.sequences.active_shot_lights
-                for ci in 0u64..cues.len() {
-                    let cue = cues[ci]
-                    if cue.lumens <= 0.0f32 { continue }
-                    let le = pwe_shot_light(proj_stage, cue.id, cue.position)
-                    le.light = .Some(world.LightSpec {
-                        color: cue.color.clone()
-                        lumens: cue.lumens
-                        radius: cue.radius
-                        ..world.LightSpec.default()
-                    })
-                    raw_texts.cook_key = ""
-                    proj_stage.scene.entities.push(move le)
+            if !has_v1_seqs {
+                let st_v = run.state()
+                if st_v.play.runtime.sequences.is_active() {
+                    for ci in 0u64..st_v.play.runtime.sequences.active_shot_lights.len() {
+                        let cue = st_v.play.runtime.sequences.active_shot_lights[ci]
+                        if cue.lumens <= 0.0f32 { continue }
+                        let le = pwe_shot_light(proj_stage, cue.id, cue.position)
+                        le.light = .Some(world.LightSpec {
+                            color: cue.color.clone()
+                            lumens: cue.lumens
+                            radius: cue.radius
+                            ..world.LightSpec.default()
+                        })
+                        raw_texts.cook_key = ""
+                        proj_stage.scene.entities.push(move le)
+                    }
                 }
             }
             pwe_apply_run_state_to_project(mut proj, run, !has_v1_seqs, alpha)
             if stream_root is .Some(_) {
                 desktop_scope_project_for_level(mut proj, .Some(run.state().play), raw_texts.game, active_lvl_stage, true)
             }
-            if run.state().play.runtime.levels is .Some(lv) {
-                if proj.game.play is .Some(pl) && pl.levels is .Some(plan) && !plan.streamed {
-                    pwe_apply_level_scene_overrides(mut proj, raw_texts.game, lv.active_level)
+            {
+                let st_v = run.state()
+                if st_v.play.runtime.levels is .Some(lv) {
+                    if proj.game.play is .Some(pl) && pl.levels is .Some(plan) && !plan.streamed {
+                        pwe_apply_level_scene_overrides(mut proj, raw_texts.game, lv.active_level)
+                    }
                 }
             }
             let applied_v1_cutscene = false
@@ -2938,39 +2944,41 @@ priv fn pwe_prepare_scene(
             if !applied_v1_cutscene {
                 sim_state_opt = .Some(run.state().to_owned())
             }
-            let parsed_raw_debug = false
-            if run.state().play.runtime.debug_draw.raw_json is .Some(raw_dbg) {
-                if (try std.json.Value.parse(raw_dbg)) is .Ok(dbg_v) {
-                    script_debug = parse_debug_draw_json(dbg_v)
-                    parsed_raw_debug = true
+            {
+                let st_v = run.state()
+                let parsed_raw_debug = false
+                if st_v.play.runtime.debug_draw.raw_json is .Some(raw_dbg) {
+                    if (try std.json.Value.parse(raw_dbg)) is .Ok(dbg_v) {
+                        script_debug = parse_debug_draw_json(dbg_v)
+                        parsed_raw_debug = true
+                    }
                 }
-            }
-            if !parsed_raw_debug {
-                let dprims = run.state().play.runtime.debug_draw.prims
-                for di in 0u64..dprims.len() {
-                    match dprims[di] {
-                        .Line { a, b, rgb } => {
-                            let col = [((rgb >> 16u32) & 255u32).to_u8(), ((rgb >> 8u32) & 255u32).to_u8(), (rgb & 255u32).to_u8(), 255u8]
-                            script_debug.lines.push(PwDebugLine {
-                                from: pe_math.Vec3.from_array(a), to: pe_math.Vec3.from_array(b),
-                                color: col, width: 3.0f32, xray: true,
-                            })
-                        }
-                        .Sphere { center, radius, rgb } => {
-                            let col = [((rgb >> 16u32) & 255u32).to_u8(), ((rgb >> 8u32) & 255u32).to_u8(), (rgb & 255u32).to_u8(), 255u8]
-                            script_debug.spheres.push(PwDebugSphere {
-                                center: pe_math.Vec3.from_array(center), radius,
-                                color: col, width: 3.0f32, xray: true,
-                            })
-                        }
-                        .Box { min, max, rgb } => {
-                            let col = [((rgb >> 16u32) & 255u32).to_u8(), ((rgb >> 8u32) & 255u32).to_u8(), (rgb & 255u32).to_u8(), 255u8]
-                            let ctr = pe_math.Vec3.new((min[0u64] + max[0u64]) * 0.5f32, (min[1u64] + max[1u64]) * 0.5f32, (min[2u64] + max[2u64]) * 0.5f32)
-                            let sz = pe_math.Vec3.new(pe_math.f32_max(max[0u64] - min[0u64], 0.01f32), pe_math.f32_max(max[1u64] - min[1u64], 0.01f32), pe_math.f32_max(max[2u64] - min[2u64], 0.01f32))
-                            script_debug.boxes.push(PwDebugBox {
-                                center: ctr, size: sz, rotation: pe_math.Quat.identity(),
-                                color: col, width: 3.0f32, xray: true,
-                            })
+                if !parsed_raw_debug {
+                    for di in 0u64..st_v.play.runtime.debug_draw.prims.len() {
+                        match st_v.play.runtime.debug_draw.prims[di] {
+                            .Line { a, b, rgb } => {
+                                let col = [((rgb >> 16u32) & 255u32).to_u8(), ((rgb >> 8u32) & 255u32).to_u8(), (rgb & 255u32).to_u8(), 255u8]
+                                script_debug.lines.push(PwDebugLine {
+                                    from: pe_math.Vec3.from_array(a), to: pe_math.Vec3.from_array(b),
+                                    color: col, width: 3.0f32, xray: true,
+                                })
+                            }
+                            .Sphere { center, radius, rgb } => {
+                                let col = [((rgb >> 16u32) & 255u32).to_u8(), ((rgb >> 8u32) & 255u32).to_u8(), (rgb & 255u32).to_u8(), 255u8]
+                                script_debug.spheres.push(PwDebugSphere {
+                                    center: pe_math.Vec3.from_array(center), radius,
+                                    color: col, width: 3.0f32, xray: true,
+                                })
+                            }
+                            .Box { min, max, rgb } => {
+                                let col = [((rgb >> 16u32) & 255u32).to_u8(), ((rgb >> 8u32) & 255u32).to_u8(), (rgb & 255u32).to_u8(), 255u8]
+                                let ctr = pe_math.Vec3.new((min[0u64] + max[0u64]) * 0.5f32, (min[1u64] + max[1u64]) * 0.5f32, (min[2u64] + max[2u64]) * 0.5f32)
+                                let sz = pe_math.Vec3.new(pe_math.f32_max(max[0u64] - min[0u64], 0.01f32), pe_math.f32_max(max[1u64] - min[1u64], 0.01f32), pe_math.f32_max(max[2u64] - min[2u64], 0.01f32))
+                                script_debug.boxes.push(PwDebugBox {
+                                    center: ctr, size: sz, rotation: pe_math.Quat.identity(),
+                                    color: col, width: 3.0f32, xray: true,
+                                })
+                            }
                         }
                     }
                 }
@@ -5255,11 +5263,12 @@ priv fn pwe_render_clip_audio(
         // 3. Collect new simulation events on tick `t` and route between `BankStream` and `OfflineMixer`.
         let om_news = Vec.new<sound.SoundNews>()
         while event_cursor < run.events().len() {
-            let ev = run.events()[event_cursor]
+            let (ev_kind, ev_tick, ev_detail) = {
+                let evs = run.events()
+                let ev: view world.SimEvent = evs[event_cursor]
+                (ev.kind.clone(), ev.tick, ev.detail.clone())
+            }
             event_cursor += 1u64
-            let ev_kind = ev.kind.clone()
-            let ev_tick = ev.tick
-            let ev_detail = ev.detail.clone()
 
             // Check whether this event is an audio packet or mapped event
             let pkt_opt: Option<std.json.Value> = if ev_kind == "audio" {
