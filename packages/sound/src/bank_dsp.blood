@@ -44,28 +44,26 @@ pub fn bank_bus_from_idx(i: u64) -> Bus {
 // ---------------------------------------------------------------------------
 
 pub struct BankSinTable {
-    entries: Vec<f32>
+    entries: [f32; 4097]
 }
 
 pub fn BankSinTable.new() -> BankSinTable {
-    let n = 4096u64
-    let entries = Vec.with_capacity<f32>(n + 1u64)
-    for i in 0u64..(n + 1u64) {
-        let v = if i == 0u64 || i == 2048u64 || i == 4096u64 {
-            0.0f32
-        } else {
-            bank_from_angle(pe_math.TAU_F32 * i.to_f32() / n.to_f32())[1u64]
+    let entries: [f32; 4097] = [0.0f32; 4097]
+    for i in 1u64..4096u64 {
+        if i != 2048u64 {
+            entries[i] = bank_from_angle(pe_math.TAU_F32 * i.to_f32() / 4096.0f32)[1u64]
         }
-        entries.push(v)
     }
-    BankSinTable { entries: move entries }
+    BankSinTable { entries }
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn BankSinTable.sin(t: BankSinTable, turns: f32) -> f32 {
-    let u = std.f32.clamp(turns * 4096.0f32, 0.0f32, 4096.0f32)
-    let i_raw = u.to_u64()
-    let i = if i_raw >= 4096u64 { 4095u64 } else { i_raw }
+    let u0 = turns * 4096.0f32
+    let u = if u0 < 0.0f32 { 0.0f32 } else if u0 > 4096.0f32 { 4096.0f32 } else { u0 }
+    let i_raw = u.to_u32()
+    let i = if i_raw >= 4096u32 { 4095u64 } else { i_raw.to_u64() }
     let a = t.entries[i]
     let b = t.entries[i + 1u64]
     a + (b - a) * (u - i.to_f32())
@@ -471,13 +469,16 @@ pub fn BankMeter.new() -> BankMeter {
     BankMeter { peak: 0.0f32, energy: 0.0f64, clipped: 0u32, frames: 0u32 }
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn BankMeter.measure(mut m: BankMeter, p: [f32; 2]) {
     let ax = std.f32.abs(p[0u64])
     let ay = std.f32.abs(p[1u64])
-    let mx = std.f32.max(ax, ay)
+    let mx = if ax > ay { ax } else { ay }
     if mx > m.peak { m.peak = mx }
-    m.energy += p[0u64].to_f64() * p[0u64].to_f64() + p[1u64].to_f64() * p[1u64].to_f64()
+    let p0 = p[0u64].to_f64()
+    let p1 = p[1u64].to_f64()
+    m.energy += p0 * p0 + p1 * p1
     if ax > 1.0f32 { m.clipped += 1u32 }
     if ay > 1.0f32 { m.clipped += 1u32 }
     m.frames += 1u32
@@ -660,7 +661,38 @@ priv fn BankFilter.ring(f: BankFilter, hz: f32) -> f32 {
     BANK_FADED * BANK_HZ / (pe_math.TAU_F32 * hz * slow)
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
+pub fn BankFilter.process_lowpass(mut f: BankFilter, inp: [f32; 2], hz: f32, sin_tbl: BankSinTable) -> [f32; 2] {
+    if f.hz != hz {
+        f.hz = hz
+        let u = 0.5f32 * hz / BANK_HZ
+        let g = sin_tbl.sin(u) / sin_tbl.sin(0.25f32 + u)
+        let a = 1.0f32 / (1.0f32 + g * (g + f.k))
+        f.c0 = a
+        f.c1 = g * a
+        f.c2 = g * g * a
+    }
+    let f0 = f.first[0u64]
+    let f1 = f.first[1u64]
+    let s0 = f.second[0u64]
+    let s1 = f.second[1u64]
+    let dx = inp[0u64] - s0
+    let dy = inp[1u64] - s1
+    let c0 = f.c0
+    let c1 = f.c1
+    let c2 = f.c2
+    let bx = f0 * c0 + dx * c1
+    let by = f1 * c0 + dy * c1
+    let lx = s0 + f0 * c1 + dx * c2
+    let ly = s1 + f1 * c1 + dy * c2
+    f.first = [2.0f32 * bx - f0, 2.0f32 * by - f1]
+    f.second = [2.0f32 * lx - s0, 2.0f32 * ly - s1]
+    [lx, ly]
+}
+
+@inline(always)
+@overflow(wrap)
 pub fn BankFilter.process(mut f: BankFilter, inp: [f32; 2], hz: f32, sin_tbl: BankSinTable) -> [f32; 2] {
     if f.hz != hz {
         f.hz = hz
@@ -671,14 +703,21 @@ pub fn BankFilter.process(mut f: BankFilter, inp: [f32; 2], hz: f32, sin_tbl: Ba
         f.c1 = g * a
         f.c2 = g * g * a
     }
-    let dx = inp[0u64] - f.second[0u64]
-    let dy = inp[1u64] - f.second[1u64]
-    let bx = f.first[0u64] * f.c0 + dx * f.c1
-    let by = f.first[1u64] * f.c0 + dy * f.c1
-    let lx = f.second[0u64] + f.first[0u64] * f.c1 + dx * f.c2
-    let ly = f.second[1u64] + f.first[1u64] * f.c1 + dy * f.c2
-    f.first = [2.0f32 * bx - f.first[0u64], 2.0f32 * by - f.first[1u64]]
-    f.second = [2.0f32 * lx - f.second[0u64], 2.0f32 * ly - f.second[1u64]]
+    let f0 = f.first[0u64]
+    let f1 = f.first[1u64]
+    let s0 = f.second[0u64]
+    let s1 = f.second[1u64]
+    let dx = inp[0u64] - s0
+    let dy = inp[1u64] - s1
+    let c0 = f.c0
+    let c1 = f.c1
+    let c2 = f.c2
+    let bx = f0 * c0 + dx * c1
+    let by = f1 * c0 + dy * c1
+    let lx = s0 + f0 * c1 + dx * c2
+    let ly = s1 + f1 * c1 + dy * c2
+    f.first = [2.0f32 * bx - f0, 2.0f32 * by - f1]
+    f.second = [2.0f32 * lx - s0, 2.0f32 * ly - s1]
     match f.mode {
         .Lowpass => [lx, ly]
         .Highpass => [inp[0u64] - bx * f.k - lx, inp[1u64] - by * f.k - ly]
@@ -720,15 +759,17 @@ pub fn BankLane.clone_lane(l: BankLane) -> BankLane {
     BankLane { kind: l.kind, fixed: l.fixed, slot: l.slot, scale: l.scale, bias: l.bias, keys: move copy, index: l.index }
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn BankLane.at(mut l: BankLane, i: u32, params: [f32]) -> f32 {
     if l.kind == 0u8 { return l.fixed }
     if l.kind == 1u8 { return params[l.slot] * l.scale + l.bias }
-    let n = l.keys.len()
-    while l.index + 1u64 < n && l.keys[l.index + 1u64].0 <= i { l.index += 1u64 }
-    let (start, value) = l.keys[l.index]
+    let keys = l.keys.view_of()
+    let n = keys.len()
+    while l.index + 1u64 < n && keys[l.index + 1u64].0 <= i { l.index += 1u64 }
+    let (start, value) = keys[l.index]
     if l.index + 1u64 >= n { return value }
-    let (end, last) = l.keys[l.index + 1u64]
+    let (end, last) = keys[l.index + 1u64]
     let dt = if i > start { i - start } else { 0u32 }
     value + (last - value) * (dt.to_f32() / (end - start).to_f32())
 }
@@ -777,13 +818,20 @@ pub fn BankLane.rewind(mut l: BankLane) {
 }
 
 /// 4-line Hadamard FDN room (`origin/main:dsp.rs::Room`).
+/// Single flat delay buffer (`1499 + 1747 + 2003 + 2383 = 7632` samples) + SIMD 4-line update
+/// with branch-wrap cursors (zero `i64.rem_u`, single slice borrow, zero per-line CoW).
+priv const ROOM_OFF1: u32 = 1499u32
+priv const ROOM_OFF2: u32 = 3246u32
+priv const ROOM_OFF3: u32 = 5249u32
+priv const ROOM_TOTAL: u32 = 7632u32
+
 pub struct BankRoom {
-    l0: Vec<f32>
-    l1: Vec<f32>
-    l2: Vec<f32>
-    l3: Vec<f32>
-    c: [u64; 4]
-    loss: [f32; 4]
+    buf: Vec<f32>
+    c0: u32
+    c1: u32
+    c2: u32
+    c3: u32
+    loss: simd<f32, 4>
     pub gain: f32
     damp: f32
     pub mix: BankLane
@@ -791,11 +839,9 @@ pub struct BankRoom {
 
 pub fn BankRoom.new(room: f32, damping: f32, move mix: BankLane) -> BankRoom {
     BankRoom {
-        l0: Vec.filled<f32>(1499u64, 0.0f32)
-        l1: Vec.filled<f32>(1747u64, 0.0f32)
-        l2: Vec.filled<f32>(2003u64, 0.0f32)
-        l3: Vec.filled<f32>(2383u64, 0.0f32)
-        c: [0u64; 4], loss: [0.0f32; 4]
+        buf: Vec.filled<f32>(ROOM_TOTAL.to_u64(), 0.0f32)
+        c0: 0u32, c1: ROOM_OFF1, c2: ROOM_OFF2, c3: ROOM_OFF3
+        loss: std.simd.f32x4.splat(0.0f32)
         gain: 0.52f32 + 0.445f32 * room
         damp: 0.04f32 + 0.91f32 * damping
         mix: move mix
@@ -810,25 +856,43 @@ pub fn BankRoom.zone() -> BankRoom {
     BankRoom.sized(BANK_ZONE_ROOM, BANK_ZONE_DAMPING)
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn BankRoom.process_params(mut r: BankRoom, i: u32, inp: [f32; 2], params: [f32]) -> [f32; 2] {
-    let rd: [f32; 4] = [r.l0[r.c[0u64]], r.l1[r.c[1u64]], r.l2[r.c[2u64]], r.l3[r.c[3u64]]]
-    let keep = 1.0f32 - r.damp
-    for j in 0u64..4u64 { r.loss[j] += (rd[j] - r.loss[j]) * keep }
-    let a = r.loss[0u64]
-    let b = r.loss[1u64]
-    let c = r.loss[2u64]
-    let d = r.loss[3u64]
-    let refl: [f32; 4] = [a + b + c + d, a - b + c - d, a + b - c - d, a - b - c + d]
-    let early: [f32; 4] = [inp[0u64], inp[1u64], -inp[1u64], inp[0u64]]
-    r.l0[r.c[0u64]] = 0.5f32 * (early[0u64] + refl[0u64] * r.gain)
-    r.l1[r.c[1u64]] = 0.5f32 * (early[1u64] + refl[1u64] * r.gain)
-    r.l2[r.c[2u64]] = 0.5f32 * (early[2u64] + refl[2u64] * r.gain)
-    r.l3[r.c[3u64]] = 0.5f32 * (early[3u64] + refl[3u64] * r.gain)
-    r.c[0u64] = (r.c[0u64] + 1u64) % 1499u64
-    r.c[1u64] = (r.c[1u64] + 1u64) % 1747u64
-    r.c[2u64] = (r.c[2u64] + 1u64) % 2003u64
-    r.c[3u64] = (r.c[3u64] + 1u64) % 2383u64
+    let buf = r.buf.items.slice_mut(0u64, ROOM_TOTAL.to_u64())
+    let p0 = r.c0.to_u64()
+    let p1 = r.c1.to_u64()
+    let p2 = r.c2.to_u64()
+    let p3 = r.c3.to_u64()
+    let rd = std.simd.f32x4.from_array([buf[p0], buf[p1], buf[p2], buf[p3]])
+    let keep = std.simd.f32x4.splat(1.0f32 - r.damp)
+    let loss = r.loss + (rd - r.loss) * keep
+    r.loss = loss
+    let la = std.simd.f32x4.to_array(loss)
+    let a = la[0u64]
+    let b = la[1u64]
+    let c = la[2u64]
+    let d = la[3u64]
+    let refl = std.simd.f32x4.from_array([
+        a + b + c + d,
+        a - b + c - d,
+        a + b - c - d,
+        a - b - c + d,
+    ])
+    let early = std.simd.f32x4.from_array([inp[0u64], inp[1u64], -inp[1u64], inp[0u64]])
+    let wr = std.simd.f32x4.to_array(std.simd.f32x4.splat(0.5f32) * (early + refl * std.simd.f32x4.splat(r.gain)))
+    buf[p0] = wr[0u64]
+    buf[p1] = wr[1u64]
+    buf[p2] = wr[2u64]
+    buf[p3] = wr[3u64]
+    let n0 = r.c0 + 1u32
+    let n1 = r.c1 + 1u32
+    let n2 = r.c2 + 1u32
+    let n3 = r.c3 + 1u32
+    r.c0 = if n0 == ROOM_OFF1 { 0u32 } else { n0 }
+    r.c1 = if n1 == ROOM_OFF2 { ROOM_OFF1 } else { n1 }
+    r.c2 = if n2 == ROOM_OFF3 { ROOM_OFF2 } else { n2 }
+    r.c3 = if n3 == ROOM_TOTAL { ROOM_OFF3 } else { n3 }
     let wet_x = (a - c) * 0.61f32
     let wet_y = (b + d) * 0.61f32
     let m = r.mix.at(i, params)
@@ -853,30 +917,71 @@ pub fn bank_zone_impulse() -> Vec<f32> {
 }
 
 /// Unified reverb engine (`Algorithmic` FDN OR `Convolution` partitioned FFT).
-pub enum BankReverbEngine {
-    Empty
-    Algorithmic { room: BankRoom }
-    Convolution { conv: PartitionedConvolver, mix: BankLane }
+/// Stored as typed 0/1-element pools mutated directly in place (zero `std.mem.replace`).
+pub struct BankReverbEngine {
+    pub kind: u8 // 0=Empty, 1=Algorithmic, 2=Convolution
+    rooms: Vec<BankRoom>
+    convs: Vec<PartitionedConvolver>
+    mix: BankLane
+}
+
+pub fn BankReverbEngine.empty() -> BankReverbEngine {
+    BankReverbEngine {
+        kind: 0u8
+        rooms: Vec.new<BankRoom>()
+        convs: Vec.new<PartitionedConvolver>()
+        mix: BankLane.fixed_val(1.0f32)
+    }
+}
+
+pub fn BankReverbEngine.algorithmic(move room: BankRoom) -> BankReverbEngine {
+    let rooms = Vec.with_capacity<BankRoom>(1u64)
+    rooms.push(move room)
+    BankReverbEngine {
+        kind: 1u8
+        rooms: move rooms
+        convs: Vec.new<PartitionedConvolver>()
+        mix: BankLane.fixed_val(1.0f32)
+    }
+}
+
+pub fn BankReverbEngine.convolution(move conv: PartitionedConvolver, move mix: BankLane) -> BankReverbEngine {
+    let convs = Vec.with_capacity<PartitionedConvolver>(1u64)
+    convs.push(move conv)
+    BankReverbEngine {
+        kind: 2u8
+        rooms: Vec.new<BankRoom>()
+        convs: move convs
+        mix: move mix
+    }
 }
 
 pub fn BankReverbEngine.zone(z: BankZone, irs: [PartitionedIr]) -> BankReverbEngine {
     if z.ir_idx is .Some(idx) && idx < irs.len() {
-        return BankReverbEngine.Convolution {
-            conv: PartitionedConvolver.new(idx, irs[idx])
-            mix: BankLane.fixed_val(1.0f32)
-        }
+        return BankReverbEngine.convolution(PartitionedConvolver.new(idx, irs[idx]), BankLane.fixed_val(1.0f32))
     }
-    BankReverbEngine.Algorithmic { room: BankRoom.sized(z.room ?? BANK_ZONE_ROOM, z.damping ?? BANK_ZONE_DAMPING) }
+    BankReverbEngine.algorithmic(BankRoom.sized(z.room ?? BANK_ZONE_ROOM, z.damping ?? BANK_ZONE_DAMPING))
 }
+
+@inline(always)
+pub fn BankReverbEngine.is_empty(e: BankReverbEngine) -> bool { e.kind == 0u8 }
 
 pub fn BankReverbEngine.tail_frames(e: BankReverbEngine) -> u32 {
-    match e {
-        .Empty => 0u32
-        .Algorithmic { .. } => 0u32
-        .Convolution { conv, .. } => conv.tail
-    }
+    if e.kind == 2u8 { e.convs[0u64].tail } else { 0u32 }
 }
 
+pub fn BankReverbEngine.estimate_span(e: BankReverbEngine, i: u32, end: u32, now: [f32], then_p: [f32]) -> ([f32; 2], f32) {
+    if e.kind == 1u8 {
+        return (e.rooms[0u64].mix.span(i, end, now, then_p), bank_echoes(2383u64, e.rooms[0u64].gain))
+    }
+    if e.kind == 2u8 {
+        return (e.mix.span(i, end, now, then_p), e.convs[0u64].tail.to_f32())
+    }
+    ([0.0f32, 0.0f32], 0.0f32)
+}
+
+@inline(always)
+@overflow(wrap)
 pub fn BankReverbEngine.process_params(
     mut e: BankReverbEngine,
     i: u32,
@@ -886,25 +991,18 @@ pub fn BankReverbEngine.process_params(
     fft_short: ConvFftPlan,
     fft_long: ConvFftPlan,
 ) -> [f32; 2] {
-    let cur = std.mem.replace(mut e, BankReverbEngine.Empty)
-    let out: [f32; 2] = [0.0f32, 0.0f32]
-    match move cur {
-        .Empty => {}
-        .Algorithmic { room } => {
-            let rm = move room
-            out = rm.process_params(i, inp, params)
-            e = BankReverbEngine.Algorithmic { room: move rm }
-        }
-        .Convolution { conv, mix } => {
-            let c = move conv
-            let mx = move mix
-            let wet = c.process_sample(inp, irs[c.ir_idx], fft_short, fft_long)
-            let m = mx.at(i, params)
-            out = if m == 1.0f32 { wet } else { [inp[0u64] + (wet[0u64] - inp[0u64]) * m, inp[1u64] + (wet[1u64] - inp[1u64]) * m] }
-            e = BankReverbEngine.Convolution { conv: move c, mix: move mx }
-        }
+    if e.kind == 1u8 {
+        let rm = e.rooms.items.slice_mut(0u64, 1u64)
+        return rm[0u64].process_params(i, inp, params)
     }
-    out
+    if e.kind == 2u8 {
+        let cv = e.convs.items.slice_mut(0u64, 1u64)
+        let ir_idx = cv[0u64].ir_idx
+        let wet = cv[0u64].process_sample(inp, irs[ir_idx], fft_short, fft_long)
+        let m = e.mix.at(i, params)
+        return if m == 1.0f32 { wet } else { [inp[0u64] + (wet[0u64] - inp[0u64]) * m, inp[1u64] + (wet[1u64] - inp[1u64]) * m] }
+    }
+    [0.0f32, 0.0f32]
 }
 
 /// Exact GF(2) noise state leap (`origin/main:dsp.rs::leap`).
@@ -951,7 +1049,7 @@ priv fn bank_adsr_loudest(e: GraphAdsr, i: u32, j: u32) -> f32 {
     best
 }
 
-@inline
+@inline(always)
 priv fn bank_blep(t: f32, dt: f32) -> f32 {
     if t < dt {
         let x = t / dt - 1.0f32
@@ -964,37 +1062,97 @@ priv fn bank_blep(t: f32, dt: f32) -> f32 {
     }
 }
 
-@inline
+@inline(always)
 priv fn bank_blamp(t: f32, dt: f32) -> f32 {
-    let d = std.f32.min(t, 1.0f32 - t)
+    let d = if t < 1.0f32 - t { t } else { 1.0f32 - t }
     if d >= dt { return 0.0f32 }
     let x = 1.0f32 - d / dt
     dt * x * x * x / 3.0f32
 }
 
-@inline
+@inline(always)
 priv fn bank_balance(v: [f32; 2], pan: f32) -> [f32; 2] {
     if pan == 0.0f32 { return v }
-    let p = std.f32.clamp(pan, -1.0f32, 1.0f32)
+    let p = if pan < -1.0f32 { -1.0f32 } else if pan > 1.0f32 { 1.0f32 } else { pan }
     [v[0u64] * std.f32.sqrt(1.0f32 - p), v[1u64] * std.f32.sqrt(1.0f32 + p)]
 }
 
-priv enum BankProc {
-    Sample { head: SampleHead, rate: BankLane }
-    Osc { phase: f64, wave: Wave, hz: BankLane, depth: BankLane }
-    Noise { seed: u32, state: u32, color: NoiseColor, mem: [f32; 3] }
-    Gain { gain: BankLane, pan: BankLane }
-    Multiply
-    Mix
-    Envelope { adsr: GraphAdsr }
-    Filter { flt: BankFilter, hz: BankLane }
-    Delay { buf: Vec<[f32; 2]>, cursor: u64, feedback: f32, mix: BankLane, ping_pong: bool }
-    Reverb { eng: BankReverbEngine }
-    Drive { amount: BankLane, mix: BankLane }
+priv const DSP_OP_SAMPLE: u8 = 0u8
+priv const DSP_OP_OSC: u8 = 1u8
+priv const DSP_OP_NOISE: u8 = 2u8
+priv const DSP_OP_GAIN: u8 = 3u8
+priv const DSP_OP_MUL: u8 = 4u8
+priv const DSP_OP_MIX: u8 = 5u8
+priv const DSP_OP_ENV: u8 = 6u8
+priv const DSP_OP_FILTER: u8 = 7u8
+priv const DSP_OP_DELAY: u8 = 8u8
+priv const DSP_OP_REVERB: u8 = 9u8
+priv const DSP_OP_DRIVE: u8 = 10u8
+priv const DSP_NO_SLOT: u16 = 0xffffu16
+
+@derive(Copy)
+priv struct DspStep {
+    op: u8
+    pool_idx: u16
+    in0: u16
+    in1: u16
+}
+
+priv struct DspSampleNode {
+    head: SampleHead
+    rate: BankLane
+}
+
+priv struct DspOscNode {
+    phase: f64
+    wave: Wave
+    hz: BankLane
+    depth: BankLane
+}
+
+@derive(Copy)
+priv struct DspNoiseNode {
+    seed: u32
+    state: u32
+    color: NoiseColor
+    mem: [f32; 3]
+}
+
+priv struct DspGainNode {
+    gain: BankLane
+    pan: BankLane
+}
+
+priv struct DspFilterNode {
+    flt: BankFilter
+    hz: BankLane
+}
+
+priv struct DspDelayNode {
+    buf: Vec<[f32; 2]>
+    cursor: u64
+    feedback: f32
+    mix: BankLane
+    ping_pong: bool
+}
+
+priv struct DspDriveNode {
+    amount: BankLane
+    mix: BankLane
 }
 
 pub struct BankVoiceDsp {
-    nodes: Vec<BankProc>
+    steps: Vec<DspStep>
+    mix_inputs: Vec<u16>
+    samples: Vec<DspSampleNode>
+    oscs: Vec<DspOscNode>
+    noises: Vec<DspNoiseNode>
+    gains: Vec<DspGainNode>
+    envelopes: Vec<GraphAdsr>
+    filters: Vec<DspFilterNode>
+    delays: Vec<DspDelayNode>
+    reverbs: Vec<BankReverbEngine>
+    drives: Vec<DspDriveNode>
     slots: Vec<[f32; 2]>
 }
 
@@ -1007,73 +1165,135 @@ priv fn hash_node_seed(seed: u32, id: str) -> u32 {
     acc
 }
 
-pub fn BankVoiceDsp.new(plan: BankPlan, samples: [PcmAsset], irs: [PartitionedIr]) -> Result<BankVoiceDsp, str> {
+pub fn BankVoiceDsp.new(plan: BankPlan, samples_in: [PcmAsset], irs: [PartitionedIr]) -> Result<BankVoiceDsp, str> {
     let n = plan.order.len()
-    let nodes = Vec.with_capacity<BankProc>(n)
+    let steps = Vec.with_capacity<DspStep>(n)
+    let mix_inputs = Vec.new<u16>()
+    let samples = Vec.new<DspSampleNode>()
+    let oscs = Vec.new<DspOscNode>()
+    let noises = Vec.new<DspNoiseNode>()
+    let gains = Vec.new<DspGainNode>()
+    let envelopes = Vec.new<GraphAdsr>()
+    let filters = Vec.new<DspFilterNode>()
+    let delays = Vec.new<DspDelayNode>()
+    let reverbs = Vec.new<BankReverbEngine>()
+    let drives = Vec.new<DspDriveNode>()
     for s in 0u64..n {
         let gnode = plan.nodes[plan.order[s]]
-        let proc = match gnode.op {
+        let refs = plan.inputs[s].view_of()
+        let in0 = if refs.is_empty() { DSP_NO_SLOT } else { refs[0u64].to_u16() }
+        let in1 = if refs.len() > 1u64 { refs[1u64].to_u16() } else { DSP_NO_SLOT }
+        match gnode.op {
             .Sample { file, start, end, looping, rate, sample_idx } => {
                 let .Some(idx) = sample_idx else { return .Err("missing PCM binding for sample ${file}") }
-                BankProc.Sample { head: SampleHead.new(idx, samples[idx], start, end, looping), rate: BankLane.from_control(rate) }
+                let pi = samples.len().to_u16()
+                samples.push(DspSampleNode { head: SampleHead.new(idx, samples_in[idx], start, end, looping), rate: BankLane.from_control(rate) })
+                steps.push(DspStep { op: DSP_OP_SAMPLE, pool_idx: pi, in0: DSP_NO_SLOT, in1: DSP_NO_SLOT })
             }
             .Oscillator { wave, hz, phase, depth, .. } => {
                 let pf = phase.to_f64()
                 let ph = pf - std.f64.trunc(pf)
-                BankProc.Osc { phase: ph, wave, hz: BankLane.from_control(hz), depth: BankLane.from_control(depth) }
+                let pi = oscs.len().to_u16()
+                oscs.push(DspOscNode { phase: ph, wave, hz: BankLane.from_control(hz), depth: BankLane.from_control(depth) })
+                steps.push(DspStep { op: DSP_OP_OSC, pool_idx: pi, in0, in1: DSP_NO_SLOT })
             }
             .Noise { color, seed } => {
                 let h = hash_node_seed(plan.seed, gnode.id)
                 let raw = audio_mix_u32(seed ?? h)
                 let st = if raw < 1u32 { 1u32 } else { raw }
-                BankProc.Noise { seed: st, state: st, color, mem: [0.0f32; 3] }
+                let pi = noises.len().to_u16()
+                noises.push(DspNoiseNode { seed: st, state: st, color, mem: [0.0f32; 3] })
+                steps.push(DspStep { op: DSP_OP_NOISE, pool_idx: pi, in0: DSP_NO_SLOT, in1: DSP_NO_SLOT })
             }
-            .Gain { gain, pan, .. } => BankProc.Gain { gain: BankLane.from_control(gain), pan: BankLane.from_control(pan) }
-            .Multiply { .. } => BankProc.Multiply
-            .Mix { .. } => BankProc.Mix
-            .Envelope { adsr, .. } => BankProc.Envelope { adsr }
-            .Filter { mode, hz, q, .. } => BankProc.Filter { flt: BankFilter.new(mode, q), hz: BankLane.from_control(hz) }
+            .Gain { gain, pan, .. } => {
+                let pi = gains.len().to_u16()
+                gains.push(DspGainNode { gain: BankLane.from_control(gain), pan: BankLane.from_control(pan) })
+                steps.push(DspStep { op: DSP_OP_GAIN, pool_idx: pi, in0, in1: DSP_NO_SLOT })
+            }
+            .Multiply { .. } => {
+                steps.push(DspStep { op: DSP_OP_MUL, pool_idx: 0u16, in0, in1 })
+            }
+            .Mix { .. } => {
+                let start_m = mix_inputs.len().to_u16()
+                for k in 0u64..refs.len() { mix_inputs.push(refs[k].to_u16()) }
+                steps.push(DspStep { op: DSP_OP_MIX, pool_idx: 0u16, in0: start_m, in1: refs.len().to_u16() })
+            }
+            .Envelope { adsr, .. } => {
+                let pi = envelopes.len().to_u16()
+                envelopes.push(adsr)
+                steps.push(DspStep { op: DSP_OP_ENV, pool_idx: pi, in0, in1: DSP_NO_SLOT })
+            }
+            .Filter { mode, hz, q, .. } => {
+                let pi = filters.len().to_u16()
+                filters.push(DspFilterNode { flt: BankFilter.new(mode, q), hz: BankLane.from_control(hz) })
+                steps.push(DspStep { op: DSP_OP_FILTER, pool_idx: pi, in0, in1: DSP_NO_SLOT })
+            }
             .Delay { seconds, feedback, mix, ping_pong, .. } => {
                 let sz = bank_frames(seconds).to_u64()
                 let len = if sz < 1u64 { 1u64 } else { sz }
-                BankProc.Delay { buf: Vec.filled<[f32; 2]>(len, [0.0f32, 0.0f32]), cursor: 0u64, feedback, mix: BankLane.from_control(mix), ping_pong }
+                let pi = delays.len().to_u16()
+                delays.push(DspDelayNode { buf: Vec.filled<[f32; 2]>(len, [0.0f32, 0.0f32]), cursor: 0u64, feedback, mix: BankLane.from_control(mix), ping_pong })
+                steps.push(DspStep { op: DSP_OP_DELAY, pool_idx: pi, in0, in1: DSP_NO_SLOT })
             }
             .Reverb { room, damping, mix, ir, ir_idx, .. } => {
                 let eng = if ir is .Some(_) && ir_idx is .Some(idx) && idx < irs.len() {
-                    BankReverbEngine.Convolution {
-                        conv: PartitionedConvolver.new(idx, irs[idx])
-                        mix: BankLane.from_control(mix)
-                    }
+                    BankReverbEngine.convolution(PartitionedConvolver.new(idx, irs[idx]), BankLane.from_control(mix))
                 } else {
-                    BankReverbEngine.Algorithmic { room: BankRoom.new(room, damping, BankLane.from_control(mix)) }
+                    BankReverbEngine.algorithmic(BankRoom.new(room, damping, BankLane.from_control(mix)))
                 }
-                BankProc.Reverb { eng: move eng }
+                let pi = reverbs.len().to_u16()
+                reverbs.push(move eng)
+                steps.push(DspStep { op: DSP_OP_REVERB, pool_idx: pi, in0, in1: DSP_NO_SLOT })
             }
-            .Drive { amount, mix, .. } => BankProc.Drive { amount: BankLane.from_control(amount), mix: BankLane.from_control(mix) }
+            .Drive { amount, mix, .. } => {
+                let pi = drives.len().to_u16()
+                drives.push(DspDriveNode { amount: BankLane.from_control(amount), mix: BankLane.from_control(mix) })
+                steps.push(DspStep { op: DSP_OP_DRIVE, pool_idx: pi, in0, in1: DSP_NO_SLOT })
+            }
         }
-        nodes.push(move proc)
     }
-    .Ok(BankVoiceDsp { nodes: move nodes, slots: Vec.filled<[f32; 2]>(n, [0.0f32; 2]) })
+    .Ok(BankVoiceDsp {
+        steps: move steps, mix_inputs: move mix_inputs
+        samples: move samples, oscs: move oscs, noises: move noises, gains: move gains
+        envelopes: move envelopes, filters: move filters, delays: move delays
+        reverbs: move reverbs, drives: move drives
+        slots: Vec.filled<[f32; 2]>(n, [0.0f32; 2])
+    })
 }
 
 pub fn BankVoiceDsp.clocks(dsp: BankVoiceDsp) -> BankVoiceDsp {
-    let nodes = Vec.with_capacity<BankProc>(dsp.nodes.len())
-    for i in 0u64..dsp.nodes.len() {
-        let p = match dsp.nodes[i] {
-            .Sample { head, rate } => BankProc.Sample { head: head.clone_clock(), rate: rate.clone_lane() }
-            _ => BankProc.Mix
+    let steps = Vec.with_capacity<DspStep>(dsp.steps.len())
+    let samples = Vec.with_capacity<DspSampleNode>(dsp.samples.len())
+    for i in 0u64..dsp.steps.len() {
+        let st = dsp.steps[i]
+        if st.op == DSP_OP_SAMPLE {
+            let src = dsp.samples[st.pool_idx.to_u64()]
+            let pi = samples.len().to_u16()
+            samples.push(DspSampleNode { head: src.head.clone_clock(), rate: src.rate.clone_lane() })
+            steps.push(DspStep { op: DSP_OP_SAMPLE, pool_idx: pi, in0: DSP_NO_SLOT, in1: DSP_NO_SLOT })
+        } else {
+            steps.push(DspStep { op: DSP_OP_MIX, pool_idx: 0u16, in0: 0u16, in1: 0u16 })
         }
-        nodes.push(move p)
     }
-    BankVoiceDsp { nodes: move nodes, slots: Vec.new<[f32; 2]>() }
+    BankVoiceDsp {
+        steps: move steps, mix_inputs: Vec.new<u16>()
+        samples: move samples, oscs: Vec.new<DspOscNode>(), noises: Vec.new<DspNoiseNode>()
+        gains: Vec.new<DspGainNode>(), envelopes: Vec.new<GraphAdsr>()
+        filters: Vec.new<DspFilterNode>(), delays: Vec.new<DspDelayNode>()
+        reverbs: Vec.new<BankReverbEngine>(), drives: Vec.new<DspDriveNode>()
+        slots: Vec.new<[f32; 2]>()
+    }
 }
 
 pub fn BankVoiceDsp.readers_json(dsp: BankVoiceDsp, plan: BankPlan) -> Option<str> {
+    if dsp.samples.is_empty() { return .None }
     let found = false
     let j = SoundJson.with_capacity(256u64)
     j.byte(123u8)
-    for s in 0u64..dsp.nodes.len() {
-        if dsp.nodes[s] is .Sample { head, .. } {
+    for s in 0u64..dsp.steps.len() {
+        let st = dsp.steps[s]
+        if st.op == DSP_OP_SAMPLE {
+            let head = dsp.samples[st.pool_idx.to_u64()].head
             if found { j.byte(44u8) }
             found = true
             let gnode = plan.nodes[plan.order[s]]
@@ -1106,6 +1326,7 @@ pub fn BankVoiceDsp.readers_json(dsp: BankVoiceDsp, plan: BankPlan) -> Option<st
     .Some(j.into_str())
 }
 
+@overflow(wrap)
 pub fn BankVoiceDsp.frame(
     mut dsp: BankVoiceDsp,
     plan: BankPlan,
@@ -1113,212 +1334,223 @@ pub fn BankVoiceDsp.frame(
     params: [f32],
     pitch: f32,
     gate: f32,
-    samples: [PcmAsset],
+    samples_in: [PcmAsset],
     irs: [PartitionedIr],
     sin_tbl: BankSinTable,
     fft_short: ConvFftPlan,
     fft_long: ConvFftPlan,
 ) -> Result<[f32; 2], str> {
-    let count = dsp.nodes.len()
+    let steps = dsp.steps.view_of()
+    let count = steps.len()
+    let slots = dsp.slots.items.slice_mut(0u64, count)
+    let mix_in = dsp.mix_inputs.view_of()
+    let envs = dsp.envelopes.view_of()
     for s in 0u64..count {
-        let refs = plan.inputs[s].view_of()
+        let st = steps[s]
+        let op = st.op
+        let pidx = st.pool_idx.to_u64()
         let v: [f32; 2] = [0.0f32; 2]
-        let node = std.mem.replace(mut dsp.nodes[s], BankProc.Mix)
-        let next_node = match move node {
-            .Sample { head, rate } => {
-                let h = move head
-                let r = move rate
-                v = h.next(samples[h.pcm_idx], r.at(i, params), pitch)
-                BankProc.Sample { head: move h, rate: move r }
+        if op == DSP_OP_SAMPLE {
+            let smps = dsp.samples.items.slice_mut(0u64, dsp.samples.len())
+            let pcm_idx = smps[pidx].head.pcm_idx
+            let rt = smps[pidx].rate.at(i, params)
+            v = smps[pidx].head.next(samples_in[pcm_idx], rt, pitch)
+        } else if op == DSP_OP_OSC {
+            let oscs = dsp.oscs.items.slice_mut(0u64, dsp.oscs.len())
+            let mod_sig = if st.in0 == DSP_NO_SLOT {
+                0.0f32
+            } else {
+                let ms = slots[st.in0.to_u64()]
+                (ms[0u64] + ms[1u64]) * 0.5f32
             }
-            .Osc { phase, wave, hz, depth } => {
-                let ph = phase
-                let hl = move hz
-                let dl = move depth
-                let mod_sig = if refs.is_empty() { 0.0f32 } else { (dsp.slots[refs[0u64]][0u64] + dsp.slots[refs[0u64]][1u64]) * 0.5f32 }
-                let freq = std.f32.clamp((hl.at(i, params) + mod_sig * dl.at(i, params)) * pitch, 0.0f32, 21600.0f32)
-                let dt = freq / BANK_HZ
-                let t = ph.to_f32()
-                let u = if t >= 0.5f32 { t - 0.5f32 } else { t + 0.5f32 }
-                let smp = match wave {
-                    .Sine => sin_tbl.sin(t)
-                    .Triangle => 1.0f32 - 4.0f32 * std.f32.abs(t - 0.5f32) + 4.0f32 * (bank_blamp(t, dt) - bank_blamp(u, dt))
-                    .Sawtooth => 2.0f32 * t - 1.0f32 - bank_blep(t, dt)
-                    .Square => (if t < 0.5f32 { 1.0f32 } else { -1.0f32 }) + bank_blep(t, dt) - bank_blep(u, dt)
-                    .Noise => 0.0f32
+            let hval = oscs[pidx].hz.at(i, params)
+            let dval = oscs[pidx].depth.at(i, params)
+            let raw_f = (hval + mod_sig * dval) * pitch
+            let freq = if raw_f < 0.0f32 { 0.0f32 } else if raw_f > 21600.0f32 { 21600.0f32 } else { raw_f }
+            let dt = freq / BANK_HZ
+            let ph = oscs[pidx].phase
+            let t = ph.to_f32()
+            let u = if t >= 0.5f32 { t - 0.5f32 } else { t + 0.5f32 }
+            let smp = match oscs[pidx].wave {
+                .Sine => sin_tbl.sin(t)
+                .Triangle => 1.0f32 - 4.0f32 * std.f32.abs(t - 0.5f32) + 4.0f32 * (bank_blamp(t, dt) - bank_blamp(u, dt))
+                .Sawtooth => 2.0f32 * t - 1.0f32 - bank_blep(t, dt)
+                .Square => (if t < 0.5f32 { 1.0f32 } else { -1.0f32 }) + bank_blep(t, dt) - bank_blep(u, dt)
+                .Noise => 0.0f32
+            }
+            ph += freq.to_f64() / BANK_RATE.to_f64()
+            if ph >= 1.0f64 { ph -= 1.0f64 }
+            oscs[pidx].phase = ph
+            v = [smp, smp]
+        } else if op == DSP_OP_NOISE {
+            let ns = dsp.noises.items.slice_mut(0u64, dsp.noises.len())
+            let n = dsp_scramble(ns[pidx].state)
+            ns[pidx].state = n
+            let w = (n >> 8u32).to_f32() * (1.0f32 / 8388608.0f32) - 1.0f32
+            let smp = match ns[pidx].color {
+                .White => w
+                .Pink => {
+                    let m0 = 0.99765f32 * ns[pidx].mem[0u64] + 0.099046f32 * w
+                    let m1 = 0.963f32 * ns[pidx].mem[1u64] + 0.296516f32 * w
+                    let m2 = 0.57f32 * ns[pidx].mem[2u64] + 1.05269f32 * w
+                    ns[pidx].mem = [m0, m1, m2]
+                    (m0 + m1 + m2 + 0.1848f32 * w) * 0.22f32
                 }
-                ph += freq.to_f64() / BANK_RATE.to_f64()
-                if ph >= 1.0f64 { ph -= 1.0f64 }
-                v = [smp, smp]
-                BankProc.Osc { phase: ph, wave, hz: move hl, depth: move dl }
-            }
-            .Noise { seed, state, color, mem } => {
-                let n = dsp_scramble(state)
-                let m = mem
-                let w = (n >> 8u32).to_f32() * (1.0f32 / 8388608.0f32) - 1.0f32
-                let smp = match color {
-                    .White => w
-                    .Pink => {
-                        m[0u64] = 0.99765f32 * m[0u64] + 0.099046f32 * w
-                        m[1u64] = 0.963f32 * m[1u64] + 0.296516f32 * w
-                        m[2u64] = 0.57f32 * m[2u64] + 1.05269f32 * w
-                        (m[0u64] + m[1u64] + m[2u64] + 0.1848f32 * w) * 0.22f32
-                    }
-                    .Brown => {
-                        m[0u64] = 0.998f32 * m[0u64] + 0.032f32 * w
-                        m[0u64]
-                    }
+                .Brown => {
+                    let m0 = 0.998f32 * ns[pidx].mem[0u64] + 0.032f32 * w
+                    ns[pidx].mem[0u64] = m0
+                    m0
                 }
-                v = [smp, smp]
-                BankProc.Noise { seed, state: n, color, mem: m }
             }
-            .Gain { gain, pan } => {
-                let gl = move gain
-                let pl = move pan
-                let inp = dsp.slots[refs[0u64]]
-                let g = gl.at(i, params)
-                v = bank_balance([inp[0u64] * g, inp[1u64] * g], pl.at(i, params))
-                BankProc.Gain { gain: move gl, pan: move pl }
+            v = [smp, smp]
+        } else if op == DSP_OP_GAIN {
+            let gs = dsp.gains.items.slice_mut(0u64, dsp.gains.len())
+            let inp = slots[st.in0.to_u64()]
+            let g = gs[pidx].gain.at(i, params)
+            let p = gs[pidx].pan.at(i, params)
+            v = bank_balance([inp[0u64] * g, inp[1u64] * g], p)
+        } else if op == DSP_OP_MUL {
+            let a = slots[st.in0.to_u64()]
+            let b = slots[st.in1.to_u64()]
+            v = [a[0u64] * b[0u64], a[1u64] * b[1u64]]
+        } else if op == DSP_OP_MIX {
+            let sx = 0.0f32
+            let sy = 0.0f32
+            let m0 = st.in0.to_u64()
+            let m1 = m0 + st.in1.to_u64()
+            for k in m0..m1 {
+                let inp = slots[mix_in[k].to_u64()]
+                sx += inp[0u64]
+                sy += inp[1u64]
             }
-            .Multiply => {
-                let a = dsp.slots[refs[0u64]]
-                let b = dsp.slots[refs[1u64]]
-                v = [a[0u64] * b[0u64], a[1u64] * b[1u64]]
-                BankProc.Multiply
-            }
-            .Mix => {
-                let sx = 0.0f32
-                let sy = 0.0f32
-                for k in 0u64..refs.len() { sx += dsp.slots[refs[k]][0u64]; sy += dsp.slots[refs[k]][1u64] }
-                v = [sx, sy]
-                BankProc.Mix
-            }
-            .Envelope { adsr } => {
-                let inp = dsp.slots[refs[0u64]]
-                let g = adsr.gain(i)
-                v = [inp[0u64] * g, inp[1u64] * g]
-                BankProc.Envelope { adsr }
-            }
-            .Filter { flt, hz } => {
-                let f = move flt
-                let hl = move hz
-                v = f.process(dsp.slots[refs[0u64]], hl.at(i, params), sin_tbl)
-                BankProc.Filter { flt: move f, hz: move hl }
-            }
-            .Delay { buf, cursor, feedback, mix, ping_pong } => {
-                let b = move buf
-                let c = cursor
-                let ml = move mix
-                let inp = dsp.slots[refs[0u64]]
-                let d = b[c]
-                let echo_x = if ping_pong { d[1u64] } else { d[0u64] }
-                let echo_y = if ping_pong { d[0u64] } else { d[1u64] }
-                b[c] = [inp[0u64] + echo_x * feedback, inp[1u64] + echo_y * feedback]
-                c += 1u64
-                if c == b.len() { c = 0u64 }
-                let m = ml.at(i, params)
-                v = [inp[0u64] + (d[0u64] - inp[0u64]) * m, inp[1u64] + (d[1u64] - inp[1u64]) * m]
-                BankProc.Delay { buf: move b, cursor: c, feedback, mix: move ml, ping_pong }
-            }
-            .Reverb { eng } => {
-                let e = move eng
-                v = e.process_params(i, dsp.slots[refs[0u64]], params, irs, fft_short, fft_long)
-                BankProc.Reverb { eng: move e }
-            }
-            .Drive { amount, mix } => {
-                let al = move amount
-                let ml = move mix
-                let k = al.at(i, params)
-                let x = dsp.slots[refs[0u64]]
-                let sx = x[0u64] * (1.0f32 + k) / (1.0f32 + std.f32.abs(x[0u64]) * k)
-                let sy = x[1u64] * (1.0f32 + k) / (1.0f32 + std.f32.abs(x[1u64]) * k)
-                let m = ml.at(i, params)
-                v = [x[0u64] + (sx - x[0u64]) * m, x[1u64] + (sy - x[1u64]) * m]
-                BankProc.Drive { amount: move al, mix: move ml }
-            }
+            v = [sx, sy]
+        } else if op == DSP_OP_ENV {
+            let inp = slots[st.in0.to_u64()]
+            let g = envs[pidx].gain(i)
+            v = [inp[0u64] * g, inp[1u64] * g]
+        } else if op == DSP_OP_FILTER {
+            let fs = dsp.filters.items.slice_mut(0u64, dsp.filters.len())
+            let hz = fs[pidx].hz.at(i, params)
+            v = fs[pidx].flt.process(slots[st.in0.to_u64()], hz, sin_tbl)
+        } else if op == DSP_OP_DELAY {
+            let ds = dsp.delays.items.slice_mut(0u64, dsp.delays.len())
+            let inp = slots[st.in0.to_u64()]
+            let c = ds[pidx].cursor
+            let dlen = ds[pidx].buf.len()
+            let dbuf = ds[pidx].buf.items.slice_mut(0u64, dlen)
+            let d = dbuf[c]
+            let echo_x = if ds[pidx].ping_pong { d[1u64] } else { d[0u64] }
+            let echo_y = if ds[pidx].ping_pong { d[0u64] } else { d[1u64] }
+            let fb = ds[pidx].feedback
+            dbuf[c] = [inp[0u64] + echo_x * fb, inp[1u64] + echo_y * fb]
+            c += 1u64
+            if c == dlen { c = 0u64 }
+            ds[pidx].cursor = c
+            let m = ds[pidx].mix.at(i, params)
+            v = [inp[0u64] + (d[0u64] - inp[0u64]) * m, inp[1u64] + (d[1u64] - inp[1u64]) * m]
+        } else if op == DSP_OP_REVERB {
+            let rs = dsp.reverbs.items.slice_mut(0u64, dsp.reverbs.len())
+            v = rs[pidx].process_params(i, slots[st.in0.to_u64()], params, irs, fft_short, fft_long)
+        } else {
+            let dr = dsp.drives.items.slice_mut(0u64, dsp.drives.len())
+            let k = dr[pidx].amount.at(i, params)
+            let x = slots[st.in0.to_u64()]
+            let sx = x[0u64] * (1.0f32 + k) / (1.0f32 + std.f32.abs(x[0u64]) * k)
+            let sy = x[1u64] * (1.0f32 + k) / (1.0f32 + std.f32.abs(x[1u64]) * k)
+            let m = dr[pidx].mix.at(i, params)
+            v = [x[0u64] + (sx - x[0u64]) * m, x[1u64] + (sy - x[1u64]) * m]
         }
-        dsp.nodes[s] = move next_node
-        if !std.f32.is_finite(v[0u64]) || !std.f32.is_finite(v[1u64]) || std.f32.abs(v[0u64]) > 65536.0f32 || std.f32.abs(v[1u64]) > 65536.0f32 {
+        if !(std.f32.abs(v[0u64]) <= 65536.0f32) || !(std.f32.abs(v[1u64]) <= 65536.0f32) {
             return .Err("${plan.nodes[plan.order[s]].id}: signal overflow at sample ${i}")
         }
-        dsp.slots[s] = v
+        slots[s] = v
     }
-    let out = bank_balance(dsp.slots[count - 1u64], plan.pan)
+    let out = bank_balance(slots[count - 1u64], plan.pan)
     let sc = plan.gain * gate
     .Ok([out[0u64] * sc, out[1u64] * sc])
 }
 
 pub fn BankVoiceDsp.estimate(mut dsp: BankVoiceDsp, plan: BankPlan, i: u32, now: [f32], then_p: [f32]) -> (f32, u32) {
     let end = if i > 0xffff_ffffu32 - BANK_ACOUSTIC_BLOCK { 0xffff_ffffu32 } else { i + BANK_ACOUSTIC_BLOCK }
-    for s in 0u64..dsp.nodes.len() {
-        let refs = plan.inputs[s].view_of()
-        let most_lane = |l: BankLane| -> f32 {
-            let sp = l.span(i, end, now, then_p)
-            std.f32.max(std.f32.abs(sp[0u64]), std.f32.abs(sp[1u64]))
-        }
-        let est: [f32; 2] = match dsp.nodes[s] {
-            .Sample { head, .. } => [head.loudest(), 0.0f32]
-            .Osc { .. } | .Noise { .. } => [1.0f32, 0.0f32]
-            .Gain { gain, pan } => {
-                let side = if most_lane(pan) == 0.0f32 { 1.0f32 } else { 1.41421356f32 }
-                [dsp.slots[refs[0u64]][0u64] * most_lane(gain) * side, dsp.slots[refs[0u64]][1u64]]
-            }
-            .Multiply => [dsp.slots[refs[0u64]][0u64] * dsp.slots[refs[1u64]][0u64], std.f32.max(dsp.slots[refs[0u64]][1u64], dsp.slots[refs[1u64]][1u64])]
-            .Mix => {
-                let sx = 0.0f32
-                let sy = 0.0f32
-                for k in 0u64..refs.len() { sx += dsp.slots[refs[k]][0u64]; sy = std.f32.max(sy, dsp.slots[refs[k]][1u64]) }
-                [sx, sy]
-            }
-            .Envelope { adsr } => [dsp.slots[refs[0u64]][0u64] * bank_adsr_loudest(adsr, i, end), dsp.slots[refs[0u64]][1u64]]
-            .Filter { flt, hz } => [dsp.slots[refs[0u64]][0u64] * flt.boost(), dsp.slots[refs[0u64]][1u64] + flt.ring(hz.span(i, end, now, then_p)[0u64])]
-            .Delay { buf, feedback, mix, .. } => {
-                let sp = mix.span(i, end, now, then_p)
-                let gain = 1.0f32 - sp[0u64] + sp[1u64] / (1.0f32 - std.f32.abs(feedback))
-                [dsp.slots[refs[0u64]][0u64] * gain, dsp.slots[refs[0u64]][1u64] + bank_echoes(buf.len(), feedback)]
-            }
-            .Reverb { eng } => {
-                let (sp, ring) = match eng {
-                    .Empty => ([0.0f32, 0.0f32], 0.0f32)
-                    .Algorithmic { room } => (room.mix.span(i, end, now, then_p), bank_echoes(2383u64, room.gain))
-                    .Convolution { conv, mix } => (mix.span(i, end, now, then_p), conv.tail.to_f32())
-                }
-                [dsp.slots[refs[0u64]][0u64] * (1.0f32 - sp[0u64] + sp[1u64] * BANK_WET), dsp.slots[refs[0u64]][1u64] + ring]
-            }
-            .Drive { amount, mix } => {
-                let x = dsp.slots[refs[0u64]][0u64]
-                let k = most_lane(amount)
-                [x + std.f32.max(x * (1.0f32 + k) / (1.0f32 + x * k) - x, 0.0f32) * most_lane(mix), dsp.slots[refs[0u64]][1u64]]
-            }
-        }
-        dsp.slots[s] = est
+    let count = dsp.steps.len()
+    let steps = dsp.steps.view_of()
+    let slots = dsp.slots.items.slice_mut(0u64, count)
+    let mix_in = dsp.mix_inputs.view_of()
+    let most_lane = |l: BankLane| -> f32 {
+        let sp = l.span(i, end, now, then_p)
+        std.f32.max(std.f32.abs(sp[0u64]), std.f32.abs(sp[1u64]))
     }
-    let out = dsp.slots[dsp.slots.len() - 1u64]
+    for s in 0u64..count {
+        let st = steps[s]
+        let op = st.op
+        let pidx = st.pool_idx.to_u64()
+        let est: [f32; 2] = if op == DSP_OP_SAMPLE {
+            [dsp.samples[pidx].head.loudest(), 0.0f32]
+        } else if op == DSP_OP_OSC || op == DSP_OP_NOISE {
+            [1.0f32, 0.0f32]
+        } else if op == DSP_OP_GAIN {
+            let gnode = dsp.gains[pidx]
+            let side = if most_lane(gnode.pan) == 0.0f32 { 1.0f32 } else { 1.41421356f32 }
+            let inp = slots[st.in0.to_u64()]
+            [inp[0u64] * most_lane(gnode.gain) * side, inp[1u64]]
+        } else if op == DSP_OP_MUL {
+            let a = slots[st.in0.to_u64()]
+            let b = slots[st.in1.to_u64()]
+            [a[0u64] * b[0u64], std.f32.max(a[1u64], b[1u64])]
+        } else if op == DSP_OP_MIX {
+            let sx = 0.0f32
+            let sy = 0.0f32
+            let m0 = st.in0.to_u64()
+            let m1 = m0 + st.in1.to_u64()
+            for k in m0..m1 {
+                let inp = slots[mix_in[k].to_u64()]
+                sx += inp[0u64]
+                sy = std.f32.max(sy, inp[1u64])
+            }
+            [sx, sy]
+        } else if op == DSP_OP_ENV {
+            let inp = slots[st.in0.to_u64()]
+            [inp[0u64] * bank_adsr_loudest(dsp.envelopes[pidx], i, end), inp[1u64]]
+        } else if op == DSP_OP_FILTER {
+            let fnode = dsp.filters[pidx]
+            let inp = slots[st.in0.to_u64()]
+            [inp[0u64] * fnode.flt.boost(), inp[1u64] + fnode.flt.ring(fnode.hz.span(i, end, now, then_p)[0u64])]
+        } else if op == DSP_OP_DELAY {
+            let dnode = dsp.delays[pidx]
+            let sp = dnode.mix.span(i, end, now, then_p)
+            let gain = 1.0f32 - sp[0u64] + sp[1u64] / (1.0f32 - std.f32.abs(dnode.feedback))
+            let inp = slots[st.in0.to_u64()]
+            [inp[0u64] * gain, inp[1u64] + bank_echoes(dnode.buf.len(), dnode.feedback)]
+        } else if op == DSP_OP_REVERB {
+            let (sp, ring) = dsp.reverbs[pidx].estimate_span(i, end, now, then_p)
+            let inp = slots[st.in0.to_u64()]
+            [inp[0u64] * (1.0f32 - sp[0u64] + sp[1u64] * BANK_WET), inp[1u64] + ring]
+        } else {
+            let dnode = dsp.drives[pidx]
+            let inp = slots[st.in0.to_u64()]
+            let x = inp[0u64]
+            let k = most_lane(dnode.amount)
+            [x + std.f32.max(x * (1.0f32 + k) / (1.0f32 + x * k) - x, 0.0f32) * most_lane(dnode.mix), inp[1u64]]
+        }
+        slots[s] = est
+    }
+    let out = slots[count - 1u64]
     let side = if plan.pan == 0.0f32 { 1.0f32 } else { 1.41421356f32 }
     let ring = std.f32.min(out[1u64], 1e9f32)
     (out[0u64] * side * plan.gain, if ring < 0.0f32 { 0u32 } else { ring.to_u32() })
 }
 
 pub fn BankVoiceDsp.skip(mut dsp: BankVoiceDsp, n: u32, params: [f32], pitch: f32) {
-    for s in 0u64..dsp.nodes.len() {
-        let node = std.mem.replace(mut dsp.nodes[s], BankProc.Mix)
-        let next_node = match move node {
-            .Sample { head, rate } => {
-                let h = move head
-                let r = move rate
-                h.skip(n, r.at(n, params), pitch)
-                BankProc.Sample { head: move h, rate: move r }
-            }
-            .Osc { phase, wave, hz, depth } => {
-                let hl = move hz
-                let freq = std.f32.clamp(hl.at(n, params) * pitch, 0.0f32, 21600.0f32)
-                let p = phase + freq.to_f64() / BANK_RATE.to_f64() * n.to_f64()
-                let ph = p - std.f64.trunc(p)
-                BankProc.Osc { phase: ph, wave, hz: move hl, depth: move depth }
-            }
-            other => move other
-        }
-        dsp.nodes[s] = move next_node
+    let smps = dsp.samples.view_of_mut()
+    for k in 0u64..smps.len() {
+        let rt = smps[k].rate.at(n, params)
+        smps[k].head.skip(n, rt, pitch)
+    }
+    let oscs = dsp.oscs.view_of_mut()
+    for k in 0u64..oscs.len() {
+        let freq = std.f32.clamp(oscs[k].hz.at(n, params) * pitch, 0.0f32, 21600.0f32)
+        let p = oscs[k].phase + freq.to_f64() / BANK_RATE.to_f64() * n.to_f64()
+        oscs[k].phase = p - std.f64.trunc(p)
     }
 }
 
@@ -1331,105 +1563,93 @@ priv fn osc_go(phase: f64, hz_sum: f64) -> f64 {
 pub fn BankVoiceDsp.pass_const(mut dsp: BankVoiceDsp, i: u32, n: u32, params: [f32], pitch: f32) {
     if n == 0u32 { return }
     let end = if i > 0xffff_ffffu32 - n { 0xffff_ffffu32 } else { i + n }
-    for s in 0u64..dsp.nodes.len() {
-        let node = std.mem.replace(mut dsp.nodes[s], BankProc.Mix)
-        let next_node = match move node {
-            .Sample { head, rate } => {
-                let h = move head
-                let r = move rate
-                if r.holds(i, end) {
-                    h.go_steps(h.step(r.at(i, params), pitch), n)
-                } else {
-                    for k in 0u32..n { h.go_steps(h.step(r.at(i + k, params), pitch), 1u32) }
-                }
-                BankProc.Sample { head: move h, rate: move r }
+    let smps = dsp.samples.view_of_mut()
+    for k in 0u64..smps.len() {
+        if smps[k].rate.holds(i, end) {
+            let st = smps[k].head.step(smps[k].rate.at(i, params), pitch)
+            smps[k].head.go_steps(st, n)
+        } else {
+            for j in 0u32..n {
+                let st = smps[k].head.step(smps[k].rate.at(i + j, params), pitch)
+                smps[k].head.go_steps(st, 1u32)
             }
-            .Osc { phase, wave, hz, depth } => {
-                let hl = move hz
-                let ph = phase
-                if hl.holds(i, end) {
-                    let f = std.f32.clamp(hl.at(i, params) * pitch, 0.0f32, 21600.0f32).to_f64()
-                    ph = osc_go(ph, f * n.to_f64())
-                } else {
-                    let sum = 0.0f64
-                    for k in 0u32..n { sum += std.f32.clamp(hl.at(i + k, params) * pitch, 0.0f32, 21600.0f32).to_f64() }
-                    ph = osc_go(ph, sum)
-                }
-                BankProc.Osc { phase: ph, wave, hz: move hl, depth: move depth }
-            }
-            other => move other
         }
-        dsp.nodes[s] = move next_node
+    }
+    let oscs = dsp.oscs.view_of_mut()
+    for k in 0u64..oscs.len() {
+        let ph = oscs[k].phase
+        if oscs[k].hz.holds(i, end) {
+            let f = std.f32.clamp(oscs[k].hz.at(i, params) * pitch, 0.0f32, 21600.0f32).to_f64()
+            ph = osc_go(ph, f * n.to_f64())
+        } else {
+            let sum = 0.0f64
+            for j in 0u32..n { sum += std.f32.clamp(oscs[k].hz.at(i + j, params) * pitch, 0.0f32, 21600.0f32).to_f64() }
+            ph = osc_go(ph, sum)
+        }
+        oscs[k].phase = ph
     }
 }
 
 pub fn BankVoiceDsp.rewind(mut dsp: BankVoiceDsp, i: u32, n: u32, age: u32, params: [f32], pitch: f32) {
-    for s in 0u64..dsp.nodes.len() {
-        let node = std.mem.replace(mut dsp.nodes[s], BankProc.Mix)
-        let next_node = match move node {
-            .Sample { head, rate } => {
-                let h = move head
-                let r = move rate
-                r.rewind()
-                h.back(n, r.at(i - n, params), pitch)
-                BankProc.Sample { head: move h, rate: move r }
+    let smps = dsp.samples.view_of_mut()
+    for k in 0u64..smps.len() {
+        smps[k].rate.rewind()
+        let rt = smps[k].rate.at(i - n, params)
+        smps[k].head.back(n, rt, pitch)
+    }
+    let oscs = dsp.oscs.view_of_mut()
+    for k in 0u64..oscs.len() {
+        oscs[k].hz.rewind()
+        oscs[k].depth.rewind()
+        let f = std.f32.clamp(oscs[k].hz.at(i - n, params) * pitch, 0.0f32, 21600.0f32).to_f64()
+        oscs[k].phase = osc_go(oscs[k].phase, -f * n.to_f64())
+    }
+    let ns = dsp.noises.view_of_mut()
+    for k in 0u64..ns.len() {
+        let color = ns[k].color
+        let back = age - n
+        let past = if color == .White { 0u32 } else if back < 3500u32 { back } else { 3500u32 }
+        let st = noise_leap(ns[k].seed, back - past)
+        let mem: [f32; 3] = [0.0f32; 3]
+        for _ in 0u32..past {
+            st = dsp_scramble(st)
+            let w = (st >> 8u32).to_f32() * (1.0f32 / 8388608.0f32) - 1.0f32
+            if color == .Pink {
+                mem[0u64] = 0.99765f32 * mem[0u64] + 0.099046f32 * w
+                mem[1u64] = 0.963f32 * mem[1u64] + 0.296516f32 * w
+                mem[2u64] = 0.57f32 * mem[2u64] + 1.05269f32 * w
+            } else if color == .Brown {
+                mem[0u64] = 0.998f32 * mem[0u64] + 0.032f32 * w
             }
-            .Osc { phase, wave, hz, depth } => {
-                let hl = move hz
-                let dl = move depth
-                hl.rewind()
-                dl.rewind()
-                let f = std.f32.clamp(hl.at(i - n, params) * pitch, 0.0f32, 21600.0f32).to_f64()
-                BankProc.Osc { phase: osc_go(phase, -f * n.to_f64()), wave, hz: move hl, depth: move dl }
-            }
-            .Noise { seed, color, .. } => {
-                let back = age - n
-                let past = if color == .White { 0u32 } else if back < 3500u32 { back } else { 3500u32 }
-                let st = noise_leap(seed, back - past)
-                let mem: [f32; 3] = [0.0f32; 3]
-                for _ in 0u32..past {
-                    st = dsp_scramble(st)
-                    let w = (st >> 8u32).to_f32() * (1.0f32 / 8388608.0f32) - 1.0f32
-                    if color == .Pink {
-                        mem[0u64] = 0.99765f32 * mem[0u64] + 0.099046f32 * w
-                        mem[1u64] = 0.963f32 * mem[1u64] + 0.296516f32 * w
-                        mem[2u64] = 0.57f32 * mem[2u64] + 1.05269f32 * w
-                    } else if color == .Brown {
-                        mem[0u64] = 0.998f32 * mem[0u64] + 0.032f32 * w
-                    }
-                }
-                BankProc.Noise { seed, state: st, color, mem }
-            }
-            .Gain { gain, pan } => {
-                let g = move gain; let p = move pan; g.rewind(); p.rewind()
-                BankProc.Gain { gain: move g, pan: move p }
-            }
-            .Drive { amount, mix } => {
-                let a = move amount; let m = move mix; a.rewind(); m.rewind()
-                BankProc.Drive { amount: move a, mix: move m }
-            }
-            .Filter { flt, hz } => {
-                let f = move flt; let h = move hz; h.rewind(); f.clear()
-                BankProc.Filter { flt: move f, hz: move h }
-            }
-            .Delay { buf, cursor, feedback, mix, ping_pong } => {
-                let b = move buf; let m = move mix; m.rewind()
-                for k in 0u64..b.len() { b[k] = [0.0f32, 0.0f32] }
-                BankProc.Delay { buf: move b, cursor, feedback, mix: move m, ping_pong }
-            }
-            other => move other
         }
-        dsp.nodes[s] = move next_node
+        ns[k].state = st
+        ns[k].mem = mem
+    }
+    let gs = dsp.gains.view_of_mut()
+    for k in 0u64..gs.len() { gs[k].gain.rewind(); gs[k].pan.rewind() }
+    let dr = dsp.drives.view_of_mut()
+    for k in 0u64..dr.len() { dr[k].amount.rewind(); dr[k].mix.rewind() }
+    let fs = dsp.filters.view_of_mut()
+    for k in 0u64..fs.len() { fs[k].hz.rewind(); fs[k].flt.clear() }
+    let ds = dsp.delays.view_of_mut()
+    for k in 0u64..ds.len() {
+        ds[k].mix.rewind()
+        let db = ds[k].buf.view_of_mut()
+        for j in 0u64..db.len() { db[j] = [0.0f32, 0.0f32] }
     }
 }
 
 pub fn BankVoiceDsp.save_clocks(dsp: BankVoiceDsp) -> Vec<(f64, u64, u64)> {
-    let out = Vec.with_capacity<(f64, u64, u64)>(dsp.nodes.len())
-    for s in 0u64..dsp.nodes.len() {
-        let row = match dsp.nodes[s] {
-            .Sample { head, .. } => (0.0f64, head.position, head.wraps)
-            .Osc { phase, .. } => (phase, 0u64, 0u64)
-            _ => (0.0f64, 0u64, 0u64)
+    let out = Vec.with_capacity<(f64, u64, u64)>(dsp.steps.len())
+    for s in 0u64..dsp.steps.len() {
+        let st = dsp.steps[s]
+        let row = if st.op == DSP_OP_SAMPLE {
+            let h = dsp.samples[st.pool_idx.to_u64()].head
+            (0.0f64, h.position, h.wraps)
+        } else if st.op == DSP_OP_OSC {
+            (dsp.oscs[st.pool_idx.to_u64()].phase, 0u64, 0u64)
+        } else {
+            (0.0f64, 0u64, 0u64)
         }
         out.push(row)
     }
@@ -1437,18 +1657,18 @@ pub fn BankVoiceDsp.save_clocks(dsp: BankVoiceDsp) -> Vec<(f64, u64, u64)> {
 }
 
 pub fn BankVoiceDsp.restore_clocks(mut dsp: BankVoiceDsp, clocks: [(f64, u64, u64)]) {
-    for s in 0u64..dsp.nodes.len() {
+    let smps = dsp.samples.view_of_mut()
+    let oscs = dsp.oscs.view_of_mut()
+    for s in 0u64..dsp.steps.len() {
+        let st = dsp.steps[s]
         let (ph, pos, wraps) = clocks[s]
-        let node = std.mem.replace(mut dsp.nodes[s], BankProc.Mix)
-        let next_node = match move node {
-            .Sample { head, rate } => {
-                let h = move head; h.position = pos; h.wraps = wraps
-                BankProc.Sample { head: move h, rate: move rate }
-            }
-            .Osc { wave, hz, depth, .. } => BankProc.Osc { phase: ph, wave, hz: move hz, depth: move depth }
-            other => move other
+        if st.op == DSP_OP_SAMPLE {
+            let pi = st.pool_idx.to_u64()
+            smps[pi].head.position = pos
+            smps[pi].head.wraps = wraps
+        } else if st.op == DSP_OP_OSC {
+            oscs[st.pool_idx.to_u64()].phase = ph
         }
-        dsp.nodes[s] = move next_node
     }
 }
 
@@ -1465,50 +1685,62 @@ pub struct BankReverbLevels {
 
 priv struct BankZoneLane {
     zone: BankZone
-    effects: Option<BankReverbEngine>
-    music: Option<BankReverbEngine>
+    effects: BankReverbEngine
+    music: BankReverbEngine
     idle_e: u32
     idle_m: u32
 }
 
-priv fn step_zone_bus(
-    move slot: Option<BankReverbEngine>,
-    idle: u32,
-    zone: BankZone,
+@inline(always)
+@overflow(wrap)
+priv fn BankZoneLane.step(
+    mut lane: BankZoneLane,
     i: u32,
-    inp: [f32; 2],
+    e_inp: [f32; 2],
+    m_inp: [f32; 2],
     irs: [PartitionedIr],
     fft_short: ConvFftPlan,
     fft_long: ConvFftPlan,
-) -> (Option<BankReverbEngine>, u32, [f32; 2]) {
+) -> ([f32; 2], [f32; 2]) {
     let empty: [f32; 0] = []
-    if inp[0u64] != 0.0f32 || inp[1u64] != 0.0f32 {
-        let eng = match move slot {
-            .Some(e) => move e
-            .None => BankReverbEngine.zone(zone, irs)
-        }
-        let out = eng.process_params(i, inp, empty, irs, fft_short, fft_long)
-        (.Some(move eng), 0u32, out)
-    } else if slot is .Some(_) {
-        let .Some(eng) = move slot else { return (.None, 0u32, [0.0f32, 0.0f32]) }
-        let next_idle = idle + 1u32
-        let tail = eng.tail_frames()
+    let oe: [f32; 2] = [0.0f32, 0.0f32]
+    if e_inp[0u64] != 0.0f32 || e_inp[1u64] != 0.0f32 {
+        if lane.effects.kind == 0u8 { lane.effects = BankReverbEngine.zone(lane.zone, irs) }
+        lane.idle_e = 0u32
+        oe = lane.effects.process_params(i, e_inp, empty, irs, fft_short, fft_long)
+    } else if lane.effects.kind != 0u8 {
+        let next_idle = lane.idle_e + 1u32
+        let tail = lane.effects.tail_frames()
         let limit = if BANK_ZONE_IDLE > tail { BANK_ZONE_IDLE } else { tail }
+        lane.idle_e = next_idle
         if next_idle > limit {
-            (.None, next_idle, [0.0f32, 0.0f32])
+            lane.effects = BankReverbEngine.empty()
         } else {
-            let out = eng.process_params(i, [0.0f32, 0.0f32], empty, irs, fft_short, fft_long)
-            (.Some(move eng), next_idle, out)
+            oe = lane.effects.process_params(i, [0.0f32, 0.0f32], empty, irs, fft_short, fft_long)
         }
-    } else {
-        (.None, idle, [0.0f32, 0.0f32])
     }
+    let om: [f32; 2] = [0.0f32, 0.0f32]
+    if m_inp[0u64] != 0.0f32 || m_inp[1u64] != 0.0f32 {
+        if lane.music.kind == 0u8 { lane.music = BankReverbEngine.zone(lane.zone, irs) }
+        lane.idle_m = 0u32
+        om = lane.music.process_params(i, m_inp, empty, irs, fft_short, fft_long)
+    } else if lane.music.kind != 0u8 {
+        let next_idle = lane.idle_m + 1u32
+        let tail = lane.music.tail_frames()
+        let limit = if BANK_ZONE_IDLE > tail { BANK_ZONE_IDLE } else { tail }
+        lane.idle_m = next_idle
+        if next_idle > limit {
+            lane.music = BankReverbEngine.empty()
+        } else {
+            om = lane.music.process_params(i, [0.0f32, 0.0f32], empty, irs, fft_short, fft_long)
+        }
+    }
+    (oe, om)
 }
 
 pub struct BankZoneReturn {
-    per_zone: bool
-    single_music: Option<BankRoom>
-    single_effects: Option<BankRoom>
+    pub per_zone: bool
+    single_rooms: Vec<BankRoom> // [0]=effects, [1]=music when !per_zone
     lanes: Vec<BankZoneLane>
     pub levels: BankReverbLevels
 }
@@ -1519,54 +1751,56 @@ pub fn BankZoneReturn.new(zones: [BankZone]) -> BankZoneReturn {
     if has_ir {
         let lanes = Vec.with_capacity<BankZoneLane>(zones.len())
         for i in 0u64..zones.len() {
-            lanes.push(BankZoneLane { zone: zones[i].clone_zone(), effects: .None, music: .None, idle_e: 0u32, idle_m: 0u32 })
+            lanes.push(BankZoneLane {
+                zone: zones[i].clone_zone()
+                effects: BankReverbEngine.empty()
+                music: BankReverbEngine.empty()
+                idle_e: 0u32, idle_m: 0u32
+            })
         }
         BankZoneReturn {
-            per_zone: true, single_music: .None, single_effects: .None, lanes: move lanes
+            per_zone: true, single_rooms: Vec.new<BankRoom>(), lanes: move lanes
             levels: BankReverbLevels { initial_send: 0.0f32, final_send: 0.0f32, peak_send: 0.0f32 }
         }
     } else {
+        let rooms = Vec.with_capacity<BankRoom>(2u64)
+        rooms.push(BankRoom.zone())
+        rooms.push(BankRoom.zone())
         BankZoneReturn {
-            per_zone: false, single_music: .Some(BankRoom.zone()), single_effects: .Some(BankRoom.zone())
-            lanes: Vec.new<BankZoneLane>()
+            per_zone: false, single_rooms: move rooms, lanes: Vec.new<BankZoneLane>()
             levels: BankReverbLevels { initial_send: 0.0f32, final_send: 0.0f32, peak_send: 0.0f32 }
         }
     }
 }
 
+@overflow(wrap)
 pub fn BankZoneReturn.process(
     mut ret: BankZoneReturn,
     i: u32,
     offset: u32,
-    buses_in: [[f32; 2]; 5],
+    mut buses: [[f32; 2]; 5],
     send: f32,
-    sends: [f32; 128],
+    sends: [f32],
     irs: [PartitionedIr],
     fft_short: ConvFftPlan,
     fft_long: ConvFftPlan,
-) -> [[f32; 2]; 5] {
-    let buses = buses_in
+) {
     if i >= offset {
         if i == offset { ret.levels.initial_send = send }
-        ret.levels.peak_send = std.f32.max(ret.levels.peak_send, send)
+        if send > ret.levels.peak_send { ret.levels.peak_send = send }
         ret.levels.final_send = send
     }
     let empty: [f32; 0] = []
     if !ret.per_zone {
-        if std.mem.replace(mut ret.single_effects, Option<BankRoom>.None) is .Some(rm) {
-            let e = buses[2u64]
-            let wet = rm.process_params(i, [e[0u64] * send, e[1u64] * send], empty)
-            buses[2u64] = [e[0u64] + wet[0u64], e[1u64] + wet[1u64]]
-            ret.single_effects = .Some(move rm)
-        }
-        if std.mem.replace(mut ret.single_music, Option<BankRoom>.None) is .Some(rm) {
-            let m = buses[0u64]
-            let ms = send * 0.7f32
-            let wet = rm.process_params(i, [m[0u64] * ms, m[1u64] * ms], empty)
-            buses[0u64] = [m[0u64] + wet[0u64], m[1u64] + wet[1u64]]
-            ret.single_music = .Some(move rm)
-        }
-        return buses
+        let rms = ret.single_rooms.items.slice_mut(0u64, 2u64)
+        let e = buses[2u64]
+        let wet_e = rms[0u64].process_params(i, [e[0u64] * send, e[1u64] * send], empty)
+        buses[2u64] = [e[0u64] + wet_e[0u64], e[1u64] + wet_e[1u64]]
+        let m = buses[0u64]
+        let ms = send * 0.7f32
+        let wet_m = rms[1u64].process_params(i, [m[0u64] * ms, m[1u64] * ms], empty)
+        buses[0u64] = [m[0u64] + wet_m[0u64], m[1u64] + wet_m[1u64]]
+        return
     }
     let e_in = buses[2u64]
     let m_in = buses[0u64]
@@ -1574,25 +1808,18 @@ pub fn BankZoneReturn.process(
     let we_y = 0.0f32
     let wm_x = 0.0f32
     let wm_y = 0.0f32
-    for z in 0u64..ret.lanes.len() {
+    let lanes = ret.lanes.view_of_mut()
+    for z in 0u64..lanes.len() {
         let s = sends[z]
-        let prev_e = std.mem.replace(mut ret.lanes[z].effects, Option<BankReverbEngine>.None)
-        let (ne, ie, oe) = step_zone_bus(move prev_e, ret.lanes[z].idle_e, ret.lanes[z].zone, i, [e_in[0u64] * s, e_in[1u64] * s], irs, fft_short, fft_long)
-        ret.lanes[z].effects = move ne
-        ret.lanes[z].idle_e = ie
+        let ms = s * 0.7f32
+        let (oe, om) = lanes[z].step(i, [e_in[0u64] * s, e_in[1u64] * s], [m_in[0u64] * ms, m_in[1u64] * ms], irs, fft_short, fft_long)
         we_x += oe[0u64]
         we_y += oe[1u64]
-        let ms = s * 0.7f32
-        let prev_m = std.mem.replace(mut ret.lanes[z].music, Option<BankReverbEngine>.None)
-        let (nm, im, om) = step_zone_bus(move prev_m, ret.lanes[z].idle_m, ret.lanes[z].zone, i, [m_in[0u64] * ms, m_in[1u64] * ms], irs, fft_short, fft_long)
-        ret.lanes[z].music = move nm
-        ret.lanes[z].idle_m = im
         wm_x += om[0u64]
         wm_y += om[1u64]
     }
     buses[2u64] = [buses[2u64][0u64] + we_x, buses[2u64][1u64] + we_y]
     buses[0u64] = [buses[0u64][0u64] + wm_x, buses[0u64][1u64] + wm_y]
-    buses
 }
 
 // ---------------------------------------------------------------------------
@@ -1614,6 +1841,7 @@ pub struct GraphBank {
     pub sin_tbl: BankSinTable
     pub fft_short: ConvFftPlan
     pub fft_long: ConvFftPlan
+    pub sinc: SincTables
 }
 
 priv fn parse_bank_node(
@@ -1968,6 +2196,7 @@ pub fn GraphBank.empty() -> GraphBank {
         sin_tbl: BankSinTable.new()
         fft_short: ConvFftPlan.new(CONV_SHORT_FFT)
         fft_long: ConvFftPlan.new(CONV_LONG_FFT)
+        sinc: SincTables.new()
     }
 }
 
@@ -2087,6 +2316,7 @@ pub fn GraphBank.compile(config_json: str) -> Result<GraphBank, str> {
         sample_names: Vec.new<str>(), sample_assets: Vec.new<PcmAsset>()
         irs: move irs, cache: Vec.new<BankClip>()
         sin_tbl: move sin_tbl, fft_short: move fft_short, fft_long: move fft_long
+        sinc: SincTables.new()
     })
 }
 
