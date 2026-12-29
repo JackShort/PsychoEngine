@@ -58,7 +58,8 @@ pub struct CompiledMasterShader {
     pub vertex_visual_dispatch: String,
     pub vertex_depth_dispatch: String,
     pub vertex_shadow_dispatch: String,
-    pub scene_gap: &'static str,
+    /// What `transparent` does before it asks the surface
+    pub scene_gap: String,
     pub scene_bend: &'static str,
     /// The short way through `transparent` for a surface that brings its own light.
     pub unlit_dispatch: String,
@@ -77,7 +78,7 @@ impl CompiledMasterShader {
             .replace("/*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/", &self.vertex_depth_dispatch)
             .replace("/*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/", &self.vertex_shadow_dispatch)
             .replace("/*OE_CUSTOM_MATERIAL_COAT*/", "||true")
-            .replace("/*OE_CUSTOM_MATERIAL_SCENE_GAP*/", self.scene_gap)
+            .replace("/*OE_CUSTOM_MATERIAL_SCENE_GAP*/", &self.scene_gap)
             .replace("/*OE_CUSTOM_MATERIAL_UNLIT*/", &self.unlit_dispatch)
             .replace("/*OE_CUSTOM_MATERIAL_SCENE_BEND*/", self.scene_bend)
     }
@@ -411,8 +412,15 @@ fn oe_bend_scene(metres: vec2f) {
 }
 "#;
 
-/// Hands the shift that the surface asked for to the `transparent` entry point. The far side of a
-/// one-sided surface would shift the same copy of the picture once more, so it does not draw.
+/// The far side of a one-sided surface that bends the scene would shift the same copy of the picture
+/// once more, so it does not draw. This stops there before the material runs. A pixel whose neighbours
+/// may still show the near side goes on, since they take their slopes from it, and `SCENE_BEND_WGSL`
+/// drops it.
+const NEAR_SIDE_WGSL: &str = "   let oe_side=dot(facing,f.eye.xyz-v.p);
+   if (v.custom_mat.z&1u)==0u&&oe_side+abs(dpdx(oe_side))+abs(dpdy(oe_side))<=0.{discard;return Veiled();}
+";
+
+/// Hands the shift that the surface asked for to the `transparent` entry point.
 const SCENE_BEND_WGSL: &str = "   bend=oe_scene_bend;
    if (v.custom_mat.z&1u)==0u&&dot(facing,f.eye.xyz-v.p)<=0.{discard;}";
 
@@ -1127,6 +1135,7 @@ pub fn compile_master_shader(
         }),
     };
 
+    let bends = surface_bends_scene(project, mat);
     Ok(CompiledMasterShader {
         master_id: master_id.to_string(),
         fingerprint,
@@ -1142,8 +1151,8 @@ pub fn compile_master_shader(
         vertex_visual_dispatch,
         vertex_depth_dispatch,
         vertex_shadow_dispatch,
-        scene_gap: if bindings.surface_reads_scene { SCENE_GAP_WGSL } else { "" },
-        scene_bend: if surface_bends_scene(project, mat) { SCENE_BEND_WGSL } else { "" },
+        scene_gap: [if bends { NEAR_SIDE_WGSL } else { "" }, if bindings.surface_reads_scene { SCENE_GAP_WGSL } else { "" }].concat(),
+        scene_bend: if bends { SCENE_BEND_WGSL } else { "" },
         unlit_dispatch: if has_surface { UNLIT_WGSL.into() } else { String::new() },
     })
 }
