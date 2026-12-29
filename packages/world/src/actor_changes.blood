@@ -48,6 +48,8 @@ pub struct ActorChange {
     light_lumens: Option<f32> = .None
     emitter_rate: Option<f32> = .None
     pub animation_json: Option<str> = .None
+    /// A run of named overrides in this tick's shared expression buffer.
+    expression_rows: pe.Span = pe.Span.empty()
     pub materials_json: Option<str> = .None
     pub mass: Option<f32> = .None
     pub inertia: Option<[f32; 3]> = .None
@@ -103,6 +105,7 @@ pub fn ActorChange.take_over(mut c: ActorChange, move later: ActorChange) {
     if later.emitter_json is .Some(v) { c.emitter_json = .Some(v.clone()); c.emitter_rate = .None }
     else if later.emitter_rate is .Some(v) { c.emitter_rate = .Some(v); c.emitter_json = .None }
     if later.animation_json is .Some(v) { c.animation_json = .Some(v.clone()) }
+    if later.expression_rows.len() != 0u64 { c.expression_rows = later.expression_rows }
     if later.materials_json is .Some(v) { c.materials_json = .Some(v.clone()) }
     if later.mass is .Some(v) { c.mass = .Some(v) }
     if later.inertia is .Some(v) { c.inertia = .Some(v) }
@@ -133,6 +136,7 @@ pub fn ActorChange.clone_change(c: ActorChange) -> ActorChange {
         light_lumens: c.light_lumens
         emitter_rate: c.emitter_rate
         animation_json: clone_opt_text(c.animation_json)
+        expression_rows: c.expression_rows
         materials_json: clone_opt_text(c.materials_json)
         mass: c.mass, inertia: c.inertia, inertia_orientation: c.inertia_orientation
         center_of_mass: c.center_of_mass, mass_properties: c.mass_properties
@@ -147,6 +151,7 @@ pub struct TickWishes {
     /// By the place of the actor in `sdk.actors`, each actor once.
     actors: Vec<u64>
     changes: Vec<ActorChange>
+    expressions: Vec<NamedWeight> = []
     priv places: std.Map<u64, u64>
     priv camera: Option<Lens>
     physics_time_scale: f32 = 1.0f32
@@ -165,6 +170,7 @@ pub fn TickWishes.clone_wishes(w: TickWishes) -> TickWishes {
     let out = TickWishes.new()
     out.camera = w.camera
     out.physics_time_scale = w.physics_time_scale
+    out.expressions = w.expressions.clone()
     for i in 0u64..w.actors.len() { out.add(w.actors[i], w.changes[i].clone_change()) }
     out
 }
@@ -230,6 +236,7 @@ priv fn Arcade.apply_actor_motion(mut a: Arcade, tick: u32) -> Result<(), str> {
             if a.runtime.frozen_actor(names[i]) || (a.runtime.frozen("physics") && a.physics.find_body_present(names[i]) is .Some(_)) { continue }
             if a.runtime.frozen("animation") {
                 wishes.changes[i].animation_json = .None
+                wishes.changes[i].expression_rows = pe.Span.empty()
                 wishes.changes[i].clip = .None
                 wishes.changes[i].seconds = .None
             }
@@ -238,10 +245,14 @@ priv fn Arcade.apply_actor_motion(mut a: Arcade, tick: u32) -> Result<(), str> {
             return .Err("actors.${names[i]}: ${why}")
         }
         if !a.hierarchy.is_empty() && wishes.changes[i].snap { let _ = snapped.insert(names[i].clone()) }
-        if a.change_actor(wishes.actors[i], wishes.changes[i]) is .Err(why) {
+        let span = wishes.changes[i].expression_rows
+        let edits = wishes.expressions.view_of()[span.from.to_u64()..span.to.to_u64()]
+        if a.change_actor(wishes.actors[i], wishes.changes[i], edits) is .Err(why) {
             return .Err("actors.${names[i]}: ${why}")
         }
     }
+    wishes.expressions.clear()
+    std.mem.swap(mut a.wishes.expressions, mut wishes.expressions)
     a.fly(tick)?
     if !a.hierarchy.is_empty() {
         a.propagate_transforms(snapped)?
@@ -359,7 +370,7 @@ pub fn Arcade.sync_hierarchy_after_physics(mut a: Arcade) -> Result<(), str> {
 }
 
 /// One actor: first how it looks (and local transform if parented), then its body.
-fn Arcade.change_actor(mut a: Arcade, actor: u64, c: ActorChange) -> Result<(), str> {
+fn Arcade.change_actor(mut a: Arcade, actor: u64, c: ActorChange, expressions: [NamedWeight] = []) -> Result<(), str> {
     let id = a.sdk.actors[actor].id.clone()
     let parented = a.has_parent(id)
     if parented {
@@ -396,6 +407,7 @@ fn Arcade.change_actor(mut a: Arcade, actor: u64, c: ActorChange) -> Result<(), 
     } else {
         pose.change(c)?
     }
+    if !expressions.is_empty() { pose.apply_expressions(expressions)? }
     if c.materials_json is .Some(mj) {
         apply_actor_materials_json(mut a.runtime, id, mj)?
     }

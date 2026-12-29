@@ -109,6 +109,24 @@ Use `sampleOutfit` to check up to 16 pose requests against both geometry levels.
 
 ## Expressions and casting
 
+For named morph targets, declare a control once in `animation.expressions`. In later ticks, call `f.set_expression(actor, "blink", weight)` to change that control on every node with a matching target. Other controls, clip playback and materials stay as they are. A weight of zero explicitly selects the rest shape. The accepted range is −32 to 32.
+
+```venom
+@derive(std.Json)
+struct Face { jaw: f32, blink: f32 }
+@derive(std.Json)
+struct FaceAnimation { expressions: Face }
+
+fn animate_face(mut f: pe.Frame, actor: pe.Id, starting: bool, blink: f32) {
+    if starting {
+        f.set_field(actor, "animation", FaceAnimation { expressions: Face { jaw: 0.35f32, blink: 0.0f32 } })
+    }
+    f.set_expression(actor, "blink", blink)
+}
+```
+
+A complete `expressions` map replaces all controls. Include the dynamic names in it whenever you replace the map. In the world step, the complete animation edit applies first, then the last value for each named control. An undeclared name fails the tick.
+
 Removing a face or hiding all pieces using a control suspends inherited expression groups that need its targets. See `summary.skeleton.inactiveExpressions`. Restoring a compatible module reactivates those groups. New profile definitions must resolve every target on visible geometry.
 
 Matching morph names suggest `smile`, `blink`, `jawOpen`, `frown` and `browRaise` when present. Define or override a group in `profile.expressions` with one or more existing morph targets, for example `{"wink":[{"node":"part.face.0","target":"blinkLeft","weight":1}]}`. Each target has a full-strength `weight` and an optional `mix` from its authored default. Use `models.character` with `table:"controls", action:"sit", seconds:0.8, expressions:{smile:0.85,wink:0.4}`. Copy `pose.clip` and `pose.animation` to the actor. The generated layers add weighted differences from rest, so controls on the same target accumulate.

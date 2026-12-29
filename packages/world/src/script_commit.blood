@@ -14,7 +14,7 @@ fn script_fault(why: str) -> ScriptFault { ScriptFault { why: why.clone() } }
 /// - `OP_SPAWN`: `target` came into the world. Everything that shows is again as the project says: its place,
 ///   whether it can be seen, its color, its light and so on. So is the mass of its body. The rows that set its fields
 ///   follow. The actors below it have rows of their own.
-/// - `OP_SET`: set `field` of `target`. An actor has at most one row for a field, and all its rows stand
+/// - `OP_SET`: set `field` of `target`. An actor has at most one row per field and named control. Its rows stand
 ///   together. See [[script_field_kind]] for where the value is. With `ROW_NULL` it goes back to the project's.
 ///   The place, turn and size of an actor that belongs to another one are seen from that one.
 /// - `OP_DESTROY`: `target` left the world. The rows that hide it came before.
@@ -227,20 +227,31 @@ priv fn ScriptCommit.push_set(mut c: ScriptCommit, row: pe.CommandRow) {
 
 priv fn ScriptCommit.has_set(c: ScriptCommit, actor: u32, field: u32) -> bool { c.taken[actor.to_u64()] & (1u64 << field) != 0u64 }
 
-/// A value that the step of the world script set itself. The last one counts.
-priv fn ScriptCommit.set_direct(mut c: ScriptCommit, row: pe.CommandRow) {
-    if !c.has_set(row.target.index, row.field) {
-        c.push_set(row)
-        return
-    }
+/// A world step can supply the whole animation and override individual
+/// controls. Separate commands must agree on a single writer per control.
+priv fn ScriptCommit.previous_set(c: ScriptCommit, row: pe.CommandRow, direct: bool) -> Option<u64> {
+    if !c.has_set(row.target.index, row.field) { return .None }
     let at = c.last[row.target.index.to_u64()]
     while at != 0u32 {
-        if c.sets[(at - 1u32).to_u64()].field == row.field {
-            c.sets[(at - 1u32).to_u64()] = row
-            return
+        let index = (at - 1u32).to_u64()
+        let old = c.sets[index]
+        if old.field == row.field {
+            if old.flags != pe.ROW_EXPRESSION || row.flags != pe.ROW_EXPRESSION {
+                if !direct || (old.flags | row.flags) & pe.ROW_EXPRESSION == 0u32 { return .Some(index) }
+            } else {
+                let bytes = c.data.view_of()
+                if std.bytes.eq(bytes[old.key.from.to_u64()..old.key.to.to_u64()], bytes[row.key.from.to_u64()..row.key.to.to_u64()]) { return .Some(index) }
+            }
         }
-        at = c.before[(at - 1u32).to_u64()]
+        at = c.before[index]
     }
+    .None
+}
+
+/// A value that the step of the world script set itself. The last one counts.
+priv fn ScriptCommit.set_direct(mut c: ScriptCommit, row: pe.CommandRow) {
+    if c.previous_set(row, true) is .Some(index) { c.sets[index] = row }
+    else { c.push_set(row) }
 }
 
 priv fn ScriptPlan.carries_field(p: ScriptPlan, row: pe.CommandRow) fails { ScriptFault } {
@@ -254,7 +265,7 @@ priv fn ScriptPlan.carries(p: ScriptPlan, name: str) fails { ScriptFault } {
 
 priv fn ScriptCommit.set(mut c: ScriptCommit, plan: ScriptPlan, row: pe.CommandRow) fails { ScriptFault } {
     plan.carries_field(row)?
-    if c.has_set(row.target.index, row.field) {
+    if c.previous_set(row, false) is .Some(_) {
         fail script_fault("conflicting_write ${plan.actors[row.target.index.to_u64()].id}.${world_field_name(row.field)}")
     }
     c.push_set(row)
@@ -303,6 +314,22 @@ fn compact_field_object(bytes: [u8]) -> bool {
 /// A row of a script as a checked one: the value is where [[script_field_kind]] says, and all numbers are real.
 @inline
 priv fn ScriptCommit.checked(mut c: ScriptCommit, plan: ScriptPlan, r: pe.CommandRow, data: [u8]) -> pe.CommandRow fails { ScriptFault } {
+    if r.flags & pe.ROW_EXPRESSION != 0u32 {
+        if (r.flags != pe.ROW_EXPRESSION && r.flags != (pe.ROW_EXPRESSION | pe.ROW_DIRECT))
+            || r.field != pe.FIELD_ANIMATION || r.data.from != r.data.to || r.number != 0u32
+            || r.at[1] != 0.0f32 || r.at[2] != 0.0f32 || r.at[3] != 0.0f32
+            || r.key.from >= r.key.to || r.key.to.to_u64() > data.len() || r.key.len() > 256u64 {
+            fail script_fault("invalid named expression row")
+        }
+        let key = data[r.key.from.to_u64()..r.key.to.to_u64()]
+        if !std.bytes.is_valid_utf8(key) { fail script_fault("invalid expression name") }
+        if !(std.f32.abs(r.at[0]) <= VISUAL_MORPH_LIMIT) { fail script_fault("expression weight must be in -32..32") }
+        let out = set_row(r.target, r.field)
+        out.flags = pe.ROW_EXPRESSION
+        out.key = c.keep(key)
+        out.at[0] = no_minus(r.at[0])
+        return out
+    }
     if r.flags & pe.ROW_EFFECT != 0u32 {
         if (r.flags != pe.ROW_EFFECT && r.flags != (pe.ROW_EFFECT | pe.ROW_DIRECT))
             || (r.field != pe.FIELD_LIGHT && r.field != pe.FIELD_EMITTER && r.field != pe.FIELD_BILLBOARD)

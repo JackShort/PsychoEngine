@@ -1,0 +1,60 @@
+/// Typed expression commands edit existing controls. The animation clock
+/// still runs before the edit, and the ordinary pose replacement retains
+/// the complete previous pose for interpolation, snapshots and undo.
+namespace world
+
+@budget(max_heap_allocs: 0)
+priv fn expression_index(controls: [NamedWeight], name: [u8]) -> Option<u64> {
+    for i in 0u64..controls.len() {
+        if std.bytes.eq(controls[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+/// The commit groups all of one actor's fields. Borrow the existing name
+/// when possible and skip equal weights before making an actor wish.
+/// A full animation edit may change the list, so resolve it after that edit.
+fn Arcade.collect_expressions(mut a: Arcade, actor: u64, id: str, rows: [pe.CommandRow], data: [u8], declaring: bool) -> pe.Span {
+    if a.runtime.frozen("animation") { return pe.Span.empty() }
+    let start = a.wishes.expressions.len().to_u32()
+    let known = !declaring
+    if a.wishes.places.lookup(actor) is .Some(i) && a.wishes.changes[i].animation_json is .Some(_) { known = false }
+    let previous: [NamedWeight] = if known && a.poses.driver_place(actor, id) is .Some(slot)
+        && a.poses.val_at_view(slot) is .Some(pose) && pose.animation is .Some(ab) {
+        ab.view().expressions.view_of()
+    } else { [] }
+    for r in rows {
+        if r.flags != pe.ROW_EXPRESSION { continue }
+        let key = data[r.key.from.to_u64()..r.key.to.to_u64()]
+        let name = if expression_index(previous, key) is .Some(at) {
+            if previous[at].value == r.at[0] { continue }
+            previous[at].name.clone()
+        } else { std.text.from_utf8_lossy(key) }
+        a.wishes.expressions.push(NamedWeight { name: move name, value: r.at[0] })
+    }
+    pe.Span { from: start, to: a.wishes.expressions.len().to_u32() }
+}
+
+/// Return the first invalid or undeclared edit. The caller owns a private
+/// working pose and discards it in full if validation fails.
+@budget(max_heap_allocs: 0)
+priv fn write_expressions(mut controls: [NamedWeight], edits: [NamedWeight]) -> Option<u64> {
+    for i in 0u64..edits.len() {
+        let .Some(at) = expression_index(controls, edits[i].name) else { return .Some(i) }
+        if !(std.f32.abs(edits[i].value) <= VISUAL_MORPH_LIMIT) { return .Some(i) }
+        controls[at].value = no_minus(edits[i].value)
+    }
+    .None
+}
+
+fn ActorPose.apply_expressions(mut p: ActorPose, edits: [NamedWeight]) -> Result<(), str> {
+    if edits.is_empty() { return .Ok(()) }
+    let .Some(boxed) = p.animation.take() else { return .Err("declare animation.expressions.${edits[0].name} before setting it") }
+    let owned = move boxed
+    let a = owned.view_of_mut()
+    let count = a[0].expressions.len()
+    let bad = write_expressions(mut a[0].expressions.slice_mut(0u64, count), edits)
+    p.animation = .Some(move owned)
+    if bad is .Some(i) { return .Err("expected a declared expression ${edits[i].name} with weight in -32..32") }
+    .Ok(())
+}

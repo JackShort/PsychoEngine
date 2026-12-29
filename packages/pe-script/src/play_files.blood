@@ -2298,6 +2298,8 @@ pub const ROW_DIRECT: u32 = 4u32
 /// The value in `at` replaces just light lumens or emitter rate, or
 /// supplies a complete billboard with its axis and the default offsets.
 pub const ROW_EFFECT: u32 = 8u32
+/// One named control of FIELD_ANIMATION. The name is in key and its weight in at[0].
+pub const ROW_EXPRESSION: u32 = 16u32
 
 pub const PUT_LEVEL: u32 = 0u32
 pub const PUT_DISTANT: u32 = 1u32
@@ -3040,6 +3042,35 @@ pub fn Frame.set_light_lumens<W: Who>(mut f: Frame, who: W, lumens: f32, @caller
 pub fn Frame.set_emitter_rate<W: Who>(mut f: Frame, who: W, rate: f32, @caller site: std.Site) {
     let id = f.need(site, who)
     f.set(site, id, FIELD_EMITTER, one(rate), 0u32, ROW_EFFECT)
+}
+/// Set one existing animation.expressions weight in -32..32. A complete
+/// animation edit in the same world step supplies the controls first.
+pub fn Frame.set_expression<W: Who>(mut f: Frame, who: W, name: str, weight: f32, @caller site: std.Site) {
+    let id = f.need(site, who)
+    if id.index == NONE { return }
+    let row = if f.answering && f.stands(id) {
+        let direct = row_of(OP_SET, f.at, 0u32)
+        direct.target = id
+        direct.field = FIELD_ANIMATION
+        direct.flags = ROW_DIRECT
+        direct
+    } else {
+        let .Some(later) = f.same_command(site, id, FIELD_ANIMATION) else { return }
+        later
+    }
+    if f.rows.len() == f.rows.cap() { f.rows.reserve(std.num.max(4u64, f.rows.len())) }
+    f.data.reserve(name.len())
+    f.append_expression(row, name, weight)
+}
+
+/// The only variable storage is the frame's existing command and text buffers.
+@budget(max_heap_allocs: 0)
+priv fn Frame.append_expression(mut f: Frame, base: CommandRow, name: str, weight: f32) {
+    let row = base
+    row.key = f.keep(name)
+    row.flags |= ROW_EXPRESSION
+    row.at = one(weight)
+    f.rows.push(row)
 }
 /// Replace the billboard with a nonzero world-space axis and default offsets.
 /// Use set_billboard for a custom anchor, clearance or sorting.
