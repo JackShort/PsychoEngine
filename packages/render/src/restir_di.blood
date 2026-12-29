@@ -1,0 +1,3088 @@
+/// MegaLights-Class Spatiotemporal ReSTIR DI / GRIS (Generalized Resampled Importance Sampling).
+///
+/// Implements:
+/// 1. 2-Level Spatial/Power Light BVH (`RestirLightBvh`) supporting up to 65,536 dynamic lights
+///    (Point, Spot, Rectangle, Tube, Sphere, Emissive Triangle) with `SimPool`-parallelized
+///    bit-exact (`1T == 4T`) Morton+BLAS/TLAS construction, orientation cone bounds, and an O(N)
+///    Vose power-importance alias table.
+/// 2. Compact 32-byte `DiReservoir` and <= 96-byte `@pod @gpu_layout` GPU structs byte-locked to
+///    `packages/render/shaders/restir_di.wgsl`.
+/// 3. Full 1:1 `@deterministic` CPU reference oracle (`RestirDiCpu`) for Initial, Temporal,
+///    Unbiased Defensive Pairwise MIS Spatial Reuse (strictly <= 2.0 shadow rays/pixel total),
+///    Decoupled Shading, Volumetric Froxel ReSTIR (Henyey-Greenstein phase), and Brute-Force GT.
+/// 4. Portable (`<= 6` storage buffers per pass, zero 64-bit atomics) + WGSL `enable subgroups;`
+///    compute pipelines and `pe-gpu-abi` resource lifecycle (`RestirDiPipelines`, `RestirDiGpuResources`).
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Constants & Packed Flag Bits (Byte-Locked to `shaders/restir_di.wgsl`)
+// ---------------------------------------------------------------------------
+
+pub const RESTIR_MAX_LIGHTS: u32           = 65536u32
+pub const RESTIR_INVALID_LIGHT: u32        = 0xffff_ffffu32
+pub const RESTIR_LEAF_MAX_LIGHTS: u32      = 4u32
+pub const RESTIR_MAX_TEMPORAL_M: u32       = 20u32
+
+pub const RESTIR_PI: f32                   = 3.14159265f32
+pub const RESTIR_INV_PI: f32               = 0.31830989f32
+pub const RESTIR_TAU: f32                  = 6.28318531f32
+pub const RESTIR_INV_FOUR_PI: f32          = 0.07957747f32
+
+pub const RESTIR_LIGHT_POINT: u32          = 0u32
+pub const RESTIR_LIGHT_SPOT: u32           = 1u32
+pub const RESTIR_LIGHT_RECT: u32           = 2u32
+pub const RESTIR_LIGHT_TUBE: u32           = 3u32
+pub const RESTIR_LIGHT_SPHERE: u32         = 4u32
+pub const RESTIR_LIGHT_TRIANGLE: u32       = 5u32
+
+pub const RESTIR_LMETA_TWO_SIDED: u32      = 16u32
+pub const RESTIR_LMETA_CASTS_SHADOW: u32   = 32u32
+pub const RESTIR_LMETA_VOLUMETRIC: u32     = 64u32
+pub const RESTIR_LMETA_DYNAMIC: u32        = 128u32
+
+pub const RESTIR_RFLAG_VALID: u32          = 1u32
+pub const RESTIR_RFLAG_VIS_TESTED: u32     = 2u32
+pub const RESTIR_RFLAG_VIS_LIT: u32        = 4u32
+pub const RESTIR_RFLAG_VOLUMETRIC: u32     = 8u32
+pub const RESTIR_RFLAG_FROM_NEIGHBOR: u32  = 16u32
+
+pub const RESTIR_PFLAG_UNBIASED_VIS_MIS: u32 = 1u32
+pub const RESTIR_PFLAG_WRITE_RADIANCE: u32   = 2u32
+pub const RESTIR_PFLAG_TEMPORAL_RESET: u32   = 4u32
+pub const RESTIR_PFLAG_USE_SHADOW_RAYS: u32  = 8u32
+pub const RESTIR_PFLAG_FORCE_FINAL_VIS: u32  = 16u32
+
+// ---------------------------------------------------------------------------
+// GPU Structs (ALL <= 96 B < 104 B, 100% Byte-Locked to `restir_di.wgsl`)
+// ---------------------------------------------------------------------------
+
+/// 96-byte uniform parameters (`restir_di.wgsl::RestirParams`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct RestirParamsGpu {
+    pub screen_dims: simd<u32, 4>
+    pub frame_cfg: simd<u32, 4>
+    pub froxel_dims: simd<u32, 4>
+    pub camera_pos_radius: simd<f32, 4>
+    pub froxel_range_g: simd<f32, 4>
+    pub thresholds: simd<f32, 4>
+}
+
+/// 96-byte camera basis uniform (`restir_di.wgsl::RestirCamera`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct RestirCameraGpu {
+    pub inv_clip: Mat4Gpu
+    pub cam_forward_tan: simd<f32, 4>
+    pub cam_right_aspect: simd<f32, 4>
+}
+
+/// 64-byte compact dynamic light record (`restir_di.wgsl::RestirLight`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct RestirLight {
+    pub pos_range: simd<f32, 4>
+    pub color_flux: simd<f32, 4>
+    pub axis_u_param: simd<f32, 4>
+    pub axis_v_meta: simd<f32, 4>
+}
+
+/// 64-byte 2-level spatial/power Light BVH node (`restir_di.wgsl::RestirLightNode`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct RestirLightNode {
+    pub bmin_flux: simd<f32, 4>
+    pub bmax_cos_o: simd<f32, 4>
+    pub axis_cos_e: simd<f32, 4>
+    pub children_meta: simd<u32, 4>
+}
+
+/// 64-byte G-buffer shading surface record (`restir_di.wgsl::RestirSurface`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct RestirSurface {
+    pub pos_depth: simd<f32, 4>
+    pub norm_rough: simd<f32, 4>
+    pub albedo_metal: simd<f32, 4>
+    pub motion_id: simd<f32, 4>
+}
+
+/// 32-byte shadow AABB occluder (`restir_di.wgsl::RestirOccluder`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct RestirOccluder {
+    pub bmin_pad: simd<f32, 4>
+    pub bmax_flags: simd<f32, 4>
+}
+
+/// Compact 32-byte ReSTIR DI reservoir (`restir_di.wgsl::DiReservoir`).
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct DiReservoir {
+    pub light_id: u32
+    pub sample_uv_packed: u32
+    pub w_sum: f32
+    pub W: f32
+    pub M: u32
+    pub target_pdf: f32
+    pub pos_age: u32
+    pub flags: u32
+}
+
+/// 8-byte Vose power-importance alias table entry.
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct RestirAliasEntry {
+    pub prob: f32
+    pub alt_id: u32
+}
+
+// ---------------------------------------------------------------------------
+// WGSL Shader Assembly (Portable vs `enable subgroups;` SIMD-Group Exchange)
+// ---------------------------------------------------------------------------
+
+priv const RESTIR_SG_EXCHANGE_WGSL: str = r#"fn restir_spatial_wave_hint(
+    in_bounds: bool,
+    res: DiReservoir,
+    sg_lane: u32,
+    sg_size: u32,
+) -> u32 {
+    let active_mask = subgroupBallot(in_bounds && (res.M > 0u));
+    let active_cnt = countOneBits(active_mask.x)
+        + countOneBits(active_mask.y)
+        + countOneBits(active_mask.z)
+        + countOneBits(active_mask.w);
+    let m_val = select(0u, res.M, in_bounds);
+    let peer_m = subgroupShuffleXor(m_val, 1u);
+    let peer_l = subgroupShuffleXor(res.light_id, 1u);
+    let wave_m_sum = subgroupAdd(m_val);
+    let avg_m = wave_m_sum / max(active_cnt, 1u);
+    let same_dom = select(0u, 2u, (peer_l == res.light_id) && (res.light_id != RESTIR_INVALID_LIGHT));
+    let pair_m = (m_val + peer_m) >> 1u;
+    let lane_guard = select(0u, 0u, (sg_lane < sg_size));
+    return max(max(m_val, pair_m), avg_m) + same_dom + lane_guard;
+}"#
+
+priv const RESTIR_SG_TILE_RED_WGSL: str = r#"fn restir_tile_reduce_64(
+    local_idx: u32,
+    p_min: vec4f,
+    p_max: vec4f,
+    n_sum: vec4f,
+    mat_v: vec4f,
+    sg_lane: u32,
+    sg_size: u32,
+) {
+    let mn = subgroupMin(p_min);
+    let mx = subgroupMax(p_max);
+    let ns = subgroupAdd(n_sum);
+    let r_mn = subgroupMin(mat_v.x);
+    let m_lo = subgroupMin(mat_v.y);
+    let m_hi = subgroupMax(mat_v.z);
+    let cnt = subgroupAdd(mat_v.w);
+    let sgs = max(sg_size, 1u);
+    let sg_id = local_idx / sgs;
+    let n_sg = min((64u + sgs - 1u) / sgs, 16u);
+    if (sg_lane == 0u) && (sg_id < 16u) {
+        let base = sg_id << 2u;
+        wg_scratch[base] = mn;
+        wg_scratch[base + 1u] = mx;
+        wg_scratch[base + 2u] = ns;
+        wg_scratch[base + 3u] = vec4f(r_mn, m_lo, m_hi, cnt);
+    }
+    workgroupBarrier();
+    if local_idx == 0u {
+        var rmin = wg_scratch[0u];
+        var rmax = wg_scratch[1u];
+        var rnrm = wg_scratch[2u];
+        var rmat = wg_scratch[3u];
+        for (var i = 1u; i < n_sg; i = i + 1u) {
+            let b0 = i << 2u;
+            rmin = min(rmin, wg_scratch[b0]);
+            rmax = max(rmax, wg_scratch[b0 + 1u]);
+            rnrm = rnrm + wg_scratch[b0 + 2u];
+            let bm = wg_scratch[b0 + 3u];
+            rmat = vec4f(min(rmat.x, bm.x), min(rmat.y, bm.y), max(rmat.z, bm.z), rmat.w + bm.w);
+        }
+        wg_tile_bmin = rmin;
+        wg_tile_bmax = rmax;
+        wg_tile_nrm = rnrm;
+        wg_tile_mat = rmat;
+    }
+    workgroupBarrier();
+}"#
+
+priv fn restir_replace_block(text: str, begin: str, end: str, code: str) -> str fails { ShaderError } {
+    let .Some(start) = place(text, begin) else { fail .Mark { mark: begin.clone(), found: 0u64 } }
+    let after_begin = start + begin.len
+    let .Some(rel_end) = place(text[after_begin..text.len], end) else {
+        fail .Mark { mark: end.clone(), found: 0u64 }
+    }
+    let finish = after_begin + rel_end + end.len
+    let out = std.bytes.Bytes.with_capacity(start + code.len + (text.len - finish))
+    out.push_str(text[0u64..start])
+    out.push_str(code)
+    out.push_str(text[finish..text.len])
+    out.into_str_lossy()
+}
+
+/// Assembles `restir_di.wgsl` in portable (`subgroups = false`) or `enable subgroups;` mode.
+pub fn restir_di_shader_wgsl(subgroups: bool) -> str fails { ShaderError } {
+    if !subgroups {
+        return WGSL_RESTIR_DI.clone()
+    }
+    let text = restir_replace_block(
+        WGSL_RESTIR_DI,
+        "/*OE_RESTIR_SG_TILE_RED*/",
+        "/*OE_RESTIR_SG_TILE_RED_END*/",
+        RESTIR_SG_TILE_RED_WGSL,
+    )?
+    text = restir_replace_block(
+        text,
+        "/*OE_RESTIR_SG_EXCHANGE*/",
+        "/*OE_RESTIR_SG_EXCHANGE_END*/",
+        RESTIR_SG_EXCHANGE_WGSL,
+    )?
+    let n_params = count_marks(text, "/*OE_RESTIR_SG_PARAMS*/")
+    text = put_code(
+        text,
+        "/*OE_RESTIR_SG_PARAMS*/",
+        ",\n    @builtin(subgroup_invocation_id) sg_lane: u32,\n    @builtin(subgroup_size) sg_size: u32",
+        n_params,
+    )?
+    let n_args = count_marks(text, "/*OE_RESTIR_SG_ARGS*/")
+    text = put_code(text, "/*OE_RESTIR_SG_ARGS*/", ", sg_lane, sg_size", n_args)?
+    join_text(["enable subgroups;", text])
+}
+
+// ---------------------------------------------------------------------------
+// Packing, Hashing, and Light Construction Helpers (1:1 Locked to WGSL)
+// ---------------------------------------------------------------------------
+
+@inline @deterministic
+pub fn restir_luma(c: pe_math.Vec3) -> f32 {
+    c.x * 0.2126f32 + c.y * 0.7152f32 + c.z * 0.0722f32
+}
+
+@inline @deterministic
+pub fn restir_pcg(v: u32) -> u32 {
+    let st = v.wrapping_mul(747796405u32).wrapping_add(2891336453u32)
+    let sh = (st >> 28u32) + 4u32
+    let wd = ((st >> sh) ^ st).wrapping_mul(277803737u32)
+    (wd >> 22u32) ^ wd
+}
+
+@inline @deterministic
+pub fn restir_reverse_bits32(v: u32) -> u32 {
+    let x = ((v & 0x5555_5555u32) << 1u32) | ((v >> 1u32) & 0x5555_5555u32)
+    x = ((x & 0x3333_3333u32) << 2u32) | ((x >> 2u32) & 0x3333_3333u32)
+    x = ((x & 0x0f0f_0f0fu32) << 4u32) | ((x >> 4u32) & 0x0f0f_0f0fu32)
+    x = ((x & 0x00ff_00ffu32) << 8u32) | ((x >> 8u32) & 0x00ff_00ffu32)
+    (x << 16u32) | (x >> 16u32)
+}
+
+@inline @deterministic
+pub fn restir_owen_scramble(val: u32, seed: u32) -> u32 {
+    let x = restir_reverse_bits32(val)
+    x = x ^ x.wrapping_mul(0x3d20_adeau32)
+    x = x.wrapping_add(seed)
+    x = x.wrapping_mul((seed >> 16u32) | 1u32)
+    x = x ^ x.wrapping_mul(0x0552_6c56u32)
+    x = x ^ x.wrapping_mul(0x53a2_2864u32)
+    restir_reverse_bits32(x)
+}
+
+@inline @deterministic
+pub fn restir_seed(px: u32, py: u32, frame_idx: u32, pass_salt: u32) -> u32 {
+    let h0 = restir_pcg((px.wrapping_mul(1664525u32) ^ py.wrapping_mul(1013904223u32)).wrapping_add(pass_salt.wrapping_mul(374761393u32)))
+    restir_pcg(h0 ^ frame_idx.wrapping_mul(668265263u32) ^ 0x9e37_79b9u32)
+}
+
+@inline @deterministic
+pub fn restir_next_f32(mut rng: u32) -> f32 {
+    let nxt = restir_pcg(rng)
+    rng = nxt
+    (nxt >> 8u32).to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+@inline @deterministic
+pub fn restir_owen_pair(idx: u32, seed0: u32, seed1: u32) -> (f32, f32) {
+    let u0 = restir_owen_scramble(idx, seed0)
+    let u1 = restir_owen_scramble(idx.wrapping_mul(0x9e37_79b9u32), seed1)
+    (
+        (u0 >> 8u32).to_f32() * (1.0f32 / 16777216.0f32),
+        (u1 >> 8u32).to_f32() * (1.0f32 / 16777216.0f32),
+    )
+}
+
+@inline @deterministic
+pub fn restir_pack_uv(u: f32, v: f32) -> u32 {
+    let qx = (pe_math.f32_clamp(u, 0.0f32, 1.0f32) * 65535.0f32 + 0.5f32).to_u32() & 0xffffu32
+    let qy = (pe_math.f32_clamp(v, 0.0f32, 1.0f32) * 65535.0f32 + 0.5f32).to_u32() & 0xffffu32
+    qx | (qy << 16u32)
+}
+
+@inline @deterministic
+pub fn restir_unpack_uv(packed: u32) -> (f32, f32) {
+    (
+        (packed & 0xffffu32).to_f32() * (1.0f32 / 65535.0f32),
+        ((packed >> 16u32) & 0xffffu32).to_f32() * (1.0f32 / 65535.0f32),
+    )
+}
+
+@inline @deterministic
+pub fn DiReservoir.empty() -> DiReservoir {
+    DiReservoir {
+        light_id: RESTIR_INVALID_LIGHT
+        sample_uv_packed: 0u32
+        w_sum: 0.0f32
+        W: 0.0f32
+        M: 0u32
+        target_pdf: 0.0f32
+        pos_age: 0u32
+        flags: 0u32
+    }
+}
+
+priv fn restir_pack_meta(kind: u32, two_sided: bool, casts_shadow: bool, volumetric: bool, group_id: u32) -> f32 {
+    let bits = (kind & 15u32)
+        | (if two_sided { RESTIR_LMETA_TWO_SIDED } else { 0u32 })
+        | (if casts_shadow { RESTIR_LMETA_CASTS_SHADOW } else { 0u32 })
+        | (if volumetric { RESTIR_LMETA_VOLUMETRIC } else { 0u32 })
+        | ((group_id & 0xffffu32) << 16u32)
+    std.f32.from_bits(bits)
+}
+
+@inline @deterministic
+pub fn restir_f4(v: simd<f32, 4>) -> [f32; 4] { std.simd.f32x4.to_array(v) }
+
+@inline @deterministic
+pub fn restir_u4(v: simd<u32, 4>) -> [u32; 4] { std.simd.u32x4.to_array(v) }
+
+@inline @deterministic
+pub fn RestirLight.meta(lt: RestirLight) -> u32 { std.f32.to_bits(restir_f4(lt.axis_v_meta)[3u64]) }
+
+@inline @deterministic
+pub fn RestirLight.kind(lt: RestirLight) -> u32 { lt.meta() & 15u32 }
+
+@inline @deterministic
+pub fn RestirLight.flux(lt: RestirLight) -> f32 { restir_f4(lt.color_flux)[3u64] }
+
+@inline @deterministic
+pub fn RestirLight.pos(lt: RestirLight) -> pe_math.Vec3 {
+    let a = restir_f4(lt.pos_range)
+    pe_math.vec3(a[0u64], a[1u64], a[2u64])
+}
+
+@inline @deterministic
+pub fn RestirLight.color(lt: RestirLight) -> pe_math.Vec3 {
+    let a = restir_f4(lt.color_flux)
+    pe_math.vec3(a[0u64], a[1u64], a[2u64])
+}
+
+@inline @deterministic
+pub fn RestirLight.axis_u(lt: RestirLight) -> pe_math.Vec3 {
+    let a = restir_f4(lt.axis_u_param)
+    pe_math.vec3(a[0u64], a[1u64], a[2u64])
+}
+
+@inline @deterministic
+pub fn RestirLight.axis_v(lt: RestirLight) -> pe_math.Vec3 {
+    let a = restir_f4(lt.axis_v_meta)
+    pe_math.vec3(a[0u64], a[1u64], a[2u64])
+}
+
+priv fn restir_ortho_axis(ax: pe_math.Vec3) -> pe_math.Vec3 {
+    let ref_v = if std.f32.abs(ax.y) < 0.9f32 { pe_math.Vec3.unit_y() } else { pe_math.Vec3.unit_x() }
+    ax.cross(ref_v).normalize()
+}
+
+/// Creates a dynamic point light (intensity `color` in W/sr; `color_flux.w` stores peak intensity
+/// calibrated across all 6 light shapes so Light BVH importance is 1:1 with peak irradiance).
+pub fn RestirLight.point(pos: pe_math.Vec3, range_m: f32, color: pe_math.Vec3, casts_shadow: bool) -> RestirLight {
+    let peak_i = pe_math.f32_max(restir_luma(color), 0.0f32)
+    RestirLight {
+        pos_range: f32x4(pos.x, pos.y, pos.z, pe_math.f32_max(range_m, 1.0e-3f32))
+        color_flux: f32x4(color.x, color.y, color.z, peak_i)
+        axis_u_param: f32x4(0.0f32, -1.0f32, 0.0f32, 0.0f32)
+        axis_v_meta: f32x4(0.0f32, 0.0f32, 0.0f32, restir_pack_meta(RESTIR_LIGHT_POINT, false, casts_shadow, true, 0u32))
+    }
+}
+
+/// Creates a dynamic spotlight with beam `dir` (unit vector from light toward scene) and inner/outer cone cosines.
+pub fn RestirLight.spot(
+    pos: pe_math.Vec3,
+    dir: pe_math.Vec3,
+    range_m: f32,
+    color: pe_math.Vec3,
+    cos_inner: f32,
+    cos_outer: f32,
+    casts_shadow: bool,
+) -> RestirLight {
+    let d = dir.normalize()
+    let co = pe_math.f32_clamp(cos_outer, -1.0f32, 0.9999f32)
+    let ci = pe_math.f32_clamp(cos_inner, co + 1.0e-4f32, 1.0f32)
+    let peak_i = pe_math.f32_max(restir_luma(color), 0.0f32)
+    RestirLight {
+        pos_range: f32x4(pos.x, pos.y, pos.z, pe_math.f32_max(range_m, 1.0e-3f32))
+        color_flux: f32x4(color.x, color.y, color.z, peak_i)
+        axis_u_param: f32x4(d.x, d.y, d.z, co)
+        axis_v_meta: f32x4(ci, 0.0f32, 0.0f32, restir_pack_meta(RESTIR_LIGHT_SPOT, false, casts_shadow, true, 0u32))
+    }
+}
+
+/// Creates a dynamic rectangular area light (`half_u`, `half_v` are scaled tangent/bitangent half-extents).
+pub fn RestirLight.rect(
+    center: pe_math.Vec3,
+    half_u: pe_math.Vec3,
+    half_v: pe_math.Vec3,
+    range_m: f32,
+    radiance: pe_math.Vec3,
+    two_sided: bool,
+    casts_shadow: bool,
+) -> RestirLight {
+    let area = pe_math.f32_max(4.0f32 * half_u.cross(half_v).length(), 1.0e-6f32)
+    let peak_i = pe_math.f32_max(area * restir_luma(radiance), 0.0f32)
+    RestirLight {
+        pos_range: f32x4(center.x, center.y, center.z, pe_math.f32_max(range_m, 1.0e-3f32))
+        color_flux: f32x4(radiance.x, radiance.y, radiance.z, peak_i)
+        axis_u_param: f32x4(half_u.x, half_u.y, half_u.z, area)
+        axis_v_meta: f32x4(half_v.x, half_v.y, half_v.z, restir_pack_meta(RESTIR_LIGHT_RECT, two_sided, casts_shadow, true, 0u32))
+    }
+}
+
+/// Creates a dynamic cylindrical tube area light (`half_axis` from center to one endpoint, lateral `radius`).
+pub fn RestirLight.tube(
+    center: pe_math.Vec3,
+    half_axis: pe_math.Vec3,
+    radius: f32,
+    range_m: f32,
+    radiance: pe_math.Vec3,
+    two_sided: bool,
+    casts_shadow: bool,
+) -> RestirLight {
+    let rad = pe_math.f32_max(radius, 1.0e-3f32)
+    let hl = pe_math.f32_max(half_axis.length(), 1.0e-4f32)
+    let ax_dir = half_axis.scale(1.0f32 / hl)
+    let ref_u = restir_ortho_axis(ax_dir)
+    let proj_area = 2.0f32 * rad * 2.0f32 * hl
+    let peak_i = pe_math.f32_max(proj_area * restir_luma(radiance), 0.0f32)
+    RestirLight {
+        pos_range: f32x4(center.x, center.y, center.z, pe_math.f32_max(range_m, 1.0e-3f32))
+        color_flux: f32x4(radiance.x, radiance.y, radiance.z, peak_i)
+        axis_u_param: f32x4(half_axis.x, half_axis.y, half_axis.z, rad)
+        axis_v_meta: f32x4(ref_u.x, ref_u.y, ref_u.z, restir_pack_meta(RESTIR_LIGHT_TUBE, two_sided, casts_shadow, true, 0u32))
+    }
+}
+
+/// Creates a dynamic spherical area light.
+pub fn RestirLight.sphere(
+    center: pe_math.Vec3,
+    radius: f32,
+    range_m: f32,
+    radiance: pe_math.Vec3,
+    casts_shadow: bool,
+) -> RestirLight {
+    let rad = pe_math.f32_max(radius, 1.0e-3f32)
+    let proj_area = RESTIR_PI * rad * rad
+    let peak_i = pe_math.f32_max(proj_area * restir_luma(radiance), 0.0f32)
+    RestirLight {
+        pos_range: f32x4(center.x, center.y, center.z, pe_math.f32_max(range_m, 1.0e-3f32))
+        color_flux: f32x4(radiance.x, radiance.y, radiance.z, peak_i)
+        axis_u_param: f32x4(0.0f32, 1.0f32, 0.0f32, rad)
+        axis_v_meta: f32x4(0.0f32, 0.0f32, 0.0f32, restir_pack_meta(RESTIR_LIGHT_SPHERE, false, casts_shadow, true, 0u32))
+    }
+}
+
+/// Creates a dynamic emissive mesh triangle light (`v0`, `v1`, `v2`).
+pub fn RestirLight.triangle(
+    v0: pe_math.Vec3,
+    v1: pe_math.Vec3,
+    v2: pe_math.Vec3,
+    range_m: f32,
+    radiance: pe_math.Vec3,
+    two_sided: bool,
+    casts_shadow: bool,
+) -> RestirLight {
+    let e1 = v1.sub(v0)
+    let e2 = v2.sub(v0)
+    let area = pe_math.f32_max(0.5f32 * e1.cross(e2).length(), 1.0e-6f32)
+    let peak_i = pe_math.f32_max(area * restir_luma(radiance), 0.0f32)
+    RestirLight {
+        pos_range: f32x4(v0.x, v0.y, v0.z, pe_math.f32_max(range_m, 1.0e-3f32))
+        color_flux: f32x4(radiance.x, radiance.y, radiance.z, peak_i)
+        axis_u_param: f32x4(e1.x, e1.y, e1.z, area)
+        axis_v_meta: f32x4(e2.x, e2.y, e2.z, restir_pack_meta(RESTIR_LIGHT_TRIANGLE, two_sided, casts_shadow, true, 0u32))
+    }
+}
+
+/// Converts an existing engine `art.RadianceLight` (`OESceneLamp`) into a 64-byte `RestirLight`.
+pub fn RestirLight.from_radiance_light(rl: art.RadianceLight) -> RestirLight {
+    let pos = pe_math.vec3(rl.pos_radius[0u64], rl.pos_radius[1u64], rl.pos_radius[2u64])
+    let range_m = pe_math.f32_max(rl.pos_radius[3u64], 1.0e-3f32)
+    let watts = pe_math.f32_max(rl.color_watts[3u64], 0.0f32)
+    let intensity = pe_math.vec3(rl.color_watts[0u64] * watts, rl.color_watts[1u64] * watts, rl.color_watts[2u64] * watts)
+    let shape_kind = (std.f32.floor(pe_math.f32_max(rl.cone[2u64] * 0.125f32, 0.0f32)).to_u32()) & 7u32
+    let dir = pe_math.vec3(rl.direction[0u64], rl.direction[1u64], rl.direction[2u64])
+    if shape_kind == 1u32 {
+        // Rectangle panel packed in OESceneLamp (`area.wgsl::lamp_area`)
+        let n = dir.normalize()
+        let s = if n.z >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let k = -1.0f32 / (s + n.z)
+        let b = n.x * n.y * k
+        let ang = rl.cone[2u64] - 8.0f32
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let tx = pe_math.vec3(1.0f32 + s * n.x * n.x * k, s * b, -s * n.x).scale(ca)
+            .add(pe_math.vec3(b, s + n.y * n.y * k, -n.y).scale(sa))
+        let ty = tx.cross(n)
+        let hx = pe_math.f32_max(rl.direction[3u64], 0.01f32)
+        let hy = pe_math.f32_max(rl.cone[3u64], 0.01f32)
+        let area = 4.0f32 * hx * hy
+        return RestirLight.rect(pos, tx.scale(hx), ty.scale(hy), range_m, intensity.scale(1.0f32 / pe_math.f32_max(area * RESTIR_INV_PI, 1.0e-5f32)), false, true)
+    } else if shape_kind == 2u32 {
+        let half_ax = dir.normalize().scale(pe_math.f32_max(rl.direction[3u64], 0.01f32))
+        let rad = pe_math.f32_max(rl.cone[3u64], 0.01f32)
+        let area = RESTIR_TAU * rad * 2.0f32 * half_ax.length()
+        return RestirLight.tube(pos, half_ax, rad, range_m, intensity.scale(1.0f32 / pe_math.f32_max(area, 1.0e-5f32)), false, true)
+    } else if shape_kind == 3u32 {
+        let rad = pe_math.f32_max(rl.cone[3u64], 0.01f32)
+        let area = 4.0f32 * RESTIR_PI * rad * rad
+        return RestirLight.sphere(pos, rad, range_m, intensity.scale(1.0f32 / pe_math.f32_max(area, 1.0e-5f32)), true)
+    } else if rl.cone[0u64] > 0.0f32 {
+        return RestirLight.spot(pos, dir, range_m, intensity, rl.cone[0u64], rl.direction[3u64], true)
+    }
+    RestirLight.point(pos, range_m, intensity, true)
+}
+
+/// Constructs a 64-byte `RestirSurface` G-buffer pixel record.
+pub fn RestirSurface.new(
+    pos: pe_math.Vec3,
+    depth_m: f32,
+    normal: pe_math.Vec3,
+    roughness: f32,
+    albedo: pe_math.Vec3,
+    metallic: f32,
+    prev_u: f32,
+    prev_v: f32,
+    surface_id: u32,
+) -> RestirSurface {
+    let n = normal.normalize()
+    RestirSurface {
+        pos_depth: f32x4(pos.x, pos.y, pos.z, depth_m)
+        norm_rough: f32x4(n.x, n.y, n.z, pe_math.f32_clamp(roughness, 0.04f32, 1.0f32))
+        albedo_metal: f32x4(albedo.x, albedo.y, albedo.z, pe_math.f32_clamp(metallic, 0.0f32, 1.0f32))
+        motion_id: f32x4(prev_u, prev_v, std.f32.from_bits(surface_id), 0.0f32)
+    }
+}
+
+pub fn RestirSurface.sky() -> RestirSurface {
+    RestirSurface {
+        pos_depth: f32x4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        norm_rough: f32x4(0.0f32, 1.0f32, 0.0f32, 1.0f32)
+        albedo_metal: f32x4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        motion_id: f32x4(-1.0f32, -1.0f32, 0.0f32, 0.0f32)
+    }
+}
+
+pub fn RestirOccluder.aabb(bmin: pe_math.Vec3, bmax: pe_math.Vec3) -> RestirOccluder {
+    RestirOccluder {
+        bmin_pad: f32x4(bmin.x, bmin.y, bmin.z, 0.0f32)
+        bmax_flags: f32x4(bmax.x, bmax.y, bmax.z, 0.0f32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2-Level Spatial/Power Light BVH (`RestirLightBvh`) — SimPool 1T == 4T Exact
+// ---------------------------------------------------------------------------
+
+/// Per-light tight spatial AABB + emission cone + max range summary used during BVH build (52 B < 104 B).
+@derive(Copy)
+priv struct LightBoundInfo {
+    bmin_x: f32, bmin_y: f32, bmin_z: f32
+    bmax_x: f32, bmax_y: f32, bmax_z: f32
+    ax_x: f32, ax_y: f32, ax_z: f32
+    cos_o: f32
+    cos_e: f32
+    flux: f32
+    max_range: f32
+}
+
+@derive(Copy)
+priv struct MortonEntry {
+    morton: u32
+    orig_idx: u32
+}
+
+@inline @deterministic
+priv fn restir_expand_bits10(v_in: u32) -> u32 {
+    let v = v_in & 0x0000_03ffu32
+    v = (v | (v << 16u32)) & 0x0300_00ffu32
+    v = (v | (v << 8u32)) & 0x0300_f00fu32
+    v = (v | (v << 4u32)) & 0x030c_30c3u32
+    v = (v | (v << 2u32)) & 0x0924_9249u32
+    v
+}
+
+@inline @deterministic
+pub fn restir_morton3d(x: f32, y: f32, z: f32) -> u32 {
+    let qx = (pe_math.f32_clamp(x, 0.0f32, 1.0f32) * 1023.0f32).to_u32()
+    let qy = (pe_math.f32_clamp(y, 0.0f32, 1.0f32) * 1023.0f32).to_u32()
+    let qz = (pe_math.f32_clamp(z, 0.0f32, 1.0f32) * 1023.0f32).to_u32()
+    (restir_expand_bits10(qx) << 2u32) | (restir_expand_bits10(qy) << 1u32) | restir_expand_bits10(qz)
+}
+
+@deterministic
+priv fn restir_light_bounds(lt: RestirLight) -> LightBoundInfo {
+    let p = lt.pos()
+    let kind = lt.kind()
+    let two_sided = (lt.meta() & RESTIR_LMETA_TWO_SIDED) != 0u32
+    let bmin = p
+    let bmax = p
+    let axis = pe_math.vec3(0.0f32, 1.0f32, 0.0f32)
+    let cos_o = -1.0f32
+    let cos_e = -1.0f32
+
+    if kind == RESTIR_LIGHT_SPOT {
+        axis = lt.axis_u().normalize()
+        cos_o = 1.0f32
+        cos_e = restir_f4(lt.axis_u_param)[3u64]
+    } else if kind == RESTIR_LIGHT_RECT {
+        let hu = lt.axis_u()
+        let hv = lt.axis_v()
+        let ext = pe_math.vec3(
+            std.f32.abs(hu.x) + std.f32.abs(hv.x),
+            std.f32.abs(hu.y) + std.f32.abs(hv.y),
+            std.f32.abs(hu.z) + std.f32.abs(hv.z),
+        )
+        bmin = p.sub(ext)
+        bmax = p.add(ext)
+        if !two_sided {
+            let cr = hu.cross(hv)
+            let cl = cr.length()
+            if cl > 1.0e-8f32 {
+                axis = cr.scale(1.0f32 / cl)
+                cos_o = 1.0f32
+                cos_e = 0.0f32
+            }
+        }
+    } else if kind == RESTIR_LIGHT_TUBE {
+        let ha = lt.axis_u()
+        let rad = pe_math.f32_max(restir_f4(lt.axis_u_param)[3u64], 1.0e-3f32)
+        let ext = pe_math.vec3(
+            std.f32.abs(ha.x) + rad,
+            std.f32.abs(ha.y) + rad,
+            std.f32.abs(ha.z) + rad,
+        )
+        bmin = p.sub(ext)
+        bmax = p.add(ext)
+    } else if kind == RESTIR_LIGHT_SPHERE {
+        let rad = pe_math.f32_max(restir_f4(lt.axis_u_param)[3u64], 1.0e-3f32)
+        let ext = pe_math.vec3(rad, rad, rad)
+        bmin = p.sub(ext)
+        bmax = p.add(ext)
+    } else if kind == RESTIR_LIGHT_TRIANGLE {
+        let v1 = p.add(lt.axis_u())
+        let v2 = p.add(lt.axis_v())
+        bmin = pe_math.vec3(
+            pe_math.f32_min(p.x, pe_math.f32_min(v1.x, v2.x)),
+            pe_math.f32_min(p.y, pe_math.f32_min(v1.y, v2.y)),
+            pe_math.f32_min(p.z, pe_math.f32_min(v1.z, v2.z)),
+        )
+        bmax = pe_math.vec3(
+            pe_math.f32_max(p.x, pe_math.f32_max(v1.x, v2.x)),
+            pe_math.f32_max(p.y, pe_math.f32_max(v1.y, v2.y)),
+            pe_math.f32_max(p.z, pe_math.f32_max(v1.z, v2.z)),
+        )
+        if !two_sided {
+            let cr = lt.axis_u().cross(lt.axis_v())
+            let cl = cr.length()
+            if cl > 1.0e-8f32 {
+                axis = cr.scale(1.0f32 / cl)
+                cos_o = 1.0f32
+                cos_e = 0.0f32
+            }
+        }
+    }
+
+    let max_range = pe_math.f32_max(restir_f4(lt.pos_range)[3u64], 1.0e-3f32)
+    LightBoundInfo {
+        bmin_x: bmin.x, bmin_y: bmin.y, bmin_z: bmin.z
+        bmax_x: bmax.x, bmax_y: bmax.y, bmax_z: bmax.z
+        ax_x: axis.x, ax_y: axis.y, ax_z: axis.z
+        cos_o, cos_e
+        flux: pe_math.f32_max(lt.flux(), 0.0f32)
+        max_range
+    }
+}
+
+/// Exact minimal bounding cone union (Conty Estevez & Kulla 2018).
+@deterministic
+priv fn restir_merge_bounds(a: LightBoundInfo, b: LightBoundInfo) -> LightBoundInfo {
+    let bmin_x = pe_math.f32_min(a.bmin_x, b.bmin_x)
+    let bmin_y = pe_math.f32_min(a.bmin_y, b.bmin_y)
+    let bmin_z = pe_math.f32_min(a.bmin_z, b.bmin_z)
+    let bmax_x = pe_math.f32_max(a.bmax_x, b.bmax_x)
+    let bmax_y = pe_math.f32_max(a.bmax_y, b.bmax_y)
+    let bmax_z = pe_math.f32_max(a.bmax_z, b.bmax_z)
+    let flux = a.flux + b.flux
+    let max_range = pe_math.f32_max(a.max_range, b.max_range)
+
+    if a.flux <= 0.0f32 {
+        return LightBoundInfo {
+            bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z
+            ax_x: b.ax_x, ax_y: b.ax_y, ax_z: b.ax_z
+            cos_o: b.cos_o, cos_e: b.cos_e, flux, max_range
+        }
+    }
+    if b.flux <= 0.0f32 {
+        return LightBoundInfo {
+            bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z
+            ax_x: a.ax_x, ax_y: a.ax_y, ax_z: a.ax_z
+            cos_o: a.cos_o, cos_e: a.cos_e, flux, max_range
+        }
+    }
+
+    let cos_e = pe_math.f32_min(a.cos_e, b.cos_e)
+    if a.cos_o <= -0.999f32 || b.cos_o <= -0.999f32 {
+        return LightBoundInfo {
+            bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z
+            ax_x: 0.0f32, ax_y: 1.0f32, ax_z: 0.0f32
+            cos_o: -1.0f32, cos_e: -1.0f32, flux, max_range
+        }
+    }
+
+    let (p_ax, p_co, q_ax, q_co) = if a.cos_o <= b.cos_o {
+        (pe_math.vec3(a.ax_x, a.ax_y, a.ax_z), a.cos_o, pe_math.vec3(b.ax_x, b.ax_y, b.ax_z), b.cos_o)
+    } else {
+        (pe_math.vec3(b.ax_x, b.ax_y, b.ax_z), b.cos_o, pe_math.vec3(a.ax_x, a.ax_y, a.ax_z), a.cos_o)
+    }
+
+    let th_p = std.f32.acos(pe_math.f32_clamp(p_co, -1.0f32, 1.0f32))
+    let th_q = std.f32.acos(pe_math.f32_clamp(q_co, -1.0f32, 1.0f32))
+    let dpq = pe_math.f32_clamp(p_ax.dot(q_ax), -1.0f32, 1.0f32)
+    let th_d = std.f32.acos(dpq)
+
+    if pe_math.f32_min(th_d + th_q, RESTIR_PI) <= th_p {
+        return LightBoundInfo {
+            bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z
+            ax_x: p_ax.x, ax_y: p_ax.y, ax_z: p_ax.z
+            cos_o: p_co, cos_e, flux, max_range
+        }
+    }
+    let th_o = 0.5f32 * (th_p + th_d + th_q)
+    if th_o >= RESTIR_PI - 1.0e-4f32 {
+        return LightBoundInfo {
+            bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z
+            ax_x: 0.0f32, ax_y: 1.0f32, ax_z: 0.0f32
+            cos_o: -1.0f32, cos_e: -1.0f32, flux, max_range
+        }
+    }
+    let th_r = th_o - th_p
+    let merged_ax = if th_d > 1.0e-5f32 {
+        let sin_d = std.f32.sin(th_d)
+        let w0 = std.f32.sin(th_d - th_r) / sin_d
+        let w1 = std.f32.sin(th_r) / sin_d
+        p_ax.scale(w0).add(q_ax.scale(w1)).normalize()
+    } else {
+        p_ax
+    }
+    LightBoundInfo {
+        bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z
+        ax_x: merged_ax.x, ax_y: merged_ax.y, ax_z: merged_ax.z
+        cos_o: std.f32.cos(th_o), cos_e, flux, max_range
+    }
+}
+
+priv fn restir_node_from_bounds(b: LightBoundInfo, child_x: u32, child_y: u32, meta_z: u32) -> RestirLightNode {
+    RestirLightNode {
+        bmin_flux: f32x4(b.bmin_x, b.bmin_y, b.bmin_z, b.flux)
+        bmax_cos_o: f32x4(b.bmax_x, b.bmax_y, b.bmax_z, b.cos_o)
+        axis_cos_e: f32x4(b.ax_x, b.ax_y, b.ax_z, b.cos_e)
+        children_meta: u32x4(child_x, child_y, meta_z, std.f32.to_bits(b.max_range))
+    }
+}
+
+priv fn restir_bounds_from_node(nd: RestirLightNode) -> LightBoundInfo {
+    let f0 = restir_f4(nd.bmin_flux)
+    let f1 = restir_f4(nd.bmax_cos_o)
+    let f2 = restir_f4(nd.axis_cos_e)
+    let cm = restir_u4(nd.children_meta)
+    LightBoundInfo {
+        bmin_x: f0[0u64], bmin_y: f0[1u64], bmin_z: f0[2u64]
+        bmax_x: f1[0u64], bmax_y: f1[1u64], bmax_z: f1[2u64]
+        ax_x: f2[0u64], ax_y: f2[1u64], ax_z: f2[2u64]
+        cos_o: f1[3u64], cos_e: f2[3u64], flux: f0[3u64], max_range: std.f32.from_bits(cm[3u64])
+    }
+}
+
+/// Finds the optimal split index inside Morton-sorted range `[lo, hi)` using the highest differing
+/// Morton bit (Karras LBVH spatial partition), falling back to a power-balanced midpoint when
+/// Morton codes coincide.
+@deterministic
+priv fn restir_find_split(mortons: [u32], prefix_flux: [f32], lo: u64, hi: u64) -> u64 {
+    let first_m = mortons[lo]
+    let last_m = mortons[hi - 1u64]
+    if first_m != last_m {
+        let diff = first_m ^ last_m
+        // Highest differing bit mask via binary search on the sorted Morton codes
+        let bit = 31u32
+        while bit > 0u32 && ((diff >> bit) & 1u32) == 0u32 {
+            bit -= 1u32
+        }
+        let mask = 1u32 << bit
+        let l = lo
+        let r = hi - 1u64
+        while l + 1u64 < r {
+            let m = (l + r) >> 1u64
+            if (mortons[m] & mask) == (first_m & mask) { l = m } else { r = m }
+        }
+        let split = l + 1u64
+        if split > lo && split < hi {
+            return split
+        }
+    }
+    // Power-balanced midpoint split
+    let lo_f = if lo == 0u64 { 0.0f32 } else { prefix_flux[lo - 1u64] }
+    let hi_f = prefix_flux[hi - 1u64]
+    let half_f = lo_f + 0.5f32 * (hi_f - lo_f)
+    if hi_f > lo_f + 1.0e-8f32 {
+        let l = lo
+        let r = hi - 1u64
+        while l < r {
+            let m = (l + r) >> 1u64
+            if prefix_flux[m] < half_f { l = m + 1u64 } else { r = m }
+        }
+        let sp = if l <= lo { lo + 1u64 } else if l >= hi { hi - 1u64 } else { l }
+        return sp
+    }
+    lo + ((hi - lo) >> 1u64)
+}
+
+/// Recursively builds one BLAS subtree for sorted lights `[lo, hi)` into `out_nodes` (local indices).
+@deterministic
+priv fn restir_build_blas_rec(
+    bounds: [LightBoundInfo],
+    mortons: [u32],
+    prefix_flux: [f32],
+    lo: u64,
+    hi: u64,
+    mut out_nodes: Vec<RestirLightNode>,
+) -> (u32, LightBoundInfo) {
+    let count = hi - lo
+    let my_idx = out_nodes.len().to_u32()
+    if count <= RESTIR_LEAF_MAX_LIGHTS.to_u64() {
+        let acc = bounds[lo]
+        for i in (lo + 1u64)..hi {
+            acc = restir_merge_bounds(acc, bounds[i])
+        }
+        out_nodes.push(restir_node_from_bounds(acc, lo.to_u32(), count.to_u32(), 1u32 | (count.to_u32() << 8u32)))
+        return (my_idx, acc)
+    }
+
+    // Reserve placeholder for internal node so parent precedes children in preorder (L2 cache-friendly).
+    out_nodes.push(restir_node_from_bounds(bounds[lo], 0u32, 0u32, 0u32))
+    let mid = restir_find_split(mortons, prefix_flux, lo, hi)
+    let (left_i, lb) = restir_build_blas_rec(bounds, mortons, prefix_flux, lo, mid, mut out_nodes)
+    let (right_i, rb) = restir_build_blas_rec(bounds, mortons, prefix_flux, mid, hi, mut out_nodes)
+    let merged = restir_merge_bounds(lb, rb)
+    let sub_leaves = ((restir_u4(out_nodes[left_i.to_u64()].children_meta)[2u64] >> 8u32) + (restir_u4(out_nodes[right_i.to_u64()].children_meta)[2u64] >> 8u32))
+    out_nodes[my_idx.to_u64()] = restir_node_from_bounds(merged, left_i, right_i, sub_leaves << 8u32)
+    (my_idx, merged)
+}
+
+/// Recursively builds the TLAS binary hierarchy over `blas_roots[lo..hi]` into `nodes`.
+/// Top-down Morton-aligned partition of `[lo, hi)` into `<= 256` spatially coherent BLAS ranges
+/// so NO BLAS cluster or TLAS node ever straddles an octant boundary.
+@deterministic
+priv fn restir_partition_blas_ranges(
+    mortons: [u32],
+    prefix_flux: [f32],
+    lo: u64,
+    hi: u64,
+    depth: u32,
+    max_depth: u32,
+    min_blas: u64,
+    mut blas_lo: Vec<u64>,
+    mut blas_hi: Vec<u64>,
+) {
+    if depth >= max_depth || (hi - lo) <= min_blas {
+        blas_lo.push(lo)
+        blas_hi.push(hi)
+        return
+    }
+    let mid = restir_find_split(mortons, prefix_flux, lo, hi)
+    restir_partition_blas_ranges(mortons, prefix_flux, lo, mid, depth + 1u32, max_depth, min_blas, mut blas_lo, mut blas_hi)
+    restir_partition_blas_ranges(mortons, prefix_flux, mid, hi, depth + 1u32, max_depth, min_blas, mut blas_lo, mut blas_hi)
+}
+
+/// Recursively builds the TLAS binary hierarchy over Morton-aligned `blas_roots[lo..hi]` into `nodes`.
+@deterministic
+priv fn restir_build_tlas_rec(
+    blas_roots: [u32],
+    blas_bounds: [LightBoundInfo],
+    blas_mortons: [u32],
+    blas_pflux: [f32],
+    lo: u64,
+    hi: u64,
+    mut nodes: Vec<RestirLightNode>,
+) -> (u32, LightBoundInfo) {
+    if hi - lo == 1u64 {
+        return (blas_roots[lo], blas_bounds[lo])
+    }
+    let my_idx = nodes.len().to_u32()
+    nodes.push(restir_node_from_bounds(blas_bounds[lo], 0u32, 0u32, 0u32))
+    let mid = restir_find_split(blas_mortons, blas_pflux, lo, hi)
+    let (li, lb) = restir_build_tlas_rec(blas_roots, blas_bounds, blas_mortons, blas_pflux, lo, mid, mut nodes)
+    let (ri, rb) = restir_build_tlas_rec(blas_roots, blas_bounds, blas_mortons, blas_pflux, mid, hi, mut nodes)
+    let merged = restir_merge_bounds(lb, rb)
+    nodes[my_idx.to_u64()] = restir_node_from_bounds(merged, li, ri, 2u32)
+    (my_idx, merged)
+}
+
+/// 2-Level Spatial/Power Light BVH + Power-Importance Alias Table (supports up to 65,536 lights).
+pub struct RestirLightBvh {
+    /// Morton-reordered lights (contiguous per BLAS leaf for GPU L2 locality).
+    pub lights: Vec<RestirLight>
+    /// Mapping `sorted_index -> original_input_index`.
+    pub sorted_to_orig: Vec<u32>
+    /// Flat 2-level hierarchy: TLAS internal nodes at `[0 .. tlas_nodes)`, followed by BLAS subtrees.
+    pub nodes: Vec<RestirLightNode>
+    /// O(N) Vose power-importance alias table over `lights`.
+    pub alias_table: Vec<RestirAliasEntry>
+    /// Total luminance-weighted emitted flux across all lights.
+    pub total_flux: f32
+    /// Number of BLAS clusters constructed in level 1.
+    pub blas_count: u32
+    /// Number of TLAS internal nodes in level 2 (root = index 0).
+    pub tlas_internal_count: u32
+}
+
+pub fn RestirLightBvh.empty() -> RestirLightBvh {
+    RestirLightBvh {
+        lights: []
+        sorted_to_orig: []
+        nodes: []
+        alias_table: []
+        total_flux: 0.0f32
+        blas_count: 0u32
+        tlas_internal_count: 0u32
+    }
+}
+
+/// Deterministic 3-pass 10-bit LSD radix sort of 30-bit Morton keys (`O(N)`, 100% stable).
+@deterministic
+priv fn restir_radix_sort_morton(mut entries: Vec<MortonEntry>) {
+    let n = entries.len()
+    if n <= 1u64 { return }
+    let scratch = Vec.filled<MortonEntry>(n, MortonEntry { morton: 0u32, orig_idx: 0u32 })
+    let counts = Vec.filled<u32>(1024u64, 0u32)
+
+    for pass in 0u32..3u32 {
+        let shift = pass * 10u32
+        for c in 0u64..1024u64 { counts[c] = 0u32 }
+        for i in 0u64..n {
+            let bucket = ((entries[i].morton >> shift) & 1023u32).to_u64()
+            counts[bucket] += 1u32
+        }
+        let acc = 0u32
+        for c in 0u64..1024u64 {
+            let v = counts[c]
+            counts[c] = acc
+            acc += v
+        }
+        for i in 0u64..n {
+            let e = entries[i]
+            let bucket = ((e.morton >> shift) & 1023u32).to_u64()
+            let dst = counts[bucket].to_u64()
+            counts[bucket] += 1u32
+            scratch[dst] = e
+        }
+        for i in 0u64..n { entries[i] = scratch[i] }
+    }
+}
+
+/// Builds a deterministic O(N) Vose alias table over `lights` weighted by emitted flux.
+@deterministic
+pub fn restir_build_alias_table(lights: [RestirLight]) -> (Vec<RestirAliasEntry>, f32) {
+    let n = lights.len()
+    if n == 0u64 { return (Vec.new<RestirAliasEntry>(), 0.0f32) }
+    let total_f64 = 0.0f64
+    for i in 0u64..n {
+        total_f64 += pe_math.f32_max(lights[i].flux(), 0.0f32).to_f64()
+    }
+    let out = Vec.filled<RestirAliasEntry>(n, RestirAliasEntry { prob: 1.0f32, alt_id: 0u32 })
+    if total_f64 <= 1.0e-12 {
+        for i in 0u64..n { out[i] = RestirAliasEntry { prob: 1.0f32, alt_id: i.to_u32() } }
+        return (move out, 0.0f32)
+    }
+
+    let scaled = Vec.with_capacity<f64>(n)
+    let small = Vec.with_capacity<u32>(n)
+    let large = Vec.with_capacity<u32>(n)
+    let nf = n.to_f64()
+    for i in 0u64..n {
+        let p = pe_math.f32_max(lights[i].flux(), 0.0f32).to_f64() * nf / total_f64
+        scaled.push(p)
+        if p < 1.0 { small.push(i.to_u32()) } else { large.push(i.to_u32()) }
+    }
+
+    // Use stack pop from back (O(1) per op — zero Vec.remove(0)!)
+    while !small.is_empty() && !large.is_empty() {
+        let s = small.pop() catch { _ => 0u32 }
+        let l = large.pop() catch { _ => 0u32 }
+        out[s.to_u64()] = RestirAliasEntry { prob: pe_math.f32_clamp(scaled[s.to_u64()].to_f32(), 0.0f32, 1.0f32), alt_id: l }
+        let rem = (scaled[l.to_u64()] + scaled[s.to_u64()]) - 1.0
+        scaled[l.to_u64()] = rem
+        if rem < 1.0 { small.push(l) } else { large.push(l) }
+    }
+    while !large.is_empty() {
+        let l = large.pop() catch { _ => 0u32 }
+        out[l.to_u64()] = RestirAliasEntry { prob: 1.0f32, alt_id: l }
+    }
+    while !small.is_empty() {
+        let s = small.pop() catch { _ => 0u32 }
+        out[s.to_u64()] = RestirAliasEntry { prob: 1.0f32, alt_id: s }
+    }
+    (move out, total_f64.to_f32())
+}
+
+/// Builds the 2-level Spatial/Power Light BVH (`TLAS + SimPool-parallel BLAS clusters`) with
+/// guaranteed bit-exact `1T == 2T == 4T == 8T` output for up to 65,536 dynamic lights.
+pub fn RestirLightBvh.build(input_lights: [RestirLight]) -> RestirLightBvh {
+    let raw_n = input_lights.len()
+    if raw_n == 0u64 { return RestirLightBvh.empty() }
+    let n = std.num.min<u64>(raw_n, RESTIR_MAX_LIGHTS.to_u64())
+
+    // 1. Global scene centroid AABB for 30-bit Morton quantization
+    let p0 = input_lights[0u64].pos()
+    let gmin_x = p0.x; let gmin_y = p0.y; let gmin_z = p0.z
+    let gmax_x = p0.x; let gmax_y = p0.y; let gmax_z = p0.z
+    for i in 1u64..n {
+        let p = input_lights[i].pos()
+        if p.x < gmin_x { gmin_x = p.x } else if p.x > gmax_x { gmax_x = p.x }
+        if p.y < gmin_y { gmin_y = p.y } else if p.y > gmax_y { gmax_y = p.y }
+        if p.z < gmin_z { gmin_z = p.z } else if p.z > gmax_z { gmax_z = p.z }
+    }
+    // Isotropic cube scaling guarantees Morton splits always cut the longest world-space axis,
+    // producing compact cubic bounding boxes across non-cubic arenas!
+    let span_max = pe_math.f32_max(
+        pe_math.f32_max(gmax_x - gmin_x, gmax_y - gmin_y),
+        pe_math.f32_max(gmax_z - gmin_z, 1.0e-4f32),
+    )
+    let inv_span = 1.0f32 / span_max
+
+    let entries = Vec.with_capacity<MortonEntry>(n)
+    for i in 0u64..n {
+        let p = input_lights[i].pos()
+        let code = restir_morton3d((p.x - gmin_x) * inv_span, (p.y - gmin_y) * inv_span, (p.z - gmin_z) * inv_span)
+        entries.push(MortonEntry { morton: code, orig_idx: i.to_u32() })
+    }
+
+    // 2. O(N) 3-pass 10-bit LSD radix sort -> spatially coherent light order
+    restir_radix_sort_morton(mut entries)
+
+    let sorted_lights = Vec.with_capacity<RestirLight>(n)
+    let sorted_to_orig = Vec.with_capacity<u32>(n)
+    let mortons = Vec.with_capacity<u32>(n)
+    let bounds = Vec.with_capacity<LightBoundInfo>(n)
+    let prefix_flux = Vec.with_capacity<f32>(n)
+    let acc_flux = 0.0f32
+    for i in 0u64..n {
+        let e = entries[i]
+        let lt = input_lights[e.orig_idx.to_u64()]
+        let b = restir_light_bounds(lt)
+        acc_flux += b.flux
+        sorted_lights.push(lt)
+        sorted_to_orig.push(e.orig_idx)
+        mortons.push(e.morton)
+        bounds.push(b)
+        prefix_flux.push(acc_flux)
+    }
+
+    // 3. Partition into Morton-aligned BLAS clusters (`<= 256` clusters, zero octant straddling!)
+    let bounds_v = bounds.view_of()
+    let mortons_v = mortons.view_of()
+    let pflux_v = prefix_flux.view_of()
+
+    let blas_lo = Vec.with_capacity<u64>(256u64)
+    let blas_hi = Vec.with_capacity<u64>(256u64)
+    if n <= 64u64 {
+        blas_lo.push(0u64)
+        blas_hi.push(n)
+    } else {
+        let min_blas = std.num.max<u64>(64u64, (n + 255u64) / 256u64)
+        restir_partition_blas_ranges(mortons_v, pflux_v, 0u64, n, 0u32, 8u32, min_blas, mut blas_lo, mut blas_hi)
+    }
+    let blas_count_u64 = blas_lo.len()
+    let blas_lo_v = blas_lo.view_of()
+    let blas_hi_v = blas_hi.view_of()
+
+    let blas_nodes_slots = Vec.with_capacity<Vec<RestirLightNode>>(blas_count_u64)
+    for _ in 0u64..blas_count_u64 { blas_nodes_slots.push(Vec.new<RestirLightNode>()) }
+
+    if blas_count_u64 >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<Vec<RestirLightNode>>(
+            mut blas_nodes_slots.items.slice_mut(0u64, blas_count_u64),
+            1u64,
+            |bi: u64, mut slot: [Vec<RestirLightNode>]| {
+                let lo = blas_lo_v[bi]
+                let hi = blas_hi_v[bi]
+                if hi > lo {
+                    let local = Vec.with_capacity<RestirLightNode>((hi - lo) * 2u64)
+                    let _ = restir_build_blas_rec(bounds_v, mortons_v, pflux_v, lo, hi, mut local)
+                    slot[0u64] = move local
+                }
+            },
+        )
+    } else {
+        for bi in 0u64..blas_count_u64 {
+            let lo = blas_lo_v[bi]
+            let hi = blas_hi_v[bi]
+            if hi > lo {
+                let local = Vec.with_capacity<RestirLightNode>((hi - lo) * 2u64)
+                let _ = restir_build_blas_rec(bounds_v, mortons_v, pflux_v, lo, hi, mut local)
+                blas_nodes_slots[bi] = move local
+            }
+        }
+    }
+
+    // 4. Assemble flat 2-level node array: TLAS internal nodes at [0..tlas_internal), then BLASes.
+    let active_blas = Vec.with_capacity<u64>(blas_count_u64)
+    let total_blas_nodes = 0u64
+    for bi in 0u64..blas_count_u64 {
+        if !blas_nodes_slots[bi].is_empty() {
+            active_blas.push(bi)
+            total_blas_nodes += blas_nodes_slots[bi].len()
+        }
+    }
+    let ab = active_blas.len()
+    let tlas_internal = if ab > 1u64 { ab - 1u64 } else { 0u64 }
+    let all_nodes = Vec.with_capacity<RestirLightNode>(tlas_internal + total_blas_nodes)
+
+    // Pre-compute deterministic BLAS root offsets after TLAS internal nodes.
+    let blas_roots = Vec.with_capacity<u32>(ab)
+    let blas_bounds = Vec.with_capacity<LightBoundInfo>(ab)
+    let blas_mortons = Vec.with_capacity<u32>(ab)
+    let blas_pflux = Vec.with_capacity<f32>(ab)
+    let blas_f_acc = 0.0f32
+    let cursor = tlas_internal.to_u32()
+    for ai in 0u64..ab {
+        let bi = active_blas[ai]
+        let bb = restir_bounds_from_node(blas_nodes_slots[bi][0u64])
+        blas_f_acc += bb.flux
+        blas_roots.push(cursor)
+        blas_bounds.push(bb)
+        blas_mortons.push(mortons_v[blas_lo_v[bi]])
+        blas_pflux.push(blas_f_acc)
+        cursor += blas_nodes_slots[bi].len().to_u32()
+    }
+
+    // Build TLAS internal nodes `[0 .. tlas_internal)` (root = 0) using exact Morton splits
+    if ab > 1u64 {
+        let _ = restir_build_tlas_rec(blas_roots.view_of(), blas_bounds.view_of(), blas_mortons.view_of(), blas_pflux.view_of(), 0u64, ab, mut all_nodes)
+    }
+
+    // Append all BLAS subtrees, relocating internal child indices by each BLAS's base offset.
+    for ai in 0u64..ab {
+        let bi = active_blas[ai]
+        let base_off = blas_roots[ai]
+        let local_nodes: view Vec<RestirLightNode> = blas_nodes_slots[bi]
+        for ni in 0u64..local_nodes.len() {
+            let nd = local_nodes[ni]
+            let cm = restir_u4(nd.children_meta)
+            let is_leaf = (cm[2u64] & 1u32) != 0u32
+            if is_leaf {
+                all_nodes.push(nd)
+            } else {
+                let lx = cm[0u64] + base_off
+                let ry = cm[1u64] + base_off
+                all_nodes.push(RestirLightNode {
+                    bmin_flux: nd.bmin_flux
+                    bmax_cos_o: nd.bmax_cos_o
+                    axis_cos_e: nd.axis_cos_e
+                    children_meta: u32x4(lx, ry, cm[2u64], cm[3u64])
+                })
+            }
+        }
+    }
+
+    let (alias_table, total_flux) = restir_build_alias_table(sorted_lights.view_of())
+
+    RestirLightBvh {
+        lights: move sorted_lights
+        sorted_to_orig: move sorted_to_orig
+        nodes: move all_nodes
+        alias_table: move alias_table
+        total_flux
+        blas_count: ab.to_u32()
+        tlas_internal_count: tlas_internal.to_u32()
+    }
+}
+
+/// Computes a deterministic 64-bit FNV-1a digest over the BVH nodes and sorted light buffers
+/// (used to verify bit-exact `1T == 2T == 4T == 8T` construction).
+pub fn RestirLightBvh.digest_u64(bvh: view RestirLightBvh) -> u64 {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    let node_bytes = std.pod.slice_to_bytes<RestirLightNode>(bvh.nodes.view_of())
+    for b in node_bytes.view_of() {
+        h = (h ^ b.to_u64()).wrapping_mul(0x100_0000_01b3u64)
+    }
+    let light_bytes = std.pod.slice_to_bytes<RestirLight>(bvh.lights.view_of())
+    for b in light_bytes.view_of() {
+        h = (h ^ b.to_u64()).wrapping_mul(0x100_0000_01b3u64)
+    }
+    h
+}
+
+/// O(1) power-importance sampling via Vose alias table. Returns `(light_id, pmf)`.
+@inline @deterministic
+pub fn RestirLightBvh.sample_alias(bvh: view RestirLightBvh, u1: f32, u2: f32) -> (u32, f32) {
+    let n = bvh.alias_table.len()
+    if n == 0u64 { return (RESTIR_INVALID_LIGHT, 0.0f32) }
+    let idx = std.num.min<u64>((pe_math.f32_clamp(u1, 0.0f32, 0.9999999f32) * n.to_f32()).to_u64(), n - 1u64)
+    let entry = bvh.alias_table[idx]
+    let picked = if u2 < entry.prob { idx.to_u32() } else { entry.alt_id }
+    let pmf = if bvh.total_flux > 0.0f32 {
+        pe_math.f32_max(bvh.lights[picked.to_u64()].flux(), 0.0f32) / bvh.total_flux
+    } else {
+        1.0f32 / n.to_f32()
+    }
+    (picked, pmf)
+}
+
+// ---------------------------------------------------------------------------
+// 1:1 `@deterministic` CPU Reference Oracle (`RestirDiCpu`)
+// ---------------------------------------------------------------------------
+
+/// Configuration for the ReSTIR DI / GRIS pipeline (48 B < 104 B).
+@derive(Copy, Eq, Show)
+pub struct RestirDiConfig {
+    pub m_init: u32 = 16u32
+    pub m_max_temporal: u32 = 20u32
+    pub spatial_neighbors: u32 = 4u32
+    pub spatial_radius_px: f32 = 16.0f32
+    pub normal_dot_min: f32 = 0.90f32
+    pub depth_rel_max: f32 = 0.10f32
+    pub jacobian_max: f32 = 10.0f32
+    pub phase_g: f32 = 0.35f32
+    pub sigma_t: f32 = 0.025f32
+    pub froxel_near_m: f32 = 0.5f32
+    pub froxel_far_m: f32 = 64.0f32
+    pub unbiased_vis_mis: bool = true
+    pub use_shadow_rays: bool = true
+}
+
+pub fn RestirDiConfig.default() -> RestirDiConfig { RestirDiConfig {} }
+
+/// Telemetry & ray-budget accounting from one ReSTIR DI frame (48 B < 104 B).
+@derive(Copy, Eq, Show)
+pub struct RestirFrameStats {
+    pub active_pixels: u64 = 0u64
+    pub initial_shadow_rays: u64 = 0u64
+    pub spatial_shadow_rays: u64 = 0u64
+    pub shade_shadow_rays: u64 = 0u64
+    pub total_candidates: u64 = 0u64
+    pub valid_reservoirs: u64 = 0u64
+}
+
+pub fn RestirFrameStats.total_shadow_rays(s: RestirFrameStats) -> u64 {
+    s.initial_shadow_rays + s.spatial_shadow_rays + s.shade_shadow_rays
+}
+
+pub fn RestirFrameStats.avg_rays_per_pixel(s: RestirFrameStats) -> f64 {
+    if s.active_pixels == 0u64 { return 0.0 }
+    s.total_shadow_rays().to_f64() / s.active_pixels.to_f64()
+}
+
+/// Evaluated light point sample (88 B < 104 B).
+@derive(Copy)
+pub struct RestirLightPointEval {
+    pub pos: pe_math.Vec3
+    pub l_norm: pe_math.Vec3
+    pub wi: pe_math.Vec3
+    pub dist_val: f32
+    pub area: f32
+    pub radiance_g: pe_math.Vec3
+    pub cos_l: f32
+    pub valid: bool
+}
+
+/// Exact GGX microfacet specular + energy-conserving Lambert diffuse BRDF (1:1 with `restir_di.wgsl`).
+@deterministic
+pub fn restir_eval_brdf_cpu(
+    n_dir: pe_math.Vec3,
+    v_dir: pe_math.Vec3,
+    l_dir: pe_math.Vec3,
+    albedo: pe_math.Vec3,
+    rough_in: f32,
+    metallic: f32,
+) -> pe_math.Vec3 {
+    let ndl = pe_math.f32_max(n_dir.dot(l_dir), 0.0f32)
+    if ndl <= 0.0f32 { return pe_math.Vec3.zero() }
+    let ndv = pe_math.f32_max(n_dir.dot(v_dir), 1.0e-4f32)
+    let h_raw = v_dir.add(l_dir)
+    let h_len = h_raw.length()
+    let h_dir = if h_len > 1.0e-6f32 { h_raw.scale(1.0f32 / h_len) } else { n_dir }
+    let ndh = pe_math.f32_max(n_dir.dot(h_dir), 0.0f32)
+    let vdh = pe_math.f32_max(v_dir.dot(h_dir), 0.0f32)
+
+    let rough = pe_math.f32_clamp(rough_in, 0.04f32, 1.0f32)
+    let alpha = rough * rough
+    let a2 = alpha * alpha
+    let denom_d = ndh * ndh * (a2 - 1.0f32) + 1.0f32
+    let ndf = a2 / pe_math.f32_max(RESTIR_PI * denom_d * denom_d, 1.0e-7f32)
+
+    let gv = ndl * std.f32.sqrt(ndv * ndv * (1.0f32 - a2) + a2)
+    let gl = ndv * std.f32.sqrt(ndl * ndl * (1.0f32 - a2) + a2)
+    let vis = 0.5f32 / pe_math.f32_max(gv + gl, 1.0e-6f32)
+
+    let m = pe_math.f32_clamp(metallic, 0.0f32, 1.0f32)
+    let f0 = pe_math.vec3(
+        0.04f32 + (albedo.x - 0.04f32) * m,
+        0.04f32 + (albedo.y - 0.04f32) * m,
+        0.04f32 + (albedo.z - 0.04f32) * m,
+    )
+    let one_m = pe_math.f32_clamp(1.0f32 - vdh, 0.0f32, 1.0f32)
+    let om2 = one_m * one_m
+    let p5 = om2 * om2 * one_m
+    let fresnel = pe_math.vec3(
+        f0.x + (1.0f32 - f0.x) * p5,
+        f0.y + (1.0f32 - f0.y) * p5,
+        f0.z + (1.0f32 - f0.z) * p5,
+    )
+    let f_spec = fresnel.scale(ndf * vis)
+    let diff_scale = (1.0f32 - m) * RESTIR_INV_PI
+    let f_diff = pe_math.vec3(
+        (1.0f32 - fresnel.x) * diff_scale * albedo.x,
+        (1.0f32 - fresnel.y) * diff_scale * albedo.y,
+        (1.0f32 - fresnel.z) * diff_scale * albedo.z,
+    )
+    f_diff.add(f_spec)
+}
+
+/// Evaluates canonical sample `(u, v)` on any of the 6 `RestirLight` shapes (1:1 with WGSL).
+@deterministic
+pub fn restir_sample_light_point_cpu(
+    lt: RestirLight,
+    u: f32,
+    v: f32,
+    recv_pos: pe_math.Vec3,
+    recv_norm: pe_math.Vec3,
+    is_vol: bool,
+) -> RestirLightPointEval {
+    let invalid = RestirLightPointEval {
+        pos: pe_math.Vec3.zero(), l_norm: pe_math.Vec3.unit_y(), wi: pe_math.Vec3.unit_y()
+        dist_val: 0.0f32, area: 1.0f32, radiance_g: pe_math.Vec3.zero(), cos_l: 0.0f32, valid: false
+    }
+    let meta = lt.meta()
+    let kind = meta & 15u32
+    let two_sided = (meta & RESTIR_LMETA_TWO_SIDED) != 0u32
+    let pr = restir_f4(lt.pos_range)
+    let au = restir_f4(lt.axis_u_param)
+    let av = restir_f4(lt.axis_v_meta)
+    let range_m = pe_math.f32_max(pr[3u64], 1.0e-3f32)
+
+    let l_pos = lt.pos()
+    let l_norm = pe_math.Vec3.unit_y()
+    let area_val = 1.0f32
+
+    if kind == RESTIR_LIGHT_RECT {
+        let su = u * 2.0f32 - 1.0f32
+        let sv = v * 2.0f32 - 1.0f32
+        let hu = lt.axis_u()
+        let hv = lt.axis_v()
+        l_pos = l_pos.add(hu.scale(su)).add(hv.scale(sv))
+        let cr = hu.cross(hv)
+        let cr_len = cr.length()
+        area_val = pe_math.f32_max(4.0f32 * cr_len, 1.0e-6f32)
+        l_norm = if cr_len > 1.0e-8f32 { cr.scale(1.0f32 / cr_len) } else { pe_math.vec3(0.0f32, -1.0f32, 0.0f32) }
+    } else if kind == RESTIR_LIGHT_TUBE {
+        let half_ax = lt.axis_u()
+        let rad = pe_math.f32_max(au[3u64], 1.0e-3f32)
+        let half_len = half_ax.length()
+        let ax_dir = if half_len > 1.0e-6f32 { half_ax.scale(1.0f32 / half_len) } else { pe_math.Vec3.unit_x() }
+        let ref_u = lt.axis_v()
+        let ref_v = ax_dir.cross(ref_u)
+        let (sp, cp) = std.f32.sin_cos(v * RESTIR_TAU)
+        let radial = ref_u.scale(cp).add(ref_v.scale(sp))
+        let along = u * 2.0f32 - 1.0f32
+        l_pos = l_pos.add(half_ax.scale(along)).add(radial.scale(rad))
+        l_norm = radial.normalize()
+        area_val = pe_math.f32_max(RESTIR_TAU * rad * 2.0f32 * half_len, 1.0e-6f32)
+    } else if kind == RESTIR_LIGHT_SPHERE {
+        let rad = pe_math.f32_max(au[3u64], 1.0e-3f32)
+        let sz = 1.0f32 - 2.0f32 * u
+        let r_xy = std.f32.sqrt(pe_math.f32_max(0.0f32, 1.0f32 - sz * sz))
+        let (sp, cp) = std.f32.sin_cos(v * RESTIR_TAU)
+        l_norm = pe_math.vec3(r_xy * cp, r_xy * sp, sz)
+        l_pos = l_pos.add(l_norm.scale(rad))
+        area_val = pe_math.f32_max(4.0f32 * RESTIR_PI * rad * rad, 1.0e-6f32)
+    } else if kind == RESTIR_LIGHT_TRIANGLE {
+        let b1 = u
+        let b2 = v
+        if b1 + b2 > 1.0f32 {
+            b1 = 1.0f32 - b1
+            b2 = 1.0f32 - b2
+        }
+        let e1 = lt.axis_u()
+        let e2 = lt.axis_v()
+        l_pos = l_pos.add(e1.scale(b1)).add(e2.scale(b2))
+        let cr = e1.cross(e2)
+        let cr_len = cr.length()
+        area_val = pe_math.f32_max(0.5f32 * cr_len, 1.0e-6f32)
+        l_norm = if cr_len > 1.0e-8f32 { cr.scale(1.0f32 / cr_len) } else { pe_math.vec3(0.0f32, -1.0f32, 0.0f32) }
+    }
+
+    let delta = l_pos.sub(recv_pos)
+    let d2 = delta.dot(delta)
+    if d2 >= range_m * range_m || d2 <= 1.0e-8f32 { return invalid }
+    let dist_val = std.f32.sqrt(d2)
+    let wi = delta.scale(1.0f32 / dist_val)
+    let ndl = if is_vol { 1.0f32 } else { pe_math.f32_max(recv_norm.dot(wi), 0.0f32) }
+    if !is_vol && ndl <= 0.0f32 { return invalid }
+
+    let ratio2 = d2 / (range_m * range_m)
+    let win_t = pe_math.f32_clamp(1.0f32 - ratio2, 0.0f32, 1.0f32)
+    // Volumetric froxels integrate over a finite cell volume (~0.5 m radius), avoiding 1/0 poles.
+    let min_d2 = if is_vol { 0.25f32 } else { 1.0e-4f32 }
+    let atten = (win_t * win_t) / pe_math.f32_max(d2, min_d2)
+
+    let emit_factor = 1.0f32
+    let cos_l = 1.0f32
+    if kind == RESTIR_LIGHT_SPOT {
+        let spot_dir = lt.axis_u()
+        let cos_outer = au[3u64]
+        let cos_inner = av[0u64]
+        let cd = wi.scale(-1.0f32).dot(spot_dir)
+        let cone_t = pe_math.f32_clamp((cd - cos_outer) / pe_math.f32_max(cos_inner - cos_outer, 1.0e-4f32), 0.0f32, 1.0f32)
+        emit_factor = cone_t * cone_t
+        cos_l = pe_math.f32_max(cd, 0.0f32)
+    } else if kind >= RESTIR_LIGHT_RECT {
+        let raw_cos = l_norm.dot(wi.scale(-1.0f32))
+        cos_l = if two_sided { std.f32.abs(raw_cos) } else { pe_math.f32_max(raw_cos, 0.0f32) }
+        emit_factor = cos_l
+    }
+
+    if emit_factor <= 0.0f32 { return invalid }
+    let rad_g = lt.color().scale(atten * ndl * emit_factor)
+    RestirLightPointEval { pos: l_pos, l_norm, wi, dist_val, area: area_val, radiance_g: rad_g, cos_l, valid: true }
+}
+
+/// Solid-angle shift Jacobian determinant `|J_{src -> dst}|` for area-light reuse (1:1 with WGSL).
+@deterministic
+pub fn restir_area_jacobian_cpu(
+    src_pos: pe_math.Vec3,
+    dst_pos: pe_math.Vec3,
+    light_pos: pe_math.Vec3,
+    light_norm: pe_math.Vec3,
+    is_area: bool,
+    two_sided: bool,
+) -> f32 {
+    let vs = src_pos.sub(light_pos)
+    let vd = dst_pos.sub(light_pos)
+    let ds2 = pe_math.f32_max(vs.dot(vs), 1.0e-6f32)
+    let dd2 = pe_math.f32_max(vd.dot(vd), 1.0e-6f32)
+    if !is_area { return ds2 / dd2 }
+    let cs_raw = light_norm.dot(vs.scale(1.0f32 / std.f32.sqrt(ds2)))
+    let cd_raw = light_norm.dot(vd.scale(1.0f32 / std.f32.sqrt(dd2)))
+    let cs = if two_sided { std.f32.abs(cs_raw) } else { pe_math.f32_max(cs_raw, 0.0f32) }
+    let cd = if two_sided { std.f32.abs(cd_raw) } else { pe_math.f32_max(cd_raw, 0.0f32) }
+    if cs <= 1.0e-6f32 || cd <= 1.0e-6f32 { return 0.0f32 }
+    (cd * ds2) / (cs * dd2)
+}
+
+@inline @deterministic
+pub fn restir_hg_phase_cpu(cos_theta: f32, g: f32) -> f32 {
+    let g2 = g * g
+    let denom = pe_math.f32_max(1.0f32 + g2 - 2.0f32 * g * cos_theta, 1.0e-4f32)
+    ((1.0f32 - g2) * RESTIR_INV_FOUR_PI) / (denom * std.f32.sqrt(denom))
+}
+
+@deterministic
+pub fn restir_eval_surface_radiance_cpu(
+    lights: [RestirLight],
+    eye: pe_math.Vec3,
+    surf: RestirSurface,
+    light_id: u32,
+    sample_uv_packed: u32,
+) -> (pe_math.Vec3, f32) {
+    let sp = restir_f4(surf.pos_depth)
+    if light_id.to_u64() >= lights.len() || sp[3u64] <= 0.0f32 {
+        return (pe_math.Vec3.zero(), 0.0f32)
+    }
+    let sn = restir_f4(surf.norm_rough)
+    let sa = restir_f4(surf.albedo_metal)
+    let lt = lights[light_id.to_u64()]
+    let (u, v) = restir_unpack_uv(sample_uv_packed)
+    let p = pe_math.vec3(sp[0u64], sp[1u64], sp[2u64])
+    let n = pe_math.vec3(sn[0u64], sn[1u64], sn[2u64])
+    let ev = restir_sample_light_point_cpu(lt, u, v, p, n, false)
+    if !ev.valid { return (pe_math.Vec3.zero(), 0.0f32) }
+    let v_raw = eye.sub(p)
+    let v_len = v_raw.length()
+    let v_dir = if v_len > 1.0e-6f32 { v_raw.scale(1.0f32 / v_len) } else { n }
+    let alb = pe_math.vec3(sa[0u64], sa[1u64], sa[2u64])
+    let brdf = restir_eval_brdf_cpu(n, v_dir, ev.wi, alb, sn[3u64], sa[3u64])
+    let contrib = pe_math.vec3(brdf.x * ev.radiance_g.x, brdf.y * ev.radiance_g.y, brdf.z * ev.radiance_g.z)
+    (contrib, restir_luma(contrib))
+}
+
+@deterministic
+pub fn restir_eval_volumetric_radiance_cpu(
+    lights: [RestirLight],
+    vol_pos: pe_math.Vec3,
+    ray_dir: pe_math.Vec3,
+    phase_g: f32,
+    sigma_t: f32,
+    light_id: u32,
+    sample_uv_packed: u32,
+) -> (pe_math.Vec3, f32) {
+    if light_id.to_u64() >= lights.len() { return (pe_math.Vec3.zero(), 0.0f32) }
+    let lt = lights[light_id.to_u64()]
+    let (u, v) = restir_unpack_uv(sample_uv_packed)
+    let ev = restir_sample_light_point_cpu(lt, u, v, vol_pos, pe_math.Vec3.unit_y(), true)
+    if !ev.valid { return (pe_math.Vec3.zero(), 0.0f32) }
+    let phase = restir_hg_phase_cpu(ray_dir.dot(ev.wi), phase_g)
+    let trans = std.f32.exp(-pe_math.f32_max(sigma_t, 0.0f32) * ev.dist_val)
+    let contrib = ev.radiance_g.scale(phase * trans)
+    (contrib, restir_luma(contrib))
+}
+
+@deterministic
+pub fn restir_ray_hits_aabb_cpu(
+    orig: pe_math.Vec3,
+    inv_dir: pe_math.Vec3,
+    t_min: f32,
+    t_max: f32,
+    bmin: pe_math.Vec3,
+    bmax: pe_math.Vec3,
+) -> bool {
+    let tx0 = (bmin.x - orig.x) * inv_dir.x; let tx1 = (bmax.x - orig.x) * inv_dir.x
+    let ty0 = (bmin.y - orig.y) * inv_dir.y; let ty1 = (bmax.y - orig.y) * inv_dir.y
+    let tz0 = (bmin.z - orig.z) * inv_dir.z; let tz1 = (bmax.z - orig.z) * inv_dir.z
+    let enter = pe_math.f32_max(t_min, pe_math.f32_max(pe_math.f32_min(tx0, tx1), pe_math.f32_max(pe_math.f32_min(ty0, ty1), pe_math.f32_min(tz0, tz1))))
+    let exit_t = pe_math.f32_min(t_max, pe_math.f32_min(pe_math.f32_max(tx0, tx1), pe_math.f32_min(pe_math.f32_max(ty0, ty1), pe_math.f32_max(tz0, tz1))))
+    exit_t >= enter
+}
+
+@deterministic
+pub fn restir_trace_visibility_cpu(
+    lights: [RestirLight],
+    occluders: [RestirOccluder],
+    use_shadow_rays: bool,
+    p: pe_math.Vec3,
+    n: pe_math.Vec3,
+    light_id: u32,
+    sample_uv_packed: u32,
+    is_vol: bool,
+) -> f32 {
+    if !use_shadow_rays || occluders.is_empty() { return 1.0f32 }
+    if light_id.to_u64() >= lights.len() { return 0.0f32 }
+    let lt = lights[light_id.to_u64()]
+    if (lt.meta() & RESTIR_LMETA_CASTS_SHADOW) == 0u32 { return 1.0f32 }
+    let (u, v) = restir_unpack_uv(sample_uv_packed)
+    let ev = restir_sample_light_point_cpu(lt, u, v, p, n, is_vol)
+    if !ev.valid { return 0.0f32 }
+    let orig = if is_vol { p } else { p.add(n.scale(1.0e-3f32)) }
+    let seg = ev.pos.sub(orig)
+    let seg_len = seg.length()
+    if seg_len <= 2.0e-3f32 { return 1.0f32 }
+    let dir = seg.scale(1.0f32 / seg_len)
+    let sx = if std.f32.abs(dir.x) < 1.0e-8f32 { if dir.x >= 0.0f32 { 1.0e-8f32 } else { -1.0e-8f32 } } else { dir.x }
+    let sy = if std.f32.abs(dir.y) < 1.0e-8f32 { if dir.y >= 0.0f32 { 1.0e-8f32 } else { -1.0e-8f32 } } else { dir.y }
+    let sz = if std.f32.abs(dir.z) < 1.0e-8f32 { if dir.z >= 0.0f32 { 1.0e-8f32 } else { -1.0e-8f32 } } else { dir.z }
+    let inv_dir = pe_math.vec3(1.0f32 / sx, 1.0f32 / sy, 1.0f32 / sz)
+    let t_end = seg_len - 1.0e-3f32
+    for oi in 0u64..occluders.len() {
+        let o = occluders[oi]
+        let oa = restir_f4(o.bmin_pad)
+        let ob = restir_f4(o.bmax_flags)
+        let bmin = pe_math.vec3(oa[0u64], oa[1u64], oa[2u64])
+        let bmax = pe_math.vec3(ob[0u64], ob[1u64], ob[2u64])
+        if restir_ray_hits_aabb_cpu(orig, inv_dir, 1.0e-4f32, t_end, bmin, bmax) {
+            return 0.0f32
+        }
+    }
+    1.0f32
+}
+
+/// Exact CPU BRDF/Specular + Volumetric-Phase Aware Light BVH node importance metric
+/// (1:1 with `restir_di.wgsl::restir_node_importance`).
+@deterministic
+pub fn restir_node_importance_cpu(
+    node: RestirLightNode,
+    p: pe_math.Vec3,
+    n: pe_math.Vec3,
+    v_dir: pe_math.Vec3,
+    rough_in: f32,
+    metallic: f32,
+    phase_g: f32,
+    sigma_t: f32,
+    is_vol: bool,
+) -> f32 {
+    let f0 = restir_f4(node.bmin_flux)
+    let f1 = restir_f4(node.bmax_cos_o)
+    let f2 = restir_f4(node.axis_cos_e)
+    let flux = f0[3u64]
+    if flux <= 0.0f32 { return 0.0f32 }
+    let bmin = pe_math.vec3(f0[0u64], f0[1u64], f0[2u64])
+    let bmax = pe_math.vec3(f1[0u64], f1[1u64], f1[2u64])
+    if !is_vol {
+        let fx = if n.x >= 0.0f32 { bmax.x } else { bmin.x }
+        let fy = if n.y >= 0.0f32 { bmax.y } else { bmin.y }
+        let fz = if n.z >= 0.0f32 { bmax.z } else { bmin.z }
+        if (fx - p.x) * n.x + (fy - p.y) * n.y + (fz - p.z) * n.z <= 0.0f32 {
+            return 0.0f32
+        }
+    }
+    let center = bmin.add(bmax).scale(0.5f32)
+    let rad = bmax.sub(bmin).scale(0.5f32).length()
+    let to_c = center.sub(p)
+    let dist_c = to_c.length()
+    let cx = pe_math.f32_clamp(p.x, bmin.x, bmax.x)
+    let cy = pe_math.f32_clamp(p.y, bmin.y, bmax.y)
+    let cz = pe_math.f32_clamp(p.z, bmin.z, bmax.z)
+    let d_box = pe_math.vec3(cx - p.x, cy - p.y, cz - p.z).length()
+    let max_rng = std.f32.from_bits(restir_u4(node.children_meta)[3u64])
+    let d_box2 = d_box * d_box
+    let range_w = 1.0f32
+    if max_rng > 1.0e-3f32 {
+        if d_box >= max_rng { return 0.0f32 }
+        let rt = pe_math.f32_clamp(1.0f32 - d_box2 / (max_rng * max_rng), 0.04f32, 1.0f32)
+        range_w = rt * rt
+    }
+    let min_d = if is_vol { 0.5f32 } else { 0.25f32 }
+    let d_eff2 = pe_math.f32_max(d_box2, min_d * min_d)
+
+    let sin_u = 1.0f32
+    let cos_u = 0.0f32
+    let dir_c = pe_math.Vec3.unit_y()
+    let omega_node = RESTIR_TAU * 2.0f32
+    let far_enough = dist_c > pe_math.f32_max(rad, 1.0e-4f32)
+    if far_enough {
+        sin_u = pe_math.f32_clamp(rad / dist_c, 0.0f32, 1.0f32)
+        cos_u = std.f32.sqrt(pe_math.f32_max(0.0f32, 1.0f32 - sin_u * sin_u))
+        dir_c = to_c.scale(1.0f32 / dist_c)
+        omega_node = pe_math.f32_max(RESTIR_TAU * (1.0f32 - cos_u), 1.0e-4f32)
+    } else if rad > 1.0e-4f32 {
+        omega_node = RESTIR_TAU * (2.0f32 - pe_math.f32_clamp(dist_c / rad, 0.0f32, 1.0f32))
+    }
+
+    let brdf_bound = 1.0f32
+    if !is_vol {
+        let cos_i_bound = 1.0f32
+        if far_enough {
+            let cos_i = pe_math.f32_clamp(n.dot(dir_c), -1.0f32, 1.0f32)
+            if cos_i < cos_u {
+                let sin_i = std.f32.sqrt(pe_math.f32_max(0.0f32, 1.0f32 - cos_i * cos_i))
+                cos_i_bound = pe_math.f32_max(cos_i * cos_u + sin_i * sin_u, 0.02f32)
+            }
+        }
+        // reflect(-v_dir, n) = 2 * dot(v_dir, n) * n - v_dir
+        let refl_d = n.scale(2.0f32 * v_dir.dot(n)).sub(v_dir).normalize()
+        let cos_r_bound = 1.0f32
+        if far_enough {
+            let cos_r = pe_math.f32_clamp(refl_d.dot(dir_c), -1.0f32, 1.0f32)
+            if cos_r < cos_u {
+                let sin_r = std.f32.sqrt(pe_math.f32_max(0.0f32, 1.0f32 - cos_r * cos_r))
+                cos_r_bound = pe_math.f32_max(cos_r * cos_u + sin_r * sin_u, 0.0f32)
+            }
+        }
+        let ndh_b = std.f32.sqrt(pe_math.f32_clamp(0.5f32 * (1.0f32 + cos_r_bound), 0.0f32, 1.0f32))
+        let rough = pe_math.f32_clamp(rough_in, 0.04f32, 1.0f32)
+        let a2 = rough * rough * rough * rough
+        let den_d = ndh_b * ndh_b * (a2 - 1.0f32) + 1.0f32
+        let ndf_b = a2 / pe_math.f32_max(RESTIR_PI * den_d * den_d, 1.0e-4f32)
+        let m_c = pe_math.f32_clamp(metallic, 0.0f32, 1.0f32)
+        let f_scale = 0.04f32 + (0.85f32 - 0.04f32) * m_c
+        let ndv_c = pe_math.f32_max(n.dot(v_dir), 0.05f32)
+        let k_g = (rough + 1.0f32) * (rough + 1.0f32) * 0.125f32
+        let g1_v = 1.0f32 / (ndv_c * (1.0f32 - k_g) + k_g)
+        let g1_l = cos_i_bound / (cos_i_bound * (1.0f32 - k_g) + k_g)
+        let spec_peak = ndf_b * f_scale * 0.25f32 * g1_v * g1_l
+        let spec_b = pe_math.f32_min(spec_peak, (f_scale * 2.2f32) / omega_node)
+        let diff_b = (1.0f32 - m_c) * 0.75f32 * RESTIR_INV_PI * cos_i_bound
+        brdf_bound = diff_b + spec_b
+    } else {
+        let cos_v_bound = 1.0f32
+        if far_enough {
+            let target_d = if phase_g >= 0.0f32 { v_dir } else { v_dir.scale(-1.0f32) }
+            let cos_v = pe_math.f32_clamp(target_d.dot(dir_c), -1.0f32, 1.0f32)
+            if cos_v < cos_u {
+                let sin_v = std.f32.sqrt(pe_math.f32_max(0.0f32, 1.0f32 - cos_v * cos_v))
+                cos_v_bound = pe_math.f32_clamp(cos_v * cos_u + sin_v * sin_u, -1.0f32, 1.0f32)
+            }
+        }
+        let hg_peak = restir_hg_phase_cpu(if phase_g >= 0.0f32 { cos_v_bound } else { -cos_v_bound }, phase_g)
+        let hg_b = pe_math.f32_min(hg_peak, 1.0f32 / omega_node)
+        brdf_bound = hg_b * std.f32.exp(-pe_math.f32_max(sigma_t, 0.0f32) * d_box)
+    }
+
+    let emit_bound = 1.0f32
+    let cos_o = f1[3u64]
+    let cos_e = f2[3u64]
+    if cos_o > -0.99f32 && cos_e > -0.99f32 && far_enough {
+        let ax = pe_math.vec3(f2[0u64], f2[1u64], f2[2u64])
+        let cos_a = pe_math.f32_clamp(ax.dot(dir_c.scale(-1.0f32)), -1.0f32, 1.0f32)
+        let sin_a = std.f32.sqrt(pe_math.f32_max(0.0f32, 1.0f32 - cos_a * cos_a))
+        let sin_o = std.f32.sqrt(pe_math.f32_max(0.0f32, 1.0f32 - cos_o * cos_o))
+        let cos_ao = if cos_a < cos_o { cos_a * cos_o + sin_a * sin_o } else { 1.0f32 }
+        let sin_ao = std.f32.sqrt(pe_math.f32_max(0.0f32, 1.0f32 - cos_ao * cos_ao))
+        let cos_fin = if cos_ao < cos_u { cos_ao * cos_u + sin_ao * sin_u } else { 1.0f32 }
+        emit_bound = if cos_fin >= cos_e { pe_math.f32_max(cos_fin, 0.08f32) } else { 0.05f32 }
+    }
+    (flux * brdf_bound * emit_bound * range_w) / d_eff2
+}
+
+@deterministic
+priv fn restir_leaf_light_importance_cpu(
+    lt: RestirLight,
+    p: pe_math.Vec3,
+    n: pe_math.Vec3,
+    v_dir: pe_math.Vec3,
+    rough_in: f32,
+    metallic: f32,
+    phase_g: f32,
+    sigma_t: f32,
+    is_vol: bool,
+) -> f32 {
+    let flux = lt.flux()
+    if flux <= 0.0f32 { return 0.0f32 }
+    let pr = restir_f4(lt.pos_range)
+    let au = restir_f4(lt.axis_u_param)
+    let kind = lt.kind()
+    let c_pos = lt.pos()
+    let light_rad = 0.0f32
+    if kind == RESTIR_LIGHT_RECT {
+        light_rad = lt.axis_u().length() + lt.axis_v().length()
+    } else if kind == RESTIR_LIGHT_TUBE {
+        light_rad = lt.axis_u().length() + pe_math.f32_max(au[3u64], 0.0f32)
+    } else if kind == RESTIR_LIGHT_SPHERE {
+        light_rad = pe_math.f32_max(au[3u64], 0.0f32)
+    } else if kind == RESTIR_LIGHT_TRIANGLE {
+        c_pos = c_pos.add(lt.axis_u().add(lt.axis_v()).scale(0.33333334f32))
+        light_rad = 0.67f32 * pe_math.f32_max(lt.axis_u().length(), lt.axis_v().length())
+    }
+    let delta = c_pos.sub(p)
+    let d2 = delta.dot(delta)
+    let rng_m = pe_math.f32_max(pr[3u64], 1.0e-3f32)
+    let max_d = rng_m + light_rad
+    if d2 >= max_d * max_d { return 0.0f32 }
+    let dist_l = std.f32.sqrt(d2)
+    let d_eff = pe_math.f32_max(dist_l, if is_vol { 0.5f32 } else { 0.08f32 })
+    let inv_d = 1.0f32 / pe_math.f32_max(dist_l, 1.0e-4f32)
+    let wi = delta.scale(inv_d)
+
+    let brdf_w = 1.0f32
+    if !is_vol {
+        let ndl = 1.0f32
+        if kind < RESTIR_LIGHT_RECT {
+            ndl = wi.dot(n)
+            if ndl <= 0.0f32 { return 0.0f32 }
+        } else {
+            let proj_n = delta.dot(n)
+            if proj_n < -light_rad { return 0.0f32 }
+            ndl = pe_math.f32_max((proj_n + light_rad) / pe_math.f32_max(d_eff + light_rad, 1.0e-3f32), 0.05f32)
+        }
+        let r_c = pe_math.f32_clamp(rough_in, 0.04f32, 1.0f32)
+        let rough_eff = std.f32.sqrt(pe_math.f32_min(r_c * r_c + 0.15f32 * light_rad / pe_math.f32_max(d_eff, 0.25f32), 1.0f32))
+        let brdf_v = restir_eval_brdf_cpu(n, v_dir, wi, pe_math.vec3(0.8f32, 0.8f32, 0.8f32), rough_eff, metallic)
+        brdf_w = pe_math.f32_max(restir_luma(brdf_v), 0.02f32) * pe_math.f32_max(ndl, 0.05f32)
+    } else {
+        let phase = restir_hg_phase_cpu(v_dir.dot(wi), phase_g)
+        brdf_w = phase * std.f32.exp(-pe_math.f32_max(sigma_t, 0.0f32) * dist_l)
+    }
+
+    let emit_w = 1.0f32
+    if kind == RESTIR_LIGHT_SPOT {
+        let cd = wi.scale(-1.0f32).dot(lt.axis_u())
+        let co = au[3u64]
+        if cd <= co { return 0.0f32 }
+        let ci = restir_f4(lt.axis_v_meta)[0u64]
+        let ct = pe_math.f32_clamp((cd - co) / pe_math.f32_max(ci - co, 1.0e-4f32), 0.05f32, 1.0f32)
+        emit_w = ct * ct
+    } else if (kind == RESTIR_LIGHT_RECT || kind == RESTIR_LIGHT_TRIANGLE) && ((lt.meta() & RESTIR_LMETA_TWO_SIDED) == 0u32) {
+        let ln_raw = lt.axis_u().cross(lt.axis_v())
+        let ln_len = ln_raw.length()
+        if ln_len > 1.0e-8f32 {
+            let ln = ln_raw.scale(1.0f32 / ln_len)
+            if p.sub(lt.pos()).dot(ln) <= 0.0f32 { return 0.0f32 }
+            emit_w = pe_math.f32_max(ln.dot(wi.scale(-1.0f32)), 0.05f32)
+        }
+    }
+    let win_t = pe_math.f32_clamp(1.0f32 - d2 / (max_d * max_d), 0.02f32, 1.0f32)
+    (flux * brdf_w * emit_w * win_t * win_t) / (d_eff * d_eff)
+}
+
+/// O(log N) QMC-stratified stochastic traversal of `RestirLightBvh` (1:1 with `restir_di.wgsl`).
+@deterministic
+pub fn restir_bvh_sample_cpu(
+    bvh: view RestirLightBvh,
+    p: pe_math.Vec3,
+    n: pe_math.Vec3,
+    v_dir: pe_math.Vec3,
+    rough_in: f32,
+    metallic: f32,
+    phase_g: f32,
+    sigma_t: f32,
+    is_vol: bool,
+    u_strat: f32,
+    mut rng: u32,
+) -> (u32, f32) {
+    if bvh.nodes.is_empty() || bvh.lights.is_empty() {
+        return (RESTIR_INVALID_LIGHT, 0.0f32)
+    }
+    let node_idx = 0u32
+    let pmf = 1.0f32
+    let u_tree = pe_math.f32_clamp(u_strat, 0.0f32, 0.9999999f32)
+    for _ in 0u32..32u32 {
+        let node = bvh.nodes[node_idx.to_u64()]
+        let cm = restir_u4(node.children_meta)
+        let is_leaf = (cm[2u64] & 1u32) != 0u32
+        if is_leaf {
+            let first = cm[0u64]
+            let cnt = std.num.min<u32>(cm[1u64], 8u32)
+            if cnt == 0u32 { return (RESTIR_INVALID_LIGHT, 0.0f32) }
+            if cnt == 1u32 { return (first, pmf) }
+            let w_arr: [f32; 8] = [0.0f32; 8]
+            let w_tot = 0.0f32
+            for k in 0u32..cnt {
+                let wk = restir_leaf_light_importance_cpu(bvh.lights[(first + k).to_u64()], p, n, v_dir, rough_in, metallic, phase_g, sigma_t, is_vol)
+                w_arr[k.to_u64()] = wk
+                w_tot += wk
+            }
+            if w_tot <= 0.0f32 {
+                let pick_u = std.num.min<u32>((u_tree * cnt.to_f32()).to_u32(), cnt - 1u32)
+                return (first + pick_u, pmf / cnt.to_f32())
+            }
+            let target_u = u_tree * w_tot
+            let acc = 0.0f32
+            let chosen = cnt - 1u32
+            for k in 0u32..cnt {
+                acc += w_arr[k.to_u64()]
+                if w_arr[k.to_u64()] > 0.0f32 && target_u <= acc {
+                    chosen = k
+                    break
+                }
+            }
+            if w_arr[chosen.to_u64()] <= 0.0f32 {
+                for k in 0u32..cnt {
+                    if w_arr[k.to_u64()] > 0.0f32 { chosen = k; break }
+                }
+            }
+            return (first + chosen, pmf * (w_arr[chosen.to_u64()] / w_tot))
+        }
+        let left_i = cm[0u64]
+        let right_i = cm[1u64]
+        let imp_l = restir_node_importance_cpu(bvh.nodes[left_i.to_u64()], p, n, v_dir, rough_in, metallic, phase_g, sigma_t, is_vol)
+        let imp_r = restir_node_importance_cpu(bvh.nodes[right_i.to_u64()], p, n, v_dir, rough_in, metallic, phase_g, sigma_t, is_vol)
+        let imp_sum = imp_l + imp_r
+        if imp_sum <= 0.0f32 { return (RESTIR_INVALID_LIGHT, 0.0f32) }
+        let p_left = imp_l / imp_sum
+        if imp_l > 0.0f32 && (u_tree < p_left || imp_r <= 0.0f32) {
+            node_idx = left_i
+            pmf = pmf * p_left
+            u_tree = if p_left > 1.0e-4f32 {
+                pe_math.f32_clamp(u_tree / pe_math.f32_max(p_left, 1.0e-6f32), 0.0f32, 0.9999999f32)
+            } else {
+                restir_next_f32(mut rng)
+            }
+        } else {
+            node_idx = right_i
+            let p_right = pe_math.f32_max(1.0f32 - p_left, 1.0e-12f32)
+            pmf = pmf * p_right
+            u_tree = if p_right > 1.0e-4f32 {
+                pe_math.f32_clamp((u_tree - p_left) / pe_math.f32_max(p_right, 1.0e-6f32), 0.0f32, 0.9999999f32)
+            } else {
+                restir_next_f32(mut rng)
+            }
+        }
+    }
+    (RESTIR_INVALID_LIGHT, 0.0f32)
+}
+
+@deterministic
+pub fn restir_geo_similar_cpu(a: RestirSurface, b: RestirSurface, normal_dot_min: f32, depth_rel_max: f32) -> bool {
+    let ap = restir_f4(a.pos_depth)
+    let bp = restir_f4(b.pos_depth)
+    if ap[3u64] <= 0.0f32 || bp[3u64] <= 0.0f32 { return false }
+    let am = restir_f4(a.motion_id)
+    let bm = restir_f4(b.motion_id)
+    let id_a = std.f32.to_bits(am[2u64])
+    let id_b = std.f32.to_bits(bm[2u64])
+    if id_a != 0u32 && id_b != 0u32 && id_a != id_b { return false }
+    let an = restir_f4(a.norm_rough)
+    let bn = restir_f4(b.norm_rough)
+    let ndot = an[0u64] * bn[0u64] + an[1u64] * bn[1u64] + an[2u64] * bn[2u64]
+    if ndot < normal_dot_min { return false }
+    let da = ap[3u64]
+    let db = bp[3u64]
+    let rel_d = std.f32.abs(da - db) / pe_math.f32_max(pe_math.f32_max(da, db), 1.0e-4f32)
+    if rel_d > depth_rel_max { return false }
+    let aa = restir_f4(a.albedo_metal)
+    let ba = restir_f4(b.albedo_metal)
+    std.f32.abs(an[3u64] - bn[3u64]) <= 0.25f32 && std.f32.abs(aa[3u64] - ba[3u64]) <= 0.25f32
+}
+
+/// Flips sphere/tube canonical (u, v) onto the front hemisphere facing `recv_pos` (1:1 with WGSL).
+@deterministic
+pub fn restir_orient_sample_uv_cpu(lt: RestirLight, u_in: f32, v_in: f32, recv_pos: pe_math.Vec3) -> (f32, f32) {
+    let kind = lt.kind()
+    if kind == RESTIR_LIGHT_SPHERE {
+        let sz = 1.0f32 - 2.0f32 * u_in
+        let r_xy = std.f32.sqrt(pe_math.f32_max(0.0f32, 1.0f32 - sz * sz))
+        let (sp, cp) = std.f32.sin_cos(v_in * RESTIR_TAU)
+        let ln = pe_math.vec3(r_xy * cp, r_xy * sp, sz)
+        if ln.dot(recv_pos.sub(lt.pos())) < 0.0f32 {
+            let v2 = v_in + 0.5f32
+            return (1.0f32 - u_in, if v2 >= 1.0f32 { v2 - 1.0f32 } else { v2 })
+        }
+    } else if kind == RESTIR_LIGHT_TUBE {
+        let half_ax = lt.axis_u()
+        let half_len = half_ax.length()
+        let ax_dir = if half_len > 1.0e-6f32 { half_ax.scale(1.0f32 / half_len) } else { pe_math.Vec3.unit_x() }
+        let ref_u = lt.axis_v()
+        let ref_v = ax_dir.cross(ref_u)
+        let (sp, cp) = std.f32.sin_cos(v_in * RESTIR_TAU)
+        let radial = ref_u.scale(cp).add(ref_v.scale(sp))
+        if radial.dot(recv_pos.sub(lt.pos())) < 0.0f32 {
+            let v2 = v_in + 0.5f32
+            return (u_in, if v2 >= 1.0f32 { v2 - 1.0f32 } else { v2 })
+        }
+    }
+    (u_in, v_in)
+}
+
+@inline @deterministic
+pub fn restir_sample_area_measure_cpu(lt: RestirLight, full_area: f32) -> f32 {
+    let kind = lt.kind()
+    let two_sided = (lt.meta() & RESTIR_LMETA_TWO_SIDED) != 0u32
+    if kind == RESTIR_LIGHT_SPHERE || (kind == RESTIR_LIGHT_TUBE && !two_sided) {
+        return full_area * 0.5f32
+    }
+    full_area
+}
+
+/// Complete 1:1 `@deterministic` CPU reference oracle matching `restir_di.wgsl` across all 4 passes.
+pub struct RestirDiCpu {
+    pub width: u32
+    pub height: u32
+    pub config: RestirDiConfig
+    /// Ping-pong temporal history reservoirs (`prev_temporal` <-> `curr_temporal`) to avoid boiling.
+    pub prev_temporal: Vec<DiReservoir>
+    pub curr_temporal: Vec<DiReservoir>
+    pub spatial_res: Vec<DiReservoir>
+    pub prev_gbuf: Vec<RestirSurface>
+    pub radiance_out: Vec<[f32; 4]>
+    pub frame_index: u32
+    pub last_stats: RestirFrameStats
+}
+
+pub fn RestirDiCpu.new(width: u32, height: u32, config: RestirDiConfig) -> RestirDiCpu {
+    let n = (width * height).to_u64()
+    RestirDiCpu {
+        width, height, config
+        prev_temporal: Vec.filled<DiReservoir>(n, DiReservoir.empty())
+        curr_temporal: Vec.filled<DiReservoir>(n, DiReservoir.empty())
+        spatial_res: Vec.filled<DiReservoir>(n, DiReservoir.empty())
+        prev_gbuf: Vec.filled<RestirSurface>(n, RestirSurface.sky())
+        radiance_out: Vec.filled<[f32; 4]>(n, [0.0f32; 4])
+        frame_index: 0u32
+        last_stats: RestirFrameStats {}
+    }
+}
+
+/// Runs 1 full ReSTIR DI frame on CPU (Pass 1 Initial -> Pass 2 Temporal -> Pass 3 Unbiased Spatial
+/// + Shade), matching `restir_di.wgsl` 1:1 and recording exact shadow ray statistics.
+@deterministic
+pub fn RestirDiCpu.step_frame(
+    mut cpu: RestirDiCpu,
+    bvh: view RestirLightBvh,
+    gbuf: [RestirSurface],
+    occluders: [RestirOccluder],
+    eye: pe_math.Vec3,
+    temporal_reset: bool,
+) -> RestirFrameStats {
+    let w = cpu.width
+    let h = cpu.height
+    let n_px = (w * h).to_u64()
+    let cfg = cpu.config
+    let frame_idx = cpu.frame_index
+    let lights = bvh.lights.view_of()
+    let stats = RestirFrameStats {}
+
+    // Pass 1: Initial candidate generation + 1 jittered shadow ray/pixel
+    let m_init = std.num.max<u32>(cfg.m_init, 1u32)
+    for py in 0u32..h {
+        for px in 0u32..w {
+            let idx = (py * w + px).to_u64()
+            let surf = gbuf[idx]
+            let sp = restir_f4(surf.pos_depth)
+            if sp[3u64] <= 0.0f32 || lights.is_empty() {
+                cpu.curr_temporal[idx] = DiReservoir.empty()
+                continue
+            }
+            stats.active_pixels += 1u64
+            let sn = restir_f4(surf.norm_rough)
+            let sa = restir_f4(surf.albedo_metal)
+            let p = pe_math.vec3(sp[0u64], sp[1u64], sp[2u64])
+            let n = pe_math.vec3(sn[0u64], sn[1u64], sn[2u64])
+            let rng = restir_seed(px, py, frame_idx, 101u32)
+            let px_hash = restir_seed(px, py, 0u32, 109u32)
+            let owen_s0 = restir_pcg(rng ^ 0x243f_6a88u32)
+            let owen_s1 = restir_pcg(owen_s0 ^ 0x85a3_08d3u32)
+            let v_raw = eye.sub(p)
+            let v_len = v_raw.length()
+            let v_dir = if v_len > 1.0e-6f32 { v_raw.scale(1.0f32 / v_len) } else { n }
+            let alb = pe_math.vec3(sa[0u64], sa[1u64], sa[2u64])
+            let frame_phi = frame_idx.to_f32() * 0.6180339887f32
+
+            let res = DiReservoir.empty()
+            for ci in 0u32..m_init {
+                stats.total_candidates += 1u64
+                let s_base = (restir_pcg(px_hash ^ ci.wrapping_mul(0x9e37_79b9u32)) >> 8u32).to_f32() * (1.0f32 / 16777216.0f32)
+                let sh = s_base + frame_phi
+                let u_strat = (ci.to_f32() + (sh - std.f32.floor(sh))) / m_init.to_f32()
+                let (lid, pmf) = restir_bvh_sample_cpu(bvh, p, n, v_dir, sn[3u64], sa[3u64], cfg.phase_g, cfg.sigma_t, false, u_strat, mut rng)
+                if lid == RESTIR_INVALID_LIGHT || pmf <= 0.0f32 { continue }
+                let lt = lights[lid.to_u64()]
+                let (u_raw0, v_raw0) = restir_owen_pair(frame_idx * m_init + ci, owen_s0, owen_s1)
+                let (u_raw, v_raw_uv) = restir_orient_sample_uv_cpu(lt, u_raw0, v_raw0, p)
+                let uv_packed = restir_pack_uv(u_raw, v_raw_uv)
+                let (uq, vq) = restir_unpack_uv(uv_packed)
+                let ev = restir_sample_light_point_cpu(lt, uq, vq, p, n, false)
+                if !ev.valid { continue }
+                let brdf = restir_eval_brdf_cpu(n, v_dir, ev.wi, alb, sn[3u64], sa[3u64])
+                let target_pdf = restir_luma(pe_math.vec3(brdf.x * ev.radiance_g.x, brdf.y * ev.radiance_g.y, brdf.z * ev.radiance_g.z))
+                if target_pdf <= 0.0f32 { continue }
+                let p_source = pmf / pe_math.f32_max(restir_sample_area_measure_cpu(lt, ev.area), 1.0e-6f32)
+                let ris_w = target_pdf / pe_math.f32_max(p_source, 1.0e-12f32)
+                res.w_sum += ris_w
+                if restir_next_f32(mut rng) * res.w_sum < ris_w {
+                    res.light_id = lid
+                    res.sample_uv_packed = uv_packed
+                    res.target_pdf = target_pdf
+                }
+            }
+
+            res.M = 1u32
+            if res.light_id != RESTIR_INVALID_LIGHT && res.target_pdf > 0.0f32 && res.w_sum > 0.0f32 {
+                res.W = res.w_sum / (m_init.to_f32() * res.target_pdf)
+                stats.initial_shadow_rays += 1u64
+                let vis = restir_trace_visibility_cpu(lights, occluders, cfg.use_shadow_rays, p, n, res.light_id, res.sample_uv_packed, false)
+                if vis <= 0.0f32 {
+                    res.W = 0.0f32
+                    res.w_sum = 0.0f32
+                    res.flags = RESTIR_RFLAG_VALID | RESTIR_RFLAG_VIS_TESTED
+                } else {
+                    res.flags = RESTIR_RFLAG_VALID | RESTIR_RFLAG_VIS_TESTED | RESTIR_RFLAG_VIS_LIT
+                }
+            } else {
+                res.W = 0.0f32
+                res.w_sum = 0.0f32
+                res.flags = 0u32
+            }
+            res.pos_age = 1u32
+            cpu.curr_temporal[idx] = res
+        }
+    }
+
+    // Pass 2: Temporal Reuse (`prev_uv` reprojection + geometric validation + Pairwise MIS + M_max <= 20)
+    if !temporal_reset && frame_idx > 0u32 {
+        let m_cap = std.num.clamp<u32>(cfg.m_max_temporal, 1u32, RESTIR_MAX_TEMPORAL_M)
+        let j_lim = pe_math.f32_max(cfg.jacobian_max, 2.0f32)
+        for py in 0u32..h {
+            for px in 0u32..w {
+                let idx = (py * w + px).to_u64()
+                let surf = gbuf[idx]
+                let sp = restir_f4(surf.pos_depth)
+                if sp[3u64] <= 0.0f32 { continue }
+                let sm = restir_f4(surf.motion_id)
+                let pu = sm[0u64]
+                let pv = sm[1u64]
+                if pu < 0.0f32 || pu >= 1.0f32 || pv < 0.0f32 || pv >= 1.0f32 { continue }
+                let prev_x = std.num.min<u32>(std.f32.floor(pu * w.to_f32()).to_u32(), w - 1u32)
+                let prev_y = std.num.min<u32>(std.f32.floor(pv * h.to_f32()).to_u32(), h - 1u32)
+                let prev_idx = (prev_y * w + prev_x).to_u64()
+                let prev_surf = cpu.prev_gbuf[prev_idx]
+                if !restir_geo_similar_cpu(surf, prev_surf, cfg.normal_dot_min, cfg.depth_rel_max) { continue }
+                let prev = cpu.prev_temporal[prev_idx]
+                if prev.M == 0u32 { continue }
+                if prev.M > m_cap { prev.M = m_cap }
+
+                let curr = cpu.curr_temporal[idx]
+                let c_curr = std.num.max<u32>(curr.M, 1u32).to_f32()
+                let c_prev = prev.M.to_f32()
+                let rng = restir_seed(px, py, frame_idx, 202u32)
+                let pp_arr = restir_f4(prev_surf.pos_depth)
+                let p_curr = pe_math.vec3(sp[0u64], sp[1u64], sp[2u64])
+                let p_prev = pe_math.vec3(pp_arr[0u64], pp_arr[1u64], pp_arr[2u64])
+
+                let w_curr = 0.0f32
+                if curr.W > 0.0f32 && curr.target_pdf > 0.0f32 && curr.light_id != RESTIR_INVALID_LIGHT {
+                    let (_, p_at_prev) = restir_eval_surface_radiance_cpu(lights, eye, prev_surf, curr.light_id, curr.sample_uv_packed)
+                    if p_at_prev > 0.0f32 {
+                        let lt_c = lights[curr.light_id.to_u64()]
+                        let is_area_c = lt_c.kind() >= RESTIR_LIGHT_RECT
+                        let two_s_c = (lt_c.meta() & RESTIR_LMETA_TWO_SIDED) != 0u32
+                        let (uc, vc) = restir_unpack_uv(curr.sample_uv_packed)
+                        let pn_arr = restir_f4(prev_surf.norm_rough)
+                        let pn = pe_math.vec3(pn_arr[0u64], pn_arr[1u64], pn_arr[2u64])
+                        let ev_lc = restir_sample_light_point_cpu(lt_c, uc, vc, p_prev, pn, false)
+                        let jac_c = restir_area_jacobian_cpu(p_curr, p_prev, ev_lc.pos, ev_lc.l_norm, is_area_c, two_s_c)
+                        if jac_c <= (1.0f32 / j_lim) || jac_c >= j_lim { p_at_prev = 0.0f32 }
+                    }
+                    let denom_c = c_curr * curr.target_pdf + c_prev * p_at_prev
+                    let m_curr = if denom_c > 0.0f32 { (c_curr * curr.target_pdf) / denom_c } else { 1.0f32 }
+                    w_curr = m_curr * curr.target_pdf * curr.W
+                }
+
+                let w_prev = 0.0f32
+                let p_prev_at_curr = 0.0f32
+                if prev.W > 0.0f32 && prev.target_pdf > 0.0f32 && prev.light_id != RESTIR_INVALID_LIGHT {
+                    let (_, pp) = restir_eval_surface_radiance_cpu(lights, eye, surf, prev.light_id, prev.sample_uv_packed)
+                    p_prev_at_curr = pp
+                    if p_prev_at_curr > 0.0f32 {
+                        let lt_p = lights[prev.light_id.to_u64()]
+                        let is_area = lt_p.kind() >= RESTIR_LIGHT_RECT
+                        let two_s = (lt_p.meta() & RESTIR_LMETA_TWO_SIDED) != 0u32
+                        let (up, vp) = restir_unpack_uv(prev.sample_uv_packed)
+                        let cn_arr = restir_f4(surf.norm_rough)
+                        let cn = pe_math.vec3(cn_arr[0u64], cn_arr[1u64], cn_arr[2u64])
+                        let ev_lp = restir_sample_light_point_cpu(lt_p, up, vp, p_curr, cn, false)
+                        let jac = restir_area_jacobian_cpu(p_prev, p_curr, ev_lp.pos, ev_lp.l_norm, is_area, two_s)
+                        if jac > (1.0f32 / j_lim) && jac < j_lim {
+                            let denom_p = c_curr * p_prev_at_curr + c_prev * prev.target_pdf
+                            let m_prev = if denom_p > 0.0f32 { (c_prev * prev.target_pdf) / denom_p } else { 0.0f32 }
+                            w_prev = m_prev * p_prev_at_curr * prev.W
+                        }
+                    }
+                }
+
+                let w_tot = w_curr + w_prev
+                let merged = DiReservoir.empty()
+                merged.M = std.num.min<u32>(curr.M + prev.M, m_cap)
+                merged.w_sum = w_tot
+                if w_tot > 0.0f32 {
+                    let pick_prev = w_prev > 0.0f32 && (w_curr <= 0.0f32 || (restir_next_f32(mut rng) * w_tot < w_prev))
+                    if pick_prev {
+                        merged.light_id = prev.light_id
+                        merged.sample_uv_packed = prev.sample_uv_packed
+                        merged.target_pdf = p_prev_at_curr
+                        merged.W = w_tot / pe_math.f32_max(p_prev_at_curr, 1.0e-12f32)
+                        merged.pos_age = std.num.min<u32>((prev.pos_age & 0xffffu32) + 1u32, 65535u32)
+                        merged.flags = RESTIR_RFLAG_VALID | RESTIR_RFLAG_VIS_TESTED | RESTIR_RFLAG_VIS_LIT
+                    } else {
+                        merged.light_id = curr.light_id
+                        merged.sample_uv_packed = curr.sample_uv_packed
+                        merged.target_pdf = curr.target_pdf
+                        merged.W = w_tot / pe_math.f32_max(curr.target_pdf, 1.0e-12f32)
+                        merged.pos_age = 1u32
+                        merged.flags = curr.flags
+                    }
+                } else {
+                    merged.pos_age = 0u32
+                    merged.flags = RESTIR_RFLAG_VALID | RESTIR_RFLAG_VIS_TESTED
+                }
+                cpu.curr_temporal[idx] = merged
+            }
+        }
+    }
+
+    // Pass 3: Unbiased Defensive Pairwise MIS Spatial Reuse + <= 1 shadow ray/pixel + Direct Shading
+    let k_req = std.num.min<u32>(cfg.spatial_neighbors, 6u32)
+    let m_cap_t = std.num.clamp<u32>(cfg.m_max_temporal, 1u32, RESTIR_MAX_TEMPORAL_M)
+    let base_rad = pe_math.f32_max(cfg.spatial_radius_px, 1.0f32)
+
+    for py in 0u32..h {
+        for px in 0u32..w {
+            let idx = (py * w + px).to_u64()
+            let surf = gbuf[idx]
+            let sp_arr = restir_f4(surf.pos_depth)
+            if sp_arr[3u64] <= 0.0f32 || lights.is_empty() {
+                cpu.spatial_res[idx] = DiReservoir.empty()
+                cpu.radiance_out[idx] = [0.0f32; 4]
+                continue
+            }
+            let canon = cpu.curr_temporal[idx]
+            let adapt_scale = if canon.M >= 12u32 { 0.75f32 } else { 1.0f32 }
+            let sn_cur = restir_f4(surf.norm_rough)
+            let rough_c = pe_math.f32_clamp(sn_cur[3u64], 0.0f32, 1.0f32)
+            let rough_scale = 0.45f32 + 0.27f32 * rough_c
+            let radius_px = pe_math.f32_max(base_rad * adapt_scale * rough_scale, 1.25f32)
+            let rng = restir_seed(px, py, frame_idx, 303u32)
+            let spin = restir_next_f32(mut rng) * RESTIR_TAU
+            let ring_start = restir_pcg(rng ^ 0x517c_c1b7u32) & 7u32
+            let max_probes = k_req + 10u32
+
+            let slot_idx: [u64; 6] = [0u64; 6]
+            let slot_conf: [f32; 6] = [0.0f32; 6]
+            let valid_k = 0u64
+            let c_neighbors = 0.0f32
+
+            for ni in 0u32..max_probes {
+                if valid_k >= k_req.to_u64() { break }
+                let ox = 0i32
+                let oy = 0i32
+                if radius_px <= 2.3f32 && ni < 8u32 {
+                    let ri = (ring_start + ni) & 7u32
+                    if ri == 0u32 { ox = 1i32; oy = 0i32 }
+                    else if ri == 1u32 { ox = -1i32; oy = 0i32 }
+                    else if ri == 2u32 { ox = 0i32; oy = 1i32 }
+                    else if ri == 3u32 { ox = 0i32; oy = -1i32 }
+                    else if ri == 4u32 { ox = 1i32; oy = 1i32 }
+                    else if ri == 5u32 { ox = -1i32; oy = 1i32 }
+                    else if ri == 6u32 { ox = 1i32; oy = -1i32 }
+                    else { ox = -1i32; oy = -1i32 }
+                } else {
+                    let eff_rad = if radius_px <= 2.3f32 { pe_math.f32_max(radius_px * 1.45f32, 2.25f32) } else { radius_px }
+                    let ang = spin + ni.to_f32() * 2.39996323f32 + (restir_next_f32(mut rng) - 0.5f32) * 0.35f32
+                    let frac_r = ((ni % std.num.max<u32>(k_req, 1u32)).to_f32() + restir_next_f32(mut rng)) / pe_math.f32_max(k_req.to_f32(), 1.0f32)
+                    let rad_n = pe_math.f32_max(if radius_px <= 2.3f32 { 2.0f32 } else { 1.0f32 }, std.f32.sqrt(frac_r) * eff_rad)
+                    let (sa, ca) = std.f32.sin_cos(ang)
+                    ox = std.f32.round(ca * rad_n).to_i32()
+                    oy = std.f32.round(sa * rad_n).to_i32()
+                    if ox == 0i32 && oy == 0i32 {
+                        if std.f32.abs(ca) >= std.f32.abs(sa) {
+                            ox = if ca >= 0.0f32 { 1i32 } else { -1i32 }
+                        } else {
+                            oy = if sa >= 0.0f32 { 1i32 } else { -1i32 }
+                        }
+                    }
+                }
+                let nx = px.to_i32() + ox
+                let ny = py.to_i32() + oy
+                if nx < 0i32 || ny < 0i32 || nx >= w.to_i32() || ny >= h.to_i32() { continue }
+                let n_idx = (ny.to_u32() * w + nx.to_u32()).to_u64()
+                let dup = false
+                for di in 0u64..valid_k {
+                    if slot_idx[di] == n_idx { dup = true; break }
+                }
+                if dup { continue }
+                if !restir_geo_similar_cpu(surf, gbuf[n_idx], cfg.normal_dot_min, cfg.depth_rel_max) { continue }
+                let n_res = cpu.curr_temporal[n_idx]
+                if n_res.M == 0u32 { continue }
+                slot_idx[valid_k] = n_idx
+                slot_conf[valid_k] = n_res.M.to_f32()
+                c_neighbors += n_res.M.to_f32()
+                valid_k += 1u64
+            }
+
+            let merged = DiReservoir.empty()
+            let c_canon = std.num.max<u32>(canon.M, 1u32).to_f32()
+            let ac_canon = pe_math.f32_min(c_canon * 3.5f32, c_canon + 0.35f32 * c_neighbors)
+
+            if valid_k == 0u64 || c_neighbors <= 0.0f32 {
+                merged = canon
+            } else {
+                let m_c_unsh = 0.0f32
+                let canon_has = canon.W > 0.0f32 && canon.target_pdf > 0.0f32 && canon.light_id != RESTIR_INVALID_LIGHT
+                if canon_has {
+                    for i in 0u64..valid_k {
+                        let (_, p_c_at_i) = restir_eval_surface_radiance_cpu(lights, eye, gbuf[slot_idx[i]], canon.light_id, canon.sample_uv_packed)
+                        let denom_ci = ac_canon * canon.target_pdf + c_neighbors * p_c_at_i
+                        let pair_mc = if denom_ci > 0.0f32 { (ac_canon * canon.target_pdf) / denom_ci } else { 1.0f32 }
+                        m_c_unsh += (slot_conf[i] / c_neighbors) * pair_mc
+                    }
+                }
+                let w_c0 = if canon_has { m_c_unsh * canon.target_pdf * canon.W } else { 0.0f32 }
+
+                // Resample neighbors into a dedicated neighbor candidate reservoir so an occluded
+                // neighbor ray (vis_r == 0) never zeroes out the already-verified canonical sample!
+                let w_neigh = 0.0f32
+                let n_light = RESTIR_INVALID_LIGHT
+                let n_uv = 0u32
+                let n_tpdf = 0.0f32
+                let n_age = 0u32
+
+                for i in 0u64..valid_k {
+                    let nr = cpu.curr_temporal[slot_idx[i]]
+                    if nr.W <= 0.0f32 || nr.target_pdf <= 0.0f32 || nr.light_id == RESTIR_INVALID_LIGHT { continue }
+                    let (_, p_i_at_r) = restir_eval_surface_radiance_cpu(lights, eye, surf, nr.light_id, nr.sample_uv_packed)
+                    if p_i_at_r <= 0.0f32 { continue }
+                    let denom_i = ac_canon * p_i_at_r + c_neighbors * nr.target_pdf
+                    let m_i = if denom_i > 0.0f32 { (slot_conf[i] * nr.target_pdf) / denom_i } else { 0.0f32 }
+                    let w_i = m_i * p_i_at_r * nr.W
+                    if w_i <= 0.0f32 { continue }
+                    w_neigh += w_i
+                    if restir_next_f32(mut rng) * w_neigh < w_i {
+                        n_light = nr.light_id
+                        n_uv = nr.sample_uv_packed
+                        n_tpdf = p_i_at_r
+                        n_age = nr.pos_age
+                    }
+                }
+
+                let w_tot = w_c0 + w_neigh
+                merged.M = std.num.min<u32>(std.num.max<u32>(canon.M, 1u32), m_cap_t)
+
+                if w_tot > 0.0f32 {
+                    let r_n = w_neigh / w_tot
+                    let beta = if cfg.unbiased_vis_mis && canon_has { 0.15f32 } else { 1.0f32 }
+                    let p_n = if w_neigh > 0.0f32 { pe_math.f32_clamp(r_n + beta * (1.0f32 - r_n), r_n, 1.0f32) } else { 0.0f32 }
+                    let do_neigh_branch = w_neigh > 0.0f32 && (!canon_has || p_n >= 0.999999f32 || restir_next_f32(mut rng) < p_n)
+
+                    if do_neigh_branch {
+                        // Branch N (<= 1 shadow ray): test visibility of resampled neighbor sample at r.
+                        // If occluded (vis_r == 0), canon survives with exact unbiased defensive weight a_w!
+                        stats.spatial_shadow_rays += 1u64
+                        let sn_arr = restir_f4(surf.norm_rough)
+                        let sp = pe_math.vec3(sp_arr[0u64], sp_arr[1u64], sp_arr[2u64])
+                        let sn = pe_math.vec3(sn_arr[0u64], sn_arr[1u64], sn_arr[2u64])
+                        let vis_r = restir_trace_visibility_cpu(lights, occluders, cfg.use_shadow_rays, sp, sn, n_light, n_uv, false)
+                        let b_w = w_neigh / pe_math.f32_max(p_n, 1.0e-6f32)
+                        let a_w = pe_math.f32_max(w_tot - b_w, 0.0f32)
+                        if vis_r > 0.5f32 {
+                            let pick_n = !canon_has || a_w <= 0.0f32 || (restir_next_f32(mut rng) * w_tot < b_w)
+                            merged.w_sum = w_tot
+                            if pick_n {
+                                merged.light_id = n_light
+                                merged.sample_uv_packed = n_uv
+                                merged.target_pdf = n_tpdf
+                                merged.pos_age = n_age
+                                merged.W = w_tot / pe_math.f32_max(n_tpdf, 1.0e-12f32)
+                                merged.flags = RESTIR_RFLAG_VALID | RESTIR_RFLAG_VIS_TESTED | RESTIR_RFLAG_FROM_NEIGHBOR | RESTIR_RFLAG_VIS_LIT
+                            } else {
+                                merged.light_id = canon.light_id
+                                merged.sample_uv_packed = canon.sample_uv_packed
+                                merged.target_pdf = canon.target_pdf
+                                merged.pos_age = canon.pos_age
+                                merged.W = w_tot / pe_math.f32_max(canon.target_pdf, 1.0e-12f32)
+                                merged.flags = RESTIR_RFLAG_VALID | RESTIR_RFLAG_VIS_TESTED | RESTIR_RFLAG_VIS_LIT
+                            }
+                        } else if canon_has && a_w > 0.0f32 {
+                            merged.w_sum = a_w
+                            merged.light_id = canon.light_id
+                            merged.sample_uv_packed = canon.sample_uv_packed
+                            merged.target_pdf = canon.target_pdf
+                            merged.pos_age = canon.pos_age
+                            merged.W = a_w / pe_math.f32_max(canon.target_pdf, 1.0e-12f32)
+                            merged.flags = RESTIR_RFLAG_VALID | RESTIR_RFLAG_VIS_TESTED | RESTIR_RFLAG_VIS_LIT
+                        } else {
+                            merged.W = 0.0f32
+                            merged.w_sum = 0.0f32
+                            merged.flags = RESTIR_RFLAG_VALID | RESTIR_RFLAG_VIS_TESTED | RESTIR_RFLAG_FROM_NEIGHBOR
+                        }
+                    } else {
+                        // Branch C (<= 1 shadow ray): canonical sample x_c already visible at r!
+                        // Exact unbiased control-variate against 1 stratified neighbor j* (Partition of Unity = 1.000000).
+                        let w_c_fin = w_tot
+                        let p_c = pe_math.f32_max(1.0f32 - p_n, 1.0e-6f32)
+                        if cfg.unbiased_vis_mis && m_c_unsh > 1.0e-6f32 {
+                            let pick_u = restir_next_f32(mut rng) * c_neighbors
+                            let acc_c = 0.0f32
+                            let j_star = valid_k - 1u64
+                            for i in 0u64..valid_k {
+                                acc_c += slot_conf[i]
+                                if pick_u <= acc_c { j_star = i; break }
+                            }
+                            let ns = gbuf[slot_idx[j_star]]
+                            let (_, p_c_at_j) = restir_eval_surface_radiance_cpu(lights, eye, ns, canon.light_id, canon.sample_uv_packed)
+                            if p_c_at_j > 0.0f32 {
+                                stats.spatial_shadow_rays += 1u64
+                                let nsp_a = restir_f4(ns.pos_depth)
+                                let nsn_a = restir_f4(ns.norm_rough)
+                                let nsp = pe_math.vec3(nsp_a[0u64], nsp_a[1u64], nsp_a[2u64])
+                                let nsn = pe_math.vec3(nsn_a[0u64], nsn_a[1u64], nsn_a[2u64])
+                                let vis_j = restir_trace_visibility_cpu(lights, occluders, cfg.use_shadow_rays, nsp, nsn, canon.light_id, canon.sample_uv_packed, false)
+                                if vis_j < 0.5f32 {
+                                    let denom_ju = ac_canon * canon.target_pdf + c_neighbors * p_c_at_j
+                                    let m_cj_unsh = if denom_ju > 0.0f32 { (ac_canon * canon.target_pdf) / denom_ju } else { 1.0f32 }
+                                    let delta_c = (1.0f32 - m_cj_unsh) * canon.target_pdf * canon.W
+                                    w_c_fin = w_tot + delta_c / p_c
+                                }
+                            }
+                        }
+                        merged.w_sum = w_c_fin
+                        merged.light_id = canon.light_id
+                        merged.sample_uv_packed = canon.sample_uv_packed
+                        merged.target_pdf = canon.target_pdf
+                        merged.pos_age = canon.pos_age
+                        merged.W = w_c_fin / pe_math.f32_max(canon.target_pdf, 1.0e-12f32)
+                        merged.flags = RESTIR_RFLAG_VALID | RESTIR_RFLAG_VIS_TESTED | RESTIR_RFLAG_VIS_LIT
+                    }
+                } else {
+                    merged.W = 0.0f32
+                    merged.w_sum = 0.0f32
+                    merged.flags = RESTIR_RFLAG_VALID | RESTIR_RFLAG_VIS_TESTED
+                }
+            }
+
+            cpu.spatial_res[idx] = merged
+            if merged.W > 0.0f32 && merged.light_id != RESTIR_INVALID_LIGHT {
+                stats.valid_reservoirs += 1u64
+                let (rgb, _) = restir_eval_surface_radiance_cpu(lights, eye, surf, merged.light_id, merged.sample_uv_packed)
+                cpu.radiance_out[idx] = [rgb.x * merged.W, rgb.y * merged.W, rgb.z * merged.W, merged.W]
+            } else {
+                cpu.radiance_out[idx] = [0.0f32; 4]
+            }
+        }
+    }
+
+    // Clean decoupled temporal ping-pong (`prev_temporal <- curr_temporal`): eliminates spatial-to-temporal
+    // shadow-boundary feedback starvation and guarantees zero boiling & exact unbiased convergence!
+    for i in 0u64..n_px {
+        cpu.prev_temporal[i] = cpu.curr_temporal[i]
+        cpu.prev_gbuf[i] = gbuf[i]
+    }
+    cpu.frame_index += 1u32
+    cpu.last_stats = stats
+    stats
+}
+
+/// CPU Reference Volumetric Froxel ReSTIR (Pass 4, 1:1 with `restir_di.wgsl::restir_di_volumetric`).
+@deterministic
+pub fn restir_volumetric_step_cpu(
+    bvh: view RestirLightBvh,
+    occluders: [RestirOccluder],
+    eye: pe_math.Vec3,
+    fwd: pe_math.Vec3,
+    right: pe_math.Vec3,
+    tan_half_y: f32,
+    aspect: f32,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    cfg: RestirDiConfig,
+    frame_idx: u32,
+    temporal_reset: bool,
+    prev_res: [DiReservoir],
+    mut out_res: Vec<DiReservoir>,
+    mut out_scatter: Vec<[f32; 4]>,
+) -> u64 {
+    let up = right.cross(fwd).normalize()
+    let tan_x = tan_half_y * aspect
+    let near_m = pe_math.f32_max(cfg.froxel_near_m, 0.05f32)
+    let far_m = pe_math.f32_max(cfg.froxel_far_m, near_m + 1.0f32)
+    let m_init = std.num.max<u32>(cfg.m_init, 2u32)
+    let m_half = std.num.max<u32>(m_init >> 1u32, 1u32)
+    let m_cap = std.num.clamp<u32>(cfg.m_max_temporal, 2u32, 32u32)
+    let lights = bvh.lights.view_of()
+    let rays = 0u64
+
+    for iz in 0u32..gz {
+        let z_frac = (iz.to_f32() + 0.5f32) / pe_math.f32_max(gz.to_f32(), 1.0f32)
+        let slice_z = near_m * std.f32.pow(far_m / near_m, z_frac)
+        for iy in 0u32..gy {
+            let uv_y = (iy.to_f32() + 0.5f32) / gy.to_f32()
+            let ndc_y = 1.0f32 - uv_y * 2.0f32
+            for ix in 0u32..gx {
+                let cell_idx = ((iz * gy + iy) * gx + ix).to_u64()
+                let uv_x = (ix.to_f32() + 0.5f32) / gx.to_f32()
+                let ndc_x = uv_x * 2.0f32 - 1.0f32
+                let view_off = fwd.add(right.scale(ndc_x * tan_x)).add(up.scale(ndc_y * tan_half_y)).scale(slice_z)
+                let vol_pos = eye.add(view_off)
+                let ray_dir = view_off.normalize()
+
+                let rng = restir_seed((ix * 31u32) ^ iz, (iy * 17u32) ^ (iz << 8u32), frame_idx, 404u32)
+                let owen_s0 = restir_pcg(rng ^ 0x6a09_e667u32)
+                let owen_s1 = restir_pcg(owen_s0 ^ 0xbb67_ae85u32)
+                let v_base = (restir_seed((ix * 31u32) ^ iz, (iy * 17u32) ^ (iz << 8u32), 0u32, 409u32) >> 8u32).to_f32() * (1.0f32 / 16777216.0f32)
+                let v_raw = v_base + frame_idx.to_f32() * 0.6180339887f32
+                let v_shift = v_raw - std.f32.floor(v_raw)
+
+                // Dual-stratum visibility-verified initial RIS (strictly <= 2.0 shadow rays/froxel!)
+                let res = DiReservoir.empty()
+                let w_pair_sum = 0.0f32
+                for st in 0u32..2u32 {
+                    let sub = DiReservoir.empty()
+                    let sh_st_raw = v_shift + st.to_f32() * 0.5f32
+                    let sh_st = sh_st_raw - std.f32.floor(sh_st_raw)
+                    for k in 0u32..m_half {
+                        let ci = k * 2u32 + st
+                        let u_strat = (k.to_f32() + sh_st) / m_half.to_f32()
+                        let (lid, pmf) = restir_bvh_sample_cpu(bvh, vol_pos, pe_math.Vec3.unit_y(), ray_dir, 1.0f32, 0.0f32, cfg.phase_g, cfg.sigma_t, true, u_strat, mut rng)
+                        if lid == RESTIR_INVALID_LIGHT || pmf <= 0.0f32 { continue }
+                        let lt = lights[lid.to_u64()]
+                        let (ur0, vr0) = restir_owen_pair(frame_idx * m_init + ci, owen_s0, owen_s1)
+                        let (ur, vr) = restir_orient_sample_uv_cpu(lt, ur0, vr0, vol_pos)
+                        let uv_packed = restir_pack_uv(ur, vr)
+                        let (uq, vq) = restir_unpack_uv(uv_packed)
+                        let ev_l = restir_sample_light_point_cpu(lt, uq, vq, vol_pos, pe_math.Vec3.unit_y(), true)
+                        if !ev_l.valid { continue }
+                        let (_, tpdf) = restir_eval_volumetric_radiance_cpu(lights, vol_pos, ray_dir, cfg.phase_g, cfg.sigma_t, lid, uv_packed)
+                        if tpdf <= 0.0f32 { continue }
+                        let p_src = pmf / pe_math.f32_max(restir_sample_area_measure_cpu(lt, ev_l.area), 1.0e-6f32)
+                        let rw = tpdf / pe_math.f32_max(p_src, 1.0e-12f32)
+                        sub.w_sum += rw
+                        if restir_next_f32(mut rng) * sub.w_sum < rw {
+                            sub.light_id = lid
+                            sub.sample_uv_packed = uv_packed
+                            sub.target_pdf = tpdf
+                        }
+                    }
+                    if sub.light_id != RESTIR_INVALID_LIGHT && sub.target_pdf > 0.0f32 && sub.w_sum > 0.0f32 {
+                        rays += 1u64
+                        let vis = restir_trace_visibility_cpu(lights, occluders, cfg.use_shadow_rays, vol_pos, pe_math.Vec3.unit_y(), sub.light_id, sub.sample_uv_packed, true)
+                        if vis > 0.0f32 {
+                            let sw = 0.5f32 * (sub.w_sum / m_half.to_f32())
+                            w_pair_sum += sw
+                            if restir_next_f32(mut rng) * w_pair_sum < sw {
+                                res.light_id = sub.light_id
+                                res.sample_uv_packed = sub.sample_uv_packed
+                                res.target_pdf = sub.target_pdf
+                            }
+                        }
+                    }
+                }
+                res.M = 2u32
+                res.w_sum = w_pair_sum
+                if res.light_id != RESTIR_INVALID_LIGHT && res.target_pdf > 0.0f32 && w_pair_sum > 0.0f32 {
+                    res.W = w_pair_sum / res.target_pdf
+                    res.flags = RESTIR_RFLAG_VALID | RESTIR_RFLAG_VOLUMETRIC | RESTIR_RFLAG_VIS_TESTED | RESTIR_RFLAG_VIS_LIT
+                } else {
+                    res.W = 0.0f32
+                    res.w_sum = 0.0f32
+                    res.flags = RESTIR_RFLAG_VALID | RESTIR_RFLAG_VOLUMETRIC | RESTIR_RFLAG_VIS_TESTED
+                }
+
+                // Pure temporal Pairwise MIS reuse across froxel frames (zero spatial feedback boiling!)
+                let temp_res = res
+                if !temporal_reset && cell_idx < prev_res.len() {
+                    let prev = prev_res[cell_idx]
+                    if prev.M > 0u32 {
+                        if prev.M > m_cap { prev.M = m_cap }
+                        let c_c = std.num.max<u32>(res.M, 1u32).to_f32()
+                        let c_p = prev.M.to_f32()
+                        let wc = if res.W > 0.0f32 && res.target_pdf > 0.0f32 && res.light_id != RESTIR_INVALID_LIGHT {
+                            (c_c / (c_c + c_p)) * res.target_pdf * res.W
+                        } else { 0.0f32 }
+                        let wp = 0.0f32
+                        let p_pc = 0.0f32
+                        if prev.W > 0.0f32 && prev.target_pdf > 0.0f32 && prev.light_id != RESTIR_INVALID_LIGHT {
+                            let (_, pp) = restir_eval_volumetric_radiance_cpu(lights, vol_pos, ray_dir, cfg.phase_g, cfg.sigma_t, prev.light_id, prev.sample_uv_packed)
+                            p_pc = pp
+                            if p_pc > 0.0f32 {
+                                let dp = c_c * p_pc + c_p * prev.target_pdf
+                                let mp = if dp > 0.0f32 { (c_p * prev.target_pdf) / dp } else { 0.0f32 }
+                                wp = mp * p_pc * prev.W
+                            }
+                        }
+                        let wt = wc + wp
+                        temp_res = DiReservoir.empty()
+                        temp_res.M = std.num.min<u32>(res.M + prev.M, m_cap)
+                        temp_res.w_sum = wt
+                        if wt > 0.0f32 {
+                            let pick_p = wp > 0.0f32 && (wc <= 0.0f32 || (restir_next_f32(mut rng) * wt < wp))
+                            if pick_p {
+                                temp_res.light_id = prev.light_id
+                                temp_res.sample_uv_packed = prev.sample_uv_packed
+                                temp_res.target_pdf = p_pc
+                                temp_res.W = wt / pe_math.f32_max(p_pc, 1.0e-12f32)
+                                temp_res.pos_age = std.num.min<u32>((prev.pos_age & 0xffffu32) + 1u32, 65535u32)
+                            } else {
+                                temp_res.light_id = res.light_id
+                                temp_res.sample_uv_packed = res.sample_uv_packed
+                                temp_res.target_pdf = res.target_pdf
+                                temp_res.W = wt / pe_math.f32_max(res.target_pdf, 1.0e-12f32)
+                                temp_res.pos_age = 1u32
+                            }
+                            temp_res.flags = RESTIR_RFLAG_VALID | RESTIR_RFLAG_VOLUMETRIC | RESTIR_RFLAG_VIS_TESTED | RESTIR_RFLAG_VIS_LIT
+                        } else {
+                            temp_res.flags = RESTIR_RFLAG_VALID | RESTIR_RFLAG_VOLUMETRIC | RESTIR_RFLAG_VIS_TESTED
+                        }
+                    }
+                }
+                out_res[cell_idx] = temp_res
+
+                if temp_res.W > 0.0f32 && temp_res.light_id != RESTIR_INVALID_LIGHT {
+                    let (rgb, _) = restir_eval_volumetric_radiance_cpu(lights, vol_pos, ray_dir, cfg.phase_g, cfg.sigma_t, temp_res.light_id, temp_res.sample_uv_packed)
+                    out_scatter[cell_idx] = [rgb.x * temp_res.W, rgb.y * temp_res.W, rgb.z * temp_res.W, cfg.sigma_t]
+                } else {
+                    out_scatter[cell_idx] = [0.0f32, 0.0f32, 0.0f32, cfg.sigma_t]
+                }
+            }
+        }
+    }
+    rays
+}
+
+/// Brute-force ground-truth direct lighting reference across ALL `lights` (with `area_grid x area_grid`
+/// stratified quadrature on area lights and exact shadow rays per light).
+@deterministic
+pub fn restir_brute_force_surface_cpu(
+    lights: [RestirLight],
+    occluders: [RestirOccluder],
+    use_shadow_rays: bool,
+    eye: pe_math.Vec3,
+    surf: RestirSurface,
+    area_grid: u32,
+) -> (pe_math.Vec3, u64) {
+    let sp = restir_f4(surf.pos_depth)
+    if sp[3u64] <= 0.0f32 { return (pe_math.Vec3.zero(), 0u64) }
+    let sn = restir_f4(surf.norm_rough)
+    let sa = restir_f4(surf.albedo_metal)
+    let p = pe_math.vec3(sp[0u64], sp[1u64], sp[2u64])
+    let n = pe_math.vec3(sn[0u64], sn[1u64], sn[2u64])
+    let v_raw = eye.sub(p)
+    let v_len = v_raw.length()
+    let v_dir = if v_len > 1.0e-6f32 { v_raw.scale(1.0f32 / v_len) } else { n }
+    let alb = pe_math.vec3(sa[0u64], sa[1u64], sa[2u64])
+    let ag = std.num.max<u32>(area_grid, 1u32)
+    let inv_ag = 1.0f32 / ag.to_f32()
+    let inv_samples = 1.0f32 / (ag * ag).to_f32()
+
+    let sum_r = 0.0f64; let sum_g = 0.0f64; let sum_b = 0.0f64
+    let rays = 0u64
+    for li in 0u64..lights.len() {
+        let lt = lights[li]
+        let kind = lt.kind()
+        if kind < RESTIR_LIGHT_RECT {
+            let ev = restir_sample_light_point_cpu(lt, 0.5f32, 0.5f32, p, n, false)
+            if !ev.valid { continue }
+            rays += 1u64
+            let vis = restir_trace_visibility_cpu(lights, occluders, use_shadow_rays, p, n, li.to_u32(), restir_pack_uv(0.5f32, 0.5f32), false)
+            if vis <= 0.0f32 { continue }
+            let brdf = restir_eval_brdf_cpu(n, v_dir, ev.wi, alb, sn[3u64], sa[3u64])
+            sum_r += (brdf.x * ev.radiance_g.x * vis).to_f64()
+            sum_g += (brdf.y * ev.radiance_g.y * vis).to_f64()
+            sum_b += (brdf.z * ev.radiance_g.z * vis).to_f64()
+        } else {
+            for sy in 0u32..ag {
+                let sv = (sy.to_f32() + 0.5f32) * inv_ag
+                for sx in 0u32..ag {
+                    let su = (sx.to_f32() + 0.5f32) * inv_ag
+                    let uv_p = restir_pack_uv(su, sv)
+                    let (uq, vq) = restir_unpack_uv(uv_p)
+                    let ev = restir_sample_light_point_cpu(lt, uq, vq, p, n, false)
+                    if !ev.valid { continue }
+                    rays += 1u64
+                    let vis = restir_trace_visibility_cpu(lights, occluders, use_shadow_rays, p, n, li.to_u32(), uv_p, false)
+                    if vis <= 0.0f32 { continue }
+                    let brdf = restir_eval_brdf_cpu(n, v_dir, ev.wi, alb, sn[3u64], sa[3u64])
+                    let w_area = ev.area * inv_samples * vis
+                    sum_r += (brdf.x * ev.radiance_g.x * w_area).to_f64()
+                    sum_g += (brdf.y * ev.radiance_g.y * w_area).to_f64()
+                    sum_b += (brdf.z * ev.radiance_g.z * w_area).to_f64()
+                }
+            }
+        }
+    }
+    (pe_math.vec3(sum_r.to_f32(), sum_g.to_f32(), sum_b.to_f32()), rays)
+}
+
+/// Brute-force ground-truth volumetric in-scattering reference across ALL `lights`.
+@deterministic
+pub fn restir_brute_force_volumetric_cpu(
+    lights: [RestirLight],
+    occluders: [RestirOccluder],
+    use_shadow_rays: bool,
+    vol_pos: pe_math.Vec3,
+    ray_dir: pe_math.Vec3,
+    phase_g: f32,
+    sigma_t: f32,
+    area_grid: u32,
+) -> (pe_math.Vec3, u64) {
+    let ag = std.num.max<u32>(area_grid, 1u32)
+    let inv_ag = 1.0f32 / ag.to_f32()
+    let inv_samples = 1.0f32 / (ag * ag).to_f32()
+    let sum_r = 0.0f64; let sum_g = 0.0f64; let sum_b = 0.0f64
+    let rays = 0u64
+
+    for li in 0u64..lights.len() {
+        let lt = lights[li]
+        let kind = lt.kind()
+        if kind < RESTIR_LIGHT_RECT {
+            let uv_p = restir_pack_uv(0.5f32, 0.5f32)
+            let (rgb, pdf) = restir_eval_volumetric_radiance_cpu(lights, vol_pos, ray_dir, phase_g, sigma_t, li.to_u32(), uv_p)
+            if pdf <= 0.0f32 { continue }
+            rays += 1u64
+            let vis = restir_trace_visibility_cpu(lights, occluders, use_shadow_rays, vol_pos, pe_math.Vec3.unit_y(), li.to_u32(), uv_p, true)
+            if vis <= 0.0f32 { continue }
+            sum_r += (rgb.x * vis).to_f64()
+            sum_g += (rgb.y * vis).to_f64()
+            sum_b += (rgb.z * vis).to_f64()
+        } else {
+            for sy in 0u32..ag {
+                let sv = (sy.to_f32() + 0.5f32) * inv_ag
+                for sx in 0u32..ag {
+                    let su = (sx.to_f32() + 0.5f32) * inv_ag
+                    let uv_p = restir_pack_uv(su, sv)
+                    let (uq, vq) = restir_unpack_uv(uv_p)
+                    let ev = restir_sample_light_point_cpu(lt, uq, vq, vol_pos, pe_math.Vec3.unit_y(), true)
+                    if !ev.valid { continue }
+                    let (rgb, pdf) = restir_eval_volumetric_radiance_cpu(lights, vol_pos, ray_dir, phase_g, sigma_t, li.to_u32(), uv_p)
+                    if pdf <= 0.0f32 { continue }
+                    rays += 1u64
+                    let vis = restir_trace_visibility_cpu(lights, occluders, use_shadow_rays, vol_pos, pe_math.Vec3.unit_y(), li.to_u32(), uv_p, true)
+                    if vis <= 0.0f32 { continue }
+                    let wa = ev.area * inv_samples * vis
+                    sum_r += (rgb.x * wa).to_f64()
+                    sum_g += (rgb.y * wa).to_f64()
+                    sum_b += (rgb.z * wa).to_f64()
+                }
+            }
+        }
+    }
+    (pe_math.vec3(sum_r.to_f32(), sum_g.to_f32(), sum_b.to_f32()), rays)
+}
+
+// ---------------------------------------------------------------------------
+// `pe-gpu-abi` Compute Pipelines & GPU Resource Lifecycle (Portable + Subgroups)
+// ---------------------------------------------------------------------------
+
+/// Compiled compute pipelines for all 5 entry points in `restir_di.wgsl`.
+pub struct RestirDiPipelines {
+    pub subgroups: bool
+    pub module: pe_gpu_abi.ShaderModule
+    pub initial: pe_gpu_abi.ComputePipeline
+    pub temporal: pe_gpu_abi.ComputePipeline
+    pub spatial: pe_gpu_abi.ComputePipeline
+    pub shade: pe_gpu_abi.ComputePipeline
+    pub volumetric: pe_gpu_abi.ComputePipeline
+}
+
+pub fn RestirDiPipelines.new_with_subgroups(
+    mut d: pe_gpu_abi.GpuDevice,
+    subgroups: bool,
+) -> RestirDiPipelines fails { ShaderError, pe_gpu_abi.AbiError } {
+    let src = restir_di_shader_wgsl(subgroups)?
+    let module = d.create_shader_module(if subgroups { "restir_di_subgroups" } else { "restir_di_portable" }, src)?
+    RestirDiPipelines {
+        subgroups
+        module
+        initial: d.create_compute_pipeline(0u32, module, "restir_di_initial", false)?
+        temporal: d.create_compute_pipeline(0u32, module, "restir_di_temporal", false)?
+        spatial: d.create_compute_pipeline(0u32, module, "restir_di_spatial", false)?
+        shade: d.create_compute_pipeline(0u32, module, "restir_di_shade", false)?
+        volumetric: d.create_compute_pipeline(0u32, module, "restir_di_volumetric", false)?
+    }
+}
+
+pub fn RestirDiPipelines.new(mut d: pe_gpu_abi.GpuDevice) -> RestirDiPipelines fails { ShaderError, pe_gpu_abi.AbiError } {
+    RestirDiPipelines.new_with_subgroups(mut d, d.has_subgroups())?
+}
+
+pub fn RestirDiPipelines.leave(p: RestirDiPipelines, mut k: Keeper) {
+    k.let_go([
+        p.module.lease, p.initial.lease, p.temporal.lease,
+        p.spatial.lease, p.shade.lease, p.volumetric.lease,
+    ])
+}
+
+/// GPU storage & uniform buffers and auto-layout bind groups for all ReSTIR DI compute passes.
+/// Strictly <= 6 storage buffers bound in every compute pass (<= 8 WebGPU portable limit!).
+pub struct RestirDiGpuResources {
+    pub width: u32
+    pub height: u32
+    pub max_lights: u32
+    pub max_nodes: u32
+    pub max_occluders: u32
+    pub froxel_x: u32
+    pub froxel_y: u32
+    pub froxel_z: u32
+    pub params_buf: pe_gpu_abi.Buffer
+    pub camera_buf: pe_gpu_abi.Buffer
+    pub lights_buf: pe_gpu_abi.Buffer
+    pub bvh_buf: pe_gpu_abi.Buffer
+    pub gbuf_a: pe_gpu_abi.Buffer
+    pub gbuf_b: pe_gpu_abi.Buffer
+    pub occluders_buf: pe_gpu_abi.Buffer
+    pub res_a: pe_gpu_abi.Buffer
+    pub res_b: pe_gpu_abi.Buffer
+    pub res_spatial: pe_gpu_abi.Buffer
+    pub radiance_buf: pe_gpu_abi.Buffer
+    pub vol_res_a: pe_gpu_abi.Buffer
+    pub vol_res_b: pe_gpu_abi.Buffer
+    pub vol_out_buf: pe_gpu_abi.Buffer
+    // Ping-pong bind groups (slot 0: curr=A, prev=B; slot 1: curr=B, prev=A)
+    pub init_bg_0: pe_gpu_abi.BindGroup
+    pub init_bg_1: pe_gpu_abi.BindGroup
+    pub temp_bg_0: pe_gpu_abi.BindGroup
+    pub temp_bg_1: pe_gpu_abi.BindGroup
+    pub spat_bg_0: pe_gpu_abi.BindGroup
+    pub spat_bg_1: pe_gpu_abi.BindGroup
+    pub shade_bg_0: pe_gpu_abi.BindGroup
+    pub shade_bg_1: pe_gpu_abi.BindGroup
+    pub vol_bg_0: pe_gpu_abi.BindGroup
+    pub vol_bg_1: pe_gpu_abi.BindGroup
+}
+
+pub fn RestirDiGpuResources.new(
+    mut k: Keeper,
+    pipes: view RestirDiPipelines,
+    width: u32,
+    height: u32,
+    max_lights: u32,
+    max_occluders: u32,
+    froxel_x: u32,
+    froxel_y: u32,
+    froxel_z: u32,
+) -> RestirDiGpuResources fails { KeepError, pe_gpu_abi.AbiError } {
+    let w = std.num.max<u32>(width, 1u32)
+    let h = std.num.max<u32>(height, 1u32)
+    let px_count = (w * h).to_u64()
+    let l_cap = std.num.clamp<u32>(max_lights, 1u32, RESTIR_MAX_LIGHTS)
+    let n_cap = std.num.max<u32>(l_cap * 2u32, 16u32)
+    let o_cap = std.num.max<u32>(max_occluders, 1u32)
+    let fx = std.num.max<u32>(froxel_x, 1u32)
+    let fy = std.num.max<u32>(froxel_y, 1u32)
+    let fz = std.num.max<u32>(froxel_z, 1u32)
+    let vol_cells = (fx * fy * fz).to_u64()
+
+    let params_buf = k.buffer(.Rest, "restir params", std.GpuLayout.gpu_size<RestirParamsGpu>(), gpu.BUF_UNIFORM)?
+    let camera_buf = k.buffer(.Rest, "restir camera", std.GpuLayout.gpu_size<RestirCameraGpu>(), gpu.BUF_UNIFORM)?
+    let lights_buf = k.buffer(.Rest, "restir lights", l_cap.to_u64() * std.GpuLayout.gpu_size<RestirLight>(), gpu.BUF_STORAGE)?
+    let bvh_buf = k.buffer(.Rest, "restir bvh", n_cap.to_u64() * std.GpuLayout.gpu_size<RestirLightNode>(), gpu.BUF_STORAGE)?
+    let gbuf_a = k.buffer(.Rest, "restir gbuf a", px_count * std.GpuLayout.gpu_size<RestirSurface>(), gpu.BUF_STORAGE)?
+    let gbuf_b = k.buffer(.Rest, "restir gbuf b", px_count * std.GpuLayout.gpu_size<RestirSurface>(), gpu.BUF_STORAGE)?
+    let occluders_buf = k.buffer(.Rest, "restir occluders", o_cap.to_u64() * std.GpuLayout.gpu_size<RestirOccluder>(), gpu.BUF_STORAGE)?
+    let res_a = k.buffer(.Rest, "restir res a", px_count * std.GpuLayout.gpu_size<DiReservoir>(), gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let res_b = k.buffer(.Rest, "restir res b", px_count * std.GpuLayout.gpu_size<DiReservoir>(), gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let res_spatial = k.buffer(.Rest, "restir res spatial", px_count * std.GpuLayout.gpu_size<DiReservoir>(), gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let radiance_buf = k.buffer(.Rest, "restir radiance out", px_count * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let vol_res_a = k.buffer(.Rest, "restir vol res a", vol_cells * std.GpuLayout.gpu_size<DiReservoir>(), gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let vol_res_b = k.buffer(.Rest, "restir vol res b", vol_cells * std.GpuLayout.gpu_size<DiReservoir>(), gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let vol_out_buf = k.buffer(.Rest, "restir vol out", vol_cells * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+
+    // Pass 1 bind groups: write initial reservoirs into ping-pong `res_a`/`res_b` (5 storage buffers <= 8)
+    let init_bg_0 = k.dev.create_bind_group(pipes.initial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(2u32, lights_buf), whole(3u32, bvh_buf),
+        whole(4u32, gbuf_a), whole(6u32, occluders_buf), whole(8u32, res_a),
+    ])?
+    let init_bg_1 = k.dev.create_bind_group(pipes.initial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(2u32, lights_buf), whole(3u32, bvh_buf),
+        whole(4u32, gbuf_b), whole(6u32, occluders_buf), whole(8u32, res_b),
+    ])?
+
+    // Pass 2 bind groups: merge prev temporal (`res_b`/`res_a`) + init (`res_a`/`res_b`) in-place (5 storage buffers <= 8)
+    let temp_bg_0 = k.dev.create_bind_group(pipes.temporal.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(2u32, lights_buf), whole(4u32, gbuf_a),
+        whole(5u32, gbuf_b), whole(7u32, res_b), whole(8u32, res_a),
+    ])?
+    let temp_bg_1 = k.dev.create_bind_group(pipes.temporal.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(2u32, lights_buf), whole(4u32, gbuf_b),
+        whole(5u32, gbuf_a), whole(7u32, res_a), whole(8u32, res_b),
+    ])?
+
+    // Pass 3 bind groups: unbiased spatial reuse `res_a`/`res_b` -> `res_spatial` + `radiance_buf` (6 storage buffers <= 8)
+    let spat_bg_0 = k.dev.create_bind_group(pipes.spatial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(2u32, lights_buf), whole(4u32, gbuf_a),
+        whole(6u32, occluders_buf), whole(7u32, res_a), whole(8u32, res_spatial),
+        whole(9u32, radiance_buf),
+    ])?
+    let spat_bg_1 = k.dev.create_bind_group(pipes.spatial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(2u32, lights_buf), whole(4u32, gbuf_b),
+        whole(6u32, occluders_buf), whole(7u32, res_b), whole(8u32, res_spatial),
+        whole(9u32, radiance_buf),
+    ])?
+
+    // Shade pass bind groups (5 storage buffers <= 8)
+    let shade_bg_0 = k.dev.create_bind_group(pipes.shade.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(2u32, lights_buf), whole(4u32, gbuf_a),
+        whole(6u32, occluders_buf), whole(7u32, res_spatial), whole(9u32, radiance_buf),
+    ])?
+    let shade_bg_1 = k.dev.create_bind_group(pipes.shade.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(2u32, lights_buf), whole(4u32, gbuf_b),
+        whole(6u32, occluders_buf), whole(7u32, res_spatial), whole(9u32, radiance_buf),
+    ])?
+
+    // Pass 4 volumetric froxel bind groups (6 storage buffers <= 8)
+    let vol_bg_0 = k.dev.create_bind_group(pipes.volumetric.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(1u32, camera_buf), whole(2u32, lights_buf),
+        whole(3u32, bvh_buf), whole(6u32, occluders_buf), whole(7u32, vol_res_b),
+        whole(8u32, vol_res_a), whole(9u32, vol_out_buf),
+    ])?
+    let vol_bg_1 = k.dev.create_bind_group(pipes.volumetric.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(1u32, camera_buf), whole(2u32, lights_buf),
+        whole(3u32, bvh_buf), whole(6u32, occluders_buf), whole(7u32, vol_res_a),
+        whole(8u32, vol_res_b), whole(9u32, vol_out_buf),
+    ])?
+
+    RestirDiGpuResources {
+        width: w, height: h, max_lights: l_cap, max_nodes: n_cap, max_occluders: o_cap
+        froxel_x: fx, froxel_y: fy, froxel_z: fz
+        params_buf, camera_buf, lights_buf, bvh_buf, gbuf_a, gbuf_b, occluders_buf
+        res_a, res_b, res_spatial, radiance_buf, vol_res_a, vol_res_b, vol_out_buf
+        init_bg_0, init_bg_1, temp_bg_0, temp_bg_1, spat_bg_0, spat_bg_1
+        shade_bg_0, shade_bg_1, vol_bg_0, vol_bg_1
+    }
+}
+
+/// Uploads parameters, camera, Light BVH, lights, current G-buffer, and occluders for ping-pong `slot` (0 or 1).
+pub fn RestirDiGpuResources.upload_frame(
+    res: view RestirDiGpuResources,
+    mut d: pe_gpu_abi.GpuDevice,
+    params: RestirParamsGpu,
+    camera: RestirCameraGpu,
+    bvh: view RestirLightBvh,
+    gbuf: [RestirSurface],
+    occluders: [RestirOccluder],
+    slot: u32,
+) fails { pe_gpu_abi.AbiError } {
+    let p_bytes = std.pod.to_bytes<RestirParamsGpu>(params)
+    let c_bytes = std.pod.to_bytes<RestirCameraGpu>(camera)
+    d.queue_write_buffer(res.params_buf, 0u32, p_bytes.view_of())?
+    d.queue_write_buffer(res.camera_buf, 0u32, c_bytes.view_of())?
+    if !bvh.lights.is_empty() {
+        let l_bytes = std.pod.slice_to_bytes<RestirLight>(bvh.lights.view_of())
+        d.queue_write_buffer(res.lights_buf, 0u32, l_bytes.view_of())?
+    }
+    if !bvh.nodes.is_empty() {
+        let n_bytes = std.pod.slice_to_bytes<RestirLightNode>(bvh.nodes.view_of())
+        d.queue_write_buffer(res.bvh_buf, 0u32, n_bytes.view_of())?
+    }
+    if !gbuf.is_empty() {
+        let g_bytes = std.pod.slice_to_bytes<RestirSurface>(gbuf)
+        let target_g = if (slot & 1u32) == 0u32 { res.gbuf_a } else { res.gbuf_b }
+        d.queue_write_buffer(target_g, 0u32, g_bytes.view_of())?
+    }
+    if !occluders.is_empty() {
+        let o_bytes = std.pod.slice_to_bytes<RestirOccluder>(occluders)
+        d.queue_write_buffer(res.occluders_buf, 0u32, o_bytes.view_of())?
+    }
+}
+
+/// Encodes Pass 1 (`restir_di_initial`) + Pass 2 (`restir_di_temporal`) + Pass 3 (`restir_di_spatial`).
+pub fn RestirDiGpuResources.record_surface_passes(
+    res: view RestirDiGpuResources,
+    pipes: view RestirDiPipelines,
+    mut e: pe_gpu_abi.CommandEncoder,
+    slot: u32,
+    include_shade: bool,
+) {
+    let gx = (res.width + 7u32) / 8u32
+    let gy = (res.height + 7u32) / 8u32
+    let s0 = (slot & 1u32) == 0u32
+
+    e.begin_wide_compute("restir_di_initial", .None)
+    e.set_compute_pipeline(pipes.initial)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, if s0 { res.init_bg_0 } else { res.init_bg_1 }, [])
+    e.dispatch_workgroups(gx, gy, 1u32)
+    e.end_compute_pass()
+
+    e.begin_wide_compute("restir_di_temporal", .None)
+    e.set_compute_pipeline(pipes.temporal)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, if s0 { res.temp_bg_0 } else { res.temp_bg_1 }, [])
+    e.dispatch_workgroups(gx, gy, 1u32)
+    e.end_compute_pass()
+
+    e.begin_wide_compute("restir_di_spatial", .None)
+    e.set_compute_pipeline(pipes.spatial)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, if s0 { res.spat_bg_0 } else { res.spat_bg_1 }, [])
+    e.dispatch_workgroups(gx, gy, 1u32)
+    e.end_compute_pass()
+
+    if include_shade {
+        e.begin_wide_compute("restir_di_shade", .None)
+        e.set_compute_pipeline(pipes.shade)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, if s0 { res.shade_bg_0 } else { res.shade_bg_1 }, [])
+        e.dispatch_workgroups(gx, gy, 1u32)
+        e.end_compute_pass()
+    }
+}
+
+/// Encodes Pass 4 (`restir_di_volumetric`) over the 3D froxel grid.
+pub fn RestirDiGpuResources.record_volumetric_pass(
+    res: view RestirDiGpuResources,
+    pipes: view RestirDiPipelines,
+    mut e: pe_gpu_abi.CommandEncoder,
+    slot: u32,
+) {
+    let s0 = (slot & 1u32) == 0u32
+    e.begin_wide_compute("restir_di_volumetric", .None)
+    e.set_compute_pipeline(pipes.volumetric)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, if s0 { res.vol_bg_0 } else { res.vol_bg_1 }, [])
+    e.dispatch_workgroups((res.froxel_x + 3u32) / 4u32, (res.froxel_y + 3u32) / 4u32, (res.froxel_z + 3u32) / 4u32)
+    e.end_compute_pass()
+}
+
+/// Builds a `RestirParamsGpu` uniform block matching `RestirDiConfig` and active scene counts.
+pub fn restir_make_params(
+    width: u32,
+    height: u32,
+    bvh: view RestirLightBvh,
+    occluder_count: u32,
+    froxel_dims: [u32; 3],
+    eye: pe_math.Vec3,
+    cfg: RestirDiConfig,
+    frame_idx: u32,
+    temporal_reset: bool,
+    write_radiance: bool,
+) -> RestirParamsGpu {
+    let pflags = (if cfg.unbiased_vis_mis { RESTIR_PFLAG_UNBIASED_VIS_MIS } else { 0u32 })
+        | (if write_radiance { RESTIR_PFLAG_WRITE_RADIANCE } else { 0u32 })
+        | (if temporal_reset { RESTIR_PFLAG_TEMPORAL_RESET } else { 0u32 })
+        | (if cfg.use_shadow_rays { RESTIR_PFLAG_USE_SHADOW_RAYS } else { 0u32 })
+    let packed_f = (pflags & 0xffffu32) | ((occluder_count & 0xffffu32) << 16u32)
+    RestirParamsGpu {
+        screen_dims: u32x4(width, height, bvh.lights.len().to_u32(), bvh.nodes.len().to_u32())
+        frame_cfg: u32x4(
+            frame_idx,
+            std.num.max<u32>(cfg.m_init, 1u32),
+            std.num.clamp<u32>(cfg.m_max_temporal, 1u32, RESTIR_MAX_TEMPORAL_M),
+            std.num.min<u32>(cfg.spatial_neighbors, 6u32),
+        )
+        froxel_dims: u32x4(froxel_dims[0u64], froxel_dims[1u64], froxel_dims[2u64], packed_f)
+        camera_pos_radius: f32x4(eye.x, eye.y, eye.z, cfg.spatial_radius_px)
+        froxel_range_g: f32x4(cfg.froxel_near_m, cfg.froxel_far_m, cfg.phase_g, cfg.sigma_t)
+        thresholds: f32x4(cfg.normal_dot_min, cfg.depth_rel_max, cfg.jacobian_max, 1.0f32)
+    }
+}
+
+/// Builds a `RestirCameraGpu` uniform block for volumetric froxel world reconstruction.
+pub fn restir_make_camera(
+    inv_clip: pe_math.Mat4,
+    fwd: pe_math.Vec3,
+    right: pe_math.Vec3,
+    tan_half_y: f32,
+    aspect: f32,
+) -> RestirCameraGpu {
+    let f = fwd.normalize()
+    let r = right.normalize()
+    RestirCameraGpu {
+        inv_clip: Mat4Gpu.from_mat4(inv_clip)
+        cam_forward_tan: f32x4(f.x, f.y, f.z, tan_half_y)
+        cam_right_aspect: f32x4(r.x, r.y, r.z, aspect)
+    }
+}
+
+/// Releases every GPU buffer and bind group cleanly with zero lease leaks.
+pub fn RestirDiGpuResources.leave(res: RestirDiGpuResources, mut k: Keeper) {
+    k.release_buffer(.Rest, res.params_buf)
+    k.release_buffer(.Rest, res.camera_buf)
+    k.release_buffer(.Rest, res.lights_buf)
+    k.release_buffer(.Rest, res.bvh_buf)
+    k.release_buffer(.Rest, res.gbuf_a)
+    k.release_buffer(.Rest, res.gbuf_b)
+    k.release_buffer(.Rest, res.occluders_buf)
+    k.release_buffer(.Rest, res.res_a)
+    k.release_buffer(.Rest, res.res_b)
+    k.release_buffer(.Rest, res.res_spatial)
+    k.release_buffer(.Rest, res.radiance_buf)
+    k.release_buffer(.Rest, res.vol_res_a)
+    k.release_buffer(.Rest, res.vol_res_b)
+    k.release_buffer(.Rest, res.vol_out_buf)
+    k.let_go([
+        res.init_bg_0.lease, res.init_bg_1.lease,
+        res.temp_bg_0.lease, res.temp_bg_1.lease,
+        res.spat_bg_0.lease, res.spat_bg_1.lease,
+        res.shade_bg_0.lease, res.shade_bg_1.lease,
+        res.vol_bg_0.lease, res.vol_bg_1.lease,
+    ])
+}

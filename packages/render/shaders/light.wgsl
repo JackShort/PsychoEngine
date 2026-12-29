@@ -143,6 +143,21 @@ fn lamp_unshadowed_weight(index:u32,p:vec3f,n:vec3f)->f32{
 }
 fn lamp_sample(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32)->Incident{return lamp_sample_at(index,p,n,side,mode,0.);}
 fn local_light(index:u32,p:vec3f,n:vec3f,gn:vec3f)->Incident{return lamp_sample(index,p,n,gn,0u);}
+// Opt-in MegaLights / Spatiotemporal ReSTIR DI reservoir sampling hook for `OESceneLamp` scenes.
+// Pure helper takes resolved reservoir fields (`light_id`, unbiased weight `W`, and flags) so
+// existing `Painter` pipelines keep zero extra `@group(0)` bindings and 100% bit-exact default lighting.
+const RESTIR_DI_INVALID_ID:u32=0xffffffffu;
+fn restir_di_unpack_sample_uv(packed:u32)->vec2f{
+   return vec2f(f32(packed&0xffffu)*(1./65535.),f32((packed>>16u)&0xffffu)*(1./65535.));
+}
+fn restir_di_lamp_incident(light_id:u32,weight_w:f32,p:vec3f,n:vec3f,gn:vec3f,mode:u32)->Incident{
+   var empty:Incident;
+   if (light_id==RESTIR_DI_INVALID_ID)||(light_id>=f.counts.z)||!(weight_w>0.){return empty;}
+   var inc=lamp_sample_at(light_id,p,n,gn,mode|32u,0.);
+   if all(inc.radiance<=vec3f(0.)){return empty;}
+   inc.radiance*=weight_w;
+   return inc;
+}
 // Probe updates take the plain comparison: they average many directions.
 fn lamps(p:vec3f,n:vec3f)->vec3f{
    if !oe_has(oe_lamps)||f.counts.z==0u{return vec3f(0.);}

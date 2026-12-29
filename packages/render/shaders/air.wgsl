@@ -311,3 +311,20 @@ fn resolve_medium(base:vec3f,uv:vec2f,d:f32)->vec3f{
     let air=textureSampleLevel(integrated_medium,interpolate_color,vec3f(uv,z),0.);
     return base*air.a+air.rgb;
 }
+// Opt-in ReSTIR DI volumetric reservoir evaluation hook for froxel fog / translucent media.
+// Zero extra `@group(0)` bindings; existing `air_lamps` and `inject_medium` remain 100% bit-exact.
+fn restir_di_air_reservoir(light_id:u32,weight_w:f32,p:vec3f,ray:vec3f,sigma:f32,phase_g:f32)->vec3f{
+    if (light_id==0xffffffffu)||(light_id>=f.counts.z)||!(weight_w>0.){return vec3f(0.);}
+    let lamp=lights[light_id];
+    if lamp.cone.y<=0.{return vec3f(0.);}
+    let delta=lamp.pos_radius.xyz-p;
+    let dd=dot(delta,delta);
+    if (dd>=sq(lamp.pos_radius.w))||(dd<1e-6){return vec3f(0.);}
+    let dist_v=sqrt(dd);
+    let wi=delta/dist_v;
+    let power=source_power(lamp,wi,dd)*lamp.cone.y;
+    if all(power<=vec3f(0.)){return vec3f(0.);}
+    let phase=medium_phase(dot(ray,wi),phase_g);
+    let vis=local_visibility(light_id,lamp,p,vec3f(0.));
+    return min(power,vec3f(50.))*(vis*phase*exp(-sigma*dist_v)*weight_w);
+}

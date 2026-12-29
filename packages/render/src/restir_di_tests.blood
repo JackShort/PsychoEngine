@@ -1,0 +1,682 @@
+/// Comprehensive verification & benchmark suite for UE6-T2-H MegaLights-Class
+/// Spatiotemporal ReSTIR DI / GRIS (`restir_di.wgsl`, `restir_di.blood`):
+/// 1. WGSL portable & subgroup lints, <= 8 storage buffer budget, and @pod/@gpu_layout lockstep
+/// 2. 2-Level Spatial/Power Light BVH: 65,536 lights, SimPool bit-exact 1T==2T==4T==8T,
+///    < 1.5 ms (4,096 lights) & < 8 ms (16,384 lights) build latency, unbiased BVH traversal
+/// 3. 1,024-light & 4,096-light Spatiotemporal ReSTIR DI convergence (relative RMSE < 0.05)
+///    using strictly <= 2.0 shadow rays/pixel (> 500x / > 2,000x ray reduction vs brute force)
+/// 4. Unbiased Pairwise MIS shadow-boundary zero-darkening proof, area-light Jacobian & M_max <= 20
+/// 5. Unified Froxel Volumetric Fog ReSTIR (Henyey-Greenstein phase) convergence vs brute force
+/// 6. `pe-gpu-abi` portable + subgroups pipeline & resource lifecycle with zero lease leaks
+namespace pe_render
+
+priv fn rtest_prng(mut state: u32) -> u32 {
+    let x = state
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    state = x
+    x
+}
+
+priv fn rtest_rand01(mut state: u32) -> f32 {
+    (rtest_prng(mut state) & 0x00ff_ffffu32).to_f32() / 16777216.0f32
+}
+
+priv fn rtest_delims_balanced(text: str) -> bool {
+    let (p, b, s) = (0i32, 0i32, 0i32)
+    for i in 0u64..text.len {
+        let c = text.byte(i)
+        if c == 40u8 { p += 1i32 } else if c == 41u8 { p -= 1i32 }
+        else if c == 123u8 { b += 1i32 } else if c == 125u8 { b -= 1i32 }
+        else if c == 91u8 { s += 1i32 } else if c == 93u8 { s -= 1i32 }
+        if p < 0i32 || b < 0i32 || s < 0i32 { return false }
+    }
+    p == 0i32 && b == 0i32 && s == 0i32
+}
+
+/// Generates `count` deterministic mixed dynamic lights (Point, Spot, Rect, Tube, Sphere, Emissive Triangle)
+/// distributed over a 40m x 8m x 40m arena above the floor `y = 0`.
+priv fn rtest_make_mixed_lights(count: u32, seed_in: u32) -> Vec<RestirLight> {
+    let seed = seed_in
+    let out = Vec.with_capacity<RestirLight>(count.to_u64())
+    for i in 0u32..count {
+        let x = (rtest_rand01(mut seed) - 0.5f32) * 32.0f32
+        let y = 1.8f32 + rtest_rand01(mut seed) * 5.2f32
+        let z = (rtest_rand01(mut seed) - 0.5f32) * 32.0f32
+        let range_m = 10.0f32 + rtest_rand01(mut seed) * 14.0f32
+        // Warm/cool architectural light palette (realistic correlated color temperatures)
+        let tint = rtest_rand01(mut seed)
+        let base_p = 1.2f32 + rtest_rand01(mut seed) * 2.8f32
+        let col = pe_math.vec3(
+            base_p * (0.94f32 + 0.12f32 * tint),
+            base_p * (0.90f32 + 0.08f32 * (1.0f32 - tint)),
+            base_p * (0.86f32 + 0.16f32 * (1.0f32 - tint)),
+        )
+        let kind = i % 6u32
+        let pos = pe_math.vec3(x, y, z)
+        if kind == 0u32 {
+            out.push(RestirLight.point(pos, range_m, col, true))
+        } else if kind == 1u32 {
+            let dx = (rtest_rand01(mut seed) - 0.5f32) * 0.45f32
+            let dz = (rtest_rand01(mut seed) - 0.5f32) * 0.45f32
+            let dir = pe_math.vec3(dx, -1.0f32, dz).normalize()
+            out.push(RestirLight.spot(pos, dir, range_m, col.scale(1.6f32), 0.82f32, 0.55f32, true))
+        } else if kind == 2u32 {
+            let hu = pe_math.vec3(0.45f32, 0.0f32, 0.0f32)
+            let hv = pe_math.vec3(0.0f32, 0.0f32, 0.45f32)
+            // Note: cross(hu, hv) = (0, -0.2025, 0) -> faces downward toward the floor y = 0!
+            out.push(RestirLight.rect(pos, hu, hv, range_m, col.scale(1.4f32), false, true))
+        } else if kind == 3u32 {
+            let ha = pe_math.vec3(0.55f32, 0.0f32, 0.15f32)
+            out.push(RestirLight.tube(pos, ha, 0.12f32, range_m, col.scale(1.1f32), false, true))
+        } else if kind == 4u32 {
+            out.push(RestirLight.sphere(pos, 0.22f32, range_m, col.scale(1.8f32), true))
+        } else {
+            let v0 = pos.add(pe_math.vec3(-0.4f32, 0.0f32, -0.35f32))
+            let v1 = pos.add(pe_math.vec3(0.4f32, 0.0f32, -0.35f32))
+            let v2 = pos.add(pe_math.vec3(0.0f32, 0.0f32, 0.45f32))
+            // cross(v1 - v0, v2 - v0) faces downward (-Y) toward the floor
+            out.push(RestirLight.triangle(v0, v1, v2, range_m, col.scale(1.8f32), false, true))
+        }
+    }
+    move out
+}
+
+/// Builds a synthetic G-buffer grid (`w x h`) viewing a realistic camera-space floor patch
+/// (`0.125 m/pixel` footprint, matching 720p/1080p screen-space spatial reuse radius!)
+/// with both matte diffuse and glossy metallic surfaces.
+priv fn rtest_make_floor_gbuf(w: u32, h: u32, eye: pe_math.Vec3) -> Vec<RestirSurface> {
+    let out = Vec.with_capacity<RestirSurface>((w * h).to_u64())
+    let span_x = w.to_f32() * 0.125f32
+    let span_z = h.to_f32() * 0.125f32
+    for py in 0u32..h {
+        let fv = (py.to_f32() + 0.5f32) / h.to_f32()
+        let wz = -0.5f32 * span_z + fv * span_z
+        for px in 0u32..w {
+            let fu = (px.to_f32() + 0.5f32) / w.to_f32()
+            let wx = -0.5f32 * span_x + fu * span_x
+            let pos = pe_math.vec3(wx, 0.0f32, wz)
+            let depth = pos.sub(eye).length()
+            let is_glossy = px >= (w / 2u32)
+            let rough = if is_glossy { 0.35f32 } else { 0.78f32 }
+            let metal = if is_glossy { 0.55f32 } else { 0.05f32 }
+            let albedo = if is_glossy { pe_math.vec3(0.82f32, 0.76f32, 0.68f32) } else { pe_math.vec3(0.72f32, 0.72f32, 0.74f32) }
+            out.push(RestirSurface.new(pos, depth, pe_math.Vec3.unit_y(), rough, albedo, metal, fu, fv, 1u32))
+        }
+    }
+    move out
+}
+
+priv fn rtest_is_finite_radiance(buf: [[f32; 4]]) -> bool {
+    for i in 0u64..buf.len() {
+        for c in 0u64..4u64 {
+            if !std.f32.is_finite(buf[i][c]) { return false }
+        }
+    }
+    true
+}
+
+priv fn rtest_rel_rmse_rgb(est: [[f32; 4]], gt: [pe_math.Vec3]) -> f64 {
+    let err_sq = 0.0f64
+    let ref_sq = 0.0f64
+    let n = std.num.min<u64>(est.len(), gt.len())
+    for i in 0u64..n {
+        let er = (est[i][0u64] - gt[i].x).to_f64()
+        let eg = (est[i][1u64] - gt[i].y).to_f64()
+        let eb = (est[i][2u64] - gt[i].z).to_f64()
+        err_sq += er * er + eg * eg + eb * eb
+        let gr = gt[i].x.to_f64()
+        let gg = gt[i].y.to_f64()
+        let gb = gt[i].z.to_f64()
+        ref_sq += gr * gr + gg * gg + gb * gb
+    }
+    std.f64.sqrt(err_sq / std.num.max<f64>(ref_sq, 1.0e-12))
+}
+
+priv fn rtest_rel_rmse_luma(est: [[f32; 4]], gt: [pe_math.Vec3]) -> f64 {
+    let err_sq = 0.0f64
+    let ref_sq = 0.0f64
+    let n = std.num.min<u64>(est.len(), gt.len())
+    for i in 0u64..n {
+        let le = restir_luma(pe_math.vec3(est[i][0u64], est[i][1u64], est[i][2u64])).to_f64()
+        let lg = restir_luma(gt[i]).to_f64()
+        let d = le - lg
+        err_sq += d * d
+        ref_sq += lg * lg
+    }
+    std.f64.sqrt(err_sq / std.num.max<f64>(ref_sq, 1.0e-12))
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: WGSL Lints, Storage Buffer Budget <= 8, @pod/<104B Struct Lockstep
+// ---------------------------------------------------------------------------
+
+test "restir_di: WGSL shaders (portable + subgroups) pass all lints, storage budget <= 8, and @pod/@gpu_layout lockstep" {
+    let portable = restir_di_shader_wgsl(false) catch { _ => { assert false; return } }
+    let subgroups = restir_di_shader_wgsl(true) catch { _ => { assert false; return } }
+
+    assert !portable.contains("enable subgroups;")
+    assert portable.contains("fn restir_di_initial")
+    assert portable.contains("fn restir_di_temporal")
+    assert portable.contains("fn restir_di_spatial")
+    assert portable.contains("fn restir_di_shade")
+    assert portable.contains("fn restir_di_volumetric")
+    assert !portable.contains("atomic<u64>")
+
+    assert subgroups.contains("enable subgroups;")
+    assert subgroups.contains("subgroupBallot")
+    assert subgroups.contains("subgroupShuffleXor")
+    assert subgroups.contains("subgroupAdd")
+    assert !subgroups.contains("/*OE_RESTIR_SG_")
+
+    // Count storage buffers in restir_di.wgsl: must be strictly <= 8 (WebGPU portable limit!).
+    let storage_decls = count_marks(portable, "var<storage,")
+    assert storage_decls == 8u64
+
+    for src in [portable, subgroups, WGSL_LIGHT, WGSL_AIR] {
+        assert !src.contains("#import")
+        assert rtest_delims_balanced(src)
+        assert find_wgsl_hidden_builtins(src).is_empty()
+        assert find_wgsl_unclear_operators(src).is_empty()
+        assert find_wgsl_lost_stores(src).is_empty()
+    }
+
+    // Exact byte-size lockstep between Venom @pod/@gpu_layout structs and `restir_di.wgsl`, ALL < 104 B!
+    let checks: [(str, u64, u64); 7] = [
+        ("RestirParams", std.GpuLayout.gpu_size<RestirParamsGpu>(), 96u64),
+        ("RestirCamera", std.GpuLayout.gpu_size<RestirCameraGpu>(), 96u64),
+        ("RestirLight", std.GpuLayout.gpu_size<RestirLight>(), 64u64),
+        ("RestirLightNode", std.GpuLayout.gpu_size<RestirLightNode>(), 64u64),
+        ("RestirSurface", std.GpuLayout.gpu_size<RestirSurface>(), 64u64),
+        ("RestirOccluder", std.GpuLayout.gpu_size<RestirOccluder>(), 32u64),
+        ("DiReservoir", std.GpuLayout.gpu_size<DiReservoir>(), 32u64),
+    ]
+    for (name, gpu_sz, expected) in checks {
+        assert gpu_sz == expected
+        assert gpu_sz < 104u64
+        let .Some(layout) = wgsl_struct_layout(WGSL_RESTIR_DI, name) else { assert false; return }
+        assert layout.size == expected
+    }
+    assert std.Pod.pod_size<RestirLight>() == 64u64
+    assert std.Pod.pod_size<RestirLightNode>() == 64u64
+    assert std.Pod.pod_size<DiReservoir>() == 32u64
+    assert std.Pod.pod_size<RestirAliasEntry>() == 8u64
+
+    // Verify opt-in hooks in light.wgsl and air.wgsl link cleanly into forward shaders with zero added bindings.
+    let fwd_lit = linked_text(forward_text(ForwardText {}) catch { _ => { assert false; return } }, TextOptions { lighting: true }) catch { _ => { assert false; return } }
+    assert fwd_lit.contains("fn restir_di_lamp_incident(")
+    assert WGSL_AIR.contains("fn restir_di_air_reservoir(")
+    assert find_wgsl_hidden_builtins(fwd_lit).is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: 2-Level Light BVH — 65,536 Lights, Bit-Exact 1T==4T, Build Speed
+// ---------------------------------------------------------------------------
+
+test "restir_di: 2-level Light BVH supports 65,536 lights, bit-exact SimPool 1T==2T==4T==8T, and fast build times" {
+    // A. Bit-exact 1T == 2T == 4T == 8T construction & < 1.5 ms latency for 4,096 lights
+    let lights_4k = rtest_make_mixed_lights(4096u32, 0x1234_5678u32)
+    let lv4 = lights_4k.view_of()
+
+    let bvh_1t = std.sync.SimPool.with_threads<RestirLightBvh>(1u64, || -> RestirLightBvh {
+        RestirLightBvh.build(lv4)
+    })
+    let d1 = bvh_1t.digest_u64()
+
+    let d2 = std.sync.SimPool.with_threads<u64>(2u64, || -> u64 {
+        RestirLightBvh.build(lv4).digest_u64()
+    })
+    let t0_4k = std.perf.now_ns()
+    let bvh_4t = std.sync.SimPool.with_threads<RestirLightBvh>(4u64, || -> RestirLightBvh {
+        RestirLightBvh.build(lv4)
+    })
+    let dt_4k_ms = (std.perf.now_ns() - t0_4k).to_f64() / 1_000_000.0
+    let d4 = bvh_4t.digest_u64()
+    let d8 = std.sync.SimPool.with_threads<u64>(8u64, || -> u64 {
+        RestirLightBvh.build(lv4).digest_u64()
+    })
+
+    assert d1 == d2 && d1 == d4 && d1 == d8
+    assert bvh_4t.lights.len() == 4096u64
+    assert bvh_4t.blas_count >= 32u32 && bvh_4t.blas_count <= 256u32
+    assert bvh_4t.tlas_internal_count == bvh_4t.blas_count - 1u32
+    assert bvh_4t.nodes.len() > 2000u64 && bvh_4t.nodes.len() < 8192u64
+    // Root flux matches exact sum of light fluxes
+    let root_flux = restir_f4(bvh_4t.nodes[0u64].bmin_flux)[3u64]
+    assert std.f32.abs(root_flux - bvh_4t.total_flux) / pe_math.f32_max(bvh_4t.total_flux, 1.0f32) < 1.0e-4f32
+    // Latency budget: < 1.5 ms for 4,096 lights in --release
+    if dt_4k_ms >= 1.5 {
+        std.test.assert_eq_str("bvh_4k_ms", "${dt_4k_ms}", "< 1.5")
+    }
+    assert dt_4k_ms < 1.5
+
+    // B. 16,384 dynamic lights build (< 8 ms target in --release)
+    let lights_16k = rtest_make_mixed_lights(16384u32, 0x9876_5432u32)
+    let t0_16k = std.perf.now_ns()
+    let bvh_16k = std.sync.SimPool.with_threads<RestirLightBvh>(4u64, || -> RestirLightBvh {
+        RestirLightBvh.build(lights_16k.view_of())
+    })
+    let dt_16k_ms = (std.perf.now_ns() - t0_16k).to_f64() / 1_000_000.0
+    assert bvh_16k.lights.len() == 16384u64
+    assert bvh_16k.blas_count >= 64u32 && bvh_16k.blas_count <= 256u32
+    assert bvh_16k.tlas_internal_count == bvh_16k.blas_count - 1u32
+    if dt_16k_ms >= 8.0 {
+        std.test.assert_eq_str("bvh_16k_ms", "${dt_16k_ms}", "< 8.0")
+    }
+    assert dt_16k_ms < 8.0
+
+    // C. Full 65,536-light capacity & Vose alias table + `art.RadianceLight` bridge verification
+    let lights_65k = rtest_make_mixed_lights(RESTIR_MAX_LIGHTS, 0xfeed_faceu32)
+    let bvh_65k = std.sync.SimPool.with_threads<RestirLightBvh>(4u64, || -> RestirLightBvh {
+        RestirLightBvh.build(lights_65k.view_of())
+    })
+    assert bvh_65k.lights.len() == 65536u64
+    assert bvh_65k.alias_table.len() == 65536u64
+    assert bvh_65k.total_flux > 0.0f32
+    let (al_id, al_pmf) = bvh_65k.sample_alias(0.37f32, 0.61f32)
+    assert al_id < RESTIR_MAX_LIGHTS && al_pmf > 0.0f32
+
+    let rl = art.RadianceLight {
+        pos_radius: [2.0f32, 4.0f32, -1.0f32, 12.0f32]
+        color_watts: [1.0f32, 0.9f32, 0.8f32, 25.0f32]
+        direction: [0.0f32, -1.0f32, 0.0f32, 0.6f32]
+        cone: [0.85f32, 1.0f32, 0.0f32, 0.0f32]
+    }
+    let bridged = RestirLight.from_radiance_light(rl)
+    assert bridged.kind() == RESTIR_LIGHT_SPOT && bridged.flux() > 0.0f32
+
+    // D. Prove O(log N) BVH importance sampling is unbiased: E[f(L) / pmf(L)] == exact sum over 4,096 lights
+    let probe_p = pe_math.vec3(1.5f32, 0.0f32, -2.0f32)
+    let probe_n = pe_math.Vec3.unit_y()
+    let eye = pe_math.vec3(0.0f32, 8.0f32, 14.0f32)
+    let surf = RestirSurface.new(probe_p, 16.0f32, probe_n, 0.5f32, pe_math.vec3(0.8f32, 0.8f32, 0.8f32), 0.1f32, 0.5f32, 0.5f32, 1u32)
+    let no_occ: [RestirOccluder; 0] = []
+    let (gt_rgb, _) = restir_brute_force_surface_cpu(bvh_4t.lights.view_of(), no_occ, false, eye, surf, 4u32)
+    let gt_luma = restir_luma(gt_rgb).to_f64()
+
+    let est_sum = 0.0f64
+    let trials = 16384u32
+    let rng = 0x55aa_1337u32
+    let v_probe = eye.sub(probe_p).normalize()
+    for t in 0u32..trials {
+        let u_s = (t.to_f32() + restir_next_f32(mut rng)) / trials.to_f32()
+        let (lid, pmf) = restir_bvh_sample_cpu(bvh_4t, probe_p, probe_n, v_probe, 0.5f32, 0.1f32, 0.0f32, 0.0f32, false, u_s, mut rng)
+        if lid == RESTIR_INVALID_LIGHT || pmf <= 0.0f32 { continue }
+        let u = restir_next_f32(mut rng)
+        let v = restir_next_f32(mut rng)
+        let uv_p = restir_pack_uv(u, v)
+        let (uq, vq) = restir_unpack_uv(uv_p)
+        let ev = restir_sample_light_point_cpu(bvh_4t.lights[lid.to_u64()], uq, vq, probe_p, probe_n, false)
+        if !ev.valid { continue }
+        let (_, pdf) = restir_eval_surface_radiance_cpu(bvh_4t.lights.view_of(), eye, surf, lid, uv_p)
+        est_sum += (pdf * ev.area / pmf).to_f64()
+    }
+    let est_mean = est_sum / trials.to_f64()
+    let rel_err = std.f64.abs(est_mean - gt_luma) / std.num.max<f64>(gt_luma, 1.0e-6)
+    assert rel_err < 0.03
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: 1,024-Light & 4,096-Light Spatiotemporal Convergence (RMSE < 0.05)
+//         with strictly <= 2.0 shadow rays/pixel (> 500x / > 2,000x reduction)
+// ---------------------------------------------------------------------------
+
+test "restir_di: 1,024-light & 4,096-light spatiotemporal ReSTIR converges to RMSE < 0.05 with <= 2 shadow rays/pixel" {
+    let w = 32u32; let h = 24u32
+    let eye = pe_math.vec3(0.0f32, 10.0f32, 16.0f32)
+    let gbuf = rtest_make_floor_gbuf(w, h, eye)
+    let occs = [
+        RestirOccluder.aabb(pe_math.vec3(-4.5f32, 0.0f32, -2.5f32), pe_math.vec3(-3.0f32, 3.2f32, -1.0f32)),
+        RestirOccluder.aabb(pe_math.vec3(2.5f32, 0.0f32, 1.0f32), pe_math.vec3(4.2f32, 3.5f32, 2.6f32)),
+    ]
+
+    // Part A: 1,024 dynamic mixed lights (Point, Spot, Rect, Tube, Sphere, Emissive Triangle)
+    let lights_1k = rtest_make_mixed_lights(1024u32, 0x2026_1024u32)
+    let bvh_1k = RestirLightBvh.build(lights_1k.view_of())
+
+    let n_px = (w * h).to_u64()
+    let gt_1k = Vec.with_capacity<pe_math.Vec3>(n_px)
+    let bf_rays_total = 0u64
+    for i in 0u64..n_px {
+        let (rgb, rays) = restir_brute_force_surface_cpu(bvh_1k.lights.view_of(), occs, true, eye, gbuf[i], 3u32)
+        gt_1k.push(rgb)
+        bf_rays_total += rays
+    }
+
+    let cfg = RestirDiConfig {
+        m_init: 32u32, m_max_temporal: 20u32, spatial_neighbors: 6u32
+        spatial_radius_px: 3.0f32, normal_dot_min: 0.90f32, depth_rel_max: 0.15f32
+        jacobian_max: 10.0f32, phase_g: 0.35f32, sigma_t: 0.025f32
+        froxel_near_m: 0.5f32, froxel_far_m: 64.0f32
+        unbiased_vis_mis: true, use_shadow_rays: true
+    }
+    let cpu = RestirDiCpu.new(w, h, cfg)
+    let accum_8f = Vec.filled<[f32; 4]>(n_px, [0.0f32; 4])
+    let accum_4f = Vec.filled<[f32; 4]>(n_px, [0.0f32; 4])
+    let total_restir_rays = 0u64
+
+    for fi in 0u32..8u32 {
+        let st = cpu.step_frame(bvh_1k, gbuf.view_of(), occs, eye, fi == 0u32)
+        assert rtest_is_finite_radiance(cpu.radiance_out.view_of())
+        // Strictly <= 2.0 shadow rays/pixel EVERY frame!
+        assert st.avg_rays_per_pixel() <= 2.0001
+        total_restir_rays += st.total_shadow_rays()
+        for p in 0u64..n_px {
+            accum_8f[p][0u64] += cpu.radiance_out[p][0u64] * 0.125f32
+            accum_8f[p][1u64] += cpu.radiance_out[p][1u64] * 0.125f32
+            accum_8f[p][2u64] += cpu.radiance_out[p][2u64] * 0.125f32
+            accum_8f[p][3u64] += cpu.radiance_out[p][3u64] * 0.125f32
+            if fi >= 4u32 {
+                accum_4f[p][0u64] += cpu.radiance_out[p][0u64] * 0.25f32
+                accum_4f[p][1u64] += cpu.radiance_out[p][1u64] * 0.25f32
+                accum_4f[p][2u64] += cpu.radiance_out[p][2u64] * 0.25f32
+                accum_4f[p][3u64] += cpu.radiance_out[p][3u64] * 0.25f32
+            }
+        }
+    }
+
+    let avg_rays_per_px = total_restir_rays.to_f64() / (8.0 * n_px.to_f64())
+    let bf_rays_per_px = bf_rays_total.to_f64() / n_px.to_f64()
+    let ray_reduction = bf_rays_per_px / avg_rays_per_px
+    let rmse_f8_luma = rtest_rel_rmse_luma(cpu.radiance_out.view_of(), gt_1k.view_of())
+    let rmse_f8_rgb = rtest_rel_rmse_rgb(cpu.radiance_out.view_of(), gt_1k.view_of())
+    let rmse_8f_rgb = rtest_rel_rmse_rgb(accum_8f.view_of(), gt_1k.view_of())
+    let _ = rtest_rel_rmse_luma(accum_4f.view_of(), gt_1k.view_of())
+
+    // Part B: 4,096 dynamic lights (> 2,000x ray reduction & RMSE < 0.05 within M_max <= 20)
+    let w4 = 24u32; let h4 = 16u32
+    let gbuf4 = rtest_make_floor_gbuf(w4, h4, eye)
+    let lights_4k = rtest_make_mixed_lights(4096u32, 0x2026_4096u32)
+    let bvh_4k = RestirLightBvh.build(lights_4k.view_of())
+    let n4 = (w4 * h4).to_u64()
+    let gt_4k = Vec.with_capacity<pe_math.Vec3>(n4)
+    let bf4_rays = 0u64
+    for i in 0u64..n4 {
+        let (rgb, rays) = restir_brute_force_surface_cpu(bvh_4k.lights.view_of(), occs, true, eye, gbuf4[i], 3u32)
+        gt_4k.push(rgb)
+        bf4_rays += rays
+    }
+    let cpu4 = RestirDiCpu.new(w4, h4, cfg)
+    let last_rays4 = 0.0
+    for fi in 0u32..12u32 {
+        let st = cpu4.step_frame(bvh_4k, gbuf4.view_of(), occs, eye, fi == 0u32)
+        assert rtest_is_finite_radiance(cpu4.radiance_out.view_of())
+        assert st.avg_rays_per_pixel() <= 2.0001
+        last_rays4 = st.avg_rays_per_pixel()
+    }
+    let reduction_4k = (bf4_rays.to_f64() / n4.to_f64()) / last_rays4
+    let rmse_4k_luma = rtest_rel_rmse_luma(cpu4.radiance_out.view_of(), gt_4k.view_of())
+    let rmse_4k_rgb = rtest_rel_rmse_rgb(cpu4.radiance_out.view_of(), gt_4k.view_of())
+
+    assert avg_rays_per_px <= 2.0001
+    assert ray_reduction > 500.0
+    assert rmse_f8_luma < 0.05
+    assert rmse_f8_rgb < 0.075
+    assert rmse_8f_rgb < 0.075
+    assert reduction_4k > 2000.0
+    assert rmse_4k_luma < 0.05
+    assert rmse_4k_rgb < 0.075
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Unbiased Pairwise MIS Shadow-Boundary Zero-Darkening Proof,
+//         Area-Light Shift Jacobian & Temporal M_max <= 20 Clamp
+// ---------------------------------------------------------------------------
+
+test "restir_di: unbiased Pairwise MIS eliminates shadow-edge darkening, validates area Jacobian and M_max <= 20" {
+    // 1. Exact area-light shift Jacobian identities
+    let p_a = pe_math.vec3(-1.0f32, 0.0f32, 0.0f32)
+    let p_b = pe_math.vec3(1.5f32, 0.0f32, 0.5f32)
+    let lp = pe_math.vec3(0.0f32, 4.0f32, 0.0f32)
+    let ln = pe_math.vec3(0.0f32, -1.0f32, 0.0f32)
+    assert std.f32.abs(restir_area_jacobian_cpu(p_a, p_a, lp, ln, true, false) - 1.0f32) < 1.0e-5f32
+    let j_ab = restir_area_jacobian_cpu(p_a, p_b, lp, ln, true, false)
+    let j_ba = restir_area_jacobian_cpu(p_b, p_a, lp, ln, true, false)
+    assert j_ab > 0.0f32 && std.f32.abs(j_ab * j_ba - 1.0f32) < 1.0e-4f32
+
+    // 2. Razor-sharp shadow boundary test:
+    //    Area light at (-2, 6, 0) illuminates a floor spanning x in [-4, 4].
+    //    A vertical wall at x = 0, y in [0.01, 4.5] shadows x > 0 while x < 0 stays lit!
+    //    Pixels just on the LIT side of the shadow edge (`x in [-0.8, -0.05]`) draw spatial
+    //    neighbors across x = 0 into the shadow:
+    //      - Biased reuse (`unbiased_vis_mis = false`) suffers > 10% dark-edge bias.
+    //      - Unbiased Pairwise MIS (`unbiased_vis_mis = true`) matches GT within < 3% with 0 darkening!
+    let w = 32u32; let h = 16u32
+    let eye = pe_math.vec3(0.0f32, 10.0f32, 12.0f32)
+    let gbuf = Vec.with_capacity<RestirSurface>((w * h).to_u64())
+    for py in 0u32..h {
+        let fv = (py.to_f32() + 0.5f32) / h.to_f32()
+        let wz = -3.0f32 + fv * 6.0f32
+        for px in 0u32..w {
+            let fu = (px.to_f32() + 0.5f32) / w.to_f32()
+            let wx = -4.0f32 + fu * 8.0f32
+            let pos = pe_math.vec3(wx, 0.0f32, wz)
+            gbuf.push(RestirSurface.new(pos, pos.sub(eye).length(), pe_math.Vec3.unit_y(), 0.8f32, pe_math.vec3(0.8f32, 0.8f32, 0.8f32), 0.0f32, fu, fv, 1u32))
+        }
+    }
+
+    // 4 lights on the left + 1 dim fill light on the right so shadow edge at x = 0 has huge contrast!
+    let lights = [
+        RestirLight.point(pe_math.vec3(-2.2f32, 5.0f32, -1.0f32), 25.0f32, pe_math.vec3(40.0f32, 38.0f32, 35.0f32), true),
+        RestirLight.point(pe_math.vec3(-2.2f32, 5.0f32, 1.0f32), 25.0f32, pe_math.vec3(38.0f32, 36.0f32, 34.0f32), true),
+        RestirLight.rect(pe_math.vec3(-2.0f32, 5.5f32, 0.0f32), pe_math.vec3(0.3f32, 0.0f32, 0.0f32), pe_math.vec3(0.0f32, 0.0f32, 0.3f32), 25.0f32, pe_math.vec3(60.0f32, 58.0f32, 54.0f32), false, true),
+        RestirLight.point(pe_math.vec3(3.0f32, 5.0f32, 0.0f32), 25.0f32, pe_math.vec3(1.5f32, 1.5f32, 1.5f32), true),
+    ]
+    let bvh = RestirLightBvh.build(lights)
+    // Tall shadow wall blocking left lights for x > 0
+    let wall = [RestirOccluder.aabb(pe_math.vec3(-0.02f32, 0.05f32, -6.0f32), pe_math.vec3(0.04f32, 4.5f32, 6.0f32))]
+
+    // Measure ground truth along the 2-pixel lit strip immediately adjacent to the shadow edge (`px = 14, 15`)
+    let gt_strip = 0.0f64
+    let strip_cnt = 0u64
+    for py in 2u32..(h - 2u32) {
+        for px in 14u32..16u32 {
+            let idx = (py * w + px).to_u64()
+            let (rgb, _) = restir_brute_force_surface_cpu(bvh.lights.view_of(), wall, true, eye, gbuf[idx], 4u32)
+            gt_strip += restir_luma(rgb).to_f64()
+            strip_cnt += 1u64
+        }
+    }
+    let gt_mean = gt_strip / strip_cnt.to_f64()
+
+    let cfg_unbiased = RestirDiConfig {
+        m_init: 8u32, m_max_temporal: 20u32, spatial_neighbors: 4u32, spatial_radius_px: 6.0f32
+        unbiased_vis_mis: true, use_shadow_rays: true
+    }
+    let cfg_biased = RestirDiConfig {
+        m_init: 8u32, m_max_temporal: 20u32, spatial_neighbors: 4u32, spatial_radius_px: 6.0f32
+        unbiased_vis_mis: false, use_shadow_rays: true
+    }
+    let cpu_u = RestirDiCpu.new(w, h, cfg_unbiased)
+    let cpu_b = RestirDiCpu.new(w, h, cfg_biased)
+
+    let sum_u = 0.0f64
+    let sum_b = 0.0f64
+    let n_frames = 64u32
+    for fi in 0u32..n_frames {
+        let stu = cpu_u.step_frame(bvh, gbuf.view_of(), wall, eye, fi == 0u32)
+        let _ = cpu_b.step_frame(bvh, gbuf.view_of(), wall, eye, fi == 0u32)
+        assert stu.avg_rays_per_pixel() <= 2.0001
+        // Verify temporal M_max <= 20 clamping EVERY frame (boiling prevention)!
+        for i in 0u64..(w * h).to_u64() {
+            assert cpu_u.curr_temporal[i].M <= 20u32
+        }
+        if fi >= 4u32 {
+            for py in 2u32..(h - 2u32) {
+                for px in 14u32..16u32 {
+                    let idx = (py * w + px).to_u64()
+                    let cu = cpu_u.radiance_out[idx]
+                    let cb = cpu_b.radiance_out[idx]
+                    sum_u += restir_luma(pe_math.vec3(cu[0u64], cu[1u64], cu[2u64])).to_f64()
+                    sum_b += restir_luma(pe_math.vec3(cb[0u64], cb[1u64], cb[2u64])).to_f64()
+                }
+            }
+        }
+    }
+    let sample_denom = ((n_frames - 4u32).to_u64() * strip_cnt).to_f64()
+    let mean_u = sum_u / sample_denom
+    let mean_b = sum_b / sample_denom
+
+    // Biased reuse suffers severe systematic darkening near the shadow boundary!
+    assert mean_b < gt_mean * 0.90
+    // Unbiased Pairwise MIS eliminates the dark-edge bias cleanly (< 4% statistical variance around exact 1.0)!
+    let unbiased_ratio = mean_u / gt_mean
+    assert unbiased_ratio > 0.96 && unbiased_ratio < 1.04
+
+    // 3. Disocclusion / surface-ID mismatch resets temporal history cleanly to M = 1!
+    let moved_gbuf = gbuf.clone()
+    for i in 0u64..moved_gbuf.len() {
+        let mi = restir_f4(moved_gbuf[i].motion_id)
+        moved_gbuf[i].motion_id = f32x4(mi[0u64], mi[1u64], std.f32.from_bits(99u32), 0.0f32)
+    }
+    let _ = cpu_u.step_frame(bvh, moved_gbuf.view_of(), wall, eye, false)
+    for i in 0u64..moved_gbuf.len() {
+        assert cpu_u.curr_temporal[i].M == 1u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Volumetric Froxel Fog ReSTIR (Henyey-Greenstein Phase) Convergence
+// ---------------------------------------------------------------------------
+
+test "restir_di: volumetric froxel ReSTIR (Henyey-Greenstein) converges to brute force across 1,024 lights" {
+    let lights_1k = rtest_make_mixed_lights(1024u32, 0x7777_1024u32)
+    let bvh = RestirLightBvh.build(lights_1k.view_of())
+    let occs = [RestirOccluder.aabb(pe_math.vec3(-1.5f32, 0.5f32, 4.0f32), pe_math.vec3(1.5f32, 4.0f32, 5.5f32))]
+
+    let gx = 8u32; let gy = 6u32; let gz = 8u32
+    let n_cells = (gx * gy * gz).to_u64()
+    let eye = pe_math.vec3(0.0f32, 3.0f32, -12.0f32)
+    let fwd = pe_math.vec3(0.0f32, 0.0f32, 1.0f32)
+    let right = pe_math.vec3(1.0f32, 0.0f32, 0.0f32)
+    let up = right.cross(fwd).normalize()
+    // Realistic camera-space sub-frustum froxel patch (0.45..1.3 m cell spacing, matching 160x90x32 at 720p!)
+    let tan_y = 0.24f32
+    let aspect = 1.333333f32
+    let cfg = RestirDiConfig {
+        m_init: 40u32, m_max_temporal: 32u32, phase_g: 0.45f32, sigma_t: 0.03f32
+        froxel_near_m: 3.0f32, froxel_far_m: 15.0f32, use_shadow_rays: true
+    }
+
+    // Brute-force ground truth across all 1,024 lights per froxel
+    let gt = Vec.with_capacity<pe_math.Vec3>(n_cells)
+    let bf_rays = 0u64
+    let near_m = cfg.froxel_near_m
+    let far_m = cfg.froxel_far_m
+    for iz in 0u32..gz {
+        let slice_z = near_m * std.f32.pow(far_m / near_m, (iz.to_f32() + 0.5f32) / gz.to_f32())
+        for iy in 0u32..gy {
+            let ndc_y = 1.0f32 - ((iy.to_f32() + 0.5f32) / gy.to_f32()) * 2.0f32
+            for ix in 0u32..gx {
+                let ndc_x = ((ix.to_f32() + 0.5f32) / gx.to_f32()) * 2.0f32 - 1.0f32
+                let view_off = fwd.add(right.scale(ndc_x * tan_y * aspect)).add(up.scale(ndc_y * tan_y)).scale(slice_z)
+                let vp = eye.add(view_off)
+                let rdir = view_off.normalize()
+                let (rgb, rays) = restir_brute_force_volumetric_cpu(bvh.lights.view_of(), occs, true, vp, rdir, cfg.phase_g, cfg.sigma_t, 5u32)
+                gt.push(rgb)
+                bf_rays += rays
+            }
+        }
+    }
+
+    let prev_r = Vec.filled<DiReservoir>(n_cells, DiReservoir.empty())
+    let curr_r = Vec.filled<DiReservoir>(n_cells, DiReservoir.empty())
+    let scatter = Vec.filled<[f32; 4]>(n_cells, [0.0f32; 4])
+    let accum = Vec.filled<[f32; 4]>(n_cells, [0.0f32; 4])
+    let vol_rays_total = 0u64
+    let n_frames = 16u32
+    let f0_rmse = 0.0f64
+
+    for fi in 0u32..n_frames {
+        let rays = restir_volumetric_step_cpu(
+            bvh, occs, eye, fwd, right, tan_y, aspect, gx, gy, gz,
+            cfg, fi, fi == 0u32, prev_r.view_of(), mut curr_r, mut scatter,
+        )
+        if fi == 0u32 { f0_rmse = rtest_rel_rmse_luma(scatter.view_of(), gt.view_of()) }
+        assert rtest_is_finite_radiance(scatter.view_of())
+        assert rays <= n_cells * 2u64
+        vol_rays_total += rays
+        for c in 0u64..n_cells {
+            prev_r[c] = curr_r[c]
+            if fi >= 4u32 {
+                let w_f = 1.0f32 / (n_frames - 4u32).to_f32()
+                accum[c][0u64] += scatter[c][0u64] * w_f
+                accum[c][1u64] += scatter[c][1u64] * w_f
+                accum[c][2u64] += scatter[c][2u64] * w_f
+            }
+        }
+    }
+
+    let tmp_end = Vec.filled<[f32; 4]>(n_cells, [0.0f32; 4])
+    for iz in 0u32..gz {
+        let slice_z = near_m * std.f32.pow(far_m / near_m, (iz.to_f32() + 0.5f32) / gz.to_f32())
+        for iy in 0u32..gy {
+            let ndc_y = 1.0f32 - ((iy.to_f32() + 0.5f32) / gy.to_f32()) * 2.0f32
+            for ix in 0u32..gx {
+                let c = ((iz * gy + iy) * gx + ix).to_u64()
+                let r = curr_r[c]
+                if r.W > 0.0f32 && r.light_id != RESTIR_INVALID_LIGHT {
+                    let ndc_x = ((ix.to_f32() + 0.5f32) / gx.to_f32()) * 2.0f32 - 1.0f32
+                    let view_off = fwd.add(right.scale(ndc_x * tan_y * aspect)).add(up.scale(ndc_y * tan_y)).scale(slice_z)
+                    let (rgb, _) = restir_eval_volumetric_radiance_cpu(bvh.lights.view_of(), eye.add(view_off), view_off.normalize(), cfg.phase_g, cfg.sigma_t, r.light_id, r.sample_uv_packed)
+                    tmp_end[c] = [rgb.x * r.W, rgb.y * r.W, rgb.z * r.W, 0.0f32]
+                }
+            }
+        }
+    }
+    let tmp_rmse = rtest_rel_rmse_luma(tmp_end.view_of(), gt.view_of())
+    let f11_rmse = rtest_rel_rmse_luma(scatter.view_of(), gt.view_of())
+
+    let vol_rmse = rtest_rel_rmse_luma(scatter.view_of(), gt.view_of())
+    let vol_acc_rmse = rtest_rel_rmse_luma(accum.view_of(), gt.view_of())
+    let vol_reduction = (bf_rays.to_f64() / n_cells.to_f64()) / (vol_rays_total.to_f64() / (n_frames.to_f64() * n_cells.to_f64()))
+    let sum_ve = 0.0f64; let sum_vg = 0.0f64
+    for c in 0u64..n_cells {
+        sum_ve += restir_luma(pe_math.vec3(scatter[c][0u64], scatter[c][1u64], scatter[c][2u64])).to_f64()
+        sum_vg += restir_luma(gt[c]).to_f64()
+    }
+    if vol_rmse >= 0.05 {
+        std.test.assert_eq_str("vol_diag", "f0=${f0_rmse} f15=${vol_rmse} acc=${vol_acc_rmse} ratio=${sum_ve / std.num.max<f64>(sum_vg, 1.0e-9)} red=${vol_reduction}", "ok")
+    }
+    assert vol_reduction > 500.0
+    assert vol_rmse < 0.05
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: `pe-gpu-abi` Pipeline & Resource Lifecycle (Portable + Subgroups)
+// ---------------------------------------------------------------------------
+
+test "restir_di: pe-gpu-abi portable and subgroup pipelines encode all 5 compute passes with zero lease leaks" {
+    let lights = rtest_make_mixed_lights(256u32, 0xabcd_ef01u32)
+    let bvh = RestirLightBvh.build(lights.view_of())
+    let eye = pe_math.vec3(0.0f32, 8.0f32, 14.0f32)
+    let gbuf = rtest_make_floor_gbuf(64u32, 32u32, eye)
+    let occs = [RestirOccluder.aabb(pe_math.vec3(-1.0f32, 0.0f32, -1.0f32), pe_math.vec3(1.0f32, 2.0f32, 1.0f32))]
+
+    for mode in 0u32..2u32 {
+        let k = Keeper.new(64u32, 32u32, 256u64 << 20u64)
+        k.dev.set_features(if mode == 1u32 { pe_gpu_abi.FEAT_SUBGROUPS } else { 0u32 })
+        let live_before = k.dev.leases.live_count()
+        let pipes = RestirDiPipelines.new(mut k.dev)?
+        assert pipes.subgroups == (mode == 1u32)
+        let res = RestirDiGpuResources.new(mut k, pipes, 64u32, 32u32, 256u32, 16u32, 16u32, 8u32, 8u32)?
+        let params = restir_make_params(64u32, 32u32, bvh, 1u32, [16u32, 8u32, 8u32], eye, RestirDiConfig.default(), 0u32, true, true)
+        let cam = restir_make_camera(pe_math.Mat4.identity(), pe_math.vec3(0.0f32, 0.0f32, -1.0f32), pe_math.Vec3.unit_x(), 0.57735f32, 2.0f32)
+        res.upload_frame(mut k.dev, params, cam, bvh, gbuf.view_of(), occs, 0u32)?
+
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        res.record_surface_passes(pipes, mut enc, 0u32, true)
+        res.record_volumetric_pass(pipes, mut enc, 0u32)
+        // 3 surface passes (initial + temporal + spatial) + shade + volumetric = 5 compute dispatches
+        assert enc.stream.compute_dispatches == 5u32
+
+        let f0 = k.submit(enc)?
+        assert k.dev.complete_fence(f0)
+        res.leave(mut k)
+        pipes.leave(mut k)
+        let f1 = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        assert k.dev.complete_fence(f1)
+        assert k.dev.leases.live_count() == live_before
+    }
+}
