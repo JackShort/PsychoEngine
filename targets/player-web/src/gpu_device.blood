@@ -78,9 +78,15 @@ priv fn gpu_device_plan(input: str, pages: [u32]) -> Result<str, str> {
         else if (texture.is_empty() || texture == "etc2") && gpu_has(caps, etc2) { 3u64 }
         else { 0u64 }
     let model = gpu_model_bytes(pages)
-    let buffer = std.num.min(gpu_measured(caps, "maxBufferSize", 0xffff_ffff_ffff_ffffu64),
-                             std.num.max(268_435_456u64, model))
-    let binding = gpu_measured(caps, "maxStorageBufferBindingSize", 134_217_728u64)
+    // The packed pages only describe vertices and indices. Shape deltas,
+    // per-actor paint and both banks of animated cloth share another binding.
+    // Its extent depends on placements and can change after a level swap.
+    // Like the layer limit, request the addressable span on a spatial device.
+    // No buffer is allocated by this request. The stream uses u32 byte sizes.
+    let capacity = std.num.min(gpu_measured(caps, "maxBufferSize", 0xffff_fffcu64), 0xffff_fffcu64)
+    let binding = std.num.min(capacity, gpu_measured(caps, "maxStorageBufferBindingSize", 134_217_728u64))
+    let wanted = if pages.is_empty() { 134_217_728u64 } else { std.num.max(model, binding) }
+    let buffer = std.num.min(capacity, std.num.max(268_435_456u64, wanted))
     let jw = std.json.Writer.new()
     jw.begin_object()
     jw.key("descriptor")
@@ -94,7 +100,7 @@ priv fn gpu_device_plan(input: str, pages: [u32]) -> Result<str, str> {
     gpu_limit(mut jw, caps, "maxBindGroups", 4u64)
     gpu_limit(mut jw, caps, "maxComputeWorkgroupStorageSize", 16_384u64)
     gpu_limit(mut jw, caps, "maxBufferSize", buffer)
-    gpu_limit(mut jw, caps, "maxStorageBufferBindingSize", std.num.min(buffer, std.num.max(134_217_728u64, model)))
+    gpu_limit(mut jw, caps, "maxStorageBufferBindingSize", std.num.min(buffer, wanted))
     jw.end_object()
     jw.key("requiredFeatures")
     jw.begin_array()
@@ -106,7 +112,7 @@ priv fn gpu_device_plan(input: str, pages: [u32]) -> Result<str, str> {
     jw.end_array()
     jw.end_object()
     jw.field_u64("blockFormat", block)
-    jw.field_u64("bindingLimit", std.num.max(16_777_216u64, binding))
+    jw.field_u64("bindingLimit", binding)
     jw.field_u64("maxTextureDimension2D", gpu_measured(caps, "maxTextureDimension2D", 8192u64))
     jw.field_u64("maxTextureArrayLayers", gpu_measured(caps, "maxTextureArrayLayers", art.BROWSER_LAYERS))
     jw.field_bool("prewarm", gpu_has(caps, "asyncRender") && gpu_has(caps, "asyncCompute"))
