@@ -67,6 +67,7 @@ pub struct SurfaceWork {
     /// Flattened `n * words` adjacency bitset for self-contact exclusion.
     pub around: Vec<u32>
     pub around_words: u64
+    pub tethers: Vec<LraTether>
     pub collisions: CollisionWorld
 }
 
@@ -87,7 +88,44 @@ pub fn SurfaceWork.new(n: u64, edges: u64, bends: u64, mounts: u64, seams: u64, 
         center: Vec.filled<pe_math.Vec3>(mounts, pe_math.Vec3.zero())
         around: if self_contact { Vec.filled<u32>(n * words, 0u32) } else { Vec.new<u32>() }
         around_words: words
+        tethers: Vec.new<LraTether>()
         collisions: CollisionWorld.new(n)
+    }
+}
+
+/// Precompute geodesic LRA tethers from every free sheet vertex to its nearest pinned vertex
+/// (Kim et al., SCA 2012). Only called when `Surface.lra_tethers == true`.
+@deterministic
+priv fn SurfaceWork.prepare_lra_tethers(mut w: SurfaceWork, s: Surface) {
+    let n = s.vertices.to_u64()
+    let rest_v = Vec.with_capacity<pe_math.Vec3>(n)
+    for i in 0u64..n { rest_v.push(pe_math.Vec3.from_array(s.rest[i])) }
+    let tris = Vec.with_capacity<[u32; 3]>(s.triangles.to_u64())
+    for j in 0u64..s.triangles.to_u64() {
+        tris.push([s.faces[3u64 * j], s.faces[3u64 * j + 1u64], s.faces[3u64 * j + 2u64]])
+    }
+    w.tethers = compute_lra_tethers(rest_v.view_of(), tris.view_of(), w.inverse.view_of())
+}
+
+@deterministic
+priv fn SurfaceWork.solve_lra_tethers(mut w: SurfaceWork, s: Surface) {
+    if !s.lra_tethers || w.tethers.is_empty() { return }
+    let scale = pe_math.f32_max(s.tether_scale, 0.01f32)
+    let stiff = pe_math.f32_clamp(s.tether_stiffness, 0.0f32, 1.0f32)
+    if stiff <= 0.0f32 { return }
+    let n = w.tethers.len()
+    for i in 0u64..n {
+        if w.inverse[i] <= 0.0f32 { continue }
+        let t = w.tethers[i]
+        if t.anchor == CLOTH_TETHER_NONE || t.max_distance <= 0.0f32 { continue }
+        let a = t.anchor.to_u64()
+        let diff = w.x[i].sub(w.x[a])
+        let dist = vec_len(diff)
+        let max_len = t.max_distance * scale
+        if dist > max_len && dist > 1.0e-6f32 {
+            let corr = diff.scale((dist - max_len) * stiff / dist)
+            w.x[i] = w.x[i].sub(corr)
+        }
     }
 }
 
@@ -631,6 +669,7 @@ priv fn SurfaceWork.integrate_phase_with(
             w.x[i] = p.x[i].add(vec_limit(delta, 0.5f32))
         }
     }
+    if d.surface.lra_tethers { w.solve_lra_tethers(d.surface) }
     for sweep in 0u32..p.iterations {
         let rev = (sweep & 1u32) != 0u32
         w.solve_lengths(d.surface.edges.to_u64(), rev)
@@ -638,6 +677,7 @@ priv fn SurfaceWork.integrate_phase_with(
         w.solve_drives(p, d)
         w.solve_stitches(mut p, d, h2)
     }
+    if d.surface.lra_tethers { w.solve_lra_tethers(d.surface) }
     collision_resolve_with(mut w, mut p, c, d.surface, phase, h, records, mut physics, has_ground, ground_fn, sphere_fn)
     let ratio = 1.0f32 / p.substeps.to_f32()
     for i in 0u64..n {
@@ -855,6 +895,7 @@ pub fn surface_advance_with(
     }
     w.prepare_material(mut p, d, h2)?
     w.prepare_pins(mut p, d, h2, shift, reset, tick, dt, poses, pose_provider, records, mut bone_history, mut physics)?
+    if s.lra_tethers { w.prepare_lra_tethers(s) }
     if reset {
         for i in 0u64..n {
             out[layout.off_before + i] = pack_vec4_bits(p.x[i], 0.0f32)

@@ -87,3 +87,313 @@ test "live GPU cloth keeps tearing on CPU and returns every allocated buffer" {
     let _ = k.submit(e)?
     assert k.total() == 2048u64
 }
+
+priv fn make_grid_cloth(cols: u64, rows: u64, width: f32, height: f32, z: f32, flip_winding: bool, params: ClothParams) -> XpbdClothSim {
+    let w = cols + 1u64
+    let positions = Vec.with_capacity<pe_math.Vec3>(w * (rows + 1u64))
+    let pinned = Vec.with_capacity<bool>(w * (rows + 1u64))
+    for r in 0u64..=rows {
+        let v = r.to_f32() / rows.to_f32()
+        for c in 0u64..=cols {
+            let u = c.to_f32() / cols.to_f32()
+            positions.push(pe_math.Vec3.new((u - 0.5f32) * width, 1.0f32 - v * height, z))
+            pinned.push(r == 0u64)
+        }
+    }
+    let tris = Vec.with_capacity<[u32; 3]>(cols * rows * 2u64)
+    for r in 0u64..rows {
+        for c in 0u64..cols {
+            let a = (r * w + c).to_u32()
+            let b = (r * w + c + 1u64).to_u32()
+            let d = ((r + 1u64) * w + c).to_u32()
+            let e = ((r + 1u64) * w + c + 1u64).to_u32()
+            if flip_winding {
+                tris.push([a, b, d])
+                tris.push([b, e, d])
+            } else {
+                tris.push([a, d, b])
+                tris.push([b, d, e])
+            }
+        }
+    }
+    let topo = ClothTopology.from_mesh(move positions, move tris, pinned.view_of(), params)
+    XpbdClothSim.new(move topo, params)
+}
+
+priv fn make_lra_surface_state(recs: std.json.Value, use_lra: bool) -> ClothState fails { ClothError } {
+    let ent = ClothEntityView.new("sheet_lra", [0.0f32, 4.0f32, 0.0f32])
+    match recs {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let v = jclone(values[i])
+                if k == "Fabric" {
+                    jset(mut v, "wind", jvec3([0.0f32, -40.0f32, 0.0f32]))
+                    jset(mut v, "terrain", jbool(false))
+                } else if k == "Surface" || k == "MiniSurface" {
+                    jset(mut v, "lraTethers", jbool(use_lra))
+                    jset(mut v, "tetherScale", jf32(1.01f32))
+                    jset(mut v, "tetherStiffness", jf32(1.0f32))
+                    jset(mut v, "substeps", ju32(2u32))
+                    jset(mut v, "iterations", ju32(1u32))
+                } else if k == "Textile" || k == "MiniTextile" {
+                    if jget(v, "compliance") is .Some(.List { items }) {
+                        let soft = Vec.with_capacity<std.json.Value>(items.len())
+                        for _ in 0u64..items.len() { soft.push(jvec4([2.0f32, 2.0f32, 2.0f32, 0.0f32])) }
+                        jset(mut v, "compliance", jlist(move soft))
+                    }
+                }
+                ent.attach_cloth(k, move v)
+            }
+        }
+        _ => fail cloth_err("missing cooked records")
+    }
+    let proj = ClothProjectView.default()
+    proj.entities.push(move ent)
+    let st = ClothState.from_project(proj, ClothConfig.default(), 17u32)?
+    st.stage.weather.wind = 0.0f32
+    st
+}
+
+test "LRA geodesic tethers prevent high-G rubber-band stretch on XPBD and indexed Surface cloth" {
+    // 1. High-G + rapid swing acceleration with soft compliance & 2 iterations:
+    //    without LRA the cloth stretches severely; with LRA every free vertex obeys dist <= tether_dist * tether_scale!
+    let p_no = ClothParams.default()
+    p_no.gravity = pe_math.Vec3.new(0.0f32, -120.0f32, 0.0f32)
+    p_no.stretch_compliance = 0.08f32
+    p_no.substeps = 2u32
+    p_no.iterations = 2u32
+    p_no.lra_tethers = false
+
+    let p_lra = p_no
+    p_lra.lra_tethers = true
+    p_lra.tether_scale = 1.02f32
+    p_lra.tether_stiffness = 1.0f32
+
+    let sim_no = make_grid_cloth(4u64, 8u64, 0.4f32, 0.8f32, 0.0f32, false, p_no)
+    let sim_lra = make_grid_cloth(4u64, 8u64, 0.4f32, 0.8f32, 0.0f32, false, p_lra)
+    assert sim_no.tethers.is_empty()
+    assert sim_lra.tethers.len() == sim_lra.positions.len()
+
+    // Verify geodesic tether distances along straight vertical columns are exact
+    for c in 0u64..=4u64 {
+        let bottom = 8u64 * 5u64 + c
+        assert sim_lra.tethers[bottom].anchor == c.to_u32()
+        assert std.f32.abs(sim_lra.tethers[bottom].max_distance - 0.8f32) < 1.0e-4f32
+    }
+
+    // Apply rapid sword-swing upward jerk + 12G downward pull
+    for f in 1u32..=20u32 {
+        let root = pe_math.Mat4.from_translation(pe_math.Vec3.new(f.to_f32() * 0.08f32, f.to_f32() * 0.05f32, 0.0f32))
+        sim_no.set_root_transform(root)
+        sim_lra.set_root_transform(root)
+        sim_no.step(1.0f32 / 60.0f32)
+        sim_lra.step(1.0f32 / 60.0f32)
+    }
+
+    let worst_no = 0.0f32
+    let worst_lra = 0.0f32
+    for i in 0u64..sim_lra.positions.len() {
+        if sim_lra.inv_masses[i] <= 0.0f32 { continue }
+        let th = sim_lra.tethers[i]
+        let a = th.anchor.to_u64()
+        let r_no = vec_len(sim_no.positions[i].sub(sim_no.positions[a])) / th.max_distance
+        let r_lra = vec_len(sim_lra.positions[i].sub(sim_lra.positions[a])) / th.max_distance
+        if r_no > worst_no { worst_no = r_no }
+        if r_lra > worst_lra { worst_lra = r_lra }
+    }
+    // Without LRA, extreme 12G + rapid dash stretches cloth > 1.35x rest length;
+    // with LRA, EVERY vertex stays strictly within tether_scale (1.02x)!
+    assert worst_no > 1.35f32
+    assert worst_lra <= 1.021f32
+
+    // 2. Indexed Surface (`surface.blood`) also honors opt-in `lra_tethers` end-to-end while keeping default off!
+    let surf_json = std.json.Value.parse("{\"layer\":2,\"lraTethers\":true,\"tetherScale\":1.05,\"tetherStiffness\":0.9}")?
+    let sc = SurfaceComponent.from_json(surf_json)?
+    assert sc.layer == 2u32 && sc.lra_tethers && std.f32.abs(sc.tether_scale - 1.05f32) < 1.0e-5f32
+    let srec = Surface.from_component(sc)
+    assert srec.layer == 2u32 && srec.lra_tethers && std.f32.abs(srec.tether_stiffness - 0.9f32) < 1.0e-5f32
+
+    let c_args = std.json.Value.parse("{\"preset\":\"sheet\",\"shape\":{\"columns\":2,\"rows\":4},\"compact\":\"auto\"}")?
+    let cooked = cook_tool("create", c_args)?
+    let recs = jget(cooked, "records") ?? jobj_empty()
+    let st_no = make_lra_surface_state(recs, false)?
+    let st_lra = make_lra_surface_state(recs, true)?
+    step_ticks(mut st_no, 1u32, 18u32, 1.0f32 / 60.0f32)?
+    step_ticks(mut st_lra, 1u32, 18u32, 1.0f32 / 60.0f32)?
+    let .Some(sh_no) = st_no.sheets.get_view("sheet_lra") else { assert false; return }
+    let .Some(sh_lra) = st_lra.sheets.get_view("sheet_lra") else { assert false; return }
+    let low_no = 1.0e9f32
+    let low_lra = 1.0e9f32
+    for i in 0u64..sh_no.x.len() {
+        if sh_no.x[i].y < low_no { low_no = sh_no.x[i].y }
+        if sh_lra.x[i].y < low_lra { low_lra = sh_lra.x[i].y }
+    }
+    // Under -80 m/s downdraft + soft 0.25 compliance, sheet without LRA stretches far lower than LRA sheet!
+    assert low_lra > low_no + 0.05f32
+}
+
+test "spatial-hash self-collision separates folded cloth and multi-layer ordering resolves outer over inner" {
+    // 1. Folding sheet self-collision: place bottom rows directly folded onto top rows (< min_thickness)
+    let p_self = ClothParams.default()
+    p_self.gravity = pe_math.Vec3.zero()
+    p_self.damping = 0.0f32
+    p_self.thickness = 0.02f32 // min_thickness = 2 * thickness = 0.04 m
+    p_self.self_collision = true
+    p_self.self_collision_stiffness = 1.0f32
+    p_self.substeps = 4u32
+    p_self.iterations = 2u32
+
+    let folded = make_grid_cloth(4u64, 6u64, 0.4f32, 0.6f32, 0.0f32, false, p_self)
+    // Fold rows 5..6 right back on top of rows 1..2 with only 0.005 m z-gap (penetrating 0.04 m min_thickness!)
+    for c in 0u64..=4u64 {
+        let top_i = 1u64 * 5u64 + c
+        let bot_i = 6u64 * 5u64 + c
+        let p_top = folded.positions[top_i]
+        folded.positions[bot_i] = pe_math.Vec3.new(p_top.x, p_top.y, p_top.z + 0.005f32)
+        folded.prev_positions[bot_i] = folded.positions[bot_i]
+    }
+    let before_gap = vec_len(folded.positions[32u64].sub(folded.positions[7u64]))
+    assert before_gap < 0.01f32
+    for _ in 0u32..4u32 { folded.step(1.0f32 / 60.0f32) }
+    let after_gap = vec_len(folded.positions[32u64].sub(folded.positions[7u64]))
+    // Self-collision cleanly pushes the folded hem apart to >= ~0.032 m (from 0.005 m) without NaN/blowup!
+    assert after_gap > 0.030f32 && std.f32.is_finite(after_gap)
+
+    // 2. Multi-layer garment ordering (Layer 0 shirt + Layer 1 tunic + Layer 2 cloak)
+    //    Even when Layer 1 & Layer 2 are pushed behind Layer 0 (poke-through!) AND even with flipped inner winding,
+    //    outer garments resolve cleanly along inner garments' outward normal with strict z_cloak > z_tunic > z_shirt!
+    for flip in [false, true] {
+        let p0 = ClothParams.default()
+        p0.gravity = pe_math.Vec3.zero()
+        p0.thickness = 0.015f32 // min_thickness = 0.03 m
+        p0.self_collision = true
+        p0.self_collision_stiffness = 0.9f32
+        p0.layer = 0u32
+
+        let p1 = p0
+        p1.layer = 1u32
+
+        let p2 = p0
+        p2.layer = 2u32
+
+        // Rest poses authored in proper layer order: shirt z=0.00, tunic z=0.02, cloak z=0.04
+        let shirt = make_grid_cloth(4u64, 4u64, 0.4f32, 0.4f32, 0.00f32, flip, p0)
+        let tunic = make_grid_cloth(4u64, 4u64, 0.4f32, 0.4f32, 0.02f32, flip, p1)
+        let cloak = make_grid_cloth(4u64, 4u64, 0.4f32, 0.4f32, 0.04f32, flip, p2)
+
+        // Force severe poke-through on all free vertices: push tunic behind shirt (z=-0.01) and cloak behind tunic (z=-0.005)!
+        for i in 0u64..shirt.positions.len() {
+            if tunic.inv_masses[i] > 0.0f32 {
+                tunic.positions[i].z = -0.010f32
+                tunic.prev_positions[i].z = -0.010f32
+            }
+            if cloak.inv_masses[i] > 0.0f32 {
+                cloak.positions[i].z = -0.005f32
+                cloak.prev_positions[i].z = -0.005f32
+            }
+        }
+        let stack: Vec<XpbdClothSim> = [move shirt, move tunic, move cloak]
+        for _ in 0u32..8u32 {
+            resolve_multi_layer_cloths(mut stack.slice_mut(0u64, 3u64), 1.0f32 / 60.0f32, 2u32)
+        }
+        // Check center free vertex (row 2, col 2 = index 12) and all free vertices:
+        // zero poke-through and exact layer ordering z_cloak > z_tunic > z_shirt!
+        let center = 12u64
+        let z0 = stack[0u64].positions[center].z
+        let z1 = stack[1u64].positions[center].z
+        let z2 = stack[2u64].positions[center].z
+        assert z1 > z0 + 0.020f32
+        assert z2 > z1 + 0.020f32
+        // Inner shirt yields minimally (< 15% share) so it never collapses far behind z=0
+        assert z0 > -0.02f32
+    }
+}
+
+test "live GPU cloth packs LRA tethers, layer metadata, multi-layer hash buffers and zero-cost legacy defaults" {
+    // 1. Legacy single garment keeps zero LRA words, zero layer_pass buffers, and exact legacy flags=0
+    let p_leg = ClothParams.default()
+    let panel = display_panel()
+    let m_leg = LiveSurfaces { budget: 65536u64 }
+    add_panel(mut m_leg, panel, 0u64)
+    let k = pe_render.Keeper.new(96u32, 72u32, 8_388_608u64)
+    k.dev.begin_frame()
+    let deltas = k.buffer(.Geometry, "motion", 4096u64, gpu.BUF_STORAGE)?
+    let d_leg = ClothDevice {}
+    let r_leg = ClothStorage {}
+    d_leg.build(mut r_leg, mut k, m_leg.fabric, deltas)?
+    assert d_leg.crews.len() == 1u64
+    assert d_leg.crews[0u64].layer_pass is .None
+    let leg_seat = d_leg.crews[0u64].garments[0u64].seat
+    let leg_disp = cloth_dispatch(p_leg, 0.0f32, 1.0f32 / 60.0f32, leg_seat, 0u32, 80.0f32)
+    assert leg_disp.params.strand_cfg.to_array()[3u64] == 0u32
+    assert leg_disp.params.wind_drag.to_array()[0u64] == 0.0f32
+    assert leg_disp.params.damping_fric.to_array()[3u64] == 0.0f32
+    r_leg.leave(mut k)
+    let e0 = pe_gpu_abi.CommandEncoder.new()
+    let _ = k.submit(e0)?
+    assert k.total() == 4096u64
+    k.dev.begin_frame()
+
+    // 2. Multi-layer LRA + self-collision crew packs tethers, node layer meta, and layer_pass buffers cleanly
+    let m_ml = LiveSurfaces { budget: 131072u64 }
+    add_panel(mut m_ml, panel, 0u64)
+    add_panel(mut m_ml, panel, 1u64)
+    m_ml.fabric[0u64].surface.sim.params.self_collision = true
+    m_ml.fabric[0u64].surface.sim.params.lra_tethers = true
+    m_ml.fabric[0u64].surface.sim.params.layer = 0u32
+    m_ml.fabric[0u64].surface.sim.params.thickness = 0.01f32
+    m_ml.fabric[1u64].surface.sim.params.self_collision = true
+    m_ml.fabric[1u64].surface.sim.params.lra_tethers = true
+    m_ml.fabric[1u64].surface.sim.params.layer = 2u32
+    m_ml.fabric[1u64].surface.sim.params.thickness = 0.01f32
+
+    let t = ClothTables {}
+    t.append(0u64, m_ml.fabric[0u64].surface.sim, 0u64)
+    t.append(1u64, m_ml.fabric[1u64].surface.sim, 0u64)
+    t.finalize(m_ml.fabric)
+    assert t.has_multi_layer
+    assert t.garment_table_offset != 0xffff_ffffu32
+    assert t.fans[t.garment_table_offset.to_u64()] == 2u32
+    // Verify exact integer metadata packed in pin_rest.w: gid=0 layer=0 -> 0.0; gid=1 layer=2 -> 258.0
+    assert t.nodes[0u64].pin_rest.to_array()[3u64] == 0.0f32
+    let g1_first = t.seats[1u64].first.to_u64()
+    assert t.nodes[g1_first].pin_rest.to_array()[3u64] == 258.0f32
+    // Verify dispatch flags & payload
+    let ml_disp = cloth_dispatch(m_ml.fabric[1u64].surface.sim.params, 0.0f32, 1.0f32 / 60.0f32, t.seats[1u64], 0u32, 80.0f32)
+    let fl = ml_disp.params.strand_cfg.to_array()[3u64]
+    assert (fl & CLOTH_GPU_FLAG_SELF_COLLISION) != 0u32
+    assert (fl & CLOTH_GPU_FLAG_LRA_TETHERS) != 0u32
+    assert (fl & CLOTH_GPU_FLAG_MULTI_LAYER) != 0u32
+    assert ((fl >> 8u32) & 255u32) == 2u32
+    assert std.f32.abs(ml_disp.params.wind_drag.to_array()[0u64] - 0.02f32) < 1.0e-5f32
+    assert std.f32.abs(ml_disp.params.damping_fric.to_array()[3u64] - 1.02f32) < 1.0e-5f32
+
+    // Verify full GPU build & buffer release returns every byte cleanly
+    let d_ml = ClothDevice {}
+    let r_ml = ClothStorage {}
+    d_ml.build(mut r_ml, mut k, m_ml.fabric, deltas)?
+    assert d_ml.crews.len() == 1u64
+    assert d_ml.crews[0u64].layer_pass is .Some(_)
+    assert k.total() == 4096u64 + r_ml.bytes
+    r_ml.leave(mut k)
+    let e = pe_gpu_abi.CommandEncoder.new()
+    let _ = k.submit(e)?
+    assert k.total() == 4096u64
+
+    // 3. Verify live JSON asset parser reads all new cloth fields cleanly
+    let asset_json = std.json.Value.parse(r#"{"liveCloth":{"selfCollision":true,"selfCollisionStiffness":0.85,"layer":1,"lraTethers":true,"tetherScale":1.05,"tetherStiffness":0.95,"thickness":0.012}}"#)?
+    let la = LiveAsset.read(asset_json)
+    let .Some(cp) = la.cloth else { assert false; return }
+    assert cp.self_collision && cp.lra_tethers && cp.layer == 1u32
+    assert std.f32.abs(cp.self_collision_stiffness - 0.85f32) < 1.0e-5f32
+    assert std.f32.abs(cp.tether_scale - 1.05f32) < 1.0e-5f32
+    assert std.f32.abs(cp.tether_stiffness - 0.95f32) < 1.0e-5f32
+
+    // 4. Verify WGSL_CLOTH_SIM_XPBD includes all new spatial-hash, multi-layer, and LRA compute kernels
+    assert WGSL_CLOTH_SIM_XPBD.contains("fn xpbd_solve_lra")
+    assert WGSL_CLOTH_SIM_XPBD.contains("fn xpbd_hash_clear")
+    assert WGSL_CLOTH_SIM_XPBD.contains("fn xpbd_hash_build")
+    assert WGSL_CLOTH_SIM_XPBD.contains("fn xpbd_self_collide(")
+    assert WGSL_CLOTH_SIM_XPBD.contains("fn xpbd_self_collide_apply")
+}

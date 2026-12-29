@@ -47,6 +47,10 @@ fn ClothStorage.group(mut r: ClothStorage, mut k: pe_render.Keeper, pipe: pe_gpu
 struct ClothPrograms {
     sync: pe_gpu_abi.ComputePipeline
     solve: pe_gpu_abi.ComputePipeline
+    hash_clear: pe_gpu_abi.ComputePipeline
+    hash_build: pe_gpu_abi.ComputePipeline
+    self_collide: pe_gpu_abi.ComputePipeline
+    self_apply: pe_gpu_abi.ComputePipeline
     normals: pe_gpu_abi.ComputePipeline
     wrap: pe_gpu_abi.ComputePipeline
 }
@@ -60,11 +64,19 @@ fn ClothStorage.programs(mut r: ClothStorage, mut k: pe_render.Keeper) -> ClothP
     r.leases.push(sync.lease)
     let solve = k.dev.create_compute_pipeline(0u32,sim,"xpbd_small_cloths",false)?
     r.leases.push(solve.lease)
+    let hash_clear = k.dev.create_compute_pipeline(0u32,sim,"xpbd_hash_clear",false)?
+    r.leases.push(hash_clear.lease)
+    let hash_build = k.dev.create_compute_pipeline(0u32,sim,"xpbd_hash_build",false)?
+    r.leases.push(hash_build.lease)
+    let self_collide = k.dev.create_compute_pipeline(0u32,sim,"xpbd_self_collide",false)?
+    r.leases.push(self_collide.lease)
+    let self_apply = k.dev.create_compute_pipeline(0u32,sim,"xpbd_self_collide_apply",false)?
+    r.leases.push(self_apply.lease)
     let normals = k.dev.create_compute_pipeline(0u32,wrap,"wrap_normals",false)?
     r.leases.push(normals.lease)
     let vertices = k.dev.create_compute_pipeline(0u32,wrap,"wrap_vertices",false)?
     r.leases.push(vertices.lease)
-    ClothPrograms { sync,solve,normals,wrap:vertices }
+    ClothPrograms { sync,solve,hash_clear,hash_build,self_collide,self_apply,normals,wrap:vertices }
 }
 
 @derive(Copy)
@@ -89,10 +101,25 @@ struct GpuFabric {
     fine: Option<GpuFitting> = .None
 }
 
+struct ClothLayerPass {
+    params_buf: pe_gpu_abi.Buffer
+    clear_bg: pe_gpu_abi.BindGroup
+    build_bg: pe_gpu_abi.BindGroup
+    collide_bg: pe_gpu_abi.BindGroup
+    apply_bg: pe_gpu_abi.BindGroup
+    node_count: u32
+    buckets: u32
+    slots: u32
+    garment_table: u32
+    min_thickness: f32
+    stiffness: f32
+}
+
 struct ClothCrew {
     entries: pe_gpu_abi.Buffer
     contacts: pe_gpu_abi.Buffer
     solve: pe_gpu_abi.BindGroup
+    layer_pass: Option<ClothLayerPass> = .None
     garments: Vec<GpuFabric> = []
     params: Vec<SmallClothGpu> = []
     moving: bool = false
@@ -170,7 +197,40 @@ fn ClothStorage.attach(mut r: ClothStorage, mut k: pe_render.Keeper, pipes: Clot
         cloth_binding(0u32,entries),cloth_binding(1u32,nodes),cloth_binding(2u32,edges),
         cloth_binding(3u32,contacts),cloth_binding(4u32,fans),cloth_binding(5u32,bends)
     ])?
-    let crew = ClothCrew {entries,contacts,solve}
+    let layer_pass: Option<ClothLayerPass> = if tables.has_multi_layer && !tables.nodes.is_empty() {
+        let node_count = tables.nodes.len().to_u32()
+        let buckets = 256u32
+        while buckets < node_count * 2u32 && buckets < 65_536u32 { buckets *= 2u32 }
+        let slots = CLOTH_GPU_SH_SLOTS
+        let params_buf = r.allocate(mut k,"cloth layer params",80u64,gpu.BUF_UNIFORM)?
+        let sh_cells = r.allocate(mut k,"cloth sh cells",buckets.to_u64()*4u64)?
+        let sh_entries = r.allocate(mut k,"cloth sh entries",buckets.to_u64()*slots.to_u64()*4u64)?
+        let sh_deltas = r.allocate(mut k,"cloth sh deltas",node_count.to_u64()*16u64)?
+        let clear_bg = r.group(mut k,pipes.hash_clear,[
+            cloth_binding(0u32,params_buf),cloth_binding(6u32,sh_cells)
+        ])?
+        let build_bg = r.group(mut k,pipes.hash_build,[
+            cloth_binding(0u32,params_buf),cloth_binding(1u32,nodes),cloth_binding(4u32,fans),
+            cloth_binding(6u32,sh_cells),cloth_binding(7u32,sh_entries)
+        ])?
+        let collide_bg = r.group(mut k,pipes.self_collide,[
+            cloth_binding(0u32,params_buf),cloth_binding(1u32,nodes),cloth_binding(2u32,sh_deltas),
+            cloth_binding(4u32,fans),cloth_binding(6u32,sh_cells),cloth_binding(7u32,sh_entries)
+        ])?
+        let apply_bg = r.group(mut k,pipes.self_apply,[
+            cloth_binding(0u32,params_buf),cloth_binding(1u32,nodes),cloth_binding(2u32,sh_deltas)
+        ])?
+        .Some(ClothLayerPass {
+            params_buf,clear_bg,build_bg,collide_bg,apply_bg,
+            node_count,buckets,slots,
+            garment_table:tables.garment_table_offset,
+            min_thickness:tables.layer_min_thickness,
+            stiffness:tables.layer_stiffness,
+        })
+    } else {
+        .None
+    }
+    let crew = ClothCrew {entries,contacts,solve,layer_pass}
     for seat in tables.seats {
         crew.garments.push(r.garment(mut k,pipes,fabric[seat.fabric].surface,seat,nodes,deltas)?)
     }

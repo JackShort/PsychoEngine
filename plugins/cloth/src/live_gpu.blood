@@ -36,11 +36,13 @@ fn ClothDevice.build(mut d: ClothDevice, mut r: ClothStorage, mut k: pe_render.K
         if d.programs is .None { d.programs = .Some(r.programs(mut k)?) }
         tables.append(i,sim,rows[i].local.len()+rows[i].limbs.len())
         if tables.seats.len() == GPU_CLOTH_BATCH && d.programs is .Some(pipes) {
+            tables.finalize(rows)
             d.crews.push(r.attach(mut k,pipes,tables,rows,deltas)?)
             tables = ClothTables {}
         }
     }
     if !tables.seats.is_empty() && d.programs is .Some(pipes) {
+        tables.finalize(rows)
         d.crews.push(r.attach(mut k,pipes,tables,rows,deltas)?)
     }
 }
@@ -211,6 +213,24 @@ pub fn LiveSurfaces.encode_gpu(mut m: LiveSurfaces, mut living: pe_render.Living
             living.vertex_jobs.push(pe_render.VertexJob {
                 pipe:programs.solve,data:m.device.crews[ci].solve,groups:params.len().to_u32()
             })
+            if m.device.crews[ci].layer_pass is .Some(lp) {
+                let layer_params = XpbdParamsGpu {
+                    gravity_dt: std.simd.f32x4.from_array([0.0f32,0.0f32,0.0f32,m.device.dt])
+                    wind_drag: std.simd.f32x4.from_array([lp.min_thickness,lp.stiffness,lp.min_thickness,0.0f32])
+                    damping_fric: std.simd.f32x4.from_array([0.0f32,0.25f32,0.0f32,0.0f32])
+                    counts: std.simd.u32x4.from_array([lp.node_count,lp.garment_table,lp.buckets,lp.slots])
+                    strand_cfg: std.simd.u32x4.from_array([0u32,std.f32.to_bits(lp.min_thickness*0.5f32),0u32,CLOTH_GPU_FLAG_SELF_COLLISION | CLOTH_GPU_FLAG_MULTI_LAYER])
+                }
+                k.dev.queue_write_buffer(lp.params_buf,0u32,std.pod.to_bytes<XpbdParamsGpu>(layer_params).view_of()) catch { _ => return false }
+                let clear_groups = (lp.buckets+63u32)/64u32
+                let node_groups = (lp.node_count+63u32)/64u32
+                for _ in 0u32..2u32 {
+                    living.vertex_jobs.push(pe_render.VertexJob { pipe:programs.hash_clear,data:lp.clear_bg,groups:clear_groups })
+                    living.vertex_jobs.push(pe_render.VertexJob { pipe:programs.hash_build,data:lp.build_bg,groups:node_groups })
+                    living.vertex_jobs.push(pe_render.VertexJob { pipe:programs.self_collide,data:lp.collide_bg,groups:node_groups })
+                    living.vertex_jobs.push(pe_render.VertexJob { pipe:programs.self_apply,data:lp.apply_bg,groups:node_groups })
+                }
+            }
         }
         m.device.crews[ci].params = move params
         if !any { continue }
